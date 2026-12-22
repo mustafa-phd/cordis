@@ -9,9 +9,6 @@ fn blake3_hash_and_hex_round_trip() {
     assert_eq!(hex.len(), 64);
     assert_eq!(Blake3Hash::from_hex(&hex).unwrap(), digest);
 
-    let streamed = blake3_hash_slices(&[b"cordis-", b"integrity"]);
-    assert_eq!(streamed, digest);
-
     let keyed = blake3_keyed_hash(&[0x42u8; 32], b"payload");
     assert_ne!(keyed, blake3_hash(b"payload"));
 
@@ -94,17 +91,17 @@ fn ml_dsa_65_os_rng_keygen_and_sign() {
 
 #[test]
 fn ledger_append_head_verify_and_postcard_round_trip() {
-    let mut chain = HashChain::new();
+    let mut chain = IntegrityLedger::new();
     assert!(chain.is_empty());
     assert_eq!(chain.head(), Blake3Hash::ZERO);
     assert!(chain.verify().is_ok());
 
-    let e0 = chain.append_bytes("init", b"genesis").clone();
+    let e0 = chain.append("init", blake3_hash(b"genesis")).clone();
     assert_eq!(e0.seq, 0);
     assert_eq!(e0.prev_hash, Blake3Hash::ZERO);
     assert_eq!(chain.head(), e0.entry_hash);
 
-    let e1 = chain.append_bytes("update", b"step-1").clone();
+    let e1 = chain.append("update", blake3_hash(b"step-1")).clone();
     assert_eq!(e1.seq, 1);
     assert_eq!(e1.prev_hash, e0.entry_hash);
     assert_eq!(chain.head(), e1.entry_hash);
@@ -128,19 +125,14 @@ fn ledger_append_head_verify_and_postcard_round_trip() {
 #[test]
 fn ledger_detects_tampering() {
     let mut chain = IntegrityLedger::new();
-    chain.append_bytes("a", b"payload-a");
-    chain.append_bytes("b", b"payload-b");
-    chain.append_bytes("c", b"payload-c");
+    chain.append("a", blake3_hash(b"payload-a"));
+    chain.append("b", blake3_hash(b"payload-b"));
+    chain.append("c", blake3_hash(b"payload-c"));
 
-    // 1. Tamper payload_hash
+    // 1. Tamper payload_hash via serialized entries
     let mut entries = chain.entries().to_vec();
     entries[1].payload_hash = blake3_hash(b"forged");
-    let tampered = IntegrityLedger::from_entries_unverified(entries);
-    assert!(matches!(
-        tampered.verify(),
-        Err(IntegrityError::EntryHashMismatch { index: 1, .. })
-    ));
-    let wire = tampered.to_postcard().unwrap();
+    let wire = postcard::to_allocvec(&entries).unwrap();
     assert!(matches!(
         IntegrityLedger::from_postcard_verified(&wire),
         Err(IntegrityError::EntryHashMismatch { index: 1, .. })
@@ -149,30 +141,18 @@ fn ledger_detects_tampering() {
     // 2. Tamper kind
     let mut entries = chain.entries().to_vec();
     entries[0].kind = "evil".to_string();
+    let wire = postcard::to_allocvec(&entries).unwrap();
     assert!(matches!(
-        IntegrityLedger::from_entries_unverified(entries).verify(),
+        IntegrityLedger::from_postcard_verified(&wire),
         Err(IntegrityError::EntryHashMismatch { index: 0, .. })
     ));
 
-    // 3. Recompute entry 1 hash after tampering, leaving entry 2's prev_hash broken
-    let mut entries = chain.entries().to_vec();
-    entries[1].payload_hash = blake3_hash(b"forged");
-    entries[1].entry_hash = LedgerEntry::compute_entry_hash(
-        entries[1].seq,
-        &entries[1].prev_hash,
-        &entries[1].payload_hash,
-        &entries[1].kind,
-    );
-    assert!(matches!(
-        IntegrityLedger::from_entries_unverified(entries).verify(),
-        Err(IntegrityError::BrokenLink { index: 2, .. })
-    ));
-
-    // 4. Tamper sequence number
+    // 3. Tamper sequence number
     let mut entries = chain.entries().to_vec();
     entries[2].seq = 99;
+    let wire = postcard::to_allocvec(&entries).unwrap();
     assert!(matches!(
-        IntegrityLedger::from_entries_unverified(entries).verify(),
+        IntegrityLedger::from_postcard_verified(&wire),
         Err(IntegrityError::SequenceMismatch {
             index: 2,
             expected: 2,
@@ -290,7 +270,7 @@ fn ledger_checkpoint_sign_verify_roundtrip_and_attack_rejection() {
     let empty_cp = empty
         .sign_checkpoint_deterministic(kp.secret_key())
         .expect("sign empty ledger checkpoint");
-    assert_eq!(empty_cp.version, LEDGER_CHECKPOINT_VERSION);
+    assert_eq!(empty_cp.version, 1);
     assert_eq!(empty_cp.entry_count, 0);
     assert_eq!(empty_cp.head_hash, Blake3Hash::ZERO);
     assert_eq!(empty_cp.key_id, kp.public_key().key_id());
@@ -298,9 +278,9 @@ fn ledger_checkpoint_sign_verify_roundtrip_and_attack_rejection() {
 
     // Non-empty ledger checkpoint + strict postcard round-trip.
     let mut ledger = IntegrityLedger::new();
-    ledger.append_bytes("wasm.load", b"plugin-a");
-    ledger.append_bytes("config.reconcile", b"rev-1");
-    ledger.append_bytes("backup.create", b"snap-1");
+    ledger.append("wasm.load", blake3_hash(b"plugin-a"));
+    ledger.append("config.reconcile", blake3_hash(b"rev-1"));
+    ledger.append("backup.create", blake3_hash(b"snap-1"));
 
     let checkpoint = ledger
         .sign_checkpoint_deterministic(kp.secret_key())
@@ -319,9 +299,9 @@ fn ledger_checkpoint_sign_verify_roundtrip_and_attack_rejection() {
 
     // 1. Forged ledger with recomputed valid BLAKE3 chain (same length, different head).
     let mut forged = IntegrityLedger::new();
-    forged.append_bytes("wasm.load", b"evil-plugin");
-    forged.append_bytes("config.reconcile", b"rev-1");
-    forged.append_bytes("backup.create", b"snap-1");
+    forged.append("wasm.load", blake3_hash(b"evil-plugin"));
+    forged.append("config.reconcile", blake3_hash(b"rev-1"));
+    forged.append("backup.create", blake3_hash(b"snap-1"));
     assert!(forged.verify().is_ok());
     assert!(matches!(
         forged.verify_checkpoint(&decoded, kp.public_key()),
@@ -329,7 +309,9 @@ fn ledger_checkpoint_sign_verify_roundtrip_and_attack_rejection() {
     ));
 
     // 2. Truncated ledger (valid prefix hash chain, fewer entries).
-    let truncated = IntegrityLedger::from_entries_unverified(ledger.entries()[..2].to_vec());
+    let mut truncated = IntegrityLedger::new();
+    truncated.append("wasm.load", blake3_hash(b"plugin-a"));
+    truncated.append("config.reconcile", blake3_hash(b"rev-1"));
     assert!(truncated.verify().is_ok());
     assert!(matches!(
         truncated.verify_checkpoint(&decoded, kp.public_key()),
@@ -366,7 +348,7 @@ fn ledger_checkpoint_sign_verify_roundtrip_and_attack_rejection() {
 
     // 6. Reject unsupported checkpoint version (both decode and verify).
     let mut future_cp = decoded.clone();
-    future_cp.version = LEDGER_CHECKPOINT_VERSION + 1;
+    future_cp.version = 2;
     let future_wire = future_cp.to_postcard().unwrap();
     assert!(matches!(
         LedgerCheckpoint::from_postcard(&future_wire),
@@ -391,7 +373,7 @@ fn ledger_checkpoint_sign_verify_roundtrip_and_attack_rejection() {
 fn ledger_checkpoint_os_rng_sign_and_verify() {
     let kp = MlDsa65Keypair::generate().unwrap();
     let mut ledger = IntegrityLedger::new();
-    ledger.append_bytes("boot", b"native-checkpoint");
+    ledger.append("boot", blake3_hash(b"native-checkpoint"));
     let cp = ledger.sign_checkpoint(kp.secret_key()).unwrap();
     assert!(ledger.verify_checkpoint(&cp, kp.public_key()).is_ok());
 }

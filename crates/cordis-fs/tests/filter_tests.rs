@@ -2,10 +2,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use cordis_fs::error::{FsError, FsErrorCode, FsResult};
-use cordis_fs::filter::{
-    CompiledWatchFilter, FilterPredicate, WatchFilter, create_filter, normalize,
-    scan_base_and_literal,
-};
+use cordis_fs::filter::{CompiledWatchFilter, FilterPredicate, WatchFilter, create_filter};
 use cordis_fs::glob::GlobPattern;
 
 #[test]
@@ -165,6 +162,57 @@ fn reference_matches_upward(pattern: Option<&GlobPattern>, path: &str) -> bool {
     }
 }
 
+fn ref_normalize(raw: &str) -> Option<String> {
+    if raw.starts_with('/') {
+        return None;
+    }
+    let mut segs = Vec::new();
+    for s in raw.split('/') {
+        if s == ".." {
+            segs.pop()?;
+        } else if !s.is_empty() && s != "." {
+            segs.push(s);
+        }
+    }
+    Some(if segs.is_empty() {
+        ".".to_owned()
+    } else {
+        segs.join("/")
+    })
+}
+
+fn ref_base(pattern: &str) -> String {
+    if pattern == "." {
+        return String::new();
+    }
+    let mut out = Vec::new();
+    for seg in pattern.split('/') {
+        let mut un = String::new();
+        let mut cs = seg.chars();
+        let mut wild = false;
+        while let Some(c) = cs.next() {
+            if c == '\\' {
+                if let Some(n) = cs.next() {
+                    un.push(n);
+                } else {
+                    wild = true;
+                    break;
+                }
+            } else if matches!(c, '*' | '?' | '[') {
+                wild = true;
+                break;
+            } else {
+                un.push(c);
+            }
+        }
+        if wild {
+            break;
+        }
+        out.push(un);
+    }
+    out.join("/")
+}
+
 fn reference_create_filter(entries: &[String]) -> FsResult<FilterPredicate> {
     struct RefRule {
         negated: bool,
@@ -177,14 +225,14 @@ fn reference_create_filter(entries: &[String]) -> FsResult<FilterPredicate> {
             Some(rest) => (true, rest),
             None => (false, entry.as_str()),
         };
-        let Some(pattern) = normalize(raw) else {
+        let Some(pattern) = ref_normalize(raw) else {
             return Err(FsError::new(
                 FsErrorCode::InvalidPath,
                 None,
                 format!("filter entry {entry:?} leads outside the watched directory"),
             ));
         };
-        let (base, _) = scan_base_and_literal(&pattern);
+        let base = ref_base(&pattern);
         let compiled = if pattern == "." {
             None
         } else {

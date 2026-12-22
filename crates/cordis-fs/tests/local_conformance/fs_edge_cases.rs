@@ -2,9 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cordis_fs::local::LocalFs;
-use cordis_fs::{
-    AccessMode, CopyOptions, Fs, FsErrorCode, StatOptions, WatchOptions, WriteOptions,
-};
+use cordis_fs::{Fs, FsErrorCode, StatOptions, WatchOptions, WriteOptions};
 use url::Url;
 
 use super::harness::TempDir;
@@ -130,10 +128,6 @@ async fn local_invalid_utf8_filename_and_symlink_target_fail_with_invalid_path()
     let bad_target = OsStr::from_bytes(&[0x61, 0xff, 0x62]);
     symlink(bad_target, dir.path().join("bad_link")).unwrap();
     assert_eq!(
-        fs.readlink(dir.url("bad_link")).await.unwrap_err().code,
-        FsErrorCode::InvalidPath
-    );
-    assert_eq!(
         fs.realpath(dir.url("bad_link")).await.unwrap_err().code,
         FsErrorCode::InvalidPath
     );
@@ -142,7 +136,7 @@ async fn local_invalid_utf8_filename_and_symlink_target_fail_with_invalid_path()
     let bad_name = OsStr::from_bytes(&[b'b', b'a', b'd', b'-', 0x80, 0xfe]);
     std::fs::write(dir.path().join(bad_name), b"secret").unwrap();
     assert_eq!(
-        fs.dir(dir.url("")).unwrap().list().await.unwrap_err().code,
+        fs.readdir(dir.url("")).await.unwrap_err().code,
         FsErrorCode::InvalidPath
     );
 }
@@ -192,18 +186,12 @@ async fn local_single_file_watch_reports_atomic_rename_replace() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn local_permissions_and_cross_mount_copy_and_host_rejection() {
-    use std::os::unix::fs::PermissionsExt;
-
+async fn local_permissions_and_host_rejection() {
     let dir = TempDir::new("perms");
     std::fs::create_dir_all(dir.path().join("a")).unwrap();
-    std::fs::create_dir_all(dir.path().join("b")).unwrap();
 
     let fs = Fs::new();
     fs.mount(dir.url("a/").as_str(), Arc::new(LocalFs::new()))
-        .unwrap()
-        .detach();
-    fs.mount(dir.url("b/").as_str(), Arc::new(LocalFs::new()))
         .unwrap()
         .detach();
 
@@ -219,41 +207,13 @@ async fn local_permissions_and_cross_mount_copy_and_host_rejection() {
         .await
         .unwrap();
 
-    fs.copy(
-        dir.url("a/script.sh"),
-        dir.url("b/script.sh"),
-        CopyOptions::default(),
-    )
-    .await
-    .unwrap();
-
     let stats = fs
-        .stat(dir.url("b/script.sh"), StatOptions::default())
+        .stat(dir.url("a/script.sh"), StatOptions::default())
         .await
         .unwrap();
     assert_eq!(stats.mode, Some(0o751));
     assert!(stats.ino.is_some());
     assert!(stats.dev.is_some());
-
-    // Read-only file access check (skip if running as root)
-    #[allow(unsafe_code)]
-    let is_root = {
-        // SAFETY: `geteuid` has no preconditions.
-        unsafe { libc::geteuid() == 0 }
-    };
-    if !is_root {
-        let ro_path = dir.path().join("a/ro.txt");
-        std::fs::write(&ro_path, "ro").unwrap();
-        std::fs::set_permissions(&ro_path, std::fs::Permissions::from_mode(0o444)).unwrap();
-        assert_eq!(
-            fs.access(dir.url("a/ro.txt"), AccessMode::Write)
-                .await
-                .unwrap_err()
-                .code,
-            FsErrorCode::PermissionDenied
-        );
-        std::fs::set_permissions(&ro_path, std::fs::Permissions::from_mode(0o644)).unwrap();
-    }
 
     // Reject file://host/a.txt on Unix
     let fs2 = Fs::new();
@@ -330,10 +290,10 @@ async fn local_readdir_eager_errors_before_polling() {
 }
 
 #[tokio::test]
-async fn local_readdir_lazy_batched_streaming_and_walk_max_entries_early_drop() {
+async fn local_readdir_lazy_batched_streaming_and_early_drop() {
     use std::collections::HashMap;
 
-    use cordis_fs::{EntryType, FsProvider, WalkOptions};
+    use cordis_fs::{EntryType, FsProvider};
     use futures_util::StreamExt;
 
     let dir = TempDir::new("readdir-batched");
@@ -373,31 +333,6 @@ async fn local_readdir_lazy_batched_streaming_and_walk_max_entries_early_drop() 
     let first = early.next().await.expect("first entry").unwrap();
     assert!(!first.name.is_empty());
     drop(early);
-
-    // 3. Fs::walk with max_entries stops early on a large directory without scanning all entries.
-    let large_dir = TempDir::new("walk-max-entries");
-    for i in 0..1000usize {
-        std::fs::write(large_dir.path().join(format!("item-{i:04}.txt")), b"").unwrap();
-    }
-    let fs = Fs::new();
-    fs.mount("file:", Arc::new(LocalFs::new()))
-        .unwrap()
-        .detach();
-
-    let mut walk = fs
-        .walk(
-            large_dir.url(""),
-            WalkOptions {
-                max_entries: Some(10),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    let mut walked = Vec::new();
-    while let Some(entry) = walk.next().await {
-        walked.push(entry.unwrap());
-    }
-    assert_eq!(walked.len(), 10);
 }
 
 #[cfg(target_os = "linux")]

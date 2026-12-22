@@ -43,9 +43,10 @@ fn postcard_fragment_envelope_round_trip() {
         path: "/dashboard".to_owned(),
         props: vec![1, 2, 3, 4],
     };
-    let req_bytes = encode_fragment_request(&req).expect("encode request");
+    let req_bytes = postcard::to_allocvec(&req).expect("encode request");
     assert!(!req_bytes.is_empty());
-    let decoded_req = decode_fragment_request(&req_bytes).expect("decode request");
+    let decoded_req: FragmentRequest =
+        decode_postcard(&req_bytes, 4 * 1024 * 1024).expect("decode request");
     assert_eq!(decoded_req, req);
 
     let res = FragmentResponse {
@@ -59,8 +60,9 @@ fn postcard_fragment_envelope_round_trip() {
         ],
         body: FragmentBody::Text("<script>alert(1)</script>".to_owned()),
     };
-    let res_bytes = encode_fragment_response(&res).expect("encode response");
-    let decoded_res = decode_fragment_response(&res_bytes).expect("decode response");
+    let res_bytes = postcard::to_allocvec(&res).expect("encode response");
+    let decoded_res: FragmentResponse =
+        decode_postcard(&res_bytes, 4 * 1024 * 1024).expect("decode response");
     assert_eq!(decoded_res, res);
 
     // `FragmentResponse::into_html` preserves `head` automatically without manual cloning.
@@ -221,7 +223,13 @@ fn island_hydration_markers_and_binary_postcard_round_trip() {
     let decoded: CounterProps = decode_island_props(&encoded).expect("decode island props");
     assert_eq!(decoded, props);
 
-    let node = island("counter\"<1>", &props, h("button").text("7")).expect("build island");
+    let props_bytes = postcard::to_allocvec(&props).expect("postcard props");
+    let node = Html::Island(
+        Cow::Borrowed("counter\"<1>"),
+        props_bytes.clone(),
+        None,
+        Box::new(h("button").text("7")),
+    );
     let rendered = render_sync(node);
     assert_eq!(
         rendered,
@@ -238,13 +246,12 @@ fn island_hydration_markers_and_binary_postcard_round_trip() {
     ));
 
     // ClientDirective variants emit canonical hydration attributes with escaping.
-    let load_node = island_with_directive(
-        "Counter",
-        &props,
-        ClientDirective::Load,
-        h("span").text("7"),
-    )
-    .expect("load island");
+    let load_node = Html::Island(
+        Cow::Borrowed("Counter"),
+        props_bytes.clone(),
+        Some(ClientDirective::Load),
+        Box::new(h("span").text("7")),
+    );
     assert_eq!(
         render_sync(load_node),
         format!(
@@ -252,13 +259,14 @@ fn island_hydration_markers_and_binary_postcard_round_trip() {
         )
     );
 
-    let media_node = island_with_directive(
-        "Sidebar",
-        &props,
-        ClientDirective::Media(Cow::Borrowed("(max-width: 50em) & \"print\"")),
-        Html::Empty,
-    )
-    .expect("media island");
+    let media_node = Html::Island(
+        Cow::Borrowed("Sidebar"),
+        props_bytes.clone(),
+        Some(ClientDirective::Media(Cow::Borrowed(
+            "(max-width: 50em) & \"print\"",
+        ))),
+        Box::new(Html::Empty),
+    );
     assert_eq!(
         render_sync(media_node),
         format!(
@@ -266,13 +274,12 @@ fn island_hydration_markers_and_binary_postcard_round_trip() {
         )
     );
 
-    let only_hint = island_with_directive(
-        "Chart",
-        &props,
-        ClientDirective::Only(Some(Cow::Borrowed("wasm<1>"))),
-        Html::Empty,
-    )
-    .expect("only island with hint");
+    let only_hint = Html::Island(
+        Cow::Borrowed("Chart"),
+        props_bytes.clone(),
+        Some(ClientDirective::Only(Some(Cow::Borrowed("wasm<1>")))),
+        Box::new(Html::Empty),
+    );
     assert_eq!(
         render_sync(only_hint),
         format!(
@@ -280,9 +287,12 @@ fn island_hydration_markers_and_binary_postcard_round_trip() {
         )
     );
 
-    let only_bare =
-        island_with_directive("Chart", &props, ClientDirective::Only(None), Html::Empty)
-            .expect("bare only island");
+    let only_bare = Html::Island(
+        Cow::Borrowed("Chart"),
+        props_bytes,
+        Some(ClientDirective::Only(None)),
+        Box::new(Html::Empty),
+    );
     assert_eq!(
         render_sync(only_bare),
         format!(
@@ -350,18 +360,17 @@ fn public_dedupe_head_elements_and_dedupe_head_nodes_apply_canonical_rules() {
         ]
     );
 
-    let deduped_nodes = dedupe_head_nodes([
+    let rendered = render_sync(h("head").children([
         h("meta").attr("name", "robots").attr("content", "index"),
         h("link").attr("rel", "stylesheet").attr("href", "/a.css"),
         h("meta").attr("name", "ROBOTS").attr("content", "noindex"),
         h("link").attr("rel", "stylesheet").attr("href", "/a.css"),
         h("link").attr("rel", "canonical").attr("href", "/old"),
         h("link").attr("rel", "canonical").attr("href", "/new"),
-    ]);
-    let rendered = render_sync(fragment(deduped_nodes));
+    ]));
     assert_eq!(
         rendered,
-        r#"<meta name="ROBOTS" content="noindex"><link rel="stylesheet" href="/a.css"><link rel="canonical" href="/new">"#
+        r#"<head><meta name="ROBOTS" content="noindex"><link rel="stylesheet" href="/a.css"><link rel="canonical" href="/new"></head>"#
     );
 }
 
@@ -414,21 +423,20 @@ fn head_element_link_sanitizes_malicious_href_and_preserves_safe_links() {
     );
 
     // Deduplication over converted HeadElement nodes preserves valid links once and neutralizes unsafe ones.
-    let deduped = dedupe_head_nodes([
+    let rendered = render_sync(h("head").children([
         malicious_js.into_html(),
         malicious_data.into_html(),
         safe_https.into_html(),
         safe_relative.into_html(),
         safe_relative_dup.into_html(),
         malicious_vbs.into_html(),
-    ]);
-    let rendered = render_sync(fragment(deduped));
+    ]));
     assert!(!rendered.contains("javascript:"));
     assert!(!rendered.contains("vbscript:"));
     assert!(!rendered.contains("data:text/css"));
     assert_eq!(
         rendered,
-        r#"<link rel="stylesheet" href="about:blank"><link rel="stylesheet" href="https://cdn.example.com/app.css"><link rel="stylesheet" href="/static/theme.css"><link rel="canonical" href="about:blank">"#
+        r#"<head><link rel="stylesheet" href="about:blank"><link rel="stylesheet" href="https://cdn.example.com/app.css"><link rel="stylesheet" href="/static/theme.css"><link rel="canonical" href="about:blank"></head>"#
     );
 }
 

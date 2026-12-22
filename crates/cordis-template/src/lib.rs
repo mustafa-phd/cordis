@@ -1,162 +1,86 @@
-//! Astro-style template manager core plugin crate (`std:template`) for Cordis.
+//! Astro-style template manager plugin crate (`std:template`) for Cordis.
 
 #![forbid(unsafe_code)]
 
-pub mod cache;
-pub mod css;
 pub mod ir;
 pub mod parser;
 pub mod render;
-#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-pub mod server;
-pub mod service;
+pub mod runtime;
 pub mod vm;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod watcher;
 
-pub use cache::{
-    CacheUpdateOutcome, SignedTemplateBundle, TEMPLATE_BUNDLE_CONTEXT, TemplateCache, TemplateId,
+pub use codec::{
+    DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, from_postcard_bounded,
+    from_postcard_with_limits,
 };
-pub use codec::{DEFAULT_MAX_POSTCARD_DEPTH, from_postcard_bounded, from_postcard_with_max_depth};
 pub use cordis_ssr::{
     ClientDirective, VOID_TAGS, escape_attr, escape_script_json, escape_style, escape_template,
-    escape_text, is_void_tag, sanitize_srcset_attr, sanitize_url_attr,
+    escape_text, is_event_handler_attr, is_srcdoc_attr, is_srcset_attr, is_url_attr, is_void_tag,
+    sanitize_html_fragment, sanitize_srcset_attr, sanitize_url_attr,
 };
-pub use css::{derive_scope_attr, scope_css};
 pub use error::{SourceSpan, TemplateError, VmErrorKind};
 pub use ir::{
     AttrSanitizer, CompiledTemplate, ComponentLibrary, ConditionalBranch, DEFAULT_SLOT, IrOp,
-    PropArg, PropBinding, PropSchema, SlotSchema, TEMPLATE_HASH_DOMAIN, TemplateCompiler,
-    attr_sanitizer, compute_template_hash, is_event_handler_attr, is_srcdoc_attr, is_srcset_attr,
-    is_url_attr,
+    PropArg, PropBinding, PropSchema, TEMPLATE_HASH_DOMAIN, TemplateCompiler, attr_sanitizer,
+    compute_template_hash,
 };
 pub use parser::{
-    AttrPart, DEFAULT_MAX_HTML_DEPTH, DEFAULT_MAX_PARSE_DEPTH, FrontmatterSplit, IfBranch,
-    ParsedAttr, RawTextPart, TemplateNode, is_component_tag, parse_template_body,
-    parse_template_body_with_limit, split_frontmatter, valid_name, valid_tag_name,
+    DEFAULT_MAX_HTML_DEPTH, DEFAULT_MAX_PARSE_DEPTH, FrontmatterSplit, derive_scope_attr,
+    is_component_tag, parse_template_body, parse_template_body_with_limit, scope_css,
+    split_frontmatter, valid_name, valid_tag_name,
 };
 pub use render::{
     AsyncSlotProducer, DEFAULT_MAX_COMPONENT_DEPTH, RenderContext, TemplateStream, render_stream,
-    render_to_ssr_document, render_to_ssr_document_async, render_to_ssr_html,
-    render_to_ssr_html_with_head, render_to_ssr_html_with_head_async, render_to_string,
-    render_to_string_async, render_via_ssr_document_stream, render_via_ssr_document_stream_async,
-    render_via_ssr_stream, render_via_ssr_string,
+    render_to_ssr_html, render_to_string, render_to_string_async,
+    render_via_ssr_document_stream_async,
 };
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-pub use server::{
+pub use render::{
     TemplateStreamRouteBuilder, mount_template_route, mount_template_stream_route,
     mount_template_stream_route_with_context, mount_template_stream_route_with_head,
 };
-pub use service::{
-    TEMPLATE_SERVICE_NAME, TemplateConfig, TemplateInterceptMeta, TemplateRequest,
-    TemplateResponse, TemplateService, template_component, template_component_with_config,
-};
-pub use value::TemplateValue;
-pub use vm::{
-    BytecodeCache, BytecodeChunk, DEFAULT_BYTECODE_CACHE_CAPACITY, HostFn, HostRegistry, Op,
-    TemplateImport, VmBudget, VmFrame, VmLimits, compile_expression, compile_frontmatter,
-    compile_frontmatter_with_prebound, eval_expression, eval_expression_with_budget, execute_chunk,
-    execute_chunk_with_budget, hash_frontmatter, normalize_frontmatter,
+pub use runtime::{
+    CacheUpdateOutcome, SignedTemplateBundle, TEMPLATE_BUNDLE_CONTEXT, TEMPLATE_BUNDLE_VERSION,
+    TEMPLATE_SERVICE_NAME, TemplateCache, TemplateConfig, TemplateId, TemplateInterceptMeta,
+    TemplateRequest, TemplateResponse, TemplateService, TemplateTrustStore, template_component,
+    template_component_with_config,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use watcher::{
+pub use runtime::{
     DEFAULT_TEMPLATE_DEBOUNCE_MS, InvalidationListener, TemplateWatchInvalidation, TemplateWatcher,
     is_template_path,
 };
+pub use value::TemplateValue;
+pub use vm::{
+    CompiledScript, HostFn, HostRegistry, TemplateImport, VmBudget, VmLimits, compile_expression,
+    compile_frontmatter, eval_expression, hash_frontmatter, normalize_frontmatter,
+};
 
-/// Structured diagnostics and error types for `cordis-template`.
+macro_rules! m {
+    ($($item:item)*) => { $($item)* };
+}
+pub(crate) use m;
+
 pub mod error {
-    use std::fmt;
-
     use cordis_core::integrity::IntegrityError;
     use serde::{Deserialize, Serialize};
+    use std::fmt;
 
-    /// 1-based source location for parser, compiler, and VM diagnostics.
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
     pub struct SourceSpan {
         pub line: usize,
         pub column: usize,
         pub offset: usize,
     }
-
     impl SourceSpan {
-        #[inline]
-        pub const fn new(line: usize, column: usize, offset: usize) -> Self {
-            Self {
-                line,
-                column,
-                offset,
-            }
-        }
-
-        /// Computes the 1-based line and column for a byte `offset` in `source`.
-        pub fn from_offset(source: &str, offset: usize) -> Self {
-            let clamped = offset.min(source.len());
-            let (mut line, mut column) = (1usize, 1usize);
-            for &b in &source.as_bytes()[..clamped] {
-                if b == b'\n' {
-                    line += 1;
-                    column = 1;
-                } else {
-                    column += 1;
-                }
-            }
-            Self {
-                line,
-                column,
-                offset: clamped,
-            }
+        crate::m! {
+            pub const fn new(line: usize, column: usize, offset: usize) -> Self { Self { line, column, offset } }
+            pub fn from_offset(src: &str, off: usize) -> Self { let off = off.min(src.len()); let (mut line, mut column) = (1, 1); for &b in &src.as_bytes()[..off] { if b == b'\n' { (line, column) = (line + 1, 1); } else { column += 1; } } Self { line, column, offset: off } }
         }
     }
-
     impl fmt::Display for SourceSpan {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(f, "{}:{}", self.line, self.column)
-        }
+        crate::m! { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{}:{}", self.line, self.column) } }
     }
 
-    /// Precomputed line-start byte offsets for O(log L) [`SourceSpan`] resolution.
-    #[derive(Debug, Clone)]
-    #[doc(hidden)]
-    pub struct LineIndex {
-        line_starts: Vec<usize>,
-        source_len: usize,
-    }
-
-    impl LineIndex {
-        #[doc(hidden)]
-        pub fn new(source: &str) -> Self {
-            let bytes = source.as_bytes();
-            let mut line_starts = Vec::with_capacity(bytes.len() / 32 + 1);
-            line_starts.push(0);
-            for (i, &b) in bytes.iter().enumerate() {
-                if b == b'\n' {
-                    line_starts.push(i + 1);
-                }
-            }
-            Self {
-                line_starts,
-                source_len: bytes.len(),
-            }
-        }
-
-        #[inline]
-        #[doc(hidden)]
-        pub fn span_at(&self, offset: usize) -> SourceSpan {
-            let clamped = offset.min(self.source_len);
-            let idx = self
-                .line_starts
-                .partition_point(|&start| start <= clamped)
-                .saturating_sub(1);
-            SourceSpan {
-                line: idx + 1,
-                column: (clamped - self.line_starts[idx]) + 1,
-                offset: clamped,
-            }
-        }
-    }
-
-    /// Specific runtime limit or execution error produced by the frontmatter bytecode VM.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub enum VmErrorKind {
         FuelExhausted { limit: u64 },
@@ -171,38 +95,26 @@ pub mod error {
         UndefinedVariable(String),
         InvalidBytecode(String),
     }
-
     impl fmt::Display for VmErrorKind {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            match self {
-                Self::FuelExhausted { limit } => {
-                    write!(f, "instruction fuel exhausted (limit: {limit})")
+        crate::m! {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                match self {
+                    Self::FuelExhausted { limit: l } => write!(f, "instruction fuel exhausted (limit: {l})"),
+                    Self::DepthExceeded { limit: l } => write!(f, "maximum nesting depth exceeded (limit: {l})"),
+                    Self::LoopLimitExceeded { limit: l } => write!(f, "maximum loop iterations exceeded (limit: {l})"),
+                    Self::AllocationLimitExceeded { limit: l } => write!(f, "maximum allocation budget exceeded (limit: {l})"),
+                    Self::UnknownHostFunction(n) => write!(f, "host function `{n}` is not allowlisted"),
+                    Self::HostCallFailed(m) => write!(f, "host call failed: {m}"),
+                    Self::TypeMismatch(m) => write!(f, "type mismatch: {m}"),
+                    Self::DivisionByZero => f.write_str("division or modulo by zero"),
+                    Self::ConstReassignment(n) => write!(f, "cannot reassign immutable const binding `{n}`"),
+                    Self::UndefinedVariable(n) => write!(f, "undefined variable `{n}`"),
+                    Self::InvalidBytecode(m) => write!(f, "invalid bytecode: {m}"),
                 }
-                Self::DepthExceeded { limit } => {
-                    write!(f, "maximum nesting depth exceeded (limit: {limit})")
-                }
-                Self::LoopLimitExceeded { limit } => {
-                    write!(f, "maximum loop iterations exceeded (limit: {limit})")
-                }
-                Self::AllocationLimitExceeded { limit } => {
-                    write!(f, "maximum allocation budget exceeded (limit: {limit})")
-                }
-                Self::UnknownHostFunction(name) => {
-                    write!(f, "host function `{name}` is not allowlisted")
-                }
-                Self::HostCallFailed(msg) => write!(f, "host call failed: {msg}"),
-                Self::TypeMismatch(msg) => write!(f, "type mismatch: {msg}"),
-                Self::DivisionByZero => f.write_str("division or modulo by zero"),
-                Self::ConstReassignment(name) => {
-                    write!(f, "cannot reassign immutable const binding `{name}`")
-                }
-                Self::UndefinedVariable(name) => write!(f, "undefined variable `{name}`"),
-                Self::InvalidBytecode(msg) => write!(f, "invalid bytecode: {msg}"),
             }
         }
     }
 
-    /// Unified error type for parsing, compilation, VM execution, rendering, caching, and integrity.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum TemplateError {
         Parse { message: String, span: SourceSpan },
@@ -213,440 +125,168 @@ pub mod error {
         Integrity(IntegrityError),
         Codec(String),
     }
-
     impl TemplateError {
-        #[inline]
-        pub fn parse(message: impl Into<String>, span: SourceSpan) -> Self {
-            Self::Parse {
-                message: message.into(),
-                span,
-            }
+        crate::m! {
+            pub fn parse(m: impl Into<String>, span: SourceSpan) -> Self { Self::Parse { message: m.into(), span } }
+            pub fn compile(m: impl Into<String>, span: SourceSpan) -> Self { Self::Compile { message: m.into(), span } }
+            pub fn vm(kind: VmErrorKind, span: SourceSpan) -> Self { Self::Vm { kind, span } }
         }
-
-        #[inline]
-        pub fn compile(message: impl Into<String>, span: SourceSpan) -> Self {
-            Self::Compile {
-                message: message.into(),
-                span,
-            }
-        }
-
-        #[inline]
-        pub fn vm(kind: VmErrorKind, span: SourceSpan) -> Self {
-            Self::Vm { kind, span }
-        }
-
-        #[inline]
         pub const fn span(&self) -> Option<SourceSpan> {
             match self {
                 Self::Parse { span, .. } | Self::Compile { span, .. } | Self::Vm { span, .. } => {
                     Some(*span)
                 }
-                Self::Render(_) | Self::Cache(_) | Self::Integrity(_) | Self::Codec(_) => None,
+                _ => None,
             }
         }
     }
-
     impl fmt::Display for TemplateError {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            match self {
-                Self::Parse { message, span } => {
-                    write!(f, "template parse error at {span}: {message}")
+        crate::m! {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                match self {
+                    Self::Parse { message, span } => write!(f, "template parse error at {span}: {message}"),
+                    Self::Compile { message, span } => write!(f, "template compile error at {span}: {message}"),
+                    Self::Vm { kind, span } => write!(f, "template VM error at {span}: {kind}"),
+                    Self::Render(m) => write!(f, "template render error: {m}"),
+                    Self::Cache(m) => write!(f, "template cache error: {m}"),
+                    Self::Integrity(e) => write!(f, "template integrity error: {e}"),
+                    Self::Codec(m) => write!(f, "template codec error: {m}"),
                 }
-                Self::Compile { message, span } => {
-                    write!(f, "template compile error at {span}: {message}")
-                }
-                Self::Vm { kind, span } => write!(f, "template VM error at {span}: {kind}"),
-                Self::Render(msg) => write!(f, "template render error: {msg}"),
-                Self::Cache(msg) => write!(f, "template cache error: {msg}"),
-                Self::Integrity(err) => write!(f, "template integrity error: {err}"),
-                Self::Codec(msg) => write!(f, "template codec error: {msg}"),
             }
         }
     }
-
     impl std::error::Error for TemplateError {}
-
     impl From<IntegrityError> for TemplateError {
-        fn from(err: IntegrityError) -> Self {
-            Self::Integrity(err)
-        }
+        crate::m! { fn from(e: IntegrityError) -> Self { Self::Integrity(e) } }
     }
-
     impl From<postcard::Error> for TemplateError {
-        fn from(err: postcard::Error) -> Self {
-            Self::Codec(err.to_string())
-        }
+        crate::m! { fn from(e: postcard::Error) -> Self { Self::Codec(e.to_string()) } }
     }
 }
 
-/// Zero-dependency depth-bounded `postcard` deserialization helpers.
 pub mod codec {
-    use std::cell::Cell;
-    use std::fmt;
-
+    use crate::error::TemplateError;
     use serde::de::{
         self, DeserializeOwned, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqAccess,
         VariantAccess, Visitor,
     };
+    use std::{cell::Cell, fmt};
 
-    use crate::error::TemplateError;
-
-    /// Default maximum container/enum nesting depth permitted when decoding `postcard` payloads.
+    pub const DEFAULT_MAX_POSTCARD_BYTES: usize = 4 * 1024 * 1024;
     pub const DEFAULT_MAX_POSTCARD_DEPTH: usize = 128;
 
-    /// Decodes a `postcard` payload using [`DEFAULT_MAX_POSTCARD_DEPTH`] and rejects trailing bytes.
-    pub fn from_postcard_bounded<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, TemplateError> {
-        from_postcard_with_max_depth(bytes, DEFAULT_MAX_POSTCARD_DEPTH)
+    pub fn from_postcard_bounded<T: DeserializeOwned>(b: &[u8]) -> Result<T, TemplateError> {
+        from_postcard_with_limits(b, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH)
     }
-
-    /// Decodes a `postcard` payload with an explicit container/enum nesting depth limit
-    /// and rejects any trailing bytes with [`TemplateError::Codec`].
-    pub fn from_postcard_with_max_depth<T: DeserializeOwned>(
-        bytes: &[u8],
-        max_depth: usize,
+    pub fn from_postcard_with_limits<T: DeserializeOwned>(
+        b: &[u8],
+        max_b: usize,
+        max_d: usize,
     ) -> Result<T, TemplateError> {
-        let mut inner = postcard::Deserializer::from_bytes(bytes);
-        let state = DepthState {
-            depth: Cell::new(0),
-            max_depth,
-            exceeded: Cell::new(false),
-        };
-        let value = T::deserialize(DepthDeser {
-            inner: &mut inner,
-            state: &state,
-        })
-        .map_err(|err| {
-            if state.exceeded.get() {
-                TemplateError::Codec(format!(
-                    "postcard nesting depth exceeded limit ({max_depth})"
-                ))
-            } else {
-                TemplateError::from(err)
-            }
-        })?;
-        let remaining = inner.finalize().map_err(TemplateError::from)?;
-        if !remaining.is_empty() {
+        if b.len() > max_b {
             return Err(TemplateError::Codec(format!(
-                "unexpected {} trailing byte(s) in postcard payload",
-                remaining.len()
+                "postcard payload {} exceeds {max_b} bytes",
+                b.len()
             )));
         }
-        Ok(value)
+        let mut inner = postcard::Deserializer::from_bytes(b);
+        let st = State(Cell::new(0), max_d, Cell::new(false));
+        let val = T::deserialize(Wrap(&mut inner, &st)).map_err(|e| {
+            if st.2.get() {
+                TemplateError::Codec(format!("postcard nesting depth exceeded ({max_d})"))
+            } else {
+                e.into()
+            }
+        })?;
+        let rem = inner.finalize()?;
+        if !rem.is_empty() {
+            return Err(TemplateError::Codec(format!(
+                "unexpected {} trailing byte(s) in postcard",
+                rem.len()
+            )));
+        }
+        Ok(val)
     }
 
-    struct DepthState {
-        depth: Cell<usize>,
-        max_depth: usize,
-        exceeded: Cell<bool>,
+    struct State(Cell<usize>, usize, Cell<bool>);
+    struct Guard<'a>(&'a State);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            self.0.0.set(self.0.0.get().saturating_sub(1));
+        }
     }
-
-    impl DepthState {
-        fn enter<E: de::Error>(&self) -> Result<DepthGuard<'_>, E> {
-            let cur = self.depth.get();
-            if cur >= self.max_depth {
-                self.exceeded.set(true);
+    impl State {
+        fn enter<E: de::Error>(&self) -> Result<Guard<'_>, E> {
+            let cur = self.0.get();
+            if cur >= self.1 {
+                self.2.set(true);
                 return Err(de::Error::custom("postcard nesting depth exceeded"));
             }
-            self.depth.set(cur + 1);
-            Ok(DepthGuard(self))
+            self.0.set(cur + 1);
+            Ok(Guard(self))
         }
     }
-
-    struct DepthGuard<'a>(&'a DepthState);
-    impl Drop for DepthGuard<'_> {
-        fn drop(&mut self) {
-            self.0.depth.set(self.0.depth.get().saturating_sub(1));
-        }
-    }
-
-    struct DepthDeser<'a, D> {
-        inner: D,
-        state: &'a DepthState,
-    }
-    struct DepthVisitor<'a, V> {
-        visitor: V,
-        state: &'a DepthState,
-    }
-    struct DepthAccess<'a, A> {
-        inner: A,
-        state: &'a DepthState,
-    }
-    struct DepthSeed<'a, T> {
-        seed: T,
-        state: &'a DepthState,
-    }
-
-    macro_rules! fwd_deser_leaf {
-        ($($method:ident($($arg:ident: $ty:ty),*)),* $(,)?) => {
-            $(fn $method<V: Visitor<'de>>(self, $($arg: $ty,)* visitor: V) -> Result<V::Value, Self::Error> {
-                self.inner.$method($($arg,)* visitor)
-            })*
+    struct Wrap<'a, T>(T, &'a State);
+    macro_rules! impl_wrap {
+        (dl: $($m:ident($($a:ident: $t:ty),*)),*; dn: $($nm:ident($($na:ident: $nt:ty),*)),*; vv: $($vm:ident($($va:ident: $vt:ty)?)),*; vw: $($wm:ident<$wb:ident>),*) => {
+            impl<'a, 'de, D: Deserializer<'de>> Deserializer<'de> for Wrap<'a, D> {
+                type Error = D::Error;
+                fn is_human_readable(&self) -> bool { self.0.is_human_readable() }
+                $(fn $m<V: Visitor<'de>>(self, $($a: $t,)* v: V) -> Result<V::Value, Self::Error> { self.0.$m($($a,)* v) })*
+                $(fn $nm<V: Visitor<'de>>(self, $($na: $nt,)* v: V) -> Result<V::Value, Self::Error> { let _g = self.1.enter::<Self::Error>()?; self.0.$nm($($na,)* Wrap(v, self.1)) })*
+            }
+            impl<'a, 'de, V: Visitor<'de>> Visitor<'de> for Wrap<'a, V> {
+                type Value = V::Value;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { self.0.expecting(f) }
+                $(fn $vm<E: de::Error>(self $(, $va: $vt)?) -> Result<Self::Value, E> { self.0.$vm($($va)?) })*
+                $(fn $wm<T: $wb<'de>>(self, x: T) -> Result<Self::Value, T::Error> { self.0.$wm(Wrap(x, self.1)) })*
+            }
+            impl<'a, 'de, A: SeqAccess<'de>> SeqAccess<'de> for Wrap<'a, A> {
+                type Error = A::Error;
+                fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, s: T) -> Result<Option<T::Value>, Self::Error> { self.0.next_element_seed(Wrap(s, self.1)) }
+                fn size_hint(&self) -> Option<usize> { self.0.size_hint() }
+            }
+            impl<'a, 'de, A: MapAccess<'de>> MapAccess<'de> for Wrap<'a, A> {
+                type Error = A::Error;
+                fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, s: K) -> Result<Option<K::Value>, Self::Error> { self.0.next_key_seed(Wrap(s, self.1)) }
+                fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, s: V) -> Result<V::Value, Self::Error> { self.0.next_value_seed(Wrap(s, self.1)) }
+                fn next_entry_seed<K: DeserializeSeed<'de>, V: DeserializeSeed<'de>>(&mut self, k: K, v: V) -> Result<Option<(K::Value, V::Value)>, Self::Error> { self.0.next_entry_seed(Wrap(k, self.1), Wrap(v, self.1)) }
+                fn size_hint(&self) -> Option<usize> { self.0.size_hint() }
+            }
+            impl<'a, 'de, A: EnumAccess<'de>> EnumAccess<'de> for Wrap<'a, A> {
+                type Error = A::Error;
+                type Variant = Wrap<'a, A::Variant>;
+                fn variant_seed<V: DeserializeSeed<'de>>(self, s: V) -> Result<(V::Value, Self::Variant), Self::Error> { let (v, r) = self.0.variant_seed(Wrap(s, self.1))?; Ok((v, Wrap(r, self.1))) }
+            }
+            impl<'a, 'de, A: VariantAccess<'de>> VariantAccess<'de> for Wrap<'a, A> {
+                type Error = A::Error;
+                fn unit_variant(self) -> Result<(), Self::Error> { self.0.unit_variant() }
+                fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, s: T) -> Result<T::Value, Self::Error> { self.0.newtype_variant_seed(Wrap(s, self.1)) }
+                fn tuple_variant<V: Visitor<'de>>(self, l: usize, v: V) -> Result<V::Value, Self::Error> { self.0.tuple_variant(l, Wrap(v, self.1)) }
+                fn struct_variant<V: Visitor<'de>>(self, f: &'static [&'static str], v: V) -> Result<V::Value, Self::Error> { self.0.struct_variant(f, Wrap(v, self.1)) }
+            }
+            impl<'a, 'de, T: DeserializeSeed<'de>> DeserializeSeed<'de> for Wrap<'a, T> {
+                type Value = T::Value;
+                fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> { self.0.deserialize(Wrap(d, self.1)) }
+            }
         };
     }
-
-    macro_rules! fwd_deser_nest {
-        ($($method:ident($($arg:ident: $ty:ty),*)),* $(,)?) => {
-            $(fn $method<V: Visitor<'de>>(self, $($arg: $ty,)* visitor: V) -> Result<V::Value, Self::Error> {
-                let _guard = self.state.enter::<Self::Error>()?;
-                self.inner.$method($($arg,)* DepthVisitor { visitor, state: self.state })
-            })*
-        };
-    }
-
-    impl<'a, 'de, D: Deserializer<'de>> Deserializer<'de> for DepthDeser<'a, D> {
-        type Error = D::Error;
-        fn is_human_readable(&self) -> bool {
-            self.inner.is_human_readable()
-        }
-        fwd_deser_leaf!(
-            deserialize_bool(),
-            deserialize_i8(),
-            deserialize_i16(),
-            deserialize_i32(),
-            deserialize_i64(),
-            deserialize_i128(),
-            deserialize_u8(),
-            deserialize_u16(),
-            deserialize_u32(),
-            deserialize_u64(),
-            deserialize_u128(),
-            deserialize_f32(),
-            deserialize_f64(),
-            deserialize_char(),
-            deserialize_str(),
-            deserialize_string(),
-            deserialize_bytes(),
-            deserialize_byte_buf(),
-            deserialize_unit(),
-            deserialize_unit_struct(name: &'static str),
-            deserialize_identifier(),
-        );
-        fwd_deser_nest!(
-            deserialize_any(),
-            deserialize_option(),
-            deserialize_newtype_struct(name: &'static str),
-            deserialize_seq(),
-            deserialize_tuple(len: usize),
-            deserialize_tuple_struct(name: &'static str, len: usize),
-            deserialize_map(),
-            deserialize_struct(name: &'static str, fields: &'static [&'static str]),
-            deserialize_enum(name: &'static str, variants: &'static [&'static str]),
-            deserialize_ignored_any(),
-        );
-    }
-
-    macro_rules! fwd_visit {
-        ($($method:ident($($v:ident: $ty:ty)?)),* $(,)?) => {
-            $(fn $method<E: de::Error>(self $(, $v: $ty)?) -> Result<Self::Value, E> {
-                self.visitor.$method($($v)?)
-            })*
-        };
-    }
-
-    impl<'a, 'de, V: Visitor<'de>> Visitor<'de> for DepthVisitor<'a, V> {
-        type Value = V::Value;
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            self.visitor.expecting(f)
-        }
-        fwd_visit!(
-            visit_bool(v: bool),
-            visit_i8(v: i8),
-            visit_i16(v: i16),
-            visit_i32(v: i32),
-            visit_i64(v: i64),
-            visit_i128(v: i128),
-            visit_u8(v: u8),
-            visit_u16(v: u16),
-            visit_u32(v: u32),
-            visit_u64(v: u64),
-            visit_u128(v: u128),
-            visit_f32(v: f32),
-            visit_f64(v: f64),
-            visit_char(v: char),
-            visit_str(v: &str),
-            visit_borrowed_str(v: &'de str),
-            visit_string(v: String),
-            visit_bytes(v: &[u8]),
-            visit_borrowed_bytes(v: &'de [u8]),
-            visit_byte_buf(v: Vec<u8>),
-            visit_none(),
-            visit_unit(),
-        );
-        fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-            self.visitor.visit_some(DepthDeser {
-                inner: d,
-                state: self.state,
-            })
-        }
-        fn visit_newtype_struct<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-            self.visitor.visit_newtype_struct(DepthDeser {
-                inner: d,
-                state: self.state,
-            })
-        }
-        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
-            self.visitor.visit_seq(DepthAccess {
-                inner: seq,
-                state: self.state,
-            })
-        }
-        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-            self.visitor.visit_map(DepthAccess {
-                inner: map,
-                state: self.state,
-            })
-        }
-        fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
-            self.visitor.visit_enum(DepthAccess {
-                inner: data,
-                state: self.state,
-            })
-        }
-    }
-
-    impl<'a, 'de, A: SeqAccess<'de>> SeqAccess<'de> for DepthAccess<'a, A> {
-        type Error = A::Error;
-        fn next_element_seed<T: DeserializeSeed<'de>>(
-            &mut self,
-            seed: T,
-        ) -> Result<Option<T::Value>, Self::Error> {
-            self.inner.next_element_seed(DepthSeed {
-                seed,
-                state: self.state,
-            })
-        }
-        fn size_hint(&self) -> Option<usize> {
-            self.inner.size_hint()
-        }
-    }
-
-    impl<'a, 'de, A: MapAccess<'de>> MapAccess<'de> for DepthAccess<'a, A> {
-        type Error = A::Error;
-        fn next_key_seed<K: DeserializeSeed<'de>>(
-            &mut self,
-            seed: K,
-        ) -> Result<Option<K::Value>, Self::Error> {
-            self.inner.next_key_seed(DepthSeed {
-                seed,
-                state: self.state,
-            })
-        }
-        fn next_value_seed<V: DeserializeSeed<'de>>(
-            &mut self,
-            seed: V,
-        ) -> Result<V::Value, Self::Error> {
-            self.inner.next_value_seed(DepthSeed {
-                seed,
-                state: self.state,
-            })
-        }
-        fn next_entry_seed<K: DeserializeSeed<'de>, V: DeserializeSeed<'de>>(
-            &mut self,
-            kseed: K,
-            vseed: V,
-        ) -> Result<Option<(K::Value, V::Value)>, Self::Error> {
-            self.inner.next_entry_seed(
-                DepthSeed {
-                    seed: kseed,
-                    state: self.state,
-                },
-                DepthSeed {
-                    seed: vseed,
-                    state: self.state,
-                },
-            )
-        }
-        fn size_hint(&self) -> Option<usize> {
-            self.inner.size_hint()
-        }
-    }
-
-    impl<'a, 'de, A: EnumAccess<'de>> EnumAccess<'de> for DepthAccess<'a, A> {
-        type Error = A::Error;
-        type Variant = DepthAccess<'a, A::Variant>;
-        fn variant_seed<V: DeserializeSeed<'de>>(
-            self,
-            seed: V,
-        ) -> Result<(V::Value, Self::Variant), Self::Error> {
-            let (val, inner) = self.inner.variant_seed(DepthSeed {
-                seed,
-                state: self.state,
-            })?;
-            Ok((
-                val,
-                DepthAccess {
-                    inner,
-                    state: self.state,
-                },
-            ))
-        }
-    }
-
-    impl<'a, 'de, A: VariantAccess<'de>> VariantAccess<'de> for DepthAccess<'a, A> {
-        type Error = A::Error;
-        fn unit_variant(self) -> Result<(), Self::Error> {
-            self.inner.unit_variant()
-        }
-        fn newtype_variant_seed<T: DeserializeSeed<'de>>(
-            self,
-            seed: T,
-        ) -> Result<T::Value, Self::Error> {
-            self.inner.newtype_variant_seed(DepthSeed {
-                seed,
-                state: self.state,
-            })
-        }
-        fn tuple_variant<V: Visitor<'de>>(
-            self,
-            len: usize,
-            visitor: V,
-        ) -> Result<V::Value, Self::Error> {
-            self.inner.tuple_variant(
-                len,
-                DepthVisitor {
-                    visitor,
-                    state: self.state,
-                },
-            )
-        }
-        fn struct_variant<V: Visitor<'de>>(
-            self,
-            fields: &'static [&'static str],
-            visitor: V,
-        ) -> Result<V::Value, Self::Error> {
-            self.inner.struct_variant(
-                fields,
-                DepthVisitor {
-                    visitor,
-                    state: self.state,
-                },
-            )
-        }
-    }
-
-    impl<'a, 'de, T: DeserializeSeed<'de>> DeserializeSeed<'de> for DepthSeed<'a, T> {
-        type Value = T::Value;
-        fn deserialize<D: Deserializer<'de>>(self, inner: D) -> Result<Self::Value, D::Error> {
-            self.seed.deserialize(DepthDeser {
-                inner,
-                state: self.state,
-            })
-        }
-    }
+    impl_wrap!(
+        dl: deserialize_bool(), deserialize_i8(), deserialize_i16(), deserialize_i32(), deserialize_i64(), deserialize_i128(), deserialize_u8(), deserialize_u16(), deserialize_u32(), deserialize_u64(), deserialize_u128(), deserialize_f32(), deserialize_f64(), deserialize_char(), deserialize_str(), deserialize_string(), deserialize_bytes(), deserialize_byte_buf(), deserialize_unit(), deserialize_unit_struct(n: &'static str), deserialize_identifier();
+        dn: deserialize_any(), deserialize_option(), deserialize_newtype_struct(n: &'static str), deserialize_seq(), deserialize_tuple(l: usize), deserialize_tuple_struct(n: &'static str, l: usize), deserialize_map(), deserialize_struct(n: &'static str, f: &'static [&'static str]), deserialize_enum(n: &'static str, v: &'static [&'static str]), deserialize_ignored_any();
+        vv: visit_bool(v: bool), visit_i8(v: i8), visit_i16(v: i16), visit_i32(v: i32), visit_i64(v: i64), visit_i128(v: i128), visit_u8(v: u8), visit_u16(v: u16), visit_u32(v: u32), visit_u64(v: u64), visit_u128(v: u128), visit_f32(v: f32), visit_f64(v: f64), visit_char(v: char), visit_str(v: &str), visit_borrowed_str(v: &'de str), visit_string(v: String), visit_bytes(v: &[u8]), visit_borrowed_bytes(v: &'de [u8]), visit_byte_buf(v: Vec<u8>), visit_none(), visit_unit();
+        vw: visit_some<Deserializer>, visit_newtype_struct<Deserializer>, visit_seq<SeqAccess>, visit_map<MapAccess>, visit_enum<EnumAccess>
+    );
 }
 
-/// Native `postcard`-serializable value representation for frontmatter and component props.
 pub mod value {
-    use std::collections::HashMap;
-    use std::fmt::{self, Write as _};
-
+    use crate::{codec::from_postcard_bounded, error::TemplateError};
     use serde::{Deserialize, Serialize};
+    use std::{
+        collections::HashMap,
+        fmt::{self, Write as _},
+    };
 
-    use crate::codec::from_postcard_bounded;
-    use crate::error::TemplateError;
-
-    /// Dynamic template value shared between the frontmatter VM, compiled props, and `postcard` envelopes.
     #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
     pub enum TemplateValue {
         #[default]
@@ -660,234 +300,54 @@ pub mod value {
     }
 
     impl TemplateValue {
-        pub fn to_postcard(&self) -> Result<Vec<u8>, TemplateError> {
-            postcard::to_allocvec(self).map_err(TemplateError::from)
+        crate::m! {
+            pub fn to_postcard(&self) -> Result<Vec<u8>, TemplateError> { Ok(postcard::to_allocvec(self)?) }
+            pub fn from_postcard(b: &[u8]) -> Result<Self, TemplateError> { from_postcard_bounded(b) }
+            pub fn from_postcard_map(b: &[u8]) -> Result<HashMap<String, Self>, TemplateError> { from_postcard_bounded(b) }
+            pub fn is_truthy(&self) -> bool { match self { Self::Null => false, Self::Bool(b) => *b, Self::Int(n) => *n != 0, Self::Float(f) => *f != 0.0 && !f.is_nan(), Self::String(s) => !s.is_empty(), Self::List(v) => !v.is_empty(), Self::Map(m) => !m.is_empty() } }
+            pub fn to_display_string(&self) -> String { match self { Self::Null => String::new(), Self::Bool(b) => if *b { "true" } else { "false" }.to_owned(), Self::Int(n) => n.to_string(), Self::Float(f) => f.to_string(), Self::String(s) => s.clone(), _ => self.to_json_string() } }
+            pub fn to_json_string(&self) -> String { let mut s = String::new(); self.write_json(&mut s); s }
+            pub fn alloc_weight_capped(&self, cap: usize) -> usize { self.alloc_weight_bounded(cap).unwrap_or_else(|o| o) }
+            pub fn alloc_weight(&self) -> usize { self.alloc_weight_capped(usize::MAX) }
         }
-
-        pub fn from_postcard(bytes: &[u8]) -> Result<Self, TemplateError> {
-            from_postcard_bounded(bytes)
-        }
-
-        pub fn from_postcard_map(bytes: &[u8]) -> Result<HashMap<String, Self>, TemplateError> {
-            from_postcard_bounded(bytes)
-        }
-
-        #[inline]
-        pub fn is_truthy(&self) -> bool {
-            match self {
-                Self::Null => false,
-                Self::Bool(b) => *b,
-                Self::Int(n) => *n != 0,
-                Self::Float(f) => *f != 0.0 && !f.is_nan(),
-                Self::String(s) => !s.is_empty(),
-                Self::List(items) => !items.is_empty(),
-                Self::Map(entries) => !entries.is_empty(),
-            }
-        }
-
-        pub fn to_display_string(&self) -> String {
-            match self {
-                Self::Null => String::new(),
-                Self::Bool(b) => if *b { "true" } else { "false" }.to_owned(),
-                Self::Int(n) => n.to_string(),
-                Self::Float(f) => f.to_string(),
-                Self::String(s) => s.clone(),
-                Self::List(_) | Self::Map(_) => self.to_json_string(),
-            }
-        }
-
-        pub fn to_json_string(&self) -> String {
-            let mut out = String::new();
-            self.write_json(&mut out);
-            out
-        }
-
-        /// Appends compact RFC 8259 JSON iteratively (safe on deeply nested trees).
-        pub fn write_json(&self, out: &mut String) {
-            enum Frame<'a> {
-                List(std::slice::Iter<'a, TemplateValue>, bool),
-                Map(
-                    std::collections::hash_map::Iter<'a, String, TemplateValue>,
-                    bool,
-                ),
-            }
-
-            if !matches!(self, Self::List(_) | Self::Map(_)) {
-                write_json_scalar(self, out);
-                return;
-            }
-
-            let mut stack: Vec<Frame<'_>> = Vec::with_capacity(8);
-            let mut cur = self;
-            loop {
-                match cur {
-                    Self::List(items) => {
-                        out.push('[');
-                        stack.push(Frame::List(items.iter(), true));
-                    }
-                    Self::Map(entries) => {
-                        out.push('{');
-                        stack.push(Frame::Map(entries.iter(), true));
-                    }
-                    scalar => write_json_scalar(scalar, out),
-                }
-                loop {
-                    match stack.last_mut() {
-                        None => return,
-                        Some(Frame::List(iter, first)) => {
-                            if let Some(item) = iter.next() {
-                                if !std::mem::replace(first, false) {
-                                    out.push(',');
-                                }
-                                cur = item;
-                                break;
-                            }
-                            out.push(']');
-                            stack.pop();
-                        }
-                        Some(Frame::Map(iter, first)) => {
-                            if let Some((k, v)) = iter.next() {
-                                if !std::mem::replace(first, false) {
-                                    out.push(',');
-                                }
-                                write_json_string(k, out);
-                                out.push(':');
-                                cur = v;
-                                break;
-                            }
-                            out.push('}');
-                            stack.pop();
-                        }
+        crate::m! {
+            pub const fn type_name(&self) -> &'static str { match self { Self::Null => "null", Self::Bool(_) => "bool", Self::Int(_) => "int", Self::Float(_) => "float", Self::String(_) => "string", Self::List(_) => "list", Self::Map(_) => "map" } }
+            pub fn write_json(&self, out: &mut String) {
+                enum F<'a> { Val(&'a TemplateValue), Raw(&'static str), Key(&'a str) }
+                let mut st = vec![F::Val(self)];
+                while let Some(fr) = st.pop() {
+                    match fr {
+                        F::Raw(s) => out.push_str(s),
+                        F::Key(k) => { write_json_str(k, out); out.push(':'); }
+                        F::Val(Self::Null) => out.push_str("null"),
+                        F::Val(Self::Bool(b)) => out.push_str(if *b { "true" } else { "false" }),
+                        F::Val(Self::Int(n)) => { let _ = write!(out, "{n}"); }
+                        F::Val(Self::Float(f)) if f.is_finite() => { let _ = write!(out, "{f}"); }
+                        F::Val(Self::Float(_)) => out.push_str("null"),
+                        F::Val(Self::String(s)) => write_json_str(s, out),
+                        F::Val(Self::List(v)) => { out.push('['); st.push(F::Raw("]")); for (i, x) in v.iter().enumerate().rev() { st.push(F::Val(x)); if i > 0 { st.push(F::Raw(",")); } } }
+                        F::Val(Self::Map(m)) => { out.push('{'); st.push(F::Raw("}")); let mut ent: Vec<_> = m.iter().collect(); ent.sort_unstable_by(|a, b| a.0.cmp(b.0)); for (i, (k, v)) in ent.into_iter().enumerate().rev() { st.push(F::Val(v)); st.push(F::Key(k)); if i > 0 { st.push(F::Raw(",")); } } }
                     }
                 }
             }
-        }
-
-        #[inline]
-        pub const fn type_name(&self) -> &'static str {
-            match self {
-                Self::Null => "null",
-                Self::Bool(_) => "bool",
-                Self::Int(_) => "int",
-                Self::Float(_) => "float",
-                Self::String(_) => "string",
-                Self::List(_) => "list",
-                Self::Map(_) => "map",
-            }
-        }
-
-        /// Non-recursive deep allocation weight with early exit once `total > limit`.
-        pub fn alloc_weight_bounded(&self, limit: usize) -> Result<usize, usize> {
-            let add = |total: &mut usize, n: usize| -> Result<(), usize> {
-                *total = total.saturating_add(n);
-                if *total > limit { Err(*total) } else { Ok(()) }
-            };
-            match self {
-                Self::Null | Self::Bool(_) | Self::Int(_) | Self::Float(_) => {
-                    let mut t = 0;
-                    add(&mut t, 1)?;
-                    return Ok(t);
-                }
-                Self::String(s) => {
-                    let mut t = 0;
-                    add(&mut t, s.len().max(1))?;
-                    return Ok(t);
-                }
-                Self::List(_) | Self::Map(_) => {}
-            }
-
-            let mut total = 0usize;
-            let mut stack = vec![self];
-            while let Some(node) = stack.pop() {
-                match node {
-                    Self::Null | Self::Bool(_) | Self::Int(_) | Self::Float(_) => {
-                        add(&mut total, 1)?
-                    }
-                    Self::String(s) => add(&mut total, s.len().max(1))?,
-                    Self::List(items) => {
-                        add(&mut total, 1)?;
-                        stack.extend(items);
-                    }
-                    Self::Map(entries) => {
-                        add(&mut total, 1)?;
-                        for (k, v) in entries {
-                            add(&mut total, k.len().max(1))?;
-                            stack.push(v);
-                        }
-                    }
-                }
-            }
-            Ok(total)
-        }
-
-        #[inline]
-        pub fn alloc_weight_capped(&self, cap: usize) -> usize {
-            self.alloc_weight_bounded(cap).unwrap_or_else(|over| over)
-        }
-
-        pub fn alloc_weight(&self) -> usize {
-            self.alloc_weight_capped(usize::MAX)
+            pub fn alloc_weight_bounded(&self, limit: usize) -> Result<usize, usize> { let (mut total, mut st) = (0usize, vec![self]); while let Some(node) = st.pop() { let add = match node { Self::Null | Self::Bool(_) | Self::Int(_) | Self::Float(_) => 1, Self::String(s) => s.len().max(1), Self::List(v) => { st.extend(v); 1 } Self::Map(m) => m.iter().fold(1usize, |w, (k, v)| { st.push(v); w.saturating_add(k.len().max(1)) }) }; total = total.saturating_add(add); if total > limit { return Err(total); } } Ok(total) }
         }
     }
 
-    fn write_json_scalar(val: &TemplateValue, out: &mut String) {
-        match val {
-            TemplateValue::Null => out.push_str("null"),
-            TemplateValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            TemplateValue::Int(n) => {
-                let _ = write!(out, "{n}");
-            }
-            TemplateValue::Float(f) if f.is_finite() => {
-                let _ = write!(out, "{f}");
-            }
-            TemplateValue::Float(_) => out.push_str("null"),
-            TemplateValue::String(s) => write_json_string(s, out),
-            TemplateValue::List(_) | TemplateValue::Map(_) => {}
-        }
+    crate::m! {
+        fn write_json_str(s: &str, out: &mut String) { out.push('"'); for c in s.chars() { match c { '"' => out.push_str("\\\""), '\\' => out.push_str("\\\\"), '\x08' => out.push_str("\\b"), '\x0c' => out.push_str("\\f"), '\n' => out.push_str("\\n"), '\r' => out.push_str("\\r"), '\t' => out.push_str("\\t"), c if (c as u32) < 0x20 => { let _ = write!(out, "\\u{:04x}", c as u32); } c => out.push(c) } } out.push('"'); }
     }
-
-    fn write_json_string(s: &str, out: &mut String) {
-        out.push('"');
-        for ch in s.chars() {
-            match ch {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
-                '\x08' => out.push_str("\\b"),
-                '\x0c' => out.push_str("\\f"),
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                c if (c as u32) < 0x20 => {
-                    let _ = write!(out, "\\u{:04x}", c as u32);
-                }
-                c => out.push(c),
-            }
-        }
-        out.push('"');
-    }
-
     impl fmt::Display for TemplateValue {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.write_str(&self.to_display_string())
         }
     }
-
     macro_rules! impl_from_tv {
-        ($($ty:ty => |$v:ident| $body:expr),* $(,)?) => {
-            $(impl From<$ty> for TemplateValue {
-                fn from($v: $ty) -> Self { $body }
-            })*
-        };
+        ($($ty:ty => |$v:ident| $body:expr),* $(,)?) => { $(impl From<$ty> for TemplateValue { fn from($v: $ty) -> Self { $body } })* };
     }
-
     impl_from_tv!(
-        bool => |v| Self::Bool(v),
-        i64 => |v| Self::Int(v),
-        i32 => |v| Self::Int(i64::from(v)),
-        f64 => |v| Self::Float(v),
-        String => |v| Self::String(v),
-        &str => |v| Self::String(v.to_owned()),
-        Vec<TemplateValue> => |v| Self::List(v),
-        HashMap<String, TemplateValue> => |v| Self::Map(v),
+        bool => |v| Self::Bool(v), i64 => |v| Self::Int(v), i32 => |v| Self::Int(i64::from(v)),
+        f64 => |v| Self::Float(v), String => |v| Self::String(v), &str => |v| Self::String(v.to_owned()),
+        Vec<TemplateValue> => |v| Self::List(v), HashMap<String, TemplateValue> => |v| Self::Map(v),
     );
 }

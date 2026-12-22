@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use cordis_core::integrity::{IntegrityError, MlDsa65Keypair, blake3_hash};
 use cordis_template::{
-    BytecodeCache, CacheUpdateOutcome, CompiledTemplate, PropSchema, RenderContext,
-    SignedTemplateBundle, TemplateCache, TemplateCompiler, TemplateConfig, TemplateError,
-    TemplateService, TemplateValue, VmLimits, render_to_string,
+    CacheUpdateOutcome, CompiledTemplate, PropSchema, RenderContext, SignedTemplateBundle,
+    TemplateCache, TemplateCompiler, TemplateConfig, TemplateError, TemplateService, TemplateValue,
+    render_to_string,
 };
 
 // ===========================================================================
@@ -86,10 +86,10 @@ fn cache_deduplication_transitive_invalidation_cycles_unchanged_skip_and_ledger(
     assert!(!evicted.contains(&footer_id));
     assert!(!evicted.contains(&about_id));
 
-    // Button is re-warmed after reload; Card & Home are evicted; Footer & About remain warm
+    // Button is re-warmed and Card & Home are atomically recompiled; Footer & About remain warm
     assert!(cache.get_by_id(button_id).is_some());
-    assert!(cache.get_by_id(card_id).is_none());
-    assert!(cache.get_by_id(home_id).is_none());
+    assert!(cache.get_by_id(card_id).is_some());
+    assert!(cache.get_by_id(home_id).is_some());
     assert!(cache.get_by_id(footer_id).is_some());
     assert!(cache.get_by_id(about_id).is_some());
 
@@ -163,8 +163,12 @@ fn ml_dsa_65_signed_postcard_bundle_verification_and_tamper_rejection() {
 
     // 4. Reject tampered payload with recomputed digest (ML-DSA-65 signature invalid)
     let mut forged_digest = tampered_payload;
-    forged_digest.digest =
-        SignedTemplateBundle::compute_digest(&forged_digest.path, &forged_digest.payload);
+    forged_digest.digest = SignedTemplateBundle::compute_digest(
+        forged_digest.version,
+        &forged_digest.key_id,
+        &forged_digest.path,
+        &forged_digest.payload,
+    );
     assert!(matches!(
         cache.load_signed_bundle(&forged_digest),
         Err(TemplateError::Integrity(IntegrityError::VerificationFailed))
@@ -182,8 +186,12 @@ fn ml_dsa_65_signed_postcard_bundle_verification_and_tamper_rejection() {
 
     // 6. Reject path-substitution with recomputed digest: triggers VerificationFailed
     let mut substituted_forged = substituted_path;
-    substituted_forged.digest =
-        SignedTemplateBundle::compute_digest(&substituted_forged.path, &substituted_forged.payload);
+    substituted_forged.digest = SignedTemplateBundle::compute_digest(
+        substituted_forged.version,
+        &substituted_forged.key_id,
+        &substituted_forged.path,
+        &substituted_forged.payload,
+    );
     assert!(matches!(
         cache.load_signed_bundle(&substituted_forged),
         Err(TemplateError::Integrity(IntegrityError::VerificationFailed))
@@ -545,10 +553,16 @@ async fn template_watcher_refreshes_and_removes_live_component_snapshots() {
         kind: WatchEventKind::Remove,
     });
 
-    let rem_ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
-        .await
-        .expect("timed out waiting for Remove invalidation")
-        .expect("channel open");
+    let rem_ev = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let ev = rx.recv().await.expect("channel open");
+            if ev.kind == WatchEventKind::Remove {
+                break ev;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for Remove invalidation");
     assert_eq!(rem_ev.kind, WatchEventKind::Remove);
     assert_eq!(rem_ev.path, Path::new(card_path));
 
@@ -709,8 +723,8 @@ fn automatic_lexical_import_dependencies_across_compile_reload_and_signed_bundle
     assert!(evicted.contains(&layout_id));
     assert!(!evicted.contains(&about_id));
     assert!(cache.get_by_id(child_id).is_some());
-    assert!(cache.get_by_id(home_id).is_none());
-    assert!(cache.get_by_id(layout_id).is_none());
+    assert!(cache.get_by_id(home_id).is_some());
+    assert!(cache.get_by_id(layout_id).is_some());
     assert!(cache.get_by_id(about_id).is_some());
 
     // 2. Reloading Home without the import removes the old dependency edge
@@ -813,43 +827,9 @@ fn direct_cache_reload_propagates_child_updates_and_render_context_is_cow_o1() {
 }
 
 #[test]
-fn bytecode_cache_enforces_o1_fifo_eviction_bound_across_frontmatter_edits() {
-    use cordis_template::DEFAULT_BYTECODE_CACHE_CAPACITY;
-
-    let default_cache = BytecodeCache::new();
-    assert_eq!(default_cache.max_entries(), DEFAULT_BYTECODE_CACHE_CAPACITY);
-
-    let bounded = BytecodeCache::with_max_entries(3);
-    assert_eq!(bounded.max_entries(), 3);
-    let limits = VmLimits::default();
-
-    let mut hashes = Vec::new();
-    for i in 0..5 {
-        let chunk = bounded
-            .get_or_compile(&format!("const v = {i};"), &limits)
-            .expect("compile frontmatter");
-        hashes.push(chunk.hash);
-        assert!(bounded.len() <= 3);
-    }
-    assert_eq!(bounded.len(), 3);
-    // Oldest two (0, 1) evicted in FIFO order; newest three (2, 3, 4) retained
-    assert!(bounded.get(&hashes[0]).is_none());
-    assert!(bounded.get(&hashes[1]).is_none());
-    assert!(bounded.get(&hashes[2]).is_some());
-    assert!(bounded.get(&hashes[3]).is_some());
-    assert!(bounded.get(&hashes[4]).is_some());
-
-    // Shrinking max_entries immediately evicts oldest remaining entry (2)
-    bounded.set_max_entries(2);
-    assert_eq!(bounded.max_entries(), 2);
-    assert_eq!(bounded.len(), 2);
-    assert!(bounded.get(&hashes[2]).is_none());
-    assert!(bounded.get(&hashes[3]).is_some());
-    assert!(bounded.get(&hashes[4]).is_some());
-
-    // Repeated frontmatter reloads through TemplateService stay bounded by BytecodeCache limit
+fn template_service_enforces_cache_eviction_bound_across_frontmatter_edits() {
     let service = TemplateService::new();
-    service.bytecode_cache().set_max_entries(3);
+    service.cache().write().unwrap().set_max_artifacts(Some(3));
     for i in 0..10 {
         let src = format!("---\nconst step = {i};\n---\n<p>{{step}}</p>");
         service
@@ -858,9 +838,12 @@ fn bytecode_cache_enforces_o1_fifo_eviction_bound_across_frontmatter_edits() {
             .unwrap()
             .reload_source("pages/hot.cordis", &src)
             .expect("reload hot");
-        assert!(service.bytecode_cache().len() <= 3);
+        assert!(service.cache().read().unwrap().artifact_count() <= 3);
     }
-    assert_eq!(service.bytecode_cache().len(), 3);
+    let rendered = service
+        .render("pages/hot.cordis", &HashMap::new())
+        .expect("render hot");
+    assert_eq!(rendered.html, "<p>9</p>");
 }
 
 #[test]

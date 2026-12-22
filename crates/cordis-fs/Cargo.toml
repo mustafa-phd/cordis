@@ -1,6 +1,6 @@
 [package]
 name = "cordis-fs"
-description = "Virtual filesystem core, local/memory providers, conformance suite, path normalization, range slicing, atomic writes, conditional versioning, and watcher routing for Cordis"
+description = "Virtual filesystem core, local/memory providers, path normalization, range slicing, atomic writes, conditional versioning, and watcher routing for Cordis"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,7 +11,6 @@ repository.workspace = true
 default = ["local", "memory"]
 local = ["dep:notify", "dep:libc"]
 memory = []
-conformance = []
 
 [dependencies]
 cordis-core = { path = "../cordis-core" }
@@ -28,7 +27,6 @@ tokio = { workspace = true, features = ["fs", "io-util", "rt", "sync", "time"] }
 libc = { workspace = true, optional = true }
 
 [dev-dependencies]
-cordis-fs = { path = ".", default-features = false, features = ["conformance"] }
 postcard = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
@@ -36,11 +34,11 @@ tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt", "rt-mul
 
 [[test]]
 name = "local_conformance"
-required-features = ["local", "conformance"]
+required-features = ["local"]
 
 [[test]]
 name = "memory_conformance"
-required-features = ["memory", "conformance"]
+required-features = ["memory"]
 
 [lints.rust]
 unsafe_code = "deny"

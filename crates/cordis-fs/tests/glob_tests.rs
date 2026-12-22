@@ -164,44 +164,30 @@ fn adversarial_repeated_brace_groups_compile_linearly_and_match_fast() {
 }
 
 #[test]
-fn glob_matcher_enforces_depth_length_and_state_limits() {
-    // Nesting depth > MAX_BRACE_DEPTH returns MaxBraceDepthExceeded.
-    let deep = format!(
-        "{}a{}",
-        "{".repeat(MAX_BRACE_DEPTH + 1),
-        "}".repeat(MAX_BRACE_DEPTH + 1)
-    );
+fn glob_matcher_enforces_depth_and_expansion_limits() {
+    // Nesting depth > 16 returns NestedBraceTooDeep.
+    let deep = format!("{}a{}", "{".repeat(17), "}".repeat(17));
     assert!(matches!(
         GlobMatcher::try_new(std::slice::from_ref(&deep)),
-        Err(GlobError::MaxBraceDepthExceeded { .. })
+        Err(GlobError::NestedBraceTooDeep { .. })
     ));
     // GlobMatcher::new skips over-limit patterns safely while preserving valid ones.
     let safe = GlobMatcher::new(&[deep, "*.rs".to_owned()]);
     assert!(safe.is_match("lib.rs"));
     assert!(!safe.is_match("a"));
 
-    // Pattern length > MAX_PATTERN_BYTES returns PatternTooLong.
-    let too_long = "a".repeat(MAX_PATTERN_BYTES + 1);
-    assert!(matches!(
-        GlobMatcher::try_new(&[too_long]),
-        Err(GlobError::PatternTooLong { .. })
-    ));
-
-    // Automaton state budget > MAX_AUTOMATON_STATES returns MaxStatesExceeded.
+    // Automaton state budget > 4096 returns PatternTooComplex.
     let many_patterns: Vec<String> = (0..100)
         .map(|i| format!("prefix_{i}_{}*suffix", "x".repeat(50)))
         .collect();
     assert!(matches!(
         GlobMatcher::try_new(&many_patterns),
-        Err(GlobError::MaxStatesExceeded { .. })
+        Err(GlobError::PatternTooComplex { .. })
     ));
-    let safe_many = GlobMatcher::new(&many_patterns);
-    assert!(safe_many.is_match(&format!("prefix_0_{}mid_suffix", "x".repeat(50))));
 }
 
 #[test]
 fn glob_matcher_literal_fast_path_and_brace_edge_cases() {
-    // Pure literal patterns stay in the O(1) HashSet with no NFA allocated.
     let lit_only = GlobMatcher::try_new(&[
         "exact/path.txt".to_owned(),
         "/leading/literal.md".to_owned(),
@@ -209,8 +195,6 @@ fn glob_matcher_literal_fast_path_and_brace_edge_cases() {
         r"\{literal,brace\}.txt".to_owned(),
     ])
     .unwrap();
-    assert!(!lit_only.debug_has_nfa());
-    assert_eq!(lit_only.debug_literal_count(), 4);
     assert!(lit_only.is_match("exact/path.txt"));
     assert!(lit_only.is_match("leading/literal.md"));
     assert!(lit_only.is_match("escaped*star.txt"));

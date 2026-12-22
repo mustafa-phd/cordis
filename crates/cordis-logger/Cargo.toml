@@ -1,6 +1,6 @@
 [package]
 name = "cordis-logger"
-description = "Structured logging service with deterministic ANSI palette hashing, printf formatting, bounded buffering, and exporter failure suppression"
+description = "Structured logging service with hierarchical filtering, bounded ring buffering, console/file exporters, and exporter failure suppression"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,14 +10,10 @@ repository.workspace = true
 [dependencies]
 postcard = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cordis-env = { path = "../cordis-env" }
-tokio = { workspace = true, features = ["rt"] }
-
-[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-sonic-rs = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]
 workspace = true

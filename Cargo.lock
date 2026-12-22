@@ -411,7 +411,6 @@ dependencies = [
  "cordis-core",
  "cordis-env",
  "cordis-fs",
- "cordis-hmr",
  "cordis-http",
  "cordis-include",
  "cordis-logger",
@@ -422,17 +421,18 @@ dependencies = [
  "cordis-ssr",
  "cordis-template",
  "cordis-timer",
- "create-cordis",
  "futures-util",
  "getrandom 0.4.4",
+ "libc",
  "ntex",
  "postcard",
  "serde",
- "sonic-rs",
+ "serde_json",
  "tokio",
  "toml",
  "url",
  "wat",
+ "zeroize",
 ]
 
 [[package]]
@@ -455,7 +455,6 @@ dependencies = [
  "postcard",
  "serde",
  "serde_json",
- "sonic-rs",
 ]
 
 [[package]]
@@ -463,7 +462,6 @@ name = "cordis-fs"
 version = "0.1.0"
 dependencies = [
  "cordis-core",
- "cordis-fs",
  "cordis-package-sdk",
  "futures-util",
  "libc",
@@ -472,22 +470,6 @@ dependencies = [
  "serde",
  "tokio",
  "url",
-]
-
-[[package]]
-name = "cordis-hmr"
-version = "0.1.0"
-dependencies = [
- "cordis-core",
- "cordis-fs",
- "cordis-package-wasm",
- "futures-util",
- "getrandom 0.4.4",
- "ntex",
- "serde",
- "tokio",
- "url",
- "wat",
 ]
 
 [[package]]
@@ -543,8 +525,7 @@ dependencies = [
  "cordis-env",
  "postcard",
  "serde",
- "sonic-rs",
- "tokio",
+ "serde_json",
 ]
 
 [[package]]
@@ -626,7 +607,6 @@ dependencies = [
  "postcard",
  "serde",
  "serde_json",
- "sonic-rs",
 ]
 
 [[package]]
@@ -638,8 +618,6 @@ dependencies = [
  "memchr",
  "postcard",
  "serde",
- "serde_json",
- "sonic-rs",
  "tokio",
 ]
 
@@ -871,14 +849,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
 dependencies = [
  "cfg-if",
-]
-
-[[package]]
-name = "create-cordis"
-version = "0.1.0"
-dependencies = [
- "postcard",
- "serde",
 ]
 
 [[package]]

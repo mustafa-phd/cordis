@@ -1,11 +1,12 @@
 #![cfg(not(target_arch = "wasm32"))]
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use cordis_fs::entry::{EntryType, Stats, TransferOptions, WriteResult};
+use cordis_fs::entry::{EntryType, Stats, TransferOptions, WriteOptions, WriteResult};
 use cordis_fs::error::{FsError, FsErrorCode, FsResult};
-use cordis_fs::provider::{BoxFuture, ByteStream, FsProvider, SupportedOps};
-use cordis_fs::write::reserve_file;
+use cordis_fs::fs::Fs;
+use cordis_fs::provider::{BoxFuture, ByteStream, Capabilities, FsProvider, SupportedOps};
 use url::Url;
 
 struct InterceptDeniedRemoveProvider {
@@ -13,10 +14,18 @@ struct InterceptDeniedRemoveProvider {
 }
 
 impl FsProvider for InterceptDeniedRemoveProvider {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            exclusive: true,
+            ..Capabilities::default()
+        }
+    }
+
     fn supported_ops(&self) -> SupportedOps {
         SupportedOps {
             write: true,
             stat: true,
+            rename: true,
             remove: true,
             ..SupportedOps::default()
         }
@@ -37,11 +46,21 @@ impl FsProvider for InterceptDeniedRemoveProvider {
                 entry_type: EntryType::File,
                 size: 0,
                 mtime_ms: 0,
-                mode: Some(0o444),
+                mode: Some(0o644),
                 ino: None,
                 dev: None,
                 version: None,
             })
+        })
+    }
+
+    fn rename(&self, url: Url, _dest: Url) -> BoxFuture<'_, FsResult<()>> {
+        Box::pin(async move {
+            Err(FsError::new(
+                FsErrorCode::Unknown,
+                Some(url),
+                "simulated rename failure",
+            ))
         })
     }
 
@@ -57,19 +76,25 @@ impl FsProvider for InterceptDeniedRemoveProvider {
 }
 
 #[tokio::test]
-async fn reserve_file_retries_cleanup_and_propagates_intercept_denied() {
-    let provider = InterceptDeniedRemoveProvider {
+async fn staged_atomic_write_attempts_temp_cleanup_on_rename_error() {
+    let provider = Arc::new(InterceptDeniedRemoveProvider {
         remove_calls: AtomicUsize::new(0),
-    };
-    let dest = Url::parse("mock:///dir/file.txt").unwrap();
-    let err = reserve_file(&dest, &provider, &|_| true, None)
+    });
+    let fs = Fs::new();
+    let _g = fs
+        .mount("mock:", Arc::clone(&provider) as Arc<dyn FsProvider>)
+        .unwrap();
+    let err = fs
+        .write_file(
+            "mock:///dir/file.txt",
+            b"data".as_slice(),
+            WriteOptions {
+                atomic: true,
+                ..Default::default()
+            },
+        )
         .await
-        .err()
-        .expect("expected InterceptDenied");
-    assert_eq!(err.code, FsErrorCode::InterceptDenied);
-    assert_eq!(
-        provider.remove_calls.load(Ordering::SeqCst),
-        2,
-        "expected initial remove + retained cleanup retry on InterceptDenied"
-    );
+        .unwrap_err();
+    assert_eq!(err.code, FsErrorCode::Unknown);
+    assert!(provider.remove_calls.load(Ordering::SeqCst) >= 1);
 }

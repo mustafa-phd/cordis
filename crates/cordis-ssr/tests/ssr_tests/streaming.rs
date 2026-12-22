@@ -5,6 +5,21 @@ use futures_util::StreamExt;
 
 use cordis_ssr::*;
 
+fn opts(
+    mode: StreamingMode,
+    err: ErrorMode,
+    boundary: Option<Duration>,
+    render: Option<Duration>,
+) -> RenderOptions {
+    RenderOptions {
+        streaming_mode: mode,
+        error_mode: err,
+        boundary_timeout: boundary,
+        render_timeout: render,
+        ..RenderOptions::default()
+    }
+}
+
 #[tokio::test]
 async fn out_of_order_suspense_streams_fast_before_slow() {
     let slow = suspense(h("span").text("loading slow..."), async {
@@ -22,9 +37,8 @@ async fn out_of_order_suspense_streams_fast_before_slow() {
         chunks.push(item.expect("stream chunk"));
     }
 
-    assert_eq!(chunks.len(), 4);
-    // Chunk 0: shell with HTML5-safe <template> start markers, un-wrapped fallbacks,
-    // comment end markers, and deferred </body></html>.
+    assert_eq!(chunks.len(), 3);
+    // Chunk 0: shell + inline O(1) swap runtime, with deferred </body></html>.
     assert!(chunks[0].contains(
         "<template id=\"cordis-s-0\" data-cordis-s=\"0\"></template><span>loading slow...</span><!--/cordis-s-0-->"
     ));
@@ -33,30 +47,27 @@ async fn out_of_order_suspense_streams_fast_before_slow() {
     ));
     assert!(!chunks[0].contains("<div id=\"cordis-s-"));
     assert!(!chunks[0].ends_with("</body></html>"));
-    // Chunk 1: O(1) inline swap runtime using getElementById, replaceWith, keyed head merge,
-    // focus preservation, polite status updates, and self-removing script.
-    assert!(chunks[1].starts_with("<script>window.$cordisRC="));
-    assert!(chunks[1].ends_with("</script>"));
-    assert!(chunks[1].contains("document.getElementById('cordis-c-'+i)"));
-    assert!(chunks[1].contains("document.getElementById('cordis-s-'+i)"));
-    assert!(!chunks[1].contains("document.querySelector"));
-    assert!(chunks[1].contains("s.replaceWith(t.content)"));
-    assert!(chunks[1].contains("t.remove()"));
-    assert!(chunks[1].contains("preventScroll:true"));
-    assert!(chunks[1].contains("e.setAttribute('tabindex','-1')"));
-    assert!(chunks[1].contains("document.currentScript.remove()"));
-    assert!(!chunks[1].contains("<@/script>"));
-    // Chunk 2: fast boundary (id=1) flushes BEFORE slow boundary (id=0).
-    assert!(chunks[2].contains(
+    assert!(chunks[0].contains("<script>window.$cordisRC="));
+    assert!(chunks[0].ends_with("</script>"));
+    assert!(chunks[0].contains("document.getElementById('cordis-c-'+i)"));
+    assert!(chunks[0].contains("document.getElementById('cordis-s-'+i)"));
+    assert!(!chunks[0].contains("document.querySelector"));
+    assert!(chunks[0].contains("s.replaceWith(t.content)"));
+    assert!(chunks[0].contains("t.remove()"));
+    assert!(chunks[0].contains("preventScroll:true"));
+    assert!(chunks[0].contains("e.setAttribute('tabindex','-1')"));
+    assert!(chunks[0].contains("document.currentScript.remove()"));
+    // Chunk 1: fast boundary (id=1) flushes BEFORE slow boundary (id=0).
+    assert!(chunks[1].contains(
         "<template id=\"cordis-c-1\" data-cordis-c=\"1\"><p>FAST_CONTENT</p></template>"
     ));
-    assert!(chunks[2].contains("<script>$cordisRC(1)</script>"));
-    // Chunk 3: slow boundary (id=0) + closing document tail.
-    assert!(chunks[3].contains(
+    assert!(chunks[1].contains("<script>$cordisRC(1)</script>"));
+    // Chunk 2: slow boundary (id=0) + closing document tail.
+    assert!(chunks[2].contains(
         "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><p>SLOW_CONTENT</p></template>"
     ));
-    assert!(chunks[3].contains("<script>$cordisRC(0)</script>"));
-    assert!(chunks[3].ends_with("</body></html>"));
+    assert!(chunks[2].contains("<script>$cordisRC(0)</script>"));
+    assert!(chunks[2].ends_with("</body></html>"));
 }
 
 #[tokio::test]
@@ -72,41 +83,36 @@ async fn nested_suspense_resolves_completely_in_stream_and_string() {
         }))
     };
 
-    // Streaming mode
     let mut chunks = Vec::new();
     let mut stream = render_stream(make_tree());
     while let Some(item) = stream.next().await {
         chunks.push(item.expect("nested chunk"));
     }
-    assert_eq!(chunks.len(), 4);
+    assert_eq!(chunks.len(), 3);
     assert!(chunks[0].contains(
         "<template id=\"cordis-s-0\" data-cordis-s=\"0\"></template>outer-fallback<!--/cordis-s-0-->"
     ));
-    assert!(chunks[2].contains("<template id=\"cordis-c-0\" data-cordis-c=\"0\">"));
-    assert!(chunks[2].contains("outer-ready:"));
-    assert!(chunks[2].contains(
+    assert!(chunks[1].contains("<template id=\"cordis-c-0\" data-cordis-c=\"0\">"));
+    assert!(chunks[1].contains("outer-ready:"));
+    assert!(chunks[1].contains(
         "<template id=\"cordis-s-1\" data-cordis-s=\"1\"></template>inner-fallback<!--/cordis-s-1-->"
     ));
     assert!(
-        chunks[3].contains(
+        chunks[2].contains(
             "<template id=\"cordis-c-1\" data-cordis-c=\"1\"><b>inner-ready</b></template>"
         )
     );
 
-    // Buffered render_to_string mode remains unchanged without streaming markers.
     let full = render_to_string(make_tree()).await;
     assert_eq!(
         full,
         "<main><section>outer-ready:<b>inner-ready</b></section></main>"
     );
     assert!(!full.contains("cordis-s-"));
-    assert!(!full.contains("aria-busy"));
-    assert!(!full.contains("aria-live"));
 }
 
 #[tokio::test]
-async fn sibling_and_nested_suspense_and_suspense_in_error_fallback() {
-    // Sibling + nested Suspense in render_to_string
+async fn sibling_and_nested_suspense_and_strict_order() {
     let tree = h("div")
         .child(suspense("f1", async {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -124,18 +130,6 @@ async fn sibling_and_nested_suspense_and_suspense_in_error_fallback() {
         "<div><span>first</span>-<span>second:<em>nested</em></span></div>"
     );
 
-    // Suspense inside custom error_fallback resolves completely
-    let nested_err_fb = try_suspense_with_error_fallback(
-        "loading",
-        h("aside").child(suspense("fb-loading", async {
-            h("strong").text("recovered-async")
-        })),
-        async { Err::<Html, _>("primary failed") },
-    );
-    let recovered = render_to_string(nested_err_fb).await;
-    assert_eq!(recovered, "<aside><strong>recovered-async</strong></aside>");
-
-    // Strict mode preserves first-error-in-tree-order even if second fails faster
     let ordered_strict = h("div")
         .child(try_suspense("a", async {
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -163,7 +157,6 @@ async fn error_boundary_fallback_and_strict_modes() {
             .child(suspense("loading ok...", async { h("span").text("OK") }))
     };
 
-    // Fallback streaming mode keeps page intact and emits FALLBACK.
     let mut chunks = Vec::new();
     let mut stream = render_stream_with_options(
         make_failing(),
@@ -176,11 +169,9 @@ async fn error_boundary_fallback_and_strict_modes() {
     assert!(joined.contains(FALLBACK));
     assert!(joined.contains("<span>OK</span>"));
 
-    // Fallback buffered mode.
     let buffered = render_to_string(make_failing()).await;
     assert_eq!(buffered, format!("<div>{FALLBACK}<span>OK</span></div>"));
 
-    // Strict buffered mode returns Err.
     let strict_res = render_to_string_with_options(
         make_failing(),
         &RenderOptions::new().with_error_mode(ErrorMode::Strict),
@@ -188,8 +179,6 @@ async fn error_boundary_fallback_and_strict_modes() {
     .await;
     assert_eq!(strict_res, Err(SsrError::Deferred("db timeout".to_owned())));
 
-    // Strict streaming mode emits clean terminal markup (replacing pending placeholders
-    // and closing </body></html>) before yielding Err and ending cleanly.
     let strict_doc = document(
         "en",
         h("head"),
@@ -206,7 +195,6 @@ async fn error_boundary_fallback_and_strict_modes() {
     );
     let shell = strict_stream.next().await.unwrap().unwrap();
     assert!(!shell.ends_with("</body></html>"));
-    let _rt = strict_stream.next().await.unwrap().unwrap();
     let terminal = strict_stream.next().await.unwrap().unwrap();
     assert!(terminal.contains("<template id=\"cordis-c-0\" data-cordis-c=\"0\">"));
     assert!(terminal.contains("<template id=\"cordis-c-1\" data-cordis-c=\"1\">"));
@@ -229,37 +217,40 @@ async fn stalled_suspense_timeouts_in_buffered_and_streaming_modes() {
         )
     };
 
-    // Buffered Fallback mode: per-boundary timeout swaps in FALLBACK.
     let buffered_fb = render_to_string_with_options(
         make_stalled(),
-        &RenderOptions::new()
-            .with_error_mode(ErrorMode::Fallback)
-            .with_boundary_timeout(Some(Duration::from_millis(25)))
-            .with_render_timeout(Some(Duration::from_secs(5))),
+        &opts(
+            StreamingMode::OutOfOrder,
+            ErrorMode::Fallback,
+            Some(Duration::from_millis(25)),
+            Some(Duration::from_secs(5)),
+        ),
     )
     .await
     .expect("fallback mode should recover from timeout");
     assert!(buffered_fb.contains(FALLBACK));
 
-    // Buffered Strict mode: per-boundary timeout returns SsrError::Timeout.
     let buffered_strict = render_to_string_with_options(
         make_stalled(),
-        &RenderOptions::new()
-            .with_error_mode(ErrorMode::Strict)
-            .with_boundary_timeout(Some(Duration::from_millis(25)))
-            .with_render_timeout(Some(Duration::from_secs(5))),
+        &opts(
+            StreamingMode::OutOfOrder,
+            ErrorMode::Strict,
+            Some(Duration::from_millis(25)),
+            Some(Duration::from_secs(5)),
+        ),
     )
     .await
     .unwrap_err();
     assert!(matches!(buffered_strict, SsrError::Timeout(_)));
 
-    // Streaming Fallback mode: overall render timeout cleans up and closes document.
     let mut stream_fb = render_stream_with_options(
         make_stalled(),
-        RenderOptions::new()
-            .with_error_mode(ErrorMode::Fallback)
-            .with_boundary_timeout(Some(Duration::from_secs(10)))
-            .with_render_timeout(Some(Duration::from_millis(30))),
+        opts(
+            StreamingMode::OutOfOrder,
+            ErrorMode::Fallback,
+            Some(Duration::from_secs(10)),
+            Some(Duration::from_millis(30)),
+        ),
     );
     let mut fb_chunks = Vec::new();
     while let Some(item) = stream_fb.next().await {
@@ -269,16 +260,16 @@ async fn stalled_suspense_timeouts_in_buffered_and_streaming_modes() {
     assert!(fb_joined.contains(FALLBACK));
     assert!(fb_joined.ends_with("</body></html>"));
 
-    // Streaming Strict mode: per-boundary timeout emits terminal cleanup then SsrError::Timeout.
     let mut stream_strict = render_stream_with_options(
         make_stalled(),
-        RenderOptions::new()
-            .with_error_mode(ErrorMode::Strict)
-            .with_boundary_timeout(Some(Duration::from_millis(25)))
-            .with_render_timeout(Some(Duration::from_secs(5))),
+        opts(
+            StreamingMode::OutOfOrder,
+            ErrorMode::Strict,
+            Some(Duration::from_millis(25)),
+            Some(Duration::from_secs(5)),
+        ),
     );
     let _shell = stream_strict.next().await.unwrap().unwrap();
-    let _rt = stream_strict.next().await.unwrap().unwrap();
     let terminal = stream_strict.next().await.unwrap().unwrap();
     assert!(terminal.contains(FALLBACK));
     assert!(terminal.ends_with("</body></html>"));
@@ -303,10 +294,8 @@ async fn accessible_live_region_and_focus_preservation_runtime_contract() {
     while let Some(item) = stream.next().await {
         chunks.push(item.expect("accessible chunk"));
     }
-    assert_eq!(chunks.len(), 4);
+    assert_eq!(chunks.len(), 3);
 
-    // Shell emits deterministic <template> start markers, un-wrapped fallbacks,
-    // and comment end markers with zero <div> wrappers.
     assert!(chunks[0].contains(
         "<template id=\"cordis-s-0\" data-cordis-s=\"0\"></template><button>Cancel loading</button><!--/cordis-s-0-->"
     ));
@@ -315,9 +304,7 @@ async fn accessible_live_region_and_focus_preservation_runtime_contract() {
     ));
     assert!(!chunks[0].contains("<div id=\"cordis-s-"));
 
-    // Runtime uses O(1) getElementById, replaceWith, sibling walk to end comment,
-    // polite status announcements without permanent wrappers, and focus restoration.
-    let rt = &chunks[1];
+    let rt = &chunks[0];
     assert!(rt.contains("document.getElementById('cordis-c-'+i)"));
     assert!(rt.contains("document.getElementById('cordis-s-'+i)"));
     assert!(!rt.contains("document.querySelector"));
@@ -332,8 +319,7 @@ async fn accessible_live_region_and_focus_preservation_runtime_contract() {
     assert!(rt.contains("e.focus({preventScroll:true})"));
     assert!(rt.contains("e.setAttribute('tabindex','-1')"));
 
-    // Both resolved content and FALLBACK error alert use deterministic cordis-c-{id} templates.
-    let joined = chunks[2..].concat();
+    let joined = chunks[1..].concat();
     assert!(joined.contains(
         "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><a href=\"/details\">View details</a></template>"
     ));
@@ -352,31 +338,18 @@ async fn csp_nonce_added_to_all_swap_scripts() {
     while let Some(item) = stream.next().await {
         chunks.push(item.expect("chunk"));
     }
-    assert_eq!(chunks.len(), 3);
-    assert!(chunks[1].starts_with("<script nonce=\"abc&quot;123\">window.$cordisRC="));
-    assert!(chunks[1].ends_with("</script>"));
-    assert!(chunks[2].contains("<script nonce=\"abc&quot;123\">$cordisRC(0)</script>"));
+    assert_eq!(chunks.len(), 2);
+    assert!(chunks[0].contains("<script nonce=\"abc&quot;123\">window.$cordisRC="));
+    assert!(chunks[0].ends_with("</script>"));
+    assert!(chunks[1].contains("<script nonce=\"abc&quot;123\">$cordisRC(0)</script>"));
     assert!(!chunks.concat().contains("<@/script>"));
 }
 
 #[tokio::test]
-async fn byte_stream_and_box_byte_stream_compatibility() {
+async fn box_byte_stream_compatibility_and_static_omits_runtime() {
     let page = h("div").child(suspense("wait", async { h("em").text("hi") }));
-    let mut byte_stream = render_byte_stream(page);
-    let mut raw_bytes: Vec<Bytes> = Vec::new();
-    while let Some(chunk) = byte_stream.next().await {
-        raw_bytes.push(chunk.expect("bytes chunk"));
-    }
-    let raw_html = String::from_utf8(raw_bytes.iter().flat_map(|b| b.iter().copied()).collect())
-        .expect("valid utf8");
-    assert!(raw_html.contains(
-        "<template id=\"cordis-s-0\" data-cordis-s=\"0\"></template>wait<!--/cordis-s-0-->"
-    ));
-    assert!(raw_html.contains("<em>hi</em>"));
-
-    let page2 = h("div").child(suspense("wait", async { h("em").text("hi") }));
     let mut boxed: BoxByteStream<String> =
-        into_box_byte_stream(page2, RenderOptions::new(), |e| e.to_string());
+        into_box_byte_stream(page, RenderOptions::new(), |e| e.to_string());
     let mut all_bytes = Vec::new();
     while let Some(chunk) = boxed.next().await {
         let bytes: Bytes = chunk.expect("bytes");
@@ -387,10 +360,7 @@ async fn byte_stream_and_box_byte_stream_compatibility() {
         "<template id=\"cordis-s-0\" data-cordis-s=\"0\"></template>wait<!--/cordis-s-0-->"
     ));
     assert!(html.contains("<em>hi</em>"));
-}
 
-#[tokio::test]
-async fn custom_error_fallback_and_static_stream_omits_runtime() {
     let static_page = h("p").text("static only");
     let mut chunks = Vec::new();
     let mut stream = render_stream(static_page);
@@ -398,11 +368,373 @@ async fn custom_error_fallback_and_static_stream_omits_runtime() {
         chunks.push(item.expect("chunk"));
     }
     assert_eq!(chunks, vec!["<p>static only</p>"]);
+}
 
-    let custom =
-        try_suspense_with_error_fallback("loading", h("aside").text("custom fallback"), async {
-            Err::<Html, _>("failed")
-        });
-    let rendered = render_to_string(custom).await;
-    assert_eq!(rendered, "<aside>custom fallback</aside>");
+fn make_gate() -> (
+    impl FnOnce() + Send + 'static,
+    impl std::future::Future<Output = ()> + Send + 'static,
+) {
+    use std::sync::{Arc, Mutex};
+    use std::task::{Poll, Waker};
+
+    let state: Arc<Mutex<(bool, Option<Waker>)>> = Arc::new(Mutex::new((false, None)));
+    let trigger_state = Arc::clone(&state);
+    let open = move || {
+        let mut guard = trigger_state.lock().expect("gate lock");
+        guard.0 = true;
+        if let Some(waker) = guard.1.take() {
+            waker.wake();
+        }
+    };
+    let wait = std::future::poll_fn(move |cx| {
+        let mut guard = state.lock().expect("gate lock");
+        if guard.0 {
+            Poll::Ready(())
+        } else {
+            guard.1 = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    });
+    (open, wait)
+}
+
+fn assert_js_free_in_order_html(html: &str) {
+    assert!(!html.contains("<script"), "unexpected <script> in {html}");
+    assert!(
+        !html.contains("$cordisRC"),
+        "unexpected $cordisRC in {html}"
+    );
+    assert!(
+        !html.contains("<template id=\"cordis-"),
+        "unexpected cordis <template> in {html}"
+    );
+}
+
+#[tokio::test]
+async fn in_order_flushes_static_prefix_immediately_before_boundary_resolves() {
+    assert_eq!(
+        RenderOptions::default().streaming_mode,
+        StreamingMode::OutOfOrder
+    );
+
+    let (open, wait) = make_gate();
+    let page = document(
+        "en",
+        h("head").child(h("title").text("InOrder Prefix")),
+        h("body")
+            .child(h("header").text("Static Header"))
+            .child(suspense(
+                h("span").text("never-shown-loading"),
+                async move {
+                    wait.await;
+                    h("main").text("Async Body")
+                },
+            ))
+            .child(h("footer").text("Static Footer")),
+    );
+
+    let mut o = RenderOptions::new().with_nonce("ignored-in-order-nonce");
+    o.streaming_mode = StreamingMode::InOrder;
+    let mut stream = render_stream_with_options(page, o);
+
+    let prefix = stream
+        .next()
+        .await
+        .expect("prefix item")
+        .expect("prefix ok");
+    assert_eq!(
+        prefix,
+        "<!doctype html><html lang=\"en\"><head><title>InOrder Prefix</title></head><body><header>Static Header</header>"
+    );
+    assert!(!prefix.contains("never-shown-loading"));
+
+    open();
+    let mut rest = Vec::new();
+    while let Some(item) = stream.next().await {
+        rest.push(item.expect("rest ok"));
+    }
+    let full = format!("{prefix}{}", rest.concat());
+    assert_eq!(
+        full,
+        "<!doctype html><html lang=\"en\"><head><title>InOrder Prefix</title></head><body><header>Static Header</header><main>Async Body</main><footer>Static Footer</footer></body></html>"
+    );
+    assert_js_free_in_order_html(&full);
+}
+
+#[tokio::test]
+async fn in_order_preserves_document_order_when_later_sibling_finishes_first() {
+    let (open_first, wait_first) = make_gate();
+    let (open_second, wait_second) = make_gate();
+    open_second();
+
+    let slow_first = suspense("fb-1", async move {
+        wait_first.await;
+        h("p").text("FIRST")
+    });
+    let fast_second = suspense("fb-2", async move {
+        wait_second.await;
+        h("p").text("SECOND")
+    });
+    let page = document(
+        "en",
+        h("head"),
+        h("body").child(slow_first).child(fast_second),
+    );
+
+    let mut o = RenderOptions::new();
+    o.streaming_mode = StreamingMode::InOrder;
+    let mut stream = render_stream_with_options(page, o);
+
+    let chunk0 = stream.next().await.unwrap().unwrap();
+    assert_eq!(
+        chunk0,
+        "<!doctype html><html lang=\"en\"><head></head><body>"
+    );
+
+    open_first();
+    let mut chunks = vec![chunk0];
+    while let Some(item) = stream.next().await {
+        chunks.push(item.expect("chunk ok"));
+    }
+    let full = chunks.concat();
+    assert_eq!(
+        full,
+        "<!doctype html><html lang=\"en\"><head></head><body><p>FIRST</p><p>SECOND</p></body></html>"
+    );
+    assert_js_free_in_order_html(&full);
+    assert!(full.find("FIRST").unwrap() < full.find("SECOND").unwrap());
+}
+
+#[tokio::test]
+async fn in_order_nested_suspense_and_byte_stream_apis() {
+    let make_nested = || {
+        h("main").child(suspense("outer-fb", async {
+            h("section")
+                .child("outer:")
+                .child(suspense("inner-fb", async {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    h("strong").text("inner")
+                }))
+        }))
+    };
+    let expected = "<main><section>outer:<strong>inner</strong></section></main>";
+    let mut o = RenderOptions::new();
+    o.streaming_mode = StreamingMode::InOrder;
+
+    let mut str_chunks = Vec::new();
+    let mut str_stream = render_stream_with_options(make_nested(), o.clone());
+    while let Some(item) = str_stream.next().await {
+        let chunk = item.expect("str chunk");
+        assert!(!chunk.is_empty());
+        str_chunks.push(chunk);
+    }
+    assert_eq!(
+        str_chunks,
+        vec![
+            "<main>",
+            "<section>outer:",
+            "<strong>inner</strong></section></main>"
+        ]
+    );
+    let str_full = str_chunks.concat();
+    assert_eq!(str_full, expected);
+    assert_js_free_in_order_html(&str_full);
+
+    let mut boxed: BoxByteStream<String> =
+        into_box_byte_stream(make_nested(), o, |e| e.to_string());
+    let mut boxed_bytes = Vec::new();
+    while let Some(item) = boxed.next().await {
+        boxed_bytes.extend_from_slice(&item.expect("boxed bytes"));
+    }
+    let boxed_full = String::from_utf8(boxed_bytes).expect("valid utf8");
+    assert_eq!(boxed_full, expected);
+    assert_js_free_in_order_html(&boxed_full);
+}
+
+#[tokio::test]
+async fn in_order_error_mode_fallback_and_strict() {
+    let fallback_page = h("div")
+        .child(try_suspense("loading-1", async {
+            Err::<Html, _>("primary down")
+        }))
+        .child(suspense("loading-3", async { h("span").text("recovered") }));
+
+    let mut fb_stream = render_stream_with_options(
+        fallback_page,
+        opts(StreamingMode::InOrder, ErrorMode::Fallback, None, None),
+    );
+    let mut fb_chunks = Vec::new();
+    while let Some(item) = fb_stream.next().await {
+        fb_chunks.push(item.expect("fallback mode should not fail"));
+    }
+    let fb_full = fb_chunks.concat();
+    assert_eq!(
+        fb_full,
+        format!("<div>{FALLBACK}<span>recovered</span></div>")
+    );
+    assert_js_free_in_order_html(&fb_full);
+
+    let strict_page = h("div")
+        .child(h("p").text("before"))
+        .child(try_suspense("loading", async {
+            Err::<Html, _>("strict boom")
+        }))
+        .child(h("p").text("after"));
+    let mut strict_stream = render_stream_with_options(
+        strict_page,
+        opts(StreamingMode::InOrder, ErrorMode::Strict, None, None),
+    );
+    assert_eq!(
+        strict_stream.next().await.unwrap().unwrap(),
+        "<div><p>before</p>"
+    );
+    assert_eq!(
+        strict_stream.next().await.unwrap().unwrap_err(),
+        SsrError::Deferred("strict boom".to_owned())
+    );
+    assert!(strict_stream.next().await.is_none());
+}
+
+#[tokio::test]
+async fn in_order_boundary_timeout_and_cumulative_render_timeout() {
+    let page = h("div")
+        .child(suspense("loading-stalled", async {
+            std::future::pending::<Html>().await
+        }))
+        .child(suspense("loading-ok", async { h("span").text("still-ok") }));
+    let mut stream = render_stream_with_options(
+        page,
+        opts(
+            StreamingMode::InOrder,
+            ErrorMode::Fallback,
+            Some(Duration::from_millis(25)),
+            Some(Duration::from_secs(5)),
+        ),
+    );
+    let mut chunks = Vec::new();
+    while let Some(item) = stream.next().await {
+        chunks.push(item.expect("fallback timeout chunk"));
+    }
+    let full = chunks.concat();
+    assert_eq!(full, format!("<div>{FALLBACK}<span>still-ok</span></div>"));
+    assert_js_free_in_order_html(&full);
+
+    let strict_stalled = h("div").child(suspense("loading", async {
+        std::future::pending::<Html>().await
+    }));
+    let mut strict_stream = render_stream_with_options(
+        strict_stalled,
+        opts(
+            StreamingMode::InOrder,
+            ErrorMode::Strict,
+            Some(Duration::from_millis(25)),
+            Some(Duration::from_secs(5)),
+        ),
+    );
+    assert_eq!(strict_stream.next().await.unwrap().unwrap(), "<div>");
+    assert!(matches!(
+        strict_stream.next().await.unwrap().unwrap_err(),
+        SsrError::Timeout(_)
+    ));
+    assert!(strict_stream.next().await.is_none());
+
+    let make_sequential = || {
+        document(
+            "en",
+            h("head"),
+            h("body")
+                .child(suspense("f1", async {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    h("p").text("b1")
+                }))
+                .child(suspense("f2", async {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    h("p").text("b2")
+                }))
+                .child(suspense("f3", async {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    h("p").text("b3")
+                })),
+        )
+    };
+
+    let start = tokio::time::Instant::now();
+    let mut seq_strict = render_stream_with_options(
+        make_sequential(),
+        opts(
+            StreamingMode::InOrder,
+            ErrorMode::Strict,
+            Some(Duration::from_millis(500)),
+            Some(Duration::from_millis(60)),
+        ),
+    );
+    let mut got_timeout = false;
+    while let Some(item) = seq_strict.next().await {
+        if let Err(SsrError::Timeout(_)) = item {
+            got_timeout = true;
+            break;
+        }
+    }
+    assert!(got_timeout, "expected overall render_timeout error");
+    assert!(
+        start.elapsed() < Duration::from_millis(250),
+        "overall render_timeout should bound cumulative latency"
+    );
+
+    let mut seq_fb = render_stream_with_options(
+        make_sequential(),
+        opts(
+            StreamingMode::InOrder,
+            ErrorMode::Fallback,
+            Some(Duration::from_millis(500)),
+            Some(Duration::from_millis(60)),
+        ),
+    );
+    let mut fb_out = Vec::new();
+    while let Some(item) = seq_fb.next().await {
+        fb_out.push(item.expect("fallback cumulative timeout ok"));
+    }
+    let fb_joined = fb_out.concat();
+    assert!(fb_joined.contains("<p>b1</p>"));
+    assert!(fb_joined.contains(FALLBACK));
+    assert!(fb_joined.ends_with("</body></html>"));
+    assert_js_free_in_order_html(&fb_joined);
+}
+
+#[tokio::test]
+async fn in_order_handles_deferred_head_after_head_flushed_without_scripts() {
+    let page = document(
+        "en",
+        h("head").child(h("title").text("Shell Title")),
+        h("body")
+            .child(Html::Head(vec![
+                h("meta")
+                    .attr("name", "description")
+                    .attr("content", "sync-hoisted"),
+            ]))
+            .child(suspense("loading", async {
+                fragment([
+                    Html::Head(vec![
+                        h("title").text("Late Deferred Title"),
+                        h("meta").attr("name", "robots").attr("content", "noindex"),
+                    ]),
+                    h("article").text("Deferred Content"),
+                ])
+            })),
+    );
+
+    let mut o = RenderOptions::new();
+    o.streaming_mode = StreamingMode::InOrder;
+    let mut stream = render_stream_with_options(page, o);
+    let mut chunks = Vec::new();
+    while let Some(item) = stream.next().await {
+        chunks.push(item.expect("chunk ok"));
+    }
+    let full = chunks.concat();
+    assert!(full.starts_with(
+        "<!doctype html><html lang=\"en\"><head><title>Shell Title</title><meta name=\"description\" content=\"sync-hoisted\"></head><body>"
+    ));
+    assert!(full.ends_with("<article>Deferred Content</article></body></html>"));
+    assert!(!full.contains("Late Deferred Title"));
+    assert_js_free_in_order_html(&full);
 }

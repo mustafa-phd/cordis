@@ -1,9 +1,28 @@
 use super::common::*;
 use cordis_core::{
-    AggregateError, AsyncCascadeMode, AsyncMode, CascadeMode, Context, CoreError, EventKey,
-    EventOptions, SyncMode,
+    AggregateError, AsyncCascadeMode, CascadeMode, Context, CoreError, EventKey, EventOptions,
+    SyncMode,
 };
 use std::sync::Arc;
+
+const _: () = assert!(std::mem::size_of::<CoreError>() <= 16);
+const _: () = assert!(std::mem::size_of::<Result<(), CoreError>>() <= 16);
+
+#[test]
+fn core_error_is_boxed_and_niche_optimized() {
+    assert!(std::mem::size_of::<CoreError>() <= 16);
+    assert!(std::mem::size_of::<Result<(), CoreError>>() <= 16);
+    assert_eq!(
+        std::mem::size_of::<CoreError>(),
+        std::mem::size_of::<usize>(),
+        "CoreError should be a single boxed pointer"
+    );
+    assert_eq!(
+        std::mem::size_of::<Result<(), CoreError>>(),
+        std::mem::size_of::<usize>(),
+        "Result<(), CoreError> should use Box niche optimization"
+    );
+}
 
 #[tokio::test]
 async fn aggregate_error_display_lists_all_listener_causes_and_preserves_serde() {
@@ -25,7 +44,7 @@ async fn aggregate_error_display_lists_all_listener_causes_and_preserves_serde()
     let decoded: AggregateError = postcard::from_bytes(&encoded).unwrap();
     assert_eq!(decoded, agg);
 
-    let core_err = CoreError::Aggregate(agg);
+    let core_err = CoreError::from(agg);
     let encoded_core = postcard::to_allocvec(&core_err).unwrap();
     let decoded_core: CoreError = postcard::from_bytes(&encoded_core).unwrap();
     assert_eq!(decoded_core, core_err);
@@ -46,28 +65,6 @@ async fn aggregate_error_display_lists_all_listener_causes_and_preserves_serde()
     assert!(sync_msg.contains(NumEvent::NAME), "got: {sync_msg}");
     assert!(sync_msg.contains("sync cause 1"), "got: {sync_msg}");
     assert!(sync_msg.contains("sync cause 2"), "got: {sync_msg}");
-
-    ctx.events()
-        .on_async::<AsyncNumEvent, _>(
-            |_| Box::pin(async { Err(CoreError::custom("async cause 1")) }),
-            EventOptions::default(),
-        )
-        .unwrap();
-    ctx.events()
-        .on_async::<AsyncNumEvent, _>(
-            |_| Box::pin(async { Err(CoreError::custom("async cause 2")) }),
-            EventOptions::default(),
-        )
-        .unwrap();
-    let async_msg = ctx
-        .events()
-        .emit_async::<AsyncNumEvent>(Arc::new(1))
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(async_msg.contains(AsyncNumEvent::NAME), "got: {async_msg}");
-    assert!(async_msg.contains("async cause 1"), "got: {async_msg}");
-    assert!(async_msg.contains("async cause 2"), "got: {async_msg}");
 }
 
 #[tokio::test]
@@ -87,21 +84,6 @@ async fn event_downcast_failures_include_event_name_role_and_expected_type() {
         type Output = ();
     }
 
-    struct AsyncIntPayload;
-    impl EventKey for AsyncIntPayload {
-        const NAME: &'static str = "mismatch/async-payload";
-        type Mode = AsyncMode;
-        type Payload = i32;
-        type Output = ();
-    }
-    struct AsyncStrPayload;
-    impl EventKey for AsyncStrPayload {
-        const NAME: &'static str = "mismatch/async-payload";
-        type Mode = AsyncMode;
-        type Payload = String;
-        type Output = ();
-    }
-
     struct SyncBailIntOut;
     impl EventKey for SyncBailIntOut {
         const NAME: &'static str = "mismatch/bail-sync";
@@ -113,21 +95,6 @@ async fn event_downcast_failures_include_event_name_role_and_expected_type() {
     impl EventKey for SyncBailStrOut {
         const NAME: &'static str = "mismatch/bail-sync";
         type Mode = SyncMode;
-        type Payload = ();
-        type Output = Option<String>;
-    }
-
-    struct AsyncBailIntOut;
-    impl EventKey for AsyncBailIntOut {
-        const NAME: &'static str = "mismatch/bail-async";
-        type Mode = AsyncMode;
-        type Payload = ();
-        type Output = Option<i32>;
-    }
-    struct AsyncBailStrOut;
-    impl EventKey for AsyncBailStrOut {
-        const NAME: &'static str = "mismatch/bail-async";
-        type Mode = AsyncMode;
         type Payload = ();
         type Output = Option<String>;
     }
@@ -212,24 +179,6 @@ async fn event_downcast_failures_include_event_name_role_and_expected_type() {
     assert_diag(
         &msg,
         SyncIntPayload::NAME,
-        "payload",
-        std::any::type_name::<i32>(),
-    );
-
-    // 2. Async `on_async` payload mismatch.
-    let ctx = Context::new();
-    ctx.events()
-        .on_async::<AsyncIntPayload, _>(|_| Box::pin(async { Ok(()) }), EventOptions::default())
-        .unwrap();
-    let msg = ctx
-        .events()
-        .emit_async::<AsyncStrPayload>(Arc::new("bad".into()))
-        .await
-        .unwrap_err()
-        .to_string();
-    assert_diag(
-        &msg,
-        AsyncIntPayload::NAME,
         "payload",
         std::any::type_name::<i32>(),
     );
@@ -320,27 +269,6 @@ async fn event_downcast_failures_include_event_name_role_and_expected_type() {
     assert_diag(
         &msg,
         SyncBailStrOut::NAME,
-        "bail output",
-        std::any::type_name::<Option<String>>(),
-    );
-
-    // 8. Async `bail_async` output mismatch.
-    let ctx = Context::new();
-    ctx.events()
-        .on_async::<AsyncBailIntOut, _>(
-            |_| Box::pin(async { Ok(Some(7)) }),
-            EventOptions::default(),
-        )
-        .unwrap();
-    let msg = ctx
-        .events()
-        .bail_async::<AsyncBailStrOut, String>(Arc::new(()))
-        .await
-        .unwrap_err()
-        .to_string();
-    assert_diag(
-        &msg,
-        AsyncBailStrOut::NAME,
         "bail output",
         std::any::type_name::<Option<String>>(),
     );

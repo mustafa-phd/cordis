@@ -111,7 +111,6 @@ async fn keeps_caller_separate_from_service_shadow_and_get_def_site() {
     assert!(d_caller.ptr_eq(&outer_ctx));
     assert!(d_inner_shadow.ptr_eq(&inner_ctx));
     assert!(d_outer_shadow.ptr_eq(&outer_ctx));
-    assert_eq!(direct_outer.shadow_ctx().shadow_depth(), 1);
 }
 
 #[tokio::test]

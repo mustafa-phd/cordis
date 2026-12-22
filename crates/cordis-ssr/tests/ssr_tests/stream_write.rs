@@ -1,4 +1,5 @@
-use cordis_ssr::{fragment, h, write_static_fallback_to_string};
+use super::render_sync;
+use cordis_ssr::{fragment, h};
 
 #[test]
 fn write_static_fallback_sanitizes_attrs_and_preserves_safe_urls() {
@@ -7,7 +8,7 @@ fn write_static_fallback_sanitizes_attrs_and_preserves_safe_urls() {
             .attr("href", "javascript:alert(1)")
             .attr("onclick", "evil()")
             .attr("ONERROR", "evil2()")
-            .flag("srcdoc")
+            .attr("srcdoc", "")
             .attr("class", "btn")
             .text("bad link"),
         h("iframe")
@@ -33,8 +34,7 @@ fn write_static_fallback_sanitizes_attrs_and_preserves_safe_urls() {
             .text("ok"),
     ]);
 
-    let mut out = String::new();
-    write_static_fallback_to_string(tree, &mut out);
+    let out = render_sync(tree);
 
     assert!(!out.contains("onclick"));
     assert!(!out.contains("ONERROR"));

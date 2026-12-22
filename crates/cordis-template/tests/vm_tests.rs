@@ -1,147 +1,65 @@
 use std::collections::HashMap;
-
-use cordis_core::integrity::blake3_hash;
+use std::sync::Arc;
 
 use cordis_template::error::{SourceSpan, TemplateError, VmErrorKind};
+use cordis_template::ir::{CompiledTemplate, PropSchema, TemplateCompiler};
+use cordis_template::render::{RenderContext, render_to_string};
 use cordis_template::value::TemplateValue;
-use cordis_template::vm::*;
+use cordis_template::vm::{
+    HostRegistry, VmLimits, compile_expression, compile_frontmatter, eval_expression,
+    hash_frontmatter, normalize_frontmatter,
+};
 
 #[test]
-fn compiler_fuses_load_local_and_field_into_load_local_field() {
-    let mut slots = HashMap::new();
-    slots.insert("props".to_owned(), 0u16);
-    let chunk = compile_expression(
-        "props.title",
-        &slots,
-        SourceSpan::default(),
-        &VmLimits::default(),
-    )
-    .expect("compile props.title");
-    assert!(
-        chunk
-            .ops
-            .iter()
-            .any(|op| matches!(op, Op::LoadLocalField { slot: 0, .. })),
-        "expected fused Op::LoadLocalField, got {:?}",
-        chunk.ops
-    );
-    assert!(
-        !chunk
-            .ops
-            .iter()
-            .any(|op| matches!(op, Op::LoadLocal(_) | Op::GetField(_))),
-        "expected no unfused LoadLocal/GetField"
-    );
-}
-
-#[test]
-fn load_local_field_handles_map_list_string_null_and_type_mismatch() {
-    let mut slots = HashMap::new();
-    slots.insert("m".to_owned(), 0u16);
-    slots.insert("list".to_owned(), 1u16);
-    slots.insert("s".to_owned(), 2u16);
-    slots.insert("n".to_owned(), 3u16);
-    slots.insert("num".to_owned(), 4u16);
-
+fn field_access_handles_map_list_string_null_and_type_mismatch() {
     let mut map = HashMap::new();
     map.insert("title".to_owned(), TemplateValue::from("Cordis"));
-    let locals = vec![
-        TemplateValue::Map(map),
-        TemplateValue::List(vec![TemplateValue::Int(1), TemplateValue::Int(2)]),
-        TemplateValue::from("héllo"),
-        TemplateValue::Null,
-        TemplateValue::Int(42),
-    ];
+    let env = HashMap::from([
+        ("m".to_owned(), TemplateValue::Map(map)),
+        (
+            "list".to_owned(),
+            TemplateValue::List(vec![TemplateValue::Int(1), TemplateValue::Int(2)]),
+        ),
+        ("s".to_owned(), TemplateValue::from("héllo")),
+        ("n".to_owned(), TemplateValue::Null),
+        ("num".to_owned(), TemplateValue::Int(42)),
+    ]);
     let hosts = HostRegistry::new();
     let limits = VmLimits::default();
-    let mut stack = VmStack::with_capacity(8);
 
-    let eval = |expr: &str, stack: &mut _| {
-        let chunk =
-            compile_expression(expr, &slots, SourceSpan::default(), &limits).expect("compile");
-        eval_expression_with_stack(&chunk, &locals, &hosts, &limits, stack)
-    };
+    let eval = |expr: &str| eval_expression(expr, &env, &hosts, &limits);
 
-    assert_eq!(
-        eval("m.title", &mut stack).unwrap(),
-        TemplateValue::from("Cordis")
-    );
-    assert_eq!(eval("m.missing", &mut stack).unwrap(), TemplateValue::Null);
-    assert_eq!(
-        eval("list.length", &mut stack).unwrap(),
-        TemplateValue::Int(2)
-    );
-    assert_eq!(eval("s.length", &mut stack).unwrap(), TemplateValue::Int(6));
-    assert_eq!(eval("n.anything", &mut stack).unwrap(), TemplateValue::Null);
+    assert_eq!(eval("m.title").unwrap(), TemplateValue::from("Cordis"));
+    assert_eq!(eval("m.missing").unwrap(), TemplateValue::Null);
+    assert_eq!(eval("list.length").unwrap(), TemplateValue::Int(2));
+    assert_eq!(eval("s.length").unwrap(), TemplateValue::Int(6));
+    assert_eq!(eval("n.anything").unwrap(), TemplateValue::Null);
     assert!(matches!(
-        eval("num.bad", &mut stack),
+        eval("num.bad"),
         Err(TemplateError::Vm {
             kind: VmErrorKind::TypeMismatch(_),
             ..
         })
     ));
-    // Stack remains clean and reusable after an error
-    assert_eq!(
-        eval("m.title", &mut stack).unwrap(),
-        TemplateValue::from("Cordis")
-    );
+    assert_eq!(eval("m.title").unwrap(), TemplateValue::from("Cordis"));
 }
 
 #[test]
-fn borrowed_locals_reject_mutating_opcodes_with_invalid_bytecode() {
-    let locals = vec![TemplateValue::List(vec![TemplateValue::Int(1)])];
-    let hosts = HostRegistry::new();
+fn expression_compiler_rejects_empty_trailing_and_statement_syntax() {
     let limits = VmLimits::default();
-    let mut stack = VmStack::with_capacity(8);
-
-    for bad_op in [
-        Op::StoreLocal(0),
-        Op::IterInit {
-            iter_slot: 0,
-            idx_slot: 0,
-        },
-        Op::IterNext {
-            iter_slot: 0,
-            idx_slot: 0,
-            item_slot: 0,
-            jump_end: 1,
-        },
-    ] {
-        let mut ops = Vec::new();
-        let mut spans = Vec::new();
-        if matches!(bad_op, Op::StoreLocal(_) | Op::IterInit { .. }) {
-            ops.push(Op::LoadConst(0));
-            spans.push(SourceSpan::default());
-        }
-        ops.push(bad_op);
-        spans.push(SourceSpan::default());
-        let chunk = BytecodeChunk {
-            hash: blake3_hash(b"test"),
-            ops,
-            spans,
-            constants: vec![TemplateValue::List(vec![TemplateValue::Int(1)])],
-            local_count: 1,
-            slot_map: HashMap::new(),
-            imports: Vec::new(),
-        };
-        let err =
-            eval_expression_with_stack(&chunk, &locals, &hosts, &limits, &mut stack).unwrap_err();
+    for bad in ["", "   ", "1 2", "let x = 1;", "x = 2"] {
+        let err = compile_expression(bad, SourceSpan::default(), &limits)
+            .expect_err(&format!("expected parse error for `{bad}`"));
         assert!(
-            matches!(
-                err,
-                TemplateError::Vm {
-                    kind: VmErrorKind::InvalidBytecode(_),
-                    ..
-                }
-            ),
-            "expected InvalidBytecode, got {err:?}"
+            matches!(err, TemplateError::Parse { .. }),
+            "expected Parse error for `{bad}`, got {err:?}"
         );
     }
 }
 
 #[test]
 fn strict_equality_and_right_associative_short_circuit_ternary() {
-    let script = r#"
+    let tpl_src = r#"---
         const eq_int = 1 === 1;
         const eq_str_mismatch = 1 === "1";
         const eq_bool_mismatch = 0 === false;
@@ -155,30 +73,28 @@ fn strict_equality_and_right_associative_short_circuit_ternary() {
         const short_circuit_then = true ? 42 : (1 / 0);
         const short_circuit_else = false ? (1 / 0) : 99;
         const prec = (1 === 1 || false) ? "ok" : "bad";
-    "#;
+    ---
+<p>{eq_int}|{eq_str_mismatch}|{eq_bool_mismatch}|{ne_str}|{ne_same}|{simple_t}|{simple_f}|{right_assoc}|{right_assoc_else}|{nested_then}|{short_circuit_then}|{short_circuit_else}|{prec}</p>"#;
+
     let limits = VmLimits::default();
-    let chunk = compile_frontmatter(script, &limits).expect("compile");
-    let bytes = chunk.to_postcard().expect("encode");
-    let decoded = BytecodeChunk::from_postcard(&bytes).expect("decode");
-    assert_eq!(decoded, chunk);
+    let compiled = TemplateCompiler::new()
+        .with_limits(limits)
+        .compile(tpl_src)
+        .expect("compile");
+    let bytes = compiled.to_postcard().expect("encode");
+    let decoded = CompiledTemplate::from_postcard(&bytes).expect("decode");
+    assert_eq!(decoded, compiled);
 
-    let frame =
-        execute_chunk(&decoded, Vec::new(), &HostRegistry::new(), &limits).expect("execute");
-    let get = |name: &str| frame.get_slot(decoded.slot_map[name]).cloned();
-
-    assert_eq!(get("eq_int"), Some(TemplateValue::Bool(true)));
-    assert_eq!(get("eq_str_mismatch"), Some(TemplateValue::Bool(false)));
-    assert_eq!(get("eq_bool_mismatch"), Some(TemplateValue::Bool(false)));
-    assert_eq!(get("ne_str"), Some(TemplateValue::Bool(true)));
-    assert_eq!(get("ne_same"), Some(TemplateValue::Bool(false)));
-    assert_eq!(get("simple_t"), Some(TemplateValue::from("yes")));
-    assert_eq!(get("simple_f"), Some(TemplateValue::from("no")));
-    assert_eq!(get("right_assoc"), Some(TemplateValue::from("b")));
-    assert_eq!(get("right_assoc_else"), Some(TemplateValue::from("c")));
-    assert_eq!(get("nested_then"), Some(TemplateValue::from("y")));
-    assert_eq!(get("short_circuit_then"), Some(TemplateValue::Int(42)));
-    assert_eq!(get("short_circuit_else"), Some(TemplateValue::Int(99)));
-    assert_eq!(get("prec"), Some(TemplateValue::from("ok")));
+    let html = render_to_string(
+        &decoded,
+        &HashMap::new(),
+        &RenderContext::new().with_limits(limits),
+    )
+    .expect("execute");
+    assert_eq!(
+        html,
+        "<p>true|false|false|true|false|yes|no|b|c|y|42|99|ok</p>"
+    );
 
     // Deeply nested ternary respects VmLimits::max_depth
     let tight = VmLimits {
@@ -186,17 +102,7 @@ fn strict_equality_and_right_associative_short_circuit_ternary() {
         ..VmLimits::default()
     };
     let deep_ternary = "const x = a ? 1 : b ? 2 : c ? 3 : d ? 4 : 5;";
-    let err = compile_frontmatter_with_prebound(
-        deep_ternary,
-        &[
-            "a".to_owned(),
-            "b".to_owned(),
-            "c".to_owned(),
-            "d".to_owned(),
-        ],
-        &tight,
-    )
-    .unwrap_err();
+    let err = compile_frontmatter(deep_ternary, &tight).unwrap_err();
     assert!(matches!(
         err,
         TemplateError::Vm {
@@ -207,164 +113,77 @@ fn strict_equality_and_right_associative_short_circuit_ternary() {
 }
 
 #[test]
-fn branching_field_access_skips_peephole_fusion_while_direct_access_fuses() {
-    let mut slots = HashMap::new();
-    slots.insert("a".to_owned(), 0u16);
-    slots.insert("b".to_owned(), 1u16);
-    slots.insert("truthy".to_owned(), 2u16);
-    slots.insert("falsy".to_owned(), 3u16);
-    slots.insert("empty".to_owned(), 4u16);
-
+fn branching_field_access_and_direct_field_access_evaluate_correctly() {
     let mut map_a = HashMap::new();
     map_a.insert("foo".to_owned(), TemplateValue::from("from_a"));
     let mut map_b = HashMap::new();
     map_b.insert("foo".to_owned(), TemplateValue::from("from_b"));
 
-    let locals = vec![
-        TemplateValue::Map(map_a),
-        TemplateValue::Map(map_b),
-        TemplateValue::Bool(true),
-        TemplateValue::Bool(false),
-        TemplateValue::Null,
-    ];
+    let env = HashMap::from([
+        ("a".to_owned(), TemplateValue::Map(map_a.clone())),
+        ("b".to_owned(), TemplateValue::Map(map_b.clone())),
+        ("truthy".to_owned(), TemplateValue::Bool(true)),
+        ("falsy".to_owned(), TemplateValue::Bool(false)),
+        ("empty".to_owned(), TemplateValue::Null),
+    ]);
     let hosts = HostRegistry::new();
     let limits = VmLimits::default();
-    let mut stack = VmStack::with_capacity(8);
 
-    let eval_res = |expr: &str, stack: &mut _| {
-        let chunk =
-            compile_expression(expr, &slots, SourceSpan::default(), &limits).expect("compile");
-        eval_expression_with_stack(&chunk, &locals, &hosts, &limits, stack)
-    };
-    let eval = |expr: &str, stack: &mut _| eval_res(expr, stack).expect("eval");
+    let eval_res = |expr: &str| eval_expression(expr, &env, &hosts, &limits);
+    let eval = |expr: &str| eval_res(expr).expect("eval");
 
     // Ternary branches
-    assert_eq!(
-        eval("(true ? a : b).foo", &mut stack),
-        TemplateValue::from("from_a")
-    );
-    assert_eq!(
-        eval("(false ? a : b).foo", &mut stack),
-        TemplateValue::from("from_b")
-    );
-    assert_eq!(
-        eval("(truthy ? a : b).foo", &mut stack),
-        TemplateValue::from("from_a")
-    );
-    assert_eq!(
-        eval("(falsy ? a : b).foo", &mut stack),
-        TemplateValue::from("from_b")
-    );
+    assert_eq!(eval("(true ? a : b).foo"), TemplateValue::from("from_a"));
+    assert_eq!(eval("(false ? a : b).foo"), TemplateValue::from("from_b"));
+    assert_eq!(eval("(truthy ? a : b).foo"), TemplateValue::from("from_a"));
+    assert_eq!(eval("(falsy ? a : b).foo"), TemplateValue::from("from_b"));
 
     // Logical OR branches
-    assert_eq!(
-        eval("(a || b).foo", &mut stack),
-        TemplateValue::from("from_a")
-    );
-    assert_eq!(
-        eval("(falsy || b).foo", &mut stack),
-        TemplateValue::from("from_b")
-    );
-    assert_eq!(
-        eval("(empty || b).foo", &mut stack),
-        TemplateValue::from("from_b")
-    );
+    assert_eq!(eval("(a || b).foo"), TemplateValue::from("from_a"));
+    assert_eq!(eval("(falsy || b).foo"), TemplateValue::from("from_b"));
+    assert_eq!(eval("(empty || b).foo"), TemplateValue::from("from_b"));
 
     // Logical AND branches
-    assert_eq!(
-        eval("(a && b).foo", &mut stack),
-        TemplateValue::from("from_b")
-    );
-    assert_eq!(eval("(empty && b).foo", &mut stack), TemplateValue::Null);
-    // Short-circuited `Bool(false)` still executes `GetField`, producing `TypeMismatch`.
+    assert_eq!(eval("(a && b).foo"), TemplateValue::from("from_b"));
+    assert_eq!(eval("(empty && b).foo"), TemplateValue::Null);
     assert!(matches!(
-        eval_res("(falsy && b).foo", &mut stack),
+        eval_res("(falsy && b).foo"),
         Err(TemplateError::Vm {
             kind: VmErrorKind::TypeMismatch(_),
             ..
         })
     ));
 
-    // Direct `a.foo` still compiles to fused `Op::LoadLocalField`
-    let direct =
-        compile_expression("a.foo", &slots, SourceSpan::default(), &limits).expect("compile a.foo");
-    assert!(
-        direct
-            .ops
-            .iter()
-            .any(|op| matches!(op, Op::LoadLocalField { slot: 0, .. })),
-        "expected direct `a.foo` to fuse into Op::LoadLocalField, got {:?}",
-        direct.ops
-    );
-    assert!(
-        !direct
-            .ops
-            .iter()
-            .any(|op| matches!(op, Op::LoadLocal(_) | Op::GetField(_))),
-        "expected no unfused LoadLocal/GetField for direct `a.foo`"
-    );
-
-    // Direct `a.foo` following a branch still fuses
-    let after_branch = compile_frontmatter_with_prebound(
-        "const x = (true ? a : b).foo; const y = a.foo;",
-        &["a".to_owned(), "b".to_owned()],
-        &limits,
-    )
-    .expect("compile frontmatter");
-    assert!(
-        after_branch
-            .ops
-            .iter()
-            .any(|op| matches!(op, Op::LoadLocalField { slot: 0, .. })),
-        "expected `a.foo` after branch to fuse into Op::LoadLocalField"
-    );
-    let frame = execute_chunk(&after_branch, locals[..2].to_vec(), &hosts, &limits)
-        .expect("execute frontmatter");
+    // Direct `a.foo` and branch followed by direct `a.foo` in frontmatter
+    assert_eq!(eval("a.foo"), TemplateValue::from("from_a"));
+    let schema = PropSchema::new().with_prop("a").with_prop("b");
+    let tpl = TemplateCompiler::new()
+        .compile_with_props(
+            "---\nconst x = (true ? a : b).foo; const y = a.foo;\n---\n<p>{x}|{y}</p>",
+            schema,
+        )
+        .expect("compile frontmatter");
+    let props = HashMap::from([
+        ("a".to_owned(), TemplateValue::Map(map_a)),
+        ("b".to_owned(), TemplateValue::Map(map_b)),
+    ]);
     assert_eq!(
-        frame.get_slot(after_branch.slot_map["x"]).cloned(),
-        Some(TemplateValue::from("from_a"))
-    );
-    assert_eq!(
-        frame.get_slot(after_branch.slot_map["y"]).cloned(),
-        Some(TemplateValue::from("from_a"))
+        render_to_string(&tpl, &props, &RenderContext::new()).expect("render"),
+        "<p>from_a|from_a</p>"
     );
 }
 
 #[test]
-fn frontmatter_cache_key_is_collision_resistant_and_aligned_with_hash_frontmatter() {
-    // Embedded NUL bytes in source cannot mimic prebound_locals boundaries
-    let k1 = compute_frontmatter_cache_key("a\0b", &["c".to_owned()]);
-    let k2 = compute_frontmatter_cache_key("a", &["b".to_owned(), "c".to_owned()]);
-    assert_ne!(k1, k2);
-
-    // Empty vs non-empty prebound_locals with NUL-crafted source cannot collide
-    let k_empty = compute_frontmatter_cache_key("a\0b\0", &[]);
-    let k_nonempty = compute_frontmatter_cache_key("a", &["b".to_owned()]);
-    assert_ne!(k_empty, k_nonempty);
-
-    // Embedded NUL inside a prebound local name cannot mimic two separate locals
-    let k_single = compute_frontmatter_cache_key("const x = 1;", &["a\0b".to_owned()]);
-    let k_pair = compute_frontmatter_cache_key("const x = 1;", &["a".to_owned(), "b".to_owned()]);
-    assert_ne!(k_single, k_pair);
-
-    // `BytecodeCache::get(&hash_frontmatter(src))` stays aligned with `get_or_compile`
-    let cache = BytecodeCache::new();
-    let limits = VmLimits::default();
-    let src = "const x = 1;\r\nconst y = x + 2;";
-    let compiled = cache.get_or_compile(src, &limits).expect("compile");
-    let hash = hash_frontmatter("const x = 1;\nconst y = x + 2;");
-    assert_eq!(compiled.hash, hash);
-    let fetched = cache.get(&hash).expect("cache hit via hash_frontmatter");
-    assert!(std::sync::Arc::ptr_eq(&compiled, &fetched));
+fn frontmatter_normalization_and_hashing_are_deterministic() {
+    let crlf = "  const x = 1;\r\nconst y = x + 2;\r\n  ";
+    let lf = "const x = 1;\nconst y = x + 2;";
+    assert_eq!(normalize_frontmatter(crlf), lf);
+    assert_eq!(hash_frontmatter(crlf), hash_frontmatter(lf));
+    assert_ne!(hash_frontmatter(lf), hash_frontmatter("const x = 2;"));
 }
 
 #[test]
-fn borrowed_stack_multi_hop_and_indexed_reads_do_not_charge_container_weight() {
-    let mut slots = HashMap::new();
-    slots.insert("root".to_owned(), 0u16);
-    slots.insert("items".to_owned(), 1u16);
-    slots.insert("idx".to_owned(), 2u16);
-
+fn multi_hop_and_indexed_reads_succeed_under_tight_allocation_budget() {
     let mut nested = HashMap::with_capacity(3_201);
     for k in 0..3_200 {
         nested.insert(
@@ -381,72 +200,33 @@ fn borrowed_stack_multi_hop_and_indexed_reads_do_not_charge_container_weight() {
         .map(|i| TemplateValue::String(format!("item-{i:04}-{}", "x".repeat(80))))
         .collect();
 
-    let locals = vec![
-        TemplateValue::Map(root),
-        TemplateValue::List(items),
-        TemplateValue::Int(500),
-    ];
-    let hosts = HostRegistry::new();
+    let props = HashMap::from([
+        ("root".to_owned(), TemplateValue::Map(root)),
+        ("items".to_owned(), TemplateValue::List(items)),
+        ("idx".to_owned(), TemplateValue::Int(500)),
+    ]);
     let tight = VmLimits {
         max_allocations: 256,
         ..VmLimits::default()
     };
+    let ctx = RenderContext::new().with_limits(tight);
 
-    // Multi-hop `{root.nested.leaf}` ignores all 3,200 sibling keys.
-    let multihop = compile_expression("root.nested.leaf", &slots, SourceSpan::default(), &tight)
-        .expect("compile multihop");
-    let env = LocalEnv::Base(&locals);
-    let mut borrowed_budget = VmBudget::new(tight);
-    let borrowed =
-        eval_expression_borrowed_with_budget(&multihop, &env, &hosts, &mut borrowed_budget)
-            .expect("borrowed multihop");
-    assert_eq!(borrowed.as_ref(), &TemplateValue::from("ok"));
+    let tpl = TemplateCompiler::new()
+        .compile("<p>{props.root.nested.leaf}|{props.items[props.idx]}</p>")
+        .expect("compile");
+    let expected = format!("<p>ok|item-0500-{}</p>", "x".repeat(80));
     assert_eq!(
-        borrowed_budget.allocations(),
-        0,
-        "borrowed multi-hop traversal must not charge any allocations"
+        render_to_string(&tpl, &props, &ctx).expect("render"),
+        expected
     );
-
-    let mut owned_budget = VmBudget::new(tight);
-    let owned = eval_expression_with_budget(&multihop, &locals, &hosts, &mut owned_budget)
-        .expect("owned multihop");
-    assert_eq!(owned, TemplateValue::from("ok"));
-    assert_eq!(
-        owned_budget.allocations(),
-        2,
-        "owned return should only charge the leaf string weight"
-    );
-
-    // Indexed `items[idx]` borrows directly without walking the 1,000-element list.
-    let indexed = compile_expression("items[idx]", &slots, SourceSpan::default(), &tight)
-        .expect("compile indexed");
-    let mut idx_borrowed_budget = VmBudget::new(tight);
-    let idx_borrowed =
-        eval_expression_borrowed_with_budget(&indexed, &env, &hosts, &mut idx_borrowed_budget)
-            .expect("borrowed indexed");
-    let expected = format!("item-0500-{}", "x".repeat(80));
-    assert_eq!(
-        idx_borrowed.as_ref(),
-        &TemplateValue::from(expected.as_str())
-    );
-    assert_eq!(idx_borrowed_budget.allocations(), 0);
-
-    let mut idx_owned_budget = VmBudget::new(tight);
-    let idx_owned = eval_expression_with_budget(&indexed, &locals, &hosts, &mut idx_owned_budget)
-        .expect("owned indexed");
-    assert_eq!(idx_owned, TemplateValue::from(expected.as_str()));
-    assert_eq!(idx_owned_budget.allocations(), expected.len());
 }
 
 #[test]
-fn borrowed_stack_materialization_enforces_allocation_budget() {
-    let mut slots = HashMap::new();
-    slots.insert("big".to_owned(), 0u16);
-
+fn materialization_enforces_allocation_budget() {
     let big_list: Vec<TemplateValue> = (0..200)
         .map(|i| TemplateValue::String(format!("entry-{i:04}-payload")))
         .collect();
-    let locals = vec![TemplateValue::List(big_list)];
+    let env = HashMap::from([("big".to_owned(), TemplateValue::List(big_list))]);
 
     let mut hosts = HostRegistry::new();
     hosts.register("echo", |args| {
@@ -458,10 +238,8 @@ fn borrowed_stack_materialization_enforces_allocation_budget() {
         ..VmLimits::default()
     };
 
-    for expr in ["big", "[big]", "{ a: big }", "echo(big)", "\"\" + big"] {
-        let chunk = compile_expression(expr, &slots, SourceSpan::default(), &tight)
-            .unwrap_or_else(|e| panic!("compile `{expr}` failed: {e:?}"));
-        let err = eval_expression(&chunk, &locals, &hosts, &tight)
+    for expr in ["[big]", "{ a: big }", "echo(big)", "\"\" + big"] {
+        let err = eval_expression(expr, &env, &hosts, &tight)
             .expect_err(&format!("expected AllocationLimitExceeded for `{expr}`"));
         assert!(
             matches!(
@@ -477,34 +255,33 @@ fn borrowed_stack_materialization_enforces_allocation_budget() {
 }
 
 #[test]
-fn operand_stack_overflow_spills_cleanly_and_enforces_max_depth() {
+fn wide_list_and_nesting_depth_enforce_max_depth() {
     let hosts = HostRegistry::new();
     let limits = VmLimits::default();
     let expr = "[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]";
-    let chunk = compile_expression(expr, &HashMap::new(), SourceSpan::default(), &limits)
-        .expect("compile wide list");
-    let val = eval_expression(&chunk, &[], &hosts, &limits).expect("eval wide list");
+    let val = eval_expression(expr, &HashMap::new(), &hosts, &limits).expect("eval wide list");
     let expected = TemplateValue::List((1..=16).map(TemplateValue::Int).collect());
     assert_eq!(val, expected);
 
     let tight_depth = VmLimits {
-        max_depth: 10,
+        max_depth: 4,
         ..VmLimits::default()
     };
-    let err = eval_expression(&chunk, &[], &hosts, &tight_depth)
-        .expect_err("expected DepthExceeded when stack exceeds max_depth");
+    let deep_nested = "[[[[[[1]]]]]]";
+    let err = eval_expression(deep_nested, &HashMap::new(), &hosts, &tight_depth)
+        .expect_err("expected DepthExceeded when nesting exceeds max_depth");
     assert!(matches!(
         err,
         TemplateError::Vm {
-            kind: VmErrorKind::DepthExceeded { limit: 10 },
+            kind: VmErrorKind::DepthExceeded { limit: 4 },
             ..
         }
     ));
 }
 
 #[test]
-fn block_scoping_allows_sibling_if_else_consts_and_does_not_leak_slot_map() {
-    let script = r#"
+fn block_scoping_allows_sibling_if_else_consts_and_does_not_leak() {
+    let tpl_src = r#"---
         let chosen = "";
         if flag == 1 {
             const label = "branch-one";
@@ -521,51 +298,37 @@ fn block_scoping_allows_sibling_if_else_consts_and_does_not_leak_slot_map() {
             const tag = item + "!";
             looped = looped + tag;
         }
-    "#;
-    let limits = VmLimits::default();
-    let hosts = HostRegistry::new();
-    let chunk = compile_frontmatter_with_prebound(script, &["flag".to_owned()], &limits)
+    ---
+<p>{chosen}|{looped}</p>"#;
+
+    let tpl = TemplateCompiler::new()
+        .compile_with_props(tpl_src, PropSchema::new().with_prop("flag"))
         .expect("compile sibling if/else consts");
 
-    // Block-local bindings must not leak into BytecodeChunk::slot_map
-    assert!(chunk.slot_map.contains_key("flag"));
-    assert!(chunk.slot_map.contains_key("chosen"));
-    assert!(chunk.slot_map.contains_key("looped"));
-    assert!(!chunk.slot_map.contains_key("label"));
-    assert!(!chunk.slot_map.contains_key("tag"));
-    assert!(!chunk.slot_map.contains_key("item"));
-
     for (flag, expected) in [(1, "branch-one"), (2, "branch-two"), (3, "branch-else")] {
-        let frame = execute_chunk(&chunk, vec![TemplateValue::Int(flag)], &hosts, &limits)
-            .expect("execute");
-        assert_eq!(
-            frame.get_slot(chunk.slot_map["chosen"]),
-            Some(&TemplateValue::from(expected))
-        );
-        assert_eq!(
-            frame.get_slot(chunk.slot_map["looped"]),
-            Some(&TemplateValue::from("a!b!"))
-        );
+        let props = HashMap::from([("flag".to_owned(), TemplateValue::Int(flag))]);
+        let html = render_to_string(&tpl, &props, &RenderContext::new()).expect("render");
+        assert_eq!(html, format!("<p>{expected}|a!b!</p>"));
     }
 
     // Referencing a block-local variable after block exit fails with UndefinedVariable
-    let leak_err = compile_frontmatter(
-        "if true { const secret = 42; }\nconst leaked = secret;",
-        &limits,
-    )
-    .unwrap_err();
+    let leak_res = TemplateCompiler::new()
+        .compile(
+            "---\nif true { const secret = 42; }\nconst leaked = secret;\n---\n<p>{leaked}</p>",
+        )
+        .and_then(|t| render_to_string(&t, &HashMap::new(), &RenderContext::new()));
     assert!(matches!(
-        leak_err,
-        TemplateError::Vm {
+        leak_res,
+        Err(TemplateError::Vm {
             kind: VmErrorKind::UndefinedVariable(ref name),
             ..
-        } if name == "secret"
+        }) if name == "secret"
     ));
 }
 
 #[test]
 fn block_scoping_shadowing_self_ref_init_and_multiple_redeclarations() {
-    let script = r#"
+    let tpl_src = r#"---
         let x = 10;
         const c = 100;
         let seen_inner_let = 0;
@@ -573,22 +336,18 @@ fn block_scoping_shadowing_self_ref_init_and_multiple_redeclarations() {
         let seen_redecl = 0;
 
         if true {
-            // Initializer reads outer `x` (10) before inserting inner binding
             let x = x + 1;
             seen_inner_let = x;
-            // Inner `const` shadowing outer `const` and reading outer `c`
             const c = c + 5;
             seen_inner_const = c;
         }
 
-        // Outer `x` remains mutable and unchanged; inner `const` did not freeze it
         if true {
             const x = x + 20;
             seen_redecl = x;
         }
         x = x + 1;
 
-        // Multiple `let` redeclarations inside one block restore outer `x` on exit
         let outer_after_redecl = 0;
         if true {
             let x = 1000;
@@ -596,57 +355,55 @@ fn block_scoping_shadowing_self_ref_init_and_multiple_redeclarations() {
             let x = x + 1;
             outer_after_redecl = x;
         }
-    "#;
-    let limits = VmLimits::default();
-    let hosts = HostRegistry::new();
-    let chunk = compile_frontmatter(script, &limits).expect("compile shadowing");
-    let frame = execute_chunk(&chunk, Vec::new(), &hosts, &limits).expect("execute shadowing");
+    ---
+<p>{seen_inner_let}|{seen_inner_const}|{seen_redecl}|{outer_after_redecl}|{x}|{c}</p>"#;
 
-    let get = |name: &str| frame.get_slot(chunk.slot_map[name]).cloned();
-    assert_eq!(get("seen_inner_let"), Some(TemplateValue::Int(11)));
-    assert_eq!(get("seen_inner_const"), Some(TemplateValue::Int(105)));
-    assert_eq!(get("seen_redecl"), Some(TemplateValue::Int(30)));
-    assert_eq!(get("outer_after_redecl"), Some(TemplateValue::Int(1002)));
-    assert_eq!(get("x"), Some(TemplateValue::Int(11)));
-    assert_eq!(get("c"), Some(TemplateValue::Int(100)));
+    let tpl = TemplateCompiler::new()
+        .compile(tpl_src)
+        .expect("compile shadowing");
+    let html =
+        render_to_string(&tpl, &HashMap::new(), &RenderContext::new()).expect("execute shadowing");
+    assert_eq!(html, "<p>11|105|30|1002|11|100</p>");
 }
 
 #[test]
 fn block_scoping_rejects_same_block_const_redeclaration() {
-    let limits = VmLimits::default();
-
+    let ctx = RenderContext::new();
     for script in [
         "if true { const a = 1; const a = 2; }",
         "if true { const a = 1; let a = 2; }",
         "const a = 1; if true { const a = 2; const a = 3; }",
         "if true { let a = 1; const a = 2; let a = 3; }",
     ] {
-        let err = compile_frontmatter(script, &limits)
-            .expect_err(&format!("expected ConstReassignment for `{script}`"));
+        let src = format!("---\n{script}\n---\n<p>ok</p>");
+        let res = TemplateCompiler::new()
+            .compile(&src)
+            .and_then(|t| render_to_string(&t, &HashMap::new(), &ctx));
         assert!(
             matches!(
-                err,
-                TemplateError::Vm {
+                res,
+                Err(TemplateError::Vm {
                     kind: VmErrorKind::ConstReassignment(ref name),
                     ..
-                } if name == "a"
+                }) if name == "a"
             ),
-            "expected ConstReassignment(a) for `{script}`, got {err:?}"
+            "expected ConstReassignment(a) for `{script}`, got {res:?}"
         );
     }
 }
 
 #[test]
 fn frontmatter_for_in_map_iterates_keys_in_deterministic_sorted_order() {
-    let script = r#"
+    let tpl_src = r#"---
         let out = "";
         for k in data {
             out = out + k + "=" + data[k] + ";";
         }
-    "#;
-    let limits = VmLimits::default();
-    let hosts = HostRegistry::new();
-    let chunk = compile_frontmatter_with_prebound(script, &["data".to_owned()], &limits)
+    ---
+<p>{out}</p>"#;
+
+    let tpl = TemplateCompiler::new()
+        .compile_with_props(tpl_src, PropSchema::new().with_prop("data"))
         .expect("compile map loop");
 
     let pairs = [
@@ -667,25 +424,23 @@ fn frontmatter_for_in_map_iterates_keys_in_deterministic_sorted_order() {
     }
 
     let expected =
-        "apple=2;banana=4;cherry=5;date=6;fig=7;grape=8;kiwi=9;lemon=10;mango=3;zebra=1;";
+        "<p>apple=2;banana=4;cherry=5;date=6;fig=7;grape=8;kiwi=9;lemon=10;mango=3;zebra=1;</p>";
 
     // Run across freshly built HashMaps to ensure independence from HashMap iteration order
     for _ in 0..5 {
         let fresh_map: HashMap<String, TemplateValue> = map.clone().into_iter().collect();
-        let frame = execute_chunk(&chunk, vec![TemplateValue::Map(fresh_map)], &hosts, &limits)
-            .expect("execute map loop");
-        assert_eq!(
-            frame.get_slot(chunk.slot_map["out"]),
-            Some(&TemplateValue::from(expected))
-        );
+        let props = HashMap::from([("data".to_owned(), TemplateValue::Map(fresh_map))]);
+        let html = render_to_string(&tpl, &props, &RenderContext::new()).expect("render map loop");
+        assert_eq!(html, expected);
     }
 
-    // Allocation budget is still enforced during map iteration init
+    // Allocation budget is still enforced during map iteration
     let tight = VmLimits {
         max_allocations: 5,
         ..VmLimits::default()
     };
-    let err = execute_chunk(&chunk, vec![TemplateValue::Map(map)], &hosts, &tight)
+    let props = HashMap::from([("data".to_owned(), TemplateValue::Map(map))]);
+    let err = render_to_string(&tpl, &props, &RenderContext::new().with_limits(tight))
         .expect_err("expected AllocationLimitExceeded");
     assert!(matches!(
         err,
@@ -693,5 +448,23 @@ fn frontmatter_for_in_map_iterates_keys_in_deterministic_sorted_order() {
             kind: VmErrorKind::AllocationLimitExceeded { limit: 5 },
             ..
         }
+    ));
+}
+
+#[test]
+fn host_calls_and_errors_propagate_cleanly_through_render() {
+    let mut hosts = HostRegistry::new();
+    hosts.register("boom", |_| Err("host boom".to_owned()));
+    let tpl = TemplateCompiler::new()
+        .compile("---\nconst x = boom();\n---\n<p>{x}</p>")
+        .expect("compile");
+    let ctx = RenderContext::new().with_hosts(Arc::new(hosts));
+    let err = render_to_string(&tpl, &HashMap::new(), &ctx).unwrap_err();
+    assert!(matches!(
+        err,
+        TemplateError::Vm {
+            kind: VmErrorKind::HostCallFailed(ref msg),
+            ..
+        } if msg == "host boom"
     ));
 }

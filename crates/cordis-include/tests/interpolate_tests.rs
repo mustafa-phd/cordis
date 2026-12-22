@@ -1,296 +1,99 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
-use cordis_include::interpolate_env;
-use cordis_spec::{ConfigValue, PathSegment};
+use cordis_include::{
+    ConfigValue, MAX_INTERPOLATION_DEPTH, PathSegment, interpolate_env, interpolate_env_with,
+};
 
-#[test]
-fn interpolates_vars_defaults_required_and_literals() {
-    let env = BTreeMap::from([
-        ("HOST".into(), "db.internal".into()),
-        ("EMPTY".into(), String::new()),
-        ("PORT".into(), "5432".into()),
-    ]);
-
-    let config = ConfigValue::object(vec![
-        (
-            "dsn".into(),
-            ConfigValue::String("postgres://${HOST}:${PORT:-3306}/app".into()),
-        ),
-        (
-            "fallback_missing".into(),
-            ConfigValue::String("${MISSING:-default-val}".into()),
-        ),
-        (
-            "fallback_empty".into(),
-            ConfigValue::String("${EMPTY:-fallback-for-empty}".into()),
-        ),
-        (
-            "nested_fallback".into(),
-            ConfigValue::String("${MISSING:-http://${HOST}:${PORT}}".into()),
-        ),
-        (
-            "escaped".into(),
-            ConfigValue::String("$${HOST} and $${PORT:-8080}".into()),
-        ),
-        (
-            "required_ok".into(),
-            ConfigValue::String("${HOST:?host must be set}".into()),
-        ),
-        (
-            "raw".into(),
-            ConfigValue::RawValue(Box::new(ConfigValue::object(vec![(
-                "template".into(),
-                ConfigValue::String("${UNTOUCHED} ${MISSING:?never}".into()),
-            )]))),
-        ),
-        (
-            "expr".into(),
-            ConfigValue::JsExpr("ctx.std.env.HOST".into()),
-        ),
-    ]);
-
-    let resp = interpolate_env(&config, &env, &[PathSegment::Key("config".into())]);
-    assert!(
-        resp.issues.is_empty(),
-        "unexpected issues: {:?}",
-        resp.issues
-    );
-
-    assert_eq!(
-        resp.value.get("dsn"),
-        Some(&ConfigValue::String(
-            "postgres://db.internal:5432/app".into()
-        ))
-    );
-    assert_eq!(
-        resp.value.get("fallback_missing"),
-        Some(&ConfigValue::String("default-val".into()))
-    );
-    assert_eq!(
-        resp.value.get("fallback_empty"),
-        Some(&ConfigValue::String("fallback-for-empty".into()))
-    );
-    assert_eq!(
-        resp.value.get("nested_fallback"),
-        Some(&ConfigValue::String("http://db.internal:5432".into()))
-    );
-    assert_eq!(
-        resp.value.get("escaped"),
-        Some(&ConfigValue::String("${HOST} and ${PORT:-8080}".into()))
-    );
-    assert_eq!(
-        resp.value.get("required_ok"),
-        Some(&ConfigValue::String("db.internal".into()))
-    );
-    // RawValue must remain completely untouched.
-    assert_eq!(
-        resp.value.get("raw"),
-        Some(&ConfigValue::RawValue(Box::new(ConfigValue::object(vec![
-            (
-                "template".into(),
-                ConfigValue::String("${UNTOUCHED} ${MISSING:?never}".into()),
-            )
-        ]))))
-    );
-    // JsExpr must remain untouched.
-    assert_eq!(
-        resp.value.get("expr"),
-        Some(&ConfigValue::JsExpr("ctx.std.env.HOST".into()))
-    );
+fn obj(entries: impl IntoIterator<Item = (&'static str, ConfigValue)>) -> ConfigValue {
+    ConfigValue::object(
+        entries
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect::<Vec<_>>(),
+    )
 }
 
 #[test]
-fn aggregates_missing_and_required_errors_with_config_paths_and_redacts_secrets() {
-    let env = BTreeMap::from([
-        ("API_SECRET".into(), "top-secret-value-123".into()),
-        ("EMPTY_TOKEN".into(), String::new()),
-    ]);
+fn interpolates_vars_defaults_nested_and_escapes() {
+    let mut env = BTreeMap::new();
+    env.insert("HOST".into(), "127.0.0.1".into());
+    env.insert("EMPTY".into(), String::new());
+    env.insert("FALLBACK".into(), "backup".into());
 
-    let config = ConfigValue::object(vec![
+    let val = obj([
         (
-            "db".into(),
-            ConfigValue::object(vec![(
-                "url".into(),
-                ConfigValue::String("${DATABASE_URL}".into()),
-            )]),
+            "url",
+            ConfigValue::String("http://${HOST}:${PORT:-8080}".into()),
         ),
         (
-            "auth".into(),
-            ConfigValue::Array(vec![ConfigValue::String(
-                "${EMPTY_TOKEN:?must provide auth token}".into(),
-            )]),
+            "nested",
+            ConfigValue::String("${EMPTY:-${FALLBACK:-x}}".into()),
         ),
+        ("escaped", ConfigValue::String("literal $${HOST}".into())),
+        ("plain", ConfigValue::Int(7)),
     ]);
 
-    let resp = interpolate_env(&config, &env, &[PathSegment::Key("config".into())]);
-    assert_eq!(resp.issues.len(), 2);
-
-    assert_eq!(resp.issues[0].key, "DATABASE_URL");
+    let res = interpolate_env(&val, &env, &[]);
+    assert!(res.issues.is_empty(), "issues: {:?}", res.issues);
     assert_eq!(
-        resp.issues[0].path,
-        vec![
-            PathSegment::Key("config".into()),
-            PathSegment::Key("db".into()),
-            PathSegment::Key("url".into()),
-        ]
+        res.value.get("url"),
+        Some(&ConfigValue::String("http://127.0.0.1:8080".into()))
     );
-
-    assert_eq!(resp.issues[1].key, "EMPTY_TOKEN");
     assert_eq!(
-        resp.issues[1].path,
-        vec![
-            PathSegment::Key("config".into()),
-            PathSegment::Key("auth".into()),
-            PathSegment::Index(0),
-        ]
+        res.value.get("nested"),
+        Some(&ConfigValue::String("backup".into()))
     );
-    assert!(resp.issues[1].message.contains("must provide auth token"));
-    assert!(!resp.issues[1].message.contains("top-secret-value-123"));
+    assert_eq!(
+        res.value.get("escaped"),
+        Some(&ConfigValue::String("literal ${HOST}".into()))
+    );
+    assert_eq!(res.value.get("plain"), Some(&ConfigValue::Int(7)));
 }
 
 #[test]
-fn deeply_nested_fallback_scalar_returns_depth_limit_issue_without_stack_overflow() {
-    let depth = 20_000;
-    let mut payload = String::from("key: \"");
-    for _ in 0..depth {
-        payload.push_str("${A:-");
-    }
-    payload.push('x');
-    for _ in 0..depth {
-        payload.push('}');
-    }
-    payload.push('"');
+fn reports_missing_and_required_vars_without_leaking_values() {
+    let mut env = HashMap::new();
+    env.insert("OTHER_SECRET".into(), "super-secret-value-123".into());
+    env.insert("REQ_EMPTY".into(), String::new());
 
-    let parsed = cordis_include::parse_yaml(&payload);
-    assert!(
-        parsed.errors.is_empty(),
-        "unexpected YAML parse errors: {:?}",
-        parsed.errors
-    );
+    let val = obj([
+        ("a", ConfigValue::String("${MISSING_VAR}".into())),
+        (
+            "b",
+            ConfigValue::String("${REQ_EMPTY:?must set token}".into()),
+        ),
+        ("c", ConfigValue::String("${REQ_NO_MSG:?}".into())),
+    ]);
 
-    let env = BTreeMap::from([("SECRET_TOKEN".into(), "do-not-leak-me".into())]);
-    let resp = interpolate_env(&parsed.value, &env, &[PathSegment::Key("root".into())]);
-    assert!(
-        !resp.issues.is_empty(),
-        "expected depth-limit interpolation issue"
-    );
+    let res = interpolate_env_with(&val, &env, &[PathSegment::Key("root".into())]);
+    assert_eq!(res.issues.len(), 3);
+    assert_eq!(res.issues[0].key, "MISSING_VAR");
     assert_eq!(
-        resp.issues[0].path,
+        res.issues[0].path,
         vec![
             PathSegment::Key("root".into()),
-            PathSegment::Key("key".into())
+            PathSegment::Key("a".into())
         ]
     );
-    assert!(resp.issues[0].message.contains("depth limit"));
-    assert!(!resp.issues[0].message.contains("do-not-leak-me"));
-}
-
-#[test]
-fn deeply_nested_unclosed_braces_terminate_in_bounded_time_without_panic() {
-    let depth = 20_000;
-    let mut raw = String::with_capacity(depth * 5);
-    for _ in 0..depth {
-        raw.push_str("${A:-");
+    assert_eq!(res.issues[1].key, "REQ_EMPTY");
+    assert!(res.issues[1].message.contains("must set token"));
+    assert_eq!(res.issues[2].key, "REQ_NO_MSG");
+    for issue in &res.issues {
+        assert!(!issue.message.contains("super-secret-value-123"));
     }
-
-    let config = ConfigValue::object(vec![("unclosed".into(), ConfigValue::String(raw.clone()))]);
-    let resp = interpolate_env(&config, &BTreeMap::new(), &[]);
-    assert!(resp.issues.is_empty());
-    assert_eq!(resp.value.get("unclosed"), Some(&ConfigValue::String(raw)));
 }
 
 #[test]
-fn deeply_nested_array_returns_depth_limit_issue_without_stack_overflow() {
-    let depth = cordis_include::MAX_INTERPOLATION_DEPTH + 16;
-    let mut value = ConfigValue::String("${HOST}".into());
-    for _ in 0..depth {
-        value = ConfigValue::Array(vec![value]);
+fn enforces_interpolation_depth_limit() {
+    let env = BTreeMap::new();
+    let mut expr = String::from("ok");
+    for _ in 0..=(MAX_INTERPOLATION_DEPTH + 2) {
+        expr = format!("${{A:-{expr}}}");
     }
-
-    let resp = interpolate_env(&value, &BTreeMap::new(), &[PathSegment::Key("cfg".into())]);
-    assert!(!resp.issues.is_empty());
-    assert!(resp.issues[0].message.contains("depth limit"));
-    assert_eq!(
-        resp.issues[0].path.len(),
-        1 + cordis_include::MAX_INTERPOLATION_DEPTH
-    );
-    assert_eq!(resp.issues[0].path[0], PathSegment::Key("cfg".into()));
-}
-
-#[test]
-fn interpolate_env_map_matches_btree_interpolation_semantics() {
-    let btree_env: BTreeMap<String, String> = BTreeMap::from([
-        ("HOST".into(), "api.internal".into()),
-        ("PORT".into(), "8443".into()),
-        ("EMPTY".into(), String::new()),
-        ("TOP_SECRET".into(), "super-secret-value-999".into()),
-    ]);
-    let hash_env: std::collections::HashMap<String, String> = btree_env
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-
-    let config = ConfigValue::object(vec![
-        ("plain".into(), ConfigValue::String("no-dollar-here".into())),
-        (
-            "url".into(),
-            ConfigValue::String("https://${HOST}:${PORT:-443}/v1".into()),
-        ),
-        (
-            "fallback".into(),
-            ConfigValue::String("${EMPTY:-default-port}".into()),
-        ),
-        (
-            "escaped".into(),
-            ConfigValue::String("$${LITERAL_VAR}".into()),
-        ),
-        (
-            "raw".into(),
-            ConfigValue::RawValue(Box::new(ConfigValue::String("${MISSING_RAW}".into()))),
-        ),
-        ("expr".into(), ConfigValue::JsExpr("${MISSING_JS}".into())),
-        (
-            "missing_req".into(),
-            ConfigValue::String("${REQ_TOKEN:?token is required}".into()),
-        ),
-    ]);
-
-    let base_path = [PathSegment::Key("root".into())];
-    let btree_resp = interpolate_env(&config, &btree_env, &base_path);
-    let hash_resp = cordis_include::interpolate_env_map(&config, &hash_env, &base_path);
-
-    assert_eq!(hash_resp, btree_resp);
-    assert_eq!(
-        hash_resp.value.get("plain"),
-        Some(&ConfigValue::String("no-dollar-here".into()))
-    );
-    assert_eq!(
-        hash_resp.value.get("url"),
-        Some(&ConfigValue::String("https://api.internal:8443/v1".into()))
-    );
-    assert_eq!(
-        hash_resp.value.get("fallback"),
-        Some(&ConfigValue::String("default-port".into()))
-    );
-    assert_eq!(
-        hash_resp.value.get("escaped"),
-        Some(&ConfigValue::String("${LITERAL_VAR}".into()))
-    );
-    assert_eq!(
-        hash_resp.value.get("raw"),
-        Some(&ConfigValue::RawValue(Box::new(ConfigValue::String(
-            "${MISSING_RAW}".into()
-        ))))
-    );
-    assert_eq!(
-        hash_resp.value.get("expr"),
-        Some(&ConfigValue::JsExpr("${MISSING_JS}".into()))
-    );
-    assert_eq!(hash_resp.issues.len(), 1);
-    assert_eq!(hash_resp.issues[0].key, "REQ_TOKEN");
+    let res = interpolate_env(&ConfigValue::String(expr), &env, &[]);
     assert!(
-        !hash_resp.issues[0]
-            .message
-            .contains("super-secret-value-999")
+        res.issues.iter().any(|i| i.message.contains("depth limit")),
+        "expected depth limit issue, got: {:?}",
+        res.issues
     );
 }

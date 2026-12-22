@@ -164,33 +164,12 @@ fn unsubscribe_removes_all_four_hook_types_in_o1() {
 }
 
 #[test]
-fn set_disposer_on_closed_watcher_returns_disposer_immediately() {
+fn dispose_marks_watcher_closed() {
     let root = Url::parse("file:///workspace/").unwrap();
     let watcher = Arc::new(Watcher::new(root, WatchOptions::default()));
-
-    let initial_called = Arc::new(AtomicUsize::new(0));
-    let ic = Arc::clone(&initial_called);
-    assert!(
-        watcher
-            .set_disposer(Some(Box::new(move || {
-                ic.fetch_add(1, Ordering::Relaxed);
-            })))
-            .is_none()
-    );
-
+    assert!(!watcher.is_closed());
     watcher.dispose();
-    assert_eq!(initial_called.load(Ordering::Relaxed), 1);
     assert!(watcher.is_closed());
-
-    let late_called = Arc::new(AtomicUsize::new(0));
-    let lc = Arc::clone(&late_called);
-    let returned = watcher.set_disposer(Some(Box::new(move || {
-        lc.fetch_add(1, Ordering::Relaxed);
-    })));
-    let disposer = returned.expect("closed watcher must return newly passed disposer");
-    assert_eq!(late_called.load(Ordering::Relaxed), 0);
-    disposer();
-    assert_eq!(late_called.load(Ordering::Relaxed), 1);
 }
 
 #[test]
@@ -300,7 +279,6 @@ fn dispose_drops_all_hook_maps_outside_write_lock() {
     assert_eq!(dropped.load(Ordering::SeqCst), 0);
     watcher.dispose();
     assert_eq!(dropped.load(Ordering::SeqCst), 4);
-    assert_eq!(watcher.debug_hook_counts(), (0, 0, 0, 0));
 }
 
 #[test]
@@ -354,8 +332,6 @@ fn on_hooks_on_closed_watcher_are_noops_and_drop_outside_lock() {
     u2();
     u3();
     u4();
-
-    assert_eq!(watcher.debug_hook_counts(), (0, 0, 0, 0));
 }
 
 #[cfg(not(target_arch = "wasm32"))]

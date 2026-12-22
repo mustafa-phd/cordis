@@ -5,8 +5,8 @@ use cordis_core::lock::lock;
 use url::Url;
 
 use cordis_fs::entry::{
-    AccessMode, CopyOptions, EntryType, MkdirOptions, RemoveOptions, StatOptions, Stats,
-    TransferOptions, WriteOptions, WriteResult,
+    EntryType, MkdirOptions, RemoveOptions, StatOptions, Stats, TransferOptions, WriteOptions,
+    WriteResult,
 };
 use cordis_fs::error::{FsError, FsErrorCode, FsResult};
 use cordis_fs::provider::{BoxFuture, ByteStream, FsProvider, SupportedOps};
@@ -16,19 +16,11 @@ use cordis_fs::fs::Fs;
 
 struct MockProvider {
     ops: SupportedOps,
-    stat_type: EntryType,
 }
 
 impl MockProvider {
     fn with_ops(ops: SupportedOps) -> Arc<Self> {
-        Arc::new(Self {
-            ops,
-            stat_type: EntryType::File,
-        })
-    }
-
-    fn with_stat_type(ops: SupportedOps, stat_type: EntryType) -> Arc<Self> {
-        Arc::new(Self { ops, stat_type })
+        Arc::new(Self { ops })
     }
 }
 
@@ -38,10 +30,9 @@ impl FsProvider for MockProvider {
     }
 
     fn stat(&self, _url: Url, _follow: bool) -> BoxFuture<'_, FsResult<Stats>> {
-        let entry_type = self.stat_type;
         Box::pin(async move {
             Ok(Stats {
-                entry_type,
+                entry_type: EntryType::File,
                 size: 0,
                 mtime_ms: 0,
                 mode: None,
@@ -50,16 +41,6 @@ impl FsProvider for MockProvider {
                 version: None,
             })
         })
-    }
-
-    fn copy(
-        &self,
-        _src: Url,
-        _dest: Url,
-        _exclusive: bool,
-        _atomic: bool,
-    ) -> BoxFuture<'_, FsResult<()>> {
-        Box::pin(async { Ok(()) })
     }
 
     fn watch(&self, _watcher: Arc<Watcher>) -> FsResult<WatchDisposer> {
@@ -94,9 +75,6 @@ async fn unsupported_returning_ops_report_exact_error() {
         .unwrap_err();
     assert_not_supported(err, "mock:///a", "mock:", "write");
 
-    let err = fs.access("mock:///a", AccessMode::Write).await.unwrap_err();
-    assert_not_supported(err, "mock:///a", "mock:", "access");
-
     let err = fs.rename("mock:///from", "mock:///to").await.unwrap_err();
     assert_not_supported(err, "mock:///from", "mock:", "rename");
 
@@ -121,82 +99,11 @@ async fn unsupported_returning_ops_report_exact_error() {
         .unwrap_err();
     assert_not_supported(err, "mock:///dir", "mock:", "mkdir");
 
-    let err = fs.symlink("target", "mock:///link").await.unwrap_err();
-    assert_not_supported(err, "mock:///link", "mock:", "symlink");
-
-    let err = fs.readlink("mock:///link").await.unwrap_err();
-    assert_not_supported(err, "mock:///link", "mock:", "readlink");
-
     let err = fs
         .watch("mock:///a", WatchOptions::default())
         .err()
         .unwrap();
     assert_not_supported(err, "mock:///a", "mock:", "watch");
-}
-
-#[tokio::test]
-async fn copy_file_and_copy_link_capability_guards() {
-    let fs = Fs::new();
-    let src_no_read = MockProvider::with_ops(SupportedOps {
-        stat: true,
-        ..SupportedOps::default()
-    });
-    let dst_with_write = MockProvider::with_ops(SupportedOps {
-        write: true,
-        ..SupportedOps::default()
-    });
-    let _g1 = fs.mount("src1:", src_no_read).unwrap();
-    let _g2 = fs.mount("dst1:", dst_with_write).unwrap();
-
-    let err = fs
-        .copy("src1:///file", "dst1:///file", CopyOptions::default())
-        .await
-        .unwrap_err();
-    assert_not_supported(err, "src1:///file", "src1:", "read");
-
-    let src_with_read = MockProvider::with_ops(SupportedOps {
-        stat: true,
-        read: true,
-        ..SupportedOps::default()
-    });
-    let dst_no_write = MockProvider::with_ops(SupportedOps::default());
-    let _g3 = fs.mount("src2:", src_with_read).unwrap();
-    let _g4 = fs.mount("dst2:", dst_no_write).unwrap();
-
-    let err = fs
-        .copy("src2:///file", "dst2:///file", CopyOptions::default())
-        .await
-        .unwrap_err();
-    assert_not_supported(err, "dst2:///file", "dst2:", "write");
-
-    // Native same-mount copy must work without requiring ops.write or ops.read.
-    let native_copy = MockProvider::with_ops(SupportedOps {
-        stat: true,
-        copy: true,
-        ..SupportedOps::default()
-    });
-    let _g5 = fs.mount("same:", native_copy).unwrap();
-    fs.copy("same:///a", "same:///b", CopyOptions::default())
-        .await
-        .unwrap();
-
-    // copy_link guards destination symlink() and attaches `to`.
-    let src_symlink = MockProvider::with_stat_type(
-        SupportedOps {
-            stat: true,
-            ..SupportedOps::default()
-        },
-        EntryType::Symlink,
-    );
-    let dst_no_symlink = MockProvider::with_ops(SupportedOps::default());
-    let _g6 = fs.mount("lsrc:", src_symlink).unwrap();
-    let _g7 = fs.mount("ldst:", dst_no_symlink).unwrap();
-
-    let err = fs
-        .copy("lsrc:///link", "ldst:///link", CopyOptions::default())
-        .await
-        .unwrap_err();
-    assert_not_supported(err, "ldst:///link", "ldst:", "symlink");
 }
 
 #[test]
@@ -217,7 +124,7 @@ fn reroute_watchers_emits_not_supported_error() {
         lock(&errors_clone).push(err);
     });
 
-    first_guard.unmount();
+    drop(first_guard);
 
     let no_watch_provider = MockProvider::with_ops(SupportedOps::default());
     let _second_guard = fs.mount("mock:", no_watch_provider).unwrap();
@@ -289,7 +196,7 @@ async fn mount_table_routes_catch_all_scheme_and_nested_url_prefixes_with_bounda
             .code,
         FsErrorCode::AlreadyExists
     );
-    catch_all.unmount();
+    drop(catch_all);
 
     // Scheme mount + disjoint URL mounts on another scheme.
     let scheme_guard = fs.mount("mem:", TaggedProvider::new("mem-scheme")).unwrap();
@@ -394,9 +301,9 @@ async fn mount_table_routes_catch_all_scheme_and_nested_url_prefixes_with_bounda
     }
 
     // Unmounting all `app:` URL prefixes prunes the trie so `app:` can be mounted.
-    url_a.unmount();
-    url_a2.unmount();
-    url_sub.unmount();
+    drop(url_a);
+    drop(url_a2);
+    drop(url_sub);
     let app_scheme = fs.mount("app:", TaggedProvider::new("app-all")).unwrap();
     assert_eq!(
         fs.stat("app://host/b/other", StatOptions::default())
@@ -406,9 +313,9 @@ async fn mount_table_routes_catch_all_scheme_and_nested_url_prefixes_with_bounda
             .as_deref(),
         Some("app-all")
     );
-    app_scheme.unmount();
-    scheme_guard.unmount();
-    opaque.unmount();
+    drop(app_scheme);
+    drop(scheme_guard);
+    drop(opaque);
 
     // Catch-all can be mounted again once all mounts are removed.
     let _catch_all_again = fs.mount("", TaggedProvider::new("again")).unwrap();
@@ -749,12 +656,6 @@ async fn memory_read_with_version_matches_stat_and_strips_bom() {
     assert_eq!(via_ref.text, "hello: world\n");
     assert_eq!(via_ref.version, stats.version);
 
-    let via_fs = fs
-        .read_text_with_version("memory:///bom.yml", None)
-        .await
-        .unwrap();
-    assert_eq!(via_fs, via_ref);
-
     // Empty file still returns matching version
     fs.file("memory:///empty.yml")
         .unwrap()
@@ -781,11 +682,6 @@ async fn memory_read_with_version_matches_stat_and_strips_bom() {
             FsPermissionSet::READ,
         ))
         .unwrap();
-    let err = denied_fs
-        .read_text_with_version("memory:///bom.yml", None)
-        .await
-        .unwrap_err();
-    assert_eq!(err.code, FsErrorCode::InterceptDenied);
     let ref_err = denied_fs
         .file("memory:///bom.yml")
         .unwrap()
@@ -846,7 +742,9 @@ async fn local_read_with_version_matches_stat_for_empty_small_and_large_files() 
         .await
         .unwrap();
     let small_read = fs
-        .read_text_with_version(small_url.clone(), None)
+        .file(small_url.clone())
+        .unwrap()
+        .text_with_version(None)
         .await
         .unwrap();
     assert_eq!(small_read.text, "- id: a\n");
@@ -910,9 +808,9 @@ async fn top_level_read_and_write_helpers_cover_bom_if_match_and_options() {
         b"streamed"
     );
 
-    // write_text with UTF-8 BOM + read_text strips BOM + read_bytes preserves BOM
+    // write_file with UTF-8 BOM + read_text strips BOM + read_bytes preserves BOM
     let text_res = fs
-        .write_text("notes.txt", "\u{FEFF}hello world", WriteOptions::default())
+        .write_file("notes.txt", "\u{FEFF}hello world", WriteOptions::default())
         .await
         .unwrap();
     let version = text_res.version.expect("MemoryFs reports version");
@@ -951,9 +849,9 @@ async fn top_level_read_and_write_helpers_cover_bom_if_match_and_options() {
         FsErrorCode::VersionMismatch
     );
 
-    // write_text respects WriteOptions (exclusive rejects existing file)
+    // write_file respects WriteOptions (exclusive rejects existing file)
     assert_eq!(
-        fs.write_text(
+        fs.write_file(
             "notes.txt",
             "overwrite",
             WriteOptions {
@@ -980,170 +878,10 @@ async fn top_level_read_and_write_helpers_cover_bom_if_match_and_options() {
     );
     assert_eq!(
         read_only
-            .write_text("notes.txt", "blocked", WriteOptions::default())
+            .write_file("notes.txt", "blocked", WriteOptions::default())
             .await
             .unwrap_err()
             .code,
         FsErrorCode::InterceptDenied
     );
-}
-
-#[cfg(feature = "memory")]
-#[tokio::test]
-async fn mkdtemp_supports_trailing_slash_and_name_prefixes_and_rejects_missing_parent_or_policy() {
-    use cordis_fs::intercept::{FsIntercept, FsPermissionSet};
-    use cordis_fs::memory::MemoryFs;
-
-    let fs = Fs::with_base_url("memory:///workspace/").unwrap();
-    let _guard = fs.mount("memory:", Arc::new(MemoryFs::new())).unwrap();
-    fs.mkdir("tmp", MkdirOptions { recursive: true })
-        .await
-        .unwrap();
-
-    // Trailing-slash prefix: `tmp/` -> `memory:///workspace/tmp/<12 hex>`
-    let dir1 = fs.mkdtemp("tmp/").await.unwrap();
-    let dir2 = fs.mkdtemp("tmp/").await.unwrap();
-    assert_ne!(dir1, dir2);
-    for dir in [&dir1, &dir2] {
-        let suffix = dir
-            .as_str()
-            .strip_prefix("memory:///workspace/tmp/")
-            .expect("should preserve trailing-slash prefix");
-        assert_eq!(suffix.len(), 12);
-        assert!(
-            suffix
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        );
-        let stats = fs.stat(dir.clone(), StatOptions::default()).await.unwrap();
-        assert_eq!(stats.entry_type, EntryType::Directory);
-    }
-
-    // Name prefix: `tmp/app-` -> `memory:///workspace/tmp/app-<12 hex>`
-    let named = fs.mkdtemp("tmp/app-").await.unwrap();
-    let suffix = named
-        .as_str()
-        .strip_prefix("memory:///workspace/tmp/app-")
-        .expect("should preserve name prefix");
-    assert_eq!(suffix.len(), 12);
-    assert!(
-        suffix
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    );
-    let stats = fs
-        .stat(named.clone(), StatOptions::default())
-        .await
-        .unwrap();
-    assert_eq!(stats.entry_type, EntryType::Directory);
-
-    // Non-hierarchical prefix rejected with InvalidPath
-    let err = fs.mkdtemp("urn:ns").await.unwrap_err();
-    assert_eq!(err.code, FsErrorCode::InvalidPath);
-
-    // Missing parent directory fails with NotFound (does not create parents)
-    let err = fs.mkdtemp("nonexistent/app-").await.unwrap_err();
-    assert_eq!(err.code, FsErrorCode::NotFound);
-
-    // Intercept policy denial fails with InterceptDenied
-    let restricted = fs
-        .with_intercept(FsIntercept::allow(
-            "memory:///workspace/allowed/",
-            FsPermissionSet::WRITE,
-        ))
-        .unwrap();
-    let err = restricted.mkdtemp("tmp/app-").await.unwrap_err();
-    assert_eq!(err.code, FsErrorCode::InterceptDenied);
-}
-
-#[tokio::test]
-async fn mkdtemp_retries_collisions_up_to_16_and_stops_immediately_on_other_errors() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct MkdirScriptProvider {
-        fail_code: FsErrorCode,
-        failures_left: AtomicUsize,
-        calls: AtomicUsize,
-        recursive_seen: Mutex<Vec<bool>>,
-    }
-
-    impl MkdirScriptProvider {
-        fn new(fail_code: FsErrorCode, failures: usize) -> Arc<Self> {
-            Arc::new(Self {
-                fail_code,
-                failures_left: AtomicUsize::new(failures),
-                calls: AtomicUsize::new(0),
-                recursive_seen: Mutex::new(Vec::new()),
-            })
-        }
-    }
-
-    impl FsProvider for MkdirScriptProvider {
-        fn supported_ops(&self) -> SupportedOps {
-            SupportedOps {
-                mkdir: true,
-                ..SupportedOps::default()
-            }
-        }
-
-        fn mkdir(&self, url: Url, recursive: bool) -> BoxFuture<'_, FsResult<()>> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            lock(&self.recursive_seen).push(recursive);
-            let fail = self
-                .failures_left
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                .is_ok();
-            let code = self.fail_code;
-            Box::pin(async move {
-                if fail {
-                    Err(FsError::new(code, Some(url), "simulated mkdir error"))
-                } else {
-                    Ok(())
-                }
-            })
-        }
-    }
-
-    let fs = Fs::new();
-
-    // 1. Retries AlreadyExists collisions and succeeds once a slot is free
-    let retry_ok = MkdirScriptProvider::new(FsErrorCode::AlreadyExists, 3);
-    let _g1 = fs
-        .mount("retry:", Arc::clone(&retry_ok) as Arc<dyn FsProvider>)
-        .unwrap();
-    let created = fs.mkdtemp("retry:///tmp/job-").await.unwrap();
-    assert!(created.as_str().starts_with("retry:///tmp/job-"));
-    assert_eq!(retry_ok.calls.load(Ordering::SeqCst), 4);
-    assert_eq!(*lock(&retry_ok.recursive_seen), vec![false; 4]);
-
-    // 2. Exhausts all 16 attempts on persistent AlreadyExists and returns AlreadyExists
-    let always_collide = MkdirScriptProvider::new(FsErrorCode::AlreadyExists, 100);
-    let _g2 = fs
-        .mount(
-            "collide:",
-            Arc::clone(&always_collide) as Arc<dyn FsProvider>,
-        )
-        .unwrap();
-    let err = fs.mkdtemp("collide:///tmp/").await.unwrap_err();
-    assert_eq!(err.code, FsErrorCode::AlreadyExists);
-    assert_eq!(always_collide.calls.load(Ordering::SeqCst), 16);
-
-    // 3. Stops immediately on non-collision errors (e.g. NotFound) without retrying
-    let missing_parent = MkdirScriptProvider::new(FsErrorCode::NotFound, 100);
-    let _g3 = fs
-        .mount(
-            "missing:",
-            Arc::clone(&missing_parent) as Arc<dyn FsProvider>,
-        )
-        .unwrap();
-    let err = fs.mkdtemp("missing:///nope/app-").await.unwrap_err();
-    assert_eq!(err.code, FsErrorCode::NotFound);
-    assert_eq!(missing_parent.calls.load(Ordering::SeqCst), 1);
-
-    // 4. Stops immediately on NotSupported when provider lacks mkdir
-    let _g4 = fs
-        .mount("nomkdir:", MockProvider::with_ops(SupportedOps::default()))
-        .unwrap();
-    let err = fs.mkdtemp("nomkdir:///tmp/").await.unwrap_err();
-    assert_eq!(err.code, FsErrorCode::NotSupported);
 }
