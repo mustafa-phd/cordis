@@ -274,6 +274,7 @@ async fn run_http_routes_inner(
             }
             ctx.res.set_matched_route(Arc::clone(&route.descriptor));
             ctx.res.set_matched_hooks(route.hooks.clone());
+            ctx.res.set_matched_request(matched.clone());
 
             // 1. Scoped `pre_handler` lifecycle hooks (outer-to-inner; can short-circuit).
             if let Some(ref hooks) = route.hooks {
@@ -384,13 +385,15 @@ pub(super) async fn handle_request_error(
     res: &Response,
     err: ServerError,
 ) {
+    let matched_req = res.take_matched_request();
+    let effective_req = matched_req.as_ref().unwrap_or(req);
     let err_state = Arc::clone(state);
     let err_clone = err.clone();
-    let req_clone = req.clone();
+    let req_clone = effective_req.clone();
     let res_clone = res.clone();
     let err_payload = Arc::new(ServerErrorPayload {
         error: err,
-        req: req.clone(),
+        req: effective_req.clone(),
         res: res.clone(),
     });
     let cascade_res = AssertUnwindSafe(async {
@@ -410,17 +413,17 @@ pub(super) async fn handle_request_error(
 
     match cascade_res {
         Ok(Ok(Ok(()))) => {}
-        Ok(Ok(Err(handler_err))) => state.handle_error(req, &handler_err, res),
+        Ok(Ok(Err(handler_err))) => state.handle_error(effective_req, &handler_err, res),
         Ok(Err(CoreError::Panic(msg))) => {
             res.reset();
             let panic_err = ServerError::Internal(msg);
-            state.handle_error(req, &panic_err, res);
+            state.handle_error(effective_req, &panic_err, res);
         }
-        Ok(Err(core_err)) => state.handle_error(req, &ServerError::from(core_err), res),
+        Ok(Err(core_err)) => state.handle_error(effective_req, &ServerError::from(core_err), res),
         Err(panic_payload) => {
             res.reset();
             let panic_err = panic_to_server_error("server/error handler panicked", panic_payload);
-            state.handle_error(req, &panic_err, res);
+            state.handle_error(effective_req, &panic_err, res);
         }
     }
 }
@@ -464,12 +467,15 @@ pub(super) async fn dispatch_http_request(state: &Arc<ServerState>, req: &Reques
         Ok(())
     };
 
+    let matched_req = res.take_matched_request();
+    let effective_req = matched_req.as_ref().unwrap_or(req);
+
     // Run scoped `on_send` hooks before `build_ntex_response` compression/finalization.
     if request_result.is_ok()
         && let Some(hooks) = res.matched_hooks()
     {
         for hook in &hooks.on_send {
-            match AssertUnwindSafe(async { hook(req.clone(), res.clone()).await })
+            match AssertUnwindSafe(async { hook(effective_req.clone(), res.clone()).await })
                 .catch_unwind()
                 .await
             {
@@ -494,9 +500,11 @@ pub(super) async fn dispatch_http_request(state: &Arc<ServerState>, req: &Reques
     if let Err(mut err) = request_result {
         if let Some(hooks) = res.matched_hooks() {
             for hook in &hooks.on_error {
-                match AssertUnwindSafe(async { hook(err.clone(), req.clone(), res.clone()).await })
-                    .catch_unwind()
-                    .await
+                match AssertUnwindSafe(async {
+                    hook(err.clone(), effective_req.clone(), res.clone()).await
+                })
+                .catch_unwind()
+                .await
                 {
                     Ok(Ok(())) => {
                         if res.claimed() {
@@ -511,12 +519,12 @@ pub(super) async fn dispatch_http_request(state: &Arc<ServerState>, req: &Reques
                         res.reset();
                         let panic_err =
                             panic_to_server_error("on_error hook panicked", panic_payload);
-                        state.handle_error(req, &panic_err, res);
+                        state.handle_error(effective_req, &panic_err, res);
                         return;
                     }
                 }
             }
         }
-        handle_request_error(state, req, res, err).await;
+        handle_request_error(state, effective_req, res, err).await;
     }
 }
