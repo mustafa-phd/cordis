@@ -7,11 +7,9 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context as TaskContext, Poll, Waker};
 
-/// Hook invoked when a cooperatively polled scheduler task panics.
 #[doc(hidden)]
 pub type PanicHook = Arc<dyn Fn(CoreError) + Send + Sync>;
 
-/// Pushes `waker` into `wakers` only if no existing entry satisfies `Waker::will_wake`.
 #[inline]
 pub(crate) fn push_waker_dedup(wakers: &mut Vec<Waker>, waker: &Waker) {
     if !wakers.iter().any(|existing| existing.will_wake(waker)) {
@@ -20,14 +18,11 @@ pub(crate) fn push_waker_dedup(wakers: &mut Vec<Waker>, waker: &Waker) {
 }
 
 /// Optional external task spawner for driving background fiber lifecycle phases.
-///
-/// When no external [`Spawner`] is configured, [`Scheduler`] drives queued
-/// futures cooperatively whenever callers await fiber lifecycle operations
-/// (`settle`, `dispose`, `update`, `Context::tick`, or `Context::flush`).
 pub trait Spawner: Send + Sync + 'static {
     fn spawn(&self, fut: BoxFuture<'static, ()>);
 }
 
+#[derive(Default)]
 struct SchedulerInner {
     tasks: Vec<BoxFuture<'static, ()>>,
     waiters: Vec<Waker>,
@@ -38,10 +33,6 @@ struct SchedulerState {
     panic_hook: OnceLock<PanicHook>,
 }
 
-/// Runtime-agnostic cooperative task scheduler shared across a root [`crate::Context`].
-///
-/// Works identically on native targets and `wasm32-unknown-unknown` without
-/// requiring a specific async runtime.
 #[derive(Clone)]
 #[doc(hidden)]
 pub struct Scheduler {
@@ -55,22 +46,17 @@ impl Scheduler {
         Self {
             spawner,
             state: Arc::new(SchedulerState {
-                inner: Mutex::new(SchedulerInner {
-                    tasks: Vec::new(),
-                    waiters: Vec::new(),
-                }),
+                inner: Mutex::new(SchedulerInner::default()),
                 panic_hook: OnceLock::new(),
             }),
         }
     }
 
-    /// Configures an optional hook invoked when a queued task panics during cooperative polling.
     #[doc(hidden)]
     pub fn set_panic_hook(&self, hook: PanicHook) {
         let _ = self.state.panic_hook.set(hook);
     }
 
-    /// Enqueue a lifecycle phase future for execution.
     #[doc(hidden)]
     pub fn spawn(&self, fut: BoxFuture<'static, ()>) {
         if let Some(spawner) = &self.spawner {
@@ -82,27 +68,21 @@ impl Scheduler {
             inner.tasks.push(fut);
             std::mem::take(&mut inner.waiters)
         };
-        for waker in waiters {
-            waker.wake();
+        for w in waiters {
+            w.wake();
         }
     }
 
-    /// Wake any waiters waiting on scheduler progress.
     pub(crate) fn wake_all(&self) {
-        let waiters = {
-            let mut inner = lock(&self.state.inner);
-            std::mem::take(&mut inner.waiters)
-        };
-        for waker in waiters {
-            waker.wake();
+        let waiters = std::mem::take(&mut lock(&self.state.inner).waiters);
+        for w in waiters {
+            w.wake();
         }
     }
 
-    /// Register a waker to be notified when new tasks are scheduled or state changes.
     #[doc(hidden)]
     pub fn register_waker(&self, waker: &Waker) {
-        let mut inner = lock(&self.state.inner);
-        push_waker_dedup(&mut inner.waiters, waker);
+        push_waker_dedup(&mut lock(&self.state.inner).waiters, waker);
     }
 
     #[doc(hidden)]
@@ -121,10 +101,6 @@ impl Scheduler {
         self.state.inner.is_poisoned()
     }
 
-    /// Drive all queued tasks until every remaining task returns `Poll::Pending`.
-    ///
-    /// Takes tasks out of the lock before polling so tasks may re-entrantly
-    /// enqueue new tasks without deadlocking.
     #[doc(hidden)]
     pub fn poll_pending(&self, cx: &mut TaskContext<'_>) -> bool {
         if self.spawner.is_some() {
@@ -139,7 +115,6 @@ impl Scheduler {
                 }
                 std::mem::take(&mut inner.tasks)
             };
-
             let mut still_pending = Vec::new();
             let mut batch_progress = false;
             for mut task in batch {
@@ -148,31 +123,25 @@ impl Scheduler {
                         batch_progress = true;
                         made_progress = true;
                     }
-                    Ok(Poll::Pending) => {
-                        still_pending.push(task);
-                    }
+                    Ok(Poll::Pending) => still_pending.push(task),
                     Err(payload) => {
                         batch_progress = true;
                         made_progress = true;
                         drop(task);
                         if let Some(hook) = self.state.panic_hook.get() {
-                            let err = CoreError::from_panic(payload, "scheduler task");
-                            hook(err);
+                            hook(CoreError::from_panic(payload, "scheduler task"));
                         }
                     }
                 }
             }
-
             let has_new_tasks = {
                 let mut inner = lock(&self.state.inner);
-                let new_tasks = !inner.tasks.is_empty();
-                // Preserve newly spawned tasks after existing pending tasks.
                 let newly_added = std::mem::take(&mut inner.tasks);
+                let has_new = !newly_added.is_empty();
                 inner.tasks = still_pending;
                 inner.tasks.extend(newly_added);
-                new_tasks
+                has_new
             };
-
             if !batch_progress && !has_new_tasks {
                 break;
             }
@@ -180,14 +149,11 @@ impl Scheduler {
         made_progress
     }
 
-    /// Returns true if there are queued tasks still pending.
     #[doc(hidden)]
     pub fn has_pending(&self) -> bool {
-        let inner = lock(&self.state.inner);
-        !inner.tasks.is_empty()
+        !lock(&self.state.inner).tasks.is_empty()
     }
 
-    /// Poll all queued tasks once until quiescent (analogous to `await setImmediate()`).
     pub(crate) fn tick(&self) -> TickFuture {
         TickFuture {
             scheduler: self.clone(),
@@ -195,7 +161,6 @@ impl Scheduler {
         }
     }
 
-    /// Poll until all queued tasks complete.
     pub(crate) fn flush(&self) -> FlushFuture {
         FlushFuture {
             scheduler: self.clone(),
@@ -203,7 +168,6 @@ impl Scheduler {
     }
 }
 
-/// Future returned by [`crate::Context::tick`], polling all scheduled tasks until quiescent.
 pub struct TickFuture {
     scheduler: Scheduler,
     yielded: bool,
@@ -225,7 +189,6 @@ impl Future for TickFuture {
     }
 }
 
-/// Future returned by [`crate::Context::flush`], driving all queued tasks to completion.
 pub struct FlushFuture {
     scheduler: Scheduler,
 }
@@ -244,7 +207,6 @@ impl Future for FlushFuture {
     }
 }
 
-/// A simple yield future matching `await Promise.resolve()` in JS microtask scheduling.
 pub(crate) struct YieldNow {
     yielded: bool,
 }
@@ -275,7 +237,6 @@ struct OneshotState<T> {
     waker: Option<Waker>,
 }
 
-/// Minimal safe oneshot channel sender (avoids extra runtime/channel crates).
 #[doc(hidden)]
 pub struct OneshotSender<T> {
     state: Arc<Mutex<OneshotState<T>>>,
@@ -322,7 +283,6 @@ impl<T> Drop for OneshotSender<T> {
     }
 }
 
-/// Minimal safe oneshot channel receiver.
 #[doc(hidden)]
 pub struct OneshotReceiver<T> {
     state: Arc<Mutex<OneshotState<T>>>,

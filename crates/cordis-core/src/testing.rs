@@ -1,9 +1,4 @@
-//! Ergonomic dependency-injection test harness for Cordis.
-//!
-//! Provides [`TestContextBuilder`] and [`TestContext`] for NestJS-style DI
-//! testing with O(1) test-scoped service overrides, cross-fiber service
-//! replacement, clean multi-component activation, and automatic lifecycle
-//! teardown (`close().await` plus a safe `Drop` fallback).
+//! Ergonomic DI test harness (`TestContextBuilder` and `TestContext`).
 
 use crate::component::Component;
 use crate::context::Context;
@@ -28,8 +23,6 @@ struct ComponentRegistration {
 
 type OverrideSetupFn = Box<dyn FnOnce(&Context) + Send>;
 
-/// Fluent builder for constructing an isolated [`TestContext`] with O(1)
-/// test-scoped service overrides and registered components.
 #[derive(Default)]
 pub struct TestContextBuilder {
     spawner: Option<Arc<dyn Spawner>>,
@@ -40,40 +33,31 @@ pub struct TestContextBuilder {
 }
 
 impl TestContextBuilder {
-    /// Creates a new empty [`TestContextBuilder`].
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Configures an external [`Spawner`] for the underlying test [`Context`].
     pub fn with_spawner(mut self, spawner: Arc<dyn Spawner>) -> Self {
         self.spawner = Some(spawner);
         self
     }
 
-    /// Overrides the default component activation (`apply`) timeout on the test context.
     pub fn with_apply_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.apply_timeout = Some(timeout);
         self
     }
 
-    /// Overrides the default fiber teardown (`dispose`) timeout on the test context.
     pub fn with_dispose_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.dispose_timeout = Some(timeout);
         self
     }
 
-    /// Disables both default `apply` and `dispose` timeouts on the test context.
     pub fn without_timeouts(mut self) -> Self {
         self.apply_timeout = Some(None);
         self.dispose_timeout = Some(None);
         self
     }
 
-    /// Registers an O(1) test-scoped override for typed [`Service`] `S`.
-    ///
-    /// Overrides take precedence over any real component providing `S` without
-    /// causing duplicate registration or cross-fiber ownership errors.
     #[track_caller]
     pub fn override_service<S: Service>(mut self, service: Arc<S>) -> Self {
         self.overrides.push(Box::new(move |ctx| {
@@ -82,16 +66,11 @@ impl TestContextBuilder {
         self
     }
 
-    /// Convenience wrapper around [`TestContextBuilder::override_service`] taking `S` by value.
     #[track_caller]
     pub fn override_service_value<S: Service>(self, service: S) -> Self {
         self.override_service(Arc::new(service))
     }
 
-    /// Registers an O(1) test-scoped override for a named service.
-    ///
-    /// Overrides take precedence over any real component providing `name` without
-    /// causing duplicate registration or cross-fiber ownership errors.
     #[track_caller]
     pub fn override_named<T: Any + Send + Sync + 'static>(
         mut self,
@@ -105,7 +84,6 @@ impl TestContextBuilder {
         self
     }
 
-    /// Convenience wrapper around [`TestContextBuilder::override_named`] taking `T` by value.
     #[track_caller]
     pub fn override_named_value<T: Any + Send + Sync + 'static>(
         self,
@@ -115,98 +93,72 @@ impl TestContextBuilder {
         self.override_named(name, Arc::new(service))
     }
 
-    /// Registers a [`Component`] to be attached and activated when [`TestContextBuilder::compile`] runs.
-    pub fn with_component(mut self, component: Component) -> Self {
-        self.components.push(ComponentRegistration {
-            component,
-            config: None,
-            options: None,
-        });
-        self
-    }
-
-    /// Registers a [`Component`] with a typed configuration value.
-    pub fn with_component_config<C: Any + Send + Sync + 'static>(
+    fn push_component(
         mut self,
         component: Component,
-        config: C,
+        config: Option<Arc<dyn Any + Send + Sync>>,
+        options: Option<FiberOptions>,
     ) -> Self {
         self.components.push(ComponentRegistration {
             component,
-            config: Some(Arc::new(config)),
-            options: None,
+            config,
+            options,
         });
         self
     }
 
-    /// Registers a [`Component`] with explicit configuration and [`FiberOptions`].
+    pub fn with_component(self, component: Component) -> Self {
+        self.push_component(component, None, None)
+    }
+
+    pub fn with_component_config<C: Any + Send + Sync + 'static>(
+        self,
+        component: Component,
+        config: C,
+    ) -> Self {
+        self.push_component(component, Some(Arc::new(config)), None)
+    }
+
     pub fn with_component_with(
-        mut self,
+        self,
         component: Component,
         config: Arc<dyn Any + Send + Sync>,
         options: FiberOptions,
     ) -> Self {
-        self.components.push(ComponentRegistration {
-            component,
-            config: Some(config),
-            options: Some(options),
-        });
-        self
+        self.push_component(component, Some(config), Some(options))
     }
 
-    /// Registers multiple [`Component`] definitions in order.
-    pub fn with_components<I>(mut self, components: I) -> Self
-    where
-        I: IntoIterator<Item = Component>,
-    {
+    pub fn with_components<I: IntoIterator<Item = Component>>(mut self, components: I) -> Self {
         for component in components {
             self = self.with_component(component);
         }
         self
     }
 
-    /// Builds the test [`Context`], applies all configured service overrides,
-    /// attaches all components, and drives their fibers until active.
-    ///
-    /// If any component fails to attach or activate, all previously attached
-    /// fibers are cleanly disposed before returning the error.
     pub async fn compile(self) -> Result<TestContext, CoreError> {
         let ctx = Context::new_for_testing(self.spawner);
-        if let Some(timeout) = self.apply_timeout {
-            ctx.set_apply_timeout(timeout);
+        if let Some(t) = self.apply_timeout {
+            ctx.set_apply_timeout(t);
         }
-        if let Some(timeout) = self.dispose_timeout {
-            ctx.set_dispose_timeout(timeout);
+        if let Some(t) = self.dispose_timeout {
+            ctx.set_dispose_timeout(t);
         }
-
         for apply_override in self.overrides {
             apply_override(&ctx);
         }
-
         let mut test_ctx = TestContext {
             ctx,
             fibers: Vec::with_capacity(self.components.len()),
             closed: false,
         };
-
         for reg in self.components {
             let attach_res = match (reg.config, reg.options) {
-                (Some(config), Some(options)) => {
-                    test_ctx
-                        .ctx
-                        .use_component_with(reg.component, config, options)
-                }
-                (Some(config), None) => {
-                    test_ctx
-                        .ctx
-                        .use_component_with(reg.component, config, FiberOptions::default())
-                }
-                (None, Some(options)) => {
-                    test_ctx
-                        .ctx
-                        .use_component_with(reg.component, Arc::new(()), options)
-                }
                 (None, None) => test_ctx.ctx.use_component(reg.component),
+                (cfg, opts) => test_ctx.ctx.use_component_with(
+                    reg.component,
+                    cfg.unwrap_or_else(|| Arc::new(())),
+                    opts.unwrap_or_default(),
+                ),
             };
             match attach_res {
                 Ok(fiber) => test_ctx.fibers.push(fiber),
@@ -216,13 +168,7 @@ impl TestContextBuilder {
                 }
             }
         }
-
-        // Drive cooperative tasks to quiescence first so interdependent
-        // components registered in any order can satisfy each other's `inject`.
         test_ctx.ctx.flush().await;
-
-        // When backed by an external spawner, settle any fibers with in-flight
-        // inertia in rounds until no fiber has pending transitions.
         loop {
             let mut settled_any = false;
             for fiber in &test_ctx.fibers {
@@ -235,14 +181,12 @@ impl TestContextBuilder {
                 break;
             }
         }
-
         for fiber in &test_ctx.fibers {
             if let Err(err) = fiber.await_active().await {
                 let _ = test_ctx.close().await;
                 return Err(err);
             }
         }
-
         Ok(test_ctx)
     }
 }
@@ -257,13 +201,6 @@ impl fmt::Debug for TestContextBuilder {
     }
 }
 
-/// Isolated test runtime wrapping a Cordis [`Context`] with O(1) test-scoped
-/// service overrides and automatic lifecycle teardown.
-///
-/// Prefer calling [`TestContext::close`] at the end of async tests to await
-/// asynchronous disposers cleanly. If dropped without calling `close()`, the
-/// [`Drop`] implementation performs a safe best-effort teardown so parallel
-/// tests never leak fibers or overridden services.
 pub struct TestContext {
     ctx: Context,
     fibers: Vec<Fiber>,
@@ -271,43 +208,35 @@ pub struct TestContext {
 }
 
 impl TestContext {
-    /// Starts a new [`TestContextBuilder`].
     pub fn builder() -> TestContextBuilder {
         TestContextBuilder::new()
     }
 
-    /// Returns a reference to the underlying root [`Context`].
     #[inline]
     pub fn context(&self) -> &Context {
         &self.ctx
     }
 
-    /// Returns the [`Fiber`] handles created for components registered on the builder,
-    /// in registration order.
     #[inline]
     pub fn fibers(&self) -> &[Fiber] {
         &self.fibers
     }
 
-    /// Gets a typed [`Service`] without requiring `inject`, returning `Option<Scoped<S>>`.
     #[inline]
     pub fn get_service<S: Service>(&self) -> Option<Scoped<S>> {
         self.ctx.get_service::<S>()
     }
 
-    /// Gets a service by name without requiring `inject`.
     #[inline]
     pub fn get_named<T: Any + Send + Sync + 'static>(&self, name: &str) -> Option<Scoped<T>> {
         self.ctx.get_named::<T>(name)
     }
 
-    /// Resolves a typed [`Service`] on the root test context.
     #[inline]
     pub fn service<S: Service>(&self) -> Result<Scoped<S>, AccessError> {
         self.ctx.service::<S>()
     }
 
-    /// Resolves a named service on the root test context.
     #[inline]
     pub fn service_named<T: Any + Send + Sync + 'static>(
         &self,
@@ -316,21 +245,16 @@ impl TestContext {
         self.ctx.service_named::<T>(name)
     }
 
-    /// Installs or replaces an O(1) test-scoped override for typed [`Service`] `S` at runtime,
-    /// including services originally provided by child fibers/components.
     #[track_caller]
     pub fn override_service<S: Service>(&self, service: Arc<S>) {
         self.ctx.services().set_test_override_typed::<S>(service);
     }
 
-    /// Convenience wrapper around [`TestContext::override_service`] taking `S` by value.
     #[track_caller]
     pub fn override_service_value<S: Service>(&self, service: S) {
         self.override_service(Arc::new(service));
     }
 
-    /// Installs or replaces an O(1) test-scoped override for a named service at runtime,
-    /// including services originally provided by child fibers/components.
     #[track_caller]
     pub fn override_named<T: Any + Send + Sync + 'static>(
         &self,
@@ -342,7 +266,6 @@ impl TestContext {
             .set_test_override_named(name.into(), service);
     }
 
-    /// Convenience wrapper around [`TestContext::override_named`] taking `T` by value.
     #[track_caller]
     pub fn override_named_value<T: Any + Send + Sync + 'static>(
         &self,
@@ -352,24 +275,18 @@ impl TestContext {
         self.override_named(name, Arc::new(service));
     }
 
-    /// Removes a previously installed typed service override, restoring visibility
-    /// of any underlying component-provided service.
     pub fn clear_override<S: Service>(&self) -> bool {
         self.ctx.services().clear_test_override_typed::<S>()
     }
 
-    /// Removes a previously installed named service override, restoring visibility
-    /// of any underlying component-provided service.
     pub fn clear_override_named(&self, name: &str) -> bool {
         self.ctx.services().clear_test_override_named(name)
     }
 
-    /// Clears all test-scoped service overrides.
     pub fn clear_all_overrides(&self) {
         self.ctx.services().clear_all_test_overrides();
     }
 
-    /// Disposes all attached fibers and clears all test-scoped overrides.
     pub async fn close(mut self) -> Result<(), CoreError> {
         if self.closed {
             return Ok(());
@@ -406,31 +323,22 @@ impl Drop for TestContext {
             return;
         }
         self.closed = true;
-
         let mut fut = self.ctx.fiber().dispose();
         let waker = futures_util::task::noop_waker();
         let mut cx = std::task::Context::from_waker(&waker);
-        let mut completed = false;
-        for _ in 0..DROP_POLL_BUDGET {
-            if fut.as_mut().poll(&mut cx).is_ready() {
-                completed = true;
-                break;
-            }
-        }
-
-        if completed {
+        if (0..DROP_POLL_BUDGET).any(|_| fut.as_mut().poll(&mut cx).is_ready()) {
             self.ctx.services().clear_all_test_overrides();
-        } else {
-            #[cfg(not(target_arch = "wasm32"))]
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let ctx = self.ctx.clone();
-                handle.spawn(async move {
-                    let _ = fut.await;
-                    ctx.services().clear_all_test_overrides();
-                });
-                return;
-            }
-            self.ctx.services().clear_all_test_overrides();
+            return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let ctx = self.ctx.clone();
+            handle.spawn(async move {
+                let _ = fut.await;
+                ctx.services().clear_all_test_overrides();
+            });
+            return;
+        }
+        self.ctx.services().clear_all_test_overrides();
     }
 }

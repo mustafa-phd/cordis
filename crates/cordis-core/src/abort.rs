@@ -35,6 +35,7 @@ enum ListenerSlot {
     },
 }
 
+#[derive(Default)]
 struct AbortListenerSlab {
     slots: Vec<ListenerSlot>,
     free_head: Option<usize>,
@@ -42,86 +43,70 @@ struct AbortListenerSlab {
 }
 
 impl AbortListenerSlab {
-    fn new() -> Self {
-        Self {
-            slots: Vec::new(),
-            free_head: None,
-            len: 0,
-        }
-    }
-
-    fn len(&self) -> usize {
-        self.len
-    }
-
     fn insert(&mut self, listener: AbortListener) -> (usize, u64) {
+        self.len += 1;
         if let Some(index) = self.free_head {
-            let (generation, next_free) = match &self.slots[index] {
-                ListenerSlot::Vacant {
-                    generation,
-                    next_free,
-                } => (*generation, *next_free),
-                ListenerSlot::Occupied { .. } => {
-                    unreachable!("free_head must point to a vacant slab slot")
-                }
+            let ListenerSlot::Vacant {
+                generation,
+                next_free,
+            } = self.slots[index]
+            else {
+                unreachable!("free_head must point to a vacant slab slot");
             };
             self.free_head = next_free;
             self.slots[index] = ListenerSlot::Occupied {
                 generation,
                 listener,
             };
-            self.len += 1;
             (index, generation)
         } else {
             let index = self.slots.len();
-            let generation = 1;
             self.slots.push(ListenerSlot::Occupied {
-                generation,
+                generation: 1,
                 listener,
             });
-            self.len += 1;
-            (index, generation)
+            (index, 1)
         }
     }
 
     fn remove(&mut self, index: usize, generation: u64) -> Option<AbortListener> {
         let slot = self.slots.get_mut(index)?;
-        match slot {
-            ListenerSlot::Occupied {
-                generation: slot_gen,
-                ..
-            } if *slot_gen == generation => {
-                let next_gen = slot_gen.wrapping_add(1);
-                let prev = std::mem::replace(
-                    slot,
-                    ListenerSlot::Vacant {
-                        generation: next_gen,
-                        next_free: self.free_head,
-                    },
-                );
-                self.free_head = Some(index);
-                self.len -= 1;
-                match prev {
-                    ListenerSlot::Occupied { listener, .. } => Some(listener),
-                    ListenerSlot::Vacant { .. } => None,
-                }
-            }
-            _ => None,
+        let ListenerSlot::Occupied {
+            generation: slot_gen,
+            ..
+        } = slot
+        else {
+            return None;
+        };
+        if *slot_gen != generation {
+            return None;
+        }
+        let next_gen = slot_gen.wrapping_add(1);
+        let prev = std::mem::replace(
+            slot,
+            ListenerSlot::Vacant {
+                generation: next_gen,
+                next_free: self.free_head,
+            },
+        );
+        self.free_head = Some(index);
+        self.len -= 1;
+        match prev {
+            ListenerSlot::Occupied { listener, .. } => Some(listener),
+            ListenerSlot::Vacant { .. } => None,
         }
     }
 
     fn drain(&mut self) -> Vec<AbortListener> {
         self.free_head = None;
-        let count = self.len;
-        self.len = 0;
-        let slots = std::mem::take(&mut self.slots);
-        let mut listeners = Vec::with_capacity(count);
-        for slot in slots {
+        let count = std::mem::take(&mut self.len);
+        let mut out = Vec::with_capacity(count);
+        for slot in std::mem::take(&mut self.slots) {
             if let ListenerSlot::Occupied { listener, .. } = slot {
-                listeners.push(listener);
+                out.push(listener);
             }
         }
-        listeners
+        out
     }
 }
 
@@ -132,11 +117,31 @@ struct AbortInner {
     wakers: Mutex<Vec<Waker>>,
 }
 
-/// RAII guard returned by scoped [`AbortSignal`] listener registration APIs.
-///
-/// Dropping an [`AbortSubscription`] unregisters the associated abort listener
-/// in O(1) time. Call [`AbortSubscription::detach`] to keep the listener
-/// registered for the lifetime of the [`AbortSignal`].
+impl AbortInner {
+    fn new(aborted: bool) -> Arc<Self> {
+        Arc::new(Self {
+            aborted: AtomicBool::new(aborted),
+            reason: Mutex::new(None),
+            listeners: Mutex::new(AbortListenerSlab::default()),
+            wakers: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn resolved_reason(&self) -> String {
+        lock(&self.reason)
+            .clone()
+            .unwrap_or_else(|| "aborted".to_owned())
+    }
+
+    fn poll_aborted(&self, cx: &mut TaskContext<'_>) -> bool {
+        if self.aborted.load(Ordering::SeqCst) {
+            return true;
+        }
+        push_waker_dedup(&mut lock(&self.wakers), cx.waker());
+        self.aborted.load(Ordering::SeqCst)
+    }
+}
+
 #[must_use = "dropping an AbortSubscription unregisters the abort listener; call `.detach()` to keep it registered"]
 pub struct AbortSubscription {
     inner: Option<Weak<AbortInner>>,
@@ -171,8 +176,6 @@ impl AbortSubscription {
         }
     }
 
-    /// Detaches this subscription so the listener remains registered until the
-    /// [`AbortSignal`] aborts or is dropped.
     pub fn detach(mut self) {
         self.inner = None;
     }
@@ -185,20 +188,14 @@ impl AbortSubscription {
 
 impl Drop for AbortSubscription {
     fn drop(&mut self) {
-        let Some(weak) = self.inner.take() else {
-            return;
-        };
-        let Some(inner) = weak.upgrade() else {
-            return;
-        };
-        // Drop any removed listener outside the slab mutex to avoid re-entrant deadlocks.
-        let removed = lock(&inner.listeners).remove(self.slot, self.generation);
-        drop(removed);
+        if let Some(inner) = self.inner.take().and_then(|w| w.upgrade()) {
+            // Drop removed listener outside the slab mutex to avoid re-entrant deadlocks.
+            let removed = lock(&inner.listeners).remove(self.slot, self.generation);
+            drop(removed);
+        }
     }
 }
 
-/// Abort signal for a single execution of a [`Fiber`](crate::Fiber) or standalone [`AbortController`],
-/// aborted as soon as the fiber leaves its running state or the controller is triggered.
 #[derive(Clone)]
 pub struct AbortSignal {
     inner: Arc<AbortInner>,
@@ -241,136 +238,78 @@ impl AbortSignal {
 
     pub(crate) fn new() -> Self {
         Self {
-            inner: Arc::new(AbortInner {
-                aborted: AtomicBool::new(false),
-                reason: Mutex::new(None),
-                listeners: Mutex::new(AbortListenerSlab::new()),
-                wakers: Mutex::new(Vec::new()),
-            }),
+            inner: AbortInner::new(false),
         }
     }
 
     pub(crate) fn already_aborted() -> Self {
         Self {
-            inner: Arc::new(AbortInner {
-                aborted: AtomicBool::new(true),
-                reason: Mutex::new(None),
-                listeners: Mutex::new(AbortListenerSlab::new()),
-                wakers: Mutex::new(Vec::new()),
-            }),
+            inner: AbortInner::new(true),
         }
     }
 
-    /// Returns whether this signal has been aborted.
     pub fn is_aborted(&self) -> bool {
         self.inner.aborted.load(Ordering::SeqCst)
     }
 
-    /// Returns the optional abort reason string recorded when this signal was aborted.
     pub fn reason(&self) -> Option<String> {
         lock(&self.inner.reason).clone()
     }
 
-    /// Returns the number of currently registered active abort listeners.
     pub fn listener_count(&self) -> usize {
-        lock(&self.inner.listeners).len()
+        lock(&self.inner.listeners).len
     }
 
-    /// Checks whether two signals refer to the exact same execution controller.
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
 
-    /// Registers a scoped listener invoked when this signal aborts (or immediately if already aborted).
-    ///
-    /// Dropping the returned [`AbortSubscription`] unregisters the listener in O(1) time.
-    pub fn on_abort_scoped<F>(&self, listener: F) -> AbortSubscription
-    where
-        F: FnOnce() + Send + 'static,
-    {
+    fn register_scoped(&self, listener: AbortListener) -> AbortSubscription {
         if self.is_aborted() {
-            listener();
+            listener.invoke(&self.inner.resolved_reason());
             return AbortSubscription::inert();
         }
-        let mut listener = Some(listener);
-        let subscription = {
+        let mut slot_entry = Some(listener);
+        let sub = {
             let mut listeners = lock(&self.inner.listeners);
             if !self.is_aborted() {
-                let (slot, generation) =
-                    listeners.insert(AbortListener::Plain(Box::new(listener.take().unwrap())));
+                let (slot, generation) = listeners.insert(slot_entry.take().unwrap());
                 AbortSubscription::new(Arc::downgrade(&self.inner), slot, generation)
             } else {
                 AbortSubscription::inert()
             }
         };
-        if let Some(f) = listener {
-            f();
+        if let Some(l) = slot_entry {
+            l.invoke(&self.inner.resolved_reason());
         }
-        subscription
+        sub
     }
 
-    /// Registers a scoped one-shot listener receiving the abort reason (defaulting to `"aborted"`),
-    /// invoked immediately if already aborted or when aborted.
-    ///
-    /// Dropping the returned [`AbortSubscription`] unregisters the listener in O(1) time.
-    pub fn on_abort_with_reason_scoped<F>(&self, listener: F) -> AbortSubscription
-    where
-        F: FnOnce(&str) + Send + 'static,
-    {
-        if self.is_aborted() {
-            let reason = lock(&self.inner.reason)
-                .clone()
-                .unwrap_or_else(|| "aborted".to_owned());
-            listener(&reason);
-            return AbortSubscription::inert();
-        }
-        let mut listener = Some(listener);
-        let subscription = {
-            let mut listeners = lock(&self.inner.listeners);
-            if !self.is_aborted() {
-                let (slot, generation) = listeners.insert(AbortListener::WithReason(Box::new(
-                    listener.take().unwrap(),
-                )));
-                AbortSubscription::new(Arc::downgrade(&self.inner), slot, generation)
-            } else {
-                AbortSubscription::inert()
-            }
-        };
-        if let Some(f) = listener {
-            let reason = lock(&self.inner.reason)
-                .clone()
-                .unwrap_or_else(|| "aborted".to_owned());
-            f(&reason);
-        }
-        subscription
+    pub fn on_abort_scoped<F: FnOnce() + Send + 'static>(&self, listener: F) -> AbortSubscription {
+        self.register_scoped(AbortListener::Plain(Box::new(listener)))
     }
 
-    /// Registers a listener invoked when this signal aborts (or immediately if already aborted).
-    pub fn on_abort<F>(&self, listener: F)
-    where
-        F: FnOnce() + Send + 'static,
-    {
+    pub fn on_abort_with_reason_scoped<F: FnOnce(&str) + Send + 'static>(
+        &self,
+        listener: F,
+    ) -> AbortSubscription {
+        self.register_scoped(AbortListener::WithReason(Box::new(listener)))
+    }
+
+    pub fn on_abort<F: FnOnce() + Send + 'static>(&self, listener: F) {
         self.on_abort_scoped(listener).detach();
     }
 
-    /// Registers a one-shot listener receiving the abort reason (defaulting to `"aborted"`),
-    /// invoked immediately if already aborted or when aborted.
-    pub fn on_abort_with_reason<F>(&self, listener: F)
-    where
-        F: FnOnce(&str) + Send + 'static,
-    {
+    pub fn on_abort_with_reason<F: FnOnce(&str) + Send + 'static>(&self, listener: F) {
         self.on_abort_with_reason_scoped(listener).detach();
     }
 
-    /// Returns a future that resolves once this signal is aborted.
     pub fn aborted(&self) -> AbortedFuture {
         AbortedFuture {
             inner: Arc::clone(&self.inner),
         }
     }
 
-    /// Returns a future that resolves with the abort reason (defaulting to `"aborted"`)
-    /// once this signal is aborted.
     pub fn aborted_with_reason(&self) -> AbortedReasonFuture {
         AbortedReasonFuture {
             inner: Arc::clone(&self.inner),
@@ -387,11 +326,12 @@ impl AbortSignal {
             if self.inner.aborted.swap(true, Ordering::SeqCst) {
                 return;
             }
-            if let Some(reason_str) = reason {
-                *reason_guard = Some(reason_str.clone());
-                reason_str
-            } else {
-                "aborted".to_owned()
+            match reason {
+                Some(r) => {
+                    *reason_guard = Some(r.clone());
+                    r
+                }
+                None => "aborted".to_owned(),
             }
         };
         let listeners = lock(&self.inner.listeners).drain();
@@ -407,41 +347,30 @@ impl AbortSignal {
     }
 }
 
-/// Controller that creates and triggers a standalone [`AbortSignal`].
-///
-/// Useful for request-scoped timeouts or manual cancellation alongside
-/// fiber-scoped signals returned by [`Fiber::signal`](crate::Fiber::signal).
 #[derive(Clone, Debug)]
 pub struct AbortController {
     signal: AbortSignal,
 }
 
 impl AbortController {
-    /// Creates a new unaborted [`AbortController`].
     pub fn new() -> Self {
         Self {
             signal: AbortSignal::new(),
         }
     }
 
-    /// Returns a clone of the [`AbortSignal`] controlled by this controller.
     pub fn signal(&self) -> AbortSignal {
         self.signal.clone()
     }
 
-    /// Returns whether this controller has already been aborted.
     pub fn is_aborted(&self) -> bool {
         self.signal.is_aborted()
     }
 
-    /// Aborts the associated [`AbortSignal`], invoking registered listeners
-    /// and waking pending [`AbortSignal::aborted`] futures. Calling `abort()`
-    /// more than once is idempotent.
     pub fn abort(&self) {
         self.signal.trigger();
     }
 
-    /// Aborts the associated [`AbortSignal`] with an explicit human-readable reason.
     pub fn abort_with_reason(&self, reason: impl Into<String>) {
         self.signal.trigger_with_reason(Some(reason.into()));
     }
@@ -453,7 +382,6 @@ impl Default for AbortController {
     }
 }
 
-/// Future returned by [`AbortSignal::aborted`].
 pub struct AbortedFuture {
     inner: Arc<AbortInner>,
 }
@@ -462,11 +390,7 @@ impl Future for AbortedFuture {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<()> {
-        if self.inner.aborted.load(Ordering::SeqCst) {
-            return Poll::Ready(());
-        }
-        push_waker_dedup(&mut lock(&self.inner.wakers), cx.waker());
-        if self.inner.aborted.load(Ordering::SeqCst) {
+        if self.inner.poll_aborted(cx) {
             Poll::Ready(())
         } else {
             Poll::Pending
@@ -474,7 +398,6 @@ impl Future for AbortedFuture {
     }
 }
 
-/// Future returned by [`AbortSignal::aborted_with_reason`].
 pub struct AbortedReasonFuture {
     inner: Arc<AbortInner>,
 }
@@ -483,18 +406,8 @@ impl Future for AbortedReasonFuture {
     type Output = String;
 
     fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<String> {
-        if self.inner.aborted.load(Ordering::SeqCst) {
-            let reason = lock(&self.inner.reason)
-                .clone()
-                .unwrap_or_else(|| "aborted".to_owned());
-            return Poll::Ready(reason);
-        }
-        push_waker_dedup(&mut lock(&self.inner.wakers), cx.waker());
-        if self.inner.aborted.load(Ordering::SeqCst) {
-            let reason = lock(&self.inner.reason)
-                .clone()
-                .unwrap_or_else(|| "aborted".to_owned());
-            Poll::Ready(reason)
+        if self.inner.poll_aborted(cx) {
+            Poll::Ready(self.inner.resolved_reason())
         } else {
             Poll::Pending
         }

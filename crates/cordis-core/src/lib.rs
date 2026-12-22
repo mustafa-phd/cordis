@@ -1,11 +1,6 @@
 #![forbid(unsafe_code)]
 
 //! Native Rust core runtime for Cordis.
-//!
-//! Replaces JavaScript `Proxy`, `Reflect`, and prototype-chain context propagation
-//! with explicit [`Scoped<T>`] handles, `Arc`-linked immutable [`Context`] scope
-//! chains, a typed [`ServiceRegistry`], the 7-state [`Fiber`] lifecycle machine,
-//! [`ComponentRegistry`], and [`EventEmitter`].
 
 pub mod abort;
 pub mod codec;
@@ -77,14 +72,9 @@ pub use service::{CallableService, Service};
 #[cfg(feature = "testing")]
 pub use testing::{TestContext, TestContextBuilder};
 
-/// Sleeps asynchronously for `ms` milliseconds on native targets (no-op on `wasm32`).
 pub async fn sleep_ms(ms: u64) {
     #[cfg(not(target_arch = "wasm32"))]
-    {
-        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
-    }
+    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
     #[cfg(target_arch = "wasm32")]
-    {
-        let _ = ms;
-    }
+    let _ = ms;
 }
