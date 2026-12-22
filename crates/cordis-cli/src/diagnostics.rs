@@ -36,7 +36,7 @@ pub use doctor::{
     run_doctor,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use doctor::{run_doctor_with_env, run_doctor_with_options};
+pub use doctor::{run_doctor_with_env, run_doctor_with_options, run_doctor_with_options_and_mode};
 pub use graph::{GraphOutput, build_dependency_graph_for_config, format_dependency_graph};
 #[cfg(not(target_arch = "wasm32"))]
 pub use info::format_report_json;

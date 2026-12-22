@@ -213,7 +213,7 @@ pub(super) fn validate_parsed_config_value(
     )
 }
 
-fn validate_interpolated_config_value(
+pub(super) fn validate_interpolated_config_value(
     config_path: &str,
     interpolated_value: &ConfigValue,
     interpolation_issues: Vec<InterpolationIssue>,

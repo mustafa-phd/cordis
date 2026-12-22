@@ -6,7 +6,9 @@ use serde::Serialize;
 #[cfg(not(target_arch = "wasm32"))]
 use super::WASM_MAGIC_HEADER;
 #[cfg(not(target_arch = "wasm32"))]
-use super::check::{check_yaml_content, resolve_plugin_disk_path};
+use super::check::{
+    resolve_config_file_with_mode, resolve_plugin_disk_path, validate_interpolated_config_value,
+};
 use crate::cli::DoctorOptions;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::config::DEFAULT_WASM_BUILD_TARGET;
@@ -168,8 +170,18 @@ pub fn run_doctor(options: &DoctorOptions) -> DoctorReport {
             Ok(env_res) => env_res.loaded.env.as_map(),
             Err(_) => &fallback_env,
         };
+        let active_mode = match &env_result {
+            Ok(env_res) => Some(env_res.mode.as_str()),
+            Err(_) => options
+                .env
+                .mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty()),
+        };
         let mut report = run_doctor_internal(
             std::path::Path::new(&options.path),
+            active_mode,
             env_map,
             &options.extra_plugins,
             &temp_dir,
@@ -222,8 +234,35 @@ pub fn run_doctor_with_options(
     trust_keys: &[String],
     ledgers: &[String],
 ) -> DoctorReport {
+    run_doctor_with_options_and_mode(
+        config_path,
+        None,
+        env,
+        extra_plugins,
+        temp_dir,
+        allow_unsigned_wasm,
+        trust_keys,
+        ledgers,
+    )
+}
+
+/// Runs `cordis doctor` with an optional mode overlay selector, explicit trust policy,
+/// trusted ML-DSA-65 public keys, and optional `postcard`-encoded BLAKE3 integrity ledger files.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+pub fn run_doctor_with_options_and_mode(
+    config_path: &std::path::Path,
+    mode: Option<&str>,
+    env: &BTreeMap<String, String>,
+    extra_plugins: &[String],
+    temp_dir: &std::path::Path,
+    allow_unsigned_wasm: bool,
+    trust_keys: &[String],
+    ledgers: &[String],
+) -> DoctorReport {
     run_doctor_internal(
         config_path,
+        mode,
         env,
         extra_plugins,
         temp_dir,
@@ -238,6 +277,7 @@ pub fn run_doctor_with_options(
 #[allow(clippy::too_many_arguments)]
 fn run_doctor_internal(
     config_path: &std::path::Path,
+    mode: Option<&str>,
     env: &BTreeMap<String, String>,
     extra_plugins: &[String],
     temp_dir: &std::path::Path,
@@ -250,17 +290,37 @@ fn run_doctor_internal(
     let display_path = config_path.display().to_string();
     let base_dir = config_path.parent().filter(|p| !p.as_os_str().is_empty());
 
-    // 1. Config file existence & readability.
-    let config_content = match std::fs::read_to_string(config_path) {
-        Ok(content) => {
-            checks.push(DoctorCheck {
-                name: "Config file".to_string(),
-                status: CheckStatus::Pass,
-                detail: format!("{display_path} exists and is readable"),
-                fix: None,
-            });
-            Some(content)
-        }
+    // 1. Config file existence & readability probe.
+    let config_readable = match std::fs::File::open(config_path) {
+        Ok(file) => match file.metadata() {
+            Ok(meta) if meta.is_dir() => {
+                checks.push(DoctorCheck {
+                    name: "Config file".to_string(),
+                    status: CheckStatus::Fail,
+                    detail: format!("cannot read {display_path}: Is a directory"),
+                    fix: Some(format!("Check read permissions on {display_path}.")),
+                });
+                false
+            }
+            Ok(_) => {
+                checks.push(DoctorCheck {
+                    name: "Config file".to_string(),
+                    status: CheckStatus::Pass,
+                    detail: format!("{display_path} exists and is readable"),
+                    fix: None,
+                });
+                true
+            }
+            Err(err) => {
+                checks.push(DoctorCheck {
+                    name: "Config file".to_string(),
+                    status: CheckStatus::Fail,
+                    detail: format!("cannot read {display_path}: {err}"),
+                    fix: Some(format!("Check read permissions on {display_path}.")),
+                });
+                false
+            }
+        },
         Err(err) => {
             let fix = if err.kind() == std::io::ErrorKind::NotFound {
                 format!("Create {display_path} or pass a custom path via `cordis doctor <path>`.")
@@ -273,41 +333,91 @@ fn run_doctor_internal(
                 detail: format!("cannot read {display_path}: {err}"),
                 fix: Some(fix),
             });
-            None
+            false
         }
     };
 
-    // 2. Config validation (YAML syntax, aliases, env interpolation, WASM plugin policy).
+    // 2. Config validation (mode overlay resolution, YAML syntax, aliases, env interpolation, WASM plugin policy).
     let mut valid_wasm_plugins = Vec::new();
-    if let Some(content) = config_content {
-        let check_report = check_yaml_content(&display_path, &content, env, extra_plugins);
-        if check_report.is_ok() {
-            checks.push(DoctorCheck {
-                name: "Config validation".to_string(),
-                status: CheckStatus::Pass,
-                detail: format!(
-                    "YAML syntax, aliases, env vars, and plugin policy are valid ({} WASM plugin(s))",
-                    check_report.wasm_plugins.len()
-                ),
-                fix: None,
-            });
-            valid_wasm_plugins = check_report.wasm_plugins;
-        } else {
-            let summary = check_report
-                .diagnostics
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("; ");
-            checks.push(DoctorCheck {
-                name: "Config validation".to_string(),
-                status: CheckStatus::Fail,
-                detail: summary,
-                fix: Some(format!(
-                    "Run `cordis check {display_path}` and resolve the reported configuration errors."
-                )),
-            });
-            valid_wasm_plugins = check_report.wasm_plugins;
+    if config_readable {
+        let check_cmd = match mode {
+            Some(m) => format!("cordis check {display_path} --mode {m}"),
+            None => format!("cordis check {display_path}"),
+        };
+        match resolve_config_file_with_mode(config_path, mode, env) {
+            Ok(resolved) => {
+                let overlay_paths: Vec<&str> = resolved
+                    .layers
+                    .iter()
+                    .skip(1)
+                    .map(|layer| layer.path.as_str())
+                    .collect();
+                let check_report = validate_interpolated_config_value(
+                    &resolved.config_path,
+                    &resolved.value,
+                    resolved.interpolation_issues,
+                    resolved.root_pos,
+                    extra_plugins,
+                );
+                if check_report.is_ok() {
+                    let detail = if overlay_paths.is_empty() {
+                        format!(
+                            "YAML syntax, aliases, env vars, and plugin policy are valid ({} WASM plugin(s))",
+                            check_report.wasm_plugins.len()
+                        )
+                    } else {
+                        format!(
+                            "YAML syntax, aliases, env vars, and plugin policy are valid ({} WASM plugin(s); {} overlay(s): [{}])",
+                            check_report.wasm_plugins.len(),
+                            overlay_paths.len(),
+                            overlay_paths.join(", ")
+                        )
+                    };
+                    checks.push(DoctorCheck {
+                        name: "Config validation".to_string(),
+                        status: CheckStatus::Pass,
+                        detail,
+                        fix: None,
+                    });
+                    valid_wasm_plugins = check_report.wasm_plugins;
+                } else {
+                    let summary = check_report
+                        .diagnostics
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    let detail = if overlay_paths.is_empty() {
+                        summary
+                    } else {
+                        format!("{summary} (overlays: [{}])", overlay_paths.join(", "))
+                    };
+                    checks.push(DoctorCheck {
+                        name: "Config validation".to_string(),
+                        status: CheckStatus::Fail,
+                        detail,
+                        fix: Some(format!(
+                            "Run `{check_cmd}` and resolve the reported configuration errors."
+                        )),
+                    });
+                    valid_wasm_plugins = check_report.wasm_plugins;
+                }
+            }
+            Err(diagnostics) => {
+                let summary = diagnostics
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                checks.push(DoctorCheck {
+                    name: "Config validation".to_string(),
+                    status: CheckStatus::Fail,
+                    detail: summary,
+                    fix: Some(format!(
+                        "Run `{check_cmd}` and resolve the reported configuration errors."
+                    )),
+                });
+            }
         }
     } else {
         checks.push(DoctorCheck {
