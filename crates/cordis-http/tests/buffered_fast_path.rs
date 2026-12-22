@@ -308,10 +308,12 @@ async fn http_request_fast_path_without_and_with_external_fetch_listeners() {
 
     // 1. Without external http/fetch listeners: fast path preserves default headers and skips hook wrapper
     let body = http
-        .get("/echo", RequestConfig::new())
+        .get("/echo")
+        .send()
         .await
         .unwrap()
-        .into_text()
+        .text()
+        .await
         .unwrap();
     assert_eq!(body, "default=true,hook=false");
 
@@ -329,19 +331,23 @@ async fn http_request_fast_path_without_and_with_external_fetch_listeners() {
 
     // 3. Without external listeners: RedirectMode::Follow succeeds when hops allowed
     let redirected = http
-        .get("/redir", RequestConfig::new())
+        .get("/redir")
+        .send()
         .await
         .unwrap()
-        .into_text()
+        .text()
+        .await
         .unwrap();
     assert_eq!(redirected, "default=true,hook=false");
 
     // 4. Built-in data: URL handler still works when no external listeners are registered
     let data_text = http
-        .get("data:text/plain,fast-path-data", RequestConfig::new())
+        .get("data:text/plain,fast-path-data")
+        .send()
         .await
         .unwrap()
-        .into_text()
+        .text()
+        .await
         .unwrap();
     assert_eq!(data_text, "fast-path-data");
 
@@ -373,19 +379,23 @@ async fn http_request_fast_path_without_and_with_external_fetch_listeners() {
         .unwrap();
 
     let body_with_hook = http
-        .get("/echo", RequestConfig::new())
+        .get("/echo")
+        .send()
         .await
         .unwrap()
-        .into_text()
+        .text()
+        .await
         .unwrap();
     assert_eq!(body_with_hook, "default=true,hook=true");
     assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
 
     let short_circuited = http
-        .get("/short-circuit", RequestConfig::new())
+        .get("/short-circuit")
+        .send()
         .await
         .unwrap()
-        .into_text()
+        .text()
+        .await
         .unwrap();
     assert_eq!(short_circuited, "from-hook");
     assert_eq!(hook_calls.load(Ordering::SeqCst), 2);
@@ -393,10 +403,12 @@ async fn http_request_fast_path_without_and_with_external_fetch_listeners() {
     // 6. Disposing the external listener returns to the zero-hook fast path
     guard.dispose().await.unwrap();
     let body_after_dispose = http
-        .get("/echo", RequestConfig::new())
+        .get("/echo")
+        .send()
         .await
         .unwrap()
-        .into_text()
+        .text()
+        .await
         .unwrap();
     assert_eq!(body_after_dispose, "default=true,hook=false");
     assert_eq!(hook_calls.load(Ordering::SeqCst), 2);

@@ -63,10 +63,9 @@ async fn http_forward_proxy_honors_abort_signal_without_pooling_aborted_stream()
     });
 
     let err = http
-        .get(
-            "http://example.invalid/slow",
-            RequestConfig::default().signal(controller.signal()),
-        )
+        .get("http://example.invalid/slow")
+        .signal(controller.signal())
+        .send()
         .await
         .unwrap_err();
     assert!(
@@ -75,10 +74,12 @@ async fn http_forward_proxy_honors_abort_signal_without_pooling_aborted_stream()
     );
 
     let ok = http
-        .get("http://example.invalid/fast", RequestConfig::default())
+        .get("http://example.invalid/fast")
+        .send()
         .await
         .unwrap()
-        .into_text()
+        .text()
+        .await
         .unwrap();
     assert_eq!(ok, "ok");
     assert_eq!(conn_count.load(Ordering::SeqCst), 2);
@@ -311,14 +312,13 @@ async fn http_forward_proxy_streams_upload_chunks_incrementally_before_stream_en
         );
 
     let text = http
-        .post(
-            "http://example.invalid/upload",
-            RequestBody::stream(body_stream),
-            RequestConfig::default(),
-        )
+        .post("http://example.invalid/upload")
+        .body(RequestBody::stream(body_stream))
+        .send()
         .await
         .unwrap()
-        .into_text()
+        .text()
+        .await
         .unwrap();
     assert_eq!(text, "uploaded:19");
     assert_eq!(*received_body.lock().unwrap(), b"chunk-one-chunk-two");
@@ -395,14 +395,13 @@ async fn http_forward_proxy_pools_16_concurrent_keep_alive_sockets_across_waves(
     for i in 0..WAVE_SIZE {
         let h = http.clone();
         wave1.push(tokio::spawn(async move {
-            h.get(
-                &format!("http://example.invalid/w1/{i}"),
-                RequestConfig::default(),
-            )
-            .await
-            .unwrap()
-            .into_text()
-            .unwrap()
+            h.get(format!("http://example.invalid/w1/{i}"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap()
         }));
     }
     for task in wave1 {
@@ -416,14 +415,13 @@ async fn http_forward_proxy_pools_16_concurrent_keep_alive_sockets_across_waves(
     for i in 0..WAVE_SIZE {
         let h = http.clone();
         wave2.push(tokio::spawn(async move {
-            h.get(
-                &format!("http://example.invalid/w2/{i}"),
-                RequestConfig::default(),
-            )
-            .await
-            .unwrap()
-            .into_text()
-            .unwrap()
+            h.get(format!("http://example.invalid/w2/{i}"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap()
         }));
     }
     for task in wave2 {
@@ -616,10 +614,12 @@ async fn http_forward_proxy_abort_and_early_drop_close_dirty_socket_without_pool
 
     // Subsequent request must open a fresh connection (idx == 2), not reuse dirty sockets.
     let ok = http
-        .get("http://example.invalid/clean", RequestConfig::default())
+        .get("http://example.invalid/clean")
+        .send()
         .await
         .unwrap()
-        .into_text()
+        .text()
+        .await
         .unwrap();
     assert_eq!(ok, "clean");
     assert_eq!(conn_count.load(Ordering::SeqCst), 3);

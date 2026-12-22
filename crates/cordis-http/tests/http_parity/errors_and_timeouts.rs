@@ -166,12 +166,10 @@ async fn deterministic_config_decode_and_redirect_errors_perform_zero_retries() 
     fetch_attempts.store(0, Ordering::SeqCst);
     server_hits.store(0, Ordering::SeqCst);
     let err = http
-        .get(
-            &format!("{base}/bad-json"),
-            RequestConfig::default()
-                .response_type(ResponseType::Json)
-                .retry(retry_cfg.clone()),
-        )
+        .get(format!("{base}/bad-json"))
+        .response_type(ResponseType::Json)
+        .retry(retry_cfg.clone())
+        .send_decoded()
         .await
         .unwrap_err();
     assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
@@ -183,12 +181,10 @@ async fn deterministic_config_decode_and_redirect_errors_perform_zero_retries() 
     fetch_attempts.store(0, Ordering::SeqCst);
     server_hits.store(0, Ordering::SeqCst);
     let err = http
-        .get(
-            &format!("{base}/bad-json"),
-            RequestConfig::default()
-                .response_type(ResponseType::Custom("unknown_decoder".into()))
-                .retry(retry_cfg),
-        )
+        .get(format!("{base}/bad-json"))
+        .response_type(ResponseType::Custom("unknown_decoder".into()))
+        .retry(retry_cfg)
+        .send_decoded()
         .await
         .unwrap_err();
     assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));

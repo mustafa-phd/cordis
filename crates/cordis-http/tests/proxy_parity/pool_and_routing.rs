@@ -5,7 +5,7 @@ use std::time::Duration;
 use cordis_core::Context;
 use cordis_http::{
     Http, HttpConfig, HttpProxyScope, LruProxyPool, PROXY_DISPATCHER_CACHE_LIMIT, ProxyDescriptor,
-    RequestConfig, bypass_proxy, negotiate_http_connect, open_http_connect_stream, proxy_cache_key,
+    bypass_proxy, negotiate_http_connect, open_http_connect_stream, proxy_cache_key,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -245,10 +245,12 @@ async fn http_forward_proxy_sends_absolute_form_and_proxy_auth_and_respects_no_p
 
     // Proxied plain HTTP request must send absolute-form target and Basic Proxy-Authorization
     let proxied = http
-        .get("http://example.invalid/hello?x=1", RequestConfig::default())
+        .get("http://example.invalid/hello?x=1")
+        .send()
         .await
         .unwrap()
-        .into_text()
+        .text()
+        .await
         .unwrap();
     assert!(proxied.contains("GET http://example.invalid/hello?x=1 HTTP/1.1"));
 
@@ -263,10 +265,12 @@ async fn http_forward_proxy_sends_absolute_form_and_proxy_auth_and_respects_no_p
     // no_proxy target bypasses proxy and hits direct server
     let direct_url = format!("http://127.0.0.1:{direct_port}/bypass");
     let direct = http
-        .get(&direct_url, RequestConfig::default())
+        .get(&direct_url)
+        .send()
         .await
         .unwrap()
-        .into_text()
+        .text()
+        .await
         .unwrap();
     assert_eq!(direct, "direct");
     assert_eq!(seen_requests.lock().unwrap().len(), 1);
@@ -374,9 +378,11 @@ async fn custom_proxy_registration_override_and_disposal() {
     let http = Http::register(&ctx, HttpConfig::default()).unwrap();
 
     // Unregistered scheme fails
-    let cfg = RequestConfig::default().proxy_agent("custom://127.0.0.1:9999");
+    let proxy_agent = "custom://127.0.0.1:9999";
     let err = http
-        .get("http://example.invalid/", cfg.clone())
+        .get("http://example.invalid/")
+        .proxy_agent(proxy_agent)
+        .send()
         .await
         .unwrap_err();
     assert!(
@@ -414,16 +420,22 @@ async fn custom_proxy_registration_override_and_disposal() {
 
     // First and second requests hit cache (resolver called once)
     let r1 = http
-        .get("http://example.invalid/1", cfg.clone())
+        .get("http://example.invalid/1")
+        .proxy_agent(proxy_agent)
+        .send()
         .await
         .unwrap()
-        .into_text()
+        .text()
+        .await
         .unwrap();
     let r2 = http
-        .get("http://example.invalid/2", cfg.clone())
+        .get("http://example.invalid/2")
+        .proxy_agent(proxy_agent)
+        .send()
         .await
         .unwrap()
-        .into_text()
+        .text()
+        .await
         .unwrap();
     assert_eq!(r1, "ok");
     assert_eq!(r2, "ok");
@@ -431,7 +443,12 @@ async fn custom_proxy_registration_override_and_disposal() {
 
     // Disposing removes registration and evicts cache
     guard.dispose().await.unwrap();
-    let err_after = http.get("http://example.invalid/3", cfg).await.unwrap_err();
+    let err_after = http
+        .get("http://example.invalid/3")
+        .proxy_agent(proxy_agent)
+        .send()
+        .await
+        .unwrap_err();
     assert!(err_after.to_string().to_ascii_lowercase().contains("proxy"));
 
     proxy_task.abort();

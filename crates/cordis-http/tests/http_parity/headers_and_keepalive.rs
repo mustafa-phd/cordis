@@ -199,13 +199,12 @@ async fn direct_fetch_honors_keep_alive_false_with_connection_close() {
     .unwrap();
 
     let echoed1 = http
-        .get(
-            &format!("http://127.0.0.1:{}/close-default", addr.port()),
-            RequestConfig::default(),
-        )
+        .get(format!("http://127.0.0.1:{}/close-default", addr.port()))
+        .send()
         .await
         .unwrap()
-        .into_text()
+        .text()
+        .await
         .unwrap();
     assert!(
         echoed1.to_ascii_lowercase().contains("connection: close"),
@@ -214,13 +213,13 @@ async fn direct_fetch_honors_keep_alive_false_with_connection_close() {
 
     // Explicit Connection: keep-alive header is not overridden with Connection: close.
     let echoed2 = http
-        .get(
-            &format!("http://127.0.0.1:{}/explicit-conn", addr.port()),
-            RequestConfig::new().header("Connection", "keep-alive"),
-        )
+        .get(format!("http://127.0.0.1:{}/explicit-conn", addr.port()))
+        .header("Connection", "keep-alive")
+        .send()
         .await
         .unwrap()
-        .into_text()
+        .text()
+        .await
         .unwrap();
     assert!(
         !echoed2.to_ascii_lowercase().contains("connection: close"),
@@ -264,7 +263,8 @@ async fn head_validates_status_by_default_and_respects_custom_validator() {
 
     // 2xx succeeds and returns headers.
     let ok_headers = http
-        .head("/ok", RequestConfig::default())
+        .head("/ok")
+        .send_decoded()
         .await
         .unwrap()
         .into_headers()
@@ -272,27 +272,20 @@ async fn head_validates_status_by_default_and_respects_custom_validator() {
     assert_eq!(ok_headers.get("x-head-status"), Some("ok"));
 
     // 4xx fails with StatusError by default.
-    let err_404 = http
-        .head("/missing", RequestConfig::default())
-        .await
-        .unwrap_err();
+    let err_404 = http.head("/missing").send_decoded().await.unwrap_err();
     assert_eq!(err_404.code(), Some(HttpErrorCode::StatusError));
     assert_eq!(err_404.status(), Some(404));
 
     // 5xx fails with StatusError by default.
-    let err_500 = http
-        .head("/boom", RequestConfig::default())
-        .await
-        .unwrap_err();
+    let err_500 = http.head("/boom").send_decoded().await.unwrap_err();
     assert_eq!(err_500.code(), Some(HttpErrorCode::StatusError));
     assert_eq!(err_500.status(), Some(500));
 
     // Custom validate_status override allows 4xx and 5xx and returns headers.
     let headers_404 = http
-        .head(
-            "/missing",
-            RequestConfig::default().validate_status(|s| s == 404),
-        )
+        .head("/missing")
+        .validate_status(|s| s == 404)
+        .send_decoded()
         .await
         .unwrap()
         .into_headers()
@@ -300,10 +293,9 @@ async fn head_validates_status_by_default_and_respects_custom_validator() {
     assert_eq!(headers_404.get("x-head-status"), Some("missing"));
 
     let headers_500 = http
-        .head(
-            "/boom",
-            RequestConfig::default().validate_status(|s| s == 500),
-        )
+        .head("/boom")
+        .validate_status(|s| s == 500)
+        .send_decoded()
         .await
         .unwrap()
         .into_headers()

@@ -693,6 +693,15 @@ impl HttpResponse {
         decode_json_bytes(&bytes)
     }
 
+    /// Reads and decodes the response body as binary `postcard` directly into `T`.
+    pub async fn postcard<T: DeserializeOwned>(&self) -> Result<T, HttpError> {
+        let bytes = self.body.read_all().await?;
+        cordis_core::decode_postcard(&bytes).map_err(|e| {
+            HttpError::decode_error(format!("failed to decode postcard response: {e}"))
+                .with_cause(e)
+        })
+    }
+
     /// Reads and validates the response body as external HTTP `application/json` bytes
     /// without allocating a DOM tree.
     pub async fn json_bytes(&self) -> Result<Bytes, HttpError> {

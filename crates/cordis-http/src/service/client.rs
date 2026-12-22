@@ -10,10 +10,10 @@ use cordis_fs::Fs;
 use futures_util::future::BoxFuture;
 use url::Url;
 
-use crate::body::{DecodedValue, HttpResponse, RequestBody};
+use crate::body::{DecodedValue, HttpResponse};
 use crate::config::{
-    HttpConfig, HttpIntercept, HttpProxyScope, ProxyDescriptor, ProxyResolver, RequestConfig,
-    ResponseType, merge_headers, resolve_url,
+    HttpConfig, HttpIntercept, HttpProxyScope, ProxyDescriptor, ProxyResolver, merge_headers,
+    resolve_url,
 };
 use crate::error::HttpError;
 use crate::events::{
@@ -21,6 +21,8 @@ use crate::events::{
 };
 use crate::protocol::{handle_data_url, handle_file_url};
 use crate::transport::HttpTransport;
+
+use super::builder::RequestBuilder;
 
 use super::proxy_cache::{
     NEXT_PROXY_REGISTRATION_ID, PROXY_RESOLUTION_CACHE_LIMIT, ProxyRegistration,
@@ -282,94 +284,43 @@ impl Http {
         intercepted
     }
 
-    /// Shorthand `GET` request returning a decoded [`DecodedValue`].
-    pub async fn get(
+    /// Starts building an HTTP request with a custom `method` and target `url`.
+    pub fn request_builder(
         &self,
-        url: &str,
-        mut config: RequestConfig,
-    ) -> Result<DecodedValue, HttpError> {
-        config.method = Some("GET".to_owned());
-        let validate_status = config.validate_status.take();
-        let response_type = config.response_type.take();
-        let resp = self.request(url, config).await?;
-        self.decode_response(resp, validate_status, response_type)
-            .await
+        method: impl Into<String>,
+        url: impl Into<String>,
+    ) -> RequestBuilder<'_> {
+        RequestBuilder::new(self, method.into(), url.into())
     }
 
-    /// Sends an HTTP DELETE request with default status validation (`status < 400`) and decodes the response.
-    pub async fn delete(
-        &self,
-        url: &str,
-        mut config: RequestConfig,
-    ) -> Result<DecodedValue, HttpError> {
-        config.method = Some("DELETE".to_owned());
-        let validate_status = config.validate_status.take();
-        let response_type = config.response_type.take();
-        let resp = self.request(url, config).await?;
-        self.decode_response(resp, validate_status, response_type)
-            .await
+    /// Starts building an HTTP `GET` request.
+    pub fn get(&self, url: impl Into<String>) -> RequestBuilder<'_> {
+        self.request_builder("GET", url)
     }
 
-    /// Sends an HTTP POST request with `body` and default status validation (`status < 400`).
-    pub async fn post(
-        &self,
-        url: &str,
-        body: impl Into<RequestBody>,
-        mut config: RequestConfig,
-    ) -> Result<DecodedValue, HttpError> {
-        config.method = Some("POST".to_owned());
-        config.body = body.into();
-        let validate_status = config.validate_status.take();
-        let response_type = config.response_type.take();
-        let resp = self.request(url, config).await?;
-        self.decode_response(resp, validate_status, response_type)
-            .await
+    /// Starts building an HTTP `DELETE` request.
+    pub fn delete(&self, url: impl Into<String>) -> RequestBuilder<'_> {
+        self.request_builder("DELETE", url)
     }
 
-    /// Sends an HTTP PUT request with `body` and default status validation (`status < 400`).
-    pub async fn put(
-        &self,
-        url: &str,
-        body: impl Into<RequestBody>,
-        mut config: RequestConfig,
-    ) -> Result<DecodedValue, HttpError> {
-        config.method = Some("PUT".to_owned());
-        config.body = body.into();
-        let validate_status = config.validate_status.take();
-        let response_type = config.response_type.take();
-        let resp = self.request(url, config).await?;
-        self.decode_response(resp, validate_status, response_type)
-            .await
+    /// Starts building an HTTP `POST` request.
+    pub fn post(&self, url: impl Into<String>) -> RequestBuilder<'_> {
+        self.request_builder("POST", url)
     }
 
-    /// Sends an HTTP PATCH request with `body` and default status validation (`status < 400`).
-    pub async fn patch(
-        &self,
-        url: &str,
-        body: impl Into<RequestBody>,
-        mut config: RequestConfig,
-    ) -> Result<DecodedValue, HttpError> {
-        config.method = Some("PATCH".to_owned());
-        config.body = body.into();
-        let validate_status = config.validate_status.take();
-        let response_type = config.response_type.take();
-        let resp = self.request(url, config).await?;
-        self.decode_response(resp, validate_status, response_type)
-            .await
+    /// Starts building an HTTP `PUT` request.
+    pub fn put(&self, url: impl Into<String>) -> RequestBuilder<'_> {
+        self.request_builder("PUT", url)
     }
 
-    /// Sends an HTTP HEAD request with default status validation (`status < 400`) and returns the response headers.
-    pub async fn head(
-        &self,
-        url: &str,
-        mut config: RequestConfig,
-    ) -> Result<DecodedValue, HttpError> {
-        config.method = Some("HEAD".to_owned());
-        let response_type = config.response_type.take().or(Some(ResponseType::Headers));
-        let validate_status = config.validate_status.take();
-        let resp = self.request(url, config).await?;
-        self.decode_response(resp, validate_status, response_type)
-            .await
+    /// Starts building an HTTP `PATCH` request.
+    pub fn patch(&self, url: impl Into<String>) -> RequestBuilder<'_> {
+        self.request_builder("PATCH", url)
+    }
+
+    /// Starts building an HTTP `HEAD` request.
+    pub fn head(&self, url: impl Into<String>) -> RequestBuilder<'_> {
+        self.request_builder("HEAD", url)
     }
 
     /// Opens a context-scoped WebSocket connection that closes automatically with code `1000`
