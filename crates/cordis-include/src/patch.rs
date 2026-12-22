@@ -3,23 +3,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::DiagnosticWarning;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum ChangeValue {
-    Set(ConfigValue),
-    Delete,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum JournalRecord {
-    Update(Vec<(String, ChangeValue)>),
-    Remove,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct Journal {
-    entries: Vec<(String, JournalRecord)>,
-}
-
 fn vec_upsert<T>(list: &mut Vec<(String, T)>, k: String, val: T) {
     if let Some(slot) = list.iter_mut().find(|(ek, _)| ek == &k) {
         slot.1 = val;
@@ -28,39 +11,7 @@ fn vec_upsert<T>(list: &mut Vec<(String, T)>, k: String, val: T) {
     }
 }
 
-impl Journal {
-    pub fn new() -> Self {
-        Self::default()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-    pub fn iter(&self) -> impl Iterator<Item = (&str, &JournalRecord)> {
-        self.entries.iter().map(|(k, v)| (k.as_str(), v))
-    }
-    pub fn clear(&mut self) {
-        self.entries.clear();
-    }
-    pub fn upsert(&mut self, id: &str, record: JournalRecord) {
-        let prev = self
-            .entries
-            .iter()
-            .position(|(k, _)| k == id)
-            .map(|i| self.entries.remove(i).1);
-        let merged = match (prev, record) {
-            (Some(JournalRecord::Update(mut old)), JournalRecord::Update(new)) => {
-                for (k, v) in new {
-                    vec_upsert(&mut old, k, v);
-                }
-                JournalRecord::Update(old)
-            }
-            (_, r) => r,
-        };
-        self.entries.push((id.to_owned(), merged));
-    }
-}
-
-pub fn find_entry_mut<'a>(list: &'a mut [ConfigValue], id: &str) -> Option<&'a mut ConfigValue> {
+fn find_entry_mut<'a>(list: &'a mut [ConfigValue], id: &str) -> Option<&'a mut ConfigValue> {
     for item in list {
         if item.spec_id() == Some(id) {
             return Some(item);
@@ -70,38 +21,6 @@ pub fn find_entry_mut<'a>(list: &'a mut [ConfigValue], id: &str) -> Option<&'a m
         }
     }
     None
-}
-
-fn detach(list: &mut Vec<ConfigValue>, id: &str) -> bool {
-    if let Some(pos) = list.iter().position(|e| e.spec_id() == Some(id)) {
-        list.remove(pos);
-        return true;
-    }
-    list.iter_mut()
-        .any(|i| i.group_members_mut().is_some_and(|m| detach(m, id)))
-}
-
-pub fn apply_journal(data: &mut Vec<ConfigValue>, journal: &Journal) {
-    for (id, record) in journal.iter() {
-        match record {
-            JournalRecord::Remove => {
-                detach(data, id);
-            }
-            JournalRecord::Update(changes) => {
-                let Some(ex) = find_entry_mut(data, id) else {
-                    continue;
-                };
-                for (k, v) in changes {
-                    match v {
-                        ChangeValue::Delete => {
-                            ex.remove_field(k);
-                        }
-                        ChangeValue::Set(val) => ex.set_field(k.clone(), val.clone()),
-                    }
-                }
-            }
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

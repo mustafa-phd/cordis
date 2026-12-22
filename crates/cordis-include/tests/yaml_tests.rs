@@ -1,6 +1,4 @@
-use cordis_include::{
-    ConfigValue, MAX_EVAL_DEPTH, dump_yaml, dump_yaml_array, parse_yaml, resolve_core_scalar,
-};
+use cordis_include::{ConfigValue, MAX_EVAL_DEPTH, dump_yaml, parse_yaml, resolve_core_scalar};
 
 fn obj(entries: impl IntoIterator<Item = (&'static str, ConfigValue)>) -> ConfigValue {
     ConfigValue::object(
@@ -143,7 +141,7 @@ fn round_trips_yaml_json_and_postcard() {
         ),
     ])];
 
-    let dumped = dump_yaml_array(&items);
+    let dumped = dump_yaml(&ConfigValue::Array(items.clone()));
     let reparsed = parse_yaml(&dumped);
     assert!(reparsed.errors.is_empty(), "errors: {:?}", reparsed.errors);
     assert_eq!(reparsed.value, ConfigValue::Array(items.clone()));

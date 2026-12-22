@@ -1,31 +1,25 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cordis_core::integrity::{Blake3Hash, IntegrityError, IntegrityLedger, blake3_hash};
 use cordis_core::lock::lock;
-use cordis_core::{Context, EventKey, Fiber, SyncMode};
-use cordis_fs::{
-    FileRef, Fs, FsErrorCode, PathInput, RemoveOptions, VersionedText, WatchFilter, WatchOptions,
-    Watcher, WriteOptions,
-};
-use cordis_spec::{ConfigValue, dump_json_array};
-use serde::{Deserialize, Serialize};
+use cordis_core::{Context, Fiber};
+use cordis_fs::{FileRef, Fs, FsErrorCode, PathInput, WatchFilter, WatchOptions, Watcher};
+use cordis_spec::ConfigValue;
 use url::Url;
 
-use crate::error::{IncludeError, IncludeErrorKind, LoadReconcileError};
+use crate::error::{IncludeError, LoadReconcileError};
 use crate::group::{Group, GroupAction, diff_group};
 use crate::host::{
     ComponentMap, GlobalRealmMap, SpecRuntimeEnv, build_spec_spawner_from_env, validate_decl_target,
 };
 use crate::interpolate::interpolate_env_items;
 use crate::overlay::{overlay_layers_to_patches, parse_overlay_yaml, resolve_overlay_paths};
-use crate::patch::{
-    ChangeValue, Journal, JournalRecord, PatchOptions, apply_journal, apply_patches,
-};
+use crate::patch::{PatchOptions, apply_patches};
 #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 use crate::wasm::{WasmPluginTable, WasmSpawnerState, validate_wasm_actions_sync};
-use crate::yaml::{dump_yaml_array, parse_top_level_array};
+use crate::yaml::parse_top_level_array;
 
 #[derive(Debug, Clone, Default)]
 pub struct IncludeConfig {
@@ -43,22 +37,6 @@ impl IncludeConfig {
         self.env = Some(env);
         self
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IncludeErrorSnapshot {
-    pub url: String,
-    pub kind: IncludeErrorKind,
-    pub message: String,
-    pub count: u64,
-}
-
-pub struct IncludeErrorEvent;
-impl EventKey for IncludeErrorEvent {
-    const NAME: &'static str = "include/error";
-    type Mode = SyncMode;
-    type Payload = IncludeErrorSnapshot;
-    type Output = ();
 }
 
 fn composite_digest(base: Blake3Hash, overlays: &[Option<Blake3Hash>; 3]) -> Blake3Hash {
@@ -101,17 +79,12 @@ struct IncludeInner {
     components: ComponentMap,
     #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
     wasm: WasmSpawnerState,
-    base_data: Vec<ConfigValue>,
     effective_tree: Vec<ConfigValue>,
-    overlay_patches: Vec<PatchOptions>,
     programmatic_patches: Vec<PatchOptions>,
-    journal: Journal,
     env: Arc<HashMap<String, String>>,
     env_dirty: bool,
     cached_digest: Option<Blake3Hash>,
-    cached_version: Option<String>,
     ledger: IntegrityLedger,
-    last_error: Option<IncludeErrorSnapshot>,
     watch: Option<WatchGuard>,
     disposed: bool,
 }
@@ -124,10 +97,7 @@ impl IncludeInner {
     ) -> Result<(), IncludeError> {
         let mut combined = overlays.to_vec();
         combined.extend_from_slice(&self.programmatic_patches);
-        let mut candidate = apply_patches(base, &combined).data;
-        if !self.journal.is_empty() {
-            apply_journal(&mut candidate, &self.journal);
-        }
+        let candidate = apply_patches(base, &combined).data;
         let (interpolated, issues) = interpolate_env_items(&candidate, self.env.as_ref(), &[]);
         if !issues.is_empty() {
             return Err(LoadReconcileError::EnvInterpolation(issues).into());
@@ -155,14 +125,10 @@ impl IncludeInner {
 }
 
 struct IncludeState {
-    ctx: Context,
     fs: Fs,
     url: Url,
     overlay_urls: [Option<Url>; 3],
-    is_json: bool,
     dirty_read: AtomicBool,
-    dirty_write: AtomicBool,
-    error_count: AtomicU64,
     #[cfg(not(target_arch = "wasm32"))]
     watch_notify: Arc<tokio::sync::Notify>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -173,17 +139,6 @@ struct IncludeState {
 impl IncludeState {
     fn file(&self, u: &Url) -> Result<FileRef, IncludeError> {
         Ok(self.fs.file(PathInput::from(u.clone()))?)
-    }
-    fn record_error(&self, err: &IncludeError) {
-        let count = self.error_count.fetch_add(1, Ordering::SeqCst) + 1;
-        let snap = IncludeErrorSnapshot {
-            url: self.url.as_str().to_owned(),
-            kind: err.kind(),
-            message: err.to_string(),
-            count,
-        };
-        lock(&self.inner).last_error = Some(snap.clone());
-        let _ = self.ctx.emit::<IncludeErrorEvent>(&snap);
     }
 }
 
@@ -233,11 +188,9 @@ impl Include {
     ) -> Result<Self, IncludeError> {
         let url = fs.resolve(PathInput::from(config.path.as_str()))?;
         let p = url.path();
-        let is_json = match () {
-            _ if p.ends_with(".yml") || p.ends_with(".yaml") => false,
-            _ if p.ends_with(".json") => true,
-            _ => return Err(IncludeError::UnsupportedExtension(p.to_owned())),
-        };
+        if !(p.ends_with(".yml") || p.ends_with(".yaml") || p.ends_with(".json")) {
+            return Err(IncludeError::UnsupportedExtension(p.to_owned()));
+        }
         let overlay_urls = resolve_overlay_paths(p, config.mode.as_deref())
             .map_err(|e| IncludeError::InvalidConfig(e.to_string()))?
             .map(|o| {
@@ -276,17 +229,13 @@ impl Include {
         let env = config
             .env
             .unwrap_or_else(|| Arc::new(std::env::vars().collect()));
-        let group = Group::new(ctx.clone(), spawner);
+        let group = Group::new(ctx, spawner);
         let include = Self {
             state: Arc::new(IncludeState {
-                ctx,
                 fs,
                 url,
                 overlay_urls,
-                is_json,
                 dirty_read: AtomicBool::new(false),
-                dirty_write: AtomicBool::new(false),
-                error_count: AtomicU64::new(0),
                 #[cfg(not(target_arch = "wasm32"))]
                 watch_notify: Arc::new(tokio::sync::Notify::new()),
                 #[cfg(not(target_arch = "wasm32"))]
@@ -296,17 +245,12 @@ impl Include {
                     components,
                     #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
                     wasm,
-                    base_data: Vec::new(),
                     effective_tree: Vec::new(),
-                    overlay_patches: Vec::new(),
                     programmatic_patches: config.patches,
-                    journal: Journal::new(),
                     env,
                     env_dirty: false,
                     cached_digest: None,
-                    cached_version: None,
                     ledger: IntegrityLedger::new(),
-                    last_error: None,
                     watch: None,
                     disposed: false,
                 }),
@@ -317,10 +261,7 @@ impl Include {
         }
         let init_res = match include.read_and_reconcile().await {
             Err(IncludeError::Fs(e)) if e.code == FsErrorCode::NotFound => match config.initial {
-                Some(decls) => {
-                    include.write_atomic(&include.dump(&decls), None).await?;
-                    include.read_and_reconcile().await
-                }
+                Some(decls) => lock(&include.state.inner).apply_pipeline(&decls, &[]),
                 None => Err(IncludeError::NotFound(
                     include.state.url.as_str().to_owned(),
                 )),
@@ -328,7 +269,6 @@ impl Include {
             res => res,
         };
         if let Err(err) = init_res {
-            include.state.record_error(&err);
             let _ = include.dispose().await;
             return Err(err);
         }
@@ -374,9 +314,7 @@ impl Include {
                     if lock(&bg.state.inner).disposed {
                         break;
                     }
-                    if let Err(err) = bg.flush().await {
-                        bg.state.record_error(&err);
-                    }
+                    let _ = bg.flush().await;
                 }
             }))
         };
@@ -389,58 +327,9 @@ impl Include {
         Ok(())
     }
 
-    fn dump(&self, decls: &[ConfigValue]) -> String {
-        if self.state.is_json {
-            format!("{}\n", dump_json_array(decls))
-        } else {
-            dump_yaml_array(decls)
-        }
-    }
-
-    async fn write_atomic(
-        &self,
-        text: &str,
-        exp: Option<&str>,
-    ) -> Result<Option<String>, IncludeError> {
-        let st = &self.state;
-        let target = st.file(&st.url)?;
-        if let Some(e) = exp
-            && let Ok(cur) = target.text_with_version(None).await
-            && cur.version.as_deref() != Some(e)
-        {
-            return Err(IncludeError::StaleWrite);
-        }
-        let mut tmp = st.url.clone();
-        let n = st.error_count.load(Ordering::Relaxed);
-        tmp.set_path(&format!("{}.tmp.{n}", tmp.path()));
-        st.file(&tmp)?.write(text, WriteOptions::default()).await?;
-        if let Err(err) = st
-            .fs
-            .rename(
-                PathInput::from(tmp.clone()),
-                PathInput::from(st.url.clone()),
-            )
-            .await
-        {
-            let _ = st
-                .fs
-                .remove(PathInput::from(tmp), RemoveOptions::default())
-                .await;
-            return Err(IncludeError::Fs(err));
-        }
-        Ok(target
-            .text_with_version(None)
-            .await
-            .ok()
-            .and_then(|v| v.version))
-    }
-
     async fn read_and_reconcile(&self) -> Result<(), IncludeError> {
         let st = &self.state;
-        let VersionedText {
-            text: content,
-            version,
-        } = st.file(&st.url)?.text_with_version(None).await?;
+        let content = st.file(&st.url)?.text(None).await?;
         let (mut ov_texts, mut ov_digests) = (Vec::new(), [None; 3]);
         for (i, u) in st.overlay_urls.iter().enumerate() {
             let Some(url) = u else { continue };
@@ -455,9 +344,8 @@ impl Include {
         }
         let digest = composite_digest(blake3_hash(content.as_bytes()), &ov_digests);
         {
-            let mut inner = lock(&st.inner);
+            let inner = lock(&st.inner);
             if !inner.env_dirty && inner.cached_digest == Some(digest) {
-                inner.cached_version = version;
                 return Ok(());
             }
         }
@@ -474,13 +362,7 @@ impl Include {
             return Ok(());
         }
         inner.apply_pipeline(&base_items, &next_ov)?;
-        (
-            inner.base_data,
-            inner.overlay_patches,
-            inner.cached_digest,
-            inner.cached_version,
-            inner.env_dirty,
-        ) = (base_items, next_ov, Some(digest), version, false);
+        (inner.cached_digest, inner.env_dirty) = (Some(digest), false);
         let _ = inner
             .ledger
             .append_postcard("include.read", &(st.url.as_str(), digest));
@@ -501,9 +383,6 @@ impl Include {
     }
     pub fn effective_tree(&self) -> Vec<ConfigValue> {
         lock(&self.state.inner).effective_tree.clone()
-    }
-    pub fn last_error(&self) -> Option<IncludeErrorSnapshot> {
-        lock(&self.state.inner).last_error.clone()
     }
     pub fn children(&self) -> Vec<(String, Fiber)> {
         lock(&self.state.inner).group.children()
@@ -532,50 +411,10 @@ impl Include {
     pub async fn flush(&self) -> Result<(), IncludeError> {
         #[cfg(not(target_arch = "wasm32"))]
         let _guard = self.state.flush_lock.lock().await;
-        if self.state.dirty_write.swap(false, Ordering::SeqCst) {
-            let pending = {
-                let mut i = lock(&self.state.inner);
-                (!i.disposed && !i.journal.is_empty()).then(|| {
-                    let mut next = i.base_data.clone();
-                    apply_journal(&mut next, &i.journal);
-                    let text = self.dump(&next);
-                    i.base_data = next;
-                    i.journal.clear();
-                    (text, i.cached_version.clone())
-                })
-            };
-            if let Some((text, expected_ver)) = pending {
-                let new_ver = self.write_atomic(&text, expected_ver.as_deref()).await?;
-                let digest = blake3_hash(text.as_bytes());
-                let mut i = lock(&self.state.inner);
-                (i.cached_digest, i.cached_version) = (Some(digest), new_ver);
-                let _ = i
-                    .ledger
-                    .append_postcard("include.write", &(self.state.url.as_str(), digest));
-            }
-        }
         if self.state.dirty_read.swap(false, Ordering::SeqCst) {
             self.read_and_reconcile().await?;
         }
         Ok(())
-    }
-    fn mutate(&self, id: &str, record: JournalRecord) -> Result<(), IncludeError> {
-        let mut inner = lock(&self.state.inner);
-        inner.journal.upsert(id, record);
-        let (base, overlays) = (inner.base_data.clone(), inner.overlay_patches.clone());
-        inner.apply_pipeline(&base, &overlays)?;
-        self.state.dirty_write.store(true, Ordering::SeqCst);
-        Ok(())
-    }
-    pub fn update_entry(
-        &self,
-        id: &str,
-        changes: Vec<(String, ChangeValue)>,
-    ) -> Result<(), IncludeError> {
-        self.mutate(id, JournalRecord::Update(changes))
-    }
-    pub fn remove_entry(&self, id: &str) -> Result<(), IncludeError> {
-        self.mutate(id, JournalRecord::Remove)
     }
     pub async fn settle(&self) -> Result<(), IncludeError> {
         let group = lock(&self.state.inner).group.clone();

@@ -98,24 +98,14 @@ impl std::error::Error for LoadReconcileError {}
 
 macro_rules! define_include_errors {
     ($($var:ident $(($ty:ty))? => |$v:ident| $fmt:expr),* $(,)?) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-        pub enum IncludeErrorKind { $($var),* }
         #[derive(Debug)]
         pub enum IncludeError { $($var $(($ty))?),* }
-        impl IncludeError {
-            #[must_use]
-            pub const fn kind(&self) -> IncludeErrorKind {
-                match self { $(define_include_errors!(@pat $var $(($ty))?) => IncludeErrorKind::$var),* }
-            }
-        }
         impl fmt::Display for IncludeError {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 match self { $(define_include_errors!(@bind $var $(($ty))? => $v) => write!(f, "{}", $fmt)),* }
             }
         }
     };
-    (@pat $var:ident ($ty:ty)) => { Self::$var(_) };
-    (@pat $var:ident) => { Self::$var };
     (@bind $var:ident ($ty:ty) => $v:ident) => { Self::$var($v) };
     (@bind $var:ident => $v:ident) => { Self::$var };
 }
@@ -128,7 +118,6 @@ define_include_errors!(
     Core(CoreError) => |e| format!("core error: {e}"),
     Aggregate(AggregateError) => |e| format!("{e}"),
     NotFound(String) => |p| format!("config file not found: {p}"),
-    StaleWrite => |_u| "config file changed before atomic rename",
     InvalidConfig(String) => |m| format!("invalid config: {m}"),
     Integrity(IntegrityError) => |e| format!("integrity error: {e}"),
 );

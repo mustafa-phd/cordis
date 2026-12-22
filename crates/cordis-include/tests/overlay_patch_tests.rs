@@ -1,6 +1,6 @@
 use cordis_include::{
-    ChangeValue, ConfigValue, Journal, JournalRecord, PatchOptions, apply_journal, apply_patches,
-    overlay_layers_to_patches, parse_overlay_yaml, resolve_overlay_paths, validate_mode_name,
+    ConfigValue, PatchOptions, apply_patches, overlay_layers_to_patches, parse_overlay_yaml,
+    resolve_overlay_paths, validate_mode_name,
 };
 
 fn obj(entries: impl IntoIterator<Item = (&'static str, ConfigValue)>) -> ConfigValue {
@@ -106,35 +106,4 @@ fn applies_overlay_layers_and_patches() {
         updated.data[2].get("disabled"),
         Some(&ConfigValue::Bool(true))
     );
-}
-
-#[test]
-fn applies_journal_updates_and_removals() {
-    let mut items = vec![
-        obj([
-            ("id", ConfigValue::String("a".into())),
-            ("name", ConfigValue::String("alpha".into())),
-            ("port", ConfigValue::Int(8080)),
-        ]),
-        obj([
-            ("id", ConfigValue::String("b".into())),
-            ("name", ConfigValue::String("beta".into())),
-        ]),
-    ];
-
-    let mut journal = Journal::default();
-    journal.upsert(
-        "a",
-        JournalRecord::Update(vec![
-            ("port".into(), ChangeValue::Set(ConfigValue::Int(9000))),
-            ("extra".into(), ChangeValue::Set(ConfigValue::Bool(true))),
-        ]),
-    );
-    journal.upsert("b", JournalRecord::Remove);
-    assert!(!journal.is_empty());
-
-    apply_journal(&mut items, &journal);
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0].get("port"), Some(&ConfigValue::Int(9000)));
-    assert_eq!(items[0].get("extra"), Some(&ConfigValue::Bool(true)));
 }

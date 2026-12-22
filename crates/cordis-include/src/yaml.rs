@@ -331,10 +331,6 @@ pub fn dump_yaml(value: &ConfigValue) -> String {
     out
 }
 
-pub fn dump_yaml_array(items: &[ConfigValue]) -> String {
-    dump_yaml(&ConfigValue::Array(items.to_vec()))
-}
-
 fn needs_quoting(s: &str) -> bool {
     s.is_empty()
         || s.starts_with(' ')
