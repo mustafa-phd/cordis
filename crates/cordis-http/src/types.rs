@@ -59,26 +59,10 @@ pub struct HttpError {
     response: Option<Box<HttpResponse>>,
     cause: Option<Arc<dyn std::error::Error + Send + Sync + 'static>>,
 }
-impl fmt::Debug for HttpError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("HttpError")
-            .field("message", &self.message)
-            .field("code", &self.meta.code)
-            .field("status", &self.meta.status)
-            .finish()
-    }
-}
-impl fmt::Display for HttpError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-impl std::error::Error for HttpError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.cause
-            .as_deref()
-            .map(|e| e as &(dyn std::error::Error + 'static))
-    }
+fns! {
+    impl fmt::Debug for HttpError { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct("HttpError").field("message", &self.message).field("code", &self.meta.code).field("status", &self.meta.status).finish() } }
+    impl fmt::Display for HttpError { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(&self.message) } }
+    impl std::error::Error for HttpError { fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { self.cause.as_deref().map(|e| e as &(dyn std::error::Error + 'static)) } }
 }
 
 macro_rules! err_fns {
@@ -88,35 +72,6 @@ macro_rules! err_fns {
     };
 }
 impl HttpError {
-    pub fn new(
-        message: impl Into<String>,
-        code: Option<HttpErrorCode>,
-        response: Option<HttpResponse>,
-        method: Option<String>,
-        url: Option<String>,
-        status: Option<u16>,
-        timeout_ms: Option<u64>,
-    ) -> Self {
-        let resolved_url = url.map(|u| sanitize_url(&u)).or_else(|| {
-            response
-                .as_ref()
-                .filter(|r| !r.url.is_empty())
-                .map(|r| sanitize_url(&r.url))
-        });
-        let resolved_status = status.or_else(|| response.as_ref().map(|r| r.status));
-        Self {
-            message: message.into(),
-            meta: Box::new(HttpErrorMeta {
-                code,
-                method,
-                url: resolved_url,
-                status: resolved_status,
-                timeout_ms,
-            }),
-            response: response.map(Box::new),
-            cause: None,
-        }
-    }
     err_fns!(
         simple: [config_error => ConfigError, decode_error => DecodeError, invalid_url => ConfigError, aborted => Aborted];
         get: [
@@ -132,6 +87,11 @@ impl HttpError {
         ]
     );
     fns! {
+        pub fn new(message: impl Into<String>, code: Option<HttpErrorCode>, response: Option<HttpResponse>, method: Option<String>, url: Option<String>, status: Option<u16>, timeout_ms: Option<u64>) -> Self {
+            let resolved_url = url.map(|u| sanitize_url(&u)).or_else(|| response.as_ref().filter(|r| !r.url.is_empty()).map(|r| sanitize_url(&r.url)));
+            let resolved_status = status.or_else(|| response.as_ref().map(|r| r.status));
+            Self { message: message.into(), meta: Box::new(HttpErrorMeta { code, method, url: resolved_url, status: resolved_status, timeout_ms }), response: response.map(Box::new), cause: None }
+        }
         pub(crate) fn simple(code: HttpErrorCode, msg: impl Into<String>) -> Self { Self::new(msg, Some(code), None, None, None, None, None) }
         pub fn status_error(method: impl Into<String>, url: &str, status: u16, txt: &str, resp: Option<HttpResponse>) -> Self { let (m, clean) = (method.into(), sanitize_url(url)); let msg = if txt.is_empty() { format!("HTTP {status} for {m} {clean}") } else { format!("HTTP {status} {txt} for {m} {clean}") }; Self::new(msg, Some(HttpErrorCode::StatusError), resp, Some(m), Some(clean), Some(status), None) }
         pub fn timeout(method: impl Into<String>, url: &str, ms: u64) -> Self { let (m, clean) = (method.into(), sanitize_url(url)); Self::new(format!("HTTP request timed out after {ms}ms: {m} {clean}"), Some(HttpErrorCode::Timeout), None, Some(m), Some(clean), None, Some(ms)) }
@@ -280,13 +240,11 @@ pub trait WsHandleBackend: Send + Sync + 'static {
 }
 
 struct MockWsBackend;
-impl WsHandleBackend for MockWsBackend {
-    fn send(&self, _: WsMessage) -> Result<(), HttpError> {
-        Ok(())
-    }
-    fn close(&self, _: u16, _: &str) {}
-    fn recv_box(&self) -> WsRecvFuture {
-        Box::pin(async { None })
+fns! {
+    impl WsHandleBackend for MockWsBackend {
+        fn send(&self, _: WsMessage) -> Result<(), HttpError> { Ok(()) }
+        fn close(&self, _: u16, _: &str) {}
+        fn recv_box(&self) -> WsRecvFuture { Box::pin(async { None }) }
     }
 }
 
@@ -309,17 +267,9 @@ pub struct ClientWebSocket {
 }
 #[derive(Clone)]
 pub(crate) struct WeakWebSocket(std::sync::Weak<WsInner>);
-impl WeakWebSocket {
-    pub(crate) fn upgrade(&self) -> Option<ClientWebSocket> {
-        self.0.upgrade().map(|inner| ClientWebSocket { inner })
-    }
-}
-impl fmt::Debug for ClientWebSocket {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ClientWebSocket")
-            .field("closed", &self.is_closed())
-            .finish()
-    }
+fns! {
+    impl WeakWebSocket { pub(crate) fn upgrade(&self) -> Option<ClientWebSocket> { self.0.upgrade().map(|inner| ClientWebSocket { inner }) } }
+    impl fmt::Debug for ClientWebSocket { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct("ClientWebSocket").field("closed", &self.is_closed()).finish() } }
 }
 impl ClientWebSocket {
     fns! {
@@ -330,24 +280,12 @@ impl ClientWebSocket {
         pub fn is_closed(&self) -> bool { self.inner.closed.lock().map_or(true, |g| g.is_some()) || self.inner.backend.is_closed() }
         pub fn close_info(&self) -> Option<(u16, String)> { self.inner.closed.lock().ok().and_then(|g| g.clone()).or_else(|| self.inner.backend.close_info()) }
         pub fn add_close_listener<F: FnOnce() + Send + 'static>(&self, cb: F) { if self.is_closed() { cb(); } else if let Ok(mut ls) = self.inner.close_listeners.lock() { ls.push(Box::new(cb)); } }
-    }
-    pub async fn recv(&self) -> Option<Result<WsMessage, HttpError>> {
-        self.inner.backend.recv_box().await
-    }
-    pub async fn ready(&self) -> Result<WsOpenInfo, HttpError> {
-        self.inner.backend.ready_box().await
-    }
-    pub fn close(&self, code: u16, reason: &str) {
-        let fire = self
-            .inner
-            .closed
-            .lock()
-            .is_ok_and(|mut g| g.replace((code, reason.to_owned())).is_none());
-        self.inner.backend.close(code, reason);
-        if fire && let Ok(mut ls) = self.inner.close_listeners.lock() {
-            for cb in std::mem::take(&mut *ls) {
-                cb();
-            }
+        pub async fn recv(&self) -> Option<Result<WsMessage, HttpError>> { self.inner.backend.recv_box().await }
+        pub async fn ready(&self) -> Result<WsOpenInfo, HttpError> { self.inner.backend.ready_box().await }
+        pub fn close(&self, code: u16, reason: &str) {
+            let fire = self.inner.closed.lock().is_ok_and(|mut g| g.replace((code, reason.to_owned())).is_none());
+            self.inner.backend.close(code, reason);
+            if fire && let Ok(mut ls) = self.inner.close_listeners.lock() { for cb in std::mem::take(&mut *ls) { cb(); } }
         }
     }
 }

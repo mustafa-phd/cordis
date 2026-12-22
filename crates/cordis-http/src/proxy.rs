@@ -31,11 +31,7 @@ impl ProxyKey {
             let target = match proxy {
                 ProxyDescriptor::Direct => ProxyTargetKey::Direct,
                 ProxyDescriptor::Http { url } => ProxyTargetKey::Http(Url::parse(url).map(|mut u| { u.set_fragment(None); u.to_string() }).unwrap_or_else(|_| url.clone())),
-                ProxyDescriptor::Socks(d) => {
-                    let mut d = d.clone();
-                    d.host = d.host.to_ascii_lowercase();
-                    ProxyTargetKey::Socks(d)
-                }
+                ProxyDescriptor::Socks(d) => { let mut d = d.clone(); d.host = d.host.to_ascii_lowercase(); ProxyTargetKey::Socks(d) }
             };
             Self { target, scope: scope.cloned(), tls_digest }
         }
@@ -66,24 +62,13 @@ impl<V> LruProxyPool<V> {
         pub fn get_or_insert_with<F: FnOnce() -> Result<V, E>, E, C: FnMut(V)>(&mut self, p: &ProxyDescriptor, s: Option<&HttpProxyScope>, c: F, e: C) -> Result<&V, E> { self.get_or_insert_with_tls(p, s, None, c, e) }
         pub fn evict_scope(&mut self, id: u64, sc: Option<&str>) -> Vec<V> { self.cache.evict_where(|k| k.matches_scope(id, sc)) }
         pub fn drain_all(&mut self) -> Vec<V> { self.cache.drain_all() }
-    }
-    pub fn get_or_insert_with_tls<F: FnOnce() -> Result<V, E>, E, C: FnMut(V)>(
-        &mut self,
-        p: &ProxyDescriptor,
-        s: Option<&HttpProxyScope>,
-        t: Option<[u8; 32]>,
-        create: F,
-        mut on_evict: C,
-    ) -> Result<&V, E> {
-        let key = ProxyKey::from_descriptor_with_tls(p, s, t);
-        if self.cache.peek(&key).is_some() {
-            return Ok(self.cache.get(&key).expect("present"));
+        pub fn get_or_insert_with_tls<F: FnOnce() -> Result<V, E>, E, C: FnMut(V)>(&mut self, p: &ProxyDescriptor, s: Option<&HttpProxyScope>, t: Option<[u8; 32]>, create: F, mut on_evict: C) -> Result<&V, E> {
+            let key = ProxyKey::from_descriptor_with_tls(p, s, t);
+            if self.cache.peek(&key).is_some() { return Ok(self.cache.get(&key).expect("present")); }
+            let val = create()?;
+            if let Some(evicted) = self.cache.insert(key.clone(), val) { on_evict(evicted); }
+            Ok(self.cache.peek(&key).expect("inserted"))
         }
-        let val = create()?;
-        if let Some(evicted) = self.cache.insert(key.clone(), val) {
-            on_evict(evicted);
-        }
-        Ok(self.cache.peek(&key).expect("inserted"))
     }
 }
 
@@ -145,95 +130,40 @@ mod native_connector {
         pub authorization: Option<String>,
     }
 
-    fn io_err(kind: ErrorKind, msg: impl Into<String>) -> io::Error {
-        io::Error::new(kind, msg.into())
-    }
-
-    pub fn parse_http_proxy_url(proxy_url: &str) -> Result<ParsedHttpProxy, io::Error> {
-        let p = Url::parse(proxy_url)
-            .map_err(|e| io_err(ErrorKind::InvalidInput, format!("invalid proxy URL: {e}")))?;
-        let (is_tls, dp) = match p.scheme() {
-            "http" => (false, 80),
-            "https" => (true, 443),
-            o => {
-                return Err(io_err(
-                    ErrorKind::InvalidInput,
-                    format!("unsupported proxy scheme '{o}'"),
-                ));
-            }
-        };
-        let host = p
-            .host_str()
-            .filter(|h| !h.is_empty())
-            .ok_or_else(|| io_err(ErrorKind::InvalidInput, "proxy URL missing host"))?
-            .to_owned();
-        let authorization = (!p.username().is_empty() || p.password().is_some()).then(|| {
-            encode_basic_auth(
-                &decode_percent_lossy(p.username()),
-                &p.password().map(decode_percent_lossy).unwrap_or_default(),
-            )
-        });
-        Ok(ParsedHttpProxy {
-            host,
-            port: p.port().unwrap_or(dp),
-            is_tls,
-            authorization,
-        })
-    }
-
-    async fn read_exact(io: &Io<Base>, buf: &mut BytesMut, need: usize) -> io::Result<()> {
-        while buf.len() < need {
-            match io.recv(&ntex::codec::BytesCodec).await {
-                Ok(Some(c)) if !c.is_empty() => buf.extend_from_slice(&c),
-                Ok(_) => return Err(io_err(ErrorKind::UnexpectedEof, "proxy closed early")),
-                Err(e) => return Err(io::Error::other(format!("proxy read: {e:?}"))),
-            }
-        }
-        Ok(())
-    }
     fns! {
+        fn io_err(kind: ErrorKind, msg: impl Into<String>) -> io::Error { io::Error::new(kind, msg.into()) }
+        pub fn parse_http_proxy_url(proxy_url: &str) -> Result<ParsedHttpProxy, io::Error> {
+            let p = Url::parse(proxy_url).map_err(|e| io_err(ErrorKind::InvalidInput, format!("invalid proxy URL: {e}")))?;
+            let (is_tls, dp) = match p.scheme() { "http" => (false, 80), "https" => (true, 443), o => return Err(io_err(ErrorKind::InvalidInput, format!("unsupported proxy scheme '{o}'"))) };
+            let host = p.host_str().filter(|h| !h.is_empty()).ok_or_else(|| io_err(ErrorKind::InvalidInput, "proxy URL missing host"))?.to_owned();
+            let authorization = (!p.username().is_empty() || p.password().is_some()).then(|| encode_basic_auth(&decode_percent_lossy(p.username()), &p.password().map(decode_percent_lossy).unwrap_or_default()));
+            Ok(ParsedHttpProxy { host, port: p.port().unwrap_or(dp), is_tls, authorization })
+        }
+        async fn read_exact(io: &Io<Base>, buf: &mut BytesMut, need: usize) -> io::Result<()> {
+            while buf.len() < need {
+                match io.recv(&ntex::codec::BytesCodec).await {
+                    Ok(Some(c)) if !c.is_empty() => buf.extend_from_slice(&c),
+                    Ok(_) => return Err(io_err(ErrorKind::UnexpectedEof, "proxy closed early")),
+                    Err(e) => return Err(io::Error::other(format!("proxy read: {e:?}"))),
+                }
+            }
+            Ok(())
+        }
         pub(crate) async fn write_all(io: &Io<Base>, data: &[u8]) -> io::Result<()> { io.send(Bytes::copy_from_slice(data), &ntex::codec::BytesCodec).await.map_err(|e| io::Error::other(format!("proxy write: {e:?}"))) }
         pub(crate) async fn resolve_addrs(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> { if let Ok(ip) = host.parse::<IpAddr>() { return Ok(vec![SocketAddr::new(ip, port)]); } let h = host.to_owned(); ntex::rt::spawn_blocking(move || (h.as_str(), port).to_socket_addrs().map(Iterator::collect)).await.map_err(|e| io::Error::other(e.to_string()))? }
         pub(crate) async fn connect_tcp(host: &str, port: u16, cfg: SharedCfg) -> io::Result<Io<Base>> { let addr = resolve_addrs(host, port).await?.into_iter().next().ok_or_else(|| io_err(ErrorKind::NotFound, format!("cannot resolve {host}")))?; ntex::rt::tcp_connect(addr, cfg).await.map_err(|e| io::Error::other(format!("TCP connect to proxy failed: {e}"))) }
-    }
-
-    fn validate_connect_inputs(host: &str, auth: Option<&str>) -> io::Result<()> {
-        if host.is_empty()
-            || host == "[]"
-            || host
-                .bytes()
-                .any(|b| b <= 0x20 || b == 0x7f || b"/?#@".contains(&b))
-        {
-            return Err(io_err(ErrorKind::InvalidInput, "invalid CONNECT host"));
+        fn validate_connect_inputs(host: &str, auth: Option<&str>) -> io::Result<()> {
+            if host.is_empty() || host == "[]" || host.bytes().any(|b| b <= 0x20 || b == 0x7f || b"/?#@".contains(&b)) { return Err(io_err(ErrorKind::InvalidInput, "invalid CONNECT host")); }
+            if let Some(a) = auth && !crate::config::is_valid_http_field_value(a) { return Err(io_err(ErrorKind::InvalidInput, "invalid Proxy-Authorization")); }
+            Ok(())
         }
-        if let Some(a) = auth
-            && !crate::config::is_valid_http_field_value(a)
-        {
-            return Err(io_err(
-                ErrorKind::InvalidInput,
-                "invalid Proxy-Authorization",
-            ));
-        }
-        Ok(())
+        fn push_s5_ip(req: &mut Vec<u8>, ip: IpAddr) { match ip { IpAddr::V4(v4) => { req.push(0x01); req.extend_from_slice(&v4.octets()); } IpAddr::V6(v6) => { req.push(0x04); req.extend_from_slice(&v6.octets()); } } }
     }
 
     fns! { pub async fn negotiate_http_connect( io: &Io<Base>, host: &str, port: u16, auth: Option<&str>, ) -> io::Result<()> { validate_connect_inputs(host, auth)?; let authority = if host.contains(':') && !host.starts_with('[') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }; let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n"); if let Some(a) = auth { req.push_str(&format!("Proxy-Authorization: {a}\r\n")); } req.push_str("Proxy-Connection: Keep-Alive\r\n\r\n"); write_all(io, req.as_bytes()).await?; let mut buf = BytesMut::new(); loop { if buf.split(|&b| b == b'\n').any(|l| l.len() > 8192) || buf.len() > 65_536 { return Err(io_err(ErrorKind::InvalidData, "CONNECT response too large")); } let mut headers = [httparse::EMPTY_HEADER; 128]; let mut resp = httparse::Response::new(&mut headers); match resp.parse(&buf) { Ok(httparse::Status::Complete(_)) => { let code = resp.code.unwrap_or(0); return (200..300).contains(&code).then_some(()).ok_or_else(|| { io_err( ErrorKind::ConnectionRefused, format!( "HTTP CONNECT rejected: {code} {}", resp.reason.unwrap_or("Proxy Error") ), ) }); } Ok(httparse::Status::Partial) => { if buf.len() >= MAX_CONNECT_RESPONSE_BYTES { return Err(io_err( ErrorKind::InvalidData, "HTTP CONNECT header > 16 KiB", )); } let next = buf.len() + 1; read_exact(io, &mut buf, next).await?; } Err(e) => { return Err(io_err( ErrorKind::InvalidData, format!("invalid HTTP CONNECT: {e}"), )); } } } } }
 
     fns! { pub async fn negotiate_socks4( io: &Io<Base>, d: &SocksProxyDescriptor, host: &str, port: u16, ) -> io::Result<()> { let mut req = vec![0x04, 0x01]; req.extend_from_slice(&port.to_be_bytes()); let use_4a = d.dns == SocksDnsMode::Remote && host.parse::<Ipv4Addr>().is_err(); if use_4a { req.extend_from_slice(&[0, 0, 0, 1]); } else { let v4 = resolve_addrs(host, port) .await? .into_iter() .find_map(|sa| match sa.ip() { IpAddr::V4(v) => Some(v), IpAddr::V6(_) => None, }) .ok_or_else(|| io_err(ErrorKind::NotFound, format!("no IPv4 for {host}")))?; req.extend_from_slice(&v4.octets()); }
     if let Some(u) = &d.username { req.extend_from_slice(u.as_bytes()); } req.push(0); if use_4a { req.extend_from_slice(host.as_bytes()); req.push(0); } write_all(io, &req).await?; let mut resp = BytesMut::new(); read_exact(io, &mut resp, 8).await?; (resp[1] == 0x5A).then_some(()).ok_or_else(|| { io_err( ErrorKind::ConnectionRefused, format!("SOCKS4 rejected: 0x{:02x}", resp[1]), ) }) } }
-
-    fn push_s5_ip(req: &mut Vec<u8>, ip: IpAddr) {
-        match ip {
-            IpAddr::V4(v4) => {
-                req.push(0x01);
-                req.extend_from_slice(&v4.octets());
-            }
-            IpAddr::V6(v6) => {
-                req.push(0x04);
-                req.extend_from_slice(&v6.octets());
-            }
-        }
-    }
 
     fns! { pub async fn negotiate_socks5( io: &Io<Base>, d: &SocksProxyDescriptor, host: &str, port: u16, ) -> io::Result<()> { let has_auth = d.username.is_some() || d.password.is_some(); write_all(io, if has_auth { &[5, 2, 0, 2] } else { &[5, 1, 0] }).await?; let mut buf = BytesMut::new(); read_exact(io, &mut buf, 2).await?; let method = buf[1]; buf.clear(); if method == 0x02 { let (u, p) = ( d.username.as_deref().unwrap_or(""), d.password.as_deref().unwrap_or(""), ); if u.len() > 255 || p.len() > 255 { return Err(io_err(ErrorKind::InvalidInput, "SOCKS5 credentials > 255B")); } let mut auth = vec![0x01, u.len() as u8]; auth.extend_from_slice(u.as_bytes()); auth.push(p.len() as u8); auth.extend_from_slice(p.as_bytes()); write_all(io, &auth).await?; read_exact(io, &mut buf, 2).await?; if buf[1] != 0x00 { return Err(io_err(ErrorKind::PermissionDenied, "SOCKS5 auth failed")); } buf.clear(); } else if method != 0x00 { return Err(io_err( ErrorKind::PermissionDenied, "SOCKS5 no acceptable auth", )); } let mut req = vec![0x05, 0x01, 0x00]; if let Ok(ip) = host.parse::<IpAddr>() { push_s5_ip(&mut req, ip); } else if d.dns == SocksDnsMode::Remote { if host.len() > 255 { return Err(io_err(ErrorKind::InvalidInput, "SOCKS5 hostname > 255B")); } req.extend_from_slice(&[0x03, host.len() as u8]); req.extend_from_slice(host.as_bytes()); } else { let ip = resolve_addrs(host, port) .await? .first() .map(SocketAddr::ip) .ok_or_else(|| io_err(ErrorKind::NotFound, format!("no IP for {host}")))?; push_s5_ip(&mut req, ip); } req.extend_from_slice(&port.to_be_bytes()); write_all(io, &req).await?; read_exact(io, &mut buf, 4).await?; if buf[1] != 0x00 { return Err(io_err( ErrorKind::ConnectionRefused, format!("SOCKS5 connect rejected: 0x{:02x}", buf[1]), )); } let need = match buf[3] { 0x01 => 10, 0x04 => 22, 0x03 => { read_exact(io, &mut buf, 5).await?; 7 + buf[4] as usize } _ => return Err(io_err(ErrorKind::InvalidData, "invalid SOCKS5 ATYP")), }; read_exact(io, &mut buf, need).await } }
 
@@ -262,20 +192,14 @@ mod native_connector {
         }
         fns! { pub async fn connect_tcp( &self, host: &str, port: u16, cfg: SharedCfg, ) -> io::Result<Io<Base>> { let dur = CONNECT_TIMEOUT_OVERRIDE .with(|c| c.get()) .unwrap_or(self.handshake_timeout); let (dial_host_owned, dial_port) = match self.pinned_target { Some(sa) => (sa.ip().to_string(), sa.port()), None => (host.to_owned(), port), }; let dial_host = dial_host_owned.as_str(); timeout(dur, async { match &self.kind { ProxyConnectorKind::HttpConnect(px) => { validate_connect_inputs(dial_host, px.authorization.as_deref())?; let io = connect_tcp(&px.host, px.port, cfg).await?; negotiate_http_connect(&io, dial_host, dial_port, px.authorization.as_deref()) .await?; Ok(io) } ProxyConnectorKind::Socks(d) => { let io = connect_tcp(&d.host, d.port, cfg).await?; match d.version { SocksVersion::V4 => negotiate_socks4(&io, d, dial_host, dial_port).await?, SocksVersion::V5 => negotiate_socks5(&io, d, dial_host, dial_port).await?, } Ok(io) } } }) .await .map_err(|_| io_err(ErrorKind::TimedOut, "proxy handshake timed out"))? } }
     }
-    impl Service<SharedCfg, Connect<ntex::url::Url>> for ProxyConnector {
-        type Res = Io<Base>;
-        type Error = NtexError<ConnectError>;
-        async fn call(
-            &self,
-            req: Connect<ntex::url::Url>,
-            ctx: Ctx<'_, Self, SharedCfg>,
-        ) -> Result<Self::Res, Self::Error> {
-            self.connect_tcp(req.host(), req.port(), ctx.st().clone())
-                .await
-                .map_err(|e| NtexError::from(ConnectError::Io(e)))
-        }
-    }
     fns! {
+        impl Service<SharedCfg, Connect<ntex::url::Url>> for ProxyConnector {
+            type Res = Io<Base>;
+            type Error = NtexError<ConnectError>;
+            async fn call(&self, req: Connect<ntex::url::Url>, ctx: Ctx<'_, Self, SharedCfg>) -> Result<Self::Res, Self::Error> {
+                self.connect_tcp(req.host(), req.port(), ctx.st().clone()).await.map_err(|e| NtexError::from(ConnectError::Io(e)))
+            }
+        }
         pub async fn open_socks_stream(d: &SocksProxyDescriptor, host: &str, port: u16, t: Duration) -> io::Result<Io<Base>> { if d.version == SocksVersion::V4 && (d.username.as_deref().is_some_and(|u| u.as_bytes().contains(&0)) || host.as_bytes().contains(&0)) { return Err(io_err(ErrorKind::InvalidInput, "SOCKS4 NUL byte")); } ProxyConnector::socks(d.clone()).with_timeout(Some(t)).connect_tcp(host, port, SharedCfg::default()).await }
         pub async fn open_http_connect_stream(proxy_url: &str, host: &str, port: u16, t: Duration) -> io::Result<Io<Base>> { ProxyConnector::http_connect(proxy_url)?.with_timeout(Some(t)).connect_tcp(host, port, SharedCfg::default()).await }
     }
