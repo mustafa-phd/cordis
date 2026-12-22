@@ -542,13 +542,14 @@ fn guest_sdk_and_host_envelopes_have_exact_postcard_wire_parity() {
         body: vec![7, 7],
     };
     let req_bytes = encode_postcard(&host_req).unwrap();
-    let guest_req: cordis_guest::server::ServerRequest = cordis_guest::decode(&req_bytes).unwrap();
+    let guest_req: cordis_guest::server::HttpRequestEnvelope =
+        cordis_guest::decode(&req_bytes).unwrap();
     assert_eq!(guest_req.url, "/webhook/42?a=1");
     assert_eq!(guest_req.query, vec![("a".to_owned(), "1".to_owned())]);
     assert_eq!(guest_req.params.get("id").map(String::as_str), Some("42"));
     assert_eq!(guest_req.body, vec![7, 7]);
 
-    let guest_resp = cordis_guest::server::ServerResponse {
+    let guest_resp = cordis_guest::server::HttpResponseEnvelope {
         status: 201,
         status_text: "Created".to_owned(),
         headers: vec![("x-guest".to_owned(), "yes".to_owned())],

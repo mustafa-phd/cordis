@@ -96,7 +96,7 @@ pub use protocol::{
     HealthReport, HealthStatus, HttpRequestEnvelope, HttpResponseEnvelope, IndicatorReport,
     POSTCARD_CONTENT_TYPE, ProblemDetails, RouteDescriptor, RouteKind, RouteOptionValue,
     RouteOptions, RoutePatternDescriptor, SecurityHeadersConfig, ServerConfig, ServerIntercept,
-    ServerTlsConfig, WasmRequestEnvelope, WasmResponseEnvelope, WsAcceptOptions,
+    ServerTlsConfig, WsAcceptOptions,
 };
 pub use route::{
     CompiledRoute, MAX_COMBINATIONS, RouteIndex, RouteMatch, RouteParams, RoutePath,

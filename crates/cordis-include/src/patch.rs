@@ -273,63 +273,7 @@ pub struct PatchOptions {
     pub overrides: OverrideMap,
 }
 
-/// Thin compatibility facade over [`PatchOptions::overrides`].
-///
-/// [`PatchOptions::overrides`] is backed directly by an O(1) [`OverrideMap`], so callers
-/// can invoke [`PatchOptions`] helpers directly without constructing an `OverrideIndex`.
-#[derive(Debug, Clone, Default)]
-pub struct OverrideIndex {
-    keys: HashSet<String>,
-}
-
-impl OverrideIndex {
-    pub fn from_patch(patch: &PatchOptions) -> Self {
-        let mut keys = HashSet::with_capacity(patch.overrides.len());
-        for (key, _) in &patch.overrides {
-            keys.insert(key.clone());
-        }
-        Self { keys }
-    }
-
-    #[inline]
-    pub fn contains_key(&self, key: &str) -> bool {
-        self.keys.contains(key)
-    }
-
-    #[inline]
-    pub fn get<'a>(&self, patch: &'a PatchOptions, key: &str) -> Option<&'a ConfigValue> {
-        patch.overrides.get(key)
-    }
-
-    #[inline]
-    pub fn get_mut<'a>(
-        &self,
-        patch: &'a mut PatchOptions,
-        key: &str,
-    ) -> Option<&'a mut ConfigValue> {
-        patch.overrides.get_mut(key)
-    }
-
-    #[inline]
-    pub fn set(&mut self, patch: &mut PatchOptions, key: impl Into<String>, value: ConfigValue) {
-        let key = key.into();
-        self.keys.insert(key.clone());
-        patch.overrides.set(key, value);
-    }
-
-    #[inline]
-    pub fn remove(&mut self, patch: &mut PatchOptions, key: &str) -> Option<ConfigValue> {
-        self.keys.remove(key);
-        patch.overrides.remove(key)
-    }
-}
-
 impl PatchOptions {
-    /// Build a compatibility [`OverrideIndex`] facade over `self.overrides`.
-    pub fn override_index(&self) -> OverrideIndex {
-        OverrideIndex::from_patch(self)
-    }
-
     #[inline]
     pub fn get_override(&self, key: &str) -> Option<&ConfigValue> {
         self.overrides.get(key)

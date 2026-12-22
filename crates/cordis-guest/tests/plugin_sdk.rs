@@ -517,7 +517,7 @@ fn server_response_ergonomic_constructors_work() {
         hello: String,
     }
 
-    let raw = ServerResponse::new(201, vec![9, 8, 7]);
+    let raw = HttpResponseEnvelope::new(201, vec![9, 8, 7]);
     assert_eq!(raw.status, 201);
     assert_eq!(raw.status_text, "");
     assert_eq!(
@@ -529,7 +529,7 @@ fn server_response_ergonomic_constructors_work() {
     );
     assert_eq!(raw.body, vec![9, 8, 7]);
 
-    let ok_bin = ServerResponse::ok_postcard(&Greeting {
+    let ok_bin = HttpResponseEnvelope::ok_postcard(&Greeting {
         hello: "cordis".to_string(),
     })
     .unwrap();
@@ -541,7 +541,7 @@ fn server_response_ergonomic_constructors_work() {
         }
     );
 
-    let txt = ServerResponse::text("plain text").with_status_text("OK");
+    let txt = HttpResponseEnvelope::text("plain text").with_status_text("OK");
     assert_eq!(txt.status, 200);
     assert_eq!(txt.status_text, "OK");
     assert_eq!(
@@ -554,7 +554,7 @@ fn server_response_ergonomic_constructors_work() {
     assert_eq!(txt.body, b"plain text");
 
     let custom =
-        ServerResponse::with_status(404, b"missing".to_vec()).with_status_text("Not Found");
+        HttpResponseEnvelope::with_status(404, b"missing".to_vec()).with_status_text("Not Found");
     assert_eq!(custom.status, 404);
     assert_eq!(custom.status_text, "Not Found");
     assert!(custom.headers.is_empty());

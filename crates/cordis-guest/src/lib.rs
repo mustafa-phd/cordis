@@ -13,7 +13,7 @@
 //! use cordis_guest::testing::TestHarness;
 //!
 //! let harness = TestHarness::new();
-//! let resp = ServerResponse::text("hello from cordis-guest")
+//! let resp = HttpResponseEnvelope::text("hello from cordis-guest")
 //!     .with_status_text("OK");
 //! assert_eq!(resp.status, 200);
 //! assert_eq!(resp.body, b"hello from cordis-guest");
@@ -64,9 +64,7 @@ pub use codec::{
 #[cfg(feature = "runtime")]
 pub use runtime::{call_service, emit, has_service, on, on_dispose, on_reply, unsubscribe};
 pub use serde::{Deserialize, Serialize};
-pub use services::server::{
-    HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE, ServerRequest, ServerResponse,
-};
+pub use services::server::{HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE};
 pub use services::{
     SERVICE_ENV, SERVICE_FS_EXT, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_PACKAGE_MANAGER,
     SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES, env, http, kv, logger,
@@ -178,10 +176,10 @@ impl ConfigSchema {
 pub mod prelude {
     pub use crate::{
         ConfigFieldSchema, ConfigFieldType, ConfigSchema, CordisPlugin, CordisPluginV2,
-        DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Deserialize, GuestError, MAX_WIRE_PAYLOAD_BYTES,
-        SERVICE_ENV, SERVICE_FS_EXT, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER,
-        SERVICE_PACKAGE_MANAGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES,
-        Serialize, ServerRequest, ServerResponse, String, ToString, Vec, call_service, decode,
+        DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Deserialize, GuestError, HttpRequestEnvelope,
+        HttpResponseEnvelope, MAX_WIRE_PAYLOAD_BYTES, SERVICE_ENV, SERVICE_FS_EXT, SERVICE_HTTP,
+        SERVICE_KV, SERVICE_LOGGER, SERVICE_PACKAGE_MANAGER, SERVICE_SERVER, SERVICE_SSR,
+        SERVICE_TIMER, SERVICE_VARIABLES, Serialize, String, ToString, Vec, call_service, decode,
         decode_bounded, emit, encode, encode_bounded, env, export_plugin, export_plugin_v2, format,
         fs, has_service, http, kv, logger, on, on_dispose, on_reply, package_manager, plugin,
         plugin_v2, server, ssr, timer, unsubscribe, v2, variables, vec,
