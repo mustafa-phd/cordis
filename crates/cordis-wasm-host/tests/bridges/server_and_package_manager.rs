@@ -414,7 +414,9 @@ async fn server_bridge_enforces_route_caps_and_cleans_up_on_fiber_disposal() {
 #[cfg(feature = "package-manager-bridge")]
 #[tokio::test]
 async fn package_manager_bridge_uses_cached_package_index_for_get_list_and_resolve() {
-    use cordis_package_manager::{PackageManager, PackageManagerConfig};
+    use cordis_package_manager::{
+        InstallState, PackageManager, PackageManagerConfig, PackageState,
+    };
     use cordis_wasm_host::{
         GetPackageRequest, GetPackageResponse, ListPackagesResponse, ResolvePackageRequest,
         ResolvePackageResponse, package_manager_rpc_service,
@@ -423,29 +425,30 @@ async fn package_manager_bridge_uses_cached_package_index_for_get_list_and_resol
     let tmp =
         std::env::temp_dir().join(format!("cordis-wasm-pm-index-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
-    let pkg_dir = tmp.join("node_modules").join("demo-lib");
+    let pkg_dir = tmp.join("plugins").join("demo-lib");
     std::fs::create_dir_all(&pkg_dir).unwrap();
-    std::fs::write(
-        tmp.join("package.json"),
-        r#"{"name":"root-app","version":"1.0.0","dependencies":{"demo-lib":"^1.2.3"}}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        pkg_dir.join("package.json"),
-        r#"{"name":"demo-lib","version":"1.2.3"}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        tmp.join("node_modules/.package-lock.json"),
-        r#"{"lockfileVersion":3,"packages":{"node_modules/demo-lib":{"version":"1.2.3"}}}"#,
-    )
-    .unwrap();
 
     let pm = Arc::new(
         PackageManager::new(&tmp, PackageManagerConfig::default())
             .await
             .unwrap(),
     );
+    let mut state = InstallState::new();
+    state.insert(
+        "plugins/demo-lib".to_owned(),
+        PackageState {
+            name: "demo-lib".to_owned(),
+            version: Some("1.2.3".to_owned()),
+            resolution: "demo-lib@1.2.3".to_owned(),
+            local: false,
+            realpath: pkg_dir
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        },
+    );
+    pm.set_state(state).await;
     let svc = package_manager_rpc_service(pm);
 
     // 1. `list` returns packages from cached `PackageIndex`
@@ -589,8 +592,8 @@ async fn package_manager_bridge_uses_cached_package_index_for_get_list_and_resol
         );
     }
 
-    // 5. Valid scoped packages (`@scope/pkg`) inside node_modules still resolve.
-    let scoped_dir = tmp.join("node_modules").join("@scope").join("pkg");
+    // 5. Valid scoped packages (`@scope/pkg`) inside workspace root still resolve.
+    let scoped_dir = tmp.join("@scope").join("pkg");
     std::fs::create_dir_all(&scoped_dir).unwrap();
     let scoped_res_bytes = svc
         .call(
@@ -615,12 +618,12 @@ async fn package_manager_bridge_uses_cached_package_index_for_get_list_and_resol
         )
     );
 
-    // 6. Workspace symlinks inside node_modules resolving within pm.root() still resolve.
+    // 6. Workspace symlinks resolving within pm.root() still resolve.
     #[cfg(unix)]
     {
         let ws_pkg_dir = tmp.join("packages").join("workspace-pkg");
         std::fs::create_dir_all(&ws_pkg_dir).unwrap();
-        let link_path = tmp.join("node_modules").join("workspace-pkg");
+        let link_path = tmp.join("workspace-pkg");
         std::os::unix::fs::symlink(&ws_pkg_dir, &link_path).unwrap();
         let ws_res_bytes = svc
             .call(

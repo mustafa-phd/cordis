@@ -126,7 +126,7 @@ pub fn package_manager_rpc_service(
                     let canonical_root = tokio::fs::canonicalize(root)
                         .await
                         .unwrap_or_else(|_| root.to_path_buf());
-                    let candidate = base.join("node_modules").join(&req.specifier);
+                    let candidate = base.join(&req.specifier);
                     let resolved_path = if tokio::fs::try_exists(&candidate).await.unwrap_or(false)
                     {
                         match tokio::fs::canonicalize(&candidate).await {

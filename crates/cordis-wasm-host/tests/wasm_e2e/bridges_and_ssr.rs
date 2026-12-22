@@ -15,7 +15,9 @@ use cordis_wasm_host::{
 #[tokio::test]
 async fn e2e_wasm32_wasip2_builtin_http_ssr_and_package_manager_bridges() {
     use cordis_http::{Http, HttpConfig, HttpFetchEvent, HttpResponse};
-    use cordis_package_manager::{PackageManager, PackageManagerConfig};
+    use cordis_package_manager::{
+        InstallState, PackageManager, PackageManagerConfig, PackageState,
+    };
     use cordis_ssr::{HeadElement as SsrNativeHeadElement, PageInfo};
     use cordis_wasm_host::{
         HttpRpcResponse, RenderFragmentResponse, SsrBridge, SsrFragmentBody, SsrHeadElement,
@@ -67,30 +69,29 @@ async fn e2e_wasm32_wasip2_builtin_http_ssr_and_package_manager_bridges() {
     // 3. Live `cordis-package-manager::PackageManager` bridge on a temporary workspace.
     let tmp_ws = std::env::temp_dir().join(format!("cordis-wasm-e2e-pm-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_ws);
-    std::fs::create_dir_all(tmp_ws.join("node_modules").join("demo-pkg")).unwrap();
-    std::fs::write(
-        tmp_ws.join("package.json"),
-        r#"{"name":"e2e-ws","version":"1.0.0","dependencies":{"demo-pkg":"1.2.3"}}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        tmp_ws
-            .join("node_modules")
-            .join("demo-pkg")
-            .join("package.json"),
-        r#"{"name":"demo-pkg","version":"1.2.3"}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        tmp_ws.join("node_modules").join(".package-lock.json"),
-        r#"{"lockfileVersion":3,"packages":{"node_modules/demo-pkg":{"version":"1.2.3","resolved":"https://registry.npmjs.org/demo-pkg/-/demo-pkg-1.2.3.tgz"}}}"#,
-    )
-    .unwrap();
+    let demo_pkg_dir = tmp_ws.join("plugins").join("demo-pkg");
+    std::fs::create_dir_all(&demo_pkg_dir).unwrap();
     let pm = Arc::new(
         PackageManager::new(&tmp_ws, PackageManagerConfig::default())
             .await
             .unwrap(),
     );
+    let mut state = InstallState::new();
+    state.insert(
+        "plugins/demo-pkg".to_owned(),
+        PackageState {
+            name: "demo-pkg".to_owned(),
+            version: Some("1.2.3".to_owned()),
+            resolution: "demo-pkg@1.2.3".to_owned(),
+            local: false,
+            realpath: demo_pkg_dir
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        },
+    );
+    pm.set_state(state).await;
     ctx.provide_named("package_manager", Arc::new(package_manager_rpc_service(pm)))
         .unwrap();
 
