@@ -1,3 +1,4 @@
+use cordis_core::integrity::MlDsa65Keypair;
 use cordis_wasm_host::abi::*;
 use cordis_wasm_host::bridges::*;
 use cordis_wasm_host::host::WasmRpcCallerContext;
@@ -99,16 +100,22 @@ async fn kv_rpc_service_enforces_allowlist_quotas_isolation_and_snapshot_persist
         .unwrap_err();
     assert!(quota_err.contains("entry quota exceeded"), "{quota_err}");
 
-    // Snapshot round-trip via cordis-fs MemoryFs (binary postcard)
+    // Snapshot round-trip via cordis-fs MemoryFs (signed binary postcard envelope)
+    let keypair = MlDsa65Keypair::from_seed(&[0x11; 32]);
     let fs = cordis_fs::Fs::new();
     let _mount = fs
         .mount("memory:///", Arc::new(cordis_fs::MemoryFs::new()))
         .unwrap();
     let snap_url = Url::parse("memory:///kv-snapshot.bin").unwrap();
-    kv.save_snapshot(&fs, &snap_url).await.unwrap();
+    kv.save_snapshot(&fs, &snap_url, keypair.secret_key())
+        .await
+        .unwrap();
 
     let restored = KvStore::with_limits(kv.limits().clone());
-    restored.load_snapshot(&fs, &snap_url).await.unwrap();
+    restored
+        .load_snapshot(&fs, &snap_url, keypair.public_key())
+        .await
+        .unwrap();
     assert_eq!(restored.get("default", "k1"), Some(b"hello".to_vec()));
     assert_eq!(restored.get("default", "k2"), Some(b"world".to_vec()));
 
@@ -247,15 +254,21 @@ async fn kv_store_sorted_keys_index_handles_prefixes_overwrites_deletes_and_snap
     );
 
     // Snapshot round-trip populates sorted_keys accurately.
+    let keypair = MlDsa65Keypair::from_seed(&[0x22; 32]);
     let fs = cordis_fs::Fs::new();
     let _mount = fs
         .mount("memory:///", Arc::new(cordis_fs::MemoryFs::new()))
         .unwrap();
     let snap_url = Url::parse("memory:///kv-sorted-index.bin").unwrap();
-    kv.save_snapshot(&fs, &snap_url).await.unwrap();
+    kv.save_snapshot(&fs, &snap_url, keypair.secret_key())
+        .await
+        .unwrap();
 
     let restored = KvStore::new();
-    restored.load_snapshot(&fs, &snap_url).await.unwrap();
+    restored
+        .load_snapshot(&fs, &snap_url, keypair.public_key())
+        .await
+        .unwrap();
     assert_eq!(
         restored.list_keys("idx", Some("app:")),
         vec!["app:1".to_owned(), "app:2".to_owned()]
@@ -590,15 +603,21 @@ async fn kv_store_snapshot_round_trip_skips_expired_and_preserves_ttl() {
     // Wait for "expired" to elapse before saving snapshot.
     std::thread::sleep(std::time::Duration::from_millis(30));
 
+    let keypair = MlDsa65Keypair::from_seed(&[0x33; 32]);
     let fs = cordis_fs::Fs::new();
     let _mount = fs
         .mount("memory:///", Arc::new(cordis_fs::MemoryFs::new()))
         .unwrap();
     let snap_url = Url::parse("memory:///kv-ttl-snap.bin").unwrap();
-    kv.save_snapshot(&fs, &snap_url).await.unwrap();
+    kv.save_snapshot(&fs, &snap_url, keypair.secret_key())
+        .await
+        .unwrap();
 
     let restored = KvStore::new();
-    restored.load_snapshot(&fs, &snap_url).await.unwrap();
+    restored
+        .load_snapshot(&fs, &snap_url, keypair.public_key())
+        .await
+        .unwrap();
     assert_eq!(restored.get("snap", "perm"), Some(b"forever".to_vec()));
     assert_eq!(restored.get("snap", "expired"), None);
     assert_eq!(restored.get("snap", "ephemeral"), Some(b"temp".to_vec()));
@@ -610,7 +629,10 @@ async fn kv_store_snapshot_round_trip_skips_expired_and_preserves_ttl() {
 
     // Loading the same snapshot after "ephemeral" has elapsed skips it during load.
     let restored_late = KvStore::new();
-    restored_late.load_snapshot(&fs, &snap_url).await.unwrap();
+    restored_late
+        .load_snapshot(&fs, &snap_url, keypair.public_key())
+        .await
+        .unwrap();
     assert_eq!(
         restored_late.list_keys("snap", None),
         vec!["perm".to_owned()]

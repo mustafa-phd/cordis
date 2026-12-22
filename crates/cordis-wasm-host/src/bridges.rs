@@ -43,6 +43,10 @@ pub use kv::{
 pub use kv::{KvBucket, KvEntry};
 #[doc(hidden)]
 pub use kv_snapshot::decode_bounded_snapshot;
+pub use kv_snapshot::{
+    KV_SNAPSHOT_ENVELOPE_VERSION, KV_SNAPSHOT_SIGNATURE_CONTEXT, KvSnapshotEnvelope,
+    KvSnapshotPolicy, KvSnapshotVerifier,
+};
 pub use logger::{logger_rpc_service, logger_rpc_service_with_sink};
 #[cfg(feature = "package-manager-bridge")]
 pub use package_manager::package_manager_rpc_service;

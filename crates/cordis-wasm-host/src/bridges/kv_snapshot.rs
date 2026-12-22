@@ -1,10 +1,232 @@
 use super::kv::{KvBucket, KvEntry, KvStoreLimits, now_utc_ms};
-use serde::Serialize;
+use crate::manifest::constant_time_eq_32;
+use crate::signature::WasmTrustStore;
+use cordis_core::integrity::{
+    Blake3Hash, Blake3Hasher, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature,
+};
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Serialize};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::sync::{Arc, RwLock};
+
+/// Current binary format version of [`KvSnapshotEnvelope`].
+pub const KV_SNAPSHOT_ENVELOPE_VERSION: u16 = 1;
+
+/// FIPS 204 ML-DSA-65 domain-separation context for KV snapshot signatures.
+pub const KV_SNAPSHOT_SIGNATURE_CONTEXT: &[u8] = b"cordis:wasm:kv-snapshot:v1";
+
+const KV_SNAPSHOT_DIGEST_DOMAIN: &[u8] = b"cordis:wasm:kv-snapshot-envelope:v1\0";
+
+/// Enforcement policy governing whether unsigned legacy KV snapshots are permitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KvSnapshotPolicy {
+    /// Strict post-quantum verification (default): every snapshot must be wrapped in a valid
+    /// versioned [`KvSnapshotEnvelope`] with a matching BLAKE3 digest and FIPS 204 ML-DSA-65
+    /// signature from a trusted key.
+    #[default]
+    Strict,
+    /// Explicit development opt-out: permits loading raw unsigned legacy (v1/v2) KV snapshots
+    /// when a snapshot is not wrapped in a signed [`KvSnapshotEnvelope`].
+    AllowUnsignedLegacy,
+}
+
+/// Trusted key source used to verify a signed [`KvSnapshotEnvelope`].
+#[derive(Debug, Clone, Copy)]
+pub enum KvSnapshotVerifier<'a> {
+    /// Verify against a single trusted FIPS 204 ML-DSA-65 public key.
+    PublicKey(&'a MlDsa65PublicKey),
+    /// Verify against an O(1) [`WasmTrustStore`] key set (supports key rotation).
+    TrustStore(&'a WasmTrustStore),
+}
+
+impl<'a> KvSnapshotVerifier<'a> {
+    fn resolve_key(self, key_id: &Blake3Hash) -> Result<&'a MlDsa65PublicKey, String> {
+        match self {
+            Self::PublicKey(pk) => {
+                let expected_key_id = pk.key_id();
+                if constant_time_eq_32(expected_key_id.as_bytes(), key_id.as_bytes()) {
+                    Ok(pk)
+                } else {
+                    Err(format!("untrusted kv snapshot signing key {key_id}"))
+                }
+            }
+            Self::TrustStore(store) => store
+                .get(key_id)
+                .ok_or_else(|| format!("untrusted kv snapshot signing key {key_id}")),
+        }
+    }
+}
+
+impl<'a> From<&'a MlDsa65PublicKey> for KvSnapshotVerifier<'a> {
+    #[inline]
+    fn from(public_key: &'a MlDsa65PublicKey) -> Self {
+        Self::PublicKey(public_key)
+    }
+}
+
+impl<'a> From<&'a WasmTrustStore> for KvSnapshotVerifier<'a> {
+    #[inline]
+    fn from(trust_store: &'a WasmTrustStore) -> Self {
+        Self::TrustStore(trust_store)
+    }
+}
+
+/// Versioned binary `postcard` envelope protecting persisted KV snapshots with a
+/// domain-separated BLAKE3 digest and a FIPS 204 ML-DSA-65 signature.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KvSnapshotEnvelope {
+    /// Format version (must equal [`KV_SNAPSHOT_ENVELOPE_VERSION`]).
+    pub version: u16,
+    /// 32-byte BLAKE3 fingerprint (`MlDsa65PublicKey::key_id`) of the signing key.
+    pub key_id: Blake3Hash,
+    /// Logical snapshot target scope (e.g., canonical URL/path) bound into `digest`.
+    pub scope: String,
+    /// Domain-separated BLAKE3 digest binding `version`, `key_id`, `scope`, and `payload`.
+    pub digest: Blake3Hash,
+    /// Raw canonical `postcard`-encoded KV snapshot payload.
+    pub payload: Vec<u8>,
+    /// FIPS 204 ML-DSA-65 signature (3,309 bytes) over `digest` with
+    /// [`KV_SNAPSHOT_SIGNATURE_CONTEXT`].
+    pub signature: MlDsa65Signature,
+}
+
+impl KvSnapshotEnvelope {
+    /// Computes the canonical domain-separated BLAKE3 digest binding `version`, `key_id`,
+    /// `scope`, and the length-prefixed `payload` bytes.
+    pub fn compute_digest(
+        version: u16,
+        key_id: &Blake3Hash,
+        scope: &str,
+        payload: &[u8],
+    ) -> Blake3Hash {
+        let mut hasher = Blake3Hasher::new();
+        hasher
+            .update(KV_SNAPSHOT_DIGEST_DOMAIN)
+            .update(&version.to_le_bytes())
+            .update(key_id.as_bytes())
+            .update_len_prefixed(scope.as_bytes())
+            .update_len_prefixed(payload);
+        hasher.finalize()
+    }
+
+    /// Signs `payload` bound to `scope` with `secret_key` using the OS CSPRNG
+    /// (hedged FIPS 204 ML-DSA-65).
+    pub fn sign(
+        secret_key: &MlDsa65SecretKey,
+        scope: impl Into<String>,
+        payload: Vec<u8>,
+    ) -> Result<Self, String> {
+        let scope = scope.into();
+        let key_id = secret_key.public_key().key_id();
+        let digest = Self::compute_digest(KV_SNAPSHOT_ENVELOPE_VERSION, &key_id, &scope, &payload);
+        let signature = secret_key
+            .sign(digest.as_bytes(), KV_SNAPSHOT_SIGNATURE_CONTEXT)
+            .map_err(|err| format!("failed to sign kv snapshot envelope: {err}"))?;
+        Ok(Self {
+            version: KV_SNAPSHOT_ENVELOPE_VERSION,
+            key_id,
+            scope,
+            digest,
+            payload,
+            signature,
+        })
+    }
+
+    /// Signs `payload` bound to `scope` with `secret_key` using deterministic FIPS 204 ML-DSA-65.
+    pub fn sign_deterministic(
+        secret_key: &MlDsa65SecretKey,
+        scope: impl Into<String>,
+        payload: Vec<u8>,
+    ) -> Result<Self, String> {
+        let scope = scope.into();
+        let key_id = secret_key.public_key().key_id();
+        let digest = Self::compute_digest(KV_SNAPSHOT_ENVELOPE_VERSION, &key_id, &scope, &payload);
+        let signature = secret_key
+            .sign_deterministic(digest.as_bytes(), KV_SNAPSHOT_SIGNATURE_CONTEXT)
+            .map_err(|err| format!("failed to sign kv snapshot envelope: {err}"))?;
+        Ok(Self {
+            version: KV_SNAPSHOT_ENVELOPE_VERSION,
+            key_id,
+            scope,
+            digest,
+            payload,
+            signature,
+        })
+    }
+
+    /// Serializes this envelope to binary `postcard` bytes.
+    pub fn to_postcard(&self) -> Result<Vec<u8>, String> {
+        postcard::to_allocvec(self)
+            .map_err(|err| format!("failed to encode kv snapshot envelope: {err}"))
+    }
+
+    /// Deserializes a [`KvSnapshotEnvelope`] from binary `postcard` bytes,
+    /// rejecting trailing bytes and unsupported format versions.
+    pub fn from_postcard(bytes: &[u8]) -> Result<Self, String> {
+        let (envelope, trailing): (Self, &[u8]) = postcard::take_from_bytes(bytes)
+            .map_err(|err| format!("failed to decode kv snapshot envelope: {err}"))?;
+        if !trailing.is_empty() {
+            return Err(format!(
+                "kv snapshot envelope has {} unexpected trailing byte(s)",
+                trailing.len()
+            ));
+        }
+        if envelope.version != KV_SNAPSHOT_ENVELOPE_VERSION {
+            return Err(format!(
+                "unsupported kv snapshot envelope version {} (expected {})",
+                envelope.version, KV_SNAPSHOT_ENVELOPE_VERSION
+            ));
+        }
+        Ok(envelope)
+    }
+
+    /// Verifies the envelope version, target `expected_scope`, domain-separated BLAKE3 digest,
+    /// trusted signer key, and strict FIPS 204 ML-DSA-65 signature.
+    ///
+    /// Returns the verified signer's 32-byte BLAKE3 `key_id` on success.
+    pub fn verify<'a>(
+        &self,
+        verifier: impl Into<KvSnapshotVerifier<'a>>,
+        expected_scope: &str,
+    ) -> Result<Blake3Hash, String> {
+        if self.version != KV_SNAPSHOT_ENVELOPE_VERSION {
+            return Err(format!(
+                "unsupported kv snapshot envelope version {} (expected {})",
+                self.version, KV_SNAPSHOT_ENVELOPE_VERSION
+            ));
+        }
+        if self.scope != expected_scope {
+            return Err(format!(
+                "kv snapshot scope mismatch: expected {:?}, got {:?}",
+                expected_scope, self.scope
+            ));
+        }
+        let actual_digest =
+            Self::compute_digest(self.version, &self.key_id, expected_scope, &self.payload);
+        if !constant_time_eq_32(actual_digest.as_bytes(), self.digest.as_bytes()) {
+            return Err(format!(
+                "kv snapshot BLAKE3 digest mismatch: expected {}, got {}",
+                self.digest, actual_digest
+            ));
+        }
+        let public_key = verifier.into().resolve_key(&self.key_id)?;
+        public_key
+            .verify_strict(
+                actual_digest.as_bytes(),
+                &self.signature,
+                KV_SNAPSHOT_SIGNATURE_CONTEXT,
+            )
+            .map_err(|err| {
+                format!(
+                    "kv snapshot ML-DSA-65 signature verification failed for key {}: {err}",
+                    self.key_id
+                )
+            })?;
+        Ok(self.key_id)
+    }
+}
 
 /// Unambiguous header prefix for v2 `postcard` KV snapshots carrying optional per-key
 /// UTC expiration timestamps. A valid v1 `postcard` map starting with `0x00` has length 0
