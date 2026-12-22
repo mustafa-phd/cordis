@@ -15,7 +15,7 @@ use super::cargo_gate::{
     MAX_CARGO_TOML_BYTES, parse_cargo_lib_or_package_name, validate_rust_plugin_source,
 };
 use super::toolchain::{
-    go_bindings_need_generation, missing_toolchain_hint, probe_wit_path,
+    LOCAL_JCO_BIN, go_bindings_need_generation, missing_toolchain_hint, probe_wit_path,
     validate_polyglot_toolchain_entries,
 };
 use super::types::{
@@ -132,7 +132,13 @@ fn validate_polyglot_plugin_source(
                 "preset build step cannot be empty",
             ));
         };
-        if program.contains('/') || program.contains('\\') || !is_allowed_preset_compiler(program) {
+        let is_allowed_local_jco = program == LOCAL_JCO_BIN
+            && matches!(spec.toolchain, PluginToolchain::Js | PluginToolchain::Ts);
+        if !is_allowed_local_jco
+            && (program.contains('/')
+                || program.contains('\\')
+                || !is_allowed_preset_compiler(program))
+        {
             return Err(polyglot_policy_error(
                 &spec.source_dir,
                 &spec.id,
@@ -162,6 +168,13 @@ fn validate_polyglot_plugin_source(
     let check = |rel: &str, label: &str| {
         ensure_contained_if_present(&spec.source_dir, &root_canon, &spec.id, rel, label)
     };
+
+    if steps
+        .iter()
+        .any(|step| step.first().map(String::as_str) == Some(LOCAL_JCO_BIN))
+    {
+        check(LOCAL_JCO_BIN, "local jco binary")?;
+    }
 
     let probed_wit = probe_wit_path(&spec.source_dir);
     check(&probed_wit, "WIT path")?;
@@ -376,6 +389,19 @@ pub async fn build_single_plugin_with_signing(
     // Fail-closed pre-build security gate for all preset builds.
     if spec.uses_preset_build {
         validate_polyglot_plugin_source(spec, &steps)?;
+    }
+
+    if let Some(dir) = spec
+        .output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        tokio::fs::create_dir_all(dir).await.map_err(|err| {
+            BuildError::Io(format!(
+                "failed to create output directory {}: {err}",
+                dir.display()
+            ))
+        })?;
     }
 
     let started = Instant::now();
