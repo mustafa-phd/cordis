@@ -4,17 +4,32 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use cordis_timer::{CancellationScope, Scheduled, TimerConfig, TimerError, TimerService};
+use cordis_core::{Component, Context, EffectOutput};
+use cordis_timer::{Scheduled, TimerConfig, TimerError, TimerService};
 
 async fn advance(ms: u64) {
     tokio::time::advance(Duration::from_millis(ms)).await;
     tokio::task::yield_now().await;
 }
 
+async fn spawn_child(parent: &Context) -> Context {
+    let child_slot: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));
+    let slot = Arc::clone(&child_slot);
+    let fiber = parent
+        .use_component(Component::new(move |ctx: Context| {
+            *slot.lock().unwrap() = Some(ctx);
+            Ok(EffectOutput::None)
+        }))
+        .unwrap();
+    let _ = fiber.settle().await;
+    let ctx = child_slot.lock().unwrap().take();
+    ctx.unwrap()
+}
+
 #[tokio::test(start_paused = true)]
 async fn timeout_callback_fires_once_and_can_be_disposed() {
-    let scope = CancellationScope::new();
-    let timer = TimerService::new(scope);
+    let ctx = Context::new();
+    let timer = TimerService::for_context(&ctx);
 
     let count = Arc::new(AtomicUsize::new(0));
     let c = Arc::clone(&count);
@@ -40,8 +55,8 @@ async fn timeout_callback_fires_once_and_can_be_disposed() {
 
 #[tokio::test(start_paused = true)]
 async fn timeout_future_resolves_or_rejects_on_scope_dispose() {
-    let scope = CancellationScope::new();
-    let timer = TimerService::new(scope.clone());
+    let ctx = Context::new();
+    let timer = TimerService::for_context(&ctx);
 
     let done = Arc::new(AtomicUsize::new(0));
     let d = Arc::clone(&done);
@@ -58,19 +73,19 @@ async fn timeout_future_resolves_or_rejects_on_scope_dispose() {
     assert_eq!(done.load(Ordering::SeqCst), 1);
 
     // Disposed before firing rejects with TimerError::Disposed
-    let child = scope.child();
-    let child_timer = TimerService::new(child.clone());
+    let child = spawn_child(&ctx).await;
+    let child_timer = TimerService::for_context(&child);
     let fut = tokio::spawn(async move { child_timer.timeout(Duration::from_millis(1000)).await });
     tokio::task::yield_now().await;
-    child.dispose();
+    child.fiber().dispose().await.unwrap();
     let res = fut.await.unwrap();
     assert_eq!(res, Err(TimerError::Disposed));
 }
 
 #[tokio::test(start_paused = true)]
 async fn interval_callback_repeats_until_disposed() {
-    let scope = CancellationScope::new();
-    let timer = TimerService::new(scope);
+    let ctx = Context::new();
+    let timer = TimerService::for_context(&ctx);
 
     let count = Arc::new(AtomicUsize::new(0));
     let c = Arc::clone(&count);
@@ -89,8 +104,8 @@ async fn interval_callback_repeats_until_disposed() {
 
 #[tokio::test(start_paused = true)]
 async fn interval_stream_concurrent_reads_return_throw_and_dispose() {
-    let scope = CancellationScope::new();
-    let timer = TimerService::new(scope.clone());
+    let ctx = Context::new();
+    let timer = TimerService::for_context(&ctx);
 
     // Concurrent reads served in FIFO order
     let stream = timer.interval(Duration::from_millis(1000));
@@ -137,8 +152,8 @@ async fn interval_stream_concurrent_reads_return_throw_and_dispose() {
     assert_eq!(stream3.next().await, Err(TimerError::Thrown("boom".into())));
 
     // Context dispose with concurrent reads
-    let child = scope.child();
-    let child_timer = TimerService::new(child.clone());
+    let child = spawn_child(&ctx).await;
+    let child_timer = TimerService::for_context(&child);
     let stream4 = child_timer.interval(Duration::from_millis(1000));
     let mut handles = Vec::new();
     for _ in 0..3 {
@@ -146,7 +161,7 @@ async fn interval_stream_concurrent_reads_return_throw_and_dispose() {
         handles.push(tokio::spawn(async move { s.next().await }));
     }
     tokio::task::yield_now().await;
-    child.dispose();
+    child.fiber().dispose().await.unwrap();
     for h in handles {
         assert_eq!(h.await.unwrap(), Err(TimerError::Disposed));
     }
@@ -154,8 +169,8 @@ async fn interval_stream_concurrent_reads_return_throw_and_dispose() {
 
 #[tokio::test(start_paused = true)]
 async fn interval_callback_clamps_zero_delay_and_repeats_until_disposed() {
-    let scope = CancellationScope::new();
-    let timer = TimerService::new(scope.clone());
+    let ctx = Context::new();
+    let timer = TimerService::for_context(&ctx);
 
     let count = Arc::new(AtomicUsize::new(0));
     let c = Arc::clone(&count);
@@ -171,10 +186,10 @@ async fn interval_callback_clamps_zero_delay_and_repeats_until_disposed() {
     advance(5).await;
     assert_eq!(count.load(Ordering::SeqCst), 2);
 
-    // Already-disposed scope does not spawn or invoke callback
-    let disposed_scope = CancellationScope::new();
-    disposed_scope.dispose();
-    let disposed_timer = TimerService::new(disposed_scope);
+    // Already-disposed fiber does not spawn or invoke callback
+    let disposed_ctx = spawn_child(&ctx).await;
+    disposed_ctx.fiber().dispose().await.unwrap();
+    let disposed_timer = TimerService::for_context(&disposed_ctx);
     let disposed_count = Arc::new(AtomicUsize::new(0));
     let dc = Arc::clone(&disposed_count);
     let _ = disposed_timer.interval_cb(Duration::ZERO, move || {
@@ -186,8 +201,8 @@ async fn interval_callback_clamps_zero_delay_and_repeats_until_disposed() {
 
 #[tokio::test(start_paused = true)]
 async fn interval_stream_clamps_zero_delay_serves_concurrent_reads_and_closes_cleanly() {
-    let scope = CancellationScope::new();
-    let timer = TimerService::new(scope.clone());
+    let ctx = Context::new();
+    let timer = TimerService::for_context(&ctx);
 
     let stream = timer.interval(Duration::ZERO);
     let s1 = stream.clone();
@@ -206,28 +221,28 @@ async fn interval_stream_clamps_zero_delay_serves_concurrent_reads_and_closes_cl
     assert_eq!(stream.next().await, Ok(None));
 
     // Context dispose with zero-delay stream
-    let child = scope.child();
-    let child_timer = TimerService::new(child.clone());
+    let child = spawn_child(&ctx).await;
+    let child_timer = TimerService::for_context(&child);
     let stream2 = child_timer.interval(Duration::ZERO);
     let pending = {
         let s = stream2.clone();
         tokio::spawn(async move { s.next().await })
     };
     tokio::task::yield_now().await;
-    child.dispose();
+    child.fiber().dispose().await.unwrap();
     assert_eq!(pending.await.unwrap(), Err(TimerError::Disposed));
 
-    // Already-disposed scope returns Err(TimerError::Disposed) immediately
-    let disposed_scope = CancellationScope::new();
-    disposed_scope.dispose();
-    let disposed_stream = TimerService::new(disposed_scope).interval(Duration::ZERO);
+    // Already-disposed fiber returns Err(TimerError::Disposed) immediately
+    let disposed_ctx = spawn_child(&ctx).await;
+    disposed_ctx.fiber().dispose().await.unwrap();
+    let disposed_stream = TimerService::for_context(&disposed_ctx).interval(Duration::ZERO);
     assert_eq!(disposed_stream.next().await, Err(TimerError::Disposed));
 }
 
 #[tokio::test(start_paused = true)]
 async fn interval_preserves_nonzero_sub_millisecond_delay() {
-    let scope = CancellationScope::new();
-    let timer = TimerService::new(scope);
+    let ctx = Context::new();
+    let timer = TimerService::for_context(&ctx);
 
     let count = Arc::new(AtomicUsize::new(0));
     let c = Arc::clone(&count);
@@ -256,8 +271,8 @@ async fn interval_preserves_nonzero_sub_millisecond_delay() {
 
 #[tokio::test(start_paused = true)]
 async fn throttle_trailing_no_trailing_dispose_and_reentrant() {
-    let scope = CancellationScope::new();
-    let timer = TimerService::new(scope.clone());
+    let ctx = Context::new();
+    let timer = TimerService::for_context(&ctx);
 
     // Basic trailing throttle
     let count = Arc::new(AtomicUsize::new(0));
@@ -293,8 +308,8 @@ async fn throttle_trailing_no_trailing_dispose_and_reentrant() {
     assert_eq!(count_nt.load(Ordering::SeqCst), 2);
 
     // Context dispose with re-entrant callback
-    let child = scope.child();
-    let child_timer = TimerService::new(child.clone());
+    let child = spawn_child(&ctx).await;
+    let child_timer = TimerService::for_context(&child);
     let reentrant_count = Arc::new(AtomicUsize::new(0));
     let rc = Arc::clone(&reentrant_count);
     let holder: Arc<Mutex<Option<Scheduled<()>>>> = Arc::new(Mutex::new(None));
@@ -309,7 +324,7 @@ async fn throttle_trailing_no_trailing_dispose_and_reentrant() {
 
     reentrant.call(());
     assert_eq!(reentrant_count.load(Ordering::SeqCst), 1);
-    child.dispose();
+    child.fiber().dispose().await.unwrap();
     advance(2000).await;
     // The re-entrantly scheduled trailing timer must have been cancelled on dispose.
     assert_eq!(reentrant_count.load(Ordering::SeqCst), 1);
@@ -317,8 +332,8 @@ async fn throttle_trailing_no_trailing_dispose_and_reentrant() {
 
 #[tokio::test(start_paused = true)]
 async fn debounce_delays_and_cancels_on_dispose() {
-    let scope = CancellationScope::new();
-    let timer = TimerService::new(scope.clone());
+    let ctx = Context::new();
+    let timer = TimerService::for_context(&ctx);
 
     let count = Arc::new(AtomicUsize::new(0));
     let c = Arc::clone(&count);
@@ -342,16 +357,16 @@ async fn debounce_delays_and_cancels_on_dispose() {
     advance(2000).await;
     assert_eq!(count.load(Ordering::SeqCst), 1);
 
-    // Scope disposal cancels pending debounce
-    let child = scope.child();
-    let child_timer = TimerService::new(child.clone());
+    // Fiber disposal cancels pending debounce
+    let child = spawn_child(&ctx).await;
+    let child_timer = TimerService::for_context(&child);
     let count2 = Arc::new(AtomicUsize::new(0));
     let c2 = Arc::clone(&count2);
     let debounced2 = child_timer.debounce(Duration::from_millis(1000), move |()| {
         c2.fetch_add(1, Ordering::SeqCst);
     });
     debounced2.call(());
-    child.dispose();
+    child.fiber().dispose().await.unwrap();
     advance(2000).await;
     assert_eq!(count2.load(Ordering::SeqCst), 0);
 }
@@ -369,9 +384,9 @@ fn timer_config_postcard_round_trip() {
 
 #[tokio::test(start_paused = true)]
 async fn timeout_concurrent_cancellation_wakes_all_waiters_on_scope_and_parent_dispose() {
-    let parent = CancellationScope::new();
-    let child = parent.child();
-    let timer = TimerService::new(child);
+    let parent = Context::new();
+    let child = spawn_child(&parent).await;
+    let timer = TimerService::for_context(&child);
 
     let mut handles = Vec::with_capacity(64);
     for _ in 0..64 {
@@ -382,12 +397,12 @@ async fn timeout_concurrent_cancellation_wakes_all_waiters_on_scope_and_parent_d
     }
     tokio::task::yield_now().await;
 
-    parent.dispose();
+    parent.fiber().dispose().await.unwrap();
     for handle in handles {
         assert_eq!(handle.await.unwrap(), Err(TimerError::Disposed));
     }
 
-    // Already-disposed scope rejects even zero-delay timeouts immediately.
+    // Already-disposed fiber rejects even zero-delay timeouts immediately.
     assert_eq!(
         timer.timeout(Duration::ZERO).await,
         Err(TimerError::Disposed)
@@ -396,15 +411,19 @@ async fn timeout_concurrent_cancellation_wakes_all_waiters_on_scope_and_parent_d
 
 #[tokio::test]
 async fn timeout_race_free_concurrent_disposal_never_hangs() {
+    let rt = tokio::runtime::Handle::current();
     for _ in 0..200 {
-        let scope = CancellationScope::new();
-        let timer = TimerService::new(scope.clone());
+        let ctx = Context::new();
+        let timer = TimerService::for_context(&ctx);
         let barrier = Arc::new(std::sync::Barrier::new(2));
 
         let b = Arc::clone(&barrier);
+        let rt_handle = rt.clone();
         let dispose_thread = std::thread::spawn(move || {
             b.wait();
-            scope.dispose();
+            rt_handle.block_on(async {
+                let _ = ctx.fiber().dispose().await;
+            });
         });
 
         barrier.wait();
@@ -421,8 +440,8 @@ async fn timeout_race_free_concurrent_disposal_never_hangs() {
 
 #[tokio::test(start_paused = true)]
 async fn timeout_dropped_futures_leave_scope_healthy() {
-    let scope = CancellationScope::new();
-    let timer = TimerService::new(scope.clone());
+    let ctx = Context::new();
+    let timer = TimerService::for_context(&ctx);
 
     // Start and drop many pending timeout futures before they complete.
     for _ in 0..100 {
@@ -436,27 +455,29 @@ async fn timeout_dropped_futures_leave_scope_healthy() {
         );
     }
 
-    // Subsequent timeouts on the same scope still resolve normally.
+    assert_eq!(ctx.fiber().signal().listener_count(), 0);
+
+    // Subsequent timeouts on the same fiber still resolve normally.
     let t = timer.clone();
     let handle = tokio::spawn(async move { t.timeout(Duration::from_millis(50)).await });
     tokio::task::yield_now().await;
     advance(50).await;
     assert_eq!(handle.await.unwrap(), Ok(()));
 
-    // Scope disposal still runs registered callbacks cleanly.
+    // Fiber disposal still runs registered callbacks cleanly.
     let disposed = Arc::new(AtomicUsize::new(0));
     let d = Arc::clone(&disposed);
-    scope.on_dispose(move || {
+    let _sub = ctx.fiber().signal().on_abort_scoped(move || {
         d.fetch_add(1, Ordering::SeqCst);
     });
-    scope.dispose();
+    ctx.fiber().dispose().await.unwrap();
     assert_eq!(disposed.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test(start_paused = true)]
 async fn debounce_rapid_burst_fires_only_final_args_once() {
-    let scope = CancellationScope::new();
-    let timer = TimerService::new(scope);
+    let ctx = Context::new();
+    let timer = TimerService::for_context(&ctx);
 
     let seen = Arc::new(Mutex::new(Vec::<usize>::new()));
     let s = Arc::clone(&seen);
@@ -480,8 +501,8 @@ async fn debounce_rapid_burst_fires_only_final_args_once() {
 
 #[tokio::test(start_paused = true)]
 async fn throttle_rapid_trailing_burst_fires_leading_and_final_trailing_once() {
-    let scope = CancellationScope::new();
-    let timer = TimerService::new(scope);
+    let ctx = Context::new();
+    let timer = TimerService::for_context(&ctx);
 
     let seen = Arc::new(Mutex::new(Vec::<usize>::new()));
     let s = Arc::clone(&seen);
@@ -507,8 +528,8 @@ async fn throttle_rapid_trailing_burst_fires_leading_and_final_trailing_once() {
 
 #[tokio::test(start_paused = true)]
 async fn debounce_paused_clock_resets_across_multiple_cycles() {
-    let scope = CancellationScope::new();
-    let timer = TimerService::new(scope);
+    let ctx = Context::new();
+    let timer = TimerService::for_context(&ctx);
 
     let seen = Arc::new(Mutex::new(Vec::<usize>::new()));
     let s = Arc::clone(&seen);
@@ -541,8 +562,8 @@ async fn debounce_paused_clock_resets_across_multiple_cycles() {
 
 #[tokio::test(start_paused = true)]
 async fn reentrant_call_dispose_and_arg_drop_do_not_deadlock() {
-    let scope = CancellationScope::new();
-    let timer = TimerService::new(scope);
+    let ctx = Context::new();
+    let timer = TimerService::for_context(&ctx);
 
     // 1. Re-entrant `call` and `dispose` inside a debounce callback.
     let seen = Arc::new(Mutex::new(Vec::<usize>::new()));
@@ -617,119 +638,9 @@ async fn reentrant_call_dispose_and_arg_drop_do_not_deadlock() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn cancellation_scope_lifo_order_with_repeated_remove_disposer() {
-    let scope = CancellationScope::new();
-    let order = Arc::new(Mutex::new(Vec::<usize>::new()));
-    let mut ids = Vec::new();
-
-    for i in 0..20 {
-        let ord = Arc::clone(&order);
-        ids.push(
-            scope
-                .on_dispose(move || {
-                    ord.lock().unwrap().push(i);
-                })
-                .unwrap(),
-        );
-    }
-
-    // Remove all even-numbered disposers, plus repeat removals to confirm idempotency.
-    for i in (0..20).step_by(2) {
-        scope.remove_disposer(ids[i]);
-        scope.remove_disposer(ids[i]);
-    }
-
-    // Register more disposers after removals to exercise slab slot reuse.
-    for i in 20..25 {
-        let ord = Arc::clone(&order);
-        scope.on_dispose(move || {
-            ord.lock().unwrap().push(i);
-        });
-    }
-
-    // Re-removing old IDs must not affect newly registered disposers.
-    for i in (0..20).step_by(2) {
-        scope.remove_disposer(ids[i]);
-    }
-
-    assert!(!scope.is_disposed());
-    scope.dispose();
-    assert!(scope.is_disposed());
-
-    let expected: Vec<usize> = (20..25)
-        .rev()
-        .chain((0..20).filter(|i| i % 2 == 1).rev())
-        .collect();
-    assert_eq!(*order.lock().unwrap(), expected);
-}
-
-#[tokio::test(start_paused = true)]
-async fn cancellation_scope_isolates_panics_in_dispose_and_on_dispose() {
-    let scope = CancellationScope::new();
-    let timer = TimerService::new(scope.clone());
-
-    let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
-    let sibling_timer_fired = Arc::new(AtomicUsize::new(0));
-
-    // Register a sibling timeout before a panicking disposer.
-    let stf = Arc::clone(&sibling_timer_fired);
-    let _timeout_handle = timer.timeout_cb(Duration::from_millis(50), move || {
-        stf.fetch_add(1, Ordering::SeqCst);
-    });
-
-    let o1 = Arc::clone(&order);
-    scope.on_dispose(move || {
-        o1.lock().unwrap().push("first");
-    });
-
-    scope.on_dispose(|| {
-        panic!("simulated disposer panic #1");
-    });
-
-    // Register a sibling debounce between two panicking disposers.
-    let stf2 = Arc::clone(&sibling_timer_fired);
-    let debounced = timer.debounce(Duration::from_millis(50), move |()| {
-        stf2.fetch_add(1, Ordering::SeqCst);
-    });
-    debounced.call(());
-
-    let o2 = Arc::clone(&order);
-    scope.on_dispose(move || {
-        o2.lock().unwrap().push("middle");
-    });
-
-    scope.on_dispose(|| {
-        panic!("simulated disposer panic #2");
-    });
-
-    let o3 = Arc::clone(&order);
-    scope.on_dispose(move || {
-        o3.lock().unwrap().push("last");
-    });
-
-    // dispose() must not unwind, and all non-panicking callbacks & sibling timers must run/cancel.
-    scope.dispose();
-    assert!(scope.is_disposed());
-    assert_eq!(*order.lock().unwrap(), vec!["last", "middle", "first"]);
-
-    advance(200).await;
-    assert_eq!(
-        sibling_timer_fired.load(Ordering::SeqCst),
-        0,
-        "sibling timers must still be cancelled even when another disposer panics"
-    );
-
-    // Calling on_dispose on an already-disposed scope must also isolate panics and return None.
-    let id = scope.on_dispose(|| {
-        panic!("simulated immediate on_dispose panic");
-    });
-    assert_eq!(id, None);
-}
-
-#[tokio::test(start_paused = true)]
 async fn interval_stream_skips_cancelled_waiters_and_delivers_ticks_in_fifo_order() {
-    let scope = CancellationScope::new();
-    let timer = TimerService::new(scope);
+    let ctx = Context::new();
+    let timer = TimerService::for_context(&ctx);
     let stream = timer.interval(Duration::from_millis(100));
 
     // Enqueue waiters in deterministic FIFO order:

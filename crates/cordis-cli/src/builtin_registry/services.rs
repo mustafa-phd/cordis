@@ -31,7 +31,7 @@ use cordis_ssr::RenderHead;
 #[cfg(feature = "template")]
 use cordis_template::{TemplateConfig, TemplateService};
 #[cfg(feature = "timer")]
-use cordis_timer::{CancellationScope, TimerService};
+use cordis_timer::TimerService;
 #[cfg(feature = "package-manager")]
 use cordis_wasm_host::{SERVICE_PACKAGE_MANAGER, package_manager_rpc_service};
 #[cfg(feature = "server")]
@@ -714,13 +714,9 @@ fn register_server_components(
 #[cfg(feature = "timer")]
 fn register_timer_component(map: &ComponentMap) {
     let comp = Component::with_config::<ConfigValue, _>(|ctx, _decl| {
-        let scope = CancellationScope::new();
-        let timer = Arc::new(TimerService::new(scope.clone()));
-        ctx.provide_named("std:timer", timer)?;
-        Ok(EffectOutput::sync(move || {
-            scope.dispose();
-            Ok(())
-        }))
+        let timer = Arc::new(TimerService::for_context(&ctx));
+        ctx.provide(timer)?;
+        Ok(EffectOutput::None)
     })
     .with_name("@cordisjs/timer");
     map.register("@cordisjs/timer", comp);

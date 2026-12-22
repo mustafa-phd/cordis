@@ -9,8 +9,6 @@ use cordis_core::{Context, CoreError};
 #[cfg(feature = "http")]
 use cordis_http::{Http, HttpConfig};
 use cordis_logger::Logger;
-#[cfg(feature = "timer")]
-use cordis_timer::CancellationScope;
 use cordis_wasm_host::{
     LogRpcLevel, SERVICE_ENV, SERVICE_LOGGER, ServerRouteRegistry, env_rpc_service,
     env_rpc_service_process, logger_rpc_service_with_sink,
@@ -151,10 +149,8 @@ pub(super) fn build_cli_http_rpc_service(
     )
 }
 
-/// Lifecycle guard owning host resources created for WASM RPC bridges (e.g. timer cancellation scope).
+/// Lifecycle guard owning host resources created for WASM RPC bridges.
 pub struct WasmRpcBridges {
-    #[cfg(feature = "timer")]
-    timer_scope: Option<CancellationScope>,
     server_route_registry: ServerRouteRegistry,
     #[cfg(feature = "http")]
     http_bridge: LateBindingHttpBridge,
@@ -172,12 +168,8 @@ impl WasmRpcBridges {
         &self.http_bridge
     }
 
-    /// Disposes any host bridge resources (such as active WASM timers).
+    /// Disposes any host bridge resources.
     pub fn dispose(&self) {
-        #[cfg(feature = "timer")]
-        if let Some(ref scope) = self.timer_scope {
-            scope.dispose();
-        }
         #[cfg(feature = "server")]
         {
             self.server_route_registry.detach_http_bridge();
@@ -240,12 +232,10 @@ pub fn register_wasm_rpc_bridges(
 
     // 3. Timer RPC bridge (feature-gated).
     #[cfg(feature = "timer")]
-    let timer_scope = {
-        let scope = CancellationScope::new();
-        let timer_svc = Arc::new(timer_rpc_service(scope.clone(), ctx.clone()));
+    {
+        let timer_svc = Arc::new(timer_rpc_service(ctx.clone()));
         ctx.provide_named(SERVICE_TIMER, timer_svc)?;
-        Some(scope)
-    };
+    }
 
     // 4. HTTP RPC bridge: coupled to @cordisjs/http's lifecycle via LateBindingHttpBridge;
     //    also provided on root ctx if explicitly requested via `--wasm-inject http` before
@@ -281,8 +271,6 @@ pub fn register_wasm_rpc_bridges(
     let _ = preload_inject;
 
     Ok(WasmRpcBridges {
-        #[cfg(feature = "timer")]
-        timer_scope,
         server_route_registry,
         #[cfg(feature = "http")]
         http_bridge,

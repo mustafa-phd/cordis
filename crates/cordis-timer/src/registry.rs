@@ -4,19 +4,17 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use cordis_core::lock::lock;
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
 use crate::cron::CronSchedule;
-use crate::lock::lock;
+use crate::scope::TimerSubscription;
 use crate::service::{
     NO_NEXT_RUN, TimerHandle, TimerService, current_utc_ms, make_async_dispatcher,
     normalize_interval_delay, spawn_cron_task,
 };
-use crate::{
-    CancellationScope, ConflictPolicy, NamedTimerError, NamedTimerInfo, NamedTimerKind,
-    OverlapPolicy,
-};
+use crate::{ConflictPolicy, NamedTimerError, NamedTimerInfo, NamedTimerKind, OverlapPolicy};
 
 fn read_timestamp(atom: &AtomicI64) -> Option<i64> {
     match atom.load(Ordering::Acquire) {
@@ -110,7 +108,7 @@ struct NamedTimerEntry {
     metrics: Arc<NamedTimerMetrics>,
     trigger: TriggerCallback,
     abort: Option<AbortHandle>,
-    disposer_id: Option<u64>,
+    subscription: Option<TimerSubscription>,
 }
 
 impl NamedTimerEntry {
@@ -134,13 +132,11 @@ pub(crate) struct NamedTimerRegistry {
     entries: HashMap<String, NamedTimerEntry>,
 }
 
-fn cleanup_named_entry(scope: &CancellationScope, entry: NamedTimerEntry) {
+fn cleanup_named_entry(entry: NamedTimerEntry) {
     if let Some(abort) = entry.abort {
         abort.abort();
     }
-    if let Some(id) = entry.disposer_id {
-        scope.remove_disposer(id);
-    }
+    drop(entry.subscription);
 }
 
 impl TimerService {
@@ -406,7 +402,7 @@ impl TimerService {
                         }
                     };
                     if let Some(entry) = removed {
-                        cleanup_named_entry(&scope_trigger, entry);
+                        cleanup_named_entry(entry);
                     }
                     if scope_trigger.is_disposed() {
                         return;
@@ -426,19 +422,17 @@ impl TimerService {
         let deadline = Instant::now() + delay;
         let join = tokio::spawn(async move {
             tokio::time::sleep_until(deadline).await;
-            let disposer_id = {
+            let removed = {
                 let mut reg = lock(&reg_task);
                 if let Some(entry) = reg.entries.get(&name_task)
                     && entry.generation == generation
                 {
-                    reg.entries.remove(&name_task).and_then(|e| e.disposer_id)
+                    reg.entries.remove(&name_task)
                 } else {
                     None
                 }
             };
-            if let Some(id) = disposer_id {
-                scope.remove_disposer(id);
-            }
+            drop(removed);
             if scope.is_disposed() || paused_task.load(Ordering::Acquire) {
                 return;
             }
@@ -474,7 +468,7 @@ impl TimerService {
 
     /// Immediately invokes the callback for an active named timer in O(1) time.
     ///
-    /// Returns `false` if the owning [`CancellationScope`] has been disposed or no active
+    /// Returns `false` if the owning [`cordis_core::Fiber`] has been disposed or no active
     /// timer with `name` exists.
     ///
     /// - The registry lock is released before invoking the callback to prevent deadlocks
@@ -539,7 +533,7 @@ impl TimerService {
     pub fn cancel_named_timer(&self, name: &str) -> bool {
         let removed = lock(&self.registry).entries.remove(name);
         if let Some(entry) = removed {
-            cleanup_named_entry(&self.scope, entry);
+            cleanup_named_entry(entry);
             true
         } else {
             false
@@ -603,14 +597,14 @@ impl TimerService {
                     metrics,
                     trigger,
                     abort: None,
-                    disposer_id: None,
+                    subscription: None,
                 },
             );
             (generation, next_run_atom, paused, old_entry)
         };
 
         if let Some(old) = old_entry {
-            cleanup_named_entry(&self.scope, old);
+            cleanup_named_entry(old);
         }
 
         Ok((generation, next_run_atom, paused))
@@ -626,49 +620,57 @@ impl TimerService {
         let reg_dispose = Arc::clone(&self.registry);
         let name_dispose = name.clone();
         let abort_dispose = abort.clone();
-        let disposer_id = self.scope.on_dispose(move || {
+        let subscription = self.scope.on_abort(move || {
             abort_dispose.abort();
-            let mut reg = lock(&reg_dispose);
-            if let Some(entry) = reg.entries.get(&name_dispose)
-                && entry.generation == generation
-            {
-                reg.entries.remove(&name_dispose);
-            }
+            let removed = {
+                let mut reg = lock(&reg_dispose);
+                if let Some(entry) = reg.entries.get(&name_dispose)
+                    && entry.generation == generation
+                {
+                    reg.entries.remove(&name_dispose)
+                } else {
+                    None
+                }
+            };
+            drop(removed);
         });
 
-        let Some(disposer_id) = disposer_id else {
-            let mut reg = lock(&self.registry);
-            if let Some(entry) = reg.entries.get(&name)
-                && entry.generation == generation
-            {
-                reg.entries.remove(&name);
-            }
-            drop(reg);
+        let Some(subscription) = subscription else {
+            let removed = {
+                let mut reg = lock(&self.registry);
+                if let Some(entry) = reg.entries.get(&name)
+                    && entry.generation == generation
+                {
+                    reg.entries.remove(&name)
+                } else {
+                    None
+                }
+            };
+            drop(removed);
             abort.abort();
             return Err(NamedTimerError::Disposed);
         };
 
-        let still_active = {
+        let drop_sub = {
             let mut reg = lock(&self.registry);
             if let Some(entry) = reg.entries.get_mut(&name)
                 && entry.generation == generation
             {
                 entry.abort = Some(abort.clone());
-                entry.disposer_id = Some(disposer_id);
-                true
+                entry.subscription = Some(subscription);
+                None
             } else {
-                false
+                Some(subscription)
             }
         };
 
-        if !still_active {
+        if let Some(subscription) = drop_sub {
             abort.abort();
-            self.scope.remove_disposer(disposer_id);
+            drop(subscription);
             return Ok(TimerHandle::with_pause(paused, || {}));
         }
 
         let reg_handle = Arc::clone(&self.registry);
-        let scope_handle = self.scope.clone();
         Ok(TimerHandle::with_pause(paused, move || {
             let removed = {
                 let mut reg = lock(&reg_handle);
@@ -681,7 +683,7 @@ impl TimerService {
                 }
             };
             if let Some(entry) = removed {
-                cleanup_named_entry(&scope_handle, entry);
+                cleanup_named_entry(entry);
             }
         }))
     }

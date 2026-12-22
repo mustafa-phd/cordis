@@ -385,9 +385,9 @@ mod native_registry_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
+    use cordis_core::Context;
     use cordis_timer::{
-        CancellationScope, ConflictPolicy, CronError, CronSchedule, NamedTimerError,
-        NamedTimerKind, TimerService,
+        ConflictPolicy, CronError, CronSchedule, NamedTimerError, NamedTimerKind, TimerService,
     };
 
     use super::BTreeMap;
@@ -399,8 +399,8 @@ mod native_registry_tests {
 
     #[tokio::test(start_paused = true)]
     async fn named_cron_fires_updates_next_run_and_supports_lookup_and_cancel() {
-        let scope = CancellationScope::new();
-        let timer = TimerService::new(scope.clone());
+        let ctx = Context::new();
+        let timer = TimerService::for_context(&ctx);
 
         let hits = Arc::new(AtomicUsize::new(0));
         let h = Arc::clone(&hits);
@@ -451,8 +451,8 @@ mod native_registry_tests {
 
     #[tokio::test(start_paused = true)]
     async fn conflict_policy_reject_and_replace_semantics() {
-        let scope = CancellationScope::new();
-        let timer = TimerService::new(scope);
+        let ctx = Context::new();
+        let timer = TimerService::for_context(&ctx);
 
         let old_hits = Arc::new(AtomicUsize::new(0));
         let oh = Arc::clone(&old_hits);
@@ -510,8 +510,8 @@ mod native_registry_tests {
 
     #[tokio::test(start_paused = true)]
     async fn one_shot_named_timeout_auto_removes_after_firing() {
-        let scope = CancellationScope::new();
-        let timer = TimerService::new(scope);
+        let ctx = Context::new();
+        let timer = TimerService::for_context(&ctx);
 
         let fired = Arc::new(AtomicUsize::new(0));
         let f = Arc::clone(&fired);
@@ -549,8 +549,8 @@ mod native_registry_tests {
 
     #[tokio::test(start_paused = true)]
     async fn list_named_timers_and_scope_disposal_clears_all() {
-        let scope = CancellationScope::new();
-        let timer = TimerService::new(scope.clone());
+        let ctx = Context::new();
+        let timer = TimerService::for_context(&ctx);
 
         let count = Arc::new(AtomicUsize::new(0));
         let c1 = Arc::clone(&count);
@@ -600,8 +600,8 @@ mod native_registry_tests {
             }
         );
 
-        // Dispose scope: all active tasks abort and registry becomes empty.
-        scope.dispose();
+        // Dispose fiber: all active tasks abort and registry becomes empty.
+        ctx.fiber().dispose().await.unwrap();
         assert_eq!(timer.named_timer_count(), 0);
         assert!(timer.list_named_timers().is_empty());
 
@@ -624,8 +624,8 @@ mod native_registry_tests {
 
     #[tokio::test(start_paused = true)]
     async fn validates_empty_name_and_invalid_cron_on_registration() {
-        let scope = CancellationScope::new();
-        let timer = TimerService::new(scope);
+        let ctx = Context::new();
+        let timer = TimerService::for_context(&ctx);
 
         assert_eq!(
             timer
@@ -657,8 +657,8 @@ mod native_registry_tests {
 
     #[tokio::test(start_paused = true)]
     async fn named_cron_expr_with_offset_cb_propagates_offset_and_validates_bounds() {
-        let scope = CancellationScope::new();
-        let timer = TimerService::new(scope);
+        let ctx = Context::new();
+        let timer = TimerService::for_context(&ctx);
 
         // Out-of-range offset is rejected without registering a timer.
         assert_eq!(

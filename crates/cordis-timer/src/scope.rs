@@ -1,297 +1,171 @@
-use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 
-use crate::lock::lock;
+use cordis_core::lock::lock;
+use cordis_core::{AbortSignal, AbortSubscription, Context, Scoped};
+
+use crate::TimerService;
 
 pub(crate) type DisposeCallback = Box<dyn FnOnce() + Send>;
 
-fn invoke_disposer_isolated<F: FnOnce()>(callback: F) {
-    let _ = catch_unwind(AssertUnwindSafe(callback));
+struct PairSubscriptions {
+    aborted: bool,
+    primary: Option<AbortSubscription>,
+    secondary: Option<AbortSubscription>,
 }
 
-enum SlotState {
-    Occupied {
-        callback: DisposeCallback,
-        prev: Option<usize>,
-        next: Option<usize>,
-    },
-    Vacant {
-        next_free: Option<usize>,
-    },
+enum SubscriptionInner {
+    Single(#[allow(dead_code)] AbortSubscription),
+    Pair(Arc<Mutex<PairSubscriptions>>),
 }
 
-struct DisposerSlot {
-    generation: u32,
-    state: SlotState,
+/// RAII abort subscription handle for a single timer bound to one or two [`AbortSignal`]s.
+///
+/// Dropping [`TimerSubscription`] unregisters all associated abort listeners in O(1) time.
+pub struct TimerSubscription {
+    inner: SubscriptionInner,
 }
 
-#[derive(Default)]
-struct DisposerSlab {
-    slots: Vec<DisposerSlot>,
-    head: Option<usize>,
-    tail: Option<usize>,
-    free_head: Option<usize>,
-}
-
-impl DisposerSlab {
-    fn encode_id(index: usize, generation: u32) -> u64 {
-        let index = u32::try_from(index).expect("disposer slab capacity exceeded u32::MAX");
-        (u64::from(generation) << 32) | u64::from(index)
-    }
-
-    fn decode_id(id: u64) -> (usize, u32) {
-        ((id & 0xFFFF_FFFF) as usize, (id >> 32) as u32)
-    }
-
-    fn next_generation(generation: u32) -> u32 {
-        match generation.wrapping_add(1) {
-            0 => 1,
-            next => next,
-        }
-    }
-
-    fn insert(&mut self, callback: DisposeCallback) -> u64 {
-        let prev = self.tail;
-        let (index, generation) = if let Some(index) = self.free_head {
-            let slot = &mut self.slots[index];
-            let next_free = match slot.state {
-                SlotState::Vacant { next_free } => next_free,
-                SlotState::Occupied { .. } => unreachable!("free list pointed to occupied slot"),
+impl Drop for TimerSubscription {
+    fn drop(&mut self) {
+        if let SubscriptionInner::Pair(subs) = &self.inner {
+            let (primary, secondary) = {
+                let mut guard = lock(subs);
+                (guard.primary.take(), guard.secondary.take())
             };
-            self.free_head = next_free;
-            slot.state = SlotState::Occupied {
-                callback,
-                prev,
-                next: None,
-            };
-            (index, slot.generation)
-        } else {
-            let index = self.slots.len();
-            let generation = 1;
-            self.slots.push(DisposerSlot {
-                generation,
-                state: SlotState::Occupied {
-                    callback,
-                    prev,
-                    next: None,
-                },
-            });
-            (index, generation)
-        };
-
-        if let Some(old_tail) = prev {
-            if let SlotState::Occupied { next, .. } = &mut self.slots[old_tail].state {
-                *next = Some(index);
-            }
-        } else {
-            self.head = Some(index);
-        }
-        self.tail = Some(index);
-
-        Self::encode_id(index, generation)
-    }
-
-    fn remove(&mut self, id: u64) -> Option<DisposeCallback> {
-        let (index, generation) = Self::decode_id(id);
-        let slot = self.slots.get_mut(index)?;
-        if slot.generation != generation || !matches!(slot.state, SlotState::Occupied { .. }) {
-            return None;
-        }
-
-        slot.generation = Self::next_generation(slot.generation);
-        let old_state = std::mem::replace(
-            &mut slot.state,
-            SlotState::Vacant {
-                next_free: self.free_head,
-            },
-        );
-        self.free_head = Some(index);
-
-        let SlotState::Occupied {
-            callback,
-            prev,
-            next,
-        } = old_state
-        else {
-            unreachable!();
-        };
-
-        if let Some(prev_index) = prev {
-            if let SlotState::Occupied {
-                next: prev_next, ..
-            } = &mut self.slots[prev_index].state
-            {
-                *prev_next = next;
-            }
-        } else {
-            self.head = next;
-        }
-
-        if let Some(next_index) = next {
-            if let SlotState::Occupied {
-                prev: next_prev, ..
-            } = &mut self.slots[next_index].state
-            {
-                *next_prev = prev;
-            }
-        } else {
-            self.tail = prev;
-        }
-
-        Some(callback)
-    }
-
-    fn occupied_len(&self) -> usize {
-        self.slots
-            .iter()
-            .filter(|slot| matches!(slot.state, SlotState::Occupied { .. }))
-            .count()
-    }
-
-    fn slot_count(&self) -> usize {
-        self.slots.len()
-    }
-
-    fn run_all_lifo(mut self) {
-        let mut cursor = self.tail;
-        while let Some(index) = cursor {
-            let state = std::mem::replace(
-                &mut self.slots[index].state,
-                SlotState::Vacant { next_free: None },
-            );
-            match state {
-                SlotState::Occupied { callback, prev, .. } => {
-                    cursor = prev;
-                    invoke_disposer_isolated(callback);
-                }
-                SlotState::Vacant { .. } => break,
-            }
+            // Drop subscriptions outside the mutex to avoid re-entrant deadlocks.
+            drop(primary);
+            drop(secondary);
         }
     }
 }
 
-struct ScopeInner {
-    disposed: bool,
-    callbacks: DisposerSlab,
-    parent: Option<(Weak<Mutex<ScopeInner>>, u64)>,
-}
-
-fn remove_disposer_from_inner(inner: &Mutex<ScopeInner>, id: u64) {
-    let removed = {
-        let mut guard = lock(inner);
-        guard.callbacks.remove(id)
-    };
-    drop(removed);
-}
-
-/// Cancellation scope that tracks and disposes all timers registered within it.
+/// Lightweight fiber-scoped cancellation handle backed directly by [`cordis_core::AbortSignal`].
+///
+/// Supports either a single fiber signal (`for_context`) or a caller + provider pair
+/// (`from_scoped`), automatically deduplicating when both refer to the same fiber execution.
 #[derive(Clone)]
-pub struct CancellationScope {
-    disposed: Arc<AtomicBool>,
-    inner: Arc<Mutex<ScopeInner>>,
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) notify: Arc<tokio::sync::Notify>,
+pub(crate) struct TimerScope {
+    primary: AbortSignal,
+    secondary: Option<AbortSignal>,
 }
 
-impl Default for CancellationScope {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl CancellationScope {
-    pub fn new() -> Self {
+impl TimerScope {
+    pub(crate) fn from_context(ctx: &Context) -> Self {
         Self {
-            disposed: Arc::new(AtomicBool::new(false)),
-            inner: Arc::new(Mutex::new(ScopeInner {
-                disposed: false,
-                callbacks: DisposerSlab::default(),
-                parent: None,
-            })),
-            #[cfg(not(target_arch = "wasm32"))]
-            notify: Arc::new(tokio::sync::Notify::new()),
+            primary: ctx.fiber().signal(),
+            secondary: None,
         }
     }
 
-    /// Creates a child scope that is automatically disposed when this parent scope is disposed.
-    pub fn child(&self) -> Self {
-        let child = Self::new();
-        let child_clone = child.clone();
-        if let Some(parent_id) = self.on_dispose(move || child_clone.dispose()) {
-            let should_unregister = {
-                let mut guard = lock(&child.inner);
-                if guard.disposed {
-                    true
-                } else {
-                    guard.parent = Some((Arc::downgrade(&self.inner), parent_id));
-                    false
-                }
-            };
-            if should_unregister {
-                self.remove_disposer(parent_id);
-            }
-        }
-        child
+    pub(crate) fn from_scoped(scoped: &Scoped<TimerService>) -> Self {
+        let primary = scoped.use_site().fiber().signal();
+        let def_signal = scoped.def_site().fiber().signal();
+        let secondary = if primary.ptr_eq(&def_signal) {
+            None
+        } else {
+            Some(def_signal)
+        };
+        Self { primary, secondary }
     }
 
-    pub fn is_disposed(&self) -> bool {
-        self.disposed.load(Ordering::Acquire)
+    #[inline]
+    pub(crate) fn is_disposed(&self) -> bool {
+        self.primary.is_aborted() || self.secondary.as_ref().is_some_and(AbortSignal::is_aborted)
     }
 
-    /// Registers a cleanup callback executed when this scope is disposed.
-    /// If already disposed, runs the callback immediately and returns `None`.
-    pub fn on_dispose<F>(&self, callback: F) -> Option<u64>
+    /// Registers a one-shot cleanup callback on the underlying fiber abort signal(s).
+    ///
+    /// If any bound signal is already aborted, runs `callback` immediately and returns `None`.
+    /// Otherwise returns a [`TimerSubscription`] whose drop unregisters all listeners in O(1) time.
+    /// In dual-signal mode, aborting either signal runs `callback` once and immediately unregisters
+    /// the sibling signal's listener so long-lived provider fibers do not accumulate dead listeners.
+    pub(crate) fn on_abort<F>(&self, callback: F) -> Option<TimerSubscription>
     where
         F: FnOnce() + Send + 'static,
     {
         if self.is_disposed() {
-            invoke_disposer_isolated(callback);
+            callback();
             return None;
         }
-        let mut guard = lock(&self.inner);
-        if guard.disposed {
-            drop(guard);
-            invoke_disposer_isolated(callback);
-            return None;
-        }
-        let id = guard.callbacks.insert(Box::new(callback));
-        Some(id)
-    }
 
-    /// Unregisters a previously registered disposal callback by ID.
-    pub fn remove_disposer(&self, id: u64) {
-        remove_disposer_from_inner(&self.inner, id);
-    }
-
-    /// Disposes this scope and runs all registered cleanup callbacks in reverse order.
-    pub fn dispose(&self) {
-        let (callbacks, parent) = {
-            let mut guard = lock(&self.inner);
-            if guard.disposed {
-                return;
+        let Some(ref secondary) = self.secondary else {
+            let sub = self.primary.on_abort_scoped(callback);
+            if self.primary.is_aborted() {
+                drop(sub);
+                return None;
             }
-            guard.disposed = true;
-            self.disposed.store(true, Ordering::Release);
-            (std::mem::take(&mut guard.callbacks), guard.parent.take())
+            return Some(TimerSubscription {
+                inner: SubscriptionInner::Single(sub),
+            });
         };
-        #[cfg(not(target_arch = "wasm32"))]
-        self.notify.notify_waiters();
-        if let Some((parent_inner, parent_id)) = parent
-            && let Some(parent_inner) = parent_inner.upgrade()
-        {
-            remove_disposer_from_inner(&parent_inner, parent_id);
+
+        let cb: Arc<Mutex<Option<DisposeCallback>>> =
+            Arc::new(Mutex::new(Some(Box::new(callback))));
+        let subs = Arc::new(Mutex::new(PairSubscriptions {
+            aborted: false,
+            primary: None,
+            secondary: None,
+        }));
+
+        let cb1 = Arc::clone(&cb);
+        let subs1 = Arc::clone(&subs);
+        let sub1 = self.primary.on_abort_scoped(move || {
+            let (p, s) = {
+                let mut guard = lock(&subs1);
+                guard.aborted = true;
+                (guard.primary.take(), guard.secondary.take())
+            };
+            drop(p);
+            drop(s);
+            if let Some(f) = lock(&cb1).take() {
+                f();
+            }
+        });
+
+        let already_aborted = {
+            let mut guard = lock(&subs);
+            if guard.aborted {
+                true
+            } else {
+                guard.primary = Some(sub1);
+                false
+            }
+        };
+        if already_aborted {
+            return None;
         }
-        callbacks.run_all_lifo();
-    }
 
-    #[doc(hidden)]
-    pub fn disposer_count(&self) -> usize {
-        lock(&self.inner).callbacks.occupied_len()
-    }
+        let cb2 = Arc::clone(&cb);
+        let subs2 = Arc::clone(&subs);
+        let sub2 = secondary.on_abort_scoped(move || {
+            let (p, s) = {
+                let mut guard = lock(&subs2);
+                guard.aborted = true;
+                (guard.primary.take(), guard.secondary.take())
+            };
+            drop(p);
+            drop(s);
+            if let Some(f) = lock(&cb2).take() {
+                f();
+            }
+        });
 
-    #[doc(hidden)]
-    pub fn slab_slot_count(&self) -> usize {
-        lock(&self.inner).callbacks.slot_count()
+        let to_drop = {
+            let mut guard = lock(&subs);
+            if guard.aborted {
+                Some(sub2)
+            } else {
+                guard.secondary = Some(sub2);
+                None
+            }
+        };
+        if let Some(sub2) = to_drop {
+            drop(sub2);
+            return None;
+        }
+
+        Some(TimerSubscription {
+            inner: SubscriptionInner::Pair(subs),
+        })
     }
 }

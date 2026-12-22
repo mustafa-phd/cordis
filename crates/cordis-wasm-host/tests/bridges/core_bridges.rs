@@ -1,10 +1,10 @@
 use super::common;
 use cordis_core::{
-    Context, CoreError, EventOptions, FiberOptions, FiberSnapshot, FiberState, Inject,
+    Component, Context, CoreError, EffectOutput, EventOptions, FiberOptions, FiberSnapshot,
+    FiberState, Inject,
 };
 use cordis_fs::{DirEntry as HostDirEntry, EntryType as HostEntryType, Stats as HostStats};
 use cordis_logger::LoggerService;
-use cordis_timer::CancellationScope;
 use cordis_wasm_host::{
     CancelTimerRequest, CancelTimerResponse, EnvGetRequest, EnvGetResponse, EnvListResponse,
     HttpRequestEnvelope, HttpResponseEnvelope, HttpRpcRequest, HttpRpcResponse, LogRpcLevel,
@@ -76,10 +76,17 @@ async fn http_bridge_round_trips_postcard_through_wasm_plugin() {
 #[tokio::test]
 async fn timer_bridge_fires_cancels_and_cleans_up_on_scope_disposal() {
     let ctx = Context::new();
-    let scope = CancellationScope::new();
-    let timer_svc = Arc::new(timer_rpc_service(scope.clone(), ctx.clone()));
-    ctx.provide_named(SERVICE_TIMER, Arc::clone(&timer_svc))
-        .unwrap();
+    let timer_svc_slot = Arc::new(Mutex::new(None));
+    let timer_svc_slot_clone = Arc::clone(&timer_svc_slot);
+    let bridge_comp = Component::new(move |bridge_ctx| {
+        let svc = Arc::new(timer_rpc_service(bridge_ctx.clone()));
+        *timer_svc_slot_clone.lock().unwrap() = Some(Arc::clone(&svc));
+        bridge_ctx.provide_named(SERVICE_TIMER, svc)?;
+        Ok(EffectOutput::None)
+    });
+    let bridge_fiber = ctx.use_component(bridge_comp).unwrap();
+    assert_eq!(bridge_fiber.settle().await, FiberSnapshot::Active);
+    let timer_svc = timer_svc_slot.lock().unwrap().clone().unwrap();
 
     let fired = Arc::new(Mutex::new(Vec::<WasmEventEnvelope>::new()));
     let fired_clone = Arc::clone(&fired);
@@ -168,7 +175,7 @@ async fn timer_bridge_fires_cancels_and_cleans_up_on_scope_disposal() {
     })
     .unwrap();
     timer_svc.call("schedule", scoped_req).await.unwrap();
-    scope.dispose();
+    bridge_fiber.dispose().await.unwrap();
 
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert_eq!(
@@ -329,7 +336,6 @@ async fn env_bridge_enforces_explicit_allowlist_and_blocks_host_secrets() {
 #[tokio::test]
 async fn inject_capability_denies_all_five_bridges_when_not_declared() {
     let ctx = Context::new();
-    let scope = CancellationScope::new();
     let registry = ServerRouteRegistry::new();
 
     ctx.provide_named(
@@ -345,11 +351,8 @@ async fn inject_capability_denies_all_five_bridges_when_not_declared() {
         })),
     )
     .unwrap();
-    ctx.provide_named(
-        SERVICE_TIMER,
-        Arc::new(timer_rpc_service(scope, ctx.clone())),
-    )
-    .unwrap();
+    ctx.provide_named(SERVICE_TIMER, Arc::new(timer_rpc_service(ctx.clone())))
+        .unwrap();
     ctx.provide_named(
         SERVICE_LOGGER,
         Arc::new(logger_rpc_service_with_sink(|_| {})),

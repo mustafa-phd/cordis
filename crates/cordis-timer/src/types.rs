@@ -7,7 +7,7 @@ use crate::cron::CronError;
 /// Error produced by scoped timers when cancelled or explicitly terminated.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TimerError {
-    /// The owning [`CancellationScope`](crate::CancellationScope) was disposed before the timer completed.
+    /// The owning [`cordis_core::Fiber`] was disposed before the timer completed.
     Disposed,
     /// An [`IntervalStream`](crate::IntervalStream) was terminated via `throw_stream`.
     Thrown(String),
@@ -118,7 +118,7 @@ impl NamedTimerInfo {
 /// Structured, `serde`-serializable error returned by named timer registration APIs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NamedTimerError {
-    /// The owning [`CancellationScope`](crate::CancellationScope) has already been disposed.
+    /// The owning [`cordis_core::Fiber`] has already been disposed.
     Disposed,
     /// The supplied timer name was empty.
     EmptyName,

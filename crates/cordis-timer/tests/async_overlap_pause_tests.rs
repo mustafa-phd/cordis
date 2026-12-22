@@ -35,9 +35,9 @@ mod native_async_overlap_pause_tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
+    use cordis_core::Context;
     use cordis_timer::{
-        CancellationScope, ConflictPolicy, CronSchedule, NamedTimerError, NamedTimerKind,
-        OverlapPolicy, TimerService,
+        ConflictPolicy, CronSchedule, NamedTimerError, NamedTimerKind, OverlapPolicy, TimerService,
     };
     use tokio::sync::Notify;
 
@@ -51,8 +51,8 @@ mod native_async_overlap_pause_tests {
 
     #[tokio::test(start_paused = true)]
     async fn interval_async_allow_runs_concurrently_without_stalling_scheduler_ticks() {
-        let scope = CancellationScope::new();
-        let timer = TimerService::new(scope.clone());
+        let ctx = Context::new();
+        let timer = TimerService::for_context(&ctx);
 
         let started = Arc::new(AtomicUsize::new(0));
         let active = Arc::new(AtomicUsize::new(0));
@@ -105,8 +105,8 @@ mod native_async_overlap_pause_tests {
 
     #[tokio::test(start_paused = true)]
     async fn interval_async_skip_enforces_single_flight_and_recovers_after_completion() {
-        let scope = CancellationScope::new();
-        let timer = TimerService::new(scope);
+        let ctx = Context::new();
+        let timer = TimerService::for_context(&ctx);
 
         let started = Arc::new(AtomicUsize::new(0));
         let active = Arc::new(AtomicUsize::new(0));
@@ -165,8 +165,8 @@ mod native_async_overlap_pause_tests {
 
     #[tokio::test(start_paused = true)]
     async fn overlap_skip_recovers_after_panic_in_async_handler() {
-        let scope = CancellationScope::new();
-        let timer = TimerService::new(scope);
+        let ctx = Context::new();
+        let timer = TimerService::for_context(&ctx);
 
         let attempts = Arc::new(AtomicUsize::new(0));
         let should_panic = Arc::new(AtomicBool::new(true));
@@ -199,8 +199,8 @@ mod native_async_overlap_pause_tests {
 
     #[tokio::test(start_paused = true)]
     async fn cron_async_and_named_cron_async_run_without_stalling_and_respect_overlap() {
-        let scope = CancellationScope::new();
-        let timer = TimerService::new(scope.clone());
+        let ctx = Context::new();
+        let timer = TimerService::for_context(&ctx);
 
         // Anonymous cron_async with OverlapPolicy::Allow
         let anon_hits = Arc::new(AtomicUsize::new(0));
@@ -264,15 +264,15 @@ mod native_async_overlap_pause_tests {
         assert_eq!(named_hits.load(Ordering::SeqCst), 2);
 
         anon_handle.dispose();
-        scope.dispose();
+        ctx.fiber().dispose().await.unwrap();
         gate.notify_one();
         assert_eq!(timer.named_timer_count(), 0);
     }
 
     #[tokio::test(start_paused = true)]
     async fn timer_handle_pause_and_resume_work_on_sync_and_async_timers() {
-        let scope = CancellationScope::new();
-        let timer = TimerService::new(scope);
+        let ctx = Context::new();
+        let timer = TimerService::for_context(&ctx);
 
         let sync_hits = Arc::new(AtomicUsize::new(0));
         let sh = Arc::clone(&sync_hits);
@@ -324,8 +324,8 @@ mod native_async_overlap_pause_tests {
 
     #[tokio::test(start_paused = true)]
     async fn named_timer_pause_resume_and_metadata_reporting() {
-        let scope = CancellationScope::new();
-        let timer = TimerService::new(scope);
+        let ctx = Context::new();
+        let timer = TimerService::for_context(&ctx);
 
         // Missing timer returns false / None.
         assert!(!timer.pause_named_timer("missing"));
@@ -424,8 +424,8 @@ mod native_async_overlap_pause_tests {
 
     #[tokio::test(start_paused = true)]
     async fn cron_immediate_advance_before_first_poll_fires_deterministically() {
-        let scope = CancellationScope::new();
-        let timer = TimerService::new(scope);
+        let ctx = Context::new();
+        let timer = TimerService::for_context(&ctx);
 
         let hits = Arc::new(AtomicUsize::new(0));
         let h = Arc::clone(&hits);
@@ -453,8 +453,8 @@ mod native_async_overlap_pause_tests {
 
     #[tokio::test(start_paused = true)]
     async fn cron_repeated_paused_ticks_ignore_sub_second_wall_clock_ticks() {
-        let scope = CancellationScope::new();
-        let timer = TimerService::new(scope);
+        let ctx = Context::new();
+        let timer = TimerService::for_context(&ctx);
 
         let hits = Arc::new(AtomicUsize::new(0));
         let h = Arc::clone(&hits);

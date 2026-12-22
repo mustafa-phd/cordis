@@ -8,10 +8,10 @@ use crate::abi::{
 };
 use crate::host::{WasmEvent, WasmRpcCallerContext, WasmRpcService};
 use crate::limits::DEFAULT_MAX_GLOBAL_ACTIVE_TIMERS;
-use cordis_core::{Context, EffectOutput};
+use cordis_core::{AbortSubscription, Context, Scoped};
 use cordis_timer::{
-    CancellationScope, CronSchedule, NamedTimerInfo as HostNamedTimerInfo,
-    NamedTimerKind as HostNamedTimerKind, TimerHandle, TimerService,
+    CronSchedule, NamedTimerInfo as HostNamedTimerInfo, NamedTimerKind as HostNamedTimerKind,
+    TimerHandle, TimerService,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,6 +23,7 @@ struct OwnedTimer {
     name: Option<String>,
     scoped_registry_name: Option<String>,
     handle: Option<TimerHandle>,
+    _abort_sub: Option<AbortSubscription>,
 }
 
 #[derive(Default)]
@@ -30,7 +31,6 @@ struct TimerRegistryInner {
     by_id: HashMap<u64, OwnedTimer>,
     by_owner: HashMap<u64, HashSet<u64>>,
     named_by_owner: HashMap<Option<u64>, HashMap<String, u64>>,
-    hooked_owners: HashSet<u64>,
 }
 
 struct TimerRegistryState {
@@ -119,43 +119,6 @@ impl TimerRegistryState {
         })
     }
 
-    fn ensure_owner_teardown(
-        self: &Arc<Self>,
-        caller: &WasmRpcCallerContext,
-    ) -> Result<(), String> {
-        let (Some(owner_id), Some(ctx)) = (caller.owner_id(), caller.ctx()) else {
-            return Ok(());
-        };
-        let needs_hook = {
-            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            guard.hooked_owners.insert(owner_id)
-        };
-        if !needs_hook {
-            return Ok(());
-        }
-        let state = Arc::clone(self);
-        if let Err(err) = ctx.effect(
-            move || {
-                let state = Arc::clone(&state);
-                Ok(EffectOutput::sync(move || {
-                    state.cancel_owner(owner_id);
-                    Ok(())
-                }))
-            },
-            Some("wasm:timer:owner"),
-        ) {
-            self.inner
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .hooked_owners
-                .remove(&owner_id);
-            return Err(format!(
-                "failed to bind timer cleanup to plugin fiber: {err}"
-            ));
-        }
-        Ok(())
-    }
-
     fn reserve(&self, caller: &WasmRpcCallerContext) -> Result<u64, String> {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if guard.by_id.len() >= self.max_global_timers {
@@ -182,6 +145,7 @@ impl TimerRegistryState {
                 name: None,
                 scoped_registry_name: None,
                 handle: None,
+                _abort_sub: None,
             },
         );
         if let Some(oid) = owner_id {
@@ -195,7 +159,7 @@ impl TimerRegistryState {
         caller: &WasmRpcCallerContext,
         name: String,
         policy: ConflictPolicy,
-    ) -> Result<(u64, String, Option<TimerHandle>), String> {
+    ) -> Result<(u64, String, Option<OwnedTimer>), String> {
         let owner_id = caller.owner_id();
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let existing_id = guard
@@ -204,14 +168,12 @@ impl TimerRegistryState {
             .and_then(|map| map.get(&name))
             .copied();
 
-        let replaced_handle = if let Some(old_id) = existing_id {
+        let replaced_entry = if let Some(old_id) = existing_id {
             match policy {
                 ConflictPolicy::Reject => {
                     return Err(format!("named timer '{name}' already exists"));
                 }
-                ConflictPolicy::Replace => guard
-                    .remove_entry_by_id(old_id)
-                    .and_then(|entry| entry.handle),
+                ConflictPolicy::Replace => guard.remove_entry_by_id(old_id),
             }
         } else {
             if guard.by_id.len() >= self.max_global_timers {
@@ -241,6 +203,7 @@ impl TimerRegistryState {
                 name: Some(name.clone()),
                 scoped_registry_name: Some(scoped_registry_name.clone()),
                 handle: None,
+                _abort_sub: None,
             },
         );
         if let Some(oid) = owner_id {
@@ -251,27 +214,37 @@ impl TimerRegistryState {
             .entry(owner_id)
             .or_default()
             .insert(name, timer_id);
-        Ok((timer_id, scoped_registry_name, replaced_handle))
+        Ok((timer_id, scoped_registry_name, replaced_entry))
     }
 
-    fn attach_handle(&self, timer_id: u64, handle: TimerHandle) {
+    fn attach_handle(
+        &self,
+        timer_id: u64,
+        handle: TimerHandle,
+        abort_sub: Option<AbortSubscription>,
+    ) {
         let disposed_early = {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(entry) = guard.by_id.get_mut(&timer_id) {
                 entry.handle = Some(handle);
+                entry._abort_sub = abort_sub;
                 None
             } else {
-                Some(handle)
+                Some((handle, abort_sub))
             }
         };
-        if let Some(handle) = disposed_early {
+        if let Some((handle, abort_sub)) = disposed_early {
+            drop(abort_sub);
             handle.dispose();
         }
     }
 
     fn remove_fired(&self, timer_id: u64) {
-        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        guard.remove_entry_by_id(timer_id);
+        let removed = {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard.remove_entry_by_id(timer_id)
+        };
+        drop(removed);
     }
 
     fn lookup_named(&self, caller: &WasmRpcCallerContext, name: &str) -> Option<(u64, String)> {
@@ -307,14 +280,19 @@ impl TimerRegistryState {
     }
 
     fn prune_if_attached(&self, timer_id: u64) {
-        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if guard
-            .by_id
-            .get(&timer_id)
-            .is_some_and(|entry| entry.handle.is_some())
-        {
-            guard.remove_entry_by_id(timer_id);
-        }
+        let removed = {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if guard
+                .by_id
+                .get(&timer_id)
+                .is_some_and(|entry| entry.handle.is_some())
+            {
+                guard.remove_entry_by_id(timer_id)
+            } else {
+                None
+            }
+        };
+        drop(removed);
     }
 
     fn cancel_for_caller(
@@ -322,7 +300,7 @@ impl TimerRegistryState {
         caller: &WasmRpcCallerContext,
         timer_id: u64,
     ) -> Result<bool, String> {
-        let handle = {
+        let removed = {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             let Some(entry) = guard.by_id.get(&timer_id) else {
                 return Ok(false);
@@ -332,12 +310,13 @@ impl TimerRegistryState {
                     "permission denied: timer {timer_id} is owned by another plugin"
                 ));
             }
-            guard
-                .remove_entry_by_id(timer_id)
-                .and_then(|entry| entry.handle)
+            guard.remove_entry_by_id(timer_id)
         };
-        if let Some(handle) = handle {
-            handle.dispose();
+        if let Some(entry) = removed {
+            if let Some(handle) = entry.handle {
+                handle.dispose();
+            }
+            drop(entry._abort_sub);
         }
         Ok(true)
     }
@@ -362,39 +341,55 @@ impl TimerRegistryState {
         if let Some(handle) = entry.handle {
             handle.dispose();
         }
+        drop(entry._abort_sub);
         true
     }
 
-    fn cancel_owner(&self, owner_id: u64) {
-        let handles: Vec<TimerHandle> = {
-            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            guard.hooked_owners.remove(&owner_id);
-            guard.named_by_owner.remove(&Some(owner_id));
-            let Some(ids) = guard.by_owner.remove(&owner_id) else {
-                return;
-            };
-            ids.into_iter()
-                .filter_map(|id| guard.by_id.remove(&id).and_then(|entry| entry.handle))
-                .collect()
-        };
-        for handle in handles {
-            handle.dispose();
-        }
-    }
-
     fn clear_all(&self) {
-        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        guard.by_id.clear();
-        guard.by_owner.clear();
-        guard.named_by_owner.clear();
-        guard.hooked_owners.clear();
+        let entries = {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard.by_owner.clear();
+            guard.named_by_owner.clear();
+            std::mem::take(&mut guard.by_id)
+        };
+        drop(entries);
     }
+}
+
+fn scoped_timer_for_caller(
+    base_timer: &Arc<TimerService>,
+    bridge_ctx: &Context,
+    caller: &WasmRpcCallerContext,
+) -> TimerService {
+    if let Some(caller_ctx) = caller.ctx() {
+        let scoped = Scoped::new(
+            Arc::clone(base_timer),
+            bridge_ctx.clone(),
+            caller_ctx.clone(),
+            caller_ctx.clone(),
+        );
+        TimerService::from_scoped(&scoped)
+    } else {
+        (**base_timer).clone()
+    }
+}
+
+fn subscribe_caller_abort(
+    state: &Arc<TimerRegistryState>,
+    caller: &WasmRpcCallerContext,
+    timer_id: u64,
+) -> Option<AbortSubscription> {
+    let caller_ctx = caller.ctx()?;
+    let state_abort = Arc::clone(state);
+    Some(caller_ctx.fiber().signal().on_abort_scoped(move || {
+        state_abort.remove_fired(timer_id);
+    }))
 }
 
 /// Creates a pre-wired `timer` [`WasmRpcService`] bridge backed by [`cordis_timer::TimerService`].
 ///
-/// Timers scheduled through this bridge are bound to `scope` and to each calling plugin's
-/// `cordis-core` fiber: when either `scope.dispose()` or the owning plugin fiber is disposed,
+/// Timers scheduled through this bridge are bound to `ctx`'s fiber and to each calling plugin's
+/// `cordis-core` fiber: when either `ctx`'s fiber or the owning plugin fiber is disposed,
 /// pending timeouts, intervals, cron jobs, and named timers are cancelled automatically.
 ///
 /// Enforces:
@@ -414,27 +409,26 @@ impl TimerRegistryState {
 /// - `"cancel_named"`: [`NamedTimerRequest`] -> [`CancelTimerResponse`]
 /// - `"get_named"`: [`NamedTimerRequest`] -> [`GetNamedTimerResponse`]
 /// - `"list_named"`: `()` -> [`ListNamedTimersResponse`]
-pub fn timer_rpc_service(scope: CancellationScope, ctx: Context) -> WasmRpcService {
-    timer_rpc_service_with_global_limit(scope, ctx, DEFAULT_MAX_GLOBAL_ACTIVE_TIMERS)
+pub fn timer_rpc_service(ctx: Context) -> WasmRpcService {
+    timer_rpc_service_with_global_limit(ctx, DEFAULT_MAX_GLOBAL_ACTIVE_TIMERS)
 }
 
 /// Creates a pre-wired `timer` [`WasmRpcService`] bridge with an explicit global active timer cap.
 pub fn timer_rpc_service_with_global_limit(
-    scope: CancellationScope,
     ctx: Context,
     max_global_timers: usize,
 ) -> WasmRpcService {
     let state = TimerRegistryState::new(max_global_timers);
     let state_for_scope = Arc::clone(&state);
-    scope.on_dispose(move || {
+    ctx.fiber().signal().on_abort(move || {
         state_for_scope.clear_all();
     });
 
-    let timer = Arc::new(TimerService::new(scope));
+    let base_timer = Arc::new(TimerService::for_context(&ctx));
     let mut routes: HashMap<&'static str, SyncContextMethodFn> = HashMap::with_capacity(9);
 
     {
-        let timer = Arc::clone(&timer);
+        let base_timer = Arc::clone(&base_timer);
         let state = Arc::clone(&state);
         let ctx = ctx.clone();
         routes.insert(
@@ -442,7 +436,8 @@ pub fn timer_rpc_service_with_global_limit(
             Arc::new(move |caller, payload| {
                 let req: ScheduleTimerRequest =
                     decode_postcard(&payload).map_err(|err| err.to_string())?;
-                if timer.scope().is_disposed() {
+                let timer = scoped_timer_for_caller(&base_timer, &ctx, caller);
+                if timer.is_disposed() {
                     return Err("timer scope has been disposed".to_owned());
                 }
                 caller.check_event_capability(&req.event_name)?;
@@ -454,7 +449,6 @@ pub fn timer_rpc_service_with_global_limit(
                         caller.min_timer_interval_ms()
                     ));
                 }
-                state.ensure_owner_teardown(caller)?;
                 let timer_id = state.reserve(caller)?;
 
                 let delay = Duration::from_millis(req.delay_ms);
@@ -483,7 +477,8 @@ pub fn timer_rpc_service_with_global_limit(
                         let _ = ctx.events().emit::<WasmEvent>(&envelope);
                     })
                 };
-                state.attach_handle(timer_id, handle);
+                let abort_sub = subscribe_caller_abort(&state, caller, timer_id);
+                state.attach_handle(timer_id, handle, abort_sub);
                 encode_postcard(&ScheduleTimerResponse { timer_id }).map_err(|err| err.to_string())
             }),
         );
@@ -503,7 +498,7 @@ pub fn timer_rpc_service_with_global_limit(
     }
 
     {
-        let timer = Arc::clone(&timer);
+        let base_timer = Arc::clone(&base_timer);
         let state = Arc::clone(&state);
         let ctx = ctx.clone();
         routes.insert(
@@ -511,7 +506,8 @@ pub fn timer_rpc_service_with_global_limit(
             Arc::new(move |caller, payload| {
                 let req: ScheduleCronRequest =
                     decode_postcard(&payload).map_err(|err| err.to_string())?;
-                if timer.scope().is_disposed() {
+                let timer = scoped_timer_for_caller(&base_timer, &ctx, caller);
+                if timer.is_disposed() {
                     return Err("timer scope has been disposed".to_owned());
                 }
                 caller.check_event_capability(&req.event_name)?;
@@ -519,7 +515,6 @@ pub fn timer_rpc_service_with_global_limit(
                 let schedule =
                     CronSchedule::parse_with_offset(&req.expression, req.utc_offset_secs)
                         .map_err(|err| format!("invalid cron expression: {err}"))?;
-                state.ensure_owner_teardown(caller)?;
                 let timer_id = state.reserve(caller)?;
 
                 let envelope = WasmEventEnvelope {
@@ -531,14 +526,15 @@ pub fn timer_rpc_service_with_global_limit(
                 let handle = timer.cron_cb(&schedule, move || {
                     let _ = ctx.events().emit::<WasmEvent>(&envelope);
                 });
-                state.attach_handle(timer_id, handle);
+                let abort_sub = subscribe_caller_abort(&state, caller, timer_id);
+                state.attach_handle(timer_id, handle, abort_sub);
                 encode_postcard(&ScheduleTimerResponse { timer_id }).map_err(|err| err.to_string())
             }),
         );
     }
 
     {
-        let timer = Arc::clone(&timer);
+        let base_timer = Arc::clone(&base_timer);
         let state = Arc::clone(&state);
         let ctx = ctx.clone();
         routes.insert(
@@ -549,7 +545,8 @@ pub fn timer_rpc_service_with_global_limit(
                 if req.name.is_empty() {
                     return Err("timer name must not be empty".to_owned());
                 }
-                if timer.scope().is_disposed() {
+                let timer = scoped_timer_for_caller(&base_timer, &ctx, caller);
+                if timer.is_disposed() {
                     return Err("timer scope has been disposed".to_owned());
                 }
                 caller.check_event_capability(&req.event_name)?;
@@ -586,11 +583,13 @@ pub fn timer_rpc_service_with_global_limit(
                     }
                 };
 
-                state.ensure_owner_teardown(caller)?;
-                let (timer_id, scoped_name, replaced_handle) =
+                let (timer_id, scoped_name, replaced_entry) =
                     state.reserve_named(caller, req.name, req.policy)?;
-                if let Some(old_handle) = replaced_handle {
-                    old_handle.dispose();
+                if let Some(old_entry) = replaced_entry {
+                    if let Some(old_handle) = old_entry.handle {
+                        old_handle.dispose();
+                    }
+                    drop(old_entry._abort_sub);
                 }
 
                 let result = match parsed {
@@ -650,7 +649,8 @@ pub fn timer_rpc_service_with_global_limit(
 
                 match result {
                     Ok(handle) => {
-                        state.attach_handle(timer_id, handle);
+                        let abort_sub = subscribe_caller_abort(&state, caller, timer_id);
+                        state.attach_handle(timer_id, handle, abort_sub);
                         encode_postcard(&ScheduleTimerResponse { timer_id })
                             .map_err(|err| err.to_string())
                     }
@@ -664,7 +664,7 @@ pub fn timer_rpc_service_with_global_limit(
     }
 
     {
-        let timer = Arc::clone(&timer);
+        let timer = Arc::clone(&base_timer);
         let state = Arc::clone(&state);
         routes.insert(
             "pause_named",
@@ -688,7 +688,7 @@ pub fn timer_rpc_service_with_global_limit(
     }
 
     {
-        let timer = Arc::clone(&timer);
+        let timer = Arc::clone(&base_timer);
         let state = Arc::clone(&state);
         routes.insert(
             "resume_named",
@@ -726,7 +726,7 @@ pub fn timer_rpc_service_with_global_limit(
     }
 
     {
-        let timer = Arc::clone(&timer);
+        let timer = Arc::clone(&base_timer);
         let state = Arc::clone(&state);
         routes.insert(
             "get_named",
@@ -751,7 +751,7 @@ pub fn timer_rpc_service_with_global_limit(
     }
 
     {
-        let timer = Arc::clone(&timer);
+        let timer = Arc::clone(&base_timer);
         let state = Arc::clone(&state);
         routes.insert(
             "list_named",
