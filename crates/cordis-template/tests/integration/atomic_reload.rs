@@ -1,0 +1,321 @@
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use cordis_template::{
+    CacheUpdateOutcome, PropSchema, TemplateCache, TemplateService, TemplateValue,
+};
+
+const INVALID_TEMPLATE_SOURCE: &str = "---\nconst broken = ;\n---\n<div>{broken}</div>";
+
+#[test]
+fn reload_source_invalid_syntax_preserves_cache_and_service_render() {
+    let service = TemplateService::new();
+    let mut badge_schema = PropSchema::new();
+    badge_schema.define_with_default("label", Some(TemplateValue::from("v1")));
+
+    let badge_path = Path::new("components/Badge.cordis");
+    let page_path = Path::new("pages/Home.cordis");
+
+    let initial = service
+        .register_component("Badge", badge_path, "<span>{label}</span>", badge_schema)
+        .expect("register Badge component");
+    let v1_hash = initial.hash();
+    let v1_template = Arc::clone(initial.template());
+
+    service
+        .register_template(page_path, "<main><Badge /></main>")
+        .expect("register Home page");
+
+    let rendered_v1 = service
+        .render(page_path, &HashMap::new())
+        .expect("render Home v1");
+    assert_eq!(rendered_v1.html, "<main><span>v1</span></main>");
+
+    let (compiles_before, ledger_len_before) = {
+        let cache = service.cache();
+        let guard = cache.read().unwrap();
+        (guard.compile_count(), guard.ledger().len())
+    };
+
+    // Reloading with invalid syntax must fail atomically with zero cache or registry mutations.
+    {
+        let cache = service.cache();
+        let mut guard = cache.write().unwrap();
+        let err = guard
+            .reload_source(badge_path, INVALID_TEMPLATE_SOURCE)
+            .expect_err("invalid syntax must return Err");
+        assert!(!err.to_string().is_empty());
+
+        let cached_after = guard
+            .get_by_path(badge_path)
+            .expect("prior CompiledTemplate must remain cached");
+        assert!(Arc::ptr_eq(&cached_after, &v1_template));
+        assert_eq!(cached_after.hash, v1_hash);
+        assert_eq!(guard.compile_count(), compiles_before);
+        assert_eq!(guard.ledger().len(), ledger_len_before);
+    }
+
+    // TemplateService::render must continue serving the prior component snapshot.
+    let rendered_after_err = service
+        .render(page_path, &HashMap::new())
+        .expect("render Home after syntax error");
+    assert_eq!(rendered_after_err.html, "<main><span>v1</span></main>");
+
+    // Brand-new path with invalid syntax must not intern a path entry on error.
+    let mut fresh_cache = TemplateCache::new();
+    assert!(
+        fresh_cache
+            .reload_source("pages/NewBroken.cordis", INVALID_TEMPLATE_SOURCE)
+            .is_err()
+    );
+    assert!(fresh_cache.id_for_path("pages/NewBroken.cordis").is_none());
+    assert_eq!(fresh_cache.artifact_count(), 0);
+}
+
+#[test]
+fn explicit_invalidate_and_invalidate_path_evict_components_and_reload_restores() {
+    let service = TemplateService::new();
+    let leaf_path = Path::new("components/Leaf.cordis");
+    let card_path = Path::new("components/Card.cordis");
+    let page_path = Path::new("pages/Dashboard.cordis");
+
+    let leaf_id = service
+        .register_component("Leaf", leaf_path, "<em>leaf-v1</em>", PropSchema::new())
+        .expect("register Leaf")
+        .id();
+    let card_id = service
+        .register_component(
+            "Card",
+            card_path,
+            "<section><Leaf /></section>",
+            PropSchema::new(),
+        )
+        .expect("register Card")
+        .id();
+    service
+        .register_template(page_path, "<main><Card /></main>")
+        .expect("register Dashboard");
+
+    {
+        let cache = service.cache();
+        cache.write().unwrap().add_dependency(card_id, leaf_id);
+    }
+
+    let ctx_before = service.render_context();
+    assert!(ctx_before.components.get("Leaf").is_some());
+    assert!(ctx_before.components.get("Card").is_some());
+    assert_eq!(
+        service.render(page_path, &HashMap::new()).unwrap().html,
+        "<main><section><em>leaf-v1</em></section></main>"
+    );
+
+    // 1. Explicit `invalidate(leaf_id)` evicts both Leaf and transitive dependent Card from ComponentLibrary.
+    let evicted = {
+        let cache = service.cache();
+        cache.write().unwrap().invalidate(leaf_id)
+    };
+    assert!(evicted.contains(&leaf_id));
+    assert!(evicted.contains(&card_id));
+
+    let ctx_after_invalidate = service.render_context();
+    assert!(
+        ctx_after_invalidate.components.get("Leaf").is_none(),
+        "Leaf must be evicted from render_context after invalidate"
+    );
+    assert!(
+        ctx_after_invalidate.components.get("Card").is_none(),
+        "transitive dependent Card must be evicted from render_context after invalidate"
+    );
+
+    // Subsequent `reload_source` restores both components by name because id_to_names was preserved.
+    {
+        let cache = service.cache();
+        let mut guard = cache.write().unwrap();
+        let (leaf_out, _) = guard
+            .reload_source(leaf_path, "<em>leaf-v2</em>")
+            .expect("reload Leaf");
+        assert!(matches!(leaf_out, CacheUpdateOutcome::Compiled { .. }));
+        let (card_out, _) = guard
+            .reload_source(card_path, "<article><Leaf /></article>")
+            .expect("reload Card");
+        assert!(matches!(card_out, CacheUpdateOutcome::Compiled { .. }));
+        guard.add_dependency(card_id, leaf_id);
+    }
+
+    let ctx_restored = service.render_context();
+    assert!(ctx_restored.components.get("Leaf").is_some());
+    assert!(ctx_restored.components.get("Card").is_some());
+    assert_eq!(
+        service.render(page_path, &HashMap::new()).unwrap().html,
+        "<main><article><em>leaf-v2</em></article></main>"
+    );
+
+    // 2. Explicit `invalidate_path(leaf_path)` also evicts Leaf and Card, and reload_source restores them.
+    {
+        let cache = service.cache();
+        let evicted_by_path = cache.write().unwrap().invalidate_path(leaf_path);
+        assert!(evicted_by_path.contains(&leaf_id));
+        assert!(evicted_by_path.contains(&card_id));
+    }
+    let ctx_after_path_inv = service.render_context();
+    assert!(ctx_after_path_inv.components.get("Leaf").is_none());
+    assert!(ctx_after_path_inv.components.get("Card").is_none());
+
+    {
+        let cache = service.cache();
+        let mut guard = cache.write().unwrap();
+        guard
+            .reload_source(leaf_path, "<em>leaf-v3</em>")
+            .expect("reload Leaf v3");
+        guard
+            .reload_source(card_path, "<div><Leaf /></div>")
+            .expect("reload Card v3");
+    }
+    assert_eq!(
+        service.render(page_path, &HashMap::new()).unwrap().html,
+        "<main><div><em>leaf-v3</em></div></main>"
+    );
+
+    // 3. `remove_path` removes both ComponentLibrary entries and id_to_names mappings permanently.
+    {
+        let cache = service.cache();
+        let mut guard = cache.write().unwrap();
+        guard.remove_path(leaf_path);
+        guard
+            .reload_source(leaf_path, "<em>leaf-v4</em>")
+            .expect("reload Leaf after remove_path");
+    }
+    assert!(
+        service.render_context().components.get("Leaf").is_none(),
+        "remove_path must clear id_to_names so reload_source does not re-register removed component"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn template_watcher_preserves_last_known_good_on_syntax_error_and_recovers() {
+    use std::time::Duration;
+
+    use cordis_fs::{Fs, MemoryFs, MkdirOptions, WatchEventKind, WriteOptions};
+    use cordis_template::TemplateWatcher;
+
+    let fs = Fs::new();
+    let _mount = fs
+        .mount("mem:///", Arc::new(MemoryFs::new()))
+        .expect("mount memory fs");
+    fs.mkdir("mem:///components", MkdirOptions { recursive: true })
+        .await
+        .expect("mkdir components");
+
+    let banner_url = "mem:///components/Banner.cordis";
+    let banner_path = "/components/Banner.cordis";
+    let v1_src = "<header class=\"v1\">{text}</header>";
+    fs.file(banner_url)
+        .expect("banner file ref")
+        .write(v1_src, WriteOptions::default())
+        .await
+        .expect("write v1 Banner");
+
+    let service = TemplateService::new();
+    let mut schema = PropSchema::new();
+    schema.define_with_default("text", Some(TemplateValue::from("Hello")));
+    let reg = service
+        .register_component("Banner", banner_path, v1_src, schema)
+        .expect("register Banner");
+    let v1_hash = reg.hash();
+
+    service
+        .register_template("pages/index.cordis", "<main><Banner /></main>")
+        .expect("register index");
+    assert_eq!(
+        service
+            .render("pages/index.cordis", &HashMap::new())
+            .unwrap()
+            .html,
+        "<main><header class=\"v1\">Hello</header></main>"
+    );
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let tw = TemplateWatcher::watch_service(
+        &fs,
+        "mem:///components",
+        &service,
+        Some(5),
+        Some(Arc::new(move |ev| {
+            let _ = tx.send(ev);
+        })),
+    )
+    .expect("watch_service");
+
+    // 1. Write invalid syntax -> watcher records error and preserves v1 template + component.
+    fs.file(banner_url)
+        .expect("banner file ref")
+        .write(INVALID_TEMPLATE_SOURCE, WriteOptions::default())
+        .await
+        .expect("write invalid Banner");
+
+    let err_ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("timed out waiting for error watch event")
+        .expect("channel open");
+    assert_eq!(err_ev.path, Path::new(banner_path));
+    assert!(matches!(
+        err_ev.kind,
+        WatchEventKind::Modify | WatchEventKind::Any
+    ));
+    assert!(
+        err_ev.error.is_some(),
+        "expected compile error to be recorded on TemplateWatchInvalidation"
+    );
+    assert!(
+        err_ev.invalidated.is_empty(),
+        "syntax error must not invalidate cached entries"
+    );
+    assert_eq!(
+        service
+            .get_by_path(banner_path)
+            .expect("v1 template must remain cached")
+            .hash,
+        v1_hash
+    );
+    assert_eq!(
+        service
+            .render("pages/index.cordis", &HashMap::new())
+            .unwrap()
+            .html,
+        "<main><header class=\"v1\">Hello</header></main>"
+    );
+
+    // 2. Write valid v2 source -> watcher refreshes cache and component snapshot cleanly.
+    let v2_src = "<header class=\"v2\">{text}!</header>";
+    fs.file(banner_url)
+        .expect("banner file ref")
+        .write(v2_src, WriteOptions::default())
+        .await
+        .expect("write v2 Banner");
+
+    let ok_ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("timed out waiting for valid reload event")
+        .expect("channel open");
+    assert_eq!(ok_ev.path, Path::new(banner_path));
+    assert!(ok_ev.error.is_none());
+    assert!(!ok_ev.invalidated.is_empty());
+    assert_ne!(
+        service
+            .get_by_path(banner_path)
+            .expect("v2 template cached")
+            .hash,
+        v1_hash
+    );
+    assert_eq!(
+        service
+            .render("pages/index.cordis", &HashMap::new())
+            .unwrap()
+            .html,
+        "<main><header class=\"v2\">Hello!</header></main>"
+    );
+
+    tw.dispose();
+}

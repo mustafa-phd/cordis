@@ -654,7 +654,13 @@ pub async fn run_dev(
     coordinator.wait_ready().await;
 
     #[cfg(feature = "hmr")]
-    let hmr_server = match DevHmrServer::start_for_runtime(&runtime, options.hmr_port).await {
+    let hmr_server = match DevHmrServer::start_for_runtime_with_debounce(
+        &runtime,
+        options.hmr_port,
+        Some(options.debounce_ms),
+    )
+    .await
+    {
         Ok(server) => server,
         Err(err) => {
             coordinator.shutdown().await;
@@ -663,14 +669,41 @@ pub async fn run_dev(
         }
     };
 
+    #[cfg(all(feature = "template", not(feature = "hmr")))]
+    let mut standalone_template_watchers =
+        match attach_standalone_template_watchers(&runtime, Some(options.debounce_ms)) {
+            Ok(watchers) => watchers,
+            Err(err) => {
+                coordinator.shutdown().await;
+                runtime.shutdown(None).await;
+                return Err(err);
+            }
+        };
+
+    let watched_template_roots = {
+        #[cfg(feature = "hmr")]
+        {
+            hmr_server.watched_template_root_count()
+        }
+        #[cfg(all(feature = "template", not(feature = "hmr")))]
+        {
+            standalone_template_watchers.len()
+        }
+        #[cfg(all(not(feature = "template"), not(feature = "hmr")))]
+        {
+            0usize
+        }
+    };
+
     let mut shortcut_rx = spawn_tty_shortcut_listener();
 
     logger.info(vec![
         format!(
-            "cordis dev ready (config: {}, watching {} source target(s), {} wasm plugin(s))",
+            "cordis dev ready (config: {}, watching {} source target(s), {} wasm plugin(s), {} template root(s))",
             runtime.include().url(),
             coordinator.watched_count(),
-            runtime.watched_wasm_count()
+            runtime.watched_wasm_count(),
+            watched_template_roots
         )
         .into(),
     ]);
@@ -725,10 +758,11 @@ pub async fn run_dev(
                     Some(ShortcutCommand::Status) => {
                         logger.info(vec![
                             format!(
-                                "cordis dev status (config: {}, watching {} source target(s), {} wasm plugin(s))",
+                                "cordis dev status (config: {}, watching {} source target(s), {} wasm plugin(s), {} template root(s))",
                                 runtime.include().url(),
                                 coordinator.watched_count(),
-                                runtime.watched_wasm_count()
+                                runtime.watched_wasm_count(),
+                                watched_template_roots
                             )
                             .into(),
                         ]);
@@ -750,8 +784,64 @@ pub async fn run_dev(
 
     #[cfg(feature = "hmr")]
     hmr_server.shutdown().await;
+    #[cfg(all(feature = "template", not(feature = "hmr")))]
+    for watcher in standalone_template_watchers.drain(..) {
+        watcher.dispose();
+    }
     coordinator.shutdown().await;
     runtime.shutdown(shutdown_signal).await;
     logger_service.flush();
     Ok(0)
+}
+
+#[cfg(feature = "template")]
+pub(crate) fn resolve_template_watch_roots(runtime: &NativeRuntime) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(config_path) = runtime.include().url().to_file_path()
+        && let Some(parent) = config_path.parent()
+    {
+        let canonical = super::types::canonicalize_best_effort(parent);
+        if canonical.is_dir() {
+            roots.push(canonical);
+        }
+    }
+    roots
+}
+
+#[cfg(all(feature = "template", not(feature = "hmr")))]
+fn attach_standalone_template_watchers(
+    runtime: &NativeRuntime,
+    debounce_ms: Option<u64>,
+) -> Result<Vec<cordis_template::TemplateWatcher>, BuildError> {
+    let Some(service) = runtime
+        .ctx()
+        .get_named::<cordis_template::TemplateService>(cordis_template::TEMPLATE_SERVICE_NAME)
+    else {
+        return Ok(Vec::new());
+    };
+    let effective_debounce = debounce_ms.or(Some(cordis_template::DEFAULT_TEMPLATE_DEBOUNCE_MS));
+    let mut watchers = Vec::new();
+    for root in resolve_template_watch_roots(runtime) {
+        let url = Url::from_directory_path(&root).map_err(|()| {
+            BuildError::Io(format!(
+                "failed to convert template root {} to file:// URL",
+                root.display()
+            ))
+        })?;
+        let watcher = cordis_template::TemplateWatcher::watch_service(
+            runtime.fs(),
+            PathInput::from(url),
+            &service,
+            effective_debounce,
+            None,
+        )
+        .map_err(|err| {
+            BuildError::Io(format!(
+                "failed to watch template root {}: {err}",
+                root.display()
+            ))
+        })?;
+        watchers.push(watcher);
+    }
+    Ok(watchers)
 }

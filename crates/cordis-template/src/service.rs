@@ -144,6 +144,26 @@ impl ComponentRegistryLink {
         }
     }
 
+    pub(crate) fn evict_templates(&self, ids: &[TemplateId]) {
+        let names_to_evict: Vec<String> = {
+            let id_map = self.id_to_names.read().unwrap_or_else(|e| e.into_inner());
+            let mut names = Vec::new();
+            for id in ids {
+                if let Some(mapped) = id_map.get(id) {
+                    names.extend(mapped.iter().cloned());
+                }
+            }
+            names
+        };
+        if !names_to_evict.is_empty() {
+            let mut guard = self.components.write().unwrap_or_else(|e| e.into_inner());
+            let lib = Arc::make_mut(&mut *guard);
+            for name in &names_to_evict {
+                lib.remove(name);
+            }
+        }
+    }
+
     pub(crate) fn remove_template(&self, id: TemplateId) {
         let removed = {
             let mut id_map = self.id_to_names.write().unwrap_or_else(|e| e.into_inner());
