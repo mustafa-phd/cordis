@@ -10,7 +10,7 @@ use crate::scheduler::push_waker_dedup;
 use crate::scoped::Scoped;
 use crate::service::Service;
 use std::any::{Any, TypeId};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -64,8 +64,8 @@ pub struct ServiceImpl {
     pub(crate) value: RwLock<Arc<dyn Any + Send + Sync>>,
     pub(crate) value_epoch: AtomicU64,
     pub(crate) check: Option<CheckFn>,
-    pub(crate) dependents: Mutex<HashMap<u64, Fiber>>,
-    pub(crate) contenders: Mutex<HashMap<u64, Fiber>>,
+    pub(crate) dependents: Mutex<FastHashMap<u64, Fiber>>,
+    pub(crate) contenders: Mutex<FastHashMap<u64, Fiber>>,
     pub(crate) release_waiters: Mutex<Vec<Waker>>,
 }
 
@@ -129,8 +129,8 @@ impl ServiceImpl {
             value: RwLock::new(value),
             value_epoch: AtomicU64::new(1),
             check: None,
-            dependents: Mutex::new(HashMap::new()),
-            contenders: Mutex::new(HashMap::new()),
+            dependents: Mutex::new(FastHashMap::default()),
+            contenders: Mutex::new(FastHashMap::default()),
             release_waiters: Mutex::new(Vec::new()),
         })
     }
@@ -235,9 +235,9 @@ pub(crate) struct LocalAdmission {
     /// Whether `rebuild_local_admission` has populated this fiber's local admission at least once.
     pub(crate) initialized: bool,
     /// Own provisions matching `base_scope.realm_of(root, name)`.
-    pub(crate) own_provisions: HashMap<String, AdmissionEntry>,
+    pub(crate) own_provisions: FastHashMap<String, AdmissionEntry>,
     /// Own `committed` (when active) or `inject` (when inactive) entries.
-    pub(crate) own_inject: HashMap<String, AdmissionEntry>,
+    pub(crate) own_inject: FastHashMap<String, AdmissionEntry>,
 }
 
 /// Per-service epoch-validated cached named admission entry.
@@ -271,8 +271,8 @@ pub(crate) struct TypedAdmissionHit {
 /// Lazy per-service epoch-validated per-fiber admission lookup cache (including negative hits).
 #[derive(Default)]
 pub(crate) struct AdmissionCache {
-    pub(crate) named: HashMap<String, NamedCacheEntry>,
-    pub(crate) typed: HashMap<TypeId, TypedCacheEntry>,
+    pub(crate) named: FastHashMap<String, NamedCacheEntry>,
+    pub(crate) typed: FastHashMap<TypeId, TypedCacheEntry>,
 }
 
 pub(crate) fn locate_entry(ctx: &Context, name: &str) -> Option<AdmissionEntry> {
@@ -310,8 +310,8 @@ pub fn locate(ctx: &Context, name: &str) -> Option<Located> {
 
 #[derive(Default)]
 pub(crate) struct TestOverrides {
-    by_realm: RwLock<HashMap<RealmId, Arc<ServiceImpl>>>,
-    by_typed: RwLock<HashMap<(TypeId, RealmId), Arc<ServiceImpl>>>,
+    by_realm: RwLock<FastHashMap<RealmId, Arc<ServiceImpl>>>,
+    by_typed: RwLock<FastHashMap<(TypeId, RealmId), Arc<ServiceImpl>>>,
 }
 
 impl TestOverrides {
@@ -387,7 +387,7 @@ pub(crate) struct ServiceRegistryInner {
     pub(crate) store: RwLock<FastHashMap<RealmId, Arc<ServiceImpl>>>,
     pub(crate) typed_store: RwLock<FastHashMap<(TypeId, RealmId), Arc<ServiceImpl>>>,
     pub(crate) props: RwLock<FastHashMap<String, PropertyKind>>,
-    pub(crate) dependents: Mutex<HashMap<String, HashMap<u64, Fiber>>>,
+    pub(crate) dependents: Mutex<FastHashMap<String, FastHashMap<u64, Fiber>>>,
     pub(crate) dependent_count: AtomicUsize,
     pub(crate) events: Arc<EventEmitterInner>,
     pub(crate) test_overrides: Option<TestOverrides>,
@@ -406,7 +406,7 @@ impl ServiceRegistryInner {
             store: RwLock::new(FastHashMap::default()),
             typed_store: RwLock::new(FastHashMap::default()),
             props: RwLock::new(Self::initial_props()),
-            dependents: Mutex::new(HashMap::new()),
+            dependents: Mutex::new(FastHashMap::default()),
             dependent_count: AtomicUsize::new(0),
             events: Arc::new(EventEmitterInner::new("ctx[Context.services]")),
             test_overrides: None,
@@ -419,7 +419,7 @@ impl ServiceRegistryInner {
             store: RwLock::new(FastHashMap::default()),
             typed_store: RwLock::new(FastHashMap::default()),
             props: RwLock::new(Self::initial_props()),
-            dependents: Mutex::new(HashMap::new()),
+            dependents: Mutex::new(FastHashMap::default()),
             dependent_count: AtomicUsize::new(0),
             events: Arc::new(EventEmitterInner::new("ctx[Context.services]")),
             test_overrides: Some(TestOverrides::default()),
@@ -788,8 +788,8 @@ impl ServiceRegistryInner {
                     value: RwLock::new(value),
                     value_epoch: AtomicU64::new(1),
                     check,
-                    dependents: Mutex::new(HashMap::new()),
-                    contenders: Mutex::new(HashMap::new()),
+                    dependents: Mutex::new(FastHashMap::default()),
+                    contenders: Mutex::new(FastHashMap::default()),
                     release_waiters: Mutex::new(Vec::new()),
                 });
 
@@ -1182,8 +1182,8 @@ impl ServiceRegistry {
                 value: RwLock::new(value),
                 value_epoch: AtomicU64::new(1),
                 check: existing.check.clone(),
-                dependents: Mutex::new(HashMap::new()),
-                contenders: Mutex::new(HashMap::new()),
+                dependents: Mutex::new(FastHashMap::default()),
+                contenders: Mutex::new(FastHashMap::default()),
                 release_waiters: Mutex::new(Vec::new()),
             });
             overrides.set_override(key, TypeId::of::<T>(), impl_);
@@ -1258,8 +1258,8 @@ impl ServiceRegistry {
             value: RwLock::new(value),
             value_epoch: AtomicU64::new(1),
             check,
-            dependents: Mutex::new(HashMap::new()),
-            contenders: Mutex::new(HashMap::new()),
+            dependents: Mutex::new(FastHashMap::default()),
+            contenders: Mutex::new(FastHashMap::default()),
             release_waiters: Mutex::new(Vec::new()),
         });
         overrides.set_override(key, type_id, impl_);
