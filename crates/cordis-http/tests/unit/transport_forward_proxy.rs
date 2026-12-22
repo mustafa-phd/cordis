@@ -150,6 +150,119 @@ fn serialize_forward_proxy_request_head_matches_wire_format() {
     );
 }
 
+#[test]
+fn serialize_forward_proxy_request_head_strips_spoofed_framing_and_connection_headers() {
+    // 1. Buffered POST with spoofed/duplicate Content-Length and Transfer-Encoding headers.
+    let mut spoofed_buffered = HttpHeaders::new();
+    spoofed_buffered.append("Content-Length", "0");
+    spoofed_buffered.append("content-length", "12");
+    spoofed_buffered.append("Transfer-Encoding", "chunked");
+    spoofed_buffered.append("TRANSFER-ENCODING", "gzip");
+    spoofed_buffered.set("X-Custom", "kept");
+    let head = serialize_forward_proxy_request_head(
+        "POST",
+        "http://allowed.example/first",
+        "allowed.example",
+        Some("Basic dXNlcjpwYXNz"),
+        &spoofed_buffered,
+        false,
+        Some(64),
+    );
+    let head_str = String::from_utf8(head).unwrap();
+    assert_eq!(
+        head_str,
+        "POST http://allowed.example/first HTTP/1.1\r\n\
+         Host: allowed.example\r\n\
+         Proxy-Authorization: Basic dXNlcjpwYXNz\r\n\
+         Connection: keep-alive\r\n\
+         X-Custom: kept\r\n\
+         Content-Length: 64\r\n\r\n"
+    );
+
+    // 2. Streaming POST with spoofed Transfer-Encoding: identity and duplicate framing headers.
+    let mut spoofed_stream = HttpHeaders::new();
+    spoofed_stream.append("Transfer-Encoding", "identity");
+    spoofed_stream.append("transfer-encoding", "gzip");
+    spoofed_stream.append("Content-Length", "999");
+    spoofed_stream.set("X-Stream", "yes");
+    let stream_head = serialize_forward_proxy_request_head(
+        "POST",
+        "http://allowed.example/upload",
+        "allowed.example",
+        Some("Basic dXNlcjpwYXNz"),
+        &spoofed_stream,
+        false,
+        None,
+    );
+    let stream_str = String::from_utf8(stream_head).unwrap();
+    assert_eq!(
+        stream_str,
+        "POST http://allowed.example/upload HTTP/1.1\r\n\
+         Host: allowed.example\r\n\
+         Proxy-Authorization: Basic dXNlcjpwYXNz\r\n\
+         Connection: keep-alive\r\n\
+         X-Stream: yes\r\n\
+         Transfer-Encoding: chunked\r\n\r\n"
+    );
+
+    // 3. req_conn_close == true strips caller Connection: keep-alive (including duplicates).
+    let mut conn_override = HttpHeaders::new();
+    conn_override.append("Connection", "keep-alive");
+    conn_override.append("connection", "keep-alive, x-extra");
+    conn_override.set("X-Pinned", "1");
+    let close_head = serialize_forward_proxy_request_head(
+        "GET",
+        "http://allowed.example/ping",
+        "allowed.example",
+        None,
+        &conn_override,
+        true,
+        Some(0),
+    );
+    let close_str = String::from_utf8(close_head).unwrap();
+    assert_eq!(
+        close_str,
+        "GET http://allowed.example/ping HTTP/1.1\r\n\
+         Host: allowed.example\r\n\
+         Connection: close\r\n\
+         X-Pinned: 1\r\n\r\n"
+    );
+
+    // 4. Empty body-bearing methods emit Content-Length: 0; empty GET omits Content-Length.
+    for method in ["POST", "PUT", "PATCH"] {
+        let mut h = HttpHeaders::new();
+        h.set("Content-Length", "999");
+        let out = String::from_utf8(serialize_forward_proxy_request_head(
+            method,
+            "http://allowed.example/empty",
+            "allowed.example",
+            None,
+            &h,
+            false,
+            Some(0),
+        ))
+        .unwrap();
+        assert!(
+            out.ends_with("Content-Length: 0\r\n\r\n"),
+            "{method} empty body should emit Content-Length: 0, got: {out:?}"
+        );
+    }
+
+    let mut get_h = HttpHeaders::new();
+    get_h.set("Content-Length", "999");
+    let get_out = String::from_utf8(serialize_forward_proxy_request_head(
+        "GET",
+        "http://allowed.example/empty",
+        "allowed.example",
+        None,
+        &get_h,
+        false,
+        Some(0),
+    ))
+    .unwrap();
+    assert!(!get_out.to_ascii_lowercase().contains("content-length"));
+}
+
 #[tokio::test]
 async fn write_all_vectored_issues_one_call_per_chunk_and_handles_partial_writes() {
     // Full write in one vectored call per chunk, flushed once after terminator.

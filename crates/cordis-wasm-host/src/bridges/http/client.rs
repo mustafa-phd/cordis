@@ -109,6 +109,9 @@ pub fn http_client_rpc_service_with_policy(
                     cfg.block_private_ips = !policy.allow_private_ips;
                     cfg.allow_loopback = policy.allow_loopback;
                     for (name, value) in &current_headers {
+                        if is_forbidden_plugin_request_header(name) {
+                            continue;
+                        }
                         cfg.config.headers.push_append(name.clone(), value.clone());
                     }
                     if let Some(ms) = timeout_ms {
@@ -200,6 +203,18 @@ pub fn http_client_rpc_service_with_policy(
         }),
     );
     build_context_routed_service(SERVICE_HTTP, routes)
+}
+
+#[cfg(feature = "http-bridge")]
+#[inline]
+fn is_forbidden_plugin_request_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+        || name.eq_ignore_ascii_case("connection")
+        || name.eq_ignore_ascii_case("proxy-connection")
+        || name.eq_ignore_ascii_case("keep-alive")
+        || name.eq_ignore_ascii_case("upgrade")
+        || name.eq_ignore_ascii_case("host")
 }
 
 #[cfg(feature = "http-bridge")]
