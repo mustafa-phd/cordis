@@ -177,14 +177,14 @@ impl ConfigSchema {
 #[cfg(feature = "runtime")]
 pub mod prelude {
     pub use crate::{
-        ConfigFieldSchema, ConfigFieldType, ConfigSchema, CordisPlugin,
+        ConfigFieldSchema, ConfigFieldType, ConfigSchema, CordisPlugin, CordisPluginV2,
         DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Deserialize, GuestError, MAX_WIRE_PAYLOAD_BYTES,
         SERVICE_ENV, SERVICE_FS_EXT, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER,
         SERVICE_PACKAGE_MANAGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES,
         Serialize, ServerRequest, ServerResponse, String, ToString, Vec, call_service, decode,
-        decode_bounded, emit, encode, encode_bounded, env, export_plugin, format, fs, has_service,
-        http, kv, logger, on, on_dispose, on_reply, package_manager, plugin, server, ssr, timer,
-        unsubscribe, variables, vec,
+        decode_bounded, emit, encode, encode_bounded, env, export_plugin, export_plugin_v2, format,
+        fs, has_service, http, kv, logger, on, on_dispose, on_reply, package_manager, plugin,
+        plugin_v2, server, ssr, timer, unsubscribe, v2, variables, vec,
     };
 }
 
@@ -364,6 +364,119 @@ macro_rules! export_plugin {
     };
 }
 
+/// Exports a function-based Cordis WASM plugin for `cordis:plugin@0.2.0`.
+///
+/// `$config` is the `DeserializeOwned` configuration type decoded directly from `0.2.0`
+/// [`v2::types::ConfigEntry`] values and `$apply` is `fn(Config) -> Result<(), String>`.
+#[cfg(feature = "runtime")]
+#[macro_export]
+macro_rules! plugin_v2 {
+    ($config:ty, $apply:expr) => {
+        #[cfg(target_arch = "wasm32")]
+        mod __cordis_plugin_v2_export {
+            use super::*;
+
+            struct __CordisPluginGuestV2;
+
+            impl $crate::wit_v2::exports::cordis::plugin::lifecycle::Guest
+                for __CordisPluginGuestV2
+            {
+                fn init(
+                    config: $crate::Vec<$crate::v2::types::ConfigEntry>,
+                ) -> Result<$crate::Vec<u8>, $crate::String> {
+                    $crate::v2::init_with_config::<$config, _>(&config, $apply)
+                }
+
+                fn on_event(
+                    event_name: $crate::String,
+                    payload: $crate::Vec<u8>,
+                ) -> Result<$crate::Vec<u8>, $crate::String> {
+                    $crate::runtime::dispatch_event(&event_name, &payload)
+                }
+
+                fn on_http_request(
+                    _event_name: $crate::String,
+                    _request: $crate::v2::types::HttpRequestEnvelope,
+                ) -> Result<$crate::v2::types::HttpResponseEnvelope, $crate::String> {
+                    Ok($crate::v2::types::HttpResponseEnvelope {
+                        status: 404,
+                        status_text: $crate::String::from("Not Found"),
+                        headers: $crate::Vec::new(),
+                        body: $crate::Vec::new(),
+                    })
+                }
+
+                fn on_fs_watch(
+                    _event_name: $crate::String,
+                    _event: $crate::v2::fs::WatchEvent,
+                ) -> Result<(), $crate::String> {
+                    Ok(())
+                }
+
+                fn dispose() -> Result<(), $crate::String> {
+                    $crate::runtime::run_disposers_v2()
+                }
+            }
+
+            impl $crate::wit_v2::exports::cordis::plugin::config_schema::Guest
+                for __CordisPluginGuestV2
+            {
+                fn schema() -> Result<$crate::Vec<u8>, $crate::String> {
+                    Ok($crate::Vec::new())
+                }
+            }
+
+            $crate::wit_v2::export_wit_plugin_v2!(__CordisPluginGuestV2 with_types_in $crate::wit_v2);
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        #[allow(dead_code)]
+        pub mod __cordis_plugin_v2_native {
+            use super::*;
+
+            pub fn schema() -> Result<$crate::Vec<u8>, $crate::String> {
+                Ok($crate::Vec::new())
+            }
+
+            pub fn init(
+                config: $crate::Vec<$crate::v2::types::ConfigEntry>,
+            ) -> Result<$crate::Vec<u8>, $crate::String> {
+                $crate::v2::init_with_config::<$config, _>(&config, $apply)
+            }
+
+            pub fn on_event(
+                event_name: &str,
+                payload: &[u8],
+            ) -> Result<$crate::Vec<u8>, $crate::String> {
+                $crate::runtime::dispatch_event(event_name, payload)
+            }
+
+            pub fn on_http_request(
+                _event_name: &str,
+                _request: $crate::v2::types::HttpRequestEnvelope,
+            ) -> Result<$crate::v2::types::HttpResponseEnvelope, $crate::String> {
+                Ok($crate::v2::types::HttpResponseEnvelope {
+                    status: 404,
+                    status_text: $crate::String::from("Not Found"),
+                    headers: $crate::Vec::new(),
+                    body: $crate::Vec::new(),
+                })
+            }
+
+            pub fn on_fs_watch(
+                _event_name: &str,
+                _event: $crate::v2::fs::WatchEvent,
+            ) -> Result<(), $crate::String> {
+                Ok(())
+            }
+
+            pub fn dispose() -> Result<(), $crate::String> {
+                $crate::runtime::run_disposers_v2()
+            }
+        }
+    };
+}
+
 /// Exports a [`CordisPluginV2`] trait implementation for typed `cordis:plugin@0.2.0`.
 #[cfg(feature = "runtime")]
 #[macro_export]
@@ -379,7 +492,7 @@ macro_rules! export_plugin_v2 {
                 fn init(
                     config: $crate::Vec<$crate::v2::types::ConfigEntry>,
                 ) -> Result<$crate::Vec<u8>, $crate::String> {
-                    <$plugin as $crate::CordisPluginV2>::init(config)
+                    $crate::v2::__init_trait_plugin_v2::<$plugin>(&config)
                 }
 
                 fn on_event(
@@ -431,7 +544,7 @@ macro_rules! export_plugin_v2 {
             pub fn init(
                 config: $crate::Vec<$crate::v2::types::ConfigEntry>,
             ) -> Result<$crate::Vec<u8>, $crate::String> {
-                <$plugin as $crate::CordisPluginV2>::init(config)
+                $crate::v2::__init_trait_plugin_v2::<$plugin>(&config)
             }
 
             pub fn on_event(

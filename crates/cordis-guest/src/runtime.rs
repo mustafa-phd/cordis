@@ -228,15 +228,13 @@ pub(crate) fn reset() {
     state_cell::reset_encode_scratch();
 }
 
-/// Subscribes to `event_name` with a typed `postcard` payload handler.
-///
-/// Returns the host-assigned subscription ID which can later be passed to [`unsubscribe`].
-pub fn on<T, F>(event_name: &str, mut handler: F) -> Result<u64, GuestError>
+fn on_with<T, F, S>(event_name: &str, mut handler: F, subscribe_fn: S) -> Result<u64, GuestError>
 where
     T: DeserializeOwned + 'static,
     F: FnMut(T) + Send + 'static,
+    S: FnOnce(&str) -> Result<u64, String>,
 {
-    let id = host::event_subscribe(event_name).map_err(GuestError::Host)?;
+    let id = subscribe_fn(event_name).map_err(GuestError::Host)?;
     let erased: EventHandler = Box::new(move |bytes: &[u8]| {
         let value: T = decode(bytes).map_err(String::from)?;
         handler(value);
@@ -246,15 +244,18 @@ where
     Ok(id)
 }
 
-/// Subscribes to `event_name` with a typed request/response handler that returns a
-/// `postcard`-encoded `Res` back to the host caller (e.g. HTTP route handlers).
-pub fn on_reply<Req, Res, F>(event_name: &str, mut handler: F) -> Result<u64, GuestError>
+fn on_reply_with<Req, Res, F, S>(
+    event_name: &str,
+    mut handler: F,
+    subscribe_fn: S,
+) -> Result<u64, GuestError>
 where
     Req: DeserializeOwned + 'static,
     Res: Serialize + 'static,
     F: FnMut(Req) -> Result<Res, String> + Send + 'static,
+    S: FnOnce(&str) -> Result<u64, String>,
 {
-    let id = host::event_subscribe(event_name).map_err(GuestError::Host)?;
+    let id = subscribe_fn(event_name).map_err(GuestError::Host)?;
     let erased: EventHandler = Box::new(move |bytes: &[u8]| {
         let req: Req = decode(bytes).map_err(String::from)?;
         let res = handler(req)?;
@@ -262,6 +263,49 @@ where
     });
     register_handler(id, event_name, erased);
     Ok(id)
+}
+
+fn unsubscribe_with<U>(subscription_id: u64, unsubscribe_fn: U) -> Result<(), GuestError>
+where
+    U: FnOnce(u64) -> Result<(), String>,
+{
+    state_cell::with_state(|state| {
+        state.unlink(subscription_id);
+    });
+    unsubscribe_fn(subscription_id).map_err(GuestError::Host)
+}
+
+fn emit_with<T, E>(event_name: &str, value: &T, emit_fn: E) -> Result<(), GuestError>
+where
+    T: Serialize + ?Sized,
+    E: FnOnce(&str, &[u8]) -> Result<(), String>,
+{
+    let mut scratch = EncodeScratchGuard::take();
+    let buf = scratch.as_mut();
+    encode_into_bounded(value, buf, DEFAULT_MAX_WIRE_PAYLOAD_BYTES)?;
+    emit_fn(event_name, buf).map_err(GuestError::Host)
+}
+
+/// Subscribes to `event_name` with a typed `postcard` payload handler.
+///
+/// Returns the host-assigned subscription ID which can later be passed to [`unsubscribe`].
+pub fn on<T, F>(event_name: &str, handler: F) -> Result<u64, GuestError>
+where
+    T: DeserializeOwned + 'static,
+    F: FnMut(T) + Send + 'static,
+{
+    on_with(event_name, handler, host::event_subscribe)
+}
+
+/// Subscribes to `event_name` with a typed request/response handler that returns a
+/// `postcard`-encoded `Res` back to the host caller (e.g. HTTP route handlers).
+pub fn on_reply<Req, Res, F>(event_name: &str, handler: F) -> Result<u64, GuestError>
+where
+    Req: DeserializeOwned + 'static,
+    Res: Serialize + 'static,
+    F: FnMut(Req) -> Result<Res, String> + Send + 'static,
+{
+    on_reply_with(event_name, handler, host::event_subscribe)
 }
 
 fn register_handler(id: u64, event_name: &str, handler: EventHandler) {
@@ -272,18 +316,40 @@ fn register_handler(id: u64, event_name: &str, handler: EventHandler) {
 
 /// Removes a previously registered event subscription in O(1) time.
 pub fn unsubscribe(subscription_id: u64) -> Result<(), GuestError> {
-    state_cell::with_state(|state| {
-        state.unlink(subscription_id);
-    });
-    host::event_unsubscribe(subscription_id).map_err(GuestError::Host)
+    unsubscribe_with(subscription_id, host::event_unsubscribe)
 }
 
 /// Emits a named event with a `postcard`-encoded payload.
 pub fn emit<T: Serialize + ?Sized>(event_name: &str, value: &T) -> Result<(), GuestError> {
-    let mut scratch = EncodeScratchGuard::take();
-    let buf = scratch.as_mut();
-    encode_into_bounded(value, buf, DEFAULT_MAX_WIRE_PAYLOAD_BYTES)?;
-    host::event_emit(event_name, buf).map_err(GuestError::Host)
+    emit_with(event_name, value, host::event_emit)
+}
+
+pub(crate) fn on_v2<T, F>(event_name: &str, handler: F) -> Result<u64, GuestError>
+where
+    T: DeserializeOwned + 'static,
+    F: FnMut(T) + Send + 'static,
+{
+    on_with(event_name, handler, crate::v2::events::subscribe)
+}
+
+pub(crate) fn on_reply_v2<Req, Res, F>(event_name: &str, handler: F) -> Result<u64, GuestError>
+where
+    Req: DeserializeOwned + 'static,
+    Res: Serialize + 'static,
+    F: FnMut(Req) -> Result<Res, String> + Send + 'static,
+{
+    on_reply_with(event_name, handler, crate::v2::events::subscribe)
+}
+
+pub(crate) fn unsubscribe_v2(subscription_id: u64) -> Result<(), GuestError> {
+    unsubscribe_with(subscription_id, crate::v2::events::unsubscribe)
+}
+
+pub(crate) fn emit_v2<T: Serialize + ?Sized>(
+    event_name: &str,
+    value: &T,
+) -> Result<(), GuestError> {
+    emit_with(event_name, value, crate::v2::events::emit)
 }
 
 /// Invokes a host RPC service method declared in `Inject` with `postcard` framing.
@@ -387,14 +453,14 @@ pub fn dispatch_event(event_name: &str, payload: &[u8]) -> Result<Vec<u8>, Strin
     }
 }
 
-/// Unsubscribes all active host subscriptions, clears local event tables, and executes
-/// `on_dispose` callbacks in LIFO order.
-#[doc(hidden)]
-pub fn run_disposers() -> Result<(), String> {
+fn run_disposers_with<U>(mut unsubscribe_fn: U) -> Result<(), String>
+where
+    U: FnMut(u64) -> Result<(), String>,
+{
     let active_ids: Vec<u64> =
         state_cell::with_state(|state| state.nodes.keys().copied().collect());
     for id in active_ids {
-        let _ = host::event_unsubscribe(id);
+        let _ = unsubscribe_fn(id);
     }
     let disposers = state_cell::with_state(|state| {
         state.nodes.clear();
@@ -406,6 +472,20 @@ pub fn run_disposers() -> Result<(), String> {
         cleanup();
     }
     Ok(())
+}
+
+/// Unsubscribes all active host subscriptions, clears local event tables, and executes
+/// `on_dispose` callbacks in LIFO order.
+#[doc(hidden)]
+pub fn run_disposers() -> Result<(), String> {
+    run_disposers_with(host::event_unsubscribe)
+}
+
+/// Unsubscribes all active `0.2.0` host subscriptions via `cordis:plugin/events@0.2.0`,
+/// clears local event tables, and executes `on_dispose` callbacks in LIFO order.
+#[doc(hidden)]
+pub fn run_disposers_v2() -> Result<(), String> {
+    run_disposers_with(crate::v2::events::unsubscribe)
 }
 
 #[cfg(not(target_arch = "wasm32"))]

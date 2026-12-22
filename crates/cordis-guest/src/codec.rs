@@ -33,6 +33,8 @@ pub enum GuestError {
     Host(String),
     /// No handler was registered for the dispatched event name.
     HandlerNotFound(String),
+    /// Typed `0.2.0` configuration deserialization failed.
+    ConfigDecode(String),
 }
 
 impl fmt::Display for GuestError {
@@ -52,7 +54,16 @@ impl fmt::Display for GuestError {
             Self::HandlerNotFound(event) => {
                 write!(f, "no handler registered for event \"{event}\"")
             }
+            Self::ConfigDecode(msg) => write!(f, "config decode error: {msg}"),
         }
+    }
+}
+
+impl core::error::Error for GuestError {}
+
+impl serde::de::Error for GuestError {
+    fn custom<T: fmt::Display>(msg: T) -> Self {
+        Self::ConfigDecode(format!("{msg}"))
     }
 }
 
