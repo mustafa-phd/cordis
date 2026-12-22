@@ -1,8 +1,88 @@
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use cordis_package_manager::files::*;
+
+#[test]
+fn is_within_accepts_relative_paths_under_dot_roots() {
+    let dot_roots = [
+        Path::new("."),
+        Path::new("./"),
+        Path::new(""),
+        Path::new("a/.."),
+    ];
+    let allowed = [
+        Path::new("."),
+        Path::new("./"),
+        Path::new(""),
+        Path::new("a/.."),
+        Path::new("node_modules"),
+        Path::new("./node_modules"),
+        Path::new("packages/a/node_modules"),
+        Path::new("packages/a/../b/node_modules"),
+    ];
+    let rejected = [
+        Path::new(".."),
+        Path::new("../outside"),
+        Path::new("a/../../outside"),
+        Path::new("/"),
+        Path::new("/node_modules"),
+        Path::new("/tmp/outside"),
+    ];
+
+    for root in dot_roots {
+        for path in allowed {
+            assert!(
+                is_within(path, root),
+                "expected {:?} to be within {:?}",
+                path,
+                root
+            );
+        }
+        for path in rejected {
+            assert!(
+                !is_within(path, root),
+                "expected {:?} NOT to be within {:?}",
+                path,
+                root
+            );
+        }
+    }
+}
+
+#[test]
+fn is_within_preserves_behavior_for_non_dot_roots() {
+    // Non-dot relative root
+    let rel_root = Path::new("project");
+    assert!(is_within(Path::new("project"), rel_root));
+    assert!(is_within(Path::new("project/node_modules"), rel_root));
+    assert!(is_within(
+        Path::new("project/packages/a/../b/node_modules"),
+        rel_root
+    ));
+    assert!(!is_within(Path::new("project-evil/node_modules"), rel_root));
+    assert!(!is_within(Path::new("project/../outside"), rel_root));
+    assert!(!is_within(Path::new("/project/node_modules"), rel_root));
+
+    // Absolute root
+    let abs_root = Path::new("/workspace/project");
+    assert!(is_within(Path::new("/workspace/project"), abs_root));
+    assert!(is_within(
+        Path::new("/workspace/project/node_modules"),
+        abs_root
+    ));
+    assert!(!is_within(
+        Path::new("/workspace/project-evil/node_modules"),
+        abs_root
+    ));
+    assert!(!is_within(
+        Path::new("/workspace/project/../outside"),
+        abs_root
+    ));
+    assert!(!is_within(Path::new("node_modules"), abs_root));
+}
 
 #[tokio::test]
 async fn run_bounded_map_enforces_concurrency_limit() {

@@ -122,6 +122,13 @@ pub fn posix_join(a: &str, b: &str) -> String {
 pub fn is_within(path: &Path, dir: &Path) -> bool {
     let norm_path = normalize_lexical(path);
     let norm_dir = normalize_lexical(dir);
+    if norm_dir == Path::new(".") {
+        return norm_path.is_relative()
+            && matches!(
+                norm_path.components().next(),
+                Some(Component::CurDir | Component::Normal(_))
+            );
+    }
     norm_path.starts_with(&norm_dir)
 }
 
