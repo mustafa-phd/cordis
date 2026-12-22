@@ -393,15 +393,10 @@ macro_rules! plugin_v2 {
                 }
 
                 fn on_http_request(
-                    _event_name: $crate::String,
-                    _request: $crate::v2::types::HttpRequestEnvelope,
+                    event_name: $crate::String,
+                    request: $crate::v2::types::HttpRequestEnvelope,
                 ) -> Result<$crate::v2::types::HttpResponseEnvelope, $crate::String> {
-                    Ok($crate::v2::types::HttpResponseEnvelope {
-                        status: 404,
-                        status_text: $crate::String::from("Not Found"),
-                        headers: $crate::Vec::new(),
-                        body: $crate::Vec::new(),
-                    })
+                    $crate::runtime::dispatch_http_request(&event_name, request)
                 }
 
                 fn on_fs_watch(
@@ -450,15 +445,10 @@ macro_rules! plugin_v2 {
             }
 
             pub fn on_http_request(
-                _event_name: &str,
-                _request: $crate::v2::types::HttpRequestEnvelope,
+                event_name: &str,
+                request: $crate::v2::types::HttpRequestEnvelope,
             ) -> Result<$crate::v2::types::HttpResponseEnvelope, $crate::String> {
-                Ok($crate::v2::types::HttpResponseEnvelope {
-                    status: 404,
-                    status_text: $crate::String::from("Not Found"),
-                    headers: $crate::Vec::new(),
-                    body: $crate::Vec::new(),
-                })
+                $crate::runtime::dispatch_http_request(event_name, request)
             }
 
             pub fn on_fs_watch(

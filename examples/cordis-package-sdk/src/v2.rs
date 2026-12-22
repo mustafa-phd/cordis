@@ -854,6 +854,440 @@ pub use native_stubs::{
     variables,
 };
 
+impl types::HttpRequestEnvelope {
+    /// Returns the first header value matching `name` (ASCII case-insensitive).
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case(name))
+            .map(|h| h.value.as_str())
+    }
+
+    /// Returns the first query parameter value matching `key`.
+    pub fn query_param(&self, key: &str) -> Option<&str> {
+        self.query
+            .iter()
+            .find(|kv| kv.key == key)
+            .map(|kv| kv.value.as_str())
+    }
+
+    /// Returns the named route parameter value matching `key`.
+    pub fn param(&self, key: &str) -> Option<&str> {
+        self.params
+            .iter()
+            .find(|kv| kv.key == key)
+            .map(|kv| kv.value.as_str())
+    }
+
+    /// Interprets the raw request body bytes as a UTF-8 string slice.
+    pub fn body_str(&self) -> Result<&str, core::str::Utf8Error> {
+        core::str::from_utf8(&self.body)
+    }
+
+    /// Decodes the request body from binary `postcard` bytes bounded by
+    /// [`crate::DEFAULT_MAX_WIRE_PAYLOAD_BYTES`], rejecting trailing bytes.
+    pub fn body_postcard<T: serde::de::DeserializeOwned>(&self) -> Result<T, crate::GuestError> {
+        self.body_postcard_bounded(crate::DEFAULT_MAX_WIRE_PAYLOAD_BYTES)
+    }
+
+    /// Decodes the request body from binary `postcard` bytes bounded by `max_bytes`,
+    /// rejecting trailing bytes.
+    pub fn body_postcard_bounded<T: serde::de::DeserializeOwned>(
+        &self,
+        max_bytes: usize,
+    ) -> Result<T, crate::GuestError> {
+        crate::codec::decode_bounded(&self.body, max_bytes)
+    }
+}
+
+impl types::HttpResponseEnvelope {
+    /// Constructs a response with an explicit status code, `application/x-postcard`
+    /// content type, and raw body bytes.
+    pub fn new(status: u16, body: Vec<u8>) -> Self {
+        Self {
+            status,
+            status_text: String::new(),
+            headers: alloc::vec![types::Header {
+                name: String::from("content-type"),
+                value: String::from(crate::POSTCARD_CONTENT_TYPE),
+            }],
+            body,
+        }
+    }
+
+    /// Constructs a `200 OK` response carrying a bounded `postcard`-encoded value.
+    pub fn ok_postcard<T: serde::Serialize + ?Sized>(value: &T) -> Result<Self, crate::GuestError> {
+        Ok(Self {
+            status: 200,
+            status_text: String::new(),
+            headers: alloc::vec![types::Header {
+                name: String::from("content-type"),
+                value: String::from(crate::POSTCARD_CONTENT_TYPE),
+            }],
+            body: crate::codec::encode(value)?,
+        })
+    }
+
+    /// Creates a `200 OK` UTF-8 text response envelope.
+    pub fn text(body: impl Into<String>) -> Self {
+        Self {
+            status: 200,
+            status_text: String::new(),
+            headers: alloc::vec![types::Header {
+                name: String::from("content-type"),
+                value: String::from("text/plain;charset=UTF-8"),
+            }],
+            body: body.into().into_bytes(),
+        }
+    }
+
+    /// Creates a `200 OK` binary response envelope with `application/octet-stream` content type.
+    pub fn bytes(body: impl Into<Vec<u8>>) -> Self {
+        Self {
+            status: 200,
+            status_text: String::new(),
+            headers: alloc::vec![types::Header {
+                name: String::from("content-type"),
+                value: String::from("application/octet-stream"),
+            }],
+            body: body.into(),
+        }
+    }
+
+    /// Creates a response envelope with the given status code and empty headers and body.
+    pub fn empty(status: u16) -> Self {
+        Self {
+            status,
+            status_text: String::new(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
+    /// Creates a `404 Not Found` response envelope with empty headers and body.
+    pub fn not_found() -> Self {
+        Self {
+            status: 404,
+            status_text: String::from("Not Found"),
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
+    /// Creates a response envelope with the given status and raw body bytes (without default headers).
+    pub fn with_status(status: u16, body: Vec<u8>) -> Self {
+        Self {
+            status,
+            status_text: String::new(),
+            headers: Vec::new(),
+            body,
+        }
+    }
+
+    /// Sets the HTTP status reason phrase on this response envelope.
+    pub fn with_status_text(mut self, status_text: impl Into<String>) -> Self {
+        self.status_text = status_text.into();
+        self
+    }
+
+    /// Appends a response header to this envelope.
+    pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push(types::Header {
+            name: name.into(),
+            value: value.into(),
+        });
+        self
+    }
+
+    /// Sets or replaces the `content-type` response header (matched ASCII case-insensitively).
+    pub fn content_type(mut self, value: impl Into<String>) -> Self {
+        let value = value.into();
+        if let Some(existing) = self
+            .headers
+            .iter_mut()
+            .find(|h| h.name.eq_ignore_ascii_case("content-type"))
+        {
+            existing.value = value;
+        } else {
+            self.headers.push(types::Header {
+                name: String::from("content-type"),
+                value,
+            });
+        }
+        self
+    }
+
+    /// Encodes `value` into bounded `postcard` bytes as the response body and sets
+    /// `content-type` to `application/x-postcard`.
+    pub fn postcard_body<T: serde::Serialize + ?Sized>(
+        mut self,
+        value: &T,
+    ) -> Result<Self, crate::GuestError> {
+        self.body = crate::codec::encode(value)?;
+        Ok(self.content_type(crate::POSTCARD_CONTENT_TYPE))
+    }
+}
+
+/// Default event name prefix used for `0.2.0` HTTP routes (`http:route:<METHOD> <path>`).
+pub const HTTP_ROUTE_EVENT_PREFIX: &str = "http:route:";
+
+/// Formats the canonical `0.2.0` HTTP route event name (`http:route:<METHOD> <path>`).
+pub fn route_event_name(method: &str, path: &str) -> String {
+    crate::format!(
+        "{HTTP_ROUTE_EVENT_PREFIX}{} {path}",
+        method.to_ascii_uppercase()
+    )
+}
+
+/// Registers an HTTP route with `cordis:plugin/server@0.2.0` and binds `handler` in the O(1)
+/// guest HTTP dispatch table under [`route_event_name(method, path)`].
+#[cfg(feature = "runtime")]
+pub fn route<F>(method: &str, path: &str, handler: F) -> Result<u64, crate::GuestError>
+where
+    F: FnMut(types::HttpRequestEnvelope) -> Result<types::HttpResponseEnvelope, String>
+        + Send
+        + 'static,
+{
+    let event_name = route_event_name(method, path);
+    route_with_event(method, path, &event_name, handler)
+}
+
+/// Registers an HTTP route with `cordis:plugin/server@0.2.0` using an explicit `event_name` and
+/// binds `handler` in the O(1) guest HTTP dispatch table.
+#[cfg(feature = "runtime")]
+pub fn route_with_event<F>(
+    method: &str,
+    path: &str,
+    event_name: &str,
+    handler: F,
+) -> Result<u64, crate::GuestError>
+where
+    F: FnMut(types::HttpRequestEnvelope) -> Result<types::HttpResponseEnvelope, String>
+        + Send
+        + 'static,
+{
+    crate::runtime::register_http_route_v2(method, path, event_name, handler)
+}
+
+/// Unregisters a previously registered `0.2.0` HTTP route from both the guest O(1) dispatch table
+/// and the host `cordis:plugin/server@0.2.0` service.
+#[cfg(feature = "runtime")]
+pub fn unregister_route(route_id: u64) -> Result<bool, crate::GuestError> {
+    crate::runtime::unregister_http_route_v2(route_id)
+}
+
+/// Registers a `GET` HTTP route in the `0.2.0` guest HTTP router.
+#[cfg(feature = "runtime")]
+pub fn get<F>(path: &str, handler: F) -> Result<u64, crate::GuestError>
+where
+    F: FnMut(types::HttpRequestEnvelope) -> Result<types::HttpResponseEnvelope, String>
+        + Send
+        + 'static,
+{
+    route("GET", path, handler)
+}
+
+/// Registers a `POST` HTTP route in the `0.2.0` guest HTTP router.
+#[cfg(feature = "runtime")]
+pub fn post<F>(path: &str, handler: F) -> Result<u64, crate::GuestError>
+where
+    F: FnMut(types::HttpRequestEnvelope) -> Result<types::HttpResponseEnvelope, String>
+        + Send
+        + 'static,
+{
+    route("POST", path, handler)
+}
+
+/// Registers a `PUT` HTTP route in the `0.2.0` guest HTTP router.
+#[cfg(feature = "runtime")]
+pub fn put<F>(path: &str, handler: F) -> Result<u64, crate::GuestError>
+where
+    F: FnMut(types::HttpRequestEnvelope) -> Result<types::HttpResponseEnvelope, String>
+        + Send
+        + 'static,
+{
+    route("PUT", path, handler)
+}
+
+/// Registers a `DELETE` HTTP route in the `0.2.0` guest HTTP router.
+#[cfg(feature = "runtime")]
+pub fn delete<F>(path: &str, handler: F) -> Result<u64, crate::GuestError>
+where
+    F: FnMut(types::HttpRequestEnvelope) -> Result<types::HttpResponseEnvelope, String>
+        + Send
+        + 'static,
+{
+    route("DELETE", path, handler)
+}
+
+/// Registers a `PATCH` HTTP route in the `0.2.0` guest HTTP router.
+#[cfg(feature = "runtime")]
+pub fn patch<F>(path: &str, handler: F) -> Result<u64, crate::GuestError>
+where
+    F: FnMut(types::HttpRequestEnvelope) -> Result<types::HttpResponseEnvelope, String>
+        + Send
+        + 'static,
+{
+    route("PATCH", path, handler)
+}
+
+#[cfg(feature = "runtime")]
+fn join_route_path(prefix: &str, path: &str) -> String {
+    let trimmed_prefix = prefix.trim_end_matches('/');
+    if trimmed_prefix.is_empty() {
+        return String::from(path);
+    }
+    if path.is_empty() || path == "/" {
+        return String::from(trimmed_prefix);
+    }
+    if path.starts_with('/') {
+        crate::format!("{trimmed_prefix}{path}")
+    } else {
+        crate::format!("{trimmed_prefix}/{path}")
+    }
+}
+
+/// Lightweight `0.2.0` guest HTTP router builder backed by the runtime O(1) dispatch table.
+///
+/// Supports an optional path prefix and tracks registered route IDs for grouped cleanup.
+#[cfg(feature = "runtime")]
+#[derive(Debug, Default)]
+pub struct HttpRouter {
+    prefix: String,
+    route_ids: Vec<u64>,
+}
+
+#[cfg(feature = "runtime")]
+impl HttpRouter {
+    /// Creates a new [`HttpRouter`] with no path prefix.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a new [`HttpRouter`] that prepends `prefix` to every registered route path.
+    pub fn with_prefix(prefix: impl Into<String>) -> Self {
+        Self {
+            prefix: prefix.into(),
+            route_ids: Vec::new(),
+        }
+    }
+
+    /// Registers an HTTP route for `(method, path)` and records its host-assigned route ID.
+    pub fn route<F>(
+        &mut self,
+        method: &str,
+        path: &str,
+        handler: F,
+    ) -> Result<u64, crate::GuestError>
+    where
+        F: FnMut(types::HttpRequestEnvelope) -> Result<types::HttpResponseEnvelope, String>
+            + Send
+            + 'static,
+    {
+        let full_path = join_route_path(&self.prefix, path);
+        let id = route(method, &full_path, handler)?;
+        self.route_ids.push(id);
+        Ok(id)
+    }
+
+    /// Registers an HTTP route with an explicit `event_name` and records its route ID.
+    pub fn route_with_event<F>(
+        &mut self,
+        method: &str,
+        path: &str,
+        event_name: &str,
+        handler: F,
+    ) -> Result<u64, crate::GuestError>
+    where
+        F: FnMut(types::HttpRequestEnvelope) -> Result<types::HttpResponseEnvelope, String>
+            + Send
+            + 'static,
+    {
+        let full_path = join_route_path(&self.prefix, path);
+        let id = route_with_event(method, &full_path, event_name, handler)?;
+        self.route_ids.push(id);
+        Ok(id)
+    }
+
+    /// Registers a `GET` route under this router.
+    pub fn get<F>(&mut self, path: &str, handler: F) -> Result<u64, crate::GuestError>
+    where
+        F: FnMut(types::HttpRequestEnvelope) -> Result<types::HttpResponseEnvelope, String>
+            + Send
+            + 'static,
+    {
+        self.route("GET", path, handler)
+    }
+
+    /// Registers a `POST` route under this router.
+    pub fn post<F>(&mut self, path: &str, handler: F) -> Result<u64, crate::GuestError>
+    where
+        F: FnMut(types::HttpRequestEnvelope) -> Result<types::HttpResponseEnvelope, String>
+            + Send
+            + 'static,
+    {
+        self.route("POST", path, handler)
+    }
+
+    /// Registers a `PUT` route under this router.
+    pub fn put<F>(&mut self, path: &str, handler: F) -> Result<u64, crate::GuestError>
+    where
+        F: FnMut(types::HttpRequestEnvelope) -> Result<types::HttpResponseEnvelope, String>
+            + Send
+            + 'static,
+    {
+        self.route("PUT", path, handler)
+    }
+
+    /// Registers a `DELETE` route under this router.
+    pub fn delete<F>(&mut self, path: &str, handler: F) -> Result<u64, crate::GuestError>
+    where
+        F: FnMut(types::HttpRequestEnvelope) -> Result<types::HttpResponseEnvelope, String>
+            + Send
+            + 'static,
+    {
+        self.route("DELETE", path, handler)
+    }
+
+    /// Registers a `PATCH` route under this router.
+    pub fn patch<F>(&mut self, path: &str, handler: F) -> Result<u64, crate::GuestError>
+    where
+        F: FnMut(types::HttpRequestEnvelope) -> Result<types::HttpResponseEnvelope, String>
+            + Send
+            + 'static,
+    {
+        self.route("PATCH", path, handler)
+    }
+
+    /// Unregisters a single route ID and removes it from this router's tracked list.
+    pub fn unregister_route(&mut self, route_id: u64) -> Result<bool, crate::GuestError> {
+        self.route_ids.retain(|&id| id != route_id);
+        unregister_route(route_id)
+    }
+
+    /// Returns the slice of route IDs registered through this router.
+    pub fn route_ids(&self) -> &[u64] {
+        &self.route_ids
+    }
+
+    /// Unregisters every route registered through this router and clears its tracked list.
+    pub fn unregister_all(&mut self) -> Result<(), crate::GuestError> {
+        let ids = core::mem::take(&mut self.route_ids);
+        let mut first_err = None;
+        for id in ids {
+            if let Err(err) = unregister_route(id)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Maximum nesting depth permitted while traversing arena-indexed [`types::ConfigEntry`] trees.
 ///
 /// Prevents stack overflow or infinite loops when decoding cyclic or excessively deep config arenas.
@@ -1998,17 +2432,23 @@ pub trait CordisPluginV2 {
     }
 
     /// Handles an incoming typed HTTP request routed via `cordis:plugin/server@0.2.0`.
+    ///
+    /// Defaults to dispatching O(1) handlers registered via [`route`], [`get`], [`post`], [`put`],
+    /// [`delete`], [`patch`], or [`HttpRouter`], returning `404 Not Found` when unregistered or
+    /// when `feature = "runtime"` is disabled.
     fn on_http_request(
         event_name: &str,
         request: types::HttpRequestEnvelope,
     ) -> Result<types::HttpResponseEnvelope, String> {
-        let _ = (event_name, request);
-        Ok(types::HttpResponseEnvelope {
-            status: 404,
-            status_text: String::from("Not Found"),
-            headers: Vec::new(),
-            body: Vec::new(),
-        })
+        #[cfg(feature = "runtime")]
+        {
+            crate::runtime::dispatch_http_request(event_name, request)
+        }
+        #[cfg(not(feature = "runtime"))]
+        {
+            let _ = (event_name, request);
+            Ok(types::HttpResponseEnvelope::not_found())
+        }
     }
 
     /// Handles an incoming typed filesystem watch event routed via `cordis:plugin/fs@0.2.0`.

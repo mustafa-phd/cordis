@@ -16,7 +16,18 @@ pub const ENCODE_SCRATCH_MAX_RETAINED_CAPACITY: usize = 4 * 1024;
 const DISPATCH_IDS_MAX_RETAINED_CAPACITY: usize = 512;
 
 type EventHandler = Box<dyn FnMut(&[u8]) -> Result<Vec<u8>, String> + Send>;
+type HttpHandler = Box<
+    dyn FnMut(
+            crate::v2::types::HttpRequestEnvelope,
+        ) -> Result<crate::v2::types::HttpResponseEnvelope, String>
+        + Send,
+>;
 type DisposeCallback = Box<dyn FnOnce() + Send>;
+
+struct HttpRouteEntry {
+    route_id: u64,
+    handler: Option<HttpHandler>,
+}
 
 struct EventList {
     head: u64,
@@ -33,6 +44,8 @@ struct HandlerNode {
 struct RuntimeState {
     nodes: HashMap<u64, HandlerNode>,
     event_lists: HashMap<String, EventList>,
+    http_routes: HashMap<String, HttpRouteEntry>,
+    http_route_ids: HashMap<u64, String>,
     disposers: Vec<DisposeCallback>,
     dispatch_ids_scratch: Vec<u64>,
 }
@@ -42,9 +55,55 @@ impl RuntimeState {
         Self {
             nodes: HashMap::new(),
             event_lists: HashMap::new(),
+            http_routes: HashMap::new(),
+            http_route_ids: HashMap::new(),
             disposers: Vec::new(),
             dispatch_ids_scratch: Vec::new(),
         }
+    }
+
+    fn insert_http_route(&mut self, route_id: u64, event_name: &str, handler: HttpHandler) {
+        if let Some(old_event) = self.http_route_ids.remove(&route_id)
+            && old_event != event_name
+            && self
+                .http_routes
+                .get(&old_event)
+                .is_some_and(|entry| entry.route_id == route_id)
+        {
+            self.http_routes.remove(&old_event);
+        }
+
+        if let Some(previous) = self.http_routes.insert(
+            event_name.to_string(),
+            HttpRouteEntry {
+                route_id,
+                handler: Some(handler),
+            },
+        ) {
+            self.http_route_ids.remove(&previous.route_id);
+        }
+
+        self.http_route_ids.insert(route_id, event_name.to_string());
+    }
+
+    fn unlink_http_route(&mut self, route_id: u64) -> bool {
+        let Some(event_name) = self.http_route_ids.remove(&route_id) else {
+            return false;
+        };
+        if self
+            .http_routes
+            .get(&event_name)
+            .is_some_and(|entry| entry.route_id == route_id)
+        {
+            self.http_routes.remove(&event_name);
+        }
+        true
+    }
+
+    fn take_http_handler(&mut self, event_name: &str) -> Option<(u64, HttpHandler)> {
+        let entry = self.http_routes.get_mut(event_name)?;
+        let handler = entry.handler.take()?;
+        Some((entry.route_id, handler))
     }
 
     fn unlink(&mut self, subscription_id: u64) -> bool {
@@ -352,6 +411,35 @@ pub(crate) fn emit_v2<T: Serialize + ?Sized>(
     emit_with(event_name, value, crate::v2::events::emit)
 }
 
+pub(crate) fn register_http_route_v2<F>(
+    method: &str,
+    path: &str,
+    event_name: &str,
+    handler: F,
+) -> Result<u64, GuestError>
+where
+    F: FnMut(
+            crate::v2::types::HttpRequestEnvelope,
+        ) -> Result<crate::v2::types::HttpResponseEnvelope, String>
+        + Send
+        + 'static,
+{
+    let route_id =
+        crate::v2::server::register_route(method, path, event_name).map_err(GuestError::Host)?;
+    let erased: HttpHandler = Box::new(handler);
+    state_cell::with_state(|state| {
+        state.insert_http_route(route_id, event_name, erased);
+    });
+    Ok(route_id)
+}
+
+pub(crate) fn unregister_http_route_v2(route_id: u64) -> Result<bool, GuestError> {
+    state_cell::with_state(|state| {
+        state.unlink_http_route(route_id);
+    });
+    crate::v2::server::unregister_route(route_id).map_err(GuestError::Host)
+}
+
 /// Invokes a host RPC service method declared in `Inject` with `postcard` framing.
 pub fn call_service<Req, Res>(
     service_name: &str,
@@ -453,6 +541,33 @@ pub fn dispatch_event(event_name: &str, payload: &[u8]) -> Result<Vec<u8>, Strin
     }
 }
 
+/// Dispatches an incoming `0.2.0` HTTP request to the handler registered for `event_name` in
+/// O(1) lookup time, returning `404 Not Found` when no route handler is registered.
+#[doc(hidden)]
+pub fn dispatch_http_request(
+    event_name: &str,
+    request: crate::v2::types::HttpRequestEnvelope,
+) -> Result<crate::v2::types::HttpResponseEnvelope, String> {
+    let Some((route_id, mut handler)) =
+        state_cell::with_state(|state| state.take_http_handler(event_name))
+    else {
+        return Ok(crate::v2::types::HttpResponseEnvelope::not_found());
+    };
+
+    let result = handler(request);
+
+    // Restore handler only if this route was not unregistered or replaced during its own execution.
+    state_cell::with_state(|state| {
+        if let Some(entry) = state.http_routes.get_mut(event_name)
+            && entry.route_id == route_id
+        {
+            entry.handler = Some(handler);
+        }
+    });
+
+    result
+}
+
 fn run_disposers_with<U>(mut unsubscribe_fn: U) -> Result<(), String>
 where
     U: FnMut(u64) -> Result<(), String>,
@@ -482,9 +597,19 @@ pub fn run_disposers() -> Result<(), String> {
 }
 
 /// Unsubscribes all active `0.2.0` host subscriptions via `cordis:plugin/events@0.2.0`,
-/// clears local event tables, and executes `on_dispose` callbacks in LIFO order.
+/// unregisters all active HTTP routes via `cordis:plugin/server@0.2.0`, clears local dispatch
+/// tables, and executes `on_dispose` callbacks in LIFO order.
 #[doc(hidden)]
 pub fn run_disposers_v2() -> Result<(), String> {
+    let active_route_ids: Vec<u64> =
+        state_cell::with_state(|state| state.http_route_ids.keys().copied().collect());
+    for route_id in active_route_ids {
+        let _ = crate::v2::server::unregister_route(route_id);
+    }
+    state_cell::with_state(|state| {
+        state.http_routes.clear();
+        state.http_route_ids.clear();
+    });
     run_disposers_with(crate::v2::events::unsubscribe)
 }
 
