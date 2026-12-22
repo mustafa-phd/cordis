@@ -920,3 +920,171 @@ fn auth_builders_set_headers_support_utf8_overrides_and_reject_invalid_inputs() 
         assert!(!err.to_string().contains("pw_secret"));
     }
 }
+
+#[test]
+fn request_config_params_and_query_builders_serialize_and_encode_once() {
+    use std::collections::BTreeMap;
+
+    use serde::Serialize;
+
+    use cordis_http::error::HttpErrorCode;
+
+    #[derive(Serialize)]
+    enum SortOrder {
+        Asc,
+    }
+
+    #[derive(Serialize)]
+    struct SearchQuery {
+        q: String,
+        page: u32,
+        active: bool,
+        sort: SortOrder,
+        optional_some: Option<&'static str>,
+        optional_none: Option<&'static str>,
+    }
+
+    #[derive(Serialize)]
+    struct ExtraQuery {
+        cursor: &'static str,
+    }
+
+    let search = SearchQuery {
+        q: "hello world & a=b %20+?#世界".to_owned(),
+        page: 2,
+        active: true,
+        sort: SortOrder::Asc,
+        optional_some: Some("yes"),
+        optional_none: None,
+    };
+
+    let mut map: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+    map.insert("filter", Some("a=1&b=2"));
+    map.insert("omitted", None);
+
+    let seq = [
+        ("tag", Some("rust")),
+        ("skip", None),
+        ("tag", Some("http 100%")),
+    ];
+
+    let req = RequestConfig::new()
+        .param("first", "1")
+        .params([("batch_a", "a b"), ("batch_b", "x&y=z")])
+        .query(&search)
+        .unwrap()
+        .query(&map)
+        .unwrap()
+        .query(&seq)
+        .unwrap()
+        .query(&ExtraQuery { cursor: "next%2F1" })
+        .unwrap();
+
+    let url = resolve_url(
+        "https://api.example.com/search?existing=keep",
+        None,
+        &req.params,
+        false,
+    )
+    .unwrap();
+
+    // Verify existing query parameter is preserved and all new pairs appear in call order,
+    // with Option::None omitted and special characters decoded back identically (no double-encoding).
+    let decoded_pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    assert_eq!(
+        decoded_pairs,
+        vec![
+            ("existing".to_owned(), "keep".to_owned()),
+            ("first".to_owned(), "1".to_owned()),
+            ("batch_a".to_owned(), "a b".to_owned()),
+            ("batch_b".to_owned(), "x&y=z".to_owned()),
+            ("q".to_owned(), "hello world & a=b %20+?#世界".to_owned()),
+            ("page".to_owned(), "2".to_owned()),
+            ("active".to_owned(), "true".to_owned()),
+            ("sort".to_owned(), "Asc".to_owned()),
+            ("optional_some".to_owned(), "yes".to_owned()),
+            ("filter".to_owned(), "a=1&b=2".to_owned()),
+            ("tag".to_owned(), "rust".to_owned()),
+            ("tag".to_owned(), "http 100%".to_owned()),
+            ("cursor".to_owned(), "next%2F1".to_owned()),
+        ]
+    );
+
+    // Ensure '%' was encoded once (%2520, not double-encoded %252520).
+    let raw_query = url.query().unwrap();
+    assert!(raw_query.contains("%2520"), "unexpected query: {raw_query}");
+    assert!(
+        !raw_query.contains("%252520"),
+        "query must not double-encode: {raw_query}"
+    );
+    assert!(
+        raw_query.contains("cursor=next%252F1"),
+        "unexpected cursor encoding: {raw_query}"
+    );
+
+    // Invalid top-level query types propagate ConfigError.
+    for err in [
+        RequestConfig::new().query(&"bare-string").err().unwrap(),
+        RequestConfig::new().query(&42u32).err().unwrap(),
+        RequestConfig::new().query(&true).err().unwrap(),
+    ] {
+        assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
+    }
+
+    // Nested struct values in query propagate ConfigError.
+    #[derive(Serialize)]
+    struct NestedInner {
+        x: u32,
+    }
+    #[derive(Serialize)]
+    struct NestedQuery {
+        inner: NestedInner,
+    }
+    let nested_err = RequestConfig::new()
+        .query(&NestedQuery {
+            inner: NestedInner { x: 1 },
+        })
+        .err()
+        .unwrap();
+    assert_eq!(nested_err.code(), Some(HttpErrorCode::ConfigError));
+}
+
+#[test]
+fn request_config_json_builder_serializes_payload_and_propagates_errors() {
+    use serde::{Deserialize, Serialize, Serializer};
+
+    use cordis_http::body::decode_json_bytes;
+    use cordis_http::error::HttpErrorCode;
+
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct CreateItem {
+        id: u64,
+        title: String,
+        tags: Vec<String>,
+    }
+
+    let payload = CreateItem {
+        id: 7,
+        title: "cordis-http".to_owned(),
+        tags: vec!["fast".to_owned(), "typed".to_owned()],
+    };
+
+    let req = RequestConfig::new().json(&payload).unwrap();
+    let (content_type, bytes) = req.body.encode_buffered().unwrap();
+    assert_eq!(content_type, Some("application/json"));
+    let decoded: CreateItem = decode_json_bytes(&bytes).unwrap();
+    assert_eq!(decoded, payload);
+
+    struct FailingPayload;
+    impl Serialize for FailingPayload {
+        fn serialize<S: Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("boom"))
+        }
+    }
+
+    let err = RequestConfig::new().json(&FailingPayload).err().unwrap();
+    assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
+}

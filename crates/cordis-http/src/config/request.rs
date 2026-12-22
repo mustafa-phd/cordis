@@ -5,7 +5,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::body::RequestBody;
+use crate::body::{RequestBody, encode_query_pairs};
 use crate::cookie::CookieStore;
 use crate::error::HttpError;
 use crate::events::AbortSignal;
@@ -132,6 +132,25 @@ impl RequestConfig {
         self
     }
 
+    /// Appends an iterator of `(key, value)` query parameters to the request URL.
+    pub fn params<I, K, V>(mut self, pairs: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        self.params
+            .extend(pairs.into_iter().map(|(k, v)| (k.into(), Some(v.into()))));
+        self
+    }
+
+    /// Serializes a `serde::Serialize` struct, map, or sequence of `(key, value)` pairs
+    /// and appends the resulting query parameters to the request URL.
+    pub fn query<T: Serialize + ?Sized>(mut self, value: &T) -> Result<Self, HttpError> {
+        encode_query_pairs(value, &mut self.params)?;
+        Ok(self)
+    }
+
     pub fn timeout(mut self, timeout_ms: u64) -> Self {
         self.config.timeout = Some(timeout_ms);
         self
@@ -210,6 +229,12 @@ impl RequestConfig {
     pub fn multipart(mut self, form: MultipartForm) -> Self {
         self.body = form.into();
         self
+    }
+
+    /// Sets the request body to an `application/json` payload serialized from `value`.
+    pub fn json<T: Serialize + ?Sized>(mut self, value: &T) -> Result<Self, HttpError> {
+        self.body = RequestBody::json(value)?;
+        Ok(self)
     }
 
     /// Sets the request body to an `application/x-www-form-urlencoded` payload serialized from `value`.

@@ -76,6 +76,10 @@ impl Stream for ResponseStream {
     }
 }
 
+/// Maximum upfront buffer capacity pre-allocated from a server-supplied `Content-Length` header
+/// when accumulating multi-chunk response streams (1 MiB).
+const MAX_BODY_PREALLOC_BYTES: usize = 1024 * 1024;
+
 #[doc(hidden)]
 #[inline]
 pub fn multi_chunk_capacity(
@@ -83,12 +87,11 @@ pub fn multi_chunk_capacity(
     max_body_bytes: Option<usize>,
     initial_len: usize,
 ) -> usize {
-    let declared = declared_content_length
-        .and_then(|n| usize::try_from(n).ok())
-        .map(|n| match max_body_bytes {
-            Some(limit) => n.min(limit),
-            None => n,
-        });
+    let cap = match max_body_bytes {
+        Some(limit) => limit.min(MAX_BODY_PREALLOC_BYTES),
+        None => MAX_BODY_PREALLOC_BYTES,
+    };
+    let declared = declared_content_length.map(|n| n.min(cap as u64) as usize);
     declared.unwrap_or(initial_len).max(initial_len)
 }
 

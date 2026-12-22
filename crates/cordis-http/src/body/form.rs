@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt;
 
 use serde::Serialize;
@@ -21,6 +22,22 @@ impl serde::ser::Error for FormSerError {
     }
 }
 
+trait PairSink {
+    fn append_pair(&mut self, key: Cow<'_, str>, value: String);
+}
+
+impl PairSink for url::form_urlencoded::Serializer<'static, String> {
+    fn append_pair(&mut self, key: Cow<'_, str>, value: String) {
+        self.append_pair(&key, &value);
+    }
+}
+
+impl PairSink for Vec<(String, Option<String>)> {
+    fn append_pair(&mut self, key: Cow<'_, str>, value: String) {
+        self.push((key.into_owned(), Some(value)));
+    }
+}
+
 /// Encodes a `serde::Serialize` struct, map, or sequence of `(key, value)` pairs into
 /// `application/x-www-form-urlencoded` bytes using `url::form_urlencoded`.
 pub(super) fn encode_form_urlencoded<T: Serialize + ?Sized>(
@@ -33,19 +50,33 @@ pub(super) fn encode_form_urlencoded<T: Serialize + ?Sized>(
     Ok(ser.finish())
 }
 
-struct FormTopLevelSerializer<'a> {
-    ser: &'a mut url::form_urlencoded::Serializer<'static, String>,
+/// Encodes a `serde::Serialize` struct, map, or sequence of `(key, value)` pairs into
+/// unencoded `(key, Some(value))` query parameter entries appended to `out`.
+pub(crate) fn encode_query_pairs<T: Serialize + ?Sized>(
+    value: &T,
+    out: &mut Vec<(String, Option<String>)>,
+) -> Result<(), HttpError> {
+    let start_len = out.len();
+    if let Err(e) = value.serialize(FormTopLevelSerializer { ser: out }) {
+        out.truncate(start_len);
+        return Err(HttpError::config_error(format!("query encode failed: {e}")));
+    }
+    Ok(())
 }
 
-impl<'a> serde::Serializer for FormTopLevelSerializer<'a> {
+struct FormTopLevelSerializer<'a, S: PairSink> {
+    ser: &'a mut S,
+}
+
+impl<'a, S: PairSink> serde::Serializer for FormTopLevelSerializer<'a, S> {
     type Ok = ();
     type Error = FormSerError;
-    type SerializeSeq = FormSeqSerializer<'a>;
-    type SerializeTuple = FormSeqSerializer<'a>;
+    type SerializeSeq = FormSeqSerializer<'a, S>;
+    type SerializeTuple = FormSeqSerializer<'a, S>;
     type SerializeTupleStruct = serde::ser::Impossible<(), FormSerError>;
     type SerializeTupleVariant = serde::ser::Impossible<(), FormSerError>;
-    type SerializeMap = FormMapSerializer<'a>;
-    type SerializeStruct = FormStructSerializer<'a>;
+    type SerializeMap = FormMapSerializer<'a, S>;
+    type SerializeStruct = FormStructSerializer<'a, S>;
     type SerializeStructVariant = serde::ser::Impossible<(), FormSerError>;
 
     fn serialize_bool(self, _: bool) -> Result<(), Self::Error> {
@@ -210,11 +241,11 @@ impl<'a> serde::Serializer for FormTopLevelSerializer<'a> {
     }
 }
 
-struct FormStructSerializer<'a> {
-    ser: &'a mut url::form_urlencoded::Serializer<'static, String>,
+struct FormStructSerializer<'a, S: PairSink> {
+    ser: &'a mut S,
 }
 
-impl serde::ser::SerializeStruct for FormStructSerializer<'_> {
+impl<S: PairSink> serde::ser::SerializeStruct for FormStructSerializer<'_, S> {
     type Ok = ();
     type Error = FormSerError;
 
@@ -224,7 +255,7 @@ impl serde::ser::SerializeStruct for FormStructSerializer<'_> {
         value: &T,
     ) -> Result<(), Self::Error> {
         if let Some(val) = value.serialize(FormScalarSerializer)? {
-            self.ser.append_pair(key, &val);
+            self.ser.append_pair(Cow::Borrowed(key), val);
         }
         Ok(())
     }
@@ -234,12 +265,12 @@ impl serde::ser::SerializeStruct for FormStructSerializer<'_> {
     }
 }
 
-struct FormMapSerializer<'a> {
-    ser: &'a mut url::form_urlencoded::Serializer<'static, String>,
+struct FormMapSerializer<'a, S: PairSink> {
+    ser: &'a mut S,
     pending_key: Option<String>,
 }
 
-impl serde::ser::SerializeMap for FormMapSerializer<'_> {
+impl<S: PairSink> serde::ser::SerializeMap for FormMapSerializer<'_, S> {
     type Ok = ();
     type Error = FormSerError;
 
@@ -253,7 +284,7 @@ impl serde::ser::SerializeMap for FormMapSerializer<'_> {
             return Err(FormSerError("missing form map key".into()));
         };
         if let Some(val) = value.serialize(FormScalarSerializer)? {
-            self.ser.append_pair(&key, &val);
+            self.ser.append_pair(Cow::Owned(key), val);
         }
         Ok(())
     }
@@ -263,11 +294,11 @@ impl serde::ser::SerializeMap for FormMapSerializer<'_> {
     }
 }
 
-struct FormSeqSerializer<'a> {
-    ser: &'a mut url::form_urlencoded::Serializer<'static, String>,
+struct FormSeqSerializer<'a, S: PairSink> {
+    ser: &'a mut S,
 }
 
-impl serde::ser::SerializeSeq for FormSeqSerializer<'_> {
+impl<S: PairSink> serde::ser::SerializeSeq for FormSeqSerializer<'_, S> {
     type Ok = ();
     type Error = FormSerError;
 
@@ -280,7 +311,7 @@ impl serde::ser::SerializeSeq for FormSeqSerializer<'_> {
     }
 }
 
-impl serde::ser::SerializeTuple for FormSeqSerializer<'_> {
+impl<S: PairSink> serde::ser::SerializeTuple for FormSeqSerializer<'_, S> {
     type Ok = ();
     type Error = FormSerError;
 
@@ -293,15 +324,15 @@ impl serde::ser::SerializeTuple for FormSeqSerializer<'_> {
     }
 }
 
-struct FormPairSerializer<'a> {
-    ser: &'a mut url::form_urlencoded::Serializer<'static, String>,
+struct FormPairSerializer<'a, S: PairSink> {
+    ser: &'a mut S,
 }
 
-impl<'a> serde::Serializer for FormPairSerializer<'a> {
+impl<'a, S: PairSink> serde::Serializer for FormPairSerializer<'a, S> {
     type Ok = ();
     type Error = FormSerError;
     type SerializeSeq = serde::ser::Impossible<(), FormSerError>;
-    type SerializeTuple = FormTuplePairSerializer<'a>;
+    type SerializeTuple = FormTuplePairSerializer<'a, S>;
     type SerializeTupleStruct = serde::ser::Impossible<(), FormSerError>;
     type SerializeTupleVariant = serde::ser::Impossible<(), FormSerError>;
     type SerializeMap = serde::ser::Impossible<(), FormSerError>;
@@ -487,14 +518,14 @@ impl<'a> serde::Serializer for FormPairSerializer<'a> {
     }
 }
 
-struct FormTuplePairSerializer<'a> {
-    ser: &'a mut url::form_urlencoded::Serializer<'static, String>,
+struct FormTuplePairSerializer<'a, S: PairSink> {
+    ser: &'a mut S,
     key: Option<String>,
     value: Option<String>,
     index: usize,
 }
 
-impl serde::ser::SerializeTuple for FormTuplePairSerializer<'_> {
+impl<S: PairSink> serde::ser::SerializeTuple for FormTuplePairSerializer<'_, S> {
     type Ok = ();
     type Error = FormSerError;
 
@@ -514,7 +545,7 @@ impl serde::ser::SerializeTuple for FormTuplePairSerializer<'_> {
 
     fn end(self) -> Result<(), Self::Error> {
         if let (Some(k), Some(v)) = (self.key, self.value) {
-            self.ser.append_pair(&k, &v);
+            self.ser.append_pair(Cow::Owned(k), v);
         }
         Ok(())
     }
