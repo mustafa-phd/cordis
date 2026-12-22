@@ -14,7 +14,8 @@ pub use ntex_service::CloseOnDrop;
 pub use ntex_service::accept_ntex_websocket;
 pub(crate) use ntex_service::accept_ntex_websocket_with_shutdown;
 pub use types::{
-    DEFAULT_WS_SEND_QUEUE_CAPACITY, ServerWebSocket, WsConfig, WsMessage, WsReadyState, WsSendError,
+    DEFAULT_WS_RECV_QUEUE_CAPACITY, DEFAULT_WS_SEND_QUEUE_CAPACITY, ServerWebSocket, WsConfig,
+    WsMessage, WsReadyState, WsSendError,
 };
 #[doc(hidden)]
 pub use types::{WsControlCommand, WsDataCommand};
