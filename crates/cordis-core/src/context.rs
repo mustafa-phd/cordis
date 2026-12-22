@@ -1,5 +1,6 @@
 //! Scoped `Context`, isolation realms, intercept stacks, and graceful 3-phase shutdown.
 
+use crate::catch_async_res;
 use crate::component::{Component, ComponentRegistry, ComponentRegistryInner, Inject};
 use crate::diagnostics::DependencyGraphSnapshot;
 use crate::error::{AccessError, AggregateError, CoreError, FiberError};
@@ -12,17 +13,16 @@ use crate::fiber::{
 use crate::lock::{lock, read};
 use crate::service::{Scoped, Service, ServiceRegistry, ServiceRegistryInner};
 use arc_swap::ArcSwap;
-use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::any::{Any, TypeId};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::Future;
-use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::task::{Poll, Waker};
+use std::thread::LocalKey;
 use std::time::Duration;
 
 pub const DEFAULT_APPLY_TIMEOUT: Duration = Duration::from_millis(10_000);
@@ -46,94 +46,31 @@ pub(crate) struct TimeoutConfig {
     pub(crate) dispose_timeout: Option<Duration>,
 }
 impl Default for TimeoutConfig {
-    fn default() -> Self {
-        Self {
-            apply_timeout: Some(DEFAULT_APPLY_TIMEOUT),
-            dispose_timeout: Some(DEFAULT_DISPOSE_TIMEOUT),
-        }
-    }
-}
-
-struct HookSlot<F> {
-    generation: u64,
-    seq: u64,
-    hook: Option<F>,
+    methods! { fn default() -> Self => Self { apply_timeout: Some(DEFAULT_APPLY_TIMEOUT), dispose_timeout: Some(DEFAULT_DISPOSE_TIMEOUT) }; }
 }
 
 struct HookList<F> {
-    slots: Vec<HookSlot<F>>,
+    slots: Vec<(u64, u64, Option<F>)>,
     free: Vec<usize>,
     next_seq: u64,
 }
-
 impl<F> Default for HookList<F> {
-    fn default() -> Self {
-        Self {
-            slots: Vec::new(),
-            free: Vec::new(),
-            next_seq: 0,
-        }
-    }
+    methods! { fn default() -> Self => Self { slots: Vec::new(), free: Vec::new(), next_seq: 0 }; }
 }
-
 impl<F> HookList<F> {
-    fn insert(&mut self, hook: F) -> (usize, u64) {
-        let seq = self.next_seq;
-        self.next_seq += 1;
-        if let Some(idx) = self.free.pop() {
-            let slot = &mut self.slots[idx];
-            slot.generation = slot.generation.wrapping_add(1);
-            slot.seq = seq;
-            slot.hook = Some(hook);
-            (idx, slot.generation)
-        } else {
-            let idx = self.slots.len();
-            self.slots.push(HookSlot {
-                generation: 1,
-                seq,
-                hook: Some(hook),
-            });
-            (idx, 1)
-        }
-    }
-
-    fn remove(&mut self, idx: usize, generation: u64) -> bool {
-        if let Some(slot) = self.slots.get_mut(idx)
-            && slot.generation == generation
-            && slot.hook.is_some()
-        {
-            slot.hook = None;
-            slot.generation = slot.generation.wrapping_add(1);
-            self.free.push(idx);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn drain_ordered(&mut self, fifo: bool) -> Vec<F> {
-        let mut items: Vec<(u64, F)> = Vec::new();
-        for (idx, slot) in self.slots.iter_mut().enumerate() {
-            if let Some(hook) = slot.hook.take() {
-                slot.generation = slot.generation.wrapping_add(1);
-                self.free.push(idx);
-                items.push((slot.seq, hook));
-            }
-        }
-        if fifo {
-            items.sort_unstable_by_key(|(seq, _)| *seq);
-        } else {
-            items.sort_unstable_by(|(a, _), (b, _)| b.cmp(a));
-        }
-        items.into_iter().map(|(_, f)| f).collect()
-    }
-
-    fn drain_fifo(&mut self) -> Vec<F> {
-        self.drain_ordered(true)
-    }
-
-    fn drain_lifo(&mut self) -> Vec<F> {
-        self.drain_ordered(false)
+    methods! {
+        fn insert(&mut self, hook: F) -> (usize, u64) => {
+            let seq = self.next_seq;
+            self.next_seq += 1;
+            if let Some(idx) = self.free.pop() { let s = &mut self.slots[idx]; s.0 = s.0.wrapping_add(1); s.1 = seq; s.2 = Some(hook); (idx, s.0) }
+            else { let idx = self.slots.len(); self.slots.push((1, seq, Some(hook))); (idx, 1) }
+        };
+        fn remove(&mut self, idx: usize, generation: u64) -> bool => if let Some(s) = self.slots.get_mut(idx) && s.0 == generation && s.2.is_some() { s.2 = None; s.0 = s.0.wrapping_add(1); self.free.push(idx); true } else { false };
+        fn drain_ordered(&mut self, fifo: bool) -> Vec<F> => {
+            let mut items: Vec<(u64, F)> = self.slots.iter_mut().enumerate().filter_map(|(idx, s)| s.2.take().map(|h| { s.0 = s.0.wrapping_add(1); self.free.push(idx); (s.1, h) })).collect();
+            if fifo { items.sort_unstable_by_key(|(seq, _)| *seq); } else { items.sort_unstable_by(|(a, _), (b, _)| b.cmp(a)); }
+            items.into_iter().map(|(_, f)| f).collect()
+        };
     }
 }
 
@@ -147,13 +84,11 @@ enum PhaseRunState {
     Running { waiters: Vec<Waker> },
     Completed(Result<(), CoreError>),
 }
-
 pub(crate) struct ShutdownState {
     before_shutdown: HookList<ShutdownHookFn>,
     on_shutdown: HookList<ShutdownHookFn>,
     run_state: PhaseRunState,
 }
-
 pub(crate) struct BootstrapState {
     hooks: HookList<BootstrapHookFn>,
     run_state: PhaseRunState,
@@ -194,11 +129,7 @@ pub struct Context {
     inner: Arc<ContextInner>,
 }
 impl_default_new!(Context);
-impl_debug_fmt!(Context, |self, f| f
-    .debug_struct("Context")
-    .field("fiber_id", &self.inner.fiber.id())
-    .field("generation", &self.inner.generation)
-    .finish());
+impl_debug_fmt!(Context, |self, f| => f.debug_struct("Context").field("fiber_id", &self.inner.fiber.id()).field("generation", &self.inner.generation).finish());
 
 impl Context {
     methods! {
@@ -215,18 +146,14 @@ impl Context {
         pub(crate) fn realm_of_or_init_typed(&self, name: &str, type_id: TypeId) -> RealmId => self.realm_of_or_init_opt(name, Some(type_id));
         fn realm_of_or_init_opt(&self, name: &str, type_id: Option<TypeId>) -> RealmId => {
             if !self.inner.isolate_named.is_empty() && let Some((r, _)) = self.inner.isolate_named.get(name) { return *r; }
-            {
-                let snap = self.inner.root.default_realms.load();
-                if let Some(&r) = snap.by_name.get(name) && type_id.is_none_or(|tid| snap.by_type.get(&tid) == Some(&r)) { return r; }
-            }
-            let _guard = lock(&self.inner.root.default_realms_write);
+            { let s = self.inner.root.default_realms.load(); if let Some(&r) = s.by_name.get(name) && type_id.is_none_or(|t| s.by_type.get(&t) == Some(&r)) { return r; } }
+            let _g = lock(&self.inner.root.default_realms_write);
             let cur = self.inner.root.default_realms.load();
             let existing = cur.by_name.get(name).copied();
-            if let Some(r) = existing && type_id.is_none_or(|tid| cur.by_type.get(&tid) == Some(&r)) { return r; }
-            let mut next = (**cur).clone();
-            let realm = existing.unwrap_or_default();
+            if let Some(r) = existing && type_id.is_none_or(|t| cur.by_type.get(&t) == Some(&r)) { return r; }
+            let (mut next, realm) = ((**cur).clone(), existing.unwrap_or_default());
             next.by_name.entry(name.to_owned()).or_insert(realm);
-            if let Some(tid) = type_id { next.by_type.insert(tid, realm); }
+            if let Some(t) = type_id { next.by_type.insert(t, realm); }
             self.inner.root.default_realms.store(Arc::new(next));
             realm
         };
@@ -282,191 +209,35 @@ impl Context {
         pub fn on_shutdown[F: FnOnce(Option<&str>) -> Fut + Send + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static](&self, hook: F) -> Result<Disposable, CoreError> => self.register_shutdown_hook(false, Box::new(move |s| Box::pin(hook(s))));
         fn register_shutdown_hook(&self, before: bool, hook: ShutdownHookFn) -> Result<Disposable, CoreError> => { let owner = self.use_site(); let root = Arc::clone(&owner.inner.root); let label = if before { "ctx.before_shutdown()" } else { "ctx.on_shutdown()" }; owner.fiber().effect_in_context(&owner, move || { let (idx, generation) = { let mut st = lock(&root.shutdown); (if before { &mut st.before_shutdown } else { &mut st.on_shutdown }).insert(hook) }; let root_d = Arc::clone(&root); Ok(EffectOutput::sync(move || { let mut st = lock(&root_d.shutdown); (if before { &mut st.before_shutdown } else { &mut st.on_shutdown }).remove(idx, generation); Ok(()) })) }, Some(label)) };
     }
-
-    pub async fn bootstrap(&self) -> Result<(), CoreError> {
-        let dur = read(&self.inner.root.timeouts).apply_timeout;
-        self.bootstrap_with_timeout(dur).await
-    }
-
-    pub async fn bootstrap_with_timeout(&self, timeout: Option<Duration>) -> Result<(), CoreError> {
-        let root = Arc::clone(&self.inner.root);
-        let root_id = std::ptr::from_ref(root.as_ref()) as usize;
-        let should_run = {
-            let mut st = lock(&root.bootstrap);
-            match &st.run_state {
-                PhaseRunState::Idle => {
-                    st.run_state = PhaseRunState::Running {
-                        waiters: Vec::new(),
-                    };
-                    true
-                }
-                PhaseRunState::Running { .. } => false,
-                PhaseRunState::Completed(res) => return res.clone(),
-            }
+    async_methods! {
+        pub async fn bootstrap(&self) -> Result<(), CoreError> => { let dur = read(&self.inner.root.timeouts).apply_timeout; self.bootstrap_with_timeout(dur).await };
+        pub async fn bootstrap_with_timeout(&self, timeout: Option<Duration>) -> Result<(), CoreError> => {
+            let (root, root_c, ctx) = (Arc::clone(&self.inner.root), Arc::clone(&self.inner.root), self.clone());
+            run_single_flight(&root, &root.bootstrap, |s| &mut s.run_state, &ACTIVE_BOOTSTRAP_ROOTS, "bootstrap", async move {
+                ctx.flush().await;
+                let errs = Arc::new(Mutex::new(Vec::new()));
+                let errs_c = Arc::clone(&errs);
+                let timed_out = run_with_deadline(timeout, async move { loop { let hooks = lock(&root_c.bootstrap).hooks.drain_ordered(true); if hooks.is_empty() { break; } for h in hooks { if let Err(e) = catch_async_res("bootstrap", h).await { lock(&errs_c).push(e.to_string()); } } } }).await.err();
+                let mut errors = std::mem::take(&mut *lock(&errs));
+                if let Some(d) = timed_out { errors.push(root_timeout_msg("bootstrap", d)); }
+                errors
+            }).await
         };
-        if !should_run {
-            if ACTIVE_BOOTSTRAP_ROOTS
-                .try_with(|r| r.borrow().contains(&root_id))
-                .unwrap_or(false)
-            {
-                return Ok(());
-            }
-            return futures_util::future::poll_fn(|cx| {
-                root.scheduler.poll_pending(cx);
-                match &mut lock(&root.bootstrap).run_state {
-                    PhaseRunState::Completed(res) => Poll::Ready(res.clone()),
-                    PhaseRunState::Running { waiters } => {
-                        push_waker_dedup(waiters, cx.waker());
-                        Poll::Pending
-                    }
-                    PhaseRunState::Idle => Poll::Ready(Ok(())),
-                }
-            })
-            .await;
-        }
-        let _active = ActiveBootstrapGuard::enter(root_id);
-        self.flush().await;
-        let phase_errors = Arc::new(Mutex::new(Vec::<String>::new()));
-        let errs_c = Arc::clone(&phase_errors);
-        let root_c = Arc::clone(&root);
-        let fut = async move {
-            loop {
-                let hooks = lock(&root_c.bootstrap).hooks.drain_fifo();
-                if hooks.is_empty() {
-                    break;
-                }
-                for h in hooks {
-                    let res = match std::panic::catch_unwind(AssertUnwindSafe(h)) {
-                        Ok(f) => AssertUnwindSafe(f)
-                            .catch_unwind()
-                            .await
-                            .unwrap_or_else(|p| Err(CoreError::from_panic(p, "bootstrap"))),
-                        Err(p) => Err(CoreError::from_panic(p, "bootstrap")),
-                    };
-                    if let Err(e) = res {
-                        lock(&errs_c).push(e.to_string());
-                    }
-                }
-            }
+        pub async fn shutdown(&self, signal: Option<&str>) -> Result<(), CoreError> => { let rf = self.root().fiber().clone(); self.shutdown_with_teardown(signal, move || async move { rf.dispose().await }).await };
+        pub async fn shutdown_with_teardown[F: FnOnce() -> Fut, Fut: Future<Output = Result<(), CoreError>>](&self, signal: Option<&str>, teardown: F) -> Result<(), CoreError> => {
+            let (root, root_c) = (Arc::clone(&self.inner.root), Arc::clone(&self.inner.root));
+            run_single_flight(&root, &root.shutdown, |s| &mut s.run_state, &ACTIVE_SHUTDOWN_ROOTS, "shutdown", async move {
+                let (dur, mut errors) = (read(&root_c.timeouts).dispose_timeout, Vec::new());
+                let before = lock(&root_c.shutdown).before_shutdown.drain_ordered(false);
+                run_shutdown_phase("before_shutdown", signal, before, dur, &mut errors).await;
+                let staged = lock(&root_c.shutdown).on_shutdown.drain_ordered(false);
+                match run_with_deadline(dur, teardown()).await { Ok(Ok(())) => {} Ok(Err(e)) => errors.push(e.to_string()), Err(d) => errors.push(root_timeout_msg("teardown", d)) }
+                let mut on_hooks = lock(&root_c.shutdown).on_shutdown.drain_ordered(false);
+                on_hooks.extend(staged);
+                run_shutdown_phase("on_shutdown", signal, on_hooks, dur, &mut errors).await;
+                errors
+            }).await
         };
-        let timed_out = run_with_deadline(timeout, fut).await.err();
-        let mut errors = std::mem::take(&mut *lock(&phase_errors));
-        if let Some(d) = timed_out {
-            errors.push(
-                FiberError::timeout_with_details(
-                    Some("root".into()),
-                    "bootstrap",
-                    u64::try_from(d.as_millis()).unwrap_or(u64::MAX),
-                    None,
-                )
-                .to_string(),
-            );
-        }
-        let result = if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(CoreError::from(AggregateError::new("bootstrap", errors)))
-        };
-        let waiters = match std::mem::replace(
-            &mut lock(&root.bootstrap).run_state,
-            PhaseRunState::Completed(result.clone()),
-        ) {
-            PhaseRunState::Running { waiters } => waiters,
-            _ => Vec::new(),
-        };
-        for w in waiters {
-            w.wake();
-        }
-        result
-    }
-
-    pub async fn shutdown(&self, signal: Option<&str>) -> Result<(), CoreError> {
-        let rf = self.root().fiber().clone();
-        self.shutdown_with_teardown(signal, move || async move { rf.dispose().await })
-            .await
-    }
-
-    pub async fn shutdown_with_teardown<
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<(), CoreError>>,
-    >(
-        &self,
-        signal: Option<&str>,
-        teardown: F,
-    ) -> Result<(), CoreError> {
-        let root = Arc::clone(&self.inner.root);
-        let root_id = std::ptr::from_ref(root.as_ref()) as usize;
-        let should_run = {
-            let mut st = lock(&root.shutdown);
-            match &st.run_state {
-                PhaseRunState::Idle => {
-                    st.run_state = PhaseRunState::Running {
-                        waiters: Vec::new(),
-                    };
-                    true
-                }
-                PhaseRunState::Running { .. } => false,
-                PhaseRunState::Completed(res) => return res.clone(),
-            }
-        };
-        if !should_run {
-            if ACTIVE_SHUTDOWN_ROOTS
-                .try_with(|r| r.borrow().contains(&root_id))
-                .unwrap_or(false)
-            {
-                return Ok(());
-            }
-            return futures_util::future::poll_fn(|cx| {
-                root.scheduler.poll_pending(cx);
-                match &mut lock(&root.shutdown).run_state {
-                    PhaseRunState::Completed(res) => Poll::Ready(res.clone()),
-                    PhaseRunState::Running { waiters } => {
-                        push_waker_dedup(waiters, cx.waker());
-                        Poll::Pending
-                    }
-                    PhaseRunState::Idle => Poll::Ready(Ok(())),
-                }
-            })
-            .await;
-        }
-        let dur = read(&root.timeouts).dispose_timeout;
-        let _active = ActiveShutdownGuard::enter(root_id);
-        let mut errors = Vec::new();
-        let before = lock(&root.shutdown).before_shutdown.drain_lifo();
-        run_shutdown_phase("before_shutdown", signal, before, dur, &mut errors).await;
-        let staged = lock(&root.shutdown).on_shutdown.drain_lifo();
-        match run_with_deadline(dur, teardown()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => errors.push(e.to_string()),
-            Err(d) => errors.push(
-                FiberError::timeout_with_details(
-                    Some("root".into()),
-                    "teardown",
-                    u64::try_from(d.as_millis()).unwrap_or(u64::MAX),
-                    None,
-                )
-                .to_string(),
-            ),
-        }
-        let mut on_hooks = lock(&root.shutdown).on_shutdown.drain_lifo();
-        on_hooks.extend(staged);
-        run_shutdown_phase("on_shutdown", signal, on_hooks, dur, &mut errors).await;
-        let result = if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(CoreError::from(AggregateError::new("shutdown", errors)))
-        };
-        let waiters = match std::mem::replace(
-            &mut lock(&root.shutdown).run_state,
-            PhaseRunState::Completed(result.clone()),
-        ) {
-            PhaseRunState::Running { waiters } => waiters,
-            _ => Vec::new(),
-        };
-        for w in waiters {
-            w.wake();
-        }
-        result
     }
 }
 
@@ -474,70 +245,38 @@ thread_local! {
     static ACTIVE_SHUTDOWN_ROOTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
     static ACTIVE_BOOTSTRAP_ROOTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
-struct ActiveShutdownGuard;
-impl ActiveShutdownGuard {
-    methods! { fn enter(id: usize) -> Self => { let _ = ACTIVE_SHUTDOWN_ROOTS.try_with(|r| r.borrow_mut().push(id)); Self }; }
-}
-impl Drop for ActiveShutdownGuard {
-    fn drop(&mut self) {
-        let _ = ACTIVE_SHUTDOWN_ROOTS.try_with(|r| {
-            r.borrow_mut().pop();
-        });
-    }
-}
-struct ActiveBootstrapGuard;
-impl ActiveBootstrapGuard {
-    methods! { fn enter(id: usize) -> Self => { let _ = ACTIVE_BOOTSTRAP_ROOTS.try_with(|r| r.borrow_mut().push(id)); Self }; }
-}
-impl Drop for ActiveBootstrapGuard {
-    fn drop(&mut self) {
-        let _ = ACTIVE_BOOTSTRAP_ROOTS.try_with(|r| {
-            r.borrow_mut().pop();
-        });
-    }
+
+struct ActivePhaseGuard(&'static LocalKey<RefCell<Vec<usize>>>);
+impl Drop for ActivePhaseGuard {
+    methods! { fn drop(&mut self) => { let _ = self.0.try_with(|r| { r.borrow_mut().pop(); }); }; }
 }
 
-async fn run_shutdown_phase(
-    phase: &'static str,
-    signal: Option<&str>,
-    hooks: Vec<ShutdownHookFn>,
-    dur: Option<Duration>,
-    errors: &mut Vec<String>,
-) {
-    if hooks.is_empty() {
-        return;
-    }
-    let (phase_errors, sig_owned) = (
-        Arc::new(Mutex::new(Vec::<String>::new())),
-        signal.map(str::to_owned),
-    );
-    let errs_c = Arc::clone(&phase_errors);
-    let fut = async move {
-        let s = sig_owned.as_deref();
-        for h in hooks {
-            let res = match std::panic::catch_unwind(AssertUnwindSafe(move || h(s))) {
-                Ok(f) => AssertUnwindSafe(f)
-                    .catch_unwind()
-                    .await
-                    .unwrap_or_else(|p| Err(CoreError::from_panic(p, phase))),
-                Err(p) => Err(CoreError::from_panic(p, phase)),
-            };
-            if let Err(e) = res {
-                lock(&errs_c).push(e.to_string());
-            }
+methods! {
+    fn root_timeout_msg(phase: &str, d: Duration) -> String => FiberError::timeout_with_details(Some("root".into()), phase, u64::try_from(d.as_millis()).unwrap_or(u64::MAX), None).to_string();
+}
+
+async_methods! {
+    async fn run_single_flight[S, Fut: Future<Output = Vec<String>>](root: &Arc<RootState>, state_lock: &Mutex<S>, get_state: impl Fn(&mut S) -> &mut PhaseRunState, active_key: &'static LocalKey<RefCell<Vec<usize>>>, event_name: &'static str, body: Fut) -> Result<(), CoreError> => {
+        let root_id = std::ptr::from_ref(root.as_ref()) as usize;
+        let should_run = { let mut st = lock(state_lock); let rs = get_state(&mut st); match rs { PhaseRunState::Idle => { *rs = PhaseRunState::Running { waiters: Vec::new() }; true } PhaseRunState::Running { .. } => false, PhaseRunState::Completed(res) => return res.clone() } };
+        if !should_run {
+            if active_key.try_with(|r| r.borrow().contains(&root_id)).unwrap_or(false) { return Ok(()); }
+            return futures_util::future::poll_fn(|cx| { root.scheduler.poll_pending(cx); match get_state(&mut lock(state_lock)) { PhaseRunState::Completed(res) => Poll::Ready(res.clone()), PhaseRunState::Running { waiters } => { push_waker_dedup(waiters, cx.waker()); Poll::Pending } PhaseRunState::Idle => Poll::Ready(Ok(())) } }).await;
         }
+        let _ = active_key.try_with(|r| r.borrow_mut().push(root_id));
+        let _active = ActivePhaseGuard(active_key);
+        let errors = body.await;
+        let result = if errors.is_empty() { Ok(()) } else { Err(CoreError::from(AggregateError::new(event_name, errors))) };
+        let waiters = match std::mem::replace(get_state(&mut lock(state_lock)), PhaseRunState::Completed(result.clone())) { PhaseRunState::Running { waiters } => waiters, _ => Vec::new() };
+        for w in waiters { w.wake(); }
+        result
     };
-    let timed_out = run_with_deadline(dur, fut).await.err();
-    errors.extend(std::mem::take(&mut *lock(&phase_errors)));
-    if let Some(d) = timed_out {
-        errors.push(
-            FiberError::timeout_with_details(
-                Some("root".into()),
-                phase,
-                u64::try_from(d.as_millis()).unwrap_or(u64::MAX),
-                None,
-            )
-            .to_string(),
-        );
-    }
+    async fn run_shutdown_phase(phase: &'static str, signal: Option<&str>, hooks: Vec<ShutdownHookFn>, dur: Option<Duration>, errors: &mut Vec<String>) => {
+        if hooks.is_empty() { return; }
+        let (phase_errors, sig_owned) = (Arc::new(Mutex::new(Vec::new())), signal.map(str::to_owned));
+        let errs_c = Arc::clone(&phase_errors);
+        let timed_out = run_with_deadline(dur, async move { let s = sig_owned.as_deref(); for h in hooks { if let Err(e) = catch_async_res(phase, move || h(s)).await { lock(&errs_c).push(e.to_string()); } } }).await.err();
+        errors.extend(std::mem::take(&mut *lock(&phase_errors)));
+        if let Some(d) = timed_out { errors.push(root_timeout_msg(phase, d)); }
+    };
 }
