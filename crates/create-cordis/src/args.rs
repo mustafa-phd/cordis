@@ -17,45 +17,16 @@ const KNOWN_LONG_FLAGS: &[&str] = &[
     "yes",
 ];
 
-const fn is_known_short_flag(ch: char) -> bool {
-    matches!(ch, 'd' | 'f' | 'g' | 'h' | 't' | 'v' | 'y')
-}
-
-#[derive(Default)]
-struct EditDistanceBufs {
-    prev2: Vec<usize>,
-    prev1: Vec<usize>,
-    curr: Vec<usize>,
-    a_chars: Vec<char>,
-    b_chars: Vec<char>,
-    lower_bytes: Vec<u8>,
-}
-
-fn edit_distance_slices<T: PartialEq>(
-    a: &[T],
-    b: &[T],
-    max_distance: usize,
-    prev2: &mut Vec<usize>,
-    prev1: &mut Vec<usize>,
-    curr: &mut Vec<usize>,
-) -> usize {
-    let m = a.len();
-    let n = b.len();
-    if m.abs_diff(n) > max_distance {
-        return max_distance.saturating_add(1);
+fn edit_distance_chars(a: &[char], b: &[char], max: usize) -> usize {
+    let (m, n) = (a.len(), b.len());
+    if m.abs_diff(n) > max {
+        return max.saturating_add(1);
     }
-    if m == 0 {
-        return n;
+    if m == 0 || n == 0 {
+        return m + n;
     }
-    if n == 0 {
-        return m;
-    }
-
-    prev2.resize(n + 1, 0);
-    prev1.clear();
-    prev1.extend(0..=n);
-    curr.resize(n + 1, 0);
-
+    let (mut prev2, mut prev1, mut curr) =
+        (vec![0; n + 1], (0..=n).collect::<Vec<_>>(), vec![0; n + 1]);
     for i in 1..=m {
         curr[0] = i;
         let mut row_min = i;
@@ -66,23 +37,18 @@ fn edit_distance_slices<T: PartialEq>(
                 best = best.min(prev2[j - 2] + 1);
             }
             curr[j] = best;
-            if best < row_min {
-                row_min = best;
-            }
+            row_min = row_min.min(best);
         }
-        if row_min > max_distance {
-            return max_distance.saturating_add(1);
+        if row_min > max {
+            return max.saturating_add(1);
         }
-        std::mem::swap(prev2, prev1);
-        std::mem::swap(prev1, curr);
+        std::mem::swap(&mut prev2, &mut prev1);
+        std::mem::swap(&mut prev1, &mut curr);
     }
-
     prev1[n]
 }
 
-/// Computes bounded optimal string alignment (restricted Damerau-Levenshtein) distance
-/// so single-character transpositions (e.g. `froce` -> `force`) have distance 1,
-/// returning `max_distance.saturating_add(1)` once the distance is guaranteed to exceed `max_distance`.
+/// Bounded optimal string alignment (restricted Damerau-Levenshtein) distance.
 #[doc(hidden)]
 pub fn edit_distance(a: &str, b: &str, max_distance: usize) -> usize {
     if a == b {
@@ -91,236 +57,59 @@ pub fn edit_distance(a: &str, b: &str, max_distance: usize) -> usize {
     if max_distance == 0 {
         return 1;
     }
-    if a.len().abs_diff(b.len()) > max_distance.saturating_mul(4) {
-        return max_distance.saturating_add(1);
-    }
-    let mut bufs = EditDistanceBufs::default();
-    if a.is_ascii() && b.is_ascii() {
-        return edit_distance_slices(
-            a.as_bytes(),
-            b.as_bytes(),
-            max_distance,
-            &mut bufs.prev2,
-            &mut bufs.prev1,
-            &mut bufs.curr,
-        );
-    }
-    bufs.a_chars.extend(a.chars());
-    bufs.b_chars.extend(b.chars());
-    edit_distance_slices(
-        &bufs.a_chars,
-        &bufs.b_chars,
-        max_distance,
-        &mut bufs.prev2,
-        &mut bufs.prev1,
-        &mut bufs.curr,
-    )
+    let (ac, bc): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    edit_distance_chars(&ac, &bc, max_distance)
 }
 
-/// Returns the closest candidate within edit-distance threshold, or `None` if no
-/// candidate is sufficiently close.
+/// Returns the closest candidate within edit-distance threshold, or `None`.
 #[doc(hidden)]
-pub fn find_closest_match<'a, I>(input: &str, candidates: I) -> Option<&'a str>
-where
-    I: IntoIterator<Item = &'a str>,
-{
-    let query = if input.is_ascii() {
-        input.to_ascii_lowercase()
-    } else {
-        input.to_lowercase()
-    };
+pub fn find_closest_match<'a, I: IntoIterator<Item = &'a str>>(
+    input: &str,
+    candidates: I,
+) -> Option<&'a str> {
+    let query: Vec<char> = input.to_lowercase().chars().collect();
     if query.is_empty() {
         return None;
     }
-
-    let query_is_ascii = query.is_ascii();
-    let mut bufs = EditDistanceBufs::default();
-    let query_len = if query_is_ascii {
-        query.len()
-    } else {
-        bufs.a_chars.extend(query.chars());
-        bufs.a_chars.len()
-    };
-
-    let mut best: Option<&'a str> = None;
-    let mut best_distance = usize::MAX;
-
-    for candidate in candidates {
-        if candidate.is_empty() {
+    let mut best = None;
+    let mut best_dist = usize::MAX;
+    for cand in candidates {
+        if cand.is_empty() {
             continue;
         }
-
-        if query_is_ascii && candidate.is_ascii() {
-            if query_len < 2 {
-                if candidate.len() == query_len
-                    && candidate.eq_ignore_ascii_case(&query)
-                    && candidate != input
-                {
-                    return Some(candidate);
-                }
-                continue;
-            }
-            let max_len = query_len.max(candidate.len());
-            let max_distance = ((max_len * 2) / 5).clamp(1, 3);
-            let bound = max_distance.min(best_distance - 1);
-            if query_len.abs_diff(candidate.len()) > bound {
-                continue;
-            }
-            bufs.lower_bytes.clear();
-            bufs.lower_bytes
-                .extend(candidate.bytes().map(|b| b.to_ascii_lowercase()));
-            let distance = if query.as_bytes() == bufs.lower_bytes.as_slice() {
-                0
-            } else if bound == 0 {
-                1
-            } else {
-                edit_distance_slices(
-                    query.as_bytes(),
-                    &bufs.lower_bytes,
-                    bound,
-                    &mut bufs.prev2,
-                    &mut bufs.prev1,
-                    &mut bufs.curr,
-                )
-            };
-            if distance <= bound {
-                best_distance = distance;
-                best = Some(candidate);
-                if best_distance == 0 {
-                    break;
-                }
+        let norm: Vec<char> = cand.to_lowercase().chars().collect();
+        if query.len() < 2 {
+            if norm == query && cand != input {
+                return Some(cand);
             }
             continue;
         }
-
-        let normalized = if candidate.is_ascii() {
-            if query_len < 2 {
-                continue;
-            }
-            let max_len = query_len.max(candidate.len());
-            let max_distance = ((max_len * 2) / 5).clamp(1, 3);
-            let bound = max_distance.min(best_distance - 1);
-            if query_len.abs_diff(candidate.len()) > bound {
-                continue;
-            }
-            bufs.b_chars.clear();
-            bufs.b_chars.extend(
-                candidate
-                    .bytes()
-                    .map(|b| char::from(b.to_ascii_lowercase())),
-            );
-            let distance = if bufs.a_chars == bufs.b_chars {
-                0
-            } else if bound == 0 {
-                1
-            } else {
-                edit_distance_slices(
-                    &bufs.a_chars,
-                    &bufs.b_chars,
-                    bound,
-                    &mut bufs.prev2,
-                    &mut bufs.prev1,
-                    &mut bufs.curr,
-                )
-            };
-            if distance <= bound {
-                best_distance = distance;
-                best = Some(candidate);
-                if best_distance == 0 {
-                    break;
-                }
-            }
-            continue;
+        let bound = ((query.len().max(norm.len()) * 2) / 5)
+            .clamp(1, 3)
+            .min(best_dist - 1);
+        let dist = if query == norm {
+            0
+        } else if bound == 0 {
+            1
         } else {
-            candidate.to_lowercase()
+            edit_distance_chars(&query, &norm, bound)
         };
-
-        if query_len < 2 {
-            if normalized == query && candidate != input {
-                return Some(candidate);
+        if dist <= bound {
+            best_dist = dist;
+            best = Some(cand);
+            if dist == 0 {
+                break;
             }
-            continue;
-        }
-
-        let distance = if query_is_ascii && normalized.is_ascii() {
-            let max_len = query_len.max(normalized.len());
-            let max_distance = ((max_len * 2) / 5).clamp(1, 3);
-            let bound = max_distance.min(best_distance - 1);
-            if query_len.abs_diff(normalized.len()) > bound {
-                continue;
-            }
-            let dist = if query == normalized {
-                0
-            } else if bound == 0 {
-                1
-            } else {
-                edit_distance_slices(
-                    query.as_bytes(),
-                    normalized.as_bytes(),
-                    bound,
-                    &mut bufs.prev2,
-                    &mut bufs.prev1,
-                    &mut bufs.curr,
-                )
-            };
-            if dist > bound {
-                continue;
-            }
-            dist
-        } else {
-            if bufs.a_chars.is_empty() {
-                bufs.a_chars.extend(query.chars());
-            }
-            bufs.b_chars.clear();
-            bufs.b_chars.extend(normalized.chars());
-            let max_len = query_len.max(bufs.b_chars.len());
-            let max_distance = ((max_len * 2) / 5).clamp(1, 3);
-            let bound = max_distance.min(best_distance - 1);
-            if query_len.abs_diff(bufs.b_chars.len()) > bound {
-                continue;
-            }
-            let dist = if bufs.a_chars == bufs.b_chars {
-                0
-            } else if bound == 0 {
-                1
-            } else {
-                edit_distance_slices(
-                    &bufs.a_chars,
-                    &bufs.b_chars,
-                    bound,
-                    &mut bufs.prev2,
-                    &mut bufs.prev1,
-                    &mut bufs.curr,
-                )
-            };
-            if dist > bound {
-                continue;
-            }
-            dist
-        };
-
-        best_distance = distance;
-        best = Some(candidate);
-        if best_distance == 0 {
-            break;
         }
     }
-
     best
-}
-
-fn format_unknown_long_option_error(flag: &str) -> String {
-    match find_closest_match(flag, KNOWN_LONG_FLAGS.iter().copied()) {
-        Some(suggestion) => format!("unknown option --{flag}. Did you mean \"--{suggestion}\"?"),
-        None => format!("unknown option --{flag}"),
-    }
 }
 
 /// Formats an unknown template error with an optional closest-match typo suggestion.
 pub fn format_unknown_template_error(tpl: &str) -> String {
     match find_closest_match(tpl, BUILTIN_TEMPLATES.iter().map(|t| t.name())) {
-        Some(suggestion) => format!(
-            "unknown template \"{tpl}\". Did you mean \"{suggestion}\"? Supported templates: {SUPPORTED_TEMPLATE_NAMES}"
+        Some(s) => format!(
+            "unknown template \"{tpl}\". Did you mean \"{s}\"? Supported templates: {SUPPORTED_TEMPLATE_NAMES}"
         ),
         None => {
             format!("unknown template \"{tpl}\". Supported templates: {SUPPORTED_TEMPLATE_NAMES}")
@@ -383,58 +172,35 @@ impl ScaffoldOptions {
 }
 
 /// Parses command-line arguments leniently, falling back to defaults on error.
-///
-/// Prefer [`try_parse_args`] when unknown flags, missing flag values, or invalid
-/// template names should be rejected with an error.
-pub fn parse_args<I, S>(args: I) -> CreateArgs
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
+pub fn parse_args<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> CreateArgs {
     parse_args_inner(args, false).unwrap_or_default()
 }
 
-/// Parses and validates command-line arguments, rejecting unknown flags, missing
-/// or flag-prefixed option values, and unsupported template names.
-pub fn try_parse_args<I, S>(args: I) -> Result<CreateArgs, ArgParseError>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
+/// Parses and validates command-line arguments strictly.
+pub fn try_parse_args<I: IntoIterator<Item = S>, S: AsRef<str>>(
+    args: I,
+) -> Result<CreateArgs, ArgParseError> {
     parse_args_inner(args, true)
 }
 
-fn parse_args_inner<I, S>(args: I, strict: bool) -> Result<CreateArgs, ArgParseError>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
+fn parse_args_inner<I: IntoIterator<Item = S>, S: AsRef<str>>(
+    args: I,
+    strict: bool,
+) -> Result<CreateArgs, ArgParseError> {
     let items: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
     let mut parsed = CreateArgs::default();
-    let mut i = 0;
-    let mut positional_only = false;
+    let (mut i, mut positional_only) = (0, false);
 
     while i < items.len() {
         let arg = &items[i];
         if positional_only {
-            if parsed.project.is_none() {
-                parsed.project = Some(arg.clone());
-            }
-            i += 1;
-            continue;
-        }
-
-        if arg == "--" {
+            parsed.project.get_or_insert_with(|| arg.clone());
+        } else if arg == "--" {
             positional_only = true;
-            i += 1;
-            continue;
-        }
-
-        if let Some(rest) = arg.strip_prefix("--") {
-            let (flag, inline_val) = match rest.split_once('=') {
-                Some((k, v)) => (k, Some(v.to_string())),
-                None => (rest, None),
-            };
+        } else if let Some(rest) = arg.strip_prefix("--") {
+            let (flag, inline) = rest
+                .split_once('=')
+                .map_or((rest, None), |(k, v)| (k, Some(v)));
             match flag {
                 "dry-run" => parsed.dry_run = true,
                 "forced" | "force" | "overwrite" => parsed.forced = true,
@@ -444,38 +210,34 @@ where
                 "version" => parsed.version = true,
                 "yes" => parsed.yes = true,
                 "template" => {
-                    let val = consume_required_value(&items, &mut i, inline_val, "--template")?;
-                    parsed.template = Some(val);
+                    parsed.template = Some(consume_value(&items, &mut i, inline, "--template")?);
                 }
-                _ => {
-                    if strict {
-                        return Err(ArgParseError(format_unknown_long_option_error(flag)));
-                    }
+                _ if strict => {
+                    let msg = match find_closest_match(flag, KNOWN_LONG_FLAGS.iter().copied()) {
+                        Some(s) => format!("unknown option --{flag}. Did you mean \"--{s}\"?"),
+                        None => format!("unknown option --{flag}"),
+                    };
+                    return Err(ArgParseError(msg));
                 }
+                _ => {}
             }
-            i += 1;
-            continue;
-        }
-
-        if arg.starts_with('-') && arg.len() > 1 {
-            let shorts = &arg[1..];
-            let (flags_part, inline_val) = match shorts.split_once('=') {
-                Some((k, v)) => (k, Some(v.to_string())),
-                None => (shorts, None),
-            };
+        } else if let Some(shorts) = arg.strip_prefix('-').filter(|s| !s.is_empty()) {
+            let (flags, inline) = shorts
+                .split_once('=')
+                .map_or((shorts, None), |(k, v)| (k, Some(v)));
             if strict
-                && flags_part.chars().count() > 1
-                && !flags_part.chars().all(is_known_short_flag)
-                && let Some(suggestion) =
-                    find_closest_match(flags_part, KNOWN_LONG_FLAGS.iter().copied())
+                && flags.chars().count() > 1
+                && !flags
+                    .chars()
+                    .all(|c| matches!(c, 'd' | 'f' | 'g' | 'h' | 't' | 'v' | 'y'))
+                && let Some(s) = find_closest_match(flags, KNOWN_LONG_FLAGS.iter().copied())
             {
                 return Err(ArgParseError(format!(
-                    "unknown option -{flags_part}. Did you mean \"--{suggestion}\"?"
+                    "unknown option -{flags}. Did you mean \"--{s}\"?"
                 )));
             }
-            let chars: Vec<char> = flags_part.chars().collect();
+            let chars: Vec<char> = flags.chars().collect();
             for (idx, &ch) in chars.iter().enumerate() {
-                let is_last = idx + 1 == chars.len();
                 match ch {
                     'd' => parsed.dry_run = true,
                     'f' => parsed.forced = true,
@@ -483,72 +245,61 @@ where
                     'h' => parsed.help = true,
                     'v' => parsed.version = true,
                     'y' => parsed.yes = true,
+                    't' if idx + 1 == chars.len() => {
+                        parsed.template = Some(consume_value(&items, &mut i, inline, "-t")?);
+                    }
                     't' => {
-                        if !is_last {
-                            return Err(ArgParseError(
-                                "missing value for -t (must be followed by a template name)"
-                                    .to_string(),
-                            ));
-                        }
-                        let val = consume_required_value(&items, &mut i, inline_val.clone(), "-t")?;
-                        parsed.template = Some(val);
+                        return Err(ArgParseError(
+                            "missing value for -t (must be followed by a template name)".into(),
+                        ));
                     }
-                    _ => {
-                        if strict {
-                            return Err(ArgParseError(format!("unknown option -{ch}")));
-                        }
-                    }
+                    _ if strict => return Err(ArgParseError(format!("unknown option -{ch}"))),
+                    _ => {}
                 }
             }
-            i += 1;
-            continue;
-        }
-
-        if parsed.project.is_none() {
-            parsed.project = Some(arg.clone());
+        } else {
+            parsed.project.get_or_insert_with(|| arg.clone());
         }
         i += 1;
     }
 
-    if strict && !parsed.help && !parsed.version && parsed.forced && parsed.ignore_existing {
-        return Err(ArgParseError(
-            "cannot use --forced and --ignore-existing together".to_string(),
-        ));
+    if strict && !parsed.help && !parsed.version {
+        if parsed.forced && parsed.ignore_existing {
+            return Err(ArgParseError(
+                "cannot use --forced and --ignore-existing together".into(),
+            ));
+        }
+        if let Some(ref tpl) = parsed.template
+            && BuiltinTemplate::from_name(tpl).is_none()
+        {
+            return Err(ArgParseError(format_unknown_template_error(tpl)));
+        }
     }
-
-    if strict
-        && !parsed.help
-        && !parsed.version
-        && let Some(ref tpl) = parsed.template
-        && BuiltinTemplate::from_name(tpl).is_none()
-    {
-        return Err(ArgParseError(format_unknown_template_error(tpl)));
-    }
-
     Ok(parsed)
 }
 
-fn consume_required_value(
+fn consume_value(
     items: &[String],
     index: &mut usize,
-    inline: Option<String>,
-    flag_name: &str,
+    inline: Option<&str>,
+    flag: &str,
 ) -> Result<String, ArgParseError> {
     if let Some(v) = inline {
-        let trimmed = v.trim();
-        if trimmed.is_empty() || trimmed.starts_with('-') {
-            return Err(ArgParseError(format!("missing value for {flag_name}")));
-        }
-        return Ok(trimmed.to_string());
+        let t = v.trim();
+        return if t.is_empty() || t.starts_with('-') {
+            Err(ArgParseError(format!("missing value for {flag}")))
+        } else {
+            Ok(t.to_string())
+        };
     }
-    if *index + 1 < items.len() {
-        let next = items[*index + 1].trim();
-        if !next.is_empty() && !next.starts_with('-') {
-            *index += 1;
-            return Ok(next.to_string());
-        }
+    if let Some(next) = items.get(*index + 1).map(|s| s.trim())
+        && !next.is_empty()
+        && !next.starts_with('-')
+    {
+        *index += 1;
+        return Ok(next.to_string());
     }
-    Err(ArgParseError(format!("missing value for {flag_name}")))
+    Err(ArgParseError(format!("missing value for {flag}")))
 }
 
 /// Renders CLI usage text for the offline Rust & WASM scaffolder.
@@ -557,33 +308,25 @@ pub fn format_help(name: Option<&str>) -> String {
         Some(n) if !n.is_empty() => format!("create-{n}"),
         _ => "create-cordis".to_string(),
     };
-    [
-        format!("Usage: {cmd} [options] [project-name]"),
-        String::new(),
-        "Offline Rust and WASM scaffolder for Cordis applications and plugins.".to_string(),
-        String::new(),
-        "Options:".to_string(),
-        "  -d, --dry-run                     Preview planned actions and files without writing"
-            .to_string(),
-        "  -f, --forced, --force, --overwrite".to_string(),
-        "                                    Overwrite target directory if it exists".to_string(),
-        "      --ignore-existing             Keep existing files in a non-empty target directory"
-            .to_string(),
-        "  -g, --git                         Initialize a git repository".to_string(),
-        "  -h, --help                        Display this help message".to_string(),
-        format!(
-            "  -t, --template <name>             Built-in offline template ({SUPPORTED_TEMPLATE_NAMES}; default: rust-app)"
-        ),
-        "  -v, --version                     Display version number".to_string(),
-        "  -y, --yes                         Skip interactive prompts and use defaults".to_string(),
-        String::new(),
-        "Next steps after scaffolding:".to_string(),
-        "  rust-app:           cargo check && cargo test && cargo run && cordis check && cordis doctor && cordis run"
-            .to_string(),
-        "  wasm-plugin:        cargo test && cordis dev  (or: cordis keygen && cordis build --release --sign-key ./cordis.ml-dsa-65.sk && cordis run --trust-key ./cordis.ml-dsa-65.pk)"
-            .to_string(),
-        "  wasm-plugin-c/cpp/go/python/js/ts: cordis dev  (or: cordis keygen && cordis build --release --sign-key ./cordis.ml-dsa-65.sk && cordis run --trust-key ./cordis.ml-dsa-65.pk)"
-            .to_string(),
-    ]
-    .join("\n")
+    format!(
+        "Usage: {cmd} [options] [project-name]
+
+Offline Rust and WASM scaffolder for Cordis applications and plugins.
+
+Options:
+  -d, --dry-run                     Preview planned actions and files without writing
+  -f, --forced, --force, --overwrite
+                                    Overwrite target directory if it exists
+      --ignore-existing             Keep existing files in a non-empty target directory
+  -g, --git                         Initialize a git repository
+  -h, --help                        Display this help message
+  -t, --template <name>             Built-in offline template ({SUPPORTED_TEMPLATE_NAMES}; default: rust-app)
+  -v, --version                     Display version number
+  -y, --yes                         Skip interactive prompts and use defaults
+
+Next steps after scaffolding:
+  rust-app:           cargo check && cargo test && cargo run && cordis check && cordis doctor && cordis run
+  wasm-plugin:        cargo test && cordis dev  (or: cordis keygen && cordis build --release --sign-key ./cordis.ml-dsa-65.sk && cordis run --trust-key ./cordis.ml-dsa-65.pk)
+  wasm-plugin-c/cpp/go/python/js/ts: cordis dev  (or: cordis keygen && cordis build --release --sign-key ./cordis.ml-dsa-65.sk && cordis run --trust-key ./cordis.ml-dsa-65.pk)"
+    )
 }
