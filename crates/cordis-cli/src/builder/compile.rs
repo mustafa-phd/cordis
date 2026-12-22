@@ -9,6 +9,9 @@ use cordis_package_wasm::{WasmPluginManifest, WasmSignatureEnvelope, encode_post
 use futures_util::stream::{self, StreamExt};
 use tokio::process::Command;
 
+use super::cargo_gate::{
+    MAX_CARGO_TOML_BYTES, parse_cargo_lib_or_package_name, validate_rust_plugin_source,
+};
 use super::toolchain::missing_toolchain_hint;
 use super::types::{
     BuildError, BuildRunOptions, BuildSummary, PluginBuildOutcome, PluginBuildSuccess,
@@ -16,14 +19,9 @@ use super::types::{
     next_cordis_tmp_name,
 };
 use crate::cli::BuildOptions;
-use crate::config::{
-    PluginPolicyError, PluginToolchain, WASM_MANIFEST_SIDECAR_EXT, validate_wasm_plugin_path,
-};
+use crate::config::{PluginToolchain, WASM_MANIFEST_SIDECAR_EXT, validate_wasm_plugin_path};
 use crate::diagnostics::WASM_MAGIC_HEADER;
 use crate::integrity_cli::load_secret_key_async;
-
-/// Bounded upper limit for reading `Cargo.toml` during pre-build security validation (1 MiB).
-const MAX_CARGO_TOML_BYTES: u64 = 1024 * 1024;
 
 /// Ambient Cargo/rustc wrapper override environment variables stripped from default `cargo` builds
 /// so untrusted or hostile wrapper hooks cannot hijack compilation.
@@ -33,150 +31,6 @@ const DANGEROUS_CARGO_ENV_VARS: &[&str] = &[
     "CARGO_BUILD_RUSTC_WRAPPER",
     "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
 ];
-
-fn rust_policy_error(source_dir: &Path, plugin_id: &str, reason: impl Into<String>) -> BuildError {
-    BuildError::Policy(PluginPolicyError {
-        path: format!("{plugin_id} ({})", source_dir.display()),
-        reason: reason.into(),
-    })
-}
-
-/// Strips a TOML `#` line comment outside single- or double-quoted strings (zero regex, O(len)).
-fn strip_toml_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (idx, &b) in bytes.iter().enumerate() {
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if b == b'\'' {
-                in_single = false;
-            }
-        } else {
-            match b {
-                b'"' => in_double = true,
-                b'\'' => in_single = true,
-                b'#' => return &line[..idx],
-                _ => {}
-            }
-        }
-    }
-    line
-}
-
-/// Fail-closed, zero-regex, O(1)/bounded pre-build security gate for Rust WASM plugin sources.
-///
-/// Rejects host-execution and build-hijacking vectors before spawning any compiler process:
-/// - `.cargo/config.toml` or `.cargo/config` inside `source_dir`
-/// - `build.rs` inside `source_dir` (unless `[package]` explicitly sets `build = false`)
-/// - Explicit `build = "..."` script path under `[package]` in `Cargo.toml`
-/// - `proc-macro = true` or `proc_macro = true` under `[lib]` in `Cargo.toml`
-pub fn validate_rust_plugin_source(source_dir: &Path, plugin_id: &str) -> Result<(), BuildError> {
-    for rel in [".cargo/config.toml", ".cargo/config"] {
-        if std::fs::symlink_metadata(source_dir.join(rel)).is_ok() {
-            return Err(rust_policy_error(
-                source_dir,
-                plugin_id,
-                format!(
-                    "Rust plugin source contains forbidden `{rel}`; project-local Cargo config files are disallowed to prevent linker/rustc-wrapper/rustflags hijacking"
-                ),
-            ));
-        }
-    }
-
-    let mut build_script_disabled = false;
-    let cargo_toml_path = source_dir.join("Cargo.toml");
-    if std::fs::symlink_metadata(&cargo_toml_path).is_ok() {
-        let meta = std::fs::metadata(&cargo_toml_path).map_err(|err| {
-            rust_policy_error(
-                source_dir,
-                plugin_id,
-                format!("failed to inspect Cargo.toml before build: {err}"),
-            )
-        })?;
-        if meta.len() > MAX_CARGO_TOML_BYTES {
-            return Err(rust_policy_error(
-                source_dir,
-                plugin_id,
-                format!(
-                    "Cargo.toml exceeds maximum allowed size ({} > {MAX_CARGO_TOML_BYTES} bytes)",
-                    meta.len()
-                ),
-            ));
-        }
-        let content = std::fs::read_to_string(&cargo_toml_path).map_err(|err| {
-            rust_policy_error(
-                source_dir,
-                plugin_id,
-                format!("failed to read Cargo.toml before build: {err}"),
-            )
-        })?;
-
-        let mut section = "";
-        for raw_line in content.lines() {
-            let line = strip_toml_comment(raw_line).trim();
-            if line.is_empty() {
-                continue;
-            }
-            if line.starts_with('[') && line.ends_with(']') {
-                section = line[1..line.len() - 1].trim();
-                continue;
-            }
-            let Some((raw_key, raw_val)) = line.split_once('=') else {
-                continue;
-            };
-            let key = raw_key.trim();
-            let val = raw_val.trim();
-
-            let is_package_build = (section == "package" && key == "build")
-                || (section.is_empty() && key == "package.build");
-            if is_package_build {
-                if val == "false" {
-                    build_script_disabled = true;
-                } else if val == "true" {
-                    build_script_disabled = false;
-                } else {
-                    return Err(rust_policy_error(
-                        source_dir,
-                        plugin_id,
-                        format!(
-                            "Cargo.toml declares an explicit build script (`build = {val}`); Cargo build scripts are forbidden for WASM plugins"
-                        ),
-                    ));
-                }
-            }
-
-            let is_lib_proc_macro = (section == "lib"
-                && (key == "proc-macro" || key == "proc_macro"))
-                || (section.is_empty() && (key == "lib.proc-macro" || key == "lib.proc_macro"));
-            if is_lib_proc_macro && val == "true" {
-                return Err(rust_policy_error(
-                    source_dir,
-                    plugin_id,
-                    "Cargo.toml enables `proc-macro = true` under [lib]; procedural macro crates are forbidden for WASM plugins",
-                ));
-            }
-        }
-    }
-
-    if !build_script_disabled && std::fs::symlink_metadata(source_dir.join("build.rs")).is_ok() {
-        return Err(rust_policy_error(
-            source_dir,
-            plugin_id,
-            "Rust plugin source contains `build.rs` without `build = false` under [package]; Cargo build scripts are forbidden for WASM plugins",
-        ));
-    }
-
-    Ok(())
-}
 
 /// Validates and atomically writes `bytes` to `dest` (`.wasm` only, `\0asm` header required).
 ///
@@ -524,46 +378,14 @@ async fn discover_cargo_wasm_artifact(spec: &ResolvedPluginBuild) -> Result<Path
     })
 }
 
-/// Zero-regex parser for `[lib] name = "..."` or `[package] name = "..."` in `Cargo.toml`.
+/// Parses `[lib] name = "..."` or `[package] name = "..."` from `Cargo.toml` using `toml::Table`.
 async fn read_cargo_lib_or_package_name(manifest_path: &Path) -> Option<String> {
-    let content = tokio::fs::read_to_string(manifest_path).await.ok()?;
-    let mut section = "";
-    let mut package_name: Option<String> = None;
-    let mut lib_name: Option<String> = None;
-
-    for raw_line in content.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            section = line[1..line.len() - 1].trim();
-            continue;
-        }
-        if let Some((key, val)) = line.split_once('=')
-            && key.trim() == "name"
-        {
-            let trimmed = val.trim();
-            if let Some(unquoted) = trimmed
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .or_else(|| {
-                    trimmed
-                        .strip_prefix('\'')
-                        .and_then(|s| s.strip_suffix('\''))
-                })
-                && !unquoted.is_empty()
-            {
-                if section == "lib" {
-                    lib_name = Some(unquoted.to_string());
-                } else if section == "package" {
-                    package_name = Some(unquoted.to_string());
-                }
-            }
-        }
+    let meta = tokio::fs::metadata(manifest_path).await.ok()?;
+    if !meta.is_file() || meta.len() > MAX_CARGO_TOML_BYTES {
+        return None;
     }
-
-    lib_name.or(package_name)
+    let content = tokio::fs::read_to_string(manifest_path).await.ok()?;
+    parse_cargo_lib_or_package_name(&content)
 }
 
 /// Compiles all resolved plugins in bounded parallel batches and returns outcomes in

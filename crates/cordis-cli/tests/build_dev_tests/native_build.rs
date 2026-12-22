@@ -544,3 +544,306 @@ async fn prebuild_rust_security_gate_rejects_build_scripts_proc_macros_and_cargo
     let locked_spec = make_spec("clean-rust", "./clean-rust");
     assert!(locked_spec.command_argv.contains(&"--locked".to_string()));
 }
+
+#[test]
+fn toml_syntax_bypasses_and_malformed_manifests_are_rejected_fail_closed() {
+    let tmp = TempDir::new("rust-toml-bypasses");
+
+    let cases: &[(&str, &str, bool)] = &[
+        // Quoted key for `package.build`
+        (
+            "quoted-build-key",
+            "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\"build\" = \"hook.rs\"\n",
+            false,
+        ),
+        // Quoted table header `["package"]`
+        (
+            "quoted-package-header",
+            "[\"package\"]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2024\"\nbuild = \"hook.rs\"\n",
+            false,
+        ),
+        // Quoted table header `["lib"]` with proc-macro
+        (
+            "quoted-lib-header",
+            "[package]\nname = \"p\"\nversion = \"0.1.0\"\n\n[\"lib\"]\nproc-macro = true\n",
+            false,
+        ),
+        // Inline table `lib = { proc-macro = true }` at root level
+        (
+            "inline-lib-proc-macro",
+            "lib = { proc-macro = true }\n\n[package]\nname = \"p\"\nversion = \"0.1.0\"\n",
+            false,
+        ),
+        // Inline table `package = { name = "p", build = "hook.rs" }`
+        (
+            "inline-package-build",
+            "package = { name = \"p\", version = \"0.1.0\", build = \"hook.rs\" }\n",
+            false,
+        ),
+        // Spaced dotted key `package . build = "hook.rs"`
+        (
+            "spaced-dotted-build",
+            "package . name = \"p\"\npackage . build = \"hook.rs\"\n",
+            false,
+        ),
+        // Spaced dotted key `lib . proc-macro = true` at root level
+        (
+            "spaced-dotted-proc-macro",
+            "lib . proc-macro = true\n\n[package]\nname = \"p\"\n",
+            false,
+        ),
+        // Explicit `build = true` and invalid `package.build` / `lib.proc-macro` types
+        (
+            "explicit-build-true",
+            "[package]\nname = \"p\"\nbuild = true\n",
+            false,
+        ),
+        (
+            "invalid-build-type",
+            "[package]\nname = \"p\"\nbuild = 123\n",
+            false,
+        ),
+        (
+            "invalid-proc-macro-type",
+            "[package]\nname = \"p\"\n\n[lib]\nproc-macro = \"yes\"\n",
+            false,
+        ),
+        // Multi-line string spoofing `build = false` while `build.rs` exists
+        (
+            "multiline-spoof-build-false",
+            "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2024\"\ndescription = \"\"\"\nbuild = false\n\"\"\"\n",
+            true,
+        ),
+        // Malformed TOML syntax must fail closed
+        ("malformed-toml", "[package\nname = \"broken\"\n", false),
+    ];
+
+    for (name, manifest, create_build_rs) in cases {
+        let dir = tmp.path().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+        if *create_build_rs {
+            std::fs::write(dir.join("build.rs"), "fn main() {}\n").unwrap();
+        }
+        let err = validate_rust_plugin_source(&dir, name)
+            .expect_err(&format!("case `{name}` must be rejected"));
+        assert!(
+            matches!(err, BuildError::Policy(_)),
+            "case `{name}` expected BuildError::Policy, got: {err:?}"
+        );
+    }
+
+    // Non-UTF-8 Cargo.toml must fail closed
+    let non_utf8_dir = tmp.path().join("non-utf8");
+    std::fs::create_dir_all(&non_utf8_dir).unwrap();
+    std::fs::write(non_utf8_dir.join("Cargo.toml"), [0xff, 0xfe, 0x00, 0x80]).unwrap();
+    assert!(matches!(
+        validate_rust_plugin_source(&non_utf8_dir, "non-utf8"),
+        Err(BuildError::Policy(_))
+    ));
+
+    // `.cargo/config*` variant (beyond `config` / `config.toml`) must be rejected
+    let cfg_variant_dir = tmp.path().join("cargo-config-variant");
+    std::fs::create_dir_all(cfg_variant_dir.join(".cargo")).unwrap();
+    std::fs::write(
+        cfg_variant_dir.join("Cargo.toml"),
+        "[package]\nname = \"cfg-variant\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        cfg_variant_dir.join(".cargo/config.local"),
+        "[build]\nrustflags = []\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        validate_rust_plugin_source(&cfg_variant_dir, "cfg-variant"),
+        Err(BuildError::Policy(_))
+    ));
+}
+
+#[test]
+fn local_path_deps_and_workspace_members_are_validated_with_bounds() {
+    let tmp = TempDir::new("rust-local-deps-ws");
+
+    // 1. Local path dependency containing `build.rs`
+    let dep_build_root = tmp.path().join("dep-with-build-rs");
+    let helper_dir = dep_build_root.join("helper");
+    std::fs::create_dir_all(&helper_dir).unwrap();
+    std::fs::write(
+        dep_build_root.join("Cargo.toml"),
+        "[package]\nname = \"root\"\nversion = \"0.1.0\"\n\n[dependencies]\nhelper = { path = \"helper\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        helper_dir.join("Cargo.toml"),
+        "[package]\nname = \"helper\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(helper_dir.join("build.rs"), "fn main() {}\n").unwrap();
+    assert!(matches!(
+        validate_rust_plugin_source(&dep_build_root, "dep-with-build-rs"),
+        Err(BuildError::Policy(_))
+    ));
+
+    // 2. Target-specific path dependency with `proc-macro = true`
+    let target_dep_root = tmp.path().join("target-dep-proc-macro");
+    let macro_dep = target_dep_root.join("m");
+    std::fs::create_dir_all(&macro_dep).unwrap();
+    std::fs::write(
+        target_dep_root.join("Cargo.toml"),
+        "[package]\nname = \"root\"\nversion = \"0.1.0\"\n\n[target.'cfg(not(target_arch = \"wasm32\"))'.build-dependencies]\nm = { path = \"m\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        macro_dep.join("Cargo.toml"),
+        "[package]\nname = \"m\"\nversion = \"0.1.0\"\n\n[lib]\nproc-macro = true\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        validate_rust_plugin_source(&target_dep_root, "target-dep-proc-macro"),
+        Err(BuildError::Policy(_))
+    ));
+
+    // 3. Escaping `..` path dependency
+    let outside_dir = tmp.path().join("outside-crate");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    std::fs::write(
+        outside_dir.join("Cargo.toml"),
+        "[package]\nname = \"outside\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+
+    let escape_root = tmp.path().join("escape-dotdot");
+    std::fs::create_dir_all(&escape_root).unwrap();
+    std::fs::write(
+        escape_root.join("Cargo.toml"),
+        "[package]\nname = \"root\"\nversion = \"0.1.0\"\n\n[dependencies]\noutside = { path = \"../outside-crate\" }\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        validate_rust_plugin_source(&escape_root, "escape-dotdot"),
+        Err(BuildError::Policy(_))
+    ));
+
+    // 4. Symlink path dependency escaping `source_dir`
+    #[cfg(unix)]
+    {
+        let symlink_root = tmp.path().join("escape-symlink");
+        std::fs::create_dir_all(&symlink_root).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, symlink_root.join("linked")).unwrap();
+        std::fs::write(
+            symlink_root.join("Cargo.toml"),
+            "[package]\nname = \"root\"\nversion = \"0.1.0\"\n\n[dependencies]\nlinked = { path = \"linked\" }\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            validate_rust_plugin_source(&symlink_root, "escape-symlink"),
+            Err(BuildError::Policy(_))
+        ));
+    }
+
+    // 5. `[workspace].members` (glob) containing `build.rs` and `proc-macro = true`
+    for (ws_name, member_toml, add_build_rs) in [
+        (
+            "ws-member-build-rs",
+            "[package]\nname = \"m1\"\nversion = \"0.1.0\"\n",
+            true,
+        ),
+        (
+            "ws-member-proc-macro",
+            "[package]\nname = \"m1\"\nversion = \"0.1.0\"\n\n[lib]\nproc-macro = true\n",
+            false,
+        ),
+    ] {
+        let ws_root = tmp.path().join(ws_name);
+        let member_dir = ws_root.join("crates/m1");
+        std::fs::create_dir_all(&member_dir).unwrap();
+        std::fs::write(
+            ws_root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n",
+        )
+        .unwrap();
+        std::fs::write(member_dir.join("Cargo.toml"), member_toml).unwrap();
+        if add_build_rs {
+            std::fs::write(member_dir.join("build.rs"), "fn main() {}\n").unwrap();
+        }
+        assert!(matches!(
+            validate_rust_plugin_source(&ws_root, ws_name),
+            Err(BuildError::Policy(_))
+        ));
+    }
+
+    // 6. Valid local workspace + cyclic path dependencies pass cleanly without infinite loop
+    let clean_ws = tmp.path().join("clean-cyclic-ws");
+    let crate_a = clean_ws.join("crates/a");
+    let crate_b = clean_ws.join("crates/b");
+    std::fs::create_dir_all(&crate_a).unwrap();
+    std::fs::create_dir_all(&crate_b).unwrap();
+    std::fs::write(
+        clean_ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/*\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        crate_a.join("Cargo.toml"),
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n\n[dependencies]\nb = { path = \"../b\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        crate_b.join("Cargo.toml"),
+        "[package]\nname = \"b\"\nversion = \"0.1.0\"\n\n[dev-dependencies]\na = { path = \"../a\" }\n",
+    )
+    .unwrap();
+    validate_rust_plugin_source(&clean_ws, "clean-cyclic-ws")
+        .expect("clean local workspace with cyclic dev-dep must pass");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn valid_rust_plugin_passes_gate_and_discovers_cargo_lib_name_from_toml() {
+    let tmp = TempDir::new("rust-lib-name-discovery");
+    let plugin_dir = tmp.path().join("my-plugin");
+    let target_dir = plugin_dir.join("target/wasm32-wasip2/debug");
+    std::fs::create_dir_all(&target_dir).unwrap();
+
+    // Manifest uses quoted table header and `[lib]` name override (with hyphens -> underscores)
+    std::fs::write(
+        plugin_dir.join("Cargo.toml"),
+        "[\"package\"]\nname = \"pkg-ignored\"\nversion = \"0.1.0\"\n\n[\"lib\"]\nname = \"custom-plugin-lib\"\ncrate-type = [\"cdylib\"]\n",
+    )
+    .unwrap();
+    let wasm_bytes =
+        build_static_component_wasm(&encode_postcard(&RevPayload { rev: 42 }).unwrap());
+    std::fs::write(target_dir.join("custom_plugin_lib.wasm"), &wasm_bytes).unwrap();
+    // Place a second `.wasm` file in target_dir so fallback single-file scan cannot guess it;
+    // discovery MUST succeed via `read_cargo_lib_or_package_name`.
+    std::fs::write(target_dir.join("decoy.wasm"), b"not-used").unwrap();
+
+    let cfg = vec![PluginBuildConfig {
+        id: Some("my-plugin".to_string()),
+        source: "./my-plugin".to_string(),
+        toolchain: Some(PluginToolchain::Rust),
+        sign_key: None,
+        watch: Vec::new(),
+        watch_ignore: Vec::new(),
+        ignore_dirs: Vec::new(),
+        watch_extensions: Vec::new(),
+        build: Vec::new(),
+        output: "./dist/my-plugin.wasm".to_string(),
+        artifact: None,
+    }];
+    let mut spec = resolve_plugin_builds(&cfg, tmp.path(), &BuildRunOptions::default())
+        .expect("resolve spec")
+        .remove(0);
+    // Replace cargo invocation with `true` while keeping `uses_default_cargo = true`
+    spec.command_argv = vec!["true".to_string()];
+
+    let success = build_single_plugin(&spec)
+        .await
+        .expect("valid manifest should pass gate and discover lib artifact via toml parser");
+    assert_eq!(success.plugin_id, "my-plugin");
+    assert_eq!(
+        std::fs::read(tmp.path().join("dist/my-plugin.wasm")).unwrap(),
+        wasm_bytes
+    );
+}
