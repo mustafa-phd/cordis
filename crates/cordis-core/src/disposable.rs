@@ -17,55 +17,42 @@ use std::task::{Context as TaskContext, Poll};
 
 static NEXT_EFFECT_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Diagnostic metadata tree describing registered effects on a [`Fiber`](crate::Fiber).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffectMetadata {
     pub label: Option<String>,
     pub children: Vec<EffectMetadata>,
-    /// Source call-site location (`file:line:col`) where this effect was registered.
     #[serde(default)]
     pub place: Option<String>,
-    /// Timestamp when this effect was registered.
     #[serde(default)]
     pub registered_at: Option<Timestamp>,
 }
 
-/// Disposer callback invoked during effect teardown.
 pub enum DisposerFn {
     Sync(Box<dyn FnOnce() -> Result<(), CoreError> + Send>),
     Async(Box<dyn FnOnce() -> BoxFuture<'static, Result<(), CoreError>> + Send>),
 }
 
-/// Output returned by a component or `fiber.effect(...)` setup closure.
 #[derive(Default)]
 pub enum EffectOutput {
-    /// No teardown work required.
     #[default]
     None,
-    /// A single synchronous or asynchronous disposer.
     Disposer(DisposerFn),
-    /// A sequence of child [`Disposable`] handles whose ownership is collected by this effect.
     Children(Vec<Disposable>),
 }
 
 impl EffectOutput {
-    /// Creates a synchronous disposer effect output.
-    pub fn sync<F>(f: F) -> Self
-    where
-        F: FnOnce() -> Result<(), CoreError> + Send + 'static,
-    {
+    pub fn sync<F: FnOnce() -> Result<(), CoreError> + Send + 'static>(f: F) -> Self {
         Self::Disposer(DisposerFn::Sync(Box::new(f)))
     }
 
-    /// Creates an asynchronous disposer effect output.
-    pub fn async_disposer<F>(f: F) -> Self
-    where
+    pub fn async_disposer<
         F: FnOnce() -> BoxFuture<'static, Result<(), CoreError>> + Send + 'static,
-    {
+    >(
+        f: F,
+    ) -> Self {
         Self::Disposer(DisposerFn::Async(Box::new(f)))
     }
 
-    /// Creates a composite effect output from a list of child [`Disposable`] handles.
     pub fn children(disposables: Vec<Disposable>) -> Self {
         Self::Children(disposables)
     }
@@ -105,6 +92,12 @@ pub(crate) struct EffectEntry {
     state: Mutex<EffectState>,
 }
 
+type TakenState = (
+    Vec<Arc<EffectEntry>>,
+    Option<DisposerFn>,
+    Option<Weak<FiberInner>>,
+);
+
 impl EffectEntry {
     pub(crate) fn new(
         label: Option<String>,
@@ -115,9 +108,8 @@ impl EffectEntry {
         disposer: Option<DisposerFn>,
         owner_fiber: Option<Weak<FiberInner>>,
     ) -> Arc<Self> {
-        let id = NEXT_EFFECT_ID.fetch_add(1, Ordering::Relaxed);
         Arc::new(Self {
-            id,
+            id: NEXT_EFFECT_ID.fetch_add(1, Ordering::Relaxed),
             label,
             place,
             registered_at,
@@ -146,11 +138,18 @@ impl EffectEntry {
         let _ = lock(&self.state).owner_fiber.take();
     }
 
+    fn take_state(&self) -> TakenState {
+        let mut s = lock(&self.state);
+        (
+            std::mem::take(&mut s.children),
+            s.disposer.take(),
+            s.owner_fiber.take(),
+        )
+    }
+
     #[inline]
     fn finalize_owner(id: u64, owner_fiber: Option<Weak<FiberInner>>) {
-        if let Some(weak_fiber) = owner_fiber
-            && let Some(inner) = weak_fiber.upgrade()
-        {
+        if let Some(inner) = owner_fiber.and_then(|w| w.upgrade()) {
             inner.remove_disposable(id);
         }
     }
@@ -160,7 +159,7 @@ impl EffectEntry {
         if let Some(DisposerFn::Sync(f)) = disposer {
             match std::panic::catch_unwind(AssertUnwindSafe(f)) {
                 Ok(res) => res,
-                Err(payload) => Err(CoreError::from_panic(payload, "sync disposer")),
+                Err(p) => Err(CoreError::from_panic(p, "sync disposer")),
             }
         } else {
             Ok(())
@@ -168,14 +167,13 @@ impl EffectEntry {
     }
 
     pub(crate) fn metadata(&self) -> EffectMetadata {
-        let children = lock(&self.state)
-            .children
-            .iter()
-            .map(|c| c.metadata())
-            .collect();
         EffectMetadata {
             label: self.label.clone(),
-            children,
+            children: lock(&self.state)
+                .children
+                .iter()
+                .map(|c| c.metadata())
+                .collect(),
             place: Some(self.place.to_string()),
             registered_at: Some(self.registered_at),
         }
@@ -185,10 +183,10 @@ impl EffectEntry {
         if !self.has_async_subtree || self.disposed.load(Ordering::SeqCst) {
             return false;
         }
-        let mut stack: Vec<Arc<EffectEntry>> = Vec::new();
-        {
-            let state = lock(&self.state);
-            if matches!(state.disposer.as_ref(), Some(DisposerFn::Async(_))) {
+        let mut stack = Vec::new();
+        let inspect = |entry: &EffectEntry, stack: &mut Vec<Arc<EffectEntry>>| -> bool {
+            let state = lock(&entry.state);
+            if matches!(state.disposer, Some(DisposerFn::Async(_))) {
                 return true;
             }
             for child in &state.children {
@@ -196,19 +194,14 @@ impl EffectEntry {
                     stack.push(Arc::clone(child));
                 }
             }
+            false
+        };
+        if inspect(self, &mut stack) {
+            return true;
         }
         while let Some(node) = stack.pop() {
-            if node.disposed.load(Ordering::SeqCst) {
-                continue;
-            }
-            let state = lock(&node.state);
-            if matches!(state.disposer.as_ref(), Some(DisposerFn::Async(_))) {
+            if !node.disposed.load(Ordering::SeqCst) && inspect(&node, &mut stack) {
                 return true;
-            }
-            for child in &state.children {
-                if child.has_async_subtree && !child.disposed.load(Ordering::SeqCst) {
-                    stack.push(Arc::clone(child));
-                }
             }
         }
         false
@@ -227,106 +220,55 @@ impl EffectEntry {
     }
 
     pub(crate) fn dispose_sync_unchecked(&self) -> Result<(), CoreError> {
-        struct DisposeFrame {
+        struct Frame {
             id: u64,
             children: Vec<Arc<EffectEntry>>,
             disposer: Option<DisposerFn>,
             owner_fiber: Option<Weak<FiberInner>>,
         }
-
         if self.disposed.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
-        let (mut root_children, root_disposer, root_owner) = {
-            let mut state = lock(&self.state);
-            (
-                std::mem::take(&mut state.children),
-                state.disposer.take(),
-                state.owner_fiber.take(),
-            )
-        };
+        let (children, disposer, owner_fiber) = self.take_state();
+        let mut stack = vec![Frame {
+            id: self.id,
+            children,
+            disposer,
+            owner_fiber,
+        }];
         let mut first_err: Option<CoreError> = None;
 
-        if !root_children.is_empty() {
-            let mut stack: Vec<DisposeFrame> = Vec::new();
-            while let Some(child) = root_children.pop() {
+        while let Some(frame) = stack.last_mut() {
+            if let Some(child) = frame.children.pop() {
                 if child.disposed.swap(true, Ordering::SeqCst) {
                     continue;
                 }
-                let (child_children, child_disposer, child_owner) = {
-                    let mut state = lock(&child.state);
-                    (
-                        std::mem::take(&mut state.children),
-                        state.disposer.take(),
-                        state.owner_fiber.take(),
-                    )
-                };
-                if child_children.is_empty() {
-                    if let Err(err) = Self::run_sync_disposer_fn(child_disposer)
+                let (children, disposer, owner_fiber) = child.take_state();
+                if children.is_empty() {
+                    if let Err(err) = Self::run_sync_disposer_fn(disposer)
                         && first_err.is_none()
                     {
                         first_err = Some(err);
                     }
-                    Self::finalize_owner(child.id, child_owner);
-                    continue;
+                    Self::finalize_owner(child.id, owner_fiber);
+                } else {
+                    stack.push(Frame {
+                        id: child.id,
+                        children,
+                        disposer,
+                        owner_fiber,
+                    });
                 }
-                stack.push(DisposeFrame {
-                    id: child.id,
-                    children: child_children,
-                    disposer: child_disposer,
-                    owner_fiber: child_owner,
-                });
-
-                while let Some(frame) = stack.last_mut() {
-                    if let Some(next_child) = frame.children.pop() {
-                        if next_child.disposed.swap(true, Ordering::SeqCst) {
-                            continue;
-                        }
-                        let (next_children, next_disposer, next_owner) = {
-                            let mut state = lock(&next_child.state);
-                            (
-                                std::mem::take(&mut state.children),
-                                state.disposer.take(),
-                                state.owner_fiber.take(),
-                            )
-                        };
-                        if next_children.is_empty() {
-                            if let Err(err) = Self::run_sync_disposer_fn(next_disposer)
-                                && first_err.is_none()
-                            {
-                                first_err = Some(err);
-                            }
-                            Self::finalize_owner(next_child.id, next_owner);
-                        } else {
-                            stack.push(DisposeFrame {
-                                id: next_child.id,
-                                children: next_children,
-                                disposer: next_disposer,
-                                owner_fiber: next_owner,
-                            });
-                        }
-                    } else if let Some(done) = stack.pop() {
-                        if let Err(err) = Self::run_sync_disposer_fn(done.disposer)
-                            && first_err.is_none()
-                        {
-                            first_err = Some(err);
-                        }
-                        Self::finalize_owner(done.id, done.owner_fiber);
-                    }
+            } else if let Some(done) = stack.pop() {
+                if let Err(err) = Self::run_sync_disposer_fn(done.disposer)
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
                 }
+                Self::finalize_owner(done.id, done.owner_fiber);
             }
         }
-
-        if let Err(err) = Self::run_sync_disposer_fn(root_disposer)
-            && first_err.is_none()
-        {
-            first_err = Some(err);
-        }
-        Self::finalize_owner(self.id, root_owner);
-        match first_err {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
+        first_err.map_or(Ok(()), Err)
     }
 
     pub(crate) fn dispose_async(self: Arc<Self>) -> BoxFuture<'static, Result<(), CoreError>> {
@@ -334,16 +276,8 @@ impl EffectEntry {
             if self.disposed.swap(true, Ordering::SeqCst) {
                 return Ok(());
             }
-            let (children, disposer, owner_fiber) = {
-                let mut state = lock(&self.state);
-                (
-                    std::mem::take(&mut state.children),
-                    state.disposer.take(),
-                    state.owner_fiber.take(),
-                )
-            };
+            let (children, disposer, owner_fiber) = self.take_state();
             let mut first_err: Option<CoreError> = None;
-            // Dispose children in reverse registration order (LIFO).
             for child in children.into_iter().rev() {
                 if let Err(err) = child.dispose_async().await
                     && first_err.is_none()
@@ -353,16 +287,13 @@ impl EffectEntry {
             }
             if let Some(d) = disposer {
                 let res = match d {
-                    DisposerFn::Sync(f) => match std::panic::catch_unwind(AssertUnwindSafe(f)) {
-                        Ok(res) => res,
-                        Err(payload) => Err(CoreError::from_panic(payload, "sync disposer")),
-                    },
+                    DisposerFn::Sync(_) => Self::run_sync_disposer_fn(Some(d)),
                     DisposerFn::Async(f) => match std::panic::catch_unwind(AssertUnwindSafe(f)) {
-                        Ok(fut) => match AssertUnwindSafe(fut).catch_unwind().await {
-                            Ok(res) => res,
-                            Err(payload) => Err(CoreError::from_panic(payload, "async disposer")),
-                        },
-                        Err(payload) => Err(CoreError::from_panic(payload, "async disposer")),
+                        Ok(fut) => AssertUnwindSafe(fut)
+                            .catch_unwind()
+                            .await
+                            .unwrap_or_else(|p| Err(CoreError::from_panic(p, "async disposer"))),
+                        Err(p) => Err(CoreError::from_panic(p, "async disposer")),
                     },
                 };
                 if let Err(err) = res
@@ -372,16 +303,11 @@ impl EffectEntry {
                 }
             }
             Self::finalize_owner(self.id, owner_fiber);
-            match first_err {
-                Some(err) => Err(err),
-                None => Ok(()),
-            }
+            first_err.map_or(Ok(()), Err)
         })
     }
 }
 
-/// Handle to a registered effect on a [`Fiber`](crate::Fiber) that can revert the effect
-/// synchronously or asynchronously.
 #[derive(Clone)]
 pub struct Disposable {
     entry: Arc<EffectEntry>,
@@ -403,22 +329,14 @@ impl Disposable {
         self.entry
     }
 
-    /// Returns the unique effect ID.
     pub fn id(&self) -> u64 {
         self.entry.id
     }
 
-    /// Reverts a synchronous effect immediately.
-    ///
-    /// Returns [`FiberErrorCode::AsyncDisposalRequired`] without mutating the
-    /// effect's disposed state if this effect or any undisposed child effect has
-    /// an asynchronous disposer, allowing a subsequent [`Disposable::dispose`]
-    /// call to perform full teardown.
     pub fn dispose_sync(&self) -> Result<(), CoreError> {
         self.entry.dispose_sync_only()
     }
 
-    /// Reverts the effect asynchronously, driving the root scheduler until complete.
     pub fn dispose(&self) -> DisposeEffectFuture {
         DisposeEffectFuture {
             fut: Arc::clone(&self.entry).dispose_async(),
@@ -441,7 +359,6 @@ impl std::fmt::Debug for Disposable {
     }
 }
 
-/// Future returned by [`Disposable::dispose`].
 pub struct DisposeEffectFuture {
     fut: BoxFuture<'static, Result<(), CoreError>>,
     root: Arc<RootState>,

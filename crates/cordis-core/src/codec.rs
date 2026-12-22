@@ -1,12 +1,9 @@
-//! Shared binary `postcard` serialization helpers, [`PostcardCodec`] trait,
-//! and strict ASCII hexadecimal encoding/decoding helpers.
-
-use std::fmt;
+//! Shared `postcard` binary serialization and strict ASCII hex helpers.
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use std::fmt;
 
-/// Decodes a single ASCII hex digit into `0..=15`.
 #[inline]
 pub fn hex_nibble(b: u8) -> Option<u8> {
     match b {
@@ -17,14 +14,10 @@ pub fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-/// Error returned by strict ASCII hexadecimal decoding helpers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HexDecodeError {
-    /// Input byte length did not match the expected fixed hex character count.
     InvalidLength { expected: usize, actual: usize },
-    /// Input had an odd number of ASCII bytes.
     OddLength { actual: usize },
-    /// Input contained a non-hex byte at the given 0-based byte offset.
     InvalidByte { offset: usize, byte: u8 },
 }
 
@@ -37,16 +30,13 @@ impl fmt::Display for HexDecodeError {
             Self::OddLength { actual } => {
                 write!(f, "expected even number of hex chars, got {actual}")
             }
-            Self::InvalidByte { offset, .. } => {
-                write!(f, "invalid hex byte at offset {offset}")
-            }
+            Self::InvalidByte { offset, .. } => write!(f, "invalid hex byte at offset {offset}"),
         }
     }
 }
 
 impl std::error::Error for HexDecodeError {}
 
-/// Encodes a byte slice as a lowercase hexadecimal string.
 pub fn encode_hex_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -57,19 +47,7 @@ pub fn encode_hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-/// Strictly decodes an ASCII hexadecimal string of exact length `N * 2` into `[u8; N]`.
-///
-/// Accepts both lowercase (`a`–`f`) and uppercase (`A`–`F`) hex digits.
-pub fn decode_hex_array<const N: usize>(hex: &str) -> Result<[u8; N], HexDecodeError> {
-    let bytes = hex.as_bytes();
-    let expected = N * 2;
-    if bytes.len() != expected {
-        return Err(HexDecodeError::InvalidLength {
-            expected,
-            actual: bytes.len(),
-        });
-    }
-    let mut out = [0u8; N];
+fn decode_hex_into(bytes: &[u8], out: &mut [u8]) -> Result<(), HexDecodeError> {
     let (chunks, _) = bytes.as_chunks::<2>();
     for (i, &[hi_b, lo_b]) in chunks.iter().enumerate() {
         let hi = hex_nibble(hi_b).ok_or(HexDecodeError::InvalidByte {
@@ -82,12 +60,22 @@ pub fn decode_hex_array<const N: usize>(hex: &str) -> Result<[u8; N], HexDecodeE
         })?;
         out[i] = (hi << 4) | lo;
     }
+    Ok(())
+}
+
+pub fn decode_hex_array<const N: usize>(hex: &str) -> Result<[u8; N], HexDecodeError> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != N * 2 {
+        return Err(HexDecodeError::InvalidLength {
+            expected: N * 2,
+            actual: bytes.len(),
+        });
+    }
+    let mut out = [0u8; N];
+    decode_hex_into(bytes, &mut out)?;
     Ok(out)
 }
 
-/// Strictly decodes an even-length ASCII hexadecimal string into raw bytes.
-///
-/// Accepts both lowercase (`a`–`f`) and uppercase (`A`–`F`) hex digits.
 pub fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, HexDecodeError> {
     let bytes = hex.as_bytes();
     if !bytes.len().is_multiple_of(2) {
@@ -95,29 +83,16 @@ pub fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, HexDecodeError> {
             actual: bytes.len(),
         });
     }
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    let (chunks, _) = bytes.as_chunks::<2>();
-    for (i, &[hi_b, lo_b]) in chunks.iter().enumerate() {
-        let hi = hex_nibble(hi_b).ok_or(HexDecodeError::InvalidByte {
-            offset: i * 2,
-            byte: hi_b,
-        })?;
-        let lo = hex_nibble(lo_b).ok_or(HexDecodeError::InvalidByte {
-            offset: i * 2 + 1,
-            byte: lo_b,
-        })?;
-        out.push((hi << 4) | lo);
-    }
+    let mut out = vec![0u8; bytes.len() / 2];
+    decode_hex_into(bytes, &mut out)?;
     Ok(out)
 }
 
-/// Encodes any `Serialize` value into a compact binary `postcard` byte vector.
 #[inline]
 pub fn encode_postcard<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, postcard::Error> {
     postcard::to_allocvec(value)
 }
 
-/// Strictly decodes a `postcard` binary frame into `T`, rejecting any trailing unconsumed bytes.
 #[inline]
 pub fn decode_postcard<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, postcard::Error> {
     let (value, trailing) = postcard::take_from_bytes(bytes)?;
@@ -127,22 +102,17 @@ pub fn decode_postcard<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, postcard:
     Ok(value)
 }
 
-/// Decodes a `postcard` binary frame into `T` using standard `postcard::from_bytes`.
 #[inline]
 pub fn decode_postcard_lenient<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, postcard::Error> {
     postcard::from_bytes(bytes)
 }
 
-/// Blanket codec trait providing uniform `to_postcard` and `from_postcard` methods
-/// for any `Serialize + DeserializeOwned` type.
 pub trait PostcardCodec: Serialize + DeserializeOwned {
-    /// Serializes `self` to compact binary `postcard` bytes.
     #[inline]
     fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
         encode_postcard(self)
     }
 
-    /// Strictly deserializes `Self` from binary `postcard` bytes, rejecting trailing bytes.
     #[inline]
     fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
         decode_postcard(bytes)
