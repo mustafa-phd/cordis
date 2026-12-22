@@ -23,7 +23,7 @@ use url::Url;
 use cordis_fs::local::watcher::__test_support::{
     DebounceQueue, EventProcessor, OsWatcher, WatchMsg, WatchRegistry, compile_filter,
     map_event_kind, merge_event_kind, passes_filter, policy_permits_path, register_dir_tree,
-    run_event_loop, unwatch_dir_tree,
+    run_async_event_loop, run_event_loop, unwatch_dir_tree,
 };
 use cordis_fs::local::watcher::{classify_notify_error, notify_error_to_fs_error, watch_path};
 
@@ -937,6 +937,243 @@ fn register_dir_tree_and_processor_gate_out_of_policy_symlinks_without_registeri
         "retargeted symlink must be unwatched"
     );
     assert!(!lock(&registry).watched_canonical_dirs().contains(&secret));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn sync_event_loop_honors_stop_flag_set_during_process() {
+    let root = make_temp_dir("sync-stop-during-process");
+    let file = root.join("a.txt");
+    std::fs::write(&file, "hello").unwrap();
+
+    let root_url = Url::from_directory_path(&root).unwrap();
+    let watcher = Arc::new(Watcher::new(root_url, WatchOptions::default()));
+    let emitted = Arc::new(Mutex::new(Vec::<WatchEvent>::new()));
+    let emitted_cb = Arc::clone(&emitted);
+    let _unsub = watcher.on_event(move |ev| lock(&emitted_cb).push(ev));
+
+    let (mock, _w, unwatched, _f) = MockOsWatcher::new();
+    let mut reg = WatchRegistry::new(Box::new(mock));
+    reg.register_dir(root.clone(), root.clone(), None).unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+
+    // Flip stop_flag inside the filter predicate while processor.process(event) is running,
+    // keeping watcher open so only the post-process stop_flag check can stop emission.
+    let stop_in_filter = Arc::clone(&stop_flag);
+    let keep = Arc::new(
+        compile_filter(&WatchFilter::Predicate(Arc::new(move |_rel, _is_dir| {
+            stop_in_filter.store(true, Ordering::Release);
+            true
+        })))
+        .unwrap(),
+    );
+
+    let processor = EventProcessor {
+        watcher: Arc::downgrade(&watcher),
+        registry: Arc::clone(&registry),
+        canonical_root: root.clone(),
+        target_file: root.clone(),
+        is_file: false,
+        keep: Some(keep),
+        stop_flag: Arc::clone(&stop_flag),
+    };
+
+    let (tx, rx) = mpsc::sync_channel::<WatchMsg>(4);
+    let overflow = Arc::new(AtomicBool::new(false));
+    let create_event = Event::new(EventKind::Create(CreateKind::File)).add_path(file);
+    tx.try_send(WatchMsg::Event(create_event)).unwrap();
+
+    // Keep `tx` alive across run_event_loop; the loop must exit immediately due to stop_flag
+    // rather than emitting the event or blocking on rx.recv().
+    run_event_loop(processor, rx, None, overflow, Arc::clone(&stop_flag));
+    drop(tx);
+
+    assert!(lock(&emitted).is_empty());
+    assert!(stop_flag.load(Ordering::Acquire));
+    assert!(lock(&registry).watched_logical_dirs().is_empty());
+    assert_eq!(lock(&unwatched).as_slice(), std::slice::from_ref(&root));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn sync_event_loop_flushes_expired_debounced_events() {
+    let root = make_temp_dir("sync-debounce-flush");
+    let file = root.join("a.txt");
+    std::fs::write(&file, "hello").unwrap();
+
+    let root_url = Url::from_directory_path(&root).unwrap();
+    let file_url = Url::from_file_path(&file).unwrap();
+    let watcher = Arc::new(Watcher::new(root_url, WatchOptions::default()));
+    let (ev_tx, ev_rx) = mpsc::channel::<WatchEvent>();
+    let _unsub = watcher.on_event(move |ev| {
+        let _ = ev_tx.send(ev);
+    });
+
+    let (mock, _w, unwatched, _f) = MockOsWatcher::new();
+    let mut reg = WatchRegistry::new(Box::new(mock));
+    reg.register_dir(root.clone(), root.clone(), None).unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+
+    let processor = EventProcessor {
+        watcher: Arc::downgrade(&watcher),
+        registry: Arc::clone(&registry),
+        canonical_root: root.clone(),
+        target_file: root.clone(),
+        is_file: false,
+        keep: None,
+        stop_flag: Arc::clone(&stop_flag),
+    };
+
+    let (tx, rx) = mpsc::sync_channel::<WatchMsg>(8);
+    let overflow = Arc::new(AtomicBool::new(false));
+    let stop_worker = Arc::clone(&stop_flag);
+    let handle = std::thread::spawn(move || {
+        run_event_loop(
+            processor,
+            rx,
+            Some(Duration::from_millis(25)),
+            overflow,
+            stop_worker,
+        );
+    });
+
+    tx.send(WatchMsg::Event(
+        Event::new(EventKind::Create(CreateKind::File)).add_path(file.clone()),
+    ))
+    .unwrap();
+    tx.send(WatchMsg::Event(
+        Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content))).add_path(file),
+    ))
+    .unwrap();
+
+    let flushed = ev_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("expected debounced event to flush in sync loop");
+    assert_eq!(flushed.url, file_url);
+    assert_eq!(flushed.kind, WatchEventKind::Create);
+
+    tx.send(WatchMsg::Dispose).unwrap();
+    handle.join().unwrap();
+
+    assert!(ev_rx.try_recv().is_err());
+    assert!(stop_flag.load(Ordering::Acquire));
+    assert!(lock(&registry).watched_logical_dirs().is_empty());
+    assert_eq!(lock(&unwatched).as_slice(), std::slice::from_ref(&root));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn async_event_loop_flushes_expired_debounced_events() {
+    let root = make_temp_dir("async-debounce-flush");
+    let file = root.join("a.txt");
+    std::fs::write(&file, "hello").unwrap();
+
+    let root_url = Url::from_directory_path(&root).unwrap();
+    let file_url = Url::from_file_path(&file).unwrap();
+    let watcher = Arc::new(Watcher::new(root_url, WatchOptions::default()));
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<WatchEvent>();
+    let _unsub = watcher.on_event(move |ev| {
+        let _ = ev_tx.send(ev);
+    });
+
+    let (mock, _w, unwatched, _f) = MockOsWatcher::new();
+    let mut reg = WatchRegistry::new(Box::new(mock));
+    reg.register_dir(root.clone(), root.clone(), None).unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+
+    let processor = Arc::new(EventProcessor {
+        watcher: Arc::downgrade(&watcher),
+        registry: Arc::clone(&registry),
+        canonical_root: root.clone(),
+        target_file: root.clone(),
+        is_file: false,
+        keep: None,
+        stop_flag: Arc::clone(&stop_flag),
+    });
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<WatchMsg>(8);
+    let overflow = Arc::new(AtomicBool::new(false));
+    let task = tokio::spawn(run_async_event_loop(
+        processor,
+        rx,
+        Some(Duration::from_millis(25)),
+        overflow,
+        Arc::clone(&stop_flag),
+    ));
+
+    tx.send(WatchMsg::Event(
+        Event::new(EventKind::Create(CreateKind::File)).add_path(file.clone()),
+    ))
+    .await
+    .unwrap();
+    tx.send(WatchMsg::Event(
+        Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content))).add_path(file),
+    ))
+    .await
+    .unwrap();
+
+    let flushed = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+        .await
+        .expect("timed out waiting for async debounced event")
+        .expect("event channel closed unexpectedly");
+    assert_eq!(flushed.url, file_url);
+    assert_eq!(flushed.kind, WatchEventKind::Create);
+
+    tx.send(WatchMsg::Dispose).await.unwrap();
+    task.await.unwrap();
+
+    assert!(ev_rx.try_recv().is_err());
+    assert!(stop_flag.load(Ordering::Acquire));
+    assert!(lock(&registry).watched_logical_dirs().is_empty());
+    assert_eq!(lock(&unwatched).as_slice(), std::slice::from_ref(&root));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn async_event_loop_emits_overflow_and_honors_stop_flag() {
+    let root = make_temp_dir("async-overflow-stop");
+    let root_url = Url::from_directory_path(&root).unwrap();
+    let watcher = Arc::new(Watcher::new(root_url.clone(), WatchOptions::default()));
+    let errors = Arc::new(Mutex::new(Vec::<FsError>::new()));
+    let err_cb = Arc::clone(&errors);
+    let _unsub = watcher.on_error(move |err| lock(&err_cb).push(err));
+
+    let (mock, _w, unwatched, _f) = MockOsWatcher::new();
+    let mut reg = WatchRegistry::new(Box::new(mock));
+    reg.register_dir(root.clone(), root.clone(), None).unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+
+    let processor = Arc::new(EventProcessor {
+        watcher: Arc::downgrade(&watcher),
+        registry: Arc::clone(&registry),
+        canonical_root: root.clone(),
+        target_file: root.clone(),
+        is_file: false,
+        keep: None,
+        stop_flag: Arc::clone(&stop_flag),
+    });
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<WatchMsg>(4);
+    let overflow = Arc::new(AtomicBool::new(true));
+    tx.send(WatchMsg::Dispose).await.unwrap();
+
+    run_async_event_loop(processor, rx, None, overflow, Arc::clone(&stop_flag)).await;
+
+    let captured = lock(&errors).clone();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].code, FsErrorCode::Busy);
+    assert_eq!(captured[0].url(), Some(&root_url));
+    assert!(stop_flag.load(Ordering::Acquire));
+    assert!(lock(&registry).watched_logical_dirs().is_empty());
+    assert_eq!(lock(&unwatched).as_slice(), std::slice::from_ref(&root));
 
     let _ = std::fs::remove_dir_all(&root);
 }

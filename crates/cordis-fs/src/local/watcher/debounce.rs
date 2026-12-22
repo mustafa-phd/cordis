@@ -130,6 +130,139 @@ pub(super) fn emit_overflow_error(watcher: &Watcher) {
     ));
 }
 
+enum FlushOutcome {
+    WaitUntil(StdInstant),
+    WaitIndefinitely,
+    Flushed,
+    Stopped,
+}
+
+struct DebounceLoopState {
+    queue: DebounceQueue,
+    expired: Vec<WatchEvent>,
+    debounce: Option<Duration>,
+    overflow: Arc<AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
+}
+
+impl DebounceLoopState {
+    fn new(
+        debounce: Option<Duration>,
+        overflow: Arc<AtomicBool>,
+        stop_flag: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            queue: DebounceQueue::default(),
+            expired: Vec::new(),
+            debounce,
+            overflow,
+            stop_flag,
+        }
+    }
+
+    fn active_watcher(&mut self, processor: &EventProcessor) -> Option<Arc<Watcher>> {
+        if self.stop_flag.load(Ordering::Acquire) {
+            self.queue.clear();
+            return None;
+        }
+        let Some(watcher) = processor.watcher.upgrade() else {
+            self.stop_flag.store(true, Ordering::Release);
+            self.queue.clear();
+            return None;
+        };
+        if watcher.is_closed() {
+            self.stop_flag.store(true, Ordering::Release);
+            self.queue.clear();
+            return None;
+        }
+        Some(watcher)
+    }
+
+    fn check_overflow(&mut self, processor: &EventProcessor) -> bool {
+        let Some(watcher) = self.active_watcher(processor) else {
+            return false;
+        };
+        if self.overflow.swap(false, Ordering::AcqRel) {
+            emit_overflow_error(&watcher);
+        }
+        true
+    }
+
+    fn flush_expired_debounces(&mut self, processor: &EventProcessor) -> FlushOutcome {
+        let Some(next_deadline) = self.queue.peek_deadline() else {
+            return FlushOutcome::WaitIndefinitely;
+        };
+        let now = StdInstant::now();
+        if next_deadline > now {
+            return FlushOutcome::WaitUntil(next_deadline);
+        }
+        self.expired.clear();
+        self.queue.pop_expired(now, &mut self.expired);
+        let Some(watcher) = self.active_watcher(processor) else {
+            return FlushOutcome::Stopped;
+        };
+        for ev in self.expired.drain(..) {
+            if self.stop_flag.load(Ordering::Acquire) || watcher.is_closed() {
+                self.stop_flag.store(true, Ordering::Release);
+                self.queue.clear();
+                return FlushOutcome::Stopped;
+            }
+            watcher.emit_event(ev);
+        }
+        FlushOutcome::Flushed
+    }
+
+    fn apply_processed_event(
+        &mut self,
+        processor: &EventProcessor,
+        events: Vec<(PathBuf, WatchEvent)>,
+    ) -> bool {
+        let Some(watcher) = self.active_watcher(processor) else {
+            return false;
+        };
+        match self.debounce {
+            Some(window) => {
+                let deadline = StdInstant::now() + window;
+                for (path, ev) in events {
+                    self.queue.push(path, ev, deadline);
+                }
+            }
+            None => {
+                for (_, ev) in events {
+                    if self.stop_flag.load(Ordering::Acquire) || watcher.is_closed() {
+                        self.stop_flag.store(true, Ordering::Release);
+                        self.queue.clear();
+                        return false;
+                    }
+                    watcher.emit_event(ev);
+                }
+            }
+        }
+        true
+    }
+
+    fn handle_error(&mut self, processor: &EventProcessor, err: notify::Error) -> bool {
+        let Some(watcher) = self.active_watcher(processor) else {
+            return false;
+        };
+        watcher.emit_error(notify_error_to_fs_error(err, watcher.url()));
+        true
+    }
+
+    fn handle_dispose(&mut self) -> bool {
+        self.stop_flag.store(true, Ordering::Release);
+        self.queue.clear();
+        false
+    }
+
+    fn finish(mut self, processor: &EventProcessor) {
+        self.queue.clear();
+        self.stop_flag.store(true, Ordering::Release);
+        let mut reg = processor.registry.lock().unwrap_or_else(|e| e.into_inner());
+        reg.dispose();
+    }
+}
+
 pub fn run_event_loop(
     processor: EventProcessor,
     rx: mpsc::Receiver<WatchMsg>,
@@ -137,333 +270,118 @@ pub fn run_event_loop(
     overflow: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
 ) {
-    let mut queue = DebounceQueue::default();
-    let mut expired = Vec::new();
+    let mut state = DebounceLoopState::new(debounce, overflow, stop_flag);
 
     loop {
-        if stop_flag.load(Ordering::Acquire) {
-            queue.clear();
+        if !state.check_overflow(&processor) {
             break;
         }
-        {
-            let Some(watcher) = processor.watcher.upgrade() else {
-                stop_flag.store(true, Ordering::Release);
-                queue.clear();
-                break;
-            };
-            if watcher.is_closed() {
-                stop_flag.store(true, Ordering::Release);
-                queue.clear();
-                break;
-            }
-            if overflow.swap(false, Ordering::AcqRel) {
-                emit_overflow_error(&watcher);
-            }
-        }
 
-        if let Some(next_deadline) = queue.peek_deadline() {
-            let now = StdInstant::now();
-            if next_deadline <= now {
-                expired.clear();
-                queue.pop_expired(now, &mut expired);
-                let Some(watcher) = processor.watcher.upgrade() else {
-                    stop_flag.store(true, Ordering::Release);
-                    queue.clear();
-                    break;
-                };
-                for ev in expired.drain(..) {
-                    if stop_flag.load(Ordering::Acquire) || watcher.is_closed() {
-                        stop_flag.store(true, Ordering::Release);
-                        queue.clear();
+        let msg = match state.flush_expired_debounces(&processor) {
+            FlushOutcome::Flushed => continue,
+            FlushOutcome::Stopped => break,
+            FlushOutcome::WaitUntil(next_deadline) => {
+                let timeout = next_deadline.saturating_duration_since(StdInstant::now());
+                match rx.recv_timeout(timeout) {
+                    Ok(msg) => msg,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => {
+                        state.queue.clear();
                         break;
                     }
-                    watcher.emit_event(ev);
-                }
-                continue;
-            }
-            let timeout = next_deadline.saturating_duration_since(now);
-            match rx.recv_timeout(timeout) {
-                Ok(msg) => {
-                    if !handle_msg(&processor, msg, debounce, &mut queue, &stop_flag) {
-                        break;
-                    }
-                }
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => {
-                    queue.clear();
-                    break;
                 }
             }
-        } else {
-            match rx.recv() {
-                Ok(msg) => {
-                    if !handle_msg(&processor, msg, debounce, &mut queue, &stop_flag) {
-                        break;
-                    }
-                }
+            FlushOutcome::WaitIndefinitely => match rx.recv() {
+                Ok(msg) => msg,
                 Err(mpsc::RecvError) => {
-                    queue.clear();
+                    state.queue.clear();
                     break;
                 }
+            },
+        };
+
+        let keep_running = match msg {
+            WatchMsg::Event(event) => {
+                if state.active_watcher(&processor).is_none() {
+                    false
+                } else {
+                    let events = processor.process(event);
+                    state.apply_processed_event(&processor, events)
+                }
             }
+            WatchMsg::Error(err) => state.handle_error(&processor, err),
+            WatchMsg::Dispose => state.handle_dispose(),
+        };
+        if !keep_running {
+            break;
         }
     }
 
-    stop_flag.store(true, Ordering::Release);
-    let mut reg = processor.registry.lock().unwrap_or_else(|e| e.into_inner());
-    reg.dispose();
+    state.finish(&processor);
 }
 
-pub(super) async fn run_async_event_loop(
+pub async fn run_async_event_loop(
     processor: Arc<EventProcessor>,
     mut rx: tokio::sync::mpsc::Receiver<WatchMsg>,
     debounce: Option<Duration>,
     overflow: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
 ) {
-    let mut queue = DebounceQueue::default();
-    let mut expired = Vec::new();
+    let mut state = DebounceLoopState::new(debounce, overflow, stop_flag);
 
     loop {
-        if stop_flag.load(Ordering::Acquire) {
-            queue.clear();
+        if !state.check_overflow(&processor) {
             break;
         }
-        {
-            let Some(watcher) = processor.watcher.upgrade() else {
-                stop_flag.store(true, Ordering::Release);
-                queue.clear();
-                break;
-            };
-            if watcher.is_closed() {
-                stop_flag.store(true, Ordering::Release);
-                queue.clear();
-                break;
-            }
-            if overflow.swap(false, Ordering::AcqRel) {
-                emit_overflow_error(&watcher);
-            }
-        }
 
-        if let Some(next_deadline) = queue.peek_deadline() {
-            let now = StdInstant::now();
-            if next_deadline <= now {
-                expired.clear();
-                queue.pop_expired(now, &mut expired);
-                let Some(watcher) = processor.watcher.upgrade() else {
-                    stop_flag.store(true, Ordering::Release);
-                    queue.clear();
-                    break;
-                };
-                for ev in expired.drain(..) {
-                    if stop_flag.load(Ordering::Acquire) || watcher.is_closed() {
-                        stop_flag.store(true, Ordering::Release);
-                        queue.clear();
-                        break;
-                    }
-                    watcher.emit_event(ev);
-                }
-                continue;
-            }
-            let tokio_deadline = tokio::time::Instant::from_std(next_deadline);
-            tokio::select! {
-                biased;
-                maybe_msg = rx.recv() => {
-                    match maybe_msg {
-                        Some(msg) => {
-                            if !handle_msg_async(&processor, msg, debounce, &mut queue, &stop_flag).await {
-                                break;
-                            }
-                        }
+        let msg = match state.flush_expired_debounces(&processor) {
+            FlushOutcome::Flushed => continue,
+            FlushOutcome::Stopped => break,
+            FlushOutcome::WaitUntil(next_deadline) => {
+                let tokio_deadline = tokio::time::Instant::from_std(next_deadline);
+                tokio::select! {
+                    biased;
+                    maybe_msg = rx.recv() => match maybe_msg {
+                        Some(msg) => msg,
                         None => {
-                            queue.clear();
+                            state.queue.clear();
                             break;
                         }
-                    }
-                }
-                () = tokio::time::sleep_until(tokio_deadline) => {
-                    continue;
+                    },
+                    () = tokio::time::sleep_until(tokio_deadline) => continue,
                 }
             }
-        } else {
-            match rx.recv().await {
-                Some(msg) => {
-                    if !handle_msg_async(&processor, msg, debounce, &mut queue, &stop_flag).await {
-                        break;
-                    }
-                }
+            FlushOutcome::WaitIndefinitely => match rx.recv().await {
+                Some(msg) => msg,
                 None => {
-                    queue.clear();
+                    state.queue.clear();
                     break;
                 }
-            }
-        }
-    }
+            },
+        };
 
-    stop_flag.store(true, Ordering::Release);
-    let mut reg = processor.registry.lock().unwrap_or_else(|e| e.into_inner());
-    reg.dispose();
-}
-
-async fn handle_msg_async(
-    processor: &Arc<EventProcessor>,
-    msg: WatchMsg,
-    debounce: Option<Duration>,
-    queue: &mut DebounceQueue,
-    stop_flag: &AtomicBool,
-) -> bool {
-    match msg {
-        WatchMsg::Event(event) => {
-            if stop_flag.load(Ordering::Acquire) {
-                queue.clear();
-                return false;
-            }
-            {
-                let Some(watcher) = processor.watcher.upgrade() else {
-                    stop_flag.store(true, Ordering::Release);
-                    queue.clear();
-                    return false;
-                };
-                if watcher.is_closed() {
-                    stop_flag.store(true, Ordering::Release);
-                    queue.clear();
-                    return false;
+        let keep_running = match msg {
+            WatchMsg::Event(event) => {
+                if state.active_watcher(&processor).is_none() {
+                    false
+                } else {
+                    let proc_clone = Arc::clone(&processor);
+                    match tokio::task::spawn_blocking(move || proc_clone.process(event)).await {
+                        Ok(events) => state.apply_processed_event(&processor, events),
+                        Err(_) => {
+                            state.queue.clear();
+                            false
+                        }
+                    }
                 }
             }
-            let proc_clone = Arc::clone(processor);
-            let Ok(events) = tokio::task::spawn_blocking(move || proc_clone.process(event)).await
-            else {
-                queue.clear();
-                return false;
-            };
-            if stop_flag.load(Ordering::Acquire) {
-                queue.clear();
-                return false;
-            }
-            let Some(watcher) = processor.watcher.upgrade() else {
-                stop_flag.store(true, Ordering::Release);
-                queue.clear();
-                return false;
-            };
-            if watcher.is_closed() {
-                stop_flag.store(true, Ordering::Release);
-                queue.clear();
-                return false;
-            }
-            dispatch_processed_events(&watcher, events, debounce, queue, stop_flag)
-        }
-        WatchMsg::Error(err) => {
-            if stop_flag.load(Ordering::Acquire) {
-                queue.clear();
-                return false;
-            }
-            let Some(watcher) = processor.watcher.upgrade() else {
-                stop_flag.store(true, Ordering::Release);
-                queue.clear();
-                return false;
-            };
-            if watcher.is_closed() {
-                stop_flag.store(true, Ordering::Release);
-                queue.clear();
-                return false;
-            }
-            watcher.emit_error(notify_error_to_fs_error(err, watcher.url()));
-            true
-        }
-        WatchMsg::Dispose => {
-            stop_flag.store(true, Ordering::Release);
-            queue.clear();
-            false
+            WatchMsg::Error(err) => state.handle_error(&processor, err),
+            WatchMsg::Dispose => state.handle_dispose(),
+        };
+        if !keep_running {
+            break;
         }
     }
-}
 
-fn dispatch_processed_events(
-    watcher: &Watcher,
-    events: Vec<(PathBuf, WatchEvent)>,
-    debounce: Option<Duration>,
-    queue: &mut DebounceQueue,
-    stop_flag: &AtomicBool,
-) -> bool {
-    match debounce {
-        Some(window) => {
-            let deadline = StdInstant::now() + window;
-            for (path, ev) in events {
-                queue.push(path, ev, deadline);
-            }
-        }
-        None => {
-            for (_, ev) in events {
-                if stop_flag.load(Ordering::Acquire) || watcher.is_closed() {
-                    return false;
-                }
-                watcher.emit_event(ev);
-            }
-        }
-    }
-    true
-}
-
-fn handle_msg(
-    processor: &EventProcessor,
-    msg: WatchMsg,
-    debounce: Option<Duration>,
-    queue: &mut DebounceQueue,
-    stop_flag: &AtomicBool,
-) -> bool {
-    match msg {
-        WatchMsg::Event(event) => {
-            if stop_flag.load(Ordering::Acquire) {
-                queue.clear();
-                return false;
-            }
-            {
-                let Some(watcher) = processor.watcher.upgrade() else {
-                    stop_flag.store(true, Ordering::Release);
-                    queue.clear();
-                    return false;
-                };
-                if watcher.is_closed() {
-                    stop_flag.store(true, Ordering::Release);
-                    queue.clear();
-                    return false;
-                }
-            }
-            let events = processor.process(event);
-            let Some(watcher) = processor.watcher.upgrade() else {
-                stop_flag.store(true, Ordering::Release);
-                queue.clear();
-                return false;
-            };
-            if watcher.is_closed() {
-                stop_flag.store(true, Ordering::Release);
-                queue.clear();
-                return false;
-            }
-            dispatch_processed_events(&watcher, events, debounce, queue, stop_flag)
-        }
-        WatchMsg::Error(err) => {
-            if stop_flag.load(Ordering::Acquire) {
-                queue.clear();
-                return false;
-            }
-            let Some(watcher) = processor.watcher.upgrade() else {
-                stop_flag.store(true, Ordering::Release);
-                queue.clear();
-                return false;
-            };
-            if watcher.is_closed() {
-                stop_flag.store(true, Ordering::Release);
-                queue.clear();
-                return false;
-            }
-            watcher.emit_error(notify_error_to_fs_error(err, watcher.url()));
-            true
-        }
-        WatchMsg::Dispose => {
-            stop_flag.store(true, Ordering::Release);
-            queue.clear();
-            false
-        }
-    }
+    state.finish(&processor);
 }
