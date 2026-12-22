@@ -140,17 +140,46 @@ impl CordisPluginV2 for E2ePluginV2 {
         event_name: &str,
         page: v2::ssr::PageInfo,
     ) -> Result<Vec<v2::ssr::HeadElement>, String> {
-        Ok(vec![
-            v2::ssr::HeadElement::Meta(v2::ssr::MetaElement {
-                name: "x-v2-hook".to_owned(),
-                content: format!("{event_name}:{}:{}", page.path, page.title),
-            }),
-            v2::ssr::HeadElement::Link(v2::ssr::LinkElement {
-                rel: "canonical".to_owned(),
-                href: format!("https://example.test{}", page.path),
-            }),
-            v2::ssr::HeadElement::Style(".v2-head{display:block}".to_owned()),
-        ])
+        match event_name {
+            "ssr:v2_head_empty" => Ok(Vec::new()),
+            "ssr:v2_head_exact" => Ok(vec![
+                v2::ssr::HeadElement::Meta(v2::ssr::MetaElement {
+                    name: "k1".to_owned(),
+                    content: "v1".to_owned(),
+                }),
+                v2::ssr::HeadElement::Link(v2::ssr::LinkElement {
+                    rel: "canonical".to_owned(),
+                    href: "https://ex.test/a".to_owned(),
+                }),
+                v2::ssr::HeadElement::Style("body{margin:0;p:1}".to_owned()),
+            ]),
+            "ssr:v2_head_oversized" => Ok(vec![
+                v2::ssr::HeadElement::Meta(v2::ssr::MetaElement {
+                    name: "ok".to_owned(),
+                    content: "1".to_owned(),
+                }),
+                v2::ssr::HeadElement::Style("a".repeat(256)),
+            ]),
+            "ssr:v2_head_valid_p1" => Ok(vec![v2::ssr::HeadElement::Meta(v2::ssr::MetaElement {
+                name: "p1".to_owned(),
+                content: "ok1".to_owned(),
+            })]),
+            "ssr:v2_head_valid_p3" => Ok(vec![v2::ssr::HeadElement::Meta(v2::ssr::MetaElement {
+                name: "p3".to_owned(),
+                content: "ok3".to_owned(),
+            })]),
+            _ => Ok(vec![
+                v2::ssr::HeadElement::Meta(v2::ssr::MetaElement {
+                    name: "x-v2-hook".to_owned(),
+                    content: format!("{event_name}:{}:{}", page.path, page.title),
+                }),
+                v2::ssr::HeadElement::Link(v2::ssr::LinkElement {
+                    rel: "canonical".to_owned(),
+                    href: format!("https://example.test{}", page.path),
+                }),
+                v2::ssr::HeadElement::Style(".v2-head{display:block}".to_owned()),
+            ]),
+        }
     }
 
     fn on_ssr_slot(
@@ -336,6 +365,12 @@ impl CordisPluginV2 for E2ePluginV2 {
             "cmd:ssr_register_head_hook" => {
                 let id = v2::ssr::register_head_hook("ssr:v2_head", 10)?;
                 Ok(id.to_string().into_bytes())
+            }
+            "cmd:ssr_register_mixed_head_hooks" => {
+                v2::ssr::register_head_hook("ssr:v2_head_valid_p3", 30)?;
+                v2::ssr::register_head_hook("ssr:v2_head_oversized", 20)?;
+                v2::ssr::register_head_hook("ssr:v2_head_valid_p1", 10)?;
+                Ok(b"ok".to_vec())
             }
             "cmd:ssr_register_slot_provider" => {
                 let id = v2::ssr::register_slot_provider(
