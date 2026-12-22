@@ -319,3 +319,160 @@ async fn template_watcher_preserves_last_known_good_on_syntax_error_and_recovers
 
     tw.dispose();
 }
+
+#[test]
+fn reload_source_evicts_dependent_components_while_atomically_replacing_reloaded_component() {
+    let service = TemplateService::new();
+    let card_path = Path::new("components/card.astro");
+    let wrapper_path = Path::new("components/wrapper.astro");
+    let page_path = Path::new("pages/index.astro");
+
+    let card_id = service
+        .register_component(
+            "Card",
+            card_path,
+            "<div class=\"card\">v1</div>",
+            PropSchema::new(),
+        )
+        .expect("register Card")
+        .id();
+    let wrapper_id = service
+        .register_component(
+            "Wrapper",
+            wrapper_path,
+            "<section><Card /></section>",
+            PropSchema::new(),
+        )
+        .expect("register Wrapper")
+        .id();
+    service
+        .register_template(page_path, "<main><Card /></main>")
+        .expect("register page");
+
+    {
+        let cache = service.cache();
+        cache.write().unwrap().add_dependency(wrapper_id, card_id);
+    }
+
+    let (outcome, invalidated) = {
+        let cache = service.cache();
+        cache
+            .write()
+            .unwrap()
+            .reload_source(card_path, "<div class=\"card\">v2</div>")
+            .expect("reload Card")
+    };
+
+    assert!(matches!(outcome, CacheUpdateOutcome::Compiled { .. }));
+    assert_eq!(invalidated.first(), Some(&card_id));
+    assert!(invalidated.contains(&wrapper_id));
+
+    let ctx = service.render_context();
+    assert!(
+        ctx.components.get("Card").is_some(),
+        "reloaded Card component must remain registered"
+    );
+    assert!(
+        ctx.components.get("Wrapper").is_none(),
+        "dependent Wrapper component must be evicted"
+    );
+    assert_eq!(
+        service.render(page_path, &HashMap::new()).unwrap().html,
+        "<main><div class=\"card\">v2</div></main>"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn concurrent_reload_source_never_drops_registered_component() {
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::thread;
+
+    let service = Arc::new(TemplateService::new());
+    let card_path = Path::new("components/card.astro");
+    let page_path = Path::new("pages/index.astro");
+
+    service
+        .register_component(
+            "Card",
+            card_path,
+            "<div class=\"card\">v0</div>",
+            PropSchema::new(),
+        )
+        .expect("register Card");
+    service
+        .register_template(page_path, "<main><Card /></main>")
+        .expect("register page");
+
+    let reader_count = 4;
+    let reload_iterations = 200;
+    let barrier = Arc::new(Barrier::new(reader_count + 1));
+    let done = Arc::new(AtomicBool::new(false));
+    let total_renders = Arc::new(AtomicUsize::new(0));
+    let observed_updated = Arc::new(AtomicBool::new(false));
+
+    let mut handles = Vec::with_capacity(reader_count);
+    for _ in 0..reader_count {
+        let svc = Arc::clone(&service);
+        let bar = Arc::clone(&barrier);
+        let done_flag = Arc::clone(&done);
+        let renders = Arc::clone(&total_renders);
+        let updated_flag = Arc::clone(&observed_updated);
+
+        handles.push(thread::spawn(move || {
+            let props = HashMap::new();
+            bar.wait();
+            while !done_flag.load(Ordering::Acquire) {
+                let response = svc
+                    .render("pages/index.astro", &props)
+                    .expect("concurrent render must never observe a missing Card component");
+                assert!(
+                    response.html.starts_with("<main><div class=\"card\">v")
+                        && response.html.ends_with("</div></main>"),
+                    "unexpected rendered HTML: {}",
+                    response.html
+                );
+                if response.html != "<main><div class=\"card\">v0</div></main>" {
+                    updated_flag.store(true, Ordering::Release);
+                }
+                renders.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+    }
+
+    barrier.wait();
+    for version in 1..=reload_iterations {
+        let source = format!("<div class=\"card\">v{version}</div>");
+        let cache = service.cache();
+        let (outcome, invalidated) = cache
+            .write()
+            .unwrap()
+            .reload_source(card_path, &source)
+            .expect("reload card.astro");
+        assert!(matches!(outcome, CacheUpdateOutcome::Compiled { .. }));
+        assert_eq!(invalidated.len(), 1);
+    }
+
+    done.store(true, Ordering::Release);
+    for handle in handles {
+        handle.join().expect("reader thread must not panic");
+    }
+
+    assert!(
+        total_renders.load(Ordering::Relaxed) > 0,
+        "reader threads must execute renders during reloads"
+    );
+    assert!(
+        observed_updated.load(Ordering::Acquire),
+        "reader threads must observe updated Card output during concurrent reloads"
+    );
+
+    let final_render = service
+        .render(page_path, &HashMap::new())
+        .expect("final render after reloads");
+    assert_eq!(
+        final_render.html,
+        format!("<main><div class=\"card\">v{reload_iterations}</div></main>")
+    );
+}

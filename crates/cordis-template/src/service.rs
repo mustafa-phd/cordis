@@ -164,6 +164,38 @@ impl ComponentRegistryLink {
         }
     }
 
+    pub(crate) fn replace_and_evict(
+        &self,
+        refreshed_id: TemplateId,
+        template: &Arc<CompiledTemplate>,
+        evicted_dependents: &[TemplateId],
+    ) {
+        let (names_to_evict, names_to_refresh): (Vec<String>, Vec<String>) = {
+            let id_map = self.id_to_names.read().unwrap_or_else(|e| e.into_inner());
+            let mut evict = Vec::new();
+            for &id in evicted_dependents {
+                if id == refreshed_id {
+                    continue;
+                }
+                if let Some(mapped) = id_map.get(&id) {
+                    evict.extend(mapped.iter().cloned());
+                }
+            }
+            let refresh = id_map.get(&refreshed_id).cloned().unwrap_or_default();
+            (evict, refresh)
+        };
+        if !names_to_evict.is_empty() || !names_to_refresh.is_empty() {
+            let mut guard = self.components.write().unwrap_or_else(|e| e.into_inner());
+            let lib = Arc::make_mut(&mut *guard);
+            for name in &names_to_evict {
+                lib.remove(name);
+            }
+            for name in names_to_refresh {
+                lib.register(name, Arc::clone(template));
+            }
+        }
+    }
+
     pub(crate) fn remove_template(&self, id: TemplateId) {
         let removed = {
             let mut id_map = self.id_to_names.write().unwrap_or_else(|e| e.into_inner());
