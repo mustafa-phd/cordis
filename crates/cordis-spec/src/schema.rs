@@ -47,13 +47,11 @@ pub struct Field {
     pub schema: SchemaType,
     pub required: bool,
 }
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchemaError {
     pub path: String,
     pub message: String,
 }
-
 impl fmt::Display for SchemaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}: {}", self.path, self.message)
@@ -66,7 +64,6 @@ pub struct ObjectBuilder {
     fields: BTreeMap<String, Field>,
     strict: bool,
 }
-
 impl ObjectBuilder {
     pub fn field(mut self, name: &str, schema: SchemaType, required: bool) -> Self {
         self.fields.insert(name.into(), Field { schema, required });
@@ -157,7 +154,6 @@ impl SchemaType {
             strict: true,
         }
     }
-
     pub fn name(&self) -> &'static str {
         match self {
             Self::Any => "any",
@@ -172,25 +168,18 @@ impl SchemaType {
             Self::Map { .. } => "map",
         }
     }
-
     pub fn validate(&self, value: &ConfigValue) -> Result<(), SchemaError> {
         let mut c = Ctx::new("$", true);
         self.check(value, &mut c, 0);
         c.errs.into_iter().next().map_or(Ok(()), Err)
     }
-
     pub fn validate_all(&self, value: &ConfigValue) -> Result<(), Vec<SchemaError>> {
         self.validate_all_at(value, "$")
     }
-
     pub fn validate_all_at(&self, value: &ConfigValue, path: &str) -> Result<(), Vec<SchemaError>> {
         let mut c = Ctx::new(path, false);
         self.check(value, &mut c, 0);
-        if c.errs.is_empty() {
-            Ok(())
-        } else {
-            Err(c.errs)
-        }
+        c.errs.is_empty().then_some(()).ok_or(c.errs)
     }
 
     fn check(&self, val: &ConfigValue, c: &mut Ctx, d: usize) {
@@ -199,9 +188,9 @@ impl SchemaType {
             return;
         }
         if d >= MAX_SCHEMA_DEPTH {
-            let msg =
-                format!("schema validation nesting depth exceeded (limit: {MAX_SCHEMA_DEPTH})");
-            c.fail(msg);
+            c.fail(format!(
+                "schema validation nesting depth exceeded (limit: {MAX_SCHEMA_DEPTH})"
+            ));
             return;
         }
         match (self, val) {
@@ -209,21 +198,19 @@ impl SchemaType {
             | (Self::Null, V::Null)
             | (Self::Boolean, V::Bool(_))
             | (Self::Optional { .. }, V::Null) => {}
-            (Self::Number { min, max, integer }, V::Int(_) | V::Float(_)) => {
-                let (n, lbl) = match val {
-                    V::Int(i) => (*i as f64, i.to_string()),
-                    V::Float(f) if !f.is_finite() => {
-                        c.fail(format!("expected finite number, got {f}"));
-                        return;
-                    }
-                    V::Float(f) => {
-                        reject_if!(c, *integer && f.fract() != 0.0, "expected integer, got {f}");
-                        (*f, f.to_string())
-                    }
-                    _ => unreachable!(),
-                };
-                reject_if!(c, min => |m| n < *m, "{lbl} is below the minimum {m}");
-                reject_if!(c, max => |m| n > *m, "{lbl} is above the maximum {m}");
+            (Self::Number { min, max, .. }, V::Int(i)) => {
+                let n = *i as f64;
+                reject_if!(c, min => |m| n < *m, "{i} is below the minimum {m}");
+                reject_if!(c, max => |m| n > *m, "{i} is above the maximum {m}");
+            }
+            (Self::Number { min, max, integer }, V::Float(f)) => {
+                if !f.is_finite() {
+                    c.fail(format!("expected finite number, got {f}"));
+                    return;
+                }
+                reject_if!(c, *integer && f.fract() != 0.0, "expected integer, got {f}");
+                reject_if!(c, min => |m| *f < *m, "{f} is below the minimum {m}");
+                reject_if!(c, max => |m| *f > *m, "{f} is above the maximum {m}");
             }
             (
                 Self::String {
@@ -264,9 +251,7 @@ impl SchemaType {
                             matched += 1;
                             c.at(format_args!(".{k}"), |c| f.schema.check(v, c, d + 1));
                         }
-                        None if f.required => {
-                            c.fail(format!("missing required field \"{k}\""));
-                        }
+                        None if f.required => _ = c.fail(format!("missing required field \"{k}\"")),
                         None => {}
                     }
                     if c.done() {
@@ -295,36 +280,29 @@ impl SchemaType {
                 for var in variants {
                     let mut vc = Ctx::new(&c.path, true);
                     var.check(v, &mut vc, d + 1);
-                    let Some(e0) = vc.errs.pop() else {
-                        return;
-                    };
+                    let Some(e0) = vc.errs.pop() else { return };
                     reasons.push(if e0.path == c.path {
                         e0.message
                     } else {
                         format!("{}: {}", e0.path, e0.message)
                     });
                 }
-                let suffix = if reasons.is_empty() {
+                let s = if reasons.is_empty() {
                     String::new()
                 } else {
                     format!(" ({})", reasons.join("; "))
                 };
-                c.fail(format!("no union variant matched a {}{suffix}", v.kind()));
+                c.fail(format!("no union variant matched a {}{s}", v.kind()));
             }
             (Self::Optional { inner }, v) => inner.check(v, c, d + 1),
-            (ex, got) => {
-                c.fail(format!("expected {}, got {}", ex.name(), got.kind()));
-            }
+            (ex, got) => _ = c.fail(format!("expected {}, got {}", ex.name(), got.kind())),
         }
     }
 }
 
 #[doc(hidden)]
-pub fn format_did_you_mean<'a>(
-    target: &str,
-    candidates: impl IntoIterator<Item = &'a str>,
-) -> String {
-    let m = cordis_core::diagnostics::find_closest_services(target, candidates, 2);
+pub fn format_did_you_mean<'a>(target: &str, cands: impl IntoIterator<Item = &'a str>) -> String {
+    let m = cordis_core::diagnostics::find_closest_services(target, cands, 2);
     if m.is_empty() {
         return String::new();
     }
