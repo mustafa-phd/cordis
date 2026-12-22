@@ -307,6 +307,17 @@ impl TemplateCache {
         }
     }
 
+    fn notify_component_replace_and_evict(
+        &self,
+        refreshed_id: TemplateId,
+        template: &Arc<CompiledTemplate>,
+        evicted_dependents: &[TemplateId],
+    ) {
+        if let Some(link) = &self.component_link {
+            link.replace_and_evict(refreshed_id, template, evicted_dependents);
+        }
+    }
+
     fn notify_component_remove(&self, id: TemplateId) {
         if let Some(link) = &self.component_link {
             link.remove_template(id);
@@ -547,13 +558,13 @@ impl TemplateCache {
         };
 
         let id = existing_id.unwrap_or_else(|| self.intern_path(path_ref));
-        let invalidated = self.invalidate(id);
+        let invalidated = self.invalidate_without_notify(id);
 
         // Re-insert if invalidation evicted `new_hash` (e.g. when only invalidated dependents held it).
         self.insert_artifact(new_hash, Arc::clone(&template));
         self.set_id_hash(id, new_hash);
         self.wire_import_dependencies(id, path_ref, &template);
-        self.notify_component_refresh(id, &template);
+        self.notify_component_replace_and_evict(id, &template, &invalidated[1..]);
         if !deduplicated {
             self.compile_count += 1;
         }
@@ -634,11 +645,7 @@ impl TemplateCache {
         }
     }
 
-    /// Invalidates `root` and all of its transitive reverse dependents, evicting only
-    /// affected entries while leaving sibling and unrelated templates cached.
-    ///
-    /// Tracks a `visited: HashSet<TemplateId>` so cyclic component imports terminate cleanly.
-    pub fn invalidate(&mut self, root: TemplateId) -> Vec<TemplateId> {
+    fn invalidate_without_notify(&mut self, root: TemplateId) -> Vec<TemplateId> {
         let mut visited: HashSet<TemplateId> = HashSet::new();
         let mut queue: VecDeque<TemplateId> = VecDeque::new();
         let mut evicted = Vec::new();
@@ -660,6 +667,15 @@ impl TemplateCache {
             }
         }
 
+        evicted
+    }
+
+    /// Invalidates `root` and all of its transitive reverse dependents, evicting only
+    /// affected entries while leaving sibling and unrelated templates cached.
+    ///
+    /// Tracks a `visited: HashSet<TemplateId>` so cyclic component imports terminate cleanly.
+    pub fn invalidate(&mut self, root: TemplateId) -> Vec<TemplateId> {
+        let evicted = self.invalidate_without_notify(root);
         self.notify_component_evict(&evicted);
         evicted
     }
