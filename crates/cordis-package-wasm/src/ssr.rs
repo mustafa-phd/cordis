@@ -1,6 +1,3 @@
-use super::{MixedContextRoute, async_ctx_route, build_mixed_context_routed_service, sync_route};
-#[cfg(feature = "template-bridge")]
-use crate::abi::WasmConfigValue;
 use crate::abi::{
     RegisterHeadHookRequest, RegisterHeadHookResponse, RegisterSlotProviderRequest,
     RegisterSlotProviderResponse, RenderFragmentRequest, RenderFragmentResponse,
@@ -9,10 +6,14 @@ use crate::abi::{
     UnregisterSlotProviderRequest, UnregisterSlotProviderResponse, WasmConfigEntry,
     WasmPluginAbiVersion, decode_postcard,
 };
+use crate::bridges::{
+    MixedContextRoute, async_ctx_route, build_mixed_context_routed_service, sync_route,
+};
 use crate::host::{WasmRpcCallerContext, WasmRpcService};
 use crate::limits::DEFAULT_MAX_GLOBAL_HEAD_HOOKS;
 use crate::loader::WasmPluginHandleSlot;
 use cordis_core::EffectOutput;
+use cordis_core::lock::{read, write};
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use std::collections::{HashMap, HashSet};
@@ -30,9 +31,9 @@ const DEFAULT_MAX_CONCURRENT_HEAD_HOOKS: usize = 16;
 const DEFAULT_MAX_CONCURRENT_SLOT_PROVIDERS: usize = 16;
 
 #[cfg(feature = "template-bridge")]
-pub const MAX_TEMPLATE_CONFIG_DEPTH: usize = 64;
+pub const MAX_TEMPLATE_CONFIG_DEPTH: usize = crate::host::MAX_CONFIG_TREE_DEPTH;
 #[cfg(feature = "template-bridge")]
-pub const DEFAULT_MAX_TEMPLATE_CONFIG_NODES: usize = 16_384;
+pub const DEFAULT_MAX_TEMPLATE_CONFIG_NODES: usize = crate::host::MAX_CONFIG_TREE_NODES;
 #[cfg(feature = "template-bridge")]
 pub const DEFAULT_MAX_TEMPLATE_CONFIG_BYTES: usize = crate::limits::DEFAULT_MAX_PAYLOAD_BYTES;
 
@@ -167,8 +168,6 @@ fn head_element_byte_len(element: &cordis_ssr::HeadElement) -> usize {
     }
 }
 
-/// Escapes untrusted WASM guest text using [`cordis_ssr::escape_text`] and enforces
-/// `max_output_bytes` on both raw input and escaped output.
 pub fn sanitize_guest_output(raw: &str, max_output_bytes: usize) -> Result<String, String> {
     if raw.len() > max_output_bytes {
         return Err(format!(
@@ -186,7 +185,6 @@ pub fn sanitize_guest_output(raw: &str, max_output_bytes: usize) -> Result<Strin
     Ok(escaped.into_owned())
 }
 
-/// Thread-safe SSR fragment, template, `<head>` hook, and layout slot bridge.
 #[derive(Clone)]
 pub struct SsrBridge {
     next_id: Arc<AtomicU64>,
@@ -202,6 +200,8 @@ pub struct SsrBridge {
     renderers: Arc<RwLock<HashMap<String, SsrFragmentRenderer>>>,
     default_renderer: Arc<RwLock<Option<SsrFragmentRenderer>>>,
     template_renderer: Arc<RwLock<Option<SsrTemplateRenderer>>>,
+    #[cfg(feature = "template-bridge")]
+    template_service: Arc<RwLock<Option<Arc<cordis_template::TemplateService>>>>,
     hooks: Arc<RwLock<SsrHooksInner>>,
     slots: Arc<RwLock<SsrSlotsInner>>,
 }
@@ -228,6 +228,8 @@ impl SsrBridge {
             renderers: Arc::new(RwLock::new(HashMap::new())),
             default_renderer: Arc::new(RwLock::new(None)),
             template_renderer: Arc::new(RwLock::new(None)),
+            #[cfg(feature = "template-bridge")]
+            template_service: Arc::new(RwLock::new(None)),
             hooks: Arc::new(RwLock::new(SsrHooksInner::default())),
             slots: Arc::new(RwLock::new(SsrSlotsInner::default())),
         }
@@ -300,10 +302,7 @@ impl SsrBridge {
             + Sync
             + 'static,
     {
-        self.renderers
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(name.into(), Arc::new(renderer));
+        write(&self.renderers).insert(name.into(), Arc::new(renderer));
     }
 
     pub fn with_fragment<F>(self, name: impl Into<String>, renderer: F) -> Self
@@ -324,10 +323,7 @@ impl SsrBridge {
             + Sync
             + 'static,
     {
-        *self
-            .default_renderer
-            .write()
-            .unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(renderer));
+        *write(&self.default_renderer) = Some(Arc::new(renderer));
     }
 
     pub fn with_default_renderer<F>(self, renderer: F) -> Self
@@ -348,17 +344,19 @@ impl SsrBridge {
             + Sync
             + 'static,
     {
-        *self
-            .template_renderer
-            .write()
-            .unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(renderer));
+        #[cfg(feature = "template-bridge")]
+        {
+            *write(&self.template_service) = None;
+        }
+        *write(&self.template_renderer) = Some(Arc::new(renderer));
     }
 
     pub fn clear_template_renderer(&self) {
-        *self
-            .template_renderer
-            .write()
-            .unwrap_or_else(|p| p.into_inner()) = None;
+        #[cfg(feature = "template-bridge")]
+        {
+            *write(&self.template_service) = None;
+        }
+        *write(&self.template_renderer) = None;
     }
 
     pub fn with_template_renderer<F>(self, renderer: F) -> Self
@@ -374,7 +372,8 @@ impl SsrBridge {
 
     #[cfg(feature = "template-bridge")]
     pub fn set_template_service(&self, service: Arc<cordis_template::TemplateService>) {
-        self.set_template_renderer(move |req| {
+        *write(&self.template_service) = Some(Arc::clone(&service));
+        *write(&self.template_renderer) = Some(Arc::new(move |req: RenderTemplateRequest| {
             let service = Arc::clone(&service);
             Box::pin(async move {
                 let props = if req.props.is_empty() {
@@ -390,7 +389,7 @@ impl SsrBridge {
                     html: rendered.html,
                 })
             })
-        });
+        }));
     }
 
     #[cfg(feature = "template-bridge")]
@@ -459,13 +458,7 @@ impl SsrBridge {
         let (Some(owner_id), Some(ctx)) = (caller.owner_id(), caller.ctx()) else {
             return Ok(());
         };
-        if !self
-            .hooks
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .hooked_owners
-            .insert(owner_id)
-        {
+        if !write(&self.hooks).hooked_owners.insert(owner_id) {
             return Ok(());
         }
         let bridge = self.clone();
@@ -479,11 +472,7 @@ impl SsrBridge {
             },
             Some("wasm:ssr:head-hooks"),
         ) {
-            self.hooks
-                .write()
-                .unwrap_or_else(|p| p.into_inner())
-                .hooked_owners
-                .remove(&owner_id);
+            write(&self.hooks).hooked_owners.remove(&owner_id);
             return Err(format!(
                 "failed to bind ssr head-hook cleanup to plugin fiber: {err}"
             ));
@@ -494,7 +483,7 @@ impl SsrBridge {
     pub fn unregister_owner(&self, owner_id: u64) -> usize {
         let mut removed = 0usize;
         {
-            let mut guard = self.hooks.write().unwrap_or_else(|p| p.into_inner());
+            let mut guard = write(&self.hooks);
             guard.hooked_owners.remove(&owner_id);
             if let Some(ids) = guard.by_owner.remove(&owner_id) {
                 let mut count = 0usize;
@@ -511,7 +500,7 @@ impl SsrBridge {
             }
         }
         {
-            let mut guard = self.slots.write().unwrap_or_else(|p| p.into_inner());
+            let mut guard = write(&self.slots);
             if let Some(ids) = guard.by_owner.remove(&owner_id) {
                 let mut affected = HashSet::new();
                 for id in ids {
@@ -537,22 +526,18 @@ impl SsrBridge {
     }
 
     pub fn hooks(&self) -> Vec<RegisteredHeadHook> {
-        let snap = self.sorted_hooks_snapshot();
-        snap.iter().map(|(h, _)| h.clone()).collect()
+        self.sorted_hooks_snapshot()
+            .iter()
+            .map(|(h, _)| h.clone())
+            .collect()
     }
 
     pub fn hook_count(&self) -> usize {
-        self.hooks
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .by_id
-            .len()
+        read(&self.hooks).by_id.len()
     }
 
     pub fn owner_hook_count(&self, owner_id: u64) -> usize {
-        self.hooks
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
+        read(&self.hooks)
             .by_owner
             .get(&owner_id)
             .map_or(0, HashSet::len)
@@ -560,13 +545,7 @@ impl SsrBridge {
 
     #[doc(hidden)]
     pub fn sorted_hooks_snapshot(&self) -> SortedHeadHooksSnapshot {
-        Arc::clone(
-            &self
-                .hooks
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-                .sorted_snapshot,
-        )
+        Arc::clone(&read(&self.hooks).sorted_snapshot)
     }
 
     pub async fn collect_head_elements(
@@ -645,7 +624,7 @@ impl SsrBridge {
         }
         self.ensure_owner_teardown(caller)?;
         let owner_id = caller.owner_id();
-        let mut guard = self.hooks.write().unwrap_or_else(|p| p.into_inner());
+        let mut guard = write(&self.hooks);
         if guard.by_id.len() >= self.max_global_head_hooks {
             return Err(format!(
                 "ssr head hook limit exceeded: global max {} head hooks reached",
@@ -690,7 +669,7 @@ impl SsrBridge {
         caller: &WasmRpcCallerContext,
         hook_id: u64,
     ) -> Result<bool, String> {
-        let mut guard = self.hooks.write().unwrap_or_else(|p| p.into_inner());
+        let mut guard = write(&self.hooks);
         let Some(existing) = guard.by_id.get(&hook_id) else {
             return Ok(false);
         };
@@ -714,47 +693,30 @@ impl SsrBridge {
     }
 
     pub fn slot_provider_count(&self) -> usize {
-        self.slots
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .by_id
-            .len()
+        read(&self.slots).by_id.len()
     }
 
     pub fn owner_slot_provider_count(&self, owner_id: u64) -> usize {
-        self.slots
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
+        read(&self.slots)
             .by_owner
             .get(&owner_id)
             .map_or(0, HashSet::len)
     }
 
     pub fn slot_providers(&self, slot_name: &str) -> Vec<RegisteredSlotProvider> {
-        let Some(snap) = self.sorted_slot_snapshot(slot_name) else {
-            return Vec::new();
-        };
-        snap.iter().map(|e| e.provider.clone()).collect()
+        self.sorted_slot_snapshot(slot_name)
+            .map(|snap| snap.iter().map(|e| e.provider.clone()).collect())
+            .unwrap_or_default()
     }
 
     #[doc(hidden)]
     pub fn sorted_slot_snapshot(&self, slot_name: &str) -> Option<SortedSlotSnapshot> {
-        self.slots
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .sorted_snapshots
-            .get(slot_name)
-            .cloned()
+        read(&self.slots).sorted_snapshots.get(slot_name).cloned()
     }
 
     #[doc(hidden)]
     pub fn has_any_slot_snapshots(&self) -> bool {
-        !self
-            .slots
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .sorted_snapshots
-            .is_empty()
+        !read(&self.slots).sorted_snapshots.is_empty()
     }
 
     pub async fn render_slot(&self, slot_name: &str, payload: &[u8]) -> Result<String, String> {
@@ -922,7 +884,7 @@ impl SsrBridge {
         };
         self.ensure_owner_teardown(caller)?;
         let owner_id = caller.owner_id();
-        let mut guard = self.slots.write().unwrap_or_else(|p| p.into_inner());
+        let mut guard = write(&self.slots);
         if guard.by_id.len() >= self.max_global_slot_providers {
             return Err(format!(
                 "ssr slot provider limit exceeded: global max {} slot providers reached",
@@ -973,7 +935,7 @@ impl SsrBridge {
         caller: &WasmRpcCallerContext,
         slot_id: u64,
     ) -> Result<bool, String> {
-        let mut guard = self.slots.write().unwrap_or_else(|p| p.into_inner());
+        let mut guard = write(&self.slots);
         let Some(existing) = guard.by_id.get(&slot_id) else {
             return Ok(false);
         };
@@ -1003,25 +965,16 @@ impl SsrBridge {
         Ok(true)
     }
 
-    pub(crate) fn render_fragment_typed(
+    pub(crate) fn render_fragment_bytes(
         &self,
         req: RenderFragmentRequest,
     ) -> BoxFuture<'static, Result<RenderFragmentResponse, String>> {
         let bridge = self.clone();
         Box::pin(async move {
-            let renderer = bridge
-                .renderers
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
+            let renderer = read(&bridge.renderers)
                 .get(&req.fragment)
                 .cloned()
-                .or_else(|| {
-                    bridge
-                        .default_renderer
-                        .read()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .clone()
-                })
+                .or_else(|| read(&bridge.default_renderer).clone())
                 .ok_or_else(|| format!("unknown SSR fragment \"{}\"", req.fragment))?;
             let mut resp = renderer(req).await?;
             if let SsrFragmentBody::Markup(ref mut markup) = resp.body {
@@ -1031,7 +984,55 @@ impl SsrBridge {
         })
     }
 
-    pub(crate) fn render_template_typed(
+    #[cfg(feature = "template-bridge")]
+    pub fn render_fragment_typed(
+        &self,
+        fragment: String,
+        path: String,
+        props: HashMap<String, cordis_template::TemplateValue>,
+        max_payload_bytes: usize,
+    ) -> BoxFuture<'static, Result<RenderFragmentResponse, String>> {
+        let bridge = self.clone();
+        Box::pin(async move {
+            let renderer = read(&bridge.renderers)
+                .get(&fragment)
+                .cloned()
+                .or_else(|| read(&bridge.default_renderer).clone())
+                .ok_or_else(|| format!("unknown SSR fragment \"{fragment}\""))?;
+            let props_bytes = if props.is_empty() {
+                Vec::new()
+            } else {
+                let encoded = crate::abi::encode_postcard(&props).map_err(|e| e.to_string())?;
+                if encoded.len() > max_payload_bytes {
+                    return Err(format!(
+                        "SSR props encoded payload ({} bytes) exceeds maximum allowed ({max_payload_bytes} bytes)",
+                        encoded.len()
+                    ));
+                }
+                encoded
+            };
+            let mut resp = renderer(RenderFragmentRequest {
+                fragment,
+                path,
+                props: props_bytes,
+            })
+            .await?;
+            if let SsrFragmentBody::Markup(ref mut markup) = resp.body {
+                *markup = bridge.sanitize_fragment_markup(markup)?;
+            }
+            Ok(resp)
+        })
+    }
+
+    #[cfg(not(feature = "template-bridge"))]
+    pub(crate) fn render_fragment_typed(
+        &self,
+        req: RenderFragmentRequest,
+    ) -> BoxFuture<'static, Result<RenderFragmentResponse, String>> {
+        self.render_fragment_bytes(req)
+    }
+
+    pub(crate) fn render_template_bytes(
         &self,
         req: RenderTemplateRequest,
     ) -> BoxFuture<'static, Result<RenderTemplateResponse, String>> {
@@ -1040,10 +1041,7 @@ impl SsrBridge {
             if req.template_id.trim().is_empty() {
                 return Err("ssr template_id must be non-empty".to_owned());
             }
-            let renderer = bridge
-                .template_renderer
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
+            let renderer = read(&bridge.template_renderer)
                 .clone()
                 .ok_or_else(|| "no host template renderer registered on SsrBridge".to_owned())?;
             let resp = renderer(req).await?;
@@ -1056,6 +1054,72 @@ impl SsrBridge {
             }
             Ok(resp)
         })
+    }
+
+    #[cfg(feature = "template-bridge")]
+    pub fn render_template_typed(
+        &self,
+        template_id: String,
+        props: HashMap<String, cordis_template::TemplateValue>,
+        max_payload_bytes: usize,
+    ) -> BoxFuture<'static, Result<RenderTemplateResponse, String>> {
+        let bridge = self.clone();
+        Box::pin(async move {
+            if template_id.trim().is_empty() {
+                return Err("ssr template_id must be non-empty".to_owned());
+            }
+            if let Some(service) = read(&bridge.template_service).clone() {
+                let rendered = service
+                    .render(&template_id, &props)
+                    .map_err(|e| e.to_string())?;
+                if rendered.html.len() > bridge.max_output_bytes {
+                    return Err(format!(
+                        "rendered template exceeds MAX_OUTPUT limit ({} > {} bytes)",
+                        rendered.html.len(),
+                        bridge.max_output_bytes
+                    ));
+                }
+                return Ok(RenderTemplateResponse {
+                    html: rendered.html,
+                });
+            }
+            let renderer = read(&bridge.template_renderer)
+                .clone()
+                .ok_or_else(|| "no host template renderer registered on SsrBridge".to_owned())?;
+            let props_bytes = if props.is_empty() {
+                Vec::new()
+            } else {
+                let encoded = crate::abi::encode_postcard(&props).map_err(|e| e.to_string())?;
+                if encoded.len() > max_payload_bytes {
+                    return Err(format!(
+                        "SSR props encoded payload ({} bytes) exceeds maximum allowed ({max_payload_bytes} bytes)",
+                        encoded.len()
+                    ));
+                }
+                encoded
+            };
+            let resp = renderer(RenderTemplateRequest {
+                template_id,
+                props: props_bytes,
+            })
+            .await?;
+            if resp.html.len() > bridge.max_output_bytes {
+                return Err(format!(
+                    "rendered template exceeds MAX_OUTPUT limit ({} > {} bytes)",
+                    resp.html.len(),
+                    bridge.max_output_bytes
+                ));
+            }
+            Ok(resp)
+        })
+    }
+
+    #[cfg(not(feature = "template-bridge"))]
+    pub(crate) fn render_template_typed(
+        &self,
+        req: RenderTemplateRequest,
+    ) -> BoxFuture<'static, Result<RenderTemplateResponse, String>> {
+        self.render_template_bytes(req)
     }
 }
 
@@ -1074,7 +1138,6 @@ impl cordis_ssr::AsyncRenderHeadHook for SsrBridge {
     }
 }
 
-/// Creates a pre-wired `ssr` [`WasmRpcService`] bridge backed by [`SsrBridge`].
 pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
     let (b1, b2, b3, b4, b5, b6) = (
         bridge.clone(),
@@ -1088,7 +1151,7 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
         (
             "render_fragment",
             MixedContextRoute::Async(async_ctx_route(move |_c, req: RenderFragmentRequest| {
-                b1.render_fragment_typed(req)
+                b1.render_fragment_bytes(req)
             })),
         ),
         (
@@ -1110,7 +1173,7 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
         (
             "render_template",
             MixedContextRoute::Async(async_ctx_route(move |_c, req: RenderTemplateRequest| {
-                b4.render_template_typed(req)
+                b4.render_template_bytes(req)
             })),
         ),
         (
@@ -1138,173 +1201,13 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
     build_mixed_context_routed_service(SERVICE_SSR, routes).with_typed_ssr(bridge)
 }
 
-// ---------------------------------------------------------------------------
-// Bounded Template Config Conversion
-// ---------------------------------------------------------------------------
-
-#[cfg(feature = "template-bridge")]
-struct TemplateBudget {
-    nodes: usize,
-    max_nodes: usize,
-    bytes: usize,
-    max_bytes: usize,
-}
-
-#[cfg(feature = "template-bridge")]
-impl TemplateBudget {
-    fn check_nodes(&self, add: usize) -> Result<usize, String> {
-        let next = self.nodes.saturating_add(add);
-        if next > self.max_nodes {
-            return Err(format!(
-                "template props expanded node count exceeds maximum ({})",
-                self.max_nodes
-            ));
-        }
-        Ok(next)
-    }
-
-    fn check_bytes(&self, add: usize) -> Result<usize, String> {
-        let next = self.bytes.saturating_add(add);
-        if next > self.max_bytes {
-            return Err(format!(
-                "template props expanded payload ({next} bytes) exceeds maximum ({} bytes)",
-                self.max_bytes
-            ));
-        }
-        Ok(next)
-    }
-
-    fn charge_nodes(&mut self, add: usize) -> Result<(), String> {
-        self.nodes = self.check_nodes(add)?;
-        Ok(())
-    }
-
-    fn charge_bytes(&mut self, add: usize) -> Result<(), String> {
-        self.bytes = self.check_bytes(add)?;
-        Ok(())
-    }
-}
-
-#[cfg(feature = "template-bridge")]
-fn convert_config_node(
-    value: &WasmConfigValue,
-    nodes: &[WasmConfigValue],
-    depth: usize,
-    active: &mut [bool],
-    budget: &mut TemplateBudget,
-) -> Result<cordis_template::TemplateValue, String> {
-    budget.charge_nodes(1)?;
-    match value {
-        WasmConfigValue::Null => {
-            budget.charge_bytes(1)?;
-            Ok(cordis_template::TemplateValue::Null)
-        }
-        WasmConfigValue::Bool(b) => {
-            budget.charge_bytes(1)?;
-            Ok(cordis_template::TemplateValue::Bool(*b))
-        }
-        WasmConfigValue::Int(i) => {
-            budget.charge_bytes(8)?;
-            Ok(cordis_template::TemplateValue::Int(*i))
-        }
-        WasmConfigValue::Float(f) => {
-            budget.charge_bytes(8)?;
-            Ok(cordis_template::TemplateValue::Float(*f))
-        }
-        WasmConfigValue::String(s) => {
-            budget.charge_bytes(s.len().saturating_add(1))?;
-            Ok(cordis_template::TemplateValue::String(s.clone()))
-        }
-        WasmConfigValue::Array(indices) => {
-            if depth >= MAX_TEMPLATE_CONFIG_DEPTH {
-                return Err(format!(
-                    "template props nesting depth exceeds maximum ({MAX_TEMPLATE_CONFIG_DEPTH})"
-                ));
-            }
-            budget.charge_bytes(1)?;
-            budget.check_nodes(indices.len())?;
-            budget.check_bytes(indices.len())?;
-            let mut list = Vec::with_capacity(indices.len());
-            for &idx in indices {
-                let i = idx as usize;
-                let child = nodes.get(i).ok_or_else(|| {
-                    format!(
-                        "template props array node index {idx} out of bounds (len {})",
-                        nodes.len()
-                    )
-                })?;
-                if active[i] {
-                    return Err(format!("template props cycle detected at node index {idx}"));
-                }
-                active[i] = true;
-                let res = convert_config_node(child, nodes, depth + 1, active, budget);
-                active[i] = false;
-                list.push(res?);
-            }
-            Ok(cordis_template::TemplateValue::List(list))
-        }
-        WasmConfigValue::Object(fields) => {
-            if depth >= MAX_TEMPLATE_CONFIG_DEPTH {
-                return Err(format!(
-                    "template props nesting depth exceeds maximum ({MAX_TEMPLATE_CONFIG_DEPTH})"
-                ));
-            }
-            budget.charge_bytes(1)?;
-            budget.check_nodes(fields.len())?;
-            budget.check_bytes(fields.len())?;
-            let mut map = HashMap::with_capacity(fields.len());
-            for field in fields {
-                budget.charge_bytes(field.key.len().saturating_add(1))?;
-                let i = field.node as usize;
-                let child = nodes.get(i).ok_or_else(|| {
-                    format!(
-                        "template props object field `{}` node index {} out of bounds (len {})",
-                        field.key,
-                        field.node,
-                        nodes.len()
-                    )
-                })?;
-                if active[i] {
-                    return Err(format!(
-                        "template props cycle detected at node index {}",
-                        field.node
-                    ));
-                }
-                active[i] = true;
-                let res = convert_config_node(child, nodes, depth + 1, active, budget);
-                active[i] = false;
-                map.insert(field.key.clone(), res?);
-            }
-            Ok(cordis_template::TemplateValue::Map(map))
-        }
-    }
-}
-
 #[cfg(feature = "template-bridge")]
 pub fn config_entries_to_template_map_bounded(
     entries: &[WasmConfigEntry],
     max_nodes: usize,
     max_bytes: usize,
 ) -> Result<HashMap<String, cordis_template::TemplateValue>, String> {
-    if entries.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let mut budget = TemplateBudget {
-        nodes: 0,
-        max_nodes,
-        bytes: 0,
-        max_bytes,
-    };
-    budget.check_nodes(entries.len())?;
-    budget.check_bytes(entries.len())?;
-    let mut map = HashMap::with_capacity(entries.len());
-    for entry in entries {
-        budget.charge_bytes(entry.key.len().saturating_add(1))?;
-        let mut active = vec![false; entry.nodes.len()];
-        let val = convert_config_node(&entry.value, &entry.nodes, 0, &mut active, &mut budget)?;
-        map.insert(entry.key.clone(), val);
-    }
-    Ok(map)
+    crate::host::convert_flat_entries(entries, max_nodes, max_bytes, "template props")
 }
 
 #[cfg(feature = "template-bridge")]

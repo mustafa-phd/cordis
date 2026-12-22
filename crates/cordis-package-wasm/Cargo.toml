@@ -10,7 +10,7 @@ repository.workspace = true
 [features]
 default = ["ntex"]
 ntex = ["dep:cordis-server"]
-http-bridge = ["dep:cordis-http"]
+http-bridge = []
 ssr-bridge = ["dep:cordis-ssr"]
 template-bridge = ["ssr-bridge", "dep:cordis-template"]
 package-manager-bridge = ["dep:cordis-package-manager"]
@@ -25,7 +25,7 @@ serde = { workspace = true, features = ["std"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cordis-fs = { path = "../cordis-fs" }
-cordis-http = { path = "../cordis-http", optional = true }
+cordis-http = { path = "../cordis-http" }
 cordis-logger = { path = "../cordis-logger" }
 cordis-package-manager = { path = "../cordis-package-manager", optional = true }
 cordis-server = { path = "../cordis-server", optional = true }
