@@ -213,6 +213,7 @@ impl TimerService {
             start_utc_ms,
             Some(next_run_atom),
             Arc::clone(&paused),
+            None,
             move || dispatcher(),
         );
         self.finalize_named_slot(name, generation, paused, abort)

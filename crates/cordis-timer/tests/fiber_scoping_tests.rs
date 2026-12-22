@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cordis_core::{Component, Context, EffectOutput, Fiber};
-use cordis_timer::{ConflictPolicy, CronSchedule, TimerError, TimerExt, TimerService};
+use cordis_timer::{
+    ConflictPolicy, CronSchedule, OverlapPolicy, TimerError, TimerExt, TimerService,
+};
 use tokio::sync::Notify;
 
 async fn advance(ms: u64) {
@@ -336,4 +338,273 @@ async fn ten_thousand_completed_oneshot_timeouts_leave_zero_stale_abort_listener
     }
     assert_eq!(plugin_ctx.fiber().signal().listener_count(), 0);
     assert_eq!(provider_ctx.fiber().signal().listener_count(), 0);
+}
+
+struct DropCounter(Arc<AtomicUsize>);
+
+impl Drop for DropCounter {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_recurring_timer_handles_preserves_fiber_cleanup_on_timer_service() {
+    let root = Context::new();
+    let (plugin_fiber, plugin_ctx) = mount_plugin(&root, "direct-recurring").await;
+    let timer = TimerService::for_context(&plugin_ctx);
+    let every_sec = CronSchedule::parse("* * * * * *").unwrap();
+
+    // Explicit TimerHandle::dispose still cancels immediately, drops callbacks, and drains listeners.
+    let explicit_ticks = Arc::new(AtomicUsize::new(0));
+    let explicit_drops = Arc::new(AtomicUsize::new(0));
+    let explicit_interval = {
+        let ticks = Arc::clone(&explicit_ticks);
+        let guard = DropCounter(Arc::clone(&explicit_drops));
+        timer.interval_cb(Duration::from_millis(100), move || {
+            let _ = &guard;
+            ticks.fetch_add(1, Ordering::SeqCst);
+        })
+    };
+    let explicit_cron = {
+        let ticks = Arc::clone(&explicit_ticks);
+        let guard = DropCounter(Arc::clone(&explicit_drops));
+        timer.cron_cb(&every_sec, move || {
+            let _ = &guard;
+            ticks.fetch_add(1, Ordering::SeqCst);
+        })
+    };
+    tokio::task::yield_now().await;
+    assert_eq!(plugin_ctx.fiber().signal().listener_count(), 2);
+
+    explicit_interval.dispose();
+    explicit_cron.dispose();
+    tokio::task::yield_now().await;
+    assert_eq!(plugin_ctx.fiber().signal().listener_count(), 0);
+    assert_eq!(explicit_drops.load(Ordering::SeqCst), 2);
+
+    // Schedule all four recurring timer kinds and immediately drop their TimerHandles.
+    let interval_cb_ticks = Arc::new(AtomicUsize::new(0));
+    let interval_async_ticks = Arc::new(AtomicUsize::new(0));
+    let cron_cb_ticks = Arc::new(AtomicUsize::new(0));
+    let cron_async_ticks = Arc::new(AtomicUsize::new(0));
+    let callback_drops = Arc::new(AtomicUsize::new(0));
+
+    {
+        let ticks = Arc::clone(&interval_cb_ticks);
+        let guard = DropCounter(Arc::clone(&callback_drops));
+        drop(timer.interval_cb(Duration::from_millis(100), move || {
+            let _ = &guard;
+            ticks.fetch_add(1, Ordering::SeqCst);
+        }));
+    }
+    {
+        let ticks = Arc::clone(&interval_async_ticks);
+        let guard = DropCounter(Arc::clone(&callback_drops));
+        drop(
+            timer.interval_async(Duration::from_millis(100), OverlapPolicy::Skip, move || {
+                let _ = &guard;
+                let ticks = Arc::clone(&ticks);
+                async move {
+                    ticks.fetch_add(1, Ordering::SeqCst);
+                }
+            }),
+        );
+    }
+    {
+        let ticks = Arc::clone(&cron_cb_ticks);
+        let guard = DropCounter(Arc::clone(&callback_drops));
+        drop(timer.cron_cb(&every_sec, move || {
+            let _ = &guard;
+            ticks.fetch_add(1, Ordering::SeqCst);
+        }));
+    }
+    {
+        let ticks = Arc::clone(&cron_async_ticks);
+        let guard = DropCounter(Arc::clone(&callback_drops));
+        drop(timer.cron_async(&every_sec, OverlapPolicy::Allow, move || {
+            let _ = &guard;
+            let ticks = Arc::clone(&ticks);
+            async move {
+                ticks.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+    }
+
+    tokio::task::yield_now().await;
+    assert_eq!(plugin_ctx.fiber().signal().listener_count(), 4);
+    assert_eq!(callback_drops.load(Ordering::SeqCst), 0);
+
+    // Confirm intervals fire while the fiber is alive (and disposed timers stay silent).
+    advance(100).await;
+    tokio::task::yield_now().await;
+    assert_eq!(interval_cb_ticks.load(Ordering::SeqCst), 1);
+    assert_eq!(interval_async_ticks.load(Ordering::SeqCst), 1);
+    assert_eq!(explicit_ticks.load(Ordering::SeqCst), 0);
+
+    // Dispose the fiber: all four callbacks drop immediately and all abort listeners drain to zero.
+    plugin_fiber.dispose().await.unwrap();
+    tokio::task::yield_now().await;
+
+    assert_eq!(callback_drops.load(Ordering::SeqCst), 4);
+    assert_eq!(plugin_ctx.fiber().signal().listener_count(), 0);
+
+    let int_cb_after_dispose = interval_cb_ticks.load(Ordering::SeqCst);
+    let int_async_after_dispose = interval_async_ticks.load(Ordering::SeqCst);
+    let cron_cb_after_dispose = cron_cb_ticks.load(Ordering::SeqCst);
+    let cron_async_after_dispose = cron_async_ticks.load(Ordering::SeqCst);
+
+    // Advancing well past future interval and cron deadlines produces zero additional ticks.
+    advance(5_000).await;
+    tokio::task::yield_now().await;
+
+    assert_eq!(
+        interval_cb_ticks.load(Ordering::SeqCst),
+        int_cb_after_dispose
+    );
+    assert_eq!(
+        interval_async_ticks.load(Ordering::SeqCst),
+        int_async_after_dispose
+    );
+    assert_eq!(cron_cb_ticks.load(Ordering::SeqCst), cron_cb_after_dispose);
+    assert_eq!(
+        cron_async_ticks.load(Ordering::SeqCst),
+        cron_async_after_dispose
+    );
+    assert_eq!(explicit_ticks.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_recurring_timer_handles_preserves_fiber_cleanup_on_scoped_timer_service() {
+    let root = Context::new();
+    let (_provider_fiber, provider_ctx) = mount_timer_provider(&root).await;
+    let (plugin_fiber, plugin_ctx) = mount_plugin(&root, "scoped-recurring").await;
+    let scoped = plugin_ctx
+        .get_service::<TimerService>()
+        .expect("plugin should resolve std:timer");
+    let every_sec = CronSchedule::parse("* * * * * *").unwrap();
+
+    // Explicit TimerHandle::dispose still works on Scoped<TimerService>.
+    let explicit_ticks = Arc::new(AtomicUsize::new(0));
+    let explicit_drops = Arc::new(AtomicUsize::new(0));
+    let explicit_interval = {
+        let ticks = Arc::clone(&explicit_ticks);
+        let guard = DropCounter(Arc::clone(&explicit_drops));
+        scoped.interval_cb(Duration::from_millis(100), move || {
+            let _ = &guard;
+            ticks.fetch_add(1, Ordering::SeqCst);
+        })
+    };
+    let explicit_cron = {
+        let ticks = Arc::clone(&explicit_ticks);
+        let guard = DropCounter(Arc::clone(&explicit_drops));
+        scoped.cron_cb(&every_sec, move || {
+            let _ = &guard;
+            ticks.fetch_add(1, Ordering::SeqCst);
+        })
+    };
+    tokio::task::yield_now().await;
+    assert_eq!(plugin_ctx.fiber().signal().listener_count(), 2);
+    assert_eq!(provider_ctx.fiber().signal().listener_count(), 2);
+
+    explicit_interval.dispose();
+    explicit_cron.dispose();
+    tokio::task::yield_now().await;
+    assert_eq!(plugin_ctx.fiber().signal().listener_count(), 0);
+    assert_eq!(provider_ctx.fiber().signal().listener_count(), 0);
+    assert_eq!(explicit_drops.load(Ordering::SeqCst), 2);
+
+    // Schedule all four recurring timer kinds via TimerExt and drop their TimerHandles.
+    let interval_cb_ticks = Arc::new(AtomicUsize::new(0));
+    let interval_async_ticks = Arc::new(AtomicUsize::new(0));
+    let cron_cb_ticks = Arc::new(AtomicUsize::new(0));
+    let cron_async_ticks = Arc::new(AtomicUsize::new(0));
+    let callback_drops = Arc::new(AtomicUsize::new(0));
+
+    {
+        let ticks = Arc::clone(&interval_cb_ticks);
+        let guard = DropCounter(Arc::clone(&callback_drops));
+        drop(scoped.interval_cb(Duration::from_millis(100), move || {
+            let _ = &guard;
+            ticks.fetch_add(1, Ordering::SeqCst);
+        }));
+    }
+    {
+        let ticks = Arc::clone(&interval_async_ticks);
+        let guard = DropCounter(Arc::clone(&callback_drops));
+        drop(
+            scoped.interval_async(Duration::from_millis(100), OverlapPolicy::Skip, move || {
+                let _ = &guard;
+                let ticks = Arc::clone(&ticks);
+                async move {
+                    ticks.fetch_add(1, Ordering::SeqCst);
+                }
+            }),
+        );
+    }
+    {
+        let ticks = Arc::clone(&cron_cb_ticks);
+        let guard = DropCounter(Arc::clone(&callback_drops));
+        drop(scoped.cron_cb(&every_sec, move || {
+            let _ = &guard;
+            ticks.fetch_add(1, Ordering::SeqCst);
+        }));
+    }
+    {
+        let ticks = Arc::clone(&cron_async_ticks);
+        let guard = DropCounter(Arc::clone(&callback_drops));
+        drop(
+            scoped.cron_async(&every_sec, OverlapPolicy::Allow, move || {
+                let _ = &guard;
+                let ticks = Arc::clone(&ticks);
+                async move {
+                    ticks.fetch_add(1, Ordering::SeqCst);
+                }
+            }),
+        );
+    }
+
+    tokio::task::yield_now().await;
+    assert_eq!(plugin_ctx.fiber().signal().listener_count(), 4);
+    assert_eq!(provider_ctx.fiber().signal().listener_count(), 4);
+    assert_eq!(callback_drops.load(Ordering::SeqCst), 0);
+
+    // Confirm intervals fire while the plugin fiber is alive.
+    advance(100).await;
+    tokio::task::yield_now().await;
+    assert_eq!(interval_cb_ticks.load(Ordering::SeqCst), 1);
+    assert_eq!(interval_async_ticks.load(Ordering::SeqCst), 1);
+    assert_eq!(explicit_ticks.load(Ordering::SeqCst), 0);
+
+    // Dispose the plugin fiber: callbacks drop immediately and both plugin & provider listeners drain to zero.
+    plugin_fiber.dispose().await.unwrap();
+    tokio::task::yield_now().await;
+
+    assert_eq!(callback_drops.load(Ordering::SeqCst), 4);
+    assert_eq!(plugin_ctx.fiber().signal().listener_count(), 0);
+    assert_eq!(provider_ctx.fiber().signal().listener_count(), 0);
+
+    let int_cb_after_dispose = interval_cb_ticks.load(Ordering::SeqCst);
+    let int_async_after_dispose = interval_async_ticks.load(Ordering::SeqCst);
+    let cron_cb_after_dispose = cron_cb_ticks.load(Ordering::SeqCst);
+    let cron_async_after_dispose = cron_async_ticks.load(Ordering::SeqCst);
+
+    // Advancing well past future interval and cron deadlines produces zero additional ticks.
+    advance(5_000).await;
+    tokio::task::yield_now().await;
+
+    assert_eq!(
+        interval_cb_ticks.load(Ordering::SeqCst),
+        int_cb_after_dispose
+    );
+    assert_eq!(
+        interval_async_ticks.load(Ordering::SeqCst),
+        int_async_after_dispose
+    );
+    assert_eq!(cron_cb_ticks.load(Ordering::SeqCst), cron_cb_after_dispose);
+    assert_eq!(
+        cron_async_ticks.load(Ordering::SeqCst),
+        cron_async_after_dispose
+    );
+    assert_eq!(explicit_ticks.load(Ordering::SeqCst), 0);
 }
