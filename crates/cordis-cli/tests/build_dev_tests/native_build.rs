@@ -843,6 +843,7 @@ async fn valid_rust_plugin_passes_gate_and_discovers_cargo_lib_name_from_toml() 
         .expect("resolve spec")
         .remove(0);
     // Replace cargo invocation with `true` while keeping `uses_default_cargo = true`
+    spec.uses_preset_build = false;
     spec.command_argv = vec!["true".to_string()];
 
     let success = build_single_plugin(&spec)
@@ -993,6 +994,7 @@ async fn discover_cargo_wasm_artifact_locates_parent_workspace_target_dir() {
         .expect("resolve workspace member spec")
         .remove(0);
     assert!(spec.uses_default_cargo);
+    spec.uses_preset_build = false;
     spec.command_argv = vec!["true".to_string()];
 
     let success = build_single_plugin(&spec)
