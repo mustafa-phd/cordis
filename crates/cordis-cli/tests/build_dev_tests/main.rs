@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+#[cfg(not(target_arch = "wasm32"))]
+mod cargo_gate_security;
 mod cli_and_config;
 #[cfg(all(not(target_arch = "wasm32"), feature = "hmr"))]
 mod hmr_control;

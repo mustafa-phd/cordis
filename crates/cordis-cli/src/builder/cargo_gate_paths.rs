@@ -220,13 +220,20 @@ fn expand_glob_segments(
             })?;
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            if name_str == "target" || name_str == ".git" {
-                continue;
-            }
             let child = entry.path();
             if let Some(child_canon) =
                 validate_glob_child_dir(&child, root_canon, source_dir, plugin_id)?
             {
+                if name_str == "target" || name_str == ".git" {
+                    return Err(rust_policy_error(
+                        source_dir,
+                        plugin_id,
+                        format!(
+                            "workspace member glob matched forbidden directory `{name_str}` at {}; place workspace members outside `target/` and `.git/`",
+                            child.display()
+                        ),
+                    ));
+                }
                 expand_glob_segments(
                     &child_canon,
                     segments,
@@ -293,9 +300,6 @@ fn expand_glob_segments(
         })?;
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if name_str == "target" || name_str == ".git" {
-            continue;
-        }
         if !glob_segment_matches(seg, &name_str) {
             continue;
         }
@@ -303,6 +307,16 @@ fn expand_glob_segments(
         if let Some(child_canon) =
             validate_glob_child_dir(&child, root_canon, source_dir, plugin_id)?
         {
+            if name_str == "target" || name_str == ".git" {
+                return Err(rust_policy_error(
+                    source_dir,
+                    plugin_id,
+                    format!(
+                        "workspace member glob matched forbidden directory `{name_str}` at {}; place workspace members outside `target/` and `.git/`",
+                        child.display()
+                    ),
+                ));
+            }
             expand_glob_segments(
                 &child_canon,
                 rest,

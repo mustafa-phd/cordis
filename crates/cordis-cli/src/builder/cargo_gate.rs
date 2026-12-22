@@ -18,6 +18,9 @@ pub(super) const MAX_MANIFEST_TRAVERSAL_DEPTH: usize = 8;
 /// Maximum number of filesystem entries scanned while expanding `[workspace].members` globs.
 pub(super) const MAX_GLOB_SCAN_ENTRIES: usize = 1024;
 
+/// Package metadata table keys recognized by Cargo (including the legacy `[project]` alias).
+const PACKAGE_TABLE_KEYS: &[&str] = &["package", "project"];
+
 /// Dependency table keys recognized by Cargo (including legacy underscore aliases).
 const DEPENDENCY_TABLE_KEYS: &[&str] = &[
     "dependencies",
@@ -38,7 +41,8 @@ pub(super) fn rust_policy_error(
     })
 }
 
-/// Parses `[lib].name` or `[package].name` from a `Cargo.toml` document using the `toml` crate.
+/// Parses `[lib].name`, `[package].name`, or legacy `[project].name` from a `Cargo.toml`
+/// document using the `toml` crate.
 pub(super) fn parse_cargo_lib_or_package_name(content: &str) -> Option<String> {
     let table: toml::Table = toml::from_str(content).ok()?;
     let lib_name = table
@@ -50,13 +54,18 @@ pub(super) fn parse_cargo_lib_or_package_name(content: &str) -> Option<String> {
     if let Some(name) = lib_name {
         return Some(name.to_string());
     }
-    table
-        .get("package")
-        .and_then(toml::Value::as_table)
-        .and_then(|pkg| pkg.get("name"))
-        .and_then(toml::Value::as_str)
-        .filter(|name| !name.is_empty())
-        .map(ToString::to_string)
+    for key in PACKAGE_TABLE_KEYS {
+        if let Some(name) = table
+            .get(*key)
+            .and_then(toml::Value::as_table)
+            .and_then(|pkg| pkg.get("name"))
+            .and_then(toml::Value::as_str)
+            .filter(|name| !name.is_empty())
+        {
+            return Some(name.to_string());
+        }
+    }
+    None
 }
 
 /// Fail-closed, zero-regex, bounded pre-build security gate for Rust WASM plugin sources.
@@ -237,53 +246,65 @@ fn read_and_parse_cargo_toml(
     })
 }
 
-/// Validates `[package].build` and `[lib].proc-macro` / `proc_macro` policy rules.
-/// Returns `true` iff `[package].build` is explicitly `Boolean(false)`.
+/// Validates `[package].build` / `[project].build` and `[lib].proc-macro` / `proc_macro` policy
+/// rules. Returns `true` iff `build` is explicitly `Boolean(false)`.
 fn validate_manifest_policy(
     table: &toml::Table,
     source_dir: &Path,
     plugin_id: &str,
 ) -> Result<bool, BuildError> {
+    if table.contains_key("package") && table.contains_key("project") {
+        return Err(rust_policy_error(
+            source_dir,
+            plugin_id,
+            "Cargo.toml cannot define both `[package]` and legacy `[project]` tables",
+        ));
+    }
+
     let mut build_script_disabled = false;
 
-    if let Some(pkg_val) = table.get("package") {
-        let Some(pkg) = pkg_val.as_table() else {
-            return Err(rust_policy_error(
-                source_dir,
-                plugin_id,
-                "Cargo.toml `[package]` must be a TOML table",
-            ));
-        };
-        if let Some(build_val) = pkg.get("build") {
-            match build_val {
-                toml::Value::Boolean(false) => {
-                    build_script_disabled = true;
-                }
-                toml::Value::Boolean(true) => {
-                    return Err(rust_policy_error(
-                        source_dir,
-                        plugin_id,
-                        "Cargo.toml sets `package.build = true`; Cargo build scripts are forbidden for WASM plugins",
-                    ));
-                }
-                toml::Value::String(script) => {
-                    return Err(rust_policy_error(
-                        source_dir,
-                        plugin_id,
-                        format!(
-                            "Cargo.toml declares an explicit build script (`package.build = {script:?}`); Cargo build scripts are forbidden for WASM plugins"
-                        ),
-                    ));
-                }
-                other => {
-                    return Err(rust_policy_error(
-                        source_dir,
-                        plugin_id,
-                        format!(
-                            "Cargo.toml sets invalid `package.build` value ({}); Cargo build scripts are forbidden for WASM plugins",
-                            other.type_str()
-                        ),
-                    ));
+    for section in PACKAGE_TABLE_KEYS {
+        if let Some(pkg_val) = table.get(*section) {
+            let Some(pkg) = pkg_val.as_table() else {
+                return Err(rust_policy_error(
+                    source_dir,
+                    plugin_id,
+                    format!("Cargo.toml `[{section}]` must be a TOML table"),
+                ));
+            };
+            if let Some(build_val) = pkg.get("build") {
+                match build_val {
+                    toml::Value::Boolean(false) => {
+                        build_script_disabled = true;
+                    }
+                    toml::Value::Boolean(true) => {
+                        return Err(rust_policy_error(
+                            source_dir,
+                            plugin_id,
+                            format!(
+                                "Cargo.toml sets `{section}.build = true`; Cargo build scripts are forbidden for WASM plugins"
+                            ),
+                        ));
+                    }
+                    toml::Value::String(script) => {
+                        return Err(rust_policy_error(
+                            source_dir,
+                            plugin_id,
+                            format!(
+                                "Cargo.toml declares an explicit build script (`{section}.build = {script:?}`); Cargo build scripts are forbidden for WASM plugins"
+                            ),
+                        ));
+                    }
+                    other => {
+                        return Err(rust_policy_error(
+                            source_dir,
+                            plugin_id,
+                            format!(
+                                "Cargo.toml sets invalid `{section}.build` value ({}); Cargo build scripts are forbidden for WASM plugins",
+                                other.type_str()
+                            ),
+                        ));
+                    }
                 }
             }
         }
@@ -447,20 +468,22 @@ fn collect_referenced_local_dirs(
     glob_scan_budget: &mut usize,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), BuildError> {
-    // 1. `[package].workspace`
-    if let Some(pkg) = table.get("package").and_then(toml::Value::as_table)
-        && let Some(ws_val) = pkg.get("workspace")
-    {
-        let Some(ws_path) = ws_val.as_str() else {
-            return Err(rust_policy_error(
-                source_dir,
-                plugin_id,
-                "Cargo.toml `[package].workspace` must be a string path",
-            ));
-        };
-        let resolved =
-            resolve_contained_dir(crate_dir, ws_path, root_canon, source_dir, plugin_id)?;
-        out.push(resolved);
+    // 1. `[package].workspace` and legacy `[project].workspace`
+    for section in PACKAGE_TABLE_KEYS {
+        if let Some(pkg) = table.get(*section).and_then(toml::Value::as_table)
+            && let Some(ws_val) = pkg.get("workspace")
+        {
+            let Some(ws_path) = ws_val.as_str() else {
+                return Err(rust_policy_error(
+                    source_dir,
+                    plugin_id,
+                    format!("Cargo.toml `[{section}].workspace` must be a string path"),
+                ));
+            };
+            let resolved =
+                resolve_contained_dir(crate_dir, ws_path, root_canon, source_dir, plugin_id)?;
+            out.push(resolved);
+        }
     }
 
     // 2. `[workspace].members`, `[workspace].default-members`, `[workspace.dependencies]`
