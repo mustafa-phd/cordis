@@ -170,12 +170,6 @@ impl HttpResponseEnvelope {
     }
 }
 
-/// Backwards-compatible alias for [`HttpRequestEnvelope`].
-pub type ServerRequest = HttpRequestEnvelope;
-
-/// Backwards-compatible alias for [`HttpResponseEnvelope`].
-pub type ServerResponse = HttpResponseEnvelope;
-
 #[cfg(feature = "runtime")]
 #[doc(hidden)]
 #[derive(Serialize)]

@@ -53,8 +53,8 @@ pub use overlay::{
     validate_mode_name,
 };
 pub use patch::{
-    EmbeddedKey, EntryOwner, OverrideIndex, OverrideMap, PatchIndex, PatchOptions, PatchResult,
-    RouteResult, apply_patches, embedded_list, route_journal,
+    EmbeddedKey, EntryOwner, OverrideMap, PatchIndex, PatchOptions, PatchResult, RouteResult,
+    apply_patches, embedded_list, route_journal,
 };
 pub use state::{
     ConfigFormat, Include, IncludeConfig, IncludeErrorEvent, IncludeErrorSnapshot,

@@ -270,9 +270,3 @@ impl RouteDescriptor {
 pub use cordis_guest::services::server::{
     HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE,
 };
-
-/// Backwards-compatible alias for the canonical [`HttpRequestEnvelope`].
-pub type WasmRequestEnvelope = HttpRequestEnvelope;
-
-/// Backwards-compatible alias for the canonical [`HttpResponseEnvelope`].
-pub type WasmResponseEnvelope = HttpResponseEnvelope;
