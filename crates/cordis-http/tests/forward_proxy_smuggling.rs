@@ -344,7 +344,7 @@ async fn forward_proxy_reconciles_streaming_te_and_enforces_connection_close() {
                 "POST",
                 proxy_url.clone(),
                 stream_headers,
-                RequestBody::stream(chunks),
+                RequestBody::stream(chunks, None),
             ),
             None,
         )

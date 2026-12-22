@@ -7,13 +7,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use cordis_core::Context;
-use cordis_http::socks::{
-    DEFAULT_SOCKS_PORT, SOCKS_SCHEMES, http_socks_component, register_http_socks,
-    resolve_socks_descriptor,
-};
 use cordis_http::{
-    Http, HttpConfig, ProxyDescriptor, RequestConfig, SocksDnsMode, SocksVersion,
-    from_postcard_bytes, open_socks_stream, to_postcard_bytes,
+    DEFAULT_SOCKS_PORT, Http, HttpConfig, ProxyDescriptor, RequestConfig, SOCKS_SCHEMES,
+    SocksDnsMode, SocksVersion, from_postcard_bytes, http_socks_component, open_socks_stream,
+    register_http_socks, resolve_socks_descriptor, to_postcard_bytes,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};

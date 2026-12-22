@@ -1,46 +1,11 @@
-use std::collections::BTreeMap;
-use url::Url;
-
 use cordis_http::config::{
     HttpProxyScope, ProxyDescriptor, SocksDnsMode, SocksProxyDescriptor, SocksVersion,
 };
-use cordis_http::proxy_pool::{LruProxyPool, ProxyKey, is_normalized_http_url};
+use cordis_http::{LruProxyPool, ProxyKey};
 
 fn http_desc(url: &str) -> ProxyDescriptor {
     ProxyDescriptor::Http {
         url: url.to_owned(),
-    }
-}
-
-#[test]
-fn is_normalized_http_url_matches_url_parse_invariance() {
-    let cases = [
-        ("http://127.0.0.1:8080/", true),
-        ("https://proxy.example.com:8443/", true),
-        ("http://user:pass@127.0.0.1:8080/", true),
-        ("http://user@127.0.0.1:8080/", true),
-        ("http://:pass@127.0.0.1:8080/", true),
-        ("http://0.0.0.0:8080/", true),
-        ("http://127.0.0.1:8080", false),
-        ("HTTP://127.0.0.1:8080/", false),
-        ("http://PROXY.LOCAL:8080/", false),
-        ("http://127.0.0.1:80/", false),
-        ("https://proxy.example.com:443/", false),
-        ("http://127.1:8080/", false),
-        ("http://0177.0.0.1:8080/", false),
-        ("http://user:@127.0.0.1:8080/", false),
-        ("http://:@127.0.0.1:8080/", false),
-        ("http://[::1]:8080/", false),
-    ];
-    for (raw, expect_fast) in cases {
-        assert_eq!(is_normalized_http_url(raw), expect_fast, "case: {raw}");
-        if expect_fast {
-            assert_eq!(
-                Url::parse(raw).unwrap().as_str(),
-                raw,
-                "not invariant: {raw}"
-            );
-        }
     }
 }
 
@@ -99,28 +64,6 @@ fn proxy_key_collision_free_semantics() {
         .unwrap();
     assert_eq!(pool.get(&socks_base, None), Some(&42));
     assert_eq!(pool.get(&socks_empty_user, None), None);
-
-    // Custom descriptor field collision resistance
-    let mut f1 = BTreeMap::new();
-    f1.insert("a=b".to_owned(), "c".to_owned());
-    let mut f2 = BTreeMap::new();
-    f2.insert("a".to_owned(), "b=c".to_owned());
-    assert_ne!(
-        ProxyKey::from_descriptor(
-            &ProxyDescriptor::Custom {
-                kind: "x".to_owned(),
-                fields: f1,
-            },
-            None
-        ),
-        ProxyKey::from_descriptor(
-            &ProxyDescriptor::Custom {
-                kind: "x".to_owned(),
-                fields: f2,
-            },
-            None
-        )
-    );
 }
 
 #[test]

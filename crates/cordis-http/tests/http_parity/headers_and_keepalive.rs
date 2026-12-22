@@ -40,8 +40,12 @@ async fn multi_value_headers_patch_merge_postcard_and_transport() {
         from_postcard_bytes(&encoded_headers).expect("decode HttpHeaders");
     assert_eq!(decoded_headers, merged);
 
-    // Round-trip through to_patch() preserves all multi-value entries
-    let roundtrip = merge_headers([&merged.to_patch()]);
+    // Round-trip through HeaderPatch preserves all multi-value entries
+    let mut rt_patch = HeaderPatch::new();
+    for (k, v) in merged.iter() {
+        rt_patch = rt_patch.append(k, v);
+    }
+    let roundtrip = merge_headers([&rt_patch]);
     assert_eq!(roundtrip.get_all("cookie"), &["a=1", "b=2", "c=3"]);
     assert_eq!(
         roundtrip.get_all("accept"),

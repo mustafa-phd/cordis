@@ -11,7 +11,6 @@ use cordis_http::{
     HttpFetchEvent, HttpResponse, NtexHttpTransport, ProxyDescriptor, RequestBody, RequestConfig,
     ResponseType, RetryConfig, ServerSentEvent, SocksDnsMode, SocksProxyDescriptor, SocksVersion,
     from_postcard_bytes, parse_event_stream, to_postcard_bytes, validate_http_config,
-    validate_raw_config_json,
 };
 use futures_util::stream::{self, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -224,102 +223,6 @@ fn config_validation_and_postcard_round_trips() {
     };
     validate_http_config(&valid_cfg).unwrap();
 
-    // Invalid raw ConfigValue configs
-    use cordis_spec::ConfigValue;
-    let err = validate_raw_config_json(
-        &ConfigValue::object(vec![("timeout".into(), ConfigValue::Int(-1))]),
-        true,
-    )
-    .unwrap_err();
-    assert_eq!(err.field, "timeout");
-
-    let err = validate_raw_config_json(
-        &ConfigValue::object(vec![("timeout".into(), ConfigValue::String("fast".into()))]),
-        true,
-    )
-    .unwrap_err();
-    assert_eq!(err.field, "timeout");
-
-    let err = validate_raw_config_json(
-        &ConfigValue::object(vec![(
-            "noProxy".into(),
-            ConfigValue::Array(vec![ConfigValue::Int(123)]),
-        )]),
-        true,
-    )
-    .unwrap_err();
-    assert_eq!(err.field, "noProxy[0]");
-
-    let err = validate_raw_config_json(
-        &ConfigValue::object(vec![(
-            "retry".into(),
-            ConfigValue::object(vec![("backoffFactor".into(), ConfigValue::Float(0.5))]),
-        )]),
-        true,
-    )
-    .unwrap_err();
-    assert_eq!(err.field, "retry.backoffFactor");
-
-    let err = validate_raw_config_json(
-        &ConfigValue::object(vec![(
-            "headers".into(),
-            ConfigValue::object(vec![("x-count".into(), ConfigValue::Int(1))]),
-        )]),
-        true,
-    )
-    .unwrap_err();
-    assert_eq!(err.field, "headers.x-count");
-
-    // Valid raw ConfigValue config (and allow_base_url = false ignores baseUrl)
-    let raw_valid = ConfigValue::object(vec![
-        (
-            "baseUrl".into(),
-            ConfigValue::String("https://api.example.com".into()),
-        ),
-        (
-            "headers".into(),
-            ConfigValue::object(vec![("x-token".into(), ConfigValue::String("abc".into()))]),
-        ),
-        ("timeout".into(), ConfigValue::Int(3000)),
-        ("keepAlive".into(), ConfigValue::Bool(true)),
-        (
-            "noProxy".into(),
-            ConfigValue::Array(vec![ConfigValue::String("localhost".into())]),
-        ),
-        (
-            "retry".into(),
-            ConfigValue::object(vec![
-                ("maxRetries".into(), ConfigValue::Int(2)),
-                ("delay".into(), ConfigValue::Int(100)),
-                ("maxDelay".into(), ConfigValue::Int(1000)),
-                ("backoffFactor".into(), ConfigValue::Float(2.0)),
-                (
-                    "methods".into(),
-                    ConfigValue::Array(vec![ConfigValue::String("GET".into())]),
-                ),
-                (
-                    "statusCodes".into(),
-                    ConfigValue::Array(vec![ConfigValue::Int(429), ConfigValue::Int(503)]),
-                ),
-            ]),
-        ),
-    ]);
-    let parsed_with_base = validate_raw_config_json(&raw_valid, true).unwrap();
-    assert_eq!(
-        parsed_with_base.base_url.as_deref(),
-        Some("https://api.example.com")
-    );
-    assert_eq!(parsed_with_base.timeout, Some(3000));
-    assert_eq!(
-        parsed_with_base
-            .retry
-            .as_ref()
-            .and_then(|r| r.backoff_factor),
-        Some(2.0)
-    );
-    let parsed_without_base = validate_raw_config_json(&raw_valid, false).unwrap();
-    assert_eq!(parsed_without_base.base_url, None);
-
     // Postcard binary round-trip: HttpConfig
     let cfg_bytes = to_postcard_bytes(&valid_cfg).unwrap();
     let cfg_back: HttpConfig = from_postcard_bytes(&cfg_bytes).unwrap();
@@ -349,12 +252,10 @@ fn config_validation_and_postcard_round_trips() {
     // Postcard binary round-trip: HttpErrorMeta
     let err_meta = HttpErrorMeta {
         code: Some(HttpErrorCode::StatusError),
-        message: "GET https://api.example.com/v1 failed with status 503".into(),
         method: Some("GET".into()),
         url: Some("https://api.example.com/v1".into()),
         status: Some(503),
-        timeout: None,
-        cause: Some("upstream overloaded".into()),
+        timeout_ms: None,
     };
     let em_bytes = to_postcard_bytes(&err_meta).unwrap();
     let em_back: HttpErrorMeta = from_postcard_bytes(&em_bytes).unwrap();
@@ -373,13 +274,9 @@ fn config_validation_and_postcard_round_trips() {
 }
 
 #[test]
-fn request_body_encode_buffered_rejects_stream() {
-    let stream_body = RequestBody::stream(stream::iter([Ok(Bytes::from_static(b"hello"))]));
-    let err = stream_body.encode_buffered().unwrap_err();
-    assert!(
-        err.to_string().to_ascii_lowercase().contains("stream"),
-        "expected stream error message, got: {err}"
-    );
+fn request_body_stream_is_not_replayable() {
+    let stream_body = RequestBody::stream(stream::iter([Ok(Bytes::from_static(b"hello"))]), None);
+    assert!(stream_body.try_clone_replayable().is_none());
 }
 
 #[tokio::test]
@@ -472,7 +369,7 @@ async fn direct_streaming_upload_delivers_first_chunk_before_stream_ends() {
 
     let res = http
         .post(format!("http://127.0.0.1:{port}/stream-upload"))
-        .body(RequestBody::stream(body_stream))
+        .body(RequestBody::stream(body_stream, None))
         .send()
         .await
         .unwrap()

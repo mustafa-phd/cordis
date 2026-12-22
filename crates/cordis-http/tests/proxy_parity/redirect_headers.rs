@@ -5,7 +5,6 @@ use cordis_http::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use url::Url;
 
 #[derive(Debug, Clone)]
 struct CapturedRequest {
@@ -193,7 +192,15 @@ async fn spawn_redirect_server(
 async fn execute_fetch_strips_stale_redirect_headers_preserves_head_and_handles_host() {
     let (port_b, captured_b, task_b) = spawn_redirect_server(None).await;
     let (port_a, captured_a, task_a) = spawn_redirect_server(Some(port_b)).await;
-    let transport = NtexHttpTransport::with_workers(1);
+    let ctx = cordis_core::Context::new();
+    let transport = Arc::new(NtexHttpTransport::with_workers(1));
+    let http = cordis_http::Http::register_with(
+        &ctx,
+        cordis_http::HttpConfig::default(),
+        Arc::new(cordis_fs::Fs::new()),
+        transport.clone(),
+    )
+    .unwrap();
 
     // 1. 301, 302, and 303 POST redirects downgrade to bodyless GET and strip
     //    content-length, content-type, and transfer-encoding (including mixed-case).
@@ -203,18 +210,15 @@ async fn execute_fetch_strips_stale_redirect_headers_preserves_head_and_handles_
         ("/post-303", "/final-303"),
     ] {
         captured_a.lock().unwrap().clear();
-        let headers = HttpHeaders::new()
-            .with("cOnTeNt-TyPe", "application/json")
-            .with("CoNtEnT-LeNgTh", "7")
-            .with("TrAnSfEr-EnCoDiNg", "chunked")
-            .with("X-Keep", "yes");
-        let url = Url::parse(&format!("http://127.0.0.1:{port_a}{path}")).unwrap();
-        let resp = transport
-            .fetch(
-                url,
-                fetch_init("POST", headers, RequestBody::bytes(b"payload".to_vec())),
-                None,
-            )
+        let req = cordis_http::RequestConfig::new()
+            .method("POST")
+            .header("cOnTeNt-TyPe", "application/json")
+            .header("CoNtEnT-LeNgTh", "7")
+            .header("TrAnSfEr-EnCoDiNg", "chunked")
+            .header("X-Keep", "yes")
+            .body(RequestBody::bytes(b"payload".to_vec()));
+        let resp = http
+            .request(&format!("http://127.0.0.1:{port_a}{path}"), req)
             .await
             .unwrap();
         assert_eq!(resp.status, 200, "{path}");
@@ -237,14 +241,14 @@ async fn execute_fetch_strips_stale_redirect_headers_preserves_head_and_handles_
 
     // 2. 303 after HEAD preserves HEAD per RFC 9110 §15.4.4 with empty body and strips body headers.
     captured_a.lock().unwrap().clear();
-    let headers = HttpHeaders::new()
-        .with("Content-Type", "text/plain")
-        .with("Content-Length", "0")
-        .with("Transfer-Encoding", "chunked")
-        .with("X-Trace", "head");
-    let url = Url::parse(&format!("http://127.0.0.1:{port_a}/head-303")).unwrap();
-    let resp = transport
-        .fetch(url, fetch_init("HEAD", headers, RequestBody::Empty), None)
+    let req = cordis_http::RequestConfig::new()
+        .method("HEAD")
+        .header("Content-Type", "text/plain")
+        .header("Content-Length", "0")
+        .header("Transfer-Encoding", "chunked")
+        .header("X-Trace", "head");
+    let resp = http
+        .request(&format!("http://127.0.0.1:{port_a}/head-303"), req)
         .await
         .unwrap();
     assert_eq!(resp.status, 200);
@@ -266,10 +270,9 @@ async fn execute_fetch_strips_stale_redirect_headers_preserves_head_and_handles_
 
     // 3. Same-origin redirect preserves caller-supplied Host header.
     captured_a.lock().unwrap().clear();
-    let headers = HttpHeaders::new().with("hOsT", "custom.example:8080");
-    let url = Url::parse(&format!("http://127.0.0.1:{port_a}/same-host")).unwrap();
-    let resp = transport
-        .fetch(url, fetch_init("GET", headers, RequestBody::Empty), None)
+    let req = cordis_http::RequestConfig::new().header("hOsT", "custom.example:8080");
+    let resp = http
+        .request(&format!("http://127.0.0.1:{port_a}/same-host"), req)
         .await
         .unwrap();
     assert_eq!(resp.status, 200);
@@ -283,12 +286,11 @@ async fn execute_fetch_strips_stale_redirect_headers_preserves_head_and_handles_
     // 4. Cross-origin redirect drops caller-supplied Host header so hop 1 targets origin B.
     captured_a.lock().unwrap().clear();
     captured_b.lock().unwrap().clear();
-    let headers = HttpHeaders::new()
-        .with("hOsT", "custom.example:8080")
-        .with("Authorization", "Bearer secret");
-    let url = Url::parse(&format!("http://127.0.0.1:{port_a}/cross-host")).unwrap();
-    let resp = transport
-        .fetch(url, fetch_init("GET", headers, RequestBody::Empty), None)
+    let req = cordis_http::RequestConfig::new()
+        .header("hOsT", "custom.example:8080")
+        .header("Authorization", "Bearer secret");
+    let resp = http
+        .request(&format!("http://127.0.0.1:{port_a}/cross-host"), req)
         .await
         .unwrap();
     assert_eq!(resp.status, 200);
@@ -311,14 +313,12 @@ async fn execute_fetch_strips_stale_redirect_headers_preserves_head_and_handles_
     for (path, expected_final) in [("/post-307", "/final-307"), ("/post-308", "/final-308")] {
         captured_a.lock().unwrap().clear();
         let payload = br#"{"keep":true}"#;
-        let headers = HttpHeaders::new().with("Content-Type", "application/json");
-        let url = Url::parse(&format!("http://127.0.0.1:{port_a}{path}")).unwrap();
-        let resp = transport
-            .fetch(
-                url,
-                fetch_init("POST", headers, RequestBody::bytes(payload.to_vec())),
-                None,
-            )
+        let req = cordis_http::RequestConfig::new()
+            .method("POST")
+            .header("Content-Type", "application/json")
+            .body(RequestBody::bytes(payload.to_vec()));
+        let resp = http
+            .request(&format!("http://127.0.0.1:{port_a}{path}"), req)
             .await
             .unwrap();
         assert_eq!(resp.status, 200, "{path}");
@@ -335,6 +335,7 @@ async fn execute_fetch_strips_stale_redirect_headers_preserves_head_and_handles_
         );
     }
 
+    let _ = fetch_init;
     transport.close();
     task_a.abort();
     task_b.abort();
