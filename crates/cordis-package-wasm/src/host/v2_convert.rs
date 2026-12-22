@@ -329,6 +329,15 @@ pub(crate) fn to_wit_page_info(path: &str, title: &str) -> wit_v2::ssr::PageInfo
     }
 }
 
+#[inline]
+pub(crate) fn wit_head_element_byte_len(el: &wit_v2::ssr::HeadElement) -> usize {
+    match el {
+        wit_v2::ssr::HeadElement::Meta(m) => m.name.len().saturating_add(m.content.len()),
+        wit_v2::ssr::HeadElement::Link(l) => l.rel.len().saturating_add(l.href.len()),
+        wit_v2::ssr::HeadElement::Style(css) => css.len(),
+    }
+}
+
 pub(crate) fn from_wit_head_element(el: wit_v2::ssr::HeadElement) -> SsrHeadElement {
     match el {
         wit_v2::ssr::HeadElement::Meta(m) => SsrHeadElement::Meta {

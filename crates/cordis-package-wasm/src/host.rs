@@ -73,4 +73,4 @@ pub use v2_convert::{
     estimate_wit_config_schema_bytes, from_wit_config_schema,
     wit_config_entries_to_template_props_bytes,
 };
-pub(crate) use v2_convert::{from_wit_head_element, to_wit_page_info};
+pub(crate) use v2_convert::{from_wit_head_element, to_wit_page_info, wit_head_element_byte_len};

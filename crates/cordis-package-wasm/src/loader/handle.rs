@@ -7,7 +7,7 @@ use crate::abi::{
 use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage};
 use crate::host::{
     VersionedPlugin, from_wit_head_element, from_wit_http_response, to_wit_config_entries,
-    to_wit_http_request, to_wit_page_info, to_wit_watch_event,
+    to_wit_http_request, to_wit_page_info, to_wit_watch_event, wit_head_element_byte_len,
 };
 use crate::limits::StoreDropTracker;
 use serde::Serialize;
@@ -396,17 +396,35 @@ impl WasmPluginHandle {
         match result {
             Ok(guest_result) => {
                 self.return_instance(live);
-                guest_result
-                    .map(|elements| elements.into_iter().map(from_wit_head_element).collect())
-                    .map_err(|msg| {
-                        WasmHostError::GuestError(msg).with_context(
+                let elements = guest_result.map_err(|msg| {
+                    WasmHostError::GuestError(msg).with_context(
+                        WasmErrorContext::new(self.plugin_name.as_ref(), WasmLifecycleStage::Event)
+                            .with_event(event_name),
+                    )
+                })?;
+                if elements.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let mut total_bytes = 0usize;
+                let mut converted = Vec::with_capacity(elements.len().min(64));
+                for el in elements {
+                    total_bytes = total_bytes.saturating_add(wit_head_element_byte_len(&el));
+                    if total_bytes > max_bytes {
+                        return Err(WasmHostError::PayloadTooLarge {
+                            actual_bytes: total_bytes,
+                            max_bytes,
+                        }
+                        .with_context(
                             WasmErrorContext::new(
                                 self.plugin_name.as_ref(),
-                                WasmLifecycleStage::Event,
+                                WasmLifecycleStage::Decode,
                             )
                             .with_event(event_name),
-                        )
-                    })
+                        ));
+                    }
+                    converted.push(from_wit_head_element(el));
+                }
+                Ok(converted)
             }
             Err(err) => {
                 let stderr_excerpt = live.store.data_mut().flush_stdio_and_take_stderr_excerpt();

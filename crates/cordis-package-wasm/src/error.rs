@@ -150,6 +150,11 @@ pub enum WasmHostError {
         actual_bytes: u64,
         max_bytes: usize,
     },
+    /// A guest payload exceeded its configured byte limit.
+    PayloadTooLarge {
+        actual_bytes: usize,
+        max_bytes: usize,
+    },
     /// Postcard binary serialization or deserialization failed.
     Postcard(postcard::Error),
     /// Wasmtime engine, compilation, linking, or execution failure (including traps,
@@ -276,6 +281,13 @@ impl fmt::Display for WasmHostError {
                 f,
                 "wasm artifact {} ({actual_bytes} bytes) exceeds maximum allowed size ({max_bytes} bytes)",
                 path.display()
+            ),
+            Self::PayloadTooLarge {
+                actual_bytes,
+                max_bytes,
+            } => write!(
+                f,
+                "wasm payload ({actual_bytes} bytes) exceeds maximum allowed size ({max_bytes} bytes)"
             ),
             Self::Postcard(err) => write!(f, "postcard codec error: {err}"),
             #[cfg(not(target_arch = "wasm32"))]
