@@ -163,8 +163,12 @@ fn ml_dsa_65_signed_postcard_bundle_verification_and_tamper_rejection() {
 
     // 4. Reject tampered payload with recomputed digest (ML-DSA-65 signature invalid)
     let mut forged_digest = tampered_payload;
-    forged_digest.digest =
-        SignedTemplateBundle::compute_digest(&forged_digest.path, &forged_digest.payload);
+    forged_digest.digest = SignedTemplateBundle::compute_digest(
+        forged_digest.version,
+        &forged_digest.key_id,
+        &forged_digest.path,
+        &forged_digest.payload,
+    );
     assert!(matches!(
         cache.load_signed_bundle(&forged_digest),
         Err(TemplateError::Integrity(IntegrityError::VerificationFailed))
@@ -182,8 +186,12 @@ fn ml_dsa_65_signed_postcard_bundle_verification_and_tamper_rejection() {
 
     // 6. Reject path-substitution with recomputed digest: triggers VerificationFailed
     let mut substituted_forged = substituted_path;
-    substituted_forged.digest =
-        SignedTemplateBundle::compute_digest(&substituted_forged.path, &substituted_forged.payload);
+    substituted_forged.digest = SignedTemplateBundle::compute_digest(
+        substituted_forged.version,
+        &substituted_forged.key_id,
+        &substituted_forged.path,
+        &substituted_forged.payload,
+    );
     assert!(matches!(
         cache.load_signed_bundle(&substituted_forged),
         Err(TemplateError::Integrity(IntegrityError::VerificationFailed))
