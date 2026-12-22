@@ -1,41 +1,26 @@
-//! Host header access control list (`server:acl`) middleware for `cordis-server`.
-//!
-//! Port of `packages/server/acl/src/index.ts`:
-//! - Hooks `server/route-check` (`ServerRouteCheckEvent`) to enforce global and per-route `allowed_hosts` rules
-//! - Always permits loopback hosts (`localhost`, `127.0.0.1`, `::1`, `[::1]`)
-//! - Strips ports before matching (including bracketed IPv6 `[::1]:3000`)
-//! - Supports exact host matching and `.domain` suffix matching (matching `domain` and `*.domain`)
-//! - Binary `postcard` serialization for all config and route option types (`wasm32-unknown-unknown` compatible)
+//! Host header access control list (`server:acl`) middleware.
 
-use cordis_core::lock::{read, write};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
-use crate::{RouteOptionValue, RouteOptions, ServerRouteCheckEvent};
+use cordis_core::lock::{read, write};
 use cordis_core::{Context, CoreError, Disposable, EventOptions};
 use serde::{Deserialize, Serialize};
 
-/// Upper bound on cached per-route compiled ACL policies to prevent unbounded growth
-/// across dynamic route registration/disposal cycles.
-const MAX_ACL_CACHE_ENTRIES: usize = 4096;
+use crate::{RouteOptionValue, RouteOptions, ServerRouteCheckEvent};
 
-/// Metadata key used inside [`RouteOptions::metadata`] for per-route ACL overrides.
+const MAX_ACL_CACHE_ENTRIES: usize = 4096;
 pub const ROUTE_OPTION_ALLOWED_HOSTS: &str = "allowedHosts";
 
-/// Host allowlist rule for [`AclConfig`] and per-route overrides.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AllowedHosts {
-    /// Allow any `Host` header (`true` in TypeScript).
     Any,
-    /// Allow loopback hosts only (`false` in TypeScript).
     LoopbackOnly,
-    /// Allow loopback hosts plus the listed hostnames or `.domain` suffixes.
     List(Vec<String>),
 }
 
 impl AllowedHosts {
-    /// Creates an [`AllowedHosts::List`] from string entries.
     pub fn list<I, S>(hosts: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -44,7 +29,6 @@ impl AllowedHosts {
         Self::List(hosts.into_iter().map(Into::into).collect())
     }
 
-    /// Converts this rule into a [`RouteOptionValue`] for storage in [`RouteOptions::metadata`].
     pub fn to_route_option_value(&self) -> RouteOptionValue {
         match self {
             Self::Any => RouteOptionValue::Bool(true),
@@ -58,30 +42,27 @@ impl AllowedHosts {
         }
     }
 
-    /// Parses an [`AllowedHosts`] rule from a [`RouteOptionValue`].
     pub fn from_route_option_value(value: &RouteOptionValue) -> Option<Self> {
         match value {
             RouteOptionValue::Bool(true) => Some(Self::Any),
             RouteOptionValue::Bool(false) => Some(Self::LoopbackOnly),
-            RouteOptionValue::Array(items) => {
-                let mut hosts = Vec::with_capacity(items.len());
-                for item in items {
-                    if let RouteOptionValue::String(s) = item {
-                        hosts.push(s.clone());
-                    }
-                }
-                Some(Self::List(hosts))
-            }
+            RouteOptionValue::Array(items) => Some(Self::List(
+                items
+                    .iter()
+                    .filter_map(|item| match item {
+                        RouteOptionValue::String(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+            )),
             _ => None,
         }
     }
 
-    /// Serializes this rule to binary `postcard` format.
     pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
         cordis_core::encode_postcard(self)
     }
 
-    /// Deserializes an [`AllowedHosts`] rule from binary `postcard` bytes.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
         cordis_core::decode_postcard(bytes)
     }
@@ -103,47 +84,37 @@ impl From<Vec<String>> for AllowedHosts {
     }
 }
 
-/// Configuration for the `server:acl` component, serializable via `postcard`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AclConfig {
-    /// Default allowed `Host` header values across routes.
-    /// `None` or `Some(AllowedHosts::Any)` allows any host.
     pub allowed_hosts: Option<AllowedHosts>,
 }
 
 impl AclConfig {
-    /// Creates an [`AclConfig`] with no host restriction (`allowed_hosts: None`).
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Creates an [`AclConfig`] with the given default [`AllowedHosts`] rule.
     pub fn with_allowed_hosts(allowed_hosts: impl Into<AllowedHosts>) -> Self {
         Self {
             allowed_hosts: Some(allowed_hosts.into()),
         }
     }
 
-    /// Serializes this config to binary `postcard` format.
     pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
         cordis_core::encode_postcard(self)
     }
 
-    /// Deserializes an [`AclConfig`] from binary `postcard` bytes.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
         cordis_core::decode_postcard(bytes)
     }
 }
 
-/// Per-route ACL option wrapper, serializable via `postcard`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AclRouteOptions {
-    /// Optional per-route `allowed_hosts` override.
     pub allowed_hosts: Option<AllowedHosts>,
 }
 
 impl AclRouteOptions {
-    /// Attaches `allowed_hosts` to an existing [`RouteOptions`].
     pub fn apply_to(options: RouteOptions, allowed_hosts: impl Into<AllowedHosts>) -> RouteOptions {
         options.with_meta(
             ROUTE_OPTION_ALLOWED_HOSTS,
@@ -151,7 +122,6 @@ impl AclRouteOptions {
         )
     }
 
-    /// Extracts an [`AllowedHosts`] override from [`RouteOptions::metadata`], if present.
     pub fn extract(options: &RouteOptions) -> Option<AllowedHosts> {
         options
             .metadata
@@ -159,18 +129,15 @@ impl AclRouteOptions {
             .and_then(AllowedHosts::from_route_option_value)
     }
 
-    /// Serializes these route options to binary `postcard` format.
     pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
         cordis_core::encode_postcard(self)
     }
 
-    /// Deserializes [`AclRouteOptions`] from binary `postcard` bytes.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
         cordis_core::decode_postcard(bytes)
     }
 }
 
-/// Returns `true` if `host` (already lowercased and port-stripped) is a loopback host.
 #[inline]
 pub fn is_loopback_host(host: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]")
@@ -190,8 +157,6 @@ fn to_lower_cow(s: &str) -> Cow<'_, str> {
     }
 }
 
-/// Strictly parses and lowercases a `Host` header value without allocating when already lowercase,
-/// stripping any valid `:port`.
 #[doc(hidden)]
 pub fn parse_host_without_port_cow(host: &str) -> Option<Cow<'_, str>> {
     if host.is_empty() {
@@ -207,48 +172,28 @@ pub fn parse_host_without_port_cow(host: &str) -> Option<Cow<'_, str>> {
             return Some(to_lower_cow(host));
         }
         let port = suffix.strip_prefix(':')?;
-        if !is_valid_port(port) {
-            return None;
-        }
-        return Some(to_lower_cow(&host[..=end]));
+        return is_valid_port(port).then(|| to_lower_cow(&host[..=end]));
     }
-    if host.contains('[') || host.contains(']') {
+    if host.contains(['[', ']']) {
         return None;
     }
-    if let Some(idx) = host.find(':') {
-        // Preserve bare IPv6 literal `::1` (multiple colons) while strictly validating `host:port`.
-        if host[idx + 1..].contains(':') {
+    if let Some((host_part, port)) = host.split_once(':') {
+        if port.contains(':') {
             return Some(to_lower_cow(host));
         }
-        let host_part = &host[..idx];
-        let port = &host[idx + 1..];
-        if host_part.is_empty() || !is_valid_port(port) {
-            return None;
-        }
-        return Some(to_lower_cow(host_part));
+        return (!host_part.is_empty() && is_valid_port(port)).then(|| to_lower_cow(host_part));
     }
     Some(to_lower_cow(host))
 }
 
-/// Strictly parses and lowercases a `Host` header value, stripping any valid `:port`.
-///
-/// Returns `None` if `host` is empty or syntactically malformed (for example unclosed `[`,
-/// trailing junk after `]`, empty/non-numeric/out-of-range ports, or leading `+` on the port).
 pub fn parse_host_without_port(host: &str) -> Option<String> {
     parse_host_without_port_cow(host).map(Cow::into_owned)
 }
 
-/// Lowercases `host` and strips any valid trailing `:port`, preserving bracketed IPv6 literals.
-///
-/// Returns an empty string if `host` is malformed.
 pub fn strip_port(host: &str) -> String {
     parse_host_without_port(host).unwrap_or_default()
 }
 
-/// Returns `true` if `host` (already lowercased and port-stripped) matches `pattern`.
-///
-/// Patterns starting with `.` (e.g. `.example.com`) match both `example.com` and any subdomain
-/// such as `api.example.com` or `a.b.example.com`.
 pub fn match_host(pattern: &str, host: &str) -> bool {
     let pattern = pattern.to_ascii_lowercase();
     if let Some(root) = pattern.strip_prefix('.') {
@@ -258,11 +203,8 @@ pub fn match_host(pattern: &str, host: &str) -> bool {
     }
 }
 
-/// Evaluates whether a request with `host_header` is permitted under `allowed`.
 pub fn is_allowed(allowed: Option<&AllowedHosts>, host_header: Option<&str>) -> bool {
-    let Some(rule) = allowed else {
-        return true;
-    };
+    let Some(rule) = allowed else { return true };
     if matches!(rule, AllowedHosts::Any) {
         return true;
     }
@@ -279,25 +221,17 @@ pub fn is_allowed(allowed: Option<&AllowedHosts>, host_header: Option<&str>) -> 
     }
 }
 
-/// Pre-compiled host allowlist providing O(1) exact lookups and bounded-label-depth
-/// `.domain` suffix matching with zero per-request pattern cloning or lowercasing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompiledAllowedHosts {
-    /// Allow any `Host` header.
     Any,
-    /// Allow loopback hosts only.
     LoopbackOnly,
-    /// Allow loopback hosts plus exact lowercased hosts and normalized `.domain` suffixes.
     Index {
-        /// Exact lowercased hostnames (patterns not starting with `.`).
         exact: HashSet<String>,
-        /// Normalized lowercased root domains without the leading `.` (from `.domain` patterns).
         suffixes: HashSet<String>,
     },
 }
 
 impl CompiledAllowedHosts {
-    /// Compiles an [`AllowedHosts`] rule into an indexed matcher.
     pub fn compile(rule: &AllowedHosts) -> Self {
         match rule {
             AllowedHosts::Any => Self::Any,
@@ -308,28 +242,22 @@ impl CompiledAllowedHosts {
         }
     }
 
-    /// Compiles a [`RouteOptionValue`] directly without allocating an intermediate `Vec<String>`.
     pub fn from_route_option_value(value: &RouteOptionValue) -> Option<Self> {
         match value {
             RouteOptionValue::Bool(true) => Some(Self::Any),
             RouteOptionValue::Bool(false) => Some(Self::LoopbackOnly),
-            RouteOptionValue::Array(items) => {
-                let patterns = items.iter().filter_map(|item| match item {
+            RouteOptionValue::Array(items) => Some(Self::from_patterns(items.iter().filter_map(
+                |item| match item {
                     RouteOptionValue::String(s) => Some(s.as_str()),
                     _ => None,
-                });
-                Some(Self::from_patterns(patterns))
-            }
+                },
+            ))),
             _ => None,
         }
     }
 
-    fn from_patterns<'a, I>(patterns: I) -> Self
-    where
-        I: IntoIterator<Item = &'a str>,
-    {
-        let mut exact = HashSet::new();
-        let mut suffixes = HashSet::new();
+    fn from_patterns<'a>(patterns: impl IntoIterator<Item = &'a str>) -> Self {
+        let (mut exact, mut suffixes) = (HashSet::new(), HashSet::new());
         for pattern in patterns {
             let lower = pattern.to_ascii_lowercase();
             if let Some(root) = lower.strip_prefix('.') {
@@ -341,7 +269,6 @@ impl CompiledAllowedHosts {
         Self::Index { exact, suffixes }
     }
 
-    /// Evaluates whether a request with `host_header` is permitted under this compiled rule.
     pub fn is_allowed(&self, host_header: Option<&str>) -> bool {
         if matches!(self, Self::Any) {
             return true;
@@ -357,20 +284,13 @@ impl CompiledAllowedHosts {
             Self::Any => true,
             Self::LoopbackOnly => false,
             Self::Index { exact, suffixes } => {
-                if exact.contains(host) {
-                    return true;
-                }
-                if !suffixes.is_empty() {
-                    if suffixes.contains(host) {
-                        return true;
-                    }
-                    for (idx, b) in host.bytes().enumerate() {
-                        if b == b'.' && suffixes.contains(&host[idx + 1..]) {
-                            return true;
-                        }
-                    }
-                }
-                false
+                exact.contains(host)
+                    || (!suffixes.is_empty()
+                        && (suffixes.contains(host)
+                            || host
+                                .bytes()
+                                .enumerate()
+                                .any(|(i, b)| b == b'.' && suffixes.contains(&host[i + 1..]))))
             }
         }
     }
@@ -398,9 +318,7 @@ impl AclPolicyCache {
         options: &RouteOptions,
         host_header: Option<&str>,
     ) -> bool {
-        // Lock-free fast path for routes without array overrides.
         match options.metadata.get(ROUTE_OPTION_ALLOWED_HOSTS) {
-            None => self.default.is_allowed(host_header),
             Some(RouteOptionValue::Bool(true)) => true,
             Some(RouteOptionValue::Bool(false)) => {
                 CompiledAllowedHosts::LoopbackOnly.is_allowed(host_header)
@@ -431,11 +349,6 @@ impl AclPolicyCache {
     }
 }
 
-/// Registers the `server:acl` route-check hook on `ctx`.
-///
-/// Whenever a route matches a request, this listener checks the route's `allowedHosts` metadata
-/// (falling back to `config.allowed_hosts`) against the request's `Host` header, returning
-/// `Some(true)` to veto disallowed requests.
 pub fn register(ctx: &Context, config: AclConfig) -> Result<Disposable, CoreError> {
     let default_compiled = config
         .allowed_hosts
@@ -452,10 +365,7 @@ pub fn register(ctx: &Context, config: AclConfig) -> Result<Disposable, CoreErro
                     h.get_cow("host").as_deref(),
                 )
             });
-            if !allowed {
-                return Ok(Some(true));
-            }
-            Ok(None)
+            Ok((!allowed).then_some(true))
         },
         EventOptions::default(),
     )

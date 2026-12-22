@@ -1,18 +1,11 @@
-use std::fs;
 use std::io::{self, BufRead, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::{error::Error, fs, path::Path, process::Command};
 
-use crate::args::{
-    CreateArgs, ScaffoldOptions, format_help, format_unknown_template_error, try_parse_args,
-};
-use crate::templates::{
-    BUILTIN_TEMPLATES, BuiltinTemplate, SUPPORTED_TEMPLATE_NAMES, render_template_contents,
-    to_valid_cargo_name, validate_template_rel_path,
-};
+use crate::*;
 
-const MISSING_GIT_ERR: &str =
-    "requested `--git`, but the `git` binary was not found on PATH; install `git` or omit `--git`";
+type Res<T = ()> = Result<T, Box<dyn Error>>;
+type StrRes = Result<(), String>;
+const NO_GIT: &str = "requested `--git`, but `git` was not found on PATH; omit `--git`";
 
 #[doc(hidden)]
 pub enum TargetState {
@@ -22,619 +15,308 @@ pub enum TargetState {
     File,
 }
 
-/// Runs the `create-cordis` CLI against `raw_args` in `cwd`, returning the process exit code.
-pub fn run_scaffold(options: ScaffoldOptions, raw_args: &[String], cwd: &Path) -> i32 {
-    run_scaffold_with_reader(options, raw_args, cwd, &mut io::stdin().lock())
+pub fn run_scaffold(o: ScaffoldOptions, raw: &[String], cwd: &Path) -> i32 {
+    run_scaffold_with_reader(o, raw, cwd, &mut io::stdin().lock())
 }
-
-/// Runs the scaffolder with pre-parsed [`CreateArgs`] in `cwd`, returning the process exit code.
-pub fn run_scaffold_with_args(options: ScaffoldOptions, args: CreateArgs, cwd: &Path) -> i32 {
-    run_scaffold_with_args_and_reader(options, args, cwd, &mut io::stdin().lock())
+pub fn run_scaffold_with_args(o: ScaffoldOptions, a: CreateArgs, cwd: &Path) -> i32 {
+    status(run_inner(o, a, cwd, &mut io::stdin().lock()))
 }
-
 #[doc(hidden)]
 pub fn run_scaffold_with_reader<R: BufRead>(
-    options: ScaffoldOptions,
-    raw_args: &[String],
+    o: ScaffoldOptions,
+    raw: &[String],
     cwd: &Path,
-    reader: &mut R,
+    r: &mut R,
 ) -> i32 {
-    match try_parse_args(raw_args) {
-        Ok(args) => run_scaffold_with_args_and_reader(options, args, cwd, reader),
-        Err(err) => {
-            eprintln!("error {err}\nFor more information, try '--help'.");
-            1
-        }
+    match try_parse_args(raw) {
+        Ok(a) => status(run_inner(o, a, cwd, r)),
+        Err(e) => status(Err(
+            format!("{e}\nFor more information, try '--help'.").into()
+        )),
     }
 }
-
-fn run_scaffold_with_args_and_reader<R: BufRead>(
-    options: ScaffoldOptions,
-    args: CreateArgs,
-    cwd: &Path,
-    reader: &mut R,
-) -> i32 {
-    match run_scaffold_inner(options, args, cwd, reader) {
-        Ok(()) => 0,
-        Err(msg) => {
-            eprintln!("error {msg}");
-            1
-        }
-    }
+fn status(res: Res) -> i32 {
+    let Err(e) = res else {
+        return 0;
+    };
+    eprintln!("error {e}");
+    1
+}
+fn prompt<R: BufRead>(msg: &str, eof: &str, r: &mut R) -> Res<String> {
+    print!("{msg}");
+    let _ = io::stdout().flush();
+    let mut s = String::new();
+    (r.read_line(&mut s)? > 0)
+        .then_some(s)
+        .ok_or_else(|| eof.into())
 }
 
-fn run_scaffold_inner<R: BufRead>(
-    options: ScaffoldOptions,
-    args: CreateArgs,
-    cwd: &Path,
-    reader: &mut R,
-) -> Result<(), String> {
-    if args.help {
-        println!("{}", format_help(Some(&options.name)));
+fn run_inner<R: BufRead>(o: ScaffoldOptions, a: CreateArgs, cwd: &Path, r: &mut R) -> Res {
+    use BuiltinTemplate::*;
+    use TargetState::*;
+    if a.help || a.version {
+        let msg = if a.help {
+            format_help(Some(&o.name))
+        } else {
+            o.version
+        };
+        println!("{msg}");
         return Ok(());
     }
-    if args.version {
-        println!("{}", options.version);
-        return Ok(());
-    }
-    if args.forced && args.ignore_existing {
+    if a.forced && a.ignore_existing {
         return Err("cannot use --forced and --ignore-existing together".into());
     }
-
-    println!("\n  create {}  v{}\n", options.name, options.version);
-
-    let name = get_project_name(&args, &options, reader)?;
+    println!("\n  create {}  v{}\n", o.name, o.version);
+    let def = format!("{}-app", if o.name.is_empty() { "cordis" } else { &o.name });
+    let name = match &a.project {
+        Some(p) => p.clone(),
+        None if a.yes => def,
+        None => {
+            let l = prompt(&format!("Project name ({def}): "), "pass name or --yes", r)?;
+            Some(l.trim())
+                .filter(|s| !s.is_empty())
+                .map_or(def, str::to_owned)
+        }
+    };
     if name.is_empty() || name.bytes().any(|b| b == 0) {
         return Err("invalid project name".into());
     }
-    let root_dir = if name == "." {
-        cwd.to_path_buf()
+    let root = if name == "." {
+        cwd.into()
     } else {
         cwd.join(&name)
     };
-    let project = root_dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(&name)
-        .to_string();
-
-    let template = resolve_template(&args, &options, reader)?;
-    let state = inspect_target(&root_dir, &project)?;
-
-    if args.dry_run {
-        if matches!(state, TargetState::NonEmptyDir) && args.forced {
-            ensure_safe_overwrite_target(&root_dir, cwd, &project)?;
-        }
-        return run_dry_run(&state, &project, &name, template, &args);
-    }
-
-    if args.git && !supports_git() {
-        return Err(MISSING_GIT_ERR.into());
-    }
-
-    let Some(ignore_existing) = confirm_target_action(&state, &project, &args, reader)? else {
-        return Ok(());
-    };
-    if matches!(state, TargetState::NonEmptyDir) && !ignore_existing {
-        ensure_safe_overwrite_target(&root_dir, cwd, &project)?;
-    }
-
-    prepare_dir_for_scaffold(&root_dir, cwd, &project, &state, ignore_existing)?;
-    println!("  Scaffolding {} project in {project} ...", template.name());
-    write_template_files_for_scaffold(&root_dir, &project, template, ignore_existing)?;
-    println!("  Done.\n");
-
-    if args.git {
-        init_git(&root_dir)?;
-    }
-    print_next_steps(&root_dir, cwd, &project, template);
-    Ok(())
-}
-
-fn is_git_entry(name: &std::ffi::OsStr) -> bool {
-    name.to_str()
-        .is_some_and(|s| s.eq_ignore_ascii_case(".git"))
-}
-
-fn inspect_target(root_dir: &Path, project: &str) -> Result<TargetState, String> {
-    match fs::symlink_metadata(root_dir) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(TargetState::NotFound),
-        Err(e) => Err(format!("failed to access target \"{project}\": {e}")),
-        Ok(m) if m.file_type().is_symlink() => Err(format!(
-            "refusing to scaffold into symlink target \"{project}\""
-        )),
+    let proj = root.file_name().and_then(|s| s.to_str()).unwrap_or(&name);
+    let tpl = pick_tpl(&a, &o, r)?;
+    let st = match fs::symlink_metadata(&root) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => NotFound,
+        Err(e) => return Err(e.into()),
+        Ok(m) if m.is_symlink() => return Err("refusing symlink target".into()),
         Ok(m) if m.is_dir() => {
-            for entry in fs::read_dir(root_dir)
-                .map_err(|e| format!("failed to read target directory \"{project}\": {e}"))?
-            {
-                let entry = entry
-                    .map_err(|e| format!("failed to read target directory \"{project}\": {e}"))?;
-                if !is_git_entry(&entry.file_name()) {
-                    return Ok(TargetState::NonEmptyDir);
-                }
-            }
-            Ok(TargetState::EmptyDir)
+            let mut it = fs::read_dir(&root)?;
+            let ne = it.any(|e| e.map_or(true, |e| !e.file_name().eq_ignore_ascii_case(".git")));
+            if ne { NonEmptyDir } else { EmptyDir }
         }
-        Ok(_) => Ok(TargetState::File),
-    }
-}
-
-#[doc(hidden)]
-pub fn ensure_safe_overwrite_target(
-    root_dir: &Path,
-    cwd: &Path,
-    project: &str,
-) -> Result<(), String> {
-    let canonical_root = fs::canonicalize(root_dir).map_err(|e| {
-        format!("refusing to overwrite target \"{project}\": failed to resolve target path: {e}")
-    })?;
-    let canonical_cwd = fs::canonicalize(cwd).map_err(|e| {
-        format!("refusing to overwrite target \"{project}\": failed to resolve current working directory: {e}")
-    })?;
-    if canonical_cwd.starts_with(&canonical_root) {
-        return Err(format!(
-            "refusing to overwrite current working directory or ancestor directory \"{project}\" ({})",
-            canonical_root.display()
-        ));
-    }
-    Ok(())
-}
-
-#[doc(hidden)]
-pub fn prepare_dir(
-    root_dir: &Path,
-    cwd: &Path,
-    project: &str,
-    state: &TargetState,
-) -> Result<(), String> {
-    prepare_dir_for_scaffold(root_dir, cwd, project, state, false)
-}
-
-fn prepare_dir_for_scaffold(
-    root_dir: &Path,
-    cwd: &Path,
-    project: &str,
-    state: &TargetState,
-    ignore_existing: bool,
-) -> Result<(), String> {
-    match state {
-        TargetState::NotFound => fs::create_dir_all(root_dir)
-            .map_err(|e| format!("failed to create directory \"{project}\": {e}")),
-        TargetState::EmptyDir => Ok(()),
-        TargetState::NonEmptyDir if ignore_existing => Ok(()),
-        TargetState::NonEmptyDir => {
-            ensure_safe_overwrite_target(root_dir, cwd, project)?;
-            for entry in fs::read_dir(root_dir)
-                .map_err(|e| format!("failed to read target directory \"{project}\": {e}"))?
-            {
-                let entry = entry
-                    .map_err(|e| format!("failed to read target directory \"{project}\": {e}"))?;
-                if is_git_entry(&entry.file_name()) {
-                    continue;
-                }
-                let path = entry.path();
-                let ft = entry
-                    .file_type()
-                    .map_err(|e| format!("failed to inspect \"{}\": {e}", path.display()))?;
-                let res = if ft.is_dir() && !ft.is_symlink() {
-                    fs::remove_dir_all(&path)
-                } else {
-                    fs::remove_file(&path)
-                };
-                res.map_err(|e| format!("failed to remove \"{}\": {e}", path.display()))?;
-            }
-            Ok(())
-        }
-        TargetState::File if ignore_existing => Err(format!(
-            "target \"{project}\" is not a directory. Cannot use --ignore-existing on a file; pass --forced to overwrite."
-        )),
-        TargetState::File => {
-            fs::remove_file(root_dir)
-                .map_err(|e| format!("failed to remove \"{project}\": {e}"))?;
-            fs::create_dir_all(root_dir)
-                .map_err(|e| format!("failed to create directory \"{project}\": {e}"))
-        }
-    }
-}
-
-fn create_dir_all_checked(
-    dest: &Path,
-    dir: &Path,
-    created_dirs: &mut Vec<PathBuf>,
-) -> Result<(), String> {
-    let rel = dir
-        .strip_prefix(dest)
-        .map_err(|_| format!("path \"{}\" escapes target directory", dir.display()))?;
-    let mut cur = dest.to_path_buf();
-    for comp in rel.components() {
-        cur.push(comp);
-        match fs::symlink_metadata(&cur) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                fs::create_dir(&cur).map_err(|e| e.to_string())?;
-                created_dirs.push(cur.clone());
-            }
-            Err(e) => return Err(e.to_string()),
-            Ok(m) if m.file_type().is_symlink() => {
-                return Err(format!(
-                    "refusing to write through symlinked directory \"{}\"",
-                    cur.display()
-                ));
-            }
-            Ok(m) if !m.is_dir() => {
-                return Err(format!(
-                    "expected directory at \"{}\" but found non-directory",
-                    cur.display()
-                ));
-            }
-            Ok(_) => {}
-        }
-    }
-    Ok(())
-}
-
-#[doc(hidden)]
-pub fn write_template_files(
-    root_dir: &Path,
-    project: &str,
-    tpl: BuiltinTemplate,
-) -> Result<(), String> {
-    write_template_files_for_scaffold(root_dir, project, tpl, false)
-}
-
-fn write_template_files_for_scaffold(
-    root_dir: &Path,
-    project: &str,
-    tpl: BuiltinTemplate,
-    ignore_existing: bool,
-) -> Result<(), String> {
-    let cargo_name = to_valid_cargo_name(project);
-    let crate_ident = cargo_name.replace('-', "_");
-    let (mut created_files, mut created_dirs) = (Vec::new(), Vec::new());
-
-    let result = (|| -> Result<(), String> {
-        for file in tpl.files() {
-            let target = root_dir.join(validate_template_rel_path(file.path)?);
-            if let Some(parent) = target.parent() {
-                create_dir_all_checked(root_dir, parent, &mut created_dirs)?;
-            }
-            match fs::symlink_metadata(&target) {
-                Ok(m) if m.file_type().is_symlink() => {
-                    return Err(format!(
-                        "refusing to overwrite symlink at \"{}\"",
-                        target.display()
-                    ));
-                }
-                Ok(m) if ignore_existing && m.is_file() => continue,
-                Ok(_) if ignore_existing => {
-                    return Err(format!(
-                        "expected file at \"{}\" but found non-file",
-                        target.display()
-                    ));
-                }
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("failed to inspect \"{}\": {e}", target.display())),
-            }
-            let rendered = render_template_contents(file.contents, &cargo_name, &crate_ident);
-            fs::write(&target, rendered).map_err(|e| e.to_string())?;
-            created_files.push(target);
-        }
-        Ok(())
-    })();
-
-    if result.is_err() {
-        for f in created_files.iter().rev() {
-            let _ = fs::remove_file(f);
-        }
-        for d in created_dirs.iter().rev() {
-            let _ = fs::remove_dir(d);
-        }
-    }
-    result
-}
-
-fn read_prompt_line<R: BufRead>(prompt: &str, eof: &str, reader: &mut R) -> Result<String, String> {
-    print!("{prompt}");
-    let _ = io::stdout().flush();
-    let mut line = String::new();
-    match reader.read_line(&mut line) {
-        Ok(0) => Err(eof.to_string()),
-        Ok(_) => Ok(line),
-        Err(e) => Err(format!("failed to read stdin ({e}); {eof}")),
-    }
-}
-
-fn get_project_name<R: BufRead>(
-    args: &CreateArgs,
-    opts: &ScaffoldOptions,
-    reader: &mut R,
-) -> Result<String, String> {
-    if let Some(ref p) = args.project {
-        return Ok(p.clone());
-    }
-    let default = if opts.name.is_empty() {
-        "cordis-app".into()
-    } else {
-        format!("{}-app", opts.name)
+        Ok(_) => File,
     };
-    if args.yes {
-        return Ok(default);
-    }
-    let line = read_prompt_line(
-        &format!("Project name ({default}): "),
-        "stdin closed before project name was provided; pass a project name or --yes for non-interactive mode",
-        reader,
-    )?;
-    let t = line.trim();
-    Ok(if t.is_empty() { default } else { t.to_string() })
-}
-
-fn resolve_template<R: BufRead>(
-    args: &CreateArgs,
-    opts: &ScaffoldOptions,
-    reader: &mut R,
-) -> Result<BuiltinTemplate, String> {
-    if let Some(tpl) = args
-        .template
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return BuiltinTemplate::from_name(tpl).ok_or_else(|| format_unknown_template_error(tpl));
-    }
-    if args.yes {
-        return Ok(BuiltinTemplate::from_name(&opts.template).unwrap_or(BuiltinTemplate::RustApp));
-    }
-    let count = BUILTIN_TEMPLATES.len();
-    println!("Select a template:");
-    for (idx, &tpl) in BUILTIN_TEMPLATES.iter().enumerate() {
-        println!("  {}) {:<18} - {}", idx + 1, tpl.name(), tpl.description());
-    }
-    let eof = format!(
-        "stdin closed before template was selected; pass --template <{SUPPORTED_TEMPLATE_NAMES}> or --yes for non-interactive mode"
-    );
-    let prompt = format!("Template [1-{count} or name] (rust-app): ");
-    loop {
-        let t = read_prompt_line(&prompt, &eof, reader)?;
-        let t = t.trim();
-        if t.is_empty() {
-            return Ok(BuiltinTemplate::RustApp);
+    let ign = match st {
+        File if a.ignore_existing => return Err("not a directory; --ignore-existing".into()),
+        File if a.yes && !a.forced && !a.dry_run => {
+            return Err("not a directory; pass --forced".into());
         }
-        if let Ok(i) = t.parse::<usize>()
-            && (1..=count).contains(&i)
-        {
-            return Ok(BUILTIN_TEMPLATES[i - 1]);
+        NonEmptyDir if a.forced => {
+            ensure_safe_overwrite_target(&root, cwd, proj)?;
+            false
         }
-        if let Some(tpl) = BuiltinTemplate::from_name(t) {
-            return Ok(tpl);
+        NonEmptyDir if a.ignore_existing => true,
+        NonEmptyDir if a.yes => return Err("is not empty; --forced or --ignore-existing".into()),
+        NotFound | EmptyDir => false,
+        _ if a.forced || a.dry_run => false,
+        File => {
+            let q = "Remove existing files and continue? (Y/n) ";
+            let s = prompt(q, "pass --forced", r)?;
+            match s.trim().to_ascii_lowercase().as_str() {
+                "" | "y" | "yes" => false,
+                _ => return Ok(()),
+            }
         }
-        eprintln!("Invalid template selection. Enter 1-{count} or {SUPPORTED_TEMPLATE_NAMES}.");
-    }
-}
-
-fn check_non_interactive_target(
-    state: &TargetState,
-    project: &str,
-    args: &CreateArgs,
-) -> Result<(), String> {
-    match state {
-        TargetState::NonEmptyDir if !args.forced && !args.ignore_existing && args.yes => {
-            Err(format!(
-                "target directory \"{project}\" is not empty. Pass --forced to overwrite or --ignore-existing to keep existing files."
-            ))
-        }
-        TargetState::File if args.ignore_existing => Err(format!(
-            "target \"{project}\" is not a directory. Cannot use --ignore-existing on a file; pass --forced to overwrite."
-        )),
-        TargetState::File if !args.forced && args.yes => Err(format!(
-            "target \"{project}\" is not a directory. Pass --forced to overwrite."
-        )),
-        _ => Ok(()),
-    }
-}
-
-/// Returns `Ok(None)` if cancelled, `Ok(Some(ignore_existing))` to proceed.
-fn confirm_target_action<R: BufRead>(
-    state: &TargetState,
-    project: &str,
-    args: &CreateArgs,
-    reader: &mut R,
-) -> Result<Option<bool>, String> {
-    check_non_interactive_target(state, project, args)?;
-    match state {
-        TargetState::NotFound | TargetState::EmptyDir => Ok(Some(false)),
-        TargetState::NonEmptyDir if args.forced => Ok(Some(false)),
-        TargetState::NonEmptyDir if args.ignore_existing => Ok(Some(true)),
-        TargetState::NonEmptyDir => {
+        NonEmptyDir => {
             println!(
-                "  Target directory \"{project}\" is not empty.\n  1) Cancel operation\n  2) Remove existing files and continue\n  3) Ignore files and continue"
+                "  Target directory \"{proj}\" is not empty.\n  1) Cancel operation\n  2) Remove existing files and continue\n  3) Ignore files and continue"
             );
-            let eof = "stdin closed before non-empty directory action was selected; pass --forced to overwrite or --ignore-existing to keep existing files";
             loop {
-                match read_prompt_line("Select an action [1-3] (1): ", eof, reader)?
-                    .trim()
-                    .to_ascii_lowercase()
-                    .as_str()
-                {
-                    "" | "1" | "cancel" | "c" | "n" | "no" => return Ok(None),
-                    "2" | "remove" | "overwrite" | "y" | "yes" => return Ok(Some(false)),
-                    "3" | "ignore" | "ignore-existing" | "i" => return Ok(Some(true)),
-                    _ => {
-                        eprintln!("Invalid selection. Enter 1 (cancel), 2 (remove), or 3 (ignore).")
+                let q = "Select an action [1-3] (1): ";
+                let s = prompt(q, "pass --forced or --ignore-existing", r)?;
+                match s.trim().to_ascii_lowercase().as_str() {
+                    "" | "1" | "cancel" | "c" | "n" | "no" => return Ok(()),
+                    "2" | "remove" | "overwrite" | "y" | "yes" => break false,
+                    "3" | "ignore" | "ignore-existing" | "i" => break true,
+                    _ => eprintln!("Invalid selection."),
+                }
+            }
+        }
+    };
+    let git_ok = !a.git
+        || Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+    if a.dry_run {
+        let act = match st {
+            NonEmptyDir if a.forced => "overwrite non-empty directory",
+            NonEmptyDir if a.ignore_existing => "scaffold ignoring existing files",
+            _ => "scaffold",
+        };
+        let tn = tpl.name();
+        println!(
+            "  Dry run (no files will be modified)\n  Target action: {act} \"{proj}\"\n  Template: {tn} (built-in offline)\n  Planned files:"
+        );
+        let pre = if name == "." { "" } else { proj };
+        let sep = if name == "." { "" } else { "/" };
+        for f in tpl.files() {
+            validate_template_rel_path(f.path)?;
+            println!("    - {pre}{sep}{}", f.path);
+        }
+        if a.git {
+            let g = if git_ok { "git init" } else { "unavailable\n" };
+            println!("  Planned git: {g}");
+        }
+        return if git_ok { Ok(()) } else { Err(NO_GIT.into()) };
+    }
+    if !git_ok {
+        return Err(NO_GIT.into());
+    }
+    prepare_dir(&root, cwd, proj, &st, ign)?;
+    println!("  Scaffolding {} project in {proj} ...", tpl.name());
+    write_template_files(&root, proj, tpl, ign)?;
+    println!("  Done.\n");
+    if a.git {
+        println!("  Initializing git repository ...");
+        let mut cmd = Command::new("git");
+        let out = cmd.arg("init").current_dir(&root).output()?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().into());
+        }
+        println!("  Done.\n");
+    }
+    let rel = root
+        .strip_prefix(cwd)
+        .ok()
+        .filter(|p| !p.as_os_str().is_empty());
+    let cd = rel.map_or(String::new(), |p| format!("  cd {}\n", p.display()));
+    let cargo = to_valid_cargo_name(proj);
+    let id = cargo.replace('-', "_");
+    let flag = (cargo != id).then(|| format!(" --plugin-name {cargo}"));
+    let flag = flag.as_deref().unwrap_or("");
+    match tpl {
+        RustApp => print!(
+            "  You can build and run it with:\n\n{cd}  cargo check\n  cargo test\n  cargo run\n  cordis check\n  cordis doctor\n  cordis run\n\n"
+        ),
+        WasmPlugin => print!(
+            "  Next steps:\n\n{cd}  cargo test\n  cordis dev\n  cordis check\n  cordis doctor\n  cordis keygen\n  cordis build --release --sign-key ./cordis.ml-dsa-65.sk\n  cordis run --trust-key ./cordis.ml-dsa-65.pk\n  cordis run --wasm ./target/wasm32-wasip2/release/{id}.wasm --trust-key ./cordis.ml-dsa-65.pk\n\n"
+        ),
+        _ => print!(
+            "  Next steps:\n\n{cd}  cordis dev\n  cordis keygen\n  cordis build --release --sign-key ./cordis.ml-dsa-65.sk\n  cordis run --trust-key ./cordis.ml-dsa-65.pk\n  cordis sign-wasm ./build/{id}.wasm --key ./cordis.ml-dsa-65.sk{flag}\n  cordis verify-wasm ./build/{id}.wasm --trust-key ./cordis.ml-dsa-65.pk{flag}\n\n"
+        ),
+    }
+    Ok(())
+}
+
+#[doc(hidden)]
+pub fn ensure_safe_overwrite_target(root: &Path, cwd: &Path, proj: &str) -> StrRes {
+    let cr = fs::canonicalize(root).map_err(|e| e.to_string())?;
+    let cc = fs::canonicalize(cwd).map_err(|e| e.to_string())?;
+    (!cc.starts_with(&cr))
+        .then_some(())
+        .ok_or_else(|| format!("refusing ancestor directory \"{proj}\""))
+}
+
+#[doc(hidden)]
+pub fn prepare_dir(r: &Path, cwd: &Path, p: &str, st: &TargetState, ign: bool) -> StrRes {
+    use TargetState::*;
+    (|| -> Res {
+        match st {
+            NotFound => fs::create_dir_all(r)?,
+            File => {
+                fs::remove_file(r)?;
+                fs::create_dir_all(r)?;
+            }
+            NonEmptyDir if !ign => {
+                ensure_safe_overwrite_target(r, cwd, p)?;
+                for e in fs::read_dir(r)? {
+                    let e = e?;
+                    if !e.file_name().eq_ignore_ascii_case(".git") {
+                        let p = e.path();
+                        let is_d = e.file_type()?.is_dir();
+                        if is_d {
+                            fs::remove_dir_all(&p)
+                        } else {
+                            fs::remove_file(&p)
+                        }?;
                     }
                 }
             }
+            _ => {}
         }
-        TargetState::File if args.forced => Ok(Some(false)),
-        TargetState::File => {
-            println!("  Target \"{project}\" is not a directory.");
-            let ans = read_prompt_line(
-                "Remove existing files and continue? (Y/n) ",
-                "stdin closed before overwrite confirmation; pass --forced to overwrite non-interactively",
-                reader,
-            )?;
-            let t = ans.trim().to_ascii_lowercase();
-            Ok((t.is_empty() || t == "y" || t == "yes").then_some(false))
-        }
-    }
+        Ok(())
+    })()
+    .map_err(|e| e.to_string())
 }
 
-fn run_dry_run(
-    state: &TargetState,
-    project: &str,
-    raw_name: &str,
-    template: BuiltinTemplate,
-    args: &CreateArgs,
-) -> Result<(), String> {
-    check_non_interactive_target(state, project, args)?;
-    let action = match state {
-        TargetState::NotFound => format!("create directory \"{project}\""),
-        TargetState::EmptyDir => format!("use existing directory \"{project}\""),
-        TargetState::NonEmptyDir if args.forced => {
-            format!("overwrite non-empty directory \"{project}\" (preserving .git)")
+#[doc(hidden)]
+pub fn write_template_files(root: &Path, proj: &str, tpl: BuiltinTemplate, ign: bool) -> StrRes {
+    let mut log = Vec::new();
+    let res = (|| -> Res {
+        let cargo = to_valid_cargo_name(proj);
+        let id = cargo.replace('-', "_");
+        for f in tpl.files() {
+            let rel = validate_template_rel_path(f.path)?;
+            let mut cur = root.to_path_buf();
+            for c in rel.parent().into_iter().flat_map(Path::components) {
+                cur.push(c);
+                match fs::symlink_metadata(&cur) {
+                    Ok(m) if m.is_symlink() => return Err("refusing symlinked directory".into()),
+                    Ok(m) if !m.is_dir() => return Err("expected directory".into()),
+                    Ok(_) => {}
+                    Err(_) => {
+                        fs::create_dir(&cur)?;
+                        log.push((cur.clone(), true));
+                    }
+                }
+            }
+            let t = root.join(&rel);
+            match fs::symlink_metadata(&t) {
+                Ok(m) if m.is_symlink() => return Err("refusing symlink".into()),
+                Ok(m) if ign && m.is_file() => continue,
+                Ok(_) if ign => return Err("expected file".into()),
+                _ => {}
+            }
+            let b = f.contents.replace("{{project_name}}", &cargo);
+            fs::write(&t, b.replace("{{crate_name}}", &id))?;
+            log.push((t, false));
         }
-        TargetState::NonEmptyDir if args.ignore_existing => {
-            format!("scaffold into non-empty directory \"{project}\" (ignoring existing files)")
-        }
-        TargetState::NonEmptyDir => format!(
-            "prompt to overwrite or ignore existing files in non-empty directory \"{project}\" (preserving .git)"
-        ),
-        TargetState::File if args.forced => format!("replace file \"{project}\" with directory"),
-        TargetState::File => format!("prompt to replace file \"{project}\" with directory"),
-    };
-    println!(
-        "  Dry run (no files will be modified)\n  Target action: {action}\n  Template: {} (built-in offline)\n  Planned files:",
-        template.name()
-    );
-    for file in template.files() {
-        validate_template_rel_path(file.path)?;
-        if raw_name == "." {
-            println!("    - {}", file.path);
-        } else {
-            println!("    - {project}/{}", file.path);
-        }
-    }
-    if args.git {
-        if supports_git() {
-            println!("  Planned git: git init");
-        } else {
-            println!("  Planned git: unavailable (`git` not found on PATH; omit `--git`)\n");
-            return Err(MISSING_GIT_ERR.into());
-        }
-    }
-    println!();
-    Ok(())
-}
-
-fn supports_git() -> bool {
-    Command::new("git")
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
-fn init_git(root_dir: &Path) -> Result<(), String> {
-    if !supports_git() {
-        return Err(MISSING_GIT_ERR.into());
-    }
-    println!("  Initializing git repository ...");
-    let out = Command::new("git")
-        .arg("init")
-        .current_dir(root_dir)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("failed to run git init: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if stderr.is_empty() {
-            format!("git init failed with status {}", out.status)
-        } else {
-            format!("git init failed: {stderr}")
-        });
-    }
-    println!("  Done.\n");
-    Ok(())
-}
-
-fn print_next_steps(root_dir: &Path, cwd: &Path, project: &str, template: BuiltinTemplate) {
-    let cd_line = (root_dir != cwd)
-        .then(|| root_dir.strip_prefix(cwd).unwrap_or(root_dir))
-        .filter(|rel| !rel.as_os_str().is_empty())
-        .map(|rel| format!("  cd {}\n", rel.display()))
-        .unwrap_or_default();
-    let cargo_name = to_valid_cargo_name(project);
-    let crate_ident = cargo_name.replace('-', "_");
-    let name_flag = if cargo_name != crate_ident {
-        format!(" --plugin-name {cargo_name}")
-    } else {
-        String::new()
-    };
-
-    match template {
-        BuiltinTemplate::RustApp => print!(
-            "  You can build and run it with:
-
-{cd_line}  cargo check
-  cargo test
-  cargo run
-  cordis check
-  cordis doctor
-  cordis run
-
-"
-        ),
-        BuiltinTemplate::WasmPlugin => print!(
-            "  You can test, develop, and ship signed builds with:
-
-{cd_line}  cargo test
-  cordis dev                       # auto-signs with an ephemeral ML-DSA-65 dev key
-  cordis check
-  cordis doctor
-  # signed production build & strict run:
-  cordis keygen
-  cordis build --release --sign-key ./cordis.ml-dsa-65.sk
-  cordis run --trust-key ./cordis.ml-dsa-65.pk
-  # or preload the compiled component directly:
-  cordis run --wasm ./target/wasm32-wasip2/release/{crate_ident}.wasm --trust-key ./cordis.ml-dsa-65.pk
-
-"
-        ),
-        _ => {
-            let (lang, pre, tool, manual) = match template {
-                BuiltinTemplate::WasmPluginC => ("C", "", "Make", "  make\n".into()),
-                BuiltinTemplate::WasmPluginCpp => ("C++", "", "Make", "  make\n".into()),
-                BuiltinTemplate::WasmPluginGo => (
-                    "Go",
-                    "  wit-bindgen-go generate --world plugin --out internal/gen ./wit\n",
-                    "TinyGo",
-                    format!("  mkdir -p build\n  tinygo build -target=wasip2 --wit-package ./wit --wit-world plugin -o ./build/{crate_ident}.wasm .\n"),
-                ),
-                BuiltinTemplate::WasmPluginPython => (
-                    "Python",
-                    "",
-                    "componentize-py",
-                    format!("  mkdir -p build\n  componentize-py -d wit -w plugin componentize app -o ./build/{crate_ident}.wasm\n"),
-                ),
-                BuiltinTemplate::WasmPluginJs => ("JavaScript", "  npm install\n", "jco", "  npm run build\n".into()),
-                BuiltinTemplate::WasmPluginTs => ("TypeScript", "  npm install\n", "tsc + jco", "  npm run build\n".into()),
-                _ => unreachable!(),
+        Ok(())
+    })();
+    if res.is_err() {
+        for (p, dir) in log.iter().rev() {
+            let _ = if *dir {
+                fs::remove_dir(p)
+            } else {
+                fs::remove_file(p)
             };
-            print!(
-                "  You can develop, build, sign, and run your {lang} WASM plugin with:
-
-{cd_line}{pre}  cordis dev                       # auto-rebuilds & signs with an ephemeral ML-DSA-65 dev key
-  cordis keygen
-  cordis build --release --sign-key ./cordis.ml-dsa-65.sk
-  cordis run --trust-key ./cordis.ml-dsa-65.pk
-  # or build and sign manually with {tool}:
-{manual}  cordis sign-wasm ./build/{crate_ident}.wasm --key ./cordis.ml-dsa-65.sk{name_flag}
-  cordis verify-wasm ./build/{crate_ident}.wasm --trust-key ./cordis.ml-dsa-65.pk{name_flag}
-
-"
-            );
         }
+    }
+    res.map_err(|e| e.to_string())
+}
+
+fn pick_tpl<R: BufRead>(a: &CreateArgs, o: &ScaffoldOptions, r: &mut R) -> Res<BuiltinTemplate> {
+    let t = a.template.as_deref().unwrap_or("").trim();
+    if !t.is_empty() {
+        return BuiltinTemplate::from_name(t)
+            .ok_or_else(|| format_unknown_template_error(t).into());
+    }
+    if a.yes {
+        return Ok(BuiltinTemplate::from_name(&o.template).unwrap_or(BuiltinTemplate::RustApp));
+    }
+    println!("Select a template:");
+    for (i, &t) in BUILTIN_TEMPLATES.iter().enumerate() {
+        println!("  {}) {:<18} - {}", i + 1, t.name(), t.description());
+    }
+    let eof = format!("pass --template <{SUPPORTED_TEMPLATE_NAMES}> or --yes");
+    loop {
+        let raw = prompt("Template [1-8 or name] (rust-app): ", &eof, r)?;
+        let t = raw.trim();
+        if t.is_empty() {
+            return Ok(BuiltinTemplate::RustApp);
+        }
+        let idx = t.parse::<usize>().unwrap_or(0).wrapping_sub(1);
+        if let Some(tpl) = BUILTIN_TEMPLATES
+            .get(idx)
+            .copied()
+            .or_else(|| BuiltinTemplate::from_name(t))
+        {
+            return Ok(tpl);
+        }
+        eprintln!("Invalid template selection.");
     }
 }

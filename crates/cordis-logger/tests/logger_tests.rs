@@ -1,0 +1,389 @@
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use cordis_logger::{
+    ConsoleExporter, Exporter, ExporterConfig, LogLevelFilter, LogValue, LoggerLevel,
+    LoggerService, LoggerType, Message, OutputFormat, render_json, render_pretty,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use cordis_logger::{FileExporter, FileExporterConfig, RotationPolicy};
+
+struct RecordingExporter {
+    config: ExporterConfig,
+    records: Mutex<Vec<Message>>,
+    fail: AtomicBool,
+}
+
+impl RecordingExporter {
+    fn new(config: ExporterConfig) -> Self {
+        Self {
+            config,
+            records: Mutex::new(Vec::new()),
+            fail: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Exporter for RecordingExporter {
+    fn config(&self) -> ExporterConfig {
+        self.config.clone()
+    }
+
+    fn export(&self, message: &Message) -> Result<(), String> {
+        if self.fail.load(Ordering::Relaxed) {
+            return Err("sink unavailable".to_owned());
+        }
+        self.records.lock().unwrap().push(message.clone());
+        Ok(())
+    }
+}
+
+#[test]
+fn level_parsing_and_hierarchical_filter_resolution() {
+    assert_eq!(LoggerLevel::parse("OFF"), Some(LoggerLevel::Off));
+    assert_eq!(LoggerLevel::parse("error"), Some(LoggerLevel::Error));
+    assert_eq!(LoggerLevel::parse("Warn"), Some(LoggerLevel::Warn));
+    assert_eq!(LoggerLevel::parse("info"), Some(LoggerLevel::Info));
+    assert_eq!(LoggerLevel::parse("DEBUG"), Some(LoggerLevel::Debug));
+    assert_eq!(LoggerLevel::parse("bogus"), None);
+
+    assert_eq!(
+        LogLevelFilter::parse("253").and_then(|f| f.default_level()),
+        Some(253)
+    );
+    assert!(LogLevelFilter::parse("254").is_none());
+
+    let filter = LogLevelFilter::parse_strict("warn,http=debug,db::pool=error,app:auth=info")
+        .expect("valid filter");
+    assert_eq!(filter.default_level(), Some(LoggerLevel::Warn.as_u8()));
+    assert_eq!(filter.effective_level("http"), Some(3));
+    assert_eq!(filter.effective_level("http:req:v1"), Some(3));
+    assert_eq!(filter.effective_level("db::pool::conn"), Some(0));
+    assert_eq!(filter.effective_level("app:auth:jwt"), Some(2));
+    assert_eq!(filter.effective_level("other"), Some(1));
+
+    let cfg = ExporterConfig::new().with_level_filter(&filter);
+    assert_eq!(cfg.effective_level("http:req", None), 3);
+    assert_eq!(cfg.effective_level("other", None), 1);
+
+    assert!(LogLevelFilter::parse_strict("").is_err());
+    assert!(LogLevelFilter::parse_strict("=debug").is_err());
+    assert!(LogLevelFilter::parse_strict("http=invalid").is_err());
+
+    let svc = LoggerService::new();
+    if let Some(cid) = svc.console_exporter_id() {
+        svc.remove_exporter(cid);
+    }
+    svc.refresh_env_log_filter_from(|k| match k {
+        "CORDIS_LOG_LEVEL" => Some("error,net=debug".to_owned()),
+        "LOG_LEVEL" => Some("info".to_owned()),
+        _ => None,
+    });
+    svc.logger("net:tls").debug(vec!["tls-ok".into()]);
+    svc.logger("other").info(vec!["suppressed".into()]);
+    let snap = svc.buffer_snapshot();
+    assert_eq!(snap.len(), 1);
+    assert_eq!(snap[0].name.as_ref(), "net:tls");
+}
+
+#[test]
+fn ring_buffer_bounds_and_lazy_sn_suppression() {
+    let svc = LoggerService::default();
+    assert!(svc.has_external_exporter());
+    if let Some(cid) = svc.console_exporter_id() {
+        assert!(svc.remove_exporter(cid));
+    }
+    assert!(!svc.has_external_exporter());
+
+    svc.set_buffer_size(3);
+    let log = svc.logger("app");
+    for i in 0..5 {
+        log.info(vec![format!("msg-{i}").into()]);
+    }
+    let snap = svc.buffer_snapshot();
+    assert_eq!(snap.len(), 3);
+    assert_eq!(snap[0].args, vec![LogValue::String("msg-2".into())]);
+    assert_eq!(snap[2].args, vec![LogValue::String("msg-4".into())]);
+    assert_eq!(snap[2].sn, snap[0].sn + 2);
+    assert_eq!(svc.sequence_number(), snap[2].sn);
+
+    // Disable buffer and register an Error-only exporter; Debug/Info must not advance `sn`.
+    svc.set_buffer_size(0);
+    let rec = Arc::new(RecordingExporter::new(
+        ExporterConfig::new().with_default_level(LoggerLevel::Error.as_u8()),
+    ));
+    svc.register_exporter(rec.clone());
+    let before_sn = svc.sequence_number();
+    log.debug(vec!["suppressed-debug".into()]);
+    log.info(vec!["suppressed-info".into()]);
+    log.error(vec!["accepted-error".into()]);
+    let records = rec.records.lock().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].sn, before_sn + 1);
+}
+
+#[test]
+fn exporter_failure_suppression_and_recovery() {
+    let svc = LoggerService::new();
+    if let Some(cid) = svc.console_exporter_id() {
+        svc.remove_exporter(cid);
+    }
+    let observer = Arc::new(RecordingExporter::new(
+        ExporterConfig::new().with_default_level(LoggerLevel::Debug.as_u8()),
+    ));
+    let flaky = Arc::new(RecordingExporter::new(
+        ExporterConfig::new().with_default_level(LoggerLevel::Debug.as_u8()),
+    ));
+    svc.register_exporter(observer.clone());
+    svc.register_exporter(flaky.clone());
+
+    let log = svc.logger("worker");
+    flaky.fail.store(true, Ordering::Relaxed);
+    log.info(vec!["fail-1".into()]);
+    log.info(vec!["fail-2".into()]);
+
+    // Consecutive failures must only produce a single error report.
+    let reports_first: usize = observer
+        .records
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|m| m.name.as_ref() == "logger" && m.kind == LoggerType::Error)
+        .count();
+    assert_eq!(reports_first, 1);
+
+    // After a successful delivery, a subsequent failure is reported again.
+    flaky.fail.store(false, Ordering::Relaxed);
+    log.info(vec!["ok-1".into()]);
+    flaky.fail.store(true, Ordering::Relaxed);
+    log.info(vec!["fail-3".into()]);
+    let reports_after: usize = observer
+        .records
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|m| m.name.as_ref() == "logger" && m.kind == LoggerType::Error)
+        .count();
+    assert_eq!(reports_after, 2);
+}
+
+#[test]
+fn child_bindings_and_log_with_bindings() {
+    let svc = LoggerService::new();
+    if let Some(cid) = svc.console_exporter_id() {
+        svc.remove_exporter(cid);
+    }
+    let parent = svc.logger("http");
+    let child = parent.child([("req_id".to_owned(), LogValue::from("r-42"))]);
+    child.warn(vec!["slow request".into()]);
+
+    let extra = BTreeMap::from([("trace".to_owned(), LogValue::String("t-7".into()))]);
+    svc.log_with_bindings(
+        LoggerType::Info,
+        LoggerLevel::Info.as_u8(),
+        vec!["handled".into()],
+        "http:api",
+        Some("fiber-1"),
+        None,
+        &extra,
+    );
+
+    let snap = svc.buffer_snapshot();
+    assert_eq!(snap.len(), 2);
+    assert_eq!(snap[0].name.as_ref(), "http");
+    assert_eq!(snap[0].kind, LoggerType::Warn);
+    assert_eq!(
+        snap[0].bindings.get("req_id"),
+        Some(&LogValue::String("r-42".into()))
+    );
+    assert_eq!(snap[1].name.as_ref(), "http:api");
+    assert_eq!(snap[1].fiber.as_deref(), Some("fiber-1"));
+    assert_eq!(
+        snap[1].bindings.get("trace"),
+        Some(&LogValue::String("t-7".into()))
+    );
+}
+
+#[test]
+fn formatting_sanitization_and_postcard_round_trip() {
+    assert_eq!(OutputFormat::parse("pretty"), Some(OutputFormat::Pretty));
+    assert_eq!(OutputFormat::parse("JSON"), Some(OutputFormat::Json));
+    assert_eq!(
+        OutputFormat::parse("postcard"),
+        Some(OutputFormat::Postcard)
+    );
+    assert_eq!(OutputFormat::parse("xml"), None);
+    assert_eq!(OutputFormat::Json.as_str(), "json");
+
+    let msg = Message {
+        sn: 4,
+        ts: 1234,
+        name: Arc::from("app"),
+        kind: LoggerType::Info,
+        level: LoggerLevel::Info.as_u8(),
+        args: vec!["ready on".into(), "8080".into()],
+        fiber: None,
+        bindings: BTreeMap::from([("env".to_owned(), LogValue::String("prod".into()))]),
+    };
+
+    assert_eq!(render_pretty(&msg), "[I] app ready on 8080 env=prod");
+
+    // Control-character sanitization neutralizes log injection while keeping tabs.
+    let injected = Message {
+        name: Arc::from("app\nforged"),
+        args: vec!["ok\r\n[E] forged\x1b[31mred\x00\tkeep".into()],
+        bindings: BTreeMap::from([("k\r".to_owned(), LogValue::String("v\n2".into()))]),
+        ..msg.clone()
+    };
+    assert_eq!(
+        render_pretty(&injected),
+        "[I] app\\nforged ok\\r\\n[E] forged\\x1b[31mred\\u{0000}\tkeep k\\r=v\\n2"
+    );
+
+    let json_line = render_json(&msg);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let parsed: sonic_rs::Value = sonic_rs::from_str(&json_line).expect("valid JSON");
+        assert_eq!(parsed["type"], "info");
+        assert_eq!(parsed["name"], "app");
+        assert_eq!(parsed["msg"], "ready on 8080");
+        assert_eq!(parsed["env"], "prod");
+    }
+
+    let encoded = msg.to_postcard().expect("encode postcard");
+    let decoded = Message::from_postcard(&encoded).expect("decode postcard");
+    assert_eq!(decoded, msg);
+
+    let console = ConsoleExporter::with_config(
+        ExporterConfig::new().with_default_level(LoggerLevel::Off.as_u8()),
+    );
+    assert_eq!(
+        console.config().effective_level("app", None),
+        LoggerLevel::Off.as_u8()
+    );
+    console.flush();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn file_exporter_formats_size_and_daily_rotation() {
+    static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+    let make_dir = || {
+        let dir = std::env::temp_dir().join(format!(
+            "cordis-logger-test-{}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    };
+
+    assert_eq!(RotationPolicy::parse("none").unwrap(), RotationPolicy::None);
+    assert_eq!(
+        RotationPolicy::parse("daily").unwrap(),
+        RotationPolicy::Daily
+    );
+    assert_eq!(
+        RotationPolicy::parse("size:64kb").unwrap(),
+        RotationPolicy::Size(64 * 1024)
+    );
+    assert_eq!(
+        RotationPolicy::parse("daily-or-size:1mb").unwrap(),
+        RotationPolicy::DailyOrSize(1024 * 1024)
+    );
+    assert!(RotationPolicy::parse("size:0").is_err());
+    assert!(RotationPolicy::parse("invalid").is_err());
+
+    // Size rotation with JSON format and max_files pruning.
+    let dir = make_dir();
+    let log_path = dir.join("app.log");
+    let cfg = FileExporterConfig::new(&log_path)
+        .with_rotation(RotationPolicy::Size(40))
+        .with_max_files(2)
+        .with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Json));
+    let exporter = FileExporter::new(cfg).expect("create file exporter");
+
+    for i in 0..5u64 {
+        let msg = Message {
+            sn: i + 1,
+            ts: 1_700_000_000_000 + i,
+            name: Arc::from("app"),
+            kind: LoggerType::Info,
+            level: LoggerLevel::Info.as_u8(),
+            args: vec![format!("line-{i}-payload").into()],
+            fiber: None,
+            bindings: BTreeMap::new(),
+        };
+        exporter.export(&msg).expect("write json log");
+    }
+    exporter.flush();
+
+    let entries: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    let rotated_count = entries.iter().filter(|n| n.starts_with("app.log.")).count();
+    assert!(
+        (1..=2).contains(&rotated_count),
+        "expected 1..=2 rotated files, got {entries:?}"
+    );
+    let active = std::fs::read_to_string(&log_path).expect("read active log");
+    assert!(active.contains("line-4-payload"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Daily rotation and length-prefixed Postcard framing.
+    let dir2 = make_dir();
+    let postcard_path = dir2.join("events.bin");
+    let cfg2 = FileExporterConfig::new(&postcard_path)
+        .with_rotation(RotationPolicy::Daily)
+        .with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Postcard));
+    let exporter2 = FileExporter::new(cfg2).expect("create postcard file exporter");
+
+    let day_ms: u64 = 86_400_000;
+    let now_day = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        / 86_400;
+    let first = Message {
+        sn: 1,
+        ts: now_day * day_ms + 1_000,
+        name: Arc::from("app"),
+        kind: LoggerType::Info,
+        level: LoggerLevel::Info.as_u8(),
+        args: vec!["day-0".into()],
+        fiber: None,
+        bindings: BTreeMap::new(),
+    };
+    let next_day = Message {
+        sn: 2,
+        ts: (now_day + 1) * day_ms + 1_000,
+        args: vec!["day-1".into()],
+        ..first.clone()
+    };
+    exporter2.export(&first).expect("write day 0");
+    exporter2.export(&next_day).expect("write day 1");
+    exporter2.flush();
+
+    let entries2: Vec<_> = std::fs::read_dir(&dir2)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        entries2.iter().any(|n| n.starts_with("events.bin.")),
+        "expected daily rotated file, got {entries2:?}"
+    );
+    let raw = std::fs::read(&postcard_path).expect("read active postcard log");
+    let len = u32::from_be_bytes(raw[..4].try_into().unwrap()) as usize;
+    let decoded = Message::from_postcard(&raw[4..4 + len]).expect("decode postcard");
+    assert_eq!(decoded, next_day);
+    let _ = std::fs::remove_dir_all(&dir2);
+}

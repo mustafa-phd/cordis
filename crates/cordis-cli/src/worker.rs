@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use cordis_core::Context;
 use cordis_fs::{Fs, LocalFs};
 use cordis_include::{ComponentMap, Include, IncludeConfig};
-use cordis_logger::{LogLevelFilter, Logger, LoggerService};
+use cordis_logger::{Logger, LoggerService};
 use cordis_package_wasm::{WasmPluginLoader, WasmResourceLimits};
 use tokio::net::UnixStream;
 
@@ -64,7 +64,7 @@ pub fn now_epoch_ms() -> u64 {
 pub fn build_logger(config: &WorkerConfig) -> Arc<LoggerService> {
     let svc = LoggerService::new();
     if let Some(ref lvl) = config.log_level {
-        svc.set_level_filter(LogLevelFilter::parse(lvl));
+        svc.refresh_env_log_filter_from(|k| (k == "CORDIS_LOG_LEVEL").then(|| lvl.clone()));
     }
     Arc::new(svc)
 }

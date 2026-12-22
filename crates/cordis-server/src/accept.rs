@@ -1,4 +1,4 @@
-//! Header-only `Accept` content negotiation matching `packages/server/core/src/accept.ts`.
+//! Header-only `Accept` and `Accept-Encoding` content negotiation.
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -6,53 +6,45 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 fn extension_mime_type(ext: &str) -> Option<&'static str> {
-    match ext {
-        "avif" => Some("image/avif"),
-        "bin" => Some("application/octet-stream"),
-        "css" => Some("text/css"),
-        "csv" => Some("text/csv"),
-        "event-stream" => Some("text/event-stream"),
-        "form" => Some("application/x-www-form-urlencoded"),
-        "gif" => Some("image/gif"),
-        "gz" => Some("application/gzip"),
-        "htm" => Some("text/html"),
-        "html" => Some("text/html"),
-        "ico" => Some("image/vnd.microsoft.icon"),
-        "jpeg" => Some("image/jpeg"),
-        "jpg" => Some("image/jpeg"),
-        "js" => Some("text/javascript"),
-        "json" => Some("application/json"),
-        "jsonld" => Some("application/ld+json"),
-        "md" => Some("text/markdown"),
-        "mjs" => Some("text/javascript"),
-        "mp3" => Some("audio/mpeg"),
-        "mp4" => Some("video/mp4"),
-        "multipart" => Some("multipart/form-data"),
-        "octet-stream" => Some("application/octet-stream"),
-        "ogg" => Some("audio/ogg"),
-        "otf" => Some("font/otf"),
-        "pdf" => Some("application/pdf"),
-        "png" => Some("image/png"),
-        "sse" => Some("text/event-stream"),
-        "svg" => Some("image/svg+xml"),
-        "tar" => Some("application/x-tar"),
-        "text" => Some("text/plain"),
-        "ttf" => Some("font/ttf"),
-        "txt" => Some("text/plain"),
-        "urlencoded" => Some("application/x-www-form-urlencoded"),
-        "wasm" => Some("application/wasm"),
-        "wav" => Some("audio/wav"),
-        "webm" => Some("video/webm"),
-        "webp" => Some("image/webp"),
-        "woff" => Some("font/woff"),
-        "woff2" => Some("font/woff2"),
-        "xhtml" => Some("application/xhtml+xml"),
-        "xml" => Some("application/xml"),
-        "yaml" => Some("text/yaml"),
-        "yml" => Some("text/yaml"),
-        "zip" => Some("application/zip"),
-        _ => None,
-    }
+    Some(match ext {
+        "avif" => "image/avif",
+        "bin" | "octet-stream" => "application/octet-stream",
+        "css" => "text/css",
+        "csv" => "text/csv",
+        "event-stream" | "sse" => "text/event-stream",
+        "form" | "urlencoded" => "application/x-www-form-urlencoded",
+        "gif" => "image/gif",
+        "gz" => "application/gzip",
+        "htm" | "html" => "text/html",
+        "ico" => "image/vnd.microsoft.icon",
+        "jpeg" | "jpg" => "image/jpeg",
+        "js" | "mjs" => "text/javascript",
+        "json" => "application/json",
+        "jsonld" => "application/ld+json",
+        "md" => "text/markdown",
+        "mp3" => "audio/mpeg",
+        "mp4" => "video/mp4",
+        "multipart" => "multipart/form-data",
+        "ogg" => "audio/ogg",
+        "otf" => "font/otf",
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "svg" => "image/svg+xml",
+        "tar" => "application/x-tar",
+        "text" | "txt" => "text/plain",
+        "ttf" => "font/ttf",
+        "wasm" => "application/wasm",
+        "wav" => "audio/wav",
+        "webm" => "video/webm",
+        "webp" => "image/webp",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "xhtml" => "application/xhtml+xml",
+        "xml" => "application/xml",
+        "yaml" | "yml" => "text/yaml",
+        "zip" => "application/zip",
+        _ => return None,
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -63,9 +55,7 @@ impl PartialEq for AsciiCaseInsensitive<'_> {
         self.0.eq_ignore_ascii_case(other.0)
     }
 }
-
 impl Eq for AsciiCaseInsensitive<'_> {}
-
 impl Hash for AsciiCaseInsensitive<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         for &b in self.0.as_bytes() {
@@ -149,28 +139,17 @@ pub fn split_parameters(s: &str) -> impl Iterator<Item = &str> {
     split_respecting_quotes(s, b';').map(str::trim)
 }
 
-fn split_key_value_pair(s: &str) -> (&str, Option<&str>) {
-    match s.find('=') {
-        Some(idx) => (&s[..idx], Some(&s[idx + 1..])),
-        None => (s, None),
-    }
-}
-
 fn parse_media_type(input: &str, i: usize) -> Option<MediaSpec<'_>> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return None;
     }
-
     let (type_part, rest_params) = match trimmed.find(';') {
         Some(idx) => (trimmed[..idx].trim(), Some(&trimmed[idx + 1..])),
         None => (trimmed, None),
     };
-
     let slash = type_part.find('/')?;
-    let media_type = &type_part[..slash];
-    let subtype = &type_part[slash + 1..];
-
+    let (media_type, subtype) = (&type_part[..slash], &type_part[slash + 1..]);
     if media_type.is_empty()
         || subtype.is_empty()
         || media_type.contains(|c: char| c.is_whitespace() || c == '/' || c == ';')
@@ -185,13 +164,14 @@ fn parse_media_type(input: &str, i: usize) -> Option<MediaSpec<'_>> {
 
     if let Some(raw_params) = rest_params {
         for kvp in split_parameters(raw_params) {
-            let (raw_key, raw_val) = split_key_value_pair(kvp);
+            let (raw_key, raw_val) = match kvp.find('=') {
+                Some(idx) => (&kvp[..idx], Some(&kvp[idx + 1..])),
+                None => (kvp, None),
+            };
             let value = raw_val.map(|v| {
-                if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
-                    &v[1..v.len() - 1]
-                } else {
-                    v
-                }
+                v.strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or(v)
             });
             if raw_key.eq_ignore_ascii_case("q") {
                 q = value
@@ -236,13 +216,6 @@ fn parse_media_type(input: &str, i: usize) -> Option<MediaSpec<'_>> {
     })
 }
 
-fn parse_accept(accept: &str) -> Vec<MediaSpec<'_>> {
-    split_respecting_quotes(accept, b',')
-        .enumerate()
-        .filter_map(|(i, part)| parse_media_type(part.trim(), i))
-        .collect()
-}
-
 struct AcceptIndex<'a> {
     exact: HashMap<(AsciiCaseInsensitive<'a>, AsciiCaseInsensitive<'a>), Vec<MediaSpec<'a>>>,
     type_wild: HashMap<AsciiCaseInsensitive<'a>, Vec<MediaSpec<'a>>>,
@@ -252,15 +225,12 @@ struct AcceptIndex<'a> {
 
 impl<'a> AcceptIndex<'a> {
     fn from_header(accept: &'a str) -> Self {
-        let mut exact: HashMap<
-            (AsciiCaseInsensitive<'a>, AsciiCaseInsensitive<'a>),
-            Vec<MediaSpec<'a>>,
-        > = HashMap::new();
-        let mut type_wild: HashMap<AsciiCaseInsensitive<'a>, Vec<MediaSpec<'a>>> = HashMap::new();
-        let mut subtype_wild: HashMap<AsciiCaseInsensitive<'a>, Vec<MediaSpec<'a>>> =
-            HashMap::new();
-        let mut full_wild: Vec<MediaSpec<'a>> = Vec::new();
-
+        let (mut exact, mut type_wild, mut subtype_wild, mut full_wild) = (
+            HashMap::<_, Vec<_>>::new(),
+            HashMap::<_, Vec<_>>::new(),
+            HashMap::<_, Vec<_>>::new(),
+            Vec::new(),
+        );
         for (i, part) in split_respecting_quotes(accept, b',').enumerate() {
             let Some(spec) = parse_media_type(part.trim(), i) else {
                 continue;
@@ -284,7 +254,6 @@ impl<'a> AcceptIndex<'a> {
                     .push(spec),
             }
         }
-
         Self {
             exact,
             type_wild,
@@ -300,42 +269,39 @@ impl<'a> AcceptIndex<'a> {
             s: 0,
             i: index,
         };
-
-        let mut check_bucket = |specs: &[MediaSpec<'_>]| {
+        let mut check = |specs: &[MediaSpec<'_>]| {
             for spec in specs {
-                if let Some(matched) = specify(parsed, spec, index) {
-                    let s_diff = (priority.s as i16) - (matched.s as i16);
+                if let Some(m) = specify(parsed, spec, index) {
+                    let s_diff = (priority.s as i16) - (m.s as i16);
                     let better = if s_diff != 0 {
                         s_diff < 0
                     } else {
-                        let q_diff = priority.q - matched.q;
+                        let q_diff = priority.q - m.q;
                         if q_diff != 0.0 && !q_diff.is_nan() {
                             q_diff < 0.0
                         } else {
-                            priority.o - matched.o < 0
+                            priority.o - m.o < 0
                         }
                     };
                     if better {
-                        priority = matched;
+                        priority = m;
                     }
                 }
             }
         };
-
-        if let Some(specs) = self.exact.get(&(
+        if let Some(s) = self.exact.get(&(
             AsciiCaseInsensitive(parsed.media_type),
             AsciiCaseInsensitive(parsed.subtype),
         )) {
-            check_bucket(specs);
+            check(s);
         }
-        if let Some(specs) = self.type_wild.get(&AsciiCaseInsensitive(parsed.media_type)) {
-            check_bucket(specs);
+        if let Some(s) = self.type_wild.get(&AsciiCaseInsensitive(parsed.media_type)) {
+            check(s);
         }
-        if let Some(specs) = self.subtype_wild.get(&AsciiCaseInsensitive(parsed.subtype)) {
-            check_bucket(specs);
+        if let Some(s) = self.subtype_wild.get(&AsciiCaseInsensitive(parsed.subtype)) {
+            check(s);
         }
-        check_bucket(&self.full_wild);
-
+        check(&self.full_wild);
         priority
     }
 }
@@ -347,13 +313,11 @@ fn specify(parsed: &MediaSpec<'_>, spec: &MediaSpec<'_>, index: usize) -> Option
     } else if spec.media_type != "*" {
         return None;
     }
-
     if spec.subtype.eq_ignore_ascii_case(parsed.subtype) {
         s |= 2;
     } else if spec.subtype != "*" {
         return None;
     }
-
     if !spec.params.is_empty() {
         let all_match = spec.params.iter().all(|&(k, v)| {
             v == "*"
@@ -368,7 +332,6 @@ fn specify(parsed: &MediaSpec<'_>, spec: &MediaSpec<'_>, index: usize) -> Option
             return None;
         }
     }
-
     Some(Priority {
         i: index,
         o: spec.i as isize,
@@ -391,18 +354,19 @@ fn ext_to_mime(candidate: &str) -> Option<&str> {
     }
     let ext = candidate.strip_prefix('.').unwrap_or(candidate);
     if ext.bytes().any(|b| b.is_ascii_uppercase()) {
-        let lower = ext.to_ascii_lowercase();
-        extension_mime_type(&lower)
+        extension_mime_type(&ext.to_ascii_lowercase())
     } else {
         extension_mime_type(ext)
     }
 }
 
-/// Returns all media types accepted by the `Accept` header, ordered by preference.
-/// Defaults to `["*/*"]` when the header is absent.
 pub fn negotiate_accept_all(accept_header: Option<&str>) -> Vec<String> {
-    let mut specs = parse_accept(accept_header.unwrap_or("*/*"));
-    specs.retain(|spec| spec.q > 0.0);
+    let mut specs: Vec<MediaSpec<'_>> =
+        split_respecting_quotes(accept_header.unwrap_or("*/*"), b',')
+            .enumerate()
+            .filter_map(|(i, part)| parse_media_type(part.trim(), i))
+            .filter(|spec| spec.q > 0.0)
+            .collect();
     specs.sort_by(|a, b| {
         b.q.partial_cmp(&a.q)
             .unwrap_or(Ordering::Equal)
@@ -410,62 +374,41 @@ pub fn negotiate_accept_all(accept_header: Option<&str>) -> Vec<String> {
     });
     specs
         .into_iter()
-        .map(|spec| format!("{}/{}", spec.media_type, spec.subtype))
+        .map(|s| format!("{}/{}", s.media_type, s.subtype))
         .collect()
 }
 
-/// Returns the best matching media type from `types` against the `Accept` header,
-/// or `None` if no candidate matches.
 pub fn negotiate_accept<'a>(accept_header: Option<&str>, types: &'a [&'a str]) -> Option<&'a str> {
     if types.is_empty() {
         return None;
     }
-
-    let Some(accept) = accept_header else {
+    let Some(accept) = accept_header.filter(|s| !s.is_empty()) else {
         return Some(types[0]);
     };
-    if accept.is_empty() {
-        return Some(types[0]);
-    }
-
     let index = AcceptIndex::from_header(accept);
     let mut best: Option<(Priority, &'a str)> = None;
-
     for (idx, &candidate) in types.iter().enumerate() {
-        let Some(mime) = ext_to_mime(candidate) else {
-            continue;
-        };
-        let Some(parsed) = parse_media_type(mime, 0) else {
+        let Some(parsed) = ext_to_mime(candidate).and_then(|m| parse_media_type(m, 0)) else {
             continue;
         };
         let priority = index.get_media_type_priority(&parsed, idx);
-        if priority.q > 0.0 {
-            match best {
-                None => best = Some((priority, candidate)),
-                Some((best_priority, _))
-                    if compare_priorities(&priority, &best_priority) == Ordering::Less =>
-                {
-                    best = Some((priority, candidate));
-                }
-                _ => {}
-            }
+        if priority.q > 0.0
+            && best
+                .as_ref()
+                .is_none_or(|(bp, _)| compare_priorities(&priority, bp) == Ordering::Less)
+        {
+            best = Some((priority, candidate));
         }
     }
-
-    best.map(|(_, candidate)| candidate)
+    best.map(|(_, c)| c)
 }
 
-/// Parses an RFC 9110 quality value (`0.0..=1.0`, at most 5 ASCII characters).
 pub(crate) fn parse_qvalue(raw: &str) -> Option<f32> {
     if raw.is_empty() || raw.len() > 5 {
         return None;
     }
     let val: f32 = raw.parse().ok()?;
-    if val.is_finite() && (0.0..=1.0).contains(&val) {
-        Some(val)
-    } else {
-        None
-    }
+    (val.is_finite() && (0.0..=1.0).contains(&val)).then_some(val)
 }
 
 fn canonical_encoding_name(token: &str) -> Cow<'_, str> {
@@ -483,23 +426,17 @@ pub(crate) type ExplicitEncodings<'a> = HashMap<Cow<'a, str>, (f32, usize)>;
 pub(crate) fn parse_accept_encoding(header: &str) -> (ExplicitEncodings<'_>, Option<f32>) {
     let mut explicit: ExplicitEncodings<'_> = HashMap::new();
     let mut wildcard_q: Option<f32> = None;
-
     for (idx, raw_item) in header.split(',').enumerate() {
         let item = raw_item.trim();
-        if item.is_empty() {
-            continue;
-        }
         let mut parts = item.split(';');
         let coding = parts.next().unwrap_or("").trim();
         if coding.is_empty() {
             continue;
         }
-
-        let mut q: f32 = 1.0;
+        let mut q = 1.0_f32;
         let mut valid_q = true;
         for param in parts {
-            let param = param.trim();
-            if let Some((k, v)) = param.split_once('=')
+            if let Some((k, v)) = param.trim().split_once('=')
                 && k.trim().eq_ignore_ascii_case("q")
             {
                 match parse_qvalue(v.trim()) {
@@ -514,34 +451,22 @@ pub(crate) fn parse_accept_encoding(header: &str) -> (ExplicitEncodings<'_>, Opt
         if !valid_q {
             continue;
         }
-
         if coding == "*" {
             wildcard_q = Some(wildcard_q.map_or(q, |prev| prev.max(q)));
         } else {
-            let canonical = canonical_encoding_name(coding);
             explicit
-                .entry(canonical)
-                .and_modify(|(existing_q, _)| {
-                    if q > *existing_q {
-                        *existing_q = q;
-                    }
-                })
+                .entry(canonical_encoding_name(coding))
+                .and_modify(|(eq, _)| *eq = eq.max(q))
                 .or_insert((q, idx));
         }
     }
-
     (explicit, wildcard_q)
 }
 
-/// Returns all encodings accepted by an `Accept-Encoding` header (excluding `q=0`),
-/// ordered by descending quality value and then original header order.
-///
-/// Defaults to `["identity"]` when the header is absent or empty.
 pub fn negotiate_encodings_all(accept_encoding: Option<&str>) -> Vec<String> {
     let Some(header) = accept_encoding.map(str::trim).filter(|s| !s.is_empty()) else {
         return vec!["identity".to_owned()];
     };
-
     let (explicit, wildcard_q) = parse_accept_encoding(header);
     let mut result: Vec<(String, f32, usize)> = explicit
         .into_iter()
@@ -561,11 +486,6 @@ pub fn negotiate_encodings_all(accept_encoding: Option<&str>) -> Vec<String> {
     result.into_iter().map(|(name, _, _)| name).collect()
 }
 
-/// Negotiates the best content coding from `encodings` against an `Accept-Encoding` header
-/// following RFC 9110 quality weights (`q=0..=1`), `x-gzip` aliasing, `*` wildcards,
-/// implicit `identity` acceptability, and server preference order (order in `encodings`) on ties.
-///
-/// Returns `None` if `encodings` is empty or no candidate is acceptable.
 pub fn negotiate_encodings<'a>(
     accept_encoding: Option<&str>,
     encodings: &'a [&'a str],
@@ -573,37 +493,27 @@ pub fn negotiate_encodings<'a>(
     if encodings.is_empty() {
         return None;
     }
-
     let Some(header) = accept_encoding.map(str::trim).filter(|s| !s.is_empty()) else {
         return encodings
             .iter()
             .copied()
             .find(|e| e.eq_ignore_ascii_case("identity"));
     };
-
     let (explicit, wildcard_q) = parse_accept_encoding(header);
-
     let mut best: Option<(&'a str, f32)> = None;
     for &candidate in encodings {
         let canonical = canonical_encoding_name(candidate);
-        let explicit_q = explicit.get(canonical.as_ref()).map(|&(q, _)| q);
-        let q = match explicit_q {
-            Some(q) => q,
-            None => match wildcard_q {
+        let q = explicit
+            .get(canonical.as_ref())
+            .map(|&(q, _)| q)
+            .unwrap_or_else(|| match wildcard_q {
                 Some(wq) => wq,
                 None if canonical == "identity" => 0.0001,
                 None => 0.0,
-            },
-        };
-        if q <= 0.0 {
-            continue;
-        }
-        match best {
-            None => best = Some((candidate, q)),
-            Some((_, best_q)) if q > best_q => best = Some((candidate, q)),
-            _ => {}
+            });
+        if q > 0.0 && best.is_none_or(|(_, bq)| q > bq) {
+            best = Some((candidate, q));
         }
     }
-
     best.map(|(enc, _)| enc)
 }

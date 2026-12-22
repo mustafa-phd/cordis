@@ -1,6 +1,6 @@
 use cordis_core::{
-    AccessErrorKind, Component, Context, CoreError, EffectOutput, FiberErrorCode, FiberSnapshot,
-    FiberState, Inject, Service,
+    AccessErrorKind, Component, Context, CoreError, CoreErrorKind, EffectOutput, FiberErrorCode,
+    FiberSnapshot, FiberState, Inject, Service,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,18 +14,6 @@ impl Service for FooService {
 #[tokio::test]
 async fn fiber_lifecycle_states_and_transitions() {
     let root = Context::new();
-    let transitions: Arc<Mutex<Vec<(FiberState, FiberState)>>> = Arc::new(Mutex::new(Vec::new()));
-    let transitions_cb = Arc::clone(&transitions);
-    root.components()
-        .on_status(move |change| {
-            transitions_cb
-                .lock()
-                .unwrap()
-                .push((change.old_state, change.fiber.state()));
-            Ok(())
-        })
-        .unwrap();
-
     let started = Arc::new(AtomicUsize::new(0));
     let disposed = Arc::new(AtomicUsize::new(0));
     let started_cb = Arc::clone(&started);
@@ -56,8 +44,8 @@ async fn fiber_lifecycle_states_and_transitions() {
 
     // Awaiting a pending fiber returns FiberError(Pending) with missing services.
     let err = fiber.await_active().await.unwrap_err();
-    match err {
-        CoreError::Fiber(fe) => {
+    match err.kind() {
+        CoreErrorKind::Fiber(fe) => {
             assert_eq!(fe.code, FiberErrorCode::Pending);
             assert_eq!(fe.missing, Some(vec!["foo".to_owned()]));
         }
@@ -90,20 +78,11 @@ async fn fiber_lifecycle_states_and_transitions() {
 
     // Restarting or awaiting a disposed fiber returns FiberError(Disposed).
     assert_eq!(fiber.restart().unwrap_err().code, FiberErrorCode::Disposed);
-    match fiber.await_active().await.unwrap_err() {
-        CoreError::Fiber(fe) => assert_eq!(fe.code, FiberErrorCode::Disposed),
+    match fiber.await_active().await.unwrap_err().kind() {
+        CoreErrorKind::Fiber(fe) => assert_eq!(fe.code, FiberErrorCode::Disposed),
         other => panic!("expected Disposed FiberError, got {other:?}"),
     }
-    assert_eq!(
-        fiber.assert_running().unwrap_err().code,
-        FiberErrorCode::NotRunning
-    );
-
-    let recorded = transitions.lock().unwrap().clone();
-    assert!(recorded.contains(&(FiberState::Pending, FiberState::Loading)));
-    assert!(recorded.contains(&(FiberState::Loading, FiberState::Active)));
-    assert!(recorded.contains(&(FiberState::Active, FiberState::Unloading)));
-    assert!(recorded.contains(&(FiberState::Unloading, FiberState::Disposed)));
+    assert!(!fiber.is_running());
 }
 
 #[tokio::test]

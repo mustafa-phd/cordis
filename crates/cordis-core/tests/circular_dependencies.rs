@@ -1,5 +1,6 @@
 use cordis_core::{
-    Component, Context, CoreError, EffectOutput, FiberError, FiberErrorCode, FiberState,
+    Component, Context, CoreError, CoreErrorKind, EffectOutput, FiberError, FiberErrorCode,
+    FiberState,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -29,10 +30,9 @@ async fn rejects_direct_two_node_cycle_eagerly_without_orphaned_fiber() {
 
     let err = root
         .use_component(comp_b.clone())
-        .err()
-        .expect("expected circular dependency error");
-    match err {
-        CoreError::Fiber(fe) => {
+        .expect_err("expected circular dependency error");
+    match err.kind() {
+        CoreErrorKind::Fiber(fe) => {
             assert_eq!(fe.code, FiberErrorCode::CircularDependency);
             assert_eq!(
                 fe.cycle,
@@ -63,10 +63,9 @@ async fn rejects_n_node_transitive_cycle_and_self_cycle() {
         .with_inject(["loop_svc"]);
     let self_err = root
         .use_component(self_comp)
-        .err()
-        .expect("expected self-cycle error");
-    match self_err {
-        CoreError::Fiber(fe) => {
+        .expect_err("expected self-cycle error");
+    match self_err.into_kind() {
+        CoreErrorKind::Fiber(fe) => {
             assert_eq!(fe.code, FiberErrorCode::CircularDependency);
             assert_eq!(
                 fe.cycle,
@@ -101,10 +100,9 @@ async fn rejects_n_node_transitive_cycle_and_self_cycle() {
 
     let err = root
         .use_component(n4.clone())
-        .err()
-        .expect("expected 4-node cycle error");
-    match err {
-        CoreError::Fiber(fe) => {
+        .expect_err("expected 4-node cycle error");
+    match err.kind() {
+        CoreErrorKind::Fiber(fe) => {
             assert_eq!(fe.code, FiberErrorCode::CircularDependency);
             assert_eq!(
                 fe.cycle,
@@ -143,8 +141,8 @@ async fn rejects_dynamic_provide_and_set_inject_cycles() {
 
     let dyn_self_fiber = root.use_component(dyn_self).unwrap();
     let err = dyn_self_fiber.await_active().await.unwrap_err();
-    match err {
-        CoreError::Fiber(fe) => {
+    match err.kind() {
+        CoreErrorKind::Fiber(fe) => {
             assert_eq!(fe.code, FiberErrorCode::CircularDependency);
             assert_eq!(
                 fe.cycle,
@@ -221,10 +219,9 @@ async fn realm_isolation_prevents_false_positive_cycles() {
     // Registering B in realm1 DOES close a cycle with A in realm1.
     let err = realm1
         .use_component(comp_b)
-        .err()
-        .expect("expected same-realm cycle error");
-    match err {
-        CoreError::Fiber(fe) => assert_eq!(fe.code, FiberErrorCode::CircularDependency),
+        .expect_err("expected same-realm cycle error");
+    match err.kind() {
+        CoreErrorKind::Fiber(fe) => assert_eq!(fe.code, FiberErrorCode::CircularDependency),
         other => panic!("expected CircularDependency, got {other:?}"),
     }
 }
@@ -331,10 +328,9 @@ async fn try_replace_and_try_replace_batch_reject_cycles_without_unloading_live_
     let err = root
         .components()
         .try_replace(&comp_a_v1, comp_a_bad.clone())
-        .err()
-        .expect("expected try_replace circular dependency error");
-    match err {
-        CoreError::Fiber(fe) => {
+        .expect_err("expected try_replace circular dependency error");
+    match err.kind() {
+        CoreErrorKind::Fiber(fe) => {
             assert_eq!(fe.code, FiberErrorCode::CircularDependency);
             assert_eq!(
                 fe.cycle,
@@ -372,11 +368,10 @@ async fn try_replace_and_try_replace_batch_reject_cycles_without_unloading_live_
             (comp_a_v1.clone(), comp_a_bad),
             (comp_b_v1.clone(), comp_b_bad),
         ])
-        .err()
-        .expect("expected try_replace_batch circular dependency error");
+        .expect_err("expected try_replace_batch circular dependency error");
     assert!(matches!(
-        batch_err,
-        CoreError::Fiber(ref fe) if fe.code == FiberErrorCode::CircularDependency
+        batch_err.kind(),
+        CoreErrorKind::Fiber(fe) if fe.code == FiberErrorCode::CircularDependency
     ));
     assert_eq!(a_unloads.load(Ordering::SeqCst), 0);
     assert_eq!(b_unloads.load(Ordering::SeqCst), 0);
@@ -420,7 +415,7 @@ async fn try_replace_and_try_replace_batch_reject_cycles_without_unloading_live_
 
 #[test]
 fn circular_dependency_and_aborted_errors_round_trip_through_postcard() {
-    let circ = CoreError::Fiber(FiberError::circular_dependency(
+    let circ = CoreError::from(FiberError::circular_dependency(
         Some("Alpha".to_owned()),
         vec!["Alpha".to_owned(), "Beta".to_owned(), "Alpha".to_owned()],
     ));
@@ -429,9 +424,9 @@ fn circular_dependency_and_aborted_errors_round_trip_through_postcard() {
         postcard::from_bytes(&circ_bytes).expect("deserialize CircularDependency");
     assert_eq!(decoded_circ, circ);
 
-    let aborted = CoreError::Aborted;
+    let aborted = CoreError::aborted();
     let aborted_bytes = postcard::to_allocvec(&aborted).expect("serialize Aborted");
     let decoded_aborted: CoreError =
         postcard::from_bytes(&aborted_bytes).expect("deserialize Aborted");
-    assert_eq!(decoded_aborted, CoreError::Aborted);
+    assert_eq!(decoded_aborted, CoreError::aborted());
 }

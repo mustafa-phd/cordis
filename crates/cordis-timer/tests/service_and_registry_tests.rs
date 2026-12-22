@@ -300,3 +300,269 @@ async fn dual_signal_fiber_scoping_isolates_callers_and_cleans_up_on_provider_di
     assert!(!base.has_named_timer("b"));
     caller_b.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn timeout_cb_wakeup_panic_isolation_reentrancy_drain_and_drop() {
+    let root = Context::new();
+    let timer = TimerService::for_context(&root);
+
+    // Earlier deadline wakes shard driver sleeping for a much longer deadline
+    let long_hits = Arc::new(AtomicUsize::new(0));
+    let short_hits = Arc::new(AtomicUsize::new(0));
+    let (lh, sh) = (Arc::clone(&long_hits), Arc::clone(&short_hits));
+    let long_h = timer.timeout_cb(Duration::from_secs(60), move || {
+        lh.fetch_add(1, Ordering::SeqCst);
+    });
+    tokio::task::yield_now().await;
+    let _short_h = timer.timeout_cb(Duration::from_millis(15), move || {
+        sh.fetch_add(1, Ordering::SeqCst);
+    });
+    tokio::time::advance(Duration::from_millis(15)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(short_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(long_hits.load(Ordering::SeqCst), 0);
+    long_h.dispose();
+
+    // Panic in one timeout_cb does not kill subsequent timers on the same shard
+    let after_panic = Arc::new(AtomicUsize::new(0));
+    let ap = Arc::clone(&after_panic);
+    let _p = timer.timeout_cb(Duration::from_millis(10), || {
+        panic!("intentional test panic");
+    });
+    let _ok = timer.timeout_cb(Duration::from_millis(20), move || {
+        ap.fetch_add(1, Ordering::SeqCst);
+    });
+    tokio::time::advance(Duration::from_millis(25)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(after_panic.load(Ordering::SeqCst), 1);
+
+    // Re-entrant timeout_cb scheduled from inside a callback runs without deadlock
+    let nested = Arc::new(AtomicUsize::new(0));
+    let (n_ref, t_nested) = (Arc::clone(&nested), timer.clone());
+    let _outer = timer.timeout_cb(Duration::from_millis(10), move || {
+        let _inner = t_nested.timeout_cb(Duration::from_millis(10), move || {
+            n_ref.fetch_add(1, Ordering::SeqCst);
+        });
+    });
+    tokio::time::advance(Duration::from_millis(10)).await;
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_millis(10)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(nested.load(Ordering::SeqCst), 1);
+
+    // drain() cancels pending timeout_cb timers
+    let drained_hits = Arc::new(AtomicUsize::new(0));
+    let dh = Arc::clone(&drained_hits);
+    let _pending = timer.timeout_cb(Duration::from_millis(30), move || {
+        dh.fetch_add(1, Ordering::SeqCst);
+    });
+    timer.drain().await;
+    tokio::time::advance(Duration::from_millis(50)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(drained_hits.load(Ordering::SeqCst), 0);
+
+    // Dropping TimerService allows already-scheduled timeout_cb to finish firing
+    let after_drop = Arc::new(AtomicUsize::new(0));
+    let ad = Arc::clone(&after_drop);
+    let drop_ctx = Context::new();
+    let drop_timer = TimerService::for_context(&drop_ctx);
+    let _keep = drop_timer.timeout_cb(Duration::from_millis(25), move || {
+        ad.fetch_add(1, Ordering::SeqCst);
+    });
+    drop(drop_timer);
+    tokio::time::advance(Duration::from_millis(30)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(after_drop.load(Ordering::SeqCst), 1);
+
+    drop_ctx.fiber().dispose().await.unwrap();
+    root.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn timeout_cb_scoped_caller_and_provider_disposal_drops_callbacks() {
+    struct DropCounter(Arc<AtomicUsize>);
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let provider = Context::new();
+    let caller_a = Context::new();
+    let caller_b = Context::new();
+    let base = Arc::new(TimerService::for_context(&provider));
+    let scoped_a = TimerService::from_scoped(&Scoped::new(
+        Arc::clone(&base),
+        provider.clone(),
+        caller_a.clone(),
+        caller_a.clone(),
+    ));
+    let scoped_b = TimerService::from_scoped(&Scoped::new(
+        Arc::clone(&base),
+        provider.clone(),
+        caller_b.clone(),
+        caller_b.clone(),
+    ));
+
+    let hits_a = Arc::new(AtomicUsize::new(0));
+    let hits_b = Arc::new(AtomicUsize::new(0));
+    let (ha, hb) = (Arc::clone(&hits_a), Arc::clone(&hits_b));
+    let _a = scoped_a.timeout_cb(Duration::from_millis(20), move || {
+        ha.fetch_add(1, Ordering::SeqCst);
+    });
+    let _b = scoped_b.timeout_cb(Duration::from_millis(20), move || {
+        hb.fetch_add(1, Ordering::SeqCst);
+    });
+
+    caller_a.fiber().dispose().await.unwrap();
+    tokio::time::advance(Duration::from_millis(25)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(hits_a.load(Ordering::SeqCst), 0);
+    assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+
+    // Disposing provider immediately drops queued callbacks without firing them
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let guard = DropCounter(Arc::clone(&dropped));
+    let hb2 = Arc::clone(&hits_b);
+    let _b2 = scoped_b.timeout_cb(Duration::from_secs(300), move || {
+        let _keep = &guard;
+        hb2.fetch_add(1, Ordering::SeqCst);
+    });
+    tokio::task::yield_now().await;
+    provider.fiber().dispose().await.unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+    caller_b.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_multithreaded_timeouts_and_timeout_cb_under_load() {
+    struct DropCounter(Arc<AtomicUsize>);
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let provider = Context::new();
+    let caller_a = Context::new();
+    let caller_b = Context::new();
+    let base = Arc::new(TimerService::for_context(&provider));
+    let scoped_a = TimerService::from_scoped(&Scoped::new(
+        Arc::clone(&base),
+        provider.clone(),
+        caller_a.clone(),
+        caller_a.clone(),
+    ));
+    let scoped_b = TimerService::from_scoped(&Scoped::new(
+        Arc::clone(&base),
+        provider.clone(),
+        caller_b.clone(),
+        caller_b.clone(),
+    ));
+
+    let rt = tokio::runtime::Handle::current();
+    let fired = Arc::new(AtomicUsize::new(0));
+    let cancelled_drops = Arc::new(AtomicUsize::new(0));
+    let done = Arc::new(Notify::new());
+    const THREADS: usize = 4;
+    const PER_THREAD_ACTIVE: usize = 50;
+    const PER_THREAD_CANCELLED: usize = 50;
+    const TOTAL_ACTIVE: usize = THREADS * PER_THREAD_ACTIVE;
+
+    // Schedule timeout_cb and timeout() concurrently across 4 OS threads (4 disjoint shards)
+    let mut os_threads = Vec::with_capacity(THREADS);
+    for _ in 0..THREADS {
+        let t = scoped_b.clone();
+        let rt = rt.clone();
+        let fired = Arc::clone(&fired);
+        let cancelled_drops = Arc::clone(&cancelled_drops);
+        let done = Arc::clone(&done);
+        os_threads.push(std::thread::spawn(move || {
+            let _enter = rt.enter();
+            let mut join_handles = Vec::with_capacity(20);
+            for i in 0..20 {
+                let t_fut = t.clone();
+                let d = if i % 2 == 0 {
+                    Duration::ZERO
+                } else {
+                    Duration::from_millis(1)
+                };
+                join_handles.push(rt.spawn(async move { t_fut.timeout(d).await }));
+            }
+            for _ in 0..PER_THREAD_CANCELLED {
+                let guard = DropCounter(Arc::clone(&cancelled_drops));
+                let f = Arc::clone(&fired);
+                let h = t.timeout_cb(Duration::from_secs(30), move || {
+                    let _g = &guard;
+                    f.fetch_add(1000, Ordering::SeqCst);
+                });
+                h.dispose();
+            }
+            for i in 0..PER_THREAD_ACTIVE {
+                let f = Arc::clone(&fired);
+                let done = Arc::clone(&done);
+                let _h = t.timeout_cb(Duration::from_millis((i % 5) as u64 + 1), move || {
+                    if f.fetch_add(1, Ordering::SeqCst) + 1 == TOTAL_ACTIVE {
+                        done.notify_waiters();
+                    }
+                });
+            }
+            join_handles
+        }));
+    }
+
+    // Spawn long scoped timeouts on caller_a and cancel via caller_a disposal
+    let mut cancelled_timeouts = Vec::with_capacity(16);
+    for _ in 0..16 {
+        let ta = scoped_a.clone();
+        cancelled_timeouts.push(tokio::spawn(async move {
+            ta.timeout(Duration::from_secs(30)).await
+        }));
+    }
+    tokio::task::yield_now().await;
+    caller_a.fiber().dispose().await.unwrap();
+    for jh in cancelled_timeouts {
+        assert_eq!(jh.await.unwrap(), Err(TimerError::Disposed));
+    }
+
+    let mut short_timeouts = Vec::new();
+    for th in os_threads {
+        short_timeouts.extend(th.join().unwrap());
+    }
+    for jh in short_timeouts {
+        assert_eq!(jh.await.unwrap(), Ok(()));
+    }
+
+    // All cancelled timeout_cb callbacks were dropped immediately on handle.dispose()
+    assert_eq!(
+        cancelled_drops.load(Ordering::SeqCst),
+        THREADS * PER_THREAD_CANCELLED
+    );
+
+    // Wait for all active timeout_cb callbacks to complete
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fired.load(Ordering::SeqCst) < TOTAL_ACTIVE {
+            let mut n = std::pin::pin!(done.notified());
+            n.as_mut().enable();
+            if fired.load(Ordering::SeqCst) >= TOTAL_ACTIVE {
+                break;
+            }
+            n.await;
+        }
+    })
+    .await
+    .expect("all concurrent timeout_cb callbacks should fire");
+    assert_eq!(fired.load(Ordering::SeqCst), TOTAL_ACTIVE);
+
+    // Provider disposal cancels remaining pending scoped_b timeouts
+    let long_b = {
+        let tb = scoped_b.clone();
+        tokio::spawn(async move { tb.timeout(Duration::from_secs(30)).await })
+    };
+    tokio::task::yield_now().await;
+    provider.fiber().dispose().await.unwrap();
+    assert_eq!(long_b.await.unwrap(), Err(TimerError::Disposed));
+    caller_b.fiber().dispose().await.unwrap();
+}

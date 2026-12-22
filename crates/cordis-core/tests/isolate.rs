@@ -25,7 +25,7 @@ impl EventKey for PingEvent {
 async fn does_not_expose_own_provisions_across_isolation_boundaries() {
     let root = Context::new();
     let fiber = root
-        .use_component(Component::new_async(|ctx| {
+        .use_component(Component::with_config_async::<(), _>(|ctx, _| {
             Box::pin(async move {
                 let isolated = ctx.isolate::<Foo>(None);
                 isolated
@@ -80,48 +80,51 @@ async fn does_not_inherit_injected_view_across_isolation_boundaries() {
     let results_cb = Arc::clone(&results);
 
     let fiber = root
-        .inject_async(["foo"], move |ctx| {
-            let results = Arc::clone(&results_cb);
-            Box::pin(async move {
-                let record = |c: &Context| match c.service::<Foo>() {
-                    Ok(svc) => svc.value.clone(),
-                    Err(err) => err.message,
-                };
+        .use_component(
+            Component::with_config_async::<(), _>(move |ctx, _| {
+                let results = Arc::clone(&results_cb);
+                Box::pin(async move {
+                    let record = |c: &Context| match c.service::<Foo>() {
+                        Ok(svc) => svc.value.clone(),
+                        Err(err) => err.message,
+                    };
 
-                let r1 = Arc::clone(&results);
-                let f1 = ctx
-                    .use_component(Component::new(move |c| {
-                        r1.lock().unwrap().push(record(&c));
-                        Ok(EffectOutput::None)
-                    }))
-                    .unwrap();
-                f1.await_active().await.unwrap();
+                    let r1 = Arc::clone(&results);
+                    let f1 = ctx
+                        .use_component(Component::new(move |c| {
+                            r1.lock().unwrap().push(record(&c));
+                            Ok(EffectOutput::None)
+                        }))
+                        .unwrap();
+                    f1.await_active().await.unwrap();
 
-                let r2 = Arc::clone(&results);
-                let f2 = ctx
-                    .isolate::<Foo>(None)
-                    .use_component(Component::new(move |c| {
-                        r2.lock().unwrap().push(record(&c));
-                        Ok(EffectOutput::None)
-                    }))
-                    .unwrap();
-                f2.await_active().await.unwrap();
+                    let r2 = Arc::clone(&results);
+                    let f2 = ctx
+                        .isolate::<Foo>(None)
+                        .use_component(Component::new(move |c| {
+                            r2.lock().unwrap().push(record(&c));
+                            Ok(EffectOutput::None)
+                        }))
+                        .unwrap();
+                    f2.await_active().await.unwrap();
 
-                // Pinning the same realm still derives an isolation boundary of its own.
-                let same_realm = ctx.realm_of("foo");
-                let r3 = Arc::clone(&results);
-                let f3 = ctx
-                    .isolate::<Foo>(same_realm)
-                    .use_component(Component::new(move |c| {
-                        r3.lock().unwrap().push(record(&c));
-                        Ok(EffectOutput::None)
-                    }))
-                    .unwrap();
-                f3.await_active().await.unwrap();
+                    // Pinning the same realm still derives an isolation boundary of its own.
+                    let same_realm = ctx.realm_of("foo");
+                    let r3 = Arc::clone(&results);
+                    let f3 = ctx
+                        .isolate::<Foo>(same_realm)
+                        .use_component(Component::new(move |c| {
+                            r3.lock().unwrap().push(record(&c));
+                            Ok(EffectOutput::None)
+                        }))
+                        .unwrap();
+                    f3.await_active().await.unwrap();
 
-                Ok(EffectOutput::None)
+                    Ok(EffectOutput::None)
+                })
             })
-        })
+            .with_inject(["foo"]),
+        )
         .unwrap();
 
     fiber.await_active().await.unwrap();

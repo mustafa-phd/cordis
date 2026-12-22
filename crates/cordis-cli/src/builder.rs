@@ -28,22 +28,10 @@ use crate::worker::{WatchDebouncer, run_in_process_with_env};
 type Result<T> = std::result::Result<T, BuildError>;
 
 /// Directory names excluded from source watching by default (including `"gen"` for C/C++ bindings).
+#[rustfmt::skip]
 pub const DEFAULT_IGNORED_WATCH_DIRS: &[&str] = &[
-    "target",
-    "node_modules",
-    ".git",
-    ".hg",
-    ".svn",
-    "dist",
-    "build",
-    "out",
-    "gen",
-    "__pycache__",
-    ".venv",
-    "venv",
-    ".mypy_cache",
-    ".pytest_cache",
-    ".ruff_cache",
+    "target", "node_modules", ".git", ".hg", ".svn", "dist", "build", "out",
+    "gen", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache", ".ruff_cache",
 ];
 const DANGEROUS_ENV: &str = "RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER LD_PRELOAD DYLD_INSERT_LIBRARIES PYTHONPATH PYTHONSTARTUP NODE_OPTIONS GOFLAGS CC CXX";
 
@@ -52,12 +40,10 @@ pub enum BuildError {
     Policy(PluginPolicyError),
     Message(String),
 }
+#[rustfmt::skip]
 impl fmt::Display for BuildError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Policy(e) => write!(f, "{e}"),
-            Self::Message(m) => f.write_str(m),
-        }
+        match self { Self::Policy(e) => write!(f, "{e}"), Self::Message(m) => f.write_str(m) }
     }
 }
 impl std::error::Error for BuildError {}
@@ -111,15 +97,12 @@ fn tget<'a>(v: &'a toml::Value, a: &str, b: &str) -> Option<&'a toml::Value> {
 pub fn detect_plugin_toolchain(dir: &Path) -> Option<PluginToolchain> {
     use PluginToolchain::*;
     let has = |f: &str| dir.join(f).is_file();
-    for (fs, tc) in [
-        (&["Cargo.toml"][..], Rust),
-        (&["go.mod"], Go),
-        (&["tsconfig.json"], Ts),
-        (
-            &["pyproject.toml", "app.py", "plugin.py", "main.py"],
-            Python,
-        ),
-    ] {
+    #[rustfmt::skip]
+    let by_file: &[(&[&str], PluginToolchain)] = &[
+        (&["Cargo.toml"], Rust), (&["go.mod"], Go), (&["tsconfig.json"], Ts),
+        (&["pyproject.toml", "app.py", "plugin.py", "main.py"], Python),
+    ];
+    for &(fs, tc) in by_file {
         if fs.iter().any(|f| has(f)) {
             return Some(tc);
         }
@@ -144,17 +127,12 @@ pub fn detect_plugin_toolchain(dir: &Path) -> Option<PluginToolchain> {
             C
         });
     }
-    [
-        (Cpp, &["cpp", "cc", "cxx"][..]),
-        (C, &["c"]),
-        (Ts, &["ts"]),
-        (Js, &["js", "mjs"]),
-        (Python, &["py"]),
-        (Go, &["go"]),
-    ]
-    .into_iter()
-    .find(|(_, l)| ext(l))
-    .map(|(tc, _)| tc)
+    #[rustfmt::skip]
+    let by_ext: &[(PluginToolchain, &[&str])] = &[
+        (Cpp, &["cpp", "cc", "cxx"]), (C, &["c"]), (Ts, &["ts"]),
+        (Js, &["js", "mjs"]), (Python, &["py"]), (Go, &["go"]),
+    ];
+    by_ext.iter().find(|(_, l)| ext(l)).map(|(tc, _)| *tc)
 }
 
 pub fn resolve_plugin_toolchain(cfg: Option<PluginToolchain>, dir: &Path) -> PluginToolchain {
@@ -217,15 +195,9 @@ pub fn preset_build_steps(
             };
             let mut step = vec![cc.to_string(), "--target=wasm32-wasip2".into()];
             if let Ok(sdk) = std::env::var("WASI_SDK_PATH") {
-                let b = PathBuf::from(sdk);
-                if b.join("bin").join(cc).is_file() {
-                    step[0] = b.join("bin").join(cc).to_string_lossy().into_owned();
-                }
-                if b.join("share/wasi-sysroot").is_dir() {
-                    step.push(format!(
-                        "--sysroot={}",
-                        b.join("share/wasi-sysroot").display()
-                    ));
+                let sysroot = PathBuf::from(sdk).join("share/wasi-sysroot");
+                if sysroot.is_dir() {
+                    step.push(format!("--sysroot={}", sysroot.display()));
                 }
             }
             if cpp {
@@ -297,25 +269,15 @@ pub fn matches_source_watch_path_with_filters(
     {
         return false;
     }
+    #[rustfmt::skip]
     let (names, exts): (&[&str], &[&str]) = match tc {
-        PluginToolchain::Auto | PluginToolchain::Rust => {
-            (&["Cargo.toml", "Cargo.lock"], &["rs", "toml", "wit"])
-        }
+        PluginToolchain::Auto | PluginToolchain::Rust => (&["Cargo.toml", "Cargo.lock"], &["rs", "toml", "wit"]),
         PluginToolchain::C => (&["CMakeLists.txt", "Makefile"], &["c", "h", "wit"]),
-        PluginToolchain::Cpp => (
-            &["CMakeLists.txt", "Makefile"],
-            &["cpp", "cc", "cxx", "hpp", "h", "wit"],
-        ),
+        PluginToolchain::Cpp => (&["CMakeLists.txt", "Makefile"], &["cpp", "cc", "cxx", "hpp", "h", "wit"]),
         PluginToolchain::Go => (&["go.mod", "go.sum"], &["go", "mod", "sum", "wit"]),
         PluginToolchain::Python => (&["pyproject.toml"], &["py", "toml", "wit"]),
-        PluginToolchain::Js => (
-            &["package.json", "tsconfig.json"],
-            &["js", "mjs", "cjs", "json", "wit"],
-        ),
-        PluginToolchain::Ts => (
-            &["package.json", "tsconfig.json"],
-            &["ts", "mts", "js", "json", "wit"],
-        ),
+        PluginToolchain::Js => (&["package.json", "tsconfig.json"], &["js", "mjs", "cjs", "json", "wit"]),
+        PluginToolchain::Ts => (&["package.json", "tsconfig.json"], &["ts", "mts", "js", "json", "wit"]),
     };
     let p = Path::new(t);
     if p.file_name()
@@ -422,7 +384,7 @@ pub fn validate_rust_plugin_source(dir: &Path, id: &str) -> Result<()> {
             .collect::<Result<_>>()?;
         if !pats.is_empty() {
             GlobMatcher::try_new(&pats).map_err(|e| pol(format!("invalid workspace glob: {e}")))?;
-            let fut = load_workspace_manifests(&root, Duration::from_secs(5));
+            let fut = load_workspace_manifests(&root, 1024 * 1024);
             let ws = match tokio::runtime::Handle::try_current() {
                 Ok(h) => tokio::task::block_in_place(|| h.block_on(fut)),
                 Err(_) => tokio::runtime::Builder::new_current_thread()
@@ -453,6 +415,40 @@ pub fn validate_rust_plugin_source(dir: &Path, id: &str) -> Result<()> {
                     inside(&root.join(dp), &format!("path dep `{name}`"))?;
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+#[rustfmt::skip]
+pub fn is_allowed_preset_compiler(program: &str) -> bool {
+    matches!(program, "cargo" | "tinygo" | "wit-bindgen-go" | "componentize-py" | "jco" | "esbuild" | "tsc" | "wit-bindgen" | "clang" | "clang++")
+}
+
+fn missing_toolchain_hint(program: &str) -> Option<&'static str> {
+    match program {
+        "jco" => Some("install `jco` on trusted host PATH (e.g. `npm i -g @bytecodealliance/jco`)"),
+        "esbuild" => Some("install `esbuild` on trusted host PATH"),
+        _ => None,
+    }
+}
+
+#[rustfmt::skip]
+pub fn validate_polyglot_plugin_source(spec: &ResolvedPluginBuild, steps: &[Vec<String>]) -> Result<()> {
+    let pol = |r: String| BuildError::Policy(PluginPolicyError { path: format!("{} ({})", spec.id, spec.source_dir.display()), reason: r });
+    for step in steps {
+        let Some(prog) = step.first() else { return Err(pol("preset build step cannot be empty".into())); };
+        if prog.contains('/') || prog.contains('\\') || !is_allowed_preset_compiler(prog) {
+            return Err(pol(format!("preset build command {prog:?} is not an allowed bare host compiler binary; set an explicit `build: [...]` in cordis.yml for custom tools")));
+        }
+    }
+    let root = std::fs::canonicalize(&spec.source_dir).map_err(|e| pol(format!("cannot canonicalize plugin source dir: {e}")))?;
+    if !root.is_dir() { return Err(pol("plugin source path is not a directory".into())); }
+    for rel in ["wit", "wit/world.wit", "cordis-plugin.wit", "wit/cordis-plugin.wit"] {
+        let cand = spec.source_dir.join(rel);
+        if std::fs::symlink_metadata(&cand).is_ok() {
+            let c = std::fs::canonicalize(&cand).map_err(|e| pol(format!("WIT path `{rel}` unreadable: {e}")))?;
+            if !c.starts_with(&root) { return Err(pol(format!("WIT path `{rel}` escapes plugin source directory"))); }
         }
     }
     Ok(())
@@ -546,8 +542,18 @@ pub async fn build_single_plugin_with_signing(
     cli_key: Option<Arc<MlDsa65SecretKey>>,
 ) -> Result<PluginBuildSuccess> {
     let start = Instant::now();
+    if spec.uses_preset_build {
+        validate_polyglot_plugin_source(spec, spec.command_steps())?;
+    }
     if spec.uses_default_cargo {
         validate_rust_plugin_source(&spec.source_dir, &spec.id)?;
+    }
+    if let Some(dir) = spec
+        .output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(dir).map_err(|e| bctx("create output dir", e))?;
     }
     for step in spec.command_steps() {
         let Some((prog, args)) = step.split_first() else {
@@ -559,11 +565,28 @@ pub async fn build_single_plugin_with_signing(
             for k in DANGEROUS_ENV.split_whitespace() {
                 cmd.env_remove(k);
             }
+            if matches!(prog.as_str(), "clang" | "clang++")
+                && let Ok(sdk) = std::env::var("WASI_SDK_PATH")
+            {
+                let bin = PathBuf::from(sdk).join("bin");
+                if bin.join(prog).is_file() {
+                    let mut ps = vec![bin];
+                    if let Some(p) = std::env::var_os("PATH") {
+                        ps.extend(std::env::split_paths(&p));
+                    }
+                    if let Ok(j) = std::env::join_paths(ps) {
+                        cmd.env("PATH", j);
+                    }
+                }
+            }
         }
-        let out = cmd
-            .output()
-            .await
-            .map_err(|e| bctx(&format!("spawn `{prog}`"), e))?;
+        let out = cmd.output().await.map_err(|e| {
+            let hint = (e.kind() == std::io::ErrorKind::NotFound)
+                .then(|| missing_toolchain_hint(prog))
+                .flatten()
+                .map_or(String::new(), |h| format!(" ({h})"));
+            bmsg(format!("spawn `{prog}`: {e}{hint}"))
+        })?;
         if !out.status.success() {
             return Err(bmsg(format!(
                 "plugin {:?} failed (`{prog}`): {}",

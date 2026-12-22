@@ -55,7 +55,7 @@ pub fn redact_config_value(v: &ConfigValue, reveal: bool) -> ConfigValue {
                 };
                 (k.clone(), rv)
             });
-            ConfigValue::Object(m.collect())
+            ConfigValue::object(m.collect::<Vec<_>>())
         }
         ConfigValue::Array(xs) => {
             ConfigValue::Array(xs.iter().map(|x| redact_config_value(x, false)).collect())

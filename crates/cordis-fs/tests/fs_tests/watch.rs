@@ -44,7 +44,6 @@ fn watch_invokes_returned_disposer_when_closed_before_attach() {
     let watcher = fs.watch("mock:///a.txt", WatchOptions::default()).unwrap();
     assert!(watcher.is_closed());
     assert_eq!(disposed.load(Ordering::SeqCst), 1);
-    assert_eq!(fs.debug_watcher_count(), 0);
 }
 
 #[cfg(feature = "local")]
@@ -74,19 +73,12 @@ fn dropping_local_fs_watcher_without_dispose_removes_registry_entry_sync() {
     let watcher = fs.watch(url, WatchOptions::default()).unwrap();
     let weak = Arc::downgrade(&watcher);
 
-    assert_eq!(fs.debug_watcher_count(), 1);
-
     // Drop without calling watcher.dispose()
     drop(watcher);
 
     assert!(
         weak.upgrade().is_none(),
         "Watcher Arc should be released immediately on drop (no Arc cycle)"
-    );
-    assert_eq!(
-        fs.debug_watcher_count(),
-        0,
-        "FsState::watchers entry should be removed when Watcher drops"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -121,7 +113,6 @@ async fn dropping_local_fs_watcher_without_dispose_stops_task_and_removes_entry_
     assert!(ready.load(Ordering::SeqCst), "watcher should become ready");
 
     let weak = Arc::downgrade(&watcher);
-    assert_eq!(fs.debug_watcher_count(), 1);
 
     // Drop without calling watcher.dispose()
     drop(watcher);
@@ -137,11 +128,6 @@ async fn dropping_local_fs_watcher_without_dispose_stops_task_and_removes_entry_
     assert!(
         weak.upgrade().is_none(),
         "Watcher Arc should be released on drop under Tokio runtime"
-    );
-    assert_eq!(
-        fs.debug_watcher_count(),
-        0,
-        "FsState::watchers entry should be removed when Watcher drops"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

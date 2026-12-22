@@ -1,7 +1,20 @@
-use crate::diagnostics::{Place, Timestamp, format_pending_details};
+//! Core error types for fibers, service access, config validation, and event dispatch.
+
+use crate::diagnostics::format_pending_details;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
+
+macro_rules! impl_msg_error {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl fmt::Display for $ty {
+                fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(&self.message) }
+            }
+            impl std::error::Error for $ty {}
+        )+
+    };
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -32,37 +45,6 @@ impl FiberErrorCode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FiberTimeoutDetails {
-    pub phase: String,
-    #[serde(default)]
-    pub timeout_ms: Option<u64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ErrorOrigin {
-    pub place: String,
-    pub timestamp: Timestamp,
-}
-
-impl ErrorOrigin {
-    #[track_caller]
-    fn capture() -> Box<Self> {
-        Box::new(Self {
-            place: Place::caller().to_string(),
-            timestamp: Timestamp::now(),
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct FiberErrorDetails {
-    #[serde(default)]
-    pub timeout: Option<FiberTimeoutDetails>,
-    #[serde(default)]
-    pub origin: Option<ErrorOrigin>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FiberError {
     pub code: FiberErrorCode,
     pub message: String,
@@ -71,12 +53,11 @@ pub struct FiberError {
     pub suggestions: Option<Box<BTreeMap<String, Vec<String>>>>,
     pub cycle: Option<Vec<String>>,
     #[serde(default)]
-    pub details: Option<Box<FiberErrorDetails>>,
+    timeout: Option<Box<(String, Option<u64>)>>,
 }
 
 impl FiberError {
-    #[track_caller]
-    fn base(code: FiberErrorCode, message: String, timeout: Option<FiberTimeoutDetails>) -> Self {
+    fn base(code: FiberErrorCode, message: String) -> Self {
         Self {
             code,
             message,
@@ -84,21 +65,18 @@ impl FiberError {
             component: None,
             suggestions: None,
             cycle: None,
-            details: Some(Box::new(FiberErrorDetails {
-                timeout,
-                origin: Some(*ErrorOrigin::capture()),
-            })),
+            timeout: None,
         }
     }
-
-    #[track_caller]
-    pub fn new(code: FiberErrorCode) -> Self {
-        Self::base(code, code.default_message().to_owned(), None)
+    methods! {
+        pub fn new(code: FiberErrorCode) -> Self => Self::base(code, code.default_message().to_owned());
+        pub fn stale_context(expected: u64, actual: u64) -> Self => Self::base(FiberErrorCode::StaleContext, format!("stale context: fiber is at generation {expected}, but context has generation {actual}"));
+        pub fn timeout(phase: &str) -> Self => Self { timeout: Some(Box::new((phase.to_owned(), None))), ..Self::base(FiberErrorCode::Timeout, format!("fiber {phase} timed out")) };
+        pub fn phase(&self) -> Option<&str> => self.timeout.as_ref().map(|t| t.0.as_str());
+        pub fn timeout_ms(&self) -> Option<u64> => self.timeout.as_ref().and_then(|t| t.1);
     }
-
-    #[track_caller]
     pub fn pending(missing: Vec<String>) -> Self {
-        let message = if missing.is_empty() {
+        let msg = if missing.is_empty() {
             FiberErrorCode::Pending.default_message().to_owned()
         } else {
             format!(
@@ -109,11 +87,9 @@ impl FiberError {
         };
         Self {
             missing: Some(missing),
-            ..Self::base(FiberErrorCode::Pending, message, None)
+            ..Self::base(FiberErrorCode::Pending, msg)
         }
     }
-
-    #[track_caller]
     pub fn pending_with_details(
         component: Option<String>,
         missing: Vec<String>,
@@ -121,7 +97,7 @@ impl FiberError {
         cycle: Option<Vec<String>>,
     ) -> Self {
         let prefix = match component.as_deref() {
-            Some(name) if !name.is_empty() => format!("fiber <{name}> is pending"),
+            Some(n) if !n.is_empty() => format!("fiber <{n}> is pending"),
             _ => FiberErrorCode::Pending.default_message().to_owned(),
         };
         let message = if missing.is_empty() {
@@ -137,71 +113,35 @@ impl FiberError {
             component,
             suggestions: Some(Box::new(suggestions)),
             cycle,
-            ..Self::base(FiberErrorCode::Pending, message, None)
+            ..Self::base(FiberErrorCode::Pending, message)
         }
     }
-
-    #[track_caller]
-    pub fn stale_context(expected: u64, actual: u64) -> Self {
-        Self::base(
-            FiberErrorCode::StaleContext,
-            format!(
-                "stale context: fiber is at generation {expected}, but context has generation {actual}"
-            ),
-            None,
-        )
-    }
-
-    #[track_caller]
-    pub fn timeout(phase: &str) -> Self {
-        Self::base(
-            FiberErrorCode::Timeout,
-            format!("fiber {phase} timed out"),
-            Some(FiberTimeoutDetails {
-                phase: phase.to_owned(),
-                timeout_ms: None,
-            }),
-        )
-    }
-
-    #[track_caller]
     pub fn timeout_with_details(
         component: Option<String>,
         phase: &str,
         timeout_ms: u64,
         missing: Option<Vec<String>>,
     ) -> Self {
-        let missing = missing.filter(|deps| !deps.is_empty());
+        let missing = missing.filter(|d| !d.is_empty());
         let base = match component.as_deref() {
-            Some(name) if !name.is_empty() => {
-                format!("fiber <{name}> {phase} timed out after {timeout_ms}ms")
+            Some(n) if !n.is_empty() => {
+                format!("fiber <{n}> {phase} timed out after {timeout_ms}ms")
             }
             _ => format!("fiber {phase} timed out after {timeout_ms}ms"),
         };
-        let message = match missing.as_deref() {
-            Some(deps) => format!("{base}: missing {}", deps.join(", ")),
-            None => base,
-        };
+        let message = missing.as_deref().map_or(base.clone(), |d| {
+            format!("{base}: missing {}", d.join(", "))
+        });
         Self {
             missing,
             component,
-            ..Self::base(
-                FiberErrorCode::Timeout,
-                message,
-                Some(FiberTimeoutDetails {
-                    phase: phase.to_owned(),
-                    timeout_ms: Some(timeout_ms),
-                }),
-            )
+            timeout: Some(Box::new((phase.to_owned(), Some(timeout_ms)))),
+            ..Self::base(FiberErrorCode::Timeout, message)
         }
     }
-
-    #[track_caller]
     pub fn circular_dependency(component: Option<String>, cycle: Vec<String>) -> Self {
         let prefix = match component.as_deref() {
-            Some(name) if !name.is_empty() => {
-                format!("circular dependency detected for fiber <{name}>")
-            }
+            Some(n) if !n.is_empty() => format!("circular dependency detected for fiber <{n}>"),
             _ => FiberErrorCode::CircularDependency
                 .default_message()
                 .to_owned(),
@@ -214,93 +154,29 @@ impl FiberError {
         Self {
             component,
             cycle: Some(cycle),
-            ..Self::base(FiberErrorCode::CircularDependency, message, None)
-        }
-    }
-
-    pub fn phase(&self) -> Option<&str> {
-        self.details
-            .as_deref()
-            .and_then(|d| d.timeout.as_ref())
-            .map(|t| t.phase.as_str())
-    }
-
-    pub fn timeout_ms(&self) -> Option<u64> {
-        self.details
-            .as_deref()
-            .and_then(|d| d.timeout.as_ref())
-            .and_then(|t| t.timeout_ms)
-    }
-
-    pub fn place(&self) -> Option<&str> {
-        self.details
-            .as_deref()
-            .and_then(|d| d.origin.as_ref())
-            .map(|o| o.place.as_str())
-    }
-
-    pub fn timestamp(&self) -> Option<Timestamp> {
-        self.details
-            .as_deref()
-            .and_then(|d| d.origin.as_ref())
-            .map(|o| o.timestamp)
-    }
-}
-
-impl fmt::Display for FiberError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.place() {
-            Some(place) => write!(f, "{} (at {place})", self.message),
-            None => f.write_str(&self.message),
+            ..Self::base(FiberErrorCode::CircularDependency, message)
         }
     }
 }
-
-impl std::error::Error for FiberError {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateSupersededError {
     pub message: String,
 }
-
+impl_default_new!(UpdateSupersededError);
 impl UpdateSupersededError {
-    pub fn new() -> Self {
-        Self {
-            message: "update superseded before it was accepted".to_owned(),
-        }
-    }
+    methods! { pub fn new() -> Self => Self { message: "update superseded before it was accepted".to_owned() }; }
 }
-
-impl Default for UpdateSupersededError {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl fmt::Display for UpdateSupersededError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for UpdateSupersededError {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValidationIssue {
     pub message: String,
     pub path: Vec<String>,
 }
-
 impl ValidationIssue {
-    pub fn new(message: impl Into<String>) -> Self {
-        Self::with_path(message, Vec::new())
-    }
-
-    pub fn with_path(message: impl Into<String>, path: Vec<String>) -> Self {
-        Self {
-            message: message.into(),
-            path,
-        }
+    methods! {
+        pub fn new(message: impl Into<String>) -> Self => Self { message: message.into(), path: Vec::new() };
+        pub fn with_path(message: impl Into<String>, path: Vec<String>) -> Self => Self { message: message.into(), path };
     }
 }
 
@@ -309,14 +185,10 @@ pub struct ValidationError {
     pub issues: Vec<ValidationIssue>,
     pub message: String,
 }
-
 impl ValidationError {
-    pub fn new(issues: Vec<ValidationIssue>) -> Self {
-        Self::with_prefix(issues, "invalid config")
-    }
-
+    methods! { pub fn new(issues: Vec<ValidationIssue>) -> Self => Self::with_prefix(issues, "invalid config"); }
     pub fn with_prefix(issues: Vec<ValidationIssue>, prefix: &str) -> Self {
-        let formatted: Vec<String> = issues
+        let lines: Vec<String> = issues
             .iter()
             .map(|i| {
                 if i.path.is_empty() {
@@ -327,19 +199,11 @@ impl ValidationError {
             })
             .collect();
         Self {
-            message: format!("{prefix}:\n{}", formatted.join("\n")),
+            message: format!("{prefix}:\n{}", lines.join("\n")),
             issues,
         }
     }
 }
-
-impl fmt::Display for ValidationError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for ValidationError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AccessErrorKind {
@@ -358,120 +222,35 @@ pub struct AccessError {
     pub kind: AccessErrorKind,
     pub service: String,
     pub message: String,
-    #[serde(default)]
-    pub origin: Option<Box<ErrorOrigin>>,
 }
 
-macro_rules! access_err_simple {
-    ($($fn_name:ident => $kind:ident, $fmt:literal);+ $(;)?) => {
-        $(
-            #[track_caller]
-            pub fn $fn_name(service: impl Into<String>) -> Self {
-                let s = service.into();
-                Self::make(AccessErrorKind::$kind, format!($fmt, s), s)
-            }
-        )+
+macro_rules! access_err_ctor {
+    ($($f:ident $(($a:ident : $t:ty))? => $k:ident, $fmt:literal);+ $(;)?) => {
+        $(pub fn $f(service: impl Into<String> $(, $a: $t)?) -> Self {
+            let s = service.into();
+            Self { kind: AccessErrorKind::$k, message: format!($fmt, s $(, $a)?), service: s }
+        })+
     };
 }
-
 impl AccessError {
-    #[track_caller]
-    fn make(kind: AccessErrorKind, message: String, service: String) -> Self {
-        Self {
-            kind,
-            service,
-            message,
-            origin: Some(ErrorOrigin::capture()),
-        }
-    }
-
-    access_err_simple! {
+    access_err_ctor! {
         not_injected => NotInjected, "cannot get property \"{}\" without inject";
         inactive_context => InactiveContext, "cannot get required service \"{}\" in inactive context";
         not_provided => NotProvided, "service \"{}\" is not provided";
         cannot_set_without_provide => CannotSetWithoutProvide, "cannot set property \"{}\" without provide";
         cannot_set_in_multiple_fibers => CannotSetInMultipleFibers, "cannot set property \"{}\" in multiple fibers";
-    }
-
-    #[track_caller]
-    pub fn already_declared(service: impl Into<String>, existing_kind: &str) -> Self {
-        let s = service.into();
-        Self::make(
-            AccessErrorKind::AlreadyDeclared,
-            format!("property \"{s}\" is already declared as {existing_kind}"),
-            s,
-        )
-    }
-
-    #[track_caller]
-    pub fn already_registered(service: impl Into<String>, owner_fiber: &str) -> Self {
-        let s = service.into();
-        Self::make(
-            AccessErrorKind::AlreadyRegistered,
-            format!("service \"{s}\" has been registered at <{owner_fiber}>"),
-            s,
-        )
-    }
-
-    #[track_caller]
-    pub fn already_registered_at(
-        service: impl Into<String>,
-        owner_fiber: &str,
-        prior_place: Place,
-        prior_registered_at: Timestamp,
-    ) -> Self {
-        let s = service.into();
-        Self::make(
-            AccessErrorKind::AlreadyRegistered,
-            format!(
-                "service \"{s}\" has been registered at <{owner_fiber}> ({prior_place}, {prior_registered_at})"
-            ),
-            s,
-        )
-    }
-
-    #[track_caller]
-    pub fn type_mismatch(service: impl Into<String>, expected: &'static str) -> Self {
-        let s = service.into();
-        Self::make(
-            AccessErrorKind::TypeMismatch,
-            format!("service \"{s}\" does not match expected type `{expected}`"),
-            s,
-        )
-    }
-
-    pub fn with_place(mut self, place: Place) -> Self {
-        match self.origin.as_deref_mut() {
-            Some(origin) => origin.place = place.to_string(),
-            None => {
-                self.origin = Some(Box::new(ErrorOrigin {
-                    place: place.to_string(),
-                    timestamp: Timestamp::now(),
-                }));
-            }
-        }
-        self
-    }
-
-    pub fn place(&self) -> Option<&str> {
-        self.origin.as_deref().map(|o| o.place.as_str())
-    }
-
-    pub fn timestamp(&self) -> Option<Timestamp> {
-        self.origin.as_deref().map(|o| o.timestamp)
+        already_declared(kind: &str) => AlreadyDeclared, "property \"{}\" is already declared as {}";
+        already_registered(owner: &str) => AlreadyRegistered, "service \"{}\" has been registered at <{}>";
+        type_mismatch(expected: &'static str) => TypeMismatch, "service \"{}\" does not match expected type `{}`";
     }
 }
 
-impl fmt::Display for AccessError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.place() {
-            Some(place) => write!(f, "{} (at {place})", self.message),
-            None => f.write_str(&self.message),
-        }
-    }
-}
-
-impl std::error::Error for AccessError {}
+impl_msg_error!(
+    FiberError,
+    UpdateSupersededError,
+    ValidationError,
+    AccessError
+);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AggregateError {
@@ -479,19 +258,16 @@ pub struct AggregateError {
     pub errors: Vec<String>,
     pub message: String,
 }
-
 impl AggregateError {
     pub fn new(event: impl Into<String>, errors: Vec<String>) -> Self {
         let event = event.into();
-        let message = format!("one or more listeners of event \"{event}\" failed");
         Self {
+            message: format!("one or more listeners of event \"{event}\" failed"),
             event,
             errors,
-            message,
         }
     }
 }
-
 impl fmt::Display for AggregateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)?;
@@ -504,11 +280,10 @@ impl fmt::Display for AggregateError {
         Ok(())
     }
 }
-
 impl std::error::Error for AggregateError {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum CoreError {
+pub enum CoreErrorKind {
     Fiber(FiberError),
     UpdateSuperseded(UpdateSupersededError),
     Validation(ValidationError),
@@ -518,86 +293,44 @@ pub enum CoreError {
     Panic(String),
     Custom(String),
 }
+impl fmt::Display for CoreErrorKind {
+    methods! { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result => match self { Self::Fiber(e) => e.fmt(f), Self::UpdateSuperseded(e) => e.fmt(f), Self::Validation(e) => e.fmt(f), Self::Access(e) => e.fmt(f), Self::Aggregate(e) => e.fmt(f), Self::Aborted => f.write_str("operation aborted"), Self::Panic(m) | Self::Custom(m) => f.write_str(m) }; }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CoreError(Box<CoreErrorKind>);
 
 impl CoreError {
-    #[track_caller]
-    pub fn custom(msg: impl Into<String>) -> Self {
-        let place = Place::caller();
-        let _at = Timestamp::now();
-        Self::Custom(format!("{} (at {place})", msg.into()))
+    methods! {
+        pub fn new(kind: CoreErrorKind) -> Self => Self(Box::new(kind));
+        pub fn kind(&self) -> &CoreErrorKind => &self.0;
+        pub fn into_kind(self) -> CoreErrorKind => *self.0;
+        pub fn aborted() -> Self => Self::new(CoreErrorKind::Aborted);
+        pub fn custom(msg: impl Into<String>) -> Self => Self::new(CoreErrorKind::Custom(msg.into()));
     }
-
-    #[track_caller]
-    pub fn from_panic(payload: Box<dyn std::any::Any + Send>, context: &str) -> Self {
-        let place = Place::caller();
-        let _at = Timestamp::now();
-        let detail = payload
+    pub fn from_panic(payload: Box<dyn std::any::Any + Send>, ctx: &str) -> Self {
+        let d = payload
             .downcast_ref::<&str>()
             .map(|s| (*s).to_owned())
             .or_else(|| payload.downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "non-string panic payload".to_owned());
-        Self::Panic(format!("{context} panicked: {detail} (at {place})"))
-    }
-
-    pub fn place(&self) -> Option<&str> {
-        match self {
-            Self::Fiber(err) => err.place(),
-            Self::Access(err) => err.place(),
-            Self::Panic(msg) | Self::Custom(msg) => msg
-                .rsplit_once(" (at ")
-                .and_then(|(_, rest)| rest.strip_suffix(')')),
-            _ => None,
-        }
-    }
-
-    pub fn timestamp(&self) -> Option<Timestamp> {
-        match self {
-            Self::Fiber(err) => err.timestamp(),
-            Self::Access(err) => err.timestamp(),
-            _ => None,
-        }
+        Self::new(CoreErrorKind::Panic(format!("{ctx} panicked: {d}")))
     }
 }
-
-macro_rules! impl_core_from {
-    ($($ty:ty => $var:ident),+ $(,)?) => {
-        $(
-            impl From<$ty> for CoreError {
-                fn from(value: $ty) -> Self {
-                    Self::$var(value)
-                }
-            }
-        )+
-    };
+impl std::ops::Deref for CoreError {
+    type Target = CoreErrorKind;
+    methods! { fn deref(&self) -> &Self::Target => &self.0; }
 }
-
-impl_core_from!(
-    FiberError => Fiber,
-    UpdateSupersededError => UpdateSuperseded,
-    ValidationError => Validation,
-    AccessError => Access,
-    AggregateError => Aggregate,
-    String => Custom,
-);
-
+impl From<CoreErrorKind> for CoreError {
+    methods! { fn from(kind: CoreErrorKind) -> Self => Self::new(kind); }
+}
+macro_rules! impl_core_from { ($($ty:ty => $var:ident),+ $(,)?) => { $(impl From<$ty> for CoreError { fn from(v: $ty) -> Self { Self::new(CoreErrorKind::$var(v)) } })+ }; }
+impl_core_from!(FiberError => Fiber, UpdateSupersededError => UpdateSuperseded, ValidationError => Validation, AccessError => Access, AggregateError => Aggregate, String => Custom);
 impl From<&str> for CoreError {
-    fn from(value: &str) -> Self {
-        Self::Custom(value.to_owned())
-    }
+    methods! { fn from(v: &str) -> Self => Self::custom(v); }
 }
-
 impl fmt::Display for CoreError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Fiber(e) => e.fmt(f),
-            Self::UpdateSuperseded(e) => e.fmt(f),
-            Self::Validation(e) => e.fmt(f),
-            Self::Access(e) => e.fmt(f),
-            Self::Aggregate(e) => e.fmt(f),
-            Self::Aborted => f.write_str("operation aborted"),
-            Self::Panic(msg) | Self::Custom(msg) => f.write_str(msg),
-        }
-    }
+    methods! { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result => self.0.fmt(f); }
 }
-
 impl std::error::Error for CoreError {}

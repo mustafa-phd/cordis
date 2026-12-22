@@ -21,10 +21,10 @@ pub fn normalize_config_keys(v: &ConfigValue) -> ConfigValue {
         ConfigValue::Array(xs) => {
             ConfigValue::Array(xs.iter().map(normalize_config_keys).collect())
         }
-        ConfigValue::Object(es) => ConfigValue::Object(
+        ConfigValue::Object(es) => ConfigValue::object(
             es.iter()
                 .map(|(k, v)| (camel_to_snake(k), normalize_config_keys(v)))
-                .collect(),
+                .collect::<Vec<_>>(),
         ),
         other => other.clone(),
     }
@@ -296,12 +296,11 @@ pub fn extract_plugin_builds(
                         .or(name)
                         .unwrap_or("<plugin>")
                         .to_string();
-                    let cfg =
-                        PluginBuildConfig::deserialize(&normalize_config_keys(v)).map_err(|e| {
-                            PluginPolicyError {
-                                path,
-                                reason: e.to_string(),
-                            }
+                    let cfg = normalize_config_keys(v)
+                        .extract::<PluginBuildConfig>()
+                        .map_err(|e| PluginPolicyError {
+                            path,
+                            reason: e.to_string(),
                         })?;
                     cfg.validate()?;
                     out.push(cfg);

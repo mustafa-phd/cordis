@@ -1,1256 +1,343 @@
-pub(crate) fn unescape_glob(segment: &str) -> String {
-    let mut out = String::with_capacity(segment.len());
-    let mut chars = segment.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(next) = chars.next() {
-                out.push(next);
-            }
-        } else {
-            out.push(c);
-        }
+macro_rules! items {
+    ($($i:item)*) => { $($i)* };
+}
+
+items! {
+    pub(crate) fn unescape_glob(s: &str) -> String {
+        let (mut out, mut cs) = (String::with_capacity(s.len()), s.chars());
+        while let Some(c) = cs.next() { out.push(if c == '\\' { cs.next().unwrap_or('\\') } else { c }); }
+        out
     }
-    out
+    pub(crate) fn norm_rel(raw: &str) -> Option<Vec<&str>> {
+        if raw.starts_with('/') { return None; }
+        let mut segs = Vec::new();
+        for s in raw.split('/') {
+            if s == ".." { segs.pop()?; } else if !s.is_empty() && s != "." { segs.push(s); }
+        }
+        Some(segs)
+    }
 }
 
 pub mod glob {
     use std::collections::HashSet;
     use std::fmt;
 
-    pub const MAX_PATTERN_BYTES: usize = 4096;
-    pub const MAX_BRACE_DEPTH: usize = 16;
-    pub const MAX_AUTOMATON_STATES: usize = 4096;
-    const STACK_STATE_LIMIT: usize = 512;
-    const STACK_WORDS: usize = STACK_STATE_LIMIT / 64;
+    const MAX_BRACE_DEPTH: usize = 16;
+    const MAX_EXPANDED: usize = 4096;
 
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub enum GlobError {
-        PatternTooLong { len: usize, max: usize },
-        MaxBraceDepthExceeded { depth: usize, max: usize },
-        MaxStatesExceeded { states: usize, max: usize },
-    }
-
-    impl fmt::Display for GlobError {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            match self {
-                Self::PatternTooLong { len, max } => {
-                    write!(f, "glob pattern length {len} exceeds maximum {max} bytes")
-                }
-                Self::MaxBraceDepthExceeded { depth, max } => {
-                    write!(f, "glob brace nesting depth {depth} exceeds maximum {max}")
-                }
-                Self::MaxStatesExceeded { states, max } => {
-                    write!(
-                        f,
-                        "compiled glob automaton size {states} exceeds maximum {max} states"
-                    )
+    items! {
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub enum GlobError {
+            UnclosedBracket { pattern: String },
+            UnclosedBrace { pattern: String },
+            NestedBraceTooDeep { pattern: String, max_depth: usize },
+            PatternTooComplex { pattern: String, max_states: usize },
+        }
+        impl fmt::Display for GlobError {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                match self {
+                    Self::UnclosedBracket { pattern } => write!(f, "unclosed '[' in {pattern:?}"),
+                    Self::UnclosedBrace { pattern } => write!(f, "unclosed '{{' in {pattern:?}"),
+                    Self::NestedBraceTooDeep { pattern, max_depth } => write!(f, "brace depth > {max_depth} in {pattern:?}"),
+                    Self::PatternTooComplex { pattern, max_states } => write!(f, "glob {pattern:?} exceeds cap {max_states}"),
                 }
             }
         }
-    }
-    impl std::error::Error for GlobError {}
+        impl std::error::Error for GlobError {}
 
-    #[derive(Debug, Clone)]
-    enum GlobSegment {
-        Globstar,
-        Literal(String),
-        Pattern(String),
-    }
-
-    #[derive(Debug, Clone)]
-    pub struct GlobPattern {
-        segments: Vec<GlobSegment>,
-    }
-
-    impl GlobPattern {
-        pub fn compile(pattern: &str) -> Self {
-            let mut segments = Vec::new();
-            for seg in pattern.split('/') {
-                if seg == "**" {
-                    if !matches!(segments.last(), Some(GlobSegment::Globstar)) {
-                        segments.push(GlobSegment::Globstar);
-                    }
-                } else if let Some(lit) = static_literal(seg) {
-                    segments.push(GlobSegment::Literal(lit));
-                } else {
-                    segments.push(GlobSegment::Pattern(seg.to_owned()));
-                }
-            }
-            Self { segments }
-        }
-
-        pub fn matches(&self, path: &str) -> bool {
-            match_segments(&self.segments, path)
-        }
-    }
-
-    #[derive(Debug, Clone, Default)]
-    pub struct GlobMatcher {
-        literals: HashSet<String>,
-        nfa: Option<GlobNfa>,
-    }
-
-    impl GlobMatcher {
-        pub fn try_new(raw_patterns: &[String]) -> Result<Self, GlobError> {
-            let mut literals = HashSet::new();
-            let mut builder = NfaBuilder::new();
-            let mut root = None;
-            for raw in raw_patterns {
-                if let Some(entry) = compile_pattern_into(raw, &mut literals, &mut builder)? {
-                    root = Some(match root {
-                        None => entry,
-                        Some(prev) => builder.add_state(State::Split(prev, entry))?,
-                    });
-                }
-            }
-            Ok(Self {
-                literals,
-                nfa: builder.finish(root),
-            })
-        }
-
-        pub fn new(raw_patterns: &[String]) -> Self {
-            let mut literals = HashSet::new();
-            let mut builder = NfaBuilder::new();
-            let mut root = None;
-            for raw in raw_patterns {
-                let (saved_states, saved_classes) = (builder.states.len(), builder.classes.len());
-                let res =
-                    compile_pattern_into(raw, &mut literals, &mut builder).and_then(|e| {
-                        match (root, e) {
-                            (None, Some(entry)) => Ok(Some(entry)),
-                            (Some(prev), Some(entry)) => {
-                                Ok(Some(builder.add_state(State::Split(prev, entry))?))
-                            }
-                            (_, None) => Ok(root),
-                        }
-                    });
-                match res {
-                    Ok(next_root) => root = next_root,
-                    Err(_) => {
-                        builder.states.truncate(saved_states);
-                        builder.classes.truncate(saved_classes);
-                    }
-                }
-            }
-            Self {
-                literals,
-                nfa: builder.finish(root),
-            }
-        }
-
-        pub fn is_match(&self, path: &str) -> bool {
-            if self.literals.is_empty() && self.nfa.is_none() {
-                return false;
-            }
-            let normalized = path.trim_start_matches('/');
-            if normalized.is_empty() {
-                return false;
-            }
-            self.literals.contains(normalized)
-                || self
-                    .nfa
-                    .as_ref()
-                    .is_some_and(|nfa| nfa.is_match(normalized))
-        }
-
-        #[doc(hidden)]
-        pub fn debug_has_nfa(&self) -> bool {
-            self.nfa.is_some()
-        }
-
-        #[doc(hidden)]
-        pub fn debug_literal_count(&self) -> usize {
-            self.literals.len()
-        }
-    }
-
-    fn static_literal(segment: &str) -> Option<String> {
-        let mut out = String::with_capacity(segment.len());
-        let mut chars = segment.chars();
-        while let Some(c) = chars.next() {
-            match c {
-                '\\' => out.push(chars.next()?),
-                '*' | '?' | '[' => return None,
-                _ => out.push(c),
-            }
-        }
-        Some(out)
-    }
-
-    #[inline]
-    fn next_segment(path: &str, pos: usize) -> (&str, Option<usize>) {
-        match path[pos..].find('/') {
-            Some(rel) => (&path[pos..pos + rel], Some(pos + rel + 1)),
-            None => (&path[pos..], None),
-        }
-    }
-
-    fn match_segments(pat: &[GlobSegment], path: &str) -> bool {
-        let (mut pi, mut pos, mut star_pi, mut star_pos) = (0, Some(0), None, None);
-        while let Some(cur_pos) = pos {
-            if pi < pat.len() {
-                match &pat[pi] {
-                    GlobSegment::Globstar => {
-                        while pi < pat.len() && matches!(pat[pi], GlobSegment::Globstar) {
-                            pi += 1;
-                        }
-                        if pi == pat.len() {
-                            return true;
-                        }
-                        star_pi = Some(pi);
-                        star_pos = Some(cur_pos);
-                        continue;
-                    }
-                    GlobSegment::Literal(lit) => {
-                        let (seg, next_pos) = next_segment(path, cur_pos);
-                        if lit == seg {
-                            pi += 1;
-                            pos = next_pos;
-                            continue;
-                        }
-                    }
-                    GlobSegment::Pattern(seg_pat) => {
-                        let (seg, next_pos) = next_segment(path, cur_pos);
-                        if match_segment(seg_pat, seg) {
-                            pi += 1;
-                            pos = next_pos;
-                            continue;
-                        }
-                    }
-                }
-            }
-            if let (Some(sp), Some(spos)) = (star_pi, star_pos) {
-                let (_, next_star_pos) = next_segment(path, spos);
-                star_pos = next_star_pos;
-                pos = next_star_pos;
-                pi = sp;
-            } else {
-                return false;
-            }
-        }
-        while pi < pat.len() && matches!(pat[pi], GlobSegment::Globstar) {
-            pi += 1;
-        }
-        pi == pat.len()
-    }
-
-    #[inline]
-    fn match_segment(pattern: &str, text: &str) -> bool {
-        if pattern.is_ascii() && text.is_ascii() {
-            match_segment_ascii(pattern.as_bytes(), text.as_bytes())
-        } else {
-            match_segment_utf8(pattern, text)
-        }
-    }
-
-    fn match_segment_ascii(p: &[u8], t: &[u8]) -> bool {
-        let (mut pi, mut ti, mut star_pi, mut star_ti) = (0, 0, None, 0);
-        while ti < t.len() {
-            if pi < p.len() {
-                match p[pi] {
-                    b'*' => {
-                        while pi < p.len() && p[pi] == b'*' {
-                            pi += 1;
-                        }
-                        if pi == p.len() {
-                            return true;
-                        }
-                        star_pi = Some(pi);
-                        star_ti = ti;
-                        continue;
-                    }
-                    b'?' => {
-                        pi += 1;
-                        ti += 1;
-                        continue;
-                    }
-                    b'\\' if pi + 1 < p.len() && p[pi + 1] == t[ti] => {
-                        pi += 2;
-                        ti += 1;
-                        continue;
-                    }
-                    b'[' => match match_bracket_ascii(&p[pi + 1..], t[ti]) {
-                        Some((true, consumed)) => {
-                            pi = pi + 1 + consumed;
-                            ti += 1;
-                            continue;
-                        }
-                        Some((false, _)) => {}
-                        None if t[ti] == b'[' => {
-                            pi += 1;
-                            ti += 1;
-                            continue;
-                        }
-                        None => {}
-                    },
-                    pc if pc == t[ti] => {
-                        pi += 1;
-                        ti += 1;
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(sp) = star_pi {
-                star_ti += 1;
-                ti = star_ti;
-                pi = sp;
-            } else {
-                return false;
-            }
-        }
-        while pi < p.len() && p[pi] == b'*' {
-            pi += 1;
-        }
-        pi == p.len()
-    }
-
-    fn match_bracket_ascii(p: &[u8], ch: u8) -> Option<(bool, usize)> {
-        let negated = matches!(*p.first()?, b'!' | b'^');
-        let (mut i, mut matched, mut has_item) = (usize::from(negated), false, false);
-        while i < p.len() {
-            let c = p[i];
-            if c == b']' && has_item {
-                return Some((if negated { !matched } else { matched }, i + 1));
-            }
-            has_item = true;
-            if i + 2 < p.len() && p[i + 1] == b'-' && p[i + 2] != b']' {
-                if c <= ch && ch <= p[i + 2] {
-                    matched = true;
-                }
-                i += 3;
-            } else {
-                if c == ch {
-                    matched = true;
-                }
-                i += 1;
-            }
-        }
-        None
-    }
-
-    fn match_segment_utf8(pattern: &str, text: &str) -> bool {
-        let p_bytes = pattern.as_bytes();
-        let (mut pi, mut ti, mut star_pi, mut star_ti) = (0, 0, None, 0);
-        while ti < text.len() {
-            if pi < pattern.len() {
-                let pc = pattern[pi..].chars().next().expect("valid utf-8 boundary");
-                let tc = text[ti..].chars().next().expect("valid utf-8 boundary");
-                match pc {
-                    '*' => {
-                        while pi < pattern.len() && p_bytes[pi] == b'*' {
-                            pi += 1;
-                        }
-                        if pi == pattern.len() {
-                            return true;
-                        }
-                        star_pi = Some(pi);
-                        star_ti = ti;
-                        continue;
-                    }
-                    '?' => {
-                        pi += 1;
-                        ti += tc.len_utf8();
-                        continue;
-                    }
-                    '\\' => {
-                        if let Some(esc) = pattern[pi + 1..].chars().next()
-                            && esc == tc
-                        {
-                            pi = pi + 1 + esc.len_utf8();
-                            ti += tc.len_utf8();
-                            continue;
-                        }
-                    }
-                    '[' => match parse_bracket(&pattern[pi + 1..]) {
-                        Some((class, consumed)) if class.matches(tc) => {
-                            pi = pi + 1 + consumed;
-                            ti += tc.len_utf8();
-                            continue;
-                        }
-                        Some(_) => {}
-                        None if tc == '[' => {
-                            pi += 1;
-                            ti += 1;
-                            continue;
-                        }
-                        None => {}
-                    },
-                    _ if pc == tc => {
-                        pi += pc.len_utf8();
-                        ti += tc.len_utf8();
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(sp) = star_pi {
-                let tc = text[star_ti..]
-                    .chars()
-                    .next()
-                    .expect("valid utf-8 boundary");
-                star_ti += tc.len_utf8();
-                ti = star_ti;
-                pi = sp;
-            } else {
-                return false;
-            }
-        }
-        while pi < pattern.len() && p_bytes[pi] == b'*' {
-            pi += 1;
-        }
-        pi == pattern.len()
-    }
-
-    #[derive(Debug, Clone)]
-    enum BraceNode {
-        Raw(String),
-        Alt(Vec<Vec<BraceNode>>),
-    }
-
-    struct BraceFrame {
-        before: Vec<BraceNode>,
-        alts: Vec<Vec<BraceNode>>,
-    }
-
-    fn flush_raw(buf: &mut String, cur: &mut Vec<BraceNode>) {
-        if !buf.is_empty() {
-            cur.push(BraceNode::Raw(std::mem::take(buf)));
-        }
-    }
-
-    fn coalesce_raw(nodes: Vec<BraceNode>) -> Vec<BraceNode> {
-        let mut out: Vec<BraceNode> = Vec::with_capacity(nodes.len());
-        for node in nodes {
-            match node {
-                BraceNode::Raw(s) => {
-                    if let Some(BraceNode::Raw(prev)) = out.last_mut() {
-                        prev.push_str(&s);
-                    } else if !s.is_empty() {
-                        out.push(BraceNode::Raw(s));
-                    }
-                }
-                BraceNode::Alt(alts) => {
-                    out.push(BraceNode::Alt(alts.into_iter().map(coalesce_raw).collect()));
-                }
-            }
-        }
-        out
-    }
-
-    fn parse_braces(pattern: &str) -> Result<Vec<BraceNode>, GlobError> {
-        let mut stack: Vec<BraceFrame> = Vec::new();
-        let mut current: Vec<BraceNode> = Vec::new();
-        let mut raw_buf = String::new();
-        let mut chars = pattern.chars();
-        while let Some(c) = chars.next() {
-            match c {
-                '\\' => {
-                    raw_buf.push('\\');
-                    if let Some(next) = chars.next() {
-                        raw_buf.push(next);
-                    }
-                }
-                '{' => {
-                    if stack.len() >= MAX_BRACE_DEPTH {
-                        return Err(GlobError::MaxBraceDepthExceeded {
-                            depth: stack.len() + 1,
-                            max: MAX_BRACE_DEPTH,
-                        });
-                    }
-                    flush_raw(&mut raw_buf, &mut current);
-                    stack.push(BraceFrame {
-                        before: std::mem::take(&mut current),
-                        alts: Vec::new(),
-                    });
-                }
-                ',' if !stack.is_empty() => {
-                    flush_raw(&mut raw_buf, &mut current);
-                    if let Some(frame) = stack.last_mut() {
-                        frame.alts.push(std::mem::take(&mut current));
-                    }
-                }
-                '}' if !stack.is_empty() => {
-                    flush_raw(&mut raw_buf, &mut current);
-                    if let Some(mut frame) = stack.pop() {
-                        frame.alts.push(std::mem::take(&mut current));
-                        current = frame.before;
-                        current.push(BraceNode::Alt(frame.alts));
-                    }
-                }
-                _ => raw_buf.push(c),
-            }
-        }
-        flush_raw(&mut raw_buf, &mut current);
-        while let Some(frame) = stack.pop() {
-            let mut rebuilt = frame.before;
-            rebuilt.push(BraceNode::Raw("{".into()));
-            for alt in frame.alts {
-                rebuilt.extend(alt);
-                rebuilt.push(BraceNode::Raw(",".into()));
-            }
-            rebuilt.extend(current);
-            current = rebuilt;
-        }
-        Ok(coalesce_raw(current))
-    }
-
-    fn trim_leading_slashes(nodes: &mut Vec<BraceNode>) {
-        while !nodes.is_empty() {
-            match &mut nodes[0] {
-                BraceNode::Raw(s) => {
-                    let trimmed = s.trim_start_matches('/');
-                    if trimmed.is_empty() {
-                        nodes.remove(0);
-                    } else {
-                        if trimmed.len() != s.len() {
-                            *s = trimmed.to_owned();
-                        }
-                        break;
-                    }
-                }
-                BraceNode::Alt(alts) => {
-                    for alt in alts.iter_mut() {
-                        trim_leading_slashes(alt);
-                    }
-                    break;
-                }
-            }
-        }
-    }
-
-    fn try_extract_literal(nodes: &[BraceNode]) -> Option<String> {
-        match nodes {
-            [] => Some(String::new()),
-            [BraceNode::Raw(s)] => static_literal(s),
-            _ => None,
-        }
-    }
-
-    #[derive(Debug, Clone)]
-    struct CharClass {
-        negated: bool,
-        ranges: Vec<(char, char)>,
-    }
-
-    impl CharClass {
-        #[inline]
-        fn matches(&self, ch: char) -> bool {
-            let found = self.ranges.iter().any(|&(lo, hi)| lo <= ch && ch <= hi);
-            if self.negated { !found } else { found }
-        }
-    }
-
-    fn parse_bracket(p: &str) -> Option<(CharClass, usize)> {
-        let mut chars = p.char_indices().peekable();
-        let negated = matches!(chars.peek()?.1, '!' | '^');
-        if negated {
-            chars.next();
-        }
-        let mut ranges = Vec::new();
-        let mut has_item = false;
-        while let Some((idx, c)) = chars.next() {
-            if c == ']' && has_item {
-                return Some((CharClass { negated, ranges }, idx + 1));
-            }
-            has_item = true;
-            let mut look = chars.clone();
-            if let (Some((_, '-')), Some((_, end))) = (look.next(), look.next())
-                && end != ']'
-            {
-                ranges.push((c, end));
-                chars.next();
-                chars.next();
-            } else {
-                ranges.push((c, c));
-            }
-        }
-        None
-    }
-
-    #[derive(Debug, Clone)]
-    enum Token {
-        Slash,
-        Globstar,
-        Star,
-        AnyNonSlash,
-        Char(char),
-        Class(CharClass),
-        Dead,
-    }
-
-    fn tokenize_raw(s: &str, at_seg_start: bool, at_end: bool) -> Vec<Token> {
-        let parts: Vec<&str> = s.split('/').collect();
-        let num_parts = parts.len();
-        let mut tokens = Vec::new();
-        for (idx, seg) in parts.into_iter().enumerate() {
-            if idx > 0 {
-                tokens.push(Token::Slash);
-            }
-            if seg == "**" && (idx > 0 || at_seg_start) && (idx + 1 < num_parts || at_end) {
-                if tokens.len() >= 2
-                    && matches!(tokens[tokens.len() - 1], Token::Slash)
-                    && matches!(tokens[tokens.len() - 2], Token::Globstar)
-                {
-                    tokens.pop();
-                } else {
-                    tokens.push(Token::Globstar);
-                }
-                continue;
-            }
-            let mut pos = 0;
-            while pos < seg.len() {
-                let c = seg[pos..].chars().next().expect("valid utf-8 boundary");
-                match c {
-                    '*' => {
-                        while pos < seg.len() && seg.as_bytes()[pos] == b'*' {
-                            pos += 1;
-                        }
-                        tokens.push(Token::Star);
-                    }
-                    '?' => {
-                        pos += 1;
-                        tokens.push(Token::AnyNonSlash);
-                    }
-                    '\\' => {
-                        pos += 1;
-                        if let Some(esc) = seg[pos..].chars().next() {
-                            pos += esc.len_utf8();
-                            tokens.push(Token::Char(esc));
-                        } else {
-                            tokens.push(Token::Dead);
-                        }
-                    }
-                    '[' => match parse_bracket(&seg[pos + 1..]) {
-                        Some((class, consumed)) => {
-                            pos = pos + 1 + consumed;
-                            tokens.push(Token::Class(class));
-                        }
-                        None => {
-                            pos += 1;
-                            tokens.push(Token::Char('['));
-                        }
-                    },
-                    _ => {
-                        pos += c.len_utf8();
-                        tokens.push(Token::Char(c));
-                    }
-                }
-            }
-        }
-        tokens
-    }
-
-    #[derive(Debug, Clone, Copy)]
-    enum State {
-        Match,
-        Dead,
-        Split(usize, usize),
-        Char { ch: char, next: usize },
-        AnyNonSlash { next: usize },
-        Any { next: usize },
-        Class { class_idx: usize, next: usize },
-    }
-
-    struct NfaBuilder {
-        states: Vec<State>,
-        classes: Vec<CharClass>,
-        match_state: usize,
-    }
-
-    impl NfaBuilder {
-        fn new() -> Self {
-            Self {
-                states: vec![State::Match],
-                classes: Vec::new(),
-                match_state: 0,
-            }
-        }
-
-        fn add_state(&mut self, state: State) -> Result<usize, GlobError> {
-            if self.states.len() >= MAX_AUTOMATON_STATES {
-                return Err(GlobError::MaxStatesExceeded {
-                    states: self.states.len() + 1,
-                    max: MAX_AUTOMATON_STATES,
-                });
-            }
-            let id = self.states.len();
-            self.states.push(state);
-            Ok(id)
-        }
-
-        fn compile_tokens(
-            &mut self,
-            tokens: &[Token],
-            mut next: usize,
-            at_end: bool,
-        ) -> Result<usize, GlobError> {
-            let mut i = tokens.len();
-            while i > 0 {
-                i -= 1;
-                if at_end
-                    && i == tokens.len() - 1
-                    && matches!(tokens[i], Token::Globstar)
-                    && i > 0
-                    && matches!(tokens[i - 1], Token::Slash)
-                {
-                    let s_any = self.add_state(State::Any { next: 0 })?;
-                    let s_loop = self.add_state(State::Split(next, s_any))?;
-                    self.states[s_any] = State::Any { next: s_loop };
-                    let s_slash = self.add_state(State::Char {
-                        ch: '/',
-                        next: s_loop,
-                    })?;
-                    next = self.add_state(State::Split(next, s_slash))?;
-                    i -= 1;
-                    continue;
-                }
-                if matches!(tokens[i], Token::Slash)
-                    && i >= 2
-                    && matches!(tokens[i - 1], Token::Globstar)
-                    && matches!(tokens[i - 2], Token::Slash)
-                {
-                    let s_any = self.add_state(State::Any { next: 0 })?;
-                    let s_slash_out = self.add_state(State::Char { ch: '/', next })?;
-                    let s_branch = self.add_state(State::Split(s_any, s_slash_out))?;
-                    self.states[s_any] = State::Any { next: s_branch };
-                    let s_after = self.add_state(State::Split(next, s_branch))?;
-                    next = self.add_state(State::Char {
-                        ch: '/',
-                        next: s_after,
-                    })?;
-                    i -= 2;
-                    continue;
-                }
-                if matches!(tokens[i], Token::Slash)
-                    && i >= 1
-                    && matches!(tokens[i - 1], Token::Globstar)
-                {
-                    let s_any = self.add_state(State::Any { next: 0 })?;
-                    let s_slash = self.add_state(State::Char { ch: '/', next })?;
-                    let s_loop = self.add_state(State::Split(s_any, s_slash))?;
-                    self.states[s_any] = State::Any { next: s_loop };
-                    next = self.add_state(State::Split(next, s_loop))?;
-                    i -= 1;
-                    continue;
-                }
-                next = match &tokens[i] {
-                    Token::Slash => self.add_state(State::Char { ch: '/', next })?,
-                    Token::Char(ch) => self.add_state(State::Char { ch: *ch, next })?,
-                    Token::AnyNonSlash => self.add_state(State::AnyNonSlash { next })?,
-                    Token::Class(class) => {
-                        let class_idx = self.classes.len();
-                        self.classes.push(class.clone());
-                        self.add_state(State::Class { class_idx, next })?
-                    }
-                    Token::Star => {
-                        let s_step = self.add_state(State::AnyNonSlash { next: 0 })?;
-                        let s_loop = self.add_state(State::Split(next, s_step))?;
-                        self.states[s_step] = State::AnyNonSlash { next: s_loop };
-                        s_loop
-                    }
-                    Token::Globstar => {
-                        let s_any = self.add_state(State::Any { next: 0 })?;
-                        let s_loop = self.add_state(State::Split(next, s_any))?;
-                        self.states[s_any] = State::Any { next: s_loop };
-                        s_loop
-                    }
-                    Token::Dead => self.add_state(State::Dead)?,
-                };
-            }
-            Ok(next)
-        }
-
-        fn compile_seq(
-            &mut self,
-            nodes: &[BraceNode],
-            mut next: usize,
-            at_seg_start: bool,
-            at_end: bool,
-        ) -> Result<usize, GlobError> {
-            if nodes.is_empty() {
-                return Ok(next);
-            }
-            let mut seg_starts = Vec::with_capacity(nodes.len());
-            let mut cur = at_seg_start;
-            for node in nodes {
-                seg_starts.push(cur);
-                cur = node_ends_at_seg_start(node, cur);
-            }
-            for i in (0..nodes.len()).rev() {
-                let node_at_end = at_end && i == nodes.len() - 1;
-                next = match &nodes[i] {
-                    BraceNode::Raw(s) => {
-                        let tokens = tokenize_raw(s, seg_starts[i], node_at_end);
-                        self.compile_tokens(&tokens, next, node_at_end)?
-                    }
-                    BraceNode::Alt(alts) if alts.is_empty() => next,
-                    BraceNode::Alt(alts) => {
-                        let mut entries = Vec::with_capacity(alts.len());
-                        for alt in alts {
-                            entries.push(self.compile_seq(
-                                alt,
-                                next,
-                                seg_starts[i],
-                                node_at_end,
-                            )?);
-                        }
-                        let mut combined = entries.pop().expect("non-empty alts");
-                        while let Some(entry) = entries.pop() {
-                            combined = self.add_state(State::Split(entry, combined))?;
-                        }
-                        combined
-                    }
-                };
-            }
-            Ok(next)
-        }
-
-        fn finish(self, root: Option<usize>) -> Option<GlobNfa> {
-            Some(GlobNfa {
-                states: self.states,
-                classes: self.classes,
-                start: root?,
-                match_state: self.match_state,
-            })
-        }
-    }
-
-    fn node_ends_at_seg_start(node: &BraceNode, incoming: bool) -> bool {
-        match node {
-            BraceNode::Raw(s) => {
-                if s.is_empty() {
-                    incoming
-                } else {
-                    s.ends_with('/')
-                }
-            }
-            BraceNode::Alt(alts) => {
-                !alts.is_empty()
-                    && alts.iter().all(|alt| {
-                        alt.iter()
-                            .fold(incoming, |f, n| node_ends_at_seg_start(n, f))
-                    })
-            }
-        }
-    }
-
-    fn compile_pattern_into(
-        raw: &str,
-        literals: &mut HashSet<String>,
-        builder: &mut NfaBuilder,
-    ) -> Result<Option<usize>, GlobError> {
-        if raw.len() > MAX_PATTERN_BYTES {
-            return Err(GlobError::PatternTooLong {
-                len: raw.len(),
-                max: MAX_PATTERN_BYTES,
-            });
-        }
-        let mut nodes = parse_braces(raw)?;
-        trim_leading_slashes(&mut nodes);
-        if nodes.is_empty() {
-            return Ok(None);
-        }
-        if let Some(lit) = try_extract_literal(&nodes) {
-            if !lit.is_empty() {
-                literals.insert(lit);
-            }
-            return Ok(None);
-        }
-        Ok(Some(builder.compile_seq(
-            &nodes,
-            builder.match_state,
-            true,
-            true,
-        )?))
-    }
-
-    #[derive(Debug, Clone)]
-    struct GlobNfa {
-        states: Vec<State>,
-        classes: Vec<CharClass>,
-        start: usize,
-        match_state: usize,
-    }
-
-    impl GlobNfa {
-        fn is_match(&self, text: &str) -> bool {
-            let wc = self.states.len().div_ceil(64);
-            if self.states.len() <= STACK_STATE_LIMIT {
-                let (mut curr, mut next) = ([0u64; STACK_WORDS], [0u64; STACK_WORDS]);
-                let mut eps = [0u16; STACK_STATE_LIMIT];
-                self.run_with_bufs(text, &mut curr[..wc], &mut next[..wc], |s, set| {
-                    self.add_epsilon_fixed(s, set, &mut eps)
-                })
-            } else {
-                let (mut curr, mut next) = (vec![0u64; wc], vec![0u64; wc]);
-                let mut eps = Vec::with_capacity(64);
-                self.run_with_bufs(text, &mut curr, &mut next, |s, set| {
-                    self.add_epsilon_vec(s, set, &mut eps)
+        #[derive(Debug, Clone)]
+        enum Inst { Match, Fail, Jump(usize), Split(usize, usize), AnyNonSlash(usize), AnyChar(usize), Lit(char, usize), Bracket(String, usize) }
+        #[derive(Debug, Clone)]
+        struct Nfa { code: Vec<Inst>, start: usize }
+        #[derive(Debug, Clone)]
+        enum PatRepr { Lit(String), Nfa(Nfa) }
+        #[derive(Debug, Clone)]
+        pub struct GlobPattern(PatRepr);
+        impl GlobPattern {
+            pub fn compile(pat: &str) -> Self {
+                let p = pat.trim_end_matches('/');
+                Self(match as_literal(p, false) {
+                    Some(lit) => PatRepr::Lit(lit),
+                    None => PatRepr::Nfa(Nfa::compile(p, false, usize::MAX).unwrap()),
                 })
             }
+            pub fn matches(&self, path: &str) -> bool {
+                let p = path.trim_start_matches('/');
+                match &self.0 { PatRepr::Lit(l) => l == p, PatRepr::Nfa(n) => n.is_match(p) }
+            }
+        }
+        #[derive(Debug, Clone, Default)]
+        pub struct GlobMatcher { literals: HashSet<String>, nfas: Vec<Nfa>, states: usize }
+        impl GlobMatcher {
+            pub fn try_new(raw: &[String]) -> Result<Self, GlobError> { let mut m = Self::default(); for r in raw { m.push_raw(r)?; } Ok(m) }
+            pub fn new(raw: &[String]) -> Self { let mut m = Self::default(); for r in raw { let _ = m.push_raw(r); } m }
+            pub fn is_match(&self, path: &str) -> bool {
+                let n = path.trim_start_matches('/');
+                !n.is_empty() && (self.literals.contains(n) || self.nfas.iter().any(|p| p.is_match(n)))
+            }
+            fn push_raw(&mut self, raw: &str) -> Result<(), GlobError> {
+                let t = raw.trim_start_matches('/');
+                if t.is_empty() { return Ok(()); }
+                if let Some(lit) = as_literal(t, true) { self.literals.insert(lit); return Ok(()); }
+                let nfa = Nfa::compile(t, true, MAX_EXPANDED)?;
+                if self.states + nfa.code.len() > MAX_EXPANDED {
+                    return Err(GlobError::PatternTooComplex { pattern: raw.into(), max_states: MAX_EXPANDED });
+                }
+                self.states += nfa.code.len();
+                self.nfas.push(nfa);
+                Ok(())
+            }
         }
 
-        fn run_with_bufs(
-            &self,
-            text: &str,
-            curr: &mut [u64],
-            next: &mut [u64],
-            mut add_eps: impl FnMut(usize, &mut [u64]),
-        ) -> bool {
-            add_eps(self.start, curr);
-            for ch in text.chars() {
-                next.fill(0);
-                let mut any = false;
-                for (wi, &word) in curr.iter().enumerate() {
-                    let mut bits = word;
-                    while bits != 0 {
-                        let sid = wi * 64 + bits.trailing_zeros() as usize;
-                        bits &= bits - 1;
-                        if let Some(target) = self.step_state(sid, ch) {
-                            add_eps(target, next);
-                            any = true;
+        fn as_literal(s: &str, braces: bool) -> Option<String> {
+            let mut cs = s.chars();
+            while let Some(c) = cs.next() {
+                if c == '\\' { cs.next()?; }
+                else if matches!(c, '*' | '?' | '[') || (braces && c == '{') { return None; }
+            }
+            Some(super::unescape_glob(s))
+        }
+
+        fn parse_bracket(s: &str, ch: char) -> Option<(bool, usize)> {
+            let mut it = s[1..].char_indices().peekable();
+            let neg = it.peek().is_some_and(|&(_, c)| c == '!' || c == '^');
+            if neg { it.next(); }
+            let (mut ok, mut first) = (false, true);
+            while let Some((idx, c)) = it.next() {
+                if c == ']' && !first { return Some((ch != '/' && (ok != neg), 2 + idx)); }
+                first = false;
+                let a = if c == '\\' { it.next()?.1 } else { c };
+                if it.peek().is_some_and(|&(_, n)| n == '-') {
+                    let saved = it.clone();
+                    it.next();
+                    if let Some(&(_, ec)) = it.peek() && ec != ']' {
+                        it.next();
+                        let b = if ec == '\\' { it.next()?.1 } else { ec };
+                        ok |= ch >= a.min(b) && ch <= a.max(b);
+                        continue;
+                    }
+                    it = saved;
+                }
+                ok |= ch == a;
+            }
+            None
+        }
+
+        impl Nfa {
+            fn compile(pat: &str, braces: bool, cap: usize) -> Result<Self, GlobError> {
+                let mut c = Compiler { code: Vec::new(), pat, braces, cap };
+                let (start, tails) = c.seq(pat.trim_start_matches('/'), 0, true)?;
+                let m = c.emit(Inst::Match)?;
+                c.patch(tails, m);
+                Ok(Self { code: c.code, start })
+            }
+            fn is_match(&self, text: &str) -> bool {
+                let (mut cur, mut nxt, mut seen, mut epoch) = (Vec::new(), Vec::new(), vec![0u32; self.code.len()], 1u32);
+                let add = |st: usize, list: &mut Vec<usize>, seen: &mut [u32], g: u32| {
+                    let mut stack = vec![st];
+                    while let Some(s) = stack.pop() {
+                        if seen[s] == g { continue; }
+                        seen[s] = g;
+                        match self.code[s] {
+                            Inst::Jump(a) => stack.push(a),
+                            Inst::Split(a, b) => { stack.push(b); stack.push(a); }
+                            Inst::Fail => {}
+                            _ => list.push(s),
                         }
                     }
-                }
-                if !any {
-                    return false;
-                }
-                curr.swap_with_slice(next);
-            }
-            (curr[self.match_state / 64] & (1u64 << (self.match_state % 64))) != 0
-        }
-
-        #[inline]
-        fn step_state(&self, sid: usize, ch: char) -> Option<usize> {
-            match self.states[sid] {
-                State::Char { ch: e, next } if ch == e => Some(next),
-                State::AnyNonSlash { next } if ch != '/' => Some(next),
-                State::Any { next } => Some(next),
-                State::Class { class_idx, next }
-                    if ch != '/' && self.classes[class_idx].matches(ch) =>
-                {
-                    Some(next)
-                }
-                _ => None,
-            }
-        }
-
-        #[inline]
-        fn add_epsilon_fixed(
-            &self,
-            start: usize,
-            set: &mut [u64],
-            stack: &mut [u16; STACK_STATE_LIMIT],
-        ) {
-            let (w0, m0) = (start / 64, 1u64 << (start % 64));
-            if (set[w0] & m0) != 0 {
-                return;
-            }
-            set[w0] |= m0;
-            stack[0] = start as u16;
-            let mut top = 1usize;
-            while top > 0 {
-                top -= 1;
-                if let State::Split(a, b) = self.states[stack[top] as usize] {
-                    for s in [b, a] {
-                        let (w, m) = (s / 64, 1u64 << (s % 64));
-                        if (set[w] & m) == 0 {
-                            set[w] |= m;
-                            stack[top] = s as u16;
-                            top += 1;
+                };
+                add(self.start, &mut cur, &mut seen, epoch);
+                for ch in text.chars() {
+                    epoch += 1;
+                    nxt.clear();
+                    for &s in &cur {
+                        match &self.code[s] {
+                            Inst::AnyNonSlash(t) if ch != '/' => add(*t, &mut nxt, &mut seen, epoch),
+                            Inst::AnyChar(t) => add(*t, &mut nxt, &mut seen, epoch),
+                            Inst::Lit(c, t) if *c == ch => add(*t, &mut nxt, &mut seen, epoch),
+                            Inst::Bracket(b, t) if parse_bracket(b, ch).is_some_and(|(ok, _)| ok) => add(*t, &mut nxt, &mut seen, epoch),
+                            _ => {}
                         }
+                    }
+                    std::mem::swap(&mut cur, &mut nxt);
+                    if cur.is_empty() { return false; }
+                }
+                cur.iter().any(|&s| matches!(self.code[s], Inst::Match))
+            }
+        }
+
+        struct Compiler<'a> { code: Vec<Inst>, pat: &'a str, braces: bool, cap: usize }
+        impl<'a> Compiler<'a> {
+            fn emit(&mut self, i: Inst) -> Result<usize, GlobError> {
+                if self.code.len() >= self.cap {
+                    return Err(GlobError::PatternTooComplex { pattern: self.pat.into(), max_states: self.cap });
+                }
+                self.code.push(i);
+                Ok(self.code.len() - 1)
+            }
+            fn one(&mut self, i: Inst) -> Result<(usize, Vec<usize>), GlobError> { let id = self.emit(i)?; Ok((id, vec![id])) }
+            fn star(&mut self, any: fn(usize) -> Inst) -> Result<(usize, Vec<usize>), GlobError> {
+                let sp = self.emit(Inst::Split(0, 0))?;
+                let a = self.emit(any(sp))?;
+                self.code[sp] = Inst::Split(a, 0);
+                Ok((sp, vec![sp]))
+            }
+            fn patch(&mut self, list: Vec<usize>, target: usize) {
+                for i in list {
+                    match &mut self.code[i] {
+                        Inst::Jump(a) | Inst::AnyNonSlash(a) | Inst::AnyChar(a) | Inst::Lit(_, a) | Inst::Bracket(_, a) | Inst::Split(_, a) => *a = target,
+                        Inst::Match | Inst::Fail => {}
                     }
                 }
             }
-        }
-
-        #[inline]
-        fn add_epsilon_vec(&self, start: usize, set: &mut [u64], stack: &mut Vec<usize>) {
-            let (w0, m0) = (start / 64, 1u64 << (start % 64));
-            if (set[w0] & m0) != 0 {
-                return;
-            }
-            set[w0] |= m0;
-            stack.clear();
-            stack.push(start);
-            while let Some(sid) = stack.pop() {
-                if let State::Split(a, b) = self.states[sid] {
-                    for s in [b, a] {
-                        let (w, m) = (s / 64, 1u64 << (s % 64));
-                        if (set[w] & m) == 0 {
-                            set[w] |= m;
-                            stack.push(s);
-                        }
+            fn find_brace(s: &str) -> Option<(Vec<&str>, usize)> {
+                let (b, mut i, mut nest, mut start, mut alts) = (s.as_bytes(), 1, 0usize, 1, Vec::new());
+                while i < b.len() {
+                    match b[i] {
+                        b'\\' => i = (i + 2).min(b.len()),
+                        b'[' => i += parse_bracket(&s[i..], 'a').map_or(1, |(_, l)| l),
+                        b'{' => { nest += 1; i += 1; }
+                        b',' if nest == 0 => { alts.push(&s[start..i]); start = i + 1; i += 1; }
+                        b'}' if nest == 0 => { alts.push(&s[start..i]); return Some((alts, i + 1)); }
+                        b'}' => { nest -= 1; i += 1; }
+                        _ => i += 1,
                     }
                 }
+                None
+            }
+            fn seq(&mut self, s: &str, depth: usize, at_start: bool) -> Result<(usize, Vec<usize>), GlobError> {
+                let s = if at_start { s.trim_start_matches('/') } else { s };
+                let (b, mut i, mut head, mut tails) = (s.as_bytes(), 0, None, Vec::new());
+                while i < b.len() {
+                    let (st, nt) = match b[i] {
+                        b'\\' => {
+                            let ch = s[i + 1..].chars().next();
+                            i += 1 + ch.map_or(0, char::len_utf8);
+                            match ch { Some(c) => self.one(Inst::Lit(c, 0))?, None => (self.emit(Inst::Fail)?, Vec::new()) }
+                        }
+                        b'{' if self.braces => {
+                            if let Some((alts, len)) = Self::find_brace(&s[i..]) {
+                                if depth >= MAX_BRACE_DEPTH {
+                                    return Err(GlobError::NestedBraceTooDeep { pattern: self.pat.into(), max_depth: MAX_BRACE_DEPTH });
+                                }
+                                i += len;
+                                let mut comp = Vec::with_capacity(alts.len());
+                                for a in alts { comp.push(self.seq(a, depth + 1, at_start && head.is_none())?); }
+                                let (mut cur, mut all_t) = comp.pop().unwrap();
+                                while let Some((as_, at_)) = comp.pop() { cur = self.emit(Inst::Split(as_, cur))?; all_t.extend(at_); }
+                                (cur, all_t)
+                            } else { i += 1; self.one(Inst::Lit('{', 0))? }
+                        }
+                        b'/' if s[i..].starts_with("/**") && i + 3 == b.len() => {
+                            i += 3;
+                            let (sp, _) = self.star(Inst::AnyChar)?;
+                            let sl = self.emit(Inst::Lit('/', sp))?;
+                            let opt = self.emit(Inst::Split(sl, 0))?;
+                            (opt, vec![sp, opt])
+                        }
+                        b'*' => {
+                            let prev_slash = i == 0 || b[i - 1] == b'/';
+                            let mut j = i;
+                            while j < b.len() && b[j] == b'*' { j += 1; }
+                            if j - i == 2 && prev_slash && (j == b.len() || b[j] == b'/') {
+                                let has_slash = j < b.len() && b[j] == b'/';
+                                i = if has_slash { j + 1 } else { j };
+                                if has_slash {
+                                    let sp = self.emit(Inst::Split(0, 0))?;
+                                    let any = self.emit(Inst::AnyChar(sp))?;
+                                    let sl = self.emit(Inst::Lit('/', 0))?;
+                                    let sp2 = self.emit(Inst::Split(any, sl))?;
+                                    self.code[sp] = Inst::Split(any, sl);
+                                    let skip = self.emit(Inst::Split(sp2, 0))?;
+                                    (skip, vec![sl, skip])
+                                } else { self.star(Inst::AnyChar)? }
+                            } else { i = j; self.star(Inst::AnyNonSlash)? }
+                        }
+                        b'?' => { i += 1; self.one(Inst::AnyNonSlash(0))? }
+                        b'[' => {
+                            if let Some((_, len)) = parse_bracket(&s[i..], 'a') {
+                                let br = s[i..i + len].to_owned();
+                                i += len;
+                                self.one(Inst::Bracket(br, 0))?
+                            } else { i += 1; self.one(Inst::Lit('[', 0))? }
+                        }
+                        _ => { let ch = s[i..].chars().next().unwrap(); i += ch.len_utf8(); self.one(Inst::Lit(ch, 0))? }
+                    };
+                    if head.is_none() { head = Some(st); } else { self.patch(std::mem::take(&mut tails), st); }
+                    tails = nt;
+                }
+                if let Some(h) = head { Ok((h, tails)) } else { self.one(Inst::Jump(0)) }
             }
         }
     }
 }
 
 pub mod filter {
-    use std::collections::HashMap;
     use std::sync::Arc;
 
+    use super::{norm_rel, unescape_glob};
     use crate::error::{FsError, FsResult};
     use crate::glob::GlobPattern;
 
-    use super::unescape_glob;
-
     pub type FilterPredicate = Arc<dyn Fn(&str, bool) -> bool + Send + Sync>;
 
-    #[derive(Clone)]
-    pub enum WatchFilter {
-        Patterns(Vec<String>),
-        Predicate(FilterPredicate),
-    }
-
-    impl std::fmt::Debug for WatchFilter {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            match self {
-                Self::Patterns(p) => f.debug_tuple("Patterns").field(p).finish(),
-                Self::Predicate(_) => f.debug_tuple("Predicate").field(&"<fn>").finish(),
+    items! {
+        #[derive(Clone)]
+        pub enum WatchFilter { Patterns(Vec<String>), Predicate(FilterPredicate) }
+        impl std::fmt::Debug for WatchFilter {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                match self { Self::Patterns(p) => f.debug_tuple("Patterns").field(p).finish(), Self::Predicate(_) => f.write_str("Predicate(<fn>)") }
             }
         }
-    }
-
-    pub enum CompiledWatchFilter {
-        Patterns(FilterPredicate),
-        Predicate(FilterPredicate),
-    }
-
-    impl CompiledWatchFilter {
-        pub fn compile(filter: &WatchFilter) -> FsResult<Self> {
-            let pred = create_filter(filter)?;
-            Ok(match filter {
-                WatchFilter::Patterns(_) => Self::Patterns(pred),
-                WatchFilter::Predicate(_) => Self::Predicate(pred),
-            })
-        }
-
-        pub fn matches(&self, rel: &str, is_dir: bool) -> bool {
-            match self {
-                Self::Patterns(pred) => pred(rel, is_dir),
-                Self::Predicate(pred) => {
-                    rel.match_indices('/')
-                        .all(|(pos, _)| pred(&rel[..pos], true))
-                        && pred(rel, is_dir)
+        pub enum CompiledWatchFilter { Patterns(FilterPredicate), Predicate(FilterPredicate) }
+        impl CompiledWatchFilter {
+            pub fn compile(filter: &WatchFilter) -> FsResult<Self> {
+                let p = create_filter(filter)?;
+                Ok(match filter { WatchFilter::Patterns(_) => Self::Patterns(p), WatchFilter::Predicate(_) => Self::Predicate(p) })
+            }
+            pub fn matches(&self, rel: &str, is_dir: bool) -> bool {
+                match self {
+                    Self::Patterns(p) => p(rel, is_dir),
+                    Self::Predicate(p) => rel.match_indices('/').all(|(i, _)| p(&rel[..i], true)) && p(rel, is_dir),
                 }
             }
         }
-    }
-
-    fn matches_upward(pattern: &GlobPattern, path: &str, min_len: usize) -> bool {
-        let mut end = path.len();
-        if end < min_len {
-            return false;
+        fn path_prefix(pre: &str, path: &str) -> bool {
+            pre.is_empty() || path == pre || (path.len() > pre.len() && path.starts_with(pre) && path.as_bytes()[pre.len()] == b'/')
         }
-        loop {
-            if pattern.matches(&path[..end]) {
-                return true;
+        fn matches_upward(pat: &GlobPattern, path: &str, min_len: usize) -> bool {
+            let mut end = path.len();
+            while end >= min_len {
+                if pat.matches(&path[..end]) { return true; }
+                match path[..end].rfind('/') { Some(pos) if pos > 0 && pos >= min_len => end = pos, _ => break }
             }
-            match path[..end].rfind('/') {
-                Some(pos) if pos > 0 && pos >= min_len => end = pos,
-                _ => return false,
-            }
+            false
         }
-    }
-
-    #[doc(hidden)]
-    pub fn normalize(pattern: &str) -> Option<String> {
-        if pattern.starts_with('/') {
-            return None;
-        }
-        let mut segments: Vec<&str> = Vec::new();
-        for segment in pattern.split('/') {
-            if segment.is_empty() || segment == "." {
-                continue;
-            }
-            if segment != ".." {
-                segments.push(segment);
-            } else {
-                segments.pop()?;
-            }
-        }
-        Some(if segments.is_empty() {
-            ".".into()
-        } else {
-            segments.join("/")
-        })
-    }
-
-    #[doc(hidden)]
-    pub fn scan_base_and_literal(pattern: &str) -> (String, bool) {
-        if pattern == "." {
-            return (String::new(), true);
-        }
-        let mut base = Vec::new();
-        let mut is_literal = true;
-        for seg in pattern.split('/') {
-            let mut chars = seg.chars();
-            let (mut has_meta, mut dangling) = (false, false);
-            while let Some(c) = chars.next() {
-                if c == '\\' {
-                    if chars.next().is_none() {
-                        dangling = true;
-                    }
-                } else if matches!(c, '*' | '?' | '[') {
-                    has_meta = true;
-                }
-            }
-            if dangling {
-                is_literal = false;
-            }
-            if has_meta {
-                is_literal = false;
-                break;
-            }
-            base.push(unescape_glob(seg));
-        }
-        (base.join("/"), is_literal)
-    }
-
-    struct Rule {
-        negated: bool,
-        pattern: Option<GlobPattern>,
-        base_len: usize,
-    }
-
-    #[derive(Default)]
-    struct RuleTrieNode {
-        rules: Vec<usize>,
-        max_positive_index: Option<usize>,
-        subtree_max_positive_index: Option<usize>,
-        children: HashMap<String, RuleTrieNode>,
-    }
-
-    impl RuleTrieNode {
-        fn finalize(&mut self) -> Option<usize> {
-            self.rules.reverse();
-            let mut max = self.max_positive_index;
-            for child in self.children.values_mut() {
-                if let Some(cm) = child.finalize() {
-                    max = Some(max.map_or(cm, |cur| cur.max(cm)));
-                }
-            }
-            self.subtree_max_positive_index = max;
-            max
-        }
-    }
-
-    struct PatternTrie {
-        rules: Vec<Rule>,
-        root: RuleTrieNode,
-    }
-
-    impl PatternTrie {
-        fn compile(entries: &[String]) -> FsResult<Self> {
+        pub fn create_filter(filter: &WatchFilter) -> FsResult<FilterPredicate> {
+            let entries = match filter { WatchFilter::Predicate(p) => return Ok(Arc::clone(p)), WatchFilter::Patterns(e) => e };
             let mut rules = Vec::with_capacity(entries.len());
-            let mut root = RuleTrieNode::default();
-            for (idx, entry) in entries.iter().enumerate() {
-                let (negated, raw) = entry
-                    .strip_prefix('!')
-                    .map_or((false, entry.as_str()), |r| (true, r));
-                let pattern = normalize(raw).ok_or_else(|| {
-                    FsError::invalid_path(
-                        None,
-                        format!("filter entry {entry:?} leads outside the watched directory"),
-                    )
-                })?;
-                let (base, is_literal) = scan_base_and_literal(&pattern);
-                let base_len = base.len();
-                let compiled =
-                    (pattern != "." && !is_literal).then(|| GlobPattern::compile(&pattern));
-                rules.push(Rule {
-                    negated,
-                    pattern: compiled,
-                    base_len,
-                });
-                let mut node = &mut root;
-                if !base.is_empty() {
-                    for seg in base.split('/') {
-                        node = node.children.entry(seg.to_owned()).or_default();
+            for entry in entries {
+                let (neg, raw) = entry.strip_prefix('!').map_or((false, entry.as_str()), |r| (true, r));
+                let segs = norm_rel(raw).ok_or_else(|| FsError::invalid_path(None, format!("filter entry {entry:?} leads outside the watched directory")))?;
+                let (mut base, mut lit) = (Vec::new(), true);
+                for seg in &segs {
+                    let (mut cs, mut meta) = (seg.chars(), false);
+                    while let Some(c) = cs.next() {
+                        if (c == '\\' && cs.next().is_none()) || matches!(c, '*' | '?' | '[') { meta = true; break; }
                     }
+                    if meta { lit = false; break; }
+                    base.push(unescape_glob(seg));
                 }
-                node.rules.push(idx);
-                if !negated {
-                    node.max_positive_index = Some(idx);
-                }
+                let pat = (!segs.is_empty() && !lit).then(|| GlobPattern::compile(&segs.join("/")));
+                rules.push((neg, base.join("/"), pat));
             }
-            root.finalize();
-            Ok(Self { rules, root })
-        }
-
-        #[inline]
-        fn visit_node(
-            &self,
-            node: &RuleTrieNode,
-            path: &str,
-            best_match: &mut Option<usize>,
-            ancestor_max: &mut Option<usize>,
-        ) {
-            if let Some(pos) = node.max_positive_index {
-                *ancestor_max = Some(ancestor_max.map_or(pos, |cur| cur.max(pos)));
-            }
-            for &rule_idx in &node.rules {
-                if best_match.is_some_and(|best| rule_idx <= best) {
-                    break;
-                }
-                let rule = &self.rules[rule_idx];
-                if rule
-                    .pattern
-                    .as_ref()
-                    .is_none_or(|g| matches_upward(g, path, rule.base_len))
-                {
-                    *best_match = Some(rule_idx);
-                    break;
-                }
-            }
-        }
-
-        fn matches(&self, path: &str, is_directory: bool) -> bool {
-            let (mut best_match, mut ancestor_max) = (None, None);
-            let (mut node, mut reached_exact) = (&self.root, true);
-            self.visit_node(node, path, &mut best_match, &mut ancestor_max);
-            if !path.is_empty() {
-                for seg in path.split('/') {
-                    let Some(child) = node.children.get(seg) else {
-                        reached_exact = false;
-                        break;
-                    };
-                    node = child;
-                    self.visit_node(node, path, &mut best_match, &mut ancestor_max);
-                }
-            }
-            if best_match.is_some_and(|idx| !self.rules[idx].negated) {
-                return true;
-            }
-            if !is_directory {
-                return false;
-            }
-            let after = best_match.map_or(0, |i| i + 1);
-            let desc_max = reached_exact
-                .then_some(node.subtree_max_positive_index)
-                .flatten();
-            let max_pos = match (ancestor_max, desc_max) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
-            };
-            max_pos.is_some_and(|idx| idx >= after)
-        }
-    }
-
-    pub fn create_filter(filter: &WatchFilter) -> FsResult<FilterPredicate> {
-        match filter {
-            WatchFilter::Predicate(pred) => Ok(Arc::clone(pred)),
-            WatchFilter::Patterns(entries) => {
-                let trie = PatternTrie::compile(entries)?;
-                Ok(Arc::new(move |path: &str, is_dir: bool| {
-                    trie.matches(path, is_dir)
-                }))
-            }
+            Ok(Arc::new(move |path: &str, is_dir: bool| {
+                let best = rules.iter().enumerate().rev().find_map(|(i, (_, base, pat))| {
+                    (path_prefix(base, path) && pat.as_ref().is_none_or(|g| matches_upward(g, path, base.len()))).then_some(i)
+                });
+                if best.is_some_and(|i| !rules[i].0) { return true; }
+                is_dir && rules[best.map_or(0, |i| i + 1)..].iter().any(|(neg, base, _)| !neg && (path_prefix(base, path) || path_prefix(path, base)))
+            }))
         }
     }
 }
@@ -1258,716 +345,232 @@ pub mod filter {
 pub mod walk {
     use std::collections::HashSet;
     use std::pin::Pin;
+    use std::sync::Arc;
 
     use futures_util::{Stream, StreamExt, stream};
     use serde::{Deserialize, Serialize};
     use url::Url;
 
-    use crate::entry::{EntryRefData, EntryType};
+    use super::norm_rel;
+    use crate::entry::{EntryRefData, EntryType, Stats};
     use crate::error::{FsError, FsErrorCode, FsResult};
-    use crate::fs::{Fs, FsOp, Mount, canonicalize_for_policy};
+    use crate::fs::{Fs, Mount, canonicalize_for_policy};
     use crate::glob::GlobMatcher;
     use crate::intercept::FsPermissionSet;
     use crate::path::{is_hierarchical, resolve_path};
     use crate::provider::DirEntryStream;
 
-    use super::unescape_glob;
-
     pub const DEFAULT_MAX_DEPTH: usize = 64;
     pub const DEFAULT_MAX_ENTRIES: usize = 100_000;
-
-    fn default_max_depth() -> Option<usize> {
-        Some(DEFAULT_MAX_DEPTH)
-    }
-    fn default_max_entries() -> Option<usize> {
-        Some(DEFAULT_MAX_ENTRIES)
-    }
-    fn default_true() -> bool {
-        true
-    }
-
     pub type WalkStream = Pin<Box<dyn Stream<Item = FsResult<WalkEntry>> + Send>>;
 
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct WalkEntry {
-        pub url: Url,
-        pub relative_path: String,
-        pub name: String,
-        pub entry_type: EntryType,
-        pub depth: usize,
-    }
-
-    impl WalkEntry {
-        pub fn is_file(&self) -> bool {
-            self.entry_type == EntryType::File
+    items! {
+        fn def_depth() -> Option<usize> { Some(DEFAULT_MAX_DEPTH) }
+        fn def_entries() -> Option<usize> { Some(DEFAULT_MAX_ENTRIES) }
+        fn def_true() -> bool { true }
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        pub struct WalkEntry { pub url: Url, pub relative_path: String, pub name: String, pub entry_type: EntryType, pub depth: usize }
+        impl WalkEntry {
+            pub fn is_file(&self) -> bool { self.entry_type == EntryType::File }
+            pub fn is_dir(&self) -> bool { self.entry_type == EntryType::Directory }
+            pub fn is_symlink(&self) -> bool { self.entry_type == EntryType::Symlink }
+            pub fn to_data(&self) -> EntryRefData { EntryRefData { url: self.url.clone(), name: self.name.clone(), entry_type: Some(self.entry_type) } }
         }
-        pub fn is_dir(&self) -> bool {
-            self.entry_type == EntryType::Directory
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        pub struct WalkOptions {
+            #[serde(default = "def_depth")] pub max_depth: Option<usize>,
+            #[serde(default = "def_entries")] pub max_entries: Option<usize>,
+            #[serde(default)] pub follow_symlinks: bool,
+            #[serde(default = "def_true")] pub include_dirs: bool,
+            #[serde(default = "def_true")] pub dot: bool,
         }
-        pub fn is_symlink(&self) -> bool {
-            self.entry_type == EntryType::Symlink
+        impl Default for WalkOptions {
+            fn default() -> Self { Self { max_depth: def_depth(), max_entries: def_entries(), follow_symlinks: false, include_dirs: true, dot: true } }
         }
-        pub fn to_data(&self) -> EntryRefData {
-            EntryRefData {
-                url: self.url.clone(),
-                name: self.name.clone(),
-                entry_type: Some(self.entry_type),
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        pub struct GlobOptions {
+            #[serde(default)] pub include: Vec<String>,
+            #[serde(default)] pub exclude: Vec<String>,
+            #[serde(default = "def_depth")] pub max_depth: Option<usize>,
+            #[serde(default = "def_entries")] pub max_entries: Option<usize>,
+            #[serde(default)] pub follow_symlinks: bool,
+            #[serde(default)] pub include_dirs: bool,
+            #[serde(default)] pub dot: bool,
+        }
+        impl Default for GlobOptions {
+            fn default() -> Self { Self { include: Vec::new(), exclude: Vec::new(), max_depth: def_depth(), max_entries: def_entries(), follow_symlinks: false, include_dirs: false, dot: false } }
+        }
+        impl GlobOptions {
+            pub fn pattern(p: impl Into<String>) -> Self { Self { include: vec![p.into()], ..Self::default() } }
+            pub fn new(i: impl IntoIterator<Item = impl Into<String>>) -> Self { Self { include: i.into_iter().map(Into::into).collect(), ..Self::default() } }
+            pub fn with_exclude(mut self, e: impl IntoIterator<Item = impl Into<String>>) -> Self { self.exclude = e.into_iter().map(Into::into).collect(); self }
+            pub fn with_dot(mut self, v: bool) -> Self { self.dot = v; self }
+            pub fn with_include_dirs(mut self, v: bool) -> Self { self.include_dirs = v; self }
+            pub fn with_max_depth(mut self, v: Option<usize>) -> Self { self.max_depth = v; self }
+            pub fn with_max_entries(mut self, v: Option<usize>) -> Self { self.max_entries = v; self }
+            pub fn with_follow_symlinks(mut self, v: bool) -> Self { self.follow_symlinks = v; self }
+        }
+        fn dir_url(mut u: Url) -> Url { if is_hierarchical(&u) && !u.path().ends_with('/') { u.set_path(&format!("{}/", u.path())); } u }
+        fn norm_glob(raw: &str, root: &Url) -> FsResult<String> {
+            norm_rel(raw).filter(|s| !s.is_empty()).map(|s| s.join("/")).ok_or_else(|| FsError::invalid_path(Some(root.clone()), format!("invalid glob {raw:?}")))
+        }
+        fn common_dir_prefix(pats: &[String]) -> Vec<String> {
+            let mut iter = pats.iter().map(|p| {
+                let parts: Vec<&str> = p.split('/').collect();
+                parts[..parts.len().saturating_sub(1)].iter()
+                    .take_while(|s| !s.bytes().any(|b| matches!(b, b'*' | b'?' | b'[' | b'{' | b'\\')))
+                    .map(|s| (*s).to_owned()).collect::<Vec<_>>()
+            });
+            let Some(mut common) = iter.next() else { return Vec::new(); };
+            for segs in iter {
+                common.truncate(common.iter().zip(&segs).take_while(|(a, b)| a == b).count());
+                if common.is_empty() { break; }
             }
+            common
         }
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct WalkOptions {
-        #[serde(default = "default_max_depth")]
-        pub max_depth: Option<usize>,
-        #[serde(default = "default_max_entries")]
-        pub max_entries: Option<usize>,
-        #[serde(default)]
-        pub follow_symlinks: bool,
-        #[serde(default = "default_true")]
-        pub include_dirs: bool,
-        #[serde(default = "default_true")]
-        pub dot: bool,
-    }
-
-    impl Default for WalkOptions {
-        fn default() -> Self {
-            Self {
-                max_depth: Some(DEFAULT_MAX_DEPTH),
-                max_entries: Some(DEFAULT_MAX_ENTRIES),
-                follow_symlinks: false,
-                include_dirs: true,
-                dot: true,
-            }
+        struct WalkState {
+            fs: Fs, mount: Mount, op: &'static str, jump: Vec<String>,
+            pending: Vec<(Url, String, usize)>, active: Option<(Url, String, usize, DirEntryStream)>,
+            include: Option<GlobMatcher>, exclude: Option<GlobMatcher>, opts: WalkOptions,
+            emitted: usize, inodes: HashSet<(u64, u64)>, urls: HashSet<Url>, root_rec: bool, done: bool,
         }
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct GlobOptions {
-        #[serde(default)]
-        pub include: Vec<String>,
-        #[serde(default)]
-        pub exclude: Vec<String>,
-        #[serde(default = "default_max_depth")]
-        pub max_depth: Option<usize>,
-        #[serde(default = "default_max_entries")]
-        pub max_entries: Option<usize>,
-        #[serde(default)]
-        pub follow_symlinks: bool,
-        #[serde(default)]
-        pub include_dirs: bool,
-        #[serde(default)]
-        pub dot: bool,
-    }
-
-    impl Default for GlobOptions {
-        fn default() -> Self {
-            Self {
-                include: Vec::new(),
-                exclude: Vec::new(),
-                max_depth: Some(DEFAULT_MAX_DEPTH),
-                max_entries: Some(DEFAULT_MAX_ENTRIES),
-                follow_symlinks: false,
-                include_dirs: false,
-                dot: false,
-            }
-        }
-    }
-
-    impl GlobOptions {
-        pub fn pattern(pattern: impl Into<String>) -> Self {
-            Self {
-                include: vec![pattern.into()],
-                ..Self::default()
-            }
-        }
-        pub fn new(include: impl IntoIterator<Item = impl Into<String>>) -> Self {
-            Self {
-                include: include.into_iter().map(Into::into).collect(),
-                ..Self::default()
-            }
-        }
-        pub fn with_exclude(
-            mut self,
-            exclude: impl IntoIterator<Item = impl Into<String>>,
-        ) -> Self {
-            self.exclude = exclude.into_iter().map(Into::into).collect();
-            self
-        }
-        pub fn with_dot(mut self, dot: bool) -> Self {
-            self.dot = dot;
-            self
-        }
-        pub fn with_include_dirs(mut self, include_dirs: bool) -> Self {
-            self.include_dirs = include_dirs;
-            self
-        }
-        pub fn with_max_depth(mut self, max_depth: Option<usize>) -> Self {
-            self.max_depth = max_depth;
-            self
-        }
-        pub fn with_max_entries(mut self, max_entries: Option<usize>) -> Self {
-            self.max_entries = max_entries;
-            self
-        }
-        pub fn with_follow_symlinks(mut self, follow_symlinks: bool) -> Self {
-            self.follow_symlinks = follow_symlinks;
-            self
-        }
-    }
-
-    fn ensure_dir_url(mut url: Url) -> Url {
-        if is_hierarchical(&url) && !url.path().ends_with('/') {
-            let path = format!("{}/", url.path());
-            url.set_path(&path);
-        }
-        url
-    }
-
-    fn normalize_glob_pattern(raw: &str, root: &Url) -> FsResult<String> {
-        if raw.is_empty() || raw.starts_with('/') {
-            return Err(FsError::invalid_path(
-                Some(root.clone()),
-                format!("invalid glob pattern {raw:?}"),
-            ));
-        }
-        let mut segments = Vec::new();
-        for seg in raw.split('/') {
-            if seg.is_empty() || seg == "." {
-                continue;
-            }
-            if seg == ".." {
-                if segments.pop().is_none() {
-                    return Err(FsError::invalid_path(
-                        Some(root.clone()),
-                        format!("glob pattern {raw:?} escapes root directory"),
-                    ));
-                }
-            } else {
-                segments.push(seg);
-            }
-        }
-        if segments.is_empty() {
-            return Err(FsError::invalid_path(
-                Some(root.clone()),
-                format!("invalid glob pattern {raw:?}"),
-            ));
-        }
-        Ok(segments.join("/"))
-    }
-
-    fn has_glob_meta(segment: &str) -> bool {
-        let mut chars = segment.chars();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                let _ = chars.next();
-            } else if matches!(c, '*' | '?' | '[' | '{' | '}') {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn static_dir_prefix(pattern: &str) -> Vec<String> {
-        let mut prefix = Vec::new();
-        let mut hit_meta = false;
-        for seg in pattern.split('/') {
-            if has_glob_meta(seg) {
-                hit_meta = true;
-                break;
-            }
-            prefix.push(unescape_glob(seg));
-        }
-        if !hit_meta {
-            prefix.pop();
-        }
-        prefix
-    }
-
-    fn common_prefix(prefixes: &[Vec<String>]) -> Vec<String> {
-        let Some(first) = prefixes.first() else {
-            return Vec::new();
-        };
-        let mut len = first.len();
-        for p in &prefixes[1..] {
-            len = len.min(p.len());
-            if let Some(i) = (0..len).find(|&i| first[i] != p[i]) {
-                len = i;
-            }
-            if len == 0 {
-                break;
-            }
-        }
-        first[..len].to_vec()
-    }
-
-    fn dir_matches_any_prefix(dir_rel: &str, prefixes: &[Vec<String>]) -> bool {
-        prefixes.is_empty()
-            || prefixes
-                .iter()
-                .any(|p| p.is_empty() || dir_rel.split('/').zip(p.iter()).all(|(d, s)| d == s))
-    }
-
-    struct PrefixJump {
-        root_url: Url,
-        segments: Vec<String>,
-    }
-
-    struct PendingDir {
-        url: Url,
-        rel_prefix: String,
-        child_depth: usize,
-        prefix_jump: Option<PrefixJump>,
-    }
-
-    struct ActiveDir {
-        url: Url,
-        rel_prefix: String,
-        child_depth: usize,
-        stream: DirEntryStream,
-    }
-
-    struct WalkState {
-        fs: Fs,
-        mount: Mount,
-        op_name: &'static str,
-        pending: Vec<PendingDir>,
-        active: Option<ActiveDir>,
-        include: Option<GlobMatcher>,
-        exclude: Option<GlobMatcher>,
-        static_prefixes: Vec<Vec<String>>,
-        max_depth: Option<usize>,
-        max_entries: Option<usize>,
-        follow_symlinks: bool,
-        include_dirs: bool,
-        dot: bool,
-        emitted: usize,
-        visited_inodes: HashSet<(u64, u64)>,
-        visited_urls: HashSet<Url>,
-        root_recorded: bool,
-        done: bool,
-    }
-
-    impl WalkState {
-        fn check_mount_boundary(&self, candidate: &Url, source_url: &Url) -> FsResult<()> {
-            if self
-                .fs
-                .match_mount(candidate)
-                .is_some_and(|m| m.id == self.mount.id)
-            {
-                return Ok(());
-            }
-            Err(FsError::invalid_path(
-                Some(source_url.clone()),
-                format!(
-                    "path {candidate} escapes mount boundary {}",
-                    self.mount.prefix
-                ),
-            ))
-        }
-
-        async fn record_visited_dir(&mut self, canonical: &Url) -> FsResult<bool> {
-            if self.mount.provider.supported_ops().stat {
-                let stats = self.mount.provider.stat(canonical.clone(), true).await?;
-                if let (Some(dev), Some(ino)) = (stats.dev, stats.ino) {
-                    return Ok(self.visited_inodes.insert((dev, ino)));
+        impl WalkState {
+            fn check_mount(&self, can: &Url, orig: &Url) -> FsResult<()> {
+                match self.fs.route(can) {
+                    Ok(m) if m.id == self.mount.id => Ok(()),
+                    _ => Err(FsError::invalid_path(Some(orig.clone()), format!("{orig} crosses mount"))),
                 }
             }
-            Ok(self.visited_urls.insert(ensure_dir_url(canonical.clone())))
-        }
-
-        async fn open_next_dir(&mut self) -> FsResult<Option<ActiveDir>> {
-            while let Some(next) = self.pending.pop() {
-                if self.max_depth.is_some_and(|max| next.child_depth > max) {
-                    continue;
+            fn track(&mut self, dev: Option<u64>, ino: Option<u64>, can: &Url, orig: &Url) -> FsResult<()> {
+                let fresh = match (dev, ino) { (Some(d), Some(i)) => self.inodes.insert((d, i)), _ => self.urls.insert(dir_url(can.clone())) };
+                if !fresh { return Err(FsError::invalid_path(Some(orig.clone()), format!("symlink loop at {can}"))); }
+                Ok(())
+            }
+            async fn record(&mut self, can: &Url, orig: &Url) -> FsResult<()> {
+                let p = self.mount.provider.as_ref();
+                let (d, i) = if p.supported_ops().stat { let st = p.stat(can.clone(), true).await?; (st.dev, st.ino) } else { (None, None) };
+                self.track(d, i, can, orig)
+            }
+            async fn resolve_symlink(&mut self, cur: &Url) -> FsResult<(Url, Option<Stats>)> {
+                let (p, ops) = (Arc::clone(&self.mount.provider), self.mount.provider.supported_ops());
+                let can = if ops.realpath {
+                    let r = canonicalize_for_policy(p.as_ref(), cur).await?;
+                    self.fs.check_policy(&r, FsPermissionSet::READ, self.op)?;
+                    r
+                } else { cur.clone() };
+                self.check_mount(&can, cur)?;
+                let st = if ops.stat { Some(p.stat(can.clone(), true).await?) } else { None };
+                Ok((can, st))
+            }
+            async fn resolve_jump(&mut self) -> FsResult<bool> {
+                let (jump, (mut cur, mut rel, mut depth)) = (std::mem::take(&mut self.jump), self.pending.pop().unwrap());
+                if self.opts.follow_symlinks && !self.root_rec {
+                    let can = self.fs.resolve_policy_url(&self.mount, &cur, FsPermissionSet::READ, self.op, true).await?;
+                    self.check_mount(&can, &cur)?;
+                    self.root_rec = true;
+                    self.record(&can, &cur).await?;
                 }
-                self.fs
-                    .check_policy(&next.url, FsPermissionSet::READ, self.op_name)?;
-                self.check_mount_boundary(&next.url, &next.url)?;
-
-                let provider = self.mount.provider.as_ref();
-                let ops = provider.supported_ops();
-
-                let mut skip_prefix = false;
-                if let Some(ref jump) = next.prefix_jump
-                    && !self.follow_symlinks
-                    && ops.stat
-                {
-                    let mut cur = jump.root_url.clone();
-                    for seg in &jump.segments {
-                        let seg_url = resolve_path(vec![seg.clone()], Some(&cur))?;
-                        match provider.stat(seg_url.clone(), false).await {
-                            Ok(s) if s.entry_type == EntryType::Symlink => {
-                                skip_prefix = true;
-                                break;
-                            }
-                            Ok(_) => cur = ensure_dir_url(seg_url),
-                            Err(e)
-                                if matches!(
-                                    e.code,
-                                    FsErrorCode::NotFound | FsErrorCode::NotADirectory
-                                ) =>
-                            {
-                                skip_prefix = true;
-                                break;
-                            }
+                let (p, ops) = (Arc::clone(&self.mount.provider), self.mount.provider.supported_ops());
+                for seg in jump {
+                    if !self.opts.dot && seg.starts_with('.') { return Ok(false); }
+                    rel = if rel.is_empty() { seg.clone() } else { format!("{rel}/{seg}") };
+                    if self.exclude.as_ref().is_some_and(|ex| ex.is_match(&rel)) || self.opts.max_depth.is_some_and(|m| depth > m) { return Ok(false); }
+                    cur = resolve_path(vec![seg], Some(&cur))?;
+                    self.fs.check_policy(&cur, FsPermissionSet::READ, self.op)?;
+                    if ops.stat {
+                        let st = match p.stat(cur.clone(), false).await {
+                            Ok(s) => s,
+                            Err(e) if matches!(e.code, FsErrorCode::NotFound | FsErrorCode::NotADirectory) => return Ok(false),
                             Err(e) => return Err(e),
+                        };
+                        match st.entry_type {
+                            EntryType::Symlink if !self.opts.follow_symlinks => return Ok(false),
+                            EntryType::Symlink => match self.resolve_symlink(&cur).await {
+                                Ok((can, Some(tst))) if tst.entry_type == EntryType::Directory => self.track(tst.dev, tst.ino, &can, &cur)?,
+                                Ok(_) => return Ok(false),
+                                Err(e) if matches!(e.code, FsErrorCode::NotFound | FsErrorCode::NotADirectory) => return Ok(false),
+                                Err(e) => return Err(e),
+                            },
+                            EntryType::Directory if self.opts.follow_symlinks => self.track(st.dev, st.ino, &cur, &cur)?,
+                            EntryType::Directory => {}
+                            _ => return Ok(false),
                         }
                     }
+                    depth += 1;
                 }
-                if skip_prefix {
-                    continue;
-                }
-
-                let canonical = if next.prefix_jump.is_some() && ops.realpath {
-                    let resolved = canonicalize_for_policy(provider, &next.url).await?;
-                    self.fs
-                        .check_policy(&resolved, FsPermissionSet::READ, self.op_name)?;
-                    resolved
-                } else {
-                    self.fs
-                        .resolve_policy_url(
-                            &self.mount,
-                            &next.url,
-                            FsPermissionSet::READ,
-                            self.op_name,
-                            true,
-                        )
-                        .await?
-                };
-                self.check_mount_boundary(&canonical, &next.url)?;
-
-                match self.mount.provider.readdir(canonical.clone()).await {
-                    Ok(stream) => {
-                        if self.follow_symlinks && !self.root_recorded {
-                            self.root_recorded = true;
-                            let _ = self.record_visited_dir(&canonical).await?;
+                if self.opts.max_depth.is_none_or(|m| depth <= m) { self.pending.push((dir_url(cur), rel, depth)); }
+                Ok(true)
+            }
+            async fn step(&mut self) -> FsResult<Option<WalkEntry>> {
+                if !self.jump.is_empty() && !self.resolve_jump().await? { return Ok(None); }
+                loop {
+                    if self.active.is_none() {
+                        let Some((url, rel, depth)) = self.pending.pop() else { return Ok(None); };
+                        let can = self.fs.resolve_policy_url(&self.mount, &url, FsPermissionSet::READ, self.op, true).await?;
+                        self.check_mount(&can, &url)?;
+                        let st = self.mount.provider.readdir(can.clone()).await?;
+                        if self.opts.follow_symlinks && !self.root_rec { self.root_rec = true; self.record(&can, &url).await?; }
+                        self.active = Some((url, rel, depth, st));
+                    }
+                    let Some(res) = self.active.as_mut().unwrap().3.next().await else { self.active = None; continue; };
+                    let entry = res?;
+                    let (parent_url, rel_p, depth) = { let a = self.active.as_ref().unwrap(); (a.0.clone(), a.1.clone(), a.2) };
+                    if !self.opts.dot && entry.name.starts_with('.') { continue; }
+                    let rel = if rel_p.is_empty() { entry.name.clone() } else { format!("{rel_p}/{}", entry.name) };
+                    if self.exclude.as_ref().is_some_and(|ex| ex.is_match(&rel)) { continue; }
+                    let mut child_url = resolve_path(vec![entry.name.clone()], Some(&parent_url))?;
+                    let (eff_type, rec) = if entry.entry_type == EntryType::Symlink && self.opts.follow_symlinks {
+                        self.fs.check_policy(&child_url, FsPermissionSet::READ, self.op)?;
+                        match self.resolve_symlink(&child_url).await? {
+                            (can, Some(st)) if st.entry_type == EntryType::Directory => { self.track(st.dev, st.ino, &can, &child_url)?; (EntryType::Directory, true) }
+                            (_, Some(st)) => (st.entry_type, false),
+                            (_, None) => (EntryType::Symlink, false),
                         }
-                        return Ok(Some(ActiveDir {
-                            url: next.url,
-                            rel_prefix: next.rel_prefix,
-                            child_depth: next.child_depth,
-                            stream,
-                        }));
-                    }
-                    Err(e)
-                        if next.prefix_jump.is_some()
-                            && matches!(
-                                e.code,
-                                FsErrorCode::NotFound | FsErrorCode::NotADirectory
-                            ) =>
-                    {
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            Ok(None)
-        }
-
-        async fn resolve_followed_symlink(
-            &mut self,
-            child_url: &Url,
-        ) -> FsResult<(EntryType, bool)> {
-            self.fs
-                .check_policy(child_url, FsPermissionSet::READ, self.op_name)?;
-            let provider = self.mount.provider.as_ref();
-            let ops = provider.supported_ops();
-            let canonical = if ops.realpath {
-                let resolved = canonicalize_for_policy(provider, child_url).await?;
-                self.fs
-                    .check_policy(&resolved, FsPermissionSet::READ, self.op_name)?;
-                self.check_mount_boundary(&resolved, child_url)?;
-                resolved
-            } else {
-                self.check_mount_boundary(child_url, child_url)?;
-                child_url.clone()
-            };
-            if !ops.stat {
-                return Ok((EntryType::Symlink, false));
-            }
-            let stats = provider.stat(canonical.clone(), true).await?;
-            if stats.entry_type == EntryType::Directory {
-                let inserted = if let (Some(dev), Some(ino)) = (stats.dev, stats.ino) {
-                    self.visited_inodes.insert((dev, ino))
-                } else {
-                    self.visited_urls.insert(ensure_dir_url(canonical.clone()))
-                };
-                if !inserted {
-                    return Err(FsError::invalid_path(
-                        Some(child_url.clone()),
-                        format!("symbolic link loop detected at {canonical}"),
-                    ));
-                }
-                return Ok((EntryType::Directory, true));
-            }
-            Ok((stats.entry_type, false))
-        }
-
-        async fn step(&mut self) -> Option<FsResult<WalkEntry>> {
-            if self.done || self.max_entries.is_some_and(|max| self.emitted >= max) {
-                self.done = true;
-                return None;
-            }
-            match self.step_inner().await {
-                Ok(Some(entry)) => Some(Ok(entry)),
-                Ok(None) => {
-                    self.done = true;
-                    None
-                }
-                Err(err) => {
-                    self.done = true;
-                    Some(Err(err))
-                }
-            }
-        }
-
-        async fn step_inner(&mut self) -> FsResult<Option<WalkEntry>> {
-            loop {
-                if self.active.is_none() {
-                    let Some(active) = self.open_next_dir().await? else {
-                        return Ok(None);
-                    };
-                    self.active = Some(active);
-                }
-                let next_item = self
-                    .active
-                    .as_mut()
-                    .expect("active dir")
-                    .stream
-                    .next()
-                    .await;
-                let dir_entry = match next_item {
-                    None => {
-                        self.active = None;
-                        continue;
-                    }
-                    Some(res) => res?,
-                };
-                let active = self.active.as_ref().expect("active dir");
-                let (parent_url, rel_prefix, child_depth) = (
-                    active.url.clone(),
-                    active.rel_prefix.clone(),
-                    active.child_depth,
-                );
-
-                if !self.dot && dir_entry.name.starts_with('.') {
-                    continue;
-                }
-                let rel_path = if rel_prefix.is_empty() {
-                    dir_entry.name.clone()
-                } else {
-                    format!("{rel_prefix}/{}", dir_entry.name)
-                };
-                if self
-                    .exclude
-                    .as_ref()
-                    .is_some_and(|ex| ex.is_match(&rel_path))
-                {
-                    continue;
-                }
-                let mut child_url = resolve_path(vec![dir_entry.name.clone()], Some(&parent_url))?;
-                let (effective_type, already_recorded) =
-                    if dir_entry.entry_type == EntryType::Symlink && self.follow_symlinks {
-                        self.resolve_followed_symlink(&child_url).await?
-                    } else {
-                        (dir_entry.entry_type, false)
-                    };
-
-                if effective_type == EntryType::Directory {
-                    child_url = ensure_dir_url(child_url);
-                    let can_descend = self.max_depth.is_none_or(|max| child_depth < max)
-                        && dir_matches_any_prefix(&rel_path, &self.static_prefixes);
-                    if can_descend {
-                        if self.follow_symlinks && !already_recorded {
-                            let canonical = self
-                                .fs
-                                .resolve_policy_url(
-                                    &self.mount,
-                                    &child_url,
-                                    FsPermissionSet::READ,
-                                    self.op_name,
-                                    true,
-                                )
-                                .await?;
-                            self.check_mount_boundary(&canonical, &child_url)?;
-                            if !self.record_visited_dir(&canonical).await? {
-                                return Err(FsError::invalid_path(
-                                    Some(child_url),
-                                    format!("symbolic link loop detected at {canonical}"),
-                                ));
+                    } else { (entry.entry_type, false) };
+                    if eff_type == EntryType::Directory {
+                        child_url = dir_url(child_url);
+                        if self.opts.max_depth.is_none_or(|m| depth < m) {
+                            if self.opts.follow_symlinks && !rec {
+                                let can = self.fs.resolve_policy_url(&self.mount, &child_url, FsPermissionSet::READ, self.op, true).await?;
+                                self.check_mount(&can, &child_url)?;
+                                self.record(&can, &child_url).await?;
                             }
+                            self.pending.push((child_url.clone(), rel.clone(), depth + 1));
                         }
-                        self.pending.push(PendingDir {
-                            url: child_url.clone(),
-                            rel_prefix: rel_path.clone(),
-                            child_depth: child_depth + 1,
-                            prefix_jump: None,
-                        });
+                        if !self.opts.include_dirs { continue; }
                     }
-                    if !self.include_dirs {
-                        continue;
-                    }
+                    if self.include.as_ref().is_some_and(|inc| !inc.is_match(&rel)) { continue; }
+                    self.emitted += 1;
+                    return Ok(Some(WalkEntry { url: child_url, relative_path: rel, name: entry.name, entry_type: eff_type, depth }));
                 }
-                if self
-                    .include
-                    .as_ref()
-                    .is_some_and(|inc| !inc.is_match(&rel_path))
-                {
-                    continue;
-                }
-                self.emitted += 1;
-                return Ok(Some(WalkEntry {
-                    url: child_url,
-                    relative_path: rel_path,
-                    name: dir_entry.name,
-                    entry_type: effective_type,
-                    depth: child_depth,
-                }));
             }
         }
-    }
-
-    fn unfold_walk(state: WalkState) -> WalkStream {
-        Box::pin(stream::unfold(state, |mut state| async move {
-            let item = state.step().await?;
-            Some((item, state))
-        }))
-    }
-
-    pub(crate) fn start_walk(fs: &Fs, root_url: Url, options: WalkOptions) -> FsResult<WalkStream> {
-        let root_url = ensure_dir_url(root_url);
-        fs.check_policy(&root_url, FsPermissionSet::READ, "walk")?;
-        let mount = fs.route(&root_url)?;
-        mount.require_op(FsOp::Readdir, &root_url)?;
-        if options.max_depth == Some(0) || options.max_entries == Some(0) {
-            return Ok(Box::pin(stream::empty()));
+        fn start(fs: &Fs, root: Url, op: &'static str, opts: WalkOptions, jump: Vec<String>, include: Option<GlobMatcher>, exclude: Option<GlobMatcher>) -> FsResult<WalkStream> {
+            let root = dir_url(root);
+            fs.check_policy(&root, FsPermissionSet::READ, op)?;
+            let mount = fs.route(&root)?;
+            mount.require_op(|o| o.readdir, "readdir", &root)?;
+            if opts.max_depth == Some(0) || opts.max_entries == Some(0) { return Ok(Box::pin(stream::empty())); }
+            let state = WalkState {
+                fs: fs.clone(), mount, op, jump, pending: vec![(root, String::new(), 1)], active: None,
+                include, exclude, opts, emitted: 0, inodes: HashSet::new(), urls: HashSet::new(), root_rec: false, done: false,
+            };
+            Ok(Box::pin(stream::unfold(state, |mut s| async move {
+                if s.done || s.opts.max_entries.is_some_and(|m| s.emitted >= m) { return None; }
+                match s.step().await { Ok(Some(e)) => Some((Ok(e), s)), Ok(None) => None, Err(e) => { s.done = true; Some((Err(e), s)) } }
+            })))
         }
-        Ok(unfold_walk(WalkState {
-            fs: fs.clone(),
-            mount,
-            op_name: "walk",
-            pending: vec![PendingDir {
-                url: root_url,
-                rel_prefix: String::new(),
-                child_depth: 1,
-                prefix_jump: None,
-            }],
-            active: None,
-            include: None,
-            exclude: None,
-            static_prefixes: Vec::new(),
-            max_depth: options.max_depth,
-            max_entries: options.max_entries,
-            follow_symlinks: options.follow_symlinks,
-            include_dirs: options.include_dirs,
-            dot: options.dot,
-            emitted: 0,
-            visited_inodes: HashSet::new(),
-            visited_urls: HashSet::new(),
-            root_recorded: false,
-            done: false,
-        }))
-    }
-
-    pub(crate) fn start_glob(fs: &Fs, root_url: Url, options: GlobOptions) -> FsResult<WalkStream> {
-        let root_url = ensure_dir_url(root_url);
-        fs.check_policy(&root_url, FsPermissionSet::READ, "glob")?;
-        let mount = fs.route(&root_url)?;
-        mount.require_op(FsOp::Readdir, &root_url)?;
-
-        let (mut include_patterns, mut exclude_patterns) = (Vec::new(), Vec::new());
-        for raw in &options.include {
-            if let Some(neg) = raw.strip_prefix('!') {
-                exclude_patterns.push(normalize_glob_pattern(neg, &root_url)?);
-            } else {
-                include_patterns.push(normalize_glob_pattern(raw, &root_url)?);
-            }
+        pub(crate) fn start_walk(fs: &Fs, root: Url, opts: WalkOptions) -> FsResult<WalkStream> { start(fs, root, "walk", opts, Vec::new(), None, None) }
+        pub(crate) fn start_glob(fs: &Fs, root: Url, o: GlobOptions) -> FsResult<WalkStream> {
+            let (mut inc, mut exc) = (Vec::new(), Vec::new());
+            for r in &o.include { if let Some(n) = r.strip_prefix('!') { exc.push(norm_glob(n, &root)?); } else { inc.push(norm_glob(r, &root)?); } }
+            for r in &o.exclude { exc.push(norm_glob(r.strip_prefix('!').unwrap_or(r), &root)?); }
+            let map_e = |e: crate::glob::GlobError| FsError::invalid_path(Some(root.clone()), e.to_string());
+            let include = GlobMatcher::try_new(&inc).map_err(map_e)?;
+            let exclude = (!exc.is_empty()).then(|| GlobMatcher::try_new(&exc).map_err(map_e)).transpose()?;
+            if inc.is_empty() { return Ok(Box::pin(stream::empty())); }
+            let jump = common_dir_prefix(&inc);
+            start(fs, root, "glob", WalkOptions { max_depth: o.max_depth, max_entries: o.max_entries, follow_symlinks: o.follow_symlinks, include_dirs: o.include_dirs, dot: o.dot }, jump, Some(include), exclude)
         }
-        for raw in &options.exclude {
-            exclude_patterns.push(normalize_glob_pattern(
-                raw.strip_prefix('!').unwrap_or(raw.as_str()),
-                &root_url,
-            )?);
-        }
-
-        let include_matcher = GlobMatcher::try_new(&include_patterns).map_err(|err| {
-            FsError::invalid_path(
-                Some(root_url.clone()),
-                format!("invalid glob pattern: {err}"),
-            )
-        })?;
-        let exclude_matcher = (!exclude_patterns.is_empty())
-            .then(|| {
-                GlobMatcher::try_new(&exclude_patterns).map_err(|err| {
-                    FsError::invalid_path(
-                        Some(root_url.clone()),
-                        format!("invalid exclude glob pattern: {err}"),
-                    )
-                })
-            })
-            .transpose()?;
-
-        if include_patterns.is_empty()
-            || options.max_depth == Some(0)
-            || options.max_entries == Some(0)
-        {
-            return Ok(Box::pin(stream::empty()));
-        }
-
-        let static_prefixes: Vec<Vec<String>> = include_patterns
-            .iter()
-            .map(|p| static_dir_prefix(p))
-            .collect();
-        let jump_prefix = common_prefix(&static_prefixes);
-        let (start_url, rel_prefix, child_depth, prefix_jump) = if jump_prefix.is_empty() {
-            (root_url, String::new(), 1, None)
-        } else {
-            let jumped = ensure_dir_url(resolve_path(jump_prefix.clone(), Some(&root_url))?);
-            let rel = jump_prefix.join("/");
-            let depth = jump_prefix.len() + 1;
-            (
-                jumped,
-                rel,
-                depth,
-                Some(PrefixJump {
-                    root_url,
-                    segments: jump_prefix,
-                }),
-            )
-        };
-
-        if exclude_matcher
-            .as_ref()
-            .is_some_and(|ex| !rel_prefix.is_empty() && ex.is_match(&rel_prefix))
-        {
-            return Ok(Box::pin(stream::empty()));
-        }
-
-        Ok(unfold_walk(WalkState {
-            fs: fs.clone(),
-            mount,
-            op_name: "glob",
-            pending: vec![PendingDir {
-                url: start_url,
-                rel_prefix,
-                child_depth,
-                prefix_jump,
-            }],
-            active: None,
-            include: Some(include_matcher),
-            exclude: exclude_matcher,
-            static_prefixes,
-            max_depth: options.max_depth,
-            max_entries: options.max_entries,
-            follow_symlinks: options.follow_symlinks,
-            include_dirs: options.include_dirs,
-            dot: options.dot,
-            emitted: 0,
-            visited_inodes: HashSet::new(),
-            visited_urls: HashSet::new(),
-            root_recorded: false,
-            done: false,
-        }))
     }
 }

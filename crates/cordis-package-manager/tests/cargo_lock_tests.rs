@@ -1,12 +1,13 @@
 #![cfg(not(target_arch = "wasm32"))]
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use cordis_package_manager::{
-    PackageManager, PackageManagerConfig, PackageManagerError, load_cargo_lock,
-    load_cargo_lock_with_limit,
+    DEFAULT_MAX_FILE_BYTES, PackageManager, PackageManagerConfig, PackageManagerError,
+    load_cargo_lock,
 };
 
 fn unique_temp_dir(label: &str) -> PathBuf {
@@ -278,7 +279,9 @@ async fn reload_updates_cached_index_and_swaps_arc_atomically() {
 async fn missing_cargo_lock_succeeds_with_empty_index() {
     let tmp = unique_temp_dir("missing");
 
-    let graph = load_cargo_lock(&tmp, Duration::from_secs(5)).await.unwrap();
+    let graph = load_cargo_lock(&tmp, DEFAULT_MAX_FILE_BYTES, &BTreeMap::new())
+        .await
+        .unwrap();
     assert!(graph.is_none());
 
     let pm = PackageManager::new(&tmp, PackageManagerConfig::default())
@@ -299,8 +302,8 @@ async fn malformed_cargo_lock_returns_parse_error() {
         .err()
         .expect("malformed Cargo.lock must fail");
     assert!(
-        matches!(err, PackageManagerError::LockfileParse { .. }),
-        "expected LockfileParse, got: {err:?}"
+        matches!(err, PackageManagerError::Parse(..)),
+        "expected Parse, got: {err:?}"
     );
 
     let _ = std::fs::remove_dir_all(&tmp);
@@ -311,19 +314,12 @@ async fn oversized_cargo_lock_returns_too_large_error() {
     let tmp = unique_temp_dir("oversized");
     std::fs::write(tmp.join("Cargo.lock"), SAMPLE_LOCK_V1).unwrap();
 
-    let err = load_cargo_lock_with_limit(&tmp, Duration::from_secs(5), 32)
+    let err = load_cargo_lock(&tmp, 32, &BTreeMap::new())
         .await
         .expect_err("oversized Cargo.lock must fail");
     assert!(
-        matches!(
-            err,
-            PackageManagerError::LockfileTooLarge {
-                size,
-                limit: 32,
-                ..
-            } if size > 32
-        ),
-        "expected LockfileTooLarge, got: {err:?}"
+        matches!(err, PackageManagerError::TooLarge(_, size, 32) if size > 32),
+        "expected TooLarge, got: {err:?}"
     );
 
     let _ = std::fs::remove_dir_all(&tmp);
@@ -339,8 +335,8 @@ async fn directory_cargo_lock_is_rejected() {
         .err()
         .expect("directory Cargo.lock must fail");
     assert!(
-        matches!(err, PackageManagerError::InvalidLockfilePath(_)),
-        "expected InvalidLockfilePath, got: {err:?}"
+        matches!(err, PackageManagerError::InvalidPath(_)),
+        "expected InvalidPath, got: {err:?}"
     );
 
     let _ = std::fs::remove_dir_all(&tmp);
@@ -363,8 +359,8 @@ async fn symlink_escaping_workspace_root_is_rejected() {
         .err()
         .expect("symlink escaping workspace root must fail");
     assert!(
-        matches!(err, PackageManagerError::InvalidLockfilePath(_)),
-        "expected InvalidLockfilePath, got: {err:?}"
+        matches!(err, PackageManagerError::InvalidPath(_)),
+        "expected InvalidPath, got: {err:?}"
     );
 
     let _ = std::fs::remove_dir_all(&tmp);

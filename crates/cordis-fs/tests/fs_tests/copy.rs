@@ -10,7 +10,9 @@ use cordis_fs::error::{FsError, FsErrorCode, FsResult};
 use cordis_fs::provider::{BoxFuture, FsProvider, SupportedOps};
 
 use cordis_fs::fs::Fs;
-use cordis_fs::fs::{COPY_DIRECTORY_CONCURRENCY, MAX_COPY_DEPTH};
+
+const COPY_DIRECTORY_CONCURRENCY: usize = 8;
+const MAX_COPY_DEPTH: usize = 64;
 
 struct ConcurrentCopyProvider {
     state: Mutex<ConcurrentCopyState>,

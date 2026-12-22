@@ -1,14 +1,16 @@
-use std::collections::HashMap;
+use std::cmp::Ordering as CmpOrdering;
+use std::collections::{BinaryHeap, HashMap};
 use std::future::{Future, poll_fn};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Poll;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cordis_core::lock::lock;
 use cordis_core::{AbortSignal, AbortSubscription, Context, Scoped, Service};
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
@@ -19,9 +21,19 @@ use crate::{
 
 const NO_NEXT_RUN: i64 = i64::MIN;
 const WALL_CLOCK_RESYNC_MS: i64 = 1_000;
+const TIMEOUT_SHARDS: usize = 16;
+const FLAG_PAUSED: u8 = 1 << 0;
+const FLAG_CANCELLED: u8 = 1 << 1;
+
+static NEXT_THREAD_SHARD: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static THREAD_SHARD: usize =
+        NEXT_THREAD_SHARD.fetch_add(1, Ordering::Relaxed) & (TIMEOUT_SHARDS - 1);
+}
 
 type DisposeCb = Box<dyn FnOnce() + Send>;
 type TriggerCb = Arc<dyn Fn() + Send + Sync>;
+type NamedDispatch = (Arc<NamedMetrics>, Arc<InFlightTracker>, TriggerCb);
 
 fn current_utc_ms() -> i64 {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
@@ -57,7 +69,8 @@ fn read_ts(atom: &AtomicI64) -> Option<i64> {
     }
 }
 
-fn resolve_cron_now_ms(anchor: &mut Instant, base_ms: &mut i64, now: Instant, wall_ms: i64) -> i64 {
+fn resolve_cron_now_ms(anchor: &mut Instant, base_ms: &mut i64) -> i64 {
+    let (now, wall_ms) = (Instant::now(), current_utc_ms());
     let elapsed =
         i64::try_from(now.saturating_duration_since(*anchor).as_millis()).unwrap_or(i64::MAX);
     let virt = base_ms.saturating_add(elapsed);
@@ -70,34 +83,9 @@ fn resolve_cron_now_ms(anchor: &mut Instant, base_ms: &mut i64, now: Instant, wa
     }
 }
 
-// ---------------------------------------------------------------------------
-// Fiber-scoped abort subscriptions (single or deduplicated caller+provider pair)
-// ---------------------------------------------------------------------------
-
-struct PairSubs {
-    aborted: bool,
-    primary: Option<AbortSubscription>,
-    secondary: Option<AbortSubscription>,
-}
-
-enum SubInner {
-    Single(#[allow(dead_code)] AbortSubscription),
-    Pair(Arc<Mutex<PairSubs>>),
-}
-
-struct TimerSub(SubInner);
-
-impl Drop for TimerSub {
-    fn drop(&mut self) {
-        if let SubInner::Pair(subs) = &self.0 {
-            let (p, s) = {
-                let mut g = lock(subs);
-                (g.primary.take(), g.secondary.take())
-            };
-            drop(p);
-            drop(s);
-        }
-    }
+struct TimerSub {
+    _p: AbortSubscription,
+    _s: Option<AbortSubscription>,
 }
 
 #[derive(Clone)]
@@ -133,63 +121,104 @@ impl TimerScope {
         }
         let Some(ref secondary) = self.secondary else {
             let sub = self.primary.on_abort_scoped(callback);
-            return (!self.primary.is_aborted()).then_some(TimerSub(SubInner::Single(sub)));
+            return (!self.primary.is_aborted()).then_some(TimerSub { _p: sub, _s: None });
         };
-
         let cb: Arc<Mutex<Option<DisposeCb>>> = Arc::new(Mutex::new(Some(Box::new(callback))));
-        let subs = Arc::new(Mutex::new(PairSubs {
-            aborted: false,
-            primary: None,
-            secondary: None,
-        }));
-        let fire = |cb: Arc<Mutex<Option<DisposeCb>>>, subs: Arc<Mutex<PairSubs>>| {
-            move || {
-                let (p, s) = {
-                    let mut g = lock(&subs);
-                    g.aborted = true;
-                    (g.primary.take(), g.secondary.take())
-                };
-                drop(p);
-                drop(s);
-                if let Some(f) = lock(&cb).take() {
-                    f();
-                }
+        let cb2 = Arc::clone(&cb);
+        let s1 = self.primary.on_abort_scoped(move || {
+            if let Some(f) = lock(&cb).take() {
+                f();
             }
-        };
-
-        let s1 = self
-            .primary
-            .on_abort_scoped(fire(Arc::clone(&cb), Arc::clone(&subs)));
-        {
-            let mut g = lock(&subs);
-            if g.aborted {
-                drop(g);
-                drop(s1);
-                return None;
-            }
-            g.primary = Some(s1);
-        }
-        let s2 = secondary.on_abort_scoped(fire(cb, Arc::clone(&subs)));
-        let drop_s2 = {
-            let mut g = lock(&subs);
-            if g.aborted {
-                Some(s2)
-            } else {
-                g.secondary = Some(s2);
-                None
-            }
-        };
-        if drop_s2.is_some() {
-            drop(drop_s2);
+        });
+        if self.primary.is_aborted() {
             return None;
         }
-        Some(TimerSub(SubInner::Pair(subs)))
+        let s2 = secondary.on_abort_scoped(move || {
+            if let Some(f) = lock(&cb2).take() {
+                f();
+            }
+        });
+        (!secondary.is_aborted()).then_some(TimerSub {
+            _p: s1,
+            _s: Some(s2),
+        })
+    }
+
+    fn spawn_interval(
+        &self,
+        delay: Duration,
+        initial_utc: Option<(Option<i64>, Arc<AtomicI64>)>,
+        paused: Arc<AtomicBool>,
+        anon_guard: Option<AnonDropGuard>,
+        cb: TriggerCb,
+    ) -> AbortHandle {
+        let (scope, start) = (self.clone(), Instant::now() + delay);
+        tokio::spawn(async move {
+            let _guard = anon_guard;
+            let mut ticker = tokio::time::interval_at(start, delay);
+            let (mut sched, next_atom) = initial_utc.map_or((None, None), |(s, a)| (s, Some(a)));
+            loop {
+                ticker.tick().await;
+                if scope.is_disposed() {
+                    break;
+                }
+                if let Some(ref a) = next_atom {
+                    let base = sched.map_or_else(current_utc_ms, |ms| current_utc_ms().max(ms));
+                    sched = add_delay_ms(base, delay);
+                    a.store(sched.unwrap_or(NO_NEXT_RUN), Ordering::Release);
+                }
+                if !paused.load(Ordering::Acquire) {
+                    cb();
+                }
+            }
+        })
+        .abort_handle()
+    }
+
+    fn spawn_cron(
+        &self,
+        schedule: CronSchedule,
+        start_utc_ms: i64,
+        next_run_atom: Option<Arc<AtomicI64>>,
+        paused: Arc<AtomicBool>,
+        anon_guard: Option<AnonDropGuard>,
+        cb: TriggerCb,
+    ) -> AbortHandle {
+        let (scope, mut anchor) = (self.clone(), Instant::now());
+        tokio::spawn(async move {
+            let _guard = anon_guard;
+            let Some(mut next_ms) = schedule.next_utc_millis_after(start_utc_ms) else {
+                if let Some(ref a) = next_run_atom {
+                    a.store(NO_NEXT_RUN, Ordering::Release);
+                }
+                return;
+            };
+            let mut base_ms = start_utc_ms;
+            loop {
+                if resolve_cron_now_ms(&mut anchor, &mut base_ms) < next_ms {
+                    let off = u64::try_from(next_ms.saturating_sub(base_ms)).unwrap_or(0);
+                    tokio::time::sleep_until(anchor + Duration::from_millis(off)).await;
+                }
+                if scope.is_disposed() {
+                    break;
+                }
+                let after_ms = resolve_cron_now_ms(&mut anchor, &mut base_ms);
+                let upcoming = schedule.next_utc_millis_after(next_ms.max(after_ms));
+                if let Some(ref a) = next_run_atom {
+                    a.store(upcoming.unwrap_or(NO_NEXT_RUN), Ordering::Release);
+                }
+                if !paused.load(Ordering::Acquire) {
+                    cb();
+                }
+                let Some(u) = upcoming else { break };
+                next_ms = u;
+            }
+        })
+        .abort_handle()
     }
 }
 
-// ---------------------------------------------------------------------------
 // Lock-free in-flight async execution tracker & metrics
-// ---------------------------------------------------------------------------
 
 #[derive(Default)]
 struct InFlightTracker {
@@ -220,10 +249,7 @@ impl InFlightTracker {
         }
         self.active.fetch_add(1, Ordering::SeqCst);
         let guard = InFlightGuard(Arc::clone(self));
-        if self.closed.load(Ordering::SeqCst) {
-            return None;
-        }
-        Some(guard)
+        (!self.closed.load(Ordering::SeqCst)).then_some(guard)
     }
 
     fn close(&self) {
@@ -291,57 +317,225 @@ impl NamedMetrics {
     }
 }
 
-fn make_async_dispatcher<F, Fut>(
-    callback: F,
-    overlap: OverlapPolicy,
-    metrics: Option<Arc<NamedMetrics>>,
-    timer_tracker: Arc<InFlightTracker>,
-    service_tracker: Arc<InFlightTracker>,
-) -> TriggerCb
-where
-    F: Fn() -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = ()> + Send + 'static,
-{
-    let cb = Arc::new(callback);
-    let busy = (overlap == OverlapPolicy::Skip).then(|| Arc::new(AtomicBool::new(false)));
-    Arc::new(move || {
-        let overlap_guard = if let Some(ref flag) = busy {
-            if flag
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
-                if let Some(ref m) = metrics {
-                    m.skipped_count.fetch_add(1, Ordering::AcqRel);
-                }
+// Thread-sharded timeout_cb driver (single-allocation entries, zero per-call task)
+
+trait TimeoutTask: Send + Sync {
+    fn state(&self) -> &AtomicU8;
+    fn is_disposed(&self) -> bool;
+    fn fire_if_active(&self);
+    fn cancel(&self);
+}
+
+struct TimeoutEntry<F> {
+    state: AtomicU8,
+    scope: TimerScope,
+    callback: Mutex<Option<F>>,
+}
+
+impl<F: FnOnce() + Send + 'static> TimeoutTask for TimeoutEntry<F> {
+    fn state(&self) -> &AtomicU8 {
+        &self.state
+    }
+    fn is_disposed(&self) -> bool {
+        self.scope.is_disposed()
+    }
+    fn fire_if_active(&self) {
+        let prev = self.state.fetch_or(FLAG_CANCELLED, Ordering::AcqRel);
+        if (prev & (FLAG_CANCELLED | FLAG_PAUSED)) != 0 || self.scope.is_disposed() {
+            let _ = lock(&self.callback).take();
+        } else if let Some(cb) = lock(&self.callback).take() {
+            cb();
+        }
+    }
+    fn cancel(&self) {
+        if (self.state.fetch_or(FLAG_CANCELLED, Ordering::AcqRel) & FLAG_CANCELLED) == 0 {
+            let _ = lock(&self.callback).take();
+        }
+    }
+}
+
+struct ScheduledTimeout {
+    deadline: Instant,
+    seq: u64,
+    task: Arc<dyn TimeoutTask>,
+}
+impl PartialEq for ScheduledTimeout {
+    fn eq(&self, o: &Self) -> bool {
+        (self.deadline, self.seq) == (o.deadline, o.seq)
+    }
+}
+impl Eq for ScheduledTimeout {}
+impl PartialOrd for ScheduledTimeout {
+    fn partial_cmp(&self, o: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for ScheduledTimeout {
+    fn cmp(&self, o: &Self) -> CmpOrdering {
+        (o.deadline, o.seq).cmp(&(self.deadline, self.seq))
+    }
+}
+
+#[derive(Default)]
+struct ShardQueue {
+    heap: BinaryHeap<ScheduledTimeout>,
+    driver_spawned: bool,
+    closed: bool,
+    next_seq: u64,
+    next_wake: Option<Instant>,
+    compact_at: usize,
+}
+
+#[derive(Default)]
+struct TimeoutShard {
+    queue: Mutex<ShardQueue>,
+    notify: Notify,
+}
+
+async fn run_timeout_shard(shard: Arc<TimeoutShard>, provider: AbortSignal) {
+    let mut abort_fut = provider.aborted();
+    let mut ready: Vec<Arc<dyn TimeoutTask>> = Vec::new();
+    loop {
+        let deadline_opt = {
+            let mut q = lock(&shard.queue);
+            if provider.is_aborted() {
+                let drained: Vec<_> = q.heap.drain().collect();
+                (q.driver_spawned, q.next_wake) = (false, None);
+                drop(q);
+                drained
+                    .into_iter()
+                    .for_each(|i| drop(catch_unwind(AssertUnwindSafe(|| i.task.cancel()))));
                 return;
             }
-            Some(OverlapGuard(Arc::clone(flag)))
-        } else {
-            None
+            let now = Instant::now();
+            while let Some(top) = q.heap.peek() {
+                if (top.task.state().load(Ordering::Acquire) & FLAG_CANCELLED) != 0 {
+                    q.heap.pop();
+                } else if top.deadline <= now || top.task.is_disposed() {
+                    ready.push(q.heap.pop().unwrap().task);
+                } else {
+                    break;
+                }
+            }
+            if !ready.is_empty() {
+                q.next_wake = None;
+                None
+            } else if let Some(deadline) = q.heap.peek().map(|t| t.deadline) {
+                q.next_wake = Some(deadline);
+                Some(deadline)
+            } else if q.closed {
+                (q.driver_spawned, q.next_wake) = (false, None);
+                return;
+            } else {
+                q.next_wake = None;
+                None
+            }
         };
-        let Some(tg) = timer_tracker.try_acquire() else {
-            return;
-        };
-        let sg = service_tracker.acquire();
-        let ag = metrics.as_ref().map(NamedMetrics::start_run);
-        let cb = Arc::clone(&cb);
-        tokio::spawn(async move {
-            let (_sg, _tg, _og, _ag) = (sg, tg, overlap_guard, ag);
-            cb().await;
-        });
-    })
+        if !ready.is_empty() {
+            ready
+                .drain(..)
+                .for_each(|t| drop(catch_unwind(AssertUnwindSafe(|| t.fire_if_active()))));
+            continue;
+        }
+        let (mut notified, has_deadline) = (pin!(shard.notify.notified()), deadline_opt.is_some());
+        let mut sleep = pin!(tokio::time::sleep_until(
+            deadline_opt.unwrap_or_else(Instant::now),
+        ));
+        poll_fn(|cx| {
+            let done = provider.is_aborted()
+                || Pin::new(&mut abort_fut).poll(cx).is_ready()
+                || notified.as_mut().poll(cx).is_ready()
+                || (has_deadline && sleep.as_mut().poll(cx).is_ready());
+            if done { Poll::Ready(()) } else { Poll::Pending }
+        })
+        .await;
+    }
 }
 
-// ---------------------------------------------------------------------------
-// TimerHandle & ActiveAnonymousTimers & NamedRegistry
-// ---------------------------------------------------------------------------
+struct TimeoutDriver {
+    shards: [OnceLock<Arc<TimeoutShard>>; TIMEOUT_SHARDS],
+    provider: AbortSignal,
+}
+
+impl TimeoutDriver {
+    fn new(provider: AbortSignal) -> Arc<Self> {
+        Arc::new(Self {
+            shards: std::array::from_fn(|_| OnceLock::new()),
+            provider,
+        })
+    }
+
+    fn schedule<F: FnOnce() + Send + 'static>(
+        &self,
+        scope: TimerScope,
+        deadline: Instant,
+        callback: F,
+    ) -> TimerHandle {
+        let task: Arc<dyn TimeoutTask> = Arc::new(TimeoutEntry {
+            state: AtomicU8::new(0),
+            scope,
+            callback: Mutex::new(Some(callback)),
+        });
+        let shard = self.shards[THREAD_SHARD.with(|&i| i)].get_or_init(Arc::default);
+        let (spawn, need_wake) = {
+            let mut q = lock(&shard.queue);
+            if q.closed {
+                return TimerHandle::noop();
+            }
+            if q.heap.len() >= q.compact_at.max(256) {
+                q.heap
+                    .retain(|i| (i.task.state().load(Ordering::Acquire) & FLAG_CANCELLED) == 0);
+                q.compact_at = q.heap.len().saturating_mul(2).max(256);
+            }
+            let (seq, need_wake) = (q.next_seq, q.next_wake.is_none_or(|w| deadline < w));
+            q.next_seq = seq.wrapping_add(1);
+            q.heap.push(ScheduledTimeout {
+                deadline,
+                seq,
+                task: Arc::clone(&task),
+            });
+            (!std::mem::replace(&mut q.driver_spawned, true), need_wake)
+        };
+        if spawn {
+            tokio::spawn(run_timeout_shard(Arc::clone(shard), self.provider.clone()));
+        } else if need_wake {
+            shard.notify.notify_one();
+        }
+        TimerHandle(HandleKind::Timeout(task))
+    }
+
+    fn cancel_all(&self) {
+        for shard in self.shards.iter().filter_map(OnceLock::get) {
+            let drained: Vec<_> = lock(&shard.queue).heap.drain().collect();
+            drained.into_iter().for_each(|i| i.task.cancel());
+        }
+    }
+}
+
+impl Drop for TimeoutDriver {
+    fn drop(&mut self) {
+        for shard in self.shards.iter().filter_map(OnceLock::get) {
+            lock(&shard.queue).closed = true;
+            shard.notify.notify_one();
+        }
+    }
+}
+
+// TimerHandle, ActiveAnon, and NamedRegistry
 
 #[derive(Clone)]
-pub struct TimerHandle {
-    dispose_fn: Arc<Mutex<Option<DisposeCb>>>,
-    paused: Arc<AtomicBool>,
-    in_flight: Arc<InFlightTracker>,
+enum HandleKind {
+    Noop,
+    Timeout(Arc<dyn TimeoutTask>),
+    Managed(
+        Arc<Mutex<Option<DisposeCb>>>,
+        Arc<AtomicBool>,
+        Arc<InFlightTracker>,
+    ),
 }
+
+#[derive(Clone)]
+pub struct TimerHandle(HandleKind);
 
 impl TimerHandle {
     fn new<F: FnOnce() + Send + 'static>(
@@ -349,95 +543,101 @@ impl TimerHandle {
         in_flight: Arc<InFlightTracker>,
         f: F,
     ) -> Self {
-        Self {
-            dispose_fn: Arc::new(Mutex::new(Some(Box::new(f)))),
+        Self(HandleKind::Managed(
+            Arc::new(Mutex::new(Some(Box::new(f)))),
             paused,
             in_flight,
-        }
+        ))
     }
 
     fn noop() -> Self {
-        Self::new(
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(InFlightTracker::default()),
-            || {},
-        )
+        Self(HandleKind::Noop)
+    }
+
+    fn set_paused(&self, value: bool) {
+        match &self.0 {
+            HandleKind::Noop => {}
+            HandleKind::Timeout(t) if value => {
+                t.state().fetch_or(FLAG_PAUSED, Ordering::AcqRel);
+            }
+            HandleKind::Timeout(t) => {
+                t.state().fetch_and(!FLAG_PAUSED, Ordering::AcqRel);
+            }
+            HandleKind::Managed(_, paused, _) => paused.store(value, Ordering::Release),
+        }
     }
 
     pub fn dispose(&self) {
-        self.in_flight.close();
-        if let Some(f) = lock(&self.dispose_fn).take() {
-            f();
+        match &self.0 {
+            HandleKind::Noop => {}
+            HandleKind::Timeout(t) => t.cancel(),
+            HandleKind::Managed(dispose_fn, _, in_flight) => {
+                in_flight.close();
+                if let Some(f) = lock(dispose_fn).take() {
+                    f();
+                }
+            }
         }
     }
 
     pub async fn dispose_and_wait(&self) {
         self.dispose();
-        self.in_flight.wait().await;
+        if let HandleKind::Managed(_, _, in_flight) = &self.0 {
+            in_flight.wait().await;
+        }
     }
 
     pub async fn dispose_and_wait_timeout(&self, timeout: Duration) -> Result<(), TimerError> {
         self.dispose();
-        self.in_flight.wait_timeout(timeout).await
+        match &self.0 {
+            HandleKind::Managed(_, _, in_flight) => in_flight.wait_timeout(timeout).await,
+            _ => Ok(()),
+        }
     }
 
     pub fn pause(&self) {
-        self.paused.store(true, Ordering::Release);
+        self.set_paused(true);
     }
 
     pub fn resume(&self) {
-        self.paused.store(false, Ordering::Release);
+        self.set_paused(false);
     }
 
     pub fn is_paused(&self) -> bool {
-        self.paused.load(Ordering::Acquire)
+        match &self.0 {
+            HandleKind::Noop => false,
+            HandleKind::Timeout(t) => (t.state().load(Ordering::Acquire) & FLAG_PAUSED) != 0,
+            HandleKind::Managed(_, paused, _) => paused.load(Ordering::Acquire),
+        }
     }
 }
 
-struct ActiveAnon {
-    abort: AbortHandle,
+struct ManagedSlot {
+    abort: Option<AbortHandle>,
     in_flight: Arc<InFlightTracker>,
-    sub_state: Arc<Mutex<TaskSubState>>,
+    sub: Option<TimerSub>,
+}
+
+impl ManagedSlot {
+    fn cleanup(self) {
+        self.in_flight.close();
+        if let Some(a) = self.abort {
+            a.abort();
+        }
+        drop(self.sub);
+    }
 }
 
 #[derive(Default)]
 struct AnonTimers {
     next_id: u64,
-    entries: HashMap<u64, ActiveAnon>,
+    entries: HashMap<u64, ManagedSlot>,
 }
 
-struct TaskSubState {
-    completed: bool,
-    sub: Option<TimerSub>,
-    reg: Option<(Arc<Mutex<AnonTimers>>, u64)>,
-}
-
-impl TaskSubState {
-    fn new() -> Arc<Mutex<Self>> {
-        Arc::new(Mutex::new(Self {
-            completed: false,
-            sub: None,
-            reg: None,
-        }))
-    }
-
-    fn clear(state: &Arc<Mutex<Self>>) {
-        let (sub, reg) = {
-            let mut g = lock(state);
-            g.completed = true;
-            (g.sub.take(), g.reg.take())
-        };
-        if let Some((anon, id)) = reg {
-            lock(&anon).entries.remove(&id);
-        }
-        drop(sub);
-    }
-}
-
-struct TaskSubGuard(Arc<Mutex<TaskSubState>>);
-impl Drop for TaskSubGuard {
+struct AnonDropGuard(Arc<Mutex<AnonTimers>>, u64);
+impl Drop for AnonDropGuard {
     fn drop(&mut self) {
-        TaskSubState::clear(&self.0);
+        drop(lock(&self.0).entries.remove(&self.1));
     }
 }
 
@@ -447,20 +647,10 @@ struct NamedEntry {
     next_run_utc_ms: Arc<AtomicI64>,
     paused: Arc<AtomicBool>,
     metrics: Arc<NamedMetrics>,
-    in_flight: Arc<InFlightTracker>,
-    abort: Option<AbortHandle>,
-    sub: Option<TimerSub>,
+    slot: ManagedSlot,
 }
 
 impl NamedEntry {
-    fn cleanup(self) {
-        self.in_flight.close();
-        if let Some(a) = self.abort {
-            a.abort();
-        }
-        drop(self.sub);
-    }
-
     fn to_info(&self, name: String) -> NamedTimerInfo {
         NamedTimerInfo {
             name,
@@ -483,73 +673,12 @@ struct NamedRegistry {
 
 impl NamedRegistry {
     fn remove_if_gen(&mut self, name: &str, generation: u64) -> Option<NamedEntry> {
-        if self
-            .entries
+        self.entries
             .get(name)
             .is_some_and(|e| e.generation == generation)
-        {
-            self.entries.remove(name)
-        } else {
-            None
-        }
+            .then(|| self.entries.remove(name))
+            .flatten()
     }
-}
-
-fn spawn_cron_task(
-    scope: TimerScope,
-    schedule: CronSchedule,
-    start_utc_ms: i64,
-    next_run_atom: Option<Arc<AtomicI64>>,
-    paused: Arc<AtomicBool>,
-    sub_state: Option<Arc<Mutex<TaskSubState>>>,
-    cb: TriggerCb,
-) -> AbortHandle {
-    let sub_guard = sub_state.map(TaskSubGuard);
-    let mut anchor = Instant::now();
-    tokio::spawn(async move {
-        let _sub_guard = sub_guard;
-        let Some(mut next_ms) = schedule.next_utc_millis_after(start_utc_ms) else {
-            if let Some(ref a) = next_run_atom {
-                a.store(NO_NEXT_RUN, Ordering::Release);
-            }
-            return;
-        };
-        let mut base_ms = start_utc_ms;
-        loop {
-            let now_ms =
-                resolve_cron_now_ms(&mut anchor, &mut base_ms, Instant::now(), current_utc_ms());
-            if now_ms < next_ms {
-                let off = u64::try_from(next_ms.saturating_sub(base_ms)).unwrap_or(0);
-                tokio::time::sleep_until(anchor + Duration::from_millis(off)).await;
-            }
-            if scope.is_disposed() {
-                break;
-            }
-            let after_ms =
-                resolve_cron_now_ms(&mut anchor, &mut base_ms, Instant::now(), current_utc_ms());
-            match schedule.next_utc_millis_after(next_ms.max(after_ms)) {
-                Some(upcoming) => {
-                    next_ms = upcoming;
-                    if let Some(ref a) = next_run_atom {
-                        a.store(upcoming, Ordering::Release);
-                    }
-                    if !paused.load(Ordering::Acquire) {
-                        cb();
-                    }
-                }
-                None => {
-                    if let Some(ref a) = next_run_atom {
-                        a.store(NO_NEXT_RUN, Ordering::Release);
-                    }
-                    if !paused.load(Ordering::Acquire) {
-                        cb();
-                    }
-                    break;
-                }
-            }
-        }
-    })
-    .abort_handle()
 }
 
 /// Fiber-scoped timer service backed by `tokio::time` with an O(1) named timer registry.
@@ -559,6 +688,7 @@ pub struct TimerService {
     registry: Arc<Mutex<NamedRegistry>>,
     in_flight: Arc<InFlightTracker>,
     anon: Arc<Mutex<AnonTimers>>,
+    timeouts: Arc<TimeoutDriver>,
 }
 
 impl Service for TimerService {
@@ -568,11 +698,14 @@ impl Service for TimerService {
 
 impl TimerService {
     pub fn for_context(ctx: &Context) -> Self {
+        let scope = TimerScope::from_context(ctx);
+        let timeouts = TimeoutDriver::new(scope.primary.clone());
         Self {
-            scope: TimerScope::from_context(ctx),
-            registry: Arc::new(Mutex::new(NamedRegistry::default())),
-            in_flight: Arc::new(InFlightTracker::default()),
-            anon: Arc::new(Mutex::new(AnonTimers::default())),
+            scope,
+            registry: Arc::default(),
+            in_flight: Arc::default(),
+            anon: Arc::default(),
+            timeouts,
         }
     }
 
@@ -582,6 +715,7 @@ impl TimerService {
             registry: Arc::clone(&scoped.inner().registry),
             in_flight: Arc::clone(&scoped.inner().in_flight),
             anon: Arc::clone(&scoped.inner().anon),
+            timeouts: Arc::clone(&scoped.inner().timeouts),
         }
     }
 
@@ -591,20 +725,11 @@ impl TimerService {
     }
 
     fn cancel_all(&self) {
-        let named: Vec<_> = lock(&self.registry)
-            .entries
-            .drain()
-            .map(|(_, e)| e)
-            .collect();
-        for e in named {
-            e.cleanup();
-        }
-        let anon: Vec<_> = lock(&self.anon).entries.drain().map(|(_, e)| e).collect();
-        for e in anon {
-            e.in_flight.close();
-            e.abort.abort();
-            TaskSubState::clear(&e.sub_state);
-        }
+        self.timeouts.cancel_all();
+        let named: Vec<_> = lock(&self.registry).entries.drain().collect();
+        named.into_iter().for_each(|(_, e)| e.slot.cleanup());
+        let anon: Vec<_> = lock(&self.anon).entries.drain().collect();
+        anon.into_iter().for_each(|(_, e)| e.cleanup());
     }
 
     pub async fn drain(&self) {
@@ -617,93 +742,107 @@ impl TimerService {
         self.in_flight.wait_timeout(timeout).await
     }
 
-    fn attach_anon(
+    fn finish_managed(
         &self,
-        abort: AbortHandle,
         paused: Arc<AtomicBool>,
         tracker: Arc<InFlightTracker>,
-        sub_state: Arc<Mutex<TaskSubState>>,
-        extra_cleanup: impl Fn() + Send + Sync + 'static,
+        abort: AbortHandle,
+        rm: Arc<dyn Fn() + Send + Sync>,
+        install: impl FnOnce(AbortHandle, TimerSub) -> Option<TimerSub>,
+    ) -> Option<TimerHandle> {
+        let (tr_d, ab_d, rm_d) = (Arc::clone(&tracker), abort.clone(), Arc::clone(&rm));
+        let Some(sub) = self.scope.on_abort(move || {
+            tr_d.close();
+            ab_d.abort();
+            rm_d();
+        }) else {
+            tracker.close();
+            abort.abort();
+            rm();
+            return None;
+        };
+        if let Some(sub) = install(abort.clone(), sub) {
+            tracker.close();
+            abort.abort();
+            drop(sub);
+            return Some(TimerHandle::new(paused, tracker, || {}));
+        }
+        Some(TimerHandle::new(paused, tracker, move || rm()))
+    }
+
+    fn spawn_anon(
+        &self,
+        tracker: Arc<InFlightTracker>,
+        spawn: impl FnOnce(Arc<AtomicBool>, AnonDropGuard) -> AbortHandle,
     ) -> TimerHandle {
+        if self.scope.is_disposed() {
+            tracker.close();
+            return TimerHandle::noop();
+        }
+        let paused = Arc::new(AtomicBool::new(false));
         let id = {
             let mut g = lock(&self.anon);
             g.next_id = g.next_id.wrapping_add(1).max(1);
             let id = g.next_id;
             g.entries.insert(
                 id,
-                ActiveAnon {
-                    abort: abort.clone(),
+                ManagedSlot {
+                    abort: None,
                     in_flight: Arc::clone(&tracker),
-                    sub_state: Arc::clone(&sub_state),
+                    sub: None,
                 },
             );
             id
         };
-        let completed = {
-            let mut st = lock(&sub_state);
-            if st.completed {
-                true
-            } else {
-                st.reg = Some((Arc::clone(&self.anon), id));
-                false
+        let abort = spawn(
+            Arc::clone(&paused),
+            AnonDropGuard(Arc::clone(&self.anon), id),
+        );
+        let anon_rm = Arc::clone(&self.anon);
+        let rm = Arc::new(move || {
+            if let Some(e) = lock(&anon_rm).entries.remove(&id) {
+                e.cleanup();
             }
-        };
-        if completed {
-            lock(&self.anon).entries.remove(&id);
-        }
-
-        let extra = Arc::new(extra_cleanup);
-        let (a_s, t_s, e_s) = (abort.clone(), Arc::clone(&tracker), Arc::clone(&extra));
-        if let Some(sub) = self.scope.on_abort(move || {
-            t_s.close();
-            a_s.abort();
-            e_s();
-        }) {
-            let drop_sub = {
-                let mut g = lock(&sub_state);
-                if g.completed {
-                    Some(sub)
-                } else {
-                    g.sub = Some(sub);
-                    None
-                }
-            };
-            drop(drop_sub);
-        }
-
-        TimerHandle::new(paused, tracker, move || {
-            abort.abort();
-            extra();
-            TaskSubState::clear(&sub_state);
+        });
+        self.finish_managed(paused, tracker, abort, rm, |ab, sub| {
+            let mut g = lock(&self.anon);
+            if let Some(e) = g.entries.get_mut(&id) {
+                (e.abort, e.sub) = (Some(ab), Some(sub));
+                None
+            } else {
+                Some(sub)
+            }
         })
+        .unwrap_or_else(TimerHandle::noop)
     }
 
     pub async fn timeout(&self, delay: Duration) -> Result<(), TimerError> {
         if self.scope.is_disposed() {
             return Err(TimerError::Disposed);
         }
-        let (tx, mut rx) = oneshot::channel::<()>();
-        let Some(_sub) = self.scope.on_abort(move || {
-            let _ = tx.send(());
-        }) else {
-            return Err(TimerError::Disposed);
-        };
+        let mut primary_abort = self.scope.primary.aborted();
+        let mut secondary_abort = self.scope.secondary.as_ref().map(AbortSignal::aborted);
         let mut sleep = pin!(tokio::time::sleep_until(Instant::now() + delay));
-        let res = poll_fn(|cx| {
-            if Pin::new(&mut rx).poll(cx).is_ready() {
+        poll_fn(|cx| {
+            if self.scope.is_disposed() {
                 Poll::Ready(Err(TimerError::Disposed))
             } else if sleep.as_mut().poll(cx).is_ready() {
-                Poll::Ready(Ok(()))
+                Poll::Ready(if self.scope.is_disposed() {
+                    Err(TimerError::Disposed)
+                } else {
+                    Ok(())
+                })
+            } else if Pin::new(&mut primary_abort).poll(cx).is_ready()
+                || secondary_abort
+                    .as_mut()
+                    .is_some_and(|f| Pin::new(f).poll(cx).is_ready())
+            {
+                Poll::Ready(Err(TimerError::Disposed))
             } else {
                 Poll::Pending
             }
         })
-        .await;
-        if res.is_err() || self.scope.is_disposed() {
-            Err(TimerError::Disposed)
-        } else {
-            Ok(())
-        }
+        .await
     }
 
     pub fn timeout_cb<F: FnOnce() + Send + 'static>(
@@ -714,67 +853,76 @@ impl TimerService {
         if self.scope.is_disposed() {
             return TimerHandle::noop();
         }
-        let cb = Arc::new(Mutex::new(Some(callback)));
-        let (scope, cb_t) = (self.scope.clone(), Arc::clone(&cb));
-        let paused = Arc::new(AtomicBool::new(false));
-        let paused_t = Arc::clone(&paused);
-        let sub_state = TaskSubState::new();
-        let sub_guard = TaskSubGuard(Arc::clone(&sub_state));
-        let deadline = Instant::now() + delay;
-        let abort = tokio::spawn(async move {
-            tokio::time::sleep_until(deadline).await;
-            drop(sub_guard);
-            if !scope.is_disposed()
-                && !paused_t.load(Ordering::Acquire)
-                && let Some(f) = lock(&cb_t).take()
-            {
-                f();
-            }
-        })
-        .abort_handle();
-        self.attach_anon(
-            abort,
-            paused,
-            Arc::new(InFlightTracker::default()),
-            sub_state,
-            move || {
-                lock(&cb).take();
-            },
-        )
+        self.timeouts
+            .schedule(self.scope.clone(), Instant::now() + delay, callback)
     }
 
-    fn interval_with_tracker(
+    fn wrap_async_cb<F, Fut>(
         &self,
-        delay: Duration,
-        tracker: Arc<InFlightTracker>,
-        cb: TriggerCb,
-    ) -> TimerHandle {
-        if self.scope.is_disposed() {
-            tracker.close();
-            return TimerHandle::noop();
-        }
-        let scope = self.scope.clone();
-        let paused = Arc::new(AtomicBool::new(false));
-        let paused_t = Arc::clone(&paused);
-        let sub_state = TaskSubState::new();
-        let sub_guard = TaskSubGuard(Arc::clone(&sub_state));
-        let delay = normalize_delay(delay);
-        let start = Instant::now() + delay;
-        let abort = tokio::spawn(async move {
-            let _sub_guard = sub_guard;
-            let mut ticker = tokio::time::interval_at(start, delay);
-            loop {
-                ticker.tick().await;
-                if scope.is_disposed() {
-                    break;
+        overlap: OverlapPolicy,
+        metrics: Option<Arc<NamedMetrics>>,
+        cb: F,
+    ) -> (Arc<InFlightTracker>, TriggerCb)
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let tracker = Arc::new(InFlightTracker::default());
+        let (cb, timer_tr, svc_tr) = (
+            Arc::new(cb),
+            Arc::clone(&tracker),
+            Arc::clone(&self.in_flight),
+        );
+        let busy = (overlap == OverlapPolicy::Skip).then(|| Arc::new(AtomicBool::new(false)));
+        let d: TriggerCb = Arc::new(move || {
+            let og = match busy {
+                Some(ref flag)
+                    if flag
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err() =>
+                {
+                    if let Some(ref m) = metrics {
+                        m.skipped_count.fetch_add(1, Ordering::AcqRel);
+                    }
+                    return;
                 }
-                if !paused_t.load(Ordering::Acquire) {
-                    cb();
-                }
-            }
-        })
-        .abort_handle();
-        self.attach_anon(abort, paused, tracker, sub_state, || {})
+                Some(ref flag) => Some(OverlapGuard(Arc::clone(flag))),
+                None => None,
+            };
+            let Some(tg) = timer_tr.try_acquire() else {
+                return;
+            };
+            let (sg, ag, cb) = (
+                svc_tr.acquire(),
+                metrics.as_ref().map(NamedMetrics::start_run),
+                Arc::clone(&cb),
+            );
+            tokio::spawn(async move {
+                let (_sg, _tg, _og, _ag) = (sg, tg, og, ag);
+                cb().await;
+            });
+        });
+        (tracker, d)
+    }
+
+    fn wrap_named_cb<F: Fn() + Send + Sync + 'static>(cb: F) -> NamedDispatch {
+        let m = Arc::new(NamedMetrics::new());
+        let mc = Arc::clone(&m);
+        let d: TriggerCb = Arc::new(move || {
+            let _g = mc.start_run();
+            cb();
+        });
+        (m, Arc::new(InFlightTracker::default()), d)
+    }
+
+    fn wrap_named_async<F, Fut>(&self, overlap: OverlapPolicy, cb: F) -> NamedDispatch
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let m = Arc::new(NamedMetrics::new());
+        let (tr, d) = self.wrap_async_cb(overlap, Some(Arc::clone(&m)), cb);
+        (m, tr, d)
     }
 
     pub fn interval_cb<F: Fn() + Send + Sync + 'static>(
@@ -782,7 +930,10 @@ impl TimerService {
         delay: Duration,
         cb: F,
     ) -> TimerHandle {
-        self.interval_with_tracker(delay, Arc::new(InFlightTracker::default()), Arc::new(cb))
+        self.spawn_anon(Arc::default(), |p, g| {
+            self.scope
+                .spawn_interval(normalize_delay(delay), None, p, Some(g), Arc::new(cb))
+        })
     }
 
     pub fn interval_async<F, Fut>(
@@ -795,52 +946,28 @@ impl TimerService {
         F: Fn() -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        let tracker = Arc::new(InFlightTracker::default());
-        let d = make_async_dispatcher(
-            cb,
-            overlap,
-            None,
-            Arc::clone(&tracker),
-            Arc::clone(&self.in_flight),
-        );
-        self.interval_with_tracker(delay, tracker, d)
-    }
-
-    fn cron_with_tracker(
-        &self,
-        schedule: &CronSchedule,
-        tracker: Arc<InFlightTracker>,
-        cb: TriggerCb,
-    ) -> TimerHandle {
-        if self.scope.is_disposed() {
-            tracker.close();
-            return TimerHandle::noop();
-        }
-        let paused = Arc::new(AtomicBool::new(false));
-        let sub_state = TaskSubState::new();
-        let abort = spawn_cron_task(
-            self.scope.clone(),
-            schedule.clone(),
-            current_utc_ms(),
-            None,
-            Arc::clone(&paused),
-            Some(Arc::clone(&sub_state)),
-            cb,
-        );
-        self.attach_anon(abort, paused, tracker, sub_state, || {})
+        let (tr, d) = self.wrap_async_cb(overlap, None, cb);
+        self.spawn_anon(tr, |p, g| {
+            self.scope
+                .spawn_interval(normalize_delay(delay), None, p, Some(g), d)
+        })
     }
 
     pub fn cron_cb<F: Fn() + Send + Sync + 'static>(
         &self,
-        schedule: &CronSchedule,
+        sched: &CronSchedule,
         cb: F,
     ) -> TimerHandle {
-        self.cron_with_tracker(schedule, Arc::new(InFlightTracker::default()), Arc::new(cb))
+        self.spawn_anon(Arc::default(), |p, g| {
+            let cb: TriggerCb = Arc::new(cb);
+            self.scope
+                .spawn_cron(sched.clone(), current_utc_ms(), None, p, Some(g), cb)
+        })
     }
 
     pub fn cron_async<F, Fut>(
         &self,
-        schedule: &CronSchedule,
+        sched: &CronSchedule,
         overlap: OverlapPolicy,
         cb: F,
     ) -> TimerHandle
@@ -848,30 +975,24 @@ impl TimerService {
         F: Fn() -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        let tracker = Arc::new(InFlightTracker::default());
-        let d = make_async_dispatcher(
-            cb,
-            overlap,
-            None,
-            Arc::clone(&tracker),
-            Arc::clone(&self.in_flight),
-        );
-        self.cron_with_tracker(schedule, tracker, d)
+        let (tr, d) = self.wrap_async_cb(overlap, None, cb);
+        self.spawn_anon(tr, |p, g| {
+            self.scope
+                .spawn_cron(sched.clone(), current_utc_ms(), None, p, Some(g), d)
+        })
     }
 
-    // -----------------------------------------------------------------------
     // O(1) Named Timer Registry
-    // -----------------------------------------------------------------------
 
-    fn reserve_named(
+    fn register_named(
         &self,
         name: String,
         kind: NamedTimerKind,
         initial_next_ms: Option<i64>,
         policy: ConflictPolicy,
-        metrics: Arc<NamedMetrics>,
-        in_flight: Arc<InFlightTracker>,
-    ) -> Result<(u64, Arc<AtomicI64>, Arc<AtomicBool>), NamedTimerError> {
+        (metrics, tracker): (Arc<NamedMetrics>, Arc<InFlightTracker>),
+        spawn: impl FnOnce(u64, Arc<AtomicI64>, Arc<AtomicBool>) -> AbortHandle,
+    ) -> Result<TimerHandle, NamedTimerError> {
         if name.is_empty() {
             return Err(NamedTimerError::EmptyName);
         }
@@ -891,112 +1012,62 @@ impl TimerService {
             let next_atom = Arc::new(AtomicI64::new(initial_next_ms.unwrap_or(NO_NEXT_RUN)));
             let paused = Arc::new(AtomicBool::new(false));
             let old = reg.entries.insert(
-                name,
+                name.clone(),
                 NamedEntry {
                     generation,
                     kind,
                     next_run_utc_ms: Arc::clone(&next_atom),
                     paused: Arc::clone(&paused),
                     metrics,
-                    in_flight,
-                    abort: None,
-                    sub: None,
+                    slot: ManagedSlot {
+                        abort: None,
+                        in_flight: Arc::clone(&tracker),
+                        sub: None,
+                    },
                 },
             );
             (generation, next_atom, paused, old)
         };
         if let Some(old) = old {
-            old.cleanup();
+            old.slot.cleanup();
         }
-        Ok((generation, next_atom, paused))
-    }
-
-    fn finalize_named(
-        &self,
-        name: String,
-        generation: u64,
-        paused: Arc<AtomicBool>,
-        tracker: Arc<InFlightTracker>,
-        abort: AbortHandle,
-    ) -> Result<TimerHandle, NamedTimerError> {
-        let (reg_d, name_d, abort_d, tr_d) = (
-            Arc::clone(&self.registry),
-            name.clone(),
-            abort.clone(),
-            Arc::clone(&tracker),
-        );
-        let Some(sub) = self.scope.on_abort(move || {
-            tr_d.close();
-            abort_d.abort();
-            if let Some(e) = lock(&reg_d).remove_if_gen(&name_d, generation) {
-                e.cleanup();
+        let abort = spawn(generation, next_atom, Arc::clone(&paused));
+        let (reg_rm, name_rm) = (Arc::clone(&self.registry), name.clone());
+        let rm = Arc::new(move || {
+            if let Some(e) = lock(&reg_rm).remove_if_gen(&name_rm, generation) {
+                e.slot.cleanup();
             }
-        }) else {
-            tracker.close();
-            drop(lock(&self.registry).remove_if_gen(&name, generation));
-            abort.abort();
-            return Err(NamedTimerError::Disposed);
-        };
-
-        let drop_sub = {
+        });
+        self.finish_managed(paused, tracker, abort, rm, |ab, sub| {
             let mut reg = lock(&self.registry);
             if let Some(e) = reg.entries.get_mut(&name)
                 && e.generation == generation
             {
-                e.abort = Some(abort.clone());
-                e.sub = Some(sub);
+                (e.slot.abort, e.slot.sub) = (Some(ab), Some(sub));
                 None
             } else {
                 Some(sub)
             }
-        };
-        if let Some(sub) = drop_sub {
-            tracker.close();
-            abort.abort();
-            drop(sub);
-            return Ok(TimerHandle::new(paused, tracker, || {}));
-        }
-
-        let reg_h = Arc::clone(&self.registry);
-        Ok(TimerHandle::new(paused, tracker, move || {
-            if let Some(e) = lock(&reg_h).remove_if_gen(&name, generation) {
-                e.cleanup();
-            }
-        }))
+        })
+        .ok_or(NamedTimerError::Disposed)
     }
 
     fn register_named_cron(
         &self,
         name: String,
-        schedule: CronSchedule,
-        policy: ConflictPolicy,
-        metrics: Arc<NamedMetrics>,
-        tracker: Arc<InFlightTracker>,
-        cb: TriggerCb,
+        sched: CronSchedule,
+        pol: ConflictPolicy,
+        (m, tr, cb): NamedDispatch,
     ) -> Result<TimerHandle, NamedTimerError> {
         let start = current_utc_ms();
         let kind = NamedTimerKind::Cron {
-            expression: schedule.expression().to_owned(),
-            utc_offset_secs: schedule.utc_offset_secs(),
+            expression: sched.expression().to_owned(),
+            utc_offset_secs: sched.utc_offset_secs(),
         };
-        let (generation, next_atom, paused) = self.reserve_named(
-            name.clone(),
-            kind,
-            schedule.next_utc_millis_after(start),
-            policy,
-            metrics,
-            Arc::clone(&tracker),
-        )?;
-        let abort = spawn_cron_task(
-            self.scope.clone(),
-            schedule,
-            start,
-            Some(next_atom),
-            Arc::clone(&paused),
-            None,
-            cb,
-        );
-        self.finalize_named(name, generation, paused, tracker, abort)
+        let next = sched.next_utc_millis_after(start);
+        self.register_named(name, kind, next, pol, (m, tr), |_, n, p| {
+            self.scope.spawn_cron(sched, start, Some(n), p, None, cb)
+        })
     }
 
     pub fn named_cron_cb<F: Fn() + Send + Sync + 'static>(
@@ -1006,20 +1077,7 @@ impl TimerService {
         policy: ConflictPolicy,
         cb: F,
     ) -> Result<TimerHandle, NamedTimerError> {
-        let m = Arc::new(NamedMetrics::new());
-        let mc = Arc::clone(&m);
-        let d: TriggerCb = Arc::new(move || {
-            let _g = mc.start_run();
-            cb();
-        });
-        self.register_named_cron(
-            name.into(),
-            schedule,
-            policy,
-            m,
-            Arc::new(InFlightTracker::default()),
-            d,
-        )
+        self.register_named_cron(name.into(), schedule, policy, Self::wrap_named_cb(cb))
     }
 
     pub fn named_cron_async<F, Fut>(
@@ -1034,58 +1092,25 @@ impl TimerService {
         F: Fn() -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        let m = Arc::new(NamedMetrics::new());
-        let tr = Arc::new(InFlightTracker::default());
-        let d = make_async_dispatcher(
-            cb,
-            overlap,
-            Some(Arc::clone(&m)),
-            Arc::clone(&tr),
-            Arc::clone(&self.in_flight),
-        );
-        self.register_named_cron(name.into(), schedule, policy, m, tr, d)
+        let d = self.wrap_named_async(overlap, cb);
+        self.register_named_cron(name.into(), schedule, policy, d)
     }
 
     fn register_named_interval(
         &self,
         name: String,
         delay: Duration,
-        policy: ConflictPolicy,
-        metrics: Arc<NamedMetrics>,
-        tracker: Arc<InFlightTracker>,
-        cb: TriggerCb,
+        pol: ConflictPolicy,
+        (m, tr, cb): NamedDispatch,
     ) -> Result<TimerHandle, NamedTimerError> {
         let delay = normalize_delay(delay);
         let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
-        let initial = add_delay_ms(current_utc_ms(), delay);
-        let (generation, next_atom, paused) = self.reserve_named(
-            name.clone(),
-            NamedTimerKind::Interval { delay_ms },
-            initial,
-            policy,
-            metrics,
-            Arc::clone(&tracker),
-        )?;
-        let (scope, paused_t) = (self.scope.clone(), Arc::clone(&paused));
-        let start = Instant::now() + delay;
-        let abort = tokio::spawn(async move {
-            let mut ticker = tokio::time::interval_at(start, delay);
-            let mut sched = initial;
-            loop {
-                ticker.tick().await;
-                if scope.is_disposed() {
-                    break;
-                }
-                let base = sched.map_or_else(current_utc_ms, |ms| current_utc_ms().max(ms));
-                sched = add_delay_ms(base, delay);
-                next_atom.store(sched.unwrap_or(NO_NEXT_RUN), Ordering::Release);
-                if !paused_t.load(Ordering::Acquire) {
-                    cb();
-                }
-            }
+        let init = add_delay_ms(current_utc_ms(), delay);
+        let kind = NamedTimerKind::Interval { delay_ms };
+        self.register_named(name, kind, init, pol, (m, tr), |_, n, p| {
+            self.scope
+                .spawn_interval(delay, Some((init, n)), p, None, cb)
         })
-        .abort_handle();
-        self.finalize_named(name, generation, paused, tracker, abort)
     }
 
     pub fn named_interval_cb<F: Fn() + Send + Sync + 'static>(
@@ -1095,20 +1120,7 @@ impl TimerService {
         policy: ConflictPolicy,
         cb: F,
     ) -> Result<TimerHandle, NamedTimerError> {
-        let m = Arc::new(NamedMetrics::new());
-        let mc = Arc::clone(&m);
-        let d: TriggerCb = Arc::new(move || {
-            let _g = mc.start_run();
-            cb();
-        });
-        self.register_named_interval(
-            name.into(),
-            delay,
-            policy,
-            m,
-            Arc::new(InFlightTracker::default()),
-            d,
-        )
+        self.register_named_interval(name.into(), delay, policy, Self::wrap_named_cb(cb))
     }
 
     pub fn named_interval_async<F, Fut>(
@@ -1123,16 +1135,8 @@ impl TimerService {
         F: Fn() -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        let m = Arc::new(NamedMetrics::new());
-        let tr = Arc::new(InFlightTracker::default());
-        let d = make_async_dispatcher(
-            cb,
-            overlap,
-            Some(Arc::clone(&m)),
-            Arc::clone(&tr),
-            Arc::clone(&self.in_flight),
-        );
-        self.register_named_interval(name.into(), delay, policy, m, tr, d)
+        let d = self.wrap_named_async(overlap, cb);
+        self.register_named_interval(name.into(), delay, policy, d)
     }
 
     pub fn named_timeout_cb<F: FnOnce() + Send + 'static>(
@@ -1145,36 +1149,31 @@ impl TimerService {
         let name = name.into();
         let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
         let m = Arc::new(NamedMetrics::new());
-        let tr = Arc::new(InFlightTracker::default());
-        let (generation, _, paused) = self.reserve_named(
+        let (scope, reg_t, name_t, m_t) = (
+            self.scope.clone(),
+            Arc::clone(&self.registry),
             name.clone(),
+            Arc::clone(&m),
+        );
+        let deadline = Instant::now() + delay;
+        self.register_named(
+            name,
             NamedTimerKind::Timeout { delay_ms },
             add_delay_ms(current_utc_ms(), delay),
             policy,
-            Arc::clone(&m),
-            Arc::clone(&tr),
-        )?;
-        let (scope, paused_t, reg_t, name_t) = (
-            self.scope.clone(),
-            Arc::clone(&paused),
-            Arc::clone(&self.registry),
-            name.clone(),
-        );
-        let cb = Mutex::new(Some(cb));
-        let deadline = Instant::now() + delay;
-        let abort = tokio::spawn(async move {
-            tokio::time::sleep_until(deadline).await;
-            drop(lock(&reg_t).remove_if_gen(&name_t, generation));
-            if !scope.is_disposed()
-                && !paused_t.load(Ordering::Acquire)
-                && let Some(f) = lock(&cb).take()
-            {
-                let _g = m.start_run();
-                f();
-            }
-        })
-        .abort_handle();
-        self.finalize_named(name, generation, paused, tr, abort)
+            (m, Arc::new(InFlightTracker::default())),
+            move |generation, _, paused| {
+                tokio::spawn(async move {
+                    tokio::time::sleep_until(deadline).await;
+                    drop(lock(&reg_t).remove_if_gen(&name_t, generation));
+                    if !scope.is_disposed() && !paused.load(Ordering::Acquire) {
+                        let _g = m_t.start_run();
+                        cb();
+                    }
+                })
+                .abort_handle()
+            },
+        )
     }
 
     pub fn has_named_timer(&self, name: &str) -> bool {
@@ -1192,20 +1191,19 @@ impl TimerService {
         read_ts(&lock(&self.registry).entries.get(name)?.next_run_utc_ms)
     }
 
-    pub fn pause_named_timer(&self, name: &str) -> bool {
-        let reg = lock(&self.registry);
-        reg.entries.get(name).is_some_and(|e| {
-            e.paused.store(true, Ordering::Release);
+    fn set_named_paused(&self, name: &str, paused: bool) -> bool {
+        lock(&self.registry).entries.get(name).is_some_and(|e| {
+            e.paused.store(paused, Ordering::Release);
             true
         })
     }
 
+    pub fn pause_named_timer(&self, name: &str) -> bool {
+        self.set_named_paused(name, true)
+    }
+
     pub fn resume_named_timer(&self, name: &str) -> bool {
-        let reg = lock(&self.registry);
-        reg.entries.get(name).is_some_and(|e| {
-            e.paused.store(false, Ordering::Release);
-            true
-        })
+        self.set_named_paused(name, false)
     }
 
     pub fn is_named_timer_paused(&self, name: &str) -> Option<bool> {
@@ -1216,13 +1214,11 @@ impl TimerService {
     }
 
     pub fn cancel_named_timer(&self, name: &str) -> bool {
-        let removed = lock(&self.registry).entries.remove(name);
-        if let Some(e) = removed {
-            e.cleanup();
-            true
-        } else {
-            false
-        }
+        lock(&self.registry)
+            .entries
+            .remove(name)
+            .map(|e| e.slot.cleanup())
+            .is_some()
     }
 
     pub fn named_timer_count(&self) -> usize {

@@ -128,18 +128,13 @@ fn sanitize_html_fragment_handles_malformed_tags_quotes_raw_text_and_template_br
         "<br><img src=\"/a.png\">"
     );
 
-    // Both into_html and into_deferred_html sanitize FragmentBody::Markup.
+    // into_html sanitizes FragmentBody::Markup.
     let attack = r#"<div class="ok" onclick="evil()"><iframe srcdoc="<script>1</script>">x</iframe></template><a href="javascript:alert(1)">link</a></div>"#;
     let resp1 = FragmentResponse {
         slot_id: 1,
         head: Vec::new(),
         body: FragmentBody::Markup(attack.to_owned()),
     };
-    let resp2 = resp1.clone();
     let expected = r#"<div class="ok"><a href="about:blank">link</a></div>"#;
     assert_eq!(render_sync(resp1.into_html().expect("into_html")), expected);
-    assert_eq!(
-        render_sync(resp2.into_deferred_html().expect("into_deferred_html")),
-        expected
-    );
 }

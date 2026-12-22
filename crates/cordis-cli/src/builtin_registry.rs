@@ -32,14 +32,16 @@ fn ce(ctx: &str, e: impl std::fmt::Display) -> CoreError {
 fn pn<T: Send + Sync + 'static>(ctx: &Context, k: &str, v: T) -> Result<(), CoreError> {
     ctx.provide_named(k, Arc::new(v)).map(|_| ())
 }
-fn decode_cv<T: Default + for<'de> Deserialize<'de>>(mut v: &ConfigValue) -> Result<T, String> {
+fn decode_cv<T: Default + serde::de::DeserializeOwned>(mut v: &ConfigValue) -> Result<T, String> {
     while let ConfigValue::RawValue(i) = v {
         v = i;
     }
     if matches!(v, ConfigValue::Null) {
         Ok(T::default())
     } else {
-        T::deserialize(&normalize_config_keys(v)).map_err(|e| e.to_string())
+        normalize_config_keys(v)
+            .extract::<T>()
+            .map_err(|e| e.to_string())
     }
 }
 
