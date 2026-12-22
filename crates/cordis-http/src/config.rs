@@ -242,7 +242,7 @@ impl HttpConfig {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct RequestConfig {
     pub method: Option<String>,
     pub body: RequestBody,
@@ -268,6 +268,21 @@ macro_rules! req_setters {
 impl RequestConfig {
     pub fn new() -> Self {
         Self::default()
+    }
+    pub fn try_clone(&self) -> Option<Self> {
+        Some(Self {
+            method: self.method.clone(),
+            body: self.body.try_clone_replayable()?,
+            redirect: self.redirect,
+            block_private_ips: self.block_private_ips,
+            allow_loopback: self.allow_loopback,
+            config: self.config.clone(),
+            params: self.params.clone(),
+            signal: self.signal.clone(),
+            pinned_addrs: self.pinned_addrs.clone(),
+            response_type: self.response_type.clone(),
+            validate_status: self.validate_status.clone(),
+        })
     }
     req_setters!(
         cfg: [timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64, max_redirects: usize, max_body_bytes: usize, max_sse_event_bytes: usize, auto_decompress: bool, max_decompression_ratio: usize, cookie_store: Arc<dyn CookieStore>, retry: RetryConfig];

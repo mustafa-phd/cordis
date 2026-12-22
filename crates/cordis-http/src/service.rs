@@ -118,7 +118,7 @@ impl Http {
                 let Some(p) = policy.as_ref().filter(|_| attempt < max_retries) else { return res; };
                 let wait = match &res {
                     Ok(resp) if p.allows_status(resp.status) => { let ra = resp.headers.get("retry-after").and_then(parse_retry_after); resp.cancel(); ra.unwrap_or_else(|| compute_backoff_delay(p, attempt)) }
-                    Err(e) if e.code().is_some_and(HttpErrorCode::is_retryable) => compute_backoff_delay(p, attempt),
+                    Err(e) if e.is_retryable() => compute_backoff_delay(p, attempt),
                     _ => return res,
                 };
                 check_abort(req_cfg.signal.as_ref())?;
@@ -251,6 +251,15 @@ impl<'a> RequestBuilder<'a> {
         response_type(v: ResponseType),
     );
     fns! {
+        pub fn try_clone(&self) -> Option<Self> {
+            Some(Self {
+                http: self.http,
+                method: self.method.clone(),
+                url: self.url.clone(),
+                req: self.req.try_clone()?,
+                build_err: self.build_err.clone(),
+            })
+        }
         pub fn bearer_auth(mut self, tok: impl AsRef<str>) -> Self { if !crate::config::is_valid_http_field_value(tok.as_ref()) { self.build_err.get_or_insert_with(|| HttpError::config_error("invalid bearer token")); return self; } self.header("authorization", format!("Bearer {}", tok.as_ref())) }
         pub fn basic_auth<U: AsRef<str>, P: AsRef<str>>(mut self, u: U, p: Option<P>) -> Self { if u.as_ref().contains(':') { self.build_err.get_or_insert_with(|| HttpError::config_error("basic auth username must not contain ':'")); return self; } let cred = format!("{}:{}", u.as_ref(), p.as_ref().map_or("", AsRef::as_ref)); self.header("authorization", format!("Basic {}", BASE64_STANDARD.encode(cred.as_bytes()))) }
         pub fn params<I: IntoIterator<Item = (K, V)>, K: Into<String>, V: Into<String>>(mut self, pairs: I) -> Self { self.req = self.req.params(pairs); self }
