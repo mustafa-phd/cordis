@@ -4,34 +4,296 @@
 
 mod codec;
 mod escape;
-mod html;
 mod stream;
 
-pub use codec::{
-    AssetEntry, AssetManifest, DEFAULT_MAX_FRAGMENT_BYTES, DEFAULT_MAX_ISLAND_PROPS_BYTES,
-    DEFAULT_MAX_MANIFEST_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, FragmentBody, FragmentRequest,
-    FragmentResponse, HeadElement, decode_fragment_request, decode_fragment_response,
-    encode_fragment_request, encode_fragment_response,
+pub use codec::*;
+pub use escape::*;
+use futures_util::future::BoxFuture;
+use serde::{Deserialize, Serialize};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    fmt,
+    future::Future,
 };
-pub use escape::{
-    VOID_TAGS, escape_attr, escape_script_json, escape_style, escape_template, escape_text,
-    is_event_handler_attr, is_srcdoc_attr, is_srcset_attr, is_url_attr, is_void_tag,
-    sanitize_html_fragment, sanitize_srcset_attr, sanitize_url_attr, write_escaped_attr,
-    write_escaped_script_json, write_escaped_style, write_escaped_template, write_escaped_text,
-};
-pub use html::{
-    AsyncRenderHeadHook, ClientDirective, Element, FALLBACK, Html, PageInfo, RENDER_HEAD_EVENT,
-    RenderHead, RenderHeadHook, SsrError, decode_island_props, dedupe_head_elements,
-    dedupe_head_nodes, document, encode_island_props, fragment, h, island, island_raw,
-    island_raw_with_directive, island_with_directive, modulepreload, preload, raw, script_json,
-    script_json_raw, script_module, style, stylesheet, suspense, text, try_suspense,
-    try_suspense_with_error_fallback,
-};
-#[doc(hidden)]
-pub use stream::write_static_fallback_to_string;
-pub use stream::{
-    BoxByteStream, ByteStream, DEFAULT_BOUNDARY_TIMEOUT, DEFAULT_RENDER_TIMEOUT, ErrorMode,
-    HtmlStream, RenderOptions, StreamingMode, into_box_byte_stream, render_byte_stream,
-    render_byte_stream_with_options, render_stream, render_stream_with_options, render_to_string,
-    render_to_string_with_options, write_island_open, write_island_open_with_encoded_props,
-};
+pub use stream::*;
+
+pub const FALLBACK: &str =
+    "<section role=\"alert\"><p>This section is temporarily unavailable.</p></section>";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SsrError {
+    Deferred(String),
+    Timeout(String),
+    Codec(String),
+}
+impl fmt::Display for SsrError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Deferred(m) => write!(f, "deferred: {m}"),
+            Self::Timeout(m) => write!(f, "timeout: {m}"),
+            Self::Codec(m) => write!(f, "codec: {m}"),
+        }
+    }
+}
+impl std::error::Error for SsrError {}
+macro_rules! impl_from { ($($t:ty => $to:ty: |$v:ident| $e:expr);* $(;)?) => {$(impl From<$t> for $to { fn from($v: $t) -> Self { $e } })*}; }
+impl_from!(
+    String => SsrError: |m| SsrError::Deferred(m);
+    &str => SsrError: |m| SsrError::Deferred(m.to_owned());
+    postcard::Error => SsrError: |e| SsrError::Codec(e.to_string());
+    &'static str => Html: |s| Html::Text(Cow::Borrowed(s));
+    String => Html: |s| Html::Text(Cow::Owned(s));
+    Cow<'static, str> => Html: |s| Html::Text(s);
+    Option<Html> => Html: |o| o.unwrap_or(Html::Empty);
+);
+impl<T: Into<Html>> From<Vec<T>> for Html {
+    fn from(v: Vec<T>) -> Self {
+        fragment(v)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClientDirective {
+    Load,
+    Idle,
+    Visible,
+    Media(Cow<'static, str>),
+    Only(Option<Cow<'static, str>>),
+}
+impl ClientDirective {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Load => "load",
+            Self::Idle => "idle",
+            Self::Visible => "visible",
+            Self::Media(_) => "media",
+            Self::Only(_) => "only",
+        }
+    }
+}
+
+type Attrs = Vec<(&'static str, Cow<'static, str>)>;
+pub enum Html {
+    Element(&'static str, Attrs, Vec<Html>),
+    Text(Cow<'static, str>),
+    Raw(Cow<'static, str>),
+    Fragment(Vec<Html>),
+    Head(Vec<Html>),
+    Suspense(Box<Html>, BoxFuture<'static, Result<Html, SsrError>>),
+    Island(
+        Cow<'static, str>,
+        Vec<u8>,
+        Option<ClientDirective>,
+        Box<Html>,
+    ),
+    Empty,
+}
+pub fn h(tag: &'static str) -> Html {
+    Html::Element(tag, Vec::new(), Vec::new())
+}
+pub fn raw(s: impl Into<Cow<'static, str>>) -> Html {
+    Html::Raw(s.into())
+}
+pub fn style(css: impl Into<Cow<'static, str>>) -> Html {
+    h("style").child(Html::Raw(escape_style(&css.into()).into_owned().into()))
+}
+pub fn fragment(items: impl IntoIterator<Item = impl Into<Html>>) -> Html {
+    Html::Fragment(items.into_iter().map(Into::into).collect())
+}
+pub fn suspense(fb: impl Into<Html>, c: impl Future<Output = Html> + Send + 'static) -> Html {
+    try_suspense(fb, async move { Ok::<Html, SsrError>(c.await) })
+}
+pub fn try_suspense<E: Into<SsrError>>(
+    fb: impl Into<Html>,
+    c: impl Future<Output = Result<Html, E>> + Send + 'static,
+) -> Html {
+    Html::Suspense(
+        Box::new(fb.into()),
+        Box::pin(async move { c.await.map_err(Into::into) }),
+    )
+}
+pub fn document(lang: &'static str, head: Html, body: Html) -> Html {
+    fragment([
+        raw("<!doctype html>"),
+        h("html").attr("lang", lang).child(head).child(body),
+    ])
+}
+impl Html {
+    pub fn attr(mut self, k: &'static str, v: impl Into<Cow<'static, str>>) -> Self {
+        if let Html::Element(_, ref mut a, _) = self {
+            a.push((k, v.into()));
+        }
+        self
+    }
+    pub fn child(self, c: impl Into<Html>) -> Self {
+        self.children([c])
+    }
+    pub fn children(mut self, items: impl IntoIterator<Item = impl Into<Html>>) -> Self {
+        if let Html::Element(_, _, c) | Html::Fragment(c) = &mut self {
+            c.extend(items.into_iter().map(Into::into));
+        }
+        self
+    }
+    pub fn text(self, s: impl Into<Cow<'static, str>>) -> Self {
+        self.child(Html::Text(s.into()))
+    }
+}
+
+pub(crate) type HeadKey = (bool, String);
+type HeadIdx = HashMap<HeadKey, usize>;
+pub(crate) fn head_key(node: &Html) -> Option<HeadKey> {
+    let Html::Element(tag, attrs, _) = node else {
+        return None;
+    };
+    let a = |t| {
+        attrs
+            .iter()
+            .find_map(|(k, v)| k.eq_ignore_ascii_case(t).then_some(v.as_ref()))
+    };
+    Some(match tag.to_ascii_lowercase().as_str() {
+        "title" => (false, "t".into()),
+        "meta" if a("charset").is_some() => (false, "mc".into()),
+        "meta" => a("name")
+            .map(|n| (false, format!("mn:{}", n.to_ascii_lowercase())))
+            .or_else(|| a("property").map(|p| (false, format!("mp:{}", p.to_ascii_lowercase()))))?,
+        "link" => match a("rel")?.to_ascii_lowercase().as_str() {
+            "canonical" => (false, "lc".into()),
+            "stylesheet" => (true, format!("s:{}", a("href")?)),
+            "modulepreload" => (true, format!("m:{}", a("href")?)),
+            "preload" => {
+                let t =
+                    a("as").map_or_else(|| "0".into(), |v| format!("1{}", v.to_ascii_lowercase()));
+                (true, format!("p:{t}\0{}", a("href")?))
+            }
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+fn dedupe_push<T>(out: &mut Vec<T>, idx: &mut HeadIdx, k: Option<HeadKey>, x: T) {
+    let Some(k) = k else { return out.push(x) };
+    if let Some(&i) = idx.get(&k) {
+        if !k.0 {
+            out[i] = x;
+        }
+    } else {
+        idx.insert(k, out.len());
+        out.push(x);
+    }
+}
+#[derive(Default)]
+pub(crate) struct HeadCollector(pub(crate) Vec<Html>, pub(crate) HeadIdx);
+impl HeadCollector {
+    pub(crate) fn extend(&mut self, items: impl IntoIterator<Item = Html>) {
+        for n in items {
+            match n {
+                Html::Empty => {}
+                Html::Fragment(v) | Html::Head(v) => self.extend(v),
+                o => dedupe_push(&mut self.0, &mut self.1, head_key(&o), o),
+            }
+        }
+    }
+    pub(crate) fn filter_emit_once(self, em: &mut HashSet<HeadKey>) -> Vec<Html> {
+        let keep = |n: &Html| head_key(n).is_none_or(|k| !k.0 || em.insert(k));
+        self.0.into_iter().filter(keep).collect()
+    }
+}
+pub fn dedupe_head_elements(items: impl IntoIterator<Item = HeadElement>) -> Vec<HeadElement> {
+    let (mut out, mut idx) = (Vec::new(), HeadIdx::new());
+    for el in items {
+        dedupe_push(&mut out, &mut idx, head_key(&el.clone().into_html()), el);
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageInfo {
+    pub path: String,
+    pub title: String,
+}
+impl PageInfo {
+    pub fn new(p: impl Into<String>, t: impl Into<String>) -> Self {
+        Self {
+            path: p.into(),
+            title: t.into(),
+        }
+    }
+}
+pub trait AsyncRenderHeadHook: Send + Sync {
+    fn render_head_async<'a>(&'a self, info: &'a PageInfo) -> BoxFuture<'a, Vec<Html>>;
+}
+struct FnAsync<F>(F);
+impl<F: Fn(&PageInfo) -> Fut + Send + Sync, Fut: Future<Output = Vec<Html>> + Send + 'static>
+    AsyncRenderHeadHook for FnAsync<F>
+{
+    fn render_head_async<'a>(&'a self, info: &'a PageInfo) -> BoxFuture<'a, Vec<Html>> {
+        Box::pin((self.0)(info))
+    }
+}
+type SyncHook = Box<dyn Fn(&PageInfo) -> Vec<Html> + Send + Sync>;
+enum HeadHook {
+    Sync(SyncHook),
+    Async(Box<dyn AsyncRenderHeadHook>),
+}
+#[derive(Default)]
+pub struct RenderHead(Vec<HeadHook>);
+impl RenderHead {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn register_fn(
+        &mut self,
+        f: impl Fn(&PageInfo) -> Vec<Html> + Send + Sync + 'static,
+    ) -> &mut Self {
+        self.0.push(HeadHook::Sync(Box::new(f)));
+        self
+    }
+    pub fn register_async(&mut self, h: impl AsyncRenderHeadHook + 'static) -> &mut Self {
+        self.0.push(HeadHook::Async(Box::new(h)));
+        self
+    }
+    pub fn register_async_fn<Fut: Future<Output = Vec<Html>> + Send + 'static>(
+        &mut self,
+        f: impl Fn(&PageInfo) -> Fut + Send + Sync + 'static,
+    ) -> &mut Self {
+        self.register_async(FnAsync(f))
+    }
+    fn wrap(lang: &'static str, info: &PageInfo, extra: Vec<Html>, body: Html) -> Html {
+        let mut c = HeadCollector::default();
+        c.extend([
+            h("meta").attr("charset", "utf-8"),
+            h("meta")
+                .attr("name", "viewport")
+                .attr("content", "width=device-width, initial-scale=1"),
+            h("title").text(info.title.clone()),
+        ]);
+        c.extend(extra);
+        document(lang, h("head").children(c.0), body)
+    }
+    pub fn collect(&self, info: &PageInfo) -> Vec<Html> {
+        let mut c = HeadCollector::default();
+        for e in &self.0 {
+            if let HeadHook::Sync(f) = e {
+                c.extend(f(info));
+            }
+        }
+        c.0
+    }
+    pub async fn collect_async(&self, info: &PageInfo) -> Vec<Html> {
+        let mut c = HeadCollector::default();
+        for e in &self.0 {
+            match e {
+                HeadHook::Sync(f) => c.extend(f(info)),
+                HeadHook::Async(h) => c.extend(h.render_head_async(info).await),
+            }
+        }
+        c.0
+    }
+    pub fn document(&self, lang: &'static str, info: &PageInfo, body: Html) -> Html {
+        Self::wrap(lang, info, self.collect(info), body)
+    }
+    pub async fn document_async(&self, lang: &'static str, info: &PageInfo, body: Html) -> Html {
+        Self::wrap(lang, info, self.collect_async(info).await, body)
+    }
+}

@@ -42,9 +42,8 @@ async fn never_resolving_slot_times_out_under_boundary_timeout_in_stream_and_str
         .expect("compile template");
 
     // 1. ErrorMode::Fallback emits authored fallback HTML in exact document order
-    let fallback_opts = RenderOptions::default()
-        .with_error_mode(ErrorMode::Fallback)
-        .with_boundary_timeout(Some(Duration::from_millis(25)));
+    let mut fallback_opts = RenderOptions::default().with_error_mode(ErrorMode::Fallback);
+    fallback_opts.boundary_timeout = Some(Duration::from_millis(25));
     let ctx_fb = RenderContext::new()
         .with_options(fallback_opts)
         .with_async_slot("feed", std::future::pending);
@@ -66,9 +65,8 @@ async fn never_resolving_slot_times_out_under_boundary_timeout_in_stream_and_str
     assert_eq!(buffered, streamed);
 
     // 2. ErrorMode::Strict returns TemplateError::Render timeout error
-    let strict_opts = RenderOptions::default()
-        .with_error_mode(ErrorMode::Strict)
-        .with_boundary_timeout(Some(Duration::from_millis(25)));
+    let mut strict_opts = RenderOptions::default().with_error_mode(ErrorMode::Strict);
+    strict_opts.boundary_timeout = Some(Duration::from_millis(25));
     let ctx_strict = RenderContext::new()
         .with_options(strict_opts)
         .with_async_slot("feed", std::future::pending);
@@ -106,9 +104,8 @@ async fn never_resolving_slot_times_out_under_render_timeout_in_stream_and_strin
     let dropped_a_clone = Arc::clone(&dropped_a);
     let dropped_b_clone = Arc::clone(&dropped_b);
 
-    let fallback_opts = RenderOptions::default()
-        .with_error_mode(ErrorMode::Fallback)
-        .with_render_timeout(Some(Duration::from_millis(30)));
+    let mut fallback_opts = RenderOptions::default().with_error_mode(ErrorMode::Fallback);
+    fallback_opts.render_timeout = Some(Duration::from_millis(30));
     let ctx_fb = RenderContext::new()
         .with_options(fallback_opts)
         .with_async_slot("a", move || {
@@ -149,9 +146,8 @@ async fn never_resolving_slot_times_out_under_render_timeout_in_stream_and_strin
     assert_eq!(buffered, streamed);
 
     // 2. ErrorMode::Strict returns TemplateError::Render on overall render_timeout
-    let strict_opts = RenderOptions::default()
-        .with_error_mode(ErrorMode::Strict)
-        .with_render_timeout(Some(Duration::from_millis(25)));
+    let mut strict_opts = RenderOptions::default().with_error_mode(ErrorMode::Strict);
+    strict_opts.render_timeout = Some(Duration::from_millis(25));
     let ctx_strict = RenderContext::new()
         .with_options(strict_opts)
         .with_async_slot("a", std::future::pending)
@@ -210,9 +206,9 @@ fn non_tokio_executor_degrades_gracefully_without_panicking() {
         .compile("<div><slot name=\"item\"><p>fb</p></slot></div>")
         .expect("compile template");
 
-    let opts = RenderOptions::default()
-        .with_boundary_timeout(Some(Duration::from_millis(20)))
-        .with_render_timeout(Some(Duration::from_millis(50)));
+    let mut opts = RenderOptions::default();
+    opts.boundary_timeout = Some(Duration::from_millis(20));
+    opts.render_timeout = Some(Duration::from_millis(50));
     let ctx = RenderContext::new()
         .with_options(opts)
         .with_async_slot("item", || async { Ok("<b>ok</b>".to_owned()) });
