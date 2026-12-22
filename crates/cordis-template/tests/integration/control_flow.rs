@@ -726,16 +726,17 @@ fn html5_self_closing_lowering_handles_non_void_void_and_foreign_elements() {
     let compiled = compiler
         .compile(src)
         .expect("compile self-closing template");
+    let scope = cordis_template::derive_scope_attr(&compiled.hash);
     let html = render_to_string(&compiled, &HashMap::new(), &RenderContext::new()).expect("render");
     assert_eq!(
         html,
-        concat!(
-            "<div></div>",
-            "<script src=\"/app.js\"></script>",
-            "<style></style>",
-            "<br>",
-            "<svg><use href=\"#icon\" /></svg>",
-            "<math><mspace width=\"1em\" /></math>",
+        format!(
+            "<div {scope}></div>\
+             <script src=\"/app.js\"></script>\
+             <style></style>\
+             <br {scope}>\
+             <svg {scope}><use href=\"#icon\" {scope} /></svg>\
+             <math {scope}><mspace width=\"1em\" {scope} /></math>"
         )
     );
 }

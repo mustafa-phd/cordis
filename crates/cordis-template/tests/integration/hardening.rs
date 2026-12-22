@@ -323,6 +323,130 @@ fn non_json_script_expressions_rejected_at_compile_time_while_json_script_escape
     assert!(!rendered.contains("set:json"));
 }
 
+#[test]
+fn self_closing_script_and_style_directives_enforce_raw_text_rules_and_component_isolation() {
+    let compiler = TemplateCompiler::new();
+
+    // 1. Self-closing non-JSON <script> with `set:json`, `set:text`, or uppercase <SCRIPT> fails at compile time
+    for src in [
+        "---\nconst user = props.user;\n---\n<script set:json={user} />",
+        "---\nconst user = props.user;\n---\n<script set:text={user} />",
+        "---\nconst user = props.user;\n---\n<SCRIPT set:json={user} />",
+        "---\nconst user = props.user;\n---\n<sCrIpT set:text={user} />",
+    ] {
+        let err = compiler
+            .compile(src)
+            .expect_err("self-closing non-JSON script directive must fail at compile time");
+        match &err {
+            TemplateError::Compile { message, span } => {
+                assert!(
+                    message.contains("application/json"),
+                    "expected application/json guidance for {src}, got: {message}"
+                );
+                assert_eq!(span.line, 4);
+            }
+            other => panic!("expected TemplateError::Compile for {src}, got {other:?}"),
+        }
+    }
+
+    // 2. Self-closing <style set:json={data} /> fails at compile time
+    let bad_style = "---\nconst data = props.data;\n---\n<style set:json={data} />";
+    let err = compiler
+        .compile(bad_style)
+        .expect_err("self-closing <style set:json> must fail at compile time");
+    match &err {
+        TemplateError::Compile { message, span } => {
+            assert!(
+                message.contains("set:json"),
+                "expected set:json error, got: {message}"
+            );
+            assert_eq!(span.line, 4);
+        }
+        other => panic!("expected TemplateError::Compile, got {other:?}"),
+    }
+
+    // 3. Self-closing JSON <script> (including uppercase <SCRIPT>) renders via ScriptJsonExpr with safe escaping
+    let mut props = HashMap::new();
+    props.insert(
+        "data".to_owned(),
+        TemplateValue::from("</script><img src=x>&\u{2028}\u{2029}"),
+    );
+    for (src, open_tag, close_tag) in [
+        (
+            "---\nconst data = props.data;\n---\n<script type=\"application/json\" set:json={data} />",
+            "<script type=\"application/json\">",
+            "</script>",
+        ),
+        (
+            "---\nconst data = props.data;\n---\n<SCRIPT type=\"application/json\" set:json={data} />",
+            "<SCRIPT type=\"application/json\">",
+            "</SCRIPT>",
+        ),
+    ] {
+        let compiled = compiler
+            .compile(src)
+            .expect("self-closing JSON script compiles");
+        assert!(
+            compiled
+                .ops
+                .iter()
+                .any(|op| matches!(op, cordis_template::IrOp::ScriptJsonExpr(_))),
+            "expected IrOp::ScriptJsonExpr for {src}"
+        );
+        let rendered = render_to_string(&compiled, &props, &RenderContext::new()).expect("render");
+        assert!(
+            rendered.starts_with(open_tag),
+            "unexpected output: {rendered}"
+        );
+        assert!(
+            rendered.ends_with(close_tag),
+            "unexpected output: {rendered}"
+        );
+        assert!(rendered.contains(r"\u003c/script\u003e\u003cimg src=x\u003e\u0026\u2028\u2029"));
+        assert!(!rendered.contains("set:json"));
+    }
+
+    // 4. Self-closing external <script src="/app.js" /> (and case-insensitive) emits valid HTML5 paired closing tag
+    let ext_script = compiler
+        .compile("<script src=\"/app.js\" />")
+        .expect("compile external self-closing script");
+    assert_eq!(
+        render_to_string(&ext_script, &HashMap::new(), &RenderContext::new()).expect("render"),
+        "<script src=\"/app.js\"></script>"
+    );
+
+    let mixed_script = compiler
+        .compile("<sCrIpT src=\"/app.js\" />")
+        .expect("compile mixed-case external self-closing script");
+    assert_eq!(
+        render_to_string(&mixed_script, &HashMap::new(), &RenderContext::new()).expect("render"),
+        "<sCrIpT src=\"/app.js\"></sCrIpT>"
+    );
+
+    // 5. Capitalized <Script /> remains a component element (TemplateNode::Element -> IrOp::ComponentCall)
+    let script_comp = Arc::new(
+        compiler
+            .compile("<div class=\"script-comp\">component</div>")
+            .expect("compile Script component"),
+    );
+    let page = compiler
+        .compile("<main><Script /></main>")
+        .expect("compile page with Script component");
+    assert!(
+        page.ops.iter().any(
+            |op| matches!(op, cordis_template::IrOp::ComponentCall { name, .. } if name == "Script")
+        ),
+        "expected IrOp::ComponentCall for <Script />"
+    );
+    let mut lib = ComponentLibrary::new();
+    lib.register("Script", script_comp);
+    let ctx = RenderContext::new().with_components(Arc::new(lib));
+    assert_eq!(
+        render_to_string(&page, &HashMap::new(), &ctx).expect("render page"),
+        "<main><div class=\"script-comp\">component</div></main>"
+    );
+}
+
 // ===========================================================================
 // Part A & Part B Regression Tests: SSR Suspense Streaming & Cache Hardening
 // ===========================================================================
