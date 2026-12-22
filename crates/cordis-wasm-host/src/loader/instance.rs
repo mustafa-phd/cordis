@@ -3,14 +3,13 @@ use super::helpers::contextualize_wasmtime_error;
 use crate::abi::WasmConfigEntry;
 use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage};
 use crate::host::{
-    OutboundHostMatcher, PluginResourceRegistry, SharedWasmEvent, VersionedPlugin,
-    VersionedPluginPre, WasmFsScope, WasmStoreState, to_wit_config_entries,
+    CapabilitySource, PluginResourceRegistry, SharedWasmEvent, VersionedPlugin, VersionedPluginPre,
+    WasmCapabilitySet, WasmFsScope, WasmStoreState, to_wit_config_entries,
 };
 use crate::limits::WasmResourceLimits;
 use crate::manifest::WasmWasiPolicy;
 use cordis_core::{Context, Inject};
 use cordis_logger::LoggerService;
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{Semaphore, mpsc};
@@ -60,11 +59,8 @@ pub(super) struct InstanceFactory {
     pub(super) wasi_policy: WasmWasiPolicy,
     pub(super) fs_scope: Option<WasmFsScope>,
     pub(super) logger: Option<Arc<LoggerService>>,
-    pub(super) allowed_events: Arc<HashSet<String>>,
-    pub(super) allowed_outbound_hosts: Option<Arc<OutboundHostMatcher>>,
-    pub(super) allowed_env: Option<Arc<HashSet<String>>>,
-    pub(super) allowed_kv_stores: Option<Arc<HashSet<String>>>,
-    pub(super) allowed_variables: Option<Arc<HashSet<String>>>,
+    pub(super) capabilities: WasmCapabilitySet,
+    pub(super) capability_source: CapabilitySource,
     pub(super) event_tx: mpsc::Sender<SharedWasmEvent>,
     pub(super) observer: Option<WasmPluginObserver>,
     pub(super) handle_slot: WasmPluginHandleSlot,
@@ -90,18 +86,15 @@ impl InstanceFactory {
     pub(super) async fn instantiate_and_init(
         &self,
     ) -> Result<(LivePluginInstance, Vec<u8>), WasmHostError> {
-        let state = WasmStoreState::new(
+        let state = WasmStoreState::new_with_capabilities(
             Arc::clone(&self.plugin_name),
             self.ctx.clone(),
             self.inject.clone(),
             &self.limits,
             &self.wasi_policy,
             self.fs_scope.clone(),
-            Arc::clone(&self.allowed_events),
-            self.allowed_outbound_hosts.clone(),
-            self.allowed_env.clone(),
-            self.allowed_kv_stores.clone(),
-            self.allowed_variables.clone(),
+            &self.capabilities,
+            self.capability_source,
             self.event_tx.clone(),
             self.observer.clone(),
             Some(self.handle_slot.clone()),

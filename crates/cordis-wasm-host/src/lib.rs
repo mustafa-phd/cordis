@@ -75,8 +75,9 @@ pub use bridges::{http_client_rpc_service, http_client_rpc_service_with_policy};
 pub use error::{WasmErrorContext, WasmHostError, WasmLifecycleStage, WasmTrapKind};
 #[cfg(not(target_arch = "wasm32"))]
 pub use host::{
-    OutboundHostMatcher, WasmEvent, WasmFsScope, WasmRpcCallerContext, WasmRpcContextHandler,
-    WasmRpcHandler, WasmRpcService, WasmStoreState, format_capability_denial,
+    CapabilitySource, OutboundHostMatcher, WasmCapabilitySet, WasmEvent, WasmFsScope,
+    WasmRpcCallerContext, WasmRpcContextHandler, WasmRpcHandler, WasmRpcService, WasmStoreState,
+    format_capability_denial, format_capability_denial_with_source,
 };
 #[cfg(all(not(target_arch = "wasm32"), feature = "ntex"))]
 pub use http::{

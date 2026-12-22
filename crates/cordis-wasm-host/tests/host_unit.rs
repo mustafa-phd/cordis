@@ -678,3 +678,150 @@ async fn wasm_store_state_bypasses_rpc_service_cache_after_drain_all_during_disp
             .is_err()
     );
 }
+
+#[test]
+fn rpc_caller_context_for_plugin_denies_all_five_bridges_by_default_while_host_allows_all() {
+    use cordis_wasm_host::{CapabilitySource, WasmRpcCallerContext};
+
+    let url = Url::parse("https://api.example.com/v1").unwrap();
+
+    // Trusted host caller bypasses all five plugin allowlists.
+    let host = WasmRpcCallerContext::host();
+    assert!(host.check_event_capability("any:event").is_ok());
+    assert!(host.check_outbound_host(&url).is_ok());
+    assert!(host.is_env_key_allowed("SECRET_KEY"));
+    assert!(host.check_env_key("SECRET_KEY").is_ok());
+    assert!(host.check_kv_store("sessions").is_ok());
+    assert!(host.is_variable_allowed("db_token"));
+    assert!(host.check_variable("db_token").is_ok());
+
+    // Default sandboxed plugin caller denies all five bridges and emits Loader builder hints.
+    let plugin = WasmRpcCallerContext::for_plugin(
+        42,
+        Arc::new(HashSet::new()),
+        &WasmResourceLimits::default(),
+    )
+    .with_plugin_name("untrusted-plugin");
+    assert_eq!(plugin.capability_source(), CapabilitySource::Loader);
+
+    let ev_err = plugin.check_event_capability("any:event").unwrap_err();
+    assert!(
+        ev_err.contains("WasmPluginLoader::with_allowed_events")
+            && !ev_err.contains("add to manifest"),
+        "{ev_err}"
+    );
+
+    let http_err = plugin.check_outbound_host(&url).unwrap_err();
+    assert!(
+        http_err.contains("WasmPluginLoader::with_allowed_outbound_hosts")
+            && !http_err.contains("add to manifest"),
+        "{http_err}"
+    );
+
+    assert!(!plugin.is_env_key_allowed("SECRET_KEY"));
+    let env_err = plugin.check_env_key("SECRET_KEY").unwrap_err();
+    assert!(
+        env_err.contains("WasmPluginLoader::with_allowed_env")
+            && !env_err.contains("add to manifest"),
+        "{env_err}"
+    );
+
+    let kv_err = plugin.check_kv_store("sessions").unwrap_err();
+    assert!(
+        kv_err.contains("WasmPluginLoader::with_allowed_kv_stores")
+            && !kv_err.contains("add to manifest"),
+        "{kv_err}"
+    );
+
+    assert!(!plugin.is_variable_allowed("db_token"));
+    let var_err = plugin.check_variable("db_token").unwrap_err();
+    assert!(
+        var_err.contains("WasmPluginLoader::with_allowed_variables")
+            && !var_err.contains("add to manifest"),
+        "{var_err}"
+    );
+
+    // Switching source to Manifest emits manifest field hints.
+    let manifest_plugin = plugin.with_capability_source(CapabilitySource::Manifest);
+    let manifest_kv_err = manifest_plugin.check_kv_store("sessions").unwrap_err();
+    assert!(
+        manifest_kv_err.contains("add to manifest `allowed_kv_stores`")
+            && !manifest_kv_err.contains("WasmPluginLoader::"),
+        "{manifest_kv_err}"
+    );
+}
+
+#[test]
+fn wasm_capability_set_and_source_aware_denial_hints() {
+    use cordis_wasm_host::{
+        CapabilitySource, WasmCapabilitySet, WasmHostError, format_capability_denial_with_source,
+    };
+
+    let empty = WasmCapabilitySet::deny_all();
+    assert!(empty.allowed_events().is_empty());
+    assert!(empty.allowed_outbound_hosts().is_empty());
+    assert!(empty.allowed_env().is_empty());
+    assert!(empty.allowed_kv_stores().is_empty());
+    assert!(empty.allowed_variables().is_empty());
+
+    // Invalid outbound host pattern is rejected eagerly.
+    let invalid = WasmCapabilitySet::deny_all().with_allowed_outbound_hosts(["ftp://bad.example"]);
+    assert!(matches!(invalid, Err(WasmHostError::InvalidManifest(_))));
+
+    // Chaining multiple outbound host calls merges exact + wildcard rules.
+    let configured = WasmCapabilitySet::deny_all()
+        .with_allowed_events(["evt:one"])
+        .with_allowed_outbound_hosts(["https://api.example.com"])
+        .unwrap()
+        .with_allowed_outbound_hosts(["https://*.cdn.example.com"])
+        .unwrap()
+        .with_allowed_env(["APP_ENV"])
+        .with_allowed_kv_stores(["cache"])
+        .with_allowed_variables(["region"]);
+
+    assert!(configured.allowed_events().contains("evt:one"));
+    assert!(
+        configured
+            .allowed_outbound_hosts()
+            .is_allowed(&Url::parse("https://api.example.com/v1").unwrap())
+    );
+    assert!(
+        configured
+            .allowed_outbound_hosts()
+            .is_allowed(&Url::parse("https://eu.cdn.example.com/asset").unwrap())
+    );
+    assert!(
+        !configured
+            .allowed_outbound_hosts()
+            .is_allowed(&Url::parse("https://evil.example.com/").unwrap())
+    );
+    assert!(configured.allowed_env().contains("APP_ENV"));
+    assert!(configured.allowed_kv_stores().contains("cache"));
+    assert!(configured.allowed_variables().contains("region"));
+
+    let loader_msg = format_capability_denial_with_source(
+        Some("my-plugin"),
+        "variable",
+        "secret_key",
+        "allowed_variables",
+        CapabilitySource::Loader,
+    );
+    assert!(
+        loader_msg.contains("WasmPluginLoader::with_allowed_variables")
+            && !loader_msg.contains("add to manifest"),
+        "{loader_msg}"
+    );
+
+    let manifest_msg = format_capability_denial_with_source(
+        Some("my-plugin"),
+        "variable",
+        "secret_key",
+        "allowed_variables",
+        CapabilitySource::Manifest,
+    );
+    assert!(
+        manifest_msg.contains("add to manifest `allowed_variables`")
+            && !manifest_msg.contains("WasmPluginLoader::"),
+        "{manifest_msg}"
+    );
+}

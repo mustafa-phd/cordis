@@ -1,6 +1,21 @@
 use crate::error::WasmHostError;
-use std::collections::HashMap;
+use crate::manifest::WasmPluginManifest;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use url::Url;
+
+/// Identifies where a plugin's runtime capability allowlists originated so
+/// capability denial errors can direct callers to the exact API to update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CapabilitySource {
+    /// Mounted programmatically via [`crate::WasmPluginLoader::into_component`] or
+    /// [`crate::WasmPluginLoader::into_component_with_observer`] without a manifest.
+    #[default]
+    Loader,
+    /// Mounted with a [`WasmPluginManifest`] via
+    /// [`crate::WasmPluginLoader::into_component_with_manifest`].
+    Manifest,
+}
 
 /// Formats a consistent, actionable capability denial message naming the plugin,
 /// denied target, and exact manifest field to update (`inject`, `allowed_events`,
@@ -12,13 +27,53 @@ pub fn format_capability_denial(
     target: &str,
     manifest_field: &str,
 ) -> String {
+    format_capability_denial_with_source(
+        plugin_name,
+        target_kind,
+        target,
+        manifest_field,
+        CapabilitySource::Manifest,
+    )
+}
+
+/// Formats a consistent, actionable capability denial message tailored to the
+/// [`CapabilitySource`] that configured the plugin's allowlists.
+///
+/// - For [`CapabilitySource::Manifest`], names the exact manifest field
+///   (e.g. `add to manifest \`allowed_kv_stores\``).
+/// - For [`CapabilitySource::Loader`], names the exact `WasmPluginLoader` builder
+///   (e.g. `grant via \`WasmPluginLoader::with_allowed_kv_stores\``).
+pub fn format_capability_denial_with_source(
+    plugin_name: Option<&str>,
+    target_kind: &str,
+    target: &str,
+    capability_field: &str,
+    source: CapabilitySource,
+) -> String {
+    let hint = match source {
+        CapabilitySource::Manifest => format!("add to manifest `{capability_field}`"),
+        CapabilitySource::Loader => match capability_field {
+            "allowed_events" => "grant via `WasmPluginLoader::with_allowed_events`".to_owned(),
+            "allowed_outbound_hosts" => {
+                "grant via `WasmPluginLoader::with_allowed_outbound_hosts`".to_owned()
+            }
+            "allowed_env" => "grant via `WasmPluginLoader::with_allowed_env`".to_owned(),
+            "allowed_kv_stores" => {
+                "grant via `WasmPluginLoader::with_allowed_kv_stores`".to_owned()
+            }
+            "allowed_variables" => {
+                "grant via `WasmPluginLoader::with_allowed_variables`".to_owned()
+            }
+            "fs_root" => "configure via `WasmPluginLoader::with_fs_scope`".to_owned(),
+            "inject" => "add to `Inject` passed to `WasmPluginLoader::into_component`".to_owned(),
+            other => format!("configure `{other}` on `WasmPluginLoader`"),
+        },
+    };
     match plugin_name.filter(|s| !s.trim().is_empty()) {
         Some(name) => format!(
-            "capability denied for plugin \"{name}\": {target_kind} \"{target}\" is not permitted (add to manifest `{manifest_field}`)"
+            "capability denied for plugin \"{name}\": {target_kind} \"{target}\" is not permitted ({hint})"
         ),
-        None => format!(
-            "capability denied: {target_kind} \"{target}\" is not permitted (add to manifest `{manifest_field}`)"
-        ),
+        None => format!("capability denied: {target_kind} \"{target}\" is not permitted ({hint})"),
     }
 }
 
@@ -28,6 +83,22 @@ type SchemePortRule = (Option<String>, Option<u16>);
 struct SuffixTrieNode {
     children: HashMap<String, SuffixTrieNode>,
     rules: Vec<SchemePortRule>,
+}
+
+impl SuffixTrieNode {
+    fn merge(&mut self, other: Self) {
+        self.rules.extend(other.rules);
+        for (label, child) in other.children {
+            match self.children.entry(label) {
+                std::collections::hash_map::Entry::Occupied(mut occupied) => {
+                    occupied.get_mut().merge(child);
+                }
+                std::collections::hash_map::Entry::Vacant(vacant) => {
+                    vacant.insert(child);
+                }
+            }
+        }
+    }
 }
 
 /// Zero-regex, O(1) exact + O(label count) reverse-label suffix-trie matcher compiled
@@ -150,6 +221,19 @@ impl OutboundHostMatcher {
         self.rule_count == 0
     }
 
+    /// Merges all compiled rules from `other` into `self` while preserving O(1) exact
+    /// lookup and O(label count) suffix-trie matching.
+    pub(crate) fn merge(&mut self, other: Self) {
+        if other.rule_count == 0 {
+            return;
+        }
+        for (host, rules) in other.exact {
+            self.exact.entry(host).or_default().extend(rules);
+        }
+        self.wildcard_root.merge(other.wildcard_root);
+        self.rule_count = self.rule_count.saturating_add(other.rule_count);
+    }
+
     /// Returns `true` if `url` matches an exact or wildcard outbound host rule.
     pub fn is_allowed(&self, url: &Url) -> bool {
         if self.rule_count == 0 {
@@ -261,5 +345,144 @@ fn split_host_and_port<'a>(
         Ok((host, Some(port)))
     } else {
         Ok((authority, None))
+    }
+}
+
+/// Shared deny-by-default runtime capability allowlists for all five capability-gated
+/// WASM plugin bridges: events, outbound HTTP hosts, environment keys, KV stores, and
+/// runtime variables.
+///
+/// All allowlists are initialized empty (deny-all) via [`WasmCapabilitySet::default`] or
+/// [`WasmCapabilitySet::deny_all`] and preserve O(1) exact / O(label count) wildcard lookups.
+#[derive(Debug, Clone)]
+pub struct WasmCapabilitySet {
+    pub(crate) allowed_events: Arc<HashSet<String>>,
+    pub(crate) allowed_outbound_hosts: Arc<OutboundHostMatcher>,
+    pub(crate) allowed_env: Arc<HashSet<String>>,
+    pub(crate) allowed_kv_stores: Arc<HashSet<String>>,
+    pub(crate) allowed_variables: Arc<HashSet<String>>,
+}
+
+impl Default for WasmCapabilitySet {
+    fn default() -> Self {
+        Self {
+            allowed_events: Arc::new(HashSet::new()),
+            allowed_outbound_hosts: Arc::new(OutboundHostMatcher::empty()),
+            allowed_env: Arc::new(HashSet::new()),
+            allowed_kv_stores: Arc::new(HashSet::new()),
+            allowed_variables: Arc::new(HashSet::new()),
+        }
+    }
+}
+
+impl WasmCapabilitySet {
+    /// Creates an empty deny-all [`WasmCapabilitySet`].
+    pub fn deny_all() -> Self {
+        Self::default()
+    }
+
+    /// Compiles a [`WasmCapabilitySet`] strictly from a [`WasmPluginManifest`].
+    pub fn from_manifest(manifest: &WasmPluginManifest) -> Result<Self, WasmHostError> {
+        let allowed_outbound_hosts = Arc::new(OutboundHostMatcher::compile(
+            manifest.allowed_outbound_hosts.iter().map(String::as_str),
+        )?);
+        Ok(Self {
+            allowed_events: Arc::new(manifest.allowed_events.clone()),
+            allowed_outbound_hosts,
+            allowed_env: Arc::new(manifest.allowed_env.clone()),
+            allowed_kv_stores: Arc::new(manifest.allowed_kv_stores.clone()),
+            allowed_variables: Arc::new(manifest.allowed_variables.clone()),
+        })
+    }
+
+    /// Grants exact-match event capabilities for the given topics.
+    pub fn with_allowed_events<I, S>(mut self, topics: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut allowed = (*self.allowed_events).clone();
+        allowed.extend(topics.into_iter().map(Into::into));
+        self.allowed_events = Arc::new(allowed);
+        self
+    }
+
+    /// Validates and grants outbound HTTP host patterns using [`OutboundHostMatcher::compile`].
+    pub fn with_allowed_outbound_hosts<I, S>(mut self, hosts: I) -> Result<Self, WasmHostError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let patterns: Vec<S> = hosts.into_iter().collect();
+        let compiled = OutboundHostMatcher::compile(patterns.iter().map(AsRef::as_ref))?;
+        if self.allowed_outbound_hosts.is_empty() {
+            self.allowed_outbound_hosts = Arc::new(compiled);
+        } else {
+            let mut merged = (*self.allowed_outbound_hosts).clone();
+            merged.merge(compiled);
+            self.allowed_outbound_hosts = Arc::new(merged);
+        }
+        Ok(self)
+    }
+
+    /// Grants exact-match environment variable key capabilities.
+    pub fn with_allowed_env<I, S>(mut self, keys: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut allowed = (*self.allowed_env).clone();
+        allowed.extend(keys.into_iter().map(Into::into));
+        self.allowed_env = Arc::new(allowed);
+        self
+    }
+
+    /// Grants exact-match KV store capabilities.
+    pub fn with_allowed_kv_stores<I, S>(mut self, stores: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut allowed = (*self.allowed_kv_stores).clone();
+        allowed.extend(stores.into_iter().map(Into::into));
+        self.allowed_kv_stores = Arc::new(allowed);
+        self
+    }
+
+    /// Grants exact-match scoped runtime variable capabilities.
+    pub fn with_allowed_variables<I, S>(mut self, keys: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut allowed = (*self.allowed_variables).clone();
+        allowed.extend(keys.into_iter().map(Into::into));
+        self.allowed_variables = Arc::new(allowed);
+        self
+    }
+
+    /// Returns the allowed event topics set.
+    pub fn allowed_events(&self) -> &HashSet<String> {
+        &self.allowed_events
+    }
+
+    /// Returns the compiled outbound HTTP host matcher.
+    pub fn allowed_outbound_hosts(&self) -> &OutboundHostMatcher {
+        &self.allowed_outbound_hosts
+    }
+
+    /// Returns the allowed environment variable keys set.
+    pub fn allowed_env(&self) -> &HashSet<String> {
+        &self.allowed_env
+    }
+
+    /// Returns the allowed KV store names set.
+    pub fn allowed_kv_stores(&self) -> &HashSet<String> {
+        &self.allowed_kv_stores
+    }
+
+    /// Returns the allowed runtime variable keys set.
+    pub fn allowed_variables(&self) -> &HashSet<String> {
+        &self.allowed_variables
     }
 }

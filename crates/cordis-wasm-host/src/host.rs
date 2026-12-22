@@ -51,7 +51,10 @@ pub use events::WasmEvent;
 #[doc(hidden)]
 pub use events::{SharedWasmEvent, WasmEventRouter};
 pub use fs_scope::WasmFsScope;
-pub use matcher::{OutboundHostMatcher, format_capability_denial};
+pub use matcher::{
+    CapabilitySource, OutboundHostMatcher, WasmCapabilitySet, format_capability_denial,
+    format_capability_denial_with_source,
+};
 #[doc(hidden)]
 pub use resources::PluginResourceRegistry;
 pub(crate) use rpc::WasmRpcOutput;

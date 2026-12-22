@@ -1,4 +1,4 @@
-use super::matcher::{OutboundHostMatcher, format_capability_denial};
+use super::matcher::{CapabilitySource, OutboundHostMatcher, format_capability_denial_with_source};
 use crate::limits::WasmResourceLimits;
 use crate::loader::WasmPluginHandleSlot;
 use cordis_core::Context;
@@ -34,6 +34,7 @@ pub struct WasmRpcCallerContext {
     pub(super) plugin_name: Option<Arc<str>>,
     pub(super) ctx: Option<Context>,
     pub(super) plugin_handle: Option<WasmPluginHandleSlot>,
+    pub(super) capability_source: CapabilitySource,
     pub(super) allowed_events: Option<Arc<HashSet<String>>>,
     pub(super) allowed_outbound_hosts: Option<Arc<OutboundHostMatcher>>,
     pub(super) allowed_env: Option<Arc<HashSet<String>>>,
@@ -56,6 +57,7 @@ impl WasmRpcCallerContext {
             plugin_name: None,
             ctx: None,
             plugin_handle: None,
+            capability_source: CapabilitySource::Loader,
             allowed_events: None,
             allowed_outbound_hosts: None,
             allowed_env: None,
@@ -83,9 +85,10 @@ impl WasmRpcCallerContext {
             plugin_name: None,
             ctx: None,
             plugin_handle: None,
+            capability_source: CapabilitySource::Loader,
             allowed_events: Some(allowed_events),
-            allowed_outbound_hosts: None,
-            allowed_env: None,
+            allowed_outbound_hosts: Some(Arc::new(OutboundHostMatcher::empty())),
+            allowed_env: Some(Arc::new(HashSet::new())),
             allowed_kv_stores: Some(Arc::new(HashSet::new())),
             allowed_variables: Some(Arc::new(HashSet::new())),
             max_payload_bytes: limits.max_payload_bytes,
@@ -101,6 +104,12 @@ impl WasmRpcCallerContext {
     /// Attaches the logical plugin name used in structured capability denial messages.
     pub fn with_plugin_name(mut self, name: impl Into<Arc<str>>) -> Self {
         self.plugin_name = Some(name.into());
+        self
+    }
+
+    /// Sets the [`CapabilitySource`] used to tailor capability denial hints.
+    pub fn with_capability_source(mut self, source: CapabilitySource) -> Self {
+        self.capability_source = source;
         self
     }
 
@@ -160,6 +169,11 @@ impl WasmRpcCallerContext {
         self.plugin_name.as_deref()
     }
 
+    /// Returns the [`CapabilitySource`] for this caller context.
+    pub fn capability_source(&self) -> CapabilitySource {
+        self.capability_source
+    }
+
     /// Returns `true` if this call originates directly from trusted host code.
     pub fn is_host(&self) -> bool {
         self.owner_id.is_none()
@@ -216,11 +230,12 @@ impl WasmRpcCallerContext {
         if let Some(allowed) = &self.allowed_events
             && !allowed.contains(event_name)
         {
-            return Err(format_capability_denial(
+            return Err(format_capability_denial_with_source(
                 self.plugin_name(),
                 "event",
                 event_name,
                 "allowed_events",
+                self.capability_source,
             ));
         }
         Ok(())
@@ -236,11 +251,12 @@ impl WasmRpcCallerContext {
                 (Some(h), None) => format!("{}://{h}", url.scheme()),
                 _ => url.as_str().to_owned(),
             };
-            return Err(format_capability_denial(
+            return Err(format_capability_denial_with_source(
                 self.plugin_name(),
                 "outbound host",
                 &target,
                 "allowed_outbound_hosts",
+                self.capability_source,
             ));
         }
         Ok(())
@@ -258,11 +274,12 @@ impl WasmRpcCallerContext {
     /// Checks whether the caller is permitted to read environment variable `key`.
     pub fn check_env_key(&self, key: &str) -> Result<(), String> {
         if !self.is_env_key_allowed(key) {
-            return Err(format_capability_denial(
+            return Err(format_capability_denial_with_source(
                 self.plugin_name(),
                 "env key",
                 key,
                 "allowed_env",
+                self.capability_source,
             ));
         }
         Ok(())
@@ -273,11 +290,12 @@ impl WasmRpcCallerContext {
         if let Some(allowed) = &self.allowed_kv_stores
             && !allowed.contains(store_name)
         {
-            return Err(format_capability_denial(
+            return Err(format_capability_denial_with_source(
                 self.plugin_name(),
                 "kv store",
                 store_name,
                 "allowed_kv_stores",
+                self.capability_source,
             ));
         }
         Ok(())
@@ -294,11 +312,12 @@ impl WasmRpcCallerContext {
     /// Checks whether the caller is permitted to read scoped runtime variable `key`.
     pub fn check_variable(&self, key: &str) -> Result<(), String> {
         if !self.is_variable_allowed(key) {
-            return Err(format_capability_denial(
+            return Err(format_capability_denial_with_source(
                 self.plugin_name(),
                 "variable",
                 key,
                 "allowed_variables",
+                self.capability_source,
             ));
         }
         Ok(())

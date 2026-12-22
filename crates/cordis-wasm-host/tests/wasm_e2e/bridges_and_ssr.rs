@@ -105,7 +105,9 @@ async fn e2e_wasm32_wasip2_builtin_http_ssr_and_package_manager_bridges() {
     let loader = WasmPluginLoader::new(limits)
         .unwrap()
         .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
-        .with_allowed_events(e2e_allowed_events());
+        .with_allowed_events(e2e_allowed_events())
+        .with_allowed_outbound_hosts(["https://93.184.216.34"])
+        .unwrap();
     let compiled = loader.compile_file_async(&wasm_path).await.unwrap();
     let observer = WasmPluginObserver::new();
     let component = loader.into_component_with_observer(
