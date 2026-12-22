@@ -25,50 +25,74 @@ where
     let allowed: Arc<HashSet<String>> = Arc::new(allowlist.into_iter().map(Into::into).collect());
     let lookup = Arc::new(lookup);
 
-    let mut routes: HashMap<&'static str, SyncContextMethodFn> = HashMap::with_capacity(2);
-
-    {
+    let get_env = {
         let allowed = Arc::clone(&allowed);
         let lookup = Arc::clone(&lookup);
-        routes.insert(
-            "get",
-            Arc::new(move |caller, payload| {
-                let req: EnvGetRequest =
-                    decode_postcard(&payload).map_err(|err| err.to_string())?;
-                caller.check_env_key(&req.key)?;
-                if !allowed.contains(&req.key) {
+        Arc::new(
+            move |caller: &crate::host::WasmRpcCallerContext,
+                  key: &str|
+                  -> Result<Option<String>, String> {
+                caller.check_env_key(key)?;
+                if !allowed.contains(key) {
                     return Err(format_capability_denial_with_source(
                         caller.plugin_name(),
                         "env key",
-                        &req.key,
+                        key,
                         "allowed_env",
                         caller.capability_source(),
                     ));
                 }
-                let value = lookup(&req.key);
-                encode_postcard(&EnvGetResponse { value }).map_err(|err| err.to_string())
-            }),
-        );
-    }
+                Ok(lookup(key))
+            },
+        )
+    };
 
-    {
+    let list_env = {
         let allowed = Arc::clone(&allowed);
-        routes.insert(
-            "list",
-            Arc::new(move |caller, payload| {
-                decode_postcard::<()>(&payload).map_err(|err| err.to_string())?;
+        Arc::new(
+            move |caller: &crate::host::WasmRpcCallerContext| -> Result<Vec<String>, String> {
                 let mut keys: Vec<String> = allowed
                     .iter()
                     .filter(|key| caller.is_env_key_allowed(key))
                     .cloned()
                     .collect();
                 keys.sort();
+                Ok(keys)
+            },
+        )
+    };
+
+    let mut routes: HashMap<&'static str, SyncContextMethodFn> = HashMap::with_capacity(2);
+
+    {
+        let get_env = Arc::clone(&get_env);
+        routes.insert(
+            "get",
+            Arc::new(move |caller, payload| {
+                let req: EnvGetRequest =
+                    decode_postcard(&payload).map_err(|err| err.to_string())?;
+                let value = get_env(caller, &req.key)?;
+                encode_postcard(&EnvGetResponse { value }).map_err(|err| err.to_string())
+            }),
+        );
+    }
+
+    {
+        let list_env = Arc::clone(&list_env);
+        routes.insert(
+            "list",
+            Arc::new(move |caller, payload| {
+                decode_postcard::<()>(&payload).map_err(|err| err.to_string())?;
+                let keys = list_env(caller)?;
                 encode_postcard(&EnvListResponse { keys }).map_err(|err| err.to_string())
             }),
         );
     }
 
-    build_sync_context_routed_service(SERVICE_ENV, routes)
+    build_sync_context_routed_service(SERVICE_ENV, routes).with_typed_env(
+        move |caller, key| get_env(caller, key),
+        move |caller| list_env(caller),
+    )
 }
 
 /// Creates a read-only `env` [`WasmRpcService`] bridge backed by an explicit in-memory map

@@ -27,17 +27,24 @@ fn build_logger_rpc_service<F>(handler: F) -> WasmRpcService
 where
     F: Fn(LogRpcRequest) + Send + Sync + 'static,
 {
-    let handler = Arc::new(handler);
+    let log_entry = Arc::new(move |caller: &WasmRpcCallerContext, entry: LogRpcRequest| {
+        handler(attribute_log_entry(caller, entry));
+    });
     let mut routes: HashMap<&'static str, SyncContextMethodFn> = HashMap::with_capacity(1);
-    routes.insert(
-        "log",
-        Arc::new(move |caller, payload| {
-            let entry: LogRpcRequest = decode_postcard(&payload).map_err(|err| err.to_string())?;
-            handler(attribute_log_entry(caller, entry));
-            encode_postcard(&()).map_err(|err| err.to_string())
-        }),
-    );
+    {
+        let log_entry = Arc::clone(&log_entry);
+        routes.insert(
+            "log",
+            Arc::new(move |caller, payload| {
+                let entry: LogRpcRequest =
+                    decode_postcard(&payload).map_err(|err| err.to_string())?;
+                log_entry(caller, entry);
+                encode_postcard(&()).map_err(|err| err.to_string())
+            }),
+        );
+    }
     build_sync_context_routed_service(SERVICE_LOGGER, routes)
+        .with_typed_logger(move |caller, entry| log_entry(caller, entry))
 }
 
 /// Creates a pre-wired `logger` [`WasmRpcService`] bridge forwarding structured log entries

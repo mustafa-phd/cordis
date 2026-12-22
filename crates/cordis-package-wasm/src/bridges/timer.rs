@@ -418,6 +418,288 @@ fn subscribe_caller_abort(
     }))
 }
 
+#[derive(Clone)]
+struct TimerBridgeCore {
+    ctx: Context,
+    base_timer: Arc<TimerService>,
+    state: Arc<TimerRegistryState>,
+}
+
+impl TimerBridgeCore {
+    fn schedule(
+        &self,
+        caller: &WasmRpcCallerContext,
+        req: ScheduleTimerRequest,
+    ) -> Result<u64, String> {
+        let timer = scoped_timer_for_caller(&self.base_timer, &self.ctx, caller);
+        if timer.is_disposed() {
+            return Err("timer scope has been disposed".to_owned());
+        }
+        caller.check_event_capability(&req.event_name)?;
+        let next_hops = caller.next_event_hops(&req.event_name)?;
+        if req.repeat && req.delay_ms < caller.min_timer_interval_ms() {
+            return Err(format!(
+                "timer interval {}ms is below minimum allowed {}ms",
+                req.delay_ms,
+                caller.min_timer_interval_ms()
+            ));
+        }
+        let timer_id = self.state.reserve(caller)?;
+
+        let delay = Duration::from_millis(req.delay_ms);
+        let handle = if req.repeat {
+            let envelope = WasmEventEnvelope {
+                event_name: req.event_name,
+                payload: req.payload,
+                hops: next_hops,
+            };
+            let ctx = self.ctx.clone();
+            timer.interval_cb(delay, move || {
+                let _ = ctx.events().emit::<WasmEvent>(&envelope);
+            })
+        } else {
+            let state_cleanup = Arc::clone(&self.state);
+            let event_name = req.event_name;
+            let event_payload = req.payload;
+            let ctx = self.ctx.clone();
+            timer.timeout_cb(delay, move || {
+                state_cleanup.remove_fired(timer_id);
+                let envelope = WasmEventEnvelope {
+                    event_name,
+                    payload: event_payload,
+                    hops: next_hops,
+                };
+                let _ = ctx.events().emit::<WasmEvent>(&envelope);
+            })
+        };
+        let abort_sub = subscribe_caller_abort(&self.state, caller, timer_id);
+        self.state.attach_handle(timer_id, handle, abort_sub);
+        Ok(timer_id)
+    }
+
+    fn cancel(&self, caller: &WasmRpcCallerContext, timer_id: u64) -> Result<bool, String> {
+        self.state.cancel_for_caller(caller, timer_id)
+    }
+
+    fn schedule_cron(
+        &self,
+        caller: &WasmRpcCallerContext,
+        req: ScheduleCronRequest,
+    ) -> Result<u64, String> {
+        let timer = scoped_timer_for_caller(&self.base_timer, &self.ctx, caller);
+        if timer.is_disposed() {
+            return Err("timer scope has been disposed".to_owned());
+        }
+        caller.check_event_capability(&req.event_name)?;
+        let next_hops = caller.next_event_hops(&req.event_name)?;
+        let schedule = CronSchedule::parse_with_offset(&req.expression, req.utc_offset_secs)
+            .map_err(|err| format!("invalid cron expression: {err}"))?;
+        let timer_id = self.state.reserve(caller)?;
+
+        let envelope = WasmEventEnvelope {
+            event_name: req.event_name,
+            payload: req.payload,
+            hops: next_hops,
+        };
+        let ctx = self.ctx.clone();
+        let handle = timer.cron_cb(&schedule, move || {
+            let _ = ctx.events().emit::<WasmEvent>(&envelope);
+        });
+        let abort_sub = subscribe_caller_abort(&self.state, caller, timer_id);
+        self.state.attach_handle(timer_id, handle, abort_sub);
+        Ok(timer_id)
+    }
+
+    fn schedule_named(
+        &self,
+        caller: &WasmRpcCallerContext,
+        req: ScheduleNamedTimerRequest,
+    ) -> Result<u64, String> {
+        if req.name.is_empty() {
+            return Err("timer name must not be empty".to_owned());
+        }
+        let timer = scoped_timer_for_caller(&self.base_timer, &self.ctx, caller);
+        if timer.is_disposed() {
+            return Err("timer scope has been disposed".to_owned());
+        }
+        caller.check_event_capability(&req.event_name)?;
+        let next_hops = caller.next_event_hops(&req.event_name)?;
+
+        enum ParsedSchedule {
+            Timeout(Duration),
+            Interval(Duration),
+            Cron(CronSchedule),
+        }
+
+        let parsed = match req.kind {
+            NamedTimerKind::Timeout { delay_ms } => {
+                ParsedSchedule::Timeout(Duration::from_millis(delay_ms))
+            }
+            NamedTimerKind::Interval { delay_ms } => {
+                if delay_ms < caller.min_timer_interval_ms() {
+                    return Err(format!(
+                        "timer interval {}ms is below minimum allowed {}ms",
+                        delay_ms,
+                        caller.min_timer_interval_ms()
+                    ));
+                }
+                ParsedSchedule::Interval(Duration::from_millis(delay_ms))
+            }
+            NamedTimerKind::Cron {
+                expression,
+                utc_offset_secs,
+            } => {
+                let schedule = CronSchedule::parse_with_offset(&expression, utc_offset_secs)
+                    .map_err(|err| format!("invalid cron expression: {err}"))?;
+                ParsedSchedule::Cron(schedule)
+            }
+        };
+
+        let (timer_id, scoped_name, replaced_entry) =
+            self.state.reserve_named(caller, req.name, req.policy)?;
+        if let Some(old_entry) = replaced_entry {
+            if let Some(old_handle) = old_entry.handle {
+                old_handle.dispose();
+            }
+            drop(old_entry._abort_sub);
+        }
+
+        let result = match parsed {
+            ParsedSchedule::Timeout(delay) => {
+                let mut cleanup_guard =
+                    NamedTimeoutCleanupGuard::new(Arc::clone(&self.state), timer_id);
+                let event_name = req.event_name;
+                let event_payload = req.payload;
+                let ctx = self.ctx.clone();
+                timer.named_timeout_cb(
+                    scoped_name,
+                    delay,
+                    cordis_timer::ConflictPolicy::Replace,
+                    move || {
+                        cleanup_guard.finish();
+                        let envelope = WasmEventEnvelope {
+                            event_name,
+                            payload: event_payload,
+                            hops: next_hops,
+                        };
+                        let _ = ctx.events().emit::<WasmEvent>(&envelope);
+                    },
+                )
+            }
+            ParsedSchedule::Interval(delay) => {
+                let envelope = WasmEventEnvelope {
+                    event_name: req.event_name,
+                    payload: req.payload,
+                    hops: next_hops,
+                };
+                let ctx = self.ctx.clone();
+                timer.named_interval_cb(
+                    scoped_name,
+                    delay,
+                    cordis_timer::ConflictPolicy::Replace,
+                    move || {
+                        let _ = ctx.events().emit::<WasmEvent>(&envelope);
+                    },
+                )
+            }
+            ParsedSchedule::Cron(schedule) => {
+                let envelope = WasmEventEnvelope {
+                    event_name: req.event_name,
+                    payload: req.payload,
+                    hops: next_hops,
+                };
+                let ctx = self.ctx.clone();
+                timer.named_cron_cb(
+                    scoped_name,
+                    schedule,
+                    cordis_timer::ConflictPolicy::Replace,
+                    move || {
+                        let _ = ctx.events().emit::<WasmEvent>(&envelope);
+                    },
+                )
+            }
+        };
+
+        match result {
+            Ok(handle) => {
+                let abort_sub = subscribe_caller_abort(&self.state, caller, timer_id);
+                self.state.attach_handle(timer_id, handle, abort_sub);
+                Ok(timer_id)
+            }
+            Err(err) => {
+                self.state.remove_fired(timer_id);
+                Err(err.to_string())
+            }
+        }
+    }
+
+    fn pause_named(&self, caller: &WasmRpcCallerContext, name: &str) -> Result<bool, String> {
+        let paused = match self.state.lookup_named(caller, name) {
+            Some((timer_id, scoped_name)) => {
+                if self.base_timer.pause_named_timer(&scoped_name) {
+                    true
+                } else {
+                    self.state.prune_if_attached(timer_id);
+                    false
+                }
+            }
+            None => false,
+        };
+        Ok(paused)
+    }
+
+    fn resume_named(&self, caller: &WasmRpcCallerContext, name: &str) -> Result<bool, String> {
+        let resumed = match self.state.lookup_named(caller, name) {
+            Some((timer_id, scoped_name)) => {
+                if self.base_timer.resume_named_timer(&scoped_name) {
+                    true
+                } else {
+                    self.state.prune_if_attached(timer_id);
+                    false
+                }
+            }
+            None => false,
+        };
+        Ok(resumed)
+    }
+
+    fn cancel_named(&self, caller: &WasmRpcCallerContext, name: &str) -> Result<bool, String> {
+        Ok(self.state.cancel_named_for_caller(caller, name))
+    }
+
+    fn get_named(
+        &self,
+        caller: &WasmRpcCallerContext,
+        name: String,
+    ) -> Result<Option<NamedTimerInfo>, String> {
+        let info = match self.state.lookup_named(caller, &name) {
+            Some((timer_id, scoped_name)) => match self.base_timer.get_named_timer(&scoped_name) {
+                Some(host_info) => Some(map_named_timer_info(name, timer_id, host_info)),
+                None => {
+                    self.state.prune_if_attached(timer_id);
+                    None
+                }
+            },
+            None => None,
+        };
+        Ok(info)
+    }
+
+    fn list_named(&self, caller: &WasmRpcCallerContext) -> Result<Vec<NamedTimerInfo>, String> {
+        let entries = self.state.list_named_entries(caller);
+        let mut timers = Vec::with_capacity(entries.len());
+        for (name, timer_id, scoped_name) in entries {
+            if let Some(host_info) = self.base_timer.get_named_timer(&scoped_name) {
+                timers.push(map_named_timer_info(name, timer_id, host_info));
+            } else {
+                self.state.prune_if_attached(timer_id);
+            }
+        }
+        timers.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(timers)
+    }
+}
+
 /// Creates a pre-wired `timer` [`WasmRpcService`] bridge backed by [`cordis_timer::TimerService`].
 ///
 /// Timers scheduled through this bridge are bound to `ctx`'s fiber and to each calling plugin's
@@ -457,288 +739,86 @@ pub fn timer_rpc_service_with_global_limit(
     });
 
     let base_timer = Arc::new(TimerService::for_context(&ctx));
+    let core = TimerBridgeCore {
+        ctx,
+        base_timer,
+        state,
+    };
     let mut routes: HashMap<&'static str, SyncContextMethodFn> = HashMap::with_capacity(9);
 
     {
-        let base_timer = Arc::clone(&base_timer);
-        let state = Arc::clone(&state);
-        let ctx = ctx.clone();
+        let core = core.clone();
         routes.insert(
             "schedule",
             Arc::new(move |caller, payload| {
                 let req: ScheduleTimerRequest =
                     decode_postcard(&payload).map_err(|err| err.to_string())?;
-                let timer = scoped_timer_for_caller(&base_timer, &ctx, caller);
-                if timer.is_disposed() {
-                    return Err("timer scope has been disposed".to_owned());
-                }
-                caller.check_event_capability(&req.event_name)?;
-                let next_hops = caller.next_event_hops(&req.event_name)?;
-                if req.repeat && req.delay_ms < caller.min_timer_interval_ms() {
-                    return Err(format!(
-                        "timer interval {}ms is below minimum allowed {}ms",
-                        req.delay_ms,
-                        caller.min_timer_interval_ms()
-                    ));
-                }
-                let timer_id = state.reserve(caller)?;
-
-                let delay = Duration::from_millis(req.delay_ms);
-                let handle = if req.repeat {
-                    let envelope = WasmEventEnvelope {
-                        event_name: req.event_name,
-                        payload: req.payload,
-                        hops: next_hops,
-                    };
-                    let ctx = ctx.clone();
-                    timer.interval_cb(delay, move || {
-                        let _ = ctx.events().emit::<WasmEvent>(&envelope);
-                    })
-                } else {
-                    let state_cleanup = Arc::clone(&state);
-                    let event_name = req.event_name;
-                    let event_payload = req.payload;
-                    let ctx = ctx.clone();
-                    timer.timeout_cb(delay, move || {
-                        state_cleanup.remove_fired(timer_id);
-                        let envelope = WasmEventEnvelope {
-                            event_name,
-                            payload: event_payload,
-                            hops: next_hops,
-                        };
-                        let _ = ctx.events().emit::<WasmEvent>(&envelope);
-                    })
-                };
-                let abort_sub = subscribe_caller_abort(&state, caller, timer_id);
-                state.attach_handle(timer_id, handle, abort_sub);
+                let timer_id = core.schedule(caller, req)?;
                 encode_postcard(&ScheduleTimerResponse { timer_id }).map_err(|err| err.to_string())
             }),
         );
     }
 
     {
-        let state = Arc::clone(&state);
+        let core = core.clone();
         routes.insert(
             "cancel",
             Arc::new(move |caller, payload| {
                 let req: CancelTimerRequest =
                     decode_postcard(&payload).map_err(|err| err.to_string())?;
-                let cancelled = state.cancel_for_caller(caller, req.timer_id)?;
+                let cancelled = core.cancel(caller, req.timer_id)?;
                 encode_postcard(&CancelTimerResponse { cancelled }).map_err(|err| err.to_string())
             }),
         );
     }
 
     {
-        let base_timer = Arc::clone(&base_timer);
-        let state = Arc::clone(&state);
-        let ctx = ctx.clone();
+        let core = core.clone();
         routes.insert(
             "schedule_cron",
             Arc::new(move |caller, payload| {
                 let req: ScheduleCronRequest =
                     decode_postcard(&payload).map_err(|err| err.to_string())?;
-                let timer = scoped_timer_for_caller(&base_timer, &ctx, caller);
-                if timer.is_disposed() {
-                    return Err("timer scope has been disposed".to_owned());
-                }
-                caller.check_event_capability(&req.event_name)?;
-                let next_hops = caller.next_event_hops(&req.event_name)?;
-                let schedule =
-                    CronSchedule::parse_with_offset(&req.expression, req.utc_offset_secs)
-                        .map_err(|err| format!("invalid cron expression: {err}"))?;
-                let timer_id = state.reserve(caller)?;
-
-                let envelope = WasmEventEnvelope {
-                    event_name: req.event_name,
-                    payload: req.payload,
-                    hops: next_hops,
-                };
-                let ctx = ctx.clone();
-                let handle = timer.cron_cb(&schedule, move || {
-                    let _ = ctx.events().emit::<WasmEvent>(&envelope);
-                });
-                let abort_sub = subscribe_caller_abort(&state, caller, timer_id);
-                state.attach_handle(timer_id, handle, abort_sub);
+                let timer_id = core.schedule_cron(caller, req)?;
                 encode_postcard(&ScheduleTimerResponse { timer_id }).map_err(|err| err.to_string())
             }),
         );
     }
 
     {
-        let base_timer = Arc::clone(&base_timer);
-        let state = Arc::clone(&state);
-        let ctx = ctx.clone();
+        let core = core.clone();
         routes.insert(
             "schedule_named",
             Arc::new(move |caller, payload| {
                 let req: ScheduleNamedTimerRequest =
                     decode_postcard(&payload).map_err(|err| err.to_string())?;
-                if req.name.is_empty() {
-                    return Err("timer name must not be empty".to_owned());
-                }
-                let timer = scoped_timer_for_caller(&base_timer, &ctx, caller);
-                if timer.is_disposed() {
-                    return Err("timer scope has been disposed".to_owned());
-                }
-                caller.check_event_capability(&req.event_name)?;
-                let next_hops = caller.next_event_hops(&req.event_name)?;
-
-                enum ParsedSchedule {
-                    Timeout(Duration),
-                    Interval(Duration),
-                    Cron(CronSchedule),
-                }
-
-                let parsed = match req.kind {
-                    NamedTimerKind::Timeout { delay_ms } => {
-                        ParsedSchedule::Timeout(Duration::from_millis(delay_ms))
-                    }
-                    NamedTimerKind::Interval { delay_ms } => {
-                        if delay_ms < caller.min_timer_interval_ms() {
-                            return Err(format!(
-                                "timer interval {}ms is below minimum allowed {}ms",
-                                delay_ms,
-                                caller.min_timer_interval_ms()
-                            ));
-                        }
-                        ParsedSchedule::Interval(Duration::from_millis(delay_ms))
-                    }
-                    NamedTimerKind::Cron {
-                        expression,
-                        utc_offset_secs,
-                    } => {
-                        let schedule =
-                            CronSchedule::parse_with_offset(&expression, utc_offset_secs)
-                                .map_err(|err| format!("invalid cron expression: {err}"))?;
-                        ParsedSchedule::Cron(schedule)
-                    }
-                };
-
-                let (timer_id, scoped_name, replaced_entry) =
-                    state.reserve_named(caller, req.name, req.policy)?;
-                if let Some(old_entry) = replaced_entry {
-                    if let Some(old_handle) = old_entry.handle {
-                        old_handle.dispose();
-                    }
-                    drop(old_entry._abort_sub);
-                }
-
-                let result = match parsed {
-                    ParsedSchedule::Timeout(delay) => {
-                        let mut cleanup_guard =
-                            NamedTimeoutCleanupGuard::new(Arc::clone(&state), timer_id);
-                        let event_name = req.event_name;
-                        let event_payload = req.payload;
-                        let ctx = ctx.clone();
-                        timer.named_timeout_cb(
-                            scoped_name,
-                            delay,
-                            cordis_timer::ConflictPolicy::Replace,
-                            move || {
-                                cleanup_guard.finish();
-                                let envelope = WasmEventEnvelope {
-                                    event_name,
-                                    payload: event_payload,
-                                    hops: next_hops,
-                                };
-                                let _ = ctx.events().emit::<WasmEvent>(&envelope);
-                            },
-                        )
-                    }
-                    ParsedSchedule::Interval(delay) => {
-                        let envelope = WasmEventEnvelope {
-                            event_name: req.event_name,
-                            payload: req.payload,
-                            hops: next_hops,
-                        };
-                        let ctx = ctx.clone();
-                        timer.named_interval_cb(
-                            scoped_name,
-                            delay,
-                            cordis_timer::ConflictPolicy::Replace,
-                            move || {
-                                let _ = ctx.events().emit::<WasmEvent>(&envelope);
-                            },
-                        )
-                    }
-                    ParsedSchedule::Cron(schedule) => {
-                        let envelope = WasmEventEnvelope {
-                            event_name: req.event_name,
-                            payload: req.payload,
-                            hops: next_hops,
-                        };
-                        let ctx = ctx.clone();
-                        timer.named_cron_cb(
-                            scoped_name,
-                            schedule,
-                            cordis_timer::ConflictPolicy::Replace,
-                            move || {
-                                let _ = ctx.events().emit::<WasmEvent>(&envelope);
-                            },
-                        )
-                    }
-                };
-
-                match result {
-                    Ok(handle) => {
-                        let abort_sub = subscribe_caller_abort(&state, caller, timer_id);
-                        state.attach_handle(timer_id, handle, abort_sub);
-                        encode_postcard(&ScheduleTimerResponse { timer_id })
-                            .map_err(|err| err.to_string())
-                    }
-                    Err(err) => {
-                        state.remove_fired(timer_id);
-                        Err(err.to_string())
-                    }
-                }
+                let timer_id = core.schedule_named(caller, req)?;
+                encode_postcard(&ScheduleTimerResponse { timer_id }).map_err(|err| err.to_string())
             }),
         );
     }
 
     {
-        let timer = Arc::clone(&base_timer);
-        let state = Arc::clone(&state);
+        let core = core.clone();
         routes.insert(
             "pause_named",
             Arc::new(move |caller, payload| {
                 let req: NamedTimerRequest =
                     decode_postcard(&payload).map_err(|err| err.to_string())?;
-                let paused = match state.lookup_named(caller, &req.name) {
-                    Some((timer_id, scoped_name)) => {
-                        if timer.pause_named_timer(&scoped_name) {
-                            true
-                        } else {
-                            state.prune_if_attached(timer_id);
-                            false
-                        }
-                    }
-                    None => false,
-                };
+                let paused = core.pause_named(caller, &req.name)?;
                 encode_postcard(&PauseNamedTimerResponse { paused }).map_err(|err| err.to_string())
             }),
         );
     }
 
     {
-        let timer = Arc::clone(&base_timer);
-        let state = Arc::clone(&state);
+        let core = core.clone();
         routes.insert(
             "resume_named",
             Arc::new(move |caller, payload| {
                 let req: NamedTimerRequest =
                     decode_postcard(&payload).map_err(|err| err.to_string())?;
-                let resumed = match state.lookup_named(caller, &req.name) {
-                    Some((timer_id, scoped_name)) => {
-                        if timer.resume_named_timer(&scoped_name) {
-                            true
-                        } else {
-                            state.prune_if_attached(timer_id);
-                            false
-                        }
-                    }
-                    None => false,
-                };
+                let resumed = core.resume_named(caller, &req.name)?;
                 encode_postcard(&ResumeNamedTimerResponse { resumed })
                     .map_err(|err| err.to_string())
             }),
@@ -746,64 +826,62 @@ pub fn timer_rpc_service_with_global_limit(
     }
 
     {
-        let state = Arc::clone(&state);
+        let core = core.clone();
         routes.insert(
             "cancel_named",
             Arc::new(move |caller, payload| {
                 let req: NamedTimerRequest =
                     decode_postcard(&payload).map_err(|err| err.to_string())?;
-                let cancelled = state.cancel_named_for_caller(caller, &req.name);
+                let cancelled = core.cancel_named(caller, &req.name)?;
                 encode_postcard(&CancelTimerResponse { cancelled }).map_err(|err| err.to_string())
             }),
         );
     }
 
     {
-        let timer = Arc::clone(&base_timer);
-        let state = Arc::clone(&state);
+        let core = core.clone();
         routes.insert(
             "get_named",
             Arc::new(move |caller, payload| {
                 let req: NamedTimerRequest =
                     decode_postcard(&payload).map_err(|err| err.to_string())?;
-                let info = match state.lookup_named(caller, &req.name) {
-                    Some((timer_id, scoped_name)) => match timer.get_named_timer(&scoped_name) {
-                        Some(host_info) => {
-                            Some(map_named_timer_info(req.name, timer_id, host_info))
-                        }
-                        None => {
-                            state.prune_if_attached(timer_id);
-                            None
-                        }
-                    },
-                    None => None,
-                };
+                let info = core.get_named(caller, req.name)?;
                 encode_postcard(&GetNamedTimerResponse { info }).map_err(|err| err.to_string())
             }),
         );
     }
 
     {
-        let timer = Arc::clone(&base_timer);
-        let state = Arc::clone(&state);
+        let core = core.clone();
         routes.insert(
             "list_named",
             Arc::new(move |caller, payload| {
                 decode_postcard::<()>(&payload).map_err(|err| err.to_string())?;
-                let entries = state.list_named_entries(caller);
-                let mut timers = Vec::with_capacity(entries.len());
-                for (name, timer_id, scoped_name) in entries {
-                    if let Some(host_info) = timer.get_named_timer(&scoped_name) {
-                        timers.push(map_named_timer_info(name, timer_id, host_info));
-                    } else {
-                        state.prune_if_attached(timer_id);
-                    }
-                }
-                timers.sort_by(|a, b| a.name.cmp(&b.name));
+                let timers = core.list_named(caller)?;
                 encode_postcard(&ListNamedTimersResponse { timers }).map_err(|err| err.to_string())
             }),
         );
     }
 
-    build_sync_context_routed_service(SERVICE_TIMER, routes)
+    let c1 = core.clone();
+    let c2 = core.clone();
+    let c3 = core.clone();
+    let c4 = core.clone();
+    let c5 = core.clone();
+    let c6 = core.clone();
+    let c7 = core.clone();
+    let c8 = core.clone();
+    let c9 = core;
+
+    build_sync_context_routed_service(SERVICE_TIMER, routes).with_typed_timer(
+        move |caller, req| c1.schedule(caller, req),
+        move |caller, timer_id| c2.cancel(caller, timer_id),
+        move |caller, req| c3.schedule_cron(caller, req),
+        move |caller, req| c4.schedule_named(caller, req),
+        move |caller, name| c5.pause_named(caller, name),
+        move |caller, name| c6.resume_named(caller, name),
+        move |caller, name| c7.cancel_named(caller, name),
+        move |caller, name| c8.get_named(caller, name),
+        move |caller| c9.list_named(caller),
+    )
 }

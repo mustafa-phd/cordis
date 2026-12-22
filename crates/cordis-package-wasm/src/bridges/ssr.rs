@@ -309,6 +309,63 @@ impl SsrBridge {
         }
         removed
     }
+
+    pub(crate) fn render_fragment_typed(
+        &self,
+        req: RenderFragmentRequest,
+    ) -> BoxFuture<'static, Result<RenderFragmentResponse, String>> {
+        let bridge = self.clone();
+        Box::pin(async move {
+            let renderer = {
+                let map = bridge.renderers.read().unwrap_or_else(|p| p.into_inner());
+                map.get(&req.fragment).cloned()
+            }
+            .or_else(|| {
+                bridge
+                    .default_renderer
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+            });
+            let Some(renderer) = renderer else {
+                return Err(format!("unknown SSR fragment \"{}\"", req.fragment));
+            };
+            let mut resp = renderer(req).await?;
+            if let SsrFragmentBody::Markup(ref mut markup) = resp.body {
+                *markup = bridge.sanitize_fragment_markup(markup)?;
+            }
+            Ok(resp)
+        })
+    }
+
+    pub(crate) fn render_template_typed(
+        &self,
+        req: RenderTemplateRequest,
+    ) -> BoxFuture<'static, Result<RenderTemplateResponse, String>> {
+        let bridge = self.clone();
+        Box::pin(async move {
+            if req.template_id.trim().is_empty() {
+                return Err("ssr template_id must be non-empty".to_owned());
+            }
+            let renderer = bridge
+                .template_renderer
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let Some(renderer) = renderer else {
+                return Err("no host template renderer registered on SsrBridge".to_owned());
+            };
+            let resp = renderer(req).await?;
+            if resp.html.len() > bridge.max_output_bytes {
+                return Err(format!(
+                    "rendered template exceeds MAX_OUTPUT limit ({} > {} bytes)",
+                    resp.html.len(),
+                    bridge.max_output_bytes
+                ));
+            }
+            Ok(resp)
+        })
+    }
 }
 
 /// Creates a pre-wired `ssr` [`WasmRpcService`] bridge backed by [`SsrBridge`].
@@ -332,24 +389,7 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
                 Box::pin(async move {
                     let req: RenderFragmentRequest =
                         decode_postcard(&payload).map_err(|err| err.to_string())?;
-                    let renderer = {
-                        let map = bridge.renderers.read().unwrap_or_else(|p| p.into_inner());
-                        map.get(&req.fragment).cloned()
-                    }
-                    .or_else(|| {
-                        bridge
-                            .default_renderer
-                            .read()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .clone()
-                    });
-                    let Some(renderer) = renderer else {
-                        return Err(format!("unknown SSR fragment \"{}\"", req.fragment));
-                    };
-                    let mut resp = renderer(req).await?;
-                    if let SsrFragmentBody::Markup(ref mut markup) = resp.body {
-                        *markup = bridge.sanitize_fragment_markup(markup)?;
-                    }
+                    let resp = bridge.render_fragment_typed(req).await?;
                     encode_postcard(&resp).map_err(|err| err.to_string())
                 })
             })),
@@ -394,25 +434,7 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
                 Box::pin(async move {
                     let req: RenderTemplateRequest =
                         decode_postcard(&payload).map_err(|err| err.to_string())?;
-                    if req.template_id.trim().is_empty() {
-                        return Err("ssr template_id must be non-empty".to_owned());
-                    }
-                    let renderer = bridge
-                        .template_renderer
-                        .read()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .clone();
-                    let Some(renderer) = renderer else {
-                        return Err("no host template renderer registered on SsrBridge".to_owned());
-                    };
-                    let resp = renderer(req).await?;
-                    if resp.html.len() > bridge.max_output_bytes {
-                        return Err(format!(
-                            "rendered template exceeds MAX_OUTPUT limit ({} > {} bytes)",
-                            resp.html.len(),
-                            bridge.max_output_bytes
-                        ));
-                    }
+                    let resp = bridge.render_template_typed(req).await?;
                     encode_postcard(&resp).map_err(|err| err.to_string())
                 })
             })),
@@ -438,16 +460,19 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
         );
     }
 
-    routes.insert(
-        "unregister_slot_provider",
-        MixedContextRoute::Sync(Arc::new(move |caller, payload| {
-            let req: UnregisterSlotProviderRequest =
-                decode_postcard(&payload).map_err(|err| err.to_string())?;
-            let removed = bridge.unregister_slot_provider_for_caller(caller, req.slot_id)?;
-            encode_postcard(&UnregisterSlotProviderResponse { removed })
-                .map_err(|err| err.to_string())
-        })),
-    );
+    {
+        let bridge = bridge.clone();
+        routes.insert(
+            "unregister_slot_provider",
+            MixedContextRoute::Sync(Arc::new(move |caller, payload| {
+                let req: UnregisterSlotProviderRequest =
+                    decode_postcard(&payload).map_err(|err| err.to_string())?;
+                let removed = bridge.unregister_slot_provider_for_caller(caller, req.slot_id)?;
+                encode_postcard(&UnregisterSlotProviderResponse { removed })
+                    .map_err(|err| err.to_string())
+            })),
+        );
+    }
 
-    build_mixed_context_routed_service(SERVICE_SSR, routes)
+    build_mixed_context_routed_service(SERVICE_SSR, routes).with_typed_ssr(bridge)
 }
