@@ -856,14 +856,18 @@ pub fn validate_env(
     validate_env_with_sources(env, schema, &HashMap::new())
 }
 
-/// Loads `.env` files in priority order, merges beneath `process_env`, and applies prefix/schema rules.
-pub fn load_env_with_config(
+/// Loads pre-resolved `.env` `files` in priority order, merges beneath `process_env`,
+/// and applies prefix and schema rules.
+///
+/// Callers with untrusted configuration inputs should use [`load_env_with_config`], which
+/// validates and confines paths via [`try_resolve_env_files`].
+pub fn load_env_from_files(
     reader: &dyn FileReader,
     process_env: &BTreeMap<String, String>,
+    files: &[String],
+    explicit: bool,
     config: &EnvConfig,
 ) -> Result<LoadedEnv, EnvError> {
-    let explicit = !config.env_file_path.is_empty();
-    let files = try_resolve_env_files(config, process_env)?;
     if explicit && files.is_empty() {
         return Err(EnvError::Config(
             "env_file_path must contain at least one non-empty file path".into(),
@@ -875,7 +879,7 @@ pub fn load_env_with_config(
     let mut sources: HashMap<String, EnvValueSource> = HashMap::new();
     let mut diagnostics = Vec::new();
 
-    for file in &files {
+    for file in files {
         match reader.read_to_string(file) {
             Ok(content) => {
                 let parsed = parse_dotenv_with_diagnostics(&content, Some(file));
@@ -952,6 +956,17 @@ pub fn load_env_with_config(
         diagnostics,
         sources: retained_sources,
     })
+}
+
+/// Loads `.env` files in priority order, merges beneath `process_env`, and applies prefix/schema rules.
+pub fn load_env_with_config(
+    reader: &dyn FileReader,
+    process_env: &BTreeMap<String, String>,
+    config: &EnvConfig,
+) -> Result<LoadedEnv, EnvError> {
+    let explicit = !config.env_file_path.is_empty();
+    let files = try_resolve_env_files(config, process_env)?;
+    load_env_from_files(reader, process_env, &files, explicit, config)
 }
 
 pub fn load_env_with_reader(

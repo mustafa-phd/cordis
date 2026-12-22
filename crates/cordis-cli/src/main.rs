@@ -1,446 +1,216 @@
 #![forbid(unsafe_code)]
 
 #[cfg(not(target_arch = "wasm32"))]
-fn build_tokio_runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|err| {
-            eprintln!("cordis error: failed to initialize Tokio runtime: {err}");
-            std::process::exit(1);
-        })
-}
+mod app {
+    use cordis_cli::*;
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
 
-#[cfg(not(target_arch = "wasm32"))]
-fn print_report_json_or_exit<T: serde::Serialize>(cmd: &str, report: &T) {
-    match cordis_cli::format_report_json(report) {
-        Ok(json) => println!("{json}"),
-        Err(err) => {
-            eprintln!("cordis {cmd} error: failed to serialize JSON: {err}");
-            std::process::exit(1);
+    fn die(cmd: &str, err: impl std::fmt::Display) -> ! {
+        let p = if cmd.is_empty() {
+            String::new()
+        } else {
+            format!(" {cmd}")
+        };
+        eprintln!("cordis{p} error: {err}");
+        std::process::exit(1);
+    }
+    fn exit_if(c: i32) {
+        if c != 0 {
+            std::process::exit(c);
         }
     }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn main() {
-    use std::io::{IsTerminal, Write};
-    use std::path::PathBuf;
-
-    use cordis_cli::{
-        Cli, CliAction, CliError, ConfigOutput, GraphOutput, ManifestAction, Supervisor,
-        WORKER_IPC_FLAG, WorkerConfig, WorkerLaunchSpec, build_cli,
-        build_dependency_graph_for_config, collect_info, extra_env_pairs, format_check_report,
-        format_dependency_graph, format_doctor_report, format_error, format_info,
-        format_keygen_output, format_manifest_compile_output, format_manifest_inspect_output,
-        format_manifest_validate_output, format_sign_ledger_output, format_sign_wasm_output,
-        format_startup_error, format_verify_wasm_output, load_cli_env_for_config, parse_args,
-        render_completions, report_env_parse_warnings, run_build, run_check, run_config, run_dev,
-        run_doctor, run_in_process_with_env, run_keygen, run_manifest_compile,
-        run_manifest_inspect, run_manifest_validate, run_schema, run_sign_ledger, run_sign_wasm,
-        run_supervised_worker_default, run_verify_wasm, run_wit,
-    };
-
-    let args: Vec<String> = std::env::args().skip(1).collect();
-
-    // Internal worker bootstrap mode invoked by the supervisor via `--worker-ipc <socket_path>`.
-    if args.len() >= 2 && args[0] == WORKER_IPC_FLAG {
-        let socket_path = PathBuf::from(&args[1]);
-        let rt = build_tokio_runtime();
-        let result = rt.block_on(run_supervised_worker_default(&socket_path));
-        drop(rt);
-        match result {
-            Ok(code) => {
-                if code != 0 {
-                    std::process::exit(code);
-                }
-                return;
-            }
-            Err(err) => {
-                eprintln!(
-                    "{}",
-                    format_startup_error("cordis worker error", &err, None)
-                );
-                std::process::exit(1);
-            }
-        }
+    fn run_async<F: std::future::Future>(fut: F) -> F::Output {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap_or_else(|e| die("", format!("Tokio init failed: {e}")))
+            .block_on(fut)
     }
-
-    let stdout_is_tty = std::io::stdout().is_terminal();
-    let stderr_is_tty = std::io::stderr().is_terminal();
-    let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
-    let ansi = Cli::resolve_ansi(true, stdout_is_tty, stderr_is_tty, no_color);
-
-    match parse_args(&args, WorkerConfig::default(), ansi) {
-        Ok(CliAction::Output(text)) => {
+    fn emit_text(text: &str) {
+        if text.ends_with('\n') {
+            print!("{text}");
+        } else {
             println!("{text}");
         }
-        Ok(CliAction::Init(options) | CliAction::New(options)) => {
-            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            let scaffold_options = create_cordis::ScaffoldOptions {
-                name: "cordis".to_string(),
-                version: cordis_cli::CORDIS_VERSION.to_string(),
-                ..create_cordis::ScaffoldOptions::default()
-            };
-            let code = create_cordis::run_scaffold_with_args(
-                scaffold_options,
-                options.to_create_args(),
-                &cwd,
-            );
-            if code != 0 {
-                std::process::exit(code);
+    }
+    fn emit_out(cmd: &str, out: ConfigOutput) {
+        match out {
+            ConfigOutput::Text(t) => emit_text(&t),
+            ConfigOutput::Binary(b) => std::io::stdout()
+                .write_all(&b)
+                .unwrap_or_else(|e| die(cmd, e)),
+        }
+    }
+    fn emit_res<T: std::fmt::Display>(cmd: &str, r: Result<T, String>) {
+        emit_text(&r.unwrap_or_else(|e| die(cmd, e)).to_string());
+    }
+    fn emit_report<T: serde::Serialize>(
+        cmd: &str,
+        json: bool,
+        v: &T,
+        fmt: impl FnOnce(&T) -> String,
+        to_err: bool,
+    ) {
+        let s = if json {
+            format_report_json(v).unwrap_or_else(|e| die(cmd, e))
+        } else {
+            fmt(v)
+        };
+        if to_err && !json {
+            eprintln!("{s}");
+        } else {
+            println!("{s}");
+        }
+    }
+    fn emit_graph(cmd: &str, path: &str, gf: GraphFormat) {
+        let snap =
+            build_dependency_graph_for_config(Path::new(path)).unwrap_or_else(|e| die(cmd, e));
+        emit_out(
+            cmd,
+            format_dependency_graph(&snap, gf).unwrap_or_else(|e| die(cmd, e)),
+        );
+    }
+    fn load_env(path: &str, opts: &EnvLoadOptions) -> CliEnvResult {
+        let r = load_cli_env_for_config(path, opts)
+            .unwrap_or_else(|e| die("", format!("failed to load .env files: {e}")));
+        report_env_parse_warnings(&r.loaded.diagnostics);
+        r
+    }
+
+    pub fn run() {
+        let raw_args: Vec<String> = std::env::args().skip(1).collect();
+        if raw_args.len() >= 2 && raw_args[0] == WORKER_IPC_FLAG {
+            match run_async(run_supervised_worker(&PathBuf::from(&raw_args[1]))) {
+                Ok(c) => return exit_if(c),
+                Err(e) => die(
+                    "worker",
+                    format_startup_error("cordis worker error", &e, None),
+                ),
             }
         }
-        Ok(CliAction::Info(options)) => {
-            if let Some(graph_format) = options.graph {
-                let snapshot = match build_dependency_graph_for_config(
-                    &options.config_path,
-                    &options.env,
-                    &[],
-                    false,
-                ) {
-                    Ok(snap) => snap,
-                    Err(err) => {
-                        eprintln!("cordis info error: {err}");
-                        std::process::exit(1);
-                    }
-                };
-                match format_dependency_graph(&snapshot, graph_format) {
-                    Ok(GraphOutput::Text(text)) => {
-                        if text.ends_with('\n') {
-                            print!("{text}");
-                        } else {
-                            println!("{text}");
-                        }
-                    }
-                    Ok(GraphOutput::Binary(bytes)) => {
-                        if let Err(err) = std::io::stdout().write_all(&bytes) {
-                            eprintln!("cordis info error: failed to write postcard graph: {err}");
-                            std::process::exit(1);
-                        }
-                    }
-                    Err(err) => {
-                        eprintln!("cordis info error: {err}");
-                        std::process::exit(1);
-                    }
-                }
-            } else {
-                let report = collect_info(&options);
-                if options.json {
-                    print_report_json_or_exit("info", &report);
-                } else {
-                    println!("{}", format_info(&report));
-                }
-            }
-        }
-        Ok(CliAction::Check(options)) => {
-            let report = run_check(&options);
-            if !report.is_ok() {
-                if options.json {
-                    print_report_json_or_exit("check", &report);
-                } else {
-                    eprintln!("{}", format_check_report(&report));
-                }
-                std::process::exit(1);
-            }
-            if let Some(graph_format) = options.graph {
-                let snapshot = match build_dependency_graph_for_config(
-                    &options.path,
-                    &options.env,
-                    &options.extra_plugins,
-                    true,
-                ) {
-                    Ok(snap) => snap,
-                    Err(err) => {
-                        eprintln!("cordis check error: {err}");
-                        std::process::exit(1);
-                    }
-                };
-                match format_dependency_graph(&snapshot, graph_format) {
-                    Ok(GraphOutput::Text(text)) => {
-                        if text.ends_with('\n') {
-                            print!("{text}");
-                        } else {
-                            println!("{text}");
-                        }
-                    }
-                    Ok(GraphOutput::Binary(bytes)) => {
-                        if let Err(err) = std::io::stdout().write_all(&bytes) {
-                            eprintln!("cordis check error: failed to write postcard graph: {err}");
-                            std::process::exit(1);
-                        }
-                    }
-                    Err(err) => {
-                        eprintln!("cordis check error: {err}");
-                        std::process::exit(1);
-                    }
-                }
-            } else if options.json {
-                print_report_json_or_exit("check", &report);
-            } else {
-                println!("{}", format_check_report(&report));
-            }
-        }
-        Ok(CliAction::Config(options)) => match run_config(&options) {
-            Ok(ConfigOutput::Text(text)) => {
-                if text.ends_with('\n') {
-                    print!("{text}");
-                } else {
-                    println!("{text}");
-                }
-            }
-            Ok(ConfigOutput::Binary(bytes)) => {
-                if let Err(err) = std::io::stdout().write_all(&bytes) {
-                    eprintln!("cordis config error: failed to write postcard config: {err}");
-                    std::process::exit(1);
-                }
-            }
-            Err(err) => {
-                eprintln!("cordis config error: {err}");
-                std::process::exit(1);
-            }
-        },
-        Ok(CliAction::Doctor(options)) => {
-            let report = run_doctor(&options);
-            if options.json {
-                print_report_json_or_exit("doctor", &report);
-            } else {
-                println!("{}", format_doctor_report(&report));
-            }
-            if report.has_failures() {
-                std::process::exit(1);
-            }
-        }
-        Ok(CliAction::Keygen(options)) => match run_keygen(&options) {
-            Ok(out) => println!("{}", format_keygen_output(&out)),
-            Err(err) => {
-                eprintln!("cordis keygen error: {err}");
-                std::process::exit(1);
-            }
-        },
-        Ok(CliAction::SignWasm(options)) => match run_sign_wasm(&options) {
-            Ok(out) => println!("{}", format_sign_wasm_output(&out)),
-            Err(err) => {
-                eprintln!("cordis sign-wasm error: {err}");
-                std::process::exit(1);
-            }
-        },
-        Ok(CliAction::SignLedger(options)) => match run_sign_ledger(&options) {
-            Ok(out) => println!("{}", format_sign_ledger_output(&out)),
-            Err(err) => {
-                eprintln!("cordis sign-ledger error: {err}");
-                std::process::exit(1);
-            }
-        },
-        Ok(CliAction::VerifyWasm(options)) => match run_verify_wasm(&options) {
-            Ok(out) => println!("{}", format_verify_wasm_output(&out)),
-            Err(err) => {
-                eprintln!("cordis verify-wasm error: {err}");
-                std::process::exit(1);
-            }
-        },
-        Ok(CliAction::Wit(options)) => match run_wit(&options) {
-            Ok(out) => {
-                if let Some(out_path) = out.out_path {
-                    println!(
-                        "Wrote cordis:plugin@{} WIT contract to {} ({} bytes)",
-                        out.version,
-                        out_path.display(),
-                        out.bytes_written
+        let args = match extract_global_cwd(&raw_args) {
+            Ok((Some(d), rest)) => {
+                if let Err(e) = std::env::set_current_dir(&d) {
+                    die(
+                        "",
+                        format!(
+                            "failed to change working directory to `{}`: {e}",
+                            d.display()
+                        ),
                     );
-                } else {
-                    print!("{}", out.content);
                 }
+                rest
             }
-            Err(err) => {
-                eprintln!("cordis wit error: {err}");
+            Ok((None, rest)) => rest,
+            Err(CliError::Syntax(e)) => {
+                eprintln!("{}", format_error(&e.command, &e.message));
                 std::process::exit(1);
             }
-        },
-        Ok(CliAction::Schema(options)) => match run_schema(&options) {
-            Ok(out) => {
-                if let Some(out_path) = out.out_path {
-                    println!(
-                        "Wrote JSON Schema to {} ({} bytes)",
-                        out_path.display(),
-                        out.bytes_written
-                    );
-                } else if out.schema.ends_with('\n') {
-                    print!("{}", out.schema);
-                } else {
-                    println!("{}", out.schema);
-                }
-            }
-            Err(err) => {
-                eprintln!("cordis schema error: {err}");
-                std::process::exit(1);
-            }
-        },
-        Ok(CliAction::Manifest(action)) => match action {
-            ManifestAction::Compile(options) => match run_manifest_compile(&options) {
-                Ok(out) => println!("{}", format_manifest_compile_output(&out)),
-                Err(err) => {
-                    eprintln!("cordis manifest compile error: {err}");
-                    std::process::exit(1);
-                }
-            },
-            ManifestAction::Inspect(options) => match run_manifest_inspect(&options) {
-                Ok(out) => match format_manifest_inspect_output(&out, options.json) {
-                    Ok(rendered) => println!("{rendered}"),
-                    Err(err) => {
-                        eprintln!("cordis manifest inspect error: {err}");
-                        std::process::exit(1);
-                    }
-                },
-                Err(err) => {
-                    eprintln!("cordis manifest inspect error: {err}");
-                    std::process::exit(1);
-                }
-            },
-            ManifestAction::Validate(options) => match run_manifest_validate(&options) {
-                Ok(out) => {
-                    if options.json {
-                        print_report_json_or_exit("manifest validate", &out);
-                    } else {
-                        println!("{}", format_manifest_validate_output(&out));
-                    }
-                }
-                Err(err) => {
-                    eprintln!("cordis manifest validate error: {err}");
-                    std::process::exit(1);
-                }
-            },
-        },
-        Ok(CliAction::Completions(shell)) => {
-            print!("{}", render_completions(shell));
-        }
-        Ok(CliAction::Build(options)) => {
-            let env_res = match load_cli_env_for_config(&options.path, &options.env) {
-                Ok(res) => res,
-                Err(err) => {
-                    eprintln!("cordis error: failed to load .env files: {err}");
-                    std::process::exit(1);
-                }
-            };
-            report_env_parse_warnings(&env_res.loaded.diagnostics);
-            let rt = build_tokio_runtime();
-            let result = rt.block_on(run_build(&options, env_res.loaded.env.as_map()));
-            drop(rt);
-            match result {
-                Ok(code) if code != 0 => std::process::exit(code),
-                Ok(_) => {}
-                Err(err) => {
-                    eprintln!("cordis build error: {err}");
-                    std::process::exit(1);
-                }
-            }
-        }
-        Ok(CliAction::Dev(mut options)) => {
-            let config_path = options.config.path.clone();
-            let env_res = match load_cli_env_for_config(&config_path, &options.env) {
-                Ok(res) => res,
-                Err(err) => {
-                    eprintln!("cordis error: failed to load .env files: {err}");
-                    std::process::exit(1);
-                }
-            };
-            report_env_parse_warnings(&env_res.loaded.diagnostics);
-            options.config.mode = Some(env_res.mode.clone());
-            options.config.env = options.env.clone();
-            let env_map = env_res.loaded.env.as_map().clone();
-            let rt = build_tokio_runtime();
-            let result = rt.block_on(run_dev(*options, &env_map));
-            drop(rt);
-
-            match result {
-                Ok(code) if code != 0 => std::process::exit(code),
-                Ok(_) => {}
-                Err(err) => {
-                    eprintln!("cordis dev error: {err}");
-                    std::process::exit(1);
-                }
-            }
-        }
-        Ok(CliAction::None) => {}
-        Ok(CliAction::Run(mut run)) => {
-            let config_path = run.config.path.clone();
-            let env_res = match load_cli_env_for_config(&config_path, &run.env) {
-                Ok(res) => res,
-                Err(err) => {
-                    eprintln!("cordis error: failed to load .env files: {err}");
-                    std::process::exit(1);
-                }
-            };
-            report_env_parse_warnings(&env_res.loaded.diagnostics);
-            run.config.mode = Some(env_res.mode.clone());
-            run.config.env = run.env.clone();
-
-            if run.in_process {
-                let explicit_env = (!env_res.disabled).then(|| env_res.loaded.env.as_map());
-                let rt = build_tokio_runtime();
-                let result = rt.block_on(run_in_process_with_env(run.config, explicit_env));
-                drop(rt);
-
-                match result {
-                    Ok(code) if code != 0 => std::process::exit(code),
-                    Ok(_) => {}
-                    Err(err) => {
-                        eprintln!(
-                            "{}",
-                            format_startup_error("cordis error", &err, Some(&config_path))
-                        );
-                        std::process::exit(1);
-                    }
-                }
-            } else {
-                let mut launch_spec = match WorkerLaunchSpec::current_exe() {
-                    Ok(spec) => spec,
-                    Err(err) => {
-                        eprintln!("cordis error: failed to locate current executable: {err}");
-                        std::process::exit(1);
-                    }
+            Err(CliError::Runtime(m)) => die("", m),
+        };
+        match parse_args(&args, WorkerConfig::default()) {
+            Ok(CliAction::Output(t)) => emit_text(&t),
+            Ok(CliAction::None) => {}
+            Ok(CliAction::Init(o) | CliAction::New(o)) => {
+                let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                let sc = create_cordis::ScaffoldOptions {
+                    name: "cordis".into(),
+                    version: CORDIS_VERSION.into(),
+                    ..Default::default()
                 };
-                if !env_res.disabled && !run.config.watch {
-                    launch_spec
-                        .extra_env
-                        .extend(extra_env_pairs(&env_res.loaded));
+                exit_if(create_cordis::run_scaffold_with_args(
+                    sc,
+                    o.to_create_args(),
+                    &cwd,
+                ));
+            }
+            Ok(CliAction::Info(o)) => match o.graph {
+                Some(gf) => emit_graph("info", &o.config_path, gf),
+                None => emit_report("info", o.json, &collect_info(&o), format_info, false),
+            },
+            Ok(CliAction::Check(o)) => {
+                let r = run_check(&o);
+                if !r.is_ok() {
+                    emit_report("check", o.json, &r, format_check_report, true);
+                    std::process::exit(1);
                 }
-
-                let rt = build_tokio_runtime();
-                let result = rt.block_on(Supervisor::new(run.config, launch_spec).run());
-                drop(rt);
-
-                match result {
-                    Ok(outcome) => {
-                        if outcome.exit_code != 0 {
-                            std::process::exit(outcome.exit_code);
-                        }
+                match o.graph {
+                    Some(gf) => emit_graph("check", &o.path, gf),
+                    None => emit_report("check", o.json, &r, format_check_report, false),
+                }
+            }
+            Ok(CliAction::Config(o)) => emit_out(
+                "config",
+                run_config(&o).unwrap_or_else(|e| die("config", e)),
+            ),
+            Ok(CliAction::Doctor(o)) => {
+                let r = run_doctor(&o);
+                emit_report("doctor", o.json, &r, format_doctor_report, false);
+                exit_if(i32::from(r.has_failures()));
+            }
+            Ok(CliAction::Keygen(o)) => emit_res("keygen", run_keygen(&o)),
+            Ok(CliAction::SignWasm(o)) => emit_res("sign-wasm", run_sign_wasm(&o)),
+            Ok(CliAction::SignLedger(o)) => emit_res("sign-ledger", run_sign_ledger(&o)),
+            Ok(CliAction::VerifyWasm(o)) => emit_res("verify-wasm", run_verify_wasm(&o)),
+            Ok(CliAction::Wit { version, out_path }) => {
+                emit_res("wit", run_wit(&version, out_path.as_deref()))
+            }
+            Ok(CliAction::Schema { service, out_path }) => emit_res(
+                "schema",
+                run_schema(service.as_deref(), out_path.as_deref()),
+            ),
+            Ok(CliAction::Manifest(a)) => emit_res("manifest", run_manifest(&a)),
+            Ok(CliAction::Completions(sh)) => print!("{}", generate_completions(sh)),
+            Ok(CliAction::Build(o)) => {
+                let env = load_env(&o.path, &o.env);
+                exit_if(
+                    run_async(run_build(&o, env.loaded.env.as_map()))
+                        .unwrap_or_else(|e| die("build", e)),
+                );
+            }
+            Ok(CliAction::Dev(mut o)) => {
+                let env = load_env(&o.config.path, &o.env);
+                (o.config.mode, o.config.env) = (Some(env.mode.clone()), o.env.clone());
+                exit_if(
+                    run_async(run_dev(*o, env.loaded.env.as_map()))
+                        .unwrap_or_else(|e| die("dev", e)),
+                );
+            }
+            Ok(CliAction::Run(mut r)) => {
+                let cp = r.config.path.clone();
+                let env = load_env(&cp, &r.env);
+                (r.config.mode, r.config.env) = (Some(env.mode.clone()), r.env.clone());
+                if r.in_process {
+                    let ex = (!env.disabled).then(|| env.loaded.env.as_map());
+                    match run_async(run_in_process_with_env(r.config, ex)) {
+                        Ok(c) => exit_if(c),
+                        Err(e) => die("", format_startup_error("cordis error", &e, Some(&cp))),
                     }
-                    Err(err) => {
-                        eprintln!(
-                            "{}",
-                            format_startup_error(
-                                "cordis supervisor error",
-                                &err,
-                                Some(&config_path)
-                            )
-                        );
-                        std::process::exit(1);
+                } else {
+                    let mut sp = WorkerLaunchSpec::current_exe().unwrap_or_else(|e| die("", e));
+                    if !env.disabled && !r.config.watch {
+                        sp.extra_env.extend(extra_env_pairs(&env.loaded));
+                    }
+                    match run_async(Supervisor::new(r.config, sp).run()) {
+                        Ok(out) => exit_if(out.exit_code),
+                        Err(e) => die(
+                            "supervisor",
+                            format_startup_error("cordis supervisor error", &e, Some(&cp)),
+                        ),
                     }
                 }
             }
-        }
-        Err(CliError::Syntax(err)) => {
-            let (cli, _) = build_cli(WorkerConfig::default(), ansi);
-            eprintln!("{}", format_error(&cli, &err.command, &err.message));
-            std::process::exit(1);
-        }
-        Err(CliError::Runtime(msg)) => {
-            eprintln!("{msg}");
-            std::process::exit(1);
+            Err(CliError::Syntax(e)) => {
+                eprintln!("{}", format_error(&e.command, &e.message));
+                std::process::exit(1);
+            }
+            Err(CliError::Runtime(m)) => die("", m),
         }
     }
 }
 
-#[cfg(target_arch = "wasm32")]
-fn main() {}
+fn main() {
+    #[cfg(not(target_arch = "wasm32"))]
+    app::run();
+}

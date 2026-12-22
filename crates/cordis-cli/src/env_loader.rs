@@ -1,206 +1,228 @@
-//! Shared `.env` cascade loader for CLI commands (`check`, `doctor`, and `run`).
+//! Shared `.env` cascade loader for CLI commands (`check`, `doctor`, `config`, `run`, `dev`, `build`).
 //!
-//! Uses `cordis-env` to load `.env`, `.env.local`, `.env.<mode>`, and `.env.<mode>.local`
-//! from the configuration file's parent directory (or CWD) while preserving process
-//! environment precedence.
+//! Default cascades remain confined via `cordis_env::FsFileReader` + `try_resolve_env_files`;
+//! explicit operator `--env-file` paths (including absolute paths and symlinked secret mounts)
+//! use a regular-file, size-bounded native reader.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use cordis_env::{
     EnvConfig, EnvError, EnvMap, EnvParseDiagnostic, EnvValueSource, FileReader, LoadedEnv,
-    load_env_with_config,
+    load_env_from_files, try_resolve_env_files,
 };
 
 use crate::config::EnvLoadOptions;
 
-/// Result of resolving and loading the CLI `.env` cascade.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CliEnvResult {
-    /// Loaded environment map, file keys, diagnostics, and winning provenance sources.
     pub loaded: LoadedEnv,
-    /// True when `--no-env` was passed and `.env` discovery was skipped.
     pub disabled: bool,
-    /// Effective environment mode (`--mode`, `NODE_ENV`, or `"development"`).
     pub mode: String,
-    /// Ordered list of `.env` files that existed and were loaded.
     pub loaded_files: Vec<String>,
 }
 
 struct TrackingReader<'a> {
     inner: &'a dyn FileReader,
-    loaded_files: RefCell<Vec<String>>,
+    files: RefCell<Vec<String>>,
 }
-
-impl<'a> TrackingReader<'a> {
-    fn new(inner: &'a dyn FileReader) -> Self {
-        Self {
-            inner,
-            loaded_files: RefCell::new(Vec::new()),
-        }
-    }
-
-    fn into_loaded_files(self) -> Vec<String> {
-        self.loaded_files.into_inner()
-    }
-}
-
 impl FileReader for TrackingReader<'_> {
     fn read_to_string(&self, path: &str) -> Result<String, EnvError> {
         let content = self.inner.read_to_string(path)?;
-        self.loaded_files.borrow_mut().push(path.to_string());
+        self.files.borrow_mut().push(path.to_string());
         Ok(content)
     }
 }
 
-/// Resolves the effective `.env` mode (`options.mode`, then `process_env["NODE_ENV"]`, else `"development"`).
-pub fn resolve_effective_mode(
-    options: &EnvLoadOptions,
-    process_env: &BTreeMap<String, String>,
-) -> String {
-    options
-        .mode
+pub fn resolve_effective_mode(opts: &EnvLoadOptions, penv: &BTreeMap<String, String>) -> String {
+    opts.mode
         .as_deref()
         .map(str::trim)
         .filter(|m| !m.is_empty())
-        .or_else(|| process_env.get("NODE_ENV").map(String::as_str))
+        .or_else(|| penv.get("NODE_ENV").map(String::as_str))
         .unwrap_or("development")
         .to_string()
 }
 
-/// Builds a [`cordis_env::EnvConfig`] from [`EnvLoadOptions`].
-pub fn build_env_config(options: &EnvLoadOptions) -> EnvConfig {
+pub fn build_env_config(opts: &EnvLoadOptions) -> EnvConfig {
     EnvConfig {
-        mode: options.mode.clone(),
-        env_file_path: options.env_files.clone(),
+        mode: opts.mode.clone(),
+        env_file_path: opts.env_files.clone(),
         ..EnvConfig::default()
     }
 }
 
-/// Loads the `.env` cascade using `reader` and merges it beneath `process_env`.
-///
-/// When `options.no_env` is `true`, skips all `.env` file reads and returns only `process_env`.
+pub fn resolve_cli_env_files(
+    opts: &EnvLoadOptions,
+    penv: &BTreeMap<String, String>,
+) -> Result<Vec<String>, EnvError> {
+    if opts.env_files.is_empty() {
+        return try_resolve_env_files(&build_env_config(opts), penv);
+    }
+    let mut out = Vec::with_capacity(opts.env_files.len());
+    for raw in &opts.env_files {
+        if raw.as_bytes().contains(&0) {
+            return Err(EnvError::Config(
+                "env_file_path must not contain NUL bytes".into(),
+            ));
+        }
+        let t = raw.trim();
+        if !t.is_empty() {
+            out.push(t.to_string());
+        }
+    }
+    if out.is_empty() {
+        return Err(EnvError::Config(
+            "env_file_path must contain at least one non-empty file path".into(),
+        ));
+    }
+    Ok(out)
+}
+
 pub fn load_cli_env_with_reader(
     reader: &dyn FileReader,
-    process_env: &BTreeMap<String, String>,
-    options: &EnvLoadOptions,
+    penv: &BTreeMap<String, String>,
+    opts: &EnvLoadOptions,
 ) -> Result<CliEnvResult, EnvError> {
-    let mode = resolve_effective_mode(options, process_env);
-    if options.no_env {
-        let sources = process_env
+    let mode = resolve_effective_mode(opts, penv);
+    if opts.no_env {
+        let sources = penv
             .keys()
             .map(|k| (k.clone(), EnvValueSource::ProcessEnv))
             .collect();
+        let loaded = LoadedEnv {
+            env: EnvMap::new(penv.clone()),
+            file_keys: Vec::new(),
+            typed: BTreeMap::new(),
+            diagnostics: Vec::new(),
+            sources,
+        };
         return Ok(CliEnvResult {
-            loaded: LoadedEnv {
-                env: EnvMap::new(process_env.clone()),
-                file_keys: Vec::new(),
-                typed: BTreeMap::new(),
-                diagnostics: Vec::new(),
-                sources,
-            },
+            loaded,
             disabled: true,
             mode,
             loaded_files: Vec::new(),
         });
     }
-
-    let config = build_env_config(options);
-    let tracker = TrackingReader::new(reader);
-    let loaded = load_env_with_config(&tracker, process_env, &config)?;
-    let loaded_files = tracker.into_loaded_files();
-
+    let explicit = !opts.env_files.is_empty();
+    let files = resolve_cli_env_files(opts, penv)?;
+    let cfg = build_env_config(opts);
+    let tracker = TrackingReader {
+        inner: reader,
+        files: RefCell::new(Vec::new()),
+    };
+    let loaded = load_env_from_files(&tracker, penv, &files, explicit, &cfg)?;
     Ok(CliEnvResult {
         loaded,
         disabled: false,
         mode,
-        loaded_files,
+        loaded_files: tracker.files.into_inner(),
     })
 }
 
-/// Resolves the base directory for `.env` cascade lookup from a config path
-/// (the config file's parent directory, falling back to CWD when none exists).
 #[cfg(not(target_arch = "wasm32"))]
-pub fn resolve_env_base_dir(config_path: &str) -> std::path::PathBuf {
-    let path = std::path::Path::new(config_path);
-    match path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        Some(parent) => parent.to_path_buf(),
-        None => std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+struct ExplicitCliEnvReader {
+    base_dir: std::path::PathBuf,
+    max_bytes: usize,
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl FileReader for ExplicitCliEnvReader {
+    fn read_to_string(&self, path: &str) -> Result<String, EnvError> {
+        use std::io::{ErrorKind, Read};
+        if path.as_bytes().contains(&0) {
+            return Err(EnvError::Config(format!("{path}: path contains NUL byte")));
+        }
+        let p = std::path::Path::new(path);
+        let full = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            self.base_dir.join(p)
+        };
+        let disp = full.display();
+        let map_err = |e: std::io::Error| match e.kind() {
+            ErrorKind::NotFound => EnvError::NotFound(disp.to_string()),
+            ErrorKind::PermissionDenied => EnvError::PermissionDenied(format!("{disp}: {e}")),
+            _ => EnvError::Io(format!("{disp}: {e}")),
+        };
+        if !std::fs::metadata(&full).map_err(map_err)?.is_file() {
+            return Err(EnvError::Io(format!("{disp}: not a regular file")));
+        }
+        let file = std::fs::File::open(&full).map_err(map_err)?;
+        if !file.metadata().map_err(map_err)?.is_file() {
+            return Err(EnvError::Io(format!("{disp}: not a regular file")));
+        }
+        let mut buf = Vec::new();
+        file.take(self.max_bytes.saturating_add(1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(map_err)?;
+        if buf.len() > self.max_bytes {
+            return Err(EnvError::Io(format!(
+                "{disp}: exceeds max size ({} bytes)",
+                self.max_bytes
+            )));
+        }
+        String::from_utf8(buf).map_err(|e| EnvError::Io(format!("{disp}: {e}")))
     }
 }
 
-/// Loads the `.env` cascade from the parent directory of `config_path` (or CWD)
-/// using `FsFileReader` and the current process environment.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn resolve_env_base_dir(config_path: &str) -> std::path::PathBuf {
+    std::path::Path::new(config_path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(
+            || std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+            std::path::Path::to_path_buf,
+        )
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_cli_env_for_config(
     config_path: &str,
-    options: &EnvLoadOptions,
+    opts: &EnvLoadOptions,
 ) -> Result<CliEnvResult, EnvError> {
-    let process_env: BTreeMap<String, String> = std::env::vars().collect();
-    load_cli_env_for_config_with_process_env(config_path, options, &process_env)
+    load_cli_env_for_config_with_process_env(config_path, opts, &std::env::vars().collect())
 }
 
-/// Loads the `.env` cascade from the parent directory of `config_path` (or CWD)
-/// using `FsFileReader` and an explicit `process_env` map (useful for deterministic tests).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_cli_env_for_config_with_process_env(
     config_path: &str,
-    options: &EnvLoadOptions,
-    process_env: &BTreeMap<String, String>,
+    opts: &EnvLoadOptions,
+    penv: &BTreeMap<String, String>,
 ) -> Result<CliEnvResult, EnvError> {
     let base_dir = resolve_env_base_dir(config_path);
-    let reader = cordis_env::FsFileReader::new(base_dir);
-    load_cli_env_with_reader(&reader, process_env, options)
+    if !opts.env_files.is_empty() {
+        let reader = ExplicitCliEnvReader {
+            base_dir,
+            max_bytes: cordis_env::DEFAULT_MAX_ENV_FILE_BYTES,
+        };
+        load_cli_env_with_reader(&reader, penv, opts)
+    } else {
+        load_cli_env_with_reader(&cordis_env::FsFileReader::new(base_dir), penv, opts)
+    }
 }
 
-/// Extracts resolved `(key, value)` pairs for keys loaded from `.env` files so a supervisor
-/// can pass them via `WorkerLaunchSpec::extra_env` (process env values take precedence).
 pub fn extra_env_pairs(loaded: &LoadedEnv) -> Vec<(String, String)> {
-    let mut pairs = Vec::with_capacity(loaded.file_keys.len());
-    for key in &loaded.file_keys {
-        if let Some(value) = loaded.env.get(key) {
-            pairs.push((key.clone(), value.to_string()));
-        }
-    }
-    pairs
+    loaded
+        .file_keys
+        .iter()
+        .filter_map(|k| loaded.env.get(k).map(|v| (k.clone(), v.to_string())))
+        .collect()
 }
 
-/// Formats a single [`EnvParseDiagnostic`] into a concise, secret-safe warning line.
-///
-/// Includes file path (when known), 1-based line number, diagnostic kind, and message,
-/// without ever printing raw `.env` variable values.
-pub fn format_env_parse_warning(diag: &EnvParseDiagnostic) -> String {
-    match &diag.file {
-        Some(file) => format!(
-            "cordis warning: .env parse issue in {file}:{} ({}): {}",
-            diag.line, diag.kind, diag.message
-        ),
-        None => format!(
-            "cordis warning: .env parse issue at line {} ({}): {}",
-            diag.line, diag.kind, diag.message
-        ),
-    }
+pub fn format_env_parse_warning(d: &EnvParseDiagnostic) -> String {
+    let loc = d.file.as_deref().map_or_else(
+        || format!("at line {}", d.line),
+        |f| format!("in {f}:{}", d.line),
+    );
+    format!(
+        "cordis warning: .env parse issue {loc} ({}): {}",
+        d.kind, d.message
+    )
 }
 
-/// Formats all [`EnvParseDiagnostic`] items into concise, secret-safe warning lines.
-pub fn format_env_parse_warnings(diagnostics: &[EnvParseDiagnostic]) -> Vec<String> {
-    diagnostics.iter().map(format_env_parse_warning).collect()
-}
-
-/// Writes formatted `.env` parse warnings to `writer` (never printing raw secret values).
-pub fn report_env_parse_warnings_to(
-    diagnostics: &[EnvParseDiagnostic],
-    writer: &mut dyn std::io::Write,
-) {
-    for diag in diagnostics {
-        let _ = writeln!(writer, "{}", format_env_parse_warning(diag));
-    }
-}
-
-/// Writes formatted `.env` parse warnings to `stderr` (never printing raw secret values).
 pub fn report_env_parse_warnings(diagnostics: &[EnvParseDiagnostic]) {
-    if diagnostics.is_empty() {
-        return;
+    for d in diagnostics {
+        eprintln!("{}", format_env_parse_warning(d));
     }
-    report_env_parse_warnings_to(diagnostics, &mut std::io::stderr());
 }

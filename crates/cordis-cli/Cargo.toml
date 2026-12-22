@@ -10,6 +10,7 @@ repository.workspace = true
 [features]
 default = ["runtime", "full-services"]
 runtime = [
+  "dep:cordis-core",
   "dep:cordis-env",
   "dep:cordis-fs",
   "dep:cordis-include",
@@ -20,10 +21,13 @@ runtime = [
   "dep:create-cordis",
   "dep:futures-util",
   "dep:getrandom",
+  "dep:postcard",
   "dep:sonic-rs",
   "dep:tokio",
   "dep:toml",
   "dep:url",
+  "dep:zeroize",
+  "dep:libc",
 ]
 full-services = ["server", "http", "timer", "ssr", "template", "hmr", "package-manager"]
 server = ["dep:cordis-server", "cordis-package-wasm?/ntex"]
@@ -38,50 +42,8 @@ package-manager = ["dep:cordis-package-manager", "cordis-package-wasm?/package-m
 name = "cordis"
 path = "src/main.rs"
 required-features = ["runtime"]
-
-[[test]]
-name = "build_dev_tests"
-path = "tests/build_dev_tests/main.rs"
-required-features = ["runtime"]
-
-[[test]]
-name = "builtin_registry_tests"
-path = "tests/builtin_registry_tests.rs"
-required-features = ["runtime"]
-
-[[test]]
-name = "diagnostics_tests"
-path = "tests/diagnostics_tests/main.rs"
-required-features = ["runtime"]
-
-[[test]]
-name = "integrity_cli_tests"
-path = "tests/integrity_cli_tests.rs"
-required-features = ["runtime"]
-
-[[test]]
-name = "runtime_bootstrap"
-path = "tests/runtime_bootstrap/main.rs"
-required-features = ["runtime"]
-
-[[test]]
-name = "scaffold_cli_tests"
-path = "tests/scaffold_cli_tests.rs"
-required-features = ["runtime"]
-
-[[test]]
-name = "supervisor_lifecycle"
-path = "tests/supervisor_lifecycle/main.rs"
-harness = false
-required-features = ["runtime"]
-
-[[test]]
-name = "unit_tests"
-path = "tests/unit_tests/main.rs"
-required-features = ["runtime"]
-
 [dependencies]
-cordis-core = { path = "../cordis-core", features = ["pqc"] }
+cordis-core = { path = "../cordis-core", features = ["pqc"], optional = true }
 cordis-env = { path = "../cordis-env", optional = true }
 cordis-include = { path = "../cordis-include", optional = true }
 cordis-logger = { path = "../cordis-logger", optional = true }
@@ -89,7 +51,7 @@ cordis-spec = { path = "../cordis-spec", optional = true }
 cordis-package-wasm = { path = "../cordis-package-wasm", default-features = false, optional = true }
 create-cordis = { path = "../create-cordis", optional = true }
 futures-util = { workspace = true, optional = true }
-postcard = { workspace = true }
+postcard = { workspace = true, optional = true }
 serde = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -118,6 +80,10 @@ tokio = { workspace = true, features = [
 ], optional = true }
 toml = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
+zeroize = { version = "1.9", default-features = false, features = ["alloc", "derive"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 sonic-rs = { workspace = true }

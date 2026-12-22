@@ -425,6 +425,7 @@ dependencies = [
  "create-cordis",
  "futures-util",
  "getrandom 0.4.4",
+ "libc",
  "ntex",
  "postcard",
  "serde",
@@ -433,6 +434,7 @@ dependencies = [
  "toml",
  "url",
  "wat",
+ "zeroize",
 ]
 
 [[package]]
