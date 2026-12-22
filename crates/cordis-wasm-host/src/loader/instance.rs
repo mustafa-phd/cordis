@@ -1,18 +1,20 @@
+use super::cache::GuestSchemaCell;
 use super::handle::{WasmPluginHandleSlot, WasmPluginObserver};
 use super::helpers::contextualize_wasmtime_error;
-use crate::abi::WasmConfigEntry;
+use crate::abi::{WasmConfigEntry, WasmPluginAbiVersion, decode_postcard};
 use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage};
 use crate::host::{
-    CapabilitySource, PluginResourceRegistry, SharedWasmEvent, VersionedPlugin, VersionedPluginPre,
-    WasmCapabilitySet, WasmFsScope, WasmStoreState, to_wit_config_entries,
+    CapabilitySource, Plugin, PluginResourceRegistry, SharedWasmEvent, VersionedPlugin,
+    VersionedPluginPre, WasmCapabilitySet, WasmFsScope, WasmStoreState, to_wit_config_entries, v2,
 };
 use crate::limits::WasmResourceLimits;
-use crate::manifest::WasmWasiPolicy;
-use cordis_core::{Context, Inject};
+use crate::manifest::{WasmConfigSchema, WasmWasiPolicy};
+use cordis_core::{Blake3Hash, Context, Inject};
 use cordis_logger::LoggerService;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{Semaphore, mpsc};
+use wasmtime::component::Instance;
 use wasmtime::{Engine, Store, UpdateDeadline};
 
 pub(super) struct LivePluginInstance {
@@ -49,9 +51,80 @@ pub(super) fn arm_store_epoch_deadline(
     store.set_epoch_deadline(1);
 }
 
+pub(super) async fn probe_guest_schema_on_instance(
+    store: &mut Store<WasmStoreState>,
+    instance: &Instance,
+    abi_version: WasmPluginAbiVersion,
+    plugin_name: &str,
+    limits: &WasmResourceLimits,
+) -> Result<Option<Arc<WasmConfigSchema>>, WasmHostError> {
+    let schema_interface = match abi_version {
+        WasmPluginAbiVersion::V0_1_0 => "cordis:plugin/config-schema@0.1.0",
+        WasmPluginAbiVersion::V0_2_0 => "cordis:plugin/config-schema@0.2.0",
+    };
+    let Some(iface_idx) = instance.get_export_index(&mut *store, None, schema_interface) else {
+        return Ok(None);
+    };
+    let Some(func_idx) = instance.get_export_index(&mut *store, Some(&iface_idx), "schema") else {
+        return Ok(None);
+    };
+
+    let func = instance
+        .get_typed_func::<(), (Result<Vec<u8>, String>,)>(&mut *store, func_idx)
+        .map_err(|err| {
+            contextualize_wasmtime_error(
+                plugin_name,
+                WasmLifecycleStage::Init,
+                Some("config-schema.schema"),
+                limits,
+                err,
+                None,
+            )
+        })?;
+
+    let (guest_res,) = match func.call_async(&mut *store, ()).await {
+        Ok(res) => {
+            store.data_mut().flush_stdio();
+            res
+        }
+        Err(err) => {
+            let stderr_excerpt = store.data_mut().flush_stdio_and_take_stderr_excerpt();
+            return Err(contextualize_wasmtime_error(
+                plugin_name,
+                WasmLifecycleStage::Init,
+                Some("config-schema.schema"),
+                limits,
+                err,
+                stderr_excerpt,
+            ));
+        }
+    };
+
+    let bytes = guest_res.map_err(|msg| {
+        WasmHostError::GuestError(msg)
+            .with_context(WasmErrorContext::new(plugin_name, WasmLifecycleStage::Init))
+    })?;
+    if bytes.len() > limits.max_payload_bytes {
+        return Err(WasmHostError::InvalidManifest(format!(
+            "guest config schema payload ({} bytes) exceeds max_payload_bytes ({})",
+            bytes.len(),
+            limits.max_payload_bytes
+        )));
+    }
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let schema: WasmConfigSchema = decode_postcard(&bytes)?;
+    schema.validate()?;
+    Ok(Some(Arc::new(schema)))
+}
+
 pub(super) struct InstanceFactory {
     pub(super) engine: Engine,
     pub(super) plugin_pre: Arc<VersionedPluginPre>,
+    #[allow(dead_code)]
+    pub(super) digest: Blake3Hash,
+    pub(super) guest_schema: GuestSchemaCell,
     pub(super) plugin_name: Arc<str>,
     pub(super) ctx: Context,
     pub(super) inject: Inject,
@@ -153,36 +226,66 @@ impl InstanceFactory {
             self.limits.epoch_deadline,
         );
 
-        let bindings = match self.plugin_pre.as_ref() {
-            VersionedPluginPre::V0_1_0(pre) => match pre.instantiate_async(&mut store).await {
-                Ok(plugin) => VersionedPlugin::V0_1_0(plugin),
-                Err(err) => {
-                    let stderr_excerpt = store.data_mut().flush_stdio_and_take_stderr_excerpt();
-                    return Err(contextualize_wasmtime_error(
-                        &self.plugin_name,
-                        WasmLifecycleStage::Instantiate,
-                        None,
-                        &self.limits,
-                        err,
-                        stderr_excerpt,
-                    ));
-                }
-            },
-            VersionedPluginPre::V0_2_0(pre) => match pre.instantiate_async(&mut store).await {
-                Ok(plugin) => VersionedPlugin::V0_2_0(plugin),
-                Err(err) => {
-                    let stderr_excerpt = store.data_mut().flush_stdio_and_take_stderr_excerpt();
-                    return Err(contextualize_wasmtime_error(
-                        &self.plugin_name,
-                        WasmLifecycleStage::Instantiate,
-                        None,
-                        &self.limits,
-                        err,
-                        stderr_excerpt,
-                    ));
-                }
-            },
+        let instance = match self
+            .plugin_pre
+            .instance_pre()
+            .instantiate_async(&mut store)
+            .await
+        {
+            Ok(instance) => instance,
+            Err(err) => {
+                let stderr_excerpt = store.data_mut().flush_stdio_and_take_stderr_excerpt();
+                return Err(contextualize_wasmtime_error(
+                    &self.plugin_name,
+                    WasmLifecycleStage::Instantiate,
+                    None,
+                    &self.limits,
+                    err,
+                    stderr_excerpt,
+                ));
+            }
         };
+
+        if self.plugin_pre.abi_version() == WasmPluginAbiVersion::V0_1_0 {
+            let guest_schema = if let Some(cached) = self.guest_schema.get() {
+                cached.clone()
+            } else {
+                let probed = probe_guest_schema_on_instance(
+                    &mut store,
+                    &instance,
+                    WasmPluginAbiVersion::V0_1_0,
+                    &self.plugin_name,
+                    &self.limits,
+                )
+                .await?;
+                let _ = self.guest_schema.set(probed.clone());
+                self.guest_schema.get().cloned().unwrap_or(probed)
+            };
+
+            if let Some(schema) = guest_schema.as_deref() {
+                schema.validate_postcard_config(&self.plugin_name, &self.config_bytes)?;
+            }
+        }
+
+        let bindings = match self.plugin_pre.as_ref() {
+            VersionedPluginPre::V0_1_0(_) => {
+                Plugin::new(&mut store, &instance).map(VersionedPlugin::V0_1_0)
+            }
+            VersionedPluginPre::V0_2_0(_) => {
+                v2::Plugin::new(&mut store, &instance).map(VersionedPlugin::V0_2_0)
+            }
+        }
+        .map_err(|err| {
+            let stderr_excerpt = store.data_mut().flush_stdio_and_take_stderr_excerpt();
+            contextualize_wasmtime_error(
+                &self.plugin_name,
+                WasmLifecycleStage::Instantiate,
+                None,
+                &self.limits,
+                err,
+                stderr_excerpt,
+            )
+        })?;
 
         let init_result = match &bindings {
             VersionedPlugin::V0_1_0(plugin) => {

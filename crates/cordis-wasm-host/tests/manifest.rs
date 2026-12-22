@@ -1464,3 +1464,667 @@ fn wasi_policy_clamp_to_sorts_env_keys_deterministically_and_handles_edge_cases(
         assert!(all_filtered.env.is_empty());
     }
 }
+
+fn escape_wat_bytes_local(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 3);
+    for &b in bytes {
+        out.push_str(&format!("\\{b:02x}"));
+    }
+    out
+}
+
+/// Builds a Component Model `.wasm` binary exporting `cordis:plugin/lifecycle@0.1.0` and
+/// `cordis:plugin/config-schema@0.1.0` that notifies host service `"probe_svc"` on both
+/// `schema()` (`method = "schema"`) and `init()` (`method = "init"`).
+///
+/// If `"probe_svc"."schema"` returns `Err(_)`, `schema()` propagates `Err("transient schema probe error")`
+/// so tests can verify that transient probe failures never poison the `OnceLock` schema cache.
+fn build_observable_schema_plugin_wasm(schema_bytes: &[u8], init_output: &[u8]) -> Vec<u8> {
+    let schema_hex = escape_wat_bytes_local(schema_bytes);
+    let schema_len = schema_bytes.len();
+    let init_hex = escape_wat_bytes_local(init_output);
+    let init_len = init_output.len();
+    let init_offset = 4096usize;
+    let schema_offset = init_offset + init_len.max(16) + 64;
+    let heap_start = (schema_offset + schema_len + 4096) & !4095;
+    let pages = (heap_start / 65536) + 2;
+
+    let wat = format!(
+        r#"
+(component
+  (import "cordis:plugin/service@0.1.0" (instance $svc
+    (export "call" (func (param "service-name" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
+  ))
+
+  (core module $mem_mod
+    (memory (export "memory") {pages})
+    (global $bump (mut i32) (i32.const {heap_start}))
+    (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
+      (local $ptr i32)
+      (local $mask i32)
+      (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
+      (local.get $ptr)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $memory))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+
+  (alias export $svc "call" (func $svc_call))
+  (core func $core_svc_call (canon lower (func $svc_call) (memory $memory) (realloc $realloc)))
+
+  (core module $impl_mod
+    (import "env" "memory" (memory {pages}))
+    (import "env" "svc_call" (func $svc_call (param i32 i32 i32 i32 i32 i32 i32)))
+
+    (data (i32.const 512) "probe_svc")
+    (data (i32.const 544) "schema")
+    (data (i32.const 576) "init")
+    (data (i32.const 608) "transient schema probe error")
+    (data (i32.const {init_offset}) "{init_hex}")
+    (data (i32.const {schema_offset}) "{schema_hex}")
+
+    (func (export "init") (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
+      ;; Notify host probe_svc.init
+      (call $svc_call
+        (i32.const 512) (i32.const 9)
+        (i32.const 576) (i32.const 4)
+        (i32.const 0) (i32.const 0)
+        (i32.const 1024)
+      )
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const {init_offset}))
+      (i32.store (i32.const 264) (i32.const {init_len}))
+      (i32.const 256)
+    )
+
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+
+    (func (export "dispose") (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+
+    (func (export "schema") (result i32)
+      ;; Notify host probe_svc.schema
+      (call $svc_call
+        (i32.const 512) (i32.const 9)
+        (i32.const 544) (i32.const 6)
+        (i32.const 0) (i32.const 0)
+        (i32.const 1024)
+      )
+      ;; If host service returned Err (discriminant != 0), propagate Err to simulate transient failure
+      (if (i32.ne (i32.load (i32.const 1024)) (i32.const 0))
+        (then
+          (i32.store (i32.const 256) (i32.const 1))
+          (i32.store (i32.const 260) (i32.const 608))
+          (i32.store (i32.const 264) (i32.const 28))
+          (return (i32.const 256))
+        )
+      )
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const {schema_offset}))
+      (i32.store (i32.const 264) (i32.const {schema_len}))
+      (i32.const 256)
+    )
+  )
+
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance
+      (export "memory" (memory $memory))
+      (export "svc_call" (func $core_svc_call))
+    ))
+  ))
+
+  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_dispose (result (result (error string)))
+    (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_schema (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "schema") (memory $memory) (realloc $realloc))
+  )
+
+  (instance $lifecycle_inst
+    (export "init" (func $lifted_init))
+    (export "on-event" (func $lifted_on_event))
+    (export "dispose" (func $lifted_dispose))
+  )
+  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
+
+  (instance $schema_inst
+    (export "schema" (func $lifted_schema))
+  )
+  (export "cordis:plugin/config-schema@0.1.0" (instance $schema_inst))
+)
+"#
+    );
+
+    wat::parse_str(&wat).expect("valid observable config-schema component WAT")
+}
+
+#[tokio::test]
+async fn guest_config_schema_enforced_before_init_for_valid_missing_type_strict_and_empty_configs()
+{
+    use cordis_core::FiberSnapshot;
+    use cordis_guest::{ConfigFieldType, ConfigSchema};
+    use cordis_spec::{ConfigObject, ConfigValue};
+
+    let schema_calls = Arc::new(AtomicUsize::new(0));
+    let init_calls = Arc::new(AtomicUsize::new(0));
+    let ctx = Context::new();
+    let probe_svc = {
+        let schema_calls = Arc::clone(&schema_calls);
+        let init_calls = Arc::clone(&init_calls);
+        WasmRpcService::new("probe_svc", move |method, _payload| {
+            let res = match method {
+                "schema" => {
+                    schema_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(Vec::new())
+                }
+                "init" => {
+                    init_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(Vec::new())
+                }
+                other => Err(format!("unexpected method: {other}")),
+            };
+            Box::pin(async move { res })
+        })
+    };
+    ctx.provide_named("probe_svc", Arc::new(probe_svc)).unwrap();
+
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+
+    // Strict schema requiring `api_key: String` and optional `retries: Int`.
+    let strict_schema = ConfigSchema::new()
+        .with_field("api_key", ConfigFieldType::String, true)
+        .with_field("retries", ConfigFieldType::Int, false)
+        .with_strict(true);
+    let strict_bytes = encode_postcard(&strict_schema).unwrap();
+    let strict_wasm = build_observable_schema_plugin_wasm(&strict_bytes, b"strict-ok");
+    let manifest = WasmPluginManifest::new("strict-plugin").with_inject(["probe_svc"]);
+
+    let compiled = loader
+        .compile_bytes_with_manifest(&manifest, &strict_wasm)
+        .unwrap();
+
+    // 1. Valid config is accepted and invokes `init`.
+    let valid_cfg = ConfigValue::Object(ConfigObject::from_entries(vec![
+        (
+            "api_key".to_owned(),
+            ConfigValue::String("sk-123".to_owned()),
+        ),
+        ("retries".to_owned(), ConfigValue::Int(3)),
+    ]));
+    let obs = WasmPluginObserver::new();
+    let comp = loader
+        .into_component_with_manifest(compiled.clone(), &manifest, Some(obs.clone()))
+        .unwrap();
+    let fiber = ctx
+        .components()
+        .use_component_with(
+            comp,
+            Arc::new(WasmPluginConfig::from_value(&valid_cfg).unwrap()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+    assert_eq!(
+        obs.latest_handle().unwrap().init_output_bytes(),
+        b"strict-ok"
+    );
+    assert_eq!(schema_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(init_calls.load(Ordering::SeqCst), 1);
+    let _ = fiber.dispose().await;
+
+    // 2. Missing required field is rejected BEFORE `init` runs (and hits cached schema in O(1)).
+    let missing_cfg = ConfigValue::Object(ConfigObject::from_entries(vec![(
+        "retries".to_owned(),
+        ConfigValue::Int(2),
+    )]));
+    let comp_missing = loader
+        .into_component_with_manifest(compiled.clone(), &manifest, None)
+        .unwrap();
+    let fiber_missing = ctx
+        .components()
+        .use_component_with(
+            comp_missing,
+            Arc::new(WasmPluginConfig::from_value(&missing_cfg).unwrap()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    match fiber_missing.settle().await {
+        FiberSnapshot::Failed { reason } => {
+            assert!(
+                reason.contains("missing required config field `api_key`"),
+                "unexpected failure reason: {reason}"
+            );
+        }
+        other => panic!("expected Failed for missing required field, got {other:?}"),
+    }
+    assert_eq!(
+        init_calls.load(Ordering::SeqCst),
+        1,
+        "init must not run on missing field"
+    );
+    assert_eq!(
+        schema_calls.load(Ordering::SeqCst),
+        1,
+        "schema must be served from O(1) cache"
+    );
+
+    // 3. Type mismatch is rejected BEFORE `init` runs.
+    let bad_type_cfg = ConfigValue::Object(ConfigObject::from_entries(vec![
+        (
+            "api_key".to_owned(),
+            ConfigValue::String("sk-123".to_owned()),
+        ),
+        (
+            "retries".to_owned(),
+            ConfigValue::String("not-an-int".to_owned()),
+        ),
+    ]));
+    let comp_bad_type = loader
+        .into_component_with_manifest(compiled.clone(), &manifest, None)
+        .unwrap();
+    let fiber_bad_type = ctx
+        .components()
+        .use_component_with(
+            comp_bad_type,
+            Arc::new(WasmPluginConfig::from_value(&bad_type_cfg).unwrap()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    match fiber_bad_type.settle().await {
+        FiberSnapshot::Failed { reason } => {
+            assert!(
+                reason.contains("config field `retries` expected int"),
+                "unexpected failure reason: {reason}"
+            );
+        }
+        other => panic!("expected Failed for type mismatch, got {other:?}"),
+    }
+    assert_eq!(
+        init_calls.load(Ordering::SeqCst),
+        1,
+        "init must not run on type mismatch"
+    );
+
+    // 4. Unknown key rejected by strict schema BEFORE `init` runs.
+    let unknown_key_cfg = ConfigValue::Object(ConfigObject::from_entries(vec![
+        (
+            "api_key".to_owned(),
+            ConfigValue::String("sk-123".to_owned()),
+        ),
+        ("extra_key".to_owned(), ConfigValue::Bool(true)),
+    ]));
+    let comp_unknown = loader
+        .into_component_with_manifest(compiled.clone(), &manifest, None)
+        .unwrap();
+    let fiber_unknown = ctx
+        .components()
+        .use_component_with(
+            comp_unknown,
+            Arc::new(WasmPluginConfig::from_value(&unknown_key_cfg).unwrap()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    match fiber_unknown.settle().await {
+        FiberSnapshot::Failed { reason } => {
+            assert!(
+                reason.contains("unknown config field `extra_key`"),
+                "unexpected failure reason: {reason}"
+            );
+        }
+        other => panic!("expected Failed for strict unknown key, got {other:?}"),
+    }
+    assert_eq!(
+        init_calls.load(Ordering::SeqCst),
+        1,
+        "init must not run on strict unknown key"
+    );
+
+    // 5. Empty config_bytes fails when schema has a required field.
+    let comp_empty_fail = loader
+        .into_component_with_manifest(compiled.clone(), &manifest, None)
+        .unwrap();
+    let fiber_empty_fail = ctx
+        .components()
+        .use_component_with(
+            comp_empty_fail,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    match fiber_empty_fail.settle().await {
+        FiberSnapshot::Failed { reason } => {
+            assert!(
+                reason.contains("missing required config field `api_key`"),
+                "unexpected failure reason: {reason}"
+            );
+        }
+        other => panic!("expected Failed for empty config with required field, got {other:?}"),
+    }
+    assert_eq!(init_calls.load(Ordering::SeqCst), 1);
+
+    // 6. Empty config_bytes passes when guest schema has no required fields.
+    let optional_schema = ConfigSchema::new()
+        .with_field("retries", ConfigFieldType::Int, false)
+        .with_strict(false);
+    let optional_bytes = encode_postcard(&optional_schema).unwrap();
+    let optional_wasm = build_observable_schema_plugin_wasm(&optional_bytes, b"optional-ok");
+    let optional_manifest = WasmPluginManifest::new("optional-plugin").with_inject(["probe_svc"]);
+    let compiled_optional = loader
+        .compile_bytes_with_manifest(&optional_manifest, &optional_wasm)
+        .unwrap();
+    let obs_opt = WasmPluginObserver::new();
+    let comp_opt = loader
+        .into_component_with_manifest(compiled_optional, &optional_manifest, Some(obs_opt.clone()))
+        .unwrap();
+    let fiber_opt = ctx
+        .components()
+        .use_component_with(
+            comp_opt,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber_opt.settle().await, FiberSnapshot::Active);
+    assert_eq!(
+        obs_opt.latest_handle().unwrap().init_output_bytes(),
+        b"optional-ok"
+    );
+    assert_eq!(init_calls.load(Ordering::SeqCst), 2);
+    let _ = fiber_opt.dispose().await;
+}
+
+#[tokio::test]
+async fn guest_config_schema_caches_in_o1_and_does_not_poison_on_transient_or_invalid_errors() {
+    use cordis_core::FiberSnapshot;
+    use cordis_guest::{ConfigFieldType, ConfigSchema};
+    use cordis_spec::{ConfigObject, ConfigValue};
+
+    let schema_calls = Arc::new(AtomicUsize::new(0));
+    let init_calls = Arc::new(AtomicUsize::new(0));
+    let fail_first_probe = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+    let ctx = Context::new();
+    let probe_svc = {
+        let schema_calls = Arc::clone(&schema_calls);
+        let init_calls = Arc::clone(&init_calls);
+        let fail_first_probe = Arc::clone(&fail_first_probe);
+        WasmRpcService::new("probe_svc", move |method, _payload| {
+            let res = match method {
+                "schema" => {
+                    schema_calls.fetch_add(1, Ordering::SeqCst);
+                    if fail_first_probe.swap(false, Ordering::AcqRel) {
+                        Err("transient backend outage".to_owned())
+                    } else {
+                        Ok(Vec::new())
+                    }
+                }
+                "init" => {
+                    init_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(Vec::new())
+                }
+                other => Err(format!("unexpected method: {other}")),
+            };
+            Box::pin(async move { res })
+        })
+    };
+    ctx.provide_named("probe_svc", Arc::new(probe_svc)).unwrap();
+
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+
+    let schema = ConfigSchema::new().with_field("token", ConfigFieldType::String, true);
+    let schema_bytes = encode_postcard(&schema).unwrap();
+    let wasm = build_observable_schema_plugin_wasm(&schema_bytes, b"cached-ok");
+    let manifest = WasmPluginManifest::new("cached-plugin").with_inject(["probe_svc"]);
+
+    let compiled_first = loader
+        .compile_bytes_with_manifest(&manifest, &wasm)
+        .unwrap();
+    let valid_cfg = ConfigValue::Object(ConfigObject::from_entries(vec![(
+        "token".to_owned(),
+        ConfigValue::String("abc".to_owned()),
+    )]));
+
+    // 1. Transient error during first schema() probe fails mount WITHOUT poisoning OnceLock.
+    let comp_fail = loader
+        .into_component_with_manifest(compiled_first.clone(), &manifest, None)
+        .unwrap();
+    let fiber_fail = ctx
+        .components()
+        .use_component_with(
+            comp_fail,
+            Arc::new(WasmPluginConfig::from_value(&valid_cfg).unwrap()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert!(matches!(
+        fiber_fail.settle().await,
+        FiberSnapshot::Failed { .. }
+    ));
+    assert_eq!(schema_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(init_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Second mount retries schema() probe, succeeds, and populates the shared OnceLock.
+    let comp_ok1 = loader
+        .into_component_with_manifest(compiled_first.clone(), &manifest, None)
+        .unwrap();
+    let fiber_ok1 = ctx
+        .components()
+        .use_component_with(
+            comp_ok1,
+            Arc::new(WasmPluginConfig::from_value(&valid_cfg).unwrap()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber_ok1.settle().await, FiberSnapshot::Active);
+    assert_eq!(schema_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(init_calls.load(Ordering::SeqCst), 1);
+
+    // 3. Re-compiling identical bytes hits ComponentLruCache by Blake3Hash and shares the
+    // populated OnceLock cell; neither mounting nor inspect_guest_schema probes WASM again.
+    let compiled_second = loader
+        .compile_bytes_with_manifest(&manifest, &wasm)
+        .unwrap();
+    assert!(compiled_first.same_pre(&compiled_second));
+    let comp_ok2 = loader
+        .into_component_with_manifest(compiled_second.clone(), &manifest, None)
+        .unwrap();
+    let fiber_ok2 = ctx
+        .components()
+        .use_component_with(
+            comp_ok2,
+            Arc::new(WasmPluginConfig::from_value(&valid_cfg).unwrap()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber_ok2.settle().await, FiberSnapshot::Active);
+    assert_eq!(
+        schema_calls.load(Ordering::SeqCst),
+        2,
+        "second mount must reuse cached guest schema in O(1)"
+    );
+    assert_eq!(init_calls.load(Ordering::SeqCst), 2);
+
+    let inspected = loader
+        .inspect_guest_schema(&compiled_second)
+        .await
+        .expect("cached inspect_guest_schema must succeed in O(1)")
+        .expect("expected cached schema");
+    assert!(inspected.fields.contains_key("token"));
+    assert_eq!(
+        schema_calls.load(Ordering::SeqCst),
+        2,
+        "inspect_guest_schema must hit O(1) cache without re-instantiating"
+    );
+
+    let _ = fiber_ok1.dispose().await;
+    let _ = fiber_ok2.dispose().await;
+
+    // 4. Invalid postcard schema payload fails repeatedly without poisoning OnceLock.
+    let bad_wasm = common::build_schema_plugin_wasm(&[0xff, 0xff, 0xff]);
+    let compiled_bad = loader.compile_bytes("bad-schema", &bad_wasm).unwrap();
+    assert!(matches!(
+        loader.inspect_guest_schema(&compiled_bad).await,
+        Err(WasmHostError::Postcard(_))
+    ));
+    assert!(matches!(
+        loader.inspect_guest_schema(&compiled_bad).await,
+        Err(WasmHostError::Postcard(_))
+    ));
+}
+
+#[tokio::test]
+async fn guest_config_schema_updates_on_hot_reload_and_preserves_legacy_plugins() {
+    use cordis_core::FiberSnapshot;
+    use cordis_guest::{ConfigFieldType, ConfigSchema};
+    use cordis_spec::{ConfigObject, ConfigValue};
+
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let ctx = Context::new();
+
+    // 1. Hot-reload schema update: v1 requires only `api_key`, v2 adds required `region`.
+    let schema_v1 = ConfigSchema::new().with_field("api_key", ConfigFieldType::String, true);
+    let schema_v2 = ConfigSchema::new()
+        .with_field("api_key", ConfigFieldType::String, true)
+        .with_field("region", ConfigFieldType::String, true);
+
+    let wasm_v1 = common::build_schema_plugin_wasm(&encode_postcard(&schema_v1).unwrap());
+    let wasm_v2 = common::build_schema_plugin_wasm(&encode_postcard(&schema_v2).unwrap());
+
+    let manifest = WasmPluginManifest::new("reloadable-schema");
+    let compiled_v1 = loader
+        .compile_bytes_with_manifest(&manifest, &wasm_v1)
+        .unwrap();
+    let comp_v1 = loader
+        .into_component_with_manifest(compiled_v1, &manifest, None)
+        .unwrap();
+
+    let cfg_v1 = ConfigValue::Object(ConfigObject::from_entries(vec![(
+        "api_key".to_owned(),
+        ConfigValue::String("k1".to_owned()),
+    )]));
+    let fiber = ctx
+        .components()
+        .use_component_with(
+            comp_v1.clone(),
+            Arc::new(WasmPluginConfig::from_value(&cfg_v1).unwrap()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+
+    // Hot-reload to v2 (different Blake3Hash, stricter schema) rejects the v1 config missing `region`.
+    let compiled_v2 = loader
+        .compile_bytes_with_manifest(&manifest, &wasm_v2)
+        .unwrap();
+    let (_comp_v2, replaced) = loader
+        .reload_with_manifest(
+            &ctx.components(),
+            &comp_v1,
+            compiled_v2.clone(),
+            &manifest,
+            None,
+        )
+        .unwrap();
+    assert_eq!(replaced.len(), 1);
+    match replaced[0].settle().await {
+        FiberSnapshot::Failed { reason } => {
+            assert!(
+                reason.contains("missing required config field `region`"),
+                "unexpected reload failure reason: {reason}"
+            );
+        }
+        other => panic!("expected Failed when v2 guest schema adds required field, got {other:?}"),
+    }
+    let _ = replaced[0].dispose().await;
+
+    // Mounting v2 with both `api_key` and `region` succeeds.
+    let cfg_v2 = ConfigValue::Object(ConfigObject::from_entries(vec![
+        ("api_key".to_owned(), ConfigValue::String("k1".to_owned())),
+        (
+            "region".to_owned(),
+            ConfigValue::String("us-east".to_owned()),
+        ),
+    ]));
+    let comp_v2_mount = loader
+        .into_component_with_manifest(compiled_v2, &manifest, None)
+        .unwrap();
+    let fiber_v2 = ctx
+        .components()
+        .use_component_with(
+            comp_v2_mount,
+            Arc::new(WasmPluginConfig::from_value(&cfg_v2).unwrap()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber_v2.settle().await, FiberSnapshot::Active);
+    let _ = fiber_v2.dispose().await;
+
+    // 2. Legacy plugin omitting `config-schema` continues accepting arbitrary postcard structs.
+    let legacy_wasm =
+        common::build_static_plugin_wasm(&encode_postcard(&RevTag { rev: 7 }).unwrap(), &[]);
+    let compiled_legacy = loader.compile_bytes("legacy-plugin", &legacy_wasm).unwrap();
+    let obs_legacy = WasmPluginObserver::new();
+    let comp_legacy = loader.into_component_with_observer(
+        compiled_legacy,
+        cordis_core::Inject::default(),
+        Some(obs_legacy.clone()),
+    );
+    let fiber_legacy = ctx
+        .components()
+        .use_component_with(
+            comp_legacy,
+            Arc::new(WasmPluginConfig::from_value(&RevTag { rev: 99 }).unwrap()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber_legacy.settle().await, FiberSnapshot::Active);
+    assert_eq!(
+        obs_legacy
+            .latest_handle()
+            .unwrap()
+            .decode_init_output::<RevTag>()
+            .unwrap(),
+        RevTag { rev: 7 }
+    );
+    let _ = fiber_legacy.dispose().await;
+
+    // 3. Plugin exporting `config-schema` with empty bytes also skips validation for arbitrary structs.
+    let empty_schema_wasm = common::build_schema_plugin_wasm(&[]);
+    let compiled_empty_schema = loader
+        .compile_bytes("empty-schema-plugin", &empty_schema_wasm)
+        .unwrap();
+    let comp_empty_schema =
+        loader.into_component(compiled_empty_schema, cordis_core::Inject::default());
+    let fiber_empty_schema = ctx
+        .components()
+        .use_component_with(
+            comp_empty_schema,
+            Arc::new(WasmPluginConfig::from_value(&RevTag { rev: 123 }).unwrap()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber_empty_schema.settle().await, FiberSnapshot::Active);
+    let _ = fiber_empty_schema.dispose().await;
+}

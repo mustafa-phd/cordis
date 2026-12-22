@@ -922,7 +922,7 @@ fn lower_config_value_node(
 pub fn lower_config_value_to_entries(
     cfg_val: &ConfigValue,
 ) -> Result<Vec<WasmConfigEntry>, CoreError> {
-    match cfg_val {
+    match unwrap_raw(cfg_val) {
         ConfigValue::Object(map) => {
             let mut entries = Vec::with_capacity(map.len());
             for (key, value) in map {

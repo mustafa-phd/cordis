@@ -6,10 +6,10 @@ use super::helpers::{
 };
 use super::instance::{
     InstanceFactory, InstancePool, LivePluginInstance, arm_store_epoch_deadline,
-    effective_fuel_async_yield_interval,
+    effective_fuel_async_yield_interval, probe_guest_schema_on_instance,
 };
 use super::runtime::WasmPluginLoader;
-use crate::abi::{WasmConfigEntry, WasmPluginAbiVersion, decode_postcard};
+use crate::abi::{WasmConfigEntry, WasmPluginAbiVersion};
 use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage};
 use crate::host::{
     CapabilitySource, PluginResourceRegistry, SharedWasmEvent, VersionedPlugin, WasmCapabilitySet,
@@ -35,6 +35,10 @@ impl WasmPluginLoader {
         &self,
         compiled: &CompiledWasmPlugin,
     ) -> Result<Option<WasmConfigSchema>, WasmHostError> {
+        if let Some(cached) = compiled.guest_schema.get() {
+            return Ok(cached.as_deref().cloned());
+        }
+
         let (event_tx, _event_rx) = mpsc::channel(1);
         let schema_ctx = Context::new();
         let schema_resources =
@@ -120,68 +124,16 @@ impl WasmPluginLoader {
             }
         };
 
-        let schema_interface = match compiled.abi_version() {
-            WasmPluginAbiVersion::V0_1_0 => "cordis:plugin/config-schema@0.1.0",
-            WasmPluginAbiVersion::V0_2_0 => "cordis:plugin/config-schema@0.2.0",
-        };
-        let Some(iface_idx) = instance.get_export_index(&mut store, None, schema_interface) else {
-            return Ok(None);
-        };
-        let Some(func_idx) = instance.get_export_index(&mut store, Some(&iface_idx), "schema")
-        else {
-            return Ok(None);
-        };
-
-        let func = instance
-            .get_typed_func::<(), (Result<Vec<u8>, String>,)>(&mut store, func_idx)
-            .map_err(|err| {
-                contextualize_wasmtime_error(
-                    compiled.name(),
-                    WasmLifecycleStage::Init,
-                    Some("config-schema.schema"),
-                    &self.limits,
-                    err,
-                    None,
-                )
-            })?;
-
-        let (guest_res,) = match func.call_async(&mut store, ()).await {
-            Ok(res) => {
-                store.data_mut().flush_stdio();
-                res
-            }
-            Err(err) => {
-                let stderr_excerpt = store.data_mut().flush_stdio_and_take_stderr_excerpt();
-                return Err(contextualize_wasmtime_error(
-                    compiled.name(),
-                    WasmLifecycleStage::Init,
-                    Some("config-schema.schema"),
-                    &self.limits,
-                    err,
-                    stderr_excerpt,
-                ));
-            }
-        };
-
-        let bytes = guest_res.map_err(|msg| {
-            WasmHostError::GuestError(msg).with_context(WasmErrorContext::new(
-                compiled.name(),
-                WasmLifecycleStage::Init,
-            ))
-        })?;
-        if bytes.len() > self.limits.max_payload_bytes {
-            return Err(WasmHostError::InvalidManifest(format!(
-                "guest config schema payload ({} bytes) exceeds max_payload_bytes ({})",
-                bytes.len(),
-                self.limits.max_payload_bytes
-            )));
-        }
-        if bytes.is_empty() {
-            return Ok(None);
-        }
-        let schema: WasmConfigSchema = decode_postcard(&bytes)?;
-        schema.validate()?;
-        Ok(Some(schema))
+        let probed = probe_guest_schema_on_instance(
+            &mut store,
+            &instance,
+            compiled.abi_version(),
+            compiled.name(),
+            &self.limits,
+        )
+        .await?;
+        let _ = compiled.guest_schema.set(probed.clone());
+        Ok(probed.as_deref().cloned())
     }
 
     /// Wraps a [`CompiledWasmPlugin`] into a `cordis-core::Component` compatible with
@@ -265,6 +217,7 @@ impl WasmPluginLoader {
         let plugin_digest = compiled.digest;
         let plugin_signer_key_id = compiled.signer_key_id;
         let plugin_pre = compiled.plugin_pre;
+        let guest_schema = compiled.guest_schema;
         let inject_for_exec = inject.clone();
 
         Component::from_executor(Arc::new(move |ctx, raw_config| {
@@ -278,6 +231,7 @@ impl WasmPluginLoader {
             let ledger = Arc::clone(&ledger);
             let plugin_name = Arc::clone(&plugin_name);
             let plugin_pre = Arc::clone(&plugin_pre);
+            let guest_schema = Arc::clone(&guest_schema);
             let inject_for_exec = inject_for_exec.clone();
             let observer = observer.clone();
 
@@ -313,6 +267,8 @@ impl WasmPluginLoader {
                 let factory = InstanceFactory {
                     engine,
                     plugin_pre,
+                    digest: plugin_digest,
+                    guest_schema,
                     plugin_name: Arc::clone(&plugin_name),
                     ctx: ctx.clone(),
                     inject: inject_for_exec,

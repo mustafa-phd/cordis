@@ -1,6 +1,8 @@
-use crate::error::WasmHostError;
+use crate::abi::decode_postcard;
+use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage};
 use crate::limits::WasmResourceProfile;
 use cordis_core::Inject;
+use cordis_spec::ConfigValue;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -129,6 +131,118 @@ impl WasmConfigSchema {
             }
         }
         Ok(())
+    }
+
+    /// Validates an optional [`ConfigValue`] against this schema, enforcing required fields,
+    /// field types, and `strict` mode without regex.
+    pub fn validate_config_value(
+        &self,
+        plugin_name: &str,
+        config: Option<&ConfigValue>,
+    ) -> Result<(), WasmHostError> {
+        let unwrapped = config.map(unwrap_raw_config_value);
+        match unwrapped {
+            None | Some(ConfigValue::Null) => {
+                for (field, spec) in &self.fields {
+                    if spec.required {
+                        return Err(WasmHostError::InvalidManifest(format!(
+                            "wasm plugin `{plugin_name}`: missing required config field `{field}` (expected {})",
+                            spec.field_type.as_str()
+                        )));
+                    }
+                }
+                Ok(())
+            }
+            Some(ConfigValue::Object(entries)) => {
+                for (field, spec) in &self.fields {
+                    if spec.required {
+                        match entries.get(field).map(unwrap_raw_config_value) {
+                            None | Some(ConfigValue::Null) => {
+                                return Err(WasmHostError::InvalidManifest(format!(
+                                    "wasm plugin `{plugin_name}`: missing required config field `{field}` (expected {})",
+                                    spec.field_type.as_str()
+                                )));
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
+                for (key, val) in entries.as_slice() {
+                    let val = unwrap_raw_config_value(val);
+                    if let Some(spec) = self.fields.get(key) {
+                        if matches!(val, ConfigValue::Null) {
+                            if spec.required {
+                                return Err(WasmHostError::InvalidManifest(format!(
+                                    "wasm plugin `{plugin_name}`: required config field `{key}` cannot be null"
+                                )));
+                            }
+                            continue;
+                        }
+                        if !matches_config_value_type(val, spec.field_type) {
+                            return Err(WasmHostError::InvalidManifest(format!(
+                                "wasm plugin `{plugin_name}`: config field `{key}` expected {}, got {}",
+                                spec.field_type.as_str(),
+                                val.kind()
+                            )));
+                        }
+                    } else if self.strict {
+                        return Err(WasmHostError::InvalidManifest(format!(
+                            "wasm plugin `{plugin_name}`: unknown config field `{key}` rejected by strict config_schema"
+                        )));
+                    }
+                }
+                Ok(())
+            }
+            Some(other) => Err(WasmHostError::InvalidManifest(format!(
+                "wasm plugin `{plugin_name}`: config must be an object when `config_schema` is declared, got {}",
+                other.kind()
+            ))),
+        }
+    }
+
+    /// Decodes non-empty `postcard` configuration bytes as [`ConfigValue`] and validates them
+    /// against this schema, returning a contextualized [`WasmHostError`] on failure.
+    ///
+    /// Empty `config_bytes` pass when no fields are required and fail when any field is required.
+    pub fn validate_postcard_config(
+        &self,
+        plugin_name: &str,
+        config_bytes: &[u8],
+    ) -> Result<(), WasmHostError> {
+        let context = || WasmErrorContext::new(plugin_name, WasmLifecycleStage::Init);
+        if config_bytes.is_empty() {
+            return self
+                .validate_config_value(plugin_name, None)
+                .map_err(|err| err.with_context(context()));
+        }
+        let value: ConfigValue =
+            decode_postcard(config_bytes).map_err(|err| err.with_context(context()))?;
+        self.validate_config_value(plugin_name, Some(&value))
+            .map_err(|err| err.with_context(context()))
+    }
+}
+
+fn unwrap_raw_config_value(value: &ConfigValue) -> &ConfigValue {
+    match value {
+        ConfigValue::RawValue(inner) => unwrap_raw_config_value(inner),
+        other => other,
+    }
+}
+
+fn matches_config_value_type(value: &ConfigValue, expected: WasmConfigFieldType) -> bool {
+    match expected {
+        WasmConfigFieldType::String => matches!(value, ConfigValue::String(_)),
+        WasmConfigFieldType::Int => matches!(value, ConfigValue::Int(_)),
+        WasmConfigFieldType::Float => {
+            matches!(value, ConfigValue::Float(_) | ConfigValue::Int(_))
+        }
+        WasmConfigFieldType::Number => {
+            matches!(value, ConfigValue::Int(_) | ConfigValue::Float(_))
+        }
+        WasmConfigFieldType::Bool => matches!(value, ConfigValue::Bool(_)),
+        WasmConfigFieldType::Array => matches!(value, ConfigValue::Array(_)),
+        WasmConfigFieldType::Object => matches!(value, ConfigValue::Object(_)),
+        WasmConfigFieldType::Any => true,
     }
 }
 

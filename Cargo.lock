@@ -631,6 +631,7 @@ dependencies = [
  "cordis-logger",
  "cordis-package-manager",
  "cordis-server",
+ "cordis-spec",
  "cordis-ssr",
  "cordis-template",
  "cordis-timer",
