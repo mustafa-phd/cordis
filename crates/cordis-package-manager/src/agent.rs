@@ -6,9 +6,6 @@ mod detect;
 mod error;
 mod types;
 
-#[cfg(test)]
-mod tests;
-
 pub use adapter::{
     Adapter, NPM_ADAPTER, PNPM_ADAPTER, YARN_BERRY_ADAPTER, YARN_CLASSIC_ADAPTER, adapter_for,
 };

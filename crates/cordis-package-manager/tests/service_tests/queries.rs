@@ -2,10 +2,10 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(unix)]
-use crate::process::{CancellationToken, create_env, invalidate_which_cache};
+use cordis_package_manager::process::{CancellationToken, create_env, invalidate_which_cache};
 
 #[cfg(unix)]
-use super::{
+use cordis_package_manager::service::{
     AuditOptions, AuditScope, AuditSeverity, OutdatedEntry, OutdatedOptions, PackageManager,
     PackageManagerConfig, PackageManagerError,
 };

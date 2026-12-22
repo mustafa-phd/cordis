@@ -19,6 +19,9 @@ saphyr-parser = { workspace = true }
 sonic-rs = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "process", "rt", "sync", "time"] }
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+serde_json = { workspace = true }
+
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 

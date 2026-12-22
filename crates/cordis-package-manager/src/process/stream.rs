@@ -1,5 +1,5 @@
 /// Circular byte buffer retaining at most the trailing `limit` bytes of UTF-8 output.
-pub(super) struct TailRingBuffer {
+pub struct TailRingBuffer {
     buf: Vec<u8>,
     limit: usize,
     head: usize,
@@ -7,7 +7,7 @@ pub(super) struct TailRingBuffer {
 }
 
 impl TailRingBuffer {
-    pub(super) fn new(limit: usize) -> Self {
+    pub fn new(limit: usize) -> Self {
         Self {
             buf: Vec::new(),
             limit,
@@ -16,7 +16,7 @@ impl TailRingBuffer {
         }
     }
 
-    pub(super) fn push_str(&mut self, chunk: &str) {
+    pub fn push_str(&mut self, chunk: &str) {
         let bytes = chunk.as_bytes();
         if self.limit == 0 || bytes.is_empty() {
             return;
@@ -57,7 +57,7 @@ impl TailRingBuffer {
         }
     }
 
-    pub(super) fn into_string(mut self) -> String {
+    pub fn into_string(mut self) -> String {
         if self.len == 0 {
             return String::new();
         }
@@ -101,13 +101,13 @@ fn bytes_to_utf8_tail(mut bytes: Vec<u8>) -> String {
 /// Preserves multi-byte characters split across arbitrary read boundaries without
 /// using `unsafe` or external dependencies.
 #[derive(Default)]
-pub(super) struct Utf8StreamDecoder {
+pub struct Utf8StreamDecoder {
     carry: [u8; 4],
     len: usize,
 }
 
 impl Utf8StreamDecoder {
-    pub(super) fn decode(&mut self, mut input: &[u8], out: &mut String) {
+    pub fn decode(&mut self, mut input: &[u8], out: &mut String) {
         while self.len > 0 && !input.is_empty() {
             let take = input.len().min(self.carry.len() - self.len);
             self.carry[self.len..self.len + take].copy_from_slice(&input[..take]);
@@ -176,7 +176,7 @@ impl Utf8StreamDecoder {
         }
     }
 
-    pub(super) fn finish(&mut self, out: &mut String) {
+    pub fn finish(&mut self, out: &mut String) {
         if self.len > 0 {
             out.push('\u{FFFD}');
             self.len = 0;

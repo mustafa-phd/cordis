@@ -1,10 +1,10 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::manifest::{DependencyChange, DependencySection};
-use crate::process::{create_env, invalidate_which_cache};
-use crate::wire::{NetworkMode, UpdateMode};
+use cordis_package_manager::manifest::{DependencyChange, DependencySection};
+use cordis_package_manager::process::{create_env, invalidate_which_cache};
+use cordis_package_manager::wire::{NetworkMode, UpdateMode};
 
-use super::{
+use cordis_package_manager::service::{
     InstallOptions, PackageManager, PackageManagerConfig, PackageManagerError, UpdateOptions,
 };
 

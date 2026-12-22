@@ -1,4 +1,4 @@
-use super::*;
+use cordis_package_manager::state::*;
 
 fn pkg(name: &str, resolution: &str, realpath: &str, local: bool) -> PackageState {
     PackageState {
@@ -537,7 +537,7 @@ fn diff_state_with_root_merges_directly_and_resolves_paths() {
 
 #[test]
 fn tree_handles_depth_limits_diamonds_cycles_and_unknown_root() {
-    use crate::wire::TreeOptions;
+    use cordis_package_manager::wire::TreeOptions;
 
     let mut state = InstallState::new();
     state.insert(

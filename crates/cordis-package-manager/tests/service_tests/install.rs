@@ -3,10 +3,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 #[cfg(unix)]
-use crate::agent::AgentError;
-use crate::process::{create_env, invalidate_which_cache};
+use cordis_package_manager::agent::AgentError;
+use cordis_package_manager::process::{create_env, invalidate_which_cache};
 
-use super::{InstallOptions, PackageManager, PackageManagerConfig, PackageManagerError};
+use cordis_package_manager::service::{
+    InstallOptions, PackageManager, PackageManagerConfig, PackageManagerError,
+};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -614,16 +616,7 @@ async fn concurrent_package_index_leader_does_not_overwrite_successful_install_c
     let follower = tokio::spawn(async move { pm_follower.package_index().await });
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let count = {
-                let guard = pm
-                    .index_inflight
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard
-                    .as_ref()
-                    .map_or(0, |active| active.tx.receiver_count())
-            };
-            if count >= 1 {
+            if pm.inflight_index_followers() >= 1 {
                 break;
             }
             tokio::task::yield_now().await;
@@ -805,7 +798,7 @@ async fn concurrent_package_index_leader_does_not_retain_stale_data_after_failed
     assert!(mid_idx.get_by_name("corrupt").is_some());
 
     assert!(
-        pm.cached_index.read().await.is_none(),
+        pm.cached_index_snapshot().await.is_none(),
         "stale pre-install and mid-rollback leaders must not populate cached_index"
     );
 

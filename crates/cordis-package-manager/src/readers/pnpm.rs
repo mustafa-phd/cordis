@@ -6,9 +6,6 @@ mod isolated;
 mod patterns;
 mod store;
 
-#[cfg(test)]
-mod tests;
-
 pub use hoisted::{read_pnpm_hoisted_graph, read_pnpm_hoisted_state};
 pub use isolated::{PNPM_ISOLATED_VERSIONS, read_pnpm_isolated_graph, read_pnpm_isolated_state};
 pub use patterns::{matches_hoist_patterns, wildcard_match};

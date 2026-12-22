@@ -5,14 +5,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 #[cfg(unix)]
-use crate::agent::AgentError;
+use cordis_package_manager::agent::AgentError;
 #[cfg(unix)]
-use crate::process::{create_env, invalidate_which_cache};
-use crate::readers::ReaderError;
+use cordis_package_manager::process::{create_env, invalidate_which_cache};
+use cordis_package_manager::readers::ReaderError;
+use cordis_package_manager::service::retry_transient_lock;
 
-use super::retry::retry_transient_lock;
 #[cfg(unix)]
-use super::{InstallOptions, PackageManager, PackageManagerConfig, PackageManagerError};
+use cordis_package_manager::service::{
+    InstallOptions, PackageManager, PackageManagerConfig, PackageManagerError,
+};
 
 #[cfg(unix)]
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -44,7 +46,7 @@ async fn retries_transient_lock_errors_and_fails_fast_on_permanent_errors() {
     let parse_err = retry_transient_lock(3, Duration::from_millis(1), || {
         parse_attempts += 1;
         async move {
-            let err = crate::json::from_str::<String>("{bad").unwrap_err();
+            let err = sonic_rs::from_str::<String>("{bad").unwrap_err();
             Err::<(), ReaderError>(ReaderError::Json(err))
         }
     })
@@ -337,7 +339,7 @@ async fn package_index_propagates_pnpm_reader_error_without_poisoning_cache() {
         "expected ReaderError::Yaml, got {err:?}"
     );
     assert!(
-        pm.cached_index.read().await.is_none(),
+        pm.cached_index_snapshot().await.is_none(),
         "failed pnpm read must not poison cached_index"
     );
 
@@ -352,7 +354,7 @@ async fn package_index_propagates_pnpm_reader_error_without_poisoning_cache() {
         .get_by_name("alpha")
         .expect("alpha should load once .modules.yaml is valid");
     assert_eq!(alpha.version.as_deref(), Some("1.0.0"));
-    assert!(pm.cached_index.read().await.is_some());
+    assert!(pm.cached_index_snapshot().await.is_some());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -414,7 +416,7 @@ async fn package_index_propagates_yarn_reader_error_without_poisoning_cache() {
         "expected ReaderError::Yaml, got {err:?}"
     );
     assert!(
-        pm.cached_index.read().await.is_none(),
+        pm.cached_index_snapshot().await.is_none(),
         "failed yarn read must not poison cached_index"
     );
 
@@ -429,7 +431,7 @@ async fn package_index_propagates_yarn_reader_error_without_poisoning_cache() {
         .get_by_name("alpha")
         .expect("alpha should load once .yarn-state.yml is valid");
     assert_eq!(alpha.version.as_deref(), Some("1.0.0"));
-    assert!(pm.cached_index.read().await.is_some());
+    assert!(pm.cached_index_snapshot().await.is_some());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -507,7 +509,7 @@ async fn package_index_retries_transient_lock_and_recovers_without_poisoning_cac
     ));
     assert_eq!(exhausted_attempts, 3);
     assert!(
-        pm.cached_index.read().await.is_none(),
+        pm.cached_index_snapshot().await.is_none(),
         "exhausted retries must not poison cached_index"
     );
 
@@ -577,7 +579,7 @@ async fn package_index_fails_closed_when_agent_missing_without_npm_lockfile() {
         matches!(err, PackageManagerError::Agent(AgentError::NotFound(_))),
         "expected AgentError::NotFound, got {err:?}"
     );
-    assert!(pm.cached_index.read().await.is_none());
+    assert!(pm.cached_index_snapshot().await.is_none());
 
     // 2. Missing packageManager spec without node_modules/.package-lock.json.
     std::fs::write(dir.join("package.json"), r#"{"name":"demo"}"#).unwrap();
@@ -595,7 +597,7 @@ async fn package_index_fails_closed_when_agent_missing_without_npm_lockfile() {
         matches!(err, PackageManagerError::Agent(AgentError::InvalidSpec(_))),
         "expected AgentError::InvalidSpec, got {err:?}"
     );
-    assert!(pm_no_spec.cached_index.read().await.is_none());
+    assert!(pm_no_spec.cached_index_snapshot().await.is_none());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -657,7 +659,7 @@ async fn package_index_npm_fallback_caches_index_and_why_reuses_it() {
         Some("1.0.0")
     );
     assert!(
-        pm.cached_index.read().await.is_some(),
+        pm.cached_index_snapshot().await.is_some(),
         "npm fallback result must be cached"
     );
 
@@ -671,12 +673,12 @@ async fn package_index_npm_fallback_caches_index_and_why_reuses_it() {
     let report = pm.why("alpha").await.unwrap();
     assert_eq!(report.target, "alpha");
     assert!(!report.paths.is_empty());
-    let cached_after_why = pm.cached_index.read().await.clone().unwrap();
+    let cached_after_why = pm.cached_index_snapshot().await.unwrap();
     assert!(Arc::ptr_eq(&idx1, &cached_after_why));
 
     // invalidate_cache() clears the cached fallback index so the next call rebuilds it.
     pm.invalidate_cache().await;
-    assert!(pm.cached_index.read().await.is_none());
+    assert!(pm.cached_index_snapshot().await.is_none());
     let idx3 = pm.package_index().await.unwrap();
     assert!(!Arc::ptr_eq(&idx1, &idx3));
 
@@ -738,16 +740,7 @@ fn setup_mock_pnpm_workspace(label: &str) -> (std::path::PathBuf, PackageManager
 async fn wait_for_inflight_followers(pm: &PackageManager, expected: usize) {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let count = {
-                let guard = pm
-                    .index_inflight
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard
-                    .as_ref()
-                    .map_or(0, |active| active.tx.receiver_count())
-            };
-            if count >= expected {
+            if pm.inflight_index_followers() >= expected {
                 break;
             }
             tokio::task::yield_now().await;
@@ -898,14 +891,14 @@ async fn stale_package_index_load_after_invalidate_cache_does_not_overwrite_cach
         Some("1.0.0")
     );
     assert!(
-        pm.cached_index.read().await.is_none(),
+        pm.cached_index_snapshot().await.is_none(),
         "stale load completing after invalidate_cache must not populate cached_index"
     );
 
     // Subsequent load builds and caches a fresh index.
     let fresh_idx = pm.package_index().await.unwrap();
     assert!(!Arc::ptr_eq(&stale_idx, &fresh_idx));
-    assert!(pm.cached_index.read().await.is_some());
+    assert!(pm.cached_index_snapshot().await.is_some());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -927,7 +920,10 @@ async fn canceling_singleflight_leader_wakes_waiting_followers() {
                 let leader_entered = Arc::clone(&leader_entered_task);
                 async move {
                     leader_entered.notify_one();
-                    std::future::pending::<Result<crate::state::InstallState, ReaderError>>().await
+                    std::future::pending::<
+                        Result<cordis_package_manager::state::InstallState, ReaderError>,
+                    >()
+                    .await
                 }
             })
             .await
@@ -974,7 +970,7 @@ async fn canceling_singleflight_leader_wakes_waiting_followers() {
 #[cfg(unix)]
 #[tokio::test]
 async fn package_manager_tree_and_duplicates_use_cached_index_without_subprocess() {
-    use crate::wire::TreeOptions;
+    use cordis_package_manager::wire::TreeOptions;
 
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let dir =

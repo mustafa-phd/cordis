@@ -8,9 +8,7 @@ use crate::agent::{Agent, AgentError};
 use crate::files::resolve_path;
 use crate::process::create_env;
 use crate::readers::{ReaderError, read_npm_graph};
-#[cfg(test)]
-use crate::state::InstallState;
-use crate::state::{InstallGraph, PackageIndex};
+use crate::state::{InstallGraph, InstallState, PackageIndex};
 use crate::wire::{DuplicatesReport, TreeOptions, TreeReport, WhyReport};
 
 use super::manager::InflightLoad;
@@ -59,8 +57,24 @@ impl PackageManager {
         .await
     }
 
-    #[cfg(test)]
-    pub(super) async fn package_index_with<F, Fut>(
+    #[doc(hidden)]
+    pub async fn cached_index_snapshot(&self) -> Option<Arc<PackageIndex>> {
+        self.cached_index.read().await.clone()
+    }
+
+    #[doc(hidden)]
+    pub fn inflight_index_followers(&self) -> usize {
+        let guard = self
+            .index_inflight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .as_ref()
+            .map_or(0, |active| active.tx.receiver_count())
+    }
+
+    #[doc(hidden)]
+    pub async fn package_index_with<F, Fut>(
         &self,
         max_retries: usize,
         base_delay: Duration,
