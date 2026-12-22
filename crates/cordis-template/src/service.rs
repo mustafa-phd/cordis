@@ -28,37 +28,29 @@ pub const TEMPLATE_SERVICE_NAME: &str = "std:template";
 /// Configuration for mounting [`TemplateService`] via [`template_component_with_config`].
 #[derive(Clone, Default)]
 pub struct TemplateConfig {
-    /// Deterministic VM execution limits.
     pub limits: VmLimits,
-    /// Optional FIPS 204 ML-DSA-65 public key for signed production bundles.
     pub public_key: Option<MlDsa65PublicKey>,
-    /// Default `cordis-ssr` rendering options.
     pub render_options: RenderOptions,
 }
 
 /// Optional intercept metadata attached to `std:template` service calls.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TemplateInterceptMeta {
-    /// Optional namespace prefix for resolving template paths.
     pub namespace: Option<String>,
 }
 
 /// Binary `postcard`-serializable render request envelope for plugin/WASM boundaries.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TemplateRequest {
-    /// Logical template path (resolved in O(1) via [`TemplateCache`]).
     pub path: String,
-    /// Input props map passed to the template.
     pub props: HashMap<String, TemplateValue>,
 }
 
 impl TemplateRequest {
-    /// Encodes this request to binary `postcard` bytes.
     pub fn to_postcard(&self) -> Result<Vec<u8>, TemplateError> {
         postcard::to_allocvec(self).map_err(TemplateError::from)
     }
 
-    /// Decodes a [`TemplateRequest`] from binary `postcard` bytes with bounded nesting depth.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, TemplateError> {
         from_postcard_bounded(bytes)
     }
@@ -67,56 +59,54 @@ impl TemplateRequest {
 /// Binary `postcard`-serializable render response envelope for plugin/WASM boundaries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TemplateResponse {
-    /// BLAKE3 content digest of the compiled template that produced `html`.
     pub digest: Blake3Hash,
-    /// Rendered HTML output.
     pub html: String,
 }
 
 impl TemplateResponse {
-    /// Encodes this response to binary `postcard` bytes.
     pub fn to_postcard(&self) -> Result<Vec<u8>, TemplateError> {
         postcard::to_allocvec(self).map_err(TemplateError::from)
     }
 
-    /// Decodes a [`TemplateResponse`] from binary `postcard` bytes with bounded nesting depth
-    /// and trailing-byte rejection.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, TemplateError> {
         from_postcard_bounded(bytes)
     }
 }
 
-/// Shared copy-on-write component snapshot and `TemplateId -> Vec<String>` index
+#[derive(Default)]
+struct ComponentIndex {
+    id_to_names: HashMap<TemplateId, Vec<String>>,
+    name_to_id: HashMap<String, TemplateId>,
+}
+
+/// Shared copy-on-write component snapshot and `TemplateId <-> name` index
 /// linking [`TemplateService`] with its [`TemplateCache`] for live HMR component refreshes.
 pub(crate) struct ComponentRegistryLink {
     components: Arc<RwLock<Arc<ComponentLibrary>>>,
-    id_to_names: RwLock<HashMap<TemplateId, Vec<String>>>,
-    name_to_id: RwLock<HashMap<String, TemplateId>>,
+    index: RwLock<ComponentIndex>,
 }
 
 impl ComponentRegistryLink {
     pub(crate) fn new(components: Arc<RwLock<Arc<ComponentLibrary>>>) -> Self {
         Self {
             components,
-            id_to_names: RwLock::new(HashMap::new()),
-            name_to_id: RwLock::new(HashMap::new()),
+            index: RwLock::new(ComponentIndex::default()),
         }
     }
 
     pub(crate) fn register(&self, id: TemplateId, name: String, template: Arc<CompiledTemplate>) {
         {
-            let mut id_map = self.id_to_names.write().unwrap_or_else(|e| e.into_inner());
-            let mut name_map = self.name_to_id.write().unwrap_or_else(|e| e.into_inner());
-            if let Some(prev_id) = name_map.insert(name.clone(), id)
+            let mut idx = self.index.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(prev_id) = idx.name_to_id.insert(name.clone(), id)
                 && prev_id != id
-                && let Some(prev_names) = id_map.get_mut(&prev_id)
+                && let Some(prev_names) = idx.id_to_names.get_mut(&prev_id)
             {
                 prev_names.retain(|n| n != &name);
                 if prev_names.is_empty() {
-                    id_map.remove(&prev_id);
+                    idx.id_to_names.remove(&prev_id);
                 }
             }
-            let names = id_map.entry(id).or_default();
+            let names = idx.id_to_names.entry(id).or_default();
             if !names.iter().any(|existing| existing == &name) {
                 names.push(name.clone());
             }
@@ -126,13 +116,13 @@ impl ComponentRegistryLink {
     }
 
     pub(crate) fn refresh_template(&self, id: TemplateId, template: &Arc<CompiledTemplate>) {
-        let names = {
-            self.id_to_names
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&id)
-                .cloned()
-        };
+        let names = self
+            .index
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .id_to_names
+            .get(&id)
+            .cloned();
         if let Some(names) = names
             && !names.is_empty()
         {
@@ -145,20 +135,18 @@ impl ComponentRegistryLink {
     }
 
     pub(crate) fn evict_templates(&self, ids: &[TemplateId]) {
-        let names_to_evict: Vec<String> = {
-            let id_map = self.id_to_names.read().unwrap_or_else(|e| e.into_inner());
-            let mut names = Vec::new();
-            for id in ids {
-                if let Some(mapped) = id_map.get(id) {
-                    names.extend(mapped.iter().cloned());
-                }
-            }
-            names
+        let names: Vec<String> = {
+            let idx = self.index.read().unwrap_or_else(|e| e.into_inner());
+            ids.iter()
+                .filter_map(|id| idx.id_to_names.get(id))
+                .flatten()
+                .cloned()
+                .collect()
         };
-        if !names_to_evict.is_empty() {
+        if !names.is_empty() {
             let mut guard = self.components.write().unwrap_or_else(|e| e.into_inner());
             let lib = Arc::make_mut(&mut *guard);
-            for name in &names_to_evict {
+            for name in &names {
                 lib.remove(name);
             }
         }
@@ -170,27 +158,29 @@ impl ComponentRegistryLink {
         template: &Arc<CompiledTemplate>,
         evicted_dependents: &[TemplateId],
     ) {
-        let (names_to_evict, names_to_refresh): (Vec<String>, Vec<String>) = {
-            let id_map = self.id_to_names.read().unwrap_or_else(|e| e.into_inner());
-            let mut evict = Vec::new();
-            for &id in evicted_dependents {
-                if id == refreshed_id {
-                    continue;
-                }
-                if let Some(mapped) = id_map.get(&id) {
-                    evict.extend(mapped.iter().cloned());
-                }
-            }
-            let refresh = id_map.get(&refreshed_id).cloned().unwrap_or_default();
+        let (evict, refresh): (Vec<String>, Vec<String>) = {
+            let idx = self.index.read().unwrap_or_else(|e| e.into_inner());
+            let evict = evicted_dependents
+                .iter()
+                .filter(|&&id| id != refreshed_id)
+                .filter_map(|id| idx.id_to_names.get(id))
+                .flatten()
+                .cloned()
+                .collect();
+            let refresh = idx
+                .id_to_names
+                .get(&refreshed_id)
+                .cloned()
+                .unwrap_or_default();
             (evict, refresh)
         };
-        if !names_to_evict.is_empty() || !names_to_refresh.is_empty() {
+        if !evict.is_empty() || !refresh.is_empty() {
             let mut guard = self.components.write().unwrap_or_else(|e| e.into_inner());
             let lib = Arc::make_mut(&mut *guard);
-            for name in &names_to_evict {
+            for name in &evict {
                 lib.remove(name);
             }
-            for name in names_to_refresh {
+            for name in refresh {
                 lib.register(name, Arc::clone(template));
             }
         }
@@ -198,13 +188,12 @@ impl ComponentRegistryLink {
 
     pub(crate) fn remove_template(&self, id: TemplateId) {
         let removed = {
-            let mut id_map = self.id_to_names.write().unwrap_or_else(|e| e.into_inner());
-            let names = id_map.remove(&id);
+            let mut idx = self.index.write().unwrap_or_else(|e| e.into_inner());
+            let names = idx.id_to_names.remove(&id);
             if let Some(ref names) = names {
-                let mut name_map = self.name_to_id.write().unwrap_or_else(|e| e.into_inner());
                 for name in names {
-                    if name_map.get(name) == Some(&id) {
-                        name_map.remove(name);
+                    if idx.name_to_id.get(name) == Some(&id) {
+                        idx.name_to_id.remove(name);
                     }
                 }
             }
@@ -223,10 +212,6 @@ impl ComponentRegistryLink {
 }
 
 /// Core `std:template` service registered on a Cordis [`Context`].
-///
-/// Unifies the zero-regex Astro parser, frontmatter bytecode VM, flat IR component
-/// compiler, O(1) content-addressed cache, reverse-dependency HMR graph, and
-/// `IntegrityLedger`.
 pub struct TemplateService {
     cache: Arc<RwLock<TemplateCache>>,
     components: Arc<RwLock<Arc<ComponentLibrary>>>,
@@ -244,12 +229,10 @@ impl Default for TemplateService {
 }
 
 impl TemplateService {
-    /// Creates a new [`TemplateService`] with default configuration.
     pub fn new() -> Self {
         Self::with_config(TemplateConfig::default())
     }
 
-    /// Creates a new [`TemplateService`] with explicit [`TemplateConfig`].
     pub fn with_config(config: TemplateConfig) -> Self {
         let bytecode_cache = Arc::new(BytecodeCache::new());
         let compiler = TemplateCompiler::new()
@@ -274,19 +257,16 @@ impl TemplateService {
         }
     }
 
-    /// Returns a shared handle to the underlying [`TemplateCache`] (e.g. for attaching a native watcher).
     #[inline]
     pub fn cache(&self) -> Arc<RwLock<TemplateCache>> {
         Arc::clone(&self.cache)
     }
 
-    /// Returns a shared handle to the O(1) frontmatter [`BytecodeCache`].
     #[inline]
     pub fn bytecode_cache(&self) -> Arc<BytecodeCache> {
         Arc::clone(&self.bytecode_cache)
     }
 
-    /// Registers an allowlisted host function callable from frontmatter scripts.
     pub fn register_host_fn<F>(&self, name: impl Into<String>, func: F)
     where
         F: Fn(&[TemplateValue]) -> Result<TemplateValue, String> + Send + Sync + 'static,
@@ -295,7 +275,6 @@ impl TemplateService {
         Arc::make_mut(&mut *guard).register(name, func);
     }
 
-    /// Compiles and caches a template under `path` in O(1) time.
     pub fn register_template(
         &self,
         path: impl AsRef<Path>,
@@ -307,7 +286,6 @@ impl TemplateService {
             .compile_and_insert(path, source)
     }
 
-    /// Compiles and caches a reusable component under both `name` (for `<Name />` tags) and `path`.
     pub fn register_component(
         &self,
         name: impl Into<String>,
@@ -322,7 +300,6 @@ impl TemplateService {
         Ok(outcome)
     }
 
-    /// Loads and verifies a signed `postcard` [`SignedTemplateBundle`].
     pub fn load_signed_bundle(
         &self,
         bundle: &SignedTemplateBundle,
@@ -333,7 +310,6 @@ impl TemplateService {
             .load_signed_bundle(bundle)
     }
 
-    /// Looks up a compiled template by `path` in O(1) time.
     pub fn get_by_path(&self, path: impl AsRef<Path>) -> Option<Arc<CompiledTemplate>> {
         self.cache
             .read()
@@ -341,7 +317,6 @@ impl TemplateService {
             .get_by_path(path)
     }
 
-    /// Looks up a compiled template by `Blake3Hash` in O(1) time.
     pub fn get_by_hash(&self, hash: &Blake3Hash) -> Option<Arc<CompiledTemplate>> {
         self.cache
             .read()
@@ -349,7 +324,6 @@ impl TemplateService {
             .get_by_hash(hash)
     }
 
-    /// Verifies the service's [`cordis_core::integrity::IntegrityLedger`].
     pub fn verify_ledger(&self) -> Result<(), IntegrityError> {
         self.cache
             .read()
@@ -357,7 +331,6 @@ impl TemplateService {
             .verify_ledger()
     }
 
-    /// Builds a snapshot [`RenderContext`] from the service's registered components, hosts, and limits.
     pub fn render_context(&self) -> RenderContext {
         let components = Arc::clone(&*self.components.read().unwrap_or_else(|e| e.into_inner()));
         let hosts = Arc::clone(&*self.hosts.read().unwrap_or_else(|e| e.into_inner()));
@@ -368,60 +341,43 @@ impl TemplateService {
             .with_options(self.render_options.clone())
     }
 
-    /// Renders a cached template by `path` into a buffered `String`.
+    fn require_template(&self, path: &Path) -> Result<Arc<CompiledTemplate>, TemplateError> {
+        self.get_by_path(path).ok_or_else(|| {
+            TemplateError::Cache(format!("template `{}` not found in cache", path.display()))
+        })
+    }
+
     pub fn render(
         &self,
         path: impl AsRef<Path>,
         props: &HashMap<String, TemplateValue>,
     ) -> Result<TemplateResponse, TemplateError> {
-        let template = self.get_by_path(path.as_ref()).ok_or_else(|| {
-            TemplateError::Cache(format!(
-                "template `{}` not found in cache",
-                path.as_ref().display()
-            ))
-        })?;
-        let ctx = self.render_context();
-        let html = render_to_string(&template, props, &ctx)?;
+        let template = self.require_template(path.as_ref())?;
+        let html = render_to_string(&template, props, &self.render_context())?;
         Ok(TemplateResponse {
             digest: template.hash,
             html,
         })
     }
 
-    /// Renders a cached template by `path` into an in-order [`TemplateStream`] backed by `FuturesOrdered`.
     pub fn render_stream(
         &self,
         path: impl AsRef<Path>,
         props: &HashMap<String, TemplateValue>,
     ) -> Result<TemplateStream, TemplateError> {
-        let template = self.get_by_path(path.as_ref()).ok_or_else(|| {
-            TemplateError::Cache(format!(
-                "template `{}` not found in cache",
-                path.as_ref().display()
-            ))
-        })?;
-        let ctx = self.render_context();
-        render_stream(&template, props, &ctx)
+        let template = self.require_template(path.as_ref())?;
+        render_stream(&template, props, &self.render_context())
     }
 
-    /// Converts a cached template by `path` into a streaming-capable [`cordis_ssr::Html`] tree.
     pub fn render_ssr_html(
         &self,
         path: impl AsRef<Path>,
         props: &HashMap<String, TemplateValue>,
     ) -> Result<Html, TemplateError> {
-        let template = self.get_by_path(path.as_ref()).ok_or_else(|| {
-            TemplateError::Cache(format!(
-                "template `{}` not found in cache",
-                path.as_ref().display()
-            ))
-        })?;
-        let ctx = self.render_context();
-        render_to_ssr_html(&template, props, &ctx)
+        let template = self.require_template(path.as_ref())?;
+        render_to_ssr_html(&template, props, &self.render_context())
     }
 
-    /// Converts a cached template by `path` into a full HTML5 [`cordis_ssr::Html`] document
-    /// with [`RenderHead`] hooks and out-of-order `Suspense` support.
     pub fn render_ssr_document(
         &self,
         path: impl AsRef<Path>,
@@ -430,17 +386,10 @@ impl TemplateService {
         page: &PageInfo,
         head: &RenderHead,
     ) -> Result<Html, TemplateError> {
-        let template = self.get_by_path(path.as_ref()).ok_or_else(|| {
-            TemplateError::Cache(format!(
-                "template `{}` not found in cache",
-                path.as_ref().display()
-            ))
-        })?;
-        let ctx = self.render_context();
-        render_to_ssr_document(&template, props, &ctx, lang, page, head)
+        let template = self.require_template(path.as_ref())?;
+        render_to_ssr_document(&template, props, &self.render_context(), lang, page, head)
     }
 
-    /// Renders a cached template as a full HTML5 [`HtmlStream`] through [`RenderHead`] hooks.
     pub fn render_ssr_document_stream(
         &self,
         path: impl AsRef<Path>,
@@ -449,72 +398,44 @@ impl TemplateService {
         page: &PageInfo,
         head: &RenderHead,
     ) -> Result<HtmlStream, TemplateError> {
-        let template = self.get_by_path(path.as_ref()).ok_or_else(|| {
-            TemplateError::Cache(format!(
-                "template `{}` not found in cache",
-                path.as_ref().display()
-            ))
-        })?;
-        let ctx = self.render_context();
-        render_via_ssr_document_stream(&template, props, &ctx, lang, page, head)
+        let template = self.require_template(path.as_ref())?;
+        render_via_ssr_document_stream(&template, props, &self.render_context(), lang, page, head)
     }
 
-    /// Renders a cached template through [`cordis_ssr::render_stream_with_options`].
     pub fn render_ssr_stream(
         &self,
         path: impl AsRef<Path>,
         props: &HashMap<String, TemplateValue>,
     ) -> Result<HtmlStream, TemplateError> {
-        let ctx = self.render_context();
-        self.render_ssr_stream_with_context(path, props, &ctx)
+        self.render_ssr_stream_with_context(path, props, &self.render_context())
     }
 
-    /// Renders a cached template through [`cordis_ssr::render_stream_with_options`] using
-    /// an explicit [`RenderContext`] (e.g. with per-request `async_slots` or CSP `RenderOptions`).
     pub fn render_ssr_stream_with_context(
         &self,
         path: impl AsRef<Path>,
         props: &HashMap<String, TemplateValue>,
         ctx: &RenderContext,
     ) -> Result<HtmlStream, TemplateError> {
-        let template = self.get_by_path(path.as_ref()).ok_or_else(|| {
-            TemplateError::Cache(format!(
-                "template `{}` not found in cache",
-                path.as_ref().display()
-            ))
-        })?;
+        let template = self.require_template(path.as_ref())?;
         render_via_ssr_stream(&template, props, ctx)
     }
 
-    /// Renders a cached template through [`cordis_ssr::render_to_string`].
     pub async fn render_ssr_string(
         &self,
         path: impl AsRef<Path>,
         props: &HashMap<String, TemplateValue>,
     ) -> Result<String, TemplateError> {
-        let template = self.get_by_path(path.as_ref()).ok_or_else(|| {
-            TemplateError::Cache(format!(
-                "template `{}` not found in cache",
-                path.as_ref().display()
-            ))
-        })?;
-        let ctx = self.render_context();
-        render_via_ssr_string(&template, props, &ctx).await
+        let template = self.require_template(path.as_ref())?;
+        render_via_ssr_string(&template, props, &self.render_context()).await
     }
 
-    /// Renders a cached template asynchronously (resolving any async slots in `ctx`).
     pub async fn render_async(
         &self,
         path: impl AsRef<Path>,
         props: &HashMap<String, TemplateValue>,
         ctx: &RenderContext,
     ) -> Result<String, TemplateError> {
-        let template = self.get_by_path(path.as_ref()).ok_or_else(|| {
-            TemplateError::Cache(format!(
-                "template `{}` not found in cache",
-                path.as_ref().display()
-            ))
-        })?;
+        let template = self.require_template(path.as_ref())?;
         render_to_string_async(&template, props, ctx).await
     }
 }
@@ -538,19 +459,15 @@ impl CallableService for TemplateService {
     }
 }
 
-/// Returns a [`cordis_core::Component`] that registers [`TemplateService`] (`"std:template"`)
-/// on the mounted [`Context`] with default [`TemplateConfig`] and disposes it automatically
-/// when the fiber is unloaded.
+/// Returns a [`Component`] that registers [`TemplateService`] (`"std:template"`) with defaults.
 pub fn template_component() -> Component {
     template_component_with_config(TemplateConfig::default())
 }
 
-/// Returns a [`cordis_core::Component`] that registers [`TemplateService`] (`"std:template"`)
-/// with the given [`TemplateConfig`] and cleans up on fiber disposal.
+/// Returns a [`Component`] that registers [`TemplateService`] (`"std:template"`) with `config`.
 pub fn template_component_with_config(config: TemplateConfig) -> Component {
     Component::new(move |ctx: Context| -> Result<EffectOutput, CoreError> {
-        let service = Arc::new(TemplateService::with_config(config.clone()));
-        let disposable = ctx.provide(service)?;
+        let disposable = ctx.provide(Arc::new(TemplateService::with_config(config.clone())))?;
         Ok(EffectOutput::children(vec![disposable]))
     })
     .with_name(TEMPLATE_SERVICE_NAME)

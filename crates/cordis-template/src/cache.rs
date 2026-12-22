@@ -2,6 +2,7 @@
 //! `IntegrityLedger` audit logging, and FIPS 204 ML-DSA-65 signed `postcard` bundle verification.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -47,7 +48,6 @@ pub enum CacheUpdateOutcome {
 }
 
 impl CacheUpdateOutcome {
-    /// Returns the [`TemplateId`].
     #[inline]
     pub const fn id(&self) -> TemplateId {
         match self {
@@ -57,7 +57,6 @@ impl CacheUpdateOutcome {
         }
     }
 
-    /// Returns the content-addressed [`Blake3Hash`].
     #[inline]
     pub const fn hash(&self) -> Blake3Hash {
         match self {
@@ -67,7 +66,6 @@ impl CacheUpdateOutcome {
         }
     }
 
-    /// Returns the compiled template handle.
     #[inline]
     pub fn template(&self) -> &Arc<CompiledTemplate> {
         match self {
@@ -81,19 +79,14 @@ impl CacheUpdateOutcome {
 /// Signed `postcard`-encoded production template bundle verified with FIPS 204 ML-DSA-65.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedTemplateBundle {
-    /// Logical template path (e.g. `"pages/index.cordis"`).
     pub path: String,
-    /// Raw `postcard`-serialized [`CompiledTemplate`] bytes.
     pub payload: Vec<u8>,
-    /// Canonical domain-separated BLAKE3 digest binding `path` and `payload`.
     pub digest: Blake3Hash,
-    /// FIPS 204 ML-DSA-65 signature over `digest` with [`TEMPLATE_BUNDLE_CONTEXT`].
     pub signature: MlDsa65Signature,
 }
 
 impl SignedTemplateBundle {
-    /// Computes the canonical domain-separated, length-prefixed BLAKE3 digest
-    /// binding `path` and `payload` together.
+    /// Computes the canonical domain-separated, length-prefixed BLAKE3 digest binding `path` and `payload`.
     pub fn compute_digest(path: &str, payload: &[u8]) -> Blake3Hash {
         let mut hasher = Blake3Hasher::new();
         hasher.update(TEMPLATE_BUNDLE_CONTEXT);
@@ -123,8 +116,7 @@ impl SignedTemplateBundle {
         })
     }
 
-    /// Verifies the BLAKE3 digest and FIPS 204 ML-DSA-65 signature via
-    /// [`MlDsa65PublicKey::verify_strict`] before decoding the [`CompiledTemplate`].
+    /// Verifies the BLAKE3 digest and FIPS 204 ML-DSA-65 signature before decoding.
     pub fn verify(&self, public_key: &MlDsa65PublicKey) -> Result<CompiledTemplate, TemplateError> {
         let actual_digest = Self::compute_digest(&self.path, &self.payload);
         if actual_digest != self.digest {
@@ -142,13 +134,10 @@ impl SignedTemplateBundle {
         CompiledTemplate::from_postcard(&self.payload)
     }
 
-    /// Encodes this signed bundle to binary `postcard` bytes.
     pub fn to_postcard(&self) -> Result<Vec<u8>, TemplateError> {
         postcard::to_allocvec(self).map_err(TemplateError::from)
     }
 
-    /// Decodes a signed bundle from binary `postcard` bytes with bounded nesting depth
-    /// and trailing-byte rejection.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, TemplateError> {
         crate::codec::from_postcard_bounded(bytes)
     }
@@ -162,41 +151,23 @@ struct CachedArtifact {
 /// O(1) content-addressed template cache with reverse-dependency HMR invalidation,
 /// tamper-evident [`IntegrityLedger`], and optional ML-DSA-65 bundle verification.
 pub struct TemplateCache {
-    /// O(1) content-addressed artifact table (`Blake3Hash -> CachedArtifact`).
     artifacts: HashMap<Blake3Hash, CachedArtifact>,
-    /// O(1) inverse reference map (`Blake3Hash -> {TemplateId}`) for immediate zero-refcount eviction.
     hash_to_ids: HashMap<Blake3Hash, HashSet<TemplateId>>,
-    /// Generation-stamped FIFO insertion order of artifact hashes for O(1) amortized capacity-bound eviction.
     insertion_order: VecDeque<(Blake3Hash, u64)>,
-    /// Next monotonic artifact insertion generation.
     next_artifact_gen: u64,
-    /// Optional maximum number of cached compiled artifacts.
     max_artifacts: Option<usize>,
-    /// O(1) path -> `TemplateId` index.
     path_to_id: HashMap<PathBuf, TemplateId>,
-    /// O(1) `TemplateId` -> path index.
     id_to_path: HashMap<TemplateId, PathBuf>,
-    /// O(1) `TemplateId` -> active `Blake3Hash` index (absent when invalidated).
     id_to_hash: HashMap<TemplateId, Blake3Hash>,
-    /// O(1) `TemplateId` -> registered `PropSchema` persisted across hot reloads.
     id_to_props: HashMap<TemplateId, PropSchema>,
-    /// Forward dependency edges (`parent -> {imported deps}`).
     forward_deps: HashMap<TemplateId, HashSet<TemplateId>>,
-    /// Reverse dependency edges (`dep -> {parents that import dep}`).
     reverse_deps: HashMap<TemplateId, HashSet<TemplateId>>,
-    /// Optional link to a parent [`crate::service::TemplateService`]'s component library snapshot.
     component_link: Option<Arc<ComponentRegistryLink>>,
-    /// Tamper-evident BLAKE3 hash chain of compile, reload, invalidation, and verification events.
     ledger: IntegrityLedger,
-    /// Optional FIPS 204 ML-DSA-65 public key for production bundle verification.
     public_key: Option<MlDsa65PublicKey>,
-    /// Compiler used for source compilation.
     compiler: TemplateCompiler,
-    /// Next monotonic `TemplateId`.
     next_id: u64,
-    /// Count of actual template compilations performed.
     compile_count: u64,
-    /// Count of skipped compilations due to unchanged `Blake3Hash`.
     skip_count: u64,
 }
 
@@ -207,7 +178,6 @@ impl Default for TemplateCache {
 }
 
 impl TemplateCache {
-    /// Creates an empty [`TemplateCache`] with default [`TemplateCompiler`].
     pub fn new() -> Self {
         Self {
             artifacts: HashMap::new(),
@@ -231,40 +201,32 @@ impl TemplateCache {
         }
     }
 
-    /// Configures a custom [`TemplateCompiler`].
     pub fn with_compiler(mut self, compiler: TemplateCompiler) -> Self {
         self.compiler = compiler;
         self
     }
 
-    /// Configures the FIPS 204 ML-DSA-65 public key used for signed production bundles.
     pub fn with_public_key(mut self, public_key: MlDsa65PublicKey) -> Self {
         self.public_key = Some(public_key);
         self
     }
 
-    /// Configures an optional upper bound on the number of cached compiled artifacts.
-    ///
-    /// Values less than `1` are clamped to `1` so the newly compiled artifact can be stored.
     pub fn with_max_artifacts(mut self, max_artifacts: usize) -> Self {
         self.set_max_artifacts(Some(max_artifacts));
         self
     }
 
-    /// Sets or clears the optional artifact capacity bound.
     pub fn set_max_artifacts(&mut self, max_artifacts: Option<usize>) {
         match max_artifacts {
             Some(cap) => {
                 let cap = cap.max(1);
-                let was_unbounded = self.max_artifacts.is_none();
-                self.max_artifacts = Some(cap);
-                if was_unbounded {
-                    let mut entries: Vec<(Blake3Hash, u64)> = self
+                if self.max_artifacts.replace(cap).is_none() {
+                    let mut entries: Vec<_> = self
                         .artifacts
                         .iter()
-                        .map(|(&hash, entry)| (hash, entry.generation))
+                        .map(|(&h, e)| (h, e.generation))
                         .collect();
-                    entries.sort_unstable_by_key(|&(_, generation)| generation);
+                    entries.sort_unstable_by_key(|&(_, g)| g);
                     self.insertion_order = VecDeque::from(entries);
                 }
                 self.evict_to_capacity(cap);
@@ -277,7 +239,6 @@ impl TemplateCache {
         }
     }
 
-    /// Returns the configured artifact capacity bound, if any.
     #[inline]
     pub const fn max_artifacts(&self) -> Option<usize> {
         self.max_artifacts
@@ -289,39 +250,13 @@ impl TemplateCache {
         self.insertion_order.len()
     }
 
-    /// Attaches a [`ComponentRegistryLink`] so cache reloads and removals refresh component snapshots.
     pub(crate) fn with_component_link(mut self, link: Arc<ComponentRegistryLink>) -> Self {
         self.component_link = Some(link);
         self
     }
 
-    fn notify_component_refresh(&self, id: TemplateId, template: &Arc<CompiledTemplate>) {
-        if let Some(link) = &self.component_link {
-            link.refresh_template(id, template);
-        }
-    }
-
-    fn notify_component_evict(&self, ids: &[TemplateId]) {
-        if let Some(link) = &self.component_link {
-            link.evict_templates(ids);
-        }
-    }
-
-    fn notify_component_replace_and_evict(
-        &self,
-        refreshed_id: TemplateId,
-        template: &Arc<CompiledTemplate>,
-        evicted_dependents: &[TemplateId],
-    ) {
-        if let Some(link) = &self.component_link {
-            link.replace_and_evict(refreshed_id, template, evicted_dependents);
-        }
-    }
-
-    fn notify_component_remove(&self, id: TemplateId) {
-        if let Some(link) = &self.component_link {
-            link.remove_template(id);
-        }
+    pub fn set_public_key(&mut self, public_key: MlDsa65PublicKey) {
+        self.public_key = Some(public_key);
     }
 
     fn wire_import_dependencies(
@@ -342,34 +277,41 @@ impl TemplateCache {
         self.set_dependencies(id, deps);
     }
 
-    /// Sets or replaces the ML-DSA-65 public key.
-    pub fn set_public_key(&mut self, public_key: MlDsa65PublicKey) {
-        self.public_key = Some(public_key);
+    fn bind_template(
+        &mut self,
+        id: TemplateId,
+        path: &Path,
+        hash: Blake3Hash,
+        prop_schema: PropSchema,
+        template: &Arc<CompiledTemplate>,
+    ) {
+        self.id_to_props.insert(id, prop_schema);
+        self.set_id_hash(id, hash);
+        self.wire_import_dependencies(id, path, template);
+        if let Some(link) = &self.component_link {
+            link.refresh_template(id, template);
+        }
     }
 
     fn is_live_queue_entry(&self, hash: &Blake3Hash, generation: u64) -> bool {
         self.artifacts
             .get(hash)
-            .is_some_and(|entry| entry.generation == generation)
+            .is_some_and(|e| e.generation == generation)
     }
 
     fn prune_insertion_order(&mut self) {
         let Some(cap) = self.max_artifacts else {
             return;
         };
-        while let Some(&(hash, generation)) = self.insertion_order.front() {
-            if self.is_live_queue_entry(&hash, generation) {
+        while let Some(&(h, g)) = self.insertion_order.front() {
+            if self.is_live_queue_entry(&h, g) {
                 break;
             }
             self.insertion_order.pop_front();
         }
-        let compact_threshold = cap.saturating_mul(2).max(64);
-        if self.insertion_order.len() > compact_threshold {
-            self.insertion_order.retain(|&(hash, generation)| {
-                self.artifacts
-                    .get(&hash)
-                    .is_some_and(|entry| entry.generation == generation)
-            });
+        if self.insertion_order.len() > cap.saturating_mul(2).max(64) {
+            self.insertion_order
+                .retain(|&(h, g)| self.artifacts.get(&h).is_some_and(|e| e.generation == g));
         }
     }
 
@@ -455,7 +397,6 @@ impl TemplateCache {
         id
     }
 
-    /// Compiles (or deduplicates) a template from source under `path` and logs to [`IntegrityLedger`].
     pub fn compile_and_insert(
         &mut self,
         path: impl AsRef<Path>,
@@ -464,7 +405,6 @@ impl TemplateCache {
         self.compile_and_insert_with_props(path, source, PropSchema::new())
     }
 
-    /// Compiles (or deduplicates) a template with an explicit [`PropSchema`] under `path`.
     pub fn compile_and_insert_with_props(
         &mut self,
         path: impl AsRef<Path>,
@@ -475,7 +415,6 @@ impl TemplateCache {
         let id = self.intern_path(path_ref);
         let hash = compute_template_hash(source, &prop_schema);
 
-        // Fast no-op skip if this path already maps to the exact same Blake3Hash.
         if self.id_to_hash.get(&id) == Some(&hash)
             && let Some(existing) = self.artifacts.get(&hash)
         {
@@ -485,41 +424,26 @@ impl TemplateCache {
             return Ok(CacheUpdateOutcome::Unchanged { id, hash, template });
         }
 
-        // O(1) content deduplication when another path already compiled identical (source, prop_schema).
         if let Some(existing) = self.artifacts.get(&hash) {
             let template = Arc::clone(&existing.template);
-            self.id_to_props.insert(id, prop_schema);
-            self.set_id_hash(id, hash);
-            self.wire_import_dependencies(id, path_ref, &template);
-            self.notify_component_refresh(id, &template);
+            self.bind_template(id, path_ref, hash, prop_schema, &template);
             self.ledger.append("template.deduplicate", hash);
             return Ok(CacheUpdateOutcome::Deduplicated { id, hash, template });
         }
 
-        let compiled = self
-            .compiler
-            .compile_with_props(source, prop_schema.clone())?;
-        let template = Arc::new(compiled);
+        let template = Arc::new(
+            self.compiler
+                .compile_with_props(source, prop_schema.clone())?,
+        );
         self.insert_artifact(hash, Arc::clone(&template));
-        self.id_to_props.insert(id, prop_schema);
-        self.set_id_hash(id, hash);
-        self.wire_import_dependencies(id, path_ref, &template);
-        self.notify_component_refresh(id, &template);
+        self.bind_template(id, path_ref, hash, prop_schema, &template);
         self.compile_count += 1;
         self.ledger.append("template.compile", hash);
-
         Ok(CacheUpdateOutcome::Compiled { id, hash, template })
     }
 
-    /// Reloads a template at `path` with `new_source`:
-    /// - Reuses the [`PropSchema`] previously registered for `path` (if any).
-    /// - If `Blake3Hash` is unchanged, skips recompilation and invalidation.
-    /// - Compiles or deduplicates BEFORE invalidating so compile errors leave the cache
-    ///   and linked component snapshots untouched.
-    /// - On success, invalidates `path` and its transitive reverse dependents (evicting
-    ///   unreferenced artifacts and stale component snapshots), inserts the new artifact,
-    ///   wires relative import dependencies, refreshes linked component snapshots, and
-    ///   records the reload in [`IntegrityLedger`].
+    /// Reloads a template at `path` with `new_source`, compiling before invalidating so errors
+    /// leave the cache and linked component snapshots intact.
     pub fn reload_source(
         &mut self,
         path: impl AsRef<Path>,
@@ -549,22 +473,24 @@ impl TemplateCache {
             ));
         }
 
-        // Resolve deduplicated artifact or compile BEFORE any cache/registry mutation.
         let (template, deduplicated) = if let Some(existing) = self.artifacts.get(&new_hash) {
             (Arc::clone(&existing.template), true)
         } else {
-            let compiled = self.compiler.compile_with_props(new_source, prop_schema)?;
-            (Arc::new(compiled), false)
+            (
+                Arc::new(self.compiler.compile_with_props(new_source, prop_schema)?),
+                false,
+            )
         };
 
         let id = existing_id.unwrap_or_else(|| self.intern_path(path_ref));
         let invalidated = self.invalidate_without_notify(id);
 
-        // Re-insert if invalidation evicted `new_hash` (e.g. when only invalidated dependents held it).
         self.insert_artifact(new_hash, Arc::clone(&template));
         self.set_id_hash(id, new_hash);
         self.wire_import_dependencies(id, path_ref, &template);
-        self.notify_component_replace_and_evict(id, &template, &invalidated[1..]);
+        if let Some(link) = &self.component_link {
+            link.replace_and_evict(id, &template, &invalidated[1..]);
+        }
         if !deduplicated {
             self.compile_count += 1;
         }
@@ -583,14 +509,10 @@ impl TemplateCache {
                 template,
             }
         };
-
         Ok((outcome, invalidated))
     }
 
     /// Verifies and loads a signed `postcard` [`SignedTemplateBundle`] into the cache.
-    ///
-    /// Rejects the bundle if no [`MlDsa65PublicKey`] is configured or if the digest or
-    /// FIPS 204 ML-DSA-65 signature verification fails.
     pub fn load_signed_bundle(
         &mut self,
         bundle: &SignedTemplateBundle,
@@ -610,22 +532,17 @@ impl TemplateCache {
             self.insert_artifact(hash, Arc::clone(&arc));
             arc
         };
-        self.id_to_props.insert(id, prop_schema);
-        self.set_id_hash(id, hash);
-        self.wire_import_dependencies(id, bundle_path, &template);
-        self.notify_component_refresh(id, &template);
+        self.bind_template(id, bundle_path, hash, prop_schema, &template);
         self.ledger
             .append("template.bundle_verified", bundle.digest);
         Ok((id, template))
     }
 
-    /// Registers a dependency edge `parent -> dep` (meaning `parent` imports `dep`) in O(1) time.
     pub fn add_dependency(&mut self, parent: TemplateId, dep: TemplateId) {
         self.forward_deps.entry(parent).or_default().insert(dep);
         self.reverse_deps.entry(dep).or_default().insert(parent);
     }
 
-    /// Replaces the complete dependency set of `parent`, keeping `reverse_deps` consistent in O(deg).
     pub fn set_dependencies(&mut self, parent: TemplateId, deps: HashSet<TemplateId>) {
         if let Some(old_deps) = self.forward_deps.remove(&parent) {
             for old_dep in old_deps {
@@ -646,18 +563,13 @@ impl TemplateCache {
     }
 
     fn invalidate_without_notify(&mut self, root: TemplateId) -> Vec<TemplateId> {
-        let mut visited: HashSet<TemplateId> = HashSet::new();
-        let mut queue: VecDeque<TemplateId> = VecDeque::new();
+        let mut visited = HashSet::from([root]);
+        let mut queue = VecDeque::from([root]);
         let mut evicted = Vec::new();
-
-        visited.insert(root);
-        queue.push_back(root);
-
         while let Some(current) = queue.pop_front() {
             let prev_hash = self.clear_id_hash(current).unwrap_or(Blake3Hash::ZERO);
             evicted.push(current);
             self.ledger.append("template.invalidate", prev_hash);
-
             if let Some(dependents) = self.reverse_deps.get(&current) {
                 for &dep_parent in dependents {
                     if visited.insert(dep_parent) {
@@ -666,29 +578,24 @@ impl TemplateCache {
                 }
             }
         }
-
         evicted
     }
 
-    /// Invalidates `root` and all of its transitive reverse dependents, evicting only
-    /// affected entries while leaving sibling and unrelated templates cached.
-    ///
-    /// Tracks a `visited: HashSet<TemplateId>` so cyclic component imports terminate cleanly.
     pub fn invalidate(&mut self, root: TemplateId) -> Vec<TemplateId> {
         let evicted = self.invalidate_without_notify(root);
-        self.notify_component_evict(&evicted);
+        if let Some(link) = &self.component_link {
+            link.evict_templates(&evicted);
+        }
         evicted
     }
 
-    /// Invalidates the template registered at `path` (if any) and its transitive dependents.
     pub fn invalidate_path(&mut self, path: impl AsRef<Path>) -> Vec<TemplateId> {
-        let Some(&id) = self.path_to_id.get(path.as_ref()) else {
-            return Vec::new();
-        };
-        self.invalidate(id)
+        self.path_to_id
+            .get(path.as_ref())
+            .copied()
+            .map_or_else(Vec::new, |id| self.invalidate(id))
     }
 
-    /// Removes a template path (e.g. on file deletion) and invalidates its transitive dependents.
     pub fn remove_path(&mut self, path: impl AsRef<Path>) -> Vec<TemplateId> {
         let Some(id) = self.path_to_id.remove(path.as_ref()) else {
             return Vec::new();
@@ -697,91 +604,74 @@ impl TemplateCache {
         self.id_to_path.remove(&id);
         self.id_to_props.remove(&id);
         self.set_dependencies(id, HashSet::new());
-        self.notify_component_remove(id);
+        if let Some(link) = &self.component_link {
+            link.remove_template(id);
+        }
         evicted
     }
 
-    /// O(1) lookup of a compiled template by its content-addressed [`Blake3Hash`].
     #[inline]
     pub fn get_by_hash(&self, hash: &Blake3Hash) -> Option<Arc<CompiledTemplate>> {
-        self.artifacts
-            .get(hash)
-            .map(|entry| Arc::clone(&entry.template))
+        self.artifacts.get(hash).map(|e| Arc::clone(&e.template))
     }
 
-    /// O(1) lookup of a compiled template by [`TemplateId`].
     #[inline]
     pub fn get_by_id(&self, id: TemplateId) -> Option<Arc<CompiledTemplate>> {
-        let hash = self.id_to_hash.get(&id)?;
-        self.artifacts
-            .get(hash)
-            .map(|entry| Arc::clone(&entry.template))
+        self.get_by_hash(self.id_to_hash.get(&id)?)
     }
 
-    /// O(1) lookup of a compiled template by filesystem path.
     #[inline]
     pub fn get_by_path(&self, path: impl AsRef<Path>) -> Option<Arc<CompiledTemplate>> {
-        let id = *self.path_to_id.get(path.as_ref())?;
-        self.get_by_id(id)
+        self.get_by_id(*self.path_to_id.get(path.as_ref())?)
     }
 
-    /// O(1) lookup of [`TemplateId`] by path.
     #[inline]
     pub fn id_for_path(&self, path: impl AsRef<Path>) -> Option<TemplateId> {
         self.path_to_id.get(path.as_ref()).copied()
     }
 
-    /// O(1) lookup of the active [`Blake3Hash`] for `id`.
     #[inline]
     pub fn hash_for_id(&self, id: TemplateId) -> Option<Blake3Hash> {
         self.id_to_hash.get(&id).copied()
     }
 
-    /// Number of unique content-addressed compiled artifacts stored in the cache.
     #[inline]
     pub fn artifact_count(&self) -> usize {
         self.artifacts.len()
     }
 
-    /// Number of active [`TemplateId`]s currently referencing `hash` in O(1) time.
     #[inline]
     pub fn artifact_ref_count(&self, hash: &Blake3Hash) -> usize {
         self.hash_to_ids.get(hash).map_or(0, HashSet::len)
     }
 
-    /// Number of currently warm (non-invalidated) template IDs.
     #[inline]
     pub fn warm_count(&self) -> usize {
         self.id_to_hash.len()
     }
 
-    /// Total number of compilations performed (excludes deduplications and unchanged skips).
     #[inline]
     pub const fn compile_count(&self) -> u64 {
         self.compile_count
     }
 
-    /// Total number of unchanged-hash skips.
     #[inline]
     pub const fn skip_count(&self) -> u64 {
         self.skip_count
     }
 
-    /// Borrows the tamper-evident [`IntegrityLedger`].
     #[inline]
     pub const fn ledger(&self) -> &IntegrityLedger {
         &self.ledger
     }
 
-    /// Verifies the entire [`IntegrityLedger`] BLAKE3 hash chain from genesis to head.
     pub fn verify_ledger(&self) -> Result<(), IntegrityError> {
         self.ledger.verify()
     }
 }
 
 /// Resolves a relative frontmatter import specifier (`./...` or `../...`) lexically
-/// against `parent_path` with zero filesystem I/O so native and `wasm32` targets
-/// behave identically. Returns `None` for non-relative/bare module specifiers.
+/// against `parent_path` with zero filesystem I/O.
 fn resolve_relative_import_path(parent_path: &Path, specifier: &str) -> Option<PathBuf> {
     if !(specifier.starts_with("./")
         || specifier.starts_with("../")
@@ -790,50 +680,39 @@ fn resolve_relative_import_path(parent_path: &Path, specifier: &str) -> Option<P
     {
         return None;
     }
-
-    let base_dir = parent_path.parent().unwrap_or_else(|| Path::new(""));
-    let mut prefix: Option<std::ffi::OsString> = None;
+    let mut prefix: Option<OsString> = None;
     let mut is_abs = false;
-    let mut stack: Vec<std::ffi::OsString> = Vec::new();
-
-    for comp in base_dir.components() {
+    let mut stack: Vec<OsString> = Vec::new();
+    let push_parent = |stack: &mut Vec<OsString>, is_abs: bool| {
+        if stack.last().is_some_and(|last| last != "..") {
+            stack.pop();
+        } else if !is_abs {
+            stack.push(OsString::from(".."));
+        }
+    };
+    for comp in parent_path
+        .parent()
+        .unwrap_or_else(|| Path::new(""))
+        .components()
+    {
         match comp {
             Component::Prefix(p) => prefix = Some(p.as_os_str().to_os_string()),
             Component::RootDir => is_abs = true,
             Component::CurDir => {}
-            Component::ParentDir => {
-                if let Some(last) = stack.last()
-                    && last != ".."
-                {
-                    stack.pop();
-                } else if !is_abs {
-                    stack.push(std::ffi::OsString::from(".."));
-                }
-            }
+            Component::ParentDir => push_parent(&mut stack, is_abs),
             Component::Normal(seg) => stack.push(seg.to_os_string()),
         }
     }
-
     for seg in specifier.split(['/', '\\']) {
         match seg {
             "" | "." => {}
-            ".." => {
-                if let Some(last) = stack.last()
-                    && last != ".."
-                {
-                    stack.pop();
-                } else if !is_abs {
-                    stack.push(std::ffi::OsString::from(".."));
-                }
-            }
-            normal => stack.push(std::ffi::OsString::from(normal)),
+            ".." => push_parent(&mut stack, is_abs),
+            normal => stack.push(OsString::from(normal)),
         }
     }
-
     if stack.is_empty() {
         return None;
     }
-
     let mut out = PathBuf::new();
     if let Some(p) = prefix {
         out.push(p);
@@ -841,8 +720,6 @@ fn resolve_relative_import_path(parent_path: &Path, specifier: &str) -> Option<P
     if is_abs {
         out.push(Component::RootDir.as_os_str());
     }
-    for seg in stack {
-        out.push(seg);
-    }
+    out.extend(stack);
     Some(out)
 }
