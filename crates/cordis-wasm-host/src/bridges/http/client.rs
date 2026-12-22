@@ -148,19 +148,27 @@ pub fn http_client_rpc_service_with_policy(
                         let next_url = validated_url
                             .join(&loc)
                             .map_err(|err| format!("invalid redirect location \"{loc}\": {err}"))?;
-                        // Strip sensitive credentials if redirecting cross-origin.
+                        // Strip sensitive credentials and Host if redirecting cross-origin.
                         if next_url.origin() != validated_url.origin() {
                             current_headers.retain(|(k, _)| {
                                 !k.eq_ignore_ascii_case("authorization")
                                     && !k.eq_ignore_ascii_case("cookie")
                                     && !k.eq_ignore_ascii_case("proxy-authorization")
+                                    && !k.eq_ignore_ascii_case("host")
                             });
                         }
                         if status == 303
                             || ((status == 301 || status == 302) && current_method == "POST")
                         {
-                            current_method = "GET".to_owned();
+                            if current_method != "HEAD" {
+                                current_method = "GET".to_owned();
+                            }
                             current_body = cordis_http::Bytes::new();
+                            current_headers.retain(|(k, _)| {
+                                !k.eq_ignore_ascii_case("content-length")
+                                    && !k.eq_ignore_ascii_case("content-type")
+                                    && !k.eq_ignore_ascii_case("transfer-encoding")
+                            });
                         }
                         current_url = next_url.into();
                         continue;

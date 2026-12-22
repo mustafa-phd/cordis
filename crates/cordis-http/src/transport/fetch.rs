@@ -129,17 +129,22 @@ pub(super) async fn execute_fetch(
                     init.headers.remove("authorization");
                     init.headers.remove("cookie");
                     init.headers.remove("proxy-authorization");
+                    init.headers.remove("host");
                 }
                 if redirect_changes_host_or_port(&url, &next_url) {
                     init.pinned_addrs = None;
                 }
                 if response.status == 303
-                    || ((response.status == 301 || response.status == 302) && init.method == "POST")
+                    || ((response.status == 301 || response.status == 302)
+                        && init.method.eq_ignore_ascii_case("POST"))
                 {
-                    init.method = "GET".to_owned();
+                    if !init.method.eq_ignore_ascii_case("HEAD") {
+                        init.method = "GET".to_owned();
+                    }
                     init.body = crate::body::RequestBody::Empty;
                     init.headers.remove("content-length");
                     init.headers.remove("content-type");
+                    init.headers.remove("transfer-encoding");
                 }
                 url = next_url;
                 hops += 1;

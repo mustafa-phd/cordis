@@ -1,6 +1,8 @@
 mod dns_cache;
 mod env;
 mod http;
+#[cfg(feature = "http-bridge")]
+mod http_redirects;
 mod kv;
 mod server;
 #[cfg(feature = "ssr-bridge")]
