@@ -1,7 +1,9 @@
 //! `RenderHead` plugin hook and O(1) keyed head deduplication.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 
 use crate::html::{Html, document, h};
@@ -308,6 +310,12 @@ pub trait RenderHeadHook: Send + Sync {
     fn render_head(&self, info: &PageInfo) -> Vec<Html>;
 }
 
+/// Async plugin hook trait for contributing escaped [`Html`] nodes to the document `<head>`.
+pub trait AsyncRenderHeadHook: Send + Sync {
+    /// Asynchronously returns head elements to inject for `info`.
+    fn render_head_async<'a>(&'a self, info: &'a PageInfo) -> BoxFuture<'a, Vec<Html>>;
+}
+
 struct FnHeadHook<F>(F);
 
 impl<F> RenderHeadHook for FnHeadHook<F>
@@ -319,10 +327,28 @@ where
     }
 }
 
-/// Ordered registry of [`RenderHeadHook`] contributors.
+struct FnAsyncHeadHook<F>(F);
+
+impl<F, Fut> AsyncRenderHeadHook for FnAsyncHeadHook<F>
+where
+    F: Fn(&PageInfo) -> Fut + Send + Sync,
+    Fut: Future<Output = Vec<Html>> + Send + 'static,
+{
+    fn render_head_async<'a>(&'a self, info: &'a PageInfo) -> BoxFuture<'a, Vec<Html>> {
+        Box::pin((self.0)(info))
+    }
+}
+
+enum HeadHookEntry {
+    Sync(Box<dyn RenderHeadHook>),
+    Async(Box<dyn AsyncRenderHeadHook>),
+}
+
+/// Ordered registry of synchronous [`RenderHeadHook`] and asynchronous
+/// [`AsyncRenderHeadHook`] contributors.
 #[derive(Default)]
 pub struct RenderHead {
-    hooks: Vec<Box<dyn RenderHeadHook>>,
+    hooks: Vec<HeadHookEntry>,
 }
 
 impl RenderHead {
@@ -334,7 +360,7 @@ impl RenderHead {
 
     /// Registers a [`RenderHeadHook`] implementation. Hooks execute in registration order.
     pub fn register(&mut self, hook: impl RenderHeadHook + 'static) -> &mut Self {
-        self.hooks.push(Box::new(hook));
+        self.hooks.push(HeadHookEntry::Sync(Box::new(hook)));
         self
     }
 
@@ -343,23 +369,68 @@ impl RenderHead {
     where
         F: Fn(&PageInfo) -> Vec<Html> + Send + Sync + 'static,
     {
-        self.hooks.push(Box::new(FnHeadHook(f)));
+        self.hooks
+            .push(HeadHookEntry::Sync(Box::new(FnHeadHook(f))));
         self
     }
 
-    /// Collects all injected head nodes in hook registration order, deduplicating
-    /// canonical head keys in O(1) time.
+    /// Registers an [`AsyncRenderHeadHook`] implementation. Sync and async hooks share a
+    /// single ordered list and execute in registration order during [`Self::collect_async`]
+    /// and [`Self::document_async`].
+    pub fn register_async(&mut self, hook: impl AsyncRenderHeadHook + 'static) -> &mut Self {
+        self.hooks.push(HeadHookEntry::Async(Box::new(hook)));
+        self
+    }
+
+    /// Registers an async closure as an [`AsyncRenderHeadHook`]. Sync and async hooks share
+    /// a single ordered list and execute in registration order during [`Self::collect_async`]
+    /// and [`Self::document_async`].
+    pub fn register_async_fn<F, Fut>(&mut self, f: F) -> &mut Self
+    where
+        F: Fn(&PageInfo) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Vec<Html>> + Send + 'static,
+    {
+        self.hooks
+            .push(HeadHookEntry::Async(Box::new(FnAsyncHeadHook(f))));
+        self
+    }
+
+    /// Collects all synchronously injected head nodes in hook registration order,
+    /// deduplicating canonical head keys in O(1) time with zero async overhead.
+    ///
+    /// Async hooks registered via [`Self::register_async`] or [`Self::register_async_fn`]
+    /// are skipped; use [`Self::collect_async`] to execute both sync and async hooks.
     pub fn collect(&self, info: &PageInfo) -> Vec<Html> {
         let mut collector = HeadCollector::new();
-        for hook in &self.hooks {
-            collector.extend(hook.render_head(info));
+        for entry in &self.hooks {
+            if let HeadHookEntry::Sync(hook) = entry {
+                collector.extend(hook.render_head(info));
+            }
+        }
+        collector.into_vec()
+    }
+
+    /// Collects all injected head nodes from both synchronous and asynchronous hooks in
+    /// deterministic registration order, deduplicating canonical head keys in O(1) time.
+    pub async fn collect_async(&self, info: &PageInfo) -> Vec<Html> {
+        let mut collector = HeadCollector::new();
+        for entry in &self.hooks {
+            match entry {
+                HeadHookEntry::Sync(hook) => collector.extend(hook.render_head(info)),
+                HeadHookEntry::Async(hook) => {
+                    collector.extend(hook.render_head_async(info).await);
+                }
+            }
         }
         collector.into_vec()
     }
 
     /// Builds a full HTML5 document containing standard UTF-8/viewport meta tags,
-    /// the escaped `<title>`, all registered [`RenderHead`] nodes deduplicated by
-    /// canonical key in deterministic order, and `body`.
+    /// the escaped `<title>`, all registered synchronous [`RenderHead`] nodes deduplicated
+    /// by canonical key in deterministic order, and `body`.
+    ///
+    /// Async hooks are skipped on the synchronous path; use [`Self::document_async`] to
+    /// execute both sync and async hooks.
     pub fn document(&self, lang: &'static str, info: &PageInfo, body: Html) -> Html {
         let mut collector = HeadCollector::new();
         collector.push(h("meta").attr("charset", "utf-8"));
@@ -369,8 +440,34 @@ impl RenderHead {
                 .attr("content", "width=device-width, initial-scale=1"),
         );
         collector.push(h("title").text(info.title.clone()));
-        for hook in &self.hooks {
-            collector.extend(hook.render_head(info));
+        for entry in &self.hooks {
+            if let HeadHookEntry::Sync(hook) = entry {
+                collector.extend(hook.render_head(info));
+            }
+        }
+        let head = h("head").children(collector.into_vec());
+        document(lang, head, body)
+    }
+
+    /// Builds a full HTML5 document containing standard UTF-8/viewport meta tags,
+    /// the escaped `<title>`, all registered synchronous and asynchronous [`RenderHead`]
+    /// nodes deduplicated by canonical key in deterministic registration order, and `body`.
+    pub async fn document_async(&self, lang: &'static str, info: &PageInfo, body: Html) -> Html {
+        let mut collector = HeadCollector::new();
+        collector.push(h("meta").attr("charset", "utf-8"));
+        collector.push(
+            h("meta")
+                .attr("name", "viewport")
+                .attr("content", "width=device-width, initial-scale=1"),
+        );
+        collector.push(h("title").text(info.title.clone()));
+        for entry in &self.hooks {
+            match entry {
+                HeadHookEntry::Sync(hook) => collector.extend(hook.render_head(info)),
+                HeadHookEntry::Async(hook) => {
+                    collector.extend(hook.render_head_async(info).await);
+                }
+            }
         }
         let head = h("head").children(collector.into_vec());
         document(lang, head, body)

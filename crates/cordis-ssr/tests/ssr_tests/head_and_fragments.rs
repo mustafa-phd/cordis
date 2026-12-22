@@ -431,3 +431,116 @@ fn head_element_link_sanitizes_malicious_href_and_preserves_safe_links() {
         r#"<link rel="stylesheet" href="about:blank"><link rel="stylesheet" href="https://cdn.example.com/app.css"><link rel="stylesheet" href="/static/theme.css"><link rel="canonical" href="about:blank">"#
     );
 }
+
+#[tokio::test]
+async fn render_head_async_preserves_mixed_registration_order_and_deduplicates_in_o1() {
+    use futures_util::future::BoxFuture;
+
+    struct CustomAsyncHook {
+        tag_value: &'static str,
+    }
+
+    impl AsyncRenderHeadHook for CustomAsyncHook {
+        fn render_head_async<'a>(&'a self, info: &'a PageInfo) -> BoxFuture<'a, Vec<Html>> {
+            let tag_value = self.tag_value;
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                vec![
+                    h("meta")
+                        .attr("name", "description")
+                        .attr("content", format!("{tag_value}:{}", info.path)),
+                    h("meta")
+                        .attr("name", "x-step-2")
+                        .attr("content", "async-trait"),
+                    h("link").attr("rel", "stylesheet").attr("href", "/app.css"),
+                    h("link")
+                        .attr("rel", "canonical")
+                        .attr("href", "/async-canonical"),
+                ]
+            })
+        }
+    }
+
+    let mut head = RenderHead::new();
+    head.register_fn(|_| {
+        vec![
+            h("meta")
+                .attr("name", "description")
+                .attr("content", "sync-initial"),
+            h("meta")
+                .attr("name", "x-step-1")
+                .attr("content", "sync-first"),
+            h("link").attr("rel", "stylesheet").attr("href", "/app.css"),
+            h("link")
+                .attr("rel", "canonical")
+                .attr("href", "/sync-canonical"),
+        ]
+    })
+    .register_async(CustomAsyncHook {
+        tag_value: "async-hook",
+    })
+    .register_fn(|_| {
+        vec![
+            h("meta")
+                .attr("name", "x-step-3")
+                .attr("content", "sync-middle"),
+            h("link")
+                .attr("rel", "modulepreload")
+                .attr("href", "/entry.js"),
+        ]
+    })
+    .register_async_fn(|info| {
+        let title = info.title.clone();
+        async move {
+            tokio::task::yield_now().await;
+            vec![
+                h("title").text(format!("Async {title}")),
+                h("meta")
+                    .attr("name", "x-step-4")
+                    .attr("content", "async-fn"),
+                h("link")
+                    .attr("rel", "modulepreload")
+                    .attr("href", "/entry.js"),
+            ]
+        }
+    });
+
+    let info = PageInfo::new("/orders", "Orders");
+
+    // 1. Synchronous collect() / document() remain backwards-compatible and skip async hooks.
+    let sync_nodes = head.collect(&info);
+    let sync_rendered = render_sync(fragment(sync_nodes));
+    assert!(sync_rendered.contains("<meta name=\"description\" content=\"sync-initial\">"));
+    assert!(sync_rendered.contains("x-step-1"));
+    assert!(sync_rendered.contains("x-step-3"));
+    assert!(!sync_rendered.contains("x-step-2"));
+    assert!(!sync_rendered.contains("x-step-4"));
+
+    // 2. Async collect_async() executes all sync + async hooks in exact registration order
+    //    and deduplicates singleton keys and emit-once links in O(1) time.
+    let async_nodes = head.collect_async(&info).await;
+    let async_rendered = render_sync(fragment(async_nodes));
+    assert!(async_rendered.contains("<meta name=\"description\" content=\"async-hook:/orders\">"));
+    assert!(!async_rendered.contains("sync-initial"));
+    assert!(async_rendered.contains("<link rel=\"canonical\" href=\"/async-canonical\">"));
+    assert!(!async_rendered.contains("/sync-canonical"));
+    assert_eq!(async_rendered.matches("/app.css").count(), 1);
+    assert_eq!(async_rendered.matches("/entry.js").count(), 1);
+
+    let p1 = async_rendered.find("x-step-1").expect("step 1");
+    let p2 = async_rendered.find("x-step-2").expect("step 2");
+    let p3 = async_rendered.find("x-step-3").expect("step 3");
+    let p4 = async_rendered.find("x-step-4").expect("step 4");
+    assert!(p1 < p2 && p2 < p3 && p3 < p4);
+
+    // 3. Async document_async() builds full HTML5 document with overridden <title> and deduplicated tags.
+    let doc = head
+        .document_async("en", &info, h("body").child(h("main").text("body")))
+        .await;
+    let doc_rendered = render_to_string(doc).await;
+    assert!(doc_rendered.starts_with("<!doctype html><html lang=\"en\"><head>"));
+    assert_eq!(doc_rendered.matches("<title>").count(), 1);
+    assert!(doc_rendered.contains("<title>Async Orders</title>"));
+    assert!(doc_rendered.contains("<meta name=\"description\" content=\"async-hook:/orders\">"));
+    assert!(doc_rendered.contains("<main>body</main>"));
+}

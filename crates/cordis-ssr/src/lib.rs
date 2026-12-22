@@ -31,8 +31,8 @@ pub use escape::{
     write_escaped_script_json, write_escaped_style, write_escaped_template, write_escaped_text,
 };
 pub use head::{
-    PageInfo, RENDER_HEAD_EVENT, RenderHead, RenderHeadHook, dedupe_head_elements,
-    dedupe_head_nodes,
+    AsyncRenderHeadHook, PageInfo, RENDER_HEAD_EVENT, RenderHead, RenderHeadHook,
+    dedupe_head_elements, dedupe_head_nodes,
 };
 pub use html::{
     ClientDirective, Element, FALLBACK, Html, SsrError, decode_island_props, document,

@@ -12,7 +12,8 @@ mod stream;
 
 pub use context::{AsyncSlotProducer, DEFAULT_MAX_COMPONENT_DEPTH, RenderContext};
 pub use stream::{
-    TemplateStream, render_stream, render_to_ssr_document, render_to_ssr_html,
-    render_to_ssr_html_with_head, render_to_string, render_to_string_async,
-    render_via_ssr_document_stream, render_via_ssr_stream, render_via_ssr_string,
+    TemplateStream, render_stream, render_to_ssr_document, render_to_ssr_document_async,
+    render_to_ssr_html, render_to_ssr_html_with_head, render_to_ssr_html_with_head_async,
+    render_to_string, render_to_string_async, render_via_ssr_document_stream,
+    render_via_ssr_document_stream_async, render_via_ssr_stream, render_via_ssr_string,
 };

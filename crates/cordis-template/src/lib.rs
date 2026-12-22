@@ -62,13 +62,15 @@ pub use parser::{
 };
 pub use render::{
     AsyncSlotProducer, DEFAULT_MAX_COMPONENT_DEPTH, RenderContext, TemplateStream, render_stream,
-    render_to_ssr_document, render_to_ssr_html, render_to_ssr_html_with_head, render_to_string,
-    render_to_string_async, render_via_ssr_document_stream, render_via_ssr_stream,
-    render_via_ssr_string,
+    render_to_ssr_document, render_to_ssr_document_async, render_to_ssr_html,
+    render_to_ssr_html_with_head, render_to_ssr_html_with_head_async, render_to_string,
+    render_to_string_async, render_via_ssr_document_stream, render_via_ssr_document_stream_async,
+    render_via_ssr_stream, render_via_ssr_string,
 };
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub use server::{
-    mount_template_route, mount_template_stream_route, mount_template_stream_route_with_head,
+    TemplateStreamRouteBuilder, mount_template_route, mount_template_stream_route,
+    mount_template_stream_route_with_context, mount_template_stream_route_with_head,
 };
 pub use service::{
     TEMPLATE_SERVICE_NAME, TemplateConfig, TemplateInterceptMeta, TemplateRequest,

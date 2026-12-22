@@ -517,6 +517,58 @@ pub fn render_via_ssr_document_stream(
     Ok(render_stream_with_options(doc, ctx.options.clone()))
 }
 
+/// Converts a [`CompiledTemplate`] into a [`cordis_ssr::Html`] fragment carrying
+/// deduplicated `<head>` contributions from both synchronous and asynchronous
+/// [`RenderHead`] hooks for `page`.
+pub async fn render_to_ssr_html_with_head_async(
+    template: &CompiledTemplate,
+    props: &HashMap<String, TemplateValue>,
+    ctx: &RenderContext,
+    page: &PageInfo,
+    head: &RenderHead,
+) -> Result<Html, TemplateError> {
+    let body = render_to_ssr_html(template, props, ctx)?;
+    let head_nodes = head.collect_async(page).await;
+    if head_nodes.is_empty() {
+        Ok(body)
+    } else {
+        Ok(fragment([Html::Head(head_nodes), body]))
+    }
+}
+
+/// Converts a [`CompiledTemplate`] into a complete HTML5 [`cordis_ssr::Html`] document,
+/// awaiting both synchronous and asynchronous [`RenderHead`] hooks for `page` before
+/// assembling the document with out-of-order `Suspense` streaming for async slots.
+pub async fn render_to_ssr_document_async(
+    template: &CompiledTemplate,
+    props: &HashMap<String, TemplateValue>,
+    ctx: &RenderContext,
+    lang: &'static str,
+    page: &PageInfo,
+    head: &RenderHead,
+) -> Result<Html, TemplateError> {
+    let body_content = render_to_ssr_html(template, props, ctx)?;
+    Ok(head
+        .document_async(lang, page, h("body").child(body_content))
+        .await)
+}
+
+/// Awaits synchronous and asynchronous [`RenderHead`] hooks for `page` and renders a
+/// [`CompiledTemplate`] as a full HTML5 [`HtmlStream`] through
+/// [`cordis_ssr::render_stream_with_options`], preserving out-of-order `Suspense`
+/// fallbacks and swaps.
+pub async fn render_via_ssr_document_stream_async(
+    template: &CompiledTemplate,
+    props: &HashMap<String, TemplateValue>,
+    ctx: &RenderContext,
+    lang: &'static str,
+    page: &PageInfo,
+    head: &RenderHead,
+) -> Result<HtmlStream, TemplateError> {
+    let doc = render_to_ssr_document_async(template, props, ctx, lang, page, head).await?;
+    Ok(render_stream_with_options(doc, ctx.options.clone()))
+}
+
 /// Renders a template through [`cordis_ssr::render_stream_with_options`] returning a native [`HtmlStream`].
 pub fn render_via_ssr_stream(
     template: &CompiledTemplate,

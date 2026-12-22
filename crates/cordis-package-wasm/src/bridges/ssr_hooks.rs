@@ -190,8 +190,9 @@ impl SsrBridge {
         let max_head_bytes_per_hook = self.max_head_bytes_per_hook;
         let max_head_elements_per_hook = self.max_head_elements_per_hook;
 
-        let mut per_hook =
-            futures_util::stream::iter(snapshot.iter().map(|(hook, slot)| async move {
+        let mut per_hook = futures_util::stream::iter((0..snapshot.len()).map(|idx| {
+            let (hook, slot) = &snapshot[idx];
+            async move {
                 let handle = slot.as_ref().and_then(WasmPluginHandleSlot::get)?;
                 let mut decoded = handle
                     .call_ssr_head_bounded(
@@ -206,8 +207,9 @@ impl SsrBridge {
                     decoded.truncate(max_head_elements_per_hook);
                 }
                 Some(decoded)
-            }))
-            .buffered(DEFAULT_MAX_CONCURRENT_HEAD_HOOKS);
+            }
+        }))
+        .buffered(DEFAULT_MAX_CONCURRENT_HEAD_HOOKS);
 
         let mut raw_elements = Vec::new();
         let mut total_bytes = 0usize;
@@ -335,5 +337,20 @@ impl SsrBridge {
         }
         guard.rebuild_snapshot();
         Ok(true)
+    }
+}
+
+impl cordis_ssr::AsyncRenderHeadHook for SsrBridge {
+    fn render_head_async<'a>(
+        &'a self,
+        info: &'a cordis_ssr::PageInfo,
+    ) -> futures_util::future::BoxFuture<'a, Vec<cordis_ssr::Html>> {
+        Box::pin(async move {
+            self.collect_head_elements(info)
+                .await
+                .into_iter()
+                .map(cordis_ssr::HeadElement::into_html)
+                .collect()
+        })
     }
 }
