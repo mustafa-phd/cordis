@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 
-use create_cordis::{
-    ScaffoldOptions, to_valid_cargo_name, try_parse_args, validate_template_rel_path,
+use cordis_cli::scaffold::{
+    CreateArgs, ScaffoldOptions, run_scaffold_with_args, to_valid_cargo_name,
+    validate_template_rel_path,
 };
 
 use crate::harness::{make_temp_dir, run_cli};
@@ -143,12 +144,6 @@ fn scaffolds_rust_app_default_and_wasm_plugin_offline() {
 
 #[test]
 fn public_helpers_and_postcard_round_trip() {
-    let args = try_parse_args(["-y", "myapp", "-t", "wasm-plugin"]).unwrap();
-    assert!(args.yes);
-    assert_eq!(args.project.as_deref(), Some("myapp"));
-    assert_eq!(args.template.as_deref(), Some("wasm-plugin"));
-
-    assert!(try_parse_args(["--template", "--yes"]).is_err());
     assert_eq!(to_valid_cargo_name("My App!"), "my-app");
     assert!(validate_template_rel_path(".GIT/config").is_err());
 
@@ -158,6 +153,20 @@ fn public_helpers_and_postcard_round_trip() {
     assert_eq!(
         postcard::from_bytes::<ScaffoldOptions>(&bytes).unwrap(),
         opts
+    );
+
+    let args = CreateArgs {
+        dry_run: true,
+        forced: true,
+        template: Some("wasm-plugin".into()),
+        yes: true,
+        project: Some("demo".into()),
+        ..Default::default()
+    };
+    let arg_bytes = postcard::to_allocvec(&args).unwrap();
+    assert_eq!(
+        postcard::from_bytes::<CreateArgs>(&arg_bytes).unwrap(),
+        args
     );
 }
 
@@ -316,9 +325,9 @@ fn run_scaffold_with_args_executes_pre_parsed_args_directly() {
     let cwd = make_temp_dir("with-args");
 
     // 1. Named rust-app project
-    let code = create_cordis::run_scaffold_with_args(
+    let code = run_scaffold_with_args(
         ScaffoldOptions::default(),
-        create_cordis::CreateArgs {
+        CreateArgs {
             project: Some("lib-app".to_string()),
             template: Some("rust-app".to_string()),
             yes: true,
@@ -331,9 +340,9 @@ fn run_scaffold_with_args_executes_pre_parsed_args_directly() {
     assert!(cwd.join("lib-app/cordis.yml").is_file());
 
     // 2. Dry-run does not create directory on disk
-    let code = create_cordis::run_scaffold_with_args(
+    let code = run_scaffold_with_args(
         ScaffoldOptions::default(),
-        create_cordis::CreateArgs {
+        CreateArgs {
             project: Some("dry-only".to_string()),
             template: Some("wasm-plugin".to_string()),
             dry_run: true,
@@ -349,9 +358,9 @@ fn run_scaffold_with_args_executes_pre_parsed_args_directly() {
     let inplace = make_temp_dir("with-args-inplace");
     std::fs::create_dir_all(inplace.join(".git")).unwrap();
     std::fs::write(inplace.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-    let code = create_cordis::run_scaffold_with_args(
+    let code = run_scaffold_with_args(
         ScaffoldOptions::default(),
-        create_cordis::CreateArgs {
+        CreateArgs {
             project: Some(".".to_string()),
             template: Some("wasm-plugin".to_string()),
             yes: true,
@@ -369,9 +378,9 @@ fn run_scaffold_with_args_executes_pre_parsed_args_directly() {
     std::fs::create_dir_all(sibling.join(".git")).unwrap();
     std::fs::write(sibling.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     std::fs::write(sibling.join("old.txt"), "stale").unwrap();
-    let code = create_cordis::run_scaffold_with_args(
+    let code = run_scaffold_with_args(
         ScaffoldOptions::default(),
-        create_cordis::CreateArgs {
+        CreateArgs {
             project: Some("existing-plugin".to_string()),
             template: Some("wasm-plugin".to_string()),
             forced: true,
@@ -386,9 +395,9 @@ fn run_scaffold_with_args_executes_pre_parsed_args_directly() {
     assert!(!sibling.join("old.txt").exists());
 
     // 5. Invalid template returns non-zero exit code
-    let code = create_cordis::run_scaffold_with_args(
+    let code = run_scaffold_with_args(
         ScaffoldOptions::default(),
-        create_cordis::CreateArgs {
+        CreateArgs {
             project: Some("bad-tpl".to_string()),
             template: Some("not-a-template".to_string()),
             yes: true,

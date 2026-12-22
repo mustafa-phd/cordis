@@ -1,18 +1,12 @@
-#![forbid(unsafe_code)]
-
 //! Automatic WASM plugin and CSS stylesheet hot reload for Cordis.
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "ntex"))]
 pub mod http;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod watcher;
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "ntex"))]
 pub use http::{
     HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_RELOAD_ROUTE, HMR_SESSION_COOKIE_NAME, HmrHttpControl,
     JS_CONTENT_TYPE, loopback_bind_addr,
 };
-#[cfg(not(target_arch = "wasm32"))]
 pub use watcher::WasmHmr;
 
 use std::fmt;

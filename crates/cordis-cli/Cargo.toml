@@ -18,7 +18,6 @@ runtime = [
   "dep:cordis-logger",
   "dep:cordis-spec",
   "dep:cordis-package-wasm",
-  "dep:create-cordis",
   "dep:futures-util",
   "dep:getrandom",
   "dep:postcard",
@@ -35,7 +34,18 @@ http = ["dep:cordis-http", "cordis-package-wasm?/http-bridge"]
 timer = ["dep:cordis-timer"]
 ssr = ["dep:cordis-ssr", "cordis-package-wasm?/ssr-bridge"]
 template = ["dep:cordis-template", "dep:cordis-ssr", "cordis-package-wasm?/template-bridge"]
-hmr = ["dep:cordis-hmr", "cordis-hmr?/ntex", "dep:ntex"]
+hmr = [
+  "dep:ntex",
+  "dep:cordis-core",
+  "dep:cordis-fs",
+  "dep:cordis-package-wasm",
+  "dep:cordis-server",
+  "dep:futures-util",
+  "dep:getrandom",
+  "dep:sonic-rs",
+  "dep:tokio",
+  "dep:url",
+]
 package-manager = ["dep:cordis-package-manager", "cordis-package-wasm?/package-manager-bridge"]
 
 [[bin]]
@@ -49,14 +59,12 @@ cordis-include = { path = "../cordis-include", optional = true }
 cordis-logger = { path = "../cordis-logger", optional = true }
 cordis-spec = { path = "../cordis-spec", optional = true }
 cordis-package-wasm = { path = "../cordis-package-wasm", default-features = false, optional = true }
-create-cordis = { path = "../create-cordis", optional = true }
 futures-util = { workspace = true, optional = true }
 postcard = { workspace = true, optional = true }
 serde = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cordis-fs = { path = "../cordis-fs", optional = true }
-cordis-hmr = { path = "../cordis-hmr", default-features = false, optional = true }
 cordis-http = { path = "../cordis-http", optional = true }
 cordis-package-manager = { path = "../cordis-package-manager", optional = true }
 cordis-server = { path = "../cordis-server", optional = true }

@@ -12,8 +12,8 @@ use sonic_rs::JsonContainerTrait;
 use tokio::sync::broadcast::error::RecvError;
 use url::{Host, Url};
 
-use crate::watcher::{WasmHmr, now_ms};
-use crate::{
+use super::watcher::{WasmHmr, now_ms};
+use super::{
     HmrEventEnvelope, HmrReloadRequest, HmrReloadResponse, POSTCARD_CONTENT_TYPE, ReloadEvent,
     SSE_CONTENT_TYPE, decode_postcard, encode_postcard,
 };

@@ -13,7 +13,7 @@ use futures_util::future::join_all;
 use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc};
 use tokio::task::JoinHandle;
 
-use crate::{
+use super::{
     HmrConfig, HmrError, HmrEventEnvelope, ReloadError, ReloadErrorPhase, ReloadEvent, is_css_path,
     is_forbidden_native_extension, is_wasm_path,
 };

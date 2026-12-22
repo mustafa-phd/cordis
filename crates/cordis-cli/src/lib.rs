@@ -14,10 +14,14 @@ pub mod config;
 pub mod diagnostics;
 #[cfg(feature = "runtime")]
 pub mod env_loader;
+#[cfg(all(feature = "hmr", not(target_arch = "wasm32")))]
+pub mod hmr;
 #[cfg(feature = "runtime")]
 pub mod integrity;
 #[cfg(feature = "runtime")]
 pub mod ipc;
+#[cfg(feature = "runtime")]
+pub mod scaffold;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub mod supervisor;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
@@ -34,5 +38,7 @@ pub use env_loader::*;
 pub use integrity::*;
 #[cfg(feature = "runtime")]
 pub use ipc::*;
+#[cfg(feature = "runtime")]
+pub use scaffold::*;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use {builder::*, builtin_registry::*, supervisor::*, worker::*};

@@ -415,7 +415,7 @@ pub fn register_builtin_components(
     reg_sync(map, "@cordisjs/hmr", |ctx, _| {
         let loader = wasm::WasmPluginLoader::new(wasm::WasmResourceLimits::default())
             .map_err(|e| ce("@cordisjs/hmr", e))?;
-        let hmr = cordis_hmr::WasmHmr::new(ctx.clone(), loader, cordis_hmr::HmrConfig::default());
+        let hmr = crate::hmr::WasmHmr::new(ctx.clone(), loader, crate::hmr::HmrConfig::default());
         let h = hmr.clone();
         pn(&ctx, "std:hmr", hmr)?;
         Ok(EffectOutput::sync(move || {
