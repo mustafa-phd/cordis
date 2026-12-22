@@ -111,25 +111,23 @@ async fn redirect_re_evaluates_no_proxy_on_every_hop() {
 
     // 1. Proxied request redirecting to a `no_proxy` host must bypass the proxy on hop 2.
     let res1 = http
-        .get(
-            "http://external.invalid/to-internal",
-            RequestConfig::default(),
-        )
+        .get("http://external.invalid/to-internal")
+        .send()
         .await
         .unwrap()
-        .into_text()
+        .text()
+        .await
         .unwrap();
     assert_eq!(res1, "direct-target");
 
     // 2. Direct (`no_proxy`) request redirecting to a non-bypassed host must use the proxy on hop 2.
     let res2 = http
-        .get(
-            &format!("http://127.0.0.1:{direct_port}/to-external"),
-            RequestConfig::default(),
-        )
+        .get(format!("http://127.0.0.1:{direct_port}/to-external"))
+        .send()
         .await
         .unwrap()
-        .into_text()
+        .text()
+        .await
         .unwrap();
     assert_eq!(res2, "proxied-target");
 
@@ -441,13 +439,12 @@ async fn multi_worker_transport_dispatches_round_robin_evicts_all_workers_and_jo
     // 4 sequential requests round-robin across all 4 workers -> 4 distinct cached proxy connections.
     for i in 0..4 {
         let body = http
-            .get(
-                &format!("http://example.invalid/w-{i}"),
-                RequestConfig::default(),
-            )
+            .get(format!("http://example.invalid/w-{i}"))
+            .send()
             .await
             .unwrap()
-            .into_text()
+            .text()
+            .await
             .unwrap();
         assert_eq!(body, "ok");
     }
@@ -460,13 +457,12 @@ async fn multi_worker_transport_dispatches_round_robin_evicts_all_workers_and_jo
     // 4 more sequential requests reuse the 4 per-worker cached keep-alive connections.
     for i in 0..4 {
         let body = http
-            .get(
-                &format!("http://example.invalid/reuse-{i}"),
-                RequestConfig::default(),
-            )
+            .get(format!("http://example.invalid/reuse-{i}"))
+            .send()
             .await
             .unwrap()
-            .into_text()
+            .text()
+            .await
             .unwrap();
         assert_eq!(body, "ok");
     }
@@ -485,13 +481,12 @@ async fn multi_worker_transport_dispatches_round_robin_evicts_all_workers_and_jo
     // Populate the new registration scope across all 4 workers.
     for i in 0..4 {
         let body = http
-            .get(
-                &format!("http://example.invalid/scoped-{i}"),
-                RequestConfig::default(),
-            )
+            .get(format!("http://example.invalid/scoped-{i}"))
+            .send()
             .await
             .unwrap()
-            .into_text()
+            .text()
+            .await
             .unwrap();
         assert_eq!(body, "ok");
     }
@@ -508,13 +503,12 @@ async fn multi_worker_transport_dispatches_round_robin_evicts_all_workers_and_jo
         .unwrap();
     for i in 0..4 {
         let body = http
-            .get(
-                &format!("http://example.invalid/after-evict-{i}"),
-                RequestConfig::default(),
-            )
+            .get(format!("http://example.invalid/after-evict-{i}"))
+            .send()
             .await
             .unwrap()
-            .into_text()
+            .text()
+            .await
             .unwrap();
         assert_eq!(body, "ok");
     }
@@ -714,13 +708,13 @@ async fn tunneled_socks_fetch_rejects_invalid_headers_and_honors_keep_alive_fals
 
     // 2. keep_alive: Some(false) emits Connection: close over SOCKS tunnel.
     let echoed = http
-        .get(
-            "http://example.invalid/keep-alive-false",
-            RequestConfig::new().proxy_agent(format!("socks5://127.0.0.1:{socks_port}")),
-        )
+        .get("http://example.invalid/keep-alive-false")
+        .proxy_agent(format!("socks5://127.0.0.1:{socks_port}"))
+        .send()
         .await
         .unwrap()
-        .into_text()
+        .text()
+        .await
         .unwrap();
     assert!(
         echoed.to_ascii_lowercase().contains("connection: close"),

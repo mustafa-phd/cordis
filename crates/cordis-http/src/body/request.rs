@@ -282,6 +282,17 @@ impl RequestBody {
         Ok(Self::Json(encode_json_bytes(value)?))
     }
 
+    /// Creates a binary `postcard` body (`application/x-postcard`).
+    pub fn postcard<T: Serialize + ?Sized>(value: &T) -> Result<Self, HttpError> {
+        let bytes = cordis_core::encode_postcard(value).map_err(|e| {
+            HttpError::config_error(format!("postcard encode failed: {e}")).with_cause(e)
+        })?;
+        Ok(Self::Bytes {
+            data: Bytes::from(bytes),
+            content_type: Some("application/x-postcard".to_owned()),
+        })
+    }
+
     /// Encodes a `serde::Serialize` struct, map, or sequence of `(key, value)` pairs as
     /// `application/x-www-form-urlencoded` using `url::form_urlencoded`.
     pub fn form<T: Serialize + ?Sized>(value: &T) -> Result<Self, HttpError> {

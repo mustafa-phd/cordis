@@ -69,7 +69,8 @@ async fn basic_get_post_put_patch_delete_head_and_auto_json() {
 
     // GET text
     let text = http
-        .get("/text", RequestConfig::default())
+        .get("/text")
+        .send_decoded()
         .await
         .unwrap()
         .into_text()
@@ -78,7 +79,9 @@ async fn basic_get_post_put_patch_delete_head_and_auto_json() {
 
     // GET auto JSON with charset
     let json: sonic_rs::Value = http
-        .get("/echo", RequestConfig::default().header("X-Test", "abc"))
+        .get("/echo")
+        .header("X-Test", "abc")
+        .send_decoded()
         .await
         .unwrap()
         .into_json()
@@ -89,7 +92,8 @@ async fn basic_get_post_put_patch_delete_head_and_auto_json() {
 
     // GET +json suffix
     let vnd: sonic_rs::Value = http
-        .get("/vnd-json", RequestConfig::default())
+        .get("/vnd-json")
+        .send_decoded()
         .await
         .unwrap()
         .into_json()
@@ -98,11 +102,9 @@ async fn basic_get_post_put_patch_delete_head_and_auto_json() {
 
     // POST JSON
     let posted: sonic_rs::Value = http
-        .post(
-            "/items",
-            RequestBody::json(&sonic_rs::json!({"a": 1})).unwrap(),
-            RequestConfig::default(),
-        )
+        .post("/items")
+        .json(&sonic_rs::json!({"a": 1}))
+        .send_decoded()
         .await
         .unwrap()
         .into_json()
@@ -113,14 +115,12 @@ async fn basic_get_post_put_patch_delete_head_and_auto_json() {
 
     // POST form-urlencoded
     let form: sonic_rs::Value = http
-        .post(
-            "/form",
-            RequestBody::Bytes {
-                data: Bytes::from_static(b"foo=bar+baz&n=42"),
-                content_type: Some("application/x-www-form-urlencoded".into()),
-            },
-            RequestConfig::default(),
-        )
+        .post("/form")
+        .body(RequestBody::Bytes {
+            data: Bytes::from_static(b"foo=bar+baz&n=42"),
+            content_type: Some("application/x-www-form-urlencoded".into()),
+        })
+        .send_decoded()
         .await
         .unwrap()
         .into_json()
@@ -130,7 +130,9 @@ async fn basic_get_post_put_patch_delete_head_and_auto_json() {
 
     // PUT / PATCH / DELETE
     let put: sonic_rs::Value = http
-        .put("/r", RequestBody::text("up"), RequestConfig::default())
+        .put("/r")
+        .body(RequestBody::text("up"))
+        .send_decoded()
         .await
         .unwrap()
         .into_json()
@@ -139,11 +141,9 @@ async fn basic_get_post_put_patch_delete_head_and_auto_json() {
     assert_eq!(put["body"], "up");
 
     let patch: sonic_rs::Value = http
-        .patch(
-            "/r",
-            RequestBody::bytes(b"bin".as_slice()),
-            RequestConfig::default(),
-        )
+        .patch("/r")
+        .body(RequestBody::bytes(b"bin".as_slice()))
+        .send_decoded()
         .await
         .unwrap()
         .into_json()
@@ -152,7 +152,8 @@ async fn basic_get_post_put_patch_delete_head_and_auto_json() {
     assert_eq!(patch["body"], "bin");
 
     let del: sonic_rs::Value = http
-        .delete("/r", RequestConfig::default())
+        .delete("/r")
+        .send_decoded()
         .await
         .unwrap()
         .into_json()
@@ -161,7 +162,8 @@ async fn basic_get_post_put_patch_delete_head_and_auto_json() {
 
     // HEAD returns headers
     let head_headers = http
-        .head("/h", RequestConfig::default())
+        .head("/h")
+        .send_decoded()
         .await
         .unwrap()
         .into_headers()
@@ -273,10 +275,7 @@ async fn status_error_validate_status_and_sanitize_url() {
 
     // Non-2xx returns HttpError::StatusError with sanitized URL (credentials stripped)
     let url_with_creds = base.replace("http://", "http://alice:supersecret@") + "/500";
-    let err = http
-        .get(&url_with_creds, RequestConfig::default())
-        .await
-        .unwrap_err();
+    let err = http.get(&url_with_creds).send_decoded().await.unwrap_err();
     assert_eq!(err.code(), Some(HttpErrorCode::StatusError));
     assert_eq!(err.status(), Some(500));
     let meta = err.meta();
@@ -288,10 +287,9 @@ async fn status_error_validate_status_and_sanitize_url() {
     // Custom validate_status allows 404
     let url_404 = format!("{base}/404");
     let resp = http
-        .get(
-            &url_404,
-            RequestConfig::default().validate_status(|s| s == 404),
-        )
+        .get(&url_404)
+        .validate_status(|s| s == 404)
+        .send_decoded()
         .await
         .unwrap()
         .into_text()
@@ -321,7 +319,9 @@ async fn timeout_and_abort_signal() {
     // Timeout
     let url_with_creds = base.replace("http://", "http://u:p@") + "/slow";
     let err = http
-        .get(&url_with_creds, RequestConfig::default().timeout(100))
+        .get(&url_with_creds)
+        .timeout(100)
+        .send()
         .await
         .unwrap_err();
     assert_eq!(err.code(), Some(HttpErrorCode::Timeout));
@@ -332,10 +332,9 @@ async fn timeout_and_abort_signal() {
     controller.abort("cancelled early");
     let slow_url = format!("{base}/slow");
     let err = http
-        .get(
-            &slow_url,
-            RequestConfig::default().signal(controller.signal()),
-        )
+        .get(&slow_url)
+        .signal(controller.signal())
+        .send()
         .await
         .unwrap_err();
     assert_eq!(err.code(), Some(HttpErrorCode::Aborted));
@@ -348,7 +347,9 @@ async fn timeout_and_abort_signal() {
         controller2.abort("mid-flight");
     });
     let err2 = http
-        .get(&slow_url, RequestConfig::default().signal(signal2))
+        .get(&slow_url)
+        .signal(signal2)
+        .send()
         .await
         .unwrap_err();
     assert_eq!(err2.code(), Some(HttpErrorCode::Aborted));
@@ -376,10 +377,12 @@ async fn redirect_follow_manual_and_error() {
 
     // Follow (default)
     let text = http
-        .get(&start_url, RequestConfig::default())
+        .get(&start_url)
+        .send()
         .await
         .unwrap()
-        .into_text()
+        .text()
+        .await
         .unwrap();
     assert_eq!(text, "arrived");
 
@@ -391,11 +394,12 @@ async fn redirect_follow_manual_and_error() {
     assert_eq!(resp.headers.get("location"), Some("/dest"));
 
     // Error
-    let err_cfg = RequestConfig {
-        redirect: RedirectMode::Error,
-        ..RequestConfig::default()
-    };
-    let err = http.get(&start_url, err_cfg).await.unwrap_err();
+    let err = http
+        .get(&start_url)
+        .redirect(RedirectMode::Error)
+        .send()
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), Some(HttpErrorCode::RedirectError));
 
     server.abort();
@@ -478,10 +482,12 @@ async fn retry_policy_backoff_retry_after_and_live_retries() {
     // GET retries and succeeds on 3rd try
     let flaky_url = format!("{base}/flaky");
     let body = http
-        .get(&flaky_url, RequestConfig::default())
+        .get(&flaky_url)
+        .send()
         .await
         .unwrap()
-        .into_text()
+        .text()
+        .await
         .unwrap();
     assert_eq!(body, "ok:GET:3");
     assert_eq!(attempts.load(Ordering::SeqCst), 3);
@@ -490,7 +496,9 @@ async fn retry_policy_backoff_retry_after_and_live_retries() {
     attempts.store(0, Ordering::SeqCst);
     let post_url = format!("{base}/post-fail");
     let post_err = http
-        .post(&post_url, RequestBody::text("x"), RequestConfig::default())
+        .post(&post_url)
+        .body(RequestBody::text("x"))
+        .send_decoded()
         .await
         .unwrap_err();
     assert_eq!(post_err.status(), Some(503));

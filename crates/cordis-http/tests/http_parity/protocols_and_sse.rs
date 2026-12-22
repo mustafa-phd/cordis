@@ -36,10 +36,8 @@ async fn data_url_and_file_url_protocols_via_cordis_fs() {
 
     // data: base64
     let b64 = http
-        .get(
-            "data:text/plain;base64,SGVsbG8gV29ybGQ=",
-            RequestConfig::default(),
-        )
+        .get("data:text/plain;base64,SGVsbG8gV29ybGQ=")
+        .send_decoded()
         .await
         .unwrap()
         .into_text()
@@ -48,10 +46,8 @@ async fn data_url_and_file_url_protocols_via_cordis_fs() {
 
     // data: percent-encoded
     let pct = http
-        .get(
-            "data:text/plain,hello%20cordis%21",
-            RequestConfig::default(),
-        )
+        .get("data:text/plain,hello%20cordis%21")
+        .send_decoded()
         .await
         .unwrap()
         .into_text()
@@ -60,18 +56,17 @@ async fn data_url_and_file_url_protocols_via_cordis_fs() {
 
     // data: non-GET returns 405
     let err_405 = http
-        .post(
-            "data:text/plain,hi",
-            RequestBody::empty(),
-            RequestConfig::default(),
-        )
+        .post("data:text/plain,hi")
+        .body(RequestBody::empty())
+        .send_decoded()
         .await
         .unwrap_err();
     assert_eq!(err_405.status(), Some(405));
 
     // file: via cordis-fs MemoryFs
     let file_text = http
-        .get("file:///hello.txt", RequestConfig::default())
+        .get("file:///hello.txt")
+        .send_decoded()
         .await
         .unwrap()
         .into_text()
@@ -80,18 +75,17 @@ async fn data_url_and_file_url_protocols_via_cordis_fs() {
 
     // file: missing -> 404
     let err_404 = http
-        .get("file:///does-not-exist.txt", RequestConfig::default())
+        .get("file:///does-not-exist.txt")
+        .send_decoded()
         .await
         .unwrap_err();
     assert_eq!(err_404.status(), Some(404));
 
     // file: non-GET -> 405
     let file_405 = http
-        .post(
-            "file:///hello.txt",
-            RequestBody::empty(),
-            RequestConfig::default(),
-        )
+        .post("file:///hello.txt")
+        .body(RequestBody::empty())
+        .send_decoded()
         .await
         .unwrap_err();
     assert_eq!(file_405.status(), Some(405));
@@ -128,10 +122,9 @@ async fn custom_decoder_and_http_fetch_interceptor() {
         .unwrap();
 
     let val: i64 = http
-        .get(
-            "http://intercepted.local/num",
-            RequestConfig::default().response_type(ResponseType::Custom("double".into())),
-        )
+        .get("http://intercepted.local/num")
+        .response_type(ResponseType::Custom("double".into()))
+        .send_decoded()
         .await
         .unwrap()
         .into_json()
@@ -141,10 +134,9 @@ async fn custom_decoder_and_http_fetch_interceptor() {
     // Disposing decoder removes it
     decoder_guard.dispose().await.unwrap();
     let missing_err = http
-        .get(
-            "http://intercepted.local/num",
-            RequestConfig::default().response_type(ResponseType::Custom("double".into())),
-        )
+        .get("http://intercepted.local/num")
+        .response_type(ResponseType::Custom("double".into()))
+        .send_decoded()
         .await
         .unwrap_err();
     assert!(missing_err.to_string().contains("Unknown responseType"));
@@ -194,10 +186,9 @@ async fn whatwg_event_stream_parser_and_live_sse() {
     let http = Http::register(&ctx, HttpConfig::default()).unwrap();
     let events_url = format!("{base}/events");
     let mut live_sse = http
-        .get(
-            &events_url,
-            RequestConfig::default().response_type(ResponseType::EventStream),
-        )
+        .get(&events_url)
+        .response_type(ResponseType::EventStream)
+        .send_decoded()
         .await
         .unwrap()
         .into_event_stream()
@@ -480,14 +471,13 @@ async fn direct_streaming_upload_delivers_first_chunk_before_stream_ends() {
     );
 
     let res = http
-        .post(
-            &format!("http://127.0.0.1:{port}/stream-upload"),
-            RequestBody::stream(body_stream),
-            RequestConfig::default(),
-        )
+        .post(format!("http://127.0.0.1:{port}/stream-upload"))
+        .body(RequestBody::stream(body_stream))
+        .send()
         .await
         .unwrap()
-        .into_text()
+        .text()
+        .await
         .unwrap();
     assert_eq!(res, "direct:26");
     assert_eq!(

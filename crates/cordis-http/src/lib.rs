@@ -76,7 +76,7 @@ pub use retry::{
     ResolvedRetryPolicy, compute_backoff_delay, compute_backoff_delay_with_random,
     parse_retry_after, parse_retry_after_at, resolve_retry_policy,
 };
-pub use service::{DecoderFn, Http, WsOpenError};
+pub use service::{DecoderFn, Http, RequestBuilder, WsOpenError};
 #[cfg(feature = "socks")]
 pub use socks::{
     DEFAULT_SOCKS_PORT, SOCKS_SCHEMES, http_socks_component, register_http_socks,

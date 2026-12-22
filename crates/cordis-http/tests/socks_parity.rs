@@ -341,29 +341,56 @@ async fn live_socks4_socks4a_socks5_socks5h_and_auth() {
     let _socks_guard = register_http_socks(&ctx).unwrap();
 
     // 1. socks4 (local DNS / IPv4)
-    let cfg = RequestConfig::default().proxy_agent(format!("socks4://127.0.0.1:{socks_port}"));
     let url_s4 = format!("http://127.0.0.1:{origin_port}/s4");
-    let r = http.get(&url_s4, cfg).await.unwrap().into_text().unwrap();
+    let r = http
+        .get(&url_s4)
+        .proxy_agent(format!("socks4://127.0.0.1:{socks_port}"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
     assert_eq!(r, "origin:/s4");
 
     // 2. socks4a (remote DNS domain)
-    let cfg = RequestConfig::default().proxy_agent(format!("socks4a://127.0.0.1:{socks_port}"));
     let url_s4a = format!("http://remote4a.test:{origin_port}/s4a");
-    let r = http.get(&url_s4a, cfg).await.unwrap().into_text().unwrap();
+    let r = http
+        .get(&url_s4a)
+        .proxy_agent(format!("socks4a://127.0.0.1:{socks_port}"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
     assert_eq!(r, "origin:/s4a");
 
     // 3. socks5 (local DNS / IPv4)
-    let cfg = RequestConfig::default().proxy_agent(format!("socks5://127.0.0.1:{socks_port}"));
     let url_s5 = format!("http://127.0.0.1:{origin_port}/s5");
-    let r = http.get(&url_s5, cfg).await.unwrap().into_text().unwrap();
+    let r = http
+        .get(&url_s5)
+        .proxy_agent(format!("socks5://127.0.0.1:{socks_port}"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
     assert_eq!(r, "origin:/s5");
 
     // 4. socks5h & socks (remote DNS ATYP=0x03)
     for (scheme, path) in [("socks5h", "/s5h"), ("socks", "/s-alias")] {
-        let cfg =
-            RequestConfig::default().proxy_agent(format!("{scheme}://127.0.0.1:{socks_port}"));
         let url_s5h = format!("http://remote5h.test:{origin_port}{path}");
-        let r = http.get(&url_s5h, cfg).await.unwrap().into_text().unwrap();
+        let r = http
+            .get(&url_s5h)
+            .proxy_agent(format!("{scheme}://127.0.0.1:{socks_port}"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
         assert_eq!(r, format!("origin:{path}"));
     }
 
@@ -388,14 +415,15 @@ async fn live_socks4_socks4a_socks5_socks5h_and_auth() {
     let (auth_port, auth_records, _auth_conns, auth_task) =
         spawn_mock_socks_server(Some(("alice".into(), "secret".into())), origin_port).await;
 
-    let ok_cfg = RequestConfig::default()
-        .proxy_agent(format!("socks5://alice:secret@127.0.0.1:{auth_port}"));
     let url_ok = format!("http://127.0.0.1:{origin_port}/auth-ok");
     let ok_resp = http
-        .get(&url_ok, ok_cfg)
+        .get(&url_ok)
+        .proxy_agent(format!("socks5://alice:secret@127.0.0.1:{auth_port}"))
+        .send()
         .await
         .unwrap()
-        .into_text()
+        .text()
+        .await
         .unwrap();
     assert_eq!(ok_resp, "origin:/auth-ok");
     assert_eq!(
@@ -403,10 +431,13 @@ async fn live_socks4_socks4a_socks5_socks5h_and_auth() {
         Some(("alice".into(), "secret".into()))
     );
 
-    let bad_cfg =
-        RequestConfig::default().proxy_agent(format!("socks5://alice:wrong@127.0.0.1:{auth_port}"));
     let url_bad = format!("http://127.0.0.1:{origin_port}/auth-bad");
-    let bad_err = http.get(&url_bad, bad_cfg).await.unwrap_err();
+    let bad_err = http
+        .get(&url_bad)
+        .proxy_agent(format!("socks5://alice:wrong@127.0.0.1:{auth_port}"))
+        .send()
+        .await
+        .unwrap_err();
     assert!(bad_err.to_string().contains("network") || bad_err.status().is_none());
 
     origin_task.abort();
@@ -430,16 +461,19 @@ async fn component_pooling_20_requests_and_disposal_eviction() {
         .unwrap();
     fiber.settle().await;
 
-    let cfg = RequestConfig::default().proxy_agent(format!("socks5://127.0.0.1:{socks_port}"));
+    let proxy_url = format!("socks5://127.0.0.1:{socks_port}");
 
     // 20 sequential requests should reuse the pooled connector & keep-alive connection
     for i in 0..20 {
         let url_i = format!("http://127.0.0.1:{origin_port}/req/{i}");
         let body = http
-            .get(&url_i, cfg.clone())
+            .get(&url_i)
+            .proxy_agent(proxy_url.clone())
+            .send()
             .await
             .unwrap()
-            .into_text()
+            .text()
+            .await
             .unwrap();
         assert_eq!(body, format!("origin:/req/{i}"));
     }
@@ -452,7 +486,12 @@ async fn component_pooling_20_requests_and_disposal_eviction() {
     // Disposing the http-socks plugin fiber unregisters all SOCKS schemes and evicts pool entries
     fiber.dispose().await.unwrap();
     let url_after = format!("http://127.0.0.1:{origin_port}/after-dispose");
-    let err = http.get(&url_after, cfg).await.unwrap_err();
+    let err = http
+        .get(&url_after)
+        .proxy_agent(proxy_url)
+        .send()
+        .await
+        .unwrap_err();
     assert!(err.to_string().to_ascii_lowercase().contains("proxy"));
 
     origin_task.abort();

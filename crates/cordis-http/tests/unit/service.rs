@@ -237,7 +237,7 @@ async fn http_request_error_for_status_retains_method_and_sanitized_url() {
 async fn shorthand_methods_preserve_config_without_cloning() {
     use cordis_core::EventOptions;
     use cordis_http::body::{HttpResponse, RequestBody};
-    use cordis_http::config::{RequestConfig, ResponseType};
+    use cordis_http::config::ResponseType;
     use cordis_http::error::HttpErrorCode;
     use cordis_http::events::HttpFetchEvent;
 
@@ -274,12 +274,10 @@ async fn shorthand_methods_preserve_config_without_cloning() {
         .unwrap();
 
     let get_res = http
-        .get(
-            "https://example.test/get",
-            RequestConfig::new()
-                .param("a", "1")
-                .header("x-test", "hdr-get"),
-        )
+        .get("https://example.test/get")
+        .param("a", "1")
+        .header("x-test", "hdr-get")
+        .send_decoded()
         .await
         .unwrap()
         .into_text()
@@ -287,10 +285,9 @@ async fn shorthand_methods_preserve_config_without_cloning() {
     assert_eq!(get_res, "GET|https://example.test/get?a=1|hdr-get|");
 
     let del_res = http
-        .delete(
-            "https://example.test/del",
-            RequestConfig::new().header("x-test", "hdr-del"),
-        )
+        .delete("https://example.test/del")
+        .header("x-test", "hdr-del")
+        .send_decoded()
         .await
         .unwrap()
         .into_text()
@@ -298,11 +295,10 @@ async fn shorthand_methods_preserve_config_without_cloning() {
     assert_eq!(del_res, "DELETE|https://example.test/del|hdr-del|");
 
     let post_res = http
-        .post(
-            "https://example.test/post",
-            "post-body",
-            RequestConfig::new().header("x-test", "hdr-post"),
-        )
+        .post("https://example.test/post")
+        .body("post-body")
+        .header("x-test", "hdr-post")
+        .send_decoded()
         .await
         .unwrap()
         .into_text()
@@ -313,11 +309,10 @@ async fn shorthand_methods_preserve_config_without_cloning() {
     );
 
     let put_res = http
-        .put(
-            "https://example.test/put",
-            "put-body",
-            RequestConfig::new().header("x-test", "hdr-put"),
-        )
+        .put("https://example.test/put")
+        .body("put-body")
+        .header("x-test", "hdr-put")
+        .send_decoded()
         .await
         .unwrap()
         .into_text()
@@ -325,11 +320,10 @@ async fn shorthand_methods_preserve_config_without_cloning() {
     assert_eq!(put_res, "PUT|https://example.test/put|hdr-put|put-body");
 
     let patch_res = http
-        .patch(
-            "https://example.test/patch",
-            "patch-body",
-            RequestConfig::new().header("x-test", "hdr-patch"),
-        )
+        .patch("https://example.test/patch")
+        .body("patch-body")
+        .header("x-test", "hdr-patch")
+        .send_decoded()
         .await
         .unwrap()
         .into_text()
@@ -341,7 +335,8 @@ async fn shorthand_methods_preserve_config_without_cloning() {
 
     // HEAD defaults to ResponseType::Headers
     let head_headers = http
-        .head("https://example.test/head", RequestConfig::new())
+        .head("https://example.test/head")
+        .send_decoded()
         .await
         .unwrap()
         .into_headers()
@@ -350,19 +345,18 @@ async fn shorthand_methods_preserve_config_without_cloning() {
 
     // Default status validator rejects 404
     let err = http
-        .get("https://example.test/status/404", RequestConfig::new())
+        .get("https://example.test/status/404")
+        .send_decoded()
         .await
         .unwrap_err();
     assert_eq!(err.code(), Some(HttpErrorCode::StatusError));
 
     // Custom status validator accepts 404 and custom response_type overrides decoding
     let bytes = http
-        .get(
-            "https://example.test/status/404",
-            RequestConfig::new()
-                .validate_status(|status| status == 404)
-                .response_type(ResponseType::Bytes),
-        )
+        .get("https://example.test/status/404")
+        .validate_status(|status| status == 404)
+        .response_type(ResponseType::Bytes)
+        .send_decoded()
         .await
         .unwrap()
         .into_bytes()

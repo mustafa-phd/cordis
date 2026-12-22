@@ -61,10 +61,12 @@ async fn http_forward_proxy_rejects_crlf_nul_in_headers_and_method_without_taint
 
     // Prime the pooled keep-alive forward-proxy connection with a valid request.
     let first = http
-        .get("http://example.invalid/first", RequestConfig::default())
+        .get("http://example.invalid/first")
+        .send()
         .await
         .unwrap()
-        .into_text()
+        .text()
+        .await
         .unwrap();
     assert_eq!(first, "ok");
 
@@ -126,10 +128,12 @@ async fn http_forward_proxy_rejects_crlf_nul_in_headers_and_method_without_taint
 
     // Subsequent valid request still succeeds cleanly over the untainted pool.
     let second = http
-        .get("http://example.invalid/second", RequestConfig::default())
+        .get("http://example.invalid/second")
+        .send()
         .await
         .unwrap()
-        .into_text()
+        .text()
+        .await
         .unwrap();
     assert_eq!(second, "ok");
 
@@ -182,13 +186,12 @@ async fn http_forward_proxy_strips_url_userinfo_from_request_line() {
     .unwrap();
 
     let text = http
-        .get(
-            "http://secret_user:secret_pass@example.invalid/private?k=v",
-            RequestConfig::default(),
-        )
+        .get("http://secret_user:secret_pass@example.invalid/private?k=v")
+        .send()
         .await
         .unwrap()
-        .into_text()
+        .text()
+        .await
         .unwrap();
     assert_eq!(text, "ok");
 
@@ -578,23 +581,25 @@ async fn http_forward_proxy_valid_chunked_and_pool_recovery_after_rejected_respo
     .unwrap();
 
     let first = http
-        .get("http://example.invalid/chunked", RequestConfig::default())
+        .get("http://example.invalid/chunked")
+        .send()
         .await
         .unwrap()
-        .into_text()
+        .text()
+        .await
         .unwrap();
     assert_eq!(first, "hello world");
 
-    let second = http
-        .get("http://example.invalid/bad", RequestConfig::default())
-        .await;
+    let second = http.get("http://example.invalid/bad").send_decoded().await;
     assert!(second.is_err());
 
     let third = http
-        .get("http://example.invalid/good", RequestConfig::default())
+        .get("http://example.invalid/good")
+        .send()
         .await
         .unwrap()
-        .into_text()
+        .text()
+        .await
         .unwrap();
     assert_eq!(third, "recovered");
     assert_eq!(
