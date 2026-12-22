@@ -1,5 +1,7 @@
 //! Typed `postcard` client for the `ssr` host service.
 
+use alloc::borrow::ToOwned;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
@@ -180,6 +182,78 @@ pub fn unregister_head_hook(hook_id: u64) -> Result<bool, GuestError> {
     Ok(resp.removed)
 }
 
+/// Dynamic template prop value wire-compatible via `postcard` with
+/// `cordis_template::TemplateValue`.
+///
+/// Uses `BTreeMap<String, TemplateValue>` for `#![no_std]` + `alloc` compatibility
+/// while matching the exact 7-variant enum order of `cordis_template::TemplateValue`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub enum TemplateValue {
+    /// Null / absent value.
+    #[default]
+    Null,
+    /// Boolean value.
+    Bool(bool),
+    /// 64-bit signed integer.
+    Int(i64),
+    /// 64-bit floating-point number.
+    Float(f64),
+    /// UTF-8 string.
+    String(String),
+    /// Ordered list of values.
+    List(Vec<TemplateValue>),
+    /// Key-value map.
+    Map(BTreeMap<String, TemplateValue>),
+}
+
+impl From<bool> for TemplateValue {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+
+impl From<i64> for TemplateValue {
+    fn from(v: i64) -> Self {
+        Self::Int(v)
+    }
+}
+
+impl From<i32> for TemplateValue {
+    fn from(v: i32) -> Self {
+        Self::Int(i64::from(v))
+    }
+}
+
+impl From<f64> for TemplateValue {
+    fn from(v: f64) -> Self {
+        Self::Float(v)
+    }
+}
+
+impl From<String> for TemplateValue {
+    fn from(v: String) -> Self {
+        Self::String(v)
+    }
+}
+
+impl From<&str> for TemplateValue {
+    fn from(v: &str) -> Self {
+        Self::String(v.to_owned())
+    }
+}
+
+impl From<Vec<TemplateValue>> for TemplateValue {
+    fn from(v: Vec<TemplateValue>) -> Self {
+        Self::List(v)
+    }
+}
+
+impl From<BTreeMap<String, TemplateValue>> for TemplateValue {
+    fn from(v: BTreeMap<String, TemplateValue>) -> Self {
+        Self::Map(v)
+    }
+}
+
 /// Request to render a host-registered template through the `ssr` service (`ssr::render_template`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RenderTemplateRequest {
@@ -298,6 +372,18 @@ pub fn render_template<P: Serialize + ?Sized>(
             props: &props_bytes,
         },
     )
+}
+
+/// Renders a host-registered template with typed [`TemplateValue`] props encoded via `postcard`.
+///
+/// The wire encoding of `BTreeMap<String, TemplateValue>` is directly compatible with the host's
+/// `HashMap<String, cordis_template::TemplateValue>` decoder in `SsrBridge::set_template_service`.
+#[cfg(feature = "runtime")]
+pub fn render_template_values(
+    template_id: &str,
+    props: &BTreeMap<String, TemplateValue>,
+) -> Result<RenderTemplateResponse, GuestError> {
+    render_template(template_id, props)
 }
 
 /// Registers a named layout slot provider owned by the calling plugin.

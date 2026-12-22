@@ -30,7 +30,7 @@ server = ["dep:cordis-server", "cordis-package-wasm?/ntex"]
 http = ["dep:cordis-http", "cordis-package-wasm?/http-bridge"]
 timer = ["dep:cordis-timer"]
 ssr = ["dep:cordis-ssr", "cordis-package-wasm?/ssr-bridge"]
-template = ["dep:cordis-template"]
+template = ["dep:cordis-template", "dep:cordis-ssr", "cordis-package-wasm?/template-bridge"]
 hmr = ["dep:cordis-hmr", "cordis-hmr?/ntex", "dep:ntex"]
 package-manager = ["dep:cordis-package-manager", "cordis-package-wasm?/package-manager-bridge"]
 

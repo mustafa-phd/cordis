@@ -3,6 +3,7 @@ use super::ssr::SsrBridge;
 use crate::abi::WasmConfigValue;
 use crate::abi::{
     RenderTemplateRequest, RenderTemplateResponse, SlotProviderSource, WasmConfigEntry,
+    WasmPluginAbiVersion, decode_postcard,
 };
 use crate::host::WasmRpcCallerContext;
 use crate::loader::WasmPluginHandleSlot;
@@ -382,6 +383,14 @@ impl SsrBridge {
             .unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(renderer));
     }
 
+    /// Clears the host template renderer invoked by `ssr::render_template`.
+    pub fn clear_template_renderer(&self) {
+        *self
+            .template_renderer
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
     /// Builder-style helper for setting the host template renderer.
     pub fn with_template_renderer<F>(self, renderer: F) -> Self
     where
@@ -400,7 +409,7 @@ impl SsrBridge {
     /// depth and trailing-byte rejection (empty bytes default to an empty map) and renders the
     /// compiled template on the host.
     #[cfg(feature = "template-bridge")]
-    pub fn with_template_service(self, service: Arc<cordis_template::TemplateService>) -> Self {
+    pub fn set_template_service(&self, service: Arc<cordis_template::TemplateService>) {
         self.set_template_renderer(move |req| {
             let service = Arc::clone(&service);
             Box::pin(async move {
@@ -419,6 +428,13 @@ impl SsrBridge {
                 })
             })
         });
+    }
+
+    /// Builder-style helper that wires `ssr::render_template` directly to a host
+    /// [`cordis_template::TemplateService`].
+    #[cfg(feature = "template-bridge")]
+    pub fn with_template_service(self, service: Arc<cordis_template::TemplateService>) -> Self {
+        self.set_template_service(service);
         self
     }
 
@@ -553,6 +569,9 @@ impl SsrBridge {
         }
 
         let max_output_bytes = self.max_output_bytes;
+        // Maximum postcard wire size for a String whose UTF-8 body is <= max_output_bytes
+        // (varint length prefix is at most 10 bytes for a 64-bit usize).
+        let max_wire_bytes = max_output_bytes.saturating_add(10);
         let mut dynamic_results =
             futures_util::stream::iter((0..snapshot.len()).filter_map(|idx| {
                 let entry = &snapshot[idx];
@@ -566,21 +585,28 @@ impl SsrBridge {
                 let event_name = Arc::clone(event_name);
                 let handle_slot = handle_slot.clone();
                 Some(async move {
-                    let Some(handle) = handle_slot.as_ref().and_then(WasmPluginHandleSlot::get)
-                    else {
-                        return Ok(None);
+                    let handle = handle_slot.as_ref().and_then(WasmPluginHandleSlot::get)?;
+                    let raw_text: String = if handle.abi_version() == WasmPluginAbiVersion::V0_1_0 {
+                        let resp_bytes = handle
+                            .call_event_bytes(&event_name, legacy_payload)
+                            .await
+                            .ok()?;
+                        if resp_bytes.len() > max_wire_bytes {
+                            return None;
+                        }
+                        decode_postcard(&resp_bytes).ok()?
+                    } else {
+                        handle
+                            .call_ssr_slot_with_legacy_payload(
+                                &event_name,
+                                slot_name,
+                                props,
+                                legacy_payload,
+                            )
+                            .await
+                            .ok()?
                     };
-                    let raw_text = handle
-                        .call_ssr_slot_with_legacy_payload(
-                            &event_name,
-                            slot_name,
-                            props,
-                            legacy_payload,
-                        )
-                        .await
-                        .map_err(|err| err.to_string())?;
-                    let escaped = sanitize_guest_output(&raw_text, max_output_bytes)?;
-                    Ok::<Option<String>, String>(Some(escaped))
+                    sanitize_guest_output(&raw_text, max_output_bytes).ok()
                 })
             }))
             .buffered(DEFAULT_MAX_CONCURRENT_SLOT_PROVIDERS);
@@ -591,10 +617,7 @@ impl SsrBridge {
             let chunk: &str = match &entry.source {
                 SlotSnapshotSource::StaticEscaped(escaped) => escaped.as_ref(),
                 SlotSnapshotSource::DynamicEvent { .. } => {
-                    let Some(result) = dynamic_results.next().await else {
-                        continue;
-                    };
-                    let Some(escaped) = result? else {
+                    let Some(Some(escaped)) = dynamic_results.next().await else {
                         continue;
                     };
                     owned = escaped;

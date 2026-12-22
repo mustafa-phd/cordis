@@ -698,7 +698,7 @@ async fn ssr_slot_returns_first_error_in_deterministic_order_and_enforces_output
     )
     .with_plugin_handle(slot_b);
 
-    // 1. Deterministic first-error order: err:late fails first, but err:early has lower priority (1 < 10).
+    // 1. Failing dynamic providers are isolated/skipped so render_slot does not abort.
     bridge
         .register_slot_provider_for_caller(
             &caller_b,
@@ -716,16 +716,14 @@ async fn ssr_slot_returns_first_error_in_deterministic_order_and_enforces_output
         )
         .unwrap();
 
-    let err = tokio::time::timeout(Duration::from_secs(5), bridge.render_slot("err_slot", &[]))
-        .await
-        .expect("concurrent error dispatch must not deadlock")
-        .unwrap_err();
-    assert!(
-        err.contains("early-priority-failure"),
-        "expected earlier priority error, got: {err}"
-    );
+    let rendered_err_slot =
+        tokio::time::timeout(Duration::from_secs(5), bridge.render_slot("err_slot", &[]))
+            .await
+            .expect("concurrent error dispatch must not deadlock")
+            .expect("failing dynamic providers must be skipped rather than aborting slot");
+    assert_eq!(rendered_err_slot, "");
 
-    // 2. Single dynamic response exceeding max_output_bytes (40 > 32) is rejected.
+    // 2. Single dynamic response exceeding max_output_bytes (40 > 32) is skipped.
     bridge
         .register_slot_provider_for_caller(
             &caller_a,
@@ -734,8 +732,11 @@ async fn ssr_slot_returns_first_error_in_deterministic_order_and_enforces_output
             0,
         )
         .unwrap();
-    let oversized_err = bridge.render_slot("oversized_dyn", &[]).await.unwrap_err();
-    assert!(oversized_err.contains("MAX_OUTPUT"), "{oversized_err}");
+    let oversized_rendered = bridge
+        .render_slot("oversized_dyn", &[])
+        .await
+        .expect("oversized dynamic provider must be skipped rather than aborting slot");
+    assert_eq!(oversized_rendered, "");
 
     // 3. Combined dynamic output exceeding max_output_bytes (20 + 20 = 40 > 32) is rejected.
     bridge
@@ -790,4 +791,306 @@ async fn ssr_slot_returns_first_error_in_deterministic_order_and_enforces_output
     fiber_b.dispose().await.unwrap();
     assert!(obs_a.drop_tracker().all_dropped());
     assert!(obs_b.drop_tracker().all_dropped());
+}
+
+/// Builds a WASM plugin whose `on-event` traps immediately via `unreachable`.
+fn trapping_slot_plugin_wasm() -> Vec<u8> {
+    let wat = r#"
+(component
+  (core module $mem_mod
+    (memory (export "memory") 1)
+    (global $bump (mut i32) (i32.const 1024))
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (global.get $bump)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $memory))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+
+  (core module $impl_mod
+    (import "env" "memory" (memory 1))
+    (func (export "init") (param i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (unreachable)
+    )
+    (func (export "dispose") (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+  )
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance (export "memory" (memory $memory))))
+  ))
+
+  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_dispose (result (result (error string)))
+    (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
+  )
+  (instance $lifecycle_inst
+    (export "init" (func $lifted_init))
+    (export "on-event" (func $lifted_on_event))
+    (export "dispose" (func $lifted_dispose))
+  )
+  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
+)
+"#;
+    wat::parse_str(wat).expect("valid trapping slot plugin WAT")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ssr_slot_isolates_trapping_malformed_and_oversized_dynamic_providers_in_order() {
+    use cordis_core::{FiberOptions, FiberSnapshot, Inject};
+    use cordis_package_wasm::host::WasmRpcService;
+    use cordis_package_wasm::loader::{WasmPluginLoader, WasmPluginObserver};
+    use cordis_package_wasm::signature::WasmTrustPolicy;
+
+    let ctx = Context::new();
+    ctx.provide_named(
+        "slot_fault_backend",
+        Arc::new(WasmRpcService::new(
+            "slot_fault_backend",
+            move |method, _payload| {
+                let method = method.to_owned();
+                Box::pin(async move {
+                    match method.as_str() {
+                        "slot:malformed" => Ok(vec![0xFF, 0xFF, 0xFF, 0xFF]),
+                        "slot:oversized" => {
+                            encode_postcard(&"Z".repeat(256)).map_err(|e| e.to_string())
+                        }
+                        "slot:healthy" => encode_postcard(&"<b>dyn</b>").map_err(|e| e.to_string()),
+                        other => Err(format!("unexpected event {other}")),
+                    }
+                })
+            },
+        )),
+    )
+    .unwrap();
+
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let compiled_rpc = loader
+        .compile_bytes_async("slot-fault-rpc", slot_rpc_plugin_wasm("slot_fault_backend"))
+        .await
+        .unwrap();
+    let compiled_trap = loader
+        .compile_bytes_async("slot-fault-trap", trapping_slot_plugin_wasm())
+        .await
+        .unwrap();
+
+    let obs_rpc = WasmPluginObserver::new();
+    let obs_trap = WasmPluginObserver::new();
+    let comp_rpc = loader.into_component_with_observer(
+        compiled_rpc,
+        Inject::from_names(["slot_fault_backend"]),
+        Some(obs_rpc.clone()),
+    );
+    let comp_trap = loader.into_component_with_observer(
+        compiled_trap,
+        Inject::default(),
+        Some(obs_trap.clone()),
+    );
+
+    let fiber_rpc = ctx
+        .components()
+        .use_component_with(comp_rpc, Arc::new(()), FiberOptions::default())
+        .unwrap();
+    let fiber_trap = ctx
+        .components()
+        .use_component_with(comp_trap, Arc::new(()), FiberOptions::default())
+        .unwrap();
+    assert_eq!(fiber_rpc.settle().await, FiberSnapshot::Active);
+    assert_eq!(fiber_trap.settle().await, FiberSnapshot::Active);
+
+    let bridge = SsrBridge::new().with_max_output_bytes(128);
+    let rpc_slot = WasmPluginHandleSlot::new();
+    let trap_slot = WasmPluginHandleSlot::new();
+    rpc_slot.set(obs_rpc.latest_handle().unwrap());
+    trap_slot.set(obs_trap.latest_handle().unwrap());
+
+    let caller_rpc = WasmRpcCallerContext::for_plugin(
+        401,
+        Arc::new(HashSet::new()),
+        &WasmResourceLimits::default(),
+    )
+    .with_plugin_handle(rpc_slot);
+    let caller_trap = WasmRpcCallerContext::for_plugin(
+        402,
+        Arc::new(HashSet::new()),
+        &WasmResourceLimits::default(),
+    )
+    .with_plugin_handle(trap_slot);
+
+    // Register healthy static + trapping + malformed + oversized + healthy dynamic + healthy static
+    // in scrambled order to verify (priority, slot_id) ordering and fault isolation.
+    bridge
+        .register_slot_provider_for_caller(
+            &caller_rpc,
+            "layout".to_owned(),
+            SlotProviderSource::Text("[end]".to_owned()),
+            60,
+        )
+        .unwrap();
+    bridge
+        .register_slot_provider_for_caller(
+            &caller_trap,
+            "layout".to_owned(),
+            SlotProviderSource::Event("slot:trap".to_owned()),
+            20,
+        )
+        .unwrap();
+    bridge
+        .register_slot_provider_for_caller(
+            &caller_rpc,
+            "layout".to_owned(),
+            SlotProviderSource::Event("slot:malformed".to_owned()),
+            30,
+        )
+        .unwrap();
+    bridge
+        .register_slot_provider_for_caller(
+            &caller_rpc,
+            "layout".to_owned(),
+            SlotProviderSource::Event("slot:oversized".to_owned()),
+            40,
+        )
+        .unwrap();
+    bridge
+        .register_slot_provider_for_caller(
+            &caller_rpc,
+            "layout".to_owned(),
+            SlotProviderSource::Event("slot:healthy".to_owned()),
+            50,
+        )
+        .unwrap();
+    bridge
+        .register_slot_provider_for_caller(
+            &caller_rpc,
+            "layout".to_owned(),
+            SlotProviderSource::Text("<start>".to_owned()),
+            10,
+        )
+        .unwrap();
+
+    let rendered = bridge
+        .render_slot("layout", &[])
+        .await
+        .expect("healthy static and dynamic providers must render when siblings fail");
+    assert_eq!(rendered, "&lt;start&gt;&lt;b&gt;dyn&lt;/b&gt;[end]");
+
+    fiber_rpc.dispose().await.unwrap();
+    fiber_trap.dispose().await.unwrap();
+}
+
+#[cfg(feature = "template-bridge")]
+#[tokio::test]
+async fn guest_and_host_template_value_postcard_round_trip_and_set_clear_template_service() {
+    use std::collections::BTreeMap;
+
+    use cordis_package_sdk::services::ssr::TemplateValue as GuestValue;
+    use cordis_template::TemplateValue as HostValue;
+
+    let mut guest_nested = BTreeMap::new();
+    guest_nested.insert("nested_key".to_owned(), GuestValue::from("nested_val"));
+
+    let mut guest_props = BTreeMap::new();
+    guest_props.insert("v_null".to_owned(), GuestValue::Null);
+    guest_props.insert("v_bool".to_owned(), GuestValue::Bool(true));
+    guest_props.insert("v_int".to_owned(), GuestValue::Int(-9001));
+    guest_props.insert("v_float".to_owned(), GuestValue::Float(6.25));
+    guest_props.insert(
+        "v_string".to_owned(),
+        GuestValue::String("hello".to_owned()),
+    );
+    guest_props.insert(
+        "v_list".to_owned(),
+        GuestValue::List(vec![
+            GuestValue::Null,
+            GuestValue::Bool(false),
+            GuestValue::Int(7),
+        ]),
+    );
+    guest_props.insert("v_map".to_owned(), GuestValue::Map(guest_nested));
+
+    // Guest -> Host wire compatibility across all 7 variants.
+    let wire_bytes = cordis_package_sdk::codec::encode(&guest_props).unwrap();
+    let host_props = HostValue::from_postcard_map(&wire_bytes).unwrap();
+    assert_eq!(host_props.get("v_null"), Some(&HostValue::Null));
+    assert_eq!(host_props.get("v_bool"), Some(&HostValue::Bool(true)));
+    assert_eq!(host_props.get("v_int"), Some(&HostValue::Int(-9001)));
+    assert_eq!(host_props.get("v_float"), Some(&HostValue::Float(6.25)));
+    assert_eq!(
+        host_props.get("v_string"),
+        Some(&HostValue::String("hello".to_owned()))
+    );
+    assert_eq!(
+        host_props.get("v_list"),
+        Some(&HostValue::List(vec![
+            HostValue::Null,
+            HostValue::Bool(false),
+            HostValue::Int(7),
+        ]))
+    );
+    let mut expected_host_nested = HashMap::new();
+    expected_host_nested.insert(
+        "nested_key".to_owned(),
+        HostValue::String("nested_val".to_owned()),
+    );
+    assert_eq!(
+        host_props.get("v_map"),
+        Some(&HostValue::Map(expected_host_nested))
+    );
+
+    // Host -> Guest wire compatibility across all 7 variants.
+    let host_val = HostValue::Map(host_props);
+    let host_bytes = host_val.to_postcard().unwrap();
+    let decoded_guest: GuestValue = cordis_package_sdk::codec::decode(&host_bytes).unwrap();
+    assert_eq!(decoded_guest, GuestValue::Map(guest_props.clone()));
+
+    // Verify SsrBridge::set_template_service(&self) and clear_template_renderer(&self).
+    let templates = Arc::new(cordis_template::TemplateService::new());
+    templates
+        .register_template(
+            "widgets/info.astro",
+            "<p>{props.v_string}:{props.v_int}:{props.v_bool}</p>",
+        )
+        .unwrap();
+
+    let bridge = SsrBridge::new();
+    let svc = ssr_rpc_service(bridge.clone());
+    let caller = WasmRpcCallerContext::host();
+
+    bridge.set_template_service(templates);
+    let req = encode_postcard(&RenderTemplateRequest {
+        template_id: "widgets/info.astro".to_owned(),
+        props: wire_bytes.clone(),
+    })
+    .unwrap();
+    let resp_bytes = svc
+        .call_with_context(&caller, "render_template", req.clone())
+        .await
+        .unwrap();
+    let resp: RenderTemplateResponse = decode_postcard(&resp_bytes).unwrap();
+    assert_eq!(resp.html, "<p>hello:-9001:true</p>");
+
+    bridge.clear_template_renderer();
+    let err = svc
+        .call_with_context(&caller, "render_template", req)
+        .await
+        .expect_err("cleared template renderer must reject render_template");
+    assert!(
+        err.contains("no host template renderer"),
+        "unexpected error after clear_template_renderer: {err}"
+    );
 }

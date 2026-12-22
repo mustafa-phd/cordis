@@ -603,3 +603,337 @@ async fn root_override_fails_closed_when_slot_is_absent() {
         "unexpected error: {logger_err}"
     );
 }
+
+#[cfg(all(feature = "ssr", feature = "template"))]
+#[tokio::test]
+async fn ssr_and_template_wire_order_independently_and_clear_on_template_dispose() {
+    use std::collections::HashMap;
+
+    use cordis_package_wasm::{
+        RenderTemplateRequest, RenderTemplateResponse, SERVICE_SSR, WasmRpcService,
+        decode_postcard, encode_postcard,
+    };
+    use cordis_template::TemplateValue;
+
+    async fn render_via_rpc(
+        ctx: &Context,
+        template_id: &str,
+        props: &HashMap<String, TemplateValue>,
+    ) -> Result<RenderTemplateResponse, String> {
+        let svc = ctx
+            .get_named::<WasmRpcService>(SERVICE_SSR)
+            .expect("SERVICE_SSR must be registered");
+        let props_bytes = encode_postcard(props).expect("encode template props");
+        let req = encode_postcard(&RenderTemplateRequest {
+            template_id: template_id.to_owned(),
+            props: props_bytes,
+        })
+        .expect("encode RenderTemplateRequest");
+        let resp_bytes = svc.call("render_template", req).await?;
+        Ok(decode_postcard(&resp_bytes).expect("decode RenderTemplateResponse"))
+    }
+
+    let mut props = HashMap::new();
+    props.insert("name".to_owned(), TemplateValue::from("Cordis"));
+
+    // Order 1: @cordisjs/ssr starts BEFORE @cordisjs/template.
+    {
+        let components = build_builtin_components(test_service_context());
+        let ctx = Context::new();
+        let ssr_fiber = ctx
+            .use_component_with(
+                components.get("@cordisjs/ssr").unwrap(),
+                Arc::new(ConfigValue::Null),
+                cordis_core::FiberOptions::default(),
+            )
+            .unwrap();
+        ssr_fiber.await_active().await.unwrap();
+
+        // Before @cordisjs/template starts, render_template has no renderer.
+        let before_err = render_via_rpc(&ctx, "pages/hello.astro", &props)
+            .await
+            .expect_err("render_template before @cordisjs/template must fail");
+        assert!(
+            before_err.contains("no host template renderer"),
+            "unexpected error: {before_err}"
+        );
+
+        let tpl_fiber = ctx
+            .use_component_with(
+                components.get("@cordisjs/template").unwrap(),
+                Arc::new(ConfigValue::Null),
+                cordis_core::FiberOptions::default(),
+            )
+            .unwrap();
+        tpl_fiber.await_active().await.unwrap();
+
+        let tpl_svc = ctx
+            .get_service::<TemplateService>()
+            .expect("TemplateService must be provided");
+        tpl_svc
+            .register_template("pages/hello.astro", "<h1>Hello {props.name}</h1>")
+            .unwrap();
+
+        let rendered = render_via_rpc(&ctx, "pages/hello.astro", &props)
+            .await
+            .expect("render_template must succeed after @cordisjs/template starts");
+        assert_eq!(rendered.html, "<h1>Hello Cordis</h1>");
+
+        // Disposing @cordisjs/template must clear the renderer on SsrBridge.
+        tpl_fiber.dispose().await.unwrap();
+        let after_err = render_via_rpc(&ctx, "pages/hello.astro", &props)
+            .await
+            .expect_err("render_template after @cordisjs/template dispose must fail");
+        assert!(
+            after_err.contains("no host template renderer"),
+            "unexpected error: {after_err}"
+        );
+        ssr_fiber.dispose().await.unwrap();
+    }
+
+    // Order 2: @cordisjs/template starts BEFORE @cordisjs/ssr.
+    {
+        let components = build_builtin_components(test_service_context());
+        let ctx = Context::new();
+        let tpl_fiber = ctx
+            .use_component_with(
+                components.get("@cordisjs/template").unwrap(),
+                Arc::new(ConfigValue::Null),
+                cordis_core::FiberOptions::default(),
+            )
+            .unwrap();
+        tpl_fiber.await_active().await.unwrap();
+
+        let tpl_svc = ctx
+            .get_service::<TemplateService>()
+            .expect("TemplateService must be provided");
+        tpl_svc
+            .register_template("pages/hello.astro", "<p>Hi {props.name}!</p>")
+            .unwrap();
+
+        let ssr_fiber = ctx
+            .use_component_with(
+                components.get("@cordisjs/ssr").unwrap(),
+                Arc::new(ConfigValue::Null),
+                cordis_core::FiberOptions::default(),
+            )
+            .unwrap();
+        ssr_fiber.await_active().await.unwrap();
+
+        let rendered = render_via_rpc(&ctx, "pages/hello.astro", &props)
+            .await
+            .expect("render_template must succeed when @cordisjs/template starts first");
+        assert_eq!(rendered.html, "<p>Hi Cordis!</p>");
+
+        // Disposing @cordisjs/template must still clear the renderer on SsrBridge
+        // even though @cordisjs/ssr started after @cordisjs/template.
+        tpl_fiber.dispose().await.unwrap();
+        let after_err = render_via_rpc(&ctx, "pages/hello.astro", &props)
+            .await
+            .expect_err("render_template after @cordisjs/template dispose must fail");
+        assert!(
+            after_err.contains("no host template renderer"),
+            "unexpected error: {after_err}"
+        );
+        ssr_fiber.dispose().await.unwrap();
+    }
+}
+
+#[cfg(feature = "template")]
+#[tokio::test]
+async fn template_component_parses_valid_config_and_applies_limits_render_options_and_public_key() {
+    use std::collections::HashMap;
+
+    use cordis_core::integrity::MlDsa65Keypair;
+    use cordis_spec::ConfigObject;
+    use cordis_template::{SignedTemplateBundle, TemplateCompiler};
+
+    let keypair = MlDsa65Keypair::generate().unwrap();
+    let pk_bytes = keypair.public_key().to_bytes();
+    let mut pk_hex = String::with_capacity(2 + pk_bytes.len() * 2);
+    pk_hex.push_str("0x");
+    for byte in pk_bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut pk_hex, "{byte:02x}");
+    }
+
+    let mut limits_obj = ConfigObject::new();
+    limits_obj.insert("max_fuel".to_owned(), ConfigValue::Int(4));
+    limits_obj.insert("max_depth".to_owned(), ConfigValue::Int(16));
+    limits_obj.insert("max_loop_iterations".to_owned(), ConfigValue::Int(8));
+    limits_obj.insert("max_allocations".to_owned(), ConfigValue::Int(2048));
+
+    let mut render_opts = ConfigObject::new();
+    render_opts.insert(
+        "nonce".to_owned(),
+        ConfigValue::String("csp-nonce-42".to_owned()),
+    );
+    render_opts.insert(
+        "error_mode".to_owned(),
+        ConfigValue::String("strict".to_owned()),
+    );
+    render_opts.insert("boundary_timeout_ms".to_owned(), ConfigValue::Int(2500));
+    render_opts.insert("render_timeout_ms".to_owned(), ConfigValue::Null);
+
+    let mut cfg_obj = ConfigObject::new();
+    cfg_obj.insert("limits".to_owned(), ConfigValue::Object(limits_obj));
+    cfg_obj.insert(
+        "render_options".to_owned(),
+        ConfigValue::Object(render_opts),
+    );
+    cfg_obj.insert("public_key".to_owned(), ConfigValue::String(pk_hex));
+
+    let mut decl = ConfigObject::new();
+    decl.insert("config".to_owned(), ConfigValue::Object(cfg_obj));
+
+    let components = build_builtin_components(test_service_context());
+    let ctx = Context::new();
+    let fiber = ctx
+        .use_component_with(
+            components.get("@cordisjs/template").unwrap(),
+            Arc::new(ConfigValue::Object(decl)),
+            cordis_core::FiberOptions::default(),
+        )
+        .unwrap();
+    fiber
+        .await_active()
+        .await
+        .expect("valid @cordisjs/template config must mount");
+
+    let svc = ctx
+        .get_service::<TemplateService>()
+        .expect("TemplateService must be provided");
+
+    // 1. Verify configured VmLimits (`max_fuel: 4`) is enforced during frontmatter execution.
+    svc.register_template(
+        "pages/heavy.astro",
+        "---\nlet a = 1;\nlet b = 2;\nlet c = a + b;\nlet d = c + a;\n---\n<p>{d}</p>",
+    )
+    .unwrap();
+    let fuel_err = svc
+        .render("pages/heavy.astro", &HashMap::new())
+        .expect_err("configured max_fuel=4 must exhaust on multi-step frontmatter");
+    assert!(
+        fuel_err.to_string().to_ascii_lowercase().contains("fuel"),
+        "expected fuel exhaustion error, got: {fuel_err}"
+    );
+
+    // 2. Verify configured `public_key` verifies a real ML-DSA-65 signed template bundle.
+    let compiled = TemplateCompiler::new().compile("<p>verified</p>").unwrap();
+    let bundle = SignedTemplateBundle::sign("pages/signed.astro", &compiled, &keypair).unwrap();
+    svc.load_signed_bundle(&bundle)
+        .expect("configured ML-DSA-65 public_key must accept matching signed bundle");
+    let rendered = svc.render("pages/signed.astro", &HashMap::new()).unwrap();
+    assert_eq!(rendered.html, "<p>verified</p>");
+
+    fiber.dispose().await.unwrap();
+}
+
+#[cfg(feature = "template")]
+#[tokio::test]
+async fn template_component_rejects_invalid_config_values() {
+    use cordis_spec::ConfigObject;
+
+    let components = build_builtin_components(test_service_context());
+    let comp = components
+        .get("@cordisjs/template")
+        .expect("@cordisjs/template must be registered");
+
+    let wrap_decl = |config: ConfigValue| -> Arc<ConfigValue> {
+        let mut decl = ConfigObject::new();
+        decl.insert("config".to_owned(), config);
+        Arc::new(ConfigValue::Object(decl))
+    };
+
+    let cases: Vec<(&str, ConfigValue, &str)> = vec![
+        ("non-object config", ConfigValue::Int(7), "mapping object"),
+        (
+            "unknown top-level key",
+            {
+                let mut o = ConfigObject::new();
+                o.insert("bogus".to_owned(), ConfigValue::Bool(true));
+                ConfigValue::Object(o)
+            },
+            "unknown configuration key",
+        ),
+        (
+            "negative max_fuel",
+            {
+                let mut l = ConfigObject::new();
+                l.insert("max_fuel".to_owned(), ConfigValue::Int(-1));
+                let mut o = ConfigObject::new();
+                o.insert("limits".to_owned(), ConfigValue::Object(l));
+                ConfigValue::Object(o)
+            },
+            "non-negative integer",
+        ),
+        (
+            "unknown limits key",
+            {
+                let mut l = ConfigObject::new();
+                l.insert("unknown_limit".to_owned(), ConfigValue::Int(10));
+                let mut o = ConfigObject::new();
+                o.insert("limits".to_owned(), ConfigValue::Object(l));
+                ConfigValue::Object(o)
+            },
+            "unknown configuration key",
+        ),
+        (
+            "invalid render_options.error_mode",
+            {
+                let mut ro = ConfigObject::new();
+                ro.insert(
+                    "error_mode".to_owned(),
+                    ConfigValue::String("panic".to_owned()),
+                );
+                let mut o = ConfigObject::new();
+                o.insert("render_options".to_owned(), ConfigValue::Object(ro));
+                ConfigValue::Object(o)
+            },
+            "fallback",
+        ),
+        (
+            "invalid public_key hex",
+            {
+                let mut o = ConfigObject::new();
+                o.insert(
+                    "public_key".to_owned(),
+                    ConfigValue::String("not-hex!".to_owned()),
+                );
+                ConfigValue::Object(o)
+            },
+            "hexadecimal",
+        ),
+        (
+            "invalid public_key length",
+            {
+                let mut o = ConfigObject::new();
+                o.insert(
+                    "public_key".to_owned(),
+                    ConfigValue::String("0xdeadbeef".to_owned()),
+                );
+                ConfigValue::Object(o)
+            },
+            "invalid ML-DSA-65 public key",
+        ),
+    ];
+
+    for (label, cfg, expected_substr) in cases {
+        let ctx = Context::new();
+        let fiber = ctx
+            .use_component_with(
+                comp.clone(),
+                wrap_decl(cfg),
+                cordis_core::FiberOptions::default(),
+            )
+            .unwrap();
+        let err = fiber
+            .await_active()
+            .await
+            .expect_err(&format!("invalid config case `{label}` must fail"));
+        assert!(
+            err.to_string().contains(expected_substr),
+            "case `{label}` expected `{expected_substr}`, got: {err}"
+        );
+    }
+}

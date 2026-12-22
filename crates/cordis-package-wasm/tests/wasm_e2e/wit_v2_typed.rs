@@ -1115,14 +1115,11 @@ async fn v0_2_0_ssr_bridge_render_slot_enforces_max_payload_bytes() {
         "&lt;b&gt;exact-v2-slot-payload-0123456789abcdef012&lt;/b&gt;"
     );
 
-    let rendered_err = ssr_bridge
+    let rendered_big = ssr_bridge
         .render_slot_with_props("slot_big", &[])
         .await
-        .expect_err("oversized v2 slot must be rejected by max_payload_bytes");
-    assert!(
-        rendered_err.contains("256 bytes") && rendered_err.contains("48 bytes"),
-        "expected PayloadTooLarge details from SsrBridge, got: {rendered_err}"
-    );
+        .expect("oversized v2 slot provider must be skipped rather than aborting render_slot");
+    assert_eq!(rendered_big, "");
 
     fiber.dispose().await.unwrap();
 }

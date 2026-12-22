@@ -2,11 +2,13 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(any(feature = "hmr", feature = "package-manager"))]
+#[cfg(any(feature = "hmr", feature = "package-manager", feature = "template"))]
 use std::time::Duration;
 
 #[cfg(feature = "server")]
 use cordis_core::Inject;
+#[cfg(feature = "template")]
+use cordis_core::integrity::{ML_DSA_65_PUBLIC_KEY_LEN, MlDsa65PublicKey};
 use cordis_core::{Component, CoreError, EffectOutput, Service};
 use cordis_env::{EnvConfig, FsFileReader, load_env_with_config};
 use cordis_fs::{Fs, FsIntercept, FsPermissionSet};
@@ -16,12 +18,14 @@ use cordis_include::ComponentMap;
 use cordis_logger::Logger;
 #[cfg(feature = "package-manager")]
 use cordis_package_manager::{PackageManager, PackageManagerConfig};
+#[cfg(any(feature = "ssr", feature = "template"))]
+use cordis_package_wasm::SsrBridge;
 #[cfg(feature = "package-manager")]
 use cordis_package_wasm::{SERVICE_PACKAGE_MANAGER, package_manager_rpc_service};
 #[cfg(feature = "server")]
 use cordis_package_wasm::{SERVICE_SERVER, WasmHttpBridge, server_rpc_service};
 #[cfg(feature = "ssr")]
-use cordis_package_wasm::{SERVICE_SSR, SsrBridge, ssr_rpc_service};
+use cordis_package_wasm::{SERVICE_SSR, ssr_rpc_service};
 use cordis_package_wasm::{ServerRouteRegistry, WasmPluginLoader};
 #[cfg(feature = "server")]
 use cordis_server::{
@@ -33,10 +37,12 @@ use cordis_server::{
     static_files::StaticConfig,
 };
 use cordis_spec::ConfigValue;
+#[cfg(feature = "template")]
+use cordis_ssr::ErrorMode;
 #[cfg(feature = "ssr")]
 use cordis_ssr::RenderHead;
 #[cfg(feature = "template")]
-use cordis_template::{TemplateConfig, TemplateService};
+use cordis_template::{TemplateConfig, TemplateService, VmLimits};
 #[cfg(feature = "timer")]
 use cordis_timer::TimerService;
 use url::Url;
@@ -53,7 +59,7 @@ use super::http_config::register_http_component;
 use super::server_config::parse_server_config;
 #[cfg(feature = "http")]
 use super::wasm_bridges::LateBindingHttpBridge;
-#[cfg(feature = "ssr")]
+#[cfg(any(feature = "ssr", feature = "template"))]
 use super::wasm_bridges::SSR_BRIDGE_SERVICE;
 #[cfg(feature = "server")]
 use super::wasm_bridges::WASM_HTTP_BRIDGE_SERVICE;
@@ -211,7 +217,7 @@ pub fn build_builtin_components(services: BuiltinServiceContext) -> ComponentMap
     );
 
     #[cfg(feature = "template")]
-    register_template_component(&map);
+    register_template_component(&map, services.base_dir.clone());
     #[cfg(not(feature = "template"))]
     map.register(
         "@cordisjs/template",
@@ -727,6 +733,10 @@ fn register_ssr_component(map: &ComponentMap) {
     let comp = Component::with_config::<ConfigValue, _>(|ctx, _decl| {
         ctx.provide_named("std:ssr", Arc::new(RenderHead::new()))?;
         let bridge = SsrBridge::new();
+        #[cfg(feature = "template")]
+        if let Some(template_service) = ctx.get_service::<TemplateService>() {
+            bridge.set_template_service(template_service.into_inner());
+        }
         ctx.provide_named(SSR_BRIDGE_SERVICE, Arc::new(bridge.clone()))?;
         ctx.provide_named(SERVICE_SSR, Arc::new(ssr_rpc_service(bridge)))?;
         Ok(EffectOutput::None)
@@ -736,11 +746,280 @@ fn register_ssr_component(map: &ComponentMap) {
 }
 
 #[cfg(feature = "template")]
-fn register_template_component(map: &ComponentMap) {
-    let comp = Component::with_config::<ConfigValue, _>(|ctx, _decl| {
-        let service = Arc::new(TemplateService::with_config(TemplateConfig::default()));
-        let disposable = ctx.provide(service)?;
-        Ok(EffectOutput::children(vec![disposable]))
+fn parse_template_u64_strict(value: &ConfigValue, field: &str) -> Result<u64, CoreError> {
+    match unwrap_raw_value(value) {
+        ConfigValue::Int(n) if *n >= 0 => Ok(*n as u64),
+        ConfigValue::Float(f) if *f >= 0.0 && f.is_finite() && f.fract() == 0.0 => Ok(*f as u64),
+        ConfigValue::String(s) => s
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| CoreError::custom(format!("{field}: expected a non-negative integer"))),
+        _ => Err(CoreError::custom(format!(
+            "{field}: expected a non-negative integer"
+        ))),
+    }
+}
+
+#[cfg(feature = "template")]
+fn parse_template_usize_strict(value: &ConfigValue, field: &str) -> Result<usize, CoreError> {
+    let raw = parse_template_u64_strict(value, field)?;
+    usize::try_from(raw)
+        .map_err(|_| CoreError::custom(format!("{field}: integer value exceeds platform usize")))
+}
+
+#[cfg(feature = "template")]
+fn decode_hex_bytes(hex: &str, field: &str) -> Result<Vec<u8>, CoreError> {
+    let trimmed = hex.trim();
+    let body = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if !body.len().is_multiple_of(2) {
+        return Err(CoreError::custom(format!(
+            "{field}: expected even-length hexadecimal string"
+        )));
+    }
+    let mut out = Vec::with_capacity(body.len() / 2);
+    let bytes = body.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let hi = (bytes[idx] as char)
+            .to_digit(16)
+            .ok_or_else(|| CoreError::custom(format!("{field}: invalid hexadecimal character")))?;
+        let lo = (bytes[idx + 1] as char)
+            .to_digit(16)
+            .ok_or_else(|| CoreError::custom(format!("{field}: invalid hexadecimal character")))?;
+        out.push(((hi << 4) | lo) as u8);
+        idx += 2;
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "template")]
+fn parse_template_public_key(
+    value: &ConfigValue,
+    field: &str,
+) -> Result<Option<MlDsa65PublicKey>, CoreError> {
+    match unwrap_raw_value(value) {
+        ConfigValue::Null => Ok(None),
+        ConfigValue::String(s) => {
+            let bytes = decode_hex_bytes(s, field)?;
+            let pk = MlDsa65PublicKey::try_from_slice(&bytes).map_err(|err| {
+                CoreError::custom(format!("{field}: invalid ML-DSA-65 public key: {err}"))
+            })?;
+            Ok(Some(pk))
+        }
+        ConfigValue::Array(items) => {
+            if items.len() != ML_DSA_65_PUBLIC_KEY_LEN {
+                return Err(CoreError::custom(format!(
+                    "{field}: expected {ML_DSA_65_PUBLIC_KEY_LEN} bytes, got {}",
+                    items.len()
+                )));
+            }
+            let mut bytes = Vec::with_capacity(items.len());
+            for (idx, item) in items.iter().enumerate() {
+                let raw = parse_template_u64_strict(item, &format!("{field}[{idx}]"))?;
+                let byte = u8::try_from(raw).map_err(|_| {
+                    CoreError::custom(format!("{field}[{idx}]: expected byte (0..=255)"))
+                })?;
+                bytes.push(byte);
+            }
+            let pk = MlDsa65PublicKey::try_from_slice(&bytes).map_err(|err| {
+                CoreError::custom(format!("{field}: invalid ML-DSA-65 public key: {err}"))
+            })?;
+            Ok(Some(pk))
+        }
+        _ => Err(CoreError::custom(format!(
+            "{field}: expected a hex-encoded ML-DSA-65 public key string, byte array, or null"
+        ))),
+    }
+}
+
+#[cfg(feature = "template")]
+fn parse_template_limits(value: &ConfigValue, field: &str) -> Result<VmLimits, CoreError> {
+    let mut limits = VmLimits::default();
+    match unwrap_raw_value(value) {
+        ConfigValue::Null => Ok(limits),
+        ConfigValue::Object(entries) => {
+            for (k, v) in entries {
+                let sub = format!("{field}.{k}");
+                match k.as_str() {
+                    "max_fuel" | "maxFuel" => {
+                        limits.max_fuel = parse_template_u64_strict(v, &sub)?;
+                    }
+                    "max_depth" | "maxDepth" => {
+                        limits.max_depth = parse_template_usize_strict(v, &sub)?;
+                    }
+                    "max_loop_iterations" | "maxLoopIterations" => {
+                        limits.max_loop_iterations = parse_template_usize_strict(v, &sub)?;
+                    }
+                    "max_allocations" | "maxAllocations" => {
+                        limits.max_allocations = parse_template_usize_strict(v, &sub)?;
+                    }
+                    unknown => {
+                        return Err(CoreError::custom(format!(
+                            "{field}: unknown configuration key `{unknown}`"
+                        )));
+                    }
+                }
+            }
+            Ok(limits)
+        }
+        _ => Err(CoreError::custom(format!(
+            "{field}: expected a limits configuration object or null"
+        ))),
+    }
+}
+
+#[cfg(feature = "template")]
+fn parse_template_timeout_opt(
+    value: &ConfigValue,
+    field: &str,
+) -> Result<Option<Duration>, CoreError> {
+    match unwrap_raw_value(value) {
+        ConfigValue::Null => Ok(None),
+        other => Ok(Some(Duration::from_millis(parse_template_u64_strict(
+            other, field,
+        )?))),
+    }
+}
+
+#[cfg(feature = "template")]
+fn parse_template_config_value(
+    raw: &ConfigValue,
+    base_dir: Option<&PathBuf>,
+) -> Result<TemplateConfig, CoreError> {
+    let mut cfg = TemplateConfig::default();
+    let raw = unwrap_raw_value(raw);
+    if matches!(raw, ConfigValue::Null) {
+        return Ok(cfg);
+    }
+    let Some(entries) = raw.as_object() else {
+        return Err(CoreError::custom(
+            "@cordisjs/template config must be a mapping object",
+        ));
+    };
+
+    for (k, v) in entries {
+        match k.as_str() {
+            "limits" => {
+                cfg.limits = parse_template_limits(v, "limits")?;
+            }
+            "render_options" | "renderOptions" => match unwrap_raw_value(v) {
+                ConfigValue::Null => {}
+                ConfigValue::Object(opts) => {
+                    for (ok, ov) in opts {
+                        let sub = format!("{k}.{ok}");
+                        match ok.as_str() {
+                            "nonce" => {
+                                cfg.render_options.nonce =
+                                    if matches!(unwrap_raw_value(ov), ConfigValue::Null) {
+                                        None
+                                    } else {
+                                        Some(parse_string_strict(ov, &sub)?)
+                                    };
+                            }
+                            "error_mode" | "errorMode" => {
+                                let mode = parse_string_strict(ov, &sub)?;
+                                cfg.render_options.error_mode = match mode
+                                    .trim()
+                                    .to_ascii_lowercase()
+                                    .as_str()
+                                {
+                                    "fallback" => ErrorMode::Fallback,
+                                    "strict" => ErrorMode::Strict,
+                                    other => {
+                                        return Err(CoreError::custom(format!(
+                                            "{sub}: expected `fallback` or `strict`, got `{other}`"
+                                        )));
+                                    }
+                                };
+                            }
+                            "boundary_timeout_ms"
+                            | "boundaryTimeoutMs"
+                            | "boundary_timeout"
+                            | "boundaryTimeout" => {
+                                cfg.render_options.boundary_timeout =
+                                    parse_template_timeout_opt(ov, &sub)?;
+                            }
+                            "render_timeout_ms" | "renderTimeoutMs" | "render_timeout"
+                            | "renderTimeout" => {
+                                cfg.render_options.render_timeout =
+                                    parse_template_timeout_opt(ov, &sub)?;
+                            }
+                            unknown => {
+                                return Err(CoreError::custom(format!(
+                                    "{k}: unknown configuration key `{unknown}`"
+                                )));
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    return Err(CoreError::custom(format!(
+                        "{k}: expected a render_options configuration object or null"
+                    )));
+                }
+            },
+            "public_key" | "publicKey" => {
+                cfg.public_key = parse_template_public_key(v, k)?;
+            }
+            "public_key_path" | "publicKeyPath" => match unwrap_raw_value(v) {
+                ConfigValue::Null => {
+                    cfg.public_key = None;
+                }
+                other => {
+                    let path_str = parse_string_strict(other, k)?;
+                    let mut path = PathBuf::from(&path_str);
+                    if path.is_relative()
+                        && let Some(base) = base_dir
+                    {
+                        path = base.join(path);
+                    }
+                    let pk = crate::integrity_cli::load_public_key(&path).map_err(|err| {
+                        CoreError::custom(format!("{k}: failed to load public key: {err}"))
+                    })?;
+                    cfg.public_key = Some(pk);
+                }
+            },
+            unknown => {
+                return Err(CoreError::custom(format!(
+                    "@cordisjs/template: unknown configuration key `{unknown}`"
+                )));
+            }
+        }
+    }
+
+    Ok(cfg)
+}
+
+#[cfg(feature = "template")]
+fn register_template_component(map: &ComponentMap, base_dir: Option<PathBuf>) {
+    let comp = Component::with_config::<ConfigValue, _>(move |ctx, decl| {
+        let cfg = match unwrap_decl_config(&decl) {
+            Some(raw) => parse_template_config_value(raw, base_dir.as_ref())?,
+            None => TemplateConfig::default(),
+        };
+        let service = Arc::new(TemplateService::with_config(cfg));
+        let disposable = ctx.provide(Arc::clone(&service))?;
+        if let Some(bridge) = ctx.get_named::<SsrBridge>(SSR_BRIDGE_SERVICE) {
+            bridge.set_template_service(Arc::clone(&service));
+        }
+        let ctx_for_dispose = ctx.clone();
+        let clear_disposable = ctx.effect(
+            move || {
+                let ctx_for_dispose = ctx_for_dispose.clone();
+                Ok(EffectOutput::sync(move || {
+                    if let Some(bridge) = ctx_for_dispose.get_named::<SsrBridge>(SSR_BRIDGE_SERVICE)
+                    {
+                        bridge.clear_template_renderer();
+                    }
+                    Ok(())
+                }))
+            },
+            Some("@cordisjs/template:ssr-bridge"),
+        )?;
+        Ok(EffectOutput::children(vec![disposable, clear_disposable]))
     })
     .with_name("@cordisjs/template");
     map.register("@cordisjs/template", comp);
