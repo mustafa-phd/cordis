@@ -1,21 +1,45 @@
-mod trace;
-
+use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::fmt;
+use std::fmt::{self, Write as _};
+use std::marker::PhantomData;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use serde::ser::{Error as _, SerializeMap, SerializeSeq, SerializeStruct};
 use serde::{Deserialize, Serialize};
 
-use crate::format::{
-    TextSink, write_bindings_json_into, write_escaped_json_error, write_escaped_json_string,
-    write_js_number,
-};
 use crate::level::LoggerLevel;
 
-pub(crate) use trace::{SyncTraceContextGuard, enter_sync_trace_context, write_hex_lower};
-pub use trace::{TraceContext, current_trace_context, with_sync_trace_context};
-#[cfg(not(target_arch = "wasm32"))]
-pub use trace::{scope_trace_context, spawn_with_trace_context};
+/// Serializes any `Serialize` value to compact JSON using `sonic-rs` on native targets
+/// and `serde_json` on `wasm32`.
+pub(crate) fn to_json_string<T: Serialize + ?Sized>(value: &T) -> Result<String, &'static str> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        sonic_rs::to_string(value).map_err(|_| "unformattable")
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        serde_json::to_string(value).map_err(|_| "unformattable")
+    }
+}
+
+pub(crate) fn write_js_number(out: &mut String, n: f64) {
+    if n.is_nan() {
+        out.push_str("NaN");
+    } else if n.is_infinite() {
+        out.push_str(if n.is_sign_positive() {
+            "Infinity"
+        } else {
+            "-Infinity"
+        });
+    } else if n == 0.0 {
+        out.push('0');
+    } else if n.fract() == 0.0 && n.abs() < 1e20 {
+        let _ = write!(out, "{n:.0}");
+    } else {
+        let _ = write!(out, "{n}");
+    }
+}
 
 /// Severity method name (`error`, `warn`, `info`, `debug`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -57,17 +81,13 @@ impl fmt::Display for LoggerType {
 /// and own enumerable properties.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LogError {
-    /// Optional identity for deduplicating shared causes or cyclic graphs.
     pub id: Option<u64>,
     pub name: String,
     pub message: String,
     pub stack: Option<String>,
     pub cause: Option<Box<LogError>>,
-    /// Non-`None` only for `AggregateError`.
     pub errors: Option<Vec<LogError>>,
-    /// Non-`None` only for `SuppressedError`: `(suppressed, error)`.
     pub suppressed: Option<(Box<LogError>, Box<LogError>)>,
-    /// Own enumerable properties attached to this error object.
     #[serde(default)]
     pub properties: BTreeMap<String, LogValue>,
 }
@@ -106,11 +126,10 @@ impl LogError {
         self
     }
 
-    pub fn with_properties<K, I>(mut self, properties: I) -> Self
-    where
-        K: Into<String>,
-        I: IntoIterator<Item = (K, LogValue)>,
-    {
+    pub fn with_properties<K: Into<String>, I: IntoIterator<Item = (K, LogValue)>>(
+        mut self,
+        properties: I,
+    ) -> Self {
         for (k, v) in properties {
             self.properties.insert(k.into(), v);
         }
@@ -119,27 +138,17 @@ impl LogError {
 
     pub fn aggregate(errors: Vec<LogError>, message: impl Into<String>) -> Self {
         Self {
-            id: None,
             name: "AggregateError".to_string(),
-            message: message.into(),
-            stack: None,
-            cause: None,
             errors: Some(errors),
-            suppressed: None,
-            properties: BTreeMap::new(),
+            ..Self::new(message)
         }
     }
 
     pub fn suppressed(error: LogError, suppressed: LogError, message: impl Into<String>) -> Self {
         Self {
-            id: None,
             name: "SuppressedError".to_string(),
-            message: message.into(),
-            stack: None,
-            cause: None,
-            errors: None,
             suppressed: Some((Box::new(suppressed), Box::new(error))),
-            properties: BTreeMap::new(),
+            ..Self::new(message)
         }
     }
 
@@ -149,11 +158,7 @@ impl LogError {
         {
             return stack.clone();
         }
-        if self.message.is_empty() {
-            self.name.clone()
-        } else {
-            format!("{}: {}", self.name, self.message)
-        }
+        self.to_string()
     }
 }
 
@@ -191,7 +196,7 @@ pub enum LogValue {
     },
     /// Atomic timestamp/date value (ISO-8601 string, never traversed by path redaction).
     Date(String),
-    /// Atomic binary byte buffer (e.g., `Uint8Array` / `ArrayBuffer`, never traversed by path redaction).
+    /// Atomic binary byte buffer (never traversed by path redaction).
     Bytes(Vec<u8>),
 }
 
@@ -200,51 +205,104 @@ impl From<&str> for LogValue {
         Self::String(s.to_string())
     }
 }
-
 impl From<String> for LogValue {
     fn from(s: String) -> Self {
         Self::String(s)
     }
 }
-
 impl From<i64> for LogValue {
     fn from(n: i64) -> Self {
         Self::Int(n)
     }
 }
-
 impl From<f64> for LogValue {
     fn from(n: f64) -> Self {
         Self::Float(n)
     }
 }
-
 impl From<bool> for LogValue {
     fn from(b: bool) -> Self {
         Self::Bool(b)
     }
 }
-
 impl From<LogError> for LogValue {
     fn from(err: LogError) -> Self {
         Self::Error(err)
     }
 }
 
+/// Serde wrapper serializing [`LogValue`] with JSON semantics matching `@cordisjs/logger`.
+pub(crate) struct JsonLogValue<'a>(pub(crate) &'a LogValue);
+
+impl Serialize for JsonLogValue<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            LogValue::Null => serializer.serialize_unit(),
+            LogValue::Bool(b) => serializer.serialize_bool(*b),
+            LogValue::Int(n) => serializer.serialize_i64(*n),
+            LogValue::Float(n) => {
+                if !n.is_finite() {
+                    serializer.serialize_unit()
+                } else if *n == 0.0 {
+                    serializer.serialize_i64(0)
+                } else if n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0 {
+                    serializer.serialize_i64(*n as i64)
+                } else {
+                    serializer.serialize_f64(*n)
+                }
+            }
+            LogValue::BigInt(s) => serializer.collect_str(&format_args!("{s}n")),
+            LogValue::String(s) | LogValue::Date(s) => serializer.serialize_str(s),
+            LogValue::Bytes(bytes) => bytes.serialize(serializer),
+            LogValue::Error(err) => serializer.collect_str(err),
+            LogValue::Circular => serializer.serialize_str("[Circular]"),
+            LogValue::Unformattable => Err(S::Error::custom("unformattable")),
+            LogValue::Array(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(&JsonLogValue(item))?;
+                }
+                seq.end()
+            }
+            LogValue::Object(map) | LogValue::TaggedObject { fields: map, .. } => {
+                JsonBindings(map).serialize(serializer)
+            }
+        }
+    }
+}
+
+pub(crate) struct JsonBindings<'a>(pub(crate) &'a BTreeMap<String, LogValue>);
+
+impl Serialize for JsonBindings<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (k, v) in self.0 {
+            map.serialize_entry(k, &JsonLogValue(v))?;
+        }
+        map.end()
+    }
+}
+
+pub(crate) fn write_bindings_json_or_empty(out: &mut String, map: &BTreeMap<String, LogValue>) {
+    if map.is_empty() {
+        out.push_str("{}");
+        return;
+    }
+    match to_json_string(&JsonBindings(map)) {
+        Ok(json) => out.push_str(&json),
+        Err(_) => out.push_str("{}"),
+    }
+}
+
 impl LogValue {
-    pub fn object<K, I>(fields: I) -> Self
-    where
-        K: Into<String>,
-        I: IntoIterator<Item = (K, LogValue)>,
-    {
+    pub fn object<K: Into<String>, I: IntoIterator<Item = (K, LogValue)>>(fields: I) -> Self {
         Self::Object(fields.into_iter().map(|(k, v)| (k.into(), v)).collect())
     }
 
-    pub fn tagged_object<K, I>(tag: impl Into<String>, fields: I) -> Self
-    where
-        K: Into<String>,
-        I: IntoIterator<Item = (K, LogValue)>,
-    {
+    pub fn tagged_object<K: Into<String>, I: IntoIterator<Item = (K, LogValue)>>(
+        tag: impl Into<String>,
+        fields: I,
+    ) -> Self {
         Self::TaggedObject {
             tag: tag.into(),
             fields: fields.into_iter().map(|(k, v)| (k.into(), v)).collect(),
@@ -276,7 +334,7 @@ impl LogValue {
         out
     }
 
-    pub(crate) fn write_display_into<S: TextSink>(&self, out: &mut S) {
+    pub(crate) fn write_display_into(&self, out: &mut String) {
         match self {
             Self::Null => out.push_str("null"),
             Self::Bool(true) => out.push_str("true"),
@@ -297,9 +355,7 @@ impl LogValue {
                 if tag.is_empty() {
                     out.push_str("[object Object]");
                 } else {
-                    out.push_str("[object ");
-                    out.push_str(tag);
-                    out.push_char(']');
+                    let _ = write!(out, "[object {tag}]");
                 }
             }
             Self::Circular => out.push_str("[Circular]"),
@@ -309,264 +365,96 @@ impl LogValue {
 
     pub fn to_number(&self) -> f64 {
         match self {
-            Self::Null => 0.0,
+            Self::Null | Self::Bool(false) => 0.0,
             Self::Bool(true) => 1.0,
-            Self::Bool(false) => 0.0,
             Self::Int(n) => *n as f64,
             Self::Float(n) => *n,
             Self::BigInt(s) => s.parse::<f64>().unwrap_or(f64::NAN),
             Self::String(s) => {
-                let trimmed = s.trim();
-                if trimmed.is_empty() {
+                let t = s.trim();
+                if t.is_empty() {
                     0.0
                 } else {
-                    trimmed.parse::<f64>().unwrap_or(f64::NAN)
+                    t.parse::<f64>().unwrap_or(f64::NAN)
                 }
             }
             _ => f64::NAN,
         }
     }
 
-    /// Serializes a [`LogValue`] to JSON-like string matching `packages/logger/src/index.ts:L63-L74`.
+    /// Serializes a [`LogValue`] to JSON-like string matching `packages/logger/src/index.ts`.
     pub fn stringify(&self) -> Result<String, &'static str> {
-        let mut out = String::new();
-        self.write_stringify_into(&mut out)?;
-        Ok(out)
+        to_json_string(&JsonLogValue(self))
     }
+}
 
-    pub(crate) fn write_stringify_into<S: TextSink>(
-        &self,
-        out: &mut S,
-    ) -> Result<(), &'static str> {
-        match self {
-            Self::Null => {
-                out.push_str("null");
-                Ok(())
-            }
-            Self::Bool(true) => {
-                out.push_str("true");
-                Ok(())
-            }
-            Self::Bool(false) => {
-                out.push_str("false");
-                Ok(())
-            }
-            Self::Int(n) => {
-                let _ = write!(out, "{n}");
-                Ok(())
-            }
-            Self::Float(n) => {
-                if n.is_finite() {
-                    write_js_number(out, *n);
-                } else {
-                    out.push_str("null");
-                }
-                Ok(())
-            }
-            Self::BigInt(s) => {
-                out.push_char('"');
-                out.push_str(s);
-                out.push_str("n\"");
-                Ok(())
-            }
-            Self::String(s) | Self::Date(s) => {
-                write_escaped_json_string(out, s);
-                Ok(())
-            }
-            Self::Bytes(bytes) => {
-                out.push_char('[');
-                for (idx, b) in bytes.iter().enumerate() {
-                    if idx > 0 {
-                        out.push_char(',');
-                    }
-                    let _ = write!(out, "{b}");
-                }
-                out.push_char(']');
-                Ok(())
-            }
-            Self::Error(err) => {
-                write_escaped_json_error(out, err);
-                Ok(())
-            }
-            Self::Circular => {
-                out.push_str("\"[Circular]\"");
-                Ok(())
-            }
-            Self::Unformattable => Err("unformattable"),
-            Self::Array(items) => {
-                out.push_char('[');
-                for (idx, item) in items.iter().enumerate() {
-                    if idx > 0 {
-                        out.push_char(',');
-                    }
-                    item.write_stringify_into(out)?;
-                }
-                out.push_char(']');
-                Ok(())
-            }
-            Self::Object(map) | Self::TaggedObject { fields: map, .. } => {
-                write_bindings_json_into(out, map)
-            }
-        }
-    }
+fn deserialize_arc_str<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Arc<str>, D::Error> {
+    String::deserialize(d).map(Arc::from)
+}
+
+fn deserialize_arc_bindings<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Arc<BTreeMap<String, LogValue>>, D::Error> {
+    BTreeMap::<String, LogValue>::deserialize(d).map(Arc::new)
 }
 
 /// Structured log record emitted by [`crate::Logger`] and delivered to exporters.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Message {
-    /// Monotonically increasing sequence number assigned on dispatch.
     pub sn: u64,
-    /// Dispatch timestamp in milliseconds since the Unix epoch.
     pub ts: u64,
-    /// Logger name.
+    #[serde(deserialize_with = "deserialize_arc_str")]
     pub name: Arc<str>,
-    /// Severity method name.
+    #[serde(rename = "type")]
     pub kind: LoggerType,
-    /// Numeric severity level (`LoggerLevel`).
     pub level: u8,
-    /// Raw arguments passed to the log call.
     pub args: Vec<LogValue>,
-    /// Optional originating fiber identifier.
     pub fiber: Option<String>,
-    /// Structured key-value bindings inherited from parent and child loggers.
+    #[serde(default, deserialize_with = "deserialize_arc_bindings")]
     pub bindings: Arc<BTreeMap<String, LogValue>>,
-    /// Optional W3C trace identifier (32 lowercase hex characters).
+    #[serde(default)]
     pub trace_id: Option<String>,
-    /// Optional W3C span identifier (16 lowercase hex characters).
+    #[serde(default)]
     pub span_id: Option<String>,
-    /// Optional W3C trace flags byte.
+    #[serde(default)]
     pub trace_flags: Option<u8>,
 }
 
-#[derive(Serialize)]
-struct MessageHumanRef<'a> {
-    sn: u64,
-    ts: u64,
-    name: &'a str,
-    #[serde(rename = "type")]
-    kind: LoggerType,
-    level: u8,
-    args: &'a [LogValue],
-    fiber: &'a Option<String>,
-    bindings: &'a BTreeMap<String, LogValue>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    trace_id: &'a Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    span_id: &'a Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    trace_flags: &'a Option<u8>,
-}
-
-#[derive(Serialize)]
-struct MessageBinaryRef<'a> {
-    sn: u64,
-    ts: u64,
-    name: &'a str,
-    #[serde(rename = "type")]
-    kind: LoggerType,
-    level: u8,
-    args: &'a [LogValue],
-    fiber: &'a Option<String>,
-    bindings: &'a BTreeMap<String, LogValue>,
-    trace_id: &'a Option<String>,
-    span_id: &'a Option<String>,
-    trace_flags: &'a Option<u8>,
-}
-
-#[derive(Deserialize)]
-struct MessageWire {
-    sn: u64,
-    ts: u64,
-    name: String,
-    #[serde(rename = "type")]
-    kind: LoggerType,
-    level: u8,
-    args: Vec<LogValue>,
-    fiber: Option<String>,
-    #[serde(default)]
-    bindings: BTreeMap<String, LogValue>,
-    #[serde(default)]
-    trace_id: Option<String>,
-    #[serde(default)]
-    span_id: Option<String>,
-    #[serde(default)]
-    trace_flags: Option<u8>,
-}
-
-#[derive(Deserialize)]
-struct LegacyMessageWire {
-    sn: u64,
-    ts: u64,
-    name: String,
-    #[serde(rename = "type")]
-    kind: LoggerType,
-    level: u8,
-    args: Vec<LogValue>,
-    fiber: Option<String>,
-    #[serde(default)]
-    bindings: BTreeMap<String, LogValue>,
-}
-
 impl Serialize for Message {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        if serializer.is_human_readable() {
-            MessageHumanRef {
-                sn: self.sn,
-                ts: self.ts,
-                name: &self.name,
-                kind: self.kind,
-                level: self.level,
-                args: &self.args,
-                fiber: &self.fiber,
-                bindings: &self.bindings,
-                trace_id: &self.trace_id,
-                span_id: &self.span_id,
-                trace_flags: &self.trace_flags,
-            }
-            .serialize(serializer)
-        } else {
-            MessageBinaryRef {
-                sn: self.sn,
-                ts: self.ts,
-                name: &self.name,
-                kind: self.kind,
-                level: self.level,
-                args: &self.args,
-                fiber: &self.fiber,
-                bindings: &self.bindings,
-                trace_id: &self.trace_id,
-                span_id: &self.span_id,
-                trace_flags: &self.trace_flags,
-            }
-            .serialize(serializer)
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let human = serializer.is_human_readable();
+        let mut s = serializer.serialize_struct("Message", 11)?;
+        s.serialize_field("sn", &self.sn)?;
+        s.serialize_field("ts", &self.ts)?;
+        s.serialize_field("name", self.name.as_ref())?;
+        s.serialize_field("type", &self.kind)?;
+        s.serialize_field("level", &self.level)?;
+        s.serialize_field("args", &self.args)?;
+        s.serialize_field("fiber", &self.fiber)?;
+        s.serialize_field("bindings", self.bindings.as_ref())?;
+        if !human || self.trace_id.is_some() {
+            s.serialize_field("trace_id", &self.trace_id)?;
         }
+        if !human || self.span_id.is_some() {
+            s.serialize_field("span_id", &self.span_id)?;
+        }
+        if !human || self.trace_flags.is_some() {
+            s.serialize_field("trace_flags", &self.trace_flags)?;
+        }
+        s.end()
     }
 }
 
-impl<'de> Deserialize<'de> for Message {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let wire = MessageWire::deserialize(deserializer)?;
-        Ok(Self {
-            sn: wire.sn,
-            ts: wire.ts,
-            name: Arc::from(wire.name),
-            kind: wire.kind,
-            level: wire.level,
-            args: wire.args,
-            fiber: wire.fiber,
-            bindings: Arc::new(wire.bindings),
-            trace_id: wire.trace_id,
-            span_id: wire.span_id,
-            trace_flags: wire.trace_flags,
-        })
-    }
-}
+type LegacyMessageTuple = (
+    u64,
+    u64,
+    String,
+    LoggerType,
+    u8,
+    Vec<LogValue>,
+    Option<String>,
+    BTreeMap<String, LogValue>,
+);
 
 impl Message {
     /// Encodes this message using compact `postcard` binary serialization.
@@ -575,21 +463,22 @@ impl Message {
     }
 
     /// Decodes a [`Message`] from `postcard` binary bytes, falling back to legacy
-    /// payloads encoded without trace context fields.
+    /// 8-field payloads encoded without trace context fields.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
         match postcard::from_bytes::<Self>(bytes) {
             Ok(msg) => Ok(msg),
             Err(postcard::Error::DeserializeUnexpectedEnd) => {
-                let legacy: LegacyMessageWire = postcard::from_bytes(bytes)?;
+                let (sn, ts, name, kind, level, args, fiber, bindings): LegacyMessageTuple =
+                    postcard::from_bytes(bytes)?;
                 Ok(Self {
-                    sn: legacy.sn,
-                    ts: legacy.ts,
-                    name: Arc::from(legacy.name),
-                    kind: legacy.kind,
-                    level: legacy.level,
-                    args: legacy.args,
-                    fiber: legacy.fiber,
-                    bindings: Arc::new(legacy.bindings),
+                    sn,
+                    ts,
+                    name: Arc::from(name),
+                    kind,
+                    level,
+                    args,
+                    fiber,
+                    bindings: Arc::new(bindings),
                     trace_id: None,
                     span_id: None,
                     trace_flags: None,
@@ -597,5 +486,200 @@ impl Message {
             }
             Err(err) => Err(err),
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// W3C Trace Context
+// ---------------------------------------------------------------------------
+
+static NEXT_SPAN_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_nonzero_span_id(parent: [u8; 8]) -> [u8; 8] {
+    loop {
+        let raw = NEXT_SPAN_ID.fetch_add(1, Ordering::Relaxed);
+        if raw != 0 {
+            let bytes = raw.to_be_bytes();
+            if bytes != parent {
+                return bytes;
+            }
+        }
+    }
+}
+
+const fn decode_lower_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    }
+}
+
+fn decode_lower_hex_byte(hi: u8, lo: u8) -> Option<u8> {
+    Some((decode_lower_hex_nibble(hi)? << 4) | decode_lower_hex_nibble(lo)?)
+}
+
+pub(crate) fn write_hex_lower(out: &mut String, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+}
+
+/// Compact W3C Trace Context identifier triple (`trace_id`, `span_id`, `trace_flags`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TraceContext {
+    pub trace_id: [u8; 16],
+    pub span_id: [u8; 8],
+    pub trace_flags: u8,
+}
+
+impl TraceContext {
+    pub const fn new(trace_id: [u8; 16], span_id: [u8; 8], trace_flags: u8) -> Self {
+        Self {
+            trace_id,
+            span_id,
+            trace_flags,
+        }
+    }
+
+    pub const fn is_sampled(&self) -> bool {
+        (self.trace_flags & 0x01) != 0
+    }
+
+    pub fn trace_id_hex(&self) -> String {
+        let mut out = String::with_capacity(32);
+        write_hex_lower(&mut out, &self.trace_id);
+        out
+    }
+
+    pub fn span_id_hex(&self) -> String {
+        let mut out = String::with_capacity(16);
+        write_hex_lower(&mut out, &self.span_id);
+        out
+    }
+
+    pub fn trace_flags_hex(&self) -> String {
+        let mut out = String::with_capacity(2);
+        write_hex_lower(&mut out, &[self.trace_flags]);
+        out
+    }
+
+    /// Parses a fixed-length 55-byte W3C `traceparent` header (`00-<32hex>-<16hex>-<2hex>`).
+    pub fn parse_traceparent(header: &str) -> Option<Self> {
+        let b = header.as_bytes();
+        if b.len() != 55 || b[2] != b'-' || b[35] != b'-' || b[52] != b'-' {
+            return None;
+        }
+        if decode_lower_hex_byte(b[0], b[1])? == 0xff {
+            return None;
+        }
+        let mut trace_id = [0u8; 16];
+        for (i, slot) in trace_id.iter_mut().enumerate() {
+            *slot = decode_lower_hex_byte(b[3 + i * 2], b[4 + i * 2])?;
+        }
+        let mut span_id = [0u8; 8];
+        for (i, slot) in span_id.iter_mut().enumerate() {
+            *slot = decode_lower_hex_byte(b[36 + i * 2], b[37 + i * 2])?;
+        }
+        if trace_id == [0u8; 16] || span_id == [0u8; 8] {
+            return None;
+        }
+        Some(Self {
+            trace_id,
+            span_id,
+            trace_flags: decode_lower_hex_byte(b[53], b[54])?,
+        })
+    }
+
+    /// Derives a child [`TraceContext`] with a fresh, non-zero 8-byte `span_id`.
+    pub fn child_span(&self) -> Self {
+        Self {
+            trace_id: self.trace_id,
+            span_id: next_nonzero_span_id(self.span_id),
+            trace_flags: self.trace_flags,
+        }
+    }
+
+    pub fn to_traceparent(&self) -> String {
+        let mut out = String::with_capacity(55);
+        out.push_str("00-");
+        write_hex_lower(&mut out, &self.trace_id);
+        out.push('-');
+        write_hex_lower(&mut out, &self.span_id);
+        out.push('-');
+        write_hex_lower(&mut out, &[self.trace_flags]);
+        out
+    }
+}
+
+thread_local! {
+    static SYNC_TRACE_CONTEXT: RefCell<Option<TraceContext>> = const { RefCell::new(None) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+tokio::task_local! {
+    static ASYNC_TRACE_CONTEXT: TraceContext;
+}
+
+pub(crate) struct SyncTraceContextGuard {
+    prev: Option<TraceContext>,
+    _not_send_sync: PhantomData<*const ()>,
+}
+
+impl Drop for SyncTraceContextGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        SYNC_TRACE_CONTEXT.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                *guard = prev;
+            }
+        });
+    }
+}
+
+pub(crate) fn enter_sync_trace_context(ctx: TraceContext) -> SyncTraceContextGuard {
+    let prev = SYNC_TRACE_CONTEXT.with(|cell| {
+        cell.try_borrow_mut()
+            .ok()
+            .and_then(|mut guard| guard.replace(ctx))
+    });
+    SyncTraceContextGuard {
+        prev,
+        _not_send_sync: PhantomData,
+    }
+}
+
+pub fn with_sync_trace_context<R>(ctx: TraceContext, f: impl FnOnce() -> R) -> R {
+    let _guard = enter_sync_trace_context(ctx);
+    f()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn scope_trace_context<F: std::future::Future>(ctx: TraceContext, fut: F) -> F::Output {
+    ASYNC_TRACE_CONTEXT.scope(ctx, fut).await
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn spawn_with_trace_context<F>(ctx: TraceContext, fut: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    tokio::spawn(scope_trace_context(ctx, fut))
+}
+
+pub fn current_trace_context() -> Option<TraceContext> {
+    if let Some(ctx) = SYNC_TRACE_CONTEXT.with(|cell| cell.try_borrow().ok().and_then(|g| *g)) {
+        return Some(ctx);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        ASYNC_TRACE_CONTEXT.try_with(|ctx| *ctx).ok()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
     }
 }

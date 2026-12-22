@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use sonic_rs::JsonValueTrait;
 
-use cordis_logger::__internal::{SCRATCH_MAX_CAPACITY, acquire_byte_buffer, acquire_format_buffer};
 use cordis_logger::{
     ExportOutcome, Exporter, ExporterConfig, FileExporter, FileExporterConfig, LogValue,
     LoggerService, LoggerType, Message, OutputFormat, RedactConfig, RotationPolicy, redact_message,
@@ -565,12 +564,10 @@ fn postcard_in_place_framing_is_byte_identical_to_to_postcard() {
 }
 
 #[test]
-fn file_exporter_recycles_buffers_with_bounded_capacity() {
-    use std::collections::HashSet;
-
-    let dir = TempDir::new("recycle-bounded");
-    let json_path = dir.path().join("recycle.ndjson");
-    let postcard_path = dir.path().join("recycle.bin");
+fn file_exporter_handles_steady_state_and_oversized_records() {
+    let dir = TempDir::new("steady-oversized");
+    let json_path = dir.path().join("records.ndjson");
+    let postcard_path = dir.path().join("records.bin");
 
     let json_exporter =
         FileExporter::new(FileExporterConfig::new(&json_path).with_format(OutputFormat::Json))
@@ -583,10 +580,10 @@ fn file_exporter_recycles_buffers_with_bounded_capacity() {
     let msg = Message {
         sn: 1,
         ts: 1_700_000_040_000,
-        name: Arc::from("pool"),
+        name: Arc::from("steady"),
         kind: LoggerType::Info,
         level: 2,
-        args: vec!["steady-state recycled record".into()],
+        args: vec!["steady-state record".into()],
         fiber: None,
         bindings: Default::default(),
         trace_id: None,
@@ -594,76 +591,25 @@ fn file_exporter_recycles_buffers_with_bounded_capacity() {
         trace_flags: None,
     };
 
-    // Warm up TLS sender cache and recycler registration for both writers.
-    for _ in 0..4 {
+    for _ in 0..32 {
         assert_eq!(
             json_exporter.export_pre_redacted(&msg),
             ExportOutcome::Delivered
         );
-        json_exporter.flush();
         assert_eq!(
             postcard_exporter.export_pre_redacted(&msg),
             ExportOutcome::Delivered
         );
-        postcard_exporter.flush();
     }
 
-    // Steady-state JSON buffer pointer reuse across cycles.
-    let mut seen_ptrs = HashSet::new();
-    let mut reuse_hits = 0usize;
-    for _ in 0..32 {
-        let (mut buf, recycler_id) = acquire_format_buffer();
-        assert_ne!(recycler_id, 0);
-        if !seen_ptrs.insert(buf.as_ptr() as usize) {
-            reuse_hits += 1;
-        }
-        json_exporter.render_pre_redacted_into(&msg, &mut buf);
-        buf.push('\n');
-        assert_eq!(
-            json_exporter.enqueue_raw(buf.into_bytes(), msg.ts, msg.sn, false, recycler_id),
-            ExportOutcome::Delivered
-        );
-        json_exporter.flush();
-    }
-    assert!(
-        reuse_hits >= 28,
-        "expected steady-state JSON buffer reuse, got {reuse_hits} hits across {} unique pointers",
-        seen_ptrs.len()
-    );
-
-    // Steady-state Postcard buffer pointer reuse across cycles.
-    let mut postcard_ptrs = HashSet::new();
-    let mut postcard_hits = 0usize;
-    for _ in 0..32 {
-        let (mut buf, recycler_id) = acquire_byte_buffer();
-        assert_ne!(recycler_id, 0);
-        if !postcard_ptrs.insert(buf.as_ptr() as usize) {
-            postcard_hits += 1;
-        }
-        buf.extend_from_slice(&[0u8; 4]);
-        let mut frame = postcard::to_extend(&msg, buf).expect("postcard encode");
-        let len = u32::try_from(frame.len() - 4).expect("fits u32");
-        frame[..4].copy_from_slice(&len.to_be_bytes());
-        assert_eq!(
-            postcard_exporter.enqueue_raw(frame, msg.ts, msg.sn, false, recycler_id),
-            ExportOutcome::Delivered
-        );
-        postcard_exporter.flush();
-    }
-    assert!(
-        postcard_hits >= 28,
-        "expected steady-state Postcard buffer reuse, got {postcard_hits} hits across {} unique pointers",
-        postcard_ptrs.len()
-    );
-
-    // Oversized record must be shrunk to <= SCRATCH_MAX_CAPACITY when returned to the pool.
+    let huge_payload = "x".repeat(32 * 1024);
     let huge_msg = Message {
         sn: 2,
         ts: 1_700_000_040_001,
-        name: Arc::from("pool"),
+        name: Arc::from("steady"),
         kind: LoggerType::Info,
         level: 2,
-        args: vec!["x".repeat(SCRATCH_MAX_CAPACITY * 2).into()],
+        args: vec![huge_payload.clone().into()],
         fiber: None,
         bindings: Default::default(),
         trace_id: None,
@@ -671,19 +617,44 @@ fn file_exporter_recycles_buffers_with_bounded_capacity() {
         trace_flags: None,
     };
     assert_eq!(
+        json_exporter.export_pre_redacted(&huge_msg),
+        ExportOutcome::Delivered
+    );
+    assert_eq!(
         postcard_exporter.export_pre_redacted(&huge_msg),
         ExportOutcome::Delivered
     );
+
+    json_exporter.flush();
     postcard_exporter.flush();
 
-    // Drain returned buffers from the pool and verify none exceed SCRATCH_MAX_CAPACITY.
-    for _ in 0..8 {
-        let (buf, _) = acquire_byte_buffer();
-        assert!(
-            buf.capacity() <= SCRATCH_MAX_CAPACITY,
-            "recycled buffer capacity {} exceeded SCRATCH_MAX_CAPACITY {}",
-            buf.capacity(),
-            SCRATCH_MAX_CAPACITY
+    let json_lines: Vec<String> = fs::read_to_string(&json_path)
+        .expect("read json log")
+        .lines()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(json_lines.len(), 33);
+    let last_json: sonic_rs::Value =
+        sonic_rs::from_str(&json_lines[32]).expect("oversized record should be valid JSON");
+    assert_eq!(last_json["name"].as_str(), Some("steady"));
+    assert!(
+        last_json["msg"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("xxxx") && s.len() >= 1024)
+    );
+
+    let raw_postcard = fs::read(&postcard_path).expect("read postcard log");
+    let mut offset = 0usize;
+    let mut decoded = Vec::new();
+    while offset < raw_postcard.len() {
+        let len = u32::from_be_bytes(raw_postcard[offset..offset + 4].try_into().unwrap()) as usize;
+        offset += 4;
+        decoded.push(
+            Message::from_postcard(&raw_postcard[offset..offset + len])
+                .expect("frame should decode"),
         );
+        offset += len;
     }
+    assert_eq!(decoded.len(), 33);
+    assert_eq!(decoded[32].args, vec![LogValue::String(huge_payload)]);
 }
