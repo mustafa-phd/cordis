@@ -1,12 +1,10 @@
-//! Bounded `postcard` codec, base64 island props, fragment envelopes, and Vite asset manifest.
+//! Bounded `postcard` codec, base64 island props, and fragment envelopes.
 
 use crate::escape::{sanitize_html_fragment, sanitize_url_attr};
 use crate::{Html, SsrError, fragment, h, raw, style};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::collections::{HashMap, HashSet};
 
 pub const DEFAULT_MAX_ISLAND_PROPS_BYTES: usize = 1024 * 1024;
-pub const DEFAULT_MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 pub fn decode_postcard<T: DeserializeOwned>(b: &[u8], max: usize) -> Result<T, SsrError> {
@@ -120,94 +118,5 @@ impl FragmentResponse {
             let hd = self.head.into_iter().map(HeadElement::into_html).collect();
             fragment([Html::Head(hd), body])
         })
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct AssetEntry {
-    pub file: String,
-    pub css: Vec<String>,
-    pub imports: Vec<String>,
-}
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AssetManifest {
-    pub entries: HashMap<String, AssetEntry>,
-    pub base: String,
-}
-impl AssetManifest {
-    pub fn from_json(bytes: impl AsRef<[u8]>) -> Result<Self, SsrError> {
-        let b = bytes.as_ref();
-        if b.len() > DEFAULT_MAX_MANIFEST_BYTES {
-            return Err(SsrError::Codec("manifest too large".into()));
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        let entries = sonic_rs::from_slice(b).map_err(|e| SsrError::Codec(e.to_string()))?;
-        #[cfg(target_arch = "wasm32")]
-        let entries = serde_json::from_slice(b).map_err(|e| SsrError::Codec(e.to_string()))?;
-        Ok(Self {
-            entries,
-            base: "/".into(),
-        })
-    }
-    pub fn resolve_url(&self, path: &str) -> String {
-        let t = path.trim_start_matches(|c: char| (c as u32) <= 0x20);
-        let abs = t
-            .find([':', '/', '?', '#'])
-            .is_some_and(|i| t.as_bytes()[i] == b':');
-        if self.base.is_empty() || abs {
-            return path.to_owned();
-        }
-        format!(
-            "{}/{}",
-            self.base.trim_end_matches('/'),
-            path.trim_start_matches('/')
-        )
-    }
-    pub fn resolve_entries<'m, 'k>(&'m self, keys: impl IntoIterator<Item = &'k str>) -> Vec<Html> {
-        let mut seen = HashSet::<(u8, &'m str)>::new();
-        let (mut b, mut st): ([Vec<&'m str>; 3], Vec<(&'m AssetEntry, bool)>) = Default::default();
-        for k in keys {
-            let Some((sk, e)) = self.entries.get_key_value(k) else {
-                continue;
-            };
-            if !e.file.is_empty() && seen.insert((2, &e.file)) {
-                b[2].push(&e.file);
-            }
-            if seen.insert((3, sk)) {
-                st.push((e, true));
-            }
-            while let Some((c, root)) = st.pop() {
-                for f in &c.css {
-                    if !f.is_empty() && seen.insert((0, f)) {
-                        b[0].push(f);
-                    }
-                }
-                if !root && !c.file.is_empty() && seen.insert((1, &c.file)) {
-                    b[1].push(&c.file);
-                }
-                for imp in c.imports.iter().rev() {
-                    if let Some((ik, ie)) = self.entries.get_key_value(imp.as_str())
-                        && seen.insert((3, ik))
-                    {
-                        st.push((ie, false));
-                    }
-                }
-            }
-        }
-        let specs = [
-            ("link", "rel", "stylesheet", "href"),
-            ("link", "rel", "modulepreload", "href"),
-            ("script", "type", "module", "src"),
-        ];
-        b.into_iter()
-            .zip(specs)
-            .flat_map(|(xs, (t, a, v, k))| {
-                xs.into_iter().map(move |p| {
-                    let u = sanitize_url_attr(&self.resolve_url(p)).into_owned();
-                    h(t).attr(a, v).attr(k, u)
-                })
-            })
-            .collect()
     }
 }

@@ -6,7 +6,6 @@ mod codec_bounds;
 mod escape_and_html;
 mod escape_unit;
 mod head_and_fragments;
-mod manifest_and_preloads;
 mod sanitize_fragment;
 mod stream_write;
 #[cfg(not(target_arch = "wasm32"))]

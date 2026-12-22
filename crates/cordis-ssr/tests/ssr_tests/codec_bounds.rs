@@ -1,9 +1,6 @@
-use std::collections::HashMap;
-
 use cordis_ssr::{
-    AssetEntry, AssetManifest, DEFAULT_MAX_ISLAND_PROPS_BYTES, DEFAULT_MAX_MANIFEST_BYTES,
-    FragmentBody, FragmentRequest, FragmentResponse, SsrError, decode_island_props,
-    decode_postcard, encode_island_props,
+    DEFAULT_MAX_ISLAND_PROPS_BYTES, FragmentBody, FragmentRequest, FragmentResponse, SsrError,
+    decode_island_props, decode_postcard, encode_island_props,
 };
 
 const MAX_FRAGMENT_BYTES: usize = 4 * 1024 * 1024;
@@ -180,59 +177,4 @@ fn fragment_request_and_response_enforce_size_and_trailing_byte_limits() {
     let err = decode_postcard::<FragmentResponse>(&trailing_res, MAX_FRAGMENT_BYTES)
         .expect_err("fragment response with trailing bytes must fail");
     assert!(matches!(err, SsrError::Codec(ref msg) if msg.contains("trailing")));
-}
-
-#[test]
-fn asset_manifest_enforces_json_and_postcard_size_and_trailing_byte_limits() {
-    let mut exact_json = String::with_capacity(DEFAULT_MAX_MANIFEST_BYTES);
-    exact_json.push('{');
-    exact_json.extend(std::iter::repeat_n(' ', DEFAULT_MAX_MANIFEST_BYTES - 2));
-    exact_json.push('}');
-    assert_eq!(exact_json.len(), DEFAULT_MAX_MANIFEST_BYTES);
-
-    let from_str =
-        AssetManifest::from_json(&exact_json).expect("exact-limit JSON str must succeed");
-    assert!(from_str.entries.is_empty());
-    let from_bytes = AssetManifest::from_json(exact_json.as_bytes())
-        .expect("exact-limit JSON bytes must succeed");
-    assert!(from_bytes.entries.is_empty());
-
-    let mut over_json = String::with_capacity(DEFAULT_MAX_MANIFEST_BYTES + 1);
-    over_json.push('{');
-    over_json.extend(std::iter::repeat_n(' ', DEFAULT_MAX_MANIFEST_BYTES - 1));
-    over_json.push('}');
-    assert_eq!(over_json.len(), DEFAULT_MAX_MANIFEST_BYTES + 1);
-
-    assert!(matches!(
-        AssetManifest::from_json(&over_json),
-        Err(SsrError::Codec(_))
-    ));
-    assert!(matches!(
-        AssetManifest::from_json(over_json.as_bytes()),
-        Err(SsrError::Codec(_))
-    ));
-
-    let oversized_postcard = vec![0u8; DEFAULT_MAX_MANIFEST_BYTES + 1];
-    assert!(matches!(
-        decode_postcard::<AssetManifest>(&oversized_postcard, DEFAULT_MAX_MANIFEST_BYTES),
-        Err(SsrError::Codec(_))
-    ));
-
-    let mut entries = HashMap::new();
-    entries.insert(
-        "src/main.ts".to_owned(),
-        AssetEntry {
-            file: "assets/main.js".to_owned(),
-            ..AssetEntry::default()
-        },
-    );
-    let manifest = AssetManifest {
-        entries,
-        base: "/".into(),
-    };
-    let mut encoded = postcard::to_allocvec(&manifest).expect("encode manifest");
-    encoded.push(0xFF);
-    let err_trailing = decode_postcard::<AssetManifest>(&encoded, DEFAULT_MAX_MANIFEST_BYTES)
-        .expect_err("manifest postcard payload with trailing bytes must fail");
-    assert!(matches!(err_trailing, SsrError::Codec(ref msg) if msg.contains("trailing")));
 }
