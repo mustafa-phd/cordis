@@ -1,7 +1,7 @@
 //! Deterministic, zero-regex polyglot toolchain auto-detection, preset command synthesis,
 //! and per-toolchain watch extension/filename sets.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
 use sonic_rs::JsonValueTrait;
@@ -70,7 +70,7 @@ pub fn preset_build_command(
     output_path: &Path,
     target: &str,
     release: bool,
-) -> (Vec<String>, Option<PathBuf>) {
+) -> Result<(Vec<String>, Option<PathBuf>), BuildError> {
     let (mut steps, artifact) = preset_build_steps(
         toolchain,
         source_dir,
@@ -78,8 +78,8 @@ pub fn preset_build_command(
         target,
         release,
         DEFAULT_WIT_WORLD,
-    );
-    (steps.pop().unwrap_or_default(), artifact)
+    )?;
+    Ok((steps.pop().unwrap_or_default(), artifact))
 }
 
 /// Synthesizes an ordered sequence of direct `tokio::process::Command` argv vectors (never a
@@ -91,7 +91,7 @@ pub fn preset_build_steps(
     target: &str,
     release: bool,
     world: &str,
-) -> (Vec<Vec<String>>, Option<PathBuf>) {
+) -> Result<(Vec<Vec<String>>, Option<PathBuf>), BuildError> {
     let output_str = output_path.to_string_lossy().into_owned();
     match toolchain {
         PluginToolchain::Auto | PluginToolchain::Rust => {
@@ -107,7 +107,7 @@ pub fn preset_build_steps(
             if source_dir.join("Cargo.lock").is_file() {
                 argv.push("--locked".to_string());
             }
-            (vec![argv], None)
+            Ok((vec![argv], None))
         }
         PluginToolchain::Go => {
             let wit_path = probe_wit_path(source_dir);
@@ -139,7 +139,7 @@ pub fn preset_build_steps(
             argv.push(output_str);
             argv.push(".".to_string());
             steps.push(argv);
-            (steps, None)
+            Ok((steps, None))
         }
         PluginToolchain::Python => {
             let wit_path = probe_wit_path(source_dir);
@@ -155,10 +155,10 @@ pub fn preset_build_steps(
                 "-o".to_string(),
                 output_str,
             ];
-            (vec![argv], None)
+            Ok((vec![argv], None))
         }
         PluginToolchain::Js => {
-            let entry = probe_js_entry(source_dir);
+            let entry = validate_rel_path(&probe_js_entry(source_dir), "JavaScript entry file")?;
             let wit_path = probe_wit_path(source_dir);
             let argv = vec![
                 "jco".to_string(),
@@ -171,12 +171,12 @@ pub fn preset_build_steps(
                 "-o".to_string(),
                 output_str,
             ];
-            (vec![argv], None)
+            Ok((vec![argv], None))
         }
         PluginToolchain::Ts => {
             let wit_path = probe_wit_path(source_dir);
-            let js_entry = probe_ts_entry(source_dir);
-            let transpile_step = synthesize_ts_transpile_step(source_dir);
+            let js_entry = probe_ts_entry(source_dir)?;
+            let transpile_step = synthesize_ts_transpile_step(source_dir)?;
             let componentize_step = vec![
                 "jco".to_string(),
                 "componentize".to_string(),
@@ -188,7 +188,7 @@ pub fn preset_build_steps(
                 "-o".to_string(),
                 output_str,
             ];
-            (vec![transpile_step, componentize_step], None)
+            Ok((vec![transpile_step, componentize_step], None))
         }
         PluginToolchain::C => synthesize_c_family_steps(
             "clang",
@@ -219,7 +219,8 @@ fn synthesize_c_family_steps(
     target: &str,
     release: bool,
     world: &str,
-) -> (Vec<Vec<String>>, Option<PathBuf>) {
+) -> Result<(Vec<Vec<String>>, Option<PathBuf>), BuildError> {
+    let safe_entry = validate_rel_path(&entry, "C/C++ source entry")?;
     let wit_path = probe_wit_path(source_dir);
     let world_c_stem = world.replace('-', "_");
     let opt_flag = if release { "-O2" } else { "-O0" };
@@ -238,13 +239,13 @@ fn synthesize_c_family_steps(
         opt_flag.to_string(),
         "-mexec-model=reactor".to_string(),
         "-Igen".to_string(),
-        entry,
+        format!("./{safe_entry}"),
         format!("gen/{world_c_stem}.c"),
         format!("gen/{world_c_stem}_component_type.o"),
         "-o".to_string(),
         output_str.to_string(),
     ];
-    (vec![bindgen_step, compile_step], None)
+    Ok((vec![bindgen_step, compile_step], None))
 }
 
 /// Returns an actionable installation/configuration hint when a preset compiler binary is missing.
@@ -410,41 +411,127 @@ fn probe_js_entry(source_dir: &Path) -> String {
     "index.js".to_string()
 }
 
-fn read_tsconfig_dirs(source_dir: &Path) -> (String, Option<String>) {
+fn read_tsconfig_dirs(source_dir: &Path) -> Result<(String, Option<String>), BuildError> {
     let default_out = "dist".to_string();
     let tsconfig_path = source_dir.join("tsconfig.json");
     let Ok(raw) = std::fs::read_to_string(&tsconfig_path) else {
-        return (default_out, None);
+        return Ok((default_out, None));
     };
     let Ok(val) = sonic_rs::from_str::<sonic_rs::Value>(&raw) else {
-        return (default_out, None);
+        return Ok((default_out, None));
     };
     let Some(opts) = val.get("compilerOptions") else {
-        return (default_out, None);
+        return Ok((default_out, None));
     };
-    let out_dir = opts
-        .get("outDir")
-        .and_then(|v| v.as_str())
-        .map(normalize_rel_dir)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(default_out);
-    let root_dir = opts
-        .get("rootDir")
-        .and_then(|v| v.as_str())
-        .map(normalize_rel_dir)
-        .filter(|s| !s.is_empty());
-    (out_dir, root_dir)
+    let out_dir = match opts.get("outDir") {
+        Some(v) if !v.is_null() => {
+            let raw_dir = v.as_str().ok_or_else(|| {
+                BuildError::Config(
+                    "invalid tsconfig.json `compilerOptions.outDir`: expected a relative path string"
+                        .to_string(),
+                )
+            })?;
+            validate_rel_path(raw_dir, "tsconfig.json `compilerOptions.outDir`")?
+        }
+        _ => default_out,
+    };
+    let root_dir = match opts.get("rootDir") {
+        Some(v) if !v.is_null() => {
+            let raw_dir = v.as_str().ok_or_else(|| {
+                BuildError::Config(
+                    "invalid tsconfig.json `compilerOptions.rootDir`: expected a relative path string"
+                        .to_string(),
+                )
+            })?;
+            Some(validate_rel_path(
+                raw_dir,
+                "tsconfig.json `compilerOptions.rootDir`",
+            )?)
+        }
+        _ => None,
+    };
+    Ok((out_dir, root_dir))
 }
 
-fn normalize_rel_dir(raw: &str) -> String {
-    let mut s = raw.trim().replace('\\', "/");
+fn validate_rel_path(raw: &str, label: &str) -> Result<String, BuildError> {
+    if raw.bytes().any(|b| b == 0) {
+        return Err(BuildError::Config(format!(
+            "invalid {label}: path must not contain NUL bytes"
+        )));
+    }
+
+    let normalized = raw.trim().replace('\\', "/");
+    if normalized.starts_with('/') {
+        return Err(BuildError::Config(format!(
+            "invalid {label} {raw:?}: absolute paths are not allowed"
+        )));
+    }
+
+    let mut s = normalized.as_str();
     while let Some(rest) = s.strip_prefix("./") {
-        s = rest.to_string();
+        s = rest;
     }
     while let Some(rest) = s.strip_suffix('/') {
-        s = rest.to_string();
+        s = rest;
     }
-    s
+
+    if s.is_empty() || s.split('/').any(str::is_empty) {
+        return Err(BuildError::Config(format!(
+            "invalid {label} {raw:?}: path must be a non-empty relative path without empty segments"
+        )));
+    }
+
+    let mut saw_any = false;
+    for (idx, comp) in Path::new(s).components().enumerate() {
+        match comp {
+            Component::Normal(seg) => {
+                let Some(seg_str) = seg.to_str() else {
+                    return Err(BuildError::Config(format!(
+                        "invalid {label} {raw:?}: path contains non-UTF-8 segment"
+                    )));
+                };
+                if idx == 0 {
+                    if seg_str.starts_with('-') || seg_str.starts_with('@') {
+                        return Err(BuildError::Config(format!(
+                            "invalid {label} {raw:?}: path must not start with '-' or '@'"
+                        )));
+                    }
+                    let bytes = seg_str.as_bytes();
+                    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                        return Err(BuildError::Config(format!(
+                            "invalid {label} {raw:?}: drive-prefixed paths are not allowed"
+                        )));
+                    }
+                }
+                saw_any = true;
+            }
+            Component::ParentDir
+            | Component::RootDir
+            | Component::Prefix(_)
+            | Component::CurDir => {
+                return Err(BuildError::Config(format!(
+                    "invalid {label} {raw:?}: path must stay confined within the plugin source directory"
+                )));
+            }
+        }
+    }
+
+    if !saw_any {
+        return Err(BuildError::Config(format!(
+            "invalid {label} {raw:?}: path must contain at least one path segment"
+        )));
+    }
+
+    Ok(s.to_string())
+}
+
+fn is_safe_source_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.starts_with('-')
+        && !name.starts_with('@')
+        && !name.bytes().any(|b| b == 0 || b == b'/' || b == b'\\')
 }
 
 fn probe_ts_source_file(source_dir: &Path) -> Option<String> {
@@ -469,8 +556,8 @@ fn probe_ts_source_file(source_dir: &Path) -> Option<String> {
     find_first_file_with_exts(source_dir, &["ts", "mts", "cts"])
 }
 
-fn probe_ts_entry(source_dir: &Path) -> String {
-    let (out_dir, root_dir) = read_tsconfig_dirs(source_dir);
+fn probe_ts_entry(source_dir: &Path) -> Result<String, BuildError> {
+    let (out_dir, root_dir) = read_tsconfig_dirs(source_dir)?;
     if let Some(ts_src) = probe_ts_source_file(source_dir) {
         let stripped = if let Some(ref root) = root_dir {
             let prefix = format!("{root}/");
@@ -493,7 +580,10 @@ fn probe_ts_entry(source_dir: &Path) -> String {
         } else {
             stripped
         };
-        return format!("{out_dir}/{compiled_rel}");
+        return validate_rel_path(
+            &format!("{out_dir}/{compiled_rel}"),
+            "TypeScript compiled output entry",
+        );
     }
 
     for candidate in [
@@ -503,24 +593,33 @@ fn probe_ts_entry(source_dir: &Path) -> String {
         "dist/index.js".to_string(),
     ] {
         if source_dir.join(&candidate).is_file() {
-            return candidate;
+            return validate_rel_path(&candidate, "TypeScript compiled output entry");
         }
     }
-    format!("{out_dir}/index.js")
+    validate_rel_path(
+        &format!("{out_dir}/index.js"),
+        "TypeScript compiled output entry",
+    )
 }
 
-fn synthesize_ts_transpile_step(source_dir: &Path) -> Vec<String> {
+fn synthesize_ts_transpile_step(source_dir: &Path) -> Result<Vec<String>, BuildError> {
     let tsc_bin = "tsc".to_string();
 
     if source_dir.join("tsconfig.json").is_file() {
-        return vec![tsc_bin, "-p".to_string(), "tsconfig.json".to_string()];
+        return Ok(vec![tsc_bin, "-p".to_string(), "tsconfig.json".to_string()]);
     }
 
-    let (out_dir, _) = read_tsconfig_dirs(source_dir);
+    let (out_dir, _) = read_tsconfig_dirs(source_dir)?;
     if let Some(ts_src) = probe_ts_source_file(source_dir) {
-        vec![tsc_bin, "--outDir".to_string(), out_dir, ts_src]
+        let safe_ts_src = validate_rel_path(&ts_src, "TypeScript source entry")?;
+        Ok(vec![
+            tsc_bin,
+            "--outDir".to_string(),
+            out_dir,
+            format!("./{safe_ts_src}"),
+        ])
     } else {
-        vec![tsc_bin]
+        Ok(vec![tsc_bin])
     }
 }
 
@@ -568,6 +667,7 @@ fn find_first_file_with_exts(source_dir: &Path, exts: &[&str]) -> Option<String>
             };
             if exts.iter().any(|wanted| ext.eq_ignore_ascii_case(wanted))
                 && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && is_safe_source_filename(name)
             {
                 names.push(format!("{sub_prefix}{name}"));
             }
@@ -591,6 +691,12 @@ fn probe_c_family_sources(source_dir: &Path) -> (bool, bool) {
         for entry in entries.flatten() {
             let path = entry.path();
             if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !is_safe_source_filename(name) {
                 continue;
             }
             let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
@@ -649,7 +755,7 @@ pub(super) fn validate_polyglot_toolchain_entries(
                 ],
                 "TypeScript entry file",
             )?;
-            let ts_out_entry = probe_ts_entry(&spec.source_dir);
+            let ts_out_entry = probe_ts_entry(&spec.source_dir)?;
             check(&ts_out_entry, "TypeScript compiled output entry")?;
         }
         PluginToolchain::Js => {
