@@ -270,6 +270,7 @@ async fn clean_package_project_and_legitimate_workspace_members_pass_validation(
     std::fs::write(proj_target.join("decoy.wasm"), b"unused").unwrap();
 
     let mut spec = make_rust_spec(tmp.path(), "legacy-plugin", "./clean-project");
+    spec.uses_preset_build = false;
     spec.command_argv = vec!["true".to_string()];
     let success = build_single_plugin(&spec)
         .await

@@ -6,7 +6,8 @@ use std::time::SystemTime;
 
 use sonic_rs::JsonValueTrait;
 
-use crate::config::{DEFAULT_WIT_WORLD, PluginToolchain};
+use super::types::{BuildError, ResolvedPluginBuild};
+use crate::config::{DEFAULT_WIT_WORLD, PluginPolicyError, PluginToolchain};
 
 /// Deterministically probes `source_dir` for project marker files in fixed priority order
 /// without using regular expressions:
@@ -15,7 +16,7 @@ use crate::config::{DEFAULT_WIT_WORLD, PluginToolchain};
 /// 2. `go.mod` -> [`PluginToolchain::Go`]
 /// 3. `pyproject.toml` or `requirements.txt` -> [`PluginToolchain::Python`]
 /// 4. `tsconfig.json` -> [`PluginToolchain::Ts`]; `package.json` -> [`PluginToolchain::Js`]
-/// 5. `CMakeLists.txt`, `Makefile`, or `*.cpp`/`*.cc`/`*.cxx`/`*.c` -> [`PluginToolchain::Cpp`] or [`PluginToolchain::C`]
+/// 5. `*.cpp`/`*.cc`/`*.cxx`/`*.c` -> [`PluginToolchain::Cpp`] or [`PluginToolchain::C`]
 pub fn detect_plugin_toolchain(source_dir: &Path) -> Option<PluginToolchain> {
     if source_dir.join("Cargo.toml").is_file() {
         return Some(PluginToolchain::Rust);
@@ -34,13 +35,11 @@ pub fn detect_plugin_toolchain(source_dir: &Path) -> Option<PluginToolchain> {
         return Some(PluginToolchain::Js);
     }
 
-    let has_cmake_or_make =
-        source_dir.join("CMakeLists.txt").is_file() || source_dir.join("Makefile").is_file();
     let (has_cpp, has_c) = probe_c_family_sources(source_dir);
     if has_cpp {
         return Some(PluginToolchain::Cpp);
     }
-    if has_c || has_cmake_or_make {
+    if has_c {
         return Some(PluginToolchain::C);
     }
 
@@ -195,7 +194,6 @@ pub fn preset_build_steps(
             "clang",
             probe_c_entry(source_dir).unwrap_or_else(|| "plugin.c".to_string()),
             source_dir,
-            output_path,
             &output_str,
             target,
             release,
@@ -205,7 +203,6 @@ pub fn preset_build_steps(
             "clang++",
             probe_cpp_entry(source_dir).unwrap_or_else(|| "plugin.cpp".to_string()),
             source_dir,
-            output_path,
             &output_str,
             target,
             release,
@@ -214,36 +211,15 @@ pub fn preset_build_steps(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn synthesize_c_family_steps(
     compiler: &str,
     entry: String,
     source_dir: &Path,
-    output_path: &Path,
     output_str: &str,
     target: &str,
     release: bool,
     world: &str,
 ) -> (Vec<Vec<String>>, Option<PathBuf>) {
-    if source_dir.join("CMakeLists.txt").is_file() {
-        let mut argv = vec![
-            "cmake".to_string(),
-            "--build".to_string(),
-            "build".to_string(),
-        ];
-        if release {
-            argv.push("--config".to_string());
-            argv.push("Release".to_string());
-        }
-        return (vec![argv], c_build_dir_artifact(source_dir, output_path));
-    }
-    if source_dir.join("Makefile").is_file() {
-        return (
-            vec![vec!["make".to_string()]],
-            c_build_dir_artifact(source_dir, output_path),
-        );
-    }
-
     let wit_path = probe_wit_path(source_dir);
     let world_c_stem = world.replace('-', "_");
     let opt_flag = if release { "-O2" } else { "-O0" };
@@ -269,11 +245,6 @@ fn synthesize_c_family_steps(
         output_str.to_string(),
     ];
     (vec![bindgen_step, compile_step], None)
-}
-
-fn c_build_dir_artifact(source_dir: &Path, output_path: &Path) -> Option<PathBuf> {
-    let file_name = output_path.file_name()?;
-    Some(source_dir.join("build").join(file_name))
 }
 
 /// Returns an actionable installation/configuration hint when a preset compiler binary is missing.
@@ -539,19 +510,10 @@ fn probe_ts_entry(source_dir: &Path) -> String {
 }
 
 fn synthesize_ts_transpile_step(source_dir: &Path) -> Vec<String> {
-    let local_tsc = source_dir.join("node_modules/.bin/tsc");
-    let tsc_bin = if local_tsc.is_file() {
-        "node_modules/.bin/tsc".to_string()
-    } else {
-        "tsc".to_string()
-    };
+    let tsc_bin = "tsc".to_string();
 
     if source_dir.join("tsconfig.json").is_file() {
         return vec![tsc_bin, "-p".to_string(), "tsconfig.json".to_string()];
-    }
-
-    if let Some(script_name) = probe_package_json_ts_transpile_script(source_dir) {
-        return vec!["npm".to_string(), "run".to_string(), script_name];
     }
 
     let (out_dir, _) = read_tsconfig_dirs(source_dir);
@@ -560,23 +522,6 @@ fn synthesize_ts_transpile_step(source_dir: &Path) -> Vec<String> {
     } else {
         vec![tsc_bin]
     }
-}
-
-fn probe_package_json_ts_transpile_script(source_dir: &Path) -> Option<String> {
-    let pkg_path = source_dir.join("package.json");
-    let raw = std::fs::read_to_string(&pkg_path).ok()?;
-    let val: sonic_rs::Value = sonic_rs::from_str(&raw).ok()?;
-    let scripts = val.get("scripts")?;
-    for candidate in ["transpile", "build:ts", "compile"] {
-        if scripts
-            .get(candidate)
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| !s.trim().is_empty())
-        {
-            return Some(candidate.to_string());
-        }
-    }
-    None
 }
 
 fn probe_c_entry(source_dir: &Path) -> Option<String> {
@@ -663,4 +608,121 @@ fn probe_c_family_sources(source_dir: &Path) -> (bool, bool) {
     }
 
     (has_cpp, has_c)
+}
+
+pub(super) fn validate_polyglot_toolchain_entries(
+    spec: &ResolvedPluginBuild,
+    check: &dyn Fn(&str, &str) -> Result<(), BuildError>,
+) -> Result<(), BuildError> {
+    let check_all = |rels: &[&str], label: &str| -> Result<(), BuildError> {
+        for rel in rels {
+            check(rel, label)?;
+        }
+        Ok(())
+    };
+    let recipe_err = |msg: &str| {
+        BuildError::Policy(PluginPolicyError {
+            path: format!("{} ({})", spec.id, spec.source_dir.display()),
+            reason: msg.to_string(),
+        })
+    };
+    let has_recipe = std::fs::symlink_metadata(spec.source_dir.join("Makefile")).is_ok()
+        || std::fs::symlink_metadata(spec.source_dir.join("CMakeLists.txt")).is_ok();
+
+    match spec.toolchain {
+        PluginToolchain::Ts => {
+            check("tsconfig.json", "TypeScript config")?;
+            check("package.json", "package manifest")?;
+            if let Some(ts_src) = probe_ts_source_file(&spec.source_dir) {
+                check(&ts_src, "TypeScript entry file")?;
+            }
+            check_all(
+                &[
+                    "src/plugin.ts",
+                    "src/index.ts",
+                    "plugin.ts",
+                    "index.ts",
+                    "src/plugin.mts",
+                    "src/index.mts",
+                    "src/plugin.cts",
+                    "src/index.cts",
+                ],
+                "TypeScript entry file",
+            )?;
+            let ts_out_entry = probe_ts_entry(&spec.source_dir);
+            check(&ts_out_entry, "TypeScript compiled output entry")?;
+        }
+        PluginToolchain::Js => {
+            check("package.json", "package manifest")?;
+            let js_entry = probe_js_entry(&spec.source_dir);
+            check(&js_entry, "JavaScript entry file")?;
+            check_all(
+                &["src/index.js", "index.js", "src/plugin.js", "plugin.js"],
+                "JavaScript entry file",
+            )?;
+        }
+        PluginToolchain::C => {
+            let entry = probe_c_entry(&spec.source_dir);
+            if entry.is_none() && has_recipe {
+                return Err(recipe_err(
+                    "Makefile/CMakeLists.txt recipe-based builds are disabled for C presets; \
+                     provide a direct `.c` entry file or set an explicit `build: [...]` command in cordis.yml",
+                ));
+            }
+            if let Some(c_entry) = entry {
+                check(&c_entry, "C entry file")?;
+            }
+            check_all(
+                &["src/plugin.c", "src/main.c", "plugin.c", "main.c"],
+                "C entry file",
+            )?;
+        }
+        PluginToolchain::Cpp => {
+            let entry = probe_cpp_entry(&spec.source_dir);
+            if entry.is_none() && has_recipe {
+                return Err(recipe_err(
+                    "Makefile/CMakeLists.txt recipe-based builds are disabled for C++ presets; \
+                     provide a direct `.cpp`/`.cc`/`.cxx` entry file or set an explicit `build: [...]` command in cordis.yml",
+                ));
+            }
+            if let Some(cpp_entry) = entry {
+                check(&cpp_entry, "C++ entry file")?;
+            }
+            check_all(
+                &[
+                    "src/plugin.cpp",
+                    "src/main.cpp",
+                    "plugin.cpp",
+                    "main.cpp",
+                    "src/plugin.cc",
+                    "plugin.cc",
+                ],
+                "C++ entry file",
+            )?;
+        }
+        PluginToolchain::Python => check_all(
+            &[
+                "pyproject.toml",
+                "requirements.txt",
+                "app.py",
+                "plugin.py",
+                "main.py",
+            ],
+            "Python source/config file",
+        )?,
+        PluginToolchain::Go => check_all(
+            &["go.mod", "go.sum", "internal/gen"],
+            "Go source/config path",
+        )?,
+        PluginToolchain::Rust | PluginToolchain::Auto => {
+            if !spec.source_dir.join("Cargo.toml").is_file() && has_recipe {
+                return Err(recipe_err(
+                    "Makefile/CMakeLists.txt recipe-based builds are not auto-executed by presets; \
+                     set an explicit `build: [...]` command in cordis.yml",
+                ));
+            }
+        }
+    }
+
+    Ok(())
 }

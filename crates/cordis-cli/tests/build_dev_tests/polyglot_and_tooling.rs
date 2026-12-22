@@ -229,14 +229,14 @@ fn auto_detects_polyglot_toolchains_and_synthesizes_direct_argv_without_shell() 
     );
     assert!(specs[5].command_argv.contains(&"plugin.c".to_string()));
 
-    // `cpp_dir` has `CMakeLists.txt` alongside `plugin.cpp` -> must prefer `cmake` and discover `build/cpp.wasm`
+    // `cpp_dir` has `CMakeLists.txt` alongside `plugin.cpp` -> must synthesize direct `wit-bindgen` + `clang++` (never `cmake`)
     assert_eq!(specs[6].toolchain, PluginToolchain::Cpp);
-    assert_eq!(specs[6].command_argv[0], "cmake");
-    assert!(specs[6].command_argv.contains(&"Release".to_string()));
-    assert_eq!(
-        specs[6].artifact_path.as_deref(),
-        Some(specs[6].source_dir.join("build/cpp.wasm").as_path())
-    );
+    assert_eq!(specs[6].command_steps().len(), 2);
+    assert_eq!(specs[6].command_steps()[0][0], "wit-bindgen");
+    assert_eq!(specs[6].command_argv[0], "clang++");
+    assert!(specs[6].command_argv.contains(&"-O2".to_string()));
+    assert!(specs[6].command_argv.contains(&"plugin.cpp".to_string()));
+    assert_eq!(specs[6].artifact_path, None);
 
     // Verify no shell wrapper is ever synthesized in any step
     for spec in &specs {
@@ -963,29 +963,29 @@ async fn c_and_cpp_presets_prefer_build_systems_over_raw_sources_and_discover_bu
     )
     .expect("resolve c/cpp specs");
 
-    // C with Makefile
-    assert_eq!(specs[0].command_steps().len(), 1);
-    assert_eq!(specs[0].command_argv, vec!["make"]);
-    assert_eq!(
-        specs[0].artifact_path.as_deref(),
-        Some(specs[0].source_dir.join("build/c-make.wasm").as_path())
-    );
-    assert!(specs[0].uses_build_dir_discovery);
+    // C with Makefile + src/plugin.c -> direct wit-bindgen c + clang (never `make`)
+    assert_eq!(specs[0].command_steps().len(), 2);
+    assert_eq!(specs[0].command_steps()[0][0], "wit-bindgen");
+    assert_eq!(specs[0].command_argv[0], "clang");
+    assert!(specs[0].command_argv.contains(&"src/plugin.c".to_string()));
+    assert_eq!(specs[0].artifact_path, None);
 
-    // C++ with Makefile
-    assert_eq!(specs[1].command_steps().len(), 1);
-    assert_eq!(specs[1].command_argv, vec!["make"]);
-    assert_eq!(
-        specs[1].artifact_path.as_deref(),
-        Some(specs[1].source_dir.join("build/cpp-make.wasm").as_path())
+    // C++ with Makefile + src/plugin.cpp -> direct wit-bindgen c + clang++ (never `make`)
+    assert_eq!(specs[1].command_steps().len(), 2);
+    assert_eq!(specs[1].command_steps()[0][0], "wit-bindgen");
+    assert_eq!(specs[1].command_argv[0], "clang++");
+    assert!(
+        specs[1]
+            .command_argv
+            .contains(&"src/plugin.cpp".to_string())
     );
+    assert_eq!(specs[1].artifact_path, None);
 
-    // C with CMakeLists.txt + Makefile -> prefers cmake
-    assert_eq!(specs[2].command_argv[0], "cmake");
-    assert_eq!(
-        specs[2].artifact_path.as_deref(),
-        Some(specs[2].source_dir.join("build/c-cmake.wasm").as_path())
-    );
+    // C with CMakeLists.txt + Makefile + src/plugin.c -> direct wit-bindgen c + clang (never `cmake`/`make`)
+    assert_eq!(specs[2].command_steps().len(), 2);
+    assert_eq!(specs[2].command_steps()[0][0], "wit-bindgen");
+    assert_eq!(specs[2].command_argv[0], "clang");
+    assert_eq!(specs[2].artifact_path, None);
 
     // Raw C -> wit-bindgen c + clang -mexec-model=reactor
     assert_eq!(specs[3].command_steps().len(), 2);
@@ -1040,6 +1040,8 @@ async fn c_and_cpp_presets_prefer_build_systems_over_raw_sources_and_discover_bu
     )
     .unwrap();
     let mut fallback_spec = specs[0].clone();
+    fallback_spec.uses_preset_build = false;
+    fallback_spec.pre_command_steps.clear();
     fallback_spec.command_argv = vec!["true".to_string()];
     let built = build_single_plugin(&fallback_spec)
         .await
@@ -1381,12 +1383,10 @@ async fn typescript_preset_transpiles_before_jco_componentize_and_multistep_stop
     )
     .expect("resolve TS specs");
 
-    // Local node_modules/.bin/tsc used and compiled JS path `build/js/plugin.js` passed to jco
+    // Host `tsc` from PATH is always used (never untrusted local `node_modules/.bin/tsc`),
+    // and compiled JS path `build/js/plugin.js` is passed to jco
     assert_eq!(specs[0].command_steps().len(), 2);
-    assert_eq!(
-        specs[0].command_steps()[0],
-        &["node_modules/.bin/tsc", "-p", "tsconfig.json"]
-    );
+    assert_eq!(specs[0].command_steps()[0], &["tsc", "-p", "tsconfig.json"]);
     assert_eq!(specs[0].command_argv[0], "jco");
     assert!(
         specs[0]
@@ -1401,15 +1401,19 @@ async fn typescript_preset_transpiles_before_jco_componentize_and_multistep_stop
         specs[0].command_argv
     );
 
-    // npm run build:ts used when no tsconfig.json exists
+    // Host `tsc --outDir dist src/index.ts` used even when package.json declares `build:ts` (never `npm run`)
     assert_eq!(specs[1].command_steps().len(), 2);
-    assert_eq!(specs[1].command_steps()[0], &["npm", "run", "build:ts"]);
+    assert_eq!(
+        specs[1].command_steps()[0],
+        &["tsc", "--outDir", "dist", "src/index.ts"]
+    );
     assert_eq!(specs[1].command_argv[0], "jco");
     assert!(specs[1].command_argv.contains(&"dist/index.js".to_string()));
 
     // 3. Multi-step execution stops on first non-zero exit code without running step 2
     let sentinel = ts_custom.join("step2-ran.txt");
     let mut failing_spec = specs[0].clone();
+    failing_spec.uses_preset_build = false;
     failing_spec.pre_command_steps = vec![vec!["false".to_string()]];
     failing_spec.command_argv = vec!["touch".to_string(), sentinel.to_string_lossy().into_owned()];
     let err = build_single_plugin(&failing_spec)
@@ -1429,6 +1433,7 @@ async fn typescript_preset_transpiles_before_jco_componentize_and_multistep_stop
     let step1_marker = ts_custom.join("transpiled.marker");
     let staged = ts_custom.join("staged.wasm");
     let mut watch_spec = specs[0].clone();
+    watch_spec.uses_preset_build = false;
     watch_spec.pre_command_steps = vec![vec![
         "touch".to_string(),
         step1_marker.to_string_lossy().into_owned(),

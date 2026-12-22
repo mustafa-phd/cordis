@@ -14,24 +14,195 @@ use tokio::process::Command;
 use super::cargo_gate::{
     MAX_CARGO_TOML_BYTES, parse_cargo_lib_or_package_name, validate_rust_plugin_source,
 };
-use super::toolchain::{go_bindings_need_generation, missing_toolchain_hint, probe_wit_path};
+use super::toolchain::{
+    go_bindings_need_generation, missing_toolchain_hint, probe_wit_path,
+    validate_polyglot_toolchain_entries,
+};
 use super::types::{
     BuildError, BuildRunOptions, BuildSummary, PluginBuildOutcome, PluginBuildSuccess,
     ResolvedPluginBuild, default_build_concurrency, load_plugin_builds_from_file,
     next_cordis_tmp_name, resolve_relative_path,
 };
 use crate::cli::BuildOptions;
-use crate::config::{PluginToolchain, WASM_MANIFEST_SIDECAR_EXT, validate_wasm_plugin_path};
+use crate::config::{
+    PluginPolicyError, PluginToolchain, WASM_MANIFEST_SIDECAR_EXT, validate_wasm_plugin_path,
+};
 use crate::integrity_cli::load_secret_key_async;
 
-/// Ambient Cargo/rustc wrapper override environment variables stripped from default `cargo` builds
-/// so untrusted or hostile wrapper hooks cannot hijack compilation.
-const DANGEROUS_CARGO_ENV_VARS: &[&str] = &[
+/// Ambient compiler/runtime hook environment variables stripped from all preset builds so
+/// untrusted or hostile wrapper hooks cannot hijack compilation.
+const DANGEROUS_PRESET_ENV_VARS: &[&str] = &[
     "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER",
     "CARGO_BUILD_RUSTC_WRAPPER",
     "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+    "NODE_OPTIONS",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "GOFLAGS",
+    "CC",
+    "CXX",
+    "MAKEFLAGS",
+    "CMAKE_TOOLCHAIN_FILE",
 ];
+
+const MAX_WIT_DIR_SCAN_ENTRIES: usize = 256;
+
+fn is_allowed_preset_compiler(program: &str) -> bool {
+    matches!(
+        program,
+        "cargo"
+            | "tinygo"
+            | "wit-bindgen-go"
+            | "componentize-py"
+            | "jco"
+            | "tsc"
+            | "wit-bindgen"
+            | "clang"
+            | "clang++"
+    )
+}
+
+fn polyglot_policy_error(
+    source_dir: &Path,
+    plugin_id: &str,
+    reason: impl Into<String>,
+) -> BuildError {
+    BuildError::Policy(PluginPolicyError {
+        path: format!("{plugin_id} ({})", source_dir.display()),
+        reason: reason.into(),
+    })
+}
+
+fn ensure_contained_if_present(
+    source_dir: &Path,
+    root_canon: &Path,
+    plugin_id: &str,
+    rel: &str,
+    label: &str,
+) -> Result<(), BuildError> {
+    let path = Path::new(rel);
+    let escapes = path.is_absolute()
+        || path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        });
+    if escapes {
+        return Err(polyglot_policy_error(
+            source_dir,
+            plugin_id,
+            format!("{label} `{rel}` escapes plugin source directory"),
+        ));
+    }
+    let candidate = source_dir.join(rel);
+    if std::fs::symlink_metadata(&candidate).is_err() {
+        return Ok(());
+    }
+    let canon = std::fs::canonicalize(&candidate).map_err(|err| {
+        polyglot_policy_error(
+            source_dir,
+            plugin_id,
+            format!("failed to resolve {label} `{rel}` before build: {err}"),
+        )
+    })?;
+    if !canon.starts_with(root_canon) {
+        return Err(polyglot_policy_error(
+            source_dir,
+            plugin_id,
+            format!("{label} `{rel}` resolves outside plugin source directory"),
+        ));
+    }
+    Ok(())
+}
+
+/// Fail-closed, zero-regex pre-build security gate for all polyglot preset builds.
+fn validate_polyglot_plugin_source(
+    spec: &ResolvedPluginBuild,
+    steps: &[Vec<String>],
+) -> Result<(), BuildError> {
+    for step in steps {
+        let Some(program) = step.first() else {
+            return Err(polyglot_policy_error(
+                &spec.source_dir,
+                &spec.id,
+                "preset build step cannot be empty",
+            ));
+        };
+        if program.contains('/') || program.contains('\\') || !is_allowed_preset_compiler(program) {
+            return Err(polyglot_policy_error(
+                &spec.source_dir,
+                &spec.id,
+                format!(
+                    "preset build command {program:?} is not an allowed host compiler binary; \
+                     set an explicit `build: [...]` command in cordis.yml for custom build tools"
+                ),
+            ));
+        }
+    }
+
+    let root_canon = std::fs::canonicalize(&spec.source_dir).map_err(|err| {
+        polyglot_policy_error(
+            &spec.source_dir,
+            &spec.id,
+            format!("failed to canonicalize plugin source directory before build: {err}"),
+        )
+    })?;
+    if !root_canon.is_dir() {
+        return Err(polyglot_policy_error(
+            &spec.source_dir,
+            &spec.id,
+            "plugin source path is not a directory",
+        ));
+    }
+
+    let check = |rel: &str, label: &str| {
+        ensure_contained_if_present(&spec.source_dir, &root_canon, &spec.id, rel, label)
+    };
+
+    let probed_wit = probe_wit_path(&spec.source_dir);
+    check(&probed_wit, "WIT path")?;
+    for rel in ["wit", "cordis-plugin.wit", "wit/cordis-plugin.wit"] {
+        check(rel, "WIT path")?;
+    }
+    let wit_dir = spec.source_dir.join("wit");
+    if wit_dir.is_dir() {
+        let entries = std::fs::read_dir(&wit_dir).map_err(|err| {
+            polyglot_policy_error(
+                &spec.source_dir,
+                &spec.id,
+                format!("failed to inspect `wit/` directory before build: {err}"),
+            )
+        })?;
+        for (count, entry_res) in entries.enumerate() {
+            if count >= MAX_WIT_DIR_SCAN_ENTRIES {
+                return Err(polyglot_policy_error(
+                    &spec.source_dir,
+                    &spec.id,
+                    format!(
+                        "`wit/` directory exceeded maximum entry limit ({MAX_WIT_DIR_SCAN_ENTRIES})"
+                    ),
+                ));
+            }
+            let entry = entry_res.map_err(|err| {
+                polyglot_policy_error(
+                    &spec.source_dir,
+                    &spec.id,
+                    format!("failed to read entry in `wit/` directory: {err}"),
+                )
+            })?;
+            check(
+                &format!("wit/{}", entry.file_name().to_string_lossy()),
+                "WIT entry",
+            )?;
+        }
+    }
+    check("src", "source subdirectory")?;
+    validate_polyglot_toolchain_entries(spec, &check)
+}
 
 /// Validates and atomically writes `bytes` to `dest` (`.wasm` only, 8-byte Component Model
 /// header `\0asm\x0d\x00\x01\x00` required; core WebAssembly modules rejected).
@@ -202,6 +373,11 @@ pub async fn build_single_plugin_with_signing(
         }
     }
 
+    // Fail-closed pre-build security gate for all preset builds.
+    if spec.uses_preset_build {
+        validate_polyglot_plugin_source(spec, &steps)?;
+    }
+
     let started = Instant::now();
     for step in &steps {
         let program = &step[0];
@@ -211,8 +387,8 @@ pub async fn build_single_plugin_with_signing(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        if spec.uses_default_cargo {
-            for var in DANGEROUS_CARGO_ENV_VARS {
+        if spec.uses_preset_build || spec.uses_default_cargo {
+            for var in DANGEROUS_PRESET_ENV_VARS {
                 cmd.env_remove(var);
             }
         }
