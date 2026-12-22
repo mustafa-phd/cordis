@@ -51,91 +51,96 @@ pub struct RouteParams {
 #[derive(Default)]
 struct RadixNode {
     stat: HashMap<String, RadixNode>,
-    param: Option<(String, Box<RadixNode>)>,
-    wc: Option<(Option<String>, Vec<u64>)>,
+    param: Option<Box<RadixNode>>,
+    wc: Vec<u64>,
     ids: Vec<u64>,
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl RadixNode {
+    fn is_empty(&self) -> bool {
+        self.stat.is_empty() && self.param.is_none() && self.wc.is_empty() && self.ids.is_empty()
+    }
     fn insert(&mut self, segs: &[&str], id: u64) {
         let Some((&h, rest)) = segs.split_first() else {
             self.ids.push(id);
             return;
         };
-        if let Some(w) = h.strip_prefix('*') {
-            self.wc
-                .get_or_insert_with(|| ((!w.is_empty()).then(|| w.to_owned()), Vec::new()))
-                .1
-                .push(id);
-        } else if let Some(p) = h.strip_prefix(':') {
-            self.param
-                .get_or_insert_with(|| (p.to_owned(), Box::default()))
-                .1
-                .insert(rest, id);
+        if h.starts_with('*') {
+            self.wc.push(id);
+        } else if h.starts_with(':') {
+            self.param.get_or_insert_with(Box::default).insert(rest, id);
         } else {
             self.stat.entry(h.to_owned()).or_default().insert(rest, id);
         }
     }
-    fn remove(&mut self, segs: &[&str], id: u64) {
+    fn remove(&mut self, segs: &[&str], id: u64) -> bool {
         let Some((&h, rest)) = segs.split_first() else {
             self.ids.retain(|&r| r != id);
-            return;
+            return self.is_empty();
         };
         if h.starts_with('*') {
-            if let Some((_, ids)) = &mut self.wc {
-                ids.retain(|&r| r != id);
-            }
+            self.wc.retain(|&r| r != id);
         } else if h.starts_with(':') {
-            if let Some((_, c)) = &mut self.param {
-                c.remove(rest, id);
+            if let Some(c) = &mut self.param
+                && c.remove(rest, id)
+            {
+                self.param = None;
             }
-        } else if let Some(c) = self.stat.get_mut(h) {
-            c.remove(rest, id);
+        } else if let Some(c) = self.stat.get_mut(h)
+            && c.remove(rest, id)
+        {
+            self.stat.remove(h);
         }
+        self.is_empty()
     }
     fn match_into(
         &self,
         segs: &[&str],
-        params: &mut RouteParams,
-        out: &mut Vec<(u64, RouteParams)>,
+        captured: &mut Vec<String>,
+        out: &mut Vec<(u64, Vec<String>, Option<String>)>,
     ) {
-        let push_wc = |val: String, p: &RouteParams, out: &mut Vec<(u64, RouteParams)>| {
-            if let Some((ref name, ref ids)) = self.wc {
-                let mut p = p.clone();
-                p.wildcard = Some(val.clone());
-                if let Some(n) = name {
-                    p.named.insert(n.clone(), val);
-                }
-                out.extend(ids.iter().map(|&id| (id, p.clone())));
-            }
-        };
         let Some((&h, rest)) = segs.split_first() else {
-            out.extend(self.ids.iter().map(|&id| (id, params.clone())));
-            return push_wc(String::new(), params, out);
+            out.extend(self.ids.iter().map(|&id| (id, captured.clone(), None)));
+            if !self.wc.is_empty() {
+                out.extend(
+                    self.wc
+                        .iter()
+                        .map(|&id| (id, captured.clone(), Some(String::new()))),
+                );
+            }
+            return;
         };
         if let Some(c) = self.stat.get(h) {
-            c.match_into(rest, params, out);
+            c.match_into(rest, captured, out);
         }
-        if let Some((ref name, ref c)) = self.param {
-            let prev = params.named.insert(name.clone(), decode_percent_lenient(h));
-            c.match_into(rest, params, out);
-            if let Some(v) = prev {
-                params.named.insert(name.clone(), v);
-            } else {
-                params.named.remove(name);
-            }
+        if let Some(ref c) = self.param {
+            captured.push(decode_percent_lenient(h));
+            c.match_into(rest, captured, out);
+            captured.pop();
         }
-        if self.wc.is_some() {
-            push_wc(decode_percent_lenient(&segs.join("/")), params, out);
+        if !self.wc.is_empty() {
+            let val = decode_percent_lenient(&segs.join("/"));
+            out.extend(
+                self.wc
+                    .iter()
+                    .map(|&id| (id, captured.clone(), Some(val.clone()))),
+            );
         }
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct RouteMeta {
+    pattern: String,
+    param_names: Vec<String>,
+    wildcard_name: Option<String>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub(crate) struct RouteIndex {
     radix: RadixNode,
-    patterns: HashMap<u64, String>,
+    routes: HashMap<u64, RouteMeta>,
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl RouteIndex {
@@ -147,21 +152,57 @@ impl RouteIndex {
     }
     pub fn insert(&mut self, id: u64, pattern: &str) {
         let norm = RoutePath::new(pattern).0;
-        self.radix.insert(&Self::segs(&norm), id);
-        self.patterns.insert(id, norm);
+        let segs = Self::segs(&norm);
+        let mut param_names = Vec::new();
+        let mut wildcard_name = None;
+        for &seg in &segs {
+            if let Some(w) = seg.strip_prefix('*') {
+                if !w.is_empty() {
+                    wildcard_name = Some(w.to_owned());
+                }
+                break;
+            } else if let Some(p) = seg.strip_prefix(':') {
+                param_names.push(p.to_owned());
+            }
+        }
+        self.radix.insert(&segs, id);
+        self.routes.insert(
+            id,
+            RouteMeta {
+                pattern: norm,
+                param_names,
+                wildcard_name,
+            },
+        );
     }
     pub fn remove(&mut self, id: u64) {
-        if let Some(norm) = self.patterns.remove(&id) {
-            self.radix.remove(&Self::segs(&norm), id);
+        if let Some(meta) = self.routes.remove(&id) {
+            let _ = self.radix.remove(&Self::segs(&meta.pattern), id);
         }
     }
     pub fn match_all(&self, path: &str) -> Vec<(u64, RouteParams)> {
         let norm = RoutePath::new(path).0;
-        let mut out = Vec::new();
+        let mut raw = Vec::new();
+        let mut captured = Vec::new();
         self.radix
-            .match_into(&Self::segs(&norm), &mut RouteParams::default(), &mut out);
-        out.sort_by_key(|(id, _)| *id);
-        out
+            .match_into(&Self::segs(&norm), &mut captured, &mut raw);
+        raw.sort_by_key(|(id, _, _)| *id);
+        raw.into_iter()
+            .filter_map(|(id, vals, wc)| {
+                let meta = self.routes.get(&id)?;
+                let mut params = RouteParams::default();
+                for (name, val) in meta.param_names.iter().zip(vals) {
+                    params.named.insert(name.clone(), val);
+                }
+                if let Some(wc_val) = wc {
+                    if let Some(ref wc_name) = meta.wildcard_name {
+                        params.named.insert(wc_name.clone(), wc_val.clone());
+                    }
+                    params.wildcard = Some(wc_val);
+                }
+                Some((id, params))
+            })
+            .collect()
     }
 }
 

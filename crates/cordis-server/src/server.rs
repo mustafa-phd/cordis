@@ -390,32 +390,16 @@ impl Server {
         handler: WasmHttpHandler,
         options: RouteOptions,
     ) -> Result<Arc<HttpRoute>, ServerError> {
-        let mw: HttpMiddleware = Arc::new(move |req, _, _| {
-            let h = Arc::clone(&handler);
-            Box::pin(async move {
-                let env = HttpRequestEnvelope {
-                    method: req.method().to_owned(),
-                    url: req.url().to_owned(),
-                    path: req.path().to_owned(),
-                    query: req.query().to_vec(),
-                    headers: req
-                        .headers()
-                        .iter()
-                        .map(|(k, v)| (k.to_owned(), v.to_owned()))
-                        .collect(),
-                    params: req.params().named,
-                    body: req.bytes().await?,
-                };
-                let out = h(env).await?;
-                let mut res = HttpResponseData::new(out.status, out.body);
-                res.status_text = (!out.status_text.is_empty()).then_some(out.status_text);
-                out.headers
-                    .into_iter()
-                    .for_each(|(k, v)| res.headers.append(k, v));
-                Ok(Some(res))
-            })
-        });
-        self.register_route(ctx, method, path, mw, options)
+        self.register_route(ctx, method, path, typed_wasm_middleware(handler), options)
+    }
+    pub fn group(&self, ctx: &Context, prefix: impl Into<String>) -> RouteGroup {
+        RouteGroup {
+            server: self.clone(),
+            ctx: ctx.clone(),
+            prefix: normalize_group_prefix(&prefix.into()),
+            options: RouteOptions::new(),
+            hooks: RouteHooks::new(),
+        }
     }
     pub fn ws_with_options(
         &self,
@@ -489,6 +473,258 @@ impl Server {
                 let _ = tokio::task::spawn_blocking(move || h.join()).await;
             }
         }
+    }
+}
+
+fn typed_wasm_middleware(handler: WasmHttpHandler) -> HttpMiddleware {
+    Arc::new(move |req, _, _| {
+        let h = Arc::clone(&handler);
+        Box::pin(async move {
+            let env = HttpRequestEnvelope {
+                method: req.method().to_owned(),
+                url: req.url().to_owned(),
+                path: req.path().to_owned(),
+                query: req.query().to_vec(),
+                headers: req
+                    .headers()
+                    .iter()
+                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                    .collect(),
+                params: req.params().named,
+                body: req.bytes().await?,
+            };
+            let out = h(env).await?;
+            let mut res = HttpResponseData::new(out.status, out.body);
+            res.status_text = (!out.status_text.is_empty()).then_some(out.status_text);
+            out.headers
+                .into_iter()
+                .for_each(|(k, v)| res.headers.append(k, v));
+            Ok(Some(res))
+        })
+    })
+}
+
+fn normalize_group_prefix(raw: &str) -> String {
+    let norm = RoutePath::new(raw);
+    if norm.as_str() == "/" {
+        String::new()
+    } else {
+        norm.as_str().to_owned()
+    }
+}
+
+fn join_route_prefix(prefix: &str, path: &str) -> String {
+    let norm = RoutePath::new(path);
+    if prefix.is_empty() {
+        norm.as_str().to_owned()
+    } else if norm.as_str() == "/" {
+        prefix.to_owned()
+    } else {
+        format!("{prefix}{}", norm.as_str())
+    }
+}
+
+type PreHandlerHook = Arc<dyn Fn(Request, Response) -> RouteOut + Send + Sync + 'static>;
+type OnSendHook = Arc<
+    dyn Fn(Request, Response) -> BoxFuture<'static, Result<(), ServerError>>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+#[derive(Clone, Default)]
+pub struct RouteHooks {
+    pre_handlers: Vec<PreHandlerHook>,
+    on_send: Vec<OnSendHook>,
+}
+
+impl RouteHooks {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn pre_handler<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(Request, Response) -> RouteOut + Send + Sync + 'static,
+    {
+        self.pre_handlers.push(Arc::new(hook));
+        self
+    }
+    pub fn on_send<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(Request, Response) -> BoxFuture<'static, Result<(), ServerError>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.on_send.push(Arc::new(hook));
+        self
+    }
+    pub fn extend_from(&mut self, other: &Self) {
+        self.pre_handlers.extend(other.pre_handlers.iter().cloned());
+        self.on_send.extend(other.on_send.iter().cloned());
+    }
+    fn is_empty(&self) -> bool {
+        self.pre_handlers.is_empty() && self.on_send.is_empty()
+    }
+}
+
+fn wrap_with_hooks(callback: HttpMiddleware, hooks: RouteHooks) -> HttpMiddleware {
+    if hooks.is_empty() {
+        return callback;
+    }
+    Arc::new(move |req, res, next| {
+        let callback = Arc::clone(&callback);
+        let hooks = hooks.clone();
+        Box::pin(async move {
+            for hook in &hooks.pre_handlers {
+                if let Some(resp) = hook(req.clone(), res.clone()).await? {
+                    res.apply_data(resp);
+                    break;
+                }
+                if res.is_finalized() {
+                    break;
+                }
+            }
+            let out = if res.is_finalized() {
+                None
+            } else {
+                callback(req.clone(), res.clone(), next).await?
+            };
+            if let Some(data) = out {
+                res.apply_data(data);
+            }
+            for hook in &hooks.on_send {
+                hook(req.clone(), res.clone()).await?;
+            }
+            Ok(None)
+        })
+    })
+}
+
+macro_rules! group_route_methods {
+    ($($f:ident => $m:literal),*) => {
+        $(pub fn $f(&self, p: impl Into<RoutePath>, h: HttpMiddleware, o: RouteOptions) -> Result<Arc<HttpRoute>, ServerError> {
+            self.register_http($m, p, h, o)
+        })*
+    };
+}
+
+#[derive(Clone)]
+pub struct RouteGroup {
+    server: Server,
+    ctx: Context,
+    prefix: String,
+    options: RouteOptions,
+    hooks: RouteHooks,
+}
+
+impl RouteGroup {
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+    pub fn group(&self, sub_prefix: impl Into<String>) -> Self {
+        Self {
+            server: self.server.clone(),
+            ctx: self.ctx.clone(),
+            prefix: join_route_prefix(&self.prefix, &sub_prefix.into()),
+            options: self.options.clone(),
+            hooks: self.hooks.clone(),
+        }
+    }
+    pub fn with_options(mut self, options: RouteOptions) -> Self {
+        self.options.merge_overrides(&options);
+        self
+    }
+    pub fn pre_handler<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(Request, Response) -> RouteOut + Send + Sync + 'static,
+    {
+        self.hooks = self.hooks.pre_handler(hook);
+        self
+    }
+    pub fn on_send<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(Request, Response) -> BoxFuture<'static, Result<(), ServerError>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.hooks = self.hooks.on_send(hook);
+        self
+    }
+    pub fn with_hooks(mut self, hooks: RouteHooks) -> Self {
+        self.hooks.extend_from(&hooks);
+        self
+    }
+    pub fn register_http(
+        &self,
+        method: &str,
+        path: impl Into<RoutePath>,
+        callback: HttpMiddleware,
+        options: RouteOptions,
+    ) -> Result<Arc<HttpRoute>, ServerError> {
+        self.register_http_with_hooks(method, path, callback, options, RouteHooks::new())
+    }
+    pub fn register_http_with_hooks(
+        &self,
+        method: &str,
+        path: impl Into<RoutePath>,
+        callback: HttpMiddleware,
+        options: RouteOptions,
+        route_hooks: RouteHooks,
+    ) -> Result<Arc<HttpRoute>, ServerError> {
+        let full_path = join_route_prefix(&self.prefix, path.into().as_str());
+        let mut merged_options = self.options.clone();
+        merged_options.merge_overrides(&options);
+        let mut merged_hooks = self.hooks.clone();
+        merged_hooks.extend_from(&route_hooks);
+        self.server.register_route(
+            &self.ctx,
+            method,
+            full_path,
+            wrap_with_hooks(callback, merged_hooks),
+            merged_options,
+        )
+    }
+    group_route_methods!(get => "GET", post => "POST", put => "PUT", patch => "PATCH", delete => "DELETE", head => "HEAD", options => "OPTIONS", all => "ALL");
+
+    pub fn register_wasm_route(
+        &self,
+        method: &str,
+        path: impl Into<RoutePath>,
+        handler: WasmPluginHandler,
+        options: RouteOptions,
+    ) -> Result<Arc<HttpRoute>, ServerError> {
+        let typed: WasmHttpHandler = Arc::new(move |env| {
+            let h = Arc::clone(&handler);
+            Box::pin(async move {
+                Ok(HttpResponseEnvelope::from_postcard(
+                    &h(env.to_postcard()?).await?,
+                )?)
+            })
+        });
+        self.register_typed_wasm_route(method, path, typed, options)
+    }
+    pub fn register_typed_wasm_route(
+        &self,
+        method: &str,
+        path: impl Into<RoutePath>,
+        handler: WasmHttpHandler,
+        options: RouteOptions,
+    ) -> Result<Arc<HttpRoute>, ServerError> {
+        self.register_http(method, path, typed_wasm_middleware(handler), options)
+    }
+    pub fn ws_with_options(
+        &self,
+        path: impl Into<RoutePath>,
+        handler: Option<WsOptionsHandler>,
+        options: RouteOptions,
+    ) -> Result<Arc<WsRoute>, ServerError> {
+        let full_path = join_route_prefix(&self.prefix, path.into().as_str());
+        let mut merged = self.options.clone();
+        merged.merge_overrides(&options);
+        self.server
+            .ws_with_options(&self.ctx, full_path, handler, merged)
     }
 }
 
