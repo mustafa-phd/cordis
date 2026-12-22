@@ -4,10 +4,13 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use cordis_fs::conformance::{
+#[path = "common/conformance.rs"]
+#[macro_use]
+mod conformance;
+
+use conformance::{
     ConformanceCapabilities, ConformanceConditional, ConformanceFixture, ConformanceHarness,
 };
-use cordis_fs::define_conformance_tests;
 use cordis_fs::memory::{MemoryFs, MemoryTree};
 use cordis_fs::{
     AccessMode, BoxFuture, Capabilities, ConditionalCapabilities, CopyOptions, EntryType, Fs,

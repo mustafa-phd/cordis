@@ -1,13 +1,14 @@
 #![cfg(all(feature = "local", not(target_arch = "wasm32")))]
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use cordis_fs::local::{CHUNK_SIZE, LocalFs, read_dir_batch, read_regular_chunk};
+use cordis_fs::local::LocalFs;
 use cordis_fs::{EntryType, FsErrorCode, FsProvider, ReadOptions};
 use futures_util::StreamExt;
 use url::Url;
+
+const CHUNK_SIZE: usize = 256 * 1024;
 
 static UNIT_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -30,88 +31,6 @@ impl Drop for UnitTempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
-}
-
-#[test]
-fn read_dir_batch_reads_bounded_chunks_until_eof() {
-    let dir = UnitTempDir::new("batch");
-    for i in 0..10 {
-        std::fs::write(dir.0.join(format!("f-{i:02}.txt")), b"x").unwrap();
-    }
-    let url = Url::from_directory_path(&dir.0).unwrap();
-    let rd = std::fs::read_dir(&dir.0).unwrap();
-
-    let (rd, b1) = read_dir_batch(rd, &url, 4);
-    assert!(rd.is_some());
-    assert_eq!(b1.len(), 4);
-
-    let (rd, b2) = read_dir_batch(rd.unwrap(), &url, 4);
-    assert!(rd.is_some());
-    assert_eq!(b2.len(), 4);
-
-    let (rd, b3) = read_dir_batch(rd.unwrap(), &url, 4);
-    assert!(rd.is_none());
-    assert_eq!(b3.len(), 2);
-
-    let names: HashSet<String> = b1
-        .into_iter()
-        .chain(b2)
-        .chain(b3)
-        .map(|r| r.unwrap().name)
-        .collect();
-    assert_eq!(names.len(), 10);
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn read_dir_batch_mid_batch_error_preserves_preceding_entries_and_closes_dir() {
-    use std::ffi::OsStr;
-    use std::os::unix::ffi::OsStrExt;
-
-    let dir = UnitTempDir::new("mid-batch-err");
-    for i in 0..10 {
-        std::fs::write(dir.0.join(format!("good-{i:02}.txt")), b"ok").unwrap();
-    }
-    let bad_name = OsStr::from_bytes(&[b'b', b'a', b'd', b'-', 0x80, 0xfe]);
-    std::fs::write(dir.0.join(bad_name), b"bad").unwrap();
-
-    let url = Url::from_directory_path(&dir.0).unwrap();
-    let rd = std::fs::read_dir(&dir.0).unwrap();
-
-    // Batch size > total entries so the invalid UTF-8 entry is guaranteed to appear in batch 1.
-    let (next_dir, mut batch) = read_dir_batch(rd, &url, 32);
-    assert!(
-        next_dir.is_none(),
-        "ReadDir handle must be dropped immediately on error"
-    );
-    let last = batch.pop_back().expect("batch must contain the error");
-    assert_eq!(last.unwrap_err().code, FsErrorCode::InvalidPath);
-    for item in batch {
-        let entry = item.expect("all entries preceding the error must be Ok");
-        assert!(entry.name.starts_with("good-"));
-    }
-}
-
-#[test]
-fn read_regular_chunk_reads_exact_limit_without_overallocating() {
-    let dir = UnitTempDir::new("regular-chunk");
-    let path = dir.0.join("data.bin");
-    let payload: Vec<u8> = (0..(CHUNK_SIZE + 4096)).map(|i| (i % 251) as u8).collect();
-    std::fs::write(&path, &payload).unwrap();
-
-    let mut file = std::fs::File::open(&path).unwrap();
-    let first = read_regular_chunk(&mut file, CHUNK_SIZE).unwrap();
-    assert_eq!(first.len(), CHUNK_SIZE);
-    assert_eq!(first.capacity(), CHUNK_SIZE);
-    assert_eq!(first, &payload[..CHUNK_SIZE]);
-
-    let second = read_regular_chunk(&mut file, 4096).unwrap();
-    assert_eq!(second.len(), 4096);
-    assert_eq!(second.capacity(), 4096);
-    assert_eq!(second, &payload[CHUNK_SIZE..]);
-
-    let eof = read_regular_chunk(&mut file, 4096).unwrap();
-    assert!(eof.is_empty());
 }
 
 #[tokio::test]

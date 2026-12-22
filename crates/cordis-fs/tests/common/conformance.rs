@@ -1,6 +1,8 @@
-//! Parameterized conformance test harness for any [`crate::FsProvider`] implementation.
+//! Parameterized conformance test harness for any [`cordis_fs::FsProvider`] implementation.
 //!
 //! Ports all 16 suites (94 cases) with capability-based parameterization.
+
+#![allow(dead_code)]
 
 use std::collections::BTreeMap;
 
@@ -9,7 +11,7 @@ use futures_util::{StreamExt, future, stream};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::{
+use cordis_fs::{
     AccessMode, BoxFuture, ByteStream, CopyOptions, DirEntryRef, DirRef, EntryType, FileRef, Fs,
     FsError, FsErrorCode, FsResult, GlobOptions, MkdirOptions, RemoveOptions, StatOptions, Stats,
     WalkOptions, WriteOptions,
@@ -2248,14 +2250,13 @@ pub async fn walk_and_glob_symlink_default_and_cycle_detection(h: &dyn Conforman
 }
 
 /// Generate all 94 conformance `#[tokio::test]` functions inside a module for any [`ConformanceHarness`].
-#[macro_export]
 macro_rules! define_conformance_tests {
     (@cases $($fn_name:ident),* $(,)?) => {
         $(
             #[tokio::test]
             async fn $fn_name() {
                 let h = harness();
-                $crate::conformance::$fn_name(&h).await;
+                crate::conformance::$fn_name(&h).await;
             }
         )*
     };
@@ -2263,11 +2264,11 @@ macro_rules! define_conformance_tests {
         mod $mod_name {
             use super::*;
 
-            fn harness() -> impl $crate::conformance::ConformanceHarness {
+            fn harness() -> impl crate::conformance::ConformanceHarness {
                 $harness_expr
             }
 
-            $crate::define_conformance_tests!(@cases
+            define_conformance_tests!(@cases
                 // 1. file (9)
                 file_reads_current_content,
                 file_reads_and_writes_multi_chunk_content,
