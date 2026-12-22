@@ -489,20 +489,21 @@ async fn render_to_ssr_document_invokes_render_head_and_streams_out_of_order_sus
         chunks.push(chunk.expect("ssr chunk"));
     }
 
-    // Shell (prefix + head + suffix) + swap runtime + fast boundary + slow boundary = 6 chunks.
-    assert_eq!(chunks.len(), 6, "chunks: {chunks:?}");
-    assert_eq!(chunks[0], "<!doctype html><html lang=\"en\"><head>");
-    assert!(chunks[1].contains("<title>Cordis &lt;Dashboard&gt;</title>"));
-    assert!(chunks[1].contains("<meta name=\"description\" content=\"Page at /dashboard\">"));
-    assert!(chunks[1].contains("<style>main{display:block}</style>"));
-    assert!(chunks[2].starts_with("</head><body>"));
-    // Template <slot> fallbacks appear immediately in the initial shell suffix chunk.
-    assert!(chunks[2].contains("<span>Loading slow...</span>"));
-    assert!(chunks[2].contains("<span>Loading fast...</span>"));
+    // Shell (prefix + head + body + swap runtime) + fast boundary + slow boundary = 3 chunks.
+    assert_eq!(chunks.len(), 3, "chunks: {chunks:?}");
+    assert!(chunks[0].starts_with("<!doctype html><html lang=\"en\"><head>"));
+    assert!(chunks[0].contains("<title>Cordis &lt;Dashboard&gt;</title>"));
+    assert!(chunks[0].contains("<meta name=\"description\" content=\"Page at /dashboard\">"));
+    assert!(chunks[0].contains("<style>main{display:block}</style>"));
+    assert!(chunks[0].contains("</head><body>"));
+    // Template <slot> fallbacks appear immediately in the initial shell chunk.
+    assert!(chunks[0].contains("<span>Loading slow...</span>"));
+    assert!(chunks[0].contains("<span>Loading fast...</span>"));
+    assert!(chunks[0].contains("window.$cordisRC"));
     // Fast async slot swaps BEFORE slow async slot (out-of-order Suspense).
-    assert!(chunks[4].contains("<section>FAST_DATA</section>"));
-    assert!(chunks[5].contains("<section>SLOW_DATA</section>"));
-    assert!(chunks[5].ends_with("</body></html>"));
+    assert!(chunks[1].contains("<section>FAST_DATA</section>"));
+    assert!(chunks[2].contains("<section>SLOW_DATA</section>"));
+    assert!(chunks[2].ends_with("</body></html>"));
 
     // Fragment-level RenderHead composition hoists head nodes into an enclosing document.
     let inner_html = render_to_ssr_html(

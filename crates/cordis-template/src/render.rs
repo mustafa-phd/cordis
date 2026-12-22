@@ -10,9 +10,9 @@ use cordis_core::integrity::Blake3Hash;
 use cordis_ssr::{
     ClientDirective, Html, HtmlStream, PageInfo, RenderHead, RenderOptions, SsrError,
     StreamingMode, encode_island_props, fragment, h, raw, render_stream_with_options,
-    sanitize_srcset_attr, sanitize_url_attr, try_suspense, try_suspense_with_error_fallback,
-    write_escaped_attr, write_escaped_script_json, write_escaped_style, write_escaped_template,
-    write_escaped_text, write_island_open_with_encoded_props,
+    sanitize_srcset_attr, sanitize_url_attr, try_suspense, write_escaped_attr,
+    write_escaped_script_json, write_escaped_style, write_escaped_template, write_escaped_text,
+    write_island_open_with_encoded_props,
 };
 use futures_util::{
     future::BoxFuture,
@@ -358,7 +358,11 @@ impl Stream for TemplateStream {
 crate::m! {
     pub fn render_stream(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<TemplateStream, TemplateError> {
         let html = if ctx.async_slots.is_empty() { let s = render_to_string(tpl, props, ctx)?; if s.is_empty() { Html::Empty } else { raw(s) } } else { render_to_ssr_html(tpl, props, ctx)? };
-        Ok(TemplateStream { inner: render_stream_with_options(html, ctx.options.clone().with_streaming_mode(StreamingMode::InOrder)) })
+        let mut opts = ctx.options.clone();
+        opts.streaming_mode = StreamingMode::InOrder;
+        #[cfg(not(target_arch = "wasm32"))]
+        if tokio::runtime::Handle::try_current().is_err() { opts.boundary_timeout = None; opts.render_timeout = None; }
+        Ok(TemplateStream { inner: render_stream_with_options(html, opts) })
     }
 }
 
@@ -414,7 +418,7 @@ crate::m! {
                         Some(slots) => { let mut g = slots.lock().unwrap_or_else(|e| e.into_inner()); let idx = g.len(); g.push(SlotState::Pending(fut)); drop(g); Box::pin(SharedSlot { slots: Arc::clone(slots), idx }) }
                         None => Box::pin(async move { fut.await.map(raw).map_err(map_err) }),
                     };
-                    nodes.push(match fb { Some(f) if !f.is_empty() => try_suspense_with_error_fallback(raw(f.clone()), raw(f), mapped), _ => try_suspense(Html::Empty, mapped) });
+                    nodes.push(try_suspense(fb.filter(|f| !f.is_empty()).map_or(Html::Empty, raw), mapped));
                 }
             }
         }

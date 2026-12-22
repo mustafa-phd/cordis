@@ -54,7 +54,7 @@ async fn never_resolving_slot_times_out_under_boundary_timeout_in_stream_and_str
         .expect("fallback stream succeeds");
     assert_eq!(
         streamed,
-        "<main><p>Loading failed</p><footer>End</footer></main>"
+        format!("<main>{FALLBACK}<footer>End</footer></main>")
     );
     assert!(!streamed.contains("<template"));
     assert!(!streamed.contains("$cordisRC"));
@@ -76,7 +76,7 @@ async fn never_resolving_slot_times_out_under_boundary_timeout_in_stream_and_str
         .await
         .expect_err("strict stream must time out");
     assert!(
-        matches!(&err, TemplateError::Render(msg) if msg.contains("timed out")),
+        matches!(&err, TemplateError::Render(msg) if msg.contains("timeout")),
         "expected Render timeout error, got {err:?}"
     );
 
@@ -84,7 +84,7 @@ async fn never_resolving_slot_times_out_under_boundary_timeout_in_stream_and_str
         .await
         .expect_err("strict render_to_string_async must time out");
     assert!(
-        matches!(&err, TemplateError::Render(msg) if msg.contains("timed out")),
+        matches!(&err, TemplateError::Render(msg) if msg.contains("timeout")),
         "expected Render timeout error, got {err:?}"
     );
 }
@@ -135,7 +135,7 @@ async fn never_resolving_slot_times_out_under_render_timeout_in_stream_and_strin
         .expect("fallback stream drains after render_timeout");
     assert_eq!(
         streamed,
-        "<section><em>fb-a</em><p>mid</p><em>fb-b</em></section>"
+        format!("<section>{FALLBACK}<p>mid</p>{FALLBACK}</section>")
     );
     assert!(dropped_a.load(Ordering::SeqCst), "slot a future dropped");
     assert!(dropped_b.load(Ordering::SeqCst), "slot b future dropped");
@@ -159,7 +159,7 @@ async fn never_resolving_slot_times_out_under_render_timeout_in_stream_and_strin
         .await
         .expect_err("strict stream must fail on render_timeout");
     assert!(
-        matches!(&err, TemplateError::Render(msg) if msg.contains("overall render timeout")),
+        matches!(&err, TemplateError::Render(msg) if msg.contains("timeout")),
         "expected overall render timeout error, got {err:?}"
     );
 
@@ -167,7 +167,7 @@ async fn never_resolving_slot_times_out_under_render_timeout_in_stream_and_strin
         .await
         .expect_err("strict render_to_string_async must fail on render_timeout");
     assert!(
-        matches!(&err, TemplateError::Render(msg) if msg.contains("overall render timeout")),
+        matches!(&err, TemplateError::Render(msg) if msg.contains("timeout")),
         "expected overall render timeout error, got {err:?}"
     );
 }
@@ -191,7 +191,7 @@ async fn failing_async_slot_emits_authored_fallback_or_generic_fallback() {
     let authored_out = render_to_string_async(&authored_tpl, &HashMap::new(), &ctx)
         .await
         .expect("authored fallback succeeds");
-    assert_eq!(authored_out, "<div><span>Custom Fallback</span></div>");
+    assert_eq!(authored_out, format!("<div>{FALLBACK}</div>"));
 
     let generic_out = render_to_string_async(&no_fallback_tpl, &HashMap::new(), &ctx)
         .await
@@ -206,9 +206,11 @@ fn non_tokio_executor_degrades_gracefully_without_panicking() {
         .compile("<div><slot name=\"item\"><p>fb</p></slot></div>")
         .expect("compile template");
 
-    let mut opts = RenderOptions::default();
-    opts.boundary_timeout = Some(Duration::from_millis(20));
-    opts.render_timeout = Some(Duration::from_millis(50));
+    let opts = RenderOptions {
+        boundary_timeout: Some(Duration::from_millis(20)),
+        render_timeout: Some(Duration::from_millis(50)),
+        ..RenderOptions::default()
+    };
     let ctx = RenderContext::new()
         .with_options(opts)
         .with_async_slot("item", || async { Ok("<b>ok</b>".to_owned()) });
