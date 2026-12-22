@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -47,6 +47,19 @@ fn format_resolution(pkg: &Package) -> String {
 /// - Every dependency entry is mapped to a directed `(parent_location, child_location)` edge in
 ///   `InstallGraph::edges`.
 pub fn lockfile_to_install_graph(lockfile: &Lockfile, workspace_root: &Path) -> InstallGraph {
+    lockfile_to_install_graph_with_manifests(lockfile, workspace_root, &BTreeMap::new())
+}
+
+/// Convert a parsed [`cargo_lock::Lockfile`] into a deterministic [`InstallGraph`], resolving
+/// local workspace package `realpath` values from `member_paths` when available.
+///
+/// Falls back cleanly to `{workspace_root}/{name}@{version}` for any local crate absent from
+/// `member_paths`.
+pub fn lockfile_to_install_graph_with_manifests(
+    lockfile: &Lockfile,
+    workspace_root: &Path,
+    member_paths: &BTreeMap<String, PathBuf>,
+) -> InstallGraph {
     let root_norm = normalize_path(workspace_root);
 
     let mut all_packages: Vec<&Package> = lockfile.packages.iter().collect();
@@ -99,7 +112,10 @@ pub fn lockfile_to_install_graph(lockfile: &Lockfile, workspace_root: &Path) -> 
         };
 
         let realpath = if local {
-            format!("{root_norm}/{name}@{version_str}")
+            member_paths
+                .get(&name)
+                .map(|dir| normalize_path(dir))
+                .unwrap_or_else(|| format!("{root_norm}/{name}@{version_str}"))
         } else {
             location.clone()
         };
@@ -180,6 +196,19 @@ pub async fn load_cargo_lock_with_limit(
     timeout: Duration,
     max_bytes: u64,
 ) -> Result<Option<InstallGraph>, PackageManagerError> {
+    load_cargo_lock_with_manifests(workspace_root, timeout, max_bytes, &BTreeMap::new()).await
+}
+
+/// Load and parse `<workspace_root>/Cargo.lock` into an [`InstallGraph`], populating local
+/// workspace crate `realpath` entries from `member_paths` when present.
+///
+/// Returns `Ok(None)` if `Cargo.lock` does not exist at `workspace_root`.
+pub async fn load_cargo_lock_with_manifests(
+    workspace_root: impl AsRef<Path>,
+    timeout: Duration,
+    max_bytes: u64,
+    member_paths: &BTreeMap<String, PathBuf>,
+) -> Result<Option<InstallGraph>, PackageManagerError> {
     let root_ref = workspace_root.as_ref();
     let canonical_root = tokio::fs::canonicalize(root_ref).await?;
     let root_meta = tokio::fs::metadata(&canonical_root).await?;
@@ -254,9 +283,10 @@ pub async fn load_cargo_lock_with_limit(
                 message: err.to_string(),
             })?;
 
-        Ok(lockfile_to_install_graph(
+        Ok(lockfile_to_install_graph_with_manifests(
             &lockfile,
             &canonical_root_for_task,
+            member_paths,
         ))
     })
     .await
