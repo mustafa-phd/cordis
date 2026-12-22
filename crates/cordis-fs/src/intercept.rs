@@ -440,4 +440,52 @@ impl FsPolicy {
         }
         granted.contains(required)
     }
+
+    /// Returns the tightest `file:` confinement root URL that grants `required` permissions
+    /// for `url`, or `None` if `url` is not a `file:` URL or `required` is granted at the
+    /// catch-all or scheme level (no directory prefix confinement).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn confinement_root(&self, url: &Url, required: FsPermissionSet) -> Option<Url> {
+        if required.is_empty() || url.scheme() != "file" {
+            return None;
+        }
+        if self.catch_all.contains(required) {
+            return None;
+        }
+        if self
+            .schemes
+            .get("file")
+            .is_some_and(|perms| perms.contains(required))
+        {
+            return None;
+        }
+        let mut granted = self.catch_all;
+        if let Some(&perms) = self.schemes.get("file") {
+            granted |= perms;
+        }
+        let mut node = self.url_tries.get("file")?;
+        let href = url.as_str();
+        let mut best_end: Option<usize> = None;
+        let mut offset = 0usize;
+        for seg in href.split('/') {
+            let seg_end = offset + seg.len();
+            let Some(child) = node.children.get(seg) else {
+                break;
+            };
+            node = child;
+            let prev_granted = granted;
+            granted |= node.permissions;
+            if granted.contains(required)
+                && (best_end.is_none()
+                    || node.permissions.intersects(required)
+                    || granted != prev_granted)
+            {
+                best_end = Some(seg_end);
+            }
+            offset = seg_end + 1;
+        }
+        let end = best_end?;
+        let prefix = &href[..end];
+        Url::parse(prefix).ok()
+    }
 }

@@ -7,6 +7,7 @@ use futures_util::{StreamExt, stream};
 use tokio::io::AsyncWriteExt;
 use url::Url;
 
+use crate::fs::current_local_confinement;
 use crate::{
     AccessMode, BoxFuture, ByteStream, Capabilities, ConditionalCapabilities, DirEntry,
     DirEntryStream, FsError, FsErrorCode, FsProvider, FsResult, RangeCapability, ReadOptions,
@@ -17,15 +18,15 @@ use crate::{
 use super::super::error::{Operation, to_fs_error};
 use super::super::watcher::watch_path;
 use super::helpers::{
-    CHUNK_SIZE, MAX_LINKS, assert_directory, assert_file, decode_os_str, decode_path_to_url,
-    entry_type_from_ft, has_trailing_sep_str, link_target, match_file, mismatch,
+    CHUNK_SIZE, LocalOpenSpec, MAX_LINKS, assert_directory, assert_file, decode_os_str,
+    decode_path_to_url, entry_type_from_ft, has_trailing_sep_str, link_target, open_local_file,
     open_matching_write, to_entry, to_path, to_stats, to_version,
 };
 
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 #[cfg(target_os = "linux")]
 use super::super::sys::try_ficlone;
@@ -92,79 +93,15 @@ enum ReadInit {
         file: std::fs::File,
         first_chunk: Option<Vec<u8>>,
         offset: u64,
-        known_end: Option<u64>,
+        effective_end: u64,
         version: Option<String>,
     },
-}
-
-struct UnknownReadStreamState {
-    file: Option<std::fs::File>,
-    scratch: Vec<u8>,
-    offset: u64,
-    start: u64,
-    end: Option<u64>,
-    url: Url,
-}
-
-enum NextUnknownChunk {
-    Data {
-        chunk: Vec<u8>,
-        file: Option<std::fs::File>,
-        scratch: Vec<u8>,
-        offset: u64,
-    },
-    Eof,
-    Err(FsError),
 }
 
 pub fn read_regular_chunk(file: &mut std::fs::File, to_read: usize) -> io::Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(to_read);
     file.take(to_read as u64).read_to_end(&mut buf)?;
     Ok(buf)
-}
-
-fn read_unknown_chunk(
-    mut file: std::fs::File,
-    mut scratch: Vec<u8>,
-    mut offset: u64,
-    start: u64,
-    end: Option<u64>,
-    url: &Url,
-) -> NextUnknownChunk {
-    loop {
-        let remaining = match end {
-            Some(e) if offset >= e => return NextUnknownChunk::Eof,
-            Some(e) => (e - offset).min(CHUNK_SIZE as u64) as usize,
-            None => CHUNK_SIZE,
-        };
-        if scratch.len() < remaining {
-            scratch.resize(remaining, 0);
-        }
-        match file.read(&mut scratch[..remaining]) {
-            Ok(0) => return NextUnknownChunk::Eof,
-            Ok(n) => {
-                let skip = start.saturating_sub(offset) as usize;
-                offset += n as u64;
-                if skip < n {
-                    let chunk = scratch[skip..n].to_vec();
-                    let next_file = if end.is_some_and(|e| offset >= e) {
-                        None
-                    } else {
-                        Some(file)
-                    };
-                    return NextUnknownChunk::Data {
-                        chunk,
-                        file: next_file,
-                        scratch,
-                        offset,
-                    };
-                }
-                // Skipped entire chunk (sequential skip on FIFO); keep reading.
-            }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return NextUnknownChunk::Err(to_fs_error(err, url, Operation::Read)),
-        }
-    }
 }
 
 fn resolve_missing_canonical_url(
@@ -268,43 +205,24 @@ impl FsProvider for LocalFs {
             let end = options.end.map(|e| e.max(0) as u64);
 
             let open_path = resolved.path;
+            let open_root = current_local_confinement().primary;
             let open_url = url.clone();
             let if_match = options.if_match;
             let init = tokio::task::spawn_blocking(move || -> FsResult<ReadInit> {
-                let mut opts = std::fs::OpenOptions::new();
-                opts.read(true);
-                #[cfg(unix)]
-                if if_match.is_some() {
-                    opts.custom_flags(libc::O_NONBLOCK);
-                }
-                let mut file = opts.open(&open_path).map_err(|err| {
-                    if let Some(ref expected) = if_match {
-                        #[cfg(unix)]
-                        if err.raw_os_error() == Some(libc::EISDIR) {
-                            return mismatch(&open_url, expected, "a directory").with_cause(err);
-                        }
-                        if err.kind() == io::ErrorKind::IsADirectory {
-                            return mismatch(&open_url, expected, "a directory").with_cause(err);
-                        }
-                    }
-                    to_fs_error(err, &open_url, Operation::Read)
-                })?;
+                let spec = LocalOpenSpec {
+                    read: true,
+                    ..Default::default()
+                };
+                let (mut file, meta) = open_local_file(
+                    &open_path,
+                    open_root.as_deref(),
+                    &open_url,
+                    Operation::Read,
+                    spec,
+                    if_match.as_deref(),
+                )?;
 
-                let meta = file
-                    .metadata()
-                    .map_err(|err| to_fs_error(err, &open_url, Operation::Read))?;
-
-                if let Some(ref expected) = if_match {
-                    match_file(&open_url, &meta, expected)?;
-                } else if meta.is_dir() {
-                    return Err(FsError::new(
-                        FsErrorCode::IsADirectory,
-                        Some(open_url.clone()),
-                        format!("is a directory: {open_url}"),
-                    ));
-                }
-
-                let version = meta.is_file().then(|| to_version(&meta));
+                let version = Some(to_version(&meta));
 
                 if let Some(e) = end
                     && e <= start
@@ -312,44 +230,34 @@ impl FsProvider for LocalFs {
                     return Ok(ReadInit::Empty { version });
                 }
 
-                if meta.is_file() {
-                    let file_len = meta.len();
-                    if start >= file_len {
-                        return Ok(ReadInit::Empty { version });
-                    }
-                    if start > 0 {
-                        file.seek(io::SeekFrom::Start(start))
-                            .map_err(|err| to_fs_error(err, &open_url, Operation::Read))?;
-                    }
-                    let effective_end = match end {
-                        Some(e) => e.min(file_len),
-                        None => file_len,
-                    };
-                    let to_read = (effective_end - start).min(CHUNK_SIZE as u64) as usize;
-                    let buf = read_regular_chunk(&mut file, to_read)
-                        .map_err(|err| to_fs_error(err, &open_url, Operation::Read))?;
-                    let n = buf.len();
-                    if n == 0 {
-                        return Ok(ReadInit::Empty { version });
-                    }
-                    let offset = start + n as u64;
-                    if offset >= effective_end || n < to_read {
-                        return Ok(ReadInit::Single { buf, version });
-                    }
-                    return Ok(ReadInit::Stream {
-                        file,
-                        first_chunk: Some(buf),
-                        offset,
-                        known_end: Some(effective_end),
-                        version,
-                    });
+                let file_len = meta.len();
+                if start >= file_len {
+                    return Ok(ReadInit::Empty { version });
                 }
-
+                if start > 0 {
+                    file.seek(io::SeekFrom::Start(start))
+                        .map_err(|err| to_fs_error(err, &open_url, Operation::Read))?;
+                }
+                let effective_end = match end {
+                    Some(e) => e.min(file_len),
+                    None => file_len,
+                };
+                let to_read = (effective_end - start).min(CHUNK_SIZE as u64) as usize;
+                let buf = read_regular_chunk(&mut file, to_read)
+                    .map_err(|err| to_fs_error(err, &open_url, Operation::Read))?;
+                let n = buf.len();
+                if n == 0 {
+                    return Ok(ReadInit::Empty { version });
+                }
+                let offset = start + n as u64;
+                if offset >= effective_end || n < to_read {
+                    return Ok(ReadInit::Single { buf, version });
+                }
                 Ok(ReadInit::Stream {
                     file,
-                    first_chunk: None,
-                    offset: 0,
-                    known_end: None,
+                    first_chunk: Some(buf),
+                    offset,
+                    effective_end,
                     version,
                 })
             })
@@ -371,7 +279,7 @@ impl FsProvider for LocalFs {
                     mut file,
                     first_chunk,
                     mut offset,
-                    known_end: Some(effective_end),
+                    effective_end,
                     version,
                 } => {
                     let (tx, rx) = tokio::sync::mpsc::channel::<FsResult<Vec<u8>>>(READAHEAD_CAP);
@@ -415,63 +323,6 @@ impl FsProvider for LocalFs {
                         version,
                     })
                 }
-                ReadInit::Stream {
-                    file,
-                    first_chunk: _,
-                    offset,
-                    known_end: None,
-                    version,
-                } => {
-                    let state = UnknownReadStreamState {
-                        file: Some(file),
-                        scratch: Vec::new(),
-                        offset,
-                        start,
-                        end,
-                        url,
-                    };
-                    let s = stream::unfold(state, |mut state| async move {
-                        let file = state.file.take()?;
-                        let scratch = std::mem::take(&mut state.scratch);
-                        let read_url = state.url.clone();
-                        let offset = state.offset;
-                        let start = state.start;
-                        let end = state.end;
-
-                        match tokio::task::spawn_blocking(move || {
-                            read_unknown_chunk(file, scratch, offset, start, end, &read_url)
-                        })
-                        .await
-                        {
-                            Ok(NextUnknownChunk::Data {
-                                chunk,
-                                file,
-                                scratch,
-                                offset,
-                            }) => {
-                                state.file = file;
-                                state.scratch = scratch;
-                                state.offset = offset;
-                                Some((Ok(chunk), state))
-                            }
-                            Ok(NextUnknownChunk::Eof) => None,
-                            Ok(NextUnknownChunk::Err(err)) => Some((Err(err), state)),
-                            Err(err) => {
-                                let fs_err = FsError::new(
-                                    FsErrorCode::Unknown,
-                                    Some(state.url.clone()),
-                                    err.to_string(),
-                                );
-                                Some((Err(fs_err), state))
-                            }
-                        }
-                    });
-
-                    Ok(ReadResult {
-                        stream: Box::pin(s),
-                        version,
-                    })
-                }
             }
         })
     }
@@ -486,32 +337,44 @@ impl FsProvider for LocalFs {
             let resolved = to_path(&url)?;
             assert_file(&resolved, &url)?;
 
+            let open_root = current_local_confinement().primary;
             let mut file = if let Some(ref if_match) = options.if_match {
-                open_matching_write(&resolved.path, &url, if_match, options.append).await?
+                open_matching_write(
+                    resolved.path.clone(),
+                    open_root,
+                    url.clone(),
+                    if_match.clone(),
+                    options.append,
+                )
+                .await?
             } else {
-                let mut opts = tokio::fs::OpenOptions::new();
-                if options.append {
-                    opts.append(true);
-                    if options.exclusive {
-                        opts.create_new(true);
-                    } else {
-                        opts.create(true);
-                    }
-                } else {
-                    opts.write(true);
-                    if options.exclusive {
-                        opts.create_new(true);
-                    } else {
-                        opts.create(true).truncate(true);
-                    }
-                }
-                #[cfg(unix)]
-                if let Some(mode) = options.mode {
-                    opts.mode(mode);
-                }
-                opts.open(&resolved.path)
-                    .await
-                    .map_err(|err| to_fs_error(err, &url, Operation::Write))?
+                let open_path = resolved.path.clone();
+                let open_url = url.clone();
+                let spec = LocalOpenSpec {
+                    write: !options.append,
+                    append: options.append,
+                    create: !options.exclusive,
+                    create_new: options.exclusive,
+                    truncate: !options.append && !options.exclusive,
+                    mode: options.mode,
+                    ..Default::default()
+                };
+                let std_file = tokio::task::spawn_blocking(move || -> FsResult<std::fs::File> {
+                    let (file, _meta) = open_local_file(
+                        &open_path,
+                        open_root.as_deref(),
+                        &open_url,
+                        Operation::Write,
+                        spec,
+                        None,
+                    )?;
+                    Ok(file)
+                })
+                .await
+                .map_err(|err| {
+                    FsError::new(FsErrorCode::Unknown, Some(url.clone()), err.to_string())
+                })??;
+                tokio::fs::File::from_std(std_file)
             };
 
             let created_id: Option<(u64, u64)> = if options.exclusive {
@@ -664,12 +527,8 @@ impl FsProvider for LocalFs {
         Box::pin(async move {
             let resolved = to_path(&url)?;
             let entry = to_entry(&resolved.path);
-            if resolved.trailing_sep {
-                let meta = tokio::fs::metadata(&entry)
-                    .await
-                    .map_err(|err| to_fs_error(err, &url, Operation::SetTimes))?;
-                assert_directory(&entry, &meta, &url, Operation::SetTimes).await?;
-            }
+            let open_root = current_local_confinement().primary;
+            let trailing_sep = resolved.trailing_sep;
             let atime = atime_ms
                 .map(|ms| millis_to_system_time(ms, &url))
                 .transpose()?;
@@ -678,29 +537,79 @@ impl FsProvider for LocalFs {
                 .transpose()?;
             let op_url = url.clone();
             tokio::task::spawn_blocking(move || -> FsResult<()> {
-                let file = {
+                let (file, meta) = {
                     #[cfg(unix)]
                     {
-                        match std::fs::File::open(&entry) {
-                            Ok(f) => f,
-                            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                                std::fs::OpenOptions::new()
-                                    .write(true)
-                                    .open(&entry)
-                                    .map_err(|e| to_fs_error(e, &op_url, Operation::SetTimes))?
+                        let read_spec = LocalOpenSpec {
+                            read: true,
+                            allow_dir: true,
+                            ..Default::default()
+                        };
+                        match open_local_file(
+                            &entry,
+                            open_root.as_deref(),
+                            &op_url,
+                            Operation::SetTimes,
+                            read_spec,
+                            None,
+                        ) {
+                            Ok(pair) => pair,
+                            Err(err) if err.code == FsErrorCode::PermissionDenied => {
+                                let write_spec = LocalOpenSpec {
+                                    write: true,
+                                    allow_dir: true,
+                                    ..Default::default()
+                                };
+                                open_local_file(
+                                    &entry,
+                                    open_root.as_deref(),
+                                    &op_url,
+                                    Operation::SetTimes,
+                                    write_spec,
+                                    None,
+                                )?
                             }
-                            Err(err) => return Err(to_fs_error(err, &op_url, Operation::SetTimes)),
+                            Err(err) => return Err(err),
                         }
                     }
                     #[cfg(not(unix))]
                     {
-                        match std::fs::OpenOptions::new().write(true).open(&entry) {
-                            Ok(f) => f,
-                            Err(_) => std::fs::File::open(&entry)
-                                .map_err(|err| to_fs_error(err, &op_url, Operation::SetTimes))?,
+                        let write_spec = LocalOpenSpec {
+                            write: true,
+                            allow_dir: true,
+                            ..Default::default()
+                        };
+                        match open_local_file(
+                            &entry,
+                            open_root.as_deref(),
+                            &op_url,
+                            Operation::SetTimes,
+                            write_spec,
+                            None,
+                        ) {
+                            Ok(pair) => pair,
+                            Err(_) => {
+                                let read_spec = LocalOpenSpec {
+                                    read: true,
+                                    allow_dir: true,
+                                    ..Default::default()
+                                };
+                                open_local_file(
+                                    &entry,
+                                    open_root.as_deref(),
+                                    &op_url,
+                                    Operation::SetTimes,
+                                    read_spec,
+                                    None,
+                                )?
+                            }
                         }
                     }
                 };
+                if trailing_sep && !meta.is_dir() {
+                    let msg = format!("expected a directory at {op_url}");
+                    return Err(FsError::new(FsErrorCode::NotADirectory, Some(op_url), msg));
+                }
                 let mut times = std::fs::FileTimes::new();
                 if let Some(a) = atime {
                     times = times.set_accessed(a);
@@ -720,33 +629,44 @@ impl FsProvider for LocalFs {
         Box::pin(async move {
             let resolved = to_path(&url)?;
             assert_file(&resolved, &url)?;
-            let file = match tokio::fs::OpenOptions::new()
-                .write(true)
-                .open(&resolved.path)
-                .await
-            {
-                Ok(f) => f,
-                Err(err) => {
-                    #[cfg(windows)]
-                    if err.kind() == io::ErrorKind::PermissionDenied
-                        && tokio::fs::metadata(&resolved.path)
-                            .await
-                            .map(|m| m.is_dir())
-                            .unwrap_or(false)
-                    {
-                        return Err(FsError::new(
-                            FsErrorCode::IsADirectory,
-                            Some(url.clone()),
-                            format!("is a directory: {url}"),
-                        )
-                        .with_cause(err));
+            let open_path = resolved.path;
+            let open_root = current_local_confinement().primary;
+            let op_url = url.clone();
+            tokio::task::spawn_blocking(move || -> FsResult<()> {
+                let spec = LocalOpenSpec {
+                    write: true,
+                    ..Default::default()
+                };
+                let (file, _meta) = match open_local_file(
+                    &open_path,
+                    open_root.as_deref(),
+                    &op_url,
+                    Operation::SetLen,
+                    spec,
+                    None,
+                ) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        #[cfg(windows)]
+                        if err.code == FsErrorCode::PermissionDenied
+                            && std::fs::metadata(&open_path)
+                                .map(|m| m.is_dir())
+                                .unwrap_or(false)
+                        {
+                            return Err(FsError::new(
+                                FsErrorCode::IsADirectory,
+                                Some(op_url.clone()),
+                                format!("is a directory: {op_url}"),
+                            ));
+                        }
+                        return Err(err);
                     }
-                    return Err(to_fs_error(err, &url, Operation::SetLen));
-                }
-            };
-            file.set_len(size)
-                .await
-                .map_err(|err| to_fs_error(err, &url, Operation::SetLen))
+                };
+                file.set_len(size)
+                    .map_err(|err| to_fs_error(err, &op_url, Operation::SetLen))
+            })
+            .await
+            .map_err(|err| FsError::new(FsErrorCode::Unknown, Some(url), err.to_string()))?
         })
     }
 
@@ -908,38 +828,50 @@ impl FsProvider for LocalFs {
             let to_path_buf = to.path;
             let src_url = src.clone();
             let dest_url = dest.clone();
+            let confinement = current_local_confinement();
+            let src_root = confinement.copy_src;
+            let dest_root = confinement.primary;
 
             tokio::task::spawn_blocking(move || -> FsResult<()> {
-                let mut src_file = std::fs::File::open(&from_path)
-                    .map_err(|err| to_fs_error(err, &src_url, Operation::Copy))?;
-                let src_meta = src_file
-                    .metadata()
-                    .map_err(|err| to_fs_error(err, &src_url, Operation::Copy))?;
-                if src_meta.is_dir() {
-                    return Err(FsError::new(
-                        FsErrorCode::IsADirectory,
-                        Some(src_url.clone()),
-                        format!("is a directory: {src_url}"),
-                    ));
-                }
+                let src_spec = LocalOpenSpec {
+                    read: true,
+                    ..Default::default()
+                };
+                let (mut src_file, src_meta) = open_local_file(
+                    &from_path,
+                    src_root.as_deref(),
+                    &src_url,
+                    Operation::Copy,
+                    src_spec,
+                    None,
+                )?;
 
-                let mut dest_opts = std::fs::OpenOptions::new();
-                dest_opts.write(true);
-                if exclusive {
-                    dest_opts.create_new(true);
-                } else {
-                    dest_opts.create(true).truncate(true);
-                }
                 #[cfg(unix)]
                 let src_mode = src_meta.mode() & 0o7777;
-                #[cfg(unix)]
-                dest_opts.mode(src_mode);
+                #[cfg(not(unix))]
+                let _ = &src_meta;
 
-                let mut dest_file = match dest_opts.open(&to_path_buf) {
-                    Ok(f) => f,
+                let dest_spec = LocalOpenSpec {
+                    write: true,
+                    create: !exclusive,
+                    create_new: exclusive,
+                    truncate: !exclusive,
+                    #[cfg(unix)]
+                    mode: Some(src_mode),
+                    ..Default::default()
+                };
+                let (mut dest_file, _dest_meta) = match open_local_file(
+                    &to_path_buf,
+                    dest_root.as_deref(),
+                    &dest_url,
+                    Operation::Copy,
+                    dest_spec,
+                    None,
+                ) {
+                    Ok(pair) => pair,
                     Err(err) => {
                         #[cfg(windows)]
-                        if err.kind() == io::ErrorKind::PermissionDenied
+                        if err.code == FsErrorCode::PermissionDenied
                             && std::fs::metadata(&to_path_buf)
                                 .map(|m| m.is_dir())
                                 .unwrap_or(false)
@@ -948,15 +880,9 @@ impl FsProvider for LocalFs {
                                 FsErrorCode::IsADirectory,
                                 Some(dest_url.clone()),
                                 format!("is a directory: {dest_url}"),
-                            )
-                            .with_cause(err));
+                            ));
                         }
-                        let err_url = if err.kind() == io::ErrorKind::AlreadyExists {
-                            &dest_url
-                        } else {
-                            &src_url
-                        };
-                        return Err(to_fs_error(err, err_url, Operation::Copy));
+                        return Err(err);
                     }
                 };
 
