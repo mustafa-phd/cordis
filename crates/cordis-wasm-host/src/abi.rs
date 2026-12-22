@@ -30,7 +30,10 @@ pub use cordis_guest::services::ssr::{
     UnregisterHeadHookResponse, UnregisterSlotProviderRequest, UnregisterSlotProviderResponse,
 };
 pub use cordis_guest::services::timer::{
-    CancelTimerRequest, CancelTimerResponse, ScheduleTimerRequest, ScheduleTimerResponse,
+    CancelTimerRequest, CancelTimerResponse, ConflictPolicy, GetNamedTimerResponse,
+    ListNamedTimersResponse, NamedTimerInfo, NamedTimerKind, NamedTimerRequest,
+    PauseNamedTimerResponse, ResumeNamedTimerResponse, ScheduleCronRequest,
+    ScheduleNamedTimerRequest, ScheduleTimerRequest, ScheduleTimerResponse,
 };
 pub use cordis_guest::services::variables::{
     VariableGetRequest, VariableGetResponse, VariableListKeysResponse,

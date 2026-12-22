@@ -526,3 +526,143 @@ fn kv_ttl_increment_and_cas_request_ref_wire_parity_and_client_helpers() {
     assert!(cas.swapped);
     assert_eq!(cas.version, 4);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn timer_cron_and_named_control_helpers_round_trip_postcard() {
+    use cordis_guest::services::{SERVICE_TIMER, timer};
+    use cordis_guest::testing::TestHarness;
+
+    let harness = TestHarness::new();
+
+    harness.mock_service_typed::<timer::ScheduleCronRequest, timer::ScheduleTimerResponse, _>(
+        SERVICE_TIMER,
+        "schedule_cron",
+        |req| {
+            let payload: String = cordis_guest::codec::decode(&req.payload).unwrap();
+            assert_eq!(payload, "cleanup");
+            let id = if req.utc_offset_secs == 0 { 10 } else { 11 };
+            Ok(timer::ScheduleTimerResponse { timer_id: id })
+        },
+    );
+
+    harness
+        .mock_service_typed::<timer::ScheduleNamedTimerRequest, timer::ScheduleTimerResponse, _>(
+            SERVICE_TIMER,
+            "schedule_named",
+            |req| {
+                assert_eq!(req.name, "daily-sync");
+                assert_eq!(req.policy, timer::ConflictPolicy::Replace);
+                assert_eq!(req.event_name, "sync:tick");
+                match req.kind {
+                    timer::NamedTimerKind::Cron {
+                        ref expression,
+                        utc_offset_secs,
+                    } => {
+                        assert_eq!(expression, "0 30 2 * * *");
+                        assert_eq!(utc_offset_secs, 28_800);
+                    }
+                    other => panic!("expected cron kind, got {other:?}"),
+                }
+                Ok(timer::ScheduleTimerResponse { timer_id: 42 })
+            },
+        );
+
+    harness.mock_service_typed::<timer::NamedTimerRequest, timer::PauseNamedTimerResponse, _>(
+        SERVICE_TIMER,
+        "pause_named",
+        |req| {
+            Ok(timer::PauseNamedTimerResponse {
+                paused: req.name == "daily-sync",
+            })
+        },
+    );
+
+    harness.mock_service_typed::<timer::NamedTimerRequest, timer::ResumeNamedTimerResponse, _>(
+        SERVICE_TIMER,
+        "resume_named",
+        |req| {
+            Ok(timer::ResumeNamedTimerResponse {
+                resumed: req.name == "daily-sync",
+            })
+        },
+    );
+
+    harness.mock_service_typed::<timer::NamedTimerRequest, timer::CancelTimerResponse, _>(
+        SERVICE_TIMER,
+        "cancel_named",
+        |req| {
+            Ok(timer::CancelTimerResponse {
+                cancelled: req.name == "daily-sync",
+            })
+        },
+    );
+
+    let sample_info = timer::NamedTimerInfo {
+        name: "daily-sync".to_string(),
+        timer_id: 42,
+        kind: timer::NamedTimerKind::Cron {
+            expression: "0 30 2 * * *".to_string(),
+            utc_offset_secs: 28_800,
+        },
+        next_run_utc_ms: Some(1_700_000_000_000),
+        paused: true,
+        last_run_utc_ms: None,
+        run_count: 0,
+        skipped_count: 0,
+        running: false,
+    };
+    let info_for_get = sample_info.clone();
+    harness.mock_service_typed::<timer::NamedTimerRequest, timer::GetNamedTimerResponse, _>(
+        SERVICE_TIMER,
+        "get_named",
+        move |req| {
+            Ok(timer::GetNamedTimerResponse {
+                info: (req.name == "daily-sync").then(|| info_for_get.clone()),
+            })
+        },
+    );
+
+    let info_for_list = sample_info.clone();
+    harness.mock_service_typed::<(), timer::ListNamedTimersResponse, _>(
+        SERVICE_TIMER,
+        "list_named",
+        move |()| {
+            Ok(timer::ListNamedTimersResponse {
+                timers: vec![info_for_list.clone()],
+            })
+        },
+    );
+
+    assert_eq!(
+        timer::schedule_cron("0 * * * *", "cron:utc", &"cleanup").unwrap(),
+        10
+    );
+    assert_eq!(
+        timer::schedule_cron_with_offset("0 * * * *", 3600, "cron:offset", &"cleanup").unwrap(),
+        11
+    );
+    assert_eq!(
+        timer::schedule_named_cron(
+            "daily-sync",
+            "0 30 2 * * *",
+            28_800,
+            timer::ConflictPolicy::Replace,
+            "sync:tick",
+            &7u32,
+        )
+        .unwrap(),
+        42
+    );
+    assert!(timer::pause_named("daily-sync").unwrap());
+    assert!(!timer::pause_named("missing").unwrap());
+    assert_eq!(
+        timer::get_named("daily-sync").unwrap(),
+        Some(sample_info.clone())
+    );
+    assert_eq!(timer::get_named("missing").unwrap(), None);
+    assert_eq!(timer::list_named().unwrap(), vec![sample_info]);
+    assert!(timer::resume_named("daily-sync").unwrap());
+    assert!(timer::cancel_named("daily-sync").unwrap());
+    assert!(!timer::cancel_named("missing").unwrap());
+}
