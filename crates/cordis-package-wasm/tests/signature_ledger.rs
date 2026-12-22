@@ -693,3 +693,87 @@ async fn inline_manifest_signature_rejects_cross_manifest_replay_sync_and_async(
     ));
     assert!(loader.verify_ledger().is_ok());
 }
+
+#[tokio::test]
+async fn v0_2_0_strict_ml_dsa_65_signature_blake3_pin_and_ledger_verification() {
+    use cordis_package_wasm::WasmPluginAbiVersion;
+
+    let Some(v2_src_path) = common::compiled_e2e_guest_v2_wasm() else {
+        return;
+    };
+    let wasm_bytes = std::fs::read(&v2_src_path).expect("read compiled v2 component");
+    let digest = blake3_hash(&wasm_bytes);
+
+    let dir = TempDir::new("v0-2-0-strict");
+    let wasm_path = dir.path().join("e2e_v2.wasm");
+    let sig_path = WasmSignatureEnvelope::sidecar_path_for(&wasm_path);
+    std::fs::write(&wasm_path, &wasm_bytes).unwrap();
+
+    let trusted_kp = MlDsa65Keypair::generate().unwrap();
+    let untrusted_kp = MlDsa65Keypair::generate().unwrap();
+    let mut store = WasmTrustStore::new();
+    let trusted_key_id = store.insert(trusted_kp.public_key().clone());
+
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_store(store);
+    assert_eq!(loader.trust_policy(), WasmTrustPolicy::Strict);
+
+    // 1. Unsigned 0.2.0 component is rejected under Strict policy.
+    let err = loader.compile_file(&wasm_path).err().unwrap();
+    assert!(matches!(err, WasmHostError::MissingSignature { .. }));
+
+    // 2. Valid ML-DSA-65 detached signature + matching BLAKE3 manifest pin succeeds.
+    let envelope = WasmSignatureEnvelope::sign(
+        trusted_kp.secret_key(),
+        &wasm_bytes,
+        Some("e2e_v2".to_owned()),
+    )
+    .unwrap();
+    std::fs::write(&sig_path, envelope.to_postcard().unwrap()).unwrap();
+
+    let pinned_manifest = WasmPluginManifest::new("e2e_v2").with_expected_blake3(digest.to_hex());
+    let compiled = loader
+        .compile_file_with_manifest(&wasm_path, &pinned_manifest)
+        .expect("signed & BLAKE3-pinned 0.2.0 component must load");
+    assert_eq!(compiled.abi_version(), WasmPluginAbiVersion::V0_2_0);
+    assert_eq!(compiled.digest(), digest);
+    assert_eq!(compiled.signer_key_id(), Some(trusted_key_id));
+
+    // 3. Wrong BLAKE3 pin is rejected even with valid ML-DSA-65 signature.
+    let wrong_pin = WasmPluginManifest::new("e2e_v2").with_expected_blake3("0".repeat(64));
+    let pin_err = loader
+        .compile_file_with_manifest(&wasm_path, &wrong_pin)
+        .err()
+        .unwrap();
+    assert!(matches!(pin_err, WasmHostError::DigestMismatch { .. }));
+
+    // 4. Untrusted ML-DSA-65 signer is rejected under Strict policy.
+    let untrusted_env = WasmSignatureEnvelope::sign(
+        untrusted_kp.secret_key(),
+        &wasm_bytes,
+        Some("e2e_v2".to_owned()),
+    )
+    .unwrap();
+    std::fs::write(&sig_path, untrusted_env.to_postcard().unwrap()).unwrap();
+    let untrusted_err = loader.compile_file(&wasm_path).err().unwrap();
+    assert!(matches!(untrusted_err, WasmHostError::UntrustedKey { .. }));
+
+    // 5. Tampered 0.2.0 component bytes with original valid signature -> DigestMismatch.
+    std::fs::write(&sig_path, envelope.to_postcard().unwrap()).unwrap();
+    let mut tampered = wasm_bytes.clone();
+    tampered.push(0x00);
+    std::fs::write(&wasm_path, &tampered).unwrap();
+    let tamper_err = loader.compile_file(&wasm_path).err().unwrap();
+    assert!(matches!(tamper_err, WasmHostError::DigestMismatch { .. }));
+
+    // 6. Integrity ledger hash-chain remains valid across all accepts and rejections.
+    assert!(loader.verify_ledger().is_ok());
+    let snap = loader.ledger_snapshot();
+    assert!(
+        snap.len() >= 4,
+        "expected >= 4 ledger entries, got {}",
+        snap.len()
+    );
+    assert!(snap.entries().iter().any(|e| e.kind == "wasm.rejected"));
+}

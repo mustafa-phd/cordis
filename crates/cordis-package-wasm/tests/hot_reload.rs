@@ -598,3 +598,111 @@ async fn compile_file_with_manifest_if_changed_async_reverifies_trust_before_ski
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn v0_2_0_hot_reload_replaces_component_drops_store_and_preserves_typed_dispatch() {
+    use cordis_package_wasm::{
+        HttpRequestEnvelope, SERVICE_SERVER, ServerRouteRegistry, WasmConfigEntry, WasmConfigValue,
+        WasmPluginAbiVersion, server_rpc_service,
+    };
+
+    let Some(v2_path) = common::compiled_e2e_guest_v2_wasm() else {
+        return;
+    };
+
+    let ctx = Context::new();
+    let replace_events = Arc::new(AtomicUsize::new(0));
+    let replace_events_clone = Arc::clone(&replace_events);
+    let _sub = ctx
+        .components()
+        .on_replace(move |_fiber| {
+            replace_events_clone.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap();
+
+    let route_registry = ServerRouteRegistry::new();
+    ctx.provide_named(
+        SERVICE_SERVER,
+        Arc::new(server_rpc_service(route_registry.clone())),
+    )
+    .unwrap();
+
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+        .with_allowed_events(["http:v2_item"]);
+
+    let compiled_v1 = loader.compile_file(&v2_path).expect("compile v2 guest");
+    assert_eq!(compiled_v1.abi_version(), WasmPluginAbiVersion::V0_2_0);
+
+    let obs_v1 = WasmPluginObserver::new();
+    let comp_v1 = loader.into_component_with_observer(
+        compiled_v1,
+        Inject::from([SERVICE_SERVER]),
+        Some(obs_v1.clone()),
+    );
+    let cfg = WasmPluginConfig::from_entries(vec![
+        WasmConfigEntry::scalar("greeting", WasmConfigValue::String("hot-v2".to_owned())),
+        WasmConfigEntry::scalar("mount_route", WasmConfigValue::String("/hot/v2".to_owned())),
+    ]);
+    let fiber = ctx
+        .components()
+        .use_component_with(comp_v1.clone(), Arc::new(cfg), FiberOptions::default())
+        .unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+    assert_eq!(fiber.state(), FiberState::Active);
+
+    let handle_v1 = obs_v1.latest_handle().expect("v1 handle");
+    assert_eq!(handle_v1.abi_version(), WasmPluginAbiVersion::V0_2_0);
+    assert_eq!(
+        String::from_utf8(handle_v1.init_output_bytes().to_vec()).unwrap(),
+        "greeting=hot-v2;mount_route=/hot/v2"
+    );
+
+    let compiled_v2 = loader.compile_file(&v2_path).expect("compile v2 reload");
+    assert_eq!(compiled_v2.abi_version(), WasmPluginAbiVersion::V0_2_0);
+    let obs_v2 = WasmPluginObserver::new();
+    let (_comp_v2, replaced) = loader.reload(
+        &ctx.components(),
+        &comp_v1,
+        compiled_v2,
+        Inject::from([SERVICE_SERVER]),
+        Some(obs_v2.clone()),
+    );
+    assert_eq!(replaced.len(), 1);
+    assert_eq!(replaced[0].id(), fiber.id());
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+    assert_eq!(replace_events.load(Ordering::SeqCst), 1);
+
+    assert!(
+        obs_v1.drop_tracker().all_dropped(),
+        "previous 0.2.0 Wasmtime store must drop cleanly on reload"
+    );
+    assert_eq!(obs_v2.drop_tracker().active_count(), 1);
+
+    let handle_v2 = obs_v2.latest_handle().expect("reloaded v2 handle");
+    assert_eq!(handle_v2.abi_version(), WasmPluginAbiVersion::V0_2_0);
+    let mut req = HttpRequestEnvelope {
+        method: "GET".to_owned(),
+        url: "/hot/v2".to_owned(),
+        path: "/hot/v2".to_owned(),
+        query: Default::default(),
+        headers: Vec::new(),
+        params: Default::default(),
+        body: b"after-reload".to_vec(),
+    };
+    req.params.insert("id".to_owned(), "7".to_owned());
+    let resp = route_registry
+        .dispatch(&handle_v2, &req)
+        .await
+        .expect("typed HTTP dispatch after 0.2.0 reload");
+    assert_eq!(resp.status, 200);
+    assert_eq!(
+        String::from_utf8(resp.body).unwrap(),
+        "v2:http:v2_item:GET /hot/v2 id=7 body=after-reload"
+    );
+
+    fiber.dispose().await.unwrap();
+    assert!(obs_v2.drop_tracker().all_dropped());
+}

@@ -9,6 +9,10 @@ use cordis_package_sdk::{ConfigFieldType, ConfigSchema, export_plugin_v2};
 thread_local! {
     static WATCH_EVENTS: RefCell<Vec<(String, String, &'static str)>> =
         const { RefCell::new(Vec::new()) };
+    static TIMER_EVENTS: RefCell<Vec<(String, String)>> =
+        const { RefCell::new(Vec::new()) };
+    static CUSTOM_EVENTS: RefCell<Vec<(String, String)>> =
+        const { RefCell::new(Vec::new()) };
 }
 
 struct E2ePluginV2;
@@ -293,6 +297,34 @@ impl CordisPluginV2 for E2ePluginV2 {
                 })?;
                 Ok(format!("{}:{}", resp.status, String::from_utf8_lossy(&resp.body)).into_bytes())
             }
+            "cmd:http_post_echo" => {
+                let raw = core::str::from_utf8(payload).map_err(|e| e.to_string())?;
+                let (url, body) = raw
+                    .split_once('|')
+                    .ok_or_else(|| "expected url|body payload".to_owned())?;
+                let resp = v2::http::request(&v2::http::HttpRequest {
+                    method: "POST".to_owned(),
+                    url: url.to_owned(),
+                    headers: vec![Header {
+                        name: "x-guest-abi".to_owned(),
+                        value: "0.2.0".to_owned(),
+                    }],
+                    body: body.as_bytes().to_vec(),
+                    timeout_ms: Some(2_000),
+                })?;
+                let echo_hdr = resp
+                    .headers
+                    .iter()
+                    .find(|h| h.name.eq_ignore_ascii_case("x-loopback-echo"))
+                    .map(|h| h.value.as_str())
+                    .unwrap_or("");
+                Ok(format!(
+                    "{}|{echo_hdr}|{}",
+                    resp.status,
+                    String::from_utf8_lossy(&resp.body)
+                )
+                .into_bytes())
+            }
             "cmd:http_request_body" => {
                 let resp = v2::http::request(&v2::http::HttpRequest {
                     method: "POST".to_owned(),
@@ -311,6 +343,41 @@ impl CordisPluginV2 for E2ePluginV2 {
                     repeat: false,
                 })?;
                 Ok(id.to_string().into_bytes())
+            }
+            "cmd:timer_schedule_and_cancel" => {
+                let short_id = v2::timer::schedule(&v2::timer::ScheduleTimerRequest {
+                    delay_ms: 35,
+                    event_name: "timer:tick".to_owned(),
+                    payload: b"fired-tick".to_vec(),
+                    repeat: false,
+                })?;
+                let long_id = v2::timer::schedule(&v2::timer::ScheduleTimerRequest {
+                    delay_ms: 120,
+                    event_name: "timer:cancelled".to_owned(),
+                    payload: b"must-not-fire".to_vec(),
+                    repeat: false,
+                })?;
+                let cancelled = v2::timer::cancel(long_id)?;
+                let cancel_again = v2::timer::cancel(long_id)?;
+                Ok(format!(
+                    "short={short_id};long={long_id};cancelled={cancelled};cancel_again={cancel_again}"
+                )
+                .into_bytes())
+            }
+            "timer:tick" | "timer:cancelled" => {
+                let msg = String::from_utf8_lossy(payload).into_owned();
+                TIMER_EVENTS.with(|slot| {
+                    slot.borrow_mut().push((event_name.to_owned(), msg));
+                });
+                Ok(Vec::new())
+            }
+            "cmd:take_timer_events" => {
+                let events = TIMER_EVENTS.with(|slot| core::mem::take(&mut *slot.borrow_mut()));
+                let lines: Vec<String> = events
+                    .into_iter()
+                    .map(|(ev, body)| format!("{ev}:{body}"))
+                    .collect();
+                Ok(lines.join("\n").into_bytes())
             }
             "cmd:kv_set" => {
                 v2::kv::set("default", "greeting", payload)?;
@@ -370,9 +437,42 @@ impl CordisPluginV2 for E2ePluginV2 {
                 })?;
                 Ok(resp.html.into_bytes())
             }
+            "cmd:ssr_render_fragment" => {
+                let label = String::from_utf8_lossy(payload).into_owned();
+                let resp = v2::ssr::render_fragment(&v2::ssr::RenderFragmentRequest {
+                    fragment: "v2-card".to_owned(),
+                    path: "/v2/home".to_owned(),
+                    props: vec![
+                        ConfigEntry {
+                            key: "label".to_owned(),
+                            value: ConfigValue::StringVal(label),
+                            nodes: Vec::new(),
+                        },
+                        ConfigEntry {
+                            key: "count".to_owned(),
+                            value: ConfigValue::IntVal(7),
+                            nodes: Vec::new(),
+                        },
+                    ],
+                })?;
+                let body = match resp.body {
+                    v2::ssr::FragmentBody::Text(t) => format!("text:{t}"),
+                    v2::ssr::FragmentBody::Markup(m) => format!("markup:{m}"),
+                    v2::ssr::FragmentBody::Error(e) => format!("error:{e}"),
+                };
+                Ok(format!("head={};body={body}", resp.head.len()).into_bytes())
+            }
             "cmd:ssr_register_head_hook" => {
                 let id = v2::ssr::register_head_hook("ssr:v2_head", 10)?;
                 Ok(id.to_string().into_bytes())
+            }
+            "cmd:ssr_unregister_head_hook" => {
+                let id_str = core::str::from_utf8(payload).map_err(|e| e.to_string())?;
+                let id: u64 = id_str
+                    .parse()
+                    .map_err(|e: core::num::ParseIntError| e.to_string())?;
+                let removed = v2::ssr::unregister_head_hook(id)?;
+                Ok(removed.to_string().into_bytes())
             }
             "cmd:ssr_register_mixed_head_hooks" => {
                 v2::ssr::register_head_hook("ssr:v2_head_valid_p3", 30)?;
@@ -387,6 +487,14 @@ impl CordisPluginV2 for E2ePluginV2 {
                     10,
                 )?;
                 Ok(id.to_string().into_bytes())
+            }
+            "cmd:ssr_unregister_slot_provider" => {
+                let id_str = core::str::from_utf8(payload).map_err(|e| e.to_string())?;
+                let id: u64 = id_str
+                    .parse()
+                    .map_err(|e: core::num::ParseIntError| e.to_string())?;
+                let removed = v2::ssr::unregister_slot_provider(id)?;
+                Ok(removed.to_string().into_bytes())
             }
             "cmd:ssr_register_bounded_slot_providers" => {
                 v2::ssr::register_slot_provider(
@@ -464,10 +572,66 @@ impl CordisPluginV2 for E2ePluginV2 {
                 let info = v2::package_manager::get(name)?;
                 Ok(info.map(|p| p.name).unwrap_or_default().into_bytes())
             }
+            "cmd:pm_workflow" => {
+                let name = core::str::from_utf8(payload).map_err(|e| e.to_string())?;
+                let found = v2::package_manager::get(name)?;
+                let listed = v2::package_manager::list_packages()?;
+                let resolved = v2::package_manager::resolve(name, None)?;
+                let agent = v2::package_manager::agent()?;
+                let found_str = found
+                    .map(|p| format!("{}@{}", p.name, p.version.unwrap_or_default()))
+                    .unwrap_or_else(|| "none".to_owned());
+                let listed_names: Vec<String> = listed.into_iter().map(|p| p.name).collect();
+                Ok(format!(
+                    "found={found_str};list={};resolved={};agent={}",
+                    listed_names.join(","),
+                    resolved.is_some(),
+                    agent.name
+                )
+                .into_bytes())
+            }
             "cmd:service_call" => v2::service::call("custom_svc", "echo", payload),
+            "cmd:service_workflow" => {
+                let has_custom = v2::service::has_service("custom_svc");
+                let has_missing = v2::service::has_service("missing_svc");
+                let reply = v2::service::call("custom_svc", "transform", payload)?;
+                Ok(format!(
+                    "has_custom={has_custom};has_missing={has_missing};reply={}",
+                    String::from_utf8_lossy(&reply)
+                )
+                .into_bytes())
+            }
+            "cmd:events_subscribe" => {
+                let ev = core::str::from_utf8(payload).map_err(|e| e.to_string())?;
+                let sub_id = v2::events::subscribe(ev)?;
+                Ok(sub_id.to_string().into_bytes())
+            }
+            "cmd:events_unsubscribe" => {
+                let id_str = core::str::from_utf8(payload).map_err(|e| e.to_string())?;
+                let id: u64 = id_str
+                    .parse()
+                    .map_err(|e: core::num::ParseIntError| e.to_string())?;
+                v2::events::unsubscribe(id)?;
+                Ok(b"ok".to_vec())
+            }
             "cmd:events_emit" => {
                 v2::events::emit("custom:event", payload)?;
                 Ok(b"ok".to_vec())
+            }
+            "custom:event" => {
+                let msg = String::from_utf8_lossy(payload).into_owned();
+                CUSTOM_EVENTS.with(|slot| {
+                    slot.borrow_mut().push((event_name.to_owned(), msg));
+                });
+                Ok(Vec::new())
+            }
+            "cmd:take_custom_events" => {
+                let events = CUSTOM_EVENTS.with(|slot| core::mem::take(&mut *slot.borrow_mut()));
+                let lines: Vec<String> = events
+                    .into_iter()
+                    .map(|(ev, body)| format!("{ev}:{body}"))
+                    .collect();
+                Ok(lines.join("\n").into_bytes())
             }
             other => Err(format!("unknown v2 command: {other}")),
         }
