@@ -1,23 +1,10 @@
 //! Consolidated HTTP utilities, content negotiation, cookies, SSE, and dynamic compression.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
 
 use crate::body::Headers;
 
 pub type JsonValue = serde_json::Value;
-
-pub const HOP_BY_HOP_HEADERS: &[&str] = &[
-    "connection",
-    "keep-alive",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "proxy-connection",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "upgrade",
-];
 
 pub fn sanitize_header_value(value: &str) -> Cow<'_, str> {
     if !value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
@@ -29,23 +16,6 @@ pub fn sanitize_header_value(value: &str) -> Cow<'_, str> {
             .filter(|&c| !matches!(c, '\x00'..='\x08' | '\x0A'..='\x1F' | '\x7F'))
             .collect(),
     )
-}
-
-pub fn collect_blocked_headers<'a, I: IntoIterator<Item = (&'a str, &'a str)>>(
-    headers: I,
-    reserved: &[&str],
-) -> BTreeSet<String> {
-    let mut blocked: BTreeSet<String> = reserved.iter().map(|s| (*s).to_owned()).collect();
-    for (k, v) in headers {
-        if k.trim().eq_ignore_ascii_case("connection") {
-            blocked.extend(
-                v.split(',')
-                    .map(|f| f.replace(['\r', '\n'], "").trim().to_ascii_lowercase())
-                    .filter(|t| !t.is_empty()),
-            );
-        }
-    }
-    blocked
 }
 
 pub fn decode_percent_lenient(input: &str) -> String {
