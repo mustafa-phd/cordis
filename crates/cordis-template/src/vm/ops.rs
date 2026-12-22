@@ -45,13 +45,15 @@ impl Vm<'_, '_, '_, '_> {
             TemplateValue::List(items) => (items, iterable.weight),
             TemplateValue::Map(map) => {
                 self.charge_alloc(map.len(), span)?;
+                let mut keys: Vec<String> = map.into_keys().collect();
+                keys.sort_unstable();
                 let mut w = 1usize;
-                let mut keys = Vec::with_capacity(map.len());
-                for k in map.into_keys() {
+                let mut items = Vec::with_capacity(keys.len());
+                for k in keys {
                     w = w.saturating_add(k.len().max(1));
-                    keys.push(TemplateValue::String(k));
+                    items.push(TemplateValue::String(k));
                 }
-                (keys, w)
+                (items, w)
             }
             other => {
                 return Err(TemplateError::vm(
