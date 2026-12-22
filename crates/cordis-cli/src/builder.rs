@@ -1,7 +1,7 @@
 //! Polyglot WASM plugin builder, source-watch filtering (`GlobMatcher` + `load_workspace_manifests`),
 //! atomic artifact staging, and `cordis dev` loop sharing `WatchDebouncer`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -22,6 +22,7 @@ use crate::config::{
     DEFAULT_WIT_WORLD, PluginBuildConfig, PluginPolicyError, PluginToolchain,
     extract_plugin_builds, validate_wit_world,
 };
+use crate::env_loader::is_dangerous_env_key;
 use crate::integrity::load_secret_key;
 use crate::worker::{WatchDebouncer, run_in_process_with_env};
 
@@ -33,7 +34,7 @@ pub const DEFAULT_IGNORED_WATCH_DIRS: &[&str] = &[
     "target", "node_modules", ".git", ".hg", ".svn", "dist", "build", "out",
     "gen", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache", ".ruff_cache",
 ];
-const DANGEROUS_ENV: &str = "RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER LD_PRELOAD DYLD_INSERT_LIBRARIES PYTHONPATH PYTHONSTARTUP NODE_OPTIONS GOFLAGS CC CXX";
+const MAX_PLUGIN_MANIFESTS: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuildError {
@@ -313,23 +314,93 @@ pub fn try_source_watch_filter(
     })))
 }
 
+fn collect_local_path_deps(parsed: &toml::Value, out: &mut Vec<(String, String)>) {
+    let mut push = |t: &toml::Table, pfx: &str| {
+        for (n, v) in t {
+            if let Some(dp) = v.get("path").and_then(toml::Value::as_str) {
+                out.push((format!("{pfx} `{n}`"), dp.to_string()));
+            }
+        }
+    };
+    let secs = ["dependencies", "dev-dependencies", "build-dependencies"];
+    for s in secs {
+        if let Some(t) = parsed.get(s).and_then(toml::Value::as_table) {
+            push(t, s);
+        }
+    }
+    if let Some(t) = tget(parsed, "workspace", "dependencies").and_then(toml::Value::as_table) {
+        push(t, "workspace.dependencies");
+    }
+    if let Some(targets) = parsed.get("target").and_then(toml::Value::as_table) {
+        for (cfg, v) in targets {
+            for s in secs {
+                if let Some(t) = v.get(s).and_then(toml::Value::as_table) {
+                    push(t, &format!("target.{cfg}.{s}"));
+                }
+            }
+        }
+    }
+    if let Some(patches) = parsed.get("patch").and_then(toml::Value::as_table) {
+        for (src, v) in patches {
+            if let Some(t) = v.as_table() {
+                push(t, &format!("patch.{src}"));
+            }
+        }
+    }
+    if let Some(t) = parsed.get("replace").and_then(toml::Value::as_table) {
+        push(t, "replace");
+    }
+}
+
+fn check_no_cargo_config(dir: &Path, lbl: &str, pol: &impl Fn(String) -> BuildError) -> Result<()> {
+    if std::fs::symlink_metadata(dir.join(".cargo")).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(pol(format!("forbidden symlinked `.cargo` in {lbl}")));
+    }
+    for rel in [".cargo/config.toml", ".cargo/config"] {
+        if std::fs::symlink_metadata(dir.join(rel)).is_ok() {
+            return Err(pol(format!("forbidden Cargo config `{rel}` in {lbl}")));
+        }
+    }
+    Ok(())
+}
+
+fn load_ws_sync(
+    cdir: &Path,
+    pol: &impl Fn(String) -> BuildError,
+) -> Result<BTreeMap<String, PathBuf>> {
+    let fut = load_workspace_manifests(cdir, 1024 * 1024);
+    let ws = match tokio::runtime::Handle::try_current() {
+        Ok(h) => tokio::task::block_in_place(|| h.block_on(fut)),
+        Err(_) => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| pol(e.to_string()))?
+            .block_on(fut),
+    };
+    ws.map_err(|e| pol(format!("failed to load workspace manifests: {e}")))?
+        .ok_or_else(|| pol("workspace manifest unreadable".into()))
+}
+
 /// Fail-closed pre-build gate for Rust plugin sources, reusing `GlobMatcher` and
 /// `load_workspace_manifests` while enforcing symlink and path-traversal containment.
 pub fn validate_rust_plugin_source(dir: &Path, id: &str) -> Result<()> {
-    let pol = |r: String| {
+    let pol = |reason: String| {
         BuildError::Policy(PluginPolicyError {
             path: format!("{id} ({})", dir.display()),
-            reason: r,
+            reason,
         })
-    };
-    let read_toml = |p: &Path, lbl: &str| -> Result<toml::Value> {
-        toml::from_str(&std::fs::read_to_string(p).map_err(|e| pol(e.to_string()))?)
-            .map_err(|e| pol(format!("invalid {lbl}: {e}")))
     };
     let root = std::fs::canonicalize(dir)
         .map_err(|e| pol(format!("cannot canonicalize source dir: {e}")))?;
     if !root.is_dir() {
         return Err(pol("source path is not a directory".into()));
+    }
+    let home = std::env::var_os("HOME").and_then(|h| std::fs::canonicalize(h).ok());
+    for anc in root.ancestors().skip(1) {
+        if home.as_deref() == Some(anc) {
+            break;
+        }
+        check_no_cargo_config(anc, &format!("ancestor `{}`", anc.display()), &pol)?;
     }
     let inside = |t: &Path, lbl: &str| -> Result<PathBuf> {
         let c = std::fs::canonicalize(t).map_err(|e| pol(format!("{lbl} unreadable: {e}")))?;
@@ -338,82 +409,73 @@ pub fn validate_rust_plugin_source(dir: &Path, id: &str) -> Result<()> {
         }
         Ok(c)
     };
-    for rel in [".cargo/config.toml", ".cargo/config"] {
-        if root.join(rel).is_file() {
-            let v = read_toml(&root.join(rel), rel)?;
-            if tget(&v, "build", "rustc-wrapper")
-                .or_else(|| tget(&v, "build", "rustc-workspace-wrapper"))
-                .is_some()
-                || v.get("alias").is_some()
-            {
-                return Err(pol(format!("forbidden Cargo config hook in {rel}")));
-            }
+    let (mut visited, mut queue) = (HashSet::new(), VecDeque::from([root.clone()]));
+    while let Some(cdir) = queue.pop_front() {
+        if !visited.insert(cdir.clone()) {
+            continue;
         }
-    }
-    let parsed = read_toml(&root.join("Cargo.toml"), "Cargo.toml")?;
-    if root.join("build.rs").exists()
-        || tget(&parsed, "package", "build").is_some_and(|b| b.as_bool() != Some(false))
-    {
-        return Err(pol(
-            "build scripts (`build.rs`) are forbidden in plugin sources".into(),
-        ));
-    }
-    if tget(&parsed, "lib", "proc-macro").and_then(toml::Value::as_bool) == Some(true) {
-        return Err(pol(
-            "proc-macro crates are forbidden in plugin sources".into()
-        ));
-    }
-    if let Some(members) = tget(&parsed, "workspace", "members").and_then(toml::Value::as_array) {
-        let pats: Vec<String> = members
-            .iter()
-            .filter_map(toml::Value::as_str)
-            .map(|raw| {
-                let bad = Path::new(raw).is_absolute()
-                    || Path::new(raw).components().any(|c| {
-                        matches!(
-                            c,
-                            Component::ParentDir | Component::RootDir | Component::Prefix(_)
-                        )
-                    });
-                if bad {
-                    Err(pol(format!("workspace member `{raw}` escapes plugin root")))
-                } else {
-                    Ok(raw.to_string())
-                }
-            })
-            .collect::<Result<_>>()?;
-        if !pats.is_empty() {
-            GlobMatcher::try_new(&pats).map_err(|e| pol(format!("invalid workspace glob: {e}")))?;
-            let fut = load_workspace_manifests(&root, 1024 * 1024);
-            let ws = match tokio::runtime::Handle::try_current() {
-                Ok(h) => tokio::task::block_in_place(|| h.block_on(fut)),
-                Err(_) => tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|e| pol(e.to_string()))?
-                    .block_on(fut),
-            };
-            if let Ok(Some(ms)) = ws {
-                for md in ms.values() {
-                    if inside(md, &format!("workspace member `{}`", md.display()))?
-                        .join("build.rs")
-                        .exists()
-                    {
-                        return Err(pol(format!(
-                            "workspace member `{}` contains forbidden build.rs",
-                            md.display()
-                        )));
+        if visited.len() > MAX_PLUGIN_MANIFESTS {
+            return Err(pol(format!("exceeds {MAX_PLUGIN_MANIFESTS} manifests")));
+        }
+        let lbl = format!("crate `{}`", cdir.display());
+        if !cdir.starts_with(&root) {
+            return Err(pol(format!("{lbl} escapes plugin root")));
+        }
+        check_no_cargo_config(&cdir, &lbl, &pol)?;
+        if std::fs::symlink_metadata(cdir.join("build.rs")).is_ok() {
+            return Err(pol(format!("build.rs is forbidden in {lbl}")));
+        }
+        let mpath = inside(&cdir.join("Cargo.toml"), &format!("{lbl} Cargo.toml"))?;
+        let parsed: toml::Value =
+            toml::from_str(&std::fs::read_to_string(&mpath).map_err(|e| pol(e.to_string()))?)
+                .map_err(|e| pol(format!("invalid {lbl} Cargo.toml: {e}")))?;
+        if tget(&parsed, "package", "build").is_some_and(|b| b.as_bool() != Some(false)) {
+            return Err(pol(format!("custom package.build is forbidden in {lbl}")));
+        }
+        if tget(&parsed, "lib", "proc-macro").and_then(toml::Value::as_bool) == Some(true)
+            || tget(&parsed, "lib", "proc_macro").and_then(toml::Value::as_bool) == Some(true)
+        {
+            return Err(pol(format!("proc-macro crates are forbidden in {lbl}")));
+        }
+        if let Some(members) = tget(&parsed, "workspace", "members").and_then(toml::Value::as_array)
+        {
+            let pats: Vec<String> = members
+                .iter()
+                .map(|v| {
+                    let raw = v
+                        .as_str()
+                        .ok_or_else(|| pol("workspace member must be a string".into()))?;
+                    let bad = Path::new(raw).is_absolute()
+                        || Path::new(raw).components().any(|c| {
+                            matches!(
+                                c,
+                                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                            )
+                        });
+                    if bad {
+                        Err(pol(format!("workspace member `{raw}` escapes plugin root")))
+                    } else {
+                        Ok(raw.to_string())
+                    }
+                })
+                .collect::<Result<_>>()?;
+            if !pats.is_empty() {
+                GlobMatcher::try_new(&pats)
+                    .map_err(|e| pol(format!("invalid workspace glob: {e}")))?;
+                for md in load_ws_sync(&cdir, &pol)?.values() {
+                    let c = inside(md, &format!("workspace member `{}`", md.display()))?;
+                    if !visited.contains(&c) {
+                        queue.push_back(c);
                     }
                 }
             }
         }
-    }
-    for sec in ["dependencies", "dev-dependencies", "build-dependencies"] {
-        if let Some(tbl) = parsed.get(sec).and_then(toml::Value::as_table) {
-            for (name, val) in tbl {
-                if let Some(dp) = val.get("path").and_then(toml::Value::as_str) {
-                    inside(&root.join(dp), &format!("path dep `{name}`"))?;
-                }
+        let mut deps = Vec::new();
+        collect_local_path_deps(&parsed, &mut deps);
+        for (dlbl, dp) in deps {
+            let c = inside(&cdir.join(&dp), &dlbl)?;
+            if !visited.contains(&c) {
+                queue.push_back(c);
             }
         }
     }
@@ -562,8 +624,14 @@ pub async fn build_single_plugin_with_signing(
         let mut cmd = Command::new(prog);
         cmd.args(args).current_dir(&spec.source_dir);
         if spec.uses_preset_build {
-            for k in DANGEROUS_ENV.split_whitespace() {
-                cmd.env_remove(k);
+            for (k, _) in std::env::vars_os() {
+                if let Some(ks) = k.to_str()
+                    && is_dangerous_env_key(ks)
+                    && !ks.eq_ignore_ascii_case("PATH")
+                    && !ks.eq_ignore_ascii_case("TMPDIR")
+                {
+                    cmd.env_remove(&k);
+                }
             }
             if matches!(prog.as_str(), "clang" | "clang++")
                 && let Ok(sdk) = std::env::var("WASI_SDK_PATH")

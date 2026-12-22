@@ -202,11 +202,71 @@ pub fn load_cli_env_for_config_with_process_env(
     }
 }
 
+const DANGEROUS_ENV_PREFIXES: &[&str] = &[
+    "LD_",
+    "DYLD_",
+    "RUSTC",
+    "RUSTDOC",
+    "CARGO_BUILD_",
+    "CARGO_TARGET_",
+    "CARGO_ENV_",
+];
+
+const DANGEROUS_ENV_EXACT: &[&str] = &[
+    "PATH",
+    "IFS",
+    "ENV",
+    "BASH_ENV",
+    "ZDOTDIR",
+    "GCONV_PATH",
+    "LOCPATH",
+    "HOSTALIASES",
+    "RESOLV_HOST_CONF",
+    "TMPDIR",
+    "RUSTFLAGS",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "CARGO_HOME",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "NODE_OPTIONS",
+    "GOFLAGS",
+    "CC",
+    "CXX",
+];
+
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+/// Returns `true` if `key` is an invalid or security-sensitive environment variable name
+/// (dynamic linker, path/shell/loader override, or compiler/runtime injection hook).
+pub fn is_dangerous_env_key(key: &str) -> bool {
+    if key.bytes().any(|b| b == b'=' || b == 0) {
+        return true;
+    }
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    DANGEROUS_ENV_PREFIXES
+        .iter()
+        .any(|p| starts_with_ignore_ascii_case(trimmed, p))
+        || DANGEROUS_ENV_EXACT
+            .iter()
+            .any(|e| trimmed.eq_ignore_ascii_case(e))
+}
+
 pub fn extra_env_pairs(loaded: &LoadedEnv) -> Vec<(String, String)> {
     loaded
         .file_keys
         .iter()
-        .filter_map(|k| loaded.env.get(k).map(|v| (k.clone(), v.to_string())))
+        .filter_map(|k| {
+            if is_dangerous_env_key(k) {
+                eprintln!("cordis warning: ignoring dangerous .env key `{k}`");
+                return None;
+            }
+            loaded.env.get(k).map(|v| (k.clone(), v.to_string()))
+        })
         .collect()
 }
 
