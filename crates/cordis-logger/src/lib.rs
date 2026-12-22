@@ -11,7 +11,7 @@
 //! - Error expansion (`cause`, `AggregateError`, `SuppressedError`) with cycle deduplication
 //! - Per-exporter failure suppression ordered by `sn`
 
-mod lock {
+pub(crate) mod lock {
     use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
     #[inline]
@@ -30,17 +30,13 @@ mod lock {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-mod background;
 mod console;
 mod exporter;
 #[cfg(not(target_arch = "wasm32"))]
 mod file;
 mod format;
 mod level;
-mod pool;
 mod redact;
-mod sanitize;
 mod service;
 mod value;
 
@@ -61,11 +57,9 @@ pub use level::{
     resolve_env_log_filter_from, resolve_env_log_level, resolve_env_log_level_from,
 };
 pub use redact::{
-    DEFAULT_REDACT_CENSOR, DEFAULT_REDACT_MAX_DEPTH, RedactConfig, merge_bindings, redact_map,
-    redact_message, redact_message_postcard, redact_value, redact_value_postcard,
-};
-pub use sanitize::{
-    DEFAULT_INSPECT_DEPTH, SanitizeOptions, encode_message_postcard, sanitize_for_json,
+    DEFAULT_INSPECT_DEPTH, DEFAULT_REDACT_CENSOR, DEFAULT_REDACT_MAX_DEPTH, RedactConfig,
+    SanitizeOptions, encode_message_postcard, merge_bindings, redact_map, redact_message,
+    redact_message_postcard, redact_value, redact_value_postcard, sanitize_for_json,
 };
 pub use service::{ClockFn, DEFAULT_BUFFER_SIZE, LoggerService};
 pub use value::{
@@ -78,20 +72,12 @@ pub use value::{scope_trace_context, spawn_with_trace_context};
 #[doc(hidden)]
 pub mod __internal {
     #[cfg(not(target_arch = "wasm32"))]
-    pub use crate::console::writer::{BackgroundConsoleWriter, ConsoleStream, WorkerSink};
+    pub use crate::console::{BackgroundConsoleWriter, ConsoleStream, WorkerSink};
     #[cfg(not(target_arch = "wasm32"))]
-    pub use crate::file::writer::{BackgroundFileWriter, RotatingFileSink};
-    #[cfg(not(target_arch = "wasm32"))]
-    pub use crate::pool::{
-        NEXT_WRITER_ID, PendingRecyclerList, SCRATCH_MAX_CAPACITY, THREAD_SENDER_CACHE_LIMIT,
-        ThreadRecycler, WorkerRecyclers, acquire_byte_buffer, acquire_format_buffer,
-        current_thread_recycler, register_pending_recycler, worker_recycle_buffer,
-    };
-    pub use crate::redact::engine::{
-        redact_map_compiled, redact_message_compiled, redact_value_compiled,
-    };
-    pub use crate::redact::trie::{
+    pub use crate::file::{BackgroundFileWriter, RotatingFileSink};
+    pub use crate::redact::{
         ActiveNodes, CompiledRedact, ExactChildren, RedactTrieNode, SMALL_EXACT_THRESHOLD,
-        StepResult, format_usize_stack, is_numeric_index, step_active,
+        StepResult, format_usize_stack, is_numeric_index, redact_map_compiled,
+        redact_message_compiled, redact_value_compiled, step_active,
     };
 }

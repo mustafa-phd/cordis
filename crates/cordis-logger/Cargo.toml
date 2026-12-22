@@ -13,10 +13,13 @@ serde = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cordis-env = { path = "../cordis-env" }
+sonic-rs = { workspace = true }
 tokio = { workspace = true, features = ["rt"] }
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+serde_json = { workspace = true }
+
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-sonic-rs = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]

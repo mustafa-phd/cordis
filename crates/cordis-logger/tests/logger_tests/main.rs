@@ -8,8 +8,6 @@ mod file_exporter;
 mod formatting;
 mod harness;
 mod levels_and_tracing;
-#[cfg(not(target_arch = "wasm32"))]
-mod pool;
 mod redact_internal;
 mod redaction;
 mod sampling;
