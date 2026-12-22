@@ -19,10 +19,10 @@ use crate::host::{self, ActiveIsolateMap, ComponentMap, NativeSpecHost, WasmExpr
 use crate::journal::{ChangeValue, Conflict, Journal, JournalRecord, ParentTarget, merge_journal};
 use crate::patch::PatchOptions;
 use crate::state::{
-    ConfigFormat, Include, IncludeConfig, IncludeInner, IncludeState, PendingSpecDiagnostic,
-    config_watched_names, resolve_overlay_urls,
+    ConfigFormat, Include, IncludeConfig, IncludeErrorEvent, IncludeErrorSnapshot, IncludeInner,
+    IncludeState, PendingSpecDiagnostic, config_watched_names, resolve_overlay_urls,
 };
-use crate::tree::ActiveTree;
+use crate::tree::{ActiveTree, IncrementalOutcome};
 
 impl Include {
     /// Start a new [`Include`] instance, performing initial load (or writing `config.initial`
@@ -169,6 +169,7 @@ impl Include {
             dirty_read: AtomicBool::new(false),
             dirty_write: AtomicBool::new(false),
             stale_retries: AtomicU64::new(0),
+            error_count: AtomicU64::new(0),
             #[cfg(not(target_arch = "wasm32"))]
             watch_notify: Arc::clone(&watch_notify),
             #[cfg(not(target_arch = "wasm32"))]
@@ -187,6 +188,7 @@ impl Include {
                 programmatic_patches: config.patches,
                 conflicts: Vec::new(),
                 warnings: Vec::new(),
+                last_error: None,
                 watcher: None,
                 watch_unsub: None,
                 #[cfg(not(target_arch = "wasm32"))]
@@ -246,7 +248,16 @@ impl Include {
                     }
                     let include = Include { state: st };
                     if include.has_pending_read() {
-                        let _ = include.settle().await;
+                        let errors_before = include.error_count();
+                        match include.settle().await {
+                            Ok(()) => {}
+                            Err(err) => {
+                                if include.error_count() == errors_before {
+                                    let snapshot = include.record_error_snapshot(&err);
+                                    let _ = include.state.ctx.emit::<IncludeErrorEvent>(&snapshot);
+                                }
+                            }
+                        }
                     }
                 }
             });
@@ -317,6 +328,37 @@ impl Include {
     /// Returns accumulated diagnostic warnings.
     pub fn warnings(&self) -> Vec<DiagnosticWarning> {
         lock(&self.state.inner).warnings.clone()
+    }
+
+    /// Returns the most recent error snapshot recorded during watch settlement or flush, if any.
+    pub fn last_error(&self) -> Option<IncludeErrorSnapshot> {
+        lock(&self.state.inner).last_error.clone()
+    }
+
+    /// Takes and clears the most recent error snapshot, if any.
+    pub fn take_last_error(&self) -> Option<IncludeErrorSnapshot> {
+        lock(&self.state.inner).last_error.take()
+    }
+
+    /// Returns the total number of errors recorded during watch settlement or flush.
+    pub fn error_count(&self) -> u64 {
+        self.state.error_count.load(Ordering::SeqCst)
+    }
+
+    fn record_error_snapshot(&self, err: &IncludeError) -> IncludeErrorSnapshot {
+        let count = self.state.error_count.fetch_add(1, Ordering::SeqCst) + 1;
+        let snapshot = IncludeErrorSnapshot {
+            url: self.state.url.as_str().to_owned(),
+            kind: err.kind(),
+            message: err.to_string(),
+            count,
+        };
+        lock(&self.state.inner).last_error = Some(snapshot.clone());
+        snapshot
+    }
+
+    fn clear_last_error(&self) {
+        lock(&self.state.inner).last_error = None;
     }
 
     /// Returns whether a watcher event has marked the file dirty for reload.
@@ -408,6 +450,33 @@ impl Include {
         Ok(())
     }
 
+    fn apply_journal_mutation_locked(
+        inner: &mut IncludeInner,
+        id: &str,
+        record: JournalRecord,
+        outcome: Option<IncrementalOutcome>,
+    ) -> Result<(), IncludeError> {
+        match outcome {
+            Some(IncrementalOutcome::Applied { actions, warnings }) => {
+                Self::finish_incremental_locked(
+                    inner,
+                    IncrementalOutcome::Applied { actions, warnings },
+                )?;
+                merge_journal(inner.engine.journal_mut(), id, record);
+                Ok(())
+            }
+            Some(IncrementalOutcome::Fallback) | None => {
+                let prev_journal = inner.engine.journal().clone();
+                merge_journal(inner.engine.journal_mut(), id, record);
+                if let Err(err) = Self::rebuild_in_memory_locked(inner) {
+                    *inner.engine.journal_mut() = prev_journal;
+                    return Err(err);
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// Add a new declaration to the journal, apply it to the runtime group, and schedule persistence.
     pub fn create(
         &self,
@@ -431,24 +500,25 @@ impl Include {
                 position,
                 changes,
             };
-            if needs_fallback {
-                merge_journal(inner.engine.journal_mut(), &id, record);
-                Self::rebuild_in_memory_locked(&mut inner)?;
+            let outcome = if needs_fallback {
+                None
             } else {
-                let outcome = match &record {
-                    JournalRecord::Upsert {
-                        parent,
-                        position,
-                        changes,
-                        ..
-                    } => inner
+                let JournalRecord::Upsert {
+                    parent,
+                    position,
+                    changes,
+                    ..
+                } = &record
+                else {
+                    unreachable!()
+                };
+                Some(
+                    inner
                         .active_tree
                         .apply_upsert(&id, changes, parent, *position),
-                    JournalRecord::Remove => unreachable!(),
-                };
-                merge_journal(inner.engine.journal_mut(), &id, record);
-                Self::finish_incremental_locked(&mut inner, outcome)?;
-            }
+                )
+            };
+            Self::apply_journal_mutation_locked(&mut inner, &id, record, outcome)?;
         }
         self.state.dirty_write.store(true, Ordering::SeqCst);
         Ok(id)
@@ -478,24 +548,25 @@ impl Include {
                 position,
                 changes,
             };
-            if needs_fallback {
-                merge_journal(inner.engine.journal_mut(), &id, record);
-                Self::rebuild_in_memory_locked(&mut inner)?;
+            let outcome = if needs_fallback {
+                None
             } else {
-                let outcome = match &record {
-                    JournalRecord::Upsert {
-                        parent,
-                        position,
-                        changes,
-                        ..
-                    } => inner
+                let JournalRecord::Upsert {
+                    parent,
+                    position,
+                    changes,
+                    ..
+                } = &record
+                else {
+                    unreachable!()
+                };
+                Some(
+                    inner
                         .active_tree
                         .apply_upsert(&id, changes, parent, *position),
-                    JournalRecord::Remove => unreachable!(),
-                };
-                merge_journal(inner.engine.journal_mut(), &id, record);
-                Self::finish_incremental_locked(&mut inner, outcome)?;
-            }
+                )
+            };
+            Self::apply_journal_mutation_locked(&mut inner, &id, record, outcome)?;
         }
         self.state.dirty_write.store(true, Ordering::SeqCst);
         Ok(())
@@ -507,9 +578,13 @@ impl Include {
         let id = id.into();
         {
             let mut inner = lock(&self.state.inner);
-            merge_journal(inner.engine.journal_mut(), &id, JournalRecord::Remove);
             let outcome = inner.active_tree.apply_remove(&id);
-            Self::finish_incremental_locked(&mut inner, outcome)?;
+            Self::apply_journal_mutation_locked(
+                &mut inner,
+                &id,
+                JournalRecord::Remove,
+                Some(outcome),
+            )?;
         }
         self.state.dirty_write.store(true, Ordering::SeqCst);
         Ok(())
@@ -523,23 +598,44 @@ impl Include {
 
     /// Drain all pending reads and writes until the file and runtime state are synchronized.
     pub async fn flush(&self) -> Result<(), IncludeError> {
-        {
+        let result: Result<(), (IncludeError, IncludeErrorSnapshot)> = {
             #[cfg(not(target_arch = "wasm32"))]
             let _flush_guard = self.state.flush_lock.lock().await;
 
+            let mut outcome = Ok(());
             loop {
                 let need_read = self.state.dirty_read.swap(false, Ordering::SeqCst);
                 if need_read {
-                    self.read_and_reconcile().await?;
+                    if let Err(err) = self.read_and_reconcile().await {
+                        self.state.dirty_read.store(true, Ordering::SeqCst);
+                        let snapshot = self.record_error_snapshot(&err);
+                        outcome = Err((err, snapshot));
+                        break;
+                    }
                     continue;
                 }
                 let need_write = self.state.dirty_write.swap(false, Ordering::SeqCst);
                 if need_write {
-                    self.write_pending_journal().await?;
+                    if let Err(err) = self.write_pending_journal().await {
+                        if !lock(&self.state.inner).engine.journal().is_empty() {
+                            self.state.dirty_write.store(true, Ordering::SeqCst);
+                        }
+                        let snapshot = self.record_error_snapshot(&err);
+                        outcome = Err((err, snapshot));
+                        break;
+                    }
                     continue;
                 }
                 break;
             }
+            if outcome.is_ok() {
+                self.clear_last_error();
+            }
+            outcome
+        };
+        if let Err((err, snapshot)) = result {
+            let _ = self.state.ctx.emit::<IncludeErrorEvent>(&snapshot);
+            return Err(err);
         }
         self.state.ctx.tick().await;
         Ok(())
@@ -574,6 +670,7 @@ impl Include {
                 && !self.state.dirty_read.load(Ordering::SeqCst)
                 && !self.state.dirty_write.load(Ordering::SeqCst)
             {
+                self.clear_last_error();
                 return Ok(());
             }
         }
@@ -667,10 +764,12 @@ impl Include {
     /// Flush any pending changes, close the file watcher, and dispose the managed group.
     pub async fn dispose(&self) -> Result<(), IncludeError> {
         let has_journal = !lock(&self.state.inner).engine.journal().is_empty();
-        if has_journal {
+        let flush_result = if has_journal {
             self.state.dirty_write.store(true, Ordering::SeqCst);
-            let _ = self.flush().await;
-        }
+            self.flush().await
+        } else {
+            Ok(())
+        };
         #[cfg(not(target_arch = "wasm32"))]
         let (watcher, unsub, watch_task, group) = {
             let mut inner = lock(&self.state.inner);
@@ -703,6 +802,6 @@ impl Include {
             task.abort();
         }
         group.dispose().await;
-        Ok(())
+        flush_result
     }
 }

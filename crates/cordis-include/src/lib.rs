@@ -24,7 +24,7 @@ pub mod tree;
 pub mod yaml;
 
 pub use engine::{ApplySnapshotResult, ConfigEngine, LoadReconcileError};
-pub use error::IncludeError;
+pub use error::{IncludeError, IncludeErrorKind};
 pub use group::{
     CommitHook, GROUP_META_KEY, Group, GroupCommitCallback, GroupValidationIssue, SpecSpawner,
     validate_group_config,
@@ -56,7 +56,10 @@ pub use patch::{
     EmbeddedKey, EntryOwner, OverrideIndex, OverrideMap, PatchIndex, PatchOptions, PatchResult,
     RouteResult, apply_patches, embedded_list, route_journal,
 };
-pub use state::{ConfigFormat, Include, IncludeConfig, PendingSpecDiagnostic};
+pub use state::{
+    ConfigFormat, Include, IncludeConfig, IncludeErrorEvent, IncludeErrorSnapshot,
+    PendingSpecDiagnostic,
+};
 pub use yaml::{
     LineCounter, MAX_EVAL_DEPTH, MAX_EVAL_NODES, OffsetIndex, ParsedDocument, Utf16Range,
     YamlError, YamlNode, YamlScalarStyle, dump_yaml, dump_yaml_array, parse_yaml,

@@ -2,16 +2,16 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use cordis_core::Context;
 use cordis_core::integrity::{Blake3Hash, IntegrityLedger, blake3_hash};
 use cordis_core::lock::lock;
+use cordis_core::{Context, EventKey, SyncMode};
 use cordis_fs::{Fs, Watcher};
 use cordis_spec::{ConfigValue, DiagnosticWarning};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::engine::ConfigEngine;
-use crate::error::IncludeError;
+use crate::error::{IncludeError, IncludeErrorKind};
 use crate::host::NativeSpecHost;
 use crate::journal::{Conflict, JournalRecord, ParentTarget, merge_journal};
 use crate::overlay::resolve_overlay_paths;
@@ -95,6 +95,30 @@ pub struct PendingSpecDiagnostic {
     pub details: String,
 }
 
+/// Structured, `postcard`-serializable snapshot of the most recent [`Include`] error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncludeErrorSnapshot {
+    /// URL of the configuration file associated with this [`Include`] instance.
+    pub url: String,
+    /// Category of the underlying [`IncludeError`].
+    pub kind: IncludeErrorKind,
+    /// Human-readable error message.
+    pub message: String,
+    /// Monotonic 1-based error counter value when this error was recorded.
+    pub count: u64,
+}
+
+/// Synchronous event emitted on [`Context`] whenever an [`Include`] flush or background
+/// watch settlement fails.
+pub struct IncludeErrorEvent;
+
+impl EventKey for IncludeErrorEvent {
+    const NAME: &'static str = "include/error";
+    type Mode = SyncMode;
+    type Payload = IncludeErrorSnapshot;
+    type Output = ();
+}
+
 pub(crate) fn resolve_overlay_urls(
     base_url: &Url,
     mode: Option<&str>,
@@ -166,6 +190,7 @@ pub(crate) struct IncludeInner {
     pub(crate) programmatic_patches: Vec<PatchOptions>,
     pub(crate) conflicts: Vec<Conflict>,
     pub(crate) warnings: Vec<DiagnosticWarning>,
+    pub(crate) last_error: Option<IncludeErrorSnapshot>,
     pub(crate) watcher: Option<Arc<Watcher>>,
     pub(crate) watch_unsub: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -182,6 +207,7 @@ pub(crate) struct IncludeState {
     pub(crate) dirty_read: AtomicBool,
     pub(crate) dirty_write: AtomicBool,
     pub(crate) stale_retries: AtomicU64,
+    pub(crate) error_count: AtomicU64,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) watch_notify: Arc<tokio::sync::Notify>,
     #[cfg(not(target_arch = "wasm32"))]

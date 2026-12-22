@@ -1,11 +1,27 @@
 use std::fmt;
 
 use cordis_spec::HostError;
+use serde::{Deserialize, Serialize};
 
 use crate::engine::LoadReconcileError;
 use cordis_core::integrity::IntegrityError;
 use cordis_core::{AggregateError, CoreError};
 use cordis_fs::FsError;
+
+/// Serializable category of an [`IncludeError`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IncludeErrorKind {
+    UnsupportedExtension,
+    Fs,
+    LoadReconcile,
+    Host,
+    Core,
+    Aggregate,
+    NotFound,
+    StaleWrite,
+    InvalidConfig,
+    Integrity,
+}
 
 /// Errors produced by [`crate::Include`] operations.
 #[derive(Debug)]
@@ -20,6 +36,25 @@ pub enum IncludeError {
     StaleWrite,
     InvalidConfig(String),
     Integrity(IntegrityError),
+}
+
+impl IncludeError {
+    /// Returns the coarse-grained [`IncludeErrorKind`] for this error in O(1) time.
+    #[must_use]
+    pub const fn kind(&self) -> IncludeErrorKind {
+        match self {
+            Self::UnsupportedExtension(_) => IncludeErrorKind::UnsupportedExtension,
+            Self::Fs(_) => IncludeErrorKind::Fs,
+            Self::LoadReconcile(_) => IncludeErrorKind::LoadReconcile,
+            Self::Host(_) => IncludeErrorKind::Host,
+            Self::Core(_) => IncludeErrorKind::Core,
+            Self::Aggregate(_) => IncludeErrorKind::Aggregate,
+            Self::NotFound(_) => IncludeErrorKind::NotFound,
+            Self::StaleWrite => IncludeErrorKind::StaleWrite,
+            Self::InvalidConfig(_) => IncludeErrorKind::InvalidConfig,
+            Self::Integrity(_) => IncludeErrorKind::Integrity,
+        }
+    }
 }
 
 impl fmt::Display for IncludeError {
