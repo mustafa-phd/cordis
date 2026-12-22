@@ -58,6 +58,58 @@ pub fn validate_http_config(config: &HttpConfig) -> Result<(), ConfigValidationE
                 });
             }
         }
+        if let Some(ref identity) = tls.client_identity {
+            match identity {
+                crate::tls::ClientIdentity::Pem {
+                    cert_chain_pem,
+                    private_key_pem,
+                } => {
+                    if cert_chain_pem.is_empty() {
+                        return Err(ConfigValidationError {
+                            field: "tls.clientIdentity".to_owned(),
+                            message: "client PEM certificate chain must not be empty".to_owned(),
+                        });
+                    }
+                    if private_key_pem.is_empty() {
+                        return Err(ConfigValidationError {
+                            field: "tls.clientIdentity".to_owned(),
+                            message: "client PEM private key must not be empty".to_owned(),
+                        });
+                    }
+                }
+                crate::tls::ClientIdentity::PemBundle { pem } => {
+                    if pem.is_empty() {
+                        return Err(ConfigValidationError {
+                            field: "tls.clientIdentity".to_owned(),
+                            message: "client PEM bundle must not be empty".to_owned(),
+                        });
+                    }
+                }
+                crate::tls::ClientIdentity::Der {
+                    cert_chain_der,
+                    private_key_der,
+                } => {
+                    if cert_chain_der.is_empty() {
+                        return Err(ConfigValidationError {
+                            field: "tls.clientIdentity".to_owned(),
+                            message: "client DER certificate chain must not be empty".to_owned(),
+                        });
+                    }
+                    if cert_chain_der.iter().any(Vec::is_empty) {
+                        return Err(ConfigValidationError {
+                            field: "tls.clientIdentity".to_owned(),
+                            message: "client DER certificate entry must not be empty".to_owned(),
+                        });
+                    }
+                    if private_key_der.is_empty() {
+                        return Err(ConfigValidationError {
+                            field: "tls.clientIdentity".to_owned(),
+                            message: "client DER private key must not be empty".to_owned(),
+                        });
+                    }
+                }
+            }
+        }
         #[cfg(not(target_arch = "wasm32"))]
         crate::tls::build_rustls_client_config(tls, vec![b"http/1.1".to_vec()]).map_err(|e| {
             ConfigValidationError {

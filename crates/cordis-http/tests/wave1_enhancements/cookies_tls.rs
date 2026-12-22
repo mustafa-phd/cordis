@@ -226,6 +226,7 @@ async fn http_config_tls_validation_merge_postcard_and_register() {
         ],
         custom_ca_certs_der: vec![],
         session_cache_capacity: 128,
+        client_identity: None,
     };
     let tls_b = HttpTlsConfig {
         require_pq_kex: true,
@@ -233,6 +234,7 @@ async fn http_config_tls_validation_merge_postcard_and_register() {
         custom_ca_certs_pem: vec![],
         custom_ca_certs_der: vec![vec![0x30, 0x82]],
         session_cache_capacity: 256,
+        client_identity: None,
     };
 
     // PartialEq & merge_all
