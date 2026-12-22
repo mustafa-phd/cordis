@@ -157,7 +157,7 @@ async fn streaming_and_buffered_produce_identical_in_order_html_for_async_slots(
     let fb_html = render_to_string_async(&layout, &HashMap::new(), &failing_fb_ctx)
         .await
         .expect("fallback mode recovers");
-    assert_eq!(fb_html, format!("<section>{FALLBACK}|fb2</section>"));
+    assert_eq!(fb_html, "<section>fb1|fb2</section>");
 
     let failing_strict_ctx = RenderContext::new()
         .with_options(RenderOptions::new().with_error_mode(ErrorMode::Strict))

@@ -536,13 +536,13 @@ fn eval_ops_into(
                 fallback,
             } => {
                 let key = name.as_deref().unwrap_or(DEFAULT_SLOT);
-                if let Some(slot_content) = dense_slots
-                    .get_mut(usize::from(*slot_index))
-                    .and_then(Option::take)
-                {
-                    match slot_content {
-                        SlotContent::Ready(s) => sink.push_str(&s),
-                        SlotContent::Segments(slot_segs) => {
+                let handled = match dense_slots.get_mut(usize::from(*slot_index)) {
+                    Some(Some(SlotContent::Ready(s))) => {
+                        sink.push_str(s);
+                        true
+                    }
+                    Some(slot_entry @ Some(SlotContent::Segments(_))) => {
+                        if let Some(SlotContent::Segments(slot_segs)) = slot_entry.take() {
                             for seg in slot_segs {
                                 match seg {
                                     OutputSegment::Ready(s) => sink.push_str(&s),
@@ -552,7 +552,12 @@ fn eval_ops_into(
                                 }
                             }
                         }
+                        true
                     }
+                    _ => false,
+                };
+                if handled {
+                    // Caller slot content emitted above.
                 } else if let Some(producer) = ctx.async_slots.get(key) {
                     let fallback_html = if !fallback.is_empty()
                         && matches!(sink, RenderSink::Segments { .. })
@@ -560,7 +565,7 @@ fn eval_ops_into(
                     {
                         let mut fb_buf = String::new();
                         let mut fb_sink = RenderSink::Direct(&mut fb_buf);
-                        let mut fb_emitted_styles = HashSet::new();
+                        let mut fb_emitted_styles = emitted_styles.clone();
                         eval_ops_into(
                             fallback,
                             env,

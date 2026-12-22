@@ -1,6 +1,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(not(target_arch = "wasm32"))]
+use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use cordis_ssr::{
     ErrorMode, FALLBACK, Html, HtmlStream, PageInfo, RenderHead, SsrError, fragment, h, raw,
@@ -90,18 +93,134 @@ pub async fn render_to_string_async(
     Ok(out)
 }
 
+#[derive(Clone, Copy)]
+enum TimeoutReason {
+    Boundary,
+    Overall,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct RenderDeadline {
+    deadline: Option<tokio::time::Instant>,
+    total: Option<Duration>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl RenderDeadline {
+    fn new(render_timeout: Option<Duration>) -> Self {
+        let deadline = render_timeout.and_then(|dur| {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                Some(tokio::time::Instant::now() + dur)
+            } else {
+                None
+            }
+        });
+        Self {
+            deadline,
+            total: render_timeout,
+        }
+    }
+
+    fn remaining(&self) -> Option<Duration> {
+        self.deadline
+            .map(|d| d.saturating_duration_since(tokio::time::Instant::now()))
+    }
+
+    fn sleep(&self) -> Option<Pin<Box<tokio::time::Sleep>>> {
+        self.deadline.map(|d| Box::pin(tokio::time::sleep_until(d)))
+    }
+
+    fn overall_timeout_error(&self) -> TemplateError {
+        let ms = self.total.map_or(0, |d| d.as_millis());
+        TemplateError::Render(format!("overall render timeout exceeded after {ms}ms"))
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+struct RenderDeadline;
+
+#[cfg(target_arch = "wasm32")]
+impl RenderDeadline {
+    fn new(_render_timeout: Option<Duration>) -> Self {
+        Self
+    }
+
+    fn remaining(&self) -> Option<Duration> {
+        None
+    }
+}
+
+fn effective_timeout(
+    boundary: Option<Duration>,
+    remaining_overall: Option<Duration>,
+) -> Option<(Duration, TimeoutReason)> {
+    match (boundary, remaining_overall) {
+        (Some(b), Some(o)) => {
+            if o <= b {
+                Some((o, TimeoutReason::Overall))
+            } else {
+                Some((b, TimeoutReason::Boundary))
+            }
+        }
+        (Some(b), None) => Some((b, TimeoutReason::Boundary)),
+        (None, Some(o)) => Some((o, TimeoutReason::Overall)),
+        (None, None) => None,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn await_with_timeout(
+    fut: BoxFuture<'static, Result<String, TemplateError>>,
+    limit: Option<(Duration, TimeoutReason)>,
+    slot_idx: usize,
+) -> Result<String, TemplateError> {
+    let Some((dur, reason)) = limit else {
+        return fut.await;
+    };
+    if tokio::runtime::Handle::try_current().is_err() {
+        return fut.await;
+    }
+    match tokio::time::timeout(dur, fut).await {
+        Ok(res) => res,
+        Err(_) => match reason {
+            TimeoutReason::Boundary => Err(TemplateError::Render(format!(
+                "async slot {slot_idx} timed out after {}ms",
+                dur.as_millis()
+            ))),
+            TimeoutReason::Overall => Err(TemplateError::Render(format!(
+                "overall render timeout exceeded while awaiting async slot {slot_idx}"
+            ))),
+        },
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn await_with_timeout(
+    fut: BoxFuture<'static, Result<String, TemplateError>>,
+    _limit: Option<(Duration, TimeoutReason)>,
+    _slot_idx: usize,
+) -> Result<String, TemplateError> {
+    fut.await
+}
+
 /// In-order HTML stream backed by a single shared [`FuturesOrdered`] queue, compatible with
 /// [`cordis_ssr::RenderOptions`].
 pub struct TemplateStream {
     queue: VecDeque<StreamItem>,
     pending: FuturesOrdered<BoxFuture<'static, Result<String, TemplateError>>>,
     error_mode: ErrorMode,
+    #[cfg(not(target_arch = "wasm32"))]
+    deadline: RenderDeadline,
+    #[cfg(not(target_arch = "wasm32"))]
+    overall_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    timed_out: bool,
     failed: bool,
 }
 
 enum StreamItem {
     Ready(String),
-    Pending,
+    Pending { fallback: Option<String> },
 }
 
 impl Stream for TemplateStream {
@@ -122,33 +241,80 @@ impl Stream for TemplateStream {
                         return Poll::Ready(Some(Ok(chunk)));
                     }
                 }
-                Some(StreamItem::Pending) => match self.pending.poll_next_unpin(cx) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(None) => {
-                        self.queue.pop_front();
-                    }
-                    Poll::Ready(Some(Ok(chunk))) => {
-                        self.queue.pop_front();
-                        if chunk.is_empty() {
-                            continue;
-                        }
-                        return Poll::Ready(Some(Ok(chunk)));
-                    }
-                    Poll::Ready(Some(Err(err))) => {
-                        self.queue.pop_front();
-                        match self.error_mode {
-                            ErrorMode::Fallback => {
-                                return Poll::Ready(Some(Ok(FALLBACK.to_owned())));
+                Some(StreamItem::Pending { .. }) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if self.timed_out {
+                        if let Some(StreamItem::Pending { fallback }) = self.queue.pop_front() {
+                            let html = fallback.unwrap_or_else(|| FALLBACK.to_owned());
+                            if html.is_empty() {
+                                continue;
                             }
-                            ErrorMode::Strict => {
-                                self.failed = true;
-                                self.queue.clear();
+                            return Poll::Ready(Some(Ok(html)));
+                        }
+                        continue;
+                    }
+
+                    match self.pending.poll_next_unpin(cx) {
+                        Poll::Pending => {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if let Some(sleep) = self.overall_sleep.as_mut()
+                                && sleep.as_mut().poll(cx).is_ready()
+                            {
+                                self.overall_sleep = None;
                                 self.pending = FuturesOrdered::new();
-                                return Poll::Ready(Some(Err(err)));
+                                match self.error_mode {
+                                    ErrorMode::Fallback => {
+                                        self.timed_out = true;
+                                        continue;
+                                    }
+                                    ErrorMode::Strict => {
+                                        self.failed = true;
+                                        self.queue.clear();
+                                        return Poll::Ready(Some(Err(self
+                                            .deadline
+                                            .overall_timeout_error())));
+                                    }
+                                }
+                            }
+                            return Poll::Pending;
+                        }
+                        Poll::Ready(None) => {
+                            self.queue.pop_front();
+                        }
+                        Poll::Ready(Some(Ok(chunk))) => {
+                            self.queue.pop_front();
+                            if chunk.is_empty() {
+                                continue;
+                            }
+                            return Poll::Ready(Some(Ok(chunk)));
+                        }
+                        Poll::Ready(Some(Err(err))) => {
+                            let fallback = match self.queue.pop_front() {
+                                Some(StreamItem::Pending { fallback }) => fallback,
+                                _ => None,
+                            };
+                            match self.error_mode {
+                                ErrorMode::Fallback => {
+                                    let html = fallback.unwrap_or_else(|| FALLBACK.to_owned());
+                                    if html.is_empty() {
+                                        continue;
+                                    }
+                                    return Poll::Ready(Some(Ok(html)));
+                                }
+                                ErrorMode::Strict => {
+                                    self.failed = true;
+                                    self.queue.clear();
+                                    self.pending = FuturesOrdered::new();
+                                    #[cfg(not(target_arch = "wasm32"))]
+                                    {
+                                        self.overall_sleep = None;
+                                    }
+                                    return Poll::Ready(Some(Err(err)));
+                                }
                             }
                         }
                     }
-                },
+                }
             }
         }
     }
@@ -171,6 +337,12 @@ pub fn render_stream(
             queue,
             pending: FuturesOrdered::new(),
             error_mode: ctx.options.error_mode,
+            #[cfg(not(target_arch = "wasm32"))]
+            deadline: RenderDeadline::new(None),
+            #[cfg(not(target_arch = "wasm32"))]
+            overall_sleep: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            timed_out: false,
             failed: false,
         });
     }
@@ -190,7 +362,10 @@ pub fn render_stream(
     )?;
 
     let mut queue = VecDeque::with_capacity(segments.len());
-    let mut pending = FuturesOrdered::new();
+    let mut pending: FuturesOrdered<BoxFuture<'static, Result<String, TemplateError>>> =
+        FuturesOrdered::new();
+    let deadline = RenderDeadline::new(ctx.options.render_timeout);
+    let mut slot_idx = 0usize;
 
     for seg in segments {
         match seg {
@@ -204,17 +379,33 @@ pub fn render_stream(
                     queue.push_back(StreamItem::Ready(s));
                 }
             }
-            OutputSegment::Pending { fut, .. } => {
-                pending.push_back(fut);
-                queue.push_back(StreamItem::Pending);
+            OutputSegment::Pending { fallback, fut } => {
+                let limit = effective_timeout(ctx.options.boundary_timeout, deadline.remaining());
+                let idx = slot_idx;
+                slot_idx += 1;
+                pending.push_back(Box::pin(await_with_timeout(fut, limit, idx)));
+                queue.push_back(StreamItem::Pending { fallback });
             }
         }
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let overall_sleep = if pending.is_empty() {
+        None
+    } else {
+        deadline.sleep()
+    };
 
     Ok(TemplateStream {
         queue,
         pending,
         error_mode: ctx.options.error_mode,
+        #[cfg(not(target_arch = "wasm32"))]
+        deadline,
+        #[cfg(not(target_arch = "wasm32"))]
+        overall_sleep,
+        #[cfg(not(target_arch = "wasm32"))]
+        timed_out: false,
         failed: false,
     })
 }
