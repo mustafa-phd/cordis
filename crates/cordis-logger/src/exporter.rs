@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::level::{LogLevelFilter, parse_log_level};
+use crate::level::{LogLevelFilter, MAX_NUMERIC_LOG_LEVEL, parse_log_level};
 use crate::redact::{CompiledRedact, RedactConfig};
 use crate::value::{LogError, LogValue, Message};
 
@@ -70,19 +70,33 @@ impl<'de> serde::Deserialize<'de> for LevelEntry {
             type Value = LevelEntry;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a numeric log level (0-255) or level name (error, warn, info, debug)")
+                f.write_str(
+                    "a numeric log level (0-253) or level name (off, error, warn, info, debug)",
+                )
             }
 
             fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
                 u8::try_from(v)
+                    .ok()
+                    .filter(|&level| level <= MAX_NUMERIC_LOG_LEVEL)
                     .map(LevelEntry)
-                    .map_err(|_| E::custom(format!("log level out of u8 range: {v}")))
+                    .ok_or_else(|| {
+                        E::custom(format!(
+                            "log level out of range (0-{MAX_NUMERIC_LOG_LEVEL}): {v}"
+                        ))
+                    })
             }
 
             fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
                 u8::try_from(v)
+                    .ok()
+                    .filter(|&level| level <= MAX_NUMERIC_LOG_LEVEL)
                     .map(LevelEntry)
-                    .map_err(|_| E::custom(format!("log level out of u8 range: {v}")))
+                    .ok_or_else(|| {
+                        E::custom(format!(
+                            "log level out of range (0-{MAX_NUMERIC_LOG_LEVEL}): {v}"
+                        ))
+                    })
             }
 
             fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {

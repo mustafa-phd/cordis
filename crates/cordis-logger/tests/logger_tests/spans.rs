@@ -3,9 +3,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use cordis_logger::{
-    ExporterConfig, LogValue, Logger, LoggerLevel, LoggerService, LoggerType, Message, SpanGuard,
-    TraceContext, current_trace_context, scope_trace_context, with_sync_trace_context,
+    ConsoleExporter, ExporterConfig, LogLevelFilter, LogValue, Logger, LoggerLevel, LoggerService,
+    LoggerType, Message, SpanGuard, TraceContext, current_trace_context, scope_trace_context,
+    with_sync_trace_context,
 };
+
+use crate::harness::SharedWriter;
 
 fn make_deterministic_service(now: Arc<AtomicU64>, clock_calls: Arc<AtomicUsize>) -> LoggerService {
     let now_clone = Arc::clone(&now);
@@ -644,4 +647,70 @@ async fn timed_async_futures_are_send_migrate_across_worker_threads_and_isolate_
     );
     assert_eq!(span_b.bindings.get("status"), Some(&LogValue::from("ok")));
     assert_eq!(span_b.bindings.get("duration_ms"), Some(&LogValue::Int(40)));
+}
+
+#[tokio::test]
+async fn silenced_logger_off_skips_spans_in_o1_unless_exporter_overrides_levels() {
+    let now = Arc::new(AtomicU64::new(60_000));
+    let clock_calls = Arc::new(AtomicUsize::new(0));
+    let service = make_deterministic_service(Arc::clone(&now), Arc::clone(&clock_calls));
+    service.set_level_filter(LogLevelFilter::parse("debug"));
+
+    let silenced = service.logger_with_options("muted", Some(LoggerLevel::Off.as_u8()), None);
+
+    // 1. Without exporter overrides, all sync/async span APIs skip clock reads and allocations.
+    {
+        let mut guard = silenced.span("muted.info");
+        guard.record("k", "v");
+        guard.set_error();
+        assert_eq!(guard.elapsed_ms(), 0);
+        guard.finish();
+    }
+    {
+        let _guard = silenced.span_with_level("muted.error", LoggerLevel::Error);
+    }
+    let iterated = Arc::new(AtomicUsize::new(0));
+    let iterated_clone = Arc::clone(&iterated);
+    {
+        let _guard = silenced.span_with_bindings(
+            "muted.bindings",
+            std::iter::once_with(move || {
+                iterated_clone.fetch_add(1, Ordering::SeqCst);
+                ("unused", LogValue::Int(1))
+            }),
+        );
+    }
+    assert_eq!(iterated.load(Ordering::SeqCst), 0);
+    assert_eq!(silenced.timed("muted.timed", || 7), 7);
+    assert_eq!(silenced.timed_async("muted.async", async { 11 }).await, 11);
+    assert_eq!(clock_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(service.sequence_number(), 0);
+    assert!(service.buffer_snapshot().is_empty());
+
+    // 2. Registering an exporter with meta.levels override re-enables spans for that target.
+    let writer = SharedWriter::default();
+    let override_id = service.register_exporter(Arc::new(ConsoleExporter::with_writer(
+        ExporterConfig::new().with_level("muted", LoggerLevel::Info.as_u8()),
+        writer.clone(),
+    )));
+
+    {
+        let _guard = silenced.span("override.info");
+        now.store(60_025, Ordering::SeqCst);
+    }
+    service.flush();
+    assert_eq!(clock_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(service.sequence_number(), 1);
+    assert!(service.buffer_snapshot().is_empty());
+    let output = writer.take_string();
+    assert!(output.contains("override.info"), "got: {output:?}");
+    assert!(output.contains("\"duration_ms\":25"), "got: {output:?}");
+
+    // 3. Removing the override exporter restores the zero-clock-read fast path.
+    assert!(service.remove_exporter(override_id));
+    {
+        let _guard = silenced.span("muted.after_remove");
+    }
+    assert_eq!(clock_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(service.sequence_number(), 1);
 }
