@@ -8,5 +8,5 @@ pub use types::{
     BuildOptions, CORDIS_VERSION, CheckOptions, CliAction, ConfigFormat, ConfigOptions, DevOptions,
     DoctorOptions, GraphFormat, InfoOptions, KeygenOptions, ManifestAction, ManifestCompileOptions,
     ManifestInspectOptions, ManifestValidateOptions, RunOptions, ScaffoldActionOptions,
-    SignLedgerOptions, SignWasmOptions, VerifyWasmOptions, WitOptions,
+    SchemaOptions, SignLedgerOptions, SignWasmOptions, VerifyWasmOptions, WitOptions,
 };

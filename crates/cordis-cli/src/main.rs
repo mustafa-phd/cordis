@@ -37,7 +37,7 @@ fn main() {
         format_startup_error, format_verify_wasm_output, load_cli_env_for_config, parse_args,
         render_completions, report_env_parse_warnings, run_build, run_check, run_config, run_dev,
         run_doctor, run_in_process_with_env, run_keygen, run_manifest_compile,
-        run_manifest_inspect, run_manifest_validate, run_sign_ledger, run_sign_wasm,
+        run_manifest_inspect, run_manifest_validate, run_schema, run_sign_ledger, run_sign_wasm,
         run_supervised_worker_default, run_verify_wasm, run_wit,
     };
 
@@ -253,6 +253,25 @@ fn main() {
             }
             Err(err) => {
                 eprintln!("cordis wit error: {err}");
+                std::process::exit(1);
+            }
+        },
+        Ok(CliAction::Schema(options)) => match run_schema(&options) {
+            Ok(out) => {
+                if let Some(out_path) = out.out_path {
+                    println!(
+                        "Wrote JSON Schema to {} ({} bytes)",
+                        out_path.display(),
+                        out.bytes_written
+                    );
+                } else if out.schema.ends_with('\n') {
+                    print!("{}", out.schema);
+                } else {
+                    println!("{}", out.schema);
+                }
+            }
+            Err(err) => {
+                eprintln!("cordis schema error: {err}");
                 std::process::exit(1);
             }
         },
