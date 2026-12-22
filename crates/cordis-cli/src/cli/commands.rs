@@ -206,6 +206,13 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
         .expect("--key option should register");
     config_cmd
         .option(
+            "--diff [mode:string]",
+            "Compare effective merged configuration against another mode (e.g. production)",
+            OptionConfig::default(),
+        )
+        .expect("--diff option should register");
+    config_cmd
+        .option(
             "--show-origin",
             "Show winning overlay file layer and environment source for resolved values",
             OptionConfig::default(),
@@ -246,6 +253,13 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
                 return Err("--key requires a non-empty dot-separated path".to_string());
             }
         };
+        let diff = match argv.options.get("diff") {
+            None => None,
+            Some(Value::String(raw)) if !raw.trim().is_empty() => Some(raw.trim().to_string()),
+            Some(_) => {
+                return Err("--diff requires a non-empty target mode name".to_string());
+            }
+        };
         let show_origin = argv
             .options
             .get("showOrigin")
@@ -261,6 +275,7 @@ pub fn build_cli(base_config: WorkerConfig, ansi: bool) -> (Cli, Arc<Mutex<Optio
             env,
             format,
             key,
+            diff,
             show_origin,
             show_secrets,
         }));

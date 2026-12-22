@@ -207,6 +207,7 @@ pub struct ConfigOptions {
     pub env: EnvLoadOptions,
     pub format: ConfigFormat,
     pub key: Option<String>,
+    pub diff: Option<String>,
     pub show_origin: bool,
     pub show_secrets: bool,
 }
