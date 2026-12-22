@@ -31,7 +31,19 @@ impl TempDir {
             "cordis-wasm-disk-cache-test-{tag}-{}-{id}",
             std::process::id()
         ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         Self(dir)
     }
 
@@ -40,8 +52,32 @@ impl TempDir {
     }
 }
 
+#[cfg(unix)]
+fn restore_writable_permissions_recursively(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+            if let Ok(entries) = std::fs::read_dir(&path) {
+                for entry in entries.flatten() {
+                    stack.push(entry.path());
+                }
+            }
+        }
+    }
+}
+
 impl Drop for TempDir {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        restore_writable_permissions_recursively(&self.0);
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
@@ -432,4 +468,225 @@ fn disk_cache_config_defaults_disable_and_clamping() {
     };
     let clamped = manifest_limits.clamp_to(&host_limits);
     assert_eq!(clamped.disk_cache, host_limits.disk_cache);
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_cache_directory_is_created_with_0700_permissions() {
+    use std::os::unix::fs::MetadataExt;
+
+    let parent = TempDir::new("create-0700");
+    let cache_dir = parent.path().join("nested").join("cache-dir");
+    assert!(!cache_dir.exists());
+
+    let loader = WasmPluginLoader::new(WasmResourceLimits {
+        disk_cache: Some(WasmDiskCacheConfig::with_directory(&cache_dir).fallback_to_memory(false)),
+        ..WasmResourceLimits::default()
+    })
+    .unwrap();
+
+    assert!(loader.is_disk_cache_active());
+    let meta = std::fs::symlink_metadata(&cache_dir).unwrap();
+    assert!(meta.is_dir());
+    assert_eq!(
+        meta.mode() & 0o777,
+        0o700,
+        "expected missing disk cache directory to be created with mode 0700"
+    );
+    assert!(
+        collect_files_recursively(&cache_dir).is_empty(),
+        "writability probe file must be removed after validation"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_cache_directory_is_rejected() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let parent = TempDir::new("symlink");
+    let target_dir = parent.path().join("real-target");
+    std::fs::create_dir(&target_dir).unwrap();
+    std::fs::set_permissions(&target_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let symlink_dir = parent.path().join("cache-link");
+    symlink(&target_dir, &symlink_dir).unwrap();
+
+    // 1. fallback_to_memory = true logs structured warning and disables disk cache.
+    let logger = Arc::new(LoggerService::new());
+    let loader = WasmPluginLoader::new_with_logger(
+        WasmResourceLimits {
+            disk_cache: Some(
+                WasmDiskCacheConfig::with_directory(&symlink_dir).fallback_to_memory(true),
+            ),
+            ..WasmResourceLimits::default()
+        },
+        Arc::clone(&logger),
+    )
+    .unwrap();
+    assert!(
+        !loader.is_disk_cache_active(),
+        "symlink cache directory must not activate disk cache"
+    );
+    let messages = logger.buffer_snapshot();
+    let warn_msg = messages
+        .iter()
+        .find(|msg| msg.name.as_ref() == "wasm.disk_cache")
+        .expect("expected wasm.disk_cache warning for symlink directory");
+    assert_eq!(warn_msg.kind, LoggerType::Warn);
+    assert_eq!(warn_msg.level, LoggerLevel::Warn.as_u8());
+    assert_eq!(
+        warn_msg.bindings.get("fallback"),
+        Some(&LogValue::String("memory_only".to_owned()))
+    );
+
+    // 2. fallback_to_memory = false fails with WasmHostError::Wasmtime.
+    let err = WasmPluginLoader::new(WasmResourceLimits {
+        disk_cache: Some(
+            WasmDiskCacheConfig::with_directory(&symlink_dir).fallback_to_memory(false),
+        ),
+        ..WasmResourceLimits::default()
+    })
+    .err()
+    .unwrap();
+    assert!(
+        matches!(err, WasmHostError::Wasmtime(_)),
+        "expected WasmHostError::Wasmtime for symlink cache directory, got: {err:?}"
+    );
+
+    // 3. Dangling symlink is rejected without creating its target.
+    let dangling_target = parent.path().join("nonexistent-target");
+    let dangling_link = parent.path().join("dangling-link");
+    symlink(&dangling_target, &dangling_link).unwrap();
+    let err = WasmPluginLoader::new(WasmResourceLimits {
+        disk_cache: Some(
+            WasmDiskCacheConfig::with_directory(&dangling_link).fallback_to_memory(false),
+        ),
+        ..WasmResourceLimits::default()
+    })
+    .err()
+    .unwrap();
+    assert!(matches!(err, WasmHostError::Wasmtime(_)));
+    assert!(
+        !dangling_target.exists(),
+        "dangling symlink target must never be created"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn group_and_world_writable_cache_directories_are_rejected() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let parent = TempDir::new("permissive-mode");
+
+    for (label, mode) in [("world-writable", 0o777), ("group-writable", 0o770)] {
+        let dir = parent.path().join(label);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+
+        let logger = Arc::new(LoggerService::new());
+        let loader = WasmPluginLoader::new_with_logger(
+            WasmResourceLimits {
+                disk_cache: Some(
+                    WasmDiskCacheConfig::with_directory(&dir).fallback_to_memory(true),
+                ),
+                ..WasmResourceLimits::default()
+            },
+            Arc::clone(&logger),
+        )
+        .unwrap();
+        assert!(
+            !loader.is_disk_cache_active(),
+            "{label} ({mode:04o}) cache directory must not activate disk cache"
+        );
+        let messages = logger.buffer_snapshot();
+        assert!(
+            messages
+                .iter()
+                .any(|msg| msg.name.as_ref() == "wasm.disk_cache" && msg.kind == LoggerType::Warn),
+            "expected wasm.disk_cache warning for {label} ({mode:04o}) cache directory"
+        );
+
+        let err = WasmPluginLoader::new(WasmResourceLimits {
+            disk_cache: Some(WasmDiskCacheConfig::with_directory(&dir).fallback_to_memory(false)),
+            ..WasmResourceLimits::default()
+        })
+        .err()
+        .unwrap();
+        assert!(
+            matches!(err, WasmHostError::Wasmtime(_)),
+            "expected WasmHostError::Wasmtime for {label} ({mode:04o}) cache directory, got: {err:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn read_only_cache_directory_triggers_fallback_warning_and_strict_error() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let parent = TempDir::new("readonly");
+    let readonly_dir = parent.path().join("mode-0555");
+    std::fs::create_dir(&readonly_dir).unwrap();
+    std::fs::set_permissions(&readonly_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    if std::fs::symlink_metadata(&readonly_dir).unwrap().uid() == 0 {
+        // Root bypasses POSIX 0555 read-only directory checks; skip on uid 0 runners.
+        return;
+    }
+
+    let wasm_bytes = build_plugin(99);
+
+    // 1. fallback_to_memory = true logs structured warning, disables disk cache, and still compiles in memory.
+    let logger = Arc::new(LoggerService::new());
+    let loader = WasmPluginLoader::new_with_logger(
+        WasmResourceLimits {
+            disk_cache: Some(
+                WasmDiskCacheConfig::with_directory(&readonly_dir).fallback_to_memory(true),
+            ),
+            ..WasmResourceLimits::default()
+        },
+        Arc::clone(&logger),
+    )
+    .unwrap()
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    assert!(
+        !loader.is_disk_cache_active(),
+        "0555 read-only cache directory must trigger fallback instead of reporting active"
+    );
+
+    let messages = logger.buffer_snapshot();
+    let warn_msg = messages
+        .iter()
+        .find(|msg| msg.name.as_ref() == "wasm.disk_cache")
+        .expect("expected wasm.disk_cache warning for 0555 read-only directory");
+    assert_eq!(warn_msg.kind, LoggerType::Warn);
+    assert_eq!(warn_msg.level, LoggerLevel::Warn.as_u8());
+    assert_eq!(
+        warn_msg.bindings.get("fallback"),
+        Some(&LogValue::String("memory_only".to_owned()))
+    );
+    assert!(warn_msg.bindings.contains_key("directory"));
+    assert!(warn_msg.bindings.contains_key("error"));
+
+    let compiled = loader
+        .compile_bytes("readonly-fallback-plugin", &wasm_bytes)
+        .unwrap();
+    assert_eq!(compiled.name(), "readonly-fallback-plugin");
+    assert_eq!(loader.cached_component_count(), 1);
+
+    // 2. fallback_to_memory = false fails with WasmHostError::Wasmtime.
+    let err = WasmPluginLoader::new(WasmResourceLimits {
+        disk_cache: Some(
+            WasmDiskCacheConfig::with_directory(&readonly_dir).fallback_to_memory(false),
+        ),
+        ..WasmResourceLimits::default()
+    })
+    .err()
+    .unwrap();
+    assert!(
+        matches!(err, WasmHostError::Wasmtime(_)),
+        "expected WasmHostError::Wasmtime for 0555 read-only directory when fallback_to_memory is false, got: {err:?}"
+    );
 }

@@ -175,13 +175,29 @@ pub const DEFAULT_DISK_CACHE_FILES_TOTAL_SIZE_SOFT_LIMIT: u64 = 512 * 1024 * 102
 ///
 /// Controls on-disk reuse of Cranelift-compiled native artifacts across process restarts
 /// without requiring `unsafe` code or manual `.cwasm` deserialization.
+///
+/// # Directory Security & Writability Constraints
+///
+/// Because Wasmtime deserializes cached native machine code from this directory into
+/// executable memory, initialization hardens and validates the effective cache directory
+/// before constructing `wasmtime::Cache`:
+/// - Missing directories are created with private `0o700` permissions on Unix.
+/// - The resolved target path is inspected with `symlink_metadata`; symlinks,
+///   non-directories, and Unix directories with group-writable or world-writable bits
+///   (`mode & 0o022 != 0`) are rejected.
+/// - An atomic temporary probe file (`create_new`, mode `0o600` on Unix) is created and
+///   immediately removed inside the directory to verify write access and (on Unix) ensure
+///   the directory is owned by the current process UID.
+/// - Any validation, ownership, or writability probe failure follows [`Self::fallback_to_memory`].
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WasmDiskCacheConfig {
     /// Whether persistent disk caching is enabled (default: `true`).
     pub enabled: bool,
     /// Optional absolute directory path for cached compilation artifacts.
-    /// When `None`, Wasmtime uses its default platform cache directory.
+    /// When `None`, the platform default cache directory is resolved from standard
+    /// environment variables (`XDG_CACHE_HOME`/`HOME` on Unix, `HOME/Library/Caches` on
+    /// macOS, `LOCALAPPDATA` on Windows) and validated with the same security checks.
     pub directory: Option<PathBuf>,
     /// Optional interval between background cache cleanup passes
     /// (default: `Some(DEFAULT_DISK_CACHE_CLEANUP_INTERVAL)`).
@@ -189,9 +205,12 @@ pub struct WasmDiskCacheConfig {
     /// Optional soft limit in bytes on the total size of cached artifact files
     /// (default: `Some(DEFAULT_DISK_CACHE_FILES_TOTAL_SIZE_SOFT_LIMIT)`).
     pub files_total_size_soft_limit: Option<u64>,
-    /// When `true` (default), cache directory initialization failures (e.g., on a
-    /// read-only filesystem) log a structured warning via [`cordis_logger::LoggerService`]
-    /// and fall back gracefully to in-memory caching instead of failing loader creation.
+    /// When `true` (default), cache directory initialization, security validation, or
+    /// writability probe failures (e.g., symlink, group/world-writable mode, wrong owner,
+    /// or read-only directory) log a structured `wasm.disk_cache` warning via
+    /// [`cordis_logger::LoggerService`] and fall back gracefully to in-memory caching
+    /// instead of failing loader creation. When `false`, initialization fails with
+    /// [`WasmHostError::Wasmtime`].
     pub fallback_to_memory: bool,
 }
 
