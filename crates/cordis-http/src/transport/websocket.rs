@@ -43,6 +43,7 @@ pub(super) async fn execute_websocket(
     guarded_pool: &Rc<RefCell<LruProxyPool<CachedProxyClient>>>,
     http_tls: &Arc<RustlsClientConfig>,
     ws_tls: &Arc<RustlsClientConfig>,
+    tls_digest: Option<[u8; 32]>,
     dns_cache: &SsrfDnsCache,
     url: Url,
     init: WebSocketInit,
@@ -205,9 +206,10 @@ pub(super) async fn execute_websocket(
                 pool
             };
             let mut p = target_pool.borrow_mut();
-            p.get_or_insert_with(
+            p.get_or_insert_with_tls(
                 proxy,
                 scope.as_ref(),
+                tls_digest,
                 || {
                     build_cached_proxy_client(
                         proxy,

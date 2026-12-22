@@ -12,6 +12,7 @@ default = ["socks"]
 socks = []
 
 [dependencies]
+blake3 = { workspace = true }
 bytes = { workspace = true }
 cordis-spec = { path = "../cordis-spec" }
 cordis-core = { path = "../cordis-core", features = ["integrity"] }

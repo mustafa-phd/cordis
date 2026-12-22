@@ -400,6 +400,7 @@ fn forward_proxy_pool_isolates_framing_errors_close_delimited_and_skips_1xx() {
             pinned_addrs: None,
             block_private_ips: false,
             allow_loopback: false,
+            tls: None,
         };
 
         // 1. 100 + 103 + 200 OK -> succeeds and returns socket to idle pool.

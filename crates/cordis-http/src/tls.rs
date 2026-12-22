@@ -213,6 +213,66 @@ impl HttpTlsConfig {
         self.client_identity = Some(ClientIdentity::from_der(cert_chain_der, private_key_der));
         self
     }
+
+    /// Computes a canonical 32-byte BLAKE3 digest over all TLS policy fields and client identity
+    /// material. Safe to use as a fixed-size cache key without retaining raw private key bytes.
+    pub fn digest(&self) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"cordis-http:tls-config:v1");
+        hasher.update(&[
+            u8::from(self.require_pq_kex),
+            u8::from(self.use_webpki_roots),
+        ]);
+        hasher.update(&(self.session_cache_capacity as u64).to_le_bytes());
+
+        hasher.update(&(self.custom_ca_certs_pem.len() as u64).to_le_bytes());
+        for pem in &self.custom_ca_certs_pem {
+            hasher.update(&(pem.len() as u64).to_le_bytes());
+            hasher.update(pem);
+        }
+
+        hasher.update(&(self.custom_ca_certs_der.len() as u64).to_le_bytes());
+        for der in &self.custom_ca_certs_der {
+            hasher.update(&(der.len() as u64).to_le_bytes());
+            hasher.update(der);
+        }
+
+        match &self.client_identity {
+            None => {
+                hasher.update(&[0u8]);
+            }
+            Some(ClientIdentity::Pem {
+                cert_chain_pem,
+                private_key_pem,
+            }) => {
+                hasher.update(&[1u8]);
+                hasher.update(&(cert_chain_pem.len() as u64).to_le_bytes());
+                hasher.update(cert_chain_pem);
+                hasher.update(&(private_key_pem.len() as u64).to_le_bytes());
+                hasher.update(private_key_pem);
+            }
+            Some(ClientIdentity::PemBundle { pem }) => {
+                hasher.update(&[2u8]);
+                hasher.update(&(pem.len() as u64).to_le_bytes());
+                hasher.update(pem);
+            }
+            Some(ClientIdentity::Der {
+                cert_chain_der,
+                private_key_der,
+            }) => {
+                hasher.update(&[3u8]);
+                hasher.update(&(cert_chain_der.len() as u64).to_le_bytes());
+                for cert in cert_chain_der {
+                    hasher.update(&(cert.len() as u64).to_le_bytes());
+                    hasher.update(cert);
+                }
+                hasher.update(&(private_key_der.len() as u64).to_le_bytes());
+                hasher.update(private_key_der);
+            }
+        }
+
+        *hasher.finalize().as_bytes()
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

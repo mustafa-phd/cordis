@@ -56,6 +56,7 @@ impl Http {
         let retry_policy =
             resolve_retry_policy(config.retry.as_ref(), &method, req_cfg.body.is_stream());
         let resolved_proxy = self.shared.resolve_proxy(&url, &config)?;
+        let resolved_tls = config.tls.clone().map(Arc::new);
 
         let mut attempt: u32 = 0;
         loop {
@@ -131,6 +132,7 @@ impl Http {
                 pinned_addrs: req_cfg.pinned_addrs.clone(),
                 block_private_ips: req_cfg.block_private_ips,
                 allow_loopback: req_cfg.allow_loopback,
+                tls: resolved_tls.clone(),
             };
 
             let events = self.ctx.events();
@@ -233,6 +235,7 @@ impl Http {
                         pinned_addrs: req_cfg.pinned_addrs.clone(),
                         block_private_ips: req_cfg.block_private_ips,
                         allow_loopback: req_cfg.allow_loopback,
+                        tls: resolved_tls.clone(),
                     });
                     let mut cur_scope: Option<HttpProxyScope>;
                     let mut hops = 0usize;

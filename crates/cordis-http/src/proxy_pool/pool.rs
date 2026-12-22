@@ -3,13 +3,14 @@ use std::hash::{BuildHasher, Hasher};
 
 use crate::config::{HttpProxyScope, ProxyDescriptor};
 
-use super::key::{IndexKey, KeyBorrow, ProxyKey, ProxyKeyRef};
+use super::key::{IndexKey, KeyBorrow, ProxyKey, ProxyKeyLookup};
 
 /// Default maximum number of cached proxy connectors/clients (mirrors `PROXY_DISPATCHER_CACHE_LIMIT = 64`).
 pub const PROXY_DISPATCHER_CACHE_LIMIT: usize = 64;
 
 struct PoolNode<V> {
     key: ProxyKey,
+    tls_digest: Option<[u8; 32]>,
     registration_id: Option<u64>,
     scheme: Option<String>,
     value: V,
@@ -176,14 +177,21 @@ impl<V> LruProxyPool<V> {
         self.detach(idx);
         let node = self.nodes[idx].take().expect("valid pool node");
         self.free_slots.push(idx);
-        let lookup = ProxyKeyRef::from_owned(&node.key);
+        let lookup = ProxyKeyLookup::from_owned(&node.key, node.tls_digest);
         self.index.remove(&lookup as &dyn KeyBorrow);
         node
     }
 
-    fn insert_node(&mut self, key: ProxyKey, scope: Option<&HttpProxyScope>, value: V) -> usize {
+    fn insert_node(
+        &mut self,
+        key: ProxyKey,
+        tls_digest: Option<[u8; 32]>,
+        scope: Option<&HttpProxyScope>,
+        value: V,
+    ) -> usize {
         let node = PoolNode {
             key: key.clone(),
+            tls_digest,
             registration_id: scope.map(|s| s.registration_id),
             scheme: scope.map(|s| s.scheme.clone()),
             value,
@@ -201,7 +209,13 @@ impl<V> LruProxyPool<V> {
                 slot
             }
         };
-        self.index.insert(IndexKey(key), idx);
+        self.index.insert(
+            IndexKey {
+                proxy: key,
+                tls_digest,
+            },
+            idx,
+        );
         self.push_tail(idx);
         idx
     }
@@ -209,7 +223,18 @@ impl<V> LruProxyPool<V> {
     /// Looks up a cached value by `(proxy, scope)`, promoting it to most-recently-used on hit
     /// in O(1) time with zero allocations for pre-normalized descriptors.
     pub fn get(&mut self, proxy: &ProxyDescriptor, scope: Option<&HttpProxyScope>) -> Option<&V> {
-        let lookup = ProxyKeyRef::from_descriptor(proxy, scope);
+        self.get_with_tls(proxy, scope, None)
+    }
+
+    /// Looks up a cached value by `(proxy, scope, tls_digest)`, promoting it to
+    /// most-recently-used on hit in O(1) time.
+    pub fn get_with_tls(
+        &mut self,
+        proxy: &ProxyDescriptor,
+        scope: Option<&HttpProxyScope>,
+        tls_digest: Option<[u8; 32]>,
+    ) -> Option<&V> {
+        let lookup = ProxyKeyLookup::from_descriptor(proxy, scope, tls_digest);
         let idx = *self.index.get(&lookup as &dyn KeyBorrow)?;
         self.move_to_tail(idx);
         self.nodes[idx].as_ref().map(|n| &n.value)
@@ -224,21 +249,41 @@ impl<V> LruProxyPool<V> {
         proxy: &ProxyDescriptor,
         scope: Option<&HttpProxyScope>,
         create: F,
+        on_evict: C,
+    ) -> Result<&V, E>
+    where
+        F: FnOnce() -> Result<V, E>,
+        C: FnMut(V),
+    {
+        self.get_or_insert_with_tls(proxy, scope, None, create, on_evict)
+    }
+
+    /// Looks up a cached value isolated by `(proxy, scope, tls_digest)` or creates and inserts
+    /// one via `create` in O(1) time.
+    ///
+    /// If inserting exceeds `max_entries`, the least recently used entry is evicted and
+    /// passed to `on_evict` exactly once.
+    pub fn get_or_insert_with_tls<F, E, C>(
+        &mut self,
+        proxy: &ProxyDescriptor,
+        scope: Option<&HttpProxyScope>,
+        tls_digest: Option<[u8; 32]>,
+        create: F,
         mut on_evict: C,
     ) -> Result<&V, E>
     where
         F: FnOnce() -> Result<V, E>,
         C: FnMut(V),
     {
-        let lookup = ProxyKeyRef::from_descriptor(proxy, scope);
+        let lookup = ProxyKeyLookup::from_descriptor(proxy, scope, tls_digest);
         if let Some(&idx) = self.index.get(&lookup as &dyn KeyBorrow) {
             self.move_to_tail(idx);
             return Ok(&self.nodes[idx].as_ref().expect("valid pool node").value);
         }
 
         let value = create()?;
-        let owned_key = lookup.into_owned();
-        let idx = self.insert_node(owned_key, scope, value);
+        let (owned_key, owned_tls_digest) = lookup.into_owned();
+        let idx = self.insert_node(owned_key, owned_tls_digest, scope, value);
 
         if self.max_entries > 0 {
             while self.index.len() > self.max_entries {

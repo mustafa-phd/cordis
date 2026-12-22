@@ -10,6 +10,8 @@ use crate::error::HttpError;
 use crate::events::{ClientWebSocket, FetchInit, WebSocketInit};
 
 #[cfg(not(target_arch = "wasm32"))]
+mod client_cache;
+#[cfg(not(target_arch = "wasm32"))]
 mod connector;
 #[cfg(not(target_arch = "wasm32"))]
 mod fetch;
@@ -18,12 +20,17 @@ mod forward_proxy;
 #[cfg(not(target_arch = "wasm32"))]
 mod http1;
 #[cfg(not(target_arch = "wasm32"))]
+mod tls_cache;
+#[cfg(not(target_arch = "wasm32"))]
 mod websocket;
 #[cfg(not(target_arch = "wasm32"))]
 mod worker;
 #[cfg(not(target_arch = "wasm32"))]
 mod ws_handle;
 
+#[doc(hidden)]
+#[cfg(not(target_arch = "wasm32"))]
+pub use client_cache::{LruClientCache, PinnedClientKey};
 #[doc(hidden)]
 #[cfg(not(target_arch = "wasm32"))]
 pub use connector::{INLINE_BUFFER_MAX_BYTES, PinnedTarget};
@@ -43,7 +50,7 @@ pub use http1::{
 pub use worker::NtexHttpTransport;
 #[doc(hidden)]
 #[cfg(not(target_arch = "wasm32"))]
-pub use worker::{LruClientCache, MAX_WORKERS, MIN_WORKERS, PinnedClientKey};
+pub use worker::{MAX_WORKERS, MIN_WORKERS};
 #[doc(hidden)]
 #[cfg(not(target_arch = "wasm32"))]
 pub use ws_handle::{WsContinuationItem, WsContinuationReassembler};

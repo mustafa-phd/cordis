@@ -372,6 +372,9 @@ impl Http {
         if init.timeout.is_none() {
             init.timeout = config.connect_timeout.or(config.timeout);
         }
+        if init.tls.is_none() {
+            init.tls = config.tls.clone().map(Arc::new);
+        }
 
         let socket_slot: Arc<Mutex<Option<ClientWebSocket>>> = Arc::new(Mutex::new(None));
         let error_slot: Arc<Mutex<Option<HttpError>>> = Arc::new(Mutex::new(None));
