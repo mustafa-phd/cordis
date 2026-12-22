@@ -5,10 +5,7 @@ use std::sync::{Arc, Mutex};
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 
-#[cfg(unix)]
-use super::kill::has_process_group;
-use super::stream::{TailRingBuffer, Utf8StreamDecoder};
-use super::*;
+use cordis_package_manager::process::*;
 
 #[test]
 fn sanitizes_npm_and_berry_environment_variables() {

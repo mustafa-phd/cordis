@@ -6,7 +6,7 @@ use crate::v8_decode::V8Document;
 
 use super::hoisted::devirtualize;
 
-pub(super) const PNPM_LINKER_KEY: &str = r#"{"name":"PnpmLinker","version":3}"#;
+pub const PNPM_LINKER_KEY: &str = r#"{"name":"PnpmLinker","version":3}"#;
 const PNPM_INSTALLER_KEY: &str = r#"{"name":"PnpmInstaller","version":2}"#;
 
 /// Convert a Yarn portable path (e.g. `/C:/foo` or `/unc/server/share`) to a native path.

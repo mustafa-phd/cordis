@@ -203,11 +203,9 @@ pub async fn read_yarn_berry_hoisted_graph(root: &Path) -> Result<InstallGraph, 
             |(idx, parent_loc)| async move {
                 let path = resolve_path(root, &parent_loc).join("package.json");
                 let res = match read_text(&path).await {
-                    Ok(Some(pkg_json)) => {
-                        Ok(crate::json::from_str::<PackageDepsManifest>(&pkg_json)
-                            .map(PackageDepsManifest::runtime_dependency_names)
-                            .unwrap_or_default())
-                    }
+                    Ok(Some(pkg_json)) => Ok(sonic_rs::from_str::<PackageDepsManifest>(&pkg_json)
+                        .map(PackageDepsManifest::runtime_dependency_names)
+                        .unwrap_or_default()),
                     Ok(None) => Ok(Vec::new()),
                     Err(err) => Err(ReaderError::Io(err)),
                 };

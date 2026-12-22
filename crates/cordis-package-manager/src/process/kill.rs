@@ -56,7 +56,7 @@ impl Drop for ProcessGroupGuard {
 
 #[cfg(unix)]
 #[allow(unsafe_code)]
-pub(super) fn has_process_group(pid: i32) -> bool {
+pub fn has_process_group(pid: i32) -> bool {
     // SAFETY: kill(-pid, 0) only probes whether any process exists in process group `pid`.
     unsafe {
         libc::kill(-pid, 0) == 0

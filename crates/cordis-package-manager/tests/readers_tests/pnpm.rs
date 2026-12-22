@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::*;
+use cordis_package_manager::readers::pnpm::*;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -152,7 +152,7 @@ async fn reads_pnpm_hoisted_and_isolated_dependency_graphs() {
     let hoisted_state = read_pnpm_hoisted_state(&hoisted_dir).await.unwrap();
     let hoisted_graph = read_pnpm_hoisted_graph(&hoisted_dir).await.unwrap();
     assert_eq!(hoisted_state, hoisted_graph.state);
-    let hoisted_idx = crate::state::PackageIndex::from_graph(hoisted_graph);
+    let hoisted_idx = cordis_package_manager::state::PackageIndex::from_graph(hoisted_graph);
     let hoisted_why = hoisted_idx.why("beta");
     assert_eq!(hoisted_why.paths.len(), 1);
     assert!(hoisted_why.paths[0].reaches_root);
@@ -169,7 +169,7 @@ async fn reads_pnpm_hoisted_and_isolated_dependency_graphs() {
     assert_eq!(hoisted_state_bad_root, hoisted_state);
     assert!(matches!(
         read_pnpm_hoisted_graph(&hoisted_dir).await,
-        Err(crate::readers::ReaderError::Json(_))
+        Err(cordis_package_manager::readers::ReaderError::Json(_))
     ));
     let _ = std::fs::remove_dir_all(&hoisted_dir);
 
@@ -198,7 +198,7 @@ async fn reads_pnpm_hoisted_and_isolated_dependency_graphs() {
     let isolated_state = read_pnpm_isolated_state(&isolated_dir).await.unwrap();
     let isolated_graph = read_pnpm_isolated_graph(&isolated_dir).await.unwrap();
     assert_eq!(isolated_state, isolated_graph.state);
-    let isolated_idx = crate::state::PackageIndex::from_graph(isolated_graph);
+    let isolated_idx = cordis_package_manager::state::PackageIndex::from_graph(isolated_graph);
     let isolated_why = isolated_idx.why("beta");
     assert_eq!(isolated_why.paths.len(), 1);
     assert!(isolated_why.paths[0].reaches_root);
@@ -223,7 +223,7 @@ async fn reads_pnpm_hoisted_and_isolated_dependency_graphs() {
     );
     assert!(matches!(
         read_pnpm_isolated_graph(&isolated_dir).await,
-        Err(crate::readers::ReaderError::Json(_))
+        Err(cordis_package_manager::readers::ReaderError::Json(_))
     ));
     let _ = std::fs::remove_dir_all(&isolated_dir);
 }
@@ -338,7 +338,7 @@ async fn remaps_filtered_pnpm_root_dependencies_to_canonical_store_locations() {
     assert!(!graph.state.contains_key("node_modules/gamma"));
     assert!(graph.state.contains_key("node_modules/local-pkg"));
 
-    let idx = crate::state::PackageIndex::from_graph(graph);
+    let idx = cordis_package_manager::state::PackageIndex::from_graph(graph);
 
     // Transitive dependency beta traces back to canonical root dependency alpha.
     let beta_why = idx.why("beta");

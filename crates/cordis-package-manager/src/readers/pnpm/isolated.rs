@@ -91,7 +91,7 @@ async fn read_pnpm_isolated_core(
 
     let settings = modules.unwrap_or(YamlValue::Null);
     let workspace_state: PnpmWorkspaceState = match workspace_state_text {
-        Some(text) => crate::json::from_str(&text)?,
+        Some(text) => sonic_rs::from_str(&text)?,
         None => PnpmWorkspaceState::default(),
     };
 

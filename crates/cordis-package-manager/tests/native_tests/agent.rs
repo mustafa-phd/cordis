@@ -1,9 +1,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::wire::{AuditScope, LockfileMode, NetworkMode, UpdateMode};
+use cordis_package_manager::wire::{AuditScope, LockfileMode, NetworkMode, UpdateMode};
 
-use super::*;
+use cordis_package_manager::agent::*;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -361,9 +361,9 @@ async fn detects_mock_pnpm_agent_with_concurrent_probes() {
     .unwrap();
     std::fs::set_permissions(&mock_pnpm, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let mut env = crate::process::create_env(None);
+    let mut env = cordis_package_manager::process::create_env(None);
     env.insert("PATH".into(), bin_dir.to_string_lossy().into_owned());
-    crate::process::invalidate_which_cache();
+    cordis_package_manager::process::invalidate_which_cache();
 
     let agent = detect_agent(&dir, &env, Some(Duration::from_secs(60)))
         .await
@@ -403,10 +403,10 @@ async fn enforces_configured_probe_timeout() {
     .unwrap();
     std::fs::set_permissions(&mock_npm, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let mut env = crate::process::create_env(None);
+    let mut env = cordis_package_manager::process::create_env(None);
     let old_path = env.get("PATH").cloned().unwrap_or_default();
     env.insert("PATH".into(), format!("{}:{old_path}", bin_dir.display()));
-    crate::process::invalidate_which_cache();
+    cordis_package_manager::process::invalidate_which_cache();
 
     let err = detect_agent(&dir, &env, Some(Duration::from_millis(150)))
         .await

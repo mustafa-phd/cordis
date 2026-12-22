@@ -26,7 +26,7 @@ fn is_transient_lock_error(err: &ReaderError) -> bool {
     false
 }
 
-pub(super) async fn retry_transient_lock<T, F, Fut>(
+pub async fn retry_transient_lock<T, F, Fut>(
     max_retries: usize,
     base_delay: Duration,
     mut op: F,

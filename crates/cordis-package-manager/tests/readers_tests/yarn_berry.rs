@@ -4,8 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 
-use super::v8_state::PNPM_LINKER_KEY;
-use super::*;
+use cordis_package_manager::readers::yarn_berry::*;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -239,7 +238,7 @@ async fn reads_yarn_berry_hoisted_dependency_graph() {
     let graph = read_yarn_berry_hoisted_graph(&dir).await.unwrap();
     assert_eq!(state, graph.state);
 
-    let index = crate::state::PackageIndex::from_graph(graph);
+    let index = cordis_package_manager::state::PackageIndex::from_graph(graph);
     let why = index.why("beta");
     assert_eq!(why.paths.len(), 1);
     assert!(why.paths[0].reaches_root);
@@ -427,7 +426,7 @@ async fn reads_yarn_berry_isolated_dependency_graph() {
         .unwrap();
     assert_eq!(state, graph.state);
 
-    let index = crate::state::PackageIndex::from_graph(graph);
+    let index = cordis_package_manager::state::PackageIndex::from_graph(graph);
     let why = index.why("beta");
     assert_eq!(why.paths.len(), 1);
     assert!(why.paths[0].reaches_root);
@@ -522,7 +521,7 @@ async fn yarn_berry_hoisted_graph_concurrent_fallback_without_lockfile_is_determ
         .collect();
     assert_eq!(graph1.edges, expected_edges);
 
-    let index = crate::state::PackageIndex::from_graph(graph1);
+    let index = cordis_package_manager::state::PackageIndex::from_graph(graph1);
     let why = index.why(&format!("pkg-{:02}", count - 1));
     assert_eq!(why.paths.len(), 1);
     assert!(why.paths[0].reaches_root);
