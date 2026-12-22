@@ -3,9 +3,9 @@ use std::collections::HashSet;
 use cordis_core::CoreError;
 use cordis_spec::ConfigValue;
 use cordis_wasm_host::{
-    WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmManifestLimits,
-    WasmManifestSignature, WasmPluginManifest, WasmResourceProfile, WasmWasiPolicy,
-    WasmWasiStdioMode, decode_hex_bytes,
+    WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmHostError,
+    WasmManifestLimits, WasmManifestSignature, WasmPluginManifest, WasmResourceProfile,
+    WasmWasiPolicy, WasmWasiStdioMode, decode_hex_bytes,
 };
 
 use super::decl::parse_decl_inject;
@@ -729,80 +729,10 @@ pub fn validate_decl_wasm_config(
     config: Option<&ConfigValue>,
     schema: &WasmConfigSchema,
 ) -> Result<(), CoreError> {
-    let unwrapped = config.map(unwrap_raw);
-    match unwrapped {
-        None | Some(ConfigValue::Null) => {
-            for (field, spec) in &schema.fields {
-                if spec.required {
-                    return Err(CoreError::custom(format!(
-                        "wasm plugin `{specifier}`: missing required config field `{field}` (expected {})",
-                        spec.field_type.as_str()
-                    )));
-                }
-            }
-            Ok(())
-        }
-        Some(ConfigValue::Object(entries)) => {
-            // Check required fields in O(1) via ConfigObject::get / slice lookup.
-            for (field, spec) in &schema.fields {
-                if spec.required {
-                    match entries.get(field) {
-                        None | Some(ConfigValue::Null) => {
-                            return Err(CoreError::custom(format!(
-                                "wasm plugin `{specifier}`: missing required config field `{field}` (expected {})",
-                                spec.field_type.as_str()
-                            )));
-                        }
-                        Some(_) => {}
-                    }
-                }
-            }
-            for (key, val) in entries.as_slice() {
-                let val = unwrap_raw(val);
-                if let Some(spec) = schema.fields.get(key) {
-                    if matches!(val, ConfigValue::Null) {
-                        if spec.required {
-                            return Err(CoreError::custom(format!(
-                                "wasm plugin `{specifier}`: required config field `{key}` cannot be null"
-                            )));
-                        }
-                        continue;
-                    }
-                    if !matches_field_type(val, spec.field_type) {
-                        return Err(CoreError::custom(format!(
-                            "wasm plugin `{specifier}`: config field `{key}` expected {}, got {}",
-                            spec.field_type.as_str(),
-                            val.kind()
-                        )));
-                    }
-                } else if schema.strict {
-                    return Err(CoreError::custom(format!(
-                        "wasm plugin `{specifier}`: unknown config field `{key}` rejected by strict config_schema"
-                    )));
-                }
-            }
-            Ok(())
-        }
-        Some(other) => Err(CoreError::custom(format!(
-            "wasm plugin `{specifier}`: config must be an object when `config_schema` is declared, got {}",
-            other.kind()
-        ))),
-    }
-}
-
-fn matches_field_type(value: &ConfigValue, expected: WasmConfigFieldType) -> bool {
-    match expected {
-        WasmConfigFieldType::String => matches!(value, ConfigValue::String(_)),
-        WasmConfigFieldType::Int => matches!(value, ConfigValue::Int(_)),
-        WasmConfigFieldType::Float => {
-            matches!(value, ConfigValue::Float(_) | ConfigValue::Int(_))
-        }
-        WasmConfigFieldType::Number => {
-            matches!(value, ConfigValue::Int(_) | ConfigValue::Float(_))
-        }
-        WasmConfigFieldType::Bool => matches!(value, ConfigValue::Bool(_)),
-        WasmConfigFieldType::Array => matches!(value, ConfigValue::Array(_)),
-        WasmConfigFieldType::Object => matches!(value, ConfigValue::Object(_)),
-        WasmConfigFieldType::Any => true,
-    }
+    schema
+        .validate_config_value(specifier, config)
+        .map_err(|err| match err {
+            WasmHostError::InvalidManifest(msg) => CoreError::custom(msg),
+            other => CoreError::from(other),
+        })
 }

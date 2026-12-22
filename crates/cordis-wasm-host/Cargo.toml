@@ -19,6 +19,7 @@ all-bridges = ["ntex", "http-bridge", "ssr-bridge", "template-bridge", "package-
 [dependencies]
 cordis-core = { path = "../cordis-core" }
 cordis-guest = { workspace = true }
+cordis-spec = { path = "../cordis-spec" }
 postcard = { workspace = true }
 serde = { workspace = true, features = ["std"] }
 

@@ -1,10 +1,21 @@
 use crate::abi::WasmPluginAbiVersion;
 use crate::host::VersionedPluginPre;
+use crate::manifest::WasmConfigSchema;
 use cordis_core::Blake3Hash;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::watch;
 use wasmtime::component::Component as WasmComponent;
+
+/// Shared O(1) lazy cache cell storing a parsed guest `config-schema` for a compiled `.wasm` digest.
+pub(super) type GuestSchemaCell = Arc<OnceLock<Option<Arc<WasmConfigSchema>>>>;
+
+/// Cached pre-linked plugin component paired with its shared guest schema cell.
+#[derive(Clone)]
+pub(super) struct CachedPluginEntry {
+    pub(super) plugin_pre: Arc<VersionedPluginPre>,
+    pub(super) guest_schema: GuestSchemaCell,
+}
 
 /// Compiled and pre-linked WebAssembly Component Model artifact ready for fast
 /// instantiation inside one or more `cordis-core` fibers.
@@ -14,6 +25,7 @@ pub struct CompiledWasmPlugin {
     pub(super) digest: Blake3Hash,
     pub(super) signer_key_id: Option<Blake3Hash>,
     pub(super) plugin_pre: Arc<VersionedPluginPre>,
+    pub(super) guest_schema: GuestSchemaCell,
 }
 
 impl CompiledWasmPlugin {
@@ -52,7 +64,7 @@ impl CompiledWasmPlugin {
 
 struct LruNode {
     key: Blake3Hash,
-    value: Arc<VersionedPluginPre>,
+    value: CachedPluginEntry,
     prev: Option<usize>,
     next: Option<usize>,
 }
@@ -84,39 +96,43 @@ impl ComponentLruCache {
         self.index.len()
     }
 
-    pub(super) fn get(&mut self, key: &Blake3Hash) -> Option<Arc<VersionedPluginPre>> {
+    pub(super) fn get(&mut self, key: &Blake3Hash) -> Option<CachedPluginEntry> {
         let idx = *self.index.get(key)?;
         self.move_to_front(idx);
-        self.nodes[idx].as_ref().map(|node| Arc::clone(&node.value))
+        self.nodes[idx].as_ref().map(|node| node.value.clone())
     }
 
     pub(super) fn insert(
         &mut self,
         key: Blake3Hash,
-        value: Arc<VersionedPluginPre>,
-    ) -> Arc<VersionedPluginPre> {
+        plugin_pre: Arc<VersionedPluginPre>,
+    ) -> CachedPluginEntry {
+        let entry = CachedPluginEntry {
+            plugin_pre,
+            guest_schema: Arc::new(OnceLock::new()),
+        };
         if self.capacity == 0 {
-            return value;
+            return entry;
         }
         if let Some(&idx) = self.index.get(&key) {
             self.move_to_front(idx);
             return self.nodes[idx]
                 .as_ref()
-                .map(|node| Arc::clone(&node.value))
-                .unwrap_or(value);
+                .map(|node| node.value.clone())
+                .unwrap_or(entry);
         }
         if self.index.len() >= self.capacity {
             self.evict_lru();
         }
         let idx = self.alloc_slot(LruNode {
             key,
-            value: Arc::clone(&value),
+            value: entry.clone(),
             prev: None,
             next: None,
         });
         self.push_front(idx);
         self.index.insert(key, idx);
-        value
+        entry
     }
 
     pub(super) fn remove(&mut self, key: &Blake3Hash) -> bool {
@@ -211,7 +227,7 @@ impl ComponentLruCache {
     }
 }
 
-pub(super) type InFlightCompileOutcome = Option<Result<Arc<VersionedPluginPre>, String>>;
+pub(super) type InFlightCompileOutcome = Option<Result<CachedPluginEntry, String>>;
 pub(super) type InFlightCompileSender = watch::Sender<InFlightCompileOutcome>;
 pub(super) type InFlightCompileReceiver = watch::Receiver<InFlightCompileOutcome>;
 pub(super) type InFlightCompileMap = Arc<Mutex<HashMap<Blake3Hash, InFlightCompileSender>>>;

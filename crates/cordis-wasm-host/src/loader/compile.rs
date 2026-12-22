@@ -158,12 +158,13 @@ impl WasmPluginLoader {
         digest: Blake3Hash,
         signer_key_id: Option<Blake3Hash>,
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
-        if let Some(plugin_pre) = self.lock_cache().get(&digest) {
+        if let Some(cached) = self.lock_cache().get(&digest) {
             return Ok(CompiledWasmPlugin {
                 name,
                 digest,
                 signer_key_id,
-                plugin_pre,
+                plugin_pre: cached.plugin_pre,
+                guest_schema: cached.guest_schema,
             });
         }
         validate_wasm_component_header(None, bytes).map_err(|err| {
@@ -179,12 +180,13 @@ impl WasmPluginLoader {
                     WasmHostError::from(err)
                         .with_context(WasmErrorContext::new(&name, WasmLifecycleStage::Compile))
                 })?;
-        let plugin_pre = self.lock_cache().insert(digest, Arc::new(plugin_pre));
+        let cached = self.lock_cache().insert(digest, Arc::new(plugin_pre));
         Ok(CompiledWasmPlugin {
             name,
             digest,
             signer_key_id,
-            plugin_pre,
+            plugin_pre: cached.plugin_pre,
+            guest_schema: cached.guest_schema,
         })
     }
 
@@ -241,12 +243,13 @@ impl WasmPluginLoader {
         digest: Blake3Hash,
         signer_key_id: Option<Blake3Hash>,
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
-        if let Some(plugin_pre) = self.lock_cache().get(&digest) {
+        if let Some(cached) = self.lock_cache().get(&digest) {
             return Ok(CompiledWasmPlugin {
                 name,
                 digest,
                 signer_key_id,
-                plugin_pre,
+                plugin_pre: cached.plugin_pre,
+                guest_schema: cached.guest_schema,
             });
         }
         validate_wasm_component_header(None, &bytes).map_err(|err| {
@@ -261,12 +264,13 @@ impl WasmPluginLoader {
                 let mut in_flight = self.lock_in_flight();
                 if let Some(existing_tx) = in_flight.get(&digest) {
                     waiter_rx = Some(existing_tx.subscribe());
-                } else if let Some(plugin_pre) = self.lock_cache().get(&digest) {
+                } else if let Some(cached) = self.lock_cache().get(&digest) {
                     return Ok(CompiledWasmPlugin {
                         name,
                         digest,
                         signer_key_id,
-                        plugin_pre,
+                        plugin_pre: cached.plugin_pre,
+                        guest_schema: cached.guest_schema,
                     });
                 } else {
                     let (tx, _rx) = watch::channel(None);
@@ -278,12 +282,13 @@ impl WasmPluginLoader {
             if let Some(mut rx) = waiter_rx {
                 match rx.wait_for(|v| v.is_some()).await {
                     Ok(guard) => match guard.as_ref().expect("watch value present") {
-                        Ok(plugin_pre) => {
+                        Ok(cached) => {
                             return Ok(CompiledWasmPlugin {
                                 name,
                                 digest,
                                 signer_key_id,
-                                plugin_pre: Arc::clone(plugin_pre),
+                                plugin_pre: Arc::clone(&cached.plugin_pre),
+                                guest_schema: Arc::clone(&cached.guest_schema),
                             });
                         }
                         Err(message) => {
@@ -332,7 +337,7 @@ impl WasmPluginLoader {
 
             match compile_result {
                 Ok(plugin_pre) => {
-                    let plugin_pre = self.lock_cache().insert(digest, Arc::new(plugin_pre));
+                    let cached = self.lock_cache().insert(digest, Arc::new(plugin_pre));
                     {
                         let mut in_flight = self.lock_in_flight();
                         if in_flight
@@ -343,12 +348,13 @@ impl WasmPluginLoader {
                         }
                     }
                     guard.disarm();
-                    let _ = tx.send(Some(Ok(Arc::clone(&plugin_pre))));
+                    let _ = tx.send(Some(Ok(cached.clone())));
                     return Ok(CompiledWasmPlugin {
                         name,
                         digest,
                         signer_key_id,
-                        plugin_pre,
+                        plugin_pre: cached.plugin_pre,
+                        guest_schema: cached.guest_schema,
                     });
                 }
                 Err(err) => {
