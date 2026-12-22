@@ -2516,6 +2516,41 @@ impl WasmPluginLoader {
             .await
     }
 
+    fn verify_envelope_with_digest_sync(
+        &self,
+        name: &str,
+        digest: Blake3Hash,
+        envelope: &WasmSignatureEnvelope,
+    ) -> Result<VerifiedWasmArtifact, WasmHostError> {
+        self.trust_store
+            .verify_envelope_with_digest(digest, envelope, Some(name))
+            .inspect_err(|_| {
+                self.record_ledger_event("wasm.rejected", name, digest, Some(envelope.key_id));
+            })
+    }
+
+    async fn verify_envelope_with_digest_async(
+        &self,
+        name: &str,
+        digest: Blake3Hash,
+        envelope: WasmSignatureEnvelope,
+    ) -> Result<VerifiedWasmArtifact, WasmHostError> {
+        let trust_store = Arc::clone(&self.trust_store);
+        let key_id = envelope.key_id;
+        let expected_name = name.to_owned();
+        let verified_res = tokio::task::spawn_blocking(move || {
+            trust_store.verify_envelope_with_digest(digest, &envelope, Some(&expected_name))
+        })
+        .await
+        .map_err(|e| {
+            WasmHostError::from(e)
+                .with_context(WasmErrorContext::new(name, WasmLifecycleStage::Compile))
+        })?;
+        verified_res.inspect_err(|_| {
+            self.record_ledger_event("wasm.rejected", name, digest, Some(key_id));
+        })
+    }
+
     pub fn compile_signed_bytes(
         &self,
         name: impl Into<String>,
@@ -2524,12 +2559,7 @@ impl WasmPluginLoader {
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
         let name = name.into();
         let digest = blake3_hash(bytes);
-        let verified = self
-            .trust_store
-            .verify_envelope_with_digest(digest, envelope, Some(&name))
-            .inspect_err(|_| {
-                self.record_ledger_event("wasm.rejected", &name, digest, Some(envelope.key_id));
-            })?;
+        let verified = self.verify_envelope_with_digest_sync(&name, digest, envelope)?;
         self.compile_verified_bytes_inner(name, bytes, verified.digest, verified.signer_key_id)
     }
 
@@ -2571,9 +2601,17 @@ impl WasmPluginLoader {
         path: &Path,
         name: &str,
         bytes: &[u8],
+        digest: Option<Blake3Hash>,
     ) -> Result<WasmSignatureEnvelope, WasmHostError> {
         let sig_path = WasmSignatureEnvelope::sidecar_path_for(path);
-        let reject = || self.record_ledger_event("wasm.rejected", name, blake3_hash(bytes), None);
+        let reject = || {
+            self.record_ledger_event(
+                "wasm.rejected",
+                name,
+                digest.unwrap_or_else(|| blake3_hash(bytes)),
+                None,
+            );
+        };
         let confined = self
             .resolve_confined_path_sync(&sig_path, true)
             .inspect_err(|_| reject())?;
@@ -2588,6 +2626,25 @@ impl WasmPluginLoader {
         WasmSignatureEnvelope::from_postcard(&sig_bytes).inspect_err(|_| reject())
     }
 
+    async fn load_sidecar_envelope_async(
+        &self,
+        path: &Path,
+        name: &str,
+        digest: Blake3Hash,
+    ) -> Result<WasmSignatureEnvelope, WasmHostError> {
+        let loader = self.clone();
+        let owned_path = path.to_path_buf();
+        let owned_name = name.to_owned();
+        tokio::task::spawn_blocking(move || {
+            loader.load_sidecar_envelope_sync(&owned_path, &owned_name, &[], Some(digest))
+        })
+        .await
+        .map_err(|e| {
+            WasmHostError::from(e)
+                .with_context(WasmErrorContext::new(name, WasmLifecycleStage::Compile))
+        })?
+    }
+
     pub fn compile_file(
         &self,
         path: impl AsRef<Path>,
@@ -2596,11 +2653,18 @@ impl WasmPluginLoader {
         let bytes = read_file_bounded(&path, self.limits.max_wasm_module_bytes)?;
         validate_wasm_component_header(Some(&path), &bytes)?;
         let name = default_plugin_name_from_path(&path);
+        let digest = blake3_hash(&bytes);
         if self.trust_policy == WasmTrustPolicy::Strict {
-            let envelope = self.load_sidecar_envelope_sync(&path, &name, &bytes)?;
-            return self.compile_signed_bytes(name, &bytes, &envelope);
+            let envelope = self.load_sidecar_envelope_sync(&path, &name, &bytes, Some(digest))?;
+            let verified = self.verify_envelope_with_digest_sync(&name, digest, &envelope)?;
+            return self.compile_verified_bytes_inner(
+                name,
+                &bytes,
+                verified.digest,
+                verified.signer_key_id,
+            );
         }
-        self.compile_verified_bytes_inner(name, &bytes, blake3_hash(&bytes), None)
+        self.compile_verified_bytes_inner(name, &bytes, digest, None)
     }
 
     pub async fn compile_file_async(
@@ -2613,22 +2677,23 @@ impl WasmPluginLoader {
         let bytes = read_file_bounded_async(&path, self.limits.max_wasm_module_bytes).await?;
         validate_wasm_component_header(Some(&path), &bytes)?;
         let name = default_plugin_name_from_path(&path);
-        if self.trust_policy == WasmTrustPolicy::Strict {
-            let loader = self.clone();
-            let p = path.clone();
-            let n = name.clone();
-            let (bytes, env_res) = tokio::task::spawn_blocking(move || {
-                let env = loader.load_sidecar_envelope_sync(&p, &n, &bytes);
-                (bytes, env)
-            })
-            .await
-            .map_err(|e| {
-                WasmHostError::from(e)
-                    .with_context(WasmErrorContext::new(&name, WasmLifecycleStage::Compile))
-            })?;
-            return self.compile_signed_bytes_async(name, bytes, env_res?).await;
-        }
         let (bytes, digest) = hash_bytes_async(&name, bytes).await?;
+        if self.trust_policy == WasmTrustPolicy::Strict {
+            let envelope = self
+                .load_sidecar_envelope_async(&path, &name, digest)
+                .await?;
+            let verified = self
+                .verify_envelope_with_digest_async(&name, digest, envelope)
+                .await?;
+            return self
+                .compile_verified_bytes_async_inner(
+                    name,
+                    bytes,
+                    verified.digest,
+                    verified.signer_key_id,
+                )
+                .await;
+        }
         self.compile_verified_bytes_async_inner(name, bytes, digest, None)
             .await
     }
@@ -2704,16 +2769,25 @@ impl WasmPluginLoader {
         let path = self.resolve_confined_path_sync(path.as_ref(), false)?;
         let bytes = read_file_bounded(&path, self.limits.max_wasm_module_bytes)?;
         validate_wasm_component_header(Some(&path), &bytes)?;
+        let digest = blake3_hash(&bytes);
         let verified = verify_manifest_integrity_with_known_digest(
             manifest,
             &bytes,
-            blake3_hash(&bytes),
+            digest,
             self.signature_verifier.as_ref(),
             self.trust_store.as_ref(),
             self.ledger.as_ref(),
         )?;
         let name = resolve_manifest_plugin_name(manifest, Some(&path));
-        let signer_key_id = self.prepare_manifest_bytes(manifest, &name, verified)?;
+        let signer_key_id = if self.trust_policy == WasmTrustPolicy::Strict
+            && manifest.signature.is_none()
+        {
+            let envelope = self.load_sidecar_envelope_sync(&path, &name, &bytes, Some(digest))?;
+            self.verify_envelope_with_digest_sync(&name, digest, &envelope)?
+                .signer_key_id
+        } else {
+            verified.signer_key_id
+        };
         self.compile_verified_bytes_inner(name, &bytes, verified.digest, signer_key_id)
     }
 
@@ -2733,7 +2807,17 @@ impl WasmPluginLoader {
         let (bytes, verified) = self
             .verify_manifest_async(&name, manifest, bytes, Some(digest))
             .await?;
-        let signer_key_id = self.prepare_manifest_bytes(manifest, &name, verified)?;
+        let signer_key_id =
+            if self.trust_policy == WasmTrustPolicy::Strict && manifest.signature.is_none() {
+                let envelope = self
+                    .load_sidecar_envelope_async(&path, &name, digest)
+                    .await?;
+                self.verify_envelope_with_digest_async(&name, digest, envelope)
+                    .await?
+                    .signer_key_id
+            } else {
+                verified.signer_key_id
+            };
         if let Some(active_digest) = skip_if_digest
             && active_digest != Blake3Hash::ZERO
             && active_digest == digest
