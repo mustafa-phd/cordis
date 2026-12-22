@@ -505,10 +505,9 @@ async fn forms_form_pairs_multipart_and_response_extraction() {
     );
 
     // .multipart(...)
-    let mp = MultipartForm::new().text("field1", "val1").part(
-        "file",
-        MultipartPart::bytes(Bytes::from_static(b"abc")).file_name("a.bin"),
-    );
+    let mp = MultipartForm::new()
+        .text("field1", "val1")
+        .part(MultipartPart::bytes("file", Bytes::from_static(b"abc")).with_filename("a.bin"));
     let mp_bytes = http
         .post("/upload")
         .multipart(mp)

@@ -1,552 +1,424 @@
-//! Shared O(1) `const fn` SSRF IP/hostname blocklist and bounded O(1) TTL DNS cache
-//! with single-flight miss coalescing.
+//! SSRF IP/hostname filtering, DNS pinning cache, and rustls TLS configuration.
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-#[doc(hidden)]
-#[cfg(not(target_arch = "wasm32"))]
+use serde::{Deserialize, Serialize};
+
 pub const SSRF_BLOCKED_PREFIX: &str = "SSRF blocked:";
+pub const DEFAULT_TLS_SESSION_CACHE_CAPACITY: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SsrfError {
-    BlockedHostname,
-    BlockedIp(IpAddr),
-    LookupFailed,
-    LookupTimeout,
-    EmptyAddresses,
     InvalidUrl,
+    BlockedHostname { host: String },
+    BlockedIp { host: String, ip: IpAddr },
+    DnsResolutionFailed { host: String, reason: String },
 }
-
-impl SsrfError {
-    #[inline]
-    pub const fn sanitized_reason(&self) -> &'static str {
-        match self {
-            Self::BlockedHostname => "blocked hostname",
-            Self::BlockedIp(_) => "blocked IP address",
-            Self::LookupFailed => "DNS lookup failed",
-            Self::LookupTimeout => "DNS lookup timed out",
-            Self::EmptyAddresses => "DNS lookup returned no addresses",
-            Self::InvalidUrl => "invalid target URL",
-        }
-    }
-}
-
 impl fmt::Display for SsrfError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::BlockedIp(ip) => write!(f, "blocked IP address {ip}"),
-            other => f.write_str(other.sanitized_reason()),
+            Self::InvalidUrl => write!(f, "{SSRF_BLOCKED_PREFIX} invalid URL"),
+            Self::BlockedHostname { host } => write!(f, "{SSRF_BLOCKED_PREFIX} hostname '{host}'"),
+            Self::BlockedIp { host, ip } => {
+                write!(f, "{SSRF_BLOCKED_PREFIX} host '{host}' resolved to {ip}")
+            }
+            Self::DnsResolutionFailed { host, reason } => {
+                write!(f, "DNS resolution failed for '{host}': {reason}")
+            }
+        }
+    }
+}
+impl std::error::Error for SsrfError {}
+impl SsrfError {
+    pub fn sanitized_reason(&self) -> String {
+        match self {
+            Self::InvalidUrl => "invalid target URL".into(),
+            Self::BlockedHostname { .. } => "target hostname is not allowed".into(),
+            Self::BlockedIp { .. } => "target IP address is not allowed".into(),
+            Self::DnsResolutionFailed { reason, .. } => format!("DNS resolution failed: {reason}"),
         }
     }
 }
 
-impl std::error::Error for SsrfError {}
-
-#[inline]
+macro_rules! ssrf_fns {
+    ($($it:item)*) => { $($it)* };
+}
 pub const fn is_private_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_private_ipv4(v4),
         IpAddr::V6(v6) => is_private_ipv6(v6),
     }
 }
-
-#[inline]
 pub const fn is_loopback_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_loopback(),
         IpAddr::V6(v6) => v6.is_loopback(),
     }
 }
-
-#[inline]
 pub const fn is_blocked_ip(ip: IpAddr, allow_loopback: bool) -> bool {
-    is_private_ip(ip) && !(allow_loopback && is_loopback_ip(ip))
+    !(allow_loopback && is_loopback_ip(ip)) && is_private_ip(ip)
 }
-
-#[inline]
 pub const fn is_private_ipv4(ip: Ipv4Addr) -> bool {
     let [a, b, c, _] = ip.octets();
-    a == 0
-        || a == 10
-        || (a == 100 && (b & 0xc0) == 64)
-        || a == 127
-        || (a == 169 && b == 254)
-        || (a == 172 && (b & 0xf0) == 16)
-        || (a == 192 && b == 0 && c == 0)
-        || (a == 192 && b == 168)
-        || (a == 198 && (b & 0xfe) == 18)
-        || a >= 224
+    matches!(
+        (a, b, c),
+        (0 | 10 | 127 | 224..=255, _, _)
+            | (100, 64..=127, _)
+            | (169, 254, _)
+            | (172, 16..=31, _)
+            | (192, 0, 0 | 2)
+            | (192, 168, _)
+            | (198, 18 | 19, _)
+            | (198, 51, 100)
+            | (203, 0, 113)
+    )
 }
-
-#[inline]
 pub const fn is_private_ipv6(ip: Ipv6Addr) -> bool {
-    let s = ip.segments();
-    if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 {
-        if s[5] == 0 {
-            if s[6] == 0 && s[7] <= 1 {
-                return true;
-            }
-            return is_private_ipv4(Ipv4Addr::new(
-                (s[6] >> 8) as u8,
-                s[6] as u8,
-                (s[7] >> 8) as u8,
-                s[7] as u8,
-            ));
-        }
-        if s[5] == 0xffff {
-            return is_private_ipv4(Ipv4Addr::new(
-                (s[6] >> 8) as u8,
-                s[6] as u8,
-                (s[7] >> 8) as u8,
-                s[7] as u8,
-            ));
-        }
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_private_ipv4(v4);
     }
-    (s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0xffff && s[5] == 0)
-        || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0)
-        || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0)
-        || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001)
-        || (s[0] == 0x2001 && s[1] == 0x0000)
-        || s[0] == 0x2002
-        || (s[0] & 0xfe00) == 0xfc00
+    let s = ip.segments();
+    if let [0, 0, 0, 0, 0, 0, hi, lo] = s {
+        if hi == 0 && (lo == 0 || lo == 1) {
+            return true;
+        }
+        return is_private_ipv4(Ipv4Addr::new(
+            (hi >> 8) as u8,
+            hi as u8,
+            (lo >> 8) as u8,
+            lo as u8,
+        ));
+    }
+    matches!(
+        s,
+        [0, 0, 0, 0, 0xffff, 0, _, _]
+            | [0x0064, 0xff9b, 0, 0, 0, 0, _, _]
+            | [0x0064, 0xff9b, 1, _, _, _, _, _]
+            | [0x0100, 0, 0, 0, _, _, _, _]
+            | [0x2001, 0, _, _, _, _, _, _]
+            | [0x2001, 0x0db8, _, _, _, _, _, _]
+            | [0x2002, _, _, _, _, _, _, _]
+    ) || (s[0] & 0xfe00) == 0xfc00
         || (s[0] & 0xffc0) == 0xfe80
         || (s[0] & 0xffc0) == 0xfec0
         || (s[0] & 0xff00) == 0xff00
 }
-
-#[inline]
-pub fn is_blocked_hostname(domain: &str) -> bool {
-    let host = domain.trim_end_matches('.');
-    host.eq_ignore_ascii_case("localhost")
-        || (host.len() > 10 && host[host.len() - 10..].eq_ignore_ascii_case(".localhost"))
+ssrf_fns! {
+    pub fn normalize_hostname(host: &str) -> String { host.trim().trim_matches(|c| c == '[' || c == ']').trim_end_matches('.').to_ascii_lowercase() }
+    pub fn is_blocked_hostname(domain: &str) -> bool {
+        let h = normalize_hostname(domain);
+        if h.is_empty() { return true; }
+        if let Ok(ip) = h.parse::<IpAddr>() { return is_private_ip(ip); }
+        matches!(h.as_str(), "localhost" | "metadata.google.internal")
+            || h.strip_suffix(".localhost").is_some_and(|p| !p.is_empty())
+            || h.strip_suffix(".internal").is_some_and(|p| !p.is_empty())
+            || h.strip_suffix(".local").is_some_and(|p| !p.is_empty())
+    }
 }
 
-#[inline]
-pub fn normalize_hostname(host: &str) -> String {
-    host.strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host)
-        .trim_end_matches('.')
-        .to_ascii_lowercase()
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClientIdentity {
+    Pem {
+        cert_chain_pem: Vec<u8>,
+        private_key_pem: Vec<u8>,
+    },
+    PemBundle(Vec<u8>),
+    Der {
+        cert_chain_der: Vec<Vec<u8>>,
+        private_key_der: Vec<u8>,
+    },
+}
+impl fmt::Debug for ClientIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pem {
+                cert_chain_pem: c, ..
+            } => write!(f, "ClientIdentity::Pem({}B, [REDACTED])", c.len()),
+            Self::PemBundle(b) => write!(f, "ClientIdentity::PemBundle({}B, [REDACTED])", b.len()),
+            Self::Der {
+                cert_chain_der: c, ..
+            } => write!(f, "ClientIdentity::Der({} certs, [REDACTED])", c.len()),
+        }
+    }
+}
+impl ClientIdentity {
+    ssrf_fns! {
+        pub fn from_pem(c: impl Into<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self { Self::Pem { cert_chain_pem: c.into(), private_key_pem: k.into() } }
+        pub fn from_pem_bundle(p: impl Into<Vec<u8>>) -> Self { Self::PemBundle(p.into()) }
+        pub fn from_der(c: Vec<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self { Self::Der { cert_chain_der: c, private_key_der: k.into() } }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpTlsConfig {
+    pub require_pq_kex: bool,
+    pub custom_ca_certs_pem: Vec<Vec<u8>>,
+    pub custom_ca_certs_der: Vec<Vec<u8>>,
+    pub use_webpki_roots: bool,
+    pub session_cache_capacity: usize,
+    pub client_identity: Option<ClientIdentity>,
+}
+impl Default for HttpTlsConfig {
+    fn default() -> Self {
+        Self {
+            require_pq_kex: false,
+            custom_ca_certs_pem: Vec::new(),
+            custom_ca_certs_der: Vec::new(),
+            use_webpki_roots: true,
+            session_cache_capacity: DEFAULT_TLS_SESSION_CACHE_CAPACITY,
+            client_identity: None,
+        }
+    }
+}
+macro_rules! tls_fns {
+    (set: [$($f:ident : $fld:ident : $t:ty),*]; push: [$($pf:ident : $pfld:ident),*]; id: [$($ifn:ident ($($ia:ident : $it:ty),*) => $ib:expr),*]) => {
+        $(pub fn $f(mut self, v: $t) -> Self { self.$fld = v; self })*
+        $(pub fn $pf(mut self, v: impl Into<Vec<u8>>) -> Self { self.$pfld.push(v.into()); self })*
+        $(pub fn $ifn(mut self, $($ia: $it),*) -> Self { self.client_identity = Some($ib); self })*
+    };
+}
+impl HttpTlsConfig {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    tls_fns!(
+        set: [with_require_pq_kex: require_pq_kex: bool, with_webpki_roots: use_webpki_roots: bool, with_session_cache_capacity: session_cache_capacity: usize];
+        push: [with_custom_ca_pem: custom_ca_certs_pem, with_custom_ca_der: custom_ca_certs_der];
+        id: [
+            with_client_identity(id: ClientIdentity) => id,
+            with_client_identity_pem(c: impl Into<Vec<u8>>, k: impl Into<Vec<u8>>) => ClientIdentity::from_pem(c, k),
+            with_client_identity_pem_bundle(p: impl Into<Vec<u8>>) => ClientIdentity::from_pem_bundle(p),
+            with_client_identity_der(c: Vec<Vec<u8>>, k: impl Into<Vec<u8>>) => ClientIdentity::from_der(c, k)
+        ]
+    );
+    pub fn digest(&self) -> [u8; 32] {
+        *blake3::hash(&postcard::to_allocvec(self).unwrap_or_default()).as_bytes()
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-mod dns_cache {
-    use std::collections::HashMap;
-    use std::future::Future;
-    use std::net::{IpAddr, SocketAddr};
+mod native {
+    use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use cordis_core::lock::lock;
-    use tokio::sync::watch;
-    use url::{Host, Url};
+    use rustls::client::{ClientConfig as RustlsClientConfig, ClientSessionMemoryCache};
+    use rustls::crypto::CryptoProvider;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    use rustls::{ClientConfig, RootCertStore};
 
-    use super::{SsrfError, is_blocked_hostname, is_blocked_ip, normalize_hostname};
+    use super::{
+        ClientIdentity, HttpTlsConfig, SsrfError, is_blocked_hostname, is_blocked_ip,
+        normalize_hostname,
+    };
+    use crate::LruCache;
+    use crate::types::HttpError;
 
-    pub const DEFAULT_DNS_CACHE_CAPACITY: usize = 1024;
-    pub const DEFAULT_ALLOWED_TTL: Duration = Duration::from_secs(30);
-    pub const DEFAULT_BLOCKED_TTL: Duration = Duration::from_secs(10);
-    pub const DEFAULT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+    pub const DEFAULT_DNS_CACHE_CAPACITY: usize = 512;
+    pub const DEFAULT_DNS_CACHE_TTL_MS: u64 = 30_000;
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy)]
     pub struct DnsCacheConfig {
         pub capacity: usize,
-        pub allowed_ttl: Duration,
-        pub blocked_ttl: Duration,
-        pub lookup_timeout: Duration,
+        pub ttl: Duration,
     }
-
     impl Default for DnsCacheConfig {
         fn default() -> Self {
             Self {
                 capacity: DEFAULT_DNS_CACHE_CAPACITY,
-                allowed_ttl: DEFAULT_ALLOWED_TTL,
-                blocked_ttl: DEFAULT_BLOCKED_TTL,
-                lookup_timeout: DEFAULT_LOOKUP_TIMEOUT,
+                ttl: Duration::from_millis(DEFAULT_DNS_CACHE_TTL_MS),
             }
         }
     }
 
-    type CacheKey = (String, u16, bool);
-    type LookupResult = Result<Arc<[SocketAddr]>, SsrfError>;
-    type InFlightRx = watch::Receiver<Option<LookupResult>>;
-
-    struct LruNode {
-        key: CacheKey,
-        verdict: LookupResult,
-        expires_at: Instant,
-        prev: Option<usize>,
-        next: Option<usize>,
-    }
-
-    struct BoundedLru {
-        capacity: usize,
-        index: HashMap<CacheKey, usize>,
-        nodes: Vec<Option<LruNode>>,
-        free: Vec<usize>,
-        head: Option<usize>,
-        tail: Option<usize>,
-    }
-
-    impl BoundedLru {
-        fn new(capacity: usize) -> Self {
-            Self {
-                capacity,
-                index: HashMap::with_capacity(capacity.min(1024)),
-                nodes: Vec::new(),
-                free: Vec::new(),
-                head: None,
-                tail: None,
-            }
-        }
-
-        fn clear(&mut self) {
-            self.index.clear();
-            self.nodes.clear();
-            self.free.clear();
-            self.head = None;
-            self.tail = None;
-        }
-
-        fn detach(&mut self, idx: usize) {
-            let (prev, next) = {
-                let n = self.nodes[idx].as_mut().expect("lru node");
-                (n.prev.take(), n.next.take())
-            };
-            match prev {
-                Some(p) => self.nodes[p].as_mut().expect("prev").next = next,
-                None => self.head = next,
-            }
-            match next {
-                Some(n) => self.nodes[n].as_mut().expect("next").prev = prev,
-                None => self.tail = prev,
-            }
-        }
-
-        fn push_front(&mut self, idx: usize) {
-            let old = self.head;
-            let n = self.nodes[idx].as_mut().expect("lru node");
-            n.prev = None;
-            n.next = old;
-            match old {
-                Some(h) => self.nodes[h].as_mut().expect("head").prev = Some(idx),
-                None => self.tail = Some(idx),
-            }
-            self.head = Some(idx);
-        }
-
-        fn remove_idx(&mut self, idx: usize) {
-            self.detach(idx);
-            if let Some(node) = self.nodes[idx].take() {
-                self.index.remove(&node.key);
-                self.free.push(idx);
-            }
-        }
-
-        fn get(&mut self, key: &CacheKey, now: Instant) -> Option<LookupResult> {
-            let &idx = self.index.get(key)?;
-            if self.nodes[idx].as_ref()?.expires_at <= now {
-                self.remove_idx(idx);
-                return None;
-            }
-            if self.head != Some(idx) {
-                self.detach(idx);
-                self.push_front(idx);
-            }
-            self.nodes[idx].as_ref().map(|n| n.verdict.clone())
-        }
-
-        fn insert(&mut self, key: CacheKey, verdict: LookupResult, expires_at: Instant) {
-            if self.capacity == 0 {
-                return;
-            }
-            if let Some(&idx) = self.index.get(&key) {
-                if let Some(n) = self.nodes[idx].as_mut() {
-                    n.verdict = verdict;
-                    n.expires_at = expires_at;
-                }
-                if self.head != Some(idx) {
-                    self.detach(idx);
-                    self.push_front(idx);
-                }
-                return;
-            }
-            if self.index.len() >= self.capacity
-                && let Some(lru) = self.tail
-            {
-                self.remove_idx(lru);
-            }
-            let node = LruNode {
-                key: key.clone(),
-                verdict,
-                expires_at,
-                prev: None,
-                next: None,
-            };
-            let idx = match self.free.pop() {
-                Some(slot) => {
-                    self.nodes[slot] = Some(node);
-                    slot
-                }
-                None => {
-                    let slot = self.nodes.len();
-                    self.nodes.push(Some(node));
-                    slot
-                }
-            };
-            self.index.insert(key, idx);
-            self.push_front(idx);
-        }
-    }
-
-    struct CacheState {
-        lru: BoundedLru,
-        in_flight: HashMap<CacheKey, (u64, InFlightRx)>,
-        next_flight_id: u64,
-    }
-
-    struct InFlightGuard {
-        state: Arc<Mutex<CacheState>>,
-        key: CacheKey,
-        flight_id: u64,
-        completed: bool,
-    }
-
-    impl Drop for InFlightGuard {
-        fn drop(&mut self) {
-            if !self.completed {
-                let mut g = lock(&self.state);
-                if g.in_flight
-                    .get(&self.key)
-                    .is_some_and(|(id, _)| *id == self.flight_id)
-                {
-                    g.in_flight.remove(&self.key);
-                }
-            }
-        }
-    }
-
+    type DnsCacheMap = LruCache<String, (Vec<IpAddr>, Instant)>;
     #[derive(Clone)]
     pub struct SsrfDnsCache {
-        state: Arc<Mutex<CacheState>>,
-        config: DnsCacheConfig,
+        inner: Arc<Mutex<DnsCacheMap>>,
+        ttl: Duration,
     }
-
-    impl std::fmt::Debug for SsrfDnsCache {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.debug_struct("SsrfDnsCache")
-                .field("config", &self.config)
-                .finish_non_exhaustive()
-        }
-    }
-
     impl Default for SsrfDnsCache {
         fn default() -> Self {
             Self::new()
         }
     }
-
     impl SsrfDnsCache {
-        pub fn new() -> Self {
-            Self::with_config(DnsCacheConfig::default())
+        ssrf_fns! {
+            pub fn new() -> Self { Self::with_config(DnsCacheConfig::default()) }
+            pub fn with_config(cfg: DnsCacheConfig) -> Self { Self { inner: Arc::new(Mutex::new(LruCache::with_capacity(cfg.capacity))), ttl: cfg.ttl } }
+            pub fn len(&self) -> usize { self.inner.lock().map_or(0, |g| g.len()) }
+            pub fn is_empty(&self) -> bool { self.len() == 0 }
+            pub fn clear(&self) { if let Ok(mut g) = self.inner.lock() { g.clear(); } }
         }
-
-        pub fn with_config(config: DnsCacheConfig) -> Self {
-            Self {
-                state: Arc::new(Mutex::new(CacheState {
-                    lru: BoundedLru::new(config.capacity),
-                    in_flight: HashMap::new(),
-                    next_flight_id: 0,
-                })),
-                config,
-            }
-        }
-
-        pub fn len(&self) -> usize {
-            lock(&self.state).lru.index.len()
-        }
-        pub fn is_empty(&self) -> bool {
-            self.len() == 0
-        }
-        pub fn clear(&self) {
-            lock(&self.state).lru.clear();
-        }
-
-        pub async fn resolve_url(&self, url: &Url) -> LookupResult {
+        pub async fn resolve_url(&self, url: &url::Url) -> Result<Vec<SocketAddr>, SsrfError> {
             self.resolve_url_with_loopback(url, false).await
         }
-
         pub async fn resolve_url_with_loopback(
             &self,
-            url: &Url,
-            allow_loopback: bool,
-        ) -> LookupResult {
-            let port = url.port_or_known_default().ok_or(SsrfError::InvalidUrl)?;
-            match url.host() {
-                Some(Host::Ipv4(v4)) => check_ip(IpAddr::V4(v4), port, allow_loopback),
-                Some(Host::Ipv6(v6)) => check_ip(IpAddr::V6(v6), port, allow_loopback),
-                Some(Host::Domain(d)) => {
-                    self.resolve_host_port_with_loopback(d, port, allow_loopback)
-                        .await
-                }
-                None => Err(SsrfError::InvalidUrl),
-            }
+            url: &url::Url,
+            lb: bool,
+        ) -> Result<Vec<SocketAddr>, SsrfError> {
+            self.resolve_and_validate(
+                url.host_str().ok_or(SsrfError::InvalidUrl)?,
+                url.port_or_known_default().ok_or(SsrfError::InvalidUrl)?,
+                lb,
+            )
+            .await
         }
-
-        pub async fn resolve_host_port(&self, host: &str, port: u16) -> LookupResult {
-            self.resolve_host_port_with_loopback(host, port, false)
-                .await
-        }
-
         pub async fn resolve_host_port_with_loopback(
             &self,
             host: &str,
             port: u16,
-            allow_loopback: bool,
-        ) -> LookupResult {
-            self.resolve_host_port_with_options(host, port, allow_loopback, |h, p| async move {
-                tokio::net::lookup_host((h.as_str(), p))
-                    .await
-                    .map(|it| it.collect::<Vec<_>>())
+            lb: bool,
+        ) -> Result<Vec<SocketAddr>, SsrfError> {
+            self.resolve_and_validate(host, port, lb).await
+        }
+        pub async fn resolve_and_validate(
+            &self,
+            host: &str,
+            port: u16,
+            lb: bool,
+        ) -> Result<Vec<SocketAddr>, SsrfError> {
+            let norm = normalize_hostname(host);
+            let check = |ips: &[IpAddr]| {
+                if let Some(&ip) = ips.iter().find(|&&ip| is_blocked_ip(ip, lb)) {
+                    return Err(SsrfError::BlockedIp {
+                        host: norm.clone(),
+                        ip,
+                    });
+                }
+                Ok(ips.iter().map(|&ip| SocketAddr::new(ip, port)).collect())
+            };
+            if let Ok(ip) = norm.parse::<IpAddr>() {
+                return check(&[ip]);
+            }
+            if !lb && is_blocked_hostname(&norm) {
+                return Err(SsrfError::BlockedHostname { host: norm });
+            }
+            if let Ok(mut g) = self.inner.lock()
+                && let Some((addrs, exp)) = g.get(&norm)
+                && *exp > Instant::now()
+            {
+                return check(&addrs.clone());
+            }
+            let (h, dns_err) = (norm.clone(), |reason: String| {
+                SsrfError::DnsResolutionFailed {
+                    host: norm.clone(),
+                    reason,
+                }
+            });
+            let resolved = ntex::rt::spawn_blocking(move || {
+                (h.as_str(), port)
+                    .to_socket_addrs()
+                    .map(|it| it.map(|sa| sa.ip()).collect::<Vec<_>>())
+                    .map_err(|e| e.to_string())
             })
             .await
+            .map_err(|e| dns_err(e.to_string()))?
+            .map_err(&dns_err)?;
+            if resolved.is_empty() {
+                return Err(dns_err("no addresses returned".into()));
+            }
+            let out = check(&resolved)?;
+            if let Ok(mut g) = self.inner.lock() {
+                g.insert(norm, (resolved, Instant::now() + self.ttl));
+            }
+            Ok(out)
         }
+    }
 
-        pub async fn resolve_host_port_with<F, Fut>(
-            &self,
-            host: &str,
-            port: u16,
-            lookup: F,
-        ) -> LookupResult
-        where
-            F: Fn(String, u16) -> Fut,
-            Fut: Future<Output = std::io::Result<Vec<SocketAddr>>>,
-        {
-            self.resolve_host_port_with_options(host, port, false, lookup)
-                .await
+    pub fn pq_crypto_provider(require_pq_kex: bool) -> Arc<CryptoProvider> {
+        let mut p = rustls::crypto::aws_lc_rs::default_provider();
+        if require_pq_kex {
+            p.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
         }
+        Arc::new(p)
+    }
 
-        pub async fn resolve_host_port_with_options<F, Fut>(
-            &self,
-            host: &str,
-            port: u16,
-            allow_loopback: bool,
-            lookup: F,
-        ) -> LookupResult
-        where
-            F: Fn(String, u16) -> Fut,
-            Fut: Future<Output = std::io::Result<Vec<SocketAddr>>>,
-        {
-            let clean = host
-                .strip_prefix('[')
-                .and_then(|s| s.strip_suffix(']'))
-                .unwrap_or(host);
-            if let Ok(ip) = clean.parse::<IpAddr>() {
-                return check_ip(ip, port, allow_loopback);
+    pub fn build_rustls_client_config(
+        tls: &HttpTlsConfig,
+        alpn: Vec<Vec<u8>>,
+    ) -> Result<Arc<RustlsClientConfig>, HttpError> {
+        let ce = |m: &str, e: &dyn std::fmt::Display| HttpError::config_error(format!("{m}: {e}"));
+        let mut roots = RootCertStore::empty();
+        if tls.use_webpki_roots {
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        }
+        for pem in &tls.custom_ca_certs_pem {
+            for c in parse_pem_certs(pem)? {
+                roots.add(c).map_err(|e| ce("invalid CA cert", &e))?;
             }
-            let normalized = normalize_hostname(host);
-            if normalized.is_empty() {
-                return Err(SsrfError::InvalidUrl);
+        }
+        for der in &tls.custom_ca_certs_der {
+            roots
+                .add(CertificateDer::from(der.clone()))
+                .map_err(|e| ce("invalid CA DER", &e))?;
+        }
+        let b = ClientConfig::builder_with_provider(pq_crypto_provider(tls.require_pq_kex))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| ce("TLS protocol error", &e))?
+            .with_root_certificates(roots);
+        let mut cfg = match &tls.client_identity {
+            Some(id) => {
+                let (c, k) = parse_client_identity(id)?;
+                b.with_client_auth_cert(c, k)
+                    .map_err(|e| ce("invalid client identity", &e))?
             }
-            if !allow_loopback && is_blocked_hostname(&normalized) {
-                return Err(SsrfError::BlockedHostname);
-            }
-            let key = (normalized.clone(), port, allow_loopback);
-            loop {
-                enum Action {
-                    Hit(LookupResult),
-                    Wait(InFlightRx),
-                    Lead(u64, watch::Sender<Option<LookupResult>>),
+            None => b.with_no_client_auth(),
+        };
+        cfg.alpn_protocols = alpn;
+        cfg.resumption = rustls::client::Resumption::store(Arc::new(
+            ClientSessionMemoryCache::new(tls.session_cache_capacity),
+        ));
+        Ok(Arc::new(cfg))
+    }
+
+    fn parse_client_identity(
+        id: &ClientIdentity,
+    ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), HttpError> {
+        let pem_k = |b: &[u8]| {
+            PrivateKeyDer::from_pem_slice(b)
+                .map_err(|e| HttpError::config_error(format!("invalid client key PEM: {e}")))
+        };
+        match id {
+            ClientIdentity::Pem {
+                cert_chain_pem: c,
+                private_key_pem: k,
+            } => Ok((parse_pem_certs(c)?, pem_k(k)?)),
+            ClientIdentity::PemBundle(p) => Ok((parse_pem_certs(p)?, pem_k(p)?)),
+            ClientIdentity::Der {
+                cert_chain_der: cs,
+                private_key_der: k,
+            } => {
+                let certs: Vec<_> = cs.iter().cloned().map(CertificateDer::from).collect();
+                if certs.is_empty() {
+                    return Err(HttpError::config_error(
+                        "client identity DER cert chain is empty",
+                    ));
                 }
-                let action = {
-                    let mut st = lock(&self.state);
-                    if let Some(res) = st.lru.get(&key, Instant::now()) {
-                        Action::Hit(res)
-                    } else if let Some((_, rx)) = st.in_flight.get(&key) {
-                        Action::Wait(rx.clone())
-                    } else {
-                        let id = st.next_flight_id;
-                        st.next_flight_id = id.wrapping_add(1);
-                        let (tx, rx) = watch::channel(None);
-                        st.in_flight.insert(key.clone(), (id, rx));
-                        Action::Lead(id, tx)
-                    }
-                };
-                match action {
-                    Action::Hit(res) => return res,
-                    Action::Wait(mut rx) => {
-                        if let Ok(val) = rx.wait_for(|v| v.is_some()).await
-                            && let Some(res) = val.clone()
-                        {
-                            return res;
-                        }
-                    }
-                    Action::Lead(flight_id, tx) => {
-                        let mut guard = InFlightGuard {
-                            state: Arc::clone(&self.state),
-                            key: key.clone(),
-                            flight_id,
-                            completed: false,
-                        };
-                        let resolved = match tokio::time::timeout(
-                            self.config.lookup_timeout,
-                            lookup(normalized.clone(), port),
-                        )
-                        .await
-                        {
-                            Err(_) => Err(SsrfError::LookupTimeout),
-                            Ok(Err(_)) => Err(SsrfError::LookupFailed),
-                            Ok(Ok(addrs)) if addrs.is_empty() => Err(SsrfError::EmptyAddresses),
-                            Ok(Ok(addrs)) => match addrs
-                                .iter()
-                                .find(|a| is_blocked_ip(a.ip(), allow_loopback))
-                                .map(|b| b.ip())
-                            {
-                                Some(ip) => Err(SsrfError::BlockedIp(ip)),
-                                None => Ok(Arc::from(addrs)),
-                            },
-                        };
-                        let ttl = if resolved.is_ok() {
-                            self.config.allowed_ttl
-                        } else {
-                            self.config.blocked_ttl
-                        };
-                        {
-                            let mut st = lock(&self.state);
-                            if !ttl.is_zero() {
-                                st.lru
-                                    .insert(key.clone(), resolved.clone(), Instant::now() + ttl);
-                            }
-                            if st
-                                .in_flight
-                                .get(&key)
-                                .is_some_and(|(id, _)| *id == flight_id)
-                            {
-                                st.in_flight.remove(&key);
-                            }
-                        }
-                        guard.completed = true;
-                        let _ = tx.send(Some(resolved.clone()));
-                        return resolved;
-                    }
-                }
+                Ok((
+                    certs,
+                    PrivateKeyDer::try_from(k.clone()).map_err(|e| {
+                        HttpError::config_error(format!("invalid client key DER: {e}"))
+                    })?,
+                ))
             }
         }
     }
 
-    fn check_ip(ip: IpAddr, port: u16, allow_loopback: bool) -> LookupResult {
-        if is_blocked_ip(ip, allow_loopback) {
-            Err(SsrfError::BlockedIp(ip))
-        } else {
-            Ok(Arc::from([SocketAddr::new(ip, port)]))
-        }
+    fn parse_pem_certs(mut pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, HttpError> {
+        let certs: Vec<_> = CertificateDer::pem_reader_iter(&mut pem)
+            .collect::<Result<_, _>>()
+            .map_err(|e| HttpError::config_error(format!("invalid cert PEM: {e}")))?;
+        (!certs.is_empty())
+            .then_some(certs)
+            .ok_or_else(|| HttpError::config_error("PEM contained no certificates"))
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use dns_cache::{
-    DEFAULT_ALLOWED_TTL, DEFAULT_BLOCKED_TTL, DEFAULT_DNS_CACHE_CAPACITY, DEFAULT_LOOKUP_TIMEOUT,
-    DnsCacheConfig, SsrfDnsCache,
+pub use native::{
+    DEFAULT_DNS_CACHE_CAPACITY, DEFAULT_DNS_CACHE_TTL_MS, DnsCacheConfig, SsrfDnsCache,
+    build_rustls_client_config, pq_crypto_provider,
 };

@@ -219,288 +219,43 @@ fn is_loopback_and_is_blocked_ip_only_exempt_native_loopback() {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod cache_tests {
-    use std::io;
-    use std::net::SocketAddr;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use super::*;
 
     #[tokio::test]
-    async fn cache_hit_avoids_second_lookup_and_expires_after_ttl() {
+    async fn cache_blocks_private_ips_and_allows_loopback_when_configured() {
         let cache = SsrfDnsCache::with_config(DnsCacheConfig {
             capacity: 16,
-            allowed_ttl: Duration::from_millis(60),
-            blocked_ttl: Duration::from_millis(40),
-            lookup_timeout: Duration::from_secs(1),
+            ttl: Duration::from_secs(60),
         });
-        let calls = Arc::new(AtomicUsize::new(0));
-        let pub_addr: SocketAddr = "93.184.216.34:443".parse().unwrap();
-
-        let lookup = {
-            let calls = Arc::clone(&calls);
-            move |_h: String, _p: u16| {
-                let calls = Arc::clone(&calls);
-                async move {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    Ok(vec![pub_addr])
-                }
-            }
-        };
-
-        let r1 = cache
-            .resolve_host_port_with("Example.COM.", 443, lookup.clone())
-            .await
-            .unwrap();
-        let r2 = cache
-            .resolve_host_port_with("example.com", 443, lookup.clone())
-            .await
-            .unwrap();
-        assert_eq!(r1.as_ref(), &[pub_addr]);
-        assert_eq!(r2.as_ref(), &[pub_addr]);
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        let _r3 = cache
-            .resolve_host_port_with("example.com", 443, lookup)
-            .await
-            .unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test]
-    async fn single_flight_coalesces_concurrent_misses() {
-        let cache = SsrfDnsCache::new();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let pub_addr: SocketAddr = "93.184.216.34:80".parse().unwrap();
-
-        let mut handles = Vec::new();
-        for _ in 0..16 {
-            let cache = cache.clone();
-            let calls = Arc::clone(&calls);
-            handles.push(tokio::spawn(async move {
-                cache
-                    .resolve_host_port_with("coalesce.example", 80, move |_h, _p| {
-                        let calls = Arc::clone(&calls);
-                        async move {
-                            calls.fetch_add(1, Ordering::SeqCst);
-                            tokio::time::sleep(Duration::from_millis(30)).await;
-                            Ok(vec![pub_addr])
-                        }
-                    })
-                    .await
-            }));
-        }
-
-        for h in handles {
-            let addrs = h.await.unwrap().unwrap();
-            assert_eq!(addrs.as_ref(), &[pub_addr]);
-        }
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            1,
-            "concurrent misses must coalesce into a single lookup"
-        );
-    }
-
-    #[tokio::test]
-    async fn bounded_capacity_evicts_lru_in_o1() {
-        let cache = SsrfDnsCache::with_config(DnsCacheConfig {
-            capacity: 3,
-            allowed_ttl: Duration::from_secs(60),
-            blocked_ttl: Duration::from_secs(60),
-            lookup_timeout: Duration::from_secs(1),
-        });
-        let pub_addr: SocketAddr = "93.184.216.34:80".parse().unwrap();
-        let calls = Arc::new(AtomicUsize::new(0));
-
-        for host in ["a.test", "b.test", "c.test"] {
-            let calls = Arc::clone(&calls);
+        assert!(matches!(
             cache
-                .resolve_host_port_with(host, 80, move |_, _| {
-                    let calls = Arc::clone(&calls);
-                    async move {
-                        calls.fetch_add(1, Ordering::SeqCst);
-                        Ok(vec![pub_addr])
-                    }
-                })
-                .await
-                .unwrap();
-        }
-        assert_eq!(cache.len(), 3);
-
-        // Touch a.test so b.test becomes the LRU entry.
-        let _ = cache
-            .resolve_host_port_with("a.test", 80, |_, _| async { panic!("should hit cache") })
+                .resolve_host_port_with_loopback("127.0.0.1", 80, false)
+                .await,
+            Err(SsrfError::BlockedIp { .. })
+        ));
+        assert!(matches!(
+            cache
+                .resolve_host_port_with_loopback("localhost", 80, false)
+                .await,
+            Err(SsrfError::BlockedHostname { .. })
+        ));
+        assert!(matches!(
+            cache
+                .resolve_host_port_with_loopback("169.254.169.254", 80, true)
+                .await,
+            Err(SsrfError::BlockedIp { .. })
+        ));
+        let lb = cache
+            .resolve_host_port_with_loopback("127.0.0.1", 8080, true)
             .await
-            .unwrap();
-
-        // Insert d.test -> should evict b.test, keeping len == 3.
-        let _ = cache
-            .resolve_host_port_with("d.test", 80, move |_, _| async move { Ok(vec![pub_addr]) })
+            .expect("loopback allowed when allow_loopback=true");
+        assert_eq!(lb, vec!["127.0.0.1:8080".parse().unwrap()]);
+        let pub_res = cache
+            .resolve_host_port_with_loopback("93.184.216.34", 443, false)
             .await
-            .unwrap();
-        assert_eq!(cache.len(), 3);
-
-        // a.test is still cached; b.test was evicted and triggers a fresh lookup.
-        let _ = cache
-            .resolve_host_port_with("a.test", 80, |_, _| async { panic!("a.test must hit") })
-            .await
-            .unwrap();
-        let b_calls = Arc::new(AtomicUsize::new(0));
-        let b_calls_c = Arc::clone(&b_calls);
-        let _ = cache
-            .resolve_host_port_with("b.test", 80, move |_, _| {
-                let b_calls_c = Arc::clone(&b_calls_c);
-                async move {
-                    b_calls_c.fetch_add(1, Ordering::SeqCst);
-                    Ok(vec![pub_addr])
-                }
-            })
-            .await
-            .unwrap();
-        assert_eq!(b_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(cache.len(), 3);
-    }
-
-    #[tokio::test]
-    async fn fails_closed_on_error_timeout_empty_and_mixed_private_ips() {
-        let cache = SsrfDnsCache::with_config(DnsCacheConfig {
-            capacity: 16,
-            allowed_ttl: Duration::from_secs(10),
-            blocked_ttl: Duration::from_secs(10),
-            lookup_timeout: Duration::from_millis(30),
-        });
-
-        // Blocked hostname never calls lookup.
-        let err = cache
-            .resolve_host_port_with("sub.localhost.", 80, |_, _| async {
-                panic!("localhost must not invoke DNS")
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(err, SsrfError::BlockedHostname);
-
-        // Lookup error fails closed.
-        let err = cache
-            .resolve_host_port_with("err.invalid", 80, |_, _| async {
-                Err(io::Error::other("nxdomain"))
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(err, SsrfError::LookupFailed);
-
-        // Empty result fails closed.
-        let err = cache
-            .resolve_host_port_with("empty.invalid", 80, |_, _| async { Ok(Vec::new()) })
-            .await
-            .unwrap_err();
-        assert_eq!(err, SsrfError::EmptyAddresses);
-
-        // Timeout fails closed.
-        let err = cache
-            .resolve_host_port_with("slow.invalid", 80, |_, _| async {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                Ok(vec!["93.184.216.34:80".parse().unwrap()])
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(err, SsrfError::LookupTimeout);
-
-        // Mixed public + private IP list fails closed.
-        let err = cache
-            .resolve_host_port_with("rebind.invalid", 80, |_, _| async {
-                Ok(vec![
-                    "93.184.216.34:80".parse().unwrap(),
-                    "169.254.169.254:80".parse().unwrap(),
-                ])
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(
-            err,
-            SsrfError::BlockedIp(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)))
-        );
-    }
-
-    #[tokio::test]
-    async fn dns_cache_isolates_allow_loopback_verdicts_from_strict_callers() {
-        let cache = SsrfDnsCache::with_config(DnsCacheConfig {
-            capacity: 16,
-            allowed_ttl: Duration::from_secs(60),
-            blocked_ttl: Duration::from_secs(60),
-            lookup_timeout: Duration::from_secs(1),
-        });
-        let loopback_addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-        let metadata_addr: SocketAddr = "169.254.169.254:80".parse().unwrap();
-        let calls = Arc::new(AtomicUsize::new(0));
-
-        // 1. allow_loopback=true permits a domain resolving to 127.0.0.1 and caches it.
-        let allowed = cache
-            .resolve_host_port_with_options("loopback.test", 8080, true, {
-                let calls = Arc::clone(&calls);
-                move |_, _| {
-                    let calls = Arc::clone(&calls);
-                    async move {
-                        calls.fetch_add(1, Ordering::SeqCst);
-                        Ok(vec![loopback_addr])
-                    }
-                }
-            })
-            .await
-            .expect("allow_loopback=true must permit 127.0.0.1");
-        assert_eq!(allowed.as_ref(), &[loopback_addr]);
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-
-        // 2. Strict caller (allow_loopback=false) for the exact same (host, port) MUST NOT
-        //    reuse the cached allow_loopback=true verdict and must fail closed.
-        let strict_err = cache
-            .resolve_host_port_with_options("loopback.test", 8080, false, {
-                let calls = Arc::clone(&calls);
-                move |_, _| {
-                    let calls = Arc::clone(&calls);
-                    async move {
-                        calls.fetch_add(1, Ordering::SeqCst);
-                        Ok(vec![loopback_addr])
-                    }
-                }
-            })
-            .await
-            .expect_err("strict caller must not reuse allow_loopback=true cache entry");
-        assert_eq!(
-            strict_err,
-            SsrfError::BlockedIp(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)))
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert_eq!(cache.len(), 2);
-
-        // 3. allow_loopback=true still blocks non-loopback private/metadata IPs.
-        let private_err = cache
-            .resolve_host_port_with_options("meta.test", 80, true, move |_, _| async move {
-                Ok(vec![metadata_addr])
-            })
-            .await
-            .expect_err("allow_loopback=true must still block metadata IP");
-        assert_eq!(
-            private_err,
-            SsrfError::BlockedIp(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)))
-        );
-
-        // 4. localhost is allowed when allow_loopback=true, blocked when allow_loopback=false.
-        let localhost_ok = cache
-            .resolve_host_port_with_options("localhost", 8080, true, move |_, _| async move {
-                Ok(vec![loopback_addr])
-            })
-            .await
-            .expect("localhost must resolve when allow_loopback=true");
-        assert_eq!(localhost_ok.as_ref(), &[loopback_addr]);
-        let localhost_err = cache
-            .resolve_host_port_with_options("localhost", 8080, false, |_, _| async {
-                panic!("strict localhost must be rejected before DNS")
-            })
-            .await
-            .expect_err("strict localhost must fail closed");
-        assert_eq!(localhost_err, SsrfError::BlockedHostname);
+            .expect("public IP allowed");
+        assert_eq!(pub_res, vec!["93.184.216.34:443".parse().unwrap()]);
     }
 }

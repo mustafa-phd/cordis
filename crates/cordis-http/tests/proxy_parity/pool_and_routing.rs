@@ -5,7 +5,7 @@ use std::time::Duration;
 use cordis_core::Context;
 use cordis_http::{
     Http, HttpConfig, HttpProxyScope, LruProxyPool, PROXY_DISPATCHER_CACHE_LIMIT, ProxyDescriptor,
-    bypass_proxy, negotiate_http_connect, open_http_connect_stream, proxy_cache_key,
+    bypass_proxy, open_http_connect_stream, proxy_cache_key,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -24,65 +24,62 @@ fn no_proxy_matching_host_subdomain_port_wildcard_and_ipv6() {
     // Exact and subdomain matches
     assert!(bypass_proxy(
         &Url::parse("http://example.com/a").unwrap(),
-        Some(&rules)
+        &rules
     ));
     assert!(bypass_proxy(
         &Url::parse("https://sub.example.com/a").unwrap(),
-        Some(&rules)
+        &rules
     ));
     assert!(!bypass_proxy(
         &Url::parse("https://notexample.com/a").unwrap(),
-        Some(&rules)
+        &rules
     ));
     assert!(bypass_proxy(
         &Url::parse("http://a.corp.local/").unwrap(),
-        Some(&rules)
+        &rules
     ));
     assert!(bypass_proxy(
         &Url::parse("http://corp.local/").unwrap(),
-        Some(&rules)
+        &rules
     ));
 
     // Explicit port matching
     assert!(bypass_proxy(
         &Url::parse("http://port-only.test:8080/").unwrap(),
-        Some(&rules)
+        &rules
     ));
     assert!(!bypass_proxy(
         &Url::parse("http://port-only.test:9090/").unwrap(),
-        Some(&rules)
+        &rules
     ));
     assert!(!bypass_proxy(
         &Url::parse("http://port-only.test/").unwrap(),
-        Some(&rules)
+        &rules
     ));
 
     // IPv6 bracketed hosts with and without port
     assert!(bypass_proxy(
         &Url::parse("http://[::1]:3000/").unwrap(),
-        Some(&rules)
+        &rules
     ));
-    assert!(bypass_proxy(
-        &Url::parse("http://[::1]/").unwrap(),
-        Some(&rules)
-    ));
+    assert!(bypass_proxy(&Url::parse("http://[::1]/").unwrap(), &rules));
     assert!(bypass_proxy(
         &Url::parse("https://[2001:db8::1]:9443/").unwrap(),
-        Some(&rules)
+        &rules
     ));
     assert!(!bypass_proxy(
         &Url::parse("https://[2001:db8::1]:443/").unwrap(),
-        Some(&rules)
+        &rules
     ));
 
     // Wildcard
     assert!(bypass_proxy(
         &Url::parse("https://anything.invalid/").unwrap(),
-        Some(&["*".into()])
+        &["*".into()]
     ));
     assert!(!bypass_proxy(
         &Url::parse("https://anything.invalid/").unwrap(),
-        None
+        &[]
     ));
 }
 
@@ -329,26 +326,39 @@ async fn http_connect_tunnel_handshake_and_bidirectional_relay() {
         let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
     });
 
-    let mut stream = open_http_connect_stream(
-        "127.0.0.1",
-        proxy_port,
-        Some("Basic dXNlcjpwYXNz"),
-        "127.0.0.1",
-        target_port,
-        Duration::from_secs(5),
-    )
+    let seen_reply = tokio::task::spawn_blocking(move || {
+        ntex::rt::System::new("test-connect", ntex::rt::DefaultRuntime).block_on(async move {
+            let stream = open_http_connect_stream(
+                &format!("http://user:pass@127.0.0.1:{proxy_port}"),
+                "127.0.0.1",
+                target_port,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            stream
+                .send(
+                    ntex::util::Bytes::from_static(b"ping"),
+                    &ntex::codec::BytesCodec,
+                )
+                .await
+                .unwrap();
+            stream
+                .recv(&ntex::codec::BytesCodec)
+                .await
+                .unwrap()
+                .unwrap()
+        })
+    })
     .await
     .unwrap();
-    stream.write_all(b"ping").await.unwrap();
-    let mut reply = [0u8; 32];
-    let n = stream.read(&mut reply).await.unwrap();
-    assert_eq!(&reply[..n], b"pong:ping");
+    assert_eq!(&seen_reply[..], b"pong:ping");
 
     let seen = connect_seen.lock().unwrap().clone().unwrap();
     assert_eq!(seen.0, format!("CONNECT 127.0.0.1:{target_port} HTTP/1.1"));
     assert_eq!(seen.1.as_deref(), Some("Basic dXNlcjpwYXNz"));
 
-    // Also test negotiate_http_connect error on 407 Proxy Auth Required
+    // Also test 407 Proxy Auth Required error
     let reject_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let reject_port = reject_listener.local_addr().unwrap().port();
     let reject_task = tokio::spawn(async move {
@@ -359,12 +369,21 @@ async fn http_connect_tunnel_handshake_and_bidirectional_relay() {
             .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
             .await;
     });
-    let s = TcpStream::connect(("127.0.0.1", reject_port))
-        .await
-        .unwrap();
-    let err = negotiate_http_connect(s, None, "example.com", 443)
-        .await
-        .unwrap_err();
+    let err = tokio::task::spawn_blocking(move || {
+        ntex::rt::System::new("test-connect-407", ntex::rt::DefaultRuntime).block_on(async move {
+            open_http_connect_stream(
+                &format!("http://127.0.0.1:{reject_port}"),
+                "example.com",
+                443,
+                Duration::from_secs(5),
+            )
+            .await
+            .map(|_| ())
+        })
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
     assert!(err.to_string().contains("407"));
 
     proxy_task.abort();

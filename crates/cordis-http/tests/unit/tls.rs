@@ -1,6 +1,4 @@
-use cordis_http::tls::{
-    ClientIdentity, HttpTlsConfig, build_rustls_client_config, pq_crypto_provider,
-};
+use cordis_http::{ClientIdentity, HttpTlsConfig, build_rustls_client_config, pq_crypto_provider};
 use cordis_http::{HttpConfig, from_postcard_bytes, to_postcard_bytes, validate_http_config};
 use rustls::NamedGroup;
 
@@ -86,6 +84,6 @@ fn validate_http_config_rejects_empty_client_identity_buffers() {
         let cfg =
             HttpConfig::default().with_tls(HttpTlsConfig::new().with_client_identity(identity));
         let err = validate_http_config(&cfg).expect_err("empty identity buffer must fail");
-        assert_eq!(err.field, "tls.clientIdentity");
+        assert_eq!(err.path, "tls.clientIdentity");
     }
 }

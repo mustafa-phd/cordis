@@ -192,14 +192,13 @@ async fn config_merging_headers_omission_extend_and_intercept() {
 
     // URL resolution with base_url and params
     let params = vec![
-        ("b".to_string(), Some("2".to_string())),
-        ("c".to_string(), Some("hello world".to_string())),
+        ("b".to_string(), "2".to_string()),
+        ("c".to_string(), "hello world".to_string()),
     ];
     let resolved = resolve_url(
         "/api/v1/items?a=1",
         Some("https://example.com/root/"),
         &params,
-        false,
     )
     .unwrap();
     assert_eq!(
@@ -212,7 +211,6 @@ async fn config_merging_headers_omission_extend_and_intercept() {
         "https://other.test/path",
         Some("https://example.com/root/"),
         &[],
-        false,
     )
     .unwrap();
     assert_eq!(abs.as_str(), "https://other.test/path");
@@ -408,32 +406,43 @@ async fn redirect_follow_manual_and_error() {
 #[tokio::test]
 async fn retry_policy_backoff_retry_after_and_live_retries() {
     // Unit checks on retry helpers
-    let policy = resolve_retry_policy(
-        Some(&RetryConfig {
-            max_retries: Some(3),
-            delay: Some(100),
-            backoff_factor: Some(2.0),
-            max_delay: Some(500),
-            jitter: Some(false),
-            status_codes: None,
-            methods: None,
-        }),
-        "GET",
-        false,
-    );
+    let policy = resolve_retry_policy(&RetryConfig {
+        max_retries: Some(3),
+        delay: Some(100),
+        backoff_factor: Some(2.0),
+        max_delay: Some(500),
+        jitter: Some(false),
+        status_codes: None,
+        methods: None,
+    });
     assert_eq!(policy.max_retries, 3);
-    assert_eq!(compute_backoff_delay(0, &policy, None), 100);
-    assert_eq!(compute_backoff_delay(1, &policy, None), 200);
-    assert_eq!(compute_backoff_delay(2, &policy, None), 400);
-    assert_eq!(compute_backoff_delay(3, &policy, None), 500);
+    assert_eq!(
+        compute_backoff_delay(&policy, 0),
+        Duration::from_millis(100)
+    );
+    assert_eq!(
+        compute_backoff_delay(&policy, 1),
+        Duration::from_millis(200)
+    );
+    assert_eq!(
+        compute_backoff_delay(&policy, 2),
+        Duration::from_millis(400)
+    );
+    assert_eq!(
+        compute_backoff_delay(&policy, 3),
+        Duration::from_millis(500)
+    );
 
     // parse_retry_after delta-seconds and HTTP-date
-    assert_eq!(parse_retry_after(Some("12")), Some(12_000));
-    assert_eq!(parse_retry_after(Some("0")), Some(0));
-    assert_eq!(parse_retry_after(Some("-5")), None);
-    let now_ms = 1_700_000_000_000u64; // Tue, 14 Nov 2023 22:13:20 GMT
+    assert_eq!(parse_retry_after("12"), Some(Duration::from_secs(12)));
+    assert_eq!(parse_retry_after("0"), Some(Duration::from_secs(0)));
+    assert_eq!(parse_retry_after("-5"), None);
+    let now = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000); // Tue, 14 Nov 2023 22:13:20 GMT
     let target = "Tue, 14 Nov 2023 22:13:25 GMT";
-    assert_eq!(parse_retry_after_at(Some(target), now_ms), Some(5_000));
+    assert_eq!(
+        parse_retry_after_at(target, now),
+        Some(Duration::from_secs(5))
+    );
 
     // Live server: fails twice with 503 + Retry-After: 0, succeeds on 3rd attempt
     let attempts = Arc::new(AtomicUsize::new(0));

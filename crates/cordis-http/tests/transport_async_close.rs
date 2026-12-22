@@ -28,7 +28,7 @@ impl HttpTransport for AsyncYieldTransport {
         init: FetchInit,
         _proxy_scope: Option<HttpProxyScope>,
     ) -> BoxFuture<'static, Result<HttpResponse, HttpError>> {
-        Box::pin(async move { Err(HttpError::network(init.method, url.as_str(), None)) })
+        Box::pin(async move { Err(HttpError::network(init.method, url.as_str(), "test", None)) })
     }
 
     fn websocket(

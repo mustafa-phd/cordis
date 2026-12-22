@@ -1,24 +1,7 @@
 use bytes::Bytes;
-use cordis_http::multipart::{
-    MultipartForm, MultipartPart, escape_form_data, is_valid_boundary_byte, normalize_linefeeds,
-    sanitize_content_type,
-};
+use cordis_http::{MultipartForm, MultipartPart};
 #[cfg(not(target_arch = "wasm32"))]
 use futures_util::StreamExt;
-
-#[test]
-fn escaping_and_content_type_sanitization() {
-    assert_eq!(escape_form_data("plain"), "plain");
-    assert_eq!(escape_form_data("a\"b\r\nc"), "a%22b%0D%0Ac");
-    assert_eq!(normalize_linefeeds("a\nb\rc\r\nd"), "a\r\nb\r\nc\r\nd");
-
-    assert_eq!(sanitize_content_type("image/png"), "image/png");
-    assert_eq!(
-        sanitize_content_type("text/plain\r\nX-Injected: 1"),
-        "application/octet-stream"
-    );
-    assert_eq!(sanitize_content_type("   "), "application/octet-stream");
-}
 
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
@@ -27,18 +10,19 @@ async fn multipart_form_streams_text_bytes_and_stream_parts() {
         .unwrap()
         .text("greeting", "hello\nworld")
         .part(
-            "file\"1",
-            MultipartPart::bytes(Bytes::from_static(b"PNGDATA"))
-                .file_name("pic\"1.png")
-                .content_type("image/png\r\nEvil: 1"),
+            MultipartPart::bytes("file\"1", Bytes::from_static(b"PNGDATA"))
+                .with_filename("pic\"1.png")
+                .with_content_type("image/png\r\nEvil: 1"),
         )
         .part(
-            "streamed",
-            MultipartPart::stream(futures_util::stream::iter(vec![
-                Ok(Bytes::from_static(b"chunk1-")),
-                Ok(Bytes::from_static(b"chunk2")),
-            ]))
-            .file_name("big.bin"),
+            MultipartPart::stream(
+                "streamed",
+                futures_util::stream::iter(vec![
+                    Ok(Bytes::from_static(b"chunk1-")),
+                    Ok(Bytes::from_static(b"chunk2")),
+                ]),
+            )
+            .with_filename("big.bin"),
         );
 
     assert_eq!(
@@ -46,7 +30,7 @@ async fn multipart_form_streams_text_bytes_and_stream_parts() {
         "multipart/form-data; boundary=test-boundary-123"
     );
 
-    let mut stream = form.into_stream();
+    let mut stream = form.into_body().take_stream().expect("stream body");
     let mut collected = Vec::new();
     while let Some(chunk) = stream.next().await {
         collected.extend_from_slice(&chunk.unwrap());
@@ -86,7 +70,6 @@ fn generated_boundaries_are_random_rfc2046_and_unique() {
         // 20-byte prefix + 32 lowercase hex characters = 52 ASCII bytes (<= 70 RFC 2046 limit).
         assert_eq!(boundary.len(), 52);
         assert!(boundary.starts_with(PREFIX));
-        assert!(boundary.bytes().all(is_valid_boundary_byte));
         assert!(MultipartForm::with_boundary(boundary).is_ok());
 
         let suffix = &boundary[PREFIX.len()..];

@@ -115,21 +115,23 @@ async fn multipart_file_streaming_form_headers_and_non_retryable() {
         .await
         .unwrap();
 
+    let file_bytes = tokio::fs::read(&tmp_path).await.unwrap();
     let form = MultipartForm::new()
         .text("note", "line1\nline2")
         .part(
-            "badct",
-            MultipartPart::bytes(Bytes::from_static(b"raw"))
-                .file_name("a\"b\r\nc.bin")
-                .content_type("text/plain\r\nX-Injected: yes"),
+            MultipartPart::bytes("badct", Bytes::from_static(b"raw"))
+                .with_filename("a\"b\r\nc.bin")
+                .with_content_type("text/plain\r\nX-Injected: yes"),
         )
-        .file("upload", &tmp_path)
-        .await
-        .unwrap();
+        .part(
+            MultipartPart::stream("upload", stream::iter(vec![Ok(Bytes::from(file_bytes))]))
+                .with_filename(tmp_path.file_name().unwrap().to_string_lossy())
+                .with_content_type("application/octet-stream"),
+        );
     let boundary = form.boundary().to_string();
 
-    let body = RequestBody::from(form);
-    assert!(body.is_stream());
+    let body = form.into_body();
+    assert!(matches!(body, RequestBody::Stream { .. }));
     assert_eq!(
         body.default_content_type(),
         Some(format!("multipart/form-data; boundary={boundary}").as_str())
@@ -181,10 +183,10 @@ async fn multipart_file_streaming_form_headers_and_non_retryable() {
 
     // 3. Streaming multipart body is NOT retried on 503
     let before = attempts.load(Ordering::SeqCst);
-    let stream_form = MultipartForm::new().part(
+    let stream_form = MultipartForm::new().part(MultipartPart::stream(
         "s",
-        MultipartPart::stream(stream::iter(vec![Ok(Bytes::from_static(b"hello"))])),
-    );
+        stream::iter(vec![Ok(Bytes::from_static(b"hello"))]),
+    ));
     let resp = http
         .request(
             "/fail-503",
