@@ -19,6 +19,12 @@ fn help_and_version_flags_document_offline_rust_and_wasm_cli() {
             "--yes",
             "rust-app",
             "wasm-plugin",
+            "wasm-plugin-c",
+            "wasm-plugin-cpp",
+            "wasm-plugin-go",
+            "wasm-plugin-python",
+            "wasm-plugin-js",
+            "wasm-plugin-ts",
             "cargo check",
             "cargo test",
             "cargo run",
@@ -246,7 +252,7 @@ fn interactive_template_picker_selects_templates_and_handles_retry() {
 }
 
 #[test]
-fn interactive_template_picker_lists_and_selects_all_six_templates() {
+fn interactive_template_picker_lists_and_selects_all_eight_templates() {
     // Numeric selection 3 -> wasm-plugin-c
     let r_c = run_cli(&["c-demo"], Some("3\n"));
     assert_eq!(r_c.code, 0, "output: {}", r_c.output);
@@ -254,9 +260,11 @@ fn interactive_template_picker_lists_and_selects_all_six_templates() {
         "rust-app",
         "wasm-plugin",
         "wasm-plugin-c",
+        "wasm-plugin-cpp",
         "wasm-plugin-go",
         "wasm-plugin-python",
         "wasm-plugin-js",
+        "wasm-plugin-ts",
     ] {
         assert!(
             r_c.stdout.contains(expected),
@@ -267,18 +275,29 @@ fn interactive_template_picker_lists_and_selects_all_six_templates() {
     assert!(r_c.cwd.join("c-demo/src/plugin.c").exists());
     assert!(r_c.cwd.join("c-demo/wit/cordis-plugin.wit").exists());
 
-    // Numeric selection 4 -> wasm-plugin-go
-    let r_go = run_cli(&["go-demo"], Some("4\n"));
+    // Numeric selection 4 -> wasm-plugin-cpp
+    let r_cpp = run_cli(&["cpp-demo"], Some("4\n"));
+    assert_eq!(r_cpp.code, 0, "output: {}", r_cpp.output);
+    assert!(r_cpp.cwd.join("cpp-demo/src/plugin.cpp").exists());
+
+    // Numeric selection 5 -> wasm-plugin-go
+    let r_go = run_cli(&["go-demo"], Some("5\n"));
     assert_eq!(r_go.code, 0, "output: {}", r_go.output);
     assert!(r_go.cwd.join("go-demo/main.go").exists());
 
-    // Numeric selection 5 -> wasm-plugin-python
-    let r_py = run_cli(&["py-demo"], Some("5\n"));
+    // Numeric selection 6 -> wasm-plugin-python
+    let r_py = run_cli(&["py-demo"], Some("6\n"));
     assert_eq!(r_py.code, 0, "output: {}", r_py.output);
     assert!(r_py.cwd.join("py-demo/app.py").exists());
 
-    // Numeric selection 6 -> wasm-plugin-js
-    let r_js = run_cli(&["js-demo"], Some("6\n"));
+    // Numeric selection 7 -> wasm-plugin-js
+    let r_js = run_cli(&["js-demo"], Some("7\n"));
     assert_eq!(r_js.code, 0, "output: {}", r_js.output);
     assert!(r_js.cwd.join("js-demo/src/plugin.js").exists());
+
+    // Numeric selection 8 -> wasm-plugin-ts
+    let r_ts = run_cli(&["ts-demo"], Some("8\n"));
+    assert_eq!(r_ts.code, 0, "output: {}", r_ts.output);
+    assert!(r_ts.cwd.join("ts-demo/src/plugin.ts").exists());
+    assert!(r_ts.cwd.join("ts-demo/tsconfig.json").exists());
 }

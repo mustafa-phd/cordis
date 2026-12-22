@@ -7,7 +7,7 @@ use create_cordis::templates::{
 
 #[test]
 fn builtin_template_lookup_and_metadata() {
-    assert_eq!(BUILTIN_TEMPLATES.len(), 6);
+    assert_eq!(BUILTIN_TEMPLATES.len(), 8);
     assert_eq!(
         BuiltinTemplate::from_name("rust-app"),
         Some(BuiltinTemplate::RustApp)
@@ -21,6 +21,10 @@ fn builtin_template_lookup_and_metadata() {
         Some(BuiltinTemplate::WasmPluginC)
     );
     assert_eq!(
+        BuiltinTemplate::from_name("wasm-plugin-cpp"),
+        Some(BuiltinTemplate::WasmPluginCpp)
+    );
+    assert_eq!(
         BuiltinTemplate::from_name("wasm-plugin-go"),
         Some(BuiltinTemplate::WasmPluginGo)
     );
@@ -31,6 +35,10 @@ fn builtin_template_lookup_and_metadata() {
     assert_eq!(
         BuiltinTemplate::from_name("wasm-plugin-js"),
         Some(BuiltinTemplate::WasmPluginJs)
+    );
+    assert_eq!(
+        BuiltinTemplate::from_name("wasm-plugin-ts"),
+        Some(BuiltinTemplate::WasmPluginTs)
     );
     assert_eq!(BuiltinTemplate::from_name("@cordisjs/boilerplate"), None);
     assert_eq!(BuiltinTemplate::from_name("ts-app"), None);
@@ -132,7 +140,7 @@ fn templates_include_cordis_yml_native_rust_app_and_component_model_wasm_plugin(
 
     let wasm_desc = BuiltinTemplate::WasmPlugin.description();
     for token in [
-        "cordis:plugin@0.1.0",
+        "cordis:plugin@0.2.0",
         "cordis-package-sdk",
         "wasm32-wasip2",
         "postcard",
@@ -142,6 +150,27 @@ fn templates_include_cordis_yml_native_rust_app_and_component_model_wasm_plugin(
             "wasm-plugin description must mention {token}: {wasm_desc}"
         );
     }
+
+    let js_desc = BuiltinTemplate::WasmPluginJs.description();
+    assert!(js_desc.contains("JavaScript"), "js_desc: {js_desc}");
+    assert!(
+        !js_desc.contains("JS/TS"),
+        "js_desc must not say JS/TS: {js_desc}"
+    );
+    assert!(
+        !js_desc.contains("TypeScript"),
+        "js_desc must not claim TypeScript: {js_desc}"
+    );
+
+    let ts_desc = BuiltinTemplate::WasmPluginTs.description();
+    assert!(ts_desc.contains("TypeScript"), "ts_desc: {ts_desc}");
+    assert!(
+        BuiltinTemplate::WasmPluginTs
+            .files()
+            .iter()
+            .any(|f| f.path == "tsconfig.json"),
+        "wasm-plugin-ts must include tsconfig.json"
+    );
 
     let rust_cargo = BuiltinTemplate::RustApp
         .files()
@@ -173,6 +202,8 @@ fn templates_include_cordis_yml_native_rust_app_and_component_model_wasm_plugin(
         .expect("wasm-plugin cordis.yml")
         .contents;
     assert!(wasm_yml.contains("source: ."));
+    assert!(wasm_yml.contains("toolchain: rust"));
+    assert!(wasm_yml.contains("profile: standard"));
     assert!(wasm_yml.contains("cordis dev"));
     assert!(wasm_yml.contains("cordis build"));
     assert!(wasm_yml.contains("cordis check"));
@@ -209,13 +240,26 @@ fn templates_include_cordis_yml_native_rust_app_and_component_model_wasm_plugin(
     assert!(rust_main.contains("cordis_server"));
     assert!(rust_main.contains("POSTCARD_CONTENT_TYPE"));
 
-    for &tpl in &[
-        BuiltinTemplate::WasmPlugin,
-        BuiltinTemplate::WasmPluginC,
-        BuiltinTemplate::WasmPluginGo,
-        BuiltinTemplate::WasmPluginPython,
-        BuiltinTemplate::WasmPluginJs,
-    ] {
+    assert!(CANONICAL_CORDIS_PLUGIN_WIT.contains("package cordis:plugin@0.2.0;"));
+
+    let wasm_templates: &[(BuiltinTemplate, &str, &str)] = &[
+        (BuiltinTemplate::WasmPlugin, "rust", "standard"),
+        (BuiltinTemplate::WasmPluginC, "c", "standard"),
+        (BuiltinTemplate::WasmPluginCpp, "cpp", "standard"),
+        (BuiltinTemplate::WasmPluginGo, "go", "standard"),
+        (BuiltinTemplate::WasmPluginPython, "python", "polyglot"),
+        (BuiltinTemplate::WasmPluginJs, "js", "polyglot"),
+        (BuiltinTemplate::WasmPluginTs, "ts", "polyglot"),
+    ];
+
+    for &(tpl, expected_toolchain, expected_profile) in wasm_templates {
+        assert!(
+            tpl.description().contains("cordis:plugin@0.2.0"),
+            "{} description must mention cordis:plugin@0.2.0: {}",
+            tpl.name(),
+            tpl.description()
+        );
+
         let wit_file = tpl
             .files()
             .iter()
@@ -224,7 +268,29 @@ fn templates_include_cordis_yml_native_rust_app_and_component_model_wasm_plugin(
         assert_eq!(
             wit_file.contents,
             CANONICAL_CORDIS_PLUGIN_WIT,
-            "{} wit/cordis-plugin.wit must match crates/cordis-package-wasm/wit/cordis-plugin.wit",
+            "{} wit/cordis-plugin.wit must match crates/cordis-package-wasm/wit/v0_2_0/cordis-plugin.wit",
+            tpl.name()
+        );
+
+        let yml = tpl
+            .files()
+            .iter()
+            .find(|f| f.path == "cordis.yml")
+            .unwrap_or_else(|| panic!("{} must include cordis.yml", tpl.name()))
+            .contents;
+        assert!(
+            yml.contains("source: ."),
+            "{} cordis.yml must set source: .",
+            tpl.name()
+        );
+        assert!(
+            yml.contains(&format!("toolchain: {expected_toolchain}")),
+            "{} cordis.yml must set toolchain: {expected_toolchain}",
+            tpl.name()
+        );
+        assert!(
+            yml.contains(&format!("profile: {expected_profile}")),
+            "{} cordis.yml must set profile: {expected_profile}",
             tpl.name()
         );
 
@@ -234,6 +300,9 @@ fn templates_include_cordis_yml_native_rust_app_and_component_model_wasm_plugin(
                 "wasm_bindgen",
                 "js-sys",
                 "serde-wasm-bindgen",
+                "cordis:plugin@0.1.0",
+                "decode_plugin_config",
+                "decodePluginConfig",
             ] {
                 assert!(
                     !file.contents.contains(forbidden),
@@ -245,11 +314,28 @@ fn templates_include_cordis_yml_native_rust_app_and_component_model_wasm_plugin(
         }
     }
 
+    let go_main = BuiltinTemplate::WasmPluginGo
+        .files()
+        .iter()
+        .find(|f| f.path == "main.go")
+        .expect("wasm-plugin-go main.go")
+        .contents;
+    assert!(
+        go_main.contains("\"{{project_name}}/internal/gen/cordis/plugin/lifecycle\""),
+        "wasm-plugin-go main.go must import generated bindings via {{{{project_name}}}}"
+    );
+    assert!(
+        !go_main.contains("cordis-example-wasm-plugin-go"),
+        "wasm-plugin-go main.go must not hardcode cordis-example-wasm-plugin-go"
+    );
+
     for &tpl in &[
         BuiltinTemplate::WasmPluginC,
+        BuiltinTemplate::WasmPluginCpp,
         BuiltinTemplate::WasmPluginGo,
         BuiltinTemplate::WasmPluginPython,
         BuiltinTemplate::WasmPluginJs,
+        BuiltinTemplate::WasmPluginTs,
     ] {
         let readme = tpl
             .files()
@@ -257,6 +343,16 @@ fn templates_include_cordis_yml_native_rust_app_and_component_model_wasm_plugin(
             .find(|f| f.path == "README.md")
             .unwrap_or_else(|| panic!("{} must include README.md", tpl.name()))
             .contents;
+        assert!(
+            readme.contains("cordis dev"),
+            "{} README.md must document cordis dev",
+            tpl.name()
+        );
+        assert!(
+            readme.contains("cordis build"),
+            "{} README.md must document cordis build",
+            tpl.name()
+        );
         assert!(
             readme.contains("cordis sign-wasm"),
             "{} README.md must document cordis sign-wasm",

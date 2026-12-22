@@ -1,6 +1,6 @@
 # Rust WebAssembly Component Model Plugin Example (`cordis-package-sdk`)
 
-A minimal, standalone Rust `1.100.1` WebAssembly Component Model plugin (`cordis:plugin@0.1.0`) targeting `wasm32-wasip2` with `cordis-package-sdk`, `serde`, and compact binary `postcard` (zero JSON wire serialization, zero `regex`).
+A minimal, standalone Rust `1.100.1` WebAssembly Component Model plugin (`cordis:plugin@0.2.0`) targeting `wasm32-wasip2` with `cordis-package-sdk` (`CordisPluginV2`), `serde`, and compact binary `postcard` (zero JSON wire serialization, zero `regex`).
 
 Cordis enforces a **WASM-only plugin policy**: plugins compile to WebAssembly Component Model (`.wasm`) artifacts loaded by `cordis-package-wasm` (Wasmtime) and exchange typed binary `postcard` payloads.
 

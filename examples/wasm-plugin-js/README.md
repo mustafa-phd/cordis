@@ -1,46 +1,37 @@
-# JavaScript / TypeScript WebAssembly Component Model Plugin Example (`cordis:plugin@0.1.0`)
+# Cordis JavaScript WebAssembly Plugin Example
 
-A standalone JavaScript/TypeScript WebAssembly Component Model plugin targeting WASI Preview 2 via [`jco componentize`](https://bytecodealliance.github.io/jco/). It mirrors the `PluginConfig`, `PluginRequest`, and `PluginResponse` binary `postcard` contract from [`examples/wasm-plugin`](../wasm-plugin) with zero JSON across the WIT boundary.
+A minimal **JavaScript** WebAssembly Component Model plugin implementing the `cordis:plugin@0.2.0` WIT world (`wit/cordis-plugin.wit`).
 
-Cordis enforces a **WASM-only plugin policy**: external plugins must compile to WebAssembly Component Model (`.wasm`) binaries (never native `.node`, `.so`, `.dylib`, or `.dll` libraries) and are verified with FIPS 204 ML-DSA-65 + BLAKE3 under `WasmTrustPolicy::Strict`.
+> For a TypeScript starter with `tsconfig.json`, see [`examples/wasm-plugin-ts`](../wasm-plugin-ts).
+
+It reads typed `config-entry` values directly during `lifecycle.init`, handles binary `postcard`-encoded custom event payloads (zero JSON), invokes host services, and emits a `lifecycle:disposed` event on shutdown.
 
 ## Prerequisites
 
-- Node.js `>=22` with `@bytecodealliance/jco` and `@bytecodealliance/componentize-js`
-- Cordis CLI (`cargo run --locked -p cordis-cli -- ...`)
+- Node.js `>= 20`
+- `@bytecodealliance/jco` and `@bytecodealliance/componentize-js` (`npm install`)
 
 ## Build
 
 ```bash
-cd examples/wasm-plugin-js
 npm install
 npm run build
-# Produces: examples/wasm-plugin-js/build/cordis_example_wasm_plugin_js.wasm
 ```
 
-## Sign & Verify (ML-DSA-65)
+## Verify
 
 ```bash
-cargo run --locked -p cordis-cli -- keygen
-cargo run --locked -p cordis-cli -- sign-wasm \
-  examples/wasm-plugin-js/build/cordis_example_wasm_plugin_js.wasm \
-  --key ./cordis.ml-dsa-65.sk
-cargo run --locked -p cordis-cli -- verify-wasm \
-  examples/wasm-plugin-js/build/cordis_example_wasm_plugin_js.wasm \
-  --trust-key ./cordis.ml-dsa-65.pk
+./verify.sh
 ```
 
-## Run with `examples/wasmtime-plugin`
+`verify.sh` checks for `jco` on `PATH` and skips cleanly when it is not installed.
+
+## Loading in the Host
+
+JavaScript components embed StarlingMonkey and require the `polyglot` resource profile (64 MiB module limit, 128 MiB linear memory, 100M fuel). Pass `--profile polyglot` to [`examples/wasmtime-plugin`](../wasmtime-plugin):
 
 ```bash
-CORDIS_WASM_PLUGIN_PATH=examples/wasm-plugin-js/build/cordis_example_wasm_plugin_js.wasm \
-  cargo run --manifest-path examples/wasmtime-plugin/Cargo.toml
+cargo run --manifest-path examples/wasmtime-plugin/Cargo.toml -- \
+  --profile polyglot \
+  examples/wasm-plugin-js/build/cordis_example_wasm_plugin_js.wasm
 ```
-
-## Optional Verification Script
-
-```bash
-bash examples/wasm-plugin-js/verify.sh
-```
-
-The script exits cleanly (`0`) with a `SKIP:` message when `jco` is not installed.

@@ -76,14 +76,17 @@ fn scaffolds_rust_app_default_and_wasm_plugin_offline() {
     assert!(cargo2.contains("overflow-checks = true"));
     assert!(!cargo2.contains("regex"));
     assert!(lib2.contains("#![forbid(unsafe_code)]"));
-    assert!(lib2.contains("cordis_package_sdk::prelude::*"));
-    assert!(lib2.contains("plugin!(PluginConfig, apply)"));
+    assert!(lib2.contains("CordisPluginV2"));
+    assert!(lib2.contains("export_plugin_v2!"));
     assert!(lib2.contains("postcard::from_bytes"));
     assert!(lib2.contains("my-plugin"));
+    assert!(r2.cwd.join("my-plugin/tests/plugin_tests.rs").is_file());
     assert!(tc2.contains("wasm32-wasip2"));
     assert!(yml2.contains("- id: my-plugin"));
     assert!(yml2.contains("name: ./target/wasm32-wasip2/release/my_plugin.wasm"));
     assert!(yml2.contains("source: ."));
+    assert!(yml2.contains("toolchain: rust"));
+    assert!(yml2.contains("profile: standard"));
     assert!(yml2.contains("cordis dev"));
     assert!(yml2.contains("cordis build"));
     assert!(yml2.contains("cordis keygen"));
@@ -161,18 +164,56 @@ fn public_helpers_and_postcard_round_trip() {
 fn scaffolds_all_non_rust_wasm_language_templates_with_exact_wit_parity() {
     let canonical_wit = std::fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../cordis-package-wasm/wit/cordis-plugin.wit"),
+            .join("../cordis-package-wasm/wit/v0_2_0/cordis-plugin.wit"),
     )
-    .expect("read canonical cordis-plugin.wit");
+    .expect("read canonical v0.2.0 cordis-plugin.wit");
 
-    let cases: &[(&str, &str, &str)] = &[
-        ("wasm-plugin-c", "my-c-plugin", "src/plugin.c"),
-        ("wasm-plugin-go", "my-go-plugin", "main.go"),
-        ("wasm-plugin-python", "my-py-plugin", "app.py"),
-        ("wasm-plugin-js", "my-js-plugin", "src/plugin.js"),
+    let cases: &[(&str, &str, &str, &str, &str)] = &[
+        (
+            "wasm-plugin-c",
+            "my-c-plugin",
+            "src/plugin.c",
+            "c",
+            "standard",
+        ),
+        (
+            "wasm-plugin-cpp",
+            "my-cpp-plugin",
+            "src/plugin.cpp",
+            "cpp",
+            "standard",
+        ),
+        (
+            "wasm-plugin-go",
+            "my-go-plugin",
+            "main.go",
+            "go",
+            "standard",
+        ),
+        (
+            "wasm-plugin-python",
+            "my-py-plugin",
+            "app.py",
+            "python",
+            "polyglot",
+        ),
+        (
+            "wasm-plugin-js",
+            "my-js-plugin",
+            "src/plugin.js",
+            "js",
+            "polyglot",
+        ),
+        (
+            "wasm-plugin-ts",
+            "my-ts-plugin",
+            "src/plugin.ts",
+            "ts",
+            "polyglot",
+        ),
     ];
 
-    for &(template, project, guest_file) in cases {
+    for &(template, project, guest_file, toolchain, profile) in cases {
         let crate_ident = project.replace('-', "_");
 
         // 1. --dry-run lists planned files without writing to disk
@@ -197,19 +238,34 @@ fn scaffolds_all_non_rust_wasm_language_templates_with_exact_wit_parity() {
             .expect("read scaffolded wit/cordis-plugin.wit");
         assert_eq!(
             wit, canonical_wit,
-            "template {template} wit/cordis-plugin.wit must match canonical host WIT"
+            "template {template} wit/cordis-plugin.wit must match canonical v0.2.0 host WIT"
         );
+        assert!(wit.contains("package cordis:plugin@0.2.0;"));
 
         let guest_src = std::fs::read_to_string(res.cwd.join(project).join(guest_file))
             .expect("read scaffolded guest source");
         assert!(guest_src.contains(project));
         assert!(!guest_src.contains("{{project_name}}"));
         assert!(!guest_src.contains("{{crate_name}}"));
+        if template == "wasm-plugin-go" {
+            assert!(
+                guest_src.contains(&format!(
+                    "\"{project}/internal/gen/cordis/plugin/lifecycle\""
+                )),
+                "Go template must import generated bindings from module path {project}"
+            );
+        }
+        if template == "wasm-plugin-ts" {
+            assert!(res.cwd.join(project).join("tsconfig.json").is_file());
+        }
 
         let yml = std::fs::read_to_string(res.cwd.join(project).join("cordis.yml"))
             .expect("read scaffolded cordis.yml");
         assert!(yml.contains(&format!("- id: {project}")));
         assert!(yml.contains(&format!("./build/{crate_ident}.wasm")));
+        assert!(yml.contains("source: ."));
+        assert!(yml.contains(&format!("toolchain: {toolchain}")));
+        assert!(yml.contains(&format!("profile: {profile}")));
         assert!(yml.contains(&format!(
             "cordis sign-wasm ./build/{crate_ident}.wasm --key ./cordis.ml-dsa-65.sk --plugin-name {project}"
         )));
@@ -219,6 +275,8 @@ fn scaffolds_all_non_rust_wasm_language_templates_with_exact_wit_parity() {
 
         let readme = std::fs::read_to_string(res.cwd.join(project).join("README.md"))
             .expect("read scaffolded README.md");
+        assert!(readme.contains("cordis dev"));
+        assert!(readme.contains("cordis build"));
         assert!(readme.contains(&format!(
             "cordis sign-wasm ./build/{crate_ident}.wasm --key ./cordis.ml-dsa-65.sk --plugin-name {project}"
         )));
@@ -226,6 +284,8 @@ fn scaffolds_all_non_rust_wasm_language_templates_with_exact_wit_parity() {
             "cordis verify-wasm ./build/{crate_ident}.wasm --trust-key ./cordis.ml-dsa-65.pk --plugin-name {project}"
         )));
         assert!(readme.contains("postcard"));
+        assert!(res.stdout.contains("  cordis dev"));
+        assert!(res.stdout.contains("  cordis build"));
         assert!(res.stdout.contains(&format!(
             "cordis sign-wasm ./build/{crate_ident}.wasm --key ./cordis.ml-dsa-65.sk --plugin-name {project}"
         )));

@@ -1,8 +1,8 @@
 /*
- * Minimal C WebAssembly Component Model plugin for Cordis (`cordis:plugin@0.1.0`).
+ * Minimal C WebAssembly Component Model plugin for Cordis (`cordis:plugin@0.2.0`).
  *
- * Uses compact binary `postcard` framing (varint length-prefixed UTF-8 strings +
- * unsigned LEB128 varint u32) across the WIT boundary — never JSON.
+ * Reads typed `config-entry` values directly during `lifecycle.init` and uses
+ * compact binary `postcard` framing for custom event payloads — never JSON.
  */
 
 #include <stdbool.h>
@@ -79,40 +79,47 @@ static bool write_postcard_string(uint8_t *buf, size_t cap, size_t *offset, cons
     return true;
 }
 
-static void trim_ascii_whitespace(const char *src, char *dst, size_t dst_cap, const char *fallback) {
-    while (*src == ' ' || *src == '\t' || *src == '\r' || *src == '\n') {
-        src++;
+static void trim_ascii_slice(const uint8_t *src, size_t len, char *dst, size_t dst_cap, const char *fallback) {
+    size_t start = 0;
+    while (start < len && (src[start] == ' ' || src[start] == '\t' ||
+                           src[start] == '\r' || src[start] == '\n')) {
+        start++;
     }
-    size_t len = strlen(src);
-    while (len > 0 && (src[len - 1] == ' ' || src[len - 1] == '\t' ||
-                       src[len - 1] == '\r' || src[len - 1] == '\n')) {
+    while (len > start && (src[len - 1] == ' ' || src[len - 1] == '\t' ||
+                           src[len - 1] == '\r' || src[len - 1] == '\n')) {
         len--;
     }
-    if (len == 0) {
+    size_t trimmed_len = len - start;
+    if (trimmed_len == 0) {
         strncpy(dst, fallback, dst_cap - 1);
         dst[dst_cap - 1] = '\0';
         return;
     }
-    if (len >= dst_cap) {
-        len = dst_cap - 1;
+    if (trimmed_len >= dst_cap) {
+        trimmed_len = dst_cap - 1;
     }
-    memcpy(dst, src, len);
-    dst[len] = '\0';
+    memcpy(dst, src + start, trimmed_len);
+    dst[trimmed_len] = '\0';
 }
 
 bool exports_cordis_plugin_lifecycle_init(
-    plugin_list_u8_t *config,
+    cordis_plugin_lifecycle_list_config_entry_t *config,
     plugin_list_u8_t *ret,
     plugin_string_t *err
 ) {
-    size_t offset = 0;
-    char raw_greeting[MAX_TEXT_LEN];
-    if (config->len > 0 && read_postcard_string(config->ptr, config->len, &offset, raw_greeting, sizeof(raw_greeting))) {
-        trim_ascii_whitespace(raw_greeting, g_greeting, sizeof(g_greeting), "Hello");
-    } else {
-        strncpy(g_greeting, "Hello", sizeof(g_greeting) - 1);
-        g_greeting[sizeof(g_greeting) - 1] = '\0';
+    strncpy(g_greeting, "Hello", sizeof(g_greeting) - 1);
+    g_greeting[sizeof(g_greeting) - 1] = '\0';
+
+    for (size_t i = 0; i < config->len; i++) {
+        const cordis_plugin_types_config_entry_t *entry = &config->ptr[i];
+        if (entry->key.len == 8 && memcmp(entry->key.ptr, "greeting", 8) == 0 &&
+            entry->value.tag == CORDIS_PLUGIN_TYPES_CONFIG_VALUE_STRING_VAL) {
+            const plugin_string_t *val = &entry->value.val.string_val;
+            trim_ascii_slice(val->ptr, val->len, g_greeting, sizeof(g_greeting), "Hello");
+            break;
+        }
     }
+
     ret->ptr = NULL;
     ret->len = 0;
     (void)err;
@@ -136,7 +143,7 @@ bool exports_cordis_plugin_lifecycle_on_event(
         }
 
         char clean_name[MAX_TEXT_LEN];
-        trim_ascii_whitespace(raw_name, clean_name, sizeof(clean_name), "world");
+        trim_ascii_slice((const uint8_t *)raw_name, strlen(raw_name), clean_name, sizeof(clean_name), "world");
 
         char greeting_out[MAX_TEXT_LEN * 2];
         size_t g_len = strlen(g_greeting);
@@ -184,6 +191,64 @@ bool exports_cordis_plugin_lifecycle_on_event(
 
     ret->ptr = NULL;
     ret->len = 0;
+    return true;
+}
+
+bool exports_cordis_plugin_lifecycle_on_http_request(
+    plugin_string_t *event_name,
+    cordis_plugin_types_http_request_envelope_t *request,
+    cordis_plugin_types_http_response_envelope_t *ret,
+    plugin_string_t *err
+) {
+    (void)event_name;
+    (void)request;
+    (void)err;
+    ret->status = 404;
+    plugin_string_dup(&ret->status_text, "Not Found");
+    ret->headers.ptr = NULL;
+    ret->headers.len = 0;
+    ret->body.ptr = NULL;
+    ret->body.len = 0;
+    return true;
+}
+
+bool exports_cordis_plugin_lifecycle_on_fs_watch(
+    plugin_string_t *event_name,
+    cordis_plugin_fs_watch_event_t *event,
+    plugin_string_t *err
+) {
+    (void)event_name;
+    (void)event;
+    (void)err;
+    return true;
+}
+
+bool exports_cordis_plugin_lifecycle_on_ssr_head(
+    plugin_string_t *event_name,
+    cordis_plugin_ssr_page_info_t *page,
+    cordis_plugin_lifecycle_list_head_element_t *ret,
+    plugin_string_t *err
+) {
+    (void)event_name;
+    (void)page;
+    (void)err;
+    ret->ptr = NULL;
+    ret->len = 0;
+    return true;
+}
+
+bool exports_cordis_plugin_lifecycle_on_ssr_slot(
+    plugin_string_t *event_name,
+    plugin_string_t *slot_name,
+    cordis_plugin_lifecycle_list_config_entry_t *props,
+    plugin_string_t *ret,
+    plugin_string_t *err
+) {
+    (void)event_name;
+    (void)slot_name;
+    (void)props;
+    (void)err;
+    plugin_string_dup(ret, "");
     return true;
 }
 

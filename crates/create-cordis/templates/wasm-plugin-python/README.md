@@ -1,33 +1,34 @@
 # {{project_name}}
 
-Minimal Python WebAssembly Component Model plugin (`cordis:plugin@0.1.0`) targeting WASI Preview 2 via [`componentize-py`](https://github.com/bytecodealliance/componentize-py) with binary `postcard` framing (zero JSON across the WIT boundary).
+Minimal Python WebAssembly Component Model plugin (`cordis:plugin@0.2.0`) targeting WASI Preview 2 via [`componentize-py`](https://github.com/bytecodealliance/componentize-py) with typed `config-entry` configuration and binary `postcard` event framing (zero JSON across the WIT boundary).
 
 ## Prerequisites
 
 - Python `>=3.11` and `componentize-py` (`pip install componentize-py`)
-- `cordis` CLI (`cordis keygen`, `cordis sign-wasm`, `cordis verify-wasm`, `cordis run`)
+- `cordis` CLI (`cordis dev`, `cordis build`, `cordis keygen`, `cordis sign-wasm`, `cordis verify-wasm`, `cordis run`)
 
-## Binary `postcard` Contract
+## Typed `0.2.0` Config & Binary `postcard` Events
 
-All payloads crossing `cordis:plugin@0.1.0` use compact binary `postcard` encoding (never JSON):
+- `lifecycle.init` receives typed `list<config-entry>` records directly from `cordis.yml` (no manual config deserialization).
+- Custom events (`lifecycle.on-event`, `service.call`, `events.emit`) use compact binary `postcard` encoding (never JSON):
+  - `PluginRequest { name: String, count: u32 }`
+  - `PluginResponse { greeting: String, count: u32, plugin: String }`
 
-- `PluginConfig { greeting: String }`
-- `PluginRequest { name: String, count: u32 }`
-- `PluginResponse { greeting: String, count: u32, plugin: String }`
-
-## Build, Sign, and Run
+## Develop, Build, Sign, and Run
 
 ```bash
-# 1. Generate Python WIT bindings (optional for type checking) and compile to a WASI Preview 2 component
+# 1. Live-reload development with ephemeral ML-DSA-65 dev signing
+cordis dev
+
+# 2. Signed production build and strict verification run
+cordis keygen
+cordis build --release --sign-key ./cordis.ml-dsa-65.sk
+cordis run --trust-key ./cordis.ml-dsa-65.pk
+
+# 3. Or build and sign manually with componentize-py
 mkdir -p build
 componentize-py -d wit -w plugin bindings .
 componentize-py -d wit -w plugin componentize app -o ./build/{{crate_name}}.wasm
-
-# 2. Generate an ML-DSA-65 signing keypair and sign the .wasm component
-cordis keygen
 cordis sign-wasm ./build/{{crate_name}}.wasm --key ./cordis.ml-dsa-65.sk --plugin-name {{project_name}}
 cordis verify-wasm ./build/{{crate_name}}.wasm --trust-key ./cordis.ml-dsa-65.pk --plugin-name {{project_name}}
-
-# 3. Run under strict ML-DSA-65 verification
-cordis run --trust-key ./cordis.ml-dsa-65.pk
 ```

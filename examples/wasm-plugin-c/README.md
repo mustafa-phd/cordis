@@ -1,45 +1,38 @@
-# C WebAssembly Component Model Plugin Example (`cordis:plugin@0.1.0`)
+# Cordis C WebAssembly Plugin Example
 
-A standalone C WebAssembly Component Model plugin targeting WASI Preview 2 (`wasm32-wasip2`) with `wit-bindgen` and `wasi-sdk`. It mirrors the `PluginConfig`, `PluginRequest`, and `PluginResponse` binary `postcard` contract from [`examples/wasm-plugin`](../wasm-plugin) with zero JSON across the WIT boundary.
+A minimal **C** WebAssembly Component Model plugin implementing the `cordis:plugin@0.2.0` WIT world (`wit/cordis-plugin.wit`).
 
-Cordis enforces a **WASM-only plugin policy**: external plugins must compile to WebAssembly Component Model (`.wasm`) binaries (never native `.node`, `.so`, `.dylib`, or `.dll` libraries) and are verified with FIPS 204 ML-DSA-65 + BLAKE3 under `WasmTrustPolicy::Strict`.
+It reads typed `config-entry` values directly during `lifecycle.init`, handles binary `postcard`-encoded custom event payloads (zero JSON), invokes host services, and emits a `lifecycle:disposed` event on shutdown.
 
 ## Prerequisites
 
-- [`wit-bindgen`](https://github.com/bytecodealliance/wit-bindgen) (`wit-bindgen c`)
-- [`wasi-sdk`](https://github.com/WebAssembly/wasi-sdk) (`WASI_SDK_PATH` pointing to your `wasi-sdk` installation with `wasm32-wasip2` support)
-- Cordis CLI (`cargo run --locked -p cordis-cli -- ...`)
+- [WASI SDK](https://github.com/WebAssembly/wasi-sdk) (default path `/opt/wasi-sdk`, override via `WASI_SDK_PATH`)
+- [`wit-bindgen`](https://github.com/bytecodealliance/wit-bindgen) CLI
 
 ## Build
 
 ```bash
-make -C examples/wasm-plugin-c
-# Produces: examples/wasm-plugin-c/build/cordis_example_wasm_plugin_c.wasm
+make
+# or via the Cordis polyglot CLI:
+cordis build
 ```
 
-## Sign & Verify (ML-DSA-65)
+This generates the C WIT bindings into `gen/` and compiles `build/cordis_example_wasm_plugin_c.wasm` (`wasm32-wasip2`).
+
+## Verify
 
 ```bash
-cargo run --locked -p cordis-cli -- keygen
-cargo run --locked -p cordis-cli -- sign-wasm \
-  examples/wasm-plugin-c/build/cordis_example_wasm_plugin_c.wasm \
-  --key ./cordis.ml-dsa-65.sk
-cargo run --locked -p cordis-cli -- verify-wasm \
-  examples/wasm-plugin-c/build/cordis_example_wasm_plugin_c.wasm \
-  --trust-key ./cordis.ml-dsa-65.pk
+./verify.sh
 ```
 
-## Run with `examples/wasmtime-plugin`
+`verify.sh` checks for `wit-bindgen` and `wasi-sdk`, skipping cleanly when either is not installed.
+
+## Loading in the Host
+
+Pass the compiled `.wasm` component to [`examples/wasmtime-plugin`](../wasmtime-plugin):
 
 ```bash
-CORDIS_WASM_PLUGIN_PATH=examples/wasm-plugin-c/build/cordis_example_wasm_plugin_c.wasm \
-  cargo run --manifest-path examples/wasmtime-plugin/Cargo.toml
+cargo run --manifest-path examples/wasmtime-plugin/Cargo.toml -- \
+  --profile standard \
+  examples/wasm-plugin-c/build/cordis_example_wasm_plugin_c.wasm
 ```
-
-## Optional Verification Script
-
-```bash
-bash examples/wasm-plugin-c/verify.sh
-```
-
-The script exits cleanly (`0`) with a `SKIP:` message when `wit-bindgen` or `wasi-sdk` is not installed.

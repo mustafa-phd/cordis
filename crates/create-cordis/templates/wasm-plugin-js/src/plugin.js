@@ -1,9 +1,11 @@
-// Minimal JavaScript/TypeScript WebAssembly Component Model plugin for Cordis
-// (`cordis:plugin@0.1.0`) built with `jco componentize` and binary `postcard` framing
-// (zero JSON across the WIT boundary).
+// Minimal JavaScript WebAssembly Component Model plugin for Cordis
+// (`cordis:plugin@0.2.0`) built with `jco componentize`.
+//
+// Reads typed `config-entry` values directly during `lifecycle.init` and uses
+// binary `postcard` framing for custom event payloads (zero JSON across WIT).
 
-import { call as callService } from 'cordis:plugin/service@0.1.0';
-import { emit as emitEvent } from 'cordis:plugin/events@0.1.0';
+import { call as callService } from 'cordis:plugin/service@0.2.0';
+import { emit as emitEvent } from 'cordis:plugin/events@0.2.0';
 
 const PLUGIN_NAME = '{{project_name}}';
 const MAX_U32 = 0xffff_ffff;
@@ -52,11 +54,6 @@ function decodePostcardString(bytes, offset) {
   return [decoder.decode(bytes.subarray(nextOffset, end)), end];
 }
 
-function decodePluginConfig(bytes) {
-  const [greeting] = decodePostcardString(bytes, 0);
-  return { greeting };
-}
-
 function decodePluginRequest(bytes) {
   const [name, offset] = decodePostcardString(bytes, 0);
   const [count] = decodeVarint(bytes, offset);
@@ -73,10 +70,13 @@ function encodePluginResponse(resp) {
 
 export const lifecycle = {
   init(config) {
-    if (config && config.length > 0) {
-      const parsed = decodePluginConfig(config);
-      const trimmed = parsed.greeting.trim();
-      configuredGreeting = trimmed.length > 0 ? trimmed : 'Hello';
+    configuredGreeting = 'Hello';
+    for (const entry of config ?? []) {
+      if (entry.key === 'greeting' && entry.value?.tag === 'string-val') {
+        const trimmed = entry.value.val.trim();
+        configuredGreeting = trimmed.length > 0 ? trimmed : 'Hello';
+        break;
+      }
     }
     return new Uint8Array(0);
   },
@@ -96,6 +96,25 @@ export const lifecycle = {
       return callService('greeter', 'greet', payload);
     }
     return new Uint8Array(0);
+  },
+
+  onHttpRequest(_eventName, _request) {
+    return {
+      status: 404,
+      statusText: 'Not Found',
+      headers: [],
+      body: new Uint8Array(0),
+    };
+  },
+
+  onFsWatch(_eventName, _event) {},
+
+  onSsrHead(_eventName, _page) {
+    return [];
+  },
+
+  onSsrSlot(_eventName, _slotName, _props) {
+    return '';
   },
 
   dispose() {

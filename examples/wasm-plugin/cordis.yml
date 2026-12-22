@@ -1,8 +1,11 @@
-# Cordis configuration for cordis-example-wasm-plugin (cordis:plugin@0.1.0)
+# Cordis configuration for cordis-example-wasm-plugin (cordis:plugin@0.2.0)
 # Build the WebAssembly component first:
 #   cargo build --manifest-path examples/wasm-plugin/Cargo.toml --target wasm32-wasip2 --release
 # Then validate with `cordis check`, diagnose with `cordis doctor`, and run with `cordis run`.
 - id: cordis-example-wasm-plugin
   name: ./target/wasm32-wasip2/release/cordis_example_wasm_plugin.wasm
+  source: .
+  toolchain: rust
+  profile: standard
   config:
     greeting: Hello

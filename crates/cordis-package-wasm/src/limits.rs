@@ -83,6 +83,10 @@ pub const DEFAULT_MAX_WASM_STACK_BYTES: usize = 512 * 1024;
 /// Default maximum `.wasm` module file size in bytes accepted by the loader (32 MiB).
 #[cfg(not(target_arch = "wasm32"))]
 pub const DEFAULT_MAX_WASM_MODULE_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum `.wasm` module file size in bytes for [`WasmResourceProfile::Polyglot`] (64 MiB),
+/// accommodating larger CPython and SpiderMonkey WebAssembly components.
+#[cfg(not(target_arch = "wasm32"))]
+pub const POLYGLOT_MAX_WASM_MODULE_BYTES: usize = 64 * 1024 * 1024;
 /// Default maximum detached `.wasm.sig` signature sidecar size in bytes (64 KiB).
 #[cfg(not(target_arch = "wasm32"))]
 pub const DEFAULT_MAX_SIGNATURE_BYTES: usize = 64 * 1024;
@@ -269,6 +273,7 @@ impl WasmResourceLimits {
         let (
             max_memory_bytes,
             max_wasm_stack_bytes,
+            max_wasm_module_bytes,
             max_table_elements,
             max_instances,
             max_tables,
@@ -279,6 +284,7 @@ impl WasmResourceLimits {
             WasmResourceProfile::Minimal => (
                 16 * 1024 * 1024,
                 DEFAULT_MAX_WASM_STACK_BYTES,
+                DEFAULT_MAX_WASM_MODULE_BYTES,
                 10_000,
                 10,
                 10,
@@ -289,6 +295,7 @@ impl WasmResourceLimits {
             WasmResourceProfile::Standard => (
                 64 * 1024 * 1024,
                 1024 * 1024,
+                DEFAULT_MAX_WASM_MODULE_BYTES,
                 50_000,
                 32,
                 32,
@@ -299,6 +306,7 @@ impl WasmResourceLimits {
             WasmResourceProfile::Polyglot => (
                 256 * 1024 * 1024,
                 2 * 1024 * 1024,
+                POLYGLOT_MAX_WASM_MODULE_BYTES,
                 200_000,
                 64,
                 64,
@@ -310,7 +318,7 @@ impl WasmResourceLimits {
         Self {
             max_memory_bytes,
             max_wasm_stack_bytes,
-            max_wasm_module_bytes: DEFAULT_MAX_WASM_MODULE_BYTES,
+            max_wasm_module_bytes,
             max_signature_bytes: DEFAULT_MAX_SIGNATURE_BYTES,
             max_payload_bytes: DEFAULT_MAX_PAYLOAD_BYTES,
             max_stdio_bytes: DEFAULT_MAX_STDIO_BYTES,
