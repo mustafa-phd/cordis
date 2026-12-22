@@ -1,12 +1,9 @@
 #![cfg(all(feature = "memory", not(target_arch = "wasm32")))]
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use cordis_fs::memory::{MemoryFs, MemoryTree};
-use cordis_fs::{FsError, FsErrorCode, FsProvider, ReadOptions, TransferOptions, bytes_stream};
-use futures_util::stream;
-use tokio::sync::Notify;
+use cordis_fs::{FsErrorCode, FsProvider, TransferOptions, bytes_stream};
 use url::Url;
 
 fn mem_url(path: &str) -> Url {
@@ -14,7 +11,7 @@ fn mem_url(path: &str) -> Url {
 }
 
 #[tokio::test]
-async fn memory_quota_max_entries_enforced_across_mkdir_write_copy_populate() {
+async fn memory_quota_max_entries_enforced_across_mkdir_write_populate() {
     let mem = MemoryFs::new().with_max_entries(4);
 
     // 1. mkdir creates 1 entry (total = 1)
@@ -29,10 +26,14 @@ async fn memory_quota_max_entries_enforced_across_mkdir_write_copy_populate() {
     .await
     .unwrap();
 
-    // 3. copy creates 1 entry (total = 3)
-    mem.copy(mem_url("/d1/a.txt"), mem_url("/d1/b.txt"), false, false)
-        .await
-        .unwrap();
+    // 3. write creates 1 entry (total = 3)
+    mem.write(
+        mem_url("/d1/b.txt"),
+        bytes_stream(b"beta".to_vec()),
+        TransferOptions::default(),
+    )
+    .await
+    .unwrap();
 
     // 4. recursive mkdir needing 2 new entries exceeds limit of 4 -> atomic rejection.
     let err = mem.mkdir(mem_url("/p1/p2"), true).await.unwrap_err();
@@ -51,7 +52,7 @@ async fn memory_quota_max_entries_enforced_across_mkdir_write_copy_populate() {
     .await
     .unwrap();
 
-    // 6. At full entry quota: mkdir, write (new), and copy (new) all fail with Unknown.
+    // 6. At full entry quota: mkdir and write (new) fail with Unknown.
     assert_eq!(
         mem.mkdir(mem_url("/d2"), false).await.unwrap_err().code,
         FsErrorCode::Unknown
@@ -65,13 +66,6 @@ async fn memory_quota_max_entries_enforced_across_mkdir_write_copy_populate() {
         .await
         .unwrap_err()
         .code,
-        FsErrorCode::Unknown
-    );
-    assert_eq!(
-        mem.copy(mem_url("/d1/a.txt"), mem_url("/d1/e.txt"), false, false)
-            .await
-            .unwrap_err()
-            .code,
         FsErrorCode::Unknown
     );
 
@@ -97,242 +91,6 @@ async fn memory_quota_max_entries_enforced_across_mkdir_write_copy_populate() {
     let mut single = BTreeMap::new();
     single.insert("ok.txt".to_string(), MemoryTree::bytes(b"ok".to_vec()));
     mem.populate("memory://test/", &single).unwrap();
-}
-
-#[tokio::test]
-async fn memory_quota_max_segment_bytes_and_max_path_depth_enforced() {
-    let mem = MemoryFs::new()
-        .with_max_segment_bytes(8)
-        .with_max_path_depth(3);
-
-    // Segment exceeding 8 bytes (ASCII and UTF-8) rejected across operations.
-    let long_seg = mem_url("/123456789");
-    let utf8_long = mem_url("/ééééé"); // 10 UTF-8 bytes
-    for bad in [&long_seg, &utf8_long] {
-        assert_eq!(
-            mem.mkdir(bad.clone(), false).await.unwrap_err().code,
-            FsErrorCode::InvalidPath
-        );
-        assert_eq!(
-            mem.write(
-                bad.clone(),
-                bytes_stream(b"x".to_vec()),
-                TransferOptions::default(),
-            )
-            .await
-            .unwrap_err()
-            .code,
-            FsErrorCode::InvalidPath
-        );
-        assert_eq!(
-            mem.stat(bad.clone(), false).await.unwrap_err().code,
-            FsErrorCode::InvalidPath
-        );
-        assert_eq!(
-            mem.read(bad.clone(), ReadOptions::default())
-                .await
-                .err()
-                .unwrap()
-                .code,
-            FsErrorCode::InvalidPath
-        );
-    }
-
-    // Valid 8-byte segment at depth 3 succeeds.
-    mem.mkdir(mem_url("/a/b"), true).await.unwrap();
-    mem.write(
-        mem_url("/a/b/12345678"),
-        bytes_stream(b"ok".to_vec()),
-        TransferOptions::default(),
-    )
-    .await
-    .unwrap();
-
-    // Copy to oversized segment or excessive depth rejected.
-    assert_eq!(
-        mem.copy(
-            mem_url("/a/b/12345678"),
-            mem_url("/a/b/123456789"),
-            false,
-            false,
-        )
-        .await
-        .unwrap_err()
-        .code,
-        FsErrorCode::InvalidPath
-    );
-    assert_eq!(
-        mem.copy(mem_url("/a/b/12345678"), mem_url("/a/b/c/d"), false, false,)
-            .await
-            .unwrap_err()
-            .code,
-        FsErrorCode::InvalidPath
-    );
-
-    // Depth exceeding 3 rejected across mkdir, write, populate.
-    assert_eq!(
-        mem.mkdir(mem_url("/d1/d2/d3/d4"), true)
-            .await
-            .unwrap_err()
-            .code,
-        FsErrorCode::InvalidPath
-    );
-    assert_eq!(
-        mem.write(
-            mem_url("/d1/d2/d3/d4"),
-            bytes_stream(b"too-deep".to_vec()),
-            TransferOptions::default(),
-        )
-        .await
-        .unwrap_err()
-        .code,
-        FsErrorCode::InvalidPath
-    );
-
-    // Populate rejecting oversized segment name inside nested tree.
-    let mut bad_seg_tree = BTreeMap::new();
-    bad_seg_tree.insert("123456789".to_string(), MemoryTree::bytes(b"x".to_vec()));
-    assert_eq!(
-        mem.populate("memory://test/a", &bad_seg_tree)
-            .unwrap_err()
-            .code,
-        FsErrorCode::InvalidPath
-    );
-
-    // Populate rejecting excessive depth inside nested tree.
-    let mut deep_leaf = BTreeMap::new();
-    deep_leaf.insert("leaf".to_string(), MemoryTree::bytes(b"x".to_vec()));
-    let mut deep_mid = BTreeMap::new();
-    deep_mid.insert("c".to_string(), MemoryTree::dir(deep_leaf));
-    assert_eq!(
-        mem.populate("memory://test/a/b", &deep_mid)
-            .unwrap_err()
-            .code,
-        FsErrorCode::InvalidPath
-    );
-}
-
-#[tokio::test]
-async fn memory_concurrent_writes_enforce_atomic_in_flight_budget_and_release_on_abort() {
-    let max_total = 4096usize;
-    let mem = Arc::new(MemoryFs::new().with_max_total_bytes(max_total));
-
-    // Part 1: Aborted / dropped stream releases its in-flight reservation via RAII drop guard.
-    let started = Arc::new(Notify::new());
-    let gate = Arc::new(Notify::new());
-    let started_clone = Arc::clone(&started);
-    let gate_clone = Arc::clone(&gate);
-
-    let stalled_stream = Box::pin(stream::unfold(0u8, move |step| {
-        let started = Arc::clone(&started_clone);
-        let gate = Arc::clone(&gate_clone);
-        async move {
-            match step {
-                0 => Some((Ok(vec![b'a'; 2048]), 1)),
-                1 => {
-                    started.notify_one();
-                    gate.notified().await;
-                    Some((Ok(vec![b'b'; 512]), 2))
-                }
-                _ => None,
-            }
-        }
-    }));
-
-    let mem_stalled = Arc::clone(&mem);
-    let handle = tokio::spawn(async move {
-        mem_stalled
-            .write(
-                mem_url("/stalled.bin"),
-                stalled_stream,
-                TransferOptions::default(),
-            )
-            .await
-    });
-
-    started.notified().await;
-
-    // While 2048 bytes are reserved in-flight, a 3000-byte write must fail with Unknown (quota).
-    let err = mem
-        .write(
-            mem_url("/too_big_now.bin"),
-            bytes_stream(vec![b'x'; 3000]),
-            TransferOptions::default(),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(err.code, FsErrorCode::Unknown);
-
-    // Abort the stalled write task so its ReservationGuard drops.
-    handle.abort();
-    let _ = handle.await;
-
-    // Also verify an error-yielding stream releases its in-flight reservation cleanly.
-    let err_stream = Box::pin(stream::iter(vec![
-        Ok(vec![b'e'; 1024]),
-        Err(FsError::new(
-            FsErrorCode::Unknown,
-            None,
-            "simulated stream error",
-        )),
-    ]));
-    let err = mem
-        .write(mem_url("/err.bin"), err_stream, TransferOptions::default())
-        .await
-        .unwrap_err();
-    assert_eq!(err.code, FsErrorCode::Unknown);
-
-    // Now the 3000-byte write succeeds because reservations were released.
-    mem.write(
-        mem_url("/fits_now.bin"),
-        bytes_stream(vec![b'z'; 3000]),
-        TransferOptions::default(),
-    )
-    .await
-    .unwrap();
-
-    // Clean up for Part 2.
-    mem.remove(mem_url("/fits_now.bin"), false).await.unwrap();
-
-    // Part 2: Concurrent multi-chunk writers stress test.
-    let mut tasks = Vec::new();
-    for i in 0..16usize {
-        let mem_task = Arc::clone(&mem);
-        tasks.push(tokio::spawn(async move {
-            // Each writer streams 4 chunks of 256 bytes = 1024 bytes total.
-            // 16 * 1024 = 16384 > 4096, so at most 4 can commit concurrently.
-            let chunk_stream = Box::pin(stream::unfold(0usize, move |idx| async move {
-                if idx < 4 {
-                    tokio::task::yield_now().await;
-                    Some((Ok(vec![(i & 0xff) as u8; 256]), idx + 1))
-                } else {
-                    None
-                }
-            }));
-            mem_task
-                .write(
-                    mem_url(&format!("/concurrent-{i}.bin")),
-                    chunk_stream,
-                    TransferOptions::default(),
-                )
-                .await
-        }));
-    }
-
-    let mut succeeded = 0usize;
-    let mut quota_exceeded = 0usize;
-    for task in tasks {
-        match task.await.expect("writer task panicked") {
-            Ok(_) => succeeded += 1,
-            Err(err) => {
-                assert_eq!(err.code, FsErrorCode::Unknown);
-                quota_exceeded += 1;
-            }
-        }
-    }
-
-    assert!((1..=4).contains(&succeeded));
-    assert_eq!(succeeded + quota_exceeded, 16);
 }
 
 #[tokio::test]
@@ -386,7 +144,7 @@ async fn memory_remove_and_rename_large_nested_subtree_o1_accounting() {
 
 #[tokio::test]
 async fn memory_populate_rejects_existing_file_ancestor_conflicts_atomically() {
-    let mem = MemoryFs::new().with_max_total_bytes(256);
+    let mem = MemoryFs::new();
 
     mem.write(
         mem_url("/existing_file"),
@@ -439,16 +197,6 @@ async fn memory_populate_rejects_existing_file_ancestor_conflicts_atomically() {
             .code,
         FsErrorCode::NotFound
     );
-
-    // Quota remains intact: removing the original file allows writing up to the full 256-byte limit.
-    mem.remove(mem_url("/existing_file"), false).await.unwrap();
-    mem.write(
-        mem_url("/full.bin"),
-        bytes_stream(vec![b'f'; 256]),
-        TransferOptions::default(),
-    )
-    .await
-    .unwrap();
 }
 
 #[tokio::test]
@@ -515,65 +263,4 @@ async fn memory_populate_rejects_same_tree_file_and_dir_conflicts_atomically() {
         mem.stat(mem_url("/dir"), false).await.unwrap_err().code,
         FsErrorCode::NotFound
     );
-}
-
-#[tokio::test]
-async fn memory_populate_shrinking_conflict_does_not_desync_budget_or_block_writes() {
-    let max_total = 200usize;
-    let mem = MemoryFs::new().with_max_total_bytes(max_total);
-
-    // Seed an existing large file and an existing file that will collide as an ancestor.
-    mem.write(
-        mem_url("/z_big.bin"),
-        bytes_stream(vec![b'z'; 100]),
-        TransferOptions::default(),
-    )
-    .await
-    .unwrap();
-    mem.write(
-        mem_url("/m_file"),
-        bytes_stream(vec![b'm'; 10]),
-        TransferOptions::default(),
-    )
-    .await
-    .unwrap();
-
-    // Projected byte_delta <= 0 (+40 for a_grow.bin, +10 for m_file/child.txt, -90 for z_big.bin).
-    let mut tree = BTreeMap::new();
-    tree.insert("a_grow.bin".to_string(), MemoryTree::bytes(vec![b'a'; 40]));
-    tree.insert(
-        "m_file/child.txt".to_string(),
-        MemoryTree::bytes(vec![b'c'; 10]),
-    );
-    tree.insert("z_big.bin".to_string(), MemoryTree::bytes(vec![b'z'; 10]));
-
-    let err = mem.populate("memory://test/", &tree).unwrap_err();
-    assert_eq!(err.code, FsErrorCode::NotADirectory);
-    assert_eq!(
-        mem.stat(mem_url("/a_grow.bin"), false)
-            .await
-            .unwrap_err()
-            .code,
-        FsErrorCode::NotFound
-    );
-
-    // Also exercise a valid shrinking populate (byte_delta < 0) to verify budget_used decrements.
-    let mut shrink_tree = BTreeMap::new();
-    shrink_tree.insert("a_grow.bin".to_string(), MemoryTree::bytes(vec![b'a'; 40]));
-    shrink_tree.insert("z_big.bin".to_string(), MemoryTree::bytes(vec![b'z'; 10]));
-    mem.populate("memory://test/", &shrink_tree).unwrap();
-
-    // Remove every stored file; budget_used must reach 0 without underflow.
-    mem.remove(mem_url("/a_grow.bin"), false).await.unwrap();
-    mem.remove(mem_url("/m_file"), false).await.unwrap();
-    mem.remove(mem_url("/z_big.bin"), false).await.unwrap();
-
-    // Writing the full max_total_bytes must succeed, proving budget_used == 0 and did not wrap.
-    mem.write(
-        mem_url("/after_cleanup.bin"),
-        bytes_stream(vec![b'w'; max_total]),
-        TransferOptions::default(),
-    )
-    .await
-    .unwrap();
 }

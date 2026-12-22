@@ -10,13 +10,11 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::{
-    AccessMode, BoxFuture, ByteStream, Capabilities, CompiledWatchFilter, ConditionalCapabilities,
-    DirEntry, DirEntryStream, EntryType, FsError, FsErrorCode, FsProvider, FsResult,
-    RangeCapability, ReadOptions, ReadResult, Stats, SupportedOps, TransferOptions, WatchDisposer,
-    Watcher, WriteResult, bytes_stream, now_millis, percent_decode_segment, resolve_path,
+    BoxFuture, ByteStream, Capabilities, CompiledWatchFilter, ConditionalCapabilities, DirEntry,
+    DirEntryStream, EntryType, FsError, FsErrorCode, FsProvider, FsResult, RangeCapability,
+    ReadOptions, ReadResult, Stats, SupportedOps, TransferOptions, WatchDisposer, Watcher,
+    WriteResult, bytes_stream, now_millis, percent_decode_segment, resolve_path,
 };
-
-pub type ClockFn = Arc<dyn Fn() -> i64 + Send + Sync>;
 
 macro_rules! items {
     ($($i:item)*) => { $($i)* };
@@ -28,7 +26,6 @@ items! {
     impl MemoryTree {
         pub fn text(s: impl Into<String>) -> Self { Self::File(s.into().into_bytes()) }
         pub fn bytes(b: impl Into<Vec<u8>>) -> Self { Self::File(b.into()) }
-        pub fn empty_dir() -> Self { Self::Dir(BTreeMap::new()) }
         pub fn dir<I: IntoIterator<Item = (K, MemoryTree)>, K: Into<String>>(e: I) -> Self { Self::Dir(e.into_iter().map(|(k, v)| (k.into(), v)).collect()) }
     }
 
@@ -47,8 +44,8 @@ items! {
         fn is_dir(&self) -> bool { self.data.is_none() }
         fn bytes(&self) -> usize { self.data.as_ref().map_or(0, Vec::len) }
         fn entry_type(&self) -> EntryType { if self.is_dir() { EntryType::Directory } else { EntryType::File } }
-        fn stats(&self, cond: bool) -> Stats {
-            Stats { entry_type: self.entry_type(), size: self.bytes() as u64, mtime_ms: self.mtime, mode: Some(self.mode), version: (!self.is_dir() && cond).then(|| self.version.clone()), dev: None, ino: None }
+        fn stats(&self) -> Stats {
+            Stats { entry_type: self.entry_type(), size: self.bytes() as u64, mtime_ms: self.mtime, mode: Some(self.mode), version: (!self.is_dir()).then(|| self.version.clone()), dev: None, ino: None }
         }
     }
 
@@ -98,7 +95,7 @@ items! {
 
     fn emit(notes: Vec<(Arc<Watcher>, Url)>) { notes.into_iter().for_each(|(w, u)| w.emit_change(u)); }
 
-    pub struct MemoryFs { capabilities: Capabilities, clock: ClockFn, quotas: Quotas, budget: Arc<AtomicUsize>, state: Arc<RwLock<State>> }
+    pub struct MemoryFs { quotas: Quotas, budget: Arc<AtomicUsize>, state: Arc<RwLock<State>> }
     impl Default for MemoryFs { fn default() -> Self { Self::new() } }
     impl MemoryFs {
         pub const DEFAULT_MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
@@ -110,20 +107,14 @@ items! {
             range: Some(RangeCapability::Signed), atomic: true, exclusive: true,
             conditional: ConditionalCapabilities { stat: true, read: true, write: true }, append: true,
         };
-        pub fn new() -> Self { Self::with_capabilities(Self::FULL_CAPABILITIES) }
-        pub fn with_capabilities(capabilities: Capabilities) -> Self {
+        pub fn new() -> Self {
             Self {
-                capabilities, clock: Arc::new(now_millis),
                 quotas: Quotas { max_file: Self::DEFAULT_MAX_FILE_BYTES, max_total: Self::DEFAULT_MAX_TOTAL_BYTES, max_entries: Self::DEFAULT_MAX_ENTRIES, max_seg: Self::DEFAULT_MAX_SEGMENT_BYTES, max_depth: Self::DEFAULT_MAX_PATH_DEPTH },
                 budget: Arc::new(AtomicUsize::new(0)), state: Arc::new(RwLock::new(State { next_sub: 1, ..Default::default() })),
             }
         }
-        pub fn with_clock(mut self, c: ClockFn) -> Self { self.clock = c; self }
         pub fn with_max_file_bytes(mut self, n: usize) -> Self { self.quotas.max_file = n; self }
-        pub fn with_max_total_bytes(mut self, n: usize) -> Self { self.quotas.max_total = n; self }
         pub fn with_max_entries(mut self, n: usize) -> Self { self.quotas.max_entries = n; self }
-        pub fn with_max_segment_bytes(mut self, n: usize) -> Self { self.quotas.max_seg = n; self }
-        pub fn with_max_path_depth(mut self, n: usize) -> Self { self.quotas.max_depth = n; self }
     }
 }
 
@@ -260,7 +251,7 @@ impl MemoryFs {
             Ok(())
         }
         collect(tree, &base, self.quotas, &mut ops)?;
-        let now = (self.clock)();
+        let now = now_millis();
         let mut st = write(&self.state);
         let (mut sim, mut bd, mut ed) = (st.roots.clone(), 0isize, 0isize);
         for (loc, data) in &ops {
@@ -311,41 +302,6 @@ impl MemoryFs {
         apply_delta(&mut st, &self.budget, bd, ed);
         Ok(())
     }
-
-    fn edit_node(
-        &self,
-        url: &Url,
-        file_only: bool,
-        f: impl FnOnce(&mut Node, &mut State, &AtomicUsize, Quotas) -> FsResult<()>,
-    ) -> FsResult<()> {
-        let loc = locate(url, self.quotas)?;
-        if file_only && (loc.trail || loc.segs.is_empty()) {
-            return Err(is_dir(url));
-        }
-        let mut st = write(&self.state);
-        st.parent_ok(&loc.root, &loc.segs, url)?;
-        let mut node = st
-            .roots
-            .get_mut(&loc.root)
-            .and_then(|t| t.remove(&loc.segs))
-            .ok_or_else(|| nf(url))?;
-        let res = if loc.trail && !node.is_dir() {
-            Err(not_dir(url))
-        } else if file_only && node.is_dir() {
-            Err(is_dir(url))
-        } else {
-            f(&mut node, &mut st, &self.budget, self.quotas)
-        };
-        st.roots
-            .get_mut(&loc.root)
-            .unwrap()
-            .insert(loc.segs.clone(), node);
-        res?;
-        let notes = notify(&mut st, &loc.root, &loc.segs, url);
-        drop(st);
-        emit(notes);
-        Ok(())
-    }
 }
 
 macro_rules! sync_ops {
@@ -358,7 +314,7 @@ macro_rules! sync_ops {
 
 impl FsProvider for MemoryFs {
     fn capabilities(&self) -> Capabilities {
-        self.capabilities
+        Self::FULL_CAPABILITIES
     }
     fn supported_ops(&self) -> SupportedOps {
         SupportedOps::WITHOUT_SYMLINKS
@@ -387,32 +343,24 @@ impl FsProvider for MemoryFs {
             let off = |i: i64| if i < 0 { len.saturating_sub(i.unsigned_abs()) } else { (i as u64).min(len) } as usize;
             let from = opts.start.map_or(0, off);
             let to = opts.end.map_or(data.len(), off).max(from);
-            Ok(ReadResult { stream: bytes_stream(data[from..to].to_vec()), version: self.capabilities.conditional.read.then(|| node.version.clone()) })
-        }
-        fn access(&self, url: Url, mode: AccessMode) -> () {
-            let loc = locate(&url, self.quotas)?;
-            let st = read(&self.state);
-            let m = if loc.segs.is_empty() && !st.roots.contains_key(&loc.root) { 0o755 } else { st.get_node(&loc, &url)?.mode };
-            let bit = match mode { AccessMode::Exists => 0, AccessMode::Read => 0o444, AccessMode::Write => 0o222, AccessMode::Execute => 0o111 };
-            if bit != 0 && (m & bit) == 0 { Err(err(FsErrorCode::PermissionDenied, &url, "permission denied")) } else { Ok(()) }
+            Ok(ReadResult { stream: bytes_stream(data[from..to].to_vec()), version: Some(node.version.clone()) })
         }
         fn set_permissions(&self, url: Url, mode: u32) -> () {
-            self.edit_node(&url, false, |n, st, _, _| { n.mode = mode & 0o7777; if !n.is_dir() { n.version = st.next_version(); } Ok(()) })
-        }
-        fn set_times(&self, url: Url, _a: Option<i64>, m: Option<i64>) -> () {
-            self.edit_node(&url, false, |n, st, _, _| { if let Some(ms) = m { n.mtime = ms; if !n.is_dir() { n.version = st.next_version(); } } Ok(()) })
-        }
-        fn set_len(&self, url: Url, size: u64) -> () {
-            let now = (self.clock)();
-            self.edit_node(&url, true, |n, st, budget, q| {
-                let nl = usize::try_from(size).map_err(|_| err(FsErrorCode::Unknown, &url, "size overflow"))?;
-                let bd = nl as isize - n.bytes() as isize;
-                check_quotas(st, q, bd, 0, Some(nl), &url)?;
-                if let Some(ref mut d) = n.data { d.resize(nl, 0); }
-                n.mtime = now; n.version = st.next_version();
-                apply_delta(st, budget, bd, 0);
+            let loc = locate(&url, self.quotas)?;
+            let mut st = write(&self.state);
+            st.parent_ok(&loc.root, &loc.segs, &url)?;
+            let mut node = st.roots.get_mut(&loc.root).and_then(|t| t.remove(&loc.segs)).ok_or_else(|| nf(&url))?;
+            let res = if loc.trail && !node.is_dir() { Err(not_dir(&url)) } else {
+                node.mode = mode & 0o7777;
+                if !node.is_dir() { node.version = st.next_version(); }
                 Ok(())
-            })
+            };
+            st.roots.get_mut(&loc.root).unwrap().insert(loc.segs.clone(), node);
+            res?;
+            let notes = notify(&mut st, &loc.root, &loc.segs, &url);
+            drop(st);
+            emit(notes);
+            Ok(())
         }
         fn rename(&self, src: Url, dest: Url) -> () {
             let (sl, dl) = (locate(&src, self.quotas)?, locate(&dest, self.quotas)?);
@@ -424,7 +372,7 @@ impl FsProvider for MemoryFs {
                 return Ok(());
             }
             if dl.segs.starts_with(&sl.segs) { return Err(FsError::invalid_path(Some(dest), "cannot rename into self")); }
-            let now = (self.clock)();
+            let now = now_millis();
             let notes = {
                 let mut st = write(&self.state);
                 st.parent_ok(&sl.root, &sl.segs, &src)?; st.parent_ok(&dl.root, &dl.segs, &dest)?;
@@ -464,7 +412,7 @@ impl FsProvider for MemoryFs {
         fn remove(&self, url: Url, recursive: bool) -> () {
             let loc = locate(&url, self.quotas)?;
             if loc.segs.is_empty() { return Err(err(FsErrorCode::PermissionDenied, &url, "cannot remove root")); }
-            let now = (self.clock)();
+            let now = now_millis();
             let notes = {
                 let mut st = write(&self.state);
                 let dir = st.get_node(&loc, &url)?.is_dir();
@@ -482,8 +430,8 @@ impl FsProvider for MemoryFs {
         fn stat(&self, url: Url, _follow: bool) -> Stats {
             let loc = locate(&url, self.quotas)?;
             let st = read(&self.state);
-            if loc.segs.is_empty() && !st.roots.contains_key(&loc.root) { return Ok(Node::dir((self.clock)()).stats(self.capabilities.conditional.stat)); }
-            Ok(st.get_node(&loc, &url)?.stats(self.capabilities.conditional.stat))
+            if loc.segs.is_empty() && !st.roots.contains_key(&loc.root) { return Ok(Node::dir(now_millis()).stats()); }
+            Ok(st.get_node(&loc, &url)?.stats())
         }
         fn readdir(&self, url: Url) -> DirEntryStream {
             let loc = locate(&url, self.quotas)?;
@@ -497,7 +445,7 @@ impl FsProvider for MemoryFs {
         }
         fn mkdir(&self, url: Url, recursive: bool) -> () {
             let loc = locate(&url, self.quotas)?;
-            let now = (self.clock)();
+            let now = now_millis();
             let notes = {
                 let mut st = write(&self.state);
                 st.root_mut(&loc.root, now);
@@ -520,30 +468,6 @@ impl FsProvider for MemoryFs {
                 for p in to_add { tree.insert(p, Node::dir(now)); }
                 apply_delta(&mut st, &self.budget, 0, ed);
                 notify(&mut st, &loc.root, &loc.segs, &url)
-            };
-            emit(notes); Ok(())
-        }
-        fn copy(&self, src: Url, dest: Url, exclusive: bool, _atomic: bool) -> () {
-            let (sl, dl) = (locate(&src, self.quotas)?, locate(&dest, self.quotas)?);
-            if sl.trail || sl.segs.is_empty() { return Err(is_dir(&src)); }
-            if dl.trail || dl.segs.is_empty() { return Err(is_dir(&dest)); }
-            let now = (self.clock)();
-            let notes = {
-                let mut st = write(&self.state);
-                let sn = st.get_node(&sl, &src)?.clone();
-                if sn.is_dir() { return Err(is_dir(&src)); }
-                st.root_mut(&dl.root, now); st.parent_ok(&dl.root, &dl.segs, &dest)?;
-                let prev = st.roots.get(&dl.root).and_then(|t| t.get(&dl.segs)).cloned();
-                if exclusive && prev.is_some() { return Err(exists(&dest)); }
-                if prev.as_ref().is_some_and(Node::is_dir) { return Err(is_dir(&dest)); }
-                let (bd, ed) = (sn.bytes() as isize - prev.as_ref().map_or(0, Node::bytes) as isize, if prev.is_some() { 0 } else { 1 });
-                check_quotas(&st, self.quotas, bd, ed, Some(sn.bytes()), &dest)?;
-                let v = st.next_version();
-                let tree = st.root_mut(&dl.root, now);
-                if prev.is_none() && let Some(p) = tree.get_mut(&dl.segs[..dl.segs.len() - 1]) { p.mtime = now; }
-                tree.insert(dl.segs.clone(), Node::file(sn.data.unwrap_or_default(), now, sn.mode, v));
-                apply_delta(&mut st, &self.budget, bd, ed);
-                notify(&mut st, &dl.root, &dl.segs, &dest)
             };
             emit(notes); Ok(())
         }
@@ -595,7 +519,7 @@ impl FsProvider for MemoryFs {
                 }
                 incoming.extend_from_slice(&c);
             }
-            let now = (self.clock)();
+            let now = now_millis();
             let (ver, notes) = {
                 let mut st = write(&self.state);
                 st.root_mut(&loc.root, now);
@@ -652,9 +576,7 @@ impl FsProvider for MemoryFs {
                 (ver, notify(&mut st, &loc.root, &loc.segs, &url))
             };
             emit(notes);
-            Ok(WriteResult {
-                version: self.capabilities.conditional.write.then_some(ver),
-            })
+            Ok(WriteResult { version: Some(ver) })
         })
     }
 

@@ -4,17 +4,14 @@
 
 #![allow(dead_code)]
 
-use std::collections::BTreeMap;
-
 use cordis_core::lock::lock;
 use futures_util::{StreamExt, future, stream};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use cordis_fs::{
-    AccessMode, BoxFuture, ByteStream, CopyOptions, DirEntryRef, DirRef, EntryType, FileRef, Fs,
-    FsError, FsErrorCode, FsResult, GlobOptions, MkdirOptions, RemoveOptions, StatOptions, Stats,
-    WalkOptions, WriteOptions,
+    BoxFuture, ByteStream, EntryType, FileRef, Fs, FsError, FsErrorCode, FsResult, MkdirOptions,
+    ReaddirEntry, RemoveOptions, StatOptions, Stats, WriteOptions,
 };
 
 /// Conditional versioning capabilities tested by the conformance suite.
@@ -117,8 +114,8 @@ impl ConformanceFixture {
         self.file(path).text(None).await.expect("read text")
     }
 
-    pub async fn list(&self, path: &str) -> Vec<DirEntryRef> {
-        self.dir(path).list().await.expect("list dir")
+    pub async fn list(&self, path: &str) -> Vec<ReaddirEntry> {
+        self.fs.readdir(self.url(path)).await.expect("list dir")
     }
 
     pub async fn names(&self, path: &str) -> Vec<(String, EntryType)> {
@@ -126,7 +123,7 @@ impl ConformanceFixture {
             .list(path)
             .await
             .into_iter()
-            .map(|e| (e.name(), e.entry_type()))
+            .map(|e| (e.name().to_owned(), e.entry_type()))
             .collect();
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         entries
@@ -149,10 +146,6 @@ impl ConformanceFixture {
         self.fs.file(self.url(path)).expect("file ref")
     }
 
-    fn dir(&self, path: &str) -> DirRef {
-        self.fs.dir(self.url(path)).expect("dir ref")
-    }
-
     async fn mkdir(&self, path: &str) {
         self.fs
             .mkdir(self.url(path), MkdirOptions::default())
@@ -171,30 +164,8 @@ impl ConformanceFixture {
             .unwrap()
     }
 
-    async fn lstat(&self, path: &str) -> Stats {
-        self.fs
-            .stat(self.url(path), StatOptions { follow: false })
-            .await
-            .unwrap()
-    }
-
-    async fn symlink(&self, target: &str, link: &str) {
-        self.fs.symlink(target, self.url(link)).await.unwrap();
-    }
-
-    async fn readlink(&self, path: &str) -> String {
-        self.fs.readlink(self.url(path)).await.unwrap()
-    }
-
     async fn rm(&self, path: &str, opts: RemoveOptions) {
         self.fs.remove(self.url(path), opts).await.unwrap();
-    }
-
-    async fn cp(&self, src: &str, dst: &str, opts: CopyOptions) {
-        self.fs
-            .copy(self.url(src), self.url(dst), opts)
-            .await
-            .unwrap();
     }
 
     async fn mv(&self, src: &str, dst: &str) {
@@ -265,13 +236,6 @@ fn rm_rec() -> RemoveOptions {
     }
 }
 
-fn cp_rec() -> CopyOptions {
-    CopyOptions {
-        recursive: true,
-        ..Default::default()
-    }
-}
-
 fn conditional_write_modes(cond: ConformanceConditional) -> Vec<WriteOptions> {
     let mut out = Vec::new();
     if cond.write {
@@ -335,39 +299,31 @@ pub async fn file_reads_and_writes_multi_chunk_content(h: &dyn ConformanceHarnes
     assert_eq!(f.file("b.bin").bytes(None).await.unwrap(), content);
 }
 
-pub async fn file_allows_one_exclusive_creator_across_write_and_copy(h: &dyn ConformanceHarness) {
+pub async fn file_allows_one_exclusive_creator_across_concurrent_writes(
+    h: &dyn ConformanceHarness,
+) {
     let f = h.setup().await;
     if !f.capabilities.exclusive {
         return;
     }
-    f.write_text("src", "copy").await;
     let dest = f.file("dest");
+    let opts = WriteOptions {
+        exclusive: true,
+        ..Default::default()
+    };
     let (r1, r2) = future::join(
-        dest.write(
-            "write",
-            WriteOptions {
-                exclusive: true,
-                ..Default::default()
-            },
-        ),
-        f.fs.copy(
-            f.url("src"),
-            dest.url().clone(),
-            CopyOptions {
-                exclusive: true,
-                ..Default::default()
-            },
-        ),
+        dest.write("first", opts.clone()),
+        dest.write("second", opts),
     )
     .await;
     match (r1, r2) {
         (Ok(_), Err(err)) => {
             assert_eq!(err.code, FsErrorCode::AlreadyExists);
-            assert_eq!(dest.text(None).await.unwrap(), "write");
+            assert_eq!(dest.text(None).await.unwrap(), "first");
         }
-        (Err(err), Ok(())) => {
+        (Err(err), Ok(_)) => {
             assert_eq!(err.code, FsErrorCode::AlreadyExists);
-            assert_eq!(dest.text(None).await.unwrap(), "copy");
+            assert_eq!(dest.text(None).await.unwrap(), "second");
         }
         (a, b) => panic!("expected exactly one winner and one AlreadyExists, got ({a:?}, {b:?})"),
     }
@@ -512,74 +468,6 @@ pub async fn atomic_keeps_previous_content_and_no_temp_file_on_stream_error(
     assert_eq!(f.names("").await, names_vec(&[("a.txt", EntryType::File)]));
 }
 
-pub async fn atomic_copies_file_and_rejects_directory_before_changing_dest(
-    h: &dyn ConformanceHarness,
-) {
-    let f = h.setup().await;
-    if !f.capabilities.atomic {
-        return;
-    }
-    f.write_text("src/a", "new").await;
-    f.write_text("dest/a", "old").await;
-    assert_code(
-        f.fs.copy(
-            f.url("src"),
-            f.url("dest"),
-            CopyOptions {
-                recursive: true,
-                atomic: true,
-                ..Default::default()
-            },
-        )
-        .await,
-        &[FsErrorCode::NotSupported],
-    );
-    assert_eq!(f.text("dest/a").await, "old");
-    f.cp(
-        "src/a",
-        "dest/a",
-        CopyOptions {
-            atomic: true,
-            ..Default::default()
-        },
-    )
-    .await;
-    assert_eq!(f.text("dest/a").await, "new");
-}
-
-pub async fn atomic_copies_link_target_only_when_dereferencing(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    if !f.capabilities.atomic || !f.capabilities.symlink || f.capabilities.windows {
-        return;
-    }
-    f.write_text("a", "data").await;
-    f.symlink("a", "link").await;
-    assert_code(
-        f.fs.copy(
-            f.url("link"),
-            f.url("b"),
-            CopyOptions {
-                atomic: true,
-                ..Default::default()
-            },
-        )
-        .await,
-        &[FsErrorCode::NotSupported],
-    );
-    assert!(!f.exists("b").await);
-    f.cp(
-        "link",
-        "b",
-        CopyOptions {
-            dereference: true,
-            atomic: true,
-            ..Default::default()
-        },
-    )
-    .await;
-    assert_eq!(f.text("b").await, "data");
-}
-
 pub async fn atomic_does_not_create_parent_directory(h: &dyn ConformanceHarness) {
     let f = h.setup().await;
     if !f.capabilities.atomic {
@@ -609,32 +497,6 @@ pub async fn atomic_fails_to_write_directory_or_trailing_separator(h: &dyn Confo
     assert_eq!(
         f.names("").await,
         names_vec(&[("dir", EntryType::Directory)])
-    );
-}
-
-pub async fn atomic_writes_through_symlinks_including_dangling(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    if !f.capabilities.atomic || !f.capabilities.symlink {
-        return;
-    }
-    f.write_text("dir/a.txt", "foo").await;
-    f.symlink("dir/a.txt", "link.txt").await;
-    f.symlink("link.txt", "chain.txt").await;
-    f.symlink("dir/new.txt", "dangling.txt").await;
-    f.file("chain.txt")
-        .write("bar", atomic_write())
-        .await
-        .unwrap();
-    f.file("dangling.txt")
-        .write("baz", atomic_write())
-        .await
-        .unwrap();
-    assert_eq!(f.text("dir/a.txt").await, "bar");
-    assert_eq!(f.text("dir/new.txt").await, "baz");
-    assert_eq!(f.lstat("link.txt").await.entry_type, EntryType::Symlink);
-    assert_eq!(
-        f.names("dir").await,
-        names_vec(&[("a.txt", EntryType::File), ("new.txt", EntryType::File)])
     );
 }
 
@@ -679,18 +541,10 @@ pub async fn conditional_reads_file_and_slices_of_version(h: &dyn ConformanceHar
     );
     assert_eq!(
         file.slice(Some(-3), None)
-            .text(Some(current.clone()))
-            .await
-            .unwrap(),
-        "789"
-    );
-    assert_eq!(
-        file.slice(Some(2), Some(8))
-            .slice(Some(-2), None)
             .text(Some(current))
             .await
             .unwrap(),
-        "67"
+        "789"
     );
 }
 
@@ -835,119 +689,23 @@ pub async fn conditional_does_not_match_version_after_rename(h: &dyn Conformance
 }
 
 // ============================================================================
-// 4. access and metadata
+// 4. metadata
 // ============================================================================
 
-pub async fn access_resolves_for_existing_entry(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    f.write_text("a.txt", "").await;
-    f.mkdir("dir").await;
-    for path in ["a.txt", "dir", "dir/"] {
-        f.fs.access(f.url(path), AccessMode::Write).await.unwrap();
-    }
-}
-
-pub async fn access_rejects_missing_entry(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    for mode in [
-        AccessMode::Exists,
-        AccessMode::Read,
-        AccessMode::Write,
-        AccessMode::Execute,
-    ] {
-        assert_code(
-            f.fs.access(f.url("missing.txt"), mode).await,
-            &[FsErrorCode::NotFound],
-        );
-    }
-}
-
-pub async fn access_checks_modes_and_set_permissions(h: &dyn ConformanceHarness) {
+pub async fn set_permissions_updates_mode_and_rejects_missing(h: &dyn ConformanceHarness) {
     let f = h.setup().await;
     let url = f.url("script.sh");
     f.write_text("script.sh", "#!/bin/sh\necho hi\n").await;
-    for mode in [AccessMode::Exists, AccessMode::Read, AccessMode::Write] {
-        f.fs.access(url.clone(), mode).await.unwrap();
-    }
     if !f.capabilities.windows {
         f.fs.set_permissions(url.clone(), 0o755).await.unwrap();
         assert_eq!(f.stat("script.sh").await.mode, Some(0o755));
-        f.fs.access(url.clone(), AccessMode::Execute).await.unwrap();
 
         f.fs.set_permissions(url.clone(), 0o444).await.unwrap();
         assert_eq!(f.stat("script.sh").await.mode, Some(0o444));
-        f.fs.access(url.clone(), AccessMode::Exists).await.unwrap();
-        f.fs.access(url.clone(), AccessMode::Read).await.unwrap();
-        assert_code(
-            f.fs.access(url.clone(), AccessMode::Write).await,
-            &[FsErrorCode::PermissionDenied],
-        );
-        assert_code(
-            f.fs.access(url.clone(), AccessMode::Execute).await,
-            &[FsErrorCode::PermissionDenied],
-        );
         f.fs.set_permissions(url, 0o644).await.unwrap();
     }
     assert_code(
         f.fs.set_permissions(f.url("missing.txt"), 0o644).await,
-        &[FsErrorCode::NotFound],
-    );
-}
-
-pub async fn set_times_updates_timestamps_without_altering_content(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    let url = f.url("timed.txt");
-    f.write_text("timed.txt", "keep-this-content").await;
-    let (atime, mtime) = (1_700_000_000_000i64, 1_700_000_123_000i64);
-    f.fs.set_times(url, Some(atime), Some(mtime)).await.unwrap();
-    assert_eq!(f.stat("timed.txt").await.mtime_ms, mtime);
-    assert_eq!(f.text("timed.txt").await, "keep-this-content");
-    assert_code(
-        f.fs.set_times(f.url("missing.txt"), Some(atime), Some(mtime))
-            .await,
-        &[FsErrorCode::NotFound],
-    );
-}
-
-pub async fn set_len_truncates_extends_and_rejects_directories(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    let url = f.url("sized.txt");
-    f.write_text("sized.txt", "hello world").await;
-    let initial_version = if f.capabilities.conditional.stat {
-        f.stat("sized.txt").await.version
-    } else {
-        None
-    };
-
-    f.fs.set_len(url.clone(), 5).await.unwrap();
-    let stats = f.stat("sized.txt").await;
-    assert_eq!(stats.size, 5);
-    assert_eq!(f.text("sized.txt").await, "hello");
-    if let Some(prev) = initial_version {
-        assert_ne!(stats.version.as_deref(), Some(prev.as_str()));
-    }
-
-    f.fs.set_len(url.clone(), 8).await.unwrap();
-    assert_eq!(f.stat("sized.txt").await.size, 8);
-    assert_eq!(
-        f.file("sized.txt").bytes(None).await.unwrap(),
-        b"hello\0\0\0"
-    );
-
-    f.fs.set_len(url, 0).await.unwrap();
-    assert_eq!(f.stat("sized.txt").await.size, 0);
-
-    f.mkdir("subdir").await;
-    assert_code(
-        f.fs.set_len(f.url("subdir"), 0).await,
-        &[FsErrorCode::IsADirectory],
-    );
-    assert_code(
-        f.fs.set_len(f.url("subdir/"), 0).await,
-        &[FsErrorCode::IsADirectory],
-    );
-    assert_code(
-        f.fs.set_len(f.url("missing.txt"), 4).await,
         &[FsErrorCode::NotFound],
     );
 }
@@ -1038,49 +796,9 @@ pub async fn list_names_types_and_locations(h: &dyn ConformanceHarness) {
         f.names("dir").await,
         names_vec(&[("a.txt", EntryType::File), ("sub", EntryType::Directory)])
     );
-    let mut urls: Vec<String> = f
-        .list("dir/")
-        .await
-        .into_iter()
-        .map(|e| e.url().as_str().to_owned())
-        .collect();
-    urls.sort();
     assert_eq!(
-        urls,
-        vec![
-            f.url("dir/a.txt").as_str().to_owned(),
-            f.url("dir/sub/").as_str().to_owned()
-        ]
-    );
-}
-
-pub async fn list_entries_of_listed_directory(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    f.write_text("dir/a.txt", "foo").await;
-    f.write_text("dir/sub/b.txt", "bar").await;
-    let mut contents = BTreeMap::new();
-    let mut stream = f
-        .dir("dir")
-        .walk(WalkOptions {
-            include_dirs: false,
-            ..WalkOptions::default()
-        })
-        .unwrap();
-    while let Some(item) = stream.next().await {
-        let entry = item.unwrap();
-        if entry.is_file() {
-            contents.insert(
-                entry.relative_path,
-                f.fs.file(entry.url).unwrap().text(None).await.unwrap(),
-            );
-        }
-    }
-    assert_eq!(
-        contents,
-        BTreeMap::from([
-            ("a.txt".to_owned(), "foo".to_owned()),
-            ("sub/b.txt".to_owned(), "bar".to_owned())
-        ])
+        f.names("dir/").await,
+        names_vec(&[("a.txt", EntryType::File), ("sub", EntryType::Directory)])
     );
 }
 
@@ -1096,25 +814,18 @@ pub async fn list_entry_with_url_special_characters(h: &dyn ConformanceHarness) 
     let entries = f.list("dir").await;
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].name(), "a #%b.txt");
-    assert_eq!(
-        f.fs.file(entries[0].url().clone())
-            .unwrap()
-            .text(None)
-            .await
-            .unwrap(),
-        "foo"
-    );
+    assert_eq!(f.text("dir/a%20%23%25b.txt").await, "foo");
 }
 
 pub async fn list_fails_on_file_or_missing_location(h: &dyn ConformanceHarness) {
     let f = h.setup().await;
     f.write_text("a.txt", "").await;
     assert_code(
-        f.dir("a.txt").list().await.map(|_| ()),
+        f.fs.readdir(f.url("a.txt")).await.map(|_| ()),
         &[FsErrorCode::NotADirectory],
     );
     assert_code(
-        f.dir("missing").list().await.map(|_| ()),
+        f.fs.readdir(f.url("missing")).await.map(|_| ()),
         &[FsErrorCode::NotFound],
     );
 }
@@ -1367,502 +1078,7 @@ pub async fn remove_fails_on_missing_unless_forced(h: &dyn ConformanceHarness) {
 }
 
 // ============================================================================
-// 11. copy
-// ============================================================================
-
-pub async fn copy_file_and_replace_existing(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    f.write_text("a.txt", "foo").await;
-    f.cp("a.txt", "b.txt", CopyOptions::default()).await;
-    assert_eq!(f.text("b.txt").await, "foo");
-    f.write_text("a.txt", "bar").await;
-    f.cp("a.txt", "b.txt", CopyOptions::default()).await;
-    assert_eq!(f.text("b.txt").await, "bar");
-    assert_eq!(f.text("a.txt").await, "bar");
-}
-
-pub async fn copy_keeps_existing_file_with_exclusive(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    if !f.capabilities.exclusive {
-        return;
-    }
-    f.write_text("a.txt", "foo").await;
-    f.write_text("b.txt", "bar").await;
-    let opts = CopyOptions {
-        exclusive: true,
-        ..Default::default()
-    };
-    assert_code(
-        f.fs.copy(f.url("a.txt"), f.url("b.txt"), opts).await,
-        &[FsErrorCode::AlreadyExists],
-    );
-    assert_eq!(f.text("b.txt").await, "bar");
-    f.cp("a.txt", "c.txt", opts).await;
-    assert_eq!(f.text("c.txt").await, "foo");
-}
-
-pub async fn copy_directory_recursively(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    f.write_text("src/a.txt", "foo").await;
-    f.write_text("src/sub/b.txt", "bar").await;
-    f.mkdir("src/empty").await;
-    assert_code(
-        f.fs.copy(f.url("src"), f.url("dest"), CopyOptions::default())
-            .await,
-        &[FsErrorCode::IsADirectory],
-    );
-    assert!(!f.exists("dest").await);
-    f.cp("src", "dest", cp_rec()).await;
-    assert_eq!(
-        f.names("dest").await,
-        names_vec(&[
-            ("a.txt", EntryType::File),
-            ("empty", EntryType::Directory),
-            ("sub", EntryType::Directory)
-        ])
-    );
-    assert_eq!(f.text("dest/a.txt").await, "foo");
-    assert_eq!(f.text("dest/sub/b.txt").await, "bar");
-    assert_eq!(f.text("src/a.txt").await, "foo");
-}
-
-pub async fn copy_merges_directory_into_existing(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    f.write_text("src/a.txt", "foo").await;
-    f.write_text("src/sub/b.txt", "bar").await;
-    f.write_text("dest/a.txt", "old").await;
-    f.write_text("dest/sub/c.txt", "baz").await;
-    f.cp("src", "dest", cp_rec()).await;
-    assert_eq!(f.text("dest/a.txt").await, "foo");
-    assert_eq!(f.text("dest/sub/b.txt").await, "bar");
-    assert_eq!(f.text("dest/sub/c.txt").await, "baz");
-}
-
-pub async fn copy_keeps_existing_files_of_merge_with_exclusive(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    if !f.capabilities.exclusive {
-        return;
-    }
-    f.write_text("src/a.txt", "foo").await;
-    f.write_text("dest/a.txt", "old").await;
-    assert_code(
-        f.fs.copy(
-            f.url("src"),
-            f.url("dest"),
-            CopyOptions {
-                recursive: true,
-                exclusive: true,
-                ..Default::default()
-            },
-        )
-        .await,
-        &[FsErrorCode::AlreadyExists],
-    );
-    assert_eq!(f.text("dest/a.txt").await, "old");
-}
-
-pub async fn copy_fails_between_file_and_directory(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    f.write_text("a.txt", "foo").await;
-    f.write_text("dir/b.txt", "bar").await;
-    assert_code(
-        f.fs.copy(f.url("a.txt"), f.url("dir"), CopyOptions::default())
-            .await,
-        &[FsErrorCode::IsADirectory],
-    );
-    assert_code(
-        f.fs.copy(f.url("dir"), f.url("a.txt"), cp_rec()).await,
-        &[FsErrorCode::NotADirectory],
-    );
-    assert_eq!(f.text("a.txt").await, "foo");
-    assert_eq!(
-        f.names("dir").await,
-        names_vec(&[("b.txt", EntryType::File)])
-    );
-}
-
-pub async fn copy_fails_on_dest_at_or_below_source(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    f.write_text("dir/a.txt", "foo").await;
-    assert_code(
-        f.fs.copy(f.url("dir"), f.url("dir/sub"), cp_rec()).await,
-        &[FsErrorCode::InvalidPath],
-    );
-    assert_code(
-        f.fs.copy(f.url("dir/"), f.url("dir"), cp_rec()).await,
-        &[FsErrorCode::InvalidPath],
-    );
-    assert_code(
-        f.fs.copy(
-            f.url("dir/a.txt"),
-            f.url("dir/a.txt"),
-            CopyOptions::default(),
-        )
-        .await,
-        &[FsErrorCode::InvalidPath],
-    );
-    assert_eq!(
-        f.names("dir").await,
-        names_vec(&[("a.txt", EntryType::File)])
-    );
-    assert_eq!(f.text("dir/a.txt").await, "foo");
-}
-
-pub async fn copy_does_not_create_dest_parent(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    f.write_text("a.txt", "foo").await;
-    f.write_text("dir/b.txt", "bar").await;
-    assert_code(
-        f.fs.copy(
-            f.url("a.txt"),
-            f.url("missing/a.txt"),
-            CopyOptions::default(),
-        )
-        .await,
-        &[FsErrorCode::NotFound],
-    );
-    assert_code(
-        f.fs.copy(f.url("dir"), f.url("missing/dir"), cp_rec())
-            .await,
-        &[FsErrorCode::NotFound],
-    );
-    assert!(!f.exists("missing").await);
-}
-
-pub async fn copy_fails_on_missing_source(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    assert_code(
-        f.fs.copy(f.url("missing.txt"), f.url("b.txt"), CopyOptions::default())
-            .await,
-        &[FsErrorCode::NotFound],
-    );
-    assert!(!f.exists("b.txt").await);
-}
-
-// ============================================================================
-// 12. symlink
-// ============================================================================
-
-pub async fn symlink_stores_target_relative_to_link_dir(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    if !f.capabilities.symlink || f.capabilities.windows {
-        return;
-    }
-    f.write_text("dir/a.txt", "foo").await;
-    f.symlink("a.txt", "dir/link").await;
-    assert_eq!(f.readlink("dir/link").await, "a.txt");
-    assert_eq!(f.text("dir/link").await, "foo");
-}
-
-pub async fn symlink_creates_link_to_directory(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    if !f.capabilities.symlink {
-        return;
-    }
-    f.write_text("dir/a.txt", "foo").await;
-    f.symlink("dir", "link").await;
-    assert_eq!(f.text("link/a.txt").await, "foo");
-}
-
-pub async fn symlink_fails_on_existing_entry(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    if !f.capabilities.symlink {
-        return;
-    }
-    f.write_text("a.txt", "foo").await;
-    f.mkdir("dir").await;
-    assert_code(
-        f.fs.symlink("dir", f.url("a.txt")).await,
-        &[FsErrorCode::AlreadyExists],
-    );
-    assert_code(
-        f.fs.symlink("a.txt", f.url("dir")).await,
-        &[FsErrorCode::AlreadyExists],
-    );
-    assert_eq!(f.text("a.txt").await, "foo");
-    assert_eq!(f.lstat("dir").await.entry_type, EntryType::Directory);
-}
-
-pub async fn symlink_readlink_fails_on_non_link(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    if !f.capabilities.symlink {
-        return;
-    }
-    f.write_text("a.txt", "").await;
-    f.mkdir("dir").await;
-    assert_code(
-        f.fs.readlink(f.url("a.txt")).await,
-        &[FsErrorCode::NotALink],
-    );
-    assert_code(f.fs.readlink(f.url("dir")).await, &[FsErrorCode::NotALink]);
-    assert_code(
-        f.fs.readlink(f.url("missing")).await,
-        &[FsErrorCode::NotFound],
-    );
-}
-
-pub async fn symlink_stat_reports_link_with_follow_false(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    if !f.capabilities.symlink {
-        return;
-    }
-    f.mkdir("dir").await;
-    f.symlink("dir", "link").await;
-    assert_eq!(f.stat("link").await.entry_type, EntryType::Directory);
-    assert_eq!(f.lstat("link").await.entry_type, EntryType::Symlink);
-    assert_eq!(f.lstat("link/").await.entry_type, EntryType::Directory);
-}
-
-pub async fn symlink_reports_dangling_link_only_with_follow_false(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    if !f.capabilities.symlink || f.capabilities.windows {
-        return;
-    }
-    f.symlink("missing", "link").await;
-    assert_code(
-        f.fs.stat(f.url("link"), StatOptions::default()).await,
-        &[FsErrorCode::NotFound],
-    );
-    assert_eq!(f.lstat("link").await.entry_type, EntryType::Symlink);
-    assert!(!f.exists("link").await);
-}
-
-pub async fn symlink_lists_link_with_own_type(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    if !f.capabilities.symlink {
-        return;
-    }
-    f.fs.mkdir(f.url("dir/target"), MkdirOptions { recursive: true })
-        .await
-        .unwrap();
-    f.symlink("target", "dir/link").await;
-    assert_eq!(
-        f.names("dir").await,
-        names_vec(&[
-            ("link", EntryType::Symlink),
-            ("target", EntryType::Directory)
-        ])
-    );
-}
-
-pub async fn symlink_mkdir_recursive_accepts_existing_dir_through_link(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    if !f.capabilities.symlink {
-        return;
-    }
-    f.mkdir("dir").await;
-    f.symlink("dir", "link").await;
-    f.fs.mkdir(f.url("link"), MkdirOptions { recursive: true })
-        .await
-        .unwrap();
-    assert_code(
-        f.fs.mkdir(f.url("link"), MkdirOptions::default()).await,
-        &[FsErrorCode::AlreadyExists],
-    );
-}
-
-pub async fn symlink_removes_link_without_target(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    if !f.capabilities.symlink {
-        return;
-    }
-    f.write_text("dir/a.txt", "").await;
-    f.symlink("dir", "link").await;
-    f.rm("link", RemoveOptions::default()).await;
-    assert!(!f.exists("link").await);
-    assert!(f.exists("dir/a.txt").await);
-}
-
-pub async fn symlink_removes_link_recursively_and_trailing_sep(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    if !f.capabilities.symlink {
-        return;
-    }
-    f.write_text("dir/a.txt", "").await;
-    f.symlink("dir", "link").await;
-    f.symlink("dir", "other").await;
-    f.rm("link", rm_rec()).await;
-    f.rm("other/", rm_rec()).await;
-    assert_eq!(
-        f.names(".").await,
-        names_vec(&[("dir", EntryType::Directory)])
-    );
-    assert!(f.exists("dir/a.txt").await);
-}
-
-pub async fn symlink_removes_links_below_dir_recursively_without_targets(
-    h: &dyn ConformanceHarness,
-) {
-    let f = h.setup().await;
-    if !f.capabilities.symlink {
-        return;
-    }
-    f.write_text("target/a.txt", "").await;
-    f.mkdir("dir").await;
-    f.symlink("../target", "dir/link").await;
-    f.rm("dir", rm_rec()).await;
-    assert!(!f.exists("dir").await);
-    assert!(f.exists("target/a.txt").await);
-}
-
-pub async fn symlink_removes_link_with_trailing_sep_without_target(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    if !f.capabilities.symlink {
-        return;
-    }
-    f.mkdir("dir").await;
-    f.symlink("dir", "link").await;
-    f.rm("link/", RemoveOptions::default()).await;
-    assert!(!f.exists("link").await);
-    assert!(f.exists("dir").await);
-}
-
-pub async fn symlink_keeps_link_to_file_with_trailing_sep(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    if !f.capabilities.symlink || f.capabilities.windows {
-        return;
-    }
-    f.write_text("a.txt", "").await;
-    f.symlink("a.txt", "link").await;
-    assert_code(
-        f.fs.remove(f.url("link/"), RemoveOptions::default()).await,
-        &[FsErrorCode::NotADirectory],
-    );
-    assert_eq!(f.lstat("link").await.entry_type, EntryType::Symlink);
-    assert!(f.exists("a.txt").await);
-}
-
-pub async fn symlink_renames_link_with_trailing_sep_without_target(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    if !f.capabilities.symlink {
-        return;
-    }
-    f.mkdir("dir").await;
-    f.symlink("dir", "link").await;
-    f.mv("link/", "moved").await;
-    assert_eq!(f.lstat("moved").await.entry_type, EntryType::Symlink);
-    assert!(!f.exists("link").await);
-    assert!(f.exists("dir").await);
-}
-
-pub async fn symlink_does_not_replace_target_of_link_with_trailing_sep(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    if !f.capabilities.symlink {
-        return;
-    }
-    f.write_text("src/a.txt", "").await;
-    f.mkdir("dir").await;
-    f.symlink("dir", "link").await;
-    let _ = f.fs.rename(f.url("src"), f.url("link/")).await;
-    assert!(!f.exists("dir/a.txt").await);
-}
-
-pub async fn symlink_copies_link_as_link(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    if !f.capabilities.symlink || f.capabilities.windows {
-        return;
-    }
-    f.write_text("dir/a.txt", "foo").await;
-    f.symlink("a.txt", "dir/link").await;
-    f.cp("dir", "copied", cp_rec()).await;
-    assert_eq!(f.readlink("copied/link").await, "a.txt");
-    f.cp("dir/link", "link", CopyOptions::default()).await;
-    assert_eq!(f.readlink("link").await, "a.txt");
-    assert_code(
-        f.fs.copy(
-            f.url("dir/link"),
-            f.url("link"),
-            CopyOptions {
-                exclusive: true,
-                ..Default::default()
-            },
-        )
-        .await,
-        &[FsErrorCode::AlreadyExists],
-    );
-}
-
-pub async fn symlink_exclusively_creates_file_at_dangling_dest_link(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    if !f.capabilities.symlink || !f.capabilities.exclusive || f.capabilities.windows {
-        return;
-    }
-    f.symlink("missing", "link").await;
-    let entry = f.file("link");
-    let opts = WriteOptions {
-        exclusive: true,
-        ..Default::default()
-    };
-    entry.write("first", opts.clone()).await.unwrap();
-    assert_code(
-        entry.write("second", opts).await,
-        &[FsErrorCode::AlreadyExists],
-    );
-    assert_eq!(f.text("missing").await, "first");
-    assert_eq!(f.readlink("link").await, "missing");
-}
-
-pub async fn symlink_copies_file_through_dangling_link_with_exclusive(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    if !f.capabilities.symlink || !f.capabilities.exclusive || f.capabilities.windows {
-        return;
-    }
-    f.write_text("a.txt", "foo").await;
-    f.symlink("target.txt", "link").await;
-    let opts = CopyOptions {
-        exclusive: true,
-        ..Default::default()
-    };
-    f.cp("a.txt", "link", opts).await;
-    assert_eq!(f.text("target.txt").await, "foo");
-    assert_eq!(f.lstat("link").await.entry_type, EntryType::Symlink);
-    assert_code(
-        f.fs.copy(f.url("a.txt"), f.url("link"), opts).await,
-        &[FsErrorCode::AlreadyExists],
-    );
-}
-
-pub async fn symlink_copies_target_with_dereference(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    if !f.capabilities.symlink || f.capabilities.windows {
-        return;
-    }
-    f.write_text("dir/a.txt", "foo").await;
-    f.symlink("a.txt", "dir/link").await;
-    f.symlink("dir", "outer").await;
-    f.cp(
-        "outer",
-        "copied",
-        CopyOptions {
-            recursive: true,
-            dereference: true,
-            ..Default::default()
-        },
-    )
-    .await;
-    assert_eq!(f.lstat("copied").await.entry_type, EntryType::Directory);
-    assert_eq!(f.lstat("copied/link").await.entry_type, EntryType::File);
-    assert_eq!(f.text("copied/link").await, "foo");
-}
-
-pub async fn symlink_not_supported_when_disabled(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    if f.capabilities.symlink {
-        return;
-    }
-    f.write_text("a.txt", "").await;
-    assert_code(
-        f.fs.symlink("a.txt", f.url("link")).await,
-        &[FsErrorCode::NotSupported],
-    );
-    assert_code(
-        f.fs.readlink(f.url("a.txt")).await,
-        &[FsErrorCode::NotSupported],
-    );
-}
-
-// ============================================================================
-// 13. slice, 14. location, 15. append, 16. walk and glob
+// 11. slice, 12. location, 13. append
 // ============================================================================
 
 pub async fn slice_reads_range_with_blob_semantics(h: &dyn ConformanceHarness) {
@@ -1893,30 +1109,6 @@ pub async fn slice_reads_range_with_blob_semantics(h: &dyn ConformanceHarness) {
             blob_slice(content.as_bytes(), start, end),
             "slice({start:?}, {end:?})"
         );
-    }
-}
-
-pub async fn slice_reads_slice_of_slice(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    let content = "0123456789";
-    f.write_text("a.txt", content).await;
-    let file = f.file("a.txt");
-    let chains: &[&[(Option<i64>, Option<i64>)]] = &[
-        &[(Some(2), Some(8)), (Some(1), Some(3))],
-        &[(Some(-6), None), (Some(-3), Some(-1))],
-        &[(Some(2), None), (Some(-3), None)],
-        &[(Some(1), Some(-1)), (Some(2), Some(100))],
-        &[(Some(5), Some(2)), (Some(0), Some(1))],
-        &[(Some(1), None), (Some(1), None), (Some(1), Some(3))],
-        &[(Some((1i64 << 53) - 1), None), (Some(1), None)],
-    ];
-    for chain in chains {
-        let (mut cur, mut expected) = (file.clone(), content.as_bytes().to_vec());
-        for &(start, end) in *chain {
-            cur = cur.slice(start, end);
-            expected = blob_slice(&expected, start, end);
-        }
-        assert_eq!(cur.bytes(None).await.unwrap(), expected, "chain {chain:?}");
     }
 }
 
@@ -1982,24 +1174,15 @@ pub async fn location_does_not_apply_directory_ops_to_file(h: &dyn ConformanceHa
         &[FsErrorCode::IsADirectory],
     );
     assert_code(
-        f.fs.access(dir.clone(), AccessMode::Write).await,
-        &[FsErrorCode::NotADirectory],
-    );
-    assert_code(
         f.fs.stat(dir.clone(), StatOptions::default()).await,
         &[FsErrorCode::NotADirectory],
     );
     assert_code(
-        f.fs.dir(dir.clone()).unwrap().list().await.map(|_| ()),
+        f.fs.readdir(dir.clone()).await.map(|_| ()),
         &[FsErrorCode::NotADirectory],
     );
     assert_code(
         f.fs.rename(dir.clone(), f.url("b.txt")).await,
-        &[FsErrorCode::NotADirectory],
-    );
-    assert_code(
-        f.fs.copy(dir.clone(), f.url("b.txt"), CopyOptions::default())
-            .await,
         &[FsErrorCode::NotADirectory],
     );
     assert_code(
@@ -2068,188 +1251,7 @@ pub async fn append_supports_conditional_if_match(h: &dyn ConformanceHarness) {
     assert_eq!(f.text("ver.txt").await, "line1\nline2\n");
 }
 
-pub async fn walk_streams_nested_entries_with_depth_and_entry_caps(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    for (p, c) in [
-        ("root/a.txt", "a"),
-        ("root/.hidden", "h"),
-        ("root/sub/b.txt", "b"),
-        ("root/sub/deep/c.txt", "c"),
-    ] {
-        f.write_text(p, c).await;
-    }
-    let mut all: Vec<String> =
-        f.fs.walk(f.url("root"), WalkOptions::default())
-            .unwrap()
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .map(|r| r.unwrap().relative_path)
-            .collect();
-    all.sort();
-    assert_eq!(
-        all,
-        vec![
-            ".hidden",
-            "a.txt",
-            "sub",
-            "sub/b.txt",
-            "sub/deep",
-            "sub/deep/c.txt"
-        ]
-    );
-
-    let mut depth1: Vec<String> =
-        f.fs.walk(
-            f.url("root"),
-            WalkOptions {
-                max_depth: Some(1),
-                dot: false,
-                ..WalkOptions::default()
-            },
-        )
-        .unwrap()
-        .collect::<Vec<_>>()
-        .await
-        .into_iter()
-        .map(|r| r.unwrap().relative_path)
-        .collect();
-    depth1.sort();
-    assert_eq!(depth1, vec!["a.txt", "sub"]);
-
-    let capped: Vec<_> = f
-        .dir("root")
-        .walk(WalkOptions {
-            max_entries: Some(2),
-            include_dirs: false,
-            ..WalkOptions::default()
-        })
-        .unwrap()
-        .collect::<Vec<_>>()
-        .await
-        .into_iter()
-        .map(|r| r.unwrap())
-        .collect();
-    assert_eq!(capped.len(), 2);
-}
-
-pub async fn glob_matches_include_exclude_dotfiles_and_percent_encoded_names(
-    h: &dyn ConformanceHarness,
-) {
-    let f = h.setup().await;
-    for (p, c) in [
-        ("ws/src/lib.rs", "lib"),
-        ("ws/src/nested/mod.rs", "mod"),
-        ("ws/src/target/gen.rs", "gen"),
-        ("ws/src/.secret.rs", "sec"),
-        ("ws/docs/readme.md", "doc"),
-        ("ws/special/a%20%23%25b.txt", "enc"),
-    ] {
-        f.write_text(p, c).await;
-    }
-    let mut matched: Vec<String> =
-        f.fs.glob(
-            f.url("ws"),
-            GlobOptions::pattern("src/**/*.rs").with_exclude(["**/target/**"]),
-        )
-        .unwrap()
-        .collect::<Vec<_>>()
-        .await
-        .into_iter()
-        .map(|r| r.unwrap().relative_path)
-        .collect();
-    matched.sort();
-    assert_eq!(matched, vec!["src/lib.rs", "src/nested/mod.rs"]);
-
-    let mut with_dot: Vec<String> = f
-        .dir("ws")
-        .glob(
-            GlobOptions::pattern("src/**/*.rs")
-                .with_exclude(["**/target/**"])
-                .with_dot(true),
-        )
-        .unwrap()
-        .collect::<Vec<_>>()
-        .await
-        .into_iter()
-        .map(|r| r.unwrap().relative_path)
-        .collect();
-    with_dot.sort();
-    assert_eq!(
-        with_dot,
-        vec!["src/.secret.rs", "src/lib.rs", "src/nested/mod.rs"]
-    );
-
-    let enc: Vec<_> =
-        f.fs.glob(f.url("ws"), GlobOptions::pattern("special/*.txt"))
-            .unwrap()
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .map(|r| r.unwrap())
-            .collect();
-    assert_eq!(enc.len(), 1);
-    assert_eq!(enc[0].name, "a #%b.txt");
-    assert_eq!(enc[0].relative_path, "special/a #%b.txt");
-    assert_eq!(
-        f.fs.file(enc[0].url.clone())
-            .unwrap()
-            .text(None)
-            .await
-            .unwrap(),
-        "enc"
-    );
-}
-
-pub async fn walk_and_glob_symlink_default_and_cycle_detection(h: &dyn ConformanceHarness) {
-    let f = h.setup().await;
-    if !f.capabilities.symlink {
-        return;
-    }
-    f.write_text("tree/real/file.txt", "ok").await;
-    f.symlink("real", "tree/link_to_real").await;
-    f.symlink(".", "tree/self_loop").await;
-
-    let entries: Vec<_> =
-        f.fs.walk(f.url("tree"), WalkOptions::default())
-            .unwrap()
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .map(|r| r.unwrap())
-            .collect();
-    assert!(
-        entries
-            .iter()
-            .any(|e| e.relative_path == "self_loop" && e.is_symlink())
-    );
-    assert!(
-        !entries
-            .iter()
-            .any(|e| e.relative_path.starts_with("self_loop/"))
-    );
-
-    let mut saw_error = false;
-    let mut s =
-        f.fs.walk(
-            f.url("tree"),
-            WalkOptions {
-                follow_symlinks: true,
-                ..WalkOptions::default()
-            },
-        )
-        .unwrap();
-    while let Some(item) = s.next().await {
-        if let Err(err) = item {
-            assert_eq!(err.code, FsErrorCode::InvalidPath);
-            saw_error = true;
-            break;
-        }
-    }
-    assert!(saw_error, "expected symlink loop to fail closed");
-}
-
-/// Generate all 94 conformance `#[tokio::test]` functions inside a module for any [`ConformanceHarness`].
+/// Generate all conformance `#[tokio::test]` functions inside a module for any [`ConformanceHarness`].
 macro_rules! define_conformance_tests {
     (@cases $($fn_name:ident),* $(,)?) => {
         $(
@@ -2272,22 +1274,19 @@ macro_rules! define_conformance_tests {
                 // 1. file (9)
                 file_reads_current_content,
                 file_reads_and_writes_multi_chunk_content,
-                file_allows_one_exclusive_creator_across_write_and_copy,
+                file_allows_one_exclusive_creator_across_concurrent_writes,
                 file_does_not_create_parent_directory,
                 file_rejects_write_with_stream_error,
                 file_fails_to_read_missing_file_with_location,
                 file_fails_to_read_or_write_directory,
                 file_fails_to_read_or_write_trailing_separator,
                 file_fails_to_read_below_file,
-                // 2. atomic write (8)
+                // 2. atomic write (5)
                 atomic_replaces_existing_and_creates_missing,
                 atomic_keeps_previous_content_readable_until_stream_ends,
                 atomic_keeps_previous_content_and_no_temp_file_on_stream_error,
-                atomic_copies_file_and_rejects_directory_before_changing_dest,
-                atomic_copies_link_target_only_when_dereferencing,
                 atomic_does_not_create_parent_directory,
                 atomic_fails_to_write_directory_or_trailing_separator,
-                atomic_writes_through_symlinks_including_dangling,
                 // 3. conditional (9)
                 conditional_reports_version_changing_with_content,
                 conditional_reads_file_and_slices_of_version,
@@ -2298,12 +1297,8 @@ macro_rules! define_conformance_tests {
                 conditional_does_not_create_missing_file_or_removed_parent,
                 conditional_does_not_replace_directory,
                 conditional_does_not_match_version_after_rename,
-                // 4. access and metadata (5)
-                access_resolves_for_existing_entry,
-                access_rejects_missing_entry,
-                access_checks_modes_and_set_permissions,
-                set_times_updates_timestamps_without_altering_content,
-                set_len_truncates_extends_and_rejects_directories,
+                // 4. metadata (1)
+                set_permissions_updates_mode_and_rejects_missing,
                 // 5. stat (4)
                 stat_reports_file_with_length,
                 stat_reports_directory,
@@ -2312,9 +1307,8 @@ macro_rules! define_conformance_tests {
                 // 6. exists (2)
                 exists_resolves_to_whether_entry_exists,
                 exists_resolves_false_below_file,
-                // 7. list (5)
+                // 7. list (4)
                 list_names_types_and_locations,
-                list_entries_of_listed_directory,
                 list_empty_directory,
                 list_entry_with_url_special_characters,
                 list_fails_on_file_or_missing_location,
@@ -2341,53 +1335,17 @@ macro_rules! define_conformance_tests {
                 remove_file_recursively,
                 remove_requires_directory_for_trailing_separator,
                 remove_fails_on_missing_unless_forced,
-                // 11. copy (9)
-                copy_file_and_replace_existing,
-                copy_keeps_existing_file_with_exclusive,
-                copy_directory_recursively,
-                copy_merges_directory_into_existing,
-                copy_keeps_existing_files_of_merge_with_exclusive,
-                copy_fails_between_file_and_directory,
-                copy_fails_on_dest_at_or_below_source,
-                copy_does_not_create_dest_parent,
-                copy_fails_on_missing_source,
-                // 12. symlink (20)
-                symlink_stores_target_relative_to_link_dir,
-                symlink_creates_link_to_directory,
-                symlink_fails_on_existing_entry,
-                symlink_readlink_fails_on_non_link,
-                symlink_stat_reports_link_with_follow_false,
-                symlink_reports_dangling_link_only_with_follow_false,
-                symlink_lists_link_with_own_type,
-                symlink_mkdir_recursive_accepts_existing_dir_through_link,
-                symlink_removes_link_without_target,
-                symlink_removes_link_recursively_and_trailing_sep,
-                symlink_removes_links_below_dir_recursively_without_targets,
-                symlink_removes_link_with_trailing_sep_without_target,
-                symlink_keeps_link_to_file_with_trailing_sep,
-                symlink_renames_link_with_trailing_sep_without_target,
-                symlink_does_not_replace_target_of_link_with_trailing_sep,
-                symlink_copies_link_as_link,
-                symlink_exclusively_creates_file_at_dangling_dest_link,
-                symlink_copies_file_through_dangling_link_with_exclusive,
-                symlink_copies_target_with_dereference,
-                symlink_not_supported_when_disabled,
-                // 13. slice (5)
+                // 11. slice (4)
                 slice_reads_range_with_blob_semantics,
-                slice_reads_slice_of_slice,
                 slice_reads_range_of_multi_chunk_content,
                 slice_fails_on_missing_file_or_directory,
                 slice_rejects_write_to_slice,
-                // 14. location (1)
+                // 12. location (1)
                 location_does_not_apply_directory_ops_to_file,
-                // 15. append (3)
+                // 13. append (3)
                 append_creates_missing_and_appends_multiple_writes,
                 append_rejects_atomic_sliced_and_directory,
                 append_supports_conditional_if_match,
-                // 16. walk and glob (3)
-                walk_streams_nested_entries_with_depth_and_entry_caps,
-                glob_matches_include_exclude_dotfiles_and_percent_encoded_names,
-                walk_and_glob_symlink_default_and_cycle_detection,
             );
         }
     };
