@@ -492,3 +492,63 @@ fn load_env_with_config_rejects_unsafe_mode_in_config_and_process_env() {
         );
     }
 }
+
+#[test]
+fn load_env_from_files_supports_pre_resolved_paths_and_enforces_explicit_flag() {
+    let mut reader = MemoryFileReader::new();
+    reader
+        .insert("/etc/cordis/base.env", "A=1\nB=base\n")
+        .insert("/run/secrets/override.env", "B=secret\nC=${A}-${B}\n");
+
+    let mut process_env = BTreeMap::new();
+    process_env.insert("PROC".into(), "yes".into());
+
+    let files = vec![
+        "/etc/cordis/base.env".to_string(),
+        "/run/secrets/override.env".to_string(),
+    ];
+    let loaded =
+        cordis_env::load_env_from_files(&reader, &process_env, &files, true, &EnvConfig::default())
+            .expect("pre-resolved absolute paths should load via load_env_from_files");
+    assert_eq!(loaded.env.get("A"), Some("1"));
+    assert_eq!(loaded.env.get("B"), Some("secret"));
+    assert_eq!(loaded.env.get("C"), Some("1-secret"));
+    assert_eq!(loaded.env.get("PROC"), Some("yes"));
+    assert_eq!(
+        loaded.sources.get("B"),
+        Some(&EnvValueSource::File {
+            file: "/run/secrets/override.env".into(),
+            line: 1,
+        })
+    );
+
+    // Explicit mode rejects empty file list and missing files.
+    assert!(matches!(
+        cordis_env::load_env_from_files(&reader, &process_env, &[], true, &EnvConfig::default()),
+        Err(EnvError::Config(_))
+    ));
+    assert!(matches!(
+        cordis_env::load_env_from_files(
+            &reader,
+            &process_env,
+            &["/missing.env".to_string()],
+            true,
+            &EnvConfig::default()
+        ),
+        Err(EnvError::NotFound(_))
+    ));
+
+    // Non-explicit mode skips missing files cleanly.
+    let cascade = cordis_env::load_env_from_files(
+        &reader,
+        &process_env,
+        &[
+            "/missing.env".to_string(),
+            "/etc/cordis/base.env".to_string(),
+        ],
+        false,
+        &EnvConfig::default(),
+    )
+    .expect("non-explicit mode should skip missing files");
+    assert_eq!(cascade.env.get("A"), Some("1"));
+}
