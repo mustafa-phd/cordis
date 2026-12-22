@@ -853,6 +853,7 @@ async fn execute_wasm_reload_via_hmr(
         ReloadEvent::Skipped { reason, .. } => Err(format!("wasm reload skipped: {reason}")),
         ReloadEvent::Connected { .. }
         | ReloadEvent::FullReload { .. }
+        | ReloadEvent::CssUpdated { .. }
         | ReloadEvent::Custom { .. } => {
             Err("unexpected HMR lifecycle event during wasm reload".to_owned())
         }
