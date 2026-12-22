@@ -567,7 +567,6 @@ dependencies = [
 name = "cordis-spec"
 version = "0.1.0"
 dependencies = [
- "cordis-core",
  "postcard",
  "serde",
  "serde_json",
