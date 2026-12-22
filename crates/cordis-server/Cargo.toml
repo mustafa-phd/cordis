@@ -10,8 +10,8 @@ repository.workspace = true
 [features]
 default = ["forwarded", "static-files", "proxy", "cors", "echo", "acl", "rate-limit"]
 forwarded = []
-static-files = ["dep:cordis-fs", "dep:url"]
-proxy = ["dep:cordis-http", "dep:url"]
+static-files = ["dep:cordis-fs"]
+proxy = ["dep:cordis-http"]
 cors = []
 echo = []
 acl = []
@@ -30,7 +30,7 @@ futures-util = { workspace = true }
 memchr = { workspace = true }
 postcard = { workspace = true }
 serde = { workspace = true }
-url = { workspace = true, features = ["serde"], optional = true }
+url = { workspace = true, features = ["serde"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 serde_json = { workspace = true }

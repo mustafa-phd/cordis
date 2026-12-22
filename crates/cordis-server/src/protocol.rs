@@ -1,46 +1,18 @@
-//! Portable, `wasm32-unknown-unknown`-compatible protocol, configuration,
-//! route descriptor, and WASM plugin envelope types serialized with `postcard`.
+//! Portable `wasm32`-compatible protocol, configuration, error, and route descriptor types.
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::fmt;
 
+use cordis_core::{CoreError, ValidationError};
 use serde::{Deserialize, Serialize};
 
 pub use cordis_package_sdk::services::server::{
     HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE,
 };
 
-macro_rules! impl_postcard {
-    ($($ty:ty),* $(,)?) => {
-        $(
-            impl $ty {
-                pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-                    cordis_core::encode_postcard(self)
-                }
-                pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
-                    cordis_core::decode_postcard(bytes)
-                }
-            }
-        )*
-    };
+macro_rules! cfg_disabled {
+    ($($t:ty),*) => { $(impl $t { pub fn disabled() -> Self { Self { enabled: false, ..Self::default() } } })* };
 }
-
-pub const DEFAULT_BODY_LIMIT: usize = 1_048_576;
-pub const DEFAULT_CLOSE_TIMEOUT_MS: u64 = 10_000;
-pub const DEFAULT_COMPRESSION_THRESHOLD: usize = 1024;
-pub const DEFAULT_REQUEST_ID_HEADER: &str = "x-request-id";
-pub const DEFAULT_WS_MAX_PAYLOAD: usize = 1_048_576;
-pub const DEFAULT_KEEP_ALIVE_MS: u64 = 15_000;
-pub const DEFAULT_CLIENT_REQUEST_TIMEOUT_MS: u64 = 10_000;
-pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 30_000;
-pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
-pub const DEFAULT_MAX_HEADER_BYTES: usize = 16_384;
-pub const DEFAULT_X_CONTENT_TYPE_OPTIONS: &str = "nosniff";
-pub const DEFAULT_X_FRAME_OPTIONS: &str = "DENY";
-pub const DEFAULT_REFERRER_POLICY: &str = "no-referrer";
-pub const DEFAULT_HEALTH_LIVENESS_PATH: &str = "/healthz";
-pub const DEFAULT_HEALTH_READINESS_PATH: &str = "/readyz";
-pub const DEFAULT_HEALTH_INDICATOR_TIMEOUT_MS: u64 = 2_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CompressionEncoding {
@@ -48,7 +20,6 @@ pub enum CompressionEncoding {
     Gzip,
     Deflate,
 }
-
 impl CompressionEncoding {
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -57,16 +28,12 @@ impl CompressionEncoding {
             Self::Deflate => "deflate",
         }
     }
-
-    pub fn parse(token: &str) -> Option<Self> {
-        if token.eq_ignore_ascii_case("br") {
-            Some(Self::Br)
-        } else if token.eq_ignore_ascii_case("gzip") || token.eq_ignore_ascii_case("x-gzip") {
-            Some(Self::Gzip)
-        } else if token.eq_ignore_ascii_case("deflate") {
-            Some(Self::Deflate)
-        } else {
-            None
+    pub fn parse(t: &str) -> Option<Self> {
+        match t.to_ascii_lowercase().as_str() {
+            "br" => Some(Self::Br),
+            "gzip" | "x-gzip" => Some(Self::Gzip),
+            "deflate" => Some(Self::Deflate),
+            _ => None,
         }
     }
 }
@@ -78,12 +45,11 @@ pub struct CompressionConfig {
     pub encodings: Vec<CompressionEncoding>,
     pub mime_types: Option<Vec<String>>,
 }
-
 impl Default for CompressionConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            threshold: DEFAULT_COMPRESSION_THRESHOLD,
+            threshold: 1024,
             encodings: vec![
                 CompressionEncoding::Br,
                 CompressionEncoding::Gzip,
@@ -94,96 +60,23 @@ impl Default for CompressionConfig {
     }
 }
 
-impl CompressionConfig {
-    pub fn disabled() -> Self {
-        Self {
-            enabled: false,
-            ..Self::default()
-        }
-    }
-
-    pub fn resolve_cow(&self, overrides: Option<&CompressionOptions>) -> Cow<'_, Self> {
-        let Some(ov) = overrides else {
-            return Cow::Borrowed(self);
-        };
-        Cow::Owned(Self {
-            enabled: ov.enabled.unwrap_or(self.enabled),
-            threshold: ov.threshold.unwrap_or(self.threshold),
-            encodings: ov
-                .encodings
-                .clone()
-                .unwrap_or_else(|| self.encodings.clone()),
-            mime_types: ov.mime_types.clone().or_else(|| self.mime_types.clone()),
-        })
-    }
-
-    pub fn resolve(&self, overrides: Option<&CompressionOptions>) -> Self {
-        self.resolve_cow(overrides).into_owned()
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CompressionOptions {
-    pub enabled: Option<bool>,
-    pub threshold: Option<usize>,
-    pub encodings: Option<Vec<CompressionEncoding>>,
-    pub mime_types: Option<Vec<String>>,
-}
-
-impl CompressionOptions {
-    pub fn disabled() -> Self {
-        Self {
-            enabled: Some(false),
-            ..Self::default()
-        }
-    }
-    pub fn enabled() -> Self {
-        Self {
-            enabled: Some(true),
-            ..Self::default()
-        }
-    }
-    pub fn merge_overrides(&mut self, other: &Self) {
-        if let Some(v) = other.enabled {
-            self.enabled = Some(v);
-        }
-        if let Some(v) = other.threshold {
-            self.threshold = Some(v);
-        }
-        if let Some(ref v) = other.encodings {
-            self.encodings = Some(v.clone());
-        }
-        if let Some(ref v) = other.mime_types {
-            self.mime_types = Some(v.clone());
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BodyLimit {
     Bytes(usize),
     Unlimited,
 }
-
-impl BodyLimit {
-    pub const fn from_bytes(bytes: usize) -> Self {
-        if bytes == 0 {
-            Self::Unlimited
-        } else {
-            Self::Bytes(bytes)
-        }
-    }
-    pub const fn effective_bytes(self) -> Option<usize> {
-        match self {
-            Self::Bytes(0) | Self::Unlimited => None,
-            Self::Bytes(n) => Some(n),
-        }
-    }
-}
-
 impl Default for BodyLimit {
     fn default() -> Self {
-        Self::Bytes(DEFAULT_BODY_LIMIT)
+        Self::Bytes(1_048_576)
+    }
+}
+impl BodyLimit {
+    pub const fn from_bytes(b: usize) -> Self {
+        if b == 0 {
+            Self::Unlimited
+        } else {
+            Self::Bytes(b)
+        }
     }
 }
 
@@ -204,24 +97,14 @@ pub struct SecurityHeadersConfig {
     pub referrer_policy: Option<String>,
     pub custom: Vec<(String, String)>,
 }
-
 impl Default for SecurityHeadersConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            x_content_type_options: Some(DEFAULT_X_CONTENT_TYPE_OPTIONS.to_owned()),
-            x_frame_options: Some(DEFAULT_X_FRAME_OPTIONS.to_owned()),
-            referrer_policy: Some(DEFAULT_REFERRER_POLICY.to_owned()),
+            x_content_type_options: Some("nosniff".into()),
+            x_frame_options: Some("DENY".into()),
+            referrer_policy: Some("no-referrer".into()),
             custom: Vec::new(),
-        }
-    }
-}
-
-impl SecurityHeadersConfig {
-    pub fn disabled() -> Self {
-        Self {
-            enabled: false,
-            ..Self::default()
         }
     }
 }
@@ -234,26 +117,18 @@ pub struct HealthProbeConfig {
     pub readiness_path: String,
     pub indicator_timeout_ms: u64,
 }
-
 impl Default for HealthProbeConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            liveness_path: DEFAULT_HEALTH_LIVENESS_PATH.to_owned(),
-            readiness_path: DEFAULT_HEALTH_READINESS_PATH.to_owned(),
-            indicator_timeout_ms: DEFAULT_HEALTH_INDICATOR_TIMEOUT_MS,
+            liveness_path: "/healthz".into(),
+            readiness_path: "/readyz".into(),
+            indicator_timeout_ms: 2_000,
         }
     }
 }
 
-impl HealthProbeConfig {
-    pub fn disabled() -> Self {
-        Self {
-            enabled: false,
-            ..Self::default()
-        }
-    }
-}
+cfg_disabled!(CompressionConfig, SecurityHeadersConfig, HealthProbeConfig);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -290,41 +165,16 @@ pub struct ServerTlsConfig {
     pub alpn_protocols: Vec<Vec<u8>>,
     pub require_pq_kex: bool,
 }
-
 impl ServerTlsConfig {
-    pub fn from_pem(cert: impl Into<Vec<u8>>, key: impl Into<Vec<u8>>) -> Self {
+    pub fn from_pem(
+        cert_chain_pem: impl Into<Vec<u8>>,
+        private_key_pem: impl Into<Vec<u8>>,
+    ) -> Self {
         Self {
-            cert_chain_pem: Some(cert.into()),
-            private_key_pem: Some(key.into()),
+            cert_chain_pem: Some(cert_chain_pem.into()),
+            private_key_pem: Some(private_key_pem.into()),
             ..Self::default()
         }
-    }
-    pub fn from_der(cert_chain_der: Vec<Vec<u8>>, key: impl Into<Vec<u8>>) -> Self {
-        Self {
-            cert_chain_der,
-            private_key_der: Some(key.into()),
-            ..Self::default()
-        }
-    }
-    pub fn with_client_ca_pem(mut self, pem: impl Into<Vec<u8>>) -> Self {
-        self.client_ca_pem.push(pem.into());
-        self
-    }
-    pub fn with_client_ca_der(mut self, der: impl Into<Vec<u8>>) -> Self {
-        self.client_ca_der.push(der.into());
-        self
-    }
-    pub fn with_require_client_cert(mut self, require: bool) -> Self {
-        self.require_client_cert = require;
-        self
-    }
-    pub fn with_alpn_protocols(mut self, protocols: Vec<Vec<u8>>) -> Self {
-        self.alpn_protocols = protocols;
-        self
-    }
-    pub fn with_require_pq_kex(mut self, require: bool) -> Self {
-        self.require_pq_kex = require;
-        self
     }
 }
 
@@ -355,29 +205,28 @@ pub struct ServerConfig {
     pub error_format: ErrorFormat,
     pub tls: Option<ServerTlsConfig>,
 }
-
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            host: "127.0.0.1".to_owned(),
+            host: "127.0.0.1".into(),
             port: 0,
             max_port: None,
             public_url: None,
             body_limit: BodyLimit::default(),
             force_close_connections: ForceCloseConnections::Idle,
             return_503_on_closing: true,
-            close_timeout_ms: Some(DEFAULT_CLOSE_TIMEOUT_MS),
+            close_timeout_ms: Some(10_000),
             workers: None,
             compression: CompressionConfig::default(),
-            request_id_header: Some(DEFAULT_REQUEST_ID_HEADER.to_owned()),
-            max_payload: DEFAULT_WS_MAX_PAYLOAD,
+            request_id_header: Some("x-request-id".into()),
+            max_payload: 1_048_576,
             heartbeat_interval_ms: None,
             heartbeat_timeout_ms: None,
-            keep_alive_ms: DEFAULT_KEEP_ALIVE_MS,
-            client_request_timeout_ms: DEFAULT_CLIENT_REQUEST_TIMEOUT_MS,
-            request_timeout_ms: DEFAULT_REQUEST_TIMEOUT_MS,
-            max_connections: DEFAULT_MAX_CONNECTIONS,
-            max_header_bytes: DEFAULT_MAX_HEADER_BYTES,
+            keep_alive_ms: 15_000,
+            client_request_timeout_ms: 10_000,
+            request_timeout_ms: 30_000,
+            max_connections: 1024,
+            max_header_bytes: 16_384,
             security_headers: SecurityHeadersConfig::default(),
             health: HealthProbeConfig::default(),
             error_format: ErrorFormat::Legacy,
@@ -385,17 +234,12 @@ impl Default for ServerConfig {
         }
     }
 }
-
 impl ServerConfig {
     pub fn new(port: u16) -> Self {
         Self {
             port,
             ..Self::default()
         }
-    }
-    pub fn with_error_format(mut self, format: ErrorFormat) -> Self {
-        self.error_format = format;
-        self
     }
     pub fn with_tls(mut self, tls: ServerTlsConfig) -> Self {
         self.tls = Some(tls);
@@ -409,20 +253,6 @@ pub struct WsAcceptOptions {
     pub headers: Vec<(String, String)>,
 }
 
-impl WsAcceptOptions {
-    pub fn new() -> Self {
-        Self::default()
-    }
-    pub fn with_protocol(mut self, protocol: impl Into<String>) -> Self {
-        self.protocol = Some(protocol.into());
-        self
-    }
-    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.headers.push((name.into(), value.into()));
-        self
-    }
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ErrorFormat {
     #[default]
@@ -430,195 +260,25 @@ pub enum ErrorFormat {
     ProblemDetails,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProblemDetails {
-    #[serde(rename = "type")]
-    pub problem_type: String,
-    pub title: String,
-    pub status: u16,
-    pub detail: Option<String>,
-    pub instance: Option<String>,
-    pub code: Option<String>,
-    pub issues: Option<Vec<cordis_core::ValidationIssue>>,
-}
-
-#[derive(Serialize)]
-struct ProblemDetailsJson<'a> {
-    #[serde(rename = "type")]
-    problem_type: &'a str,
-    title: &'a str,
-    status: u16,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    detail: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    instance: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    code: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    issues: Option<&'a [cordis_core::ValidationIssue]>,
-}
-
-impl ProblemDetails {
-    pub fn new(status: u16, title: impl Into<String>) -> Self {
-        Self {
-            problem_type: "about:blank".to_owned(),
-            title: title.into(),
-            status,
-            detail: None,
-            instance: None,
-            code: None,
-            issues: None,
-        }
-    }
-    pub fn with_type(mut self, problem_type: impl Into<String>) -> Self {
-        self.problem_type = problem_type.into();
-        self
-    }
-    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
-        self.detail = Some(detail.into());
-        self
-    }
-    pub fn with_instance(mut self, instance: impl Into<String>) -> Self {
-        self.instance = Some(instance.into());
-        self
-    }
-    pub fn with_code(mut self, code: impl Into<String>) -> Self {
-        self.code = Some(code.into());
-        self
-    }
-    pub fn with_issues(mut self, issues: Vec<cordis_core::ValidationIssue>) -> Self {
-        self.issues = Some(issues);
-        self
-    }
-    pub fn to_json_bytes(&self) -> Result<Vec<u8>, String> {
-        crate::http_util::to_json_vec(&ProblemDetailsJson {
-            problem_type: &self.problem_type,
-            title: &self.title,
-            status: self.status,
-            detail: self.detail.as_deref(),
-            instance: self.instance.as_deref(),
-            code: self.code.as_deref(),
-            issues: self.issues.as_deref(),
-        })
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum RouteOptionValue {
-    Null,
     Bool(bool),
     Int(i64),
-    Float(f64),
     String(String),
-    Array(Vec<RouteOptionValue>),
-    Map(BTreeMap<String, RouteOptionValue>),
 }
-
 impl From<&str> for RouteOptionValue {
-    fn from(v: &str) -> Self {
-        Self::String(v.to_owned())
-    }
-}
-impl From<String> for RouteOptionValue {
-    fn from(v: String) -> Self {
-        Self::String(v)
-    }
-}
-impl From<i64> for RouteOptionValue {
-    fn from(v: i64) -> Self {
-        Self::Int(v)
-    }
-}
-impl From<bool> for RouteOptionValue {
-    fn from(v: bool) -> Self {
-        Self::Bool(v)
-    }
-}
-
-pub(crate) struct UntaggedRouteOptionValue<'a>(pub(crate) &'a RouteOptionValue);
-
-impl Serialize for UntaggedRouteOptionValue<'_> {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        match self.0 {
-            RouteOptionValue::Null => s.serialize_unit(),
-            RouteOptionValue::Bool(b) => s.serialize_bool(*b),
-            RouteOptionValue::Int(i) => s.serialize_i64(*i),
-            RouteOptionValue::Float(f) if f.is_finite() => s.serialize_f64(*f),
-            RouteOptionValue::Float(_) => s.serialize_unit(),
-            RouteOptionValue::String(v) => s.serialize_str(v),
-            RouteOptionValue::Array(items) => {
-                use serde::ser::SerializeSeq;
-                let mut seq = s.serialize_seq(Some(items.len()))?;
-                for item in items {
-                    seq.serialize_element(&UntaggedRouteOptionValue(item))?;
-                }
-                seq.end()
-            }
-            RouteOptionValue::Map(map) => {
-                use serde::ser::SerializeMap;
-                let mut m = s.serialize_map(Some(map.len()))?;
-                for (k, v) in map {
-                    m.serialize_entry(k, &UntaggedRouteOptionValue(v))?;
-                }
-                m.end()
-            }
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct HttpErrorJsonBody<'a> {
-    status: u16,
-    message: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    code: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    details: Option<UntaggedRouteOptionValue<'a>>,
-}
-
-pub(crate) fn serialize_error_json(
-    status: u16,
-    message: &str,
-    code: Option<&str>,
-    details: Option<&RouteOptionValue>,
-) -> Result<Vec<u8>, String> {
-    crate::http_util::to_json_vec(&HttpErrorJsonBody {
-        status,
-        message,
-        code,
-        details: details.map(UntaggedRouteOptionValue),
-    })
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ErrorEnvelope {
-    pub status: u16,
-    pub message: String,
-    pub code: Option<String>,
-    pub details: Option<RouteOptionValue>,
-    pub headers: Vec<(String, String)>,
-}
-
-impl ErrorEnvelope {
-    pub fn to_json_bytes(&self) -> Result<Vec<u8>, String> {
-        serialize_error_json(
-            self.status,
-            &self.message,
-            self.code.as_deref(),
-            self.details.as_ref(),
-        )
+    fn from(s: &str) -> Self {
+        Self::String(s.to_owned())
     }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RouteOptions {
     pub body_limit: Option<BodyLimit>,
-    pub compression: Option<CompressionOptions>,
     pub metadata: BTreeMap<String, RouteOptionValue>,
     #[serde(default)]
-    pub schema: Option<crate::schema::RouteSchema>,
+    pub schema: Option<crate::route::RouteSchema>,
 }
-
 impl RouteOptions {
     pub fn new() -> Self {
         Self::default()
@@ -627,54 +287,15 @@ impl RouteOptions {
         self.body_limit = Some(limit);
         self
     }
-    pub fn with_compression(mut self, compression: CompressionOptions) -> Self {
-        self.compression = Some(compression);
-        self
-    }
     pub fn with_meta(mut self, key: impl Into<String>, value: impl Into<RouteOptionValue>) -> Self {
         self.metadata.insert(key.into(), value.into());
         self
-    }
-    pub fn with_schema(mut self, schema: crate::schema::RouteSchema) -> Self {
-        self.schema = Some(schema);
-        self
-    }
-    pub fn merge_overrides(&mut self, overrides: &RouteOptions) {
-        if let Some(limit) = overrides.body_limit {
-            self.body_limit = Some(limit);
-        }
-        if let Some(ref comp) = overrides.compression {
-            match &mut self.compression {
-                Some(existing) => existing.merge_overrides(comp),
-                None => self.compression = Some(comp.clone()),
-            }
-        }
-        for (k, v) in &overrides.metadata {
-            self.metadata.insert(k.clone(), v.clone());
-        }
-        if let Some(ref schema) = overrides.schema {
-            self.schema = Some(schema.clone());
-        }
     }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ServerIntercept {
     pub path: Option<String>,
-    pub routes: BTreeMap<String, RouteOptions>,
-}
-
-impl ServerIntercept {
-    pub fn with_path(path: impl Into<String>) -> Self {
-        Self {
-            path: Some(path.into()),
-            routes: BTreeMap::new(),
-        }
-    }
-    pub fn with_route(mut self, key: impl Into<String>, options: RouteOptions) -> Self {
-        self.routes.insert(key.into(), options);
-        self
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -684,17 +305,6 @@ pub enum RoutePatternDescriptor {
         pattern: String,
         full_pattern: String,
     },
-}
-
-impl RoutePatternDescriptor {
-    pub fn prefix(&self) -> &str {
-        match self {
-            Self::Pattern { prefix, .. } => prefix,
-        }
-    }
-    pub const fn kind(&self) -> &'static str {
-        "pattern"
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -711,17 +321,104 @@ pub struct RouteDescriptor {
     pub options: RouteOptions,
 }
 
-impl_postcard!(
-    SecurityHeadersConfig,
-    HealthProbeConfig,
-    HealthReport,
-    ServerTlsConfig,
-    ServerConfig,
-    WsAcceptOptions,
-    ProblemDetails,
-    ErrorEnvelope,
-    RouteOptions,
-    ServerIntercept,
-    RoutePatternDescriptor,
-    RouteDescriptor,
-);
+pub fn default_status_message(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        416 => "Range Not Satisfiable",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "HTTP Error",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HttpError {
+    pub status: u16,
+    pub message: String,
+    pub code: Option<String>,
+    pub headers: Vec<(String, String)>,
+}
+impl HttpError {
+    pub fn new(status: u16, message: Option<impl Into<String>>) -> Self {
+        Self {
+            status,
+            message: message
+                .map(Into::into)
+                .unwrap_or_else(|| default_status_message(status).to_owned()),
+            code: None,
+            headers: Vec::new(),
+        }
+    }
+    pub fn with_code(mut self, code: impl Into<String>) -> Self {
+        self.code = Some(code.into());
+        self
+    }
+}
+impl fmt::Display for HttpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for HttpError {}
+
+#[derive(Debug, Clone)]
+pub enum ServerError {
+    Http(HttpError),
+    Validation(ValidationError),
+    Internal(String),
+    Core(CoreError),
+}
+impl ServerError {
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::Internal(message.into())
+    }
+}
+macro_rules! from_err {
+    ($($t:ty => $v:ident),*) => { $(impl From<$t> for ServerError { fn from(e: $t) -> Self { Self::$v(e) } })* };
+}
+from_err!(HttpError => Http, ValidationError => Validation);
+impl From<postcard::Error> for ServerError {
+    fn from(e: postcard::Error) -> Self {
+        Self::Internal(format!("postcard error: {e}"))
+    }
+}
+impl From<CoreError> for ServerError {
+    fn from(v: CoreError) -> Self {
+        match v {
+            CoreError::Validation(e) => Self::Validation(e),
+            o => Self::Core(o),
+        }
+    }
+}
+impl From<std::convert::Infallible> for ServerError {
+    fn from(v: std::convert::Infallible) -> Self {
+        match v {}
+    }
+}
+impl fmt::Display for ServerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Http(e) => e.fmt(f),
+            Self::Validation(e) => e.fmt(f),
+            Self::Internal(m) => f.write_str(m),
+            Self::Core(e) => e.fmt(f),
+        }
+    }
+}
+impl std::error::Error for ServerError {}
