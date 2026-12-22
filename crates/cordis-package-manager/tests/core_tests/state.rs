@@ -706,3 +706,149 @@ fn duplicates_reports_multi_version_packages_and_ignores_isolated_symlink_aliase
             .any(|i| i.version.as_deref() == Some("1.0.0") && !i.is_root)
     );
 }
+
+#[test]
+fn tree_reexpands_shallower_shared_dependency_under_max_depth() {
+    use cordis_package_manager::wire::TreeOptions;
+
+    let mut state = InstallState::new();
+    for name in ["a", "x", "y", "z"] {
+        state.insert(
+            format!("node_modules/{name}"),
+            pkg_ver(name, "1.0.0", &format!("/proj/node_modules/{name}")),
+        );
+    }
+
+    // Diamond with unequal depths: root `a` reaches `x` at depth 1 (`a -> x -> y -> z`),
+    // then root `x` is visited at depth 0.
+    let index = PackageIndex::from_graph(InstallGraph {
+        state,
+        root_dependencies: vec!["node_modules/a".into(), "node_modules/x".into()],
+        edges: vec![
+            ("node_modules/a".into(), "node_modules/x".into()),
+            ("node_modules/x".into(), "node_modules/y".into()),
+            ("node_modules/y".into(), "node_modules/z".into()),
+        ],
+    });
+
+    // Under max_depth = Some(2):
+    // - `a` (0) -> `x` (1) -> `y` (2, truncated)
+    // - `x` (0) must NOT be deduped; it expands `y` (1) -> `z` (2, truncated)
+    let bounded = index.tree(&TreeOptions {
+        max_depth: Some(2),
+        root_package: None,
+    });
+    assert_eq!(bounded.roots.len(), 2);
+
+    let root_a = &bounded.roots[0];
+    assert_eq!(root_a.name, "a");
+    assert!(!root_a.deduped);
+    assert_eq!(root_a.children.len(), 1);
+    let x_under_a = &root_a.children[0];
+    assert_eq!(x_under_a.name, "x");
+    assert!(!x_under_a.deduped);
+    assert_eq!(x_under_a.children.len(), 1);
+    assert_eq!(x_under_a.children[0].name, "y");
+    assert!(!x_under_a.children[0].deduped);
+    assert!(x_under_a.children[0].children.is_empty());
+
+    let root_x = &bounded.roots[1];
+    assert_eq!(root_x.name, "x");
+    assert!(!root_x.deduped);
+    assert_eq!(root_x.children.len(), 1);
+    let y_under_x = &root_x.children[0];
+    assert_eq!(y_under_x.name, "y");
+    assert!(!y_under_x.deduped);
+    assert_eq!(y_under_x.children.len(), 1);
+    assert_eq!(y_under_x.children[0].name, "z");
+    assert!(!y_under_x.children[0].deduped);
+    assert!(y_under_x.children[0].children.is_empty());
+
+    // Under max_depth = None:
+    // - `a` expands full chain `x -> y -> z`
+    // - root `x` is deduplicated (`deduped: true`, empty children) in O(V + E)
+    let unbounded = index.tree(&TreeOptions::default());
+    assert_eq!(unbounded.roots.len(), 2);
+    assert_eq!(
+        unbounded.roots[0].children[0].children[0].children[0].name,
+        "z"
+    );
+    let unbounded_x = &unbounded.roots[1];
+    assert_eq!(unbounded_x.name, "x");
+    assert!(unbounded_x.deduped);
+    assert!(unbounded_x.children.is_empty());
+
+    // Under max_depth = Some(0):
+    // - both roots are returned as non-deduped leaves without recording expansion
+    let depth0 = index.tree(&TreeOptions {
+        max_depth: Some(0),
+        root_package: None,
+    });
+    assert_eq!(depth0.roots.len(), 2);
+    assert!(
+        depth0
+            .roots
+            .iter()
+            .all(|n| !n.deduped && !n.cycle && n.children.is_empty())
+    );
+}
+
+#[test]
+fn tree_preserves_cycle_detection_with_min_expanded_depth() {
+    use cordis_package_manager::wire::TreeOptions;
+
+    let mut state = InstallState::new();
+    for name in ["a", "cyc-a", "cyc-b"] {
+        state.insert(
+            format!("node_modules/{name}"),
+            pkg_ver(name, "1.0.0", &format!("/proj/node_modules/{name}")),
+        );
+    }
+
+    // `a` reaches `cyc-a` at depth 1 before `cyc-a` is visited at depth 0.
+    let index = PackageIndex::from_graph(InstallGraph {
+        state,
+        root_dependencies: vec!["node_modules/a".into(), "node_modules/cyc-a".into()],
+        edges: vec![
+            ("node_modules/a".into(), "node_modules/cyc-a".into()),
+            ("node_modules/cyc-a".into(), "node_modules/cyc-b".into()),
+            ("node_modules/cyc-b".into(), "node_modules/cyc-a".into()),
+        ],
+    });
+
+    // Under max_depth = Some(2):
+    // - `a` (0) -> `cyc-a` (1) -> `cyc-b` (2, truncated)
+    // - `cyc-a` (0) re-expands `cyc-b` (1) -> `cyc-a` (2, cycle: true before depth truncation)
+    let bounded = index.tree(&TreeOptions {
+        max_depth: Some(2),
+        root_package: None,
+    });
+    assert_eq!(bounded.roots.len(), 2);
+
+    let cyc_a_under_a = &bounded.roots[0].children[0];
+    assert_eq!(cyc_a_under_a.name, "cyc-a");
+    assert!(!cyc_a_under_a.cycle);
+    assert_eq!(cyc_a_under_a.children.len(), 1);
+    assert_eq!(cyc_a_under_a.children[0].name, "cyc-b");
+    assert!(cyc_a_under_a.children[0].children.is_empty());
+
+    let root_cyc_a = &bounded.roots[1];
+    assert_eq!(root_cyc_a.name, "cyc-a");
+    assert!(!root_cyc_a.deduped);
+    assert!(!root_cyc_a.cycle);
+    assert_eq!(root_cyc_a.children.len(), 1);
+    let cyc_b = &root_cyc_a.children[0];
+    assert_eq!(cyc_b.name, "cyc-b");
+    assert_eq!(cyc_b.children.len(), 1);
+    assert_eq!(cyc_b.children[0].name, "cyc-a");
+    assert!(cyc_b.children[0].cycle);
+    assert!(cyc_b.children[0].children.is_empty());
+
+    // Under max_depth = None:
+    // - `a` expands `cyc-a -> cyc-b -> cyc-a (cycle: true)`
+    // - root `cyc-a` is deduplicated
+    let unbounded = index.tree(&TreeOptions::default());
+    assert!(unbounded.roots[0].children[0].children[0].children[0].cycle);
+    assert!(unbounded.roots[1].deduped);
+    assert!(unbounded.roots[1].children.is_empty());
+}
