@@ -224,6 +224,7 @@ impl Include {
                 cached_overlay_digests: [None, None, None],
                 cached_digest: None,
                 cached_version: None,
+                env_dirty: false,
                 ledger: IntegrityLedger::new(),
                 overlay_patches: Vec::new(),
                 programmatic_patches: config.patches,
@@ -626,6 +627,83 @@ impl Include {
     pub async fn refresh(&self) -> Result<(), IncludeError> {
         self.state.dirty_read.store(true, Ordering::SeqCst);
         self.flush().await
+    }
+
+    /// Replace the active environment snapshot for `${VAR}` interpolation and re-reconcile
+    /// the configuration file (bypassing the YAML composite digest short-circuit).
+    ///
+    /// If `${VAR}` interpolation, YAML parsing, or host reconciliation fails, the previous
+    /// environment snapshot is restored in memory and the last valid active configuration tree
+    /// remains intact.
+    pub async fn refresh_with_env(
+        &self,
+        env: Arc<HashMap<String, String>>,
+    ) -> Result<(), IncludeError> {
+        let result: Result<(), (IncludeError, IncludeErrorSnapshot)> = {
+            #[cfg(not(target_arch = "wasm32"))]
+            let _flush_guard = self.state.flush_lock.lock().await;
+
+            let (prev_env, prev_env_dirty) = {
+                let mut inner = lock(&self.state.inner);
+                let prev_env = inner.engine.env_snapshot();
+                let prev_env_dirty = inner.env_dirty;
+                inner.engine.set_env(env);
+                inner.env_dirty = true;
+                (prev_env, prev_env_dirty)
+            };
+
+            let prev_dirty_read = self.state.dirty_read.swap(false, Ordering::SeqCst);
+            let mut outcome = Ok(());
+            if let Err(err) = self.read_and_reconcile().await {
+                {
+                    let mut inner = lock(&self.state.inner);
+                    inner.engine.set_env(prev_env);
+                    inner.env_dirty = prev_env_dirty;
+                }
+                if prev_dirty_read {
+                    self.state.dirty_read.store(true, Ordering::SeqCst);
+                }
+                let snapshot = self.record_error_snapshot(&err);
+                outcome = Err((err, snapshot));
+            } else {
+                loop {
+                    let need_read = self.state.dirty_read.swap(false, Ordering::SeqCst);
+                    if need_read {
+                        if let Err(err) = self.read_and_reconcile().await {
+                            self.state.dirty_read.store(true, Ordering::SeqCst);
+                            let snapshot = self.record_error_snapshot(&err);
+                            outcome = Err((err, snapshot));
+                            break;
+                        }
+                        continue;
+                    }
+                    let need_write = self.state.dirty_write.swap(false, Ordering::SeqCst);
+                    if need_write {
+                        if let Err(err) = self.write_pending_journal().await {
+                            if !lock(&self.state.inner).engine.journal().is_empty() {
+                                self.state.dirty_write.store(true, Ordering::SeqCst);
+                            }
+                            let snapshot = self.record_error_snapshot(&err);
+                            outcome = Err((err, snapshot));
+                            break;
+                        }
+                        continue;
+                    }
+                    break;
+                }
+                if outcome.is_ok() {
+                    self.clear_last_error();
+                }
+            }
+            outcome
+        };
+
+        if let Err((err, snapshot)) = result {
+            let _ = self.state.ctx.emit::<IncludeErrorEvent>(&snapshot);
+            return Err(err);
+        }
+        self.state.ctx.tick().await;
+        Ok(())
     }
 
     /// Drain all pending reads and writes until the file and runtime state are synchronized.

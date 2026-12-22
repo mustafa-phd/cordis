@@ -586,6 +586,9 @@ pub struct WorkerConfig {
     /// (`<stem>.local.<ext>`, `<stem>.<mode>.<ext>`, `<stem>.<mode>.local.<ext>`).
     #[serde(default)]
     pub mode: Option<String>,
+    /// CLI options controlling `.env` cascade loading and watching.
+    #[serde(default)]
+    pub env: EnvLoadOptions,
     /// Daemon supervision options.
     pub daemon: DaemonConfig,
     /// Enable file watching / reload notifications.
@@ -645,6 +648,7 @@ impl Default for WorkerConfig {
             base_url: None,
             path: DEFAULT_CONFIG_PATH.to_string(),
             mode: None,
+            env: EnvLoadOptions::default(),
             daemon: DaemonConfig::default(),
             watch: false,
             log_level: None,

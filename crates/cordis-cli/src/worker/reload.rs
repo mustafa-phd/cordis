@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -17,10 +17,13 @@ use url::Url;
 
 use super::helpers::boot_concurrency;
 use super::runtime::{
-    ConfigReloadError, ConfigReloadOutcome, DirWatchEntry, NativeRuntime,
+    ConfigReloadError, ConfigReloadOutcome, ConfigWatchEvent, DirWatchEntry, NativeRuntime,
     ResolvedDeclarativePlugin, WATCH_DEBOUNCE, WasmReloadOutcome, WasmReloadSuccess,
     WatchedWasmPlugin,
 };
+use crate::builtin_registry::LiveEnvMap;
+use crate::config::EnvLoadOptions;
+use crate::env_loader::{format_env_parse_warning, load_cli_env_for_config_with_process_env};
 
 impl NativeRuntime {
     /// Drives one watch event (either a config file edit or a `.wasm` hot-reload completion).
@@ -77,11 +80,19 @@ impl NativeRuntime {
                         None => std::future::pending().await,
                     }
                 }, if has_config => {
-                    if maybe_cfg.is_some() {
-                        self.config_reload_deadline =
-                            Some(tokio::time::Instant::now() + WATCH_DEBOUNCE);
-                    } else {
-                        self.config_change_rx = None;
+                    match maybe_cfg {
+                        Some(ConfigWatchEvent::Env) => {
+                            self.pending_env_reload = true;
+                            self.config_reload_deadline =
+                                Some(tokio::time::Instant::now() + WATCH_DEBOUNCE);
+                        }
+                        Some(ConfigWatchEvent::Config) => {
+                            self.config_reload_deadline =
+                                Some(tokio::time::Instant::now() + WATCH_DEBOUNCE);
+                        }
+                        None => {
+                            self.config_change_rx = None;
+                        }
                     }
                 }
                 maybe_wasm = async {
@@ -143,6 +154,15 @@ impl NativeRuntime {
         }
     }
 
+    fn build_env_reload_context(&self) -> EnvReloadContext {
+        EnvReloadContext {
+            config_file_path: self.config_file_path.clone(),
+            env_options: self.env_options.clone(),
+            startup_process_env: Arc::clone(&self.startup_process_env),
+            live_env_map: Arc::clone(&self.live_env_map),
+        }
+    }
+
     fn launch_config_reload(&mut self) {
         if self.in_flight_config_reload.is_some() {
             return;
@@ -150,8 +170,10 @@ impl NativeRuntime {
         let include = self.include.clone();
         let known_paths: HashSet<PathBuf> =
             self.synced_include_components.keys().cloned().collect();
+        let reload_env = std::mem::take(&mut self.pending_env_reload) && !self.env_options.no_env;
+        let env_reload = reload_env.then(|| self.build_env_reload_context());
         self.in_flight_config_reload = Some(tokio::spawn(async move {
-            execute_config_reload(include, known_paths).await
+            execute_config_reload(include, known_paths, env_reload).await
         }));
     }
 
@@ -182,6 +204,9 @@ impl NativeRuntime {
         outcome: ConfigReloadOutcome,
         logger: &Logger,
     ) -> bool {
+        for warning in outcome.env_warnings {
+            logger.warn(vec![warning.into()]);
+        }
         match outcome.result {
             Ok(resolved) => {
                 logger.info(vec![
@@ -189,6 +214,12 @@ impl NativeRuntime {
                 ]);
                 self.apply_declarative_wasm_watches(resolved, logger);
                 true
+            }
+            Err(ConfigReloadError::Env(err)) => {
+                logger.warn(vec![
+                    format!("env reload failed for {}: {err}", self.include.url()).into(),
+                ]);
+                false
             }
             Err(ConfigReloadError::Reload(err)) => {
                 logger.warn(vec![
@@ -451,7 +482,8 @@ impl NativeRuntime {
     }
 
     /// Manually refreshes the active configuration (`Include::refresh` / `Include::flush`),
-    /// settles fibers, and synchronizes declarative `.wasm` plugin watches.
+    /// re-evaluates `.env` files (unless `--no-env` is set), settles fibers, and synchronizes
+    /// declarative `.wasm` plugin watches.
     ///
     /// Serializes against any active watch-triggered config reload and clears any stale pending
     /// debounce deadline before running the manual reload.
@@ -463,10 +495,12 @@ impl NativeRuntime {
             self.finish_config_reload(join_res, logger);
         }
         self.config_reload_deadline = None;
+        self.pending_env_reload = false;
 
         let known_paths: HashSet<PathBuf> =
             self.synced_include_components.keys().cloned().collect();
-        let outcome = execute_config_reload(self.include.clone(), known_paths).await;
+        let env_reload = (!self.env_options.no_env).then(|| self.build_env_reload_context());
+        let outcome = execute_config_reload(self.include.clone(), known_paths, env_reload).await;
         self.apply_config_reload_outcome(outcome, logger)
     }
 
@@ -715,27 +749,79 @@ async fn resolve_declarative_wasm_plugins(
     resolved
 }
 
+struct EnvReloadContext {
+    config_file_path: PathBuf,
+    env_options: EnvLoadOptions,
+    startup_process_env: Arc<BTreeMap<String, String>>,
+    live_env_map: LiveEnvMap,
+}
+
 async fn execute_config_reload(
     include: Include,
     known_paths: HashSet<PathBuf>,
+    env_reload: Option<EnvReloadContext>,
 ) -> ConfigReloadOutcome {
-    let flush_res = if include.has_pending_read() {
+    let mut env_warnings = Vec::new();
+    let mut next_live_env: Option<(LiveEnvMap, Arc<BTreeMap<String, String>>)> = None;
+
+    let flush_res = if let Some(env_ctx) = env_reload {
+        let config_path_str = env_ctx.config_file_path.to_string_lossy();
+        match load_cli_env_for_config_with_process_env(
+            &config_path_str,
+            &env_ctx.env_options,
+            &env_ctx.startup_process_env,
+        ) {
+            Ok(env_res) => {
+                env_warnings = env_res
+                    .loaded
+                    .diagnostics
+                    .iter()
+                    .map(format_env_parse_warning)
+                    .collect();
+                let next_btree = Arc::new(env_res.loaded.env.as_map().clone());
+                let next_include_env: Arc<HashMap<String, String>> = Arc::new(
+                    next_btree
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                );
+                let res = include.refresh_with_env(next_include_env).await;
+                if res.is_ok() {
+                    next_live_env = Some((env_ctx.live_env_map, next_btree));
+                }
+                res
+            }
+            Err(err) => {
+                return ConfigReloadOutcome {
+                    env_warnings,
+                    result: Err(ConfigReloadError::Env(err.to_string())),
+                };
+            }
+        }
+    } else if include.has_pending_read() {
         include.flush().await
     } else {
         include.refresh().await
     };
+
     if let Err(err) = flush_res {
         return ConfigReloadOutcome {
+            env_warnings,
             result: Err(ConfigReloadError::Reload(err.to_string())),
         };
     }
+    if let Some((live_env_map, next_btree)) = next_live_env {
+        *live_env_map.write().unwrap_or_else(|p| p.into_inner()) = next_btree;
+    }
     if let Err(err) = include.settle().await {
         return ConfigReloadOutcome {
+            env_warnings,
             result: Err(ConfigReloadError::Settle(err.to_string())),
         };
     }
     let resolved = resolve_declarative_wasm_plugins(&include, &known_paths).await;
     ConfigReloadOutcome {
+        env_warnings,
         result: Ok(resolved),
     }
 }

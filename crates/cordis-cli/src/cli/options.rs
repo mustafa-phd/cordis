@@ -529,6 +529,7 @@ pub(super) fn extract_worker_config(
 
     let env = extract_env_options(argv)?;
     worker_config.mode = env.mode.clone().or_else(|| base_config.mode.clone());
+    worker_config.env = env.clone();
 
     if let Some(profile_opt) = argv.options.get("wasmProfile") {
         match profile_opt {

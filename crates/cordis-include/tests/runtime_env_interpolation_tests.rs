@@ -1176,3 +1176,167 @@ async fn include_flush_validates_interpolation_before_disk_write_and_restores_jo
 
     include.dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn include_refresh_with_env_reinterpolates_unchanged_yaml_and_rolls_back_on_missing_var() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "cordis-include-env-refresh-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config_path = dir.join("cordis.yml");
+    let yaml = r#"- id: svc-1
+  name: echo
+  config:
+    endpoint: "${API_URL}"
+    token: "${REQUIRED_TOKEN:?token is required}"
+    port: "${PORT:-8080}"
+"#;
+    std::fs::write(&config_path, yaml).unwrap();
+
+    let local_fs = Arc::new(cordis_fs::local::LocalFs::new());
+    let fs = Fs::new();
+    let _mount = fs
+        .mount("file:///", local_fs as Arc<dyn FsProvider>)
+        .unwrap();
+
+    let seen_configs: Arc<Mutex<Vec<ConfigValue>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_configs);
+    let components = ComponentMap::new();
+    components.register(
+        "echo",
+        Component::with_config::<ConfigValue, _>(move |_ctx, cfg| {
+            seen_clone.lock().unwrap().push((*cfg).clone());
+            Ok(EffectOutput::None)
+        }),
+    );
+
+    let env_v1 = Arc::new(HashMap::from([
+        ("API_URL".to_owned(), "https://v1.example.com".to_owned()),
+        ("REQUIRED_TOKEN".to_owned(), "secret-token-v1".to_owned()),
+    ]));
+
+    let config_url = url::Url::from_file_path(&config_path).unwrap();
+    let ctx = Context::new();
+    let include = Include::start(
+        ctx,
+        fs,
+        IncludeConfig {
+            path: config_url.as_str().to_owned(),
+            watch: false,
+            env: Some(Arc::clone(&env_v1)),
+            ..IncludeConfig::default()
+        },
+        components,
+    )
+    .await
+    .expect("initial Include::start should succeed");
+    include.settle().await.unwrap();
+
+    let digest_before = include.cached_digest();
+    assert_eq!(
+        include.effective_tree()[0]
+            .get("config")
+            .unwrap()
+            .get("endpoint"),
+        Some(&ConfigValue::String("https://v1.example.com".into()))
+    );
+    assert_eq!(
+        include.effective_tree()[0]
+            .get("config")
+            .unwrap()
+            .get("port"),
+        Some(&ConfigValue::String("8080".into()))
+    );
+
+    // Refresh with v2 env WITHOUT modifying cordis.yml on disk: digest short-circuit must be bypassed.
+    let env_v2 = Arc::new(HashMap::from([
+        ("API_URL".to_owned(), "https://v2.example.com".to_owned()),
+        ("REQUIRED_TOKEN".to_owned(), "secret-token-v2".to_owned()),
+        ("PORT".to_owned(), "9090".to_owned()),
+    ]));
+    include
+        .refresh_with_env(Arc::clone(&env_v2))
+        .await
+        .expect("refresh_with_env should re-interpolate unchanged YAML");
+    include.settle().await.unwrap();
+
+    assert_eq!(include.cached_digest(), digest_before);
+    let cfg_v2 = include.effective_tree()[0].get("config").unwrap().clone();
+    assert_eq!(
+        cfg_v2.get("endpoint"),
+        Some(&ConfigValue::String("https://v2.example.com".into()))
+    );
+    assert_eq!(
+        cfg_v2.get("token"),
+        Some(&ConfigValue::String("secret-token-v2".into()))
+    );
+    assert_eq!(
+        cfg_v2.get("port"),
+        Some(&ConfigValue::String("9090".into()))
+    );
+
+    // Refresh with a broken env missing REQUIRED_TOKEN: must fail, roll back env to v2,
+    // and keep the last valid active configuration tree intact without leaking secret values.
+    let env_broken = Arc::new(HashMap::from([(
+        "API_URL".to_owned(),
+        "https://broken-secret-value.example.com".to_owned(),
+    )]));
+    let err = include
+        .refresh_with_env(env_broken)
+        .await
+        .expect_err("refresh_with_env must fail when REQUIRED_TOKEN is missing");
+    assert!(matches!(
+        err,
+        IncludeError::LoadReconcile(LoadReconcileError::EnvInterpolation(ref issues))
+            if issues.len() == 1 && issues[0].key == "REQUIRED_TOKEN"
+    ));
+    assert!(
+        !err.to_string().contains("broken-secret-value"),
+        "error message must not leak secret values: {err}"
+    );
+    assert_eq!(
+        include
+            .env_snapshot()
+            .get("REQUIRED_TOKEN")
+            .map(String::as_str),
+        Some("secret-token-v2"),
+        "previous env snapshot must be rolled back in memory"
+    );
+    assert_eq!(
+        include.effective_tree()[0]
+            .get("config")
+            .unwrap()
+            .get("endpoint"),
+        Some(&ConfigValue::String("https://v2.example.com".into())),
+        "active config tree must stay at last valid v2 state"
+    );
+
+    // Subsequent valid refresh recovers cleanly.
+    let env_v3 = Arc::new(HashMap::from([
+        ("API_URL".to_owned(), "https://v3.example.com".to_owned()),
+        ("REQUIRED_TOKEN".to_owned(), "secret-token-v3".to_owned()),
+    ]));
+    include
+        .refresh_with_env(env_v3)
+        .await
+        .expect("refresh_with_env should recover on valid env");
+    include.settle().await.unwrap();
+    let cfg_v3 = include.effective_tree()[0].get("config").unwrap().clone();
+    assert_eq!(
+        cfg_v3.get("endpoint"),
+        Some(&ConfigValue::String("https://v3.example.com".into()))
+    );
+    assert_eq!(
+        cfg_v3.get("port"),
+        Some(&ConfigValue::String("8080".into())),
+        "removed PORT key should fall back to default"
+    );
+
+    include.dispose().await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

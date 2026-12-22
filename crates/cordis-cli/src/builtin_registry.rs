@@ -16,5 +16,6 @@ pub use services::{BuiltinServiceContext, build_builtin_components};
 #[cfg(feature = "http")]
 pub use wasm_bridges::LateBindingHttpBridge;
 pub use wasm_bridges::{
-    SSR_BRIDGE_SERVICE, WASM_HTTP_BRIDGE_SERVICE, WasmRpcBridges, register_wasm_rpc_bridges,
+    LiveEnvMap, SSR_BRIDGE_SERVICE, WASM_HTTP_BRIDGE_SERVICE, WasmRpcBridges,
+    register_wasm_rpc_bridges, register_wasm_rpc_bridges_live,
 };
