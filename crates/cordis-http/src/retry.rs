@@ -111,11 +111,8 @@ pub fn parse_retry_after_at(value: Option<&str>, now_ms: u64) -> Option<u64> {
         let seconds = trimmed.parse::<u64>().ok()?;
         return Some(seconds.saturating_mul(1000));
     }
-    if let Ok(target_time) = httpdate::parse_http_date(trimmed) {
-        let target_ms = target_time
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()
-            .map(|d| d.as_millis() as u64)?;
+    if let Some(target_secs) = crate::http_util::parse_http_date(trimmed) {
+        let target_ms = u64::try_from(target_secs).ok()?.saturating_mul(1000);
         return Some(target_ms.saturating_sub(now_ms));
     }
     None

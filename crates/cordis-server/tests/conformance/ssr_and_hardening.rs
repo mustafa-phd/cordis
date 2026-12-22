@@ -1,5 +1,6 @@
 use super::harness::*;
 
+#[cfg(feature = "ssr")]
 #[tokio::test]
 async fn ssr_html_stream_out_of_order_suspense_and_strict_error_mapping() {
     use futures_util::StreamExt;

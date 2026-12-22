@@ -127,6 +127,7 @@ fn response_set_html_sets_default_content_type_preserves_override_and_marks_clai
     );
 }
 
+#[cfg(feature = "ssr")]
 #[test]
 fn response_set_html_stream_sets_content_type_and_preserves_override() {
     use futures_util::FutureExt;

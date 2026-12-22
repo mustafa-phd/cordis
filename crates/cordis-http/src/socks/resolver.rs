@@ -6,7 +6,6 @@
 //! for `socks4a`/`socks`/`socks5h`, and percent-decoded optional username/password credentials.
 
 use cordis_core::{Component, Context, CoreError, Disposable, EffectOutput, Inject, Service};
-use percent_encoding::percent_decode_str;
 use url::Url;
 
 use crate::{Http, ProxyDescriptor, SocksDnsMode, SocksProxyDescriptor, SocksVersion};
@@ -44,17 +43,13 @@ pub fn resolve_socks_descriptor_with_timeout(
     let username = if url.username().is_empty() {
         None
     } else {
-        Some(
-            percent_decode_str(url.username())
-                .decode_utf8_lossy()
-                .into_owned(),
-        )
+        Some(crate::http_util::decode_percent_lossy(url.username()).into_owned())
     };
     let password = url.password().and_then(|p| {
         if p.is_empty() {
             None
         } else {
-            Some(percent_decode_str(p).decode_utf8_lossy().into_owned())
+            Some(crate::http_util::decode_percent_lossy(p).into_owned())
         }
     });
 

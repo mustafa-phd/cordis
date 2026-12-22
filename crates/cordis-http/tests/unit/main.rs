@@ -5,6 +5,7 @@ mod cookie;
 mod decompress;
 mod error;
 mod event_stream;
+mod http_util;
 mod multipart;
 mod protocol;
 mod proxy_pool;

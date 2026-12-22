@@ -2,7 +2,6 @@ use std::io;
 use std::net::Ipv6Addr;
 use std::time::Duration;
 
-use percent_encoding::percent_decode_str;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use url::Url;
@@ -37,12 +36,10 @@ pub fn parse_http_proxy_url(proxy_url: &str) -> Result<ParsedHttpProxy, io::Erro
         .to_owned();
     let port = parsed.port_or_known_default().unwrap_or(8080);
     let auth = if !parsed.username().is_empty() || parsed.password().is_some() {
-        let user = percent_decode_str(parsed.username())
-            .decode_utf8_lossy()
-            .into_owned();
+        let user = crate::http_util::decode_percent_lossy(parsed.username()).into_owned();
         let pass = parsed
             .password()
-            .map(|p| percent_decode_str(p).decode_utf8_lossy().into_owned())
+            .map(|p| crate::http_util::decode_percent_lossy(p).into_owned())
             .unwrap_or_default();
         let token = crate::protocol::encode_base64(format!("{user}:{pass}").as_bytes());
         Some(format!("Basic {token}"))

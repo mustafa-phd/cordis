@@ -199,6 +199,265 @@ pub fn decode_query_component(input: &str) -> String {
     }
 }
 
+/// 256-byte O(1) lookup table for characters preserved unencoded by JavaScript `encodeURIComponent`:
+/// `A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `!`, `~`, `*`, `'`, `(`, `)`.
+const URI_COMPONENT_SAFE: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        table[i] = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+            );
+        i += 1;
+    }
+    table
+};
+
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
+/// Percent-encodes `input` matching JavaScript `encodeURIComponent` using a 256-byte O(1) lookup
+/// table.
+pub fn encode_uri_component(input: &str) -> String {
+    let bytes = input.as_bytes();
+    if bytes.iter().all(|&b| URI_COMPONENT_SAFE[b as usize]) {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if URI_COMPONENT_SAFE[b as usize] {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX_UPPER[(b >> 4) as usize] as char);
+            out.push(HEX_UPPER[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Parses an RFC 9110 HTTP-date (IMF-fixdate, RFC 850, or `asctime`) into Unix timestamp
+/// seconds (which may be negative for dates before `1970-01-01T00:00:00Z`).
+pub fn parse_http_date(input: &str) -> Option<i64> {
+    let bytes = input.trim_ascii().as_bytes();
+    if bytes.len() == 29 && &bytes[3..5] == b", " {
+        parse_imf_fixdate(bytes)
+    } else if bytes.len() == 24 && bytes[3] == b' ' && bytes[7] == b' ' {
+        parse_asctime(bytes)
+    } else {
+        parse_rfc850(bytes)
+    }
+}
+
+/// Formats `unix_secs` (seconds since `1970-01-01T00:00:00Z`) as an RFC 9110 IMF-fixdate string
+/// (e.g. `Sun, 06 Nov 1994 08:49:37 GMT`).
+///
+/// Returns `None` if the resulting year cannot be represented as a 4-digit year (`0000..=9999`).
+pub fn format_http_date(unix_secs: u64) -> Option<String> {
+    const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+
+    let days = i64::try_from(unix_secs / 86_400).ok()?;
+    let rem = (unix_secs % 86_400) as u32;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+
+    // Howard Hinnant's O(1) days-to-civil algorithm (epoch 1970-01-01 = 0).
+    let z = days.checked_add(719_468)?;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u8;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as usize;
+    let year = y + i64::from(month <= 2);
+    if !(0..=9999).contains(&year) {
+        return None;
+    }
+    let wday = WEEKDAYS[(days + 4).rem_euclid(7) as usize];
+    let mon = MONTHS[month - 1];
+    Some(format!(
+        "{wday}, {day:02} {mon} {year:04} {hour:02}:{min:02}:{sec:02} GMT"
+    ))
+}
+
+fn parse_imf_fixdate(b: &[u8]) -> Option<i64> {
+    if b.len() != 29
+        || !is_short_weekday(&b[0..3])
+        || &b[3..5] != b", "
+        || b[7] != b' '
+        || b[11] != b' '
+        || b[16] != b' '
+        || &b[25..29] != b" GMT"
+    {
+        return None;
+    }
+    let day = parse_u8_2(&b[5..7])?;
+    let month = parse_month(&b[8..11])?;
+    let year = parse_i64_4(&b[12..16])?;
+    let (hour, min, sec) = parse_hms(&b[17..25])?;
+    to_unix_secs(year, month, day, hour, min, sec)
+}
+
+fn parse_rfc850(b: &[u8]) -> Option<i64> {
+    let comma = b.iter().position(|&c| c == b',')?;
+    if !is_long_weekday(&b[..comma]) || b.get(comma + 1) != Some(&b' ') {
+        return None;
+    }
+    let rest = &b[comma + 2..];
+    if rest.len() != 22
+        || rest[2] != b'-'
+        || rest[6] != b'-'
+        || rest[9] != b' '
+        || &rest[18..22] != b" GMT"
+    {
+        return None;
+    }
+    let day = parse_u8_2(&rest[0..2])?;
+    let month = parse_month(&rest[3..6])?;
+    let yy = i64::from(parse_u8_2(&rest[7..9])?);
+    let year = if yy < 70 { 2000 + yy } else { 1900 + yy };
+    let (hour, min, sec) = parse_hms(&rest[10..18])?;
+    to_unix_secs(year, month, day, hour, min, sec)
+}
+
+fn parse_asctime(b: &[u8]) -> Option<i64> {
+    if b.len() != 24
+        || !is_short_weekday(&b[0..3])
+        || b[3] != b' '
+        || b[7] != b' '
+        || b[10] != b' '
+        || b[19] != b' '
+    {
+        return None;
+    }
+    let month = parse_month(&b[4..7])?;
+    let day = if b[8] == b' ' {
+        parse_digit(b[9])?
+    } else {
+        parse_u8_2(&b[8..10])?
+    };
+    let (hour, min, sec) = parse_hms(&b[11..19])?;
+    let year = parse_i64_4(&b[20..24])?;
+    to_unix_secs(year, month, day, hour, min, sec)
+}
+
+#[inline]
+fn is_short_weekday(b: &[u8]) -> bool {
+    matches!(
+        b,
+        b"Mon" | b"Tue" | b"Wed" | b"Thu" | b"Fri" | b"Sat" | b"Sun"
+    )
+}
+
+#[inline]
+fn is_long_weekday(b: &[u8]) -> bool {
+    matches!(
+        b,
+        b"Monday" | b"Tuesday" | b"Wednesday" | b"Thursday" | b"Friday" | b"Saturday" | b"Sunday"
+    )
+}
+
+#[inline]
+fn parse_month(b: &[u8]) -> Option<u8> {
+    match b {
+        b"Jan" => Some(1),
+        b"Feb" => Some(2),
+        b"Mar" => Some(3),
+        b"Apr" => Some(4),
+        b"May" => Some(5),
+        b"Jun" => Some(6),
+        b"Jul" => Some(7),
+        b"Aug" => Some(8),
+        b"Sep" => Some(9),
+        b"Oct" => Some(10),
+        b"Nov" => Some(11),
+        b"Dec" => Some(12),
+        _ => None,
+    }
+}
+
+#[inline]
+fn parse_digit(b: u8) -> Option<u8> {
+    b.is_ascii_digit().then(|| b - b'0')
+}
+
+#[inline]
+fn parse_u8_2(b: &[u8]) -> Option<u8> {
+    let hi = parse_digit(b[0])?;
+    let lo = parse_digit(b[1])?;
+    Some(hi * 10 + lo)
+}
+
+#[inline]
+fn parse_i64_4(b: &[u8]) -> Option<i64> {
+    let d0 = i64::from(parse_digit(b[0])?);
+    let d1 = i64::from(parse_digit(b[1])?);
+    let d2 = i64::from(parse_digit(b[2])?);
+    let d3 = i64::from(parse_digit(b[3])?);
+    Some(d0 * 1000 + d1 * 100 + d2 * 10 + d3)
+}
+
+#[inline]
+fn parse_hms(b: &[u8]) -> Option<(u8, u8, u8)> {
+    if b[2] != b':' || b[5] != b':' {
+        return None;
+    }
+    let hour = parse_u8_2(&b[0..2])?;
+    let min = parse_u8_2(&b[3..5])?;
+    let sec = parse_u8_2(&b[6..8])?;
+    if hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    Some((hour, min, sec))
+}
+
+#[inline]
+const fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+#[inline]
+const fn days_in_month(year: i64, month: u8) -> u8 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+#[inline]
+fn to_unix_secs(year: i64, month: u8, day: u8, hour: u8, min: u8, sec: u8) -> Option<i64> {
+    if day == 0 || day > days_in_month(year, month) {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3_600 + i64::from(min) * 60 + i64::from(sec))?;
+    Some(secs)
+}
+
 /// Platform-selected dynamic JSON value (`sonic_rs::Value` on native targets,
 /// `serde_json::Value` on `wasm32`).
 #[cfg(not(target_arch = "wasm32"))]

@@ -577,6 +577,7 @@ impl Response {
     /// Streams a `cordis_ssr::Html` document directly as zero-copy `bytes::Bytes` chunks
     /// using default [`cordis_ssr::RenderOptions`], defaulting `content-type` to
     /// `text/html; charset=utf-8` if not already set, and marks the response as claimed.
+    #[cfg(feature = "ssr")]
     pub fn set_html_stream(&self, html: cordis_ssr::Html) -> &Self {
         self.set_html_stream_with_options(html, cordis_ssr::RenderOptions::default())
     }
@@ -585,6 +586,7 @@ impl Response {
     /// using custom [`cordis_ssr::RenderOptions`], defaulting `content-type` to
     /// `text/html; charset=utf-8`, `x-content-type-options` to `nosniff`, and `cache-control`
     /// to `no-store` if not already set, and marks the response as claimed.
+    #[cfg(feature = "ssr")]
     pub fn set_html_stream_with_options(
         &self,
         html: cordis_ssr::Html,

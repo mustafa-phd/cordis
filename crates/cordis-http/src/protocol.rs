@@ -5,7 +5,6 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cordis_fs::{Fs, FsError, FsErrorCode};
 use futures_util::{StreamExt, stream};
-use percent_encoding::percent_decode_str;
 use url::Url;
 
 use crate::body::HttpResponse;
@@ -47,23 +46,19 @@ pub fn handle_data_url(url: &Url, init: &FetchInit) -> Result<Option<HttpRespons
         })?;
         (media_type.to_owned(), Bytes::from(decoded))
     } else {
-        // Mirror JS `decodeURIComponent(data)` strict validation:
+        // Mirror JS `decodeURIComponent(data)` strict validation in a single pass:
         // every `%` must be followed by 2 hex digits and the decoded bytes must be valid UTF-8.
-        validate_percent_encoding(data, &init.method, href)?;
-        let decoded_str = percent_decode_str(data).decode_utf8().map_err(|e| {
+        let decoded_str = crate::http_util::decode_percent_strict(data).map_err(|e| {
             HttpError::network(
                 &init.method,
                 href,
                 Some(std::sync::Arc::new(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
-                    format!("URI malformed: {e}"),
+                    e,
                 ))),
             )
         })?;
-        (
-            meta.to_owned(),
-            Bytes::copy_from_slice(decoded_str.as_bytes()),
-        )
+        (meta.to_owned(), Bytes::from(decoded_str.into_bytes()))
     };
 
     let mut headers = HttpHeaders::new();
@@ -74,32 +69,6 @@ pub fn handle_data_url(url: &Url, init: &FetchInit) -> Result<Option<HttpRespons
             .with_url(href)
             .with_headers(headers),
     ))
-}
-
-fn validate_percent_encoding(data: &str, method: &str, href: &str) -> Result<(), HttpError> {
-    let bytes = data.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len()
-                || !bytes[i + 1].is_ascii_hexdigit()
-                || !bytes[i + 2].is_ascii_hexdigit()
-            {
-                return Err(HttpError::network(
-                    method,
-                    href,
-                    Some(std::sync::Arc::new(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "URI malformed",
-                    ))),
-                ));
-            }
-            i += 3;
-        } else {
-            i += 1;
-        }
-    }
-    Ok(())
 }
 
 /// Handles `file:` URLs through `cordis_fs::Fs`.
