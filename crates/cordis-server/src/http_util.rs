@@ -7,6 +7,8 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
+use crate::body::Headers;
+
 /// Canonical RFC 9110 hop-by-hop headers stripped across proxy and WebSocket upgrade boundaries.
 pub const HOP_BY_HOP_HEADERS: &[&str] = &[
     "connection",
@@ -286,6 +288,76 @@ pub fn format_http_date(unix_secs: u64) -> Option<String> {
     Some(format!(
         "{wday}, {day:02} {mon} {year:04} {hour:02}:{min:02}:{sec:02} GMT"
     ))
+}
+
+/// Computes an RFC 9110 `ETag` from raw payload bytes using BLAKE3.
+///
+/// When `strong` is `true`, emits a strong entity-tag (`"<hex>"`); when `false`,
+/// emits a weak entity-tag (`W/"<hex>"`).
+pub fn compute_etag_bytes(bytes: &[u8], strong: bool) -> String {
+    let hex = blake3::hash(bytes).to_hex();
+    if strong {
+        format!("\"{hex}\"")
+    } else {
+        format!("W/\"{hex}\"")
+    }
+}
+
+/// Evaluates `If-None-Match` and `If-Modified-Since` per RFC 9110 Sections 13.1.2-13.1.3.
+///
+/// `If-None-Match` takes precedence over `If-Modified-Since`. Entity-tag matching uses
+/// weak comparison (ignoring the `W/` prefix) and supports comma-separated lists and `*`.
+pub fn is_fresh(req_headers: &Headers, etag: Option<&str>, mtime_ms: Option<i64>) -> bool {
+    if let Some(if_none_match) = req_headers.get_cow("if-none-match") {
+        let trimmed = if_none_match.trim();
+        if trimmed == "*" {
+            return true;
+        }
+        let Some(etag) = etag else {
+            return false;
+        };
+        let etag = etag.trim();
+        let target_opaque = etag.strip_prefix("W/").unwrap_or(etag);
+        return match_etag_list(trimmed, target_opaque);
+    }
+
+    if let (Some(if_modified_since), Some(mtime_ms)) =
+        (req_headers.get_cow("if-modified-since"), mtime_ms)
+        && mtime_ms >= 0
+        && let Some(since_secs) = parse_http_date(if_modified_since.trim())
+    {
+        return (mtime_ms / 1000) <= since_secs;
+    }
+
+    false
+}
+
+/// Hand-written scanner for `(?:W/)?"[^"]*"` tokens in an `If-None-Match` header.
+fn match_etag_list(header: &str, target_opaque: &str) -> bool {
+    if target_opaque.len() < 2 || !target_opaque.starts_with('"') || !target_opaque.ends_with('"') {
+        return false;
+    }
+    let bytes = header.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'"' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                let token = &header[start..=i];
+                if token == target_opaque {
+                    return true;
+                }
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
 }
 
 fn parse_imf_fixdate(b: &[u8]) -> Option<i64> {

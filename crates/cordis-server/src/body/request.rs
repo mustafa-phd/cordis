@@ -680,6 +680,17 @@ impl Request {
         })
     }
 
+    /// Evaluates conditional freshness headers (`If-None-Match`, `If-Modified-Since`)
+    /// per RFC 9110 Sections 13.1.2-13.1.3 without cloning request headers.
+    ///
+    /// Returns `false` for HTTP methods other than `GET` and `HEAD`.
+    pub fn is_fresh(&self, etag: Option<&str>, last_modified_ms: Option<i64>) -> bool {
+        if !matches!(self.method(), "GET" | "HEAD") {
+            return false;
+        }
+        self.with_headers(|h| crate::http_util::is_fresh(h, etag, last_modified_ms))
+    }
+
     /// Validates the `Content-Length` header against the effective [`BodyLimit`],
     /// returning `413 Payload Too Large` immediately when exceeded.
     pub fn check_content_length(&self) -> Result<(), ServerError> {

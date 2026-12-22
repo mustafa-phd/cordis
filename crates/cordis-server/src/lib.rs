@@ -77,7 +77,7 @@ pub use events::{
     ServerRouteRequestPayload, ServerUpgradeEvent, ServerUpgradePayload,
 };
 pub use health::{HealthIndicatorFn, HealthRegistry, encode_health_report, wants_postcard};
-pub use http_util::JsonValue;
+pub use http_util::{JsonValue, compute_etag_bytes, is_fresh};
 pub use multipart::{
     DEFAULT_MULTIPART_MAX_FILE_BYTES, DEFAULT_MULTIPART_MAX_FILE_PARTS,
     DEFAULT_MULTIPART_MAX_HEADER_BYTES, DEFAULT_MULTIPART_MAX_PARTS,
