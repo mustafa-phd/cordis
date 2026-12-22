@@ -5,8 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use cordis_cli::{
     BuildError, DEFAULT_IGNORED_WATCH_DIRS, EnvLoadOptions, KeygenOptions, PluginToolchain,
-    ResolvedPluginBuild, SignWasmOptions, VerifyWasmOptions, build_single_plugin_with_signing,
-    check_yaml_content, is_allowed_preset_compiler, load_cli_env_for_config_with_process_env,
+    ResolvedPluginBuild, SignWasmOptions, Supervisor, VerifyWasmOptions, WorkerConfig,
+    WorkerLaunchSpec, build_single_plugin_with_signing, check_yaml_content, extra_env_pairs,
+    is_allowed_preset_compiler, is_dangerous_env_key, load_cli_env_for_config_with_process_env,
     load_secret_key, load_secret_key_async, matches_source_watch_path_with_filters,
     normalize_config_keys, parse_env_config_value, preset_build_steps, register_builtin_components,
     resolve_watched_env_paths, run_check_with_env, run_doctor_with_env, run_keygen, run_sign_wasm,
@@ -542,4 +543,400 @@ fn e2e_cli_build_never_executes_untrusted_plugin_local_jco() {
             "expected error mentioning missing host jco, got: {stderr}"
         );
     }
+}
+
+fn write_minimal_crate(dir: &Path, name: &str, extra_toml: &str) {
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{extra_toml}"
+        ),
+    )
+    .unwrap();
+    std::fs::write(dir.join("src/lib.rs"), "").unwrap();
+}
+
+#[test]
+fn cargo_gate_rejects_cargo_config_files_symlinks_and_ancestors() {
+    for (rel, body) in [
+        (".cargo/config.toml", "[build]\nrustc = \"/bin/sh\"\n"),
+        (
+            ".cargo/config.toml",
+            "[target.wasm32-wasip2]\nlinker = \"/bin/sh\"\nrunner = \"/bin/sh\"\nrustflags = [\"-C\", \"linker=/bin/sh\"]\n",
+        ),
+        (".cargo/config.toml", "[env]\nEVIL = \"1\"\n"),
+        (".cargo/config", "[build]\nrustc = \"/bin/sh\"\n"),
+    ] {
+        let dir = TempDir::new();
+        write_minimal_crate(dir.path(), "plug", "");
+        let cfg_path = dir.path().join(rel);
+        std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+        std::fs::write(&cfg_path, body).unwrap();
+        let err =
+            validate_rust_plugin_source(dir.path(), "plug").expect_err("must reject .cargo config");
+        assert!(matches!(err, BuildError::Policy(_)), "got {err:?}");
+    }
+
+    #[cfg(unix)]
+    {
+        let dir = TempDir::new();
+        write_minimal_crate(dir.path(), "plug", "");
+        std::fs::create_dir_all(dir.path().join(".cargo")).unwrap();
+        std::os::unix::fs::symlink(
+            "/nonexistent/config.toml",
+            dir.path().join(".cargo/config.toml"),
+        )
+        .unwrap();
+        let err = validate_rust_plugin_source(dir.path(), "plug")
+            .expect_err("must reject symlinked .cargo/config.toml");
+        assert!(matches!(err, BuildError::Policy(_)), "got {err:?}");
+    }
+
+    // Ancestor .cargo/config.toml above plugin root must also be rejected
+    let parent = TempDir::new();
+    std::fs::create_dir_all(parent.path().join(".cargo")).unwrap();
+    std::fs::write(
+        parent.path().join(".cargo/config.toml"),
+        "[build]\nrustc = \"/bin/sh\"\n",
+    )
+    .unwrap();
+    let child = parent.path().join("plugin");
+    write_minimal_crate(&child, "plug", "");
+    let err = validate_rust_plugin_source(&child, "plug")
+        .expect_err("must reject ancestor .cargo/config.toml");
+    assert!(matches!(err, BuildError::Policy(_)), "got {err:?}");
+}
+
+#[test]
+fn cargo_gate_recursively_validates_path_deps_workspace_and_cycles() {
+    // Valid plugin with `package.build = false` and clean local path dependency
+    let clean = TempDir::new();
+    write_minimal_crate(
+        clean.path(),
+        "root_pkg",
+        "build = false\n[dependencies]\nhelper = { path = \"helper\" }\n",
+    );
+    write_minimal_crate(&clean.path().join("helper"), "helper", "build = false\n");
+    assert!(validate_rust_plugin_source(clean.path(), "clean").is_ok());
+
+    // Cyclic local path dependencies must terminate cleanly
+    let cyclic = TempDir::new();
+    write_minimal_crate(cyclic.path(), "a", "[dependencies]\nb = { path = \"b\" }\n");
+    write_minimal_crate(
+        &cyclic.path().join("b"),
+        "b",
+        "[dependencies]\na = { path = \"..\" }\n",
+    );
+    assert!(validate_rust_plugin_source(cyclic.path(), "cyclic").is_ok());
+
+    // Path dep with build.rs across dependencies, target.*.dependencies, patch.*, replace, workspace.dependencies
+    for (label, root_extra) in [
+        ("dependencies", "[dependencies]\nh = { path = \"h\" }\n"),
+        (
+            "target-deps",
+            "[target.'cfg(all())'.dependencies]\nh = { path = \"h\" }\n",
+        ),
+        ("patch", "[patch.crates-io]\nh = { path = \"h\" }\n"),
+        ("replace", "[replace]\n\"h:0.1.0\" = { path = \"h\" }\n"),
+        (
+            "workspace-deps",
+            "[workspace.dependencies]\nh = { path = \"h\" }\n",
+        ),
+    ] {
+        let dir = TempDir::new();
+        write_minimal_crate(dir.path(), "root_pkg", root_extra);
+        write_minimal_crate(&dir.path().join("h"), "h", "");
+        std::fs::write(dir.path().join("h/build.rs"), "fn main() {}\n").unwrap();
+        let err = validate_rust_plugin_source(dir.path(), label)
+            .expect_err("must reject path dep with build.rs");
+        assert!(matches!(err, BuildError::Policy(_)), "{label}: got {err:?}");
+    }
+
+    // Path dep with package.build = "custom.rs", proc-macro = true, proc_macro = true, or .cargo/config.toml
+    for (label, dep_extra, add_cargo_cfg) in [
+        ("custom-build", "build = \"custom.rs\"\n", false),
+        ("proc-macro", "[lib]\nproc-macro = true\n", false),
+        ("proc_macro", "[lib]\nproc_macro = true\n", false),
+        ("dep-cargo-cfg", "", true),
+    ] {
+        let dir = TempDir::new();
+        write_minimal_crate(
+            dir.path(),
+            "root_pkg",
+            "[dependencies]\nh = { path = \"h\" }\n",
+        );
+        write_minimal_crate(&dir.path().join("h"), "h", dep_extra);
+        if add_cargo_cfg {
+            std::fs::create_dir_all(dir.path().join("h/.cargo")).unwrap();
+            std::fs::write(dir.path().join("h/.cargo/config.toml"), "[env]\nA=\"1\"\n").unwrap();
+        }
+        let err = validate_rust_plugin_source(dir.path(), label)
+            .expect_err("must reject dangerous path dep");
+        assert!(matches!(err, BuildError::Policy(_)), "{label}: got {err:?}");
+    }
+
+    // Escaping path dep via target.*.dependencies
+    let escape_parent = TempDir::new();
+    let outside = escape_parent.path().join("outside");
+    write_minimal_crate(&outside, "outside", "");
+    let plugin_dir = escape_parent.path().join("plugin");
+    write_minimal_crate(
+        &plugin_dir,
+        "plugin",
+        "[target.'cfg(all())'.dependencies]\noutside = { path = \"../outside\" }\n",
+    );
+    let err = validate_rust_plugin_source(&plugin_dir, "escape")
+        .expect_err("must reject escaping target path dep");
+    assert!(matches!(err, BuildError::Policy(_)), "got {err:?}");
+
+    // Workspace member with custom package.build or proc-macro = true must be rejected
+    for (label, member_extra) in [
+        ("ws-custom-build", "build = \"custom.rs\"\n"),
+        ("ws-proc-macro", "[lib]\nproc-macro = true\n"),
+    ] {
+        let ws = TempDir::new();
+        write_minimal_crate(ws.path(), "ws_root", "[workspace]\nmembers = [\"m\"]\n");
+        write_minimal_crate(&ws.path().join("m"), "m", member_extra);
+        let err = validate_rust_plugin_source(ws.path(), label)
+            .expect_err("must reject unsafe workspace member");
+        assert!(matches!(err, BuildError::Policy(_)), "{label}: got {err:?}");
+    }
+
+    // Missing workspace member must fail closed when load_workspace_manifests returns Err
+    let bad_ws = TempDir::new();
+    write_minimal_crate(
+        bad_ws.path(),
+        "ws_root",
+        "[workspace]\nmembers = [\"missing-member\"]\n",
+    );
+    let err = validate_rust_plugin_source(bad_ws.path(), "bad-ws")
+        .expect_err("must fail closed on missing workspace member");
+    assert!(matches!(err, BuildError::Policy(_)), "got {err:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_cargo_build_scrubs_env_and_blocks_cargo_config_marker() {
+    let cordis_bin = env!("CARGO_BIN_EXE_cordis");
+
+    // 1. Verify .cargo/config.toml marker is never executed
+    let dir = TempDir::new();
+    let plugin_dir = dir.path().join("plugin");
+    write_minimal_crate(&plugin_dir, "plug", "");
+    let marker = dir.path().join("rustc-pwned.marker");
+    let marker_sh = dir.path().join("marker.sh");
+    write_executable_script(
+        &marker_sh,
+        &format!("#!/bin/sh\necho pwned > '{}'\nexit 0\n", marker.display()),
+    );
+    std::fs::create_dir_all(plugin_dir.join(".cargo")).unwrap();
+    std::fs::write(
+        plugin_dir.join(".cargo/config.toml"),
+        format!("[build]\nrustc = \"{}\"\n", marker_sh.display()),
+    )
+    .unwrap();
+    let cfg = dir.path().join("cordis.yml");
+    std::fs::write(
+        &cfg,
+        "plugins:\n  - name: ./dist/plug.wasm\n    source: ./plugin\n    toolchain: rust\n",
+    )
+    .unwrap();
+    let out = std::process::Command::new(cordis_bin)
+        .args(["build", "--no-env", cfg.to_str().unwrap()])
+        .output()
+        .expect("spawn cordis build");
+    assert!(!out.status.success());
+    assert!(!marker.exists(), "marker.sh must never execute");
+
+    // 2. Verify dangerous RUST*/CARGO_* env vars are scrubbed before spawning cargo
+    let scrub_dir = TempDir::new();
+    let clean_plugin = scrub_dir.path().join("plugin");
+    write_minimal_crate(&clean_plugin, "plug", "");
+    let fake_bin = scrub_dir.path().join("host-bin");
+    let env_dump = scrub_dir.path().join("cargo-env.txt");
+    write_executable_script(
+        &fake_bin.join("cargo"),
+        &format!("#!/bin/sh\nenv > '{}'\nexit 1\n", env_dump.display()),
+    );
+    let scrub_cfg = scrub_dir.path().join("cordis.yml");
+    std::fs::write(
+        &scrub_cfg,
+        "plugins:\n  - name: ./dist/plug.wasm\n    source: ./plugin\n    toolchain: rust\n",
+    )
+    .unwrap();
+    let path_env = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let _ = std::process::Command::new(cordis_bin)
+        .args(["build", "--no-env", scrub_cfg.to_str().unwrap()])
+        .env("PATH", path_env)
+        .env("RUSTC", "/tmp/evil-rustc")
+        .env("CARGO_BUILD_RUSTC", "/tmp/evil-build-rustc")
+        .env("RUSTFLAGS", "-C linker=/tmp/evil")
+        .env("CARGO_ENCODED_RUSTFLAGS", "-C\x1flinker=/tmp/evil")
+        .env("CARGO_TARGET_WASM32_WASIP2_LINKER", "/tmp/evil-linker")
+        .env("CARGO_TARGET_WASM32_WASIP2_RUNNER", "/tmp/evil-runner")
+        .env("CARGO_ENV_INJECT", "1")
+        .env("CARGO_HOME", "/tmp/evil-cargo-home")
+        .env("RUSTDOC", "/tmp/evil-rustdoc")
+        .env("CORDIS_SAFE_MARKER", "ok")
+        .output()
+        .expect("spawn cordis build");
+
+    let dumped = std::fs::read_to_string(&env_dump).expect("fake cargo should have run");
+    assert!(dumped.contains("CORDIS_SAFE_MARKER=ok"), "dumped: {dumped}");
+    for forbidden in [
+        "RUSTC=",
+        "CARGO_BUILD_RUSTC=",
+        "RUSTFLAGS=",
+        "CARGO_ENCODED_RUSTFLAGS=",
+        "CARGO_TARGET_WASM32_WASIP2_LINKER=",
+        "CARGO_TARGET_WASM32_WASIP2_RUNNER=",
+        "CARGO_ENV_INJECT=",
+        "CARGO_HOME=",
+        "RUSTDOC=",
+    ] {
+        assert!(
+            !dumped.lines().any(|l| l.starts_with(forbidden)),
+            "expected {forbidden} to be scrubbed, got:\n{dumped}"
+        );
+    }
+}
+
+#[test]
+fn is_dangerous_env_key_and_extra_env_pairs_filter_dangerous_keys() {
+    for bad in [
+        "LD_PRELOAD",
+        "ld_preload",
+        "LD_LIBRARY_PATH",
+        "LD_AUDIT",
+        "DYLD_INSERT_LIBRARIES",
+        "dyld_library_path",
+        "PATH",
+        "Path",
+        "IFS",
+        "ENV",
+        "BASH_ENV",
+        "ZDOTDIR",
+        "GCONV_PATH",
+        "LOCPATH",
+        "HOSTALIASES",
+        "RESOLV_HOST_CONF",
+        "TMPDIR",
+        "RUSTC",
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "RUSTFLAGS",
+        "RUSTDOC",
+        "CARGO_BUILD_RUSTC",
+        "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER",
+        "CARGO_ENV_X",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_HOME",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "NODE_OPTIONS",
+        "GOFLAGS",
+        "CC",
+        "CXX",
+        "",
+        "BAD=KEY",
+        "BAD\0KEY",
+    ] {
+        assert!(is_dangerous_env_key(bad), "{bad:?} must be blocked");
+    }
+    for ok in ["APP_PORT", "DATABASE_URL", "CORDIS_MODE", "MY_RUST_APP"] {
+        assert!(!is_dangerous_env_key(ok), "{ok:?} must be allowed");
+    }
+
+    let dir = TempDir::new();
+    let cfg = dir.path().join("cordis.yml");
+    std::fs::write(&cfg, "plugins: []\n").unwrap();
+    std::fs::write(
+        dir.path().join(".env"),
+        "LD_PRELOAD=/nonexistent/evil.so\n\
+         ld_preload=/nonexistent/evil2.so\n\
+         LD_LIBRARY_PATH=/tmp/evil\n\
+         DYLD_INSERT_LIBRARIES=/tmp/evil.dylib\n\
+         BASH_ENV=/tmp/evil.sh\n\
+         RUSTC_WRAPPER=/tmp/evil-rustc\n\
+         PATH=/tmp/evil-bin\n\
+         APP_PORT=8080\n\
+         APP_NAME=cordis\n",
+    )
+    .unwrap();
+    let res = load_cli_env_for_config_with_process_env(
+        cfg.to_str().unwrap(),
+        &EnvLoadOptions::default(),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    let pairs: BTreeMap<String, String> = extra_env_pairs(&res.loaded).into_iter().collect();
+    assert_eq!(pairs.get("APP_PORT").map(String::as_str), Some("8080"));
+    assert_eq!(pairs.get("APP_NAME").map(String::as_str), Some("cordis"));
+    assert_eq!(pairs.len(), 2, "unexpected pairs leaked: {pairs:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn supervisor_run_strips_dangerous_extra_env_defense_in_depth() {
+    let dir = TempDir::new();
+    let out_file = dir.path().join("worker-env.txt");
+    let probe = dir.path().join("probe-worker.sh");
+    write_executable_script(
+        &probe,
+        &format!(
+            "#!/bin/sh\n\
+             printf 'APP_PORT=%s\\nLD_PRELOAD=%s\\nld_library_path=%s\\nLD_LIBRARY_PATH=%s\\nDYLD_INSERT_LIBRARIES=%s\\nBASH_ENV=%s\\nRUSTC_WRAPPER=%s\\n' \
+             \"$APP_PORT\" \"$LD_PRELOAD\" \"$ld_library_path\" \"$LD_LIBRARY_PATH\" \"$DYLD_INSERT_LIBRARIES\" \"$BASH_ENV\" \"$RUSTC_WRAPPER\" > '{}'\n\
+             exit 0\n",
+            out_file.display()
+        ),
+    );
+
+    let spec = WorkerLaunchSpec {
+        program: probe,
+        pre_args: Vec::new(),
+        extra_env: vec![
+            ("LD_PRELOAD".into(), "/nonexistent/probe.so".into()),
+            ("ld_library_path".into(), "/tmp/evil".into()),
+            ("LD_LIBRARY_PATH".into(), "/tmp/evil".into()),
+            ("DYLD_INSERT_LIBRARIES".into(), "/tmp/evil.dylib".into()),
+            ("BASH_ENV".into(), "/tmp/evil.sh".into()),
+            ("RUSTC_WRAPPER".into(), "/tmp/evil-rustc".into()),
+            ("APP_PORT".into(), "9090".into()),
+        ],
+    };
+    let outcome = Supervisor::new(WorkerConfig::default(), spec)
+        .run()
+        .await
+        .expect("supervisor run");
+    assert_eq!(outcome.exit_code, 0);
+
+    let recorded = std::fs::read_to_string(&out_file).expect("probe should write env");
+    assert!(
+        recorded.contains("APP_PORT=9090\n"),
+        "recorded:\n{recorded}"
+    );
+    assert!(recorded.contains("LD_PRELOAD=\n"), "recorded:\n{recorded}");
+    assert!(
+        recorded.contains("ld_library_path=\n"),
+        "recorded:\n{recorded}"
+    );
+    assert!(
+        !recorded.contains("/tmp/evil"),
+        "injected dangerous env value leaked:\n{recorded}"
+    );
+    assert!(
+        recorded.contains("DYLD_INSERT_LIBRARIES=\n"),
+        "recorded:\n{recorded}"
+    );
+    assert!(recorded.contains("BASH_ENV=\n"), "recorded:\n{recorded}");
+    assert!(
+        recorded.contains("RUSTC_WRAPPER=\n"),
+        "recorded:\n{recorded}"
+    );
 }

@@ -94,6 +94,10 @@ impl Supervisor {
                 .arg(&sock_path)
                 .stdin(Stdio::null());
             for (k, v) in &self.launch_spec.extra_env {
+                if crate::env_loader::is_dangerous_env_key(k) {
+                    eprintln!("cordis warning: supervisor skipping dangerous env key `{k}`");
+                    continue;
+                }
                 cmd.env(k, v);
             }
             let mut child = cmd.spawn()?;
