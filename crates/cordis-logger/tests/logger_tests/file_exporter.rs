@@ -5,10 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use sonic_rs::JsonValueTrait;
 
-use cordis_logger::__internal::{
-    BackgroundFileWriter, NEXT_WRITER_ID, RotatingFileSink, SCRATCH_MAX_CAPACITY,
-    THREAD_SENDER_CACHE_LIMIT, acquire_byte_buffer, acquire_format_buffer,
-};
+use cordis_logger::__internal::{SCRATCH_MAX_CAPACITY, acquire_byte_buffer, acquire_format_buffer};
 use cordis_logger::{
     ExportOutcome, Exporter, ExporterConfig, FileExporter, FileExporterConfig, LogValue,
     LoggerService, LoggerType, Message, OutputFormat, RedactConfig, RotationPolicy, redact_message,
@@ -689,43 +686,4 @@ fn file_exporter_recycles_buffers_with_bounded_capacity() {
             SCRATCH_MAX_CAPACITY
         );
     }
-}
-
-#[test]
-fn repeated_tls_cache_misses_across_many_file_writers_drain_pending_recyclers() {
-    let dir = std::env::temp_dir().join(format!(
-        "cordis-logger-file-writer-cache-miss-{}",
-        NEXT_WRITER_ID.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("create temp dir");
-
-    let writer_count = THREAD_SENDER_CACHE_LIMIT + 4;
-    let mut writers = Vec::with_capacity(writer_count);
-    for i in 0..writer_count {
-        let sink =
-            RotatingFileSink::open(&dir.join(format!("w{i}.log")), RotationPolicy::None, None)
-                .expect("open file sink");
-        writers.push(BackgroundFileWriter::spawn(sink, 64));
-    }
-
-    for round in 0..12 {
-        for writer in &writers {
-            let (mut buf, recycler_id) = acquire_byte_buffer();
-            buf.extend_from_slice(format!("round-{round}\n").as_bytes());
-            let outcome = writer.enqueue(buf, 1_700_000_000_000, 0, false, recycler_id);
-            assert!(matches!(outcome, ExportOutcome::Delivered));
-        }
-    }
-
-    for writer in &writers {
-        writer.flush();
-        assert!(
-            writer.pending_recyclers_is_empty(),
-            "pending_recyclers should be drained after flush"
-        );
-        assert!(!writer.has_pending_recyclers_flag());
-        writer.shutdown_and_join();
-    }
-
-    let _ = std::fs::remove_dir_all(&dir);
 }

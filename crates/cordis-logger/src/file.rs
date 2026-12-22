@@ -358,7 +358,7 @@ impl FileExporter {
         recycler_id: u64,
     ) -> ExportOutcome {
         self.writer
-            .enqueue(bytes, ts_ms, sn, is_report, recycler_id)
+            .enqueue(ts_ms, bytes, sn, is_report, recycler_id)
     }
 
     #[doc(hidden)]
@@ -460,7 +460,7 @@ impl Exporter for FileExporter {
                     };
                     frame[..4].copy_from_slice(&len_u32.to_be_bytes());
                     self.writer
-                        .enqueue(frame, message.ts, message.sn, is_report, recycler_id)
+                        .enqueue(message.ts, frame, message.sn, is_report, recycler_id)
                 }
                 Err(err) => ExportOutcome::Failed(LogError::new(err.to_string())),
             };
@@ -470,8 +470,8 @@ impl Exporter for FileExporter {
         self.render_pre_redacted_into(message, &mut buf);
         buf.push('\n');
         self.writer.enqueue(
-            buf.into_bytes(),
             message.ts,
+            buf.into_bytes(),
             message.sn,
             is_report,
             recycler_id,

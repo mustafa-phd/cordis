@@ -1,13 +1,15 @@
 use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Barrier, Mutex, MutexGuard, PoisonError};
 
 use cordis_logger::__internal::{
-    BackgroundConsoleWriter, ConsoleStream, THREAD_SENDER_CACHE_LIMIT, WorkerSink,
-    acquire_byte_buffer, acquire_format_buffer,
+    BackgroundConsoleWriter, BackgroundFileWriter, ConsoleStream, NEXT_WRITER_ID, RotatingFileSink,
+    THREAD_SENDER_CACHE_LIMIT, WorkerSink, acquire_byte_buffer, acquire_format_buffer,
 };
 use cordis_logger::{
     ConsoleExporter, ExportOutcome, Exporter, ExporterConfig, LoggerLevel, LoggerType, Message,
+    RotationPolicy,
 };
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -186,30 +188,64 @@ fn background_writer_ordered_flush_and_clean_shutdown_with_cached_senders() {
 }
 
 #[test]
-fn repeated_tls_cache_misses_across_many_console_writers_drain_pending_recyclers() {
+fn repeated_tls_cache_misses_across_many_writers_drain_pending_recyclers() {
     let writer_count = THREAD_SENDER_CACHE_LIMIT + 4;
-    let mut writers = Vec::with_capacity(writer_count);
-    for _ in 0..writer_count {
-        let sink = WorkerSink::Single(std::io::BufWriter::new(Box::new(std::io::sink())));
-        writers.push(BackgroundConsoleWriter::spawn(sink, 64));
-    }
 
+    // Exercise CONSOLE_SENDER_CACHE eviction and pending_recyclers draining.
+    let console_writers: Vec<_> = (0..writer_count)
+        .map(|_| {
+            let sink = WorkerSink::Single(std::io::BufWriter::new(Box::new(std::io::sink())));
+            BackgroundConsoleWriter::spawn(sink, 64)
+        })
+        .collect();
     for round in 0..12 {
-        for writer in &writers {
+        for writer in &console_writers {
             let (mut buf, recycler_id) = acquire_byte_buffer();
             buf.extend_from_slice(format!("round-{round}\n").as_bytes());
             let outcome = writer.enqueue(ConsoleStream::Stdout, buf, 0, false, recycler_id);
             assert!(matches!(outcome, ExportOutcome::Delivered));
         }
     }
-
-    for writer in &writers {
+    for writer in &console_writers {
         writer.flush();
         assert!(
             writer.pending_recyclers_is_empty(),
-            "pending_recyclers should be drained after flush"
+            "console pending_recyclers should be drained after flush"
         );
         assert!(!writer.has_pending_recyclers_flag());
         writer.shutdown_and_join();
     }
+
+    // Exercise FILE_SENDER_CACHE eviction and pending_recyclers draining.
+    let dir = std::env::temp_dir().join(format!(
+        "cordis-logger-file-writer-cache-miss-{}",
+        NEXT_WRITER_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let file_writers: Vec<_> = (0..writer_count)
+        .map(|i| {
+            let sink =
+                RotatingFileSink::open(&dir.join(format!("w{i}.log")), RotationPolicy::None, None)
+                    .expect("open file sink");
+            BackgroundFileWriter::spawn(sink, 64)
+        })
+        .collect();
+    for round in 0..12 {
+        for writer in &file_writers {
+            let (mut buf, recycler_id) = acquire_byte_buffer();
+            buf.extend_from_slice(format!("round-{round}\n").as_bytes());
+            let outcome = writer.enqueue(1_700_000_000_000, buf, 0, false, recycler_id);
+            assert!(matches!(outcome, ExportOutcome::Delivered));
+        }
+    }
+    for writer in &file_writers {
+        writer.flush();
+        assert!(
+            writer.pending_recyclers_is_empty(),
+            "file pending_recyclers should be drained after flush"
+        );
+        assert!(!writer.has_pending_recyclers_flag());
+        writer.shutdown_and_join();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
