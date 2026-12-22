@@ -419,3 +419,86 @@ fn cli_graph_export_formats_dot_mermaid_json_and_postcard() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn dot_and_mermaid_formatter_escaping_work_deterministically() {
+    use cordis_cli::{to_dot, to_mermaid, write_dot, write_mermaid};
+    use cordis_core::{
+        DependencyGraphEdge, DependencyGraphNode, DependencyGraphSnapshot, FiberState, RealmId,
+    };
+
+    let realm = RealmId::new();
+    let snapshot = DependencyGraphSnapshot {
+        nodes: vec![
+            DependencyGraphNode {
+                fiber_id: 0,
+                name: "root".to_string(),
+                state: FiberState::Active,
+                realms: vec![realm],
+                declared_provides: Vec::new(),
+                live_provides: vec!["svc[\"a\"]\nline2".to_string()],
+            },
+            DependencyGraphNode {
+                fiber_id: 1,
+                name: "plugin \"alpha\" [v1]\nnext".to_string(),
+                state: FiberState::Pending,
+                realms: vec![realm],
+                declared_provides: vec!["out".to_string()],
+                live_provides: Vec::new(),
+            },
+        ],
+        edges: vec![
+            DependencyGraphEdge {
+                from_fiber_id: 1,
+                to_fiber_id: Some(0),
+                service: "svc[\"a\"]\nline2".to_string(),
+                realm_id: realm,
+                resolved: true,
+                optional: false,
+            },
+            DependencyGraphEdge {
+                from_fiber_id: 1,
+                to_fiber_id: None,
+                service: "missing [\"x\"]\nend".to_string(),
+                realm_id: realm,
+                resolved: false,
+                optional: false,
+            },
+        ],
+    };
+
+    // DOT formatting & escaping (no raw unescaped quotes/brackets/newlines inside labels).
+    let dot = to_dot(&snapshot);
+    let mut dot_buf = String::new();
+    write_dot(&snapshot, &mut dot_buf).unwrap();
+    assert_eq!(dot, dot_buf);
+    assert_eq!(
+        format_dependency_graph(&snapshot, GraphFormat::Dot).unwrap(),
+        GraphOutput::Text(dot.clone())
+    );
+    assert!(dot.starts_with("digraph cordis_dependencies {"));
+    assert!(dot.contains("plugin \\\"alpha\\\" \\[v1\\]\\nnext (Pending)"));
+    assert!(dot.contains("svc\\[\\\"a\\\"\\]\\nline2"));
+    assert!(dot.contains("missing \\[\\\"x\\\"\\]\\nend"));
+    assert!(dot.contains("style=dashed"));
+
+    // Mermaid formatting & escaping.
+    let mermaid = to_mermaid(&snapshot);
+    let mut mermaid_buf = String::new();
+    write_mermaid(&snapshot, &mut mermaid_buf).unwrap();
+    assert_eq!(mermaid, mermaid_buf);
+    assert_eq!(
+        format_dependency_graph(&snapshot, GraphFormat::Mermaid).unwrap(),
+        GraphOutput::Text(mermaid.clone())
+    );
+    assert!(mermaid.starts_with("graph LR\n"));
+    assert!(mermaid.contains("plugin &quot;alpha&quot; &#91;v1&#93;<br/>next (Pending)"));
+    assert!(mermaid.contains("svc&#91;&quot;a&quot;&#93;<br/>line2"));
+    assert!(mermaid.contains("missing &#91;&quot;x&quot;&#93;<br/>end"));
+    assert!(mermaid.contains("-.->"));
+
+    // Ensure no raw newline leaked inside any node or edge line.
+    for line in mermaid.lines().skip(1) {
+        assert!(!line.is_empty());
+    }
+}
