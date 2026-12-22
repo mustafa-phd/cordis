@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod extract;
 pub mod group;
 pub mod host;
 pub mod isolate;
@@ -8,6 +9,7 @@ pub mod schema;
 pub mod value;
 pub mod wire;
 
+pub use extract::ConfigExtractError;
 pub use group::{GroupAction, diff_group};
 pub use host::{HostError, ModuleHandle, SpecHostBoundary};
 pub use isolate::{

@@ -1,7 +1,10 @@
 use std::collections::HashMap;
 use std::ops::Deref;
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+
+use crate::extract::ConfigExtractError;
 
 /// Entry count threshold above which [`ConfigObject`] builds an internal
 /// `HashMap<String, usize>` index for O(1) lookups.
@@ -226,6 +229,19 @@ impl ConfigObject {
             let pos = self.entries.iter().position(|(k, _)| k == key)?;
             Some(self.entries.remove(pos).1)
         }
+    }
+
+    /// Deserializes this object directly into a typed value without intermediate serialization.
+    pub fn extract<T: DeserializeOwned>(&self) -> Result<T, ConfigExtractError> {
+        T::deserialize(self)
+    }
+
+    /// Looks up `key` in O(1) average time when indexed and deserializes its value into `T`.
+    pub fn extract_key<T: DeserializeOwned>(&self, key: &str) -> Result<T, ConfigExtractError> {
+        let value = self
+            .get(key)
+            .ok_or_else(|| ConfigExtractError::missing_key(key))?;
+        T::deserialize(value).map_err(|err| err.with_key(key))
     }
 }
 
@@ -499,6 +515,27 @@ impl ConfigValue {
             Some(ConfigValue::RawValue(inner)) => inner.as_array_mut(),
             _ => None,
         }
+    }
+
+    /// Deserializes this configuration value directly into a typed value without intermediate serialization.
+    pub fn extract<T: DeserializeOwned>(&self) -> Result<T, ConfigExtractError> {
+        T::deserialize(self)
+    }
+
+    /// Looks up `key` on an object value (unwrapping any `RawValue` wrapper) in O(1) average time
+    /// when indexed and deserializes its value into `T`.
+    pub fn extract_key<T: DeserializeOwned>(&self, key: &str) -> Result<T, ConfigExtractError> {
+        let mut current = self;
+        while let ConfigValue::RawValue(inner) = current {
+            current = inner;
+        }
+        let Some(obj) = current.as_object_ref() else {
+            return Err(ConfigExtractError::new(format!(
+                "cannot extract key `{key}` from non-object value ({})",
+                current.kind()
+            )));
+        };
+        obj.extract_key(key)
     }
 }
 
