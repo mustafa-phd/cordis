@@ -1,6 +1,6 @@
 [package]
 name = "cordis-http"
-description = "Pure-Rust HTTP, WebSocket, and SSE client service (std:http) for Cordis built on ntex"
+description = "Pure-Rust HTTP and SSE client service (std:http) for Cordis built on ntex"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

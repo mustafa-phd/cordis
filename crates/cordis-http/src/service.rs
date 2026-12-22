@@ -27,9 +27,8 @@ use crate::config::{
 };
 use crate::transport::HttpTransport;
 use crate::types::{
-    AbortController, AbortSignal, AbortSubscription, ClientWebSocket, FetchInit, HttpError,
-    HttpErrorCode, HttpFetchEvent, HttpFetchPayload, HttpWebSocketEvent, HttpWebSocketPayload,
-    WebSocketInit, handle_data_url, handle_file_url,
+    AbortController, AbortSignal, AbortSubscription, FetchInit, HttpError, HttpErrorCode,
+    HttpFetchEvent, HttpFetchPayload, handle_data_url, handle_file_url,
 };
 
 macro_rules! fns { ($($it:item)*) => { $($it)* }; }
@@ -42,16 +41,7 @@ pub type DecoderFn = Arc<
 
 const DEFAULT_MAX_REDIRECTS: usize = 20;
 
-#[derive(Debug)]
-pub enum WsOpenError {
-    Http(HttpError),
-    Core(CoreError),
-}
 fns! {
-    impl fmt::Display for WsOpenError { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { match self { Self::Http(e) => fmt::Display::fmt(e, f), Self::Core(e) => fmt::Display::fmt(e, f) } } }
-    impl std::error::Error for WsOpenError {}
-    impl From<HttpError> for WsOpenError { fn from(e: HttpError) -> Self { Self::Http(e) } }
-    impl From<CoreError> for WsOpenError { fn from(e: CoreError) -> Self { Self::Core(e) } }
     pub fn default_transport() -> Arc<dyn HttpTransport> {
         #[cfg(not(target_arch = "wasm32"))]
         return Arc::new(crate::transport::NtexHttpTransport::new());
@@ -94,7 +84,6 @@ impl Http {
         pub fn extend(&self, config: HttpConfig) -> Self { Self { ctx: self.ctx.clone(), config: self.config.merge(&config), shared: Arc::clone(&self.shared) } }
         pub fn resolve_config(&self, ov: Option<&HttpConfig>) -> HttpConfig { let merged = cordis_core::Service::resolve_intercept(self, &self.ctx); ov.map_or(merged.clone(), |o| merged.merge(o)) }
         pub fn request_builder(&self, method: impl Into<String>, url: impl Into<String>) -> RequestBuilder<'_> { RequestBuilder { http: self, method: method.into(), url: url.into(), req: RequestConfig::default(), build_err: None } }
-        pub fn ws(&self, url: &str, ov: Option<HttpConfig>) -> Result<ClientWebSocket, WsOpenError> { self.ws_with_init(url, WebSocketInit::default(), ov) }
         fn register_inner(ctx: &Context, config: HttpConfig, fs: Option<Fs>, transport: Arc<dyn HttpTransport>) -> Result<Self, CoreError> {
             validate_http_config(&config).map_err(|e| CoreError::custom(e.to_string()))?;
             let svc = Self { ctx: ctx.clone(), config, shared: Arc::new(HttpShared { transport, fs, decoders: RwLock::new(HashMap::new()) }) };
@@ -204,21 +193,6 @@ impl Http {
                 }.await;
                 Ok(res)
             })).await.map_err(|e| HttpError::simple(HttpErrorCode::NetworkError, e.to_string()))?
-        }
-        pub fn ws_with_init(&self, url: &str, mut init: WebSocketInit, ov: Option<HttpConfig>) -> Result<ClientWebSocket, WsOpenError> {
-            let cfg = self.resolve_config(ov.as_ref());
-            let target = resolve_url(url, cfg.base_url.as_deref(), &[])?;
-            if !matches!(target.scheme(), "ws" | "wss") { return Err(HttpError::invalid_url(format!("WebSocket requires ws/wss: {}", target.scheme())).into()); }
-            let mut h = merge_headers([&cfg.headers]);
-            for (k, v) in init.headers.iter() { h.append(k.to_owned(), v.to_owned()); }
-            for (k, v) in h.iter() { if !crate::config::is_valid_http_token(k) || !crate::config::is_valid_http_field_value(v) { return Err(HttpError::config_error(format!("invalid header: {k}")).into()); } }
-            (init.headers, init.timeout, init.tls) = (h, init.timeout.or(cfg.timeout), init.tls.or_else(|| cfg.tls.clone().map(Arc::new)));
-            let payload = HttpWebSocketPayload { url: target.clone(), init: Mutex::new(init), config: cfg };
-            let transport = Arc::clone(&self.shared.transport);
-            let ws = self.ctx.events().cascade::<HttpWebSocketEvent, _>(&payload, || Ok(transport.websocket(target.clone(), payload.init()))).map_err(|e| WsOpenError::Http(HttpError::simple(HttpErrorCode::NetworkError, e.to_string())))??;
-            let ws_w = ws.downgrade();
-            let _ = self.ctx.fiber().effect(move || { let c = ws_w.clone(); Ok(EffectOutput::sync(move || { if let Some(w) = c.upgrade() { w.close(1000, "context disposed"); } Ok(()) })) }, Some("ctx.std.http.ws()"));
-            Ok(ws)
         }
         async fn decode_response(&self, resp: HttpResponse, rt: ResponseType) -> Result<DecodedValue, HttpError> { match rt { ResponseType::Json => Ok(DecodedValue::JsonBytes(resp.json_bytes().await?)), ResponseType::Text => Ok(DecodedValue::Text(resp.text().await?)), ResponseType::ArrayBuffer | ResponseType::Blob => Ok(DecodedValue::Bytes(resp.bytes().await?)), ResponseType::Stream => Ok(DecodedValue::Stream(resp.stream())), ResponseType::EventStream => Ok(DecodedValue::EventStream(resp.event_stream())), ResponseType::Headers => { let h = resp.headers.clone(); resp.cancel(); Ok(DecodedValue::Headers(h)) } ResponseType::Custom(name) => { let dec = self.shared.decoders.read().ok().and_then(|m| m.get(&name).cloned()).ok_or_else(|| HttpError::config_error(format!("Unknown responseType: {name}")))?; dec(resp).await } } }
     }

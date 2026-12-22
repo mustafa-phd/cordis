@@ -387,9 +387,7 @@ pub fn build_openapi_document_bytes(
 ) -> Result<Vec<u8>, String> {
     let mut paths: BTreeMap<String, BTreeMap<String, JsonValue>> = BTreeMap::new();
     for r in routes {
-        let RouteKind::Http { ref method } = r.kind else {
-            continue;
-        };
+        let RouteKind::Http { ref method } = r.kind;
         let schema = r.options.schema.as_ref();
         if schema.is_some_and(|s| s.hidden) {
             continue;

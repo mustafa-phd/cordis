@@ -1,4 +1,4 @@
-//! `std:server` HTTP and WebSocket service for Cordis.
+//! `std:server` HTTP service for Cordis.
 #![forbid(unsafe_code)]
 
 pub mod body;
@@ -10,8 +10,6 @@ pub mod route;
 pub mod server;
 #[cfg(feature = "static-files")]
 pub mod static_files;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod websocket;
 
 pub mod events {
     use crate::body::{HttpResponseData, Request, Response};
@@ -37,13 +35,6 @@ pub mod events {
     event_def!(ServerRouteCheckEvent, "server/route-check", SyncMode, Option<bool>, ServerRouteCheckPayload { req: Request, route: Arc<RouteDescriptor> });
     event_def!(ServerRouteRequestEvent, "server/route-request", AsyncCascadeMode, Result<Option<HttpResponseData>, ServerError>, ServerRouteRequestPayload { req: Request, res: Response, route: Arc<RouteDescriptor> });
     event_def!(ServerErrorEvent, "server/error", AsyncCascadeMode, Result<(), ServerError>, ServerErrorPayload { error: ServerError, req: Request, res: Response });
-    event_def!(
-        ServerUpgradeEvent,
-        "server/upgrade",
-        AsyncCascadeMode,
-        Result<Option<HttpResponseData>, ServerError>,
-        ServerUpgradePayload { req: Request }
-    );
 }
 
 pub mod health {
@@ -169,28 +160,11 @@ pub mod echo {
         ctx: &cordis_core::Context,
         _: EchoConfig,
     ) -> Result<std::sync::Arc<crate::server::HttpRoute>, crate::protocol::ServerError> {
-        use crate::{
-            HttpMiddleware, HttpResponseData, RouteOptions, Server, ServerError, WsAcceptOptions,
-            WsOptionsHandler,
-        };
+        use crate::{HttpMiddleware, HttpResponseData, RouteOptions, Server, ServerError};
         use std::sync::Arc;
         let server = ctx
             .get_named::<Server>("std:server")
             .ok_or_else(|| ServerError::internal("std:server not registered"))?;
-        let ws_h: WsOptionsHandler = Arc::new(|_, accept| {
-            Box::pin(async move {
-                let ws = accept(WsAcceptOptions::default()).await?;
-                ntex::rt::spawn(async move {
-                    while let Some(msg) = ws.recv().await {
-                        if ws.send(msg).is_err() {
-                            break;
-                        }
-                    }
-                });
-                Ok(None)
-            })
-        });
-        let _ws = server.ws_with_options(ctx, "/*path", Some(ws_h), RouteOptions::new())?;
         let http_h: HttpMiddleware = Arc::new(|req, _, _| {
             Box::pin(async move {
                 let mut resp = HttpResponseData::new(200, req.bytes().await?);
@@ -346,10 +320,5 @@ pub use route::{
     OpenApiInfo, RouteParams, RoutePath, RouteSchema, SchemaType, build_openapi_document_bytes,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use server::{
-    HttpMiddleware, HttpRoute, RouteGroup, RouteHooks, RouteNext, Server, WsOptionsAcceptFn,
-    WsOptionsHandler, WsRoute,
-};
+pub use server::{HttpMiddleware, HttpRoute, RouteGroup, RouteHooks, RouteNext, Server};
 pub use wasm::{WasmHttpHandler, WasmPluginHandler};
-#[cfg(not(target_arch = "wasm32"))]
-pub use websocket::{ServerWebSocket, WsMessage, WsReadyState};

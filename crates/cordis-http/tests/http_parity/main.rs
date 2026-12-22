@@ -6,5 +6,3 @@ mod errors_and_timeouts;
 mod harness;
 mod headers_and_keepalive;
 mod protocols_and_sse;
-mod websocket_frames;
-mod websocket_lifecycle;

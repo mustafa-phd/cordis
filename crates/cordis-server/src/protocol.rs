@@ -192,9 +192,6 @@ pub struct ServerConfig {
     pub workers: Option<usize>,
     pub compression: CompressionConfig,
     pub request_id_header: Option<String>,
-    pub max_payload: usize,
-    pub heartbeat_interval_ms: Option<u64>,
-    pub heartbeat_timeout_ms: Option<u64>,
     pub keep_alive_ms: u64,
     pub client_request_timeout_ms: u64,
     pub request_timeout_ms: u64,
@@ -219,9 +216,6 @@ impl Default for ServerConfig {
             workers: None,
             compression: CompressionConfig::default(),
             request_id_header: Some("x-request-id".into()),
-            max_payload: 1_048_576,
-            heartbeat_interval_ms: None,
-            heartbeat_timeout_ms: None,
             keep_alive_ms: 15_000,
             client_request_timeout_ms: 10_000,
             request_timeout_ms: 30_000,
@@ -245,12 +239,6 @@ impl ServerConfig {
         self.tls = Some(tls);
         self
     }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WsAcceptOptions {
-    pub protocol: Option<String>,
-    pub headers: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -321,7 +309,6 @@ pub enum RoutePatternDescriptor {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RouteKind {
     Http { method: String },
-    Ws,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

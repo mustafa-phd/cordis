@@ -4,13 +4,12 @@ mod server;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
 use cordis_core::Context;
 use cordis_fs::Fs;
 use cordis_http::{
     ClientIdentity, Http, HttpConfig, HttpErrorCode, HttpTlsConfig, NtexHttpTransport,
-    RedirectMode, RequestConfig, RetryConfig, WsMessage,
+    RedirectMode, RequestConfig, RetryConfig,
 };
 
 use server::{
@@ -51,15 +50,7 @@ async fn extended_client_custom_ca_and_mtls_succeeds_while_root_fails() {
         .expect_err("root client must fail verification against custom CA mTLS server");
     assert_ne!(root_err.code(), Some(HttpErrorCode::ConfigError));
 
-    let root_ws = root
-        .ws(&format!("wss://localhost:{port}/root-ws"), None)
-        .unwrap();
-    assert!(
-        root_ws.ready().await.is_err(),
-        "root WebSocket must fail verification against custom CA mTLS server"
-    );
-
-    // Extended client with custom CA + mTLS succeeds for both HTTPS and WSS without spawning extra workers.
+    // Extended client with custom CA + mTLS succeeds for HTTPS without spawning extra workers.
     let extended = root.extend(HttpConfig::default().with_tls(mtls_config_a()));
 
     let resp = extended
@@ -76,21 +67,6 @@ async fn extended_client_custom_ca_and_mtls_succeeds_while_root_fails() {
         "unexpected body: {body}"
     );
 
-    let ws = extended
-        .ws(&format!("wss://localhost:{port}/extended-ws"), None)
-        .expect("extended client WSS open");
-    ws.ready()
-        .await
-        .expect("extended client WSS mTLS handshake must succeed");
-    ws.send(WsMessage::Text("hello".to_owned())).unwrap();
-    let echoed = tokio::time::timeout(Duration::from_secs(3), ws.recv())
-        .await
-        .expect("timeout waiting for WSS echo")
-        .expect("WSS closed")
-        .expect("WSS recv error");
-    assert_eq!(echoed, WsMessage::Text("wss:client-a:hello".to_owned()));
-    ws.close(1000, "done");
-
     assert_eq!(
         transport.thread_count(),
         initial_threads,
@@ -102,7 +78,7 @@ async fn extended_client_custom_ca_and_mtls_succeeds_while_root_fails() {
 }
 
 #[tokio::test]
-async fn context_intercept_and_per_request_override_enforce_pq_and_ca_for_http_and_wss() {
+async fn context_intercept_and_per_request_override_enforce_pq_and_ca_for_http() {
     let (pq_addr, _, pq_task) = spawn_tls_server(false, ServerKexMode::PqOnly).await;
     let (classical_addr, _, classical_task) =
         spawn_tls_server(false, ServerKexMode::ClassicalOnly).await;
@@ -156,34 +132,7 @@ async fn context_intercept_and_per_request_override_enforce_pq_and_ca_for_http_a
         .expect_err("intercepted strict PQ HTTP must reject classical-only server");
     assert_ne!(classical_err.code(), Some(HttpErrorCode::ConfigError));
 
-    let pq_ws = intercepted_http
-        .ws(&format!("wss://localhost:{}/ws-pq", pq_addr.port()), None)
-        .unwrap();
-    pq_ws
-        .ready()
-        .await
-        .expect("intercepted strict PQ WSS must succeed against PQ server");
-    pq_ws.send(WsMessage::Text("pq".to_owned())).unwrap();
-    let msg = tokio::time::timeout(Duration::from_secs(3), pq_ws.recv())
-        .await
-        .expect("timeout")
-        .expect("closed")
-        .expect("recv err");
-    assert_eq!(msg, WsMessage::Text("wss:none:pq".to_owned()));
-    pq_ws.close(1000, "done");
-
-    let classical_ws = intercepted_http
-        .ws(
-            &format!("wss://localhost:{}/ws-classical", classical_addr.port()),
-            None,
-        )
-        .unwrap();
-    assert!(
-        classical_ws.ready().await.is_err(),
-        "intercepted strict PQ WSS must reject classical-only server"
-    );
-
-    // 2. Per-request RequestConfig and ws() override enforcing strict PQ key exchange.
+    // 2. Per-request RequestConfig override enforcing strict PQ key exchange.
     let req_pq_resp = root
         .request(
             &format!("https://localhost:{}/per-req-pq", pq_addr.port()),
@@ -199,37 +148,11 @@ async fn context_intercept_and_per_request_override_enforce_pq_and_ca_for_http_a
                 "https://localhost:{}/per-req-classical",
                 classical_addr.port()
             ),
-            req_with_config(HttpConfig::default().with_tls(strict_pq_tls.clone())).timeout(3_000),
+            req_with_config(HttpConfig::default().with_tls(strict_pq_tls)).timeout(3_000),
         )
         .await
         .is_err(),
         "per-request strict PQ HTTP must reject classical-only server"
-    );
-
-    let per_req_ws_ok = root
-        .ws(
-            &format!("wss://localhost:{}/per-req-ws-pq", pq_addr.port()),
-            Some(HttpConfig::default().with_tls(strict_pq_tls.clone())),
-        )
-        .unwrap();
-    per_req_ws_ok
-        .ready()
-        .await
-        .expect("per-request strict PQ WSS must succeed against PQ server");
-    per_req_ws_ok.close(1000, "done");
-
-    let per_req_ws_fail = root
-        .ws(
-            &format!(
-                "wss://localhost:{}/per-req-ws-classical",
-                classical_addr.port()
-            ),
-            Some(HttpConfig::default().with_tls(strict_pq_tls)),
-        )
-        .unwrap();
-    assert!(
-        per_req_ws_fail.ready().await.is_err(),
-        "per-request strict PQ WSS must reject classical-only server"
     );
 
     ctx.fiber().dispose().await.unwrap();
@@ -345,7 +268,7 @@ async fn distinct_mtls_identities_never_share_pooled_keep_alive_connections() {
 }
 
 #[tokio::test]
-async fn invalid_tls_override_fails_closed_for_http_and_websocket() {
+async fn invalid_tls_override_fails_closed_for_http() {
     let ctx = Context::new();
     let root = Http::register(&ctx, HttpConfig::default()).unwrap();
 
@@ -378,7 +301,7 @@ async fn invalid_tls_override_fails_closed_for_http_and_websocket() {
     ];
 
     for (label, bad_tls) in invalid_configs {
-        let extended = root.extend(HttpConfig::default().with_tls(bad_tls.clone()));
+        let extended = root.extend(HttpConfig::default().with_tls(bad_tls));
 
         let http_err = extended
             .request("https://127.0.0.1:1/never-dialed", RequestConfig::new())
@@ -388,33 +311,6 @@ async fn invalid_tls_override_fails_closed_for_http_and_websocket() {
             http_err.code(),
             Some(HttpErrorCode::ConfigError),
             "expected ConfigError for HTTP {label}, got: {http_err}"
-        );
-
-        let ws = root
-            .ws(
-                "wss://127.0.0.1:1/never-dialed",
-                Some(HttpConfig::default().with_tls(bad_tls)),
-            )
-            .expect("ws handle created");
-        let ready_err = ws
-            .ready()
-            .await
-            .expect_err(&format!("WSS ready() must fail closed for {label}"));
-        assert_eq!(
-            ready_err.code(),
-            Some(HttpErrorCode::ConfigError),
-            "expected ConfigError on WS ready() for {label}, got: {ready_err}"
-        );
-
-        let recv_err = ws
-            .recv()
-            .await
-            .unwrap_or_else(|| panic!("WSS recv() must yield error for {label}"))
-            .expect_err(&format!("WSS recv() item must be Err for {label}"));
-        assert_eq!(
-            recv_err.code(),
-            Some(HttpErrorCode::ConfigError),
-            "expected ConfigError on WS recv() for {label}, got: {recv_err}"
         );
     }
 
@@ -464,16 +360,6 @@ async fn tls_config_cache_hits_on_repeated_overrides_and_bypasses_root_digest() 
     assert_eq!(transport.tls_cache_builds(), 1);
     assert_eq!(transport.tls_cache_hits(), 3);
 
-    // WSS with the same HttpTlsConfig reuses the cached pair (cache hit #4).
-    let ws = client_a
-        .ws(&format!("wss://localhost:{port}/cached-ws"), None)
-        .unwrap();
-    ws.ready().await.expect("cached WSS must succeed");
-    ws.close(1000, "done");
-    assert_eq!(transport.tls_cache_len(), 1);
-    assert_eq!(transport.tls_cache_builds(), 1);
-    assert_eq!(transport.tls_cache_hits(), 4);
-
     // 3. Distinct custom HttpTlsConfig inserts a second entry and hits on repeat.
     let client_b = root.extend(HttpConfig::default().with_tls(mtls_config_b()));
     for i in 0..2 {
@@ -488,7 +374,7 @@ async fn tls_config_cache_hits_on_repeated_overrides_and_bypasses_root_digest() 
     }
     assert_eq!(transport.tls_cache_len(), 2);
     assert_eq!(transport.tls_cache_builds(), 2);
-    assert_eq!(transport.tls_cache_hits(), 5);
+    assert_eq!(transport.tls_cache_hits(), 4);
 
     ctx.fiber().dispose().await.unwrap();
     server_task.abort();

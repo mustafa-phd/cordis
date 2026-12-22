@@ -187,93 +187,6 @@ fn build_server_config(require_client_auth: bool, kex_mode: ServerKexMode) -> Ar
     Arc::new(cfg)
 }
 
-fn sha1_digest(data: &[u8]) -> [u8; 20] {
-    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
-    let bit_len = (data.len() as u64) * 8;
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in msg.as_chunks::<64>().0 {
-        let mut w = [0u32; 80];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[4 * i],
-                chunk[4 * i + 1],
-                chunk[4 * i + 2],
-                chunk[4 * i + 3],
-            ]);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e] = h;
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
-                20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
-                _ => (b ^ c ^ d, 0xCA62C1D6u32),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-    }
-
-    let mut out = [0u8; 20];
-    for (i, word) in h.iter().enumerate() {
-        out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
-}
-
-fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
-        out.push(TABLE[(b0 >> 2) as usize] as char);
-        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(b2 & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
-fn ws_accept_key(client_key: &str) -> String {
-    let mut combined = String::with_capacity(client_key.len() + 36);
-    combined.push_str(client_key.trim());
-    combined.push_str("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-    base64_encode(&sha1_digest(combined.as_bytes()))
-}
-
 fn identify_client_label(peer_certs: Option<&[CertificateDer<'_>]>) -> &'static str {
     let Some(first) = peer_certs.and_then(|c| c.first()) else {
         return "none";
@@ -289,7 +202,7 @@ fn identify_client_label(peer_certs: Option<&[CertificateDer<'_>]>) -> &'static 
     }
 }
 
-/// Spawns a local TLS/mTLS HTTP/1.1 (keep-alive) + WebSocket echo server.
+/// Spawns a local TLS/mTLS HTTP/1.1 (keep-alive) server.
 pub async fn spawn_tls_server(
     require_client_auth: bool,
     kex_mode: ServerKexMode,
@@ -351,11 +264,6 @@ pub async fn spawn_tls_server(
                         .and_then(|line| line.split_whitespace().nth(1))
                         .unwrap_or("/")
                         .to_owned();
-                    let ws_key = head.lines().find_map(|line| {
-                        let (k, v) = line.split_once(':')?;
-                        k.eq_ignore_ascii_case("sec-websocket-key")
-                            .then(|| v.trim().to_owned())
-                    });
                     let wants_close = head.lines().any(|line| {
                         let Some((k, v)) = line.split_once(':') else {
                             return false;
@@ -363,48 +271,6 @@ pub async fn spawn_tls_server(
                         k.eq_ignore_ascii_case("connection")
                             && v.to_ascii_lowercase().contains("close")
                     });
-
-                    if let Some(key) = ws_key {
-                        let accept = ws_accept_key(&key);
-                        let resp = format!(
-                            "HTTP/1.1 101 Switching Protocols\r\n\
-                             Upgrade: websocket\r\n\
-                             Connection: Upgrade\r\n\
-                             Sec-WebSocket-Accept: {accept}\r\n\r\n"
-                        );
-                        if stream.write_all(resp.as_bytes()).is_err() || stream.flush().is_err() {
-                            return;
-                        }
-                        let mut frame_hdr = [0u8; 2];
-                        if stream.read_exact(&mut frame_hdr).is_err() {
-                            return;
-                        }
-                        let masked = (frame_hdr[1] & 0x80) != 0;
-                        let len = (frame_hdr[1] & 0x7F) as usize;
-                        let mut mask = [0u8; 4];
-                        if masked && stream.read_exact(&mut mask).is_err() {
-                            return;
-                        }
-                        let mut payload = vec![0u8; len];
-                        if stream.read_exact(&mut payload).is_err() {
-                            return;
-                        }
-                        if masked {
-                            for (i, b) in payload.iter_mut().enumerate() {
-                                *b ^= mask[i % 4];
-                            }
-                        }
-                        let text = String::from_utf8_lossy(&payload);
-                        let reply = format!("wss:{client_label}:{text}");
-                        let reply_bytes = reply.as_bytes();
-                        let mut out = Vec::with_capacity(2 + reply_bytes.len());
-                        out.push(0x81);
-                        out.push(reply_bytes.len() as u8);
-                        out.extend_from_slice(reply_bytes);
-                        let _ = stream.write_all(&out);
-                        let _ = stream.flush();
-                        return;
-                    }
 
                     let resp = if path == "/redirect" {
                         "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n".to_owned()
