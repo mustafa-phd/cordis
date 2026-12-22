@@ -14,7 +14,9 @@ use crate::write::{Attempts, create_temporary, file_target, reserve_file};
 
 use super::mount::{FsOp, Mount};
 use super::ops::has_versioned_stat;
-use super::policy::{LocalConfinement, policy_confinement_root, with_local_confinement};
+use super::policy::{
+    LocalConfinement, policy_confinement_root, split_parent_leaf, with_local_confinement,
+};
 use super::service::Fs;
 
 /// Number of retries of an atomic rename that fails with `Busy`.
@@ -328,7 +330,12 @@ impl Fs {
                         append: false,
                     };
                     let confinement = LocalConfinement {
-                        primary: dest_root.clone(),
+                        primary: policy_confinement_root(
+                            self.policy.as_deref(),
+                            &candidate,
+                            FsPermissionSet::WRITE,
+                        )
+                        .or_else(|| dest_root.clone()),
                         copy_src: None,
                     };
                     let fut = transfer(mount.clone(), candidate, opts);
@@ -342,11 +349,23 @@ impl Fs {
             .await?
         } else {
             mount.require_op(FsOp::Write, &dest)?;
-            let reservation = reserve_file(
-                &dest,
-                provider,
-                &owns,
-                options.mode.or_else(|| stats.as_ref().and_then(|s| s.mode)),
+            let staging_root = split_parent_leaf(&dest)
+                .and_then(|(parent, _, _)| {
+                    policy_confinement_root(self.policy.as_deref(), &parent, FsPermissionSet::WRITE)
+                })
+                .or_else(|| dest_root.clone());
+            let confinement = LocalConfinement {
+                primary: staging_root,
+                copy_src: None,
+            };
+            let reservation = with_local_confinement(
+                confinement,
+                reserve_file(
+                    &dest,
+                    provider,
+                    &owns,
+                    options.mode.or_else(|| stats.as_ref().and_then(|s| s.mode)),
+                ),
             )
             .await?;
             if let Some(mode) = reservation.mode {
@@ -358,7 +377,12 @@ impl Fs {
         let commit_result: FsResult<WriteResult> = async {
             if !retryable {
                 let confinement = LocalConfinement {
-                    primary: dest_root.clone(),
+                    primary: policy_confinement_root(
+                        self.policy.as_deref(),
+                        &temporary,
+                        FsPermissionSet::WRITE,
+                    )
+                    .or_else(|| dest_root.clone()),
                     copy_src: None,
                 };
                 with_local_confinement(

@@ -514,3 +514,189 @@ async fn local_fifo_all_ops_reject_immediately_without_blocking() {
         .unwrap_err();
     assert_eq!(err.code, FsErrorCode::NotSupported);
 }
+
+#[tokio::test]
+async fn local_policy_atomic_staged_write_with_overlapping_dir_and_file_rules() {
+    let base = TempDir::new("overlapping-atomic");
+    let root = std::fs::canonicalize(base.path()).expect("canonicalize base dir");
+    let target = root.join("target.txt");
+    std::fs::write(&target, b"initial-content").unwrap();
+
+    let root_url = dir_url(&root);
+    let target_url = file_url(&target);
+
+    let base_fs = Fs::new();
+    let _guard = base_fs
+        .mount("file:", Arc::new(LocalFs::new()))
+        .expect("mount LocalFs");
+    // Overlapping directory rule and single-file rule: FsPolicy::confinement_root(&target_url)
+    // resolves to the file itself, while sibling temp files resolve to the directory rule.
+    let fs = base_fs
+        .with_intercept(
+            FsIntercept::allow(root_url.as_str(), FsPermissionSet::ALL)
+                .with_rule(target_url.as_str(), FsPermissionSet::ALL),
+        )
+        .expect("apply overlapping FsIntercept");
+
+    // 1. Retryable atomic write (WriteSource::Bytes)
+    fs.write_file(
+        target_url.clone(),
+        b"atomic-bytes-update".to_vec(),
+        WriteOptions {
+            atomic: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("retryable atomic write under overlapping dir and file rules");
+    assert_eq!(std::fs::read(&target).unwrap(), b"atomic-bytes-update");
+
+    // 2. Non-retryable stream atomic write (WriteSource::Stream -> reserve_file + transfer)
+    fs.write_file(
+        target_url.clone(),
+        bytes_stream(b"atomic-stream-update".to_vec()),
+        WriteOptions {
+            atomic: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("non-retryable stream atomic write under overlapping dir and file rules");
+    assert_eq!(std::fs::read(&target).unwrap(), b"atomic-stream-update");
+
+    // Verify no leftover temporary files remain in the directory.
+    let entries: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(entries.len(), 1);
+}
+
+#[tokio::test]
+async fn local_policy_single_file_rule_creates_missing_file_and_preserves_not_found() {
+    let base = TempDir::new("single-file-create");
+    let root = std::fs::canonicalize(base.path()).expect("canonicalize base dir");
+    let missing_file = root.join("created.txt");
+    let exclusive_file = root.join("exclusive.txt");
+    let missing_parent_file = root.join("no_such_dir").join("file.txt");
+
+    let missing_url = file_url(&missing_file);
+    let exclusive_url = file_url(&exclusive_file);
+    let missing_parent_url = file_url(&missing_parent_file);
+
+    let base_fs = Fs::new();
+    let _guard = base_fs
+        .mount("file:", Arc::new(LocalFs::new()))
+        .expect("mount LocalFs");
+    let fs = base_fs
+        .with_intercept(
+            FsIntercept::allow(missing_url.as_str(), FsPermissionSet::ALL)
+                .with_rule(exclusive_url.as_str(), FsPermissionSet::ALL)
+                .with_rule(missing_parent_url.as_str(), FsPermissionSet::ALL),
+        )
+        .expect("apply single-file FsIntercept");
+
+    // Opening a missing file without create/create_new must still return NotFound.
+    let err = fs
+        .read_bytes(missing_url.clone(), None)
+        .await
+        .expect_err("reading missing single-file target must fail with NotFound");
+    assert_eq!(err.code, FsErrorCode::NotFound);
+
+    // Creating a missing file whose parent directory does not exist must return NotFound.
+    let err = fs
+        .write_file(
+            missing_parent_url,
+            b"should-fail".to_vec(),
+            WriteOptions::default(),
+        )
+        .await
+        .expect_err("creating file under missing parent dir must fail with NotFound");
+    assert_eq!(err.code, FsErrorCode::NotFound);
+
+    // Non-atomic creation of a missing file under a single-file rule must succeed.
+    fs.write_file(
+        missing_url.clone(),
+        b"created-via-single-file-rule".to_vec(),
+        WriteOptions::default(),
+    )
+    .await
+    .expect("non-atomic creation of missing file under single-file rule");
+    assert_eq!(
+        std::fs::read(&missing_file).unwrap(),
+        b"created-via-single-file-rule"
+    );
+
+    // Exclusive creation of a missing file under a single-file rule must also succeed.
+    fs.write_file(
+        exclusive_url,
+        b"created-exclusively".to_vec(),
+        WriteOptions {
+            exclusive: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("exclusive creation of missing file under single-file rule");
+    assert_eq!(
+        std::fs::read(&exclusive_file).unwrap(),
+        b"created-exclusively"
+    );
+}
+
+#[tokio::test]
+async fn local_policy_single_file_only_staged_write_fails_closed() {
+    let base = TempDir::new("single-file-staged-deny");
+    let root = std::fs::canonicalize(base.path()).expect("canonicalize base dir");
+    let target = root.join("only_this.txt");
+    std::fs::write(&target, b"original-data").unwrap();
+    let target_url = file_url(&target);
+
+    let base_fs = Fs::new();
+    let _guard = base_fs
+        .mount("file:", Arc::new(LocalFs::new()))
+        .expect("mount LocalFs");
+    // Grant write access ONLY to the single target file, without parent directory write access.
+    let fs = base_fs
+        .with_intercept(FsIntercept::allow(
+            target_url.as_str(),
+            FsPermissionSet::ALL,
+        ))
+        .expect("apply single-file-only FsIntercept");
+
+    // 1. Retryable atomic write must fail closed with InterceptDenied.
+    let err = fs
+        .write_file(
+            target_url.clone(),
+            b"bypass-attempt-bytes".to_vec(),
+            WriteOptions {
+                atomic: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("retryable atomic write without parent dir write rule must fail closed");
+    assert_eq!(err.code, FsErrorCode::InterceptDenied);
+
+    // 2. Non-retryable stream atomic write (reserve_file) must also fail closed with InterceptDenied.
+    let err = fs
+        .write_file(
+            target_url,
+            bytes_stream(b"bypass-attempt-stream".to_vec()),
+            WriteOptions {
+                atomic: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("stream atomic write without parent dir write rule must fail closed");
+    assert_eq!(err.code, FsErrorCode::InterceptDenied);
+
+    // Target file must remain unmodified and no sibling temporary files may exist.
+    assert_eq!(std::fs::read(&target).unwrap(), b"original-data");
+    let entries: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(entries.len(), 1);
+}
