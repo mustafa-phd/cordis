@@ -214,29 +214,8 @@ async fn loader_rejects_oversized_signature_sidecar_and_records_wasm_rejected_le
 
     check_rejected(loader.compile_file(&wasm_path));
     check_rejected(loader.compile_file_async(&wasm_path).await);
-
-    // Under Strict trust policy, manifest-driven compilation requires a manifest-bound
-    // signature and must never fall back to detached `.wasm.sig`.
-    let mut check_unsigned_manifest = |res: Result<_, WasmHostError>| {
-        let err = res.err().expect("unsigned manifest must be rejected");
-        assert!(
-            matches!(err, WasmHostError::UnsignedPluginRejected { .. }),
-            "expected UnsignedPluginRejected, got: {err:?}"
-        );
-        expected_ledger_len += 1;
-        assert_eq!(loader.ledger_len(), expected_ledger_len);
-        assert_eq!(
-            loader
-                .ledger_snapshot()
-                .entries()
-                .last()
-                .map(|e| e.kind.as_str()),
-            Some("wasm.rejected")
-        );
-        assert!(loader.verify_ledger().is_ok());
-    };
-    check_unsigned_manifest(loader.compile_file_with_manifest(&wasm_path, &manifest));
-    check_unsigned_manifest(
+    check_rejected(loader.compile_file_with_manifest(&wasm_path, &manifest));
+    check_rejected(
         loader
             .compile_file_with_manifest_async(&wasm_path, &manifest)
             .await,

@@ -291,6 +291,17 @@ impl RouteOptions {
         self.metadata.insert(key.into(), value.into());
         self
     }
+    pub fn merge_overrides(&mut self, overrides: &Self) {
+        if overrides.body_limit.is_some() {
+            self.body_limit = overrides.body_limit;
+        }
+        for (k, v) in &overrides.metadata {
+            self.metadata.insert(k.clone(), v.clone());
+        }
+        if overrides.schema.is_some() {
+            self.schema = overrides.schema.clone();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

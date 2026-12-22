@@ -490,3 +490,275 @@ async fn concurrent_multithreaded_timeout_cb_under_load() {
     provider.fiber().dispose().await.unwrap();
     caller_b.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn panicked_named_timers_clean_up_registry_and_allow_reject_reregistration() {
+    let root = Context::new();
+    let timer = TimerService::for_context(&root);
+
+    // 1. Panicking named_timeout_cb cleans up its entry and allows ConflictPolicy::Reject re-registration
+    let _th = timer
+        .named_timeout_cb(
+            "panic-timeout",
+            Duration::from_millis(15),
+            ConflictPolicy::Reject,
+            || panic!("intentional named timeout panic"),
+        )
+        .unwrap();
+    assert!(
+        timer
+            .get_named_timer("panic-timeout")
+            .unwrap()
+            .next_run_utc_ms
+            .is_some()
+    );
+    tokio::time::advance(Duration::from_millis(20)).await;
+    tokio::task::yield_now().await;
+    assert!(timer.get_named_timer("panic-timeout").is_none());
+
+    let timeout_recovered = Arc::new(AtomicUsize::new(0));
+    let tr = Arc::clone(&timeout_recovered);
+    let _th2 = timer
+        .named_timeout_cb(
+            "panic-timeout",
+            Duration::from_millis(10),
+            ConflictPolicy::Reject,
+            move || {
+                tr.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .expect("re-registering panicked named timeout with Reject should succeed");
+    tokio::time::advance(Duration::from_millis(15)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(timeout_recovered.load(Ordering::SeqCst), 1);
+    assert!(timer.get_named_timer("panic-timeout").is_none());
+
+    // 2. Panicking named_interval_cb stops fail-fast, cleans up its entry, and allows re-registration
+    let interval_calls = Arc::new(AtomicUsize::new(0));
+    let ic = Arc::clone(&interval_calls);
+    let _ih = timer
+        .named_interval_cb(
+            "panic-interval",
+            Duration::from_millis(20),
+            ConflictPolicy::Reject,
+            move || {
+                if ic.fetch_add(1, Ordering::SeqCst) == 1 {
+                    panic!("intentional named interval panic");
+                }
+            },
+        )
+        .unwrap();
+    tokio::time::advance(Duration::from_millis(25)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(interval_calls.load(Ordering::SeqCst), 1);
+    assert!(timer.get_named_timer("panic-interval").is_some());
+
+    tokio::time::advance(Duration::from_millis(25)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(interval_calls.load(Ordering::SeqCst), 2);
+    assert!(timer.get_named_timer("panic-interval").is_none());
+
+    // Fail-fast: panicked interval does not run again on subsequent ticks
+    tokio::time::advance(Duration::from_millis(60)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(interval_calls.load(Ordering::SeqCst), 2);
+
+    let interval_recovered = Arc::new(AtomicUsize::new(0));
+    let ir = Arc::clone(&interval_recovered);
+    let ih2 = timer
+        .named_interval_cb(
+            "panic-interval",
+            Duration::from_millis(20),
+            ConflictPolicy::Reject,
+            move || {
+                ir.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .expect("re-registering panicked named interval with Reject should succeed");
+    tokio::time::advance(Duration::from_millis(45)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(interval_recovered.load(Ordering::SeqCst), 2);
+    ih2.dispose();
+    assert!(timer.get_named_timer("panic-interval").is_none());
+
+    // 3. Panicking named_cron_cb cleans up its entry and allows re-registration
+    let sched = CronSchedule::parse("* * * * * *").unwrap();
+    let _ch = timer
+        .named_cron_cb("panic-cron", sched.clone(), ConflictPolicy::Reject, || {
+            panic!("intentional named cron panic")
+        })
+        .unwrap();
+    assert!(
+        timer
+            .get_named_timer("panic-cron")
+            .unwrap()
+            .next_run_utc_ms
+            .is_some()
+    );
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::task::yield_now().await;
+    assert!(timer.get_named_timer("panic-cron").is_none());
+
+    let cron_recovered = Arc::new(AtomicUsize::new(0));
+    let cr = Arc::clone(&cron_recovered);
+    let ch2 = timer
+        .named_cron_cb("panic-cron", sched, ConflictPolicy::Reject, move || {
+            cr.fetch_add(1, Ordering::SeqCst);
+        })
+        .expect("re-registering panicked named cron with Reject should succeed");
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::task::yield_now().await;
+    assert!(cron_recovered.load(Ordering::SeqCst) >= 1);
+    ch2.dispose();
+    assert!(timer.get_named_timer("panic-cron").is_none());
+
+    root.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn paused_named_timers_track_skipped_count_and_stop_on_resume() {
+    let root = Context::new();
+    let timer = TimerService::for_context(&root);
+
+    // Named interval skipped_count
+    let interval_runs = Arc::new(AtomicUsize::new(0));
+    let ir = Arc::clone(&interval_runs);
+    let ih = timer
+        .named_interval_cb(
+            "skip-interval",
+            Duration::from_millis(20),
+            ConflictPolicy::Reject,
+            move || {
+                ir.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .unwrap();
+    tokio::time::advance(Duration::from_millis(45)).await;
+    tokio::task::yield_now().await;
+    let before_pause = timer.get_named_timer("skip-interval").unwrap();
+    assert_eq!(before_pause.run_count, 2);
+    assert_eq!(before_pause.skipped_count, 0);
+
+    assert!(timer.pause_named_timer("skip-interval"));
+    tokio::time::advance(Duration::from_millis(60)).await;
+    tokio::task::yield_now().await;
+    let while_paused = timer.get_named_timer("skip-interval").unwrap();
+    assert_eq!(interval_runs.load(Ordering::SeqCst), 2);
+    assert_eq!(while_paused.run_count, 2);
+    assert_eq!(while_paused.skipped_count, 3);
+
+    assert!(timer.resume_named_timer("skip-interval"));
+    tokio::time::advance(Duration::from_millis(40)).await;
+    tokio::task::yield_now().await;
+    let after_resume = timer.get_named_timer("skip-interval").unwrap();
+    assert_eq!(interval_runs.load(Ordering::SeqCst), 4);
+    assert_eq!(after_resume.run_count, 4);
+    assert_eq!(after_resume.skipped_count, 3);
+    ih.dispose();
+
+    // Named cron skipped_count
+    let cron_runs = Arc::new(AtomicUsize::new(0));
+    let cr = Arc::clone(&cron_runs);
+    let sched = CronSchedule::parse("* * * * * *").unwrap();
+    let ch = timer
+        .named_cron_cb("skip-cron", sched, ConflictPolicy::Reject, move || {
+            cr.fetch_add(1, Ordering::SeqCst);
+        })
+        .unwrap();
+    assert!(timer.pause_named_timer("skip-cron"));
+    for _ in 0..3 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+    }
+    let cron_paused = timer.get_named_timer("skip-cron").unwrap();
+    assert_eq!(cron_runs.load(Ordering::SeqCst), 0);
+    assert_eq!(cron_paused.run_count, 0);
+    assert_eq!(cron_paused.skipped_count, 3);
+
+    assert!(timer.resume_named_timer("skip-cron"));
+    for _ in 0..2 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+    }
+    let cron_resumed = timer.get_named_timer("skip-cron").unwrap();
+    assert_eq!(cron_runs.load(Ordering::SeqCst), 2);
+    assert_eq!(cron_resumed.run_count, 2);
+    assert_eq!(cron_resumed.skipped_count, 3);
+    ch.dispose();
+
+    // Paused named timeout does not fire and cleans up after waking
+    let timeout_runs = Arc::new(AtomicUsize::new(0));
+    let tr = Arc::clone(&timeout_runs);
+    let _th = timer
+        .named_timeout_cb(
+            "skip-timeout",
+            Duration::from_millis(20),
+            ConflictPolicy::Reject,
+            move || {
+                tr.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .unwrap();
+    assert!(timer.pause_named_timer("skip-timeout"));
+    tokio::time::advance(Duration::from_millis(25)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(timeout_runs.load(Ordering::SeqCst), 0);
+    assert!(timer.get_named_timer("skip-timeout").is_none());
+
+    root.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_and_replace_named_timer_preserves_newer_generation() {
+    let root = Context::new();
+    let timer = TimerService::for_context(&root);
+
+    // Replace active running generation; aborted old guard must not remove new generation
+    let old_hits = Arc::new(AtomicUsize::new(0));
+    let new_hits = Arc::new(AtomicUsize::new(0));
+    let (oh, nh) = (Arc::clone(&old_hits), Arc::clone(&new_hits));
+    let old_h = timer
+        .named_interval_cb(
+            "gen-job",
+            Duration::from_millis(20),
+            ConflictPolicy::Replace,
+            move || {
+                oh.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .unwrap();
+    // Yield so the first generation task is polled and its RAII guard is constructed
+    tokio::task::yield_now().await;
+
+    let new_h = timer
+        .named_interval_cb(
+            "gen-job",
+            Duration::from_millis(20),
+            ConflictPolicy::Replace,
+            move || {
+                nh.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .unwrap();
+    // Yield so the aborted old task drops its RAII guard
+    tokio::task::yield_now().await;
+
+    // Disposing the stale handle must also be a no-op for the newer generation
+    old_h.dispose();
+    let info = timer
+        .get_named_timer("gen-job")
+        .expect("newer generation must remain registered");
+    assert!(info.next_run_utc_ms.is_some());
+
+    tokio::time::advance(Duration::from_millis(45)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(old_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(new_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(timer.get_named_timer("gen-job").unwrap().run_count, 2);
+
+    new_h.dispose();
+    tokio::task::yield_now().await;
+    assert!(timer.get_named_timer("gen-job").is_none());
+
+    root.fiber().dispose().await.unwrap();
+}

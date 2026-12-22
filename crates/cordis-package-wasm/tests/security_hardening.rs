@@ -1,7 +1,8 @@
 //! Security & isolation hardening tests for `cordis-package-wasm`:
 //!
-//! - A1: Strict `compile_file_with_manifest` / `compile_file_with_manifest_if_changed_async`
-//!   require a manifest-bound signature (no fallback to detached `.wasm.sig`).
+//! - A1: Strict in-memory `compile_bytes_with_manifest(_async)` rejects unsigned manifests,
+//!   while file-based manifest compilation verifies bound `.wasm.sig` sidecars or inline
+//!   manifest-bound ML-DSA-65 signatures.
 //! - A2: `WasmWasiPolicy::clamp_to` fails closed when `ceiling.env` or `ceiling.args` is empty,
 //!   and enforces per-entry (`4096`) and total (`65536`) byte caps.
 //! - A3: Bounded module file reads open with `O_NOFOLLOW` (Unix) and verify `is_file()` on the
@@ -30,11 +31,11 @@ const MAX_WASI_ARG_BYTES: usize = 4096;
 const MAX_WASI_TOTAL_ARGS_BYTES: usize = 65536;
 
 // ---------------------------------------------------------------------------
-// A1: Strict manifest-driven compilation requires manifest-bound signature
+// A1: Strict manifest-driven compilation enforces trust across bytes & files
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a1_strict_manifest_compile_rejects_detached_sidecar_and_requires_manifest_signature() {
+async fn a1_strict_manifest_compile_enforces_in_memory_and_bound_sidecar_trust() {
     let dir = std::env::temp_dir().join(format!("cordis-wasm-sec-a1-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -49,37 +50,52 @@ async fn a1_strict_manifest_compile_rejects_detached_sidecar_and_requires_manife
     let mut trust_store = WasmTrustStore::new();
     let expected_key_id = trust_store.insert(kp.public_key().clone());
 
-    // Place a valid trusted detached `.wasm.sig` sidecar on disk.
-    let detached =
-        WasmSignatureEnvelope::sign(kp.secret_key(), &wasm_bytes, Some("plugin".to_owned()))
-            .unwrap();
-    std::fs::write(&sig_path, detached.to_postcard().unwrap()).unwrap();
-
     let loader = WasmPluginLoader::with_defaults()
         .unwrap()
         .with_trust_store(trust_store);
     assert_eq!(loader.trust_policy(), WasmTrustPolicy::Strict);
 
-    // Unsigned manifest MUST be rejected under Strict even with a valid detached `.wasm.sig`.
     let unsigned_manifest = WasmPluginManifest::new("plugin").with_allowed_events(["evt:a"]);
+
+    // In-memory manifest compilation has no sidecar path and MUST reject unsigned manifests.
     assert!(matches!(
-        loader.compile_file_with_manifest(&wasm_path, &unsigned_manifest),
+        loader.compile_bytes_with_manifest(&unsigned_manifest, &wasm_bytes),
         Err(WasmHostError::UnsignedPluginRejected { .. })
     ));
     assert!(matches!(
         loader
-            .compile_file_with_manifest_async(&wasm_path, &unsigned_manifest)
-            .await,
-        Err(WasmHostError::UnsignedPluginRejected { .. })
-    ));
-    assert!(matches!(
-        loader
-            .compile_file_with_manifest_if_changed_async(&wasm_path, &unsigned_manifest, None)
+            .compile_bytes_with_manifest_async(&unsigned_manifest, wasm_bytes.clone())
             .await,
         Err(WasmHostError::UnsignedPluginRejected { .. })
     ));
 
-    // Manifest-bound ML-DSA-65 signature succeeds across all three entrypoints.
+    // File-based manifest compilation verifies the detached `.wasm.sig` sidecar.
+    assert!(matches!(
+        loader.compile_file_with_manifest(&wasm_path, &unsigned_manifest),
+        Err(WasmHostError::MissingSignature { .. })
+    ));
+
+    let detached =
+        WasmSignatureEnvelope::sign(kp.secret_key(), &wasm_bytes, Some("plugin".to_owned()))
+            .unwrap();
+    std::fs::write(&sig_path, detached.to_postcard().unwrap()).unwrap();
+
+    let sidecar_sync = loader
+        .compile_file_with_manifest(&wasm_path, &unsigned_manifest)
+        .expect("bound detached sidecar must succeed sync");
+    assert_eq!(sidecar_sync.digest(), digest);
+    assert_eq!(sidecar_sync.signer_key_id(), Some(expected_key_id));
+
+    let sidecar_async = loader
+        .compile_file_with_manifest_if_changed_async(&wasm_path, &unsigned_manifest, None)
+        .await
+        .expect("bound detached sidecar must succeed async")
+        .expect("forced compile must return Some");
+    assert_eq!(sidecar_async.digest(), digest);
+    assert_eq!(sidecar_async.signer_key_id(), Some(expected_key_id));
+
+    // Manifest-bound ML-DSA-65 signature succeeds across all entrypoints without a sidecar.
+    std::fs::remove_file(&sig_path).unwrap();
     let manifest_sig =
         sign_manifest_ml_dsa_65_signature(kp.secret_key(), &wasm_bytes, &unsigned_manifest)
             .unwrap();

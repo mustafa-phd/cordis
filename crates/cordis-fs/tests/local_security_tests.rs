@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![cfg(all(feature = "local", unix, not(target_arch = "wasm32")))]
 
 use std::os::unix::fs::symlink;
@@ -517,4 +518,141 @@ async fn local_policy_single_file_only_staged_write_fails_closed() {
         .map(|e| e.unwrap().file_name())
         .collect();
     assert_eq!(entries.len(), 1);
+}
+
+#[cfg(feature = "conformance")]
+#[test]
+fn open_beneath_via_openat_root_dot_nested_traversal_and_leaf_creation() {
+    use std::io::{Read, Write};
+
+    use cordis_fs::local::__test_support::open_beneath_via_openat_for_test;
+
+    let base = TempDir::new("openat-ok");
+    let root = std::fs::canonicalize(base.path()).expect("canonicalize base dir");
+    let deep_dir = root.join("nested").join("sub").join("dir");
+    std::fs::create_dir_all(&deep_dir).unwrap();
+    std::fs::write(deep_dir.join("existing.txt"), b"existing-payload").unwrap();
+
+    // Root dot opens: empty relative path and explicit ".".
+    for rel in [Path::new(""), Path::new(".")] {
+        let dir_file =
+            open_beneath_via_openat_for_test(&root, rel, libc::O_RDONLY | libc::O_DIRECTORY, 0)
+                .expect("root dot open via openat");
+        assert!(dir_file.metadata().unwrap().is_dir());
+    }
+
+    // Nested subdirectory traversal with CurDir segments exercises intermediate OwnedFd handoff.
+    let mut existing = open_beneath_via_openat_for_test(
+        &root,
+        Path::new("./nested/./sub/dir/existing.txt"),
+        libc::O_RDONLY,
+        0,
+    )
+    .expect("nested traversal open via openat");
+    let mut buf = Vec::new();
+    existing.read_to_end(&mut buf).unwrap();
+    assert_eq!(buf, b"existing-payload");
+
+    // Leaf file creation beneath nested directories.
+    let mut created = open_beneath_via_openat_for_test(
+        &root,
+        Path::new("nested/sub/dir/created.txt"),
+        libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+        0o644,
+    )
+    .expect("leaf file creation via openat");
+    created.write_all(b"created-via-openat").unwrap();
+    drop(created);
+    assert_eq!(
+        std::fs::read(deep_dir.join("created.txt")).unwrap(),
+        b"created-via-openat"
+    );
+
+    // Exclusive creation of an existing leaf fails with AlreadyExists.
+    let err = open_beneath_via_openat_for_test(
+        &root,
+        Path::new("nested/sub/dir/created.txt"),
+        libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+        0o644,
+    )
+    .expect_err("O_EXCL must fail for existing file");
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+}
+
+#[cfg(feature = "conformance")]
+#[test]
+fn open_beneath_via_openat_rejects_escape_symlinks_and_nul_bytes() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    use cordis_fs::local::__test_support::open_beneath_via_openat_for_test;
+
+    let base = TempDir::new("openat-reject");
+    let inside = base.path().join("inside");
+    let outside = base.path().join("outside");
+    let real_dir = inside.join("real_dir");
+    std::fs::create_dir_all(&real_dir).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let outside_secret = outside.join("secret.txt");
+    std::fs::write(&outside_secret, b"outside-secret").unwrap();
+    let inside_file = real_dir.join("file.txt");
+    std::fs::write(&inside_file, b"inside-file").unwrap();
+
+    symlink(&outside, inside.join("dir_link")).unwrap();
+    symlink(&real_dir, inside.join("in_root_dir_link")).unwrap();
+    symlink(&outside_secret, inside.join("leaf_link")).unwrap();
+    symlink(&inside_file, inside.join("in_root_leaf_link")).unwrap();
+
+    let root = std::fs::canonicalize(&inside).expect("canonicalize inside dir");
+
+    // Parent ("..") and absolute paths must fail with EXDEV.
+    for escape in [
+        Path::new("../outside/secret.txt"),
+        Path::new("real_dir/../../outside/secret.txt"),
+        Path::new("/etc/hosts"),
+        Path::new("/"),
+    ] {
+        let err = open_beneath_via_openat_for_test(&root, escape, libc::O_RDONLY, 0)
+            .expect_err("escape path must fail");
+        assert_eq!(
+            err.raw_os_error(),
+            Some(libc::EXDEV),
+            "expected EXDEV for {escape:?}, got {err:?}"
+        );
+    }
+
+    // Intermediate directory symlinks and leaf symlinks must fail with ELOOP.
+    for link_path in [
+        Path::new("dir_link/secret.txt"),
+        Path::new("in_root_dir_link/file.txt"),
+        Path::new("leaf_link"),
+        Path::new("in_root_leaf_link"),
+    ] {
+        let err = open_beneath_via_openat_for_test(&root, link_path, libc::O_RDONLY, 0)
+            .expect_err("symlink traversal must fail");
+        assert_eq!(
+            err.raw_os_error(),
+            Some(libc::ELOOP),
+            "expected ELOOP for {link_path:?}, got {err:?}"
+        );
+    }
+
+    // Regular file used as an intermediate parent still fails with ENOTDIR.
+    let err = open_beneath_via_openat_for_test(
+        &root,
+        Path::new("real_dir/file.txt/child.txt"),
+        libc::O_RDONLY,
+        0,
+    )
+    .expect_err("non-directory parent must fail");
+    assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR));
+
+    // Embedded NUL bytes in parent or leaf components must fail with InvalidInput.
+    for nul_bytes in [b"real_dir/bad\0leaf.txt".as_slice(), b"bad\0dir/file.txt"] {
+        let nul_path = Path::new(OsStr::from_bytes(nul_bytes));
+        let err = open_beneath_via_openat_for_test(&root, nul_path, libc::O_RDONLY, 0)
+            .expect_err("NUL path must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
 }

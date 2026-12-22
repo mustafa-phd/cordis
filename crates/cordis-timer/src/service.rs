@@ -144,6 +144,7 @@ struct NamedState {
     paused: AtomicBool,
     last_ms: AtomicI64,
     runs: AtomicU64,
+    skipped: AtomicU64,
     active: AtomicUsize,
 }
 
@@ -154,6 +155,7 @@ impl NamedState {
             paused: AtomicBool::new(false),
             last_ms: AtomicI64::new(NO_NEXT_RUN),
             runs: AtomicU64::new(0),
+            skipped: AtomicU64::new(0),
             active: AtomicUsize::new(0),
         })
     }
@@ -172,7 +174,9 @@ impl NamedState {
     fn fire(&self, next: Option<i64>, cb: &impl Fn()) {
         self.next_ms
             .store(next.unwrap_or(NO_NEXT_RUN), Ordering::Release);
-        if !self.paused.load(Ordering::Acquire) {
+        if self.paused.load(Ordering::Acquire) {
+            self.skipped.fetch_add(1, Ordering::AcqRel);
+        } else {
             self.run(cb);
         }
     }
@@ -186,7 +190,7 @@ impl NamedState {
             paused: self.paused.load(Ordering::Acquire),
             last_run_utc_ms: ts(&self.last_ms),
             run_count: self.runs.load(Ordering::Acquire),
-            skipped_count: 0,
+            skipped_count: self.skipped.load(Ordering::Acquire),
             running: self.active.load(Ordering::Acquire) > 0,
         }
     }
@@ -384,6 +388,20 @@ struct NamedEntry(
     AbortHandle,
 );
 
+struct NamedGuard {
+    registry: RegistryMap,
+    name: String,
+    gen_id: u64,
+    state: Arc<NamedState>,
+}
+
+impl Drop for NamedGuard {
+    fn drop(&mut self) {
+        self.state.next_ms.store(NO_NEXT_RUN, Ordering::Release);
+        let _ = remove_if_gen(&mut lock(&self.registry).1, &self.name, self.gen_id);
+    }
+}
+
 /// Fiber-scoped timer service backed by `tokio::time` with an O(1) named timer registry.
 #[derive(Clone)]
 pub struct TimerService {
@@ -484,9 +502,13 @@ impl TimerService {
         let (rc, nc, sc) = (Arc::clone(&self.registry), name.clone(), Arc::clone(&state));
         let fut = make(Arc::clone(&state));
         let abort = tokio::spawn(async move {
+            let _guard = NamedGuard {
+                registry: rc,
+                name: nc,
+                gen_id,
+                state: sc,
+            };
             fut.await;
-            sc.next_ms.store(NO_NEXT_RUN, Ordering::Release);
-            let _ = remove_if_gen(&mut lock(&rc).1, &nc, gen_id);
         })
         .abort_handle();
         let entry = NamedEntry(gen_id, kind, self.scope.clone(), state, abort);
@@ -555,8 +577,12 @@ impl TimerService {
         );
         self.register_named(name.into(), kind, init, policy, move |st| async move {
             let wake = tokio::time::sleep_until(dl);
-            if scope.race_abort(wake).await.is_some() && !st.paused.load(Ordering::Acquire) {
-                st.run(cb);
+            if scope.race_abort(wake).await.is_some() {
+                if st.paused.load(Ordering::Acquire) {
+                    st.skipped.fetch_add(1, Ordering::AcqRel);
+                } else {
+                    st.run(cb);
+                }
             }
         })
     }

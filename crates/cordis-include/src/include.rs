@@ -14,14 +14,21 @@ use crate::group::{Group, GroupAction, diff_group};
 use crate::host::{
     ComponentMap, GlobalRealmMap, SpecRuntimeEnv, build_spec_spawner_from_env, validate_decl_target,
 };
-use crate::interpolate::interpolate_env_items;
+use crate::interpolate::interpolate_env_items_with_provenance;
 use crate::overlay::{overlay_layers_to_patches, parse_overlay_yaml, resolve_overlay_paths};
 use crate::patch::{PatchOptions, apply_patches};
+use crate::provenance::{
+    DEFAULT_ENV_SEPARATOR, PRECEDENCE_BASE, PRECEDENCE_ENV_PREFIXED, PRECEDENCE_OVERLAY_BASE,
+    ProvenanceMap, ProvenanceSnapshot, ProvenanceSource, ValueProvenance, bind_prefixed_env,
+    record_decls_provenance, record_patches_provenance, snapshot_provenance,
+};
 #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
-use crate::wasm::{WasmPluginTable, WasmSpawnerState, validate_wasm_actions_sync};
+use crate::wasm::{
+    WasmPluginTable, WasmSpawnerState, prevalidate_wasm_actions_async, validate_wasm_actions_sync,
+};
 use crate::yaml::parse_top_level_array;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct IncludeConfig {
     pub path: String,
     pub mode: Option<String>,
@@ -29,6 +36,23 @@ pub struct IncludeConfig {
     pub patches: Vec<PatchOptions>,
     pub watch: bool,
     pub env: Option<Arc<HashMap<String, String>>>,
+    pub env_prefix: Option<String>,
+    pub env_separator: String,
+}
+
+impl Default for IncludeConfig {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            mode: None,
+            initial: None,
+            patches: Vec::new(),
+            watch: false,
+            env: None,
+            env_prefix: None,
+            env_separator: DEFAULT_ENV_SEPARATOR.to_owned(),
+        }
+    }
 }
 
 impl IncludeConfig {
@@ -37,6 +61,122 @@ impl IncludeConfig {
         self.env = Some(env);
         self
     }
+
+    #[must_use]
+    pub fn with_env_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.env_prefix = Some(prefix.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_env_separator(mut self, separator: impl Into<String>) -> Self {
+        self.env_separator = separator.into();
+        self
+    }
+}
+
+struct StagedReconcile {
+    effective_tree: Vec<ConfigValue>,
+    provenance: ProvenanceMap,
+    actions: Vec<GroupAction>,
+}
+
+struct StageInput<'a> {
+    base_source: &'a str,
+    base_items: &'a [ConfigValue],
+    overlay_layers: &'a [(usize, String, Vec<ConfigValue>)],
+    programmatic_patches: &'a [PatchOptions],
+    env: &'a HashMap<String, String>,
+    env_prefix: Option<&'a str>,
+    env_separator: &'a str,
+    prev_effective_tree: &'a [ConfigValue],
+    components: &'a ComponentMap,
+}
+
+fn stage_reconcile(input: StageInput<'_>) -> Result<StagedReconcile, IncludeError> {
+    let mut provenance = ProvenanceMap::new();
+    let base_prov = ValueProvenance::new(
+        ProvenanceSource::BaseFile {
+            path: input.base_source.to_owned(),
+        },
+        PRECEDENCE_BASE,
+    );
+    record_decls_provenance(input.base_items, &base_prov, &mut provenance);
+
+    let overlay_patches = if input.overlay_layers.is_empty() {
+        Vec::new()
+    } else {
+        for (layer_idx, path, items) in input.overlay_layers {
+            let prov = ValueProvenance::new(
+                ProvenanceSource::OverlayFile {
+                    path: path.clone(),
+                    layer: *layer_idx,
+                },
+                PRECEDENCE_OVERLAY_BASE.saturating_add(*layer_idx as u16),
+            );
+            record_decls_provenance(items, &prov, &mut provenance);
+        }
+        let slices: Vec<&[ConfigValue]> = input
+            .overlay_layers
+            .iter()
+            .map(|(_, _, items)| items.as_slice())
+            .collect();
+        overlay_layers_to_patches(input.base_items, &slices)
+    };
+
+    if !input.programmatic_patches.is_empty() {
+        record_patches_provenance(input.programmatic_patches, &mut provenance);
+    }
+
+    let candidate_owned = if overlay_patches.is_empty() && input.programmatic_patches.is_empty() {
+        None
+    } else if overlay_patches.is_empty() {
+        Some(apply_patches(input.base_items, input.programmatic_patches).data)
+    } else if input.programmatic_patches.is_empty() {
+        Some(apply_patches(input.base_items, &overlay_patches).data)
+    } else {
+        let mut combined = overlay_patches;
+        combined.extend_from_slice(input.programmatic_patches);
+        Some(apply_patches(input.base_items, &combined).data)
+    };
+    let candidate_slice = candidate_owned.as_deref().unwrap_or(input.base_items);
+
+    let (mut interpolated, issues) = interpolate_env_items_with_provenance(
+        candidate_slice,
+        input.env,
+        &[],
+        Some(&mut provenance),
+    );
+    if !issues.is_empty() {
+        return Err(LoadReconcileError::EnvInterpolation(issues).into());
+    }
+
+    if let Some(prefix) = input.env_prefix.filter(|p| !p.is_empty()) {
+        for (path, var) in
+            bind_prefixed_env(&mut interpolated, input.env, prefix, input.env_separator)
+        {
+            provenance.insert(
+                path,
+                ValueProvenance::new(
+                    ProvenanceSource::EnvPrefixed { var },
+                    PRECEDENCE_ENV_PREFIXED,
+                ),
+            );
+        }
+    }
+
+    let actions = diff_group(input.prev_effective_tree, &interpolated);
+    for a in &actions {
+        if let GroupAction::Create { config, .. } | GroupAction::Update { config, .. } = a {
+            validate_decl_target(config, input.components, false)?;
+        }
+    }
+
+    Ok(StagedReconcile {
+        effective_tree: interpolated,
+        provenance,
+        actions,
+    })
 }
 
 fn composite_digest(base: Blake3Hash, overlays: &[Option<Blake3Hash>; 3]) -> Blake3Hash {
@@ -80,9 +220,14 @@ struct IncludeInner {
     #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
     wasm: WasmSpawnerState,
     effective_tree: Vec<ConfigValue>,
+    provenance: ProvenanceMap,
     programmatic_patches: Vec<PatchOptions>,
+    patches_dirty: bool,
     env: Arc<HashMap<String, String>>,
+    env_prefix: Option<String>,
+    env_separator: String,
     env_dirty: bool,
+    revision: u64,
     cached_digest: Option<Blake3Hash>,
     ledger: IntegrityLedger,
     watch: Option<WatchGuard>,
@@ -90,37 +235,42 @@ struct IncludeInner {
 }
 
 impl IncludeInner {
-    fn apply_pipeline(
+    fn commit_staged(&mut self, staged: StagedReconcile) -> Result<(), IncludeError> {
+        self.group.apply_actions(&staged.actions)?;
+        self.effective_tree = staged.effective_tree;
+        self.provenance = staged.provenance;
+        self.revision = self.revision.wrapping_add(1);
+        Ok(())
+    }
+
+    fn reconcile_locked(
         &mut self,
-        base: &[ConfigValue],
-        overlays: &[PatchOptions],
+        base_source: &str,
+        base_items: &[ConfigValue],
+        overlay_layers: &[(usize, String, Vec<ConfigValue>)],
     ) -> Result<(), IncludeError> {
-        let mut combined = overlays.to_vec();
-        combined.extend_from_slice(&self.programmatic_patches);
-        let candidate = apply_patches(base, &combined).data;
-        let (interpolated, issues) = interpolate_env_items(&candidate, self.env.as_ref(), &[]);
-        if !issues.is_empty() {
-            return Err(LoadReconcileError::EnvInterpolation(issues).into());
-        }
-        let actions = diff_group(&self.effective_tree, &interpolated);
-        for a in &actions {
-            if let GroupAction::Create { config, .. } | GroupAction::Update { config, .. } = a {
-                validate_decl_target(config, &self.components, false)?;
-            }
-        }
+        let staged = stage_reconcile(StageInput {
+            base_source,
+            base_items,
+            overlay_layers,
+            programmatic_patches: &self.programmatic_patches,
+            env: self.env.as_ref(),
+            env_prefix: self.env_prefix.as_deref(),
+            env_separator: &self.env_separator,
+            prev_effective_tree: &self.effective_tree,
+            components: &self.components,
+        })?;
         #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
         {
             let loader = lock(&self.wasm.loader).clone();
             validate_wasm_actions_sync(
-                &actions,
+                &staged.actions,
                 self.wasm.base_dir.as_deref(),
                 loader.as_ref(),
                 &self.components,
             )?;
         }
-        self.group.apply_actions(&actions)?;
-        self.effective_tree = interpolated;
-        Ok(())
+        self.commit_staged(staged)
     }
 }
 
@@ -229,6 +379,11 @@ impl Include {
         let env = config
             .env
             .unwrap_or_else(|| Arc::new(std::env::vars().collect()));
+        let env_separator = if config.env_separator.is_empty() {
+            DEFAULT_ENV_SEPARATOR.to_owned()
+        } else {
+            config.env_separator
+        };
         let group = Group::new(ctx, spawner);
         let include = Self {
             state: Arc::new(IncludeState {
@@ -246,9 +401,14 @@ impl Include {
                     #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
                     wasm,
                     effective_tree: Vec::new(),
+                    provenance: ProvenanceMap::new(),
                     programmatic_patches: config.patches,
+                    patches_dirty: false,
                     env,
+                    env_prefix: config.env_prefix,
+                    env_separator,
                     env_dirty: false,
+                    revision: 0,
                     cached_digest: None,
                     ledger: IntegrityLedger::new(),
                     watch: None,
@@ -261,7 +421,9 @@ impl Include {
         }
         let init_res = match include.read_and_reconcile().await {
             Err(IncludeError::Fs(e)) if e.code == FsErrorCode::NotFound => match config.initial {
-                Some(decls) => lock(&include.state.inner).apply_pipeline(&decls, &[]),
+                Some(decls) => {
+                    lock(&include.state.inner).reconcile_locked("<initial>", &decls, &[])
+                }
                 None => Err(IncludeError::NotFound(
                     include.state.url.as_str().to_owned(),
                 )),
@@ -336,7 +498,7 @@ impl Include {
             match st.file(url)?.text(None).await {
                 Ok(t) => {
                     ov_digests[i] = Some(blake3_hash(t.as_bytes()));
-                    ov_texts.push((url.as_str().to_owned(), t));
+                    ov_texts.push((i, url.as_str().to_owned(), t));
                 }
                 Err(e) if e.code == FsErrorCode::NotFound => {}
                 Err(e) => return Err(IncludeError::Fs(e)),
@@ -345,24 +507,87 @@ impl Include {
         let digest = composite_digest(blake3_hash(content.as_bytes()), &ov_digests);
         {
             let inner = lock(&st.inner);
-            if !inner.env_dirty && inner.cached_digest == Some(digest) {
+            if !inner.env_dirty && !inner.patches_dirty && inner.cached_digest == Some(digest) {
                 return Ok(());
             }
         }
         let base_items =
             parse_top_level_array(st.url.as_str(), &content).map_err(LoadReconcileError::Yaml)?;
-        let layers = ov_texts
-            .iter()
-            .map(|(n, t)| parse_overlay_yaml(n, t).map_err(LoadReconcileError::Yaml))
+        let overlay_layers = ov_texts
+            .into_iter()
+            .map(|(layer_idx, path, text)| {
+                let items = parse_overlay_yaml(&path, &text).map_err(LoadReconcileError::Yaml)?;
+                Ok::<_, IncludeError>((layer_idx, path, items))
+            })
             .collect::<Result<Vec<_>, _>>()?;
-        let slices: Vec<&[ConfigValue]> = layers.iter().map(Vec::as_slice).collect();
-        let next_ov = overlay_layers_to_patches(&base_items, &slices);
+
+        struct StageSnapshot {
+            revision: u64,
+            prev_tree: Vec<ConfigValue>,
+            prog_patches: Vec<PatchOptions>,
+            env: Arc<HashMap<String, String>>,
+            env_prefix: Option<String>,
+            env_separator: String,
+            components: ComponentMap,
+            #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+            wasm_base_dir: Option<std::path::PathBuf>,
+            #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+            wasm_loader: Option<cordis_package_wasm::WasmPluginLoader>,
+        }
+
+        let snap = {
+            let inner = lock(&st.inner);
+            if inner.disposed {
+                return Ok(());
+            }
+            StageSnapshot {
+                revision: inner.revision,
+                prev_tree: inner.effective_tree.clone(),
+                prog_patches: inner.programmatic_patches.clone(),
+                env: Arc::clone(&inner.env),
+                env_prefix: inner.env_prefix.clone(),
+                env_separator: inner.env_separator.clone(),
+                components: inner.components.clone(),
+                #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+                wasm_base_dir: inner.wasm.base_dir.clone(),
+                #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+                wasm_loader: lock(&inner.wasm.loader).clone(),
+            }
+        };
+
+        let staged = stage_reconcile(StageInput {
+            base_source: st.url.as_str(),
+            base_items: &base_items,
+            overlay_layers: &overlay_layers,
+            programmatic_patches: &snap.prog_patches,
+            env: snap.env.as_ref(),
+            env_prefix: snap.env_prefix.as_deref(),
+            env_separator: &snap.env_separator,
+            prev_effective_tree: &snap.prev_tree,
+            components: &snap.components,
+        })?;
+
+        #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+        prevalidate_wasm_actions_async(
+            staged.actions.clone(),
+            snap.wasm_base_dir,
+            snap.wasm_loader,
+            snap.components,
+        )
+        .await?;
+
         let mut inner = lock(&st.inner);
         if inner.disposed {
             return Ok(());
         }
-        inner.apply_pipeline(&base_items, &next_ov)?;
-        (inner.cached_digest, inner.env_dirty) = (Some(digest), false);
+        if inner.revision != snap.revision {
+            inner.reconcile_locked(st.url.as_str(), &base_items, &overlay_layers)?;
+        } else {
+            inner.commit_staged(staged)?;
+        }
+        inner.cached_digest = Some(digest);
+        inner.env_dirty = false;
+        inner.patches_dirty = false;
         let _ = inner
             .ledger
             .append_postcard("include.read", &(st.url.as_str(), digest));
@@ -384,6 +609,15 @@ impl Include {
     pub fn effective_tree(&self) -> Vec<ConfigValue> {
         lock(&self.state.inner).effective_tree.clone()
     }
+    pub fn provenance(&self, path: &str) -> Option<ValueProvenance> {
+        lock(&self.state.inner).provenance.get(path).cloned()
+    }
+    pub fn provenance_snapshot(&self) -> ProvenanceSnapshot {
+        snapshot_provenance(&lock(&self.state.inner).provenance)
+    }
+    pub fn revision(&self) -> u64 {
+        lock(&self.state.inner).revision
+    }
     pub fn children(&self) -> Vec<(String, Fiber)> {
         lock(&self.state.inner).group.children()
     }
@@ -404,7 +638,21 @@ impl Include {
     ) -> Result<(), IncludeError> {
         {
             let mut i = lock(&self.state.inner);
-            (i.env, i.env_dirty) = (env, true);
+            i.env = env;
+            i.env_dirty = true;
+            i.revision = i.revision.wrapping_add(1);
+        }
+        self.refresh().await
+    }
+    pub async fn refresh_with_patches(
+        &self,
+        patches: Vec<PatchOptions>,
+    ) -> Result<(), IncludeError> {
+        {
+            let mut i = lock(&self.state.inner);
+            i.programmatic_patches = patches;
+            i.patches_dirty = true;
+            i.revision = i.revision.wrapping_add(1);
         }
         self.refresh().await
     }

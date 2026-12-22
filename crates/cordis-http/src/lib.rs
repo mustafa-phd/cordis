@@ -5,14 +5,18 @@ use std::hash::Hash;
 
 pub mod body;
 pub mod config;
-pub mod cookie;
-pub mod event_stream;
 pub mod proxy;
 pub mod service;
 pub mod ssrf;
 pub mod transport;
 pub mod types;
 
+pub use config::cookie;
+pub mod event_stream {
+    pub use crate::body::{
+        EventStream, ServerSentEvent, parse_event_stream, parse_event_stream_with_limit,
+    };
+}
 pub mod wire {
     pub use crate::config::{
         bypass_proxy, default_port, normalize_method, resolve_url, sanitize_parsed_url,
@@ -30,9 +34,8 @@ pub mod wire {
 
 pub use body::*;
 pub use bytes::Bytes;
+pub use config::cookie::*;
 pub use config::*;
-pub use cookie::*;
-pub use event_stream::*;
 pub use proxy::*;
 pub use service::*;
 pub use ssrf::*;
@@ -41,27 +44,20 @@ pub use types::*;
 
 pub(crate) fn next_entropy_bytes() -> [u8; 16] {
     use std::sync::atomic::{AtomicU64, Ordering};
-
     static COUNTER: AtomicU64 = AtomicU64::new(1);
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"cordis-http:entropy:v1");
-    hasher.update(&seq.to_le_bytes());
-
+    let mut h = blake3::Hasher::new();
+    h.update(b"cordis-http:entropy:v1");
+    h.update(&seq.to_le_bytes());
     #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
-    if let Ok(dur) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-        hasher.update(&dur.as_nanos().to_le_bytes());
+    if let Ok(d) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        h.update(&d.as_nanos().to_le_bytes());
     }
-
     #[cfg(not(target_arch = "wasm32"))]
-    hasher.update(&std::process::id().to_le_bytes());
-
-    let stack_hint = std::ptr::from_ref(&seq) as usize;
-    hasher.update(&stack_hint.to_le_bytes());
-
+    h.update(&std::process::id().to_le_bytes());
+    h.update(&(std::ptr::from_ref(&seq) as usize).to_le_bytes());
     let mut out = [0u8; 16];
-    out.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+    out.copy_from_slice(&h.finalize().as_bytes()[..16]);
     out
 }
 
@@ -83,22 +79,13 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
         pub(crate) fn drain_all(&mut self) -> Vec<V> { self.order.clear(); self.map.drain().map(|(_, v)| v).collect() }
         pub(crate) fn clear(&mut self) { self.map.clear(); self.order.clear(); }
         fn touch(&mut self, key: &K) { if let Some(p) = self.order.iter().position(|k| k == key) && let Some(k) = self.order.remove(p) { self.order.push_back(k); } }
-    }
-    pub(crate) fn insert(&mut self, k: K, v: V) -> Option<V> {
-        if self.cap == 0 {
-            return None;
+        pub(crate) fn insert(&mut self, k: K, v: V) -> Option<V> {
+            if self.cap == 0 { return None; }
+            if let Some(prev) = self.map.insert(k.clone(), v) { self.touch(&k); return Some(prev); }
+            self.order.push_back(k);
+            let mut ev = None;
+            while self.map.len() > self.cap { if let Some(old) = self.order.pop_front() { ev = self.map.remove(&old); } }
+            ev
         }
-        if let Some(prev) = self.map.insert(k.clone(), v) {
-            self.touch(&k);
-            return Some(prev);
-        }
-        self.order.push_back(k);
-        let mut ev = None;
-        while self.map.len() > self.cap {
-            if let Some(old) = self.order.pop_front() {
-                ev = self.map.remove(&old);
-            }
-        }
-        ev
     }
 }

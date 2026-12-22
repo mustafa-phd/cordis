@@ -44,7 +44,23 @@ pub struct PatchResult {
 }
 
 pub fn apply_patches(data: &[ConfigValue], patches: &[PatchOptions]) -> PatchResult {
-    let (mut out, mut warnings) = (data.to_vec(), Vec::new());
+    if patches.is_empty() {
+        return PatchResult {
+            data: data.to_vec(),
+            warnings: Vec::new(),
+        };
+    }
+    apply_patches_owned(data.to_vec(), patches)
+}
+
+fn apply_patches_owned(mut out: Vec<ConfigValue>, patches: &[PatchOptions]) -> PatchResult {
+    if patches.is_empty() {
+        return PatchResult {
+            data: out,
+            warnings: Vec::new(),
+        };
+    }
+    let mut warnings = Vec::new();
     let mut warn = |fmt: &str, args| warnings.push(DiagnosticWarning::new(fmt, args));
     for p in patches {
         if let Some(ref ins) = p.insert {

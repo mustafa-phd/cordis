@@ -11,6 +11,7 @@ repository.workspace = true
 default = ["local", "memory"]
 local = ["dep:notify", "dep:libc"]
 memory = []
+conformance = []
 
 [dependencies]
 cordis-core = { path = "../cordis-core" }
