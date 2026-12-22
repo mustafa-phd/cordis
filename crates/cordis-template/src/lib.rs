@@ -25,7 +25,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cache;
-pub(crate) mod codec;
+pub mod codec;
 pub mod css;
 pub mod error;
 pub mod ir;
@@ -42,6 +42,7 @@ pub mod watcher;
 pub use cache::{
     CacheUpdateOutcome, SignedTemplateBundle, TEMPLATE_BUNDLE_CONTEXT, TemplateCache, TemplateId,
 };
+pub use codec::{DEFAULT_MAX_POSTCARD_DEPTH, from_postcard_bounded, from_postcard_with_max_depth};
 pub use cordis_ssr::{
     ClientDirective, VOID_TAGS, escape_attr, escape_script_json, escape_style, escape_template,
     escape_text, is_void_tag, sanitize_srcset_attr, sanitize_url_attr,

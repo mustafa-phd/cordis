@@ -42,6 +42,12 @@ impl TemplateValue {
         from_postcard_bounded(bytes)
     }
 
+    /// Decodes a `HashMap<String, TemplateValue>` props map from binary `postcard` bytes
+    /// using [`crate::DEFAULT_MAX_POSTCARD_DEPTH`] and rejecting trailing bytes.
+    pub fn from_postcard_map(bytes: &[u8]) -> Result<HashMap<String, Self>, TemplateError> {
+        from_postcard_bounded(bytes)
+    }
+
     /// Returns whether this value is truthy in conditional expressions.
     #[inline]
     pub fn is_truthy(&self) -> bool {

@@ -199,6 +199,92 @@ async fn ssr_bridge_with_template_service_renders_compiled_template_over_postcar
     assert_eq!(resp.html, "<div>Hi &lt;Ada&gt;!</div>");
 }
 
+#[cfg(feature = "template-bridge")]
+#[tokio::test]
+async fn ssr_bridge_with_template_service_enforces_bounded_postcard_props_decoding() {
+    let templates = Arc::new(cordis_template::TemplateService::new());
+    templates
+        .register_template("widgets/greeting.astro", "<div>Hi {props.user}!</div>")
+        .expect("register template");
+
+    let bridge = SsrBridge::new().with_template_service(templates);
+    let svc = ssr_rpc_service(bridge);
+    let caller = WasmRpcCallerContext::host();
+
+    // 1. Empty props bytes keep the fast path returning an empty map.
+    let empty_req = encode_postcard(&RenderTemplateRequest {
+        template_id: "widgets/greeting.astro".to_owned(),
+        props: Vec::new(),
+    })
+    .unwrap();
+    let empty_resp_bytes = svc
+        .call_with_context(&caller, "render_template", empty_req)
+        .await
+        .expect("empty props must succeed");
+    let empty_resp: RenderTemplateResponse = decode_postcard(&empty_resp_bytes).unwrap();
+    assert_eq!(empty_resp.html, "<div>Hi !</div>");
+
+    // 2. Normal props continue to decode and render cleanly.
+    let mut props = HashMap::new();
+    props.insert(
+        "user".to_owned(),
+        cordis_template::TemplateValue::String("Grace".to_owned()),
+    );
+    let valid_props_bytes = encode_postcard(&props).unwrap();
+    let ok_req = encode_postcard(&RenderTemplateRequest {
+        template_id: "widgets/greeting.astro".to_owned(),
+        props: valid_props_bytes.clone(),
+    })
+    .unwrap();
+    let ok_resp_bytes = svc
+        .call_with_context(&caller, "render_template", ok_req)
+        .await
+        .expect("normal props must succeed");
+    let ok_resp: RenderTemplateResponse = decode_postcard(&ok_resp_bytes).unwrap();
+    assert_eq!(ok_resp.html, "<div>Hi Grace!</div>");
+
+    // 3. Deeply nested TemplateValue::List payload (~40 KiB, 20,000 levels > DEFAULT_MAX_POSTCARD_DEPTH)
+    // is rejected cleanly without overflowing the host thread stack.
+    let depth = 20_000usize;
+    let mut deep_props = Vec::with_capacity(3 + depth * 2 + 1);
+    deep_props.extend_from_slice(&[1, 1, b'k']); // HashMap len = 1, key = "k"
+    for _ in 0..depth {
+        deep_props.push(5); // TemplateValue::List
+        deep_props.push(1); // Vec len = 1
+    }
+    deep_props.push(0); // TemplateValue::Null
+    let deep_req = encode_postcard(&RenderTemplateRequest {
+        template_id: "widgets/greeting.astro".to_owned(),
+        props: deep_props,
+    })
+    .unwrap();
+    let deep_err = svc
+        .call_with_context(&caller, "render_template", deep_req)
+        .await
+        .expect_err("deeply nested props must fail with bounded codec error");
+    assert!(
+        deep_err.contains("nesting depth exceeded"),
+        "expected depth error, got: {deep_err}"
+    );
+
+    // 4. Trailing bytes after a valid props map are rejected cleanly.
+    let mut trailing_props = valid_props_bytes;
+    trailing_props.push(0xFF);
+    let trailing_req = encode_postcard(&RenderTemplateRequest {
+        template_id: "widgets/greeting.astro".to_owned(),
+        props: trailing_props,
+    })
+    .unwrap();
+    let trailing_err = svc
+        .call_with_context(&caller, "render_template", trailing_req)
+        .await
+        .expect_err("trailing bytes in props must fail");
+    assert!(
+        trailing_err.contains("trailing byte"),
+        "expected trailing-byte error, got: {trailing_err}"
+    );
+}
+
 fn escape_wat_bytes(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 3);
     for &b in bytes {

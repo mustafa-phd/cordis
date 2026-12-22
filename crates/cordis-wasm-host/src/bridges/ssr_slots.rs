@@ -171,8 +171,9 @@ impl SsrBridge {
 
     /// Wires `ssr::render_template` directly to a host [`cordis_template::TemplateService`].
     ///
-    /// Decodes `postcard`-encoded `HashMap<String, TemplateValue>` props (empty bytes default
-    /// to an empty map) and renders the compiled template on the host.
+    /// Decodes `postcard`-encoded `HashMap<String, TemplateValue>` props with bounded nesting
+    /// depth and trailing-byte rejection (empty bytes default to an empty map) and renders the
+    /// compiled template on the host.
     #[cfg(feature = "template-bridge")]
     pub fn with_template_service(self, service: Arc<cordis_template::TemplateService>) -> Self {
         self.set_template_renderer(move |req| {
@@ -182,7 +183,8 @@ impl SsrBridge {
                 {
                     HashMap::new()
                 } else {
-                    decode_postcard(&req.props).map_err(|err| err.to_string())?
+                    cordis_template::TemplateValue::from_postcard_map(&req.props)
+                        .map_err(|err| err.to_string())?
                 };
                 let rendered = service
                     .render(&req.template_id, &props)

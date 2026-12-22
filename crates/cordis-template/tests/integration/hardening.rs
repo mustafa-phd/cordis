@@ -558,7 +558,11 @@ fn vm_compile_unary_chains_are_iterative_depth_bounded_and_order_preserving() {
 
 #[test]
 fn postcard_decoders_enforce_depth_limit_and_reject_trailing_bytes() {
-    use cordis_template::{BytecodeChunk, CompiledTemplate, TemplateRequest};
+    use cordis_core::integrity::MlDsa65Keypair;
+    use cordis_template::{
+        BytecodeChunk, CompiledTemplate, DEFAULT_MAX_POSTCARD_DEPTH, SignedTemplateBundle,
+        TemplateRequest, TemplateResponse, from_postcard_bounded, from_postcard_with_max_depth,
+    };
 
     // Build a raw postcard payload for 300 nested TemplateValue::List([List([...Null])])
     // Variant index 5 = TemplateValue::List, seq len = 1; innermost variant 0 = Null.
@@ -600,7 +604,7 @@ fn postcard_decoders_enforce_depth_limit_and_reject_trailing_bytes() {
         .expect_err("deep BytecodeChunk postcard must fail");
     assert!(matches!(err, TemplateError::Codec(_)));
 
-    // 4. Trailing bytes rejected on all four decoders
+    // 4. Trailing bytes rejected on all six template decoders
     let mut val_bytes = TemplateValue::Int(42).to_postcard().expect("encode val");
     val_bytes.push(0xFF);
     assert!(matches!(
@@ -636,6 +640,71 @@ fn postcard_decoders_enforce_depth_limit_and_reject_trailing_bytes() {
     tpl_ok.push(0xBB);
     assert!(matches!(
         CompiledTemplate::from_postcard(&tpl_ok),
+        Err(TemplateError::Codec(_))
+    ));
+
+    let keypair = MlDsa65Keypair::from_seed(&[17u8; 32]);
+    let bundle =
+        SignedTemplateBundle::sign("index.cordis", &compiled, &keypair).expect("sign bundle");
+    let mut bundle_bytes = bundle.to_postcard().expect("encode bundle");
+    assert_eq!(
+        SignedTemplateBundle::from_postcard(&bundle_bytes).expect("decode valid bundle"),
+        bundle
+    );
+    bundle_bytes.push(0xCC);
+    assert!(matches!(
+        SignedTemplateBundle::from_postcard(&bundle_bytes),
+        Err(TemplateError::Codec(_))
+    ));
+
+    let response = TemplateResponse {
+        digest: compiled.hash,
+        html: "<div>ok</div>".to_owned(),
+    };
+    let mut resp_bytes = response.to_postcard().expect("encode response");
+    assert_eq!(
+        TemplateResponse::from_postcard(&resp_bytes).expect("decode valid response"),
+        response
+    );
+    resp_bytes.push(0xDD);
+    assert!(matches!(
+        TemplateResponse::from_postcard(&resp_bytes),
+        Err(TemplateError::Codec(_))
+    ));
+
+    // 5. Public bounded postcard helpers and TemplateValue::from_postcard_map
+    assert_eq!(DEFAULT_MAX_POSTCARD_DEPTH, 128);
+    let mut deep_map_bytes = vec![1, 1, b'k']; // map len = 1, key = "k"
+    deep_map_bytes.extend_from_slice(&deep_value_bytes);
+    assert!(matches!(
+        TemplateValue::from_postcard_map(&deep_map_bytes),
+        Err(TemplateError::Codec(_))
+    ));
+    assert!(matches!(
+        from_postcard_bounded::<HashMap<String, TemplateValue>>(&deep_map_bytes),
+        Err(TemplateError::Codec(_))
+    ));
+
+    // Shallow nested list within default depth passes default bound but fails explicit tight bound
+    let nested_4 = TemplateValue::List(vec![TemplateValue::List(vec![TemplateValue::Int(7)])]);
+    let nested_4_bytes = nested_4.to_postcard().expect("encode nested");
+    assert_eq!(
+        from_postcard_bounded::<TemplateValue>(&nested_4_bytes).expect("decode within default"),
+        nested_4
+    );
+    assert!(matches!(
+        from_postcard_with_max_depth::<TemplateValue>(&nested_4_bytes, 2),
+        Err(TemplateError::Codec(_))
+    ));
+
+    // Valid props map decodes cleanly and rejects trailing bytes
+    let mut valid_map_bytes = vec![1, 1, b'k', 0]; // map { "k": Null }
+    let decoded_map =
+        TemplateValue::from_postcard_map(&valid_map_bytes).expect("decode valid props map");
+    assert_eq!(decoded_map.get("k"), Some(&TemplateValue::Null));
+    valid_map_bytes.push(0xEE);
+    assert!(matches!(
+        TemplateValue::from_postcard_map(&valid_map_bytes),
         Err(TemplateError::Codec(_))
     ));
 }
