@@ -258,6 +258,103 @@ fn css_is_global_strips_attribute_and_preserves_dynamic_style_escaping() {
     assert!(!html.contains("set:text"));
 }
 
+#[test]
+fn self_closing_style_handles_directives_scoping_case_insensitivity_and_component_isolation() {
+    let compiler = TemplateCompiler::new();
+
+    // 1. Self-closing `<style set:text={css} />` renders escaped CSS, strips `set:text`, and scopes siblings
+    let mut props = HashMap::new();
+    props.insert(
+        "css".to_owned(),
+        TemplateValue::from("p { color: red; }</style><script>xss()</script>"),
+    );
+    for (src, open_tag, close_tag) in [
+        (
+            "---\nconst css = props.css;\n---\n<p>Hi</p><style set:text={css} />",
+            "<style>",
+            "</style>",
+        ),
+        (
+            "---\nconst css = props.css;\n---\n<p>Hi</p><STYLE set:text={css} />",
+            "<STYLE>",
+            "</STYLE>",
+        ),
+        (
+            "---\nconst css = props.css;\n---\n<p>Hi</p><sTyLe set:text={css} />",
+            "<sTyLe>",
+            "</sTyLe>",
+        ),
+    ] {
+        let compiled = compiler.compile(src).expect("compile self-closing style");
+        let scope = cordis_template::derive_scope_attr(&compiled.hash);
+        let html = render_to_string(&compiled, &props, &RenderContext::new()).expect("render");
+        assert!(
+            html.contains(&format!("<p {scope}>Hi</p>")),
+            "expected scoped sibling for {src}, got: {html}"
+        );
+        assert!(
+            html.contains(&format!(
+                "{open_tag}p {{ color: red; }}<\\/style><script>xss()<\\/script>{close_tag}"
+            )),
+            "expected escaped raw style output for {src}, got: {html}"
+        );
+        assert!(!html.contains("set:text"));
+    }
+
+    // 2. Self-closing `<style is:global />` strips `is:global`, emits `<style></style>`, and does not scope siblings
+    let global_self_closing = compiler
+        .compile("<p>Global</p><style is:global />")
+        .expect("compile global self-closing style");
+    let global_html =
+        render_to_string(&global_self_closing, &HashMap::new(), &RenderContext::new())
+            .expect("render global self-closing style");
+    assert_eq!(global_html, "<p>Global</p><style></style>");
+    assert!(!global_html.contains("is:global"));
+    assert!(!global_html.contains("data-cordis-cid-"));
+
+    // 3. Empty self-closing `<style />` without `is:global` triggers `has_scoped_style`, matching `<style></style>`
+    let empty_self_closing = compiler
+        .compile("<p>Scoped</p><style />")
+        .expect("compile empty self-closing style");
+    let empty_scope = cordis_template::derive_scope_attr(&empty_self_closing.hash);
+    let empty_html = render_to_string(&empty_self_closing, &HashMap::new(), &RenderContext::new())
+        .expect("render empty self-closing style");
+    assert_eq!(
+        empty_html,
+        format!("<p {empty_scope}>Scoped</p><style></style>")
+    );
+
+    let empty_paired = compiler
+        .compile("<p>Scoped</p><style></style>")
+        .expect("compile empty paired style");
+    let paired_scope = cordis_template::derive_scope_attr(&empty_paired.hash);
+    let paired_html = render_to_string(&empty_paired, &HashMap::new(), &RenderContext::new())
+        .expect("render empty paired style");
+    assert_eq!(
+        paired_html,
+        format!("<p {paired_scope}>Scoped</p><style></style>")
+    );
+
+    // 4. Capitalized `<Style />` stays a component element and renders the registered component
+    let style_comp = Arc::new(
+        compiler
+            .compile("<span class=\"style-comp\">themed</span>")
+            .expect("compile Style component"),
+    );
+    let page = compiler
+        .compile("<section><Style /></section>")
+        .expect("compile page with Style component");
+    let mut lib = ComponentLibrary::new();
+    lib.register("Style", style_comp);
+    let ctx = RenderContext::new().with_components(Arc::new(lib));
+    let rendered = render_to_string(&page, &HashMap::new(), &ctx).expect("render page");
+    assert_eq!(
+        rendered,
+        "<section><span class=\"style-comp\">themed</span></section>"
+    );
+    assert!(!rendered.contains("data-cordis-cid-"));
+}
+
 #[tokio::test]
 async fn css_o1_deduplication_across_sync_async_stream_and_postcard_roundtrip() {
     let compiler = TemplateCompiler::new();

@@ -307,10 +307,17 @@ impl<'a> HtmlParser<'a> {
 
         let is_component = is_component_tag(&tag_owned);
         let is_slot = tag_owned.eq_ignore_ascii_case("slot");
+        let is_raw_text_candidate =
+            !is_component || tag_owned.bytes().all(|b| b.is_ascii_uppercase());
 
-        // Raw-text elements: <style> and <script> default to literal raw text (`allow_exprs = false`).
-        if !is_component && !self_closing && tag_owned.eq_ignore_ascii_case("style") {
-            let parts = self.parse_raw_text_body(&tag_owned, false, open_span)?;
+        // Raw-text elements: <style> and <script> (including self-closing forms) default to
+        // literal raw text (`allow_exprs = false`).
+        if is_raw_text_candidate && tag_owned.eq_ignore_ascii_case("style") {
+            let parts = if self_closing {
+                Vec::new()
+            } else {
+                self.parse_raw_text_body(&tag_owned, false, open_span)?
+            };
             return Ok(TemplateNode::RawTextElement {
                 tag: tag_owned,
                 attrs,
@@ -320,9 +327,13 @@ impl<'a> HtmlParser<'a> {
                 span: open_span,
             });
         }
-        if !is_component && !self_closing && tag_owned.eq_ignore_ascii_case("script") {
+        if is_raw_text_candidate && tag_owned.eq_ignore_ascii_case("script") {
             let is_script_json = is_json_script_attrs(&attrs);
-            let parts = self.parse_raw_text_body(&tag_owned, false, open_span)?;
+            let parts = if self_closing {
+                Vec::new()
+            } else {
+                self.parse_raw_text_body(&tag_owned, false, open_span)?
+            };
             return Ok(TemplateNode::RawTextElement {
                 tag: tag_owned,
                 attrs,
