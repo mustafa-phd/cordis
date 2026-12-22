@@ -1,4 +1,13 @@
 use super::matcher::{CapabilitySource, OutboundHostMatcher, format_capability_denial_with_source};
+#[cfg(feature = "package-manager-bridge")]
+use crate::abi::{AgentInfoResponse, PackageInfo};
+use crate::abi::{
+    HttpRpcRequest, HttpRpcResponse, LogRpcRequest, NamedTimerInfo, ScheduleCronRequest,
+    ScheduleNamedTimerRequest, ScheduleTimerRequest,
+};
+#[cfg(feature = "ssr-bridge")]
+use crate::bridges::SsrBridge;
+use crate::bridges::{KvStore, ServerRouteRegistry, VariablesStore};
 use crate::limits::WasmResourceLimits;
 use crate::loader::WasmPluginHandleSlot;
 use cordis_core::Context;
@@ -374,12 +383,130 @@ impl<'a> WasmRpcCallerRef<'a> {
 type WasmRpcDispatchHandler =
     Arc<dyn Fn(WasmRpcCallerRef<'_>, &str, Vec<u8>) -> WasmRpcOutput + Send + Sync + 'static>;
 
+pub(crate) type TypedHttpHandler = Arc<
+    dyn Fn(
+            Arc<WasmRpcCallerContext>,
+            HttpRpcRequest,
+        ) -> BoxFuture<'static, Result<HttpRpcResponse, String>>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+pub(crate) type TypedLoggerHandler =
+    Arc<dyn Fn(&WasmRpcCallerContext, LogRpcRequest) + Send + Sync + 'static>;
+
+type TypedEnvGetHandler =
+    Arc<dyn Fn(&WasmRpcCallerContext, &str) -> Result<Option<String>, String> + Send + Sync>;
+
+type TypedEnvListHandler =
+    Arc<dyn Fn(&WasmRpcCallerContext) -> Result<Vec<String>, String> + Send + Sync>;
+
+#[derive(Clone)]
+pub(crate) struct TypedEnvBridge {
+    pub(crate) get: TypedEnvGetHandler,
+    pub(crate) list: TypedEnvListHandler,
+}
+
+type TypedTimerScheduleFn = Arc<
+    dyn Fn(&WasmRpcCallerContext, ScheduleTimerRequest) -> Result<u64, String>
+        + Send
+        + Sync
+        + 'static,
+>;
+type TypedTimerCancelFn =
+    Arc<dyn Fn(&WasmRpcCallerContext, u64) -> Result<bool, String> + Send + Sync + 'static>;
+type TypedTimerScheduleCronFn = Arc<
+    dyn Fn(&WasmRpcCallerContext, ScheduleCronRequest) -> Result<u64, String>
+        + Send
+        + Sync
+        + 'static,
+>;
+type TypedTimerScheduleNamedFn = Arc<
+    dyn Fn(&WasmRpcCallerContext, ScheduleNamedTimerRequest) -> Result<u64, String>
+        + Send
+        + Sync
+        + 'static,
+>;
+type TypedTimerNamedBoolFn =
+    Arc<dyn Fn(&WasmRpcCallerContext, &str) -> Result<bool, String> + Send + Sync + 'static>;
+type TypedTimerGetNamedFn = Arc<
+    dyn Fn(&WasmRpcCallerContext, String) -> Result<Option<NamedTimerInfo>, String>
+        + Send
+        + Sync
+        + 'static,
+>;
+type TypedTimerListNamedFn = Arc<
+    dyn Fn(&WasmRpcCallerContext) -> Result<Vec<NamedTimerInfo>, String> + Send + Sync + 'static,
+>;
+
+#[derive(Clone)]
+pub(crate) struct TypedTimerBridge {
+    pub(crate) schedule: TypedTimerScheduleFn,
+    pub(crate) cancel: TypedTimerCancelFn,
+    pub(crate) schedule_cron: TypedTimerScheduleCronFn,
+    pub(crate) schedule_named: TypedTimerScheduleNamedFn,
+    pub(crate) pause_named: TypedTimerNamedBoolFn,
+    pub(crate) resume_named: TypedTimerNamedBoolFn,
+    pub(crate) cancel_named: TypedTimerNamedBoolFn,
+    pub(crate) get_named: TypedTimerGetNamedFn,
+    pub(crate) list_named: TypedTimerListNamedFn,
+}
+
+#[cfg(feature = "package-manager-bridge")]
+type TypedPmGetFn = Arc<
+    dyn Fn(String) -> BoxFuture<'static, Result<Option<PackageInfo>, String>>
+        + Send
+        + Sync
+        + 'static,
+>;
+#[cfg(feature = "package-manager-bridge")]
+type TypedPmListFn =
+    Arc<dyn Fn() -> BoxFuture<'static, Result<Vec<PackageInfo>, String>> + Send + Sync + 'static>;
+#[cfg(feature = "package-manager-bridge")]
+type TypedPmResolveFn = Arc<
+    dyn Fn(String, Option<String>) -> BoxFuture<'static, Result<Option<String>, String>>
+        + Send
+        + Sync
+        + 'static,
+>;
+#[cfg(feature = "package-manager-bridge")]
+type TypedPmAgentFn =
+    Arc<dyn Fn() -> BoxFuture<'static, Result<AgentInfoResponse, String>> + Send + Sync + 'static>;
+
+#[cfg(feature = "package-manager-bridge")]
+#[derive(Clone)]
+pub(crate) struct TypedPackageManagerBridge {
+    pub(crate) get: TypedPmGetFn,
+    pub(crate) list: TypedPmListFn,
+    pub(crate) resolve: TypedPmResolveFn,
+    pub(crate) agent: TypedPmAgentFn,
+}
+
+/// Internal O(1) direct typed dispatch handle attached by built-in host bridges
+/// so `cordis:plugin@0.2.0` typed hostcalls bypass `postcard` framing entirely.
+#[derive(Clone)]
+pub(crate) enum TypedBridge {
+    Http(TypedHttpHandler),
+    Kv(KvStore),
+    Variables(VariablesStore),
+    Logger(TypedLoggerHandler),
+    Env(TypedEnvBridge),
+    Server(ServerRouteRegistry),
+    #[cfg(feature = "ssr-bridge")]
+    Ssr(SsrBridge),
+    Timer(TypedTimerBridge),
+    #[cfg(feature = "package-manager-bridge")]
+    PackageManager(TypedPackageManagerBridge),
+}
+
 /// A host service registered in `cordis-core::ServiceRegistry` via `ctx.provide_named`
 /// that handles capability-scoped binary `postcard` RPC calls from WASM plugins.
 #[derive(Clone)]
 pub struct WasmRpcService {
     name: String,
     handler: WasmRpcDispatchHandler,
+    typed_bridge: Option<TypedBridge>,
 }
 
 impl WasmRpcService {
@@ -394,6 +521,7 @@ impl WasmRpcService {
             handler: Arc::new(move |_caller, method, payload| {
                 WasmRpcOutput::Future(handler(method, payload))
             }),
+            typed_bridge: None,
         }
     }
 
@@ -411,6 +539,7 @@ impl WasmRpcService {
             handler: Arc::new(move |caller, method, payload| {
                 WasmRpcOutput::Future(handler(caller.as_ref(), method, payload))
             }),
+            typed_bridge: None,
         }
     }
 
@@ -425,6 +554,7 @@ impl WasmRpcService {
             handler: Arc::new(move |_caller, method, payload| {
                 WasmRpcOutput::Ready(handler(method, payload))
             }),
+            typed_bridge: None,
         }
     }
 
@@ -442,6 +572,7 @@ impl WasmRpcService {
             handler: Arc::new(move |caller, method, payload| {
                 WasmRpcOutput::Ready(handler(caller.as_ref(), method, payload))
             }),
+            typed_bridge: None,
         }
     }
 
@@ -452,7 +583,148 @@ impl WasmRpcService {
         Self {
             name: name.into(),
             handler: Arc::new(handler),
+            typed_bridge: None,
         }
+    }
+
+    #[inline]
+    pub(crate) fn typed_bridge(&self) -> Option<&TypedBridge> {
+        self.typed_bridge.as_ref()
+    }
+
+    pub(crate) fn with_typed_http<F>(mut self, handler: F) -> Self
+    where
+        F: Fn(
+                Arc<WasmRpcCallerContext>,
+                HttpRpcRequest,
+            ) -> BoxFuture<'static, Result<HttpRpcResponse, String>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.typed_bridge = Some(TypedBridge::Http(Arc::new(handler)));
+        self
+    }
+
+    pub(crate) fn with_typed_kv(mut self, store: KvStore) -> Self {
+        self.typed_bridge = Some(TypedBridge::Kv(store));
+        self
+    }
+
+    pub(crate) fn with_typed_variables(mut self, store: VariablesStore) -> Self {
+        self.typed_bridge = Some(TypedBridge::Variables(store));
+        self
+    }
+
+    pub(crate) fn with_typed_logger<F>(mut self, handler: F) -> Self
+    where
+        F: Fn(&WasmRpcCallerContext, LogRpcRequest) + Send + Sync + 'static,
+    {
+        self.typed_bridge = Some(TypedBridge::Logger(Arc::new(handler)));
+        self
+    }
+
+    pub(crate) fn with_typed_env<G, L>(mut self, get: G, list: L) -> Self
+    where
+        G: Fn(&WasmRpcCallerContext, &str) -> Result<Option<String>, String>
+            + Send
+            + Sync
+            + 'static,
+        L: Fn(&WasmRpcCallerContext) -> Result<Vec<String>, String> + Send + Sync + 'static,
+    {
+        self.typed_bridge = Some(TypedBridge::Env(TypedEnvBridge {
+            get: Arc::new(get),
+            list: Arc::new(list),
+        }));
+        self
+    }
+
+    pub(crate) fn with_typed_server(mut self, registry: ServerRouteRegistry) -> Self {
+        self.typed_bridge = Some(TypedBridge::Server(registry));
+        self
+    }
+
+    #[cfg(feature = "ssr-bridge")]
+    pub(crate) fn with_typed_ssr(mut self, bridge: SsrBridge) -> Self {
+        self.typed_bridge = Some(TypedBridge::Ssr(bridge));
+        self
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_typed_timer(
+        mut self,
+        schedule: impl Fn(&WasmRpcCallerContext, ScheduleTimerRequest) -> Result<u64, String>
+        + Send
+        + Sync
+        + 'static,
+        cancel: impl Fn(&WasmRpcCallerContext, u64) -> Result<bool, String> + Send + Sync + 'static,
+        schedule_cron: impl Fn(&WasmRpcCallerContext, ScheduleCronRequest) -> Result<u64, String>
+        + Send
+        + Sync
+        + 'static,
+        schedule_named: impl Fn(&WasmRpcCallerContext, ScheduleNamedTimerRequest) -> Result<u64, String>
+        + Send
+        + Sync
+        + 'static,
+        pause_named: impl Fn(&WasmRpcCallerContext, &str) -> Result<bool, String>
+        + Send
+        + Sync
+        + 'static,
+        resume_named: impl Fn(&WasmRpcCallerContext, &str) -> Result<bool, String>
+        + Send
+        + Sync
+        + 'static,
+        cancel_named: impl Fn(&WasmRpcCallerContext, &str) -> Result<bool, String>
+        + Send
+        + Sync
+        + 'static,
+        get_named: impl Fn(&WasmRpcCallerContext, String) -> Result<Option<NamedTimerInfo>, String>
+        + Send
+        + Sync
+        + 'static,
+        list_named: impl Fn(&WasmRpcCallerContext) -> Result<Vec<NamedTimerInfo>, String>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.typed_bridge = Some(TypedBridge::Timer(TypedTimerBridge {
+            schedule: Arc::new(schedule),
+            cancel: Arc::new(cancel),
+            schedule_cron: Arc::new(schedule_cron),
+            schedule_named: Arc::new(schedule_named),
+            pause_named: Arc::new(pause_named),
+            resume_named: Arc::new(resume_named),
+            cancel_named: Arc::new(cancel_named),
+            get_named: Arc::new(get_named),
+            list_named: Arc::new(list_named),
+        }));
+        self
+    }
+
+    #[cfg(feature = "package-manager-bridge")]
+    pub(crate) fn with_typed_package_manager(
+        mut self,
+        get: impl Fn(String) -> BoxFuture<'static, Result<Option<PackageInfo>, String>>
+        + Send
+        + Sync
+        + 'static,
+        list: impl Fn() -> BoxFuture<'static, Result<Vec<PackageInfo>, String>> + Send + Sync + 'static,
+        resolve: impl Fn(String, Option<String>) -> BoxFuture<'static, Result<Option<String>, String>>
+        + Send
+        + Sync
+        + 'static,
+        agent: impl Fn() -> BoxFuture<'static, Result<AgentInfoResponse, String>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.typed_bridge = Some(TypedBridge::PackageManager(TypedPackageManagerBridge {
+            get: Arc::new(get),
+            list: Arc::new(list),
+            resolve: Arc::new(resolve),
+            agent: Arc::new(agent),
+        }));
+        self
     }
 
     /// Returns the registered service name.

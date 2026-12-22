@@ -923,22 +923,25 @@ pub fn kv_rpc_service(store: KvStore) -> WasmRpcService {
         );
     }
 
-    routes.insert(
-        "compare_and_swap",
-        Arc::new(move |caller, payload| {
-            let req: KvCompareAndSwapRequest =
-                decode_postcard(&payload).map_err(|err| err.to_string())?;
-            caller.check_kv_store(&req.store)?;
-            let resp = store.compare_and_swap(
-                &req.store,
-                req.key,
-                req.expected_version,
-                req.value,
-                req.ttl_ms,
-            )?;
-            encode_postcard(&resp).map_err(|err| err.to_string())
-        }),
-    );
+    {
+        let store = store.clone();
+        routes.insert(
+            "compare_and_swap",
+            Arc::new(move |caller, payload| {
+                let req: KvCompareAndSwapRequest =
+                    decode_postcard(&payload).map_err(|err| err.to_string())?;
+                caller.check_kv_store(&req.store)?;
+                let resp = store.compare_and_swap(
+                    &req.store,
+                    req.key,
+                    req.expected_version,
+                    req.value,
+                    req.ttl_ms,
+                )?;
+                encode_postcard(&resp).map_err(|err| err.to_string())
+            }),
+        );
+    }
 
-    build_sync_context_routed_service(SERVICE_KV, routes)
+    build_sync_context_routed_service(SERVICE_KV, routes).with_typed_kv(store)
 }

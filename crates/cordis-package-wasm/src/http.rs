@@ -5,10 +5,11 @@
 //! named path parameters, `bodyLimit`, `server/route-check` ACLs, `server/error` cascades,
 //! dynamic compression, and `cordis-core` fiber disposal.
 
-use crate::abi::{HttpRequestEnvelope, WasmPluginAbiVersion};
+use crate::abi::{HttpRequestEnvelope, HttpResponseEnvelope, WasmPluginAbiVersion};
 use crate::error::WasmHostError;
 use crate::loader::{WasmPluginHandle, WasmPluginHandleSlot};
 use cordis_core::Context;
+use cordis_server::wasm::WasmHttpHandler;
 use cordis_server::{HttpRoute, RouteOptions, RoutePath, Server, ServerError, WasmPluginHandler};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -55,6 +56,45 @@ async fn dispatch_http_bytes(
     Ok(response.to_postcard()?)
 }
 
+async fn dispatch_http_typed(
+    handle: &WasmPluginHandle,
+    event_name: &str,
+    request: HttpRequestEnvelope,
+) -> Result<HttpResponseEnvelope, WasmHostError> {
+    if handle.abi_version() == WasmPluginAbiVersion::V0_2_0 {
+        return handle.call_http_request(event_name, &request).await;
+    }
+    let req_bytes = request.to_postcard()?;
+    let resp_bytes = handle.call_event(event_name, req_bytes).await?;
+    Ok(HttpResponseEnvelope::from_postcard(&resp_bytes)?)
+}
+
+fn map_wasm_http_error(
+    err: WasmHostError,
+    error_hook: &Option<Arc<RwLock<Option<WasmHttpErrorHook>>>>,
+    next_error_id: &Option<Arc<AtomicU64>>,
+) -> ServerError {
+    let correlation_id = match next_error_id {
+        Some(counter) => {
+            let seq = counter.fetch_add(1, Ordering::Relaxed) + 1;
+            format!("wasm-http-{seq:016x}")
+        }
+        None => "wasm-http".to_owned(),
+    };
+    if let Some(hook_slot) = error_hook {
+        let hook = hook_slot
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook(&err, &correlation_id);
+        }
+    }
+    ServerError::internal(format!(
+        "wasm plugin error (correlation_id: {correlation_id})"
+    ))
+}
+
 fn wasm_plugin_handler_with_hook(
     event_name: impl Into<String>,
     handle: WasmPluginHandle,
@@ -70,27 +110,7 @@ fn wasm_plugin_handler_with_hook(
         Box::pin(async move {
             dispatch_http_bytes(&handle, &event_name, req_bytes)
                 .await
-                .map_err(|err| {
-                    let correlation_id = match next_error_id {
-                        Some(ref counter) => {
-                            let seq = counter.fetch_add(1, Ordering::Relaxed) + 1;
-                            format!("wasm-http-{seq:016x}")
-                        }
-                        None => "wasm-http".to_owned(),
-                    };
-                    if let Some(ref hook_slot) = error_hook {
-                        let hook = hook_slot
-                            .read()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .clone();
-                        if let Some(hook) = hook {
-                            hook(&err, &correlation_id);
-                        }
-                    }
-                    ServerError::internal(format!(
-                        "wasm plugin error (correlation_id: {correlation_id})"
-                    ))
-                })
+                .map_err(|err| map_wasm_http_error(err, &error_hook, &next_error_id))
         })
     })
 }
@@ -113,27 +133,50 @@ fn wasm_plugin_handler_from_slot_with_hook(
             };
             dispatch_http_bytes(&handle, &event_name, req_bytes)
                 .await
-                .map_err(|err| {
-                    let correlation_id = match next_error_id {
-                        Some(ref counter) => {
-                            let seq = counter.fetch_add(1, Ordering::Relaxed) + 1;
-                            format!("wasm-http-{seq:016x}")
-                        }
-                        None => "wasm-http".to_owned(),
-                    };
-                    if let Some(ref hook_slot) = error_hook {
-                        let hook = hook_slot
-                            .read()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .clone();
-                        if let Some(hook) = hook {
-                            hook(&err, &correlation_id);
-                        }
-                    }
-                    ServerError::internal(format!(
-                        "wasm plugin error (correlation_id: {correlation_id})"
-                    ))
-                })
+                .map_err(|err| map_wasm_http_error(err, &error_hook, &next_error_id))
+        })
+    })
+}
+
+fn wasm_http_handler_with_hook(
+    event_name: impl Into<String>,
+    handle: WasmPluginHandle,
+    error_hook: Option<Arc<RwLock<Option<WasmHttpErrorHook>>>>,
+    next_error_id: Option<Arc<AtomicU64>>,
+) -> WasmHttpHandler {
+    let event_name = Arc::<str>::from(event_name.into());
+    Arc::new(move |request: HttpRequestEnvelope| {
+        let handle = handle.clone();
+        let event_name = Arc::clone(&event_name);
+        let error_hook = error_hook.clone();
+        let next_error_id = next_error_id.clone();
+        Box::pin(async move {
+            dispatch_http_typed(&handle, &event_name, request)
+                .await
+                .map_err(|err| map_wasm_http_error(err, &error_hook, &next_error_id))
+        })
+    })
+}
+
+fn wasm_http_handler_from_slot_with_hook(
+    event_name: impl Into<String>,
+    slot: WasmPluginHandleSlot,
+    error_hook: Option<Arc<RwLock<Option<WasmHttpErrorHook>>>>,
+    next_error_id: Option<Arc<AtomicU64>>,
+) -> WasmHttpHandler {
+    let event_name = Arc::<str>::from(event_name.into());
+    Arc::new(move |request: HttpRequestEnvelope| {
+        let slot = slot.clone();
+        let event_name = Arc::clone(&event_name);
+        let error_hook = error_hook.clone();
+        let next_error_id = next_error_id.clone();
+        Box::pin(async move {
+            let Some(handle) = slot.get() else {
+                return Err(ServerError::internal("wasm plugin handle unavailable"));
+            };
+            dispatch_http_typed(&handle, &event_name, request)
+                .await
+                .map_err(|err| map_wasm_http_error(err, &error_hook, &next_error_id))
         })
     })
 }
@@ -243,9 +286,14 @@ impl WasmHttpBridge {
         handle: WasmPluginHandle,
         options: RouteOptions,
     ) -> Result<Arc<HttpRoute>, ServerError> {
-        let handler = self.handler(event_name, handle);
+        let handler = wasm_http_handler_with_hook(
+            event_name,
+            handle,
+            Some(Arc::clone(&self.error_hook)),
+            Some(Arc::clone(&self.next_error_id)),
+        );
         self.server
-            .register_wasm_route(ctx, method, path, handler, options)
+            .register_typed_wasm_route(ctx, method, path, handler, options)
     }
 
     /// Mounts a WASM plugin HTTP route onto [`Server`] scoped to `ctx`'s fiber using a
@@ -260,8 +308,13 @@ impl WasmHttpBridge {
         slot: WasmPluginHandleSlot,
         options: RouteOptions,
     ) -> Result<Arc<HttpRoute>, ServerError> {
-        let handler = self.handler_from_slot(event_name, slot);
+        let handler = wasm_http_handler_from_slot_with_hook(
+            event_name,
+            slot,
+            Some(Arc::clone(&self.error_hook)),
+            Some(Arc::clone(&self.next_error_id)),
+        );
         self.server
-            .register_wasm_route(ctx, method, path, handler, options)
+            .register_typed_wasm_route(ctx, method, path, handler, options)
     }
 }

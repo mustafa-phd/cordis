@@ -636,6 +636,40 @@ impl WasmStoreState {
         true
     }
 
+    /// Resolves a capability-scoped host [`WasmRpcService`] in O(1) time via the epoch-validated
+    /// `service_cache`, enforcing the deny-by-default `inject` allowlist.
+    pub(super) fn resolve_service(
+        &mut self,
+        service_name: &str,
+    ) -> Result<Arc<WasmRpcService>, String> {
+        if !self.inject.contains(service_name) {
+            return Err(format_capability_denial_with_source(
+                Some(self.plugin_name.as_ref()),
+                "service",
+                service_name,
+                "inject",
+                self.capability_source,
+            ));
+        }
+
+        let cache_active = self.sync_service_cache_epoch();
+        if cache_active && let Some(cached) = self.service_cache.get(service_name) {
+            return Ok(Arc::clone(cached));
+        }
+
+        let epoch = self.service_cache_epoch;
+        let scoped = self
+            .ctx
+            .service_named::<WasmRpcService>(service_name)
+            .map_err(|err| format!("service \"{service_name}\" unavailable: {err}"))?;
+        let svc = scoped.into_inner();
+        if cache_active && self.resources.service_epoch() == epoch {
+            self.service_cache
+                .insert(service_name.to_owned(), Arc::clone(&svc));
+        }
+        Ok(svc)
+    }
+
     /// Shared capability-scoped service call implementation used by both `0.1.0` and `0.2.0`
     /// host imports.
     pub(super) async fn call_service_impl(
@@ -655,22 +689,7 @@ impl WasmStoreState {
         }
         self.check_payload_size(payload.len())?;
 
-        let cache_active = self.sync_service_cache_epoch();
-        let service = if cache_active && let Some(cached) = self.service_cache.get(&service_name) {
-            Arc::clone(cached)
-        } else {
-            let epoch = self.service_cache_epoch;
-            let scoped = self
-                .ctx
-                .service_named::<WasmRpcService>(&service_name)
-                .map_err(|err| format!("service \"{service_name}\" unavailable: {err}"))?;
-            let svc = scoped.into_inner();
-            if cache_active && self.resources.service_epoch() == epoch {
-                self.service_cache.insert(service_name, Arc::clone(&svc));
-            }
-            svc
-        };
-
+        let service = self.resolve_service(&service_name)?;
         let response = service
             .call_with_arc_context(&self.caller_context, method, payload)
             .await?;

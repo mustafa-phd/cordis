@@ -13,7 +13,10 @@ use crate::openapi::{OpenApiInfo, build_openapi_document_bytes};
 use crate::protocol::{RouteDescriptor, RouteKind, RouteOptions, RoutePatternDescriptor};
 use crate::route::{CompiledRoute, RoutePath};
 use crate::schema::{CompiledRouteSchema, RouteSchema};
-use crate::wasm::{WasmPluginHandler, decode_response_envelope, encode_request_envelope};
+use crate::wasm::{
+    WasmHttpHandler, WasmPluginHandler, build_request_envelope, decode_response_envelope,
+    encode_request_envelope, response_from_envelope,
+};
 
 use super::Server;
 use super::group::{RouteGroup, normalize_group_prefix};
@@ -559,6 +562,28 @@ impl Server {
                 let res_bytes = handler(req_bytes).await?;
                 let resp = decode_response_envelope(&res_bytes)?;
                 Ok(Some(resp))
+            })
+        });
+        self.register_http(ctx, method, path, cb, options)
+    }
+
+    /// Registers a WASM plugin route communicating directly via typed
+    /// [`crate::protocol::HttpRequestEnvelope`] and [`crate::protocol::HttpResponseEnvelope`]
+    /// without `postcard` serialization overhead.
+    pub fn register_typed_wasm_route(
+        &self,
+        ctx: &Context,
+        method: &str,
+        path: impl Into<RoutePath>,
+        handler: WasmHttpHandler,
+        options: RouteOptions,
+    ) -> Result<Arc<HttpRoute>, ServerError> {
+        let cb: HttpMiddleware = Arc::new(move |req, _res, _next| {
+            let handler = Arc::clone(&handler);
+            Box::pin(async move {
+                let envelope = build_request_envelope(&req).await?;
+                let res_envelope = handler(envelope).await?;
+                Ok(Some(response_from_envelope(res_envelope)))
             })
         });
         self.register_http(ctx, method, path, cb, options)

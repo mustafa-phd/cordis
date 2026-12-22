@@ -214,17 +214,20 @@ pub fn variables_rpc_service(store: VariablesStore) -> WasmRpcService {
         );
     }
 
-    routes.insert(
-        "list_keys",
-        Arc::new(move |caller, payload| {
-            decode_postcard::<()>(&payload).map_err(|err| err.to_string())?;
-            let keys = match caller.allowed_variables() {
-                Some(allowed) => store.keys_for_plugin_allowed(caller.plugin_name(), allowed),
-                None => store.keys_for_plugin(caller.plugin_name()),
-            };
-            encode_postcard(&VariableListKeysResponse { keys }).map_err(|err| err.to_string())
-        }),
-    );
+    {
+        let store = store.clone();
+        routes.insert(
+            "list_keys",
+            Arc::new(move |caller, payload| {
+                decode_postcard::<()>(&payload).map_err(|err| err.to_string())?;
+                let keys = match caller.allowed_variables() {
+                    Some(allowed) => store.keys_for_plugin_allowed(caller.plugin_name(), allowed),
+                    None => store.keys_for_plugin(caller.plugin_name()),
+                };
+                encode_postcard(&VariableListKeysResponse { keys }).map_err(|err| err.to_string())
+            }),
+        );
+    }
 
-    build_sync_context_routed_service(SERVICE_VARIABLES, routes)
+    build_sync_context_routed_service(SERVICE_VARIABLES, routes).with_typed_variables(store)
 }

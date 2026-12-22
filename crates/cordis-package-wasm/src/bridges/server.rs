@@ -775,6 +775,18 @@ impl ServerRouteRegistry {
         };
         handle.call_http_request(&route.event_name, request).await
     }
+    pub(crate) fn register_validated_for_caller(
+        &self,
+        caller: &WasmRpcCallerContext,
+        method: String,
+        path: String,
+        event_name: String,
+    ) -> Result<u64, String> {
+        if method.trim().is_empty() || path.trim().is_empty() || event_name.trim().is_empty() {
+            return Err("route method, path, and event_name must be non-empty".to_owned());
+        }
+        self.register_for_caller(caller, method, path, event_name)
+    }
 }
 
 /// Creates a pre-wired `server` [`WasmRpcService`] bridge backed by [`ServerRouteRegistry`].
@@ -792,30 +804,31 @@ pub fn server_rpc_service(registry: ServerRouteRegistry) -> WasmRpcService {
             Arc::new(move |caller, payload| {
                 let req: RegisterRouteRequest =
                     decode_postcard(&payload).map_err(|err| err.to_string())?;
-                if req.method.trim().is_empty()
-                    || req.path.trim().is_empty()
-                    || req.event_name.trim().is_empty()
-                {
-                    return Err("route method, path, and event_name must be non-empty".to_owned());
-                }
-                let route_id =
-                    registry.register_for_caller(caller, req.method, req.path, req.event_name)?;
+                let route_id = registry.register_validated_for_caller(
+                    caller,
+                    req.method,
+                    req.path,
+                    req.event_name,
+                )?;
                 encode_postcard(&RegisterRouteResponse { route_id }).map_err(|err| err.to_string())
             }),
         );
     }
 
-    routes.insert(
-        "unregister_route",
-        Arc::new(move |caller, payload| {
-            let req: UnregisterRouteRequest =
-                decode_postcard(&payload).map_err(|err| err.to_string())?;
-            let removed = registry.unregister_for_caller(caller, req.route_id)?;
-            encode_postcard(&UnregisterRouteResponse { removed }).map_err(|err| err.to_string())
-        }),
-    );
+    {
+        let registry = registry.clone();
+        routes.insert(
+            "unregister_route",
+            Arc::new(move |caller, payload| {
+                let req: UnregisterRouteRequest =
+                    decode_postcard(&payload).map_err(|err| err.to_string())?;
+                let removed = registry.unregister_for_caller(caller, req.route_id)?;
+                encode_postcard(&UnregisterRouteResponse { removed }).map_err(|err| err.to_string())
+            }),
+        );
+    }
 
-    build_sync_context_routed_service(SERVICE_SERVER, routes)
+    build_sync_context_routed_service(SERVICE_SERVER, routes).with_typed_server(registry)
 }
 
 /// Convenience constructor creating a live `server` [`WasmRpcService`] backed by a
