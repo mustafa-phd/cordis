@@ -1234,3 +1234,134 @@ async fn preloaded_wasm_http_uses_declarative_http_client_and_honors_allow_loopb
     rt.shutdown(None).await;
     target_ctx.fiber().dispose().await.unwrap();
 }
+
+#[cfg(all(feature = "server", feature = "http"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasm_http_bridge_allow_loopback_still_blocks_private_and_metadata_ips() {
+    use crate::harness::build_on_event_rpc_calling_wasm;
+    use cordis_wasm_host::{HttpRpcRequest, HttpRpcResponse, decode_postcard};
+
+    // Start a local loopback target server to confirm 127.0.0.1 succeeds when allowed.
+    let target_ctx = cordis_core::Context::new();
+    let target_server = cordis_server::Server::start(
+        &target_ctx,
+        cordis_server::ServerConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            ..cordis_server::ServerConfig::default()
+        },
+    )
+    .await
+    .expect("start loopback target server");
+    target_server
+        .get(
+            &target_ctx,
+            "/ping",
+            std::sync::Arc::new(|_req, _res, _next| {
+                Box::pin(async move { Ok(Some(cordis_server::HttpResponseData::text(200, "ok"))) })
+            }),
+            cordis_server::RouteOptions::default(),
+        )
+        .unwrap();
+    let target_base_url = target_server.public_url();
+    let loopback_url = format!("{target_base_url}/ping");
+    let loopback_host = target_base_url.trim_start_matches("http://").to_owned();
+
+    let ws = TempWorkspace::new("http-loopback-ssrf");
+    std::fs::write(ws.path().join("cordis.yml"), "[]\n").unwrap();
+    std::fs::write(
+        ws.path().join("http_caller.wasm"),
+        build_on_event_rpc_calling_wasm(cordis_wasm_host::SERVICE_HTTP, "request"),
+    )
+    .unwrap();
+    // Explicitly allowlist loopback, RFC 1918 private, and cloud metadata hosts in the manifest
+    // so only SSRF IP policy governs whether each request is permitted.
+    let manifest = cordis_wasm_host::WasmPluginManifest::new("http-loopback-ssrf-caller")
+        .with_inject(vec!["http".to_owned()])
+        .with_allowed_outbound_hosts(vec![
+            loopback_host,
+            "10.0.0.1".to_owned(),
+            "169.254.169.254".to_owned(),
+        ]);
+    std::fs::write(
+        ws.path().join("http_caller.manifest.json"),
+        sonic_rs::to_string(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let logger_svc = LoggerService::new();
+    let logger = logger_svc.logger("http-loopback-ssrf");
+
+    let cfg = WorkerConfig {
+        base_url: Some(ws.path().to_string_lossy().into_owned()),
+        path: "./cordis.yml".to_owned(),
+        wasm_plugins: vec!["./http_caller.wasm".to_owned()],
+        wasm_manifests: vec!["./http_caller.manifest.json".to_owned()],
+        wasm_inject: vec!["http".to_owned()],
+        allow_unsigned_wasm: true,
+        allow_loopback_http: true,
+        ..WorkerConfig::default()
+    };
+    let rt = NativeRuntime::boot(&cfg, &logger)
+        .await
+        .expect("boot with allow_loopback_http=true");
+    let handle = rt.preloaded_plugins()[0].observer.latest_handle().unwrap();
+
+    // 1. Loopback target (127.0.0.1) passes under allow_loopback_http=true.
+    let loopback_req = encode_postcard(&HttpRpcRequest {
+        method: "GET".to_owned(),
+        url: loopback_url,
+        headers: Vec::new(),
+        body: Vec::new(),
+        timeout_ms: Some(5000),
+    })
+    .unwrap();
+    let loopback_resp_bytes = handle
+        .call_event("fetch", loopback_req)
+        .await
+        .expect("loopback request should succeed when allow_loopback_http=true");
+    let loopback_resp: HttpRpcResponse = decode_postcard(&loopback_resp_bytes).unwrap();
+    assert_eq!(loopback_resp.status, 200);
+    assert_eq!(String::from_utf8(loopback_resp.body).unwrap(), "ok");
+
+    // 2. RFC 1918 private IP (10.0.0.0/8) remains blocked by SSRF protection.
+    let private_req = encode_postcard(&HttpRpcRequest {
+        method: "GET".to_owned(),
+        url: "http://10.0.0.1/".to_owned(),
+        headers: Vec::new(),
+        body: Vec::new(),
+        timeout_ms: Some(1000),
+    })
+    .unwrap();
+    let private_err = handle
+        .call_event("fetch", private_req)
+        .await
+        .expect_err("10.0.0.1 must remain blocked under allow_loopback_http=true");
+    assert!(
+        private_err.to_string().contains("ssrf protection denied")
+            && private_err.to_string().contains("private"),
+        "expected private-IP SSRF denial for 10.0.0.1, got: {private_err}"
+    );
+
+    // 3. Link-local / cloud metadata IP (169.254.169.254) remains blocked by SSRF protection.
+    let metadata_req = encode_postcard(&HttpRpcRequest {
+        method: "GET".to_owned(),
+        url: "http://169.254.169.254/latest/meta-data/".to_owned(),
+        headers: Vec::new(),
+        body: Vec::new(),
+        timeout_ms: Some(1000),
+    })
+    .unwrap();
+    let metadata_err = handle
+        .call_event("fetch", metadata_req)
+        .await
+        .expect_err("169.254.169.254 must remain blocked under allow_loopback_http=true");
+    assert!(
+        metadata_err.to_string().contains("ssrf protection denied")
+            && metadata_err.to_string().contains("link-local"),
+        "expected link-local SSRF denial for 169.254.169.254, got: {metadata_err}"
+    );
+
+    rt.shutdown(None).await;
+    target_ctx.fiber().dispose().await.unwrap();
+}
