@@ -2,6 +2,7 @@ use futures_util::FutureExt;
 
 use cordis_ssr::{Html, render_to_string};
 
+mod codec_bounds;
 mod escape_and_html;
 mod escape_unit;
 mod head_and_fragments;

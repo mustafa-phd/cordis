@@ -5,6 +5,7 @@ use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 
+use crate::codec::{DEFAULT_MAX_FRAGMENT_BYTES, from_postcard_bounded};
 use crate::escape::{escape_template, sanitize_html_fragment, sanitize_url_attr};
 use crate::html::{Html, SsrError, fragment, h, raw, style, text};
 
@@ -133,7 +134,7 @@ pub fn encode_fragment_request(req: &FragmentRequest) -> Result<Vec<u8>, SsrErro
 /// Deserializes a [`FragmentRequest`] from binary `postcard` bytes.
 #[inline]
 pub fn decode_fragment_request(bytes: &[u8]) -> Result<FragmentRequest, SsrError> {
-    postcard::from_bytes(bytes).map_err(SsrError::from)
+    from_postcard_bounded(bytes, DEFAULT_MAX_FRAGMENT_BYTES)
 }
 
 /// Serializes a [`FragmentResponse`] into binary `postcard` bytes.
@@ -145,5 +146,5 @@ pub fn encode_fragment_response(res: &FragmentResponse) -> Result<Vec<u8>, SsrEr
 /// Deserializes a [`FragmentResponse`] from binary `postcard` bytes.
 #[inline]
 pub fn decode_fragment_response(bytes: &[u8]) -> Result<FragmentResponse, SsrError> {
-    postcard::from_bytes(bytes).map_err(SsrError::from)
+    from_postcard_bounded(bytes, DEFAULT_MAX_FRAGMENT_BYTES)
 }

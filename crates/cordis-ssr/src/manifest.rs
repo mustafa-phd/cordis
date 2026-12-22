@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::codec::{DEFAULT_MAX_MANIFEST_BYTES, from_postcard_bounded};
 use crate::html::{Html, SsrError, modulepreload, script_module, stylesheet};
 
 /// Single asset entry in a Vite-compatible manifest (`.vite/manifest.json`).
@@ -123,18 +124,32 @@ impl AssetManifest {
 
     /// Parses a Vite manifest JSON string (`sonic-rs` on native, `serde_json` on `wasm32`).
     ///
-    /// Returns [`SsrError::Codec`] if the JSON is malformed.
+    /// Returns [`SsrError::Codec`] if the input exceeds [`DEFAULT_MAX_MANIFEST_BYTES`]
+    /// or the JSON is malformed.
     #[inline]
     pub fn from_json_str(json: &str) -> Result<Self, SsrError> {
+        if json.len() > DEFAULT_MAX_MANIFEST_BYTES {
+            return Err(SsrError::Codec(format!(
+                "manifest JSON length ({} bytes) exceeds limit ({DEFAULT_MAX_MANIFEST_BYTES} bytes)",
+                json.len()
+            )));
+        }
         let entries = parse_manifest_json_str(json)?;
         Ok(Self::from_entries(entries))
     }
 
     /// Parses a Vite manifest JSON byte slice (`sonic-rs` on native, `serde_json` on `wasm32`).
     ///
-    /// Returns [`SsrError::Codec`] if the JSON is malformed.
+    /// Returns [`SsrError::Codec`] if the input exceeds [`DEFAULT_MAX_MANIFEST_BYTES`]
+    /// or the JSON is malformed.
     #[inline]
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, SsrError> {
+        if bytes.len() > DEFAULT_MAX_MANIFEST_BYTES {
+            return Err(SsrError::Codec(format!(
+                "manifest JSON length ({} bytes) exceeds limit ({DEFAULT_MAX_MANIFEST_BYTES} bytes)",
+                bytes.len()
+            )));
+        }
         let entries = parse_manifest_json_bytes(bytes)?;
         Ok(Self::from_entries(entries))
     }
@@ -147,10 +162,11 @@ impl AssetManifest {
 
     /// Decodes an [`AssetManifest`] from binary `postcard` bytes.
     ///
-    /// Returns [`SsrError::Codec`] if the bytes are malformed.
+    /// Returns [`SsrError::Codec`] if the payload exceeds [`DEFAULT_MAX_MANIFEST_BYTES`],
+    /// exceeds the nesting depth limit, contains trailing bytes, or is malformed.
     #[inline]
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, SsrError> {
-        postcard::from_bytes(bytes).map_err(SsrError::from)
+        from_postcard_bounded(bytes, DEFAULT_MAX_MANIFEST_BYTES)
     }
 
     /// Looks up a manifest entry by logical entry key in O(1) time.
