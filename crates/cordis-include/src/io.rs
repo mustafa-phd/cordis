@@ -176,7 +176,8 @@ impl Include {
         {
             let mut inner = lock(&self.state.inner);
             inner.engine.journal().verify_head()?;
-            if inner.cached_digest == Some(composite_digest)
+            if !inner.env_dirty
+                && inner.cached_digest == Some(composite_digest)
                 && inner.cached_base_digest == Some(base_digest)
                 && inner.cached_content.as_deref() == Some(content.as_str())
             {
@@ -216,7 +217,8 @@ impl Include {
             let snapshot = {
                 let mut inner = lock(&self.state.inner);
                 inner.engine.journal().verify_head()?;
-                if inner.cached_digest == Some(composite_digest)
+                if !inner.env_dirty
+                    && inner.cached_digest == Some(composite_digest)
                     && inner.cached_base_digest == Some(base_digest)
                     && inner.cached_content.as_deref() == Some(content.as_str())
                 {
@@ -304,7 +306,8 @@ impl Include {
         let should_write_after = {
             let mut inner = lock(&self.state.inner);
             inner.engine.journal().verify_head()?;
-            if inner.cached_digest == Some(composite_digest)
+            if !inner.env_dirty
+                && inner.cached_digest == Some(composite_digest)
                 && inner.cached_base_digest == Some(base_digest)
                 && inner.cached_content.as_deref() == Some(content.as_str())
             {
@@ -334,6 +337,7 @@ impl Include {
                 cached_overlay_digests,
                 cached_digest,
                 cached_version,
+                env_dirty,
                 ledger,
                 overlay_patches,
                 conflicts,
@@ -362,6 +366,7 @@ impl Include {
             *cached_overlay_digests = overlay_digests;
             *cached_digest = Some(composite_digest);
             *cached_version = version;
+            *env_dirty = false;
             *overlay_patches = next_overlay_patches;
 
             let mut layer_digests: Vec<(&str, Option<Blake3Hash>)> = Vec::with_capacity(4);

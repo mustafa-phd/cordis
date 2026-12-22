@@ -1,9 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
-#[cfg(feature = "http")]
-use std::sync::RwLock;
 #[cfg(feature = "http")]
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 use cordis_core::{Context, CoreError};
 #[cfg(feature = "http")]
@@ -28,6 +26,10 @@ pub const WASM_HTTP_BRIDGE_SERVICE: &str = "std:wasm-http-bridge";
 
 /// Named service key under which [`SsrBridge`] is provided when `@cordisjs/ssr` starts.
 pub const SSR_BRIDGE_SERVICE: &str = "std:ssr-bridge";
+
+/// Lock-guarded live environment snapshot shared with WASM RPC bridges (`SERVICE_ENV` and
+/// `SERVICE_VARIABLES`) so `.env` reloads serve updated values in O(1) time without restarts.
+pub type LiveEnvMap = Arc<RwLock<Arc<BTreeMap<String, String>>>>;
 
 #[cfg(feature = "http")]
 #[derive(Default)]
@@ -216,6 +218,30 @@ pub fn register_wasm_rpc_bridges(
     allow_loopback_http: bool,
     server_route_registry: ServerRouteRegistry,
 ) -> Result<WasmRpcBridges, CoreError> {
+    let live_env = env_map.map(|map| Arc::new(RwLock::new(map)));
+    register_wasm_rpc_bridges_live(
+        ctx,
+        logger,
+        env_allow,
+        live_env,
+        preload_inject,
+        allow_loopback_http,
+        server_route_registry,
+    )
+}
+
+/// Registers binary `postcard` [`cordis_package_wasm::WasmRpcService`] host bridges on `ctx`
+/// backed by a live lock-guarded [`LiveEnvMap`] handle so `.env` hot reloads immediately
+/// propagate to `SERVICE_ENV` and `SERVICE_VARIABLES` in O(1) time.
+pub fn register_wasm_rpc_bridges_live(
+    ctx: &Context,
+    logger: &Logger,
+    env_allow: &[String],
+    env_map: Option<LiveEnvMap>,
+    preload_inject: &[String],
+    allow_loopback_http: bool,
+    server_route_registry: ServerRouteRegistry,
+) -> Result<WasmRpcBridges, CoreError> {
     // 1. Logger RPC bridge.
     let log_target = logger.clone();
     let logger_svc = Arc::new(logger_rpc_service_with_sink(move |entry| {
@@ -251,9 +277,15 @@ pub fn register_wasm_rpc_bridges(
         .map(ToOwned::to_owned)
         .collect();
     let env_svc = match env_map.as_ref() {
-        Some(map) => {
-            let map = Arc::clone(map);
-            Arc::new(env_rpc_service(allowlist, move |key| map.get(key).cloned()))
+        Some(live_map) => {
+            let live_map = Arc::clone(live_map);
+            Arc::new(env_rpc_service(allowlist, move |key| {
+                live_map
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(key)
+                    .cloned()
+            }))
         }
         None => Arc::new(env_rpc_service_process(allowlist)),
     };
@@ -264,15 +296,18 @@ pub fn register_wasm_rpc_bridges(
     let kv_svc = Arc::new(kv_rpc_service(kv_store.clone()));
     ctx.provide_named(SERVICE_KV, kv_svc)?;
 
-    // 4. Variables RPC bridge backed by env_map when present or std::env::var fallback,
+    // 4. Variables RPC bridge backed by live env_map when present or std::env::var fallback,
     //    enforcing deny-by-default caller.check_variable and caller.allowed_variables().
     let variables_store = match env_map.as_ref() {
-        Some(map) => {
-            let store = VariablesStore::new();
-            for (key, value) in map.iter() {
-                store.set(key.clone(), value.clone());
-            }
-            store
+        Some(live_map) => {
+            let live_map = Arc::clone(live_map);
+            VariablesStore::new().with_provider(move |_plugin, key| {
+                live_map
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(key)
+                    .cloned()
+            })
         }
         None => VariablesStore::new().with_provider(|_plugin, key| std::env::var(key).ok()),
     };

@@ -345,6 +345,7 @@ fn main() {
             };
             report_env_parse_warnings(&env_res.loaded.diagnostics);
             options.config.mode = Some(env_res.mode.clone());
+            options.config.env = options.env.clone();
             let env_map = env_res.loaded.env.as_map().clone();
             let rt = build_tokio_runtime();
             let result = rt.block_on(run_dev(*options, &env_map));
@@ -371,6 +372,7 @@ fn main() {
             };
             report_env_parse_warnings(&env_res.loaded.diagnostics);
             run.config.mode = Some(env_res.mode.clone());
+            run.config.env = run.env.clone();
 
             if run.in_process {
                 let explicit_env = (!env_res.disabled).then(|| env_res.loaded.env.as_map());
@@ -397,7 +399,7 @@ fn main() {
                         std::process::exit(1);
                     }
                 };
-                if !env_res.disabled {
+                if !env_res.disabled && !run.config.watch {
                     launch_spec
                         .extra_env
                         .extend(extra_env_pairs(&env_res.loaded));

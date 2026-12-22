@@ -1,17 +1,19 @@
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use futures_util::stream::StreamExt;
 use tokio::net::UnixStream;
 
 use super::errors::{StartupErrorKind, io_err, startup_io_err};
-use super::runtime::NativeRuntime;
+use super::helpers::resolve_base_url;
+use super::runtime::{NativeRuntime, effective_env_options};
 use super::shortcuts::{
     SHORTCUT_HELP_HINT, ShortcutCommand, clear_terminal, format_shortcut_help,
     spawn_tty_shortcut_listener,
 };
 use crate::config::{SignalKind, WorkerConfig};
+use crate::env_loader::{format_env_parse_warning, load_cli_env_for_config};
 use crate::ipc::async_io::{into_message_stream, read_frame, write_frame};
 use crate::ipc::{
     DEFAULT_MAX_FRAME_SIZE, ExitPayload, HeartbeatPayload, IpcError, IpcMessage, StartPayload,
@@ -158,7 +160,30 @@ pub async fn run_supervised_worker(
     let logger_service = build_logger(&bootstrap.config, true)?;
     let logger = logger_service.logger("worker");
 
-    let mut runtime = NativeRuntime::boot(&bootstrap.config, &logger).await?;
+    let env_opts = effective_env_options(&bootstrap.config);
+    let initial_env_map = if !env_opts.no_env {
+        let resolved_config_path = resolve_worker_config_path(&bootstrap.config);
+        match load_cli_env_for_config(&resolved_config_path.to_string_lossy(), &env_opts) {
+            Ok(env_res) => {
+                for diag in &env_res.loaded.diagnostics {
+                    logger.warn(vec![format_env_parse_warning(diag).into()]);
+                }
+                (!env_res.disabled).then(|| env_res.loaded.env.as_map().clone())
+            }
+            Err(err) => {
+                return Err(io_err(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("failed to load .env files: {err}"),
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut runtime =
+        NativeRuntime::boot_with_options(&bootstrap.config, &logger, initial_env_map.as_ref(), &[])
+            .await?;
     logger.info(vec![
         format!(
             "worker booted (path: {}, watch: {})",
@@ -251,6 +276,20 @@ pub async fn run_supervised_worker(
 /// Runs a supervised worker with [`DEFAULT_MAX_FRAME_SIZE`].
 pub async fn run_supervised_worker_default(socket_path: &Path) -> Result<i32, IpcError> {
     run_supervised_worker(socket_path, DEFAULT_MAX_FRAME_SIZE).await
+}
+
+fn resolve_worker_config_path(config: &WorkerConfig) -> PathBuf {
+    let path = Path::new(&config.path);
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    if let Some(base) = config.base_url.as_deref()
+        && let Ok(base_url) = resolve_base_url(Some(base))
+        && let Ok(base_dir) = base_url.to_file_path()
+    {
+        return base_dir.join(path);
+    }
+    path.to_path_buf()
 }
 
 pub(crate) async fn wait_for_termination_signal() -> SignalKind {

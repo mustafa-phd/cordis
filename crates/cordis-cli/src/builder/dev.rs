@@ -624,6 +624,7 @@ pub async fn run_dev(
     }
 
     let mut worker_config = options.config;
+    worker_config.env = options.env.clone();
     if worker_config.mode.is_none() {
         worker_config.mode = Some(crate::env_loader::resolve_effective_mode(
             &options.env,

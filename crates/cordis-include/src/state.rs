@@ -185,6 +185,7 @@ pub(crate) struct IncludeInner {
     pub(crate) cached_overlay_digests: [Option<Blake3Hash>; 3],
     pub(crate) cached_digest: Option<Blake3Hash>,
     pub(crate) cached_version: Option<String>,
+    pub(crate) env_dirty: bool,
     pub(crate) ledger: IntegrityLedger,
     pub(crate) overlay_patches: Vec<PatchOptions>,
     pub(crate) programmatic_patches: Vec<PatchOptions>,
@@ -275,9 +276,18 @@ pub struct Include {
 }
 
 impl Include {
-    /// Replaces the environment snapshot used for `${VAR}` interpolation.
+    /// Replaces the environment snapshot used for `${VAR}` interpolation and marks
+    /// cached configuration digests stale so the next refresh re-interpolates.
     pub fn set_env(&self, env: Arc<HashMap<String, String>>) {
-        lock(&self.state.inner).engine.set_env(env);
+        let mut inner = lock(&self.state.inner);
+        inner.engine.set_env(env);
+        inner.env_dirty = true;
+    }
+
+    /// Returns a cloned `Arc` of the active environment snapshot used for `${VAR}` interpolation.
+    #[must_use]
+    pub fn env_snapshot(&self) -> Arc<HashMap<String, String>> {
+        lock(&self.state.inner).engine.env_snapshot()
     }
 
     #[doc(hidden)]
