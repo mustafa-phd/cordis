@@ -9,6 +9,7 @@ mod hooks;
 mod inject;
 mod logging;
 mod ntex_adapter;
+mod pipeline;
 mod routes;
 mod routing;
 mod state;
