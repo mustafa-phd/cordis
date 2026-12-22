@@ -80,7 +80,7 @@ const WASM_COMPONENT_MODEL_VERSION: &[u8] = b"\x0d\x00\x01\x00";
 ///   [`WasmHostError::UnsupportedCoreModule`].
 /// - Accepts Component Model binaries (`\0asm\x0d\x00\x01\x00`).
 /// - Rejects any other 4-byte version/layer header with [`WasmHostError::InvalidArtifact`].
-pub(super) fn validate_wasm_component_header(
+pub fn validate_wasm_component_header(
     path: Option<&Path>,
     bytes: &[u8],
 ) -> Result<(), WasmHostError> {

@@ -5,22 +5,23 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use cordis_core::integrity::MlDsa65SecretKey;
-use cordis_package_wasm::{WasmPluginManifest, WasmSignatureEnvelope, encode_postcard};
+use cordis_package_wasm::{
+    WasmPluginManifest, WasmSignatureEnvelope, encode_postcard, validate_wasm_component_header,
+};
 use futures_util::stream::{self, StreamExt};
 use tokio::process::Command;
 
 use super::cargo_gate::{
     MAX_CARGO_TOML_BYTES, parse_cargo_lib_or_package_name, validate_rust_plugin_source,
 };
-use super::toolchain::missing_toolchain_hint;
+use super::toolchain::{go_bindings_need_generation, missing_toolchain_hint, probe_wit_path};
 use super::types::{
     BuildError, BuildRunOptions, BuildSummary, PluginBuildOutcome, PluginBuildSuccess,
     ResolvedPluginBuild, default_build_concurrency, load_plugin_builds_from_file,
-    next_cordis_tmp_name,
+    next_cordis_tmp_name, resolve_relative_path,
 };
 use crate::cli::BuildOptions;
 use crate::config::{PluginToolchain, WASM_MANIFEST_SIDECAR_EXT, validate_wasm_plugin_path};
-use crate::diagnostics::WASM_MAGIC_HEADER;
 use crate::integrity_cli::load_secret_key_async;
 
 /// Ambient Cargo/rustc wrapper override environment variables stripped from default `cargo` builds
@@ -32,7 +33,8 @@ const DANGEROUS_CARGO_ENV_VARS: &[&str] = &[
     "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
 ];
 
-/// Validates and atomically writes `bytes` to `dest` (`.wasm` only, `\0asm` header required).
+/// Validates and atomically writes `bytes` to `dest` (`.wasm` only, 8-byte Component Model
+/// header `\0asm\x0d\x00\x01\x00` required; core WebAssembly modules rejected).
 ///
 /// Writes to a `.cordis-<12 hex>.tmp` staging file in `dest`'s parent directory (automatically
 /// ignored by `cordis-fs` watchers) and atomically renames it into place so `WasmHmr` observes
@@ -41,12 +43,11 @@ pub async fn atomic_write_wasm(dest: &Path, bytes: &[u8]) -> Result<(), BuildErr
     let dest_str = dest.to_string_lossy();
     validate_wasm_plugin_path(&dest_str)?;
 
-    if bytes.len() < WASM_MAGIC_HEADER.len() || bytes[..4] != WASM_MAGIC_HEADER {
+    if let Err(err) = validate_wasm_component_header(Some(dest), bytes) {
         return Err(BuildError::InvalidArtifact {
             plugin_id: dest_str.into_owned(),
             path: dest.to_path_buf(),
-            reason: "artifact does not start with valid WebAssembly \\0asm magic header"
-                .to_string(),
+            reason: err.to_string(),
         });
     }
 
@@ -151,53 +152,93 @@ pub async fn build_single_plugin_with_signing(
         validate_rust_plugin_source(&spec.source_dir, &spec.id)?;
     }
 
-    let Some(program) = spec.command_argv.first() else {
+    let mut steps: Vec<Vec<String>> = spec
+        .command_steps()
+        .into_iter()
+        .map(<[String]>::to_vec)
+        .collect();
+    if steps.is_empty() {
         return Err(BuildError::Config(format!(
             "plugin {:?} has an empty build command argv",
             spec.id
         )));
-    };
-    if program.trim().is_empty() {
-        return Err(BuildError::Config(format!(
-            "plugin {:?} build command program (argv[0]) cannot be empty",
-            spec.id
-        )));
+    }
+    // During `cordis dev`, a `.wit` edit may make existing Go bindings stale after startup.
+    if spec.uses_preset_build
+        && spec.toolchain == PluginToolchain::Go
+        && !steps
+            .iter()
+            .any(|s| s.first().map(String::as_str) == Some("wit-bindgen-go"))
+    {
+        let wit_path = probe_wit_path(&spec.source_dir);
+        if go_bindings_need_generation(&spec.source_dir, &wit_path) {
+            steps.insert(
+                0,
+                vec![
+                    "wit-bindgen-go".to_string(),
+                    "generate".to_string(),
+                    "--world".to_string(),
+                    spec.world.clone(),
+                    "--out".to_string(),
+                    "internal/gen".to_string(),
+                    wit_path,
+                ],
+            );
+        }
+    }
+
+    for step in &steps {
+        let Some(program) = step.first() else {
+            return Err(BuildError::Config(format!(
+                "plugin {:?} has an empty build command step",
+                spec.id
+            )));
+        };
+        if program.trim().is_empty() {
+            return Err(BuildError::Config(format!(
+                "plugin {:?} build command program (argv[0]) cannot be empty",
+                spec.id
+            )));
+        }
     }
 
     let started = Instant::now();
-    let mut cmd = Command::new(program);
-    cmd.args(&spec.command_argv[1..])
-        .current_dir(&spec.source_dir)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    if spec.uses_default_cargo {
-        for var in DANGEROUS_CARGO_ENV_VARS {
-            cmd.env_remove(var);
+    for step in &steps {
+        let program = &step[0];
+        let mut cmd = Command::new(program);
+        cmd.args(&step[1..])
+            .current_dir(&spec.source_dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if spec.uses_default_cargo {
+            for var in DANGEROUS_CARGO_ENV_VARS {
+                cmd.env_remove(var);
+            }
         }
-    }
 
-    let output = cmd.output().await.map_err(|err| {
-        let message = if err.kind() == std::io::ErrorKind::NotFound {
-            let hint = missing_toolchain_hint(program, spec.toolchain);
-            format!("{err} (toolchain `{}`: {hint})", spec.toolchain)
-        } else {
-            err.to_string()
-        };
-        BuildError::Spawn {
-            plugin_id: spec.id.clone(),
-            program: program.clone(),
-            message,
+        let output = cmd.output().await.map_err(|err| {
+            let message = if err.kind() == std::io::ErrorKind::NotFound {
+                let hint = missing_toolchain_hint(program, spec.toolchain);
+                format!("{err} (toolchain `{}`: {hint})", spec.toolchain)
+            } else {
+                err.to_string()
+            };
+            BuildError::Spawn {
+                plugin_id: spec.id.clone(),
+                program: program.clone(),
+                message,
+            }
+        })?;
+
+        if !output.status.success() {
+            return Err(BuildError::CompileFailed {
+                plugin_id: spec.id.clone(),
+                exit_code: output.status.code(),
+                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            });
         }
-    })?;
-
-    if !output.status.success() {
-        return Err(BuildError::CompileFailed {
-            plugin_id: spec.id.clone(),
-            exit_code: output.status.code(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        });
     }
 
     let loaded_plugin_key = if signing_key.is_none() {
@@ -273,9 +314,15 @@ async fn finalize_wasm_artifact(
     signing_key: Option<&MlDsa65SecretKey>,
 ) -> Result<usize, BuildError> {
     let produced_path = if let Some(ref art) = spec.artifact_path {
-        art.clone()
+        if !spec.uses_build_dir_discovery || tokio::fs::try_exists(art).await.unwrap_or(false) {
+            art.clone()
+        } else {
+            discover_build_dir_wasm_artifact(spec).await?
+        }
     } else if spec.uses_default_cargo {
         discover_cargo_wasm_artifact(spec).await?
+    } else if spec.uses_build_dir_discovery {
+        discover_build_dir_wasm_artifact(spec).await?
     } else {
         spec.output_path.clone()
     };
@@ -291,13 +338,11 @@ async fn finalize_wasm_artifact(
                 reason: format!("failed to read compiled .wasm artifact: {err}"),
             })?;
 
-    if bytes.len() < WASM_MAGIC_HEADER.len() || bytes[..4] != WASM_MAGIC_HEADER {
+    if let Err(err) = validate_wasm_component_header(Some(&produced_path), &bytes) {
         return Err(BuildError::InvalidArtifact {
             plugin_id: spec.id.clone(),
             path: produced_path,
-            reason:
-                "compiled output is not a valid WebAssembly binary (missing \\0asm magic header)"
-                    .to_string(),
+            reason: err.to_string(),
         });
     }
 
@@ -329,24 +374,28 @@ async fn finalize_wasm_artifact(
     Ok(bytes.len())
 }
 
-async fn discover_cargo_wasm_artifact(spec: &ResolvedPluginBuild) -> Result<PathBuf, BuildError> {
-    let profile = if spec.release { "release" } else { "debug" };
-    let target_dir = spec
-        .source_dir
-        .join("target")
-        .join(&spec.target)
-        .join(profile);
-
-    if let Some(crate_name) =
-        read_cargo_lib_or_package_name(&spec.source_dir.join("Cargo.toml")).await
+async fn discover_build_dir_wasm_artifact(
+    spec: &ResolvedPluginBuild,
+) -> Result<PathBuf, BuildError> {
+    let build_dir = spec.source_dir.join("build");
+    for candidate_stem in [
+        spec.output_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(ToString::to_string),
+        Some(spec.id.replace('-', "_")),
+        Some(spec.id.clone()),
+    ]
+    .into_iter()
+    .flatten()
     {
-        let candidate = target_dir.join(format!("{}.wasm", crate_name.replace('-', "_")));
+        let candidate = build_dir.join(format!("{candidate_stem}.wasm"));
         if tokio::fs::try_exists(&candidate).await.unwrap_or(false) {
             return Ok(candidate);
         }
     }
 
-    if let Ok(mut entries) = tokio::fs::read_dir(&target_dir).await {
+    if let Ok(mut entries) = tokio::fs::read_dir(&build_dir).await {
         let mut wasm_files = Vec::new();
         while let Ok(Some(entry)) = entries.next_entry().await {
             let path = entry.path();
@@ -373,9 +422,107 @@ async fn discover_cargo_wasm_artifact(spec: &ResolvedPluginBuild) -> Result<Path
 
     Err(BuildError::InvalidArtifact {
         plugin_id: spec.id.clone(),
-        path: target_dir,
+        path: build_dir,
+        reason: "could not locate compiled .wasm artifact under build/; set `artifact` if your Makefile or CMakeLists.txt outputs to a custom path".to_string(),
+    })
+}
+
+async fn discover_cargo_wasm_artifact(spec: &ResolvedPluginBuild) -> Result<PathBuf, BuildError> {
+    let profile = if spec.release { "release" } else { "debug" };
+    let crate_name = read_cargo_lib_or_package_name(&spec.source_dir.join("Cargo.toml")).await;
+    let target_roots = collect_cargo_target_roots(&spec.source_dir).await;
+
+    for target_root in &target_roots {
+        let target_dir = target_root.join(&spec.target).join(profile);
+        if let Some(ref name) = crate_name {
+            let candidate = target_dir.join(format!("{}.wasm", name.replace('-', "_")));
+            if tokio::fs::try_exists(&candidate).await.unwrap_or(false) {
+                return Ok(candidate);
+            }
+        }
+
+        if let Ok(mut entries) = tokio::fs::read_dir(&target_dir).await {
+            let mut wasm_files = Vec::new();
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let path = entry.path();
+                if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("wasm"))
+                {
+                    wasm_files.push(path);
+                }
+            }
+            wasm_files.sort();
+            if wasm_files.len() == 1 {
+                return Ok(wasm_files.remove(0));
+            }
+        }
+    }
+
+    if tokio::fs::try_exists(&spec.output_path)
+        .await
+        .unwrap_or(false)
+    {
+        return Ok(spec.output_path.clone());
+    }
+
+    let primary_target_dir = target_roots
+        .first()
+        .cloned()
+        .unwrap_or_else(|| spec.source_dir.join("target"))
+        .join(&spec.target)
+        .join(profile);
+    Err(BuildError::InvalidArtifact {
+        plugin_id: spec.id.clone(),
+        path: primary_target_dir,
         reason: "could not locate compiled .wasm artifact in Cargo target directory; set `artifact` if your crate outputs to a custom path".to_string(),
     })
+}
+
+async fn collect_cargo_target_roots(source_dir: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut push_unique = |root: PathBuf| {
+        if !roots.iter().any(|existing| existing == &root) {
+            roots.push(root);
+        }
+    };
+
+    if let Some(raw_target_dir) = std::env::var_os("CARGO_TARGET_DIR")
+        && !raw_target_dir.is_empty()
+    {
+        push_unique(resolve_relative_path(
+            source_dir,
+            Path::new(&raw_target_dir),
+        ));
+    }
+
+    push_unique(source_dir.join("target"));
+
+    for ancestor in source_dir.ancestors().skip(1) {
+        let manifest_path = ancestor.join("Cargo.toml");
+        if is_cargo_workspace_manifest(&manifest_path).await {
+            push_unique(ancestor.join("target"));
+            break;
+        }
+    }
+
+    roots
+}
+
+async fn is_cargo_workspace_manifest(manifest_path: &Path) -> bool {
+    let Ok(meta) = tokio::fs::metadata(manifest_path).await else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() > MAX_CARGO_TOML_BYTES {
+        return false;
+    }
+    let Ok(content) = tokio::fs::read_to_string(manifest_path).await else {
+        return false;
+    };
+    content
+        .parse::<toml::Table>()
+        .is_ok_and(|table| table.contains_key("workspace"))
 }
 
 /// Parses `[lib] name = "..."` or `[package] name = "..."` from `Cargo.toml` using `toml::Table`.
@@ -447,6 +594,7 @@ pub async fn run_build(
     let run_opts = BuildRunOptions {
         release: options.release,
         target: options.target.clone(),
+        world: options.world.clone(),
         jobs: options.jobs,
         sign_key: options.sign_key.clone(),
         ..BuildRunOptions::default()

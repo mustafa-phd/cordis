@@ -35,7 +35,7 @@ pub enum CliAction {
     SignLedger(SignLedgerOptions),
     /// Verify a `.wasm` plugin artifact against its detached `.wasm.sig` signature (`cordis verify-wasm <wasm>`).
     VerifyWasm(VerifyWasmOptions),
-    /// Export the embedded `cordis:plugin@0.1.0` WIT contract (`cordis wit [--out <path>]`).
+    /// Export the embedded `cordis:plugin` WIT contract (`cordis wit [--version <0.2.0|0.1.0>] [--out <path>]`).
     Wit(WitOptions),
     /// Export Draft 2020-12 JSON Schema for `cordis.yml` or a built-in service (`cordis schema [--out <path>] [--service <name>]`).
     Schema(SchemaOptions),
@@ -88,6 +88,7 @@ pub struct BuildOptions {
     pub path: String,
     pub release: bool,
     pub target: String,
+    pub world: Option<String>,
     pub jobs: Option<usize>,
     pub sign_key: Option<String>,
     pub env: EnvLoadOptions,
@@ -99,6 +100,7 @@ pub struct DevOptions {
     pub config: WorkerConfig,
     pub release: bool,
     pub target: String,
+    pub world: Option<String>,
     pub debounce_ms: u64,
     pub hmr_port: u16,
     pub jobs: Option<usize>,
@@ -263,6 +265,7 @@ pub struct VerifyWasmOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WitOptions {
     pub out_path: Option<String>,
+    pub version: String,
 }
 
 /// Resolved options for the `cordis schema` command.

@@ -1,17 +1,19 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use cordis_cli::{
-    BuildError, BuildOptions, BuildRunOptions, CORDIS_PLUGIN_WIT, CliAction, CliError,
-    DEFAULT_IGNORED_WATCH_DIRS, EnvLoadOptions, KeygenOptions, ManifestAction,
-    ManifestCompileOptions, ManifestInspectOptions, ManifestValidateOptions, NativeRuntime,
-    PluginBuildConfig, PluginToolchain, Shell, SourceWatchIndex, VerifyWasmOptions, WitOptions,
-    WorkerConfig, build_all_plugins, build_single_plugin, detect_plugin_toolchain,
-    extract_plugin_builds, find_wasm_sidecar_manifest, format_manifest_compile_output,
-    format_manifest_inspect_output, format_manifest_validate_output, load_wasm_manifest_file,
-    matches_source_watch_path, matches_source_watch_path_for_toolchain, parse_args,
-    render_completions, resolve_plugin_builds, run_build, run_keygen, run_manifest_compile,
-    run_manifest_inspect, run_manifest_validate, run_verify_wasm, run_wit,
+    BuildError, BuildOptions, BuildRunOptions, CORDIS_PLUGIN_WIT, CORDIS_PLUGIN_WIT_V0_1_0,
+    CORDIS_PLUGIN_WIT_V0_2_0, CliAction, CliError, DEFAULT_IGNORED_WATCH_DIRS, DevBuildEvent,
+    DevWatchCoordinator, EnvLoadOptions, KeygenOptions, ManifestAction, ManifestCompileOptions,
+    ManifestInspectOptions, ManifestValidateOptions, NativeRuntime, PluginBuildConfig,
+    PluginToolchain, Shell, SourceWatchIndex, VerifyWasmOptions, WitOptions, WorkerConfig,
+    build_all_plugins, build_single_plugin, detect_plugin_toolchain, extract_plugin_builds,
+    find_wasm_sidecar_manifest, format_manifest_compile_output, format_manifest_inspect_output,
+    format_manifest_validate_output, load_wasm_manifest_file, matches_source_watch_path,
+    matches_source_watch_path_for_toolchain, parse_args, render_completions, resolve_plugin_builds,
+    run_build, run_keygen, run_manifest_compile, run_manifest_inspect, run_manifest_validate,
+    run_verify_wasm, run_wit,
 };
 use cordis_include::parse_yaml;
 use cordis_logger::LoggerService;
@@ -146,6 +148,7 @@ fn auto_detects_polyglot_toolchains_and_synthesizes_direct_argv_without_shell() 
             id: Some(id.to_string()),
             source: src.to_string(),
             toolchain: tc,
+            world: None,
             sign_key: None,
             watch: Vec::new(),
             watch_ignore: Vec::new(),
@@ -187,9 +190,17 @@ fn auto_detects_polyglot_toolchains_and_synthesizes_direct_argv_without_shell() 
     assert!(specs[0].command_argv.contains(&"--release".to_string()));
 
     assert_eq!(specs[1].toolchain, PluginToolchain::Go);
+    assert_eq!(specs[1].command_steps().len(), 2);
+    assert_eq!(specs[1].command_steps()[0][0], "wit-bindgen-go");
     assert_eq!(specs[1].command_argv[0], "tinygo");
     assert!(!specs[1].uses_default_cargo);
-    assert!(specs[1].command_argv.contains(&"wasip2".to_string()));
+    assert!(
+        specs[1]
+            .command_argv
+            .contains(&"-target=wasip2".to_string())
+    );
+    assert!(specs[1].command_argv.contains(&"--wit-package".to_string()));
+    assert!(specs[1].command_argv.contains(&"--wit-world".to_string()));
     assert!(specs[1].command_argv.contains(&"-no-debug".to_string()));
 
     assert_eq!(specs[2].toolchain, PluginToolchain::Python);
@@ -201,23 +212,39 @@ fn auto_detects_polyglot_toolchains_and_synthesizes_direct_argv_without_shell() 
     assert!(specs[3].command_argv.contains(&"index.js".to_string()));
 
     assert_eq!(specs[4].toolchain, PluginToolchain::Ts);
+    assert_eq!(specs[4].command_steps().len(), 2);
+    assert_eq!(specs[4].command_steps()[0][0], "tsc");
     assert_eq!(specs[4].command_argv[0], "jco");
-    assert!(specs[4].command_argv.contains(&"src/index.ts".to_string()));
+    assert!(specs[4].command_argv.contains(&"dist/index.js".to_string()));
 
     assert_eq!(specs[5].toolchain, PluginToolchain::C);
+    assert_eq!(specs[5].command_steps().len(), 2);
+    assert_eq!(specs[5].command_steps()[0][0], "wit-bindgen");
     assert_eq!(specs[5].command_argv[0], "clang");
     assert!(specs[5].command_argv.contains(&"-O2".to_string()));
+    assert!(
+        specs[5]
+            .command_argv
+            .contains(&"-mexec-model=reactor".to_string())
+    );
     assert!(specs[5].command_argv.contains(&"plugin.c".to_string()));
 
+    // `cpp_dir` has `CMakeLists.txt` alongside `plugin.cpp` -> must prefer `cmake` and discover `build/cpp.wasm`
     assert_eq!(specs[6].toolchain, PluginToolchain::Cpp);
-    assert_eq!(specs[6].command_argv[0], "clang++");
-    assert!(specs[6].command_argv.contains(&"plugin.cpp".to_string()));
+    assert_eq!(specs[6].command_argv[0], "cmake");
+    assert!(specs[6].command_argv.contains(&"Release".to_string()));
+    assert_eq!(
+        specs[6].artifact_path.as_deref(),
+        Some(specs[6].source_dir.join("build/cpp.wasm").as_path())
+    );
 
-    // Verify no shell wrapper is ever synthesized
+    // Verify no shell wrapper is ever synthesized in any step
     for spec in &specs {
-        assert_ne!(spec.command_argv[0], "sh");
-        assert_ne!(spec.command_argv[0], "/bin/sh");
-        assert_ne!(spec.command_argv[0], "cmd");
+        for step in spec.command_steps() {
+            assert_ne!(step[0], "sh");
+            assert_ne!(step[0], "/bin/sh");
+            assert_ne!(step[0], "cmd");
+        }
     }
 
     // Non-.wasm outputs are strictly rejected even for polyglot presets
@@ -239,6 +266,7 @@ async fn missing_external_toolchain_binary_returns_actionable_spawn_error() {
         id: Some("missing-go".to_string()),
         source: "./go-plug".to_string(),
         toolchain: Some(PluginToolchain::Go),
+        world: None,
         sign_key: None,
         watch: Vec::new(),
         watch_ignore: Vec::new(),
@@ -432,6 +460,7 @@ fn o1_watch_filter_matches_each_preset_plus_wit_and_ignores_caches_and_wasm_outp
             id: Some("go-plug".to_string()),
             source: "./go-plug".to_string(),
             toolchain: None,
+            world: None,
             sign_key: None,
             watch: Vec::new(),
             watch_ignore: Vec::new(),
@@ -480,6 +509,7 @@ async fn build_with_sign_key_and_plugin_sign_key_passes_verify_wasm_and_strict_b
         id: Some("signed-per-plugin".to_string()),
         source: "./plug".to_string(),
         toolchain: Some(PluginToolchain::Go),
+        world: None,
         sign_key: Some("./dev.sk".to_string()),
         watch: Vec::new(),
         watch_ignore: Vec::new(),
@@ -535,6 +565,7 @@ async fn build_with_sign_key_and_plugin_sign_key_passes_verify_wasm_and_strict_b
             path: config_path.to_string_lossy().into_owned(),
             release: false,
             target: "wasm32-wasip2".to_string(),
+            world: None,
             jobs: Some(1),
             sign_key: Some(sk_path.to_string_lossy().into_owned()),
             env: EnvLoadOptions::default(),
@@ -569,10 +600,13 @@ async fn build_with_sign_key_and_plugin_sign_key_passes_verify_wasm_and_strict_b
 
 #[test]
 fn wit_command_exports_exact_embedded_contract() {
-    // Parse `cordis wit`, `cordis wit --out`, and `cordis wit export --out`
+    // Parse `cordis wit` (defaults to 0.2.0), `cordis wit --out`, and `cordis wit export --version 0.1.0 --out`
     assert_eq!(
         parse_args(&args(&["wit"]), WorkerConfig::default(), false).unwrap(),
-        CliAction::Wit(WitOptions { out_path: None })
+        CliAction::Wit(WitOptions {
+            out_path: None,
+            version: "0.2.0".to_string(),
+        })
     );
     assert_eq!(
         parse_args(
@@ -583,35 +617,99 @@ fn wit_command_exports_exact_embedded_contract() {
         .unwrap(),
         CliAction::Wit(WitOptions {
             out_path: Some("./wit/cordis-plugin.wit".to_string()),
+            version: "0.2.0".to_string(),
         })
     );
     assert_eq!(
         parse_args(
-            &args(&["wit", "export", "-o", "./out.wit"]),
+            &args(&["wit", "export", "--version", "0.1.0", "-o", "./out.wit"]),
             WorkerConfig::default(),
             false,
         )
         .unwrap(),
         CliAction::Wit(WitOptions {
             out_path: Some("./out.wit".to_string()),
+            version: "0.1.0".to_string(),
         })
     );
 
-    // Exact match against `crates/cordis-package-wasm/wit/cordis-plugin.wit`
-    let host_wit_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    // Reject unknown version with a clear error listing valid versions (`0.2.0`, `0.1.0`)
+    let err = parse_args(
+        &args(&["wit", "--version", "9.9.9"]),
+        WorkerConfig::default(),
+        false,
+    )
+    .expect_err("unknown WIT version must fail");
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains("0.2.0") && err_msg.contains("0.1.0"),
+        "expected valid versions listed in error, got: {err_msg}"
+    );
+
+    // Exact match against embedded `v0_2_0/cordis-plugin.wit` and `cordis-plugin.wit` (0.1.0)
+    let host_wit_v2_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../cordis-package-wasm/wit/v0_2_0/cordis-plugin.wit");
+    let expected_v2 = std::fs::read_to_string(&host_wit_v2_path).expect("read host v0.2.0 WIT");
+    assert_eq!(CORDIS_PLUGIN_WIT, expected_v2);
+    assert_eq!(CORDIS_PLUGIN_WIT_V0_2_0, expected_v2);
+    assert!(CORDIS_PLUGIN_WIT_V0_2_0.starts_with("package cordis:plugin@0.2.0;"));
+
+    let host_wit_v1_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../cordis-package-wasm/wit/cordis-plugin.wit");
-    let expected = std::fs::read_to_string(&host_wit_path).expect("read host WIT file");
-    assert_eq!(CORDIS_PLUGIN_WIT, expected);
+    let expected_v1 = std::fs::read_to_string(&host_wit_v1_path).expect("read host v0.1.0 WIT");
+    assert_eq!(CORDIS_PLUGIN_WIT_V0_1_0, expected_v1);
+    assert!(CORDIS_PLUGIN_WIT_V0_1_0.starts_with("package cordis:plugin@0.1.0;"));
 
     let tmp = TempDir::new("wit-export");
-    let exported_path = tmp.path().join("nested/cordis-plugin.wit");
-    let out = run_wit(&WitOptions {
-        out_path: Some(exported_path.to_string_lossy().into_owned()),
+    let exported_v2 = tmp.path().join("nested/v2/cordis-plugin.wit");
+    let out_v2 = run_wit(&WitOptions {
+        out_path: Some(exported_v2.to_string_lossy().into_owned()),
+        version: "0.2.0".to_string(),
     })
-    .expect("run_wit to file");
-    assert_eq!(out.out_path.as_deref(), Some(exported_path.as_path()));
-    assert_eq!(out.bytes_written, expected.len());
-    assert_eq!(std::fs::read_to_string(&exported_path).unwrap(), expected);
+    .expect("run_wit 0.2.0 to file");
+    assert_eq!(out_v2.version, "0.2.0");
+    assert_eq!(out_v2.out_path.as_deref(), Some(exported_v2.as_path()));
+    assert_eq!(out_v2.bytes_written, expected_v2.len());
+    assert_eq!(std::fs::read_to_string(&exported_v2).unwrap(), expected_v2);
+
+    let exported_v1 = tmp.path().join("nested/v1/cordis-plugin.wit");
+    let out_v1 = run_wit(&WitOptions {
+        out_path: Some(exported_v1.to_string_lossy().into_owned()),
+        version: "0.1.0".to_string(),
+    })
+    .expect("run_wit 0.1.0 to file");
+    assert_eq!(out_v1.version, "0.1.0");
+    assert_eq!(out_v1.bytes_written, expected_v1.len());
+    assert_eq!(std::fs::read_to_string(&exported_v1).unwrap(), expected_v1);
+
+    // End-to-end binary checks for `cordis wit`, `cordis wit --version 0.1.0`, and `cordis wit --version 9.9.9`
+    let bin = env!("CARGO_BIN_EXE_cordis");
+    let default_cmd = std::process::Command::new(bin)
+        .arg("wit")
+        .output()
+        .expect("run cordis wit");
+    assert!(default_cmd.status.success());
+    let default_stdout = String::from_utf8(default_cmd.stdout).unwrap();
+    assert!(default_stdout.starts_with("package cordis:plugin@0.2.0;"));
+
+    let v1_cmd = std::process::Command::new(bin)
+        .args(["wit", "--version", "0.1.0"])
+        .output()
+        .expect("run cordis wit --version 0.1.0");
+    assert!(v1_cmd.status.success());
+    let v1_stdout = String::from_utf8(v1_cmd.stdout).unwrap();
+    assert!(v1_stdout.starts_with("package cordis:plugin@0.1.0;"));
+
+    let bad_cmd = std::process::Command::new(bin)
+        .args(["wit", "--version", "9.9.9"])
+        .output()
+        .expect("run cordis wit --version 9.9.9");
+    assert!(!bad_cmd.status.success());
+    let bad_stderr = String::from_utf8(bad_cmd.stderr).unwrap();
+    assert!(
+        bad_stderr.contains("0.2.0") && bad_stderr.contains("0.1.0"),
+        "expected valid versions in stderr, got: {bad_stderr}"
+    );
 }
 
 #[test]
@@ -778,4 +876,609 @@ fn build_and_dev_help_text_and_completions_reflect_polyglot_and_tooling() {
             "{shell} completions missing `manifest`"
         );
     }
+}
+
+#[tokio::test]
+async fn c_and_cpp_presets_prefer_build_systems_over_raw_sources_and_discover_build_dir_artifacts()
+{
+    let tmp = TempDir::new("c-cpp-presets");
+
+    // 1. C project with Makefile alongside src/plugin.c -> must select `make` and build/<name>.wasm
+    let c_make_dir = tmp.path().join("c-make");
+    std::fs::create_dir_all(c_make_dir.join("src")).unwrap();
+    std::fs::write(c_make_dir.join("Makefile"), "all:\n\t@true\n").unwrap();
+    std::fs::write(c_make_dir.join("src/plugin.c"), "int x = 1;\n").unwrap();
+
+    // 2. C++ project with Makefile alongside src/plugin.cpp -> must select `make`
+    let cpp_make_dir = tmp.path().join("cpp-make");
+    std::fs::create_dir_all(cpp_make_dir.join("src")).unwrap();
+    std::fs::write(cpp_make_dir.join("Makefile"), "all:\n\t@true\n").unwrap();
+    std::fs::write(cpp_make_dir.join("src/plugin.cpp"), "int x = 1;\n").unwrap();
+
+    // 3. C project with CMakeLists.txt + Makefile + src/plugin.c -> prefers `cmake`
+    let c_cmake_dir = tmp.path().join("c-cmake");
+    std::fs::create_dir_all(c_cmake_dir.join("src")).unwrap();
+    std::fs::write(c_cmake_dir.join("CMakeLists.txt"), "project(demo)\n").unwrap();
+    std::fs::write(c_cmake_dir.join("Makefile"), "all:\n\t@true\n").unwrap();
+    std::fs::write(c_cmake_dir.join("src/plugin.c"), "int x = 1;\n").unwrap();
+
+    // 4. Raw C project without Makefile/CMakeLists.txt -> 2-step wit-bindgen c + clang reactor
+    let c_raw_dir = tmp.path().join("c-raw");
+    std::fs::create_dir_all(c_raw_dir.join("src")).unwrap();
+    std::fs::write(c_raw_dir.join("src/plugin.c"), "int x = 1;\n").unwrap();
+
+    // 5. Raw C++ project without Makefile/CMakeLists.txt -> 2-step wit-bindgen c + clang++ reactor
+    let cpp_raw_dir = tmp.path().join("cpp-raw");
+    std::fs::create_dir_all(cpp_raw_dir.join("src")).unwrap();
+    std::fs::write(cpp_raw_dir.join("src/plugin.cpp"), "int x = 1;\n").unwrap();
+
+    let mk = |id: &str, src: &str, out: &str, tc: PluginToolchain| PluginBuildConfig {
+        id: Some(id.to_string()),
+        source: src.to_string(),
+        toolchain: Some(tc),
+        world: None,
+        sign_key: None,
+        watch: Vec::new(),
+        watch_ignore: Vec::new(),
+        ignore_dirs: Vec::new(),
+        watch_extensions: Vec::new(),
+        build: Vec::new(),
+        output: out.to_string(),
+        artifact: None,
+    };
+
+    let specs = resolve_plugin_builds(
+        &[
+            mk(
+                "c-make",
+                "./c-make",
+                "./dist/c-make.wasm",
+                PluginToolchain::C,
+            ),
+            mk(
+                "cpp-make",
+                "./cpp-make",
+                "./dist/cpp-make.wasm",
+                PluginToolchain::Cpp,
+            ),
+            mk(
+                "c-cmake",
+                "./c-cmake",
+                "./dist/c-cmake.wasm",
+                PluginToolchain::C,
+            ),
+            mk("c-raw", "./c-raw", "./dist/c-raw.wasm", PluginToolchain::C),
+            mk(
+                "cpp-raw",
+                "./cpp-raw",
+                "./dist/cpp-raw.wasm",
+                PluginToolchain::Cpp,
+            ),
+        ],
+        tmp.path(),
+        &BuildRunOptions {
+            release: true,
+            ..BuildRunOptions::default()
+        },
+    )
+    .expect("resolve c/cpp specs");
+
+    // C with Makefile
+    assert_eq!(specs[0].command_steps().len(), 1);
+    assert_eq!(specs[0].command_argv, vec!["make"]);
+    assert_eq!(
+        specs[0].artifact_path.as_deref(),
+        Some(specs[0].source_dir.join("build/c-make.wasm").as_path())
+    );
+    assert!(specs[0].uses_build_dir_discovery);
+
+    // C++ with Makefile
+    assert_eq!(specs[1].command_steps().len(), 1);
+    assert_eq!(specs[1].command_argv, vec!["make"]);
+    assert_eq!(
+        specs[1].artifact_path.as_deref(),
+        Some(specs[1].source_dir.join("build/cpp-make.wasm").as_path())
+    );
+
+    // C with CMakeLists.txt + Makefile -> prefers cmake
+    assert_eq!(specs[2].command_argv[0], "cmake");
+    assert_eq!(
+        specs[2].artifact_path.as_deref(),
+        Some(specs[2].source_dir.join("build/c-cmake.wasm").as_path())
+    );
+
+    // Raw C -> wit-bindgen c + clang -mexec-model=reactor
+    assert_eq!(specs[3].command_steps().len(), 2);
+    assert_eq!(specs[3].command_steps()[0][0], "wit-bindgen");
+    assert_eq!(specs[3].command_steps()[0][1], "c");
+    assert!(
+        specs[3].command_steps()[0]
+            .windows(2)
+            .any(|w| w == ["--world", "plugin"])
+    );
+    assert!(
+        specs[3].command_steps()[0]
+            .windows(2)
+            .any(|w| w == ["--out-dir", "gen"])
+    );
+    assert_eq!(specs[3].command_argv[0], "clang");
+    assert!(
+        specs[3]
+            .command_argv
+            .contains(&"-mexec-model=reactor".to_string())
+    );
+    assert!(specs[3].command_argv.contains(&"-Igen".to_string()));
+    assert!(specs[3].command_argv.contains(&"src/plugin.c".to_string()));
+    assert!(specs[3].command_argv.contains(&"gen/plugin.c".to_string()));
+    assert!(
+        specs[3]
+            .command_argv
+            .contains(&"gen/plugin_component_type.o".to_string())
+    );
+
+    // Raw C++ -> wit-bindgen c + clang++ -mexec-model=reactor
+    assert_eq!(specs[4].command_steps().len(), 2);
+    assert_eq!(specs[4].command_steps()[0][0], "wit-bindgen");
+    assert_eq!(specs[4].command_argv[0], "clang++");
+    assert!(
+        specs[4]
+            .command_argv
+            .contains(&"-mexec-model=reactor".to_string())
+    );
+    assert!(
+        specs[4]
+            .command_argv
+            .contains(&"src/plugin.cpp".to_string())
+    );
+
+    // End-to-end build_single_plugin verifying fallback discovery in `build/*.wasm`
+    let wasm_bytes = build_static_component_wasm(&encode_postcard(&RevPayload { rev: 7 }).unwrap());
+    std::fs::create_dir_all(specs[0].source_dir.join("build")).unwrap();
+    std::fs::write(
+        specs[0].source_dir.join("build/alternate-output.wasm"),
+        &wasm_bytes,
+    )
+    .unwrap();
+    let mut fallback_spec = specs[0].clone();
+    fallback_spec.command_argv = vec!["true".to_string()];
+    let built = build_single_plugin(&fallback_spec)
+        .await
+        .expect("build_single_plugin discovers build/*.wasm fallback");
+    assert_eq!(std::fs::read(&built.output_path).unwrap(), wasm_bytes);
+}
+
+#[test]
+fn go_preset_runs_wit_bindgen_go_only_when_missing_or_stale_and_passes_wit_flags() {
+    let tmp = TempDir::new("go-wit-bindgen");
+    let go_dir = tmp.path().join("go-plug");
+    std::fs::create_dir_all(go_dir.join("wit")).unwrap();
+    std::fs::write(go_dir.join("go.mod"), "module example.com/plug\n").unwrap();
+    let wit_file = go_dir.join("wit/cordis-plugin.wit");
+    std::fs::write(&wit_file, CORDIS_PLUGIN_WIT).unwrap();
+
+    let cfg = vec![PluginBuildConfig {
+        id: Some("go-plug".to_string()),
+        source: "./go-plug".to_string(),
+        toolchain: Some(PluginToolchain::Go),
+        world: None,
+        sign_key: None,
+        watch: Vec::new(),
+        watch_ignore: Vec::new(),
+        ignore_dirs: Vec::new(),
+        watch_extensions: Vec::new(),
+        build: Vec::new(),
+        output: "./dist/go-plug.wasm".to_string(),
+        artifact: None,
+    }];
+
+    // 1. Missing `internal/gen` -> 2 steps: wit-bindgen-go + tinygo build
+    let specs_missing =
+        resolve_plugin_builds(&cfg, tmp.path(), &BuildRunOptions::default()).unwrap();
+    assert_eq!(specs_missing[0].command_steps().len(), 2);
+    assert_eq!(
+        specs_missing[0].command_steps()[0],
+        &[
+            "wit-bindgen-go",
+            "generate",
+            "--world",
+            "plugin",
+            "--out",
+            "internal/gen",
+            "wit"
+        ]
+    );
+    assert_eq!(specs_missing[0].command_argv[0], "tinygo");
+    assert!(
+        specs_missing[0]
+            .command_argv
+            .windows(2)
+            .any(|w| w == ["--wit-package", "wit"])
+    );
+    assert!(
+        specs_missing[0]
+            .command_argv
+            .windows(2)
+            .any(|w| w == ["--wit-world", "plugin"])
+    );
+    assert!(
+        specs_missing[0]
+            .command_argv
+            .contains(&"-target=wasip2".to_string())
+    );
+
+    // 2. Fresh `internal/gen/bindings.go` newer than `wit/cordis-plugin.wit` -> skips wit-bindgen-go
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::create_dir_all(go_dir.join("internal/gen")).unwrap();
+    let gen_file = go_dir.join("internal/gen/bindings.go");
+    std::fs::write(&gen_file, "package gen\n").unwrap();
+
+    let specs_fresh = resolve_plugin_builds(&cfg, tmp.path(), &BuildRunOptions::default()).unwrap();
+    assert_eq!(
+        specs_fresh[0].command_steps().len(),
+        1,
+        "fresh bindings should skip wit-bindgen-go"
+    );
+    assert_eq!(specs_fresh[0].command_argv[0], "tinygo");
+
+    // 3. Updating `.wit` makes `internal/gen` stale -> wit-bindgen-go is scheduled again
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::write(&wit_file, format!("{CORDIS_PLUGIN_WIT}\n// updated\n")).unwrap();
+
+    let specs_stale = resolve_plugin_builds(&cfg, tmp.path(), &BuildRunOptions::default()).unwrap();
+    assert_eq!(
+        specs_stale[0].command_steps().len(),
+        2,
+        "stale bindings must re-run wit-bindgen-go"
+    );
+    assert_eq!(specs_stale[0].command_steps()[0][0], "wit-bindgen-go");
+}
+
+#[test]
+fn world_selection_parsed_from_cli_and_yaml_and_applied_across_all_polyglot_presets() {
+    // CLI `build --world` and `dev --world`
+    match parse_args(
+        &args(&["build", "--world", "plugin-with-schema"]),
+        WorkerConfig::default(),
+        false,
+    )
+    .unwrap()
+    {
+        CliAction::Build(opts) => assert_eq!(opts.world.as_deref(), Some("plugin-with-schema")),
+        other => panic!("expected Build, got {other:?}"),
+    }
+    match parse_args(
+        &args(&["dev", "--world", "plugin-with-schema"]),
+        WorkerConfig::default(),
+        false,
+    )
+    .unwrap()
+    {
+        CliAction::Dev(opts) => assert_eq!(opts.world.as_deref(), Some("plugin-with-schema")),
+        other => panic!("expected Dev, got {other:?}"),
+    }
+
+    // Invalid `--world` is rejected on both `build` and `dev`
+    assert!(
+        parse_args(
+            &args(&["build", "--world", "unknown-world"]),
+            WorkerConfig::default(),
+            false,
+        )
+        .is_err()
+    );
+    assert!(
+        parse_args(
+            &args(&["dev", "--world", "unknown-world"]),
+            WorkerConfig::default(),
+            false,
+        )
+        .is_err()
+    );
+
+    // YAML `world` parsing & validation
+    let yaml = r#"
+- id: schema-py
+  source: ./py
+  output: ./dist/py.wasm
+  toolchain: python
+  world: plugin-with-schema
+"#;
+    let doc = parse_yaml(yaml);
+    let parsed = extract_plugin_builds(&doc.value).expect("valid world in YAML");
+    assert_eq!(parsed[0].world.as_deref(), Some("plugin-with-schema"));
+
+    let bad_yaml = r#"
+- id: bad-world
+  source: ./py
+  output: ./dist/py.wasm
+  world: invalid-world
+"#;
+    let bad_doc = parse_yaml(bad_yaml);
+    assert!(extract_plugin_builds(&bad_doc.value).is_err());
+
+    // Apply `plugin-with-schema` across Python, JS, TS, Go, C, C++
+    let tmp = TempDir::new("world-selection");
+    for (dir, file, content) in [
+        ("py", "plugin.py", "pass\n"),
+        ("js", "index.js", "export {}\n"),
+        ("ts", "tsconfig.json", "{}"),
+        ("ts", "src/index.ts", "export {}\n"),
+        ("go", "go.mod", "module example.com/g\n"),
+        ("c", "plugin.c", "int x = 1;\n"),
+        ("cpp", "plugin.cpp", "int x = 1;\n"),
+    ] {
+        let p = tmp.path().join(dir).join(file);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, content).unwrap();
+    }
+
+    let mk =
+        |id: &str, src: &str, tc: PluginToolchain, yaml_world: Option<&str>| PluginBuildConfig {
+            id: Some(id.to_string()),
+            source: src.to_string(),
+            toolchain: Some(tc),
+            world: yaml_world.map(ToString::to_string),
+            sign_key: None,
+            watch: Vec::new(),
+            watch_ignore: Vec::new(),
+            ignore_dirs: Vec::new(),
+            watch_extensions: Vec::new(),
+            build: Vec::new(),
+            output: format!("./dist/{id}.wasm"),
+            artifact: None,
+        };
+
+    let configs = vec![
+        mk("py", "./py", PluginToolchain::Python, None),
+        mk("js", "./js", PluginToolchain::Js, None),
+        mk("ts", "./ts", PluginToolchain::Ts, None),
+        mk("go", "./go", PluginToolchain::Go, None),
+        mk("c", "./c", PluginToolchain::C, None),
+        mk("cpp", "./cpp", PluginToolchain::Cpp, None),
+    ];
+
+    let specs = resolve_plugin_builds(
+        &configs,
+        tmp.path(),
+        &BuildRunOptions {
+            world: Some("plugin-with-schema".to_string()),
+            ..BuildRunOptions::default()
+        },
+    )
+    .expect("resolve with plugin-with-schema");
+
+    assert!(
+        specs[0]
+            .command_argv
+            .windows(2)
+            .any(|w| w == ["-w", "plugin-with-schema"])
+    );
+    assert!(
+        specs[1]
+            .command_argv
+            .windows(2)
+            .any(|w| w == ["--world-name", "plugin-with-schema"])
+    );
+    assert!(
+        specs[2]
+            .command_argv
+            .windows(2)
+            .any(|w| w == ["--world-name", "plugin-with-schema"])
+    );
+    assert!(
+        specs[3].command_steps()[0]
+            .windows(2)
+            .any(|w| w == ["--world", "plugin-with-schema"])
+    );
+    assert!(
+        specs[3]
+            .command_argv
+            .windows(2)
+            .any(|w| w == ["--wit-world", "plugin-with-schema"])
+    );
+    assert!(
+        specs[4].command_steps()[0]
+            .windows(2)
+            .any(|w| w == ["--world", "plugin-with-schema"])
+    );
+    assert!(
+        specs[4]
+            .command_argv
+            .contains(&"gen/plugin_with_schema.c".to_string())
+    );
+    assert!(
+        specs[4]
+            .command_argv
+            .contains(&"gen/plugin_with_schema_component_type.o".to_string())
+    );
+    assert!(
+        specs[5].command_steps()[0]
+            .windows(2)
+            .any(|w| w == ["--world", "plugin-with-schema"])
+    );
+    assert!(
+        specs[5]
+            .command_argv
+            .contains(&"gen/plugin_with_schema.c".to_string())
+    );
+
+    // CLI `--world plugin` overrides per-plugin YAML `world: plugin-with-schema`
+    let yaml_cfg = vec![mk(
+        "py",
+        "./py",
+        PluginToolchain::Python,
+        Some("plugin-with-schema"),
+    )];
+    let yaml_only = resolve_plugin_builds(&yaml_cfg, tmp.path(), &BuildRunOptions::default())
+        .expect("yaml world");
+    assert_eq!(yaml_only[0].world, "plugin-with-schema");
+
+    let cli_override = resolve_plugin_builds(
+        &yaml_cfg,
+        tmp.path(),
+        &BuildRunOptions {
+            world: Some("plugin".to_string()),
+            ..BuildRunOptions::default()
+        },
+    )
+    .expect("cli overrides yaml world");
+    assert_eq!(cli_override[0].world, "plugin");
+    assert!(
+        cli_override[0]
+            .command_argv
+            .windows(2)
+            .any(|w| w == ["-w", "plugin"])
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typescript_preset_transpiles_before_jco_componentize_and_multistep_stops_on_first_failure_and_dev_watches_ts()
+ {
+    let tmp = TempDir::new("ts-multistep");
+
+    // 1. TS project with custom tsconfig.json outDir/rootDir and local node_modules/.bin/tsc
+    let ts_custom = tmp.path().join("ts-custom");
+    std::fs::create_dir_all(ts_custom.join("src")).unwrap();
+    std::fs::create_dir_all(ts_custom.join("node_modules/.bin")).unwrap();
+    std::fs::write(ts_custom.join("node_modules/.bin/tsc"), "#!/bin/sh\n").unwrap();
+    std::fs::write(
+        ts_custom.join("tsconfig.json"),
+        r#"{ "compilerOptions": { "outDir": "build/js", "rootDir": "src" } }"#,
+    )
+    .unwrap();
+    std::fs::write(ts_custom.join("src/plugin.ts"), "export const x = 1;\n").unwrap();
+
+    // 2. TS project without tsconfig.json, using package.json `build:ts` script
+    let ts_npm = tmp.path().join("ts-npm");
+    std::fs::create_dir_all(ts_npm.join("src")).unwrap();
+    std::fs::write(
+        ts_npm.join("package.json"),
+        r#"{ "scripts": { "build:ts": "esbuild src/index.ts --outfile=dist/index.js" } }"#,
+    )
+    .unwrap();
+    std::fs::write(ts_npm.join("src/index.ts"), "export const y = 2;\n").unwrap();
+
+    let mk = |id: &str, src: &str| PluginBuildConfig {
+        id: Some(id.to_string()),
+        source: src.to_string(),
+        toolchain: Some(PluginToolchain::Ts),
+        world: None,
+        sign_key: None,
+        watch: Vec::new(),
+        watch_ignore: Vec::new(),
+        ignore_dirs: Vec::new(),
+        watch_extensions: Vec::new(),
+        build: Vec::new(),
+        output: format!("./dist/{id}.wasm"),
+        artifact: None,
+    };
+
+    let specs = resolve_plugin_builds(
+        &[mk("ts-custom", "./ts-custom"), mk("ts-npm", "./ts-npm")],
+        tmp.path(),
+        &BuildRunOptions::default(),
+    )
+    .expect("resolve TS specs");
+
+    // Local node_modules/.bin/tsc used and compiled JS path `build/js/plugin.js` passed to jco
+    assert_eq!(specs[0].command_steps().len(), 2);
+    assert_eq!(
+        specs[0].command_steps()[0],
+        &["node_modules/.bin/tsc", "-p", "tsconfig.json"]
+    );
+    assert_eq!(specs[0].command_argv[0], "jco");
+    assert!(
+        specs[0]
+            .command_argv
+            .contains(&"build/js/plugin.js".to_string()),
+        "expected compiled JS entry from tsconfig outDir, got: {:?}",
+        specs[0].command_argv
+    );
+    assert!(
+        !specs[0].command_argv.iter().any(|a| a.ends_with(".ts")),
+        "jco must never receive raw .ts file: {:?}",
+        specs[0].command_argv
+    );
+
+    // npm run build:ts used when no tsconfig.json exists
+    assert_eq!(specs[1].command_steps().len(), 2);
+    assert_eq!(specs[1].command_steps()[0], &["npm", "run", "build:ts"]);
+    assert_eq!(specs[1].command_argv[0], "jco");
+    assert!(specs[1].command_argv.contains(&"dist/index.js".to_string()));
+
+    // 3. Multi-step execution stops on first non-zero exit code without running step 2
+    let sentinel = ts_custom.join("step2-ran.txt");
+    let mut failing_spec = specs[0].clone();
+    failing_spec.pre_command_steps = vec![vec!["false".to_string()]];
+    failing_spec.command_argv = vec!["touch".to_string(), sentinel.to_string_lossy().into_owned()];
+    let err = build_single_plugin(&failing_spec)
+        .await
+        .expect_err("step 1 failure must fail the build");
+    assert!(matches!(err, BuildError::CompileFailed { .. }));
+    assert!(
+        !sentinel.exists(),
+        "step 2 must not execute after step 1 returns non-zero"
+    );
+
+    // 4. DevWatchCoordinator re-runs multi-step TS build on `.ts`, `.mts`, and `.cts` edits
+    let wasm_bytes =
+        build_static_component_wasm(&encode_postcard(&RevPayload { rev: 99 }).unwrap());
+    let prebuilt = ts_custom.join("prebuilt.wasm");
+    std::fs::write(&prebuilt, &wasm_bytes).unwrap();
+    let step1_marker = ts_custom.join("transpiled.marker");
+    let staged = ts_custom.join("staged.wasm");
+    let mut watch_spec = specs[0].clone();
+    watch_spec.pre_command_steps = vec![vec![
+        "touch".to_string(),
+        step1_marker.to_string_lossy().into_owned(),
+    ]];
+    watch_spec.command_argv = vec![
+        "cp".to_string(),
+        prebuilt.to_string_lossy().into_owned(),
+        staged.to_string_lossy().into_owned(),
+    ];
+    watch_spec.artifact_path = Some(staged);
+
+    let fs =
+        cordis_fs::Fs::with_base_url(url::Url::from_directory_path(tmp.path()).unwrap()).unwrap();
+    let _mount = fs
+        .mount(
+            "file:///",
+            std::sync::Arc::new(cordis_fs::local::LocalFs::new()),
+        )
+        .unwrap();
+    let logger_service = LoggerService::new();
+    let logger = logger_service.logger("test-ts-dev");
+
+    let mut coordinator =
+        DevWatchCoordinator::start(&fs, vec![watch_spec], Duration::from_millis(20)).unwrap();
+
+    for rel in ["src/plugin.ts", "src/extra.mts", "src/common.cts"] {
+        let p = ts_custom.join(rel);
+        std::fs::write(&p, "export const v = 1;\n").unwrap();
+        let _ = std::fs::remove_file(&step1_marker);
+        let canonical = std::fs::canonicalize(&p).unwrap();
+        coordinator.notify_path(canonical);
+
+        let mut saw_succeeded = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline && !saw_succeeded {
+            let ev = tokio::time::timeout(Duration::from_secs(2), coordinator.next_event(&logger))
+                .await
+                .expect("coordinator event");
+            if let DevBuildEvent::Succeeded(ok) = ev
+                && ok.plugin_id == "ts-custom"
+            {
+                saw_succeeded = true;
+            }
+        }
+        assert!(saw_succeeded, "expected rebuild for `{rel}` edit");
+        assert!(
+            step1_marker.is_file(),
+            "expected multi-step pre-command to run for `{rel}` edit"
+        );
+    }
+
+    coordinator.shutdown().await;
 }

@@ -1,10 +1,38 @@
 //! Polyglot plugin developer tooling commands:
-//! - `cordis wit [--out <path>]`: exports the embedded `cordis:plugin@0.1.0` WIT contract.
+//! - `cordis wit [--version <0.2.0|0.1.0>] [--out <path>]`: exports the embedded `cordis:plugin`
+//!   WIT contract (`0.2.0` by default, or `0.1.0`).
 //! - `cordis manifest compile|inspect|validate`: converts JSON manifests (parsed with `sonic-rs`)
 //!   into validated binary `.postcard` sidecars (`WasmPluginManifest`) and inspects/validates them.
 
-/// Exact contents of `crates/cordis-package-wasm/wit/cordis-plugin.wit` embedded read-only at compile time.
-pub const CORDIS_PLUGIN_WIT: &str = include_str!("../../cordis-package-wasm/wit/cordis-plugin.wit");
+/// Default WIT contract version exported by `cordis wit` and `cordis wit export`.
+pub const DEFAULT_WIT_VERSION: &str = "0.2.0";
+
+/// Supported WIT contract versions accepted by `cordis wit --version`.
+pub const SUPPORTED_WIT_VERSIONS: &[&str] = &["0.2.0", "0.1.0"];
+
+/// Exact contents of `crates/cordis-package-wasm/wit/v0_2_0/cordis-plugin.wit` embedded read-only at compile time.
+pub const CORDIS_PLUGIN_WIT_V0_2_0: &str =
+    include_str!("../../cordis-package-wasm/wit/v0_2_0/cordis-plugin.wit");
+
+/// Exact contents of `crates/cordis-package-wasm/wit/cordis-plugin.wit` (`0.1.0`) embedded read-only at compile time.
+pub const CORDIS_PLUGIN_WIT_V0_1_0: &str =
+    include_str!("../../cordis-package-wasm/wit/cordis-plugin.wit");
+
+/// Default embedded WIT contract (`cordis:plugin@0.2.0`).
+pub const CORDIS_PLUGIN_WIT: &str = CORDIS_PLUGIN_WIT_V0_2_0;
+
+/// Resolves a requested WIT contract version (`"0.2.0"` or `"0.1.0"`) to its canonical version
+/// string and embedded WIT source.
+pub fn resolve_wit_contract(version: &str) -> Result<(&'static str, &'static str), String> {
+    match version.trim() {
+        "0.2.0" => Ok(("0.2.0", CORDIS_PLUGIN_WIT_V0_2_0)),
+        "0.1.0" => Ok(("0.1.0", CORDIS_PLUGIN_WIT_V0_1_0)),
+        other => Err(format!(
+            "unsupported WIT contract version \"{other}\" (valid versions: {})",
+            SUPPORTED_WIT_VERSIONS.join(", ")
+        )),
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
@@ -13,7 +41,7 @@ mod native {
     use cordis_package_wasm::{WasmPluginManifest, encode_postcard};
     use serde::Serialize;
 
-    use super::CORDIS_PLUGIN_WIT;
+    use super::resolve_wit_contract;
     use crate::cli::{
         ManifestCompileOptions, ManifestInspectOptions, ManifestValidateOptions, SchemaOptions,
         WitOptions,
@@ -24,6 +52,8 @@ mod native {
     /// Result returned by [`run_wit`].
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct WitExportOutput {
+        pub version: String,
+        pub content: &'static str,
         pub out_path: Option<PathBuf>,
         pub bytes_written: usize,
     }
@@ -65,6 +95,7 @@ mod native {
 
     /// Exports the embedded `cordis-plugin.wit` contract either to `options.out_path` or stdout.
     pub fn run_wit(options: &WitOptions) -> Result<WitExportOutput, String> {
+        let (version, content) = resolve_wit_contract(&options.version)?;
         match options.out_path.as_deref() {
             Some(raw_out) => {
                 let out_path = PathBuf::from(raw_out);
@@ -76,20 +107,24 @@ mod native {
                         )
                     })?;
                 }
-                std::fs::write(&out_path, CORDIS_PLUGIN_WIT).map_err(|err| {
+                std::fs::write(&out_path, content).map_err(|err| {
                     format!(
                         "failed to write WIT contract to {}: {err}",
                         out_path.display()
                     )
                 })?;
                 Ok(WitExportOutput {
+                    version: version.to_string(),
+                    content,
                     out_path: Some(out_path),
-                    bytes_written: CORDIS_PLUGIN_WIT.len(),
+                    bytes_written: content.len(),
                 })
             }
             None => Ok(WitExportOutput {
+                version: version.to_string(),
+                content,
                 out_path: None,
-                bytes_written: CORDIS_PLUGIN_WIT.len(),
+                bytes_written: content.len(),
             }),
         }
     }

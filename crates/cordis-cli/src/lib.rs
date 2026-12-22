@@ -58,7 +58,7 @@ pub use builder::{
     compile_watch_ignore_matcher, detect_plugin_toolchain, load_plugin_builds_from_file,
     matches_source_watch_path, matches_source_watch_path_for_toolchain,
     matches_source_watch_path_with_filters, missing_toolchain_hint, normalize_watch_extension,
-    preset_build_command, preset_watch_extensions, preset_watch_filenames,
+    preset_build_command, preset_build_steps, preset_watch_extensions, preset_watch_filenames,
     resolve_dev_signing_session, resolve_plugin_builds, resolve_plugin_toolchain, run_build,
     run_dev, source_watch_filter, try_source_watch_filter, try_source_watch_filter_for_preset,
     validate_rust_plugin_source,
@@ -81,9 +81,10 @@ pub use completions::{SUPPORTED_SHELLS, Shell, generate_completions};
 #[cfg(feature = "runtime")]
 pub use config::{
     DEFAULT_CONFIG_PATH, DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_DEV_HMR_PORT, DEFAULT_WASM_BUILD_TARGET,
-    DaemonConfig, EXIT_CODE_FATAL, EXIT_CODE_RELOAD, EnvLoadOptions, PluginBuildConfig,
-    PluginBuildConfigError, PluginPolicyError, PluginToolchain, SignalKind,
-    WASM_MANIFEST_SIDECAR_EXT, WorkerConfig, extract_plugin_builds, validate_wasm_plugin_path,
+    DEFAULT_WIT_WORLD, DaemonConfig, EXIT_CODE_FATAL, EXIT_CODE_RELOAD, EnvLoadOptions,
+    PluginBuildConfig, PluginBuildConfigError, PluginPolicyError, PluginToolchain,
+    SUPPORTED_WIT_WORLDS, SignalKind, WASM_MANIFEST_SIDECAR_EXT, WorkerConfig,
+    extract_plugin_builds, validate_wasm_plugin_path, validate_wit_world,
 };
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use config::{find_wasm_sidecar_manifest, load_wasm_manifest_file};
@@ -138,7 +139,10 @@ pub use suggest::{edit_distance, find_closest_match};
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use supervisor::{Supervisor, SupervisorOutcome, WORKER_IPC_FLAG, WorkerLaunchSpec};
 #[cfg(feature = "runtime")]
-pub use tooling_cli::CORDIS_PLUGIN_WIT;
+pub use tooling_cli::{
+    CORDIS_PLUGIN_WIT, CORDIS_PLUGIN_WIT_V0_1_0, CORDIS_PLUGIN_WIT_V0_2_0, DEFAULT_WIT_VERSION,
+    SUPPORTED_WIT_VERSIONS, resolve_wit_contract,
+};
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use tooling_cli::{
     ManifestCompileOutput, ManifestInspectOutput, ManifestValidateOutput, SchemaExportOutput,

@@ -645,8 +645,8 @@ async fn dev_hmr_surfaces_runtime_init_and_abi_failures_with_rollback_and_post_r
     let wasm_v1 = build_static_component_wasm(&encode_postcard(&RevPayload { rev: 1 }).unwrap());
     let wasm_v2 = build_static_component_wasm(&encode_postcard(&RevPayload { rev: 2 }).unwrap());
     let wasm_trap = build_trapping_init_component_wasm();
-    // Valid WASM magic header (passes atomic_write_wasm), but core module missing component ABI.
-    let wasm_bad_abi: &[u8] = b"\0asm\x01\x00\x00\x00";
+    // Valid Component Model header (passes atomic_write_wasm), but empty component missing Cordis lifecycle ABI.
+    let wasm_bad_abi: &[u8] = b"\0asm\x0d\x00\x01\x00";
 
     std::fs::write(plugin_dir.join("v1.wasm"), &wasm_v1).unwrap();
     std::fs::write(plugin_dir.join("v2.wasm"), &wasm_v2).unwrap();

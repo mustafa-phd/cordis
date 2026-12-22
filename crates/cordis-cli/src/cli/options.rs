@@ -6,6 +6,7 @@ use cordis_package_wasm::WasmResourceProfile;
 use super::types::{GraphFormat, ScaffoldActionOptions};
 use crate::config::{
     DEFAULT_WASM_BUILD_TARGET, EnvLoadOptions, WorkerConfig, validate_log_rotate_spec,
+    validate_wit_world,
 };
 use crate::{
     Argv, CliSyntaxError, CommandHandle, OptionConfig, ParamType, SUPPORTED_SHELLS, Shell, Value,
@@ -290,6 +291,12 @@ pub(super) fn register_build_target_options(cmd: &CommandHandle) {
         OptionConfig::default(),
     )
     .expect("--target option should register");
+    cmd.option(
+        "--world [world:string]",
+        "WIT world to target for polyglot presets (plugin, plugin-with-schema; defaults to plugin)",
+        OptionConfig::default(),
+    )
+    .expect("--world option should register");
 }
 
 pub(super) fn register_jobs_option(cmd: &CommandHandle, description: &str) {
@@ -500,7 +507,9 @@ pub(super) fn extract_wasm_paths(opt: &Value, out: &mut Vec<String>) -> Result<(
     extract_raw_string_list(opt, "--wasm requires a .wasm plugin path", out)
 }
 
-pub(super) fn extract_build_flags(argv: &Argv) -> Result<(bool, String, Option<usize>), String> {
+pub(super) fn extract_build_flags(
+    argv: &Argv,
+) -> Result<(bool, String, Option<String>, Option<usize>), String> {
     let release = argv
         .options
         .get("release")
@@ -511,9 +520,19 @@ pub(super) fn extract_build_flags(argv: &Argv) -> Result<(bool, String, Option<u
         Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
         Some(_) => return Err("--target requires a non-empty target triple".to_string()),
     };
+    let world = match argv.options.get("world") {
+        None => None,
+        Some(Value::String(s)) => Some(validate_wit_world(s)?.to_string()),
+        Some(_) => {
+            return Err(
+                "--world requires a WIT world name (expected one of: plugin, plugin-with-schema)"
+                    .to_string(),
+            );
+        }
+    };
     let jobs = extract_posint_option(argv, "jobs", "--jobs")?
         .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
-    Ok((release, target, jobs))
+    Ok((release, target, world, jobs))
 }
 
 pub(super) fn extract_worker_config(

@@ -24,8 +24,8 @@ pub use dev::{DevBuildEvent, DevWatchCoordinator, resolve_dev_signing_session, r
 #[cfg(feature = "hmr")]
 pub use hmr::{DevHmrServer, dev_build_event_to_reload_event};
 pub use toolchain::{
-    detect_plugin_toolchain, missing_toolchain_hint, preset_build_command, preset_watch_extensions,
-    preset_watch_filenames, resolve_plugin_toolchain,
+    detect_plugin_toolchain, missing_toolchain_hint, preset_build_command, preset_build_steps,
+    preset_watch_extensions, preset_watch_filenames, resolve_plugin_toolchain,
 };
 pub use types::{
     BuildError, BuildRunOptions, BuildSummary, PluginBuildOutcome, PluginBuildSuccess,

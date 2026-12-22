@@ -264,6 +264,7 @@ fn extract_plugin_builds_validates_wasm_only_and_rejects_shell_strings() {
         id: Some("native".to_string()),
         source: "./src".to_string(),
         toolchain: None,
+        world: None,
         sign_key: None,
         watch: Vec::new(),
         watch_ignore: Vec::new(),
