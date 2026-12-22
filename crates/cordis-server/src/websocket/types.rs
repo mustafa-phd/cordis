@@ -12,6 +12,9 @@ pub(super) static NEXT_WS_ID: AtomicU64 = AtomicU64::new(1);
 /// Default bounded outbound data queue capacity per WebSocket connection.
 pub const DEFAULT_WS_SEND_QUEUE_CAPACITY: usize = 256;
 
+/// Default bounded inbound message queue capacity per WebSocket connection.
+pub const DEFAULT_WS_RECV_QUEUE_CAPACITY: usize = 256;
+
 /// Runtime configuration for accepted WebSocket connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WsConfig {
@@ -27,6 +30,9 @@ pub struct WsConfig {
     /// Bounded outbound data queue capacity per connection (`0` clamps to `1`).
     /// Defaults to [`DEFAULT_WS_SEND_QUEUE_CAPACITY`] (`256`).
     pub send_queue_capacity: usize,
+    /// Bounded inbound message queue capacity per connection (`0` clamps to `1`).
+    /// Defaults to [`DEFAULT_WS_RECV_QUEUE_CAPACITY`] (`256`).
+    pub recv_queue_capacity: usize,
 }
 
 impl Default for WsConfig {
@@ -36,11 +42,14 @@ impl Default for WsConfig {
             heartbeat_interval_ms: None,
             heartbeat_timeout_ms: None,
             send_queue_capacity: DEFAULT_WS_SEND_QUEUE_CAPACITY,
+            recv_queue_capacity: DEFAULT_WS_RECV_QUEUE_CAPACITY,
         }
     }
 }
 
-/// Error returned by [`ServerWebSocket::try_send_text`] and [`ServerWebSocket::try_send_binary`].
+/// Error returned by [`ServerWebSocket::try_send_text`], [`ServerWebSocket::try_send_binary`],
+/// [`ServerWebSocket::send_async`], [`ServerWebSocket::send_text_async`], and
+/// [`ServerWebSocket::send_binary_async`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WsSendError {
     /// The WebSocket is not open (closing or closed).
@@ -109,26 +118,44 @@ pub(super) struct WsInner {
     pub(super) closed_notify: Notify,
     pub(super) data_tx: mpsc::Sender<WsDataCommand>,
     pub(super) ctrl_tx: mpsc::UnboundedSender<WsControlCommand>,
+    pub(super) in_tx: Mutex<Option<mpsc::Sender<WsMessage>>>,
+    pub(super) in_rx: tokio::sync::Mutex<mpsc::Receiver<WsMessage>>,
     pub(super) message_listeners: Mutex<Arc<[MessageListener]>>,
     pub(super) close_state: Mutex<CloseState>,
     pub(super) error_listeners: Mutex<Vec<ErrorListener>>,
 }
 
 impl WsInner {
-    pub(super) fn emit_message(&self, msg: WsMessage) {
+    /// Dispatches `msg` to registered `on_message` listeners if any exist.
+    /// Returns `None` when consumed by listeners, or `Some(msg)` when no listeners are registered.
+    pub(super) fn dispatch_to_listeners(&self, msg: WsMessage) -> Option<WsMessage> {
         let listeners = Arc::clone(&lock(&self.message_listeners));
         let Some((last, rest)) = listeners.split_last() else {
-            return;
+            return Some(msg);
         };
         for cb in rest {
             let _ = catch_unwind(AssertUnwindSafe(|| cb(msg.clone())));
         }
         let _ = catch_unwind(AssertUnwindSafe(|| last(msg)));
+        None
+    }
+
+    pub(super) fn emit_message(&self, msg: WsMessage) {
+        let _ = self.dispatch_to_listeners(msg);
+    }
+
+    pub(super) fn inbound_sender(&self) -> Option<mpsc::Sender<WsMessage>> {
+        lock(&self.in_tx).clone()
+    }
+
+    pub(super) fn close_inbound(&self) {
+        let _ = lock(&self.in_tx).take();
     }
 
     pub(super) fn emit_close(&self, code: Option<u16>, reason: String) {
         self.ready_state
             .store(WsReadyState::Closed as u8, Ordering::SeqCst);
+        self.close_inbound();
         self.closed_notify.notify_waiters();
         let listeners = {
             let mut state = lock(&self.close_state);
@@ -228,6 +255,59 @@ impl ServerWebSocket {
         }
     }
 
+    async fn send_data_async(&self, cmd: WsDataCommand) -> Result<(), WsSendError> {
+        let notified = self.inner.closed_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.ready_state() != WsReadyState::Open {
+            return Err(WsSendError::Closed);
+        }
+        tokio::select! {
+            biased;
+            _ = &mut notified => Err(WsSendError::Closed),
+            res = self.inner.data_tx.send(cmd) => res.map_err(|_| WsSendError::Closed),
+        }
+    }
+
+    /// Asynchronously sends a WebSocket message (text or binary), awaiting outbound queue
+    /// capacity under backpressure instead of terminating the connection.
+    ///
+    /// Returns [`WsSendError::Closed`] if the connection is not open or closes while waiting.
+    pub async fn send_async(&self, msg: WsMessage) -> Result<(), WsSendError> {
+        let cmd = match msg {
+            WsMessage::Text(t) => WsDataCommand::Text(t),
+            WsMessage::Binary(b) => WsDataCommand::Binary(b),
+        };
+        self.send_data_async(cmd).await
+    }
+
+    /// Asynchronously sends a UTF-8 text frame, awaiting outbound queue capacity under
+    /// backpressure instead of terminating the connection.
+    ///
+    /// Returns [`WsSendError::Closed`] if the connection is not open or closes while waiting.
+    pub async fn send_text_async(&self, text: impl Into<String>) -> Result<(), WsSendError> {
+        self.send_data_async(WsDataCommand::Text(text.into())).await
+    }
+
+    /// Asynchronously sends a binary frame, awaiting outbound queue capacity under
+    /// backpressure instead of terminating the connection.
+    ///
+    /// Returns [`WsSendError::Closed`] if the connection is not open or closes while waiting.
+    pub async fn send_binary_async(&self, data: impl Into<Vec<u8>>) -> Result<(), WsSendError> {
+        self.send_data_async(WsDataCommand::Binary(data.into()))
+            .await
+    }
+
+    /// Receives the next inbound WebSocket message from the bounded receive queue.
+    ///
+    /// Returns `None` once the connection closes and all buffered messages have been drained.
+    /// When `on_message` listeners are registered, inbound frames are dispatched to those
+    /// listeners instead of being enqueued for `recv()`.
+    pub async fn recv(&self) -> Option<WsMessage> {
+        let mut guard = self.inner.in_rx.lock().await;
+        guard.recv().await
+    }
+
     /// Initiates a WebSocket close handshake with optional RFC 6455 close `code` and `reason`.
     pub fn close(&self, code: Option<u16>, reason: Option<String>) {
         if self
@@ -319,6 +399,7 @@ impl ServerWebSocket {
     ) {
         let (data_tx, data_rx) = mpsc::channel(capacity.max(1));
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+        let (in_tx, in_rx) = mpsc::channel(DEFAULT_WS_RECV_QUEUE_CAPACITY);
         let inner = Arc::new(WsInner {
             id: NEXT_WS_ID.fetch_add(1, Ordering::Relaxed),
             protocol: None,
@@ -328,6 +409,8 @@ impl ServerWebSocket {
             closed_notify: Notify::new(),
             data_tx,
             ctrl_tx,
+            in_tx: Mutex::new(Some(in_tx)),
+            in_rx: tokio::sync::Mutex::new(in_rx),
             message_listeners: Mutex::new(Arc::from([])),
             close_state: Mutex::new(CloseState {
                 closed: None,

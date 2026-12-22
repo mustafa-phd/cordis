@@ -128,7 +128,7 @@ pub use server::{
 pub use tls::{DEFAULT_SERVER_ALPN, build_ntex_tls_server_config, pq_crypto_provider};
 #[cfg(not(target_arch = "wasm32"))]
 pub use websocket::{
-    DEFAULT_WS_SEND_QUEUE_CAPACITY, ServerWebSocket, WsAssembleError, WsConfig, WsMessage,
-    WsMessageAssembler, WsReadyState, WsSendError, format_upgrade_rejection,
-    sanitize_ws_accept_headers,
+    DEFAULT_WS_RECV_QUEUE_CAPACITY, DEFAULT_WS_SEND_QUEUE_CAPACITY, ServerWebSocket,
+    WsAssembleError, WsConfig, WsMessage, WsMessageAssembler, WsReadyState, WsSendError,
+    format_upgrade_rejection, sanitize_ws_accept_headers,
 };

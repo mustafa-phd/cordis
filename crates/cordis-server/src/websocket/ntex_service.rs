@@ -24,7 +24,7 @@ use crate::protocol::WsAcceptOptions;
 use super::assembler::{WsAssembleError, WsMessageAssembler};
 use super::types::{
     CloseState, NEXT_WS_ID, ServerWebSocket, WsConfig, WsControlCommand, WsDataCommand, WsInner,
-    WsReadyState,
+    WsMessage, WsReadyState,
 };
 use super::upgrade::{sanitize_ws_accept_headers, write_upgrade_rejection};
 
@@ -37,6 +37,12 @@ struct WsConnState {
 struct WsFrameService {
     inner: Arc<WsInner>,
     assembler: RefCell<WsMessageAssembler>,
+}
+
+impl Drop for WsFrameService {
+    fn drop(&mut self) {
+        self.inner.close_inbound();
+    }
 }
 
 impl WsFrameService {
@@ -57,7 +63,27 @@ impl WsFrameService {
         None
     }
 
-    fn handle_frame(
+    async fn deliver_message(&self, msg: WsMessage) {
+        let Some(msg) = self.inner.dispatch_to_listeners(msg) else {
+            return;
+        };
+        let Some(tx) = self.inner.inbound_sender() else {
+            return;
+        };
+        let notified = self.inner.closed_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.inner.ready_state.load(Ordering::SeqCst) != WsReadyState::Open as u8 {
+            return;
+        }
+        tokio::select! {
+            biased;
+            _ = &mut notified => {}
+            _ = tx.send(msg) => {}
+        }
+    }
+
+    async fn handle_frame(
         &self,
         frame: Frame,
         conn: &WsConnState,
@@ -67,7 +93,7 @@ impl WsFrameService {
                 let res = self.assembler.borrow_mut().push_text_bytes(bytes);
                 match res {
                     Ok(msg) => {
-                        self.inner.emit_message(msg);
+                        self.deliver_message(msg).await;
                         Ok(None)
                     }
                     Err(WsAssembleError::PayloadTooLarge) => Ok(self.reject_oversized(conn)),
@@ -77,7 +103,7 @@ impl WsFrameService {
                 let res = self.assembler.borrow_mut().push_binary_bytes(bytes);
                 match res {
                     Ok(msg) => {
-                        self.inner.emit_message(msg);
+                        self.deliver_message(msg).await;
                         Ok(None)
                     }
                     Err(WsAssembleError::PayloadTooLarge) => Ok(self.reject_oversized(conn)),
@@ -87,7 +113,7 @@ impl WsFrameService {
                 let res = self.assembler.borrow_mut().push_continuation(item);
                 match res {
                     Ok(Some(msg)) => {
-                        self.inner.emit_message(msg);
+                        self.deliver_message(msg).await;
                         Ok(None)
                     }
                     Ok(None) => Ok(None),
@@ -140,7 +166,7 @@ impl Service<WsConnState, DispatchItem<WsCodec>> for WsFrameService {
     ) -> Result<Self::Res, Self::Error> {
         let conn = ctx.st();
         match item {
-            DispatchItem::Item(frame) => self.handle_frame(frame, conn),
+            DispatchItem::Item(frame) => self.handle_frame(frame, conn).await,
             DispatchItem::Control(_) | DispatchItem::Stop(Reason::Io(None)) => Ok(None),
             DispatchItem::Stop(Reason::Service) => Ok(Some(Message::Close(Some(CloseReason {
                 code: CloseCode::Away,
@@ -485,8 +511,10 @@ pub(crate) async fn accept_ntex_websocket_with_shutdown(
     let io_ref = io.get_ref();
 
     let queue_capacity = config.send_queue_capacity.max(1);
+    let recv_capacity = config.recv_queue_capacity.max(1);
     let (data_tx, data_rx) = mpsc::channel::<WsDataCommand>(queue_capacity);
     let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<WsControlCommand>();
+    let (in_tx, in_rx) = mpsc::channel::<WsMessage>(recv_capacity);
     let (ready_tx, ready_rx) = oneshot::channel::<Result<ServerWebSocket, ServerError>>();
 
     let inner = Arc::new(WsInner {
@@ -498,6 +526,8 @@ pub(crate) async fn accept_ntex_websocket_with_shutdown(
         closed_notify: Notify::new(),
         data_tx,
         ctrl_tx,
+        in_tx: Mutex::new(Some(in_tx)),
+        in_rx: tokio::sync::Mutex::new(in_rx),
         message_listeners: Mutex::new(Arc::from([])),
         close_state: Mutex::new(CloseState {
             closed: None,
@@ -539,6 +569,7 @@ pub(crate) async fn accept_ntex_websocket_with_shutdown(
     };
 
     let dispatcher = Dispatcher::new(io, ws_codec.clone(), Pipeline::new(conn_state, service))
+        .max_inflight(1)
         .keepalive_timeout(Seconds::ZERO)
         .skip_first_frame_timeout();
     let close_guard = CloseOnDrop::new(io_ref, ws_codec, Arc::clone(&inner), dispatcher);
