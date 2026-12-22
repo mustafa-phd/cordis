@@ -31,7 +31,7 @@ overflow-checks = true
 panic = "unwind"
 
 [workspace.dependencies]
-blake3 = { version = "1.8.9", default-features = false, features = ["pure"] }
+blake3 = { version = "1.8.9", default-features = false }
 brotli = { version = "9", default-features = false, features = ["std"] }
 bytes = "1"
 cordis-guest = { path = "crates/cordis-guest", default-features = false }
@@ -59,7 +59,6 @@ wasmtime = { version = "51.0.2", default-features = false, features = [
   "cranelift",
   "component-model",
   "async",
-  "wat",
   "runtime",
   "std",
   "pooling-allocator",
