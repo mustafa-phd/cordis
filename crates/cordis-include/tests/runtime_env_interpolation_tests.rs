@@ -575,3 +575,604 @@ async fn include_prevalidates_wasm_path_resolved_from_env_placeholder() {
     include.dispose().await.unwrap();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn include_create_and_update_interpolate_env_and_persist_placeholders_secret_safely() {
+    let yaml = r#"- id: svc-1
+  name: capture
+  config:
+    token: "${BASE_TOKEN}"
+"#;
+    let fs = memory_fs_with_files(vec![("cordis.yml", yaml)]);
+
+    let captured: Arc<Mutex<Vec<(String, ConfigValue)>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_ref = Arc::clone(&captured);
+    let components = ComponentMap::new();
+    components.register(
+        "capture",
+        Component::with_config::<ConfigValue, _>(move |_ctx, decl| {
+            let id = decl.spec_id().unwrap_or_default().to_owned();
+            let cfg = decl.get("config").cloned().unwrap_or(ConfigValue::Null);
+            captured_ref.lock().unwrap().push((id, cfg));
+            Ok(EffectOutput::None)
+        })
+        .with_name("capture"),
+    );
+
+    let env = Arc::new(HashMap::from([
+        ("BASE_TOKEN".to_owned(), "secret-base-1".to_owned()),
+        ("CREATE_TOKEN".to_owned(), "secret-create-2".to_owned()),
+        ("NESTED_SECRET".to_owned(), "secret-nested-3".to_owned()),
+        ("UPDATE_TOKEN".to_owned(), "secret-update-4".to_owned()),
+    ]));
+
+    let ctx = Context::new();
+    let include = Include::start(
+        ctx.clone(),
+        fs.clone(),
+        IncludeConfig {
+            path: "memory:///cordis.yml".to_owned(),
+            watch: false,
+            ..IncludeConfig::default()
+        }
+        .with_env(env),
+        components,
+    )
+    .await
+    .expect("Include::start should succeed");
+    include.settle().await.unwrap();
+
+    // Incremental create with `${VAR}`, `${VAR:-default}`, `$${LITERAL}`, nested object/array,
+    // `!!raw`, and `!!js` must interpolate immediately before flush().
+    include
+        .create(
+            "svc-2",
+            vec![
+                (
+                    "name".to_owned(),
+                    ChangeValue::Set(ConfigValue::String("capture".into())),
+                ),
+                (
+                    "config".to_owned(),
+                    ChangeValue::Set(ConfigValue::object(vec![
+                        (
+                            "token".to_owned(),
+                            ConfigValue::String("${CREATE_TOKEN}".into()),
+                        ),
+                        (
+                            "endpoint".to_owned(),
+                            ConfigValue::String("https://${HOST:-fallback.local}:443".into()),
+                        ),
+                        (
+                            "literal".to_owned(),
+                            ConfigValue::String("$${CREATE_TOKEN}".into()),
+                        ),
+                        (
+                            "nested".to_owned(),
+                            ConfigValue::object(vec![(
+                                "items".to_owned(),
+                                ConfigValue::Array(vec![ConfigValue::String(
+                                    "bearer ${NESTED_SECRET}".into(),
+                                )]),
+                            )]),
+                        ),
+                        (
+                            "raw_block".to_owned(),
+                            ConfigValue::RawValue(Box::new(ConfigValue::String(
+                                "${UNRESOLVED_RAW}".into(),
+                            ))),
+                        ),
+                        (
+                            "expr_block".to_owned(),
+                            ConfigValue::JsExpr("ctx.env.CREATE_TOKEN".into()),
+                        ),
+                    ])),
+                ),
+            ],
+            ParentTarget::Root,
+            None,
+        )
+        .expect("Include::create should interpolate env vars");
+
+    // Incremental update on existing entry must also interpolate immediately before flush().
+    include
+        .update(
+            "svc-1",
+            vec![(
+                "config".to_owned(),
+                ChangeValue::Set(ConfigValue::object(vec![
+                    (
+                        "token".to_owned(),
+                        ConfigValue::String("${UPDATE_TOKEN}".into()),
+                    ),
+                    (
+                        "tags".to_owned(),
+                        ConfigValue::Array(vec![ConfigValue::String("${NESTED_SECRET}".into())]),
+                    ),
+                ])),
+            )],
+            ParentTarget::Unchanged,
+            None,
+        )
+        .expect("Include::update should interpolate env vars");
+
+    // Verify effective_tree() is already interpolated BEFORE flush().
+    let eff_before_flush = include.effective_tree();
+    let svc1_cfg = eff_before_flush
+        .iter()
+        .find(|e| e.spec_id() == Some("svc-1"))
+        .unwrap()
+        .get("config")
+        .unwrap();
+    assert_eq!(
+        svc1_cfg.get("token"),
+        Some(&ConfigValue::String("secret-update-4".into()))
+    );
+    assert_eq!(
+        svc1_cfg.get("tags"),
+        Some(&ConfigValue::Array(vec![ConfigValue::String(
+            "secret-nested-3".into()
+        )]))
+    );
+
+    let svc2_cfg = eff_before_flush
+        .iter()
+        .find(|e| e.spec_id() == Some("svc-2"))
+        .unwrap()
+        .get("config")
+        .unwrap();
+    assert_eq!(
+        svc2_cfg.get("token"),
+        Some(&ConfigValue::String("secret-create-2".into()))
+    );
+    assert_eq!(
+        svc2_cfg.get("endpoint"),
+        Some(&ConfigValue::String("https://fallback.local:443".into()))
+    );
+    assert_eq!(
+        svc2_cfg.get("literal"),
+        Some(&ConfigValue::String("${CREATE_TOKEN}".into()))
+    );
+    assert_eq!(
+        svc2_cfg.get("nested").unwrap().get("items"),
+        Some(&ConfigValue::Array(vec![ConfigValue::String(
+            "bearer secret-nested-3".into()
+        )]))
+    );
+    assert_eq!(
+        svc2_cfg.get("raw_block"),
+        Some(&ConfigValue::RawValue(Box::new(ConfigValue::String(
+            "${UNRESOLVED_RAW}".into()
+        ))))
+    );
+    assert_eq!(
+        svc2_cfg.get("expr_block"),
+        Some(&ConfigValue::JsExpr("ctx.env.CREATE_TOKEN".into()))
+    );
+
+    // Let live components observe the incremental actions before flush().
+    ctx.tick().await;
+    let seen_before_flush = captured.lock().unwrap().clone();
+    assert!(
+        seen_before_flush.iter().any(|(id, cfg)| id == "svc-2"
+            && cfg.get("token") == Some(&ConfigValue::String("secret-create-2".into()))),
+        "live component must receive resolved secret on incremental create before flush: {seen_before_flush:?}"
+    );
+    assert!(
+        seen_before_flush.iter().any(|(id, cfg)| id == "svc-1"
+            && cfg.get("token") == Some(&ConfigValue::String("secret-update-4".into()))),
+        "live component must receive resolved secret on incremental update before flush: {seen_before_flush:?}"
+    );
+
+    // Flush to disk and confirm raw placeholders are persisted without leaking secrets.
+    include
+        .flush()
+        .await
+        .expect("flush should persist raw placeholders");
+    let saved = fs
+        .file(PathInput::from("memory:///cordis.yml"))
+        .unwrap()
+        .text(None)
+        .await
+        .unwrap();
+    assert!(saved.contains("${CREATE_TOKEN}"), "saved: {saved}");
+    assert!(saved.contains("${NESTED_SECRET}"), "saved: {saved}");
+    assert!(saved.contains("${UPDATE_TOKEN}"), "saved: {saved}");
+    assert!(saved.contains("${HOST:-fallback.local}"), "saved: {saved}");
+    assert!(saved.contains("$${CREATE_TOKEN}"), "saved: {saved}");
+    for secret in [
+        "secret-base-1",
+        "secret-create-2",
+        "secret-nested-3",
+        "secret-update-4",
+    ] {
+        assert!(
+            !saved.contains(secret),
+            "saved config must never leak resolved secret {secret}: {saved}"
+        );
+    }
+
+    // Effective tree still holds resolved values after flush().
+    let eff_after_flush = include.effective_tree();
+    assert_eq!(
+        eff_after_flush
+            .iter()
+            .find(|e| e.spec_id() == Some("svc-2"))
+            .unwrap()
+            .get("config")
+            .unwrap()
+            .get("token"),
+        Some(&ConfigValue::String("secret-create-2".into()))
+    );
+
+    include.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn include_create_and_update_reject_unresolved_env_without_mutating_state_or_leaking_secrets()
+{
+    let yaml = r#"- id: svc-1
+  name: capture
+  config:
+    token: "${KNOWN_SECRET}"
+"#;
+    let fs = memory_fs_with_files(vec![("cordis.yml", yaml)]);
+
+    let spawn_count = Arc::new(AtomicUsize::new(0));
+    let spawn_count_ref = Arc::clone(&spawn_count);
+    let components = ComponentMap::new();
+    components.register(
+        "capture",
+        Component::with_config::<ConfigValue, _>(move |_ctx, _decl| {
+            spawn_count_ref.fetch_add(1, Ordering::SeqCst);
+            Ok(EffectOutput::None)
+        })
+        .with_name("capture"),
+    );
+
+    let env = Arc::new(HashMap::from([(
+        "KNOWN_SECRET".to_owned(),
+        "super-secret-do-not-leak".to_owned(),
+    )]));
+
+    let include = Include::start(
+        Context::new(),
+        fs.clone(),
+        IncludeConfig {
+            path: "memory:///cordis.yml".to_owned(),
+            watch: false,
+            ..IncludeConfig::default()
+        }
+        .with_env(env),
+        components,
+    )
+    .await
+    .expect("Include::start should succeed");
+    include.settle().await.unwrap();
+    let tree_before = include.effective_tree();
+    assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
+
+    // 1. Unresolved placeholder in nested create value must fail immediately.
+    let create_err = include
+        .create(
+            "svc-bad",
+            vec![
+                (
+                    "name".to_owned(),
+                    ChangeValue::Set(ConfigValue::String("capture".into())),
+                ),
+                (
+                    "config".to_owned(),
+                    ChangeValue::Set(ConfigValue::object(vec![
+                        (
+                            "ok".to_owned(),
+                            ConfigValue::String("${KNOWN_SECRET}".into()),
+                        ),
+                        (
+                            "nested".to_owned(),
+                            ConfigValue::object(vec![(
+                                "items".to_owned(),
+                                ConfigValue::Array(vec![ConfigValue::String(
+                                    "${MISSING_CREATE_VAR}".into(),
+                                )]),
+                            )]),
+                        ),
+                    ])),
+                ),
+            ],
+            ParentTarget::Root,
+            None,
+        )
+        .expect_err("create with missing env var must fail");
+
+    match &create_err {
+        IncludeError::LoadReconcile(LoadReconcileError::EnvInterpolation(issues)) => {
+            assert_eq!(issues.len(), 1);
+            assert_eq!(issues[0].key, "MISSING_CREATE_VAR");
+            assert_eq!(
+                issues[0].path,
+                vec![
+                    PathSegment::Key("config".into()),
+                    PathSegment::Key("nested".into()),
+                    PathSegment::Key("items".into()),
+                    PathSegment::Index(0),
+                ]
+            );
+        }
+        other => panic!("expected EnvInterpolation error, got {other:?}"),
+    }
+    assert!(
+        !create_err.to_string().contains("super-secret-do-not-leak"),
+        "error must not leak resolved secrets: {create_err}"
+    );
+    assert_eq!(include.effective_tree(), tree_before);
+    assert!(!include.has_pending_write());
+    assert!(include.engine_snapshot().2.is_empty());
+    assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
+
+    // 2. Unresolved placeholder in update must also fail immediately without mutating state.
+    let update_err = include
+        .update(
+            "svc-1",
+            vec![(
+                "config".to_owned(),
+                ChangeValue::Set(ConfigValue::object(vec![
+                    (
+                        "ok".to_owned(),
+                        ConfigValue::String("${KNOWN_SECRET}".into()),
+                    ),
+                    (
+                        "missing".to_owned(),
+                        ConfigValue::String("${MISSING_UPDATE_VAR:?token required}".into()),
+                    ),
+                ])),
+            )],
+            ParentTarget::Unchanged,
+            None,
+        )
+        .expect_err("update with missing env var must fail");
+
+    match &update_err {
+        IncludeError::LoadReconcile(LoadReconcileError::EnvInterpolation(issues)) => {
+            assert_eq!(issues.len(), 1);
+            assert_eq!(issues[0].key, "MISSING_UPDATE_VAR");
+            assert!(issues[0].message.contains("token required"));
+            assert_eq!(
+                issues[0].path,
+                vec![
+                    PathSegment::Key("config".into()),
+                    PathSegment::Key("missing".into()),
+                ]
+            );
+        }
+        other => panic!("expected EnvInterpolation error, got {other:?}"),
+    }
+    assert!(!update_err.to_string().contains("super-secret-do-not-leak"));
+    assert_eq!(include.effective_tree(), tree_before);
+    assert!(!include.has_pending_write());
+    assert!(include.engine_snapshot().2.is_empty());
+
+    // Disk file remains untouched.
+    let saved = fs
+        .file(PathInput::from("memory:///cordis.yml"))
+        .unwrap()
+        .text(None)
+        .await
+        .unwrap();
+    assert_eq!(saved, yaml);
+
+    include.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn include_fallback_rebuild_error_resyncs_active_tree_to_live_group() {
+    let yaml = r#"- id: svc-1
+  name: capture
+  config:
+    token: "${API_TOKEN}"
+- id: g1
+  name: "@cordisjs/group"
+  config: !!raw
+    - id: child-1
+      name: capture
+      config:
+        label: initial
+"#;
+    let fs = memory_fs_with_files(vec![("cordis.yml", yaml)]);
+
+    let components = ComponentMap::new();
+    components.register(
+        "capture",
+        Component::with_config::<ConfigValue, _>(|_ctx, _decl| Ok(EffectOutput::None))
+            .with_name("capture"),
+    );
+
+    let env = Arc::new(HashMap::from([(
+        "API_TOKEN".to_owned(),
+        "live-secret".to_owned(),
+    )]));
+
+    let include = Include::start(
+        Context::new(),
+        fs,
+        IncludeConfig {
+            path: "memory:///cordis.yml".to_owned(),
+            watch: false,
+            ..IncludeConfig::default()
+        }
+        .with_env(env),
+        components,
+    )
+    .await
+    .expect("Include::start should succeed");
+    include.settle().await.unwrap();
+    let tree_before = include.effective_tree();
+
+    // Remove API_TOKEN so a full rebuild_in_memory_locked will fail during interpolate_tree.
+    include.set_env(Arc::new(HashMap::new()));
+
+    // Updating `g1` with a nested member sharing id `"g1"` mutates `active_tree` in place
+    // before `apply_update_existing` hits `IncrementalOutcome::Fallback`.
+    let err = include
+        .update(
+            "g1",
+            vec![(
+                "config".to_owned(),
+                ChangeValue::Set(ConfigValue::RawValue(Box::new(ConfigValue::Array(vec![
+                    ConfigValue::object(vec![
+                        ("id".to_owned(), ConfigValue::String("g1".into())),
+                        ("name".to_owned(), ConfigValue::String("capture".into())),
+                        (
+                            "config".to_owned(),
+                            ConfigValue::object(vec![(
+                                "label".to_owned(),
+                                ConfigValue::String("corrupted-before-fallback".into()),
+                            )]),
+                        ),
+                    ]),
+                ])))),
+            )],
+            ParentTarget::Unchanged,
+            None,
+        )
+        .expect_err("fallback rebuild must fail when API_TOKEN is missing");
+
+    assert!(matches!(
+        err,
+        IncludeError::LoadReconcile(LoadReconcileError::EnvInterpolation(ref issues))
+            if issues.len() == 1 && issues[0].key == "API_TOKEN"
+    ));
+
+    // `active_tree` MUST be resynced to the live group config rather than keeping the partial mutation.
+    assert_eq!(include.effective_tree(), tree_before);
+    assert!(include.engine_snapshot().2.is_empty());
+    assert!(!include.has_pending_write());
+
+    include.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn include_flush_validates_interpolation_before_disk_write_and_restores_journal() {
+    let yaml = r#"- id: svc-1
+  name: capture
+  config:
+    token: "${BASE_TOKEN}"
+"#;
+    let fs = memory_fs_with_files(vec![("cordis.yml", yaml)]);
+
+    let components = ComponentMap::new();
+    components.register(
+        "capture",
+        Component::with_config::<ConfigValue, _>(|_ctx, _decl| Ok(EffectOutput::None))
+            .with_name("capture"),
+    );
+
+    let full_env = Arc::new(HashMap::from([
+        ("BASE_TOKEN".to_owned(), "secret-base".to_owned()),
+        ("NEW_TOKEN".to_owned(), "secret-new".to_owned()),
+    ]));
+
+    let include = Include::start(
+        Context::new(),
+        fs.clone(),
+        IncludeConfig {
+            path: "memory:///cordis.yml".to_owned(),
+            watch: false,
+            ..IncludeConfig::default()
+        }
+        .with_env(Arc::clone(&full_env)),
+        components,
+    )
+    .await
+    .expect("Include::start should succeed");
+    include.settle().await.unwrap();
+
+    let digest_before = include.cached_digest();
+
+    // Create succeeds while NEW_TOKEN is present, storing raw `${NEW_TOKEN}` in the journal.
+    include
+        .create(
+            "svc-2",
+            vec![
+                (
+                    "name".to_owned(),
+                    ChangeValue::Set(ConfigValue::String("capture".into())),
+                ),
+                (
+                    "config".to_owned(),
+                    ChangeValue::Set(ConfigValue::object(vec![(
+                        "token".to_owned(),
+                        ConfigValue::String("${NEW_TOKEN}".into()),
+                    )])),
+                ),
+            ],
+            ParentTarget::Root,
+            None,
+        )
+        .expect("create should succeed with NEW_TOKEN set");
+    assert!(include.has_pending_write());
+
+    // Remove NEW_TOKEN before flush() so pre-write interpolation validation must abort.
+    include.set_env(Arc::new(HashMap::from([(
+        "BASE_TOKEN".to_owned(),
+        "secret-base".to_owned(),
+    )])));
+
+    let flush_err = include
+        .flush()
+        .await
+        .expect_err("flush must fail before writing to disk when NEW_TOKEN is missing");
+    assert!(matches!(
+        flush_err,
+        IncludeError::LoadReconcile(LoadReconcileError::EnvInterpolation(ref issues))
+            if issues.len() == 1 && issues[0].key == "NEW_TOKEN"
+    ));
+
+    // Disk file, cached digest, and pending journal batch MUST all be preserved intact.
+    let disk_after_failed_flush = fs
+        .file(PathInput::from("memory:///cordis.yml"))
+        .unwrap()
+        .text(None)
+        .await
+        .unwrap();
+    assert_eq!(disk_after_failed_flush, yaml);
+    assert_eq!(include.cached_digest(), digest_before);
+    assert!(include.has_pending_write());
+    assert!(
+        include.engine_snapshot().2.get("svc-2").is_some(),
+        "journal batch must be restored after pre-flush validation failure"
+    );
+
+    // Restoring NEW_TOKEN allows the preserved journal batch to flush cleanly and secret-safely.
+    include.set_env(full_env);
+    include
+        .flush()
+        .await
+        .expect("flush should succeed once NEW_TOKEN is restored");
+
+    let disk_after_retry = fs
+        .file(PathInput::from("memory:///cordis.yml"))
+        .unwrap()
+        .text(None)
+        .await
+        .unwrap();
+    assert!(
+        disk_after_retry.contains("id: svc-2"),
+        "disk: {disk_after_retry}"
+    );
+    assert!(
+        disk_after_retry.contains("${NEW_TOKEN}"),
+        "disk: {disk_after_retry}"
+    );
+    assert!(
+        !disk_after_retry.contains("secret-new"),
+        "disk: {disk_after_retry}"
+    );
+    assert!(
+        !disk_after_retry.contains("secret-base"),
+        "disk: {disk_after_retry}"
+    );
+    assert!(!include.has_pending_write());
+
+    include.dispose().await.unwrap();
+}

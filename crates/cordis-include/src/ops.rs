@@ -16,6 +16,7 @@ use crate::error::IncludeError;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::host::WasmPluginTable;
 use crate::host::{self, ActiveIsolateMap, ComponentMap, NativeSpecHost, WasmExprEvaluator};
+use crate::io::interpolate_changes;
 use crate::journal::{ChangeValue, Conflict, Journal, JournalRecord, ParentTarget, merge_journal};
 use crate::patch::PatchOptions;
 use crate::state::{
@@ -505,10 +506,15 @@ impl Include {
                 Ok(())
             }
             Some(IncrementalOutcome::Fallback) | None => {
+                let is_fallback = matches!(outcome, Some(IncrementalOutcome::Fallback));
                 let prev_journal = inner.engine.journal().clone();
                 merge_journal(inner.engine.journal_mut(), id, record);
                 if let Err(err) = Self::rebuild_in_memory_locked(inner) {
                     *inner.engine.journal_mut() = prev_journal;
+                    if is_fallback {
+                        let live_tree = inner.host.group().config();
+                        inner.active_tree.rebuild(Arc::new(live_tree));
+                    }
                     return Err(err);
                 }
                 Ok(())
@@ -533,29 +539,22 @@ impl Include {
             let needs_fallback =
                 matches!(inner.engine.journal().get(&id), Some(JournalRecord::Remove))
                     || inner.active_tree.contains(&id);
+            let outcome = if needs_fallback {
+                None
+            } else {
+                let env = inner.engine.env_snapshot();
+                let interpolated = interpolate_changes(&changes, env.as_ref())?;
+                Some(
+                    inner
+                        .active_tree
+                        .apply_upsert(&id, &interpolated, &parent, position),
+                )
+            };
             let record = JournalRecord::Upsert {
                 created: true,
                 parent,
                 position,
                 changes,
-            };
-            let outcome = if needs_fallback {
-                None
-            } else {
-                let JournalRecord::Upsert {
-                    parent,
-                    position,
-                    changes,
-                    ..
-                } = &record
-                else {
-                    unreachable!()
-                };
-                Some(
-                    inner
-                        .active_tree
-                        .apply_upsert(&id, changes, parent, *position),
-                )
             };
             Self::apply_journal_mutation_locked(&mut inner, &id, record, outcome)?;
         }
@@ -581,29 +580,22 @@ impl Include {
                     prev_record,
                     Some(JournalRecord::Upsert { created: true, .. })
                 ) && matches!(&parent, ParentTarget::Group(g) if !inner.active_tree.contains(g)));
+            let outcome = if needs_fallback {
+                None
+            } else {
+                let env = inner.engine.env_snapshot();
+                let interpolated = interpolate_changes(&changes, env.as_ref())?;
+                Some(
+                    inner
+                        .active_tree
+                        .apply_upsert(&id, &interpolated, &parent, position),
+                )
+            };
             let record = JournalRecord::Upsert {
                 created: false,
                 parent,
                 position,
                 changes,
-            };
-            let outcome = if needs_fallback {
-                None
-            } else {
-                let JournalRecord::Upsert {
-                    parent,
-                    position,
-                    changes,
-                    ..
-                } = &record
-                else {
-                    unreachable!()
-                };
-                Some(
-                    inner
-                        .active_tree
-                        .apply_upsert(&id, changes, parent, *position),
-                )
             };
             Self::apply_journal_mutation_locked(&mut inner, &id, record, outcome)?;
         }
