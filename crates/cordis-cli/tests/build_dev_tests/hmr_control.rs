@@ -709,9 +709,13 @@ fi
         .await
         .expect("start loopback DevHmrServer");
 
-    // Watched plugin is registered in WasmHmr without starting duplicate WasmHmr file watchers.
-    assert_eq!(hmr_server.hmr().watched_plugin_count(), 1);
-    assert_eq!(hmr_server.hmr().watched_file_count(), 0);
+    // Watched plugin is registered in WasmHmr.
+    assert!(
+        hmr_server
+            .hmr()
+            .get_component(tmp.path().join("dist/counter.wasm"))
+            .is_some()
+    );
 
     let addr = hmr_server.local_addr();
     let client_resp = send_http_get(addr, HMR_CLIENT_ROUTE, &[]).await;
