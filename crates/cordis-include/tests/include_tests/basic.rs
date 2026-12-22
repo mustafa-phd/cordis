@@ -263,11 +263,24 @@ async fn enforces_wasm_only_plugins_and_structured_js_expr_error() {
         }
     }
 
-    // WASM modules and registered components are allowed.
-    let wasm_handle = include
-        .import_module("./plugin.wasm", Some("memory:///"))
-        .unwrap();
-    assert_eq!(wasm_handle.id, "./plugin.wasm");
+    // Registered components are allowed; unregistered `.wasm` specifiers require `wasm-host`.
+    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+    {
+        let wasm_handle = include
+            .import_module("./plugin.wasm", Some("memory:///"))
+            .unwrap();
+        assert_eq!(wasm_handle.id, "./plugin.wasm");
+    }
+    #[cfg(not(all(feature = "wasm-host", not(target_arch = "wasm32"))))]
+    {
+        let err = include
+            .import_module("./plugin.wasm", Some("memory:///"))
+            .unwrap_err();
+        match err {
+            IncludeError::Host(host_err) => assert_eq!(host_err.code, "WASM_HOST_DISABLED"),
+            other => panic!("expected HostError(WASM_HOST_DISABLED), got {other:?}"),
+        }
+    }
     assert!(include.import_module("demo", None).is_ok());
 
     // !!js without a WASM evaluator returns structured HostError.
@@ -595,4 +608,199 @@ async fn refresh_and_flush_dispose_removed_or_replaced_plugins_eagerly_without_s
     assert_eq!(v2_disposed.load(Ordering::SeqCst), 1);
 
     include.dispose().await.unwrap();
+}
+
+#[cfg(not(all(feature = "wasm-host", not(target_arch = "wasm32"))))]
+#[tokio::test]
+async fn wasm_host_disabled_rejects_unregistered_wasm_across_import_apply_and_spawn() {
+    use cordis_spec::{GROUP_NAME, GroupAction, SpecHostBoundary as _};
+
+    let spawned_sentinel = Arc::new(AtomicUsize::new(0));
+    let spawned_sentinel_cb = Arc::clone(&spawned_sentinel);
+    let components = ComponentMap::new();
+    components.register(
+        "sentinel",
+        Component::with_config::<ConfigValue, _>(move |_ctx, _cfg| {
+            spawned_sentinel_cb.fetch_add(1, Ordering::SeqCst);
+            Ok(EffectOutput::None)
+        })
+        .with_name("sentinel"),
+    );
+    components.register(
+        "registered.wasm",
+        Component::with_config::<ConfigValue, _>(|_ctx, _cfg| Ok(EffectOutput::None))
+            .with_name("registered.wasm"),
+    );
+
+    let ctx = Context::new();
+    let spawner = build_spec_spawner(components.clone());
+    let group = Group::new(ctx.clone(), Arc::clone(&spawner));
+    let mut host = NativeSpecHost::new(group.clone(), components.clone());
+
+    // 1. import_module rejects unregistered `.wasm` (including escaping paths) with WASM_HOST_DISABLED,
+    //    while preserving registered components (even `.wasm`-named), `@cordisjs/group`, and NATIVE_MODULE_REJECTED.
+    for spec in ["./plugin.wasm", "../escape.wasm", "/abs/plugin.wasm"] {
+        let err = host
+            .import_module(spec, Some("file:///workspace/"))
+            .expect_err("unregistered .wasm specifier must fail when wasm-host is disabled");
+        assert_eq!(err.code, "WASM_HOST_DISABLED");
+    }
+    assert!(host.import_module("registered.wasm", None).is_ok());
+    assert!(host.import_module(GROUP_NAME, None).is_ok());
+    let native_err = host
+        .import_module("addon.so", None)
+        .expect_err("native library must still be rejected");
+    assert_eq!(native_err.code, "NATIVE_MODULE_REJECTED");
+
+    // 2. apply_group_actions rejects top-level and nested `@cordisjs/group` `.wasm` entries
+    //    with WASM_HOST_DISABLED BEFORE mutating any sibling/group fibers.
+    let top_level_actions = vec![
+        GroupAction::Create {
+            id: "s1".to_owned(),
+            config: ConfigValue::object(vec![
+                ("id".to_owned(), ConfigValue::String("s1".to_owned())),
+                (
+                    "name".to_owned(),
+                    ConfigValue::String("sentinel".to_owned()),
+                ),
+            ]),
+        },
+        GroupAction::Create {
+            id: "w1".to_owned(),
+            config: ConfigValue::object(vec![
+                ("id".to_owned(), ConfigValue::String("w1".to_owned())),
+                (
+                    "name".to_owned(),
+                    ConfigValue::String("../escape.wasm".to_owned()),
+                ),
+            ]),
+        },
+    ];
+    let err = host
+        .apply_group_actions(&top_level_actions)
+        .expect_err("top-level unregistered .wasm must fail with WASM_HOST_DISABLED");
+    assert_eq!(err.code, "WASM_HOST_DISABLED");
+    assert_eq!(
+        spawned_sentinel.load(Ordering::SeqCst),
+        0,
+        "sibling component must not spawn when apply_group_actions rejects .wasm"
+    );
+    assert!(group.children().is_empty());
+
+    let nested_group_actions = vec![
+        GroupAction::Create {
+            id: "s2".to_owned(),
+            config: ConfigValue::object(vec![
+                ("id".to_owned(), ConfigValue::String("s2".to_owned())),
+                (
+                    "name".to_owned(),
+                    ConfigValue::String("sentinel".to_owned()),
+                ),
+            ]),
+        },
+        GroupAction::Create {
+            id: "g1".to_owned(),
+            config: ConfigValue::object(vec![
+                ("id".to_owned(), ConfigValue::String("g1".to_owned())),
+                (
+                    "name".to_owned(),
+                    ConfigValue::String(GROUP_NAME.to_owned()),
+                ),
+                (
+                    "config".to_owned(),
+                    ConfigValue::Array(vec![ConfigValue::object(vec![
+                        ("id".to_owned(), ConfigValue::String("nested-w".to_owned())),
+                        (
+                            "name".to_owned(),
+                            ConfigValue::String("./nested.wasm".to_owned()),
+                        ),
+                    ])]),
+                ),
+            ]),
+        },
+    ];
+    let err = host
+        .apply_group_actions(&nested_group_actions)
+        .expect_err("nested @cordisjs/group .wasm must fail with WASM_HOST_DISABLED");
+    assert_eq!(err.code, "WASM_HOST_DISABLED");
+    assert_eq!(
+        spawned_sentinel.load(Ordering::SeqCst),
+        0,
+        "sibling component must not spawn when nested group contains .wasm"
+    );
+    assert!(group.children().is_empty());
+
+    // Disabled `.wasm` declarations and registered `.wasm`-named components remain allowed.
+    let disabled_and_registered_actions = vec![
+        GroupAction::Create {
+            id: "w-disabled".to_owned(),
+            config: ConfigValue::object(vec![
+                (
+                    "id".to_owned(),
+                    ConfigValue::String("w-disabled".to_owned()),
+                ),
+                (
+                    "name".to_owned(),
+                    ConfigValue::String("./disabled.wasm".to_owned()),
+                ),
+                ("disabled".to_owned(), ConfigValue::Bool(true)),
+            ]),
+        },
+        GroupAction::Create {
+            id: "w-reg".to_owned(),
+            config: ConfigValue::object(vec![
+                ("id".to_owned(), ConfigValue::String("w-reg".to_owned())),
+                (
+                    "name".to_owned(),
+                    ConfigValue::String("registered.wasm".to_owned()),
+                ),
+            ]),
+        },
+    ];
+    host.apply_group_actions(&disabled_and_registered_actions)
+        .expect("disabled .wasm and registered native component must succeed");
+
+    // 3. Direct spawn_decl_fiber (via SpecSpawner) rejects enabled unregistered `.wasm` with WASM_HOST_DISABLED.
+    let noop_commit: CommitHook = Arc::new(|_fiber, _next| {});
+    let enabled_wasm_decl = ConfigValue::object(vec![
+        ("id".to_owned(), ConfigValue::String("direct-w".to_owned())),
+        (
+            "name".to_owned(),
+            ConfigValue::String("./direct.wasm".to_owned()),
+        ),
+    ]);
+    let spawn_err = match spawner(&ctx, enabled_wasm_decl, Arc::clone(&noop_commit)) {
+        Ok(_) => panic!("direct spawner must reject unregistered .wasm with WASM_HOST_DISABLED"),
+        Err(err) => err,
+    };
+    assert!(
+        spawn_err.to_string().contains("WASM_HOST_DISABLED"),
+        "expected WASM_HOST_DISABLED, got: {spawn_err}"
+    );
+
+    // 4. End-to-end Include::start rejects `.wasm` config with WASM_HOST_DISABLED.
+    let yaml = "- id: s\n  name: sentinel\n- id: w\n  name: ./plugin.wasm\n";
+    let (fs, _mem) = setup_memory_fs(vec![("cordis.yml", yaml)]);
+    let err = match Include::start(
+        Context::new(),
+        fs,
+        IncludeConfig {
+            path: "memory:///cordis.yml".to_owned(),
+            watch: false,
+            ..IncludeConfig::default()
+        },
+        components,
+    )
+    .await
+    {
+        Ok(_) => panic!("Include::start must reject .wasm when wasm-host is disabled"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("WASM_HOST_DISABLED"),
+        "expected WASM_HOST_DISABLED from Include::start, got: {err}"
+    );
+    assert_eq!(spawned_sentinel.load(Ordering::SeqCst), 0);
+
+    group.dispose().await;
 }

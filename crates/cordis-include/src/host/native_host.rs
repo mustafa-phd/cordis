@@ -15,6 +15,8 @@ use cordis_spec::{
 use super::types::{
     ActiveIsolateMap, ComponentMap, WasmExprEvaluator, is_native_dynamic_library, is_wasm_specifier,
 };
+#[cfg(not(all(feature = "wasm-host", not(target_arch = "wasm32"))))]
+use super::types::{decl_name, is_decl_disabled, unwrap_raw};
 #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 use super::wasm_path::resolve_confined_wasm_path;
 #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
@@ -230,6 +232,48 @@ impl NativeSpecHost {
         }
         Ok(())
     }
+
+    #[cfg(not(all(feature = "wasm-host", not(target_arch = "wasm32"))))]
+    fn reject_disabled_wasm_group_actions(&self, actions: &[GroupAction]) -> Result<(), HostError> {
+        for action in actions {
+            match action {
+                GroupAction::Create { config, .. } | GroupAction::Update { config, .. } => {
+                    reject_disabled_wasm_decl(config, &self.components)?;
+                }
+                GroupAction::Remove { .. } => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(all(feature = "wasm-host", not(target_arch = "wasm32"))))]
+fn reject_disabled_wasm_decl(
+    decl: &ConfigValue,
+    components: &ComponentMap,
+) -> Result<(), HostError> {
+    let decl = unwrap_raw(decl);
+    if is_decl_disabled(decl) {
+        return Ok(());
+    }
+    let name = decl_name(decl);
+    if name == GROUP_NAME {
+        if let Some(ConfigValue::Array(items)) = decl.get("config").map(unwrap_raw) {
+            for item in items {
+                reject_disabled_wasm_decl(item, components)?;
+            }
+        }
+        return Ok(());
+    }
+    if is_wasm_specifier(&name) && !components.contains(&name) {
+        return Err(HostError::new(
+            "WASM_HOST_DISABLED",
+            format!(
+                "WASM module `{name}` cannot be loaded because the `wasm-host` feature is disabled on this target"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 impl SpecHostBoundary for NativeSpecHost {
@@ -275,23 +319,7 @@ impl SpecHostBoundary for NativeSpecHost {
             ));
         }
 
-        if specifier == GROUP_NAME
-            || self.components.contains(specifier)
-            || is_wasm_specifier(specifier)
-        {
-            #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
-            if is_wasm_specifier(specifier)
-                && !self.components.contains(specifier)
-                && let Some(ref base_dir) = self.base_dir
-            {
-                let canonical = resolve_confined_wasm_path(specifier, Some(base_dir))
-                    .map_err(|err| HostError::new("WASM_PATH_OUTSIDE_BASE_DIR", err))?;
-                return Ok(ModuleHandle {
-                    id: specifier.to_owned(),
-                    resolved_specifier: canonical.to_string_lossy().into_owned(),
-                });
-            }
-
+        if specifier == GROUP_NAME || self.components.contains(specifier) {
             let resolved_specifier = match base_url {
                 Some(base) if specifier.starts_with("./") || specifier.starts_with("../") => {
                     format!("{base}{specifier}")
@@ -302,6 +330,39 @@ impl SpecHostBoundary for NativeSpecHost {
                 id: specifier.to_owned(),
                 resolved_specifier,
             });
+        }
+
+        if is_wasm_specifier(specifier) {
+            #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+            {
+                if let Some(ref base_dir) = self.base_dir {
+                    let canonical = resolve_confined_wasm_path(specifier, Some(base_dir))
+                        .map_err(|err| HostError::new("WASM_PATH_OUTSIDE_BASE_DIR", err))?;
+                    return Ok(ModuleHandle {
+                        id: specifier.to_owned(),
+                        resolved_specifier: canonical.to_string_lossy().into_owned(),
+                    });
+                }
+
+                let resolved_specifier = match base_url {
+                    Some(base) if specifier.starts_with("./") || specifier.starts_with("../") => {
+                        format!("{base}{specifier}")
+                    }
+                    _ => specifier.to_owned(),
+                };
+                return Ok(ModuleHandle {
+                    id: specifier.to_owned(),
+                    resolved_specifier,
+                });
+            }
+
+            #[cfg(not(all(feature = "wasm-host", not(target_arch = "wasm32"))))]
+            return Err(HostError::new(
+                "WASM_HOST_DISABLED",
+                format!(
+                    "WASM module `{specifier}` cannot be loaded because the `wasm-host` feature is disabled on this target"
+                ),
+            ));
         }
 
         Err(HostError::new(
@@ -315,6 +376,8 @@ impl SpecHostBoundary for NativeSpecHost {
     fn apply_group_actions(&mut self, actions: &[GroupAction]) -> Result<(), HostError> {
         #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
         self.validate_wasm_group_actions(actions)?;
+        #[cfg(not(all(feature = "wasm-host", not(target_arch = "wasm32"))))]
+        self.reject_disabled_wasm_group_actions(actions)?;
         self.group
             .apply_actions(actions)
             .map_err(|err| HostError::new("GROUP_APPLY_FAILED", err.to_string()))
