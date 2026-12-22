@@ -14,9 +14,13 @@ use cordis_core::{
     Component, Context, CoreError, EffectOutput, Fiber, FiberOptions, FiberSnapshot, FiberState,
 };
 #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+use cordis_package_wasm::manifest::{
+    DEFAULT_MAX_SIDECAR_MANIFEST_BYTES, load_wasm_sidecar_manifest_confined,
+};
+#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 use cordis_package_wasm::{
     WasmConfigEntry, WasmConfigField, WasmConfigValue, WasmPluginAbiVersion, WasmPluginConfig,
-    WasmPluginLoader, WasmPluginObserver, WasmResourceProfile, load_wasm_sidecar_manifest,
+    WasmPluginLoader, WasmPluginObserver, WasmResourceProfile,
 };
 use cordis_spec::{ConfigValue, GROUP_NAME};
 
@@ -475,16 +479,24 @@ fn spawn_inner_fiber(
             let sidecar_inject = if decl_inject.names().is_empty() {
                 entry.manifest.to_inject()
             } else {
-                load_wasm_sidecar_manifest(&entry.path)
-                    .map_err(|err| CoreError::custom(format!("INVALID_WASM_MANIFEST: {err}")))?
-                    .map(|(_, sidecar)| sidecar.to_inject())
-                    .unwrap_or_else(Inject::empty)
+                load_wasm_sidecar_manifest_confined(
+                    &entry.path,
+                    env.wasm.base_dir.as_deref(),
+                    DEFAULT_MAX_SIDECAR_MANIFEST_BYTES,
+                )
+                .map_err(|err| CoreError::custom(format!("INVALID_WASM_MANIFEST: {err}")))?
+                .map(|(_, sidecar)| sidecar.to_inject())
+                .unwrap_or_else(Inject::empty)
             };
             (entry.path, entry.manifest, sidecar_inject)
         } else {
             let resolved_path = env.wasm.resolve_wasm_path(&name)?;
-            let sidecar = load_wasm_sidecar_manifest(&resolved_path)
-                .map_err(|err| CoreError::custom(format!("INVALID_WASM_MANIFEST: {err}")))?;
+            let sidecar = load_wasm_sidecar_manifest_confined(
+                &resolved_path,
+                env.wasm.base_dir.as_deref(),
+                DEFAULT_MAX_SIDECAR_MANIFEST_BYTES,
+            )
+            .map_err(|err| CoreError::custom(format!("INVALID_WASM_MANIFEST: {err}")))?;
             let sidecar_inject = sidecar
                 .as_ref()
                 .map(|(_, m)| m.to_inject())
@@ -554,8 +566,13 @@ fn spawn_inner_fiber(
                         resolved_path
                     };
                     let path_for_sidecar = compile_path.clone();
+                    let base_for_sidecar = base_dir.clone();
                     let sidecar = tokio::task::spawn_blocking(move || {
-                        load_wasm_sidecar_manifest(&path_for_sidecar)
+                        load_wasm_sidecar_manifest_confined(
+                            &path_for_sidecar,
+                            base_for_sidecar.as_deref(),
+                            DEFAULT_MAX_SIDECAR_MANIFEST_BYTES,
+                        )
                     })
                     .await
                     .map_err(|err| {

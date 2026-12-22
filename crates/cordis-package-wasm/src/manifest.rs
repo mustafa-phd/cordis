@@ -1135,6 +1135,10 @@ pub use cordis_core::integrity::constant_time_eq_32;
 /// (e.g., `plugin.wasm` -> `plugin.wasm.postcard` or `plugin.manifest.postcard`).
 pub const WASM_MANIFEST_SIDECAR_EXT: &str = "postcard";
 
+/// Default maximum adjacent `.wasm.postcard` / `.manifest.postcard` sidecar manifest
+/// size in bytes (64 KiB, matching [`crate::limits::DEFAULT_MAX_SIGNATURE_BYTES`]).
+pub const DEFAULT_MAX_SIDECAR_MANIFEST_BYTES: usize = 64 * 1024;
+
 /// Discovers an adjacent binary `postcard` sidecar manifest for a `.wasm` plugin path.
 ///
 /// Checks `<path>.postcard` (e.g. `foo.wasm.postcard`) first, then `<stem>.manifest.postcard`
@@ -1165,38 +1169,201 @@ pub fn find_wasm_sidecar_manifest(wasm_path: &std::path::Path) -> Option<std::pa
     }
 }
 
-/// Discovers, decodes, and validates an adjacent binary `postcard` sidecar
-/// [`WasmPluginManifest`] for `wasm_path`.
-///
-/// Returns `Ok(None)` when no sidecar file exists alongside `wasm_path`, and
-/// `Err(WasmHostError::InvalidManifest(_))` if a sidecar exists but cannot be read,
-/// decoded as `postcard`, or validated.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn load_wasm_sidecar_manifest(
+fn discover_sidecar_candidate(
     wasm_path: &std::path::Path,
-) -> Result<Option<(std::path::PathBuf, WasmPluginManifest)>, WasmHostError> {
-    let Some(sidecar_path) = find_wasm_sidecar_manifest(wasm_path) else {
+) -> Result<Option<std::path::PathBuf>, WasmHostError> {
+    let mut appended = wasm_path.as_os_str().to_os_string();
+    appended.push(".");
+    appended.push(WASM_MANIFEST_SIDECAR_EXT);
+    let direct = std::path::PathBuf::from(appended);
+    match std::fs::symlink_metadata(&direct) {
+        Ok(_) => return Ok(Some(direct)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(WasmHostError::InvalidManifest(format!(
+                "failed to inspect wasm sidecar manifest {}: {err}",
+                direct.display()
+            )));
+        }
+    }
+
+    let Some(stem) = wasm_path.file_stem().and_then(|s| s.to_str()) else {
         return Ok(None);
     };
-    let bytes = std::fs::read(&sidecar_path).map_err(|err| {
+    let alt = wasm_path.with_file_name(format!("{stem}.manifest.{WASM_MANIFEST_SIDECAR_EXT}"));
+    match std::fs::symlink_metadata(&alt) {
+        Ok(_) => Ok(Some(alt)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(WasmHostError::InvalidManifest(format!(
+            "failed to inspect wasm sidecar manifest {}: {err}",
+            alt.display()
+        ))),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_sidecar_regular_file_bounded(
+    path: &std::path::Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, WasmHostError> {
+    use std::io::Read as _;
+
+    let pre_meta = std::fs::metadata(path).map_err(|err| {
         WasmHostError::InvalidManifest(format!(
-            "failed to read wasm sidecar manifest {}: {err}",
-            sidecar_path.display()
+            "failed to inspect wasm sidecar manifest {}: {err}",
+            path.display()
         ))
     })?;
+    if !pre_meta.is_file() {
+        return Err(WasmHostError::InvalidManifest(format!(
+            "wasm sidecar manifest {} is not a regular file",
+            path.display()
+        )));
+    }
+    if pre_meta.len() > max_bytes as u64 {
+        return Err(WasmHostError::FileTooLarge {
+            path: path.to_path_buf(),
+            actual_bytes: pre_meta.len(),
+            max_bytes,
+        });
+    }
+
+    let file = std::fs::File::open(path).map_err(|err| {
+        WasmHostError::InvalidManifest(format!(
+            "failed to read wasm sidecar manifest {}: {err}",
+            path.display()
+        ))
+    })?;
+    let meta = file.metadata().map_err(|err| {
+        WasmHostError::InvalidManifest(format!(
+            "failed to inspect wasm sidecar manifest {}: {err}",
+            path.display()
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(WasmHostError::InvalidManifest(format!(
+            "wasm sidecar manifest {} is not a regular file",
+            path.display()
+        )));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(WasmHostError::FileTooLarge {
+            path: path.to_path_buf(),
+            actual_bytes: meta.len(),
+            max_bytes,
+        });
+    }
+
+    let take_limit = (max_bytes as u64).saturating_add(1);
+    let capacity = usize::try_from(meta.len())
+        .unwrap_or(max_bytes)
+        .min(max_bytes);
+    let mut bytes = Vec::with_capacity(capacity);
+    file.take(take_limit)
+        .read_to_end(&mut bytes)
+        .map_err(|err| {
+            WasmHostError::InvalidManifest(format!(
+                "failed to read wasm sidecar manifest {}: {err}",
+                path.display()
+            ))
+        })?;
+    if bytes.len() > max_bytes {
+        return Err(WasmHostError::FileTooLarge {
+            path: path.to_path_buf(),
+            actual_bytes: bytes.len() as u64,
+            max_bytes,
+        });
+    }
+    Ok(bytes)
+}
+
+/// Discovers, confines, reads (bounded by `max_bytes`), decodes, and validates an adjacent
+/// binary `postcard` sidecar [`WasmPluginManifest`] for `wasm_path`.
+///
+/// - Returns `Ok(None)` when neither `<wasm_path>.postcard` nor `<stem>.manifest.postcard`
+///   exists at all (checked via `symlink_metadata`, so dangling symlinks fail closed).
+/// - When `base_dir` is `Some(base)`, canonicalizes both `base` and the discovered sidecar
+///   path and verifies `canonical_target.starts_with(&canonical_base)` (and is not equal to
+///   `canonical_base`), rejecting dangling or escaping symlinks with
+///   [`WasmHostError::CapabilityDenied`].
+/// - Enforces regular-file validation (`meta.is_file()`) and bounded reading via
+///   `Read::take((max_bytes + 1) as u64)`, rejecting oversized files with
+///   [`WasmHostError::FileTooLarge`].
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_wasm_sidecar_manifest_confined(
+    wasm_path: &std::path::Path,
+    base_dir: Option<&std::path::Path>,
+    max_bytes: usize,
+) -> Result<Option<(std::path::PathBuf, WasmPluginManifest)>, WasmHostError> {
+    let canonical_base = match base_dir {
+        Some(base) => Some(std::fs::canonicalize(base).map_err(|err| {
+            WasmHostError::CapabilityDenied(format!(
+                "failed to canonicalize wasm sidecar base directory {}: {err}",
+                base.display()
+            ))
+        })?),
+        None => None,
+    };
+
+    let lookup_wasm_path = match canonical_base.as_ref() {
+        Some(base) if !wasm_path.is_absolute() => base.join(wasm_path),
+        _ => wasm_path.to_path_buf(),
+    };
+
+    let Some(sidecar_path) = discover_sidecar_candidate(&lookup_wasm_path)? else {
+        return Ok(None);
+    };
+
+    let read_path = if let Some(ref canonical_base) = canonical_base {
+        let canonical_target = std::fs::canonicalize(&sidecar_path).map_err(|err| {
+            WasmHostError::CapabilityDenied(format!(
+                "failed to canonicalize wasm sidecar manifest {} within base directory {}: {err}",
+                sidecar_path.display(),
+                canonical_base.display()
+            ))
+        })?;
+        if !canonical_target.starts_with(canonical_base) || canonical_target == *canonical_base {
+            return Err(WasmHostError::CapabilityDenied(format!(
+                "wasm sidecar manifest {} resolves to {} which escapes base directory {}",
+                sidecar_path.display(),
+                canonical_target.display(),
+                canonical_base.display()
+            )));
+        }
+        canonical_target
+    } else {
+        sidecar_path
+    };
+
+    let bytes = read_sidecar_regular_file_bounded(&read_path, max_bytes)?;
     let manifest: WasmPluginManifest = decode_postcard(&bytes).map_err(|err| {
         WasmHostError::InvalidManifest(format!(
             "failed to decode postcard wasm sidecar manifest {}: {err}",
-            sidecar_path.display()
+            read_path.display()
         ))
     })?;
     manifest.validate().map_err(|err| {
         WasmHostError::InvalidManifest(format!(
             "invalid wasm sidecar manifest {}: {err}",
-            sidecar_path.display()
+            read_path.display()
         ))
     })?;
-    Ok(Some((sidecar_path, manifest)))
+    Ok(Some((read_path, manifest)))
+}
+
+/// Discovers, decodes, and validates an adjacent binary `postcard` sidecar
+/// [`WasmPluginManifest`] for `wasm_path`.
+///
+/// Returns `Ok(None)` when no sidecar file exists alongside `wasm_path`, and
+/// `Err(...)` if a sidecar exists but is not a regular file, exceeds
+/// [`DEFAULT_MAX_SIDECAR_MANIFEST_BYTES`], or cannot be read, decoded as `postcard`,
+/// or validated.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_wasm_sidecar_manifest(
+    wasm_path: &std::path::Path,
+) -> Result<Option<(std::path::PathBuf, WasmPluginManifest)>, WasmHostError> {
+    load_wasm_sidecar_manifest_confined(wasm_path, None, DEFAULT_MAX_SIDECAR_MANIFEST_BYTES)
 }
 
 /// Decodes a hexadecimal string into raw bytes (used for signature/key hex fields).

@@ -2,10 +2,13 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use cordis_core::CoreError;
+use cordis_package_wasm::manifest::{
+    DEFAULT_MAX_SIDECAR_MANIFEST_BYTES, load_wasm_sidecar_manifest_confined,
+};
 use cordis_package_wasm::{
     WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmHostError,
     WasmManifestLimits, WasmManifestSignature, WasmPluginManifest, WasmResourceProfile,
-    WasmWasiPolicy, WasmWasiStdioMode, decode_hex_bytes, load_wasm_sidecar_manifest,
+    WasmWasiPolicy, WasmWasiStdioMode, decode_hex_bytes,
 };
 use cordis_spec::ConfigValue;
 
@@ -537,10 +540,14 @@ pub(crate) fn resolve_decl_wasm_manifest_with_sidecar(
 pub(crate) fn resolve_decl_wasm_manifest(
     decl: &ConfigValue,
     wasm_path: &Path,
+    base_dir: Option<&Path>,
 ) -> Result<WasmPluginManifest, CoreError> {
-    let sidecar = load_wasm_sidecar_manifest(wasm_path).map_err(|err| {
-        CoreError::custom(format!("wasm plugin `{}`: {err}", wasm_path.display()))
-    })?;
+    let sidecar = load_wasm_sidecar_manifest_confined(
+        wasm_path,
+        base_dir,
+        DEFAULT_MAX_SIDECAR_MANIFEST_BYTES,
+    )
+    .map_err(|err| CoreError::custom(format!("wasm plugin `{}`: {err}", wasm_path.display())))?;
     resolve_decl_wasm_manifest_with_sidecar(decl, sidecar)
 }
 
