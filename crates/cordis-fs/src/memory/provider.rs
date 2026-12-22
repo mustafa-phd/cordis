@@ -299,17 +299,20 @@ impl MemoryFs {
                 &mut detached,
             );
             let actual_delta = state.total_bytes as isize - old_total_bytes as isize;
-            if byte_delta > 0 {
-                let diff = actual_delta - byte_delta;
-                if diff < 0 {
-                    self.budget_used
-                        .fetch_sub(diff.unsigned_abs(), Ordering::AcqRel);
-                } else if diff > 0 {
-                    self.budget_used.fetch_add(diff as usize, Ordering::AcqRel);
-                }
-            } else if actual_delta < 0 {
+            let reserved_delta = byte_delta.max(0);
+            let diff = actual_delta - reserved_delta;
+            if diff > 0 {
+                let add = diff as usize;
                 self.budget_used
-                    .fetch_sub(actual_delta.unsigned_abs(), Ordering::AcqRel);
+                    .update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        cur.saturating_add(add)
+                    });
+            } else if diff < 0 {
+                let sub = diff.unsigned_abs();
+                self.budget_used
+                    .update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        cur.saturating_sub(sub)
+                    });
             }
             res?;
             detached
@@ -587,28 +590,42 @@ fn plan_missing_ancestors(
     url: &Url,
     max_entries: usize,
     projected_entries: &mut usize,
+    planned_files: &HashMap<(String, Vec<String>), usize>,
     planned_dirs: &mut HashSet<(String, Vec<String>)>,
 ) -> FsResult<()> {
-    for depth in 1..=dir_names.len() {
-        let prefix = dir_names[..depth].to_vec();
+    let mut current_dir = state.roots.get(root);
+    let mut prefix = Vec::with_capacity(dir_names.len());
+    for seg in dir_names {
+        prefix.push(seg.clone());
         let key = (root.to_owned(), prefix.clone());
-        if planned_dirs.contains(&key) {
-            continue;
+        if planned_files.contains_key(&key) {
+            return Err(FsError::new(
+                FsErrorCode::NotADirectory,
+                Some(url.clone()),
+                format!("not a directory: {url}"),
+            ));
         }
-        let exists = state
-            .roots
-            .get(root)
-            .and_then(|mut d| {
-                for seg in &prefix {
-                    match d.children.get(seg) {
-                        Some(Entry::Directory(sub)) => d = sub,
-                        _ => return None,
-                    }
+        let exists = match current_dir {
+            Some(dir) => match dir.children.get(seg) {
+                Some(Entry::Directory(sub)) => {
+                    current_dir = Some(sub);
+                    true
                 }
-                Some(())
-            })
-            .is_some();
-        if !exists {
+                Some(Entry::File(_)) => {
+                    return Err(FsError::new(
+                        FsErrorCode::NotADirectory,
+                        Some(url.clone()),
+                        format!("not a directory: {url}"),
+                    ));
+                }
+                None => {
+                    current_dir = None;
+                    false
+                }
+            },
+            None => false,
+        };
+        if !exists && !planned_dirs.contains(&key) {
             *projected_entries = check_entry_quota(*projected_entries, 0, 1, max_entries, url)?;
             planned_dirs.insert(key);
         }
@@ -657,9 +674,17 @@ fn validate_populate_tree(
                     &url,
                     quotas.max_entries,
                     projected_entries,
+                    planned_files,
                     planned_dirs,
                 )?;
                 let path_key = (location.root.clone(), location.names.clone());
+                if planned_dirs.contains(&path_key) {
+                    return Err(FsError::new(
+                        FsErrorCode::IsADirectory,
+                        Some(url.clone()),
+                        format!("expected a file at {url}"),
+                    ));
+                }
                 let (old_len, old_entries) = if let Some(&planned) = planned_files.get(&path_key) {
                     (planned, 1)
                 } else {
@@ -672,7 +697,9 @@ fn validate_populate_tree(
                                 format!("expected a file at {url}"),
                             ));
                         }
-                        _ => (0, 0),
+                        Ok(None) => (0, 0),
+                        Err(err) if err.code == FsErrorCode::NotFound => (0, 0),
+                        Err(err) => return Err(err),
                     }
                 };
                 *projected_entries = check_entry_quota(
@@ -708,6 +735,7 @@ fn validate_populate_tree(
                     &dir_url,
                     quotas.max_entries,
                     projected_entries,
+                    planned_files,
                     planned_dirs,
                 )?;
                 validate_populate_tree(
