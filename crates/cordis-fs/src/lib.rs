@@ -1,16 +1,5 @@
 //! Pure-Rust virtual filesystem core and built-in providers (`local`, `memory`) for Cordis.
 
-macro_rules! items {
-    ($($i:item)*) => { $($i)* };
-}
-
-#[cfg(any(feature = "local", feature = "memory"))]
-macro_rules! box_ops {
-    ($(fn $name:ident(&$this:ident $(, $arg:ident: $ty:ty)*) -> $ret:ty { $($body:tt)* })*) => {
-        $(fn $name(&$this $(, $arg: $ty)*) -> BoxFuture<'_, FsResult<$ret>> { Box::pin(async move { $($body)* }) })*
-    };
-}
-
 mod core;
 pub mod fs;
 #[cfg(feature = "local")]
