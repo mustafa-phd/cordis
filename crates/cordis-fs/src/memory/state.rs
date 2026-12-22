@@ -12,6 +12,7 @@ use super::types::{
 
 pub(super) struct MemoryState {
     pub(super) roots: BTreeMap<String, DirNode>,
+    pub(super) total_bytes: usize,
     pub(super) revision: u64,
     pub(super) next_sub_id: u64,
     pub(super) subscription_count: usize,

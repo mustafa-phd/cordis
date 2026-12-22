@@ -97,6 +97,18 @@ impl Entry {
     pub(super) fn entry_type(&self) -> EntryType {
         self.as_ref().entry_type()
     }
+
+    pub(super) fn total_bytes(&self) -> usize {
+        let mut total = 0usize;
+        let mut stack = vec![self];
+        while let Some(entry) = stack.pop() {
+            match entry {
+                Self::File(file) => total = total.saturating_add(file.content.len()),
+                Self::Directory(dir) => stack.extend(dir.children.values()),
+            }
+        }
+        total
+    }
 }
 
 impl EntryRef<'_> {
@@ -316,7 +328,8 @@ pub(super) fn place(parent: &mut DirNode, name: String, entry: Entry, now: i64) 
     }
 }
 
-pub(super) fn unlink(parent: &mut DirNode, name: &str, now: i64) {
-    parent.children.remove(name);
+pub(super) fn unlink(parent: &mut DirNode, name: &str, now: i64) -> Option<Entry> {
+    let removed = parent.children.remove(name);
     parent.mtime_ms = now;
+    removed
 }
