@@ -36,6 +36,7 @@ pub enum LoggerType {
     Warn,
     Info,
     Debug,
+    Trace,
 }
 impl LoggerType {
     pub const fn badge(self) -> char {
@@ -44,6 +45,7 @@ impl LoggerType {
             Self::Warn => 'W',
             Self::Info => 'I',
             Self::Debug => 'D',
+            Self::Trace => 'T',
         }
     }
 }
@@ -56,6 +58,7 @@ pub enum LoggerLevel {
     Warn = 1,
     Info = 2,
     Debug = 3,
+    Trace = 4,
 }
 impl LoggerLevel {
     pub const fn as_u8(self) -> u8 {
@@ -63,11 +66,12 @@ impl LoggerLevel {
     }
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "off" => Some(Self::Off),
+            "off" | "silent" => Some(Self::Off),
             "error" => Some(Self::Error),
             "warn" => Some(Self::Warn),
             "info" => Some(Self::Info),
             "debug" => Some(Self::Debug),
+            "trace" => Some(Self::Trace),
             _ => None,
         }
     }
@@ -139,7 +143,7 @@ impl LogLevelFilter {
 }
 
 fn env_filter(get: impl Fn(&str) -> Option<String>) -> Option<LogLevelFilter> {
-    ["CORDIS_LOG_LEVEL", "LOG_LEVEL"]
+    ["CORDIS_LOG_LEVEL", "LOG_LEVEL", "RUST_LOG"]
         .into_iter()
         .find_map(|k| get(k).and_then(|v| LogLevelFilter::parse(&v)))
 }
@@ -438,6 +442,26 @@ impl LoggerService {
             service: self.clone(),
         }
     }
+    pub fn is_enabled(&self, level: u8, name: &str, level_override: Option<u8>) -> bool {
+        let reg = read_lock(&self.inner.registry);
+        let snap = &reg.snapshot;
+        let env_lvl = snap
+            .env_filter
+            .as_ref()
+            .and_then(|f| f.effective_level(name));
+        let fallback = env_lvl.or(level_override);
+        if snap.exporters.is_empty() {
+            if self.inner.buffer_cap.load(Ordering::Acquire) == 0 {
+                return false;
+            }
+            let fb = fallback.unwrap_or(LoggerLevel::Info.as_u8());
+            return fb != LoggerLevel::Off.as_u8() && fb >= level;
+        }
+        snap.exporters.iter().any(|e| {
+            let target = e.cfg.effective_level(name, fallback);
+            target != LoggerLevel::Off.as_u8() && target >= level
+        })
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn log_with_bindings(
         &self,
@@ -585,6 +609,12 @@ impl Logger {
     }
     pub fn debug(&self, args: Vec<LogValue>) {
         self.log(LoggerType::Debug, 3, args);
+    }
+    pub fn trace(&self, args: Vec<LogValue>) {
+        self.log(LoggerType::Trace, 4, args);
+    }
+    pub fn is_enabled(&self, level: u8) -> bool {
+        self.service.is_enabled(level, &self.name, self.level)
     }
     pub fn log(&self, kind: LoggerType, level: u8, args: Vec<LogValue>) {
         self.service.log_with_bindings(
