@@ -1,32 +1,15 @@
 //! Pre-wired binary `postcard` [`crate::host::WasmRpcService`] bridges for core Cordis host services.
 
-mod http;
-mod kv;
-#[cfg(feature = "ssr-bridge")]
-mod ssr;
-
-#[doc(hidden)]
-pub use http::DnsCache;
-#[cfg(feature = "http-bridge")]
-#[doc(hidden)]
-pub use http::response_initial_capacity;
-pub use http::{
-    DEFAULT_DNS_CACHE_MAX_ENTRIES, DEFAULT_DNS_CACHE_TTL, DEFAULT_MAX_HTTP_REDIRECTS,
-    HttpRpcExecutor, WasmHttpPolicy, http_rpc_service,
-};
-#[cfg(feature = "http-bridge")]
-pub use http::{http_client_rpc_service, http_client_rpc_service_with_policy};
-
-pub use kv::{
+pub use crate::kv::{
     DEFAULT_MAX_KV_SNAPSHOT_BYTES, DEFAULT_MAX_KV_STORES, KV_SNAPSHOT_ENVELOPE_VERSION,
     KV_SNAPSHOT_SIGNATURE_CONTEXT, KvSnapshotEnvelope, KvSnapshotPolicy, KvSnapshotVerifier,
     KvStore, KvStoreLimits, kv_rpc_service,
 };
 #[doc(hidden)]
-pub use kv::{KvBucket, KvEntry, decode_bounded_snapshot};
+pub use crate::kv::{KvBucket, KvEntry, decode_bounded_snapshot};
 
 #[cfg(feature = "ssr-bridge")]
-pub use ssr::{
+pub use crate::ssr::{
     DEFAULT_MAX_GLOBAL_HEAD_ELEMENTS, DEFAULT_MAX_GLOBAL_SLOT_PROVIDERS,
     DEFAULT_MAX_HEAD_BYTES_PER_HOOK, DEFAULT_MAX_HEAD_ELEMENTS_PER_HOOK, DEFAULT_MAX_OUTPUT_BYTES,
     DEFAULT_MAX_SLOT_PROVIDERS_PER_PLUGIN, DEFAULT_MAX_TOTAL_HEAD_BYTES, RegisteredHeadHook,
@@ -34,55 +17,60 @@ pub use ssr::{
     sanitize_guest_output, ssr_rpc_service,
 };
 #[cfg(feature = "template-bridge")]
-pub use ssr::{
+pub use crate::ssr::{
     DEFAULT_MAX_TEMPLATE_CONFIG_BYTES, DEFAULT_MAX_TEMPLATE_CONFIG_NODES,
     MAX_TEMPLATE_CONFIG_DEPTH, config_entries_to_template_map,
     config_entries_to_template_map_bounded,
 };
 #[cfg(feature = "ssr-bridge")]
 #[doc(hidden)]
-pub use ssr::{SlotSnapshotEntry, SlotSnapshotSource};
+pub use crate::ssr::{SlotSnapshotEntry, SlotSnapshotSource};
 
 use crate::abi::{
     CancelTimerRequest, CancelTimerResponse, ConflictPolicy, EnvGetRequest, EnvGetResponse,
     EnvListResponse, GetNamedTimerResponse, HttpRequestEnvelope, HttpResponseEnvelope,
-    ListNamedTimersResponse, LogRpcLevel, LogRpcRequest, NamedTimerInfo, NamedTimerKind,
-    NamedTimerRequest, PauseNamedTimerResponse, RegisterRouteRequest, RegisterRouteResponse,
-    ResumeNamedTimerResponse, SERVICE_ENV, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_TIMER,
-    SERVICE_VARIABLES, ScheduleCronRequest, ScheduleNamedTimerRequest, ScheduleTimerRequest,
-    ScheduleTimerResponse, UnregisterRouteRequest, UnregisterRouteResponse, VariableGetRequest,
-    VariableGetResponse, VariableListKeysResponse, WasmEventEnvelope, decode_postcard,
-    encode_postcard,
+    HttpRpcRequest, HttpRpcResponse, ListNamedTimersResponse, LogRpcLevel, LogRpcRequest,
+    NamedTimerInfo, NamedTimerKind, NamedTimerRequest, PauseNamedTimerResponse,
+    RegisterRouteRequest, RegisterRouteResponse, ResumeNamedTimerResponse, SERVICE_ENV,
+    SERVICE_HTTP, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_TIMER, SERVICE_VARIABLES,
+    ScheduleCronRequest, ScheduleNamedTimerRequest, ScheduleTimerRequest, ScheduleTimerResponse,
+    UnregisterRouteRequest, UnregisterRouteResponse, VariableGetRequest, VariableGetResponse,
+    VariableListKeysResponse, WasmEventEnvelope, decode_postcard, encode_postcard,
 };
 use crate::error::WasmHostError;
 use crate::host::{
-    WasmEvent, WasmRpcCallerContext, WasmRpcOutput, WasmRpcService,
+    OutboundHostMatcher, WasmEvent, WasmRpcCallerContext, WasmRpcOutput, WasmRpcService,
     format_capability_denial_with_source,
 };
 use crate::limits::{DEFAULT_MAX_GLOBAL_ACTIVE_TIMERS, DEFAULT_MAX_GLOBAL_ROUTES};
 use crate::loader::WasmPluginHandle;
+use cordis_core::lock::{read, write};
 use cordis_core::{AbortSubscription, Context, EffectOutput, Scoped};
+use cordis_http::ssrf::{
+    DnsCacheConfig, SsrfDnsCache, SsrfError, is_blocked_hostname, is_blocked_ip,
+};
 use cordis_logger::{LogValue, LoggerLevel, LoggerService, LoggerType};
 use cordis_timer::{
     CronSchedule, NamedTimerInfo as HostNamedTimerInfo, NamedTimerKind as HostNamedTimerKind,
     TimerHandle, TimerService,
 };
+#[cfg(feature = "http-bridge")]
+use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
+use url::{Host, Url};
 
 // ---------------------------------------------------------------------------
 // Shared RPC Routing Helpers
 // ---------------------------------------------------------------------------
 
-pub(crate) type MethodFn =
-    Arc<dyn Fn(Vec<u8>) -> BoxFuture<'static, Result<Vec<u8>, String>> + Send + Sync + 'static>;
-
-#[cfg(any(feature = "http-bridge", feature = "ssr-bridge"))]
+#[cfg(feature = "ssr-bridge")]
 pub(crate) type ContextMethodFn = Arc<
     dyn Fn(Arc<WasmRpcCallerContext>, Vec<u8>) -> BoxFuture<'static, Result<Vec<u8>, String>>
         + Send
@@ -103,38 +91,24 @@ fn unknown_method_error(service_name: &'static str, method: &str) -> String {
     format!("unknown method \"{method}\" on service \"{service_name}\"")
 }
 
+fn rpc_sync<Req: DeserializeOwned, Resp: Serialize>(
+    payload: &[u8],
+    f: impl FnOnce(Req) -> Result<Resp, String>,
+) -> Result<Vec<u8>, String> {
+    let req: Req = decode_postcard(payload).map_err(|e| e.to_string())?;
+    encode_postcard(&f(req)?).map_err(|e| e.to_string())
+}
+
 pub(crate) fn sync_route<Req, Resp, F>(handler: F) -> SyncContextMethodFn
 where
     Req: DeserializeOwned,
     Resp: Serialize,
     F: Fn(&WasmRpcCallerContext, Req) -> Result<Resp, String> + Send + Sync + 'static,
 {
-    Arc::new(move |caller, payload| {
-        let req: Req = decode_postcard(&payload).map_err(|e| e.to_string())?;
-        let resp = handler(caller, req)?;
-        encode_postcard(&resp).map_err(|e| e.to_string())
-    })
+    Arc::new(move |caller, payload| rpc_sync(&payload, |req| handler(caller, req)))
 }
 
-pub(crate) fn async_route<Req, Resp, F, Fut>(handler: F) -> MethodFn
-where
-    Req: DeserializeOwned + Send + 'static,
-    Resp: Serialize + Send + 'static,
-    F: Fn(Req) -> Fut + Send + Sync + 'static,
-    Fut: std::future::Future<Output = Result<Resp, String>> + Send + 'static,
-{
-    let handler = Arc::new(handler);
-    Arc::new(move |payload| {
-        let handler = Arc::clone(&handler);
-        Box::pin(async move {
-            let req: Req = decode_postcard(&payload).map_err(|e| e.to_string())?;
-            let resp = handler(req).await?;
-            encode_postcard(&resp).map_err(|e| e.to_string())
-        })
-    })
-}
-
-#[cfg(any(feature = "http-bridge", feature = "ssr-bridge"))]
+#[cfg(feature = "ssr-bridge")]
 pub(crate) fn async_ctx_route<Req, Resp, F, Fut>(handler: F) -> ContextMethodFn
 where
     Req: DeserializeOwned + Send + 'static,
@@ -150,33 +124,6 @@ where
             let resp = handler(caller, req).await?;
             encode_postcard(&resp).map_err(|e| e.to_string())
         })
-    })
-}
-
-pub(crate) fn build_routed_service(
-    service_name: &'static str,
-    routes: HashMap<&'static str, MethodFn>,
-) -> WasmRpcService {
-    let routes = Arc::new(routes);
-    WasmRpcService::new_dispatch(service_name, move |_caller, method, payload| {
-        match routes.get(method) {
-            Some(func) => WasmRpcOutput::Future(func(payload)),
-            None => WasmRpcOutput::Ready(Err(unknown_method_error(service_name, method))),
-        }
-    })
-}
-
-#[cfg(feature = "http-bridge")]
-pub(crate) fn build_context_routed_service(
-    service_name: &'static str,
-    routes: HashMap<&'static str, ContextMethodFn>,
-) -> WasmRpcService {
-    let routes = Arc::new(routes);
-    WasmRpcService::new_dispatch(service_name, move |caller, method, payload| {
-        match routes.get(method) {
-            Some(func) => WasmRpcOutput::Future(func(caller.to_arc(), payload)),
-            None => WasmRpcOutput::Ready(Err(unknown_method_error(service_name, method))),
-        }
     })
 }
 
@@ -213,11 +160,534 @@ pub(crate) fn build_mixed_context_routed_service(
 }
 
 // ---------------------------------------------------------------------------
-// Env Bridge
+// Outbound HTTP SSRF Policy & Bridge
 // ---------------------------------------------------------------------------
 
-/// Creates a read-only `env` [`WasmRpcService`] bridge guarded by an explicit O(1) key allowlist
-/// intersected with each calling plugin's manifest `allowed_env` grant.
+pub const DEFAULT_DNS_CACHE_TTL: Duration = Duration::from_secs(30);
+pub const DEFAULT_DNS_CACHE_MAX_ENTRIES: usize = 256;
+pub const DEFAULT_MAX_HTTP_REDIRECTS: usize = 5;
+
+#[derive(Debug)]
+struct PolicyDnsCache {
+    ttl: Duration,
+    max_entries: usize,
+    inner: SsrfDnsCache,
+}
+
+impl PolicyDnsCache {
+    fn new(ttl: Duration, max_entries: usize) -> Self {
+        Self {
+            ttl,
+            max_entries,
+            inner: SsrfDnsCache::with_config(DnsCacheConfig {
+                capacity: max_entries,
+                allowed_ttl: ttl,
+                blocked_ttl: ttl.min(Duration::from_secs(10)),
+                ..DnsCacheConfig::default()
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WasmHttpPolicy {
+    pub allow_private_ips: bool,
+    pub allow_loopback: bool,
+    pub allowed_schemes: HashSet<String>,
+    pub max_redirects: usize,
+    pub allowed_hosts: Option<OutboundHostMatcher>,
+    pub dns_cache_ttl: Duration,
+    pub dns_cache_max_entries: usize,
+    dns_cache: Arc<RwLock<PolicyDnsCache>>,
+}
+
+impl Default for WasmHttpPolicy {
+    fn default() -> Self {
+        Self {
+            allow_private_ips: false,
+            allow_loopback: false,
+            allowed_schemes: HashSet::from(["http".to_owned(), "https".to_owned()]),
+            max_redirects: DEFAULT_MAX_HTTP_REDIRECTS,
+            allowed_hosts: None,
+            dns_cache_ttl: DEFAULT_DNS_CACHE_TTL,
+            dns_cache_max_entries: DEFAULT_DNS_CACHE_MAX_ENTRIES,
+            dns_cache: Arc::new(RwLock::new(PolicyDnsCache::new(
+                DEFAULT_DNS_CACHE_TTL,
+                DEFAULT_DNS_CACHE_MAX_ENTRIES,
+            ))),
+        }
+    }
+}
+
+impl WasmHttpPolicy {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn with_allow_private_ips(mut self, allow: bool) -> Self {
+        self.allow_private_ips = allow;
+        self
+    }
+    pub fn with_allow_loopback(mut self, allow: bool) -> Self {
+        self.allow_loopback = allow;
+        self
+    }
+    pub fn with_allowed_schemes(
+        mut self,
+        schemes: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.allowed_schemes = schemes
+            .into_iter()
+            .map(|s| s.into().to_ascii_lowercase())
+            .collect();
+        self
+    }
+    pub fn with_max_redirects(mut self, max_redirects: usize) -> Self {
+        self.max_redirects = max_redirects;
+        self
+    }
+    pub fn with_allowed_hosts(mut self, matcher: OutboundHostMatcher) -> Self {
+        self.allowed_hosts = Some(matcher);
+        self
+    }
+    pub fn with_dns_cache_ttl(mut self, ttl: Duration) -> Self {
+        self.dns_cache_ttl = ttl;
+        self.dns_cache = Arc::new(RwLock::new(PolicyDnsCache::new(
+            ttl,
+            self.dns_cache_max_entries,
+        )));
+        self
+    }
+    pub fn with_dns_cache_max_entries(mut self, max_entries: usize) -> Self {
+        self.dns_cache_max_entries = max_entries;
+        self.dns_cache = Arc::new(RwLock::new(PolicyDnsCache::new(
+            self.dns_cache_ttl,
+            max_entries,
+        )));
+        self
+    }
+
+    fn current_dns_cache(&self) -> SsrfDnsCache {
+        let g = read(&self.dns_cache);
+        if g.ttl == self.dns_cache_ttl && g.max_entries == self.dns_cache_max_entries {
+            return g.inner.clone();
+        }
+        drop(g);
+        let mut w = write(&self.dns_cache);
+        if w.ttl != self.dns_cache_ttl || w.max_entries != self.dns_cache_max_entries {
+            *w = PolicyDnsCache::new(self.dns_cache_ttl, self.dns_cache_max_entries);
+        }
+        w.inner.clone()
+    }
+
+    #[doc(hidden)]
+    pub fn dns_cache(&self) -> SsrfDnsCache {
+        self.current_dns_cache()
+    }
+
+    pub fn check_ip(&self, ip: IpAddr) -> Result<(), String> {
+        if let Some(kind) = classify_always_forbidden_ip(ip, self.allow_loopback) {
+            return Err(format!(
+                "ssrf protection denied outbound request to {kind} IP address {ip}"
+            ));
+        }
+        if !self.allow_private_ips && is_blocked_ip(ip, self.allow_loopback) {
+            return Err(format!(
+                "ssrf protection denied outbound request to private IP address {ip}"
+            ));
+        }
+        Ok(())
+    }
+
+    pub async fn validate_url(
+        &self,
+        raw_url: &str,
+        caller: &WasmRpcCallerContext,
+    ) -> Result<Url, String> {
+        self.validate_and_resolve_url_shared(raw_url, caller)
+            .await
+            .map(|(u, _)| u)
+    }
+
+    pub async fn validate_and_resolve_url(
+        &self,
+        raw_url: &str,
+        caller: &WasmRpcCallerContext,
+    ) -> Result<(Url, Vec<SocketAddr>), String> {
+        let (url, addrs) = self
+            .validate_and_resolve_url_shared(raw_url, caller)
+            .await?;
+        Ok((url, addrs.to_vec()))
+    }
+
+    async fn validate_and_resolve_url_shared(
+        &self,
+        raw_url: &str,
+        caller: &WasmRpcCallerContext,
+    ) -> Result<(Url, Arc<[SocketAddr]>), String> {
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty() {
+            return Err("http request url must be non-empty".to_owned());
+        }
+        let parsed = Url::parse(trimmed)
+            .map_err(|e| format!("invalid outbound http url \"{trimmed}\": {e}"))?;
+        let scheme = parsed.scheme();
+        if !self.allowed_schemes.contains(scheme) {
+            return Err(format!(
+                "ssrf protection denied outbound request with forbidden scheme \"{scheme}\""
+            ));
+        }
+        let Some(host) = parsed.host() else {
+            return Err(format!(
+                "invalid outbound http url \"{trimmed}\": missing host"
+            ));
+        };
+        if let Some(ref m) = self.allowed_hosts
+            && !m.is_allowed(&parsed)
+        {
+            return Err(format_capability_denial_with_source(
+                caller.plugin_name(),
+                "outbound host",
+                parsed.host_str().unwrap_or(trimmed),
+                "allowed_outbound_hosts",
+                caller.capability_source(),
+            ));
+        }
+        caller.check_outbound_host(&parsed)?;
+
+        let port = parsed.port_or_known_default().unwrap_or(80);
+        let validated: Arc<[SocketAddr]> = match host {
+            Host::Ipv4(v4) => {
+                let ip = IpAddr::V4(v4);
+                self.check_ip(ip)?;
+                Arc::from([SocketAddr::new(ip, port)])
+            }
+            Host::Ipv6(v6) => {
+                let ip = IpAddr::V6(v6);
+                self.check_ip(ip)?;
+                Arc::from([SocketAddr::new(ip, port)])
+            }
+            Host::Domain(domain) => {
+                if !self.allow_loopback && is_blocked_hostname(domain) {
+                    return Err(format!(
+                        "ssrf protection denied outbound request to loopback host \"{domain}\""
+                    ));
+                }
+                if !self.allow_private_ips
+                    && !self.dns_cache_ttl.is_zero()
+                    && self.dns_cache_max_entries > 0
+                {
+                    self.current_dns_cache()
+                        .resolve_host_port_with_loopback(domain, port, self.allow_loopback)
+                        .await
+                        .map_err(|e| match e {
+                            SsrfError::BlockedHostname => format!(
+                                "ssrf protection denied outbound request to loopback host \"{domain}\""
+                            ),
+                            SsrfError::BlockedIp(ip) => format!(
+                                "ssrf protection denied outbound request to forbidden IP address {ip}"
+                            ),
+                            other => format!("failed to resolve outbound host \"{domain}\": {other}"),
+                        })?
+                } else {
+                    let addrs = tokio::net::lookup_host((domain, port)).await.map_err(|e| {
+                        format!("failed to resolve outbound host \"{domain}\": {e}")
+                    })?;
+                    let mut resolved = Vec::new();
+                    for addr in addrs {
+                        self.check_ip(addr.ip())?;
+                        resolved.push(addr);
+                    }
+                    if resolved.is_empty() {
+                        return Err(format!(
+                            "failed to resolve outbound host \"{domain}\": no addresses returned"
+                        ));
+                    }
+                    Arc::from(resolved)
+                }
+            }
+        };
+        Ok((parsed, validated))
+    }
+}
+
+#[inline]
+fn ipv4_from_u16_pair(hi: u16, lo: u16) -> Ipv4Addr {
+    Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8)
+}
+
+fn classify_always_forbidden_v4(ip: Ipv4Addr, allow_loopback: bool) -> Option<&'static str> {
+    if ip.is_unspecified() || ip.octets()[0] == 0 {
+        Some("unspecified")
+    } else if ip.is_loopback() {
+        (!allow_loopback).then_some("loopback")
+    } else if ip.is_multicast() {
+        Some("multicast")
+    } else if ip.is_broadcast() {
+        Some("broadcast")
+    } else {
+        None
+    }
+}
+
+fn classify_always_forbidden_ip(ip: IpAddr, allow_loopback: bool) -> Option<&'static str> {
+    match ip {
+        IpAddr::V4(v4) => classify_always_forbidden_v4(v4, allow_loopback),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return classify_always_forbidden_v4(v4, allow_loopback);
+            }
+            if v6.is_unspecified() {
+                return Some("unspecified");
+            }
+            if v6.is_loopback() {
+                return (!allow_loopback).then_some("loopback");
+            }
+            if v6.is_multicast() {
+                return Some("multicast");
+            }
+            let s = v6.segments();
+            if s[0..6] == [0; 6] || (s[0] == 0x0064 && s[1] == 0xff9b && s[2..6] == [0; 4]) {
+                return classify_always_forbidden_v4(
+                    ipv4_from_u16_pair(s[6], s[7]),
+                    allow_loopback,
+                );
+            }
+            if s[0] == 0x0100 && s[1..4] == [0; 3] {
+                return Some("discard");
+            }
+            if s[0] == 0x2002 {
+                return classify_always_forbidden_v4(
+                    ipv4_from_u16_pair(s[1], s[2]),
+                    allow_loopback,
+                );
+            }
+            if s[0] == 0x2001 && s[1] == 0x0000 {
+                return classify_always_forbidden_v4(
+                    ipv4_from_u16_pair(!s[6], !s[7]),
+                    allow_loopback,
+                );
+            }
+            None
+        }
+    }
+}
+
+pub type HttpRpcExecutor = Arc<
+    dyn Fn(HttpRpcRequest) -> BoxFuture<'static, Result<HttpRpcResponse, String>>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+pub fn http_rpc_service<F>(executor: F) -> WasmRpcService
+where
+    F: Fn(HttpRpcRequest) -> BoxFuture<'static, Result<HttpRpcResponse, String>>
+        + Send
+        + Sync
+        + 'static,
+{
+    let executor: HttpRpcExecutor = Arc::new(executor);
+    let e1 = Arc::clone(&executor);
+    WasmRpcService::new_dispatch(SERVICE_HTTP, move |_caller, method, payload| match method {
+        "request" => {
+            let e = Arc::clone(&e1);
+            WasmRpcOutput::Future(Box::pin(async move {
+                let req: HttpRpcRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+                encode_postcard(&e(req).await?).map_err(|e| e.to_string())
+            }))
+        }
+        _ => WasmRpcOutput::Ready(Err(unknown_method_error(SERVICE_HTTP, method))),
+    })
+    .with_typed_http(move |_caller, req| executor(req))
+}
+
+#[cfg(feature = "http-bridge")]
+fn execute_http_client_request(
+    http: Arc<cordis_http::Http>,
+    policy: Arc<WasmHttpPolicy>,
+    caller: Arc<WasmRpcCallerContext>,
+    req: HttpRpcRequest,
+) -> BoxFuture<'static, Result<HttpRpcResponse, String>> {
+    let max_payload_bytes = caller.max_payload_bytes();
+    Box::pin(async move {
+        if req.url.trim().is_empty() {
+            return Err("http request url must be non-empty".to_owned());
+        }
+        let mut current_url = req.url;
+        let mut current_method = if req.method.trim().is_empty() {
+            "GET".to_owned()
+        } else {
+            req.method.to_ascii_uppercase()
+        };
+        let mut current_headers = req.headers;
+        let mut current_body = cordis_http::Bytes::from(req.body);
+        let timeout_ms = req.timeout_ms;
+
+        for hop in 0..=policy.max_redirects {
+            let (validated_url, pinned_addrs) = policy
+                .validate_and_resolve_url(&current_url, &caller)
+                .await?;
+            let mut cfg = cordis_http::RequestConfig::new();
+            cfg.method = Some(current_method.clone());
+            cfg.redirect = cordis_http::RedirectMode::Manual;
+            cfg.pinned_addrs = Some(pinned_addrs);
+            cfg.block_private_ips = !policy.allow_private_ips;
+            cfg.allow_loopback = policy.allow_loopback;
+            for (name, value) in &current_headers {
+                if !matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "content-length"
+                        | "transfer-encoding"
+                        | "connection"
+                        | "proxy-connection"
+                        | "keep-alive"
+                        | "upgrade"
+                        | "host"
+                ) {
+                    cfg.config.headers.push_append(name.clone(), value.clone());
+                }
+            }
+            if let Some(ms) = timeout_ms {
+                cfg.config.timeout = Some(ms);
+            }
+            if !current_body.is_empty() {
+                cfg.body = cordis_http::RequestBody::bytes(current_body.clone());
+            }
+
+            let response = http
+                .request(validated_url.as_str(), cfg)
+                .await
+                .map_err(|e| e.to_string())?;
+            let status = response.status;
+            let location = matches!(status, 301 | 302 | 303 | 307 | 308)
+                .then(|| {
+                    response
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+                        .map(|(_, v)| v.to_owned())
+                })
+                .flatten();
+
+            if let Some(loc) = location {
+                response.body.cancel();
+                if hop >= policy.max_redirects {
+                    return Err(format!(
+                        "http redirect limit exceeded: max {} redirects allowed",
+                        policy.max_redirects
+                    ));
+                }
+                let next_url = validated_url
+                    .join(&loc)
+                    .map_err(|e| format!("invalid redirect location \"{loc}\": {e}"))?;
+                if next_url.origin() != validated_url.origin() {
+                    current_headers.retain(|(k, _)| {
+                        !matches!(
+                            k.to_ascii_lowercase().as_str(),
+                            "authorization" | "cookie" | "proxy-authorization" | "host"
+                        )
+                    });
+                }
+                if status == 303 || ((status == 301 || status == 302) && current_method == "POST") {
+                    if current_method != "HEAD" {
+                        current_method = "GET".to_owned();
+                    }
+                    current_body = cordis_http::Bytes::new();
+                    current_headers.retain(|(k, _)| {
+                        !matches!(
+                            k.to_ascii_lowercase().as_str(),
+                            "content-length" | "content-type" | "transfer-encoding"
+                        )
+                    });
+                }
+                current_url = next_url.into();
+                continue;
+            }
+
+            let headers = response
+                .headers
+                .iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect();
+            let mut body = Vec::with_capacity(response_initial_capacity(
+                &response.headers,
+                max_payload_bytes,
+            ));
+            let mut stream = response.stream();
+            while let Some(chunk) = stream.next().await {
+                let bytes = chunk.map_err(|e| e.to_string())?;
+                if body.len().saturating_add(bytes.len()) > max_payload_bytes {
+                    response.body.cancel();
+                    return Err(format!(
+                        "http response body exceeds max_payload_bytes ({max_payload_bytes})"
+                    ));
+                }
+                body.extend_from_slice(&bytes);
+            }
+            return Ok(HttpRpcResponse {
+                status,
+                headers,
+                body,
+            });
+        }
+        Err(format!(
+            "http redirect limit exceeded: max {} redirects allowed",
+            policy.max_redirects
+        ))
+    })
+}
+
+#[cfg(feature = "http-bridge")]
+pub fn http_client_rpc_service(http: Arc<cordis_http::Http>) -> WasmRpcService {
+    http_client_rpc_service_with_policy(http, WasmHttpPolicy::default())
+}
+
+#[cfg(feature = "http-bridge")]
+pub fn http_client_rpc_service_with_policy(
+    http: Arc<cordis_http::Http>,
+    policy: WasmHttpPolicy,
+) -> WasmRpcService {
+    let policy = Arc::new(policy);
+    let (h1, p1) = (Arc::clone(&http), Arc::clone(&policy));
+    WasmRpcService::new_dispatch(SERVICE_HTTP, move |caller, method, payload| match method {
+        "request" => {
+            let (h, p, c) = (Arc::clone(&h1), Arc::clone(&p1), caller.to_arc());
+            WasmRpcOutput::Future(Box::pin(async move {
+                let req: HttpRpcRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+                let resp = execute_http_client_request(h, p, c, req).await?;
+                encode_postcard(&resp).map_err(|e| e.to_string())
+            }))
+        }
+        _ => WasmRpcOutput::Ready(Err(unknown_method_error(SERVICE_HTTP, method))),
+    })
+    .with_typed_http(move |caller, req| {
+        execute_http_client_request(Arc::clone(&http), Arc::clone(&policy), caller, req)
+    })
+}
+
+#[cfg(feature = "http-bridge")]
+#[doc(hidden)]
+pub fn response_initial_capacity(
+    headers: &cordis_http::HttpHeaders,
+    max_payload_bytes: usize,
+) -> usize {
+    if headers.contains("content-encoding") {
+        return 0;
+    }
+    headers
+        .get("content-length")
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map_or(0, |cl| {
+            usize::try_from(cl)
+                .unwrap_or(max_payload_bytes)
+                .min(max_payload_bytes)
+        })
+}
+
+// ---------------------------------------------------------------------------
+// Env & Logger Bridges
+// ---------------------------------------------------------------------------
+
 pub fn env_rpc_service<I, S, F>(allowlist: I, lookup: F) -> WasmRpcService
 where
     I: IntoIterator<Item = S>,
@@ -226,7 +696,6 @@ where
 {
     let allowed: Arc<HashSet<String>> = Arc::new(allowlist.into_iter().map(Into::into).collect());
     let lookup = Arc::new(lookup);
-
     let get_env = {
         let (allowed, lookup) = (Arc::clone(&allowed), Arc::clone(&lookup));
         Arc::new(
@@ -259,52 +728,31 @@ where
             },
         )
     };
-
     let (g1, l1) = (Arc::clone(&get_env), Arc::clone(&list_env));
-    let routes = HashMap::from([
-        (
-            "get",
-            sync_route(move |c, req: EnvGetRequest| {
-                Ok(EnvGetResponse {
-                    value: g1(c, &req.key)?,
-                })
-            }),
-        ),
-        (
-            "list",
-            sync_route(move |c, (): ()| Ok(EnvListResponse { keys: l1(c)? })),
-        ),
-    ]);
-    build_sync_context_routed_service(SERVICE_ENV, routes).with_typed_env(
-        move |caller, key| get_env(caller, key),
-        move |caller| list_env(caller),
-    )
+    WasmRpcService::new_sync_with_context(SERVICE_ENV, move |c, method, payload| match method {
+        "get" => rpc_sync(&payload, |req: EnvGetRequest| {
+            Ok(EnvGetResponse {
+                value: g1(c, &req.key)?,
+            })
+        }),
+        "list" => rpc_sync(&payload, |(): ()| Ok(EnvListResponse { keys: l1(c)? })),
+        _ => Err(unknown_method_error(SERVICE_ENV, method)),
+    })
+    .with_typed_env(move |c, key| get_env(c, key), move |c| list_env(c))
 }
 
-/// Creates a read-only `env` [`WasmRpcService`] bridge backed by an explicit in-memory map.
-pub fn env_rpc_service_from_map<I, S>(
-    allowlist: I,
+pub fn env_rpc_service_from_map(
+    allowlist: impl IntoIterator<Item = impl Into<String>>,
     values: HashMap<String, String>,
-) -> WasmRpcService
-where
-    I: IntoIterator<Item = S>,
-    S: Into<String>,
-{
+) -> WasmRpcService {
     env_rpc_service(allowlist, move |key| values.get(key).cloned())
 }
 
-/// Creates a read-only `env` [`WasmRpcService`] bridge backed by `std::env::var`.
-pub fn env_rpc_service_process<I, S>(allowlist: I) -> WasmRpcService
-where
-    I: IntoIterator<Item = S>,
-    S: Into<String>,
-{
+pub fn env_rpc_service_process(
+    allowlist: impl IntoIterator<Item = impl Into<String>>,
+) -> WasmRpcService {
     env_rpc_service(allowlist, |key| std::env::var(key).ok())
 }
-
-// ---------------------------------------------------------------------------
-// Logger Bridge
-// ---------------------------------------------------------------------------
 
 fn attribute_log_entry(caller: &WasmRpcCallerContext, mut entry: LogRpcRequest) -> LogRpcRequest {
     if !caller.is_host()
@@ -324,27 +772,23 @@ fn attribute_log_entry(caller: &WasmRpcCallerContext, mut entry: LogRpcRequest) 
     entry
 }
 
-/// Creates a pre-wired `logger` [`WasmRpcService`] bridge backed by a custom sink callback.
-pub fn logger_rpc_service_with_sink<F>(sink: F) -> WasmRpcService
-where
-    F: Fn(LogRpcRequest) + Send + Sync + 'static,
-{
+pub fn logger_rpc_service_with_sink(
+    sink: impl Fn(LogRpcRequest) + Send + Sync + 'static,
+) -> WasmRpcService {
     let log_entry = Arc::new(move |caller: &WasmRpcCallerContext, entry: LogRpcRequest| {
         sink(attribute_log_entry(caller, entry));
     });
     let l1 = Arc::clone(&log_entry);
-    let routes = HashMap::from([(
-        "log",
-        sync_route(move |c, entry: LogRpcRequest| {
+    WasmRpcService::new_sync_with_context(SERVICE_LOGGER, move |c, method, payload| match method {
+        "log" => rpc_sync(&payload, |entry: LogRpcRequest| {
             l1(c, entry);
             Ok(())
         }),
-    )]);
-    build_sync_context_routed_service(SERVICE_LOGGER, routes)
-        .with_typed_logger(move |caller, entry| log_entry(caller, entry))
+        _ => Err(unknown_method_error(SERVICE_LOGGER, method)),
+    })
+    .with_typed_logger(move |c, entry| log_entry(c, entry))
 }
 
-/// Creates a pre-wired `logger` [`WasmRpcService`] bridge forwarding into [`LoggerService`].
 pub fn logger_rpc_service(logger: Arc<LoggerService>) -> WasmRpcService {
     logger_rpc_service_with_sink(move |entry| {
         let (kind, level) = match entry.level {
@@ -371,10 +815,11 @@ pub fn logger_rpc_service(logger: Arc<LoggerService>) -> WasmRpcService {
 }
 
 // ---------------------------------------------------------------------------
-// Variables Bridge
+// Variables Bridge (with env prefix loading & secret redaction)
 // ---------------------------------------------------------------------------
 
-/// Optional dynamic variable provider callback invoked by [`VariablesStore`].
+pub const DEFAULT_VARIABLES_ENV_PREFIX: &str = "CORDIS_VAR_";
+
 pub type VariablesProvider =
     Arc<dyn Fn(Option<&str>, &str) -> Option<String> + Send + Sync + 'static>;
 
@@ -383,13 +828,45 @@ struct VariablesStoreInner {
     global: HashMap<String, String>,
     global_sorted_keys: BTreeSet<String>,
     per_plugin: HashMap<String, HashMap<String, String>>,
+    secret_keys: HashSet<String>,
     provider: Option<VariablesProvider>,
 }
 
-/// Thread-safe, O(1) runtime configuration and secrets variable store.
 #[derive(Clone, Default)]
 pub struct VariablesStore {
     inner: Arc<RwLock<VariablesStoreInner>>,
+}
+
+impl std::fmt::Debug for VariablesStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let g = read(&self.inner);
+        fn redact<'a>(secrets: &HashSet<String>, k: &str, v: &'a str) -> &'a str {
+            if secrets.contains(k) { "[REDACTED]" } else { v }
+        }
+        let global: BTreeMap<&str, &str> = g
+            .global
+            .iter()
+            .map(|(k, v)| (k.as_str(), redact(&g.secret_keys, k, v.as_str())))
+            .collect();
+        let per_plugin: BTreeMap<&str, BTreeMap<&str, &str>> = g
+            .per_plugin
+            .iter()
+            .map(|(p, vars)| {
+                (
+                    p.as_str(),
+                    vars.iter()
+                        .map(|(k, v)| (k.as_str(), redact(&g.secret_keys, k, v.as_str())))
+                        .collect(),
+                )
+            })
+            .collect();
+        f.debug_struct("VariablesStore")
+            .field("global", &global)
+            .field("per_plugin", &per_plugin)
+            .field("secret_keys_count", &g.secret_keys.len())
+            .field("has_provider", &g.provider.is_some())
+            .finish()
+    }
 }
 
 impl VariablesStore {
@@ -397,9 +874,47 @@ impl VariablesStore {
         Self::default()
     }
 
+    pub fn from_iter_env_prefix<I, K, V>(prefix: &str, iter: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: Into<String>,
+    {
+        let store = Self::new();
+        for (raw_key, value) in iter {
+            if let Some(stripped) = raw_key.as_ref().strip_prefix(prefix)
+                && !stripped.is_empty()
+            {
+                store.set(stripped.to_ascii_lowercase(), value);
+            }
+        }
+        store
+    }
+
+    pub fn load_env_prefix(&self, prefix: &str) -> usize {
+        let mut loaded = 0usize;
+        for (raw_key, value) in std::env::vars() {
+            if let Some(stripped) = raw_key.strip_prefix(prefix)
+                && !stripped.is_empty()
+            {
+                self.set(stripped.to_ascii_lowercase(), value);
+                loaded += 1;
+            }
+        }
+        loaded
+    }
+
+    pub fn from_env_prefix(prefix: &str) -> Self {
+        Self::from_iter_env_prefix(prefix, std::env::vars())
+    }
+
+    pub fn from_env() -> Self {
+        Self::from_env_prefix(DEFAULT_VARIABLES_ENV_PREFIX)
+    }
+
     pub fn set(&self, key: impl Into<String>, value: impl Into<String>) {
-        let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
-        let inner = &mut *guard;
+        let mut g = write(&self.inner);
+        let inner = &mut *g;
         match inner.global.entry(key.into()) {
             Entry::Occupied(mut o) => *o.get_mut() = value.into(),
             Entry::Vacant(v) => {
@@ -414,15 +929,54 @@ impl VariablesStore {
         self
     }
 
+    pub fn mark_secret(&self, key: impl Into<String>) {
+        write(&self.inner).secret_keys.insert(key.into());
+    }
+
+    pub fn set_secret(&self, key: impl Into<String>, value: impl Into<String>) {
+        let key = key.into();
+        self.mark_secret(key.clone());
+        self.set(key, value);
+    }
+
+    pub fn with_secret(self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.set_secret(key, value);
+        self
+    }
+
+    pub fn is_secret(&self, key: &str) -> bool {
+        read(&self.inner).secret_keys.contains(key)
+    }
+
+    pub fn redacted_snapshot(&self, plugin_name: Option<&str>) -> BTreeMap<String, String> {
+        let g = read(&self.inner);
+        let redact = |k: &String, v: &String| {
+            if g.secret_keys.contains(k) {
+                "[REDACTED]".to_owned()
+            } else {
+                v.clone()
+            }
+        };
+        let mut out: BTreeMap<String, String> = g
+            .global
+            .iter()
+            .map(|(k, v)| (k.clone(), redact(k, v)))
+            .collect();
+        if let Some(scoped) = plugin_name.and_then(|p| g.per_plugin.get(p)) {
+            for (k, v) in scoped {
+                out.insert(k.clone(), redact(k, v));
+            }
+        }
+        out
+    }
+
     pub fn set_for_plugin(
         &self,
         plugin_name: impl Into<String>,
         key: impl Into<String>,
         value: impl Into<String>,
     ) {
-        self.inner
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
+        write(&self.inner)
             .per_plugin
             .entry(plugin_name.into())
             .or_default()
@@ -439,44 +993,43 @@ impl VariablesStore {
         self
     }
 
-    pub fn with_provider<F>(self, provider: F) -> Self
-    where
-        F: Fn(Option<&str>, &str) -> Option<String> + Send + Sync + 'static,
-    {
-        self.inner
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .provider = Some(Arc::new(provider));
+    pub fn with_provider(
+        self,
+        provider: impl Fn(Option<&str>, &str) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        write(&self.inner).provider = Some(Arc::new(provider));
         self
     }
 
     pub fn get(&self, plugin_name: Option<&str>, key: &str) -> Option<String> {
         let provider = {
-            let guard = self.inner.read().unwrap_or_else(|p| p.into_inner());
-            if let Some(plugin) = plugin_name
-                && let Some(val) = guard.per_plugin.get(plugin).and_then(|m| m.get(key))
+            let g = read(&self.inner);
+            if let Some(val) = plugin_name
+                .and_then(|p| g.per_plugin.get(p))
+                .and_then(|m| m.get(key))
             {
                 return Some(val.clone());
             }
-            if let Some(val) = guard.global.get(key) {
+            if let Some(val) = g.global.get(key) {
                 return Some(val.clone());
             }
-            guard.provider.clone()
+            g.provider.clone()
         };
         provider.and_then(|cb| cb(plugin_name, key))
     }
 
     pub fn keys_for_plugin(&self, plugin_name: Option<&str>) -> Vec<String> {
-        let guard = self.inner.read().unwrap_or_else(|p| p.into_inner());
-        let scoped = plugin_name.and_then(|p| guard.per_plugin.get(p));
-        let Some(scoped) = scoped.filter(|m| !m.is_empty()) else {
-            return guard.global_sorted_keys.iter().cloned().collect();
+        let g = read(&self.inner);
+        let Some(scoped) = plugin_name
+            .and_then(|p| g.per_plugin.get(p))
+            .filter(|m| !m.is_empty())
+        else {
+            return g.global_sorted_keys.iter().cloned().collect();
         };
-        let mut keys = Vec::with_capacity(guard.global_sorted_keys.len() + scoped.len());
-        keys.extend(guard.global_sorted_keys.iter().cloned());
+        let mut keys: Vec<String> = g.global_sorted_keys.iter().cloned().collect();
         let mut added = false;
         for key in scoped.keys() {
-            if !guard.global.contains_key(key) {
+            if !g.global.contains_key(key) {
                 keys.push(key.clone());
                 added = true;
             }
@@ -495,69 +1048,60 @@ impl VariablesStore {
         if allowed.is_empty() {
             return Vec::new();
         }
-        let guard = self.inner.read().unwrap_or_else(|p| p.into_inner());
-        let scoped = plugin_name.and_then(|p| guard.per_plugin.get(p));
-        let store_len = guard
-            .global
-            .len()
-            .saturating_add(scoped.map_or(0, HashMap::len));
-
-        let mut matched = Vec::new();
-        if allowed.len() <= store_len {
-            for key in allowed {
-                if scoped.is_some_and(|m| m.contains_key(key)) || guard.global.contains_key(key) {
-                    matched.push(key.clone());
-                }
-            }
-            matched.sort();
+        let g = read(&self.inner);
+        let scoped = plugin_name.and_then(|p| g.per_plugin.get(p));
+        let mut matched: Vec<String> = if allowed.len()
+            <= g.global
+                .len()
+                .saturating_add(scoped.map_or(0, HashMap::len))
+        {
+            allowed
+                .iter()
+                .filter(|k| scoped.is_some_and(|m| m.contains_key(*k)) || g.global.contains_key(*k))
+                .cloned()
+                .collect()
         } else {
-            for key in &guard.global_sorted_keys {
-                if allowed.contains(key) {
-                    matched.push(key.clone());
-                }
-            }
-            let mut added = false;
+            let mut out: Vec<String> = g
+                .global_sorted_keys
+                .iter()
+                .filter(|k| allowed.contains(*k))
+                .cloned()
+                .collect();
             if let Some(scoped) = scoped {
-                for key in scoped.keys() {
-                    if !guard.global.contains_key(key) && allowed.contains(key) {
-                        matched.push(key.clone());
-                        added = true;
+                for k in scoped.keys() {
+                    if !g.global.contains_key(k) && allowed.contains(k) {
+                        out.push(k.clone());
                     }
                 }
             }
-            if added {
-                matched.sort();
-            }
-        }
+            out
+        };
+        matched.sort();
         matched
     }
 }
 
-/// Creates a capability-scoped `variables` [`WasmRpcService`] bridge backed by [`VariablesStore`].
 pub fn variables_rpc_service(store: VariablesStore) -> WasmRpcService {
-    let (s1, s2) = (store.clone(), store.clone());
-    let routes = HashMap::from([
-        (
-            "get",
-            sync_route(move |caller, req: VariableGetRequest| {
+    let s1 = store.clone();
+    WasmRpcService::new_sync_with_context(SERVICE_VARIABLES, move |caller, method, payload| {
+        match method {
+            "get" => rpc_sync(&payload, |req: VariableGetRequest| {
                 caller.check_variable(&req.key)?;
                 Ok(VariableGetResponse {
                     value: s1.get(caller.plugin_name(), &req.key),
                 })
             }),
-        ),
-        (
-            "list_keys",
-            sync_route(move |caller, (): ()| {
+            "list_keys" => rpc_sync(&payload, |(): ()| {
                 let keys = match caller.allowed_variables() {
-                    Some(allowed) => s2.keys_for_plugin_allowed(caller.plugin_name(), allowed),
-                    None => s2.keys_for_plugin(caller.plugin_name()),
+                    Some(allowed) => s1.keys_for_plugin_allowed(caller.plugin_name(), allowed),
+                    None => s1.keys_for_plugin(caller.plugin_name()),
                 };
                 Ok(VariableListKeysResponse { keys })
             }),
-        ),
-    ]);
-    build_sync_context_routed_service(SERVICE_VARIABLES, routes).with_typed_variables(store)
+            _ => Err(unknown_method_error(SERVICE_VARIABLES, method)),
+        }
+    })
+    .with_typed_variables(store)
 }
 
 // ---------------------------------------------------------------------------
@@ -566,13 +1110,13 @@ pub fn variables_rpc_service(store: VariablesStore) -> WasmRpcService {
 
 #[cfg(feature = "package-manager-bridge")]
 mod pm_bridge {
-    use super::{async_route, build_routed_service};
+    use super::unknown_method_error;
     use crate::abi::{
         AgentInfoResponse, GetPackageRequest, GetPackageResponse, ListPackagesResponse,
         PackageInfo, ResolvePackageRequest, ResolvePackageResponse, SERVICE_PACKAGE_MANAGER,
+        decode_postcard, encode_postcard,
     };
-    use crate::host::WasmRpcService;
-    use std::collections::HashMap;
+    use crate::host::{WasmRpcOutput, WasmRpcService};
     use std::path::{Component, Path, PathBuf};
     use std::sync::Arc;
 
@@ -601,10 +1145,9 @@ mod pm_bridge {
                 }
             }
         }
-        if !has_normal {
-            return Err(format!("{label} must be non-empty"));
-        }
-        Ok(())
+        has_normal
+            .then_some(())
+            .ok_or_else(|| format!("{label} must be non-empty"))
     }
 
     fn normalize_virtual_rel_path(path: &Path) -> String {
@@ -641,7 +1184,7 @@ mod pm_bridge {
         format!("packages/{pkg_name}")
     }
 
-    fn package_state_to_info(
+    fn to_info(
         pkg: &cordis_package_manager::state::PackageState,
         raw_root: &Path,
         canonical_root: &Path,
@@ -667,21 +1210,21 @@ mod pm_bridge {
         name: String,
     ) -> Result<Option<PackageInfo>, String> {
         let index = pm.package_index().await.map_err(|e| e.to_string())?;
-        let canonical_root = canonical_pm_root(&pm).await;
+        let canon = canonical_pm_root(&pm).await;
         Ok(index
             .get_by_name(&name)
-            .map(|pkg| package_state_to_info(pkg, pm.root(), &canonical_root)))
+            .map(|p| to_info(p, pm.root(), &canon)))
     }
 
     async fn pm_list(
         pm: Arc<cordis_package_manager::PackageManager>,
     ) -> Result<Vec<PackageInfo>, String> {
         let index = pm.package_index().await.map_err(|e| e.to_string())?;
-        let canonical_root = canonical_pm_root(&pm).await;
+        let canon = canonical_pm_root(&pm).await;
         Ok(index
             .packages()
             .iter()
-            .map(|pkg| package_state_to_info(pkg, pm.root(), &canonical_root))
+            .map(|p| to_info(p, pm.root(), &canon))
             .collect())
     }
 
@@ -691,39 +1234,36 @@ mod pm_bridge {
         from_dir: Option<String>,
     ) -> Result<Option<String>, String> {
         validate_normal_relative_path(&specifier, "package specifier")?;
-        let canonical_root = canonical_pm_root(&pm).await;
+        let canon = canonical_pm_root(&pm).await;
         let index = pm.package_index().await.map_err(|e| e.to_string())?;
         if let Some(pkg) = index.get_by_name(&specifier) {
             return Ok(Some(confine_package_path(
                 &pkg.realpath,
                 pm.root(),
-                &canonical_root,
+                &canon,
                 &pkg.name,
             )));
         }
-
         let root = pm.root();
-        let base = match from_dir {
-            Some(ref rel) if !rel.is_empty() => {
+        let base = match from_dir.as_deref() {
+            Some(rel) if !rel.is_empty() => {
                 validate_normal_relative_path(rel, "from_dir")?;
                 root.join(rel)
             }
             _ => root.to_path_buf(),
         };
         let candidate = base.join(&specifier);
-        let resolved_path = if tokio::fs::try_exists(&candidate).await.unwrap_or(false) {
-            match tokio::fs::canonicalize(&candidate).await {
-                Ok(canonical) if canonical.starts_with(&canonical_root) => canonical
-                    .strip_prefix(&canonical_root)
-                    .ok()
-                    .map(normalize_virtual_rel_path)
-                    .filter(|rel| !rel.is_empty()),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        Ok(resolved_path)
+        if !tokio::fs::try_exists(&candidate).await.unwrap_or(false) {
+            return Ok(None);
+        }
+        Ok(match tokio::fs::canonicalize(&candidate).await {
+            Ok(c) if c.starts_with(&canon) => c
+                .strip_prefix(&canon)
+                .ok()
+                .map(normalize_virtual_rel_path)
+                .filter(|rel| !rel.is_empty()),
+            _ => None,
+        })
     }
 
     async fn pm_agent(
@@ -736,61 +1276,49 @@ mod pm_bridge {
         })
     }
 
-    /// Creates a read-only `package_manager` [`WasmRpcService`] bridge.
     pub fn package_manager_rpc_service(
         pm: Arc<cordis_package_manager::PackageManager>,
     ) -> WasmRpcService {
-        let (p1, p2, p3, p4) = (
-            Arc::clone(&pm),
-            Arc::clone(&pm),
-            Arc::clone(&pm),
-            Arc::clone(&pm),
-        );
-        let routes = HashMap::from([
-            (
-                "get",
-                async_route(move |req: GetPackageRequest| {
-                    let pm = Arc::clone(&p1);
-                    async move {
-                        Ok(GetPackageResponse {
+        let pm_rpc = Arc::clone(&pm);
+        let svc =
+            WasmRpcService::new_dispatch(SERVICE_PACKAGE_MANAGER, move |_c, method, payload| {
+                let pm = Arc::clone(&pm_rpc);
+                match method {
+                    "get" => WasmRpcOutput::Future(Box::pin(async move {
+                        let req: GetPackageRequest =
+                            decode_postcard(&payload).map_err(|e| e.to_string())?;
+                        encode_postcard(&GetPackageResponse {
                             package: pm_get(pm, req.name).await?,
                         })
-                    }
-                }),
-            ),
-            (
-                "list",
-                async_route(move |(): ()| {
-                    let pm = Arc::clone(&p2);
-                    async move {
-                        Ok(ListPackagesResponse {
+                        .map_err(|e| e.to_string())
+                    })),
+                    "list" => WasmRpcOutput::Future(Box::pin(async move {
+                        let (): () = decode_postcard(&payload).map_err(|e| e.to_string())?;
+                        encode_postcard(&ListPackagesResponse {
                             packages: pm_list(pm).await?,
                         })
-                    }
-                }),
-            ),
-            (
-                "resolve",
-                async_route(move |req: ResolvePackageRequest| {
-                    let pm = Arc::clone(&p3);
-                    async move {
-                        Ok(ResolvePackageResponse {
+                        .map_err(|e| e.to_string())
+                    })),
+                    "resolve" => WasmRpcOutput::Future(Box::pin(async move {
+                        let req: ResolvePackageRequest =
+                            decode_postcard(&payload).map_err(|e| e.to_string())?;
+                        encode_postcard(&ResolvePackageResponse {
                             resolved_path: pm_resolve(pm, req.specifier, req.from_dir).await?,
                         })
-                    }
-                }),
-            ),
-            (
-                "agent",
-                async_route(move |(): ()| {
-                    let pm = Arc::clone(&p4);
-                    async move { pm_agent(pm).await }
-                }),
-            ),
-        ]);
-
+                        .map_err(|e| e.to_string())
+                    })),
+                    "agent" => WasmRpcOutput::Future(Box::pin(async move {
+                        let (): () = decode_postcard(&payload).map_err(|e| e.to_string())?;
+                        encode_postcard(&pm_agent(pm).await?).map_err(|e| e.to_string())
+                    })),
+                    _ => WasmRpcOutput::Ready(Err(unknown_method_error(
+                        SERVICE_PACKAGE_MANAGER,
+                        method,
+                    ))),
+                }
+            });
         let (h1, h2, h3, h4) = (Arc::clone(&pm), Arc::clone(&pm), Arc::clone(&pm), pm);
-        build_routed_service(SERVICE_PACKAGE_MANAGER, routes).with_typed_package_manager(
+        svc.with_typed_package_manager(
             move |name| Box::pin(pm_get(Arc::clone(&h1), name)),
             move || Box::pin(pm_list(Arc::clone(&h2))),
             move |spec, from| Box::pin(pm_resolve(Arc::clone(&h3), spec, from)),
@@ -803,10 +1331,233 @@ mod pm_bridge {
 pub use pm_bridge::package_manager_rpc_service;
 
 // ---------------------------------------------------------------------------
+// ntex HTTP Bridge (re-exported as crate::http)
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "ntex")]
+pub mod ntex_http {
+    use crate::abi::{HttpRequestEnvelope, HttpResponseEnvelope, WasmPluginAbiVersion};
+    use crate::error::WasmHostError;
+    use crate::loader::{WasmPluginHandle, WasmPluginHandleSlot};
+    use cordis_core::Context;
+    use cordis_core::lock::{read, write};
+    use cordis_server::wasm::WasmHttpHandler;
+    use cordis_server::{
+        HttpRoute, RouteOptions, RoutePath, Server, ServerError, WasmPluginHandler,
+    };
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, RwLock};
+
+    pub const HTTP_ROUTE_EVENT_PREFIX: &str = "http:route:";
+    pub type WasmHttpErrorHook = Arc<dyn Fn(&WasmHostError, &str) + Send + Sync + 'static>;
+    type SharedErrorHook = Option<Arc<RwLock<Option<WasmHttpErrorHook>>>>;
+
+    pub fn wasm_route_event_name(method: &str, path: &str) -> String {
+        format!(
+            "{HTTP_ROUTE_EVENT_PREFIX}{} {path}",
+            method.to_ascii_uppercase()
+        )
+    }
+
+    pub fn wasm_plugin_handler(
+        event_name: impl Into<String>,
+        handle: WasmPluginHandle,
+    ) -> WasmPluginHandler {
+        bytes_handler(
+            event_name,
+            WasmPluginHandleSlot::with_handle(handle),
+            None,
+            None,
+        )
+    }
+
+    fn map_err(
+        err: WasmHostError,
+        error_hook: &SharedErrorHook,
+        next_error_id: &Option<Arc<AtomicU64>>,
+    ) -> ServerError {
+        let id = match next_error_id {
+            Some(c) => format!("wasm-http-{:016x}", c.fetch_add(1, Ordering::Relaxed) + 1),
+            None => "wasm-http".to_owned(),
+        };
+        if let Some(slot) = error_hook
+            && let Some(hook) = read(slot).clone()
+        {
+            hook(&err, &id);
+        }
+        ServerError::internal(format!("wasm plugin error (correlation_id: {id})"))
+    }
+
+    fn bytes_handler(
+        event_name: impl Into<String>,
+        slot: WasmPluginHandleSlot,
+        error_hook: SharedErrorHook,
+        next_error_id: Option<Arc<AtomicU64>>,
+    ) -> WasmPluginHandler {
+        let event_name = Arc::<str>::from(event_name.into());
+        Arc::new(move |req_bytes: Vec<u8>| {
+            let (slot, ev, hook, nid) = (
+                slot.clone(),
+                Arc::clone(&event_name),
+                error_hook.clone(),
+                next_error_id.clone(),
+            );
+            Box::pin(async move {
+                let handle = slot
+                    .get()
+                    .ok_or_else(|| ServerError::internal("wasm plugin handle unavailable"))?;
+                let res = if handle.abi_version() == WasmPluginAbiVersion::V0_1_0 {
+                    handle.call_event(&ev, req_bytes).await
+                } else {
+                    match HttpRequestEnvelope::from_postcard(&req_bytes) {
+                        Ok(req) => handle
+                            .call_http_request(&ev, &req)
+                            .await
+                            .and_then(|r| Ok(r.to_postcard()?)),
+                        Err(e) => Err(e.into()),
+                    }
+                };
+                res.map_err(|e| map_err(e, &hook, &nid))
+            })
+        })
+    }
+
+    fn typed_handler(
+        event_name: impl Into<String>,
+        slot: WasmPluginHandleSlot,
+        error_hook: SharedErrorHook,
+        next_error_id: Option<Arc<AtomicU64>>,
+    ) -> WasmHttpHandler {
+        let event_name = Arc::<str>::from(event_name.into());
+        Arc::new(move |request: HttpRequestEnvelope| {
+            let (slot, ev, hook, nid) = (
+                slot.clone(),
+                Arc::clone(&event_name),
+                error_hook.clone(),
+                next_error_id.clone(),
+            );
+            Box::pin(async move {
+                let handle = slot
+                    .get()
+                    .ok_or_else(|| ServerError::internal("wasm plugin handle unavailable"))?;
+                let res = if handle.abi_version() == WasmPluginAbiVersion::V0_2_0 {
+                    handle.call_http_request(&ev, &request).await
+                } else {
+                    match request.to_postcard() {
+                        Ok(bytes) => handle
+                            .call_event(&ev, bytes)
+                            .await
+                            .and_then(|b| Ok(HttpResponseEnvelope::from_postcard(&b)?)),
+                        Err(e) => Err(e.into()),
+                    }
+                };
+                res.map_err(|e| map_err(e, &hook, &nid))
+            })
+        })
+    }
+
+    #[derive(Clone)]
+    pub struct WasmHttpBridge {
+        server: Server,
+        error_hook: Arc<RwLock<Option<WasmHttpErrorHook>>>,
+        next_error_id: Arc<AtomicU64>,
+    }
+
+    impl WasmHttpBridge {
+        pub fn new(server: Server) -> Self {
+            Self {
+                server,
+                error_hook: Arc::new(RwLock::new(None)),
+                next_error_id: Arc::new(AtomicU64::new(0)),
+            }
+        }
+        pub fn server(&self) -> &Server {
+            &self.server
+        }
+        pub fn with_error_hook(
+            self,
+            hook: impl Fn(&WasmHostError, &str) + Send + Sync + 'static,
+        ) -> Self {
+            self.set_error_hook(hook);
+            self
+        }
+        pub fn set_error_hook(&self, hook: impl Fn(&WasmHostError, &str) + Send + Sync + 'static) {
+            *write(&self.error_hook) = Some(Arc::new(hook));
+        }
+        pub fn handler(
+            &self,
+            event_name: impl Into<String>,
+            handle: WasmPluginHandle,
+        ) -> WasmPluginHandler {
+            self.handler_from_slot(event_name, WasmPluginHandleSlot::with_handle(handle))
+        }
+        pub fn handler_from_slot(
+            &self,
+            event_name: impl Into<String>,
+            slot: WasmPluginHandleSlot,
+        ) -> WasmPluginHandler {
+            bytes_handler(
+                event_name,
+                slot,
+                Some(Arc::clone(&self.error_hook)),
+                Some(Arc::clone(&self.next_error_id)),
+            )
+        }
+        pub fn register_route(
+            &self,
+            ctx: &Context,
+            method: &str,
+            path: impl Into<RoutePath>,
+            handle: WasmPluginHandle,
+            options: RouteOptions,
+        ) -> Result<Arc<HttpRoute>, ServerError> {
+            let path = path.into();
+            let event_name = wasm_route_event_name(method, path.as_str());
+            self.register_route_with_event(ctx, method, path, event_name, handle, options)
+        }
+        pub fn register_route_with_event(
+            &self,
+            ctx: &Context,
+            method: &str,
+            path: impl Into<RoutePath>,
+            event_name: impl Into<String>,
+            handle: WasmPluginHandle,
+            options: RouteOptions,
+        ) -> Result<Arc<HttpRoute>, ServerError> {
+            self.register_route_from_slot(
+                ctx,
+                method,
+                path,
+                event_name,
+                WasmPluginHandleSlot::with_handle(handle),
+                options,
+            )
+        }
+        pub fn register_route_from_slot(
+            &self,
+            ctx: &Context,
+            method: &str,
+            path: impl Into<RoutePath>,
+            event_name: impl Into<String>,
+            slot: WasmPluginHandleSlot,
+            options: RouteOptions,
+        ) -> Result<Arc<HttpRoute>, ServerError> {
+            let handler = typed_handler(
+                event_name,
+                slot,
+                Some(Arc::clone(&self.error_hook)),
+                Some(Arc::clone(&self.next_error_id)),
+            );
+            self.server
+                .register_typed_wasm_route(ctx, method, path, handler, options)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Server Route Registry & Bridge
 // ---------------------------------------------------------------------------
 
-/// A route registered by a WASM plugin through the `server` RPC bridge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegisteredWasmRoute {
     pub route_id: u64,
@@ -814,25 +1565,6 @@ pub struct RegisteredWasmRoute {
     pub method: String,
     pub path: String,
     pub event_name: String,
-}
-
-const STACK_METHOD_LEN: usize = 32;
-
-#[inline]
-fn with_upper_ascii_method<R>(method: &str, f: impl FnOnce(&str) -> R) -> R {
-    if !method.bytes().any(|b| b.is_ascii_lowercase()) {
-        return f(method);
-    }
-    let bytes = method.as_bytes();
-    if bytes.len() <= STACK_METHOD_LEN {
-        let mut buf = [0u8; STACK_METHOD_LEN];
-        for (dst, &src) in buf[..bytes.len()].iter_mut().zip(bytes) {
-            *dst = src.to_ascii_uppercase();
-        }
-        f(std::str::from_utf8(&buf[..bytes.len()]).expect("ASCII uppercasing preserves UTF-8"))
-    } else {
-        f(&method.to_ascii_uppercase())
-    }
 }
 
 #[cfg(feature = "ntex")]
@@ -852,7 +1584,7 @@ struct RouteRegistryInner {
     by_owner: HashMap<u64, HashSet<u64>>,
     hooked_owners: HashSet<u64>,
     #[cfg(feature = "ntex")]
-    http_bridge: Option<(u64, crate::http::WasmHttpBridge)>,
+    http_bridge: Option<(u64, ntex_http::WasmHttpBridge)>,
     #[cfg(feature = "ntex")]
     default_route_options: cordis_server::RouteOptions,
     #[cfg(feature = "ntex")]
@@ -864,18 +1596,15 @@ struct RouteRegistryInner {
 }
 
 impl RouteRegistryInner {
-    #[inline]
     fn get_route_id(&self, upper_method: &str, path: &str) -> Option<u64> {
         self.by_key.get(upper_method)?.get(path).copied()
     }
-
     fn insert_key(&mut self, upper_method: String, path: String, route_id: u64) -> Option<u64> {
         self.by_key
             .entry(upper_method)
             .or_default()
             .insert(path, route_id)
     }
-
     fn remove_key(&mut self, upper_method: &str, path: &str) {
         if let Some(paths) = self.by_key.get_mut(upper_method) {
             paths.remove(path);
@@ -884,16 +1613,6 @@ impl RouteRegistryInner {
             }
         }
     }
-
-    fn detach_owner_route(&mut self, owner_id: u64, route_id: u64) {
-        if let Some(set) = self.by_owner.get_mut(&owner_id) {
-            set.remove(&route_id);
-            if set.is_empty() {
-                self.by_owner.remove(&owner_id);
-            }
-        }
-    }
-
     fn remove_existing_route(
         &mut self,
         route_id: u64,
@@ -906,14 +1625,18 @@ impl RouteRegistryInner {
         {
             self.remove_key(&route.method, &route.path);
         }
-        if let Some(oid) = route.owner_id {
-            self.detach_owner_route(oid, route_id);
+        if let Some(oid) = route.owner_id
+            && let Some(set) = self.by_owner.get_mut(&oid)
+        {
+            set.remove(&route_id);
+            if set.is_empty() {
+                self.by_owner.remove(&oid);
+            }
         }
         Some(route)
     }
 }
 
-/// O(1) thread-safe HTTP route registry shared between [`server_rpc_service`] and host dispatchers.
 #[derive(Clone)]
 pub struct ServerRouteRegistry {
     next_id: Arc<AtomicU64>,
@@ -948,29 +1671,26 @@ impl ServerRouteRegistry {
     }
 
     #[cfg(feature = "ntex")]
-    pub fn with_http_bridge(bridge: crate::http::WasmHttpBridge) -> Self {
-        let registry = Self::new();
-        let _ = registry.attach_http_bridge(bridge);
-        registry
+    pub fn with_http_bridge(bridge: ntex_http::WasmHttpBridge) -> Self {
+        let r = Self::new();
+        let _ = r.attach_http_bridge(bridge);
+        r
     }
 
     #[cfg(feature = "ntex")]
     pub fn with_http_bridge_and_limits(
-        bridge: crate::http::WasmHttpBridge,
+        bridge: ntex_http::WasmHttpBridge,
         max_routes_per_plugin: usize,
         max_global_routes: usize,
     ) -> Self {
-        let registry = Self::with_limits(max_routes_per_plugin, max_global_routes);
-        let _ = registry.attach_http_bridge(bridge);
-        registry
+        let r = Self::with_limits(max_routes_per_plugin, max_global_routes);
+        let _ = r.attach_http_bridge(bridge);
+        r
     }
 
     #[cfg(feature = "ntex")]
     pub fn with_default_route_options(self, options: cordis_server::RouteOptions) -> Self {
-        self.inner
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .default_route_options = options;
+        write(&self.inner).default_route_options = options;
         self
     }
 
@@ -982,14 +1702,13 @@ impl ServerRouteRegistry {
         live_route: Arc<cordis_server::HttpRoute>,
     ) {
         let disposed_early = {
-            let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
-            if guard.by_id.contains_key(&route_id)
-                && guard
-                    .http_bridge
+            let mut g = write(&self.inner);
+            if g.by_id.contains_key(&route_id)
+                && g.http_bridge
                     .as_ref()
                     .is_some_and(|(id, _)| *id == bridge_id)
             {
-                guard.mounted.insert(route_id, live_route);
+                g.mounted.insert(route_id, live_route);
                 None
             } else {
                 Some(live_route)
@@ -1001,35 +1720,35 @@ impl ServerRouteRegistry {
     }
 
     #[cfg(feature = "ntex")]
-    pub fn attach_http_bridge(&self, bridge: crate::http::WasmHttpBridge) -> Result<u64, String> {
+    pub fn attach_http_bridge(&self, bridge: ntex_http::WasmHttpBridge) -> Result<u64, String> {
         let bridge_id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (old_mounted, pending, route_options) = {
-            let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
-            guard.http_bridge = Some((bridge_id, bridge.clone()));
-            let old_mounted: Vec<_> = guard.mounted.drain().map(|(_, r)| r).collect();
-            let options = guard.default_route_options.clone();
-            let pending: Vec<_> = guard
+        let (old_mounted, pending, opts) = {
+            let mut g = write(&self.inner);
+            g.http_bridge = Some((bridge_id, bridge.clone()));
+            let old: Vec<_> = g.mounted.drain().map(|(_, r)| r).collect();
+            let opts = g.default_route_options.clone();
+            let pending: Vec<_> = g
                 .mount_targets
                 .iter()
-                .filter_map(|(&route_id, target)| {
-                    let r = guard.by_id.get(&route_id)?;
+                .filter_map(|(&rid, t)| {
+                    let r = g.by_id.get(&rid)?;
                     Some((
-                        route_id,
+                        rid,
                         r.method.clone(),
                         r.path.clone(),
                         r.event_name.clone(),
-                        target.ctx.clone(),
-                        target.slot.clone(),
+                        t.ctx.clone(),
+                        t.slot.clone(),
                     ))
                 })
                 .collect();
-            (old_mounted, pending, options)
+            (old, pending, opts)
         };
         for r in old_mounted {
             r.dispose();
         }
         for (route_id, method, path, event_name, ctx, slot) in pending {
-            let mount_result = self
+            let res = self
                 .run_before_mount_hook()
                 .map_err(cordis_server::ServerError::internal)
                 .and_then(|()| {
@@ -1039,11 +1758,11 @@ impl ServerRouteRegistry {
                         path.as_str(),
                         event_name.as_str(),
                         slot,
-                        route_options.clone(),
+                        opts.clone(),
                     )
                 });
-            match mount_result {
-                Ok(live_route) => self.record_mounted_route(bridge_id, route_id, live_route),
+            match res {
+                Ok(live) => self.record_mounted_route(bridge_id, route_id, live),
                 Err(err) => {
                     self.detach_http_bridge_if(bridge_id);
                     return Err(format!(
@@ -1058,14 +1777,14 @@ impl ServerRouteRegistry {
     #[cfg(feature = "ntex")]
     fn detach_bridge_inner(&self, expected_id: Option<u64>) -> usize {
         let mounted: Vec<_> = {
-            let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
+            let mut g = write(&self.inner);
             if let Some(bid) = expected_id
-                && !guard.http_bridge.as_ref().is_some_and(|(id, _)| *id == bid)
+                && !g.http_bridge.as_ref().is_some_and(|(id, _)| *id == bid)
             {
                 return 0;
             }
-            guard.http_bridge = None;
-            guard.mounted.drain().map(|(_, r)| r).collect()
+            g.http_bridge = None;
+            g.mounted.drain().map(|(_, r)| r).collect()
         };
         let count = mounted.len();
         for r in mounted {
@@ -1078,58 +1797,32 @@ impl ServerRouteRegistry {
     pub fn detach_http_bridge(&self) -> usize {
         self.detach_bridge_inner(None)
     }
-
     #[cfg(feature = "ntex")]
     pub fn detach_http_bridge_if(&self, bridge_id: u64) -> usize {
         self.detach_bridge_inner(Some(bridge_id))
     }
-
     #[cfg(feature = "ntex")]
     pub fn has_http_bridge(&self) -> bool {
-        self.inner
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .http_bridge
-            .is_some()
+        read(&self.inner).http_bridge.is_some()
     }
-
     #[cfg(feature = "ntex")]
     pub fn mounted_len(&self) -> usize {
-        self.inner
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .mounted
-            .len()
+        read(&self.inner).mounted.len()
     }
-
     #[doc(hidden)]
     pub fn method_bucket_count(&self) -> usize {
-        self.inner
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .by_key
-            .len()
+        read(&self.inner).by_key.len()
     }
-
     #[cfg(feature = "ntex")]
     #[doc(hidden)]
     pub fn set_before_mount_hook(&self, hook: Option<BeforeMountHook>) {
-        self.inner
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .before_mount_hook = hook;
+        write(&self.inner).before_mount_hook = hook;
     }
-
     #[cfg(feature = "ntex")]
     fn run_before_mount_hook(&self) -> Result<(), String> {
-        let hook = self
-            .inner
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .before_mount_hook
-            .clone();
-        if let Some(hook) = hook {
-            hook()?;
+        let hook = read(&self.inner).before_mount_hook.clone();
+        if let Some(h) = hook {
+            h()?;
         }
         Ok(())
     }
@@ -1138,13 +1831,7 @@ impl ServerRouteRegistry {
         let (Some(owner_id), Some(ctx)) = (caller.owner_id(), caller.ctx()) else {
             return Ok(());
         };
-        if !self
-            .inner
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .hooked_owners
-            .insert(owner_id)
-        {
+        if !write(&self.inner).hooked_owners.insert(owner_id) {
             return Ok(());
         }
         let registry = self.clone();
@@ -1158,11 +1845,7 @@ impl ServerRouteRegistry {
             },
             Some("wasm:server:routes"),
         ) {
-            self.inner
-                .write()
-                .unwrap_or_else(|p| p.into_inner())
-                .hooked_owners
-                .remove(&owner_id);
+            write(&self.inner).hooked_owners.remove(&owner_id);
             return Err(format!(
                 "failed to bind route cleanup to plugin fiber: {err}"
             ));
@@ -1187,19 +1870,18 @@ impl ServerRouteRegistry {
         #[cfg(feature = "ntex")]
         let replaced_mounted;
         {
-            let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
+            let mut g = write(&self.inner);
             #[cfg(feature = "ntex")]
             let mut prev_mounted = None;
-            if let Some(prev_id) =
-                guard.insert_key(route.method.clone(), route.path.clone(), route_id)
+            if let Some(prev_id) = g.insert_key(route.method.clone(), route.path.clone(), route_id)
             {
                 #[cfg(feature = "ntex")]
                 {
-                    prev_mounted = guard.mounted.remove(&prev_id);
+                    prev_mounted = g.mounted.remove(&prev_id);
                 }
-                guard.remove_existing_route(prev_id, false);
+                g.remove_existing_route(prev_id, false);
             }
-            guard.by_id.insert(route_id, route);
+            g.by_id.insert(route_id, route);
             #[cfg(feature = "ntex")]
             {
                 replaced_mounted = prev_mounted;
@@ -1228,10 +1910,10 @@ impl ServerRouteRegistry {
         #[cfg(feature = "ntex")]
         let (replaced_mounted, active_bridge, route_options);
         let route_id = {
-            let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
-            let replacing_id = guard.get_route_id(&method, &path);
+            let mut g = write(&self.inner);
+            let replacing_id = g.get_route_id(&method, &path);
             if let Some(existing_id) = replacing_id
-                && let Some(existing) = guard.by_id.get(&existing_id)
+                && let Some(existing) = g.by_id.get(&existing_id)
                 && owner_id.is_some()
                 && existing.owner_id != owner_id
             {
@@ -1240,21 +1922,21 @@ impl ServerRouteRegistry {
                 ));
             }
             if replacing_id.is_none() {
-                if guard.by_id.len() >= self.max_global_routes {
+                if g.by_id.len() >= self.max_global_routes {
                     return Err(format!(
                         "route limit exceeded: global max {} routes reached",
                         self.max_global_routes
                     ));
                 }
                 if let Some(oid) = owner_id {
-                    let effective_cap = self
+                    let cap = self
                         .max_routes_per_plugin
-                        .map_or(caller.max_routes_per_plugin(), |cap| {
-                            cap.min(caller.max_routes_per_plugin())
+                        .map_or(caller.max_routes_per_plugin(), |c| {
+                            c.min(caller.max_routes_per_plugin())
                         });
-                    if guard.by_owner.get(&oid).map_or(0, HashSet::len) >= effective_cap {
+                    if g.by_owner.get(&oid).map_or(0, HashSet::len) >= cap {
                         return Err(format!(
-                            "route limit exceeded: max {effective_cap} routes allowed per plugin"
+                            "route limit exceeded: max {cap} routes allowed per plugin"
                         ));
                     }
                 }
@@ -1265,12 +1947,12 @@ impl ServerRouteRegistry {
             if let Some(prev_id) = replacing_id {
                 #[cfg(feature = "ntex")]
                 {
-                    prev_mounted = guard.mounted.remove(&prev_id);
+                    prev_mounted = g.mounted.remove(&prev_id);
                 }
-                guard.remove_existing_route(prev_id, false);
+                g.remove_existing_route(prev_id, false);
             }
-            guard.insert_key(method.clone(), path.clone(), route_id);
-            guard.by_id.insert(
+            g.insert_key(method.clone(), path.clone(), route_id);
+            g.by_id.insert(
                 route_id,
                 RegisteredWasmRoute {
                     route_id,
@@ -1281,12 +1963,12 @@ impl ServerRouteRegistry {
                 },
             );
             if let Some(oid) = owner_id {
-                guard.by_owner.entry(oid).or_default().insert(route_id);
+                g.by_owner.entry(oid).or_default().insert(route_id);
             }
             #[cfg(feature = "ntex")]
             {
                 if let (Some(ctx), Some(slot)) = (caller.ctx(), caller.plugin_handle()) {
-                    guard.mount_targets.insert(
+                    g.mount_targets.insert(
                         route_id,
                         DeferredMountTarget {
                             ctx: ctx.clone(),
@@ -1295,8 +1977,8 @@ impl ServerRouteRegistry {
                     );
                 }
                 replaced_mounted = prev_mounted;
-                active_bridge = guard.http_bridge.clone();
-                route_options = guard.default_route_options.clone();
+                active_bridge = g.http_bridge.clone();
+                route_options = g.default_route_options.clone();
             }
             route_id
         };
@@ -1309,7 +1991,7 @@ impl ServerRouteRegistry {
         if let Some((bridge_id, ref bridge)) = active_bridge
             && let (Some(ctx), Some(slot)) = (caller.ctx(), caller.plugin_handle())
         {
-            let mount_result = self
+            let res = self
                 .run_before_mount_hook()
                 .map_err(cordis_server::ServerError::internal)
                 .and_then(|()| {
@@ -1322,14 +2004,14 @@ impl ServerRouteRegistry {
                         route_options,
                     )
                 });
-            match mount_result {
-                Ok(live_route) => self.record_mounted_route(bridge_id, route_id, live_route),
+            match res {
+                Ok(live) => self.record_mounted_route(bridge_id, route_id, live),
                 Err(err) => {
                     let orphaned = {
-                        let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
-                        let mounted = guard.mounted.remove(&route_id);
-                        guard.remove_existing_route(route_id, true);
-                        mounted
+                        let mut g = write(&self.inner);
+                        let m = g.mounted.remove(&route_id);
+                        g.remove_existing_route(route_id, true);
+                        m
                     };
                     if let Some(r) = orphaned {
                         r.dispose();
@@ -1354,8 +2036,8 @@ impl ServerRouteRegistry {
         #[cfg(feature = "ntex")]
         let mounted_route;
         {
-            let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
-            let Some(route) = guard.by_id.get(&route_id) else {
+            let mut g = write(&self.inner);
+            let Some(route) = g.by_id.get(&route_id) else {
                 return Ok(false);
             };
             if caller.owner_id().is_some() && route.owner_id != caller.owner_id() {
@@ -1365,9 +2047,9 @@ impl ServerRouteRegistry {
             }
             #[cfg(feature = "ntex")]
             {
-                mounted_route = guard.mounted.remove(&route_id);
+                mounted_route = g.mounted.remove(&route_id);
             }
-            guard.remove_existing_route(route_id, true);
+            g.remove_existing_route(route_id, true);
         }
         #[cfg(feature = "ntex")]
         if let Some(r) = mounted_route {
@@ -1380,21 +2062,21 @@ impl ServerRouteRegistry {
         #[cfg(feature = "ntex")]
         let mut mounted_routes = Vec::new();
         let removed = {
-            let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
-            guard.hooked_owners.remove(&owner_id);
-            let Some(route_ids) = guard.by_owner.remove(&owner_id) else {
+            let mut g = write(&self.inner);
+            g.hooked_owners.remove(&owner_id);
+            let Some(route_ids) = g.by_owner.remove(&owner_id) else {
                 return 0;
             };
             let mut removed = 0usize;
             for route_id in route_ids {
-                if let Some(route) = guard.by_id.remove(&route_id) {
-                    guard.remove_key(&route.method, &route.path);
+                if let Some(route) = g.by_id.remove(&route_id) {
+                    g.remove_key(&route.method, &route.path);
                     removed += 1;
                 }
                 #[cfg(feature = "ntex")]
                 {
-                    guard.mount_targets.remove(&route_id);
-                    if let Some(r) = guard.mounted.remove(&route_id) {
+                    g.mount_targets.remove(&route_id);
+                    if let Some(r) = g.mounted.remove(&route_id) {
                         mounted_routes.push(r);
                     }
                 }
@@ -1409,28 +2091,25 @@ impl ServerRouteRegistry {
     }
 
     pub fn owner_route_count(&self, owner_id: u64) -> usize {
-        self.inner
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
+        read(&self.inner)
             .by_owner
             .get(&owner_id)
             .map_or(0, HashSet::len)
     }
 
     pub fn lookup(&self, method: &str, path: &str) -> Option<RegisteredWasmRoute> {
-        let guard = self.inner.read().unwrap_or_else(|p| p.into_inner());
-        let route_id = with_upper_ascii_method(method, |u| guard.get_route_id(u, path))?;
-        guard.by_id.get(&route_id).cloned()
+        let g = read(&self.inner);
+        let route_id = if !method.bytes().any(|b| b.is_ascii_lowercase()) {
+            g.get_route_id(method, path)?
+        } else {
+            g.get_route_id(&method.to_ascii_uppercase(), path)?
+        };
+        g.by_id.get(&route_id).cloned()
     }
 
     pub fn len(&self) -> usize {
-        self.inner
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .by_id
-            .len()
+        read(&self.inner).by_id.len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -1460,37 +2139,31 @@ impl ServerRouteRegistry {
     }
 }
 
-/// Creates a pre-wired `server` [`WasmRpcService`] bridge backed by [`ServerRouteRegistry`].
 pub fn server_rpc_service(registry: ServerRouteRegistry) -> WasmRpcService {
-    let (r1, r2) = (registry.clone(), registry.clone());
-    let routes = HashMap::from([
-        (
-            "register_route",
-            sync_route(move |c, req: RegisterRouteRequest| {
-                Ok(RegisterRouteResponse {
-                    route_id: r1.register_validated_for_caller(
-                        c,
-                        req.method,
-                        req.path,
-                        req.event_name,
-                    )?,
-                })
-            }),
-        ),
-        (
-            "unregister_route",
-            sync_route(move |c, req: UnregisterRouteRequest| {
-                Ok(UnregisterRouteResponse {
-                    removed: r2.unregister_for_caller(c, req.route_id)?,
-                })
-            }),
-        ),
-    ]);
-    build_sync_context_routed_service(SERVICE_SERVER, routes).with_typed_server(registry)
+    let r1 = registry.clone();
+    WasmRpcService::new_sync_with_context(SERVICE_SERVER, move |c, method, payload| match method {
+        "register_route" => rpc_sync(&payload, |req: RegisterRouteRequest| {
+            Ok(RegisterRouteResponse {
+                route_id: r1.register_validated_for_caller(
+                    c,
+                    req.method,
+                    req.path,
+                    req.event_name,
+                )?,
+            })
+        }),
+        "unregister_route" => rpc_sync(&payload, |req: UnregisterRouteRequest| {
+            Ok(UnregisterRouteResponse {
+                removed: r1.unregister_for_caller(c, req.route_id)?,
+            })
+        }),
+        _ => Err(unknown_method_error(SERVICE_SERVER, method)),
+    })
+    .with_typed_server(registry)
 }
 
 #[cfg(feature = "ntex")]
-pub fn server_rpc_service_with_bridge(bridge: crate::http::WasmHttpBridge) -> WasmRpcService {
+pub fn server_rpc_service_with_bridge(bridge: ntex_http::WasmHttpBridge) -> WasmRpcService {
     server_rpc_service(ServerRouteRegistry::with_http_bridge(bridge))
 }
 
@@ -1508,8 +2181,8 @@ struct OwnedTimer {
 
 impl OwnedTimer {
     fn dispose(self) {
-        if let Some(handle) = self.handle {
-            handle.dispose();
+        if let Some(h) = self.handle {
+            h.dispose();
         }
         drop(self._abort_sub);
     }
@@ -1574,12 +2247,8 @@ impl Drop for NamedTimeoutCleanupGuard {
     }
 }
 
-fn map_named_timer_info(
-    plugin_name: String,
-    timer_id: u64,
-    host_info: HostNamedTimerInfo,
-) -> NamedTimerInfo {
-    let kind = match host_info.kind {
+fn map_named_timer_info(name: String, timer_id: u64, info: HostNamedTimerInfo) -> NamedTimerInfo {
+    let kind = match info.kind {
         HostNamedTimerKind::Timeout { delay_ms } => NamedTimerKind::Timeout { delay_ms },
         HostNamedTimerKind::Interval { delay_ms } => NamedTimerKind::Interval { delay_ms },
         HostNamedTimerKind::Cron {
@@ -1591,15 +2260,15 @@ fn map_named_timer_info(
         },
     };
     NamedTimerInfo {
-        name: plugin_name,
+        name,
         timer_id,
         kind,
-        next_run_utc_ms: host_info.next_run_utc_ms,
-        paused: host_info.paused,
-        last_run_utc_ms: host_info.last_run_utc_ms,
-        run_count: host_info.run_count,
-        skipped_count: host_info.skipped_count,
-        running: host_info.running,
+        next_run_utc_ms: info.next_run_utc_ms,
+        paused: info.paused,
+        last_run_utc_ms: info.last_run_utc_ms,
+        run_count: info.run_count,
+        skipped_count: info.skipped_count,
+        running: info.running,
     }
 }
 
@@ -1614,17 +2283,17 @@ impl TimerRegistryState {
 
     fn check_limits(
         &self,
-        guard: &TimerRegistryInner,
+        g: &TimerRegistryInner,
         caller: &WasmRpcCallerContext,
     ) -> Result<(), String> {
-        if guard.by_id.len() >= self.max_global_timers {
+        if g.by_id.len() >= self.max_global_timers {
             return Err(format!(
                 "timer limit exceeded: global max {} active timers reached",
                 self.max_global_timers
             ));
         }
         if let Some(oid) = caller.owner_id()
-            && guard.by_owner.get(&oid).map_or(0, HashSet::len) >= caller.max_active_timers()
+            && g.by_owner.get(&oid).map_or(0, HashSet::len) >= caller.max_active_timers()
         {
             return Err(format!(
                 "timer limit exceeded: max {} active timers allowed per plugin",
@@ -1636,13 +2305,13 @@ impl TimerRegistryState {
 
     fn insert_reserved(
         &self,
-        guard: &mut TimerRegistryInner,
+        g: &mut TimerRegistryInner,
         owner_id: Option<u64>,
         name: Option<String>,
         scoped_registry_name: Option<String>,
     ) -> u64 {
         let timer_id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        guard.by_id.insert(
+        g.by_id.insert(
             timer_id,
             OwnedTimer {
                 owner_id,
@@ -1653,11 +2322,10 @@ impl TimerRegistryState {
             },
         );
         if let Some(oid) = owner_id {
-            guard.by_owner.entry(oid).or_default().insert(timer_id);
+            g.by_owner.entry(oid).or_default().insert(timer_id);
         }
         if let Some(name) = name {
-            guard
-                .named_by_owner
+            g.named_by_owner
                 .entry(owner_id)
                 .or_default()
                 .insert(name, timer_id);
@@ -1666,9 +2334,9 @@ impl TimerRegistryState {
     }
 
     fn reserve(&self, caller: &WasmRpcCallerContext) -> Result<u64, String> {
-        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        self.check_limits(&guard, caller)?;
-        Ok(self.insert_reserved(&mut guard, caller.owner_id(), None, None))
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        self.check_limits(&g, caller)?;
+        Ok(self.insert_reserved(&mut g, caller.owner_id(), None, None))
     }
 
     fn reserve_named(
@@ -1678,8 +2346,8 @@ impl TimerRegistryState {
         policy: ConflictPolicy,
     ) -> Result<(u64, String, Option<OwnedTimer>), String> {
         let owner_id = caller.owner_id();
-        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let existing_id = guard
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let existing_id = g
             .named_by_owner
             .get(&owner_id)
             .and_then(|m| m.get(&name))
@@ -1689,32 +2357,17 @@ impl TimerRegistryState {
                 ConflictPolicy::Reject => {
                     return Err(format!("named timer '{name}' already exists"));
                 }
-                ConflictPolicy::Replace => guard.remove_entry_by_id(old_id),
+                ConflictPolicy::Replace => g.remove_entry_by_id(old_id),
             }
         } else {
-            self.check_limits(&guard, caller)?;
+            self.check_limits(&g, caller)?;
             None
         };
-        let timer_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let timer_id = self.insert_reserved(&mut g, owner_id, Some(name), None);
         let scoped = format!("w:{timer_id}");
-        guard.by_id.insert(
-            timer_id,
-            OwnedTimer {
-                owner_id,
-                name: Some(name.clone()),
-                scoped_registry_name: Some(scoped.clone()),
-                handle: None,
-                _abort_sub: None,
-            },
-        );
-        if let Some(oid) = owner_id {
-            guard.by_owner.entry(oid).or_default().insert(timer_id);
+        if let Some(entry) = g.by_id.get_mut(&timer_id) {
+            entry.scoped_registry_name = Some(scoped.clone());
         }
-        guard
-            .named_by_owner
-            .entry(owner_id)
-            .or_default()
-            .insert(name, timer_id);
         Ok((timer_id, scoped, replaced))
     }
 
@@ -1725,8 +2378,8 @@ impl TimerRegistryState {
         abort_sub: Option<AbortSubscription>,
     ) {
         let early = {
-            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(entry) = guard.by_id.get_mut(&timer_id) {
+            let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(entry) = g.by_id.get_mut(&timer_id) {
                 entry.handle = Some(handle);
                 entry._abort_sub = abort_sub;
                 None
@@ -1734,46 +2387,35 @@ impl TimerRegistryState {
                 Some((handle, abort_sub))
             }
         };
-        if let Some((handle, abort_sub)) = early {
-            drop(abort_sub);
-            handle.dispose();
+        if let Some((h, s)) = early {
+            drop(s);
+            h.dispose();
         }
     }
 
     fn remove_fired(&self, timer_id: u64) {
-        let removed = self
+        let _ = self
             .inner
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove_entry_by_id(timer_id);
-        drop(removed);
     }
 
     fn lookup_named(&self, caller: &WasmRpcCallerContext, name: &str) -> Option<(u64, String)> {
-        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let timer_id = *guard.named_by_owner.get(&caller.owner_id())?.get(name)?;
-        let scoped = guard
-            .by_id
-            .get(&timer_id)?
-            .scoped_registry_name
-            .as_ref()?
-            .clone();
-        Some((timer_id, scoped))
+        let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let tid = *g.named_by_owner.get(&caller.owner_id())?.get(name)?;
+        let scoped = g.by_id.get(&tid)?.scoped_registry_name.as_ref()?.clone();
+        Some((tid, scoped))
     }
 
     fn list_named_entries(&self, caller: &WasmRpcCallerContext) -> Vec<(String, u64, String)> {
-        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(map) = guard.named_by_owner.get(&caller.owner_id()) else {
+        let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(map) = g.named_by_owner.get(&caller.owner_id()) else {
             return Vec::new();
         };
         map.iter()
             .filter_map(|(name, &tid)| {
-                let scoped = guard
-                    .by_id
-                    .get(&tid)?
-                    .scoped_registry_name
-                    .as_ref()?
-                    .clone();
+                let scoped = g.by_id.get(&tid)?.scoped_registry_name.as_ref()?.clone();
                 Some((name.clone(), tid, scoped))
             })
             .collect()
@@ -1781,12 +2423,11 @@ impl TimerRegistryState {
 
     fn prune_if_attached(&self, timer_id: u64) {
         let removed = {
-            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            guard
-                .by_id
+            let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            g.by_id
                 .get(&timer_id)
                 .is_some_and(|e| e.handle.is_some())
-                .then(|| guard.remove_entry_by_id(timer_id))
+                .then(|| g.remove_entry_by_id(timer_id))
                 .flatten()
         };
         drop(removed);
@@ -1798,8 +2439,8 @@ impl TimerRegistryState {
         timer_id: u64,
     ) -> Result<bool, String> {
         let removed = {
-            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            let Some(entry) = guard.by_id.get(&timer_id) else {
+            let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(entry) = g.by_id.get(&timer_id) else {
                 return Ok(false);
             };
             if caller.owner_id().is_some() && entry.owner_id != caller.owner_id() {
@@ -1807,7 +2448,7 @@ impl TimerRegistryState {
                     "permission denied: timer {timer_id} is owned by another plugin"
                 ));
             }
-            guard.remove_entry_by_id(timer_id)
+            g.remove_entry_by_id(timer_id)
         };
         if let Some(entry) = removed {
             entry.dispose();
@@ -1817,38 +2458,31 @@ impl TimerRegistryState {
 
     fn cancel_named_for_caller(&self, caller: &WasmRpcCallerContext, name: &str) -> bool {
         let removed = {
-            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            let Some(&timer_id) = guard
+            let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(&tid) = g
                 .named_by_owner
                 .get(&caller.owner_id())
                 .and_then(|m| m.get(name))
             else {
                 return false;
             };
-            guard.remove_entry_by_id(timer_id)
+            g.remove_entry_by_id(tid)
         };
-        match removed {
-            Some(entry) => {
-                entry.dispose();
-                true
-            }
-            None => false,
-        }
+        removed.map(|e| e.dispose()).is_some()
     }
 
     fn clear_all(&self) {
-        let entries = {
-            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            guard.by_owner.clear();
-            guard.named_by_owner.clear();
-            std::mem::take(&mut guard.by_id)
-        };
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        g.by_owner.clear();
+        g.named_by_owner.clear();
+        let entries = std::mem::take(&mut g.by_id);
+        drop(g);
         drop(entries);
     }
 }
 
 #[derive(Clone)]
-struct TimerBridgeCore {
+pub(crate) struct TimerBridgeCore {
     ctx: Context,
     base_timer: Arc<TimerService>,
     state: Arc<TimerRegistryState>,
@@ -1867,23 +2501,34 @@ impl TimerBridgeCore {
         } else {
             (*self.base_timer).clone()
         };
-        if timer.is_disposed() {
-            return Err("timer scope has been disposed".to_owned());
-        }
-        Ok(timer)
+        (!timer.is_disposed())
+            .then_some(timer)
+            .ok_or_else(|| "timer scope has been disposed".to_owned())
     }
 
     fn attach(&self, caller: &WasmRpcCallerContext, timer_id: u64, handle: TimerHandle) {
         let abort_sub = caller.ctx().map(|caller_ctx| {
             let state = Arc::clone(&self.state);
-            caller_ctx.fiber().signal().on_abort_scoped(move || {
-                state.remove_fired(timer_id);
-            })
+            caller_ctx
+                .fiber()
+                .signal()
+                .on_abort_scoped(move || state.remove_fired(timer_id))
         });
         self.state.attach_handle(timer_id, handle, abort_sub);
     }
 
-    fn schedule(
+    fn check_interval(caller: &WasmRpcCallerContext, delay_ms: u64) -> Result<(), String> {
+        if delay_ms < caller.min_timer_interval_ms() {
+            return Err(format!(
+                "timer interval {}ms is below minimum allowed {}ms",
+                delay_ms,
+                caller.min_timer_interval_ms()
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn schedule(
         &self,
         caller: &WasmRpcCallerContext,
         req: ScheduleTimerRequest,
@@ -1891,12 +2536,8 @@ impl TimerBridgeCore {
         let timer = self.scoped_timer(caller)?;
         caller.check_event_capability(&req.event_name)?;
         let hops = caller.next_event_hops(&req.event_name)?;
-        if req.repeat && req.delay_ms < caller.min_timer_interval_ms() {
-            return Err(format!(
-                "timer interval {}ms is below minimum allowed {}ms",
-                req.delay_ms,
-                caller.min_timer_interval_ms()
-            ));
+        if req.repeat {
+            Self::check_interval(caller, req.delay_ms)?;
         }
         let timer_id = self.state.reserve(caller)?;
         let delay = Duration::from_millis(req.delay_ms);
@@ -1921,7 +2562,23 @@ impl TimerBridgeCore {
         Ok(timer_id)
     }
 
-    fn schedule_cron(
+    pub(crate) fn cancel(
+        &self,
+        caller: &WasmRpcCallerContext,
+        timer_id: u64,
+    ) -> Result<bool, String> {
+        self.state.cancel_for_caller(caller, timer_id)
+    }
+
+    pub(crate) fn cancel_named(
+        &self,
+        caller: &WasmRpcCallerContext,
+        name: &str,
+    ) -> Result<bool, String> {
+        Ok(self.state.cancel_named_for_caller(caller, name))
+    }
+
+    pub(crate) fn schedule_cron(
         &self,
         caller: &WasmRpcCallerContext,
         req: ScheduleCronRequest,
@@ -1945,7 +2602,7 @@ impl TimerBridgeCore {
         Ok(timer_id)
     }
 
-    fn schedule_named(
+    pub(crate) fn schedule_named(
         &self,
         caller: &WasmRpcCallerContext,
         req: ScheduleNamedTimerRequest,
@@ -1956,7 +2613,6 @@ impl TimerBridgeCore {
         let timer = self.scoped_timer(caller)?;
         caller.check_event_capability(&req.event_name)?;
         let hops = caller.next_event_hops(&req.event_name)?;
-
         enum Parsed {
             Timeout(Duration),
             Interval(Duration),
@@ -1967,13 +2623,7 @@ impl TimerBridgeCore {
                 Parsed::Timeout(Duration::from_millis(delay_ms))
             }
             NamedTimerKind::Interval { delay_ms } => {
-                if delay_ms < caller.min_timer_interval_ms() {
-                    return Err(format!(
-                        "timer interval {}ms is below minimum allowed {}ms",
-                        delay_ms,
-                        caller.min_timer_interval_ms()
-                    ));
-                }
+                Self::check_interval(caller, delay_ms)?;
                 Parsed::Interval(Duration::from_millis(delay_ms))
             }
             NamedTimerKind::Cron {
@@ -1984,7 +2634,6 @@ impl TimerBridgeCore {
                     .map_err(|e| format!("invalid cron expression: {e}"))?,
             ),
         };
-
         let (timer_id, scoped_name, replaced) =
             self.state.reserve_named(caller, req.name, req.policy)?;
         if let Some(old) = replaced {
@@ -2032,7 +2681,7 @@ impl TimerBridgeCore {
         }
     }
 
-    fn toggle_named(
+    pub(crate) fn toggle_named(
         &self,
         caller: &WasmRpcCallerContext,
         name: &str,
@@ -2052,7 +2701,7 @@ impl TimerBridgeCore {
         Ok(ok)
     }
 
-    fn get_named(
+    pub(crate) fn get_named(
         &self,
         caller: &WasmRpcCallerContext,
         name: String,
@@ -2061,7 +2710,7 @@ impl TimerBridgeCore {
             return Ok(None);
         };
         match self.base_timer.get_named_timer(&scoped) {
-            Some(host_info) => Ok(Some(map_named_timer_info(name, timer_id, host_info))),
+            Some(info) => Ok(Some(map_named_timer_info(name, timer_id, info))),
             None => {
                 self.state.prune_if_attached(timer_id);
                 Ok(None)
@@ -2069,11 +2718,14 @@ impl TimerBridgeCore {
         }
     }
 
-    fn list_named(&self, caller: &WasmRpcCallerContext) -> Result<Vec<NamedTimerInfo>, String> {
+    pub(crate) fn list_named(
+        &self,
+        caller: &WasmRpcCallerContext,
+    ) -> Result<Vec<NamedTimerInfo>, String> {
         let mut timers = Vec::new();
         for (name, timer_id, scoped) in self.state.list_named_entries(caller) {
-            if let Some(host_info) = self.base_timer.get_named_timer(&scoped) {
-                timers.push(map_named_timer_info(name, timer_id, host_info));
+            if let Some(info) = self.base_timer.get_named_timer(&scoped) {
+                timers.push(map_named_timer_info(name, timer_id, info));
             } else {
                 self.state.prune_if_attached(timer_id);
             }
@@ -2083,133 +2735,76 @@ impl TimerBridgeCore {
     }
 }
 
-/// Creates a pre-wired `timer` [`WasmRpcService`] bridge backed by [`TimerService`].
 pub fn timer_rpc_service(ctx: Context) -> WasmRpcService {
     timer_rpc_service_with_global_limit(ctx, DEFAULT_MAX_GLOBAL_ACTIVE_TIMERS)
 }
 
-/// Creates a pre-wired `timer` [`WasmRpcService`] bridge with an explicit global active timer cap.
 pub fn timer_rpc_service_with_global_limit(
     ctx: Context,
     max_global_timers: usize,
 ) -> WasmRpcService {
     let state = TimerRegistryState::new(max_global_timers);
     let state_scope = Arc::clone(&state);
-    ctx.fiber().signal().on_abort(move || {
-        state_scope.clear_all();
-    });
+    ctx.fiber()
+        .signal()
+        .on_abort(move || state_scope.clear_all());
     let core = TimerBridgeCore {
         base_timer: Arc::new(TimerService::for_context(&ctx)),
         ctx,
         state,
     };
-
-    let (r1, r2, r3, r4, r5, r6, r7, r8, r9) = (
-        core.clone(),
-        core.clone(),
-        core.clone(),
-        core.clone(),
-        core.clone(),
-        core.clone(),
-        core.clone(),
-        core.clone(),
-        core.clone(),
-    );
-    let routes = HashMap::from([
-        (
-            "schedule",
-            sync_route(move |c, req: ScheduleTimerRequest| {
-                Ok(ScheduleTimerResponse {
-                    timer_id: r1.schedule(c, req)?,
-                })
-            }),
-        ),
-        (
-            "cancel",
-            sync_route(move |c, req: CancelTimerRequest| {
-                Ok(CancelTimerResponse {
-                    cancelled: r2.state.cancel_for_caller(c, req.timer_id)?,
-                })
-            }),
-        ),
-        (
-            "schedule_cron",
-            sync_route(move |c, req: ScheduleCronRequest| {
-                Ok(ScheduleTimerResponse {
-                    timer_id: r3.schedule_cron(c, req)?,
-                })
-            }),
-        ),
-        (
-            "schedule_named",
-            sync_route(move |c, req: ScheduleNamedTimerRequest| {
-                Ok(ScheduleTimerResponse {
-                    timer_id: r4.schedule_named(c, req)?,
-                })
-            }),
-        ),
-        (
-            "pause_named",
-            sync_route(move |c, req: NamedTimerRequest| {
-                Ok(PauseNamedTimerResponse {
-                    paused: r5.toggle_named(c, &req.name, true)?,
-                })
-            }),
-        ),
-        (
-            "resume_named",
-            sync_route(move |c, req: NamedTimerRequest| {
-                Ok(ResumeNamedTimerResponse {
-                    resumed: r6.toggle_named(c, &req.name, false)?,
-                })
-            }),
-        ),
-        (
-            "cancel_named",
-            sync_route(move |c, req: NamedTimerRequest| {
-                Ok(CancelTimerResponse {
-                    cancelled: r7.state.cancel_named_for_caller(c, &req.name),
-                })
-            }),
-        ),
-        (
-            "get_named",
-            sync_route(move |c, req: NamedTimerRequest| {
-                Ok(GetNamedTimerResponse {
-                    info: r8.get_named(c, req.name)?,
-                })
-            }),
-        ),
-        (
-            "list_named",
-            sync_route(move |c, (): ()| {
-                Ok(ListNamedTimersResponse {
-                    timers: r9.list_named(c)?,
-                })
-            }),
-        ),
-    ]);
-
-    let (c1, c2, c3, c4, c5, c6, c7, c8, c9) = (
-        core.clone(),
-        core.clone(),
-        core.clone(),
-        core.clone(),
-        core.clone(),
-        core.clone(),
-        core.clone(),
-        core.clone(),
-        core,
-    );
-    build_sync_context_routed_service(SERVICE_TIMER, routes).with_typed_timer(
-        move |c, req| c1.schedule(c, req),
-        move |c, tid| c2.state.cancel_for_caller(c, tid),
-        move |c, req| c3.schedule_cron(c, req),
-        move |c, req| c4.schedule_named(c, req),
-        move |c, name| c5.toggle_named(c, name, true),
-        move |c, name| c6.toggle_named(c, name, false),
-        move |c, name| Ok(c7.state.cancel_named_for_caller(c, name)),
-        move |c, name| c8.get_named(c, name),
-        move |c| c9.list_named(c),
-    )
+    let rpc = core.clone();
+    let svc =
+        WasmRpcService::new_sync_with_context(
+            SERVICE_TIMER,
+            move |c, method, payload| match method {
+                "schedule" => rpc_sync(&payload, |req: ScheduleTimerRequest| {
+                    Ok(ScheduleTimerResponse {
+                        timer_id: rpc.schedule(c, req)?,
+                    })
+                }),
+                "cancel" => rpc_sync(&payload, |req: CancelTimerRequest| {
+                    Ok(CancelTimerResponse {
+                        cancelled: rpc.state.cancel_for_caller(c, req.timer_id)?,
+                    })
+                }),
+                "schedule_cron" => rpc_sync(&payload, |req: ScheduleCronRequest| {
+                    Ok(ScheduleTimerResponse {
+                        timer_id: rpc.schedule_cron(c, req)?,
+                    })
+                }),
+                "schedule_named" => rpc_sync(&payload, |req: ScheduleNamedTimerRequest| {
+                    Ok(ScheduleTimerResponse {
+                        timer_id: rpc.schedule_named(c, req)?,
+                    })
+                }),
+                "pause_named" => rpc_sync(&payload, |req: NamedTimerRequest| {
+                    Ok(PauseNamedTimerResponse {
+                        paused: rpc.toggle_named(c, &req.name, true)?,
+                    })
+                }),
+                "resume_named" => rpc_sync(&payload, |req: NamedTimerRequest| {
+                    Ok(ResumeNamedTimerResponse {
+                        resumed: rpc.toggle_named(c, &req.name, false)?,
+                    })
+                }),
+                "cancel_named" => rpc_sync(&payload, |req: NamedTimerRequest| {
+                    Ok(CancelTimerResponse {
+                        cancelled: rpc.state.cancel_named_for_caller(c, &req.name),
+                    })
+                }),
+                "get_named" => rpc_sync(&payload, |req: NamedTimerRequest| {
+                    Ok(GetNamedTimerResponse {
+                        info: rpc.get_named(c, req.name)?,
+                    })
+                }),
+                "list_named" => rpc_sync(&payload, |(): ()| {
+                    Ok(ListNamedTimersResponse {
+                        timers: rpc.list_named(c)?,
+                    })
+                }),
+                _ => Err(unknown_method_error(SERVICE_TIMER, method)),
+            },
+        );
+    svc.with_typed_timer(core)
 }

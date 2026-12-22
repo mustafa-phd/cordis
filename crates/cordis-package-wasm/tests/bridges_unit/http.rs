@@ -12,7 +12,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 #[cfg(feature = "http-bridge")]
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 #[cfg(feature = "http-bridge")]
 use url::Url;
 
@@ -219,132 +219,7 @@ async fn wasm_http_policy_blocks_ipv6_transition_and_special_ranges() {
 }
 
 #[tokio::test]
-async fn dns_cache_hit_expiry_eviction_cap_and_forbidden_ip_not_cached() {
-    let cache = DnsCache::new();
-    let ttl = Duration::from_millis(50);
-    let max_entries = 2;
-    let base = Instant::now();
-    let a1: SocketAddr = "93.184.216.34:443".parse().unwrap();
-    let a2: SocketAddr = "1.1.1.1:443".parse().unwrap();
-    let a3: SocketAddr = "8.8.8.8:443".parse().unwrap();
-
-    // Insert & hit before expiry.
-    cache.insert("one.example".to_owned(), 443, &[a1], base, ttl, max_entries);
-    assert_eq!(cache.len(), 1);
-    assert_eq!(
-        cache
-            .get(
-                "one.example",
-                443,
-                base + Duration::from_millis(10),
-                ttl,
-                max_entries
-            )
-            .as_deref(),
-        Some([a1].as_slice())
-    );
-
-    // Eviction cap: inserting 2 more distinct keys evicts oldest ("one.example").
-    cache.insert(
-        "two.example".to_owned(),
-        443,
-        &[a2],
-        base + Duration::from_millis(15),
-        ttl,
-        max_entries,
-    );
-    cache.insert(
-        "three.example".to_owned(),
-        443,
-        &[a3],
-        base + Duration::from_millis(20),
-        ttl,
-        max_entries,
-    );
-    assert_eq!(cache.len(), 2);
-    assert_eq!(
-        cache.get(
-            "one.example",
-            443,
-            base + Duration::from_millis(25),
-            ttl,
-            max_entries
-        ),
-        None
-    );
-    assert_eq!(
-        cache
-            .get(
-                "two.example",
-                443,
-                base + Duration::from_millis(25),
-                ttl,
-                max_entries
-            )
-            .as_deref(),
-        Some([a2].as_slice())
-    );
-    assert_eq!(
-        cache
-            .get(
-                "three.example",
-                443,
-                base + Duration::from_millis(25),
-                ttl,
-                max_entries
-            )
-            .as_deref(),
-        Some([a3].as_slice())
-    );
-
-    // Expiry removes stale entries and clears slab storage when empty.
-    assert_eq!(
-        cache.get(
-            "two.example",
-            443,
-            base + Duration::from_millis(100),
-            ttl,
-            max_entries
-        ),
-        None
-    );
-    assert_eq!(
-        cache.get(
-            "three.example",
-            443,
-            base + Duration::from_millis(100),
-            ttl,
-            max_entries
-        ),
-        None
-    );
-    assert_eq!(cache.len(), 0);
-    assert_eq!(cache.node_slots_len(), 0);
-    assert_eq!(cache.free_slots_len(), 0);
-
-    // Disabled cache (zero TTL or zero cap) stores nothing.
-    let zero_ttl = DnsCache::new();
-    zero_ttl.insert(
-        "disabled.example".to_owned(),
-        80,
-        &[a1],
-        base,
-        Duration::ZERO,
-        16,
-    );
-    assert_eq!(zero_ttl.len(), 0);
-
-    let zero_cap = DnsCache::new();
-    zero_cap.insert(
-        "disabled.example".to_owned(),
-        80,
-        &[a1],
-        base,
-        Duration::from_secs(30),
-        0,
-    );
-    assert_eq!(zero_cap.len(), 0);
-
+async fn dns_cache_forbidden_ip_not_cached_and_loopback_resolves() {
     // Forbidden loopback domain must be rejected and never cached.
     let strict_policy = WasmHttpPolicy::default();
     let host_caller = WasmRpcCallerContext::host();

@@ -1,4 +1,3 @@
-use super::{build_sync_context_routed_service, sync_route};
 use crate::abi::{
     KvCompareAndSwapRequest, KvCompareAndSwapResponse, KvDeleteRequest, KvDeleteResponse,
     KvExistsRequest, KvExistsResponse, KvGetRequest, KvGetResponse, KvGetWithVersionRequest,
@@ -6,17 +5,17 @@ use crate::abi::{
     KvListKeysRequest, KvListKeysResponse, KvSetRequest, KvSetWithTtlRequest, KvVersionedValue,
     SERVICE_KV, encode_postcard,
 };
+use crate::bridges::{build_sync_context_routed_service, sync_route};
 use crate::host::WasmRpcService;
-use crate::signature::WasmTrustStore;
+use crate::signature::{WasmTrustStore, decode_versioned_postcard_envelope, sign_ml_dsa_65_digest};
 use cordis_core::integrity::{
     Blake3Hash, Blake3Hasher, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature,
 };
+use cordis_core::lock::{read, write};
 use futures_util::StreamExt;
-use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fmt;
 use std::ops::Bound;
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -37,7 +36,6 @@ fn now_utc_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Resource quotas enforced across and per named KV store by [`KvStore`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KvStoreLimits {
     pub max_stores: usize,
@@ -133,9 +131,8 @@ impl KvBucket {
         let new_bytes = key.len().saturating_add(value.len());
         let needs_eviction = match self.entries.get(&key) {
             Some(ex) => {
-                let old_bytes = key.len().saturating_add(ex.value.len());
                 self.total_bytes
-                    .saturating_sub(old_bytes)
+                    .saturating_sub(key.len().saturating_add(ex.value.len()))
                     .saturating_add(new_bytes)
                     > limits.max_total_bytes_per_store
             }
@@ -199,7 +196,6 @@ impl KvBucket {
     }
 }
 
-/// Thread-safe, O(1) bounded in-memory key-value store with named store isolation and TTLs.
 #[derive(Clone)]
 pub struct KvStore {
     limits: KvStoreLimits,
@@ -216,14 +212,12 @@ impl KvStore {
     pub fn new() -> Self {
         Self::with_limits(KvStoreLimits::default())
     }
-
     pub fn with_limits(limits: KvStoreLimits) -> Self {
         Self {
             limits,
             buckets: Arc::new(RwLock::new(HashMap::new())),
         }
     }
-
     pub fn limits(&self) -> &KvStoreLimits {
         &self.limits
     }
@@ -257,18 +251,14 @@ impl KvStore {
     }
 
     fn get_bucket(&self, store: &str) -> Option<Arc<RwLock<KvBucket>>> {
-        self.buckets
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(store)
-            .cloned()
+        read(&self.buckets).get(store).cloned()
     }
 
     fn get_or_create_bucket(&self, store: &str) -> Result<Arc<RwLock<KvBucket>>, String> {
         if let Some(bucket) = self.get_bucket(store) {
             return Ok(bucket);
         }
-        let mut outer = self.buckets.write().unwrap_or_else(|p| p.into_inner());
+        let mut outer = write(&self.buckets);
         if let Some(bucket) = outer.get(store) {
             return Ok(Arc::clone(bucket));
         }
@@ -286,8 +276,7 @@ impl KvStore {
     pub fn get(&self, store: &str, key: &str) -> Option<Vec<u8>> {
         let bucket = self.get_bucket(store)?;
         let now = now_utc_ms();
-        let guard = bucket.read().unwrap_or_else(|p| p.into_inner());
-        guard
+        read(&bucket)
             .entries
             .get(key)
             .filter(|e| !e.is_expired(now))
@@ -297,8 +286,7 @@ impl KvStore {
     pub fn get_with_version(&self, store: &str, key: &str) -> Option<KvVersionedValue> {
         let bucket = self.get_bucket(store)?;
         let now = now_utc_ms();
-        let guard = bucket.read().unwrap_or_else(|p| p.into_inner());
-        guard
+        read(&bucket)
             .entries
             .get(key)
             .filter(|e| !e.is_expired(now))
@@ -310,19 +298,16 @@ impl KvStore {
 
     #[doc(hidden)]
     pub fn contains_store_bucket(&self, store: &str) -> bool {
-        self.buckets
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .contains_key(store)
+        read(&self.buckets).contains_key(store)
     }
 
     fn prune_bucket_if_empty(&self, store: &str, bucket_arc: &Arc<RwLock<KvBucket>>) {
-        let mut outer = self.buckets.write().unwrap_or_else(|p| p.into_inner());
+        let mut outer = write(&self.buckets);
         let should_remove = outer
             .get(store)
             .is_some_and(|cur| Arc::ptr_eq(cur, bucket_arc))
             && {
-                let mut inner = bucket_arc.write().unwrap_or_else(|p| p.into_inner());
+                let mut inner = write(bucket_arc);
                 if inner.entries.is_empty() {
                     inner.removed = true;
                     true
@@ -360,7 +345,7 @@ impl KvStore {
         self.validate_value(&value)?;
         loop {
             let bucket_arc = self.get_or_create_bucket(store)?;
-            let mut bucket = bucket_arc.write().unwrap_or_else(|p| p.into_inner());
+            let mut bucket = write(&bucket_arc);
             if bucket.removed {
                 drop(bucket);
                 continue;
@@ -415,7 +400,7 @@ impl KvStore {
             } else {
                 self.get_or_create_bucket(store)?
             };
-            let mut bucket = bucket_arc.write().unwrap_or_else(|p| p.into_inner());
+            let mut bucket = write(&bucket_arc);
             if bucket.removed {
                 drop(bucket);
                 continue;
@@ -480,7 +465,7 @@ impl KvStore {
             } else {
                 self.get_or_create_bucket(store)?
             };
-            let mut bucket = bucket_arc.write().unwrap_or_else(|p| p.into_inner());
+            let mut bucket = write(&bucket_arc);
             if bucket.removed {
                 drop(bucket);
                 continue;
@@ -528,7 +513,7 @@ impl KvStore {
         };
         let now = now_utc_ms();
         let (removed, empty) = {
-            let mut bucket = bucket_arc.write().unwrap_or_else(|p| p.into_inner());
+            let mut bucket = write(&bucket_arc);
             bucket.remove_key(key).map_or((false, false), |old| {
                 (!old.is_expired(now), bucket.entries.is_empty())
             })
@@ -544,9 +529,7 @@ impl KvStore {
             return false;
         };
         let now = now_utc_ms();
-        bucket
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
+        read(&bucket)
             .entries
             .get(key)
             .is_some_and(|e| !e.is_expired(now))
@@ -557,7 +540,7 @@ impl KvStore {
             return Vec::new();
         };
         let now = now_utc_ms();
-        let guard = bucket.read().unwrap_or_else(|p| p.into_inner());
+        let guard = read(&bucket);
         let is_live = |k: &&String| {
             guard
                 .entries
@@ -583,18 +566,13 @@ impl KvStore {
         signing_key: &MlDsa65SecretKey,
     ) -> Result<(), String> {
         let now = now_utc_ms();
-        let store_buckets: Vec<_> = self
-            .buckets
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
+        let store_buckets: Vec<_> = read(&self.buckets)
             .iter()
             .map(|(n, b)| (n.clone(), Arc::clone(b)))
             .collect();
         let mut snapshot: BTreeMap<String, BTreeMap<String, KvSnapshotEntry>> = BTreeMap::new();
         for (name, bucket) in store_buckets {
-            let entries: BTreeMap<_, _> = bucket
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
+            let entries: BTreeMap<_, _> = read(&bucket)
                 .entries
                 .iter()
                 .filter(|(_, e)| !e.is_expired(now))
@@ -689,127 +667,95 @@ impl KvStore {
             },
         };
 
-        let mut outer = self.buckets.write().unwrap_or_else(|p| p.into_inner());
+        let mut outer = write(&self.buckets);
         for old in outer.values() {
-            old.write().unwrap_or_else(|p| p.into_inner()).removed = true;
+            write(old).removed = true;
         }
         *outer = loaded;
         Ok(())
     }
 }
 
-/// Creates a capability-scoped `kv` [`WasmRpcService`] bridge backed by [`KvStore`].
 pub fn kv_rpc_service(store: KvStore) -> WasmRpcService {
-    let (s1, s2, s3, s4, s5, s6, s7, s8, s9, s10) = (
-        store.clone(),
-        store.clone(),
-        store.clone(),
-        store.clone(),
-        store.clone(),
-        store.clone(),
-        store.clone(),
-        store.clone(),
-        store.clone(),
-        store.clone(),
-    );
+    macro_rules! kv_route {
+        ($req_ty:ty, $s:ident, |$c:ident, $req:ident| $body:expr) => {{
+            let $s = store.clone();
+            sync_route(move |$c, $req: $req_ty| {
+                $c.check_kv_store(&$req.store)?;
+                $body
+            })
+        }};
+    }
     let routes = HashMap::from([
         (
             "get",
-            sync_route(move |c, req: KvGetRequest| {
-                c.check_kv_store(&req.store)?;
-                Ok(KvGetResponse {
-                    value: s1.get(&req.store, &req.key),
-                })
-            }),
+            kv_route!(KvGetRequest, s, |c, req| Ok(KvGetResponse {
+                value: s.get(&req.store, &req.key),
+            })),
         ),
         (
             "set",
-            sync_route(move |c, req: KvSetRequest| {
-                c.check_kv_store(&req.store)?;
-                s2.set(&req.store, req.key, req.value)
-            }),
+            kv_route!(KvSetRequest, s, |c, req| s
+                .set(&req.store, req.key, req.value)),
         ),
         (
             "set_with_ttl",
-            sync_route(move |c, req: KvSetWithTtlRequest| {
-                c.check_kv_store(&req.store)?;
-                s3.set_with_ttl(&req.store, req.key, req.value, req.ttl_ms)
-            }),
+            kv_route!(KvSetWithTtlRequest, s, |c, req| s
+                .set_with_ttl(&req.store, req.key, req.value, req.ttl_ms)),
         ),
         (
             "delete",
-            sync_route(move |c, req: KvDeleteRequest| {
-                c.check_kv_store(&req.store)?;
-                Ok(KvDeleteResponse {
-                    deleted: s4.delete(&req.store, &req.key),
-                })
-            }),
+            kv_route!(KvDeleteRequest, s, |c, req| Ok(KvDeleteResponse {
+                deleted: s.delete(&req.store, &req.key),
+            })),
         ),
         (
             "exists",
-            sync_route(move |c, req: KvExistsRequest| {
-                c.check_kv_store(&req.store)?;
-                Ok(KvExistsResponse {
-                    exists: s5.exists(&req.store, &req.key),
-                })
-            }),
+            kv_route!(KvExistsRequest, s, |c, req| Ok(KvExistsResponse {
+                exists: s.exists(&req.store, &req.key),
+            })),
         ),
         (
             "list_keys",
-            sync_route(move |c, req: KvListKeysRequest| {
-                c.check_kv_store(&req.store)?;
-                Ok(KvListKeysResponse {
-                    keys: s6.list_keys(&req.store, None),
-                })
-            }),
+            kv_route!(KvListKeysRequest, s, |c, req| Ok(KvListKeysResponse {
+                keys: s.list_keys(&req.store, None),
+            })),
         ),
         (
             "list_keys_prefix",
-            sync_route(move |c, req: KvListKeysPrefixRequest| {
-                c.check_kv_store(&req.store)?;
-                Ok(KvListKeysResponse {
-                    keys: s7.list_keys(&req.store, Some(req.prefix.as_str())),
-                })
-            }),
+            kv_route!(KvListKeysPrefixRequest, s, |c, req| Ok(
+                KvListKeysResponse {
+                    keys: s.list_keys(&req.store, Some(req.prefix.as_str())),
+                }
+            )),
         ),
         (
             "increment",
-            sync_route(move |c, req: KvIncrementRequest| {
-                c.check_kv_store(&req.store)?;
-                Ok(KvIncrementResponse {
-                    value: s8.increment(&req.store, req.key, req.delta, req.ttl_ms)?,
-                })
-            }),
+            kv_route!(KvIncrementRequest, s, |c, req| Ok(KvIncrementResponse {
+                value: s.increment(&req.store, req.key, req.delta, req.ttl_ms)?,
+            })),
         ),
         (
             "get_with_version",
-            sync_route(move |c, req: KvGetWithVersionRequest| {
-                c.check_kv_store(&req.store)?;
-                Ok(KvGetWithVersionResponse {
-                    entry: s9.get_with_version(&req.store, &req.key),
-                })
-            }),
+            kv_route!(KvGetWithVersionRequest, s, |c, req| Ok(
+                KvGetWithVersionResponse {
+                    entry: s.get_with_version(&req.store, &req.key),
+                }
+            )),
         ),
         (
             "compare_and_swap",
-            sync_route(move |c, req: KvCompareAndSwapRequest| {
-                c.check_kv_store(&req.store)?;
-                s10.compare_and_swap(
-                    &req.store,
-                    req.key,
-                    req.expected_version,
-                    req.value,
-                    req.ttl_ms,
-                )
-            }),
+            kv_route!(KvCompareAndSwapRequest, s, |c, req| s.compare_and_swap(
+                &req.store,
+                req.key,
+                req.expected_version,
+                req.value,
+                req.ttl_ms
+            )),
         ),
     ]);
     build_sync_context_routed_service(SERVICE_KV, routes).with_typed_kv(store)
 }
-
-// ---------------------------------------------------------------------------
-// Signed KV Snapshot Envelope & Bounded Streaming Deserializer
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum KvSnapshotPolicy {
@@ -841,7 +787,6 @@ impl<'a> From<&'a MlDsa65PublicKey> for KvSnapshotVerifier<'a> {
         Self::PublicKey(pk)
     }
 }
-
 impl<'a> From<&'a WasmTrustStore> for KvSnapshotVerifier<'a> {
     fn from(store: &'a WasmTrustStore) -> Self {
         Self::TrustStore(store)
@@ -884,11 +829,12 @@ impl KvSnapshotEnvelope {
         let scope = scope.into();
         let key_id = secret_key.public_key().key_id();
         let digest = Self::compute_digest(KV_SNAPSHOT_ENVELOPE_VERSION, &key_id, &scope, &payload);
-        let signature = if deterministic {
-            secret_key.sign_deterministic(digest.as_bytes(), KV_SNAPSHOT_SIGNATURE_CONTEXT)
-        } else {
-            secret_key.sign(digest.as_bytes(), KV_SNAPSHOT_SIGNATURE_CONTEXT)
-        }
+        let signature = sign_ml_dsa_65_digest(
+            secret_key,
+            &digest,
+            KV_SNAPSHOT_SIGNATURE_CONTEXT,
+            deterministic,
+        )
         .map_err(|e| format!("failed to sign kv snapshot envelope: {e}"))?;
         Ok(Self {
             version: KV_SNAPSHOT_ENVELOPE_VERSION,
@@ -922,21 +868,12 @@ impl KvSnapshotEnvelope {
     }
 
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, String> {
-        let (env, trailing): (Self, &[u8]) = postcard::take_from_bytes(bytes)
-            .map_err(|e| format!("failed to decode kv snapshot envelope: {e}"))?;
-        if !trailing.is_empty() {
-            return Err(format!(
-                "kv snapshot envelope has {} unexpected trailing byte(s)",
-                trailing.len()
-            ));
-        }
-        if env.version != KV_SNAPSHOT_ENVELOPE_VERSION {
-            return Err(format!(
-                "unsupported kv snapshot envelope version {} (expected {})",
-                env.version, KV_SNAPSHOT_ENVELOPE_VERSION
-            ));
-        }
-        Ok(env)
+        decode_versioned_postcard_envelope(
+            bytes,
+            KV_SNAPSHOT_ENVELOPE_VERSION,
+            |e: &Self| e.version,
+            "kv snapshot envelope",
+        )
     }
 
     pub fn verify<'a>(
@@ -982,10 +919,22 @@ impl KvSnapshotEnvelope {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct KvSnapshotEntry {
     value: Vec<u8>,
     expires_at_ms: Option<u64>,
+}
+
+fn peek_varint_usize(bytes: &[u8]) -> Option<usize> {
+    let (mut val, mut shift) = (0usize, 0u32);
+    for &b in bytes.iter().take(10) {
+        val |= ((b & 0x7f) as usize).checked_shl(shift)?;
+        if b & 0x80 == 0 {
+            return Some(val);
+        }
+        shift += 7;
+    }
+    None
 }
 
 #[doc(hidden)]
@@ -993,358 +942,115 @@ pub fn decode_bounded_snapshot(
     bytes: &[u8],
     limits: &KvStoreLimits,
 ) -> Result<HashMap<String, Arc<RwLock<KvBucket>>>, String> {
-    let (version_v2, payload) = match bytes.strip_prefix(KV_SNAPSHOT_V2_MAGIC) {
+    if bytes.len() > limits.max_snapshot_bytes {
+        return Err(format!(
+            "kv snapshot exceeds max_snapshot_bytes ({})",
+            limits.max_snapshot_bytes
+        ));
+    }
+    let now_ms = now_utc_ms();
+    let (is_v2, payload) = match bytes.strip_prefix(KV_SNAPSHOT_V2_MAGIC) {
         Some(rest) => (true, rest),
         None => (false, bytes),
     };
-    let mut quota_error = None;
-    let mut de = postcard::Deserializer::from_bytes(payload);
-    let loaded = SnapshotMapDe {
-        limits,
-        version_v2,
-        now_ms: now_utc_ms(),
-        quota_error: &mut quota_error,
+    if peek_varint_usize(payload).is_some_and(|n| n > limits.max_stores) {
+        return Err(format!(
+            "kv snapshot exceeds max_stores ({})",
+            limits.max_stores
+        ));
     }
-    .deserialize(&mut de)
-    .map_err(|e| quota_error.unwrap_or_else(|| e.to_string()))?;
-    if !de.finalize().map_err(|e| e.to_string())?.is_empty() {
-        return Err(postcard::Error::DeserializeBadEncoding.to_string());
-    }
-    Ok(loaded)
-}
-
-fn fail_quota<E: de::Error>(slot: &mut Option<String>, msg: String) -> E {
-    *slot = Some(msg);
-    E::custom("kv snapshot quota exceeded")
-}
-
-struct SnapshotMapDe<'a> {
-    limits: &'a KvStoreLimits,
-    version_v2: bool,
-    now_ms: u64,
-    quota_error: &'a mut Option<String>,
-}
-
-impl<'de> DeserializeSeed<'de> for SnapshotMapDe<'_> {
-    type Value = HashMap<String, Arc<RwLock<KvBucket>>>;
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-        d.deserialize_map(self)
-    }
-}
-
-impl<'de> Visitor<'de> for SnapshotMapDe<'_> {
-    type Value = HashMap<String, Arc<RwLock<KvBucket>>>;
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a map of KV store names to entry maps")
-    }
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        if let Some(hint) = map.size_hint()
-            && hint > self.limits.max_stores
-        {
-            return Err(fail_quota(
-                self.quota_error,
-                format!(
-                    "kv snapshot store count ({hint}) exceeds max_stores ({})",
-                    self.limits.max_stores
-                ),
-            ));
+    let raw: BTreeMap<String, BTreeMap<String, KvSnapshotEntry>> = if is_v2 {
+        let (map, trailing) = postcard::take_from_bytes(payload).map_err(|e| e.to_string())?;
+        if !trailing.is_empty() {
+            return Err(postcard::Error::DeserializeBadEncoding.to_string());
         }
-        let mut loaded =
-            HashMap::with_capacity(map.size_hint().unwrap_or(0).min(self.limits.max_stores));
-        let mut seen = 0usize;
-        while let Some(store_name) = map.next_key::<String>()? {
-            seen = seen.saturating_add(1);
-            if seen > self.limits.max_stores
-                || (!loaded.contains_key(&store_name) && loaded.len() >= self.limits.max_stores)
-            {
-                return Err(fail_quota(
-                    self.quota_error,
-                    format!(
-                        "kv snapshot exceeds max_stores ({})",
-                        self.limits.max_stores
-                    ),
-                ));
-            }
-            let bucket = map.next_value_seed(BucketDe {
-                store_name: &store_name,
-                limits: self.limits,
-                version_v2: self.version_v2,
-                now_ms: self.now_ms,
-                quota_error: self.quota_error,
-            })?;
-            if !bucket.entries.is_empty() {
-                loaded.insert(store_name, Arc::new(RwLock::new(bucket)));
-            }
+        map
+    } else {
+        type LegacyKvSnapshot = BTreeMap<String, BTreeMap<String, Vec<u8>>>;
+        let (v1, trailing): (LegacyKvSnapshot, &[u8]) =
+            postcard::take_from_bytes(payload).map_err(|e| e.to_string())?;
+        if !trailing.is_empty() {
+            return Err(postcard::Error::DeserializeBadEncoding.to_string());
         }
-        Ok(loaded)
-    }
-}
-
-struct BucketDe<'a> {
-    store_name: &'a str,
-    limits: &'a KvStoreLimits,
-    version_v2: bool,
-    now_ms: u64,
-    quota_error: &'a mut Option<String>,
-}
-
-impl<'de> DeserializeSeed<'de> for BucketDe<'_> {
-    type Value = KvBucket;
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-        d.deserialize_map(self)
-    }
-}
-
-impl<'de> Visitor<'de> for BucketDe<'_> {
-    type Value = KvBucket;
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a map of KV keys to values")
-    }
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        if let Some(hint) = map.size_hint()
-            && hint > self.limits.max_entries_per_store
-        {
-            return Err(fail_quota(
-                self.quota_error,
-                format!(
-                    "kv snapshot store \"{}\" exceeds max_entries_per_store ({})",
-                    self.store_name, self.limits.max_entries_per_store
-                ),
-            ));
-        }
-        let mut bucket = KvBucket {
-            entries: HashMap::with_capacity(
-                map.size_hint()
-                    .unwrap_or(0)
-                    .min(self.limits.max_entries_per_store),
-            ),
-            sorted_keys: BTreeSet::new(),
-            total_bytes: 0,
-            next_version: 0,
-            removed: false,
-        };
-        let mut seen = 0usize;
-        while let Some(key) = map.next_key_seed(KeyDe {
-            store_name: self.store_name,
-            max_len: self.limits.max_key_bytes,
-            quota_error: self.quota_error,
-        })? {
-            seen = seen.saturating_add(1);
-            if seen > self.limits.max_entries_per_store
-                || (!bucket.entries.contains_key(&key)
-                    && bucket.entries.len() >= self.limits.max_entries_per_store)
-            {
-                return Err(fail_quota(
-                    self.quota_error,
-                    format!(
-                        "kv snapshot store \"{}\" exceeds max_entries_per_store ({})",
-                        self.store_name, self.limits.max_entries_per_store
-                    ),
-                ));
-            }
-            let (value, expires_at_ms) = if self.version_v2 {
-                map.next_value_seed(V2EntryDe {
-                    store_name: self.store_name,
-                    key: &key,
-                    max_len: self.limits.max_value_bytes,
-                    quota_error: self.quota_error,
-                })?
-            } else {
+        v1.into_iter()
+            .map(|(s, entries)| {
                 (
-                    map.next_value_seed(ValueDe {
-                        store_name: self.store_name,
-                        key: &key,
-                        max_len: self.limits.max_value_bytes,
-                        quota_error: self.quota_error,
-                    })?,
-                    None,
+                    s,
+                    entries
+                        .into_iter()
+                        .map(|(k, value)| {
+                            (
+                                k,
+                                KvSnapshotEntry {
+                                    value,
+                                    expires_at_ms: None,
+                                },
+                            )
+                        })
+                        .collect(),
                 )
-            };
-            if expires_at_ms.is_some_and(|exp| self.now_ms >= exp) {
-                let _ = bucket.remove_key(&key);
+            })
+            .collect()
+    };
+
+    if raw.len() > limits.max_stores {
+        return Err(format!(
+            "kv snapshot exceeds max_stores ({})",
+            limits.max_stores
+        ));
+    }
+    let mut loaded = HashMap::with_capacity(raw.len());
+    for (store, entries) in raw {
+        if store.trim().is_empty() {
+            return Err("kv snapshot store name must be non-empty".to_owned());
+        }
+        let mut bucket = KvBucket::default();
+        for (key, entry) in entries {
+            if key.is_empty() {
+                return Err("kv snapshot key must be non-empty".to_owned());
+            }
+            if key.len() > limits.max_key_bytes {
+                return Err(format!(
+                    "kv snapshot key length ({} bytes) exceeds max_key_bytes ({})",
+                    key.len(),
+                    limits.max_key_bytes
+                ));
+            }
+            if entry.value.len() > limits.max_value_bytes {
+                return Err(format!(
+                    "kv snapshot value length ({} bytes) exceeds max_value_bytes ({})",
+                    entry.value.len(),
+                    limits.max_value_bytes
+                ));
+            }
+            if entry.expires_at_ms.is_some_and(|exp| now_ms >= exp) {
                 continue;
             }
-            let entry_bytes = key.len().saturating_add(value.len());
-            let version = bucket.alloc_version();
-            let entry = KvEntry {
-                value,
-                expires_at_ms,
-                version,
-            };
-            match bucket.entries.entry(key) {
-                Entry::Occupied(mut o) => {
-                    let old_bytes = o.key().len().saturating_add(o.get().value.len());
-                    let next = bucket
-                        .total_bytes
-                        .saturating_sub(old_bytes)
-                        .saturating_add(entry_bytes);
-                    if next > self.limits.max_total_bytes_per_store {
-                        return Err(fail_quota(
-                            self.quota_error,
-                            format!(
-                                "kv snapshot store \"{}\" exceeds max_total_bytes_per_store ({})",
-                                self.store_name, self.limits.max_total_bytes_per_store
-                            ),
-                        ));
-                    }
-                    bucket.total_bytes = next;
-                    *o.get_mut() = entry;
-                }
-                Entry::Vacant(v) => {
-                    let next = bucket.total_bytes.saturating_add(entry_bytes);
-                    if next > self.limits.max_total_bytes_per_store {
-                        return Err(fail_quota(
-                            self.quota_error,
-                            format!(
-                                "kv snapshot store \"{}\" exceeds max_total_bytes_per_store ({})",
-                                self.store_name, self.limits.max_total_bytes_per_store
-                            ),
-                        ));
-                    }
-                    bucket.total_bytes = next;
-                    bucket.sorted_keys.insert(v.key().clone());
-                    v.insert(entry);
-                }
-            }
-        }
-        Ok(bucket)
-    }
-}
-
-struct V2EntryDe<'a> {
-    store_name: &'a str,
-    key: &'a str,
-    max_len: usize,
-    quota_error: &'a mut Option<String>,
-}
-
-impl<'de> DeserializeSeed<'de> for V2EntryDe<'_> {
-    type Value = (Vec<u8>, Option<u64>);
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-        d.deserialize_struct("KvSnapshotEntry", &["value", "expires_at_ms"], self)
-    }
-}
-
-impl<'de> Visitor<'de> for V2EntryDe<'_> {
-    type Value = (Vec<u8>, Option<u64>);
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a v2 KV snapshot entry (value, expires_at_ms)")
-    }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        let value = seq
-            .next_element_seed(ValueDe {
-                store_name: self.store_name,
-                key: self.key,
-                max_len: self.max_len,
-                quota_error: self.quota_error,
-            })?
-            .ok_or_else(|| de::Error::invalid_length(0, &self))?;
-        let exp = seq
-            .next_element::<Option<u64>>()?
-            .ok_or_else(|| de::Error::invalid_length(1, &self))?;
-        Ok((value, exp))
-    }
-}
-
-struct KeyDe<'a> {
-    store_name: &'a str,
-    max_len: usize,
-    quota_error: &'a mut Option<String>,
-}
-
-impl<'de> DeserializeSeed<'de> for KeyDe<'_> {
-    type Value = String;
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-        d.deserialize_str(self)
-    }
-}
-
-impl Visitor<'_> for KeyDe<'_> {
-    type Value = String;
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a UTF-8 KV key string")
-    }
-    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-        self.visit_string(v.to_owned())
-    }
-    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
-        if v.len() > self.max_len {
-            return Err(fail_quota(
-                self.quota_error,
-                format!(
-                    "kv snapshot key in store \"{}\" ({} bytes) exceeds max_key_bytes ({})",
-                    self.store_name,
-                    v.len(),
-                    self.max_len
-                ),
-            ));
-        }
-        Ok(v)
-    }
-}
-
-struct ValueDe<'a> {
-    store_name: &'a str,
-    key: &'a str,
-    max_len: usize,
-    quota_error: &'a mut Option<String>,
-}
-
-impl<'de> DeserializeSeed<'de> for ValueDe<'_> {
-    type Value = Vec<u8>;
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-        d.deserialize_seq(self)
-    }
-}
-
-impl<'de> Visitor<'de> for ValueDe<'_> {
-    type Value = Vec<u8>;
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a byte sequence KV value")
-    }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        if let Some(hint) = seq.size_hint()
-            && hint > self.max_len
-        {
-            return Err(fail_quota(
-                self.quota_error,
-                format!(
-                    "kv snapshot entry \"{}\" in store \"{}\" ({hint} bytes) exceeds max_value_bytes ({})",
-                    self.key, self.store_name, self.max_len
-                ),
-            ));
-        }
-        let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(self.max_len));
-        while let Some(b) = seq.next_element::<u8>()? {
-            if out.len() >= self.max_len {
-                return Err(fail_quota(
-                    self.quota_error,
-                    format!(
-                        "kv snapshot entry \"{}\" in store \"{}\" exceeds max_value_bytes ({})",
-                        self.key, self.store_name, self.max_len
-                    ),
+            if bucket.entries.len() >= limits.max_entries_per_store {
+                return Err(format!(
+                    "kv snapshot store \"{store}\" exceeds max_entries_per_store ({})",
+                    limits.max_entries_per_store
                 ));
             }
-            out.push(b);
+            let entry_bytes = key.len().saturating_add(entry.value.len());
+            if bucket.total_bytes.saturating_add(entry_bytes) > limits.max_total_bytes_per_store {
+                return Err(format!(
+                    "kv snapshot store \"{store}\" exceeds max_total_bytes_per_store ({})",
+                    limits.max_total_bytes_per_store
+                ));
+            }
+            bucket.upsert_with_quota(
+                &store,
+                key,
+                entry.value,
+                entry.expires_at_ms,
+                now_ms,
+                limits,
+            )?;
         }
-        Ok(out)
-    }
-    fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
-        self.visit_byte_buf(v.to_vec())
-    }
-    fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
-        if v.len() > self.max_len {
-            return Err(fail_quota(
-                self.quota_error,
-                format!(
-                    "kv snapshot entry \"{}\" in store \"{}\" ({} bytes) exceeds max_value_bytes ({})",
-                    self.key,
-                    self.store_name,
-                    v.len(),
-                    self.max_len
-                ),
-            ));
+        if !bucket.entries.is_empty() {
+            loaded.insert(store, Arc::new(RwLock::new(bucket)));
         }
-        Ok(v)
     }
+    Ok(loaded)
 }

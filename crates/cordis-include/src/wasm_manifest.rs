@@ -238,6 +238,8 @@ mod native {
                         WasmConfigFieldSchema {
                             field_type: ftype(ty)?,
                             required: is_true(o.get("required")),
+                            secret: is_true(o.get("secret")),
+                            default: o.get("default").map(|v| unwrap_raw(v).clone()),
                         }
                     }
                     _ => return Err(merr(s, format!("invalid config_schema.{fname}"))),
