@@ -14,6 +14,8 @@ pub use service::Fs;
 
 #[doc(hidden)]
 pub use copy::{COPY_DIRECTORY_CONCURRENCY, MAX_COPY_DEPTH};
+#[doc(hidden)]
+pub use copy_limiter::{CopyAcquireFuture, CopyLimiter, CopyPermit};
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub use policy::canonicalize_local_watch_url;
