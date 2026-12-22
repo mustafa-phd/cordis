@@ -1366,7 +1366,6 @@ fn wasi_policy_clamp_to_sorts_env_keys_deterministically_and_handles_edge_cases(
         .with_env("echo", "allow")
         .with_env("alpha", "allow");
 
-    let expected_unfiltered: Vec<String> = vec!["alpha".to_owned(), "bravo".to_owned()];
     let expected_filtered: Vec<String> = vec!["alpha".to_owned(), "bravo".to_owned()];
 
     for _ in 0..25 {
@@ -1378,7 +1377,7 @@ fn wasi_policy_clamp_to_sorts_env_keys_deterministically_and_handles_edge_cases(
             .with_env("delta", "v-d")
             .with_env("bravo", "v-b");
 
-        // Unfiltered ceiling: retains lexicographically smallest 2 keys.
+        // Empty ceiling fails closed: no env keys permitted when ceiling.env is empty.
         let clamped_all = requested.clamp_to(
             &ceiling_all,
             true,
@@ -1392,9 +1391,7 @@ fn wasi_policy_clamp_to_sorts_env_keys_deterministically_and_handles_edge_cases(
             128,
             512,
         );
-        let mut keys_all: Vec<String> = clamped_all.env.keys().cloned().collect();
-        keys_all.sort();
-        assert_eq!(keys_all, expected_unfiltered);
+        assert!(clamped_all.env.is_empty());
 
         // Filtered ceiling: filters against ceiling.env first, then sorts lexicographically.
         let clamped_sub = requested.clamp_to(
