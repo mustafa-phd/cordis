@@ -5,17 +5,19 @@ use super::helpers::{
 };
 use crate::error::WasmHostError;
 use crate::host::{Plugin, WasmCapabilitySet, WasmFsScope, WasmStoreState, v2};
-use crate::limits::{WasmResourceLimits, WasmResourceProfile};
+use crate::limits::{WasmDiskCacheConfig, WasmResourceLimits, WasmResourceProfile};
 use crate::manifest::{WasmPluginManifest, WasmWasiPolicy};
 use crate::signature::{WasmTrustPolicy, WasmTrustStore};
 use cordis_core::{Blake3Hash, IntegrityError, IntegrityLedger, MlDsa65PublicKey, blake3_hash};
-use cordis_logger::LoggerService;
-use std::collections::HashMap;
+use cordis_logger::{LogValue, LoggerLevel, LoggerService, LoggerType};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use wasmtime::component::Linker;
-use wasmtime::{Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig};
+use wasmtime::{
+    Cache, CacheConfig, Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig,
+};
 
 /// Links the curated WASI Preview 2 interface subset supported by Cordis plugins:
 /// - `wasi:io/{error,poll,streams}`
@@ -49,6 +51,150 @@ fn add_selective_wasi_to_linker_async(linker: &mut Linker<WasmStoreState>) -> wa
     Ok(())
 }
 
+fn log_disk_cache_fallback_warning(logger: &LoggerService, directory: Option<&Path>, error: &str) {
+    let mut bindings = BTreeMap::new();
+    if let Some(dir) = directory {
+        bindings.insert(
+            "directory".to_owned(),
+            LogValue::String(dir.display().to_string()),
+        );
+    }
+    bindings.insert("error".to_owned(), LogValue::String(error.to_owned()));
+    bindings.insert(
+        "fallback".to_owned(),
+        LogValue::String("memory_only".to_owned()),
+    );
+    logger.log_with_bindings(
+        LoggerType::Warn,
+        LoggerLevel::Warn.as_u8(),
+        vec![LogValue::String(format!(
+            "failed to initialize Wasmtime persistent disk cache; falling back to memory-only caching: {error}"
+        ))],
+        "wasm.disk_cache",
+        None,
+        None,
+        &bindings,
+    );
+}
+
+type PendingDiskCacheWarning = (Option<PathBuf>, String);
+
+fn init_disk_cache(
+    cfg: &WasmDiskCacheConfig,
+    logger: Option<&LoggerService>,
+) -> Result<(Option<Cache>, Option<PendingDiskCacheWarning>), WasmHostError> {
+    if !cfg.enabled {
+        return Ok((None, None));
+    }
+    let mut cache_config = CacheConfig::new();
+    if let Some(dir) = &cfg.directory {
+        cache_config.with_directory(dir);
+    }
+    if let Some(interval) = cfg.cleanup_interval {
+        cache_config.with_cleanup_interval(interval);
+    }
+    if let Some(limit) = cfg.files_total_size_soft_limit {
+        cache_config.with_files_total_size_soft_limit(limit);
+    }
+
+    match Cache::new(cache_config) {
+        Ok(cache) => Ok((Some(cache), None)),
+        Err(err) if cfg.fallback_to_memory => {
+            let err_msg = err.to_string();
+            if let Some(logger) = logger {
+                log_disk_cache_fallback_warning(logger, cfg.directory.as_deref(), &err_msg);
+                Ok((None, None))
+            } else {
+                Ok((None, Some((cfg.directory.clone(), err_msg))))
+            }
+        }
+        Err(err) => Err(WasmHostError::from(err)),
+    }
+}
+
+struct BuiltEngineComponents {
+    engine: Engine,
+    linker_v1: Arc<Linker<WasmStoreState>>,
+    linker_v2: Arc<Linker<WasmStoreState>>,
+    tick_epoch: Arc<AtomicU64>,
+    disk_cache: Option<Cache>,
+    pending_disk_cache_warning: Option<PendingDiskCacheWarning>,
+}
+
+fn build_engine_components(
+    limits: &WasmResourceLimits,
+    logger: Option<&LoggerService>,
+) -> Result<BuiltEngineComponents, WasmHostError> {
+    let mut config = Config::new();
+    config.wasm_component_model(true);
+    config.consume_fuel(true);
+    config.epoch_interruption(true);
+    config.max_wasm_stack(limits.max_wasm_stack_bytes);
+    config.async_stack_size(
+        limits
+            .max_wasm_stack_bytes
+            .saturating_add(1024 * 1024)
+            .max(2 * 1024 * 1024),
+    );
+
+    let (disk_cache, pending_disk_cache_warning) = match limits.disk_cache.as_ref() {
+        Some(disk_cache_cfg) => init_disk_cache(disk_cache_cfg, logger)?,
+        None => (None, None),
+    };
+    if let Some(cache) = &disk_cache {
+        config.cache(Some(cache.clone()));
+    }
+
+    if limits.enable_pooling_allocator {
+        let mut pool = PoolingAllocationConfig::default();
+        let total_components = limits.pool_total_component_instances.max(1);
+        let max_instances_per_component =
+            u32::try_from(limits.max_instances.max(1)).unwrap_or(u32::MAX);
+        let total_core_instances = total_components
+            .saturating_mul(max_instances_per_component)
+            .max(total_components);
+        let max_memories = u32::try_from(limits.max_memories.max(1)).unwrap_or(u32::MAX);
+        let max_tables = u32::try_from(limits.max_tables.max(1)).unwrap_or(u32::MAX);
+
+        pool.total_component_instances(total_components);
+        pool.total_core_instances(total_core_instances);
+        pool.total_memories(limits.pool_total_memories.max(1));
+        pool.total_tables(limits.pool_total_tables.max(1));
+        pool.max_memories_per_component(max_memories);
+        pool.max_memories_per_module(max_memories);
+        pool.max_tables_per_component(max_tables);
+        pool.max_tables_per_module(max_tables);
+        pool.max_core_instances_per_component(max_instances_per_component);
+        pool.max_memory_size(limits.max_memory_bytes);
+        pool.table_elements(limits.max_table_elements as usize);
+        config.memory_reservation(limits.max_memory_bytes.max(64 * 1024) as u64);
+        config.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
+    }
+
+    let engine = Engine::new(&config)?;
+    let mut linker_v1 = Linker::<WasmStoreState>::new(&engine);
+    add_selective_wasi_to_linker_async(&mut linker_v1)?;
+    Plugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker_v1, |state| state)?;
+
+    let mut linker_v2 = Linker::<WasmStoreState>::new(&engine);
+    add_selective_wasi_to_linker_async(&mut linker_v2)?;
+    v2::Plugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker_v2, |state| state)?;
+
+    let tick_epoch = Arc::new(AtomicU64::new(0));
+    if let Some(interval) = limits.epoch_tick_interval {
+        spawn_epoch_ticker(&engine, Arc::clone(&tick_epoch), interval);
+    }
+
+    Ok(BuiltEngineComponents {
+        engine,
+        linker_v1: Arc::new(linker_v1),
+        linker_v2: Arc::new(linker_v2),
+        tick_epoch,
+        disk_cache,
+        pending_disk_cache_warning,
+    })
+}
+
 /// Compiles and loads sandboxed WebAssembly Component Model plugins into
 /// `cordis-core::Component` values compatible with `ComponentRegistry::use_component_with`
 /// and `ComponentRegistry::replace`.
@@ -72,64 +218,30 @@ pub struct WasmPluginLoader {
     pub(super) in_flight: InFlightCompileMap,
     pub(super) tick_epoch: Arc<AtomicU64>,
     pub(super) compile_count: Arc<AtomicU64>,
+    pub(super) disk_cache: Option<Cache>,
+    pub(super) pending_disk_cache_warning: Arc<Mutex<Option<PendingDiskCacheWarning>>>,
 }
 
 impl WasmPluginLoader {
     /// Creates a new [`WasmPluginLoader`] with the given [`WasmResourceLimits`].
     pub fn new(limits: WasmResourceLimits) -> Result<Self, WasmHostError> {
-        let mut config = Config::new();
-        config.wasm_component_model(true);
-        config.consume_fuel(true);
-        config.epoch_interruption(true);
-        config.max_wasm_stack(limits.max_wasm_stack_bytes);
-        config.async_stack_size(
-            limits
-                .max_wasm_stack_bytes
-                .saturating_add(1024 * 1024)
-                .max(2 * 1024 * 1024),
-        );
+        Self::build_with_logger(limits, None)
+    }
 
-        if limits.enable_pooling_allocator {
-            let mut pool = PoolingAllocationConfig::default();
-            let total_components = limits.pool_total_component_instances.max(1);
-            let max_instances_per_component =
-                u32::try_from(limits.max_instances.max(1)).unwrap_or(u32::MAX);
-            let total_core_instances = total_components
-                .saturating_mul(max_instances_per_component)
-                .max(total_components);
-            let max_memories = u32::try_from(limits.max_memories.max(1)).unwrap_or(u32::MAX);
-            let max_tables = u32::try_from(limits.max_tables.max(1)).unwrap_or(u32::MAX);
+    /// Creates a new [`WasmPluginLoader`] with the given [`WasmResourceLimits`] and
+    /// [`LoggerService`], ensuring any disk cache fallback warning is emitted immediately.
+    pub fn new_with_logger(
+        limits: WasmResourceLimits,
+        logger: Arc<LoggerService>,
+    ) -> Result<Self, WasmHostError> {
+        Self::build_with_logger(limits, Some(logger))
+    }
 
-            pool.total_component_instances(total_components);
-            pool.total_core_instances(total_core_instances);
-            pool.total_memories(limits.pool_total_memories.max(1));
-            pool.total_tables(limits.pool_total_tables.max(1));
-            pool.max_memories_per_component(max_memories);
-            pool.max_memories_per_module(max_memories);
-            pool.max_tables_per_component(max_tables);
-            pool.max_tables_per_module(max_tables);
-            pool.max_core_instances_per_component(max_instances_per_component);
-            pool.max_memory_size(limits.max_memory_bytes);
-            pool.table_elements(limits.max_table_elements as usize);
-            config.memory_reservation(limits.max_memory_bytes.max(64 * 1024) as u64);
-            config.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
-        }
-
-        let engine = Engine::new(&config)?;
-        let mut linker_v1 = Linker::<WasmStoreState>::new(&engine);
-        add_selective_wasi_to_linker_async(&mut linker_v1)?;
-        Plugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker_v1, |state| state)?;
-
-        let mut linker_v2 = Linker::<WasmStoreState>::new(&engine);
-        add_selective_wasi_to_linker_async(&mut linker_v2)?;
-        v2::Plugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker_v2, |state| {
-            state
-        })?;
-
-        let tick_epoch = Arc::new(AtomicU64::new(0));
-        if let Some(interval) = limits.epoch_tick_interval {
-            spawn_epoch_ticker(&engine, Arc::clone(&tick_epoch), interval);
-        }
+    fn build_with_logger(
+        limits: WasmResourceLimits,
+        logger: Option<Arc<LoggerService>>,
+    ) -> Result<Self, WasmHostError> {
+        let built = build_engine_components(&limits, logger.as_deref())?;
 
         let default_wasi = WasmWasiPolicy::bounded_logger();
         let wasi_policy = default_wasi.clamp_to(
@@ -148,13 +260,13 @@ impl WasmPluginLoader {
 
         let cache_capacity = limits.max_cached_components;
         Ok(Self {
-            engine,
-            linker_v1: Arc::new(linker_v1),
-            linker_v2: Arc::new(linker_v2),
+            engine: built.engine,
+            linker_v1: built.linker_v1,
+            linker_v2: built.linker_v2,
             limits,
             wasi_policy,
             fs_scope: None,
-            logger: None,
+            logger,
             module_root: None,
             canonical_module_root: Arc::new(OnceLock::new()),
             capabilities: WasmCapabilitySet::deny_all(),
@@ -164,9 +276,76 @@ impl WasmPluginLoader {
             ledger: Arc::new(Mutex::new(IntegrityLedger::new())),
             component_cache: Arc::new(Mutex::new(ComponentLruCache::new(cache_capacity))),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
-            tick_epoch,
+            tick_epoch: built.tick_epoch,
             compile_count: Arc::new(AtomicU64::new(0)),
+            disk_cache: built.disk_cache,
+            pending_disk_cache_warning: Arc::new(Mutex::new(built.pending_disk_cache_warning)),
         })
+    }
+
+    fn rebuild_engine(&mut self) -> Result<(), WasmHostError> {
+        let built = build_engine_components(&self.limits, self.logger.as_deref())?;
+        self.engine = built.engine;
+        self.linker_v1 = built.linker_v1;
+        self.linker_v2 = built.linker_v2;
+        self.tick_epoch = built.tick_epoch;
+        self.disk_cache = built.disk_cache;
+        self.component_cache = Arc::new(Mutex::new(ComponentLruCache::new(
+            self.limits.max_cached_components,
+        )));
+        self.in_flight = Arc::new(Mutex::new(HashMap::new()));
+        self.pending_disk_cache_warning = Arc::new(Mutex::new(built.pending_disk_cache_warning));
+        Ok(())
+    }
+
+    /// Configures Wasmtime's persistent disk cache on this loader and rebuilds its engine.
+    pub fn with_disk_cache(mut self, config: WasmDiskCacheConfig) -> Result<Self, WasmHostError> {
+        self.limits.disk_cache = Some(config);
+        self.rebuild_engine()?;
+        Ok(self)
+    }
+
+    /// Enables Wasmtime's persistent disk cache using the given absolute directory path
+    /// and rebuilds the loader's engine.
+    pub fn with_disk_cache_dir(self, directory: impl Into<PathBuf>) -> Result<Self, WasmHostError> {
+        let mut config = self.limits.disk_cache.clone().unwrap_or_default();
+        config.enabled = true;
+        config.directory = Some(directory.into());
+        self.with_disk_cache(config)
+    }
+
+    /// Disables Wasmtime's persistent disk cache on this loader and rebuilds its engine.
+    pub fn without_disk_cache(mut self) -> Result<Self, WasmHostError> {
+        self.limits.disk_cache = None;
+        self.rebuild_engine()?;
+        Ok(self)
+    }
+
+    /// Returns the configured [`WasmDiskCacheConfig`], if any.
+    pub fn disk_cache_config(&self) -> Option<&WasmDiskCacheConfig> {
+        self.limits.disk_cache.as_ref()
+    }
+
+    /// Returns `true` if Wasmtime's persistent disk cache is currently active on this loader.
+    pub fn is_disk_cache_active(&self) -> bool {
+        self.disk_cache.is_some()
+    }
+
+    /// Returns the canonical active Wasmtime disk cache directory path, if disk caching is active.
+    pub fn disk_cache_dir(&self) -> Option<&Path> {
+        self.disk_cache
+            .as_ref()
+            .map(|cache| cache.directory().as_path())
+    }
+
+    /// Returns the number of Wasmtime persistent disk cache hits observed by this loader's engine.
+    pub fn disk_cache_hits(&self) -> usize {
+        self.disk_cache.as_ref().map_or(0, Cache::cache_hits)
+    }
+
+    /// Returns the number of Wasmtime persistent disk cache misses observed by this loader's engine.
+    pub fn disk_cache_misses(&self) -> usize {
+        self.disk_cache.as_ref().map_or(0, Cache::cache_misses)
     }
 
     /// Creates a new [`WasmPluginLoader`] with default resource limits and
@@ -291,8 +470,17 @@ impl WasmPluginLoader {
         self
     }
 
-    /// Attaches an explicit [`LoggerService`] sink for captured guest WASI stdout/stderr lines.
+    /// Attaches an explicit [`LoggerService`] sink for captured guest WASI stdout/stderr lines
+    /// and host runtime diagnostics (including disk cache fallback warnings).
     pub fn with_logger(mut self, logger: Arc<LoggerService>) -> Self {
+        if let Some((dir, err_msg)) = self
+            .pending_disk_cache_warning
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            log_disk_cache_fallback_warning(&logger, dir.as_deref(), &err_msg);
+        }
         self.logger = Some(logger);
         self
     }

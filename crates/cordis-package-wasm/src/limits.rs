@@ -1,4 +1,6 @@
 use std::fmt;
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::PathBuf;
 use std::str::FromStr;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
@@ -162,6 +164,97 @@ pub const DEFAULT_EPOCH_DEADLINE: u64 = 100;
 /// Default fuel consumption interval between cooperative async yields when fuel-based yielding is active.
 #[cfg(not(target_arch = "wasm32"))]
 pub const DEFAULT_FUEL_ASYNC_YIELD_INTERVAL: u64 = 20_000;
+/// Default cleanup interval for Wasmtime's persistent disk cache (1 hour).
+#[cfg(not(target_arch = "wasm32"))]
+pub const DEFAULT_DISK_CACHE_CLEANUP_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// Default total file size soft limit for Wasmtime's persistent disk cache (512 MiB).
+#[cfg(not(target_arch = "wasm32"))]
+pub const DEFAULT_DISK_CACHE_FILES_TOTAL_SIZE_SOFT_LIMIT: u64 = 512 * 1024 * 1024;
+
+/// Configuration for Wasmtime's built-in safe persistent disk cache.
+///
+/// Controls on-disk reuse of Cranelift-compiled native artifacts across process restarts
+/// without requiring `unsafe` code or manual `.cwasm` deserialization.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasmDiskCacheConfig {
+    /// Whether persistent disk caching is enabled (default: `true`).
+    pub enabled: bool,
+    /// Optional absolute directory path for cached compilation artifacts.
+    /// When `None`, Wasmtime uses its default platform cache directory.
+    pub directory: Option<PathBuf>,
+    /// Optional interval between background cache cleanup passes
+    /// (default: `Some(DEFAULT_DISK_CACHE_CLEANUP_INTERVAL)`).
+    pub cleanup_interval: Option<Duration>,
+    /// Optional soft limit in bytes on the total size of cached artifact files
+    /// (default: `Some(DEFAULT_DISK_CACHE_FILES_TOTAL_SIZE_SOFT_LIMIT)`).
+    pub files_total_size_soft_limit: Option<u64>,
+    /// When `true` (default), cache directory initialization failures (e.g., on a
+    /// read-only filesystem) log a structured warning via [`cordis_logger::LoggerService`]
+    /// and fall back gracefully to in-memory caching instead of failing loader creation.
+    pub fallback_to_memory: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Default for WasmDiskCacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            directory: None,
+            cleanup_interval: Some(DEFAULT_DISK_CACHE_CLEANUP_INTERVAL),
+            files_total_size_soft_limit: Some(DEFAULT_DISK_CACHE_FILES_TOTAL_SIZE_SOFT_LIMIT),
+            fallback_to_memory: true,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WasmDiskCacheConfig {
+    /// Creates an enabled [`WasmDiskCacheConfig`] with default cleanup and size limits.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a disabled [`WasmDiskCacheConfig`].
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            ..Self::default()
+        }
+    }
+
+    /// Creates an enabled [`WasmDiskCacheConfig`] pointing at the given absolute cache directory.
+    pub fn with_directory(directory: impl Into<PathBuf>) -> Self {
+        Self {
+            directory: Some(directory.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Overrides the cache directory path.
+    pub fn directory(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.directory = Some(directory.into());
+        self
+    }
+
+    /// Overrides the background cleanup interval.
+    pub fn cleanup_interval(mut self, interval: Duration) -> Self {
+        self.cleanup_interval = Some(interval);
+        self
+    }
+
+    /// Overrides the soft limit in bytes on total cached file size.
+    pub fn files_total_size_soft_limit(mut self, bytes: u64) -> Self {
+        self.files_total_size_soft_limit = Some(bytes);
+        self
+    }
+
+    /// Controls whether cache initialization failures fall back to memory-only caching.
+    pub fn fallback_to_memory(mut self, fallback: bool) -> Self {
+        self.fallback_to_memory = fallback;
+        self
+    }
+}
 
 /// Per-store resource budget enforced on every sandboxed WASM plugin instance.
 #[cfg(not(target_arch = "wasm32"))]
@@ -257,6 +350,10 @@ pub struct WasmResourceLimits {
     /// to `Some(1)`). When `None` and `epoch_tick_interval` is also `None`, the loader falls back to
     /// `Some(DEFAULT_FUEL_ASYNC_YIELD_INTERVAL)`.
     pub fuel_async_yield_interval: Option<u64>,
+    /// Optional Wasmtime persistent disk cache configuration (default: `None`).
+    /// When `Some(cfg)` with `cfg.enabled == true`, [`crate::WasmPluginLoader`] configures
+    /// Wasmtime's safe content-hashed disk cache on the engine.
+    pub disk_cache: Option<WasmDiskCacheConfig>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -355,6 +452,7 @@ impl WasmResourceLimits {
             epoch_deadline: Some(DEFAULT_EPOCH_DEADLINE),
             epoch_tick_interval: Some(DEFAULT_EPOCH_TICK_INTERVAL),
             fuel_async_yield_interval: None,
+            disk_cache: None,
         }
     }
 
@@ -456,6 +554,7 @@ impl WasmResourceLimits {
                 self.fuel_async_yield_interval,
                 ceiling.fuel_async_yield_interval,
             ),
+            disk_cache: ceiling.disk_cache.clone(),
         }
     }
 
