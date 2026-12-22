@@ -1,5 +1,8 @@
 use super::routing::{MixedContextRoute, build_mixed_context_routed_service};
-use super::ssr_hooks::SsrHooksInner;
+use super::ssr_hooks::{
+    DEFAULT_MAX_GLOBAL_HEAD_ELEMENTS, DEFAULT_MAX_HEAD_BYTES_PER_HOOK,
+    DEFAULT_MAX_HEAD_ELEMENTS_PER_HOOK, DEFAULT_MAX_TOTAL_HEAD_BYTES, SsrHooksInner,
+};
 use super::ssr_slots::{
     DEFAULT_MAX_GLOBAL_SLOT_PROVIDERS, DEFAULT_MAX_OUTPUT_BYTES,
     DEFAULT_MAX_SLOT_PROVIDERS_PER_PLUGIN, SsrSlotsInner,
@@ -42,6 +45,10 @@ pub struct SsrBridge {
     pub(super) next_id: Arc<AtomicU64>,
     pub(super) max_head_hooks_per_plugin: Option<usize>,
     pub(super) max_global_head_hooks: usize,
+    pub(super) max_head_elements_per_hook: usize,
+    pub(super) max_global_head_elements: usize,
+    pub(super) max_head_bytes_per_hook: usize,
+    pub(super) max_total_head_bytes: usize,
     pub(super) max_slot_providers_per_plugin: usize,
     pub(super) max_global_slot_providers: usize,
     pub(super) max_output_bytes: usize,
@@ -65,6 +72,10 @@ impl SsrBridge {
             next_id: Arc::new(AtomicU64::new(1)),
             max_head_hooks_per_plugin: None,
             max_global_head_hooks: DEFAULT_MAX_GLOBAL_HEAD_HOOKS,
+            max_head_elements_per_hook: DEFAULT_MAX_HEAD_ELEMENTS_PER_HOOK,
+            max_global_head_elements: DEFAULT_MAX_GLOBAL_HEAD_ELEMENTS,
+            max_head_bytes_per_hook: DEFAULT_MAX_HEAD_BYTES_PER_HOOK,
+            max_total_head_bytes: DEFAULT_MAX_TOTAL_HEAD_BYTES,
             max_slot_providers_per_plugin: DEFAULT_MAX_SLOT_PROVIDERS_PER_PLUGIN,
             max_global_slot_providers: DEFAULT_MAX_GLOBAL_SLOT_PROVIDERS,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
@@ -82,6 +93,10 @@ impl SsrBridge {
             next_id: Arc::new(AtomicU64::new(1)),
             max_head_hooks_per_plugin: Some(max_head_hooks_per_plugin),
             max_global_head_hooks,
+            max_head_elements_per_hook: DEFAULT_MAX_HEAD_ELEMENTS_PER_HOOK,
+            max_global_head_elements: DEFAULT_MAX_GLOBAL_HEAD_ELEMENTS,
+            max_head_bytes_per_hook: DEFAULT_MAX_HEAD_BYTES_PER_HOOK,
+            max_total_head_bytes: DEFAULT_MAX_TOTAL_HEAD_BYTES,
             max_slot_providers_per_plugin: DEFAULT_MAX_SLOT_PROVIDERS_PER_PLUGIN,
             max_global_slot_providers: DEFAULT_MAX_GLOBAL_SLOT_PROVIDERS,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
@@ -160,12 +175,51 @@ impl SsrBridge {
         }
     }
 
-    /// Converts a wire [`SsrFragmentBody`] into a [`cordis_ssr::FragmentBody`].
+    /// Converts a wire [`SsrFragmentBody`] into a [`cordis_ssr::FragmentBody`],
+    /// sanitizing [`SsrFragmentBody::Markup`] with [`cordis_ssr::sanitize_html_fragment`].
     pub fn to_ssr_fragment_body(body: &SsrFragmentBody) -> cordis_ssr::FragmentBody {
         match body {
             SsrFragmentBody::Text(text) => cordis_ssr::FragmentBody::Text(text.clone()),
-            SsrFragmentBody::Markup(markup) => cordis_ssr::FragmentBody::Markup(markup.clone()),
+            SsrFragmentBody::Markup(markup) => {
+                cordis_ssr::FragmentBody::Markup(cordis_ssr::sanitize_html_fragment(markup))
+            }
             SsrFragmentBody::Error(err) => cordis_ssr::FragmentBody::Error(err.clone()),
+        }
+    }
+
+    /// Sanitizes untrusted guest fragment markup via [`cordis_ssr::sanitize_html_fragment`]
+    /// and enforces `self.max_output_bytes` on both raw input and sanitized output.
+    pub fn sanitize_fragment_markup(&self, markup: &str) -> Result<String, String> {
+        if markup.len() > self.max_output_bytes {
+            return Err(format!(
+                "rendered fragment markup exceeds MAX_OUTPUT limit ({} > {} bytes)",
+                markup.len(),
+                self.max_output_bytes
+            ));
+        }
+        let sanitized = cordis_ssr::sanitize_html_fragment(markup);
+        if sanitized.len() > self.max_output_bytes {
+            return Err(format!(
+                "sanitized fragment markup exceeds MAX_OUTPUT limit ({} > {} bytes)",
+                sanitized.len(),
+                self.max_output_bytes
+            ));
+        }
+        Ok(sanitized)
+    }
+
+    /// Converts a wire [`SsrFragmentBody`] into a [`cordis_ssr::FragmentBody`],
+    /// sanitizing [`SsrFragmentBody::Markup`] and enforcing `self.max_output_bytes`.
+    pub fn to_bounded_ssr_fragment_body(
+        &self,
+        body: &SsrFragmentBody,
+    ) -> Result<cordis_ssr::FragmentBody, String> {
+        match body {
+            SsrFragmentBody::Text(text) => Ok(cordis_ssr::FragmentBody::Text(text.clone())),
+            SsrFragmentBody::Markup(markup) => Ok(cordis_ssr::FragmentBody::Markup(
+                self.sanitize_fragment_markup(markup)?,
+            )),
+            SsrFragmentBody::Error(err) => Ok(cordis_ssr::FragmentBody::Error(err.clone())),
         }
     }
 
@@ -292,7 +346,10 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
                     let Some(renderer) = renderer else {
                         return Err(format!("unknown SSR fragment \"{}\"", req.fragment));
                     };
-                    let resp = renderer(req).await?;
+                    let mut resp = renderer(req).await?;
+                    if let SsrFragmentBody::Markup(ref mut markup) = resp.body {
+                        *markup = bridge.sanitize_fragment_markup(markup)?;
+                    }
                     encode_postcard(&resp).map_err(|err| err.to_string())
                 })
             })),

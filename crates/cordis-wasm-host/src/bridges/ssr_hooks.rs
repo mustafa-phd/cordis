@@ -20,7 +20,28 @@ pub struct RegisteredHeadHook {
     pub priority: i32,
 }
 
+/// Default maximum `<head>` elements accepted from a single guest hook invocation.
+pub const DEFAULT_MAX_HEAD_ELEMENTS_PER_HOOK: usize = 64;
+
+/// Default maximum aggregate `<head>` elements accepted across all guest hooks per render.
+pub const DEFAULT_MAX_GLOBAL_HEAD_ELEMENTS: usize = 256;
+
+/// Default maximum wire/decoded byte budget accepted from a single guest `<head>` hook (16 KiB).
+pub const DEFAULT_MAX_HEAD_BYTES_PER_HOOK: usize = 16 * 1024;
+
+/// Default maximum aggregate byte budget accepted across all guest `<head>` hooks per render (64 KiB).
+pub const DEFAULT_MAX_TOTAL_HEAD_BYTES: usize = 64 * 1024;
+
 const DEFAULT_MAX_CONCURRENT_HEAD_HOOKS: usize = 16;
+
+#[inline]
+fn head_element_byte_len(element: &cordis_ssr::HeadElement) -> usize {
+    match element {
+        cordis_ssr::HeadElement::Meta { name, content } => name.len().saturating_add(content.len()),
+        cordis_ssr::HeadElement::Link { rel, href } => rel.len().saturating_add(href.len()),
+        cordis_ssr::HeadElement::Style(css) => css.len(),
+    }
+}
 
 type SortedHeadHooksSnapshot = Arc<[(RegisteredHeadHook, Option<WasmPluginHandleSlot>)]>;
 
@@ -57,6 +78,65 @@ impl SsrHooksInner {
 }
 
 impl SsrBridge {
+    /// Configures per-hook and aggregate `<head>` element count limits enforced by
+    /// [`Self::collect_head_elements`].
+    pub fn with_head_element_limits(
+        mut self,
+        max_head_elements_per_hook: usize,
+        max_global_head_elements: usize,
+    ) -> Self {
+        self.max_head_elements_per_hook = max_head_elements_per_hook;
+        self.max_global_head_elements = max_global_head_elements;
+        self
+    }
+
+    /// Configures per-hook and aggregate `<head>` byte limits enforced by
+    /// [`Self::collect_head_elements`].
+    pub fn with_head_byte_limits(
+        mut self,
+        max_head_bytes_per_hook: usize,
+        max_total_head_bytes: usize,
+    ) -> Self {
+        self.max_head_bytes_per_hook = max_head_bytes_per_hook;
+        self.max_total_head_bytes = max_total_head_bytes;
+        self
+    }
+
+    /// Configures all `<head>` hook output limits (per-hook/global element counts and byte caps).
+    pub fn with_head_output_limits(
+        mut self,
+        max_head_elements_per_hook: usize,
+        max_global_head_elements: usize,
+        max_head_bytes_per_hook: usize,
+        max_total_head_bytes: usize,
+    ) -> Self {
+        self.max_head_elements_per_hook = max_head_elements_per_hook;
+        self.max_global_head_elements = max_global_head_elements;
+        self.max_head_bytes_per_hook = max_head_bytes_per_hook;
+        self.max_total_head_bytes = max_total_head_bytes;
+        self
+    }
+
+    /// Returns the configured maximum `<head>` elements accepted per hook invocation.
+    pub fn max_head_elements_per_hook(&self) -> usize {
+        self.max_head_elements_per_hook
+    }
+
+    /// Returns the configured maximum aggregate `<head>` elements across all hooks.
+    pub fn max_global_head_elements(&self) -> usize {
+        self.max_global_head_elements
+    }
+
+    /// Returns the configured maximum wire/decoded byte budget per `<head>` hook.
+    pub fn max_head_bytes_per_hook(&self) -> usize {
+        self.max_head_bytes_per_hook
+    }
+
+    /// Returns the configured maximum aggregate byte budget across all `<head>` hooks.
+    pub fn max_total_head_bytes(&self) -> usize {
+        self.max_total_head_bytes
+    }
+
     /// Returns all currently registered `<head>` hooks ordered by `(priority, hook_id)`.
     pub fn hooks(&self) -> Vec<RegisteredHeadHook> {
         let snapshot = {
@@ -97,7 +177,12 @@ impl SsrBridge {
             let guard = self.hooks.read().unwrap_or_else(|p| p.into_inner());
             Arc::clone(&guard.sorted_snapshot)
         };
-        if snapshot.is_empty() {
+        if snapshot.is_empty()
+            || self.max_head_elements_per_hook == 0
+            || self.max_global_head_elements == 0
+            || self.max_head_bytes_per_hook == 0
+            || self.max_total_head_bytes == 0
+        {
             return Vec::new();
         }
 
@@ -106,21 +191,59 @@ impl SsrBridge {
             Err(_) => return Vec::new(),
         };
         let payload_ref = payload.as_slice();
+        let max_head_bytes_per_hook = self.max_head_bytes_per_hook;
+        let max_head_elements_per_hook = self.max_head_elements_per_hook;
 
-        let mut per_hook = futures_util::stream::iter(snapshot.iter().map(|(hook, slot)| async {
-            let handle = slot.as_ref().and_then(WasmPluginHandleSlot::get)?;
-            let resp_bytes = handle
-                .call_event_bytes(&hook.event_name, payload_ref)
-                .await
-                .ok()?;
-            decode_postcard::<Vec<SsrHeadElement>>(&resp_bytes).ok()
-        }))
-        .buffered(DEFAULT_MAX_CONCURRENT_HEAD_HOOKS);
+        let mut per_hook =
+            futures_util::stream::iter(snapshot.iter().map(|(hook, slot)| async move {
+                let handle = slot.as_ref().and_then(WasmPluginHandleSlot::get)?;
+                let resp_bytes = handle
+                    .call_event_bytes(&hook.event_name, payload_ref)
+                    .await
+                    .ok()?;
+                // Reject oversized wire payloads BEFORE postcard decoding to avoid unbounded allocations.
+                if resp_bytes.len() > max_head_bytes_per_hook {
+                    return None;
+                }
+                let mut decoded = decode_postcard::<Vec<SsrHeadElement>>(&resp_bytes).ok()?;
+                if decoded.len() > max_head_elements_per_hook {
+                    decoded.truncate(max_head_elements_per_hook);
+                }
+                Some(decoded)
+            }))
+            .buffered(DEFAULT_MAX_CONCURRENT_HEAD_HOOKS);
 
         let mut raw_elements = Vec::new();
+        let mut total_bytes = 0usize;
         while let Some(maybe_elements) = per_hook.next().await {
+            if raw_elements.len() >= self.max_global_head_elements
+                || total_bytes >= self.max_total_head_bytes
+            {
+                break;
+            }
             if let Some(wire_elements) = maybe_elements {
-                raw_elements.extend(wire_elements.iter().map(Self::to_ssr_head_element));
+                let mut hook_elements = 0usize;
+                let mut hook_bytes = 0usize;
+                for wire_el in &wire_elements {
+                    if raw_elements.len() >= self.max_global_head_elements
+                        || hook_elements >= self.max_head_elements_per_hook
+                        || total_bytes >= self.max_total_head_bytes
+                    {
+                        break;
+                    }
+                    let element = Self::to_ssr_head_element(wire_el);
+                    let el_bytes = head_element_byte_len(&element);
+                    if hook_bytes.saturating_add(el_bytes) > self.max_head_bytes_per_hook {
+                        break;
+                    }
+                    if total_bytes.saturating_add(el_bytes) > self.max_total_head_bytes {
+                        continue;
+                    }
+                    hook_bytes = hook_bytes.saturating_add(el_bytes);
+                    total_bytes = total_bytes.saturating_add(el_bytes);
+                    hook_elements += 1;
+                    raw_elements.push(element);
+                }
             }
         }
         cordis_ssr::dedupe_head_elements(raw_elements)

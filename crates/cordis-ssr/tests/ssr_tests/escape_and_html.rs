@@ -156,7 +156,7 @@ fn escape_template_neutralizes_case_insensitive_breakout() {
     assert!(escaped.contains("&lt;/TEMPLATE >"));
     assert!(escaped.contains("&lt;/TeMpLaTe>"));
 
-    // FragmentBody::Markup automatically neutralizes </template breakout sequences.
+    // FragmentBody::Markup sanitizes executable tags and strips </template breakout sequences.
     let frag = FragmentResponse {
         slot_id: 1,
         head: Vec::new(),
@@ -164,7 +164,9 @@ fn escape_template_neutralizes_case_insensitive_breakout() {
     };
     let rendered = render_sync(frag.into_html().expect("markup into_html"));
     assert!(!rendered.to_ascii_lowercase().contains("</template"));
-    assert!(rendered.contains("&lt;/TeMpLaTe><script>evil()</script>"));
+    assert!(!rendered.to_ascii_lowercase().contains("<script"));
+    assert!(!rendered.contains("evil()"));
+    assert_eq!(rendered, "ok");
 }
 
 #[test]

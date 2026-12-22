@@ -66,9 +66,11 @@ pub use bridges::{
 };
 #[cfg(all(not(target_arch = "wasm32"), feature = "ssr-bridge"))]
 pub use bridges::{
-    DEFAULT_MAX_GLOBAL_SLOT_PROVIDERS, DEFAULT_MAX_OUTPUT_BYTES,
-    DEFAULT_MAX_SLOT_PROVIDERS_PER_PLUGIN, RegisteredHeadHook, RegisteredSlotProvider, SsrBridge,
-    SsrFragmentRenderer, SsrTemplateRenderer, sanitize_guest_output, ssr_rpc_service,
+    DEFAULT_MAX_GLOBAL_HEAD_ELEMENTS, DEFAULT_MAX_GLOBAL_SLOT_PROVIDERS,
+    DEFAULT_MAX_HEAD_BYTES_PER_HOOK, DEFAULT_MAX_HEAD_ELEMENTS_PER_HOOK, DEFAULT_MAX_OUTPUT_BYTES,
+    DEFAULT_MAX_SLOT_PROVIDERS_PER_PLUGIN, DEFAULT_MAX_TOTAL_HEAD_BYTES, RegisteredHeadHook,
+    RegisteredSlotProvider, SsrBridge, SsrFragmentRenderer, SsrTemplateRenderer,
+    sanitize_guest_output, ssr_rpc_service,
 };
 #[cfg(all(not(target_arch = "wasm32"), feature = "http-bridge"))]
 pub use bridges::{http_client_rpc_service, http_client_rpc_service_with_policy};

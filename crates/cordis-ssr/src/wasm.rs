@@ -5,7 +5,7 @@ use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 
-use crate::escape::{escape_template, sanitize_url_attr};
+use crate::escape::{escape_template, sanitize_html_fragment, sanitize_url_attr};
 use crate::html::{Html, SsrError, fragment, h, raw, style, text};
 
 /// Host-to-WASM-guest request to render a deferred SSR fragment.
@@ -78,16 +78,20 @@ impl FragmentResponse {
     /// Converts the response (preserving any [`HeadElement`] entries) into an
     /// [`Html`] node or [`SsrError::Deferred`].
     ///
-    /// Any `</template` sequences inside [`FragmentBody::Markup`] are escaped
-    /// case-insensitively so guest markup cannot break out of `<template>` tags.
+    /// [`FragmentBody::Markup`] is sanitized with [`crate::sanitize_html_fragment`]
+    /// and any remaining `</template` sequences are escaped case-insensitively so
+    /// untrusted guest markup cannot execute scripts or break out of `<template>` tags.
     #[inline]
     pub fn into_html(self) -> Result<Html, SsrError> {
         let body = match self.body {
             FragmentBody::Text(s) => text(s),
-            FragmentBody::Markup(m) => match escape_template(&m) {
-                std::borrow::Cow::Borrowed(_) => raw(m),
-                std::borrow::Cow::Owned(escaped) => raw(escaped),
-            },
+            FragmentBody::Markup(m) => {
+                let sanitized = sanitize_html_fragment(&m);
+                match escape_template(&sanitized) {
+                    Cow::Borrowed(_) => raw(sanitized),
+                    Cow::Owned(escaped) => raw(escaped),
+                }
+            }
             FragmentBody::Error(msg) => return Err(SsrError::Deferred(msg)),
         };
         if self.head.is_empty() {
@@ -99,15 +103,16 @@ impl FragmentResponse {
     }
 
     /// Converts the response into an [`Html`] node for deferred `Suspense`
-    /// streaming without pre-escaping [`FragmentBody::Markup`].
+    /// streaming, sanitizing [`FragmentBody::Markup`] with
+    /// [`crate::sanitize_html_fragment`].
     ///
-    /// [`crate::HtmlStream`] escapes any `</template` sequences in a single pass
+    /// [`crate::HtmlStream`] also escapes any `</template` sequences in a single pass
     /// when writing the deferred `<template>` chunk.
     #[inline]
     pub fn into_deferred_html(self) -> Result<Html, SsrError> {
         let body = match self.body {
             FragmentBody::Text(s) => text(s),
-            FragmentBody::Markup(m) => raw(m),
+            FragmentBody::Markup(m) => raw(sanitize_html_fragment(&m)),
             FragmentBody::Error(msg) => return Err(SsrError::Deferred(msg)),
         };
         if self.head.is_empty() {

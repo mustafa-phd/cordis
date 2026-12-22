@@ -52,7 +52,10 @@ pub use server::{RegisteredWasmRoute, ServerRouteRegistry, server_rpc_service};
 #[cfg(feature = "ssr-bridge")]
 pub use ssr::{SsrBridge, SsrFragmentRenderer, SsrTemplateRenderer, ssr_rpc_service};
 #[cfg(feature = "ssr-bridge")]
-pub use ssr_hooks::RegisteredHeadHook;
+pub use ssr_hooks::{
+    DEFAULT_MAX_GLOBAL_HEAD_ELEMENTS, DEFAULT_MAX_HEAD_BYTES_PER_HOOK,
+    DEFAULT_MAX_HEAD_ELEMENTS_PER_HOOK, DEFAULT_MAX_TOTAL_HEAD_BYTES, RegisteredHeadHook,
+};
 #[cfg(feature = "ssr-bridge")]
 pub use ssr_slots::{
     DEFAULT_MAX_GLOBAL_SLOT_PROVIDERS, DEFAULT_MAX_OUTPUT_BYTES,

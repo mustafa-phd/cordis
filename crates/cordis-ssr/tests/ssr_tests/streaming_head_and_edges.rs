@@ -31,10 +31,11 @@ async fn deferred_chunk_escapes_template_breakout_and_preserves_head() {
     assert!(deferred.contains(
         r#"<template id="cordis-head-0"><style>h1{color:red}<\/style></style></template>"#
     ));
-    // Body template contains neutralized </TEMPLATE so it cannot break out.
-    assert!(deferred.contains(
-        "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><p>safe</p>&lt;/TEMPLATE><script>alert(1)</script></template>"
-    ));
+    // Body template strips </TEMPLATE> and <script> while preserving allowlisted <p>safe</p>.
+    assert!(
+        deferred.contains("<template id=\"cordis-c-0\" data-cordis-c=\"0\"><p>safe</p></template>")
+    );
+    assert!(!deferred.contains("alert(1)"));
     // Raw </template breakout inside deferred Html::Raw is also escaped.
     let raw_page = h("div").child(suspense("wait", async {
         raw("x</template><script>xss()</script>")
@@ -391,16 +392,16 @@ async fn template_breakout_neutralization_for_into_html_and_into_deferred_html()
         ),
     };
 
-    // Standalone FragmentResponse::into_html neutralizes </template and deduplicates head via renderer.
+    // Standalone FragmentResponse::into_html strips </template> and <script> and deduplicates head via renderer.
     let sync_rendered = render_sync(make_attack_response().into_html().expect("into_html"));
     assert!(!sync_rendered.to_ascii_lowercase().contains("</template"));
-    assert!(
-        sync_rendered.contains("&lt;/template><script>a()</script>&lt;/TEMPLATE>&lt;/TeMpLaTe>")
-    );
+    assert!(!sync_rendered.to_ascii_lowercase().contains("<script"));
+    assert!(!sync_rendered.contains("a()"));
+    assert!(sync_rendered.contains("<p>ok</p>"));
     assert_eq!(sync_rendered.matches("DESCRIPTION").count(), 1);
     assert!(!sync_rendered.contains("content=\"first\""));
 
-    // Deferred streaming with FragmentResponse::into_deferred_html neutralizes </template once in HtmlStream.
+    // Deferred streaming with FragmentResponse::into_deferred_html also strips </template> and <script>.
     let deferred_page = document(
         "en",
         h("head"),
@@ -417,9 +418,10 @@ async fn template_breakout_neutralization_for_into_html_and_into_deferred_html()
     }
     assert_eq!(chunks.len(), 3);
     let deferred = &chunks[2];
-    assert!(deferred.contains(
-        "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><p>ok</p>&lt;/template><script>a()</script>&lt;/TEMPLATE>&lt;/TeMpLaTe></template>"
-    ));
+    assert!(
+        deferred.contains("<template id=\"cordis-c-0\" data-cordis-c=\"0\"><p>ok</p></template>")
+    );
+    assert!(!deferred.contains("a()"));
     assert!(deferred.contains(
         r#"<template id="cordis-head-0"><meta name="DESCRIPTION" content="second"><style>div{}<\/style><\/TEMPLATE></style></template>"#
     ));
