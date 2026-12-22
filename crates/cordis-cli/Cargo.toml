@@ -25,8 +25,6 @@ runtime = [
   "dep:tokio",
   "dep:toml",
   "dep:url",
-  "dep:zeroize",
-  "dep:libc",
 ]
 full-services = ["server", "http", "timer", "ssr", "template", "hmr", "package-manager"]
 server = ["dep:cordis-server", "cordis-package-wasm?/ntex"]
@@ -88,10 +86,6 @@ tokio = { workspace = true, features = [
 ], optional = true }
 toml = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
-zeroize = { version = "1.9", default-features = false, features = ["alloc", "derive"], optional = true }
-
-[target.'cfg(unix)'.dependencies]
-libc = { version = "0.2", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 serde_json = { workspace = true }
