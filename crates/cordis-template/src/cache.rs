@@ -301,6 +301,12 @@ impl TemplateCache {
         }
     }
 
+    fn notify_component_evict(&self, ids: &[TemplateId]) {
+        if let Some(link) = &self.component_link {
+            link.evict_templates(ids);
+        }
+    }
+
     fn notify_component_remove(&self, id: TemplateId) {
         if let Some(link) = &self.component_link {
             link.remove_template(id);
@@ -497,20 +503,27 @@ impl TemplateCache {
     /// Reloads a template at `path` with `new_source`:
     /// - Reuses the [`PropSchema`] previously registered for `path` (if any).
     /// - If `Blake3Hash` is unchanged, skips recompilation and invalidation.
-    /// - Otherwise invalidates `path` and its transitive reverse dependents (evicting
-    ///   unreferenced artifacts), compiles/deduplicates, wires relative import dependencies,
-    ///   refreshes any linked component snapshots, and records the reload in [`IntegrityLedger`].
+    /// - Compiles or deduplicates BEFORE invalidating so compile errors leave the cache
+    ///   and linked component snapshots untouched.
+    /// - On success, invalidates `path` and its transitive reverse dependents (evicting
+    ///   unreferenced artifacts and stale component snapshots), inserts the new artifact,
+    ///   wires relative import dependencies, refreshes linked component snapshots, and
+    ///   records the reload in [`IntegrityLedger`].
     pub fn reload_source(
         &mut self,
         path: impl AsRef<Path>,
         new_source: &str,
     ) -> Result<(CacheUpdateOutcome, Vec<TemplateId>), TemplateError> {
         let path_ref = path.as_ref();
-        let id = self.intern_path(path_ref);
-        let prop_schema = self.id_to_props.get(&id).cloned().unwrap_or_default();
+        let existing_id = self.path_to_id.get(path_ref).copied();
+        let prop_schema = existing_id
+            .and_then(|id| self.id_to_props.get(&id))
+            .cloned()
+            .unwrap_or_default();
         let new_hash = compute_template_hash(new_source, &prop_schema);
 
-        if self.id_to_hash.get(&id) == Some(&new_hash)
+        if let Some(id) = existing_id
+            && self.id_to_hash.get(&id) == Some(&new_hash)
             && let Some(existing) = self.artifacts.get(&new_hash)
         {
             let template = Arc::clone(&existing.template);
@@ -525,28 +538,34 @@ impl TemplateCache {
             ));
         }
 
+        // Resolve deduplicated artifact or compile BEFORE any cache/registry mutation.
+        let (template, deduplicated) = if let Some(existing) = self.artifacts.get(&new_hash) {
+            (Arc::clone(&existing.template), true)
+        } else {
+            let compiled = self.compiler.compile_with_props(new_source, prop_schema)?;
+            (Arc::new(compiled), false)
+        };
+
+        let id = existing_id.unwrap_or_else(|| self.intern_path(path_ref));
         let invalidated = self.invalidate(id);
 
-        let outcome = if let Some(existing) = self.artifacts.get(&new_hash) {
-            let template = Arc::clone(&existing.template);
-            self.set_id_hash(id, new_hash);
-            self.wire_import_dependencies(id, path_ref, &template);
-            self.notify_component_refresh(id, &template);
-            self.ledger.append("template.reload", new_hash);
+        // Re-insert if invalidation evicted `new_hash` (e.g. when only invalidated dependents held it).
+        self.insert_artifact(new_hash, Arc::clone(&template));
+        self.set_id_hash(id, new_hash);
+        self.wire_import_dependencies(id, path_ref, &template);
+        self.notify_component_refresh(id, &template);
+        if !deduplicated {
+            self.compile_count += 1;
+        }
+        self.ledger.append("template.reload", new_hash);
+
+        let outcome = if deduplicated {
             CacheUpdateOutcome::Deduplicated {
                 id,
                 hash: new_hash,
                 template,
             }
         } else {
-            let compiled = self.compiler.compile_with_props(new_source, prop_schema)?;
-            let template = Arc::new(compiled);
-            self.insert_artifact(new_hash, Arc::clone(&template));
-            self.set_id_hash(id, new_hash);
-            self.wire_import_dependencies(id, path_ref, &template);
-            self.notify_component_refresh(id, &template);
-            self.compile_count += 1;
-            self.ledger.append("template.reload", new_hash);
             CacheUpdateOutcome::Compiled {
                 id,
                 hash: new_hash,
@@ -641,6 +660,7 @@ impl TemplateCache {
             }
         }
 
+        self.notify_component_evict(&evicted);
         evicted
     }
 

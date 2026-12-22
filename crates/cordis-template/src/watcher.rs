@@ -21,6 +21,11 @@ pub struct TemplateWatchInvalidation {
     pub kind: WatchEventKind,
     /// Template IDs evicted from [`TemplateCache`] (target + transitive dependents).
     pub invalidated: Vec<TemplateId>,
+    /// Compilation or reload error message when reloading the updated source failed.
+    ///
+    /// When `Some`, the last-known-good compiled template and component snapshot remain
+    /// intact in [`TemplateCache`] and `invalidated` is empty.
+    pub error: Option<String>,
 }
 
 /// Callback invoked whenever a watch event invalidates cached templates.
@@ -302,21 +307,21 @@ fn apply_watch_event_to_cache(
     source: Option<&str>,
     cache: &Arc<RwLock<TemplateCache>>,
 ) -> TemplateWatchInvalidation {
-    let invalidated = {
+    let (invalidated, error) = {
         let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
         match event.kind {
-            WatchEventKind::Remove => guard.remove_path(&path),
+            WatchEventKind::Remove => (guard.remove_path(&path), None),
             WatchEventKind::Create | WatchEventKind::Modify | WatchEventKind::Any => {
                 if let Some(src) = source {
                     match guard.reload_source(&path, src) {
-                        Ok((_, evicted)) => evicted,
-                        Err(_) => guard.invalidate_path(&path),
+                        Ok((_, evicted)) => (evicted, None),
+                        Err(err) => (Vec::new(), Some(err.to_string())),
                     }
                 } else {
-                    guard.invalidate_path(&path)
+                    (guard.invalidate_path(&path), None)
                 }
             }
-            WatchEventKind::CreateDir | WatchEventKind::RemoveDir => Vec::new(),
+            WatchEventKind::CreateDir | WatchEventKind::RemoveDir => (Vec::new(), None),
         }
     };
 
@@ -324,6 +329,7 @@ fn apply_watch_event_to_cache(
         path,
         kind: event.kind,
         invalidated,
+        error,
     }
 }
 
