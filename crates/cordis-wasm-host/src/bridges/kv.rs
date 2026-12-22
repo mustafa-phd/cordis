@@ -111,6 +111,14 @@ impl KvBucket {
         self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
     }
 
+    fn remove_key(&mut self, key: &str) -> Option<KvEntry> {
+        let old_entry = self.entries.remove(key)?;
+        self.sorted_keys.remove(key);
+        let entry_bytes = key.len().saturating_add(old_entry.value.len());
+        self.total_bytes = self.total_bytes.saturating_sub(entry_bytes);
+        Some(old_entry)
+    }
+
     fn upsert_with_quota(
         &mut self,
         store: &str,
@@ -318,6 +326,40 @@ impl KvStore {
             .contains_key(store)
     }
 
+    fn prune_bucket_if_empty(&self, store: &str, bucket_arc: &Arc<RwLock<KvBucket>>) {
+        // Strict outer-before-inner lock ordering: never hold an inner lock while acquiring outer.
+        let mut outer = self.buckets.write().unwrap_or_else(|p| p.into_inner());
+        let should_remove = if let Some(current) = outer.get(store)
+            && Arc::ptr_eq(current, bucket_arc)
+        {
+            let mut inner = bucket_arc.write().unwrap_or_else(|p| p.into_inner());
+            if inner.entries.is_empty() {
+                inner.removed = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if should_remove {
+            outer.remove(store);
+        }
+    }
+
+    fn drop_and_prune_if_empty(
+        &self,
+        store: &str,
+        bucket_arc: &Arc<RwLock<KvBucket>>,
+        bucket: std::sync::RwLockWriteGuard<'_, KvBucket>,
+    ) {
+        let is_empty = bucket.entries.is_empty();
+        drop(bucket);
+        if is_empty {
+            self.prune_bucket_if_empty(store, bucket_arc);
+        }
+    }
+
     fn set_internal(
         &self,
         store: &str,
@@ -336,7 +378,12 @@ impl KvStore {
                 drop(bucket);
                 continue;
             }
-            bucket.upsert_with_quota(store, key, value, expires_at_ms, now_ms, &self.limits)?;
+            if let Err(err) =
+                bucket.upsert_with_quota(store, key, value, expires_at_ms, now_ms, &self.limits)
+            {
+                self.drop_and_prune_if_empty(store, &bucket_arc, bucket);
+                return Err(err);
+            }
             return Ok(());
         }
     }
@@ -355,6 +402,12 @@ impl KvStore {
         value: Vec<u8>,
         ttl_ms: u64,
     ) -> Result<(), String> {
+        self.validate_store_and_key(store, &key)?;
+        self.validate_value(&value)?;
+        if ttl_ms == 0 {
+            let _ = self.delete(store, &key);
+            return Ok(());
+        }
         let now_ms = now_utc_ms();
         let expires_at_ms = Some(now_ms.saturating_add(ttl_ms));
         self.set_internal(store, key, value, expires_at_ms, now_ms)
@@ -373,39 +426,67 @@ impl KvStore {
         let now_ms = now_utc_ms();
 
         loop {
-            let bucket_arc = self.get_or_create_bucket(store)?;
+            let bucket_arc = if ttl_ms == Some(0) {
+                let Some(bucket_arc) = self.get_bucket(store) else {
+                    let encoded = delta.to_string().into_bytes();
+                    self.validate_value(&encoded)?;
+                    return Ok(delta);
+                };
+                bucket_arc
+            } else {
+                self.get_or_create_bucket(store)?
+            };
             let mut bucket = bucket_arc.write().unwrap_or_else(|p| p.into_inner());
             if bucket.removed {
                 drop(bucket);
                 continue;
             }
-            let (current, existing_exp) = match bucket
-                .entries
-                .get(&key)
-                .filter(|entry| !entry.is_expired(now_ms))
-            {
-                Some(entry) => {
-                    let parsed = std::str::from_utf8(&entry.value)
-                        .ok()
-                        .and_then(|s| s.parse::<i64>().ok())
-                        .ok_or_else(|| {
-                            format!("kv key \"{key}\" in store \"{store}\" is not a valid integer")
-                        })?;
-                    (parsed, entry.expires_at_ms)
+            let result = (|| -> Result<i64, String> {
+                let (current, existing_exp) = match bucket
+                    .entries
+                    .get(&key)
+                    .filter(|entry| !entry.is_expired(now_ms))
+                {
+                    Some(entry) => {
+                        let parsed = std::str::from_utf8(&entry.value)
+                            .ok()
+                            .and_then(|s| s.parse::<i64>().ok())
+                            .ok_or_else(|| {
+                                format!(
+                                    "kv key \"{key}\" in store \"{store}\" is not a valid integer"
+                                )
+                            })?;
+                        (parsed, entry.expires_at_ms)
+                    }
+                    None => (0i64, None),
+                };
+                let next_val = current.checked_add(delta).ok_or_else(|| {
+                    format!("kv increment overflow for key \"{key}\" in store \"{store}\"")
+                })?;
+                let encoded = next_val.to_string().into_bytes();
+                self.validate_value(&encoded)?;
+                if ttl_ms == Some(0) {
+                    let _ = bucket.remove_key(&key);
+                    return Ok(next_val);
                 }
-                None => (0i64, None),
-            };
-            let next_val = current.checked_add(delta).ok_or_else(|| {
-                format!("kv increment overflow for key \"{key}\" in store \"{store}\"")
-            })?;
-            let encoded = next_val.to_string().into_bytes();
-            self.validate_value(&encoded)?;
-            let expires_at_ms = match ttl_ms {
-                Some(t) => Some(now_ms.saturating_add(t)),
-                None => existing_exp,
-            };
-            bucket.upsert_with_quota(store, key, encoded, expires_at_ms, now_ms, &self.limits)?;
-            return Ok(next_val);
+                let expires_at_ms = match ttl_ms {
+                    Some(t) => Some(now_ms.saturating_add(t)),
+                    None => existing_exp,
+                };
+                bucket.upsert_with_quota(
+                    store,
+                    key,
+                    encoded,
+                    expires_at_ms,
+                    now_ms,
+                    &self.limits,
+                )?;
+                Ok(next_val)
+            })();
+            if result.is_err() || ttl_ms == Some(0) {
+                self.drop_and_prune_if_empty(store, &bucket_arc, bucket);
+            }
+            return result;
         }
     }
 
@@ -424,7 +505,18 @@ impl KvStore {
         let now_ms = now_utc_ms();
 
         loop {
-            let bucket_arc = self.get_or_create_bucket(store)?;
+            let bucket_arc = if expected_version.is_some() || ttl_ms == Some(0) {
+                let Some(bucket_arc) = self.get_bucket(store) else {
+                    let swapped = expected_version.is_none();
+                    return Ok(KvCompareAndSwapResponse {
+                        swapped,
+                        version: u64::from(swapped),
+                    });
+                };
+                bucket_arc
+            } else {
+                self.get_or_create_bucket(store)?
+            };
             let mut bucket = bucket_arc.write().unwrap_or_else(|p| p.into_inner());
             if bucket.removed {
                 drop(bucket);
@@ -436,18 +528,34 @@ impl KvStore {
                 .filter(|entry| !entry.is_expired(now_ms))
                 .map(|entry| entry.version);
             if current_version != expected_version {
+                self.drop_and_prune_if_empty(store, &bucket_arc, bucket);
                 return Ok(KvCompareAndSwapResponse {
                     swapped: false,
                     version: current_version.unwrap_or(0),
                 });
             }
+            if ttl_ms == Some(0) {
+                let new_version = bucket.alloc_version();
+                let _ = bucket.remove_key(&key);
+                self.drop_and_prune_if_empty(store, &bucket_arc, bucket);
+                return Ok(KvCompareAndSwapResponse {
+                    swapped: true,
+                    version: new_version,
+                });
+            }
             let expires_at_ms = ttl_ms.map(|t| now_ms.saturating_add(t));
-            let new_version =
-                bucket.upsert_with_quota(store, key, value, expires_at_ms, now_ms, &self.limits)?;
-            return Ok(KvCompareAndSwapResponse {
-                swapped: true,
-                version: new_version,
-            });
+            match bucket.upsert_with_quota(store, key, value, expires_at_ms, now_ms, &self.limits) {
+                Ok(new_version) => {
+                    return Ok(KvCompareAndSwapResponse {
+                        swapped: true,
+                        version: new_version,
+                    });
+                }
+                Err(err) => {
+                    self.drop_and_prune_if_empty(store, &bucket_arc, bucket);
+                    return Err(err);
+                }
+            }
         }
     }
 
@@ -459,35 +567,14 @@ impl KvStore {
         let now_ms = now_utc_ms();
         let (removed, became_empty) = {
             let mut bucket = bucket_arc.write().unwrap_or_else(|p| p.into_inner());
-            let bucket = &mut *bucket;
-            if let Some(old_entry) = bucket.entries.remove(key) {
-                bucket.sorted_keys.remove(key);
-                let entry_bytes = key.len().saturating_add(old_entry.value.len());
-                bucket.total_bytes = bucket.total_bytes.saturating_sub(entry_bytes);
+            if let Some(old_entry) = bucket.remove_key(key) {
                 (!old_entry.is_expired(now_ms), bucket.entries.is_empty())
             } else {
                 (false, false)
             }
         };
         if became_empty {
-            // Strict outer-before-inner lock ordering: never hold an inner lock while acquiring outer.
-            let mut outer = self.buckets.write().unwrap_or_else(|p| p.into_inner());
-            let should_remove = if let Some(current) = outer.get(store)
-                && Arc::ptr_eq(current, &bucket_arc)
-            {
-                let mut inner = bucket_arc.write().unwrap_or_else(|p| p.into_inner());
-                if inner.entries.is_empty() {
-                    inner.removed = true;
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            if should_remove {
-                outer.remove(store);
-            }
+            self.prune_bucket_if_empty(store, &bucket_arc);
         }
         removed
     }

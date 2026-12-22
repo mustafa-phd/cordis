@@ -754,3 +754,211 @@ async fn kv_rpc_service_enforces_allowlist_for_ttl_increment_and_cas_routes() {
     assert!(cas.swapped);
     assert!(cas.version > entry.version);
 }
+
+#[test]
+fn kv_store_failed_cas_on_nonexistent_stores_does_not_leak_buckets_or_exhaust_max_stores() {
+    let kv = KvStore::with_limits(KvStoreLimits {
+        max_stores: 2,
+        ..KvStoreLimits::default()
+    });
+
+    for idx in 0..10usize {
+        let store = format!("missing-{idx}");
+        let res = kv
+            .compare_and_swap(&store, "k".to_owned(), Some(1), b"v".to_vec(), None)
+            .unwrap();
+        assert!(!res.swapped);
+        assert_eq!(res.version, 0);
+        assert!(
+            !kv.contains_store_bucket(&store),
+            "failed CAS on absent store {store} must not allocate a bucket"
+        );
+    }
+
+    // Store quota must still be completely available.
+    kv.set("live-1", "k".to_owned(), b"1".to_vec()).unwrap();
+    kv.set("live-2", "k".to_owned(), b"2".to_vec()).unwrap();
+    assert!(kv.contains_store_bucket("live-1"));
+    assert!(kv.contains_store_bucket("live-2"));
+
+    // Failed CAS on another absent store still returns swapped=false even when max_stores is full.
+    let res = kv
+        .compare_and_swap("missing-full", "k".to_owned(), Some(9), b"v".to_vec(), None)
+        .unwrap();
+    assert!(!res.swapped);
+    assert_eq!(res.version, 0);
+    assert!(!kv.contains_store_bucket("missing-full"));
+}
+
+#[test]
+fn kv_store_quota_rejected_writes_on_new_stores_prune_empty_buckets() {
+    let kv = KvStore::with_limits(KvStoreLimits {
+        max_stores: 1,
+        max_entries_per_store: 1,
+        max_key_bytes: 16,
+        max_value_bytes: 16,
+        max_total_bytes_per_store: 4,
+        ..KvStoreLimits::default()
+    });
+
+    // set / set_with_ttl rejected by max_total_bytes_per_store ("key" + "1234" = 7 > 4)
+    let err = kv
+        .set("s-set", "key".to_owned(), b"1234".to_vec())
+        .unwrap_err();
+    assert!(err.contains("byte quota exceeded"), "{err}");
+    assert!(!kv.contains_store_bucket("s-set"));
+
+    let err = kv
+        .set_with_ttl("s-ttl", "key".to_owned(), b"1234".to_vec(), 1_000)
+        .unwrap_err();
+    assert!(err.contains("byte quota exceeded"), "{err}");
+    assert!(!kv.contains_store_bucket("s-ttl"));
+
+    // increment rejected by max_total_bytes_per_store ("cnt" + "10" = 5 > 4)
+    let err = kv
+        .increment("s-inc", "cnt".to_owned(), 10, None)
+        .unwrap_err();
+    assert!(err.contains("byte quota exceeded"), "{err}");
+    assert!(!kv.contains_store_bucket("s-inc"));
+
+    // compare_and_swap rejected by max_total_bytes_per_store ("key" + "1234" = 7 > 4)
+    let err = kv
+        .compare_and_swap("s-cas", "key".to_owned(), None, b"1234".to_vec(), None)
+        .unwrap_err();
+    assert!(err.contains("byte quota exceeded"), "{err}");
+    assert!(!kv.contains_store_bucket("s-cas"));
+
+    // max_stores (1) is preserved and a valid write succeeds.
+    kv.set("ok-store", "k".to_owned(), b"v".to_vec()).unwrap();
+    assert!(kv.contains_store_bucket("ok-store"));
+    assert_eq!(kv.get("ok-store", "k"), Some(b"v".to_vec()));
+}
+
+#[test]
+fn kv_store_zero_ttl_writes_validate_inputs_delete_keys_and_avoid_empty_buckets() {
+    let kv = KvStore::with_limits(KvStoreLimits {
+        max_stores: 2,
+        max_key_bytes: 8,
+        max_value_bytes: 4,
+        ..KvStoreLimits::default()
+    });
+
+    // Validation still fails on zero-TTL writes.
+    assert!(
+        kv.set_with_ttl("", "k".to_owned(), b"v".to_vec(), 0)
+            .is_err()
+    );
+    assert!(
+        kv.set_with_ttl("s", String::new(), b"v".to_vec(), 0)
+            .is_err()
+    );
+    assert!(
+        kv.set_with_ttl("s", "too-long-key".to_owned(), b"v".to_vec(), 0)
+            .is_err()
+    );
+    assert!(
+        kv.set_with_ttl("s", "k".to_owned(), b"12345".to_vec(), 0)
+            .is_err()
+    );
+    assert!(kv.increment("s", "k".to_owned(), 12_345, Some(0)).is_err());
+    assert!(
+        kv.compare_and_swap("s", "k".to_owned(), None, b"12345".to_vec(), Some(0))
+            .is_err()
+    );
+    assert!(!kv.contains_store_bucket("s"));
+
+    // Zero-TTL writes on absent stores do not allocate buckets.
+    kv.set_with_ttl("absent-1", "k".to_owned(), b"v".to_vec(), 0)
+        .unwrap();
+    assert!(!kv.contains_store_bucket("absent-1"));
+
+    assert_eq!(
+        kv.increment("absent-2", "c".to_owned(), 7, Some(0))
+            .unwrap(),
+        7
+    );
+    assert!(!kv.contains_store_bucket("absent-2"));
+
+    let cas_absent = kv
+        .compare_and_swap("absent-3", "k".to_owned(), None, b"v".to_vec(), Some(0))
+        .unwrap();
+    assert!(cas_absent.swapped);
+    assert_eq!(cas_absent.version, 1);
+    assert!(!kv.contains_store_bucket("absent-3"));
+
+    // Populated store: set_with_ttl(..., 0) deletes existing key and prunes when empty.
+    kv.set("pop", "k1".to_owned(), b"v1".to_vec()).unwrap();
+    kv.set("pop", "k2".to_owned(), b"v2".to_vec()).unwrap();
+    kv.set_with_ttl("pop", "k1".to_owned(), b"new".to_vec(), 0)
+        .unwrap();
+    assert_eq!(kv.get("pop", "k1"), None);
+    assert_eq!(kv.get("pop", "k2"), Some(b"v2".to_vec()));
+    assert!(kv.contains_store_bucket("pop"));
+    kv.set_with_ttl("pop", "k2".to_owned(), b"new".to_vec(), 0)
+        .unwrap();
+    assert!(!kv.contains_store_bucket("pop"));
+
+    // Populated store: increment(..., Some(0)) validates integer parsing and overflow before deleting.
+    kv.set("inc-pop", "bad".to_owned(), b"abc".to_vec())
+        .unwrap();
+    assert!(
+        kv.increment("inc-pop", "bad".to_owned(), 1, Some(0))
+            .is_err()
+    );
+    assert_eq!(kv.get("inc-pop", "bad"), Some(b"abc".to_vec()));
+
+    let kv_ovf = KvStore::new();
+    kv_ovf
+        .set("ovf", "max".to_owned(), i64::MAX.to_string().into_bytes())
+        .unwrap();
+    assert!(
+        kv_ovf
+            .increment("ovf", "max".to_owned(), 1, Some(0))
+            .is_err()
+    );
+    assert_eq!(
+        kv_ovf.get("ovf", "max"),
+        Some(i64::MAX.to_string().into_bytes())
+    );
+
+    kv.delete("inc-pop", "bad");
+    kv.set("inc-pop", "n".to_owned(), b"5".to_vec()).unwrap();
+    assert_eq!(
+        kv.increment("inc-pop", "n".to_owned(), 3, Some(0)).unwrap(),
+        8
+    );
+    assert_eq!(kv.get("inc-pop", "n"), None);
+    assert!(!kv.contains_store_bucket("inc-pop"));
+
+    // Populated store: CAS with Some(0) deletes key and prunes bucket when version matches.
+    let created = kv
+        .compare_and_swap("cas-pop", "k".to_owned(), None, b"v1".to_vec(), None)
+        .unwrap();
+    assert!(created.swapped);
+    let mismatch = kv
+        .compare_and_swap(
+            "cas-pop",
+            "k".to_owned(),
+            Some(created.version + 1),
+            b"v2".to_vec(),
+            Some(0),
+        )
+        .unwrap();
+    assert!(!mismatch.swapped);
+    assert_eq!(mismatch.version, created.version);
+    assert_eq!(kv.get("cas-pop", "k"), Some(b"v1".to_vec()));
+
+    let deleted_cas = kv
+        .compare_and_swap(
+            "cas-pop",
+            "k".to_owned(),
+            Some(created.version),
+            b"v2".to_vec(),
+            Some(0),
+        )
+        .unwrap();
+    assert!(deleted_cas.swapped);
+    assert!(deleted_cas.version > created.version);
+    assert_eq!(kv.get("cas-pop", "k"), None);
+    assert!(!kv.contains_store_bucket("cas-pop"));
+}
