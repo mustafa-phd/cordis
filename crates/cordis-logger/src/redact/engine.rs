@@ -256,7 +256,7 @@ pub(crate) fn redact_map_cow<'a>(
     }
 }
 
-pub(crate) fn redact_value_compiled<'a>(
+pub fn redact_value_compiled<'a>(
     value: &'a LogValue,
     compiled: &CompiledRedact,
 ) -> Cow<'a, LogValue> {
@@ -272,7 +272,7 @@ pub(crate) fn redact_value_compiled<'a>(
     )
 }
 
-pub(super) fn redact_map_compiled<'a>(
+pub fn redact_map_compiled<'a>(
     map: &'a BTreeMap<String, LogValue>,
     compiled: &CompiledRedact,
 ) -> Cow<'a, BTreeMap<String, LogValue>> {
@@ -291,7 +291,7 @@ pub(super) fn redact_map_compiled<'a>(
     )
 }
 
-pub(crate) fn redact_message_compiled<'a>(
+pub fn redact_message_compiled<'a>(
     message: &'a Message,
     compiled: &CompiledRedact,
 ) -> Cow<'a, Message> {

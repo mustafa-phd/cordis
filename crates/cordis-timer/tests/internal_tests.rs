@@ -1,7 +1,10 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use crate::CancellationScope;
-use crate::lock::lock;
+use cordis_timer::CancellationScope;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 #[test]
 fn disposing_short_lived_child_scopes_leaves_zero_leaked_parent_callbacks() {
@@ -106,11 +109,16 @@ mod native_tests {
     use std::time::Duration;
 
     use tokio::sync::{Notify, oneshot};
+    use tokio::time::Instant;
 
-    use crate::interval::{IntervalState, StreamDone, TickerDropGuard};
-    use crate::lock::lock;
-    use crate::service::normalize_interval_delay;
-    use crate::{CancellationScope, ConflictPolicy, TimerError, TimerService};
+    use super::lock;
+    use cordis_timer::__internal::{
+        InFlightGuard, IntervalState, StreamDone, TickerDropGuard, WALL_CLOCK_RESYNC_THRESHOLD_MS,
+        normalize_interval_delay, resolve_cron_now_ms,
+    };
+    use cordis_timer::{
+        CancellationScope, ConflictPolicy, CronSchedule, OverlapPolicy, TimerError, TimerService,
+    };
 
     #[test]
     fn normalize_interval_delay_clamps_only_zero() {
@@ -286,12 +294,12 @@ mod native_tests {
 
         // Unused debounce and no_trailing throttle spawn zero workers.
         let unused_debounce = timer.debounce(Duration::from_millis(100), |_: usize| {});
-        assert!(!lock(&unused_debounce.inner).worker_started);
+        assert!(!unused_debounce.is_worker_started());
 
         let no_trailing = timer.throttle(Duration::from_millis(100), true, |_: usize| {});
         no_trailing.call(1);
         no_trailing.call(2);
-        assert!(!lock(&no_trailing.inner).worker_started);
+        assert!(!no_trailing.is_worker_started());
 
         // First debounce call spawns the persistent worker.
         let fired = Arc::new(Mutex::new(Vec::<usize>::new()));
@@ -299,9 +307,9 @@ mod native_tests {
         let debounced = timer.debounce(Duration::from_millis(100), move |v| {
             lock(&f).push(v);
         });
-        assert!(!lock(&debounced.inner).worker_started);
+        assert!(!debounced.is_worker_started());
         debounced.call(1);
-        assert!(lock(&debounced.inner).worker_started);
+        assert!(debounced.is_worker_started());
         tokio::task::yield_now().await;
 
         // Disposing wakes the worker so it exits promptly and clears worker_started via Drop guard.
@@ -309,7 +317,7 @@ mod native_tests {
         for _ in 0..4 {
             tokio::task::yield_now().await;
         }
-        assert!(!lock(&debounced.inner).worker_started);
+        assert!(!debounced.is_worker_started());
         assert!(lock(&fired).is_empty());
 
         // Scope disposal also exits a running worker promptly.
@@ -317,13 +325,13 @@ mod native_tests {
         let child_timer = TimerService::new(child.clone());
         let debounced2 = child_timer.debounce(Duration::from_millis(100), |_: usize| {});
         debounced2.call(42);
-        assert!(lock(&debounced2.inner).worker_started);
+        assert!(debounced2.is_worker_started());
         tokio::task::yield_now().await;
         child.dispose();
         for _ in 0..4 {
             tokio::task::yield_now().await;
         }
-        assert!(!lock(&debounced2.inner).worker_started);
+        assert!(!debounced2.is_worker_started());
     }
 
     #[tokio::test]
@@ -468,8 +476,6 @@ mod native_tests {
     async fn in_flight_guard_releases_on_completion_panic_and_task_abort() {
         use std::sync::atomic::AtomicBool;
 
-        use crate::service::InFlightGuard;
-
         let flag = Arc::new(AtomicBool::new(false));
 
         // 1. Normal acquire & drop
@@ -518,8 +524,6 @@ mod native_tests {
 
     #[tokio::test(start_paused = true)]
     async fn async_timers_leave_zero_leaked_disposers_on_handle_and_scope_dispose() {
-        use crate::{CronSchedule, OverlapPolicy};
-
         let scope = CancellationScope::new();
         let timer = TimerService::new(scope.clone());
 
@@ -595,5 +599,75 @@ mod native_tests {
         tokio::time::advance(Duration::from_secs(60)).await;
         tokio::task::yield_now().await;
         assert_eq!(fired.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resolve_cron_now_ms_ignores_sub_threshold_wall_clock_ticks() {
+        let initial_anchor = Instant::now();
+        let initial_base_ms = 1_700_000_000_000_i64;
+        let mut anchor = initial_anchor;
+        let mut base_ms = initial_base_ms;
+
+        // 1ms and exact-threshold (1000ms) wall-clock ticks must not shift the anchor.
+        let now_1ms = resolve_cron_now_ms(
+            &mut anchor,
+            &mut base_ms,
+            initial_anchor,
+            initial_base_ms + 1,
+        );
+        assert_eq!(now_1ms, initial_base_ms);
+        assert_eq!(anchor, initial_anchor);
+        assert_eq!(base_ms, initial_base_ms);
+
+        let now_threshold = resolve_cron_now_ms(
+            &mut anchor,
+            &mut base_ms,
+            initial_anchor,
+            initial_base_ms + WALL_CLOCK_RESYNC_THRESHOLD_MS,
+        );
+        assert_eq!(now_threshold, initial_base_ms);
+        assert_eq!(anchor, initial_anchor);
+        assert_eq!(base_ms, initial_base_ms);
+
+        // Monotonic elapsed time advances virtual_now_ms even when wall clock barely moves.
+        tokio::time::advance(Duration::from_millis(750)).await;
+        let advanced = Instant::now();
+        let now_after_advance =
+            resolve_cron_now_ms(&mut anchor, &mut base_ms, advanced, initial_base_ms + 5);
+        assert_eq!(now_after_advance, initial_base_ms + 750);
+        assert_eq!(anchor, initial_anchor);
+        assert_eq!(base_ms, initial_base_ms);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resolve_cron_now_ms_resyncs_on_forward_wall_jump_above_threshold() {
+        let initial_anchor = Instant::now();
+        let mut anchor = initial_anchor;
+        let mut base_ms = 1_700_000_000_000_i64;
+
+        tokio::time::advance(Duration::from_millis(500)).await;
+        let after_500 = Instant::now();
+        let jumped_wall_ms = base_ms + 500 + WALL_CLOCK_RESYNC_THRESHOLD_MS + 1;
+
+        let resolved = resolve_cron_now_ms(&mut anchor, &mut base_ms, after_500, jumped_wall_ms);
+        assert_eq!(resolved, jumped_wall_ms);
+        assert_eq!(anchor, after_500);
+        assert_eq!(base_ms, jumped_wall_ms);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resolve_cron_now_ms_stays_monotonic_on_backward_wall_clock_step() {
+        let initial_anchor = Instant::now();
+        let mut anchor = initial_anchor;
+        let mut base_ms = 1_700_000_000_000_i64;
+
+        tokio::time::advance(Duration::from_millis(400)).await;
+        let after_400 = Instant::now();
+        let backward_wall_ms = base_ms - 60_000;
+
+        let resolved = resolve_cron_now_ms(&mut anchor, &mut base_ms, after_400, backward_wall_ms);
+        assert_eq!(resolved, 1_700_000_000_400);
+        assert_eq!(anchor, initial_anchor);
+        assert_eq!(base_ms, 1_700_000_000_000);
     }
 }

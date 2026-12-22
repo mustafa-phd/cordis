@@ -11,20 +11,20 @@ use crate::service::normalize_interval_delay;
 use crate::{CancellationScope, TimerError};
 
 #[derive(Clone)]
-pub(crate) enum StreamDone {
+pub enum StreamDone {
     Returned,
     Error(TimerError),
 }
 
-pub(crate) struct IntervalState {
-    pub(crate) done: Option<StreamDone>,
-    pub(crate) waiters: VecDeque<oneshot::Sender<Result<Option<()>, TimerError>>>,
-    pub(crate) abort: Option<AbortHandle>,
-    pub(crate) disposer_id: Option<u64>,
+pub struct IntervalState {
+    pub done: Option<StreamDone>,
+    pub waiters: VecDeque<oneshot::Sender<Result<Option<()>, TimerError>>>,
+    pub abort: Option<AbortHandle>,
+    pub disposer_id: Option<u64>,
 }
 
-pub(crate) struct TickerDropGuard {
-    pub(crate) state: Arc<Mutex<IntervalState>>,
+pub struct TickerDropGuard {
+    pub state: Arc<Mutex<IntervalState>>,
 }
 
 impl Drop for TickerDropGuard {

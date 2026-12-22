@@ -5,10 +5,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use sonic_rs::JsonValueTrait;
 
-use crate::exporter::{Exporter, ExporterConfig, OutputFormat};
-use crate::file::{FileExporter, FileExporterConfig, RotationPolicy, UTC_DAY_MS};
-use crate::service::LoggerService;
-use crate::value::Message;
+use cordis_logger::__internal::{
+    BackgroundFileWriter, NEXT_WRITER_ID, RotatingFileSink, SCRATCH_MAX_CAPACITY,
+    THREAD_SENDER_CACHE_LIMIT, acquire_byte_buffer, acquire_format_buffer,
+};
+use cordis_logger::{
+    ExportOutcome, Exporter, ExporterConfig, FileExporter, FileExporterConfig, LogValue,
+    LoggerService, LoggerType, Message, OutputFormat, RedactConfig, RotationPolicy, redact_message,
+};
+
+const UTC_DAY_MS: u64 = 86_400_000;
 
 struct TempDir {
     path: PathBuf,
@@ -334,7 +340,7 @@ fn rotation_io_error_reports_via_settlement_without_panicking() {
         sn: 1,
         ts: 1_700_000_004_000,
         name: Arc::from("err"),
-        kind: crate::LoggerType::Info,
+        kind: LoggerType::Info,
         level: 2,
         args: vec!["0123456789abcdef".into()],
         fiber: None,
@@ -353,7 +359,7 @@ fn rotation_io_error_reports_via_settlement_without_panicking() {
         sn: 2,
         ts: 1_700_000_004_001,
         name: Arc::from("err"),
-        kind: crate::LoggerType::Info,
+        kind: LoggerType::Info,
         level: 2,
         args: vec!["triggers failing rotation".into()],
         fiber: None,
@@ -400,7 +406,7 @@ fn multithreaded_file_export_and_clean_shutdown_with_cached_senders() {
                     sn: (tid * per_thread + i + 1) as u64,
                     ts: 1_700_000_010_000 + i as u64,
                     name: Arc::from(format!("t{tid}")),
-                    kind: crate::LoggerType::Info,
+                    kind: LoggerType::Info,
                     level: 2,
                     args: vec![format!("t{tid}-{i}").into()],
                     fiber: None,
@@ -409,10 +415,7 @@ fn multithreaded_file_export_and_clean_shutdown_with_cached_senders() {
                     span_id: None,
                     trace_flags: None,
                 };
-                assert_eq!(
-                    exp.export_pre_redacted(&msg),
-                    crate::exporter::ExportOutcome::Delivered
-                );
+                assert_eq!(exp.export_pre_redacted(&msg), ExportOutcome::Delivered);
             }
             // Keep producer threads alive (holding TLS FILE_SENDER_CACHE entries) across shutdown.
             b1.wait();
@@ -422,7 +425,7 @@ fn multithreaded_file_export_and_clean_shutdown_with_cached_senders() {
 
     done_enqueue.wait();
     exporter.flush();
-    exporter.writer.shutdown_and_join();
+    exporter.shutdown_and_join();
     allow_exit.wait();
     for h in handles {
         h.join().unwrap();
@@ -458,7 +461,7 @@ fn multithreaded_file_export_and_clean_shutdown_with_cached_senders() {
         sn: 9999,
         ts: 1_700_000_020_000,
         name: Arc::from("after"),
-        kind: crate::LoggerType::Info,
+        kind: LoggerType::Info,
         level: 2,
         args: vec!["dropped".into()],
         fiber: None,
@@ -469,7 +472,7 @@ fn multithreaded_file_export_and_clean_shutdown_with_cached_senders() {
     };
     assert!(matches!(
         exporter.export_pre_redacted(&post_shutdown),
-        crate::exporter::ExportOutcome::Failed(_)
+        ExportOutcome::Failed(_)
     ));
     assert_eq!(exporter.dropped_count(), 1);
 }
@@ -477,9 +480,6 @@ fn multithreaded_file_export_and_clean_shutdown_with_cached_senders() {
 #[test]
 fn postcard_in_place_framing_is_byte_identical_to_to_postcard() {
     use std::collections::BTreeMap;
-
-    use crate::redact::{RedactConfig, redact_message};
-    use crate::value::LogValue;
 
     let dir = TempDir::new("postcard-identical");
     let log_path = dir.path().join("frames.bin");
@@ -501,7 +501,7 @@ fn postcard_in_place_framing_is_byte_identical_to_to_postcard() {
             sn: 1,
             ts: 1_700_000_030_000,
             name: Arc::from("rpc"),
-            kind: crate::LoggerType::Info,
+            kind: LoggerType::Info,
             level: 2,
             args: vec!["first payload".into(), LogValue::Bool(true)],
             fiber: Some("fiber-a".to_string()),
@@ -514,7 +514,7 @@ fn postcard_in_place_framing_is_byte_identical_to_to_postcard() {
             sn: 2,
             ts: 1_700_000_030_001,
             name: Arc::from("rpc"),
-            kind: crate::LoggerType::Error,
+            kind: LoggerType::Error,
             level: 1,
             args: vec!["second payload".into()],
             fiber: None,
@@ -527,10 +527,7 @@ fn postcard_in_place_framing_is_byte_identical_to_to_postcard() {
 
     let mut expected_bytes = Vec::new();
     for msg in &messages {
-        assert_eq!(
-            exporter.export(msg),
-            crate::exporter::ExportOutcome::Delivered
-        );
+        assert_eq!(exporter.export(msg), ExportOutcome::Delivered);
         let redacted = redact_message(msg, &redact);
         let payload = redacted.to_postcard().expect("reference to_postcard");
         let len_u32 = u32::try_from(payload.len()).expect("fits in u32");
@@ -574,8 +571,6 @@ fn postcard_in_place_framing_is_byte_identical_to_to_postcard() {
 fn file_exporter_recycles_buffers_with_bounded_capacity() {
     use std::collections::HashSet;
 
-    use crate::pool::{SCRATCH_MAX_CAPACITY, acquire_byte_buffer, acquire_format_buffer};
-
     let dir = TempDir::new("recycle-bounded");
     let json_path = dir.path().join("recycle.ndjson");
     let postcard_path = dir.path().join("recycle.bin");
@@ -592,7 +587,7 @@ fn file_exporter_recycles_buffers_with_bounded_capacity() {
         sn: 1,
         ts: 1_700_000_040_000,
         name: Arc::from("pool"),
-        kind: crate::LoggerType::Info,
+        kind: LoggerType::Info,
         level: 2,
         args: vec!["steady-state recycled record".into()],
         fiber: None,
@@ -606,12 +601,12 @@ fn file_exporter_recycles_buffers_with_bounded_capacity() {
     for _ in 0..4 {
         assert_eq!(
             json_exporter.export_pre_redacted(&msg),
-            crate::exporter::ExportOutcome::Delivered
+            ExportOutcome::Delivered
         );
         json_exporter.flush();
         assert_eq!(
             postcard_exporter.export_pre_redacted(&msg),
-            crate::exporter::ExportOutcome::Delivered
+            ExportOutcome::Delivered
         );
         postcard_exporter.flush();
     }
@@ -628,10 +623,8 @@ fn file_exporter_recycles_buffers_with_bounded_capacity() {
         json_exporter.render_pre_redacted_into(&msg, &mut buf);
         buf.push('\n');
         assert_eq!(
-            json_exporter
-                .writer
-                .enqueue(buf.into_bytes(), msg.ts, msg.sn, false, recycler_id),
-            crate::exporter::ExportOutcome::Delivered
+            json_exporter.enqueue_raw(buf.into_bytes(), msg.ts, msg.sn, false, recycler_id),
+            ExportOutcome::Delivered
         );
         json_exporter.flush();
     }
@@ -655,10 +648,8 @@ fn file_exporter_recycles_buffers_with_bounded_capacity() {
         let len = u32::try_from(frame.len() - 4).expect("fits u32");
         frame[..4].copy_from_slice(&len.to_be_bytes());
         assert_eq!(
-            postcard_exporter
-                .writer
-                .enqueue(frame, msg.ts, msg.sn, false, recycler_id),
-            crate::exporter::ExportOutcome::Delivered
+            postcard_exporter.enqueue_raw(frame, msg.ts, msg.sn, false, recycler_id),
+            ExportOutcome::Delivered
         );
         postcard_exporter.flush();
     }
@@ -673,7 +664,7 @@ fn file_exporter_recycles_buffers_with_bounded_capacity() {
         sn: 2,
         ts: 1_700_000_040_001,
         name: Arc::from("pool"),
-        kind: crate::LoggerType::Info,
+        kind: LoggerType::Info,
         level: 2,
         args: vec!["x".repeat(SCRATCH_MAX_CAPACITY * 2).into()],
         fiber: None,
@@ -684,7 +675,7 @@ fn file_exporter_recycles_buffers_with_bounded_capacity() {
     };
     assert_eq!(
         postcard_exporter.export_pre_redacted(&huge_msg),
-        crate::exporter::ExportOutcome::Delivered
+        ExportOutcome::Delivered
     );
     postcard_exporter.flush();
 
@@ -698,4 +689,43 @@ fn file_exporter_recycles_buffers_with_bounded_capacity() {
             SCRATCH_MAX_CAPACITY
         );
     }
+}
+
+#[test]
+fn repeated_tls_cache_misses_across_many_file_writers_drain_pending_recyclers() {
+    let dir = std::env::temp_dir().join(format!(
+        "cordis-logger-file-writer-cache-miss-{}",
+        NEXT_WRITER_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let writer_count = THREAD_SENDER_CACHE_LIMIT + 4;
+    let mut writers = Vec::with_capacity(writer_count);
+    for i in 0..writer_count {
+        let sink =
+            RotatingFileSink::open(&dir.join(format!("w{i}.log")), RotationPolicy::None, None)
+                .expect("open file sink");
+        writers.push(BackgroundFileWriter::spawn(sink, 64));
+    }
+
+    for round in 0..12 {
+        for writer in &writers {
+            let (mut buf, recycler_id) = acquire_byte_buffer();
+            buf.extend_from_slice(format!("round-{round}\n").as_bytes());
+            let outcome = writer.enqueue(buf, 1_700_000_000_000, 0, false, recycler_id);
+            assert!(matches!(outcome, ExportOutcome::Delivered));
+        }
+    }
+
+    for writer in &writers {
+        writer.flush();
+        assert!(
+            writer.pending_recyclers_is_empty(),
+            "pending_recyclers should be drained after flush"
+        );
+        assert!(!writer.has_pending_recyclers_flag());
+        writer.shutdown_and_join();
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

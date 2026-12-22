@@ -29,7 +29,7 @@ thread_local! {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy)]
-pub(crate) enum ConsoleStream {
+pub enum ConsoleStream {
     Stdout,
     Stderr,
 }
@@ -54,7 +54,7 @@ struct SettlementCallbacks {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) enum WorkerSink {
+pub enum WorkerSink {
     Stdio {
         stdout: std::io::BufWriter<std::io::Stdout>,
         stderr: std::io::BufWriter<std::io::Stderr>,
@@ -286,7 +286,7 @@ impl BatchSettlement {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) struct BackgroundConsoleWriter {
+pub struct BackgroundConsoleWriter {
     id: u64,
     sender: Mutex<Option<std::sync::mpsc::SyncSender<ConsoleWriteOp>>>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -300,7 +300,7 @@ pub(crate) struct BackgroundConsoleWriter {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl BackgroundConsoleWriter {
-    pub(crate) fn spawn(mut sink: WorkerSink, capacity: usize) -> Self {
+    pub fn spawn(mut sink: WorkerSink, capacity: usize) -> Self {
         let id = NEXT_WRITER_ID.fetch_add(1, Ordering::Relaxed);
         let cap = capacity.max(1);
         let (tx, rx) = std::sync::mpsc::sync_channel::<ConsoleWriteOp>(cap);
@@ -523,7 +523,7 @@ impl BackgroundConsoleWriter {
         })
     }
 
-    pub(crate) fn enqueue(
+    pub fn enqueue(
         &self,
         stream: ConsoleStream,
         bytes: Vec<u8>,
@@ -585,7 +585,7 @@ impl BackgroundConsoleWriter {
         }
     }
 
-    pub(crate) fn flush(&self) {
+    pub fn flush(&self) {
         let tx = lock(&self.sender).clone();
         if let Some(tx) = tx {
             let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
@@ -595,11 +595,11 @@ impl BackgroundConsoleWriter {
         }
     }
 
-    pub(crate) fn dropped_count(&self) -> u64 {
+    pub fn dropped_count(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn attach_settlement(
+    pub fn attach_settlement(
         &self,
         on_resolve: Arc<dyn Fn(u64) + Send + Sync>,
         on_reject: Arc<dyn Fn(u64, LogError) + Send + Sync>,
@@ -611,12 +611,12 @@ impl BackgroundConsoleWriter {
         self.has_settlement.store(true, Ordering::Release);
     }
 
-    pub(crate) fn detach_settlement(&self) {
+    pub fn detach_settlement(&self) {
         self.has_settlement.store(false, Ordering::Release);
         *lock(&self.settlement) = None;
     }
 
-    pub(crate) fn shutdown_and_join(&self) {
+    pub fn shutdown_and_join(&self) {
         self.shutdown_requested.store(true, Ordering::SeqCst);
         let writer_id = self.id;
         let _ = CONSOLE_SENDER_CACHE.try_with(|cell| {
@@ -634,39 +634,16 @@ impl BackgroundConsoleWriter {
             let _ = handle.join();
         }
     }
-}
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
-    use super::*;
-    use crate::pool::acquire_byte_buffer;
+    pub fn has_settlement_flag(&self) -> bool {
+        self.has_settlement.load(Ordering::Acquire)
+    }
 
-    #[test]
-    fn repeated_tls_cache_misses_across_many_console_writers_drain_pending_recyclers() {
-        let writer_count = THREAD_SENDER_CACHE_LIMIT + 4;
-        let mut writers = Vec::with_capacity(writer_count);
-        for _ in 0..writer_count {
-            let sink = WorkerSink::Single(std::io::BufWriter::new(Box::new(std::io::sink())));
-            writers.push(BackgroundConsoleWriter::spawn(sink, 64));
-        }
+    pub fn pending_recyclers_is_empty(&self) -> bool {
+        lock(&self.pending_recyclers).is_empty()
+    }
 
-        for round in 0..12 {
-            for writer in &writers {
-                let (mut buf, recycler_id) = acquire_byte_buffer();
-                buf.extend_from_slice(format!("round-{round}\n").as_bytes());
-                let outcome = writer.enqueue(ConsoleStream::Stdout, buf, 0, false, recycler_id);
-                assert!(matches!(outcome, ExportOutcome::Delivered));
-            }
-        }
-
-        for writer in &writers {
-            writer.flush();
-            assert!(
-                lock(&writer.pending_recyclers).is_empty(),
-                "pending_recyclers should be drained after flush"
-            );
-            assert!(!writer.has_pending_recyclers.load(Ordering::Acquire));
-            writer.shutdown_and_join();
-        }
+    pub fn has_pending_recyclers_flag(&self) -> bool {
+        self.has_pending_recyclers.load(Ordering::Acquire)
     }
 }

@@ -2,8 +2,11 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde::Deserialize;
 
-use super::*;
-use crate::loader::{MemoryFileReader, SecretString, load_env_with_reader};
+use cordis_env::config::*;
+use cordis_env::loader::{
+    EnvError, EnvMap, EnvValueSource, LoadedEnv, MemoryFileReader, SecretString,
+    load_env_with_reader,
+};
 
 fn default_retries() -> u32 {
     3
@@ -687,7 +690,7 @@ fn secret_string_deserializes_via_typed_config_and_redacts_debug_output() {
 fn deserializes_duration_and_byte_size_across_pairs_map_and_loaded() {
     use std::time::Duration;
 
-    use crate::units::ByteSize;
+    use cordis_env::units::ByteSize;
 
     #[derive(Debug, PartialEq, Deserialize)]
     struct HttpLimitsConfig {
@@ -749,7 +752,7 @@ fn deserializes_duration_and_byte_size_across_pairs_map_and_loaded() {
 fn duration_and_byte_size_errors_preserve_provenance_redaction_and_struct_strictness() {
     use std::time::Duration;
 
-    use crate::units::ByteSize;
+    use cordis_env::units::ByteSize;
 
     #[derive(Debug, Deserialize)]
     struct TimeoutCfg {

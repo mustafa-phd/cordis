@@ -177,11 +177,12 @@ pub type ServerRequest = HttpRequestEnvelope;
 pub type ServerResponse = HttpResponseEnvelope;
 
 #[cfg(feature = "runtime")]
+#[doc(hidden)]
 #[derive(Serialize)]
-struct RegisterRouteRequestRef<'a> {
-    method: &'a str,
-    path: &'a str,
-    event_name: &'a str,
+pub struct RegisterRouteRequestRef<'a> {
+    pub method: &'a str,
+    pub path: &'a str,
+    pub event_name: &'a str,
 }
 
 /// Registers an HTTP route on the host `server` service.
@@ -208,28 +209,4 @@ pub fn unregister_route(route_id: u64) -> Result<bool, GuestError> {
         &UnregisterRouteRequest { route_id },
     )?;
     Ok(resp.removed)
-}
-
-#[cfg(all(test, feature = "runtime"))]
-mod tests {
-    use super::*;
-    use crate::codec::encode;
-
-    #[test]
-    fn borrowed_server_requests_match_owned_postcard_bytes() {
-        assert_eq!(
-            encode(&RegisterRouteRequest {
-                method: "POST".to_string(),
-                path: "/api/v1/items".to_string(),
-                event_name: "route:items:create".to_string(),
-            })
-            .unwrap(),
-            encode(&RegisterRouteRequestRef {
-                method: "POST",
-                path: "/api/v1/items",
-                event_name: "route:items:create",
-            })
-            .unwrap(),
-        );
-    }
 }

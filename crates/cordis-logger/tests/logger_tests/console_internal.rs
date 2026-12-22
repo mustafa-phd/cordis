@@ -1,9 +1,18 @@
-use super::*;
 use std::collections::{BTreeMap, HashSet};
-use std::sync::atomic::Ordering;
+use std::io::Write;
+use std::sync::{Arc, Barrier, Mutex, MutexGuard, PoisonError};
 
-use crate::level::LoggerLevel;
-use std::sync::Barrier;
+use cordis_logger::__internal::{
+    BackgroundConsoleWriter, ConsoleStream, THREAD_SENDER_CACHE_LIMIT, WorkerSink,
+    acquire_byte_buffer, acquire_format_buffer,
+};
+use cordis_logger::{
+    ConsoleExporter, ExportOutcome, Exporter, ExporterConfig, LoggerLevel, LoggerType, Message,
+};
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 #[test]
 fn buffer_pool_recycles_backing_allocations_in_steady_state() {
@@ -61,7 +70,7 @@ fn background_writer_settlement_flag_toggles_atomically_on_attach_and_detach() {
         WorkerSink::Single(std::io::BufWriter::new(Box::new(std::io::sink()))),
         64,
     );
-    assert!(!writer.has_settlement.load(Ordering::Acquire));
+    assert!(!writer.has_settlement_flag());
 
     assert_eq!(
         writer.enqueue(ConsoleStream::Stdout, b"before\n".to_vec(), 1, false, 0),
@@ -75,7 +84,7 @@ fn background_writer_settlement_flag_toggles_atomically_on_attach_and_detach() {
         Arc::new(move |sn| lock(&resolved_cb).push(sn)),
         Arc::new(|_, _| {}),
     );
-    assert!(writer.has_settlement.load(Ordering::Acquire));
+    assert!(writer.has_settlement_flag());
 
     assert_eq!(
         writer.enqueue(ConsoleStream::Stdout, b"attached\n".to_vec(), 2, false, 0),
@@ -85,7 +94,7 @@ fn background_writer_settlement_flag_toggles_atomically_on_attach_and_detach() {
     assert_eq!(*lock(&resolved), vec![2]);
 
     writer.detach_settlement();
-    assert!(!writer.has_settlement.load(Ordering::Acquire));
+    assert!(!writer.has_settlement_flag());
 
     assert_eq!(
         writer.enqueue(ConsoleStream::Stdout, b"detached\n".to_vec(), 3, false, 0),
@@ -174,4 +183,33 @@ fn background_writer_ordered_flush_and_clean_shutdown_with_cached_senders() {
         ExportOutcome::Failed(_)
     ));
     assert_eq!(writer.dropped_count(), 1);
+}
+
+#[test]
+fn repeated_tls_cache_misses_across_many_console_writers_drain_pending_recyclers() {
+    let writer_count = THREAD_SENDER_CACHE_LIMIT + 4;
+    let mut writers = Vec::with_capacity(writer_count);
+    for _ in 0..writer_count {
+        let sink = WorkerSink::Single(std::io::BufWriter::new(Box::new(std::io::sink())));
+        writers.push(BackgroundConsoleWriter::spawn(sink, 64));
+    }
+
+    for round in 0..12 {
+        for writer in &writers {
+            let (mut buf, recycler_id) = acquire_byte_buffer();
+            buf.extend_from_slice(format!("round-{round}\n").as_bytes());
+            let outcome = writer.enqueue(ConsoleStream::Stdout, buf, 0, false, recycler_id);
+            assert!(matches!(outcome, ExportOutcome::Delivered));
+        }
+    }
+
+    for writer in &writers {
+        writer.flush();
+        assert!(
+            writer.pending_recyclers_is_empty(),
+            "pending_recyclers should be drained after flush"
+        );
+        assert!(!writer.has_pending_recyclers_flag());
+        writer.shutdown_and_join();
+    }
 }

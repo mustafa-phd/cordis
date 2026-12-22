@@ -1,6 +1,4 @@
-#[cfg(test)]
-mod tests;
-mod writer;
+pub(crate) mod writer;
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -272,7 +270,8 @@ impl FileExporter {
         out
     }
 
-    fn render_pre_redacted_into(&self, message: &Message, output: &mut String) {
+    #[doc(hidden)]
+    pub fn render_pre_redacted_into(&self, message: &Message, output: &mut String) {
         if self.config.meta.format == OutputFormat::Json {
             if self.show_diff {
                 *lock(&self.last_timestamp) = Some(message.ts);
@@ -347,6 +346,24 @@ impl FileExporter {
         }
 
         strip_ansi_in_place(output);
+    }
+
+    #[doc(hidden)]
+    pub fn enqueue_raw(
+        &self,
+        bytes: Vec<u8>,
+        ts_ms: u64,
+        sn: u64,
+        is_report: bool,
+        recycler_id: u64,
+    ) -> ExportOutcome {
+        self.writer
+            .enqueue(bytes, ts_ms, sn, is_report, recycler_id)
+    }
+
+    #[doc(hidden)]
+    pub fn shutdown_and_join(&self) {
+        self.writer.shutdown_and_join();
     }
 }
 

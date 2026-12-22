@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use super::config::RedactConfig;
 
-pub(super) const SMALL_EXACT_THRESHOLD: usize = 4;
+pub const SMALL_EXACT_THRESHOLD: usize = 4;
 const INLINE_ACTIVE_NODES: usize = 8;
 
 fn parse_redact_path(path: &str) -> Vec<String> {
@@ -48,7 +48,7 @@ fn parse_redact_path(path: &str) -> Vec<String> {
 }
 
 #[inline]
-pub(super) fn is_numeric_index(segment: &str) -> bool {
+pub fn is_numeric_index(segment: &str) -> bool {
     if segment == "0" {
         return true;
     }
@@ -59,7 +59,7 @@ pub(super) fn is_numeric_index(segment: &str) -> bool {
 }
 
 #[inline]
-pub(super) fn format_usize_stack(mut n: usize, buf: &mut [u8; 20]) -> &str {
+pub fn format_usize_stack(mut n: usize, buf: &mut [u8; 20]) -> &str {
     let mut i = buf.len();
     if n == 0 {
         i -= 1;
@@ -75,7 +75,7 @@ pub(super) fn format_usize_stack(mut n: usize, buf: &mut [u8; 20]) -> &str {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum ExactChildren {
+pub enum ExactChildren {
     Small(Vec<(String, RedactTrieNode)>),
     Map(HashMap<String, RedactTrieNode>),
 }
@@ -135,13 +135,13 @@ impl ExactChildren {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct RedactTrieNode {
+pub struct RedactTrieNode {
     pub(super) terminal: bool,
     pub(super) is_globstar: bool,
-    pub(super) exact: ExactChildren,
+    pub exact: ExactChildren,
     pub(super) wildcard: Option<Box<RedactTrieNode>>,
     pub(super) globstar: Option<Box<RedactTrieNode>>,
-    pub(super) has_numeric_children: bool,
+    pub has_numeric_children: bool,
 }
 
 impl RedactTrieNode {
@@ -182,7 +182,7 @@ impl RedactTrieNode {
     }
 
     #[inline]
-    pub(super) fn can_match_array(&self) -> bool {
+    pub fn can_match_array(&self) -> bool {
         self.has_numeric_children
             || self.wildcard.is_some()
             || self.globstar.is_some()
@@ -190,7 +190,7 @@ impl RedactTrieNode {
     }
 
     #[inline]
-    pub(super) fn needs_index_key(&self) -> bool {
+    pub fn needs_index_key(&self) -> bool {
         self.has_numeric_children
             || self
                 .globstar
@@ -199,7 +199,7 @@ impl RedactTrieNode {
     }
 }
 
-pub(crate) enum ActiveNodes<'t> {
+pub enum ActiveNodes<'t> {
     Empty,
     Single(&'t RedactTrieNode),
     Inline {
@@ -211,7 +211,7 @@ pub(crate) enum ActiveNodes<'t> {
 
 impl<'t> ActiveNodes<'t> {
     #[inline]
-    pub(crate) fn single(node: &'t RedactTrieNode) -> Self {
+    pub fn single(node: &'t RedactTrieNode) -> Self {
         Self::Single(node)
     }
 
@@ -293,7 +293,7 @@ impl<'t> ActiveNodes<'t> {
     }
 }
 
-pub(super) enum StepResult<'t> {
+pub enum StepResult<'t> {
     NoMatch,
     Matched,
     Continue(ActiveNodes<'t>),
@@ -334,7 +334,7 @@ fn step_node<'t>(node: &'t RedactTrieNode, key: Option<&str>, next: &mut ActiveN
 }
 
 #[inline]
-pub(super) fn step_active<'t>(active: &ActiveNodes<'t>, key: Option<&str>) -> StepResult<'t> {
+pub fn step_active<'t>(active: &ActiveNodes<'t>, key: Option<&str>) -> StepResult<'t> {
     let mut next = ActiveNodes::Empty;
     let matched = match active {
         ActiveNodes::Empty => false,
@@ -371,13 +371,13 @@ pub(super) fn step_active<'t>(active: &ActiveNodes<'t>, key: Option<&str>) -> St
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CompiledRedact {
+pub struct CompiledRedact {
     pub(crate) source: RedactConfig,
     root: RedactTrieNode,
 }
 
 impl CompiledRedact {
-    pub(crate) fn from_config(config: &RedactConfig) -> Option<Self> {
+    pub fn from_config(config: &RedactConfig) -> Option<Self> {
         if config.paths.is_empty() {
             return None;
         }
@@ -400,7 +400,7 @@ impl CompiledRedact {
     }
 
     #[inline]
-    pub(crate) fn root(&self) -> &RedactTrieNode {
+    pub fn root(&self) -> &RedactTrieNode {
         &self.root
     }
 }
