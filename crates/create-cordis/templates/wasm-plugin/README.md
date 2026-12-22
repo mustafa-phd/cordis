@@ -19,6 +19,6 @@ Generate a persistent ML-DSA-65 keypair, sign the release build, and run with `-
 
 ```bash
 cordis keygen
-cordis build --release --sign-key ./cordis.key
-cordis run --trust-key ./cordis.pub
+cordis build --release --sign-key ./cordis.ml-dsa-65.sk
+cordis run --trust-key ./cordis.ml-dsa-65.pk
 ```

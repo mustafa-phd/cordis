@@ -178,6 +178,10 @@ fn templates_include_cordis_yml_native_rust_app_and_component_model_wasm_plugin(
     assert!(wasm_yml.contains("cordis check"));
     assert!(wasm_yml.contains("cordis doctor"));
     assert!(wasm_yml.contains("cargo test"));
+    assert!(wasm_yml.contains("./cordis.ml-dsa-65.sk"));
+    assert!(wasm_yml.contains("./cordis.ml-dsa-65.pk"));
+    assert!(!wasm_yml.contains("./cordis.key"));
+    assert!(!wasm_yml.contains("./cordis.pub"));
 
     let wasm_readme = BuiltinTemplate::WasmPlugin
         .files()
@@ -190,6 +194,10 @@ fn templates_include_cordis_yml_native_rust_app_and_component_model_wasm_plugin(
     assert!(wasm_readme.contains("cordis check"));
     assert!(wasm_readme.contains("cordis doctor"));
     assert!(wasm_readme.contains("cargo test"));
+    assert!(wasm_readme.contains("./cordis.ml-dsa-65.sk"));
+    assert!(wasm_readme.contains("./cordis.ml-dsa-65.pk"));
+    assert!(!wasm_readme.contains("./cordis.key"));
+    assert!(!wasm_readme.contains("./cordis.pub"));
 
     let rust_main = BuiltinTemplate::RustApp
         .files()
