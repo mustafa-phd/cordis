@@ -229,13 +229,28 @@ fn auto_detects_polyglot_toolchains_and_synthesizes_direct_argv_without_shell() 
     );
     assert!(specs[5].command_argv.contains(&"./plugin.c".to_string()));
 
-    // `cpp_dir` has `CMakeLists.txt` alongside `plugin.cpp` -> must synthesize direct `wit-bindgen` + `clang++` (never `cmake`)
+    // `cpp_dir` has `CMakeLists.txt` alongside `plugin.cpp` -> must synthesize 3-step direct `wit-bindgen` + `clang -c` + `clang++ -std=c++20` (never `cmake`)
     assert_eq!(specs[6].toolchain, PluginToolchain::Cpp);
-    assert_eq!(specs[6].command_steps().len(), 2);
+    assert_eq!(specs[6].command_steps().len(), 3);
     assert_eq!(specs[6].command_steps()[0][0], "wit-bindgen");
+    assert_eq!(
+        specs[6].command_steps()[1],
+        &[
+            "clang",
+            "--target=wasm32-wasip2",
+            "-O2",
+            "-c",
+            "gen/plugin.c",
+            "-o",
+            "gen/plugin.o"
+        ]
+    );
     assert_eq!(specs[6].command_argv[0], "clang++");
+    assert!(specs[6].command_argv.contains(&"-std=c++20".to_string()));
     assert!(specs[6].command_argv.contains(&"-O2".to_string()));
     assert!(specs[6].command_argv.contains(&"./plugin.cpp".to_string()));
+    assert!(specs[6].command_argv.contains(&"gen/plugin.o".to_string()));
+    assert!(!specs[6].command_argv.contains(&"gen/plugin.c".to_string()));
     assert_eq!(specs[6].artifact_path, None);
 
     // Verify no shell wrapper is ever synthesized in any step
@@ -974,15 +989,30 @@ async fn c_and_cpp_presets_prefer_build_systems_over_raw_sources_and_discover_bu
     );
     assert_eq!(specs[0].artifact_path, None);
 
-    // C++ with Makefile + src/plugin.cpp -> direct wit-bindgen c + clang++ (never `make`)
-    assert_eq!(specs[1].command_steps().len(), 2);
+    // C++ with Makefile + src/plugin.cpp -> 3-step direct wit-bindgen c + clang -c + clang++ -std=c++20 (never `make`)
+    assert_eq!(specs[1].command_steps().len(), 3);
     assert_eq!(specs[1].command_steps()[0][0], "wit-bindgen");
+    assert_eq!(
+        specs[1].command_steps()[1],
+        &[
+            "clang",
+            "--target=wasm32-wasip2",
+            "-O2",
+            "-c",
+            "gen/plugin.c",
+            "-o",
+            "gen/plugin.o"
+        ]
+    );
     assert_eq!(specs[1].command_argv[0], "clang++");
+    assert!(specs[1].command_argv.contains(&"-std=c++20".to_string()));
     assert!(
         specs[1]
             .command_argv
             .contains(&"./src/plugin.cpp".to_string())
     );
+    assert!(specs[1].command_argv.contains(&"gen/plugin.o".to_string()));
+    assert!(!specs[1].command_argv.contains(&"gen/plugin.c".to_string()));
     assert_eq!(specs[1].artifact_path, None);
 
     // C with CMakeLists.txt + Makefile + src/plugin.c -> direct wit-bindgen c + clang (never `cmake`/`make`)
@@ -1024,10 +1054,23 @@ async fn c_and_cpp_presets_prefer_build_systems_over_raw_sources_and_discover_bu
             .contains(&"gen/plugin_component_type.o".to_string())
     );
 
-    // Raw C++ -> wit-bindgen c + clang++ -mexec-model=reactor
-    assert_eq!(specs[4].command_steps().len(), 2);
+    // Raw C++ -> 3-step wit-bindgen c + clang -c gen/plugin.c + clang++ -std=c++20 -mexec-model=reactor
+    assert_eq!(specs[4].command_steps().len(), 3);
     assert_eq!(specs[4].command_steps()[0][0], "wit-bindgen");
+    assert_eq!(
+        specs[4].command_steps()[1],
+        &[
+            "clang",
+            "--target=wasm32-wasip2",
+            "-O2",
+            "-c",
+            "gen/plugin.c",
+            "-o",
+            "gen/plugin.o"
+        ]
+    );
     assert_eq!(specs[4].command_argv[0], "clang++");
+    assert!(specs[4].command_argv.contains(&"-std=c++20".to_string()));
     assert!(
         specs[4]
             .command_argv
@@ -1037,6 +1080,13 @@ async fn c_and_cpp_presets_prefer_build_systems_over_raw_sources_and_discover_bu
         specs[4]
             .command_argv
             .contains(&"./src/plugin.cpp".to_string())
+    );
+    assert!(specs[4].command_argv.contains(&"gen/plugin.o".to_string()));
+    assert!(!specs[4].command_argv.contains(&"gen/plugin.c".to_string()));
+    assert!(
+        specs[4]
+            .command_argv
+            .contains(&"gen/plugin_component_type.o".to_string())
     );
 
     // End-to-end build_single_plugin verifying fallback discovery in `build/*.wasm`
@@ -1301,13 +1351,32 @@ fn world_selection_parsed_from_cli_and_yaml_and_applied_across_all_polyglot_pres
             .command_argv
             .contains(&"gen/plugin_with_schema_component_type.o".to_string())
     );
+    assert_eq!(specs[5].command_steps().len(), 3);
     assert!(
         specs[5].command_steps()[0]
             .windows(2)
             .any(|w| w == ["--world", "plugin-with-schema"])
     );
+    assert_eq!(
+        specs[5].command_steps()[1],
+        &[
+            "clang",
+            "--target=wasm32-wasip2",
+            "-O0",
+            "-c",
+            "gen/plugin_with_schema.c",
+            "-o",
+            "gen/plugin_with_schema.o"
+        ]
+    );
+    assert!(specs[5].command_argv.contains(&"-std=c++20".to_string()));
     assert!(
         specs[5]
+            .command_argv
+            .contains(&"gen/plugin_with_schema.o".to_string())
+    );
+    assert!(
+        !specs[5]
             .command_argv
             .contains(&"gen/plugin_with_schema.c".to_string())
     );
@@ -1494,4 +1563,307 @@ async fn typescript_preset_transpiles_before_jco_componentize_and_multistep_stop
     }
 
     coordinator.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn build_single_plugin_creates_missing_nested_output_dir_before_spawning_command() {
+    let tmp = TempDir::new("missing-nested-output-dir");
+    let src_dir = tmp.path().join("plug");
+    std::fs::create_dir_all(&src_dir).unwrap();
+
+    let wasm_bytes =
+        build_static_component_wasm(&encode_postcard(&RevPayload { rev: 42 }).unwrap());
+    let prebuilt = src_dir.join("prebuilt.wasm");
+    std::fs::write(&prebuilt, &wasm_bytes).unwrap();
+
+    // Output lives inside a nested directory that does not exist yet; `cp` itself fails with
+    // ENOENT if `build_single_plugin` did not create the parent directory first.
+    let nested_output = tmp.path().join("build/nested/deep/out.wasm");
+    assert!(!nested_output.parent().unwrap().exists());
+
+    let cfg = vec![PluginBuildConfig {
+        id: Some("nested-out".to_string()),
+        source: "./plug".to_string(),
+        toolchain: None,
+        world: None,
+        sign_key: None,
+        watch: Vec::new(),
+        watch_ignore: Vec::new(),
+        ignore_dirs: Vec::new(),
+        watch_extensions: Vec::new(),
+        build: vec![
+            "cp".to_string(),
+            prebuilt.to_string_lossy().into_owned(),
+            nested_output.to_string_lossy().into_owned(),
+        ],
+        output: "./build/nested/deep/out.wasm".to_string(),
+        artifact: None,
+    }];
+    let specs = resolve_plugin_builds(&cfg, tmp.path(), &BuildRunOptions::default())
+        .expect("resolve nested output spec");
+
+    let built = build_single_plugin(&specs[0])
+        .await
+        .expect("build_single_plugin must create missing nested output parent directory");
+    assert!(nested_output.parent().unwrap().is_dir());
+    assert_eq!(std::fs::read(&built.output_path).unwrap(), wasm_bytes);
+
+    // When the parent path is an existing regular file, `create_dir_all` fails with `BuildError::Io`
+    // before spawning the build command.
+    let file_blocker = tmp.path().join("not-a-dir");
+    std::fs::write(&file_blocker, "blocker").unwrap();
+    let sentinel = src_dir.join("should-not-run.txt");
+    let mut blocked_spec = specs[0].clone();
+    blocked_spec.output_path = file_blocker.join("out.wasm");
+    blocked_spec.command_argv = vec!["touch".to_string(), sentinel.to_string_lossy().into_owned()];
+    let err = build_single_plugin(&blocked_spec)
+        .await
+        .expect_err("file blocking output parent dir must fail with BuildError::Io");
+    match err {
+        BuildError::Io(msg) => assert!(
+            msg.contains(&file_blocker.display().to_string()),
+            "expected error message to include directory path, got: {msg}"
+        ),
+        other => panic!("expected BuildError::Io, got: {other:?}"),
+    }
+    assert!(
+        !sentinel.exists(),
+        "build command must not spawn when output parent directory creation fails"
+    );
+
+    // Bare filename output_path (empty parent) must skip `create_dir_all` cleanly.
+    let mut bare_spec = specs[0].clone();
+    bare_spec.output_path = PathBuf::from("bare-output.wasm");
+    bare_spec.command_argv = vec!["false".to_string()];
+    let bare_err = build_single_plugin(&bare_spec)
+        .await
+        .expect_err("`false` command should fail with CompileFailed, not Io");
+    assert!(
+        matches!(bare_err, BuildError::CompileFailed { .. }),
+        "expected CompileFailed after skipping empty parent create_dir_all, got: {bare_err:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn js_and_ts_presets_prefer_local_jco_with_confinement_and_fallback_to_global_jco() {
+    use std::os::unix::fs::symlink;
+
+    use crate::native_build::write_executable_script;
+
+    let tmp = TempDir::new("local-vs-global-jco");
+
+    let js_local = tmp.path().join("js-local");
+    std::fs::create_dir_all(js_local.join("node_modules/.bin")).unwrap();
+    std::fs::create_dir_all(js_local.join("src")).unwrap();
+    std::fs::write(js_local.join("package.json"), "{}").unwrap();
+    std::fs::write(js_local.join("src/index.js"), "export {}\n").unwrap();
+
+    let wasm_bytes =
+        build_static_component_wasm(&encode_postcard(&RevPayload { rev: 77 }).unwrap());
+    let prebuilt = js_local.join("prebuilt.wasm");
+    std::fs::write(&prebuilt, &wasm_bytes).unwrap();
+    write_executable_script(
+        &js_local.join("node_modules/.bin/jco"),
+        &format!(
+            "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then\n    cp {:?} \"$2\"\n    exit 0\n  fi\n  shift\ndone\nexit 1\n",
+            prebuilt
+        ),
+    );
+
+    let js_global = tmp.path().join("js-global");
+    std::fs::create_dir_all(&js_global).unwrap();
+    std::fs::write(js_global.join("package.json"), "{}").unwrap();
+    std::fs::write(js_global.join("index.js"), "export {}\n").unwrap();
+
+    let ts_local = tmp.path().join("ts-local");
+    std::fs::create_dir_all(ts_local.join("node_modules/.bin")).unwrap();
+    std::fs::create_dir_all(ts_local.join("src")).unwrap();
+    std::fs::write(ts_local.join("tsconfig.json"), "{}").unwrap();
+    std::fs::write(ts_local.join("src/index.ts"), "export const x = 1;\n").unwrap();
+    std::fs::write(ts_local.join("node_modules/.bin/jco"), "#!/bin/sh\n").unwrap();
+
+    let ts_global = tmp.path().join("ts-global");
+    std::fs::create_dir_all(ts_global.join("src")).unwrap();
+    std::fs::write(ts_global.join("tsconfig.json"), "{}").unwrap();
+    std::fs::write(ts_global.join("src/index.ts"), "export const y = 2;\n").unwrap();
+
+    let mk = |id: &str, src: &str, out: &str, tc: PluginToolchain| PluginBuildConfig {
+        id: Some(id.to_string()),
+        source: src.to_string(),
+        toolchain: Some(tc),
+        world: None,
+        sign_key: None,
+        watch: Vec::new(),
+        watch_ignore: Vec::new(),
+        ignore_dirs: Vec::new(),
+        watch_extensions: Vec::new(),
+        build: Vec::new(),
+        output: out.to_string(),
+        artifact: None,
+    };
+
+    let specs = resolve_plugin_builds(
+        &[
+            mk(
+                "js-local",
+                "./js-local",
+                "./build/js-local.wasm",
+                PluginToolchain::Js,
+            ),
+            mk(
+                "js-global",
+                "./js-global",
+                "./build/js-global.wasm",
+                PluginToolchain::Js,
+            ),
+            mk(
+                "ts-local",
+                "./ts-local",
+                "./build/ts-local.wasm",
+                PluginToolchain::Ts,
+            ),
+            mk(
+                "ts-global",
+                "./ts-global",
+                "./build/ts-global.wasm",
+                PluginToolchain::Ts,
+            ),
+        ],
+        tmp.path(),
+        &BuildRunOptions::default(),
+    )
+    .expect("resolve JS/TS jco specs");
+
+    assert_eq!(specs[0].command_argv[0], "node_modules/.bin/jco");
+    assert_eq!(specs[1].command_argv[0], "jco");
+    assert_eq!(specs[2].command_steps()[0][0], "tsc");
+    assert_eq!(specs[2].command_argv[0], "node_modules/.bin/jco");
+    assert_eq!(specs[3].command_steps()[0][0], "tsc");
+    assert_eq!(specs[3].command_argv[0], "jco");
+
+    // End-to-end preset build executes contained local `node_modules/.bin/jco` and creates missing `./build/`
+    let built = build_single_plugin(&specs[0])
+        .await
+        .expect("contained local node_modules/.bin/jco must pass preset gate and build");
+    assert_eq!(std::fs::read(&built.output_path).unwrap(), wasm_bytes);
+
+    // Symlinked `node_modules/.bin/jco` escaping `source_dir` must fail closed with `BuildError::Policy`
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let outside_jco = outside.join("evil-jco");
+    write_executable_script(&outside_jco, "#!/bin/sh\nexit 0\n");
+
+    let js_escape = tmp.path().join("js-escape");
+    std::fs::create_dir_all(js_escape.join("node_modules/.bin")).unwrap();
+    std::fs::write(js_escape.join("package.json"), "{}").unwrap();
+    std::fs::write(js_escape.join("index.js"), "export {}\n").unwrap();
+    symlink(&outside_jco, js_escape.join("node_modules/.bin/jco")).unwrap();
+
+    let escape_specs = resolve_plugin_builds(
+        &[mk(
+            "js-escape",
+            "./js-escape",
+            "./build/js-escape.wasm",
+            PluginToolchain::Js,
+        )],
+        tmp.path(),
+        &BuildRunOptions::default(),
+    )
+    .expect("resolve js-escape");
+    assert_eq!(escape_specs[0].command_argv[0], "node_modules/.bin/jco");
+    let escape_err = build_single_plugin(&escape_specs[0])
+        .await
+        .expect_err("symlink-escaped node_modules/.bin/jco must fail closed");
+    assert!(
+        matches!(escape_err, BuildError::Policy(_)),
+        "expected BuildError::Policy for escaped local jco, got: {escape_err:?}"
+    );
+}
+
+#[test]
+fn direct_cpp_preset_synthesizes_three_step_clang_and_cpp20_pipeline_while_c_stays_two_step() {
+    let tmp = TempDir::new("cpp-3step-vs-c-2step");
+
+    let cpp_dir = tmp.path().join("cpp-plug");
+    std::fs::create_dir_all(cpp_dir.join("src")).unwrap();
+    std::fs::write(cpp_dir.join("src/plugin.cpp"), "int x = 1;\n").unwrap();
+
+    let c_dir = tmp.path().join("c-plug");
+    std::fs::create_dir_all(c_dir.join("src")).unwrap();
+    std::fs::write(c_dir.join("src/plugin.c"), "int x = 1;\n").unwrap();
+
+    let mk = |id: &str, src: &str, tc: PluginToolchain| PluginBuildConfig {
+        id: Some(id.to_string()),
+        source: src.to_string(),
+        toolchain: Some(tc),
+        world: None,
+        sign_key: None,
+        watch: Vec::new(),
+        watch_ignore: Vec::new(),
+        ignore_dirs: Vec::new(),
+        watch_extensions: Vec::new(),
+        build: Vec::new(),
+        output: format!("./build/{id}.wasm"),
+        artifact: None,
+    };
+
+    for (release, expected_opt) in [(false, "-O0"), (true, "-O2")] {
+        let specs = resolve_plugin_builds(
+            &[
+                mk("cpp-plug", "./cpp-plug", PluginToolchain::Cpp),
+                mk("c-plug", "./c-plug", PluginToolchain::C),
+            ],
+            tmp.path(),
+            &BuildRunOptions {
+                release,
+                ..BuildRunOptions::default()
+            },
+        )
+        .expect("resolve C/C++ specs");
+
+        let cpp_steps = specs[0].command_steps();
+        assert_eq!(cpp_steps.len(), 3);
+        assert_eq!(
+            cpp_steps[0],
+            &[
+                "wit-bindgen",
+                "c",
+                "wit",
+                "--world",
+                "plugin",
+                "--out-dir",
+                "gen"
+            ]
+        );
+        assert_eq!(
+            cpp_steps[1],
+            &[
+                "clang",
+                "--target=wasm32-wasip2",
+                expected_opt,
+                "-c",
+                "gen/plugin.c",
+                "-o",
+                "gen/plugin.o"
+            ]
+        );
+        assert_eq!(cpp_steps[2][0], "clang++");
+        assert_eq!(cpp_steps[2][1], "--target=wasm32-wasip2");
+        assert_eq!(cpp_steps[2][2], "-std=c++20");
+        assert_eq!(cpp_steps[2][3], expected_opt);
+        assert_eq!(cpp_steps[2][4], "-mexec-model=reactor");
+        assert_eq!(cpp_steps[2][5], "-Igen");
+        assert_eq!(cpp_steps[2][6], "./src/plugin.cpp");
+        assert_eq!(cpp_steps[2][7], "gen/plugin.o");
+        assert_eq!(cpp_steps[2][8], "gen/plugin_component_type.o");
+        assert_eq!(cpp_steps[2][9], "-o");
+
+        let c_steps = specs[1].command_steps();
+        assert_eq!(c_steps.len(), 2);
+        assert_eq!(c_steps[0][0], "wit-bindgen");
+        assert_eq!(c_steps[1][0], "clang");
+        assert!(c_steps[1].contains(&"gen/plugin.c".to_string()));
+    }
 }

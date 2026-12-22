@@ -9,6 +9,16 @@ use sonic_rs::JsonValueTrait;
 use super::types::{BuildError, ResolvedPluginBuild};
 use crate::config::{DEFAULT_WIT_WORLD, PluginPolicyError, PluginToolchain};
 
+pub(super) const LOCAL_JCO_BIN: &str = "node_modules/.bin/jco";
+
+fn resolve_jco_bin(source_dir: &Path) -> String {
+    if source_dir.join(LOCAL_JCO_BIN).is_file() {
+        LOCAL_JCO_BIN.to_string()
+    } else {
+        "jco".to_string()
+    }
+}
+
 /// Deterministically probes `source_dir` for project marker files in fixed priority order
 /// without using regular expressions:
 ///
@@ -161,7 +171,7 @@ pub fn preset_build_steps(
             let entry = validate_rel_path(&probe_js_entry(source_dir), "JavaScript entry file")?;
             let wit_path = probe_wit_path(source_dir);
             let argv = vec![
-                "jco".to_string(),
+                resolve_jco_bin(source_dir),
                 "componentize".to_string(),
                 entry,
                 "--wit".to_string(),
@@ -178,7 +188,7 @@ pub fn preset_build_steps(
             let js_entry = probe_ts_entry(source_dir)?;
             let transpile_step = synthesize_ts_transpile_step(source_dir)?;
             let componentize_step = vec![
-                "jco".to_string(),
+                resolve_jco_bin(source_dir),
                 "componentize".to_string(),
                 js_entry,
                 "--wit".to_string(),
@@ -233,6 +243,31 @@ fn synthesize_c_family_steps(
         "--out-dir".to_string(),
         "gen".to_string(),
     ];
+    if compiler == "clang++" {
+        let c_bindings_step = vec![
+            "clang".to_string(),
+            format!("--target={target}"),
+            opt_flag.to_string(),
+            "-c".to_string(),
+            format!("gen/{world_c_stem}.c"),
+            "-o".to_string(),
+            format!("gen/{world_c_stem}.o"),
+        ];
+        let compile_step = vec![
+            "clang++".to_string(),
+            format!("--target={target}"),
+            "-std=c++20".to_string(),
+            opt_flag.to_string(),
+            "-mexec-model=reactor".to_string(),
+            "-Igen".to_string(),
+            format!("./{safe_entry}"),
+            format!("gen/{world_c_stem}.o"),
+            format!("gen/{world_c_stem}_component_type.o"),
+            "-o".to_string(),
+            output_str.to_string(),
+        ];
+        return Ok((vec![bindgen_step, c_bindings_step, compile_step], None));
+    }
     let compile_step = vec![
         compiler.to_string(),
         format!("--target={target}"),
@@ -266,7 +301,7 @@ pub fn missing_toolchain_hint(program: &str, toolchain: PluginToolchain) -> &'st
         "componentize-py" => {
             "install `componentize-py` (`pip install componentize-py`) for Python WASM builds or set an explicit `build: [...]` argv"
         }
-        "jco" => {
+        "jco" | LOCAL_JCO_BIN => {
             "install `@bytecodealliance/jco` (`npm install -g @bytecodealliance/jco`) for JS/TS WASM builds or set an explicit `build: [...]` argv"
         }
         "tsc" => {
