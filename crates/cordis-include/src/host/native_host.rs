@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, HashMap};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::group::Group;
 use cordis_core::{Context, RealmId};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 use cordis_package_wasm::{WasmPluginLoader, WasmResourceProfile};
 use cordis_spec::{
     ConfigValue, DiagnosticWarning, GROUP_NAME, GroupAction, HostError, IsolatePlan, ModuleHandle,
@@ -15,11 +15,11 @@ use cordis_spec::{
 use super::types::{
     ActiveIsolateMap, ComponentMap, WasmExprEvaluator, is_native_dynamic_library, is_wasm_specifier,
 };
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 use super::wasm_path::resolve_confined_wasm_path;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 use super::wasm_table::WasmPluginTable;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 use super::wasm_validation::{
     SharedValidatedWasmBatch, ValidatedWasmBatch, new_shared_validated_wasm_batch,
     publish_shared_validated_wasm, validate_wasm_actions_sync_with_profile,
@@ -40,17 +40,17 @@ pub struct NativeSpecHost {
     global_realms: HashMap<(String, String), RealmId>,
     components: ComponentMap,
     expr_evaluator: Option<WasmExprEvaluator>,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
     wasm_loader: Option<WasmPluginLoader>,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
     wasm_profile: WasmResourceProfile,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
     wasm_plugins: WasmPluginTable,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
     base_dir: Option<PathBuf>,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
     shared_validated_wasm: SharedValidatedWasmBatch,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
     prevalidated_wasm: Option<ValidatedWasmBatch>,
     warnings: Vec<DiagnosticWarning>,
     applied_isolates: Vec<IsolatePlan>,
@@ -70,17 +70,17 @@ impl NativeSpecHost {
             global_realms: HashMap::new(),
             components,
             expr_evaluator: None,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
             wasm_loader: None,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
             wasm_profile: WasmResourceProfile::Minimal,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
             wasm_plugins: WasmPluginTable::new(),
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
             base_dir: None,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
             shared_validated_wasm: new_shared_validated_wasm_batch(),
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
             prevalidated_wasm: None,
             warnings: Vec::new(),
             applied_isolates: Vec::new(),
@@ -114,7 +114,7 @@ impl NativeSpecHost {
     }
 
     /// Attach a [`WasmPluginLoader`] for compiling and running declarative `.wasm` plugins.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
     pub fn with_wasm_loader(mut self, loader: WasmPluginLoader) -> Self {
         self.wasm_loader = Some(loader);
         self
@@ -122,38 +122,38 @@ impl NativeSpecHost {
 
     /// Configure the host [`WasmResourceProfile`] used as the validation ceiling when no
     /// explicit [`WasmPluginLoader`] is attached.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
     pub fn with_wasm_profile(mut self, profile: WasmResourceProfile) -> Self {
         self.wasm_profile = profile;
         self
     }
 
     /// Attach a shared [`WasmPluginTable`] recording canonical paths of active `.wasm` plugins.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
     pub fn with_wasm_plugins(mut self, table: WasmPluginTable) -> Self {
         self.wasm_plugins = table;
         self
     }
 
     /// Attach a base directory for resolving relative `.wasm` specifiers.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
     pub fn with_base_dir(mut self, base_dir: impl Into<PathBuf>) -> Self {
         self.base_dir = Some(base_dir.into());
         self
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
     pub(crate) fn with_shared_validated_wasm(mut self, batch: SharedValidatedWasmBatch) -> Self {
         self.shared_validated_wasm = batch;
         self
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
     pub(crate) fn set_prevalidated_wasm_batch(&mut self, batch: ValidatedWasmBatch) {
         self.prevalidated_wasm = Some(batch);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
     pub(crate) fn clear_prevalidated_wasm_batch(&mut self) {
         self.prevalidated_wasm = None;
     }
@@ -169,25 +169,25 @@ impl NativeSpecHost {
     }
 
     /// Returns the configured [`WasmPluginLoader`], if any.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
     pub fn wasm_loader(&self) -> Option<&WasmPluginLoader> {
         self.wasm_loader.as_ref()
     }
 
     /// Returns the configured host [`WasmResourceProfile`].
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
     pub fn wasm_profile(&self) -> WasmResourceProfile {
         self.wasm_profile
     }
 
     /// Returns the active [`WasmPluginTable`] recording spawned `.wasm` plugins.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
     pub fn wasm_plugins(&self) -> &WasmPluginTable {
         &self.wasm_plugins
     }
 
     /// Returns the configured base directory for relative `.wasm` specifiers, if any.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
     pub fn base_dir(&self) -> Option<&Path> {
         self.base_dir.as_deref()
     }
@@ -214,7 +214,7 @@ impl NativeSpecHost {
     /// falls back to single-canonicalize-base synchronous validation for direct callers and
     /// publishes the resulting batch to the shared handoff slot so `spawn_inner_fiber` and initial
     /// async activation avoid redundant passes.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
     fn validate_wasm_group_actions(&mut self, actions: &[GroupAction]) -> Result<(), HostError> {
         let prevalidated = self.prevalidated_wasm.take();
         let batch = validate_wasm_actions_sync_with_profile(
@@ -279,7 +279,7 @@ impl SpecHostBoundary for NativeSpecHost {
             || self.components.contains(specifier)
             || is_wasm_specifier(specifier)
         {
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
             if is_wasm_specifier(specifier)
                 && !self.components.contains(specifier)
                 && let Some(ref base_dir) = self.base_dir
@@ -313,7 +313,7 @@ impl SpecHostBoundary for NativeSpecHost {
     }
 
     fn apply_group_actions(&mut self, actions: &[GroupAction]) -> Result<(), HostError> {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
         self.validate_wasm_group_actions(actions)?;
         self.group
             .apply_actions(actions)

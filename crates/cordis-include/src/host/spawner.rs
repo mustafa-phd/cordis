@@ -1,8 +1,8 @@
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap, HashSet};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 use std::path::PathBuf;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -11,7 +11,7 @@ use cordis_core::lock::lock;
 use cordis_core::{
     Component, Context, CoreError, EffectOutput, Fiber, FiberOptions, FiberSnapshot, FiberState,
 };
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 use cordis_package_wasm::{
     WasmConfigEntry, WasmConfigField, WasmConfigValue, WasmPluginAbiVersion, WasmPluginConfig,
     WasmPluginLoader, WasmPluginObserver, WasmResourceProfile,
@@ -21,25 +21,25 @@ use cordis_spec::{ConfigValue, GROUP_NAME};
 use super::decl::{
     SpecIsolateState, apply_decl_intercepts, merge_component_inject, parse_decl_inject,
 };
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 use super::manifest::{parse_decl_wasm_manifest, validate_decl_wasm_config};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 use super::types::is_wasm_specifier;
 use super::types::{
     ActiveIsolateMap, ComponentMap, GlobalRealmMap, SPEC_INNER_FIBER_META_KEY, SpecInnerSlot,
     decl_name, extract_group_items, is_decl_disabled, is_native_dynamic_library, unwrap_raw,
 };
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 use super::wasm_path::{resolve_confined_wasm_path, resolve_confined_wasm_path_async};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 use super::wasm_table::{ActiveWasmPlugin, WasmPluginTable};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 use super::wasm_validation::{
     SharedValidatedWasmBatch, decl_validation_key, lookup_shared_validated_wasm,
     new_shared_validated_wasm_batch,
 };
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 #[derive(Clone)]
 struct WasmSpawnerState {
     loader: Arc<Mutex<Option<WasmPluginLoader>>>,
@@ -49,7 +49,7 @@ struct WasmSpawnerState {
     validated_batch: SharedValidatedWasmBatch,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 impl WasmSpawnerState {
     fn get_or_init_loader(&self) -> Result<WasmPluginLoader, CoreError> {
         let mut guard = self.loader.lock().unwrap_or_else(|e| e.into_inner());
@@ -95,7 +95,7 @@ pub(crate) fn build_spec_spawner_with_isolates(
     global_realms: GlobalRealmMap,
     on_commit: Option<GroupCommitCallback>,
 ) -> SpecSpawner {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
     {
         build_spec_spawner_with_wasm_and_isolates(
             components,
@@ -109,7 +109,7 @@ pub(crate) fn build_spec_spawner_with_isolates(
             on_commit,
         )
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(all(feature = "wasm-host", not(target_arch = "wasm32"))))]
     {
         Arc::new(
             move |parent_ctx: &Context, decl: ConfigValue, commit: CommitHook| {
@@ -129,7 +129,7 @@ pub(crate) fn build_spec_spawner_with_isolates(
 
 /// Build a [`SpecSpawner`] wired with an optional [`WasmPluginLoader`], active
 /// [`WasmPluginTable`], and optional `base_dir` for resolving declarative `.wasm` plugins.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 pub fn build_spec_spawner_with_wasm(
     components: ComponentMap,
     wasm_loader: Option<WasmPluginLoader>,
@@ -148,7 +148,7 @@ pub fn build_spec_spawner_with_wasm(
 /// Build a [`SpecSpawner`] wired with an optional [`WasmPluginLoader`], host
 /// [`WasmResourceProfile`] used when lazily initializing a loader, active
 /// [`WasmPluginTable`], and optional `base_dir` for resolving declarative `.wasm` plugins.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 pub fn build_spec_spawner_with_wasm_profile(
     components: ComponentMap,
     wasm_loader: Option<WasmPluginLoader>,
@@ -169,7 +169,7 @@ pub fn build_spec_spawner_with_wasm_profile(
     )
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_spec_spawner_with_wasm_and_isolates(
     components: ComponentMap,
@@ -198,7 +198,7 @@ pub(crate) fn build_spec_spawner_with_wasm_and_isolates(
     build_spec_spawner_internal(components, wasm, active_isolates, global_realms, on_commit)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 fn build_spec_spawner_internal(
     components: ComponentMap,
     wasm: WasmSpawnerState,
@@ -242,7 +242,7 @@ struct SpecRuntimeEnv {
     active_isolates: ActiveIsolateMap,
     global_realms: GlobalRealmMap,
     on_commit: Option<GroupCommitCallback>,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
     wasm: WasmSpawnerState,
 }
 
@@ -371,7 +371,7 @@ fn spawn_inner_fiber(
     let decl_inject = parse_decl_inject(decl);
 
     if name == GROUP_NAME {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
         let spawner = build_spec_spawner_internal(
             env.components.clone(),
             env.wasm.clone(),
@@ -379,7 +379,7 @@ fn spawn_inner_fiber(
             Arc::clone(&env.global_realms),
             env.on_commit.clone(),
         );
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(not(all(feature = "wasm-host", not(target_arch = "wasm32"))))]
         let spawner = build_spec_spawner_with_isolates(
             env.components.clone(),
             Arc::clone(&env.active_isolates),
@@ -428,7 +428,7 @@ fn spawn_inner_fiber(
         return inner_ctx.use_component_with(component, Arc::new(decl.clone()), options);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
     if is_wasm_specifier(&name) {
         let loader = env.wasm.get_or_init_loader()?;
         let decl_key = decl_validation_key(decl);
@@ -639,7 +639,7 @@ fn spawn_decl_fiber(
     active_isolates: &ActiveIsolateMap,
     global_realms: &GlobalRealmMap,
     on_commit: &Option<GroupCommitCallback>,
-    #[cfg(not(target_arch = "wasm32"))] wasm: &WasmSpawnerState,
+    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))] wasm: &WasmSpawnerState,
 ) -> Result<Fiber, CoreError> {
     let name = decl_name(&decl);
 
@@ -652,11 +652,11 @@ fn spawn_decl_fiber(
     let disabled = is_decl_disabled(&decl);
     if !disabled {
         let known = name == GROUP_NAME || components.contains(&name) || {
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
             {
                 is_wasm_specifier(&name)
             }
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(not(all(feature = "wasm-host", not(target_arch = "wasm32"))))]
             {
                 false
             }
@@ -678,7 +678,7 @@ fn spawn_decl_fiber(
         active_isolates: Arc::clone(active_isolates),
         global_realms: Arc::clone(global_realms),
         on_commit: on_commit.clone(),
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
         wasm: wasm.clone(),
     };
 
@@ -856,10 +856,10 @@ fn spawn_decl_fiber(
     spec_parent.use_component_with(controller, Arc::new(decl), FiberOptions::default())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 const MAX_CONFIG_LOWER_DEPTH: usize = 64;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 fn lower_config_value_node(
     value: &ConfigValue,
     nodes: &mut Vec<WasmConfigValue>,
@@ -917,7 +917,7 @@ fn lower_config_value_node(
 
 /// Lowers a declarative [`ConfigValue`] into typed `cordis:plugin@0.2.0` [`WasmConfigEntry`] items
 /// without using `postcard` serialization.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 #[doc(hidden)]
 pub fn lower_config_value_to_entries(
     cfg_val: &ConfigValue,

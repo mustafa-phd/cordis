@@ -10,15 +10,15 @@ use futures_util::future::{join, join_all};
 
 use crate::engine::LoadReconcileError;
 use crate::error::IncludeError;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 use crate::host::{ValidatedWasmBatch, prevalidate_wasm_actions_async_with_profile};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 use crate::interpolate::interpolate_env_items;
 use crate::interpolate::interpolate_env_map;
 use crate::journal::{
     ChangeValue, Journal, apply_journal, apply_journal_with_ledger, merge_journal,
 };
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 use crate::journal::{flatten_ref, reconcile_ref};
 use crate::overlay::{overlay_layers_to_patches, parse_overlay_yaml};
 use crate::patch::apply_patches;
@@ -155,7 +155,7 @@ impl Include {
         // Off-lock async pre-validation of all enabled declarative `.wasm` entries so
         // `Mutex<IncludeInner>` is never held across filesystem canonicalization or manifest
         // parsing, and each plugin is validated once instead of 3x.
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
         let prevalidated_wasm: Option<ValidatedWasmBatch> = if base_valid
             && let ConfigValue::Array(base_items) = &base_doc.value
         {
@@ -286,12 +286,12 @@ impl Include {
                 warnings,
                 ..
             } = &mut *inner;
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
             if let Some(batch) = prevalidated_wasm {
                 host.set_prevalidated_wasm_batch(batch);
             }
             let res = engine.load_parsed_and_reconcile(&content, base_doc, base_offsets, host);
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
             host.clear_prevalidated_wasm_batch();
             let res = match res {
                 Ok(res) => res,

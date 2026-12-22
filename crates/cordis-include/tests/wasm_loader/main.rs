@@ -1,4 +1,4 @@
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 
 mod containment;
 mod helpers;

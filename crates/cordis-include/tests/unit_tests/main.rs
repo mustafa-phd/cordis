@@ -1,6 +1,6 @@
 mod engine;
 mod host_decl;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 mod host_wasm_validation;
 mod journal_integrity;
 mod journal_reconcile;

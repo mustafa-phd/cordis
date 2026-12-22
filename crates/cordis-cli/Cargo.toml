@@ -13,6 +13,7 @@ runtime = [
   "dep:cordis-env",
   "dep:cordis-fs",
   "dep:cordis-include",
+  "cordis-include?/wasm-host",
   "dep:cordis-logger",
   "dep:cordis-spec",
   "dep:cordis-package-wasm",
