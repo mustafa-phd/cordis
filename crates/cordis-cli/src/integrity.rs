@@ -391,7 +391,7 @@ mod native {
             ManifestAction::Inspect { path, json } => {
                 let m = load_wasm_manifest_file(Path::new(path))?;
                 if *json {
-                    sonic_rs::to_string_pretty(&m).map_err(|e| e.to_string())
+                    serde_json::to_string_pretty(&m).map_err(|e| e.to_string())
                 } else {
                     Ok(format!(
                         "Manifest: {path}\nName    : {}\nInject  : {:?}",

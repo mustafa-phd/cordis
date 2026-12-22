@@ -66,10 +66,7 @@ pub mod wire {
 
 pub mod json {
     use crate::{ConfigValue, Ser};
-    #[cfg(target_arch = "wasm32")]
     use serde_json::to_string_pretty;
-    #[cfg(not(target_arch = "wasm32"))]
-    use sonic_rs::to_string_pretty;
     pub fn dump_json(value: &ConfigValue) -> String {
         to_string_pretty(&Ser::Val(value)).unwrap_or_default()
     }

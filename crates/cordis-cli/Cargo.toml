@@ -21,7 +21,7 @@ runtime = [
   "dep:futures-util",
   "dep:getrandom",
   "dep:postcard",
-  "dep:sonic-rs",
+  "dep:serde_json",
   "dep:tokio",
   "dep:toml",
   "dep:url",
@@ -42,7 +42,7 @@ hmr = [
   "dep:cordis-server",
   "dep:futures-util",
   "dep:getrandom",
-  "dep:sonic-rs",
+  "dep:serde_json",
   "dep:tokio",
   "dep:url",
 ]
@@ -62,6 +62,7 @@ cordis-package-wasm = { path = "../cordis-package-wasm", default-features = fals
 futures-util = { workspace = true, optional = true }
 postcard = { workspace = true, optional = true }
 serde = { workspace = true }
+serde_json = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cordis-fs = { path = "../cordis-fs", optional = true }
@@ -73,7 +74,6 @@ cordis-template = { path = "../cordis-template", optional = true }
 cordis-timer = { path = "../cordis-timer", optional = true }
 getrandom = { workspace = true, optional = true }
 ntex = { workspace = true, features = ["tokio"], optional = true }
-sonic-rs = { workspace = true, optional = true }
 tokio = { workspace = true, features = [
   "fs",
   "io-util",
@@ -94,7 +94,7 @@ zeroize = { version = "1.9", default-features = false, features = ["alloc", "der
 libc = { version = "0.2", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-sonic-rs = { workspace = true }
+serde_json = { workspace = true }
 wat = { workspace = true }
 
 [lints]

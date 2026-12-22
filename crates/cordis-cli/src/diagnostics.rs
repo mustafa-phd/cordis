@@ -286,8 +286,8 @@ mod native {
     use cordis_package_wasm::{WasmSignatureEnvelope, validate_wasm_component_header};
     use std::path::{Path, PathBuf};
 
-    pub fn format_report_json<T: Serialize>(r: &T) -> Result<String, sonic_rs::Error> {
-        sonic_rs::to_string_pretty(r)
+    pub fn format_report_json<T: Serialize>(r: &T) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(r)
     }
     fn base_dir(p: &Path) -> &Path {
         p.parent()

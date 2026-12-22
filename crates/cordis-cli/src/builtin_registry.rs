@@ -39,9 +39,7 @@ fn decode_cv<T: Default + serde::de::DeserializeOwned>(mut v: &ConfigValue) -> R
     if matches!(v, ConfigValue::Null) {
         Ok(T::default())
     } else {
-        normalize_config_keys(v)
-            .extract::<T>()
-            .map_err(|e| e.to_string())
+        crate::config::extract_config::<T>(v).map_err(|e| e.to_string())
     }
 }
 

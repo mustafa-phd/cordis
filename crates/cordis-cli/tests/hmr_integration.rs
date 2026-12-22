@@ -23,7 +23,6 @@ use cordis_package_wasm::{
 use ntex::http::body::{Body, ResponseBody};
 use ntex::util::Bytes;
 use ntex::web::test::TestRequest;
-use sonic_rs::JsonValueTrait;
 
 use common::{
     PluginVersion, TempDir, build_static_plugin_wasm, build_trapping_init_plugin_wasm,
@@ -633,7 +632,7 @@ async fn http_control_security_auth_client_js_reload_and_sse() {
         .lines()
         .find_map(|l| l.strip_prefix("data: "))
         .expect("SSE data line");
-    let json: sonic_rs::Value = sonic_rs::from_str(data_line).expect("valid SSE JSON");
+    let json: serde_json::Value = serde_json::from_str(data_line).expect("valid SSE JSON");
     assert_eq!(json.get("type").and_then(|v| v.as_str()), Some("connected"));
     assert!(
         json.get("event")
@@ -681,7 +680,7 @@ async fn http_control_security_auth_client_js_reload_and_sse() {
         .lines()
         .find_map(|l| l.strip_prefix("data: "))
         .unwrap();
-    let v: sonic_rs::Value = sonic_rs::from_str(data).unwrap();
+    let v: serde_json::Value = serde_json::from_str(data).unwrap();
     assert_eq!(v.get("type").and_then(|x| x.as_str()), Some("failed"));
     assert_eq!(
         v.get("event")
