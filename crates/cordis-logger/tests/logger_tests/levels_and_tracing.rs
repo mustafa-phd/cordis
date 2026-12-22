@@ -688,3 +688,157 @@ fn message_serialization_backwards_compatible_for_json_and_legacy_postcard() {
     let from_legacy_json: Message = sonic_rs::from_str(&legacy_json).unwrap();
     assert_eq!(from_legacy_json, decoded);
 }
+
+#[test]
+fn logger_level_off_parsing_ordering_and_filter_max_level() {
+    let off = LoggerLevel::Off.as_u8();
+    let err = LoggerLevel::Error.as_u8();
+    let info = LoggerLevel::Info.as_u8();
+    assert_eq!((off, err, LoggerLevel::Debug.as_u8()), (u8::MAX, 0, 3));
+    assert!(LoggerLevel::Off < LoggerLevel::Error && LoggerLevel::Error < LoggerLevel::Warn);
+    assert!(LoggerLevel::Warn < LoggerLevel::Info && LoggerLevel::Info < LoggerLevel::Debug);
+    assert_eq!(LoggerLevel::parse("off"), Some(LoggerLevel::Off));
+    assert_eq!(LoggerLevel::parse("  OfF "), Some(LoggerLevel::Off));
+    assert_eq!("OFF".parse::<LoggerLevel>().ok(), Some(LoggerLevel::Off));
+
+    let global_off = LogLevelFilter::parse("off").unwrap();
+    assert_eq!(global_off.default_level(), Some(off));
+    assert_eq!(global_off.max_level(), Some(off));
+    assert_eq!(global_off.resolve("any"), Some(off));
+
+    let noisy_off = LogLevelFilter::parse("info,noisy=off").unwrap();
+    assert_eq!(noisy_off.default_level(), Some(info));
+    assert_eq!(noisy_off.max_level(), Some(info));
+    assert_eq!(noisy_off.resolve("noisy"), Some(off));
+    assert_eq!(noisy_off.resolve("noisy::child"), Some(off));
+    assert_eq!(noisy_off.resolve("other"), Some(info));
+    assert!("info,noisy=off".parse::<LogLevelFilter>().is_ok());
+
+    let off_with_err = LogLevelFilter::parse("off,critical=error").unwrap();
+    assert_eq!(off_with_err.default_level(), Some(off));
+    assert_eq!(off_with_err.max_level(), Some(err));
+    assert_eq!(off_with_err.resolve("critical"), Some(err));
+    assert_eq!(off_with_err.resolve("other"), Some(off));
+
+    let target_only_off = LogLevelFilter::parse("noisy=off").unwrap();
+    assert_eq!(target_only_off.default_level(), None);
+    assert_eq!(target_only_off.max_level(), Some(off));
+    assert_eq!(
+        LogLevelFilter::new().with_default(info),
+        LogLevelFilter::parse("info").unwrap()
+    );
+}
+
+#[test]
+fn logger_level_off_silences_errors_in_o1_and_supports_runtime_reload_and_spans() {
+    let clock_calls = Arc::new(AtomicUsize::new(0));
+    let clock_clone = Arc::clone(&clock_calls);
+    let service = LoggerService::with_clock(Arc::new(move || {
+        clock_clone.fetch_add(1, Ordering::SeqCst);
+        1_700_000_010_000
+    }));
+    let console_id = service.console_exporter_id().unwrap();
+    assert!(service.remove_exporter(console_id));
+
+    let writer = SharedWriter::default();
+    service.register_exporter(Arc::new(ConsoleExporter::with_writer(
+        ExporterConfig::new(),
+        writer.clone(),
+    )));
+
+    // Clear initial env filter and verify getter/setter round-trip.
+    service.set_level_filter(None);
+    assert_eq!(service.level_filter(), None);
+
+    // 1. Global Off silences Error..Debug with zero sequence/clock increments.
+    let off_filter = LogLevelFilter::parse("off").unwrap();
+    service.set_level_filter(Some(off_filter.clone()));
+    assert_eq!(service.level_filter(), Some(off_filter));
+
+    let root = service.logger("root");
+    root.error(vec!["suppressed-err".into()]);
+    root.warn(vec!["suppressed-warn".into()]);
+    root.info(vec!["suppressed-info".into()]);
+    root.debug(vec!["suppressed-dbg".into()]);
+    service.flush();
+    assert_eq!(service.sequence_number(), 0);
+    assert_eq!(clock_calls.load(Ordering::SeqCst), 0);
+    assert!(writer.take_string().is_empty());
+
+    // 2. Default Off with Error child allows only that target's Error.
+    service.set_level_filter(LogLevelFilter::parse("off,critical=error"));
+    service.logger("noisy").error(vec!["noisy-err-off".into()]);
+    service
+        .logger("critical")
+        .warn(vec!["critical-warn-off".into()]);
+    assert_eq!(service.sequence_number(), 0);
+    assert_eq!(clock_calls.load(Ordering::SeqCst), 0);
+
+    service
+        .logger("critical")
+        .error(vec!["critical-err-ok".into()]);
+    service.flush();
+    assert_eq!(service.sequence_number(), 1);
+    assert_eq!(clock_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(writer.take_string(), "[E] critical critical-err-ok\n");
+
+    // 3. Runtime reload to "info,noisy=off" silences noisy errors while enabling other info.
+    let mixed = LogLevelFilter::parse("info,noisy=off").unwrap();
+    service.set_level_filter(Some(mixed.clone()));
+    assert_eq!(service.level_filter(), Some(mixed));
+
+    service.logger("noisy").error(vec!["noisy-err-drop".into()]);
+    service
+        .logger("noisy::sub")
+        .error(vec!["noisy-sub-drop".into()]);
+    assert_eq!(service.sequence_number(), 1);
+    assert_eq!(clock_calls.load(Ordering::SeqCst), 1);
+
+    service.logger("api").info(vec!["api-info-ok".into()]);
+    service.flush();
+    assert_eq!(service.sequence_number(), 2);
+    assert_eq!(clock_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(writer.take_string(), "[I] api api-info-ok\n");
+
+    // 4. span_with_level(_, LoggerLevel::Off) returns a disabled span even under Debug.
+    service.set_level_filter(LogLevelFilter::parse("debug"));
+    let mut off_span = root.span_with_level("disabled.off", LoggerLevel::Off);
+    off_span.record("k", "v");
+    off_span.set_error();
+    assert_eq!(off_span.elapsed_ms(), 0);
+    off_span.finish();
+    assert_eq!(service.sequence_number(), 2);
+    assert_eq!(clock_calls.load(Ordering::SeqCst), 2);
+    assert!(writer.take_string().is_empty());
+
+    // 5. Dynamic exporter (no shared_config) keeps DYNAMIC_MAX_LEVEL under global Off.
+    struct DynamicErrorExporter(SharedWriter);
+    impl Exporter for DynamicErrorExporter {
+        fn config(&self) -> Result<ExporterConfig, LogError> {
+            Ok(ExporterConfig::new().with_default_level(LoggerLevel::Error.as_u8()))
+        }
+        fn export(&self, message: &Message) -> ExportOutcome {
+            use std::io::Write;
+            let _ = writeln!(self.0.clone(), "dyn:{}", message.name);
+            ExportOutcome::Delivered
+        }
+    }
+    service.set_level_filter(LogLevelFilter::parse("off"));
+    let dyn_writer = SharedWriter::default();
+    let dyn_id = service.register_exporter(Arc::new(DynamicErrorExporter(dyn_writer.clone())));
+    root.error(vec!["only-dynamic".into()]);
+    service.flush();
+    assert_eq!(dyn_writer.take_string(), "dyn:root\n");
+    assert!(writer.take_string().is_empty());
+    assert!(service.remove_exporter(dyn_id));
+
+    // 6. clear_exporters drops Error logs in O(1) without sequence/clock increments.
+    service.set_level_filter(None);
+    assert_eq!(service.level_filter(), None);
+    let sn_before = service.sequence_number();
+    let clock_before = clock_calls.load(Ordering::SeqCst);
+    service.clear_exporters();
+    root.error(vec!["after-clear".into()]);
+    assert_eq!(service.sequence_number(), sn_before);
+    assert_eq!(clock_calls.load(Ordering::SeqCst), clock_before);
+}

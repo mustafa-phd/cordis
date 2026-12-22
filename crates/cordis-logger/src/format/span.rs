@@ -19,12 +19,13 @@ use crate::value::{
 };
 
 #[inline]
-const fn level_to_logger_type(level: LoggerLevel) -> LoggerType {
+const fn level_to_logger_type(level: LoggerLevel) -> Option<LoggerType> {
     match level {
-        LoggerLevel::Error => LoggerType::Error,
-        LoggerLevel::Warn => LoggerType::Warn,
-        LoggerLevel::Info => LoggerType::Info,
-        LoggerLevel::Debug => LoggerType::Debug,
+        LoggerLevel::Off => None,
+        LoggerLevel::Error => Some(LoggerType::Error),
+        LoggerLevel::Warn => Some(LoggerType::Warn),
+        LoggerLevel::Info => Some(LoggerType::Info),
+        LoggerLevel::Debug => Some(LoggerType::Debug),
     }
 }
 
@@ -110,10 +111,13 @@ impl AsyncSpanGuard {
             final_bindings.insert("status".to_string(), LogValue::String("ok".to_string()));
         }
 
+        let Some(kind) = level_to_logger_type(level) else {
+            return;
+        };
         let shared_name = logger.resolved_shared_name();
         let shared_bindings = Arc::new(final_bindings);
         logger.service.log_shared_with_trace_and_ts(
-            level_to_logger_type(level),
+            kind,
             level.as_u8(),
             vec![LogValue::String(name)],
             shared_name.as_ref(),
@@ -299,7 +303,9 @@ impl Logger {
     ///
     /// Skips clock reads, binding allocations, and trace derivation when `level` is disabled.
     pub fn span_with_level(&self, name: impl Into<String>, level: LoggerLevel) -> SpanGuard {
-        if !self.service.is_level_enabled(level.as_u8(), self.level) {
+        if level_to_logger_type(level).is_none()
+            || !self.service.is_level_enabled(level.as_u8(), self.level)
+        {
             return SpanGuard::disabled();
         }
         self.enter_sync_span(name.into(), level, None)

@@ -21,7 +21,9 @@ pub struct InfoReport {
 }
 
 fn format_scalar_level(level: u8) -> String {
-    if level == LoggerLevel::Error.as_u8() {
+    if level == LoggerLevel::Off.as_u8() {
+        "off".to_string()
+    } else if level == LoggerLevel::Error.as_u8() {
         "error".to_string()
     } else if level == LoggerLevel::Warn.as_u8() {
         "warn".to_string()

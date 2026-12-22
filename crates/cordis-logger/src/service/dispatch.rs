@@ -124,7 +124,8 @@ impl LoggerService {
                 .or_else(|| env_filter.as_deref().and_then(|f| f.resolve(name)))
                 .unwrap_or(LoggerLevel::Info.as_u8());
 
-            if target_level < level {
+            let off = LoggerLevel::Off.as_u8();
+            if level == off || target_level == off || target_level < level {
                 continue;
             }
 
