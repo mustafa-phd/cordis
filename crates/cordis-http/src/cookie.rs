@@ -3,12 +3,14 @@
 
 mod jar;
 mod parse;
-#[cfg(test)]
-mod tests;
 mod types;
 
+#[doc(hidden)]
+pub use jar::CookieJarDebugStats;
 pub use jar::MemoryCookieJar;
 pub use parse::parse_set_cookie;
+#[doc(hidden)]
+pub use types::CookieJarSnapshot;
 pub use types::{
     CookieStore, DEFAULT_MAX_COOKIES, DEFAULT_MAX_COOKIES_PER_DOMAIN, SameSite, StoredCookie,
 };

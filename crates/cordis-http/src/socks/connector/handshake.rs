@@ -104,7 +104,8 @@ pub async fn negotiate_socks4(
 }
 
 /// Maps a SOCKS4/4a reply status byte to its human-readable reason string.
-pub(crate) fn socks4_reply_reason(code: u8) -> &'static str {
+#[doc(hidden)]
+pub fn socks4_reply_reason(code: u8) -> &'static str {
     match code {
         0x5b => "request rejected or failed",
         0x5c => "request rejected because SOCKS server cannot connect to identd on the client",
@@ -114,7 +115,8 @@ pub(crate) fn socks4_reply_reason(code: u8) -> &'static str {
 }
 
 /// Maps an RFC 1928 SOCKS5 reply field byte (`REP`) to its human-readable reason string.
-pub(crate) fn socks5_reply_reason(code: u8) -> &'static str {
+#[doc(hidden)]
+pub fn socks5_reply_reason(code: u8) -> &'static str {
     match code {
         0x01 => "general SOCKS server failure",
         0x02 => "connection not allowed by ruleset",

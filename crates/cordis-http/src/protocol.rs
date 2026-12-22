@@ -168,7 +168,7 @@ fn map_fs_error(err: FsError, href: &str) -> Result<HttpResponse, HttpError> {
     }
 }
 
-fn guess_mime_type(path: &str) -> &'static str {
+pub(crate) fn guess_mime_type(path: &str) -> &'static str {
     let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
         "txt" | "log" | "md" => "text/plain; charset=utf-8",
@@ -182,13 +182,15 @@ fn guess_mime_type(path: &str) -> &'static str {
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
+        "pdf" => "application/pdf",
         "wasm" => "application/wasm",
         _ => "application/octet-stream",
     }
 }
 
 /// Encodes `bytes` using standard RFC 4648 base64 with `=` padding.
-pub(crate) fn encode_base64(bytes: &[u8]) -> String {
+#[doc(hidden)]
+pub fn encode_base64(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     if bytes.is_empty() {
         return String::new();
@@ -224,7 +226,8 @@ pub(crate) fn encode_base64(bytes: &[u8]) -> String {
 
 /// Decodes standard RFC 4648 padded base64, rejecting invalid lengths, non-alphabet
 /// bytes, misplaced padding, and non-zero trailing bits.
-pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>, &'static str> {
+#[doc(hidden)]
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, &'static str> {
     #[inline]
     fn val(b: u8) -> Option<u8> {
         match b {
@@ -278,37 +281,4 @@ pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>, &'static str> {
         }
     }
     Ok(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{decode_base64, encode_base64};
-
-    #[test]
-    fn base64_rfc4648_vectors() {
-        let vectors = [
-            ("", ""),
-            ("f", "Zg=="),
-            ("fo", "Zm8="),
-            ("foo", "Zm9v"),
-            ("foob", "Zm9vYg=="),
-            ("fooba", "Zm9vYmE="),
-            ("foobar", "Zm9vYmFy"),
-            ("Hello World", "SGVsbG8gV29ybGQ="),
-        ];
-        for (plain, encoded) in vectors {
-            assert_eq!(encode_base64(plain.as_bytes()), encoded);
-            assert_eq!(decode_base64(encoded).unwrap(), plain.as_bytes());
-        }
-    }
-
-    #[test]
-    fn base64_rejects_malformed_and_non_canonical_inputs() {
-        assert!(decode_base64("abc").is_err()); // invalid length
-        assert!(decode_base64("ab=c").is_err()); // invalid padding
-        assert!(decode_base64("Zg==Zg==").is_err()); // padding before final chunk
-        assert!(decode_base64("ab!d").is_err()); // invalid character
-        assert!(decode_base64("Zh==").is_err()); // non-zero trailing 4 bits ('h' = 33, 33 & 0xf != 0)
-        assert!(decode_base64("Zm9=").is_err()); // non-zero trailing 2 bits ('9' = 61, 61 & 0x3 != 0)
-    }
 }

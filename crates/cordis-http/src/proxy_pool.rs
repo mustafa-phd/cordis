@@ -4,8 +4,8 @@
 
 mod key;
 mod pool;
-#[cfg(test)]
-mod tests;
 
+#[doc(hidden)]
+pub use key::is_normalized_http_url;
 pub use key::{ProxyKey, ProxyScopeKey, proxy_cache_key};
 pub use pool::{LruProxyPool, PROXY_DISPATCHER_CACHE_LIMIT};

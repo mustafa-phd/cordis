@@ -24,10 +24,29 @@ mod worker;
 #[cfg(not(target_arch = "wasm32"))]
 mod ws_handle;
 
+#[doc(hidden)]
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use connector::PinnedTarget;
+pub use connector::{INLINE_BUFFER_MAX_BYTES, PinnedTarget};
+#[doc(hidden)]
+#[cfg(not(target_arch = "wasm32"))]
+pub use forward_proxy::{
+    HttpForwardProxyConn, execute_http_forward_proxy, format_chunk_header,
+    serialize_forward_proxy_request_head, write_all_vectored,
+};
+#[doc(hidden)]
+#[cfg(not(target_arch = "wasm32"))]
+pub use http1::{
+    HTTP1_READ_CHUNK_BYTES, Http1BodyFraming, Http1ResponseHead, MAX_HTTP1_INTERIM_RESPONSES,
+    read_http1_response_head, stream_http1_body,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use worker::NtexHttpTransport;
+#[doc(hidden)]
+#[cfg(not(target_arch = "wasm32"))]
+pub use worker::{LruClientCache, MAX_WORKERS, MIN_WORKERS, PinnedClientKey};
+#[doc(hidden)]
+#[cfg(not(target_arch = "wasm32"))]
+pub use ws_handle::{WsContinuationItem, WsContinuationReassembler};
 
 /// Runtime-neutral HTTP and WebSocket client transport boundary.
 pub trait HttpTransport: Send + Sync + 'static {

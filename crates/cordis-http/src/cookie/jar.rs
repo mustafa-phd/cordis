@@ -446,11 +446,61 @@ impl Default for MemoryCookieJar {
     }
 }
 
+/// Internal structural statistics for testing [`MemoryCookieJar`] invariants.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CookieJarDebugStats {
+    pub nodes_len: usize,
+    pub free_slots_is_empty: bool,
+    pub by_key_len: usize,
+    pub by_domain_is_empty: bool,
+    pub global_head_is_none: bool,
+    pub global_tail_is_none: bool,
+    pub expiry_heap_len: usize,
+    pub total_cookies: usize,
+    pub next_seq: u64,
+}
+
 impl MemoryCookieJar {
     /// Creates an empty [`MemoryCookieJar`] with default capacity limits
     /// (`4096` total cookies, `128` per domain).
     pub fn new() -> Self {
         Self::with_capacity(DEFAULT_MAX_COOKIES, DEFAULT_MAX_COOKIES_PER_DOMAIN)
+    }
+
+    #[doc(hidden)]
+    pub fn debug_stats(&self) -> CookieJarDebugStats {
+        let inner = read(&self.inner);
+        CookieJarDebugStats {
+            nodes_len: inner.nodes.len(),
+            free_slots_is_empty: inner.free_slots.is_empty(),
+            by_key_len: inner.by_key.len(),
+            by_domain_is_empty: inner.by_domain.is_empty(),
+            global_head_is_none: inner.global_head.is_none(),
+            global_tail_is_none: inner.global_tail.is_none(),
+            expiry_heap_len: inner.expiry_heap.len(),
+            total_cookies: inner.total_cookies,
+            next_seq: inner.next_seq,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn with_read_lock<R>(&self, f: impl FnOnce(CookieJarDebugStats) -> R) -> R {
+        let inner = read(&self.inner);
+        let stats = CookieJarDebugStats {
+            nodes_len: inner.nodes.len(),
+            free_slots_is_empty: inner.free_slots.is_empty(),
+            by_key_len: inner.by_key.len(),
+            by_domain_is_empty: inner.by_domain.is_empty(),
+            global_head_is_none: inner.global_head.is_none(),
+            global_tail_is_none: inner.global_tail.is_none(),
+            expiry_heap_len: inner.expiry_heap.len(),
+            total_cookies: inner.total_cookies,
+            next_seq: inner.next_seq,
+        };
+        let res = f(stats);
+        drop(inner);
+        res
     }
 
     /// Creates an empty [`MemoryCookieJar`] with explicit global and per-domain capacity bounds.

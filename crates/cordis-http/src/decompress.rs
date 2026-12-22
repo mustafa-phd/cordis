@@ -11,8 +11,6 @@
 mod offload;
 #[cfg(not(target_arch = "wasm32"))]
 mod pipeline;
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::pin::Pin;
@@ -46,20 +44,23 @@ pub(crate) const MAX_ENCODING_LAYERS: usize = 4;
 
 /// Default byte threshold above which multi-stage decompression is offloaded to
 /// `tokio::task::spawn_blocking` instead of running inline on Tokio async worker threads.
+#[doc(hidden)]
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) const DEFAULT_OFFLOAD_THRESHOLD_BYTES: usize = 32 * 1024;
+pub const DEFAULT_OFFLOAD_THRESHOLD_BYTES: usize = 32 * 1024;
 
+#[doc(hidden)]
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ContentEncoding {
+pub enum ContentEncoding {
     Gzip,
     Deflate,
     Brotli,
 }
 
+#[doc(hidden)]
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum ParsedEncodings {
+pub enum ParsedEncodings {
     /// No decompression needed (absent or `identity` only).
     None,
     /// Ordered list of encodings in decode order (reverse of `Content-Encoding` header order).
@@ -72,8 +73,9 @@ pub(crate) enum ParsedEncodings {
 
 /// Parses `Content-Encoding` header values using O(1) header lookup and zero regex.
 /// Returns layers in decode order (reverse RFC 9110 order).
+#[doc(hidden)]
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn parse_content_encodings(headers: &HttpHeaders) -> ParsedEncodings {
+pub fn parse_content_encodings(headers: &HttpHeaders) -> ParsedEncodings {
     let raw_values = headers.get_all("content-encoding");
     if raw_values.is_empty() {
         return ParsedEncodings::None;
@@ -115,8 +117,9 @@ pub(crate) fn parse_content_encodings(headers: &HttpHeaders) -> ParsedEncodings 
 /// Strips `Content-Encoding` and `Content-Length` and clears `declared_content_length` whenever
 /// decompression is attached. Skips `HEAD`, `204`, `304`, empty bodies, `identity`, unknown
 /// encodings, `Range` requests, caller-supplied `Accept-Encoding`, and `auto_decompress = false`.
+#[doc(hidden)]
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn maybe_decompress_response(
+pub fn maybe_decompress_response(
     response: &mut HttpResponse,
     method: &str,
     auto_decompress: bool,
@@ -188,15 +191,16 @@ enum DecompressState {
 /// Streaming multi-layer decompression wrapper enforcing `max_body_bytes` and
 /// `max_decompression_ratio` per output chunk, offloading large streams to
 /// `tokio::task::spawn_blocking` with bounded channel backpressure.
+#[doc(hidden)]
 #[cfg(not(target_arch = "wasm32"))]
-struct DecompressStream {
+pub struct DecompressStream {
     state: DecompressState,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl DecompressStream {
-    #[cfg(test)]
-    fn new(
+    #[doc(hidden)]
+    pub fn new(
         upstream: BoxByteStream,
         layers: &[ContentEncoding],
         max_body_bytes: Option<usize>,
@@ -212,7 +216,8 @@ impl DecompressStream {
         )
     }
 
-    fn with_offload_threshold(
+    #[doc(hidden)]
+    pub fn with_offload_threshold(
         upstream: BoxByteStream,
         layers: &[ContentEncoding],
         max_body_bytes: Option<usize>,
@@ -232,8 +237,8 @@ impl DecompressStream {
         }
     }
 
-    #[cfg(test)]
-    fn is_offloaded(&self) -> bool {
+    #[doc(hidden)]
+    pub fn is_offloaded(&self) -> bool {
         matches!(self.state, DecompressState::Offloaded(_))
     }
 

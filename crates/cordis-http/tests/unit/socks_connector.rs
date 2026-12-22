@@ -3,8 +3,11 @@ use std::io;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use super::*;
-use crate::config::{SocksDnsMode, SocksProxyDescriptor, SocksVersion};
+use cordis_http::config::{SocksDnsMode, SocksProxyDescriptor, SocksVersion};
+use cordis_http::socks::{
+    ParsedHttpProxy, negotiate_http_connect, negotiate_socks4, negotiate_socks5,
+    parse_http_proxy_url, socks4_reply_reason, socks5_reply_reason,
+};
 
 #[test]
 fn parse_http_proxy_url_explicit_ports() {
@@ -60,7 +63,7 @@ fn parse_http_proxy_url_percent_decoded_credentials() {
         parsed.auth,
         Some(format!(
             "Basic {}",
-            crate::protocol::encode_base64(b"alice@example.com:p:ss word")
+            cordis_http::protocol::encode_base64(b"alice@example.com:p:ss word")
         ))
     );
 }
@@ -72,7 +75,7 @@ fn parse_http_proxy_url_username_only_and_password_only_auth() {
         user_only.auth,
         Some(format!(
             "Basic {}",
-            crate::protocol::encode_base64(b"alice:")
+            cordis_http::protocol::encode_base64(b"alice:")
         ))
     );
 
@@ -81,7 +84,7 @@ fn parse_http_proxy_url_username_only_and_password_only_auth() {
         pass_only.auth,
         Some(format!(
             "Basic {}",
-            crate::protocol::encode_base64(b":secret")
+            cordis_http::protocol::encode_base64(b":secret")
         ))
     );
 
@@ -90,7 +93,7 @@ fn parse_http_proxy_url_username_only_and_password_only_auth() {
         empty_pass.auth,
         Some(format!(
             "Basic {}",
-            crate::protocol::encode_base64(b"alice:")
+            cordis_http::protocol::encode_base64(b"alice:")
         ))
     );
 }

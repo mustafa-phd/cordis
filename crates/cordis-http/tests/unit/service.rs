@@ -4,13 +4,11 @@ use std::sync::Arc;
 
 use url::Url;
 
-use crate::config::{HttpConfig, HttpProxyScope, ProxyDescriptor};
-
-use super::proxy_cache::{
-    PROXY_RESOLUTION_CACHE_LIMIT, ProxyResolutionCache, ResolvedProxyCacheEntry,
+use cordis_http::config::{HttpConfig, HttpProxyScope, ProxyDescriptor};
+use cordis_http::service::{
+    Http, PROXY_RESOLUTION_CACHE_LIMIT, ProxyResolutionCache, ResolvedProxyCacheEntry,
+    default_transport,
 };
-use super::runtime::default_transport;
-use super::*;
 
 fn make_entry(reg_id: u64, scheme: &str, url: &str) -> ResolvedProxyCacheEntry {
     ResolvedProxyCacheEntry {
@@ -103,13 +101,13 @@ fn resolve_proxy_normalizes_http_descriptor_and_respects_precompiled_and_mutated
     };
     let http =
         Http::register_with(&ctx, initial_cfg, Arc::new(Fs::new()), default_transport()).unwrap();
-    assert!(http.config.compiled_no_proxy().is_some());
+    assert!(http.config().compiled_no_proxy().is_some());
 
     let child = http.extend(HttpConfig {
         no_proxy: Some(vec!["child.local".to_owned()]),
         ..HttpConfig::default()
     });
-    assert!(child.config.compiled_no_proxy().is_some());
+    assert!(child.config().compiled_no_proxy().is_some());
 
     let _disp = http
         .proxy(&["myproxy"], |url| ProxyDescriptor::Http {
@@ -119,8 +117,7 @@ fn resolve_proxy_normalizes_http_descriptor_and_respects_precompiled_and_mutated
 
     let target = Url::parse("https://api.example.com/v1").unwrap();
     let (proxy, _scope) = http
-        .shared
-        .resolve_proxy(&target, &http.config)
+        .resolve_proxy_for_config(&target, http.config())
         .unwrap()
         .expect("should resolve proxy");
     assert_eq!(
@@ -132,22 +129,20 @@ fn resolve_proxy_normalizes_http_descriptor_and_respects_precompiled_and_mutated
 
     let bypassed = Url::parse("https://svc.bypass.local/").unwrap();
     assert!(
-        http.shared
-            .resolve_proxy(&bypassed, &http.config)
+        http.resolve_proxy_for_config(&bypassed, http.config())
             .unwrap()
             .is_none()
     );
 
     // Direct mutation of no_proxy on a cloned config takes effect immediately.
-    let mut mutated = http.config.clone();
+    let mut mutated = http.config().clone();
     mutated
         .no_proxy
         .as_mut()
         .unwrap()
         .push("api.example.com".to_owned());
     assert!(
-        http.shared
-            .resolve_proxy(&target, &mutated)
+        http.resolve_proxy_for_config(&target, &mutated)
             .unwrap()
             .is_none()
     );
@@ -159,11 +154,11 @@ async fn http_request_error_for_status_retains_method_and_sanitized_url() {
     use bytes::Bytes;
     use futures_util::future::BoxFuture;
 
-    use crate::body::HttpResponse;
-    use crate::config::RequestConfig;
-    use crate::error::{HttpError, HttpErrorCode};
-    use crate::events::{ClientWebSocket, FetchInit, WebSocketInit};
-    use crate::transport::HttpTransport;
+    use cordis_http::body::HttpResponse;
+    use cordis_http::config::RequestConfig;
+    use cordis_http::error::{HttpError, HttpErrorCode};
+    use cordis_http::events::{ClientWebSocket, FetchInit, WebSocketInit};
+    use cordis_http::transport::HttpTransport;
 
     struct FixedStatusTransport(u16, &'static str);
 
@@ -235,4 +230,142 @@ async fn http_request_error_for_status_retains_method_and_sanitized_url() {
         owned_err.response().unwrap().text().await.unwrap(),
         "error-payload"
     );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn shorthand_methods_preserve_config_without_cloning() {
+    use cordis_core::EventOptions;
+    use cordis_http::body::{HttpResponse, RequestBody};
+    use cordis_http::config::{RequestConfig, ResponseType};
+    use cordis_http::error::HttpErrorCode;
+    use cordis_http::events::HttpFetchEvent;
+
+    let ctx = Context::new();
+    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+    ctx.events()
+        .on_cascade_async::<HttpFetchEvent, _>(
+            |payload, _next| {
+                Box::pin(async move {
+                    let init = payload.init();
+                    let method = init.method.clone();
+                    let url = payload.url.to_string();
+                    let custom_hdr = init.headers.get("x-test").unwrap_or("").to_owned();
+                    if url.contains("/status/404") {
+                        return Ok(Ok(HttpResponse::new(404, "Not Found", "missing")
+                            .with_header("content-type", "text/plain")));
+                    }
+                    let body_text = match init.body {
+                        RequestBody::Empty => String::new(),
+                        RequestBody::Text(text) => text,
+                        RequestBody::Bytes { data, .. } => {
+                            String::from_utf8_lossy(&data).into_owned()
+                        }
+                        _ => "<other>".to_owned(),
+                    };
+                    let resp_body = format!("{method}|{url}|{custom_hdr}|{body_text}");
+                    Ok(Ok(HttpResponse::new(200, "OK", resp_body)
+                        .with_header("content-type", "text/plain")
+                        .with_header("x-method", method)))
+                })
+            },
+            EventOptions::prepend(),
+        )
+        .unwrap();
+
+    let get_res = http
+        .get(
+            "https://example.test/get",
+            RequestConfig::new()
+                .param("a", "1")
+                .header("x-test", "hdr-get"),
+        )
+        .await
+        .unwrap()
+        .into_text()
+        .unwrap();
+    assert_eq!(get_res, "GET|https://example.test/get?a=1|hdr-get|");
+
+    let del_res = http
+        .delete(
+            "https://example.test/del",
+            RequestConfig::new().header("x-test", "hdr-del"),
+        )
+        .await
+        .unwrap()
+        .into_text()
+        .unwrap();
+    assert_eq!(del_res, "DELETE|https://example.test/del|hdr-del|");
+
+    let post_res = http
+        .post(
+            "https://example.test/post",
+            "post-body",
+            RequestConfig::new().header("x-test", "hdr-post"),
+        )
+        .await
+        .unwrap()
+        .into_text()
+        .unwrap();
+    assert_eq!(
+        post_res,
+        "POST|https://example.test/post|hdr-post|post-body"
+    );
+
+    let put_res = http
+        .put(
+            "https://example.test/put",
+            "put-body",
+            RequestConfig::new().header("x-test", "hdr-put"),
+        )
+        .await
+        .unwrap()
+        .into_text()
+        .unwrap();
+    assert_eq!(put_res, "PUT|https://example.test/put|hdr-put|put-body");
+
+    let patch_res = http
+        .patch(
+            "https://example.test/patch",
+            "patch-body",
+            RequestConfig::new().header("x-test", "hdr-patch"),
+        )
+        .await
+        .unwrap()
+        .into_text()
+        .unwrap();
+    assert_eq!(
+        patch_res,
+        "PATCH|https://example.test/patch|hdr-patch|patch-body"
+    );
+
+    // HEAD defaults to ResponseType::Headers
+    let head_headers = http
+        .head("https://example.test/head", RequestConfig::new())
+        .await
+        .unwrap()
+        .into_headers()
+        .unwrap();
+    assert_eq!(head_headers.get("x-method"), Some("HEAD"));
+
+    // Default status validator rejects 404
+    let err = http
+        .get("https://example.test/status/404", RequestConfig::new())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::StatusError));
+
+    // Custom status validator accepts 404 and custom response_type overrides decoding
+    let bytes = http
+        .get(
+            "https://example.test/status/404",
+            RequestConfig::new()
+                .validate_status(|status| status == 404)
+                .response_type(ResponseType::Bytes),
+        )
+        .await
+        .unwrap()
+        .into_bytes()
+        .unwrap();
+    assert_eq!(bytes.as_ref(), b"missing");
 }

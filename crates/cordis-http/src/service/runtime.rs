@@ -231,7 +231,8 @@ pub(super) fn transport_for_config(
     Ok(default_transport())
 }
 
-pub(super) fn default_transport() -> Arc<dyn HttpTransport> {
+#[doc(hidden)]
+pub fn default_transport() -> Arc<dyn HttpTransport> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         Arc::new(crate::transport::NtexHttpTransport::new())

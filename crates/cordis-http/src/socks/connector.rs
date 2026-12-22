@@ -5,15 +5,12 @@
 mod handshake;
 mod http_connect;
 mod service;
-#[cfg(test)]
-mod tests;
 
 pub use handshake::{negotiate_socks4, negotiate_socks5, open_socks_stream};
-#[cfg(test)]
-use handshake::{socks4_reply_reason, socks5_reply_reason};
-#[cfg(test)]
-use http_connect::ParsedHttpProxy;
-pub(crate) use http_connect::parse_http_proxy_url;
+#[doc(hidden)]
+pub use handshake::{socks4_reply_reason, socks5_reply_reason};
+#[doc(hidden)]
+pub use http_connect::{ParsedHttpProxy, parse_http_proxy_url};
 pub use http_connect::{negotiate_http_connect, open_http_connect_stream};
 pub(crate) use service::DEFAULT_PROXY_HANDSHAKE_TIMEOUT_MS;
 pub use service::{ProxyConnector, ProxyConnectorKind};

@@ -164,14 +164,15 @@ pub fn default_port(scheme: &str) -> Option<u16> {
 
 /// Returns `true` if a redirect target changes host or resolved port relative to `current`.
 #[inline]
-pub(crate) fn redirect_changes_host_or_port(current: &Url, next: &Url) -> bool {
+pub fn redirect_changes_host_or_port(current: &Url, next: &Url) -> bool {
     next.host_str() != current.host_str()
         || next.port_or_known_default() != current.port_or_known_default()
 }
 
 /// Maximum number of compiled `noProxy` rules kept in the contiguous linear fast path
 /// before switching to the `HashMap` suffix index.
-pub(crate) const NO_PROXY_INDEX_THRESHOLD: usize = 16;
+#[doc(hidden)]
+pub const NO_PROXY_INDEX_THRESHOLD: usize = 16;
 
 /// Compiled `noProxy` rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -262,13 +263,13 @@ impl CompiledNoProxy {
         matches!(self.mode, CompiledNoProxyMode::Wildcard)
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_linear(&self) -> bool {
+    #[doc(hidden)]
+    pub fn is_linear(&self) -> bool {
         matches!(self.mode, CompiledNoProxyMode::Linear(_))
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_indexed(&self) -> bool {
+    #[doc(hidden)]
+    pub fn is_indexed(&self) -> bool {
         matches!(self.mode, CompiledNoProxyMode::Indexed(_))
     }
 

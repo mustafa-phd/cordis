@@ -9,10 +9,10 @@ use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
 use futures_util::{StreamExt, stream};
 use tokio::sync::Notify;
 
-use super::*;
-use crate::body::BoxByteStream;
-use crate::config::HttpHeaders;
-use crate::error::HttpErrorCode;
+use cordis_http::body::BoxByteStream;
+use cordis_http::config::HttpHeaders;
+use cordis_http::decompress::*;
+use cordis_http::error::{HttpError, HttpErrorCode};
 
 fn gzip_bytes(data: &[u8]) -> Vec<u8> {
     let mut enc = GzEncoder::new(Vec::new(), Compression::default());
