@@ -62,5 +62,6 @@ wasmtime = { version = "51.0.2", default-features = false, features = [
   "runtime",
   "std",
   "pooling-allocator",
+  "cache",
 ] }
 wasmtime-wasi = "51.0.2"
