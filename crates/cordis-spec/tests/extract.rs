@@ -459,3 +459,150 @@ fn formats_special_keys_in_error_paths_and_implements_std_error() {
     let dyn_err: &dyn std::error::Error = &err;
     assert!(dyn_err.to_string().contains("$[\"my.special key\"]"));
 }
+
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(tag = "t", content = "c")]
+enum Adjacent {
+    Empty,
+    Num(i32),
+    Pair { a: String, b: bool },
+}
+
+#[test]
+fn extracts_enum_edge_cases_raw_wrapped_and_adjacently_tagged() {
+    assert!(obj_val(vec![]).extract::<Action>().is_err());
+    assert_eq!(
+        obj_val(vec![("Ping", ConfigValue::Null)])
+            .extract::<Action>()
+            .unwrap(),
+        Action::Ping
+    );
+    assert!(
+        obj_val(vec![("Ping", ConfigValue::Int(1))])
+            .extract::<Action>()
+            .is_err()
+    );
+    assert!(
+        obj_val(vec![("Delay", ConfigValue::String("fast".into()))])
+            .extract::<Action>()
+            .is_err()
+    );
+    assert!(ConfigValue::Int(42).extract::<Action>().is_err());
+    assert!(
+        ConfigValue::JsExpr("x".into())
+            .extract::<Action>()
+            .unwrap_err()
+            .message()
+            .contains("js_expr")
+    );
+
+    let raw_ping = ConfigValue::RawValue(Box::new(ConfigValue::String("Ping".into())));
+    assert_eq!(raw_ping.extract::<Action>().unwrap(), Action::Ping);
+
+    let raw_connect = ConfigValue::RawValue(Box::new(obj_val(vec![(
+        "Connect",
+        ConfigValue::RawValue(Box::new(obj_val(vec![
+            ("host", ConfigValue::String("db.local".into())),
+            ("port", ConfigValue::Int(5432)),
+        ]))),
+    )])));
+    assert_eq!(
+        raw_connect.extract::<Action>().unwrap(),
+        Action::Connect {
+            host: "db.local".into(),
+            port: 5432,
+        }
+    );
+
+    assert_eq!(
+        obj_val(vec![("t", ConfigValue::String("Empty".into()))])
+            .extract::<Adjacent>()
+            .unwrap(),
+        Adjacent::Empty
+    );
+    assert_eq!(
+        obj_val(vec![
+            ("t", ConfigValue::String("Num".into())),
+            ("c", ConfigValue::Int(-9)),
+        ])
+        .extract::<Adjacent>()
+        .unwrap(),
+        Adjacent::Num(-9)
+    );
+    assert_eq!(
+        obj_val(vec![
+            ("t", ConfigValue::String("Pair".into())),
+            (
+                "c",
+                obj_val(vec![
+                    ("a", ConfigValue::String("ok".into())),
+                    ("b", ConfigValue::Bool(true)),
+                ]),
+            ),
+        ])
+        .extract::<Adjacent>()
+        .unwrap(),
+        Adjacent::Pair {
+            a: "ok".into(),
+            b: true,
+        }
+    );
+}
+
+#[test]
+fn extracts_raw_null_options_cow_empty_containers_and_nested_maps() {
+    use std::borrow::Cow;
+
+    let raw_null = ConfigValue::RawValue(Box::new(ConfigValue::Null));
+    assert_eq!(raw_null.extract::<Option<String>>().unwrap(), None);
+
+    let raw_nan = ConfigValue::RawValue(Box::new(ConfigValue::Float(f64::NAN)));
+    assert!(
+        raw_nan
+            .extract::<f64>()
+            .unwrap_err()
+            .message()
+            .contains("non-finite float")
+    );
+
+    let cow: Cow<'static, str> = ConfigValue::String("hello".into()).extract().unwrap();
+    assert_eq!(cow, "hello");
+
+    assert_eq!(
+        ConfigValue::Array(vec![]).extract::<Vec<i32>>().unwrap(),
+        Vec::<i32>::new()
+    );
+    assert_eq!(
+        obj_val(vec![]).extract::<BTreeMap<String, i32>>().unwrap(),
+        BTreeMap::new()
+    );
+
+    assert_eq!(ConfigValue::Float(1.25).extract::<f32>().unwrap(), 1.25_f32);
+
+    let nested = ConfigValue::Array(vec![obj_val(vec![
+        ("present", ConfigValue::Int(7)),
+        ("absent", ConfigValue::Null),
+    ])]);
+    let parsed: Vec<HashMap<String, Option<i32>>> = nested.extract().unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].get("present"), Some(&Some(7)));
+    assert_eq!(parsed[0].get("absent"), Some(&None));
+
+    // Unknown fields containing unsupported variants are still rejected.
+    let bad_extra = obj_val(vec![
+        ("host", ConfigValue::String("127.0.0.1".into())),
+        ("port", ConfigValue::Int(80)),
+        (
+            "retry",
+            obj_val(vec![("backoff_factor", ConfigValue::Float(1.0))]),
+        ),
+        ("ignored_bad", ConfigValue::JsExpr("1+1".into())),
+    ]);
+    assert!(
+        bad_extra
+            .extract::<ServerConfig>()
+            .unwrap_err()
+            .message()
+            .contains("js_expr")
+    );
+}

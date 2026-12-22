@@ -10,57 +10,42 @@ pub use schema::{Field, ObjectBuilder, Schema, SchemaError, SchemaType};
 pub use value::{ConfigObject, ConfigValue, GROUP_NAME, PathSegment, deep_equal};
 pub use wire::{decode_wire, encode_wire};
 
-use serde::ser::{self, Serialize, SerializeMap, SerializeSeq, Serializer};
+use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 
 pub(crate) enum Ser<'a> {
-    Val(&'a ConfigValue, bool),
-    Obj(&'a ConfigObject, bool),
-    Arr(&'a [ConfigValue], bool),
+    Val(&'a ConfigValue),
+    Arr(&'a [ConfigValue]),
 }
 
 impl Serialize for Ser<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use ConfigValue as V;
         match *self {
-            Self::Obj(obj, strict) => {
-                let mut m = s.serialize_map(Some(obj.len()))?;
-                for (k, v) in obj {
-                    m.serialize_entry(k, &Self::Val(v, strict))?;
-                }
-                m.end()
-            }
-            Self::Arr(items, strict) => {
+            Self::Arr(items) => {
                 let mut seq = s.serialize_seq(Some(items.len()))?;
-                for item in items {
-                    seq.serialize_element(&Self::Val(item, strict))?;
-                }
+                items
+                    .iter()
+                    .try_for_each(|x| seq.serialize_element(&Self::Val(x)))?;
                 seq.end()
             }
-            Self::Val(mut v, strict) => {
-                if strict {
-                    while let V::RawValue(inner) = v {
-                        v = inner;
-                    }
+            Self::Val(v) => match v {
+                V::Null => s.serialize_unit(),
+                V::Bool(b) => s.serialize_bool(*b),
+                V::Int(i) => s.serialize_i64(*i),
+                V::Float(f) if f.is_finite() => s.serialize_f64(*f),
+                V::Float(_) => s.serialize_unit(),
+                V::String(st) => s.serialize_str(st),
+                V::Array(items) => Self::Arr(items).serialize(s),
+                V::Object(obj) => {
+                    let mut m = s.serialize_map(Some(obj.len()))?;
+                    obj.iter()
+                        .try_for_each(|(k, v)| m.serialize_entry(k, &Self::Val(v)))?;
+                    m.end()
                 }
-                match v {
-                    V::Null => s.serialize_unit(),
-                    V::Bool(b) => s.serialize_bool(*b),
-                    V::Int(i) => s.serialize_i64(*i),
-                    V::Float(f) if f.is_finite() => s.serialize_f64(*f),
-                    V::Float(f) if strict => {
-                        Err(ser::Error::custom(format!("non-finite float `{f}`")))
-                    }
-                    V::Float(_) => s.serialize_unit(),
-                    V::String(st) => s.serialize_str(st),
-                    V::Array(items) => Self::Arr(items, strict).serialize(s),
-                    V::Object(obj) => Self::Obj(obj, strict).serialize(s),
-                    V::JsExpr(_) if strict => Err(ser::Error::custom("unsupported js_expr")),
-                    V::JsExpr(e) => ser_one(s, "__jsExpr", e),
-                    V::RawValue(i) => ser_one(s, "__rawValue", &Self::Val(i, false)),
-                    V::Opaque(_) if strict => Err(ser::Error::custom("unsupported opaque")),
-                    V::Opaque(id) => s.serialize_u64(*id),
-                }
-            }
+                V::JsExpr(e) => ser_one(s, "__jsExpr", e),
+                V::RawValue(i) => ser_one(s, "__rawValue", &Self::Val(i)),
+                V::Opaque(id) => s.serialize_u64(*id),
+            },
         }
     }
 }
@@ -88,9 +73,9 @@ pub mod json {
     #[cfg(not(target_arch = "wasm32"))]
     use sonic_rs::to_string_pretty;
     pub fn dump_json(value: &ConfigValue) -> String {
-        to_string_pretty(&Ser::Val(value, false)).unwrap_or_default()
+        to_string_pretty(&Ser::Val(value)).unwrap_or_default()
     }
     pub fn dump_json_array(items: &[ConfigValue]) -> String {
-        to_string_pretty(&Ser::Arr(items, false)).unwrap_or_default()
+        to_string_pretty(&Ser::Arr(items)).unwrap_or_default()
     }
 }

@@ -535,3 +535,78 @@ fn path_materializes_deep_nested_object_and_array_path() {
     assert_eq!(err.path, expected_path);
     assert_eq!(err.message, "expected boolean, got number");
 }
+
+#[test]
+fn validates_numeric_bound_edge_cases_and_lazy_diagnostics() {
+    let exact = SchemaType::Number {
+        min: Some(42.0),
+        max: Some(42.0),
+        integer: true,
+    };
+    assert!(exact.validate(&ConfigValue::Int(42)).is_ok());
+    assert!(exact.validate(&ConfigValue::Float(42.0)).is_ok());
+    assert_eq!(
+        exact.validate(&ConfigValue::Int(41)).unwrap_err().message,
+        "41 is below the minimum 42"
+    );
+    assert_eq!(
+        exact.validate(&ConfigValue::Int(43)).unwrap_err().message,
+        "43 is above the maximum 42"
+    );
+
+    let zero_int = SchemaType::Number {
+        min: Some(0.0),
+        max: Some(0.0),
+        integer: true,
+    };
+    assert!(zero_int.validate(&ConfigValue::Float(-0.0)).is_ok());
+    assert!(
+        zero_int
+            .validate(&ConfigValue::Float(f64::NEG_INFINITY))
+            .unwrap_err()
+            .message
+            .contains("finite")
+    );
+
+    assert!(i64::schema().validate(&ConfigValue::Int(i64::MIN)).is_ok());
+    assert!(i64::schema().validate(&ConfigValue::Int(i64::MAX)).is_ok());
+    let u64_err = u64::schema()
+        .validate(&ConfigValue::Int(i64::MIN))
+        .unwrap_err();
+    assert!(u64_err.message.contains(&i64::MIN.to_string()));
+    assert!(u64_err.message.contains("below the minimum"));
+
+    // validate_all collects integer and bound violations together on floats.
+    let multi = SchemaType::Number {
+        min: Some(2.0),
+        max: Some(1.0),
+        integer: true,
+    };
+    let errs = multi.validate_all(&ConfigValue::Float(1.5)).unwrap_err();
+    assert_eq!(errs.len(), 3);
+    assert_eq!(errs[0].message, "expected integer, got 1.5");
+    assert_eq!(errs[1].message, "1.5 is below the minimum 2");
+    assert_eq!(errs[2].message, "1.5 is above the maximum 1");
+
+    // Bulk numeric validation on valid ints & floats.
+    let bulk_schema = SchemaType::Array {
+        items: Box::new(SchemaType::Number {
+            min: Some(-1000.0),
+            max: Some(1000.0),
+            integer: false,
+        }),
+        max_items: None,
+    };
+    let bulk = ConfigValue::Array(
+        (0..2000)
+            .map(|i| {
+                if i % 2 == 0 {
+                    ConfigValue::Int(i - 1000)
+                } else {
+                    ConfigValue::Float((i - 1000) as f64 + 0.5)
+                }
+            })
+            .collect(),
+    );
+    assert!(bulk_schema.validate(&bulk).is_ok());
+}
