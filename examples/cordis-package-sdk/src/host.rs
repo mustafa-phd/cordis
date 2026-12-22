@@ -143,6 +143,8 @@ mod imp {
         logs: Vec<v2::logger::LogEntry>,
         next_timer_id: u64,
         timers: HashMap<u64, v2::timer::ScheduleTimerRequest>,
+        cron_timers: HashMap<u64, v2::timer::ScheduleCronRequest>,
+        named_timers: HashMap<String, v2::timer::NamedTimerInfo>,
         next_route_id: u64,
         server_routes: HashMap<u64, (String, String, String)>,
         next_ssr_hook_id: u64,
@@ -184,6 +186,8 @@ mod imp {
                 logs: Vec::new(),
                 next_timer_id: 1,
                 timers: HashMap::new(),
+                cron_timers: HashMap::new(),
+                named_timers: HashMap::new(),
                 next_route_id: 1,
                 server_routes: HashMap::new(),
                 next_ssr_hook_id: 1,
@@ -658,7 +662,109 @@ mod imp {
     }
 
     pub(crate) fn v2_timer_cancel(timer_id: u64) -> Result<bool, String> {
-        MOCK_HOST.with(|cell| Ok(cell.borrow_mut().timers.remove(&timer_id).is_some()))
+        MOCK_HOST.with(|cell| {
+            let mut state = cell.borrow_mut();
+            let removed = state.timers.remove(&timer_id).is_some()
+                || state.cron_timers.remove(&timer_id).is_some();
+            if removed {
+                return Ok(true);
+            }
+            let named_key = state
+                .named_timers
+                .iter()
+                .find_map(|(k, v)| (v.timer_id == timer_id).then(|| k.clone()));
+            if let Some(key) = named_key {
+                state.named_timers.remove(&key);
+                return Ok(true);
+            }
+            Ok(false)
+        })
+    }
+
+    pub(crate) fn v2_timer_schedule_cron(
+        req: &v2::timer::ScheduleCronRequest,
+    ) -> Result<u64, String> {
+        if req.expression.trim().is_empty() {
+            return Err(String::from("invalid cron expression: empty"));
+        }
+        MOCK_HOST.with(|cell| {
+            let mut state = cell.borrow_mut();
+            let id = state.next_timer_id;
+            state.next_timer_id += 1;
+            state.cron_timers.insert(id, req.clone());
+            Ok(id)
+        })
+    }
+
+    pub(crate) fn v2_timer_schedule_named(
+        req: &v2::timer::ScheduleNamedTimerRequest,
+    ) -> Result<u64, String> {
+        if req.name.is_empty() {
+            return Err(String::from("timer name must not be empty"));
+        }
+        MOCK_HOST.with(|cell| {
+            let mut state = cell.borrow_mut();
+            if state.named_timers.contains_key(&req.name)
+                && req.policy == v2::timer::ConflictPolicy::Reject
+            {
+                return Err(format!("named timer \"{}\" already exists", req.name));
+            }
+            let id = state.next_timer_id;
+            state.next_timer_id += 1;
+            let info = v2::timer::NamedTimerInfo {
+                name: req.name.clone(),
+                timer_id: id,
+                kind: req.kind.clone(),
+                next_run_utc_ms: Some(mock_now_utc_ms() as i64),
+                paused: false,
+                last_run_utc_ms: None,
+                run_count: 0,
+                skipped_count: 0,
+                running: false,
+            };
+            state.named_timers.insert(req.name.clone(), info);
+            Ok(id)
+        })
+    }
+
+    pub(crate) fn v2_timer_pause_named(name: &str) -> Result<bool, String> {
+        MOCK_HOST.with(|cell| {
+            let mut state = cell.borrow_mut();
+            let Some(info) = state.named_timers.get_mut(name) else {
+                return Ok(false);
+            };
+            info.paused = true;
+            Ok(true)
+        })
+    }
+
+    pub(crate) fn v2_timer_resume_named(name: &str) -> Result<bool, String> {
+        MOCK_HOST.with(|cell| {
+            let mut state = cell.borrow_mut();
+            let Some(info) = state.named_timers.get_mut(name) else {
+                return Ok(false);
+            };
+            info.paused = false;
+            Ok(true)
+        })
+    }
+
+    pub(crate) fn v2_timer_cancel_named(name: &str) -> Result<bool, String> {
+        MOCK_HOST.with(|cell| Ok(cell.borrow_mut().named_timers.remove(name).is_some()))
+    }
+
+    pub(crate) fn v2_timer_get_named(
+        name: &str,
+    ) -> Result<Option<v2::timer::NamedTimerInfo>, String> {
+        MOCK_HOST.with(|cell| Ok(cell.borrow().named_timers.get(name).cloned()))
+    }
+
+    pub(crate) fn v2_timer_list_named() -> Result<Vec<v2::timer::NamedTimerInfo>, String> {
+        MOCK_HOST.with(|cell| {
+            let mut timers: Vec<_> = cell.borrow().named_timers.values().cloned().collect();
+            timers.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok(timers)
+        })
     }
 
     pub(crate) fn v2_logger_log(entry: &v2::logger::LogEntry) -> Result<(), String> {
@@ -1541,9 +1647,11 @@ mod imp {
             P::schema()
         }
 
-        /// Encodes a [`CordisPluginV2`] implementation's [`ConfigSchema`] using `postcard`
-        /// (returning empty bytes if no schema is declared), matching `config-schema.schema`.
-        pub fn schema_v2_bytes<P: CordisPluginV2>(&self) -> Result<Vec<u8>, String> {
+        /// Converts a [`CordisPluginV2`] implementation's optional [`ConfigSchema`] into the
+        /// typed `0.2.0` WIT [`v2::config_schema::ConfigSchema`] record matching `config-schema.schema`.
+        pub fn schema_v2_wit<P: CordisPluginV2>(
+            &self,
+        ) -> Result<Option<v2::config_schema::ConfigSchema>, String> {
             v2::__schema_trait_plugin_v2::<P>()
         }
 
@@ -1592,6 +1700,25 @@ mod imp {
             P::on_fs_watch(event_name, event)
         }
 
+        /// Drives [`CordisPluginV2::on_ssr_head`] with typed page info.
+        pub fn on_ssr_head_v2<P: CordisPluginV2>(
+            &self,
+            event_name: &str,
+            page: v2::ssr::PageInfo,
+        ) -> Result<Vec<v2::ssr::HeadElement>, String> {
+            P::on_ssr_head(event_name, page)
+        }
+
+        /// Drives [`CordisPluginV2::on_ssr_slot`] with typed `list<config-entry>` props.
+        pub fn on_ssr_slot_v2<P: CordisPluginV2>(
+            &self,
+            event_name: &str,
+            slot_name: &str,
+            props: Vec<v2::types::ConfigEntry>,
+        ) -> Result<String, String> {
+            P::on_ssr_slot(event_name, slot_name, props)
+        }
+
         /// Drives [`CordisPluginV2::dispose`].
         pub fn dispose_v2<P: CordisPluginV2>(&self) -> Result<(), String> {
             P::dispose()
@@ -1619,7 +1746,9 @@ pub(crate) use imp::{
     v2_server_register_route, v2_server_unregister_route, v2_ssr_register_head_hook,
     v2_ssr_register_slot_provider, v2_ssr_render_fragment, v2_ssr_render_template,
     v2_ssr_unregister_head_hook, v2_ssr_unregister_slot_provider, v2_timer_cancel,
-    v2_timer_schedule, v2_variables_get, v2_variables_list_keys,
+    v2_timer_cancel_named, v2_timer_get_named, v2_timer_list_named, v2_timer_pause_named,
+    v2_timer_resume_named, v2_timer_schedule, v2_timer_schedule_cron, v2_timer_schedule_named,
+    v2_variables_get, v2_variables_list_keys,
 };
 
 #[cfg(not(target_arch = "wasm32"))]

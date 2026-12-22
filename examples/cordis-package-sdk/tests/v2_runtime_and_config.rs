@@ -191,7 +191,7 @@ fn plugin_v2_macro_supports_typed_config_events_and_dispose() {
     assert!(
         fn_v2_plugin::__cordis_plugin_v2_native::schema()
             .unwrap()
-            .is_empty()
+            .is_none()
     );
     fn_v2_plugin::__cordis_plugin_v2_native::init(vec![scalar_entry(
         "greeting",

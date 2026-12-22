@@ -16,6 +16,9 @@ pub use crate::wit_v2::cordis::plugin::{
     variables,
 };
 
+#[cfg(all(feature = "runtime", target_arch = "wasm32"))]
+pub use crate::wit_v2::exports::cordis::plugin::config_schema;
+
 /// Native fallback types and stubs for `cordis:plugin@0.2.0` on non-`wasm32` targets.
 #[cfg(not(all(feature = "runtime", target_arch = "wasm32")))]
 mod native_stubs {
@@ -349,6 +352,55 @@ mod native_stubs {
             pub repeat: bool,
         }
 
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum ConflictPolicy {
+            Reject,
+            Replace,
+        }
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub struct CronSchedule {
+            pub expression: String,
+            pub utc_offset_secs: i32,
+        }
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub enum NamedTimerKind {
+            Timeout(u64),
+            Interval(u64),
+            Cron(CronSchedule),
+        }
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub struct NamedTimerInfo {
+            pub name: String,
+            pub timer_id: u64,
+            pub kind: NamedTimerKind,
+            pub next_run_utc_ms: Option<i64>,
+            pub paused: bool,
+            pub last_run_utc_ms: Option<i64>,
+            pub run_count: u64,
+            pub skipped_count: u64,
+            pub running: bool,
+        }
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub struct ScheduleCronRequest {
+            pub expression: String,
+            pub utc_offset_secs: i32,
+            pub event_name: String,
+            pub payload: Vec<u8>,
+        }
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub struct ScheduleNamedTimerRequest {
+            pub name: String,
+            pub kind: NamedTimerKind,
+            pub policy: ConflictPolicy,
+            pub event_name: String,
+            pub payload: Vec<u8>,
+        }
+
         pub fn schedule(req: &ScheduleTimerRequest) -> Result<u64, String> {
             #[cfg(feature = "runtime")]
             {
@@ -369,6 +421,89 @@ mod native_stubs {
             #[cfg(not(feature = "runtime"))]
             {
                 let _ = timer_id;
+                Err(String::from(super::NO_RUNTIME_ERR))
+            }
+        }
+
+        pub fn schedule_cron(req: &ScheduleCronRequest) -> Result<u64, String> {
+            #[cfg(feature = "runtime")]
+            {
+                crate::host::v2_timer_schedule_cron(req)
+            }
+            #[cfg(not(feature = "runtime"))]
+            {
+                let _ = req;
+                Err(String::from(super::NO_RUNTIME_ERR))
+            }
+        }
+
+        pub fn schedule_named(req: &ScheduleNamedTimerRequest) -> Result<u64, String> {
+            #[cfg(feature = "runtime")]
+            {
+                crate::host::v2_timer_schedule_named(req)
+            }
+            #[cfg(not(feature = "runtime"))]
+            {
+                let _ = req;
+                Err(String::from(super::NO_RUNTIME_ERR))
+            }
+        }
+
+        pub fn pause_named(name: &str) -> Result<bool, String> {
+            #[cfg(feature = "runtime")]
+            {
+                crate::host::v2_timer_pause_named(name)
+            }
+            #[cfg(not(feature = "runtime"))]
+            {
+                let _ = name;
+                Err(String::from(super::NO_RUNTIME_ERR))
+            }
+        }
+
+        pub fn resume_named(name: &str) -> Result<bool, String> {
+            #[cfg(feature = "runtime")]
+            {
+                crate::host::v2_timer_resume_named(name)
+            }
+            #[cfg(not(feature = "runtime"))]
+            {
+                let _ = name;
+                Err(String::from(super::NO_RUNTIME_ERR))
+            }
+        }
+
+        pub fn cancel_named(name: &str) -> Result<bool, String> {
+            #[cfg(feature = "runtime")]
+            {
+                crate::host::v2_timer_cancel_named(name)
+            }
+            #[cfg(not(feature = "runtime"))]
+            {
+                let _ = name;
+                Err(String::from(super::NO_RUNTIME_ERR))
+            }
+        }
+
+        pub fn get_named(name: &str) -> Result<Option<NamedTimerInfo>, String> {
+            #[cfg(feature = "runtime")]
+            {
+                crate::host::v2_timer_get_named(name)
+            }
+            #[cfg(not(feature = "runtime"))]
+            {
+                let _ = name;
+                Err(String::from(super::NO_RUNTIME_ERR))
+            }
+        }
+
+        pub fn list_named() -> Result<Vec<NamedTimerInfo>, String> {
+            #[cfg(feature = "runtime")]
+            {
+                crate::host::v2_timer_list_named()
+            }
+            #[cfg(not(feature = "runtime"))]
+            {
                 Err(String::from(super::NO_RUNTIME_ERR))
             }
         }
@@ -466,6 +601,14 @@ mod native_stubs {
     pub mod ssr {
         use super::{String, Vec};
 
+        pub type ConfigEntry = super::types::ConfigEntry;
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub struct PageInfo {
+            pub path: String,
+            pub title: String,
+        }
+
         #[derive(Debug, Clone, PartialEq, Eq)]
         pub struct MetaElement {
             pub name: String,
@@ -492,11 +635,11 @@ mod native_stubs {
             Error(String),
         }
 
-        #[derive(Debug, Clone, PartialEq, Eq)]
+        #[derive(Debug, Clone, PartialEq)]
         pub struct RenderFragmentRequest {
             pub fragment: String,
             pub path: String,
-            pub props: Vec<u8>,
+            pub props: Vec<ConfigEntry>,
         }
 
         #[derive(Debug, Clone, PartialEq, Eq)]
@@ -505,10 +648,10 @@ mod native_stubs {
             pub body: FragmentBody,
         }
 
-        #[derive(Debug, Clone, PartialEq, Eq)]
+        #[derive(Debug, Clone, PartialEq)]
         pub struct RenderTemplateRequest {
             pub template_id: String,
-            pub props: Vec<u8>,
+            pub props: Vec<ConfigEntry>,
         }
 
         #[derive(Debug, Clone, PartialEq, Eq)]
@@ -846,12 +989,41 @@ mod native_stubs {
             }
         }
     }
+
+    pub mod config_schema {
+        use super::{String, Vec};
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum ConfigFieldType {
+            StringType,
+            IntType,
+            FloatType,
+            NumberType,
+            BoolType,
+            ArrayType,
+            ObjectType,
+            AnyType,
+        }
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub struct ConfigFieldSchema {
+            pub name: String,
+            pub field_type: ConfigFieldType,
+            pub required: bool,
+        }
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub struct ConfigSchema {
+            pub fields: Vec<ConfigFieldSchema>,
+            pub strict: bool,
+        }
+    }
 }
 
 #[cfg(not(all(feature = "runtime", target_arch = "wasm32")))]
 pub use native_stubs::{
-    env, events, fs, http, kv, logger, package_manager, server, service, ssr, timer, types,
-    variables,
+    config_schema, env, events, fs, http, kv, logger, package_manager, server, service, ssr, timer,
+    types, variables,
 };
 
 impl types::HttpRequestEnvelope {
@@ -2457,6 +2629,22 @@ pub trait CordisPluginV2 {
         Ok(())
     }
 
+    /// Handles an incoming typed SSR `<head>` hook callback routed via `cordis:plugin/ssr@0.2.0`.
+    fn on_ssr_head(event_name: &str, page: ssr::PageInfo) -> Result<Vec<ssr::HeadElement>, String> {
+        let _ = (event_name, page);
+        Ok(Vec::new())
+    }
+
+    /// Handles an incoming typed SSR layout slot callback routed via `cordis:plugin/ssr@0.2.0`.
+    fn on_ssr_slot(
+        event_name: &str,
+        slot_name: &str,
+        props: Vec<types::ConfigEntry>,
+    ) -> Result<String, String> {
+        let _ = (event_name, slot_name, props);
+        Ok(String::new())
+    }
+
     /// Cleans up plugin state before the Wasmtime store is dropped.
     ///
     /// Defaults to unsubscribing active `0.2.0` event handlers and running all [`on_dispose`]
@@ -2501,9 +2689,33 @@ where
 }
 
 #[doc(hidden)]
-pub fn __schema_trait_plugin_v2<P: CordisPluginV2>() -> Result<Vec<u8>, String> {
-    match P::schema() {
-        Some(schema) => crate::codec::encode(&schema).map_err(String::from),
-        None => Ok(Vec::new()),
-    }
+pub fn __schema_trait_plugin_v2<P: CordisPluginV2>()
+-> Result<Option<config_schema::ConfigSchema>, String> {
+    Ok(P::schema().map(|schema| {
+        let fields = schema
+            .fields
+            .into_iter()
+            .map(|(name, spec)| {
+                let field_type = match spec.field_type {
+                    crate::ConfigFieldType::String => config_schema::ConfigFieldType::StringType,
+                    crate::ConfigFieldType::Int => config_schema::ConfigFieldType::IntType,
+                    crate::ConfigFieldType::Float => config_schema::ConfigFieldType::FloatType,
+                    crate::ConfigFieldType::Number => config_schema::ConfigFieldType::NumberType,
+                    crate::ConfigFieldType::Bool => config_schema::ConfigFieldType::BoolType,
+                    crate::ConfigFieldType::Array => config_schema::ConfigFieldType::ArrayType,
+                    crate::ConfigFieldType::Object => config_schema::ConfigFieldType::ObjectType,
+                    crate::ConfigFieldType::Any => config_schema::ConfigFieldType::AnyType,
+                };
+                config_schema::ConfigFieldSchema {
+                    name,
+                    field_type,
+                    required: spec.required,
+                }
+            })
+            .collect();
+        config_schema::ConfigSchema {
+            fields,
+            strict: schema.strict,
+        }
+    }))
 }

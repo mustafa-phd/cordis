@@ -187,11 +187,75 @@ interface timer {
         repeat: bool,
     }
 
+    enum conflict-policy {
+        reject,
+        replace,
+    }
+
+    record cron-schedule {
+        expression: string,
+        utc-offset-secs: s32,
+    }
+
+    variant named-timer-kind {
+        timeout(u64),
+        interval(u64),
+        cron(cron-schedule),
+    }
+
+    record named-timer-info {
+        name: string,
+        timer-id: u64,
+        kind: named-timer-kind,
+        next-run-utc-ms: option<s64>,
+        paused: bool,
+        last-run-utc-ms: option<s64>,
+        run-count: u64,
+        skipped-count: u64,
+        running: bool,
+    }
+
+    record schedule-cron-request {
+        expression: string,
+        utc-offset-secs: s32,
+        event-name: string,
+        payload: list<u8>,
+    }
+
+    record schedule-named-timer-request {
+        name: string,
+        kind: named-timer-kind,
+        policy: conflict-policy,
+        event-name: string,
+        payload: list<u8>,
+    }
+
     /// Schedule a one-shot or repeating timer that emits `event-name`. Returns the timer ID.
     schedule: func(req: schedule-timer-request) -> result<u64, string>;
 
     /// Cancel a previously scheduled timer by ID. Returns `true` if it existed.
     cancel: func(timer-id: u64) -> result<bool, string>;
+
+    /// Schedule an unnamed recurring cron timer that emits `event-name`. Returns the timer ID.
+    schedule-cron: func(req: schedule-cron-request) -> result<u64, string>;
+
+    /// Schedule a plugin-scoped named timer (timeout, interval, or cron). Returns the timer ID.
+    schedule-named: func(req: schedule-named-timer-request) -> result<u64, string>;
+
+    /// Pause an active plugin-scoped named timer by name. Returns `true` if it existed and was paused.
+    pause-named: func(name: string) -> result<bool, string>;
+
+    /// Resume a paused plugin-scoped named timer by name. Returns `true` if it existed and was resumed.
+    resume-named: func(name: string) -> result<bool, string>;
+
+    /// Cancel an active plugin-scoped named timer by name. Returns `true` if it existed.
+    cancel-named: func(name: string) -> result<bool, string>;
+
+    /// Inspect metadata for an active plugin-scoped named timer by name.
+    get-named: func(name: string) -> result<option<named-timer-info>, string>;
+
+    /// List all active plugin-scoped named timers owned by the calling plugin.
+    list-named: func() -> result<list<named-timer-info>, string>;
 }
 
 /// Typed structured logger service (requires `"logger"` in `Inject`).
@@ -236,6 +300,13 @@ interface server {
 
 /// Typed server-side rendering service (requires `"ssr"` in `Inject`).
 interface ssr {
+    use types.{config-entry};
+
+    record page-info {
+        path: string,
+        title: string,
+    }
+
     record meta-element {
         name: string,
         content: string,
@@ -261,7 +332,7 @@ interface ssr {
     record render-fragment-request {
         fragment: string,
         path: string,
-        props: list<u8>,
+        props: list<config-entry>,
     }
 
     record render-fragment-response {
@@ -271,7 +342,7 @@ interface ssr {
 
     record render-template-request {
         template-id: string,
-        props: list<u8>,
+        props: list<config-entry>,
     }
 
     record render-template-response {
@@ -346,6 +417,7 @@ interface variables {
 interface lifecycle {
     use types.{config-entry, http-request-envelope, http-response-envelope};
     use fs.{watch-event};
+    use ssr.{head-element, page-info};
 
     /// Initialize the plugin with typed declarative configuration entries.
     /// Returns optional binary initialization metadata/result bytes.
@@ -360,14 +432,45 @@ interface lifecycle {
     /// Handle an incoming typed filesystem watch event routed to `event-name`.
     on-fs-watch: func(event-name: string, event: watch-event) -> result<_, string>;
 
+    /// Handle an incoming typed SSR `<head>` hook callback routed to `event-name`.
+    on-ssr-head: func(event-name: string, page: page-info) -> result<list<head-element>, string>;
+
+    /// Handle an incoming typed SSR layout slot callback routed to `event-name`.
+    on-ssr-slot: func(event-name: string, slot-name: string, props: list<config-entry>) -> result<string, string>;
+
     /// Cleanly dispose plugin state before the Wasmtime store is dropped.
     dispose: func() -> result<_, string>;
 }
 
 /// Optional guest configuration schema exported by plugins that self-declare config validation.
 interface config-schema {
-    /// Return `postcard`-encoded `ConfigSchema` bytes, or empty bytes when no schema is declared.
-    schema: func() -> result<list<u8>, string>;
+    /// Supported scalar/structural types in a declarative plugin configuration schema.
+    enum config-field-type {
+        string-type,
+        int-type,
+        float-type,
+        number-type,
+        bool-type,
+        array-type,
+        object-type,
+        any-type,
+    }
+
+    /// Per-field type and requirement specification inside `config-schema`.
+    record config-field-schema {
+        name: string,
+        field-type: config-field-type,
+        required: bool,
+    }
+
+    /// Declarative typed schema validated against a plugin's configuration before `init`.
+    record config-schema {
+        fields: list<config-field-schema>,
+        strict: bool,
+    }
+
+    /// Return an optional typed configuration schema, or `none` when no schema is declared.
+    schema: func() -> result<option<config-schema>, string>;
 }
 
 /// Complete Component Model world for a typed `cordis:plugin@0.2.0` sandboxed plugin.

@@ -1,19 +1,25 @@
 use super::state::WasmStoreState;
 use super::v2::cordis::plugin as wit_v2;
+use super::v2_convert::{
+    estimate_wit_config_entries_bytes, from_wit_conflict_policy, from_wit_named_timer_kind,
+    to_wit_named_timer_info, wit_config_entries_to_template_props_bytes,
+};
 use crate::abi::{
     AgentInfoResponse, CancelTimerRequest, CancelTimerResponse, EnvGetRequest, EnvGetResponse,
-    EnvListResponse, FsWatchEvent, FsWatchEventKind, GetPackageRequest, GetPackageResponse,
-    HttpRequestEnvelope, HttpResponseEnvelope, HttpRpcRequest, HttpRpcResponse,
+    EnvListResponse, FsWatchEvent, FsWatchEventKind, GetNamedTimerResponse, GetPackageRequest,
+    GetPackageResponse, HttpRequestEnvelope, HttpResponseEnvelope, HttpRpcRequest, HttpRpcResponse,
     KvCompareAndSwapRequest, KvCompareAndSwapResponse, KvDeleteRequest, KvDeleteResponse,
     KvExistsRequest, KvExistsResponse, KvGetRequest, KvGetResponse, KvGetWithVersionRequest,
     KvGetWithVersionResponse, KvIncrementRequest, KvIncrementResponse, KvListKeysPrefixRequest,
-    KvListKeysRequest, KvListKeysResponse, KvSetRequest, KvSetWithTtlRequest, ListPackagesResponse,
-    LogRpcLevel, LogRpcRequest, RegisterHeadHookRequest, RegisterHeadHookResponse,
+    KvListKeysRequest, KvListKeysResponse, KvSetRequest, KvSetWithTtlRequest,
+    ListNamedTimersResponse, ListPackagesResponse, LogRpcLevel, LogRpcRequest, NamedTimerRequest,
+    PauseNamedTimerResponse, RegisterHeadHookRequest, RegisterHeadHookResponse,
     RegisterRouteRequest, RegisterRouteResponse, RegisterSlotProviderRequest,
     RegisterSlotProviderResponse, RenderFragmentRequest, RenderFragmentResponse,
     RenderTemplateRequest, RenderTemplateResponse, ResolvePackageRequest, ResolvePackageResponse,
-    SERVICE_ENV, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_PACKAGE_MANAGER, SERVICE_SERVER,
-    SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES, ScheduleTimerRequest, ScheduleTimerResponse,
+    ResumeNamedTimerResponse, SERVICE_ENV, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER,
+    SERVICE_PACKAGE_MANAGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES,
+    ScheduleCronRequest, ScheduleNamedTimerRequest, ScheduleTimerRequest, ScheduleTimerResponse,
     SlotProviderSource, SsrFragmentBody, SsrHeadElement, UnregisterHeadHookRequest,
     UnregisterHeadHookResponse, UnregisterRouteRequest, UnregisterRouteResponse,
     UnregisterSlotProviderRequest, UnregisterSlotProviderResponse, VariableGetRequest,
@@ -303,6 +309,107 @@ impl wit_v2::timer::Host for WasmStoreState {
             .await?;
         Ok(resp.cancelled)
     }
+
+    async fn schedule_cron(
+        &mut self,
+        req: wit_v2::timer::ScheduleCronRequest,
+    ) -> Result<u64, String> {
+        let estimated = req
+            .expression
+            .len()
+            .saturating_add(req.event_name.len())
+            .saturating_add(req.payload.len())
+            .saturating_add(4);
+        let rpc_req = ScheduleCronRequest {
+            expression: req.expression,
+            utc_offset_secs: req.utc_offset_secs,
+            event_name: req.event_name,
+            payload: req.payload,
+        };
+        let resp: ScheduleTimerResponse = self
+            .call_typed_bridge(SERVICE_TIMER, "schedule_cron", estimated, &rpc_req)
+            .await?;
+        Ok(resp.timer_id)
+    }
+
+    async fn schedule_named(
+        &mut self,
+        req: wit_v2::timer::ScheduleNamedTimerRequest,
+    ) -> Result<u64, String> {
+        let kind_bytes = match &req.kind {
+            wit_v2::timer::NamedTimerKind::Timeout(_)
+            | wit_v2::timer::NamedTimerKind::Interval(_) => 8,
+            wit_v2::timer::NamedTimerKind::Cron(c) => c.expression.len().saturating_add(4),
+        };
+        let estimated = req
+            .name
+            .len()
+            .saturating_add(kind_bytes)
+            .saturating_add(req.event_name.len())
+            .saturating_add(req.payload.len())
+            .saturating_add(1);
+        let rpc_req = ScheduleNamedTimerRequest {
+            name: req.name,
+            kind: from_wit_named_timer_kind(req.kind),
+            policy: from_wit_conflict_policy(req.policy),
+            event_name: req.event_name,
+            payload: req.payload,
+        };
+        let resp: ScheduleTimerResponse = self
+            .call_typed_bridge(SERVICE_TIMER, "schedule_named", estimated, &rpc_req)
+            .await?;
+        Ok(resp.timer_id)
+    }
+
+    async fn pause_named(&mut self, name: String) -> Result<bool, String> {
+        let estimated = name.len();
+        let rpc_req = NamedTimerRequest { name };
+        let resp: PauseNamedTimerResponse = self
+            .call_typed_bridge(SERVICE_TIMER, "pause_named", estimated, &rpc_req)
+            .await?;
+        Ok(resp.paused)
+    }
+
+    async fn resume_named(&mut self, name: String) -> Result<bool, String> {
+        let estimated = name.len();
+        let rpc_req = NamedTimerRequest { name };
+        let resp: ResumeNamedTimerResponse = self
+            .call_typed_bridge(SERVICE_TIMER, "resume_named", estimated, &rpc_req)
+            .await?;
+        Ok(resp.resumed)
+    }
+
+    async fn cancel_named(&mut self, name: String) -> Result<bool, String> {
+        let estimated = name.len();
+        let rpc_req = NamedTimerRequest { name };
+        let resp: CancelTimerResponse = self
+            .call_typed_bridge(SERVICE_TIMER, "cancel_named", estimated, &rpc_req)
+            .await?;
+        Ok(resp.cancelled)
+    }
+
+    async fn get_named(
+        &mut self,
+        name: String,
+    ) -> Result<Option<wit_v2::timer::NamedTimerInfo>, String> {
+        let estimated = name.len();
+        let rpc_req = NamedTimerRequest { name };
+        let resp: GetNamedTimerResponse = self
+            .call_typed_bridge(SERVICE_TIMER, "get_named", estimated, &rpc_req)
+            .await?;
+        Ok(resp.info.map(to_wit_named_timer_info))
+    }
+
+    async fn list_named(&mut self) -> Result<Vec<wit_v2::timer::NamedTimerInfo>, String> {
+        let resp: ListNamedTimersResponse = self
+            .call_typed_bridge(SERVICE_TIMER, "list_named", 0, &())
+            .await?;
+        Ok(resp
+            .timers
+            .into_iter()
+            .map(to_wit_named_timer_info)
+            .collect())
+    }
 }
 
 impl wit_v2::logger::Host for WasmStoreState {
@@ -394,11 +501,13 @@ impl wit_v2::ssr::Host for WasmStoreState {
             .fragment
             .len()
             .saturating_add(req.path.len())
-            .saturating_add(req.props.len());
+            .saturating_add(estimate_wit_config_entries_bytes(&req.props));
+        self.check_payload_size(estimated)?;
+        let props_bytes = wit_config_entries_to_template_props_bytes(&req.props)?;
         let rpc_req = RenderFragmentRequest {
             fragment: req.fragment,
             path: req.path,
-            props: req.props,
+            props: props_bytes,
         };
         let resp: RenderFragmentResponse = self
             .call_typed_bridge(SERVICE_SSR, "render_fragment", estimated, &rpc_req)
@@ -452,10 +561,15 @@ impl wit_v2::ssr::Host for WasmStoreState {
         &mut self,
         req: wit_v2::ssr::RenderTemplateRequest,
     ) -> Result<wit_v2::ssr::RenderTemplateResponse, String> {
-        let estimated = req.template_id.len().saturating_add(req.props.len());
+        let estimated = req
+            .template_id
+            .len()
+            .saturating_add(estimate_wit_config_entries_bytes(&req.props));
+        self.check_payload_size(estimated)?;
+        let props_bytes = wit_config_entries_to_template_props_bytes(&req.props)?;
         let rpc_req = RenderTemplateRequest {
             template_id: req.template_id,
-            props: req.props,
+            props: props_bytes,
         };
         let resp: RenderTemplateResponse = self
             .call_typed_bridge(SERVICE_SSR, "render_template", estimated, &rpc_req)

@@ -5,7 +5,8 @@ use crate::abi::{WasmConfigEntry, WasmPluginAbiVersion, decode_postcard};
 use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage};
 use crate::host::{
     CapabilitySource, Plugin, PluginResourceRegistry, SharedWasmEvent, VersionedPlugin,
-    VersionedPluginPre, WasmCapabilitySet, WasmFsScope, WasmStoreState, to_wit_config_entries, v2,
+    VersionedPluginPre, WasmCapabilitySet, WasmFsScope, WasmStoreState,
+    estimate_wit_config_schema_bytes, from_wit_config_schema, to_wit_config_entries, v2,
 };
 use crate::limits::WasmResourceLimits;
 use crate::manifest::{WasmConfigSchema, WasmWasiPolicy};
@@ -69,54 +70,114 @@ pub(super) async fn probe_guest_schema_on_instance(
         return Ok(None);
     };
 
-    let func = instance
-        .get_typed_func::<(), (Result<Vec<u8>, String>,)>(&mut *store, func_idx)
-        .map_err(|err| {
-            contextualize_wasmtime_error(
-                plugin_name,
-                WasmLifecycleStage::Init,
-                Some("config-schema.schema"),
-                limits,
-                err,
-                None,
-            )
-        })?;
+    match abi_version {
+        WasmPluginAbiVersion::V0_1_0 => {
+            let func = instance
+                .get_typed_func::<(), (Result<Vec<u8>, String>,)>(&mut *store, func_idx)
+                .map_err(|err| {
+                    contextualize_wasmtime_error(
+                        plugin_name,
+                        WasmLifecycleStage::Init,
+                        Some("config-schema.schema"),
+                        limits,
+                        err,
+                        None,
+                    )
+                })?;
 
-    let (guest_res,) = match func.call_async(&mut *store, ()).await {
-        Ok(res) => {
-            store.data_mut().flush_stdio();
-            res
-        }
-        Err(err) => {
-            let stderr_excerpt = store.data_mut().flush_stdio_and_take_stderr_excerpt();
-            return Err(contextualize_wasmtime_error(
-                plugin_name,
-                WasmLifecycleStage::Init,
-                Some("config-schema.schema"),
-                limits,
-                err,
-                stderr_excerpt,
-            ));
-        }
-    };
+            let (guest_res,) = match func.call_async(&mut *store, ()).await {
+                Ok(res) => {
+                    store.data_mut().flush_stdio();
+                    res
+                }
+                Err(err) => {
+                    let stderr_excerpt = store.data_mut().flush_stdio_and_take_stderr_excerpt();
+                    return Err(contextualize_wasmtime_error(
+                        plugin_name,
+                        WasmLifecycleStage::Init,
+                        Some("config-schema.schema"),
+                        limits,
+                        err,
+                        stderr_excerpt,
+                    ));
+                }
+            };
 
-    let bytes = guest_res.map_err(|msg| {
-        WasmHostError::GuestError(msg)
-            .with_context(WasmErrorContext::new(plugin_name, WasmLifecycleStage::Init))
-    })?;
-    if bytes.len() > limits.max_payload_bytes {
-        return Err(WasmHostError::InvalidManifest(format!(
-            "guest config schema payload ({} bytes) exceeds max_payload_bytes ({})",
-            bytes.len(),
-            limits.max_payload_bytes
-        )));
+            let bytes = guest_res.map_err(|msg| {
+                WasmHostError::GuestError(msg)
+                    .with_context(WasmErrorContext::new(plugin_name, WasmLifecycleStage::Init))
+            })?;
+            if bytes.len() > limits.max_payload_bytes {
+                return Err(WasmHostError::InvalidManifest(format!(
+                    "guest config schema payload ({} bytes) exceeds max_payload_bytes ({})",
+                    bytes.len(),
+                    limits.max_payload_bytes
+                )));
+            }
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            let schema: WasmConfigSchema = decode_postcard(&bytes)?;
+            schema.validate()?;
+            Ok(Some(Arc::new(schema)))
+        }
+        WasmPluginAbiVersion::V0_2_0 => {
+            type WitConfigSchema =
+                v2::config_schema_bindings::exports::cordis::plugin::config_schema::ConfigSchema;
+
+            let func = instance
+                .get_typed_func::<(), (Result<Option<WitConfigSchema>, String>,)>(
+                    &mut *store,
+                    func_idx,
+                )
+                .map_err(|err| {
+                    contextualize_wasmtime_error(
+                        plugin_name,
+                        WasmLifecycleStage::Init,
+                        Some("config-schema.schema"),
+                        limits,
+                        err,
+                        None,
+                    )
+                })?;
+
+            let (guest_res,) = match func.call_async(&mut *store, ()).await {
+                Ok(res) => {
+                    store.data_mut().flush_stdio();
+                    res
+                }
+                Err(err) => {
+                    let stderr_excerpt = store.data_mut().flush_stdio_and_take_stderr_excerpt();
+                    return Err(contextualize_wasmtime_error(
+                        plugin_name,
+                        WasmLifecycleStage::Init,
+                        Some("config-schema.schema"),
+                        limits,
+                        err,
+                        stderr_excerpt,
+                    ));
+                }
+            };
+
+            let Some(wit_schema) = guest_res.map_err(|msg| {
+                WasmHostError::GuestError(msg)
+                    .with_context(WasmErrorContext::new(plugin_name, WasmLifecycleStage::Init))
+            })?
+            else {
+                return Ok(None);
+            };
+            let estimated = estimate_wit_config_schema_bytes(&wit_schema);
+            if estimated > limits.max_payload_bytes {
+                return Err(WasmHostError::InvalidManifest(format!(
+                    "guest config schema payload ({estimated} bytes) exceeds max_payload_bytes ({})",
+                    limits.max_payload_bytes
+                )));
+            }
+            let schema = from_wit_config_schema(wit_schema);
+            schema.validate()?;
+            Ok(Some(Arc::new(schema)))
+        }
     }
-    if bytes.is_empty() {
-        return Ok(None);
-    }
-    let schema: WasmConfigSchema = decode_postcard(&bytes)?;
-    schema.validate()?;
-    Ok(Some(Arc::new(schema)))
 }
 
 pub(super) struct InstanceFactory {
@@ -246,24 +307,30 @@ impl InstanceFactory {
             }
         };
 
-        if self.plugin_pre.abi_version() == WasmPluginAbiVersion::V0_1_0 {
-            let guest_schema = if let Some(cached) = self.guest_schema.get() {
-                cached.clone()
-            } else {
-                let probed = probe_guest_schema_on_instance(
-                    &mut store,
-                    &instance,
-                    WasmPluginAbiVersion::V0_1_0,
-                    &self.plugin_name,
-                    &self.limits,
-                )
-                .await?;
-                let _ = self.guest_schema.set(probed.clone());
-                self.guest_schema.get().cloned().unwrap_or(probed)
-            };
+        let abi_version = self.plugin_pre.abi_version();
+        let guest_schema = if let Some(cached) = self.guest_schema.get() {
+            cached.clone()
+        } else {
+            let probed = probe_guest_schema_on_instance(
+                &mut store,
+                &instance,
+                abi_version,
+                &self.plugin_name,
+                &self.limits,
+            )
+            .await?;
+            let _ = self.guest_schema.set(probed.clone());
+            self.guest_schema.get().cloned().unwrap_or(probed)
+        };
 
-            if let Some(schema) = guest_schema.as_deref() {
-                schema.validate_postcard_config(&self.plugin_name, &self.config_bytes)?;
+        if let Some(schema) = guest_schema.as_deref() {
+            match abi_version {
+                WasmPluginAbiVersion::V0_1_0 => {
+                    schema.validate_postcard_config(&self.plugin_name, &self.config_bytes)?;
+                }
+                WasmPluginAbiVersion::V0_2_0 => {
+                    schema.validate_config_entries(&self.plugin_name, &self.config_entries)?;
+                }
             }
         }
 

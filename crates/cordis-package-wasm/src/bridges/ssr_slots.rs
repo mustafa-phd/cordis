@@ -1,6 +1,8 @@
 use super::ssr::SsrBridge;
+#[cfg(feature = "template-bridge")]
+use crate::abi::WasmConfigValue;
 use crate::abi::{
-    RenderTemplateRequest, RenderTemplateResponse, SlotProviderSource, decode_postcard,
+    RenderTemplateRequest, RenderTemplateResponse, SlotProviderSource, WasmConfigEntry,
 };
 use crate::host::WasmRpcCallerContext;
 use crate::loader::WasmPluginHandleSlot;
@@ -18,6 +20,81 @@ pub const DEFAULT_MAX_SLOT_PROVIDERS_PER_PLUGIN: usize = 64;
 
 /// Default global maximum layout slot providers across all plugins in an [`SsrBridge`].
 pub const DEFAULT_MAX_GLOBAL_SLOT_PROVIDERS: usize = 1024;
+
+/// Maximum nesting depth permitted when converting [`WasmConfigEntry`] trees to
+/// [`cordis_template::TemplateValue`].
+#[cfg(feature = "template-bridge")]
+pub const MAX_TEMPLATE_CONFIG_DEPTH: usize = 64;
+
+#[cfg(feature = "template-bridge")]
+fn convert_wasm_config_node(
+    value: &WasmConfigValue,
+    nodes: &[WasmConfigValue],
+    depth: usize,
+) -> Result<cordis_template::TemplateValue, String> {
+    match value {
+        WasmConfigValue::Null => Ok(cordis_template::TemplateValue::Null),
+        WasmConfigValue::Bool(b) => Ok(cordis_template::TemplateValue::Bool(*b)),
+        WasmConfigValue::Int(i) => Ok(cordis_template::TemplateValue::Int(*i)),
+        WasmConfigValue::Float(f) => Ok(cordis_template::TemplateValue::Float(*f)),
+        WasmConfigValue::String(s) => Ok(cordis_template::TemplateValue::String(s.clone())),
+        WasmConfigValue::Array(indices) => {
+            if depth >= MAX_TEMPLATE_CONFIG_DEPTH {
+                return Err(format!(
+                    "template props nesting depth exceeds maximum ({MAX_TEMPLATE_CONFIG_DEPTH})"
+                ));
+            }
+            let mut list = Vec::with_capacity(indices.len());
+            for &idx in indices {
+                let child = nodes.get(idx as usize).ok_or_else(|| {
+                    format!(
+                        "template props array node index {idx} out of bounds (len {})",
+                        nodes.len()
+                    )
+                })?;
+                list.push(convert_wasm_config_node(child, nodes, depth + 1)?);
+            }
+            Ok(cordis_template::TemplateValue::List(list))
+        }
+        WasmConfigValue::Object(fields) => {
+            if depth >= MAX_TEMPLATE_CONFIG_DEPTH {
+                return Err(format!(
+                    "template props nesting depth exceeds maximum ({MAX_TEMPLATE_CONFIG_DEPTH})"
+                ));
+            }
+            let mut map = HashMap::with_capacity(fields.len());
+            for field in fields {
+                let child = nodes.get(field.node as usize).ok_or_else(|| {
+                    format!(
+                        "template props object field `{}` node index {} out of bounds (len {})",
+                        field.key,
+                        field.node,
+                        nodes.len()
+                    )
+                })?;
+                map.insert(
+                    field.key.clone(),
+                    convert_wasm_config_node(child, nodes, depth + 1)?,
+                );
+            }
+            Ok(cordis_template::TemplateValue::Map(map))
+        }
+    }
+}
+
+/// Converts typed `0.2.0` [`WasmConfigEntry`] props directly into a
+/// `HashMap<String, cordis_template::TemplateValue>` with bounded depth and O(1) node indexing.
+#[cfg(feature = "template-bridge")]
+pub fn config_entries_to_template_map(
+    entries: &[WasmConfigEntry],
+) -> Result<HashMap<String, cordis_template::TemplateValue>, String> {
+    let mut map = HashMap::with_capacity(entries.len());
+    for entry in entries {
+        let value = convert_wasm_config_node(&entry.value, &entry.nodes, 0)?;
+        map.insert(entry.key.clone(), value);
+    }
+    Ok(map)
+}
 
 /// Escapes untrusted WASM guest text using [`cordis_ssr::escape_text`] and enforces
 /// a strict `max_output_bytes` byte cap on both the raw input and escaped output.
@@ -238,6 +315,33 @@ impl SsrBridge {
     /// All guest output is HTML-escaped with [`cordis_ssr::escape_text`] and bounded by
     /// `self.max_output_bytes`.
     pub async fn render_slot(&self, slot_name: &str, payload: &[u8]) -> Result<String, String> {
+        self.render_slot_inner(slot_name, &[], payload).await
+    }
+
+    /// Renders all guest providers registered for `slot_name` passing typed `0.2.0`
+    /// [`WasmConfigEntry`] props to `cordis:plugin@0.2.0` `lifecycle.on-ssr-slot` providers (and
+    /// falling back to `postcard`-encoded `props` for `0.1.0` providers). All guest output is
+    /// HTML-escaped with [`cordis_ssr::escape_text`] and bounded by `self.max_output_bytes`.
+    pub async fn render_slot_with_props(
+        &self,
+        slot_name: &str,
+        props: &[WasmConfigEntry],
+    ) -> Result<String, String> {
+        let legacy_payload = if props.is_empty() {
+            Vec::new()
+        } else {
+            crate::abi::encode_postcard(props).map_err(|err| err.to_string())?
+        };
+        self.render_slot_inner(slot_name, props, &legacy_payload)
+            .await
+    }
+
+    async fn render_slot_inner(
+        &self,
+        slot_name: &str,
+        props: &[WasmConfigEntry],
+        legacy_payload: &[u8],
+    ) -> Result<String, String> {
         let snapshot: SortedSlotSnapshot = {
             let guard = self.slots.read().unwrap_or_else(|p| p.into_inner());
             let Some(snapshot) = guard.sorted_snapshots.get(slot_name) else {
@@ -289,12 +393,15 @@ impl SsrBridge {
                 let Some(handle) = handle_slot.as_ref().and_then(WasmPluginHandleSlot::get) else {
                     return Ok(None);
                 };
-                let resp_bytes = handle
-                    .call_event_bytes(&event_name, payload)
+                let raw_text = handle
+                    .call_ssr_slot_with_legacy_payload(
+                        &event_name,
+                        slot_name,
+                        props,
+                        legacy_payload,
+                    )
                     .await
                     .map_err(|err| err.to_string())?;
-                let raw_text =
-                    decode_postcard::<String>(&resp_bytes).map_err(|err| err.to_string())?;
                 let escaped = sanitize_guest_output(&raw_text, max_output_bytes)?;
                 Ok::<Option<String>, String>(Some(escaped))
             })

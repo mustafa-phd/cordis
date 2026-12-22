@@ -6,6 +6,7 @@ mod rpc;
 mod state;
 mod state_v2;
 pub(crate) mod v2;
+mod v2_convert;
 
 use crate::abi::WasmPluginAbiVersion;
 use wasmtime::component::InstancePre;
@@ -62,4 +63,8 @@ pub use rpc::{WasmRpcCallerContext, WasmRpcContextHandler, WasmRpcHandler, WasmR
 pub use state::WasmStoreState;
 pub(crate) use state_v2::{
     from_wit_http_response, to_wit_config_entries, to_wit_http_request, to_wit_watch_event,
+};
+pub(crate) use v2_convert::{
+    estimate_wit_config_schema_bytes, from_wit_config_schema, from_wit_head_element,
+    to_wit_page_info,
 };
