@@ -1,10 +1,9 @@
-use super::events::WasmEventRouter;
-use super::*;
-use crate::abi::WasmEventEnvelope;
-use crate::limits::WasmResourceLimits;
 use cordis_core::{Context, EventKey, Inject};
 use cordis_fs::Fs;
 use cordis_fs::{FsError, FsErrorCode, FsProvider, FsResult, RealpathResult, SupportedOps};
+use cordis_wasm_host::abi::WasmEventEnvelope;
+use cordis_wasm_host::host::{PluginResourceRegistry, WasmEventRouter, *};
+use cordis_wasm_host::limits::WasmResourceLimits;
 use futures_util::future::BoxFuture;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -282,7 +281,7 @@ async fn cached_caller_context_updates_active_event_hops_in_place() {
         ctx,
         Inject::empty(),
         &limits,
-        &crate::manifest::WasmWasiPolicy::default(),
+        &cordis_wasm_host::manifest::WasmWasiPolicy::default(),
         None,
         Arc::new(HashSet::new()),
         None,
@@ -324,9 +323,9 @@ async fn cached_caller_context_updates_active_event_hops_in_place() {
 
 #[tokio::test]
 async fn read_dir_enforces_max_payload_bytes() {
-    use crate::abi::decode_postcard;
-    use crate::host::cordis::plugin::fs::Host as _;
     use cordis_fs::{DirEntry, MemoryFs, MkdirOptions, WriteOptions, WriteSource};
+    use cordis_wasm_host::abi::decode_postcard;
+    use cordis_wasm_host::host::cordis::plugin::fs::Host as _;
 
     let fs = Fs::new();
     let _mount = fs
@@ -368,7 +367,7 @@ async fn read_dir_enforces_max_payload_bytes() {
             ctx,
             Inject::empty(),
             &limits,
-            &crate::manifest::WasmWasiPolicy::default(),
+            &cordis_wasm_host::manifest::WasmWasiPolicy::default(),
             Some(scope.clone()),
             Arc::new(HashSet::new()),
             None,
@@ -424,7 +423,7 @@ async fn read_dir_enforces_max_payload_bytes() {
 
 #[tokio::test]
 async fn wasm_store_state_caches_rpc_services_and_invalidates_on_registry_changes() {
-    use crate::host::cordis::plugin::service::Host as _;
+    use cordis_wasm_host::host::cordis::plugin::service::Host as _;
 
     let ctx = Context::new();
     let limits = WasmResourceLimits::default();
@@ -436,7 +435,7 @@ async fn wasm_store_state_caches_rpc_services_and_invalidates_on_registry_change
         ctx.clone(),
         Inject::from(["demo"]),
         &limits,
-        &crate::manifest::WasmWasiPolicy::default(),
+        &cordis_wasm_host::manifest::WasmWasiPolicy::default(),
         None,
         Arc::new(HashSet::new()),
         None,
@@ -596,7 +595,7 @@ async fn wasm_event_router_early_returns_without_subscribers_and_watch_propagate
 
 #[tokio::test]
 async fn wasm_store_state_bypasses_rpc_service_cache_after_drain_all_during_dispose() {
-    use crate::host::cordis::plugin::service::Host as _;
+    use cordis_wasm_host::host::cordis::plugin::service::Host as _;
 
     let ctx = Context::new();
     let limits = WasmResourceLimits::default();
@@ -608,7 +607,7 @@ async fn wasm_store_state_bypasses_rpc_service_cache_after_drain_all_during_disp
         ctx.clone(),
         Inject::from(["dep"]),
         &limits,
-        &crate::manifest::WasmWasiPolicy::default(),
+        &cordis_wasm_host::manifest::WasmWasiPolicy::default(),
         None,
         Arc::new(HashSet::new()),
         None,

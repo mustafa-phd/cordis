@@ -70,7 +70,6 @@ pub struct WasmPluginLoader {
     pub(super) component_cache: Arc<Mutex<ComponentLruCache>>,
     pub(super) in_flight: InFlightCompileMap,
     pub(super) tick_epoch: Arc<AtomicU64>,
-    #[cfg(test)]
     pub(super) compile_count: Arc<AtomicU64>,
 }
 
@@ -155,7 +154,6 @@ impl WasmPluginLoader {
             component_cache: Arc::new(Mutex::new(ComponentLruCache::new(cache_capacity))),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             tick_epoch,
-            #[cfg(test)]
             compile_count: Arc::new(AtomicU64::new(0)),
         })
     }
@@ -170,6 +168,37 @@ impl WasmPluginLoader {
     pub fn with_trust_policy(mut self, policy: WasmTrustPolicy) -> Self {
         self.trust_policy = policy;
         self
+    }
+
+    #[doc(hidden)]
+    pub fn compile_count(&self) -> u64 {
+        self.compile_count
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[doc(hidden)]
+    pub fn in_flight_len(&self) -> usize {
+        self.lock_in_flight().len()
+    }
+
+    #[doc(hidden)]
+    pub fn canonical_module_root(&self) -> &Arc<OnceLock<PathBuf>> {
+        &self.canonical_module_root
+    }
+
+    #[doc(hidden)]
+    pub fn insert_in_flight_guard(
+        &self,
+        digest: cordis_core::Blake3Hash,
+    ) -> super::cache::InFlightCompileGuard {
+        let (tx, _rx) = tokio::sync::watch::channel(None);
+        self.lock_in_flight().insert(digest, tx.clone());
+        super::cache::InFlightCompileGuard {
+            map: Arc::clone(&self.in_flight),
+            digest,
+            tx,
+            active: true,
+        }
     }
 
     /// Replaces the O(1) [`WasmTrustStore`] containing trusted ML-DSA-65 verifying keys.

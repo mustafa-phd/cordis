@@ -33,7 +33,8 @@ pub mod parser;
 #[cfg(feature = "runtime")]
 pub mod policy;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-mod runtime;
+#[doc(hidden)]
+pub mod runtime;
 pub mod suggest;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub mod supervisor;

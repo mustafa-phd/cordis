@@ -25,15 +25,24 @@ mod timer;
 mod variables;
 
 pub use env::{env_rpc_service, env_rpc_service_from_map, env_rpc_service_process};
+#[doc(hidden)]
+pub use http::DnsCache;
+#[cfg(feature = "http-bridge")]
+#[doc(hidden)]
+pub use http::response_initial_capacity;
 pub use http::{
     DEFAULT_DNS_CACHE_MAX_ENTRIES, DEFAULT_DNS_CACHE_TTL, DEFAULT_MAX_HTTP_REDIRECTS,
     HttpRpcExecutor, WasmHttpPolicy, http_rpc_service,
 };
 #[cfg(feature = "http-bridge")]
 pub use http::{http_client_rpc_service, http_client_rpc_service_with_policy};
+#[doc(hidden)]
+pub use kv::KvBucket;
 pub use kv::{
     DEFAULT_MAX_KV_SNAPSHOT_BYTES, DEFAULT_MAX_KV_STORES, KvStore, KvStoreLimits, kv_rpc_service,
 };
+#[doc(hidden)]
+pub use kv_snapshot::decode_bounded_snapshot;
 pub use logger::{logger_rpc_service, logger_rpc_service_with_sink};
 #[cfg(feature = "package-manager-bridge")]
 pub use package_manager::package_manager_rpc_service;
@@ -49,5 +58,8 @@ pub use ssr_slots::{
     DEFAULT_MAX_GLOBAL_SLOT_PROVIDERS, DEFAULT_MAX_OUTPUT_BYTES,
     DEFAULT_MAX_SLOT_PROVIDERS_PER_PLUGIN, RegisteredSlotProvider, sanitize_guest_output,
 };
+#[cfg(feature = "ssr-bridge")]
+#[doc(hidden)]
+pub use ssr_slots::{SlotSnapshotEntry, SlotSnapshotSource};
 pub use timer::{timer_rpc_service, timer_rpc_service_with_global_limit};
 pub use variables::{VariablesProvider, VariablesStore, variables_rpc_service};

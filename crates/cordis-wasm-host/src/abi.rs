@@ -245,35 +245,3 @@ pub struct WasmEventEnvelope {
     #[serde(default)]
     pub hops: u8,
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn decode_postcard_accepts_exact_and_unit_payloads_and_rejects_trailing_bytes() {
-        let encoded = encode_postcard(&42u32).unwrap();
-        assert_eq!(decode_postcard::<u32>(&encoded).unwrap(), 42);
-
-        let mut with_trailing = encoded.clone();
-        with_trailing.push(0x99);
-        assert!(
-            matches!(
-                decode_postcard::<u32>(&with_trailing),
-                Err(WasmHostError::Postcard(
-                    postcard::Error::DeserializeBadEncoding
-                ))
-            ),
-            "expected trailing bytes to be rejected"
-        );
-
-        // Empty payload decodes unit `()` cleanly with zero remaining bytes.
-        let unit_bytes = encode_postcard(&()).unwrap();
-        assert!(unit_bytes.is_empty());
-        decode_postcard::<()>(&unit_bytes).unwrap();
-        assert!(
-            decode_postcard::<()>(&[0x01]).is_err(),
-            "expected trailing byte after unit payload to be rejected"
-        );
-    }
-}

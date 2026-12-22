@@ -111,11 +111,13 @@ impl VmBudget {
 
 /// Reusable operand stack buffer for zero-allocation expression evaluation across template ops.
 #[derive(Debug, Default)]
-pub(crate) struct VmStack<'a>(OperandStack<'a>);
+#[doc(hidden)]
+pub struct VmStack<'a>(OperandStack<'a>);
 
 impl<'a> VmStack<'a> {
     #[inline]
-    pub(crate) fn with_capacity(cap: usize) -> Self {
+    #[doc(hidden)]
+    pub fn with_capacity(cap: usize) -> Self {
         Self(OperandStack::with_capacity(cap))
     }
 
@@ -128,14 +130,17 @@ impl<'a> VmStack<'a> {
 /// Result of evaluating an expression against a borrowed [`LocalEnv`], preserving zero-clone
 /// references until a caller explicitly needs an owned [`TemplateValue`].
 #[derive(Debug)]
-pub(crate) enum EvalValue<'a> {
+#[doc(hidden)]
+pub enum EvalValue<'a> {
     Owned(TemplateValue),
     Borrowed(&'a TemplateValue),
 }
 
 impl<'a> EvalValue<'a> {
     #[inline]
-    pub(crate) fn as_ref(&self) -> &TemplateValue {
+    #[doc(hidden)]
+    #[allow(clippy::should_implement_trait)]
+    pub fn as_ref(&self) -> &TemplateValue {
         match self {
             Self::Owned(val) => val,
             Self::Borrowed(val) => val,
@@ -236,7 +241,8 @@ pub fn eval_expression_with_budget(
 /// Evaluates a compiled expression [`BytecodeChunk`] against a scoped read-only [`LocalEnv`],
 /// returning a borrowed reference whenever the expression resolves to an existing local or child
 /// without allocating or cloning.
-pub(crate) fn eval_expression_borrowed_with_budget<'a>(
+#[doc(hidden)]
+pub fn eval_expression_borrowed_with_budget<'a>(
     chunk: &BytecodeChunk,
     env: &'a LocalEnv<'a>,
     hosts: &HostRegistry,
@@ -288,8 +294,8 @@ pub(crate) fn eval_expression_with_stack_and_budget<'a>(
 
 /// Evaluates a compiled expression [`BytecodeChunk`] against read-only borrowed locals,
 /// reusing the caller-owned [`VmStack`] operand buffer with a fresh [`VmBudget`].
-#[cfg(test)]
-pub(crate) fn eval_expression_with_stack<'a>(
+#[doc(hidden)]
+pub fn eval_expression_with_stack<'a>(
     chunk: &BytecodeChunk,
     locals: &'a [TemplateValue],
     hosts: &HostRegistry,

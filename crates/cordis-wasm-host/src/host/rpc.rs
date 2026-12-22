@@ -462,7 +462,8 @@ impl WasmRpcService {
         }
     }
 
-    pub(crate) async fn call_with_arc_context(
+    #[doc(hidden)]
+    pub async fn call_with_arc_context(
         &self,
         caller: &Arc<WasmRpcCallerContext>,
         method: &str,

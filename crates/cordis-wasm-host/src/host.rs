@@ -5,8 +5,6 @@ mod resources;
 mod rpc;
 mod state;
 mod state_v2;
-#[cfg(test)]
-mod tests;
 pub(crate) mod v2;
 
 use crate::abi::WasmPluginAbiVersion;
@@ -49,11 +47,13 @@ pub(crate) enum VersionedPlugin {
     V0_2_0(v2::Plugin),
 }
 
-pub(crate) use events::SharedWasmEvent;
 pub use events::WasmEvent;
+#[doc(hidden)]
+pub use events::{SharedWasmEvent, WasmEventRouter};
 pub use fs_scope::WasmFsScope;
 pub use matcher::{OutboundHostMatcher, format_capability_denial};
-pub(crate) use resources::PluginResourceRegistry;
+#[doc(hidden)]
+pub use resources::PluginResourceRegistry;
 pub(crate) use rpc::WasmRpcOutput;
 pub use rpc::{WasmRpcCallerContext, WasmRpcContextHandler, WasmRpcHandler, WasmRpcService};
 pub use state::WasmStoreState;

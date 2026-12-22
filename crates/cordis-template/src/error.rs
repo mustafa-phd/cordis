@@ -59,14 +59,16 @@ impl fmt::Display for SourceSpan {
 /// Produces bit-for-bit identical `(line, column, offset)` results to
 /// [`SourceSpan::from_offset`] without rescanning from byte 0 on each lookup.
 #[derive(Debug, Clone)]
-pub(crate) struct LineIndex {
+#[doc(hidden)]
+pub struct LineIndex {
     line_starts: Vec<usize>,
     source_len: usize,
 }
 
 impl LineIndex {
     /// Builds a [`LineIndex`] over `source` in a single O(N) byte scan.
-    pub(crate) fn new(source: &str) -> Self {
+    #[doc(hidden)]
+    pub fn new(source: &str) -> Self {
         let bytes = source.as_bytes();
         let mut line_starts = Vec::with_capacity(bytes.len() / 32 + 1);
         line_starts.push(0);
@@ -83,7 +85,8 @@ impl LineIndex {
 
     /// Resolves a byte `offset` to a 1-based [`SourceSpan`] in O(log L) time.
     #[inline]
-    pub(crate) fn span_at(&self, offset: usize) -> SourceSpan {
+    #[doc(hidden)]
+    pub fn span_at(&self, offset: usize) -> SourceSpan {
         let clamped = offset.min(self.source_len);
         let line_idx = self
             .line_starts
@@ -253,35 +256,5 @@ impl From<IntegrityError> for TemplateError {
 impl From<postcard::Error> for TemplateError {
     fn from(err: postcard::Error) -> Self {
         Self::Codec(err.to_string())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn line_index_matches_source_span_from_offset_exactly() {
-        let cases = [
-            "",
-            "single line",
-            "line1\nline2\nline3",
-            "line1\r\nline2\r\nline3\r\n",
-            "\n\n\n",
-            "\u{FEFF}bom\nline2\némoji🦀\nend",
-        ];
-        for src in cases {
-            let idx = LineIndex::new(src);
-            for offset in 0..=src.len() + 2 {
-                if offset <= src.len() && !src.is_char_boundary(offset) {
-                    continue;
-                }
-                assert_eq!(
-                    idx.span_at(offset),
-                    SourceSpan::from_offset(src, offset),
-                    "mismatch for src={src:?} at offset={offset}"
-                );
-            }
-        }
     }
 }

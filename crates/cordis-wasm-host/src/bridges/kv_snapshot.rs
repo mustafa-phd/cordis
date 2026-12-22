@@ -8,7 +8,8 @@ use std::sync::{Arc, RwLock};
 /// Decodes a `postcard`-encoded KV snapshot (`BTreeMap<String, BTreeMap<String, Vec<u8>>>` wire
 /// format) while enforcing every quota in [`KvStoreLimits`] during deserialization and rejecting
 /// any trailing unconsumed bytes.
-pub(super) fn decode_bounded_snapshot(
+#[doc(hidden)]
+pub fn decode_bounded_snapshot(
     bytes: &[u8],
     limits: &KvStoreLimits,
 ) -> Result<HashMap<String, Arc<RwLock<KvBucket>>>, String> {

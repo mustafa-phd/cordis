@@ -7,7 +7,7 @@ use cordis_spec::ConfigValue;
 use cordis_template::TemplateService;
 use cordis_wasm_host::{ServerRouteRegistry, WasmPluginLoader};
 
-use super::*;
+use cordis_cli::builtin_registry::*;
 use cordis_logger::LoggerService;
 
 fn test_service_context() -> BuiltinServiceContext {

@@ -140,7 +140,8 @@ impl<'a> OperandStack<'a> {
 
 /// Scoped read-only local variable environment supporting zero-clone `{#each}` loop frames.
 #[derive(Debug)]
-pub(crate) enum LocalEnv<'a> {
+#[doc(hidden)]
+pub enum LocalEnv<'a> {
     Base(&'a [TemplateValue]),
     LoopFrame {
         parent: &'a LocalEnv<'a>,

@@ -118,6 +118,11 @@ impl WasmHttpPolicy {
         self
     }
 
+    #[doc(hidden)]
+    pub fn dns_cache(&self) -> &Arc<DnsCache> {
+        &self.dns_cache
+    }
+
     /// Checks whether `ip` is permitted by this policy, returning `Err(reason)` if blocked.
     pub fn check_ip(&self, ip: IpAddr) -> Result<(), String> {
         if let Some(kind) = classify_forbidden_ip(ip, self) {
