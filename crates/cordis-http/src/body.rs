@@ -771,23 +771,62 @@ struct SseParser {
 }
 impl SseParser {
     fn feed(&mut self, mut chunk: &[u8]) -> Result<(), HttpError> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
         if !self.bom_done {
             self.bom_done = true;
             chunk = chunk.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(chunk);
-        }
-        for &b in chunk {
-            if std::mem::take(&mut self.saw_cr) && b == b'\n' {
-                continue;
+            if chunk.is_empty() {
+                return Ok(());
             }
-            if b == b'\r' || b == b'\n' {
-                self.saw_cr = b == b'\r';
-                self.finish_line()?;
-            } else {
-                self.line.push(b);
-                if self.limit.is_some_and(|m| self.bytes + self.line.len() > m) {
-                    return Err(HttpError::decode_error(
-                        "SSE event exceeded max_sse_event_bytes",
-                    ));
+        }
+        if self.saw_cr {
+            self.saw_cr = false;
+            if let Some(rest) = chunk.strip_prefix(b"\n") {
+                chunk = rest;
+            }
+        }
+        while !chunk.is_empty() {
+            match memchr::memchr2(b'\r', b'\n', chunk) {
+                Some(pos) => {
+                    if pos > 0 {
+                        if self.limit.is_some_and(|m| {
+                            self.bytes
+                                .saturating_add(self.line.len())
+                                .saturating_add(pos)
+                                > m
+                        }) {
+                            return Err(HttpError::decode_error(
+                                "SSE event exceeded max_sse_event_bytes",
+                            ));
+                        }
+                        self.line.extend_from_slice(&chunk[..pos]);
+                    }
+                    let delim = chunk[pos];
+                    chunk = &chunk[pos + 1..];
+                    if delim == b'\r' {
+                        if let Some(rest) = chunk.strip_prefix(b"\n") {
+                            chunk = rest;
+                        } else if chunk.is_empty() {
+                            self.saw_cr = true;
+                        }
+                    }
+                    self.finish_line()?;
+                }
+                None => {
+                    if self.limit.is_some_and(|m| {
+                        self.bytes
+                            .saturating_add(self.line.len())
+                            .saturating_add(chunk.len())
+                            > m
+                    }) {
+                        return Err(HttpError::decode_error(
+                            "SSE event exceeded max_sse_event_bytes",
+                        ));
+                    }
+                    self.line.extend_from_slice(chunk);
+                    break;
                 }
             }
         }
@@ -1140,6 +1179,41 @@ impl LayerDec {
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+const DECOMPRESS_INLINE_THRESHOLD: usize = 8 * 1024;
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+fn decompress_chunk(
+    layers: &mut [LayerDec],
+    input: &[u8],
+    budget: DecBudget,
+) -> Result<Vec<u8>, HttpError> {
+    let Some((first, rest)) = layers.split_first_mut() else {
+        return Ok(input.to_vec());
+    };
+    let mut cur = first.push(input, budget)?;
+    for dec in rest {
+        cur = dec.push(&cur, budget)?;
+    }
+    Ok(cur)
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+fn finish_layers(finished: Vec<LayerDec>, budget: DecBudget) -> Result<Vec<u8>, HttpError> {
+    let mut cur = Vec::new();
+    for mut dec in finished {
+        let mut next = if cur.is_empty() {
+            Vec::new()
+        } else {
+            dec.push(&cur, budget)?
+        };
+        let rem_budget = budget.consume(next.len())?;
+        next.extend_from_slice(&dec.finish(rem_budget)?);
+        cur = next;
+    }
+    Ok(cur)
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 pub(crate) fn maybe_decompress_response(
     mut resp: HttpResponse,
     max_body: Option<usize>,
@@ -1211,10 +1285,27 @@ pub(crate) fn maybe_decompress_response(
                                 ));
                             }
                             let budget = DecBudget::compute(max_body, max_ratio, comp_in, dec_out)?;
-                            let mut cur = chunk.to_vec();
-                            for dec in layers_opt.as_mut().expect("present") {
-                                cur = dec.push(&cur, budget)?;
-                            }
+                            let cur = if chunk.len() > DECOMPRESS_INLINE_THRESHOLD
+                                && tokio::runtime::Handle::try_current().is_ok()
+                            {
+                                let mut layers = layers_opt.take().expect("present");
+                                let (layers_back, res) = tokio::task::spawn_blocking(move || {
+                                    let res = decompress_chunk(&mut layers, &chunk[..], budget);
+                                    (layers, res)
+                                })
+                                .await
+                                .map_err(|e| {
+                                    HttpError::decode_error(format!("decompress task failed: {e}"))
+                                })?;
+                                layers_opt = Some(layers_back);
+                                res?
+                            } else {
+                                decompress_chunk(
+                                    layers_opt.as_mut().expect("present"),
+                                    &chunk[..],
+                                    budget,
+                                )?
+                            };
                             if !cur.is_empty() {
                                 dec_out = dec_out.saturating_add(cur.len());
                                 check(comp_in, dec_out)?;
@@ -1228,17 +1319,19 @@ pub(crate) fn maybe_decompress_response(
                                 return Ok(None);
                             }
                             let budget = DecBudget::compute(max_body, max_ratio, comp_in, dec_out)?;
-                            let mut cur = Vec::new();
-                            for mut dec in finished {
-                                let mut next = if cur.is_empty() {
-                                    Vec::new()
-                                } else {
-                                    dec.push(&cur, budget)?
-                                };
-                                let rem_budget = budget.consume(next.len())?;
-                                next.extend_from_slice(&dec.finish(rem_budget)?);
-                                cur = next;
-                            }
+                            let cur = if comp_in > DECOMPRESS_INLINE_THRESHOLD
+                                && tokio::runtime::Handle::try_current().is_ok()
+                            {
+                                tokio::task::spawn_blocking(move || finish_layers(finished, budget))
+                                    .await
+                                    .map_err(|e| {
+                                        HttpError::decode_error(format!(
+                                            "decompress finish task failed: {e}"
+                                        ))
+                                    })??
+                            } else {
+                                finish_layers(finished, budget)?
+                            };
                             if cur.is_empty() {
                                 return Ok(None);
                             }

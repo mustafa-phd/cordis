@@ -220,6 +220,20 @@ impl HttpError {
 
 pub type AbortFuture = AbortedReasonFuture;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const DEADLINE_TIMEOUT_PREFIX: &str = "\0cordis-http-deadline-timeout:";
+
+pub(crate) fn abort_reason_to_error(reason: String, method: &str, url: &str) -> HttpError {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(ms_str) = reason.strip_prefix(DEADLINE_TIMEOUT_PREFIX)
+        && let Ok(ms) = ms_str.parse::<u64>()
+    {
+        return HttpError::timeout(method, url, ms);
+    }
+    let _ = (method, url);
+    HttpError::aborted(reason)
+}
+
 #[derive(Clone, Default, Debug)]
 pub struct AbortController {
     inner: CoreAbortController,
