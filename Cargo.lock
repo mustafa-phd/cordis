@@ -468,13 +468,13 @@ version = "0.1.0"
 dependencies = [
  "cap-std",
  "cordis-core",
- "cordis-package-wasm",
  "futures-util",
  "libc",
  "notify",
  "percent-encoding",
  "postcard",
  "serde",
+ "serde_json",
  "tokio",
  "url",
 ]

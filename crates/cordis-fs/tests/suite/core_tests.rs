@@ -807,13 +807,41 @@ fn decode_percent_strict_result_valid_malformed_utf8_and_parity() {
 }
 
 #[test]
-fn watch_event_kind_is_unified_with_wire_type() {
-  let kind: cordis_package_wasm::wire::fs::WatchEventKind = WatchEventKind::CreateDir;
+fn native_fs_dtos_preserve_postcard_and_json_wire_compatibility() {
+  use cordis_fs::{DirEntry, EntryType, Stats};
+
+  let kind = WatchEventKind::CreateDir;
   assert_eq!(kind, cordis_fs::watcher::WatchEventKind::CreateDir);
   assert!(kind.is_dir());
   assert!(!kind.is_file());
   assert!(WatchEventKind::Modify.is_file());
   assert!(!WatchEventKind::Modify.is_dir());
+
+  // EntryType must serialize as lowercase strings in JSON and round-trip via postcard.
+  for (et, expected_json) in [(EntryType::File, "\"file\""), (EntryType::Directory, "\"directory\""), (EntryType::Symlink, "\"symlink\""), (EntryType::Other, "\"other\"")] {
+    assert_eq!(serde_json::to_string(&et).unwrap(), expected_json);
+    assert_eq!(serde_json::from_str::<EntryType>(expected_json).unwrap(), et);
+    let bin = postcard::to_allocvec(&et).unwrap();
+    assert_eq!(postcard::from_bytes::<EntryType>(&bin).unwrap(), et);
+  }
+
+  let entry = DirEntry { name: "hello.txt".into(), entry_type: EntryType::File };
+  let entry_json = serde_json::to_string(&entry).unwrap();
+  assert_eq!(entry_json, r#"{"name":"hello.txt","entry_type":"file"}"#);
+  assert_eq!(serde_json::from_str::<DirEntry>(&entry_json).unwrap(), entry);
+  assert_eq!(postcard::from_bytes::<DirEntry>(&postcard::to_allocvec(&entry).unwrap()).unwrap(), entry);
+
+  let stats = Stats { entry_type: EntryType::File, size: 42, mtime_ms: 1_700_000_000_000, mode: Some(0o644), ino: Some(7), dev: Some(3), version: Some("v1".into()) };
+  let stats_json = serde_json::to_string(&stats).unwrap();
+  assert_eq!(stats_json, r#"{"entry_type":"file","size":42,"mtime_ms":1700000000000,"mode":420,"ino":7,"dev":3,"version":"v1"}"#);
+  assert_eq!(serde_json::from_str::<Stats>(&stats_json).unwrap(), stats);
+  assert_eq!(postcard::from_bytes::<Stats>(&postcard::to_allocvec(&stats).unwrap()).unwrap(), stats);
+
+  for wk in [WatchEventKind::Create, WatchEventKind::Modify, WatchEventKind::Remove, WatchEventKind::Any, WatchEventKind::CreateDir, WatchEventKind::RemoveDir] {
+    let j = serde_json::to_string(&wk).unwrap();
+    assert_eq!(serde_json::from_str::<WatchEventKind>(&j).unwrap(), wk);
+    assert_eq!(postcard::from_bytes::<WatchEventKind>(&postcard::to_allocvec(&wk).unwrap()).unwrap(), wk);
+  }
 }
 
 #[test]

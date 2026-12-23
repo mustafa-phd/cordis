@@ -1142,7 +1142,13 @@ pub mod fs {
   }
 
   fn map_entry(e: ReaddirEntry) -> FsDirEntry {
-    FsDirEntry { name: e.name(), entry_type: e.entry_type() }
+    let entry_type = match e.entry_type() {
+      cordis_fs::EntryType::File => cordis_package_wasm::FsEntryType::File,
+      cordis_fs::EntryType::Directory => cordis_package_wasm::FsEntryType::Directory,
+      cordis_fs::EntryType::Symlink => cordis_package_wasm::FsEntryType::Symlink,
+      cordis_fs::EntryType::Other => cordis_package_wasm::FsEntryType::Other,
+    };
+    FsDirEntry { name: e.name(), entry_type }
   }
 
   pub fn fs_rpc_service(base_scope: WasmFsScope) -> WasmRpcService {

@@ -652,3 +652,33 @@ fn glob_matcher_prefix_bucketing_and_reusable_scratch_accuracy() {
   assert!(subtree.is_match("workspace/a/b/c"));
   assert!(!subtree.is_match("workspace2/a"));
 }
+
+#[test]
+fn glob_pattern_and_matcher_utf8_long_paths_and_indexed_buckets() {
+  // Multi-byte UTF-8 with ?, *, **, and character classes.
+  let utf8_pat = GlobPattern::compile("café/?*/[а-я]*.rs");
+  assert!(utf8_pat.matches("café/日本語/файл.rs"));
+  assert!(!utf8_pat.matches("café//файл.rs"));
+  assert!(!utf8_pat.matches("café/日本語/file.rs"));
+
+  // >512-byte path exercises heap BitSet fallback cleanly.
+  let long_seg = "a".repeat(300);
+  let long_path = format!("dir/{long_seg}/{long_seg}/leaf.ts");
+  assert!(long_path.len() > 512);
+  let long_pat = GlobPattern::compile("dir/**/leaf.ts");
+  assert!(long_pat.matches(&long_path));
+  assert!(!long_pat.matches(&format!("dir/{long_seg}/{long_seg}/leaf.rs")));
+
+  // Indexed GlobMatcher across literal, brace-prefix segment bucket, extension bucket, byte bucket, and fallback.
+  let matcher = GlobMatcher::try_new(&["exact/path.txt".to_owned(), "{src,lib}/**/*.{ts,rs}".to_owned(), "**/*.wasm".to_owned(), "z[0-9]*.log".to_owned(), "?/fallback/*.md".to_owned()]).unwrap();
+
+  assert!(matcher.is_match("exact/path.txt"));
+  assert!(matcher.is_match("src/deep/mod.rs"));
+  assert!(matcher.is_match("lib/index.ts"));
+  assert!(!matcher.is_match("bin/index.ts"));
+  assert!(matcher.is_match("a/b/c/module.wasm"));
+  assert!(matcher.is_match("z42_run.log"));
+  assert!(!matcher.is_match("a42_run.log"));
+  assert!(matcher.is_match("x/fallback/readme.md"));
+  assert!(!matcher.is_match("xy/fallback/readme.md"));
+}

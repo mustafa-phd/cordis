@@ -1273,3 +1273,52 @@ async fn memory_quota_max_total_bytes_enforcement_and_budget_guard_rollback() {
   mem.write(mem_url("/full3.bin"), bytes_stream(vec![0x77; 64]), TransferOptions::default()).await.unwrap();
   assert_eq!(mem.stat(mem_url("/full3.bin"), false).await.unwrap().size, 64);
 }
+
+#[tokio::test]
+async fn memory_fs_prefix_indexed_watcher_delivers_ancestors_ignores_unrelated_and_prunes_closed() {
+  let mem = Arc::new(MemoryFs::new());
+  let fs = Fs::new();
+  let _guard = fs.mount("memory:", mem).unwrap();
+
+  fs.mkdir("memory:///a/b/sub", cordis_fs::MkdirOptions { recursive: true }).await.unwrap();
+  fs.mkdir("memory:///unrelated", cordis_fs::MkdirOptions { recursive: true }).await.unwrap();
+  fs.mkdir("memory:///a/other", cordis_fs::MkdirOptions { recursive: true }).await.unwrap();
+
+  let collect = |w: &Arc<cordis_fs::Watcher>| {
+    let evs = Arc::new(Mutex::new(Vec::<WatchEvent>::new()));
+    let c = Arc::clone(&evs);
+    let _u = w.on_event(move |ev| c.lock().unwrap().push(ev));
+    evs
+  };
+
+  let w_root = fs.watch("memory:///", WatchOptions::default()).unwrap();
+  let w_a = fs.watch("memory:///a", WatchOptions::default()).unwrap();
+  let w_ab = fs.watch("memory:///a/b", WatchOptions::default()).unwrap();
+  let w_ab_closed = fs.watch("memory:///a/b", WatchOptions::default()).unwrap();
+  let w_exact = fs.watch("memory:///a/b/c.txt", WatchOptions::default()).unwrap();
+  let w_unrel = fs.watch("memory:///unrelated", WatchOptions::default()).unwrap();
+  let w_other = fs.watch("memory:///a/other", WatchOptions::default()).unwrap();
+
+  let e_root = collect(&w_root);
+  let e_a = collect(&w_a);
+  let e_ab = collect(&w_ab);
+  let e_closed = collect(&w_ab_closed);
+  let e_exact = collect(&w_exact);
+  let e_unrel = collect(&w_unrel);
+  let e_other = collect(&w_other);
+
+  // Close one watcher on /a/b before mutating to verify lazy pruning does not disturb sibling watchers.
+  w_ab_closed.dispose();
+
+  fs.write_file("memory:///a/b/c.txt", b"hello".to_vec(), WriteOptions::default()).await.unwrap();
+  fs.write_file("memory:///a/b/sub/d.txt", b"world".to_vec(), WriteOptions::default()).await.unwrap();
+
+  assert_eq!(e_root.lock().unwrap().len(), 2);
+  assert_eq!(e_a.lock().unwrap().len(), 2);
+  assert_eq!(e_ab.lock().unwrap().len(), 2);
+  assert_eq!(e_exact.lock().unwrap().len(), 1);
+  assert_eq!(e_exact.lock().unwrap()[0].url.as_str(), "memory:///a/b/c.txt");
+  assert!(e_closed.lock().unwrap().is_empty());
+  assert!(e_unrel.lock().unwrap().is_empty());
+  assert!(e_other.lock().unwrap().is_empty());
+}
