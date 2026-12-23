@@ -1,6 +1,6 @@
 [package]
 name = "cordis-integrity"
-description = "BLAKE3 hashing, post-quantum ML-DSA-65 signing & ML-KEM-768 key exchange, revocation-aware TrustStore, SignedEnvelope, and durable postcard-framed audit ledger for Cordis"
+description = "BLAKE3 hashing, post-quantum ML-DSA-65 signing & ML-KEM-768 key exchange, revocation-aware TrustStore, SignedEnvelope, and tamper-evident audit ledger for Cordis"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
