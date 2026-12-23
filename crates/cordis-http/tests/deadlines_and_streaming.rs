@@ -6,10 +6,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use cordis_core::Context;
-use cordis_http::{AbortController, Http, HttpConfig, HttpErrorCode, RequestConfig};
+use cordis_http::{AbortController, Http, HttpConfig, HttpErrorCode, RequestConfig, RetryConfig};
 use futures_util::StreamExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::oneshot;
 
 async fn read_request_path(sock: &mut tokio::net::TcpStream) -> Option<String> {
   let mut buf = Vec::new();
@@ -160,6 +161,167 @@ async fn slow_drip_body_exceeding_overall_body_timeout_fails_promptly() {
   assert_eq!(err.timeout_ms(), Some(150));
   assert!((1..12).contains(&chunks_read), "expected partial chunks before timeout, got {chunks_read}");
   assert!(elapsed < Duration::from_millis(400), "slow-drip body timeout took too long: {elapsed:?}");
+
+  server.abort();
+}
+
+#[tokio::test]
+async fn dropping_streaming_response_without_body_timeout_closes_upstream_promptly() {
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let addr = listener.local_addr().unwrap();
+  let (eof_tx, eof_rx) = oneshot::channel::<Instant>();
+  let eof_tx = Arc::new(tokio::sync::Mutex::new(Some(eof_tx)));
+
+  let server = tokio::spawn(async move {
+    let Ok((mut sock, _)) = listener.accept().await else {
+      return;
+    };
+    let Some(_) = read_request_path(&mut sock).await else {
+      return;
+    };
+    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await;
+    let _ = sock.flush().await;
+    // Hold connection open without sending any body chunks and wait for client-side disconnect/EOF.
+    let mut buf = [0u8; 64];
+    loop {
+      match sock.read(&mut buf).await {
+        Ok(0) | Err(_) => {
+          if let Some(tx) = eof_tx.lock().await.take() {
+            let _ = tx.send(Instant::now());
+          }
+          break;
+        }
+        Ok(_) => {}
+      }
+    }
+  });
+
+  let ctx = Context::new();
+  let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+
+  let resp = http.request(&format!("http://{addr}/hold"), RequestConfig::new()).await.unwrap();
+  assert_eq!(resp.status, 200);
+  let dropped_at = Instant::now();
+  drop(resp);
+
+  let eof_at = tokio::time::timeout(Duration::from_millis(250), eof_rx).await.expect("upstream socket did not observe EOF within 250ms after dropping HttpResponse").expect("eof channel dropped");
+  let close_delay = eof_at.saturating_duration_since(dropped_at);
+  assert!(close_delay < Duration::from_millis(250), "upstream EOF took too long: {close_delay:?}");
+
+  server.abort();
+}
+
+#[tokio::test]
+async fn retry_after_clamped_to_max_delay_and_edge_cases() {
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let addr = listener.local_addr().unwrap();
+  let attempts = Arc::new(AtomicUsize::new(0));
+  let attempts_srv = Arc::clone(&attempts);
+
+  let server = tokio::spawn(async move {
+    loop {
+      let Ok((mut sock, _)) = listener.accept().await else {
+        break;
+      };
+      let cnt = Arc::clone(&attempts_srv);
+      tokio::spawn(async move {
+        let Some(path) = read_request_path(&mut sock).await else {
+          return;
+        };
+        let n = cnt.fetch_add(1, Ordering::SeqCst);
+        let resp = if n.is_multiple_of(2) {
+          let ra = match path.as_str() {
+            "/huge-secs" => "86400",
+            "/u64-max" => "18446744073709551615",
+            "/far-future" => "Wed, 21 Oct 2099 07:28:00 GMT",
+            "/zero" => "0",
+            "/past-date" => "Wed, 21 Oct 2015 07:28:00 GMT",
+            _ => "86400",
+          };
+          format!("HTTP/1.1 503 Service Unavailable\r\nRetry-After: {ra}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        } else {
+          "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_owned()
+        };
+        let _ = sock.write_all(resp.as_bytes()).await;
+      });
+    }
+  });
+
+  let ctx = Context::new();
+  let http = Http::register(
+    &ctx,
+    HttpConfig {
+      timeout: Some(500),
+      allow_loopback: Some(true),
+      retry: Some(RetryConfig { max_retries: Some(1), delay: Some(10), max_delay: Some(60), backoff_factor: Some(1.0), jitter: Some(false), ..RetryConfig::default() }),
+      ..HttpConfig::default()
+    },
+  )
+  .unwrap();
+
+  for path in ["/huge-secs", "/u64-max", "/far-future", "/zero", "/past-date"] {
+    let start = Instant::now();
+    let resp = tokio::time::timeout(Duration::from_millis(600), http.get(format!("http://{addr}{path}")).send()).await.expect("retry request hung past timeout").expect("clamped retry should succeed");
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.text().await.unwrap(), "ok");
+    assert!(start.elapsed() < Duration::from_millis(350), "clamped retry for {path} took too long: {:?}", start.elapsed());
+  }
+
+  // Edge case: max_delay = 0 clamps Retry-After cleanly to Duration::ZERO.
+  let zero_max_http = http.extend(HttpConfig {
+    retry: Some(RetryConfig { max_retries: Some(1), delay: Some(0), max_delay: Some(0), backoff_factor: Some(1.0), jitter: Some(false), ..RetryConfig::default() }),
+    ..HttpConfig::default()
+  });
+  let start = Instant::now();
+  let resp = zero_max_http.get(format!("http://{addr}/huge-secs")).send().await.unwrap();
+  assert_eq!(resp.text().await.unwrap(), "ok");
+  assert!(start.elapsed() < Duration::from_millis(200));
+
+  server.abort();
+}
+
+#[tokio::test]
+async fn overall_timeout_enforced_across_retry_loop_and_backoff_sleep() {
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let addr = listener.local_addr().unwrap();
+  let attempts = Arc::new(AtomicUsize::new(0));
+  let attempts_srv = Arc::clone(&attempts);
+
+  let server = tokio::spawn(async move {
+    loop {
+      let Ok((mut sock, _)) = listener.accept().await else {
+        break;
+      };
+      let cnt = Arc::clone(&attempts_srv);
+      tokio::spawn(async move {
+        let Some(_) = read_request_path(&mut sock).await else {
+          return;
+        };
+        cnt.fetch_add(1, Ordering::SeqCst);
+        let _ = sock.write_all(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 86400\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+      });
+    }
+  });
+
+  let ctx = Context::new();
+  let http = Http::register(
+    &ctx,
+    HttpConfig {
+      timeout: Some(180),
+      allow_loopback: Some(true),
+      retry: Some(RetryConfig { max_retries: Some(3), delay: Some(120), max_delay: Some(500), backoff_factor: Some(1.0), jitter: Some(false), ..RetryConfig::default() }),
+      ..HttpConfig::default()
+    },
+  )
+  .unwrap();
+
+  let start = Instant::now();
+  let err = tokio::time::timeout(Duration::from_millis(800), http.get(format!("http://{addr}/always-503")).send()).await.expect("overall retry deadline hung").unwrap_err();
+  let elapsed = start.elapsed();
+  assert_eq!(err.code(), Some(HttpErrorCode::Timeout));
+  assert_eq!(err.timeout_ms(), Some(180));
+  assert!(elapsed < Duration::from_millis(400), "overall retry timeout took too long: {elapsed:?}");
+  assert_eq!(attempts.load(Ordering::SeqCst), 1, "should time out during first clamped 500ms retry sleep before attempt 2");
 
   server.abort();
 }

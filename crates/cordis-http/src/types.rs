@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::body::{HttpResponse, RequestBody};
-use crate::config::{HttpConfig, HttpHeaders, RedirectMode, decode_percent_strict, sanitize_url};
+use crate::config::{HttpConfig, HttpHeaders, RedirectMode, ResolvedProxy, decode_percent_strict, sanitize_url};
 use crate::ssrf::{HttpTlsConfig, SSRF_BLOCKED_PREFIX};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -218,6 +218,7 @@ pub struct FetchInit {
   pub block_private_ips: bool,
   pub allow_loopback: bool,
   pub tls: Option<Arc<HttpTlsConfig>>,
+  pub proxy: Option<ResolvedProxy>,
 }
 
 pub struct HttpFetchPayload {
