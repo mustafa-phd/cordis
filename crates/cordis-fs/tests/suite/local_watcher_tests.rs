@@ -1,6 +1,3 @@
-#![forbid(unsafe_code)]
-#![cfg(all(feature = "local", not(target_arch = "wasm32")))]
-
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,13 +8,11 @@ use cordis_fs::local::watcher::watch_path;
 use cordis_fs::{Fs, FsErrorCode, FsIntercept, FsPermissionSet, WatchEvent, WatchFilter, WatchOptions, Watcher};
 use url::Url;
 
-#[path = "common/temp_dir.rs"]
-mod temp_dir;
-use temp_dir::TempDir;
+use crate::common::{TempDir, unique_temp_path};
 
 #[test]
 fn watch_path_missing_target_returns_not_found_with_url() {
-  let missing = std::env::temp_dir().join(format!("cordis-missing-watch-{}", std::process::id())).join("nonexistent.txt");
+  let missing = unique_temp_path("missing-watch").join("nonexistent.txt");
   let url = Url::from_file_path(&missing).unwrap();
   let watcher = Arc::new(Watcher::new(url.clone(), WatchOptions::default()));
 

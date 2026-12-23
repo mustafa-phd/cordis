@@ -6,7 +6,7 @@ use cordis_fs::local::watcher::watch_path;
 use cordis_fs::{Fs, WatchEvent, WatchEventKind, WatchFilter, WatchOptions, Watcher, WriteOptions};
 use url::Url;
 
-use super::harness::TempDir;
+use crate::common::TempDir;
 
 async fn wait_for_ready(watcher: &Arc<Watcher>) {
   let (tx, rx) = tokio::sync::oneshot::channel::<()>();

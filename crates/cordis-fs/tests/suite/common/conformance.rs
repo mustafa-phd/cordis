@@ -902,7 +902,7 @@ macro_rules! define_conformance_tests {
             #[tokio::test]
             async fn $fn_name() {
                 let h = harness();
-                crate::conformance::$fn_name(&h).await;
+                crate::common::conformance::$fn_name(&h).await;
             }
         )*
     };
@@ -910,7 +910,7 @@ macro_rules! define_conformance_tests {
         mod $mod_name {
             use super::*;
 
-            fn harness() -> impl crate::conformance::ConformanceHarness {
+            fn harness() -> impl crate::common::conformance::ConformanceHarness {
                 $harness_expr
             }
 

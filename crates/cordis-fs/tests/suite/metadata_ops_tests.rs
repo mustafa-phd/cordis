@@ -1,6 +1,3 @@
-#![forbid(unsafe_code)]
-#![cfg(not(target_arch = "wasm32"))]
-
 use std::sync::Arc;
 #[cfg(feature = "memory")]
 use std::sync::Mutex;
@@ -122,16 +119,12 @@ async fn intercept_policy_enforces_set_permissions_on_memory() {
 }
 
 #[cfg(all(feature = "local", unix))]
-#[path = "common/temp_dir.rs"]
-mod temp_dir;
-
-#[cfg(all(feature = "local", unix))]
 #[tokio::test]
 async fn local_fs_set_permissions_and_symlink_policy_enforcement() {
   use cordis_fs::LocalFs;
   use std::os::unix::fs::symlink;
 
-  let dir = temp_dir::TempDir::new("metadata-ops");
+  let dir = crate::common::TempDir::new("metadata-ops");
   let root = dir.path();
   std::fs::create_dir_all(root.join("allowed")).unwrap();
   std::fs::create_dir_all(root.join("secret")).unwrap();

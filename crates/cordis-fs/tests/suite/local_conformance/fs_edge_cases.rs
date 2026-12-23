@@ -5,7 +5,7 @@ use cordis_fs::local::LocalFs;
 use cordis_fs::{Fs, FsErrorCode, StatOptions, WatchOptions, WriteOptions};
 use url::Url;
 
-use super::harness::TempDir;
+use crate::common::TempDir;
 
 #[cfg(unix)]
 #[tokio::test]
@@ -190,7 +190,7 @@ async fn local_readdir_eager_errors_before_polling() {
         // instead of silently skipping the assertion.
         let exe = std::env::current_exe().expect("locate test binary");
         let output = std::process::Command::new(exe)
-          .args(["--exact", "fs_edge_cases::local_readdir_eager_errors_before_polling", "--nocapture"])
+          .args(["--exact", "local_conformance::fs_edge_cases::local_readdir_eager_errors_before_polling", "--nocapture"])
           .env("CORDIS_FS_TEST_UNREADABLE_DIR", &secret)
           .uid(65534)
           .gid(65534)

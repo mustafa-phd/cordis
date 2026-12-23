@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 use std::time::Instant;
 
 use cordis_fs::glob::*;

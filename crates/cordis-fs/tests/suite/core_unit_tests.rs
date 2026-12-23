@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 use cordis_fs::*;
 use url::Url;
 

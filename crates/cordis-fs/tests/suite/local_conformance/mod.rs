@@ -1,33 +1,16 @@
-use std::path::Path;
 use std::sync::Arc;
 
-use crate::conformance::{ConformanceCapabilities, ConformanceConditional, ConformanceFixture, ConformanceHarness};
 use cordis_fs::local::LocalFs;
 use cordis_fs::{BoxFuture, Fs};
 use url::Url;
 
-pub struct TempDir(crate::temp_dir::TempDir);
+use crate::common::TempDir;
+use crate::common::conformance::{ConformanceCapabilities, ConformanceConditional, ConformanceFixture, ConformanceHarness};
 
-impl TempDir {
-  pub fn new(prefix: &str) -> Self {
-    Self(crate::temp_dir::TempDir::new(prefix))
-  }
+mod fs_edge_cases;
+mod watch_tests;
 
-  pub fn path(&self) -> &Path {
-    self.0.path()
-  }
-
-  pub fn url(&self, rel: &str) -> Url {
-    let mut base = Url::from_directory_path(self.path()).expect("dir URL");
-    if rel.is_empty() {
-      return base;
-    }
-    base = base.join(rel).expect("join rel URL");
-    base
-  }
-}
-
-pub struct LocalFsHarness;
+struct LocalFsHarness;
 
 impl ConformanceHarness for LocalFsHarness {
   fn setup(&self) -> BoxFuture<'_, ConformanceFixture> {
@@ -53,3 +36,5 @@ impl ConformanceHarness for LocalFsHarness {
     })
   }
 }
+
+define_conformance_tests!(local_fs, LocalFsHarness);
