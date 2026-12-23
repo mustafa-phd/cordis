@@ -43,9 +43,7 @@ pub fn sanitize_header_value(v: &str) -> Cow<'_, str> {
   Cow::Owned(v.chars().filter(|&c| !matches!(c, '\x00'..='\x08' | '\x0A'..='\x1F' | '\x7F')).collect())
 }
 
-fn is_http_token(s: &str) -> bool {
-  !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
-}
+use cordis_package_wasm::wire::services::http::is_valid_http_token as is_http_token;
 
 pub fn decode_percent_lenient(s: &str) -> Cow<'_, str> {
   percent_encoding::percent_decode_str(s).decode_utf8_lossy()

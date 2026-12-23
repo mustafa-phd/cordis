@@ -8,6 +8,7 @@ use cordis_core::{
   codec::{DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_with_limits, encode_postcard},
   lock::lock,
 };
+pub use cordis_package_wasm::wire::services::ssr::{FragmentBody, FragmentRequest, FragmentResponse, HeadElement, HtmlNode};
 pub use escape::*;
 use futures_util::{
   FutureExt,
@@ -80,7 +81,7 @@ impl ClientDirective {
   }
 }
 
-type Attrs = Vec<(&'static str, Cow<'static, str>)>;
+type Attrs = Vec<(Cow<'static, str>, Cow<'static, str>)>;
 pub enum Html {
   Element(&'static str, Attrs, Vec<Html>),
   Text(Cow<'static, str>),
@@ -116,9 +117,9 @@ pub fn document(lang: &'static str, head: Html, body: Html) -> Html {
   fragment([raw("<!doctype html>"), h("html").attr("lang", lang).child(head).child(body)])
 }
 impl Html {
-  pub fn attr(mut self, k: &'static str, v: impl Into<Cow<'static, str>>) -> Self {
+  pub fn attr(mut self, k: impl Into<Cow<'static, str>>, v: impl Into<Cow<'static, str>>) -> Self {
     if let Html::Element(_, ref mut a, _) = self {
-      a.push((k, v.into()));
+      a.push((k.into(), v.into()));
     }
     self
   }
@@ -359,22 +360,15 @@ fn decode_base64(input: &str, max: usize) -> Result<Vec<u8>, SsrError> {
   (out.len() <= max).then_some(out).ok_or_else(|| SsrError::Codec("base64 limit exceeded".into()))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FragmentRequest {
-  pub slot_id: u64,
-  pub plugin: String,
-  pub fragment: String,
-  pub path: String,
-  pub props: Vec<u8>,
+pub trait IntoHtmlExt {
+  type Output;
+  fn into_html(self) -> Self::Output;
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum HeadElement {
-  Meta { name: String, content: String },
-  Link { rel: String, href: String },
-  Style(String),
-}
-impl HeadElement {
-  pub fn into_html(self) -> Html {
+
+impl IntoHtmlExt for HeadElement {
+  type Output = Html;
+
+  fn into_html(self) -> Html {
     match self {
       Self::Meta { name, content } => h("meta").attr("name", name).attr("content", content),
       Self::Link { rel, href } => h("link").attr("rel", rel).attr("href", sanitize_url_attr(&href).into_owned()),
@@ -382,32 +376,58 @@ impl HeadElement {
     }
   }
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum FragmentBody {
-  Text(String),
-  Markup(String),
-  Error(String),
+
+fn html_node_to_html(node: HtmlNode) -> Html {
+  match node {
+    HtmlNode::Text(s) => Html::Text(s.into()),
+    HtmlNode::Element { tag, attrs, children } => {
+      let Some(canonical_tag) = allowlisted_fragment_tag(&tag) else {
+        return Html::Empty;
+      };
+      let mut clean_attrs = Vec::with_capacity(attrs.len());
+      for (k, v) in attrs {
+        if valid_name(&k) && (is_allowed_fragment_attr(&k) || has_ascii_prefix(&k, b"aria-") || has_ascii_prefix(&k, b"data-")) {
+          let name = if k.bytes().any(|b| b.is_ascii_uppercase()) { k.to_ascii_lowercase() } else { k };
+          clean_attrs.push((Cow::Owned(name), Cow::Owned(v)));
+        }
+      }
+      let clean_children = if is_void_tag(canonical_tag) { Vec::new() } else { children.into_iter().map(html_node_to_html).collect() };
+      Html::Element(canonical_tag, clean_attrs, clean_children)
+    }
+  }
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FragmentResponse {
-  pub slot_id: u64,
-  pub head: Vec<HeadElement>,
-  pub body: FragmentBody,
+
+impl IntoHtmlExt for HtmlNode {
+  type Output = Html;
+
+  fn into_html(self) -> Html {
+    html_node_to_html(self)
+  }
 }
-impl FragmentResponse {
-  pub fn into_html(self) -> Result<Html, SsrError> {
+
+impl IntoHtmlExt for FragmentResponse {
+  type Output = Result<Html, SsrError>;
+
+  fn into_html(self) -> Result<Html, SsrError> {
     let body = match self.body {
       FragmentBody::Text(s) => Html::Text(s.into()),
-      FragmentBody::Markup(m) => raw(sanitize_html_fragment(&m)),
+      FragmentBody::Nodes(nodes) => fragment(nodes.into_iter().map(IntoHtmlExt::into_html)),
       FragmentBody::Error(m) => return Err(SsrError::Deferred(m)),
     };
     Ok(if self.head.is_empty() {
       body
     } else {
-      let hd = self.head.into_iter().map(HeadElement::into_html).collect();
+      let hd = self.head.into_iter().map(IntoHtmlExt::into_html).collect();
       fragment([Html::Head(hd), body])
     })
   }
+}
+
+pub fn render_head_elements(elements: &[HeadElement]) -> String {
+  let mut out = String::new();
+  let nodes: Vec<Html> = elements.iter().cloned().map(IntoHtmlExt::into_html).collect();
+  walk_v(nodes, &mut out, None, None, None);
+  out
 }
 
 pub const DEFAULT_BOUNDARY_TIMEOUT: Duration = Duration::from_secs(15);

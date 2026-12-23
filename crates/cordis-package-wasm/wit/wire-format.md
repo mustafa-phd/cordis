@@ -194,7 +194,10 @@ Supporting enums and structs:
   - `0 = Meta { name: String, content: String }`
   - `1 = Link { rel: String, href: String }`
   - `2 = Style(String)`
-- `FragmentBody` (enum): `0 = Text(String)`, `1 = Markup(String)`, `2 = Error(String)`
+- `HtmlNode` (enum):
+  - `0 = Text(String)`
+  - `1 = Element { tag: String, attrs: Vec<(String, String)>, children: Vec<HtmlNode> }`
+- `FragmentBody` (enum): `0 = Text(String)`, `1 = Nodes(Vec<HtmlNode>)`, `2 = Error(String)`
 - `SlotProviderSource` (enum): `0 = Text(String)`, `1 = Event(String)`
 - `TemplateValue` (enum, for `render_template` `props` decoded as `BTreeMap<String, TemplateValue>`):
   - `0 = Null`, `1 = Bool(bool)`, `2 = Int(i64)`, `3 = Float(f64)`, `4 = String(String)`, `5 = List(Vec<TemplateValue>)`, `6 = Map(BTreeMap<String, TemplateValue>)`

@@ -1011,14 +1011,14 @@ async fn streaming_security_attrs_template_breakouts_foreign_split_nodes_and_lin
       HeadElement::Meta { name: "DESCRIPTION".to_owned(), content: "second".to_owned() },
       HeadElement::Style("div{}</style></TEMPLATE>".to_owned()),
     ],
-    body: FragmentBody::Markup("<p>ok</p></template><script>a()</script></TEMPLATE></TeMpLaTe>".to_owned()),
+    body: FragmentBody::Nodes(vec![HtmlNode::element("p").child("ok"), HtmlNode::element("script").child("a()"), HtmlNode::text("</template></TEMPLATE></TeMpLaTe>")]),
   };
   let sync_rendered = render_sync(make_attack().into_html().expect("into_html"));
   assert!(!sync_rendered.to_ascii_lowercase().contains("</template") && !sync_rendered.to_ascii_lowercase().contains("<script") && !sync_rendered.contains("a()"));
   assert!(sync_rendered.contains("<p>ok</p>") && sync_rendered.matches("DESCRIPTION").count() == 1 && !sync_rendered.contains("content=\"first\""));
 
   let def_chunk = collect_slot(make_attack().into_html().expect("into_html")).await;
-  assert!(def_chunk.contains("<template id=\"cordis-c-0\" data-cordis-c=\"0\"><p>ok</p></template>") && !def_chunk.contains("a()"));
+  assert!(def_chunk.contains("<template id=\"cordis-c-0\" data-cordis-c=\"0\"><p>ok</p>&lt;/template&gt;&lt;/TEMPLATE&gt;&lt;/TeMpLaTe&gt;</template>") && !def_chunk.contains("a()"));
   assert!(
     def_chunk.contains(r#"<template id="cordis-head-0"><meta name="DESCRIPTION" content="second"><style>div{}<\/style><\/TEMPLATE></style></template>"#) && !def_chunk.contains("content=\"first\"")
   );

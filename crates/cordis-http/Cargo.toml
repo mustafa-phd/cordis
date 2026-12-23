@@ -18,6 +18,7 @@ blake3 = { workspace = true }
 bytes = { workspace = true }
 cordis-core = { path = "../cordis-core" }
 cordis-fs = { path = "../cordis-fs" }
+cordis-package-wasm = { path = "../cordis-package-wasm", default-features = false }
 futures-util = { workspace = true }
 httpdate = { workspace = true }
 memchr = { workspace = true }

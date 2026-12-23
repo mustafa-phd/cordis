@@ -608,9 +608,58 @@ pub mod services {
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum HtmlNode {
+      Text(String),
+      Element { tag: String, attrs: Vec<(String, String)>, children: Vec<HtmlNode> },
+    }
+
+    impl HtmlNode {
+      pub fn text(s: impl Into<String>) -> Self {
+        Self::Text(s.into())
+      }
+
+      pub fn element(tag: impl Into<String>) -> Self {
+        Self::Element { tag: tag.into(), attrs: Vec::new(), children: Vec::new() }
+      }
+
+      pub fn attr(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        if let Self::Element { ref mut attrs, .. } = self {
+          attrs.push((name.into(), value.into()));
+        }
+        self
+      }
+
+      pub fn child(mut self, child: impl Into<Self>) -> Self {
+        if let Self::Element { ref mut children, .. } = self {
+          children.push(child.into());
+        }
+        self
+      }
+
+      pub fn children(mut self, items: impl IntoIterator<Item = impl Into<Self>>) -> Self {
+        if let Self::Element { ref mut children, .. } = self {
+          children.extend(items.into_iter().map(Into::into));
+        }
+        self
+      }
+    }
+
+    impl From<String> for HtmlNode {
+      fn from(s: String) -> Self {
+        Self::Text(s)
+      }
+    }
+
+    impl From<&str> for HtmlNode {
+      fn from(s: &str) -> Self {
+        Self::Text(s.to_owned())
+      }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub enum FragmentBody {
       Text(String),
-      Markup(String),
+      Nodes(Vec<HtmlNode>),
       Error(String),
     }
 

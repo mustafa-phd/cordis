@@ -490,6 +490,7 @@ dependencies = [
  "bytes",
  "cordis-core",
  "cordis-fs",
+ "cordis-package-wasm",
  "flate2",
  "futures-util",
  "httpdate",
@@ -600,6 +601,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "cordis-core",
+ "cordis-package-wasm",
  "futures-util",
  "memchr",
  "postcard",
@@ -628,6 +630,7 @@ name = "cordis-timer"
 version = "0.1.0"
 dependencies = [
  "cordis-core",
+ "cordis-package-wasm",
  "postcard",
  "serde",
  "tokio",

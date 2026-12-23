@@ -924,11 +924,10 @@ pub mod timer {
   use cordis_core::lock::lock;
   use cordis_core::{Context, Disposable};
   use cordis_package_wasm::{
-    CancelTimerRequest, CancelTimerResponse, ConflictPolicy as SdkConflictPolicy, GetNamedTimerResponse, ListNamedTimersResponse, NamedTimerInfo, NamedTimerKind, NamedTimerRequest,
-    PauseNamedTimerResponse, ResumeNamedTimerResponse, SERVICE_TIMER, ScheduleCronRequest, ScheduleNamedTimerRequest, ScheduleTimerRequest, ScheduleTimerResponse, WasmEvent, WasmEventEnvelope,
-    WasmRpcService,
+    CancelTimerRequest, CancelTimerResponse, ConflictPolicy, GetNamedTimerResponse, ListNamedTimersResponse, NamedTimerInfo, NamedTimerKind, NamedTimerRequest, PauseNamedTimerResponse,
+    ResumeNamedTimerResponse, SERVICE_TIMER, ScheduleCronRequest, ScheduleNamedTimerRequest, ScheduleTimerRequest, ScheduleTimerResponse, WasmEvent, WasmEventEnvelope, WasmRpcService,
   };
-  use cordis_timer::{ConflictPolicy, CronSchedule, NamedTimerInfo as CoreNamedInfo, NamedTimerKind as CoreNamedKind, TimerHandle, TimerService};
+  use cordis_timer::{CronSchedule, NamedTimerInfo as CoreNamedInfo, TimerHandle, TimerService};
   use std::collections::HashMap;
   use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
   use std::sync::{Arc, Mutex};
@@ -987,23 +986,11 @@ pub mod timer {
     }
   }
 
-  fn map_policy(p: SdkConflictPolicy) -> ConflictPolicy {
-    match p {
-      SdkConflictPolicy::Reject => ConflictPolicy::Reject,
-      SdkConflictPolicy::Replace => ConflictPolicy::Replace,
-    }
-  }
-
   fn map_info(i: CoreNamedInfo, timer_id: u64) -> NamedTimerInfo {
-    let kind = match i.kind {
-      CoreNamedKind::Timeout { delay_ms } => NamedTimerKind::Timeout { delay_ms },
-      CoreNamedKind::Interval { delay_ms } => NamedTimerKind::Interval { delay_ms },
-      CoreNamedKind::Cron { expression, utc_offset_secs } => NamedTimerKind::Cron { expression, utc_offset_secs },
-    };
     NamedTimerInfo {
       name: i.name,
       timer_id,
-      kind,
+      kind: i.kind,
       next_run_utc_ms: i.next_run_utc_ms,
       paused: i.paused,
       last_run_utc_ms: i.last_run_utc_ms,
@@ -1162,7 +1149,7 @@ pub mod timer {
         if !caller.is_host() && req.name.starts_with(ANON_CRON_PREFIX) {
           return Err(format!("access denied: timer name {:?} is reserved", req.name));
         }
-        let policy = map_policy(req.policy);
+        let policy = req.policy;
         let validated_kind = match req.kind {
           NamedTimerKind::Timeout { delay_ms } => (Some(validate_delay_ms(delay_ms, caller.min_timer_interval_ms())?), None, false),
           NamedTimerKind::Interval { delay_ms } => (Some(validate_delay_ms(delay_ms, caller.min_timer_interval_ms())?), None, true),
@@ -1327,10 +1314,10 @@ pub mod ssr {
   use cordis_package_wasm::RenderTemplateResponse;
   use cordis_package_wasm::{
     RegisterHeadHookRequest, RegisterHeadHookResponse, RegisterSlotProviderRequest, RegisterSlotProviderResponse, RenderFragmentRequest, RenderFragmentResponse, RenderTemplateRequest, SERVICE_SSR,
-    SlotProviderSource, SsrFragmentBody, SsrHeadElement, UnregisterHeadHookRequest, UnregisterHeadHookResponse, UnregisterSlotProviderRequest, UnregisterSlotProviderResponse, WasmPluginHandleSlot,
-    WasmRpcService,
+    SlotProviderSource, SsrFragmentBody, SsrHeadElement, SsrHtmlNode, UnregisterHeadHookRequest, UnregisterHeadHookResponse, UnregisterSlotProviderRequest, UnregisterSlotProviderResponse,
+    WasmPluginHandleSlot, WasmRpcService,
   };
-  use cordis_ssr::{escape_text, sanitize_url_attr, write_escaped_attr, write_escaped_style};
+  use cordis_ssr::escape_text;
   use std::collections::HashMap;
   use std::sync::atomic::{AtomicU64, Ordering};
   use std::sync::{Arc, Mutex};
@@ -1378,32 +1365,7 @@ pub mod ssr {
     }
 
     pub fn render_head_elements(elements: &[SsrHeadElement]) -> String {
-      let mut out = String::new();
-      for el in elements {
-        match el {
-          SsrHeadElement::Meta { name, content } => {
-            out.push_str("<meta name=\"");
-            write_escaped_attr(name, &mut out);
-            out.push_str("\" content=\"");
-            write_escaped_attr(content, &mut out);
-            out.push_str("\">");
-          }
-          SsrHeadElement::Link { rel, href } => {
-            out.push_str("<link rel=\"");
-            write_escaped_attr(rel, &mut out);
-            out.push_str("\" href=\"");
-            let safe_href = sanitize_url_attr(href);
-            write_escaped_attr(&safe_href, &mut out);
-            out.push_str("\">");
-          }
-          SsrHeadElement::Style(css) => {
-            out.push_str("<style>");
-            write_escaped_style(css, &mut out);
-            out.push_str("</style>");
-          }
-        }
-      }
-      out
+      cordis_ssr::render_head_elements(elements)
     }
 
     pub async fn collect_head_elements(&self, path: &str, title: &str) -> Vec<SsrHeadElement> {
@@ -1423,7 +1385,7 @@ pub mod ssr {
       out
     }
 
-    pub async fn render_slot(&self, slot_name: &str, props: &[u8]) -> Option<String> {
+    async fn render_slot_raw(&self, slot_name: &str, props: &[u8]) -> Option<String> {
       let mut providers: Vec<(i32, u64, SlotProviderSource, Option<WasmPluginHandleSlot>)> = {
         let g = lock(&self.inner);
         g.slot_providers.iter().filter(|(_, p)| p.slot_name == slot_name).map(|(&id, p)| (p.priority, id, p.source.clone(), p.handle_slot.clone())).collect()
@@ -1431,18 +1393,22 @@ pub mod ssr {
       providers.sort_by_key(|&(priority, id, _, _)| (priority, id));
       for (_, _, source, slot) in providers {
         match source {
-          SlotProviderSource::Text(text) => return Some(escape_text(&text).into_owned()),
+          SlotProviderSource::Text(text) => return Some(text),
           SlotProviderSource::Event(event_name) => {
             let Some(handle) = slot.and_then(|s| s.get()) else {
               continue;
             };
             if let Ok(text) = handle.call_service_typed::<(&str, &[u8]), String>(SERVICE_SSR, &event_name, &(slot_name, props)).await {
-              return Some(escape_text(&text).into_owned());
+              return Some(text);
             }
           }
         }
       }
       None
+    }
+
+    pub async fn render_slot(&self, slot_name: &str, props: &[u8]) -> Option<String> {
+      self.render_slot_raw(slot_name, props).await.map(|text| escape_text(&text).into_owned())
     }
   }
 
@@ -1582,8 +1548,8 @@ pub mod ssr {
           }
           "render_fragment" => {
             let req: RenderFragmentRequest = decode_rpc(&payload)?;
-            let body = match bridge.render_slot(&req.fragment, &req.props).await {
-              Some(escaped) => SsrFragmentBody::Markup(escaped),
+            let body = match bridge.render_slot_raw(&req.fragment, &req.props).await {
+              Some(text) => SsrFragmentBody::Nodes(vec![SsrHtmlNode::Text(text)]),
               None => SsrFragmentBody::Text(req.path.clone()),
             };
             let head = bridge.collect_head_elements(&req.path, &req.fragment).await;

@@ -621,7 +621,12 @@ async fn ssr_bridge_quota_priority_disposal_dead_handle_fallback_and_missing_tem
   let rendered = bridge.render_slot("sidebar", &[]).await.expect("slot must render");
   assert_eq!(rendered, "&lt;b&gt;winner&lt;/b&gt;");
 
-  // 4. render_fragment fallback returns raw unescaped path so downstream cordis-ssr escapes once.
+  // 4. render_fragment returns typed HtmlNode tree for matched slot and raw unescaped path on fallback.
+  let matched_req = encode_postcard(&RenderFragmentRequest { path: "/docs".into(), fragment: "sidebar".into(), props: vec![] }).unwrap();
+  let matched_raw = rpc.call_with_context(&WasmRpcCallerContext::host(), "render_fragment", matched_req).await.expect("render_fragment matched");
+  let matched_resp: RenderFragmentResponse = decode_postcard(&matched_raw).unwrap();
+  assert_eq!(matched_resp.body, SsrFragmentBody::Nodes(vec![cordis_package_wasm::SsrHtmlNode::Text("<b>winner</b>".into())]));
+
   let frag_req = encode_postcard(&RenderFragmentRequest { path: "/docs?a=1&b=<tag>".into(), fragment: "unknown-slot".into(), props: vec![] }).unwrap();
   let frag_raw = rpc.call_with_context(&WasmRpcCallerContext::host(), "render_fragment", frag_req).await.expect("render_fragment");
   let frag_resp: RenderFragmentResponse = decode_postcard(&frag_raw).unwrap();

@@ -579,17 +579,7 @@ pub mod builtin_registry {
       head.register_async_fn(move |info| {
         let br = hook_br.clone();
         let (path, title) = (info.path.clone(), info.title.clone());
-        async move {
-          br.collect_head_elements(&path, &title)
-            .await
-            .into_iter()
-            .map(|el| match el {
-              wasm::SsrHeadElement::Meta { name, content } => cordis_ssr::h("meta").attr("name", name).attr("content", content),
-              wasm::SsrHeadElement::Link { rel, href } => cordis_ssr::h("link").attr("rel", rel).attr("href", href),
-              wasm::SsrHeadElement::Style(css) => cordis_ssr::style(css),
-            })
-            .collect()
-        }
+        async move { br.collect_head_elements(&path, &title).await.into_iter().map(cordis_ssr::IntoHtmlExt::into_html).collect() }
       });
       pn(&ctx, "std:ssr", head)?;
       pn(&ctx, SSR_BRIDGE_SERVICE, br.clone())?;
@@ -639,7 +629,7 @@ mod runtime {
   use cordis_fs::{Fs, LocalFs, MountGuard, WatchFilter, WatchOptions, Watcher};
   use cordis_integrity::{IntegrityLedger, MlDsa65PublicKey};
   use cordis_logger::{ConsoleExporter, ExporterConfig, FileExporter, FileExporterConfig, Logger, LoggerService, RotationPolicy};
-  use cordis_package_wasm::{WasmConfigFieldType, WasmPluginLoader, WasmPluginManifest, WasmResourceLimits, WasmTrustPolicy, WasmTrustStore, WasmWasiStdioMode};
+  use cordis_package_wasm::{WasmPluginLoader, WasmPluginManifest, WasmResourceLimits, WasmTrustPolicy, WasmTrustStore, WasmWasiStdioMode};
   use cordis_spec::ConfigValue;
   use tokio::net::UnixStream;
   use tokio::sync::mpsc;
@@ -744,19 +734,6 @@ mod runtime {
     ConfigValue::Array(items.into_iter().map(|s| ConfigValue::String(s.clone())).collect())
   }
 
-  fn field_type_str(ty: WasmConfigFieldType) -> &'static str {
-    match ty {
-      WasmConfigFieldType::String => "string",
-      WasmConfigFieldType::Int => "int",
-      WasmConfigFieldType::Float => "float",
-      WasmConfigFieldType::Number => "number",
-      WasmConfigFieldType::Bool => "bool",
-      WasmConfigFieldType::Array => "array",
-      WasmConfigFieldType::Object => "object",
-      WasmConfigFieldType::Any => "any",
-    }
-  }
-
   fn append_manifest_fields(m: &WasmPluginManifest, fields: &mut Vec<(String, ConfigValue)>, inject_set: &mut Vec<String>) {
     let mut sorted_inject: Vec<&String> = m.inject.iter().collect();
     sorted_inject.sort();
@@ -828,8 +805,7 @@ mod runtime {
         .fields
         .iter()
         .map(|(name, f)| {
-          let mut spec =
-            vec![("type".into(), ConfigValue::String(field_type_str(f.field_type).into())), ("required".into(), ConfigValue::Bool(f.required)), ("secret".into(), ConfigValue::Bool(f.secret))];
+          let mut spec = vec![("type".into(), ConfigValue::String(f.field_type.as_str().into())), ("required".into(), ConfigValue::Bool(f.required)), ("secret".into(), ConfigValue::Bool(f.secret))];
           if let Some(ref def) = f.default {
             spec.push(("default".into(), def.clone()));
           }

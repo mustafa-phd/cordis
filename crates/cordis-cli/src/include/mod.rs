@@ -1438,23 +1438,10 @@ mod wasm {
       }
     }
 
-    fn parse_field_type(raw: &str) -> Result<WasmConfigFieldType, String> {
-      match raw.trim().to_ascii_lowercase().as_str() {
-        "string" | "str" => Ok(WasmConfigFieldType::String),
-        "int" | "integer" | "i64" => Ok(WasmConfigFieldType::Int),
-        "float" | "f64" => Ok(WasmConfigFieldType::Float),
-        "number" | "num" => Ok(WasmConfigFieldType::Number),
-        "bool" | "boolean" => Ok(WasmConfigFieldType::Bool),
-        "array" | "list" => Ok(WasmConfigFieldType::Array),
-        "object" | "map" => Ok(WasmConfigFieldType::Object),
-        "any" => Ok(WasmConfigFieldType::Any),
-        other => Err(format!("unknown config_schema field type `{other}`")),
-      }
-    }
-
     fn parse_config_field_schema(val: &ConfigValue) -> Result<WasmConfigFieldSchema, String> {
+      let parse_ty = |s: &str| WasmConfigFieldType::parse(s).ok_or_else(|| format!("unknown config_schema field type `{}`", s.trim().to_ascii_lowercase()));
       match val {
-        ConfigValue::String(s) => Ok(WasmConfigFieldSchema::optional(parse_field_type(s)?)),
+        ConfigValue::String(s) => Ok(WasmConfigFieldSchema::optional(parse_ty(s)?)),
         ConfigValue::Object(entries) => {
           let mut field_type = None;
           let mut required = false;
@@ -1464,7 +1451,7 @@ mod wasm {
             match k.as_str() {
               "type" => {
                 let ConfigValue::String(s) = v else { return Err("config_schema field `type` must be a string".into()) };
-                field_type = Some(parse_field_type(s)?);
+                field_type = Some(parse_ty(s)?);
               }
               "required" => {
                 let ConfigValue::Bool(b) = v else { return Err("config_schema field `required` must be a boolean".into()) };
