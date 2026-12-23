@@ -1002,6 +1002,25 @@ impl Response {
     lock(&self.inner).0.headers.append(n, v);
     self
   }
+  #[cfg(all(not(target_arch = "wasm32"), feature = "static-files"))]
+  pub(crate) fn append_vary_accept_encoding(&self) {
+    let mut g = lock(&self.inner);
+    let has_ae = g.0.headers.inner.get_all("vary").filter_map(|v| v.to_str().ok()).any(|v| v.split(',').any(|p| p.trim() == "*" || p.trim().eq_ignore_ascii_case("accept-encoding")));
+    if !has_ae {
+      g.0.headers.append_str("vary", "Accept-Encoding");
+    }
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  fn reset_for_error(&self) {
+    let mut g = lock(&self.inner);
+    g.1 = false;
+    g.0.status = 200;
+    g.0.status_text = None;
+    g.0.body = FinalizedBody::Empty;
+    for h in ["content-type", "content-length", "content-encoding", "content-range", "etag", "last-modified"] {
+      g.0.headers.delete(h);
+    }
+  }
   pub fn is_finalized(&self) -> bool {
     lock(&self.inner).1
   }
@@ -2960,12 +2979,13 @@ pub mod server {
     B: AsRef<[u8]> + Send + 'static,
     S: futures_util::Stream<Item = Res<B>> + Unpin + Send + 'static,
   {
-    match select_compression(comp, status, ae, headers, None) {
+    let len = content_length.or(hdr_cl);
+    match select_compression(comp, status, ae, headers, len) {
       Some(e) => {
         apply_compression_headers(headers, e);
         FinalizedBody::NativeStream { stream: Mutex::new(compress_stream_to_native(e, into_inner(stream))), content_length: None }
       }
-      None => wrap(stream, content_length.or(hdr_cl)),
+      None => wrap(stream, len),
     }
   }
 
@@ -3149,6 +3169,7 @@ pub mod server {
   }
 
   async fn handle_error(state: &Arc<ServerState>, req: &Request, res: &Response, err: ServerError) {
+    res.reset_for_error();
     if state.ctx.has_hooks_of::<ServerErrorEvent>() {
       let p = Arc::new(ServerErrorPayload { error: err.clone(), req: req.clone(), res: res.clone() });
       let _ = state.ctx.events().cascade_async::<ServerErrorEvent, _>(p, || Box::pin(async { Ok(Ok(())) })).await;

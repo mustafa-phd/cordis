@@ -2022,3 +2022,127 @@ mod ssr {
     ctx.fiber().dispose().await.unwrap();
   }
 }
+
+#[cfg(feature = "compression")]
+#[tokio::test]
+async fn stream_compression_respects_threshold_for_sized_streams_and_static_files() {
+  let ctx = Context::new();
+  let cfg = ServerConfig { compression: CompressionConfig { enabled: true, threshold: 64, ..CompressionConfig::default() }, ..ServerConfig::default() };
+  let server = start_server(&ctx, cfg).await;
+
+  let below = "a".repeat(32);
+  let at = "b".repeat(64);
+  let above = "c".repeat(128);
+
+  // Explicit FinalizedBody::Stream content_length: below, at, and above threshold
+  for (path, payload) in [("/explicit-below", below.clone()), ("/explicit-at", at.clone()), ("/explicit-above", above.clone())] {
+    server
+      .get(
+        &ctx,
+        path,
+        Arc::new(move |_, _, _| {
+          let data = payload.clone();
+          Box::pin(async move {
+            let len = data.len() as u64;
+            let mut headers = Headers::new();
+            headers.set("content-type", "text/plain; charset=utf-8");
+            let s = Box::pin(stream::iter(vec![Ok::<_, ServerError>(Bytes::from(data))]));
+            Ok(Some(HttpResponseData { status: 200, status_text: None, headers, body: FinalizedBody::Stream { stream: std::sync::Mutex::new(s), content_length: Some(len) }, force_close: false }))
+          })
+        }),
+        RouteOptions::new(),
+      )
+      .unwrap();
+  }
+
+  // Header Content-Length with Response::stream: below, at, and above threshold
+  for (path, payload) in [("/header-below", below.clone()), ("/header-at", at.clone()), ("/header-above", above.clone())] {
+    server
+      .get(
+        &ctx,
+        path,
+        Arc::new(move |_, res, _| {
+          let data = payload.clone();
+          Box::pin(async move {
+            res
+              .set_header("content-type", "text/plain; charset=utf-8")
+              .set_header("content-length", data.len().to_string())
+              .stream(Box::pin(stream::iter(vec![Ok::<_, ServerError>(Bytes::from(data))])));
+            Ok(None)
+          })
+        }),
+        RouteOptions::new(),
+      )
+      .unwrap();
+  }
+
+  // Unknown-length stream (no explicit content_length and no Content-Length header) still compresses
+  let unknown = below.clone();
+  server
+    .get(
+      &ctx,
+      "/unknown-len",
+      Arc::new(move |_, res, _| {
+        let data = unknown.clone();
+        Box::pin(async move {
+          res.set_header("content-type", "text/plain; charset=utf-8").stream(Box::pin(stream::iter(vec![Ok::<_, ServerError>(Bytes::from(data))])));
+          Ok(None)
+        })
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+
+  for path in ["/explicit-below", "/header-below"] {
+    let r = send(&server, TestRequest::get(path).header("accept-encoding", "gzip")).await;
+    assert_eq!(r.status(), 200);
+    assert!(r.headers().get("content-encoding").is_none(), "{path} below threshold must not be compressed");
+    assert_eq!(r.headers().get("content-length").as_deref(), Some("32"), "{path} must preserve Content-Length");
+    assert_eq!(r.text(), below);
+  }
+
+  for (path, expected) in [("/explicit-at", &at), ("/explicit-above", &above), ("/header-at", &at), ("/header-above", &above), ("/unknown-len", &below)] {
+    let r = send(&server, TestRequest::get(path).header("accept-encoding", "gzip")).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers().get("content-encoding").as_deref(), Some("gzip"), "{path} should be gzip-compressed");
+    let raw = decompress_all(CompressionEncoding::Gzip, r.body());
+    assert_eq!(String::from_utf8(raw).unwrap(), *expected);
+  }
+
+  ctx.fiber().dispose().await.unwrap();
+
+  // Small static files under default CompressionConfig (1024-byte threshold) stay uncompressed
+  #[cfg(feature = "static-files")]
+  {
+    use crate::common::TempDirGuard;
+    use cordis_fs::{Fs, LocalFs};
+    use cordis_server::static_files::{self, StaticConfig};
+
+    let tmp = TempDirGuard::new("cordis-stream-comp-static");
+    let small_body = "x".repeat(100);
+    let large_body = "y".repeat(2048);
+    std::fs::write(tmp.path().join("small.txt"), &small_body).unwrap();
+    std::fs::write(tmp.path().join("large.txt"), &large_body).unwrap();
+
+    let ctx = Context::new();
+    let fs = Fs::new();
+    let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+    ctx.provide(Arc::new(fs)).unwrap();
+    let server = start_server(&ctx, ServerConfig::default()).await;
+    static_files::register(&ctx, StaticConfig { root: tmp.path().to_string_lossy().into_owned(), fallthrough: false, ..StaticConfig::default() }).unwrap();
+
+    let small_resp = send(&server, TestRequest::get("/small.txt").header("accept-encoding", "gzip")).await;
+    assert_eq!(small_resp.status(), 200);
+    assert!(small_resp.headers().get("content-encoding").is_none(), "small static file below 1024B threshold must not be compressed");
+    assert_eq!(small_resp.headers().get("content-length").as_deref(), Some("100"));
+    assert_eq!(small_resp.text(), small_body);
+
+    let large_resp = send(&server, TestRequest::get("/large.txt").header("accept-encoding", "gzip")).await;
+    assert_eq!(large_resp.status(), 200);
+    assert_eq!(large_resp.headers().get("content-encoding").as_deref(), Some("gzip"));
+    let decompressed = decompress_all(CompressionEncoding::Gzip, large_resp.body());
+    assert_eq!(String::from_utf8(decompressed).unwrap(), large_body);
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+}

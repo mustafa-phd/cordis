@@ -1040,3 +1040,115 @@ async fn static_files_spa_fallback_probes_index_for_directory_without_trailing_s
     ctx.fiber().dispose().await.unwrap();
   }
 }
+
+#[tokio::test]
+async fn static_files_precompressed_304_emits_vary_and_encoding_scoped_etags() {
+  let tmp = TempDirGuard::new("cordis-static-precomp-304");
+  let dir = tmp.path();
+  let raw_path = dir.join("app.js");
+  let br_path = dir.join("app.js.br");
+  let gz_path = dir.join("app.js.gz");
+  let plain_path = dir.join("plain.txt");
+
+  // Same byte length (10 bytes) and identical mtime to test ETag collision prevention across encodings
+  std::fs::write(&raw_path, b"raw-bytes!").unwrap();
+  std::fs::write(&br_path, b"br--bytes!").unwrap();
+  std::fs::write(&gz_path, b"gz--bytes!").unwrap();
+  std::fs::write(&plain_path, b"plain-only").unwrap();
+  let fixed_mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+  for p in [&raw_path, &br_path, &gz_path] {
+    std::fs::File::options().write(true).open(p).unwrap().set_modified(fixed_mtime).unwrap();
+  }
+
+  let ctx = Context::new();
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  ctx.provide(Arc::new(fs)).unwrap();
+  let server = start_server(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).await;
+  static_files::register(&ctx, StaticConfig { root: dir.to_string_lossy().into_owned(), precompressed: true, fallthrough: false, ..StaticConfig::default() }).unwrap();
+
+  // 1. Precompressed .br 200 -> encoding-scoped ETag, Content-Encoding, Vary: Accept-Encoding
+  let br200 = send(&server, TestRequest::get("/app.js").header("accept-encoding", "br")).await;
+  assert_eq!(br200.status, 200);
+  assert_eq!(br200.body(), b"br--bytes!");
+  assert_eq!(br200.headers().get("content-encoding").as_deref(), Some("br"));
+  assert_eq!(br200.headers().get("vary").as_deref(), Some("Accept-Encoding"));
+  let br_etag = br200.headers().get("etag").unwrap();
+  assert!(br_etag.ends_with("-br\""), "expected encoding-scoped br ETag, got {br_etag}");
+
+  // 2. Precompressed .br 304 -> preserves Content-Encoding, Vary: Accept-Encoding, and ETag
+  let br304 = send(&server, TestRequest::get("/app.js").header("accept-encoding", "br").header("if-none-match", &br_etag)).await;
+  assert_eq!(br304.status, 304);
+  assert!(br304.body().is_empty());
+  assert_eq!(br304.headers().get("content-encoding").as_deref(), Some("br"));
+  assert_eq!(br304.headers().get("vary").as_deref(), Some("Accept-Encoding"));
+  assert_eq!(br304.headers().get("etag").as_deref(), Some(br_etag.as_str()));
+
+  // 3. Precompressed .br 206 -> includes Content-Encoding and Vary: Accept-Encoding
+  let br206 = send(&server, TestRequest::get("/app.js").header("accept-encoding", "br").header("range", "bytes=0-3")).await;
+  assert_eq!(br206.status, 206);
+  assert_eq!(br206.body(), b"br--");
+  assert_eq!(br206.headers().get("content-encoding").as_deref(), Some("br"));
+  assert_eq!(br206.headers().get("vary").as_deref(), Some("Accept-Encoding"));
+
+  // 4. Uncompressed fallback under precompressed: true -> emits Vary: Accept-Encoding, distinct ETag
+  let raw200 = send(&server, TestRequest::get("/app.js")).await;
+  assert_eq!(raw200.status, 200);
+  assert_eq!(raw200.body(), b"raw-bytes!");
+  assert!(raw200.headers().get("content-encoding").is_none());
+  assert_eq!(raw200.headers().get("vary").as_deref(), Some("Accept-Encoding"));
+  let raw_etag = raw200.headers().get("etag").unwrap();
+  assert_ne!(raw_etag, br_etag, "same-size raw and .br variants must have distinct ETags");
+
+  let raw304 = send(&server, TestRequest::get("/app.js").header("if-none-match", &raw_etag)).await;
+  assert_eq!(raw304.status, 304);
+  assert!(raw304.headers().get("content-encoding").is_none());
+  assert_eq!(raw304.headers().get("vary").as_deref(), Some("Accept-Encoding"));
+
+  // 5. Sending raw ETag with Accept-Encoding: br must return 200 OK with .br variant, not a false 304
+  let cross = send(&server, TestRequest::get("/app.js").header("accept-encoding", "br").header("if-none-match", &raw_etag)).await;
+  assert_eq!(cross.status, 200);
+  assert_eq!(cross.headers().get("content-encoding").as_deref(), Some("br"));
+  assert_eq!(cross.body(), b"br--bytes!");
+
+  // 6. Precompressed .gz also gets its own distinct encoding-scoped ETag
+  let gz200 = send(&server, TestRequest::get("/app.js").header("accept-encoding", "gzip")).await;
+  assert_eq!(gz200.status, 200);
+  let gz_etag = gz200.headers().get("etag").unwrap();
+  assert!(gz_etag.ends_with("-gzip\""), "expected encoding-scoped gzip ETag, got {gz_etag}");
+  assert_ne!(gz_etag, br_etag);
+  assert_ne!(gz_etag, raw_etag);
+
+  // 7. File with no precompressed sibling still emits Vary: Accept-Encoding on 200 and 304 when precompressed: true
+  let plain200 = send(&server, TestRequest::get("/plain.txt")).await;
+  assert_eq!(plain200.status, 200);
+  assert_eq!(plain200.headers().get("vary").as_deref(), Some("Accept-Encoding"));
+  let plain_etag = plain200.headers().get("etag").unwrap();
+  let plain304 = send(&server, TestRequest::get("/plain.txt").header("if-none-match", &plain_etag)).await;
+  assert_eq!(plain304.status, 304);
+  assert_eq!(plain304.headers().get("vary").as_deref(), Some("Accept-Encoding"));
+
+  ctx.fiber().dispose().await.unwrap();
+
+  // 8. Vary deduplication when cfg.headers already sets Vary: Accept-Encoding or Vary: *
+  for custom_vary in ["Accept-Encoding", "*"] {
+    let ctx = Context::new();
+    let fs = Fs::new();
+    let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+    ctx.provide(Arc::new(fs)).unwrap();
+    let server = start_server(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).await;
+    let mut headers = std::collections::BTreeMap::new();
+    headers.insert("vary".into(), custom_vary.into());
+    static_files::register(&ctx, StaticConfig { root: dir.to_string_lossy().into_owned(), precompressed: true, headers, fallthrough: false, ..StaticConfig::default() }).unwrap();
+
+    let r200 = send(&server, TestRequest::get("/app.js").header("accept-encoding", "br")).await;
+    assert_eq!(r200.status, 200);
+    assert_eq!(r200.headers().get("vary").as_deref(), Some(custom_vary));
+    let etag = r200.headers().get("etag").unwrap();
+    let r304 = send(&server, TestRequest::get("/app.js").header("accept-encoding", "br").header("if-none-match", &etag)).await;
+    assert_eq!(r304.status, 304);
+    assert_eq!(r304.headers().get("vary").as_deref(), Some(custom_vary));
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+}

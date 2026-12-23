@@ -1242,7 +1242,7 @@ pub mod middleware {
       RedirectDir,
     }
     #[cfg(not(target_arch = "wasm32"))]
-    fn apply_common_headers(res: &Response, cfg: &StaticConfig, etag: Option<&str>, last_mod: Option<&str>) {
+    fn apply_common_headers(res: &Response, cfg: &StaticConfig, etag: Option<&str>, last_mod: Option<&str>, pre: Option<&'static str>) {
       if let Some(e) = etag {
         res.set_header_str("etag", e);
       }
@@ -1255,6 +1255,12 @@ pub mod middleware {
       }
       for (k, v) in &cfg.headers {
         res.set_header_str(k, v);
+      }
+      if let Some(enc) = pre {
+        res.set_header_str("content-encoding", enc);
+      }
+      if cfg.precompressed {
+        res.append_vary_accept_encoding();
       }
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -1327,10 +1333,13 @@ pub mod middleware {
           }
           Err(e) => return map_fs_error(e.code, st.cfg.fallthrough, next).await,
         };
-        let etag = st.cfg.etag.then(|| format!("W/\"{:x}-{:x}\"", s.size, s.mtime_ms.max(0) as u64));
+        let etag = st.cfg.etag.then(|| match pre {
+          Some(enc) => format!("W/\"{:x}-{:x}-{enc}\"", s.size, s.mtime_ms.max(0) as u64),
+          None => format!("W/\"{:x}-{:x}\"", s.size, s.mtime_ms.max(0) as u64),
+        });
         let last_mod = (st.cfg.last_modified && s.mtime_ms >= 0).then(|| format_http_date((s.mtime_ms / 1000) as u64)).flatten();
         if is_fresh(req.headers(), etag.as_deref(), Some(s.mtime_ms)) {
-          apply_common_headers(&res, &st.cfg, etag.as_deref(), last_mod.as_deref());
+          apply_common_headers(&res, &st.cfg, etag.as_deref(), last_mod.as_deref(), pre);
           res.status(304).bytes(Vec::new());
           return Ok(None);
         }
@@ -1370,11 +1379,8 @@ pub mod middleware {
           Err(e) => return map_fs_error(e.code, st.cfg.fallthrough, next).await,
         }
       };
-      apply_common_headers(&res, &st.cfg, etag.as_deref(), last_mod.as_deref());
+      apply_common_headers(&res, &st.cfg, etag.as_deref(), last_mod.as_deref(), pre);
       res.set_header_str("content-type", mime_type_for_path(logical.path()));
-      if let Some(enc) = pre {
-        res.set_header_str("content-encoding", enc).append_header("vary", "Accept-Encoding");
-      }
       if st.cfg.accept_ranges {
         res.set_header_str("accept-ranges", "bytes");
       }
