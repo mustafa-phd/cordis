@@ -5,7 +5,10 @@ use std::sync::Arc;
 
 use cordis_core::codec::encode_postcard;
 use cordis_integrity::{Blake3Hash, Blake3Hasher, blake3_hash};
-use cordis_ssr::{ClientDirective, escape_attr, escape_style, is_event_handler_attr, is_srcdoc_attr, is_srcset_attr, is_url_attr, is_void_tag, sanitize_srcset_attr, sanitize_url_attr};
+use cordis_ssr::{
+  ClientDirective, escape_attr, escape_style, find_raw_tag_close, is_event_handler_attr, is_srcdoc_attr, is_srcset_attr, is_url_attr, is_void_tag, sanitize_srcset_attr, sanitize_url_attr,
+  scan_close_tag, scan_html_attr, scan_html_comment, scan_markup_decl, scan_tag_open,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, from_postcard_with_limits};
@@ -543,17 +546,25 @@ fn sink<'o>(ops: &'o mut Vec<IrOp>, slot_sink: Option<&'o mut HashMap<String, Ve
   slot_sink.map_or(ops, |m| m.entry(name.to_owned()).or_default())
 }
 fn has_scoped_style(body: &str) -> bool {
-  let (b, mut i) = (body.as_bytes(), 0);
-  while i + 6 < b.len() {
-    if b[i] == b'<' && body[i + 1..i + 6].eq_ignore_ascii_case("style") && is_raw_html_tag(&body[i + 1..i + 6]) && b.get(i + 6).is_some_and(|c| c.is_ascii_whitespace() || matches!(c, b'>' | b'/')) {
-      let end = body[i + 6..].find('>').map_or(b.len(), |n| i + 6 + n);
-      let hdr = &body[i + 6..end];
-      if !hdr.contains("is:global") && !hdr.contains("is:inline") {
+  let mut r = body;
+  while let Some(lt) = r.find('<') {
+    r = &r[lt + 1..];
+    if r.len() >= 5 && r.as_bytes()[..5].eq_ignore_ascii_case(b"style") && is_raw_html_tag(&r[..5]) && r.as_bytes().get(5).is_some_and(|c| c.is_ascii_whitespace() || matches!(c, b'>' | b'/')) {
+      let (hdr, rest) = scan_tag_open(&r[5..]).map_or((&r[5..], ""), |(h, t, _)| (h, t));
+      let mut s = hdr;
+      let mut skip = false;
+      while let Some((name, _, next)) = scan_html_attr(s) {
+        if name == "is:global" || name == "is:inline" {
+          skip = true;
+          break;
+        }
+        s = next;
+      }
+      if !skip {
         return true;
       }
-      i = end;
+      r = rest;
     }
-    i += 1;
   }
   false
 }
@@ -803,19 +814,10 @@ impl<'a> Parser<'a> {
     r
   }
   fn eat_close(&mut self, tag: &str) -> bool {
-    let save = self.i;
-    if !self.at(b"</") {
-      return false;
-    }
-    self.i += 2;
-    self.ws();
-    let name = self.take(|c| !c.is_ascii_whitespace() && c != b'>');
-    self.ws();
-    if self.b.get(self.i) == Some(&b'>') && name.eq_ignore_ascii_case(tag) {
-      self.i += 1;
+    if let Some(len) = scan_close_tag(&self.src[self.i..], tag) {
+      self.i += len;
       true
     } else {
-      self.i = save;
       false
     }
   }
@@ -929,14 +931,12 @@ impl<'a> Parser<'a> {
         }
         self.braced(sink(&mut ops, slot_sink.as_deref_mut(), DEFAULT_SLOT))?;
       } else if self.at(b"<!--") {
-        let st = self.i;
-        let end = self.src[st + 4..].find("-->").ok_or_else(|| pe("unclosed HTML comment", self.sp(st)))?;
-        self.i = st + end + 7;
+        let len = scan_html_comment(&self.src[self.i..]).ok_or_else(|| pe("unclosed HTML comment", self.sp(self.i)))?;
+        self.i += len;
       } else if self.at(b"<!") {
-        let st = self.i;
-        let end = self.src[st..].find('>').ok_or_else(|| pe("unclosed declaration", self.sp(st)))?;
-        Self::push(sink(&mut ops, slot_sink.as_deref_mut(), DEFAULT_SLOT), &self.src[st..=st + end]);
-        self.i = st + end + 1;
+        let len = scan_markup_decl(&self.src[self.i..]).ok_or_else(|| pe("unclosed declaration", self.sp(self.i)))?;
+        Self::push(sink(&mut ops, slot_sink.as_deref_mut(), DEFAULT_SLOT), &self.src[self.i..self.i + len]);
+        self.i += len;
       } else if self.b[self.i] == b'<' && self.b.get(self.i + 1).is_some_and(u8::is_ascii_alphabetic) {
         self.element(&mut ops, slot_sink.as_deref_mut())?;
       } else {
@@ -1217,31 +1217,10 @@ impl<'a> Parser<'a> {
     let body = if self_close {
       String::new()
     } else {
-      let (bst, tag_b, mut j, mut found) = (self.i, tag.as_bytes(), self.i, None);
-      let close_len = 2 + tag_b.len();
-      while j + close_len < self.b.len() {
-        let Some(rel) = self.b[j..].iter().position(|&c| c == b'<') else {
-          break;
-        };
-        j += rel;
-        if j + close_len >= self.b.len() {
-          break;
-        }
-        if self.b[j + 1] == b'/' && self.b[j + 2..j + close_len].eq_ignore_ascii_case(tag_b) {
-          let mut k = j + close_len;
-          while k < self.b.len() && self.b[k].is_ascii_whitespace() {
-            k += 1;
-          }
-          if self.b.get(k) == Some(&b'>') {
-            found = Some((j, k + 1));
-            break;
-          }
-        }
-        j += 1;
-      }
-      let (end, after) = found.ok_or_else(|| pe(format!("unclosed `<{tag}>`"), self.sp(open)))?;
-      self.i = after;
-      self.src[bst..end].to_owned()
+      let bst = self.i;
+      let (rel_end, rel_after) = find_raw_tag_close(&self.src[bst..], tag).ok_or_else(|| pe(format!("unclosed `<{tag}>`"), self.sp(open)))?;
+      self.i = bst + rel_after;
+      self.src[bst..bst + rel_end].to_owned()
     };
     if let Some((_, _, sp)) = dir_expr
       && !body.trim().is_empty()

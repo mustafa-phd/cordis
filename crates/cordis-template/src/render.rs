@@ -237,41 +237,19 @@ impl Eval<'_> {
               }
               IrOp::StyleExpr(e) => {
                 let v = eval_script_val(e, env, frames, &self.ctx.hosts, self.budget)?;
-                let sp = e.first_span();
-                match v.as_tv() {
-                  Some(TemplateValue::Null) => {}
-                  Some(TemplateValue::Bool(b)) => {
-                    out.push(if *b { "true" } else { "false" });
-                    lt = false;
-                  }
-                  Some(TemplateValue::Int(n)) => {
-                    let _ = write!(out.buf(), "{n}");
-                    lt = false;
-                  }
-                  Some(TemplateValue::Float(fl)) => {
-                    let _ = write!(out.buf(), "{fl}");
-                    lt = false;
-                  }
-                  Some(TemplateValue::String(s)) if !s.is_empty() => {
-                    self.budget.charge_alloc(s.len(), sp)?;
+                let mut wrote_str = false;
+                write_val(&v, self.budget, e.first_span(), out, |s, k| {
+                  if !s.is_empty() {
                     if lt && s.starts_with('/') {
-                      out.push("\\");
+                      k.push("\\");
                     }
-                    out.esc(s, write_escaped_style);
+                    k.esc(s, write_escaped_style);
                     lt = s.ends_with('<');
+                    wrote_str = true;
                   }
-                  Some(TemplateValue::String(_)) => {}
-                  _ => {
-                    let s = v.to_json_string();
-                    if !s.is_empty() {
-                      self.budget.charge_alloc(s.len(), sp)?;
-                      if lt && s.starts_with('/') {
-                        out.push("\\");
-                      }
-                      out.esc(&s, write_escaped_style);
-                      lt = s.ends_with('<');
-                    }
-                  }
+                })?;
+                if !wrote_str && !matches!(v.as_tv(), Some(TemplateValue::Null | TemplateValue::String(_))) {
+                  lt = false;
                 }
               }
               o => {
@@ -497,7 +475,14 @@ mod server_impl {
 
   type PropsFn = Arc<dyn Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync>;
   type PageFn = Arc<dyn Fn(&Request) -> PageInfo + Send + Sync>;
+  type PagePropsFn = Arc<dyn Fn(&Request) -> (PageInfo, HashMap<String, TemplateValue>) + Send + Sync>;
   type ContextFn = Arc<dyn Fn(&Request, RenderContext) -> RenderContext + Send + Sync>;
+
+  #[derive(Clone)]
+  enum HeadSource {
+    Page(PageFn),
+    PageAndProps(PagePropsFn),
+  }
 
   fn resolve(ctx: &CordisContext) -> Result<(Scoped<Server>, Scoped<TemplateService>), TemplateError> {
     let s = ctx.get_service::<Server>().ok_or_else(|| TemplateError::Render("cordis-server `Server` service is not registered on Context".into()))?;
@@ -540,22 +525,7 @@ mod server_impl {
   where
     F: Fn(&Request) -> (PageInfo, HashMap<String, TemplateValue>) + Send + Sync + 'static,
   {
-    let (server, templates) = resolve(ctx)?;
-    let (tid, f) = (Arc::<str>::from(template_id.into()), Arc::new(page_props_fn));
-    let h: HttpMiddleware = Arc::new(move |req, res, _| {
-      let (t, id, hd, f) = (templates.clone(), Arc::clone(&tid), Arc::clone(&head), Arc::clone(&f));
-      Box::pin(async move {
-        let tpl = get_404(&t, id.as_ref())?;
-        let (page, props) = f(&req);
-        let rc = t.render_context();
-        let body = render_to_ssr_html(&tpl, &props, &rc).map_err(map_err)?;
-        let started = std::time::Instant::now();
-        let doc = hd.document_async_with_options(lang, &page, super::h("body").child(body), &rc.options).await.map_err(|e| map_err(map_ssr_err(e)))?;
-        res.set_html_stream_with_options(doc, remaining_options(&rc.options, started));
-        Ok(None)
-      })
-    });
-    server.get(ctx, path, h, RouteOptions::new()).map_err(|e| TemplateError::Render(e.to_string()))
+    TemplateStreamRouteBuilder::new(path, template_id).with_head_and_props(lang, head, page_props_fn).mount(ctx)
   }
   pub fn mount_template_stream_route_with_context<P, C>(
     ctx: &CordisContext, path: impl Into<RoutePath>, template_id: impl Into<String>, props_fn: P, context_fn: C,
@@ -572,7 +542,7 @@ mod server_impl {
     template_id: String,
     props_fn: PropsFn,
     context_fn: Option<ContextFn>,
-    head: Option<(&'static str, Arc<RenderHead>, PageFn)>,
+    head: Option<(&'static str, Arc<RenderHead>, HeadSource)>,
     route_options: RouteOptions,
   }
   impl TemplateStreamRouteBuilder {
@@ -601,7 +571,14 @@ mod server_impl {
     where
       F: Fn(&Request) -> PageInfo + Send + Sync + 'static,
     {
-      self.head = Some((lang, head, Arc::new(f)));
+      self.head = Some((lang, head, HeadSource::Page(Arc::new(f))));
+      self
+    }
+    fn with_head_and_props<F>(mut self, lang: &'static str, head: Arc<RenderHead>, f: F) -> Self
+    where
+      F: Fn(&Request) -> (PageInfo, HashMap<String, TemplateValue>) + Send + Sync + 'static,
+    {
+      self.head = Some((lang, head, HeadSource::PageAndProps(Arc::new(f))));
       self
     }
     pub fn mount(self, ctx: &CordisContext) -> Result<Arc<HttpRoute>, TemplateError> {
@@ -609,10 +586,16 @@ mod server_impl {
       let (tid, pfn, cfn, hcfg) = (Arc::<str>::from(self.template_id), self.props_fn, self.context_fn, self.head);
       let h: HttpMiddleware = Arc::new(move |req: Request, res: Response, _: RouteNext| {
         let (t, id, pf, cf) = (templates.clone(), Arc::clone(&tid), Arc::clone(&pfn), cfn.as_ref().map(Arc::clone));
-        let hc = hcfg.as_ref().map(|(l, hd, pf)| (*l, Arc::clone(hd), Arc::clone(pf)));
+        let hc = hcfg.as_ref().map(|(l, hd, src)| (*l, Arc::clone(hd), src.clone()));
         Box::pin(async move {
           let tpl = get_404(&t, id.as_ref())?;
-          let props = pf(&req);
+          let (page_opt, props) = match &hc {
+            Some((_, _, HeadSource::PageAndProps(f))) => {
+              let (page, props) = f(&req);
+              (Some(page), props)
+            }
+            _ => (None, pf(&req)),
+          };
           let base = t.render_context();
           let rc = match cf {
             Some(f) => f(&req, base),
@@ -620,9 +603,14 @@ mod server_impl {
           };
           let body = render_to_ssr_html(&tpl, &props, &rc).map_err(map_err)?;
           let (html, opts) = match hc {
-            Some((l, hd, pf)) => {
+            Some((l, hd, src)) => {
+              let page = match (page_opt, src) {
+                (Some(p), _) => p,
+                (None, HeadSource::Page(pf)) => pf(&req),
+                (None, HeadSource::PageAndProps(_)) => unreachable!(),
+              };
               let started = std::time::Instant::now();
-              let doc = hd.document_async_with_options(l, &pf(&req), super::h("body").child(body), &rc.options).await.map_err(|e| map_err(map_ssr_err(e)))?;
+              let doc = hd.document_async_with_options(l, &page, super::h("body").child(body), &rc.options).await.map_err(|e| map_err(map_ssr_err(e)))?;
               (doc, remaining_options(&rc.options, started))
             }
             None => (body, rc.options),

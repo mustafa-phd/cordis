@@ -217,3 +217,35 @@ fn simd_escape_text_and_attr_edge_cases_and_lane_boundaries() {
   write_escaped_attr(&utf8, &mut out);
   assert_eq!(out, want_attr);
 }
+
+#[test]
+fn shared_html_scanning_helpers_handle_tags_attrs_comments_and_raw_close() {
+  use cordis_ssr::{find_raw_tag_close, scan_close_tag, scan_html_attr, scan_html_comment, scan_markup_decl, scan_tag_open};
+
+  // scan_tag_open skips '>' inside single and double quoted attribute values
+  assert_eq!(scan_tag_open("div data-x=\"a>b\" title='c/>d'>rest"), Some(("div data-x=\"a>b\" title='c/>d'", "rest", false)));
+  assert_eq!(scan_tag_open("img src=\"x\" />tail"), Some(("img src=\"x\" ", "tail", true)));
+  assert_eq!(scan_tag_open("div unclosed=\"x"), None);
+
+  // scan_html_comment & scan_markup_decl
+  assert_eq!(scan_html_comment("<!-- hello -->after"), Some(14));
+  assert_eq!(scan_html_comment("<!-- unclosed"), None);
+  assert_eq!(scan_markup_decl("<!DOCTYPE html>rest"), Some(15));
+  assert_eq!(scan_markup_decl("<![CDATA[a>b]]>rest"), Some(15));
+  assert_eq!(scan_markup_decl("<!unclosed"), None);
+
+  // scan_close_tag & find_raw_tag_close
+  assert_eq!(scan_close_tag("</STYLE \t>rest", "style"), Some(10));
+  assert_eq!(scan_close_tag("</stylex>", "style"), None);
+  assert_eq!(find_raw_tag_close("body { color: red; } </style >after", "style"), Some((21, 30)));
+  assert_eq!(find_raw_tag_close("body { content: '</div'; }", "style"), None);
+
+  // scan_html_attr
+  let mut attrs = Vec::new();
+  let mut s = " class=\"a b\" disabled data-id='42' is:global";
+  while let Some((k, v, rest)) = scan_html_attr(s) {
+    attrs.push((k, v));
+    s = rest;
+  }
+  assert_eq!(attrs, vec![("class", Some("a b")), ("disabled", None), ("data-id", Some("42")), ("is:global", None)]);
+}

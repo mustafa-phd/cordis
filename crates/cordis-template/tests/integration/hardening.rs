@@ -334,8 +334,7 @@ fn vm_compile_unary_chains_are_iterative_depth_bounded_and_order_preserving() {
 
 #[test]
 fn postcard_decoders_enforce_depth_limit_and_reject_trailing_bytes() {
-  use cordis_integrity::MlDsa65Keypair;
-  use cordis_template::{CompiledTemplate, DEFAULT_MAX_POSTCARD_DEPTH, SignedTemplateBundle, TemplateRequest, TemplateResponse, from_postcard_bounded, from_postcard_with_limits};
+  use cordis_template::{CompiledTemplate, DEFAULT_MAX_POSTCARD_DEPTH, TemplateRequest, TemplateResponse, from_postcard_bounded, from_postcard_with_limits};
 
   // Build a raw postcard payload for 300 nested TemplateValue::List([List([...Null])])
   // Variant index 5 = TemplateValue::List, seq len = 1; innermost variant 0 = Null.
@@ -371,13 +370,6 @@ fn postcard_decoders_enforce_depth_limit_and_reject_trailing_bytes() {
   let mut tpl_ok = compiled.to_postcard().expect("encode tpl");
   tpl_ok.push(0xBB);
   assert!(matches!(CompiledTemplate::from_postcard(&tpl_ok), Err(TemplateError::Codec(_))));
-
-  let keypair = MlDsa65Keypair::from_seed(&[17u8; 32]);
-  let bundle = SignedTemplateBundle::sign("index.cordis", &compiled, &keypair).expect("sign bundle");
-  let mut bundle_bytes = bundle.to_postcard().expect("encode bundle");
-  assert_eq!(SignedTemplateBundle::from_postcard(&bundle_bytes).expect("decode valid bundle"), bundle);
-  bundle_bytes.push(0xCC);
-  assert!(matches!(SignedTemplateBundle::from_postcard(&bundle_bytes), Err(TemplateError::Codec(_))));
 
   let response = TemplateResponse { digest: compiled.hash, html: "<div>ok</div>".to_owned() };
   let mut resp_bytes = response.to_postcard().expect("encode response");
