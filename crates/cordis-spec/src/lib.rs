@@ -8,7 +8,7 @@ pub mod schema;
 pub mod value {
   pub use crate::{ConfigObject, ConfigValue, PathSegment, deep_equal};
 }
-pub use schema::{CompiledSchema, Field, ObjectBuilder, Schema, SchemaError, SchemaType};
+pub use schema::{Field, ObjectBuilder, Schema, SchemaError, SchemaType};
 
 #[inline]
 fn hash_key(hasher: &DefaultHashBuilder, key: &str) -> u64 {
