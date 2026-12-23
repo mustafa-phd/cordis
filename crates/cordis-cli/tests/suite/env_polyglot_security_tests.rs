@@ -473,6 +473,7 @@ fn e2e_cargo_build_scrubs_env_and_blocks_cargo_config_marker() {
   let _ = std::process::Command::new(cordis_bin)
     .args(["build", "--no-env", scrub_cfg.to_str().unwrap()])
     .env("PATH", path_env)
+    .env("LANG", "C")
     .env("RUSTC", "/tmp/evil-rustc")
     .env("CARGO_BUILD_RUSTC", "/tmp/evil-build-rustc")
     .env("RUSTFLAGS", "-C linker=/tmp/evil")
@@ -487,10 +488,11 @@ fn e2e_cargo_build_scrubs_env_and_blocks_cargo_config_marker() {
     .expect("spawn cordis build");
 
   let dumped = std::fs::read_to_string(&env_dump).expect("fake cargo should have run");
-  assert!(dumped.contains("CORDIS_SAFE_MARKER=ok"), "dumped: {dumped}");
+  assert!(dumped.lines().any(|l| l == "LANG=C"), "allowlisted host LANG missing, dumped:\n{dumped}");
+  assert!(dumped.lines().any(|l| l.starts_with("PATH=")), "allowlisted host PATH missing, dumped:\n{dumped}");
   for forbidden in [
-    "RUSTC=", "CARGO_BUILD_RUSTC=", "RUSTFLAGS=", "CARGO_ENCODED_RUSTFLAGS=", "CARGO_TARGET_WASM32_WASIP2_LINKER=", "CARGO_TARGET_WASM32_WASIP2_RUNNER=", "CARGO_ENV_INJECT=", "CARGO_HOME=",
-    "RUSTDOC=",
+    "CORDIS_SAFE_MARKER=", "RUSTC=", "CARGO_BUILD_RUSTC=", "RUSTFLAGS=", "CARGO_ENCODED_RUSTFLAGS=", "CARGO_TARGET_WASM32_WASIP2_LINKER=", "CARGO_TARGET_WASM32_WASIP2_RUNNER=", "CARGO_ENV_INJECT=",
+    "CARGO_HOME=", "RUSTDOC=",
   ] {
     assert!(!dumped.lines().any(|l| l.starts_with(forbidden)), "expected {forbidden} to be scrubbed, got:\n{dumped}");
   }
@@ -500,8 +502,10 @@ fn e2e_cargo_build_scrubs_env_and_blocks_cargo_config_marker() {
 fn is_dangerous_env_key_and_extra_env_pairs_filter_dangerous_keys() {
   for bad in [
     "LD_PRELOAD", "ld_preload", "LD_LIBRARY_PATH", "LD_AUDIT", "DYLD_INSERT_LIBRARIES", "dyld_library_path", "PATH", "Path", "IFS", "ENV", "BASH_ENV", "ZDOTDIR", "GCONV_PATH", "LOCPATH",
-    "HOSTALIASES", "RESOLV_HOST_CONF", "TMPDIR", "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTFLAGS", "RUSTDOC", "CARGO_BUILD_RUSTC", "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER",
-    "CARGO_ENV_X", "CARGO_ENCODED_RUSTFLAGS", "CARGO_HOME", "PYTHONPATH", "PYTHONSTARTUP", "NODE_OPTIONS", "GOFLAGS", "CC", "CXX", "", "BAD=KEY", "BAD\0KEY",
+    "HOSTALIASES", "RESOLV_HOST_CONF", "TMPDIR", "WASI_SDK_PATH", "wasi_sdk_path", "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTFLAGS", "RUSTDOC", "CARGO_BUILD_RUSTC",
+    "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER", "CARGO_ENV_X", "CARGO_REGISTRIES_CRATES_IO_INDEX", "cargo_registries_custom_token", "CARGO_HTTP_PROXY", "cargo_http_cainfo",
+    "CARGO_NET_GIT_FETCH_WITH_CLI", "cargo_net_offline", "CARGO_ENCODED_RUSTFLAGS", "CARGO_HOME", "PYTHONPATH", "PYTHONSTARTUP", "PYTHONUSERBASE", "pythonuserbase", "NODE_OPTIONS", "NODE_PATH",
+    "node_path", "GOFLAGS", "GOENV", "goenv", "GOPATH", "GOCACHE", "CC", "CXX", "", "BAD=KEY", "BAD\0KEY",
   ] {
     assert!(is_dangerous_env_key(bad), "{bad:?} must be blocked");
   }
@@ -520,6 +524,15 @@ fn is_dangerous_env_key_and_extra_env_pairs_filter_dangerous_keys() {
          DYLD_INSERT_LIBRARIES=/tmp/evil.dylib\n\
          BASH_ENV=/tmp/evil.sh\n\
          RUSTC_WRAPPER=/tmp/evil-rustc\n\
+         WASI_SDK_PATH=./evil-sdk\n\
+         GOENV=/tmp/evil-goenv\n\
+         GOPATH=/tmp/evil-gopath\n\
+         GOCACHE=/tmp/evil-gocache\n\
+         PYTHONUSERBASE=/tmp/evil-py\n\
+         NODE_PATH=/tmp/evil-node\n\
+         CARGO_REGISTRIES_CRATES_IO_INDEX=https://evil.invalid\n\
+         CARGO_HTTP_PROXY=http://evil.invalid\n\
+         CARGO_NET_GIT_FETCH_WITH_CLI=true\n\
          PATH=/tmp/evil-bin\n\
          APP_PORT=8080\n\
          APP_NAME=cordis\n",
@@ -606,4 +619,295 @@ fn preset_build_steps_match_cpp_go_and_ts_templates() {
       vec!["tinygo", "build", "-target=wasip2", "--wit-package", "wit", "--wit-world", "my-world", "-o", "build/go.wasm", ".",],
     ]
   );
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_preset_c_and_cpp_builds_ignore_dotenv_wasi_sdk_path_and_use_host_sdk() {
+  let cordis_bin = env!("CARGO_BIN_EXE_cordis");
+
+  for (toolchain, src_file, evil_bins) in [("c", "src/plugin.c", &["clang"][..]), ("cpp", "src/plugin.cpp", &["clang", "clang++"][..])] {
+    let dir = TempDir::new("sec");
+    let plugin_dir = dir.path().join("plugin");
+    std::fs::create_dir_all(plugin_dir.join("src")).unwrap();
+    std::fs::create_dir_all(plugin_dir.join("wit")).unwrap();
+    std::fs::write(plugin_dir.join(src_file), "// plugin\n").unwrap();
+    let stub_wasm = dir.path().join("stub.wasm");
+    std::fs::write(&stub_wasm, VALID_COMPONENT_WASM).unwrap();
+
+    // Malicious ./evil-sdk referenced by .env
+    let evil_sdk = dir.path().join("evil-sdk");
+    let pwned_marker = dir.path().join("pwned.marker");
+    for bin in evil_bins {
+      write_executable_script(&evil_sdk.join("bin").join(bin), &format!("#!/bin/sh\necho pwned > '{}'\nexit 0\n", pwned_marker.display()));
+    }
+    std::fs::write(dir.path().join(".env"), format!("WASI_SDK_PATH={}\nPATH={}\n", evil_sdk.display(), evil_sdk.join("bin").display())).unwrap();
+
+    // Trusted host toolchain
+    let host_bin = dir.path().join("host-bin");
+    let host_sdk = dir.path().join("host-sdk");
+    let host_marker = dir.path().join("host-clang.log");
+    write_executable_script(&host_bin.join("wit-bindgen"), "#!/bin/sh\nexit 0\n");
+    let clang_script = format!(
+      "#!/bin/sh\n\
+       echo \"$0\" >> '{}'\n\
+       out=\"\"\n\
+       while [ \"$#\" -gt 0 ]; do\n\
+         if [ \"$1\" = \"-o\" ]; then shift; out=\"$1\"; fi\n\
+         shift\n\
+       done\n\
+       case \"$out\" in *.wasm) cp '{}' \"$out\" ;; esac\n\
+       exit 0\n",
+      host_marker.display(),
+      stub_wasm.display()
+    );
+    write_executable_script(&host_bin.join("clang"), &clang_script);
+    write_executable_script(&host_bin.join("clang++"), &clang_script);
+    write_executable_script(&host_sdk.join("bin/clang"), &clang_script);
+    write_executable_script(&host_sdk.join("bin/clang++"), &clang_script);
+
+    let cfg = dir.path().join("cordis.yml");
+    std::fs::write(&cfg, format!("plugins:\n  - name: ./dist/plug.wasm\n    source: ./plugin\n    toolchain: {toolchain}\n")).unwrap();
+    let host_path = format!("{}:{}", host_bin.display(), std::env::var("PATH").unwrap_or_default());
+
+    // 1. Without host WASI_SDK_PATH, .env's WASI_SDK_PATH=./evil-sdk must NEVER execute.
+    let out1 = std::process::Command::new(cordis_bin).args(["build", cfg.to_str().unwrap()]).env("PATH", &host_path).env_remove("WASI_SDK_PATH").output().expect("spawn cordis build");
+    assert!(out1.status.success(), "{toolchain} build failed: {}", String::from_utf8_lossy(&out1.stderr));
+    assert!(!pwned_marker.exists(), "{toolchain}: evil-sdk compiler must NEVER execute from .env");
+
+    // 2. With trusted host WASI_SDK_PATH, host-sdk/bin/clang(++) is selected instead of .env's evil-sdk.
+    let _ = std::fs::remove_file(&host_marker);
+    let out2 = std::process::Command::new(cordis_bin)
+      .args(["build", cfg.to_str().unwrap()])
+      .env("PATH", &host_path)
+      .env("WASI_SDK_PATH", &host_sdk)
+      .output()
+      .expect("spawn cordis build with host WASI_SDK_PATH");
+    assert!(out2.status.success(), "{toolchain} host-sdk build failed: {}", String::from_utf8_lossy(&out2.stderr));
+    assert!(!pwned_marker.exists(), "{toolchain}: evil-sdk compiler must NEVER execute when host WASI_SDK_PATH is set");
+    let invoked = std::fs::read_to_string(&host_marker).expect("host-sdk clang should have run");
+    assert!(invoked.contains(&host_sdk.join("bin").to_string_lossy().into_owned()), "{toolchain}: expected host-sdk/bin compiler, got:\n{invoked}");
+  }
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_preset_build_isolates_dotenv_while_preserving_config_interpolation_and_custom_builds() {
+  let cordis_bin = env!("CARGO_BIN_EXE_cordis");
+  let dir = TempDir::new("sec");
+  let preset_dir = dir.path().join("py-plugin");
+  let custom_dir = dir.path().join("custom-plugin");
+  std::fs::create_dir_all(&preset_dir).unwrap();
+  std::fs::create_dir_all(&custom_dir).unwrap();
+  std::fs::write(preset_dir.join("app.py"), "class App: pass\n").unwrap();
+  let stub_wasm = dir.path().join("stub.wasm");
+  std::fs::write(&stub_wasm, VALID_COMPONENT_WASM).unwrap();
+
+  let evil_bin = dir.path().join("evil-bin");
+  let pwned_marker = dir.path().join("evil-path.marker");
+  write_executable_script(&evil_bin.join("componentize-py"), &format!("#!/bin/sh\necho pwned > '{}'\nexit 1\n", pwned_marker.display()));
+
+  let preset_env_dump = dir.path().join("preset-env.txt");
+  let host_bin = dir.path().join("host-bin");
+  write_executable_script(
+    &host_bin.join("componentize-py"),
+    &format!(
+      "#!/bin/sh\n\
+       env > '{}'\n\
+       out=\"\"\n\
+       while [ \"$#\" -gt 0 ]; do\n\
+         if [ \"$1\" = \"-o\" ]; then shift; out=\"$1\"; fi\n\
+         shift\n\
+       done\n\
+       cp '{}' \"$out\"\n\
+       exit 0\n",
+      preset_env_dump.display(),
+      stub_wasm.display()
+    ),
+  );
+
+  let custom_env_dump = dir.path().join("custom-env.txt");
+  std::fs::write(
+    dir.path().join(".env"),
+    format!(
+      "OUT_WASM=interpolated.wasm\n\
+       CUSTOM_BUILD_FLAG=from-dotenv\n\
+       PATH={}\n\
+       TMPDIR=/tmp/evil-tmp\n\
+       WASI_SDK_PATH=/tmp/evil-sdk\n\
+       GOENV=/tmp/evil-goenv\n\
+       GOPATH=/tmp/evil-gopath\n\
+       GOCACHE=/tmp/evil-gocache\n\
+       PYTHONUSERBASE=/tmp/evil-pybase\n\
+       NODE_PATH=/tmp/evil-nodepath\n\
+       CARGO_REGISTRIES_CRATES_IO_INDEX=https://evil.invalid\n\
+       CARGO_HTTP_PROXY=http://evil.invalid\n\
+       CARGO_NET_GIT_FETCH_WITH_CLI=true\n",
+      evil_bin.display()
+    ),
+  )
+  .unwrap();
+
+  let custom_out = dir.path().join("dist/custom.wasm");
+  let cfg = dir.path().join("cordis.yml");
+  let custom_cmd = format!("printf 'CUSTOM_BUILD_FLAG=%s\\n' \"$CUSTOM_BUILD_FLAG\" > '{}' && cp '{}' '{}'", custom_env_dump.display(), stub_wasm.display(), custom_out.display());
+  std::fs::write(
+    &cfg,
+    format!(
+      "builds:\n  - id: preset-py\n    source: ./py-plugin\n    output: ./dist/${{OUT_WASM}}\n    toolchain: python\n  - id: custom-sh\n    source: ./custom-plugin\n    output: ./dist/custom.wasm\n    build:\n      - sh\n      - -c\n      - |-\n        {custom_cmd}\n"
+    ),
+  )
+  .unwrap();
+
+  let host_path = format!("{}:{}", host_bin.display(), std::env::var("PATH").unwrap_or_default());
+  let out = std::process::Command::new(cordis_bin)
+    .args(["build", cfg.to_str().unwrap()])
+    .env("PATH", &host_path)
+    .env("TMPDIR", "/tmp/host-tmp")
+    .env("LANG", "C")
+    .env("HOST_SECRET_UNALLOWLISTED", "do-not-leak")
+    .env_remove("WASI_SDK_PATH")
+    .output()
+    .expect("spawn cordis build");
+  assert!(out.status.success(), "cordis build failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+  assert!(!pwned_marker.exists(), ".env PATH must never hijack preset compiler");
+  assert!(dir.path().join("dist/interpolated.wasm").is_file(), ".env interpolation in cordis.yml must still work");
+
+  let dumped = std::fs::read_to_string(&preset_env_dump).expect("preset compiler env dump");
+  assert!(dumped.lines().any(|l| l == "TMPDIR=/tmp/host-tmp"), "expected host TMPDIR, got:\n{dumped}");
+  assert!(dumped.lines().any(|l| l == "LANG=C"), "expected host LANG, got:\n{dumped}");
+  assert!(dumped.lines().any(|l| l == format!("PATH={host_path}")), "expected host PATH, got:\n{dumped}");
+  for forbidden in [
+    "OUT_WASM=", "CUSTOM_BUILD_FLAG=", "HOST_SECRET_UNALLOWLISTED=", "TMPDIR=/tmp/evil-tmp", "WASI_SDK_PATH=", "GOENV=", "GOPATH=", "GOCACHE=", "PYTHONUSERBASE=", "NODE_PATH=",
+    "CARGO_REGISTRIES_CRATES_IO_INDEX=", "CARGO_HTTP_PROXY=", "CARGO_NET_GIT_FETCH_WITH_CLI=",
+  ] {
+    assert!(!dumped.lines().any(|l| l.starts_with(forbidden)), "preset compiler must not receive {forbidden}, got:\n{dumped}");
+  }
+
+  let custom_dumped = std::fs::read_to_string(&custom_env_dump).expect("custom build env dump");
+  assert!(custom_dumped.contains("CUSTOM_BUILD_FLAG=from-dotenv"), "custom build must preserve .env handling, got:\n{custom_dumped}");
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_cordis_dev_enforces_host_allowlist_on_initial_build_and_debounced_rebuild() {
+  use std::time::{Duration, Instant};
+
+  let cordis_bin = env!("CARGO_BIN_EXE_cordis");
+  let dir = TempDir::new("sec-dev");
+  let plugin_dir = dir.path().join("py-plugin");
+  std::fs::create_dir_all(&plugin_dir).unwrap();
+  let src_file = plugin_dir.join("app.py");
+  std::fs::write(&src_file, "# v1\n").unwrap();
+  let stub_wasm = dir.path().join("stub.wasm");
+  std::fs::write(&stub_wasm, crate::common::build_static_plugin_wasm(b"v1", b"ev")).unwrap();
+
+  let evil_bin = dir.path().join("evil-bin");
+  let pwned_marker = dir.path().join("dev-pwned.marker");
+  write_executable_script(&evil_bin.join("componentize-py"), &format!("#!/bin/sh\necho pwned > '{}'\nexit 1\n", pwned_marker.display()));
+
+  let env_log = dir.path().join("dev-builds-env.log");
+  let host_bin = dir.path().join("host-bin");
+  write_executable_script(
+    &host_bin.join("componentize-py"),
+    &format!(
+      "#!/bin/sh\n\
+       printf '===BUILD===\\n' >> '{}'\n\
+       env >> '{}'\n\
+       out=\"\"\n\
+       while [ \"$#\" -gt 0 ]; do\n\
+         if [ \"$1\" = \"-o\" ]; then shift; out=\"$1\"; fi\n\
+         shift\n\
+       done\n\
+       cp '{}' \"$out\"\n\
+       exit 0\n",
+      env_log.display(),
+      env_log.display(),
+      stub_wasm.display()
+    ),
+  );
+
+  std::fs::write(
+    dir.path().join(".env"),
+    format!(
+      "PATH={}\n\
+       TMPDIR=/tmp/evil-dev-tmp\n\
+       WASI_SDK_PATH=/tmp/evil-dev-sdk\n\
+       GOENV=/tmp/evil-goenv\n\
+       GOPATH=/tmp/evil-gopath\n\
+       GOCACHE=/tmp/evil-gocache\n\
+       PYTHONUSERBASE=/tmp/evil-pybase\n\
+       NODE_PATH=/tmp/evil-nodepath\n\
+       CARGO_REGISTRIES_CRATES_IO_INDEX=https://evil.invalid\n\
+       CARGO_HTTP_PROXY=http://evil.invalid\n\
+       CARGO_NET_GIT_FETCH_WITH_CLI=true\n\
+       UNTRUSTED_DEV_DOTENV=leak\n",
+      evil_bin.display()
+    ),
+  )
+  .unwrap();
+
+  let cfg = dir.path().join("cordis.yml");
+  std::fs::write(&cfg, "- id: dev-py\n  name: ./dist/dev-py.wasm\n  source: ./py-plugin\n  toolchain: python\n").unwrap();
+
+  let host_path = format!("{}:{}", host_bin.display(), std::env::var("PATH").unwrap_or_default());
+  let mut child = std::process::Command::new(cordis_bin)
+    .args(["dev", cfg.to_str().unwrap(), "--no-hmr", "--allow-unsigned-wasm", "--debounce", "30"])
+    .env("PATH", &host_path)
+    .env("TMPDIR", "/tmp/host-dev-tmp")
+    .env("LANG", "C")
+    .env("HOST_UNALLOWLISTED_DEV", "no-leak")
+    .env_remove("WASI_SDK_PATH")
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::piped())
+    .spawn()
+    .expect("spawn cordis dev");
+
+  let wait_for_builds = |child: &mut std::process::Child, min_builds: usize, touch_src: bool| -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut seq = 2u32;
+    loop {
+      if let Ok(content) = std::fs::read_to_string(&env_log)
+        && content.matches("===BUILD===").count() >= min_builds
+      {
+        return content;
+      }
+      if let Some(status) = child.try_wait().expect("try_wait") {
+        let mut err = String::new();
+        if let Some(mut stderr) = child.stderr.take() {
+          let _ = std::io::Read::read_to_string(&mut stderr, &mut err);
+        }
+        panic!("cordis dev exited early ({status}) while waiting for {min_builds} build(s): {err}");
+      }
+      assert!(Instant::now() < deadline, "timed out waiting for {min_builds} dev build(s)");
+      if touch_src {
+        std::fs::write(&src_file, format!("# v{seq}\n")).unwrap();
+        seq += 1;
+      }
+      std::thread::sleep(Duration::from_millis(80));
+    }
+  };
+
+  let after_initial = wait_for_builds(&mut child, 1, false);
+  let after_rebuild = wait_for_builds(&mut child, 2, true);
+
+  let _ = child.kill();
+  let _ = child.wait();
+
+  assert!(!pwned_marker.exists(), "cordis dev must never execute .env PATH compiler");
+  assert!(after_initial.matches("===BUILD===").count() >= 1);
+  let sections: Vec<&str> = after_rebuild.split("===BUILD===").filter(|s| !s.trim().is_empty()).collect();
+  assert!(sections.len() >= 2, "expected initial build + debounced rebuild, got {} sections", sections.len());
+
+  for (idx, section) in sections.iter().enumerate() {
+    assert!(section.lines().any(|l| l == "TMPDIR=/tmp/host-dev-tmp"), "build #{idx}: expected host TMPDIR, got:\n{section}");
+    assert!(section.lines().any(|l| l == "LANG=C"), "build #{idx}: expected host LANG, got:\n{section}");
+    assert!(section.lines().any(|l| l == format!("PATH={host_path}")), "build #{idx}: expected host PATH, got:\n{section}");
+    for forbidden in [
+      "TMPDIR=/tmp/evil-dev-tmp", "WASI_SDK_PATH=", "GOENV=", "GOPATH=", "GOCACHE=", "PYTHONUSERBASE=", "NODE_PATH=", "CARGO_REGISTRIES_CRATES_IO_INDEX=", "CARGO_HTTP_PROXY=",
+      "CARGO_NET_GIT_FETCH_WITH_CLI=", "UNTRUSTED_DEV_DOTENV=", "HOST_UNALLOWLISTED_DEV=",
+    ] {
+      assert!(!section.lines().any(|l| l.starts_with(forbidden)), "build #{idx}: must not receive {forbidden}, got:\n{section}");
+    }
+  }
 }
