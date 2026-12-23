@@ -10,7 +10,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use cordis_core::codec::encode_postcard;
+use cordis_integrity::codec::encode_postcard;
 use cordis_integrity::{Blake3Hash, Blake3Hasher};
 use cordis_ssr::{
   Html, HtmlStream, PageInfo, RenderHead, RenderOptions, SsrError, find_raw_tag_close, fragment, h, is_event_handler_attr, is_srcdoc_attr, is_srcset_attr, is_url_attr, is_void_tag, raw,

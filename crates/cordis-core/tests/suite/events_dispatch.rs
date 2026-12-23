@@ -1,9 +1,6 @@
 use crate::common::{noop_component, postcard_roundtrip, strings};
 use crate::define_event;
-#[cfg(not(target_arch = "wasm32"))]
-use cordis_core::lock::lock;
 use cordis_core::{AggregateError, AsyncCascadeMode, CascadeMode, Component, Context, CoreError, EffectOutput, EventKey, EventOptions, Inject, Service, SyncMode};
-use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -300,143 +297,6 @@ async fn event_downcast_failures_include_event_name_role_and_expected_type() {
 }
 
 // ---------------------------------------------------------------------------
-// Lazy codec & raw event unit tests
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-struct CountingPayload {
-  value: u32,
-  ser_calls: Arc<AtomicUsize>,
-}
-
-impl Serialize for CountingPayload {
-  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-    self.ser_calls.fetch_add(1, Ordering::SeqCst);
-    self.value.serialize(serializer)
-  }
-}
-
-impl<'de> Deserialize<'de> for CountingPayload {
-  fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-    Ok(Self { value: u32::deserialize(deserializer)?, ser_calls: Arc::new(AtomicUsize::new(0)) })
-  }
-}
-
-define_event!(CountingEvent, "test/counting", SyncMode, CountingPayload);
-
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct WireNote {
-  text: String,
-  code: u32,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-define_event!(WireNoteSyncEvent, "test/wire-note", SyncMode, WireNote);
-
-#[test]
-fn lazy_codec_zero_overhead_when_no_raw_listeners_and_single_encode_for_multiple_raw() {
-  let ctx = Context::new();
-  ctx.events().register_codec::<CountingEvent>();
-
-  let typed_hits = Arc::new(AtomicUsize::new(0));
-  let typed_hits_clone = Arc::clone(&typed_hits);
-  let _typed = ctx
-    .events()
-    .on::<CountingEvent, _>(
-      move |p| {
-        assert_eq!(p.value, 99);
-        typed_hits_clone.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-      },
-      EventOptions::default(),
-    )
-    .unwrap();
-
-  let ser_calls = Arc::new(AtomicUsize::new(0));
-  let payload = CountingPayload { value: 99, ser_calls: Arc::clone(&ser_calls) };
-  ctx.events().emit::<CountingEvent>(&payload).unwrap();
-  assert_eq!(typed_hits.load(Ordering::SeqCst), 1);
-  assert_eq!(ser_calls.load(Ordering::SeqCst), 0);
-
-  let raw_hits = Arc::new(AtomicUsize::new(0));
-  let attach_raw = || {
-    let rh = Arc::clone(&raw_hits);
-    ctx
-      .events()
-      .on_raw(
-        CountingEvent::NAME,
-        move |bytes| {
-          let decoded: u32 = cordis_core::codec::decode_postcard(&bytes).map_err(|err| CoreError::custom(err.to_string()))?;
-          assert_eq!(decoded, 99);
-          rh.fetch_add(1, Ordering::SeqCst);
-          Ok(())
-        },
-        EventOptions::default(),
-      )
-      .unwrap()
-  };
-  let d_raw1 = attach_raw();
-  let d_raw2 = attach_raw();
-
-  ctx.events().emit::<CountingEvent>(&payload).unwrap();
-  assert_eq!(typed_hits.load(Ordering::SeqCst), 2);
-  assert_eq!(raw_hits.load(Ordering::SeqCst), 2);
-  assert_eq!(ser_calls.load(Ordering::SeqCst), 1);
-
-  d_raw1.dispose_sync().unwrap();
-  d_raw2.dispose_sync().unwrap();
-  ctx.events().emit::<CountingEvent>(&payload).unwrap();
-  assert_eq!(ser_calls.load(Ordering::SeqCst), 1);
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[tokio::test]
-async fn emit_raw_decodes_once_and_delivers_to_unregistered_topics() {
-  let ctx = Context::new();
-  ctx.events().register_codec::<WireNoteSyncEvent>();
-
-  let sync_seen = Arc::new(Mutex::new(Vec::<WireNote>::new()));
-  let attach_typed = || {
-    let s = Arc::clone(&sync_seen);
-    ctx
-      .events()
-      .on::<WireNoteSyncEvent, _>(
-        move |note| {
-          lock(&s).push(note.clone());
-          Ok(())
-        },
-        EventOptions::default(),
-      )
-      .unwrap()
-  };
-  let _l1 = attach_typed();
-  let _l2 = attach_typed();
-
-  let note = WireNote { text: "hello-wire".to_owned(), code: 200 };
-  let encoded: Arc<[u8]> = Arc::from(cordis_core::codec::encode_postcard(&note).unwrap());
-  ctx.events().emit_raw(WireNoteSyncEvent::NAME, Arc::clone(&encoded)).unwrap();
-  assert_eq!(lock(&sync_seen).len(), 2);
-  assert_eq!(lock(&sync_seen)[0], note);
-
-  let raw_seen = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
-  let r1 = Arc::clone(&raw_seen);
-  let _lr = ctx
-    .events()
-    .on_raw(
-      "unregistered/topic",
-      move |bytes| {
-        lock(&r1).push(bytes.to_vec());
-        Ok(())
-      },
-      EventOptions::default(),
-    )
-    .unwrap();
-  ctx.events().emit_raw("unregistered/topic", Arc::from(&b"raw-bytes"[..])).unwrap();
-  assert_eq!(*lock(&raw_seen), vec![b"raw-bytes".to_vec()]);
-}
-
-// ---------------------------------------------------------------------------
 // TypeId fast path
 // ---------------------------------------------------------------------------
 
@@ -657,68 +517,8 @@ async fn typed_cascade_and_cascade_async_waterfall_prepend_disposal_and_errors()
   assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
 
-#[cfg(feature = "raw-events")]
-#[tokio::test]
-async fn typed_fast_path_transitions_cleanly_across_raw_listener_attach_and_dispose() {
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  struct Msg {
-    id: u32,
-  }
-  define_event!(BridgeEvent, "fast-path/raw-bridge", SyncMode, Msg);
-
-  let ctx = Context::new();
-  let emitter = ctx.events();
-  emitter.register_codec::<BridgeEvent>();
-
-  let typed_ids = Arc::new(Mutex::new(Vec::<u32>::new()));
-  let raw_ids = Arc::new(Mutex::new(Vec::<u32>::new()));
-
-  let ti = Arc::clone(&typed_ids);
-  let d_typed = emitter
-    .on::<BridgeEvent, _>(
-      move |m| {
-        ti.lock().unwrap().push(m.id);
-        Ok(())
-      },
-      EventOptions::default(),
-    )
-    .unwrap();
-  emitter.emit::<BridgeEvent>(&Msg { id: 1 }).unwrap();
-  assert_eq!(*typed_ids.lock().unwrap(), vec![1]);
-
-  let ri = Arc::clone(&raw_ids);
-  let d_raw = emitter
-    .on_raw(
-      BridgeEvent::NAME,
-      move |bytes| {
-        let m: Msg = cordis_core::decode_postcard(&bytes).unwrap();
-        ri.lock().unwrap().push(m.id);
-        Ok(())
-      },
-      EventOptions::default(),
-    )
-    .unwrap();
-  emitter.emit::<BridgeEvent>(&Msg { id: 2 }).unwrap();
-  assert_eq!(*typed_ids.lock().unwrap(), vec![1, 2]);
-  assert_eq!(*raw_ids.lock().unwrap(), vec![2]);
-
-  let encoded: Arc<[u8]> = Arc::from(cordis_core::encode_postcard(&Msg { id: 3 }).unwrap());
-  emitter.emit_raw(BridgeEvent::NAME, encoded).unwrap();
-  assert_eq!(*typed_ids.lock().unwrap(), vec![1, 2, 3]);
-  assert_eq!(*raw_ids.lock().unwrap(), vec![2, 3]);
-
-  d_raw.dispose().await.unwrap();
-  assert_eq!(emitter.listener_count(BridgeEvent::NAME), 1);
-  emitter.emit::<BridgeEvent>(&Msg { id: 4 }).unwrap();
-  assert_eq!(*typed_ids.lock().unwrap(), vec![1, 2, 3, 4]);
-  assert_eq!(*raw_ids.lock().unwrap(), vec![2, 3]);
-
-  d_typed.dispose().await.unwrap();
-  assert!(!emitter.has_hooks(BridgeEvent::NAME));
-}
-
 // ---------------------------------------------------------------------------
-// O(1) arenas, TypeId/name parity, raw-events interop & shift-free intercept
+// O(1) arenas, TypeId/name parity & shift-free intercept
 // ---------------------------------------------------------------------------
 
 define_event!(OrderEvent, "o1/order", SyncMode, u32);
@@ -726,16 +526,6 @@ define_event!(SharedNamePrimary, "o1/shared-topic", SyncMode, String);
 define_event!(SharedNameAlias, "o1/shared-topic", SyncMode, String);
 define_event!(TypedCascadeEvent, "o1/cascade", CascadeMode, (), Vec<&'static str>);
 define_event!(TypedCascadeAsyncEvent, "o1/cascade-async", AsyncCascadeMode, (), Vec<&'static str>);
-
-#[cfg(feature = "raw-events")]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct RawInteropPayload {
-  seq: u32,
-  tag: String,
-}
-
-#[cfg(feature = "raw-events")]
-define_event!(RawInteropEvent, "o1/raw-interop", SyncMode, RawInteropPayload);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct TraceMeta {
@@ -951,60 +741,6 @@ fn concurrent_event_register_dispose_and_emit_keeps_buckets_consistent() {
   assert!(hits.load(Ordering::Relaxed) >= 8 * 60);
   assert!(!emitter.has_hooks(OrderEvent::NAME));
   assert_eq!(emitter.listener_count(OrderEvent::NAME), 0);
-}
-
-#[cfg(feature = "raw-events")]
-#[tokio::test]
-async fn raw_events_interop_stays_synchronized_with_type_id_routing() {
-  let root = Context::new();
-  let emitter = root.events();
-  emitter.register_codec::<RawInteropEvent>();
-
-  let raw_seen = Arc::new(Mutex::new(Vec::<RawInteropPayload>::new()));
-  let rs = Arc::clone(&raw_seen);
-  let d_raw = emitter
-    .on_raw(
-      RawInteropEvent::NAME,
-      move |bytes| {
-        let decoded: RawInteropPayload = cordis_core::decode_postcard(&bytes).unwrap();
-        rs.lock().unwrap().push(decoded);
-        Ok(())
-      },
-      EventOptions::default(),
-    )
-    .unwrap();
-
-  let payload = RawInteropPayload { seq: 1, tag: "typed->raw".to_owned() };
-  emitter.emit::<RawInteropEvent>(&payload).unwrap();
-  assert_eq!(*raw_seen.lock().unwrap(), vec![payload.clone()]);
-
-  let typed_seen = Arc::new(Mutex::new(Vec::<RawInteropPayload>::new()));
-  let ts = Arc::clone(&typed_seen);
-  let d_typed = emitter
-    .on::<RawInteropEvent, _>(
-      move |p| {
-        ts.lock().unwrap().push(p.clone());
-        Ok(())
-      },
-      EventOptions::default(),
-    )
-    .unwrap();
-
-  assert_eq!(emitter.listener_count(RawInteropEvent::NAME), 2);
-  let payload2 = RawInteropPayload { seq: 2, tag: "raw->both".to_owned() };
-  let encoded: Arc<[u8]> = Arc::from(cordis_core::encode_postcard(&payload2).unwrap());
-  emitter.emit_raw(RawInteropEvent::NAME, encoded).unwrap();
-  assert_eq!(*raw_seen.lock().unwrap(), vec![payload, payload2.clone()]);
-  assert_eq!(*typed_seen.lock().unwrap(), vec![payload2]);
-
-  d_typed.dispose().await.unwrap();
-  assert_eq!(emitter.listener_count(RawInteropEvent::NAME), 1);
-  let payload3 = RawInteropPayload { seq: 3, tag: "typed->raw-after-dispose".to_owned() };
-  emitter.emit::<RawInteropEvent>(&payload3).unwrap();
-  assert_eq!(raw_seen.lock().unwrap().last(), Some(&payload3));
-
-  d_raw.dispose().await.unwrap();
-  assert!(!emitter.has_hooks(RawInteropEvent::NAME));
 }
 
 #[tokio::test]

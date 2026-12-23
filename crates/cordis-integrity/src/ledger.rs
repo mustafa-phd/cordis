@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use cordis_core::codec::{decode_postcard, encode_postcard};
+use crate::codec::{decode_postcard, encode_postcard};
 use serde::{Deserialize, Serialize};
 
 use crate::{Blake3Hash, Blake3Hasher, IntegrityError, blake3_hash_postcard, ser_err};

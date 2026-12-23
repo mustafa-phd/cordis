@@ -536,7 +536,7 @@ pub mod http {
   use std::net::{IpAddr, Ipv4Addr, SocketAddr};
   use std::sync::Arc;
 
-  use cordis_core::encode_hex_lower;
+  use cordis_integrity::codec::encode_hex_lower;
   use cordis_integrity::{Blake3Hash, blake3_hash};
   use cordis_server::cookie::{CookieOptions, SameSite, format_set_cookie, parse_cookie_header_into};
   use cordis_server::sse::SseEvent;

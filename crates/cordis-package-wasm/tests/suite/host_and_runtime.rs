@@ -1,5 +1,5 @@
 use crate::common;
-use cordis_core::{Context, FiberOptions, FiberSnapshot, FiberState, Inject};
+use cordis_core::{Context, EventKey, FiberOptions, FiberSnapshot, FiberState, Inject};
 use cordis_package_wasm::host::{OutboundHostMatcher, WasmRpcService, Wire, format_capability_denial, format_capability_denial_with_source};
 use cordis_package_wasm::{
   CapabilitySource, WasmCapabilitySet, WasmHostError, WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmResourceLimits, WasmRpcCallerContext, WasmTrustPolicy, decode_postcard,
@@ -191,7 +191,7 @@ fn wire_service_epoch_bumps_on_mutations_only() {
 }
 
 #[test]
-fn wire_publish_delivers_to_wasm_and_raw_listeners_and_skips_when_empty() {
+fn wire_publish_delivers_to_wasm_listeners_and_skips_when_empty() {
   use cordis_core::EventOptions;
   use cordis_package_wasm::WasmEvent;
   use std::sync::Mutex;
@@ -203,8 +203,6 @@ fn wire_publish_delivers_to_wasm_and_raw_listeners_and_skips_when_empty() {
   assert_eq!(wire.publish(&ctx, "empty:topic", b"noop".to_vec(), 0).unwrap(), 0);
 
   let wasm_seen = Arc::new(Mutex::new(Vec::new()));
-  let raw_seen = Arc::new(Mutex::new(Vec::new()));
-
   let ws = Arc::clone(&wasm_seen);
   let _d1 = ctx
     .events()
@@ -217,31 +215,17 @@ fn wire_publish_delivers_to_wasm_and_raw_listeners_and_skips_when_empty() {
     )
     .unwrap();
 
-  let rs = Arc::clone(&raw_seen);
-  let _d2 = ctx
-    .events()
-    .on_raw(
-      "shared:topic",
-      move |payload| {
-        rs.lock().unwrap().push(payload.to_vec());
-        Ok(())
-      },
-      EventOptions::default(),
-    )
-    .unwrap();
-
   let _ = wire.publish(&ctx, "shared:topic", b"hello-wire".to_vec(), 2).unwrap();
   assert_eq!(*wasm_seen.lock().unwrap(), vec![("shared:topic".to_owned(), b"hello-wire".to_vec(), 2)]);
-  assert_eq!(*raw_seen.lock().unwrap(), vec![b"hello-wire".to_vec()]);
 }
 
 #[test]
-fn wire_publish_with_zero_raw_listeners_and_raw_only_listeners_preserves_exact_delivery() {
+fn wire_publish_with_wasm_only_listeners_preserves_exact_delivery() {
   use cordis_core::EventOptions;
   use cordis_package_wasm::WasmEvent;
   use std::sync::Mutex;
 
-  // Case 1: WasmEvent listener present, zero raw listeners on topic (large 64 KiB payload).
+  // WasmEvent listener present with large 64 KiB payload.
   let ctx = Context::new();
   let wire = Wire::for_context(&ctx).unwrap();
   let wasm_seen = Arc::new(Mutex::new(Vec::new()));
@@ -260,33 +244,12 @@ fn wire_publish_with_zero_raw_listeners_and_raw_only_listeners_preserves_exact_d
   let mut large = vec![0xABu8; 64 * 1024];
   large[0] = 0x11;
   *large.last_mut().unwrap() = 0x99;
-  assert_eq!(ctx.events().listener_count("wasm-only:topic"), 0);
+  assert_eq!(ctx.events().listener_count_of::<WasmEvent>(), 1);
   let reached = wire.publish(&ctx, "wasm-only:topic", large.clone(), 3).unwrap();
   assert_eq!(reached, 0);
   assert_eq!(*wasm_seen.lock().unwrap(), vec![("wasm-only:topic".to_owned(), 64 * 1024, 0x11, 0x99, 3)]);
   wasm_disp.dispose_sync().unwrap();
-
-  // Case 2: Raw listener present on topic, zero WasmEvent listeners.
-  let raw_seen = Arc::new(Mutex::new(Vec::new()));
-  let rs = Arc::clone(&raw_seen);
-  let _raw_disp = ctx
-    .events()
-    .on_raw(
-      "raw-only:topic",
-      move |payload| {
-        rs.lock().unwrap().push(payload.to_vec());
-        Ok(())
-      },
-      EventOptions::default(),
-    )
-    .unwrap();
-
   assert_eq!(ctx.events().listener_count_of::<WasmEvent>(), 0);
-  assert_eq!(ctx.events().listener_count("raw-only:topic"), 1);
-  let reached_raw = wire.publish(&ctx, "raw-only:topic", large.clone(), 1).unwrap();
-  assert_eq!(reached_raw, 0);
-  assert_eq!(raw_seen.lock().unwrap().len(), 1);
-  assert_eq!(raw_seen.lock().unwrap()[0], large);
 }
 
 #[test]
@@ -711,17 +674,15 @@ impl cordis_core::EventKey for WasmToNativeTopic {
 }
 
 #[tokio::test]
-async fn bidirectional_native_and_wasm_typed_events_bridge_via_register_codec() {
+async fn bidirectional_native_and_wasm_events_bridge_via_wasm_event() {
   use cordis_core::EventOptions;
-  use cordis_package_wasm::WasmPluginManifest;
+  use cordis_package_wasm::{WasmEvent, WasmEventEnvelope, WasmPluginManifest};
   use std::sync::Mutex;
   use std::time::Duration;
 
   let ctx = Context::new();
-  ctx.events().register_codec::<NativeToWasmTopic>();
-  ctx.events().register_codec::<WasmToNativeTopic>();
 
-  // 1. Native -> WASM: typed `ctx.events().emit::<NativeToWasmTopic>` delivers to WASM subscriber.
+  // 1. Native -> WASM: typed `WasmEvent` emit delivers to WASM subscriber.
   let wasm_received = Arc::new(Mutex::new(Vec::<NativeBridgeMsg>::new()));
   let wasm_received_for_svc = Arc::clone(&wasm_received);
   let wasm_received_notify = Arc::new(tokio::sync::Notify::new());
@@ -747,7 +708,7 @@ async fn bidirectional_native_and_wasm_typed_events_bridge_via_register_codec() 
   assert_eq!(sub_fiber.settle().await, FiberSnapshot::Active);
 
   let outbound = NativeBridgeMsg { text: "hello-wasm".to_owned(), seq: 1 };
-  ctx.events().emit::<NativeToWasmTopic>(&outbound).expect("typed native emit");
+  ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: NativeToWasmTopic::NAME.to_owned(), payload: encode_postcard(&outbound).unwrap(), hops: 0 }).expect("typed native WasmEvent emit");
 
   tokio::time::timeout(Duration::from_secs(2), async {
     loop {
@@ -759,18 +720,20 @@ async fn bidirectional_native_and_wasm_typed_events_bridge_via_register_codec() 
     }
   })
   .await
-  .expect("timed out waiting for native-to-wasm typed event");
+  .expect("timed out waiting for native-to-wasm event");
   assert_eq!(*wasm_received.lock().unwrap(), vec![outbound]);
 
-  // 2. WASM -> Native: WASM `host.emit("bridge:to-native", postcard_bytes)` delivers to
-  //    native typed listener without any `WasmEvent` wrapper.
+  // 2. WASM -> Native: WASM `host.emit("bridge:to-native", postcard_bytes)` delivers via `WasmEvent`.
   let native_received = Arc::new(Mutex::new(Vec::<NativeBridgeMsg>::new()));
   let native_received_cb = Arc::clone(&native_received);
   let _native_disp = ctx
     .events()
-    .on::<WasmToNativeTopic, _>(
-      move |msg| {
-        native_received_cb.lock().unwrap().push(msg.clone());
+    .on::<WasmEvent, _>(
+      move |env| {
+        if env.event_name == WasmToNativeTopic::NAME {
+          let msg: NativeBridgeMsg = decode_postcard(&env.payload).map_err(|e| cordis_core::CoreError::custom(e.to_string()))?;
+          native_received_cb.lock().unwrap().push(msg);
+        }
         Ok(())
       },
       EventOptions::default(),

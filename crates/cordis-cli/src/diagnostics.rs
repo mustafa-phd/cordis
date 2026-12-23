@@ -268,7 +268,7 @@ pub fn format_dependency_graph(s: &DependencyGraphSnapshot, fmt: GraphFormat) ->
       }
       Ok(ConfigOutput::Text(o))
     }
-    GraphFormat::Postcard => cordis_core::codec::encode_postcard(s).map(ConfigOutput::Binary).map_err(|e| e.to_string()),
+    GraphFormat::Postcard => cordis_integrity::codec::encode_postcard(s).map(ConfigOutput::Binary).map_err(|e| e.to_string()),
   }
 }
 
@@ -558,7 +558,7 @@ mod native {
     match fmt {
       ConfigFormat::Yaml => dump_yaml(val).map(ConfigOutput::Text).map_err(|e| e.to_string()),
       ConfigFormat::Json => Ok(ConfigOutput::Text(dump_json(val))),
-      ConfigFormat::Postcard => cordis_core::codec::encode_postcard(val).map(ConfigOutput::Binary).map_err(|e| e.to_string()),
+      ConfigFormat::Postcard => cordis_integrity::codec::encode_postcard(val).map(ConfigOutput::Binary).map_err(|e| e.to_string()),
     }
   }
 
@@ -835,7 +835,7 @@ pub mod integrity {
     use std::fmt;
     use std::path::{Path, PathBuf};
 
-    use cordis_core::PostcardCodec;
+    use cordis_integrity::codec::PostcardCodec;
     use cordis_integrity::{Blake3Hash, IntegrityLedger, LedgerCheckpoint, ML_DSA_65_SECRET_KEY_LEN, MlDsa65Keypair, MlDsa65SecretKey};
     use cordis_package_wasm::{WasmSignatureEnvelope, decode_postcard, encode_postcard, validate_wasm_component_header};
     use serde::{Deserialize, Serialize};
