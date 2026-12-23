@@ -584,3 +584,41 @@ async fn rejects_dynamic_attribute_name_splicing_and_prevents_loop_attr_concat()
   let out = render_to_string(&html5_tpl, &HashMap::from([("name".into(), TemplateValue::from("Ada"))]), &ctx).unwrap();
   assert_eq!(out, "<!-- c --!><script>var a = 1;</script foo=\"bar\"><p>Ada</p>");
 }
+
+#[tokio::test]
+async fn avoids_double_escaping_static_entities_in_dynamic_url_and_srcset_attrs() {
+  let src = concat!(
+    "<a href=\"/search?a=1&amp;b={q}\">search</a>", "<img src=\"/img?w=100&amp;id={id}\" srcset=\"/img?w=100&amp;id={id} 1x, /img?w=200&amp;id={id} 2x\" />",
+    "<form action=\"/submit?step=1&amp;next={q}\"></form>", "<a href=\"/dyn?v={raw_ent}\">dyn</a>", "<a href=\"java&#x73;cript:{js}\">obf1</a>", "<a href=\"java&#x73;cript&#x3a;{js}\">obf2</a>",
+    "<a href=\"javascript&colon;{js}\">obf3</a>", "<a href=\"&#x2f;&#x2f;evil.test/{id}\">obf4</a>", "<a href=\"{dyn_js}\">dyn_js</a>",
+  );
+  let tpl = TemplateCompiler::new().compile(src).unwrap();
+  let props = HashMap::from([
+    ("q".into(), TemplateValue::from("rust&web")),
+    ("id".into(), TemplateValue::from("42")),
+    ("raw_ent".into(), TemplateValue::from("x&y&amp;z")),
+    ("js".into(), TemplateValue::from("alert(1)")),
+    ("dyn_js".into(), TemplateValue::from("javascript:alert(2)")),
+  ]);
+  let ctx = RenderContext::new();
+  let sync_html = render_to_string(&tpl, &props, &ctx).unwrap();
+  let async_html = render_to_string_async(&tpl, &props, &ctx).await.unwrap();
+  let stream_html = render_stream(&tpl, &props, &ctx).unwrap().map(Result::unwrap).collect::<Vec<_>>().await.concat();
+  assert_eq!(sync_html, async_html);
+  assert_eq!(sync_html, stream_html);
+
+  // Static `&amp;` is emitted once (not `&amp;amp;`), while dynamic `&` is escaped once.
+  assert!(sync_html.contains("<a href=\"/search?a=1&amp;b=rust&amp;web\">search</a>"), "got: {sync_html}");
+  assert!(sync_html.contains("<img src=\"/img?w=100&amp;id=42\" srcset=\"/img?w=100&amp;id=42 1x, /img?w=200&amp;id=42 2x\" />"), "got: {sync_html}");
+  assert!(sync_html.contains("<form action=\"/submit?step=1&amp;next=rust&amp;web\"></form>"), "got: {sync_html}");
+
+  // Dynamic values containing `&` or `&amp;` are escaped once and never decoded.
+  assert!(sync_html.contains("<a href=\"/dyn?v=x&amp;y&amp;amp;z\">dyn</a>"), "got: {sync_html}");
+
+  // Dangerous schemes (entity-obfuscated static prefixes and dynamic javascript:) are blocked.
+  assert!(sync_html.contains("<a href=\"about:blank\">obf1</a>"), "got: {sync_html}");
+  assert!(sync_html.contains("<a href=\"about:blank\">obf2</a>"), "got: {sync_html}");
+  assert!(sync_html.contains("<a href=\"about:blank\">obf3</a>"), "got: {sync_html}");
+  assert!(sync_html.contains("<a href=\"about:blank\">obf4</a>"), "got: {sync_html}");
+  assert!(sync_html.contains("<a href=\"about:blank\">dyn_js</a>"), "got: {sync_html}");
+}
