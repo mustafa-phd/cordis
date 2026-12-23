@@ -256,3 +256,19 @@ fn cordis_plugin_defaults_apply_helper_and_macros_work_end_to_end() {
   // Function-based plugin! macro expansion behaves identically.
   fn_plugin_mod::run_contract();
 }
+
+#[test]
+fn dispatch_event_unknown_topics_and_oversized_payloads() {
+  run_disposers();
+
+  for i in 0..1_000u32 {
+    let topic = format!("unknown.topic.{i}");
+    dispatch_event(&topic, b"payload").unwrap();
+  }
+
+  let oversized = vec![0u8; MAX_WIRE_PAYLOAD_BYTES + 1];
+  assert!(matches!(emit("topic.big", &oversized), Err(GuestError::PayloadTooLarge { limit: MAX_WIRE_PAYLOAD_BYTES, .. })));
+  assert!(matches!(call::<Vec<u8>, ()>("svc", "m", &oversized), Err(GuestError::PayloadTooLarge { limit: MAX_WIRE_PAYLOAD_BYTES, .. })));
+
+  run_disposers();
+}

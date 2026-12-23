@@ -35,6 +35,7 @@ impl RuntimeState {
   }
 }
 
+#[cfg(feature = "std")]
 mod state_cell {
   extern crate std;
 
@@ -160,7 +161,9 @@ where
 
 /// Dispatches an incoming `guest.on-event` call to registered topic handlers.
 pub fn dispatch_event(topic: &str, payload: &[u8]) -> Result<(), String> {
-  let mut handlers = state_cell::with_state(|state| state.event_handlers.remove(topic).unwrap_or_default());
+  let Some((key, mut handlers)) = state_cell::with_state(|state| state.event_handlers.remove_entry(topic)) else {
+    return Ok(());
+  };
   let mut err_out = None;
   for h in &mut handlers {
     if let Err(e) = h(payload) {
@@ -169,9 +172,12 @@ pub fn dispatch_event(topic: &str, payload: &[u8]) -> Result<(), String> {
     }
   }
   state_cell::with_state(|state| {
-    let slot = state.event_handlers.entry(topic.to_string()).or_default();
-    handlers.append(slot);
-    *slot = handlers;
+    if let Some(reentrant) = state.event_handlers.get_mut(&key) {
+      handlers.append(reentrant);
+      *reentrant = handlers;
+    } else if !handlers.is_empty() {
+      state.event_handlers.insert(key, handlers);
+    }
   });
   match err_out {
     Some(e) => Err(e),
@@ -193,10 +199,13 @@ pub fn dispatch_call(service: &str, method: &str, payload: &[u8]) -> Result<Vec<
     });
     return res;
   }
-  let mut handler = state_cell::with_state(|state| state.service_handlers.remove(service)).ok_or_else(|| format!("no handler registered for service \"{service}\" method \"{method}\""))?;
+  let (key, mut handler) =
+    state_cell::with_state(|state| state.service_handlers.remove_entry(service)).ok_or_else(|| format!("no handler registered for service \"{service}\" method \"{method}\""))?;
   let res = handler(method, payload);
   state_cell::with_state(|state| {
-    state.service_handlers.entry(service.to_string()).or_insert(handler);
+    if !state.service_handlers.contains_key(&key) {
+      state.service_handlers.insert(key, handler);
+    }
   });
   res
 }
