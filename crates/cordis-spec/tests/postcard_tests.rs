@@ -1,3 +1,4 @@
+use cordis_spec::schema::{Schema, SchemaType};
 use cordis_spec::value::{ConfigValue, PathSegment};
 use cordis_spec::{decode_wire, encode_wire};
 
@@ -78,5 +79,130 @@ fn decode_wire_rejects_trailing_bytes() {
     assert_eq!(
         decode_wire::<ConfigValue>(&concatenated),
         Err(postcard::Error::DeserializeBadEncoding)
+    );
+}
+
+#[test]
+fn decode_wire_rejects_empty_input() {
+    assert_eq!(
+        decode_wire::<ConfigValue>(&[]),
+        Err(postcard::Error::DeserializeUnexpectedEnd)
+    );
+    assert_eq!(
+        decode_wire::<PathSegment>(&[]),
+        Err(postcard::Error::DeserializeUnexpectedEnd)
+    );
+    assert_eq!(
+        decode_wire::<SchemaType>(&[]),
+        Err(postcard::Error::DeserializeUnexpectedEnd)
+    );
+}
+
+#[test]
+fn decode_wire_rejects_truncated_frames() {
+    let val = ConfigValue::object(vec![
+        ("host".into(), ConfigValue::String("localhost".into())),
+        ("port".into(), ConfigValue::Int(8080)),
+        ("ratio".into(), ConfigValue::Float(1.25)),
+        (
+            "nested".into(),
+            ConfigValue::Array(vec![ConfigValue::Bool(true), ConfigValue::Opaque(42)]),
+        ),
+    ]);
+    let val_bytes = encode_wire(&val).expect("encode ConfigValue");
+    assert_eq!(decode_wire::<ConfigValue>(&val_bytes), Ok(val));
+    for len in 0..val_bytes.len() {
+        assert!(
+            decode_wire::<ConfigValue>(&val_bytes[..len]).is_err(),
+            "expected truncated ConfigValue prefix of len {len}/{} to fail",
+            val_bytes.len()
+        );
+    }
+
+    let path = vec![
+        PathSegment::Key("service".into()),
+        PathSegment::Index(1024),
+        PathSegment::Key("endpoint".into()),
+    ];
+    let path_bytes = encode_wire(&path).expect("encode Vec<PathSegment>");
+    assert_eq!(decode_wire::<Vec<PathSegment>>(&path_bytes), Ok(path));
+    for len in 0..path_bytes.len() {
+        assert!(
+            decode_wire::<Vec<PathSegment>>(&path_bytes[..len]).is_err(),
+            "expected truncated PathSegment prefix of len {len}/{} to fail",
+            path_bytes.len()
+        );
+    }
+
+    let schema = SchemaType::object()
+        .field("host", String::schema(), true)
+        .field("port", u16::schema(), false)
+        .build();
+    let schema_bytes = encode_wire(&schema).expect("encode SchemaType");
+    assert_eq!(decode_wire::<SchemaType>(&schema_bytes), Ok(schema));
+    for len in 0..schema_bytes.len() {
+        assert!(
+            decode_wire::<SchemaType>(&schema_bytes[..len]).is_err(),
+            "expected truncated SchemaType prefix of len {len}/{} to fail",
+            schema_bytes.len()
+        );
+    }
+}
+
+#[test]
+fn decode_wire_rejects_corrupted_and_malformed_bytes() {
+    // Invalid enum discriminants (ConfigValue has 10 variants: 0..=9; PathSegment has 2: 0..=1).
+    assert_eq!(
+        decode_wire::<ConfigValue>(&[10]),
+        Err(postcard::Error::SerdeDeCustom)
+    );
+    assert_eq!(
+        decode_wire::<ConfigValue>(&[0x7f]),
+        Err(postcard::Error::SerdeDeCustom)
+    );
+    assert_eq!(
+        decode_wire::<PathSegment>(&[2]),
+        Err(postcard::Error::SerdeDeCustom)
+    );
+
+    // Unterminated varints.
+    assert_eq!(
+        decode_wire::<ConfigValue>(&[0x80]),
+        Err(postcard::Error::DeserializeUnexpectedEnd)
+    );
+    assert_eq!(
+        decode_wire::<ConfigValue>(&[0x80, 0x80, 0x80]),
+        Err(postcard::Error::DeserializeUnexpectedEnd)
+    );
+
+    // Overflowing varints (more continuation bytes than fit in u32/u64).
+    assert_eq!(
+        decode_wire::<ConfigValue>(&[0x80; 11]),
+        Err(postcard::Error::DeserializeBadVarint)
+    );
+    assert_eq!(
+        decode_wire::<u64>(&[0xff; 11]),
+        Err(postcard::Error::DeserializeBadVarint)
+    );
+
+    // Invalid UTF-8 in ConfigValue::String (variant 4), ConfigValue::JsExpr (variant 7),
+    // and PathSegment::Key (variant 0).
+    assert_eq!(
+        decode_wire::<ConfigValue>(&[4, 2, 0xff, 0xfe]),
+        Err(postcard::Error::DeserializeBadUtf8)
+    );
+    assert_eq!(
+        decode_wire::<ConfigValue>(&[7, 3, 0xe2, 0x28, 0xa1]),
+        Err(postcard::Error::DeserializeBadUtf8)
+    );
+    assert_eq!(
+        decode_wire::<PathSegment>(&[0, 2, 0xc0, 0xaf]),
+        Err(postcard::Error::DeserializeBadUtf8)
+    );
+
+    // Invalid boolean byte in ConfigValue::Bool (variant 1; valid values are 0 or 1).
+    assert_eq!(
+        decode_wire::<ConfigValue>(&[1, 2]),
+        Err(postcard::Error::DeserializeBadBool)
     );
 }
