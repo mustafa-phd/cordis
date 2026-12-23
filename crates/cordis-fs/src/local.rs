@@ -960,6 +960,7 @@ pub mod watcher {
         CompiledWatchFilter, FsError, FsErrorCode, FsPermissionSet, FsPolicy, FsResult,
         WatchDisposer, WatchEvent, WatchEventKind, Watcher, error::fserr, is_temporary_file,
     };
+    use cordis_core::lock::lock;
     use notify::{
         Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as NotifyWatcher,
     };
@@ -1269,14 +1270,14 @@ pub mod watcher {
                         }
                     }
                 }
-                *nw_w.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *lock(&nw_w) = None;
             })
             .map_err(map_io)?;
         watcher.emit_ready();
         Ok(Box::new(move || {
             stop.store(true, Ordering::Release);
             let _ = tx.try_send(Msg::Stop);
-            *nw_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *lock(&nw_slot) = None;
         }))
     }
 }
