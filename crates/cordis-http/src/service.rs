@@ -27,9 +27,11 @@ use crate::config::{
 };
 use crate::ssrf::SSRF_BLOCKED_PREFIX;
 use crate::transport::HttpTransport;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::types::{AbortController, DEADLINE_TIMEOUT_PREFIX};
 use crate::types::{
-    AbortController, AbortSignal, AbortSubscription, FetchInit, HttpError, HttpErrorCode,
-    HttpFetchEvent, HttpFetchPayload, handle_data_url, handle_file_url,
+    AbortSignal, AbortSubscription, FetchInit, HttpError, HttpErrorCode, HttpFetchEvent,
+    HttpFetchPayload, abort_reason_to_error, handle_data_url, handle_file_url,
 };
 
 pub type DecoderFn = Arc<
@@ -245,7 +247,7 @@ impl Http {
                 Err(e) if e.is_retryable() => compute_backoff_delay(p, attempt),
                 _ => return res,
             };
-            check_abort(req_cfg.signal.as_ref())?;
+            check_abort(req_cfg.signal.as_ref(), &method, target.as_str())?;
             sleep_with_abort(wait, req_cfg.signal.as_ref()).await?;
             attempt += 1;
         }
@@ -318,10 +320,11 @@ impl Http {
                         cfg_c.cookie_store.as_deref(),
                     );
                     let res: Result<HttpResponse, HttpError> = async {
+                        check_abort(caller_sig.as_ref(), &init.method, cur_url.as_str())?;
+                        let (req_sig, mut req_guard) =
+                            compose_signal(cfg_c.timeout, caller_sig.as_ref());
                         loop {
-                            check_abort(caller_sig.as_ref())?;
-                            let (hop_sig, hop_guard) =
-                                compose_signal(cfg_c.timeout, caller_sig.as_ref());
+                            check_abort(req_sig.as_ref(), &init.method, cur_url.as_str())?;
                             let body_backup = init.body.try_clone_replayable();
                             let mut hop_headers = cur_headers.clone();
                             if let Some(st) = cookies
@@ -330,7 +333,7 @@ impl Http {
                             {
                                 hop_headers.set("cookie", h);
                             }
-                            (init.headers, init.signal) = (hop_headers, hop_sig);
+                            (init.headers, init.signal) = (hop_headers, req_sig.clone());
                             if init.block_private_ips
                                 && !matches!(cur_url.scheme(), "http" | "https")
                             {
@@ -459,7 +462,7 @@ impl Http {
                                     }
                                 }
                             }
-                            if let Some(g) = hop_guard {
+                            if let Some(g) = req_guard.take() {
                                 resp.body.set_abort_guard(Arc::new(g));
                             }
                             resp.body.set_max_body_bytes(max_body);
@@ -518,26 +521,60 @@ impl Http {
     http_methods!(get => "GET", delete => "DELETE", post => "POST", put => "PUT", patch => "PATCH", head => "HEAD");
 }
 
+struct ComposedSignalGuard {
+    _sub: Option<AbortSubscription>,
+    #[cfg(not(target_arch = "wasm32"))]
+    timer: Option<tokio::task::JoinHandle<()>>,
+}
+impl Drop for ComposedSignalGuard {
+    fn drop(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(handle) = self.timer.take() {
+            handle.abort();
+        }
+    }
+}
+
 fn compose_signal(
     timeout: Option<u64>,
     caller: Option<&AbortSignal>,
-) -> (Option<AbortSignal>, Option<AbortSubscription>) {
-    match (timeout, caller) {
-        (Some(_), Some(sig)) => {
-            let ctrl = AbortController::new();
+) -> (Option<AbortSignal>, Option<ComposedSignalGuard>) {
+    let Some(ms) = timeout.filter(|&ms| ms > 0) else {
+        return (caller.cloned(), None);
+    };
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = ms;
+        (caller.cloned(), None)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let ctrl = AbortController::new();
+        let sub = caller.map(|sig| {
             let c2 = ctrl.clone();
-            let sub = sig.on_abort_scoped(move |r| c2.abort(r));
-            (Some(ctrl.signal()), Some(sub))
-        }
-        (_, sig) => (sig.cloned(), None),
+            sig.on_abort_scoped(move |r| c2.abort(r))
+        });
+        let timer = tokio::runtime::Handle::try_current().ok().map(|handle| {
+            let c_timer = ctrl.clone();
+            handle.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                c_timer.abort(format!("{DEADLINE_TIMEOUT_PREFIX}{ms}"));
+            })
+        });
+        (
+            Some(ctrl.signal()),
+            Some(ComposedSignalGuard { _sub: sub, timer }),
+        )
     }
 }
-fn check_abort(sig: Option<&AbortSignal>) -> Result<(), HttpError> {
+fn check_abort(sig: Option<&AbortSignal>, method: &str, url: &str) -> Result<(), HttpError> {
     if let Some(s) = sig
         && s.is_aborted()
     {
-        return Err(HttpError::aborted(
+        return Err(abort_reason_to_error(
             s.reason().unwrap_or_else(|| "aborted".into()),
+            method,
+            url,
         ));
     }
     Ok(())

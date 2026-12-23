@@ -311,7 +311,8 @@ async fn body_timeout_triggers_on_stalled_body_resets_on_chunks_and_can_be_disab
     assert_eq!(second_err.code(), Some(HttpErrorCode::Timeout));
     assert_eq!(second_err.timeout_ms(), Some(80));
 
-    // 4. Active chunk transfers reset the idle body_timeout timer (total ~240ms > 180ms timeout)
+    // 4. Slow-drip chunks exceeding total body_timeout still time out (total ~240ms > 180ms),
+    // while the same stream succeeds when body_timeout covers the full body duration.
     let resp = http
         .request(
             &format!("{base}/active-chunks"),
@@ -319,7 +320,18 @@ async fn body_timeout_triggers_on_stalled_body_resets_on_chunks_and_can_be_disab
         )
         .await
         .unwrap();
-    assert_eq!(resp.text().await.unwrap(), "abcd");
+    let slow_err = resp.text().await.unwrap_err();
+    assert_eq!(slow_err.code(), Some(HttpErrorCode::Timeout));
+    assert_eq!(slow_err.timeout_ms(), Some(180));
+
+    let resp_ok = http
+        .request(
+            &format!("{base}/active-chunks"),
+            RequestConfig::new().body_timeout(1_000),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_ok.text().await.unwrap(), "abcd");
 
     // 5. body_timeout: Some(0) and None disable idle body timeouts
     let resp_zero = http

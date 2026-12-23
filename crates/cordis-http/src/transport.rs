@@ -48,7 +48,7 @@ mod native {
     use std::sync::atomic::AtomicU64;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::thread::JoinHandle;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use futures_util::{StreamExt, future};
     use ntex::client::{Client, ClientConfig, error::ClientError};
@@ -76,7 +76,7 @@ mod native {
     #[cfg(feature = "tls")]
     use crate::ssrf::cached_http_rustls_client_config;
     use crate::ssrf::{HttpTlsConfig, SSRF_BLOCKED_PREFIX, SsrfDnsCache, is_blocked_ip};
-    use crate::types::{FetchInit, HttpError};
+    use crate::types::{FetchInit, HttpError, abort_reason_to_error};
 
     const DEFAULT_CLIENT_POOL_LIMIT: usize = 64;
 
@@ -705,7 +705,7 @@ mod native {
         };
         let mut resp = run_with_timeout_and_abort(
             send_fut,
-            req_timeout,
+            req_timeout.map(|ms| (Duration::from_millis(ms), ms)),
             init.signal.as_ref(),
             &init.method,
             &url_str,
@@ -747,9 +747,30 @@ mod native {
             init.method.clone(),
             url_str.clone(),
         );
+        let body_deadline = bt.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
         ntex::rt::spawn(async move {
             loop {
-                match run_with_timeout_and_abort(resp.next(), bt, sig.as_ref(), &m_o, &u_o).await {
+                let timeout_spec = match body_deadline {
+                    Some(deadline) => match deadline.checked_duration_since(Instant::now()) {
+                        Some(rem) if !rem.is_zero() => Some((rem, bt.unwrap_or(0))),
+                        _ => {
+                            let _ = tx
+                                .send(Err(HttpError::timeout(&m_o, &u_o, bt.unwrap_or(0))))
+                                .await;
+                            break;
+                        }
+                    },
+                    None => None,
+                };
+                match run_with_timeout_and_abort(
+                    resp.next(),
+                    timeout_spec,
+                    sig.as_ref(),
+                    &m_o,
+                    &u_o,
+                )
+                .await
+                {
                     Ok(Some(Ok(b))) => {
                         if !b.is_empty() && tx.send(Ok(BodyChunk::Ntex(b))).await.is_err() {
                             break;
@@ -903,16 +924,16 @@ mod native {
     }
     async fn run_with_timeout_and_abort<F: Future<Output = T>, T>(
         fut: F,
-        timeout_ms: Option<u64>,
+        timeout_spec: Option<(Duration, u64)>,
         sig: Option<&crate::types::AbortSignal>,
         m: &str,
         u: &str,
     ) -> Result<T, HttpError> {
         let timed = async {
-            match timeout_ms {
-                Some(ms) => timeout(Duration::from_millis(ms), fut)
+            match timeout_spec {
+                Some((dur, reported_ms)) => timeout(dur, fut)
                     .await
-                    .map_err(|_| HttpError::timeout(m, u, ms)),
+                    .map_err(|_| HttpError::timeout(m, u, reported_ms)),
                 None => Ok(fut.await),
             }
         };
@@ -921,7 +942,7 @@ mod native {
             futures_util::pin_mut!(timed, ab);
             match future::select(timed, ab).await {
                 future::Either::Left((res, _)) => res,
-                future::Either::Right((r, _)) => Err(HttpError::aborted(r)),
+                future::Either::Right((r, _)) => Err(abort_reason_to_error(r, m, u)),
             }
         } else {
             timed.await
