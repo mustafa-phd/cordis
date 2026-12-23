@@ -2,7 +2,7 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use hashbrown::HashMap;
+use hashbrown::{Equivalent, HashMap};
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::codec::{GuestError, decode, encode};
@@ -10,17 +10,28 @@ use crate::host::{self, HostLogLevel};
 
 type EventHandler = Box<dyn FnMut(&[u8]) -> Result<(), String> + Send>;
 type RpcHandler = Box<dyn FnMut(&str, &[u8]) -> Result<Vec<u8>, String> + Send>;
+type CallbackHandler = Box<dyn FnMut(&[u8]) -> Result<Vec<u8>, String> + Send>;
 type DisposeCallback = Box<dyn FnOnce() + Send>;
+
+#[derive(Hash)]
+struct CallbackKey<'a>(&'a str, &'a str);
+
+impl Equivalent<(String, String)> for CallbackKey<'_> {
+  fn equivalent(&self, key: &(String, String)) -> bool {
+    self.0 == key.0 && self.1 == key.1
+  }
+}
 
 struct RuntimeState {
   event_handlers: HashMap<String, Vec<EventHandler>>,
+  callback_handlers: HashMap<(String, String), Option<CallbackHandler>>,
   service_handlers: HashMap<String, RpcHandler>,
   disposers: Vec<DisposeCallback>,
 }
 
 impl RuntimeState {
   fn new() -> Self {
-    Self { event_handlers: HashMap::new(), service_handlers: HashMap::new(), disposers: Vec::new() }
+    Self { event_handlers: HashMap::new(), callback_handlers: HashMap::new(), service_handlers: HashMap::new(), disposers: Vec::new() }
   }
 }
 
@@ -95,6 +106,38 @@ where
   Ok(())
 }
 
+/// Registers a typed local `(service, method)` callback without calling `host::provide`.
+///
+/// Use this for host-to-guest callbacks on reserved services (such as `"server"` and `"ssr"`)
+/// that are dispatched via `guest.on-call(service, method, payload)`.
+pub fn register_callback<Req, Res, F>(service: &str, method: &str, mut handler: F)
+where
+  Req: DeserializeOwned + 'static,
+  Res: Serialize + 'static,
+  F: FnMut(Req) -> Result<Res, String> + Send + 'static,
+{
+  register_callback_raw(service, method, move |payload| {
+    let req: Req = decode(payload).map_err(|e| e.to_string())?;
+    let res = handler(req)?;
+    encode(&res).map_err(|e| e.to_string())
+  });
+}
+
+/// Registers a raw byte local `(service, method)` callback without calling `host::provide`.
+pub fn register_callback_raw<F>(service: &str, method: &str, handler: F)
+where
+  F: FnMut(&[u8]) -> Result<Vec<u8>, String> + Send + 'static,
+{
+  state_cell::with_state(|state| {
+    state.callback_handlers.insert((service.to_string(), method.to_string()), Some(Box::new(handler)));
+  });
+}
+
+/// Removes a local `(service, method)` callback. Returns `true` if a callback was registered.
+pub fn unregister_callback(service: &str, method: &str) -> bool {
+  state_cell::with_state(|state| state.callback_handlers.remove(&CallbackKey(service, method)).is_some())
+}
+
 /// Calls a host or guest service over the binary `postcard` byte-bus.
 pub fn call<Req: Serialize + ?Sized, Res: DeserializeOwned>(service: &str, method: &str, req: &Req) -> Result<Res, GuestError> {
   let payload = encode(req)?;
@@ -136,9 +179,21 @@ pub fn dispatch_event(topic: &str, payload: &[u8]) -> Result<(), String> {
   }
 }
 
-/// Dispatches an incoming `guest.on-call` request to the registered service handler.
+/// Dispatches an incoming `guest.on-call` request to a local `(service, method)` callback
+/// or falls back to a service-level handler registered via [`provide`].
 pub fn dispatch_call(service: &str, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
-  let mut handler = state_cell::with_state(|state| state.service_handlers.remove(service)).ok_or_else(|| format!("no handler registered for service \"{service}\""))?;
+  if let Some(mut cb) = state_cell::with_state(|state| state.callback_handlers.get_mut(&CallbackKey(service, method)).and_then(Option::take)) {
+    let res = cb(payload);
+    state_cell::with_state(|state| {
+      if let Some(slot) = state.callback_handlers.get_mut(&CallbackKey(service, method))
+        && slot.is_none()
+      {
+        *slot = Some(cb);
+      }
+    });
+    return res;
+  }
+  let mut handler = state_cell::with_state(|state| state.service_handlers.remove(service)).ok_or_else(|| format!("no handler registered for service \"{service}\" method \"{method}\""))?;
   let res = handler(method, payload);
   state_cell::with_state(|state| {
     state.service_handlers.entry(service.to_string()).or_insert(handler);
@@ -150,6 +205,7 @@ pub fn dispatch_call(service: &str, method: &str, payload: &[u8]) -> Result<Vec<
 pub fn run_disposers() {
   let disposers = state_cell::with_state(|state| {
     state.event_handlers.clear();
+    state.callback_handlers.clear();
     state.service_handlers.clear();
     core::mem::take(&mut state.disposers)
   });
