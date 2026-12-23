@@ -51,13 +51,9 @@ pub(crate) struct SharedWasmEvent {
   pub(crate) hops: u8,
 }
 
-type SharedPublishPayload = (*const u8, usize, Arc<[u8]>);
-
 thread_local! {
   static ACTIVE_WASM_EMIT_HOPS: Cell<u8> = const { Cell::new(0) };
-  static LAST_DISPATCH_COUNT: Cell<u32> = const { Cell::new(0) };
   static IN_WIRE_PUBLISH: Cell<bool> = const { Cell::new(false) };
-  static PUBLISH_PAYLOAD_SLOT: Cell<Option<SharedPublishPayload>> = const { Cell::new(None) };
 }
 
 struct TlsGuard<T: 'static> {
@@ -156,19 +152,10 @@ impl Wire {
       .on::<WasmEvent, _>(
         move |env| {
           if active_cb.load(Ordering::Acquire)
+            && !IN_WIRE_PUBLISH.with(Cell::get)
             && let Some(wire) = weak.upgrade()
           {
-            let reached = wire.dispatch_to_topic_with(&env.event_name, env.hops, || {
-              PUBLISH_PAYLOAD_SLOT
-                .with(|c| {
-                  let s = c.take();
-                  let matched = s.as_ref().and_then(|(ptr, len, arc)| (std::ptr::eq(*ptr, env.payload.as_ptr()) && *len == env.payload.len()).then(|| Arc::clone(arc)));
-                  c.set(s);
-                  matched
-                })
-                .unwrap_or_else(|| Arc::from(env.payload.as_slice()))
-            });
-            LAST_DISPATCH_COUNT.with(|c| c.set(reached));
+            let _ = wire.dispatch_to_topic_with(&env.event_name, env.hops, || Arc::from(env.payload.as_slice()));
           }
           Ok::<(), CoreError>(())
         },
@@ -178,12 +165,29 @@ impl Wire {
     Ok(ActiveListener::new(disposable, active))
   }
 
+  fn dispatch_bucket(topic_key: &Arc<str>, bucket: &TopicBucket, payload: Arc<[u8]>, hops: u8) -> (u32, Vec<WasmPluginObserver>) {
+    let shared = SharedWasmEvent { topic: Arc::clone(topic_key), payload, hops };
+    let mut reached = 0u32;
+    let mut dropped = Vec::new();
+    for sub in bucket.subscribers.values() {
+      match sub.event_tx.try_send(shared.clone()) {
+        Ok(()) => reached = reached.saturating_add(1),
+        Err(TrySendError::Full(_) | TrySendError::Closed(_)) => {
+          if let Some(obs) = &sub.observer {
+            dropped.push(obs.clone());
+          }
+        }
+      }
+    }
+    (reached, dropped)
+  }
+
   fn dispatch_to_topic(&self, topic: &str, payload: Arc<[u8]>, hops: u8) -> u32 {
     self.dispatch_to_topic_with(topic, hops, || payload)
   }
 
   fn dispatch_to_topic_with(&self, topic: &str, hops: u8, make_payload: impl FnOnce() -> Arc<[u8]>) -> u32 {
-    let (topic_key, reached, dropped) = {
+    let (reached, dropped_info) = {
       let topics = read(&self.topics);
       let Some((k, bucket)) = topics.map.get_key_value(topic) else {
         return 0;
@@ -191,23 +195,13 @@ impl Wire {
       if bucket.subscribers.is_empty() {
         return 0;
       }
-      let shared = SharedWasmEvent { topic: Arc::clone(k), payload: make_payload(), hops };
-      let mut reached = 0u32;
-      let mut dropped = Vec::new();
-      for sub in bucket.subscribers.values() {
-        match sub.event_tx.try_send(shared.clone()) {
-          Ok(()) => reached = reached.saturating_add(1),
-          Err(TrySendError::Full(_) | TrySendError::Closed(_)) => {
-            if let Some(obs) = &sub.observer {
-              dropped.push(obs.clone());
-            }
-          }
-        }
-      }
-      (Arc::clone(k), reached, dropped)
+      let (reached, dropped) = Self::dispatch_bucket(k, bucket, make_payload(), hops);
+      (reached, (!dropped.is_empty()).then(|| (Arc::clone(k), dropped)))
     };
-    for obs in dropped {
-      obs.record_dropped_event(&topic_key);
+    if let Some((topic_key, dropped)) = dropped_info {
+      for obs in dropped {
+        obs.record_dropped_event(&topic_key);
+      }
     }
     reached
   }
@@ -328,31 +322,53 @@ impl Wire {
   }
 
   pub fn publish(&self, root: &Context, topic: &str, payload: Vec<u8>, hops: u8) -> Result<u32, String> {
-    let _hops_guard = TlsGuard::enter(&ACTIVE_WASM_EMIT_HOPS, hops);
-    let _pub_guard = TlsGuard::enter(&IN_WIRE_PUBLISH, true);
-    LAST_DISPATCH_COUNT.with(|c| c.set(0));
     let events = root.events();
-    let has_wasm_listeners = events.listener_count_of::<WasmEvent>() > 0;
-    let has_raw_listeners = events.listener_count(topic) > 0;
-    if !has_wasm_listeners && !has_raw_listeners {
-      return Ok(0);
-    }
-    if has_raw_listeners {
-      let shared: Arc<[u8]> = if has_wasm_listeners {
-        let shared: Arc<[u8]> = Arc::from(payload.as_slice());
-        let env = WasmEventEnvelope { event_name: topic.to_owned(), payload, hops };
-        let _payload_guard = TlsGuard::enter(&PUBLISH_PAYLOAD_SLOT, Some((env.payload.as_ptr(), env.payload.len(), Arc::clone(&shared))));
-        events.emit::<WasmEvent>(&env).map_err(|e| e.to_string())?;
-        shared
-      } else {
-        Arc::from(payload)
+    let (reached, dropped_info, ext_wasm, ext_raw, shared_for_raw, payload_for_wasm) = {
+      let topics = read(&self.topics);
+      let own_shared = usize::from(topics.shared_listener.is_some());
+      let entry = topics.map.get_key_value(topic);
+      let (has_local_subs, own_raw) = match entry {
+        Some((_, bucket)) => (!bucket.subscribers.is_empty(), usize::from(bucket.raw_listener.is_some())),
+        None => (false, 0),
       };
-      let _ = events.emit_raw(topic, shared);
-    } else {
-      let env = WasmEventEnvelope { event_name: topic.to_owned(), payload, hops };
-      events.emit::<WasmEvent>(&env).map_err(|e| e.to_string())?;
+      let ext_wasm = events.listener_count_of::<WasmEvent>() > own_shared;
+      let ext_raw = events.listener_count(topic) > own_raw;
+      if !has_local_subs && !ext_wasm && !ext_raw {
+        return Ok(0);
+      }
+      if let Some((k, bucket)) = entry.filter(|(_, b)| !b.subscribers.is_empty()) {
+        let (shared, payload_for_wasm) = if ext_wasm { (Arc::from(payload.as_slice()), Some(payload)) } else { (Arc::from(payload), None) };
+        let shared_for_raw = ext_raw.then(|| Arc::clone(&shared));
+        let (reached, dropped) = Self::dispatch_bucket(k, bucket, shared, hops);
+        let dropped_info = (!dropped.is_empty()).then(|| (Arc::clone(k), dropped));
+        (reached, dropped_info, ext_wasm, ext_raw, shared_for_raw, payload_for_wasm)
+      } else {
+        (0, None, ext_wasm, ext_raw, None, Some(payload))
+      }
+    };
+    if let Some((topic_key, dropped)) = dropped_info {
+      for obs in dropped {
+        obs.record_dropped_event(&topic_key);
+      }
     }
-    Ok(LAST_DISPATCH_COUNT.with(Cell::get))
+    if ext_wasm || ext_raw {
+      let _hops_guard = TlsGuard::enter(&ACTIVE_WASM_EMIT_HOPS, hops);
+      let _pub_guard = TlsGuard::enter(&IN_WIRE_PUBLISH, true);
+      let shared_for_raw = match (shared_for_raw, ext_wasm, ext_raw, payload_for_wasm) {
+        (shared, true, _, Some(payload)) => {
+          let shared = shared.or_else(|| ext_raw.then(|| Arc::from(payload.as_slice())));
+          let env = WasmEventEnvelope { event_name: topic.to_owned(), payload, hops };
+          events.emit::<WasmEvent>(&env).map_err(|e| e.to_string())?;
+          shared
+        }
+        (None, false, true, Some(payload)) => Some(Arc::from(payload)),
+        (shared, _, _, _) => shared,
+      };
+      if let Some(shared) = shared_for_raw {
+        let _ = events.emit_raw(topic, shared);
+      }
+    }
+    Ok(reached)
   }
 
   pub fn service_epoch(&self) -> u64 {

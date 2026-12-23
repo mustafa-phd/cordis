@@ -289,6 +289,322 @@ fn wire_publish_with_zero_raw_listeners_and_raw_only_listeners_preserves_exact_d
   assert_eq!(raw_seen.lock().unwrap()[0], large);
 }
 
+#[tokio::test]
+async fn wire_publish_direct_local_dispatch_and_unsubscribed_fast_path() {
+  use crate::common::build_event_pubsub_plugin_wasm;
+  use cordis_core::{FiberSnapshot, Inject};
+  use cordis_package_wasm::{WasmEvent, WasmPluginLoader, WasmTrustPolicy};
+  use std::time::Duration;
+  use tokio::sync::mpsc;
+
+  const TOPIC: &str = "direct:topic";
+  const UNSUB_TOPIC: &str = "direct:unsubscribed";
+
+  let ctx = Context::new();
+  let wire = Wire::for_context(&ctx).unwrap();
+
+  let (tx_a, mut rx_a) = mpsc::unbounded_channel::<(String, Vec<u8>)>();
+  let (tx_b, mut rx_b) = mpsc::unbounded_channel::<(String, Vec<u8>)>();
+  ctx
+    .provide_named(
+      "rec_direct_a",
+      Arc::new(WasmRpcService::new_sync("rec_direct_a", move |m, p| {
+        tx_a.send((m.to_owned(), p)).map_err(|e| e.to_string())?;
+        Ok(Vec::new())
+      })),
+    )
+    .unwrap();
+  ctx
+    .provide_named(
+      "rec_direct_b",
+      Arc::new(WasmRpcService::new_sync("rec_direct_b", move |m, p| {
+        tx_b.send((m.to_owned(), p)).map_err(|e| e.to_string())?;
+        Ok(Vec::new())
+      })),
+    )
+    .unwrap();
+
+  // Zero subscribers and zero external listeners returns Ok(0).
+  assert_eq!(wire.publish(&ctx, UNSUB_TOPIC, vec![0xAA; 64], 0).unwrap(), 0);
+
+  let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_events([TOPIC]);
+  let comp_a = loader.into_component(loader.compile_bytes_async("direct-a", build_event_pubsub_plugin_wasm(TOPIC, "rec_direct_a")).await.unwrap(), Inject::from_names(["rec_direct_a"]));
+  let comp_b = loader.into_component(loader.compile_bytes_async("direct-b", build_event_pubsub_plugin_wasm(TOPIC, "rec_direct_b")).await.unwrap(), Inject::from_names(["rec_direct_b"]));
+  let fiber_a = ctx.components().use_component(comp_a).unwrap();
+  let fiber_b = ctx.components().use_component(comp_b).unwrap();
+  assert_eq!(fiber_a.settle().await, FiberSnapshot::Active);
+  assert_eq!(fiber_b.settle().await, FiberSnapshot::Active);
+
+  assert_eq!(ctx.events().listener_count_of::<WasmEvent>(), 1);
+  assert_eq!(ctx.events().listener_count(TOPIC), 1);
+  assert_eq!(ctx.events().listener_count(UNSUB_TOPIC), 0);
+
+  // Unsubscribed topic fast path returns Ok(0) even while another WASM topic is subscribed.
+  assert_eq!(wire.publish(&ctx, UNSUB_TOPIC, vec![0xBB; 64], 0).unwrap(), 0);
+
+  // Direct WASM-to-WASM delivery across small and multi-KiB payloads with zero external listeners.
+  for (i, size) in [64usize, 1024, 4 * 1024, 16 * 1024].into_iter().enumerate() {
+    let mut payload = vec![(i as u8).wrapping_add(0x21); size];
+    payload[0] = 0x5A;
+    *payload.last_mut().unwrap() = 0xA5;
+    let reached = wire.publish(&ctx, TOPIC, payload.clone(), 1).unwrap();
+    assert_eq!(reached, 2, "expected 2 local subscribers reached for {size} B payload");
+
+    let (topic_a, bytes_a) = tokio::time::timeout(Duration::from_secs(2), rx_a.recv()).await.expect("timed out waiting for sub A").expect("rx_a open");
+    let (topic_b, bytes_b) = tokio::time::timeout(Duration::from_secs(2), rx_b.recv()).await.expect("timed out waiting for sub B").expect("rx_b open");
+    assert_eq!(topic_a, TOPIC);
+    assert_eq!(topic_b, TOPIC);
+    assert_eq!(bytes_a, payload);
+    assert_eq!(bytes_b, payload);
+  }
+
+  tokio::task::yield_now().await;
+  assert!(rx_a.try_recv().is_err(), "expected no duplicate deliveries for sub A");
+  assert!(rx_b.try_recv().is_err(), "expected no duplicate deliveries for sub B");
+
+  fiber_a.dispose().await.unwrap();
+  fiber_b.dispose().await.unwrap();
+  assert_eq!(ctx.events().listener_count_of::<WasmEvent>(), 0);
+  assert_eq!(ctx.events().listener_count(TOPIC), 0);
+}
+
+#[tokio::test]
+async fn wire_publish_external_typed_and_raw_listeners_deliver_once_without_wasm_duplicates() {
+  use crate::common::build_event_pubsub_plugin_wasm;
+  use cordis_core::{EventOptions, FiberSnapshot, Inject};
+  use cordis_package_wasm::{WasmEvent, WasmEventEnvelope, WasmPluginLoader, WasmTrustPolicy};
+  use std::time::Duration;
+  use tokio::sync::mpsc;
+
+  const TOPIC: &str = "hybrid:topic";
+
+  let ctx = Context::new();
+  let wire = Wire::for_context(&ctx).unwrap();
+
+  let (wasm_tx, mut wasm_rx) = mpsc::unbounded_channel::<(String, Vec<u8>)>();
+  ctx
+    .provide_named(
+      "rec_hybrid",
+      Arc::new(WasmRpcService::new_sync("rec_hybrid", move |m, p| {
+        wasm_tx.send((m.to_owned(), p)).map_err(|e| e.to_string())?;
+        Ok(Vec::new())
+      })),
+    )
+    .unwrap();
+
+  let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_events([TOPIC]);
+  let comp = loader.into_component(loader.compile_bytes_async("hybrid-sub", build_event_pubsub_plugin_wasm(TOPIC, "rec_hybrid")).await.unwrap(), Inject::from_names(["rec_hybrid"]));
+  let fiber = ctx.components().use_component(comp).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+
+  // Case A: Local WASM subscriber + external WasmEvent listener only.
+  let ext_wasm_seen = Arc::new(Mutex::new(Vec::new()));
+  let ew = Arc::clone(&ext_wasm_seen);
+  let ext_wasm_disp = ctx
+    .events()
+    .on::<WasmEvent, _>(
+      move |env| {
+        ew.lock().unwrap().push((env.event_name.clone(), env.payload.clone(), env.hops));
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  assert_eq!(ctx.events().listener_count_of::<WasmEvent>(), 2);
+  assert_eq!(ctx.events().listener_count(TOPIC), 1);
+
+  assert_eq!(wire.publish(&ctx, TOPIC, b"case-a".to_vec(), 2).unwrap(), 1);
+  let (t, b) = tokio::time::timeout(Duration::from_secs(2), wasm_rx.recv()).await.expect("case-a wasm delivery").unwrap();
+  assert_eq!((t.as_str(), b.as_slice()), (TOPIC, b"case-a".as_slice()));
+  assert_eq!(*ext_wasm_seen.lock().unwrap(), vec![(TOPIC.to_owned(), b"case-a".to_vec(), 2)]);
+  tokio::task::yield_now().await;
+  assert!(wasm_rx.try_recv().is_err(), "case-a: WASM subscriber must not receive duplicate delivery");
+  ext_wasm_disp.dispose_sync().unwrap();
+
+  // Case B: Local WASM subscriber + external on_raw listener only.
+  let ext_raw_seen = Arc::new(Mutex::new(Vec::new()));
+  let er = Arc::clone(&ext_raw_seen);
+  let ext_raw_disp = ctx
+    .events()
+    .on_raw(
+      TOPIC,
+      move |payload| {
+        er.lock().unwrap().push(payload.to_vec());
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  assert_eq!(ctx.events().listener_count_of::<WasmEvent>(), 1);
+  assert_eq!(ctx.events().listener_count(TOPIC), 2);
+
+  assert_eq!(wire.publish(&ctx, TOPIC, b"case-b".to_vec(), 3).unwrap(), 1);
+  let (t, b) = tokio::time::timeout(Duration::from_secs(2), wasm_rx.recv()).await.expect("case-b wasm delivery").unwrap();
+  assert_eq!((t.as_str(), b.as_slice()), (TOPIC, b"case-b".as_slice()));
+  assert_eq!(*ext_raw_seen.lock().unwrap(), vec![b"case-b".to_vec()]);
+  tokio::task::yield_now().await;
+  assert!(wasm_rx.try_recv().is_err(), "case-b: WASM subscriber must not receive duplicate delivery");
+
+  // Case C: Local WASM subscriber + external WasmEvent + external on_raw.
+  ext_wasm_seen.lock().unwrap().clear();
+  ext_raw_seen.lock().unwrap().clear();
+  let ew2 = Arc::clone(&ext_wasm_seen);
+  let ext_wasm_disp2 = ctx
+    .events()
+    .on::<WasmEvent, _>(
+      move |env| {
+        ew2.lock().unwrap().push((env.event_name.clone(), env.payload.clone(), env.hops));
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  assert_eq!(ctx.events().listener_count_of::<WasmEvent>(), 2);
+  assert_eq!(ctx.events().listener_count(TOPIC), 2);
+
+  assert_eq!(wire.publish(&ctx, TOPIC, b"case-c".to_vec(), 4).unwrap(), 1);
+  let (t, b) = tokio::time::timeout(Duration::from_secs(2), wasm_rx.recv()).await.expect("case-c wasm delivery").unwrap();
+  assert_eq!((t.as_str(), b.as_slice()), (TOPIC, b"case-c".as_slice()));
+  assert_eq!(*ext_wasm_seen.lock().unwrap(), vec![(TOPIC.to_owned(), b"case-c".to_vec(), 4)]);
+  assert_eq!(*ext_raw_seen.lock().unwrap(), vec![b"case-c".to_vec()]);
+  tokio::task::yield_now().await;
+  assert!(wasm_rx.try_recv().is_err(), "case-c: WASM subscriber must not receive duplicate delivery");
+
+  // Case D: Direct host emit::<WasmEvent> and emit_raw still reach the WASM subscriber.
+  ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: TOPIC.to_owned(), payload: b"host-wasm".to_vec(), hops: 0 }).unwrap();
+  let (t, b) = tokio::time::timeout(Duration::from_secs(2), wasm_rx.recv()).await.expect("host-wasm delivery").unwrap();
+  assert_eq!((t.as_str(), b.as_slice()), (TOPIC, b"host-wasm".as_slice()));
+
+  ctx.events().emit_raw(TOPIC, Arc::from(b"host-raw".as_slice())).unwrap();
+  let (t, b) = tokio::time::timeout(Duration::from_secs(2), wasm_rx.recv()).await.expect("host-raw delivery").unwrap();
+  assert_eq!((t.as_str(), b.as_slice()), (TOPIC, b"host-raw".as_slice()));
+
+  ext_wasm_disp2.dispose_sync().unwrap();
+  ext_raw_disp.dispose_sync().unwrap();
+  fiber.dispose().await.unwrap();
+  assert_eq!(ctx.events().listener_count_of::<WasmEvent>(), 0);
+  assert_eq!(ctx.events().listener_count(TOPIC), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wire_concurrent_subscribe_unsubscribe_and_publish_with_external_listeners() {
+  use crate::common::build_event_pubsub_plugin_wasm;
+  use cordis_core::{EventOptions, FiberSnapshot, Inject};
+  use cordis_package_wasm::{WasmEvent, WasmPluginLoader, WasmTrustPolicy};
+  use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+  use tokio::sync::mpsc;
+
+  const TOPIC_A: &str = "wire:ext_race:a";
+  const TOPIC_B: &str = "wire:ext_race:b";
+  const RECORDER: &str = "wire_ext_race_recorder";
+
+  let ctx = Context::new();
+  let wire = Wire::for_context(&ctx).unwrap();
+
+  let (tx, _rx) = mpsc::unbounded_channel::<(String, Vec<u8>)>();
+  ctx
+    .provide_named(
+      RECORDER,
+      Arc::new(WasmRpcService::new_sync(RECORDER, move |method, payload| {
+        let _ = tx.send((method.to_owned(), payload));
+        Ok(Vec::new())
+      })),
+    )
+    .unwrap();
+
+  let ext_wasm_hits = Arc::new(AtomicUsize::new(0));
+  let ext_raw_a_hits = Arc::new(AtomicUsize::new(0));
+  let ewh = Arc::clone(&ext_wasm_hits);
+  let ext_wasm_disp = ctx
+    .events()
+    .on::<WasmEvent, _>(
+      move |_| {
+        ewh.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  let erh = Arc::clone(&ext_raw_a_hits);
+  let ext_raw_disp = ctx
+    .events()
+    .on_raw(
+      TOPIC_A,
+      move |_| {
+        erh.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_events([TOPIC_A, TOPIC_B]);
+  let compiled_a = loader.compile_bytes_async("wire-ext-a", build_event_pubsub_plugin_wasm(TOPIC_A, RECORDER)).await.unwrap();
+  let compiled_b = loader.compile_bytes_async("wire-ext-b", build_event_pubsub_plugin_wasm(TOPIC_B, RECORDER)).await.unwrap();
+  let inject = Inject::from_names([RECORDER]);
+
+  let stop = Arc::new(AtomicBool::new(false));
+  let stop_pub = Arc::clone(&stop);
+  let pub_ctx = ctx.clone();
+  let pub_wire = Arc::clone(&wire);
+  let published_total = Arc::new(AtomicUsize::new(0));
+  let published_a = Arc::new(AtomicUsize::new(0));
+  let pt = Arc::clone(&published_total);
+  let pa = Arc::clone(&published_a);
+  let publisher = tokio::spawn(async move {
+    let mut seq = 0usize;
+    while !stop_pub.load(Ordering::Acquire) {
+      let is_a = seq.is_multiple_of(2);
+      let topic = if is_a { TOPIC_A } else { TOPIC_B };
+      pub_wire.publish(&pub_ctx, topic, b"tick".to_vec(), 0).unwrap();
+      pt.fetch_add(1, Ordering::Relaxed);
+      if is_a {
+        pa.fetch_add(1, Ordering::Relaxed);
+      }
+      seq = seq.wrapping_add(1);
+      tokio::task::yield_now().await;
+    }
+  });
+
+  let mut active_fiber = ctx.components().use_component(loader.into_component(compiled_a.clone(), inject.clone())).unwrap();
+  assert_eq!(active_fiber.settle().await, FiberSnapshot::Active);
+  let mut active_topic = TOPIC_A;
+
+  for _ in 0..16u32 {
+    let (next_compiled, next_topic) = if active_topic == TOPIC_A { (&compiled_b, TOPIC_B) } else { (&compiled_a, TOPIC_A) };
+    let next_comp = loader.into_component(next_compiled.clone(), inject.clone());
+    let old_fiber = active_fiber;
+    let ctx_mount = ctx.clone();
+
+    let (dispose_res, mount_res) = tokio::join!(
+      tokio::spawn(async move { old_fiber.dispose().await.unwrap() }),
+      tokio::spawn(async move {
+        let f = ctx_mount.components().use_component(next_comp).unwrap();
+        assert_eq!(f.settle().await, FiberSnapshot::Active);
+        f
+      })
+    );
+    dispose_res.unwrap();
+    active_fiber = mount_res.unwrap();
+    active_topic = next_topic;
+    assert_eq!(ctx.events().listener_count_of::<WasmEvent>(), 2);
+  }
+
+  stop.store(true, Ordering::Release);
+  publisher.await.unwrap();
+
+  active_fiber.dispose().await.unwrap();
+  assert_eq!(wire.topic_count(), 0);
+  assert_eq!(ctx.events().listener_count_of::<WasmEvent>(), 1);
+  assert_eq!(ext_wasm_hits.load(Ordering::Relaxed), published_total.load(Ordering::Relaxed), "external WasmEvent listener must never drop notifications during concurrent subscribe/unsubscribe");
+  assert_eq!(ext_raw_a_hits.load(Ordering::Relaxed), published_a.load(Ordering::Relaxed), "external on_raw listener must never drop notifications during concurrent subscribe/unsubscribe");
+
+  ext_wasm_disp.dispose_sync().unwrap();
+  ext_raw_disp.dispose_sync().unwrap();
+  assert_eq!(ctx.events().listener_count_of::<WasmEvent>(), 0);
+  assert_eq!(ctx.events().listener_count(TOPIC_A), 0);
+}
+
 #[test]
 fn max_call_duration_clamps_to_tighter_ceiling() {
   use std::time::Duration;
