@@ -969,14 +969,6 @@ pub mod static_files {
     precompressed: Option<&'static str>,
   }
   #[cfg(not(target_arch = "wasm32"))]
-  struct PhasePlan {
-    direct: FileCandidate,
-    allow_redirect: bool,
-    precompressed: Vec<FileCandidate>,
-    index: Vec<FileCandidate>,
-    extensions: Vec<FileCandidate>,
-  }
-  #[cfg(not(target_arch = "wasm32"))]
   fn push_candidate(urls: &mut Vec<Url>, url: Url, logical: Url, precompressed: Option<&'static str>) -> FileCandidate {
     let idx = urls.len();
     urls.push(url);
@@ -990,42 +982,6 @@ pub mod static_files {
       }
     }
     out.push(push_candidate(urls, logical.clone(), logical, None));
-  }
-  #[cfg(not(target_arch = "wasm32"))]
-  fn build_phase(
-    urls: &mut Vec<Url>, root: &Url, segs: &[&str], cfg: &StaticConfig, ends_with_slash: bool, allow_redirect: bool, pre_encs: &[(&'static str, &'static str)],
-  ) -> Result<PhasePlan, FsError> {
-    let t = push_segments(root, segs)?;
-    let mut precompressed = Vec::new();
-    if !segs.is_empty() && !ends_with_slash {
-      for &(enc, ext) in pre_encs {
-        if let Some(pu) = append_ext(&t, ext) {
-          precompressed.push(push_candidate(urls, pu, t.clone(), Some(enc)));
-        }
-      }
-    }
-    let direct = push_candidate(urls, t.clone(), t.clone(), None);
-    let mut index = Vec::new();
-    if !allow_redirect {
-      for i in &cfg.index {
-        let idx_segs: Vec<&str> = i.split('/').filter(|s| !s.is_empty()).collect();
-        if let Ok(u) = push_segments(&t, &idx_segs) {
-          push_file_variants(urls, &mut index, u, pre_encs);
-        }
-      }
-    }
-    let mut extensions = Vec::new();
-    if let Some((last, init)) = segs.split_last() {
-      for x in &cfg.extensions {
-        let with_ext = format!("{last}.{}", x.trim_start_matches('.'));
-        let mut ext_segs = init.to_vec();
-        ext_segs.push(&with_ext);
-        if let Ok(u) = push_segments(root, &ext_segs) {
-          push_file_variants(urls, &mut extensions, u, pre_encs);
-        }
-      }
-    }
-    Ok(PhasePlan { direct, allow_redirect, precompressed, index, extensions })
   }
   #[cfg(not(target_arch = "wasm32"))]
   fn url_rel_segments(root: &Url, url: &Url) -> Option<Vec<String>> {
@@ -1088,39 +1044,85 @@ pub mod static_files {
     Ok(None)
   }
   #[cfg(not(target_arch = "wasm32"))]
-  async fn eval_phase(
-    fs: &Fs, root: &Url, excludes: &GlobMatcher, dotfiles: DotfilesPolicy, urls: &[Url], results: &[Result<ResolveAndStatResult, FsError>], phase: &PhasePlan,
+  async fn probe_file_list(fs: &Fs, root: &Url, excludes: &GlobMatcher, dotfiles: DotfilesPolicy, urls: &[Url], list: &[FileCandidate]) -> Result<Option<ResolveOutcome>, FsError> {
+    if list.is_empty() {
+      return Ok(None);
+    }
+    let results = fs.resolve_and_stat_batch(urls, StatOptions::default()).await?;
+    eval_file_list(fs, root, excludes, dotfiles, urls, &results, list).await
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  #[allow(clippy::too_many_arguments)]
+  async fn resolve_phase(
+    fs: &Fs, root: &Url, excludes: &GlobMatcher, segs: &[&str], cfg: &StaticConfig, ends_with_slash: bool, allow_redirect: bool, probe_index: bool, probe_extensions: bool,
+    pre_encs: &[(&'static str, &'static str)],
   ) -> Result<ResolveOutcome, FsError> {
-    if let Some(found) = eval_file_list(fs, root, excludes, dotfiles, urls, results, &phase.precompressed).await? {
+    let t = push_segments(root, segs)?;
+    let mut urls = Vec::with_capacity(pre_encs.len() + 1);
+    let mut precompressed = Vec::new();
+    if !segs.is_empty() && !ends_with_slash {
+      for &(enc, ext) in pre_encs {
+        if let Some(pu) = append_ext(&t, ext) {
+          precompressed.push(push_candidate(&mut urls, pu, t.clone(), Some(enc)));
+        }
+      }
+    }
+    let direct = push_candidate(&mut urls, t.clone(), t.clone(), None);
+    let results = fs.resolve_and_stat_batch(&urls, StatOptions::default()).await?;
+    if let Some(found) = eval_file_list(fs, root, excludes, cfg.dotfiles, &urls, &results, &precompressed).await? {
       return Ok(found);
     }
-    let direct_res = match results.get(phase.direct.idx) {
+    let direct_res = match results.get(direct.idx) {
       Some(r) => r.clone(),
       None => {
-        let mut batch = fs.resolve_and_stat_batch(std::slice::from_ref(&urls[phase.direct.idx]), StatOptions::default()).await?;
+        let mut batch = fs.resolve_and_stat_batch(std::slice::from_ref(&urls[direct.idx]), StatOptions::default()).await?;
         batch.pop().unwrap_or_else(|| Err(FsError::new(FsErrorCode::NotFound, None, "not found")))
       }
     };
     match direct_res {
       Ok(r) if r.stats.entry_type == EntryType::File => {
-        check_url_access(root, &phase.direct.logical, &r.url, excludes, dotfiles)?;
-        Ok(into_file_outcome(phase.direct.logical.clone(), r, None))
+        check_url_access(root, &direct.logical, &r.url, excludes, cfg.dotfiles)?;
+        Ok(into_file_outcome(direct.logical, r, None))
       }
       Ok(r) if r.stats.entry_type == EntryType::Directory => {
-        check_url_access(root, &phase.direct.logical, &r.url, excludes, dotfiles)?;
-        if phase.allow_redirect {
+        check_url_access(root, &direct.logical, &r.url, excludes, cfg.dotfiles)?;
+        if allow_redirect {
           return Ok(ResolveOutcome::RedirectDir);
         }
-        if let Some(found) = eval_file_list(fs, root, excludes, dotfiles, urls, results, &phase.index).await? {
-          return Ok(found);
+        if probe_index && !cfg.index.is_empty() {
+          let mut idx_urls = Vec::new();
+          let mut index = Vec::new();
+          for i in &cfg.index {
+            let idx_segs: Vec<&str> = i.split('/').filter(|s| !s.is_empty()).collect();
+            if let Ok(u) = push_segments(&t, &idx_segs) {
+              push_file_variants(&mut idx_urls, &mut index, u, pre_encs);
+            }
+          }
+          if let Some(found) = probe_file_list(fs, root, excludes, cfg.dotfiles, &idx_urls, &index).await? {
+            return Ok(found);
+          }
         }
         Err(FsError::new(FsErrorCode::NotFound, None, "index not found"))
       }
       Err(e) => {
         if e.code == FsErrorCode::NotFound
-          && let Some(found) = eval_file_list(fs, root, excludes, dotfiles, urls, results, &phase.extensions).await?
+          && probe_extensions
+          && !cfg.extensions.is_empty()
+          && let Some((last, init)) = segs.split_last()
         {
-          return Ok(found);
+          let mut ext_urls = Vec::new();
+          let mut extensions = Vec::new();
+          for x in &cfg.extensions {
+            let with_ext = format!("{last}.{}", x.trim_start_matches('.'));
+            let mut ext_segs = init.to_vec();
+            ext_segs.push(&with_ext);
+            if let Ok(u) = push_segments(root, &ext_segs) {
+              push_file_variants(&mut ext_urls, &mut extensions, u, pre_encs);
+            }
+          }
+          if let Some(found) = probe_file_list(fs, root, excludes, cfg.dotfiles, &ext_urls, &extensions).await? {
+            return Ok(found);
+          }
         }
         Err(e)
       }
@@ -1132,31 +1134,12 @@ pub mod static_files {
   async fn resolve(
     fs: &Fs, root: &Url, excludes: &GlobMatcher, segs: &[&str], cfg: &StaticConfig, ends_with_slash: bool, allow_redirect: bool, pre_encs: &[(&'static str, &'static str)],
   ) -> Result<ResolveOutcome, FsError> {
-    let mut urls = Vec::new();
-    let primary = build_phase(&mut urls, root, segs, cfg, ends_with_slash, allow_redirect, pre_encs)?;
-    let spa = match cfg.spa_fallback {
-      Some(ref fallback) => {
-        let spa_segs: Vec<&str> = fallback.trim_start_matches('/').split('/').filter(|s| !s.is_empty() && *s != ".").collect();
-        Some(build_phase(&mut urls, root, &spa_segs, cfg, fallback.ends_with('/'), false, pre_encs)?)
-      }
-      None => None,
-    };
-    let results = fs.resolve_and_stat_batch(&urls, StatOptions::default()).await?;
-    match eval_phase(fs, root, excludes, cfg.dotfiles, &urls, &results, &primary).await {
+    match resolve_phase(fs, root, excludes, segs, cfg, ends_with_slash, allow_redirect, !allow_redirect, true, pre_encs).await {
       Err(e) if e.code == FsErrorCode::NotFound => {
-        if let Some(ref spa_phase) = spa {
-          if results.len() <= spa_phase.precompressed.first().map_or(spa_phase.direct.idx, |c| c.idx) {
-            let spa_start = spa_phase.precompressed.first().map_or(spa_phase.direct.idx, |c| c.idx);
-            let spa_results = fs.resolve_and_stat_batch(&urls[spa_start..], StatOptions::default()).await?;
-            let mut full_results = Vec::with_capacity(spa_start + spa_results.len());
-            for _ in 0..spa_start {
-              full_results.push(Err(FsError::new(FsErrorCode::NotFound, None, "skipped")));
-            }
-            full_results.extend(spa_results);
-            eval_phase(fs, root, excludes, cfg.dotfiles, &urls, &full_results, spa_phase).await
-          } else {
-            eval_phase(fs, root, excludes, cfg.dotfiles, &urls, &results, spa_phase).await
-          }
+        if let Some(ref fallback) = cfg.spa_fallback {
+          let spa_segs: Vec<&str> = fallback.trim_start_matches('/').split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+          let spa_is_dir = fallback.ends_with('/');
+          resolve_phase(fs, root, excludes, &spa_segs, cfg, spa_is_dir, false, spa_is_dir, false, pre_encs).await
         } else {
           Err(e)
         }

@@ -950,8 +950,10 @@ pub mod compression {
   use crate::protocol::{CompressionConfig, CompressionEncoding, ServerError};
   use bytes::Bytes;
   use flate2::write::{GzEncoder, ZlibEncoder};
-  use futures_util::{Stream, StreamExt, stream};
+  use futures_util::{Stream, StreamExt, future::poll_fn, stream};
   use std::io::Write;
+  use std::pin::Pin;
+  use std::task::Poll;
   use tokio::runtime::Handle;
 
   enum Enc {
@@ -1048,58 +1050,88 @@ pub mod compression {
     }
   }
 
+  fn compress_batch(enc: CompressionEncoding, state: Option<Enc>, buf: &[u8], finish: bool) -> (Option<Enc>, std::io::Result<Vec<u8>>) {
+    let mut e = state.unwrap_or_else(|| Enc::new(enc));
+    let mut out = if buf.is_empty() {
+      Vec::new()
+    } else {
+      match e.push(buf) {
+        Ok(v) => v,
+        Err(err) => return (None, Err(err)),
+      }
+    };
+    if finish {
+      match e.finish() {
+        Ok(tail) => {
+          out.extend_from_slice(&tail);
+          (None, Ok(out))
+        }
+        Err(err) => (None, Err(err)),
+      }
+    } else {
+      (Some(e), Ok(out))
+    }
+  }
+
   fn compress_stream_generic<B, O, S>(enc: CompressionEncoding, inp: S, wrap: fn(Vec<u8>) -> O) -> impl Stream<Item = Result<O, ServerError>> + Send
   where
     B: AsRef<[u8]> + Send + 'static,
     O: Send + 'static,
     S: Stream<Item = Result<B, ServerError>> + Unpin + Send + 'static,
   {
-    let e = Enc::new(enc);
-    stream::unfold(Some((inp, e)), move |st| async move {
-      let (mut inp, mut e) = st?;
+    stream::unfold(Some((inp, None::<Enc>)), move |st| async move {
+      let (mut inp, mut enc_state) = st?;
       loop {
-        match inp.next().await {
-          Some(Ok(c)) if c.as_ref().is_empty() => continue,
-          Some(Ok(c)) => {
-            let res = if c.as_ref().len() >= BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD
-              && let Ok(handle) = Handle::try_current()
-            {
-              match handle
-                .spawn_blocking(move || {
-                  let r = e.push(c.as_ref());
-                  (e, r)
-                })
-                .await
-              {
-                Ok((enc_back, r)) => {
-                  e = enc_back;
-                  r
-                }
-                Err(err) => {
-                  return Some((Err(ServerError::internal(err.to_string())), None));
-                }
-              }
-            } else {
-              e.push(c.as_ref())
-            };
-            match res {
-              Ok(v) if !v.is_empty() => {
-                return Some((Ok(wrap(v)), Some((inp, e))));
-              }
-              Ok(_) => continue,
-              Err(err) => {
-                return Some((Err(ServerError::internal(err.to_string())), None));
-              }
+        let mut buf = Vec::new();
+        let mut eof = false;
+        loop {
+          match inp.next().await {
+            Some(Ok(c)) if c.as_ref().is_empty() => continue,
+            Some(Ok(c)) => {
+              buf.extend_from_slice(c.as_ref());
+              break;
+            }
+            Some(Err(err)) => return Some((Err(err), None)),
+            None => {
+              eof = true;
+              break;
             }
           }
-          Some(Err(err)) => return Some((Err(err), None)),
-          None => {
-            return match e.finish() {
-              Ok(v) if !v.is_empty() => Some((Ok(wrap(v)), None)),
-              Ok(_) => None,
-              Err(err) => Some((Err(ServerError::internal(err.to_string())), None)),
-            };
+        }
+        while !eof && buf.len() < BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD {
+          let ready = poll_fn(|cx| match Pin::new(&mut inp).poll_next(cx) {
+            Poll::Ready(item) => Poll::Ready(Some(item)),
+            Poll::Pending => Poll::Ready(None),
+          })
+          .await;
+          match ready {
+            Some(Some(Ok(c))) => {
+              if !c.as_ref().is_empty() {
+                buf.extend_from_slice(c.as_ref());
+              }
+            }
+            Some(Some(Err(err))) => return Some((Err(err), None)),
+            Some(None) => eof = true,
+            None => break,
           }
+        }
+        let (next_state, res) = match Handle::try_current() {
+          Ok(handle) => match handle.spawn_blocking(move || compress_batch(enc, enc_state, &buf, eof)).await {
+            Ok(pair) => pair,
+            Err(err) => return Some((Err(ServerError::internal(err.to_string())), None)),
+          },
+          Err(_) => compress_batch(enc, enc_state, &buf, eof),
+        };
+        enc_state = next_state;
+        match res {
+          Ok(v) if eof => {
+            return if v.is_empty() { None } else { Some((Ok(wrap(v)), None)) };
+          }
+          Ok(v) if !v.is_empty() => {
+            return Some((Ok(wrap(v)), Some((inp, enc_state))));
+          }
+          Ok(_) => {}
+          Err(err) => return Some((Err(ServerError::internal(err.to_string())), None)),
         }
       }
     })
