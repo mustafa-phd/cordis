@@ -1201,6 +1201,9 @@ pub struct WasmStoreState {
   resources: Arc<PluginResourceRegistry>,
   service_cache: HashMap<String, Arc<WasmRpcService>>,
   service_cache_epoch: (u64, u64),
+  host_calls_used: u32,
+  host_fuel_charged: u64,
+  invocation_fuel_budget: Option<u64>,
 }
 
 impl wasmtime_wasi::WasiView for WasmStoreState {
@@ -1276,6 +1279,9 @@ impl WasmStoreState {
       service_cache_epoch,
       service_cache: HashMap::new(),
       resources,
+      host_calls_used: 0,
+      host_fuel_charged: 0,
+      invocation_fuel_budget: limits.effective_init_fuel(),
     }
   }
 
@@ -1285,6 +1291,36 @@ impl WasmStoreState {
 
   pub(crate) fn set_active_event_hops(&mut self, h: u8) {
     self.caller_context.set_active_event_hops(h);
+  }
+
+  pub(crate) fn reset_host_call_budget(&mut self, fuel_budget: Option<u64>) {
+    self.host_calls_used = 0;
+    self.host_fuel_charged = 0;
+    self.invocation_fuel_budget = fuel_budget;
+  }
+
+  pub(crate) fn host_fuel_charged(&self) -> u64 {
+    self.host_fuel_charged
+  }
+
+  fn charge_host_call(&mut self, import_name: &str) -> Result<(), String> {
+    let next_calls = self.host_calls_used.saturating_add(1);
+    if let Some(max_calls) = self.caller_context.limits.max_host_calls
+      && next_calls > max_calls
+    {
+      return Err(format!("host call limit exceeded on `{import_name}`: max {max_calls} host calls per invocation"));
+    }
+    let fuel_cost = self.caller_context.limits.host_call_fuel_cost.unwrap_or(0);
+    let next_fuel = self.host_fuel_charged.saturating_add(fuel_cost);
+    if let Some(budget) = self.invocation_fuel_budget
+      && fuel_cost > 0
+      && next_fuel > budget
+    {
+      return Err(format!("host call fuel budget exceeded on `{import_name}`: charged {next_fuel} exceeds invocation fuel budget {budget}"));
+    }
+    self.host_calls_used = next_calls;
+    self.host_fuel_charged = next_fuel;
+    Ok(())
   }
 
   pub fn ctx(&self) -> &Context {
@@ -1404,6 +1440,9 @@ impl WasmStoreState {
 
 impl bindings::cordis::plugin::host::Host for WasmStoreState {
   async fn log(&mut self, level: bindings::cordis::plugin::host::Level, message: String) {
+    if self.charge_host_call("log").is_err() {
+      return;
+    }
     use bindings::cordis::plugin::host::Level as L;
     let mapped = match level {
       L::Trace => WasmLogLevel::Trace,
@@ -1420,12 +1459,19 @@ impl bindings::cordis::plugin::host::Host for WasmStoreState {
   }
 
   async fn subscribe(&mut self, topic: String) -> Result<(), String> {
+    self.charge_host_call("subscribe")?;
     self.check_ident_len("event topic", &topic)?;
     self.caller_context.check_event_capability(&topic)?;
     self.resources.subscribe(self.slot_id, &self.root_ctx, topic, self.event_tx.clone(), self.observer.clone())
   }
 
   async fn emit(&mut self, topic: String, payload: Vec<u8>) -> Result<u32, String> {
+    if let Err(err) = self.charge_host_call("emit") {
+      if let Some(sink) = &self.log_sink {
+        sink(self.plugin_name(), WasmLogLevel::Warn, &err);
+      }
+      return Err(err);
+    }
     let check = self
       .check_ident_len("event topic", &topic)
       .and_then(|()| self.caller_context.check_event_capability(&topic))
@@ -1455,6 +1501,7 @@ impl bindings::cordis::plugin::host::Host for WasmStoreState {
   }
 
   async fn provide(&mut self, service: String) -> Result<(), String> {
+    self.charge_host_call("provide")?;
     self.check_ident_len("service name", &service)?;
     if service.trim().is_empty() {
       return Err("service name cannot be empty".into());
@@ -1479,6 +1526,7 @@ impl bindings::cordis::plugin::host::Host for WasmStoreState {
   }
 
   async fn call(&mut self, service: String, method: String, payload: Vec<u8>) -> Result<Vec<u8>, String> {
+    self.charge_host_call("call")?;
     self.check_ident_len("service name", &service)?;
     self.check_ident_len("rpc method name", &method)?;
     self.check_service_capability(&service)?;

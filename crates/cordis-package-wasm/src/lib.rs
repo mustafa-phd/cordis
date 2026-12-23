@@ -63,8 +63,8 @@ pub use limits::WasmResourceProfile;
 pub use limits::*;
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 pub use loader::{
-  CompiledWasmPlugin, FORBIDDEN_NATIVE_EXTENSIONS, WasmEventDropHook, WasmPluginErrorHook, WasmPluginHandle, WasmPluginHandleSlot, WasmPluginLoader, WasmPluginObserver, WasmSignatureVerifier,
-  sha256_bytes, sha256_hex, validate_wasm_component_header,
+  CompiledWasmPlugin, FORBIDDEN_NATIVE_EXTENSIONS, WasmAllocatorMetricsSnapshot, WasmEventDropHook, WasmLoaderMetricsSnapshot, WasmPluginErrorHook, WasmPluginHandle, WasmPluginHandleSlot,
+  WasmPluginHealth, WasmPluginLoader, WasmPluginMetricsSnapshot, WasmPluginObserver, WasmPoolMetrics, WasmSignatureVerifier, sha256_bytes, sha256_hex, validate_wasm_component_header,
 };
 #[cfg(feature = "host")]
 pub use manifest::*;

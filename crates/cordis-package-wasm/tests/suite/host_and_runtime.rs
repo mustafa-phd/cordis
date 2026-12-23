@@ -1589,3 +1589,286 @@ async fn host_emit_rejects_oversized_payload_from_guest_with_error_and_warn_log(
   );
   fiber.dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn observer_snapshot_reset_and_handle_health_transitions() {
+  use cordis_package_wasm::{WasmPluginHealth, WasmPluginMetricsSnapshot};
+
+  let observer = WasmPluginObserver::new();
+  let empty = observer.snapshot();
+  assert_eq!(empty, WasmPluginMetricsSnapshot::default());
+  assert_eq!(empty.avg_latency_us, 0);
+
+  let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let wasm = common::build_static_plugin_wasm(&[], b"ok");
+  let compiled = loader.compile_bytes_async("metrics-health", wasm).await.unwrap();
+  let comp = loader.into_component_with_observer(compiled, Inject::empty(), Some(observer.clone()));
+
+  let ctx = Context::new();
+  let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+
+  let handle = observer.latest_handle().expect("observer must capture live handle");
+  assert_eq!(handle.health(), WasmPluginHealth::Healthy);
+  let idle_pool = handle.pool_metrics();
+  assert_eq!(idle_pool.max_instances, 1);
+  assert_eq!(idle_pool.available_permits, 1);
+  assert_eq!(idle_pool.active_instances, 0);
+  assert_eq!(idle_pool.idle_instances, 1);
+
+  assert_eq!(handle.call_service("svc", "ping", Vec::new()).await.unwrap(), b"ok");
+  assert_eq!(handle.call_service("svc", "ping", Vec::new()).await.unwrap(), b"ok");
+
+  let snap = observer.snapshot();
+  assert_eq!(snap.invocation_count, 2);
+  assert!(snap.total_fuel_consumed >= snap.last_fuel_consumed && snap.last_fuel_consumed > 0);
+  assert_eq!(snap.avg_latency_us, snap.total_latency_us / 2);
+  let encoded = encode_postcard(&snap).unwrap();
+  assert_eq!(decode_postcard::<WasmPluginMetricsSnapshot>(&encoded).unwrap(), snap);
+
+  observer.reset_metrics();
+  assert_eq!(observer.snapshot(), WasmPluginMetricsSnapshot::default());
+  assert!(observer.latest_handle().is_some());
+
+  // Polling dispose() once triggers the fiber abort signal synchronously before the async disposer runs.
+  let mut dispose_fut = Box::pin(fiber.dispose());
+  let polled = std::future::poll_fn(|cx| std::task::Poll::Ready(dispose_fut.as_mut().poll(cx))).await;
+  assert!(polled.is_pending(), "expected async disposer to stay pending on first poll");
+  assert_eq!(handle.health(), WasmPluginHealth::Aborted);
+
+  // Completing async disposal transitions health to Disposed permanently.
+  dispose_fut.await.unwrap();
+  assert_eq!(handle.health(), WasmPluginHealth::Disposed);
+}
+
+#[tokio::test]
+async fn handle_pool_metrics_reports_active_and_idle_instances_during_live_call() {
+  use tokio::sync::Notify;
+
+  let entered = Arc::new(Notify::new());
+  let release = Arc::new(Notify::new());
+  let entered_cb = Arc::clone(&entered);
+  let release_cb = Arc::clone(&release);
+
+  let ctx = Context::new();
+  let gate_svc = Arc::new(WasmRpcService::new("gate", move |_method, _payload| {
+    let entered = Arc::clone(&entered_cb);
+    let release = Arc::clone(&release_cb);
+    Box::pin(async move {
+      entered.notify_one();
+      release.notified().await;
+      Ok(Vec::new())
+    })
+  }));
+  let dispose_svc = Arc::new(WasmRpcService::new_sync("dispose-sink", |_m, _p| Ok(Vec::new())));
+  let _g1 = ctx.provide_named("gate", gate_svc).unwrap();
+  let _g2 = ctx.provide_named("dispose-sink", dispose_svc).unwrap();
+
+  let limits = WasmResourceLimits { max_concurrent_instances: 2, ..WasmResourceLimits::default() };
+  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let wasm = common::build_gated_loop_plugin_wasm("gate", "dispose-sink", 1, b"done");
+  let compiled = loader.compile_bytes_async("pool-metrics", wasm).await.unwrap();
+  let observer = WasmPluginObserver::new();
+  let comp = loader.into_component_with_observer(compiled, Inject::from_names(["gate", "dispose-sink"]), Some(observer.clone()));
+
+  let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+  let handle = observer.latest_handle().unwrap();
+
+  let h_call = handle.clone();
+  let task = tokio::spawn(async move { h_call.call_service("svc", "work", Vec::new()).await });
+  entered.notified().await;
+
+  let live_pool = handle.pool_metrics();
+  assert_eq!(live_pool.max_instances, 2);
+  assert_eq!(live_pool.active_instances, 1);
+  assert_eq!(live_pool.available_permits, 1);
+  assert_eq!(live_pool.idle_instances, 0);
+
+  release.notify_one();
+  assert_eq!(task.await.unwrap().unwrap(), b"done");
+
+  let after_pool = handle.pool_metrics();
+  assert_eq!(after_pool.max_instances, 2);
+  assert_eq!(after_pool.active_instances, 0);
+  assert_eq!(after_pool.available_permits, 2);
+  assert_eq!(after_pool.idle_instances, 1);
+
+  fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn host_call_cap_and_fuel_charging_enforce_budgets_and_reset_across_pooled_calls() {
+  use cordis_package_wasm::{WasmLogLevel, WasmResourceProfile};
+
+  // Verify profile defaults and clamp_to semantics (including None unlimited).
+  let min_l = WasmResourceLimits::from_profile(WasmResourceProfile::Minimal);
+  let std_l = WasmResourceLimits::from_profile(WasmResourceProfile::Standard);
+  let poly_l = WasmResourceLimits::from_profile(WasmResourceProfile::Polyglot);
+  assert!(min_l.max_host_calls.unwrap() < std_l.max_host_calls.unwrap());
+  assert!(std_l.max_host_calls.unwrap() < poly_l.max_host_calls.unwrap());
+  assert!(min_l.host_call_fuel_cost.unwrap() > 0);
+  let clamped = poly_l.clamp_to(&min_l);
+  assert_eq!(clamped.max_host_calls, min_l.max_host_calls);
+  let weaker_cost = WasmResourceLimits { max_host_calls: None, host_call_fuel_cost: Some(1), ..WasmResourceLimits::default() };
+  let clamped_weaker = weaker_cost.clamp_to(&min_l);
+  assert_eq!(clamped_weaker.max_host_calls, min_l.max_host_calls);
+  assert_eq!(clamped_weaker.host_call_fuel_cost, min_l.host_call_fuel_cost);
+  let unlimited = WasmResourceLimits { max_host_calls: None, host_call_fuel_cost: None, ..WasmResourceLimits::default() };
+  assert_eq!(unlimited.clamp_to(&unlimited).max_host_calls, None);
+  assert_eq!(unlimited.clamp_to(&unlimited).host_call_fuel_cost, None);
+
+  // Component whose on-call dispatches by method name first byte:
+  // 'l' => calls host.log 5 times (returns Ok([]))
+  // 'e' => calls host.emit 3 times, returning the 3rd emit's result
+  // 'c' => calls host.call("echo", "ping", []) 3 times, returning the 3rd call's result
+  let wat = r#"(component
+    (import "cordis:plugin/host@1.0.0" (instance $host
+      (type $level' (enum "trace" "debug" "info" "warn" "error"))
+      (export "level" (type $level (eq $level')))
+      (export "log" (func (param "level" $level) (param "message" string)))
+      (export "emit" (func (param "topic" string) (param "payload" (list u8)) (result (result u32 (error string)))))
+      (export "call" (func (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
+    ))
+    (core module $mem_mod
+      (memory (export "memory") 1)
+      (global $bump (mut i32) (i32.const 4096))
+      (func (export "realloc") (param $old i32) (param $old_sz i32) (param $align i32) (param $new_sz i32) (result i32)
+        (local $p i32)
+        (local.set $p (global.get $bump))
+        (global.set $bump (i32.add (local.get $p) (local.get $new_sz)))
+        (local.get $p))
+    )
+    (core instance $mem_inst (instantiate $mem_mod))
+    (alias core export $mem_inst "memory" (core memory $memory))
+    (alias core export $mem_inst "realloc" (core func $realloc))
+    (alias export $host "log" (func $host_log))
+    (alias export $host "emit" (func $host_emit))
+    (alias export $host "call" (func $host_call))
+    (core func $core_host_log (canon lower (func $host_log) (memory $memory) (realloc $realloc)))
+    (core func $core_host_emit (canon lower (func $host_emit) (memory $memory) (realloc $realloc)))
+    (core func $core_host_call (canon lower (func $host_call) (memory $memory) (realloc $realloc)))
+    (core module $impl_mod
+      (import "env" "memory" (memory 1))
+      (import "env" "host_log" (func $host_log (param i32 i32 i32)))
+      (import "env" "host_emit" (func $host_emit (param i32 i32 i32 i32 i32)))
+      (import "env" "host_call" (func $host_call (param i32 i32 i32 i32 i32 i32 i32)))
+      (data (i32.const 512) "msg")
+      (data (i32.const 520) "ev:cap")
+      (data (i32.const 536) "echo")
+      (data (i32.const 544) "ping")
+      (func (export "apply") (param i32 i32) (result i32)
+        (i32.store (i32.const 256) (i32.const 0))
+        (i32.const 256))
+      (func (export "on_event") (param i32 i32 i32 i32) (result i32)
+        (i32.store (i32.const 256) (i32.const 0))
+        (i32.const 256))
+      (func (export "on_call") (param $svc_ptr i32) (param $svc_len i32) (param $meth_ptr i32) (param $meth_len i32) (param $p_ptr i32) (param $p_len i32) (result i32)
+        (local $tag i32)
+        (local $i i32)
+        (local.set $tag (i32.load8_u (local.get $meth_ptr)))
+        (if (i32.eq (local.get $tag) (i32.const 108)) ;; 'l'
+          (then
+            (local.set $i (i32.const 0))
+            (loop $l_loop
+              (call $host_log (i32.const 2) (i32.const 512) (i32.const 3))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br_if $l_loop (i32.lt_u (local.get $i) (i32.const 5))))
+            (i32.store (i32.const 256) (i32.const 0))
+            (i32.store (i32.const 260) (i32.const 0))
+            (i32.store (i32.const 264) (i32.const 0))
+            (return (i32.const 256))))
+        (if (i32.eq (local.get $tag) (i32.const 101)) ;; 'e'
+          (then
+            (local.set $i (i32.const 0))
+            (loop $e_loop
+              (call $host_emit (i32.const 520) (i32.const 6) (i32.const 0) (i32.const 0) (i32.const 256))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br_if $e_loop (i32.lt_u (local.get $i) (i32.const 3))))
+            (if (i32.eq (i32.load8_u (i32.const 256)) (i32.const 0))
+              (then
+                (i32.store (i32.const 260) (i32.const 0))
+                (i32.store (i32.const 264) (i32.const 0))))
+            (return (i32.const 256))))
+        (local.set $i (i32.const 0))
+        (loop $c_loop
+          (call $host_call (i32.const 536) (i32.const 4) (i32.const 544) (i32.const 4) (i32.const 0) (i32.const 0) (i32.const 256))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $c_loop (i32.lt_u (local.get $i) (i32.const 3))))
+        (i32.const 256))
+      (func (export "dispose"))
+    )
+    (core instance $impl_inst (instantiate $impl_mod
+      (with "env" (instance
+        (export "memory" (memory $memory))
+        (export "host_log" (func $core_host_log))
+        (export "host_emit" (func $core_host_emit))
+        (export "host_call" (func $core_host_call))
+      ))
+    ))
+    (func $f_apply (param "config" (list u8)) (result (result (error string)))
+      (canon lift (core func $impl_inst "apply") (memory $memory) (realloc $realloc)))
+    (func $f_on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string)))
+      (canon lift (core func $impl_inst "on_event") (memory $memory) (realloc $realloc)))
+    (func $f_on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+      (canon lift (core func $impl_inst "on_call") (memory $memory) (realloc $realloc)))
+    (func $f_dispose (canon lift (core func $impl_inst "dispose")))
+    (instance $guest_inst
+      (export "apply" (func $f_apply))
+      (export "on-event" (func $f_on_event))
+      (export "on-call" (func $f_on_call))
+      (export "dispose" (func $f_dispose))
+    )
+    (export "cordis:plugin/guest@1.0.0" (instance $guest_inst))
+  )"#;
+  let wasm = wat::parse_str(wat).expect("host-call-cap WAT must parse");
+
+  let ctx = Context::new();
+  let rpc_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+  let rpc_calls_cb = Arc::clone(&rpc_calls);
+  let _svc = ctx
+    .provide_named(
+      "echo",
+      Arc::new(WasmRpcService::new_sync("echo", move |_m, p| {
+        rpc_calls_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(p)
+      })),
+    )
+    .unwrap();
+
+  let logs = Arc::new(Mutex::new(Vec::<(WasmLogLevel, String)>::new()));
+  let logs_cb = Arc::clone(&logs);
+  let limits = WasmResourceLimits { max_host_calls: Some(2), host_call_fuel_cost: Some(50_000), ..WasmResourceLimits::default() };
+  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_events(["ev:cap"]).with_log_sink(Arc::new(move |_plugin, lvl, msg| {
+    logs_cb.lock().unwrap().push((lvl, msg.to_owned()));
+  }));
+
+  let observer = WasmPluginObserver::new();
+  let compiled = loader.compile_bytes_async("host-cap", wasm).await.unwrap();
+  let comp = loader.into_component_with_observer(compiled, Inject::from_names(["echo"]), Some(observer.clone()));
+  let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+  let handle = observer.latest_handle().unwrap();
+
+  // 1. Repeated log: 5 attempts with cap=2 -> only 2 logs emitted, no panic, fuel reflects 2 * 50_000 host fuel.
+  handle.call_service("svc", "log5", Vec::new()).await.unwrap();
+  let info_logs: Vec<_> = logs.lock().unwrap().iter().filter(|(l, _)| *l == WasmLogLevel::Info).cloned().collect();
+  assert_eq!(info_logs.len(), 2, "expected cap=2 to suppress logs 3..5, got {info_logs:?}");
+  assert!(observer.last_fuel_consumed() >= 100_000, "expected host fuel >= 100_000, got {}", observer.last_fuel_consumed());
+
+  // 2. Pooled call resets budget: calling log5 again emits 2 more Info logs (4 total).
+  handle.call_service("svc", "log5", Vec::new()).await.unwrap();
+  let info_logs_after: Vec<_> = logs.lock().unwrap().iter().filter(|(l, _)| *l == WasmLogLevel::Info).cloned().collect();
+  assert_eq!(info_logs_after.len(), 4);
+
+  // 3. Repeated emit: 3 attempts with cap=2 -> 3rd emit rejected with host call limit error.
+  let emit_err = handle.call_service("svc", "emit3", Vec::new()).await.unwrap_err().to_string();
+  assert!(emit_err.contains("host call limit exceeded") && emit_err.contains("emit"), "unexpected emit error: {emit_err}");
+
+  // 4. Repeated call: 3 attempts with cap=2 -> only 2 host RPC calls executed, 3rd rejected.
+  let call_err = handle.call_service("svc", "call3", Vec::new()).await.unwrap_err().to_string();
+  assert!(call_err.contains("host call limit exceeded") && call_err.contains("call"), "unexpected call error: {call_err}");
+  assert_eq!(rpc_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+  fiber.dispose().await.unwrap();
+}

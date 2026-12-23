@@ -15,7 +15,7 @@ use cordis_integrity::{Blake3Hash, Blake3Hasher, IntegrityError, IntegrityLedger
 pub use cordis_integrity::{sha256_bytes, sha256_hex};
 use cordis_spec::ConfigValue;
 use futures_util::future::{Either, join_all, select};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::any::Any;
 use std::borrow::Cow;
 use std::cmp::Reverse;
@@ -368,6 +368,7 @@ impl WasmPluginHandle {
     }
     live.arm_epoch_deadline();
     live.store.data_mut().set_active_event_hops(hops);
+    live.store.data_mut().reset_host_call_budget(live.limits.initial_fuel);
     let started = self.pool.factory.observer.as_ref().map(|_| Instant::now());
     let call_outcome = race_disposed_with_deadline(&self.pool.disposed, &self.pool.dispose_tx, &mut dispose_rx, timeout, &mut deadline, with_active_plugin_fiber(fiber_id, f(&mut live))).await;
     let result = match call_outcome {
@@ -384,6 +385,7 @@ impl WasmPluginHandle {
         return Err(timed_out(dur));
       }
     };
+    reconcile_host_fuel(&mut live.store);
     if let (Some(obs), Some(started)) = (&self.pool.factory.observer, started) {
       let rem = live.store.get_fuel().unwrap_or(initial_fuel);
       obs.record_invocation(initial_fuel.saturating_sub(rem), u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
@@ -465,6 +467,80 @@ impl WasmPluginHandle {
   pub async fn is_alive(&self) -> bool {
     !self.pool.disposed.load(Ordering::Acquire)
   }
+
+  pub fn health(&self) -> WasmPluginHealth {
+    if self.pool.disposed.load(Ordering::Acquire) {
+      WasmPluginHealth::Disposed
+    } else if self.pool.factory.aborted.load(Ordering::Acquire) {
+      WasmPluginHealth::Aborted
+    } else {
+      WasmPluginHealth::Healthy
+    }
+  }
+
+  pub fn pool_metrics(&self) -> WasmPoolMetrics {
+    let max_instances = self.pool.max_instances;
+    let available_permits = self.pool.permits.available_permits().min(max_instances);
+    let active_instances = max_instances.saturating_sub(available_permits);
+    let idle_instances = self.pool.lock_idle().len();
+    WasmPoolMetrics { max_instances, available_permits, active_instances, idle_instances }
+  }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WasmPluginHealth {
+  Healthy,
+  Aborted,
+  Disposed,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WasmPoolMetrics {
+  pub max_instances: usize,
+  pub available_permits: usize,
+  pub active_instances: usize,
+  pub idle_instances: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WasmPluginMetricsSnapshot {
+  pub dropped_events: u64,
+  pub error_count: u64,
+  pub invocation_count: u64,
+  pub total_fuel_consumed: u64,
+  pub last_fuel_consumed: u64,
+  pub total_latency_us: u64,
+  pub max_latency_us: u64,
+  pub avg_latency_us: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WasmAllocatorMetricsSnapshot {
+  pub core_instances: u64,
+  pub component_instances: u64,
+  pub memories: usize,
+  pub tables: usize,
+  pub stacks: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WasmLoaderMetricsSnapshot {
+  pub cached_component_count: usize,
+  pub compile_count: u64,
+  pub in_flight_compiles: usize,
+  pub disk_cache_hits: usize,
+  pub disk_cache_misses: usize,
+  pub ledger_len: usize,
+  pub allocator: Option<WasmAllocatorMetricsSnapshot>,
+}
+
+fn reconcile_host_fuel(store: &mut Store<WasmStoreState>) {
+  let host_fuel = store.data().host_fuel_charged();
+  if host_fuel > 0
+    && let Ok(rem) = store.get_fuel()
+  {
+    let _ = store.set_fuel(rem.saturating_sub(host_fuel));
+  }
 }
 
 #[derive(Clone, Default)]
@@ -528,6 +604,26 @@ impl WasmPluginObserver {
   }
   pub fn max_latency_us(&self) -> u64 {
     self.max_latency_us.load(Ordering::Acquire)
+  }
+  pub fn snapshot(&self) -> WasmPluginMetricsSnapshot {
+    let dropped_events = self.dropped_events.load(Ordering::Acquire);
+    let error_count = self.error_count.load(Ordering::Acquire);
+    let invocation_count = self.invocation_count.load(Ordering::Acquire);
+    let total_fuel_consumed = self.total_fuel_consumed.load(Ordering::Acquire);
+    let last_fuel_consumed = self.last_fuel_consumed.load(Ordering::Acquire);
+    let total_latency_us = self.total_latency_us.load(Ordering::Acquire);
+    let max_latency_us = self.max_latency_us.load(Ordering::Acquire);
+    let avg_latency_us = total_latency_us.checked_div(invocation_count).unwrap_or(0);
+    WasmPluginMetricsSnapshot { dropped_events, error_count, invocation_count, total_fuel_consumed, last_fuel_consumed, total_latency_us, max_latency_us, avg_latency_us }
+  }
+  pub fn reset_metrics(&self) {
+    self.dropped_events.swap(0, Ordering::AcqRel);
+    self.error_count.swap(0, Ordering::AcqRel);
+    self.invocation_count.swap(0, Ordering::AcqRel);
+    self.total_fuel_consumed.swap(0, Ordering::AcqRel);
+    self.last_fuel_consumed.swap(0, Ordering::AcqRel);
+    self.total_latency_us.swap(0, Ordering::AcqRel);
+    self.max_latency_us.swap(0, Ordering::AcqRel);
   }
   pub fn with_on_event_dropped<F: Fn(&str) + Send + Sync + 'static>(self, h: F) -> Self {
     self.set_on_event_dropped(h);
@@ -1130,10 +1226,14 @@ impl InstanceFactory {
         return Err(WasmHostError::CallTimedOut { timeout }.with_context(WasmErrorContext::new(&*self.plugin_name, WasmLifecycleStage::Instantiate).with_trap(WasmTrapKind::CallTimedOut { timeout })));
       }
     };
+    store.data_mut().reset_host_call_budget(self.limits.effective_init_fuel());
     let apply_outcome =
       run_with_timeout(self.limits.max_call_duration, with_active_plugin_fiber(self.resources.fiber_id(), bindings.cordis_plugin_guest().call_apply(&mut store, &self.config_bytes))).await;
     match apply_outcome {
-      Ok(Ok(Ok(()))) => store.data_mut().flush_stdio(),
+      Ok(Ok(Ok(()))) => {
+        reconcile_host_fuel(&mut store);
+        store.data_mut().flush_stdio();
+      }
       Ok(Ok(Err(msg))) => {
         store.data_mut().flush_stdio();
         return Err(WasmHostError::GuestError(msg).with_context(WasmErrorContext::new(&*self.plugin_name, WasmLifecycleStage::Init)));
@@ -1521,6 +1621,24 @@ impl WasmPluginLoader {
 
   pub fn cached_component_count(&self) -> usize {
     self.lock_cache().len()
+  }
+  pub fn metrics_snapshot(&self) -> WasmLoaderMetricsSnapshot {
+    let allocator = self.engine.pooling_allocator_metrics().map(|m| WasmAllocatorMetricsSnapshot {
+      core_instances: m.core_instances(),
+      component_instances: m.component_instances(),
+      memories: m.memories(),
+      tables: m.tables(),
+      stacks: m.stacks(),
+    });
+    WasmLoaderMetricsSnapshot {
+      cached_component_count: self.cached_component_count(),
+      compile_count: self.compile_count(),
+      in_flight_compiles: self.in_flight_len(),
+      disk_cache_hits: self.disk_cache_hits(),
+      disk_cache_misses: self.disk_cache_misses(),
+      ledger_len: self.ledger_len(),
+      allocator,
+    }
   }
   pub fn evict_cached_component(&self, bytes: &[u8]) -> bool {
     self.lock_cache().remove(&blake3_hash(bytes)).is_some()
@@ -2076,8 +2194,12 @@ impl WasmPluginLoader {
                     err_out = Some(contextualize_wasmtime_error(&name, WasmLifecycleStage::Dispose, None, &live.limits, e, None));
                   } else {
                     live.arm_epoch_deadline();
+                    live.store.data_mut().reset_host_call_budget(live.limits.dispose_fuel);
                     match run_with_timeout(live.limits.max_call_duration, live.bindings.cordis_plugin_guest().call_dispose(&mut live.store)).await {
-                      Ok(Ok(())) => live.store.data_mut().flush_stdio(),
+                      Ok(Ok(())) => {
+                        reconcile_host_fuel(&mut live.store);
+                        live.store.data_mut().flush_stdio();
+                      }
                       Ok(Err(e)) => {
                         let ex = live.store.data_mut().flush_stdio_and_take_stderr_excerpt();
                         err_out = Some(contextualize_wasmtime_error(&name, WasmLifecycleStage::Dispose, None, &live.limits, e, ex));
