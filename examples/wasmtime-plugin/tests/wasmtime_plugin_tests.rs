@@ -57,6 +57,28 @@ async fn enforces_inject_capability_scoping_on_compiled_guest() {
   fiber.dispose().await.unwrap();
 }
 
+#[tokio::test]
+async fn denies_service_provide_without_allowed_provides() {
+  let ctx = Context::new();
+  let wasm_path = resolve_compiled_plugin_wasm().unwrap();
+  let trusted_key = sign_plugin_with_ephemeral_key(&wasm_path).unwrap();
+  let loader = WasmPluginLoader::with_profile(WasmResourceProfile::Standard).unwrap().with_trusted_key(trusted_key).with_allowed_events(["lifecycle:disposed"]);
+  let compiled = loader.compile_file_async(&wasm_path).await.unwrap();
+  let component = loader.into_component_with_observer(compiled, Inject::empty(), None);
+
+  let plugin_config = build_demo_config("Hello");
+  let fiber = ctx.components().use_component_with(component, Arc::new(plugin_config), FiberOptions::default()).unwrap();
+
+  match fiber.settle().await {
+    FiberSnapshot::Failed { reason } => {
+      assert!(reason.contains("capability denied") && reason.contains("example"), "expected provide capability denied error for example, got: {reason}");
+    }
+    other => panic!("expected Failed snapshot due to provide capability denial, got: {other:?}"),
+  }
+
+  fiber.dispose().await.unwrap();
+}
+
 #[test]
 fn resolve_guest_target_dir_falls_back_when_unset_or_empty() {
   let guest_dir = Path::new("/workspace/examples/wasm-plugin");
