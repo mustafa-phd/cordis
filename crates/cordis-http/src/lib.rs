@@ -11,13 +11,6 @@ pub use cordis_core::LruCache;
 pub use security as ssrf;
 pub use security::*;
 
-pub mod sse {
-  pub use crate::{SseEvent, SseStream};
-}
-pub mod types {
-  pub use crate::{AbortController, AbortSignal, AbortSubscription, FetchInit, HttpError, HttpErrorCode, HttpErrorMeta, HttpFetchEvent, HttpFetchPayload, handle_data_url, handle_file_url};
-}
-
 use std::any::Any;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -848,7 +841,7 @@ fn validate_tls(tls: &HttpTlsConfig) -> Result<(), ConfigValidationError> {
     Ok(())
   }
 }
-fn validate_http_config_non_tls(config: &HttpConfig) -> Result<(), ConfigValidationError> {
+fn validate_http_config_non_tls(config: &HttpConfig) -> Result<Option<Arc<[NoProxyRule]>>, ConfigValidationError> {
   let ve = |path: String, message: &str| Err(ConfigValidationError { path, message: message.into() });
   if let Some(base) = &config.base_url
     && !Url::parse(base).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
@@ -875,6 +868,7 @@ fn validate_http_config_non_tls(config: &HttpConfig) -> Result<(), ConfigValidat
       return ve("retry.max_delay".into(), "must be >= retry.delay");
     }
   }
+  let mut no_proxy = None;
   if let Some(p) = &config.proxy {
     for (path, raw) in [("proxy.http_proxy", &p.http_proxy), ("proxy.https_proxy", &p.https_proxy), ("proxy.all_proxy", &p.all_proxy)] {
       if let Some(s) = raw {
@@ -882,10 +876,10 @@ fn validate_http_config_non_tls(config: &HttpConfig) -> Result<(), ConfigValidat
       }
     }
     if let Some(np) = &p.no_proxy {
-      parse_no_proxy_rules(np).map_err(|message| ConfigValidationError { path: "proxy.no_proxy".into(), message })?;
+      no_proxy = Some(parse_no_proxy_rules(np).map_err(|message| ConfigValidationError { path: "proxy.no_proxy".into(), message })?);
     }
   }
-  Ok(())
+  Ok(no_proxy)
 }
 pub fn validate_http_config(config: &HttpConfig) -> Result<(), ConfigValidationError> {
   validate_http_config_non_tls(config)?;
@@ -2043,10 +2037,6 @@ fn check_redirect_scheme(method: &str, from_url: &str, next_url: &Url) -> Result
   if matches!(next_url.scheme(), "http" | "https") { Ok(()) } else { Err(HttpError::redirect_error(method, from_url, format!("disallowed redirect scheme: {}", next_url.scheme()))) }
 }
 
-fn compile_no_proxy(proxy: Option<&ProxyConfig>) -> Result<Option<Arc<[NoProxyRule]>>, ConfigValidationError> {
-  proxy.and_then(|p| p.no_proxy.as_deref()).map(|np| parse_no_proxy_rules(np).map_err(|message| ConfigValidationError { path: "proxy.no_proxy".into(), message })).transpose()
-}
-
 struct CachedConfig {
   config: HttpConfig,
   headers: HttpHeaders,
@@ -2058,8 +2048,7 @@ struct CachedConfig {
 }
 impl CachedConfig {
   fn compile(config: HttpConfig, base: Option<&Self>) -> Result<Arc<Self>, ConfigValidationError> {
-    validate_http_config_non_tls(&config)?;
-    let no_proxy = compile_no_proxy(config.proxy.as_ref())?;
+    let no_proxy = validate_http_config_non_tls(&config)?;
     let resolved_tls = resolve_tls_config(config.tls.as_ref(), base)?;
     let headers = merge_headers([&config.headers]);
     let headers_auto_dec = (config.effective_auto_decompress() && !headers.contains("accept-encoding") && !headers.contains("range")).then(|| {
@@ -2088,11 +2077,8 @@ macro_rules! resolve_getters {
 }
 impl<'a> ResolvedRequestConfig<'a> {
   fn resolve(base: &'a CachedConfig, ov: Option<&'a HttpConfig>) -> Result<Self, ConfigValidationError> {
-    if let Some(ov) = ov {
-      validate_http_config_non_tls(ov)?;
-    }
+    let no_proxy_override = ov.map(validate_http_config_non_tls).transpose()?.flatten();
     let retry_override = ov.and_then(|o| o.retry.as_ref()).map(|r| Arc::new(resolve_retry_policy(r)));
-    let no_proxy_override = compile_no_proxy(ov.and_then(|o| o.proxy.as_ref()))?;
     let tls_override = resolve_tls_config(ov.and_then(|o| o.tls.as_ref()), Some(base))?;
     Ok(Self { base, ov, retry_override, no_proxy_override, tls_override })
   }
@@ -2741,9 +2727,6 @@ pub mod security {
   impl IpClass {
     pub const fn is_public(self) -> bool {
       matches!(self, Self::Public)
-    }
-    pub const fn is_always_forbidden(self, allow_loopback: bool) -> bool {
-      matches!(self, Self::Unspecified | Self::Multicast | Self::Broadcast | Self::Discard) || (matches!(self, Self::Loopback) && !allow_loopback)
     }
     pub const fn reason(self) -> &'static str {
       match self {
