@@ -741,3 +741,35 @@ async fn request_accepts_handler_negotiation_and_406() {
 
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn response_clear_cookie_and_no_content_helpers() {
+  let ctx = Context::new();
+  let server = start_server(&ctx, ServerConfig::default()).await;
+
+  server
+    .post_async(&ctx, "/logout", |_, res| async move {
+      let opts = CookieOptions::new().with_path("/app").with_domain("example.com").with_max_age(3600).with_http_only(true).with_secure(true).with_same_site(SameSite::Strict);
+      res.set_header("content-type", "application/json").set_header("content-length", "42").clear_cookie("session", &opts)?.no_content();
+      assert_eq!(res.status_code(), 204);
+      assert!(res.is_finalized());
+      assert!(!res.has_header("content-type"));
+      assert!(!res.has_header("content-length"));
+      Ok(())
+    })
+    .unwrap();
+
+  let r = send(&server, TestRequest::post("/logout")).await;
+  assert_eq!(r.status(), 204);
+  assert!(r.body().is_empty());
+  assert_eq!(r.header("content-type"), None);
+  let cookies = r.headers().get_all("set-cookie");
+  assert_eq!(cookies.len(), 1);
+  assert_eq!(cookies[0], "session=; Max-Age=0; Domain=example.com; Path=/app; HttpOnly; Secure; SameSite=Strict");
+
+  let unit_res = Response::new();
+  assert!(unit_res.clear_cookie("bad;name", &CookieOptions::new()).is_err());
+  assert!(unit_res.clear_cookie("session", &CookieOptions::new().with_same_site(SameSite::None).with_secure(false)).is_err());
+
+  ctx.fiber().dispose().await.unwrap();
+}

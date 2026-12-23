@@ -1369,3 +1369,51 @@ async fn error_hooks_reset_pre_error_response_for_passive_and_active_handlers() 
     ctx.fiber().dispose().await.unwrap();
   }
 }
+
+#[tokio::test]
+async fn response_inspection_and_header_removal_in_on_send_hooks() {
+  let ctx = Context::new();
+  let server = start_server(&ctx, ServerConfig::default()).await;
+
+  let mut hdrs = Headers::new();
+  hdrs.set("X-Keep", "1");
+  hdrs.set("X-Drop", "2");
+  hdrs.set("Vary", "Origin");
+  hdrs.retain_keys(|k| matches!(k, "x-keep" | "vary"));
+  assert_eq!((hdrs.get("x-keep").as_deref(), hdrs.get("vary").as_deref(), hdrs.get("x-drop")), (Some("1"), Some("Origin"), None));
+
+  let observed = Arc::new(std::sync::Mutex::new(Vec::<(u16, Option<String>, bool, bool)>::new()));
+  let obs_hook = Arc::clone(&observed);
+
+  let group = server.group(&ctx, "/inspect").on_send(move |_, res| {
+    let obs = Arc::clone(&obs_hook);
+    Box::pin(async move {
+      let status = res.status_code();
+      let token = res.header("X-Internal-Token");
+      let had_token = res.has_header("x-internal-token");
+      let had_missing = res.has_header("x-does-not-exist");
+      obs.lock().unwrap().push((status, token, had_token, had_missing));
+      res.remove_header("X-Internal-Token").set_header("x-observed-status", status.to_string());
+      assert!(!res.has_header("x-internal-token"));
+      assert_eq!(res.header("x-internal-token"), None);
+      Ok(())
+    })
+  });
+
+  group
+    .get_async("/created", |_, res| async move {
+      res.status(201).set_header("X-Internal-Token", "secret-42").set_header("x-public", "visible").text("created");
+      Ok(())
+    })
+    .unwrap();
+
+  let r = send(&server, TestRequest::get("/inspect/created")).await;
+  assert_eq!(r.status(), 201);
+  assert_eq!(r.text(), "created");
+  assert_eq!(r.header("x-observed-status").as_deref(), Some("201"));
+  assert_eq!(r.header("x-public").as_deref(), Some("visible"));
+  assert_eq!(r.header("x-internal-token"), None);
+  assert_eq!(*observed.lock().unwrap(), vec![(201, Some("secret-42".into()), true, false)]);
+
+  ctx.fiber().dispose().await.unwrap();
+}

@@ -1305,3 +1305,103 @@ async fn route_chain_indexed_dispatch_via_inject_covers_fast_paths_hooks_errors_
 
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn error_reset_retains_only_allowlisted_cors_and_vary_headers() {
+  use cordis_server::ServerError;
+
+  let ctx = Context::new();
+  let server = start_server(&ctx, ServerConfig::default()).await;
+
+  let set_all_headers = |res: &cordis_server::Response| {
+    res
+      .set_header("access-control-allow-origin", "https://app.example")
+      .set_header("access-control-allow-credentials", "true")
+      .set_header("access-control-expose-headers", "x-exposed")
+      .set_header("access-control-allow-methods", "GET, POST")
+      .set_header("access-control-allow-headers", "authorization")
+      .set_header("access-control-max-age", "600")
+      .set_header("vary", "Origin")
+      .set_header("cache-control", "public, max-age=3600")
+      .set_header("set-cookie", "session=leaked; Path=/; HttpOnly")
+      .set_header("location", "https://evil.example/redirect")
+      .set_header("content-disposition", "attachment; filename=\"secret.txt\"")
+      .set_header("expires", "Wed, 21 Oct 2026 07:28:00 GMT")
+      .set_header("pragma", "cache")
+      .set_header("x-handler-secret", "should-not-leak");
+  };
+
+  server
+    .get_async(&ctx, "/err-4xx", move |_, res| async move {
+      set_all_headers(&res);
+      Err(HttpError::new(429, Some("slow down")).with_header("retry-after", "30").with_header("www-authenticate", "Bearer").into())
+    })
+    .unwrap();
+  server
+    .get_async(&ctx, "/err-500", move |_, res| async move {
+      set_all_headers(&res);
+      Err(ServerError::internal("boom"))
+    })
+    .unwrap();
+  server
+    .get_async(&ctx, "/err-panic", move |_, res| async move {
+      set_all_headers(&res);
+      panic!("handler panic after setting headers");
+    })
+    .unwrap();
+
+  for (path, expected_status) in [("/err-4xx", 429), ("/err-500", 500), ("/err-panic", 500)] {
+    let r = send(&server, TestRequest::get(path)).await;
+    assert_eq!(r.status, expected_status, "path={path}");
+    assert_eq!(r.header("access-control-allow-origin").as_deref(), Some("https://app.example"), "path={path}");
+    assert_eq!(r.header("access-control-allow-credentials").as_deref(), Some("true"), "path={path}");
+    assert_eq!(r.header("access-control-expose-headers").as_deref(), Some("x-exposed"), "path={path}");
+    assert_eq!(r.header("access-control-allow-methods").as_deref(), Some("GET, POST"), "path={path}");
+    assert_eq!(r.header("access-control-allow-headers").as_deref(), Some("authorization"), "path={path}");
+    assert_eq!(r.header("access-control-max-age").as_deref(), Some("600"), "path={path}");
+    assert_eq!(r.header("vary").as_deref(), Some("Origin"), "path={path}");
+    for stripped in ["cache-control", "set-cookie", "location", "content-disposition", "expires", "pragma", "x-handler-secret"] {
+      assert_eq!(r.header(stripped), None, "path={path} leaked {stripped}");
+    }
+    assert!(r.headers().has("x-request-id"), "path={path} missing x-request-id");
+    assert_eq!(r.header("x-content-type-options").as_deref(), Some("nosniff"), "path={path}");
+    if expected_status == 429 {
+      assert_eq!(r.header("retry-after").as_deref(), Some("30"));
+      assert_eq!(r.header("www-authenticate").as_deref(), Some("Bearer"));
+    }
+  }
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[cfg(feature = "cors")]
+#[tokio::test]
+async fn error_reset_preserves_cors_middleware_headers_while_stripping_handler_headers() {
+  use cordis_server::ServerError;
+  use cordis_server::cors::{self, CorsConfig, OriginPolicy};
+
+  let ctx = Context::new();
+  let server = start_server(&ctx, ServerConfig::default()).await;
+  cors::register(&ctx, CorsConfig { origin: OriginPolicy::Exact("https://app.example".into()), credentials: true, exposed_headers: vec!["x-exposed".into()], ..CorsConfig::default() }).unwrap();
+
+  server
+    .get_async(&ctx, "/cors-fail", |_, res| async move {
+      res.set_header("cache-control", "public, max-age=600").set_header("set-cookie", "sid=abc").set_header("location", "/next").set_header("content-disposition", "inline");
+      Err(ServerError::internal("downstream failure"))
+    })
+    .unwrap();
+
+  let r = send(&server, TestRequest::get("/cors-fail").header("origin", "https://app.example")).await;
+  assert_eq!(r.status, 500);
+  assert_eq!(r.header("access-control-allow-origin").as_deref(), Some("https://app.example"));
+  assert_eq!(r.header("access-control-allow-credentials").as_deref(), Some("true"));
+  assert_eq!(r.header("access-control-expose-headers").as_deref(), Some("x-exposed"));
+  assert!(r.headers().get_all("vary").iter().any(|v| v.eq_ignore_ascii_case("origin")));
+  for stripped in ["cache-control", "set-cookie", "location", "content-disposition"] {
+    assert_eq!(r.header(stripped), None, "leaked {stripped}");
+  }
+  assert!(r.headers().has("x-request-id"));
+  assert_eq!(r.header("x-content-type-options").as_deref(), Some("nosniff"));
+
+  ctx.fiber().dispose().await.unwrap();
+}
