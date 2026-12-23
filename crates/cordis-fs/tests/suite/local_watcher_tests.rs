@@ -914,3 +914,118 @@ async fn watch_path_dir_eviction_preserves_prefix_siblings_and_handles_many_dirs
   watcher.dispose();
   dispose();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn watch_path_symlink_alias_pruning_preserves_prefix_siblings_and_rewatches_descendants() {
+  use std::os::unix::fs::symlink;
+
+  let root_dir = TempDir::new("watcher-symlink-alias-siblings-root");
+  let ext_base_dir = TempDir::new("watcher-symlink-alias-siblings-ext");
+  let root = std::fs::canonicalize(root_dir.path()).unwrap();
+  let ext_base = std::fs::canonicalize(ext_base_dir.path()).unwrap();
+
+  let ext = ext_base.join("ext");
+  let ext_child = ext.join("child");
+  let ext_grandchild = ext_child.join("grandchild");
+  let ext_bang = ext_base.join("ext!");
+  let ext_other = ext_base.join("ext-other");
+  let ext_two = ext_base.join("ext2");
+  for dir in [&ext_grandchild, &ext_bang, &ext_other, &ext_two] {
+    std::fs::create_dir_all(dir).unwrap();
+  }
+
+  let link_ext = root.join("link_ext");
+  let link_child = root.join("link_child");
+  let link_grandchild = root.join("link_grandchild");
+  let link_bang = root.join("link_bang");
+  let link_other = root.join("link_other");
+  let link_two = root.join("link_two");
+  symlink(&ext, &link_ext).unwrap();
+  symlink(&ext_child, &link_child).unwrap();
+  symlink(&ext_grandchild, &link_grandchild).unwrap();
+  symlink(&ext_bang, &link_bang).unwrap();
+  symlink(&ext_other, &link_other).unwrap();
+  symlink(&ext_two, &link_two).unwrap();
+
+  let root_url = Url::from_directory_path(&root).unwrap();
+  let watcher = Arc::new(Watcher::new(root_url, WatchOptions { filter: None, debounce_ms: Some(15) }));
+  let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<WatchEvent>();
+  let _unsub = watcher.on_event(move |ev| {
+    let _ = ev_tx.send(ev);
+  });
+  let dispose = watch_path(Arc::clone(&watcher), root.clone()).unwrap();
+  assert!(watcher.is_ready());
+
+  // 1. Removing `link_ext` must unwatch `ext` and re-watch `ext/child` (covering `grandchild`),
+  //    without disturbing prefix-colliding sibling watches (`ext!`, `ext-other`, `ext2`).
+  std::fs::remove_file(&link_ext).unwrap();
+  sync_watcher_with_sentinel(&root, &mut ev_rx, "sync_step1.txt", "/sync_step1.txt").await;
+  while ev_rx.try_recv().is_ok() {}
+
+  std::fs::write(ext.join("ignored_top.txt"), b"gone").unwrap();
+  std::fs::write(ext_child.join("c1.txt"), b"child").unwrap();
+  std::fs::write(ext_grandchild.join("g1.txt"), b"grand").unwrap();
+  std::fs::write(ext_bang.join("s1.txt"), b"bang").unwrap();
+  std::fs::write(ext_other.join("s2.txt"), b"other").unwrap();
+  std::fs::write(ext_two.join("s3.txt"), b"two").unwrap();
+
+  let expected_step1 = ["/link_child/c1.txt", "/link_grandchild/g1.txt", "/link_bang/s1.txt", "/link_other/s2.txt", "/link_two/s3.txt"];
+  let mut seen_step1 = HashSet::new();
+  tokio::time::timeout(Duration::from_secs(5), async {
+    while seen_step1.len() < expected_step1.len() {
+      let ev = ev_rx.recv().await.expect("watch event channel closed");
+      assert!(!ev.url.as_str().contains("ignored_top.txt"), "removed parent link must not emit events: {ev:?}");
+      for suffix in expected_step1 {
+        if ev.url.as_str().ends_with(suffix) {
+          seen_step1.insert(suffix);
+        }
+      }
+    }
+  })
+  .await
+  .expect("timed out waiting for step1 descendant and sibling events");
+
+  // 2. Removing `link_child` must re-watch `ext/child/grandchild` directly while preserving siblings.
+  std::fs::remove_file(&link_child).unwrap();
+  sync_watcher_with_sentinel(&root, &mut ev_rx, "sync_step2.txt", "/sync_step2.txt").await;
+  while ev_rx.try_recv().is_ok() {}
+
+  std::fs::write(ext_grandchild.join("g2.txt"), b"grand2").unwrap();
+  wait_for_event_suffix(&mut ev_rx, "/link_grandchild/g2.txt", Duration::from_secs(3)).await;
+
+  // 3. Deleting `ext` (and its remaining watched target `ext/child/grandchild`) triggers
+  //    `prune_watched_target`, which must not unwatch prefix-colliding siblings.
+  std::fs::remove_dir_all(&ext).unwrap();
+  sync_watcher_with_sentinel(&root, &mut ev_rx, "sync_step3.txt", "/sync_step3.txt").await;
+  while ev_rx.try_recv().is_ok() {}
+
+  std::fs::write(ext_bang.join("after_prune_1.txt"), b"bang").unwrap();
+  std::fs::write(ext_other.join("after_prune_2.txt"), b"other").unwrap();
+  std::fs::write(ext_two.join("after_prune_3.txt"), b"two").unwrap();
+
+  let expected_step3 = ["/link_bang/after_prune_1.txt", "/link_other/after_prune_2.txt", "/link_two/after_prune_3.txt"];
+  let mut seen_step3 = HashSet::new();
+  tokio::time::timeout(Duration::from_secs(5), async {
+    while seen_step3.len() < expected_step3.len() {
+      let ev = ev_rx.recv().await.expect("watch event channel closed");
+      for suffix in expected_step3 {
+        if ev.url.as_str().ends_with(suffix) {
+          seen_step3.insert(suffix);
+        }
+      }
+    }
+  })
+  .await
+  .expect("timed out waiting for prefix-colliding sibling events after target prune");
+
+  watcher.dispose();
+  dispose();
+}
+
+#[cfg(unix)]
+#[test]
+fn classify_notify_error_maps_unix_eloop_to_invalid_path() {
+  let err = std::io::Error::from_raw_os_error(libc::ELOOP);
+  assert_eq!(cordis_fs::local::watcher::classify_notify_error(&notify::ErrorKind::Io(err)), FsErrorCode::InvalidPath);
+}

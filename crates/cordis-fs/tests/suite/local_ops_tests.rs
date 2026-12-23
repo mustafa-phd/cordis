@@ -517,3 +517,29 @@ async fn local_fs_copy_symlink_read_link_and_confinement() {
     assert_eq!(std::fs::read_to_string(secret.join("top.txt")).unwrap(), "classified");
   }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_fs_unix_eloop_maps_to_invalid_path() {
+  use std::os::unix::fs::symlink;
+
+  let dir = TempDir::new("ops-unit-eloop");
+  let loop_a = dir.path().join("loop_a");
+  let loop_b = dir.path().join("loop_b");
+  symlink("loop_b", &loop_a).unwrap();
+  symlink("loop_a", &loop_b).unwrap();
+
+  let loop_url = Url::from_file_path(&loop_a).unwrap();
+  let fs = LocalFs::new();
+
+  // Following a symlink loop triggers kernel ELOOP -> FsErrorCode::InvalidPath.
+  let stat_err = fs.stat(loop_url.clone(), true).await.unwrap_err();
+  assert_eq!(stat_err.code, FsErrorCode::InvalidPath);
+
+  let read_err = fs.read(loop_url.clone(), ReadOptions::default()).await.err().expect("reading symlink loop must fail");
+  assert_eq!(read_err.code, FsErrorCode::InvalidPath);
+
+  // Non-following stat still inspects the symlink entry itself.
+  let nofollow = fs.stat(loop_url, false).await.unwrap();
+  assert_eq!(nofollow.entry_type, EntryType::Symlink);
+}
