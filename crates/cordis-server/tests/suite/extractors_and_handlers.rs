@@ -445,6 +445,54 @@ async fn request_and_response_cookie_redirect_and_postcard_helpers() {
   let err: serde_json::Value = serde_json::from_slice(bad_pc.body()).unwrap();
   assert_eq!(err["code"], "INVALID_POSTCARD");
 
+  // Trailing bytes on an otherwise valid postcard payload -> 400 INVALID_POSTCARD
+  let mut trailing_pc = postcard::to_allocvec(&payload).unwrap();
+  trailing_pc.extend_from_slice(&[0xaa, 0xbb]);
+  let trailing_res = send(&server, TestRequest::post("/postcard").header("content-type", POSTCARD_CONTENT_TYPE).body(trailing_pc)).await;
+  assert_eq!(trailing_res.status(), 400);
+  let trailing_err: serde_json::Value = serde_json::from_slice(trailing_res.body()).unwrap();
+  assert_eq!(trailing_err["code"], "INVALID_POSTCARD");
+
+  // Deeply nested postcard payload -> 400 INVALID_POSTCARD, shallow nested payload -> 200
+  #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+  enum NestedPostcard {
+    Leaf(u32),
+    Wrap(Box<NestedPostcard>),
+  }
+  server
+    .post_async(&ctx, "/postcard-nested", |req, res| async move {
+      let msg: NestedPostcard = req.postcard().await?;
+      res.postcard(&msg)?;
+      Ok(())
+    })
+    .unwrap();
+
+  let shallow = NestedPostcard::Wrap(Box::new(NestedPostcard::Leaf(42)));
+  let shallow_res = send(&server, TestRequest::post("/postcard-nested").header("content-type", POSTCARD_CONTENT_TYPE).body(postcard::to_allocvec(&shallow).unwrap())).await;
+  assert_eq!(shallow_res.status(), 200);
+  assert_eq!(postcard::from_bytes::<NestedPostcard>(shallow_res.body()).unwrap(), shallow);
+
+  let mut deep = vec![1u8; 200];
+  deep.extend_from_slice(&[0, 0]);
+  let deep_res = send(&server, TestRequest::post("/postcard-nested").header("content-type", POSTCARD_CONTENT_TYPE).body(deep)).await;
+  assert_eq!(deep_res.status(), 400);
+  let deep_err: serde_json::Value = serde_json::from_slice(deep_res.body()).unwrap();
+  assert_eq!(deep_err["code"], "INVALID_POSTCARD");
+
+  // Oversized postcard payload (> 4 MiB) even with BodyLimit::Unlimited -> 413 PAYLOAD_TOO_LARGE
+  server
+    .on_with_options(&ctx, "POST", "/postcard-big", RouteOptions::new().with_body_limit(BodyLimit::Unlimited), |req, res| async move {
+      let _: Vec<u8> = req.postcard().await?;
+      res.text("ok");
+      Ok(())
+    })
+    .unwrap();
+  let oversized = vec![0u8; 4 * 1024 * 1024 + 1];
+  let big_res = send(&server, TestRequest::post("/postcard-big").header("content-type", POSTCARD_CONTENT_TYPE).body(oversized)).await;
+  assert_eq!(big_res.status(), 413);
+  let big_err: serde_json::Value = serde_json::from_slice(big_res.body()).unwrap();
+  assert_eq!(big_err["code"], "PAYLOAD_TOO_LARGE");
+
   ctx.fiber().dispose().await.unwrap();
 }
 

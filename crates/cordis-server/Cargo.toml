@@ -22,6 +22,7 @@ compression = ["dep:brotli", "dep:flate2"]
 bytes = { workspace = true }
 cordis-core = { path = "../cordis-core" }
 cordis-http = { path = "../cordis-http", default-features = false }
+cordis-integrity = { path = "../cordis-integrity" }
 cordis-package-wasm = { path = "../cordis-package-wasm", default-features = false }
 cordis-ssr = { path = "../cordis-ssr", optional = true }
 futures-util = { workspace = true }
