@@ -1,11 +1,13 @@
 use crate::{ConfigObject, ConfigValue};
+use hashbrown::{HashMap as FastMap, HashSet as FastSet};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::{self, Write as _};
 
 #[doc(hidden)]
 pub const MAX_SCHEMA_DEPTH: usize = 128;
+const OBJECT_INDEX_THRESHOLD: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SchemaType {
@@ -137,60 +139,109 @@ impl_schemas! {
   ints: i8, i16, i32, i64, isize, u8, u16, u32, u64, usize
 }
 
-struct Ctx {
-  path: String,
+#[derive(Clone, Copy)]
+enum PathSeg<'a> {
+  Field(&'a str),
+  Index(usize),
+}
+
+struct Ctx<'a> {
+  root: &'a str,
+  segs: Vec<PathSeg<'a>>,
   errs: Vec<SchemaError>,
   stop: bool,
+  probe: bool,
+  failed: bool,
 }
-impl Ctx {
-  fn new(path: &str, stop: bool) -> Self {
-    Self { path: path.into(), errs: Vec::new(), stop }
+impl<'a> Ctx<'a> {
+  fn new(root: &'a str, stop: bool) -> Self {
+    Self { root, segs: Vec::new(), errs: Vec::new(), stop, probe: false, failed: false }
+  }
+  fn probe() -> Self {
+    Self { root: "", segs: Vec::new(), errs: Vec::new(), stop: true, probe: true, failed: false }
   }
   fn done(&self) -> bool {
-    self.stop && !self.errs.is_empty()
+    self.stop && self.failed
   }
-  fn fail(&mut self, message: String) -> bool {
-    self.errs.push(SchemaError { path: self.path.clone(), message });
+  fn format_path(&self) -> String {
+    let cap = self.root.len()
+      + self
+        .segs
+        .iter()
+        .map(|s| match s {
+          PathSeg::Field(k) => 1 + k.len(),
+          PathSeg::Index(_) => 8,
+        })
+        .sum::<usize>();
+    let mut out = String::with_capacity(cap);
+    out.push_str(self.root);
+    for &seg in &self.segs {
+      match seg {
+        PathSeg::Field(k) => {
+          out.push('.');
+          out.push_str(k);
+        }
+        PathSeg::Index(i) => {
+          let _ = write!(out, "[{i}]");
+        }
+      }
+    }
+    out
+  }
+  fn fail(&mut self, message: impl FnOnce() -> String) -> bool {
+    self.failed = true;
+    if !self.probe {
+      self.errs.push(SchemaError { path: self.format_path(), message: message() });
+    }
     self.stop
   }
-  fn at(&mut self, seg: fmt::Arguments<'_>, f: impl FnOnce(&mut Self)) -> bool {
-    let base = self.path.len();
-    let _ = self.path.write_fmt(seg);
-    f(self);
-    self.path.truncate(base);
+  fn at(&mut self, seg: PathSeg<'a>, f: impl FnOnce(&mut Self)) -> bool {
+    if self.probe {
+      f(self);
+    } else {
+      self.segs.push(seg);
+      f(self);
+      self.segs.pop();
+    }
     self.done()
+  }
+  fn at_field(&mut self, key: &'a str, f: impl FnOnce(&mut Self)) -> bool {
+    self.at(PathSeg::Field(key), f)
+  }
+  fn at_index(&mut self, idx: usize, f: impl FnOnce(&mut Self)) -> bool {
+    self.at(PathSeg::Index(idx), f)
   }
 }
 
 macro_rules! reject_if {
-  ($c:expr, $cond:expr, $($arg:tt)+) => { if $cond && $c.fail(format!($($arg)+)) { return; } };
+  ($c:expr, $cond:expr, $($arg:tt)+) => { if $cond && $c.fail(|| format!($($arg)+)) { return; } };
   ($c:expr, $opt:expr => |$m:ident| $cond:expr, $($arg:tt)+) => { if let Some($m) = $opt { reject_if!($c, $cond, $($arg)+); } };
 }
-fn check_int(i: i64, min: Option<f64>, max: Option<f64>, c: &mut Ctx) {
+fn check_int(i: i64, min: Option<f64>, max: Option<f64>, c: &mut Ctx<'_>) {
   let n = i as f64;
   reject_if!(c, min => |m| n < m, "{i} is below the minimum {m}");
   reject_if!(c, max => |m| n > m, "{i} is above the maximum {m}");
 }
-fn check_float(f: f64, min: Option<f64>, max: Option<f64>, integer: bool, c: &mut Ctx) {
+fn check_float(f: f64, min: Option<f64>, max: Option<f64>, integer: bool, c: &mut Ctx<'_>) {
   if !f.is_finite() {
-    c.fail(format!("expected finite number, got {f}"));
+    c.fail(|| format!("expected finite number, got {f}"));
     return;
   }
   reject_if!(c, integer && f.fract() != 0.0, "expected integer, got {f}");
   reject_if!(c, min => |m| f < m, "{f} is below the minimum {m}");
   reject_if!(c, max => |m| f > m, "{f} is above the maximum {m}");
 }
-fn check_str_len(s: &str, min_len: Option<usize>, max_len: Option<usize>, c: &mut Ctx) -> bool {
+fn check_str_len(s: &str, min_len: Option<usize>, max_len: Option<usize>, c: &mut Ctx<'_>) -> bool {
   let len = if s.is_ascii() { s.len() } else { s.chars().count() };
   if let Some(m) = min_len
     && len < m
-    && c.fail(format!("string shorter than {m} chars"))
+    && c.fail(|| format!("string shorter than {m} chars"))
   {
     return true;
   }
   if let Some(m) = max_len
     && len > m
-    && c.fail(format!("string longer than {m} chars"))
+    && c.fail(|| format!("string longer than {m} chars"))
   {
     return true;
   }
@@ -210,7 +261,39 @@ fn value_kind_idx(val: &ConfigValue) -> usize {
 
 enum OneOf<'n> {
   List(&'n [String]),
-  Compiled(&'n HashSet<String>, &'n str),
+  Compiled(&'n FastSet<String>, &'n str),
+}
+enum ObjectFields<'n, F> {
+  Map(&'n BTreeMap<String, F>),
+  Compiled { fields: &'n [(String, F)], index: Option<&'n FastSet<String>> },
+}
+enum FieldIter<'n, F> {
+  Map(std::collections::btree_map::Iter<'n, String, F>),
+  Slice(std::slice::Iter<'n, (String, F)>),
+}
+impl<'n, F> Iterator for FieldIter<'n, F> {
+  type Item = (&'n str, &'n F);
+  fn next(&mut self) -> Option<Self::Item> {
+    match self {
+      Self::Map(it) => it.next().map(|(k, v)| (k.as_str(), v)),
+      Self::Slice(it) => it.next().map(|(k, v)| (k.as_str(), v)),
+    }
+  }
+}
+impl<'n, F> ObjectFields<'n, F> {
+  fn iter(&self) -> FieldIter<'n, F> {
+    match self {
+      Self::Map(m) => FieldIter::Map(m.iter()),
+      Self::Compiled { fields, .. } => FieldIter::Slice(fields.iter()),
+    }
+  }
+  fn contains_key(&self, key: &str) -> bool {
+    match self {
+      Self::Map(m) => m.contains_key(key),
+      Self::Compiled { index: Some(set), .. } => set.contains(key),
+      Self::Compiled { fields, index: None } => fields.iter().any(|(k, _)| k == key),
+    }
+  }
 }
 enum NodeView<'n, N: EvalNode> {
   Any,
@@ -219,10 +302,10 @@ enum NodeView<'n, N: EvalNode> {
   Number { min: Option<f64>, max: Option<f64>, integer: bool },
   String { min_len: Option<usize>, max_len: Option<usize>, one_of: Option<OneOf<'n>> },
   Array { items: &'n N, max_items: Option<usize> },
-  Object { fields: &'n BTreeMap<String, N::Field>, strict: bool },
+  Object { fields: ObjectFields<'n, N::Field>, strict: bool },
   Map { values: &'n N },
   Optional { inner: &'n N },
-  Union { variants: &'n [N], by_kind: Option<&'n [Vec<usize>; 6]> },
+  Union { variants: &'n [N], by_kind: Option<&'n [Vec<usize>; 6]>, discriminator: Option<&'n UnionDiscriminator> },
 }
 impl<N: EvalNode> NodeView<'_, N> {
   fn name(&self) -> &'static str {
@@ -254,23 +337,46 @@ trait EvalNode: Sized {
   fn view(&self) -> NodeView<'_, Self>;
 }
 
-fn eval_child<N: EvalNode, const RESOLVE: bool>(node: &N, v: &ConfigValue, c: &mut Ctx, d: usize, seg: fmt::Arguments<'_>) -> Result<Option<ConfigValue>, ()> {
-  let mut updated = None;
-  if c.at(seg, |c| {
-    let res = eval::<N, RESOLVE>(node, v, c, d + 1);
-    if RESOLVE
-      && c.errs.is_empty()
-      && let Cow::Owned(u) = res
-    {
-      updated = Some(u);
-    }
-  }) {
-    return Err(());
+fn eval_at<'a, N: EvalNode, const RESOLVE: bool>(node: &'a N, v: &'a ConfigValue, c: &mut Ctx<'a>, d: usize, out: &mut Option<ConfigValue>) {
+  let res = eval::<N, RESOLVE>(node, v, c, d + 1);
+  if RESOLVE
+    && !c.failed
+    && let Cow::Owned(u) = res
+  {
+    *out = Some(u);
   }
-  Ok(updated)
 }
 
-fn eval<'a, N: EvalNode, const RESOLVE: bool>(node: &N, val: &'a ConfigValue, c: &mut Ctx, d: usize) -> Cow<'a, ConfigValue> {
+fn try_merged<T>(a: &[usize], b: &[usize], mut f: impl FnMut(usize) -> Option<T>) -> Option<T> {
+  let (mut i, mut j) = (0, 0);
+  while i < a.len() && j < b.len() {
+    let idx = if a[i] < b[j] {
+      let x = a[i];
+      i += 1;
+      x
+    } else {
+      let x = b[j];
+      j += 1;
+      x
+    };
+    if let Some(res) = f(idx) {
+      return Some(res);
+    }
+  }
+  for &idx in &a[i..] {
+    if let Some(res) = f(idx) {
+      return Some(res);
+    }
+  }
+  for &idx in &b[j..] {
+    if let Some(res) = f(idx) {
+      return Some(res);
+    }
+  }
+  None
+}
+
+fn eval<'a, N: EvalNode, const RESOLVE: bool>(node: &'a N, val: &'a ConfigValue, c: &mut Ctx<'a>, d: usize) -> Cow<'a, ConfigValue> {
   use ConfigValue as V;
   if RESOLVE && !node.has_defaults() {
     eval::<N, false>(node, val, c, d);
@@ -280,7 +386,7 @@ fn eval<'a, N: EvalNode, const RESOLVE: bool>(node: &N, val: &'a ConfigValue, c:
     return Cow::Borrowed(val);
   }
   if d >= MAX_SCHEMA_DEPTH {
-    c.fail(format!("schema validation nesting depth exceeded (limit: {MAX_SCHEMA_DEPTH})"));
+    c.fail(|| format!("schema validation nesting depth exceeded (limit: {MAX_SCHEMA_DEPTH})"));
     return Cow::Borrowed(val);
   }
   let view = node.view();
@@ -299,8 +405,8 @@ fn eval<'a, N: EvalNode, const RESOLVE: bool>(node: &N, val: &'a ConfigValue, c:
         && let Some(o) = one_of
       {
         match o {
-          OneOf::List(a) if !a.iter().any(|x| x == s) => _ = c.fail(format!("value must be one of {a:?}")),
-          OneOf::Compiled(set, msg) if !set.contains(s.as_str()) => _ = c.fail((*msg).to_owned()),
+          OneOf::List(a) if !a.iter().any(|x| x == s) => _ = c.fail(|| format!("value must be one of {a:?}")),
+          OneOf::Compiled(set, msg) if !set.contains(s.as_str()) => _ = c.fail(|| (*msg).to_owned()),
           _ => {}
         }
       }
@@ -309,33 +415,35 @@ fn eval<'a, N: EvalNode, const RESOLVE: bool>(node: &N, val: &'a ConfigValue, c:
     (NodeView::Array { items, max_items }, V::Array(arr)) => {
       if let Some(m) = max_items
         && arr.len() > *m
-        && c.fail(format!("more than {m} items"))
+        && c.fail(|| format!("more than {m} items"))
       {
         return Cow::Borrowed(val);
       }
       let mut out: Option<Vec<ConfigValue>> = None;
       for (i, v) in arr.iter().enumerate() {
-        let Ok(updated) = eval_child::<N, RESOLVE>(items, v, c, d, format_args!("[{i}]")) else {
+        let mut updated = None;
+        if c.at_index(i, |c| eval_at::<N, RESOLVE>(items, v, c, d, &mut updated)) {
           return Cow::Borrowed(val);
-        };
+        }
         if RESOLVE && let Some(u) = updated {
           out.get_or_insert_with(|| arr.clone())[i] = u;
         }
       }
-      if RESOLVE && c.errs.is_empty() { out.map_or(Cow::Borrowed(val), |a| Cow::Owned(V::Array(a))) } else { Cow::Borrowed(val) }
+      if RESOLVE && !c.failed { out.map_or(Cow::Borrowed(val), |a| Cow::Owned(V::Array(a))) } else { Cow::Borrowed(val) }
     }
     (NodeView::Object { fields, strict }, V::Object(entries)) => {
       let (mut matched, mut out) = (0usize, Option::<ConfigObject>::None);
-      for (k, f) in *fields {
-        match entries.get(k.as_str()) {
+      for (k, f) in fields.iter() {
+        match entries.get(k) {
           Some(v) => {
             matched += 1;
-            let Ok(updated) = eval_child::<N, RESOLVE>(f.schema(), v, c, d, format_args!(".{k}")) else {
+            let mut updated = None;
+            if c.at_field(k, |c| eval_at::<N, RESOLVE>(f.schema(), v, c, d, &mut updated)) {
               return Cow::Borrowed(val);
-            };
+            }
             if RESOLVE
               && let Some(u) = updated
-              && let Some(slot) = out.get_or_insert_with(|| entries.clone()).get_mut(k.as_str())
+              && let Some(slot) = out.get_or_insert_with(|| entries.clone()).get_mut(k)
             {
               *slot = u;
             }
@@ -343,18 +451,18 @@ fn eval<'a, N: EvalNode, const RESOLVE: bool>(node: &N, val: &'a ConfigValue, c:
           None => {
             if RESOLVE && let Some(def) = f.default() {
               let mut inserted = None;
-              if c.at(format_args!(".{k}"), |c| {
+              if c.at_field(k, |c| {
                 let res = eval::<N, true>(f.schema(), def, c, d + 1);
-                if c.errs.is_empty() {
+                if !c.failed {
                   inserted = Some(res.into_owned());
                 }
               }) {
                 return Cow::Borrowed(val);
               }
               if let Some(u) = inserted {
-                out.get_or_insert_with(|| entries.clone()).insert(k.clone(), u);
+                out.get_or_insert_with(|| entries.clone()).insert(k.to_owned(), u);
               }
-            } else if f.required() && c.fail(format!("missing required field \"{k}\"")) {
+            } else if f.required() && c.fail(|| format!("missing required field \"{k}\"")) {
               return Cow::Borrowed(val);
             }
           }
@@ -362,19 +470,20 @@ fn eval<'a, N: EvalNode, const RESOLVE: bool>(node: &N, val: &'a ConfigValue, c:
       }
       if *strict && matched != entries.len() {
         for (u, _) in entries {
-          if !fields.contains_key(u) && c.fail(format!("unknown field \"{u}\"")) {
+          if !fields.contains_key(u) && c.fail(|| format!("unknown field \"{u}\"")) {
             return Cow::Borrowed(val);
           }
         }
       }
-      if RESOLVE && c.errs.is_empty() { out.map_or(Cow::Borrowed(val), |o| Cow::Owned(V::Object(o))) } else { Cow::Borrowed(val) }
+      if RESOLVE && !c.failed { out.map_or(Cow::Borrowed(val), |o| Cow::Owned(V::Object(o))) } else { Cow::Borrowed(val) }
     }
     (NodeView::Map { values }, V::Object(entries)) => {
       let mut out: Option<ConfigObject> = None;
       for (k, v) in entries {
-        let Ok(updated) = eval_child::<N, RESOLVE>(values, v, c, d, format_args!(".{k}")) else {
+        let mut updated = None;
+        if c.at_field(k.as_str(), |c| eval_at::<N, RESOLVE>(values, v, c, d, &mut updated)) {
           return Cow::Borrowed(val);
-        };
+        }
         if RESOLVE
           && let Some(u) = updated
           && let Some(slot) = out.get_or_insert_with(|| entries.clone()).get_mut(k.as_str())
@@ -382,19 +491,24 @@ fn eval<'a, N: EvalNode, const RESOLVE: bool>(node: &N, val: &'a ConfigValue, c:
           *slot = u;
         }
       }
-      if RESOLVE && c.errs.is_empty() { out.map_or(Cow::Borrowed(val), |o| Cow::Owned(V::Object(o))) } else { Cow::Borrowed(val) }
+      if RESOLVE && !c.failed { out.map_or(Cow::Borrowed(val), |o| Cow::Owned(V::Object(o))) } else { Cow::Borrowed(val) }
     }
     (NodeView::Optional { inner }, v) => eval::<N, RESOLVE>(inner, v, c, d + 1),
-    (NodeView::Union { variants, by_kind }, v) => {
-      let try_var = |var: &N| {
+    (NodeView::Union { variants, by_kind, discriminator }, v) => {
+      let try_var = |var: &'a N| {
         if !var.may_match(v, d + 1) {
           return None;
         }
-        let mut vc = Ctx::new("", true);
+        let mut vc = Ctx::probe();
         let cand = eval::<N, RESOLVE>(var, v, &mut vc, d + 1);
-        vc.errs.is_empty().then_some(cand)
+        (!vc.failed).then_some(cand)
       };
-      if let Some(by_kind) = by_kind {
+      if let (Some(disc), V::Object(entries)) = (discriminator, v) {
+        let (tagged, fallback) = disc.candidates(entries);
+        if let Some(cand) = try_merged(tagged, fallback, |idx| try_var(&variants[idx])) {
+          return cand;
+        }
+      } else if let Some(by_kind) = by_kind {
         for &idx in &by_kind[value_kind_idx(v)] {
           if let Some(cand) = try_var(&variants[idx]) {
             return cand;
@@ -407,23 +521,28 @@ fn eval<'a, N: EvalNode, const RESOLVE: bool>(node: &N, val: &'a ConfigValue, c:
           }
         }
       }
+      if c.probe {
+        c.failed = true;
+        return Cow::Borrowed(val);
+      }
+      let base = c.format_path();
       let mut reasons = Vec::with_capacity(variants.len());
       for var in *variants {
-        let mut vc = Ctx::new(&c.path, true);
+        let mut vc = Ctx::new(&base, true);
         eval::<N, false>(var, v, &mut vc, d + 1);
-        if RESOLVE && vc.errs.is_empty() {
+        if RESOLVE && !vc.failed {
           eval::<N, true>(var, v, &mut vc, d + 1);
         }
         if let Some(e0) = vc.errs.pop() {
-          reasons.push(if e0.path == c.path { e0.message } else { format!("{}: {}", e0.path, e0.message) });
+          reasons.push(if e0.path == base { e0.message } else { format!("{}: {}", e0.path, e0.message) });
         }
       }
       let s = if reasons.is_empty() { String::new() } else { format!(" ({})", reasons.join("; ")) };
-      c.fail(format!("no union variant matched a {}{s}", v.kind()));
+      c.fail(|| format!("no union variant matched a {}{s}", v.kind()));
       Cow::Borrowed(val)
     }
     (_, got) => {
-      c.fail(format!("expected {}, got {}", view.name(), got.kind()));
+      c.fail(|| format!("expected {}, got {}", view.name(), got.kind()));
       Cow::Borrowed(val)
     }
   }
@@ -437,12 +556,12 @@ fn validate_node<N: EvalNode>(node: &N, value: &ConfigValue) -> Result<(), Schem
 fn validate_all_at_node<N: EvalNode>(node: &N, value: &ConfigValue, path: &str) -> Result<(), Vec<SchemaError>> {
   let mut c = Ctx::new(path, false);
   eval::<N, false>(node, value, &mut c, 0);
-  c.errs.is_empty().then_some(()).ok_or(c.errs)
+  (!c.failed).then_some(()).ok_or(c.errs)
 }
 fn resolve_node<N: EvalNode>(node: &N, value: &ConfigValue) -> Result<ConfigValue, Vec<SchemaError>> {
   let mut c = Ctx::new("$", false);
   let resolved = eval::<N, true>(node, value, &mut c, 0);
-  c.errs.is_empty().then(|| resolved.into_owned()).ok_or(c.errs)
+  (!c.failed).then(|| resolved.into_owned()).ok_or(c.errs)
 }
 
 impl FieldView for Field {
@@ -494,10 +613,10 @@ impl EvalNode for SchemaType {
       Self::Number { min, max, integer } => NodeView::Number { min: *min, max: *max, integer: *integer },
       Self::String { min_len, max_len, one_of } => NodeView::String { min_len: *min_len, max_len: *max_len, one_of: one_of.as_deref().map(OneOf::List) },
       Self::Array { items, max_items } => NodeView::Array { items, max_items: *max_items },
-      Self::Object { fields, strict } => NodeView::Object { fields, strict: *strict },
+      Self::Object { fields, strict } => NodeView::Object { fields: ObjectFields::Map(fields), strict: *strict },
       Self::Map { values } => NodeView::Map { values },
       Self::Optional { inner } => NodeView::Optional { inner },
-      Self::Union { variants } => NodeView::Union { variants, by_kind: None },
+      Self::Union { variants } => NodeView::Union { variants, by_kind: None, discriminator: None },
     }
   }
 }
@@ -543,15 +662,28 @@ struct CompiledField {
   default: Option<ConfigValue>,
 }
 #[derive(Debug, Clone)]
+struct UnionDiscriminator {
+  field: String,
+  by_tag: FastMap<String, Vec<usize>>,
+  fallback: Vec<usize>,
+}
+impl UnionDiscriminator {
+  fn candidates(&self, entries: &ConfigObject) -> (&[usize], &[usize]) {
+    let tagged = entries.get(&self.field).and_then(ConfigValue::as_str).and_then(|tag| self.by_tag.get(tag)).map_or(&[][..], Vec::as_slice);
+    (tagged, self.fallback.as_slice())
+  }
+}
+
+#[derive(Debug, Clone)]
 enum CompiledKind {
   Any,
   Null,
   Boolean,
   Number { min: Option<f64>, max: Option<f64>, integer: bool },
-  String { min_len: Option<usize>, max_len: Option<usize>, one_of: Option<(HashSet<String>, String)> },
+  String { min_len: Option<usize>, max_len: Option<usize>, one_of: Option<(FastSet<String>, String)> },
   Array { items: Box<CompiledNode>, max_items: Option<usize> },
-  Object { fields: BTreeMap<String, CompiledField>, required_no_default: Vec<String>, strict: bool },
-  Union { variants: Vec<CompiledNode>, by_kind: [Vec<usize>; 6] },
+  Object { fields: Vec<(String, CompiledField)>, field_index: Option<FastSet<String>>, required_no_default: Vec<String>, strict: bool },
+  Union { variants: Vec<CompiledNode>, by_kind: [Vec<usize>; 6], discriminator: Option<UnionDiscriminator> },
   Optional { inner: Box<CompiledNode> },
   Map { values: Box<CompiledNode> },
 }
@@ -596,13 +728,20 @@ impl EvalNode for CompiledNode {
     match &self.kind {
       CompiledKind::Array { max_items, .. } => matches!(val, V::Array(a) if max_items.is_none_or(|m| a.len() <= m)),
       CompiledKind::Optional { inner } => matches!(val, V::Null) || inner.may_match(val, d + 1),
-      CompiledKind::Union { variants, by_kind } => by_kind[value_kind_idx(val)].iter().any(|&i| variants[i].may_match(val, d + 1)),
-      CompiledKind::Object { fields, required_no_default, strict } => {
+      CompiledKind::Union { variants, by_kind, discriminator } => {
+        if let (Some(disc), V::Object(entries)) = (discriminator, val) {
+          let (tagged, fallback) = disc.candidates(entries);
+          try_merged(tagged, fallback, |i| variants[i].may_match(val, d + 1).then_some(())).is_some()
+        } else {
+          by_kind[value_kind_idx(val)].iter().any(|&i| variants[i].may_match(val, d + 1))
+        }
+      }
+      CompiledKind::Object { fields, field_index, required_no_default, strict } => {
         let V::Object(entries) = val else { return false };
         if required_no_default.iter().any(|k| !entries.contains_key(k.as_str())) {
           return false;
         }
-        !*strict || entries.iter().all(|(u, _)| fields.contains_key(u))
+        !*strict || entries.iter().all(|(u, _)| field_index.as_ref().map_or_else(|| fields.iter().any(|(k, _)| k == u), |set| set.contains(u)))
       }
       _ => true,
     }
@@ -615,12 +754,68 @@ impl EvalNode for CompiledNode {
       CompiledKind::Number { min, max, integer } => NodeView::Number { min: *min, max: *max, integer: *integer },
       CompiledKind::String { min_len, max_len, one_of } => NodeView::String { min_len: *min_len, max_len: *max_len, one_of: one_of.as_ref().map(|(s, m)| OneOf::Compiled(s, m.as_str())) },
       CompiledKind::Array { items, max_items } => NodeView::Array { items, max_items: *max_items },
-      CompiledKind::Object { fields, strict, .. } => NodeView::Object { fields, strict: *strict },
+      CompiledKind::Object { fields, field_index, strict, .. } => NodeView::Object { fields: ObjectFields::Compiled { fields, index: field_index.as_ref() }, strict: *strict },
       CompiledKind::Map { values } => NodeView::Map { values },
       CompiledKind::Optional { inner } => NodeView::Optional { inner },
-      CompiledKind::Union { variants, by_kind } => NodeView::Union { variants, by_kind: Some(by_kind) },
+      CompiledKind::Union { variants, by_kind, discriminator } => NodeView::Union { variants, by_kind: Some(by_kind), discriminator: discriminator.as_ref() },
     }
   }
+}
+
+fn discriminator_tags(field: &CompiledField) -> Option<&FastSet<String>> {
+  if field.required
+    && field.default.is_none()
+    && let CompiledKind::String { one_of: Some((set, _)), .. } = &field.schema.kind
+    && !set.is_empty()
+  {
+    Some(set)
+  } else {
+    None
+  }
+}
+
+fn build_union_discriminator(variants: &[CompiledNode], obj_indices: &[usize]) -> Option<UnionDiscriminator> {
+  if obj_indices.len() < 2 {
+    return None;
+  }
+  let mut stats: BTreeMap<&str, (usize, FastMap<&str, usize>)> = BTreeMap::new();
+  for &idx in obj_indices {
+    if let CompiledKind::Object { fields, .. } = &variants[idx].kind {
+      for (k, f) in fields {
+        if let Some(set) = discriminator_tags(f) {
+          let (covered, counts) = stats.entry(k.as_str()).or_default();
+          *covered += 1;
+          for tag in set {
+            *counts.entry(tag.as_str()).or_insert(0) += 1;
+          }
+        }
+      }
+    }
+  }
+  let mut best: Option<(&str, usize, usize)> = None;
+  for (field, (covered, counts)) in stats {
+    let max_bucket = counts.values().copied().max().unwrap_or(0);
+    let worst = (obj_indices.len() - covered) + max_bucket;
+    if best.is_none_or(|(_, bw, bc)| (worst, usize::MAX - covered) < (bw, usize::MAX - bc)) {
+      best = Some((field, worst, covered));
+    }
+  }
+  let best_field = best?.0;
+  let mut by_tag: FastMap<String, Vec<usize>> = FastMap::new();
+  let mut fallback = Vec::new();
+  for &idx in obj_indices {
+    if let CompiledKind::Object { fields, .. } = &variants[idx].kind
+      && let Ok(pos) = fields.binary_search_by(|(k, _)| k.as_str().cmp(best_field))
+      && let Some(set) = discriminator_tags(&fields[pos].1)
+    {
+      for tag in set {
+        by_tag.entry(tag.clone()).or_default().push(idx);
+      }
+    } else {
+      fallback.push(idx);
+    }
+  }
+  Some(UnionDiscriminator { field: best_field.to_owned(), by_tag, fallback })
 }
 
 impl CompiledNode {
@@ -631,7 +826,7 @@ impl CompiledNode {
       SchemaType::Boolean => Self { kind: CompiledKind::Boolean, has_defaults: false, kind_mask: 1 << 1 },
       SchemaType::Number { min, max, integer } => Self { kind: CompiledKind::Number { min: *min, max: *max, integer: *integer }, has_defaults: false, kind_mask: 1 << 2 },
       SchemaType::String { min_len, max_len, one_of } => {
-        let compiled_one_of = one_of.as_ref().map(|a| (a.iter().cloned().collect::<HashSet<_>>(), format!("value must be one of {a:?}")));
+        let compiled_one_of = one_of.as_ref().map(|a| (a.iter().cloned().collect::<FastSet<_>>(), format!("value must be one of {a:?}")));
         Self { kind: CompiledKind::String { min_len: *min_len, max_len: *max_len, one_of: compiled_one_of }, has_defaults: false, kind_mask: 1 << 3 }
       }
       SchemaType::Array { items, max_items } => {
@@ -640,7 +835,7 @@ impl CompiledNode {
         Self { kind: CompiledKind::Array { items: Box::new(items), max_items: *max_items }, has_defaults, kind_mask: 1 << 4 }
       }
       SchemaType::Object { fields, strict } => {
-        let (mut compiled_fields, mut required_no_default, mut has_defaults) = (BTreeMap::new(), Vec::new(), false);
+        let (mut compiled_fields, mut required_no_default, mut has_defaults) = (Vec::with_capacity(fields.len()), Vec::new(), false);
         for (k, f) in fields {
           let cs = Self::compile(&f.schema);
           if f.default.is_some() || cs.has_defaults {
@@ -649,9 +844,10 @@ impl CompiledNode {
           if f.required && f.default.is_none() {
             required_no_default.push(k.clone());
           }
-          compiled_fields.insert(k.clone(), CompiledField { schema: cs, required: f.required, default: f.default.clone() });
+          compiled_fields.push((k.clone(), CompiledField { schema: cs, required: f.required, default: f.default.clone() }));
         }
-        Self { kind: CompiledKind::Object { fields: compiled_fields, required_no_default, strict: *strict }, has_defaults, kind_mask: 1 << 5 }
+        let field_index = (*strict && compiled_fields.len() > OBJECT_INDEX_THRESHOLD).then(|| compiled_fields.iter().map(|(k, _)| k.clone()).collect());
+        Self { kind: CompiledKind::Object { fields: compiled_fields, field_index, required_no_default, strict: *strict }, has_defaults, kind_mask: 1 << 5 }
       }
       SchemaType::Union { variants } => {
         let (mut compiled, mut by_kind, mut has_defaults, mut kind_mask) = (Vec::with_capacity(variants.len()), <[Vec<usize>; 6]>::default(), false, 0u8);
@@ -666,7 +862,8 @@ impl CompiledNode {
           }
           compiled.push(cv);
         }
-        Self { kind: CompiledKind::Union { variants: compiled, by_kind }, has_defaults, kind_mask }
+        let discriminator = build_union_discriminator(&compiled, &by_kind[5]);
+        Self { kind: CompiledKind::Union { variants: compiled, by_kind, discriminator }, has_defaults, kind_mask }
       }
       SchemaType::Optional { inner } => {
         let inner = Self::compile(inner);

@@ -680,3 +680,212 @@ fn compiled_schema_enforces_max_schema_depth_and_large_one_of_parity() {
   assert_eq!(compiled.validate_all(&miss), one_of_schema.validate_all(&miss));
   assert_eq!(compiled.resolve(&miss), one_of_schema.resolve(&miss));
 }
+
+fn tag_str(tags: &[&str]) -> SchemaType {
+  SchemaType::String { min_len: None, max_len: None, one_of: Some(tags.iter().map(|s| (*s).into()).collect()) }
+}
+
+#[test]
+fn tagged_union_64_variants_discriminator_dispatch_and_error_parity() {
+  let variants: Vec<SchemaType> = (0..64)
+    .map(|i| {
+      SchemaType::object()
+        .field("env", tag_str(&["dev", "prod"]), true)
+        .field("kind", tag_str(&[&format!("v{i:02}")]), true)
+        .field("payload", u32::schema(), true)
+        .field_with_default("retries", u16::schema(), ConfigValue::Int(i as i64))
+        .build()
+    })
+    .collect();
+  let union = SchemaType::Union { variants };
+  let compiled = union.compile();
+
+  for idx in [0usize, 31, 63] {
+    let input =
+      ConfigValue::object(vec![("env".into(), ConfigValue::String("prod".into())), ("kind".into(), ConfigValue::String(format!("v{idx:02}"))), ("payload".into(), ConfigValue::Int(idx as i64))]);
+    assert!(compiled.validate(&input).is_ok());
+    assert_eq!(compiled.validate_all(&input), Ok(()));
+    let resolved = compiled.resolve(&input).expect("resolve tagged variant");
+    assert_eq!(resolved, union.resolve(&input).expect("schema resolve tagged variant"));
+    assert_eq!(resolved.get("retries"), Some(&ConfigValue::Int(idx as i64)));
+  }
+
+  for bad in [
+    ConfigValue::object(vec![("env".into(), ConfigValue::String("prod".into())), ("kind".into(), ConfigValue::String("v99".into())), ("payload".into(), ConfigValue::Int(1))]),
+    ConfigValue::object(vec![("env".into(), ConfigValue::String("prod".into())), ("kind".into(), ConfigValue::Int(0)), ("payload".into(), ConfigValue::Int(1))]),
+    ConfigValue::object(vec![("env".into(), ConfigValue::String("prod".into())), ("payload".into(), ConfigValue::Int(1))]),
+    ConfigValue::object(vec![("env".into(), ConfigValue::String("prod".into())), ("kind".into(), ConfigValue::String("v63".into())), ("payload".into(), ConfigValue::String("bad".into()))]),
+  ] {
+    assert_eq!(compiled.validate(&bad), union.validate(&bad));
+    assert_eq!(compiled.validate_all(&bad), union.validate_all(&bad));
+    assert_eq!(compiled.resolve(&bad), union.resolve(&bad));
+  }
+}
+
+#[test]
+fn tagged_union_overlapping_tags_fallback_precedence_and_defaulted_optional_tags() {
+  // Overlapping tags + fallback variant placed between tagged variants to verify declaration order.
+  let union = SchemaType::Union {
+    variants: vec![
+      SchemaType::object().field("type", tag_str(&["shared"]), true).field("a", String::schema(), true).field_with_default("src", String::schema(), ConfigValue::String("v0".into())).build(),
+      SchemaType::object().field("type", tag_str(&["shared"]), true).field("b", u32::schema(), true).field_with_default("src", String::schema(), ConfigValue::String("v1".into())).build(),
+      SchemaType::object().field("fallback_only", bool::schema(), true).field_with_default("src", String::schema(), ConfigValue::String("v2_fallback".into())).lenient().build(),
+      SchemaType::object().field("type", tag_str(&["later"]), true).field_with_default("src", String::schema(), ConfigValue::String("v3_later".into())).lenient().build(),
+    ],
+  };
+  let compiled = union.compile();
+
+  // Overlapping tag dispatches to v0 or v1 based on fields.
+  let hit_v0 = ConfigValue::object(vec![("type".into(), ConfigValue::String("shared".into())), ("a".into(), ConfigValue::String("ok".into()))]);
+  let hit_v1 = ConfigValue::object(vec![("type".into(), ConfigValue::String("shared".into())), ("b".into(), ConfigValue::Int(7))]);
+  assert_eq!(compiled.resolve(&hit_v0), union.resolve(&hit_v0));
+  assert_eq!(compiled.resolve(&hit_v0).unwrap().get("src"), Some(&ConfigValue::String("v0".into())));
+  assert_eq!(compiled.resolve(&hit_v1), union.resolve(&hit_v1));
+  assert_eq!(compiled.resolve(&hit_v1).unwrap().get("src"), Some(&ConfigValue::String("v1".into())));
+
+  // Input matching both v2 (earlier fallback) and v3 (later tagged) must pick v2 in declaration order.
+  let both_v2_v3 = ConfigValue::object(vec![("type".into(), ConfigValue::String("later".into())), ("fallback_only".into(), ConfigValue::Bool(true))]);
+  let res_order = compiled.resolve(&both_v2_v3).expect("resolve declaration order");
+  assert_eq!(res_order, union.resolve(&both_v2_v3).unwrap());
+  assert_eq!(res_order.get("src"), Some(&ConfigValue::String("v2_fallback".into())));
+
+  // Defaulted and optional tag fields fall back safely and resolve defaults identically.
+  let def_opt_union = SchemaType::Union {
+    variants: vec![
+      SchemaType::object().field("type", tag_str(&["explicit"]), true).field("x", u32::schema(), true).build(),
+      SchemaType::object().field_with_default("type", tag_str(&["defaulted"]), ConfigValue::String("defaulted".into())).field("y", String::schema(), true).build(),
+      SchemaType::object().field("type", tag_str(&["optional"]), false).field("z", bool::schema(), true).build(),
+    ],
+  };
+  let def_opt_compiled = def_opt_union.compile();
+
+  for val in [
+    ConfigValue::object(vec![("type".into(), ConfigValue::String("explicit".into())), ("x".into(), ConfigValue::Int(1))]),
+    ConfigValue::object(vec![("y".into(), ConfigValue::String("hi".into()))]),
+    ConfigValue::object(vec![("z".into(), ConfigValue::Bool(true))]),
+    ConfigValue::object(vec![("type".into(), ConfigValue::String("optional".into())), ("z".into(), ConfigValue::Bool(false))]),
+    ConfigValue::object(vec![("type".into(), ConfigValue::String("unknown".into()))]),
+  ] {
+    assert_eq!(def_opt_compiled.validate(&val), def_opt_union.validate(&val));
+    assert_eq!(def_opt_compiled.resolve(&val), def_opt_union.resolve(&val));
+  }
+  assert_eq!(def_opt_compiled.resolve(&ConfigValue::object(vec![("y".into(), ConfigValue::String("hi".into()))])).unwrap().get("type"), Some(&ConfigValue::String("defaulted".into())));
+}
+
+#[test]
+fn undiscriminated_and_nested_tagged_unions_parity() {
+  let inner_union = SchemaType::Union {
+    variants: vec![
+      SchemaType::object().field("op", tag_str(&["read"]), true).field("path", String::schema(), true).build(),
+      SchemaType::object().field("op", tag_str(&["write"]), true).field("bytes", u64::schema(), true).build(),
+    ],
+  };
+  let outer_union = SchemaType::Union {
+    variants: vec![
+      SchemaType::object().field("kind", tag_str(&["ping"]), true).build(),
+      inner_union.clone(),
+      SchemaType::object().field("kind", tag_str(&["nested"]), true).field("action", inner_union, true).build(),
+    ],
+  };
+  let compiled = outer_union.compile();
+
+  for val in [
+    ConfigValue::object(vec![("kind".into(), ConfigValue::String("ping".into()))]),
+    ConfigValue::object(vec![("op".into(), ConfigValue::String("write".into())), ("bytes".into(), ConfigValue::Int(128))]),
+    ConfigValue::object(vec![
+      ("kind".into(), ConfigValue::String("nested".into())),
+      ("action".into(), ConfigValue::object(vec![("op".into(), ConfigValue::String("read".into())), ("path".into(), ConfigValue::String("/etc".into()))])),
+    ]),
+    ConfigValue::object(vec![("kind".into(), ConfigValue::String("nested".into())), ("action".into(), ConfigValue::object(vec![("op".into(), ConfigValue::String("delete".into()))]))]),
+  ] {
+    assert_eq!(compiled.validate(&val), outer_union.validate(&val));
+    assert_eq!(compiled.validate_all(&val), outer_union.validate_all(&val));
+    assert_eq!(compiled.resolve(&val), outer_union.resolve(&val));
+  }
+
+  // Undiscriminated object union (no one_of string fields at all).
+  let undisc = SchemaType::Union {
+    variants: vec![SchemaType::object().field("host", String::schema(), true).field("port", u16::schema(), true).build(), SchemaType::object().field("socket", String::schema(), true).build()],
+  };
+  let undisc_compiled = undisc.compile();
+  for val in [
+    ConfigValue::object(vec![("socket".into(), ConfigValue::String("/tmp/a.sock".into()))]),
+    ConfigValue::object(vec![("host".into(), ConfigValue::String("localhost".into())), ("port".into(), ConfigValue::Int(80))]),
+    ConfigValue::object(vec![("unknown".into(), ConfigValue::Bool(true))]),
+  ] {
+    assert_eq!(undisc_compiled.validate(&val), undisc.validate(&val));
+    assert_eq!(undisc_compiled.resolve(&val), undisc.resolve(&val));
+  }
+}
+
+#[test]
+fn strict_object_hash_field_index_above_threshold_parity() {
+  for field_count in [16usize, 256] {
+    let mut builder = SchemaType::object();
+    let mut entries = Vec::with_capacity(field_count);
+    for i in 0..field_count {
+      let name = format!("f_{i:03}");
+      builder = builder.field(&name, u32::schema(), i == 0);
+      entries.push((name, ConfigValue::Int(i as i64)));
+    }
+    let strict_schema = builder.clone().build();
+    let strict_compiled = strict_schema.compile();
+    let lenient_compiled = builder.lenient().build().compile();
+
+    let valid = ConfigValue::object(entries.clone());
+    assert!(strict_compiled.validate(&valid).is_ok());
+    assert_eq!(strict_compiled.resolve(&valid), Ok(valid));
+
+    // Single unknown field rejected with identical error.
+    let mut with_unknown = entries.clone();
+    with_unknown.push(("unexpected_field".into(), ConfigValue::Bool(true)));
+    let unknown_val = ConfigValue::object(with_unknown);
+    assert_eq!(strict_compiled.validate(&unknown_val), strict_schema.validate(&unknown_val));
+    assert_eq!(strict_compiled.validate_all(&unknown_val), strict_schema.validate_all(&unknown_val));
+    assert_eq!(strict_compiled.resolve(&unknown_val), strict_schema.resolve(&unknown_val));
+    assert!(lenient_compiled.validate(&unknown_val).is_ok());
+
+    // Missing required field + bad value + multiple unknown fields preserve exact error order.
+    let mut multi_bad = entries[1..].to_vec();
+    multi_bad[0].1 = ConfigValue::String("not_a_number".into());
+    multi_bad.push(("extra_a".into(), ConfigValue::Null));
+    multi_bad.push(("extra_b".into(), ConfigValue::Int(1)));
+    let multi_val = ConfigValue::object(multi_bad);
+    assert_eq!(strict_compiled.validate(&multi_val), strict_schema.validate(&multi_val));
+    assert_eq!(strict_compiled.validate_all(&multi_val), strict_schema.validate_all(&multi_val));
+    assert_eq!(strict_compiled.resolve(&multi_val), strict_schema.resolve(&multi_val));
+  }
+}
+
+#[test]
+fn lazy_path_stack_and_silent_probe_formatting_parity() {
+  let item_union = SchemaType::Union {
+    variants: vec![
+      SchemaType::object().field("tag", tag_str(&["a"]), true).field("count", u16::schema(), true).build(),
+      SchemaType::object().field("tag", tag_str(&["b"]), true).field("label", String::schema(), true).build(),
+    ],
+  };
+  let root = SchemaType::object().field("groups", SchemaType::Map { values: Box::new(SchemaType::Array { items: Box::new(item_union), max_items: None }) }, true).build();
+  let compiled = root.compile();
+
+  let bad = ConfigValue::object(vec![(
+    "groups".into(),
+    ConfigValue::object(vec![(
+      "primary".into(),
+      ConfigValue::Array(vec![
+        ConfigValue::object(vec![("tag".into(), ConfigValue::String("b".into())), ("label".into(), ConfigValue::String("ok".into()))]),
+        ConfigValue::object(vec![("tag".into(), ConfigValue::String("a".into())), ("count".into(), ConfigValue::Int(-3))]),
+      ]),
+    )]),
+  )]);
+
+  for prefix in ["$", "cfg.root", ""] {
+    let s_errs = root.validate_all_at(&bad, prefix).unwrap_err();
+    let c_errs = compiled.validate_all_at(&bad, prefix).unwrap_err();
+    assert_eq!(c_errs, s_errs);
+    assert_eq!(s_errs.len(), 1);
+    assert_eq!(s_errs[0].path, format!("{prefix}.groups.primary[1]"));
+    assert!(s_errs[0].message.contains(&format!("{prefix}.groups.primary[1].count: -3 is below the minimum 0")));
+  }
+  assert_eq!(compiled.resolve(&bad), root.resolve(&bad));
+}
