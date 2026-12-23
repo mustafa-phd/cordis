@@ -29,6 +29,7 @@ impl HttpTransport for WasmStubTransport {
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
   use std::cell::RefCell;
+  use std::collections::HashMap;
   use std::future::Future;
   use std::io;
   use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
@@ -68,8 +69,124 @@ mod native {
   use crate::ssrf::{cached_http_rustls_client_config, validated_tls_cache_builds, validated_tls_cache_hits, validated_tls_cache_len};
 
   const DEFAULT_CLIENT_POOL_LIMIT: usize = 64;
+  const DEFAULT_BOUND_PIN_CACHE_LIMIT: usize = 4096;
   const DEFAULT_WORKERS: usize = 2;
   const MAX_CONNECT_HEAD_BYTES: usize = 16 * 1024;
+
+  fn normalize_pin_host(host: &str) -> String {
+    host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase()
+  }
+
+  fn normalize_pin_addrs(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
+    let mut norm = addrs.to_vec();
+    norm.sort_unstable();
+    norm.dedup();
+    norm
+  }
+
+  #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+  struct PinKey {
+    host: String,
+    port: u16,
+    block_private: bool,
+    allow_loopback: bool,
+  }
+  impl PinKey {
+    fn new(host: &str, port: u16, block_private: bool, allow_loopback: bool) -> Self {
+      Self { host: normalize_pin_host(host), port, block_private, allow_loopback: block_private && allow_loopback }
+    }
+  }
+
+  struct PinEntry {
+    addrs: Vec<SocketAddr>,
+    norm_addrs: Vec<SocketAddr>,
+    active: usize,
+  }
+
+  #[derive(Clone)]
+  struct WorkerPinTable {
+    active: Rc<RefCell<HashMap<PinKey, PinEntry>>>,
+    bound: Rc<RefCell<LruCache<PinKey, Vec<SocketAddr>>>>,
+  }
+
+  struct PinGuard {
+    active: Rc<RefCell<HashMap<PinKey, PinEntry>>>,
+    key: PinKey,
+  }
+  impl Drop for PinGuard {
+    fn drop(&mut self) {
+      let mut map = self.active.borrow_mut();
+      if let Some(entry) = map.get_mut(&self.key) {
+        entry.active = entry.active.saturating_sub(1);
+        if entry.active == 0 {
+          map.remove(&self.key);
+        }
+      }
+    }
+  }
+
+  enum PinLease {
+    Pooled(PinGuard),
+    Conflict,
+  }
+
+  impl WorkerPinTable {
+    fn new() -> Self {
+      Self { active: Rc::new(RefCell::new(HashMap::new())), bound: Rc::new(RefCell::new(LruCache::with_capacity(DEFAULT_BOUND_PIN_CACHE_LIMIT))) }
+    }
+
+    fn acquire(&self, key: PinKey, addrs: Vec<SocketAddr>, track_keepalive: bool) -> PinLease {
+      let norm_addrs = normalize_pin_addrs(&addrs);
+      {
+        let active = self.active.borrow();
+        if let Some(entry) = active.get(&key)
+          && entry.norm_addrs != norm_addrs
+        {
+          return PinLease::Conflict;
+        }
+      }
+      if track_keepalive {
+        let mut bound = self.bound.borrow_mut();
+        if let Some(prev) = bound.get(&key) {
+          if *prev != norm_addrs {
+            return PinLease::Conflict;
+          }
+        } else if !norm_addrs.is_empty() {
+          bound.insert(key.clone(), norm_addrs.clone());
+        }
+      }
+      let mut active = self.active.borrow_mut();
+      active
+        .entry(key.clone())
+        .and_modify(|e| {
+          e.active += 1;
+        })
+        .or_insert(PinEntry { addrs, norm_addrs, active: 1 });
+      PinLease::Pooled(PinGuard { active: Rc::clone(&self.active), key })
+    }
+
+    fn has_unpinned_conflict(&self, key: &PinKey, track_keepalive: bool) -> bool {
+      if self.active.borrow().contains_key(key) {
+        return true;
+      }
+      track_keepalive && self.bound.borrow_mut().get(key).is_some()
+    }
+
+    fn lookup(&self, host: &str, port: u16, block_private: bool, allow_loopback: bool) -> Option<Vec<SocketAddr>> {
+      let key = PinKey::new(host, port, block_private, allow_loopback);
+      self.active.borrow().get(&key).map(|e| e.addrs.clone())
+    }
+
+    fn lookup_first(&self, host: &str, port: u16, block_private: bool, allow_loopback: bool) -> Option<SocketAddr> {
+      let key = PinKey::new(host, port, block_private, allow_loopback);
+      self.active.borrow().get(&key).and_then(|e| e.addrs.first().copied())
+    }
+
+    fn clear(&self) {
+      self.active.borrow_mut().clear();
+      self.bound.borrow_mut().drain_all();
+    }
+  }
 
   #[cfg(feature = "tls")]
   type TlsArg = Arc<RustlsClientConfig>;
@@ -97,25 +214,28 @@ mod native {
     ntex::rt::spawn_blocking(move || (h.as_str(), port).to_socket_addrs().map(Iterator::collect)).await.map_err(|e| io::Error::other(e.to_string()))?
   }
 
-  fn client_shared_cfg(tag: &'static str) -> SharedCfg {
-    SharedCfg::new(tag).add(ClientConfig::new().set_response_timeout(Millis::ZERO).set_h1_keepalive(Seconds(60))).add(IoConfig::new().set_connect_timeout(Millis::ZERO)).build()
+  fn client_shared_cfg(tag: &'static str, no_keepalive: bool) -> SharedCfg {
+    let keepalive = if no_keepalive { Seconds::ZERO } else { Seconds(60) };
+    SharedCfg::new(tag).add(ClientConfig::new().set_response_timeout(Millis::ZERO).set_h1_keepalive(keepalive)).add(IoConfig::new().set_connect_timeout(Millis::ZERO)).build()
   }
 
-  fn build_ntex_client<C: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<Base>, Error = NtexError<ConnectError>> + Clone + 'static>(conn: C, tls: &TlsArg, tag: &'static str) -> Client {
+  fn build_ntex_client<C: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<Base>, Error = NtexError<ConnectError>> + Clone + 'static>(
+    conn: C, tls: &TlsArg, tag: &'static str, no_keepalive: bool,
+  ) -> Client {
     let builder = Client::builder().connector(conn.clone());
     #[cfg(feature = "tls")]
     let builder = builder.tls_connector(TlsConnector::from(Arc::clone(tls)).connector(conn));
     #[cfg(not(feature = "tls"))]
     let _ = tls;
-    builder.build(client_shared_cfg(tag))
+    builder.build(client_shared_cfg(tag, no_keepalive))
   }
 
-  fn build_plain_ntex_client<C>(conn: C, tag: &'static str) -> Client
+  fn build_plain_ntex_client<C>(conn: C, tag: &'static str, no_keepalive: bool) -> Client
   where
     C: Service<SharedCfg, Connect<ntex::url::Url>, Error = NtexError<ConnectError>> + 'static,
     IoBoxed: From<C::Res>,
   {
-    Client::builder().connector(conn).build(client_shared_cfg(tag))
+    Client::builder().connector(conn).build(client_shared_cfg(tag, no_keepalive))
   }
 
   fn validate_request_headers(headers: &HttpHeaders) -> Result<Vec<(String, String)>, HttpError> {
@@ -163,7 +283,7 @@ mod native {
 
   #[derive(Clone)]
   struct DirectConnector {
-    dns_cache: SsrfDnsCache,
+    pins: Option<WorkerPinTable>,
     pinned: Option<Vec<SocketAddr>>,
     block_private: bool,
     allow_loopback: bool,
@@ -175,12 +295,10 @@ mod native {
       let io_e = |e: io::Error| NtexError::from(ConnectError::Io(e));
       let addrs = if let Some(p) = &self.pinned {
         p.clone()
+      } else if let Some(p) = self.pins.as_ref().and_then(|table| table.lookup(req.host(), req.port(), self.block_private, self.allow_loopback)) {
+        p
       } else if self.block_private {
-        self
-          .dns_cache
-          .resolve_host_port_with_loopback(req.host(), req.port(), self.allow_loopback)
-          .await
-          .map_err(|e| io_e(io::Error::new(io::ErrorKind::PermissionDenied, format!("{SSRF_BLOCKED_PREFIX} {}", e.sanitized_reason()))))?
+        return Err(io_e(io::Error::new(io::ErrorKind::PermissionDenied, format!("{SSRF_BLOCKED_PREFIX} missing validated address for direct request"))));
       } else {
         resolve_addrs(req.host(), req.port()).await.map_err(io_e)?
       };
@@ -356,8 +474,10 @@ mod native {
   struct HttpProxyConnector {
     proxy_host: String,
     proxy_port: u16,
+    pins: Option<WorkerPinTable>,
     pinned: Option<Vec<SocketAddr>>,
     block_private: bool,
+    allow_loopback: bool,
   }
   impl Service<SharedCfg, Connect<ntex::url::Url>> for HttpProxyConnector {
     type Res = Io<Layer<ProxyRequestLineFilter, Base>>;
@@ -365,7 +485,12 @@ mod native {
     async fn call(&self, req: Connect<ntex::url::Url>, ctx: Ctx<'_, Self, SharedCfg>) -> Result<Self::Res, Self::Error> {
       let io_e = |e: io::Error| NtexError::from(ConnectError::Io(e));
       let origin = if self.block_private {
-        let Some(addr) = self.pinned.as_deref().and_then(|addrs| addrs.first().copied()) else {
+        let addr = self
+          .pinned
+          .as_deref()
+          .and_then(|addrs| addrs.first().copied())
+          .or_else(|| self.pins.as_ref().and_then(|table| table.lookup_first(req.host(), req.port(), self.block_private, self.allow_loopback)));
+        let Some(addr) = addr else {
           return Err(io_e(io::Error::new(io::ErrorKind::PermissionDenied, format!("{SSRF_BLOCKED_PREFIX} missing pinned address for proxied request"))));
         };
         format_http_origin(&addr.ip().to_string(), addr.port())
@@ -383,8 +508,10 @@ mod native {
     proxy_port: u16,
     proxy_auth: Option<String>,
     sanitized_proxy: String,
+    pins: Option<WorkerPinTable>,
     pinned: Option<Vec<SocketAddr>>,
     block_private: bool,
+    allow_loopback: bool,
   }
   impl Service<SharedCfg, Connect<ntex::url::Url>> for ProxyConnectConnector {
     type Res = Io<Base>;
@@ -392,7 +519,12 @@ mod native {
     async fn call(&self, req: Connect<ntex::url::Url>, ctx: Ctx<'_, Self, SharedCfg>) -> Result<Self::Res, Self::Error> {
       let io_e = |e: io::Error| NtexError::from(ConnectError::Io(e));
       let authority = if self.block_private {
-        let Some(addr) = self.pinned.as_deref().and_then(|addrs| addrs.first().copied()) else {
+        let addr = self
+          .pinned
+          .as_deref()
+          .and_then(|addrs| addrs.first().copied())
+          .or_else(|| self.pins.as_ref().and_then(|table| table.lookup_first(req.host(), req.port(), self.block_private, self.allow_loopback)));
+        let Some(addr) = addr else {
           return Err(io_e(io::Error::new(io::ErrorKind::PermissionDenied, format!("{SSRF_BLOCKED_PREFIX} missing pinned address for proxied CONNECT"))));
         };
         format_authority(&addr.ip().to_string(), addr.port())
@@ -625,7 +757,13 @@ mod native {
         let h = fnv1a_update(FNV1A_OFFSET_BASIS, b"proxy\xff");
         let h = fnv1a_update_lower(h, proxy.host.as_bytes());
         let h = fnv1a_update(h, &[0xff]);
-        fnv1a_update(h, &proxy.port.to_le_bytes())
+        let h = fnv1a_update(h, &proxy.port.to_le_bytes());
+        let h = fnv1a_update(h, &[0xff]);
+        let h = fnv1a_update_lower(h, url.scheme().as_bytes());
+        let h = fnv1a_update(h, &[0xff]);
+        let h = if let Some(host) = url.host_str() { fnv1a_update_lower(h, host.as_bytes()) } else { h };
+        let h = fnv1a_update(h, &[0xff]);
+        fnv1a_update(h, &url.port_or_known_default().unwrap_or(0).to_le_bytes())
       } else if let Some(host) = url.host_str() {
         let h = fnv1a_update_lower(FNV1A_OFFSET_BASIS, url.scheme().as_bytes());
         let h = fnv1a_update(h, &[0xff]);
@@ -749,58 +887,58 @@ mod native {
 
   #[derive(Debug, Clone, PartialEq, Eq, Hash)]
   enum ClientPoolKey {
-    DirectTls {
-      digest: [u8; 32],
-      block_private: bool,
-      allow_loopback: bool,
-    },
-    Pinned {
-      host: String,
-      port: u16,
-      addrs: Vec<SocketAddr>,
-      block_private: bool,
-      allow_loopback: bool,
-      tls_digest: Option<[u8; 32]>,
-    },
-    Proxy {
-      is_https: bool,
-      proxy_host: String,
-      proxy_port: u16,
-      auth_digest: Option<[u8; 32]>,
-      target_host: Option<String>,
-      target_port: Option<u16>,
-      addrs: Vec<SocketAddr>,
-      block_private: bool,
-      allow_loopback: bool,
-      tls_digest: Option<[u8; 32]>,
-    },
+    DirectTls { digest: [u8; 32], block_private: bool, allow_loopback: bool, no_keepalive: bool },
+    Proxy { is_https: bool, proxy_host: String, proxy_port: u16, auth_digest: Option<[u8; 32]>, block_private: bool, allow_loopback: bool, no_keepalive: bool, tls_digest: Option<[u8; 32]> },
   }
 
   #[derive(Clone)]
   struct DirectClients {
     plain: Client,
+    plain_no_keepalive: Client,
     ssrf: Client,
+    ssrf_no_keepalive: Client,
     ssrf_loopback: Client,
+    ssrf_loopback_no_keepalive: Client,
+  }
+  impl DirectClients {
+    fn get(&self, block_private: bool, allow_loopback: bool, no_keepalive: bool) -> &Client {
+      match (block_private, allow_loopback, no_keepalive) {
+        (false, _, false) => &self.plain,
+        (false, _, true) => &self.plain_no_keepalive,
+        (true, false, false) => &self.ssrf,
+        (true, false, true) => &self.ssrf_no_keepalive,
+        (true, true, false) => &self.ssrf_loopback,
+        (true, true, true) => &self.ssrf_loopback_no_keepalive,
+      }
+    }
   }
 
   fn run_worker(mut rx: mpsc::UnboundedReceiver<WorkerCmd>, max_pool: usize, default_tls: TlsArg, dns: SsrfDnsCache) {
     ntex::rt::System::new("cordis-http", ntex::rt::DefaultRuntime).block_on(async move {
+      let pins = WorkerPinTable::new();
+      let mk_direct = |block_private: bool, allow_loopback: bool, no_keepalive: bool, tag: &'static str| {
+        build_ntex_client(DirectConnector { pins: Some(pins.clone()), pinned: None, block_private, allow_loopback }, &default_tls, tag, no_keepalive)
+      };
       let direct = DirectClients {
-        plain: build_ntex_client(DirectConnector { dns_cache: dns.clone(), pinned: None, block_private: false, allow_loopback: false }, &default_tls, "cordis-http-direct"),
-        ssrf: build_ntex_client(DirectConnector { dns_cache: dns.clone(), pinned: None, block_private: true, allow_loopback: false }, &default_tls, "cordis-http-direct-ssrf"),
-        ssrf_loopback: build_ntex_client(DirectConnector { dns_cache: dns.clone(), pinned: None, block_private: true, allow_loopback: true }, &default_tls, "cordis-http-direct-ssrf-lb"),
+        plain: mk_direct(false, false, false, "cordis-http-direct"),
+        plain_no_keepalive: mk_direct(false, false, true, "cordis-http-direct-noka"),
+        ssrf: mk_direct(true, false, false, "cordis-http-direct-ssrf"),
+        ssrf_no_keepalive: mk_direct(true, false, true, "cordis-http-direct-ssrf-noka"),
+        ssrf_loopback: mk_direct(true, true, false, "cordis-http-direct-ssrf-lb"),
+        ssrf_loopback_no_keepalive: mk_direct(true, true, true, "cordis-http-direct-ssrf-lb-noka"),
       };
       let pool = Rc::new(RefCell::new(LruCache::<ClientPoolKey, Client>::with_capacity(max_pool.max(1))));
       while let Some(cmd) = rx.recv().await {
         match cmd {
           WorkerCmd::Fetch { url, init, tls, tls_digest, reply } => {
-            let (d, p, dns) = (direct.clone(), Rc::clone(&pool), dns.clone());
+            let (d, p, pins, dns) = (direct.clone(), Rc::clone(&pool), pins.clone(), dns.clone());
             ntex::rt::spawn(async move {
-              let _ = reply.send(execute_fetch(d, p, dns, url, *init, tls, tls_digest).await);
+              let _ = reply.send(execute_fetch(d, p, pins, dns, url, *init, tls, tls_digest).await);
             });
           }
           WorkerCmd::Shutdown => {
             pool.borrow_mut().drain_all();
+            pins.clear();
             break;
           }
         }
@@ -898,8 +1036,9 @@ mod native {
     }
   }
 
+  #[allow(clippy::too_many_arguments)]
   async fn execute_fetch(
-    direct: DirectClients, pool: Rc<RefCell<LruCache<ClientPoolKey, Client>>>, dns: SsrfDnsCache, url: Url, init: FetchInit, tls: TlsArg, tls_digest: Option<[u8; 32]>,
+    direct: DirectClients, pool: Rc<RefCell<LruCache<ClientPoolKey, Client>>>, pins: WorkerPinTable, dns: SsrfDnsCache, url: Url, init: FetchInit, tls: TlsArg, tls_digest: Option<[u8; 32]>,
   ) -> Result<HttpResponse, HttpError> {
     let url_str = sanitize_parsed_url(&url);
     if let Some(sig) = &init.signal
@@ -911,7 +1050,24 @@ mod native {
     let validated = validate_request_headers(&init.headers)?;
     let wants_close = init.keep_alive == Some(false) || has_connection_token(&validated, "close");
     let method = Method::from_bytes(init.method.as_bytes()).map_err(|_| HttpError::config_error(format!("invalid HTTP method: {}", init.method)))?;
-    let (client, pool_key) = select_client(&direct, &pool, &dns, &url, &init, wants_close, resolved_pinned.as_deref(), &tls, tls_digest);
+    let is_https = url.scheme().eq_ignore_ascii_case("https");
+    let no_keepalive = wants_close || (init.proxy.is_some() && !is_https && !init.body.is_replayable());
+    let needs_pin_entry = init.proxy.is_none() || init.block_private_ips;
+    let (_pin_guard, pin_conflict) = if needs_pin_entry && let Some(host) = url.host_str() {
+      let port = url.port_or_known_default().unwrap_or(if is_https { 443 } else { 80 });
+      let key = PinKey::new(host, port, init.block_private_ips, init.allow_loopback);
+      if let Some(addrs) = resolved_pinned.as_ref() {
+        match pins.acquire(key, addrs.clone(), !no_keepalive) {
+          PinLease::Pooled(guard) => (Some(guard), false),
+          PinLease::Conflict => (None, true),
+        }
+      } else {
+        (None, pins.has_unpinned_conflict(&key, !no_keepalive))
+      }
+    } else {
+      (None, false)
+    };
+    let (client, pool_key) = select_client(&direct, &pool, &pins, &url, &init, no_keepalive, pin_conflict, resolved_pinned.as_deref(), &tls, tls_digest);
     let proxy_auth = init
       .proxy
       .as_ref()
@@ -1006,13 +1162,14 @@ mod native {
 
   #[allow(clippy::too_many_arguments)]
   fn select_client(
-    direct: &DirectClients, pool: &Rc<RefCell<LruCache<ClientPoolKey, Client>>>, dns: &SsrfDnsCache, url: &Url, init: &FetchInit, wants_close: bool, resolved_pinned: Option<&[SocketAddr]>,
-    tls: &TlsArg, tls_digest: Option<[u8; 32]>,
+    direct: &DirectClients, pool: &Rc<RefCell<LruCache<ClientPoolKey, Client>>>, pins: &WorkerPinTable, url: &Url, init: &FetchInit, no_keepalive: bool, pin_conflict: bool,
+    resolved_pinned: Option<&[SocketAddr]>, tls: &TlsArg, tls_digest: Option<[u8; 32]>,
   ) -> (Client, Option<ClientPoolKey>) {
+    let block_private = init.block_private_ips;
+    let allow_loopback = block_private && init.allow_loopback;
     if let Some(proxy) = &init.proxy {
       let is_https = url.scheme().eq_ignore_ascii_case("https");
-      let pinned_vec = if init.block_private_ips { resolved_pinned.map(<[SocketAddr]>::to_vec) } else { None };
-      let mk_proxy = |pinned: Option<Vec<SocketAddr>>, tag: &'static str| {
+      let mk_proxy = |table: Option<WorkerPinTable>, pinned: Option<Vec<SocketAddr>>, tag: &'static str| {
         if is_https {
           build_ntex_client(
             ProxyConnectConnector {
@@ -1020,78 +1177,52 @@ mod native {
               proxy_port: proxy.port,
               proxy_auth: proxy.authorization.clone(),
               sanitized_proxy: proxy.sanitized_url.clone(),
+              pins: table,
               pinned,
-              block_private: init.block_private_ips,
+              block_private,
+              allow_loopback,
             },
             tls,
             tag,
+            no_keepalive,
           )
         } else {
-          build_plain_ntex_client(HttpProxyConnector { proxy_host: proxy.host.clone(), proxy_port: proxy.port, pinned, block_private: init.block_private_ips }, tag)
+          build_plain_ntex_client(HttpProxyConnector { proxy_host: proxy.host.clone(), proxy_port: proxy.port, pins: table, pinned, block_private, allow_loopback }, tag, no_keepalive)
         }
       };
-      if wants_close || (!is_https && !init.body.is_replayable()) {
-        return (mk_proxy(pinned_vec, "cordis-http-proxy-once"), None);
+      if pin_conflict && block_private {
+        return (mk_proxy(None, resolved_pinned.map(<[SocketAddr]>::to_vec), "cordis-http-proxy-conflict"), None);
       }
-      let (target_host, target_port, norm_addrs) = if init.block_private_ips {
-        let mut addrs = pinned_vec.clone().unwrap_or_default();
-        addrs.sort_unstable();
-        addrs.dedup();
-        (Some(url.host_str().unwrap_or("").to_ascii_lowercase()), Some(url.port_or_known_default().unwrap_or(if is_https { 443 } else { 80 })), addrs)
-      } else {
-        (None, None, Vec::new())
-      };
       let key = ClientPoolKey::Proxy {
         is_https,
         proxy_host: proxy.host.to_ascii_lowercase(),
         proxy_port: proxy.port,
         auth_digest: proxy.auth_digest(),
-        target_host,
-        target_port,
-        addrs: norm_addrs,
-        block_private: init.block_private_ips,
-        allow_loopback: init.allow_loopback,
+        block_private,
+        allow_loopback,
+        no_keepalive,
         tls_digest: is_https.then_some(tls_digest).flatten(),
       };
-      let c = pool_get_or_insert(pool, key.clone(), || mk_proxy(pinned_vec, if is_https { "cordis-http-proxy-connect" } else { "cordis-http-proxy-http" }));
+      let tag = match (is_https, no_keepalive) {
+        (true, false) => "cordis-http-proxy-connect",
+        (true, true) => "cordis-http-proxy-connect-noka",
+        (false, false) => "cordis-http-proxy-http",
+        (false, true) => "cordis-http-proxy-http-noka",
+      };
+      let c = pool_get_or_insert(pool, key.clone(), || mk_proxy(Some(pins.clone()), None, tag));
       return (c, Some(key));
     }
-    let mk_direct = |pinned: Option<Vec<SocketAddr>>, block_private: bool, tag: &'static str| {
-      build_ntex_client(DirectConnector { dns_cache: dns.clone(), pinned, block_private, allow_loopback: block_private && init.allow_loopback }, tls, tag)
-    };
-    if init.pinned_addrs.is_none() {
-      let block_private = init.block_private_ips;
-      let allow_loopback = block_private && init.allow_loopback;
-      if wants_close {
-        return (mk_direct(None, block_private, "cordis-http-direct-once"), None);
-      }
-      let Some(digest) = tls_digest else {
-        let client = match (block_private, allow_loopback) {
-          (false, _) => &direct.plain,
-          (true, false) => &direct.ssrf,
-          (true, true) => &direct.ssrf_loopback,
-        };
-        return (client.clone(), None);
-      };
-      let key = ClientPoolKey::DirectTls { digest, block_private, allow_loopback };
-      return (pool_get_or_insert(pool, key.clone(), || mk_direct(None, block_private, "cordis-http-direct-tls")), Some(key));
+    if pin_conflict {
+      let c = build_ntex_client(DirectConnector { pins: None, pinned: resolved_pinned.map(<[SocketAddr]>::to_vec), block_private, allow_loopback }, tls, "cordis-http-direct-conflict", no_keepalive);
+      return (c, None);
     }
-    let pinned_vec = resolved_pinned.map(<[SocketAddr]>::to_vec);
-    if wants_close {
-      return (mk_direct(pinned_vec, init.block_private_ips, "cordis-http-direct-once"), None);
-    }
-    let mut norm_addrs = pinned_vec.clone().unwrap_or_default();
-    norm_addrs.sort_unstable();
-    norm_addrs.dedup();
-    let key = ClientPoolKey::Pinned {
-      host: url.host_str().unwrap_or("").to_ascii_lowercase(),
-      port: url.port_or_known_default().unwrap_or(80),
-      addrs: norm_addrs,
-      block_private: init.block_private_ips,
-      allow_loopback: init.allow_loopback,
-      tls_digest,
+    let Some(digest) = tls_digest else {
+      return (direct.get(block_private, allow_loopback, no_keepalive).clone(), None);
     };
-    (pool_get_or_insert(pool, key.clone(), || mk_direct(pinned_vec, init.block_private_ips, "cordis-http-direct-pinned")), Some(key))
+    let key = ClientPoolKey::DirectTls { digest, block_private, allow_loopback, no_keepalive };
+    let tag = if no_keepalive { "cordis-http-direct-tls-noka" } else { "cordis-http-direct-tls" };
+    let c = pool_get_or_insert(pool, key.clone(), || build_ntex_client(DirectConnector { pins: Some(pins.clone()), pinned: None, block_private, allow_loopback }, tls, tag, no_keepalive));
+    (c, Some(key))
   }
 
   async fn run_with_timeout_and_abort<F: Future<Output = T>, T>(fut: F, timeout_spec: Option<(Duration, u64)>, sig: Option<&AbortSignal>, m: &str, u: &str) -> Result<T, HttpError> {
