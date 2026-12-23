@@ -344,7 +344,12 @@ pub fn try_resolve_env_files(
         .as_deref()
         .map(str::trim)
         .filter(|m| !m.is_empty())
-        .or_else(|| process_env.get("NODE_ENV").map(String::as_str))
+        .or_else(|| {
+            process_env
+                .get("CORDIS_ENV")
+                .map(|m| m.trim())
+                .filter(|m| !m.is_empty())
+        })
         .unwrap_or("development");
     let b = mode.as_bytes();
     if b.iter().any(|&c| matches!(c, 0 | b'/' | b'\\')) || b.windows(2).any(|w| w == b"..") {

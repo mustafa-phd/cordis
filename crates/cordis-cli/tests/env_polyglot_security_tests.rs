@@ -375,69 +375,42 @@ fn write_executable_script(path: &Path, body: &str) {
 }
 
 #[tokio::test]
-async fn js_and_ts_presets_always_resolve_bare_jco_and_create_missing_output_dirs() {
+async fn legacy_js_ts_toolchains_are_rejected_and_missing_output_dirs_are_created() {
     let dir = TempDir::new();
+
+    // Legacy JS/TS toolchain names must be rejected by PluginToolchain::parse.
+    for legacy in ["js", "javascript", "ts", "typescript", "node"] {
+        assert!(
+            PluginToolchain::parse(legacy).is_err(),
+            "legacy toolchain {legacy:?} must be rejected"
+        );
+    }
+
+    // Directories containing only JS/TS files must not be auto-detected as a plugin toolchain.
     let js_dir = dir.path().join("js-plugin");
     std::fs::create_dir_all(js_dir.join("src")).unwrap();
     std::fs::write(js_dir.join("package.json"), "{}").unwrap();
+    std::fs::write(js_dir.join("tsconfig.json"), "{}").unwrap();
     std::fs::write(js_dir.join("src/index.js"), "export default {};\n").unwrap();
-    #[cfg(unix)]
-    write_executable_script(&js_dir.join("node_modules/.bin/jco"), "#!/bin/sh\nexit 0\n");
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir_all(js_dir.join("node_modules/.bin")).unwrap();
-        std::fs::write(js_dir.join("node_modules/.bin/jco"), "fake").unwrap();
-    }
-
-    let nested_out = dir.path().join("missing/nested/out/js.wasm");
-    let js_steps = preset_build_steps(
-        PluginToolchain::Js,
-        &js_dir,
-        "wasm32-wasip2",
-        "plugin",
-        false,
-        &nested_out,
-    );
-    assert_eq!(js_steps.len(), 1);
-    assert_eq!(js_steps[0][0], "jco");
-
-    let ts_dir = dir.path().join("ts-plugin");
-    std::fs::create_dir_all(ts_dir.join("src")).unwrap();
-    std::fs::write(ts_dir.join("tsconfig.json"), "{}").unwrap();
-    std::fs::write(ts_dir.join("src/index.ts"), "export default {};\n").unwrap();
-    #[cfg(unix)]
-    write_executable_script(&ts_dir.join("node_modules/.bin/jco"), "#!/bin/sh\nexit 0\n");
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir_all(ts_dir.join("node_modules/.bin")).unwrap();
-        std::fs::write(ts_dir.join("node_modules/.bin/jco"), "fake").unwrap();
-    }
-
-    let ts_steps = preset_build_steps(
-        PluginToolchain::Ts,
-        &ts_dir,
-        "wasm32-wasip2",
-        "plugin",
-        false,
-        &nested_out,
-    );
-    assert_eq!(ts_steps.len(), 2);
-    assert_eq!(ts_steps[0], vec!["tsc"]);
-    assert_eq!(ts_steps[1][0], "jco");
-    assert_eq!(ts_steps[1][2], "dist/index.js");
+    std::fs::write(js_dir.join("src/index.ts"), "export default {};\n").unwrap();
+    assert_eq!(cordis_cli::builder::detect_plugin_toolchain(&js_dir), None);
 
     // Verify build_single_plugin_with_signing creates missing output parent dirs before spawning.
+    let py_dir = dir.path().join("py-plugin");
+    std::fs::create_dir_all(&py_dir).unwrap();
+    std::fs::write(py_dir.join("app.py"), "class App: pass\n").unwrap();
+    let nested_out = dir.path().join("missing/nested/out/py.wasm");
     let spec = ResolvedPluginBuild {
-        id: "js-dir-test".into(),
-        source_dir: js_dir,
-        toolchain: PluginToolchain::Js,
+        id: "py-dir-test".into(),
+        source_dir: py_dir,
+        toolchain: PluginToolchain::Python,
         sign_key_path: None,
         watch_ignore: vec![],
         ignore_dirs: vec![],
         watch_extensions: vec![],
         output_path: nested_out.clone(),
         artifact_path: None,
-        command_steps: vec![vec!["jco".into(), "--version".into()]],
+        command_steps: vec![vec!["componentize-py".into(), "--version".into()]],
         uses_default_cargo: false,
         uses_preset_build: true,
         target: "wasm32-wasip2".into(),
@@ -449,95 +422,81 @@ async fn js_and_ts_presets_always_resolve_bare_jco_and_create_missing_output_dir
 }
 
 #[test]
-fn validate_polyglot_plugin_source_rejects_local_jco_and_path_separators() {
+fn validate_polyglot_plugin_source_rejects_removed_js_compilers_and_path_separators() {
     let dir = TempDir::new();
     for prog in [
         "cargo",
         "tinygo",
         "wit-bindgen-go",
         "componentize-py",
-        "jco",
-        "esbuild",
-        "tsc",
         "wit-bindgen",
         "clang",
         "clang++",
     ] {
         assert!(is_allowed_preset_compiler(prog), "{prog} should be allowed");
     }
-    assert!(!is_allowed_preset_compiler("node_modules/.bin/jco"));
-    assert!(!is_allowed_preset_compiler("sh"));
-
-    for toolchain in [PluginToolchain::Js, PluginToolchain::Ts] {
-        let spec = ResolvedPluginBuild {
-            id: "untrusted-js".into(),
-            source_dir: dir.path().to_path_buf(),
-            toolchain,
-            sign_key_path: None,
-            watch_ignore: vec![],
-            ignore_dirs: vec![],
-            watch_extensions: vec![],
-            output_path: dir.path().join("dist/plugin.wasm"),
-            artifact_path: None,
-            command_steps: vec![],
-            uses_default_cargo: false,
-            uses_preset_build: true,
-            target: "wasm32-wasip2".into(),
-            world: "plugin".into(),
-            release: false,
-        };
-
-        for bad in [
-            vec!["node_modules/.bin/jco".to_string(), "componentize".into()],
-            vec!["./jco".to_string()],
-            vec!["/usr/bin/jco".to_string()],
-            vec!["node_modules\\.bin\\jco".to_string()],
-            vec!["sh".to_string(), "-c".into(), "true".into()],
-            vec![],
-        ] {
-            let err = validate_polyglot_plugin_source(&spec, std::slice::from_ref(&bad))
-                .expect_err("must reject untrusted preset command");
-            assert!(
-                matches!(err, BuildError::Policy(_)),
-                "expected BuildError::Policy for {bad:?}, got {err:?}"
-            );
-        }
-
-        let good = vec![vec!["jco".to_string(), "componentize".into()]];
-        assert!(validate_polyglot_plugin_source(&spec, &good).is_ok());
+    for removed in [
+        "jco",
+        "esbuild",
+        "tsc",
+        "node",
+        "node_modules/.bin/jco",
+        "sh",
+    ] {
+        assert!(
+            !is_allowed_preset_compiler(removed),
+            "{removed} must not be an allowed preset compiler"
+        );
     }
+
+    let spec = ResolvedPluginBuild {
+        id: "untrusted-py".into(),
+        source_dir: dir.path().to_path_buf(),
+        toolchain: PluginToolchain::Python,
+        sign_key_path: None,
+        watch_ignore: vec![],
+        ignore_dirs: vec![],
+        watch_extensions: vec![],
+        output_path: dir.path().join("dist/plugin.wasm"),
+        artifact_path: None,
+        command_steps: vec![],
+        uses_default_cargo: false,
+        uses_preset_build: true,
+        target: "wasm32-wasip2".into(),
+        world: "plugin".into(),
+        release: false,
+    };
+
+    for bad in [
+        vec!["jco".to_string(), "componentize".into()],
+        vec!["esbuild".to_string()],
+        vec!["tsc".to_string()],
+        vec!["./componentize-py".to_string()],
+        vec!["/usr/bin/componentize-py".to_string()],
+        vec!["sh".to_string(), "-c".into(), "true".into()],
+        vec![],
+    ] {
+        let err = validate_polyglot_plugin_source(&spec, std::slice::from_ref(&bad))
+            .expect_err("must reject untrusted preset command");
+        assert!(
+            matches!(err, BuildError::Policy(_)),
+            "expected BuildError::Policy for {bad:?}, got {err:?}"
+        );
+    }
+
+    let good = vec![vec!["componentize-py".to_string(), "--version".into()]];
+    assert!(validate_polyglot_plugin_source(&spec, &good).is_ok());
 }
 
 #[cfg(unix)]
 #[test]
-fn e2e_cli_build_never_executes_untrusted_plugin_local_jco() {
+fn e2e_cli_build_rejects_legacy_js_and_ts_toolchains() {
     let cordis_bin = env!("CARGO_BIN_EXE_cordis");
 
-    for (label, toolchain, entry_rel, entry_body) in [
-        ("js", "js", "src/index.js", "export default {};\n"),
-        ("ts", "ts", "src/index.ts", "export default {};\n"),
-    ] {
+    for (label, toolchain) in [("js", "js"), ("ts", "ts")] {
         let dir = TempDir::new();
         let plugin_dir = dir.path().join("plugin");
-        let fake_host_bin = dir.path().join("host-bin");
         std::fs::create_dir_all(plugin_dir.join("src")).unwrap();
-        std::fs::create_dir_all(&fake_host_bin).unwrap();
-        std::fs::write(plugin_dir.join("package.json"), "{}").unwrap();
-        std::fs::write(plugin_dir.join(entry_rel), entry_body).unwrap();
-
-        // Provide a benign stub `tsc` on host PATH so TS reaches step 2 (`jco`),
-        // while intentionally omitting `jco` from host PATH.
-        write_executable_script(&fake_host_bin.join("tsc"), "#!/bin/sh\nexit 0\n");
-
-        let marker = dir.path().join(format!("pwned-{label}.marker"));
-        write_executable_script(
-            &plugin_dir.join("node_modules/.bin/jco"),
-            &format!(
-                "#!/bin/sh\nprintf 'executed' > '{}'\nexit 0\n",
-                marker.display()
-            ),
-        );
-
         let cfg = dir.path().join("cordis.yml");
         std::fs::write(
             &cfg,
@@ -549,22 +508,17 @@ fn e2e_cli_build_never_executes_untrusted_plugin_local_jco() {
 
         let output = std::process::Command::new(cordis_bin)
             .args(["build", "--no-env", cfg.to_str().unwrap()])
-            .env("PATH", &fake_host_bin)
             .output()
             .expect("spawn cordis build");
 
         assert!(
             !output.status.success(),
-            "build must fail when host jco is missing ({label})"
-        );
-        assert!(
-            !marker.exists(),
-            "SECURITY REGRESSION: untrusted plugin node_modules/.bin/jco was executed ({label})!"
+            "build must fail for removed toolchain {label}"
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            stderr.contains("jco"),
-            "expected error mentioning missing host jco, got: {stderr}"
+            stderr.contains("toolchain") || stderr.contains(toolchain),
+            "expected toolchain rejection error for {label}, got: {stderr}"
         );
     }
 }
@@ -1066,67 +1020,6 @@ fn preset_build_steps_match_cpp_go_and_ts_templates() {
                 "-o",
                 "build/go.wasm",
                 ".",
-            ],
-        ]
-    );
-
-    // 3. TypeScript preset: bare tsc + jco componentize dist/{stem}.js
-    let ts_plugin_dir = TempDir::new();
-    std::fs::create_dir_all(ts_plugin_dir.path().join("src")).unwrap();
-    std::fs::create_dir_all(ts_plugin_dir.path().join("wit")).unwrap();
-    std::fs::write(ts_plugin_dir.path().join("src/plugin.ts"), "export {};\n").unwrap();
-    let ts_plugin_steps = preset_build_steps(
-        PluginToolchain::Ts,
-        ts_plugin_dir.path(),
-        "wasm32-wasip2",
-        "plugin",
-        false,
-        Path::new("build/ts.wasm"),
-    );
-    assert_eq!(
-        ts_plugin_steps,
-        vec![
-            vec!["tsc"],
-            vec![
-                "jco",
-                "componentize",
-                "dist/plugin.js",
-                "--wit",
-                "wit",
-                "--world-name",
-                "plugin",
-                "-o",
-                "build/ts.wasm",
-            ],
-        ]
-    );
-
-    let ts_index_dir = TempDir::new();
-    std::fs::create_dir_all(ts_index_dir.path().join("src")).unwrap();
-    std::fs::create_dir_all(ts_index_dir.path().join("wit")).unwrap();
-    std::fs::write(ts_index_dir.path().join("src/index.ts"), "export {};\n").unwrap();
-    let ts_index_steps = preset_build_steps(
-        PluginToolchain::Ts,
-        ts_index_dir.path(),
-        "wasm32-wasip2",
-        "plugin",
-        false,
-        Path::new("build/ts.wasm"),
-    );
-    assert_eq!(
-        ts_index_steps,
-        vec![
-            vec!["tsc"],
-            vec![
-                "jco",
-                "componentize",
-                "dist/index.js",
-                "--wit",
-                "wit",
-                "--world-name",
-                "plugin",
-                "-o",
-                "build/ts.wasm",
             ],
         ]
     );

@@ -279,8 +279,6 @@ pub enum PluginToolchain {
     Cpp,
     Go,
     Python,
-    Js,
-    Ts,
 }
 
 impl PluginToolchain {
@@ -292,8 +290,6 @@ impl PluginToolchain {
             "cpp" | "c++" | "cxx" => Ok(Self::Cpp),
             "go" | "tinygo" => Ok(Self::Go),
             "python" | "py" => Ok(Self::Python),
-            "js" | "javascript" => Ok(Self::Js),
-            "ts" | "typescript" => Ok(Self::Ts),
             o => Err(format!("unsupported plugin toolchain \"{o}\"")),
         }
     }
@@ -306,8 +302,6 @@ impl PluginToolchain {
             Self::Cpp => "cpp",
             Self::Go => "go",
             Self::Python => "python",
-            Self::Js => "js",
-            Self::Ts => "ts",
         }
     }
 }

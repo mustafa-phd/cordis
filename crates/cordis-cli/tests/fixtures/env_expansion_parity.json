@@ -8,10 +8,10 @@
       ".env.staging.local": "D=staging-local\n"
     },
     "processEnv": {
-      "NODE_ENV": "staging"
+      "CORDIS_ENV": "staging"
     },
     "expected": {
-      "NODE_ENV": "staging",
+      "CORDIS_ENV": "staging",
       "A": "base",
       "B": "local",
       "C": "staging",

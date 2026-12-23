@@ -520,10 +520,12 @@ mod native {
             ManifestAction::Validate { path, json } => {
                 let m = load_wasm_manifest_file(Path::new(path))?;
                 if *json {
-                    Ok(format!(
-                        "{{\"path\":\"{path}\",\"name\":\"{}\",\"valid\":true}}",
-                        m.name
-                    ))
+                    serde_json::to_string(&serde_json::json!({
+                        "path": path,
+                        "name": m.name,
+                        "valid": true,
+                    }))
+                    .map_err(|e| e.to_string())
                 } else {
                     Ok(format!("OK: valid WASM manifest {path} ({})", m.name))
                 }
