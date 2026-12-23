@@ -27,8 +27,8 @@ TypeScript plugins use an explicit custom `build` command and `watch_extensions`
   name: ./build/cordis_example_wasm_plugin_ts.wasm
   source: .
   profile: polyglot
-  build: ["npm", "run", "build"]
-  watch_extensions: ["ts", "wit", "json"]
+  build: ['npm', 'run', 'build']
+  watch_extensions: ['ts', 'wit', 'json']
 ```
 
 Then run `cordis build` or `cordis dev`.

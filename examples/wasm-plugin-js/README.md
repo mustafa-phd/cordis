@@ -27,8 +27,8 @@ JavaScript plugins use an explicit custom `build` command and `watch_extensions`
   name: ./build/cordis_example_wasm_plugin_js.wasm
   source: .
   profile: polyglot
-  build: ["npm", "run", "build"]
-  watch_extensions: ["js", "mjs", "wit"]
+  build: ['npm', 'run', 'build']
+  watch_extensions: ['js', 'mjs', 'wit']
 ```
 
 Then run `cordis build` or `cordis dev`.
