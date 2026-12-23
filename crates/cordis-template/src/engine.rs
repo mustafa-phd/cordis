@@ -970,61 +970,83 @@ impl<'a> Scanner<'a> {
   }
   fn scan_body(&mut self, close_tag: Option<&str>, stop_kws: &[&str], text_ctx: EscapeContext, mut named_slots: Option<&mut BTreeMap<String, Vec<IrOp>>>) -> Result<Vec<IrOp>, TemplateError> {
     let (mut ops, mut lit, mut same_tag_depth) = (Vec::new(), String::new(), 0usize);
+    let check_lt = text_ctx == EscapeContext::Text || close_tag.is_some();
     while self.i < self.end {
-      let rest = self.rest();
-      if let Some(ct) = close_tag
-        && let Some(clen) = scan_close_tag(rest, ct)
-      {
-        if same_tag_depth == 0 {
+      let bytes = &self.src.as_bytes()[self.i..self.end];
+      let plain =
+        if check_lt { bytes.iter().position(|&b| matches!(b, b'<' | b'{' | b'}')).unwrap_or(bytes.len()) } else { bytes.iter().position(|&b| matches!(b, b'{' | b'}')).unwrap_or(bytes.len()) };
+      if plain > 0 {
+        lit.push_str(&self.src[self.i..self.i + plain]);
+        self.i += plain;
+        if self.i >= self.end {
           break;
         }
-        same_tag_depth -= 1;
-        lit.push_str(&rest[..clen]);
-        self.i += clen;
-        continue;
       }
-      if is_stop_kw(rest, stop_kws) {
-        break;
-      }
-      if rest.starts_with("{{") || rest.starts_with("}}") {
-        lit.push(rest.as_bytes()[0] as char);
-        self.i += 2;
-      } else if rest.starts_with('}') {
-        return Err(TemplateError::parse("unbalanced `}` brace", self.sp(self.i)));
-      } else if rest.starts_with('{') {
-        Self::push_text(&mut ops, &std::mem::take(&mut lit));
-        let op = self.scan_brace_op(text_ctx)?;
-        ops.push(op);
-      } else if text_ctx == EscapeContext::Text && (rest.starts_with("<!") || rest.starts_with("<?")) {
-        self.scan_markup_or_comment(&mut lit)?;
-      } else if text_ctx == EscapeContext::Text && self.try_scan_raw_text_element(&mut lit)? {
-        // Raw-text element appended verbatim to `lit`.
-      } else if text_ctx == EscapeContext::Text
-        && let Some((op, routed)) = self.try_scan_tag(named_slots.is_some())?
-      {
-        Self::push_text(&mut ops, &std::mem::take(&mut lit));
-        if let (Some(slots), Some(sname)) = (named_slots.as_deref_mut(), routed) {
-          slots.entry(sname).or_default().push(op);
-        } else {
-          ops.push(op);
-        }
-      } else if text_ctx == EscapeContext::Text && is_lowercase_html_start(rest) {
-        if let Some(slots) = named_slots.as_deref_mut()
-          && let Some(sname) = peek_static_slot_attr(rest)
-        {
-          Self::push_text(&mut ops, &std::mem::take(&mut lit));
-          let elem_ops = self.scan_slotted_html_element(rest)?;
-          slots.entry(sname).or_default().extend(elem_ops);
-        } else {
-          let (tag_name, self_closing) = self.scan_html_start_tag(&mut ops, &mut lit, false)?;
-          if named_slots.is_none() && !self_closing && !is_void_tag(tag_name) && close_tag.is_some_and(|ct| ct.eq_ignore_ascii_case(tag_name)) {
-            same_tag_depth += 1;
+      let rest = self.rest();
+      match rest.as_bytes()[0] {
+        b'{' => {
+          if is_stop_kw(rest, stop_kws) {
+            break;
+          }
+          if rest.starts_with("{{") {
+            lit.push('{');
+            self.i += 2;
+          } else {
+            Self::push_text(&mut ops, &std::mem::take(&mut lit));
+            let op = self.scan_brace_op(text_ctx)?;
+            ops.push(op);
           }
         }
-      } else {
-        let ch = rest.chars().next().unwrap();
-        lit.push(ch);
-        self.i += ch.len_utf8();
+        b'}' => {
+          if rest.starts_with("}}") {
+            lit.push('}');
+            self.i += 2;
+          } else {
+            return Err(TemplateError::parse("unbalanced `}` brace", self.sp(self.i)));
+          }
+        }
+        b'<' => {
+          if let Some(ct) = close_tag
+            && let Some(clen) = scan_close_tag(rest, ct)
+          {
+            if same_tag_depth == 0 {
+              break;
+            }
+            same_tag_depth -= 1;
+            lit.push_str(&rest[..clen]);
+            self.i += clen;
+          } else if text_ctx == EscapeContext::Text && (rest.starts_with("<!") || rest.starts_with("<?")) {
+            self.scan_markup_or_comment(&mut lit)?;
+          } else if text_ctx == EscapeContext::Text && self.try_scan_raw_text_element(&mut lit)? {
+            // Raw-text element appended verbatim to `lit`.
+          } else if text_ctx == EscapeContext::Text
+            && let Some((op, routed)) = self.try_scan_tag(named_slots.is_some())?
+          {
+            Self::push_text(&mut ops, &std::mem::take(&mut lit));
+            if let (Some(slots), Some(sname)) = (named_slots.as_deref_mut(), routed) {
+              slots.entry(sname).or_default().push(op);
+            } else {
+              ops.push(op);
+            }
+          } else if text_ctx == EscapeContext::Text && is_lowercase_html_start(rest) {
+            if let Some(slots) = named_slots.as_deref_mut()
+              && let Some(sname) = peek_static_slot_attr(rest)
+            {
+              Self::push_text(&mut ops, &std::mem::take(&mut lit));
+              let elem_ops = self.scan_slotted_html_element(rest)?;
+              slots.entry(sname).or_default().extend(elem_ops);
+            } else {
+              let (tag_name, self_closing) = self.scan_html_start_tag(&mut ops, &mut lit, false)?;
+              if named_slots.is_none() && !self_closing && !is_void_tag(tag_name) && close_tag.is_some_and(|ct| ct.eq_ignore_ascii_case(tag_name)) {
+                same_tag_depth += 1;
+              }
+            }
+          } else {
+            lit.push('<');
+            self.i += 1;
+          }
+        }
+        _ => unreachable!(),
       }
     }
     Self::push_text(&mut ops, &lit);
@@ -1648,6 +1670,7 @@ fn scan_quoted_attr_end(src: &str, open_q: usize, end: usize, q: u8) -> Option<u
         p = p + 2 + rel;
         continue;
       }
+      return bytes[p + 1..end].iter().position(|&c| c == q).map(|rel| p + 1 + rel);
     }
     p += 1;
   }
@@ -1773,18 +1796,18 @@ fn strip_kw<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
 }
 
 fn find_closing_brace(text: &str) -> Option<usize> {
-  let (mut depth, mut quote, mut esc) = (0usize, None::<char>, false);
-  for (idx, ch) in text.char_indices() {
+  let (mut depth, mut quote, mut esc) = (0usize, None::<u8>, false);
+  for (idx, &b) in text.as_bytes().iter().enumerate() {
     match quote {
       Some(_) if esc => esc = false,
-      Some(_) if ch == '\\' => esc = true,
-      Some(q) if ch == q => quote = None,
+      Some(_) if b == b'\\' => esc = true,
+      Some(q) if b == q => quote = None,
       Some(_) => {}
-      None => match ch {
-        '"' | '\'' => quote = Some(ch),
-        '{' => depth += 1,
-        '}' if depth == 0 => return Some(idx),
-        '}' => depth -= 1,
+      None => match b {
+        b'"' | b'\'' => quote = Some(b),
+        b'{' => depth += 1,
+        b'}' if depth == 0 => return Some(idx),
+        b'}' => depth -= 1,
         _ => {}
       },
     }
@@ -1796,13 +1819,18 @@ fn find_closing_brace(text: &str) -> Option<usize> {
 // Unified buffered and streaming IR renderer backed by `cordis-ssr`
 // ---------------------------------------------------------------------------
 
-type ScopedByPath = HashMap<PathBuf, HashMap<String, (PathBuf, Arc<CompiledTemplate>)>>;
+pub(crate) type ScopedByPath = HashMap<PathBuf, HashMap<String, (PathBuf, Arc<CompiledTemplate>)>>;
 
 #[derive(Clone, Default)]
-struct ScopedComponents {
+pub(crate) struct ScopedComponents {
   root: Option<PathBuf>,
   by_path: ScopedByPath,
   hash_to_path: HashMap<Blake3Hash, PathBuf>,
+}
+impl ScopedComponents {
+  pub(crate) fn new(root: Option<PathBuf>, by_path: ScopedByPath, hash_to_path: HashMap<Blake3Hash, PathBuf>) -> Self {
+    Self { root, by_path, hash_to_path }
+  }
 }
 
 #[derive(Clone)]
@@ -1844,8 +1872,8 @@ impl RenderContext {
     self.async_slots.insert(name.into(), Arc::new(move || Box::pin(producer())));
     self
   }
-  pub(crate) fn set_scoped_components(&mut self, root: Option<PathBuf>, by_path: ScopedByPath, hash_to_path: HashMap<Blake3Hash, PathBuf>) {
-    self.scoped_components = Some(Arc::new(ScopedComponents { root, by_path, hash_to_path }));
+  pub(crate) fn from_parts(components: Arc<ComponentLibrary>, hosts: Arc<HostRegistry>, limits: VmLimits, options: RenderOptions, scoped_components: Option<Arc<ScopedComponents>>) -> Self {
+    Self { components, hosts, limits, options, max_component_depth: DEFAULT_MAX_COMPONENT_DEPTH, async_slots: HashMap::new(), scoped_components }
   }
 }
 

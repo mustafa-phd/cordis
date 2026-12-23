@@ -713,3 +713,56 @@ async fn preserves_forwarded_named_fallback_scoped_and_many_prop_semantics() {
   assert!(stream_html.contains("[t1]") && stream_html.contains("LIVE"), "unexpected stream output: {stream_html}");
   assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn quoted_attr_with_thousands_of_unclosed_braces_fails_in_linear_time() {
+  use std::time::Instant;
+
+  // 16,384 unclosed `{ ` pairs (~32 KiB) in a quoted attribute must not trigger O(N^2) rescanning.
+  let payload = "{ ".repeat(16_384);
+  let src = format!("<div data-x=\"{payload}\">ok</div>");
+  let start = Instant::now();
+  let err = TemplateCompiler::new().compile(&src).unwrap_err();
+  let elapsed = start.elapsed();
+  assert!(matches!(err, TemplateError::Parse { ref message, .. } if message.contains("unbalanced `{`")), "unexpected error: {err:?}");
+  assert!(elapsed.as_secs() < 2, "unclosed attribute braces took too long ({elapsed:?}), expected O(N)");
+
+  // Mixed valid expressions, escaped braces, and trailing unclosed braces also fail fast at the first unclosed `{`.
+  let mixed_bad = format!("<div data-x=\"{{{{ {{a}} {{{{ {payload}\"></div>");
+  let start_mixed = Instant::now();
+  let err_mixed = TemplateCompiler::new().compile(&mixed_bad).unwrap_err();
+  assert!(matches!(err_mixed, TemplateError::Parse { ref message, .. } if message.contains("unbalanced `{`")), "unexpected mixed error: {err_mixed:?}");
+  assert!(start_mixed.elapsed().as_secs() < 2, "mixed unclosed attribute braces took too long");
+
+  // Valid quoted attribute combining escaped braces, expressions with quoted braces, and plain text.
+  let valid = "<div data-x=\"{{pre}}-{a}-{b == '}' ? 'eq' : 'ne'}-{{post}}\">hi</div>";
+  let p = props([("a", TemplateValue::from("ok")), ("b", TemplateValue::from("}"))]);
+  assert_eq!(render(valid, &p, &RenderContext::new()).unwrap(), "<div data-x=\"{pre}-ok-eq-{post}\">hi</div>");
+}
+
+#[test]
+fn bulk_scans_large_static_html_and_multibyte_utf8_accurately() {
+  use std::fmt::Write as _;
+  use std::time::Instant;
+
+  let mut src = String::with_capacity(280 * 1024);
+  let mut expected = String::with_capacity(280 * 1024);
+  let chunk = "<section class=\"card\" data-lang=\"ja\"><h2>日本語タイトル 🚀 café &amp; naïve</h2><p>1 < 2 &amp; {{escaped}} }}text{{</p><!-- comment --></section>\n";
+  let chunk_out = "<section class=\"card\" data-lang=\"ja\"><h2>日本語タイトル 🚀 café &amp; naïve</h2><p>1 < 2 &amp; {escaped} }text{</p><!-- comment --></section>\n";
+  for _ in 0..1_800 {
+    src.push_str(chunk);
+    expected.push_str(chunk_out);
+  }
+  let _ = write!(src, "<script>const x = {{a: 1}};</script><p>{{#if ok}}🌟 {{name}} 🌟{{/if}}</p>");
+  expected.push_str("<script>const x = {a: 1};</script><p>🌟 Ada 🌟</p>");
+
+  let start = Instant::now();
+  let tpl = compile(&src);
+  let elapsed = start.elapsed();
+  assert!(elapsed.as_secs() < 2, "large static HTML compilation took too long ({elapsed:?})");
+
+  let mut ctx = RenderContext::new();
+  ctx.limits.max_allocations = expected.len() + 1024;
+  let rendered = render_to_string(&tpl, &props([("ok", TemplateValue::Bool(true)), ("name", TemplateValue::from("Ada"))]), &ctx).unwrap();
+  assert_eq!(rendered, expected);
+}
