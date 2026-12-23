@@ -1,6 +1,8 @@
+use std::sync::Arc;
+
 use crate::common::{TestRequest, send, start_server};
 use cordis_core::Context;
-use cordis_server::cookie::{CookieOptions, SameSite};
+use cordis_server::cookie::{CookieOptions, SameSite, format_set_cookie};
 use cordis_server::{BodyLimit, POSTCARD_CONTENT_TYPE, Request, Response, RouteOptions, ServerConfig, ServerError, async_handler, async_middleware};
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +36,106 @@ struct LoginForm {
 struct OrgItemParams {
   org: String,
   id: u64,
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct PostcardEcho {
+  id: u64,
+  label: String,
+  tags: Vec<String>,
+}
+
+#[tokio::test]
+async fn extractor_json_valid_and_invalid() {
+  let ctx = Context::new();
+  let server = start_server(&ctx, ServerConfig::default()).await;
+
+  server
+    .post(
+      &ctx,
+      "/json",
+      Arc::new(|req, res, _| {
+        Box::pin(async move {
+          let v: serde_json::Value = req.json().await?;
+          res.json(&serde_json::json!({ "echo": v }))?;
+          Ok(None)
+        })
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+
+  let ok = send(&server, TestRequest::post("/json").header("content-type", "application/json").body(br#"{"a":1}"#.to_vec())).await;
+  assert_eq!(ok.status, 200);
+  assert!(ok.text().contains(r#""a":1"#));
+
+  let bad = send(&server, TestRequest::post("/json").body(b"{bad".to_vec())).await;
+  assert_eq!(bad.status, 400);
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn extractor_body_limit_enforced_per_route() {
+  let ctx = Context::new();
+  let server = start_server(&ctx, ServerConfig::default()).await;
+
+  server
+    .post(
+      &ctx,
+      "/limited",
+      Arc::new(|req, res, _| {
+        Box::pin(async move {
+          let v: serde_json::Value = req.json().await?;
+          res.json(&serde_json::json!({ "echo": v }))?;
+          Ok(None)
+        })
+      }),
+      RouteOptions::new().with_body_limit(BodyLimit::Bytes(64)),
+    )
+    .unwrap();
+
+  let big = send(&server, TestRequest::post("/limited").body(vec![b'x'; 128])).await;
+  assert_eq!(big.status, 413);
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn extractor_form_urlencoded_and_content_type() {
+  let ctx = Context::new();
+  let server = start_server(&ctx, ServerConfig::default()).await;
+
+  server
+    .post(
+      &ctx,
+      "/form",
+      Arc::new(|req, res, _| {
+        Box::pin(async move {
+          let pairs = req.form().await?;
+          res.json(&pairs)?;
+          Ok(None)
+        })
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+
+  let form = send(&server, TestRequest::post("/form").header("content-type", "application/x-www-form-urlencoded").body(b"name=alice&role=admin".to_vec())).await;
+  assert_eq!(form.status, 200);
+  assert!(form.text().contains("alice"));
+
+  let wrong_ct = send(&server, TestRequest::post("/form").header("content-type", "text/plain").body(b"a=1".to_vec())).await;
+  assert_eq!(wrong_ct.status, 415);
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[test]
+fn cookie_format_set_cookie_defaults_and_samesite_validation() {
+  let set_hdr = format_set_cookie("sid", "sid-123", &CookieOptions::new()).unwrap();
+  assert!(set_hdr.contains("HttpOnly") && set_hdr.contains("SameSite=Lax"));
+  assert!(format_set_cookie("sid", "val", &CookieOptions { same_site: Some(SameSite::None), secure: false, ..CookieOptions::default() }).is_err());
 }
 
 #[tokio::test]
@@ -206,13 +308,6 @@ async fn form_as_enforces_content_type_body_limit_and_decoding() {
   assert_eq!(err["code"], "PAYLOAD_TOO_LARGE");
 
   ctx.fiber().dispose().await.unwrap();
-}
-
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
-struct PostcardEcho {
-  id: u64,
-  label: String,
-  tags: Vec<String>,
 }
 
 #[tokio::test]
