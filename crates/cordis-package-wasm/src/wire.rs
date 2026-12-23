@@ -1,6 +1,8 @@
 //! `#![no_std]` + `alloc` binary `postcard` wire protocol DTOs, `SERVICE_*` constants,
 //! and bounded codec shared by `cordis-package-wasm` and `cordis-package-sdk` (`cordis:plugin@1.0.0`).
 
+pub use services::logger::HostLogLevel;
+
 pub mod codec {
   use alloc::format;
   use alloc::string::String;
@@ -285,6 +287,19 @@ pub mod config {
   }
 
   impl Eq for WasmConfigValue {}
+
+  /// Looks up the first string value with the given `key` in a [`WasmConfigEntry`] slice.
+  pub fn config_entry_str<'a>(entries: &'a [WasmConfigEntry], key: &str) -> Option<&'a str> {
+    entries.iter().find_map(|entry| {
+      if entry.key == key
+        && let WasmConfigValue::String(ref value) = entry.value
+      {
+        Some(value.as_str())
+      } else {
+        None
+      }
+    })
+  }
 
   /// Deserializes a typed plugin configuration `T` from a slice of [`WasmConfigEntry`] items.
   ///
@@ -1181,8 +1196,11 @@ pub mod services {
   pub mod ssr {
     use alloc::borrow::ToOwned;
     use alloc::collections::BTreeMap;
+    use alloc::format;
     use alloc::string::String;
+    use alloc::vec;
     use alloc::vec::Vec;
+    use core::fmt::{self, Write as _};
     use serde::{Deserialize, Serialize};
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1291,6 +1309,8 @@ pub mod services {
     pub type UnregisterHeadHookRequest = RegisterHeadHookResponse;
     pub type UnregisterHeadHookResponse = super::server::UnregisterRouteResponse;
 
+    pub const DEFAULT_MAX_JSON_DEPTH: usize = 128;
+
     /// Wire-compatible with `cordis_template::TemplateValue` (exact 7-variant order).
     #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
     pub enum TemplateValue {
@@ -1302,6 +1322,172 @@ pub mod services {
       String(String),
       List(Vec<TemplateValue>),
       Map(BTreeMap<String, TemplateValue>),
+    }
+
+    impl TemplateValue {
+      pub fn to_postcard(&self) -> Result<Vec<u8>, crate::wire::codec::GuestError> {
+        crate::wire::codec::encode(self)
+      }
+
+      pub fn from_postcard(bytes: &[u8]) -> Result<Self, crate::wire::codec::GuestError> {
+        crate::wire::codec::decode(bytes)
+      }
+
+      #[cfg(feature = "host")]
+      pub fn from_postcard_map(bytes: &[u8]) -> Result<std::collections::HashMap<String, Self>, crate::wire::codec::GuestError> {
+        crate::wire::codec::decode(bytes)
+      }
+
+      pub fn is_truthy(&self) -> bool {
+        match self {
+          Self::Null => false,
+          Self::Bool(b) => *b,
+          Self::Int(n) => *n != 0,
+          Self::Float(f) => *f != 0.0 && !f.is_nan(),
+          Self::String(s) => !s.is_empty(),
+          Self::List(v) => !v.is_empty(),
+          Self::Map(m) => !m.is_empty(),
+        }
+      }
+
+      pub fn to_json_string(&self) -> String {
+        let mut out = String::new();
+        write_template_value_json(self, 0, &mut out);
+        out
+      }
+
+      pub fn alloc_weight_capped(&self, limit: usize) -> usize {
+        let (mut total, mut st) = (0usize, vec![self]);
+        while let Some(node) = st.pop() {
+          total = total.saturating_add(match node {
+            Self::String(s) => s.len().max(1),
+            Self::List(v) => {
+              st.extend(v);
+              1
+            }
+            Self::Map(m) => m.iter().fold(1usize, |w, (k, v)| {
+              st.push(v);
+              w.saturating_add(k.len().max(1))
+            }),
+            _ => 1,
+          });
+          if total > limit {
+            return total;
+          }
+        }
+        total
+      }
+
+      pub const fn type_name(&self) -> &'static str {
+        match self {
+          Self::Null => "null",
+          Self::Bool(_) => "bool",
+          Self::Int(_) => "int",
+          Self::Float(_) => "float",
+          Self::String(_) => "string",
+          Self::List(_) => "list",
+          Self::Map(_) => "map",
+        }
+      }
+    }
+
+    impl fmt::Display for TemplateValue {
+      fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+          Self::Null => Ok(()),
+          Self::Bool(b) => f.write_str(if *b { "true" } else { "false" }),
+          Self::Int(n) => write!(f, "{n}"),
+          Self::Float(fl) => write!(f, "{fl}"),
+          Self::String(s) => f.write_str(s),
+          _ => f.write_str(&self.to_json_string()),
+        }
+      }
+    }
+
+    fn write_json_str(s: &str, out: &mut String) {
+      out.push('"');
+      for ch in s.chars() {
+        match ch {
+          '"' => out.push_str("\\\""),
+          '\\' => out.push_str("\\\\"),
+          '\x08' => out.push_str("\\b"),
+          '\x0c' => out.push_str("\\f"),
+          '\n' => out.push_str("\\n"),
+          '\r' => out.push_str("\\r"),
+          '\t' => out.push_str("\\t"),
+          c if (c as u32) < 0x20 => {
+            let _ = write!(out, "\\u{:04x}", c as u32);
+          }
+          c => out.push(c),
+        }
+      }
+      out.push('"');
+    }
+
+    fn write_json_f64(f: f64, out: &mut String) {
+      if !f.is_finite() {
+        out.push_str("null");
+        return;
+      }
+      if f == 0.0 {
+        out.push_str(if f.is_sign_negative() { "-0.0" } else { "0.0" });
+        return;
+      }
+      let abs = f.abs();
+      if !(1e-4..1e16).contains(&abs) {
+        let raw = format!("{f:e}");
+        if let Some((mantissa, exp)) = raw.split_once('e') {
+          out.push_str(mantissa);
+          out.push('e');
+          if !exp.starts_with('-') && !exp.starts_with('+') {
+            out.push('+');
+          }
+          out.push_str(exp);
+        } else {
+          out.push_str(&raw);
+        }
+      } else {
+        let start = out.len();
+        let _ = write!(out, "{f}");
+        if !out[start..].contains(['.', 'e', 'E']) {
+          out.push_str(".0");
+        }
+      }
+    }
+
+    fn write_template_value_json(value: &TemplateValue, depth: usize, out: &mut String) {
+      match value {
+        TemplateValue::Null => out.push_str("null"),
+        TemplateValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        TemplateValue::Int(n) => {
+          let _ = write!(out, "{n}");
+        }
+        TemplateValue::Float(f) => write_json_f64(*f, out),
+        TemplateValue::String(s) => write_json_str(s, out),
+        TemplateValue::List(_) | TemplateValue::Map(_) if depth >= DEFAULT_MAX_JSON_DEPTH => out.push_str("null"),
+        TemplateValue::List(xs) => {
+          out.push('[');
+          for (idx, x) in xs.iter().enumerate() {
+            if idx > 0 {
+              out.push(',');
+            }
+            write_template_value_json(x, depth + 1, out);
+          }
+          out.push(']');
+        }
+        TemplateValue::Map(m) => {
+          out.push('{');
+          for (idx, (k, v)) in m.iter().enumerate() {
+            if idx > 0 {
+              out.push(',');
+            }
+            write_json_str(k, out);
+            out.push(':');
+            write_template_value_json(v, depth + 1, out);
+          }
+          out.push('}');
+        }
+      }
     }
 
     macro_rules! impl_from_template_value {
@@ -1546,6 +1732,16 @@ pub mod services {
     use alloc::string::String;
     use alloc::vec::Vec;
     use serde::{Deserialize, Serialize};
+
+    /// Structured log severity level for `cordis:plugin/host@1.0.0`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    pub enum HostLogLevel {
+      Trace,
+      Debug,
+      Info,
+      Warn,
+      Error,
+    }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
     #[repr(u8)]

@@ -6,10 +6,11 @@ use std::sync::{
 
 use cordis_template::{
   BinOp, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_JSON_DEPTH, EscapeContext, Expr, HostRegistry, IrOp, PropSchema, RenderContext, SourceSpan, TEMPLATE_HASH_DOMAIN, TemplateCompiler,
-  TemplateError, TemplateValue, VmBudget, VmErrorKind, VmLimits, eval_expression, render_stream, render_to_string, render_to_string_async, split_frontmatter,
+  TemplateError, TemplateValue, VmBudget, VmErrorKind, VmLimits, eval_expression, render_stream, render_to_string, render_to_string_async, split_frontmatter, template_value_from_postcard,
+  template_value_from_postcard_map, template_value_to_postcard,
 };
 
-use crate::common::{collect_stream, compile, ctx_with_components, props, render, render_all_modes};
+use crate::common::{collect_stream, compile, ctx_with_components, map, props, render, render_all_modes};
 
 #[test]
 fn escapes_interpolations_and_preserves_raw_html_and_literal_braces() {
@@ -30,7 +31,7 @@ let hasItems = items.length > 0;
 ---
 <h1>{greeting}</h1>
 {#if !hasItems}<p>empty</p>{:else if items.length == 1}<p>one</p>{:else}<ul>{#each items as item, idx}<li>{idx}:{item}</li>{:else}<li>none</li>{/each}</ul>{/if}"#;
-  let user = TemplateValue::Map(props([("name", TemplateValue::from("Ada"))]));
+  let user = TemplateValue::Map(map([("name", TemplateValue::from("Ada"))]));
   let items = TemplateValue::List(vec![TemplateValue::from("a"), TemplateValue::from("b")]);
   let html = render(src, &props([("user", user), ("items", items)]), &RenderContext::new()).unwrap();
   assert_eq!(html, "<h1>Hi, Ada</h1>\n<ul><li>0:a</li><li>1:b</li></ul>");
@@ -107,9 +108,10 @@ fn roundtrips_compiled_template_and_value_via_bounded_postcard() {
   let bytes = tpl.to_postcard().unwrap();
   assert_eq!(CompiledTemplate::from_postcard(&bytes).unwrap(), tpl);
 
-  let val = TemplateValue::Map(props([("k", TemplateValue::List(vec![TemplateValue::Int(7), TemplateValue::Bool(true)]))]));
+  let val = TemplateValue::Map(map([("k", TemplateValue::List(vec![TemplateValue::Int(7), TemplateValue::Bool(true)]))]));
   assert_eq!(TemplateValue::from_postcard(&val.to_postcard().unwrap()).unwrap(), val);
-  assert!(TemplateValue::from_postcard_map(&[0xFF; 64]).is_err());
+  assert_eq!(template_value_from_postcard(&template_value_to_postcard(&val).unwrap()).unwrap(), val);
+  assert!(template_value_from_postcard_map(&[0xFF; 64]).is_err());
 }
 
 #[tokio::test]
@@ -588,9 +590,9 @@ fn serializes_template_value_to_json_string_for_all_variants() {
     TemplateValue::List(vec![TemplateValue::Null, TemplateValue::Bool(true), TemplateValue::Int(7), TemplateValue::Float(1.25), TemplateValue::Float(f64::NAN), TemplateValue::String("hi".into())]);
   assert_eq!(list.to_json_string(), r#"[null,true,7,1.25,null,"hi"]"#);
 
-  let map = TemplateValue::Map(props([("num", TemplateValue::Int(9)), ("nested", TemplateValue::List(vec![TemplateValue::String("ok".into()), TemplateValue::Float(f64::INFINITY)]))]));
-  assert_eq!(map.to_json_string(), r#"{"nested":["ok",null],"num":9}"#);
-  assert_eq!(TemplateValue::from_postcard(&map.to_postcard().unwrap()).unwrap(), map);
+  let m = TemplateValue::Map(map([("num", TemplateValue::Int(9)), ("nested", TemplateValue::List(vec![TemplateValue::String("ok".into()), TemplateValue::Float(f64::INFINITY)]))]));
+  assert_eq!(m.to_json_string(), r#"{"nested":["ok",null],"num":9}"#);
+  assert_eq!(TemplateValue::from_postcard(&m.to_postcard().unwrap()).unwrap(), m);
 }
 
 #[test]
@@ -617,7 +619,7 @@ fn to_json_string_escapes_rfc8259_strings_and_preserves_unicode() {
   assert_eq!(TemplateValue::String("café 🚀 日本語".into()).to_json_string(), r#""café 🚀 日本語""#);
 
   // Control characters and quotes in object keys must also be escaped.
-  let escaped_key_map = TemplateValue::Map(props([("k\"\\\n\0\x1f", TemplateValue::String("v\t\x08\x0c".into()))]));
+  let escaped_key_map = TemplateValue::Map(map([("k\"\\\n\0\x1f", TemplateValue::String("v\t\x08\x0c".into()))]));
   assert_eq!(escaped_key_map.to_json_string(), r#"{"k\"\\\n\u0000\u001f":"v\t\b\f"}"#);
 }
 
@@ -633,12 +635,12 @@ fn to_json_string_handles_numbers_nesting_and_non_finite_floats() {
   assert_eq!(TemplateValue::Float(f64::NEG_INFINITY).to_json_string(), "null");
 
   assert_eq!(TemplateValue::List(vec![]).to_json_string(), "[]");
-  assert_eq!(TemplateValue::Map(HashMap::new()).to_json_string(), "{}");
+  assert_eq!(TemplateValue::Map(BTreeMap::new()).to_json_string(), "{}");
 
-  let nested = TemplateValue::Map(props([
+  let nested = TemplateValue::Map(map([
     ("zeta", TemplateValue::Bool(false)),
     ("alpha", TemplateValue::List(vec![TemplateValue::Int(1), TemplateValue::List(vec![TemplateValue::Null, TemplateValue::Float(2.5)])])),
-    ("mid", TemplateValue::Map(props([("b", TemplateValue::String("two".into())), ("a", TemplateValue::String("one".into()))]))),
+    ("mid", TemplateValue::Map(map([("b", TemplateValue::String("two".into())), ("a", TemplateValue::String("one".into()))]))),
   ]));
   let expected = r#"{"alpha":[1,[null,2.5]],"mid":{"a":"one","b":"two"},"zeta":false}"#;
   assert_eq!(nested.to_json_string(), expected);
@@ -800,7 +802,7 @@ fn build_nested_list(depth: usize, leaf: TemplateValue) -> TemplateValue {
 fn build_nested_map(depth: usize, leaf: TemplateValue) -> TemplateValue {
   let mut cur = leaf;
   for _ in 0..depth {
-    let mut m = HashMap::with_capacity(1);
+    let mut m = BTreeMap::new();
     m.insert("k".to_owned(), cur);
     cur = TemplateValue::Map(m);
   }
@@ -862,7 +864,7 @@ fn to_json_string_handles_deeply_nested_dos_trees_without_stack_overflow() {
         mixed = if level % 2 == 0 {
           TemplateValue::List(vec![TemplateValue::Int(0), mixed, TemplateValue::Bool(true)])
         } else {
-          let mut m = HashMap::with_capacity(3);
+          let mut m = BTreeMap::new();
           m.insert("a".to_owned(), TemplateValue::Int(1));
           m.insert("b".to_owned(), mixed);
           m.insert("c".to_owned(), TemplateValue::String("x".into()));
@@ -1349,7 +1351,7 @@ async fn borrowed_frontmatter_locals_shadowing_chaining_and_budget() {
   chained_src.push_str("const u = props.user.name;\nconst first = props.items[0];\nconst d = props.def;\nconst lit = 'lit';\nconst pick = a9 || lit;\n---\n{pick}");
   let chained_tpl = TemplateCompiler::new().compile_with_props(&chained_src, schema).unwrap();
   let big = "x".repeat(512);
-  let mut user = HashMap::new();
+  let mut user = BTreeMap::new();
   user.insert("name".to_owned(), TemplateValue::from("Ada"));
   let chained_props = props([("big", TemplateValue::String(big.clone())), ("user", TemplateValue::Map(user)), ("items", TemplateValue::List(vec![TemplateValue::from("zero")]))]);
   let mut borrow_ctx = RenderContext::new();
@@ -1388,7 +1390,7 @@ async fn evaluates_arithmetic_operators_precedence_associativity_and_unary_negat
     ("a", TemplateValue::Int(6)),
     ("b", TemplateValue::Int(3)),
     ("half", TemplateValue::Float(2.5)),
-    ("obj", TemplateValue::Map(props([("val", TemplateValue::Int(9))]))),
+    ("obj", TemplateValue::Map(map([("val", TemplateValue::Int(9))]))),
     ("arr", TemplateValue::List(vec![TemplateValue::Int(1), TemplateValue::Int(12)])),
   ]);
   let mut budget = VmBudget::new(VmLimits::default());

@@ -41,6 +41,7 @@ use futures_util::{future::BoxFuture, stream::Stream};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH};
+pub use cordis_package_wasm::wire::services::ssr::{DEFAULT_MAX_JSON_DEPTH, TemplateValue};
 pub use runtime::{
   CacheStatus, CacheUpdateOutcome, DEFAULT_MAX_ARTIFACTS, TEMPLATE_SERVICE_NAME, TemplateCache, TemplateConfig, TemplateId, TemplateInterceptMeta, TemplateRequest, TemplateResponse, TemplateService,
   template_component, template_component_with_config,
@@ -142,129 +143,17 @@ macro_rules! impl_codec_err {
 }
 impl_codec_err!(postcard::Error, cordis_integrity::codec::PostcardDecodeError);
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub enum TemplateValue {
-  #[default]
-  Null,
-  Bool(bool),
-  Int(i64),
-  Float(f64),
-  String(String),
-  List(Vec<TemplateValue>),
-  Map(HashMap<String, TemplateValue>),
-}
-impl TemplateValue {
-  pub fn to_postcard(&self) -> Result<Vec<u8>, TemplateError> {
-    Ok(encode_postcard(self)?)
-  }
-  pub fn from_postcard(b: &[u8]) -> Result<Self, TemplateError> {
-    from_postcard_bounded(b)
-  }
-  pub fn from_postcard_map(b: &[u8]) -> Result<HashMap<String, Self>, TemplateError> {
-    from_postcard_bounded(b)
-  }
-  pub fn is_truthy(&self) -> bool {
-    match self {
-      Self::Null => false,
-      Self::Bool(b) => *b,
-      Self::Int(n) => *n != 0,
-      Self::Float(f) => *f != 0.0 && !f.is_nan(),
-      Self::String(s) => !s.is_empty(),
-      Self::List(v) => !v.is_empty(),
-      Self::Map(m) => !m.is_empty(),
-    }
-  }
-  pub fn to_json_string(&self) -> String {
-    serde_json::to_string(&BoundedJson(self, 0)).unwrap_or_else(|_| "null".to_owned())
-  }
-  pub fn alloc_weight_capped(&self, limit: usize) -> usize {
-    let (mut total, mut st) = (0usize, vec![self]);
-    while let Some(node) = st.pop() {
-      total = total.saturating_add(match node {
-        Self::String(s) => s.len().max(1),
-        Self::List(v) => {
-          st.extend(v);
-          1
-        }
-        Self::Map(m) => m.iter().fold(1usize, |w, (k, v)| {
-          st.push(v);
-          w.saturating_add(k.len().max(1))
-        }),
-        _ => 1,
-      });
-      if total > limit {
-        return total;
-      }
-    }
-    total
-  }
-  pub const fn type_name(&self) -> &'static str {
-    match self {
-      Self::Null => "null",
-      Self::Bool(_) => "bool",
-      Self::Int(_) => "int",
-      Self::Float(_) => "float",
-      Self::String(_) => "string",
-      Self::List(_) => "list",
-      Self::Map(_) => "map",
-    }
-  }
-}
-impl fmt::Display for TemplateValue {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    match self {
-      Self::Null => Ok(()),
-      Self::Bool(b) => f.write_str(if *b { "true" } else { "false" }),
-      Self::Int(n) => write!(f, "{n}"),
-      Self::Float(fl) => write!(f, "{fl}"),
-      Self::String(s) => f.write_str(s),
-      _ => f.write_str(&self.to_json_string()),
-    }
-  }
+pub fn template_value_to_postcard(value: &TemplateValue) -> Result<Vec<u8>, TemplateError> {
+  Ok(encode_postcard(value)?)
 }
 
-pub const DEFAULT_MAX_JSON_DEPTH: usize = 128;
-
-struct BoundedJson<'a>(&'a TemplateValue, usize);
-
-impl Serialize for BoundedJson<'_> {
-  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-    use serde::ser::{SerializeMap, SerializeSeq};
-    match self.0 {
-      TemplateValue::Null => serializer.serialize_unit(),
-      TemplateValue::Bool(b) => serializer.serialize_bool(*b),
-      TemplateValue::Int(n) => serializer.serialize_i64(*n),
-      TemplateValue::Float(f) if f.is_finite() => serializer.serialize_f64(*f),
-      TemplateValue::Float(_) => serializer.serialize_unit(),
-      TemplateValue::String(s) => serializer.serialize_str(s),
-      TemplateValue::List(_) | TemplateValue::Map(_) if self.1 >= DEFAULT_MAX_JSON_DEPTH => serializer.serialize_unit(),
-      TemplateValue::List(xs) => {
-        let mut seq = serializer.serialize_seq(Some(xs.len()))?;
-        for x in xs {
-          seq.serialize_element(&BoundedJson(x, self.1 + 1))?;
-        }
-        seq.end()
-      }
-      TemplateValue::Map(m) => {
-        let mut entries: Vec<_> = m.iter().collect();
-        entries.sort_unstable_by_key(|(k, _)| k.as_str());
-        let mut map = serializer.serialize_map(Some(entries.len()))?;
-        for (k, v) in entries {
-          map.serialize_entry(k, &BoundedJson(v, self.1 + 1))?;
-        }
-        map.end()
-      }
-    }
-  }
+pub fn template_value_from_postcard(bytes: &[u8]) -> Result<TemplateValue, TemplateError> {
+  from_postcard_bounded(bytes)
 }
-macro_rules! impl_from_tv {
-  ($($ty:ty => |$v:ident| $body:expr),* $(,)?) => { $(impl From<$ty> for TemplateValue { fn from($v: $ty) -> Self { $body } })* };
+
+pub fn template_value_from_postcard_map(bytes: &[u8]) -> Result<HashMap<String, TemplateValue>, TemplateError> {
+  from_postcard_bounded(bytes)
 }
-impl_from_tv!(
-  bool => |v| Self::Bool(v), i64 => |v| Self::Int(v), i32 => |v| Self::Int(i64::from(v)),
-  f64 => |v| Self::Float(v), String => |v| Self::String(v), &str => |v| Self::String(v.to_owned()),
-  Vec<TemplateValue> => |v| Self::List(v), HashMap<String, TemplateValue> => |v| Self::Map(v),
-);
 
 pub const DEFAULT_SLOT: &str = "default";
 pub const TEMPLATE_HASH_DOMAIN: &[u8] = b"cordis-template-ir-v3\0";
@@ -690,17 +579,11 @@ impl<'a> Props<'a> {
   fn contains_key(&self, name: &str) -> bool {
     self.get(name).is_some()
   }
-  fn to_owned_map(self) -> HashMap<String, TemplateValue> {
+  fn to_owned_map(self) -> BTreeMap<String, TemplateValue> {
     match self {
-      Self::Root(m) => m.clone(),
-      Self::Empty => HashMap::new(),
-      Self::Slice(items) => {
-        let mut out = HashMap::with_capacity(items.len());
-        for (k, v) in items {
-          out.insert((*k).to_owned(), v.as_ref().clone());
-        }
-        out
-      }
+      Self::Root(m) => m.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+      Self::Empty => BTreeMap::new(),
+      Self::Slice(items) => items.iter().map(|(k, v)| ((*k).to_owned(), v.as_ref().clone())).collect(),
       Self::Map(m) => m.iter().map(|(k, v)| ((*k).to_owned(), v.as_ref().clone())).collect(),
     }
   }

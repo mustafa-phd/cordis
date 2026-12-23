@@ -31,14 +31,16 @@ mod wire_roundtrips {
   use std::collections::BTreeMap;
 
   use cordis_package_wasm::wire::codec::{DEFAULT_MAX_WIRE_DEPTH, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, GuestError, decode, decode_bounded, decode_bounded_with_depth, encode, encode_bounded};
-  use cordis_package_wasm::wire::config::{ConfigFieldSchema, ConfigFieldType, ConfigSchema, WasmConfigEntry, WasmConfigField, WasmConfigValue, WireConfigValue, decode_config_entries};
+  use cordis_package_wasm::wire::config::{
+    ConfigFieldSchema, ConfigFieldType, ConfigSchema, WasmConfigEntry, WasmConfigField, WasmConfigValue, WireConfigValue, config_entry_str, decode_config_entries,
+  };
   use cordis_package_wasm::wire::fs::{DirEntry, EntryType, ReadDirResponse, ReadFileRequest, ReadFileResponse, Stats, WatchEvent, WatchEventKind, WriteFileRequest};
   use cordis_package_wasm::wire::services::env::{EnvGetRequest, EnvGetResponse};
   use cordis_package_wasm::wire::services::http::{HttpRequest, HttpResponse};
   use cordis_package_wasm::wire::services::kv::{KvIncrementRequest, KvSetWithTtlRequest};
-  use cordis_package_wasm::wire::services::logger::{LogEntry, LogLevel};
+  use cordis_package_wasm::wire::services::logger::{HostLogLevel, LogEntry, LogLevel};
   use cordis_package_wasm::wire::services::server::{HttpRequestEnvelope, HttpResponseEnvelope};
-  use cordis_package_wasm::wire::services::ssr::{FragmentBody, FragmentRequest, FragmentResponse, HeadElement, HtmlNode, TemplateValue};
+  use cordis_package_wasm::wire::services::ssr::{DEFAULT_MAX_JSON_DEPTH, FragmentBody, FragmentRequest, FragmentResponse, HeadElement, HtmlNode, TemplateValue};
   use cordis_package_wasm::wire::services::timer::{ConflictPolicy, NamedTimerKind, ScheduleNamedTimerRequest};
   use cordis_package_wasm::wire::services::{SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES};
 
@@ -147,7 +149,29 @@ mod wire_roundtrips {
     };
     assert_eq!(decode::<FragmentResponse>(&encode(&frag_res).unwrap()).unwrap(), frag_res);
     let tpl = TemplateValue::Map(BTreeMap::from([("ok".to_owned(), TemplateValue::from(true))]));
-    assert_eq!(decode::<TemplateValue>(&encode(&tpl).unwrap()).unwrap(), tpl);
+    assert_eq!(TemplateValue::from_postcard(&tpl.to_postcard().unwrap()).unwrap(), tpl);
+    assert!(tpl.is_truthy());
+    assert_eq!(tpl.type_name(), "map");
+    assert_eq!(tpl.to_json_string(), r#"{"ok":true}"#);
+    assert_eq!(DEFAULT_MAX_JSON_DEPTH, 128);
+    assert!(tpl.alloc_weight_capped(64) > 0);
+
+    let cfg_entries = [
+      WasmConfigEntry { key: "num".to_owned(), value: WasmConfigValue::Int(42), nodes: Vec::new() },
+      WasmConfigEntry { key: "name".to_owned(), value: WasmConfigValue::String("cordis".to_owned()), nodes: Vec::new() },
+    ];
+    assert_eq!(config_entry_str(&cfg_entries, "name"), Some("cordis"));
+    assert_eq!(config_entry_str(&cfg_entries, "num"), None);
+    assert_eq!(config_entry_str(&cfg_entries, "absent"), None);
+
+    for lvl in [HostLogLevel::Trace, HostLogLevel::Debug, HostLogLevel::Info, HostLogLevel::Warn, HostLogLevel::Error] {
+      assert_eq!(decode::<HostLogLevel>(&encode(&lvl).unwrap()).unwrap(), lvl);
+    }
+    #[cfg(feature = "host")]
+    {
+      let host_lvl: cordis_package_wasm::WasmLogLevel = HostLogLevel::Info;
+      assert_eq!(host_lvl, HostLogLevel::Info);
+    }
 
     let timer_req = ScheduleNamedTimerRequest {
       name: "job".to_owned(),

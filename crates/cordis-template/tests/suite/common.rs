@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Debug;
 use std::sync::Arc;
 
@@ -17,6 +17,10 @@ pub fn render(src: &str, props: &HashMap<String, TemplateValue>, ctx: &RenderCon
 }
 
 pub fn props<const N: usize>(entries: [(&str, TemplateValue); N]) -> HashMap<String, TemplateValue> {
+  entries.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
+}
+
+pub fn map<const N: usize>(entries: [(&str, TemplateValue); N]) -> BTreeMap<String, TemplateValue> {
   entries.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
 }
 

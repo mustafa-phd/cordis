@@ -7,7 +7,9 @@ extern crate alloc;
 
 pub mod wire;
 #[cfg(not(feature = "host"))]
-pub use wire::config::{WasmConfigEntry, WasmConfigField, WasmConfigValue};
+pub use wire::config::{WasmConfigEntry, WasmConfigField, WasmConfigValue, config_entry_str};
+#[cfg(not(feature = "host"))]
+pub use wire::services::logger::HostLogLevel;
 
 #[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
 pub mod safe_open;
@@ -84,7 +86,7 @@ pub use wasm_policy::{FORBIDDEN_NATIVE_EXTENSION_STEMS, find_forbidden_native_ex
 #[cfg(feature = "host")]
 pub mod abi {
   use crate::error::WasmHostError;
-  pub use crate::wire::config::{WasmConfigEntry, WasmConfigField, WasmConfigValue};
+  pub use crate::wire::config::{WasmConfigEntry, WasmConfigField, WasmConfigValue, config_entry_str};
   pub use crate::wire::fs::{
     DirEntry as FsDirEntry, EntryType as FsEntryType, MkdirRequest as FsMkdirRequest, ReadDirRequest as FsReadDirRequest, ReadDirResponse as FsReadDirResponse, ReadFileRequest as FsReadFileRequest,
     ReadFileResponse as FsReadFileResponse, RemoveRequest as FsRemoveRequest, RenameRequest as FsRenameRequest, StatRequest as FsStatRequest, Stats as FsStats, WatchEvent as FsWatchEvent,
@@ -96,7 +98,7 @@ pub mod abi {
     HttpStreamReadRequest, HttpStreamReadResponse, HttpStreamRequestOpenRequest, HttpStreamRequestOpenResponse, HttpStreamWriteRequest, HttpStreamWriteResponse,
   };
   pub use crate::wire::services::kv::*;
-  pub use crate::wire::services::logger::{LogEntry as LogRpcRequest, LogLevel as LogRpcLevel};
+  pub use crate::wire::services::logger::{HostLogLevel, HostLogLevel as WasmLogLevel, LogEntry as LogRpcRequest, LogLevel as LogRpcLevel};
   pub use crate::wire::services::server::*;
   pub use crate::wire::services::ssr::{
     FragmentBody as SsrFragmentBody, FragmentRequest as SsrFragmentRequest, FragmentResponse as SsrFragmentResponse, HeadElement as SsrHeadElement, HtmlNode as SsrHtmlNode, RegisterHeadHookRequest,
@@ -138,15 +140,6 @@ pub mod abi {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
       f.write_str("1.0.0")
     }
-  }
-
-  #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-  pub enum WasmLogLevel {
-    Trace,
-    Debug,
-    Info,
-    Warn,
-    Error,
   }
 
   #[cfg(not(target_arch = "wasm32"))]
