@@ -682,3 +682,69 @@ fn glob_pattern_and_matcher_utf8_long_paths_and_indexed_buckets() {
   assert!(matcher.is_match("x/fallback/readme.md"));
   assert!(!matcher.is_match("xy/fallback/readme.md"));
 }
+
+#[test]
+fn glob_matcher_static_prefix_max_depth_and_can_match_under() {
+  // static_prefix_dirs
+  assert_eq!(GlobMatcher::try_new(&["target_dir/sub_0/*.rs".into()]).unwrap().static_prefix_dirs(), vec!["target_dir", "sub_0"]);
+  assert_eq!(GlobMatcher::try_new(&["crates/*".into()]).unwrap().static_prefix_dirs(), vec!["crates"]);
+  assert_eq!(GlobMatcher::try_new(&["crates/**".into()]).unwrap().static_prefix_dirs(), vec!["crates"]);
+  assert_eq!(GlobMatcher::try_new(&["crates/a/*.rs".into(), "crates/b/*.rs".into()]).unwrap().static_prefix_dirs(), vec!["crates"]);
+  assert!(GlobMatcher::try_new(&["crates/a/*.rs".into(), "packages/b/*.rs".into()]).unwrap().static_prefix_dirs().is_empty());
+  assert_eq!(GlobMatcher::try_new(&["src/a/b.rs".into()]).unwrap().static_prefix_dirs(), vec!["src", "a"]);
+  assert!(GlobMatcher::try_new(&["README.md".into()]).unwrap().static_prefix_dirs().is_empty());
+  assert_eq!(GlobMatcher::try_new(&["{a/b/x,a/b/y}.rs".into()]).unwrap().static_prefix_dirs(), vec!["a", "b"]);
+  assert!(GlobMatcher::try_new(&["**/*.rs".into()]).unwrap().static_prefix_dirs().is_empty());
+  assert!(GlobMatcher::default().static_prefix_dirs().is_empty());
+
+  // max_depth
+  assert_eq!(GlobMatcher::default().max_depth(), Some(0));
+  assert_eq!(GlobMatcher::try_new(&["*.rs".into()]).unwrap().max_depth(), Some(1));
+  assert_eq!(GlobMatcher::try_new(&["crates/*".into()]).unwrap().max_depth(), Some(2));
+  assert_eq!(GlobMatcher::try_new(&["target_dir/sub_0/*.rs".into()]).unwrap().max_depth(), Some(3));
+  assert_eq!(GlobMatcher::try_new(&["{a,b/c}/*.rs".into()]).unwrap().max_depth(), Some(3));
+  assert_eq!(GlobMatcher::try_new(&["a/b/c.rs".into()]).unwrap().max_depth(), Some(3));
+  assert_eq!(GlobMatcher::try_new(&["**/*.rs".into()]).unwrap().max_depth(), None);
+  assert_eq!(GlobMatcher::try_new(&["crates/**".into()]).unwrap().max_depth(), None);
+  assert_eq!(GlobMatcher::try_new(&["**".into()]).unwrap().max_depth(), None);
+  assert_eq!(GlobMatcher::try_new(&["*.rs".into(), "**/*.ts".into()]).unwrap().max_depth(), None);
+
+  // can_match_under
+  let lit = GlobMatcher::try_new(&["a/b/c.rs".into()]).unwrap();
+  assert!(lit.can_match_under(""));
+  assert!(lit.can_match_under("a"));
+  assert!(lit.can_match_under("a/b"));
+  assert!(!lit.can_match_under("a/b/c.rs"));
+  assert!(!lit.can_match_under("x"));
+
+  let single = GlobMatcher::try_new(&["*.rs".into()]).unwrap();
+  assert!(!single.can_match_under("src"));
+
+  let crates = GlobMatcher::try_new(&["crates/*".into()]).unwrap();
+  assert!(crates.can_match_under("crates"));
+  assert!(!crates.can_match_under("crates/cordis-fs"));
+  assert!(!crates.can_match_under("packages"));
+
+  let nested = GlobMatcher::try_new(&["a/*/b/*.rs".into()]).unwrap();
+  assert!(nested.can_match_under("a"));
+  assert!(nested.can_match_under("a/x"));
+  assert!(nested.can_match_under("a/x/b"));
+  assert!(!nested.can_match_under("a/x/c"));
+  assert!(!nested.can_match_under("a/x/b/d"));
+
+  let brace = GlobMatcher::try_new(&["{src,lib}/**/*.rs".into()]).unwrap();
+  assert!(brace.can_match_under("src"));
+  assert!(brace.can_match_under("lib/sub"));
+  assert!(!brace.can_match_under("target"));
+
+  let subtree = GlobMatcher::try_new(&["src/**".into()]).unwrap();
+  assert!(subtree.can_match_under("src"));
+  assert!(subtree.can_match_under("src/deep"));
+  assert!(!subtree.can_match_under("src2"));
+
+  let any_rs = GlobMatcher::try_new(&["**/*.rs".into()]).unwrap();
+  assert!(any_rs.can_match_under("any/deep/dir"));
+
+  let dangling = GlobMatcher::try_new(&[r"a/b\".into()]).unwrap();
+  assert!(!dangling.can_match_under("a"));
+}
