@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use cordis_core::integrity::MlDsa65SecretKey;
@@ -997,13 +998,18 @@ pub async fn run_dev_with_shutdown(
         .await
         .map_err(bmsg)?;
 
+    let win = Duration::from_millis(opts.debounce_ms.max(10));
+    let max_wait = win.saturating_mul(4);
+
     #[cfg(feature = "hmr")]
     let hmr = {
         let hmr = WasmHmr::new(
             rt.ctx().clone(),
             rt.wasm_loader().clone(),
             HmrConfig {
-                debounce: Duration::from_millis(opts.debounce_ms.max(10)),
+                debounce: win,
+                max_wait,
+                ..Default::default()
             },
         );
         for p in rt.include().wasm_plugins().all() {
@@ -1029,7 +1035,10 @@ pub async fn run_dev_with_shutdown(
 
     let fs = Fs::new();
     let _fs_mount = fs.mount("file:", Arc::new(LocalFs::new())).map_err(bmsg)?;
-    let (tx, mut rx) = mpsc::unbounded_channel::<usize>();
+    let cap = specs.len().saturating_mul(4).clamp(64, 1024);
+    let (tx, mut rx) = mpsc::channel::<usize>(cap);
+    let overflow = Arc::new(AtomicBool::new(false));
+    let fs_debounce_ms = (opts.debounce_ms / 4).clamp(10, 40);
     let mut ws = Vec::new();
     for (idx, sp) in specs.iter().enumerate() {
         if let Ok(canon) = std::fs::canonicalize(&sp.source_dir)
@@ -1044,33 +1053,32 @@ pub async fn run_dev_with_shutdown(
             if let Ok(w) = fs.watch(
                 url,
                 WatchOptions {
-                    debounce_ms: Some(opts.debounce_ms),
+                    debounce_ms: Some(fs_debounce_ms),
                     filter: Some(filter),
                 },
             ) {
                 let tx_i = tx.clone();
+                let ov_i = Arc::clone(&overflow);
                 ws.push((
                     w.clone(),
                     w.on_change(move |_| {
-                        let _ = tx_i.send(idx);
+                        if let Err(mpsc::error::TrySendError::Full(_)) = tx_i.try_send(idx) {
+                            ov_i.store(true, Ordering::Release);
+                        }
                     }),
                 ));
             }
         }
     }
-    let (sc, kc, jobs, win) = (
-        specs,
-        key,
-        opts.build.jobs,
-        Duration::from_millis(opts.debounce_ms.max(10)),
-    );
+    drop(tx);
+    let (sc, kc, jobs) = (specs, key, opts.build.jobs);
     #[cfg(feature = "hmr")]
     let (hmr_bg, include_bg) = (hmr.clone(), rt.include().clone());
     let task = tokio::spawn(async move {
-        let mut deb = WatchDebouncer::new(win);
+        let mut deb = WatchDebouncer::with_limits(win, max_wait, sc.len().max(1));
         loop {
             tokio::select! {
-                Some(idx) = rx.recv() => deb.push(idx, Instant::now()),
+                biased;
                 _ = async {
                     if let Some(dl) = deb.deadline() {
                         tokio::time::sleep_until(dl.into()).await;
@@ -1078,8 +1086,16 @@ pub async fn run_dev_with_shutdown(
                         std::future::pending::<()>().await;
                     }
                 } => {
-                    if let Some(ids) = deb.drain_ready(Instant::now()) {
-                        let dirty: Vec<_> = ids.into_iter().filter_map(|i| sc.get(i).cloned()).collect();
+                    let now = Instant::now();
+                    if overflow.swap(false, Ordering::AcqRel) {
+                        deb.mark_overflow(now);
+                    }
+                    if let Some(batch) = deb.drain_ready(now) {
+                        let dirty: Vec<_> = if batch.overflowed || overflow.swap(false, Ordering::AcqRel) {
+                            sc.clone()
+                        } else {
+                            batch.items.into_iter().filter_map(|i| sc.get(i).cloned()).collect()
+                        };
                         if !dirty.is_empty() {
                             let sum = build_all_plugins_with_signing(&dirty, jobs, kc.clone()).await;
                             print_build_summary(&sum);
@@ -1110,6 +1126,18 @@ pub async fn run_dev_with_shutdown(
                                 }
                             }
                         }
+                    }
+                }
+                maybe_idx = rx.recv() => {
+                    match maybe_idx {
+                        Some(idx) => {
+                            let now = Instant::now();
+                            deb.push(idx, now);
+                            if overflow.swap(false, Ordering::AcqRel) {
+                                deb.mark_overflow(now);
+                            }
+                        }
+                        None => break,
                     }
                 }
             }

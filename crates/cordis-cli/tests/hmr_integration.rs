@@ -298,6 +298,7 @@ async fn watch_dir_debounces_wasm_digest_skip_and_css_updates() {
         loader.clone(),
         HmrConfig {
             debounce: Duration::from_millis(30),
+            ..Default::default()
         },
     );
     let man = WasmPluginManifest::new("watched");
@@ -1176,6 +1177,7 @@ async fn signed_ml_dsa_65_reload_strict_and_tamper_rejection() {
         loader.clone(),
         HmrConfig {
             debounce: Duration::from_millis(30),
+            ..Default::default()
         },
     );
     let man = WasmPluginManifest::new("signed");
@@ -1343,6 +1345,7 @@ async fn watcher_non_file_skip_custom_event_limits_concurrency_and_burst_debounc
         loader.clone(),
         HmrConfig {
             debounce: Duration::from_millis(80),
+            ..Default::default()
         },
     );
     let man = WasmPluginManifest::new("conc");
@@ -1444,6 +1447,162 @@ async fn watcher_non_file_skip_custom_event_limits_concurrency_and_burst_debounc
         extra_reloads <= 1,
         "burst writes should coalesce, saw {} extra reloads",
         extra_reloads
+    );
+
+    hmr.dispose();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasm_hmr_continuous_writes_reload_within_max_wait() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = TempDir::new("hmr-max-wait");
+    let wasm_path = dir.path().join("plugin.wasm");
+    let v0 = encode_postcard(&PluginVersion {
+        version: "v0".into(),
+        build: 0,
+    })
+    .unwrap();
+    std::fs::write(&wasm_path, build_static_plugin_wasm(&v0, b"e0")).unwrap();
+
+    let ctx = Context::new();
+    let loader = test_loader();
+    let hmr = WasmHmr::new(
+        ctx.clone(),
+        loader.clone(),
+        HmrConfig {
+            debounce: Duration::from_millis(160),
+            max_wait: Duration::from_millis(320),
+            ..Default::default()
+        },
+    );
+    let man = WasmPluginManifest::new("starve-test");
+    let comp = load_comp(&loader, &wasm_path, &man, None);
+    hmr.register(&wasm_path, comp.clone(), man, None).unwrap();
+    mount_comp(&ctx, comp).await;
+
+    let fs = setup_local_fs();
+    let dir_url = url::Url::from_directory_path(dir.path()).unwrap();
+    let watcher = hmr.watch_dir(&fs, dir_url).unwrap();
+    wait_watcher_ready(&watcher).await;
+    let mut rx = hmr.subscribe();
+
+    let writer_done = Arc::new(AtomicBool::new(false));
+    let writer_done_c = Arc::clone(&writer_done);
+    let wasm_path_c = wasm_path.clone();
+    let writer = tokio::spawn(async move {
+        for build in 1..=20u32 {
+            let bytes = encode_postcard(&PluginVersion {
+                version: format!("v{build}"),
+                build,
+            })
+            .unwrap();
+            std::fs::write(&wasm_path_c, build_static_plugin_wasm(&bytes, b"ec")).unwrap();
+            tokio::time::sleep(Duration::from_millis(75)).await;
+        }
+        writer_done_c.store(true, Ordering::Release);
+    });
+
+    let reloaded_while_writing = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            match rx.recv().await {
+                Ok(env) if matches!(env.event, ReloadEvent::Reloaded { .. }) => {
+                    return !writer_done.load(Ordering::Acquire);
+                }
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(_) => return false,
+            }
+        }
+    })
+    .await
+    .expect("continuous writes should trigger reload within max_wait");
+
+    assert!(
+        reloaded_while_writing,
+        "expected reload to fire within max_wait while continuous writes were still active"
+    );
+
+    writer.await.unwrap();
+    hmr.dispose();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasm_hmr_burst_overflow_recovers_with_full_reload_and_plugin_sweep() {
+    let dir = TempDir::new("hmr-overflow");
+    let wasm_path = dir.path().join("plugin.wasm");
+    let v1 = encode_postcard(&PluginVersion {
+        version: "v1".into(),
+        build: 1,
+    })
+    .unwrap();
+    let v2 = encode_postcard(&PluginVersion {
+        version: "v2".into(),
+        build: 2,
+    })
+    .unwrap();
+    std::fs::write(&wasm_path, build_static_plugin_wasm(&v1, b"e1")).unwrap();
+
+    let ctx = Context::new();
+    let loader = test_loader();
+    let hmr = WasmHmr::new(
+        ctx.clone(),
+        loader.clone(),
+        HmrConfig {
+            debounce: Duration::from_millis(80),
+            max_wait: Duration::from_millis(250),
+            max_pending: 2,
+            channel_capacity: 4,
+        },
+    );
+    let man = WasmPluginManifest::new("overflow-test");
+    let comp = load_comp(&loader, &wasm_path, &man, None);
+    hmr.register(&wasm_path, comp.clone(), man, None).unwrap();
+    mount_comp(&ctx, comp).await;
+
+    let fs = setup_local_fs();
+    let dir_url = url::Url::from_directory_path(dir.path()).unwrap();
+    let watcher = hmr.watch_dir(&fs, dir_url).unwrap();
+    wait_watcher_ready(&watcher).await;
+    let mut rx = hmr.subscribe();
+
+    // Burst more distinct watched files than max_pending/channel_capacity and update plugin.wasm.
+    for i in 0..10u32 {
+        std::fs::write(
+            dir.path().join(format!("style_{i}.css")),
+            format!("body {{ z-index: {i}; }}"),
+        )
+        .unwrap();
+    }
+    std::fs::write(&wasm_path, build_static_plugin_wasm(&v2, b"e2")).unwrap();
+
+    let (saw_full_reload, saw_plugin_reloaded) =
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut full = false;
+            let mut reloaded = false;
+            while !(full && reloaded) {
+                match rx.recv().await {
+                    Ok(env) => match env.event {
+                        ReloadEvent::FullReload { .. } => full = true,
+                        ReloadEvent::Reloaded { .. } => reloaded = true,
+                        _ => {}
+                    },
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => break,
+                }
+            }
+            (full, reloaded)
+        })
+        .await
+        .expect("overflow recovery should complete within timeout");
+
+    assert!(
+        saw_full_reload,
+        "expected ReloadEvent::FullReload on watch queue overflow"
+    );
+    assert!(
+        saw_plugin_reloaded,
+        "expected registered .wasm plugin to reload during overflow recovery sweep"
     );
 
     hmr.dispose();

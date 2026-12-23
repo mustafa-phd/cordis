@@ -298,7 +298,7 @@ pub fn format_dependency_graph(
             }
             Ok(ConfigOutput::Text(o))
         }
-        GraphFormat::Postcard => postcard::to_allocvec(s)
+        GraphFormat::Postcard => cordis_core::codec::encode_postcard(s)
             .map(ConfigOutput::Binary)
             .map_err(|e| e.to_string()),
     }
@@ -1376,7 +1376,7 @@ mod native {
         match fmt {
             ConfigFormat::Yaml => Ok(ConfigOutput::Text(dump_yaml(val))),
             ConfigFormat::Json => Ok(ConfigOutput::Text(dump_json(val))),
-            ConfigFormat::Postcard => postcard::to_allocvec(val)
+            ConfigFormat::Postcard => cordis_core::codec::encode_postcard(val)
                 .map(ConfigOutput::Binary)
                 .map_err(|e| e.to_string()),
         }
