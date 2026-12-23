@@ -2,7 +2,7 @@
 
 This document specifies the binary wire framing carried inside `list<u8>` payloads across the [`plugin.wit`](./plugin.wit) (`cordis:plugin@1.0.0`) WebAssembly Component Model ABI. It is intended for non-Rust WASM plugin authors (Go, TinyGo, Zig, C/C++, AssemblyScript, TypeScript/ComponentizeJS, Python, etc.) who cannot import `cordis-package-wasm` or `cordis-package-sdk` directly.
 
-The canonical Rust DTO definitions live in [`crates/cordis-package-wasm/src/wire/`](../src/wire/).
+The canonical Rust DTO definitions live in [`crates/cordis-package-wasm/src/wire.rs`](../src/wire.rs).
 
 ## 1. Codec Overview
 

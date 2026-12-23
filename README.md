@@ -36,18 +36,26 @@ cargo check
 cargo test
 cargo run
 
-# Scaffold a WASM-only plugin (`wasm-plugin`) offline
+# Scaffold a Rust WASM-only plugin (`wasm-plugin`) offline
 cargo run -p cordis-cli -- create my-plugin --template wasm-plugin --yes
 cd my-plugin
 cargo test
 cargo build --target wasm32-wasip2 --release
+
+# Or scaffold a polyglot WASM plugin in C, C++, Go, Python, JavaScript, or TypeScript
+cargo run -p cordis-cli -- create my-c-plugin      --template wasm-plugin-c      --yes
+cargo run -p cordis-cli -- create my-cpp-plugin    --template wasm-plugin-cpp    --yes
+cargo run -p cordis-cli -- create my-go-plugin     --template wasm-plugin-go     --yes
+cargo run -p cordis-cli -- create my-python-plugin --template wasm-plugin-python --yes
+cargo run -p cordis-cli -- create my-js-plugin     --template wasm-plugin-js     --yes
+cargo run -p cordis-cli -- create my-ts-plugin     --template wasm-plugin-ts     --yes
 ```
 
 Run `cargo run -p cordis-cli -- create --help` for all options (`--template`, `--yes`, `--force`, `--ignore-existing`, `--git`, `--dry-run`).
 
 ## WASM Plugin Example (`examples/wasm-plugin`)
 
-[`examples/wasm-plugin`](./examples/wasm-plugin) demonstrates a minimal WebAssembly Component Model (`cordis:plugin@0.2.0`) Cordis plugin using `cordis-package-sdk`, `serde`, and binary `postcard` with zero JSON wire serialization and zero `regex`:
+[`examples/wasm-plugin`](./examples/wasm-plugin) demonstrates a minimal WebAssembly Component Model (`cordis:plugin@1.0.0`) Cordis plugin using `cordis-package-sdk`, `serde`, and binary `postcard` with zero JSON wire serialization and zero `regex`:
 
 ```bash
 # Run native unit tests
