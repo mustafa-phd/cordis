@@ -84,9 +84,34 @@ When configuring `@cordisjs/cli-cordis` programmatically, `config.daemon` suppor
 
 ## Native Rust CLI (`cordis-cli`)
 
-The Rust port in [`crates/cordis-cli`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-cli) implements `run [url]` (`-d/--daemon`, `-w/--watch`, `--log-level`, `--in-process`, and repeatable `--wasm <path>`) and daemon supervision semantics using length-prefixed binary `postcard` IPC instead of JSON environment variables.
+The native Rust CLI in [`crates/cordis-cli`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-cli) provides global options (`-v, --version`, `-C, --cwd <dir>`, `-h, --help`) and daemon supervision using length-prefixed binary `postcard` IPC instead of JSON environment variables.
+
+### `cordis-cli` Subcommands
+
+| Command (Aliases) | Usage | Description |
+| ----------------- | ----- | ----------- |
+| `help` (`h`) | `cordis help [command]` | Display command help. |
+| `init` | `cordis init [dir] [options]` | Initialize a Cordis project in an existing or new directory (`-t/--template`, `-y/--yes`, `-f/--force`, `--ignore-existing`, `--git`, `--dry-run`). |
+| `new` (`create`) | `cordis new [name] [options]` | Create a new Cordis project from the offline template catalog (`rust-app`, `wasm-plugin`, `wasm-plugin-c`, `wasm-plugin-cpp`, `wasm-plugin-go`, `wasm-plugin-python`, `wasm-plugin-js`, `wasm-plugin-ts`). |
+| `run` (`start`) | `cordis run [config] [options]` | Start a Cordis application (`--daemon`, `-w/--watch`, `--in-process`, `-m/--mode`, `--env-file`, `--no-env`, `--log-level`, `--log-format`, `--log-file`, `--log-rotate`, `--log-max-files`, `--wasm-profile`, `--wasm`, `--wasm-manifest`, `--wasm-inject`, `--env-allow`, `--trust-key`, `--allow-unsigned-wasm`, `--allow-loopback-http`). |
+| `dev` | `cordis dev [config] [options]` | Build, watch, and run configured plugins in dev mode (`--debounce`, `--hmr-port`, `--no-hmr`, `--target`, `--world`, `--release`, `-j/--jobs`, `--sign-key`, plus `run` runtime flags). |
+| `build` | `cordis build [config] [options]` | Build configured WASM plugins (`--target`, `--world`, `--release`, `-j/--jobs`, `--sign-key`, `-m/--mode`, `--env-file`, `--no-env`). |
+| `info` | `cordis info [config] [options]` | Show runtime and config summary (`--log-level`, `-m/--mode`, `--env-file`, `--no-env`, `--json`, `--graph`). |
+| `check` (`validate`) | `cordis check [config] [options]` | Validate configuration and policies (`--wasm`, `-m/--mode`, `--env-file`, `--no-env`, `--json`, `--graph`). |
+| `config` | `cordis config [config] [options]` | Inspect resolved configuration (`--format <yaml\|json\|postcard>`, `--key <path>`, `--origins`, `--diff <mode>`, `--reveal`, `-m/--mode`, `--env-file`, `--no-env`). |
+| `doctor` | `cordis doctor [config] [options]` | Run environment and integrity diagnostics (`--wasm`, `--trust-key`, `--allow-unsigned-wasm`, `-m/--mode`, `--env-file`, `--no-env`, `--json`). |
+| `keygen` | `cordis keygen [options]` | Generate a FIPS 204 ML-DSA-65 signing keypair (`-s/--out-secret`, `-p/--out-public`, `-f/--force`). |
+| `sign-wasm` | `cordis sign-wasm <wasm> --key <sk>` | Sign a WASM component into a detached `.wasm.sig` sidecar (`-k/--key`, `-o/--out`, `--plugin-name`). |
+| `sign-ledger` | `cordis sign-ledger <ledger> --key <sk>` | Sign an integrity ledger (`-k/--key`, `-o/--out`). |
+| `verify-wasm` | `cordis verify-wasm <wasm> [options]` | Verify a detached ML-DSA-65 WASM signature (`--sig`, `--trust-key`, `--plugin-name`). |
+| `wit` | `cordis wit [export] [options]` | Export the plugin WIT contract (`-v/--version`, `-o/--out`). |
+| `schema` | `cordis schema [options]` | Export config JSON Schema (`--service`, `-o/--out`). |
+| `manifest` | `cordis manifest <compile\|inspect\|validate> <path>` | Compile, inspect, or validate plugin manifests (`-o/--out`, `--json`). |
+| `completions` (`completion`) | `cordis completions <shell>` | Generate shell completions (`bash`, `zsh`, `fish`, `powershell`). |
+
+### Runtime Behavior
 
 - **Native runtime bootstrap**: Both supervised workers and `--in-process` mode initialize `cordis-core::Context`, mount `cordis_fs::local::LocalFs` at `file:///`, configure `cordis-package-wasm::WasmPluginLoader` with a workspace-scoped `WasmFsScope`, load declarative configuration via `cordis-include::Include`, and settle all fibers before emitting `IpcMessage::Start`.
-- **WASM-only plugin loading (`--wasm`)**: Declarative `.wasm` plugins in `cordis.yml` receive binary `postcard`-encoded `config` bytes in `lifecycle.init`, and repeatable `--wasm <path>` flags preload additional `.wasm` modules. Missing/invalid configuration files and native dynamic libraries (`.node`, `.so`, `.dylib`, `.dll`, `.pyd`, `.sl`) fail fast before startup.
+- **WASM-only plugin loading (`--wasm`)**: Declarative `.wasm` plugins in `cordis.yml` receive typed `cordis:plugin@0.2.0` `config-entry` items (`list<config-entry>`) in `lifecycle.init`, and repeatable `--wasm <path>` flags preload additional `.wasm` modules. Missing/invalid configuration files and native dynamic libraries (`.node`, `.so`, `.dylib`, `.dll`, `.pyd`, `.sl`) fail fast before startup.
 - **Hot reload (`-w, --watch`)**: Watches the entry config file to drive `Include::flush` + `Include::settle` on edits, and watches loaded `.wasm` artifacts via `cordis-fs::Watcher` to reload updated modules in place through `WasmPluginLoader::reload` (`ComponentRegistry::replace`) with clean Wasmtime `Store` disposal.
 - Copy-pasteable commands: [Rust Quickstart](../rust-quickstart.md).

@@ -1,5 +1,5 @@
 ---
-description: Get started with Cordis by scaffolding a project with cordis-cli (cordis create), installing cordis directly, or running an application from cordis.yml.
+description: Get started with Cordis by scaffolding a project with cordis-cli (cordis new / cordis init), installing cordis directly, or running an application from cordis.yml.
 ---
 
 # Getting Started
@@ -15,7 +15,7 @@ Cordis is under active development. The API is not yet stable and may change wit
 ### Native Rust CLI & Scaffolder (`cordis-cli`)
 
 - **Rust `1.100.1`** (pinned in `rust-toolchain.toml`) with `rustfmt`, `clippy`, and the **`wasm32-wasip2`** target (for WASM plugins).
-- No Node.js or npm/Yarn installation is required to scaffold projects with `cordis create` or run native Rust Cordis apps.
+- No Node.js or npm/Yarn installation is required to scaffold projects with `cordis new` / `cordis init` or run native Rust Cordis apps.
 
 ### Legacy Node.js / TypeScript Runtime (Optional)
 
@@ -27,14 +27,14 @@ See `AGENTS.md` and `package.json` in the repository root for the current `cargo
 
 ## Scaffold a Project
 
-The fastest way to start a new Cordis application or polyglot WebAssembly plugin is with the native Rust offline scaffolder in `cordis-cli` (`cordis create`):
+The fastest way to start a new Cordis application or polyglot WebAssembly plugin is with the native Rust offline scaffolder in `cordis-cli` (`cordis new`, alias `create`, or `cordis init`):
 
 ```bash
 # Scaffold a native Rust Cordis server application (default: rust-app)
-cargo run -p cordis-cli -- create my-app --yes
+cargo run -p cordis-cli -- new my-app --yes
 
 # Or scaffold a cordis:plugin@0.2.0 WebAssembly plugin in Rust, C, C++, Go, Python, JavaScript, or TypeScript
-cargo run -p cordis-cli -- create my-plugin --template wasm-plugin --yes
+cargo run -p cordis-cli -- new my-plugin --template wasm-plugin --yes
 ```
 
 You can omit `my-app` or `--template` to pick the project name and template interactively from the built-in offline catalog (`rust-app`, `wasm-plugin`, `wasm-plugin-c`, `wasm-plugin-cpp`, `wasm-plugin-go`, `wasm-plugin-python`, `wasm-plugin-js`, `wasm-plugin-ts`). After scaffolding finishes, follow the printed commands (`cargo run`, `cordis dev`, `cordis build`) to start your project.

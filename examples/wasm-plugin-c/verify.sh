@@ -13,7 +13,7 @@ cleanup() {
     rm -rf "${TMP_DIR}"
   fi
   rm -f "${WASM_PATH}.sig"
-  rm -rf "${SCRIPT_DIR}/build"
+  rm -rf "${SCRIPT_DIR}/build" "${SCRIPT_DIR}/gen"
 }
 trap cleanup EXIT
 
