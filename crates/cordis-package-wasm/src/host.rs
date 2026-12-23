@@ -1,16 +1,13 @@
 use crate::abi::{WasmEventEnvelope, WasmLogLevel, WasmLogSink, is_reserved_service_name};
 use crate::error::WasmHostError;
-use crate::limits::{
-  DEFAULT_MAX_ACTIVE_TIMERS, DEFAULT_MAX_EVENT_HOPS, DEFAULT_MAX_HEAD_HOOKS_PER_PLUGIN, DEFAULT_MAX_OPEN_HTTP_STREAMS, DEFAULT_MAX_OUTBOUND_HTTP_TIMEOUT_MS, DEFAULT_MAX_PAYLOAD_BYTES,
-  DEFAULT_MAX_ROUTES_PER_PLUGIN, DEFAULT_MIN_TIMER_INTERVAL_MS, WasmResourceLimits,
-};
+use crate::limits::WasmResourceLimits;
 use crate::loader::{WasmPluginHandleSlot, WasmPluginObserver, active_plugin_fiber_depth, with_active_plugin_fiber};
 use crate::manifest::{WasmPluginManifest, WasmWasiPolicy};
 use cordis_core::lock::{lock, read, write};
 use cordis_core::{Context, CoreError, Disposable, EventKey, EventOptions, Inject, SyncMode};
 use futures_util::future::BoxFuture;
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -18,6 +15,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::task::{Context as TaskContext, Poll};
+use std::thread::LocalKey;
 use std::time::Duration;
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
@@ -59,42 +57,25 @@ thread_local! {
   static ACTIVE_WASM_EMIT_HOPS: Cell<u8> = const { Cell::new(0) };
   static LAST_DISPATCH_COUNT: Cell<u32> = const { Cell::new(0) };
   static IN_WIRE_PUBLISH: Cell<bool> = const { Cell::new(false) };
-  static PUBLISH_PAYLOAD_SLOT: RefCell<Option<SharedPublishPayload>> = const { RefCell::new(None) };
+  static PUBLISH_PAYLOAD_SLOT: Cell<Option<SharedPublishPayload>> = const { Cell::new(None) };
 }
 
-struct PublishPayloadGuard(Option<SharedPublishPayload>);
-impl PublishPayloadGuard {
-  fn enter(slot: Option<SharedPublishPayload>) -> Self {
-    Self(PUBLISH_PAYLOAD_SLOT.with(|c| std::mem::replace(&mut *c.borrow_mut(), slot)))
-  }
-}
-impl Drop for PublishPayloadGuard {
-  fn drop(&mut self) {
-    PUBLISH_PAYLOAD_SLOT.with(|c| *c.borrow_mut() = self.0.take());
-  }
+struct TlsGuard<T: 'static> {
+  key: &'static LocalKey<Cell<T>>,
+  prev: Option<T>,
 }
 
-struct PublishGuard(bool);
-impl PublishGuard {
-  fn enter() -> Self {
-    Self(IN_WIRE_PUBLISH.with(|c| c.replace(true)))
-  }
-}
-impl Drop for PublishGuard {
-  fn drop(&mut self) {
-    IN_WIRE_PUBLISH.with(|c| c.set(self.0));
+impl<T: 'static> TlsGuard<T> {
+  fn enter(key: &'static LocalKey<Cell<T>>, value: T) -> Self {
+    Self { key, prev: Some(key.with(|c| c.replace(value))) }
   }
 }
 
-struct HopsGuard(u8);
-impl HopsGuard {
-  fn enter(hops: u8) -> Self {
-    Self(ACTIVE_WASM_EMIT_HOPS.with(|c| c.replace(hops)))
-  }
-}
-impl Drop for HopsGuard {
+impl<T: 'static> Drop for TlsGuard<T> {
   fn drop(&mut self) {
-    ACTIVE_WASM_EMIT_HOPS.with(|c| c.set(self.0));
+    if let Some(prev) = self.prev.take() {
+      self.key.with(|c| c.set(prev));
+    }
   }
 }
 
@@ -154,8 +135,10 @@ impl Wire {
           if let Some(wire) = weak.upgrade() {
             let payload = PUBLISH_PAYLOAD_SLOT
               .with(|c| {
-                let s = c.borrow();
-                s.as_ref().and_then(|(ptr, len, arc)| (std::ptr::eq(*ptr, env.payload.as_ptr()) && *len == env.payload.len()).then(|| Arc::clone(arc)))
+                let s = c.take();
+                let matched = s.as_ref().and_then(|(ptr, len, arc)| (std::ptr::eq(*ptr, env.payload.as_ptr()) && *len == env.payload.len()).then(|| Arc::clone(arc)));
+                c.set(s);
+                matched
               })
               .unwrap_or_else(|| Arc::from(env.payload.as_slice()));
             let reached = wire.dispatch_to_topic(&env.event_name, payload, env.hops);
@@ -283,8 +266,8 @@ impl Wire {
   }
 
   pub fn publish(&self, root: &Context, topic: &str, payload: Vec<u8>, hops: u8) -> Result<u32, String> {
-    let _hops_guard = HopsGuard::enter(hops);
-    let _pub_guard = PublishGuard::enter();
+    let _hops_guard = TlsGuard::enter(&ACTIVE_WASM_EMIT_HOPS, hops);
+    let _pub_guard = TlsGuard::enter(&IN_WIRE_PUBLISH, true);
     LAST_DISPATCH_COUNT.with(|c| c.set(0));
     let events = root.events();
     let has_wasm_listeners = events.listener_count_of::<WasmEvent>() > 0;
@@ -295,7 +278,7 @@ impl Wire {
     let shared: Arc<[u8]> = Arc::from(payload.as_slice());
     if has_wasm_listeners {
       let env = WasmEventEnvelope { event_name: topic.to_owned(), payload, hops };
-      let _payload_guard = PublishPayloadGuard::enter(Some((env.payload.as_ptr(), env.payload.len(), Arc::clone(&shared))));
+      let _payload_guard = TlsGuard::enter(&PUBLISH_PAYLOAD_SLOT, Some((env.payload.as_ptr(), env.payload.len(), Arc::clone(&shared))));
       events.emit::<WasmEvent>(&env).map_err(|e| e.to_string())?;
     }
     if has_raw_listeners {
@@ -555,6 +538,22 @@ pub struct WasmCapabilitySet {
   pub(crate) allowed_provides: Arc<HashSet<String>>,
 }
 
+macro_rules! cap_set_accessors {
+  ($($with_fn:ident, $get_fn:ident => $field:ident);+ $(;)?) => {
+    $(
+      pub fn $with_fn<I: IntoIterator<Item = S>, S: Into<String>>(mut self, i: I) -> Self {
+        let mut s = (*self.$field).clone();
+        s.extend(i.into_iter().map(Into::into));
+        self.$field = Arc::new(s);
+        self
+      }
+      pub fn $get_fn(&self) -> &HashSet<String> {
+        &self.$field
+      }
+    )+
+  };
+}
+
 impl WasmCapabilitySet {
   pub fn deny_all() -> Self {
     Self::default()
@@ -571,54 +570,12 @@ impl WasmCapabilitySet {
     })
   }
 
-  pub fn with_allowed_events<I: IntoIterator<Item = S>, S: Into<String>>(mut self, i: I) -> Self {
-    let mut s = (*self.allowed_events).clone();
-    s.extend(i.into_iter().map(Into::into));
-    self.allowed_events = Arc::new(s);
-    self
-  }
-  pub fn allowed_events(&self) -> &HashSet<String> {
-    &self.allowed_events
-  }
-
-  pub fn with_allowed_env<I: IntoIterator<Item = S>, S: Into<String>>(mut self, i: I) -> Self {
-    let mut s = (*self.allowed_env).clone();
-    s.extend(i.into_iter().map(Into::into));
-    self.allowed_env = Arc::new(s);
-    self
-  }
-  pub fn allowed_env(&self) -> &HashSet<String> {
-    &self.allowed_env
-  }
-
-  pub fn with_allowed_kv_stores<I: IntoIterator<Item = S>, S: Into<String>>(mut self, i: I) -> Self {
-    let mut s = (*self.allowed_kv_stores).clone();
-    s.extend(i.into_iter().map(Into::into));
-    self.allowed_kv_stores = Arc::new(s);
-    self
-  }
-  pub fn allowed_kv_stores(&self) -> &HashSet<String> {
-    &self.allowed_kv_stores
-  }
-
-  pub fn with_allowed_variables<I: IntoIterator<Item = S>, S: Into<String>>(mut self, i: I) -> Self {
-    let mut s = (*self.allowed_variables).clone();
-    s.extend(i.into_iter().map(Into::into));
-    self.allowed_variables = Arc::new(s);
-    self
-  }
-  pub fn allowed_variables(&self) -> &HashSet<String> {
-    &self.allowed_variables
-  }
-
-  pub fn with_allowed_provides<I: IntoIterator<Item = S>, S: Into<String>>(mut self, i: I) -> Self {
-    let mut s = (*self.allowed_provides).clone();
-    s.extend(i.into_iter().map(Into::into));
-    self.allowed_provides = Arc::new(s);
-    self
-  }
-  pub fn allowed_provides(&self) -> &HashSet<String> {
-    &self.allowed_provides
+  cap_set_accessors! {
+    with_allowed_events, allowed_events => allowed_events;
+    with_allowed_env, allowed_env => allowed_env;
+    with_allowed_kv_stores, allowed_kv_stores => allowed_kv_stores;
+    with_allowed_variables, allowed_variables => allowed_variables;
+    with_allowed_provides, allowed_provides => allowed_provides;
   }
 
   pub fn with_allowed_outbound_hosts<I: IntoIterator<Item = S>, S: AsRef<str>>(mut self, hosts: I) -> Result<Self, WasmHostError> {
@@ -833,20 +790,9 @@ pub struct WasmRpcCallerContext {
   plugin_handle: Option<WasmPluginHandleSlot>,
   capability_source: CapabilitySource,
   fs_root: Option<String>,
-  allowed_events: Option<Arc<HashSet<String>>>,
-  allowed_outbound_hosts: Option<Arc<OutboundHostMatcher>>,
-  allowed_env: Option<Arc<HashSet<String>>>,
-  allowed_kv_stores: Option<Arc<HashSet<String>>>,
-  allowed_variables: Option<Arc<HashSet<String>>>,
-  max_payload_bytes: usize,
+  capabilities: Option<WasmCapabilitySet>,
+  limits: Arc<WasmResourceLimits>,
   active_event_hops: Arc<AtomicU8>,
-  max_event_hops: u8,
-  max_routes_per_plugin: usize,
-  max_head_hooks_per_plugin: usize,
-  max_active_timers: usize,
-  min_timer_interval_ms: u64,
-  max_outbound_http_timeout_ms: u64,
-  max_open_http_streams: usize,
 }
 
 impl WasmRpcCallerContext {
@@ -858,41 +804,14 @@ impl WasmRpcCallerContext {
       plugin_handle: None,
       capability_source: CapabilitySource::Loader,
       fs_root: None,
-      allowed_events: None,
-      allowed_outbound_hosts: None,
-      allowed_env: None,
-      allowed_kv_stores: None,
-      allowed_variables: None,
-      max_payload_bytes: DEFAULT_MAX_PAYLOAD_BYTES,
+      capabilities: None,
+      limits: Arc::new(WasmResourceLimits::default()),
       active_event_hops: Arc::new(AtomicU8::new(0)),
-      max_event_hops: DEFAULT_MAX_EVENT_HOPS,
-      max_routes_per_plugin: DEFAULT_MAX_ROUTES_PER_PLUGIN,
-      max_head_hooks_per_plugin: DEFAULT_MAX_HEAD_HOOKS_PER_PLUGIN,
-      max_active_timers: DEFAULT_MAX_ACTIVE_TIMERS,
-      min_timer_interval_ms: DEFAULT_MIN_TIMER_INTERVAL_MS,
-      max_outbound_http_timeout_ms: DEFAULT_MAX_OUTBOUND_HTTP_TIMEOUT_MS,
-      max_open_http_streams: DEFAULT_MAX_OPEN_HTTP_STREAMS,
     }
   }
 
   pub fn for_plugin(owner_id: u64, allowed_events: Arc<HashSet<String>>, limits: &WasmResourceLimits) -> Self {
-    Self {
-      owner_id: Some(owner_id),
-      allowed_events: Some(allowed_events),
-      allowed_outbound_hosts: Some(Arc::new(OutboundHostMatcher::empty())),
-      allowed_env: Some(Arc::new(HashSet::new())),
-      allowed_kv_stores: Some(Arc::new(HashSet::new())),
-      allowed_variables: Some(Arc::new(HashSet::new())),
-      max_payload_bytes: limits.max_payload_bytes,
-      max_event_hops: limits.max_event_hops,
-      max_routes_per_plugin: limits.max_routes_per_plugin,
-      max_head_hooks_per_plugin: limits.max_head_hooks_per_plugin,
-      max_active_timers: limits.max_active_timers,
-      min_timer_interval_ms: limits.min_timer_interval_ms,
-      max_outbound_http_timeout_ms: limits.max_outbound_http_timeout_ms,
-      max_open_http_streams: limits.max_open_http_streams,
-      ..Self::host()
-    }
+    Self { owner_id: Some(owner_id), capabilities: Some(WasmCapabilitySet { allowed_events, ..WasmCapabilitySet::deny_all() }), limits: Arc::new(limits.clone()), ..Self::host() }
   }
 
   pub fn with_plugin_name(mut self, n: impl Into<Arc<str>>) -> Self {
@@ -911,19 +830,19 @@ impl WasmRpcCallerContext {
     self.active_event_hops.store(h, Ordering::Release);
   }
   pub fn with_allowed_outbound_hosts(mut self, v: Arc<OutboundHostMatcher>) -> Self {
-    self.allowed_outbound_hosts = Some(v);
+    self.capabilities.get_or_insert_with(WasmCapabilitySet::deny_all).allowed_outbound_hosts = v;
     self
   }
   pub fn with_allowed_env(mut self, v: Arc<HashSet<String>>) -> Self {
-    self.allowed_env = Some(v);
+    self.capabilities.get_or_insert_with(WasmCapabilitySet::deny_all).allowed_env = v;
     self
   }
   pub fn with_allowed_kv_stores(mut self, v: Arc<HashSet<String>>) -> Self {
-    self.allowed_kv_stores = Some(v);
+    self.capabilities.get_or_insert_with(WasmCapabilitySet::deny_all).allowed_kv_stores = v;
     self
   }
   pub fn with_allowed_variables(mut self, v: Arc<HashSet<String>>) -> Self {
-    self.allowed_variables = Some(v);
+    self.capabilities.get_or_insert_with(WasmCapabilitySet::deny_all).allowed_variables = v;
     self
   }
   pub fn with_context(mut self, v: Context) -> Self {
@@ -945,28 +864,28 @@ impl WasmRpcCallerContext {
     self.fs_root.as_deref()
   }
   pub fn max_payload_bytes(&self) -> usize {
-    self.max_payload_bytes
+    self.limits.max_payload_bytes
   }
   pub fn max_event_hops(&self) -> u8 {
-    self.max_event_hops
+    self.limits.max_event_hops
   }
   pub fn max_routes_per_plugin(&self) -> usize {
-    self.max_routes_per_plugin
+    self.limits.max_routes_per_plugin
   }
   pub fn max_head_hooks_per_plugin(&self) -> usize {
-    self.max_head_hooks_per_plugin
+    self.limits.max_head_hooks_per_plugin
   }
   pub fn max_active_timers(&self) -> usize {
-    self.max_active_timers
+    self.limits.max_active_timers
   }
   pub fn min_timer_interval_ms(&self) -> u64 {
-    self.min_timer_interval_ms
+    self.limits.min_timer_interval_ms
   }
   pub fn max_outbound_http_timeout_ms(&self) -> u64 {
-    self.max_outbound_http_timeout_ms
+    self.limits.max_outbound_http_timeout_ms
   }
   pub fn max_open_http_streams(&self) -> usize {
-    self.max_open_http_streams
+    self.limits.max_open_http_streams
   }
   pub fn plugin_name(&self) -> Option<&str> {
     self.plugin_name.as_deref()
@@ -984,22 +903,26 @@ impl WasmRpcCallerContext {
     self.active_event_hops.load(Ordering::Acquire)
   }
   pub fn allowed_variables(&self) -> Option<&HashSet<String>> {
-    self.allowed_variables.as_deref()
+    self.capabilities.as_ref().map(|c| c.allowed_variables())
   }
 
   fn deny(&self, k: &str, t: &str, f: &str) -> String {
     format_capability_denial_with_source(self.plugin_name(), k, t, f, self.capability_source)
   }
 
-  pub fn check_event_capability(&self, ev: &str) -> Result<(), String> {
-    if self.allowed_events.as_ref().is_some_and(|a| !a.contains(ev)) {
-      return Err(self.deny("event", ev, "allowed_events"));
+  fn check_set(&self, kind: &str, target: &str, field: &str, get: impl FnOnce(&WasmCapabilitySet) -> &HashSet<String>) -> Result<(), String> {
+    if self.capabilities.as_ref().is_some_and(|c| !get(c).contains(target)) {
+      return Err(self.deny(kind, target, field));
     }
     Ok(())
   }
 
+  pub fn check_event_capability(&self, ev: &str) -> Result<(), String> {
+    self.check_set("event", ev, "allowed_events", WasmCapabilitySet::allowed_events)
+  }
+
   pub fn check_outbound_host(&self, url: &Url) -> Result<(), String> {
-    if self.allowed_outbound_hosts.as_ref().is_some_and(|m| !m.is_allowed(url)) {
+    if self.capabilities.as_ref().is_some_and(|c| !c.allowed_outbound_hosts().is_allowed(url)) {
       let target = match (url.host_str(), url.port_or_known_default()) {
         (Some(h), Some(p)) => format!("{}://{h}:{p}", url.scheme()),
         (Some(h), None) => format!("{}://{h}", url.scheme()),
@@ -1011,34 +934,33 @@ impl WasmRpcCallerContext {
   }
 
   pub fn is_env_key_allowed(&self, k: &str) -> bool {
-    self.allowed_env.as_ref().is_none_or(|a| a.contains(k))
+    self.capabilities.as_ref().is_none_or(|c| c.allowed_env().contains(k))
   }
   pub fn check_env_key(&self, k: &str) -> Result<(), String> {
-    if !self.is_env_key_allowed(k) {
-      return Err(self.deny("env key", k, "allowed_env"));
-    }
-    Ok(())
+    self.check_set("env key", k, "allowed_env", WasmCapabilitySet::allowed_env)
   }
 
   pub fn check_kv_store(&self, s: &str) -> Result<(), String> {
-    if self.allowed_kv_stores.as_ref().is_some_and(|a| !a.contains(s)) {
-      return Err(self.deny("kv store", s, "allowed_kv_stores"));
-    }
-    Ok(())
+    self.check_set("kv store", s, "allowed_kv_stores", WasmCapabilitySet::allowed_kv_stores)
   }
 
   pub fn is_variable_allowed(&self, k: &str) -> bool {
-    self.allowed_variables.as_ref().is_none_or(|a| a.contains(k))
+    self.capabilities.as_ref().is_none_or(|c| c.allowed_variables().contains(k))
   }
   pub fn check_variable(&self, k: &str) -> Result<(), String> {
-    if !self.is_variable_allowed(k) {
-      return Err(self.deny("variable", k, "allowed_variables"));
+    self.check_set("variable", k, "allowed_variables", WasmCapabilitySet::allowed_variables)
+  }
+
+  pub(crate) fn check_provide_capability(&self, service: &str) -> Result<(), String> {
+    self.check_set("provided service", service, "allowed_provides", WasmCapabilitySet::allowed_provides)?;
+    if is_reserved_service_name(service) {
+      return Err(format!("cannot provide reserved host service \"{service}\""));
     }
     Ok(())
   }
 
   pub fn next_event_hops(&self, ev: &str) -> Result<u8, String> {
-    self.active_event_hops().checked_add(1).filter(|&h| h <= self.max_event_hops).ok_or_else(|| format!("event hop limit exceeded: max {} hops allowed for \"{ev}\"", self.max_event_hops))
+    self.active_event_hops().checked_add(1).filter(|&h| h <= self.max_event_hops()).ok_or_else(|| format!("event hop limit exceeded: max {} hops allowed for \"{ev}\"", self.max_event_hops()))
   }
 }
 
@@ -1216,18 +1138,11 @@ pub struct WasmStoreState {
   max_stdio_line_bytes: usize,
   max_stdio_buffer_bytes: usize,
   log_sink: Option<WasmLogSink>,
-  plugin_name: Arc<str>,
   ctx: Context,
   root_ctx: Context,
   wire: Option<Arc<Wire>>,
   inject: Inject,
-  capability_source: CapabilitySource,
-  allowed_events: Arc<HashSet<String>>,
-  allowed_provides: Arc<HashSet<String>>,
-  max_payload_bytes: usize,
-  max_call_duration: Option<Duration>,
   caller_context: Arc<WasmRpcCallerContext>,
-  handle_slot: Option<WasmPluginHandleSlot>,
   event_tx: mpsc::Sender<SharedWasmEvent>,
   observer: Option<WasmPluginObserver>,
   slot_id: u64,
@@ -1277,25 +1192,14 @@ impl WasmStoreState {
     }
     let caller_context = Arc::new(WasmRpcCallerContext {
       owner_id: Some(ctx.fiber().id()),
-      plugin_name: Some(Arc::clone(&plugin_name)),
+      plugin_name: Some(plugin_name),
       ctx: Some(ctx.clone()),
-      plugin_handle: handle_slot.clone(),
+      plugin_handle: handle_slot,
       capability_source,
       fs_root,
-      allowed_events: Some(Arc::clone(&cap.allowed_events)),
-      allowed_outbound_hosts: Some(Arc::clone(&cap.allowed_outbound_hosts)),
-      allowed_env: Some(Arc::clone(&cap.allowed_env)),
-      allowed_kv_stores: Some(Arc::clone(&cap.allowed_kv_stores)),
-      allowed_variables: Some(Arc::clone(&cap.allowed_variables)),
-      max_payload_bytes: limits.max_payload_bytes,
+      capabilities: Some(cap.clone()),
+      limits: Arc::new(limits.clone()),
       active_event_hops: Arc::new(AtomicU8::new(0)),
-      max_event_hops: limits.max_event_hops,
-      max_routes_per_plugin: limits.max_routes_per_plugin,
-      max_head_hooks_per_plugin: limits.max_head_hooks_per_plugin,
-      max_active_timers: limits.max_active_timers,
-      min_timer_interval_ms: limits.min_timer_interval_ms,
-      max_outbound_http_timeout_ms: limits.max_outbound_http_timeout_ms,
-      max_open_http_streams: limits.max_open_http_streams,
     });
     let root_ctx = ctx.root();
     let wire = Wire::for_context(&root_ctx).ok();
@@ -1309,18 +1213,11 @@ impl WasmStoreState {
       max_stdio_line_bytes: max_line,
       max_stdio_buffer_bytes: max_buf,
       log_sink,
-      plugin_name,
       ctx,
       root_ctx,
       wire,
       inject,
-      capability_source,
-      allowed_events: Arc::clone(&cap.allowed_events),
-      allowed_provides: Arc::clone(&cap.allowed_provides),
-      max_payload_bytes: limits.max_payload_bytes,
-      max_call_duration: limits.max_call_duration,
       caller_context,
-      handle_slot,
       event_tx,
       observer,
       slot_id,
@@ -1328,6 +1225,10 @@ impl WasmStoreState {
       service_cache: HashMap::new(),
       resources,
     }
+  }
+
+  fn plugin_name(&self) -> &str {
+    self.caller_context.plugin_name().unwrap_or("")
   }
 
   pub(crate) fn set_active_event_hops(&mut self, h: u8) {
@@ -1373,8 +1274,9 @@ impl WasmStoreState {
       })
       .flatten();
     if let Some(sink) = &self.log_sink {
-      Self::emit_stdio_lines(sink, &self.plugin_name, WasmLogLevel::Info, &out, self.max_stdio_line_bytes);
-      Self::emit_stdio_lines(sink, &self.plugin_name, WasmLogLevel::Error, &err, self.max_stdio_line_bytes);
+      let name = self.plugin_name();
+      Self::emit_stdio_lines(sink, name, WasmLogLevel::Info, &out, self.max_stdio_line_bytes);
+      Self::emit_stdio_lines(sink, name, WasmLogLevel::Error, &err, self.max_stdio_line_bytes);
     }
     excerpt
   }
@@ -1388,25 +1290,12 @@ impl WasmStoreState {
   }
 
   fn check_payload_size(&self, len: usize) -> Result<(), String> {
-    (len <= self.max_payload_bytes).then_some(()).ok_or_else(|| format!("payload size {len} exceeds maximum allowed {} bytes", self.max_payload_bytes))
-  }
-
-  fn check_event_capability(&self, ev: &str) -> Result<(), String> {
-    self.allowed_events.contains(ev).then_some(()).ok_or_else(|| format_capability_denial_with_source(Some(&self.plugin_name), "event", ev, "allowed_events", self.capability_source))
+    let max = self.caller_context.max_payload_bytes();
+    (len <= max).then_some(()).ok_or_else(|| format!("payload size {len} exceeds maximum allowed {max} bytes"))
   }
 
   fn check_service_capability(&self, service: &str) -> Result<(), String> {
-    if self.inject.contains(service) { Ok(()) } else { Err(format_capability_denial_with_source(Some(&self.plugin_name), "service", service, "inject", self.capability_source)) }
-  }
-
-  fn check_provide_capability(&self, service: &str) -> Result<(), String> {
-    if !self.allowed_provides.contains(service) {
-      return Err(format_capability_denial_with_source(Some(&self.plugin_name), "provided service", service, "allowed_provides", self.capability_source));
-    }
-    if is_reserved_service_name(service) {
-      return Err(format!("cannot provide reserved host service \"{service}\""));
-    }
-    Ok(())
+    if self.inject.contains(service) { Ok(()) } else { Err(self.caller_context.deny("service", service, "inject")) }
   }
 
   fn cached_wire(&mut self) -> Option<Arc<Wire>> {
@@ -1467,26 +1356,20 @@ impl bindings::cordis::plugin::host::Host for WasmStoreState {
       L::Error => WasmLogLevel::Error,
     };
     if let Some(sink) = &self.log_sink {
-      let bounded = &message[..message.floor_char_boundary(self.max_payload_bytes)];
-      sink(&self.plugin_name, mapped, bounded);
+      let bounded = &message[..message.floor_char_boundary(self.caller_context.max_payload_bytes())];
+      sink(self.plugin_name(), mapped, bounded);
     }
   }
 
   async fn subscribe(&mut self, topic: String) -> Result<(), String> {
-    self.check_event_capability(&topic)?;
+    self.caller_context.check_event_capability(&topic)?;
     self.resources.subscribe(self.slot_id, &self.root_ctx, topic, self.event_tx.clone(), self.observer.clone())
   }
 
   async fn emit(&mut self, topic: String, payload: Vec<u8>) -> u32 {
-    if let Err(err) = self.check_event_capability(&topic) {
+    if let Err(err) = self.caller_context.check_event_capability(&topic).and_then(|()| self.check_payload_size(payload.len())) {
       if let Some(sink) = &self.log_sink {
-        sink(&self.plugin_name, WasmLogLevel::Warn, &err);
-      }
-      return 0;
-    }
-    if let Err(err) = self.check_payload_size(payload.len()) {
-      if let Some(sink) = &self.log_sink {
-        sink(&self.plugin_name, WasmLogLevel::Warn, &err);
+        sink(self.plugin_name(), WasmLogLevel::Warn, &err);
       }
       return 0;
     }
@@ -1494,7 +1377,7 @@ impl bindings::cordis::plugin::host::Host for WasmStoreState {
       Ok(h) => h,
       Err(err) => {
         if let Some(sink) = &self.log_sink {
-          sink(&self.plugin_name, WasmLogLevel::Warn, &err);
+          sink(self.plugin_name(), WasmLogLevel::Warn, &err);
         }
         return 0;
       }
@@ -1509,8 +1392,8 @@ impl bindings::cordis::plugin::host::Host for WasmStoreState {
     if service.trim().is_empty() {
       return Err("service name cannot be empty".into());
     }
-    self.check_provide_capability(&service)?;
-    let Some(handle_slot) = self.handle_slot.clone() else {
+    self.caller_context.check_provide_capability(&service)?;
+    let Some(handle_slot) = self.caller_context.plugin_handle().cloned() else {
       return Err("cannot provide a service outside a running plugin fiber".into());
     };
     let service_name = service.clone();
@@ -1541,7 +1424,7 @@ impl bindings::cordis::plugin::host::Host for WasmStoreState {
         with_active_plugin_fiber(fiber_id, svc.call_with_context(&self.caller_context, &method, payload)).await
       }
     };
-    let response = match self.max_call_duration {
+    let response = match self.caller_context.limits.max_call_duration {
       Some(dur) => {
         let budget = if in_active_call { dur.saturating_add(Duration::from_millis(10)) } else { dur };
         tokio::time::timeout(budget, call_fut).await.map_err(|_| format!("rpc call \"{service}.{method}\" timed out after {}ms", dur.as_millis()))??

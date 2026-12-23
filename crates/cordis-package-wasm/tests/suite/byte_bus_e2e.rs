@@ -714,7 +714,7 @@ async fn reentrant_self_and_mutual_rpc_cycles_fail_fast_and_dispose_cleanly() {
   tokio::time::timeout(std::time::Duration::from_secs(2), fiber_b.dispose()).await.expect("fiber_b dispose must not hang").unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn wall_clock_call_timeout_drops_stalled_instance_releases_permit_and_recovers() {
   use cordis_package_wasm::WasmTrapKind;
   use std::time::Duration;

@@ -137,35 +137,31 @@ impl WasmConfigSchema {
     }
     Ok(())
   }
-  fn check_req(&self, plugin: &str, present: impl Fn(&str) -> bool) -> Result<(), WasmHostError> {
-    for (f, s) in &self.fields {
-      if s.required && !s.has_non_null_default() && !present(f) {
-        return Err(inv(format!("wasm plugin `{plugin}`: missing required config field `{f}` (expected {})", s.field_type.as_str())));
-      }
-    }
-    Ok(())
-  }
-  fn check_field(&self, plugin: &str, key: &str, is_null: bool, kind: &str, ok: impl FnOnce(WasmConfigFieldType) -> bool) -> Result<(), WasmHostError> {
-    if let Some(s) = self.fields.get(key) {
-      if is_null {
-        if s.required && !s.has_non_null_default() {
-          return Err(inv(format!("wasm plugin `{plugin}`: required config field `{key}` cannot be null")));
-        }
-      } else if !ok(s.field_type) {
-        return Err(inv(format!("wasm plugin `{plugin}`: config field `{key}` expected {}, got {kind}", s.field_type.as_str())));
-      }
-    } else if self.strict {
-      return Err(inv(format!("wasm plugin `{plugin}`: unknown config field `{key}` rejected by strict config_schema")));
-    }
-    Ok(())
-  }
   pub fn validate_config_value(&self, plugin: &str, config: Option<&ConfigValue>) -> Result<(), WasmHostError> {
+    let check_req = |present: &dyn Fn(&str) -> bool| -> Result<(), WasmHostError> {
+      for (f, s) in &self.fields {
+        if s.required && !s.has_non_null_default() && !present(f) {
+          return Err(inv(format!("wasm plugin `{plugin}`: missing required config field `{f}` (expected {})", s.field_type.as_str())));
+        }
+      }
+      Ok(())
+    };
     match config {
-      None | Some(ConfigValue::Null) => self.check_req(plugin, |_| false),
+      None | Some(ConfigValue::Null) => check_req(&|_| false),
       Some(ConfigValue::Object(es)) => {
-        self.check_req(plugin, |f| !matches!(es.get(f), None | Some(ConfigValue::Null)))?;
+        check_req(&|f| !matches!(es.get(f), None | Some(ConfigValue::Null)))?;
         for (k, v) in es.as_slice() {
-          self.check_field(plugin, k, matches!(v, ConfigValue::Null), v.kind(), |t| matches_cv(v, t))?;
+          if let Some(s) = self.fields.get(k) {
+            if matches!(v, ConfigValue::Null) {
+              if s.required && !s.has_non_null_default() {
+                return Err(inv(format!("wasm plugin `{plugin}`: required config field `{k}` cannot be null")));
+              }
+            } else if !matches_cv(v, s.field_type) {
+              return Err(inv(format!("wasm plugin `{plugin}`: config field `{k}` expected {}, got {}", s.field_type.as_str(), v.kind())));
+            }
+          } else if self.strict {
+            return Err(inv(format!("wasm plugin `{plugin}`: unknown config field `{k}` rejected by strict config_schema")));
+          }
         }
         Ok(())
       }
@@ -177,43 +173,30 @@ impl WasmConfigSchema {
     if entries.is_empty() || (entries.len() == 1 && entries[0].key.is_empty() && matches!(entries[0].value, WasmConfigValue::Null)) {
       return self.validate_config_value(plugin, None).map_err(wrap);
     }
-    let mut by_key = HashMap::with_capacity(entries.len());
+    let mut seen = HashSet::with_capacity(entries.len());
+    let mut pairs = Vec::with_capacity(entries.len());
     for e in entries {
       if e.key.is_empty() {
-        return Err(wrap(inv(format!("wasm plugin `{plugin}`: config must be an object when `config_schema` is declared, got {}", wcv_kind(&e.value)))));
+        return self.validate_config_value(plugin, Some(&wcv_to_shallow_cv(&e.value))).map_err(wrap);
       }
-      if by_key.insert(e.key.as_str(), &e.value).is_some() {
+      if !seen.insert(e.key.as_str()) {
         return Err(wrap(inv(format!("wasm plugin `{plugin}`: duplicate config field `{}`", e.key))));
       }
+      pairs.push((e.key.clone(), wcv_to_shallow_cv(&e.value)));
     }
-    self.check_req(plugin, |f| !matches!(by_key.get(f), None | Some(WasmConfigValue::Null))).map_err(wrap)?;
-    for e in entries {
-      self.check_field(plugin, &e.key, matches!(e.value, WasmConfigValue::Null), wcv_kind(&e.value), |t| matches_wcv(&e.value, t)).map_err(wrap)?;
-    }
-    Ok(())
+    self.validate_config_value(plugin, Some(&ConfigValue::object(pairs))).map_err(wrap)
   }
 }
 
-fn wcv_kind(v: &WasmConfigValue) -> &'static str {
+fn wcv_to_shallow_cv(v: &WasmConfigValue) -> ConfigValue {
   match v {
-    WasmConfigValue::Null => "null",
-    WasmConfigValue::Bool(_) => "bool",
-    WasmConfigValue::Int(_) => "int",
-    WasmConfigValue::Float(_) => "float",
-    WasmConfigValue::String(_) => "string",
-    WasmConfigValue::Array(_) => "array",
-    WasmConfigValue::Object(_) => "object",
-  }
-}
-fn matches_wcv(v: &WasmConfigValue, t: WasmConfigFieldType) -> bool {
-  match t {
-    WasmConfigFieldType::String => matches!(v, WasmConfigValue::String(_)),
-    WasmConfigFieldType::Int => matches!(v, WasmConfigValue::Int(_)),
-    WasmConfigFieldType::Float | WasmConfigFieldType::Number => matches!(v, WasmConfigValue::Int(_) | WasmConfigValue::Float(_)),
-    WasmConfigFieldType::Bool => matches!(v, WasmConfigValue::Bool(_)),
-    WasmConfigFieldType::Array => matches!(v, WasmConfigValue::Array(_)),
-    WasmConfigFieldType::Object => matches!(v, WasmConfigValue::Object(_)),
-    WasmConfigFieldType::Any => true,
+    WasmConfigValue::Null => ConfigValue::Null,
+    WasmConfigValue::Bool(b) => ConfigValue::Bool(*b),
+    WasmConfigValue::Int(i) => ConfigValue::Int(*i),
+    WasmConfigValue::Float(f) => ConfigValue::Float(*f),
+    WasmConfigValue::String(_) => ConfigValue::String(String::new()),
+    WasmConfigValue::Array(_) => ConfigValue::Array(Vec::new()),
+    WasmConfigValue::Object(_) => ConfigValue::object(Vec::new()),
   }
 }
 fn matches_cv(v: &ConfigValue, t: WasmConfigFieldType) -> bool {
@@ -687,13 +670,14 @@ mod sidecar_io {
 pub use sidecar_io::{find_wasm_sidecar_manifest, load_wasm_sidecar_manifest, load_wasm_sidecar_manifest_confined, read_regular_file_bounded_io};
 
 pub mod signature {
-  use super::{WasmManifestSignature, WasmPluginManifest, WasmWasiStdioMode};
+  use super::{WasmConfigFieldType, WasmManifestLimits, WasmManifestSignature, WasmPluginManifest, WasmWasiStdioMode};
   use crate::error::WasmHostError;
+  use crate::limits::WasmResourceProfile;
   use cordis_core::codec::encode_postcard;
   use cordis_integrity::{Blake3Hash, Blake3Hasher, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, TrustStore, blake3_hash, decode_versioned_postcard, sidecar_path_for, sign_digest};
   use cordis_spec::ConfigValue;
   use serde::{Deserialize, Serialize};
-  use std::collections::HashSet;
+  use std::collections::{BTreeMap, BTreeSet};
   use std::path::{Path, PathBuf};
   #[cfg(not(target_arch = "wasm32"))]
   use std::sync::Arc;
@@ -702,7 +686,6 @@ pub mod signature {
   pub const WASM_SIGNATURE_CONTEXT: &[u8] = b"cordis:wasm:plugin:v1";
   pub const WASM_SIGNATURE_SIDECAR_EXT: &str = "sig";
   const SIGNING_PAYLOAD_DOMAIN: &[u8] = b"cordis:wasm:sig-envelope:v1\0";
-  const MANIFEST_DOMAIN_V1: &[u8] = b"cordis:wasm:manifest-sig:v1\0";
   const MANIFEST_DOMAIN_V2: &[u8] = b"cordis:wasm:manifest-sig:v2\0";
 
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -748,7 +731,14 @@ pub mod signature {
     pub fn signing_payload(v: u16, key_id: &Blake3Hash, digest: &Blake3Hash, name: Option<&str>) -> Blake3Hash {
       let mut h = Blake3Hasher::new();
       h.update(SIGNING_PAYLOAD_DOMAIN).update(&v.to_le_bytes()).update(key_id.as_bytes()).update(digest.as_bytes());
-      hash_opt_str(&mut h, name);
+      match name {
+        Some(s) => {
+          h.update(&[1]).update_len_prefixed(s.as_bytes());
+        }
+        None => {
+          h.update(&[0]);
+        }
+      }
       h.finalize()
     }
     fn sign_with(sk: &MlDsa65SecretKey, wasm: &[u8], plugin_name: Option<String>, det: bool) -> Result<Self, WasmHostError> {
@@ -860,165 +850,125 @@ pub mod signature {
     }
   }
 
-  fn hash_sorted_set(h: &mut Blake3Hasher, set: &HashSet<String>) {
-    let mut items: Vec<&str> = set.iter().map(String::as_str).collect();
-    items.sort_unstable();
-    h.update(&(items.len() as u64).to_le_bytes());
-    for s in items {
-      h.update_len_prefixed(s.as_bytes());
-    }
+  #[derive(Serialize)]
+  enum CanonicalConfigValue<'a> {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(u64),
+    String(&'a str),
+    Array(Vec<CanonicalConfigValue<'a>>),
+    Object(BTreeMap<&'a str, CanonicalConfigValue<'a>>),
   }
-  fn hash_opt_str(h: &mut Blake3Hasher, v: Option<&str>) {
-    match v {
-      Some(s) => {
-        h.update(&[1]).update_len_prefixed(s.as_bytes());
-      }
-      None => {
-        h.update(&[0]);
-      }
-    }
-  }
-  fn hash_opt_u64(h: &mut Blake3Hasher, v: Option<u64>) {
-    match v {
-      Some(n) => {
-        h.update(&[1]).update(&n.to_le_bytes());
-      }
-      None => {
-        h.update(&[0]);
-      }
-    }
-  }
-  fn hash_config_value(h: &mut Blake3Hasher, value: &ConfigValue) {
-    match value {
-      ConfigValue::Null => {
-        h.update(&[0]);
-      }
-      ConfigValue::Bool(b) => {
-        h.update(&[1, u8::from(*b)]);
-      }
-      ConfigValue::Int(i) => {
-        h.update(&[2]).update(&i.to_le_bytes());
-      }
-      ConfigValue::Float(f) => {
-        let bits = if *f == 0.0 {
+  impl<'a> CanonicalConfigValue<'a> {
+    fn from_value(v: &'a ConfigValue) -> Self {
+      match v {
+        ConfigValue::Null => Self::Null,
+        ConfigValue::Bool(b) => Self::Bool(*b),
+        ConfigValue::Int(i) => Self::Int(*i),
+        ConfigValue::Float(f) => Self::Float(if *f == 0.0 {
           0.0f64.to_bits()
         } else if f.is_nan() {
           f64::NAN.to_bits()
         } else {
           f.to_bits()
-        };
-        h.update(&[3]).update(&bits.to_le_bytes());
-      }
-      ConfigValue::String(s) => {
-        h.update(&[4]).update_len_prefixed(s.as_bytes());
-      }
-      ConfigValue::Array(items) => {
-        h.update(&[5]).update(&(items.len() as u64).to_le_bytes());
-        for item in items {
-          hash_config_value(h, item);
-        }
-      }
-      ConfigValue::Object(obj) => {
-        h.update(&[6]);
-        let mut entries: Vec<(&str, &ConfigValue)> = obj.iter().map(|(k, v)| (k.as_str(), v)).collect();
-        entries.sort_by_key(|(k, _)| *k);
-        h.update(&(entries.len() as u64).to_le_bytes());
-        for (k, v) in entries {
-          h.update_len_prefixed(k.as_bytes());
-          hash_config_value(h, v);
-        }
+        }),
+        ConfigValue::String(s) => Self::String(s.as_str()),
+        ConfigValue::Array(items) => Self::Array(items.iter().map(Self::from_value).collect()),
+        ConfigValue::Object(obj) => Self::Object(obj.iter().map(|(k, v)| (k.as_str(), Self::from_value(v))).collect()),
       }
     }
   }
-  fn hash_manifest_fields(h: &mut Blake3Hasher, domain: &[u8], key_id: &Blake3Hash, digest: &Blake3Hash, m: &WasmPluginManifest) {
-    h.update(domain).update(key_id.as_bytes()).update(digest.as_bytes()).update_len_prefixed(m.name.as_bytes());
-    for s in [&m.inject, &m.allowed_events, &m.allowed_outbound_hosts, &m.allowed_env, &m.allowed_kv_stores, &m.allowed_variables] {
-      hash_sorted_set(h, s);
-    }
-    hash_opt_str(h, m.fs_root.as_deref());
-    hash_opt_str(h, m.profile.map(|p| p.as_str()));
-    match m.limits.as_ref() {
-      Some(l) => {
-        h.update(&[1]);
-        for v in [
-          l.max_memory_bytes.map(|x| x as u64),
-          l.max_payload_bytes.map(|x| x as u64),
-          l.max_stdio_line_bytes.map(|x| x as u64),
-          l.max_stdio_buffer_bytes.map(|x| x as u64),
-          l.max_subscriptions.map(|x| x as u64),
-          l.max_event_hops.map(u64::from),
-          l.max_routes_per_plugin.map(|x| x as u64),
-          l.max_head_hooks_per_plugin.map(|x| x as u64),
-          l.max_active_timers.map(|x| x as u64),
-          l.min_timer_interval_ms,
-          l.event_queue_capacity.map(|x| x as u64),
-          l.max_concurrent_instances.map(|x| x as u64),
-          l.max_table_elements.map(u64::from),
-          l.max_instances.map(|x| x as u64),
-          l.max_tables.map(|x| x as u64),
-          l.max_memories.map(|x| x as u64),
-          l.init_fuel,
-          l.initial_fuel,
-          l.dispose_fuel,
-          l.epoch_deadline,
-        ] {
-          hash_opt_u64(h, v);
-        }
-      }
-      None => {
-        h.update(&[0]);
-      }
-    }
-    match m.wasi.as_ref() {
-      Some(w) => {
-        let mode = u8::from(matches!(w.stdio_mode, WasmWasiStdioMode::BoundedLogger));
-        h.update(&[1, mode, u8::from(w.allow_stdout), u8::from(w.allow_stderr), u8::from(w.allow_wall_clock), u8::from(w.allow_monotonic_clock)]);
-        hash_opt_u64(h, w.max_stdio_line_bytes.map(|x| x as u64));
-        hash_opt_u64(h, w.max_stdio_buffer_bytes.map(|x| x as u64));
-        let mut env: Vec<_> = w.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        env.sort_unstable_by_key(|(k, _)| *k);
-        h.update(&(env.len() as u64).to_le_bytes());
-        for (k, v) in env {
-          h.update_len_prefixed(k.as_bytes()).update_len_prefixed(v.as_bytes());
-        }
-        h.update(&(w.args.len() as u64).to_le_bytes());
-        for a in &w.args {
-          h.update_len_prefixed(a.as_bytes());
-        }
-      }
-      None => {
-        h.update(&[0]);
-      }
-    }
+
+  #[derive(Serialize)]
+  struct CanonicalConfigFieldSchema<'a> {
+    field_type: WasmConfigFieldType,
+    required: bool,
+    secret: bool,
+    default: Option<CanonicalConfigValue<'a>>,
   }
+
+  #[derive(Serialize)]
+  struct CanonicalConfigSchema<'a> {
+    strict: bool,
+    fields: BTreeMap<&'a str, CanonicalConfigFieldSchema<'a>>,
+  }
+
+  #[derive(Serialize)]
+  struct CanonicalWasi<'a> {
+    stdio_mode: WasmWasiStdioMode,
+    allow_stdout: bool,
+    allow_stderr: bool,
+    allow_wall_clock: bool,
+    allow_monotonic_clock: bool,
+    max_stdio_line_bytes: Option<usize>,
+    max_stdio_buffer_bytes: Option<usize>,
+    env: BTreeMap<&'a str, &'a str>,
+    args: &'a [String],
+  }
+
+  #[derive(Serialize)]
+  struct CanonicalManifestPayload<'a> {
+    key_id: &'a Blake3Hash,
+    digest: &'a Blake3Hash,
+    name: &'a str,
+    inject: BTreeSet<&'a str>,
+    allowed_events: BTreeSet<&'a str>,
+    allowed_outbound_hosts: BTreeSet<&'a str>,
+    allowed_env: BTreeSet<&'a str>,
+    allowed_kv_stores: BTreeSet<&'a str>,
+    allowed_variables: BTreeSet<&'a str>,
+    allowed_provides: BTreeSet<&'a str>,
+    fs_root: Option<&'a str>,
+    profile: Option<WasmResourceProfile>,
+    limits: Option<&'a WasmManifestLimits>,
+    wasi: Option<CanonicalWasi<'a>>,
+    config_schema: Option<CanonicalConfigSchema<'a>>,
+  }
+
   pub fn manifest_signing_payload(key_id: &Blake3Hash, digest: &Blake3Hash, m: &WasmPluginManifest) -> Blake3Hash {
-    let mut h = Blake3Hasher::new();
-    hash_manifest_fields(&mut h, MANIFEST_DOMAIN_V2, key_id, digest, m);
-    match m.config_schema.as_ref() {
-      Some(s) => {
-        h.update(&[1, u8::from(s.strict)]);
-        let mut fs: Vec<_> = s.fields.iter().map(|(k, v)| (k.as_str(), v)).collect();
-        fs.sort_unstable_by_key(|(k, _)| *k);
-        h.update(&(fs.len() as u64).to_le_bytes());
-        for (k, f) in fs {
-          h.update_len_prefixed(k.as_bytes()).update_len_prefixed(f.field_type.as_str().as_bytes()).update(&[u8::from(f.required), u8::from(f.secret)]);
-          match f.default.as_ref() {
-            Some(val) => {
-              h.update(&[1]);
-              hash_config_value(&mut h, val);
-            }
-            None => {
-              h.update(&[0]);
-            }
-          }
-        }
-      }
-      None => {
-        h.update(&[0]);
-      }
+    fn sorted_set(s: &std::collections::HashSet<String>) -> BTreeSet<&str> {
+      s.iter().map(String::as_str).collect()
     }
-    hash_sorted_set(&mut h, &m.allowed_provides);
-    hash_opt_u64(&mut h, m.limits.as_ref().and_then(|l| l.max_provided_services).map(|x| x as u64));
+    let payload = CanonicalManifestPayload {
+      key_id,
+      digest,
+      name: m.name.as_str(),
+      inject: sorted_set(&m.inject),
+      allowed_events: sorted_set(&m.allowed_events),
+      allowed_outbound_hosts: sorted_set(&m.allowed_outbound_hosts),
+      allowed_env: sorted_set(&m.allowed_env),
+      allowed_kv_stores: sorted_set(&m.allowed_kv_stores),
+      allowed_variables: sorted_set(&m.allowed_variables),
+      allowed_provides: sorted_set(&m.allowed_provides),
+      fs_root: m.fs_root.as_deref(),
+      profile: m.profile,
+      limits: m.limits.as_ref(),
+      wasi: m.wasi.as_ref().map(|w| CanonicalWasi {
+        stdio_mode: w.stdio_mode,
+        allow_stdout: w.allow_stdout,
+        allow_stderr: w.allow_stderr,
+        allow_wall_clock: w.allow_wall_clock,
+        allow_monotonic_clock: w.allow_monotonic_clock,
+        max_stdio_line_bytes: w.max_stdio_line_bytes,
+        max_stdio_buffer_bytes: w.max_stdio_buffer_bytes,
+        env: w.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect(),
+        args: w.args.as_slice(),
+      }),
+      config_schema: m.config_schema.as_ref().map(|s| CanonicalConfigSchema {
+        strict: s.strict,
+        fields: s
+          .fields
+          .iter()
+          .map(|(k, f)| {
+            (k.as_str(), CanonicalConfigFieldSchema { field_type: f.field_type, required: f.required, secret: f.secret, default: f.default.as_ref().map(CanonicalConfigValue::from_value) })
+          })
+          .collect(),
+      }),
+    };
+    let encoded = encode_postcard(&payload).expect("canonical manifest payload serializes");
+    let mut h = Blake3Hasher::new();
+    h.update(MANIFEST_DOMAIN_V2).update(&encoded);
     h.finalize()
   }
   fn sign_manifest_with(sk: &MlDsa65SecretKey, wasm: &[u8], m: &WasmPluginManifest, det: bool) -> Result<WasmManifestSignature, WasmHostError> {
@@ -1053,16 +1003,9 @@ pub mod signature {
       return Err(format!("untrusted ML-DSA-65 signing key {key_id}"));
     }
     let sig = MlDsa65Signature::try_from_slice(&ms.signature).map_err(|e| format!("invalid ML-DSA-65 signature: {e}"))?;
-    let p2 = manifest_signing_payload(&key_id, &digest, m);
-    if pk.verify(p2.as_bytes(), &sig, WASM_SIGNATURE_CONTEXT) {
+    let payload = manifest_signing_payload(&key_id, &digest, m);
+    if pk.verify(payload.as_bytes(), &sig, WASM_SIGNATURE_CONTEXT) {
       return Ok(key_id);
-    }
-    if m.config_schema.is_none() && m.allowed_provides.is_empty() && m.limits.as_ref().is_none_or(|l| l.max_provided_services.is_none()) {
-      let mut h = Blake3Hasher::new();
-      hash_manifest_fields(&mut h, MANIFEST_DOMAIN_V1, &key_id, &digest, m);
-      if pk.verify(h.finalize().as_bytes(), &sig, WASM_SIGNATURE_CONTEXT) {
-        return Ok(key_id);
-      }
     }
     Err(format!("ML-DSA-65 signature verification failed for key {key_id}"))
   }
