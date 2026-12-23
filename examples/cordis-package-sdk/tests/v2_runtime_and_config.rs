@@ -1,3 +1,5 @@
+#![cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -584,4 +586,56 @@ fn v2_multiple_handlers_dispatch_in_order_and_allow_reentrant_unsubscribe() {
     log.lock().unwrap().clear();
     harness.dispatch_event_typed("multi:ev", &2u32).unwrap();
     assert_eq!(log.lock().unwrap().as_slice(), &["second"]);
+}
+
+// ── 7. Scratch buffer reuse, shrinkage, and re-entrant event dispatch ──────
+
+#[test]
+fn v2_emit_reuses_and_shrinks_scratch_buffer_across_large_and_small_payloads() {
+    let harness = TestHarness::new();
+
+    // Large payload (> 4 KiB) grows and then shrinks the encode scratch buffer.
+    let large = vec![0xABu8; 8 * 1024];
+    v2::emit("scratch:large", &large).unwrap();
+    let small = vec![0xCDu8; 16];
+    v2::emit("scratch:small", &small).unwrap();
+
+    let large_received: Vec<Vec<u8>> = harness.emitted_events_typed("scratch:large").unwrap();
+    let small_received: Vec<Vec<u8>> = harness.emitted_events_typed("scratch:small").unwrap();
+    assert_eq!(large_received, vec![large]);
+    assert_eq!(small_received, vec![small]);
+}
+
+#[test]
+fn v2_reentrant_dispatch_restores_handler_scratch_for_single_and_multi_handlers() {
+    let harness = TestHarness::new();
+    let trace = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let trace_inner = Arc::clone(&trace);
+    v2::on("reentrant:inner", move |tag: String| {
+        trace_inner.lock().unwrap().push(format!("inner:{tag}"));
+    })
+    .unwrap();
+
+    let trace_outer_a = Arc::clone(&trace);
+    v2::on("reentrant:outer", move |tag: String| {
+        trace_outer_a.lock().unwrap().push(format!("outer_a:{tag}"));
+        let bytes = encode(&tag).unwrap();
+        cordis_package_sdk::runtime::dispatch_event("reentrant:inner", &bytes).unwrap();
+    })
+    .unwrap();
+
+    let trace_outer_b = Arc::clone(&trace);
+    v2::on("reentrant:outer", move |tag: String| {
+        trace_outer_b.lock().unwrap().push(format!("outer_b:{tag}"));
+    })
+    .unwrap();
+
+    harness
+        .dispatch_event_typed("reentrant:outer", &String::from("go"))
+        .unwrap();
+    assert_eq!(
+        trace.lock().unwrap().as_slice(),
+        &["outer_a:go", "inner:go", "outer_b:go"]
+    );
 }

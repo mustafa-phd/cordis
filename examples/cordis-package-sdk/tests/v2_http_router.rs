@@ -1,3 +1,5 @@
+#![cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+
 use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 

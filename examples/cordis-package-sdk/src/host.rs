@@ -1,26 +1,11 @@
 use alloc::string::String;
+#[cfg(not(target_arch = "wasm32"))]
 use alloc::vec::Vec;
 
 #[cfg(target_arch = "wasm32")]
 mod imp {
     use super::*;
-    use crate::codec::encode;
-    use crate::fs::{DirEntry, EntryType, Stats};
     use crate::wit_v2::cordis::plugin;
-
-    pub(crate) fn service_call(
-        service_name: &str,
-        method: &str,
-        _payload: &[u8],
-    ) -> Result<Vec<u8>, String> {
-        Err(alloc::format!(
-            "legacy 0.1.0 service.call({service_name}.{method}) is removed; use cordis:plugin@0.2.0 typed interfaces"
-        ))
-    }
-
-    pub(crate) fn has_service(_service_name: &str) -> bool {
-        false
-    }
 
     pub(crate) fn event_emit(event_name: &str, payload: &[u8]) -> Result<(), String> {
         plugin::events::emit(event_name, payload)
@@ -33,72 +18,6 @@ mod imp {
     pub(crate) fn event_unsubscribe(subscription_id: u64) -> Result<(), String> {
         plugin::events::unsubscribe(subscription_id)
     }
-
-    pub(crate) fn fs_read_file(virtual_path: &str) -> Result<Vec<u8>, String> {
-        plugin::fs::read_file(virtual_path)
-    }
-
-    pub(crate) fn fs_write_file(virtual_path: &str, data: &[u8]) -> Result<(), String> {
-        plugin::fs::write_file(virtual_path, data)
-    }
-
-    fn map_entry_type(et: plugin::fs::EntryType) -> EntryType {
-        match et {
-            plugin::fs::EntryType::File => EntryType::File,
-            plugin::fs::EntryType::Directory => EntryType::Directory,
-            plugin::fs::EntryType::Symlink => EntryType::Symlink,
-            plugin::fs::EntryType::Other => EntryType::Other,
-        }
-    }
-
-    pub(crate) fn fs_stat(virtual_path: &str) -> Result<Vec<u8>, String> {
-        let s = plugin::fs::stat(virtual_path)?;
-        encode(&Stats {
-            entry_type: map_entry_type(s.entry_type),
-            size: s.size,
-            mtime_ms: s.mtime_ms,
-            mode: s.mode,
-            ino: s.ino,
-            dev: s.dev,
-            version: s.version,
-        })
-        .map_err(String::from)
-    }
-
-    pub(crate) fn fs_read_dir(virtual_path: &str) -> Result<Vec<u8>, String> {
-        let entries: Vec<DirEntry> = plugin::fs::read_dir(virtual_path)?
-            .into_iter()
-            .map(|e| DirEntry {
-                name: e.name,
-                entry_type: map_entry_type(e.entry_type),
-            })
-            .collect();
-        encode(&entries).map_err(String::from)
-    }
-
-    pub(crate) fn fs_mkdir(virtual_path: &str, recursive: bool) -> Result<(), String> {
-        plugin::fs::mkdir(virtual_path, recursive)
-    }
-
-    pub(crate) fn fs_remove(
-        virtual_path: &str,
-        recursive: bool,
-        force: bool,
-    ) -> Result<(), String> {
-        plugin::fs::remove(virtual_path, recursive, force)
-    }
-
-    pub(crate) fn fs_rename(from_path: &str, to_path: &str) -> Result<(), String> {
-        plugin::fs::rename(from_path, to_path)
-    }
-
-    pub(crate) fn fs_watch(virtual_path: &str, event_name: &str) -> Result<u64, String> {
-        plugin::fs::watch(virtual_path, event_name)
-    }
-
-    pub(crate) fn fs_unwatch(watch_id: u64) -> Result<(), String> {
-        plugin::fs::unwatch(watch_id)
-    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -108,10 +27,8 @@ mod imp {
     use super::*;
     use crate::ConfigSchema;
     use crate::codec::{GuestError, decode, encode};
-    use crate::fs::{DirEntry, EntryType, Stats};
     use crate::runtime;
     use crate::v2::{self, CordisPluginV2};
-    use alloc::boxed::Box;
     use alloc::format;
     use alloc::string::ToString;
     use core::cell::RefCell;
@@ -119,8 +36,6 @@ mod imp {
     use serde::{Serialize, de::DeserializeOwned};
     use std::rc::Rc;
 
-    pub(crate) type MockServiceFn = Rc<dyn Fn(&str, &[u8]) -> Result<Vec<u8>, String>>;
-    pub(crate) type MockMethodFn = Rc<dyn Fn(&[u8]) -> Result<Vec<u8>, String>>;
     type MockHttpFn = Rc<dyn Fn(&v2::http::HttpRequest) -> Result<v2::http::HttpResponse, String>>;
     type MockSsrFragmentFn = Rc<
         dyn Fn(&v2::ssr::RenderFragmentRequest) -> Result<v2::ssr::RenderFragmentResponse, String>,
@@ -149,17 +64,14 @@ mod imp {
     }
 
     struct MockHostState {
-        services: HashMap<String, MockServiceFn>,
-        service_methods: HashMap<(String, String), MockMethodFn>,
-        registered_services: HashSet<String>,
         emitted: Vec<(String, Vec<u8>)>,
         next_sub_id: u64,
         subscriptions: HashMap<u64, String>,
         next_watch_id: u64,
         watches: HashMap<u64, (String, String)>,
         files: HashMap<String, Vec<u8>>,
-        stats: HashMap<String, Stats>,
-        dirs: HashMap<String, Vec<DirEntry>>,
+        stats: HashMap<String, v2::fs::Stats>,
+        dirs: HashMap<String, Vec<v2::fs::DirEntry>>,
         seeded_dirs: HashSet<String>,
         // v2 capability state (all O(1) hashbrown lookups)
         kv_stores: HashMap<String, HashMap<String, MockKvEntry>>,
@@ -190,9 +102,6 @@ mod imp {
     impl MockHostState {
         fn new() -> Self {
             Self {
-                services: HashMap::new(),
-                service_methods: HashMap::new(),
-                registered_services: HashSet::new(),
                 emitted: Vec::new(),
                 next_sub_id: 1,
                 subscriptions: HashMap::new(),
@@ -233,70 +142,14 @@ mod imp {
         static MOCK_HOST: RefCell<MockHostState> = RefCell::new(MockHostState::new());
     }
 
-    fn to_v2_entry_type(entry_type: EntryType) -> v2::fs::EntryType {
-        match entry_type {
-            EntryType::File => v2::fs::EntryType::File,
-            EntryType::Directory => v2::fs::EntryType::Directory,
-            EntryType::Symlink => v2::fs::EntryType::Symlink,
-            EntryType::Other => v2::fs::EntryType::Other,
-        }
-    }
-
-    fn from_v2_entry_type(entry_type: v2::fs::EntryType) -> EntryType {
-        match entry_type {
-            v2::fs::EntryType::File => EntryType::File,
-            v2::fs::EntryType::Directory => EntryType::Directory,
-            v2::fs::EntryType::Symlink => EntryType::Symlink,
-            v2::fs::EntryType::Other => EntryType::Other,
-        }
-    }
-
-    fn to_v2_stats(stats: Stats) -> v2::fs::Stats {
-        v2::fs::Stats {
-            entry_type: to_v2_entry_type(stats.entry_type),
-            size: stats.size,
-            mtime_ms: stats.mtime_ms,
-            mode: stats.mode,
-            ino: stats.ino,
-            dev: stats.dev,
-            version: stats.version,
-        }
-    }
-
-    fn from_v2_stats(stats: v2::fs::Stats) -> Stats {
-        Stats {
-            entry_type: from_v2_entry_type(stats.entry_type),
-            size: stats.size,
-            mtime_ms: stats.mtime_ms,
-            mode: stats.mode,
-            ino: stats.ino,
-            dev: stats.dev,
-            version: stats.version,
-        }
-    }
-
-    fn to_v2_dir_entry(entry: DirEntry) -> v2::fs::DirEntry {
-        v2::fs::DirEntry {
-            name: entry.name,
-            entry_type: to_v2_entry_type(entry.entry_type),
-        }
-    }
-
-    fn from_v2_dir_entry(entry: v2::fs::DirEntry) -> DirEntry {
-        DirEntry {
-            name: entry.name,
-            entry_type: from_v2_entry_type(entry.entry_type),
-        }
-    }
-
-    fn resolve_stat(state: &MockHostState, virtual_path: &str) -> Result<Stats, String> {
+    fn resolve_stat(state: &MockHostState, virtual_path: &str) -> Result<v2::fs::Stats, String> {
         state
             .stats
             .get(virtual_path)
             .cloned()
             .or_else(|| {
-                state.files.get(virtual_path).map(|bytes| Stats {
-                    entry_type: EntryType::File,
+                state.files.get(virtual_path).map(|bytes| v2::fs::Stats {
+                    entry_type: v2::fs::EntryType::File,
                     size: bytes.len() as u64,
                     mtime_ms: 0,
                     mode: Some(0o644),
@@ -306,8 +159,8 @@ mod imp {
                 })
             })
             .or_else(|| {
-                state.dirs.get(virtual_path).map(|_| Stats {
-                    entry_type: EntryType::Directory,
+                state.dirs.get(virtual_path).map(|_| v2::fs::Stats {
+                    entry_type: v2::fs::EntryType::Directory,
                     size: 0,
                     mtime_ms: 0,
                     mode: Some(0o755),
@@ -322,7 +175,7 @@ mod imp {
     fn resolve_dir_entries(
         state: &MockHostState,
         virtual_path: &str,
-    ) -> Result<Vec<DirEntry>, String> {
+    ) -> Result<Vec<v2::fs::DirEntry>, String> {
         if state.seeded_dirs.contains(virtual_path)
             && let Some(entries) = state.dirs.get(virtual_path)
         {
@@ -340,14 +193,14 @@ mod imp {
             format!("{normalized}/")
         };
 
-        let mut seen: HashMap<String, EntryType> = HashMap::new();
+        let mut seen: HashMap<String, v2::fs::EntryType> = HashMap::new();
         for key in state.dirs.keys() {
             if let Some(rest) = key.strip_prefix(&prefix)
                 && !rest.is_empty()
                 && !rest.contains('/')
                 && rest != "."
             {
-                seen.insert(rest.to_string(), EntryType::Directory);
+                seen.insert(rest.to_string(), v2::fs::EntryType::Directory);
             }
         }
         for key in state.files.keys() {
@@ -355,51 +208,16 @@ mod imp {
                 && !rest.is_empty()
                 && !rest.contains('/')
             {
-                seen.insert(rest.to_string(), EntryType::File);
+                seen.insert(rest.to_string(), v2::fs::EntryType::File);
             }
         }
 
-        let mut entries: Vec<DirEntry> = seen
+        let mut entries: Vec<v2::fs::DirEntry> = seen
             .into_iter()
-            .map(|(name, entry_type)| DirEntry { name, entry_type })
+            .map(|(name, entry_type)| v2::fs::DirEntry { name, entry_type })
             .collect();
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(entries)
-    }
-
-    pub(crate) fn service_call(
-        service_name: &str,
-        method: &str,
-        payload: &[u8],
-    ) -> Result<Vec<u8>, String> {
-        let method_key = (service_name.to_string(), method.to_string());
-        let (method_handler, service_handler, is_registered) = MOCK_HOST.with(|cell| {
-            let state = cell.borrow();
-            (
-                state.service_methods.get(&method_key).cloned(),
-                state.services.get(service_name).cloned(),
-                state.registered_services.contains(service_name),
-            )
-        });
-        if let Some(f) = method_handler {
-            return f(payload);
-        }
-        if let Some(f) = service_handler {
-            return f(method, payload);
-        }
-        if is_registered {
-            Err(format!(
-                "unknown method \"{method}\" on service \"{service_name}\""
-            ))
-        } else {
-            Err(format!(
-                "capability denied: mock service \"{service_name}\" is not registered"
-            ))
-        }
-    }
-
-    pub(crate) fn has_service(service_name: &str) -> bool {
-        MOCK_HOST.with(|cell| cell.borrow().registered_services.contains(service_name))
     }
 
     pub(crate) fn event_emit(event_name: &str, payload: &[u8]) -> Result<(), String> {
@@ -447,8 +265,8 @@ mod imp {
             state.files.insert(virtual_path.to_string(), data.to_vec());
             state.stats.insert(
                 virtual_path.to_string(),
-                Stats {
-                    entry_type: EntryType::File,
+                v2::fs::Stats {
+                    entry_type: v2::fs::EntryType::File,
                     size: data.len() as u64,
                     mtime_ms: 0,
                     mode: Some(0o644),
@@ -461,26 +279,10 @@ mod imp {
         Ok(())
     }
 
-    pub(crate) fn fs_stat(virtual_path: &str) -> Result<Vec<u8>, String> {
-        MOCK_HOST.with(|cell| {
-            let state = cell.borrow();
-            let stats = resolve_stat(&state, virtual_path)?;
-            encode(&stats).map_err(String::from)
-        })
-    }
-
     pub(crate) fn v2_fs_stat(virtual_path: &str) -> Result<v2::fs::Stats, String> {
         MOCK_HOST.with(|cell| {
             let state = cell.borrow();
-            resolve_stat(&state, virtual_path).map(to_v2_stats)
-        })
-    }
-
-    pub(crate) fn fs_read_dir(virtual_path: &str) -> Result<Vec<u8>, String> {
-        MOCK_HOST.with(|cell| {
-            let state = cell.borrow();
-            let entries = resolve_dir_entries(&state, virtual_path)?;
-            encode(&entries).map_err(String::from)
+            resolve_stat(&state, virtual_path)
         })
     }
 
@@ -488,7 +290,6 @@ mod imp {
         MOCK_HOST.with(|cell| {
             let state = cell.borrow();
             resolve_dir_entries(&state, virtual_path)
-                .map(|entries| entries.into_iter().map(to_v2_dir_entry).collect())
         })
     }
 
@@ -497,8 +298,8 @@ mod imp {
         state
             .stats
             .entry(dir_path.to_string())
-            .or_insert_with(|| Stats {
-                entry_type: EntryType::Directory,
+            .or_insert_with(|| v2::fs::Stats {
+                entry_type: v2::fs::EntryType::Directory,
                 size: 0,
                 mtime_ms: 0,
                 mode: Some(0o755),
@@ -594,7 +395,7 @@ mod imp {
                         state.files.insert(format!("{to_prefix}{suffix}"), v);
                     }
                 }
-                let nested_dirs: Vec<(String, Vec<DirEntry>)> = state
+                let nested_dirs: Vec<(String, Vec<v2::fs::DirEntry>)> = state
                     .dirs
                     .extract_if(|k, _| k.starts_with(&from_prefix))
                     .collect();
@@ -612,7 +413,7 @@ mod imp {
                         state.seeded_dirs.insert(format!("{to_prefix}{suffix}"));
                     }
                 }
-                let nested_stats: Vec<(String, Stats)> = state
+                let nested_stats: Vec<(String, v2::fs::Stats)> = state
                     .stats
                     .extract_if(|k, _| k.starts_with(&from_prefix))
                     .collect();
@@ -1176,11 +977,10 @@ mod imp {
         })
     }
 
-    /// Native host test harness for unit-testing Cordis WASM plugins via `cargo test`.
+    /// Native host test harness for unit-testing `cordis:plugin@0.2.0` WASM plugins via `cargo test`.
     ///
     /// Uses thread-local storage so parallel unit tests are completely isolated.
-    /// Dropping [`TestHarness`] clears both mock host state (`0.1.0` and `0.2.0`) and guest
-    /// runtime handlers.
+    /// Dropping [`TestHarness`] clears both mock host state and guest runtime handlers.
     pub struct TestHarness {
         _private: (),
     }
@@ -1205,55 +1005,6 @@ mod imp {
             runtime::reset();
         }
 
-        /// Registers a raw `postcard` mock host service handler (used as a fallback when no
-        /// per-method handler was registered via [`Self::mock_service_typed`]).
-        pub fn mock_service<F>(&self, service_name: &str, handler: F) -> &Self
-        where
-            F: Fn(&str, &[u8]) -> Result<Vec<u8>, String> + 'static,
-        {
-            MOCK_HOST.with(|cell| {
-                let mut state = cell.borrow_mut();
-                state.registered_services.insert(service_name.to_string());
-                state
-                    .services
-                    .insert(service_name.to_string(), Rc::new(handler));
-            });
-            self
-        }
-
-        /// Registers a typed per-method mock host service handler that decodes `Req` with strict
-        /// trailing-byte checking and encodes `Res` with `postcard`.
-        ///
-        /// Multiple calls for different methods on the same `service_name` compose cleanly
-        /// without overwriting previously registered methods.
-        pub fn mock_service_typed<Req, Res, F>(
-            &self,
-            service_name: &str,
-            expected_method: &str,
-            handler: F,
-        ) -> &Self
-        where
-            Req: DeserializeOwned + 'static,
-            Res: Serialize + 'static,
-            F: Fn(Req) -> Result<Res, String> + 'static,
-        {
-            let handler = Box::new(handler);
-            let method_fn: MockMethodFn = Rc::new(move |payload| {
-                let req: Req = decode(payload).map_err(String::from)?;
-                let res = handler(req)?;
-                encode(&res).map_err(String::from)
-            });
-            MOCK_HOST.with(|cell| {
-                let mut state = cell.borrow_mut();
-                state.registered_services.insert(service_name.to_string());
-                state.service_methods.insert(
-                    (service_name.to_string(), expected_method.to_string()),
-                    method_fn,
-                );
-            });
-            self
-        }
-
         /// Seeds a virtual file in the mock filesystem.
         pub fn seed_file(&self, path: &str, data: impl Into<Vec<u8>>) -> &Self {
             let bytes = data.into();
@@ -1266,32 +1017,22 @@ mod imp {
             MOCK_HOST.with(|cell| cell.borrow().files.get(path).cloned())
         }
 
-        /// Seeds explicit [`Stats`] metadata for a virtual path.
-        pub fn seed_stat(&self, path: &str, stats: Stats) -> &Self {
+        /// Seeds explicit `0.2.0` [`v2::fs::Stats`] metadata for a virtual path.
+        pub fn seed_stat_v2(&self, path: &str, stats: v2::fs::Stats) -> &Self {
             MOCK_HOST.with(|cell| {
                 cell.borrow_mut().stats.insert(path.to_string(), stats);
             });
             self
         }
 
-        /// Seeds explicit `0.2.0` [`v2::fs::Stats`] metadata for a virtual path.
-        pub fn seed_stat_v2(&self, path: &str, stats: v2::fs::Stats) -> &Self {
-            self.seed_stat(path, from_v2_stats(stats))
-        }
-
-        /// Seeds directory entries for a virtual directory path.
-        pub fn seed_dir(&self, path: &str, entries: Vec<DirEntry>) -> &Self {
+        /// Seeds `0.2.0` directory entries for a virtual directory path.
+        pub fn seed_dir_v2(&self, path: &str, entries: Vec<v2::fs::DirEntry>) -> &Self {
             MOCK_HOST.with(|cell| {
                 let mut state = cell.borrow_mut();
                 state.dirs.insert(path.to_string(), entries);
                 state.seeded_dirs.insert(path.to_string());
             });
             self
-        }
-
-        /// Seeds `0.2.0` directory entries for a virtual directory path.
-        pub fn seed_dir_v2(&self, path: &str, entries: Vec<v2::fs::DirEntry>) -> &Self {
-            self.seed_dir(path, entries.into_iter().map(from_v2_dir_entry).collect())
         }
 
         /// Returns all `(event_name, raw_payload)` pairs emitted by the guest so far.
@@ -1559,7 +1300,7 @@ mod imp {
             })
         }
 
-        // ── 0.1.0 lifecycle helpers ────────────────────────────────────────
+        // ── Event dispatch helpers ─────────────────────────────────────────
 
         /// Dispatches a synthetic raw `postcard` event to registered guest handlers.
         pub fn dispatch_event(&self, event_name: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
@@ -1574,21 +1315,6 @@ mod imp {
         ) -> Result<Vec<u8>, String> {
             let bytes = encode(value).map_err(String::from)?;
             runtime::dispatch_event(event_name, &bytes)
-        }
-
-        /// Initializes a function-based plugin (`plugin!(Config, apply)`) with a typed config.
-        pub fn init_plugin<C, F>(&self, config: &C, apply: F) -> Result<Vec<u8>, String>
-        where
-            C: Serialize + DeserializeOwned,
-            F: FnOnce(C) -> Result<(), String>,
-        {
-            let bytes = encode(config).map_err(String::from)?;
-            runtime::init_with_config::<C, F>(&bytes, apply)
-        }
-
-        /// Runs all registered `on_dispose` callbacks and clears guest handlers.
-        pub fn dispose_plugin(&self) -> Result<(), String> {
-            runtime::run_disposers()
         }
 
         // ── 0.2.0 CordisPluginV2 lifecycle drivers ─────────────────────────
@@ -1683,17 +1409,15 @@ mod imp {
     }
 }
 
-pub(crate) use imp::{
-    event_emit, event_subscribe, event_unsubscribe, fs_mkdir, fs_read_dir, fs_read_file, fs_remove,
-    fs_rename, fs_stat, fs_unwatch, fs_watch, fs_write_file, has_service, service_call,
-};
+pub(crate) use imp::{event_emit, event_subscribe, event_unsubscribe};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use imp::{
-    v2_env_get, v2_env_list_keys, v2_fs_read_dir, v2_fs_stat, v2_http_request,
-    v2_kv_compare_and_swap, v2_kv_delete, v2_kv_exists, v2_kv_get, v2_kv_get_with_version,
-    v2_kv_increment, v2_kv_list_keys, v2_kv_list_keys_prefix, v2_kv_set, v2_kv_set_with_ttl,
-    v2_logger_log, v2_server_register_route, v2_server_unregister_route, v2_ssr_register_head_hook,
+    fs_mkdir, fs_read_file, fs_remove, fs_rename, fs_unwatch, fs_watch, fs_write_file, v2_env_get,
+    v2_env_list_keys, v2_fs_read_dir, v2_fs_stat, v2_http_request, v2_kv_compare_and_swap,
+    v2_kv_delete, v2_kv_exists, v2_kv_get, v2_kv_get_with_version, v2_kv_increment,
+    v2_kv_list_keys, v2_kv_list_keys_prefix, v2_kv_set, v2_kv_set_with_ttl, v2_logger_log,
+    v2_server_register_route, v2_server_unregister_route, v2_ssr_register_head_hook,
     v2_ssr_register_slot_provider, v2_ssr_render_fragment, v2_ssr_render_template,
     v2_ssr_unregister_head_hook, v2_ssr_unregister_slot_provider, v2_timer_cancel,
     v2_timer_cancel_named, v2_timer_get_named, v2_timer_list_named, v2_timer_pause_named,

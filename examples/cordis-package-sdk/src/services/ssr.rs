@@ -1,17 +1,10 @@
-//! Typed `postcard` client for the `ssr` host service.
+//! Shared `postcard` wire DTO types for the `ssr` host service.
 
 use alloc::borrow::ToOwned;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
-
-#[cfg(feature = "runtime")]
-use super::SERVICE_SSR;
-#[cfg(feature = "runtime")]
-use crate::codec::GuestError;
-#[cfg(feature = "runtime")]
-use crate::runtime::call_service;
 
 /// Escaped head element contributed by a WASM plugin (wire-compatible with `cordis_ssr::HeadElement`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,7 +103,7 @@ pub struct RegisterHeadHookResponse {
 /// Request to unregister a previously registered `<head>` hook (`ssr::unregister_head_hook`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnregisterHeadHookRequest {
-    /// Hook ID returned by [`register_head_hook`].
+    /// Hook ID returned by `v2::ssr::register_head_hook`.
     pub hook_id: u64,
 }
 
@@ -119,67 +112,6 @@ pub struct UnregisterHeadHookRequest {
 pub struct UnregisterHeadHookResponse {
     /// `true` if the hook existed and was removed.
     pub removed: bool,
-}
-
-#[cfg(feature = "runtime")]
-#[doc(hidden)]
-#[derive(Serialize)]
-pub struct RenderFragmentRequestRef<'a> {
-    pub fragment: &'a str,
-    pub path: &'a str,
-    pub props: &'a [u8],
-}
-
-#[cfg(feature = "runtime")]
-#[doc(hidden)]
-#[derive(Serialize)]
-pub struct RegisterHeadHookRequestRef<'a> {
-    pub event_name: &'a str,
-    pub priority: i32,
-}
-
-/// Renders a named SSR fragment with typed `postcard`-encoded `props`.
-#[cfg(feature = "runtime")]
-pub fn render_fragment<P: Serialize + ?Sized>(
-    fragment: &str,
-    path: &str,
-    props: &P,
-) -> Result<RenderFragmentResponse, GuestError> {
-    let props_bytes = crate::codec::encode(props)?;
-    call_service(
-        SERVICE_SSR,
-        "render_fragment",
-        &RenderFragmentRequestRef {
-            fragment,
-            path,
-            props: &props_bytes,
-        },
-    )
-}
-
-/// Registers a `<head>` rendering hook routed to `event_name` with the given `priority`.
-#[cfg(feature = "runtime")]
-pub fn register_head_hook(event_name: &str, priority: i32) -> Result<u64, GuestError> {
-    let resp: RegisterHeadHookResponse = call_service(
-        SERVICE_SSR,
-        "register_head_hook",
-        &RegisterHeadHookRequestRef {
-            event_name,
-            priority,
-        },
-    )?;
-    Ok(resp.hook_id)
-}
-
-/// Unregisters a previously registered `<head>` rendering hook by ID.
-#[cfg(feature = "runtime")]
-pub fn unregister_head_hook(hook_id: u64) -> Result<bool, GuestError> {
-    let resp: UnregisterHeadHookResponse = call_service(
-        SERVICE_SSR,
-        "unregister_head_hook",
-        &UnregisterHeadHookRequest { hook_id },
-    )?;
-    Ok(resp.removed)
 }
 
 /// Dynamic template prop value wire-compatible via `postcard` with
@@ -303,7 +235,7 @@ pub struct RegisterSlotProviderResponse {
 /// Request to unregister a previously registered layout slot provider (`ssr::unregister_slot_provider`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnregisterSlotProviderRequest {
-    /// Slot provider ID returned by [`register_slot_provider`].
+    /// Slot provider ID returned by `v2::ssr::register_slot_provider`.
     pub slot_id: u64,
 }
 
@@ -312,121 +244,4 @@ pub struct UnregisterSlotProviderRequest {
 pub struct UnregisterSlotProviderResponse {
     /// `true` if the slot provider existed and was removed.
     pub removed: bool,
-}
-
-#[cfg(feature = "runtime")]
-#[doc(hidden)]
-#[derive(Serialize)]
-pub struct RenderTemplateRequestRef<'a> {
-    pub template_id: &'a str,
-    pub props: &'a [u8],
-}
-
-#[cfg(feature = "runtime")]
-#[doc(hidden)]
-#[derive(Serialize)]
-pub enum SlotProviderSourceRef<'a> {
-    Text(&'a str),
-    Event(&'a str),
-}
-
-#[cfg(feature = "runtime")]
-#[doc(hidden)]
-#[derive(Serialize)]
-pub struct RegisterSlotProviderRequestRef<'a> {
-    pub slot_name: &'a str,
-    pub source: SlotProviderSourceRef<'a>,
-    pub priority: i32,
-}
-
-#[cfg(feature = "runtime")]
-fn register_slot_provider_ref(
-    slot_name: &str,
-    source: SlotProviderSourceRef<'_>,
-    priority: i32,
-) -> Result<u64, GuestError> {
-    let resp: RegisterSlotProviderResponse = call_service(
-        SERVICE_SSR,
-        "register_slot_provider",
-        &RegisterSlotProviderRequestRef {
-            slot_name,
-            source,
-            priority,
-        },
-    )?;
-    Ok(resp.slot_id)
-}
-
-/// Renders a host-registered template with typed `postcard`-encoded `props`.
-#[cfg(feature = "runtime")]
-pub fn render_template<P: Serialize + ?Sized>(
-    template_id: &str,
-    props: &P,
-) -> Result<RenderTemplateResponse, GuestError> {
-    let props_bytes = crate::codec::encode(props)?;
-    call_service(
-        SERVICE_SSR,
-        "render_template",
-        &RenderTemplateRequestRef {
-            template_id,
-            props: &props_bytes,
-        },
-    )
-}
-
-/// Renders a host-registered template with typed [`TemplateValue`] props encoded via `postcard`.
-///
-/// The wire encoding of `BTreeMap<String, TemplateValue>` is directly compatible with the host's
-/// `HashMap<String, cordis_template::TemplateValue>` decoder in `SsrBridge::set_template_service`.
-#[cfg(feature = "runtime")]
-pub fn render_template_values(
-    template_id: &str,
-    props: &BTreeMap<String, TemplateValue>,
-) -> Result<RenderTemplateResponse, GuestError> {
-    render_template(template_id, props)
-}
-
-/// Registers a named layout slot provider owned by the calling plugin.
-#[cfg(feature = "runtime")]
-pub fn register_slot_provider(
-    slot_name: &str,
-    source: SlotProviderSource,
-    priority: i32,
-) -> Result<u64, GuestError> {
-    let source_ref = match &source {
-        SlotProviderSource::Text(text) => SlotProviderSourceRef::Text(text),
-        SlotProviderSource::Event(event_name) => SlotProviderSourceRef::Event(event_name),
-    };
-    register_slot_provider_ref(slot_name, source_ref, priority)
-}
-
-/// Convenience helper registering a static text layout slot contribution (escaped on host).
-#[cfg(feature = "runtime")]
-pub fn register_slot_text(slot_name: &str, text: &str, priority: i32) -> Result<u64, GuestError> {
-    register_slot_provider_ref(slot_name, SlotProviderSourceRef::Text(text), priority)
-}
-
-/// Convenience helper registering a dynamic event-backed layout slot provider (output escaped on host).
-#[cfg(feature = "runtime")]
-pub fn register_slot_event(
-    slot_name: &str,
-    event_name: &str,
-    priority: i32,
-) -> Result<u64, GuestError> {
-    register_slot_provider_ref(
-        slot_name,
-        SlotProviderSourceRef::Event(event_name),
-        priority,
-    )
-}
-
-/// Unregisters a previously registered layout slot provider by ID.
-#[cfg(feature = "runtime")]
-pub fn unregister_slot_provider(slot_id: u64) -> Result<bool, GuestError> {
-    let resp: UnregisterSlotProviderResponse = call_service(
-        SERVICE_SSR,
-        "unregister_slot_provider",
-        &UnregisterSlotProviderRequest { slot_id },
-    )?;
-    Ok(resp.removed)
 }
