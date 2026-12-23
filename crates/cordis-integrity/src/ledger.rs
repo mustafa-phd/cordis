@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use cordis_core::codec::{decode_postcard_with_seed, encode_postcard};
 use serde::{Deserialize, Serialize, de::DeserializeSeed};
@@ -221,7 +222,7 @@ impl<'de> DeserializeSeed<'de> for BoundedLedgerSeed<'_> {
         let evicted_count: u64 = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
         let anchor_prev_hash: Blake3Hash = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
         let entries = seq.next_element_seed(BoundedEntriesSeed { limits: self.limits, limit_err: self.limit_err })?.ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
-        Ok(IntegrityLedger { entries, max_entries: self.limits.max_entries.max(1), evicted_count, anchor_prev_hash, contiguous_cache: OnceLock::new() })
+        Ok(IntegrityLedger { entries, max_entries: self.limits.max_entries.max(1), evicted_count, anchor_prev_hash, contiguous_cache: OnceLock::new(), verified: AtomicBool::new(false) })
       }
     }
     d.deserialize_tuple(3, V { limits: self.limits, limit_err: self.limit_err })
@@ -234,6 +235,7 @@ pub struct IntegrityLedger {
   evicted_count: u64,
   anchor_prev_hash: Blake3Hash,
   contiguous_cache: OnceLock<Vec<LedgerEntry>>,
+  verified: AtomicBool,
 }
 
 impl Default for IntegrityLedger {
@@ -244,7 +246,14 @@ impl Default for IntegrityLedger {
 
 impl Clone for IntegrityLedger {
   fn clone(&self) -> Self {
-    Self { entries: self.entries.clone(), max_entries: self.max_entries, evicted_count: self.evicted_count, anchor_prev_hash: self.anchor_prev_hash, contiguous_cache: OnceLock::new() }
+    Self {
+      entries: self.entries.clone(),
+      max_entries: self.max_entries,
+      evicted_count: self.evicted_count,
+      anchor_prev_hash: self.anchor_prev_hash,
+      contiguous_cache: OnceLock::new(),
+      verified: AtomicBool::new(self.verified.load(Ordering::Acquire)),
+    }
   }
 }
 
@@ -291,7 +300,7 @@ impl IntegrityLedger {
   }
 
   pub fn with_max_entries(max_entries: usize) -> Self {
-    Self { entries: VecDeque::new(), max_entries: max_entries.max(1), evicted_count: 0, anchor_prev_hash: Blake3Hash::ZERO, contiguous_cache: OnceLock::new() }
+    Self { entries: VecDeque::new(), max_entries: max_entries.max(1), evicted_count: 0, anchor_prev_hash: Blake3Hash::ZERO, contiguous_cache: OnceLock::new(), verified: AtomicBool::new(true) }
   }
 
   pub fn max_entries(&self) -> usize {
@@ -414,7 +423,16 @@ impl IntegrityLedger {
       }
       prev = e.entry_hash;
     }
+    self.verified.store(true, Ordering::Release);
     Ok(())
+  }
+
+  #[cfg(feature = "pqc")]
+  fn ensure_verified(&self) -> Result<(), IntegrityError> {
+    if self.verified.load(Ordering::Acquire) {
+      return Ok(());
+    }
+    self.verify()
   }
 }
 
@@ -470,10 +488,10 @@ mod pqc_ledger {
     }
 
     fn build_cp(&self, sk: &MlDsa65SecretKey, sign: impl FnOnce(&[u8], &[u8]) -> Result<MlDsa65Signature, IntegrityError>) -> Result<LedgerCheckpoint, IntegrityError> {
-      self.verify()?;
+      self.ensure_verified()?;
       let entry_count = self.total_count();
       let head_hash = self.head();
-      let key_id = sk.public_key().key_id();
+      let key_id = sk.key_id();
       let payload = LedgerCheckpoint::signing_payload(LEDGER_CHECKPOINT_VERSION, entry_count, &head_hash, &key_id);
       Ok(LedgerCheckpoint { version: LEDGER_CHECKPOINT_VERSION, entry_count, head_hash, key_id, signature: sign(payload.as_bytes(), LEDGER_CHECKPOINT_CONTEXT)? })
     }
@@ -482,7 +500,6 @@ mod pqc_ledger {
       if cp.version != LEDGER_CHECKPOINT_VERSION {
         return Err(IntegrityError::Serialization(format!("unsupported ledger checkpoint version {}", cp.version)));
       }
-      self.verify()?;
       let actual_count = self.total_count();
       if cp.entry_count != actual_count {
         return Err(IntegrityError::SequenceMismatch { index: self.entries.len(), expected: cp.entry_count, actual: actual_count });
@@ -494,6 +511,7 @@ mod pqc_ledger {
       if cp.key_id != pk.key_id() {
         return Err(IntegrityError::VerificationFailed);
       }
+      self.ensure_verified()?;
       let payload = LedgerCheckpoint::signing_payload(cp.version, cp.entry_count, &cp.head_hash, &cp.key_id);
       pk.verify_strict(payload.as_bytes(), &cp.signature, LEDGER_CHECKPOINT_CONTEXT)
     }
