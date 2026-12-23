@@ -210,7 +210,7 @@ fn wire_publish_delivers_to_wasm_and_raw_listeners_and_skips_when_empty() {
     .events()
     .on::<WasmEvent, _>(
       move |env| {
-        ws.lock().unwrap().push((env.event_name.clone(), env.payload.clone(), env.hops));
+        ws.lock().unwrap().push((env.event_name.clone(), env.payload.to_vec(), env.hops));
         Ok(())
       },
       EventOptions::default(),
@@ -404,7 +404,7 @@ async fn wire_publish_external_typed_and_raw_listeners_deliver_once_without_wasm
     .events()
     .on::<WasmEvent, _>(
       move |env| {
-        ew.lock().unwrap().push((env.event_name.clone(), env.payload.clone(), env.hops));
+        ew.lock().unwrap().push((env.event_name.clone(), env.payload.to_vec(), env.hops));
         Ok(())
       },
       EventOptions::default(),
@@ -423,12 +423,16 @@ async fn wire_publish_external_typed_and_raw_listeners_deliver_once_without_wasm
 
   // Case B: Local WASM subscriber + external on_raw listener only.
   let ext_raw_seen = Arc::new(Mutex::new(Vec::new()));
+  let ext_raw_arcs: Arc<Mutex<Vec<Arc<[u8]>>>> = Arc::new(Mutex::new(Vec::new()));
+  let ext_wasm_arcs: Arc<Mutex<Vec<Arc<[u8]>>>> = Arc::new(Mutex::new(Vec::new()));
+  let erp = Arc::clone(&ext_raw_arcs);
   let er = Arc::clone(&ext_raw_seen);
   let ext_raw_disp = ctx
     .events()
     .on_raw(
       TOPIC,
       move |payload| {
+        erp.lock().unwrap().push(Arc::clone(&payload));
         er.lock().unwrap().push(payload.to_vec());
         Ok(())
       },
@@ -448,12 +452,15 @@ async fn wire_publish_external_typed_and_raw_listeners_deliver_once_without_wasm
   // Case C: Local WASM subscriber + external WasmEvent + external on_raw.
   ext_wasm_seen.lock().unwrap().clear();
   ext_raw_seen.lock().unwrap().clear();
+  ext_raw_arcs.lock().unwrap().clear();
   let ew2 = Arc::clone(&ext_wasm_seen);
+  let ewp = Arc::clone(&ext_wasm_arcs);
   let ext_wasm_disp2 = ctx
     .events()
     .on::<WasmEvent, _>(
       move |env| {
-        ew2.lock().unwrap().push((env.event_name.clone(), env.payload.clone(), env.hops));
+        ewp.lock().unwrap().push(Arc::clone(&env.payload));
+        ew2.lock().unwrap().push((env.event_name.clone(), env.payload.to_vec(), env.hops));
         Ok(())
       },
       EventOptions::default(),
@@ -467,11 +474,18 @@ async fn wire_publish_external_typed_and_raw_listeners_deliver_once_without_wasm
   assert_eq!((t.as_str(), b.as_slice()), (TOPIC, b"case-c".as_slice()));
   assert_eq!(*ext_wasm_seen.lock().unwrap(), vec![(TOPIC.to_owned(), b"case-c".to_vec(), 4)]);
   assert_eq!(*ext_raw_seen.lock().unwrap(), vec![b"case-c".to_vec()]);
+  {
+    let wasm_arcs = ext_wasm_arcs.lock().unwrap();
+    let raw_arcs = ext_raw_arcs.lock().unwrap();
+    assert_eq!(wasm_arcs.len(), 1);
+    assert_eq!(raw_arcs.len(), 1);
+    assert!(Arc::ptr_eq(&wasm_arcs[0], &raw_arcs[0]), "Wire::publish must share one Arc<[u8]> across WasmEvent and raw listeners");
+  }
   tokio::task::yield_now().await;
   assert!(wasm_rx.try_recv().is_err(), "case-c: WASM subscriber must not receive duplicate delivery");
 
   // Case D: Direct host emit::<WasmEvent> and emit_raw still reach the WASM subscriber.
-  ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: TOPIC.to_owned(), payload: b"host-wasm".to_vec(), hops: 0 }).unwrap();
+  ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: TOPIC.to_owned(), payload: Arc::from(b"host-wasm".as_slice()), hops: 0 }).unwrap();
   let (t, b) = tokio::time::timeout(Duration::from_secs(2), wasm_rx.recv()).await.expect("host-wasm delivery").unwrap();
   assert_eq!((t.as_str(), b.as_slice()), (TOPIC, b"host-wasm".as_slice()));
 
@@ -826,11 +840,11 @@ async fn delivers_subscribed_wasm_events_round_trip_and_cleans_up_on_dispose() {
   let handle = observer.latest_handle().expect("plugin handle recorded");
 
   // 1. Non-matching topic must NOT be delivered.
-  ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:other".to_owned(), payload: encode_postcard(&"ignored").unwrap(), hops: 0 }).unwrap();
+  ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:other".to_owned(), payload: Arc::from(encode_postcard(&"ignored").unwrap()), hops: 0 }).unwrap();
 
   // 2. Matching host-emitted event is delivered asynchronously to guest `guest.on-event`.
   let host_payload = encode_postcard(&EchoResponse { reply: "from-host".to_owned(), count: 1 }).unwrap();
-  ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:alpha".to_owned(), payload: host_payload, hops: 0 }).unwrap();
+  ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:alpha".to_owned(), payload: Arc::from(host_payload), hops: 0 }).unwrap();
 
   let (ev_name, ev_bytes) = tokio::time::timeout(Duration::from_secs(2), delivered_rx.recv()).await.expect("timed out waiting for host-emitted event").expect("recorder channel open");
   assert_eq!(ev_name, "topic:alpha");
@@ -850,7 +864,11 @@ async fn delivers_subscribed_wasm_events_round_trip_and_cleans_up_on_dispose() {
   fiber.dispose().await.unwrap();
   ctx
     .events()
-    .emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:alpha".to_owned(), payload: encode_postcard(&EchoResponse { reply: "after-dispose".to_owned(), count: 3 }).unwrap(), hops: 0 })
+    .emit::<WasmEvent>(&WasmEventEnvelope {
+      event_name: "topic:alpha".to_owned(),
+      payload: Arc::from(encode_postcard(&EchoResponse { reply: "after-dispose".to_owned(), count: 3 }).unwrap()),
+      hops: 0,
+    })
     .unwrap();
 
   tokio::task::yield_now().await;
@@ -911,7 +929,7 @@ async fn event_router_uses_single_shared_listener_and_handle_clone_shares_arc_na
   // Only ONE shared "wasm:event" listener is attached on the root context across all plugins.
   assert_eq!(ctx.events().listener_count(WasmEvent::NAME), 1);
 
-  ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:a".to_owned(), payload: vec![1, 2, 3], hops: 0 }).unwrap();
+  ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:a".to_owned(), payload: Arc::from([1u8, 2, 3]), hops: 0 }).unwrap();
 
   tokio::time::timeout(Duration::from_secs(2), async {
     loop {
@@ -1478,7 +1496,7 @@ async fn pooled_event_delivery_reports_task_join_panics_via_observer_and_error_e
   let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
 
-  ctx.events().emit::<WasmEvent>(&cordis_package_wasm::WasmEventEnvelope { event_name: "pool:panic".to_owned(), payload: b"trigger".to_vec(), hops: 0 }).unwrap();
+  ctx.events().emit::<WasmEvent>(&cordis_package_wasm::WasmEventEnvelope { event_name: "pool:panic".to_owned(), payload: Arc::from(b"trigger".as_slice()), hops: 0 }).unwrap();
 
   tokio::time::timeout(Duration::from_secs(3), async {
     loop {
@@ -1502,5 +1520,145 @@ async fn pooled_event_delivery_reports_task_join_panics_via_observer_and_error_e
     assert!(ctx_msgs.iter().any(|m| m.contains("task join error") && m.contains("pooled-panic-plugin")), "expected TaskJoin error in ErrorEvent, got: {ctx_msgs:?}");
   }
 
+  fiber.dispose().await.unwrap();
+}
+
+#[test]
+fn wasm_event_envelope_postcard_wire_matches_legacy_vec_bytes() {
+  use cordis_package_wasm::WasmEventEnvelope;
+
+  #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+  struct LegacyEnvelope {
+    event_name: String,
+    payload: Vec<u8>,
+    hops: u8,
+  }
+
+  let env = WasmEventEnvelope { event_name: "wire:topic".to_owned(), payload: Arc::from(b"binary-payload".as_slice()), hops: 3 };
+  let legacy = LegacyEnvelope { event_name: "wire:topic".to_owned(), payload: b"binary-payload".to_vec(), hops: 3 };
+
+  let env_bytes = cordis_package_wasm::encode_postcard(&env).unwrap();
+  let legacy_bytes = cordis_package_wasm::encode_postcard(&legacy).unwrap();
+  assert_eq!(env_bytes, legacy_bytes, "Arc<[u8]> WasmEventEnvelope must match legacy Vec<u8> postcard bytes");
+
+  let decoded: WasmEventEnvelope = cordis_package_wasm::decode_postcard(&legacy_bytes).unwrap();
+  assert_eq!(decoded, env);
+}
+
+#[test]
+fn resource_limits_rejects_zero_epoch_tick_interval() {
+  use std::time::Duration;
+
+  let limits = WasmResourceLimits { epoch_tick_interval: Some(Duration::ZERO), ..WasmResourceLimits::default() };
+  let err = limits.validate().unwrap_err();
+  assert!(err.to_string().contains("epoch_tick_interval"), "expected epoch_tick_interval validation error, got: {err}");
+
+  let loader_err = WasmPluginLoader::new(limits).err().expect("loader must reject zero epoch_tick_interval");
+  assert!(loader_err.to_string().contains("epoch_tick_interval"), "expected loader rejection for zero epoch_tick_interval, got: {loader_err}");
+}
+
+#[test]
+fn host_and_wire_config_schema_share_exact_wire_representation() {
+  use cordis_package_wasm::wire::config::{ConfigFieldSchema, ConfigFieldType, ConfigSchema, WireConfigValue};
+  use cordis_package_wasm::{WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema};
+  use cordis_spec::ConfigValue;
+
+  let mut wire_schema = ConfigSchema::new().with_strict(true);
+  wire_schema.fields.insert("token".into(), ConfigFieldSchema::required(ConfigFieldType::String).with_secret(true));
+  wire_schema.fields.insert("retries".into(), ConfigFieldSchema::optional(ConfigFieldType::Int).with_default(WireConfigValue::Int(5)));
+
+  let mut host_schema = WasmConfigSchema::new().with_strict(true);
+  host_schema.fields.insert("token".into(), WasmConfigFieldSchema::required(WasmConfigFieldType::String).with_secret(true));
+  host_schema.fields.insert("retries".into(), WasmConfigFieldSchema::optional(WasmConfigFieldType::Int).with_default(ConfigValue::Int(5)));
+
+  let wire_bytes = cordis_package_wasm::encode_postcard(&wire_schema).unwrap();
+  let host_bytes = cordis_package_wasm::encode_postcard(&host_schema).unwrap();
+  assert_eq!(wire_bytes, host_bytes);
+
+  let decoded_host: WasmConfigSchema = cordis_package_wasm::decode_postcard(&wire_bytes).unwrap();
+  assert_eq!(decoded_host, host_schema);
+}
+
+#[tokio::test]
+async fn host_emit_rejects_oversized_payload_from_guest_with_error_and_warn_log() {
+  use cordis_package_wasm::WasmLogLevel;
+  use std::sync::Mutex;
+
+  // Component whose apply() calls host.emit("allowed:topic", 16 bytes) and returns host.emit's
+  // error string (tag=1, ptr, len at retptr 256) directly as apply()'s result<_, string>.
+  let wat = r#"(component
+    (import "cordis:plugin/host@1.0.0" (instance $host
+      (export "emit" (func (param "topic" string) (param "payload" (list u8)) (result (result u32 (error string)))))
+    ))
+    (core module $mem_mod
+      (memory (export "memory") 1)
+      (global $bump (mut i32) (i32.const 4096))
+      (func (export "realloc") (param $old i32) (param $old_sz i32) (param $align i32) (param $new_sz i32) (result i32)
+        (local $p i32)
+        (local.set $p (global.get $bump))
+        (global.set $bump (i32.add (local.get $p) (local.get $new_sz)))
+        (local.get $p))
+    )
+    (core instance $mem_inst (instantiate $mem_mod))
+    (alias core export $mem_inst "memory" (core memory $memory))
+    (alias core export $mem_inst "realloc" (core func $realloc))
+    (alias export $host "emit" (func $host_emit))
+    (core func $core_host_emit (canon lower (func $host_emit) (memory $memory) (realloc $realloc)))
+    (core module $impl_mod
+      (import "env" "memory" (memory 1))
+      (import "env" "host_emit" (func $host_emit (param i32 i32 i32 i32 i32)))
+      (data (i32.const 512) "ev:ok")
+      (data (i32.const 600) "0123456789abcdef")
+      (func (export "apply") (param i32 i32) (result i32)
+        (call $host_emit (i32.const 512) (i32.const 5) (i32.const 600) (i32.const 16) (i32.const 256))
+        (i32.const 256))
+      (func (export "on_event") (param i32 i32 i32 i32) (result i32) (i32.const 0))
+      (func (export "on_call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0))
+      (func (export "dispose"))
+    )
+    (core instance $impl_inst (instantiate $impl_mod
+      (with "env" (instance
+        (export "memory" (memory $memory))
+        (export "host_emit" (func $core_host_emit))
+      ))
+    ))
+    (func $f_apply (param "config" (list u8)) (result (result (error string)))
+      (canon lift (core func $impl_inst "apply") (memory $memory) (realloc $realloc)))
+    (func $f_on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string)))
+      (canon lift (core func $impl_inst "on_event") (memory $memory) (realloc $realloc)))
+    (func $f_on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+      (canon lift (core func $impl_inst "on_call") (memory $memory) (realloc $realloc)))
+    (func $f_dispose (canon lift (core func $impl_inst "dispose")))
+    (instance $guest_inst
+      (export "apply" (func $f_apply))
+      (export "on-event" (func $f_on_event))
+      (export "on-call" (func $f_on_call))
+      (export "dispose" (func $f_dispose))
+    )
+    (export "cordis:plugin/guest@1.0.0" (instance $guest_inst))
+  )"#;
+  let wasm = wat::parse_str(wat).expect("oversized-emit WAT must parse");
+
+  let ctx = Context::new();
+  let logs = Arc::new(Mutex::new(Vec::<(WasmLogLevel, String)>::new()));
+  let logs_cb = Arc::clone(&logs);
+  let limits = WasmResourceLimits { max_payload_bytes: 8, ..WasmResourceLimits::default() };
+  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_events(["ev:ok"]).with_log_sink(Arc::new(move |_plugin, level, msg| {
+    logs_cb.lock().unwrap().push((level, msg.to_owned()));
+  }));
+
+  let comp = loader.into_component(loader.compile_bytes_async("oversized-emit", wasm).await.unwrap(), Inject::empty());
+  let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  let reason = match fiber.settle().await {
+    FiberSnapshot::Failed { reason } => reason,
+    other => panic!("expected Failed fiber snapshot, got: {other:?}"),
+  };
+
+  assert!(reason.contains("16") && reason.contains("8") && reason.contains("payload"), "expected oversized payload error propagated from host.emit, got: {reason}");
+  assert!(
+    logs.lock().unwrap().iter().any(|(lvl, msg)| *lvl == WasmLogLevel::Warn && msg.contains("payload")),
+    "expected Warn log sink entry for oversized emit payload, got: {:?}",
+    logs.lock().unwrap()
+  );
   fiber.dispose().await.unwrap();
 }

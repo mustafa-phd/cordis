@@ -32,9 +32,9 @@ All structured payloads exchanged over `cordis:plugin@1.0.0` use raw **[postcard
   - Empty `config` (`[]`) represents no configuration (`()` / `None`).
   - When the plugin manifest declares a `config_schema`, non-empty `config` bytes must decode as either `ConfigValue` or `Vec<WasmConfigEntry>`.
   - Without a `config_schema`, `config` carries whatever `postcard`-encoded configuration struct the plugin and host agree upon.
-- **`host.emit(topic: string, payload: list<u8>) -> u32`** and **`guest.on-event(topic: string, payload: list<u8>) -> result<_, string>`**
+- **`host.emit(topic: string, payload: list<u8>) -> result<u32, string>`** and **`guest.on-event(topic: string, payload: list<u8>) -> result<_, string>`**
   - `payload` is raw `postcard`-encoded bytes for the event topic (not wrapped in an extra envelope inside the guest ABI).
-  - Events are subject to `allowed_events`, `max_payload_bytes`, and `max_event_hops` (default `8`).
+  - Events are subject to `allowed_events`, `max_payload_bytes`, and `max_event_hops` (default `8`); capability denials, payload overflows, hop-limit exhaustion, missing wire, and publish failures return `Err(string)`, while an authorized emit with zero subscribers returns `Ok(0)`.
 - **`host.call(service: string, method: string, payload: list<u8>) -> result<list<u8>, string>`** and **`guest.on-call(service: string, method: string, payload: list<u8>) -> result<list<u8>, string>`**
   - `payload` and the `Ok(list<u8>)` return value are raw `postcard`-encoded request and response structs for `(service, method)`.
   - Calls are subject to `inject` capability checks, `max_payload_bytes`, re-entrancy cycle detection, and `max_call_duration` wall-clock timeouts (default `30s`).

@@ -855,3 +855,65 @@ async fn fiber_dispose_cancels_in_flight_host_rpc_without_hanging_at_acquire_man
   let call_err = tokio::time::timeout(Duration::from_secs(2), in_flight).await.expect("in-flight call task must finish").unwrap().unwrap_err();
   assert!(call_err.to_string().contains("disposed"), "expected disposed error for cancelled call, got: {call_err}");
 }
+
+#[tokio::test]
+async fn host_emit_fails_closed_for_capability_and_hop_limit_and_returns_ok_zero_for_no_subscribers() {
+  use cordis_package_wasm::WasmLogLevel;
+  use std::sync::Mutex;
+
+  let ctx = Context::new();
+  let wasm = guest_wasm_bytes();
+  let logs = Arc::new(Mutex::new(Vec::<(WasmLogLevel, String)>::new()));
+  let logs_cb = Arc::clone(&logs);
+
+  let loader = WasmPluginLoader::with_profile(WasmResourceProfile::Standard)
+    .unwrap()
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+    .with_allowed_provides(["emit_svc"])
+    .with_allowed_events(["allowed:topic"])
+    .with_log_sink(Arc::new(move |_plugin, level, msg| {
+      logs_cb.lock().unwrap().push((level, msg.to_owned()));
+    }));
+
+  let obs = WasmPluginObserver::new();
+  let comp = loader.into_component_with_observer(loader.compile_bytes_async("emit-fail-closed", wasm.to_vec()).await.unwrap(), Inject::empty(), Some(obs.clone()));
+  let cfg = WasmPluginConfig::from_value(&E2eConfig { service_name: "emit_svc".into(), subscribe_topic: String::new(), greeting: "e".into() }).unwrap();
+  let fiber = ctx.components().use_component_with(comp, Arc::new(cfg), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+  let handle = obs.latest_handle().unwrap();
+
+  // 1. Authorized topic with zero subscribers returns Ok(0).
+  let ok_req = EmitRequest { topic: "allowed:topic".into(), payload: b"hi".to_vec() };
+  let delivered: u32 = handle.call_service_typed("emit_svc", "emit_topic", &ok_req).await.unwrap();
+  assert_eq!(delivered, 0);
+
+  // 2. Unauthorized topic fails closed with Err(String) and emits a warning log.
+  let denied_req = EmitRequest { topic: "forbidden:topic".into(), payload: b"nope".to_vec() };
+  let denied_err = handle.call_service_bytes("emit_svc", "emit_topic", &encode_postcard(&denied_req).unwrap()).await.unwrap_err();
+  assert!(denied_err.to_string().contains("forbidden:topic"), "expected capability denial for forbidden:topic, got: {denied_err}");
+  assert!(logs.lock().unwrap().iter().any(|(lvl, msg)| *lvl == WasmLogLevel::Warn && msg.contains("forbidden:topic")), "expected Warn log sink entry for capability denial");
+  fiber.dispose().await.unwrap();
+
+  // 3. Hop limit exhaustion (max_event_hops = 0) fails closed with Err(String) and emits a warning log.
+  let hop_logs = Arc::new(Mutex::new(Vec::<(WasmLogLevel, String)>::new()));
+  let hop_logs_cb = Arc::clone(&hop_logs);
+  let mut hop_limits = WasmResourceLimits::from_profile(WasmResourceProfile::Standard);
+  hop_limits.max_event_hops = 0;
+  let hop_loader =
+    WasmPluginLoader::new(hop_limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_provides(["hop_svc"]).with_allowed_events(["allowed:topic"]).with_log_sink(Arc::new(
+      move |_plugin, level, msg| {
+        hop_logs_cb.lock().unwrap().push((level, msg.to_owned()));
+      },
+    ));
+  let hop_obs = WasmPluginObserver::new();
+  let hop_comp = hop_loader.into_component_with_observer(hop_loader.compile_bytes_async("emit-hop-limit", wasm.to_vec()).await.unwrap(), Inject::empty(), Some(hop_obs.clone()));
+  let hop_cfg = WasmPluginConfig::from_value(&E2eConfig { service_name: "hop_svc".into(), subscribe_topic: String::new(), greeting: "h".into() }).unwrap();
+  let hop_fiber = ctx.components().use_component_with(hop_comp, Arc::new(hop_cfg), FiberOptions::default()).unwrap();
+  assert_eq!(hop_fiber.settle().await, FiberSnapshot::Active);
+  let hop_handle = hop_obs.latest_handle().unwrap();
+
+  let hop_err = hop_handle.call_service_bytes("hop_svc", "emit_topic", &encode_postcard(&ok_req).unwrap()).await.unwrap_err();
+  assert!(hop_err.to_string().contains("hop limit"), "expected hop limit error, got: {hop_err}");
+  assert!(hop_logs.lock().unwrap().iter().any(|(lvl, msg)| *lvl == WasmLogLevel::Warn && msg.contains("hop limit")), "expected Warn log sink entry for hop limit exhaustion");
+  hop_fiber.dispose().await.unwrap();
+}

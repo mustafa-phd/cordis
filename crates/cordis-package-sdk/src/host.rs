@@ -31,7 +31,7 @@ mod imp {
     host::subscribe(topic)
   }
 
-  pub(crate) fn emit(topic: &str, payload: &[u8]) -> u32 {
+  pub(crate) fn emit(topic: &str, payload: &[u8]) -> Result<u32, String> {
     host::emit(topic, payload)
   }
 
@@ -56,8 +56,8 @@ mod imp {
     Err(String::from(UNSUPPORTED_HOST_MSG))
   }
 
-  pub(crate) fn emit(_topic: &str, _payload: &[u8]) -> u32 {
-    0
+  pub(crate) fn emit(_topic: &str, _payload: &[u8]) -> Result<u32, String> {
+    Err(String::from(UNSUPPORTED_HOST_MSG))
   }
 
   pub(crate) fn provide(_service: &str) -> Result<(), String> {

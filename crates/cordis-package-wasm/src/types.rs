@@ -29,9 +29,8 @@ pub mod abi {
     matches!(trimmed, SERVICE_ENV | SERVICE_FS | SERVICE_HTTP | SERVICE_KV | SERVICE_LOGGER | SERVICE_SERVER | SERVICE_SSR | SERVICE_TIMER | SERVICE_VARIABLES)
       || trimmed.starts_with(RESERVED_INTERNAL_SERVICE_PREFIX)
   }
+  use alloc::sync::Arc;
   use serde::{Deserialize, Serialize, de::DeserializeOwned};
-  #[cfg(not(target_arch = "wasm32"))]
-  use std::sync::Arc;
 
   pub fn encode_postcard<T: Serialize + ?Sized>(v: &T) -> Result<Vec<u8>, WasmHostError> {
     cordis_core::encode_postcard(v).map_err(WasmHostError::from)
@@ -128,10 +127,24 @@ pub mod abi {
     }
   }
 
+  mod arc_bytes_serde {
+    use alloc::sync::Arc;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &Arc<[u8]>, serializer: S) -> Result<S::Ok, S::Error> {
+      bytes.as_ref().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Arc<[u8]>, D::Error> {
+      Vec::<u8>::deserialize(deserializer).map(Arc::from)
+    }
+  }
+
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
   pub struct WasmEventEnvelope {
     pub event_name: String,
-    pub payload: Vec<u8>,
+    #[serde(with = "arc_bytes_serde")]
+    pub payload: Arc<[u8]>,
     #[serde(default)]
     pub hops: u8,
   }
@@ -652,6 +665,12 @@ pub mod limits {
           Some(f) => Some(f),
           None => self.initial_fuel,
         }
+      }
+      pub fn validate(&self) -> Result<(), WasmHostError> {
+        if self.epoch_tick_interval == Some(Duration::ZERO) {
+          return Err(WasmHostError::InvalidManifest("epoch_tick_interval must be greater than zero".into()));
+        }
+        Ok(())
       }
       pub fn build_store_limits(&self) -> StoreLimits {
         StoreLimitsBuilder::new()

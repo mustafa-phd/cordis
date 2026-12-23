@@ -426,7 +426,7 @@ async fn enforces_event_hop_limit_and_prevents_infinite_bounce() {
   // Emit initial event at hop 0:
   // hop 0 -> guest emits hop 1 -> guest emits hop 2 -> guest emits hop 3 -> hop 4 rejected.
   // Total deliveries = 4 (hops 0, 1, 2, 3).
-  ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:bounce".to_owned(), payload: vec![1, 2, 3], hops: 0 }).unwrap();
+  ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:bounce".to_owned(), payload: Arc::from([1u8, 2, 3]), hops: 0 }).unwrap();
 
   tokio::time::timeout(Duration::from_secs(2), async {
     while bounces.load(Ordering::SeqCst) < 4 {
@@ -662,12 +662,12 @@ async fn tracks_event_queue_overflow_drops_via_observer_counter_and_callback() {
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
 
   // Emit 1st event and wait until delivery_task is blocked inside `blocker`.
-  ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:burst".to_owned(), payload: vec![0], hops: 0 }).unwrap();
+  ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:burst".to_owned(), payload: Arc::from([0u8]), hops: 0 }).unwrap();
   tokio::time::timeout(Duration::from_secs(2), entered.notified()).await.expect("delivery task must enter blocker service");
 
   // Emit 8 more events while capacity is 2 -> at least 6 must be dropped without blocking emitter.
   for i in 1..=8u8 {
-    ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:burst".to_owned(), payload: vec![i], hops: 0 }).unwrap();
+    ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:burst".to_owned(), payload: Arc::from([i]), hops: 0 }).unwrap();
   }
 
   assert!(observer.dropped_event_count() >= 6, "expected at least 6 dropped events, got {}", observer.dropped_event_count());
@@ -733,13 +733,13 @@ async fn surfaces_async_delivery_traps_and_guest_errors_while_keeping_plugin_res
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
 
   // 1. GuestError (`payload[0] == 3`)
-  ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:test".to_owned(), payload: vec![3], hops: 0 }).unwrap();
+  ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:test".to_owned(), payload: Arc::from([3u8]), hops: 0 }).unwrap();
   // 2. Unreachable trap (`payload[0] == 1`)
-  ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:test".to_owned(), payload: vec![1], hops: 0 }).unwrap();
+  ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:test".to_owned(), payload: Arc::from([1u8]), hops: 0 }).unwrap();
   // 3. OutOfFuel trap (`payload[0] == 2`)
-  ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:test".to_owned(), payload: vec![2], hops: 0 }).unwrap();
+  ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:test".to_owned(), payload: Arc::from([2u8]), hops: 0 }).unwrap();
   // 4. Subsequent valid event (`payload[0] == 0`) must still be delivered cleanly!
-  ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:test".to_owned(), payload: vec![0], hops: 0 }).unwrap();
+  ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:test".to_owned(), payload: Arc::from([0u8]), hops: 0 }).unwrap();
 
   tokio::time::timeout(Duration::from_secs(3), async {
     loop {
@@ -817,7 +817,7 @@ async fn pooled_plugin_subscriptions_survive_single_slot_trap_and_deduplicate_ac
   // 2. Emit on the host bus after the trap: a fresh replacement slot instantiates,
   //    calls `subscribe("topic:resilient")` in `apply` (deduped in O(1) without hitting
   //    `max_subscriptions: 1`), and delivers the event cleanly.
-  ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:resilient".to_owned(), payload: vec![9, 42], hops: 1 }).unwrap();
+  ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:resilient".to_owned(), payload: Arc::from([9u8, 42]), hops: 1 }).unwrap();
 
   tokio::time::timeout(Duration::from_secs(2), async {
     loop {
@@ -840,7 +840,7 @@ async fn pooled_plugin_subscriptions_survive_single_slot_trap_and_deduplicate_ac
   recorded.lock().unwrap().clear();
 
   // 4. Emit once on `"topic:resilient"` with 2 warm pool slots: MUST deliver exactly ONCE.
-  ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:resilient".to_owned(), payload: vec![9, 99], hops: 1 }).unwrap();
+  ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:resilient".to_owned(), payload: Arc::from([9u8, 99]), hops: 1 }).unwrap();
   tokio::time::timeout(Duration::from_secs(2), async {
     loop {
       let notified = recorded_notify.notified();

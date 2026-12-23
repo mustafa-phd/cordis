@@ -23,8 +23,8 @@ fn non_wasm32_host_stubs_return_expected_errors_and_defaults() {
     log(lvl, "native noop");
   }
 
-  assert_eq!(emit_raw("topic.a", b"payload"), 0);
-  assert_eq!(emit("topic.a", &42u32).unwrap(), 0);
+  assert_eq!(emit_raw("topic.a", b"payload").unwrap_err(), GuestError::Host(UNSUPPORTED_HOST_MSG.to_string()));
+  assert_eq!(emit("topic.a", &42u32).unwrap_err(), GuestError::Host(UNSUPPORTED_HOST_MSG.to_string()));
 
   assert_eq!(on_raw("topic.a", |_| Ok(())).unwrap_err(), GuestError::Host(UNSUPPORTED_HOST_MSG.to_string()));
   assert_eq!(on::<u32, _>("topic.a", |_| Ok(())).unwrap_err(), GuestError::Host(UNSUPPORTED_HOST_MSG.to_string()));
