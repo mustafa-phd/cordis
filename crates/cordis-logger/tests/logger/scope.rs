@@ -306,3 +306,210 @@ fn current_scope_instrument_propagates_to_detached_context_and_preserves_wire_fo
     assert_eq!(parsed["msg"], "detached-work");
   }
 }
+
+fn enter_depth(depth: usize, f: &mut dyn FnMut()) {
+  if depth == 0 {
+    f();
+    return;
+  }
+  let key = format!("k{depth}");
+  let val = format!("v{depth}");
+  with_log_scope([(key, val), ("depth".to_owned(), depth.to_string()), ("secret".to_owned(), format!("s{depth}"))], || {
+    enter_depth(depth - 1, f);
+  });
+}
+
+#[test]
+fn current_scope_shares_arc_pointer_across_repeated_calls_at_depths_1_2_4_8() {
+  for depth in [1usize, 2, 4, 8] {
+    enter_depth(depth, &mut || {
+      let a = LogScope::current();
+      let b = LogScope::current();
+      let c = LogScope::current();
+      assert!(std::ptr::eq(a.fields(), b.fields()), "depth {depth}: repeated LogScope::current must share Arc");
+      assert!(std::ptr::eq(b.fields(), c.fields()), "depth {depth}: repeated LogScope::current must share Arc");
+      assert_eq!(a.fields().get("depth"), Some(&LogValue::from("1")));
+      assert_eq!(a.fields().get(&format!("k{depth}")), Some(&LogValue::from(format!("v{depth}"))));
+      assert_eq!(a.fields().get("k1"), Some(&LogValue::from("v1")));
+    });
+  }
+  assert!(LogScope::current().is_empty());
+}
+
+#[test]
+fn repeated_logs_in_nested_scopes_share_bindings_arc_with_and_without_redaction() {
+  let svc = service_clean();
+  let rec = Arc::new(RecordingExporter::new(ExporterConfig::new().with_default_level(LoggerLevel::Info.as_u8())));
+  svc.register_exporter(Arc::clone(&rec) as _);
+  let logger = svc.logger("nested");
+
+  for depth in [1usize, 2, 4, 8] {
+    enter_depth(depth, &mut || {
+      // Without RedactConfig: repeated logs reuse top cumulative frame Arc.
+      svc.set_redact_config(RedactConfig::default());
+      logger.info(vec!["raw-1".into()]);
+      logger.info(vec!["raw-2".into()]);
+
+      // With RedactConfig (censor): repeated logs reuse cached redacted Arc.
+      svc.set_redact_config(RedactConfig::new(["secret"]).with_censor("[MASK]"));
+      logger.info(vec!["censor-1".into()]);
+      logger.info(vec!["censor-2".into()]);
+
+      // Updating RedactConfig (remove) invalidates cache immediately and caches new Arc.
+      svc.set_redact_config(RedactConfig::new(["secret"]).with_remove(true));
+      logger.info(vec!["remove-1".into()]);
+      logger.info(vec!["remove-2".into()]);
+    });
+  }
+
+  let recs = rec.snapshot();
+  assert_eq!(recs.len(), 4 * 6);
+  for (i, depth) in [1usize, 2, 4, 8].into_iter().enumerate() {
+    let base = i * 6;
+    assert!(Arc::ptr_eq(&recs[base].bindings, &recs[base + 1].bindings), "depth {depth}: raw logs must share Arc");
+    assert_eq!(recs[base].bindings.get("secret"), Some(&LogValue::from("s1")));
+
+    assert!(Arc::ptr_eq(&recs[base + 2].bindings, &recs[base + 3].bindings), "depth {depth}: censored logs must share Arc");
+    assert!(!Arc::ptr_eq(&recs[base].bindings, &recs[base + 2].bindings), "depth {depth}: censored Arc must differ from raw Arc");
+    assert_eq!(recs[base + 2].bindings.get("secret"), Some(&LogValue::from("[MASK]")));
+
+    assert!(Arc::ptr_eq(&recs[base + 4].bindings, &recs[base + 5].bindings), "depth {depth}: removed logs must share Arc");
+    assert!(!Arc::ptr_eq(&recs[base + 2].bindings, &recs[base + 4].bindings), "depth {depth}: remove update must invalidate cache");
+    assert_eq!(recs[base + 4].bindings.get("secret"), None);
+    assert_eq!(recs[base + 4].bindings.get(&format!("k{depth}")), Some(&LogValue::from(format!("v{depth}"))));
+  }
+}
+
+#[test]
+fn child_logger_caches_merged_scope_bindings_and_invalidates_on_all_changes() {
+  use std::collections::BTreeMap;
+
+  let svc = service_clean();
+  let rec = Arc::new(RecordingExporter::new(ExporterConfig::new().with_default_level(LoggerLevel::Info.as_u8())));
+  svc.register_exporter(Arc::clone(&rec) as _);
+
+  let mut child = svc.logger("child").child([("service".to_owned(), LogValue::from("api")), ("token".to_owned(), LogValue::from("child-tok"))]);
+
+  with_log_scope([("request_id", "req-1"), ("scope_secret", "s-1")], || {
+    // Repeated logs in same scope share cached merged Arc.
+    child.info(vec!["s1-a".into()]);
+    child.info(vec!["s1-b".into()]);
+
+    // Entering inner scope invalidates cache; repeated logs in inner scope share new Arc.
+    with_log_scope([("span_id", "sp-1")], || {
+      child.info(vec!["inner-a".into()]);
+      child.info(vec!["inner-b".into()]);
+    });
+
+    // Exiting inner scope invalidates inner cache; outer scope logs see only outer fields.
+    child.info(vec!["back-outer-a".into()]);
+    child.info(vec!["back-outer-b".into()]);
+
+    // Panic unwind inside nested scope invalidates cleanly.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      with_log_scope([("leaked", "yes")], || {
+        child.info(vec!["before-panic".into()]);
+        panic!("child scope panic");
+      });
+    }));
+    child.info(vec!["after-panic".into()]);
+
+    // Mutating Logger.bindings invalidates cache immediately (even across drop/realloc).
+    child.bindings = Arc::new(BTreeMap::from([("service".to_owned(), LogValue::from("api-v2")), ("token".to_owned(), LogValue::from("child-tok-2"))]));
+    child.info(vec!["mutated-a".into()]);
+    child.info(vec!["mutated-b".into()]);
+
+    // Updating RedactConfig invalidates cache immediately.
+    svc.set_redact_config(RedactConfig::new(["token", "scope_secret"]).with_censor("***"));
+    child.info(vec!["redacted-a".into()]);
+    child.info(vec!["redacted-b".into()]);
+  });
+
+  // Exiting outer scope restores static redacted bindings without scope fields.
+  child.info(vec!["outside-a".into()]);
+  child.info(vec!["outside-b".into()]);
+
+  let recs = rec.snapshot();
+  assert_eq!(recs.len(), 14);
+
+  // 0,1: outer scope
+  assert!(Arc::ptr_eq(&recs[0].bindings, &recs[1].bindings));
+  assert_eq!(recs[0].bindings.get("service"), Some(&LogValue::from("api")));
+  assert_eq!(recs[0].bindings.get("request_id"), Some(&LogValue::from("req-1")));
+
+  // 2,3: inner scope
+  assert!(Arc::ptr_eq(&recs[2].bindings, &recs[3].bindings));
+  assert!(!Arc::ptr_eq(&recs[0].bindings, &recs[2].bindings));
+  assert_eq!(recs[2].bindings.get("span_id"), Some(&LogValue::from("sp-1")));
+
+  // 4,5: back to outer scope
+  assert!(Arc::ptr_eq(&recs[4].bindings, &recs[5].bindings));
+  assert!(!Arc::ptr_eq(&recs[2].bindings, &recs[4].bindings));
+  assert_eq!(recs[4].bindings.get("span_id"), None);
+
+  // 6: before panic, 7: after panic
+  assert_eq!(recs[6].bindings.get("leaked"), Some(&LogValue::from("yes")));
+  assert_eq!(recs[7].bindings.get("leaked"), None);
+  assert!(!Arc::ptr_eq(&recs[6].bindings, &recs[7].bindings));
+
+  // 8,9: after Logger.bindings mutation
+  assert!(Arc::ptr_eq(&recs[8].bindings, &recs[9].bindings));
+  assert!(!Arc::ptr_eq(&recs[7].bindings, &recs[8].bindings));
+  assert_eq!(recs[8].bindings.get("service"), Some(&LogValue::from("api-v2")));
+  assert_eq!(recs[8].bindings.get("token"), Some(&LogValue::from("child-tok-2")));
+
+  // 10,11: after set_redact_config
+  assert!(Arc::ptr_eq(&recs[10].bindings, &recs[11].bindings));
+  assert!(!Arc::ptr_eq(&recs[8].bindings, &recs[10].bindings));
+  assert_eq!(recs[10].bindings.get("token"), Some(&LogValue::from("***")));
+  assert_eq!(recs[10].bindings.get("scope_secret"), Some(&LogValue::from("***")));
+
+  // 12,13: outside all scopes
+  assert!(Arc::ptr_eq(&recs[12].bindings, &recs[13].bindings));
+  assert!(!Arc::ptr_eq(&recs[10].bindings, &recs[12].bindings));
+  assert_eq!(recs[12].bindings.get("request_id"), None);
+  assert_eq!(recs[12].bindings.get("token"), Some(&LogValue::from("***")));
+}
+
+#[test]
+fn two_logger_services_with_matching_redact_gen_isolate_cached_scope_redaction() {
+  let svc_a = service_clean();
+  let svc_b = service_clean();
+  let rec_a = Arc::new(RecordingExporter::new(ExporterConfig::new().with_default_level(LoggerLevel::Info.as_u8())));
+  let rec_b = Arc::new(RecordingExporter::new(ExporterConfig::new().with_default_level(LoggerLevel::Info.as_u8())));
+  svc_a.register_exporter(Arc::clone(&rec_a) as _);
+  svc_b.register_exporter(Arc::clone(&rec_b) as _);
+
+  // Both services call set_redact_config once, so both have identical redact_gen == 1.
+  svc_a.set_redact_config(RedactConfig::new(["secret_a"]).with_censor("[A]"));
+  svc_b.set_redact_config(RedactConfig::new(["secret_b"]).with_remove(true));
+
+  let log_a = svc_a.logger("svc_a");
+  let log_b = svc_b.logger("svc_b");
+
+  with_log_scope([("secret_a", "val-a"), ("secret_b", "val-b"), ("shared", "ok")], || {
+    log_a.info(vec!["a1".into()]);
+    log_b.info(vec!["b1".into()]);
+    log_a.info(vec!["a2".into()]);
+    log_b.info(vec!["b2".into()]);
+  });
+
+  let recs_a = rec_a.snapshot();
+  let recs_b = rec_b.snapshot();
+  assert_eq!(recs_a.len(), 2);
+  assert_eq!(recs_b.len(), 2);
+
+  // Service A censored secret_a and kept secret_b raw, reusing its own Arc across interleaved calls.
+  assert!(Arc::ptr_eq(&recs_a[0].bindings, &recs_a[1].bindings));
+  assert_eq!(recs_a[0].bindings.get("secret_a"), Some(&LogValue::from("[A]")));
+  assert_eq!(recs_a[0].bindings.get("secret_b"), Some(&LogValue::from("val-b")));
+  assert_eq!(recs_a[0].bindings.get("shared"), Some(&LogValue::from("ok")));
+
+  // Service B removed secret_b and kept secret_a raw, reusing its own Arc across interleaved calls.
+  assert!(Arc::ptr_eq(&recs_b[0].bindings, &recs_b[1].bindings));
+  assert_eq!(recs_b[0].bindings.get("secret_a"), Some(&LogValue::from("val-a")));
+  assert_eq!(recs_b[0].bindings.get("secret_b"), None);
+  assert_eq!(recs_b[0].bindings.get("shared"), Some(&LogValue::from("ok")));
+
+  assert!(!Arc::ptr_eq(&recs_a[0].bindings, &recs_b[0].bindings));
+}
