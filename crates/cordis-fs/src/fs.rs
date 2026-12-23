@@ -8,9 +8,12 @@ use cordis_core::{
   lock::{lock, read, write},
   sleep_ms,
 };
-use futures_util::{Stream, StreamExt, stream};
+use futures_util::{
+  Stream, StreamExt,
+  stream::{self, BoxStream},
+};
 use std::{
-  collections::{BTreeMap, HashMap},
+  collections::{BTreeMap, HashMap, HashSet, VecDeque},
   future::Future,
   ops::Bound,
   path::PathBuf,
@@ -195,6 +198,27 @@ pub mod entry {
     pub fn entry_type(&self) -> EntryType {
       self.entry_type
     }
+  }
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+  pub struct WalkOptions {
+    pub min_depth: usize,
+    pub max_depth: Option<usize>,
+    pub follow_symlinks: bool,
+    pub include_dirs: bool,
+    pub max_entries: Option<usize>,
+    pub exclude: Vec<String>,
+  }
+  impl Default for WalkOptions {
+    fn default() -> Self {
+      Self { min_depth: 0, max_depth: None, follow_symlinks: false, include_dirs: true, max_entries: None, exclude: Vec::new() }
+    }
+  }
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+  pub struct WalkEntry {
+    pub url: Url,
+    pub relative_path: String,
+    pub entry_type: EntryType,
+    pub depth: usize,
   }
   pub fn now_millis() -> i64 {
     #[cfg(not(target_arch = "wasm32"))]
@@ -1902,8 +1926,9 @@ pub mod filter {
   }
 }
 
-use entry::{EntryType, MkdirOptions, ReadOptions, ReaddirEntry, RemoveOptions, ResolveAndStatResult, StatOptions, Stats, VersionedText, WriteOptions, WriteResult};
+use entry::{EntryType, MkdirOptions, ReadOptions, ReaddirEntry, RemoveOptions, ResolveAndStatResult, StatOptions, Stats, VersionedText, WalkEntry, WalkOptions, WriteOptions, WriteResult};
 use error::{FsError, FsErrorCode, FsResult, fserr};
+use glob::GlobMatcher;
 use intercept::{FsIntercept, FsPermissionSet, FsPolicy};
 use path::{PathInput, append_encoded_segments, assert_location, clamp_range, ensure_trailing_slash, is_hierarchical, is_trailing_dir, normalize_prefix, resolve_path, split_parent_leaf};
 use provider::{BoxFuture, ByteStream, FsProvider, RangeCapability, ReadResult, SupportedOps, bytes_stream, collect_stream};
@@ -2238,6 +2263,153 @@ async fn check_ver(prov: &dyn FsProvider, pref: &str, dest: &Url, exp: Option<&s
   };
   match_version(dest, stat_opt(dest, prov, follow).await?.as_ref(), exp, pref)
 }
+struct WalkDirFrame {
+  url: Url,
+  rel_prefix: String,
+  depth: usize,
+}
+struct WalkState {
+  fs: Fs,
+  opts: WalkOptions,
+  exclude: Option<GlobMatcher>,
+  matcher: Option<GlobMatcher>,
+  stack: Vec<WalkDirFrame>,
+  frame_dirs: Vec<WalkDirFrame>,
+  pending: VecDeque<(Url, String, EntryType, usize)>,
+  visited: HashSet<Url>,
+  yielded: usize,
+  init_root: Option<Url>,
+  done: bool,
+}
+impl WalkState {
+  fn is_excluded(&self, rel: &str, is_dir: bool) -> bool {
+    self.exclude.as_ref().is_some_and(|ex| ex.is_match(rel) || (is_dir && ex.is_match(&format!("{rel}/"))))
+  }
+  fn permits_read(&self, url: &Url) -> bool {
+    self.fs.policy().is_none_or(|p| p.permits(url, FsPermissionSet::READ))
+  }
+  fn push_dir(&mut self, mut url: Url, rel: String, depth: usize) {
+    if self.opts.max_depth.is_none_or(|m| depth < m) {
+      ensure_trailing_slash(&mut url);
+      self.frame_dirs.push(WalkDirFrame { url, rel_prefix: rel, depth: depth + 1 });
+    }
+  }
+  async fn next_item(&mut self) -> Option<FsResult<WalkEntry>> {
+    if self.done || self.opts.max_entries.is_some_and(|m| self.yielded >= m) {
+      self.done = true;
+      return None;
+    }
+    if let Some(root_url) = self.init_root.take() {
+      if let Err(e) = self.fs.check_policy(&root_url, FsPermissionSet::READ, "walk") {
+        self.done = true;
+        return Some(Err(e));
+      }
+      if self.opts.max_depth == Some(0) {
+        self.done = true;
+        return None;
+      }
+      if self.opts.follow_symlinks {
+        match self.fs.realpath(&root_url).await {
+          Ok(mut canon) => {
+            ensure_trailing_slash(&mut canon);
+            self.visited.insert(canon);
+          }
+          Err(e) => {
+            self.done = true;
+            return Some(Err(e));
+          }
+        }
+      }
+      self.stack.push(WalkDirFrame { url: root_url, rel_prefix: String::new(), depth: 1 });
+    }
+    loop {
+      if let Some((url, rel, raw_type, depth)) = self.pending.pop_front() {
+        let is_dir = raw_type == EntryType::Directory;
+        if self.is_excluded(&rel, is_dir) || !self.permits_read(&url) {
+          continue;
+        }
+        let entry_type = match raw_type {
+          EntryType::Directory => {
+            if self.opts.follow_symlinks {
+              match self.fs.realpath(&url).await {
+                Ok(mut canon) => {
+                  ensure_trailing_slash(&mut canon);
+                  if !self.permits_read(&canon) || !self.visited.insert(canon) {
+                    continue;
+                  }
+                }
+                Err(e) if e.code == FsErrorCode::InterceptDenied => continue,
+                Err(e) => return Some(Err(e)),
+              }
+            }
+            self.push_dir(url.clone(), rel.clone(), depth);
+            EntryType::Directory
+          }
+          EntryType::Symlink if self.opts.follow_symlinks => match self.fs.realpath(&url).await {
+            Ok(mut canon) => {
+              if !self.permits_read(&canon) {
+                continue;
+              }
+              match self.fs.stat(&canon, StatOptions { follow: true }).await {
+                Ok(st) if st.entry_type == EntryType::Directory => {
+                  if self.is_excluded(&rel, true) {
+                    continue;
+                  }
+                  ensure_trailing_slash(&mut canon);
+                  if !self.permits_read(&canon) || !self.visited.insert(canon) {
+                    continue;
+                  }
+                  self.push_dir(url.clone(), rel.clone(), depth);
+                  EntryType::Directory
+                }
+                Ok(st) => st.entry_type,
+                Err(e) if e.code == FsErrorCode::InterceptDenied => continue,
+                Err(e) if e.code == FsErrorCode::NotFound => EntryType::Symlink,
+                Err(e) => return Some(Err(e)),
+              }
+            }
+            Err(e) if e.code == FsErrorCode::InterceptDenied => continue,
+            Err(e) if e.code == FsErrorCode::NotFound => EntryType::Symlink,
+            Err(e) => return Some(Err(e)),
+          },
+          other => other,
+        };
+        if depth >= self.opts.min_depth && (entry_type != EntryType::Directory || self.opts.include_dirs) && self.matcher.as_ref().is_none_or(|m| m.is_match(&rel)) {
+          self.yielded += 1;
+          return Some(Ok(WalkEntry { url, relative_path: rel, entry_type, depth }));
+        }
+        continue;
+      }
+      if !self.frame_dirs.is_empty() {
+        self.stack.extend(self.frame_dirs.drain(..).rev());
+      }
+      let frame = self.stack.pop()?;
+      if !self.permits_read(&frame.url) {
+        continue;
+      }
+      let mut entries = match self.fs.readdir(&frame.url).await {
+        Ok(e) => e,
+        Err(e) if e.code == FsErrorCode::InterceptDenied => continue,
+        Err(e) => return Some(Err(e)),
+      };
+      entries.sort_by(|a, b| a.name.cmp(&b.name));
+      for ent in entries {
+        let child_url = match resolve_path([ent.name.as_str()], Some(&frame.url)) {
+          Ok(u) => u,
+          Err(e) => return Some(Err(e)),
+        };
+        let rel = if frame.rel_prefix.is_empty() { ent.name } else { format!("{}/{}", frame.rel_prefix, ent.name) };
+        self.pending.push_back((child_url, rel, ent.entry_type, frame.depth));
+      }
+    }
+  }
+}
+fn err_stream(err: FsError) -> BoxStream<'static, FsResult<WalkEntry>> {
+  Box::pin(stream::once(async move { Err(err) }))
+}
+fn compile_glob(patterns: &[String]) -> FsResult<GlobMatcher> {
+  GlobMatcher::try_new(patterns).map_err(|e| FsError::invalid_path(None, format!("invalid glob pattern: {e}")).with_cause(e))
+}
 
 impl Fs {
   fn new_with_base(base_url: Option<Url>) -> Self {
@@ -2469,6 +2641,57 @@ impl Fs {
       out.push(ReaddirEntry { name: e.name, entry_type: e.entry_type });
     }
     Ok(out)
+  }
+  fn walk_stream(&self, root: PathInput, matcher: Option<GlobMatcher>, empty_glob: bool, opts: WalkOptions) -> BoxStream<'static, FsResult<WalkEntry>> {
+    let mut root_url = match self.resolve(root) {
+      Ok(u) => u,
+      Err(e) => return err_stream(e),
+    };
+    if !is_hierarchical(&root_url) {
+      return err_stream(fserr(FsErrorCode::InvalidPath, &root_url, format!("non-hierarchical {root_url}")));
+    }
+    ensure_trailing_slash(&mut root_url);
+    let exclude = if opts.exclude.is_empty() {
+      None
+    } else {
+      match compile_glob(&opts.exclude) {
+        Ok(m) => Some(m),
+        Err(e) => return err_stream(e),
+      }
+    };
+    if empty_glob {
+      return match self.check_policy(&root_url, FsPermissionSet::READ, "glob") {
+        Ok(()) => Box::pin(stream::empty()),
+        Err(e) => err_stream(e),
+      };
+    }
+    let state = WalkState {
+      fs: self.clone(),
+      opts,
+      exclude,
+      matcher,
+      stack: Vec::new(),
+      frame_dirs: Vec::new(),
+      pending: VecDeque::new(),
+      visited: HashSet::new(),
+      yielded: 0,
+      init_root: Some(root_url),
+      done: false,
+    };
+    Box::pin(stream::unfold(state, |mut st| async move { st.next_item().await.map(|item| (item, st)) }))
+  }
+  pub fn walk(&self, root: impl Into<PathInput>, opts: WalkOptions) -> BoxStream<'static, FsResult<WalkEntry>> {
+    self.walk_stream(root.into(), None, false, opts)
+  }
+  pub fn glob(&self, root: impl Into<PathInput>, patterns: &[String], opts: WalkOptions) -> BoxStream<'static, FsResult<WalkEntry>> {
+    if patterns.is_empty() {
+      return self.walk_stream(root.into(), None, true, opts);
+    }
+    let matcher = match compile_glob(patterns) {
+      Ok(m) => m,
+      Err(e) => return err_stream(e),
+    };
+    self.walk_stream(root.into(), Some(matcher), false, opts)
   }
   pub async fn realpath(&self, p: impl Into<PathInput>) -> FsResult<Url> {
     let u = self.resolve(p)?;
