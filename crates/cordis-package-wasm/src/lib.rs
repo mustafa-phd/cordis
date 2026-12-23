@@ -64,19 +64,13 @@ pub use abi::*;
 #[cfg(feature = "host")]
 pub use error::{WasmErrorContext, WasmHostError, WasmLifecycleStage, WasmTrapKind};
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
-pub use host::{
-  CapabilitySource, OutboundHostMatcher, WasmCapabilitySet, WasmEvent, WasmRpcCallerContext, WasmRpcContextHandler, WasmRpcHandler, WasmRpcService, WasmStoreState, Wire, format_capability_denial,
-  format_capability_denial_with_source,
-};
+pub use host::*;
 #[cfg(feature = "host")]
 pub use limits::WasmResourceProfile;
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 pub use limits::*;
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
-pub use loader::{
-  CompiledWasmPlugin, FORBIDDEN_NATIVE_EXTENSIONS, WasmAllocatorMetricsSnapshot, WasmEventDropHook, WasmLoaderMetricsSnapshot, WasmPluginErrorHook, WasmPluginHandle, WasmPluginHandleSlot,
-  WasmPluginHealth, WasmPluginLoader, WasmPluginMetricsSnapshot, WasmPluginObserver, WasmPoolMetrics, WasmSignatureVerifier, sha256_bytes, sha256_hex, validate_wasm_component_header,
-};
+pub use loader::*;
 #[cfg(feature = "host")]
 pub use manifest::*;
 #[cfg(feature = "host")]

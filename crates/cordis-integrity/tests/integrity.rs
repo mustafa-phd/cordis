@@ -197,6 +197,7 @@ fn ledger_checkpoint_sign_verify_roundtrip_and_attack_rejection() {
 
   // 3. Wrong public key.
   assert!(matches!(ledger.verify_checkpoint(&decoded, wrong_kp.public_key()), Err(IntegrityError::VerificationFailed)));
+  assert!(matches!(decoded.verify_signature(wrong_kp.public_key()), Err(IntegrityError::VerificationFailed)));
 
   // 4. Tampered signature bytes.
   let mut bad_sig_cp = decoded.clone();
@@ -204,6 +205,7 @@ fn ledger_checkpoint_sign_verify_roundtrip_and_attack_rejection() {
   sig_bytes[0] ^= 0x80;
   bad_sig_cp.signature = MlDsa65Signature::from_bytes(sig_bytes);
   assert!(matches!(ledger.verify_checkpoint(&bad_sig_cp, kp.public_key()), Err(IntegrityError::VerificationFailed)));
+  assert!(matches!(bad_sig_cp.verify_signature(kp.public_key()), Err(IntegrityError::VerificationFailed)));
 
   // 5. Reject trailing postcard bytes.
   let mut with_trailing = wire.clone();
@@ -223,6 +225,10 @@ fn ledger_checkpoint_sign_verify_roundtrip_and_attack_rejection() {
   ));
   assert!(matches!(
     ledger.verify_checkpoint(&future_cp, kp.public_key()),
+    Err(IntegrityError::Serialization(msg)) if msg.contains("unsupported ledger checkpoint version")
+  ));
+  assert!(matches!(
+    future_cp.verify_signature(kp.public_key()),
     Err(IntegrityError::Serialization(msg)) if msg.contains("unsupported ledger checkpoint version")
   ));
 

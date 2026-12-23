@@ -400,10 +400,9 @@ mod host_abi_and_ledger {
   use cordis_core::{Context, FiberOptions, FiberState, Inject};
   use cordis_integrity::{MlDsa65Keypair, blake3_hash};
   use cordis_package_wasm::{
-    WasmHostError, WasmManifestSignature, WasmPluginAbiVersion, WasmPluginConfig, WasmPluginLoader, WasmPluginManifest, WasmSignatureEnvelope, WasmTrustPolicy, WasmTrustStore, encode_postcard,
+    WasmHostError, WasmManifestSignature, WasmPluginAbiVersion, WasmPluginConfig, WasmPluginLoader, WasmPluginManifest, WasmSignatureEnvelope, WasmTrustPolicy, WasmTrustStore,
     ml_dsa_65_signature_verifier, sign_manifest_ml_dsa_65_signature,
   };
-  use serde::{Deserialize, Serialize};
   use std::sync::Arc;
 
   fn v1_byte_bus_component_wat(host_import: &str) -> String {
@@ -521,14 +520,7 @@ mod host_abi_and_ledger {
     assert!(msg.contains("cordis:plugin/events@0.2.0") || msg.contains("import") || msg.contains("ABI"), "expected clear import/ABI error, got: {msg}");
   }
 
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  struct RevTag {
-    rev: u32,
-  }
-
-  fn build_plugin(rev: u32) -> Vec<u8> {
-    common::build_static_plugin_wasm(&encode_postcard(&RevTag { rev }).unwrap(), &[])
-  }
+  use crate::common::build_plugin;
 
   fn sign_manifest_inline(kp: &MlDsa65Keypair, wasm_bytes: &[u8], manifest: &WasmPluginManifest) -> WasmManifestSignature {
     sign_manifest_ml_dsa_65_signature(kp.secret_key(), wasm_bytes, manifest).unwrap()

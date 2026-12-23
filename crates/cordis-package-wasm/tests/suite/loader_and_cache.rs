@@ -6,8 +6,7 @@ use cordis_package_wasm::limits::{DEFAULT_DISK_CACHE_CLEANUP_INTERVAL, DEFAULT_D
 use cordis_package_wasm::loader::*;
 use cordis_package_wasm::manifest::WasmPluginManifest;
 use cordis_package_wasm::signature::{WasmSignatureEnvelope, WasmTrustPolicy, WasmTrustStore};
-use cordis_package_wasm::{WasmLogLevel, WasmLogSink, WasmPluginObserver, WasmRpcService, WasmTrapKind, encode_postcard};
-use serde::{Deserialize, Serialize};
+use cordis_package_wasm::{WasmLogLevel, WasmLogSink, WasmPluginObserver, WasmRpcService, WasmTrapKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1156,14 +1155,7 @@ async fn pooled_call_nested_and_reentrant_fiber_stack_tracks_inline_and_spilled_
   }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct RevTag {
-  rev: u32,
-}
-
-fn build_plugin(rev: u32) -> Vec<u8> {
-  common::build_static_plugin_wasm(&encode_postcard(&RevTag { rev }).unwrap(), &[])
-}
+use crate::common::build_plugin;
 
 fn collect_files_recursively(root: &Path) -> Vec<PathBuf> {
   let mut files = Vec::new();
@@ -1767,7 +1759,7 @@ async fn trap_and_timeout_recovery_replenish_idle_slots_asynchronously_without_e
       Arc::new(WasmRpcService::new("work-gate", move |_method, payload| {
         Box::pin(async move {
           if payload.first() == Some(&b'S') {
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            std::future::pending::<()>().await;
           }
           Ok(payload)
         })
@@ -1801,12 +1793,16 @@ async fn trap_and_timeout_recovery_replenish_idle_slots_asynchronously_without_e
     async move {
       tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-          if apply_count.load(Ordering::SeqCst) >= expected_applies && handle.pool_metrics().idle_instances == MIN_IDLE && handle.pool_metrics().active_instances == 0 {
+          let notified = apply_notify.notified();
+          let count = apply_count.load(Ordering::SeqCst);
+          let metrics = handle.pool_metrics();
+          if count >= expected_applies && metrics.idle_instances == MIN_IDLE && metrics.active_instances == 0 {
             break;
           }
-          tokio::select! {
-            _ = apply_notify.notified() => {}
-            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+          if count < expected_applies {
+            notified.await;
+          } else {
+            tokio::task::yield_now().await;
           }
         }
       })
