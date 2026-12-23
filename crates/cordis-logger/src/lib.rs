@@ -644,7 +644,12 @@ impl LoggerService {
         let cur_cap = self.inner.buffer_cap.load(Ordering::Acquire);
         if cur_cap > 0 {
           let shard_cap = cur_cap.div_ceil(BUFFER_SHARDS);
-          buf.push_back(m);
+          if buf.back().is_none_or(|last| m.sn >= last.sn) {
+            buf.push_back(m);
+          } else if buf.len() < shard_cap || buf.front().is_none_or(|first| m.sn > first.sn) {
+            let idx = buf.partition_point(|entry| entry.sn < m.sn);
+            buf.insert(idx, m);
+          }
           while buf.len() > shard_cap {
             buf.pop_front();
           }

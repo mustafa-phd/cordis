@@ -1012,21 +1012,37 @@ fn file_exporter_rotation_recovers_after_external_removal_and_propagates_rename_
   let content = std::fs::read_to_string(&log_path).expect("read recreated log");
   assert!(content.contains("recovered-after-removal"), "recreated log must contain the post-rotation record, got {content:?}");
 
-  // Block the next rotation target (seq 2) with a non-empty directory so fs::rename fails.
+  // A directory occupying the next rotation target (seq 2) must be skipped cleanly to seq 3.
   let blocking_dir = dir.join(format!("recover.log.{day}.2"));
   std::fs::create_dir(&blocking_dir).expect("create blocking dir");
   std::fs::write(blocking_dir.join("keep"), "x").expect("populate blocking dir");
 
-  exporter.export(&sample_message(3, ts + 2, "blocked-rotation-record")).expect("enqueue blocked-rotation record");
+  exporter.export(&sample_message(3, ts + 2, "skip-dir-collision-record")).expect("enqueue record past dir collision");
   exporter.flush();
-  assert!(exporter.last_error().is_some(), "unexpected fs::rename error must be recorded");
+  assert!(exporter.last_error().is_none(), "directory collision must be skipped without error, got {:?}", exporter.last_error());
+  assert!(blocking_dir.is_dir(), "existing directory must remain untouched");
+  assert!(dir.join(format!("recover.log.{day}.3")).is_file(), "rotation must advance past directory collision to seq 3");
 
-  // Removing the blocker allows rotation to succeed with seq 2 (not skipped to seq 3).
-  std::fs::remove_dir_all(&blocking_dir).expect("remove blocking dir");
-  exporter.export(&sample_message(4, ts + 3, "unblocked-rotation-record")).expect("rotation must succeed once blocker is removed");
-  exporter.flush();
-  assert!(exporter.last_error().is_none(), "successful rotation must clear last_error");
-  assert!(blocking_dir.is_file(), "rotation sequence counter must not advance on failed rename; expected seq 2 archive");
+  // Unexpected fs::rename permission errors must still be recorded without advancing seq.
+  use std::os::unix::fs::PermissionsExt as _;
+  let ro = std::fs::Permissions::from_mode(0o555);
+  let rw = std::fs::Permissions::from_mode(0o755);
+  std::fs::set_permissions(&dir, ro).expect("make dir read-only");
+  let write_blocked = std::fs::File::create(dir.join("perm-probe")).is_err();
+  if write_blocked {
+    exporter.export(&sample_message(4, ts + 3, "readonly-dir-rename-fail")).expect("enqueue record with read-only dir");
+    exporter.flush();
+    assert!(exporter.last_error().is_some(), "unexpected fs::rename error must be recorded");
+
+    std::fs::set_permissions(&dir, rw).expect("restore dir permissions");
+    let surfaced = exporter.export(&sample_message(5, ts + 4, "unblocked-rotation-record")).expect_err("latched rename error must surface on next enqueue");
+    assert!(!surfaced.is_empty());
+    exporter.flush();
+    assert!(exporter.last_error().is_none(), "successful rotation must clear last_error");
+    assert!(dir.join(format!("recover.log.{day}.4")).is_file(), "rotation sequence counter must not advance on failed rename; expected seq 4 archive");
+  } else {
+    std::fs::set_permissions(&dir, rw).expect("restore dir permissions");
+  }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2057,9 +2073,12 @@ fn worker_handle_concurrent_enqueue_flush_shutdown_and_last_error() {
   assert!(exporter.last_error().as_deref().is_some_and(|e| e.contains("injected write error")), "expected recorded error, got {:?}", exporter.last_error());
 
   fail.store(false, Ordering::Release);
-  exporter.export(&make_warn(2)).expect("enqueue recovery record");
+  let surfaced = exporter.export(&make_warn(2)).expect_err("latched worker error must surface on next enqueue");
+  assert!(surfaced.contains("injected write error"), "expected surfaced error, got {surfaced:?}");
   exporter.flush();
   assert!(exporter.last_error().is_none(), "expected last_error cleared after Ok write, got {:?}", exporter.last_error());
+  exporter.export(&make_warn(3)).expect("enqueue after recovery must succeed");
+  exporter.flush();
 
   // Multi-threaded enqueue + concurrent flush without deadlocks or panics.
   let threads = 8usize;
@@ -2099,4 +2118,367 @@ fn worker_handle_concurrent_enqueue_flush_shutdown_and_last_error() {
   assert!(exporter.last_error().is_none());
   assert!(writes.load(Ordering::Relaxed) > 0);
   drop(exporter);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn sharded_ring_buffer_out_of_order_eviction_preserves_newest_sn() {
+  use std::sync::mpsc;
+
+  struct GatingExporter {
+    gate_msg: &'static str,
+    entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+    release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+  }
+  impl Exporter for GatingExporter {
+    fn config(&self) -> ExporterConfig {
+      ExporterConfig::new().with_default_level(LoggerLevel::Debug.as_u8())
+    }
+    fn export(&self, message: &Message) -> Result<(), String> {
+      if message.args.first().and_then(LogValue::as_str) == Some(self.gate_msg) {
+        if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+          let _ = tx.send(());
+        }
+        if let Some(rx) = self.release_rx.lock().unwrap().take() {
+          let _ = rx.recv();
+        }
+      }
+      Ok(())
+    }
+  }
+
+  let make_service = |cap: usize, gate_msg: &'static str| {
+    let svc = LoggerService::new();
+    if let Some(cid) = svc.console_exporter_id() {
+      svc.remove_exporter(cid);
+    }
+    svc.refresh_env_log_filter_from(|_| None);
+    svc.set_buffer_size(cap);
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    svc.register_exporter(Arc::new(GatingExporter { gate_msg, entered_tx: Mutex::new(Some(entered_tx)), release_rx: Mutex::new(Some(release_rx)) }));
+    (svc, entered_rx, release_tx)
+  };
+
+  // 1. Full shard (cap=8 => shard_cap=1): delayed lower-sn (sn=1) must not evict higher-sn (sn=9) in shard 1.
+  {
+    let (svc, entered_rx, release_tx) = make_service(8, "slow-low");
+    let svc_t = svc.clone();
+    let handle = std::thread::spawn(move || {
+      svc_t.logger("ring").info(vec!["slow-low".into()]);
+    });
+    entered_rx.recv().expect("delayed thread must enter exporter");
+
+    let log = svc.logger("ring");
+    for i in 2..=9u64 {
+      log.info(vec![format!("fast-{i}").into()]);
+    }
+    release_tx.send(()).unwrap();
+    handle.join().unwrap();
+
+    let snap = svc.buffer_snapshot();
+    let sns: Vec<u64> = snap.iter().map(|m| m.sn).collect();
+    assert_eq!(sns, (2..=9).collect::<Vec<_>>(), "full shard must keep newer sn=9 and drop stale sn=1");
+  }
+
+  // 2. Space available (cap=16 => shard_cap=2): delayed lower-sn (sn=1) and higher-sn (sn=9) are both retained in order.
+  {
+    let (svc, entered_rx, release_tx) = make_service(16, "slow-low");
+    let svc_t = svc.clone();
+    let handle = std::thread::spawn(move || {
+      svc_t.logger("ring").info(vec!["slow-low".into()]);
+    });
+    entered_rx.recv().expect("delayed thread must enter exporter");
+
+    let log = svc.logger("ring");
+    for i in 2..=9u64 {
+      log.info(vec![format!("fast-{i}").into()]);
+    }
+    release_tx.send(()).unwrap();
+    handle.join().unwrap();
+
+    let snap = svc.buffer_snapshot();
+    let sns: Vec<u64> = snap.iter().map(|m| m.sn).collect();
+    assert_eq!(sns, (1..=9).collect::<Vec<_>>(), "shard with space must keep both sn=1 and sn=9 in sorted order");
+  }
+
+  // 3. Mid-window insertion when full (cap=16 => shard_cap=2): shard 1 holds [1, 17]; delayed sn=9 evicts sn=1, keeping [9, 17].
+  {
+    let (svc, entered_rx, release_tx) = make_service(16, "slow-mid");
+    let log = svc.logger("ring");
+    for i in 1..=8u64 {
+      log.info(vec![format!("init-{i}").into()]);
+    }
+    let svc_t = svc.clone();
+    let handle = std::thread::spawn(move || {
+      svc_t.logger("ring").info(vec!["slow-mid".into()]);
+    });
+    entered_rx.recv().expect("delayed mid-window thread must enter exporter");
+
+    for i in 10..=17u64 {
+      log.info(vec![format!("after-{i}").into()]);
+    }
+    release_tx.send(()).unwrap();
+    handle.join().unwrap();
+
+    let snap = svc.buffer_snapshot();
+    let sns: Vec<u64> = snap.iter().map(|m| m.sn).collect();
+    assert_eq!(sns, (2..=17).collect::<Vec<_>>(), "mid-window sn=9 must evict lowest sn=1 and retain [9, 17] in shard 1");
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn console_exporter_surfaces_latched_errors_with_suppression_recovery_and_drops() {
+  use std::sync::Condvar;
+  use std::time::{Duration, Instant};
+
+  struct ToggleGateWriter {
+    fail: Arc<AtomicBool>,
+    block: Arc<AtomicBool>,
+    entered: Arc<(Mutex<bool>, Condvar)>,
+    gate: Arc<(Mutex<bool>, Condvar)>,
+  }
+  impl std::io::Write for ToggleGateWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+      if self.block.load(Ordering::Acquire) {
+        {
+          let mut e = self.entered.0.lock().unwrap();
+          *e = true;
+          self.entered.1.notify_all();
+        }
+        let mut open = self.gate.0.lock().unwrap();
+        while !*open {
+          open = self.gate.1.wait(open).unwrap();
+        }
+      }
+      if self.fail.load(Ordering::Acquire) {
+        return Err(std::io::Error::other("disk full"));
+      }
+      Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+      if self.fail.load(Ordering::Acquire) {
+        return Err(std::io::Error::other("flush failed"));
+      }
+      Ok(())
+    }
+  }
+
+  let fail = Arc::new(AtomicBool::new(true));
+  let block = Arc::new(AtomicBool::new(false));
+  let entered = Arc::new((Mutex::new(false), Condvar::new()));
+  let gate = Arc::new((Mutex::new(false), Condvar::new()));
+
+  let svc = LoggerService::new();
+  if let Some(cid) = svc.console_exporter_id() {
+    svc.remove_exporter(cid);
+  }
+  svc.refresh_env_log_filter_from(|_| None);
+
+  let observer = Arc::new(RecordingExporter::new(ExporterConfig::new().with_default_level(LoggerLevel::Debug.as_u8())));
+  let console = Arc::new(ConsoleExporter::with_writer_and_capacity(
+    ExporterConfig::new().with_default_level(LoggerLevel::Debug.as_u8()),
+    ToggleGateWriter { fail: Arc::clone(&fail), block: Arc::clone(&block), entered: Arc::clone(&entered), gate: Arc::clone(&gate) },
+    2,
+  ));
+  svc.register_exporter(observer.clone());
+  svc.register_exporter(console.clone());
+
+  let log = svc.logger("app");
+  // 1. Write failure latches error; next dispatch surfaces it once and suppresses repeats.
+  log.warn(vec!["fail-1".into()]);
+  svc.flush();
+  assert!(console.last_error().is_some());
+
+  log.warn(vec!["fail-2".into()]);
+  log.warn(vec!["fail-3".into()]);
+  svc.flush();
+
+  let count_reports = || observer.records.lock().unwrap().iter().filter(|m| m.name.as_ref() == "logger" && m.kind == LoggerType::Error).count();
+  assert_eq!(count_reports(), 1, "consecutive latched errors must emit exactly one logger error report");
+  assert!(
+    observer
+      .records
+      .lock()
+      .unwrap()
+      .iter()
+      .any(|m| m.name.as_ref() == "logger" && m.kind == LoggerType::Error && m.args.iter().any(|a| a.to_string().contains("disk full") || a.to_string().contains("flush failed"))),
+    "logger error report must include latched error text"
+  );
+
+  // 2. Recovery clears latched error and resets suppression so a later outage reports again.
+  fail.store(false, Ordering::Release);
+  log.warn(vec!["recover-1".into()]);
+  svc.flush();
+  assert!(console.last_error().is_none(), "successful write must clear last_error");
+  log.warn(vec!["healthy-1".into()]);
+  svc.flush();
+
+  // Trigger a second outage via buffered Info + flush failure.
+  fail.store(true, Ordering::Release);
+  log.info(vec!["buffered-fail".into()]);
+  svc.flush();
+  assert!(console.last_error().is_some(), "flush failure must latch error");
+  log.warn(vec!["fail-after-recovery".into()]);
+  svc.flush();
+  assert_eq!(count_reports(), 2, "failure after recovery must emit a new logger error report");
+
+  // 3. Queue-full drops while error is latched still count drops AND return Err on enqueue.
+  block.store(true, Ordering::Release);
+  let make_warn = |sn: u64| Message {
+    sn,
+    ts: 1_700_000_000_000 + sn,
+    name: Arc::from("drop"),
+    kind: LoggerType::Warn,
+    level: LoggerLevel::Warn.as_u8(),
+    args: vec![format!("d-{sn}").into()],
+    fiber: None,
+    bindings: Arc::new(BTreeMap::new()),
+  };
+  let _ = console.export(&make_warn(100));
+  {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut e = entered.0.lock().unwrap();
+    while !*e {
+      let rem = deadline.saturating_duration_since(Instant::now());
+      assert!(!rem.is_zero(), "worker did not enter blocked write");
+      let (g, _) = entered.1.wait_timeout(e, rem).unwrap();
+      e = g;
+    }
+  }
+  for sn in 101..=106 {
+    assert!(console.export(&make_warn(sn)).is_err(), "enqueue while error latched must return Err even when full");
+  }
+  assert!(console.dropped_count() > 0, "full queue must still increment dropped_count");
+
+  fail.store(false, Ordering::Release);
+  block.store(false, Ordering::Release);
+  {
+    let mut open = gate.0.lock().unwrap();
+    *open = true;
+    gate.1.notify_all();
+  }
+  console.flush();
+  assert!(console.last_error().is_none());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn file_exporter_surfaces_errors_through_service_and_skips_directory_collisions() {
+  let dir = TempDirGuard::new("dir-collision-and-errors");
+  let log_path = dir.join("app.log");
+  let day_ms: u64 = 86_400_000;
+  let now_day = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() / 86_400;
+
+  // Pre-populate .1 (empty dir), .2 (non-empty dir), .3 (regular file), and on unix .4 (symlink).
+  let empty_dir = dir.join(format!("app.log.{now_day}.1"));
+  let nonempty_dir = dir.join(format!("app.log.{now_day}.2"));
+  let regular_file = dir.join(format!("app.log.{now_day}.3"));
+  std::fs::create_dir(&empty_dir).expect("create empty dir collision");
+  std::fs::create_dir(&nonempty_dir).expect("create non-empty dir collision");
+  std::fs::write(nonempty_dir.join("keep.txt"), "keep").expect("populate non-empty dir");
+  std::fs::write(&regular_file, "existing-file\n").expect("create file collision");
+
+  #[cfg(unix)]
+  let expected_seq = {
+    let symlink_target = dir.join("target.txt");
+    std::fs::write(&symlink_target, "symlink-target\n").expect("write symlink target");
+    std::os::unix::fs::symlink(&symlink_target, dir.join(format!("app.log.{now_day}.4"))).expect("create symlink collision");
+    5u64
+  };
+  #[cfg(not(unix))]
+  let expected_seq = 4u64;
+
+  // Create exporter BEFORE collisions were created? Test both startup scan and runtime collision skipping:
+  // Here create exporter first, then add another directory at the next sequence slot at runtime!
+  let exporter = Arc::new(
+    FileExporter::new(FileExporterConfig::new(&log_path).with_rotation(RotationPolicy::Size(20)).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Pretty)))
+      .expect("create file exporter"),
+  );
+  let runtime_dir = dir.join(format!("app.log.{now_day}.{expected_seq}"));
+  std::fs::create_dir(&runtime_dir).expect("create runtime dir collision");
+  std::fs::write(runtime_dir.join("inner"), "preserve").expect("populate runtime dir");
+
+  let make_msg = |sn: u64, text: &str| Message {
+    sn,
+    ts: now_day * day_ms + sn,
+    name: Arc::from("rot"),
+    kind: LoggerType::Info,
+    level: LoggerLevel::Info.as_u8(),
+    args: vec![text.into()],
+    fiber: None,
+    bindings: Arc::new(BTreeMap::new()),
+  };
+  exporter.export(&make_msg(1, "first-payload-over-20-bytes")).expect("first write");
+  exporter.export(&make_msg(2, "second-payload-triggers-rotation")).expect("second write");
+  exporter.flush();
+
+  assert!(exporter.last_error().is_none(), "rotation must skip runtime directory collision cleanly, got {:?}", exporter.last_error());
+  assert!(empty_dir.is_dir());
+  assert!(nonempty_dir.is_dir());
+  assert!(runtime_dir.is_dir());
+  let rotated = dir.join(format!("app.log.{now_day}.{}", expected_seq + 1));
+  assert!(rotated.is_file(), "rotation must advance past runtime directory collision to seq {}", expected_seq + 1);
+  assert!(std::fs::read_to_string(&rotated).unwrap().contains("first-payload-over-20-bytes"));
+
+  // End-to-end FileExporter error surfacing, suppression, and recovery via LoggerService.
+  #[cfg(unix)]
+  {
+    let svc_dir = TempDirGuard::new("file-svc-errors");
+    let svc_log = svc_dir.join("svc.log");
+    let sentinel = svc_dir.join("sentinel.txt");
+    std::fs::write(&sentinel, "untouched\n").expect("write sentinel");
+
+    let svc = LoggerService::new();
+    if let Some(cid) = svc.console_exporter_id() {
+      svc.remove_exporter(cid);
+    }
+    svc.refresh_env_log_filter_from(|_| None);
+
+    let observer = Arc::new(RecordingExporter::new(ExporterConfig::new().with_default_level(LoggerLevel::Debug.as_u8())));
+    let file_exp = Arc::new(
+      FileExporter::new(FileExporterConfig::new(&svc_log).with_rotation(RotationPolicy::Size(16)).with_exporter_config(ExporterConfig::new().with_default_level(LoggerLevel::Debug.as_u8())))
+        .expect("create service file exporter"),
+    );
+    svc.register_exporter(observer.clone());
+    svc.register_exporter(file_exp.clone());
+
+    let log = svc.logger("svc");
+    log.info(vec!["seed-over-16-bytes-for-rotation".into()]);
+    svc.flush();
+
+    // Swap active file with symlink so rotation fails with InvalidInput.
+    std::fs::remove_file(&svc_log).expect("remove active log");
+    std::os::unix::fs::symlink(&sentinel, &svc_log).expect("swap symlink");
+
+    log.info(vec!["trigger-rotation-error".into()]);
+    svc.flush();
+    assert!(file_exp.last_error().is_some());
+
+    // Subsequent logs surface the latched error once and suppress duplicates.
+    log.info(vec!["surface-1".into()]);
+    log.info(vec!["surface-2".into()]);
+    svc.flush();
+
+    let count_reports = || observer.records.lock().unwrap().iter().filter(|m| m.name.as_ref() == "logger" && m.kind == LoggerType::Error).count();
+    assert_eq!(count_reports(), 1, "file exporter failure must emit one logger error report");
+
+    // Remove symlink so FileExporter recovers on next rotation, then verify a second outage reports again.
+    std::fs::remove_file(&svc_log).expect("remove symlink");
+    log.info(vec!["recover-rotation-over-16-bytes".into()]);
+    svc.flush();
+    assert!(file_exp.last_error().is_none(), "file exporter must clear last_error after recovery");
+    log.info(vec!["healthy-post-recovery-16-bytes".into()]);
+    svc.flush();
+
+    std::fs::remove_file(&svc_log).expect("remove active log again");
+    std::os::unix::fs::symlink(&sentinel, &svc_log).expect("swap symlink again");
+    log.info(vec!["second-rotation-error".into()]);
+    svc.flush();
+    log.info(vec!["surface-second-outage".into()]);
+    svc.flush();
+    assert_eq!(count_reports(), 2, "second outage after recovery must emit a new logger error report");
+    assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "untouched\n");
+  }
 }

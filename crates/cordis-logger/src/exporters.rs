@@ -40,6 +40,7 @@ struct WorkerHandle {
   worker: Mutex<Option<JoinHandle<()>>>,
   pending_dropped: Arc<AtomicU64>,
   total_dropped: Arc<AtomicU64>,
+  error_latched: Arc<AtomicBool>,
   last_error: Arc<Mutex<Option<String>>>,
 }
 
@@ -49,25 +50,31 @@ impl WorkerHandle {
   where
     S: Send + 'static,
     FRecord: FnMut(&mut S, &Message) -> Result<(), String> + Send + 'static,
-    FFlush: FnMut(&mut S) + Send + 'static,
+    FFlush: FnMut(&mut S) -> Result<(), String> + Send + 'static,
   {
     let (tx, rx) = mpsc::sync_channel::<WorkerCmd>(capacity.max(1));
     let pending_dropped = Arc::new(AtomicU64::new(0));
     let total_dropped = Arc::new(AtomicU64::new(0));
+    let error_latched = Arc::new(AtomicBool::new(false));
     let last_error = Arc::new(Mutex::new(None::<String>));
 
     let worker_pending = Arc::clone(&pending_dropped);
+    let worker_has_err = Arc::clone(&error_latched);
     let worker_err = Arc::clone(&last_error);
 
     let handle = thread::Builder::new().name(thread_name.to_owned()).spawn(move || {
       let mut had_error = false;
-      let report_drops = |sink: &mut S, on_record: &mut FRecord, worker_err: &Arc<Mutex<Option<String>>>, had_error: &mut bool| {
+      let latch_error = |err: String, worker_err: &Arc<Mutex<Option<String>>>, worker_has_err: &Arc<AtomicBool>, had_error: &mut bool| {
+        *lock(worker_err) = Some(err);
+        worker_has_err.store(true, Ordering::Release);
+        *had_error = true;
+      };
+      let report_drops = |sink: &mut S, on_record: &mut FRecord, worker_err: &Arc<Mutex<Option<String>>>, worker_has_err: &Arc<AtomicBool>, had_error: &mut bool| {
         let dropped = worker_pending.swap(0, Ordering::AcqRel);
         if dropped > 0 {
           let notice = dropped_notice_message(dropped);
           if let Err(err) = on_record(sink, &notice) {
-            *lock(worker_err) = Some(err);
-            *had_error = true;
+            latch_error(err, worker_err, worker_has_err, had_error);
           }
         }
       };
@@ -75,38 +82,42 @@ impl WorkerHandle {
       while let Ok(cmd) = rx.recv() {
         match cmd {
           WorkerCmd::Record(msg) => {
-            report_drops(&mut sink, &mut on_record, &worker_err, &mut had_error);
+            report_drops(&mut sink, &mut on_record, &worker_err, &worker_has_err, &mut had_error);
             match on_record(&mut sink, &msg) {
               Ok(()) => {
                 if had_error {
                   *lock(&worker_err) = None;
+                  worker_has_err.store(false, Ordering::Release);
                   had_error = false;
                 }
               }
-              Err(err) => {
-                *lock(&worker_err) = Some(err);
-                had_error = true;
-              }
+              Err(err) => latch_error(err, &worker_err, &worker_has_err, &mut had_error),
             }
           }
           WorkerCmd::Flush(ack) => {
-            report_drops(&mut sink, &mut on_record, &worker_err, &mut had_error);
-            on_flush(&mut sink);
+            report_drops(&mut sink, &mut on_record, &worker_err, &worker_has_err, &mut had_error);
+            if let Err(err) = on_flush(&mut sink) {
+              latch_error(err, &worker_err, &worker_has_err, &mut had_error);
+            }
             let _ = ack.send(());
           }
           WorkerCmd::Shutdown(ack) => {
-            report_drops(&mut sink, &mut on_record, &worker_err, &mut had_error);
-            on_flush(&mut sink);
+            report_drops(&mut sink, &mut on_record, &worker_err, &worker_has_err, &mut had_error);
+            if let Err(err) = on_flush(&mut sink) {
+              latch_error(err, &worker_err, &worker_has_err, &mut had_error);
+            }
             let _ = ack.send(());
             break;
           }
         }
       }
-      report_drops(&mut sink, &mut on_record, &worker_err, &mut had_error);
-      on_flush(&mut sink);
+      report_drops(&mut sink, &mut on_record, &worker_err, &worker_has_err, &mut had_error);
+      if let Err(err) = on_flush(&mut sink) {
+        latch_error(err, &worker_err, &worker_has_err, &mut had_error);
+      }
     })?;
 
-    Ok(Self { tx: Some(tx), closed: AtomicBool::new(false), worker: Mutex::new(Some(handle)), pending_dropped, total_dropped, last_error })
+    Ok(Self { tx: Some(tx), closed: AtomicBool::new(false), worker: Mutex::new(Some(handle)), pending_dropped, total_dropped, error_latched, last_error })
   }
 
   fn disconnected(err: String) -> Self {
@@ -116,6 +127,7 @@ impl WorkerHandle {
       worker: Mutex::new(None),
       pending_dropped: Arc::new(AtomicU64::new(0)),
       total_dropped: Arc::new(AtomicU64::new(0)),
+      error_latched: Arc::new(AtomicBool::new(true)),
       last_error: Arc::new(Mutex::new(Some(err))),
     }
   }
@@ -127,15 +139,19 @@ impl WorkerHandle {
     let Some(tx) = self.tx.as_ref() else {
       return Err("logger worker unavailable".to_owned());
     };
+    let latched = if self.error_latched.load(Ordering::Acquire) { lock(&self.last_error).clone() } else { None };
     match tx.try_send(WorkerCmd::Record(msg)) {
-      Ok(()) => Ok(()),
+      Ok(()) => {}
       Err(mpsc::TrySendError::Full(_)) => {
         self.pending_dropped.fetch_add(1, Ordering::Relaxed);
         self.total_dropped.fetch_add(1, Ordering::Relaxed);
-        Ok(())
       }
-      Err(mpsc::TrySendError::Disconnected(_)) => Err("logger worker disconnected".to_owned()),
+      Err(mpsc::TrySendError::Disconnected(_)) => return Err("logger worker disconnected".to_owned()),
     }
+    if let Some(err) = latched {
+      return Err(err);
+    }
+    Ok(())
   }
 
   fn flush(&self) {
@@ -226,15 +242,14 @@ impl ConsoleSink {
     r.map_err(|e| e.to_string())
   }
 
-  fn flush(&mut self) {
+  fn flush(&mut self) -> Result<(), String> {
     match self {
       Self::Stdio { stdout, stderr } => {
-        let _ = stdout.flush();
-        let _ = stderr.flush();
+        let r1 = stdout.flush();
+        let r2 = stderr.flush();
+        r1.and(r2).map_err(|e| e.to_string())
       }
-      Self::Custom(writer) => {
-        let _ = writer.flush();
-      }
+      Self::Custom(writer) => writer.flush().map_err(|e| e.to_string()),
     }
   }
 }
@@ -476,8 +491,8 @@ impl FileSink {
     Ok(())
   }
 
-  fn flush(&mut self) {
-    let _ = self.writer.flush();
+  fn flush(&mut self) -> Result<(), String> {
+    self.writer.flush().map_err(|e| e.to_string())
   }
 
   fn maybe_rotate(&mut self, ts: u64, n: usize) -> io::Result<bool> {
@@ -510,10 +525,9 @@ impl FileSink {
         let target = loop {
           let candidate = p.with_file_name(format!("{name}.{archive_day}.{next_seq}"));
           match fs::symlink_metadata(&candidate) {
-            Ok(meta) if !meta.is_dir() => {
+            Ok(_) => {
               next_seq = next_seq.checked_add(1).ok_or_else(|| io::Error::other("rotation sequence overflow"))?;
             }
-            Ok(_) => break candidate,
             Err(e) if e.kind() == io::ErrorKind::NotFound => break candidate,
             Err(e) => return Err(e),
           }
