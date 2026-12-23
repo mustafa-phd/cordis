@@ -880,3 +880,207 @@ async fn mounted_template_routes_redact_errors_rotate_csp_nonces_and_preserve_cu
 
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn scoped_graph_resolution_blocks_transitive_cross_namespace_imports_and_prevents_cache_poisoning() {
+  let (app, root_svc) = start_template_service().await;
+  // Tenant B secret component.
+  root_svc.register_template("tenant_b/Secret.cordis", "<p>tenant-b-secret</p>").unwrap();
+  // Tenant A legitimate intra-namespace components & page.
+  root_svc.register_template("tenant_a/components/Badge.cordis", "<span>{label}</span>").unwrap();
+  root_svc.register_template("tenant_a/components/Card.cordis", "---\nimport Badge from \"./Badge.cordis\";\n---\n<article><Badge label={tag} /><slot /></article>").unwrap();
+  root_svc.register_template("tenant_a/pages/Home.cordis", "---\nimport Card from \"../components/Card.cordis\";\n---\n<main><Card tag=\"ok\"><b>{user}</b></Card></main>").unwrap();
+  // Tenant A transitive cross-namespace import (pages/Leak -> components/Bridge -> ../../tenant_b/Secret).
+  root_svc.register_template("tenant_a/components/Bridge.cordis", "---\nimport Secret from \"../../tenant_b/Secret.cordis\";\n---\n<div><Secret /></div>").unwrap();
+  root_svc.register_template("tenant_a/pages/Leak.cordis", "---\nimport Bridge from \"../components/Bridge.cordis\";\n---\n<section><Bridge /></section>").unwrap();
+  // Direct invalid import specifiers inside namespace (leading slash, backslash, NUL, namespace root itself).
+  root_svc.register_template("tenant_a/pages/AbsImport.cordis", "---\nimport S from \"/tenant_b/Secret.cordis\";\n---\n<S />").unwrap();
+  root_svc.register_template("tenant_a/pages/BackslashImport.cordis", "---\nimport S from \"..\\\\tenant_b\\\\Secret.cordis\";\n---\n<S />").unwrap();
+  root_svc.register_template("tenant_a/pages/RootImport.cordis", "---\nimport R from \"../\";\n---\n<p>root</p>").unwrap();
+  // Identical content in tenant_a and tenant_b still deduplicates in TemplateCache::artifacts.
+  let dup_a = root_svc.register_template("tenant_a/pages/Shared.cordis", "<p>shared-body</p>").unwrap();
+  let dup_b = root_svc.register_template("tenant_b/pages/Shared.cordis", "<p>shared-body</p>").unwrap();
+  assert_eq!(dup_a.hash, dup_b.hash);
+  assert_eq!(dup_b.status, CacheStatus::Deduplicated);
+
+  // Unscoped caller renders tenant_a/pages/Leak.cordis first, populating ResolvedCache::by_id for None namespace.
+  let unscoped_resp = root_svc.render("tenant_a/pages/Leak.cordis", &HashMap::new()).unwrap();
+  assert_eq!(unscoped_resp.html, "<section><div><p>tenant-b-secret</p></div></section>");
+
+  let scoped_ctx = app.intercept::<TemplateService>(TemplateInterceptMeta { namespace: Some("tenant_a".into()) });
+  let scoped_svc = scoped_ctx.get_service::<TemplateService>().unwrap();
+
+  // Legitimate intra-namespace relative imports (../components/Card.cordis -> ./Badge.cordis) succeed.
+  let ok_resp = scoped_svc.call(TemplateRequest { path: "pages/Home.cordis".into(), props: props([("user", TemplateValue::from("Ada"))]) }).unwrap();
+  assert_eq!(ok_resp.html, "<main><article><span>ok</span><b>Ada</b></article></main>");
+
+  // Deduplicated template still renders cleanly under namespace scope.
+  let shared_resp = scoped_svc.call(TemplateRequest { path: "pages/Shared.cordis".into(), props: HashMap::new() }).unwrap();
+  assert_eq!(shared_resp.html, "<p>shared-body</p>");
+
+  // Transitive cross-namespace import is rejected even after unscoped render cached the graph.
+  for bad_entry in ["pages/Leak.cordis", "pages/AbsImport.cordis", "pages/BackslashImport.cordis", "pages/RootImport.cordis"] {
+    let err = scoped_svc.call(TemplateRequest { path: bad_entry.into(), props: HashMap::new() }).unwrap_err();
+    assert!(matches!(err, TemplateError::Cache(_)), "expected Cache error for `{bad_entry}`, got {err:?}");
+  }
+
+  // Unscoped caller continues to work unaffected.
+  assert_eq!(root_svc.render("tenant_a/pages/Leak.cordis", &HashMap::new()).unwrap().html, "<section><div><p>tenant-b-secret</p></div></section>");
+}
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn scoped_server_routes_enforce_namespace_bounds_at_mount_and_render() {
+  use cordis_template::{mount_template_route, mount_template_stream_route};
+
+  use crate::common::{inject_bytes, inject_stream, start_server_with_templates};
+
+  let (ctx, server, root_svc) = start_server_with_templates(None).await;
+  root_svc.register_template("tenant_b/Secret.cordis", "<p>secret</p>").unwrap();
+  root_svc.register_template("tenant_a/components/Tag.cordis", "<span>{text}</span>").unwrap();
+  root_svc.register_template("tenant_a/pages/Home.cordis", "---\nimport Tag from \"../components/Tag.cordis\";\n---\n<h1><Tag text={title} /></h1>").unwrap();
+  root_svc.register_template("tenant_a/components/Escape.cordis", "---\nimport Secret from \"../../tenant_b/Secret.cordis\";\n---\n<div><Secret /></div>").unwrap();
+  root_svc.register_template("tenant_a/pages/EscapePage.cordis", "---\nimport Escape from \"../components/Escape.cordis\";\n---\n<main><Escape /></main>").unwrap();
+
+  // Warm unscoped resolved cache for EscapePage.cordis before scoped route requests.
+  assert_eq!(root_svc.render("tenant_a/pages/EscapePage.cordis", &HashMap::new()).unwrap().html, "<main><div><p>secret</p></div></main>");
+
+  let scoped_ctx = ctx.intercept::<TemplateService>(TemplateInterceptMeta { namespace: Some("tenant_a".into()) });
+
+  // Escaping template_id is rejected immediately at mount time for both buffered and streaming routes.
+  for bad_id in ["../tenant_b/Secret.cordis", "/tenant_b/Secret.cordis", "..\\tenant_b\\Secret.cordis", ""] {
+    assert!(matches!(mount_template_route(&scoped_ctx, "/bad-buf", bad_id, |_| HashMap::new()), Err(TemplateError::Cache(_))));
+    assert!(matches!(mount_template_stream_route(&scoped_ctx, "/bad-stream", bad_id, |_| HashMap::new()), Err(TemplateError::Cache(_))));
+  }
+
+  // Legitimate namespace-relative template IDs mount and render via both buffered and streaming routes.
+  let _r_ok_buf = mount_template_route(&scoped_ctx, "/ok-buf", "pages/Home.cordis", |_| props([("title", TemplateValue::from("ScopedBuf"))])).unwrap();
+  let _r_ok_stream = mount_template_stream_route(&scoped_ctx, "/ok-stream", "pages/Home.cordis", |_| props([("title", TemplateValue::from("ScopedStream"))])).unwrap();
+
+  // Mounted templates whose transitive imports escape the namespace return 404 TEMPLATE_NOT_FOUND on render.
+  let _r_esc_buf = mount_template_route(&scoped_ctx, "/esc-buf", "pages/EscapePage.cordis", |_| HashMap::new()).unwrap();
+  let _r_esc_stream = mount_template_stream_route(&scoped_ctx, "/esc-stream", "pages/EscapePage.cordis", |_| HashMap::new()).unwrap();
+
+  let (s_buf, _, body_buf) = inject_bytes(&server, "/ok-buf").await;
+  assert_eq!(s_buf, 200);
+  assert_eq!(body_buf, "<h1><span>ScopedBuf</span></h1>");
+
+  let (s_stream, _, body_stream) = inject_stream(&server, "/ok-stream").await;
+  assert_eq!(s_stream, 200);
+  assert_eq!(body_stream, "<h1><span>ScopedStream</span></h1>");
+
+  let (s_esc_buf, _, body_esc_buf) = inject_bytes(&server, "/esc-buf").await;
+  assert_eq!(s_esc_buf, 404);
+  assert!(body_esc_buf.contains("TEMPLATE_NOT_FOUND"));
+  assert!(!body_esc_buf.contains("secret"));
+
+  let (s_esc_stream, _, body_esc_stream) = inject_bytes(&server, "/esc-stream").await;
+  assert_eq!(s_esc_stream, 404);
+  assert!(body_esc_stream.contains("TEMPLATE_NOT_FOUND"));
+  assert!(!body_esc_stream.contains("secret"));
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[cfg(all(not(target_arch = "wasm32"), unix))]
+#[tokio::test]
+async fn template_watcher_canonicalizes_symlink_root_and_scopes_overflow_eviction() {
+  use std::os::unix::fs::symlink;
+  use std::sync::{Arc, Mutex, RwLock};
+  use std::time::Duration;
+
+  use cordis_fs::{Fs, WatchEvent, WatchEventKind, WatchOptions, Watcher};
+  use cordis_template::TemplateWatcher;
+  use tokio::sync::{Notify, oneshot};
+
+  use crate::common::TempDirGuard;
+
+  let dir = TempDirGuard::new("cordis-tpl-symlink");
+  let real_root = dir.path().join("real");
+  let real_sub = real_root.join("sub");
+  let other_root = dir.path().join("other");
+  std::fs::create_dir_all(&real_sub).unwrap();
+  std::fs::create_dir_all(&other_root).unwrap();
+  std::fs::write(real_sub.join("page.cordis"), "<p>v1</p>").unwrap();
+
+  let link_root = dir.path().join("link");
+  symlink(&real_root, &link_root).unwrap();
+
+  let canonical_root = std::fs::canonicalize(&real_root).unwrap();
+  let canonical_file = canonical_root.join("sub/page.cordis");
+  let symlink_file = link_root.join("sub/page.cordis");
+  let unrelated_file = other_root.join("keep.cordis");
+
+  // 1. Live LocalFs watcher attached to the uncanonicalized symlink root invalidates relative,
+  //    symlinked, and canonicalized cache keys while preserving unrelated cached roots.
+  let cache = Arc::new(RwLock::new(TemplateCache::new()));
+  {
+    let mut c = cache.write().unwrap();
+    c.compile_and_insert("sub/page.cordis", "<p>rel</p>").unwrap();
+    c.compile_and_insert(&symlink_file, "<p>link</p>").unwrap();
+    c.compile_and_insert(&canonical_file, "<p>canon</p>").unwrap();
+    c.compile_and_insert(&unrelated_file, "<p>keep</p>").unwrap();
+  }
+
+  let inv_notify = Arc::new(Notify::new());
+  let inv_notify_cb = Arc::clone(&inv_notify);
+  let fs = Fs::new();
+  let _mount = fs.mount("file://", Arc::new(cordis_fs::LocalFs::new())).unwrap();
+  let link_url = url::Url::from_directory_path(&link_root).unwrap();
+
+  let fs_watcher = fs.watch(link_url.clone(), WatchOptions { filter: None, debounce_ms: Some(10) }).unwrap();
+  let (ready_tx, ready_rx) = oneshot::channel::<()>();
+  let ready_cell = Arc::new(Mutex::new(Some(ready_tx)));
+  let _ready_unsub = fs_watcher.on_ready(move || {
+    if let Some(tx) = ready_cell.lock().unwrap().take() {
+      let _ = tx.send(());
+    }
+  });
+  let watcher = TemplateWatcher::attach(
+    fs_watcher,
+    Arc::clone(&cache),
+    Some(Arc::new(move |_| {
+      inv_notify_cb.notify_one();
+    })),
+  );
+  tokio::time::timeout(Duration::from_secs(5), ready_rx).await.expect("timed out waiting for symlink watcher readiness").expect("watcher ready channel closed");
+
+  std::fs::write(&canonical_file, "<p>v2</p>").unwrap();
+  tokio::time::timeout(Duration::from_secs(5), async {
+    loop {
+      let gone = {
+        let c = cache.read().unwrap();
+        c.get_by_path("sub/page.cordis").is_none() && c.get_by_path(&symlink_file).is_none() && c.get_by_path(&canonical_file).is_none()
+      };
+      if gone {
+        break;
+      }
+      inv_notify.notified().await;
+    }
+  })
+  .await
+  .expect("timed out waiting for symlinked watcher root invalidation");
+  assert!(cache.read().unwrap().get_by_path(&unrelated_file).is_some(), "unrelated root must survive symlinked file invalidation");
+  watcher.dispose();
+
+  // 2. WatchEventKind::Any overflow on the watched root (both raw symlink URL and canonical URL)
+  //    evicts only entries under the watched root and relative keys, preserving unrelated roots.
+  let overflow_watcher = Arc::new(Watcher::new(link_url.clone(), WatchOptions::default()));
+  let _overflow_tpl_watcher = TemplateWatcher::attach(Arc::clone(&overflow_watcher), Arc::clone(&cache), None);
+  for event_url in [link_url, url::Url::from_directory_path(&canonical_root).unwrap()] {
+    {
+      let mut c = cache.write().unwrap();
+      c.compile_and_insert("sub/page.cordis", "<p>rel</p>").unwrap();
+      c.compile_and_insert(&symlink_file, "<p>link</p>").unwrap();
+      c.compile_and_insert(&canonical_file, "<p>canon</p>").unwrap();
+      c.compile_and_insert(&unrelated_file, "<p>keep</p>").unwrap();
+    }
+    overflow_watcher.emit_event(WatchEvent { url: event_url, kind: WatchEventKind::Any });
+    let c = cache.read().unwrap();
+    assert!(c.get_by_path("sub/page.cordis").is_none(), "relative key must be evicted on overflow");
+    assert!(c.get_by_path(&symlink_file).is_none(), "raw symlink key must be evicted on overflow");
+    assert!(c.get_by_path(&canonical_file).is_none(), "canonical key must be evicted on overflow");
+    assert!(c.get_by_path(&unrelated_file).is_some(), "unrelated cached root must be preserved on overflow");
+  }
+  overflow_watcher.dispose();
+}
