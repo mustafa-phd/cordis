@@ -1,0 +1,518 @@
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(unix)]
+fn restore_writable_permissions_recursively(root: &Path) {
+  use std::os::unix::fs::PermissionsExt;
+  let mut stack = vec![root.to_path_buf()];
+  while let Some(path) = stack.pop() {
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+      continue;
+    };
+    if meta.file_type().is_symlink() {
+      continue;
+    }
+    if meta.is_dir() {
+      let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+      if let Ok(entries) = std::fs::read_dir(&path) {
+        for entry in entries.flatten() {
+          stack.push(entry.path());
+        }
+      }
+    }
+  }
+}
+
+/// Minimal RAII temporary directory guard combining PID + monotonic `AtomicU64`
+/// counter with restrictive `0o700` permissions on Unix and automatic
+/// `std::fs::remove_dir_all` cleanup on `Drop` (including on panic).
+#[derive(Debug)]
+pub struct TempDir(PathBuf);
+
+impl TempDir {
+  pub fn new(label: &str) -> Self {
+    let id = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("cordis-wasm-{label}-{}-{id}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::DirBuilderExt;
+      builder.mode(0o700);
+    }
+    builder.create(&dir).expect("create temp test directory");
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::PermissionsExt;
+      std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("set temp test directory permissions");
+    }
+    Self(dir)
+  }
+
+  pub fn path(&self) -> &Path {
+    &self.0
+  }
+}
+
+impl Deref for TempDir {
+  type Target = Path;
+
+  fn deref(&self) -> &Self::Target {
+    &self.0
+  }
+}
+
+impl AsRef<Path> for TempDir {
+  fn as_ref(&self) -> &Path {
+    &self.0
+  }
+}
+
+impl AsRef<std::ffi::OsStr> for TempDir {
+  fn as_ref(&self) -> &std::ffi::OsStr {
+    self.0.as_os_str()
+  }
+}
+
+impl Drop for TempDir {
+  fn drop(&mut self) {
+    #[cfg(unix)]
+    restore_writable_permissions_recursively(&self.0);
+    let _ = std::fs::remove_dir_all(&self.0);
+  }
+}
+
+pub fn escape_wat_bytes(bytes: &[u8]) -> String {
+  let mut out = String::with_capacity(bytes.len() * 3);
+  for &b in bytes {
+    out.push_str(&format!("\\{b:02x}"));
+  }
+  out
+}
+
+/// Standard `cordis:plugin/guest@1.0.0` lift & export block assuming `$impl_inst`, `$memory`, `$realloc`.
+pub const GUEST_LIFTS_AND_EXPORT_WAT: &str = r#"
+  (func $lifted_apply (param "config" (list u8)) (result (result (error string)))
+    (canon lift (core func $impl_inst "apply") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string)))
+    (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "on-call") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_dispose
+    (canon lift (core func $impl_inst "dispose"))
+  )
+
+  (instance $guest_inst
+    (export "apply" (func $lifted_apply))
+    (export "on-event" (func $lifted_on_event))
+    (export "on-call" (func $lifted_on_call))
+    (export "dispose" (func $lifted_dispose))
+  )
+  (export "cordis:plugin/guest@1.0.0" (instance $guest_inst))
+"#;
+
+const REALLOC_WAT: &str = r#"
+    (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
+      (local $ptr i32) (local $mask i32)
+      (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
+      (local.get $ptr)
+    )"#;
+
+const OK_UNIT_WAT: &str = "(i32.store (i32.const 256) (i32.const 0)) (i32.const 256)";
+const OK_EMPTY_BYTES_WAT: &str = "(i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 0)) (i32.store (i32.const 264) (i32.const 0)) (i32.const 256)";
+
+struct PluginSpec<'a> {
+  pages: usize,
+  bump_start: usize,
+  host_call: bool,
+  host_emit: bool,
+  host_sub: bool,
+  defs: &'a str,
+  apply: &'a str,
+  on_event: &'a str,
+  on_call: &'a str,
+  dispose: &'a str,
+}
+
+impl Default for PluginSpec<'_> {
+  fn default() -> Self {
+    Self { pages: 1, bump_start: 4096, host_call: false, host_emit: false, host_sub: false, defs: "", apply: OK_UNIT_WAT, on_event: OK_UNIT_WAT, on_call: OK_EMPTY_BYTES_WAT, dispose: "" }
+  }
+}
+
+fn compile_plugin(label: &str, s: PluginSpec<'_>) -> Vec<u8> {
+  let has_host = s.host_call || s.host_emit || s.host_sub;
+  let pages = s.pages;
+  let bump = s.bump_start;
+  let funcs = format!(
+    r#"
+    {defs}
+    (func (export "apply") (param $cfg_ptr i32) (param $cfg_len i32) (result i32) {apply})
+    (func (export "on-event") (param $ev_ptr i32) (param $ev_len i32) (param $payload_ptr i32) (param $payload_len i32) (result i32) {on_event})
+    (func (export "on-call") (param $svc_ptr i32) (param $svc_len i32) (param $meth_ptr i32) (param $meth_len i32) (param $payload_ptr i32) (param $payload_len i32) (result i32) {on_call})
+    (func (export "dispose") {dispose})"#,
+    defs = s.defs,
+    apply = s.apply,
+    on_event = s.on_event,
+    on_call = s.on_call,
+    dispose = s.dispose,
+  );
+
+  let wat = if !has_host {
+    format!(
+      r#"(component
+  (core module $impl_mod
+    (memory (export "memory") {pages})
+    (global $bump (mut i32) (i32.const {bump}))
+    {REALLOC_WAT}
+    {funcs}
+  )
+  (core instance $impl_inst (instantiate $impl_mod))
+  (alias core export $impl_inst "memory" (core memory $memory))
+  (alias core export $impl_inst "realloc" (core func $realloc))
+  {GUEST_LIFTS_AND_EXPORT_WAT}
+)"#
+    )
+  } else {
+    let mut host_exports = String::new();
+    let mut lowers = String::new();
+    let mut core_imports = String::new();
+    let mut env_exports = String::new();
+    if s.host_call {
+      host_exports.push_str(r#"    (export "call" (func (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))"#);
+      lowers.push_str("\n  (alias export $host \"call\" (func $host_call))\n  (core func $core_host_call (canon lower (func $host_call) (memory $memory) (realloc $realloc)))");
+      core_imports.push_str("\n    (import \"env\" \"host_call\" (func $host_call (param i32 i32 i32 i32 i32 i32 i32)))");
+      env_exports.push_str("\n      (export \"host_call\" (func $core_host_call))");
+    }
+    if s.host_emit {
+      host_exports.push_str("\n    (export \"emit\" (func (param \"topic\" string) (param \"payload\" (list u8)) (result u32)))");
+      lowers.push_str("\n  (alias export $host \"emit\" (func $host_emit))\n  (core func $core_host_emit (canon lower (func $host_emit) (memory $memory) (realloc $realloc)))");
+      core_imports.push_str("\n    (import \"env\" \"host_emit\" (func $host_emit (param i32 i32 i32 i32) (result i32)))");
+      env_exports.push_str("\n      (export \"host_emit\" (func $core_host_emit))");
+    }
+    if s.host_sub {
+      host_exports.push_str("\n    (export \"subscribe\" (func (param \"topic\" string) (result (result (error string)))))");
+      lowers.push_str("\n  (alias export $host \"subscribe\" (func $host_sub))\n  (core func $core_host_sub (canon lower (func $host_sub) (memory $memory) (realloc $realloc)))");
+      core_imports.push_str("\n    (import \"env\" \"host_sub\" (func $host_sub (param i32 i32 i32)))");
+      env_exports.push_str("\n      (export \"host_sub\" (func $core_host_sub))");
+    }
+    format!(
+      r#"(component
+  (import "cordis:plugin/host@1.0.0" (instance $host
+    {host_exports}
+  ))
+  (core module $mem_mod
+    (memory (export "memory") {pages})
+    (global $bump (mut i32) (i32.const {bump}))
+    {REALLOC_WAT}
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $memory))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+  {lowers}
+  (core module $impl_mod
+    (import "env" "memory" (memory {pages}))
+    {core_imports}
+    {funcs}
+  )
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance
+      (export "memory" (memory $memory))
+      {env_exports}
+    ))
+  ))
+  {GUEST_LIFTS_AND_EXPORT_WAT}
+)"#
+    )
+  };
+
+  wat::parse_str(&wat).unwrap_or_else(|e| panic!("{label} WAT failed: {e}\n{wat}"))
+}
+
+// ---------------------------------------------------------------------------
+// Core plugins
+// ---------------------------------------------------------------------------
+
+pub fn build_service_calling_plugin_wasm(service_name: &str, method_name: &str, static_call_response: Option<&[u8]>) -> Vec<u8> {
+  build_service_calling_plugin_wasm_with_payload(service_name, method_name, &[], static_call_response)
+}
+
+pub fn build_service_calling_plugin_wasm_with_payload(service_name: &str, method_name: &str, init_payload: &[u8], static_call_response: Option<&[u8]>) -> Vec<u8> {
+  let svc_hex = escape_wat_bytes(service_name.as_bytes());
+  let meth_hex = escape_wat_bytes(method_name.as_bytes());
+  let payload_hex = escape_wat_bytes(init_payload);
+  let pages = ((init_payload.len() + 4096) / 65536) + 2;
+  let bump_start = (2048 + init_payload.len() + 64).max(4096);
+
+  let (call_data, call_body) = match static_call_response {
+    Some(bytes) => (
+      format!(r#"(data (i32.const 512) "{}")"#, escape_wat_bytes(bytes)),
+      format!("(i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 512)) (i32.store (i32.const 264) (i32.const {})) (i32.const 256)", bytes.len()),
+    ),
+    None => {
+      (String::new(), "(i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (local.get $payload_ptr)) (i32.store (i32.const 264) (local.get $payload_len)) (i32.const 256)".to_owned())
+    }
+  };
+
+  let defs = format!(
+    r#"(data (i32.const 64) "{svc_hex}")
+    (data (i32.const 192) "{meth_hex}")
+    (data (i32.const 2048) "{payload_hex}")
+    {call_data}"#
+  );
+  let apply = format!(
+    "(call $host_call (i32.const 64) (i32.const {}) (i32.const 192) (i32.const {}) (i32.const 2048) (i32.const {}) (i32.const 256)) (i32.const 256)",
+    service_name.len(),
+    method_name.len(),
+    init_payload.len()
+  );
+  compile_plugin("build_service_calling_plugin_wasm", PluginSpec { pages, bump_start, host_call: true, defs: &defs, apply: &apply, on_call: &call_body, ..Default::default() })
+}
+
+pub fn build_static_plugin_wasm(tag_bytes: &[u8], call_bytes: &[u8]) -> Vec<u8> {
+  let call_off = 512 + tag_bytes.len() + 64;
+  let pages = ((call_off + call_bytes.len() + 4096) / 65536) + 2;
+  let bump_start = (call_off + call_bytes.len() + 64).max(4096);
+  let defs = format!(r#"(data (i32.const 512) "{}") (data (i32.const {call_off}) "{}")"#, escape_wat_bytes(tag_bytes), escape_wat_bytes(call_bytes));
+  let on_call = format!("(i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const {call_off})) (i32.store (i32.const 264) (i32.const {})) (i32.const 256)", call_bytes.len());
+  compile_plugin("build_static_plugin_wasm", PluginSpec { pages, bump_start, defs: &defs, on_call: &on_call, ..Default::default() })
+}
+
+// ---------------------------------------------------------------------------
+// Event plugins
+// ---------------------------------------------------------------------------
+
+pub fn build_service_dispatch_plugin_wasm(service_name: &str) -> Vec<u8> {
+  build_event_forwarding_plugin_wasm(service_name)
+}
+
+pub fn build_event_forwarding_plugin_wasm(service_name: &str) -> Vec<u8> {
+  let defs = format!(r#"(data (i32.const 64) "{}")"#, escape_wat_bytes(service_name.as_bytes()));
+  let on_event = format!(
+    "(call $host_call (i32.const 64) (i32.const {}) (local.get $ev_ptr) (local.get $ev_len) (local.get $payload_ptr) (local.get $payload_len) (i32.const 256)) (i32.const 256)",
+    service_name.len()
+  );
+  let on_call = format!(
+    "(call $host_call (i32.const 64) (i32.const {}) (local.get $meth_ptr) (local.get $meth_len) (local.get $payload_ptr) (local.get $payload_len) (i32.const 256)) (i32.const 256)",
+    service_name.len()
+  );
+  compile_plugin("build_event_forwarding_plugin_wasm", PluginSpec { pages: 2, host_call: true, defs: &defs, on_event: &on_event, on_call: &on_call, ..Default::default() })
+}
+
+pub fn build_event_pubsub_plugin_wasm(topic: &str, recorder_service: &str) -> Vec<u8> {
+  let defs = format!(r#"(data (i32.const 64) "{}") (data (i32.const 128) "{}")"#, escape_wat_bytes(topic.as_bytes()), escape_wat_bytes(recorder_service.as_bytes()));
+  let apply = format!("(call $host_sub (i32.const 64) (i32.const {}) (i32.const 256)) (i32.const 256)", topic.len());
+  let on_event = format!(
+    r#"(if (i32.gt_u (local.get $ev_len) (i32.const 0)) (then
+        (if (i32.eq (i32.load8_u (local.get $ev_ptr)) (i32.const 33)) (then
+          (drop (call $host_emit (i32.const 64) (i32.const {}) (local.get $payload_ptr) (local.get $payload_len)))
+          (i32.store (i32.const 256) (i32.const 0))
+          (return (i32.const 256))
+        ))
+      ))
+      (call $host_call (i32.const 128) (i32.const {}) (local.get $ev_ptr) (local.get $ev_len) (local.get $payload_ptr) (local.get $payload_len) (i32.const 256))
+      (i32.const 256)"#,
+    topic.len(),
+    recorder_service.len()
+  );
+  compile_plugin("build_event_pubsub_plugin_wasm", PluginSpec { pages: 2, host_call: true, host_emit: true, host_sub: true, defs: &defs, apply: &apply, on_event: &on_event, ..Default::default() })
+}
+
+pub fn build_event_emit_plugin_wasm(topic: &str) -> Vec<u8> {
+  build_event_emit_plugin_wasm_with_payload(topic, &[])
+}
+
+pub fn build_event_emit_plugin_wasm_with_payload(topic: &str, payload: &[u8]) -> Vec<u8> {
+  let pages = ((payload.len() + 4096) / 65536) + 4;
+  let bump_start = (2048 + payload.len() + 64).max(4096);
+  let defs = format!(r#"(data (i32.const 64) "{}") (data (i32.const 2048) "{}")"#, escape_wat_bytes(topic.as_bytes()), escape_wat_bytes(payload));
+  let apply = format!("(drop (call $host_emit (i32.const 64) (i32.const {}) (i32.const 2048) (i32.const {}))) {OK_UNIT_WAT}", topic.len(), payload.len());
+  compile_plugin("build_event_emit_plugin_wasm_with_payload", PluginSpec { pages, bump_start, host_emit: true, defs: &defs, apply: &apply, ..Default::default() })
+}
+
+pub fn build_event_multi_subscribe_plugin_wasm(topic_prefix: &str, count: u32) -> Vec<u8> {
+  let mut defs = String::new();
+  let mut apply = String::new();
+  let mut offset = 512usize;
+  for i in 0..count {
+    let t = format!("{topic_prefix}:{i}");
+    defs.push_str(&format!("(data (i32.const {offset}) \"{}\")\n", escape_wat_bytes(t.as_bytes())));
+    apply
+      .push_str(&format!("(call $host_sub (i32.const {offset}) (i32.const {}) (i32.const 256)) (if (i32.ne (i32.load8_u (i32.const 256)) (i32.const 0)) (then (return (i32.const 256))))\n", t.len()));
+    offset += t.len() + 4;
+  }
+  apply.push_str(OK_UNIT_WAT);
+  let pages = ((offset + 4096) / 65536) + 2;
+  let bump_start = (offset + 64).max(4096);
+  compile_plugin("build_event_multi_subscribe_plugin_wasm", PluginSpec { pages, bump_start, host_sub: true, defs: &defs, apply: &apply, ..Default::default() })
+}
+
+pub fn build_event_bounce_plugin_wasm(topic: &str, recorder_service: &str) -> Vec<u8> {
+  let defs = format!(r#"(data (i32.const 64) "{}") (data (i32.const 128) "{}") (data (i32.const 192) "bounce")"#, escape_wat_bytes(topic.as_bytes()), escape_wat_bytes(recorder_service.as_bytes()));
+  let apply = format!("(call $host_sub (i32.const 64) (i32.const {}) (i32.const 256)) (i32.const 256)", topic.len());
+  let on_event = format!(
+    "(call $host_call (i32.const 128) (i32.const {}) (i32.const 192) (i32.const 6) (local.get $payload_ptr) (local.get $payload_len) (i32.const 384)) \
+     (drop (call $host_emit (i32.const 64) (i32.const {}) (local.get $payload_ptr) (local.get $payload_len))) {OK_UNIT_WAT}",
+    recorder_service.len(),
+    topic.len()
+  );
+  compile_plugin("build_event_bounce_plugin_wasm", PluginSpec { pages: 2, host_call: true, host_emit: true, host_sub: true, defs: &defs, apply: &apply, on_event: &on_event, ..Default::default() })
+}
+
+pub fn build_subscribed_conditional_trap_plugin_wasm(topic: &str, recorder_service: &str) -> Vec<u8> {
+  let defs = format!(r#"(data (i32.const 64) "{}") (data (i32.const 192) "{}") (data (i32.const 320) "record")"#, escape_wat_bytes(topic.as_bytes()), escape_wat_bytes(recorder_service.as_bytes()));
+  let apply = format!("(call $host_sub (i32.const 64) (i32.const {}) (i32.const 256)) (i32.const 256)", topic.len());
+  let on_event = format!(
+    r#"(if (i32.gt_u (local.get $payload_len) (i32.const 0)) (then
+        (if (i32.eq (i32.load8_u (local.get $payload_ptr)) (i32.const 1)) (then (unreachable)))
+        (if (i32.eq (i32.load8_u (local.get $payload_ptr)) (i32.const 2)) (then (loop $spin (br $spin))))
+      ))
+      (call $host_call (i32.const 192) (i32.const {}) (i32.const 320) (i32.const 6) (local.get $payload_ptr) (local.get $payload_len) (i32.const 256))
+      (i32.const 256)"#,
+    recorder_service.len()
+  );
+  compile_plugin("build_subscribed_conditional_trap_plugin_wasm", PluginSpec { pages: 2, host_call: true, host_sub: true, defs: &defs, apply: &apply, on_event: &on_event, ..Default::default() })
+}
+
+// ---------------------------------------------------------------------------
+// Fault plugins
+// ---------------------------------------------------------------------------
+
+pub fn build_trapping_plugin_wasm() -> Vec<u8> {
+  compile_plugin("build_trapping_plugin_wasm", PluginSpec { apply: "(unreachable)", on_event: "(unreachable)", on_call: "(unreachable)", ..Default::default() })
+}
+
+pub fn build_infinite_loop_plugin_wasm() -> Vec<u8> {
+  let spin = "(loop $spin (br $spin)) (i32.const 256)";
+  compile_plugin("build_infinite_loop_plugin_wasm", PluginSpec { apply: spin, on_event: spin, on_call: spin, ..Default::default() })
+}
+
+pub fn build_memory_bomb_plugin_wasm(pages_to_grow: u32) -> Vec<u8> {
+  let apply = format!("(drop (memory.grow (i32.const {pages_to_grow}))) {OK_UNIT_WAT}");
+  compile_plugin("build_memory_bomb_plugin_wasm", PluginSpec { apply: &apply, ..Default::default() })
+}
+
+pub fn build_spin_and_dispose_tracker_plugin_wasm(ready_service: &str, dispose_service: &str) -> Vec<u8> {
+  let defs = format!(
+    r#"(data (i32.const 64) "{}") (data (i32.const 128) "{}") (data (i32.const 192) "ready") (data (i32.const 208) "disposed")"#,
+    escape_wat_bytes(ready_service.as_bytes()),
+    escape_wat_bytes(dispose_service.as_bytes())
+  );
+  let on_event =
+    format!("(call $host_call (i32.const 64) (i32.const {}) (i32.const 192) (i32.const 5) (i32.const 0) (i32.const 0) (i32.const 256)) (loop $spin (br $spin)) (i32.const 256)", ready_service.len());
+  let dispose = format!("(call $host_call (i32.const 128) (i32.const {}) (i32.const 208) (i32.const 8) (i32.const 0) (i32.const 0) (i32.const 320))", dispose_service.len());
+  compile_plugin("build_spin_and_dispose_tracker_plugin_wasm", PluginSpec { pages: 2, host_call: true, defs: &defs, on_event: &on_event, dispose: &dispose, ..Default::default() })
+}
+
+pub fn build_gated_loop_plugin_wasm(gate_service: &str, dispose_service: &str, loop_iters: u32, reply_bytes: &[u8]) -> Vec<u8> {
+  let defs = format!(
+    r#"(data (i32.const 64) "{}") (data (i32.const 128) "{}") (data (i32.const 192) "wait") (data (i32.const 208) "disposed") (data (i32.const 512) "{}")"#,
+    escape_wat_bytes(gate_service.as_bytes()),
+    escape_wat_bytes(dispose_service.as_bytes()),
+    escape_wat_bytes(reply_bytes)
+  );
+  let gate_and_work = format!(
+    "(local $i i32) (call $host_call (i32.const 64) (i32.const {}) (i32.const 192) (i32.const 4) (i32.const 0) (i32.const 0) (i32.const 320)) \
+     (local.set $i (i32.const {loop_iters})) (loop $work (local.set $i (i32.sub (local.get $i) (i32.const 1))) (br_if $work (i32.gt_u (local.get $i) (i32.const 0))))",
+    gate_service.len()
+  );
+  let on_event = format!("{gate_and_work} {OK_UNIT_WAT}");
+  let on_call =
+    format!("{gate_and_work} (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 512)) (i32.store (i32.const 264) (i32.const {})) (i32.const 256)", reply_bytes.len());
+  let dispose = format!("(call $host_call (i32.const 128) (i32.const {}) (i32.const 208) (i32.const 8) (i32.const 0) (i32.const 0) (i32.const 320))", dispose_service.len());
+  compile_plugin("build_gated_loop_plugin_wasm", PluginSpec { pages: 2, host_call: true, defs: &defs, on_event: &on_event, on_call: &on_call, dispose: &dispose, ..Default::default() })
+}
+
+pub fn build_stack_overflow_plugin_wasm() -> Vec<u8> {
+  let defs = "(func $recurse (param $n i32) (result i32) (i32.add (local.get $n) (call $recurse (i32.add (local.get $n) (i32.const 1)))))";
+  let apply = format!("(drop (call $recurse (i32.const 1))) {OK_UNIT_WAT}");
+  compile_plugin("build_stack_overflow_plugin_wasm", PluginSpec { defs, apply: &apply, ..Default::default() })
+}
+
+pub fn build_heavy_compile_plugin_wasm(fn_count: usize) -> Vec<u8> {
+  let mut defs = String::with_capacity(fn_count * 180);
+  for i in 0..fn_count {
+    let next = (i + 1) % fn_count;
+    let mul = (i as u32).wrapping_mul(31).wrapping_add(7);
+    let add = (i as u32).wrapping_mul(17).wrapping_add(13);
+    defs.push_str(&format!(
+      "(func $f_{i} (param $x i32) (result i32) (local $acc i32) \
+       (local.set $acc (i32.xor (i32.mul (local.get $x) (i32.const {mul})) (i32.const {add}))) \
+       (local.set $acc (i32.add (i32.rotl (local.get $acc) (i32.const 5)) (i32.const {next}))) \
+       (i32.xor (local.get $acc) (i32.shr_u (local.get $acc) (i32.const 3))))\n"
+    ));
+  }
+  let apply = format!("(drop (call $f_0 (local.get $cfg_len))) {OK_UNIT_WAT}");
+  compile_plugin("build_heavy_compile_plugin_wasm", PluginSpec { defs: &defs, apply: &apply, ..Default::default() })
+}
+
+pub fn build_trapping_event_plugin_wasm() -> Vec<u8> {
+  compile_plugin("build_trapping_event_plugin_wasm", PluginSpec { on_event: "(unreachable)", on_call: "(unreachable)", ..Default::default() })
+}
+
+// ---------------------------------------------------------------------------
+// E2E guest wasm32-wasip2 builder
+// ---------------------------------------------------------------------------
+
+static E2E_BUILD_LOCK: Mutex<()> = Mutex::new(());
+static HAS_WASM32_WASIP2: OnceLock<bool> = OnceLock::new();
+static E2E_WASM_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+fn has_wasm32_wasip2_target() -> bool {
+  *HAS_WASM32_WASIP2.get_or_init(|| {
+    if let Ok(output) = Command::new("rustc").args(["--print", "sysroot"]).output()
+      && output.status.success()
+    {
+      let sysroot = String::from_utf8_lossy(&output.stdout);
+      if Path::new(sysroot.trim()).join("lib").join("rustlib").join("wasm32-wasip2").is_dir() {
+        return true;
+      }
+    }
+    if let Ok(output) = Command::new("rustup").args(["target", "list", "--installed"]).output()
+      && output.status.success()
+    {
+      return String::from_utf8_lossy(&output.stdout).lines().any(|line| line.trim() == "wasm32-wasip2");
+    }
+    false
+  })
+}
+
+pub fn compiled_e2e_guest_wasm() -> PathBuf {
+  assert!(has_wasm32_wasip2_target(), "Rust target `wasm32-wasip2` is required to run cordis-package-wasm E2E guest tests. Install it with: `rustup target add wasm32-wasip2`");
+  if let Some(path) = E2E_WASM_PATH.get() {
+    return path.clone();
+  }
+  let _guard = E2E_BUILD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+  if let Some(path) = E2E_WASM_PATH.get() {
+    return path.clone();
+  }
+
+  let guest_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("e2e_guest");
+  let target_dir = guest_dir.join("target");
+  let status = Command::new("cargo")
+    .args(["build", "--release", "--manifest-path"])
+    .arg(guest_dir.join("Cargo.toml"))
+    .args(["--target", "wasm32-wasip2", "--target-dir"])
+    .arg(&target_dir)
+    .env("CARGO_INCREMENTAL", "0")
+    .status()
+    .expect("spawn cargo build for e2e_guest");
+  assert!(status.success(), "failed to build e2e_guest for wasm32-wasip2: {status}");
+
+  let wasm_path = target_dir.join("wasm32-wasip2").join("release").join("cordis_wasm_e2e_guest.wasm");
+  assert!(wasm_path.exists(), "expected compiled e2e_guest wasm at {}", wasm_path.display());
+
+  let _ = E2E_WASM_PATH.set(wasm_path.clone());
+  wasm_path
+}
