@@ -689,6 +689,6 @@ pub use diagnostics::{DependencyGraphEdge, DependencyGraphNode, DependencyGraphS
 pub use effect::{AbortController, AbortSignal, AbortSubscription, AbortedFuture, AbortedReasonFuture, Disposable, DisposerFn, EffectOutput};
 pub use error::{AccessError, AccessErrorInner, AccessErrorKind, AggregateError, CoreError, CoreErrorKind, FiberError, FiberErrorCode};
 pub use events::{AsyncCascadeMode, AsyncMode, CascadeMode, EventEmitter, EventKey, EventMode, EventOptions, Scope, SyncMode};
-pub use fiber::{Fiber, FiberOptions, FiberSnapshot, FiberState, FiberUpdateEvent};
+pub use fiber::{Fiber, FiberOptions, FiberSnapshot, FiberState, FiberUpdateEvent, RuntimeObservation, UpdateNext};
 pub use plugin::{Plugin, PluginError, PluginFiber};
-pub use service::{CallableService, CheckFn, Located, Scoped, Service, ServiceChangePayload, ServiceEvent, ServiceImpl, ServiceRegistry, locate};
+pub use service::{CallableService, Located, Scoped, Service, ServiceChangePayload, ServiceEvent, ServiceImpl, ServiceRegistry, locate};

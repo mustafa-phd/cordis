@@ -3,6 +3,7 @@ use std::fmt::{self, Write as _};
 
 use serde::{Deserialize, Serialize};
 
+use crate::serde_bridge::{ConfigSerdeError, from_config_value};
 use crate::value::{ConfigObject, ConfigValue};
 
 #[doc(hidden)]
@@ -74,6 +75,39 @@ impl fmt::Display for SchemaError {
 }
 impl std::error::Error for SchemaError {}
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolveError {
+  Schema(Vec<SchemaError>),
+  Serde(ConfigSerdeError),
+}
+impl fmt::Display for ResolveError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Schema(errs) => {
+        for (i, err) in errs.iter().enumerate() {
+          if i > 0 {
+            f.write_str("; ")?;
+          }
+          write!(f, "{err}")?;
+        }
+        Ok(())
+      }
+      Self::Serde(err) => fmt::Display::fmt(err, f),
+    }
+  }
+}
+impl std::error::Error for ResolveError {}
+impl From<Vec<SchemaError>> for ResolveError {
+  fn from(errs: Vec<SchemaError>) -> Self {
+    Self::Schema(errs)
+  }
+}
+impl From<ConfigSerdeError> for ResolveError {
+  fn from(err: ConfigSerdeError) -> Self {
+    Self::Serde(err)
+  }
+}
+
 #[derive(Debug, Clone)]
 pub struct ObjectBuilder {
   fields: BTreeMap<String, Field>,
@@ -81,24 +115,25 @@ pub struct ObjectBuilder {
   last: Option<String>,
 }
 impl ObjectBuilder {
+  fn last_field(&mut self) -> Option<&mut Field> {
+    self.last.as_deref().and_then(|k| self.fields.get_mut(k))
+  }
   pub fn field(mut self, name: &str, schema: SchemaType, required: bool) -> Self {
     self.fields.insert(name.into(), Field::new(schema, required));
     self.last = Some(name.into());
     self
   }
-  pub fn field_with_default(mut self, name: &str, schema: SchemaType, default: ConfigValue) -> Self {
-    self.fields.insert(name.into(), Field::new(schema, false).with_default(default));
-    self.last = Some(name.into());
-    self
+  pub fn field_with_default(self, name: &str, schema: SchemaType, default: ConfigValue) -> Self {
+    self.field(name, schema, false).with_default(default)
   }
   pub fn with_default(mut self, default: ConfigValue) -> Self {
-    if let Some(f) = self.last.as_deref().and_then(|k| self.fields.get_mut(k)) {
+    if let Some(f) = self.last_field() {
       f.default = Some(default);
     }
     self
   }
   pub fn with_description(mut self, description: impl Into<String>) -> Self {
-    if let Some(f) = self.last.as_deref().and_then(|k| self.fields.get_mut(k)) {
+    if let Some(f) = self.last_field() {
       f.description = Some(description.into());
     }
     self
@@ -206,6 +241,9 @@ impl SchemaType {
     let resolved = self.apply_defaults(value, 0);
     self.validate_all(&resolved)?;
     Ok(resolved)
+  }
+  pub fn resolve_typed<T: serde::de::DeserializeOwned>(&self, value: &ConfigValue) -> Result<T, ResolveError> {
+    Ok(from_config_value(self.resolve(value)?)?)
   }
 
   fn apply_defaults(&self, val: &ConfigValue, d: usize) -> ConfigValue {

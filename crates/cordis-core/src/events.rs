@@ -495,15 +495,18 @@ impl EventBus {
     let Some(bucket) = state.buckets.get_mut(bkey) else {
       return TypedLookup::Empty;
     };
+    let finalize = |bucket: &mut EventBucket, result: TypedLookup<F>| {
+      self.publish_bucket_locked(bucket);
+      self.index_bucket_locked(bucket, false, new_tid);
+      result
+    };
     if let Some(hit) = bucket.try_cached::<F>() {
       self.index_bucket_locked(bucket, false, new_tid);
       return hit;
     }
     if bucket.typed.is_some() || bucket.mixed {
       let entries = bucket.ensure_snapshot();
-      self.publish_bucket_locked(bucket);
-      self.index_bucket_locked(bucket, false, new_tid);
-      return TypedLookup::Fallback(entries);
+      return finalize(bucket, TypedLookup::Fallback(entries));
     }
 
     let mut slots = Vec::with_capacity(bucket.entries.len());
@@ -513,17 +516,13 @@ impl EventBus {
         None => {
           bucket.mixed = true;
           let entries = bucket.ensure_snapshot();
-          self.publish_bucket_locked(bucket);
-          self.index_bucket_locked(bucket, false, new_tid);
-          return TypedLookup::Fallback(entries);
+          return finalize(bucket, TypedLookup::Fallback(entries));
         }
       }
     }
     let snap = Arc::new(slots);
     bucket.typed = Some(Arc::clone(&snap) as ArcAny);
-    self.publish_bucket_locked(bucket);
-    self.index_bucket_locked(bucket, false, new_tid);
-    TypedLookup::Typed(snap)
+    finalize(bucket, TypedLookup::Typed(snap))
   }
 
   #[cfg(feature = "raw-events")]

@@ -36,6 +36,35 @@ type ChainCtx = Arc<(Arc<ServerState>, Request, Response, Vec<(Arc<RouteEntry>, 
 pub type RouteNext = Arc<dyn Fn() -> RouteOut + Send + Sync + 'static>;
 pub type HttpMiddleware = Arc<dyn Fn(Request, Response, RouteNext) -> RouteOut + Send + Sync + 'static>;
 
+/// Wraps a plain async `(Request, Response) -> Result<(), ServerError>` function or closure into an `HttpMiddleware`.
+pub fn async_handler<F, Fut>(f: F) -> HttpMiddleware
+where
+  F: Fn(Request, Response) -> Fut + Send + Sync + 'static,
+  Fut: std::future::Future<Output = Res> + Send + 'static,
+{
+  let f = Arc::new(f);
+  Arc::new(move |req, res, _next| {
+    let f = Arc::clone(&f);
+    Box::pin(async move {
+      f(req, res).await?;
+      Ok(None)
+    })
+  })
+}
+
+/// Wraps an async `(Request, Response, RouteNext) -> Result<Option<HttpResponseData>, ServerError>` function or closure into an `HttpMiddleware`.
+pub fn async_middleware<F, Fut>(f: F) -> HttpMiddleware
+where
+  F: Fn(Request, Response, RouteNext) -> Fut + Send + Sync + 'static,
+  Fut: std::future::Future<Output = Res<Option<HttpResponseData>>> + Send + 'static,
+{
+  let f = Arc::new(f);
+  Arc::new(move |req, res, next| {
+    let f = Arc::clone(&f);
+    Box::pin(async move { f(req, res, next).await })
+  })
+}
+
 #[derive(Default)]
 struct RouteTable {
   index: RouteIndex,
@@ -105,17 +134,35 @@ impl FallbackHandle {
 
 macro_rules! impl_http_verbs {
     ($mode:ident) => {
-        impl_http_verbs!(@emit $mode: get => "GET", post => "POST", put => "PUT", patch => "PATCH", delete => "DELETE", head => "HEAD", options => "OPTIONS", all => "ALL");
+        impl_http_verbs!(@emit $mode: get / get_async => "GET", post / post_async => "POST", put / put_async => "PUT", patch / patch_async => "PATCH", delete / delete_async => "DELETE", head / head_async => "HEAD", options / options_async => "OPTIONS", all / all_async => "ALL");
     };
-    (@emit server: $($f:ident => $m:literal),*) => {
-        $(pub fn $f(&self, ctx: &Context, p: impl Into<RoutePath>, h: HttpMiddleware, o: RouteOptions) -> RouteRes {
-            self.register_route(ctx, $m, p, h, o)
-        })*
+    (@emit server: $($f:ident / $fa:ident => $m:literal),*) => {
+        $(
+            pub fn $f(&self, ctx: &Context, p: impl Into<RoutePath>, h: HttpMiddleware, o: RouteOptions) -> RouteRes {
+                self.register_route(ctx, $m, p, h, o)
+            }
+            pub fn $fa<F, Fut>(&self, ctx: &Context, p: impl Into<RoutePath>, h: F) -> RouteRes
+            where
+                F: Fn(Request, Response) -> Fut + Send + Sync + 'static,
+                Fut: std::future::Future<Output = Res> + Send + 'static,
+            {
+                self.on(ctx, $m, p, h)
+            }
+        )*
     };
-    (@emit group: $($f:ident => $m:literal),*) => {
-        $(pub fn $f(&self, p: impl Into<RoutePath>, h: HttpMiddleware, o: RouteOptions) -> RouteRes {
-            self.register_http($m, p, h, o)
-        })*
+    (@emit group: $($f:ident / $fa:ident => $m:literal),*) => {
+        $(
+            pub fn $f(&self, p: impl Into<RoutePath>, h: HttpMiddleware, o: RouteOptions) -> RouteRes {
+                self.register_http($m, p, h, o)
+            }
+            pub fn $fa<F, Fut>(&self, p: impl Into<RoutePath>, h: F) -> RouteRes
+            where
+                F: Fn(Request, Response) -> Fut + Send + Sync + 'static,
+                Fut: std::future::Future<Output = Res> + Send + 'static,
+            {
+                self.on($m, p, h)
+            }
+        )*
     };
 }
 
@@ -301,9 +348,30 @@ impl Server {
     table.index.insert(id, &method, &full);
     Ok(handle)
   }
+  pub fn on<F, Fut>(&self, ctx: &Context, m: &str, p: impl Into<RoutePath>, h: F) -> RouteRes
+  where
+    F: Fn(Request, Response) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Res> + Send + 'static,
+  {
+    self.on_with_options(ctx, m, p, RouteOptions::new(), h)
+  }
+  pub fn on_with_options<F, Fut>(&self, ctx: &Context, m: &str, p: impl Into<RoutePath>, o: RouteOptions, h: F) -> RouteRes
+  where
+    F: Fn(Request, Response) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Res> + Send + 'static,
+  {
+    self.register_route(ctx, m, p, async_handler(h), o)
+  }
   impl_http_verbs!(server);
   pub fn fallback(&self, ctx: &Context, h: HttpMiddleware) -> Res<Arc<FallbackHandle>> {
     self.prefix_fallback(ctx, "/", h, RouteOptions::new())
+  }
+  pub fn fallback_async<F, Fut>(&self, ctx: &Context, h: F) -> Res<Arc<FallbackHandle>>
+  where
+    F: Fn(Request, Response) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Res> + Send + 'static,
+  {
+    self.fallback(ctx, async_handler(h))
   }
   pub fn prefix_fallback(&self, ctx: &Context, prefix: impl Into<RoutePath>, h: HttpMiddleware, options: RouteOptions) -> Res<Arc<FallbackHandle>> {
     let base = self.resolve_prefix(ctx);
@@ -499,6 +567,20 @@ impl RouteGroup {
     let full = join_prefix(&self.prefix, p.into().as_str());
     self.server.register_route(&self.ctx, m, full, wrap_with_hooks(cb, hooks), opts)
   }
+  pub fn on<F, Fut>(&self, m: &str, p: impl Into<RoutePath>, h: F) -> RouteRes
+  where
+    F: Fn(Request, Response) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Res> + Send + 'static,
+  {
+    self.on_with_options(m, p, RouteOptions::new(), h)
+  }
+  pub fn on_with_options<F, Fut>(&self, m: &str, p: impl Into<RoutePath>, o: RouteOptions, h: F) -> RouteRes
+  where
+    F: Fn(Request, Response) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Res> + Send + 'static,
+  {
+    self.register_http(m, p, async_handler(h), o)
+  }
   impl_http_verbs!(group);
   pub fn register_wasm_route(&self, m: &str, p: impl Into<RoutePath>, h: WasmPluginHandler, o: RouteOptions) -> RouteRes {
     self.register_typed_wasm_route(m, p, wasm_plugin_to_http(h), o)
@@ -509,6 +591,13 @@ impl RouteGroup {
   pub fn fallback(&self, h: HttpMiddleware) -> Res<Arc<FallbackHandle>> {
     let wrapped = wrap_with_hooks(h, self.hooks.clone());
     self.server.prefix_fallback(&self.ctx, self.prefix.as_str(), wrapped, self.options.clone())
+  }
+  pub fn fallback_async<F, Fut>(&self, h: F) -> Res<Arc<FallbackHandle>>
+  where
+    F: Fn(Request, Response) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Res> + Send + 'static,
+  {
+    self.fallback(async_handler(h))
   }
   pub fn fallback_typed_wasm(&self, h: WasmHttpHandler) -> Res<Arc<FallbackHandle>> {
     self.fallback(typed_wasm_middleware(h))
@@ -575,46 +664,48 @@ async fn execute_http_pipeline(state: Arc<ServerState>, req: Request, hbytes: us
   } else {
     let comp = &state.config.compression;
     data.body = match data.body {
-      FinalizedBody::Bytes(b) => {
-        if let Some(e) = select_compression(comp, data.status, ae.as_deref(), &data.headers, Some(b.len() as u64))
-          && let Ok(c) = compress_bytes_native_async(e, b.clone()).await
-        {
-          apply_compression_headers(&mut data.headers, e);
-          FinalizedBody::NativeBytes(c)
-        } else {
-          FinalizedBody::Bytes(b)
-        }
+      FinalizedBody::Bytes(b) => maybe_compress_bytes(comp, data.status, ae.as_deref(), &mut data.headers, b, FinalizedBody::Bytes).await,
+      FinalizedBody::NativeBytes(b) => maybe_compress_bytes(comp, data.status, ae.as_deref(), &mut data.headers, b, FinalizedBody::NativeBytes).await,
+      FinalizedBody::Stream { stream, content_length } => {
+        maybe_compress_stream(comp, data.status, ae.as_deref(), &mut data.headers, stream, content_length, hdr_cl, |stream, content_length| FinalizedBody::Stream { stream, content_length })
       }
-      FinalizedBody::NativeBytes(b) => {
-        if let Some(e) = select_compression(comp, data.status, ae.as_deref(), &data.headers, Some(b.len() as u64))
-          && let Ok(c) = compress_bytes_native_async(e, b.clone()).await
-        {
-          apply_compression_headers(&mut data.headers, e);
-          FinalizedBody::NativeBytes(c)
-        } else {
-          FinalizedBody::NativeBytes(b)
-        }
+      FinalizedBody::NativeStream { stream, content_length } => {
+        maybe_compress_stream(comp, data.status, ae.as_deref(), &mut data.headers, stream, content_length, hdr_cl, |stream, content_length| FinalizedBody::NativeStream { stream, content_length })
       }
-      FinalizedBody::Stream { stream, content_length } => match select_compression(comp, data.status, ae.as_deref(), &data.headers, None) {
-        Some(e) => {
-          apply_compression_headers(&mut data.headers, e);
-          let inner = into_inner(stream);
-          FinalizedBody::NativeStream { stream: Mutex::new(compress_stream_to_native(e, inner)), content_length: None }
-        }
-        None => FinalizedBody::Stream { stream, content_length: content_length.or(hdr_cl) },
-      },
-      FinalizedBody::NativeStream { stream, content_length } => match select_compression(comp, data.status, ae.as_deref(), &data.headers, None) {
-        Some(e) => {
-          apply_compression_headers(&mut data.headers, e);
-          let inner = into_inner(stream);
-          FinalizedBody::NativeStream { stream: Mutex::new(compress_stream_to_native(e, inner)), content_length: None }
-        }
-        None => FinalizedBody::NativeStream { stream, content_length: content_length.or(hdr_cl) },
-      },
       other => other,
     };
   }
   data
+}
+
+async fn maybe_compress_bytes<B: AsRef<[u8]> + Clone + Send + 'static>(
+  comp: &CompressionConfig, status: u16, ae: Option<&str>, headers: &mut Headers, body: B, wrap: fn(B) -> FinalizedBody,
+) -> FinalizedBody {
+  if let Some(e) = select_compression(comp, status, ae, headers, Some(body.as_ref().len() as u64))
+    && let Ok(c) = compress_bytes_native_async(e, body.clone()).await
+  {
+    apply_compression_headers(headers, e);
+    FinalizedBody::NativeBytes(c)
+  } else {
+    wrap(body)
+  }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_compress_stream<B, S>(
+  comp: &CompressionConfig, status: u16, ae: Option<&str>, headers: &mut Headers, stream: Mutex<S>, content_length: Option<u64>, hdr_cl: Option<u64>, wrap: fn(Mutex<S>, Option<u64>) -> FinalizedBody,
+) -> FinalizedBody
+where
+  B: AsRef<[u8]> + Send + 'static,
+  S: futures_util::Stream<Item = Res<B>> + Unpin + Send + 'static,
+{
+  match select_compression(comp, status, ae, headers, None) {
+    Some(e) => {
+      apply_compression_headers(headers, e);
+      FinalizedBody::NativeStream { stream: Mutex::new(compress_stream_to_native(e, into_inner(stream))), content_length: None }
+    }
+    None => wrap(stream, content_length.or(hdr_cl)),
+  }
 }
 
 async fn with_timeout<T>(ms: u64, fut: impl std::future::Future<Output = Res<T>>) -> Res<T> {
@@ -788,6 +879,15 @@ fn encode_ntex_response(resp: HttpResponseData) -> HttpResponse {
     util::Bytes as NB,
   };
   type BoxErr = std::rc::Rc<dyn std::error::Error>;
+  fn finish_stream<S>(mut b: ntex::http::ResponseBuilder, s: S, content_length: Option<u64>) -> HttpResponse
+  where
+    S: futures_util::Stream<Item = Result<NB, std::io::Error>> + Unpin + 'static,
+  {
+    match content_length {
+      Some(len) => b.body(Body::from_message(SizedStream::new(len, s.map(|x| x.map_err(|e| std::rc::Rc::new(e) as BoxErr))))),
+      None => b.streaming(s),
+    }
+  }
   let code = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
   let mut b = HttpResponse::builder(code);
   let close = resp.force_close || resp.headers.inner.get_all(CONNECTION).any(|v| v.as_bytes().eq_ignore_ascii_case(b"close"));
@@ -796,20 +896,10 @@ fn encode_ntex_response(resp: HttpResponseData) -> HttpResponse {
     FinalizedBody::Head { content_length: Some(len) } => b.body(Body::from_message(SizedStream::new(len, futures_util::stream::empty::<Result<NB, BoxErr>>()))),
     FinalizedBody::Head { content_length: None } => b.body(Body::None),
     FinalizedBody::NativeBytes(d) => b.body(d),
-    FinalizedBody::NativeStream { stream, content_length } => {
-      let s = into_inner(stream).map(|x| x.map_err(|e| std::io::Error::other(e.to_string())));
-      match content_length {
-        Some(len) => b.body(Body::from_message(SizedStream::new(len, s.map(|x| x.map_err(|e| std::rc::Rc::new(e) as BoxErr))))),
-        None => b.streaming(s),
-      }
-    }
     FinalizedBody::Bytes(d) => b.body(NB::copy_from_slice(&d)),
+    FinalizedBody::NativeStream { stream, content_length } => finish_stream(b, into_inner(stream).map(|x| x.map_err(|e| std::io::Error::other(e.to_string()))), content_length),
     FinalizedBody::Stream { stream, content_length } => {
-      let s = into_inner(stream).map(|x| x.map(|d| NB::copy_from_slice(&d)).map_err(|e| std::io::Error::other(e.to_string())));
-      match content_length {
-        Some(len) => b.body(Body::from_message(SizedStream::new(len, s.map(|x| x.map_err(|e| std::rc::Rc::new(e) as BoxErr))))),
-        None => b.streaming(s),
-      }
+      finish_stream(b, into_inner(stream).map(|x| x.map(|d| NB::copy_from_slice(&d)).map_err(|e| std::io::Error::other(e.to_string()))), content_length)
     }
   };
   *r.headers_mut() = resp.headers.inner;

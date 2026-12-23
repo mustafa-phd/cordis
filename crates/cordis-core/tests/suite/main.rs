@@ -26,6 +26,7 @@ mod optional_inject;
 mod perf_indexes_and_fast_path;
 mod plugin;
 mod provider_reload_and_contenders;
+mod runtime_fixes_hooks_events;
 mod scoped_and_async_events;
 mod service_dispose;
 mod service_slots_and_realms;

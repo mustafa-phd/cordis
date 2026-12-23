@@ -9,7 +9,7 @@ repository.workspace = true
 
 [features]
 default = ["runtime", "wasm-host", "builder", "integrity", "full-services"]
-wasm-host = ["runtime"]
+wasm-host = ["runtime", "cordis-package-wasm/host"]
 runtime = [
   "dep:cordis-core",
   "dep:cordis-integrity",
@@ -17,6 +17,7 @@ runtime = [
   "dep:cordis-logger",
   "dep:cordis-spec",
   "dep:cordis-package-wasm",
+  "cordis-package-wasm/host",
   "dep:futures-util",
   "dep:getrandom",
   "dep:postcard",
@@ -45,7 +46,7 @@ cordis-integrity = { path = "../cordis-integrity", features = ["pqc", "ledger"],
 cordis-fs = { path = "../cordis-fs", optional = true }
 cordis-logger = { path = "../cordis-logger", optional = true }
 cordis-spec = { path = "../cordis-spec", optional = true }
-cordis-package-wasm = { path = "../cordis-package-wasm", optional = true }
+cordis-package-wasm = { path = "../cordis-package-wasm", default-features = false, optional = true }
 futures-util = { workspace = true, optional = true }
 postcard = { workspace = true, optional = true }
 saphyr-parser = { workspace = true, optional = true }

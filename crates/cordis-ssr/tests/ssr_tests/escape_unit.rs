@@ -375,3 +375,47 @@ fn escape_template_blocks_html5_parser_differential_breakouts() {
     assert_eq!(buf, esc.as_ref());
   }
 }
+
+#[test]
+fn escape_template_blocks_foreign_content_svg_and_math_breakouts() {
+  // Foreign <style>, <title>, self-closing <template/>, unclosed foreign <template>,
+  // foreign CDATA smuggling, and integration-point edge cases must never leave an
+  // unescaped </template> that can close the outer streaming slot envelope.
+  for payload in [
+    "<svg><style></template><script>alert(1)</script></style></svg>", "<svg><title></template><script>alert(1)</script></title></svg>",
+    "<math><style></template><script>alert(1)</script></style></math>", "<svg><template/></svg></template><script>alert(1)</script>",
+    "<svg><g><template></g></svg></template><script>alert(1)</script>", "<svg><g><foreignObject></g><template></svg></template><script>alert(1)</script>",
+    "<svg><![CDATA[</svg><template>]]></svg></template><script>alert(1)</script>", "<svg><foreignObject><div><![CDATA[></template><script>alert(1)</script>]]></foreignObject></svg>",
+    "<math><annotation-xml><template></annotation-xml></math></template><script>alert(1)</script>", "<math><mtext><mglyph><template></mglyph></mtext></math></template><script>alert(1)</script>",
+  ] {
+    let esc = escape_template(payload);
+    assert!(!esc.to_ascii_lowercase().contains("</template"), "escaped output still contained </template for {payload:?}: {esc:?}");
+    let mut buf = String::new();
+    write_escaped_template(payload, &mut buf);
+    assert_eq!(buf, esc.as_ref());
+  }
+
+  // HTML integration points and foreign breakout tags preserve balanced inner HTML <template>
+  // while still escaping any trailing unmatched </template>.
+  assert_eq!(
+    escape_template("<svg><foreignObject><template></template></foreignObject></svg></template><script>alert(1)</script>").as_ref(),
+    "<svg><foreignObject><template></template></foreignObject></svg>&lt;/template><script>alert(1)</script>"
+  );
+  assert_eq!(
+    escape_template("<math><mtext><template></template></mtext></math></template><script>alert(1)</script>").as_ref(),
+    "<math><mtext><template></template></mtext></math>&lt;/template><script>alert(1)</script>"
+  );
+  assert_eq!(
+    escape_template("<math><annotation-xml encoding=\"text/html\"><template></template></annotation-xml></math></template>").as_ref(),
+    "<math><annotation-xml encoding=\"text/html\"><template></template></annotation-xml></math>&lt;/template>"
+  );
+  assert_eq!(escape_template("<svg><p><template></template></svg></template>").as_ref(), "<svg><p><template></template></svg>&lt;/template>");
+  assert_eq!(escape_template("<svg><font color=\"red\"><template></template></svg></template>").as_ref(), "<svg><font color=\"red\"><template></template></svg>&lt;/template>");
+  assert_eq!(escape_template("<template><svg><style></template></style></svg></template>").as_ref(), "<template><svg><style>&lt;/template></style></svg></template>");
+
+  // Balanced HTML <template> inside SVG <foreignObject> stays zero-allocation (Cow::Borrowed).
+  let balanced = "<svg><foreignObject><template><p>ok</p></template></foreignObject></svg>";
+  let res = escape_template(balanced);
+  assert!(matches!(res, Cow::Borrowed(_)));
+  assert_eq!(res.as_ref(), balanced);
+}

@@ -948,11 +948,4 @@ pub fn validate_http_config(config: &HttpConfig) -> Result<(), ConfigValidationE
   validate_and_compile_proxy(config).map(|_| ())
 }
 
-pub mod cookie {
-  use url::Url;
-
-  pub trait CookieStore: Send + Sync + 'static {
-    fn store_response_cookies(&self, url: &Url, set_cookie_headers: &[String]);
-    fn cookie_header_for_url(&self, url: &Url) -> Option<String>;
-  }
-}
+pub use crate::cookie;

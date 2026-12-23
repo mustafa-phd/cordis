@@ -79,7 +79,7 @@ pub mod error {
 }
 
 pub mod entry {
-  pub use cordis_package_sdk::fs::{DirEntry, EntryType, Stats};
+  pub use cordis_package_wasm::wire::fs::{DirEntry, EntryType, Stats};
   use serde::{Deserialize, Serialize};
   use url::Url;
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

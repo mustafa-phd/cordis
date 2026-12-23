@@ -1,7 +1,102 @@
 //! Feature-gated server middlewares: `acl`, `cors`, `forwarded`, `rate_limit`, `static_files`.
 
+#[cfg(any(feature = "acl", feature = "forwarded"))]
+mod net_match {
+  #[cfg(feature = "forwarded")]
+  use std::net::IpAddr;
+  use std::net::Ipv6Addr;
+
+  pub(crate) fn parse_bracketed_v6(s: &str, strict_port: bool) -> Option<Ipv6Addr> {
+    let rest = s.strip_prefix('[')?;
+    let (inner, after) = rest.split_once(']')?;
+    if strict_port && !after.is_empty() {
+      after.strip_prefix(':')?.parse::<u16>().ok()?;
+    }
+    inner.parse::<Ipv6Addr>().ok()
+  }
+
+  pub(crate) fn strip_port_v4_or_host(s: &str) -> Option<&str> {
+    match s.rsplit_once(':') {
+      Some((h, p)) if !h.contains(':') && p.parse::<u16>().is_ok() => Some(h),
+      Some(_) => None,
+      None => Some(s),
+    }
+  }
+
+  #[cfg(feature = "forwarded")]
+  pub(crate) fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+      IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+      v4 => v4,
+    }
+  }
+
+  #[cfg(feature = "forwarded")]
+  pub(crate) trait IpBits: Copy + Eq + std::hash::Hash {
+    const MAX_PREFIX: u8;
+    fn mask(prefix: u8) -> Self;
+    fn masked(self, mask: Self) -> Self;
+  }
+
+  #[cfg(feature = "forwarded")]
+  impl IpBits for u32 {
+    const MAX_PREFIX: u8 = 32;
+    #[inline]
+    fn mask(prefix: u8) -> Self {
+      u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0)
+    }
+    #[inline]
+    fn masked(self, mask: Self) -> Self {
+      self & mask
+    }
+  }
+
+  #[cfg(feature = "forwarded")]
+  impl IpBits for u128 {
+    const MAX_PREFIX: u8 = 128;
+    #[inline]
+    fn mask(prefix: u8) -> Self {
+      u128::MAX.checked_shl(128 - u32::from(prefix)).unwrap_or(0)
+    }
+    #[inline]
+    fn masked(self, mask: Self) -> Self {
+      self & mask
+    }
+  }
+
+  #[cfg(feature = "forwarded")]
+  #[derive(Debug, Clone, Default, PartialEq, Eq)]
+  pub(crate) struct CidrTable<T: IpBits> {
+    any: bool,
+    buckets: Vec<(T, std::collections::HashSet<T>)>,
+  }
+
+  #[cfg(feature = "forwarded")]
+  impl<T: IpBits> CidrTable<T> {
+    pub(crate) fn from_entries(entries: impl IntoIterator<Item = (T, u8)>) -> Self {
+      let mut any = false;
+      let mut map: std::collections::BTreeMap<u8, std::collections::HashSet<T>> = std::collections::BTreeMap::new();
+      for (bits, prefix) in entries {
+        if prefix == 0 {
+          any = true;
+        } else if prefix <= T::MAX_PREFIX {
+          let m = T::mask(prefix);
+          map.entry(prefix).or_default().insert(bits.masked(m));
+        }
+      }
+      let buckets = if any { Vec::new() } else { map.into_iter().rev().map(|(pfx, set)| (T::mask(pfx), set)).collect() };
+      Self { any, buckets }
+    }
+
+    pub(crate) fn contains(&self, bits: T) -> bool {
+      self.any || self.buckets.iter().any(|&(mask, ref nets)| nets.contains(&bits.masked(mask)))
+    }
+  }
+}
+
 #[cfg(feature = "acl")]
 pub mod acl {
+  use super::net_match::{parse_bracketed_v6, strip_port_v4_or_host};
   use serde::{Deserialize, Serialize};
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
   #[serde(rename_all = "snake_case")]
@@ -20,22 +115,13 @@ pub mod acl {
     if s.is_empty() {
       return None;
     }
-    if let Some(r) = s.strip_prefix('[') {
-      let (inner, after) = r.split_once(']')?;
-      if !after.is_empty() {
-        after.strip_prefix(':')?.parse::<u16>().ok()?;
-      }
-      return inner.parse::<std::net::Ipv6Addr>().ok().map(|i| i.to_string());
+    if s.starts_with('[') {
+      return parse_bracketed_v6(&s, true).map(|ip| ip.to_string());
     }
     if let Ok(ip) = s.parse::<std::net::Ipv6Addr>() {
       return Some(ip.to_string());
     }
-    let host = match s.rsplit_once(':') {
-      Some((h, p)) if !h.contains(':') && p.parse::<u16>().is_ok() => h,
-      Some(_) => return None,
-      None => s.as_str(),
-    };
-    let host = host.trim_end_matches('.');
+    let host = strip_port_v4_or_host(&s)?.trim_end_matches('.');
     (!host.is_empty()).then(|| host.to_owned())
   }
   #[derive(Debug, Clone, Default)]
@@ -245,19 +331,9 @@ pub mod cors {
 
 #[cfg(feature = "forwarded")]
 pub mod forwarded {
+  use super::net_match::{CidrTable, IpBits, normalize_ip as norm_ip, parse_bracketed_v6, strip_port_v4_or_host};
   use serde::{Deserialize, Serialize};
-  use std::collections::{BTreeMap, HashSet};
   use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-
-  #[inline]
-  fn v4_mask(prefix: u8) -> u32 {
-    u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0)
-  }
-
-  #[inline]
-  fn v6_mask(prefix: u8) -> u128 {
-    u128::MAX.checked_shl(128 - u32::from(prefix)).unwrap_or(0)
-  }
 
   #[derive(Debug, Clone, Copy, PartialEq, Eq)]
   pub struct IpRange(IpAddr, u8);
@@ -266,7 +342,7 @@ pub mod forwarded {
       let t = cidr.trim();
       let (s, pfx) = t.split_once('/').map_or((t, None), |(i, p)| (i, Some(p)));
       let ip = s.parse::<IpAddr>().ok()?;
-      let max = if ip.is_ipv4() { 32 } else { 128 };
+      let max = if ip.is_ipv4() { u32::MAX_PREFIX } else { u128::MAX_PREFIX };
       let p = match pfx {
         Some(v) => v.parse::<u8>().ok()?,
         None => max,
@@ -277,41 +353,36 @@ pub mod forwarded {
       if let IpAddr::V6(v6) = ip
         && let Some(v4) = v6.to_ipv4_mapped()
       {
-        return if p >= 96 { Some(Self(IpAddr::V4(v4), p - 96)) } else { Some(Self(IpAddr::V6(Ipv6Addr::from(u128::from(v6) & v6_mask(p))), p)) };
+        return if p >= 96 { Some(Self(IpAddr::V4(v4), p - 96)) } else { Some(Self(IpAddr::V6(Ipv6Addr::from(u128::from(v6) & u128::mask(p))), p)) };
       }
       Some(Self(ip, p))
     }
     pub fn contains(self, ip: IpAddr) -> bool {
       match (self.0, normalize_ip(ip)) {
         (IpAddr::V4(a), IpAddr::V4(b)) => {
-          let m = v4_mask(self.1);
-          (u32::from(a) & m) == (u32::from(b) & m)
+          let m = u32::mask(self.1);
+          u32::from(a).masked(m) == u32::from(b).masked(m)
         }
         (IpAddr::V6(a), IpAddr::V6(b)) => {
-          let m = v6_mask(self.1);
-          (u128::from(a) & m) == (u128::from(b) & m)
+          let m = u128::mask(self.1);
+          u128::from(a).masked(m) == u128::from(b).masked(m)
         }
         _ => false,
       }
     }
   }
   pub fn normalize_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-      IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
-      v4 => v4,
-    }
+    norm_ip(ip)
   }
   pub fn parse_ip(raw: &str) -> Option<IpAddr> {
     let s = raw.trim().trim_matches('"');
-    if let Some(r) = s.strip_prefix('[') {
-      return r.split(']').next()?.parse::<Ipv6Addr>().ok().map(|v| normalize_ip(IpAddr::V6(v)));
+    if s.starts_with('[') {
+      return parse_bracketed_v6(s, false).map(|v| normalize_ip(IpAddr::V6(v)));
     }
     if let Ok(ip) = s.parse::<IpAddr>() {
       return Some(normalize_ip(ip));
     }
-    let (h, p) = s.rsplit_once(':')?;
-    p.parse::<u16>().ok()?;
-    h.parse::<Ipv4Addr>().ok().map(IpAddr::V4)
+    strip_port_v4_or_host(s)?.parse::<Ipv4Addr>().ok().map(IpAddr::V4)
   }
   #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
   #[serde(rename_all = "snake_case")]
@@ -324,59 +395,24 @@ pub mod forwarded {
   }
   #[derive(Debug, Clone, Default, PartialEq, Eq)]
   struct CompiledRanges {
-    v4_any: bool,
-    v6_any: bool,
-    /// Distinct non-zero IPv4 prefix masks (<= 32 entries) paired with masked network addresses.
-    v4: Vec<(u32, HashSet<u32>)>,
-    /// Distinct non-zero IPv6 prefix masks (<= 128 entries) paired with masked network addresses.
-    v6: Vec<(u128, HashSet<u128>)>,
+    v4: CidrTable<u32>,
+    v6: CidrTable<u128>,
   }
   impl CompiledRanges {
     fn from_ranges(ranges: impl IntoIterator<Item = IpRange>) -> Self {
-      let mut v4_any = false;
-      let mut v6_any = false;
-      let mut v4_map: BTreeMap<u8, HashSet<u32>> = BTreeMap::new();
-      let mut v6_map: BTreeMap<u8, HashSet<u128>> = BTreeMap::new();
+      let (mut v4, mut v6) = (Vec::new(), Vec::new());
       for range in ranges {
         match range.0 {
-          IpAddr::V4(v4) => {
-            if range.1 == 0 {
-              v4_any = true;
-            } else if range.1 <= 32 {
-              let mask = v4_mask(range.1);
-              v4_map.entry(range.1).or_default().insert(u32::from(v4) & mask);
-            }
-          }
-          IpAddr::V6(v6) => {
-            if range.1 == 0 {
-              v6_any = true;
-            } else if range.1 <= 128 {
-              let mask = v6_mask(range.1);
-              v6_map.entry(range.1).or_default().insert(u128::from(v6) & mask);
-            }
-          }
+          IpAddr::V4(ip) => v4.push((u32::from(ip), range.1)),
+          IpAddr::V6(ip) => v6.push((u128::from(ip), range.1)),
         }
       }
-      let v4 = if v4_any { Vec::new() } else { v4_map.into_iter().rev().map(|(pfx, set)| (v4_mask(pfx), set)).collect() };
-      let v6 = if v6_any { Vec::new() } else { v6_map.into_iter().rev().map(|(pfx, set)| (v6_mask(pfx), set)).collect() };
-      Self { v4_any, v6_any, v4, v6 }
+      Self { v4: CidrTable::from_entries(v4), v6: CidrTable::from_entries(v6) }
     }
     fn contains(&self, ip: IpAddr) -> bool {
       match normalize_ip(ip) {
-        IpAddr::V4(v4) => {
-          if self.v4_any {
-            return true;
-          }
-          let bits = u32::from(v4);
-          self.v4.iter().any(|&(mask, ref nets)| nets.contains(&(bits & mask)))
-        }
-        IpAddr::V6(v6) => {
-          if self.v6_any {
-            return true;
-          }
-          let bits = u128::from(v6);
-          self.v6.iter().any(|&(mask, ref nets)| nets.contains(&(bits & mask)))
-        }
+        IpAddr::V4(v4) => self.v4.contains(u32::from(v4)),
+        IpAddr::V6(v6) => self.v6.contains(u128::from(v6)),
       }
     }
   }
@@ -992,21 +1028,40 @@ pub mod static_files {
     Ok(PhasePlan { direct, allow_redirect, precompressed, index, extensions })
   }
   #[cfg(not(target_arch = "wasm32"))]
-  fn is_url_excluded(root: &Url, url: &Url, excludes: &GlobMatcher) -> bool {
+  fn url_rel_segments(root: &Url, url: &Url) -> Option<Vec<String>> {
     let root_str = root.as_str();
     let url_str = url.as_str();
     let Some(encoded_rel) = url_str.strip_prefix(root_str) else {
-      return url_str != root_str.trim_end_matches('/');
+      return (url_str == root_str.trim_end_matches('/')).then(Vec::new);
     };
-    let Some(decoded) = cordis_fs::decode_percent_strict(encoded_rel) else {
-      return true;
+    let decoded = cordis_fs::decode_percent_strict(encoded_rel)?;
+    Some(decoded.split('/').filter(|s| !s.is_empty() && *s != ".").map(str::to_owned).collect())
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  fn check_single_url_access(root: &Url, url: &Url, excludes: &GlobMatcher, dotfiles: DotfilesPolicy) -> Result<(), FsError> {
+    let Some(segs) = url_rel_segments(root, url) else {
+      return Err(FsError::new(FsErrorCode::NotFound, None, "excluded"));
     };
-    let rel = decoded.split('/').filter(|s| !s.is_empty() && *s != ".").collect::<Vec<_>>().join("/");
-    excludes.is_match(&rel)
+    if segs.iter().any(|s| s.starts_with('.')) {
+      match dotfiles {
+        DotfilesPolicy::Deny => return Err(FsError::new(FsErrorCode::PermissionDenied, None, "dotfile denied")),
+        DotfilesPolicy::Ignore => return Err(FsError::new(FsErrorCode::NotFound, None, "dotfile ignored")),
+        DotfilesPolicy::Allow => {}
+      }
+    }
+    if excludes.is_match(&segs.join("/")) {
+      return Err(FsError::new(FsErrorCode::NotFound, None, "excluded"));
+    }
+    Ok(())
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  fn check_url_access(root: &Url, logical: &Url, canonical: &Url, excludes: &GlobMatcher, dotfiles: DotfilesPolicy) -> Result<(), FsError> {
+    check_single_url_access(root, logical, excludes, dotfiles)?;
+    check_single_url_access(root, canonical, excludes, dotfiles)
   }
   #[cfg(not(target_arch = "wasm32"))]
   async fn eval_file_list(
-    fs: &Fs, root: &Url, excludes: &GlobMatcher, urls: &[Url], results: &[Result<ResolveAndStatResult, FsError>], list: &[FileCandidate],
+    fs: &Fs, root: &Url, excludes: &GlobMatcher, dotfiles: DotfilesPolicy, urls: &[Url], results: &[Result<ResolveAndStatResult, FsError>], list: &[FileCandidate],
   ) -> Result<Option<ResolveOutcome>, FsError> {
     let mut extra: Option<(usize, Vec<Result<ResolveAndStatResult, FsError>>)> = None;
     for (pos, cand) in list.iter().enumerate() {
@@ -1021,12 +1076,11 @@ pub mod static_files {
         fb.get(pos - base)
       };
       match res {
-        Some(Ok(r)) if r.stats.entry_type == EntryType::File => {
-          if is_url_excluded(root, &cand.logical, excludes) || is_url_excluded(root, &r.url, excludes) {
-            continue;
-          }
-          return Ok(Some(into_file_outcome(cand.logical.clone(), r.clone(), cand.precompressed)));
-        }
+        Some(Ok(r)) if r.stats.entry_type == EntryType::File => match check_url_access(root, &cand.logical, &r.url, excludes, dotfiles) {
+          Ok(()) => return Ok(Some(into_file_outcome(cand.logical.clone(), r.clone(), cand.precompressed))),
+          Err(e) if e.code == FsErrorCode::PermissionDenied => return Err(e),
+          Err(_) => continue,
+        },
         Some(Err(e)) if cand.precompressed.is_none() && is_security_err(e) => return Err(e.clone()),
         _ => {}
       }
@@ -1034,8 +1088,10 @@ pub mod static_files {
     Ok(None)
   }
   #[cfg(not(target_arch = "wasm32"))]
-  async fn eval_phase(fs: &Fs, root: &Url, excludes: &GlobMatcher, urls: &[Url], results: &[Result<ResolveAndStatResult, FsError>], phase: &PhasePlan) -> Result<ResolveOutcome, FsError> {
-    if let Some(found) = eval_file_list(fs, root, excludes, urls, results, &phase.precompressed).await? {
+  async fn eval_phase(
+    fs: &Fs, root: &Url, excludes: &GlobMatcher, dotfiles: DotfilesPolicy, urls: &[Url], results: &[Result<ResolveAndStatResult, FsError>], phase: &PhasePlan,
+  ) -> Result<ResolveOutcome, FsError> {
+    if let Some(found) = eval_file_list(fs, root, excludes, dotfiles, urls, results, &phase.precompressed).await? {
       return Ok(found);
     }
     let direct_res = match results.get(phase.direct.idx) {
@@ -1047,26 +1103,22 @@ pub mod static_files {
     };
     match direct_res {
       Ok(r) if r.stats.entry_type == EntryType::File => {
-        if is_url_excluded(root, &phase.direct.logical, excludes) || is_url_excluded(root, &r.url, excludes) {
-          return Err(FsError::new(FsErrorCode::NotFound, None, "excluded"));
-        }
+        check_url_access(root, &phase.direct.logical, &r.url, excludes, dotfiles)?;
         Ok(into_file_outcome(phase.direct.logical.clone(), r, None))
       }
       Ok(r) if r.stats.entry_type == EntryType::Directory => {
-        if is_url_excluded(root, &phase.direct.logical, excludes) || is_url_excluded(root, &r.url, excludes) {
-          return Err(FsError::new(FsErrorCode::NotFound, None, "excluded"));
-        }
+        check_url_access(root, &phase.direct.logical, &r.url, excludes, dotfiles)?;
         if phase.allow_redirect {
           return Ok(ResolveOutcome::RedirectDir);
         }
-        if let Some(found) = eval_file_list(fs, root, excludes, urls, results, &phase.index).await? {
+        if let Some(found) = eval_file_list(fs, root, excludes, dotfiles, urls, results, &phase.index).await? {
           return Ok(found);
         }
         Err(FsError::new(FsErrorCode::NotFound, None, "index not found"))
       }
       Err(e) => {
         if e.code == FsErrorCode::NotFound
-          && let Some(found) = eval_file_list(fs, root, excludes, urls, results, &phase.extensions).await?
+          && let Some(found) = eval_file_list(fs, root, excludes, dotfiles, urls, results, &phase.extensions).await?
         {
           return Ok(found);
         }
@@ -1090,7 +1142,7 @@ pub mod static_files {
       None => None,
     };
     let results = fs.resolve_and_stat_batch(&urls, StatOptions::default()).await?;
-    match eval_phase(fs, root, excludes, &urls, &results, &primary).await {
+    match eval_phase(fs, root, excludes, cfg.dotfiles, &urls, &results, &primary).await {
       Err(e) if e.code == FsErrorCode::NotFound => {
         if let Some(ref spa_phase) = spa {
           if results.len() <= spa_phase.precompressed.first().map_or(spa_phase.direct.idx, |c| c.idx) {
@@ -1101,9 +1153,9 @@ pub mod static_files {
               full_results.push(Err(FsError::new(FsErrorCode::NotFound, None, "skipped")));
             }
             full_results.extend(spa_results);
-            eval_phase(fs, root, excludes, &urls, &full_results, spa_phase).await
+            eval_phase(fs, root, excludes, cfg.dotfiles, &urls, &full_results, spa_phase).await
           } else {
-            eval_phase(fs, root, excludes, &urls, &results, spa_phase).await
+            eval_phase(fs, root, excludes, cfg.dotfiles, &urls, &results, spa_phase).await
           }
         } else {
           Err(e)

@@ -14,7 +14,7 @@ memory = []
 
 [dependencies]
 cordis-core = { path = "../cordis-core" }
-cordis-package-sdk = { workspace = true }
+cordis-package-wasm = { path = "../cordis-package-wasm", default-features = false }
 futures-util = { workspace = true }
 percent-encoding = { workspace = true }
 serde = { workspace = true }

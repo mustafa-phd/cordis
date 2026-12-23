@@ -3,9 +3,9 @@
 
 use crate::component::{Component, ConfigContract, Inject};
 use crate::context::Context;
-use crate::effect::EffectOutput;
+use crate::effect::{Disposable, EffectOutput};
 use crate::error::CoreError;
-use crate::fiber::{Fiber, FiberOptions};
+use crate::fiber::{Fiber, FiberOptions, UpdateNext};
 use std::any::{Any, TypeId};
 use std::borrow::Cow;
 use std::fmt;
@@ -179,6 +179,30 @@ impl<P: Plugin> PluginFiber<P> {
   #[inline]
   pub fn contract_id(&self) -> TypeId {
     TypeId::of::<P>()
+  }
+
+  /// Reads the currently committed prepared input without manual downcasting.
+  /// Returns `None` after the fiber has been disposed.
+  #[inline]
+  pub fn input(&self) -> Option<Arc<P::Input>> {
+    self.fiber.config_as::<P::Input>()
+  }
+
+  /// Registers a typed async update hook on this plugin fiber without manual downcasting or `Box::pin`.
+  pub fn on_update<F, Fut>(&self, listener: F) -> Result<Disposable, CoreError>
+  where
+    F: Fn(Arc<P::Input>, UpdateNext<P::Input>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<(), CoreError>> + Send + 'static,
+  {
+    self.fiber.on_update_typed::<P::Input, F, Fut>(listener)
+  }
+
+  /// Registers a typed synchronous update hook on this plugin fiber.
+  pub fn on_update_sync<F>(&self, listener: F) -> Result<Disposable, CoreError>
+  where
+    F: Fn(Arc<P::Input>) -> Result<Option<P::Input>, CoreError> + Send + Sync + 'static,
+  {
+    self.fiber.on_update_typed_sync::<P::Input, F>(listener)
   }
 
   /// Validates `config` synchronously via [`Plugin::prepare`] before scheduling [`Fiber::update`].
