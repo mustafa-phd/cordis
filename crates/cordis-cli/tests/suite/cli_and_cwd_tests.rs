@@ -3,7 +3,8 @@ use std::process::Command;
 
 use crate::common::TempDir;
 
-use cordis_cli::{CMD_SPECS, CliAction, CliError, Shell, WorkerConfig, extract_global_cwd, find_closest_match, find_command, generate_completions, parse_args, show_command_help, show_command_list};
+use cordis_cli::cli::{CMD_SPECS, Shell, find_closest_match, find_command, show_command_help, show_command_list};
+use cordis_cli::{CliAction, CliError, WorkerConfig, extract_global_cwd, generate_completions, parse_args};
 
 fn sv(xs: &[&str]) -> Vec<String> {
   xs.iter().map(|s| (*s).to_string()).collect()
@@ -179,7 +180,7 @@ fn parse_args_build_supports_repeatable_plugin_filter_and_json_flag() {
     other => panic!("expected CliAction::Build, got {other:?}"),
   }
 
-  let help = cordis_cli::show_command_help("build").expect("build help");
+  let help = cordis_cli::cli::show_command_help("build").expect("build help");
   assert!(help.contains("--plugin"), "build help must document --plugin:\n{help}");
   assert!(help.contains("--json"), "build help must document --json:\n{help}");
 }

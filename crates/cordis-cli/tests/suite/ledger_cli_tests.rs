@@ -3,8 +3,9 @@ use crate::common;
 use std::collections::BTreeMap;
 
 use cordis_cli::WorkerConfig;
-use cordis_cli::{CliAction, KeygenOptions, SignLedgerOptions, VerifyLedgerOptions, parse_args};
-use cordis_cli::{NativeRuntime, build_logger};
+use cordis_cli::cli::{KeygenOptions, SignLedgerOptions, VerifyLedgerOptions};
+use cordis_cli::runtime::worker::{NativeRuntime, build_logger};
+use cordis_cli::{CliAction, parse_args};
 use cordis_cli::{run_keygen, run_sign_ledger, run_verify_ledger};
 use cordis_integrity::IntegrityLedger;
 
@@ -179,7 +180,7 @@ async fn native_runtime_persists_unified_ledger_on_shutdown_and_verify_ledger_va
 
 #[tokio::test]
 async fn keygen_rollback_raw_secret_key_loading_and_unsupported_version_rejection() {
-  use cordis_cli::{load_secret_key, load_secret_key_async};
+  use cordis_cli::runtime::diagnostics::integrity::{load_secret_key, load_secret_key_async};
   use cordis_integrity::{ML_DSA_65_SECRET_KEY_LEN, MlDsa65Keypair};
 
   let dir = TempDir::new("keygen-boundary");

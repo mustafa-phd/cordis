@@ -1,4 +1,4 @@
-use cordis_cli::{ConfigValue, MAX_EVAL_DEPTH, MAX_EVAL_NODES, dump_yaml, parse_yaml, resolve_core_scalar};
+use cordis_cli::runtime::include::{ConfigValue, MAX_EVAL_DEPTH, MAX_EVAL_NODES, dump_yaml, parse_yaml, resolve_core_scalar};
 
 fn obj(entries: impl IntoIterator<Item = (&'static str, ConfigValue)>) -> ConfigValue {
   ConfigValue::object(entries.into_iter().map(|(k, v)| (k.to_owned(), v)).collect::<Vec<_>>())

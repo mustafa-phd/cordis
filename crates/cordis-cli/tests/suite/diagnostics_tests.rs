@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 
+use cordis_cli::ConfigOutput;
 use cordis_cli::EnvLoadOptions;
-use cordis_cli::{CheckStatus, ConfigOutput, REDACTED_VALUE, export_config_json_schema, run_config_with_process_env, run_doctor_with_env};
-use cordis_cli::{ConfigFormat, ConfigOptions};
+use cordis_cli::cli::{ConfigFormat, ConfigOptions};
+use cordis_cli::runtime::diagnostics::{CheckStatus, REDACTED_VALUE, export_config_json_schema, run_config_with_process_env, run_doctor_with_env};
 use cordis_spec::ConfigValue;
 
 use crate::common::TempDir;

@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use cordis_cli::{
+use cordis_cli::builder::hmr::{
   HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_RELOAD_ROUTE, HMR_SESSION_COOKIE_NAME, HmrConfig, HmrError, HmrHttpControl, HmrReloadRequest, HmrReloadResponse, JS_CONTENT_TYPE, POSTCARD_CONTENT_TYPE,
   ReloadError, ReloadErrorPhase, ReloadEvent, SSE_CONTENT_TYPE, WasmHmr, decode_postcard, encode_postcard, is_css_path, is_forbidden_native_extension, is_wasm_path, loopback_bind_addr,
 };
@@ -24,7 +24,7 @@ fn test_loader() -> WasmPluginLoader {
 fn write_wasm_atomic(path: &Path, bytes: &[u8]) {
   #[cfg(feature = "builder")]
   {
-    cordis_cli::atomic_write_wasm(path, bytes).expect("atomic_write_wasm");
+    cordis_cli::builder::atomic_write_wasm(path, bytes).expect("atomic_write_wasm");
   }
   #[cfg(not(feature = "builder"))]
   {

@@ -1,4 +1,5 @@
-use cordis_cli::{CreateArgs, ScaffoldOptions, run_scaffold_with_args};
+use cordis_cli::cli::scaffold::CreateArgs;
+use cordis_cli::{ScaffoldOptions, run_scaffold_with_args};
 
 use super::harness::{CliRunOptions, TempDir, run_cli, run_cli_with};
 

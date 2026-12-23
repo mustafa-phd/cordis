@@ -1778,7 +1778,7 @@ pub mod kv {
 }
 
 pub mod fs {
-  use crate::env::{ConfineError, canonicalize_under_canon_root};
+  use crate::cli::internal::{ConfineError, canonicalize_under_canon_root};
   use crate::wasm_bridges::{decode_rpc, encode_rpc};
   use cordis_core::lock::{read, write};
   use cordis_fs::{Fs, FsErrorCode, FsIntercept, FsPermissionSet, MkdirOptions, ReaddirEntry, RemoveOptions, StatOptions, WriteOptions, WriteSource, assert_location, resolve_path};
@@ -2228,13 +2228,50 @@ pub mod timer {
   use std::collections::BTreeMap;
   use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
   use std::sync::{Arc, Mutex};
-  use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+  use std::time::{Duration, Instant};
 
   const ANON_CRON_PREFIX: &str = "__anon_cron_";
   const MAX_TIMER_DELAY_MS: u64 = 100 * 365 * 24 * 60 * 60 * 1_000;
 
   fn now_utc_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+    crate::cli::internal::now_epoch_ms() as i64
+  }
+
+  struct TimerEvent {
+    root: Context,
+    ev: String,
+    data: Arc<[u8]>,
+  }
+
+  fn schedule_oneshot_timeout(
+    svc: &TimerService, delay: Duration, state: &Arc<Mutex<TimerBridgeState>>, id: u64, event: TimerEvent, paused: Option<Arc<AtomicBool>>,
+  ) -> (TimerHandle, Option<Arc<AtomicU8>>) {
+    let phase = Arc::new(AtomicU8::new(PHASE_REGISTERING));
+    let cleanup = TimeoutCleanupGuard { state: Arc::clone(state), id, phase: Arc::clone(&phase) };
+    let h = svc.after(delay, async move {
+      drop(cleanup);
+      if paused.as_ref().is_none_or(|p| !p.load(Ordering::Acquire)) {
+        emit_wasm_event(&event.root, &event.ev, &event.data);
+      }
+    });
+    (h, Some(phase))
+  }
+
+  async fn run_repeating_timer_tick(root: Context, ev: String, data: Arc<[u8]>, paused: Arc<AtomicBool>, metrics: Arc<Mutex<NamedMetrics>>, next_run: impl Fn(i64) -> Option<i64>) {
+    let now = now_utc_ms();
+    if paused.load(Ordering::Acquire) {
+      let mut m = lock(&metrics);
+      m.skipped_count = m.skipped_count.saturating_add(1);
+      m.next_run_utc_ms = next_run(now);
+      return;
+    }
+    lock(&metrics).running = true;
+    emit_wasm_event(&root, &ev, &data);
+    let mut m = lock(&metrics);
+    m.running = false;
+    m.run_count = m.run_count.saturating_add(1);
+    m.last_run_utc_ms = Some(now);
+    m.next_run_utc_ms = next_run(now_utc_ms());
   }
 
   fn validate_delay_ms(delay_ms: u64, min_ms: u64) -> Result<Duration, String> {
@@ -2365,13 +2402,7 @@ pub mod timer {
           });
           (h, None)
         } else {
-          let phase = Arc::new(AtomicU8::new(PHASE_REGISTERING));
-          let cleanup = TimeoutCleanupGuard { state: Arc::clone(&state), id, phase: Arc::clone(&phase) };
-          let h = svc.after(delay, async move {
-            drop(cleanup);
-            emit_wasm_event(&root, &ev, &data);
-          });
-          (h, Some(phase))
+          schedule_oneshot_timeout(&svc, delay, &state, id, TimerEvent { root, ev, data }, None)
         };
         let inserted = timeout_phase.as_ref().is_none_or(|p| p.compare_exchange(PHASE_REGISTERING, PHASE_REGISTERED, Ordering::AcqRel, Ordering::Acquire).is_ok());
         if inserted {
@@ -2456,65 +2487,17 @@ pub mod timer {
         };
         let metrics = Arc::new(Mutex::new(NamedMetrics { next_run_utc_ms: next_run, ..NamedMetrics::default() }));
         let (handle, timeout_phase) = match validated_kind {
-          (Some(delay), None, false) => {
-            let phase = Arc::new(AtomicU8::new(PHASE_REGISTERING));
-            let cleanup = TimeoutCleanupGuard { state: Arc::clone(&state), id, phase: Arc::clone(&phase) };
-            let paused_c = Arc::clone(&paused);
-            let h = svc.after(delay, async move {
-              drop(cleanup);
-              if !paused_c.load(Ordering::Acquire) {
-                emit_wasm_event(&root, &ev, &data);
-              }
-            });
-            (h, Some(phase))
-          }
+          (Some(delay), None, false) => schedule_oneshot_timeout(&svc, delay, &state, id, TimerEvent { root, ev, data }, Some(Arc::clone(&paused))),
           (Some(delay), None, true) => {
-            let paused_c = Arc::clone(&paused);
-            let metrics_c = Arc::clone(&metrics);
-            let delay_ms = delay.as_millis() as i64;
-            let h = svc.every(delay, move || {
-              let (root, ev, data, paused_c, metrics_c) = (root.clone(), ev.clone(), Arc::clone(&data), Arc::clone(&paused_c), Arc::clone(&metrics_c));
-              async move {
-                let now = now_utc_ms();
-                if paused_c.load(Ordering::Acquire) {
-                  let mut m = lock(&metrics_c);
-                  m.skipped_count = m.skipped_count.saturating_add(1);
-                  m.next_run_utc_ms = now.checked_add(delay_ms);
-                  return;
-                }
-                lock(&metrics_c).running = true;
-                emit_wasm_event(&root, &ev, &data);
-                let mut m = lock(&metrics_c);
-                m.running = false;
-                m.run_count = m.run_count.saturating_add(1);
-                m.last_run_utc_ms = Some(now);
-                m.next_run_utc_ms = now_utc_ms().checked_add(delay_ms);
-              }
-            });
+            let (paused_c, metrics_c, delay_ms) = (Arc::clone(&paused), Arc::clone(&metrics), delay.as_millis() as i64);
+            let h = svc.every(delay, move || run_repeating_timer_tick(root.clone(), ev.clone(), Arc::clone(&data), Arc::clone(&paused_c), Arc::clone(&metrics_c), move |t| t.checked_add(delay_ms)));
             (h, None)
           }
           (None, Some(sched), _) => {
-            let paused_c = Arc::clone(&paused);
-            let metrics_c = Arc::clone(&metrics);
-            let sched_c = sched.clone();
+            let (paused_c, metrics_c, sched_c) = (Arc::clone(&paused), Arc::clone(&metrics), sched.clone());
             let h = svc.cron(sched, move || {
-              let (root, ev, data, paused_c, metrics_c, sched_c) = (root.clone(), ev.clone(), Arc::clone(&data), Arc::clone(&paused_c), Arc::clone(&metrics_c), sched_c.clone());
-              async move {
-                let now = now_utc_ms();
-                if paused_c.load(Ordering::Acquire) {
-                  let mut m = lock(&metrics_c);
-                  m.skipped_count = m.skipped_count.saturating_add(1);
-                  m.next_run_utc_ms = sched_c.next_utc_millis_after(now);
-                  return;
-                }
-                lock(&metrics_c).running = true;
-                emit_wasm_event(&root, &ev, &data);
-                let mut m = lock(&metrics_c);
-                m.running = false;
-                m.run_count = m.run_count.saturating_add(1);
-                m.last_run_utc_ms = Some(now);
-                m.next_run_utc_ms = sched_c.next_utc_millis_after(now_utc_ms());
-              }
+              let sched_c = sched_c.clone();
+              run_repeating_timer_tick(root.clone(), ev.clone(), Arc::clone(&data), Arc::clone(&paused_c), Arc::clone(&metrics_c), move |t| sched_c.next_utc_millis_after(t))
             });
             (h, None)
           }

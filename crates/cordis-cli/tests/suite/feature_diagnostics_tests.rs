@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 
-use cordis_cli::InfoOptions;
-use cordis_cli::{BUILTIN_SERVICE_FEATURES, EnvLoadOptions, builtin_service_feature, compiled_features};
-use cordis_cli::{CheckStatus, check_yaml_content, collect_info, format_info, format_report_json, run_doctor_with_env};
+use cordis_cli::EnvLoadOptions;
+use cordis_cli::cli::InfoOptions;
+use cordis_cli::runtime::config::{BUILTIN_SERVICE_FEATURES, builtin_service_feature, compiled_features};
+use cordis_cli::runtime::diagnostics::{CheckStatus, check_yaml_content, collect_info, run_doctor_with_env};
+use cordis_cli::{format_info, format_report_json};
 
 use crate::common::TempDir;
 
@@ -84,8 +86,8 @@ async fn slim_build_reports_feature_disabled_for_uncompiled_builtin_services() {
   use std::process::Command;
 
   use cordis_cli::WorkerConfig;
-  use cordis_cli::validate_builtin_service_config;
-  use cordis_cli::{NativeRuntime, build_logger};
+  use cordis_cli::runtime::worker::builtin_registry::validate_builtin_service_config;
+  use cordis_cli::runtime::worker::{NativeRuntime, build_logger};
   use cordis_spec::ConfigValue;
 
   // 1. Direct validate_builtin_service_config reports feature_disabled with Cargo feature hint.
@@ -125,7 +127,7 @@ async fn slim_build_dev_rejects_explicit_hmr_port_and_warns_without_hmr() {
   use std::process::Command;
 
   use cordis_cli::WorkerConfig;
-  use cordis_cli::run_dev_with_shutdown;
+  use cordis_cli::builder::run_dev_with_shutdown;
   use cordis_cli::{CliAction, parse_args};
 
   let dir = TempDir::new("slim-dev-hmr");

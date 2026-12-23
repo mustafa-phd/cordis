@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use cordis_cli::{ComponentMap, ConfigValue, GROUP_NAME, Group, build_spec_spawner};
+use cordis_cli::runtime::include::{ComponentMap, ConfigValue, GROUP_NAME, Group, build_spec_spawner};
 use cordis_core::{Component, Context, EffectOutput, FiberOptions};
 
 fn obj(entries: impl IntoIterator<Item = (&'static str, ConfigValue)>) -> ConfigValue {
@@ -83,7 +83,7 @@ async fn nested_group_component_runs_children() {
 
 #[tokio::test]
 async fn group_apply_actions_preserves_order_and_handles_recreate() {
-  use cordis_cli::GroupAction;
+  use cordis_cli::runtime::include::GroupAction;
 
   let ctx = Context::new();
   let map = ComponentMap::new();
@@ -130,7 +130,7 @@ async fn group_spawner_reentrant_child_lookup_succeeds_without_deadlock() {
   let saw_group_meta = Arc::new(std::sync::atomic::AtomicBool::new(false));
   let saw_flag = Arc::clone(&saw_group_meta);
 
-  let spawner: cordis_cli::SpecSpawner = Arc::new(move |child_ctx, _cfg| {
+  let spawner: cordis_cli::runtime::include::SpecSpawner = Arc::new(move |child_ctx, _cfg| {
     let group = child_ctx.meta::<Group>("cordis.group").expect("cordis.group metadata must be present");
     let _ = group.child("existing");
     let _ = group.children();
@@ -157,7 +157,7 @@ async fn group_mid_batch_spawner_failure_disposes_spawned_and_preserves_state() 
   let disposed_count = Arc::new(AtomicUsize::new(0));
   let disposed_clone = Arc::clone(&disposed_count);
 
-  let spawner: cordis_cli::SpecSpawner = Arc::new(move |child_ctx, cfg| {
+  let spawner: cordis_cli::runtime::include::SpecSpawner = Arc::new(move |child_ctx, cfg| {
     let id = cfg.get("id").and_then(ConfigValue::as_str).unwrap_or("").to_owned();
     if id == "fail-me" {
       return Err(CoreError::custom("intentional mid-batch spawner failure"));
@@ -210,7 +210,7 @@ async fn group_concurrent_dispose_during_unlocked_spawn_disposes_late_fibers() {
   let release_c = Arc::clone(&release);
   let disposed_c = Arc::clone(&disposed_count);
 
-  let spawner: cordis_cli::SpecSpawner = Arc::new(move |child_ctx, _cfg| {
+  let spawner: cordis_cli::runtime::include::SpecSpawner = Arc::new(move |child_ctx, _cfg| {
     entered_c.wait();
     release_c.wait();
     let c = Arc::clone(&disposed_c);

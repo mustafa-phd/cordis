@@ -2,14 +2,20 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use cordis_cli::ServerRouteRegistry;
-use cordis_cli::{
-  BuildError, DEFAULT_IGNORED_WATCH_DIRS, EnvLoadOptions, KeygenOptions, PluginToolchain, ResolvedPluginBuild, SignWasmOptions, Supervisor, VerifyWasmOptions, WorkerConfig, WorkerLaunchSpec,
-  build_single_plugin_with_signing, check_yaml_content, extra_env_pairs, is_allowed_preset_compiler, is_dangerous_env_key, load_cli_env_for_config_with_process_env, load_secret_key,
-  load_secret_key_async, matches_source_watch_path_with_filters, normalize_config_keys, parse_env_config_value, preset_build_steps, register_builtin_components, resolve_watched_env_paths,
-  run_check_with_env, run_doctor_with_env, run_keygen, run_sign_wasm, run_verify_wasm, validate_polyglot_plugin_source, validate_rust_plugin_source,
+use cordis_cli::builder::{
+  BuildError, ResolvedPluginBuild, build_single_plugin_with_signing, is_allowed_preset_compiler, matches_source_watch_path_with_filters, preset_build_steps, validate_polyglot_plugin_source,
+  validate_rust_plugin_source,
 };
-use cordis_cli::{ComponentMap, parse_yaml};
+use cordis_cli::cli::env::loader::{is_dangerous_env_key, load_cli_env_for_config_with_process_env};
+use cordis_cli::cli::{KeygenOptions, SignWasmOptions, VerifyWasmOptions};
+use cordis_cli::runtime::config::{DEFAULT_IGNORED_WATCH_DIRS, PluginToolchain, normalize_config_keys};
+use cordis_cli::runtime::diagnostics::integrity::{load_secret_key, load_secret_key_async};
+use cordis_cli::runtime::diagnostics::{check_yaml_content, run_check_with_env, run_doctor_with_env};
+use cordis_cli::runtime::include::{ComponentMap, parse_yaml};
+use cordis_cli::runtime::worker::builtin_registry::{parse_env_config_value, register_builtin_components};
+use cordis_cli::runtime::worker::resolve_watched_env_paths;
+use cordis_cli::wasm_bridges::ServerRouteRegistry;
+use cordis_cli::{EnvLoadOptions, Supervisor, WorkerConfig, WorkerLaunchSpec, extra_env_pairs, run_keygen, run_sign_wasm, run_verify_wasm};
 use cordis_core::{Context, FiberOptions};
 use cordis_fs::Fs;
 use cordis_logger::LoggerService;
@@ -89,7 +95,7 @@ async fn p1_builtin_env_service_anchors_relative_env_dir_and_rejects_escape() {
 
   let fiber = ctx.use_component_with(comp.clone(), Arc::new(decl), FiberOptions::default()).unwrap();
   fiber.await_active().await.unwrap();
-  let loaded = ctx.get_named::<cordis_cli::LoadedEnv>("std:env").unwrap();
+  let loaded = ctx.get_named::<cordis_cli::cli::env::LoadedEnv>("std:env").unwrap();
   assert_eq!(loaded.env.get("GREETING"), Some("hello-cordis"));
 
   // Untrusted parent traversal escape must fail
@@ -229,13 +235,13 @@ async fn legacy_js_ts_toolchains_are_rejected_and_missing_output_dirs_are_create
   std::fs::write(ts_dir.join("package.json"), "{}").unwrap();
   std::fs::write(ts_dir.join("tsconfig.json"), "{}").unwrap();
   std::fs::write(ts_dir.join("src/index.ts"), "export default {};\n").unwrap();
-  assert_eq!(cordis_cli::detect_plugin_toolchain(&ts_dir), Some(PluginToolchain::TypeScript));
+  assert_eq!(cordis_cli::builder::detect_plugin_toolchain(&ts_dir), Some(PluginToolchain::TypeScript));
 
   let js_dir = dir.path().join("js-plugin");
   std::fs::create_dir_all(js_dir.join("src")).unwrap();
   std::fs::write(js_dir.join("package.json"), "{}").unwrap();
   std::fs::write(js_dir.join("src/index.js"), "export default {};\n").unwrap();
-  assert_eq!(cordis_cli::detect_plugin_toolchain(&js_dir), Some(PluginToolchain::JavaScript));
+  assert_eq!(cordis_cli::builder::detect_plugin_toolchain(&js_dir), Some(PluginToolchain::JavaScript));
 
   // Verify build_single_plugin_with_signing creates missing output parent dirs before spawning.
   let py_dir = dir.path().join("py-plugin");

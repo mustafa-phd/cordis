@@ -2,9 +2,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use cordis_cli::{
-  BuildError, BuildOptions, BuildRunOptions, EnvLoadOptions, PluginToolchain, ResolvedPluginBuild, build_single_plugin_with_signing, preset_build_steps, run_build, validate_polyglot_plugin_source,
-};
+use cordis_cli::EnvLoadOptions;
+use cordis_cli::builder::{BuildError, ResolvedPluginBuild, build_single_plugin_with_signing, preset_build_steps, run_build, validate_polyglot_plugin_source};
+use cordis_cli::cli::BuildOptions;
+use cordis_cli::runtime::config::{BuildRunOptions, PluginToolchain};
 
 use crate::common::TempDir;
 

@@ -1,7 +1,7 @@
 //! Native WASM plugin builder, dev watch loop, and automatic WASM/CSS hot reload (HMR).
 
 #[cfg(feature = "hmr")]
-pub(crate) mod hmr {
+pub mod hmr {
   //! Automatic WASM plugin and CSS stylesheet hot reload for Cordis.
 
   pub use http::{HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_RELOAD_ROUTE, HMR_SESSION_COOKIE_NAME, HmrHttpControl, JS_CONTENT_TYPE, loopback_bind_addr};
@@ -134,7 +134,6 @@ pub(crate) mod hmr {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, Weak};
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     use cordis_core::lock::lock;
     use cordis_core::{Component, Context, FiberSnapshot};
@@ -146,7 +145,8 @@ pub(crate) mod hmr {
     use tokio::task::JoinHandle;
 
     use super::{HmrConfig, HmrError, HmrEventEnvelope, ReloadError, ReloadErrorPhase, ReloadEvent, is_css_path, is_forbidden_native_extension, is_wasm_path};
-    use crate::worker::debouncer::{WatchDebouncer, run_debounced_channel_loop};
+    use crate::cli::internal::{non_empty_parent, now_epoch_ms};
+    use crate::runtime::worker::debouncer::{WatchDebouncer, run_debounced_channel_loop};
 
     const MAX_SIG_SIDECAR_BYTES: usize = 256 * 1024;
 
@@ -297,7 +297,7 @@ pub(crate) mod hmr {
 
       pub fn publish_event(&self, event: ReloadEvent) -> HmrEventEnvelope {
         let seq = self.inner.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let env = HmrEventEnvelope { seq, timestamp_ms: now_ms(), event };
+        let env = HmrEventEnvelope { seq, timestamp_ms: now_epoch_ms(), event };
         let _ = self.inner.events_tx.send(env.clone());
         env
       }
@@ -332,7 +332,7 @@ pub(crate) mod hmr {
         let filter = WatchFilter::Predicate(Arc::new(|rel: &str, is_dir: bool| {
           let norm = rel.replace('\\', "/");
           let t = norm.trim_start_matches("./").trim_start_matches('/');
-          if t.split('/').any(|seg| crate::config::DEFAULT_IGNORED_WATCH_DIRS.contains(&seg)) {
+          if t.split('/').any(|seg| crate::runtime::config::DEFAULT_IGNORED_WATCH_DIRS.contains(&seg)) {
             return false;
           }
           if is_dir {
@@ -406,7 +406,7 @@ pub(crate) mod hmr {
       fn template_invalidation_listener(&self) -> cordis_template::InvalidationListener {
         let (tx, overflow) = self.ensure_debounce_sender();
         Arc::new(move |inv| {
-          if inv.path.components().any(|c| c.as_os_str().to_str().is_some_and(|s| crate::config::DEFAULT_IGNORED_WATCH_DIRS.contains(&s))) {
+          if inv.path.components().any(|c| c.as_os_str().to_str().is_some_and(|s| crate::runtime::config::DEFAULT_IGNORED_WATCH_DIRS.contains(&s))) {
             return;
           }
           if inv.invalidated.is_empty() && !cordis_template::is_template_path(&inv.path) {
@@ -485,8 +485,8 @@ pub(crate) mod hmr {
           let n = e.manifest.name.trim();
           if n.is_empty() { "wasm-plugin" } else { n }.to_owned()
         };
-        let sidecar_base = key.parent().filter(|p| !p.as_os_str().is_empty());
-        let effective_manifest = match cordis_package_wasm::load_wasm_sidecar_manifest_confined(&key, sidecar_base, crate::env::io::MAX_MANIFEST_FILE_BYTES) {
+        let sidecar_base = non_empty_parent(&key);
+        let effective_manifest = match cordis_package_wasm::load_wasm_sidecar_manifest_confined(&key, sidecar_base, crate::cli::env::io::MAX_MANIFEST_FILE_BYTES) {
           Ok(Some((_, loaded))) => {
             if let Err(er) = loader.resolve_manifest_limits(&loaded).and_then(|_| loader.resolve_manifest_fs_root(&loaded)) {
               if !manifest_unchanged && let Some(slot) = lock(&self.inner.plugins).get_mut(&key) {
@@ -587,7 +587,7 @@ pub(crate) mod hmr {
                   h.publish_event(ev);
                 }
                 Change::Css(p, href) => {
-                  h.publish_event(ReloadEvent::CssUpdated { path: p.to_string_lossy().into_owned(), href, timestamp_ms: now_ms() });
+                  h.publish_event(ReloadEvent::CssUpdated { path: p.to_string_lossy().into_owned(), href, timestamp_ms: now_epoch_ms() });
                 }
                 #[cfg(feature = "template")]
                 Change::Template(p) => template_paths.push(p),
@@ -610,7 +610,7 @@ pub(crate) mod hmr {
     }
 
     fn hash_bounded_file(path: &Path, max_bytes: usize) -> Option<Blake3Hash> {
-      let bytes = crate::env::io::read_bounded_bytes(path, max_bytes).ok()?;
+      let bytes = crate::cli::env::io::read_bounded_bytes(path, max_bytes).ok()?;
       Some(blake3_hash(&bytes))
     }
 
@@ -620,7 +620,7 @@ pub(crate) mod hmr {
 
     fn hash_manifest_sidecar(wasm_path: &Path) -> Option<Blake3Hash> {
       let sidecar = cordis_package_wasm::find_wasm_sidecar_manifest(wasm_path)?;
-      hash_bounded_file(&sidecar, crate::env::io::MAX_MANIFEST_FILE_BYTES)
+      hash_bounded_file(&sidecar, crate::cli::env::io::MAX_MANIFEST_FILE_BYTES)
     }
 
     fn sidecar_manifest_wasm_name(file_name: &str) -> Option<String> {
@@ -645,10 +645,6 @@ pub(crate) mod hmr {
     fn canon(p: &Path) -> PathBuf {
       std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
     }
-
-    pub(crate) fn now_ms() -> u64 {
-      SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
-    }
   }
 
   pub mod http {
@@ -666,8 +662,9 @@ pub(crate) mod hmr {
     use tokio::sync::broadcast::error::RecvError;
     use url::{Host, Url};
 
-    use super::watcher::{WasmHmr, now_ms};
+    use super::watcher::WasmHmr;
     use super::{HmrEventEnvelope, HmrReloadRequest, HmrReloadResponse, POSTCARD_CONTENT_TYPE, ReloadEvent, SSE_CONTENT_TYPE, decode_postcard, encode_postcard};
+    use crate::cli::internal::now_epoch_ms;
 
     pub const HMR_RELOAD_ROUTE: &str = "/hmr/reload";
     pub const HMR_EVENTS_ROUTE: &str = "/hmr/events";
@@ -781,7 +778,7 @@ pub(crate) mod hmr {
       fn handle_events(&self, req: &web::HttpRequest) -> web::HttpResponse {
         let (rx, seq) = (self.hmr.subscribe(), self.hmr.latest_seq());
         let body = stream::unfold((true, rx, seq), |(first, mut rx, mut s)| async move {
-          let mk = |seq, event| HmrEventEnvelope { seq, timestamp_ms: now_ms(), event };
+          let mk = |seq, event| HmrEventEnvelope { seq, timestamp_ms: now_epoch_ms(), event };
           let env = if first {
             mk(s, ReloadEvent::Connected { latest_seq: s })
           } else {
@@ -899,7 +896,7 @@ pub(crate) mod hmr {
     }
 
     #[doc(hidden)]
-    pub const HMR_CLIENT_JS: &str = r##"(function(){"use strict";if(typeof window==="undefined"||typeof document==="undefined"||window.__CORDIS_HMR_CLIENT__)return;var L=new Map(),O=new Map();function on(e,h){if(typeof e!=="string"||!e||typeof h!=="function")return;var b=L.get(e);if(!b){b=new Set();L.set(e,b);}b.add(h);}function off(e,h){if(typeof e!=="string"||!e||typeof h!=="function")return;var b=L.get(e),om=O.get(e);if(b)b.delete(h);if(om){var w=om.get(h);if(w){om.delete(h);if(b)b.delete(w);if(!om.size)O.delete(e);}}if(b&&!b.size)L.delete(e);}function once(e,h){if(typeof e!=="string"||!e||typeof h!=="function")return;var om=O.get(e);if(!om){om=new Map();O.set(e,om);}if(om.has(h))return;function w(d,v){off(e,h);h(d,v);}om.set(h,w);on(e,w);}function emit(e,d,v){var b=L.get(e);if(!b||!b.size)return;for(var s=Array.from(b),i=0;i<s.length;i++)try{s[i](d,v);}catch(err){if(typeof console!=="undefined"&&typeof console.error==="function")console.error("[cordis-hmr]",err);}}window.__CORDIS_HMR_CLIENT__=Object.freeze({on:on,off:off,once:once});var OT="cordis-error-overlay",ST="cordis-hmr-status",ss=document.currentScript&&typeof document.currentScript.src==="string"?document.currentScript.src:"";function rr(p){if(!ss||typeof URL==="undefined")return p;try{var r=new URL(p,ss);return typeof window.location!=="undefined"&&r.origin===window.location.origin?p:r.toString();}catch(_){return p;}}var EU=rr("/hmr/events"),CU=rr("/hmr/client.js"),SCSS=":host{all:initial;position:fixed;right:16px;bottom:16px;z-index:2147483646;pointer-events:none;font-family:ui-monospace,monospace}.pill{display:inline-flex;align-items:center;gap:8px;padding:7px 12px;border-radius:9999px;background:rgba(20,23,31,.92);border:1px solid #303646;color:#e5e7eb;font-size:12px}.dot{width:8px;height:8px;border-radius:50%;background:#f59e0b}",OCSS=":host{all:initial;position:fixed;inset:0;z-index:2147483647;display:flex;align-items:flex-start;justify-content:center;padding:40px 20px;box-sizing:border-box;background:rgba(10,12,16,.78);font-family:ui-monospace,monospace;color:#f3f4f6;overflow:auto}.panel{width:100%;max-width:820px;background:#14171f;border:1px solid #303646;border-top:4px solid #ef4444;border-radius:10px;overflow:hidden}.header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 18px;background:#1b1f2a;border-bottom:1px solid #2a3040}.badge{padding:3px 8px;border-radius:4px;background:rgba(239,68,68,.18);border:1px solid rgba(239,68,68,.45);color:#fca5a5;font-size:11px;font-weight:700;text-transform:uppercase}.title{margin:0;font-size:14px;font-weight:700;color:#fff}.dismiss{border:1px solid #3a4256;background:#232836;color:#e5e7eb;border-radius:6px;padding:6px 12px;font:inherit;font-size:12px;cursor:pointer}.body{padding:18px}.message{margin:0;padding:14px;border-radius:6px;background:#0d1017;border:1px solid #262c3a;color:#fecaca;font-size:13px;white-space:pre-wrap;word-break:break-word}";function el(t,c,x){var n=document.createElement(t);if(c)n.className=c;if(x!==undefined)n.textContent=x;return n;}function clr(n){while(n.firstChild)n.removeChild(n.firstChild);}if(typeof customElements!=="undefined"&&!customElements.get(OT)){class E extends HTMLElement{constructor(){super();this._s=this.attachShadow({mode:"open"});this._k=function(e){if(e&&e.key==="Escape")this.remove();}.bind(this);}connectedCallback(){window.addEventListener("keydown",this._k);}disconnectedCallback(){window.removeEventListener("keydown",this._k);}setError(err){var r=this._s;clr(r);r.appendChild(el("style","",OCSS));var p=el("div","panel"),h=el("div","header"),ph=err&&err.phase||"error",nm=err&&err.plugin_name||"unknown";p.setAttribute("role","alertdialog");h.appendChild(el("span","badge",ph));h.appendChild(el("h2","title","HMR Reload Failed: "+nm));var b=el("button","dismiss","Dismiss (Esc)"),s=this;b.type="button";b.addEventListener("click",function(){s.remove();});h.appendChild(b);p.appendChild(h);var bd=el("div","body");bd.appendChild(el("pre","message",err&&err.message||"Hot reload failed."));p.appendChild(bd);r.appendChild(p);}}customElements.define(OT,E);}if(typeof customElements!=="undefined"&&!customElements.get(ST)){class S extends HTMLElement{constructor(){super();this._s=this.attachShadow({mode:"open"});}setStatus(t){var r=this._s;clr(r);r.appendChild(el("style","",SCSS));var p=el("div","pill");p.setAttribute("role","status");p.appendChild(el("span","dot"));p.appendChild(el("span","",t));r.appendChild(p);}}customElements.define(ST,S);}function mount(t,f,a){var ex=document.querySelector(t),n=ex||document.createElement(t);if(typeof n[f]==="function")n[f](a);if(!ex){var p=document.body||document.documentElement;if(p)p.appendChild(n);}}function rm(t){var ex=document.querySelector(t);if(ex)ex.remove();}function pj(raw){try{return JSON.parse(raw);}catch(_){return null;}}function bh(){return window.location&&typeof window.location.href==="string"?window.location.href:"http://localhost/";}function ncss(raw){if(typeof raw!=="string")return"";var s=raw.trim().split("\\").join("/");if(!s)return"";if(typeof URL!=="undefined"){try{return new URL(s,bh()).pathname;}catch(_){}}var h=s.indexOf("#");if(h!==-1)s=s.slice(0,h);var q=s.indexOf("?");if(q!==-1)s=s.slice(0,q);return s.charAt(0)==="/"?s:"/"+s;}function bust(raw,ts){var st=String(ts);if(typeof URL!=="undefined"){try{var u=new URL(raw,bh());u.searchParams.set("t",st);return u.href;}catch(_){}}var h=raw.indexOf("#"),hs=h!==-1?raw.slice(h):"",bs=h!==-1?raw.slice(0,h):raw;return bs+(bs.indexOf("?")===-1?"?":"&")+"t="+encodeURIComponent(st)+hs;}function swapCss(href,ts){var t=ncss(href);if(!t||typeof document.querySelectorAll!=="function")return 0;var ls=document.querySelectorAll('link[rel="stylesheet"]'),m=0;for(var i=0;i<ls.length;i++){var l=ls[i];if(l.dataset&&l.dataset.cordisHmrPending==="1")continue;var raw=typeof l.getAttribute==="function"?l.getAttribute("href"):l.href;if(!raw||ncss(raw)!==t||!l.parentNode)continue;var nx=l.cloneNode(false);if(nx.dataset)nx.dataset.cordisHmrPending="1";nx.href=bust(raw,ts);(function(o,n){var d=false;n.onload=function(){if(d)return;d=true;if(n.dataset)delete n.dataset.cordisHmrPending;if(o.parentNode)o.parentNode.removeChild(o);};n.onerror=function(){if(d)return;d=true;if(n.parentNode)n.parentNode.removeChild(n);};})(l,nx);l.parentNode.insertBefore(nx,l.nextSibling);m++;}return m;}if(typeof EventSource==="undefined")return;var ae=new Map(),cs=null,rt=null,rd=250,rc=false;function refresh(){if(typeof fetch!=="function"){rc=false;connect();return;}fetch(CU,{method:"HEAD",credentials:"include",cache:"no-store"}).then(function(r){rc=false;if(r&&(r.ok||r.status===204))connect();else sched();}).catch(function(){rc=false;sched();});}function sched(){if(rc)return;rc=true;if(cs){cs.close();cs=null;}mount(ST,"setStatus","HMR reconnecting...");var d=rd;rd=Math.min(rd*2,5000);if(rt!==null)clearTimeout(rt);rt=setTimeout(function(){rt=null;refresh();},d);}function connect(){if(cs)cs.close();var src=new EventSource(EU,{withCredentials:true});cs=src;src.onerror=function(){if(cs===src)sched();};src.addEventListener("connected",function(e){rd=250;rm(ST);var p=pj(e.data);if(p)emit("connected",p.event,p);});src.addEventListener("failed",function(e){var p=pj(e.data);if(!p||!p.event)return;var err=p.event.error||p.event;ae.set(p.event.path||err.plugin_name||"_",err);mount(OT,"setError",err);emit("failed",p.event,p);});src.addEventListener("reloaded",function(e){var p=pj(e.data);if(!p)return;if(p.event&&p.event.path)ae.delete(p.event.path);if(!ae.size)rm(OT);else mount(OT,"setError",ae.values().next().value);emit("reloaded",p.event,p);});src.addEventListener("skipped",function(e){var p=pj(e.data);if(p)emit("skipped",p.event,p);});src.addEventListener("full-reload",function(e){var p=pj(e.data);if(p)emit("full-reload",p.event,p);window.location.reload();});src.addEventListener("custom",function(e){var p=pj(e.data);if(!p||!p.event||!p.event.event)return;var n=p.event.event,d={event:n,payload:p.event.payload||""};emit(n,d,p);if(n!=="custom")emit("custom",d,p);});src.addEventListener("css-update",function(e){var p=pj(e.data);if(!p||!p.event)return;var d=p.event,h=d.href||d.path||"",ts=d.timestamp_ms||p.timestamp_ms||Date.now();if(h)swapCss(h,ts);emit("css-update",d,p);});}connect();})();"##;
+    pub const HMR_CLIENT_JS: &str = include_str!("../assets/hmr_client.js");
   }
 }
 
@@ -915,7 +912,7 @@ mod build_impl {
   use std::sync::atomic::{AtomicBool, Ordering};
   use std::time::{Duration, Instant};
 
-  use crate::include::resolve_config_sync;
+  use crate::runtime::include::resolve_config_sync;
   use cordis_fs::{EntryType, Fs, GlobMatcher, LocalFs, WalkOptions, WatchFilter, WatchOptions};
   use cordis_integrity::{MlDsa65Keypair, MlDsa65SecretKey};
   use cordis_package_wasm::{WasmSignatureEnvelope, validate_wasm_component_header};
@@ -926,15 +923,14 @@ mod build_impl {
 
   #[cfg(feature = "hmr")]
   use crate::builder::hmr::{HmrConfig, HmrHttpControl, ReloadError, ReloadErrorPhase, ReloadEvent, WasmHmr, loopback_bind_addr};
+  use crate::cli::env::loader::{CliEnvResult, load_cli_env_for_config_with_process_env};
+  use crate::cli::internal::{ConfineError, canonicalize_under_canon_root, has_traversal_or_abs, non_empty_parent, parent_dir_or_dot, resolve_relative_path, write_file_atomic};
   use crate::cli::{BuildOptions, DevOptions};
-  pub use crate::config::{BuildRunOptions, DEFAULT_IGNORED_WATCH_DIRS};
-  use crate::config::{DEFAULT_WIT_WORLD, PluginBuildConfig, PluginPolicyError, PluginToolchain, SignalKind, extract_plugin_builds, validate_secret_key_permissions, validate_wit_world};
-  use crate::diagnostics::integrity::load_secret_key;
-  use crate::env::io::write_file_atomic;
-  use crate::env::loader::{CliEnvResult, load_cli_env_for_config_with_process_env};
-  use crate::env::{ConfineError, canonicalize_under_canon_root, has_traversal_or_abs};
-  use crate::worker::debouncer::run_debounced_channel_loop;
-  use crate::worker::{NativeRuntime, WatchDebouncer, build_logger};
+  pub use crate::runtime::config::{BuildRunOptions, DEFAULT_IGNORED_WATCH_DIRS};
+  use crate::runtime::config::{DEFAULT_WIT_WORLD, PluginBuildConfig, PluginPolicyError, PluginToolchain, SignalKind, extract_plugin_builds, validate_secret_key_permissions, validate_wit_world};
+  use crate::runtime::diagnostics::integrity::load_secret_key;
+  use crate::runtime::worker::debouncer::run_debounced_channel_loop;
+  use crate::runtime::worker::{NativeRuntime, WatchDebouncer, build_logger};
 
   type Result<T> = std::result::Result<T, BuildError>;
 
@@ -1074,14 +1070,15 @@ mod build_impl {
 
   pub fn resolve_plugin_toolchain(cfg: Option<PluginToolchain>, dir: &Path) -> Result<PluginToolchain> {
     match cfg {
-    Some(PluginToolchain::Auto) | None => detect_plugin_toolchain(dir).ok_or_else(|| {
-      bmsg(format!(
-        "unable to auto-detect plugin toolchain in `{}`; specify a built-in `toolchain` (rust, c, cpp, go, python, javascript, typescript) or configure an explicit `build: [...]` command in cordis.yml",
-        dir.display()
-      ))
-    }),
-    Some(tc) => Ok(tc),
-  }
+      Some(PluginToolchain::Auto) | None => detect_plugin_toolchain(dir).ok_or_else(|| {
+        bmsg(format!(
+          "unable to auto-detect plugin toolchain in `{}`; specify a built-in `toolchain` \
+         (rust, c, cpp, go, python, javascript, typescript) or configure an explicit `build: [...]` command in cordis.yml",
+          dir.display()
+        ))
+      }),
+      Some(tc) => Ok(tc),
+    }
   }
 
   const DEFAULT_ENTRY_STEMS: &[&str] = &["plugin", "main", "index", "lib", "app"];
@@ -1106,7 +1103,7 @@ mod build_impl {
     if !tsconfig.exists() && std::fs::symlink_metadata(&tsconfig).is_err() {
       return Ok("dist".into());
     }
-    let raw_json = match crate::env::io::read_bounded_string_nofollow(&tsconfig, crate::env::io::MAX_CONFIG_FILE_BYTES) {
+    let raw_json = match crate::cli::env::io::read_bounded_string_nofollow(&tsconfig, crate::cli::env::io::MAX_CONFIG_FILE_BYTES) {
       Ok(s) => s,
       Err(e) => return Err(format!("tsconfig.json unreadable: {e}")),
     };
@@ -1132,7 +1129,7 @@ mod build_impl {
   }
 
   fn resolve_cargo_wasm_filename(source_dir: &Path) -> Option<String> {
-    let raw = crate::env::io::read_bounded_string_nofollow(&source_dir.join("Cargo.toml"), crate::env::io::MAX_CONFIG_FILE_BYTES).ok()?;
+    let raw = crate::cli::env::io::read_bounded_string_nofollow(&source_dir.join("Cargo.toml"), crate::cli::env::io::MAX_CONFIG_FILE_BYTES).ok()?;
     let parsed: toml::Value = toml::from_str(&raw).ok()?;
     let name = tget(&parsed, "lib", "name").and_then(toml::Value::as_str).or_else(|| tget(&parsed, "package", "name").and_then(toml::Value::as_str))?.trim();
     if name.is_empty() {
@@ -1425,7 +1422,7 @@ mod build_impl {
         return Err(pol(format!("build.rs is forbidden in {lbl}")));
       }
       let mpath = inside(&cdir.join("Cargo.toml"), &format!("{lbl} Cargo.toml"))?;
-      let parsed: toml::Value = toml::from_str(&crate::env::io::read_bounded_string_nofollow(&mpath, crate::env::io::MAX_CONFIG_FILE_BYTES).map_err(|e| pol(e.to_string()))?)
+      let parsed: toml::Value = toml::from_str(&crate::cli::env::io::read_bounded_string_nofollow(&mpath, crate::cli::env::io::MAX_CONFIG_FILE_BYTES).map_err(|e| pol(e.to_string()))?)
         .map_err(|e| pol(format!("invalid {lbl} Cargo.toml: {e}")))?;
       if tget(&parsed, "package", "build").is_some_and(|b| b.as_bool() != Some(false)) {
         return Err(pol(format!("custom package.build is forbidden in {lbl}")));
@@ -1506,10 +1503,7 @@ mod build_impl {
   }
 
   pub fn resolve_plugin_builds(base: &Path, cfgs: &[PluginBuildConfig], opts: &BuildRunOptions) -> Result<Vec<ResolvedPluginBuild>> {
-    let join = |p: &str| {
-      let pb = PathBuf::from(p);
-      if pb.is_absolute() { pb } else { base.join(pb) }
-    };
+    let join = |p: &str| resolve_relative_path(base, p);
     cfgs
       .iter()
       .enumerate()
@@ -1561,7 +1555,7 @@ mod build_impl {
     if spec.uses_default_cargo {
       validate_rust_plugin_source(&spec.source_dir, &spec.id)?;
     }
-    if let Some(dir) = spec.output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+    if let Some(dir) = non_empty_parent(&spec.output_path) {
       std::fs::create_dir_all(dir).map_err(|e| bctx("create output dir", e))?;
     }
     for step in spec.command_steps() {
@@ -1604,7 +1598,7 @@ mod build_impl {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()).map(PathBuf::from))
-        .map(|p| if p.is_absolute() { p } else { spec.source_dir.join(p) })
+        .map(|p| resolve_relative_path(&spec.source_dir, p))
         .unwrap_or_else(|| spec.source_dir.join("target"));
       let dir = target_root.join(&spec.target).join(if spec.release { "release" } else { "debug" });
       let artifact = if let Some(expected_name) = resolve_cargo_wasm_filename(&spec.source_dir) {
@@ -1630,12 +1624,12 @@ mod build_impl {
     };
     let bytes = match src {
       Some(p) => {
-        let b = crate::env::io::read_bounded_bytes(&p, crate::env::io::MAX_WASM_FILE_BYTES).map_err(|e| bctx("read artifact", e))?;
+        let b = crate::cli::env::io::read_bounded_bytes(&p, crate::cli::env::io::MAX_WASM_FILE_BYTES).map_err(|e| bctx("read artifact", e))?;
         atomic_write_wasm(&spec.output_path, &b)?;
         b
       }
       None => {
-        let b = crate::env::io::read_bounded_bytes(&spec.output_path, crate::env::io::MAX_WASM_FILE_BYTES).map_err(|e| bctx("read output", e))?;
+        let b = crate::cli::env::io::read_bounded_bytes(&spec.output_path, crate::cli::env::io::MAX_WASM_FILE_BYTES).map_err(|e| bctx("read output", e))?;
         validate_wasm_component_header(Some(&spec.output_path), &b).map_err(bmsg)?;
         b
       }
@@ -1687,7 +1681,7 @@ mod build_impl {
     path: &str, opts: &BuildRunOptions, env: &CliEnvResult, env_prefix: Option<&str>, config_overrides: &[(String, String)],
   ) -> Result<(Vec<ResolvedPluginBuild>, Option<Arc<MlDsa65SecretKey>>)> {
     let p = Path::new(path);
-    let base = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let base = parent_dir_or_dot(p);
     let resolved = resolve_config_sync(p, env, env_prefix, config_overrides).map_err(bmsg)?;
     let specs = resolve_plugin_builds(base, &extract_plugin_builds(&resolved.value)?, opts)?;
     let key = opts
@@ -1860,7 +1854,7 @@ mod build_impl {
   }
 
   pub async fn run_dev_with_cli_env(opts: DevOptions, env: &CliEnvResult) -> Result<i32> {
-    let mut signals = crate::worker::supervisor::ShutdownSignals::new().map_err(|e| bctx("register shutdown signals", e))?;
+    let mut signals = crate::runtime::worker::supervisor::ShutdownSignals::new().map_err(|e| bctx("register shutdown signals", e))?;
     run_dev_with_shutdown_signal(opts, env, async move { Some(signals.recv().await) }).await
   }
 
@@ -1925,12 +1919,12 @@ mod build_impl {
     let hmr_server = if let Some(ref hmr) = hmr {
       let mut watch_candidates: Vec<PathBuf> = Vec::new();
       let cfg_path = Path::new(&opts.config.path);
-      let cfg_base = cfg_path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+      let cfg_base = parent_dir_or_dot(cfg_path);
       if let Ok(canon_base) = std::fs::canonicalize(cfg_base) {
         watch_candidates.push(canon_base);
       }
       for p in rt.include().wasm_plugins().all() {
-        if let Some(parent) = p.path.parent().filter(|d| !d.as_os_str().is_empty())
+        if let Some(parent) = non_empty_parent(&p.path)
           && let Ok(canon_parent) = std::fs::canonicalize(parent)
         {
           watch_candidates.push(canon_parent);
