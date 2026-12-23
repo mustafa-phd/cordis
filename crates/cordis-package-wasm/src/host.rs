@@ -3,13 +3,13 @@ use crate::error::WasmHostError;
 use crate::limits::{
   DEFAULT_MAX_ACTIVE_TIMERS, DEFAULT_MAX_EVENT_HOPS, DEFAULT_MAX_HEAD_HOOKS_PER_PLUGIN, DEFAULT_MAX_PAYLOAD_BYTES, DEFAULT_MAX_ROUTES_PER_PLUGIN, DEFAULT_MIN_TIMER_INTERVAL_MS, WasmResourceLimits,
 };
-use crate::loader::{WasmPluginHandleSlot, WasmPluginObserver};
+use crate::loader::{WasmPluginHandleSlot, WasmPluginObserver, active_plugin_fiber_depth, with_active_plugin_fiber};
 use crate::manifest::{WasmPluginManifest, WasmWasiPolicy};
 use cordis_core::lock::{lock, read, write};
 use cordis_core::{Context, CoreError, Disposable, EventKey, EventOptions, Inject, SyncMode};
 use futures_util::future::BoxFuture;
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -52,10 +52,25 @@ pub(crate) struct SharedWasmEvent {
   pub(crate) hops: u8,
 }
 
+type SharedPublishPayload = (*const u8, usize, Arc<[u8]>);
+
 thread_local! {
   static ACTIVE_WASM_EMIT_HOPS: Cell<u8> = const { Cell::new(0) };
   static LAST_DISPATCH_COUNT: Cell<u32> = const { Cell::new(0) };
   static IN_WIRE_PUBLISH: Cell<bool> = const { Cell::new(false) };
+  static PUBLISH_PAYLOAD_SLOT: RefCell<Option<SharedPublishPayload>> = const { RefCell::new(None) };
+}
+
+struct PublishPayloadGuard(Option<SharedPublishPayload>);
+impl PublishPayloadGuard {
+  fn enter(slot: Option<SharedPublishPayload>) -> Self {
+    Self(PUBLISH_PAYLOAD_SLOT.with(|c| std::mem::replace(&mut *c.borrow_mut(), slot)))
+  }
+}
+impl Drop for PublishPayloadGuard {
+  fn drop(&mut self) {
+    PUBLISH_PAYLOAD_SLOT.with(|c| *c.borrow_mut() = self.0.take());
+  }
 }
 
 struct PublishGuard(bool);
@@ -106,6 +121,7 @@ struct OwnedService {
 pub struct Wire {
   topics: RwLock<HashMap<Arc<str>, TopicBucket>>,
   services: RwLock<HashMap<String, OwnedService>>,
+  service_epoch: AtomicU64,
   shared_listener: Mutex<Option<Disposable>>,
 }
 
@@ -119,7 +135,7 @@ impl Wire {
     if let Some(existing) = root.get_named::<Self>(WASM_WIRE_SERVICE) {
       return Ok(existing.into_inner());
     }
-    let wire = Arc::new(Self { topics: RwLock::new(HashMap::new()), services: RwLock::new(HashMap::new()), shared_listener: Mutex::new(None) });
+    let wire = Arc::new(Self { topics: RwLock::new(HashMap::new()), services: RwLock::new(HashMap::new()), service_epoch: AtomicU64::new(0), shared_listener: Mutex::new(None) });
     let _ = root.provide_named(WASM_WIRE_SERVICE, Arc::clone(&wire)).map_err(|e| e.to_string())?;
     Ok(wire)
   }
@@ -135,7 +151,13 @@ impl Wire {
       .on::<WasmEvent, _>(
         move |env| {
           if let Some(wire) = weak.upgrade() {
-            let reached = wire.dispatch_to_topic(&env.event_name, Arc::from(env.payload.as_slice()), env.hops);
+            let payload = PUBLISH_PAYLOAD_SLOT
+              .with(|c| {
+                let s = c.borrow();
+                s.as_ref().and_then(|(ptr, len, arc)| (std::ptr::eq(*ptr, env.payload.as_ptr()) && *len == env.payload.len()).then(|| Arc::clone(arc)))
+              })
+              .unwrap_or_else(|| Arc::from(env.payload.as_slice()));
+            let reached = wire.dispatch_to_topic(&env.event_name, payload, env.hops);
             LAST_DISPATCH_COUNT.with(|c| c.set(reached));
           }
           Ok::<(), CoreError>(())
@@ -263,11 +285,26 @@ impl Wire {
     let _hops_guard = HopsGuard::enter(hops);
     let _pub_guard = PublishGuard::enter();
     LAST_DISPATCH_COUNT.with(|c| c.set(0));
-    let raw_payload: Arc<[u8]> = Arc::from(payload.as_slice());
-    let env = WasmEventEnvelope { event_name: topic.to_owned(), payload, hops };
-    root.events().emit::<WasmEvent>(&env).map_err(|e| e.to_string())?;
-    let _ = root.events().emit_raw(topic, raw_payload);
+    let events = root.events();
+    let has_wasm_listeners = events.listener_count_of::<WasmEvent>() > 0;
+    let has_raw_listeners = events.listener_count(topic) > 0;
+    if !has_wasm_listeners && !has_raw_listeners {
+      return Ok(0);
+    }
+    let shared: Arc<[u8]> = Arc::from(payload.as_slice());
+    if has_wasm_listeners {
+      let env = WasmEventEnvelope { event_name: topic.to_owned(), payload, hops };
+      let _payload_guard = PublishPayloadGuard::enter(Some((env.payload.as_ptr(), env.payload.len(), Arc::clone(&shared))));
+      events.emit::<WasmEvent>(&env).map_err(|e| e.to_string())?;
+    }
+    if has_raw_listeners {
+      let _ = events.emit_raw(topic, shared);
+    }
     Ok(LAST_DISPATCH_COUNT.with(Cell::get))
+  }
+
+  pub fn service_epoch(&self) -> u64 {
+    self.service_epoch.load(Ordering::Acquire)
   }
 
   pub fn try_serve(&self, owner_id: u64, service: impl Into<String>, rpc: Arc<WasmRpcService>) -> Result<(), String> {
@@ -275,6 +312,7 @@ impl Wire {
     match services.entry(service.into()) {
       Entry::Vacant(slot) => {
         slot.insert(OwnedService { owner_id, rpc });
+        self.service_epoch.fetch_add(1, Ordering::Release);
         Ok(())
       }
       Entry::Occupied(existing) => Err(format!("service \"{}\" is already registered", existing.key())),
@@ -285,6 +323,7 @@ impl Wire {
     let mut services = write(&self.services);
     if services.get(service).is_some_and(|entry| entry.owner_id == owner_id) {
       services.remove(service);
+      self.service_epoch.fetch_add(1, Ordering::Release);
       true
     } else {
       false
@@ -659,6 +698,10 @@ impl PluginResourceRegistry {
       service_epoch,
       inner: Mutex::new(RegistryInner { service_listener: listener, ..Default::default() }),
     })
+  }
+
+  pub(crate) fn fiber_id(&self) -> u64 {
+    self.fiber_id
   }
 
   pub(crate) fn service_epoch(&self) -> u64 {
@@ -1166,11 +1209,14 @@ pub struct WasmStoreState {
   log_sink: Option<WasmLogSink>,
   plugin_name: Arc<str>,
   ctx: Context,
+  root_ctx: Context,
+  wire: Option<Arc<Wire>>,
   inject: Inject,
   capability_source: CapabilitySource,
   allowed_events: Arc<HashSet<String>>,
   allowed_provides: Arc<HashSet<String>>,
   max_payload_bytes: usize,
+  max_call_duration: Option<Duration>,
   caller_context: Arc<WasmRpcCallerContext>,
   handle_slot: Option<WasmPluginHandleSlot>,
   event_tx: mpsc::Sender<SharedWasmEvent>,
@@ -1178,7 +1224,7 @@ pub struct WasmStoreState {
   slot_id: u64,
   resources: Arc<PluginResourceRegistry>,
   service_cache: HashMap<String, Arc<WasmRpcService>>,
-  service_cache_epoch: u64,
+  service_cache_epoch: (u64, u64),
 }
 
 impl wasmtime_wasi::WasiView for WasmStoreState {
@@ -1240,6 +1286,9 @@ impl WasmStoreState {
       max_active_timers: limits.max_active_timers,
       min_timer_interval_ms: limits.min_timer_interval_ms,
     });
+    let root_ctx = ctx.root();
+    let wire = Wire::for_context(&root_ctx).ok();
+    let service_cache_epoch = (resources.service_epoch(), wire.as_ref().map_or(0, |w| w.service_epoch()));
     Self {
       limits: limits.build_store_limits(),
       wasi_ctx: wb.build(),
@@ -1251,17 +1300,20 @@ impl WasmStoreState {
       log_sink,
       plugin_name,
       ctx,
+      root_ctx,
+      wire,
       inject,
       capability_source,
       allowed_events: Arc::clone(&cap.allowed_events),
       allowed_provides: Arc::clone(&cap.allowed_provides),
       max_payload_bytes: limits.max_payload_bytes,
+      max_call_duration: limits.max_call_duration,
       caller_context,
       handle_slot,
       event_tx,
       observer,
       slot_id,
-      service_cache_epoch: resources.service_epoch(),
+      service_cache_epoch,
       service_cache: HashMap::new(),
       resources,
     }
@@ -1346,13 +1398,22 @@ impl WasmStoreState {
     Ok(())
   }
 
+  fn cached_wire(&mut self) -> Option<Arc<Wire>> {
+    if self.wire.is_none() {
+      self.wire = Wire::for_context(&self.root_ctx).ok();
+    }
+    self.wire.clone()
+  }
+
   fn sync_service_cache_epoch(&mut self) -> bool {
-    let cur = self.resources.service_epoch();
-    if cur == UNCACHED_SERVICE_EPOCH {
+    let ctx_epoch = self.resources.service_epoch();
+    if ctx_epoch == UNCACHED_SERVICE_EPOCH {
       self.service_cache.clear();
-      self.service_cache_epoch = cur;
+      self.service_cache_epoch = (ctx_epoch, 0);
       return false;
     }
+    let wire_epoch = self.cached_wire().as_ref().map_or(0, |w| w.service_epoch());
+    let cur = (ctx_epoch, wire_epoch);
     if self.service_cache_epoch != cur {
       self.service_cache.clear();
       self.service_cache_epoch = cur;
@@ -1372,7 +1433,7 @@ impl WasmStoreState {
       }
       return Ok(arc);
     }
-    if let Ok(wire) = Wire::for_context(&self.ctx)
+    if let Some(wire) = self.cached_wire()
       && let Some(svc) = wire.get_service(service)
     {
       if cacheable {
@@ -1402,7 +1463,7 @@ impl bindings::cordis::plugin::host::Host for WasmStoreState {
 
   async fn subscribe(&mut self, topic: String) -> Result<(), String> {
     self.check_event_capability(&topic)?;
-    self.resources.subscribe(self.slot_id, &self.ctx.root(), topic, self.event_tx.clone(), self.observer.clone())
+    self.resources.subscribe(self.slot_id, &self.root_ctx, topic, self.event_tx.clone(), self.observer.clone())
   }
 
   async fn emit(&mut self, topic: String, payload: Vec<u8>) -> u32 {
@@ -1427,10 +1488,10 @@ impl bindings::cordis::plugin::host::Host for WasmStoreState {
         return 0;
       }
     };
-    let Ok(wire) = Wire::for_context(&self.ctx) else {
+    let Some(wire) = self.cached_wire() else {
       return 0;
     };
-    wire.publish(&self.ctx.root(), &topic, payload, next_hops).unwrap_or(0)
+    wire.publish(&self.root_ctx, &topic, payload, next_hops).unwrap_or(0)
   }
 
   async fn provide(&mut self, service: String) -> Result<(), String> {
@@ -1460,7 +1521,22 @@ impl bindings::cordis::plugin::host::Host for WasmStoreState {
     self.check_service_capability(&service)?;
     self.check_payload_size(payload.len())?;
     let svc = self.resolve_rpc_service(&service)?;
-    let response = svc.call_with_context(&self.caller_context, &method, payload).await?;
+    let fiber_id = self.resources.fiber_id();
+    let in_active_call = active_plugin_fiber_depth(fiber_id) > 0;
+    let call_fut = async {
+      if in_active_call {
+        svc.call_with_context(&self.caller_context, &method, payload).await
+      } else {
+        with_active_plugin_fiber(fiber_id, svc.call_with_context(&self.caller_context, &method, payload)).await
+      }
+    };
+    let response = match self.max_call_duration {
+      Some(dur) => {
+        let budget = if in_active_call { dur.saturating_add(Duration::from_millis(10)) } else { dur };
+        tokio::time::timeout(budget, call_fut).await.map_err(|_| format!("rpc call \"{service}.{method}\" timed out after {}ms", dur.as_millis()))??
+      }
+      None => call_fut.await?,
+    };
     self.check_payload_size(response.len())?;
     Ok(response)
   }

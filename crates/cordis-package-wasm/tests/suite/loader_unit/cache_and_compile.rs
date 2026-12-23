@@ -334,3 +334,48 @@ async fn subscribed_event_delivery_is_strictly_serial_when_max_instances_is_one(
 
   fiber.dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn component_lru_cache_edge_cases_capacity_zero_one_and_repeated_hits() {
+  let a = minimal_component_bytes(11);
+  let b = minimal_component_bytes(12);
+  let c = minimal_component_bytes(13);
+
+  // Capacity 0 never caches anything.
+  let cap0 = WasmPluginLoader::new(WasmResourceLimits { max_cached_components: 0, ..WasmResourceLimits::default() }).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  cap0.compile_bytes_async("a0", a.clone()).await.unwrap();
+  assert_eq!(cap0.cached_component_count(), 0);
+  assert!(!cap0.evict_cached_component(&a));
+
+  // Capacity 1 handles repeated hits, single-slot eviction, and explicit remove cleanly.
+  let cap1 = WasmPluginLoader::new(WasmResourceLimits { max_cached_components: 1, ..WasmResourceLimits::default() }).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let c1 = cap1.compile_bytes_async("a1", a.clone()).await.unwrap();
+  let c1_hit = cap1.compile_bytes_async("a1-hit", a.clone()).await.unwrap();
+  assert!(c1.same_pre(&c1_hit));
+  assert_eq!(cap1.compile_count(), 1);
+  assert_eq!(cap1.cached_component_count(), 1);
+
+  cap1.compile_bytes_async("b1", b.clone()).await.unwrap();
+  assert_eq!(cap1.cached_component_count(), 1);
+  assert!(!cap1.evict_cached_component(&a));
+  assert!(cap1.evict_cached_component(&b));
+  assert_eq!(cap1.cached_component_count(), 0);
+
+  // Capacity 3: verify repeated hits + middle removal + tail eviction.
+  let cap3 = WasmPluginLoader::new(WasmResourceLimits { max_cached_components: 3, ..WasmResourceLimits::default() }).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let d = minimal_component_bytes(14);
+  cap3.compile_bytes_async("a", a.clone()).await.unwrap();
+  cap3.compile_bytes_async("b", b.clone()).await.unwrap();
+  cap3.compile_bytes_async("c", c.clone()).await.unwrap();
+  // Repeatedly hit `a` (tail -> head -> head).
+  cap3.compile_bytes_async("a-hit1", a.clone()).await.unwrap();
+  cap3.compile_bytes_async("a-hit2", a.clone()).await.unwrap();
+  // Now order MRU->LRU is [a, c, b]. Inserting `d` evicts `b`.
+  cap3.compile_bytes_async("d", d.clone()).await.unwrap();
+  assert!(!cap3.evict_cached_component(&b));
+  // Remove middle (`c`), then clear.
+  assert!(cap3.evict_cached_component(&c));
+  assert_eq!(cap3.cached_component_count(), 2);
+  cap3.clear_component_cache();
+  assert_eq!(cap3.cached_component_count(), 0);
+}
