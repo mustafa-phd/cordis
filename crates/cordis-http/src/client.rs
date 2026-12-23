@@ -946,7 +946,7 @@ mod native {
     let mut resp_headers = HttpHeaders::new();
     for (k, v) in resp.headers().iter() {
       if let Ok(val) = v.to_str() {
-        resp_headers.append(k.as_str(), val);
+        resp_headers.append_lower(k.as_str(), val);
       }
     }
     let (status, status_text) = (resp.status().as_u16(), resp.status().canonical_reason().unwrap_or("").to_owned());
