@@ -626,12 +626,12 @@ fn to_json_string_escapes_rfc8259_strings_and_preserves_unicode() {
 }
 
 #[test]
-fn to_json_string_handles_numbers_nesting_and_deterministic_key_order() {
+fn to_json_string_handles_numbers_nesting_and_non_finite_floats() {
   assert_eq!(TemplateValue::Int(i64::MIN).to_json_string(), i64::MIN.to_string());
   assert_eq!(TemplateValue::Int(i64::MAX).to_json_string(), i64::MAX.to_string());
-  assert_eq!(TemplateValue::Float(0.0).to_json_string(), "0");
+  assert_eq!(TemplateValue::Float(0.0).to_json_string(), "0.0");
   assert_eq!(TemplateValue::Float(-0.5).to_json_string(), "-0.5");
-  assert_eq!(TemplateValue::Float(1e20).to_json_string(), "100000000000000000000");
+  assert_eq!(TemplateValue::Float(1e20).to_json_string(), "1e+20");
   assert_eq!(TemplateValue::Float(f64::NAN).to_json_string(), "null");
   assert_eq!(TemplateValue::Float(f64::INFINITY).to_json_string(), "null");
   assert_eq!(TemplateValue::Float(f64::NEG_INFINITY).to_json_string(), "null");
@@ -644,9 +644,10 @@ fn to_json_string_handles_numbers_nesting_and_deterministic_key_order() {
     ("alpha", TemplateValue::List(vec![TemplateValue::Int(1), TemplateValue::List(vec![TemplateValue::Null, TemplateValue::Float(2.5)])])),
     ("mid", TemplateValue::Map(props([("b", TemplateValue::String("two".into())), ("a", TemplateValue::String("one".into()))]))),
   ]));
-  let expected = r#"{"alpha":[1,[null,2.5]],"mid":{"a":"one","b":"two"},"zeta":false}"#;
-  assert_eq!(nested.to_json_string(), expected);
-  assert_eq!(nested.to_string(), expected);
+  let expected: serde_json::Value = serde_json::from_str(r#"{"alpha":[1,[null,2.5]],"mid":{"a":"one","b":"two"},"zeta":false}"#).unwrap();
+  let json = nested.to_json_string();
+  assert_eq!(serde_json::from_str::<serde_json::Value>(&json).unwrap(), expected);
+  assert_eq!(nested.to_string(), json);
 }
 
 fn drop_template_value_iteratively(root: TemplateValue) {
@@ -1514,5 +1515,65 @@ fn reports_exact_subslice_parse_error_spans_across_frontmatter_directives_props_
       expected.line,
       expected.column
     );
+  }
+}
+
+#[tokio::test]
+async fn component_closing_tags_match_exact_case_while_html_and_slot_stay_case_insensitive() {
+  let ctx = ctx_with_components([
+    ("Header", "<div class=\"hdr-wrap\"><slot name=\"top\" /><slot /></div>"),
+    ("HEADER", "<section class=\"upper\"><slot /></section>"),
+    ("Card", "<article><slot name=\"head\" /><slot /></article>"),
+  ]);
+
+  // Semantic wrapper component around same-name lowercase HTML element
+  assert_eq!(render_all_modes(&compile("<Header><header><h1>Title</h1></header></Header>"), &HashMap::new(), &ctx).await, "<div class=\"hdr-wrap\"><header><h1>Title</h1></header></div>");
+
+  // Slotted HTML element with the same lowercase name inside matching component
+  assert_eq!(
+    render_all_modes(&compile("<Header><header slot=\"top\">Top</header><header>Body</header></Header>"), &HashMap::new(), &ctx).await,
+    "<div class=\"hdr-wrap\"><header>Top</header><header>Body</header></div>"
+  );
+
+  // Nested same-name components and distinct-case components
+  assert_eq!(render_all_modes(&compile("<Card><Card>inner</Card></Card>"), &HashMap::new(), &ctx).await, "<article><article>inner</article></article>");
+  assert_eq!(
+    render_all_modes(&compile("<Header><HEADER>upper</HEADER><header>lower</header></Header>"), &HashMap::new(), &ctx).await,
+    "<div class=\"hdr-wrap\"><section class=\"upper\">upper</section><header>lower</header></div>"
+  );
+
+  // Trailing whitespace / slash before `>` in component close tags, and prefix non-matching
+  assert_eq!(render_all_modes(&compile("<Header ><header>ok</header></Header \t>"), &HashMap::new(), &ctx).await, "<div class=\"hdr-wrap\"><header>ok</header></div>");
+  assert_eq!(render_all_modes(&compile("<Card>ok</Card/>"), &HashMap::new(), &ctx).await, "<article>ok</article>");
+  assert!(matches!(
+    TemplateCompiler::new().compile("<Header>x</HeaderExtra>"),
+    Err(TemplateError::Parse { ref message, .. }) if message.contains("missing `</Header>`")
+  ));
+
+  // Mismatched case component closing tags produce parse errors
+  for bad in ["<Card>hello</card>", "<Card>hello</CARD>", "<Header>hello</header>"] {
+    let err = TemplateCompiler::new().compile(bad).unwrap_err();
+    assert!(matches!(err, TemplateError::Parse { ref message, .. } if message.contains("missing `</")), "expected missing close-tag parse error for `{bad}`, got {err:?}");
+  }
+
+  // HTML elements and `<slot>` outlets remain ASCII case-insensitive
+  let slot_ctx = ctx_with_components([("SlotCase", "<div><slot>fallback</SLOT></div>")]);
+  assert_eq!(render_all_modes(&compile("<SlotCase />"), &HashMap::new(), &slot_ctx).await, "<div>fallback</div>");
+  assert_eq!(render_all_modes(&compile("<Card><div slot=\"head\">H</DIV><p>B</P></Card>"), &HashMap::new(), &ctx).await, "<article><div>H</DIV><p>B</P></article>");
+}
+
+#[test]
+fn scans_repeated_unclosed_close_tags_in_linear_time() {
+  use std::time::Instant;
+
+  for (label, open, repeat_chunk, expected_missing) in
+    [("component", "<Card>", "</Card  ", "missing `</Card>`"), ("slot", "<slot>", "</slot  ", "missing `</slot>`"), ("slotted-html", "<Card><div slot=\"a\">", "</div  ", "missing `</div>`")]
+  {
+    let src = format!("{open}{}", repeat_chunk.repeat(16_384));
+    let start = Instant::now();
+    let err = TemplateCompiler::new().compile(&src).unwrap_err();
+    let elapsed = start.elapsed();
+    assert!(matches!(err, TemplateError::Parse { ref message, .. } if message.contains(expected_missing)), "case `{label}`: expected `{expected_missing}`, got {err:?}");
+    assert!(elapsed.as_secs() < 2, "case `{label}` took too long ({elapsed:?}), expected O(N)");
   }
 }

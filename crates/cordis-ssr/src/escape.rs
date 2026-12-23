@@ -728,17 +728,51 @@ pub fn scan_markup_decl(src: &str) -> Option<usize> {
   scan_markup_decl_inner(src, true).0
 }
 
-enum CloseTagScan {
+/// Decodes HTML numeric character references and common named entities (`&amp;`, `&lt;`, `&gt;`,
+/// `&quot;`, `&apos;`, `&colon;`, `&tab;`, `&newline;`, `&sol;`, `&bsol;`).
+pub fn decode_entities(s: &str) -> Cow<'_, str> {
+  const NAMED: [(&str, char); 10] = [("amp", '&'), ("lt", '<'), ("gt", '>'), ("quot", '"'), ("apos", '\''), ("colon", ':'), ("tab", '\t'), ("newline", '\n'), ("sol", '/'), ("bsol", '\\')];
+  if memchr(b'&', s.as_bytes()).is_none() {
+    return Cow::Borrowed(s);
+  }
+  let (mut out, mut r) = (String::with_capacity(s.len()), s);
+  while let Some(i) = memchr(b'&', r.as_bytes()) {
+    out.push_str(&r[..i]);
+    r = &r[i + 1..];
+    if let Some(n) = r.strip_prefix('#') {
+      let (rad, d) = n.strip_prefix(['x', 'X']).map_or((10, n), |h| (16, h));
+      let k = d.bytes().take_while(|b| b.is_ascii_digit() || (rad == 16 && b.is_ascii_hexdigit())).count();
+      if k > 0 {
+        out.push(u32::from_str_radix(&d[..k], rad).ok().filter(|&v| v > 0).and_then(char::from_u32).unwrap_or('\u{FFFD}'));
+        r = d[k..].strip_prefix(';').unwrap_or(&d[k..]);
+        continue;
+      }
+    } else if let Some(e) = memchr(b';', &r.as_bytes()[..r.len().min(8)])
+      && let Some(c) = NAMED.iter().find_map(|&(k, v)| r[..e].eq_ignore_ascii_case(k).then_some(v))
+    {
+      out.push(c);
+      r = &r[e + 1..];
+      continue;
+    }
+    out.push('&');
+  }
+  out.push_str(r);
+  Cow::Owned(out)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseTagScan {
   Matched(usize),
   NoMatch,
   NoGt,
 }
 
-fn scan_close_tag_inner(src: &str, tag: &str) -> CloseTagScan {
+fn scan_close_tag_inner(src: &str, tag: &str, case_sensitive: bool) -> CloseTagScan {
   let Some(rest) = src.strip_prefix("</") else {
     return CloseTagScan::NoMatch;
   };
-  if !has_ascii_prefix(rest, tag.as_bytes()) {
+  let name_matches = if case_sensitive { rest.starts_with(tag) } else { has_ascii_prefix(rest, tag.as_bytes()) };
+  if !name_matches {
     return CloseTagScan::NoMatch;
   }
   let after_name = &rest[tag.len()..];
@@ -750,9 +784,30 @@ fn scan_close_tag_inner(src: &str, tag: &str) -> CloseTagScan {
 }
 
 /// Matches a closing tag `</tag([ \t\r\n\f/][^>]*)?>` at the start of `src` (ASCII case-insensitive),
+/// returning its scan status (`Matched`, `NoMatch`, or `NoGt`).
+pub fn scan_close_tag_status(src: &str, tag: &str) -> CloseTagScan {
+  scan_close_tag_inner(src, tag, false)
+}
+
+/// Matches a closing tag `</tag([ \t\r\n\f/][^>]*)?>` at the start of `src` with exact case,
+/// returning its scan status (`Matched`, `NoMatch`, or `NoGt`).
+pub fn scan_close_tag_exact_status(src: &str, tag: &str) -> CloseTagScan {
+  scan_close_tag_inner(src, tag, true)
+}
+
+/// Matches a closing tag `</tag([ \t\r\n\f/][^>]*)?>` at the start of `src` (ASCII case-insensitive),
 /// returning its byte length.
 pub fn scan_close_tag(src: &str, tag: &str) -> Option<usize> {
-  match scan_close_tag_inner(src, tag) {
+  match scan_close_tag_inner(src, tag, false) {
+    CloseTagScan::Matched(len) => Some(len),
+    CloseTagScan::NoMatch | CloseTagScan::NoGt => None,
+  }
+}
+
+/// Matches a closing tag `</tag([ \t\r\n\f/][^>]*)?>` at the start of `src` with exact case,
+/// returning its byte length.
+pub fn scan_close_tag_exact(src: &str, tag: &str) -> Option<usize> {
+  match scan_close_tag_inner(src, tag, true) {
     CloseTagScan::Matched(len) => Some(len),
     CloseTagScan::NoMatch | CloseTagScan::NoGt => None,
   }
@@ -785,7 +840,7 @@ fn find_non_script_raw_close(src: &str, tag: &str) -> RawClose {
   let (b, mut i) = (src.as_bytes(), 0);
   while let Some(rel) = memchr(b'<', &b[i..]) {
     let pos = i + rel;
-    match scan_close_tag_inner(&src[pos..], tag) {
+    match scan_close_tag_inner(&src[pos..], tag, false) {
       CloseTagScan::Matched(len) => return RawClose::Closed(pos, pos + len),
       CloseTagScan::NoGt => return RawClose::SplitUnclosed,
       CloseTagScan::NoMatch => i = pos + 1,
@@ -836,7 +891,7 @@ fn find_script_tag_close_with_state(src: &str, state: &mut ScriptState) -> RawCl
             i = pos + 4;
           }
         } else {
-          match scan_close_tag_inner(&src[pos..], "script") {
+          match scan_close_tag_inner(&src[pos..], "script", false) {
             CloseTagScan::Matched(len) => return RawClose::Closed(pos, pos + len),
             CloseTagScan::NoGt => return RawClose::SplitUnclosed,
             CloseTagScan::NoMatch => i = pos + 1,
@@ -849,7 +904,7 @@ fn find_script_tag_close_with_state(src: &str, state: &mut ScriptState) -> RawCl
         }
         i = pos + 1;
       }
-      ScriptState::Escaped => match scan_close_tag_inner(&src[pos..], "script") {
+      ScriptState::Escaped => match scan_close_tag_inner(&src[pos..], "script", false) {
         CloseTagScan::Matched(len) => return RawClose::Closed(pos, pos + len),
         CloseTagScan::NoGt => return RawClose::SplitUnclosed,
         CloseTagScan::NoMatch => {

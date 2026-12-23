@@ -19,10 +19,7 @@ pub mod render {
   pub use crate::runtime::{mount_template_route, mount_template_stream_route};
 }
 
-use std::{
-  collections::HashMap,
-  fmt::{self, Write as _},
-};
+use std::{collections::HashMap, fmt};
 
 use cordis_integrity::IntegrityError;
 use cordis_integrity::codec::encode_postcard;
@@ -164,9 +161,7 @@ impl TemplateValue {
     }
   }
   pub fn to_json_string(&self) -> String {
-    let mut out = String::new();
-    write_json_value(&mut out, self);
-    out
+    serde_json::to_string(&BoundedJson(self, 0)).unwrap_or_else(|_| "null".to_owned())
   }
   pub fn alloc_weight_capped(&self, limit: usize) -> usize {
     let (mut total, mut st) = (0usize, vec![self]);
@@ -214,96 +209,35 @@ impl fmt::Display for TemplateValue {
   }
 }
 
-fn write_json_str(out: &mut String, s: &str) {
-  out.push('"');
-  let mut start = 0;
-  for (i, &b) in s.as_bytes().iter().enumerate() {
-    let esc = match b {
-      b'"' => "\\\"",
-      b'\\' => "\\\\",
-      0x08 => "\\b",
-      0x0C => "\\f",
-      b'\n' => "\\n",
-      b'\r' => "\\r",
-      b'\t' => "\\t",
-      0x00..=0x1F => {
-        out.push_str(&s[start..i]);
-        let _ = write!(out, "\\u{b:04x}");
-        start = i + 1;
-        continue;
-      }
-      _ => continue,
-    };
-    out.push_str(&s[start..i]);
-    out.push_str(esc);
-    start = i + 1;
-  }
-  out.push_str(&s[start..]);
-  out.push('"');
-}
-
 pub const DEFAULT_MAX_JSON_DEPTH: usize = 128;
 
-enum JsonFrame<'a> {
-  Value(&'a TemplateValue, usize),
-  Comma,
-  Key(&'a str),
-  Close(char),
-}
+struct BoundedJson<'a>(&'a TemplateValue, usize);
 
-fn write_json_value(out: &mut String, value: &TemplateValue) {
-  let mut stack = vec![JsonFrame::Value(value, 0)];
-  while let Some(frame) = stack.pop() {
-    match frame {
-      JsonFrame::Comma => out.push(','),
-      JsonFrame::Close(ch) => out.push(ch),
-      JsonFrame::Key(k) => {
-        write_json_str(out, k);
-        out.push(':');
+impl Serialize for BoundedJson<'_> {
+  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::{SerializeMap, SerializeSeq};
+    match self.0 {
+      TemplateValue::Null => serializer.serialize_unit(),
+      TemplateValue::Bool(b) => serializer.serialize_bool(*b),
+      TemplateValue::Int(n) => serializer.serialize_i64(*n),
+      TemplateValue::Float(f) if f.is_finite() => serializer.serialize_f64(*f),
+      TemplateValue::Float(_) => serializer.serialize_unit(),
+      TemplateValue::String(s) => serializer.serialize_str(s),
+      TemplateValue::List(_) | TemplateValue::Map(_) if self.1 >= DEFAULT_MAX_JSON_DEPTH => serializer.serialize_unit(),
+      TemplateValue::List(xs) => {
+        let mut seq = serializer.serialize_seq(Some(xs.len()))?;
+        for x in xs {
+          seq.serialize_element(&BoundedJson(x, self.1 + 1))?;
+        }
+        seq.end()
       }
-      JsonFrame::Value(val, depth) => match val {
-        TemplateValue::Null => out.push_str("null"),
-        TemplateValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        TemplateValue::Int(n) => {
-          let _ = write!(out, "{n}");
+      TemplateValue::Map(m) => {
+        let mut map = serializer.serialize_map(Some(m.len()))?;
+        for (k, v) in m {
+          map.serialize_entry(k, &BoundedJson(v, self.1 + 1))?;
         }
-        TemplateValue::Float(f) if f.is_finite() => {
-          let _ = write!(out, "{f}");
-        }
-        TemplateValue::Float(_) => out.push_str("null"),
-        TemplateValue::String(s) => write_json_str(out, s),
-        TemplateValue::List(xs) => {
-          if depth >= DEFAULT_MAX_JSON_DEPTH {
-            out.push_str("null");
-            continue;
-          }
-          out.push('[');
-          stack.push(JsonFrame::Close(']'));
-          for (i, x) in xs.iter().enumerate().rev() {
-            stack.push(JsonFrame::Value(x, depth + 1));
-            if i > 0 {
-              stack.push(JsonFrame::Comma);
-            }
-          }
-        }
-        TemplateValue::Map(m) => {
-          if depth >= DEFAULT_MAX_JSON_DEPTH {
-            out.push_str("null");
-            continue;
-          }
-          out.push('{');
-          stack.push(JsonFrame::Close('}'));
-          let mut entries: Vec<(&String, &TemplateValue)> = m.iter().collect();
-          entries.sort_unstable_by_key(|(a, _)| *a);
-          for (i, (k, v)) in entries.into_iter().enumerate().rev() {
-            stack.push(JsonFrame::Value(v, depth + 1));
-            stack.push(JsonFrame::Key(k));
-            if i > 0 {
-              stack.push(JsonFrame::Comma);
-            }
-          }
-        }
-      },
+        map.end()
+      }
     }
   }
 }
