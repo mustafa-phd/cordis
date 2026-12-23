@@ -56,6 +56,8 @@ jobs:
         with:
           workspaces: |
             examples/wasm-plugin -> target
+            examples/rust-server -> target
+            examples/wasmtime-plugin -> target
       - name: Setup Yarn
         uses: ./.github/actions/setup-yarn
       - name: Build (1)

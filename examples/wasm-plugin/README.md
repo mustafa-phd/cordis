@@ -13,20 +13,20 @@ Cordis enforces a **WASM-only plugin policy**: plugins compile to WebAssembly Co
 Run native Rust unit tests:
 
 ```bash
-cargo test --locked --manifest-path examples/wasm-plugin/Cargo.toml --all-targets
+cargo test --manifest-path examples/wasm-plugin/Cargo.toml --all-targets
 ```
 
 Compile the WebAssembly Component Model `.wasm` artifact for `wasm32-wasip2`:
 
 ```bash
-cargo build --locked --manifest-path examples/wasm-plugin/Cargo.toml --target wasm32-wasip2 --release
+cargo build --manifest-path examples/wasm-plugin/Cargo.toml --target wasm32-wasip2 --release
 ```
 
 Run Clippy checks:
 
 ```bash
-cargo clippy --locked --manifest-path examples/wasm-plugin/Cargo.toml --all-targets -- -D warnings
-cargo clippy --locked --manifest-path examples/wasm-plugin/Cargo.toml --target wasm32-wasip2 -- -D warnings
+cargo clippy --manifest-path examples/wasm-plugin/Cargo.toml --all-targets -- -D warnings
+cargo clippy --manifest-path examples/wasm-plugin/Cargo.toml --target wasm32-wasip2 -- -D warnings
 ```
 
 Validate or run with the Cordis CLI using `examples/wasm-plugin/cordis.yml`:
