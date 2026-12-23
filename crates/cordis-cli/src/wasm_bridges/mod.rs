@@ -40,6 +40,38 @@ pub fn decode_rpc<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Str
   decode_postcard(bytes).map_err(|e| e.to_string())
 }
 
+#[cfg(any(feature = "server", feature = "http", feature = "timer"))]
+#[derive(Default)]
+struct OwnerCounts(HashMap<Option<u64>, usize>);
+
+#[cfg(any(feature = "server", feature = "http", feature = "timer"))]
+impl OwnerCounts {
+  fn count(&self, owner: Option<u64>) -> usize {
+    self.0.get(&owner).copied().unwrap_or(0)
+  }
+
+  fn inc(&mut self, owner: Option<u64>) {
+    *self.0.entry(owner).or_insert(0) += 1;
+  }
+
+  fn dec(&mut self, owner: Option<u64>) {
+    if let Some(c) = self.0.get_mut(&owner) {
+      if *c <= 1 {
+        self.0.remove(&owner);
+      } else {
+        *c -= 1;
+      }
+    }
+  }
+}
+
+#[cfg(any(feature = "server", feature = "http", feature = "timer"))]
+fn dispose_cleanup(slot: &mut Option<cordis_core::Disposable>) {
+  if let Some(d) = slot.take() {
+    let _ = d.dispose_sync();
+  }
+}
+
 pub fn logger_rpc_service_with_sink<F>(sink: F) -> WasmRpcService
 where
   F: Fn(LogRpcRequest) + Send + Sync + 'static,
@@ -55,21 +87,12 @@ where
   })
 }
 
-pub fn env_rpc_service<F>(allow: HashSet<String>, reader: F) -> WasmRpcService
+pub fn env_rpc_service_with_keys<F>(allow: HashSet<String>, reader: F) -> WasmRpcService
 where
   F: Fn(&str) -> Option<String> + Send + Sync + 'static,
-{
-  env_rpc_service_with_keys(allow, reader, Vec::new)
-}
-
-pub fn env_rpc_service_with_keys<F, K>(allow: HashSet<String>, reader: F, keys_provider: K) -> WasmRpcService
-where
-  F: Fn(&str) -> Option<String> + Send + Sync + 'static,
-  K: Fn() -> Vec<String> + Send + Sync + 'static,
 {
   let allow = Arc::new(allow);
   let reader = Arc::new(reader);
-  let _keys_provider = keys_provider;
   WasmRpcService::new_sync_with_context(SERVICE_ENV, move |caller, method, payload| match method {
     "get" => {
       let req: EnvGetRequest = decode_rpc(&payload)?;
@@ -87,10 +110,6 @@ where
     }
     other => Err(format!("unknown env method \"{other}\"")),
   })
-}
-
-pub fn env_rpc_service_process(allow: HashSet<String>) -> WasmRpcService {
-  env_rpc_service_with_keys(allow, |k| std::env::var(k).ok(), || std::env::vars().map(|(k, _)| k).collect())
 }
 
 type VarProvider = Arc<dyn Fn(&WasmRpcCallerContext, &str) -> Option<String> + Send + Sync + 'static>;
@@ -336,12 +355,6 @@ pub mod kv {
       let mut g = lock(&self.inner);
       g.purge_expired(Instant::now());
       g.total_bytes
-    }
-
-    pub fn store_keys(&self, store: &str) -> usize {
-      let mut g = lock(&self.inner);
-      g.purge_expired(Instant::now());
-      g.stores.get(store).map_or(0, |b| b.entries.len())
     }
 
     pub fn store_bytes(&self, store: &str) -> usize {
@@ -944,9 +957,7 @@ pub mod timer {
 
   impl TimerEntry {
     fn detach_cleanup(&mut self) {
-      if let Some(d) = self.cleanup.take() {
-        let _ = d.dispose_sync();
-      }
+      super::dispose_cleanup(&mut self.cleanup);
     }
   }
 
@@ -954,36 +965,18 @@ pub mod timer {
   struct TimerBridgeState {
     handles: HashMap<u64, TimerEntry>,
     named_ids: HashMap<String, (Option<u64>, u64)>,
-    active_counts: HashMap<Option<u64>, usize>,
+    active_counts: super::OwnerCounts,
   }
 
   impl TimerBridgeState {
-    fn active_count(&self, owner: Option<u64>) -> usize {
-      self.active_counts.get(&owner).copied().unwrap_or(0)
-    }
-
-    fn inc_active(&mut self, owner: Option<u64>) {
-      *self.active_counts.entry(owner).or_insert(0) += 1;
-    }
-
-    fn dec_active(&mut self, owner: Option<u64>) {
-      if let Some(c) = self.active_counts.get_mut(&owner) {
-        if *c <= 1 {
-          self.active_counts.remove(&owner);
-        } else {
-          *c -= 1;
-        }
-      }
-    }
-
     fn insert_handle(&mut self, id: u64, owner: Option<u64>, name: Option<String>, handle: TimerHandle) {
       self.handles.insert(id, TimerEntry { owner, name, handle, cleanup: None });
-      self.inc_active(owner);
+      self.active_counts.inc(owner);
     }
 
     fn remove_handle(&mut self, id: u64) -> Option<TimerEntry> {
       let entry = self.handles.remove(&id)?;
-      self.dec_active(entry.owner);
+      self.active_counts.dec(entry.owner);
       if let Some(ref name) = entry.name
         && self.named_ids.get(name).is_some_and(|(_, nid)| *nid == id)
       {
@@ -1093,7 +1086,7 @@ pub mod timer {
         caller.check_event_capability(&req.event_name)?;
         let delay = validate_delay_ms(req.delay_ms, caller.min_timer_interval_ms())?;
         let mut g = lock(&state);
-        if g.active_count(caller.owner_id()) >= caller.max_active_timers() {
+        if g.active_counts.count(caller.owner_id()) >= caller.max_active_timers() {
           return Err(format!("active timer limit exceeded (max {})", caller.max_active_timers()));
         }
         let id = next_id.fetch_add(1, Ordering::Relaxed);
@@ -1144,7 +1137,7 @@ pub mod timer {
         caller.check_event_capability(&req.event_name)?;
         let sched = CronSchedule::parse_with_offset(&req.expression, req.utc_offset_secs).map_err(|e| e.to_string())?;
         let mut g = lock(&state);
-        if g.active_count(caller.owner_id()) >= caller.max_active_timers() {
+        if g.active_counts.count(caller.owner_id()) >= caller.max_active_timers() {
           return Err(format!("active timer limit exceeded (max {})", caller.max_active_timers()));
         }
         let id = next_id.fetch_add(1, Ordering::Relaxed);
@@ -1183,7 +1176,7 @@ pub mod timer {
           return Err(format!("access denied: named timer {:?} is owned by another caller", req.name));
         }
         let replacing_own = existing.is_some_and(|(o, _)| o == caller.owner_id());
-        if !replacing_own && g.active_count(caller.owner_id()) >= caller.max_active_timers() {
+        if !replacing_own && g.active_counts.count(caller.owner_id()) >= caller.max_active_timers() {
           return Err(format!("active timer limit exceeded (max {})", caller.max_active_timers()));
         }
         let id = next_id.fetch_add(1, Ordering::Relaxed);

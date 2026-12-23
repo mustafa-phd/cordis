@@ -789,7 +789,7 @@ async fn cordis_env_fails_closed_when_env_allow_is_empty_and_isolates_process_en
   std::fs::write(&cfg_path, "[]\n").unwrap();
 
   // Direct env_rpc_service_with_keys with empty host allowlist must fail closed.
-  let direct_env = env_rpc_service_with_keys(HashSet::new(), |_| Some("leaked".into()), || vec!["DOTENV_ONLY_KEY".into()]);
+  let direct_env = env_rpc_service_with_keys(HashSet::new(), |_| Some("leaked".into()));
   let manifest_allowed: Arc<HashSet<String>> = Arc::new(["DOTENV_ONLY_KEY".to_string(), "PATH".to_string()].into_iter().collect());
   let plugin = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &WasmResourceLimits::default()).with_allowed_env(Arc::clone(&manifest_allowed));
   let direct_err = direct_env.call_with_context(&plugin, "get", encode_postcard(&EnvGetRequest { key: "DOTENV_ONLY_KEY".into() }).unwrap()).await.expect_err("empty allowlist must deny get");

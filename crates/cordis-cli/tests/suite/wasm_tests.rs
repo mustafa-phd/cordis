@@ -6,7 +6,7 @@ fn decl_wasm_manifest_schema_is_object() {
   assert!(matches!(decl_wasm_manifest_schema(), SchemaType::Object { .. }));
 }
 
-#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod wasm_host_tests {
   use std::sync::Arc;
 
@@ -121,7 +121,7 @@ mod wasm_host_tests {
     let ctx = Context::new();
     let loader = WasmPluginLoader::with_profile(WasmResourceProfile::Minimal).expect("loader").with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_module_root(ws.0.path());
     let (fs, _mount) = ws.fs();
-    let inc = Include::start_with_wasm_loader(ctx, fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new(), loader, None).await.expect("start with wasm");
+    let inc = Include::start_with_wasm_loader(ctx, fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new(), loader).await.expect("start with wasm");
     inc.settle().await.expect("settle wasm");
 
     let table = inc.wasm_plugins();
@@ -354,7 +354,7 @@ mod wasm_host_tests {
     std::fs::write(ws.0.path().join("cordis.yml"), format!("- id: s1\n  name: ./signed.wasm\n  blake3: {digest}\n")).expect("write yml");
     let loader = WasmPluginLoader::with_profile(WasmResourceProfile::Minimal).expect("loader").with_signature_verifier(Arc::new(|_, _, _| Ok(()))).with_module_root(ws.0.path());
     let (fs, _mount) = ws.fs();
-    let inc = Include::start_with_wasm_loader(Context::new(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new(), loader, None)
+    let inc = Include::start_with_wasm_loader(Context::new(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new(), loader)
       .await
       .expect("inline blake3 fill on signed sidecar should succeed");
     inc.settle().await.expect("settle");

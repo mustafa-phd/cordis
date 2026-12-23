@@ -630,10 +630,6 @@ pub async fn build_single_plugin_with_signing_and_env(spec: &ResolvedPluginBuild
   Ok(PluginBuildSuccess { id: spec.id.clone(), output_path: spec.output_path.clone(), bytes: bytes.len(), duration_ms: start.elapsed().as_millis() as u64, signed })
 }
 
-pub async fn build_all_plugins_with_signing(specs: &[ResolvedPluginBuild], jobs: Option<usize>, cli_key: Option<Arc<MlDsa65SecretKey>>) -> BuildSummary {
-  build_all_plugins_with_signing_and_env(specs, jobs, cli_key, None).await
-}
-
 pub async fn build_all_plugins_with_signing_and_env(
   specs: &[ResolvedPluginBuild], jobs: Option<usize>, cli_key: Option<Arc<MlDsa65SecretKey>>, env_map: Option<&BTreeMap<String, String>>,
 ) -> BuildSummary {

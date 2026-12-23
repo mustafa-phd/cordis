@@ -819,11 +819,6 @@ impl IncludeConfig {
     self
   }
   #[must_use]
-  pub fn with_env_separator(mut self, separator: impl Into<String>) -> Self {
-    self.env_separator = separator.into();
-    self
-  }
-  #[must_use]
   pub fn with_cli_overrides(mut self, cli_overrides: Vec<(String, String)>) -> Self {
     self.cli_overrides = cli_overrides;
     self
@@ -1008,9 +1003,7 @@ impl Include {
   }
 
   #[cfg(not(target_arch = "wasm32"))]
-  pub async fn start_with_wasm_loader(
-    ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, wasm_loader: cordis_package_wasm::WasmPluginLoader, _expr_evaluator: Option<()>,
-  ) -> Result<Self, IncludeError> {
+  pub async fn start_with_wasm_loader(ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, wasm_loader: cordis_package_wasm::WasmPluginLoader) -> Result<Self, IncludeError> {
     Self::start_internal(ctx, fs, config, components, Some(wasm_loader)).await
   }
 
@@ -1227,9 +1220,6 @@ impl Include {
   }
   pub fn watched_urls(&self) -> Vec<Url> {
     std::iter::once(&self.state.url).chain(self.state.overlay_urls.iter().flatten()).cloned().collect()
-  }
-  pub fn has_pending_read(&self) -> bool {
-    self.state.dirty_read.load(Ordering::SeqCst)
   }
   pub fn effective_tree(&self) -> Vec<ConfigValue> {
     lock(&self.state.inner).effective_tree.clone()

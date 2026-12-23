@@ -146,44 +146,26 @@ pub mod server {
   struct RegistryInner {
     bridge: Option<(u64, WasmHttpBridge)>,
     routes: HashMap<u64, RouteRecord>,
-    active_counts: HashMap<Option<u64>, usize>,
+    active_counts: super::super::OwnerCounts,
     max_global_routes: usize,
   }
 
   impl Default for RegistryInner {
     fn default() -> Self {
-      Self { bridge: None, routes: HashMap::new(), active_counts: HashMap::new(), max_global_routes: DEFAULT_MAX_GLOBAL_ROUTES }
+      Self { bridge: None, routes: HashMap::new(), active_counts: super::super::OwnerCounts::default(), max_global_routes: DEFAULT_MAX_GLOBAL_ROUTES }
     }
   }
 
   impl RegistryInner {
-    fn active_count(&self, owner: Option<u64>) -> usize {
-      self.active_counts.get(&owner).copied().unwrap_or(0)
-    }
-
-    fn inc_active(&mut self, owner: Option<u64>) {
-      *self.active_counts.entry(owner).or_insert(0) += 1;
-    }
-
-    fn dec_active(&mut self, owner: Option<u64>) {
-      if let Some(c) = self.active_counts.get_mut(&owner) {
-        if *c <= 1 {
-          self.active_counts.remove(&owner);
-        } else {
-          *c -= 1;
-        }
-      }
-    }
-
     fn insert_route(&mut self, id: u64, rec: RouteRecord) {
       let owner = rec.owner_id;
       self.routes.insert(id, rec);
-      self.inc_active(owner);
+      self.active_counts.inc(owner);
     }
 
     fn remove_route(&mut self, id: u64) -> Option<RouteRecord> {
       let rec = self.routes.remove(&id)?;
-      self.dec_active(rec.owner_id);
+      self.active_counts.dec(rec.owner_id);
       Some(rec)
     }
   }
@@ -279,9 +261,7 @@ pub mod server {
         if let Some(live) = rec.live_route.take() {
           live.dispose();
         }
-        if let Some(disposer) = rec.disposer.take() {
-          let _ = disposer.dispose_sync();
-        }
+        super::super::dispose_cleanup(&mut rec.disposer);
       }
     }
 
@@ -377,7 +357,7 @@ pub mod server {
           if g.routes.len() >= g.max_global_routes {
             return Err(format!("global route limit exceeded (max {} routes)", g.max_global_routes));
           }
-          if g.active_count(caller.owner_id()) >= caller.max_routes_per_plugin() {
+          if g.active_counts.count(caller.owner_id()) >= caller.max_routes_per_plugin() {
             return Err(format!("route limit exceeded (max {} routes per plugin)", caller.max_routes_per_plugin()));
           }
           let id = registry.next_id.fetch_add(1, Ordering::Relaxed);
@@ -481,9 +461,7 @@ pub mod server {
           if let Some(live) = rec.live_route.take() {
             live.dispose();
           }
-          if let Some(disposer) = rec.disposer.take() {
-            let _ = disposer.dispose_sync();
-          }
+          super::super::dispose_cleanup(&mut rec.disposer);
           true
         } else {
           false
@@ -628,9 +606,7 @@ pub mod http {
     }
 
     fn detach_cleanup(&self) {
-      if let Some(d) = lock(&self.cleanup).take() {
-        let _ = d.dispose_sync();
-      }
+      super::super::dispose_cleanup(&mut lock(&self.cleanup));
     }
 
     fn is_accessible_by(&self, caller: &WasmRpcCallerContext) -> bool {
@@ -641,23 +617,13 @@ pub mod http {
   #[derive(Default)]
   struct HttpStreamRegistry {
     streams: HashMap<u64, Arc<HttpStreamHandle>>,
-    active_counts: HashMap<Option<u64>, usize>,
+    active_counts: super::super::OwnerCounts,
   }
 
   impl HttpStreamRegistry {
-    fn dec_active(&mut self, owner: Option<u64>) {
-      if let Some(c) = self.active_counts.get_mut(&owner) {
-        if *c <= 1 {
-          self.active_counts.remove(&owner);
-        } else {
-          *c -= 1;
-        }
-      }
-    }
-
     fn remove(&mut self, id: u64) -> Option<Arc<HttpStreamHandle>> {
       let entry = self.streams.remove(&id)?;
-      self.dec_active(entry.owner_id);
+      self.active_counts.dec(entry.owner_id);
       Some(entry)
     }
 
@@ -681,11 +647,10 @@ pub mod http {
   impl QuotaReservation {
     fn acquire(registry: &Arc<Mutex<HttpStreamRegistry>>, owner: Option<u64>, max_streams: usize) -> Result<Self, String> {
       let mut g = lock(registry);
-      let active = g.active_counts.get(&owner).copied().unwrap_or(0);
-      if active >= max_streams {
+      if g.active_counts.count(owner) >= max_streams {
         return Err(format!("open HTTP stream limit exceeded (max {max_streams} open streams per plugin)"));
       }
-      *g.active_counts.entry(owner).or_insert(0) += 1;
+      g.active_counts.inc(owner);
       Ok(Self { registry: Arc::clone(registry), owner, committed: false })
     }
 
@@ -699,7 +664,7 @@ pub mod http {
   impl Drop for QuotaReservation {
     fn drop(&mut self) {
       if !self.committed {
-        lock(&self.registry).dec_active(self.owner);
+        lock(&self.registry).active_counts.dec(self.owner);
       }
     }
   }
