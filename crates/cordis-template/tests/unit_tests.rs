@@ -639,3 +639,77 @@ fn preserves_quoted_global_and_comments_in_selectors() {
         r".\:global\(a\):where([data-cordis-cid-8899aabb]) { color: red; }"
     );
 }
+
+#[test]
+fn template_value_json_escaping_non_finite_floats_and_postcard_roundtrip() {
+    // Control characters, quotes, backslashes, and unicode
+    let raw = "quote\"back\\slash\x08\x0c\n\r\t\x00\x01\x1f-ok-🦀";
+    let tv_str = TemplateValue::String(raw.to_owned());
+    let json = tv_str.to_json_string();
+    assert_eq!(json, serde_json::to_string(raw).expect("serde_json string"));
+    assert_eq!(
+        serde_json::from_str::<String>(&json).expect("valid json string"),
+        raw
+    );
+
+    // Non-finite floats serialize as null; finite floats serialize as valid JSON numbers
+    assert_eq!(TemplateValue::Float(f64::NAN).to_json_string(), "null");
+    assert_eq!(TemplateValue::Float(f64::INFINITY).to_json_string(), "null");
+    assert_eq!(
+        TemplateValue::Float(f64::NEG_INFINITY).to_json_string(),
+        "null"
+    );
+    assert_eq!(TemplateValue::Float(3.5).to_json_string(), "3.5");
+    assert_eq!(TemplateValue::Null.to_json_string(), "null");
+    assert_eq!(TemplateValue::Bool(true).to_json_string(), "true");
+    assert_eq!(TemplateValue::Bool(false).to_json_string(), "false");
+    assert_eq!(TemplateValue::Int(-42).to_json_string(), "-42");
+
+    // Nested Map & List produce valid JSON with expected contents regardless of map key order
+    let nested = TemplateValue::Map(HashMap::from([
+        ("alpha".to_owned(), TemplateValue::Int(1)),
+        (
+            "beta".to_owned(),
+            TemplateValue::List(vec![
+                TemplateValue::String("a\"b\nc".to_owned()),
+                TemplateValue::Float(f64::NAN),
+                TemplateValue::Bool(false),
+            ]),
+        ),
+        ("empty_obj".to_owned(), TemplateValue::Map(HashMap::new())),
+    ]));
+    let parsed: serde_json::Value =
+        serde_json::from_str(&nested.to_json_string()).expect("valid nested JSON");
+    assert_eq!(
+        parsed,
+        serde_json::json!({
+            "alpha": 1,
+            "beta": ["a\"b\nc", null, false],
+            "empty_obj": {}
+        })
+    );
+
+    // Postcard binary wire compatibility for TemplateValue and from_postcard_map
+    let value_for_postcard = TemplateValue::Map(HashMap::from([
+        ("str".to_owned(), TemplateValue::from("hello\n\"world\"")),
+        ("num".to_owned(), TemplateValue::Int(99)),
+        ("flt".to_owned(), TemplateValue::Float(2.25)),
+        ("flag".to_owned(), TemplateValue::Bool(true)),
+        ("nil".to_owned(), TemplateValue::Null),
+        (
+            "arr".to_owned(),
+            TemplateValue::List(vec![TemplateValue::Int(1), TemplateValue::from("two")]),
+        ),
+    ]));
+    let encoded = value_for_postcard.to_postcard().expect("encode postcard");
+    let decoded = TemplateValue::from_postcard(&encoded).expect("decode postcard");
+    assert_eq!(decoded, value_for_postcard);
+
+    let prop_map = HashMap::from([
+        ("title".to_owned(), TemplateValue::from("Cordis")),
+        ("count".to_owned(), TemplateValue::Int(7)),
+    ]);
+    let map_bytes = cordis_core::codec::encode_postcard(&prop_map).expect("encode postcard map");
+    let decoded_map = TemplateValue::from_postcard_map(&map_bytes).expect("decode postcard map");
+    assert_eq!(decoded_map, prop_map);
+}

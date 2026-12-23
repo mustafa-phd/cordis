@@ -1323,3 +1323,190 @@ async fn watcher_reload_compiles_outside_write_lock_and_preserves_cache_on_error
         "<main>good-v2</main>"
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn watcher_coalesces_repeated_events_for_same_path_in_o1() {
+    use cordis_fs::{
+        Fs, MemoryFs, MkdirOptions, WatchEvent, WatchEventKind, WatchOptions, WriteOptions,
+    };
+    use cordis_template::TemplateWatcher;
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+
+    let fs = Fs::new();
+    let _mount = fs
+        .mount("mem:///", Arc::new(MemoryFs::new()))
+        .expect("mount memory fs");
+    fs.mkdir("mem:///pages", MkdirOptions { recursive: true })
+        .await
+        .expect("mkdir pages");
+
+    let page_url = "mem:///pages/index.cordis";
+    let page_path = "/pages/index.cordis";
+    let service = TemplateService::new();
+    service
+        .register_template(page_path, "<p>v0</p>")
+        .expect("register initial");
+
+    fs.file(page_url)
+        .expect("file ref")
+        .write("<p>v-final</p>", WriteOptions::default())
+        .await
+        .expect("write final content");
+
+    let watcher = fs
+        .watch(
+            "mem:///pages",
+            WatchOptions {
+                filter: None,
+                debounce_ms: Some(10),
+            },
+        )
+        .expect("fs watch");
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    // Capacity 2: 50 repeated events for the same path must coalesce in O(1) without overflowing.
+    let tw = TemplateWatcher::attach_with_fs_and_capacity(
+        Arc::clone(&watcher),
+        fs.clone(),
+        service.cache(),
+        Some(Arc::new(move |ev| {
+            let _ = tx.send(ev);
+        })),
+        2,
+    );
+
+    let url = url::Url::parse(page_url).expect("parse url");
+    for _ in 0..50 {
+        watcher.emit_event(WatchEvent {
+            url: url.clone(),
+            kind: WatchEventKind::Modify,
+        });
+    }
+
+    let first = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("timed out waiting for coalesced reload")
+        .expect("invalidation event");
+    assert!(first.error.is_none());
+    assert_eq!(first.path, Path::new(page_path));
+    assert_eq!(first.kind, WatchEventKind::Modify);
+
+    // Give the consumer a brief moment to ensure no 49 extra events were queued.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let mut total_events = 1usize;
+    while rx.try_recv().is_ok() {
+        total_events += 1;
+    }
+    assert!(
+        total_events < 5,
+        "expected repeated writes to coalesce, got {total_events} events"
+    );
+
+    assert_eq!(
+        service.render(page_path, &HashMap::new()).unwrap().html,
+        "<p>v-final</p>"
+    );
+    tw.dispose();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn watcher_burst_overflow_caps_pending_invalidates_cache_and_recovers() {
+    use cordis_fs::{
+        Fs, MemoryFs, MkdirOptions, WatchEvent, WatchEventKind, WatchOptions, WriteOptions,
+    };
+    use cordis_template::TemplateWatcher;
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+
+    let fs = Fs::new();
+    let _mount = fs
+        .mount("mem:///", Arc::new(MemoryFs::new()))
+        .expect("mount memory fs");
+    fs.mkdir("mem:///pages", MkdirOptions { recursive: true })
+        .await
+        .expect("mkdir pages");
+
+    let service = TemplateService::new();
+    for i in 0..6 {
+        service
+            .register_template(format!("/pages/t{i}.cordis"), &format!("<p>t{i}-v1</p>"))
+            .expect("register cached template");
+    }
+    assert_eq!(service.cache().read().unwrap().warm_count(), 6);
+
+    let watcher = fs
+        .watch(
+            "mem:///pages",
+            WatchOptions {
+                filter: None,
+                debounce_ms: Some(10),
+            },
+        )
+        .expect("fs watch");
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    // Capacity 3: emitting 12 distinct paths in a burst triggers overflow recovery.
+    let tw = TemplateWatcher::attach_with_fs_and_capacity(
+        Arc::clone(&watcher),
+        fs.clone(),
+        service.cache(),
+        Some(Arc::new(move |ev| {
+            let _ = tx.send(ev);
+        })),
+        3,
+    );
+
+    for i in 0..12 {
+        watcher.emit_event(WatchEvent {
+            url: url::Url::parse(&format!("mem:///pages/burst_{i}.cordis")).expect("parse url"),
+            kind: WatchEventKind::Modify,
+        });
+    }
+
+    let inv = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("timed out waiting for overflow invalidation")
+        .expect("overflow invalidation event");
+    assert!(inv.error.is_none());
+    assert!(inv.path.as_os_str().is_empty());
+    assert_eq!(inv.kind, WatchEventKind::Any);
+    assert_eq!(inv.invalidated.len(), 6);
+
+    assert_eq!(
+        service.cache().read().unwrap().warm_count(),
+        0,
+        "overflow must cleanly invalidate all cached templates"
+    );
+    service
+        .verify_ledger()
+        .expect("ledger must remain valid after overflow invalidation");
+
+    // Verify clean recovery on subsequent edits after overflow.
+    let recovery_url = "mem:///pages/t0.cordis";
+    let recovery_path = "/pages/t0.cordis";
+    fs.file(recovery_url)
+        .expect("file ref")
+        .write("<p>t0-recovered</p>", WriteOptions::default())
+        .await
+        .expect("write recovery content");
+
+    watcher.emit_event(WatchEvent {
+        url: url::Url::parse(recovery_url).expect("parse recovery url"),
+        kind: WatchEventKind::Modify,
+    });
+
+    let rec = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("timed out waiting for recovery reload")
+        .expect("recovery invalidation event");
+    assert!(rec.error.is_none());
+    assert_eq!(rec.path, Path::new(recovery_path));
+    assert_eq!(
+        service.render(recovery_path, &HashMap::new()).unwrap().html,
+        "<p>t0-recovered</p>"
+    );
+    tw.dispose();
+}
