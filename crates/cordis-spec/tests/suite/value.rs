@@ -47,21 +47,27 @@ fn config_object_operations_below_threshold() {
   expected[2].1 = ConfigValue::Int(222);
   assert_object_matches(&obj, &expected);
 
-  // Remove first, middle, and last keys while below threshold.
+  // Remove first, middle, swapped-tail, and last keys while below threshold.
   assert_eq!(obj.remove("k0"), Some(ConfigValue::Int(100)));
-  expected.remove(0);
+  expected.swap_remove(0);
   assert!(!obj.contains_key("k0"));
   assert_eq!(obj.get("k0"), None);
   assert_eq!(obj.get_mut("k0"), None);
   assert_eq!(obj.remove("k0"), None);
   assert_object_matches(&obj, &expected);
 
+  let k3_idx = expected.iter().position(|(k, _)| k == "k3").expect("k3 exists");
   assert_eq!(obj.remove("k3"), Some(ConfigValue::String("updated".into())));
-  expected.remove(2);
+  expected.swap_remove(k3_idx);
   assert_object_matches(&obj, &expected);
 
+  let k6_idx = expected.iter().position(|(k, _)| k == "k6").expect("k6 exists");
   assert_eq!(obj.remove("k6"), Some(ConfigValue::Bool(true)));
-  expected.pop();
+  expected.swap_remove(k6_idx);
+  assert_object_matches(&obj, &expected);
+
+  let (last_key, last_val) = expected.pop().expect("non-empty");
+  assert_eq!(obj.remove(&last_key), Some(last_val));
   assert_object_matches(&obj, &expected);
 }
 
@@ -92,7 +98,7 @@ fn config_object_operations_at_exact_threshold() {
 
   // Remove and re-insert back to exact threshold.
   assert_eq!(obj.remove("key_4"), Some(ConfigValue::Int(40)));
-  expected.remove(4);
+  expected.swap_remove(4);
   assert_object_matches(&obj, &expected);
 
   obj.insert("key_4", ConfigValue::Int(404));
@@ -130,8 +136,8 @@ fn config_object_crosses_above_threshold_and_rebuilds_index_on_remove() {
   }
   assert_object_matches(&obj, &expected);
 
-  // Remove first key while above threshold (forces shift of all subsequent indices).
-  let (first_key, first_val) = expected.remove(0);
+  // Remove first key while above threshold (swaps tail into index 0 and repairs index).
+  let (first_key, first_val) = expected.swap_remove(0);
   assert_eq!(obj.remove(&first_key), Some(first_val));
   assert!(!obj.contains_key(&first_key));
   assert_eq!(obj.get(&first_key), None);
@@ -141,7 +147,7 @@ fn config_object_crosses_above_threshold_and_rebuilds_index_on_remove() {
 
   // Remove middle key while above threshold.
   let mid_idx = expected.len() / 2;
-  let (mid_key, mid_val) = expected.remove(mid_idx);
+  let (mid_key, mid_val) = expected.swap_remove(mid_idx);
   assert_eq!(obj.remove(&mid_key), Some(mid_val));
   assert!(!obj.contains_key(&mid_key));
   assert_object_matches(&obj, &expected);
@@ -175,7 +181,7 @@ fn config_object_shrinks_below_threshold_and_regrows_above_threshold() {
   // crossing the threshold (9 -> 8 -> 7 -> ... -> 4).
   let removal_pattern = [0, 7, 13, 0, 5, 10, 0, 4, 7, 0, 2, 4];
   for idx in removal_pattern {
-    let (key, val) = expected.remove(idx);
+    let (key, val) = expected.swap_remove(idx);
     assert_eq!(obj.remove(&key), Some(val));
     assert!(!obj.contains_key(&key));
     assert_eq!(obj.get(&key), None);
@@ -212,7 +218,7 @@ fn config_object_shrinks_below_threshold_and_regrows_above_threshold() {
 
   for remove_idx in [0, expected.len() / 2, expected.len() - 1] {
     let idx = remove_idx.min(expected.len() - 1);
-    let (key, val) = expected.remove(idx);
+    let (key, val) = expected.swap_remove(idx);
     assert_eq!(obj.remove(&key), Some(val));
     assert_object_matches(&obj, &expected);
   }
@@ -324,4 +330,119 @@ fn from_value_and_to_value_propagate_serde_json_errors() {
   let mut unserializable_map = HashMap::new();
   unserializable_map.insert(vec![1, 2], "v");
   assert!(ConfigValue::to_value(&unserializable_map).is_err());
+}
+
+#[test]
+fn config_object_swap_remove_repairs_swapped_tail_index_above_threshold() {
+  let mut expected: Vec<(String, ConfigValue)> = (0..20_i64).map(|i| (format!("k{i:02}"), ConfigValue::Int(i))).collect();
+  let mut obj = ConfigObject::from_entries(expected.clone());
+  assert_object_matches(&obj, &expected);
+
+  // Remove first element ("k00"): tail ("k19") swaps into index 0.
+  let (k0, v0) = expected.swap_remove(0);
+  assert_eq!(obj.remove(&k0), Some(v0));
+  assert_eq!(obj.as_slice()[0].0, "k19");
+  assert_eq!(obj.get("k19"), Some(&ConfigValue::Int(19)));
+  assert_object_matches(&obj, &expected);
+
+  // Update the swapped-in tail element via both get_mut and insert.
+  *obj.get_mut("k19").expect("k19 exists after swap") = ConfigValue::Int(190);
+  expected[0].1 = ConfigValue::Int(190);
+  assert_object_matches(&obj, &expected);
+
+  obj.insert("k19", ConfigValue::Int(191));
+  expected[0].1 = ConfigValue::Int(191);
+  assert_object_matches(&obj, &expected);
+
+  // Remove a middle element ("k09"): current tail ("k18") swaps into index 9.
+  let mid_idx = expected.iter().position(|(k, _)| k == "k09").expect("k09 exists");
+  let (km, vm) = expected.swap_remove(mid_idx);
+  assert_eq!(obj.remove(&km), Some(vm));
+  assert_eq!(obj.as_slice()[mid_idx].0, "k18");
+  assert_eq!(obj.get("k18"), Some(&ConfigValue::Int(18)));
+  assert_object_matches(&obj, &expected);
+
+  // Remove the previously swapped-in elements ("k19" at index 0, then "k18" at mid_idx).
+  let (swapped_a, val_a) = expected.swap_remove(0);
+  assert_eq!(swapped_a, "k19");
+  assert_eq!(obj.remove("k19"), Some(val_a));
+  assert!(!obj.contains_key("k19"));
+  assert_eq!(obj.get("k19"), None);
+  assert_object_matches(&obj, &expected);
+
+  let k18_idx = expected.iter().position(|(k, _)| k == "k18").expect("k18 exists");
+  let (swapped_b, val_b) = expected.swap_remove(k18_idx);
+  assert_eq!(swapped_b, "k18");
+  assert_eq!(obj.remove("k18"), Some(val_b));
+  assert!(!obj.contains_key("k18"));
+  assert_object_matches(&obj, &expected);
+
+  // Remove the current last element (no swap occurs).
+  let (last_key, last_val) = expected.pop().expect("non-empty");
+  assert_eq!(obj.remove(&last_key), Some(last_val));
+  assert_object_matches(&obj, &expected);
+
+  // Order-independent PartialEq holds against a freshly constructed ConfigObject in reversed order.
+  let reversed_ref = ConfigObject::from_entries(expected.iter().rev().cloned().collect());
+  assert_eq!(obj, reversed_ref);
+}
+
+#[test]
+fn config_object_repeated_interleaved_mutations_across_threshold() {
+  let mut obj = ConfigObject::new();
+  let mut expected: Vec<(String, ConfigValue)> = Vec::new();
+
+  // Populate 40 entries well above OBJECT_INDEX_THRESHOLD (8).
+  for i in 0..40_i64 {
+    let k = format!("item_{i:02}");
+    let v = ConfigValue::Int(i);
+    obj.insert(k.clone(), v.clone());
+    expected.push((k, v));
+  }
+  assert_object_matches(&obj, &expected);
+
+  // Repeatedly remove from front, middle, and back, updating swapped-in keys and inserting new ones.
+  for round in 0..12_i64 {
+    let front_idx = 0;
+    let (fk, fv) = expected.swap_remove(front_idx);
+    assert_eq!(obj.remove(&fk), Some(fv));
+    assert_object_matches(&obj, &expected);
+
+    let mid_idx = expected.len() / 2;
+    let (mk, mv) = expected.swap_remove(mid_idx);
+    assert_eq!(obj.remove(&mk), Some(mv));
+    assert_object_matches(&obj, &expected);
+
+    // Mutate the element that was just swapped into index 0.
+    let swapped_key = expected[0].0.clone();
+    let updated = ConfigValue::Int(10_000 + round);
+    *obj.get_mut(&swapped_key).expect("swapped key exists") = updated.clone();
+    expected[0].1 = updated;
+
+    // Insert a fresh key and remove the tail.
+    let fresh_key = format!("fresh_{round:02}");
+    let fresh_val = ConfigValue::String(format!("r{round}"));
+    obj.insert(fresh_key.clone(), fresh_val.clone());
+    expected.push((fresh_key, fresh_val));
+
+    let (lk, lv) = expected.pop().expect("non-empty");
+    assert_eq!(obj.remove(&lk), Some(lv));
+    assert_object_matches(&obj, &expected);
+  }
+
+  // Shrink from 16 -> 5 (crossing back below OBJECT_INDEX_THRESHOLD = 8), verifying every step.
+  while expected.len() > 5 {
+    let idx = expected.len() / 3;
+    let (k, v) = expected.swap_remove(idx);
+    assert_eq!(obj.remove(&k), Some(v));
+    assert!(!obj.contains_key(&k));
+    assert_object_matches(&obj, &expected);
+  }
+
+  // Verify lookups, updates, and order-independent equality after shrinking below threshold.
+  let first_key = expected[0].0.clone();
+  obj.insert(first_key, ConfigValue::Bool(true));
+  expected[0].1 = ConfigValue::Bool(true);
+  assert_object_matches(&obj, &expected);
+  assert_eq!(obj, ConfigObject::from_entries(expected.iter().rev().cloned().collect()));
 }
