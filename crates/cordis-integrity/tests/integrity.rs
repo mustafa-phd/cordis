@@ -1113,3 +1113,63 @@ fn signed_envelope_rejects_bad_version_before_body_or_signature_deserialization(
     Err(IntegrityError::Serialization(msg)) if msg.contains("unsupported test envelope version 99")
   ));
 }
+
+#[cfg(all(feature = "ledger", feature = "pqc"))]
+#[test]
+fn ledger_checkpoint_serde_layout_matches_signed_envelope_and_postcard_codec() {
+  let kp = MlDsa65Keypair::from_seed(&[0x55u8; ML_DSA_65_SEED_LEN]);
+  let mut ledger = IntegrityLedger::new();
+  ledger.append("boot", blake3_hash(b"genesis"));
+  ledger.append("config.apply", blake3_hash(b"rev-2"));
+
+  let checkpoint = ledger.sign_checkpoint_deterministic(kp.secret_key()).expect("sign checkpoint");
+
+  // 1. Byte-for-byte equality between LedgerCheckpoint::to_postcard and generic postcard encoding.
+  let to_postcard_wire = checkpoint.to_postcard().expect("LedgerCheckpoint::to_postcard");
+  let generic_wire = encode_postcard(&checkpoint).expect("encode_postcard(&checkpoint)");
+  let trait_wire = <LedgerCheckpoint as PostcardCodec>::to_postcard(&checkpoint).expect("PostcardCodec::to_postcard");
+  assert_eq!(to_postcard_wire, generic_wire);
+  assert_eq!(to_postcard_wire, trait_wire);
+
+  // 2. Cross-decoding in both directions (and as SignedEnvelope<(u64, Blake3Hash)>).
+  let from_generic = LedgerCheckpoint::from_postcard(&generic_wire).expect("from_postcard(encode_postcard)");
+  assert_eq!(from_generic, checkpoint);
+  assert!(ledger.verify_checkpoint(&from_generic, kp.public_key()).is_ok());
+
+  let via_decode_postcard: LedgerCheckpoint = decode_postcard(&to_postcard_wire).expect("decode_postcard(to_postcard)");
+  assert_eq!(via_decode_postcard, checkpoint);
+
+  let via_postcard_from_bytes: LedgerCheckpoint = postcard::from_bytes(&to_postcard_wire).expect("postcard::from_bytes(to_postcard)");
+  assert_eq!(via_postcard_from_bytes, checkpoint);
+
+  let via_bounded = <LedgerCheckpoint as PostcardCodec>::from_postcard_bounded(&to_postcard_wire).expect("PostcardCodec::from_postcard_bounded");
+  assert_eq!(via_bounded, checkpoint);
+
+  let via_envelope: SignedEnvelope<(u64, Blake3Hash)> = decode_postcard(&generic_wire).expect("decode_postcard as SignedEnvelope");
+  assert_eq!(via_envelope.version, checkpoint.version);
+  assert_eq!(via_envelope.key_id, checkpoint.key_id);
+  assert_eq!(via_envelope.body, (checkpoint.entry_count, checkpoint.head_hash));
+  assert_eq!(via_envelope.signature, checkpoint.signature);
+
+  // 3. Round-tripping LedgerCheckpoint embedded inside a parent struct via generic postcard codec.
+  #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+  struct SnapshotBundle {
+    label: String,
+    checkpoint: LedgerCheckpoint,
+    epoch: u64,
+  }
+
+  let bundle = SnapshotBundle { label: "nightly-1".to_owned(), checkpoint: checkpoint.clone(), epoch: 42 };
+  let bundle_wire = encode_postcard(&bundle).expect("encode parent struct");
+  let decoded_bundle: SnapshotBundle = decode_postcard(&bundle_wire).expect("decode parent struct");
+  assert_eq!(decoded_bundle, bundle);
+  assert!(ledger.verify_checkpoint(&decoded_bundle.checkpoint, kp.public_key()).is_ok());
+  assert!(decoded_bundle.checkpoint.verify_signature(kp.public_key()).is_ok());
+
+  // 4. Pre-allocation version check in LedgerCheckpoint::from_postcard remains intact.
+  let bad_version_only = encode_postcard(&99u16).unwrap();
+  assert!(matches!(
+    LedgerCheckpoint::from_postcard(&bad_version_only),
+    Err(IntegrityError::Serialization(msg)) if msg.contains("unsupported ledger checkpoint version 99")
+  ));
+}
