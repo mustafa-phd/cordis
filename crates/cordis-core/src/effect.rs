@@ -4,7 +4,7 @@ use crate::catch_async_res;
 use crate::chain::{Chain, Key};
 use crate::error::{CoreError, FiberError, FiberErrorCode};
 use crate::fast_hash::FastHashMap;
-use crate::fiber::FiberInner;
+use crate::fiber::{FiberInner, RuntimeObservation};
 use crate::lock::lock;
 use futures_util::future::BoxFuture;
 use std::future::Future;
@@ -17,14 +17,114 @@ use std::time::Duration;
 
 type DisposeStep = (u64, Option<DisposerFn>, Option<Weak<FiberInner>>, Option<Key>);
 type AbortListener = Box<dyn FnOnce(&str) + Send>;
+type RuntimeObserverFn = Arc<dyn Fn(&RuntimeObservation) + Send + Sync>;
 
 static NEXT_ABORT_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_EFFECT_ID: AtomicU64 = AtomicU64::new(1);
 
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn push_waker_dedup(wakers: &mut Vec<Waker>, waker: &Waker) {
-  if !wakers.iter().any(|w| w.will_wake(waker)) {
-    wakers.push(waker.clone());
+/// Executor-agnostic waker list usable across Tokio, non-Tokio native executors, and `wasm32`.
+pub(crate) struct Waiters(Mutex<Vec<Waker>>);
+
+impl Waiters {
+  pub(crate) const fn new() -> Self {
+    Self(Mutex::new(Vec::new()))
+  }
+
+  pub(crate) fn register(&self, waker: &Waker) {
+    let mut w = lock(&self.0);
+    if !w.iter().any(|existing| existing.will_wake(waker)) {
+      w.push(waker.clone());
+    }
+  }
+
+  pub(crate) fn wake_all(&self) {
+    let wakers = std::mem::take(&mut *lock(&self.0));
+    for w in wakers {
+      w.wake();
+    }
+  }
+
+  pub(crate) async fn wait_until(&self, mut ready: impl FnMut(&mut TaskContext<'_>) -> bool) {
+    futures_util::future::poll_fn(|cx| {
+      if ready(cx) {
+        return Poll::Ready(());
+      }
+      self.register(cx.waker());
+      if ready(cx) { Poll::Ready(()) } else { Poll::Pending }
+    })
+    .await;
+  }
+}
+
+/// Shared active-work counter + waiter list for `TaskTracker` and `RuntimeTracker`.
+pub(crate) struct WorkCounter {
+  active: AtomicUsize,
+  waiters: Waiters,
+}
+
+impl WorkCounter {
+  pub(crate) const fn new() -> Self {
+    Self { active: AtomicUsize::new(0), waiters: Waiters::new() }
+  }
+
+  #[inline]
+  pub(crate) fn enter(&self) {
+    self.active.fetch_add(1, Ordering::AcqRel);
+  }
+
+  #[inline]
+  pub(crate) fn exit(&self) {
+    if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+      self.waiters.wake_all();
+    }
+  }
+
+  #[inline]
+  pub(crate) fn is_idle(&self) -> bool {
+    self.active.load(Ordering::Acquire) == 0
+  }
+
+  pub(crate) async fn wait_idle(&self) {
+    self.waiters.wait_until(|_| self.is_idle()).await;
+  }
+}
+
+/// O(1) push-based runtime lifecycle observer registry with zero overhead when empty.
+pub(crate) struct RuntimeObservers {
+  count: AtomicUsize,
+  entries: Mutex<Chain<RuntimeObserverFn>>,
+}
+
+impl RuntimeObservers {
+  pub(crate) const fn new() -> Self {
+    Self { count: AtomicUsize::new(0), entries: Mutex::new(Chain::new()) }
+  }
+
+  #[inline]
+  pub(crate) fn has_observers(&self) -> bool {
+    self.count.load(Ordering::Acquire) > 0
+  }
+
+  pub(crate) fn insert(&self, observer: RuntimeObserverFn) -> Key {
+    let key = lock(&self.entries).push_back(observer);
+    self.count.fetch_add(1, Ordering::Release);
+    key
+  }
+
+  pub(crate) fn remove(&self, key: Key) {
+    if lock(&self.entries).remove(key).is_some() {
+      self.count.fetch_sub(1, Ordering::Release);
+    }
+  }
+
+  pub(crate) fn emit(&self, event: RuntimeObservation) {
+    if !self.has_observers() {
+      return;
+    }
+    let snapshot: Vec<RuntimeObserverFn> = lock(&self.entries).iter().map(|(_, f)| Arc::clone(f)).collect();
+    for cb in snapshot {
+      let _ = std::panic::catch_unwind(AssertUnwindSafe(|| cb(&event)));
+    }
   }
 }
 
@@ -72,6 +172,14 @@ impl AbortInner {
       *waker_key = Some(wakers.push_back(cx.waker().clone()));
     }
     false
+  }
+
+  fn remove_waker(&self, waker_key: &mut Option<Key>) {
+    if let Some(key) = waker_key.take()
+      && !self.aborted.load(Ordering::SeqCst)
+    {
+      lock(&self.wakers).remove(key);
+    }
   }
 }
 
@@ -267,11 +375,7 @@ impl Future for AbortedFuture {
 
 impl Drop for AbortedFuture {
   fn drop(&mut self) {
-    if let Some(key) = self.waker_key.take()
-      && !self.inner.aborted.load(Ordering::SeqCst)
-    {
-      lock(&self.inner.wakers).remove(key);
-    }
+    self.inner.remove_waker(&mut self.waker_key);
   }
 }
 
@@ -291,11 +395,7 @@ impl Future for AbortedReasonFuture {
 
 impl Drop for AbortedReasonFuture {
   fn drop(&mut self) {
-    if let Some(key) = self.waker_key.take()
-      && !self.inner.aborted.load(Ordering::SeqCst)
-    {
-      lock(&self.inner.wakers).remove(key);
-    }
+    self.inner.remove_waker(&mut self.waker_key);
   }
 }
 
@@ -460,6 +560,12 @@ impl EffectEntry {
     steps
   }
 
+  fn remove_from_owner(id: u64, owner: Option<Weak<FiberInner>>, owner_key: Option<Key>) {
+    if let (Some(inner), Some(key)) = (owner.and_then(|w| w.upgrade()), owner_key) {
+      inner.remove_disposable(key, id);
+    }
+  }
+
   pub(crate) fn dispose_sync_only(self: &Arc<Self>) -> Result<(), CoreError> {
     if self.disposed.load(Ordering::SeqCst) {
       return Ok(());
@@ -474,9 +580,7 @@ impl EffectEntry {
       {
         err.get_or_insert(e);
       }
-      if let (Some(inner), Some(key)) = (owner.and_then(|w| w.upgrade()), owner_key) {
-        inner.remove_disposable(key, id);
-      }
+      Self::remove_from_owner(id, owner, owner_key);
     }
     err.map_or(Ok(()), Err)
   }
@@ -493,9 +597,7 @@ impl EffectEntry {
           err.get_or_insert(e);
         }
       }
-      if let (Some(inner), Some(key)) = (owner.and_then(|w| w.upgrade()), owner_key) {
-        inner.remove_disposable(key, id);
-      }
+      Self::remove_from_owner(id, owner, owner_key);
     }
     err.map_or(Ok(()), Err)
   }
@@ -531,102 +633,35 @@ impl std::fmt::Debug for Disposable {
 }
 
 /// Tracks in-flight `Fiber::task` futures for deterministic drain during unload.
-pub(crate) struct TaskTracker {
-  active: AtomicUsize,
-  #[cfg(not(target_arch = "wasm32"))]
-  idle: tokio::sync::Notify,
-  #[cfg(target_arch = "wasm32")]
-  waiters: Mutex<Vec<Waker>>,
-}
-
-impl TaskTracker {
-  pub(crate) fn new() -> Self {
-    Self {
-      active: AtomicUsize::new(0),
-      #[cfg(not(target_arch = "wasm32"))]
-      idle: tokio::sync::Notify::new(),
-      #[cfg(target_arch = "wasm32")]
-      waiters: Mutex::new(Vec::new()),
-    }
-  }
-
-  pub(crate) fn enter(&self) {
-    self.active.fetch_add(1, Ordering::AcqRel);
-  }
-
-  pub(crate) fn exit(&self) {
-    if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
-      #[cfg(not(target_arch = "wasm32"))]
-      self.idle.notify_waiters();
-      #[cfg(target_arch = "wasm32")]
-      for w in std::mem::take(&mut *lock(&self.waiters)) {
-        w.wake();
-      }
-    }
-  }
-
-  pub(crate) async fn wait_idle(&self) {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-      loop {
-        let notified = self.idle.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if self.active.load(Ordering::Acquire) == 0 {
-          return;
-        }
-        notified.await;
-      }
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-      futures_util::future::poll_fn(|cx| {
-        if self.active.load(Ordering::Acquire) == 0 {
-          return Poll::Ready(());
-        }
-        push_waker_dedup(&mut lock(&self.waiters), cx.waker());
-        if self.active.load(Ordering::Acquire) == 0 { Poll::Ready(()) } else { Poll::Pending }
-      })
-      .await;
-    }
-  }
-}
+pub(crate) type TaskTracker = WorkCounter;
 
 /// Tracks active fiber drivers and spawned background tasks for `Context::flush` / `Context::tick`.
 pub(crate) struct RuntimeTracker {
-  active_work: AtomicUsize,
-  #[cfg(not(target_arch = "wasm32"))]
-  idle: tokio::sync::Notify,
-  #[cfg(target_arch = "wasm32")]
-  waiters: Mutex<Vec<Waker>>,
+  work: WorkCounter,
+  has_deferred: AtomicBool,
   deferred: Mutex<Vec<BoxFuture<'static, ()>>>,
 }
 
 impl RuntimeTracker {
   pub(crate) fn new() -> Self {
-    Self {
-      active_work: AtomicUsize::new(0),
-      #[cfg(not(target_arch = "wasm32"))]
-      idle: tokio::sync::Notify::new(),
-      #[cfg(target_arch = "wasm32")]
-      waiters: Mutex::new(Vec::new()),
-      deferred: Mutex::new(Vec::new()),
-    }
+    Self { work: WorkCounter::new(), has_deferred: AtomicBool::new(false), deferred: Mutex::new(Vec::new()) }
   }
 
   pub(crate) fn begin_work(&self) {
-    self.active_work.fetch_add(1, Ordering::AcqRel);
+    self.work.enter();
   }
 
   pub(crate) fn end_work(&self) {
-    if self.active_work.fetch_sub(1, Ordering::AcqRel) == 1 {
-      #[cfg(not(target_arch = "wasm32"))]
-      self.idle.notify_waiters();
-      #[cfg(target_arch = "wasm32")]
-      for w in std::mem::take(&mut *lock(&self.waiters)) {
-        w.wake();
-      }
+    self.work.exit();
+  }
+
+  fn push_deferred(&self, fut: BoxFuture<'static, ()>) {
+    {
+      let mut q = lock(&self.deferred);
+      q.push(fut);
+      self.has_deferred.store(true, Ordering::Release);
     }
+    self.work.waiters.wake_all();
   }
 
   pub(crate) fn spawn(self: &Arc<Self>, fut: BoxFuture<'static, ()>) {
@@ -642,16 +677,7 @@ impl RuntimeTracker {
       let _g = Guard(tracker);
       fut.await;
     });
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-      handle.spawn(wrapped);
-      return;
-    }
-    lock(&self.deferred).push(wrapped);
-    #[cfg(target_arch = "wasm32")]
-    for w in std::mem::take(&mut *lock(&self.waiters)) {
-      w.wake();
-    }
+    self.spawn_driver(wrapped);
   }
 
   pub(crate) fn spawn_driver(self: &Arc<Self>, fut: BoxFuture<'static, ()>) {
@@ -660,17 +686,20 @@ impl RuntimeTracker {
       handle.spawn(fut);
       return;
     }
-    lock(&self.deferred).push(fut);
-    #[cfg(target_arch = "wasm32")]
-    for w in std::mem::take(&mut *lock(&self.waiters)) {
-      w.wake();
-    }
+    self.push_deferred(fut);
   }
 
   pub(crate) fn drain_deferred(self: &Arc<Self>) {
     #[cfg(not(target_arch = "wasm32"))]
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-      let batch = std::mem::take(&mut *lock(&self.deferred));
+    if self.has_deferred.load(Ordering::Acquire)
+      && let Ok(handle) = tokio::runtime::Handle::try_current()
+    {
+      let batch = {
+        let mut q = lock(&self.deferred);
+        let b = std::mem::take(&mut *q);
+        self.has_deferred.store(false, Ordering::Release);
+        b
+      };
       for fut in batch {
         handle.spawn(fut);
       }
@@ -678,8 +707,18 @@ impl RuntimeTracker {
   }
 
   pub(crate) fn poll_deferred(&self, cx: &mut TaskContext<'_>) {
+    if !self.has_deferred.load(Ordering::Acquire) {
+      return;
+    }
     loop {
-      let batch = std::mem::take(&mut *lock(&self.deferred));
+      let batch = {
+        let mut q = lock(&self.deferred);
+        let b = std::mem::take(&mut *q);
+        if b.is_empty() {
+          self.has_deferred.store(false, Ordering::Release);
+        }
+        b
+      };
       if batch.is_empty() {
         break;
       }
@@ -697,6 +736,7 @@ impl RuntimeTracker {
         let h = !newly.is_empty();
         *q = pending;
         q.extend(newly);
+        self.has_deferred.store(!q.is_empty(), Ordering::Release);
         h
       };
       if !progressed && !has_new {
@@ -728,28 +768,14 @@ impl RuntimeTracker {
 
   pub(crate) async fn flush(self: &Arc<Self>) {
     self.drain_deferred();
-    #[cfg(not(target_arch = "wasm32"))]
-    if tokio::runtime::Handle::try_current().is_ok() {
-      loop {
-        let notified = self.idle.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if self.active_work.load(Ordering::Acquire) == 0 {
-          return;
-        }
-        notified.await;
-      }
-    }
-    futures_util::future::poll_fn(|cx| {
-      self.poll_deferred(cx);
-      if self.active_work.load(Ordering::Acquire) == 0 {
-        return Poll::Ready(());
-      }
-      #[cfg(target_arch = "wasm32")]
-      push_waker_dedup(&mut lock(&self.waiters), cx.waker());
-      if self.active_work.load(Ordering::Acquire) == 0 { Poll::Ready(()) } else { Poll::Pending }
-    })
-    .await;
+    self
+      .work
+      .waiters
+      .wait_until(|cx| {
+        self.poll_deferred(cx);
+        self.work.is_idle()
+      })
+      .await;
   }
 }
 

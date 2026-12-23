@@ -7,7 +7,7 @@ use crate::effect::{Disposable, EffectOutput};
 use crate::error::{CoreError, FiberError};
 use crate::events::{EventBus, EventEmitter, EventKey, EventOptions, SyncMode};
 use crate::fast_hash::FastHashMap;
-use crate::fiber::{Fiber, FiberInner, FiberOptions, FiberState};
+use crate::fiber::{Fiber, FiberInner, FiberOptions, FiberState, RuntimeObservation};
 use crate::lock::{read, write};
 use crate::plugin::{Plugin, PluginError, PluginFiber};
 use crate::service::Service;
@@ -762,6 +762,10 @@ impl ComponentRegistry {
     fiber.set_parent_disposer(parent_disp);
     self.inner.register_declared_providers(&fiber, runtime.provide());
     fiber.init_dep_watchers();
+    let root = owner.root_state_arc();
+    if root.observers.has_observers() {
+      root.observers.emit(RuntimeObservation::FiberAdmitted { fiber_id: fiber.id(), parent_id: owner.fiber().id(), name: fiber.name() });
+    }
     fiber.trigger_reevaluate();
     Ok(fiber)
   }
