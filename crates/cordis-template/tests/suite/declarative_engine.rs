@@ -446,3 +446,113 @@ fn evaluates_comparison_precedence_prop_defaults_and_frontmatter_edge_cases() {
     panic!("expected ComponentCall");
   }
 }
+
+#[tokio::test]
+async fn rejects_bare_start_tag_braces_and_sanitizes_start_tag_blocks() {
+  // Bare expressions, raw HTML, unexpected directives, and tag closers inside start-tag blocks fail at compile time with Parse + SourceSpan.
+  for bad in [
+    "line1\n<div {attr}></div>", "line1\n<div {@html raw}></div>", "line1\n<div {#if ok}{attr}{/if}></div>", "line1\n<div {#if ok}{@html raw}{/if}></div>",
+    "line1\n<div {#each xs as x}{x}{/each}></div>", "line1\n<div {#if ok}class=\"a\">x{/if}></div>", "line1\n<img {#if ok}alt=\"a\" />{/if}>", "line1\n<div {:else}></div>",
+    "line1\n<div {/if}></div>", "line1\n<div {/each}></div>", "line1\n<div {:else if ok}></div>", "line1\n<div {#if ok}class=\"a\"", "line1\n<div {#each xs as x}data-x=\"1\"",
+  ] {
+    let err = TemplateCompiler::new().compile(bad).unwrap_err();
+    assert!(matches!(err, TemplateError::Parse { span, .. } if span.line == 2), "expected Parse on line 2 for `{bad}`, got {err:?}");
+  }
+
+  // Nested start-tag blocks respect VmLimits::max_depth.
+  let mut shallow = TemplateCompiler::new();
+  shallow.limits.max_depth = 2;
+  assert!(matches!(shallow.compile("<div {#if a}{#if b}{#if c}hidden{/if}{/if}{/if}></div>"), Err(TemplateError::Parse { .. })));
+
+  // Start-tag {#if}/{:else if}/{:else} and {#each} apply attribute sanitization, quoting, and forbidden-attr stripping across all render modes.
+  let src = concat!(
+    "<a {#if active}class=\"on\" disabled href={bad_url} data-cls={cls} onclick={cb} srcdoc={doc}{:else if alt}class=\"alt\"{:else}hidden{/if}>link</a>",
+    "<img {#each items as it, idx} data-i=\"{idx}\" srcset={it} onmouseover=\"{cb}\"{/each} />", "<div {#if active}data-tight={cls}{/if}></div>",
+  );
+  let tpl = TemplateCompiler::new().compile(src).unwrap();
+  assert_eq!(CompiledTemplate::from_postcard(&tpl.to_postcard().unwrap()).unwrap(), tpl);
+
+  let props = HashMap::from([
+    ("active".into(), TemplateValue::Bool(true)),
+    ("alt".into(), TemplateValue::Bool(false)),
+    ("bad_url".into(), TemplateValue::from("javascript:alert(1)")),
+    ("cls".into(), TemplateValue::from("x onmouseover=alert(1)")),
+    ("cb".into(), TemplateValue::from("alert(1)")),
+    ("doc".into(), TemplateValue::from("<script>alert(1)</script>")),
+    ("items".into(), TemplateValue::List(vec![TemplateValue::from("javascript:bad 1x, https://example.com/a.png 2x")])),
+  ]);
+  let ctx = RenderContext::new();
+  let sync_html = render_to_string(&tpl, &props, &ctx).unwrap();
+  let async_html = render_to_string_async(&tpl, &props, &ctx).await.unwrap();
+  let stream_html = render_stream(&tpl, &props, &ctx).unwrap().map(Result::unwrap).collect::<Vec<_>>().await.concat();
+  assert_eq!(sync_html, async_html);
+  assert_eq!(sync_html, stream_html);
+
+  assert!(sync_html.contains("<a class=\"on\" disabled href=\"about:blank\" data-cls=\"x onmouseover=alert(1)\">link</a>"));
+  assert!(sync_html.contains("<img  data-i=\"0\" srcset=\"about:blank 1x, https://example.com/a.png 2x\" />"));
+  assert!(sync_html.contains("<div data-tight=\"x onmouseover=alert(1)\"></div>"));
+  assert!(!sync_html.contains("onclick"));
+  assert!(!sync_html.contains("srcdoc"));
+  assert!(!sync_html.contains("onmouseover=\"alert"));
+
+  // False branch renders {:else} boolean attribute cleanly.
+  let false_props = HashMap::from([("active".into(), TemplateValue::Bool(false)), ("alt".into(), TemplateValue::Bool(false)), ("items".into(), TemplateValue::List(vec![]))]);
+  let false_html = render_to_string(&tpl, &false_props, &ctx).unwrap();
+  assert!(false_html.contains("<a hidden>link</a>"));
+
+  // strip_slot_attr propagates through start-tag control blocks.
+  let card = Arc::new(TemplateCompiler::new().compile("<section><slot name=\"hdr\" /></section>").unwrap());
+  let mut slot_ctx = RenderContext::new();
+  slot_ctx.components = Arc::new(ComponentLibrary::from([("Card".into(), card)]));
+  let slot_page = TemplateCompiler::new().compile("<Card><div slot=\"hdr\" {#if active}slot=\"dup\" class=\"ok\"{/if}>Hi</div></Card>").unwrap();
+  assert_eq!(render_to_string(&slot_page, &props, &slot_ctx).unwrap(), "<section><div  class=\"ok\">Hi</div></section>");
+}
+
+#[tokio::test]
+async fn scans_dynamic_url_srcset_markup_as_text_and_peeks_brace_aware_slots() {
+  // Dynamic href, src, and srcset attributes with `<!--`, `<script>`, and `<Card/>` do not trigger HTML/component scanning.
+  let src = concat!(
+    "<a href=\"https://example.com/{p}?a=<!--c-->&b=<script>&c=<Card/>\">1</a>",
+    "<img src=\"https://example.com/{p}#<!--x-->\" srcset=\"https://example.com/{p}?x=<Card/> 1x, https://example.com/{p}?y=<script> 2x\" />", "<a href=\"{bad}#<!--c-->\">2</a>",
+    "<a href=\"https://example.com/{{lit}}\">3</a>",
+  );
+  let tpl = TemplateCompiler::new().compile(src).unwrap();
+  let props = HashMap::from([("p".into(), TemplateValue::from("img")), ("bad".into(), TemplateValue::from("javascript:alert(1)"))]);
+  let ctx = RenderContext::new();
+  let sync_html = render_to_string(&tpl, &props, &ctx).unwrap();
+  let async_html = render_to_string_async(&tpl, &props, &ctx).await.unwrap();
+  let stream_html = render_stream(&tpl, &props, &ctx).unwrap().map(Result::unwrap).collect::<Vec<_>>().await.concat();
+  assert_eq!(sync_html, async_html);
+  assert_eq!(sync_html, stream_html);
+
+  assert!(sync_html.contains("<a href=\"https://example.com/img?a=&lt;!--c--&gt;&amp;b=&lt;script&gt;&amp;c=&lt;Card/&gt;\">1</a>"));
+  assert!(sync_html.contains("<img src=\"https://example.com/img#&lt;!--x--&gt;\" srcset=\"https://example.com/img?x=&lt;Card/&gt; 1x, https://example.com/img?y=&lt;script&gt; 2x\" />"));
+  assert!(sync_html.contains("<a href=\"about:blank\">2</a>"));
+  assert!(sync_html.contains("<a href=\"https://example.com/{lit}\">3</a>"));
+
+  // Named slot elements preceded by `>` inside unquoted/quoted brace expressions, embedded braces, and `{{` route properly and strip `slot`.
+  let card = Arc::new(
+    TemplateCompiler::new()
+      .compile("<article><header><slot name=\"header\">no-hdr</slot></header><main><slot>no-body</slot></main><footer><slot name=\"footer\">no-ftr</slot></footer></article>")
+      .unwrap(),
+  );
+  let mut slot_ctx = RenderContext::new();
+  slot_ctx.components = Arc::new(ComponentLibrary::from([("Card".into(), card)]));
+
+  let slot_src = concat!(
+    "<Card>", "<div data-gt={a > b} data-q=\"{a > b ? 'yes' : 'no'}\" data-lit=\"{{x}}\" slot=\"header\">Hdr</div>", "<div data-emb=pre-{a > b}-post slot=\"footer\">Ftr</div>", "<p>Body</p>",
+    "</Card>",
+  );
+  let slot_tpl = TemplateCompiler::new().compile(slot_src).unwrap();
+  let slot_props = HashMap::from([("a".into(), TemplateValue::Int(5)), ("b".into(), TemplateValue::Int(2))]);
+  let slot_html = render_to_string(&slot_tpl, &slot_props, &slot_ctx).unwrap();
+  assert_eq!(
+    slot_html,
+    "<article><header><div data-gt=\"true\" data-q=\"yes\" data-lit=\"{x}\">Hdr</div></header><main><p>Body</p></main><footer><div data-emb=\"pre-true-post\">Ftr</div></footer></article>"
+  );
+  assert!(!slot_html.contains("slot="));
+
+  // Unclosed brace or quote in slotted element still reports a compile-time Parse error.
+  assert!(matches!(TemplateCompiler::new().compile("<Card><div data-gt={a > b slot=\"header\">x</div></Card>"), Err(TemplateError::Parse { .. })));
+  assert!(matches!(TemplateCompiler::new().compile("<Card><div data-q=\"unclosed slot='header'>x</div></Card>"), Err(TemplateError::Parse { .. })));
+}
