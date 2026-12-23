@@ -18,12 +18,38 @@ impl ConfigObject {
   pub fn new() -> Self {
     Self::default()
   }
-  pub fn from_entries(entries: Vec<(String, ConfigValue)>) -> Self {
-    let mut obj = Self { entries, index: None };
-    if obj.entries.len() > OBJECT_INDEX_THRESHOLD {
-      obj.rebuild_index();
+  pub fn from_entries(mut entries: Vec<(String, ConfigValue)>) -> Self {
+    if entries.len() <= OBJECT_INDEX_THRESHOLD {
+      let mut len = 0;
+      for i in 0..entries.len() {
+        if let Some(pos) = entries[..len].iter().position(|(k, _)| k == &entries[i].0) {
+          entries.swap(pos, i);
+        } else {
+          if len != i {
+            entries.swap(len, i);
+          }
+          len += 1;
+        }
+      }
+      entries.truncate(len);
+      return Self { entries, index: None };
     }
-    obj
+    let mut map = HashMap::with_capacity(entries.len());
+    let mut len = 0;
+    for i in 0..entries.len() {
+      if let Some(&pos) = map.get(&entries[i].0) {
+        entries.swap(pos, i);
+      } else {
+        map.insert(entries[i].0.clone(), len);
+        if len != i {
+          entries.swap(len, i);
+        }
+        len += 1;
+      }
+    }
+    entries.truncate(len);
+    let index = (entries.len() > OBJECT_INDEX_THRESHOLD).then_some(map);
+    Self { entries, index }
   }
   pub fn as_slice(&self) -> &[(String, ConfigValue)] {
     &self.entries
@@ -34,7 +60,7 @@ impl ConfigObject {
   fn rebuild_index(&mut self) {
     let mut map = HashMap::with_capacity(self.entries.len());
     for (pos, (k, _)) in self.entries.iter().enumerate() {
-      map.entry(k.clone()).or_insert(pos);
+      map.insert(k.clone(), pos);
     }
     self.index = Some(map);
   }

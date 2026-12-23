@@ -446,3 +446,241 @@ fn config_object_repeated_interleaved_mutations_across_threshold() {
   assert_object_matches(&obj, &expected);
   assert_eq!(obj, ConfigObject::from_entries(expected.iter().rev().cloned().collect()));
 }
+
+#[test]
+fn config_object_from_entries_deduplicates_below_threshold() {
+  use cordis_spec::dump_json;
+
+  let raw = vec![
+    ("a".into(), ConfigValue::Int(1)),
+    ("b".into(), ConfigValue::Int(2)),
+    ("a".into(), ConfigValue::Int(10)),
+    ("c".into(), ConfigValue::Int(3)),
+    ("b".into(), ConfigValue::Int(20)),
+    ("a".into(), ConfigValue::Int(100)),
+  ];
+  let expected = vec![("a".into(), ConfigValue::Int(100)), ("b".into(), ConfigValue::Int(20)), ("c".into(), ConfigValue::Int(3))];
+
+  let obj = ConfigObject::from_entries(raw.clone());
+  assert_object_matches(&obj, &expected);
+
+  let from_into: ConfigObject = raw.into();
+  assert_object_matches(&from_into, &expected);
+  assert_eq!(obj, from_into);
+
+  // Must match an object built incrementally via insert (same first-occurrence order and values).
+  let mut inserted = ConfigObject::new();
+  for (k, v) in [("a", 1), ("b", 2), ("a", 10), ("c", 3), ("b", 20), ("a", 100)] {
+    inserted.insert(k, ConfigValue::Int(v));
+  }
+  assert_eq!(obj, inserted);
+  assert_eq!(dump_json(&ConfigValue::Object(obj.clone())), dump_json(&ConfigValue::Object(inserted)));
+
+  // All-identical keys within threshold collapse to a single entry with the last value.
+  let collapsed = ConfigObject::from_entries(vec![("dup".into(), ConfigValue::Int(1)), ("dup".into(), ConfigValue::Int(2)), ("dup".into(), ConfigValue::Int(3))]);
+  assert_object_matches(&collapsed, &[("dup".into(), ConfigValue::Int(3))]);
+}
+
+#[test]
+fn config_object_from_entries_deduplicates_above_threshold_and_collapses_below_threshold() {
+  use cordis_spec::dump_json;
+
+  // Case 1: >8 raw entries deduplicating to >8 unique entries (16 raw -> 11 unique).
+  let mut raw_above = Vec::new();
+  let mut expected_above = Vec::new();
+  for i in 0..11_i64 {
+    let k = format!("k{i:02}");
+    raw_above.push((k.clone(), ConfigValue::Int(i)));
+    expected_above.push((k, ConfigValue::Int(i)));
+  }
+  // Append duplicates for first, middle, and last keys (including repeated overwrites).
+  raw_above.push(("k00".into(), ConfigValue::Int(100)));
+  raw_above.push(("k05".into(), ConfigValue::Int(500)));
+  raw_above.push(("k10".into(), ConfigValue::Int(1000)));
+  raw_above.push(("k00".into(), ConfigValue::Int(101)));
+  raw_above.push(("k05".into(), ConfigValue::Int(501)));
+  expected_above[0].1 = ConfigValue::Int(101);
+  expected_above[5].1 = ConfigValue::Int(501);
+  expected_above[10].1 = ConfigValue::Int(1000);
+
+  let obj_above = ConfigObject::from_entries(raw_above.clone());
+  assert_object_matches(&obj_above, &expected_above);
+
+  let mut inserted_above = ConfigObject::new();
+  for (k, v) in raw_above {
+    inserted_above.insert(k, v);
+  }
+  assert_eq!(obj_above, inserted_above);
+  assert_eq!(dump_json(&ConfigValue::Object(obj_above)), dump_json(&ConfigValue::Object(inserted_above)));
+
+  // Case 2: >8 raw entries (15 raw) deduplicating to <=8 unique entries (5 unique).
+  let raw_collapsed: Vec<(String, ConfigValue)> = (0..15_i64).map(|i| (format!("u{}", i % 5), ConfigValue::Int(i))).collect();
+  let mut expected_collapsed: Vec<(String, ConfigValue)> = (0..5_i64).map(|i| (format!("u{i}"), ConfigValue::Int(10 + i))).collect();
+  let mut obj_collapsed = ConfigObject::from_entries(raw_collapsed);
+  assert_object_matches(&obj_collapsed, &expected_collapsed);
+
+  // Mutate, remove, and regrow across OBJECT_INDEX_THRESHOLD (8) to verify index invariant holds.
+  assert_eq!(obj_collapsed.remove("u2"), Some(ConfigValue::Int(12)));
+  expected_collapsed.swap_remove(2);
+  assert_object_matches(&obj_collapsed, &expected_collapsed);
+
+  for i in 0..8_i64 {
+    let k = format!("grow_{i}");
+    let v = ConfigValue::Int(200 + i);
+    obj_collapsed.insert(k.clone(), v.clone());
+    expected_collapsed.push((k, v));
+    assert_object_matches(&obj_collapsed, &expected_collapsed);
+  }
+
+  // Case 3: >8 raw entries (12 raw) deduplicating to exact OBJECT_INDEX_THRESHOLD (8 unique).
+  let mut raw_exact: Vec<(String, ConfigValue)> = (0..8_i64).map(|i| (format!("e{i}"), ConfigValue::Int(i))).collect();
+  raw_exact.extend([("e0".into(), ConfigValue::Int(80)), ("e3".into(), ConfigValue::Int(83)), ("e7".into(), ConfigValue::Int(87)), ("e3".into(), ConfigValue::Int(830))]);
+  let mut expected_exact: Vec<(String, ConfigValue)> = (0..8_i64).map(|i| (format!("e{i}"), ConfigValue::Int(i))).collect();
+  expected_exact[0].1 = ConfigValue::Int(80);
+  expected_exact[3].1 = ConfigValue::Int(830);
+  expected_exact[7].1 = ConfigValue::Int(87);
+
+  let mut obj_exact = ConfigObject::from_entries(raw_exact);
+  assert_object_matches(&obj_exact, &expected_exact);
+  obj_exact.insert("e8", ConfigValue::Int(88));
+  expected_exact.push(("e8".into(), ConfigValue::Int(88)));
+  assert_object_matches(&obj_exact, &expected_exact);
+}
+
+#[test]
+fn config_object_swap_remove_on_large_deduplicated_object_and_threshold_crossing() {
+  use cordis_spec::dump_json;
+
+  // 12 unique keys with duplicates at front, middle, and tail (previously orphaned on swap_remove).
+  let mut raw: Vec<(String, ConfigValue)> = (0..12_i64).map(|i| (format!("k{i:02}"), ConfigValue::Int(i))).collect();
+  raw.extend([
+    ("k00".into(), ConfigValue::Int(100)),
+    ("k06".into(), ConfigValue::Int(600)),
+    ("k11".into(), ConfigValue::Int(1100)),
+    ("k01".into(), ConfigValue::Int(101)),
+    ("k11".into(), ConfigValue::Int(1111)),
+  ]);
+
+  let mut expected: Vec<(String, ConfigValue)> = (0..12_i64).map(|i| (format!("k{i:02}"), ConfigValue::Int(i))).collect();
+  expected[0].1 = ConfigValue::Int(100);
+  expected[1].1 = ConfigValue::Int(101);
+  expected[6].1 = ConfigValue::Int(600);
+  expected[11].1 = ConfigValue::Int(1111);
+
+  let mut obj = ConfigObject::from_entries(raw);
+  assert_object_matches(&obj, &expected);
+
+  // Remove entries from front, middle, and back across OBJECT_INDEX_THRESHOLD (12 -> 0).
+  let indices = [0, 5, 9, 0, 3, 0, 2, 0, 1, 0, 0, 0];
+  for idx in indices {
+    let (key, val) = expected.swap_remove(idx);
+    assert_eq!(obj.remove(&key), Some(val));
+    assert!(!obj.contains_key(&key));
+    assert_eq!(obj.get(&key), None);
+    assert_eq!(obj.remove(&key), None);
+    assert_object_matches(&obj, &expected);
+
+    // Deref slice, PartialEq (order-independent), JSON serialization, and postcard must all agree.
+    let deref_slice: &[(String, ConfigValue)] = &obj;
+    assert_eq!(deref_slice, expected.as_slice());
+
+    let reference = ConfigObject::from_entries(expected.clone());
+    let reversed_reference = ConfigObject::from_entries(expected.iter().rev().cloned().collect());
+    assert_eq!(obj, reference);
+    assert_eq!(obj, reversed_reference);
+    assert_eq!(dump_json(&ConfigValue::Object(obj.clone())), dump_json(&ConfigValue::Object(reference)));
+
+    let encoded = postcard::to_allocvec(&obj).expect("encode ConfigObject");
+    let decoded: ConfigObject = postcard::from_bytes(&encoded).expect("decode ConfigObject");
+    assert_eq!(decoded, obj);
+    assert_eq!(decoded.as_slice(), expected.as_slice());
+  }
+  assert!(obj.is_empty());
+}
+
+#[test]
+fn config_object_and_json_deserialization_deduplicate_repeated_keys() {
+  use cordis_spec::dump_json;
+  use serde::ser::{Serialize, SerializeMap, Serializer};
+
+  struct RawJsonObj<'a>(&'a [(&'a str, i64)]);
+  impl Serialize for RawJsonObj<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+      let mut m = s.serialize_map(Some(self.0.len()))?;
+      for (k, v) in self.0 {
+        m.serialize_entry(k, v)?;
+      }
+      m.end()
+    }
+  }
+
+  // 1. JSON deserialization via JsonValVisitor::visit_map below threshold.
+  let small_pairs = [("x", 1), ("y", 2), ("x", 3), ("z", 4), ("y", 5)];
+  let small_val = ConfigValue::to_value(&RawJsonObj(&small_pairs)).expect("deserialize small JSON object");
+  let small_expected = vec![("x".into(), ConfigValue::Int(3)), ("y".into(), ConfigValue::Int(5)), ("z".into(), ConfigValue::Int(4))];
+  assert_object_matches(small_val.as_object_ref().expect("object"), &small_expected);
+
+  // 2. JSON deserialization via JsonValVisitor::visit_map above threshold (>8 unique).
+  let large_pairs = [("k0", 0), ("k1", 1), ("k2", 2), ("k3", 3), ("k4", 4), ("k5", 5), ("k6", 6), ("k7", 7), ("k8", 8), ("k9", 9), ("k0", 100), ("k9", 900)];
+  let mut large_val = ConfigValue::to_value(&RawJsonObj(&large_pairs)).expect("deserialize large JSON object");
+  let mut large_expected = vec![
+    ("k0".into(), ConfigValue::Int(100)),
+    ("k1".into(), ConfigValue::Int(1)),
+    ("k2".into(), ConfigValue::Int(2)),
+    ("k3".into(), ConfigValue::Int(3)),
+    ("k4".into(), ConfigValue::Int(4)),
+    ("k5".into(), ConfigValue::Int(5)),
+    ("k6".into(), ConfigValue::Int(6)),
+    ("k7".into(), ConfigValue::Int(7)),
+    ("k8".into(), ConfigValue::Int(8)),
+    ("k9".into(), ConfigValue::Int(900)),
+  ];
+  assert_object_matches(large_val.as_object_ref().expect("object"), &large_expected);
+
+  // Removing a previously duplicated key from the deserialized JSON object must leave no orphans.
+  assert_eq!(large_val.remove_field("k0"), Some(ConfigValue::Int(100)));
+  large_expected.swap_remove(0);
+  assert_object_matches(large_val.as_object_ref().expect("object"), &large_expected);
+
+  // 3. JSON deserialization with >8 raw entries collapsing to <=8 unique entries.
+  let collapsed_pairs = [("a", 1), ("b", 2), ("c", 3), ("a", 4), ("b", 5), ("c", 6), ("a", 7), ("b", 8), ("c", 9), ("d", 10)];
+  let collapsed_val = ConfigValue::to_value(&RawJsonObj(&collapsed_pairs)).expect("deserialize collapsed JSON object");
+  let collapsed_expected = vec![("a".into(), ConfigValue::Int(7)), ("b".into(), ConfigValue::Int(8)), ("c".into(), ConfigValue::Int(9)), ("d".into(), ConfigValue::Int(10))];
+  assert_object_matches(collapsed_val.as_object_ref().expect("object"), &collapsed_expected);
+
+  // 4. ConfigObject::deserialize with duplicate keys via postcard and serde_json.
+  let raw_entries: Vec<(String, ConfigValue)> = vec![
+    ("k0".into(), ConfigValue::Int(0)),
+    ("k1".into(), ConfigValue::Int(1)),
+    ("k2".into(), ConfigValue::Int(2)),
+    ("k3".into(), ConfigValue::Int(3)),
+    ("k4".into(), ConfigValue::Int(4)),
+    ("k5".into(), ConfigValue::Int(5)),
+    ("k6".into(), ConfigValue::Int(6)),
+    ("k7".into(), ConfigValue::Int(7)),
+    ("k8".into(), ConfigValue::Int(8)),
+    ("k0".into(), ConfigValue::Int(90)),
+    ("k8".into(), ConfigValue::Int(98)),
+  ];
+  let expected_deser = vec![
+    ("k0".into(), ConfigValue::Int(90)),
+    ("k1".into(), ConfigValue::Int(1)),
+    ("k2".into(), ConfigValue::Int(2)),
+    ("k3".into(), ConfigValue::Int(3)),
+    ("k4".into(), ConfigValue::Int(4)),
+    ("k5".into(), ConfigValue::Int(5)),
+    ("k6".into(), ConfigValue::Int(6)),
+    ("k7".into(), ConfigValue::Int(7)),
+    ("k8".into(), ConfigValue::Int(98)),
+  ];
+
+  let postcard_bytes = postcard::to_allocvec(&raw_entries).expect("encode raw entries");
+  let decoded_postcard: ConfigObject = postcard::from_bytes(&postcard_bytes).expect("decode ConfigObject from postcard");
+  assert_object_matches(&decoded_postcard, &expected_deser);
+
+  let json_entries = serde_json::to_string(&raw_entries).expect("encode raw entries as JSON");
+  let decoded_json: ConfigObject = serde_json::from_str(&json_entries).expect("decode ConfigObject from JSON");
+  assert_object_matches(&decoded_json, &expected_deser);
+  assert_eq!(decoded_postcard, decoded_json);
+  assert_eq!(dump_json(&ConfigValue::Object(decoded_postcard)), dump_json(&ConfigValue::Object(decoded_json)));
+}
