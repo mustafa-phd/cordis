@@ -589,8 +589,7 @@ fn serializes_template_value_to_json_string_for_all_variants() {
   assert_eq!(list.to_json_string(), r#"[null,true,7,1.25,null,"hi"]"#);
 
   let map = TemplateValue::Map(props([("num", TemplateValue::Int(9)), ("nested", TemplateValue::List(vec![TemplateValue::String("ok".into()), TemplateValue::Float(f64::INFINITY)]))]));
-  let map_json = map.to_json_string();
-  assert!(map_json == r#"{"num":9,"nested":["ok",null]}"# || map_json == r#"{"nested":["ok",null],"num":9}"#, "unexpected map JSON: {map_json}");
+  assert_eq!(map.to_json_string(), r#"{"nested":["ok",null],"num":9}"#);
   assert_eq!(TemplateValue::from_postcard(&map.to_postcard().unwrap()).unwrap(), map);
 }
 
@@ -641,10 +640,9 @@ fn to_json_string_handles_numbers_nesting_and_non_finite_floats() {
     ("alpha", TemplateValue::List(vec![TemplateValue::Int(1), TemplateValue::List(vec![TemplateValue::Null, TemplateValue::Float(2.5)])])),
     ("mid", TemplateValue::Map(props([("b", TemplateValue::String("two".into())), ("a", TemplateValue::String("one".into()))]))),
   ]));
-  let expected: serde_json::Value = serde_json::from_str(r#"{"alpha":[1,[null,2.5]],"mid":{"a":"one","b":"two"},"zeta":false}"#).unwrap();
-  let json = nested.to_json_string();
-  assert_eq!(serde_json::from_str::<serde_json::Value>(&json).unwrap(), expected);
-  assert_eq!(nested.to_string(), json);
+  let expected = r#"{"alpha":[1,[null,2.5]],"mid":{"a":"one","b":"two"},"zeta":false}"#;
+  assert_eq!(nested.to_json_string(), expected);
+  assert_eq!(nested.to_string(), expected);
 }
 
 fn drop_template_value_iteratively(root: TemplateValue) {
