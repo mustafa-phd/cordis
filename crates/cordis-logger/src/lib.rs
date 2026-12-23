@@ -1,10 +1,14 @@
 //! Structured logging service for Cordis.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use serde::{Deserialize, Serialize};
@@ -484,6 +488,177 @@ struct Entry {
 
 type BindingsArc = Arc<BTreeMap<String, LogValue>>;
 
+thread_local! {
+  static SCOPE_STACK: RefCell<Vec<BindingsArc>> = const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn has_active_scope() -> bool {
+  SCOPE_STACK.try_with(|stack| !stack.borrow().is_empty()).unwrap_or(false)
+}
+
+#[inline]
+fn insert_field(map: &mut BTreeMap<String, LogValue>, key: String, value: LogValue, redact: Option<&RedactConfig>) {
+  if let Some(r) = redact
+    && r.matches(&key)
+  {
+    if !r.remove {
+      map.insert(key, LogValue::String(r.censor.clone()));
+    }
+    return;
+  }
+  map.insert(key, value);
+}
+
+fn single_active_scope() -> Option<BindingsArc> {
+  SCOPE_STACK
+    .try_with(|stack| {
+      let s = stack.borrow();
+      (s.len() == 1).then(|| Arc::clone(&s[0]))
+    })
+    .ok()
+    .flatten()
+}
+
+fn apply_active_scope(map: &mut BTreeMap<String, LogValue>, redact: Option<&RedactConfig>) {
+  let _ = SCOPE_STACK.try_with(|stack| {
+    for frame in stack.borrow().iter() {
+      for (k, v) in frame.iter() {
+        insert_field(map, k.clone(), v.clone(), redact);
+      }
+    }
+  });
+}
+
+struct ScopeGuard {
+  pushed: bool,
+}
+impl ScopeGuard {
+  fn enter(fields: &BindingsArc) -> Self {
+    if fields.is_empty() {
+      return Self { pushed: false };
+    }
+    let pushed = SCOPE_STACK
+      .try_with(|stack| {
+        stack.borrow_mut().push(Arc::clone(fields));
+      })
+      .is_ok();
+    Self { pushed }
+  }
+}
+impl Drop for ScopeGuard {
+  fn drop(&mut self) {
+    if self.pushed {
+      let _ = SCOPE_STACK.try_with(|stack| {
+        let _ = stack.borrow_mut().pop();
+      });
+    }
+  }
+}
+
+/// Ambient structured logging fields attached to a synchronous block or async future.
+///
+/// Detached spawned tasks do not inherit the caller's thread-local scope automatically;
+/// capture and propagate the active scope explicitly with `LogScope::current().instrument(fut)`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LogScope {
+  fields: BindingsArc,
+}
+impl LogScope {
+  pub fn new<K: Into<String>, V: Into<LogValue>>(fields: impl IntoIterator<Item = (K, V)>) -> Self {
+    let map: BTreeMap<String, LogValue> = fields.into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+    Self { fields: Arc::new(map) }
+  }
+  /// Captures the currently active merged ambient scope on this thread.
+  pub fn current() -> Self {
+    SCOPE_STACK
+      .try_with(|stack| {
+        let s = stack.borrow();
+        match s.as_slice() {
+          [] => Self::default(),
+          [only] => Self { fields: Arc::clone(only) },
+          frames => {
+            let mut merged = BTreeMap::new();
+            for frame in frames {
+              for (k, v) in frame.iter() {
+                merged.insert(k.clone(), v.clone());
+              }
+            }
+            Self { fields: Arc::new(merged) }
+          }
+        }
+      })
+      .unwrap_or_default()
+  }
+  pub fn is_empty(&self) -> bool {
+    self.fields.is_empty()
+  }
+  pub fn fields(&self) -> &BTreeMap<String, LogValue> {
+    &self.fields
+  }
+  /// Executes `f` with this scope layered on top of any active outer scope.
+  pub fn in_scope<R>(&self, f: impl FnOnce() -> R) -> R {
+    let _guard = ScopeGuard::enter(&self.fields);
+    f()
+  }
+  /// Attaches this scope to `future` so every poll runs with these fields active.
+  ///
+  /// Detached spawned tasks do not inherit scopes automatically unless explicitly wrapped
+  /// with `LogScope::current().instrument(fut)`.
+  pub fn instrument<F: Future>(self, future: F) -> WithLogScope<F> {
+    WithLogScope::new(future, self)
+  }
+}
+impl<K: Into<String>, V: Into<LogValue>> FromIterator<(K, V)> for LogScope {
+  fn from_iter<T: IntoIterator<Item = (K, V)>>(iter: T) -> Self {
+    Self::new(iter)
+  }
+}
+
+/// Runs `f` with `fields` layered onto the current thread-local log scope, restoring the prior
+/// scope on return or panic.
+pub fn with_log_scope<K: Into<String>, V: Into<LogValue>, R>(fields: impl IntoIterator<Item = (K, V)>, f: impl FnOnce() -> R) -> R {
+  let mut iter = fields.into_iter().peekable();
+  if iter.peek().is_none() {
+    return f();
+  }
+  let scope = LogScope::new(iter);
+  scope.in_scope(f)
+}
+
+/// Runtime-agnostic future wrapper that activates a [`LogScope`] around each `Future::poll`.
+#[derive(Debug)]
+pub struct WithLogScope<F> {
+  future: Pin<Box<F>>,
+  scope: LogScope,
+}
+impl<F> WithLogScope<F> {
+  pub fn new(future: F, scope: LogScope) -> Self {
+    Self { future: Box::pin(future), scope }
+  }
+  pub fn scope(&self) -> &LogScope {
+    &self.scope
+  }
+}
+impl<F: Future> Future for WithLogScope<F> {
+  type Output = F::Output;
+  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    let _guard = ScopeGuard::enter(&self.scope.fields);
+    self.future.as_mut().poll(cx)
+  }
+}
+
+/// Extension trait for attaching ambient log scope fields to any [`Future`].
+///
+/// Detached spawned tasks do not inherit scopes automatically unless explicitly wrapped
+/// with `LogScope::current().instrument(fut)`.
+pub trait LogScopeFutureExt: Future + Sized {
+  fn with_log_scope<K: Into<String>, V: Into<LogValue>>(self, fields: impl IntoIterator<Item = (K, V)>) -> WithLogScope<Self> {
+    WithLogScope::new(self, LogScope::new(fields))
+  }
+}
+impl<F: Future> LogScopeFutureExt for F {}
+
 #[derive(Default, Clone)]
 struct RegistrySnapshot {
   exporters: Vec<Arc<Entry>>,
@@ -909,29 +1084,25 @@ impl Logger {
     K: Into<String>,
   {
     let mut extra = extra_fields.into_iter().flatten().peekable();
+    let has_scope = has_active_scope();
     let base = self.static_bindings(redact, redact_gen);
-    if extra.peek().is_none() {
+    if !has_scope && extra.peek().is_none() {
       return base;
     }
+    if has_scope
+      && base.is_empty()
+      && extra.peek().is_none()
+      && redact.is_none()
+      && let Some(only) = single_active_scope()
+    {
+      return only;
+    }
     let mut map = (*base).clone();
-    match redact {
-      Some(r) => {
-        for (k, v) in extra {
-          let k = k.into();
-          if r.matches(&k) {
-            if !r.remove {
-              map.insert(k, LogValue::String(r.censor.clone()));
-            }
-          } else {
-            map.insert(k, v);
-          }
-        }
-      }
-      None => {
-        for (k, v) in extra {
-          map.insert(k.into(), v);
-        }
-      }
+    if has_scope {
+      apply_active_scope(&mut map, redact);
+    }
+    for (k, v) in extra {
+      insert_field(&mut map, k.into(), v, redact);
     }
     Arc::new(map)
   }
