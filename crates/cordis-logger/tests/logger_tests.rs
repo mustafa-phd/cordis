@@ -716,8 +716,9 @@ fn file_exporter_numeric_rotation_retains_newest_past_ten_and_daily_or_size() {
 
   let mut rotated2: Vec<String> = std::fs::read_dir(&dir2).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("combo.log.")).collect();
   rotated2.sort();
-  let expected2 = vec![format!("combo.log.{future_day}.3"), format!("combo.log.{future_day}.4")];
-  assert_eq!(rotated2, expected2, "must retain newest future_day archives numerically over 5-digit now_day");
+  let mut expected2 = vec![format!("combo.log.{now_day}.3"), format!("combo.log.{future_day}.1")];
+  expected2.sort();
+  assert_eq!(rotated2, expected2, "must stamp rollover with prior day, reset seq on future_day, and retain newest archives numerically");
   let _ = std::fs::remove_dir_all(&dir2);
 
   // 3. max_files(0) prunes all rotated files while keeping the active file.
@@ -980,7 +981,7 @@ fn file_exporter_rotation_recovers_after_external_removal_and_propagates_rename_
   let cfg = FileExporterConfig::new(&log_path).with_rotation(RotationPolicy::Size(16)).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Pretty));
   let exporter = FileExporter::new(cfg).expect("create file exporter");
 
-  let day = 20_000u64;
+  let day = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() / 86_400;
   let ts = day * 86_400_000;
   exporter.export(&sample_message(1, ts, "first-record-over-16-bytes")).expect("first export");
   exporter.flush();
@@ -1011,4 +1012,361 @@ fn file_exporter_rotation_recovers_after_external_removal_and_propagates_rename_
   assert!(blocking_dir.is_file(), "rotation sequence counter must not advance on failed rename; expected seq 2 archive");
 
   let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn file_exporter_same_day_restart_and_collision_avoidance() {
+  static NEXT_ID: AtomicUsize = AtomicUsize::new(200);
+  let dir = std::env::temp_dir().join(format!("cordis-logger-restart-{}-{}", std::process::id(), NEXT_ID.fetch_add(1, Ordering::Relaxed)));
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let log_path = dir.join("app.log");
+
+  let day_ms: u64 = 86_400_000;
+  let now_day = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() / 86_400;
+  let make_msg = |sn: u64, text: &str| Message {
+    sn,
+    ts: now_day * day_ms + sn,
+    name: Arc::from("svc"),
+    kind: LoggerType::Info,
+    level: LoggerLevel::Info.as_u8(),
+    args: vec![text.into()],
+    fiber: None,
+    bindings: BTreeMap::new(),
+  };
+
+  // First process run: trigger one rotation creating app.log.{now_day}.1.
+  {
+    let cfg = FileExporterConfig::new(&log_path).with_rotation(RotationPolicy::Size(20));
+    let exporter = FileExporter::new(cfg).expect("create initial exporter");
+    exporter.export(&make_msg(1, "run1-first-record-payload")).unwrap();
+    exporter.export(&make_msg(2, "run1-second-record-payload")).unwrap();
+    exporter.flush();
+  }
+  let archive1 = dir.join(format!("app.log.{now_day}.1"));
+  assert!(archive1.is_file(), "expected {archive1:?} after first rotation");
+  let archive1_content = std::fs::read_to_string(&archive1).unwrap();
+  assert!(archive1_content.contains("run1-first-record-payload"));
+
+  // Restart on the same UTC day: next rotation must create .2 and preserve .1.
+  let cfg = FileExporterConfig::new(&log_path).with_rotation(RotationPolicy::Size(20));
+  let exporter = FileExporter::new(cfg).expect("reopen exporter on same day");
+  exporter.export(&make_msg(3, "run2-first-record-payload")).unwrap();
+  exporter.flush();
+
+  let archive2 = dir.join(format!("app.log.{now_day}.2"));
+  assert!(archive2.is_file(), "same-day restart must rotate to .2");
+  assert_eq!(std::fs::read_to_string(&archive1).unwrap(), archive1_content, ".1 archive must not be overwritten");
+  assert!(std::fs::read_to_string(&archive2).unwrap().contains("run1-second-record-payload"));
+
+  // Pre-existing collision at .3 on disk must be skipped without overwriting, advancing to .4.
+  let archive3 = dir.join(format!("app.log.{now_day}.3"));
+  std::fs::write(&archive3, "external-preexisting-archive-3\n").unwrap();
+  exporter.export(&make_msg(4, "run2-second-record-payload")).unwrap();
+  exporter.flush();
+
+  let archive4 = dir.join(format!("app.log.{now_day}.4"));
+  assert_eq!(std::fs::read_to_string(&archive3).unwrap(), "external-preexisting-archive-3\n", "pre-existing .3 archive must not be overwritten");
+  assert!(archive4.is_file(), "rotation must advance past collision to .4");
+  assert!(std::fs::read_to_string(&archive4).unwrap().contains("run2-first-record-payload"));
+
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn file_exporter_midnight_rollover_stamps_prior_day_and_resets_sequence() {
+  static NEXT_ID: AtomicUsize = AtomicUsize::new(300);
+  let dir = std::env::temp_dir().join(format!("cordis-logger-rollover-{}-{}", std::process::id(), NEXT_ID.fetch_add(1, Ordering::Relaxed)));
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let log_path = dir.join("app.log");
+
+  let day_ms: u64 = 86_400_000;
+  let now_day = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() / 86_400;
+  let next_day = now_day + 1;
+  let day_after = now_day + 2;
+
+  let make_msg = |sn: u64, day: u64, text: &str| Message {
+    sn,
+    ts: day * day_ms + sn,
+    name: Arc::from("svc"),
+    kind: LoggerType::Info,
+    level: LoggerLevel::Info.as_u8(),
+    args: vec![text.into()],
+    fiber: None,
+    bindings: BTreeMap::new(),
+  };
+
+  // Pre-seed an archive on day_after to verify rollover picks up existing max seq for the new day.
+  let preseeded = dir.join(format!("app.log.{day_after}.5"));
+  std::fs::write(&preseeded, "preseeded-day-after-5\n").unwrap();
+
+  let cfg = FileExporterConfig::new(&log_path).with_rotation(RotationPolicy::DailyOrSize(24));
+  let exporter = FileExporter::new(cfg).expect("create daily-or-size exporter");
+
+  // Day 0: write two records -> size rotation produces .{now_day}.1, active holds day0-rec2.
+  exporter.export(&make_msg(1, now_day, "day0-rec1-long-payload")).unwrap();
+  exporter.export(&make_msg(2, now_day, "day0-rec2-long-payload")).unwrap();
+
+  // Midnight rollover to next_day: active file must be stamped .{now_day}.2, NOT .{next_day}.*!
+  exporter.export(&make_msg(3, next_day, "day1-rec1-long-payload")).unwrap();
+  assert!(dir.join(format!("app.log.{now_day}.2")).is_file(), "rollover must stamp prior day");
+  assert!(std::fs::read_to_string(dir.join(format!("app.log.{now_day}.2"))).unwrap().contains("day0-rec2-long-payload"));
+  assert!(!dir.join(format!("app.log.{next_day}.1")).exists(), "next_day must not have an archive yet");
+
+  // Size rotation on next_day: sequence must have reset to 0, so this creates .{next_day}.1.
+  exporter.export(&make_msg(4, next_day, "day1-rec2-long-payload")).unwrap();
+  assert!(dir.join(format!("app.log.{next_day}.1")).is_file(), "sequence must reset to 1 on new day");
+  assert!(std::fs::read_to_string(dir.join(format!("app.log.{next_day}.1"))).unwrap().contains("day1-rec1-long-payload"));
+
+  // Rollover to day_after (which already has .5 on disk): archives next_day to .2, then next rotation on day_after uses .6.
+  exporter.export(&make_msg(5, day_after, "day2-rec1-long-payload")).unwrap();
+  assert!(dir.join(format!("app.log.{next_day}.2")).is_file());
+  exporter.export(&make_msg(6, day_after, "day2-rec2-long-payload")).unwrap();
+  exporter.flush();
+
+  assert_eq!(std::fs::read_to_string(&preseeded).unwrap(), "preseeded-day-after-5\n");
+  assert!(dir.join(format!("app.log.{day_after}.6")).is_file(), "rollover into day with existing .5 must advance to .6");
+
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn file_exporter_prune_rotated_preserves_unrelated_sibling_files() {
+  static NEXT_ID: AtomicUsize = AtomicUsize::new(400);
+  let dir = std::env::temp_dir().join(format!("cordis-logger-prune-siblings-{}-{}", std::process::id(), NEXT_ID.fetch_add(1, Ordering::Relaxed)));
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let log_path = dir.join("app.log");
+
+  // Create unrelated sibling files sharing the `app.log.` prefix and malformed numeric-like names.
+  let siblings = [
+    ("app.log.lock", "lock-content"),
+    ("app.log.bak", "bak-content"),
+    ("app.log.meta", "meta-content"),
+    ("app.log.old", "old-content"),
+    ("app.log.100.1.bak", "trailing-ext"),
+    ("app.log.+100.1", "plus-sign"),
+    ("app.log.100.", "empty-seq"),
+    ("app.log..1", "empty-day"),
+  ];
+  for (name, content) in siblings {
+    std::fs::write(dir.join(name), content).unwrap();
+  }
+
+  let day_ms: u64 = 86_400_000;
+  let now_day = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() / 86_400;
+  let cfg = FileExporterConfig::new(&log_path).with_rotation(RotationPolicy::Size(20)).with_max_files(1);
+  let exporter = FileExporter::new(cfg).expect("create exporter with max_files=1");
+
+  for i in 0..4u64 {
+    let msg = Message {
+      sn: i + 1,
+      ts: now_day * day_ms + i,
+      name: Arc::from("app"),
+      kind: LoggerType::Info,
+      level: LoggerLevel::Info.as_u8(),
+      args: vec![format!("prune-record-{i}-padding-payload").into()],
+      fiber: None,
+      bindings: BTreeMap::new(),
+    };
+    exporter.export(&msg).unwrap();
+  }
+  exporter.flush();
+
+  // Only the single newest valid archive (.3) remains; older valid archives (.1, .2) are pruned.
+  assert!(!dir.join(format!("app.log.{now_day}.1")).exists());
+  assert!(!dir.join(format!("app.log.{now_day}.2")).exists());
+  assert!(dir.join(format!("app.log.{now_day}.3")).is_file());
+
+  // Every unrelated sibling file must remain completely untouched.
+  for (name, content) in siblings {
+    assert_eq!(std::fs::read_to_string(dir.join(name)).expect("sibling must remain intact"), content, "sibling {name} was altered or deleted");
+  }
+
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn typed_log_value_variants_conversions_json_pretty_and_postcard() {
+  // as_str returns Some only for String.
+  assert_eq!(LogValue::from("hello").as_str(), Some("hello"));
+  assert_eq!(LogValue::from(-5i64).as_str(), None);
+  assert_eq!(LogValue::from(5u64).as_str(), None);
+  assert_eq!(LogValue::from(1.25f64).as_str(), None);
+  assert_eq!(LogValue::from(true).as_str(), None);
+  assert_eq!(LogValue::Null.as_str(), None);
+
+  // From conversions for all integer, float, bool, and Option types.
+  assert_eq!(LogValue::from(-1i8), LogValue::Int(-1));
+  assert_eq!(LogValue::from(-2i16), LogValue::Int(-2));
+  assert_eq!(LogValue::from(-3i32), LogValue::Int(-3));
+  assert_eq!(LogValue::from(-4i64), LogValue::Int(-4));
+  assert_eq!(LogValue::from(-5isize), LogValue::Int(-5));
+  assert_eq!(LogValue::from(1u8), LogValue::Uint(1));
+  assert_eq!(LogValue::from(2u16), LogValue::Uint(2));
+  assert_eq!(LogValue::from(3u32), LogValue::Uint(3));
+  assert_eq!(LogValue::from(4u64), LogValue::Uint(4));
+  assert_eq!(LogValue::from(5usize), LogValue::Uint(5));
+  assert_eq!(LogValue::from(1.5f32), LogValue::Float(1.5));
+  assert_eq!(LogValue::from(2.5f64), LogValue::Float(2.5));
+  assert_eq!(LogValue::from(false), LogValue::Bool(false));
+  assert_eq!(LogValue::from(Some(42i32)), LogValue::Int(42));
+  assert_eq!(LogValue::from(None::<i32>), LogValue::Null);
+
+  // Display formatting.
+  assert_eq!(LogValue::from("abc").to_string(), "abc");
+  assert_eq!(LogValue::Int(-42).to_string(), "-42");
+  assert_eq!(LogValue::Uint(99).to_string(), "99");
+  assert_eq!(LogValue::Float(3.5).to_string(), "3.5");
+  assert_eq!(LogValue::Bool(true).to_string(), "true");
+  assert_eq!(LogValue::Null.to_string(), "null");
+
+  let msg = Message {
+    sn: 10,
+    ts: 9999,
+    name: Arc::from("api"),
+    kind: LoggerType::Info,
+    level: LoggerLevel::Info.as_u8(),
+    args: vec!["status".into(), LogValue::from(200u16), LogValue::from(true), LogValue::Null],
+    fiber: None,
+    bindings: BTreeMap::from([
+      ("active".to_owned(), LogValue::from(true)),
+      ("count".to_owned(), LogValue::from(42u64)),
+      ("delta".to_owned(), LogValue::from(-7i64)),
+      ("empty".to_owned(), LogValue::Null),
+      ("inf".to_owned(), LogValue::Float(f64::INFINITY)),
+      ("nan".to_owned(), LogValue::Float(f64::NAN)),
+      ("neg_inf".to_owned(), LogValue::Float(f64::NEG_INFINITY)),
+      ("note".to_owned(), LogValue::from("ok\nline2")),
+      ("ratio".to_owned(), LogValue::from(0.75f64)),
+    ]),
+  };
+
+  // Native JSON output with non-finite floats mapped to null.
+  let json_line = render_json(&msg);
+  let parsed: serde_json::Value = serde_json::from_str(&json_line).expect("valid JSON even with non-finite floats");
+  assert_eq!(parsed["msg"], "status 200 true null");
+  assert_eq!(parsed["active"], serde_json::json!(true));
+  assert_eq!(parsed["count"], serde_json::json!(42));
+  assert_eq!(parsed["delta"], serde_json::json!(-7));
+  assert_eq!(parsed["ratio"], serde_json::json!(0.75));
+  assert!(parsed["empty"].is_null());
+  assert!(parsed["nan"].is_null());
+  assert!(parsed["inf"].is_null());
+  assert!(parsed["neg_inf"].is_null());
+  assert_eq!(parsed["note"], serde_json::json!("ok\nline2"));
+
+  // Pretty rendering sanitizes String while formatting scalars via Display.
+  let pretty = render_pretty(&msg);
+  assert!(pretty.contains("[I] api status 200 true null"));
+  assert!(pretty.contains("active=true"));
+  assert!(pretty.contains("count=42"));
+  assert!(pretty.contains("delta=-7"));
+  assert!(pretty.contains("empty=null"));
+  assert!(pretty.contains("note=ok\\nline2"));
+  assert!(pretty.contains("ratio=0.75"));
+
+  // Postcard binary round-trip for all finite variants.
+  let finite_msg = Message {
+    bindings: BTreeMap::from([
+      ("b".to_owned(), LogValue::Bool(false)),
+      ("f".to_owned(), LogValue::Float(3.25)),
+      ("i".to_owned(), LogValue::Int(i64::MIN)),
+      ("n".to_owned(), LogValue::Null),
+      ("s".to_owned(), LogValue::String("text".to_owned())),
+      ("u".to_owned(), LogValue::Uint(u64::MAX)),
+    ]),
+    ..msg.clone()
+  };
+  let encoded = finite_msg.to_postcard().expect("encode finite typed message");
+  let decoded = Message::from_postcard(&encoded).expect("decode finite typed message");
+  assert_eq!(decoded, finite_msg);
+
+  // Postcard round-trip preserves NaN/Infinity variants too.
+  let encoded_non_finite = msg.to_postcard().expect("encode non-finite typed message");
+  let decoded_non_finite = Message::from_postcard(&encoded_non_finite).expect("decode non-finite typed message");
+  assert!(matches!(decoded_non_finite.bindings.get("nan"), Some(LogValue::Float(v)) if v.is_nan()));
+  assert!(matches!(decoded_non_finite.bindings.get("inf"), Some(LogValue::Float(v)) if v.is_infinite() && v.is_sign_positive()));
+  assert!(matches!(decoded_non_finite.bindings.get("neg_inf"), Some(LogValue::Float(v)) if v.is_infinite() && v.is_sign_negative()));
+}
+
+#[test]
+fn logger_per_event_fields_override_and_lazy_filter_short_circuit() {
+  struct CountingFields {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    items: std::vec::IntoIter<(&'static str, LogValue)>,
+  }
+  impl Iterator for CountingFields {
+    type Item = (&'static str, LogValue);
+    fn next(&mut self) -> Option<Self::Item> {
+      self.calls.fetch_add(1, Ordering::Relaxed);
+      self.items.next()
+    }
+  }
+
+  let svc = LoggerService::new();
+  if let Some(cid) = svc.console_exporter_id() {
+    svc.remove_exporter(cid);
+  }
+  svc.refresh_env_log_filter_from(|k| (k == "CORDIS_LOG_LEVEL").then(|| "trace".to_owned()));
+
+  let logger = svc.logger("http").child([("env".to_owned(), LogValue::from("prod")), ("req_id".to_owned(), LogValue::from("base-1"))]);
+
+  // All per-event *_fields methods work and override persistent keys without mutating Logger.
+  logger.error_fields(vec!["err".into()], [("code", LogValue::from(500u16)), ("req_id", LogValue::from("override-err"))]);
+  logger.warn_fields(vec!["wrn".into()], [("retry", LogValue::from(true))]);
+  logger.info_fields(vec!["inf".into()], [("latency_ms", LogValue::from(12.5f64))]);
+  logger.debug_fields(vec!["dbg".into()], [("offset", LogValue::from(-3i32))]);
+  logger.trace_fields(vec!["trc".into()], [("opt", LogValue::from(None::<&str>))]);
+  logger.log_with_fields(LoggerType::Info, LoggerLevel::Info.as_u8(), vec!["custom".into()], [("k".to_owned(), LogValue::from("v"))]);
+  logger.info(vec!["after".into()]);
+
+  let snap = svc.buffer_snapshot();
+  assert_eq!(snap.len(), 7);
+  assert_eq!(snap[0].kind, LoggerType::Error);
+  assert_eq!(snap[0].bindings.get("env"), Some(&LogValue::from("prod")));
+  assert_eq!(snap[0].bindings.get("req_id"), Some(&LogValue::from("override-err")));
+  assert_eq!(snap[0].bindings.get("code"), Some(&LogValue::Uint(500)));
+
+  assert_eq!(snap[1].kind, LoggerType::Warn);
+  assert_eq!(snap[1].bindings.get("retry"), Some(&LogValue::Bool(true)));
+  assert_eq!(snap[1].bindings.get("req_id"), Some(&LogValue::from("base-1")));
+
+  assert_eq!(snap[2].kind, LoggerType::Info);
+  assert_eq!(snap[2].bindings.get("latency_ms"), Some(&LogValue::Float(12.5)));
+
+  assert_eq!(snap[3].kind, LoggerType::Debug);
+  assert_eq!(snap[3].bindings.get("offset"), Some(&LogValue::Int(-3)));
+
+  assert_eq!(snap[4].kind, LoggerType::Trace);
+  assert_eq!(snap[4].bindings.get("opt"), Some(&LogValue::Null));
+
+  assert_eq!(snap[5].bindings.get("k"), Some(&LogValue::from("v")));
+
+  // Logger's own persistent bindings were never mutated.
+  assert_eq!(snap[6].bindings.get("req_id"), Some(&LogValue::from("base-1")));
+  assert!(!snap[6].bindings.contains_key("code"));
+
+  // Level-filtering short-circuit: filtered-out events must NOT iterate fields or advance sn.
+  svc.set_buffer_size(0);
+  let rec = Arc::new(RecordingExporter::new(ExporterConfig::new().with_default_level(LoggerLevel::Error.as_u8())));
+  svc.register_exporter(rec.clone());
+
+  let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+  let before_sn = svc.sequence_number();
+  logger.debug_fields(vec!["filtered".into()], CountingFields { calls: Arc::clone(&calls), items: vec![("k", LogValue::Int(1))].into_iter() });
+  logger.trace_fields(vec!["filtered".into()], CountingFields { calls: Arc::clone(&calls), items: vec![("k", LogValue::Int(2))].into_iter() });
+  assert_eq!(svc.sequence_number(), before_sn, "filtered events must not advance sn");
+  assert_eq!(calls.load(Ordering::Relaxed), 0, "filtered events must not consume per-event fields iterator");
+  assert!(rec.records.lock().unwrap().is_empty());
+
+  // Passing level consumes the iterator once.
+  logger.error_fields(vec!["passed".into()], CountingFields { calls: Arc::clone(&calls), items: vec![("k", LogValue::Int(3))].into_iter() });
+  assert_eq!(svc.sequence_number(), before_sn + 1);
+  assert!(calls.load(Ordering::Relaxed) > 0);
+  assert_eq!(rec.records.lock().unwrap().len(), 1);
 }

@@ -136,19 +136,33 @@ fn env_filter(get: impl Fn(&str) -> Option<String>) -> Option<LogLevelFilter> {
   ["CORDIS_LOG_LEVEL", "LOG_LEVEL", "RUST_LOG"].into_iter().find_map(|k| get(k).and_then(|v| LogLevelFilter::parse(&v)))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum LogValue {
   String(String),
+  Int(i64),
+  Uint(u64),
+  Float(f64),
+  Bool(bool),
+  Null,
 }
 impl LogValue {
-  pub fn as_str(&self) -> &str {
-    let Self::String(s) = self;
-    s
+  pub fn as_str(&self) -> Option<&str> {
+    match self {
+      Self::String(s) => Some(s.as_str()),
+      _ => None,
+    }
   }
 }
 impl fmt::Display for LogValue {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str(self.as_str())
+    match self {
+      Self::String(s) => f.write_str(s),
+      Self::Int(v) => write!(f, "{v}"),
+      Self::Uint(v) => write!(f, "{v}"),
+      Self::Float(v) => write!(f, "{v}"),
+      Self::Bool(v) => write!(f, "{v}"),
+      Self::Null => f.write_str("null"),
+    }
   }
 }
 impl From<String> for LogValue {
@@ -159,6 +173,79 @@ impl From<String> for LogValue {
 impl From<&str> for LogValue {
   fn from(v: &str) -> Self {
     Self::String(v.to_owned())
+  }
+}
+impl From<i8> for LogValue {
+  fn from(v: i8) -> Self {
+    Self::Int(i64::from(v))
+  }
+}
+impl From<i16> for LogValue {
+  fn from(v: i16) -> Self {
+    Self::Int(i64::from(v))
+  }
+}
+impl From<i32> for LogValue {
+  fn from(v: i32) -> Self {
+    Self::Int(i64::from(v))
+  }
+}
+impl From<i64> for LogValue {
+  fn from(v: i64) -> Self {
+    Self::Int(v)
+  }
+}
+impl From<isize> for LogValue {
+  fn from(v: isize) -> Self {
+    Self::Int(v as i64)
+  }
+}
+impl From<u8> for LogValue {
+  fn from(v: u8) -> Self {
+    Self::Uint(u64::from(v))
+  }
+}
+impl From<u16> for LogValue {
+  fn from(v: u16) -> Self {
+    Self::Uint(u64::from(v))
+  }
+}
+impl From<u32> for LogValue {
+  fn from(v: u32) -> Self {
+    Self::Uint(u64::from(v))
+  }
+}
+impl From<u64> for LogValue {
+  fn from(v: u64) -> Self {
+    Self::Uint(v)
+  }
+}
+impl From<usize> for LogValue {
+  fn from(v: usize) -> Self {
+    Self::Uint(v as u64)
+  }
+}
+impl From<f32> for LogValue {
+  fn from(v: f32) -> Self {
+    Self::Float(f64::from(v))
+  }
+}
+impl From<f64> for LogValue {
+  fn from(v: f64) -> Self {
+    Self::Float(v)
+  }
+}
+impl From<bool> for LogValue {
+  fn from(v: bool) -> Self {
+    Self::Bool(v)
+  }
+}
+impl<T: Into<LogValue>> From<Option<T>> for LogValue {
+  fn from(v: Option<T>) -> Self {
+    match v {
+      Some(inner) => inner.into(),
+      None => Self::Null,
+    }
   }
 }
 
@@ -173,7 +260,7 @@ mod arc_str_serde {
   }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
   pub sn: u64,
   pub ts: u64,
@@ -396,17 +483,30 @@ impl LoggerService {
   }
   #[allow(clippy::too_many_arguments)]
   pub fn log_with_bindings(&self, kind: LoggerType, level: u8, args: Vec<LogValue>, name: &str, fiber: Option<&str>, level_override: Option<u8>, bindings: &BTreeMap<String, LogValue>) {
-    self.dispatch(kind, level, args, name, fiber, level_override, bindings, false);
+    self.dispatch(kind, level, args, name, fiber, level_override, bindings, None::<std::iter::Empty<(String, LogValue)>>, false);
   }
   #[allow(clippy::too_many_arguments)]
-  fn dispatch(&self, kind: LoggerType, level: u8, args: Vec<LogValue>, name: &str, fiber: Option<&str>, level_override: Option<u8>, bindings: &BTreeMap<String, LogValue>, is_report: bool) {
+  fn dispatch<I, K>(
+    &self, kind: LoggerType, level: u8, args: Vec<LogValue>, name: &str, fiber: Option<&str>, level_override: Option<u8>, bindings: &BTreeMap<String, LogValue>, extra_fields: Option<I>,
+    is_report: bool,
+  ) where
+    I: IntoIterator<Item = (K, LogValue)>,
+    K: Into<String>,
+  {
     let snap = Arc::clone(&read_lock(&self.inner.registry).snapshot);
     let env_lvl = snap.env_filter.as_ref().and_then(|f| f.effective_level(name));
     let fallback = env_lvl.or(level_override);
 
     let mut args = Some(args);
+    let mut extra_fields = extra_fields;
     let mut msg: Option<Arc<Message>> = None;
     let mut make_msg = || {
+      let mut merged = bindings.clone();
+      if let Some(fields) = extra_fields.take() {
+        for (k, v) in fields {
+          merged.insert(k.into(), v);
+        }
+      }
       Arc::new(Message {
         sn: self.inner.seq.fetch_add(1, Ordering::Relaxed) + 1,
         ts: now_ms(),
@@ -415,7 +515,7 @@ impl LoggerService {
         level,
         args: args.take().unwrap_or_default(),
         fiber: fiber.map(str::to_owned),
-        bindings: bindings.clone(),
+        bindings: merged,
       })
     };
 
@@ -462,7 +562,7 @@ impl LoggerService {
     if !failures.is_empty() {
       let empty = BTreeMap::new();
       for err in failures {
-        self.dispatch(LoggerType::Error, 0, vec![LogValue::String(err)], "logger", None, None, &empty, true);
+        self.dispatch(LoggerType::Error, 0, vec![LogValue::String(err)], "logger", None, None, &empty, None::<std::iter::Empty<(String, LogValue)>>, true);
       }
     }
   }
@@ -509,6 +609,24 @@ impl Logger {
   pub fn log(&self, kind: LoggerType, level: u8, args: Vec<LogValue>) {
     self.service.log_with_bindings(kind, level, args, &self.name, None, self.level, &self.bindings);
   }
+  pub fn error_fields<K: Into<String>>(&self, args: Vec<LogValue>, fields: impl IntoIterator<Item = (K, LogValue)>) {
+    self.log_with_fields(LoggerType::Error, 0, args, fields);
+  }
+  pub fn warn_fields<K: Into<String>>(&self, args: Vec<LogValue>, fields: impl IntoIterator<Item = (K, LogValue)>) {
+    self.log_with_fields(LoggerType::Warn, 1, args, fields);
+  }
+  pub fn info_fields<K: Into<String>>(&self, args: Vec<LogValue>, fields: impl IntoIterator<Item = (K, LogValue)>) {
+    self.log_with_fields(LoggerType::Info, 2, args, fields);
+  }
+  pub fn debug_fields<K: Into<String>>(&self, args: Vec<LogValue>, fields: impl IntoIterator<Item = (K, LogValue)>) {
+    self.log_with_fields(LoggerType::Debug, 3, args, fields);
+  }
+  pub fn trace_fields<K: Into<String>>(&self, args: Vec<LogValue>, fields: impl IntoIterator<Item = (K, LogValue)>) {
+    self.log_with_fields(LoggerType::Trace, 4, args, fields);
+  }
+  pub fn log_with_fields<K: Into<String>>(&self, kind: LoggerType, level: u8, args: Vec<LogValue>, fields: impl IntoIterator<Item = (K, LogValue)>) {
+    self.service.dispatch(kind, level, args, &self.name, None, self.level, &self.bindings, Some(fields), false);
+  }
 }
 
 fn push_sanitized(out: &mut String, input: &str) {
@@ -529,6 +647,15 @@ fn push_sanitized(out: &mut String, input: &str) {
   }
 }
 
+fn push_pretty_value(out: &mut String, value: &LogValue) {
+  match value {
+    LogValue::String(s) => push_sanitized(out, s),
+    scalar => {
+      let _ = fmt::Write::write_fmt(out, format_args!("{scalar}"));
+    }
+  }
+}
+
 pub fn render_pretty(msg: &Message) -> String {
   let mut line = format!("[{}] ", msg.kind.badge());
   push_sanitized(&mut line, &msg.name);
@@ -537,18 +664,31 @@ pub fn render_pretty(msg: &Message) -> String {
     if i > 0 {
       line.push(' ');
     }
-    push_sanitized(&mut line, arg.as_str());
+    push_pretty_value(&mut line, arg);
   }
   for (k, v) in &msg.bindings {
     line.push(' ');
     push_sanitized(&mut line, k);
     line.push('=');
-    push_sanitized(&mut line, v.as_str());
+    push_pretty_value(&mut line, v);
   }
   line
 }
 
 pub fn render_json(msg: &Message) -> String {
+  struct JsonLogValue<'a>(&'a LogValue);
+  impl Serialize for JsonLogValue<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+      match self.0 {
+        LogValue::String(s) => serializer.serialize_str(s),
+        LogValue::Int(v) => serializer.serialize_i64(*v),
+        LogValue::Uint(v) => serializer.serialize_u64(*v),
+        LogValue::Float(v) if v.is_finite() => serializer.serialize_f64(*v),
+        LogValue::Float(_) | LogValue::Null => serializer.serialize_none(),
+        LogValue::Bool(v) => serializer.serialize_bool(*v),
+      }
+    }
+  }
   #[derive(Serialize)]
   struct Rec<'a> {
     sn: u64,
@@ -559,10 +699,21 @@ pub fn render_json(msg: &Message) -> String {
     name: &'a str,
     msg: String,
     #[serde(flatten)]
-    bindings: BTreeMap<&'a str, &'a str>,
+    bindings: BTreeMap<&'a str, JsonLogValue<'a>>,
   }
-  let body = msg.args.iter().map(LogValue::as_str).collect::<Vec<_>>().join(" ");
-  let bindings = msg.bindings.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+  let mut body = String::new();
+  for (i, arg) in msg.args.iter().enumerate() {
+    if i > 0 {
+      body.push(' ');
+    }
+    match arg {
+      LogValue::String(s) => body.push_str(s),
+      scalar => {
+        let _ = fmt::Write::write_fmt(&mut body, format_args!("{scalar}"));
+      }
+    }
+  }
+  let bindings = msg.bindings.iter().map(|(k, v)| (k.as_str(), JsonLogValue(v))).collect();
   let rec = Rec { sn: msg.sn, ts: msg.ts, kind: msg.kind, level: msg.level, name: &msg.name, msg: body, bindings };
   serde_json::to_string(&rec).unwrap_or_else(|_| "{}".into())
 }
@@ -811,6 +962,28 @@ fn open_log_file_nofollow(path: &Path) -> io::Result<(File, fs::Metadata)> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn parse_rotated_archive(base_name: &str, file_name: &str) -> Option<(u64, u64)> {
+  let rest = file_name.strip_prefix(base_name)?.strip_prefix('.')?;
+  let (day_s, seq_s) = rest.split_once('.')?;
+  if day_s.is_empty() || seq_s.is_empty() || !day_s.bytes().all(|b| b.is_ascii_digit()) || !seq_s.bytes().all(|b| b.is_ascii_digit()) {
+    return None;
+  }
+  let day = day_s.parse::<u64>().ok()?;
+  let seq = seq_s.parse::<u64>().ok()?;
+  Some((day, seq))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn max_rotated_seq_for_day(path: &Path, target_day: u64) -> u64 {
+  let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+  let Ok(entries) = fs::read_dir(dir) else {
+    return 0;
+  };
+  let name = path.file_name().unwrap_or_default().to_string_lossy();
+  entries.flatten().filter_map(|e| e.file_name().to_str().and_then(|f| parse_rotated_archive(&name, f))).filter(|&(day, _)| day == target_day).map(|(_, seq)| seq).max().unwrap_or(0)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 type Sink = (BufWriter<File>, u64, u64, u64);
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -825,7 +998,9 @@ impl FileExporter {
       fs::create_dir_all(p)?;
     }
     let (f, meta) = open_log_file_nofollow(&config.path)?;
-    Ok(Self { config, state: Mutex::new((BufWriter::new(f), meta.len(), now_ms() / 86_400_000, 0)) })
+    let active_day = now_ms() / 86_400_000;
+    let initial_seq = max_rotated_seq_for_day(&config.path, active_day);
+    Ok(Self { config, state: Mutex::new((BufWriter::new(f), meta.len(), active_day, initial_seq)) })
   }
   fn maybe_rotate(&self, s: &mut Sink, ts: u64, n: usize) -> io::Result<bool> {
     let day = ts / 86_400_000;
@@ -838,18 +1013,34 @@ impl FileExporter {
         RotationPolicy::DailyOrSize(lim) => day > s.2 || over(lim),
       };
     if !due {
+      if s.1 == 0 && day > s.2 {
+        s.2 = day;
+        s.3 = max_rotated_seq_for_day(&self.config.path, day);
+      }
       return Ok(false);
     }
     s.0.flush()?;
     let p = &self.config.path;
-    let next_seq = s.3 + 1;
+    let archive_day = s.2;
+    let mut next_seq = s.3.checked_add(1).ok_or_else(|| io::Error::other("rotation sequence overflow"))?;
     match fs::symlink_metadata(p) {
       Ok(meta) if !meta.is_file() => {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("log path {} is not a regular file", p.display())));
       }
       Ok(_) => {
         let name = p.file_name().unwrap_or_default().to_string_lossy();
-        match fs::rename(p, p.with_file_name(format!("{name}.{day}.{next_seq}"))) {
+        let target = loop {
+          let candidate = p.with_file_name(format!("{name}.{archive_day}.{next_seq}"));
+          match fs::symlink_metadata(&candidate) {
+            Ok(meta) if !meta.is_dir() => {
+              next_seq = next_seq.checked_add(1).ok_or_else(|| io::Error::other("rotation sequence overflow"))?;
+            }
+            Ok(_) => break candidate,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break candidate,
+            Err(e) => return Err(e),
+          }
+        };
+        match fs::rename(p, &target) {
           Ok(()) => {}
           Err(e) if e.kind() == io::ErrorKind::NotFound => {}
           Err(e) => return Err(e),
@@ -858,9 +1049,9 @@ impl FileExporter {
       Err(e) if e.kind() == io::ErrorKind::NotFound => {}
       Err(e) => return Err(e),
     }
-    s.3 = next_seq;
+    let (new_day, new_seq) = if day > s.2 { (day, max_rotated_seq_for_day(p, day)) } else { (s.2, next_seq) };
     let (f, meta) = open_log_file_nofollow(p)?;
-    *s = (BufWriter::new(f), meta.len(), day, s.3);
+    *s = (BufWriter::new(f), meta.len(), new_day, new_seq);
     Ok(true)
   }
   fn prune_rotated(&self, max: usize) {
@@ -871,19 +1062,15 @@ impl FileExporter {
       return;
     };
     let name = p.file_name().unwrap_or_default().to_string_lossy();
-    let pre = format!("{name}.");
-    let mut rot: Vec<_> = entries.flatten().map(|e| e.path()).filter(|x| x.file_name().and_then(|f| f.to_str()).is_some_and(|f| f.starts_with(&pre))).collect();
-    rot.sort_by(|a, b| {
-      let key = |path: &std::path::Path| {
-        let tail = path.file_name().and_then(|f| f.to_str()).and_then(|f| f.strip_prefix(&pre)).unwrap_or("");
-        let mut parts = tail.split('.');
-        let day = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-        let seq = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-        (day, seq)
-      };
-      key(a).cmp(&key(b)).then_with(|| a.cmp(b))
-    });
-    for old in rot.into_iter().rev().skip(max) {
+    let mut rot: Vec<((u64, u64), PathBuf)> = entries
+      .flatten()
+      .filter_map(|e| {
+        let key = e.file_name().to_str().and_then(|f| parse_rotated_archive(&name, f))?;
+        Some((key, e.path()))
+      })
+      .collect();
+    rot.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, old) in rot.into_iter().rev().skip(max) {
       let _ = fs::remove_file(old);
     }
   }
