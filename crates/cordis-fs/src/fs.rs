@@ -94,13 +94,13 @@ pub(crate) fn current_local_confinement() -> LocalConfinement {
   LOCAL_CONFINEMENT.try_with(Clone::clone).unwrap_or_default()
 }
 #[derive(Clone)]
-pub(crate) struct Mount {
-  pub(crate) id: u64,
-  pub(crate) prefix: String,
-  pub(crate) provider: Arc<dyn FsProvider>,
+struct Mount {
+  id: u64,
+  prefix: String,
+  provider: Arc<dyn FsProvider>,
 }
 impl Mount {
-  pub(crate) fn require_op(&self, chk: fn(SupportedOps) -> bool, name: &str, url: &Url) -> FsResult<()> {
+  fn require_op(&self, chk: fn(SupportedOps) -> bool, name: &str, url: &Url) -> FsResult<()> {
     if chk(self.provider.supported_ops()) { Ok(()) } else { unsup(url, format!("the provider mounted at {} does not support {name}()", self.prefix)) }
   }
 }
@@ -285,7 +285,7 @@ fn conf_root(policy: Option<&FsPolicy>, url: &Url, req: FsPermissionSet) -> Opti
     None
   }
 }
-pub(crate) async fn canonicalize_for_policy(p: &dyn FsProvider, url: &Url, pol: &FsPolicy, req: FsPermissionSet) -> FsResult<Url> {
+async fn canonicalize_for_policy(p: &dyn FsProvider, url: &Url, pol: &FsPolicy, req: FsPermissionSet) -> FsResult<Url> {
   if !p.supported_ops().realpath {
     return Ok(url.clone());
   }
@@ -389,13 +389,13 @@ impl Fs {
     write(&self.inner.state).mounts.remove(prefix);
     self.reroute_watchers();
   }
-  pub(crate) fn match_mount(&self, url: &Url) -> Option<Mount> {
+  fn match_mount(&self, url: &Url) -> Option<Mount> {
     read(&self.inner.state).mounts.match_url(url)
   }
-  pub(crate) fn route(&self, url: &Url) -> FsResult<Mount> {
+  fn route(&self, url: &Url) -> FsResult<Mount> {
     self.match_mount(url).ok_or_else(|| fserr(FsErrorCode::NoProvider, url, format!("no provider for {url}")))
   }
-  pub(crate) fn check_policy(&self, url: &Url, req: FsPermissionSet, op: &str) -> FsResult<()> {
+  fn check_policy(&self, url: &Url, req: FsPermissionSet, op: &str) -> FsResult<()> {
     if self.policy.as_ref().is_none_or(|p| p.permits(url, req)) { Ok(()) } else { Err(FsError::intercept_denied(Some(url.clone()), format!("policy denied {op}() for {url}"))) }
   }
   fn redact_policy_err(&self, err: FsError, requested: &Url, req: FsPermissionSet, op: &str) -> FsError {
@@ -454,8 +454,20 @@ impl Fs {
       Err(e) => Err(e),
     }
   }
+  async fn target_is_absent(&self, m: &Mount, url: &Url, op: &str) -> bool {
+    if !m.provider.supported_ops().stat {
+      return false;
+    }
+    let Ok(canon) = self.resolve_policy_url(m, url, FsPermissionSet::WRITE, op, false).await else {
+      return false;
+    };
+    let root = conf_root(self.policy.as_deref(), &canon, FsPermissionSet::WRITE);
+    matches!(with_conf(s_conf(root), m.provider.stat(canon, false)).await, Err(e) if e.code == FsErrorCode::NotFound)
+  }
   async fn copy_stream(&self, from: &Url, to: &Url) -> FsResult<u64> {
     let rd = self.open_read(from, None, None)?.await?;
+    let dm = self.route(to)?;
+    let cleanup_target = self.target_is_absent(&dm, to, "copy").await;
     let total = Arc::new(AtomicU64::new(0));
     let counter = Arc::clone(&total);
     let counted: ByteStream = Box::pin(rd.stream.map(move |item| {
@@ -465,7 +477,9 @@ impl Fs {
       item
     }));
     if let Err(err) = self.write_source(to, WriteSource::Stream(counted), WriteOptions::default()).await {
-      let _ = self.remove(to, RemoveOptions { recursive: false, force: true }).await;
+      if cleanup_target && !matches!(err.code, FsErrorCode::AlreadyExists | FsErrorCode::IsADirectory | FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied) {
+        let _ = self.remove(to, RemoveOptions { recursive: false, force: true }).await;
+      }
       return Err(err);
     }
     Ok(total.load(Ordering::Relaxed))
@@ -539,12 +553,13 @@ impl Fs {
     if sm.id != dm.id {
       self.check_policy(&from, FsPermissionSet::READ, "rename")?;
       let is_dir = sm.provider.supported_ops().stat && self.stat(&from, StatOptions { follow: false }).await?.entry_type == EntryType::Directory;
+      let cleanup_target = self.target_is_absent(&dm, &to, "rename").await;
       let res = async {
         self.copy_tree(from.clone(), to.clone(), sm, dm).await?;
         self.remove(&from, RemoveOptions { recursive: is_dir, force: false }).await
       }
       .await;
-      if res.is_err() {
+      if res.is_err() && cleanup_target {
         let _ = self.remove(&to, RemoveOptions { recursive: is_dir, force: true }).await;
       }
       return res;
@@ -620,7 +635,7 @@ impl Fs {
     self.reroute_watchers();
     Ok(MountGuard { fs: Some(self.clone()), prefix: key })
   }
-  pub(crate) async fn resolve_policy_url(&self, m: &Mount, url: &Url, req: FsPermissionSet, op: &str, follow_leaf: bool) -> FsResult<Url> {
+  async fn resolve_policy_url(&self, m: &Mount, url: &Url, req: FsPermissionSet, op: &str, follow_leaf: bool) -> FsResult<Url> {
     resolve_policy_url_with(self.policy.as_deref(), m, url, req, op, follow_leaf).await
   }
   async fn prep_confined(&self, url: &Url, req: FsPermissionSet, chk: fn(SupportedOps) -> bool, name: &str, fl: bool) -> FsResult<(Mount, Url, LocalConfinement)> {

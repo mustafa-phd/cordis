@@ -346,3 +346,46 @@ async fn fs_policy_confinement_root_selects_tightest_overlapping_rule() {
   assert_eq!(err.code, FsErrorCode::InterceptDenied);
   assert_eq!(std::fs::read_to_string(root.join("parent_secret.txt")).unwrap(), "parent");
 }
+
+#[test]
+fn fs_policy_root_prefixes_isolate_authorities_and_preserve_confinement_root() {
+  let u = |s: &str| Url::parse(s).unwrap();
+
+  // `memory:///` permits empty-authority root and its descendants, but blocks cross-host URLs.
+  let mem_root = FsPolicy::compile(FsIntercept::allow("memory:///", FsPermissionSet::READ)).unwrap();
+  assert!(mem_root.permits(&u("memory:///"), FsPermissionSet::READ));
+  assert!(mem_root.permits(&u("memory:///allowed/file.txt"), FsPermissionSet::READ));
+  assert!(!mem_root.permits(&u("memory://other-host/secret"), FsPermissionSet::READ));
+  assert!(!mem_root.permits(&u("memory://other-host/"), FsPermissionSet::READ));
+  assert!(!mem_root.permits(&u("memory://other-host"), FsPermissionSet::READ));
+
+  // `file:///` permits local root and its descendants, blocks cross-host URLs,
+  // and returns `Some(file:///)` from `confinement_root`.
+  let file_root = FsPolicy::compile(FsIntercept::allow("file:///", FsPermissionSet::READ)).unwrap();
+  assert!(file_root.permits(&u("file:///"), FsPermissionSet::READ));
+  assert!(file_root.permits(&u("file:///etc/hosts"), FsPermissionSet::READ));
+  assert!(!file_root.permits(&u("file://evil.com/secret"), FsPermissionSet::READ));
+  assert!(!file_root.permits(&u("file://evil.com/"), FsPermissionSet::READ));
+  assert_eq!(file_root.confinement_root(&u("file:///etc/hosts"), FsPermissionSet::READ), Some(u("file:///")));
+  assert_eq!(file_root.confinement_root(&u("file:///"), FsPermissionSet::READ), Some(u("file:///")));
+  assert_eq!(file_root.confinement_root(&u("file://evil.com/secret"), FsPermissionSet::READ), None);
+
+  // Host-qualified root `memory://host/` only matches that host, not sibling hosts or empty-host root.
+  let host_root = FsPolicy::compile(FsIntercept::allow("memory://host/", FsPermissionSet::READ)).unwrap();
+  assert!(host_root.permits(&u("memory://host/"), FsPermissionSet::READ));
+  assert!(host_root.permits(&u("memory://host"), FsPermissionSet::READ));
+  assert!(host_root.permits(&u("memory://host/data/item.txt"), FsPermissionSet::READ));
+  assert!(!host_root.permits(&u("memory://host2/data/item.txt"), FsPermissionSet::READ));
+  assert!(!host_root.permits(&u("memory://other-host/data/item.txt"), FsPermissionSet::READ));
+  assert!(!host_root.permits(&u("memory:///data/item.txt"), FsPermissionSet::READ));
+
+  // `FsIntercept::intersect` preserves authority isolation for root prefixes.
+  let cross_host_intersect = FsPolicy::compile(FsIntercept::allow("memory:///", FsPermissionSet::READ).intersect(&FsIntercept::allow("memory://other-host/secret/", FsPermissionSet::READ))).unwrap();
+  assert!(!cross_host_intersect.permits(&u("memory://other-host/secret/file.txt"), FsPermissionSet::READ));
+  assert!(!cross_host_intersect.permits(&u("memory:///secret/file.txt"), FsPermissionSet::READ));
+
+  let same_host_intersect = FsPolicy::compile(FsIntercept::allow("memory:///", FsPermissionSet::READ).intersect(&FsIntercept::allow("memory:///sub/", FsPermissionSet::READ))).unwrap();
+  assert!(same_host_intersect.permits(&u("memory:///sub/file.txt"), FsPermissionSet::READ));
+  assert!(!same_host_intersect.permits(&u("memory:///other.txt"), FsPermissionSet::READ));
+  assert!(!same_host_intersect.permits(&u("memory://other-host/sub/file.txt"), FsPermissionSet::READ));
+}
