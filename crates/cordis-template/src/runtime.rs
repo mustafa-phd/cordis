@@ -70,6 +70,18 @@ struct Entry {
   rdeps: HashSet<TemplateId>,
 }
 
+fn pop_second_chance_victim<'a, K: Copy>(queue: &mut VecDeque<(K, u64)>, referenced: impl Fn(K, u64) -> Option<&'a AtomicBool>) -> Option<K> {
+  while let Some((k, g)) = queue.pop_front() {
+    let Some(flag) = referenced(k, g) else { continue };
+    if flag.swap(false, Ordering::Relaxed) {
+      queue.push_back((k, g));
+      continue;
+    }
+    return Some(k);
+  }
+  None
+}
+
 pub struct TemplateCache {
   artifacts: HashMap<Blake3Hash, Artifact>,
   order: VecDeque<(Blake3Hash, u64)>,
@@ -190,15 +202,9 @@ impl TemplateCache {
   }
   fn evict_to(&mut self, target: usize) {
     while self.artifacts.len() > target {
-      let Some((h, g)) = self.order.pop_front() else { break };
-      let Some(art) = self.artifacts.get(&h) else { continue };
-      if art.generation != g {
-        continue;
-      }
-      if art.referenced.swap(false, Ordering::Relaxed) {
-        self.order.push_back((h, g));
-        continue;
-      }
+      let Some(h) = pop_second_chance_victim(&mut self.order, |h, g| self.artifacts.get(&h).filter(|a| a.generation == g).map(|a| &a.referenced)) else {
+        break;
+      };
       if let Some(art) = self.artifacts.remove(&h) {
         for tid in art.ids {
           self.detach_entry(tid, Some(h));
@@ -208,15 +214,9 @@ impl TemplateCache {
   }
   fn evict_paths_to(&mut self, target: usize) {
     while self.bound_paths > target {
-      let Some((tid, g)) = self.path_order.pop_front() else { break };
-      let Some(entry) = self.entries.get(&tid) else { continue };
-      if entry.hash.is_none() || entry.path_gen != g {
-        continue;
-      }
-      if entry.referenced.swap(false, Ordering::Relaxed) {
-        self.path_order.push_back((tid, g));
-        continue;
-      }
+      let Some(tid) = pop_second_chance_victim(&mut self.path_order, |tid, g| self.entries.get(&tid).filter(|e| e.hash.is_some() && e.path_gen == g).map(|e| &e.referenced)) else {
+        break;
+      };
       if let Some(h) = self.detach_entry(tid, None) {
         self.release_ref(tid, h);
       }
