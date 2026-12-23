@@ -11,6 +11,7 @@ repository.workspace = true
 server = ["dep:cordis-server", "cordis-server?/ssr"]
 
 [dependencies]
+arc-swap.workspace = true
 cordis-core = { path = "../cordis-core" }
 cordis-integrity = { path = "../cordis-integrity", features = ["ledger"] }
 cordis-ssr = { path = "../cordis-ssr" }

@@ -614,6 +614,7 @@ dependencies = [
 name = "cordis-template"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "cordis-core",
  "cordis-fs",
  "cordis-integrity",

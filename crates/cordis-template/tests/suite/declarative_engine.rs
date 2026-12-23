@@ -1696,3 +1696,72 @@ async fn routes_slotted_raw_text_elements_to_named_slots_and_preserves_body_verb
     );
   }
 }
+
+#[tokio::test]
+async fn stack_buffered_props_and_slots_match_heap_fallbacks_and_restore_nested_slot_scopes() {
+  use std::fmt::Write as _;
+
+  // 1. Props: verify 1, 16 (stack array boundary), and 17 (HashMap fallback) inside loops across all render modes.
+  for prop_count in [1usize, 16, 17] {
+    let mut comp_body = String::from("<p>");
+    let mut call_attrs = String::new();
+    let mut expected_one = String::from("<p>");
+    for i in 0..prop_count {
+      let _ = write!(comp_body, "{{p{i}}}-");
+      let _ = write!(call_attrs, " p{i}={{item + \"_{i}\"}}");
+      let _ = write!(expected_one, "x_{i}-");
+    }
+    comp_body.push_str("</p>");
+    expected_one.push_str("</p>");
+
+    let ctx = ctx_with_components([("Row", comp_body.as_str())]);
+    let page = format!("{{#each items as item}}<Row{call_attrs} />{{/each}}");
+    let data = props([("items", TemplateValue::List(vec![TemplateValue::from("x"), TemplateValue::from("x")]))]);
+    let rendered = render_all_modes(&compile(&page), &data, &ctx).await;
+    assert_eq!(rendered, format!("{expected_one}{expected_one}"), "prop_count={prop_count}");
+  }
+
+  // 2. Slots: verify 1 (Single), 2 (Small), 8 (Small boundary), and 9 (Many fallback), including replay of a slot.
+  for slot_count in [1usize, 2, 8, 9] {
+    let mut comp_body = String::from("<div>");
+    let mut call_children = String::new();
+    let mut expected = String::from("<div>");
+    for i in 0..slot_count {
+      if i == 0 {
+        comp_body.push_str("<slot />|<slot />|");
+        call_children.push_str("<span>s0</span>");
+        expected.push_str("<span>s0</span>|<span>s0</span>|");
+      } else {
+        let _ = write!(comp_body, "<slot name=\"s{i}\" />|");
+        let _ = write!(call_children, "<span slot=\"s{i}\">s{i}</span>");
+        let _ = write!(expected, "<span>s{i}</span>|");
+      }
+    }
+    comp_body.push_str("</div>");
+    expected.push_str("</div>");
+
+    let ctx = ctx_with_components([("Panel", comp_body.as_str())]);
+    let page = format!("<Panel>{call_children}</Panel>");
+    let rendered = render_all_modes(&compile(&page), &HashMap::new(), &ctx).await;
+    assert_eq!(rendered, expected, "slot_count={slot_count}");
+  }
+
+  // 3. Per-frame scope lookup + caller scope restoration inside nested component slots in a loop.
+  let svc = cordis_template::TemplateService::new();
+  svc.register_template("pages/Badge.cordis", "<b class=\"root\">{label}</b>").unwrap();
+  svc.register_template("ui/Badge.cordis", "<b class=\"ui\">{label}</b>").unwrap();
+  svc.register_template("ui/Wrapper.cordis", "---\nimport Badge from \"./Badge.cordis\";\n---\n<section><Badge label=\"before\" />|<slot />|<Badge label=\"after\" /></section>").unwrap();
+  svc
+    .register_template(
+      "pages/index.cordis", "---\nimport Wrapper from \"../ui/Wrapper.cordis\";\nimport Badge from \"./Badge.cordis\";\n---\n{#each items as item}<Wrapper><Badge label={item} /></Wrapper>{/each}",
+    )
+    .unwrap();
+
+  let data = props([("items", TemplateValue::List(vec![TemplateValue::from("one"), TemplateValue::from("two")]))]);
+  let expected = concat!(
+    "<section><b class=\"ui\">before</b>|<b class=\"root\">one</b>|<b class=\"ui\">after</b></section>",
+    "<section><b class=\"ui\">before</b>|<b class=\"root\">two</b>|<b class=\"ui\">after</b></section>",
+  );
+  assert_eq!(svc.render("pages/index.cordis", &data).unwrap().html, expected);
+  assert_eq!(collect_stream(svc.render_stream("pages/index.cordis", &data).unwrap()).await, expected);
+}
