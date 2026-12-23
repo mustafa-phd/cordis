@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use cordis_spec::value::{ConfigObject, ConfigValue};
 use serde::{Deserialize, Serialize};
 
-use crate::patch::PatchOptions;
+use super::patch::PatchOptions;
 
 /// Default key-segment separator for prefixed environment variable bindings.
 pub const DEFAULT_ENV_SEPARATOR: &str = "__";

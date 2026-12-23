@@ -1,4 +1,6 @@
-use cordis_include::{
+#![cfg(feature = "runtime")]
+
+use cordis_cli::include::{
     ConfigValue, PatchOptions, apply_patches, overlay_layers_to_patches, parse_overlay_yaml,
     resolve_overlay_paths, validate_mode_name,
 };

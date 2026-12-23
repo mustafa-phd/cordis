@@ -1,4 +1,4 @@
-use cordis_env::{ParseUnitError, parse_byte_size};
+use cordis_cli::env::{ParseUnitError, parse_byte_size};
 
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;

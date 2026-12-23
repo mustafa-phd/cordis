@@ -68,7 +68,7 @@ mod native {
     use cordis_spec::ConfigValue;
     use serde::Deserialize;
 
-    use crate::host::{decl_name, unwrap_raw};
+    use crate::include::host::{decl_name, unwrap_raw};
 
     fn merr(s: &str, m: impl std::fmt::Display) -> CoreError {
         CoreError::custom(format!("invalid wasm manifest for `{s}`: {m}"))

@@ -1,4 +1,4 @@
-use cordis_env::{
+use cordis_cli::env::{
     EnvParseDiagnostic, EnvParseDiagnosticKind, ParsedEnvEntry, parse_dotenv,
     parse_dotenv_with_diagnostics,
 };

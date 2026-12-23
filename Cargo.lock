@@ -392,10 +392,8 @@ name = "cordis-cli"
 version = "0.1.0"
 dependencies = [
  "cordis-core",
- "cordis-env",
  "cordis-fs",
  "cordis-http",
- "cordis-include",
  "cordis-logger",
  "cordis-package-wasm",
  "cordis-server",
@@ -407,6 +405,7 @@ dependencies = [
  "getrandom 0.4.4",
  "ntex",
  "postcard",
+ "saphyr-parser",
  "serde",
  "serde_json",
  "tokio",
@@ -427,15 +426,6 @@ dependencies = [
  "postcard",
  "serde",
  "tokio",
-]
-
-[[package]]
-name = "cordis-env"
-version = "0.1.0"
-dependencies = [
- "postcard",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -478,28 +468,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "cordis-include"
-version = "0.1.0"
-dependencies = [
- "cordis-core",
- "cordis-fs",
- "cordis-package-wasm",
- "cordis-spec",
- "futures-util",
- "postcard",
- "saphyr-parser",
- "serde",
- "serde_json",
- "tokio",
- "url",
- "wat",
-]
-
-[[package]]
 name = "cordis-logger"
 version = "0.1.0"
 dependencies = [
- "cordis-env",
  "postcard",
  "serde",
  "serde_json",

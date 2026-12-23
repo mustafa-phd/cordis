@@ -1,5 +1,3 @@
-#![cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
-
 use std::collections::HashMap;
 use std::path::{Component as PathComponent, Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -15,14 +13,14 @@ use cordis_package_wasm::{
 use cordis_spec::{ConfigValue, GROUP_NAME};
 use url::Url;
 
-use crate::error::HostError;
-use crate::group::GroupAction;
+use super::error::HostError;
+use super::group::GroupAction;
 
-use crate::host::{
+use super::host::{
     ComponentMap, decl_name, extract_group_items_slice, is_decl_disabled, is_wasm_specifier,
     merge_component_inject, strip_query_and_fragment, unwrap_raw,
 };
-use crate::wasm_manifest::{
+use super::wasm_manifest::{
     lower_config_value_to_entries, resolve_decl_wasm_manifest_with_sidecar,
     validate_decl_wasm_config,
 };

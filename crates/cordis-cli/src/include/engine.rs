@@ -9,24 +9,24 @@ use cordis_fs::{FileRef, Fs, FsErrorCode, PathInput, WatchFilter, WatchOptions, 
 use cordis_spec::ConfigValue;
 use url::Url;
 
-use crate::error::{IncludeError, LoadReconcileError};
-use crate::group::{Group, GroupAction, diff_group};
-use crate::host::{
+use super::error::{IncludeError, LoadReconcileError};
+use super::group::{Group, GroupAction, diff_group};
+use super::host::{
     ComponentMap, GlobalRealmMap, SpecRuntimeEnv, build_spec_spawner_from_env, validate_decl_target,
 };
-use crate::interpolate::interpolate_env_items_with_provenance;
-use crate::overlay::{overlay_layers_to_patches, parse_overlay_yaml, resolve_overlay_paths};
-use crate::patch::{PatchOptions, apply_patches};
-use crate::provenance::{
+use super::interpolate::interpolate_env_items_with_provenance;
+use super::patch::{PatchOptions, apply_patches};
+use super::patch::{overlay_layers_to_patches, parse_overlay_yaml, resolve_overlay_paths};
+use super::provenance::{
     DEFAULT_ENV_SEPARATOR, PRECEDENCE_BASE, PRECEDENCE_ENV_PREFIXED, PRECEDENCE_OVERLAY_BASE,
     ProvenanceMap, ProvenanceSnapshot, ProvenanceSource, ValueProvenance, bind_prefixed_env,
     record_decls_provenance, record_patches_provenance, snapshot_provenance,
 };
 #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
-use crate::wasm::{
+use super::wasm::{
     WasmPluginTable, WasmSpawnerState, prevalidate_wasm_actions_async, validate_wasm_actions_sync,
 };
-use crate::yaml::parse_top_level_array;
+use super::yaml::parse_top_level_array;
 
 #[derive(Debug, Clone)]
 pub struct IncludeConfig {

@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use cordis_cli::include::{ComponentMap, parse_yaml};
 use cordis_cli::{
     BuildError, DEFAULT_IGNORED_WATCH_DIRS, EnvLoadOptions, KeygenOptions, PluginToolchain,
     ResolvedPluginBuild, SignWasmOptions, Supervisor, VerifyWasmOptions, WorkerConfig,
@@ -15,7 +16,6 @@ use cordis_cli::{
 };
 use cordis_core::{Context, FiberOptions};
 use cordis_fs::Fs;
-use cordis_include::{ComponentMap, parse_yaml};
 use cordis_logger::LoggerService;
 use cordis_package_wasm::ServerRouteRegistry;
 
@@ -161,7 +161,9 @@ async fn p1_builtin_env_service_anchors_relative_env_dir_and_rejects_escape() {
         .use_component_with(comp.clone(), Arc::new(decl), FiberOptions::default())
         .unwrap();
     fiber.await_active().await.unwrap();
-    let loaded = ctx.get_named::<cordis_env::LoadedEnv>("std:env").unwrap();
+    let loaded = ctx
+        .get_named::<cordis_cli::env::LoadedEnv>("std:env")
+        .unwrap();
     assert_eq!(loaded.env.get("GREETING"), Some("hello-cordis"));
 
     // Untrusted parent traversal escape must fail

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use cordis_env::parser::{MAX_EXPANDED_VALUE_BYTES, MAX_EXPANSION_DEPTH, expand_env};
+use cordis_cli::env::parser::{MAX_EXPANDED_VALUE_BYTES, MAX_EXPANSION_DEPTH, expand_env};
 
 fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
     items
@@ -445,8 +445,8 @@ fn build_nested_fallbacks(prefix: &str, depth: usize, leaf: &str) -> String {
 
 #[test]
 fn expand_env_nested_fallbacks_at_and_above_max_depth() {
-    assert_eq!(cordis_env::MAX_EXPANSION_DEPTH, 64);
-    assert_eq!(cordis_env::parser::MAX_EXPANSION_DEPTH, 64);
+    assert_eq!(cordis_cli::env::MAX_EXPANSION_DEPTH, 64);
+    assert_eq!(cordis_cli::env::parser::MAX_EXPANSION_DEPTH, 64);
 
     let within_limit = build_nested_fallbacks("W", MAX_EXPANSION_DEPTH - 1, "leaf");
     let at_limit = build_nested_fallbacks("A", MAX_EXPANSION_DEPTH, "leaf");

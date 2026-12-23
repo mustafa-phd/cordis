@@ -12,8 +12,5 @@ postcard = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-cordis-env = { path = "../cordis-env" }
-
 [lints]
 workspace = true

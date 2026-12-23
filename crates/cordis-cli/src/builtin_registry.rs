@@ -7,13 +7,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use crate::env::{EnvConfig, FsFileReader, load_env_with_config};
+use crate::include::ComponentMap;
 #[cfg(feature = "http")]
 use cordis_core::lock::write;
 use cordis_core::lock::{lock, read};
 use cordis_core::{Component, Context, CoreError, Disposable, EffectOutput, FiberState};
-use cordis_env::{EnvConfig, FsFileReader, load_env_with_config};
 use cordis_fs::Fs;
-use cordis_include::ComponentMap;
 use cordis_logger::{LogValue, Logger};
 use cordis_package_wasm as wasm;
 use cordis_spec::ConfigValue;

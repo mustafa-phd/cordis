@@ -1,4 +1,8 @@
-use cordis_include::{ConfigValue, MAX_EVAL_DEPTH, dump_yaml, parse_yaml, resolve_core_scalar};
+#![cfg(feature = "runtime")]
+
+use cordis_cli::include::{
+    ConfigValue, MAX_EVAL_DEPTH, dump_yaml, parse_yaml, resolve_core_scalar,
+};
 
 fn obj(entries: impl IntoIterator<Item = (&'static str, ConfigValue)>) -> ConfigValue {
     ConfigValue::object(

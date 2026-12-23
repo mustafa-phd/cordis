@@ -422,12 +422,12 @@ async fn native_runtime_watch_reloads_std_env_with_update_removal_and_rollback()
 
     let get_std_env = |r: &NativeRuntime| {
         r.ctx()
-            .get_named::<cordis_env::LoadedEnv>("std:env")
+            .get_named::<cordis_cli::env::LoadedEnv>("std:env")
             .or_else(|| {
                 r.include()
                     .children()
                     .into_iter()
-                    .find_map(|(_, f)| f.ctx().get_named::<cordis_env::LoadedEnv>("std:env"))
+                    .find_map(|(_, f)| f.ctx().get_named::<cordis_cli::env::LoadedEnv>("std:env"))
             })
             .expect("@cordisjs/env should provide std:env")
     };

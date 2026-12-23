@@ -1,14 +1,16 @@
+#![cfg(feature = "runtime")]
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use cordis_core::{Component, Context, EffectOutput};
-use cordis_fs::{Fs, FsProvider, LocalFs, MountGuard};
-use cordis_include::{
+use cordis_cli::include::{
     ComponentMap, ConfigValue, Include, IncludeConfig, IncludeError, is_native_dynamic_library,
     parse_fs_intercept,
 };
+use cordis_core::{Component, Context, EffectOutput};
+use cordis_fs::{Fs, FsProvider, LocalFs, MountGuard};
 use url::Url;
 
 fn obj(entries: impl IntoIterator<Item = (&'static str, ConfigValue)>) -> ConfigValue {

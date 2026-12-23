@@ -837,6 +837,37 @@ pub enum RotationPolicy {
     DailyOrSize(u64),
 }
 #[cfg(not(target_arch = "wasm32"))]
+fn parse_byte_size(input: &str) -> Option<u64> {
+    let trimmed = input.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() || bytes[0] == b'-' {
+        return None;
+    }
+    let (mut i, mut count) = (0usize, 0u64);
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        count = count
+            .checked_mul(10)?
+            .checked_add(u64::from(bytes[i] - b'0'))?;
+        i += 1;
+    }
+    if i == 0 {
+        return None;
+    }
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let mult: u64 = match trimmed[i..].to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "kb" | "kib" => 1 << 10,
+        "mb" | "mib" => 1 << 20,
+        "gb" | "gib" => 1 << 30,
+        "tb" | "tib" => 1 << 40,
+        _ => return None,
+    };
+    count.checked_mul(mult)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl RotationPolicy {
     pub fn parse(raw: &str) -> Result<Self, String> {
         let err = || format!("invalid log rotation policy \"{raw}\"");
@@ -848,7 +879,7 @@ impl RotationPolicy {
                     .split_once(':')
                     .map(|(a, b)| (a, b.trim()))
                     .ok_or_else(err)?;
-                let b = cordis_env::parse_byte_size(s).map_err(|_| err())?;
+                let b = parse_byte_size(s).ok_or_else(err)?;
                 let u = s.trim_start_matches(|c: char| c.is_ascii_digit()).trim();
                 let ok = b > 0 && matches!(u, "" | "b" | "kb" | "mb" | "gb");
                 match p {

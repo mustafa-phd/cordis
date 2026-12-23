@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! Environment file loader for Cordis (`.env` cascade, variable expansion, and byte-size units).
 
 pub mod parser;
@@ -141,9 +139,44 @@ impl FsFileReader {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_bounded_regular_file(
+    target: &std::path::Path,
+    display_path: &std::path::Path,
+    max_bytes: usize,
+) -> Result<String, EnvError> {
+    use std::io::{ErrorKind, Read};
+
+    let disp = display_path.display();
+    let io = |e: std::io::Error| match e.kind() {
+        ErrorKind::NotFound => EnvError::NotFound(disp.to_string()),
+        ErrorKind::PermissionDenied => EnvError::PermissionDenied(format!("{disp}: {e}")),
+        _ => EnvError::Io(format!("{disp}: {e}")),
+    };
+    let ensure_file = |m: std::fs::Metadata| {
+        m.is_file()
+            .then_some(())
+            .ok_or_else(|| EnvError::Io(format!("{disp}: not a regular file")))
+    };
+    // Check metadata before open to avoid blocking on FIFOs.
+    ensure_file(std::fs::metadata(target).map_err(io)?)?;
+    let file = std::fs::File::open(target).map_err(io)?;
+    ensure_file(file.metadata().map_err(io)?)?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(io)?;
+    if buf.len() > max_bytes {
+        return Err(EnvError::Io(format!(
+            "{disp}: file exceeds maximum allowed size of {max_bytes} bytes"
+        )));
+    }
+    String::from_utf8(buf).map_err(|e| EnvError::Io(format!("{disp}: {e}")))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl FileReader for FsFileReader {
     fn read_to_string(&self, path: &str) -> Result<String, EnvError> {
-        use std::io::{ErrorKind, Read};
+        use std::io::ErrorKind;
         use std::path::{Component, Path};
 
         if path.as_bytes().contains(&0) {
@@ -172,11 +205,6 @@ impl FileReader for FsFileReader {
             }
             _ => EnvError::Io(format!("{}: {e}", full.display())),
         };
-        let ensure_file = |m: std::fs::Metadata| {
-            m.is_file()
-                .then_some(())
-                .ok_or_else(|| EnvError::Io(format!("{}: not a regular file", full.display())))
-        };
         let canon_base = std::fs::canonicalize(&self.base_dir).map_err(io)?;
         let canon_target = std::fs::canonicalize(&full).map_err(io)?;
         if !canon_target.starts_with(&canon_base) {
@@ -185,22 +213,7 @@ impl FileReader for FsFileReader {
                 full.display()
             )));
         }
-        // Check metadata before open to avoid blocking on FIFOs.
-        ensure_file(std::fs::metadata(&canon_target).map_err(io)?)?;
-        let file = std::fs::File::open(&canon_target).map_err(io)?;
-        ensure_file(file.metadata().map_err(io)?)?;
-        let mut buf = Vec::new();
-        file.take(DEFAULT_MAX_ENV_FILE_BYTES.saturating_add(1) as u64)
-            .read_to_end(&mut buf)
-            .map_err(io)?;
-        if buf.len() > DEFAULT_MAX_ENV_FILE_BYTES {
-            return Err(EnvError::Io(format!(
-                "{}: file exceeds maximum allowed size of {} bytes",
-                full.display(),
-                DEFAULT_MAX_ENV_FILE_BYTES
-            )));
-        }
-        String::from_utf8(buf).map_err(|e| EnvError::Io(format!("{}: {e}", full.display())))
+        read_bounded_regular_file(&canon_target, &full, DEFAULT_MAX_ENV_FILE_BYTES)
     }
 }
 

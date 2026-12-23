@@ -8,9 +8,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::include::parse_yaml;
 use cordis_core::integrity::MlDsa65SecretKey;
 use cordis_fs::{Fs, GlobMatcher, LocalFs, WatchFilter, WatchOptions};
-use cordis_include::parse_yaml;
 use cordis_package_wasm::{WasmSignatureEnvelope, validate_wasm_component_header};
 use tokio::process::Command;
 use tokio::sync::{Semaphore, mpsc};
@@ -31,10 +31,22 @@ use crate::worker::{NativeRuntime, WatchDebouncer, build_logger};
 type Result<T> = std::result::Result<T, BuildError>;
 
 /// Directory names excluded from source watching by default (including `"gen"` for C/C++ bindings).
-#[rustfmt::skip]
 pub const DEFAULT_IGNORED_WATCH_DIRS: &[&str] = &[
-    "target", "node_modules", ".git", ".hg", ".svn", "dist", "build", "out",
-    "gen", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache", ".ruff_cache",
+    "target",
+    "node_modules",
+    ".git",
+    ".hg",
+    ".svn",
+    "dist",
+    "build",
+    "out",
+    "gen",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
 ];
 const MAX_PLUGIN_MANIFESTS: usize = 128;
 
@@ -43,10 +55,12 @@ pub enum BuildError {
     Policy(PluginPolicyError),
     Message(String),
 }
-#[rustfmt::skip]
 impl fmt::Display for BuildError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self { Self::Policy(e) => write!(f, "{e}"), Self::Message(m) => f.write_str(m) }
+        match self {
+            Self::Policy(e) => write!(f, "{e}"),
+            Self::Message(m) => f.write_str(m),
+        }
     }
 }
 impl std::error::Error for BuildError {}
@@ -56,15 +70,37 @@ impl From<PluginPolicyError> for BuildError {
     }
 }
 
-macro_rules! bstructs {
-    ($(#[derive($($d:ident),*)] pub struct $n:ident { $(pub $f:ident: $t:ty),* $(,)? })*) => {
-        $(#[derive($($d),*)] pub struct $n { $(pub $f: $t),* })*
-    };
+#[derive(Debug, Clone)]
+pub struct ResolvedPluginBuild {
+    pub id: String,
+    pub source_dir: PathBuf,
+    pub toolchain: PluginToolchain,
+    pub sign_key_path: Option<PathBuf>,
+    pub watch_ignore: Vec<String>,
+    pub ignore_dirs: Vec<String>,
+    pub watch_extensions: Vec<String>,
+    pub output_path: PathBuf,
+    pub artifact_path: Option<PathBuf>,
+    pub command_steps: Vec<Vec<String>>,
+    pub uses_default_cargo: bool,
+    pub uses_preset_build: bool,
+    pub target: String,
+    pub world: String,
+    pub release: bool,
 }
-bstructs! {
-    #[derive(Debug, Clone)] pub struct ResolvedPluginBuild { pub id: String, pub source_dir: PathBuf, pub toolchain: PluginToolchain, pub sign_key_path: Option<PathBuf>, pub watch_ignore: Vec<String>, pub ignore_dirs: Vec<String>, pub watch_extensions: Vec<String>, pub output_path: PathBuf, pub artifact_path: Option<PathBuf>, pub command_steps: Vec<Vec<String>>, pub uses_default_cargo: bool, pub uses_preset_build: bool, pub target: String, pub world: String, pub release: bool }
-    #[derive(Debug, Clone)] pub struct PluginBuildSuccess { pub id: String, pub output_path: PathBuf, pub bytes: usize, pub duration_ms: u64, pub signed: bool }
-    #[derive(Debug, Clone, Default)] pub struct BuildSummary { pub outcomes: Vec<PluginBuildOutcome> }
+
+#[derive(Debug, Clone)]
+pub struct PluginBuildSuccess {
+    pub id: String,
+    pub output_path: PathBuf,
+    pub bytes: usize,
+    pub duration_ms: u64,
+    pub signed: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BuildSummary {
+    pub outcomes: Vec<PluginBuildOutcome>,
 }
 impl ResolvedPluginBuild {
     pub fn command_steps(&self) -> &[Vec<String>] {
@@ -100,10 +136,14 @@ fn tget<'a>(v: &'a toml::Value, a: &str, b: &str) -> Option<&'a toml::Value> {
 pub fn detect_plugin_toolchain(dir: &Path) -> Option<PluginToolchain> {
     use PluginToolchain::*;
     let has = |f: &str| dir.join(f).is_file();
-    #[rustfmt::skip]
     let by_file: &[(&[&str], PluginToolchain)] = &[
-        (&["Cargo.toml"], Rust), (&["go.mod"], Go), (&["tsconfig.json"], Ts),
-        (&["pyproject.toml", "app.py", "plugin.py", "main.py"], Python),
+        (&["Cargo.toml"], Rust),
+        (&["go.mod"], Go),
+        (&["tsconfig.json"], Ts),
+        (
+            &["pyproject.toml", "app.py", "plugin.py", "main.py"],
+            Python,
+        ),
     ];
     for &(fs, tc) in by_file {
         if fs.iter().any(|f| has(f)) {
@@ -130,10 +170,13 @@ pub fn detect_plugin_toolchain(dir: &Path) -> Option<PluginToolchain> {
             C
         });
     }
-    #[rustfmt::skip]
     let by_ext: &[(PluginToolchain, &[&str])] = &[
-        (Cpp, &["cpp", "cc", "cxx"]), (C, &["c"]), (Ts, &["ts"]),
-        (Js, &["js", "mjs"]), (Python, &["py"]), (Go, &["go"]),
+        (Cpp, &["cpp", "cc", "cxx"]),
+        (C, &["c"]),
+        (Ts, &["ts"]),
+        (Js, &["js", "mjs"]),
+        (Python, &["py"]),
+        (Go, &["go"]),
     ];
     by_ext.iter().find(|(_, l)| ext(l)).map(|(tc, _)| *tc)
 }
@@ -304,15 +347,25 @@ pub fn matches_source_watch_path_with_filters(
     {
         return false;
     }
-    #[rustfmt::skip]
     let (names, exts): (&[&str], &[&str]) = match tc {
-        PluginToolchain::Auto | PluginToolchain::Rust => (&["Cargo.toml", "Cargo.lock"], &["rs", "toml", "wit"]),
+        PluginToolchain::Auto | PluginToolchain::Rust => {
+            (&["Cargo.toml", "Cargo.lock"], &["rs", "toml", "wit"])
+        }
         PluginToolchain::C => (&["CMakeLists.txt", "Makefile"], &["c", "h", "wit"]),
-        PluginToolchain::Cpp => (&["CMakeLists.txt", "Makefile"], &["cpp", "cc", "cxx", "hpp", "h", "wit"]),
+        PluginToolchain::Cpp => (
+            &["CMakeLists.txt", "Makefile"],
+            &["cpp", "cc", "cxx", "hpp", "h", "wit"],
+        ),
         PluginToolchain::Go => (&["go.mod", "go.sum"], &["go", "mod", "sum", "wit"]),
         PluginToolchain::Python => (&["pyproject.toml"], &["py", "toml", "wit"]),
-        PluginToolchain::Js => (&["package.json", "tsconfig.json"], &["js", "mjs", "cjs", "json", "wit"]),
-        PluginToolchain::Ts => (&["package.json", "tsconfig.json"], &["ts", "mts", "js", "json", "wit"]),
+        PluginToolchain::Js => (
+            &["package.json", "tsconfig.json"],
+            &["js", "mjs", "cjs", "json", "wit"],
+        ),
+        PluginToolchain::Ts => (
+            &["package.json", "tsconfig.json"],
+            &["ts", "mts", "js", "json", "wit"],
+        ),
     };
     let p = Path::new(t);
     if p.file_name()
@@ -574,9 +627,20 @@ pub fn validate_rust_plugin_source(dir: &Path, id: &str) -> Result<()> {
     Ok(())
 }
 
-#[rustfmt::skip]
 pub fn is_allowed_preset_compiler(program: &str) -> bool {
-    matches!(program, "cargo" | "tinygo" | "wit-bindgen-go" | "componentize-py" | "jco" | "esbuild" | "tsc" | "wit-bindgen" | "clang" | "clang++")
+    matches!(
+        program,
+        "cargo"
+            | "tinygo"
+            | "wit-bindgen-go"
+            | "componentize-py"
+            | "jco"
+            | "esbuild"
+            | "tsc"
+            | "wit-bindgen"
+            | "clang"
+            | "clang++"
+    )
 }
 
 fn missing_toolchain_hint(program: &str) -> Option<&'static str> {
@@ -588,22 +652,46 @@ fn missing_toolchain_hint(program: &str) -> Option<&'static str> {
     }
 }
 
-#[rustfmt::skip]
-pub fn validate_polyglot_plugin_source(spec: &ResolvedPluginBuild, steps: &[Vec<String>]) -> Result<()> {
-    let pol = |r: String| BuildError::Policy(PluginPolicyError { path: format!("{} ({})", spec.id, spec.source_dir.display()), reason: r });
+pub fn validate_polyglot_plugin_source(
+    spec: &ResolvedPluginBuild,
+    steps: &[Vec<String>],
+) -> Result<()> {
+    let pol = |r: String| {
+        BuildError::Policy(PluginPolicyError {
+            path: format!("{} ({})", spec.id, spec.source_dir.display()),
+            reason: r,
+        })
+    };
     for step in steps {
-        let Some(prog) = step.first() else { return Err(pol("preset build step cannot be empty".into())); };
+        let Some(prog) = step.first() else {
+            return Err(pol("preset build step cannot be empty".into()));
+        };
         if prog.contains('/') || prog.contains('\\') || !is_allowed_preset_compiler(prog) {
-            return Err(pol(format!("preset build command {prog:?} is not an allowed bare host compiler binary; set an explicit `build: [...]` in cordis.yml for custom tools")));
+            return Err(pol(format!(
+                "preset build command {prog:?} is not an allowed bare host compiler binary; set an explicit `build: [...]` in cordis.yml for custom tools"
+            )));
         }
     }
-    let root = std::fs::canonicalize(&spec.source_dir).map_err(|e| pol(format!("cannot canonicalize plugin source dir: {e}")))?;
-    if !root.is_dir() { return Err(pol("plugin source path is not a directory".into())); }
-    for rel in ["wit", "wit/world.wit", "cordis-plugin.wit", "wit/cordis-plugin.wit"] {
+    let root = std::fs::canonicalize(&spec.source_dir)
+        .map_err(|e| pol(format!("cannot canonicalize plugin source dir: {e}")))?;
+    if !root.is_dir() {
+        return Err(pol("plugin source path is not a directory".into()));
+    }
+    for rel in [
+        "wit",
+        "wit/world.wit",
+        "cordis-plugin.wit",
+        "wit/cordis-plugin.wit",
+    ] {
         let cand = spec.source_dir.join(rel);
         if std::fs::symlink_metadata(&cand).is_ok() {
-            let c = std::fs::canonicalize(&cand).map_err(|e| pol(format!("WIT path `{rel}` unreadable: {e}")))?;
-            if !c.starts_with(&root) { return Err(pol(format!("WIT path `{rel}` escapes plugin source directory"))); }
+            let c = std::fs::canonicalize(&cand)
+                .map_err(|e| pol(format!("WIT path `{rel}` unreadable: {e}")))?;
+            if !c.starts_with(&root) {
+                return Err(pol(format!(
+                    "WIT path `{rel}` escapes plugin source directory"
+                )));
+            }
         }
     }
     Ok(())

@@ -6,8 +6,8 @@ use cordis_fs::FsError;
 use cordis_spec::PathSegment;
 use serde::{Deserialize, Serialize};
 
-use crate::interpolate::InterpolationIssue;
-use crate::yaml::YamlError;
+use super::interpolate::InterpolationIssue;
+use super::yaml::YamlError;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceLocation {

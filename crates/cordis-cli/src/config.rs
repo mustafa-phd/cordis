@@ -91,24 +91,98 @@ impl fmt::Display for SignalKind {
     }
 }
 
-macro_rules! cstructs {
-    ($($(#[$a:meta])* pub struct $n:ident { $($(#[$fa:meta])* pub $f:ident: $t:ty),* $(,)? })*) => {
-        $($(#[$a])* pub struct $n { $($(#[$fa])* pub $f: $t),* })*
-    };
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DaemonConfig {
+    pub enabled: bool,
+    pub auto_restart: bool,
+    pub heartbeat_interval_ms: Option<u64>,
+    pub heartbeat_timeout_ms: Option<u64>,
+    pub exit_timeout_ms: u64,
+    pub restart_delay_ms: u64,
+    pub max_restart_delay_ms: u64,
+    pub backoff_multiplier: f64,
+    pub max_restarts: usize,
+    pub crash_window_ms: u64,
+    pub stability_threshold_ms: u64,
 }
-cstructs! {
-    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-    pub struct DaemonConfig { pub enabled: bool, pub auto_restart: bool, pub heartbeat_interval_ms: Option<u64>, pub heartbeat_timeout_ms: Option<u64>, pub exit_timeout_ms: u64, pub restart_delay_ms: u64, pub max_restart_delay_ms: u64, pub backoff_multiplier: f64, pub max_restarts: usize, pub crash_window_ms: u64, pub stability_threshold_ms: u64 }
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct EnvLoadOptions { pub mode: Option<String>, #[serde(default)] pub env_files: Vec<String>, #[serde(default)] pub no_env: bool, #[serde(default = "default_env_prefix")] pub env_prefix: Option<String> }
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct PluginBuildConfig { #[serde(default)] pub id: Option<String>, pub source: String, #[serde(default)] pub toolchain: Option<PluginToolchain>, #[serde(default)] pub world: Option<String>, #[serde(default)] pub sign_key: Option<String>, #[serde(default, deserialize_with = "de_str_or_vec")] pub watch: Vec<String>, #[serde(default, deserialize_with = "de_str_or_vec")] pub watch_ignore: Vec<String>, #[serde(default, deserialize_with = "de_str_or_vec")] pub ignore_dirs: Vec<String>, #[serde(default, deserialize_with = "de_str_or_vec")] pub watch_extensions: Vec<String>, #[serde(default, deserialize_with = "de_str_or_vec")] pub build: Vec<String>, #[serde(alias = "name")] pub output: String, #[serde(default)] pub artifact: Option<String> }
-    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(default)]
-    pub struct WorkerConfig { pub base_url: Option<String>, pub path: String, pub mode: Option<String>, pub env: EnvLoadOptions, pub daemon: DaemonConfig, pub watch: bool, pub log_level: Option<String>, pub wasm_profile: WasmResourceProfile, pub wasm_plugins: Vec<String>, pub wasm_manifests: Vec<String>, pub wasm_inject: Vec<String>, pub env_allow: Vec<String>, pub plugin_builds: Vec<PluginBuildConfig>, pub allow_unsigned_wasm: bool, pub allow_loopback_http: bool, pub trust_keys: Vec<String>, pub log_format: Option<cordis_logger::OutputFormat>, pub log_file: Option<String>, pub log_rotate: Option<String>, pub log_max_files: Option<usize>, pub config_overrides: Vec<(String, String)> }
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct PluginPolicyError { pub path: String, pub reason: String }
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct BuildRunOptions { pub target: String, pub world: Option<String>, pub release: bool, pub jobs: Option<usize>, pub sign_key: Option<String> }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvLoadOptions {
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub env_files: Vec<String>,
+    #[serde(default)]
+    pub no_env: bool,
+    #[serde(default = "default_env_prefix")]
+    pub env_prefix: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginBuildConfig {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub source: String,
+    #[serde(default)]
+    pub toolchain: Option<PluginToolchain>,
+    #[serde(default)]
+    pub world: Option<String>,
+    #[serde(default)]
+    pub sign_key: Option<String>,
+    #[serde(default, deserialize_with = "de_str_or_vec")]
+    pub watch: Vec<String>,
+    #[serde(default, deserialize_with = "de_str_or_vec")]
+    pub watch_ignore: Vec<String>,
+    #[serde(default, deserialize_with = "de_str_or_vec")]
+    pub ignore_dirs: Vec<String>,
+    #[serde(default, deserialize_with = "de_str_or_vec")]
+    pub watch_extensions: Vec<String>,
+    #[serde(default, deserialize_with = "de_str_or_vec")]
+    pub build: Vec<String>,
+    #[serde(alias = "name")]
+    pub output: String,
+    #[serde(default)]
+    pub artifact: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkerConfig {
+    pub base_url: Option<String>,
+    pub path: String,
+    pub mode: Option<String>,
+    pub env: EnvLoadOptions,
+    pub daemon: DaemonConfig,
+    pub watch: bool,
+    pub log_level: Option<String>,
+    pub wasm_profile: WasmResourceProfile,
+    pub wasm_plugins: Vec<String>,
+    pub wasm_manifests: Vec<String>,
+    pub wasm_inject: Vec<String>,
+    pub env_allow: Vec<String>,
+    pub plugin_builds: Vec<PluginBuildConfig>,
+    pub allow_unsigned_wasm: bool,
+    pub allow_loopback_http: bool,
+    pub trust_keys: Vec<String>,
+    pub log_format: Option<cordis_logger::OutputFormat>,
+    pub log_file: Option<String>,
+    pub log_rotate: Option<String>,
+    pub log_max_files: Option<usize>,
+    pub config_overrides: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginPolicyError {
+    pub path: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildRunOptions {
+    pub target: String,
+    pub world: Option<String>,
+    pub release: bool,
+    pub jobs: Option<usize>,
+    pub sign_key: Option<String>,
 }
 impl Default for BuildRunOptions {
     fn default() -> Self {
@@ -137,26 +211,109 @@ fn de_str_or_vec<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, 
     })
 }
 
-macro_rules! cimpl {
-    ($($t:tt)*) => { $($t)* };
+impl Default for EnvLoadOptions {
+    fn default() -> Self {
+        Self {
+            mode: None,
+            env_files: Vec::new(),
+            no_env: false,
+            env_prefix: default_env_prefix(),
+        }
+    }
 }
-cimpl! {
-    impl Default for EnvLoadOptions {
-        fn default() -> Self { Self { mode: None, env_files: Vec::new(), no_env: false, env_prefix: default_env_prefix() } }
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            auto_restart: true,
+            heartbeat_interval_ms: None,
+            heartbeat_timeout_ms: None,
+            exit_timeout_ms: 10_000,
+            restart_delay_ms: 1_000,
+            max_restart_delay_ms: 30_000,
+            backoff_multiplier: 2.0,
+            max_restarts: 5,
+            crash_window_ms: 60_000,
+            stability_threshold_ms: 30_000,
+        }
     }
-    impl Default for DaemonConfig {
-        fn default() -> Self { Self { enabled: false, auto_restart: true, heartbeat_interval_ms: None, heartbeat_timeout_ms: None, exit_timeout_ms: 10_000, restart_delay_ms: 1_000, max_restart_delay_ms: 30_000, backoff_multiplier: 2.0, max_restarts: 5, crash_window_ms: 60_000, stability_threshold_ms: 30_000 } }
+}
+
+impl Default for WorkerConfig {
+    fn default() -> Self {
+        Self {
+            base_url: None,
+            path: DEFAULT_CONFIG_PATH.into(),
+            mode: None,
+            env: EnvLoadOptions::default(),
+            daemon: DaemonConfig::default(),
+            watch: false,
+            log_level: None,
+            wasm_profile: WasmResourceProfile::default(),
+            wasm_plugins: Vec::new(),
+            wasm_manifests: Vec::new(),
+            wasm_inject: Vec::new(),
+            env_allow: Vec::new(),
+            plugin_builds: Vec::new(),
+            allow_unsigned_wasm: false,
+            allow_loopback_http: false,
+            trust_keys: Vec::new(),
+            log_format: None,
+            log_file: None,
+            log_rotate: None,
+            log_max_files: None,
+            config_overrides: Vec::new(),
+        }
     }
-    impl Default for WorkerConfig {
-        fn default() -> Self { Self { base_url: None, path: DEFAULT_CONFIG_PATH.into(), mode: None, env: EnvLoadOptions::default(), daemon: DaemonConfig::default(), watch: false, log_level: None, wasm_profile: WasmResourceProfile::default(), wasm_plugins: Vec::new(), wasm_manifests: Vec::new(), wasm_inject: Vec::new(), env_allow: Vec::new(), plugin_builds: Vec::new(), allow_unsigned_wasm: false, allow_loopback_http: false, trust_keys: Vec::new(), log_format: None, log_file: None, log_rotate: None, log_max_files: None, config_overrides: Vec::new() } }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PluginToolchain {
+    Auto,
+    Rust,
+    C,
+    Cpp,
+    Go,
+    Python,
+    Js,
+    Ts,
+}
+
+impl PluginToolchain {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "rust" | "rs" | "cargo" => Ok(Self::Rust),
+            "c" => Ok(Self::C),
+            "cpp" | "c++" | "cxx" => Ok(Self::Cpp),
+            "go" | "tinygo" => Ok(Self::Go),
+            "python" | "py" => Ok(Self::Python),
+            "js" | "javascript" => Ok(Self::Js),
+            "ts" | "typescript" => Ok(Self::Ts),
+            o => Err(format!("unsupported plugin toolchain \"{o}\"")),
+        }
     }
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)] #[serde(rename_all = "lowercase")]
-    pub enum PluginToolchain { Auto, Rust, C, Cpp, Go, Python, Js, Ts }
-    impl PluginToolchain {
-        pub fn parse(raw: &str) -> Result<Self, String> { match raw.trim().to_ascii_lowercase().as_str() { "auto" => Ok(Self::Auto), "rust" | "rs" | "cargo" => Ok(Self::Rust), "c" => Ok(Self::C), "cpp" | "c++" | "cxx" => Ok(Self::Cpp), "go" | "tinygo" => Ok(Self::Go), "python" | "py" => Ok(Self::Python), "js" | "javascript" => Ok(Self::Js), "ts" | "typescript" => Ok(Self::Ts), o => Err(format!("unsupported plugin toolchain \"{o}\"")) } }
-        pub const fn as_str(self) -> &'static str { match self { Self::Auto => "auto", Self::Rust => "rust", Self::C => "c", Self::Cpp => "cpp", Self::Go => "go", Self::Python => "python", Self::Js => "js", Self::Ts => "ts" } }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Rust => "rust",
+            Self::C => "c",
+            Self::Cpp => "cpp",
+            Self::Go => "go",
+            Self::Python => "python",
+            Self::Js => "js",
+            Self::Ts => "ts",
+        }
     }
-    impl fmt::Display for PluginToolchain { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) } }
+}
+
+impl fmt::Display for PluginToolchain {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 pub fn validate_wit_world(raw: &str) -> Result<&'static str, String> {
@@ -383,11 +540,11 @@ pub(crate) fn json_to_config_value(v: serde_json::Value) -> ConfigValue {
 }
 
 /// Parses a CLI `--config key=value` value using `serde_json::from_str` with fallback to
-/// [`cordis_include::coerce_env_scalar`].
+/// [`crate::include::coerce_env_scalar`].
 pub fn parse_cli_config_value(raw: &str) -> ConfigValue {
     serde_json::from_str::<serde_json::Value>(raw)
         .map(json_to_config_value)
-        .unwrap_or_else(|_| cordis_include::coerce_env_scalar(raw))
+        .unwrap_or_else(|_| crate::include::coerce_env_scalar(raw))
 }
 
 /// Rejects group/world-readable (`0o077`) secret key file permissions on Unix.
