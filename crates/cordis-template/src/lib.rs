@@ -232,8 +232,10 @@ impl Serialize for BoundedJson<'_> {
         seq.end()
       }
       TemplateValue::Map(m) => {
-        let mut map = serializer.serialize_map(Some(m.len()))?;
-        for (k, v) in m {
+        let mut entries: Vec<_> = m.iter().collect();
+        entries.sort_unstable_by_key(|(k, _)| k.as_str());
+        let mut map = serializer.serialize_map(Some(entries.len()))?;
+        for (k, v) in entries {
           map.serialize_entry(k, &BoundedJson(v, self.1 + 1))?;
         }
         map.end()
