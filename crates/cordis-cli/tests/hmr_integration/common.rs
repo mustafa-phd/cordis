@@ -9,37 +9,37 @@ use serde::{Deserialize, Serialize};
 static NEXT_DIR_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) struct TempDir {
-    path: PathBuf,
+  path: PathBuf,
 }
 
 impl TempDir {
-    pub(crate) fn new(prefix: &str) -> Self {
-        let id = NEXT_DIR_ID.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let path = std::env::temp_dir().join(format!("cordis-hmr-{prefix}-{pid}-{id}"));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
+  pub(crate) fn new(prefix: &str) -> Self {
+    let id = NEXT_DIR_ID.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let path = std::env::temp_dir().join(format!("cordis-hmr-{prefix}-{pid}-{id}"));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir_all(&path).expect("create temp dir");
+    Self { path }
+  }
 
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
-    }
+  pub(crate) fn path(&self) -> &Path {
+    &self.path
+  }
 }
 
 impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
+  fn drop(&mut self) {
+    let _ = std::fs::remove_dir_all(&self.path);
+  }
 }
 
 fn escape_wat_bytes(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 3);
-    for &b in bytes {
-        use std::fmt::Write;
-        let _ = write!(out, "\\{b:02x}");
-    }
-    out
+  let mut out = String::with_capacity(bytes.len() * 3);
+  for &b in bytes {
+    use std::fmt::Write;
+    let _ = write!(out, "\\{b:02x}");
+  }
+  out
 }
 
 const V2_TYPES_WAT: &str = r#"
@@ -164,13 +164,13 @@ const V2_LIFECYCLE_EXPORT_WAT: &str = r#"
 /// Builds a minimal Component Model `.wasm` binary implementing `cordis:plugin/lifecycle@0.2.0`
 /// that returns `init_bytes` from `init` and `event_bytes` from `on-event`.
 pub(crate) fn build_static_plugin_wasm(init_bytes: &[u8], event_bytes: &[u8]) -> Vec<u8> {
-    let init_hex = escape_wat_bytes(init_bytes);
-    let init_len = init_bytes.len();
-    let event_hex = escape_wat_bytes(event_bytes);
-    let event_len = event_bytes.len();
+  let init_hex = escape_wat_bytes(init_bytes);
+  let init_len = init_bytes.len();
+  let event_hex = escape_wat_bytes(event_bytes);
+  let event_len = event_bytes.len();
 
-    let wat = format!(
-        r#"
+  let wat = format!(
+    r#"
 (component
 {V2_TYPES_WAT}
   (core module $impl_mod
@@ -214,15 +214,15 @@ pub(crate) fn build_static_plugin_wasm(init_bytes: &[u8], event_bytes: &[u8]) ->
 {V2_LIFECYCLE_EXPORT_WAT}
 )
 "#
-    );
+  );
 
-    wat::parse_str(&wat).expect("valid static component WAT")
+  wat::parse_str(&wat).expect("valid static component WAT")
 }
 
 /// Builds a Component Model `.wasm` binary whose `lifecycle.init` traps with `unreachable`.
 pub(crate) fn build_trapping_init_plugin_wasm() -> Vec<u8> {
-    let wat = format!(
-        r#"
+  let wat = format!(
+    r#"
 (component
 {V2_TYPES_WAT}
   (core module $impl_mod
@@ -260,27 +260,27 @@ pub(crate) fn build_trapping_init_plugin_wasm() -> Vec<u8> {
 {V2_LIFECYCLE_EXPORT_WAT}
 )
 "#
-    );
-    wat::parse_str(&wat).expect("valid trapping component WAT")
+  );
+  wat::parse_str(&wat).expect("valid trapping component WAT")
 }
 
 pub(crate) fn setup_local_fs() -> Fs {
-    let fs = Fs::new();
-    let local = Arc::new(LocalFs::new());
-    let guard = fs.mount("file:", local as Arc<dyn FsProvider>);
-    std::mem::forget(guard);
-    fs
+  let fs = Fs::new();
+  let local = Arc::new(LocalFs::new());
+  let guard = fs.mount("file:", local as Arc<dyn FsProvider>);
+  std::mem::forget(guard);
+  fs
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PluginVersion {
-    pub(crate) version: String,
-    pub(crate) build: u32,
+  pub(crate) version: String,
+  pub(crate) build: u32,
 }
 
 pub(crate) fn extract_body_bytes(resp: ntex::web::HttpResponse) -> ntex::util::Bytes {
-    match resp.body() {
-        ntex::http::body::ResponseBody::Body(ntex::http::body::Body::Bytes(bytes)) => bytes.clone(),
-        other => panic!("expected in-memory Bytes body, got: {other:?}"),
-    }
+  match resp.body() {
+    ntex::http::body::ResponseBody::Body(ntex::http::body::Body::Bytes(bytes)) => bytes.clone(),
+    other => panic!("expected in-memory Bytes body, got: {other:?}"),
+  }
 }

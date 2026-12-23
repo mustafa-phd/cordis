@@ -1,0 +1,10 @@
+edition = "2024"
+style_edition = "2024"
+newline_style = "Unix"
+max_width = 200
+tab_spaces = 2
+use_small_heuristics = "Max"
+fn_params_layout = "Compressed"
+use_field_init_shorthand = true
+use_try_shorthand = true
+short_array_element_width_threshold = 200

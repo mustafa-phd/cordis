@@ -11,87 +11,75 @@ use super::yaml::YamlError;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceLocation {
-    pub filename: String,
-    pub line: usize,
-    pub column: usize,
+  pub filename: String,
+  pub line: usize,
+  pub column: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagnosticWarning {
-    pub format: String,
-    pub args: Vec<String>,
+  pub format: String,
+  pub args: Vec<String>,
 }
 
 impl DiagnosticWarning {
-    pub fn new(format: impl Into<String>, args: Vec<String>) -> Self {
-        Self {
-            format: format.into(),
-            args,
-        }
-    }
+  pub fn new(format: impl Into<String>, args: Vec<String>) -> Self {
+    Self { format: format.into(), args }
+  }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostError {
-    pub code: String,
-    pub message: String,
-    pub location: Option<SourceLocation>,
+  pub code: String,
+  pub message: String,
+  pub location: Option<SourceLocation>,
 }
 impl HostError {
-    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            code: code.into(),
-            message: message.into(),
-            location: None,
-        }
-    }
+  pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+    Self { code: code.into(), message: message.into(), location: None }
+  }
 }
 impl fmt::Display for HostError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.code, self.message)
-    }
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(f, "{}: {}", self.code, self.message)
+  }
 }
 impl std::error::Error for HostError {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LoadReconcileError {
-    Yaml(Vec<YamlError>),
-    EnvInterpolation(Vec<InterpolationIssue>),
-    Host(HostError),
+  Yaml(Vec<YamlError>),
+  EnvInterpolation(Vec<InterpolationIssue>),
+  Host(HostError),
 }
 
 fn fmt_path(path: &[PathSegment]) -> String {
-    path.iter().fold(String::from("$"), |mut out, s| {
-        match s {
-            PathSegment::Key(k) => out.push_str(&format!(".{k}")),
-            PathSegment::Index(i) => out.push_str(&format!("[{i}]")),
-        }
-        out
-    })
+  path.iter().fold(String::from("$"), |mut out, s| {
+    match s {
+      PathSegment::Key(k) => out.push_str(&format!(".{k}")),
+      PathSegment::Index(i) => out.push_str(&format!("[{i}]")),
+    }
+    out
+  })
 }
 impl fmt::Display for LoadReconcileError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (label, items): (&str, Vec<String>) = match self {
-            Self::Yaml(e) => ("YAML", e.iter().map(ToString::to_string).collect()),
-            Self::EnvInterpolation(i) => (
-                "env interpolation",
-                i.iter()
-                    .map(|x| format!("{}: {}", fmt_path(&x.path), x.message))
-                    .collect(),
-            ),
-            Self::Host(e) => return write!(f, "host error: {e}"),
-        };
-        match items.as_slice() {
-            [] => write!(f, "{label} error"),
-            [one] => f.write_str(one),
-            many => {
-                write!(f, "Found {} {label} errors:", many.len())?;
-                for item in many {
-                    write!(f, "\n  - {item}")?;
-                }
-                Ok(())
-            }
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let (label, items): (&str, Vec<String>) = match self {
+      Self::Yaml(e) => ("YAML", e.iter().map(ToString::to_string).collect()),
+      Self::EnvInterpolation(i) => ("env interpolation", i.iter().map(|x| format!("{}: {}", fmt_path(&x.path), x.message)).collect()),
+      Self::Host(e) => return write!(f, "host error: {e}"),
+    };
+    match items.as_slice() {
+      [] => write!(f, "{label} error"),
+      [one] => f.write_str(one),
+      many => {
+        write!(f, "Found {} {label} errors:", many.len())?;
+        for item in many {
+          write!(f, "\n  - {item}")?;
         }
+        Ok(())
+      }
     }
+  }
 }
 
 impl std::error::Error for LoadReconcileError {}

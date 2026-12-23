@@ -95,206 +95,159 @@ MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgob+nsfuGik50Essh
 ";
 
 pub fn cert_der(pem: &str) -> Vec<u8> {
-    let mut reader = Cursor::new(pem.as_bytes());
-    CertificateDer::pem_reader_iter(&mut reader)
-        .next()
-        .unwrap()
-        .unwrap()
-        .as_ref()
-        .to_vec()
+  let mut reader = Cursor::new(pem.as_bytes());
+  CertificateDer::pem_reader_iter(&mut reader).next().unwrap().unwrap().as_ref().to_vec()
 }
 
 pub fn mtls_config_a() -> HttpTlsConfig {
-    HttpTlsConfig::new()
-        .with_webpki_roots(false)
-        .with_custom_ca_pem(TEST_CA_CERT_PEM.as_bytes())
-        .with_client_identity_pem(
-            TEST_CLIENT_A_CERT_PEM.as_bytes(),
-            TEST_CLIENT_A_KEY_PEM.as_bytes(),
-        )
+  HttpTlsConfig::new().with_webpki_roots(false).with_custom_ca_pem(TEST_CA_CERT_PEM.as_bytes()).with_client_identity_pem(TEST_CLIENT_A_CERT_PEM.as_bytes(), TEST_CLIENT_A_KEY_PEM.as_bytes())
 }
 
 pub fn mtls_config_b() -> HttpTlsConfig {
-    HttpTlsConfig::new()
-        .with_webpki_roots(false)
-        .with_custom_ca_pem(TEST_CA_CERT_PEM.as_bytes())
-        .with_client_identity_pem(
-            TEST_CLIENT_B_CERT_PEM.as_bytes(),
-            TEST_CLIENT_B_KEY_PEM.as_bytes(),
-        )
+  HttpTlsConfig::new().with_webpki_roots(false).with_custom_ca_pem(TEST_CA_CERT_PEM.as_bytes()).with_client_identity_pem(TEST_CLIENT_B_CERT_PEM.as_bytes(), TEST_CLIENT_B_KEY_PEM.as_bytes())
 }
 
 #[derive(Clone, Copy)]
 pub enum ServerKexMode {
-    Hybrid,
-    PqOnly,
-    ClassicalOnly,
+  Hybrid,
+  PqOnly,
+  ClassicalOnly,
 }
 
 fn build_server_config(require_client_auth: bool, kex_mode: ServerKexMode) -> Arc<ServerConfig> {
-    let provider = match kex_mode {
-        ServerKexMode::Hybrid => pq_crypto_provider(false),
-        ServerKexMode::PqOnly => pq_crypto_provider(true),
-        ServerKexMode::ClassicalOnly => {
-            let mut p = aws_lc_rs::default_provider();
-            p.kx_groups = vec![kx_group::X25519, kx_group::SECP256R1];
-            Arc::new(p)
-        }
-    };
+  let provider = match kex_mode {
+    ServerKexMode::Hybrid => pq_crypto_provider(false),
+    ServerKexMode::PqOnly => pq_crypto_provider(true),
+    ServerKexMode::ClassicalOnly => {
+      let mut p = aws_lc_rs::default_provider();
+      p.kx_groups = vec![kx_group::X25519, kx_group::SECP256R1];
+      Arc::new(p)
+    }
+  };
 
-    let mut cert_reader = Cursor::new(TEST_SERVER_CERT_PEM.as_bytes());
-    let server_certs: Vec<_> = CertificateDer::pem_reader_iter(&mut cert_reader)
-        .map(|r| r.unwrap())
-        .collect();
-    let mut key_reader = Cursor::new(TEST_SERVER_KEY_PEM.as_bytes());
-    let server_key = PrivateKeyDer::from_pem_reader(&mut key_reader).unwrap();
+  let mut cert_reader = Cursor::new(TEST_SERVER_CERT_PEM.as_bytes());
+  let server_certs: Vec<_> = CertificateDer::pem_reader_iter(&mut cert_reader).map(|r| r.unwrap()).collect();
+  let mut key_reader = Cursor::new(TEST_SERVER_KEY_PEM.as_bytes());
+  let server_key = PrivateKeyDer::from_pem_reader(&mut key_reader).unwrap();
 
-    let versions: &[&'static rustls::SupportedProtocolVersion] = match kex_mode {
-        ServerKexMode::PqOnly => &[&rustls::version::TLS13],
-        ServerKexMode::Hybrid | ServerKexMode::ClassicalOnly => {
-            &[&rustls::version::TLS13, &rustls::version::TLS12]
-        }
-    };
+  let versions: &[&'static rustls::SupportedProtocolVersion] = match kex_mode {
+    ServerKexMode::PqOnly => &[&rustls::version::TLS13],
+    ServerKexMode::Hybrid | ServerKexMode::ClassicalOnly => &[&rustls::version::TLS13, &rustls::version::TLS12],
+  };
 
-    let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
-        .with_protocol_versions(versions)
-        .unwrap();
+  let builder = ServerConfig::builder_with_provider(Arc::clone(&provider)).with_protocol_versions(versions).unwrap();
 
-    let mut cfg = if require_client_auth {
-        let mut ca_reader = Cursor::new(TEST_CA_CERT_PEM.as_bytes());
-        let mut client_roots = RootCertStore::empty();
-        for cert in CertificateDer::pem_reader_iter(&mut ca_reader) {
-            client_roots.add(cert.unwrap()).unwrap();
-        }
-        let client_verifier = WebPkiClientVerifier::builder_with_provider(
-            Arc::new(client_roots),
-            Arc::clone(&provider),
-        )
-        .build()
-        .expect("build mTLS client verifier");
-        builder
-            .with_client_cert_verifier(client_verifier)
-            .with_single_cert(server_certs, server_key)
-            .unwrap()
-    } else {
-        builder
-            .with_no_client_auth()
-            .with_single_cert(server_certs, server_key)
-            .unwrap()
-    };
+  let mut cfg = if require_client_auth {
+    let mut ca_reader = Cursor::new(TEST_CA_CERT_PEM.as_bytes());
+    let mut client_roots = RootCertStore::empty();
+    for cert in CertificateDer::pem_reader_iter(&mut ca_reader) {
+      client_roots.add(cert.unwrap()).unwrap();
+    }
+    let client_verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), Arc::clone(&provider)).build().expect("build mTLS client verifier");
+    builder.with_client_cert_verifier(client_verifier).with_single_cert(server_certs, server_key).unwrap()
+  } else {
+    builder.with_no_client_auth().with_single_cert(server_certs, server_key).unwrap()
+  };
 
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Arc::new(cfg)
+  cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+  Arc::new(cfg)
 }
 
 fn identify_client_label(peer_certs: Option<&[CertificateDer<'_>]>) -> &'static str {
-    let Some(first) = peer_certs.and_then(|c| c.first()) else {
-        return "none";
-    };
-    let a_der = cert_der(TEST_CLIENT_A_CERT_PEM);
-    let b_der = cert_der(TEST_CLIENT_B_CERT_PEM);
-    if first.as_ref() == a_der.as_slice() {
-        "client-a"
-    } else if first.as_ref() == b_der.as_slice() {
-        "client-b"
-    } else {
-        "unknown"
-    }
+  let Some(first) = peer_certs.and_then(|c| c.first()) else {
+    return "none";
+  };
+  let a_der = cert_der(TEST_CLIENT_A_CERT_PEM);
+  let b_der = cert_der(TEST_CLIENT_B_CERT_PEM);
+  if first.as_ref() == a_der.as_slice() {
+    "client-a"
+  } else if first.as_ref() == b_der.as_slice() {
+    "client-b"
+  } else {
+    "unknown"
+  }
 }
 
 /// Spawns a local TLS/mTLS HTTP/1.1 (keep-alive) server.
-pub async fn spawn_tls_server(
-    require_client_auth: bool,
-    kex_mode: ServerKexMode,
-) -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
-    let server_cfg = build_server_config(require_client_auth, kex_mode);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let conn_counter = Arc::new(AtomicUsize::new(0));
-    let conn_counter_srv = Arc::clone(&conn_counter);
-    let flaky_hits = Arc::new(AtomicUsize::new(0));
+pub async fn spawn_tls_server(require_client_auth: bool, kex_mode: ServerKexMode) -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+  let server_cfg = build_server_config(require_client_auth, kex_mode);
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let addr = listener.local_addr().unwrap();
+  let conn_counter = Arc::new(AtomicUsize::new(0));
+  let conn_counter_srv = Arc::clone(&conn_counter);
+  let flaky_hits = Arc::new(AtomicUsize::new(0));
 
-    let task = tokio::spawn(async move {
+  let task = tokio::spawn(async move {
+    loop {
+      let Ok((tcp, _)) = listener.accept().await else {
+        break;
+      };
+      let cfg = Arc::clone(&server_cfg);
+      let counter = Arc::clone(&conn_counter_srv);
+      let flaky = Arc::clone(&flaky_hits);
+      tokio::task::spawn_blocking(move || {
+        let Ok(std_tcp) = tcp.into_std() else {
+          return;
+        };
+        let _ = std_tcp.set_nonblocking(false);
+        let _ = std_tcp.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = std_tcp.set_write_timeout(Some(Duration::from_secs(5)));
+
+        let Ok(mut conn) = rustls::ServerConnection::new(cfg) else {
+          return;
+        };
+        let mut tcp_ref = &std_tcp;
+        let mut stream = rustls::Stream::new(&mut conn, &mut tcp_ref);
+
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut conn_id: Option<usize> = None;
+
         loop {
-            let Ok((tcp, _)) = listener.accept().await else {
-                break;
+          let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+              break pos;
+            }
+            match stream.read(&mut tmp) {
+              Ok(0) | Err(_) => return,
+              Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            }
+          };
+
+          let id = *conn_id.get_or_insert_with(|| counter.fetch_add(1, Ordering::SeqCst) + 1);
+          let client_label = identify_client_label(stream.conn.peer_certificates());
+
+          let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+          buf.drain(..header_end + 4);
+
+          let path = head.lines().next().and_then(|line| line.split_whitespace().nth(1)).unwrap_or("/").to_owned();
+          let wants_close = head.lines().any(|line| {
+            let Some((k, v)) = line.split_once(':') else {
+              return false;
             };
-            let cfg = Arc::clone(&server_cfg);
-            let counter = Arc::clone(&conn_counter_srv);
-            let flaky = Arc::clone(&flaky_hits);
-            tokio::task::spawn_blocking(move || {
-                let Ok(std_tcp) = tcp.into_std() else {
-                    return;
-                };
-                let _ = std_tcp.set_nonblocking(false);
-                let _ = std_tcp.set_read_timeout(Some(Duration::from_secs(5)));
-                let _ = std_tcp.set_write_timeout(Some(Duration::from_secs(5)));
+            k.eq_ignore_ascii_case("connection") && v.to_ascii_lowercase().contains("close")
+          });
 
-                let Ok(mut conn) = rustls::ServerConnection::new(cfg) else {
-                    return;
-                };
-                let mut tcp_ref = &std_tcp;
-                let mut stream = rustls::Stream::new(&mut conn, &mut tcp_ref);
+          let resp = if path == "/redirect" {
+            "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n".to_owned()
+          } else if path == "/flaky" && flaky.fetch_add(1, Ordering::SeqCst) == 0 {
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nretry".to_owned()
+          } else {
+            let body = format!("conn={id}:client={client_label}:path={path}");
+            let conn_hdr = if wants_close { "close" } else { "keep-alive" };
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n{body}", body.len())
+          };
 
-                let mut buf = Vec::new();
-                let mut tmp = [0u8; 4096];
-                let mut conn_id: Option<usize> = None;
-
-                loop {
-                    let header_end = loop {
-                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                            break pos;
-                        }
-                        match stream.read(&mut tmp) {
-                            Ok(0) | Err(_) => return,
-                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
-                        }
-                    };
-
-                    let id =
-                        *conn_id.get_or_insert_with(|| counter.fetch_add(1, Ordering::SeqCst) + 1);
-                    let client_label = identify_client_label(stream.conn.peer_certificates());
-
-                    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
-                    buf.drain(..header_end + 4);
-
-                    let path = head
-                        .lines()
-                        .next()
-                        .and_then(|line| line.split_whitespace().nth(1))
-                        .unwrap_or("/")
-                        .to_owned();
-                    let wants_close = head.lines().any(|line| {
-                        let Some((k, v)) = line.split_once(':') else {
-                            return false;
-                        };
-                        k.eq_ignore_ascii_case("connection")
-                            && v.to_ascii_lowercase().contains("close")
-                    });
-
-                    let resp = if path == "/redirect" {
-                        "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n".to_owned()
-                    } else if path == "/flaky" && flaky.fetch_add(1, Ordering::SeqCst) == 0 {
-                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nretry".to_owned()
-                    } else {
-                        let body = format!("conn={id}:client={client_label}:path={path}");
-                        let conn_hdr = if wants_close { "close" } else { "keep-alive" };
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n{body}",
-                            body.len()
-                        )
-                    };
-
-                    if stream.write_all(resp.as_bytes()).is_err() || stream.flush().is_err() {
-                        return;
-                    }
-                    if wants_close {
-                        return;
-                    }
-                }
-            });
+          if stream.write_all(resp.as_bytes()).is_err() || stream.flush().is_err() {
+            return;
+          }
+          if wants_close {
+            return;
+          }
         }
-    });
+      });
+    }
+  });
 
-    (addr, conn_counter, task)
+  (addr, conn_counter, task)
 }

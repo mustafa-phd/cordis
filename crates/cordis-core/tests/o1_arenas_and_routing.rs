@@ -2,10 +2,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use cordis_core::{
-    AsyncCascadeMode, CascadeMode, Component, Context, EffectOutput, EventKey, EventOptions,
-    Inject, Service, SyncMode,
-};
+use cordis_core::{AsyncCascadeMode, CascadeMode, Component, Context, EffectOutput, EventKey, EventOptions, Inject, Service, SyncMode};
 #[cfg(feature = "raw-events")]
 use serde::{Deserialize, Serialize};
 
@@ -15,59 +12,59 @@ use serde::{Deserialize, Serialize};
 
 struct OrderEvent;
 impl EventKey for OrderEvent {
-    const NAME: &'static str = "o1/order";
-    type Mode = SyncMode;
-    type Payload = u32;
-    type Output = ();
+  const NAME: &'static str = "o1/order";
+  type Mode = SyncMode;
+  type Payload = u32;
+  type Output = ();
 }
 
 struct SharedNamePrimary;
 impl EventKey for SharedNamePrimary {
-    const NAME: &'static str = "o1/shared-topic";
-    type Mode = SyncMode;
-    type Payload = String;
-    type Output = ();
+  const NAME: &'static str = "o1/shared-topic";
+  type Mode = SyncMode;
+  type Payload = String;
+  type Output = ();
 }
 
 struct SharedNameAlias;
 impl EventKey for SharedNameAlias {
-    const NAME: &'static str = "o1/shared-topic";
-    type Mode = SyncMode;
-    type Payload = String;
-    type Output = ();
+  const NAME: &'static str = "o1/shared-topic";
+  type Mode = SyncMode;
+  type Payload = String;
+  type Output = ();
 }
 
 struct TypedCascadeEvent;
 impl EventKey for TypedCascadeEvent {
-    const NAME: &'static str = "o1/cascade";
-    type Mode = CascadeMode;
-    type Payload = ();
-    type Output = Vec<&'static str>;
+  const NAME: &'static str = "o1/cascade";
+  type Mode = CascadeMode;
+  type Payload = ();
+  type Output = Vec<&'static str>;
 }
 
 struct TypedCascadeAsyncEvent;
 impl EventKey for TypedCascadeAsyncEvent {
-    const NAME: &'static str = "o1/cascade-async";
-    type Mode = AsyncCascadeMode;
-    type Payload = ();
-    type Output = Vec<&'static str>;
+  const NAME: &'static str = "o1/cascade-async";
+  type Mode = AsyncCascadeMode;
+  type Payload = ();
+  type Output = Vec<&'static str>;
 }
 
 #[cfg(feature = "raw-events")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct RawInteropPayload {
-    seq: u32,
-    tag: String,
+  seq: u32,
+  tag: String,
 }
 
 #[cfg(feature = "raw-events")]
 struct RawInteropEvent;
 #[cfg(feature = "raw-events")]
 impl EventKey for RawInteropEvent {
-    const NAME: &'static str = "o1/raw-interop";
-    type Mode = SyncMode;
-    type Payload = RawInteropPayload;
-    type Output = ();
+  const NAME: &'static str = "o1/raw-interop";
+  type Mode = SyncMode;
+  type Payload = RawInteropPayload;
+  type Output = ();
 }
 
 // ---------------------------------------------------------------------------
@@ -76,22 +73,22 @@ impl EventKey for RawInteropEvent {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct TraceMeta {
-    layers: Vec<String>,
+  layers: Vec<String>,
 }
 
 struct TraceService;
 
 impl Service for TraceService {
-    const NAME: &'static str = "o1-trace-service";
-    type Metadata = TraceMeta;
+  const NAME: &'static str = "o1-trace-service";
+  type Metadata = TraceMeta;
 
-    fn merge_intercept(&self, values: &[Self::Metadata]) -> Self::Metadata {
-        let mut merged = Vec::new();
-        for v in values {
-            merged.extend(v.layers.iter().cloned());
-        }
-        TraceMeta { layers: merged }
+  fn merge_intercept(&self, values: &[Self::Metadata]) -> Self::Metadata {
+    let mut merged = Vec::new();
+    for v in values {
+      merged.extend(v.layers.iter().cloned());
     }
+    TraceMeta { layers: merged }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -100,82 +97,79 @@ impl Service for TraceService {
 
 #[tokio::test]
 async fn hook_bucket_prepend_append_remove_order_and_aba_safe_disposal() {
-    let root = Context::new();
-    let emitter = root.events();
-    let log = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+  let root = Context::new();
+  let emitter = root.events();
+  let log = Arc::new(Mutex::new(Vec::<&'static str>::new()));
 
-    let reg = |tag: &'static str, prepend: bool| {
-        let log = Arc::clone(&log);
-        emitter
-            .on::<OrderEvent, _>(
-                move |_| {
-                    log.lock().unwrap().push(tag);
-                    Ok(())
-                },
-                EventOptions {
-                    prepend,
-                    ..Default::default()
-                },
-            )
-            .unwrap()
-    };
+  let reg = |tag: &'static str, prepend: bool| {
+    let log = Arc::clone(&log);
+    emitter
+      .on::<OrderEvent, _>(
+        move |_| {
+          log.lock().unwrap().push(tag);
+          Ok(())
+        },
+        EventOptions { prepend, ..Default::default() },
+      )
+      .unwrap()
+  };
 
-    let d_a1 = reg("a1", false);
-    let d_a2 = reg("a2", false);
-    let d_p1 = reg("p1", true);
-    let d_a3 = reg("a3", false);
-    let d_p2 = reg("p2", true);
+  let d_a1 = reg("a1", false);
+  let d_a2 = reg("a2", false);
+  let d_p1 = reg("p1", true);
+  let d_a3 = reg("a3", false);
+  let d_p2 = reg("p2", true);
 
-    assert!(emitter.has_hooks(OrderEvent::NAME));
-    assert!(emitter.has_hooks(OrderEvent::NAME));
-    assert_eq!(emitter.listener_count(OrderEvent::NAME), 5);
+  assert!(emitter.has_hooks(OrderEvent::NAME));
+  assert!(emitter.has_hooks(OrderEvent::NAME));
+  assert_eq!(emitter.listener_count(OrderEvent::NAME), 5);
 
-    emitter.emit::<OrderEvent>(&1).unwrap();
-    assert_eq!(*log.lock().unwrap(), vec!["p2", "p1", "a1", "a2", "a3"]);
+  emitter.emit::<OrderEvent>(&1).unwrap();
+  assert_eq!(*log.lock().unwrap(), vec!["p2", "p1", "a1", "a2", "a3"]);
 
-    // Remove head ("p2"), middle ("a1"), and tail ("a3").
-    d_p2.dispose().await.unwrap();
-    d_a1.dispose().await.unwrap();
-    d_a3.dispose().await.unwrap();
-    assert_eq!(emitter.listener_count(OrderEvent::NAME), 2);
+  // Remove head ("p2"), middle ("a1"), and tail ("a3").
+  d_p2.dispose().await.unwrap();
+  d_a1.dispose().await.unwrap();
+  d_a3.dispose().await.unwrap();
+  assert_eq!(emitter.listener_count(OrderEvent::NAME), 2);
 
-    // Double-dispose of already-disposed handles must be a safe no-op even after
-    // their arena slots are recycled by new insertions (ABA safety).
-    let d_p3 = reg("p3", true);
-    let d_a4 = reg("a4", false);
-    assert_eq!(emitter.listener_count(OrderEvent::NAME), 4);
+  // Double-dispose of already-disposed handles must be a safe no-op even after
+  // their arena slots are recycled by new insertions (ABA safety).
+  let d_p3 = reg("p3", true);
+  let d_a4 = reg("a4", false);
+  assert_eq!(emitter.listener_count(OrderEvent::NAME), 4);
 
-    d_p2.dispose().await.unwrap();
-    d_a1.dispose().await.unwrap();
-    d_a3.dispose().await.unwrap();
-    assert_eq!(emitter.listener_count(OrderEvent::NAME), 4);
+  d_p2.dispose().await.unwrap();
+  d_a1.dispose().await.unwrap();
+  d_a3.dispose().await.unwrap();
+  assert_eq!(emitter.listener_count(OrderEvent::NAME), 4);
 
-    log.lock().unwrap().clear();
-    emitter.emit::<OrderEvent>(&2).unwrap();
-    assert_eq!(*log.lock().unwrap(), vec!["p3", "p1", "a2", "a4"]);
+  log.lock().unwrap().clear();
+  emitter.emit::<OrderEvent>(&2).unwrap();
+  assert_eq!(*log.lock().unwrap(), vec!["p3", "p1", "a2", "a4"]);
 
-    // Dispose all listeners -> bucket is deleted cleanly.
-    d_p3.dispose().await.unwrap();
-    d_p1.dispose().await.unwrap();
-    d_a2.dispose().await.unwrap();
-    d_a4.dispose().await.unwrap();
-    assert!(!emitter.has_hooks(OrderEvent::NAME));
-    assert!(!emitter.has_hooks(OrderEvent::NAME));
-    assert_eq!(emitter.listener_count(OrderEvent::NAME), 0);
+  // Dispose all listeners -> bucket is deleted cleanly.
+  d_p3.dispose().await.unwrap();
+  d_p1.dispose().await.unwrap();
+  d_a2.dispose().await.unwrap();
+  d_a4.dispose().await.unwrap();
+  assert!(!emitter.has_hooks(OrderEvent::NAME));
+  assert!(!emitter.has_hooks(OrderEvent::NAME));
+  assert_eq!(emitter.listener_count(OrderEvent::NAME), 0);
 
-    // Recreate bucket on the same event name and verify old disposables cannot
-    // affect newly registered entries in the recreated bucket.
-    let d_fresh = reg("fresh", false);
-    d_p3.dispose().await.unwrap();
-    d_a4.dispose().await.unwrap();
-    assert_eq!(emitter.listener_count(OrderEvent::NAME), 1);
+  // Recreate bucket on the same event name and verify old disposables cannot
+  // affect newly registered entries in the recreated bucket.
+  let d_fresh = reg("fresh", false);
+  d_p3.dispose().await.unwrap();
+  d_a4.dispose().await.unwrap();
+  assert_eq!(emitter.listener_count(OrderEvent::NAME), 1);
 
-    log.lock().unwrap().clear();
-    emitter.emit::<OrderEvent>(&3).unwrap();
-    assert_eq!(*log.lock().unwrap(), vec!["fresh"]);
+  log.lock().unwrap().clear();
+  emitter.emit::<OrderEvent>(&3).unwrap();
+  assert_eq!(*log.lock().unwrap(), vec!["fresh"]);
 
-    d_fresh.dispose().await.unwrap();
-    assert!(!emitter.has_hooks(OrderEvent::NAME));
+  d_fresh.dispose().await.unwrap();
+  assert!(!emitter.has_hooks(OrderEvent::NAME));
 }
 
 // ---------------------------------------------------------------------------
@@ -184,167 +178,144 @@ async fn hook_bucket_prepend_append_remove_order_and_aba_safe_disposal() {
 
 #[tokio::test]
 async fn type_id_and_name_bucket_parity_with_shared_event_names() {
-    let root = Context::new();
-    let emitter = root.events();
-    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+  let root = Context::new();
+  let emitter = root.events();
+  let seen = Arc::new(Mutex::new(Vec::<String>::new()));
 
-    let s1 = Arc::clone(&seen);
-    let d1 = emitter
-        .on::<SharedNamePrimary, _>(
-            move |msg| {
-                s1.lock().unwrap().push(format!("primary:{msg}"));
-                Ok(())
-            },
-            EventOptions::default(),
-        )
-        .unwrap();
+  let s1 = Arc::clone(&seen);
+  let d1 = emitter
+    .on::<SharedNamePrimary, _>(
+      move |msg| {
+        s1.lock().unwrap().push(format!("primary:{msg}"));
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
 
-    // Emitting via SharedNameAlias before any SharedNameAlias listener is registered
-    // must still route to the shared bucket and bind SharedNameAlias's TypeId.
-    emitter
-        .emit::<SharedNameAlias>(&"hello".to_owned())
-        .unwrap();
-    assert_eq!(*seen.lock().unwrap(), vec!["primary:hello"]);
+  // Emitting via SharedNameAlias before any SharedNameAlias listener is registered
+  // must still route to the shared bucket and bind SharedNameAlias's TypeId.
+  emitter.emit::<SharedNameAlias>(&"hello".to_owned()).unwrap();
+  assert_eq!(*seen.lock().unwrap(), vec!["primary:hello"]);
 
-    let s2 = Arc::clone(&seen);
-    let d2 = emitter
-        .on::<SharedNameAlias, _>(
-            move |msg| {
-                s2.lock().unwrap().push(format!("alias:{msg}"));
-                Ok(())
-            },
-            EventOptions {
-                prepend: true,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+  let s2 = Arc::clone(&seen);
+  let d2 = emitter
+    .on::<SharedNameAlias, _>(
+      move |msg| {
+        s2.lock().unwrap().push(format!("alias:{msg}"));
+        Ok(())
+      },
+      EventOptions { prepend: true, ..Default::default() },
+    )
+    .unwrap();
 
-    assert!(emitter.has_hooks(SharedNamePrimary::NAME));
-    assert!(emitter.has_hooks(SharedNamePrimary::NAME));
-    assert_eq!(emitter.listener_count(SharedNamePrimary::NAME), 2);
+  assert!(emitter.has_hooks(SharedNamePrimary::NAME));
+  assert!(emitter.has_hooks(SharedNamePrimary::NAME));
+  assert_eq!(emitter.listener_count(SharedNamePrimary::NAME), 2);
 
-    seen.lock().unwrap().clear();
-    emitter
-        .emit::<SharedNamePrimary>(&"both".to_owned())
-        .unwrap();
-    assert_eq!(*seen.lock().unwrap(), vec!["alias:both", "primary:both"]);
+  seen.lock().unwrap().clear();
+  emitter.emit::<SharedNamePrimary>(&"both".to_owned()).unwrap();
+  assert_eq!(*seen.lock().unwrap(), vec!["alias:both", "primary:both"]);
 
-    // Dispose primary; alias still remains in the shared bucket.
-    d1.dispose().await.unwrap();
-    assert!(emitter.has_hooks(SharedNamePrimary::NAME));
-    assert_eq!(emitter.listener_count(SharedNamePrimary::NAME), 1);
+  // Dispose primary; alias still remains in the shared bucket.
+  d1.dispose().await.unwrap();
+  assert!(emitter.has_hooks(SharedNamePrimary::NAME));
+  assert_eq!(emitter.listener_count(SharedNamePrimary::NAME), 1);
 
-    seen.lock().unwrap().clear();
-    emitter
-        .emit::<SharedNamePrimary>(&"after-d1".to_owned())
-        .unwrap();
-    assert_eq!(*seen.lock().unwrap(), vec!["alias:after-d1"]);
+  seen.lock().unwrap().clear();
+  emitter.emit::<SharedNamePrimary>(&"after-d1".to_owned()).unwrap();
+  assert_eq!(*seen.lock().unwrap(), vec!["alias:after-d1"]);
 
-    // Dispose alias; bucket and all TypeId bindings must be removed.
-    d2.dispose().await.unwrap();
-    assert!(!emitter.has_hooks(SharedNamePrimary::NAME));
-    assert!(!emitter.has_hooks(SharedNamePrimary::NAME));
-    assert_eq!(emitter.listener_count(SharedNamePrimary::NAME), 0);
+  // Dispose alias; bucket and all TypeId bindings must be removed.
+  d2.dispose().await.unwrap();
+  assert!(!emitter.has_hooks(SharedNamePrimary::NAME));
+  assert!(!emitter.has_hooks(SharedNamePrimary::NAME));
+  assert_eq!(emitter.listener_count(SharedNamePrimary::NAME), 0);
 
-    seen.lock().unwrap().clear();
-    emitter
-        .emit::<SharedNamePrimary>(&"none".to_owned())
-        .unwrap();
-    emitter.emit::<SharedNameAlias>(&"none".to_owned()).unwrap();
-    assert!(seen.lock().unwrap().is_empty());
+  seen.lock().unwrap().clear();
+  emitter.emit::<SharedNamePrimary>(&"none".to_owned()).unwrap();
+  emitter.emit::<SharedNameAlias>(&"none".to_owned()).unwrap();
+  assert!(seen.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
 async fn type_id_routing_covers_cascade_modes() {
-    let root = Context::new();
-    let emitter = root.events();
+  let root = Context::new();
+  let emitter = root.events();
 
-    // Cascade sync + async
-    let d_c1 = emitter
-        .on_cascade::<TypedCascadeEvent, _>(
-            |_, next| {
-                let mut v = vec!["outer-before"];
-                v.extend(next()?);
-                v.push("outer-after");
-                Ok(v)
-            },
-            EventOptions::default(),
-        )
-        .unwrap();
-    let c_out = emitter
-        .cascade::<TypedCascadeEvent, _>(&(), || Ok(vec!["inner"]))
-        .unwrap();
-    assert_eq!(c_out, vec!["outer-before", "inner", "outer-after"]);
-    d_c1.dispose().await.unwrap();
-    assert!(!emitter.has_hooks(TypedCascadeEvent::NAME));
+  // Cascade sync + async
+  let d_c1 = emitter
+    .on_cascade::<TypedCascadeEvent, _>(
+      |_, next| {
+        let mut v = vec!["outer-before"];
+        v.extend(next()?);
+        v.push("outer-after");
+        Ok(v)
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  let c_out = emitter.cascade::<TypedCascadeEvent, _>(&(), || Ok(vec!["inner"])).unwrap();
+  assert_eq!(c_out, vec!["outer-before", "inner", "outer-after"]);
+  d_c1.dispose().await.unwrap();
+  assert!(!emitter.has_hooks(TypedCascadeEvent::NAME));
 
-    let d_ca1 = emitter
-        .on_cascade_async::<TypedCascadeAsyncEvent, _>(
-            |_, next| {
-                Box::pin(async move {
-                    let mut v = vec!["async-before"];
-                    v.extend(next().await?);
-                    v.push("async-after");
-                    Ok(v)
-                })
-            },
-            EventOptions::default(),
-        )
-        .unwrap();
-    let ca_out = emitter
-        .cascade_async::<TypedCascadeAsyncEvent, _>(Arc::new(()), || {
-            Box::pin(async { Ok(vec!["inner"]) })
+  let d_ca1 = emitter
+    .on_cascade_async::<TypedCascadeAsyncEvent, _>(
+      |_, next| {
+        Box::pin(async move {
+          let mut v = vec!["async-before"];
+          v.extend(next().await?);
+          v.push("async-after");
+          Ok(v)
         })
-        .await
-        .unwrap();
-    assert_eq!(ca_out, vec!["async-before", "inner", "async-after"]);
-    d_ca1.dispose().await.unwrap();
-    assert!(!emitter.has_hooks(TypedCascadeAsyncEvent::NAME));
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  let ca_out = emitter.cascade_async::<TypedCascadeAsyncEvent, _>(Arc::new(()), || Box::pin(async { Ok(vec!["inner"]) })).await.unwrap();
+  assert_eq!(ca_out, vec!["async-before", "inner", "async-after"]);
+  d_ca1.dispose().await.unwrap();
+  assert!(!emitter.has_hooks(TypedCascadeAsyncEvent::NAME));
 }
 
 #[test]
 fn concurrent_event_register_dispose_and_emit_keeps_buckets_consistent() {
-    let root = Context::new();
-    let emitter = root.events();
-    let hits = Arc::new(AtomicUsize::new(0));
+  let root = Context::new();
+  let emitter = root.events();
+  let hits = Arc::new(AtomicUsize::new(0));
 
-    let mut handles = Vec::new();
-    for worker in 0..8usize {
-        let emitter = emitter.clone();
-        let hits = Arc::clone(&hits);
-        handles.push(std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .build()
-                .unwrap();
-            for iter in 0..60u32 {
-                let h = Arc::clone(&hits);
-                let d = emitter
-                    .on::<OrderEvent, _>(
-                        move |_| {
-                            h.fetch_add(1, Ordering::Relaxed);
-                            Ok(())
-                        },
-                        EventOptions {
-                            prepend: (worker + iter as usize).is_multiple_of(2),
-                            ..Default::default()
-                        },
-                    )
-                    .unwrap();
-                emitter.emit::<OrderEvent>(&iter).unwrap();
-                rt.block_on(d.dispose()).unwrap();
-            }
-        }));
-    }
+  let mut handles = Vec::new();
+  for worker in 0..8usize {
+    let emitter = emitter.clone();
+    let hits = Arc::clone(&hits);
+    handles.push(std::thread::spawn(move || {
+      let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+      for iter in 0..60u32 {
+        let h = Arc::clone(&hits);
+        let d = emitter
+          .on::<OrderEvent, _>(
+            move |_| {
+              h.fetch_add(1, Ordering::Relaxed);
+              Ok(())
+            },
+            EventOptions { prepend: (worker + iter as usize).is_multiple_of(2), ..Default::default() },
+          )
+          .unwrap();
+        emitter.emit::<OrderEvent>(&iter).unwrap();
+        rt.block_on(d.dispose()).unwrap();
+      }
+    }));
+  }
 
-    for handle in handles {
-        handle.join().unwrap();
-    }
+  for handle in handles {
+    handle.join().unwrap();
+  }
 
-    assert!(hits.load(Ordering::Relaxed) >= 8 * 60);
-    assert!(!emitter.has_hooks(OrderEvent::NAME));
-    assert!(!emitter.has_hooks(OrderEvent::NAME));
-    assert_eq!(emitter.listener_count(OrderEvent::NAME), 0);
+  assert!(hits.load(Ordering::Relaxed) >= 8 * 60);
+  assert!(!emitter.has_hooks(OrderEvent::NAME));
+  assert!(!emitter.has_hooks(OrderEvent::NAME));
+  assert_eq!(emitter.listener_count(OrderEvent::NAME), 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -354,68 +325,59 @@ fn concurrent_event_register_dispose_and_emit_keeps_buckets_consistent() {
 #[cfg(feature = "raw-events")]
 #[tokio::test]
 async fn raw_events_interop_stays_synchronized_with_type_id_routing() {
-    let root = Context::new();
-    let emitter = root.events();
-    emitter.register_codec::<RawInteropEvent>();
+  let root = Context::new();
+  let emitter = root.events();
+  emitter.register_codec::<RawInteropEvent>();
 
-    // Register raw listener FIRST (before any typed listener binds RawInteropEvent's TypeId).
-    let raw_seen = Arc::new(Mutex::new(Vec::<RawInteropPayload>::new()));
-    let rs = Arc::clone(&raw_seen);
-    let d_raw = emitter
-        .on_raw(
-            RawInteropEvent::NAME,
-            move |bytes| {
-                let decoded: RawInteropPayload = cordis_core::decode_postcard(&bytes).unwrap();
-                rs.lock().unwrap().push(decoded);
-                Ok(())
-            },
-            EventOptions::default(),
-        )
-        .unwrap();
+  // Register raw listener FIRST (before any typed listener binds RawInteropEvent's TypeId).
+  let raw_seen = Arc::new(Mutex::new(Vec::<RawInteropPayload>::new()));
+  let rs = Arc::clone(&raw_seen);
+  let d_raw = emitter
+    .on_raw(
+      RawInteropEvent::NAME,
+      move |bytes| {
+        let decoded: RawInteropPayload = cordis_core::decode_postcard(&bytes).unwrap();
+        rs.lock().unwrap().push(decoded);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
 
-    let payload = RawInteropPayload {
-        seq: 1,
-        tag: "typed->raw".to_owned(),
-    };
-    emitter.emit::<RawInteropEvent>(&payload).unwrap();
-    assert_eq!(*raw_seen.lock().unwrap(), vec![payload.clone()]);
+  let payload = RawInteropPayload { seq: 1, tag: "typed->raw".to_owned() };
+  emitter.emit::<RawInteropEvent>(&payload).unwrap();
+  assert_eq!(*raw_seen.lock().unwrap(), vec![payload.clone()]);
 
-    // Now add a typed listener to the same bucket and emit raw bytes.
-    let typed_seen = Arc::new(Mutex::new(Vec::<RawInteropPayload>::new()));
-    let ts = Arc::clone(&typed_seen);
-    let d_typed = emitter
-        .on::<RawInteropEvent, _>(
-            move |p| {
-                ts.lock().unwrap().push(p.clone());
-                Ok(())
-            },
-            EventOptions::default(),
-        )
-        .unwrap();
+  // Now add a typed listener to the same bucket and emit raw bytes.
+  let typed_seen = Arc::new(Mutex::new(Vec::<RawInteropPayload>::new()));
+  let ts = Arc::clone(&typed_seen);
+  let d_typed = emitter
+    .on::<RawInteropEvent, _>(
+      move |p| {
+        ts.lock().unwrap().push(p.clone());
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
 
-    assert_eq!(emitter.listener_count(RawInteropEvent::NAME), 2);
-    let payload2 = RawInteropPayload {
-        seq: 2,
-        tag: "raw->both".to_owned(),
-    };
-    let encoded: Arc<[u8]> = Arc::from(cordis_core::encode_postcard(&payload2).unwrap());
-    emitter.emit_raw(RawInteropEvent::NAME, encoded).unwrap();
-    assert_eq!(*raw_seen.lock().unwrap(), vec![payload, payload2.clone()]);
-    assert_eq!(*typed_seen.lock().unwrap(), vec![payload2]);
+  assert_eq!(emitter.listener_count(RawInteropEvent::NAME), 2);
+  let payload2 = RawInteropPayload { seq: 2, tag: "raw->both".to_owned() };
+  let encoded: Arc<[u8]> = Arc::from(cordis_core::encode_postcard(&payload2).unwrap());
+  emitter.emit_raw(RawInteropEvent::NAME, encoded).unwrap();
+  assert_eq!(*raw_seen.lock().unwrap(), vec![payload, payload2.clone()]);
+  assert_eq!(*typed_seen.lock().unwrap(), vec![payload2]);
 
-    // Dispose typed listener while raw listener stays active; typed emit must still bridge.
-    d_typed.dispose().await.unwrap();
-    assert_eq!(emitter.listener_count(RawInteropEvent::NAME), 1);
-    let payload3 = RawInteropPayload {
-        seq: 3,
-        tag: "typed->raw-after-dispose".to_owned(),
-    };
-    emitter.emit::<RawInteropEvent>(&payload3).unwrap();
-    assert_eq!(raw_seen.lock().unwrap().last(), Some(&payload3));
+  // Dispose typed listener while raw listener stays active; typed emit must still bridge.
+  d_typed.dispose().await.unwrap();
+  assert_eq!(emitter.listener_count(RawInteropEvent::NAME), 1);
+  let payload3 = RawInteropPayload { seq: 3, tag: "typed->raw-after-dispose".to_owned() };
+  emitter.emit::<RawInteropEvent>(&payload3).unwrap();
+  assert_eq!(raw_seen.lock().unwrap().last(), Some(&payload3));
 
-    // Dispose raw listener; bucket must be gone.
-    d_raw.dispose().await.unwrap();
-    assert!(!emitter.has_hooks(RawInteropEvent::NAME));
+  // Dispose raw listener; bucket must be gone.
+  d_raw.dispose().await.unwrap();
+  assert!(!emitter.has_hooks(RawInteropEvent::NAME));
 }
 
 // ---------------------------------------------------------------------------
@@ -424,96 +386,39 @@ async fn raw_events_interop_stays_synchronized_with_type_id_routing() {
 
 #[tokio::test]
 async fn intercept_merge_preserves_declaring_fiber_and_nested_layer_precedence() {
-    let root = Context::new();
-    let provider = Component::new(|ctx| {
-        ctx.provide(Arc::new(TraceService))?;
-        Ok(EffectOutput::None)
-    })
-    .with_name("TraceProvider");
-    root.use_component(provider)
-        .unwrap()
-        .await_active()
-        .await
-        .unwrap();
+  let root = Context::new();
+  let provider = Component::new(|ctx| {
+    ctx.provide(Arc::new(TraceService))?;
+    Ok(EffectOutput::None)
+  })
+  .with_name("TraceProvider");
+  root.use_component(provider).unwrap().await_active().await.unwrap();
 
-    // Consumer fiber declares TraceService with leading inject metadata.
-    let consumer = Component::new(|_| Ok(EffectOutput::None))
-        .with_name("TraceConsumer")
-        .with_inject(Inject::empty().with::<TraceService>(TraceMeta {
-            layers: vec!["inject-meta".to_owned()],
-        }));
-    let consumer_fiber = root.use_component(consumer).unwrap();
-    consumer_fiber.await_active().await.unwrap();
-    let consumer_ctx = consumer_fiber.ctx();
+  // Consumer fiber declares TraceService with leading inject metadata.
+  let consumer = Component::new(|_| Ok(EffectOutput::None)).with_name("TraceConsumer").with_inject(Inject::empty().with::<TraceService>(TraceMeta { layers: vec!["inject-meta".to_owned()] }));
+  let consumer_fiber = root.use_component(consumer).unwrap();
+  consumer_fiber.await_active().await.unwrap();
+  let consumer_ctx = consumer_fiber.ctx();
 
-    // 1. Only inject metadata, no use_site intercepts.
-    let svc = consumer_ctx.service::<TraceService>().unwrap();
-    assert_eq!(
-        svc.resolve_intercept(),
-        TraceMeta {
-            layers: vec!["inject-meta".to_owned()],
-        }
-    );
-    assert_eq!(
-        Service::resolve_intercept(&*svc, &consumer_ctx),
-        TraceMeta {
-            layers: vec!["inject-meta".to_owned()],
-        }
-    );
+  // 1. Only inject metadata, no use_site intercepts.
+  let svc = consumer_ctx.service::<TraceService>().unwrap();
+  assert_eq!(svc.resolve_intercept(), TraceMeta { layers: vec!["inject-meta".to_owned()] });
+  assert_eq!(Service::resolve_intercept(&*svc, &consumer_ctx), TraceMeta { layers: vec!["inject-meta".to_owned()] });
 
-    // 2. Inject metadata + multiple nested ctx.intercept layers (outer -> mid -> inner).
-    let layered = consumer_ctx
-        .intercept::<TraceService>(TraceMeta {
-            layers: vec!["outer".to_owned()],
-        })
-        .intercept::<TraceService>(TraceMeta {
-            layers: vec!["mid".to_owned()],
-        })
-        .intercept::<TraceService>(TraceMeta {
-            layers: vec!["inner".to_owned()],
-        });
-    assert_eq!(
-        Service::resolve_intercept(&*svc, &layered),
-        TraceMeta {
-            layers: vec![
-                "inject-meta".to_owned(),
-                "outer".to_owned(),
-                "mid".to_owned(),
-                "inner".to_owned(),
-            ],
-        }
-    );
+  // 2. Inject metadata + multiple nested ctx.intercept layers (outer -> mid -> inner).
+  let layered = consumer_ctx
+    .intercept::<TraceService>(TraceMeta { layers: vec!["outer".to_owned()] })
+    .intercept::<TraceService>(TraceMeta { layers: vec!["mid".to_owned()] })
+    .intercept::<TraceService>(TraceMeta { layers: vec!["inner".to_owned()] });
+  assert_eq!(Service::resolve_intercept(&*svc, &layered), TraceMeta { layers: vec!["inject-meta".to_owned(), "outer".to_owned(), "mid".to_owned(), "inner".to_owned(),] });
 
-    // 3. Explicit caller context supplies inject metadata while use_site supplies intercepts.
-    let use_site_only = root
-        .intercept::<TraceService>(TraceMeta {
-            layers: vec!["site-outer".to_owned()],
-        })
-        .intercept::<TraceService>(TraceMeta {
-            layers: vec!["site-inner".to_owned()],
-        });
-    assert_eq!(
-        svc.resolve_intercept_with_caller(&use_site_only, Some(&consumer_ctx)),
-        TraceMeta {
-            layers: vec![
-                "inject-meta".to_owned(),
-                "site-outer".to_owned(),
-                "site-inner".to_owned(),
-            ],
-        }
-    );
+  // 3. Explicit caller context supplies inject metadata while use_site supplies intercepts.
+  let use_site_only = root.intercept::<TraceService>(TraceMeta { layers: vec!["site-outer".to_owned()] }).intercept::<TraceService>(TraceMeta { layers: vec!["site-inner".to_owned()] });
+  assert_eq!(svc.resolve_intercept_with_caller(&use_site_only, Some(&consumer_ctx)), TraceMeta { layers: vec!["inject-meta".to_owned(), "site-outer".to_owned(), "site-inner".to_owned(),] });
 
-    // 4. Only use_site intercepts (root has no inject metadata).
-    assert_eq!(
-        Service::resolve_intercept(&*svc, &use_site_only),
-        TraceMeta {
-            layers: vec!["site-outer".to_owned(), "site-inner".to_owned()],
-        }
-    );
+  // 4. Only use_site intercepts (root has no inject metadata).
+  assert_eq!(Service::resolve_intercept(&*svc, &use_site_only), TraceMeta { layers: vec!["site-outer".to_owned(), "site-inner".to_owned()] });
 
-    // 5. Neither inject metadata nor use_site intercepts -> Default.
-    assert_eq!(
-        Service::resolve_intercept(&*svc, &root),
-        TraceMeta::default()
-    );
+  // 5. Neither inject metadata nor use_site intercepts -> Default.
+  assert_eq!(Service::resolve_intercept(&*svc, &root), TraceMeta::default());
 }

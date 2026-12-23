@@ -1,16 +1,14 @@
 use std::sync::Arc;
 
 use cordis_core::{Context, FiberOptions, FiberSnapshot, Inject};
-use cordis_package_wasm::{
-    WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmTrustPolicy,
-};
+use cordis_package_wasm::{WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmTrustPolicy};
 
 /// Environment-independent WAT Component Model fixture exercising `compile_file_async`,
 /// `lifecycle.init`, `lifecycle.on-event`, and `lifecycle.dispose` without requiring
 /// `cordis-package-sdk` or the `wasm32-wasip2` target.
 #[tokio::test]
 async fn e2e_wat_component_fixture_exercises_compile_file_async_init_on_event_and_dispose() {
-    const WAT: &str = r#"
+  const WAT: &str = r#"
 (component
   (core module $mem_mod
     (memory (export "memory") 1)
@@ -77,43 +75,27 @@ async fn e2e_wat_component_fixture_exercises_compile_file_async_init_on_event_an
 )
 "#;
 
-    let wasm_bytes = crate::common::parse_v2_component_wat(WAT);
-    let tmp_dir = crate::common::TempDir::new("e2e-wat");
-    let wasm_path = tmp_dir.join("wat_fixture.wasm");
-    std::fs::write(&wasm_path, &wasm_bytes).expect("write WAT component binary");
+  let wasm_bytes = crate::common::parse_v2_component_wat(WAT);
+  let tmp_dir = crate::common::TempDir::new("e2e-wat");
+  let wasm_path = tmp_dir.join("wat_fixture.wasm");
+  std::fs::write(&wasm_path, &wasm_bytes).expect("write WAT component binary");
 
-    let loader = WasmPluginLoader::with_defaults()
-        .expect("loader")
-        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
-    let compiled = loader
-        .compile_file_async(&wasm_path)
-        .await
-        .expect("compile_file_async must compile WAT Component Model fixture");
+  let loader = WasmPluginLoader::with_defaults().expect("loader").with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let compiled = loader.compile_file_async(&wasm_path).await.expect("compile_file_async must compile WAT Component Model fixture");
 
-    let observer = WasmPluginObserver::new();
-    let comp =
-        loader.into_component_with_observer(compiled, Inject::empty(), Some(observer.clone()));
+  let observer = WasmPluginObserver::new();
+  let comp = loader.into_component_with_observer(compiled, Inject::empty(), Some(observer.clone()));
 
-    let ctx = Context::new();
-    let fiber = ctx
-        .components()
-        .use_component_with(
-            comp,
-            Arc::new(WasmPluginConfig::empty()),
-            FiberOptions::default(),
-        )
-        .expect("mount WAT fixture");
-    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+  let ctx = Context::new();
+  let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).expect("mount WAT fixture");
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
 
-    let handle = observer.latest_handle().expect("plugin handle");
-    assert_eq!(handle.init_output_bytes(), b"wat-init-ok");
+  let handle = observer.latest_handle().expect("plugin handle");
+  assert_eq!(handle.init_output_bytes(), b"wat-init-ok");
 
-    let echoed = handle
-        .call_event("wat:echo", b"hello-component-model".to_vec())
-        .await
-        .expect("on-event must succeed");
-    assert_eq!(echoed, b"hello-component-model");
+  let echoed = handle.call_event("wat:echo", b"hello-component-model".to_vec()).await.expect("on-event must succeed");
+  assert_eq!(echoed, b"hello-component-model");
 
-    fiber.dispose().await.expect("dispose must succeed");
-    assert!(observer.drop_tracker().all_dropped());
+  fiber.dispose().await.expect("dispose must succeed");
+  assert!(observer.drop_tracker().all_dropped());
 }
