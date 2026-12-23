@@ -1,0 +1,1022 @@
+use cordis_integrity::{ML_DSA_65_SEED_LEN, MlDsa65Keypair, MlDsa65Signature, blake3_hash};
+use cordis_package_wasm::abi::{decode_postcard, encode_postcard};
+use cordis_package_wasm::error::WasmHostError;
+use cordis_package_wasm::manifest::{WasmManifestLimits, WasmManifestSignature, WasmPluginManifest};
+use cordis_package_wasm::signature::{
+  WASM_SIGNATURE_CONTEXT, WasmSignatureEnvelope, WasmTrustStore, manifest_signing_payload, sign_manifest_ml_dsa_65_signature_deterministic, verify_manifest_ml_dsa_65_signature,
+  verify_manifest_ml_dsa_65_signature_with_digest,
+};
+use cordis_package_wasm::wasm_policy::{FORBIDDEN_NATIVE_EXTENSIONS, find_forbidden_native_extension, is_forbidden_native_extension, is_wasm_path};
+
+#[test]
+fn decode_postcard_accepts_exact_and_unit_payloads_and_rejects_trailing_bytes() {
+  let encoded = encode_postcard(&42u32).unwrap();
+  assert_eq!(decode_postcard::<u32>(&encoded).unwrap(), 42);
+
+  let mut with_trailing = encoded.clone();
+  with_trailing.push(0x99);
+  assert!(matches!(decode_postcard::<u32>(&with_trailing), Err(WasmHostError::Postcard(postcard::Error::DeserializeBadEncoding))), "expected trailing bytes to be rejected");
+
+  // Empty payload decodes unit `()` cleanly with zero remaining bytes.
+  let unit_bytes = encode_postcard(&()).unwrap();
+  assert!(unit_bytes.is_empty());
+  decode_postcard::<()>(&unit_bytes).unwrap();
+  assert!(decode_postcard::<()>(&[0x01]).is_err(), "expected trailing byte after unit payload to be rejected");
+}
+
+#[test]
+fn detects_all_forbidden_native_extensions() {
+  for ext in FORBIDDEN_NATIVE_EXTENSIONS {
+    let p = format!("/plugins/bad{ext}");
+    assert!(is_forbidden_native_extension(&p));
+    assert_eq!(find_forbidden_native_extension(&p), Some(*ext));
+    let upper = format!("/plugins/bad{}", ext.to_ascii_uppercase());
+    assert!(is_forbidden_native_extension(&upper));
+    assert_eq!(find_forbidden_native_extension(&upper), Some(*ext));
+    let with_query = format!("/plugins/bad{ext}?v=1#frag");
+    assert!(is_forbidden_native_extension(&with_query));
+    assert!(!is_wasm_path(&p));
+  }
+}
+
+#[test]
+fn validates_wasm_paths_case_insensitively() {
+  assert!(is_wasm_path("/plugins/echo.wasm"));
+  assert!(is_wasm_path("/plugins/ECHO.WASM?v=2#main"));
+  assert!(!is_wasm_path("/plugins/readme.txt"));
+  assert!(!is_wasm_path(""));
+  assert!(!is_wasm_path(".was"));
+}
+
+#[test]
+fn envelope_sign_verify_and_postcard_roundtrip() {
+  let kp = MlDsa65Keypair::from_seed(&[0x33u8; ML_DSA_65_SEED_LEN]);
+  let wasm = b"\0asm\x01\x00\x00\x00test-module";
+  let env = WasmSignatureEnvelope::sign_deterministic(kp.secret_key(), wasm, Some("demo-plugin".to_owned())).unwrap();
+
+  let wire = env.to_postcard().unwrap();
+  let decoded = WasmSignatureEnvelope::from_postcard(&wire).unwrap();
+  assert_eq!(decoded, env);
+
+  let store = WasmTrustStore::new().with_key(kp.public_key().clone());
+  let verified = store.verify_envelope(wasm, &decoded, Some("demo-plugin")).unwrap();
+  assert_eq!(verified.digest, blake3_hash(wasm));
+  assert_eq!(verified.signer_key_id, Some(kp.public_key().key_id()));
+
+  // Expected plugin name mismatch fails with PluginNameMismatch
+  let mismatch = store.verify_envelope(wasm, &decoded, Some("other-plugin"));
+  assert!(matches!(
+      mismatch,
+      Err(WasmHostError::PluginNameMismatch {
+          ref expected,
+          actual: Some(ref actual),
+      }) if expected == "other-plugin" && actual == "demo-plugin"
+  ));
+
+  // Envelope without plugin_name fails when an expected name is enforced
+  let unnamed_env = WasmSignatureEnvelope::sign_deterministic(kp.secret_key(), wasm, None).unwrap();
+  let missing_name = store.verify_envelope(wasm, &unnamed_env, Some("demo-plugin"));
+  assert!(matches!(
+      missing_name,
+      Err(WasmHostError::PluginNameMismatch {
+          ref expected,
+          actual: None,
+      }) if expected == "demo-plugin"
+  ));
+  // Passing None allows inspection without binding check
+  assert!(store.verify_envelope(wasm, &unnamed_env, None).is_ok());
+
+  // Tampered WASM bytes fail with DigestMismatch
+  let err = store.verify_envelope(b"\0asm\x01\x00\x00\x00tampered", &decoded, None);
+  assert!(matches!(err, Err(WasmHostError::DigestMismatch { .. })));
+
+  // Untrusted key fails with UntrustedKey
+  let empty_store = WasmTrustStore::new();
+  assert!(matches!(empty_store.verify_envelope(wasm, &decoded, Some("demo-plugin")), Err(WasmHostError::UntrustedKey { .. })));
+
+  // Tampered signature fails with InvalidSignature
+  let mut bad_sig_bytes = *decoded.signature.as_bytes();
+  bad_sig_bytes[0] ^= 0xff;
+  let bad_env = WasmSignatureEnvelope { signature: MlDsa65Signature::from_bytes(bad_sig_bytes), ..decoded.clone() };
+  assert!(matches!(store.verify_envelope(wasm, &bad_env, Some("demo-plugin")), Err(WasmHostError::InvalidSignature { .. })));
+
+  // Trailing bytes rejected
+  let mut with_trailing = wire.clone();
+  with_trailing.push(0x42);
+  assert!(matches!(WasmSignatureEnvelope::from_postcard(&with_trailing), Err(WasmHostError::InvalidSignatureEnvelope { .. })));
+}
+
+#[test]
+fn trust_store_postcard_roundtrip() {
+  let kp1 = MlDsa65Keypair::from_seed(&[0x01u8; ML_DSA_65_SEED_LEN]);
+  let kp2 = MlDsa65Keypair::from_seed(&[0x02u8; ML_DSA_65_SEED_LEN]);
+  let store = WasmTrustStore::new().with_key(kp1.public_key().clone()).with_key(kp2.public_key().clone());
+  assert_eq!(store.len(), 2);
+
+  let wire = store.to_postcard().unwrap();
+  let restored = WasmTrustStore::from_postcard(&wire).unwrap();
+  assert_eq!(restored.len(), 2);
+  assert!(restored.contains(&kp1.public_key().key_id()));
+  assert!(restored.contains(&kp2.public_key().key_id()));
+
+  // Single public key postcard also decodes into a 1-key store
+  let single_wire = postcard::to_allocvec(kp1.public_key()).unwrap();
+  let single_store = WasmTrustStore::from_postcard(&single_wire).unwrap();
+  assert_eq!(single_store.len(), 1);
+  assert!(single_store.contains(&kp1.public_key().key_id()));
+}
+
+#[test]
+fn verify_manifest_ml_dsa_65_signature_accepts_only_canonical_manifest_payload_with_context() {
+  let kp = MlDsa65Keypair::from_seed(&[0x44u8; ML_DSA_65_SEED_LEN]);
+  let wasm = b"\0asm\x01\x00\x00\x00canonical-manifest-test";
+  let store = WasmTrustStore::new().with_key(kp.public_key().clone());
+  let pk_bytes = kp.public_key().to_bytes().to_vec();
+  let key_id = kp.public_key().key_id();
+
+  let manifest = WasmPluginManifest::new("alpha-plugin")
+    .with_inject(["kv", "logger"])
+    .with_allowed_events(["evt.b", "evt.a"])
+    .with_allowed_outbound_hosts(["https://api.example.com"])
+    .with_allowed_env(["APP_ENV"])
+    .with_allowed_kv_stores(["cache"])
+    .with_allowed_variables(["region"])
+    .with_fs_root("data")
+    .with_limits(WasmManifestLimits { max_memory_bytes: Some(4 * 1024 * 1024), initial_fuel: Some(500_000), ..WasmManifestLimits::default() });
+
+  // Deterministic payload is independent of HashSet insertion order.
+  let reordered_manifest = WasmPluginManifest::new("alpha-plugin")
+    .with_inject(["logger", "kv"])
+    .with_allowed_events(["evt.a", "evt.b"])
+    .with_allowed_outbound_hosts(["https://api.example.com"])
+    .with_allowed_env(["APP_ENV"])
+    .with_allowed_kv_stores(["cache"])
+    .with_allowed_variables(["region"])
+    .with_fs_root("data")
+    .with_limits(WasmManifestLimits { max_memory_bytes: Some(4 * 1024 * 1024), initial_fuel: Some(500_000), ..WasmManifestLimits::default() });
+  let digest = blake3_hash(wasm);
+  assert_eq!(manifest_signing_payload(&key_id, &digest, &manifest), manifest_signing_payload(&key_id, &digest, &reordered_manifest));
+
+  // Canonical: manifest_signing_payload with WASM_SIGNATURE_CONTEXT -> succeeds.
+  let canonical_manifest_sig = sign_manifest_ml_dsa_65_signature_deterministic(kp.secret_key(), wasm, &manifest).unwrap();
+  assert!(verify_manifest_ml_dsa_65_signature(wasm, &manifest, &canonical_manifest_sig, Some(&store)).is_ok());
+  assert!(verify_manifest_ml_dsa_65_signature(wasm, &reordered_manifest, &canonical_manifest_sig, Some(&store)).is_ok());
+
+  // Cross-manifest replay: changing name or any capability/limit grant must fail.
+  let mut renamed = manifest.clone();
+  renamed.name = "beta-plugin".to_owned();
+  assert!(verify_manifest_ml_dsa_65_signature(wasm, &renamed, &canonical_manifest_sig, Some(&store)).is_err());
+
+  let mut escalated_inject = manifest.clone();
+  escalated_inject.inject.insert("http".to_owned());
+  assert!(verify_manifest_ml_dsa_65_signature(wasm, &escalated_inject, &canonical_manifest_sig, Some(&store)).is_err());
+
+  let mut escalated_events = manifest.clone();
+  escalated_events.allowed_events.insert("evt.admin".to_owned());
+  assert!(verify_manifest_ml_dsa_65_signature(wasm, &escalated_events, &canonical_manifest_sig, Some(&store)).is_err());
+
+  let mut escalated_hosts = manifest.clone();
+  escalated_hosts.allowed_outbound_hosts.insert("https://evil.example.com".to_owned());
+  assert!(verify_manifest_ml_dsa_65_signature(wasm, &escalated_hosts, &canonical_manifest_sig, Some(&store)).is_err());
+
+  let mut escalated_env = manifest.clone();
+  escalated_env.allowed_env.insert("SECRET_KEY".to_owned());
+  assert!(verify_manifest_ml_dsa_65_signature(wasm, &escalated_env, &canonical_manifest_sig, Some(&store)).is_err());
+
+  let mut escalated_kv = manifest.clone();
+  escalated_kv.allowed_kv_stores.insert("secrets".to_owned());
+  assert!(verify_manifest_ml_dsa_65_signature(wasm, &escalated_kv, &canonical_manifest_sig, Some(&store)).is_err());
+
+  let mut escalated_vars = manifest.clone();
+  escalated_vars.allowed_variables.insert("token".to_owned());
+  assert!(verify_manifest_ml_dsa_65_signature(wasm, &escalated_vars, &canonical_manifest_sig, Some(&store)).is_err());
+
+  let mut changed_fs_root = manifest.clone();
+  changed_fs_root.fs_root = Some("other".to_owned());
+  assert!(verify_manifest_ml_dsa_65_signature(wasm, &changed_fs_root, &canonical_manifest_sig, Some(&store)).is_err());
+
+  let mut changed_limits = manifest.clone();
+  changed_limits.limits = Some(WasmManifestLimits { max_memory_bytes: Some(8 * 1024 * 1024), initial_fuel: Some(500_000), ..WasmManifestLimits::default() });
+  assert!(verify_manifest_ml_dsa_65_signature(wasm, &changed_limits, &canonical_manifest_sig, Some(&store)).is_err());
+
+  // Legacy raw BLAKE3 digest with WASM_SIGNATURE_CONTEXT -> must fail.
+  let raw_digest_sig = kp.secret_key().sign_deterministic(digest.as_bytes(), WASM_SIGNATURE_CONTEXT).unwrap();
+  let raw_digest_manifest_sig = WasmManifestSignature { algorithm: "ml-dsa-65".to_owned(), public_key: pk_bytes.clone(), signature: raw_digest_sig.as_bytes().to_vec() };
+  assert!(verify_manifest_ml_dsa_65_signature(wasm, &manifest, &raw_digest_manifest_sig, Some(&store)).is_err());
+
+  // Raw bytes with WASM_SIGNATURE_CONTEXT -> must fail.
+  let raw_ctx_sig = kp.secret_key().sign_deterministic(wasm, WASM_SIGNATURE_CONTEXT).unwrap();
+  let raw_ctx_manifest_sig = WasmManifestSignature { algorithm: "ml-dsa-65".to_owned(), public_key: pk_bytes.clone(), signature: raw_ctx_sig.as_bytes().to_vec() };
+  assert!(verify_manifest_ml_dsa_65_signature(wasm, &manifest, &raw_ctx_manifest_sig, Some(&store)).is_err());
+
+  // Canonical payload with empty context b"" -> must fail.
+  let payload = manifest_signing_payload(&key_id, &digest, &manifest);
+  let empty_ctx_sig = kp.secret_key().sign_deterministic(payload.as_bytes(), b"").unwrap();
+  let empty_ctx_manifest_sig = WasmManifestSignature { algorithm: "ml-dsa-65".to_owned(), public_key: pk_bytes, signature: empty_ctx_sig.as_bytes().to_vec() };
+  assert!(verify_manifest_ml_dsa_65_signature(wasm, &manifest, &empty_ctx_manifest_sig, Some(&store)).is_err());
+
+  // Empty trust store rejects even a valid canonical signature.
+  let empty_store = WasmTrustStore::new();
+  let err = verify_manifest_ml_dsa_65_signature(wasm, &manifest, &canonical_manifest_sig, Some(&empty_store)).unwrap_err();
+  assert!(err.contains("untrusted"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+use crate::common::TempDir;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn load_from_path_directory_loads_only_typed_trust_extensions_and_preserves_single_file() {
+  let temp = TempDir::new("trust-dir-ext-test");
+  let dir = temp.path();
+
+  let kp1 = MlDsa65Keypair::from_seed(&[0x11u8; ML_DSA_65_SEED_LEN]);
+  let kp2 = MlDsa65Keypair::from_seed(&[0x22u8; ML_DSA_65_SEED_LEN]);
+  let kp3 = MlDsa65Keypair::from_seed(&[0x33u8; ML_DSA_65_SEED_LEN]);
+
+  // Valid trust files: .pk (postcard single key), .pub (raw 1,952-byte key), .trust.postcard (bundle).
+  std::fs::write(dir.join("publisher.pk"), postcard::to_allocvec(kp1.public_key()).unwrap()).unwrap();
+  std::fs::write(dir.join("raw.pub"), kp2.public_key().to_bytes()).unwrap();
+  let bundle = WasmTrustStore::new().with_key(kp3.public_key().clone()).to_postcard().unwrap();
+  std::fs::write(dir.join("release.trust.postcard"), &bundle).unwrap();
+
+  // Non-trust files in the same directory MUST be ignored without failing directory load.
+  std::fs::write(dir.join("secret.key"), b"not-a-public-key").unwrap();
+  std::fs::write(dir.join("plugin.wasm.postcard"), b"manifest-bytes").unwrap();
+  std::fs::write(dir.join("plugin.manifest.postcard"), b"manifest-bytes").unwrap();
+  std::fs::write(dir.join("cordis.ledger.postcard"), b"ledger-bytes").unwrap();
+  std::fs::write(dir.join("misc.postcard"), b"other-postcard-bytes").unwrap();
+
+  let loaded = WasmTrustStore::load_from_path(dir).unwrap();
+  assert_eq!(loaded.len(), 3);
+  assert!(loaded.contains(&kp1.public_key().key_id()));
+  assert!(loaded.contains(&kp2.public_key().key_id()));
+  assert!(loaded.contains(&kp3.public_key().key_id()));
+
+  // Single-file loading still accepts any filename for raw 1,952-byte keys, postcard keys, and bundles.
+  let raw_custom = dir.join("custom.key");
+  std::fs::write(&raw_custom, kp2.public_key().to_bytes()).unwrap();
+  let single_raw = WasmTrustStore::load_from_path(&raw_custom).unwrap();
+  assert_eq!(single_raw.len(), 1);
+  assert!(single_raw.contains(&kp2.public_key().key_id()));
+
+  let single_bundle = WasmTrustStore::load_from_path(&dir.join("release.trust.postcard")).unwrap();
+  assert_eq!(single_bundle.len(), 1);
+  assert!(single_bundle.contains(&kp3.public_key().key_id()));
+}
+
+#[test]
+fn verify_manifest_ml_dsa_65_signature_with_digest_returns_signer_key_id_and_rejects_tamper() {
+  let kp = MlDsa65Keypair::from_seed(&[0x55u8; ML_DSA_65_SEED_LEN]);
+  let wasm = b"\0asm\x0d\x00\x01\x00single-pass-digest-payload";
+  let digest = blake3_hash(wasm);
+  let manifest = WasmPluginManifest::new("single-pass-plugin").with_inject(["logger"]).with_allowed_events(["ping"]);
+  let sig = sign_manifest_ml_dsa_65_signature_deterministic(kp.secret_key(), wasm, &manifest).unwrap();
+
+  let store = WasmTrustStore::new().with_key(kp.public_key().clone());
+  let expected_key_id = kp.public_key().key_id();
+
+  let verified_key_id = verify_manifest_ml_dsa_65_signature_with_digest(digest, &manifest, &sig, Some(&store)).unwrap();
+  assert_eq!(verified_key_id, expected_key_id);
+
+  // Backwards-compatible wrapper agrees.
+  verify_manifest_ml_dsa_65_signature(wasm, &manifest, &sig, Some(&store)).unwrap();
+
+  // Tampered precomputed digest fails verification.
+  let tampered_digest = blake3_hash(b"\0asm\x0d\x00\x01\x00tampered-payload");
+  let err = verify_manifest_ml_dsa_65_signature_with_digest(tampered_digest, &manifest, &sig, Some(&store)).unwrap_err();
+  assert!(err.contains("signature verification failed"));
+
+  // Untrusted key fails O(1) trust store check.
+  let empty_store = WasmTrustStore::new();
+  let err = verify_manifest_ml_dsa_65_signature_with_digest(digest, &manifest, &sig, Some(&empty_store)).unwrap_err();
+  assert!(err.contains("untrusted"));
+}
+
+#[test]
+fn manifest_signature_v2_binds_config_schema_rejects_strip_and_supports_v1_fallback() {
+  use cordis_integrity::Blake3Hasher;
+  use cordis_package_wasm::manifest::{WasmConfigFieldType, WasmConfigSchema};
+
+  let kp = MlDsa65Keypair::from_seed(&[0x66u8; ML_DSA_65_SEED_LEN]);
+  let wasm = b"\0asm\x0d\x00\x01\x00config-schema-signing-v2";
+  let digest = blake3_hash(wasm);
+  let key_id = kp.public_key().key_id();
+  let store = WasmTrustStore::new().with_key(kp.public_key().clone());
+
+  let schema_a = WasmConfigSchema::new().with_strict(true).with_field("zeta", WasmConfigFieldType::Int, false).with_field("alpha", WasmConfigFieldType::String, true);
+  let schema_b = WasmConfigSchema::new().with_strict(true).with_field("alpha", WasmConfigFieldType::String, true).with_field("zeta", WasmConfigFieldType::Int, false);
+
+  let manifest_a = WasmPluginManifest::new("schema-signed").with_allowed_events(["evt.a"]).with_config_schema(schema_a);
+  let manifest_b = WasmPluginManifest::new("schema-signed").with_allowed_events(["evt.a"]).with_config_schema(schema_b);
+
+  // 1. Canonical key-order independence.
+  assert_eq!(manifest_signing_payload(&key_id, &digest, &manifest_a), manifest_signing_payload(&key_id, &digest, &manifest_b));
+
+  let sig = sign_manifest_ml_dsa_65_signature_deterministic(kp.secret_key(), wasm, &manifest_a).unwrap();
+  verify_manifest_ml_dsa_65_signature(wasm, &manifest_a, &sig, Some(&store)).unwrap();
+  verify_manifest_ml_dsa_65_signature(wasm, &manifest_b, &sig, Some(&store)).unwrap();
+
+  // 2. Tampering any config_schema field (strict, type, required, extra field) fails.
+  let mut tampered_strict = manifest_a.clone();
+  tampered_strict.config_schema.as_mut().unwrap().strict = false;
+  assert!(verify_manifest_ml_dsa_65_signature(wasm, &tampered_strict, &sig, Some(&store)).is_err());
+
+  let mut tampered_type = manifest_a.clone();
+  tampered_type.config_schema.as_mut().unwrap().fields.get_mut("alpha").unwrap().field_type = WasmConfigFieldType::Any;
+  assert!(verify_manifest_ml_dsa_65_signature(wasm, &tampered_type, &sig, Some(&store)).is_err());
+
+  let mut tampered_required = manifest_a.clone();
+  tampered_required.config_schema.as_mut().unwrap().fields.get_mut("alpha").unwrap().required = false;
+  assert!(verify_manifest_ml_dsa_65_signature(wasm, &tampered_required, &sig, Some(&store)).is_err());
+
+  let mut tampered_extra = manifest_a.clone();
+  tampered_extra.config_schema.as_mut().unwrap().fields.insert("injected".to_owned(), cordis_package_wasm::WasmConfigFieldSchema::optional(WasmConfigFieldType::Any));
+  assert!(verify_manifest_ml_dsa_65_signature(wasm, &tampered_extra, &sig, Some(&store)).is_err());
+
+  // 2b. Tampering `secret` or `default` on config_schema fields invalidates verification,
+  //     and reordered object keys / normalized floats in `default` produce identical digests.
+  let mut tampered_secret = manifest_a.clone();
+  tampered_secret.config_schema.as_mut().unwrap().fields.get_mut("alpha").unwrap().secret = true;
+  assert!(verify_manifest_ml_dsa_65_signature(wasm, &tampered_secret, &sig, Some(&store)).is_err(), "flipping secret on a signed config_schema field must fail verification");
+
+  let mut tampered_injected_default = manifest_a.clone();
+  tampered_injected_default.config_schema.as_mut().unwrap().fields.get_mut("alpha").unwrap().default = Some(cordis_spec::ConfigValue::String("bypass".to_owned()));
+  assert!(verify_manifest_ml_dsa_65_signature(wasm, &tampered_injected_default, &sig, Some(&store)).is_err(), "injecting a default onto a required signed config_schema field must fail verification");
+
+  let obj_default_1 = cordis_spec::ConfigValue::object(vec![
+    ("b".to_owned(), cordis_spec::ConfigValue::Float(-0.0)),
+    ("a".to_owned(), cordis_spec::ConfigValue::Array(vec![cordis_spec::ConfigValue::Int(1), cordis_spec::ConfigValue::Bool(true)])),
+  ]);
+  let obj_default_2 = cordis_spec::ConfigValue::object(vec![
+    ("a".to_owned(), cordis_spec::ConfigValue::Array(vec![cordis_spec::ConfigValue::Int(1), cordis_spec::ConfigValue::Bool(true)])),
+    ("b".to_owned(), cordis_spec::ConfigValue::Float(0.0)),
+  ]);
+  let mut schema_nested_1 = WasmConfigSchema::new();
+  schema_nested_1.fields.insert("nested".to_owned(), cordis_package_wasm::WasmConfigFieldSchema::required(WasmConfigFieldType::Object).with_secret(true).with_default(obj_default_1));
+  let mut schema_nested_2 = WasmConfigSchema::new();
+  schema_nested_2.fields.insert("nested".to_owned(), cordis_package_wasm::WasmConfigFieldSchema::required(WasmConfigFieldType::Object).with_secret(true).with_default(obj_default_2));
+  let manifest_nested_1 = WasmPluginManifest::new("nested-default").with_config_schema(schema_nested_1);
+  let manifest_nested_2 = WasmPluginManifest::new("nested-default").with_config_schema(schema_nested_2);
+  assert_eq!(
+    manifest_signing_payload(&key_id, &digest, &manifest_nested_1),
+    manifest_signing_payload(&key_id, &digest, &manifest_nested_2),
+    "reordered object keys and -0.0/0.0 defaults must hash identically"
+  );
+  let nested_sig = sign_manifest_ml_dsa_65_signature_deterministic(kp.secret_key(), wasm, &manifest_nested_1).unwrap();
+  verify_manifest_ml_dsa_65_signature(wasm, &manifest_nested_2, &nested_sig, Some(&store)).expect("reordered object keys in default must verify");
+
+  let mut tampered_nested = manifest_nested_1.clone();
+  tampered_nested.config_schema.as_mut().unwrap().fields.get_mut("nested").unwrap().default = Some(cordis_spec::ConfigValue::object(vec![
+    ("b".to_owned(), cordis_spec::ConfigValue::Float(0.0)),
+    ("a".to_owned(), cordis_spec::ConfigValue::Array(vec![cordis_spec::ConfigValue::Int(2), cordis_spec::ConfigValue::Bool(true)])),
+  ]));
+  assert!(verify_manifest_ml_dsa_65_signature(wasm, &tampered_nested, &nested_sig, Some(&store)).is_err(), "mutating nested default value must fail verification");
+
+  // 3. Stripping config_schema from a v2-signed manifest fails BOTH v2 and v1 verification.
+  let mut stripped = manifest_a.clone();
+  stripped.config_schema = None;
+  assert!(verify_manifest_ml_dsa_65_signature(wasm, &stripped, &sig, Some(&store)).is_err(), "stripping config_schema from a v2-signed manifest must fail verification");
+
+  // 4. Legacy v1-signed manifest is rejected (only canonical v2 postcard payloads are accepted).
+  let legacy_manifest = WasmPluginManifest::new("legacy-v1");
+  let mut v1_hasher = Blake3Hasher::new();
+  v1_hasher.update(b"cordis:wasm:manifest-sig:v1\0").update(key_id.as_bytes()).update(digest.as_bytes()).update_len_prefixed(legacy_manifest.name.as_bytes());
+  for _ in 0..6 {
+    v1_hasher.update(&0u64.to_le_bytes());
+  }
+  v1_hasher.update(&[0u8, 0u8, 0u8, 0u8]);
+  let v1_payload = v1_hasher.finalize();
+  let v1_raw_sig = kp.secret_key().sign_deterministic(v1_payload.as_bytes(), WASM_SIGNATURE_CONTEXT).unwrap();
+  let v1_manifest_sig = WasmManifestSignature { algorithm: "ml-dsa-65".to_owned(), public_key: kp.public_key().to_bytes().to_vec(), signature: v1_raw_sig.as_bytes().to_vec() };
+  assert!(verify_manifest_ml_dsa_65_signature(wasm, &legacy_manifest, &v1_manifest_sig, Some(&store)).is_err(), "legacy v1 signature must be rejected");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod host_abi_and_ledger {
+  use crate::common::{self, TempDir};
+  use cordis_core::{Context, FiberOptions, FiberState, Inject};
+  use cordis_integrity::{MlDsa65Keypair, blake3_hash};
+  use cordis_package_wasm::{
+    WasmHostError, WasmManifestSignature, WasmPluginAbiVersion, WasmPluginConfig, WasmPluginLoader, WasmPluginManifest, WasmSignatureEnvelope, WasmTrustPolicy, WasmTrustStore, encode_postcard,
+    ml_dsa_65_signature_verifier, sign_manifest_ml_dsa_65_signature,
+  };
+  use serde::{Deserialize, Serialize};
+  use std::sync::Arc;
+
+  fn v1_byte_bus_component_wat(host_import: &str) -> String {
+    let lifts = common::GUEST_LIFTS_AND_EXPORT_WAT;
+    format!(
+      r#"
+(component
+  (import "{host_import}" (instance $host
+    (export "emit" (func (param "topic" string) (param "payload" (list u8)) (result u32)))
+    (export "subscribe" (func (param "topic" string) (result (result (error string)))))
+  ))
+
+  (core module $mem_mod
+    (memory (export "memory") 1)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
+      (local $ptr i32) (local $mask i32)
+      (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
+      (local.get $ptr)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $memory))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+
+  (core module $impl_mod
+    (import "env" "memory" (memory 1))
+    (func (export "apply") (param i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "dispose"))
+  )
+
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance (export "memory" (memory $memory))))
+  ))
+
+  {lifts}
+)
+"#
+    )
+  }
+
+  /// Legacy `cordis:plugin/lifecycle@0.2.0` component WAT that must be rejected.
+  fn legacy_lifecycle_component_wat(version: &str) -> String {
+    format!(
+      r#"
+(component
+  (core module $impl_mod
+    (memory (export "memory") 1)
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 4096))
+    (func (export "init") (param i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "dispose") (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+  )
+  (core instance $impl_inst (instantiate $impl_mod))
+  (alias core export $impl_inst "memory" (core memory $memory))
+  (alias core export $impl_inst "realloc" (core func $realloc))
+  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_dispose (result (result (error string)))
+    (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
+  )
+  (instance $lifecycle_inst
+    (export "init" (func $lifted_init))
+    (export "dispose" (func $lifted_dispose))
+  )
+  (export "cordis:plugin/lifecycle@{version}" (instance $lifecycle_inst))
+)
+"#
+    )
+  }
+
+  #[tokio::test]
+  async fn loader_accepts_v1_byte_bus_and_rejects_legacy_or_mismatched_abis() {
+    let loader = WasmPluginLoader::with_defaults().expect("loader").with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+
+    // 1. Legacy 0.1.0 and 0.2.0 components MUST be rejected.
+    for version in ["0.1.0", "0.2.0"] {
+      let legacy = wat::parse_str(legacy_lifecycle_component_wat(version)).expect("legacy WAT");
+      let err = loader.compile_bytes_async(format!("legacy-{version}"), legacy).await.err().expect("legacy component must be rejected");
+      assert!(err.to_string().contains("cordis:plugin/guest@1.0.0"), "expected guest@1.0.0 requirement error for {version}, got: {err}");
+    }
+
+    // 2. Valid 1.0.0 component (imports cordis:plugin/host@1.0.0) compiles cleanly.
+    let valid = wat::parse_str(v1_byte_bus_component_wat("cordis:plugin/host@1.0.0")).expect("valid 1.0.0 WAT");
+    let compiled = loader.compile_bytes_async("valid-v1", valid).await.expect("valid 1.0.0 component must compile");
+    assert_eq!(compiled.abi_version(), WasmPluginAbiVersion::V1_0_0);
+
+    // 3. Mismatched 1.0.0 component importing legacy cordis:plugin/events@0.2.0 MUST be rejected.
+    let mismatched = wat::parse_str(v1_byte_bus_component_wat("cordis:plugin/events@0.2.0")).expect("mismatched WAT");
+    let err = loader.compile_bytes_async("mismatched-v1", mismatched).await.err().expect("component importing unknown host interface must fail pre-instantiation");
+    let msg = err.to_string();
+    assert!(msg.contains("cordis:plugin/events@0.2.0") || msg.contains("import") || msg.contains("ABI"), "expected clear import/ABI error, got: {msg}");
+  }
+
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+  struct RevTag {
+    rev: u32,
+  }
+
+  fn build_plugin(rev: u32) -> Vec<u8> {
+    common::build_static_plugin_wasm(&encode_postcard(&RevTag { rev }).unwrap(), &[])
+  }
+
+  fn sign_manifest_inline(kp: &MlDsa65Keypair, wasm_bytes: &[u8], manifest: &WasmPluginManifest) -> WasmManifestSignature {
+    sign_manifest_ml_dsa_65_signature(kp.secret_key(), wasm_bytes, manifest).unwrap()
+  }
+
+  #[tokio::test]
+  async fn strict_policy_accepts_valid_signed_wasm_and_rejects_unsigned_tampered_and_untrusted() {
+    let dir = TempDir::new("strict");
+    let wasm_bytes = build_plugin(1);
+    let wasm_path = dir.path().join("signed.wasm");
+    let sig_path = WasmSignatureEnvelope::sidecar_path_for(&wasm_path);
+    std::fs::write(&wasm_path, &wasm_bytes).unwrap();
+
+    let trusted_kp = MlDsa65Keypair::generate().unwrap();
+    let untrusted_kp = MlDsa65Keypair::generate().unwrap();
+    let mut store = WasmTrustStore::new();
+    let trusted_key_id = store.insert(trusted_kp.public_key().clone()).unwrap();
+
+    let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_store(store);
+    assert_eq!(loader.trust_policy(), WasmTrustPolicy::Strict);
+
+    // 1. Missing .wasm.sig -> MissingSignature + ledger rejection recorded.
+    let err = loader.compile_file_async(&wasm_path).await.err().unwrap();
+    assert!(matches!(err, WasmHostError::MissingSignature { .. }), "expected MissingSignature, got: {err:?}");
+    assert!(loader.verify_ledger().is_ok());
+    let snap = loader.ledger_snapshot();
+    assert_eq!(snap.len(), 1);
+    assert_eq!(snap.entries()[0].kind, "wasm.rejected");
+
+    // 2. Unsigned in-memory bytes -> UnsignedPluginRejected.
+    let err = loader.compile_bytes_async("inline-unsigned", wasm_bytes.clone()).await.err().unwrap();
+    assert!(matches!(err, WasmHostError::UnsignedPluginRejected { .. }));
+
+    // 3. Valid detached ML-DSA-65 signature -> succeeds + BLAKE3 cache hit.
+    let envelope = WasmSignatureEnvelope::sign(trusted_kp.secret_key(), &wasm_bytes, Some("signed".to_owned())).unwrap();
+    std::fs::write(&sig_path, envelope.to_postcard().unwrap()).unwrap();
+
+    let compiled1 = loader.compile_file_async(&wasm_path).await.unwrap();
+    assert_eq!(compiled1.digest(), blake3_hash(&wasm_bytes));
+    assert_eq!(compiled1.signer_key_id(), Some(trusted_key_id));
+    assert_eq!(loader.cached_component_count(), 1);
+
+    let compiled2 = loader.compile_file_async(&wasm_path).await.unwrap();
+    assert_eq!(compiled2.digest(), compiled1.digest());
+    assert_eq!(compiled2.signer_key_id(), Some(trusted_key_id));
+    assert_eq!(loader.cached_component_count(), 1);
+
+    // 4. Signed with an untrusted key -> UntrustedKey.
+    let untrusted_env = WasmSignatureEnvelope::sign(untrusted_kp.secret_key(), &wasm_bytes, Some("signed".to_owned())).unwrap();
+    std::fs::write(&sig_path, untrusted_env.to_postcard().unwrap()).unwrap();
+    let err = loader.compile_file_async(&wasm_path).await.err().unwrap();
+    assert!(matches!(err, WasmHostError::UntrustedKey { .. }), "expected UntrustedKey, got: {err:?}");
+
+    // 5. Tampered .wasm bytes with original signature -> DigestMismatch.
+    std::fs::write(&sig_path, envelope.to_postcard().unwrap()).unwrap();
+    let mut tampered = wasm_bytes.clone();
+    tampered.push(0x00);
+    std::fs::write(&wasm_path, &tampered).unwrap();
+    let err = loader.compile_file_async(&wasm_path).await.err().unwrap();
+    assert!(matches!(err, WasmHostError::DigestMismatch { .. }), "expected DigestMismatch, got: {err:?}");
+
+    // 6. Corrupted .wasm.sig postcard bytes -> InvalidSignatureEnvelope.
+    std::fs::write(&wasm_path, &wasm_bytes).unwrap();
+    std::fs::write(&sig_path, b"not-valid-postcard-envelope").unwrap();
+    let err = loader.compile_file_async(&wasm_path).await.err().unwrap();
+    assert!(matches!(err, WasmHostError::InvalidSignatureEnvelope { .. }), "expected InvalidSignatureEnvelope, got: {err:?}");
+
+    // 7. Tampered signature bytes inside valid envelope -> InvalidSignature.
+    let mut bad_env = envelope.clone();
+    let mut sig_bytes = *bad_env.signature.as_bytes();
+    sig_bytes[0] ^= 0xff;
+    bad_env.signature = cordis_integrity::MlDsa65Signature::from_bytes(sig_bytes);
+    std::fs::write(&sig_path, bad_env.to_postcard().unwrap()).unwrap();
+    let err = loader.compile_file_async(&wasm_path).await.err().unwrap();
+    assert!(matches!(err, WasmHostError::InvalidSignature { .. }), "expected InvalidSignature, got: {err:?}");
+
+    assert!(loader.verify_ledger().is_ok());
+    assert!(loader.ledger_snapshot().len() >= 6);
+  }
+
+  #[tokio::test]
+  async fn allow_unsigned_opt_out_and_manifest_blake3_pin_and_ledger_lifecycle() {
+    let wasm_v1 = build_plugin(1);
+    let wasm_v2 = build_plugin(2);
+    let digest_v1 = blake3_hash(&wasm_v1);
+
+    let kp = MlDsa65Keypair::generate().unwrap();
+    let mut store = WasmTrustStore::new();
+    store.insert(kp.public_key().clone()).unwrap();
+
+    let dev_loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+
+    let pinned_manifest = WasmPluginManifest::new("pinned-plugin").with_expected_blake3(digest_v1.to_hex());
+    let compiled_v1 = dev_loader.compile_bytes_with_manifest_async(&pinned_manifest, wasm_v1.clone()).await.unwrap();
+    assert_eq!(compiled_v1.digest(), digest_v1);
+
+    let err = dev_loader.compile_bytes_with_manifest_async(&pinned_manifest, wasm_v2).await.err().unwrap();
+    assert!(matches!(err, WasmHostError::DigestMismatch { .. }), "expected DigestMismatch, got: {err:?}");
+
+    let ctx = Context::new();
+    let comp_v1 = dev_loader.into_component(compiled_v1, Inject::empty());
+    let fiber = ctx.components().use_component_with(comp_v1, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+    fiber.settle().await;
+    assert_eq!(fiber.state(), FiberState::Active);
+
+    let _ = fiber.dispose().await;
+    assert!(dev_loader.verify_ledger().is_ok());
+    let kinds: Vec<String> = dev_loader.ledger_snapshot().entries().iter().map(|e| e.kind.clone()).collect();
+    assert!(kinds.iter().any(|k| k == "wasm.load.unsigned"));
+    assert!(kinds.iter().any(|k| k == "wasm.rejected"));
+    assert!(kinds.iter().any(|k| k == "wasm.unload"));
+
+    let strict_loader = WasmPluginLoader::with_defaults().unwrap().with_trust_store(store.clone()).with_signature_verifier(ml_dsa_65_signature_verifier(Arc::new(store)));
+    let env_v1 = WasmSignatureEnvelope::sign(kp.secret_key(), &wasm_v1, Some("signed-async".to_owned())).unwrap();
+    let compiled_signed = strict_loader.compile_signed_bytes_async("signed-async", wasm_v1, env_v1).await.unwrap();
+    assert_eq!(compiled_signed.digest(), digest_v1);
+    assert!(strict_loader.verify_ledger().is_ok());
+  }
+
+  #[tokio::test]
+  async fn compile_file_with_manifest_async_validation_sidecar_and_name_fallback() {
+    let dir = TempDir::new("manifest-file");
+    let wasm_bytes = build_plugin(10);
+    let digest = blake3_hash(&wasm_bytes);
+    let wasm_path = dir.path().join("stem-fallback.wasm");
+    let sig_path = WasmSignatureEnvelope::sidecar_path_for(&wasm_path);
+    std::fs::write(&wasm_path, &wasm_bytes).unwrap();
+
+    let kp = MlDsa65Keypair::generate().unwrap();
+    let expected_key_id = kp.public_key().key_id();
+    let mut store = WasmTrustStore::new();
+    store.insert(kp.public_key().clone()).unwrap();
+
+    let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_store(store);
+    let blank_name_manifest = WasmPluginManifest::new("   ").with_expected_blake3(digest.to_hex());
+
+    let txt_path = dir.path().join("not-wasm.txt");
+    std::fs::write(&txt_path, &wasm_bytes).unwrap();
+    assert!(matches!(loader.compile_file_with_manifest_async(&txt_path, &blank_name_manifest).await, Err(WasmHostError::InvalidArtifact { .. })));
+
+    let native_path = dir.path().join("addon.node");
+    std::fs::write(&native_path, b"fake-native").unwrap();
+    assert!(matches!(loader.compile_file_with_manifest_async(&native_path, &blank_name_manifest).await, Err(WasmHostError::NativeAddonForbidden { .. })));
+
+    let bad_magic_path = dir.path().join("bad-magic.wasm");
+    std::fs::write(&bad_magic_path, b"not-a-wasm-header").unwrap();
+    assert!(matches!(loader.compile_file_with_manifest_async(&bad_magic_path, &blank_name_manifest).await, Err(WasmHostError::InvalidArtifact { .. })));
+
+    let wrong_digest = blake3_hash(&build_plugin(99));
+    let wrong_pin_manifest = WasmPluginManifest::new("wrong-pin").with_expected_blake3(wrong_digest.to_hex());
+    assert!(matches!(loader.compile_file_with_manifest_async(&wasm_path, &wrong_pin_manifest).await, Err(WasmHostError::DigestMismatch { .. })));
+
+    let before_missing = loader.ledger_snapshot().len();
+    assert!(matches!(loader.compile_file_with_manifest_async(&wasm_path, &blank_name_manifest).await, Err(WasmHostError::MissingSignature { .. })));
+    assert_eq!(loader.ledger_snapshot().len(), before_missing + 1);
+
+    std::fs::write(&sig_path, b"corrupt-postcard-bytes").unwrap();
+    let before_corrupt = loader.ledger_snapshot().len();
+    assert!(matches!(loader.compile_file_with_manifest_async(&wasm_path, &blank_name_manifest).await, Err(WasmHostError::InvalidSignatureEnvelope { .. })));
+    assert_eq!(loader.ledger_snapshot().len(), before_corrupt + 1);
+
+    let envelope = WasmSignatureEnvelope::sign(kp.secret_key(), &wasm_bytes, Some("stem-fallback".to_owned())).unwrap();
+    std::fs::write(&sig_path, envelope.to_postcard().unwrap()).unwrap();
+
+    let compiled_async = loader.compile_file_with_manifest_async(&wasm_path, &blank_name_manifest).await.unwrap();
+    assert_eq!(compiled_async.name(), "stem-fallback");
+    assert_eq!(compiled_async.digest(), digest);
+    assert_eq!(compiled_async.signer_key_id(), Some(expected_key_id));
+
+    std::fs::remove_file(&sig_path).unwrap();
+    let inline_base = WasmPluginManifest::new("").with_expected_blake3(digest.to_hex());
+    let inline_sig = sign_manifest_inline(&kp, &wasm_bytes, &inline_base);
+    let inline_signed_manifest = inline_base.with_signature(inline_sig);
+
+    let compiled_inline = loader.compile_file_with_manifest_async(&wasm_path, &inline_signed_manifest).await.unwrap();
+    assert_eq!(compiled_inline.name(), "stem-fallback");
+    assert_eq!(compiled_inline.signer_key_id(), Some(expected_key_id));
+
+    assert!(loader.verify_ledger().is_ok());
+  }
+
+  #[tokio::test]
+  async fn compile_bytes_with_manifest_async_strict_rejection_name_fallback_and_signer_key() {
+    let wasm_bytes = build_plugin(20);
+    let digest = blake3_hash(&wasm_bytes);
+
+    let kp = MlDsa65Keypair::generate().unwrap();
+    let expected_key_id = kp.public_key().key_id();
+    let mut store = WasmTrustStore::new();
+    store.insert(kp.public_key().clone()).unwrap();
+
+    let strict_loader = WasmPluginLoader::with_defaults().unwrap().with_trust_store(store);
+
+    let unsigned_blank_manifest = WasmPluginManifest::new("  ").with_expected_blake3(digest.to_hex());
+    let err = strict_loader.compile_bytes_with_manifest_async(&unsigned_blank_manifest, wasm_bytes.clone()).await.err().unwrap();
+    assert!(matches!(err, WasmHostError::UnsignedPluginRejected { ref plugin_name } if plugin_name == "wasm-plugin"));
+
+    let signed_blank_base = WasmPluginManifest::new("").with_expected_blake3(digest.to_hex());
+    let signed_blank_sig = sign_manifest_inline(&kp, &wasm_bytes, &signed_blank_base);
+    let signed_blank_manifest = signed_blank_base.with_signature(signed_blank_sig);
+    let compiled = strict_loader.compile_bytes_with_manifest_async(&signed_blank_manifest, wasm_bytes.clone()).await.unwrap();
+    assert_eq!(compiled.name(), "wasm-plugin");
+    assert_eq!(compiled.digest(), digest);
+    assert_eq!(compiled.signer_key_id(), Some(expected_key_id));
+
+    let dev_loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let compiled_dev = dev_loader.compile_bytes_with_manifest_async(&unsigned_blank_manifest, wasm_bytes).await.unwrap();
+    assert_eq!(compiled_dev.name(), "wasm-plugin");
+    assert_eq!(compiled_dev.digest(), digest);
+    assert_eq!(compiled_dev.signer_key_id(), None);
+  }
+
+  #[tokio::test]
+  async fn compile_signed_bytes_enforces_plugin_name_binding_and_records_ledger_rejection() {
+    let wasm_bytes = build_plugin(30);
+    let kp = MlDsa65Keypair::generate().unwrap();
+    let store = WasmTrustStore::new().with_key(kp.public_key().clone());
+    let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_store(store);
+
+    let env_a = WasmSignatureEnvelope::sign(kp.secret_key(), &wasm_bytes, Some("plugin-a".to_owned())).unwrap();
+    assert!(loader.compile_signed_bytes_async("plugin-a", wasm_bytes.clone(), env_a.clone()).await.is_ok());
+
+    let before = loader.ledger_snapshot().len();
+    let async_err = loader.compile_signed_bytes_async("plugin-b", wasm_bytes.clone(), env_a).await.err().expect("mismatched plugin name must fail");
+    assert!(matches!(async_err, WasmHostError::PluginNameMismatch { ref expected, actual: Some(ref actual) } if expected == "plugin-b" && actual == "plugin-a"));
+    assert!(async_err.to_string().contains("plugin-b"));
+    assert!(async_err.to_string().contains("plugin-a"));
+
+    let unnamed_env = WasmSignatureEnvelope::sign(kp.secret_key(), &wasm_bytes, None).unwrap();
+    let unnamed_err = loader.compile_signed_bytes_async("plugin-a", wasm_bytes, unnamed_env).await.err().expect("missing plugin_name must fail");
+    assert!(matches!(unnamed_err, WasmHostError::PluginNameMismatch { ref expected, actual: None } if expected == "plugin-a"));
+
+    let snap = loader.ledger_snapshot();
+    assert_eq!(snap.len(), before + 2);
+    for entry in &snap.entries()[before..] {
+      assert_eq!(entry.kind, "wasm.rejected");
+    }
+    assert!(loader.verify_ledger().is_ok());
+  }
+
+  #[tokio::test]
+  async fn manifest_signature_requires_trusted_key_even_under_allow_unsigned() {
+    let dir = TempDir::new("allow-unsigned-manifest-sig");
+    let wasm_bytes = build_plugin(40);
+    let wasm_path = dir.path().join("pinned.wasm");
+    std::fs::write(&wasm_path, &wasm_bytes).unwrap();
+
+    let kp = MlDsa65Keypair::generate().unwrap();
+    let pinned_base = WasmPluginManifest::new("pinned");
+    let pinned_sig = sign_manifest_inline(&kp, &wasm_bytes, &pinned_base);
+    let signed_manifest = pinned_base.with_signature(pinned_sig);
+
+    let dev_loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+
+    let bytes_err = dev_loader.compile_bytes_with_manifest_async(&signed_manifest, wasm_bytes).await.err().unwrap();
+    assert!(matches!(bytes_err, WasmHostError::IntegrityMismatch { ref reason, .. } if reason.contains("untrusted")));
+
+    let file_err = dev_loader.compile_file_with_manifest_async(&wasm_path, &signed_manifest).await.err().unwrap();
+    assert!(matches!(file_err, WasmHostError::IntegrityMismatch { ref reason, .. } if reason.contains("untrusted")));
+    assert!(dev_loader.verify_ledger().is_ok());
+  }
+
+  #[tokio::test]
+  async fn inline_manifest_signature_rejects_cross_manifest_replay() {
+    let dir = TempDir::new("cross-manifest-replay");
+    let wasm_bytes = build_plugin(55);
+    let wasm_path = dir.path().join("plugin.wasm");
+    std::fs::write(&wasm_path, &wasm_bytes).unwrap();
+
+    let kp = MlDsa65Keypair::generate().unwrap();
+    let store = WasmTrustStore::new().with_key(kp.public_key().clone());
+    let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_store(store);
+
+    let base = WasmPluginManifest::new("least-priv").with_inject(["logger"]).with_allowed_events(["status.ping"]).with_fs_root("sandbox");
+    let sig = sign_manifest_inline(&kp, &wasm_bytes, &base);
+    let signed = base.with_signature(sig);
+
+    loader.compile_bytes_with_manifest_async(&signed, wasm_bytes.clone()).await.expect("valid inline manifest signature must succeed");
+    loader.compile_file_with_manifest_async(&wasm_path, &signed).await.expect("valid inline manifest signature must succeed from file");
+
+    let mut renamed = signed.clone();
+    renamed.name = "admin-plugin".to_owned();
+    assert!(matches!(loader.compile_bytes_with_manifest_async(&renamed, wasm_bytes.clone()).await, Err(WasmHostError::IntegrityMismatch { .. })));
+    assert!(matches!(loader.compile_file_with_manifest_async(&wasm_path, &renamed).await, Err(WasmHostError::IntegrityMismatch { .. })));
+
+    let mut escalated = signed.clone();
+    escalated.allowed_env.insert("AWS_SECRET_ACCESS_KEY".to_owned());
+    assert!(matches!(loader.compile_bytes_with_manifest_async(&escalated, wasm_bytes).await, Err(WasmHostError::IntegrityMismatch { .. })));
+    assert!(matches!(loader.compile_file_with_manifest_async(&wasm_path, &escalated).await, Err(WasmHostError::IntegrityMismatch { .. })));
+    assert!(loader.verify_ledger().is_ok());
+  }
+
+  #[tokio::test]
+  async fn v1_0_0_strict_ml_dsa_65_signature_blake3_pin_and_ledger_verification() {
+    let src_path = common::compiled_e2e_guest_wasm();
+    let wasm_bytes = std::fs::read(&src_path).expect("read compiled e2e component");
+    let digest = blake3_hash(&wasm_bytes);
+
+    let dir = TempDir::new("v1-0-0-strict");
+    let wasm_path = dir.path().join("e2e_v1.wasm");
+    let sig_path = WasmSignatureEnvelope::sidecar_path_for(&wasm_path);
+    std::fs::write(&wasm_path, &wasm_bytes).unwrap();
+
+    let trusted_kp = MlDsa65Keypair::generate().unwrap();
+    let untrusted_kp = MlDsa65Keypair::generate().unwrap();
+    let mut store = WasmTrustStore::new();
+    let trusted_key_id = store.insert(trusted_kp.public_key().clone()).unwrap();
+
+    let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_store(store);
+    assert_eq!(loader.trust_policy(), WasmTrustPolicy::Strict);
+
+    let err = loader.compile_file_async(&wasm_path).await.err().unwrap();
+    assert!(matches!(err, WasmHostError::MissingSignature { .. }));
+
+    let envelope = WasmSignatureEnvelope::sign(trusted_kp.secret_key(), &wasm_bytes, Some("e2e_v1".to_owned())).unwrap();
+    std::fs::write(&sig_path, envelope.to_postcard().unwrap()).unwrap();
+
+    let pinned_base = WasmPluginManifest::new("e2e_v1").with_expected_blake3(digest.to_hex());
+    let pinned_sig = sign_manifest_inline(&trusted_kp, &wasm_bytes, &pinned_base);
+    let pinned_manifest = pinned_base.with_signature(pinned_sig);
+    let compiled = loader.compile_file_with_manifest_async(&wasm_path, &pinned_manifest).await.expect("signed & BLAKE3-pinned 1.0.0 component must load");
+    assert_eq!(compiled.abi_version(), WasmPluginAbiVersion::V1_0_0);
+    assert_eq!(compiled.digest(), digest);
+    assert_eq!(compiled.signer_key_id(), Some(trusted_key_id));
+
+    let wrong_pin = WasmPluginManifest::new("e2e_v1").with_expected_blake3("0".repeat(64));
+    let pin_err = loader.compile_file_with_manifest_async(&wasm_path, &wrong_pin).await.err().unwrap();
+    assert!(matches!(pin_err, WasmHostError::DigestMismatch { .. }));
+
+    let untrusted_env = WasmSignatureEnvelope::sign(untrusted_kp.secret_key(), &wasm_bytes, Some("e2e_v1".to_owned())).unwrap();
+    std::fs::write(&sig_path, untrusted_env.to_postcard().unwrap()).unwrap();
+    let untrusted_err = loader.compile_file_async(&wasm_path).await.err().unwrap();
+    assert!(matches!(untrusted_err, WasmHostError::UntrustedKey { .. }));
+
+    std::fs::write(&sig_path, envelope.to_postcard().unwrap()).unwrap();
+    let mut tampered = wasm_bytes.clone();
+    tampered.push(0x00);
+    std::fs::write(&wasm_path, &tampered).unwrap();
+    let tamper_err = loader.compile_file_async(&wasm_path).await.err().unwrap();
+    assert!(matches!(tamper_err, WasmHostError::DigestMismatch { .. }));
+
+    assert!(loader.verify_ledger().is_ok());
+    assert!(loader.ledger_snapshot().len() >= 4);
+  }
+
+  #[tokio::test]
+  async fn strict_manifest_file_compilation_verifies_sidecar_binding_missing_and_skip_if_digest() {
+    let dir = TempDir::new("manifest-sidecar-strict");
+    let wasm_bytes = build_plugin(77);
+    let digest = blake3_hash(&wasm_bytes);
+    let wasm_path = dir.path().join("plugin.wasm");
+    let sig_path = WasmSignatureEnvelope::sidecar_path_for(&wasm_path);
+    std::fs::write(&wasm_path, &wasm_bytes).unwrap();
+
+    let kp = MlDsa65Keypair::generate().unwrap();
+    let expected_key_id = kp.public_key().key_id();
+    let loader = WasmPluginLoader::with_defaults().unwrap().with_trusted_key(kp.public_key().clone()).with_module_root(dir.path());
+    assert_eq!(loader.trust_policy(), WasmTrustPolicy::Strict);
+
+    let manifest = WasmPluginManifest::new("my-plugin");
+
+    assert!(matches!(loader.compile_file_with_manifest_async(&wasm_path, &manifest).await, Err(WasmHostError::MissingSignature { .. })));
+
+    let unbound_env = WasmSignatureEnvelope::sign(kp.secret_key(), &wasm_bytes, None).unwrap();
+    std::fs::write(&sig_path, unbound_env.to_postcard().unwrap()).unwrap();
+    assert!(matches!(
+      loader.compile_file_with_manifest_async(&wasm_path, &manifest).await,
+      Err(WasmHostError::PluginNameMismatch { ref expected, actual: None }) if expected == "my-plugin"
+    ));
+
+    let bound_env = WasmSignatureEnvelope::sign(kp.secret_key(), &wasm_bytes, Some("my-plugin".to_owned())).unwrap();
+    std::fs::write(&sig_path, bound_env.to_postcard().unwrap()).unwrap();
+
+    let compiled_async = loader.compile_file_with_manifest_async(&wasm_path, &manifest).await.expect("valid bound sidecar must compile");
+    assert_eq!(compiled_async.name(), "my-plugin");
+    assert_eq!(compiled_async.digest(), digest);
+    assert_eq!(compiled_async.signer_key_id(), Some(expected_key_id));
+
+    let skipped = loader.compile_file_with_manifest_if_changed_async(&wasm_path, &manifest, Some(digest)).await.expect("valid unchanged sidecar must skip");
+    assert!(skipped.is_none());
+
+    let revoked_loader = WasmPluginLoader::with_defaults().unwrap().with_module_root(dir.path());
+    assert!(matches!(revoked_loader.compile_file_with_manifest_if_changed_async(&wasm_path, &manifest, Some(digest)).await, Err(WasmHostError::UntrustedKey { .. })));
+
+    let mut tampered_env = bound_env.clone();
+    let mut sig_bytes = *tampered_env.signature.as_bytes();
+    sig_bytes[0] ^= 0xff;
+    tampered_env.signature = cordis_integrity::MlDsa65Signature::from_bytes(sig_bytes);
+    std::fs::write(&sig_path, tampered_env.to_postcard().unwrap()).unwrap();
+    assert!(matches!(loader.compile_file_with_manifest_if_changed_async(&wasm_path, &manifest, Some(digest)).await, Err(WasmHostError::InvalidSignature { .. })));
+
+    assert!(matches!(loader.compile_bytes_with_manifest_async(&manifest, wasm_bytes).await, Err(WasmHostError::UnsignedPluginRejected { .. })));
+    assert!(loader.verify_ledger().is_ok());
+    assert!(revoked_loader.verify_ledger().is_ok());
+  }
+
+  #[tokio::test]
+  async fn into_component_with_manifest_enforces_expected_blake3_and_records_rejection() {
+    let wasm_v1 = build_plugin(81);
+    let wasm_v2 = build_plugin(82);
+    let digest_v1 = blake3_hash(&wasm_v1);
+    let digest_v2 = blake3_hash(&wasm_v2);
+
+    let kp = MlDsa65Keypair::generate().unwrap();
+    let strict_loader = WasmPluginLoader::with_defaults().unwrap().with_trusted_key(kp.public_key().clone());
+    let env_v1 = WasmSignatureEnvelope::sign(kp.secret_key(), &wasm_v1, Some("pin-test".to_owned())).unwrap();
+    let compiled_v1 = strict_loader.compile_signed_bytes_async("pin-test", wasm_v1.clone(), env_v1).await.unwrap();
+
+    let bad_pin_base = WasmPluginManifest::new("pin-test").with_expected_blake3(digest_v2.to_hex());
+    let bad_pin_sig = sign_manifest_inline(&kp, &wasm_v1, &bad_pin_base);
+    let bad_pin_manifest = bad_pin_base.with_signature(bad_pin_sig);
+
+    let before = strict_loader.ledger_len();
+    let err = strict_loader.into_component_with_manifest(compiled_v1.clone(), &bad_pin_manifest, None).err().expect("mismatched expected_blake3 must fail");
+    assert!(matches!(err, WasmHostError::DigestMismatch { expected, actual } if expected == digest_v2 && actual == digest_v1), "expected DigestMismatch, got: {err:?}");
+    let snap = strict_loader.ledger_snapshot();
+    assert_eq!(snap.len(), before + 1);
+    assert_eq!(snap.entries()[before].kind, "wasm.rejected");
+    assert!(strict_loader.verify_ledger().is_ok());
+
+    // AllowUnsigned also enforces expected_blake3 pinning.
+    let dev_loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let compiled_dev = dev_loader.compile_bytes_async("pin-dev", wasm_v1).await.unwrap();
+    let dev_bad_manifest = WasmPluginManifest::new("pin-dev").with_expected_blake3(digest_v2.to_hex());
+    let dev_before = dev_loader.ledger_len();
+    let dev_err = dev_loader.into_component_with_manifest(compiled_dev, &dev_bad_manifest, None).err().expect("mismatched expected_blake3 must fail under AllowUnsigned");
+    assert!(matches!(dev_err, WasmHostError::DigestMismatch { expected, actual } if expected == digest_v2 && actual == digest_v1));
+    let dev_snap = dev_loader.ledger_snapshot();
+    assert_eq!(dev_snap.len(), dev_before + 1);
+    assert_eq!(dev_snap.entries()[dev_before].kind, "wasm.rejected");
+    assert!(dev_loader.verify_ledger().is_ok());
+  }
+
+  #[tokio::test]
+  async fn into_component_with_manifest_enforces_strict_trust_policy_and_signature_verification() {
+    let wasm_bytes = build_plugin(83);
+    let digest = blake3_hash(&wasm_bytes);
+
+    let kp = MlDsa65Keypair::generate().unwrap();
+    let untrusted_kp = MlDsa65Keypair::generate().unwrap();
+    let strict_loader = WasmPluginLoader::with_defaults().unwrap().with_trusted_key(kp.public_key().clone());
+    let dev_loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+
+    let env = WasmSignatureEnvelope::sign(kp.secret_key(), &wasm_bytes, Some("trust-test".to_owned())).unwrap();
+    let signed_compiled = strict_loader.compile_signed_bytes_async("trust-test", wasm_bytes.clone(), env).await.unwrap();
+    let unsigned_compiled = dev_loader.compile_bytes_async("unsigned-test", wasm_bytes.clone()).await.unwrap();
+
+    // 1. Strict rejects unsigned manifest with policy overrides even when compiled plugin is signed.
+    let unsigned_override_manifest = WasmPluginManifest::new("trust-test").with_inject(["kv"]).with_allowed_events(["evt.a"]);
+    let before = strict_loader.ledger_len();
+    let err = strict_loader.into_component_with_manifest(signed_compiled.clone(), &unsigned_override_manifest, None).err().expect("unsigned policy overrides must be rejected under Strict");
+    assert!(matches!(err, WasmHostError::UnsignedPluginRejected { ref plugin_name } if plugin_name == "trust-test"), "expected UnsignedPluginRejected, got: {err:?}");
+    assert_eq!(strict_loader.ledger_len(), before + 1);
+    assert_eq!(strict_loader.ledger_snapshot().entries()[before].kind, "wasm.rejected");
+
+    // 2. Strict rejects unsigned compiled plugin even when manifest has no policy overrides.
+    let plain_manifest = WasmPluginManifest::new("");
+    let before = strict_loader.ledger_len();
+    let err = strict_loader.into_component_with_manifest(unsigned_compiled.clone(), &plain_manifest, None).err().expect("unsigned compiled plugin must be rejected under Strict");
+    assert!(matches!(err, WasmHostError::UnsignedPluginRejected { ref plugin_name } if plugin_name == "unsigned-test"), "expected UnsignedPluginRejected with compiled name fallback, got: {err:?}");
+    assert_eq!(strict_loader.ledger_len(), before + 1);
+    assert_eq!(strict_loader.ledger_snapshot().entries()[before].kind, "wasm.rejected");
+
+    // 3. Unknown signature algorithm is rejected with IntegrityMismatch and recorded in ledger.
+    let unknown_alg_manifest = WasmPluginManifest::new("trust-test").with_signature(WasmManifestSignature { algorithm: "ed25519".to_owned(), public_key: vec![1u8; 32], signature: vec![2u8; 64] });
+    let before = strict_loader.ledger_len();
+    let err = strict_loader.into_component_with_manifest(signed_compiled.clone(), &unknown_alg_manifest, None).err().expect("unknown signature algorithm must be rejected");
+    assert!(matches!(err, WasmHostError::IntegrityMismatch { ref plugin_name, ref reason } if plugin_name == "trust-test" && reason.contains("ed25519")));
+    assert_eq!(strict_loader.ledger_len(), before + 1);
+    assert_eq!(strict_loader.ledger_snapshot().entries()[before].kind, "wasm.rejected");
+
+    // 4. Untrusted ML-DSA-65 manifest signature is rejected with IntegrityMismatch and recorded in ledger.
+    let untrusted_sig = sign_manifest_inline(&untrusted_kp, &wasm_bytes, &unsigned_override_manifest);
+    let untrusted_manifest = unsigned_override_manifest.clone().with_signature(untrusted_sig);
+    let before = strict_loader.ledger_len();
+    let err = strict_loader.into_component_with_manifest(signed_compiled.clone(), &untrusted_manifest, None).err().expect("untrusted manifest signature must be rejected");
+    assert!(matches!(err, WasmHostError::IntegrityMismatch { ref reason, .. } if reason.contains("untrusted")));
+    assert_eq!(strict_loader.ledger_len(), before + 1);
+    assert_eq!(strict_loader.ledger_snapshot().entries()[before].kind, "wasm.rejected");
+
+    // 5. Strict accepts signed compiled plugin with unsigned manifest that has no policy overrides (and matching expected_blake3).
+    let pinned_plain_manifest = WasmPluginManifest::new("trust-test").with_expected_blake3(digest.to_hex());
+    assert!(strict_loader.into_component_with_manifest(signed_compiled.clone(), &pinned_plain_manifest, None).is_ok());
+
+    // 6. Strict accepts validly ML-DSA-65 signed manifest with policy overrides (for both signed and unsigned compiled plugins).
+    let valid_sig = sign_manifest_inline(&kp, &wasm_bytes, &unsigned_override_manifest);
+    let valid_signed_manifest = unsigned_override_manifest.with_signature(valid_sig);
+    assert!(strict_loader.into_component_with_manifest(signed_compiled, &valid_signed_manifest, None).is_ok());
+    assert!(strict_loader.into_component_with_manifest(unsigned_compiled, &valid_signed_manifest, None).is_ok());
+
+    assert!(strict_loader.verify_ledger().is_ok());
+  }
+}
