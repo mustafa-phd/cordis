@@ -389,3 +389,29 @@ fn fs_policy_root_prefixes_isolate_authorities_and_preserve_confinement_root() {
   assert!(!same_host_intersect.permits(&u("memory:///other.txt"), FsPermissionSet::READ));
   assert!(!same_host_intersect.permits(&u("memory://other-host/sub/file.txt"), FsPermissionSet::READ));
 }
+
+#[test]
+fn fs_policy_trie_unrestricted_scheme_nested_and_confinement_semantics() {
+  let u = |s: &str| Url::parse(s).unwrap();
+
+  let unrestricted = FsPolicy::compile(FsIntercept::unrestricted()).unwrap();
+  assert!(unrestricted.permits(&u("file:///anything/at/all"), FsPermissionSet::ALL));
+  assert_eq!(unrestricted.confinement_root(&u("file:///anything/at/all"), FsPermissionSet::READ), None);
+
+  let deny_all = FsPolicy::compile(FsIntercept::deny_all()).unwrap();
+  assert!(!deny_all.permits(&u("file:///a"), FsPermissionSet::READ));
+  assert!(deny_all.permits(&u("file:///a"), FsPermissionSet::NONE));
+  assert_eq!(deny_all.confinement_root(&u("file:///a"), FsPermissionSet::READ), None);
+
+  let scheme_wide = FsPolicy::compile(FsIntercept::deny_all().with_scheme("file", FsPermissionSet::READ)).unwrap();
+  assert!(scheme_wide.permits(&u("file:///any/path"), FsPermissionSet::READ));
+  assert!(!scheme_wide.permits(&u("file:///any/path"), FsPermissionSet::WRITE));
+  assert_eq!(scheme_wide.confinement_root(&u("file:///any/path"), FsPermissionSet::READ), None);
+
+  let nested =
+    FsPolicy::compile(FsIntercept::allow("file:///a/", FsPermissionSet::READ).with_rule("file:///a/b/", FsPermissionSet::WRITE).with_rule("file:///a/b/c/", FsPermissionSet::WATCH)).unwrap();
+  assert_eq!(nested.confinement_root(&u("file:///a/f.txt"), FsPermissionSet::READ), Some(u("file:///a")));
+  assert_eq!(nested.confinement_root(&u("file:///a/b/f.txt"), FsPermissionSet::WRITE), Some(u("file:///a/b")));
+  assert_eq!(nested.confinement_root(&u("file:///a/b/f.txt"), FsPermissionSet::READ | FsPermissionSet::WRITE), Some(u("file:///a/b")));
+  assert_eq!(nested.confinement_root(&u("file:///a/b/c/f.txt"), FsPermissionSet::ALL), Some(u("file:///a/b/c")));
+}

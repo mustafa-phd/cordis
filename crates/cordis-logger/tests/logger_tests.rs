@@ -2672,3 +2672,35 @@ fn redact_e2e_console_pretty_json_and_file_exporter_per_exporter_config() {
   assert_eq!(file_rec["req_id"], "req-7");
   assert!(file_rec.get("internal_note").is_none(), "per-exporter remove rule must drop internal_note");
 }
+
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[test]
+fn file_exporter_rejects_leaf_and_parent_directory_symlinks() {
+  use std::os::unix::fs::symlink;
+
+  let dir = TempDirGuard::new("symlink-guard");
+  let outside = TempDirGuard::new("symlink-outside");
+  let real_target = outside.join("target.log");
+  std::fs::write(&real_target, "untouched\n").unwrap();
+
+  // 1. Leaf symlink to existing file is rejected without modifying target.
+  let leaf_link = dir.join("app.log");
+  symlink(&real_target, &leaf_link).unwrap();
+  assert!(FileExporter::new(FileExporterConfig::new(&leaf_link)).is_err(), "leaf symlink must be rejected");
+  assert_eq!(std::fs::read_to_string(&real_target).unwrap(), "untouched\n");
+
+  // 2. Dangling leaf symlink is rejected without creating target.
+  let dangling_target = outside.join("dangling.log");
+  let dangling_link = dir.join("dangling.log");
+  symlink(&dangling_target, &dangling_link).unwrap();
+  assert!(FileExporter::new(FileExporterConfig::new(&dangling_link)).is_err(), "dangling leaf symlink must be rejected");
+  assert!(!dangling_target.exists(), "dangling symlink target must not be created");
+
+  // 3. Parent-directory symlink is rejected (both existing and nested missing subdir).
+  let sym_parent = dir.join("sym_parent");
+  symlink(&outside.0, &sym_parent).unwrap();
+  assert!(FileExporter::new(FileExporterConfig::new(sym_parent.join("escape.log"))).is_err(), "parent-directory symlink must be rejected");
+  assert!(!outside.join("escape.log").exists());
+  assert!(FileExporter::new(FileExporterConfig::new(sym_parent.join("newsub").join("escape.log"))).is_err(), "nested creation beneath parent-directory symlink must be rejected");
+  assert!(!outside.join("newsub").exists());
+}

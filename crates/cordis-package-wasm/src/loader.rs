@@ -2,7 +2,9 @@ use crate::abi::{WasmConfigEntry, WasmLogLevel, WasmLogSink, WasmPluginAbiVersio
 use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage, WasmTrapKind};
 use crate::host::{CapabilitySource, PluginResourceRegistry, SharedWasmEvent, WasmCapabilitySet, WasmStoreState, bindings};
 use crate::limits::{DEFAULT_FUEL_ASYNC_YIELD_INTERVAL, WasmDiskCacheConfig, WasmResourceLimits, WasmResourceProfile};
-use crate::manifest::{WasmConfigSchema, WasmManifestSignature, WasmPluginManifest, WasmWasiPolicy, format_sha256_hex, parse_blake3_hex, parse_sha256_hex, read_regular_file_bounded_io};
+use crate::manifest::{
+  WasmConfigSchema, WasmManifestSignature, WasmPluginManifest, WasmWasiPolicy, format_sha256_hex, open_or_create_dir_nofollow, parse_blake3_hex, parse_sha256_hex, read_regular_file_bounded_io,
+};
 use crate::signature::{VerifiedWasmArtifact, WasmSignatureEnvelope, WasmTrustPolicy, WasmTrustStore, manifest_signing_payload, verify_manifest_ml_dsa_65_signature_with_digest};
 pub use crate::wasm_policy::FORBIDDEN_NATIVE_EXTENSION_STEMS as FORBIDDEN_NATIVE_EXTENSIONS;
 use cordis_core::lock::{lock, read, write};
@@ -953,58 +955,42 @@ fn resolve_disk_cache_dir(configured: Option<&Path>) -> wasmtime::Result<PathBuf
 }
 
 fn prepare_disk_cache_dir(dir: &Path) -> wasmtime::Result<()> {
-  let meta = match std::fs::symlink_metadata(dir) {
-    Ok(m) => m,
-    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-      let mut b = std::fs::DirBuilder::new();
-      b.recursive(true);
-      #[cfg(unix)]
-      {
-        use std::os::unix::fs::DirBuilderExt;
-        b.mode(0o700);
-      }
-      b.create(dir).map_err(|ce| wasmtime::Error::msg(format!("failed to create Wasmtime disk cache directory {}: {ce}", dir.display())))?;
-      std::fs::symlink_metadata(dir).map_err(|me| wasmtime::Error::msg(format!("failed to inspect Wasmtime disk cache directory {}: {me}", dir.display())))?
-    }
-    Err(e) => return Err(wasmtime::Error::msg(format!("failed to inspect Wasmtime disk cache directory {}: {e}", dir.display()))),
-  };
-  if meta.file_type().is_symlink() {
-    return Err(wasmtime::Error::msg(format!("refusing to use symlink as Wasmtime disk cache directory: {}", dir.display())));
-  }
+  let cap_dir = open_or_create_dir_nofollow(dir, Some(0o700)).map_err(|e| wasmtime::Error::msg(format!("failed to open Wasmtime disk cache directory {} safely: {e}", dir.display())))?;
+  let meta = cap_dir.dir_metadata().map_err(|e| wasmtime::Error::msg(format!("failed to inspect Wasmtime disk cache directory {}: {e}", dir.display())))?;
   if !meta.is_dir() {
     return Err(wasmtime::Error::msg(format!("Wasmtime disk cache path is not a directory: {}", dir.display())));
   }
   #[cfg(unix)]
   {
-    use std::os::unix::fs::MetadataExt;
+    use cap_std::fs::MetadataExt;
     if meta.mode() & 0o022 != 0 {
       return Err(wasmtime::Error::msg(format!("refusing to use group- or world-writable Wasmtime disk cache directory {} (mode {:04o})", dir.display(), meta.mode() & 0o7777)));
     }
   }
-  let probe = dir.join(format!(".cordis-wasm-cache-probe-{}-{}", std::process::id(), NEXT_DISK_CACHE_PROBE_ID.fetch_add(1, Ordering::Relaxed)));
-  let mut opts = std::fs::OpenOptions::new();
+  let probe_name = format!(".cordis-wasm-cache-probe-{}-{}", std::process::id(), NEXT_DISK_CACHE_PROBE_ID.fetch_add(1, Ordering::Relaxed));
+  let mut opts = cap_std::fs::OpenOptions::new();
   opts.write(true).create_new(true);
   #[cfg(unix)]
   {
-    use std::os::unix::fs::OpenOptionsExt;
-    opts.mode(0o600);
+    use cap_std::fs::OpenOptionsExt;
+    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
   }
-  let file = opts.open(&probe).map_err(|e| wasmtime::Error::msg(format!("Wasmtime disk cache directory {} is not writable: {e}", dir.display())))?;
+  let file = cap_dir.open_with(&probe_name, &opts).map_err(|e| wasmtime::Error::msg(format!("Wasmtime disk cache directory {} is not writable: {e}", dir.display())))?;
   #[cfg(unix)]
   let own = {
-    use std::os::unix::fs::MetadataExt;
+    use cap_std::fs::MetadataExt;
     match file.metadata() {
       Ok(pm) if pm.uid() == meta.uid() => Ok(()),
       Ok(pm) => Err(wasmtime::Error::msg(format!("refusing to use Wasmtime disk cache directory {} owned by uid {} (expected uid {})", dir.display(), meta.uid(), pm.uid()))),
-      Err(e) => Err(wasmtime::Error::msg(format!("failed to inspect Wasmtime disk cache probe file {}: {e}", probe.display()))),
+      Err(e) => Err(wasmtime::Error::msg(format!("failed to inspect Wasmtime disk cache probe file {}: {e}", dir.join(&probe_name).display()))),
     }
   };
   #[cfg(not(unix))]
   let own: wasmtime::Result<()> = Ok(());
   drop(file);
-  let rm = std::fs::remove_file(&probe);
+  let rm = cap_dir.remove_file(&probe_name);
   own?;
-  rm.map_err(|e| wasmtime::Error::msg(format!("failed to remove Wasmtime disk cache probe file {}: {e}", probe.display())))
+  rm.map_err(|e| wasmtime::Error::msg(format!("failed to remove Wasmtime disk cache probe file {}: {e}", dir.join(&probe_name).display())))
 }
 
 fn init_disk_cache(cfg: &WasmDiskCacheConfig, log_sink: Option<&WasmLogSink>) -> Result<(Option<Cache>, Option<PendingDiskCacheWarning>), WasmHostError> {

@@ -523,7 +523,7 @@ name = "cordis-logger"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
- "libc",
+ "cordis-fs",
  "postcard",
  "serde",
  "serde_json",
@@ -533,6 +533,7 @@ dependencies = [
 name = "cordis-package-wasm"
 version = "0.1.0"
 dependencies = [
+ "cap-std",
  "cordis-core",
  "cordis-integrity",
  "cordis-spec",
