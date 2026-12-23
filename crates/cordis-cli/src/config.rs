@@ -616,30 +616,37 @@ pub fn validate_log_rotate_spec(raw: &str) -> Result<String, String> {
   }
 }
 
-pub(crate) fn walk_config_objects<'a, E>(v: &'a ConfigValue, extra_keys: &[&str], visit: &mut impl FnMut(&'a ConfigValue, &'a cordis_spec::ConfigObject) -> Result<(), E>) -> Result<(), E> {
+fn walk_config_objects_inner<'a, E>(
+  v: &'a ConfigValue, extra_keys: &[&str], anc_disabled: bool, visit: &mut impl FnMut(&'a ConfigValue, &'a cordis_spec::ConfigObject, bool) -> Result<(), E>,
+) -> Result<(), E> {
   match v {
-    ConfigValue::Array(xs) => xs.iter().try_for_each(|i| walk_config_objects(i, extra_keys, visit)),
+    ConfigValue::Array(xs) => xs.iter().try_for_each(|i| walk_config_objects_inner(i, extra_keys, anc_disabled, visit)),
     ConfigValue::Object(es) => {
+      let disabled = anc_disabled || matches!(es.get("disabled"), Some(ConfigValue::Bool(true)));
       if es.get("name").and_then(ConfigValue::as_str) == Some(GROUP_NAME)
         && let Some(inner) = es.get("config")
       {
-        walk_config_objects(inner, extra_keys, visit)?;
+        walk_config_objects_inner(inner, extra_keys, disabled, visit)?;
       }
       for &k in extra_keys {
         if let Some(sub) = es.get(k) {
-          walk_config_objects(sub, extra_keys, visit)?;
+          walk_config_objects_inner(sub, extra_keys, disabled, visit)?;
         }
       }
-      visit(v, es)
+      visit(v, es, disabled)
     }
     _ => Ok(()),
   }
 }
 
+pub(crate) fn walk_config_objects<'a, E>(v: &'a ConfigValue, extra_keys: &[&str], visit: &mut impl FnMut(&'a ConfigValue, &'a cordis_spec::ConfigObject, bool) -> Result<(), E>) -> Result<(), E> {
+  walk_config_objects_inner(v, extra_keys, false, visit)
+}
+
 pub fn extract_plugin_builds(value: &ConfigValue) -> Result<Vec<PluginBuildConfig>, PluginPolicyError> {
   const KEYS: &[&str] = &["plugins", "wasm_plugins", "wasmPlugins", "builds", "plugin_builds", "pluginBuilds"];
   let mut out = Vec::new();
-  walk_config_objects(value, KEYS, &mut |v, es| {
+  walk_config_objects(value, KEYS, &mut |v, es, _| {
     if es.get("source").is_some() {
       let path = es.get("id").and_then(ConfigValue::as_str).or_else(|| es.get("name").and_then(ConfigValue::as_str)).unwrap_or("<plugin>").to_string();
       let cfg = extract_config::<PluginBuildConfig>(v).map_err(|e| PluginPolicyError { path, reason: e.to_string() })?;

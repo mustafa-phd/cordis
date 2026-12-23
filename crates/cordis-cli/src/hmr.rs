@@ -153,12 +153,14 @@ pub mod watcher {
     observer: Option<WasmPluginObserver>,
     digest: Blake3Hash,
     sig_digest: Option<Blake3Hash>,
+    manifest_digest: Option<Blake3Hash>,
   }
 
   #[derive(Debug, Clone, PartialEq, Eq, Hash)]
   enum Change {
     Wasm(PathBuf),
     WasmSig(PathBuf),
+    WasmManifest(PathBuf),
     Css(PathBuf, String),
   }
 
@@ -259,7 +261,8 @@ pub mod watcher {
       let key = map.get_key_value(p).map_or_else(|| canon(p), |(k, _)| k.clone());
       let digest = hash_bounded_file(&key, limits.max_wasm_module_bytes).unwrap_or(Blake3Hash::ZERO);
       let sig_digest = hash_sidecar(&key);
-      map.insert(key.clone(), Entry { component, manifest: Arc::new(manifest), observer, digest, sig_digest });
+      let manifest_digest = hash_manifest_sidecar(&key);
+      map.insert(key.clone(), Entry { component, manifest: Arc::new(manifest), observer, digest, sig_digest, manifest_digest });
       Ok(key)
     }
 
@@ -275,6 +278,10 @@ pub mod watcher {
 
     pub fn latest_observer(&self, path: impl AsRef<Path>) -> Option<WasmPluginObserver> {
       self.find(path.as_ref()).and_then(|(_, e)| e.observer)
+    }
+
+    pub fn manifest(&self, path: impl AsRef<Path>) -> Option<Arc<WasmPluginManifest>> {
+      self.find(path.as_ref()).map(|(_, e)| e.manifest)
     }
 
     fn find(&self, p: &Path) -> Option<(PathBuf, Entry)> {
@@ -317,7 +324,7 @@ pub mod watcher {
         if cordis_template::is_template_path(Path::new(t)) {
           return true;
         }
-        is_css_path(t) || is_wasm_path(t) || t.strip_suffix(".sig").or_else(|| t.strip_suffix(".SIG")).is_some_and(is_wasm_path)
+        is_css_path(t) || is_wasm_path(t) || t.strip_suffix(".sig").or_else(|| t.strip_suffix(".SIG")).is_some_and(is_wasm_path) || t.rsplit('/').next().and_then(sidecar_manifest_wasm_name).is_some()
       }));
       let opts = WatchOptions { filter: Some(filter), ..Default::default() };
       let watcher = fs.watch(input, opts).map_err(HmrError::Fs)?;
@@ -346,9 +353,15 @@ pub mod watcher {
           return;
         };
         let mut is_sig = false;
-        if let Some(stem) = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".sig").or_else(|| n.strip_suffix(".SIG"))).filter(|s| is_wasm_path(s)) {
-          p = p.with_file_name(stem);
-          is_sig = true;
+        let mut is_manifest = false;
+        if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+          if let Some(stem) = fname.strip_suffix(".sig").or_else(|| fname.strip_suffix(".SIG")).filter(|s| is_wasm_path(s)) {
+            p = p.with_file_name(stem);
+            is_sig = true;
+          } else if let Some(wasm_name) = sidecar_manifest_wasm_name(fname) {
+            p = p.with_file_name(wasm_name);
+            is_manifest = true;
+          }
         }
         let c = canon(&p);
         let ch = if is_css_path(&c.to_string_lossy()) {
@@ -357,6 +370,8 @@ pub mod watcher {
           Change::Css(c, href)
         } else if is_sig {
           Change::WasmSig(c)
+        } else if is_manifest {
+          Change::WasmManifest(c)
         } else if is_wasm_path(&c.to_string_lossy()) {
           Change::Wasm(c)
         } else {
@@ -435,26 +450,64 @@ pub mod watcher {
         return ReloadEvent::Skipped { path: s, reason: "not registered".into() };
       };
       let pstr = key.to_string_lossy().into_owned();
-      let n = e.manifest.name.trim();
-      let name = if n.is_empty() { "wasm-plugin" } else { n }.to_owned();
-      let err = |phase, message, fiber_ids| ReloadEvent::Failed { path: pstr.clone(), error: ReloadError { phase, plugin_name: name.clone(), path: pstr.clone(), message, fiber_ids } };
       let (loader, comps) = (&self.inner.loader, self.inner.ctx.components());
       let cur_sig_digest = hash_sidecar(&key);
+      let cur_manifest_digest = hash_manifest_sidecar(&key);
       let sig_unchanged = cur_sig_digest == e.sig_digest;
-      let skip = (skip_unchanged && sig_unchanged && e.digest != Blake3Hash::ZERO).then_some(e.digest);
-      let comp = match loader.compile_file_with_manifest_if_changed_async(&key, &e.manifest, skip).await {
+      let manifest_unchanged = cur_manifest_digest == e.manifest_digest;
+      let fallback_name = {
+        let n = e.manifest.name.trim();
+        if n.is_empty() { "wasm-plugin" } else { n }.to_owned()
+      };
+      let sidecar_base = key.parent().filter(|p| !p.as_os_str().is_empty());
+      let effective_manifest = match cordis_package_wasm::load_wasm_sidecar_manifest_confined(&key, sidecar_base, crate::io::MAX_MANIFEST_FILE_BYTES) {
+        Ok(Some((_, loaded))) => {
+          if let Err(er) = loader.resolve_manifest_limits(&loaded).and_then(|_| loader.resolve_manifest_fs_root(&loaded)) {
+            if !manifest_unchanged && let Some(slot) = lock(&self.inner.plugins).get_mut(&key) {
+              slot.manifest_digest = Some(Blake3Hash::ZERO);
+            }
+            return ReloadEvent::Failed {
+              path: pstr.clone(),
+              error: ReloadError { phase: ReloadErrorPhase::Compile, plugin_name: fallback_name, path: pstr, message: er.to_string(), fiber_ids: vec![] },
+            };
+          }
+          Arc::new(loaded)
+        }
+        Ok(None) => Arc::clone(&e.manifest),
+        Err(er) => {
+          if !manifest_unchanged && let Some(slot) = lock(&self.inner.plugins).get_mut(&key) {
+            slot.manifest_digest = Some(Blake3Hash::ZERO);
+          }
+          return ReloadEvent::Failed {
+            path: pstr.clone(),
+            error: ReloadError { phase: ReloadErrorPhase::Compile, plugin_name: fallback_name, path: pstr, message: er.to_string(), fiber_ids: vec![] },
+          };
+        }
+      };
+      let n = effective_manifest.name.trim();
+      let name = if n.is_empty() { fallback_name } else { n.to_owned() };
+      let err = |phase, message, fiber_ids| ReloadEvent::Failed { path: pstr.clone(), error: ReloadError { phase, plugin_name: name.clone(), path: pstr.clone(), message, fiber_ids } };
+      let skip = (skip_unchanged && sig_unchanged && manifest_unchanged && e.digest != Blake3Hash::ZERO).then_some(e.digest);
+      let comp = match loader.compile_file_with_manifest_if_changed_async(&key, &effective_manifest, skip).await {
         Ok(Some(c)) => c,
         Ok(None) => return ReloadEvent::Skipped { path: pstr, reason: "artifact digest unchanged".into() },
         Err(er) => {
-          if !sig_unchanged && let Some(slot) = lock(&self.inner.plugins).get_mut(&key) {
-            slot.sig_digest = Some(Blake3Hash::ZERO);
+          if (!sig_unchanged || !manifest_unchanged)
+            && let Some(slot) = lock(&self.inner.plugins).get_mut(&key)
+          {
+            if !sig_unchanged {
+              slot.sig_digest = Some(Blake3Hash::ZERO);
+            }
+            if !manifest_unchanged {
+              slot.manifest_digest = Some(Blake3Hash::ZERO);
+            }
           }
           return err(ReloadErrorPhase::Compile, er.to_string(), vec![]);
         }
       };
       let digest = comp.digest();
       let obs = e.observer.as_ref().map(|_| WasmPluginObserver::new());
-      let new_comp = match loader.into_component_with_manifest(comp, &e.manifest, obs.clone()) {
+      let new_comp = match loader.into_component_with_manifest(comp, &effective_manifest, obs.clone()) {
         Ok(nc) => nc,
         Err(er) => return err(ReloadErrorPhase::Compile, er.to_string(), vec![]),
       };
@@ -476,7 +529,7 @@ pub mod watcher {
         return err(ReloadErrorPhase::SettleRollback, msgs.join("; "), ids);
       }
       if let Some(slot) = lock(&self.inner.plugins).get_mut(&key) {
-        (slot.component, slot.observer, slot.digest, slot.sig_digest) = (new_comp, obs, digest, cur_sig_digest);
+        (slot.component, slot.manifest, slot.observer, slot.digest, slot.sig_digest, slot.manifest_digest) = (new_comp, effective_manifest, obs, digest, cur_sig_digest, cur_manifest_digest);
       }
       ReloadEvent::Reloaded { path: pstr, plugin_name: name, replaced_fibers: fibers.len() }
     }
@@ -501,7 +554,7 @@ pub mod watcher {
         } else {
           for ch in batch.items {
             let ev = match ch {
-              Change::Wasm(p) | Change::WasmSig(p) => h.reload_one(&p, true).await,
+              Change::Wasm(p) | Change::WasmSig(p) | Change::WasmManifest(p) => h.reload_one(&p, true).await,
               Change::Css(p, href) => ReloadEvent::CssUpdated { path: p.to_string_lossy().into_owned(), href, timestamp_ms: now_ms() },
             };
             h.publish_event(ev);
@@ -520,6 +573,30 @@ pub mod watcher {
 
   fn hash_sidecar(wasm_path: &Path) -> Option<Blake3Hash> {
     hash_bounded_file(&WasmSignatureEnvelope::sidecar_path_for(wasm_path), MAX_SIG_SIDECAR_BYTES)
+  }
+
+  fn hash_manifest_sidecar(wasm_path: &Path) -> Option<Blake3Hash> {
+    let sidecar = cordis_package_wasm::find_wasm_sidecar_manifest(wasm_path)?;
+    hash_bounded_file(&sidecar, crate::io::MAX_MANIFEST_FILE_BYTES)
+  }
+
+  fn sidecar_manifest_wasm_name(file_name: &str) -> Option<String> {
+    const POSTCARD_SFX: &str = ".postcard";
+    const MANIFEST_SFX: &str = ".manifest";
+    if file_name.len() <= POSTCARD_SFX.len() || !file_name[file_name.len() - POSTCARD_SFX.len()..].eq_ignore_ascii_case(POSTCARD_SFX) {
+      return None;
+    }
+    let stem = &file_name[..file_name.len() - POSTCARD_SFX.len()];
+    if is_wasm_path(stem) {
+      return Some(stem.to_owned());
+    }
+    if stem.len() > MANIFEST_SFX.len() && stem[stem.len() - MANIFEST_SFX.len()..].eq_ignore_ascii_case(MANIFEST_SFX) {
+      let base = &stem[..stem.len() - MANIFEST_SFX.len()];
+      if !base.is_empty() {
+        return Some(format!("{base}.wasm"));
+      }
+    }
+    None
   }
 
   fn canon(p: &Path) -> PathBuf {

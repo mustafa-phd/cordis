@@ -1,0 +1,640 @@
+use std::collections::{BTreeMap, HashSet};
+#[cfg(feature = "builder")]
+use std::path::Path;
+use std::sync::Arc;
+#[cfg(all(feature = "hmr", feature = "builder"))]
+use std::time::Duration;
+
+use cordis_cli::config::{EnvLoadOptions, WorkerConfig};
+use cordis_cli::diagnostics::{CheckStatus, build_dependency_graph_from_value, run_check_with_env, run_doctor_with_env};
+use cordis_cli::include::parse_yaml;
+use cordis_cli::worker::{NativeRuntime, build_logger};
+use cordis_package_wasm::{WasmPluginManifest, WasmResourceLimits, WasmRpcCallerContext, encode_postcard};
+
+use crate::common::{TempDir, build_static_plugin_wasm};
+
+#[cfg(feature = "builder")]
+fn write_dummy_bin(dir: &Path, name: &str) {
+  std::fs::create_dir_all(dir).expect("create bin dir");
+  let p = dir.join(name);
+  std::fs::write(&p, b"#!/bin/sh\nexit 0\n").expect("write dummy bin");
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod bin");
+  }
+}
+
+#[cfg(feature = "builder")]
+#[test]
+fn doctor_toolchain_probes_pass_fail_custom_auto_and_no_builds() {
+  let dir = TempDir::new("doctor-toolchains");
+  let env_opts = EnvLoadOptions { no_env: true, ..Default::default() };
+
+  // 1. No builds configured -> zero toolchain:* checks, no failures.
+  let cfg_empty = dir.path().join("empty.yml");
+  std::fs::write(&cfg_empty, "plugins: []\n").unwrap();
+  let empty_report = run_doctor_with_env(&cfg_empty, &env_opts, &BTreeMap::new(), &[], &[], true, dir.path());
+  assert!(!empty_report.has_failures(), "unexpected failures: {:?}", empty_report.checks);
+  assert!(!empty_report.checks.iter().any(|c| c.name.starts_with("toolchain:")), "no toolchain checks expected: {:?}", empty_report.checks);
+
+  // 2. Polyglot + auto-detected + custom builds with missing tools in synthetic PATH.
+  let rust_src = dir.path().join("rust_plug");
+  let c_src = dir.path().join("c_plug");
+  let cpp_src = dir.path().join("cpp_plug");
+  let ts_src = dir.path().join("ts_plug");
+  let custom_src = dir.path().join("custom_plug");
+  for d in [&rust_src, &c_src, &cpp_src, &ts_src, &custom_src] {
+    std::fs::create_dir_all(d).unwrap();
+  }
+  std::fs::write(rust_src.join("Cargo.toml"), "[package]\nname = \"p\"\nversion = \"0.1.0\"\n").unwrap();
+
+  let cfg_builds = dir.path().join("builds.yml");
+  std::fs::write(
+    &cfg_builds,
+    r#"builds:
+  - id: auto-rust
+    source: rust_plug
+    output: dist/rust.wasm
+  - id: c-mod
+    source: c_plug
+    toolchain: c
+    output: dist/c.wasm
+  - id: cpp-mod
+    source: cpp_plug
+    toolchain: cpp
+    output: dist/cpp.wasm
+  - id: ts-mod
+    source: ts_plug
+    toolchain: typescript
+    output: dist/ts.wasm
+  - id: custom-mod
+    source: custom_plug
+    build: [my-custom-compiler, --emit-wasm]
+    output: dist/custom.wasm
+"#,
+  )
+  .unwrap();
+
+  let empty_path_env = BTreeMap::from([("PATH".to_owned(), dir.path().join("empty_bin").to_string_lossy().into_owned())]);
+  let fail_report = run_doctor_with_env(&cfg_builds, &env_opts, &empty_path_env, &[], &[], true, dir.path());
+  assert!(fail_report.has_failures());
+
+  let find_check = |rep: &cordis_cli::diagnostics::DoctorReport, name: &str| rep.checks.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("missing check {name} in {:?}", rep.checks)).clone();
+
+  let rust_fail = find_check(&fail_report, "toolchain:auto-rust");
+  assert_eq!(rust_fail.status, CheckStatus::Fail);
+  assert!(rust_fail.message.contains("cargo"), "got: {}", rust_fail.message);
+
+  let c_fail = find_check(&fail_report, "toolchain:c-mod");
+  assert_eq!(c_fail.status, CheckStatus::Fail);
+  assert!(c_fail.message.contains("wit-bindgen") && c_fail.message.contains("clang") && c_fail.message.contains("WASI_SDK_PATH"), "got: {}", c_fail.message);
+
+  let cpp_fail = find_check(&fail_report, "toolchain:cpp-mod");
+  assert_eq!(cpp_fail.status, CheckStatus::Fail);
+  assert!(cpp_fail.message.contains("clang++") && cpp_fail.message.contains("WASI_SDK_PATH"), "got: {}", cpp_fail.message);
+
+  let ts_fail = find_check(&fail_report, "toolchain:ts-mod");
+  assert_eq!(ts_fail.status, CheckStatus::Fail);
+  assert!(ts_fail.message.contains("tsc") && ts_fail.message.contains("jco"), "got: {}", ts_fail.message);
+
+  let custom_fail = find_check(&fail_report, "toolchain:custom-mod");
+  assert_eq!(custom_fail.status, CheckStatus::Fail);
+  assert!(custom_fail.message.contains("my-custom-compiler"), "got: {}", custom_fail.message);
+
+  // 3. Populate synthetic PATH + WASI_SDK_PATH without share/wasi-sysroot -> C/C++ still fail on sysroot.
+  let bin_dir = dir.path().join("bin");
+  for tool in ["cargo", "wit-bindgen", "tsc", "jco", "my-custom-compiler"] {
+    write_dummy_bin(&bin_dir, tool);
+  }
+  let sdk_dir = dir.path().join("wasi-sdk");
+  write_dummy_bin(&sdk_dir.join("bin"), "clang");
+  write_dummy_bin(&sdk_dir.join("bin"), "clang++");
+
+  let partial_sdk_env = BTreeMap::from([("PATH".to_owned(), bin_dir.to_string_lossy().into_owned()), ("WASI_SDK_PATH".to_owned(), sdk_dir.to_string_lossy().into_owned())]);
+  let partial_report = run_doctor_with_env(&cfg_builds, &env_opts, &partial_sdk_env, &[], &[], true, dir.path());
+  assert_eq!(find_check(&partial_report, "toolchain:auto-rust").status, CheckStatus::Pass);
+  assert_eq!(find_check(&partial_report, "toolchain:ts-mod").status, CheckStatus::Pass);
+  assert_eq!(find_check(&partial_report, "toolchain:custom-mod").status, CheckStatus::Pass);
+  let c_sysroot_fail = find_check(&partial_report, "toolchain:c-mod");
+  assert_eq!(c_sysroot_fail.status, CheckStatus::Fail);
+  assert!(c_sysroot_fail.message.contains("share/wasi-sysroot"), "got: {}", c_sysroot_fail.message);
+
+  // 4. Create share/wasi-sysroot -> all configured toolchains pass!
+  std::fs::create_dir_all(sdk_dir.join("share/wasi-sysroot")).unwrap();
+  let pass_report = run_doctor_with_env(&cfg_builds, &env_opts, &partial_sdk_env, &[], &[], true, dir.path());
+  assert!(!pass_report.has_failures(), "expected all checks to pass: {:?}", pass_report.checks);
+  for id in ["toolchain:auto-rust", "toolchain:c-mod", "toolchain:cpp-mod", "toolchain:ts-mod", "toolchain:custom-mod"] {
+    assert_eq!(find_check(&pass_report, id).status, CheckStatus::Pass, "{id} should pass");
+  }
+}
+
+#[test]
+fn diagnostics_skip_disabled_plugins_and_groups_while_rejecting_native() {
+  let dir = TempDir::new("diag-disabled");
+  let env_opts = EnvLoadOptions { no_env: true, ..Default::default() };
+  let penv = BTreeMap::new();
+
+  let active_wasm = dir.path().join("active.wasm");
+  std::fs::write(&active_wasm, build_static_plugin_wasm(b"ok", b"ev")).unwrap();
+
+  let cfg_ok = dir.path().join("cordis.yml");
+  std::fs::write(
+    &cfg_ok,
+    r#"plugins:
+  - id: active-plug
+    name: active.wasm
+  - id: disabled-missing-wasm
+    name: does_not_exist.wasm
+    disabled: true
+  - id: disabled-invalid-builtin
+    name: "@cordisjs/server"
+    disabled: true
+    config:
+      port: "not-a-number"
+  - id: disabled-group
+    name: "@cordisjs/group"
+    disabled: true
+    config:
+      - id: child-in-disabled-group
+        name: missing_in_group.wasm
+      - id: nested-group
+        name: "@cordisjs/group"
+        config:
+          - id: deep-child
+            name: deep_missing.wasm
+"#,
+  )
+  .unwrap();
+
+  // `cordis check` skips disabled entries and disabled groups.
+  let check_rep = run_check_with_env(&cfg_ok, &[], &env_opts, &penv);
+  assert!(check_rep.is_ok(), "disabled entries should not fail check: {:?}", check_rep.diagnostics);
+
+  // `cordis doctor` skips disabled missing/unsigned `.wasm` plugins even under strict policy when active plugin is unsigned-allowed.
+  let doc_rep = run_doctor_with_env(&cfg_ok, &env_opts, &penv, &[], &[], true, dir.path());
+  assert!(!doc_rep.has_failures(), "disabled wasm plugins should not fail doctor: {:?}", doc_rep.checks);
+  assert!(doc_rep.checks.iter().any(|c| c.name == "plugin:active.wasm" && c.status == CheckStatus::Pass));
+  assert!(!doc_rep.checks.iter().any(|c| c.name.contains("does_not_exist.wasm") || c.name.contains("missing_in_group.wasm") || c.name.contains("deep_missing.wasm")));
+
+  // `cordis graph` omits disabled entries and disabled groups while keeping active plugins.
+  let parsed = parse_yaml(&std::fs::read_to_string(&cfg_ok).unwrap());
+  let graph = build_dependency_graph_from_value(&parsed.value);
+  assert_eq!(graph.nodes, vec!["root".to_owned(), "active-plug".to_owned()]);
+  assert_eq!(graph.edges, vec![("root".to_owned(), "active-plug".to_owned())]);
+
+  // Disabled entries with forbidden native extensions (.so / .node) MUST still be rejected by `cordis check`.
+  let cfg_native = dir.path().join("native_disabled.yml");
+  std::fs::write(
+    &cfg_native,
+    r#"plugins:
+  - id: disabled-native-direct
+    name: evil.so
+    disabled: true
+  - id: disabled-group
+    name: "@cordisjs/group"
+    disabled: true
+    config:
+      - id: disabled-native-nested
+        name: addon.node
+"#,
+  )
+  .unwrap();
+  let native_rep = run_check_with_env(&cfg_native, &[], &env_opts, &penv);
+  assert!(!native_rep.is_ok(), "forbidden native extensions must fail even when disabled");
+  assert!(native_rep.diagnostics.iter().any(|d| d.kind == "plugin_policy" && d.path.as_deref() == Some("evil.so")));
+  assert!(native_rep.diagnostics.iter().any(|d| d.kind == "plugin_policy" && d.path.as_deref() == Some("addon.node")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_wasm_manifest_name_first_partial_duplicate_unmatched_and_signed() {
+  let dir = TempDir::new("cli-wasm-manifests");
+  let cfg_path = dir.path().join("cordis.yml");
+  std::fs::write(&cfg_path, "[]\n").unwrap();
+
+  let wasm_a = dir.path().join("alpha.wasm");
+  let wasm_b = dir.path().join("beta.wasm");
+  let wasm_bytes = build_static_plugin_wasm(b"ok", b"ev");
+  std::fs::write(&wasm_a, &wasm_bytes).unwrap();
+  std::fs::write(&wasm_b, &wasm_bytes).unwrap();
+
+  let man_a = dir.path().join("alpha.manifest.json");
+  let man_b = dir.path().join("beta.manifest.json");
+  std::fs::write(&man_a, r#"{"name":"alpha","allowed_events":["ev:alpha"]}"#).unwrap();
+  std::fs::write(&man_b, r#"{"name":"beta","allowed_events":["ev:beta"]}"#).unwrap();
+
+  let mk_cfg = |plugins: Vec<String>, manifests: Vec<String>| WorkerConfig {
+    base_url: Some(dir.path().to_string_lossy().into_owned()),
+    path: cfg_path.to_string_lossy().into_owned(),
+    env: EnvLoadOptions { no_env: true, ..Default::default() },
+    allow_unsigned_wasm: true,
+    wasm_plugins: plugins,
+    wasm_manifests: manifests,
+    ..Default::default()
+  };
+  let penv = BTreeMap::new();
+
+  // 1. Reordered manifests match by name first (beta manifest -> beta.wasm, alpha manifest -> alpha.wasm).
+  let cfg_reordered = mk_cfg(vec![wasm_a.to_string_lossy().into_owned(), wasm_b.to_string_lossy().into_owned()], vec![man_b.to_string_lossy().into_owned(), man_a.to_string_lossy().into_owned()]);
+  let svc = build_logger(&cfg_reordered).unwrap();
+  let rt = NativeRuntime::boot_with_env(&cfg_reordered, &svc.logger("cordis"), Some(&penv)).await.expect("reordered manifests should boot");
+  let loaded = rt.include().wasm_plugins().all();
+  assert_eq!(loaded.len(), 2);
+  let by_name: BTreeMap<_, _> = loaded.iter().map(|p| (p.manifest.name.as_str(), &p.manifest.allowed_events)).collect();
+  assert!(by_name["alpha"].contains("ev:alpha") && !by_name["alpha"].contains("ev:beta"));
+  assert!(by_name["beta"].contains("ev:beta") && !by_name["beta"].contains("ev:alpha"));
+  rt.shutdown(None).await;
+
+  // 2. Partial manifest matches only beta.wasm by name; alpha.wasm receives no manifest capabilities.
+  let cfg_partial = mk_cfg(vec![wasm_a.to_string_lossy().into_owned(), wasm_b.to_string_lossy().into_owned()], vec![man_b.to_string_lossy().into_owned()]);
+  let rt_partial = NativeRuntime::boot_with_env(&cfg_partial, &svc.logger("cordis"), Some(&penv)).await.expect("partial manifest should boot");
+  let loaded_p = rt_partial.include().wasm_plugins().all();
+  assert_eq!(loaded_p.len(), 2);
+  let alpha_p = loaded_p.iter().find(|p| p.path.ends_with("alpha.wasm")).unwrap();
+  let beta_p = loaded_p.iter().find(|p| p.path.ends_with("beta.wasm")).unwrap();
+  assert!(!alpha_p.manifest.allowed_events.contains("ev:beta"), "beta manifest must not leak to alpha.wasm");
+  assert!(beta_p.manifest.allowed_events.contains("ev:beta"));
+  rt_partial.shutdown(None).await;
+
+  // 3. Unmatched partial manifest fails closed at startup.
+  let man_other = dir.path().join("gamma.manifest.json");
+  std::fs::write(&man_other, r#"{"name":"gamma","allowed_events":["ev:gamma"]}"#).unwrap();
+  let cfg_unmatched = mk_cfg(vec![wasm_a.to_string_lossy().into_owned(), wasm_b.to_string_lossy().into_owned()], vec![man_other.to_string_lossy().into_owned()]);
+  let err = match NativeRuntime::boot_with_env(&cfg_unmatched, &svc.logger("cordis"), Some(&penv)).await {
+    Ok(_) => panic!("unmatched manifest must fail"),
+    Err(e) => e,
+  };
+  assert!(err.to_string().contains("unmatched"), "got: {err}");
+
+  // 4. Duplicate manifest names fail closed at startup.
+  let man_dup = dir.path().join("alpha_dup.manifest.json");
+  std::fs::write(&man_dup, r#"{"name":"alpha","allowed_events":["ev:alpha2"]}"#).unwrap();
+  let cfg_dup = mk_cfg(vec![wasm_a.to_string_lossy().into_owned()], vec![man_a.to_string_lossy().into_owned(), man_dup.to_string_lossy().into_owned()]);
+  let dup_err = match NativeRuntime::boot_with_env(&cfg_dup, &svc.logger("cordis"), Some(&penv)).await {
+    Ok(_) => panic!("duplicate manifest names must fail"),
+    Err(e) => e,
+  };
+  assert!(dup_err.to_string().contains("duplicate"), "got: {dup_err}");
+
+  // 5. Same-stem plugins cannot reuse one manifest.
+  let sub = dir.path().join("sub");
+  std::fs::create_dir_all(&sub).unwrap();
+  let wasm_a2 = sub.join("alpha.wasm");
+  std::fs::write(&wasm_a2, &wasm_bytes).unwrap();
+  let cfg_same_stem = mk_cfg(vec![wasm_a.to_string_lossy().into_owned(), wasm_a2.to_string_lossy().into_owned()], vec![man_a.to_string_lossy().into_owned()]);
+  let rt_same = NativeRuntime::boot_with_env(&cfg_same_stem, &svc.logger("cordis"), Some(&penv)).await.expect("same-stem plugins with one manifest should boot");
+  let loaded_s = rt_same.include().wasm_plugins().all();
+  let with_ev = loaded_s.iter().filter(|p| p.manifest.allowed_events.contains("ev:alpha")).count();
+  assert_eq!(with_ev, 1, "manifest must be bound to at most one plugin");
+  rt_same.shutdown(None).await;
+
+  // 6. Signed manifest with real ML-DSA-65 hex signature boots cleanly.
+  let kp = cordis_integrity::MlDsa65Keypair::generate().unwrap();
+  let mut signed_man = WasmPluginManifest::new("alpha");
+  signed_man.allowed_events.insert("ev:signed".into());
+  let sig = cordis_package_wasm::sign_manifest_ml_dsa_65_signature(kp.secret_key(), &wasm_bytes, &signed_man).unwrap();
+  let signed_json = serde_json::json!({
+    "name": "alpha",
+    "allowed_events": ["ev:signed"],
+    "signature": {
+      "algorithm": sig.algorithm,
+      "public_key": cordis_integrity::codec::encode_hex_lower(&sig.public_key),
+      "signature": cordis_integrity::codec::encode_hex_lower(&sig.signature),
+    }
+  });
+  let man_signed_path = dir.path().join("alpha_signed.manifest.json");
+  std::fs::write(&man_signed_path, serde_json::to_string(&signed_json).unwrap()).unwrap();
+  let cfg_signed = mk_cfg(vec![wasm_a.to_string_lossy().into_owned()], vec![man_signed_path.to_string_lossy().into_owned()]);
+  let rt_signed = NativeRuntime::boot_with_env_and_trust_keys(&cfg_signed, &svc.logger("cordis"), Some(&penv), &[kp.public_key().clone()]).await.expect("signed manifest should boot");
+  assert!(rt_signed.include().wasm_plugins().all()[0].manifest.signature.is_some());
+  rt_signed.shutdown(None).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fs_bridge_remove_and_rename_preserve_leaf_symlinks_and_force_missing() {
+  use std::os::unix::fs::symlink;
+
+  use cordis_cli::wasm_bridges::{WasmFsScope, fs_rpc_service};
+  use cordis_fs::{Fs, LocalFs};
+  use cordis_package_wasm::{FsRemoveRequest, FsRenameRequest};
+  use url::Url;
+
+  let dir = TempDir::new("fs-symlinks");
+  let sandbox = dir.path().join("sandbox");
+  let outside = dir.path().join("outside");
+  std::fs::create_dir_all(&sandbox).unwrap();
+  std::fs::create_dir_all(&outside).unwrap();
+
+  let target = sandbox.join("target.txt");
+  std::fs::write(&target, b"precious").unwrap();
+  let link1 = sandbox.join("link1.txt");
+  symlink(&target, &link1).unwrap();
+
+  let fs = Fs::with_base_url(Url::from_directory_path(&sandbox).unwrap()).unwrap();
+  let _mount = fs.mount("file:", Arc::new(LocalFs::new())).unwrap();
+  let scope = WasmFsScope::new(fs, Url::from_directory_path(&sandbox).unwrap()).unwrap();
+  let rpc = fs_rpc_service(scope);
+  let plugin = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &WasmResourceLimits::default()).with_fs_root(Some(".".into()));
+
+  // 1. Removing a symlink deletes only the symlink and leaves target intact.
+  rpc.call_with_context(&plugin, "remove", encode_postcard(&FsRemoveRequest { path: "link1.txt".into(), recursive: false, force: false }).unwrap()).await.expect("remove symlink");
+  assert!(std::fs::symlink_metadata(&link1).is_err(), "symlink should be removed");
+  assert_eq!(std::fs::read(&target).unwrap(), b"precious", "target must remain intact");
+
+  // 2. Renaming a symlink moves the symlink itself without dereferencing its target.
+  let link2 = sandbox.join("link2.txt");
+  symlink(&target, &link2).unwrap();
+  rpc.call_with_context(&plugin, "rename", encode_postcard(&FsRenameRequest { from: "link2.txt".into(), to: "moved_link.txt".into() }).unwrap()).await.expect("rename symlink");
+  assert!(std::fs::symlink_metadata(&link2).is_err());
+  assert!(std::fs::symlink_metadata(sandbox.join("moved_link.txt")).unwrap().file_type().is_symlink());
+  assert_eq!(std::fs::read(&target).unwrap(), b"precious");
+
+  // 3. Renaming onto a destination symlink replaces the link without overwriting its target.
+  let other = sandbox.join("other.txt");
+  std::fs::write(&other, b"new-content").unwrap();
+  rpc.call_with_context(&plugin, "rename", encode_postcard(&FsRenameRequest { from: "other.txt".into(), to: "moved_link.txt".into() }).unwrap()).await.expect("rename over dest symlink");
+  assert_eq!(std::fs::read(&target).unwrap(), b"precious", "symlink target must not be overwritten");
+  assert_eq!(std::fs::read(sandbox.join("moved_link.txt")).unwrap(), b"new-content");
+
+  // 4. remove(force=true) succeeds on nonexistent nested paths, NotADirectory parents, and dangling symlinks.
+  rpc
+    .call_with_context(&plugin, "remove", encode_postcard(&FsRemoveRequest { path: "no/such/dir/file.txt".into(), recursive: false, force: true }).unwrap())
+    .await
+    .expect("force remove missing nested");
+  rpc
+    .call_with_context(&plugin, "remove", encode_postcard(&FsRemoveRequest { path: "target.txt/child".into(), recursive: false, force: true }).unwrap())
+    .await
+    .expect("force remove under regular file");
+  let dangling = sandbox.join("dangling_link");
+  symlink(sandbox.join("nonexistent_target"), &dangling).unwrap();
+  rpc.call_with_context(&plugin, "remove", encode_postcard(&FsRemoveRequest { path: "dangling_link".into(), recursive: false, force: true }).unwrap()).await.expect("force remove dangling symlink");
+  assert!(std::fs::symlink_metadata(&dangling).is_err());
+
+  // 5. Escaping parent symlink STILL fails closed even with force=true.
+  let outside_secret = outside.join("secret.txt");
+  std::fs::write(&outside_secret, b"secret").unwrap();
+  symlink(&outside, sandbox.join("escape_dir")).unwrap();
+  let esc_err = rpc.call_with_context(&plugin, "remove", encode_postcard(&FsRemoveRequest { path: "escape_dir/secret.txt".into(), recursive: false, force: true }).unwrap()).await;
+  assert!(esc_err.is_err(), "escaping parent symlink must fail closed even with force=true");
+  assert!(outside_secret.is_file(), "outside file must not be deleted");
+}
+
+#[cfg(feature = "ssr")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ssr_bridge_enforces_global_caps_and_collect_head_caps() {
+  use cordis_cli::wasm_bridges::ssr::{MAX_COLLECTED_HEAD_BYTES, MAX_COLLECTED_HEAD_ELEMENTS, MAX_GLOBAL_HEAD_HOOKS, MAX_GLOBAL_SLOT_PROVIDERS};
+  use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
+  use cordis_package_wasm::{RegisterHeadHookRequest, RegisterSlotProviderRequest, SlotProviderSource, SsrHeadElement, WasmPluginHandleSlot, WasmPluginLoader, WasmTrustPolicy};
+
+  let bridge = SsrBridge::new();
+  let svc = ssr_rpc_service(bridge.clone());
+  let limits = WasmResourceLimits { max_head_hooks_per_plugin: MAX_GLOBAL_HEAD_HOOKS + 10, ..WasmResourceLimits::default() };
+
+  // 1. Global head hook cap enforced across multiple owners.
+  for i in 0..MAX_GLOBAL_HEAD_HOOKS {
+    let caller = WasmRpcCallerContext::for_plugin((i % 8) as u64 + 1, Arc::new(HashSet::new()), &limits);
+    svc
+      .call_with_context(&caller, "register_head_hook", encode_postcard(&RegisterHeadHookRequest { priority: i as i32, event_name: format!("h{i}") }).unwrap())
+      .await
+      .expect("within global head hook cap");
+  }
+  let extra_caller = WasmRpcCallerContext::for_plugin(99, Arc::new(HashSet::new()), &limits);
+  let err = svc
+    .call_with_context(&extra_caller, "register_head_hook", encode_postcard(&RegisterHeadHookRequest { priority: 999, event_name: "overflow".into() }).unwrap())
+    .await
+    .expect_err("exceeding global head hook cap must fail");
+  assert!(err.contains("global head hook limit exceeded"), "got: {err}");
+
+  // 2. Global slot provider cap enforced across multiple owners.
+  for i in 0..MAX_GLOBAL_SLOT_PROVIDERS {
+    let caller = WasmRpcCallerContext::for_plugin((i % 8) as u64 + 1, Arc::new(HashSet::new()), &limits);
+    svc
+      .call_with_context(
+        &caller,
+        "register_slot_provider",
+        encode_postcard(&RegisterSlotProviderRequest { priority: i as i32, slot_name: "hero".into(), source: SlotProviderSource::Text("ok".into()) }).unwrap(),
+      )
+      .await
+      .expect("within global slot provider cap");
+  }
+  let slot_err = svc
+    .call_with_context(
+      &extra_caller,
+      "register_slot_provider",
+      encode_postcard(&RegisterSlotProviderRequest { priority: 999, slot_name: "hero".into(), source: SlotProviderSource::Text("overflow".into()) }).unwrap(),
+    )
+    .await
+    .expect_err("exceeding global slot provider cap must fail");
+  assert!(slot_err.contains("global slot provider limit exceeded"), "got: {slot_err}");
+
+  // 3. collect_head_elements enforces MAX_COLLECTED_HEAD_ELEMENTS cap.
+  let dir = TempDir::new("ssr-caps");
+  let ctx = cordis_core::Context::new();
+  let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let many_els: Vec<SsrHeadElement> = (0..(MAX_COLLECTED_HEAD_ELEMENTS + 25)).map(|i| SsrHeadElement::Meta { name: format!("m{i}"), content: "v".into() }).collect();
+  let wasm_many = dir.path().join("many.wasm");
+  std::fs::write(&wasm_many, build_static_plugin_wasm(&encode_postcard(&many_els).unwrap(), b"")).unwrap();
+  let obs_many = cordis_package_wasm::WasmPluginObserver::new();
+  let man_many = WasmPluginManifest::new("many");
+  let comp_many = loader.into_component_with_manifest(loader.compile_file_with_manifest_async(&wasm_many, &man_many).await.unwrap(), &man_many, Some(obs_many.clone())).unwrap();
+  let f_many = ctx.components().use_component_with(comp_many, Arc::new(cordis_package_wasm::WasmPluginConfig::empty()), cordis_core::FiberOptions::default()).unwrap();
+  assert_eq!(f_many.settle().await, cordis_core::FiberSnapshot::Active);
+  let handle_many = obs_many.latest_handle().unwrap();
+
+  let bridge_el = SsrBridge::new();
+  let svc_el = ssr_rpc_service(bridge_el.clone());
+  let slot_many = WasmPluginHandleSlot::new();
+  slot_many.set(handle_many);
+  let caller_many = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &WasmResourceLimits::default()).with_plugin_handle(slot_many);
+  svc_el.call_with_context(&caller_many, "register_head_hook", encode_postcard(&RegisterHeadHookRequest { priority: 0, event_name: "head".into() }).unwrap()).await.unwrap();
+  let collected = bridge_el.collect_head_elements("/", "Home").await;
+  assert_eq!(collected.len(), MAX_COLLECTED_HEAD_ELEMENTS, "must cap collected head elements");
+
+  // 4. collect_head_elements enforces MAX_COLLECTED_HEAD_BYTES cap across hooks.
+  let chunk_css = "a".repeat(32 * 1024);
+  let big_els = vec![SsrHeadElement::Style(chunk_css)];
+  let wasm_big = dir.path().join("big.wasm");
+  std::fs::write(&wasm_big, build_static_plugin_wasm(&encode_postcard(&big_els).unwrap(), b"")).unwrap();
+  let obs_big = cordis_package_wasm::WasmPluginObserver::new();
+  let man_big = WasmPluginManifest::new("big");
+  let comp_big = loader.into_component_with_manifest(loader.compile_file_with_manifest_async(&wasm_big, &man_big).await.unwrap(), &man_big, Some(obs_big.clone())).unwrap();
+  let f_big = ctx.components().use_component_with(comp_big, Arc::new(cordis_package_wasm::WasmPluginConfig::empty()), cordis_core::FiberOptions::default()).unwrap();
+  assert_eq!(f_big.settle().await, cordis_core::FiberSnapshot::Active);
+  let handle_big = obs_big.latest_handle().unwrap();
+
+  let bridge_bytes = SsrBridge::new();
+  let svc_bytes = ssr_rpc_service(bridge_bytes.clone());
+  let slot_big = WasmPluginHandleSlot::new();
+  slot_big.set(handle_big);
+  let hooks_needed = (MAX_COLLECTED_HEAD_BYTES / (32 * 1024)) + 2;
+  let caller_big = WasmRpcCallerContext::for_plugin(2, Arc::new(HashSet::new()), &limits).with_plugin_handle(slot_big);
+  for i in 0..hooks_needed {
+    svc_bytes.call_with_context(&caller_big, "register_head_hook", encode_postcard(&RegisterHeadHookRequest { priority: i as i32, event_name: format!("head-{i}") }).unwrap()).await.unwrap();
+  }
+  let collected_bytes = bridge_bytes.collect_head_elements("/", "Home").await;
+  assert_eq!(collected_bytes.len(), MAX_COLLECTED_HEAD_BYTES / (32 * 1024), "must stop once MAX_COLLECTED_HEAD_BYTES is reached");
+}
+
+#[cfg(all(feature = "hmr", feature = "builder"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hmr_watches_and_atomically_reloads_sidecar_manifest_with_rollback() {
+  use cordis_cli::hmr::{HmrConfig, ReloadErrorPhase, ReloadEvent, WasmHmr};
+  use cordis_core::{Context, FiberOptions, FiberSnapshot};
+  use cordis_package_wasm::{WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmTrustPolicy};
+
+  use crate::common::{build_trapping_init_plugin_wasm, setup_local_fs, wait_watcher_ready};
+
+  let dir = TempDir::new("hmr-sidecar-manifest");
+  let wasm_path = dir.path().join("plug.wasm");
+  let sidecar_path = dir.path().join("plug.wasm.postcard");
+
+  let v1_bytes = build_static_plugin_wasm(b"v1", b"ev1");
+  let v1_hash = cordis_integrity::blake3_hash(&v1_bytes);
+  std::fs::write(&wasm_path, &v1_bytes).unwrap();
+
+  let mut m1 = WasmPluginManifest::new("plug-v1");
+  m1.expected_blake3 = Some(v1_hash.to_hex());
+  m1.limits = Some(cordis_package_wasm::WasmManifestLimits { max_payload_bytes: Some(128 * 1024), ..Default::default() });
+  std::fs::write(&sidecar_path, encode_postcard(&m1).unwrap()).unwrap();
+
+  let ctx = Context::new();
+  let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let hmr = WasmHmr::new(ctx.clone(), loader.clone(), HmrConfig { debounce: Duration::from_millis(30), max_wait: Duration::from_millis(120), ..Default::default() });
+  let obs = WasmPluginObserver::new();
+  let compiled = loader.compile_file_with_manifest_async(&wasm_path, &m1).await.unwrap();
+  let comp = loader.into_component_with_manifest(compiled, &m1, Some(obs.clone())).unwrap();
+  hmr.register(&wasm_path, comp.clone(), m1.clone(), Some(obs)).unwrap();
+  let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+
+  let fs = setup_local_fs();
+  let watcher = hmr.watch_dir(&fs, url::Url::from_directory_path(dir.path()).unwrap()).unwrap();
+  wait_watcher_ready(&watcher).await;
+  let mut rx = hmr.subscribe();
+
+  // 1. Update ONLY the sidecar manifest (.wasm.postcard) with new limits -> triggers watch reload (not skipped!).
+  let mut m1_updated = m1.clone();
+  m1_updated.limits = Some(cordis_package_wasm::WasmManifestLimits { max_payload_bytes: Some(256 * 1024), ..Default::default() });
+  std::fs::write(&sidecar_path, encode_postcard(&m1_updated).unwrap()).unwrap();
+
+  let ev1 = tokio::time::timeout(Duration::from_secs(5), async {
+    loop {
+      let env = rx.recv().await.unwrap();
+      if matches!(env.event, ReloadEvent::Reloaded { .. } | ReloadEvent::Failed { .. }) {
+        return env.event;
+      }
+    }
+  })
+  .await
+  .expect("sidecar manifest update should trigger HMR reload");
+  assert!(matches!(ev1, ReloadEvent::Reloaded { replaced_fibers: 1, .. }), "got: {ev1:?}");
+  assert_eq!(hmr.manifest(&wasm_path).unwrap().limits.as_ref().and_then(|l| l.max_payload_bytes), Some(256 * 1024));
+
+  // 2. Update both .wasm and .wasm.postcard with new expected_blake3 -> succeeds without IntegrityMismatch.
+  let v2_bytes = build_static_plugin_wasm(b"v2", b"ev2");
+  let v2_hash = cordis_integrity::blake3_hash(&v2_bytes);
+  let mut m2 = WasmPluginManifest::new("plug-v2");
+  m2.expected_blake3 = Some(v2_hash.to_hex());
+  m2.limits = Some(cordis_package_wasm::WasmManifestLimits { max_payload_bytes: Some(512 * 1024), ..Default::default() });
+  std::fs::write(&wasm_path, &v2_bytes).unwrap();
+  std::fs::write(&sidecar_path, encode_postcard(&m2).unwrap()).unwrap();
+
+  let ev2 = hmr.reload_path(&wasm_path).await;
+  assert!(matches!(ev2, ReloadEvent::Reloaded { ref plugin_name, replaced_fibers: 1, .. } if plugin_name == "plug-v2"), "got: {ev2:?}");
+  assert_eq!(hmr.manifest(&wasm_path).unwrap().name, "plug-v2");
+
+  // 3. Write trapping .wasm + updated .wasm.postcard -> settle fails and rolls back manifest to plug-v2.
+  let trap_bytes = build_trapping_init_plugin_wasm();
+  let trap_hash = cordis_integrity::blake3_hash(&trap_bytes);
+  let mut m3 = WasmPluginManifest::new("plug-v3-bad");
+  m3.expected_blake3 = Some(trap_hash.to_hex());
+  std::fs::write(&wasm_path, &trap_bytes).unwrap();
+  std::fs::write(&sidecar_path, encode_postcard(&m3).unwrap()).unwrap();
+
+  let ev3 = hmr.reload_path(&wasm_path).await;
+  assert!(matches!(ev3, ReloadEvent::Failed { ref error, .. } if error.phase == ReloadErrorPhase::SettleRollback), "got: {ev3:?}");
+  assert_eq!(hmr.manifest(&wasm_path).unwrap().name, "plug-v2", "manifest must roll back on settle failure");
+  hmr.dispose();
+}
+
+#[cfg(all(feature = "hmr", feature = "builder"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dev_no_hmr_skips_hmr_server_and_rebuilds_cleanly() {
+  use cordis_cli::builder::run_dev_with_shutdown_and_cli_env;
+  use cordis_cli::cli::DevOptions;
+  use cordis_cli::config::BuildRunOptions;
+
+  let dir = TempDir::new("dev-no-hmr");
+  let src_dir = dir.path().join("src_plug");
+  std::fs::create_dir_all(&src_dir).unwrap();
+  let out_wasm = dir.path().join("dist/plug.wasm");
+  let marker_src = src_dir.join("main.rs");
+  std::fs::write(&marker_src, "// v1\n").unwrap();
+
+  // Write a valid .wasm fixture that the custom build command copies into dist/plug.wasm.
+  let fixture_wasm = dir.path().join("fixture.wasm");
+  std::fs::write(&fixture_wasm, build_static_plugin_wasm(b"ok", b"ev")).unwrap();
+
+  let cfg_path = dir.path().join("cordis.yml");
+  std::fs::write(
+    &cfg_path,
+    format!(
+      "- id: plug\n  name: dist/plug.wasm\n  builds:\n    - id: plug\n      source: src_plug\n      toolchain: rust\n      build: [cp, \"{}\", \"{}\"]\n      output: dist/plug.wasm\n",
+      fixture_wasm.display(),
+      out_wasm.display()
+    ),
+  )
+  .unwrap();
+
+  let hmr_port = crate::common::free_loopback_port();
+  let env_opts = EnvLoadOptions { no_env: true, ..Default::default() };
+  let dev_opts = DevOptions {
+    config: WorkerConfig {
+      base_url: Some(dir.path().to_string_lossy().into_owned()),
+      path: cfg_path.to_string_lossy().into_owned(),
+      env: env_opts.clone(),
+      allow_unsigned_wasm: true,
+      ..Default::default()
+    },
+    build: BuildRunOptions::default(),
+    env: env_opts,
+    debounce_ms: 40,
+    hmr_port,
+    hmr_port_explicit: true,
+    no_hmr: true,
+  };
+  let env_res = cordis_cli::load_cli_env_for_config_with_process_env(&dev_opts.config.path, &dev_opts.config.env, &BTreeMap::new()).unwrap();
+
+  let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+  let (tx, rx) = tokio::sync::oneshot::channel();
+  let dev_task = tokio::spawn(async move {
+    run_dev_with_shutdown_and_cli_env(dev_opts, &env_res, async move {
+      let _ = ready_tx.send(());
+      let _ = rx.await;
+    })
+    .await
+  });
+
+  tokio::time::timeout(Duration::from_secs(5), ready_rx).await.expect("dev server startup timed out").expect("dev exited before ready");
+  assert!(out_wasm.is_file(), "initial build artifact should exist");
+
+  // With --no-hmr, the HMR HTTP server port must NOT be listening.
+  assert!(tokio::net::TcpStream::connect(("127.0.0.1", hmr_port)).await.is_err(), "HMR port must not be bound when --no-hmr is set");
+
+  // Trigger a source change and verify rebuild executes cleanly without HMR.
+  let v2_bytes = build_static_plugin_wasm(b"v2-rebuilt", b"ev");
+  std::fs::write(&fixture_wasm, &v2_bytes).unwrap();
+  std::fs::write(&marker_src, "// v2\n").unwrap();
+  tokio::time::timeout(Duration::from_secs(5), async {
+    while std::fs::read(&out_wasm).ok().as_deref() != Some(v2_bytes.as_slice()) {
+      tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+  })
+  .await
+  .expect("source change should trigger rebuild even with --no-hmr");
+
+  let _ = tx.send(());
+  let code = dev_task.await.unwrap().expect("dev should exit cleanly");
+  assert_eq!(code, 0);
+}

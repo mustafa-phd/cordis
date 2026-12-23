@@ -153,14 +153,14 @@ pub fn redact_config_value(v: &ConfigValue, reveal: bool) -> ConfigValue {
   }
 }
 
-fn collect_plugins<'a>(v: &'a ConfigValue, out: &mut Vec<(Option<&'a str>, &'a str, &'a ConfigValue)>) {
+fn collect_plugins<'a>(v: &'a ConfigValue, out: &mut Vec<(Option<&'a str>, &'a str, &'a ConfigValue, bool)>) {
   const KEYS: &[&str] = &["plugins", "wasm_plugins", "wasmPlugins"];
-  let _ = walk_config_objects(v, KEYS, &mut |_, es| {
+  let _ = walk_config_objects(v, KEYS, &mut |_, es, disabled| {
     if let Some(n) = es.get("name").and_then(ConfigValue::as_str)
       && n != GROUP_NAME
     {
       let cfg = es.get("config").unwrap_or(&ConfigValue::Null);
-      out.push((es.get("id").and_then(ConfigValue::as_str), n, cfg));
+      out.push((es.get("id").and_then(ConfigValue::as_str), n, cfg, disabled));
     }
     Ok::<(), std::convert::Infallible>(())
   });
@@ -172,7 +172,15 @@ fn check_config_value(value: &ConfigValue, cfg_path: &str, diags: &mut Vec<Check
   }
   let mut entries = Vec::new();
   collect_plugins(value, &mut entries);
-  for (_, name, cfg) in entries {
+  for (_, name, cfg, disabled) in entries {
+    if disabled {
+      if cordis_package_wasm::find_forbidden_native_extension(name).is_some()
+        && let Err(e) = validate_wasm_plugin_path(name)
+      {
+        diags.push(fdiag("plugin_policy", name, e.to_string()));
+      }
+      continue;
+    }
     if !name.starts_with("@cordisjs/") {
       if let Err(e) = validate_wasm_plugin_path(name) {
         diags.push(fdiag("plugin_policy", name, e.to_string()));
@@ -481,7 +489,97 @@ mod native {
   fn config_wasm_paths_from_value(v: &ConfigValue) -> Vec<String> {
     let mut es = Vec::new();
     collect_plugins(v, &mut es);
-    es.into_iter().map(|(_, n, _)| n).filter(|n| is_wasm_path(n)).map(String::from).collect()
+    es.into_iter().filter(|(_, _, _, disabled)| !disabled).map(|(_, n, _, _)| n).filter(|n| is_wasm_path(n)).map(String::from).collect()
+  }
+
+  #[cfg(feature = "builder")]
+  fn executable_exists_in_dir(dir: &Path, prog: &str) -> bool {
+    if dir.join(prog).is_file() {
+      return true;
+    }
+    let ext = std::env::consts::EXE_SUFFIX;
+    !ext.is_empty() && !prog.ends_with(ext) && dir.join(format!("{prog}{ext}")).is_file()
+  }
+
+  #[cfg(feature = "builder")]
+  fn executable_available(prog: &str, source_dir: &Path, penv: &BTreeMap<String, String>, check_wasi_sdk_bin: bool) -> bool {
+    if prog.contains('/') || prog.contains('\\') {
+      let p = resolve_rel(source_dir, prog);
+      if p.is_file() {
+        return true;
+      }
+      let ext = std::env::consts::EXE_SUFFIX;
+      return !ext.is_empty() && !prog.ends_with(ext) && PathBuf::from(format!("{}{ext}", p.display())).is_file();
+    }
+    if check_wasi_sdk_bin
+      && let Some(sdk) = penv.get("WASI_SDK_PATH").map(String::as_str).map(str::trim).filter(|s| !s.is_empty())
+      && executable_exists_in_dir(&Path::new(sdk).join("bin"), prog)
+    {
+      return true;
+    }
+    let Some(path_var) = penv.get("PATH").map(String::as_str).filter(|s| !s.is_empty()) else {
+      return false;
+    };
+    std::env::split_paths(path_var).any(|dir| executable_exists_in_dir(&dir, prog))
+  }
+
+  #[cfg(feature = "builder")]
+  fn check_plugin_build_toolchains(cfg_val: &ConfigValue, base: &Path, penv: &BTreeMap<String, String>, checks: &mut Vec<DoctorCheck>) {
+    use crate::config::PluginToolchain;
+    use CheckStatus::*;
+
+    let builds = match extract_plugin_builds(cfg_val) {
+      Ok(b) => b,
+      Err(e) => {
+        checks.push(dcheck("builds", Fail, e.to_string()));
+        return;
+      }
+    };
+    for (i, build) in builds.iter().enumerate() {
+      let build_id = build.id.clone().unwrap_or_else(|| format!("plugin-{i}"));
+      let check_name = format!("toolchain:{build_id}");
+      let source_dir = resolve_rel(base, &build.source);
+      if !build.build.is_empty() {
+        let prog = build.build[0].as_str();
+        if executable_available(prog, &source_dir, penv, false) {
+          checks.push(dcheck(&check_name, Pass, format!("custom build command ready ({prog})")));
+        } else {
+          checks.push(dcheck(&check_name, Fail, format!("missing custom build binary `{prog}` in PATH")));
+        }
+        continue;
+      }
+      let tc = match crate::builder::resolve_plugin_toolchain(build.toolchain, &source_dir) {
+        Ok(tc) => tc,
+        Err(e) => {
+          checks.push(dcheck(&check_name, Fail, e.to_string()));
+          continue;
+        }
+      };
+      let required = crate::builder::preset_required_binaries(tc, &source_dir);
+      let mut missing = Vec::new();
+      for prog in &required {
+        let check_sdk_bin = matches!(prog.as_str(), "clang" | "clang++");
+        if !executable_available(prog, &source_dir, penv, check_sdk_bin) {
+          missing.push(prog.clone());
+        }
+      }
+      if matches!(tc, PluginToolchain::C | PluginToolchain::Cpp) {
+        match penv.get("WASI_SDK_PATH").map(String::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+          None => missing.push("WASI_SDK_PATH (missing share/wasi-sysroot)".to_owned()),
+          Some(sdk) => {
+            let sysroot = Path::new(sdk).join("share/wasi-sysroot");
+            if !sysroot.is_dir() {
+              missing.push(format!("WASI_SDK_PATH/share/wasi-sysroot ({})", sysroot.display()));
+            }
+          }
+        }
+      }
+      if missing.is_empty() {
+        checks.push(dcheck(&check_name, Pass, format!("toolchain={tc} ready ({})", required.join(", "))));
+      } else {
+        checks.push(dcheck(&check_name, Fail, format!("toolchain={tc} missing required tool(s): {}", missing.join(", "))));
+      }
+    }
   }
 
   fn diff_resolved_configs(active: &ResolvedConfig, target: &ResolvedConfig, key: Option<&str>, reveal: bool, show_origins: bool) -> ConfigValue {
@@ -738,11 +836,13 @@ mod native {
     };
     let mut checks = vec![build_env_doctor_check(env_res.as_ref()), features_check];
     let mut wasm_paths = extra.to_vec();
+    let mut resolved_value: Option<ConfigValue> = None;
     match &env_res {
       Ok(er) => match resolve_config_sync(cfg_path, er, env_opts.env_prefix.as_deref(), cli_overrides) {
         Ok(resolved) => {
           checks.push(dcheck("config", Pass, format!("resolved {cs} (mode={})", resolved.mode)));
           wasm_paths.extend(config_wasm_paths_from_value(&resolved.value));
+          resolved_value = Some(resolved.value);
         }
         Err(e) => checks.push(dcheck("config", Fail, e)),
       },
@@ -754,11 +854,18 @@ mod native {
           } else {
             checks.push(dcheck("config", Pass, format!("parsed {cs}")));
             wasm_paths.extend(config_wasm_paths_from_value(&doc.value));
+            resolved_value = Some(doc.value);
           }
         }
         Err(e) => checks.push(dcheck("config", Fail, format!("config unreadable ({cs}): {e}"))),
       },
     }
+    #[cfg(feature = "builder")]
+    if let Some(ref cfg_val) = resolved_value {
+      check_plugin_build_toolchains(cfg_val, base, penv, &mut checks);
+    }
+    #[cfg(not(feature = "builder"))]
+    let _ = &resolved_value;
     let store = (!keys.is_empty()).then(|| load_trust_store_from_paths(keys, Some(base))).and_then(|r| r.map_err(|e| checks.push(dcheck("trust-store", Fail, e))).ok());
     for raw in wasm_paths {
       let res: Result<&str, String> = (|| {
@@ -793,10 +900,11 @@ mod native {
   pub fn build_dependency_graph_from_value(value: &ConfigValue) -> DependencyGraphSnapshot {
     let mut es = Vec::new();
     collect_plugins(value, &mut es);
-    let mut seen = HashSet::with_capacity(es.len() + 1);
+    let active: Vec<_> = es.into_iter().filter(|(_, _, _, disabled)| !disabled).collect();
+    let mut seen = HashSet::with_capacity(active.len() + 1);
     seen.insert("root".to_string());
-    let (mut nodes, mut edges) = (vec!["root".to_string()], Vec::with_capacity(es.len()));
-    for (id, name, _) in es {
+    let (mut nodes, mut edges) = (vec!["root".to_string()], Vec::with_capacity(active.len()));
+    for (id, name, _, _) in active {
       let l = id.unwrap_or(name).to_string();
       if seen.insert(l.clone()) {
         nodes.push(l.clone());

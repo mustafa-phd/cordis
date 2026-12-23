@@ -16,6 +16,8 @@ mod cli_and_cwd_tests;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod cli_bugfix_integration_tests;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+mod cli_diagnostics_bridges_hmr_tests;
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod consolidation_tests;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod diagnostics_tests;

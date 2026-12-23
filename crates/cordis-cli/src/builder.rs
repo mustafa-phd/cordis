@@ -266,6 +266,18 @@ pub fn preset_build_steps(tc: PluginToolchain, dir: &Path, target: &str, world: 
   }
 }
 
+pub(crate) fn preset_required_binaries(tc: PluginToolchain, dir: &Path) -> Vec<String> {
+  let mut bins = Vec::new();
+  for step in preset_build_steps(tc, dir, "wasm32-wasip2", DEFAULT_WIT_WORLD, false, Path::new("out.wasm")) {
+    if let Some(prog) = step.first()
+      && !bins.iter().any(|b| b == prog)
+    {
+      bins.push(prog.clone());
+    }
+  }
+  bins
+}
+
 pub fn matches_source_watch_path_with_filters(rel_path: &str, tc: PluginToolchain, extra_ext: &[String], extra_ignore: &HashSet<String>, ignore_matcher: Option<&GlobMatcher>) -> bool {
   let norm = rel_path.replace('\\', "/");
   let t = norm.trim_start_matches("./").trim_start_matches('/');
@@ -895,16 +907,18 @@ async fn run_dev_with_shutdown_signal(mut opts: DevOptions, env: &CliEnvResult, 
   let _fs_mount = fs.mount("file:", Arc::new(LocalFs::new())).map_err(bmsg)?;
 
   #[cfg(feature = "hmr")]
-  let hmr = {
+  let hmr = if !opts.no_hmr {
     let hmr = WasmHmr::new(rt.ctx().clone(), rt.wasm_loader().clone(), HmrConfig { debounce: win, max_wait, ..Default::default() });
     for p in rt.include().wasm_plugins().all() {
       let _ = hmr.register(&p.path, p.component, (*p.manifest).clone(), Some(p.observer));
     }
-    hmr
+    Some(hmr)
+  } else {
+    None
   };
 
   #[cfg(feature = "hmr")]
-  let hmr_server = if !opts.no_hmr {
+  let hmr_server = if let Some(ref hmr) = hmr {
     let mut watch_candidates: Vec<PathBuf> = Vec::new();
     let cfg_path = Path::new(&opts.config.path);
     let cfg_base = cfg_path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
@@ -998,7 +1012,7 @@ async fn run_dev_with_shutdown_signal(mut opts: DevOptions, env: &CliEnvResult, 
           let sum = build_all_plugins_with_signing_and_env(&dirty, jobs, kc, Some(dev_env.as_ref())).await;
           print_build_summary(&sum);
           #[cfg(feature = "hmr")]
-          {
+          if let Some(ref hmr_bg) = hmr_bg {
             let mut rebuilt = Vec::new();
             for (outcome, spec) in sum.outcomes.iter().zip(dirty.iter()) {
               match outcome {
@@ -1046,7 +1060,9 @@ async fn run_dev_with_shutdown_signal(mut opts: DevOptions, env: &CliEnvResult, 
     if let Some(srv) = hmr_server {
       srv.shutdown().await;
     }
-    hmr.dispose();
+    if let Some(hmr) = hmr {
+      hmr.dispose();
+    }
   }
   rt.shutdown(sig).await;
   Ok(0)

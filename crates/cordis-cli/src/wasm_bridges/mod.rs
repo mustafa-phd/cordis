@@ -1041,6 +1041,37 @@ pub mod fs {
       Ok(canon_target)
     }
 
+    async fn resolve_parent_canonical_checked(&self, vp: &str, action: &str) -> Result<Url, (Option<FsErrorCode>, String)> {
+      let lexical = self.resolve_sandboxed(vp).map_err(|e| (None, e))?;
+      let root_trimmed = self.root_url.as_str().trim_end_matches('/');
+      if lexical.as_str().trim_end_matches('/') == root_trimmed {
+        return Err((None, format!("access denied: cannot {action} sandbox root")));
+      }
+      let Some((parent, leaf)) = split_url_parent_leaf(&lexical) else {
+        return Err((None, format!("access denied: virtual path {vp:?} escapes sandbox root")));
+      };
+      if leaf.is_empty() || !url_within(&self.root_url, &parent) {
+        return Err((None, format!("access denied: virtual path {vp:?} escapes sandbox root")));
+      }
+      let canon_root = self.canonical_root_url().await.map_err(|_| (None, format!("access denied: virtual path {vp:?} escapes sandbox root")))?;
+      let canon_parent = self.fs.realpath(parent).await.map_err(|e| (Some(e.code), format!("access denied: failed to resolve parent of virtual path {vp:?}: {}", e.code)))?;
+      if !url_within(canon_root, &canon_parent) || self.parent_boundary.as_ref().is_some_and(|b| !url_within(b, &canon_parent)) {
+        return Err((None, format!("access denied: virtual path {vp:?} escapes sandbox root")));
+      }
+      let target = append_url_segments(&canon_parent, &[leaf], false).map_err(|e| (None, e))?;
+      if !url_within(canon_root, &target) || self.parent_boundary.as_ref().is_some_and(|b| !url_within(b, &target)) {
+        return Err((None, format!("access denied: virtual path {vp:?} escapes sandbox root")));
+      }
+      if target.as_str().trim_end_matches('/') == canon_root.as_str().trim_end_matches('/') {
+        return Err((None, format!("access denied: cannot {action} sandbox root")));
+      }
+      Ok(target)
+    }
+
+    pub async fn resolve_parent_canonical(&self, vp: &str) -> Result<Url, String> {
+      self.resolve_parent_canonical_checked(vp, "operate on").await.map_err(|(_, e)| e)
+    }
+
     pub async fn resolve_canonical_for_write(&self, vp: &str) -> Result<Url, String> {
       let lexical = self.resolve_sandboxed(vp)?;
       if self.root_url.scheme() != "file" {
@@ -1245,22 +1276,22 @@ pub mod fs {
           }
           "remove" => {
             let req: FsRemoveRequest = decode_rpc(&payload)?;
-            let url = scope.resolve_canonical(&req.path).await?;
-            let canon_root = scope.canonical_root_url().await?;
-            if url.as_str().trim_end_matches('/') == canon_root.as_str().trim_end_matches('/') {
-              return Err("access denied: cannot remove sandbox root".into());
+            let url = match scope.resolve_parent_canonical_checked(&req.path, "remove").await {
+              Ok(u) => u,
+              Err((Some(FsErrorCode::NotFound | FsErrorCode::NotADirectory), _)) if req.force => return encode_rpc(&()),
+              Err((_, e)) => return Err(e),
+            };
+            match scope.fs().remove(url, RemoveOptions { recursive: req.recursive, force: req.force }).await {
+              Ok(()) => {}
+              Err(e) if req.force && matches!(e.code, FsErrorCode::NotFound | FsErrorCode::NotADirectory) => {}
+              Err(e) => return Err(e.to_string()),
             }
-            scope.fs().remove(url, RemoveOptions { recursive: req.recursive, force: req.force }).await.map_err(|e| e.to_string())?;
             encode_rpc(&())
           }
           "rename" => {
             let req: FsRenameRequest = decode_rpc(&payload)?;
-            let from = scope.resolve_canonical(&req.from).await?;
-            let canon_root = scope.canonical_root_url().await?;
-            if from.as_str().trim_end_matches('/') == canon_root.as_str().trim_end_matches('/') {
-              return Err("access denied: cannot rename sandbox root".into());
-            }
-            let to = scope.resolve_canonical_for_write(&req.to).await?;
+            let from = scope.resolve_parent_canonical_checked(&req.from, "rename").await.map_err(|(_, e)| e)?;
+            let to = scope.resolve_parent_canonical_checked(&req.to, "rename").await.map_err(|(_, e)| e)?;
             scope.fs().rename(from, to).await.map_err(|e| e.to_string())?;
             encode_rpc(&())
           }
@@ -1626,6 +1657,19 @@ pub mod ssr {
   use std::sync::atomic::{AtomicU64, Ordering};
   use std::sync::{Arc, Mutex};
 
+  pub const MAX_GLOBAL_HEAD_HOOKS: usize = 512;
+  pub const MAX_GLOBAL_SLOT_PROVIDERS: usize = 512;
+  pub const MAX_COLLECTED_HEAD_ELEMENTS: usize = 256;
+  pub const MAX_COLLECTED_HEAD_BYTES: usize = 256 * 1024;
+
+  fn head_element_bytes(el: &SsrHeadElement) -> usize {
+    match el {
+      SsrHeadElement::Meta { name, content } => name.len().saturating_add(content.len()),
+      SsrHeadElement::Link { rel, href } => rel.len().saturating_add(href.len()),
+      SsrHeadElement::Style(css) => css.len(),
+    }
+  }
+
   struct HeadHookEntry {
     priority: i32,
     event_name: String,
@@ -1711,11 +1755,25 @@ pub mod ssr {
           .collect()
       };
       let mut out = Vec::new();
-      for (ev, slot) in hooks {
+      let mut total_bytes = 0usize;
+      'outer: for (ev, slot) in hooks {
+        if out.len() >= MAX_COLLECTED_HEAD_ELEMENTS || total_bytes >= MAX_COLLECTED_HEAD_BYTES {
+          break;
+        }
         if let Some(handle) = slot.get()
           && let Ok(els) = handle.call_service_typed::<(&str, &str), Vec<SsrHeadElement>>(SERVICE_SSR, &ev, &(path, title)).await
         {
-          out.extend(els);
+          for el in els {
+            if out.len() >= MAX_COLLECTED_HEAD_ELEMENTS {
+              break 'outer;
+            }
+            let next_bytes = total_bytes.saturating_add(head_element_bytes(&el));
+            if next_bytes > MAX_COLLECTED_HEAD_BYTES {
+              break 'outer;
+            }
+            total_bytes = next_bytes;
+            out.push(el);
+          }
         }
       }
       out
@@ -1765,6 +1823,9 @@ pub mod ssr {
             let req: RegisterHeadHookRequest = decode_rpc(&payload)?;
             let id = {
               let mut g = lock(&bridge.inner);
+              if g.head_hooks.len() >= MAX_GLOBAL_HEAD_HOOKS {
+                return Err(format!("global head hook limit exceeded (max {MAX_GLOBAL_HEAD_HOOKS})"));
+              }
               if g.head_hooks.count(caller.owner_id()) >= caller.max_head_hooks_per_plugin() {
                 return Err(format!("head hook limit exceeded (max {})", caller.max_head_hooks_per_plugin()));
               }
@@ -1793,6 +1854,9 @@ pub mod ssr {
             let req: RegisterSlotProviderRequest = decode_rpc(&payload)?;
             let id = {
               let mut g = lock(&bridge.inner);
+              if g.slot_providers.len() >= MAX_GLOBAL_SLOT_PROVIDERS {
+                return Err(format!("global slot provider limit exceeded (max {MAX_GLOBAL_SLOT_PROVIDERS})"));
+              }
               if g.slot_providers.count(caller.owner_id()) >= caller.max_head_hooks_per_plugin() {
                 return Err(format!("slot provider limit exceeded (max {})", caller.max_head_hooks_per_plugin()));
               }
