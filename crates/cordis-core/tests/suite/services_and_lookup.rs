@@ -1212,3 +1212,189 @@ async fn wait_free_concurrent_service_lookup_set_dispose_and_cache_invalidation(
   assert_eq!(root.service::<TargetService>().expect_err("disposed provider service must fail").kind, AccessErrorKind::NotProvided);
   assert_eq!(iso_ctx.service::<TargetService>().unwrap().0, "i0");
 }
+
+// ---------------------------------------------------------------------------
+// Zero-clone borrowed service lookup closures
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn borrowed_service_lookups_avoid_arc_clone_and_preserve_errors_isolation_and_checks() {
+  let root = Context::new();
+  let svc_arc = Arc::new(BenchService(123));
+  let _d_svc = root.provide(Arc::clone(&svc_arc)).unwrap();
+  let named_arc = Arc::new(456u64);
+  let _d_named = root.provide_named("borrowed-named", Arc::clone(&named_arc)).unwrap();
+
+  // Zero Arc::clone proof on root typed and named borrowed paths.
+  let baseline_svc_count = Arc::strong_count(&svc_arc);
+  let baseline_named_count = Arc::strong_count(&named_arc);
+  let v = root
+    .with_service::<BenchService, _>(|s| {
+      assert_eq!(Arc::strong_count(&svc_arc), baseline_svc_count, "with_service must not clone service Arc");
+      s.0
+    })
+    .unwrap();
+  assert_eq!(v, 123);
+  assert_eq!(
+    root.try_with_service::<BenchService, _>(|s| {
+      assert_eq!(Arc::strong_count(&svc_arc), baseline_svc_count);
+      s.0
+    }),
+    Some(123)
+  );
+  assert_eq!(
+    root
+      .with_service_named::<u64, _>("borrowed-named", |n| {
+        assert_eq!(Arc::strong_count(&named_arc), baseline_named_count, "with_service_named must not clone named Arc");
+        *n
+      })
+      .unwrap(),
+    456
+  );
+  assert_eq!(
+    root.try_with_named::<u64, _>("borrowed-named", |n| {
+      assert_eq!(Arc::strong_count(&named_arc), baseline_named_count);
+      *n
+    }),
+    Some(456)
+  );
+
+  // ServiceRegistry borrowed methods match Context methods.
+  let reg = root.services();
+  assert_eq!(reg.with_service::<BenchService, _>(|s| s.0).unwrap(), 123);
+  assert_eq!(reg.try_with_service::<BenchService, _>(|s| s.0), Some(123));
+  assert_eq!(reg.with_service_named::<u64, _>("borrowed-named", |n| *n).unwrap(), 456);
+  assert_eq!(reg.try_with_named::<u64, _>("borrowed-named", |n| *n), Some(456));
+
+  // Type mismatch and NotProvided errors.
+  assert_eq!(root.with_service_named::<String, _>("borrowed-named", |s| s.len()).unwrap_err().kind, AccessErrorKind::TypeMismatch);
+  assert!(root.try_with_named::<String, _>("borrowed-named", |s| s.len()).is_none());
+  assert_eq!(root.with_service::<OuterSvc, _>(|_| ()).unwrap_err().kind, AccessErrorKind::NotProvided);
+  assert!(root.try_with_service::<OuterSvc, _>(|_| ()).is_none());
+  assert_eq!(root.with_service_named::<u64, _>("no-such-svc", |n| *n).unwrap_err().kind, AccessErrorKind::NotProvided);
+
+  // Service::check rejection returns None / NotProvided without cloning.
+  let checked_arc = Arc::new(CheckedSvc { version: 9, allow_root: false });
+  let _d_chk = root.provide(Arc::clone(&checked_arc)).unwrap();
+  assert_eq!(root.with_service::<CheckedSvc, _>(|s| s.version).unwrap_err().kind, AccessErrorKind::NotProvided);
+  assert!(root.try_with_service::<CheckedSvc, _>(|s| s.version).is_none());
+  assert_eq!(root.service::<CheckedSvc>().unwrap_err().kind, AccessErrorKind::NotProvided);
+
+  // Isolation realms and non-root admission / NotInjected / InactiveContext.
+  let iso = root.isolate::<BenchService>(None);
+  let _d_iso = iso.provide(Arc::new(BenchService(999))).unwrap();
+  assert_eq!(iso.with_service::<BenchService, _>(|s| s.0).unwrap(), 999);
+  assert_eq!(root.with_service::<BenchService, _>(|s| s.0).unwrap(), 123);
+
+  let sibling_provider = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.provide(Arc::new(SlotSvcB("sibling-only")))?;
+        ctx.provide_named("sibling-named", Arc::new(789u64))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("SiblingProviderBorrowed"),
+    )
+    .unwrap();
+  sibling_provider.await_active().await.unwrap();
+
+  let uninjected = root.use_component(noop_component("UninjectedBorrowed")).unwrap();
+  uninjected.await_active().await.unwrap();
+  assert_eq!(uninjected.ctx().with_service::<SlotSvcB, _>(|s| s.0).unwrap_err().kind, AccessErrorKind::NotInjected);
+  assert_eq!(uninjected.ctx().with_service_named::<u64, _>("sibling-named", |n| *n).unwrap_err().kind, AccessErrorKind::NotInjected);
+
+  let injected = root.use_component(noop_component("InjectedBorrowed").with_inject([BenchService::NAME, CheckedSvc::NAME, SlotSvcB::NAME, "sibling-named"])).unwrap();
+  injected.await_active().await.unwrap();
+  let ic = injected.ctx();
+  // First call populates per-fiber cache; second call hits cached fast path with zero Arc::clone.
+  assert_eq!(ic.with_service::<BenchService, _>(|s| s.0).unwrap(), 123);
+  assert_eq!(
+    ic.with_service::<BenchService, _>(|s| {
+      assert_eq!(Arc::strong_count(&svc_arc), baseline_svc_count, "cached non-root with_service must not clone service Arc");
+      s.0
+    })
+    .unwrap(),
+    123
+  );
+  assert_eq!(ic.with_service::<CheckedSvc, _>(|s| s.version).unwrap(), 9);
+  assert_eq!(ic.with_service::<SlotSvcB, _>(|s| s.0).unwrap(), "sibling-only");
+  assert_eq!(ic.with_service_named::<u64, _>("sibling-named", |n| *n).unwrap(), 789);
+
+  // InactiveContext for pending fiber.
+  let pending = root.use_component(noop_component("PendingBorrowed").with_inject([OuterSvc::NAME])).unwrap();
+  root.flush().await;
+  assert_eq!(pending.state(), FiberState::Pending);
+  assert_eq!(pending.ctx().with_service::<OuterSvc, _>(|_| ()).unwrap_err().kind, AccessErrorKind::InactiveContext);
+
+  // Bound-dependency fallback during unloading when provider slot is already removed.
+  let bound_seen = Arc::new(AtomicUsize::new(0));
+  let bound_seen_c = Arc::clone(&bound_seen);
+  let provider = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.provide(Arc::new(InnerSvc("bound-ok")))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("BoundProvider"),
+    )
+    .unwrap();
+  provider.await_active().await.unwrap();
+  let consumer = root
+    .use_component(
+      Component::new(move |ctx| {
+        let ctx_c = ctx.clone();
+        let seen = Arc::clone(&bound_seen_c);
+        ctx.effect(
+          move || {
+            Ok(EffectOutput::sync(move || {
+              let label = ctx_c.with_service::<InnerSvc, _>(|s| s.0).unwrap();
+              assert_eq!(label, "bound-ok");
+              seen.fetch_add(1, Ordering::SeqCst);
+              Ok(())
+            }))
+          },
+          Some("read-bound-on-unload"),
+        )?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("BoundConsumer")
+      .with_inject([InnerSvc::NAME]),
+    )
+    .unwrap();
+  consumer.await_active().await.unwrap();
+  provider.dispose().await.unwrap();
+  root.flush().await;
+  assert_eq!(bound_seen.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn concurrent_multithreaded_borrowed_lookups_with_isolation_and_child_cache() {
+  let root = Context::new();
+  let _d_root = root.provide(Arc::new(BenchService(7))).unwrap();
+  let iso = root.isolate::<BenchService>(Some(RealmId::new()));
+  let _d_iso = iso.provide(Arc::new(BenchService(77))).unwrap();
+  let _d_named = root.provide_named("mt-borrowed-named", Arc::new(99u64)).unwrap();
+
+  let child = root.use_component(noop_component("MtBorrowedChild").with_inject([BenchService::NAME])).unwrap();
+  child.await_active().await.unwrap();
+  let child_ctx = child.ctx();
+  assert_eq!(child_ctx.with_service::<BenchService, _>(|s| s.0).unwrap(), 7);
+
+  let bar = Arc::new(Barrier::new(4));
+  let mut handles = Vec::new();
+  for _ in 0..4 {
+    let (r, i, c, b) = (root.clone(), iso.clone(), child_ctx.clone(), Arc::clone(&bar));
+    handles.push(thread::spawn(move || {
+      b.wait();
+      for _ in 0..5_000 {
+        assert_eq!(r.with_service::<BenchService, _>(|s| s.0).unwrap(), 7);
+        assert_eq!(i.with_service::<BenchService, _>(|s| s.0).unwrap(), 77);
+        assert_eq!(c.with_service::<BenchService, _>(|s| s.0).unwrap(), 7);
+        assert_eq!(r.try_with_named::<u64, _>("mt-borrowed-named", |n| *n), Some(99));
+      }
+    }));
+  }
+  for h in handles {
+    h.join().unwrap();
+  }
+}
