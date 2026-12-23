@@ -1,6 +1,6 @@
 # Cordis JavaScript WebAssembly Plugin Example
 
-A minimal **JavaScript** WebAssembly Component Model plugin implementing the `cordis:plugin@1.0.0` WIT world (`wit/cordis-plugin.wit`).
+A minimal **JavaScript** WebAssembly Component Model plugin implementing the `cordis:plugin@1.0.0` WIT world (`../wit/cordis-plugin.wit`).
 
 > For a TypeScript starter with `tsconfig.json`, see [`examples/wasm-plugin-ts`](../wasm-plugin-ts).
 

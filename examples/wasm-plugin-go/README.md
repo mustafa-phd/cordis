@@ -1,6 +1,6 @@
 # Cordis Go (TinyGo) WebAssembly Plugin Example
 
-A minimal **Go** WebAssembly Component Model plugin implementing the `cordis:plugin@1.0.0` WIT world (`wit/cordis-plugin.wit`).
+A minimal **Go** WebAssembly Component Model plugin implementing the `cordis:plugin@1.0.0` WIT world (`../wit/cordis-plugin.wit`).
 
 It decodes binary `postcard` configuration during `guest.apply`, registers the `example` service via `host.provide`, handles `guest.on-call` RPC requests (zero JSON), invokes host services via `host.call`, and emits a `lifecycle:disposed` event via `host.emit` on shutdown.
 
@@ -12,9 +12,9 @@ It decodes binary `postcard` configuration during `guest.apply`, registers the `
 ## Build
 
 ```bash
-wit-bindgen-go generate --world plugin --out internal/gen ./wit
+wit-bindgen-go generate --world plugin --out internal/gen ../wit
 mkdir -p build
-tinygo build -target=wasip2 --wit-package ./wit --wit-world plugin \
+tinygo build -target=wasip2 --wit-package ../wit --wit-world plugin \
   -o build/cordis_example_wasm_plugin_go.wasm .
 ```
 

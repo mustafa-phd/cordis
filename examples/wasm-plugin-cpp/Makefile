@@ -2,6 +2,7 @@ WASI_SDK_PATH ?= /opt/wasi-sdk
 CC            := $(WASI_SDK_PATH)/bin/clang
 CXX           := $(WASI_SDK_PATH)/bin/clang++
 WIT_BINDGEN   ?= wit-bindgen
+WIT_DIR       := ../wit
 OUT_DIR       := build
 GEN_DIR       := gen
 TARGET_WASM   := $(OUT_DIR)/cordis_example_wasm_plugin_cpp.wasm
@@ -12,7 +13,7 @@ all: $(TARGET_WASM)
 
 bindings:
 	mkdir -p $(GEN_DIR)
-	$(WIT_BINDGEN) c wit --world plugin --out-dir $(GEN_DIR)
+	$(WIT_BINDGEN) c $(WIT_DIR) --world plugin --out-dir $(GEN_DIR)
 
 $(TARGET_WASM): bindings src/plugin.cpp
 	mkdir -p $(OUT_DIR)

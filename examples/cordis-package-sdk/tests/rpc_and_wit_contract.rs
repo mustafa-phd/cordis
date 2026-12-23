@@ -183,15 +183,18 @@ fn polyglot_examples_match_canonical_wit_byte_for_byte() {
   assert!(canonical_text.contains("package cordis:plugin@1.0.0;"));
   assert!(canonical_text.contains("world plugin {"));
 
-  for example in POLYGLOT_EXAMPLES {
-    let wit_path = examples_dir.join(example).join("wit/cordis-plugin.wit");
-    let actual_bytes = std::fs::read(&wit_path).unwrap_or_else(|e| panic!("failed to read {}: {e}", wit_path.display()));
-    assert_eq!(actual_bytes, canonical_bytes, "{} must be byte-identical to {}", wit_path.display(), canonical_path.display());
+  let shared_wit_path = examples_dir.join("wit/cordis-plugin.wit");
+  let actual_bytes = std::fs::read(&shared_wit_path).unwrap_or_else(|e| panic!("failed to read {}: {e}", shared_wit_path.display()));
+  assert_eq!(actual_bytes, canonical_bytes, "{} must be byte-identical to {}", shared_wit_path.display(), canonical_path.display());
 
-    let actual_text = std::str::from_utf8(&actual_bytes).expect("example WIT must be valid UTF-8");
-    for marker in STALE_WIT_MARKERS {
-      assert!(!actual_text.contains(marker), "{} contains stale 0.2.0 symbol {marker:?}", wit_path.display());
-    }
+  let actual_text = std::str::from_utf8(&actual_bytes).expect("example WIT must be valid UTF-8");
+  for marker in STALE_WIT_MARKERS {
+    assert!(!actual_text.contains(marker), "{} contains stale 0.2.0 symbol {marker:?}", shared_wit_path.display());
+  }
+
+  for example in POLYGLOT_EXAMPLES {
+    let dup_wit_path = examples_dir.join(example).join("wit/cordis-plugin.wit");
+    assert!(!dup_wit_path.exists(), "{} should use shared examples/wit/cordis-plugin.wit instead of a duplicate copy", dup_wit_path.display());
   }
 }
 
