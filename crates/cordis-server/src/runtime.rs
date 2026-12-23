@@ -1,11 +1,9 @@
 //! Consolidated routing, HTTP utilities, and native `ntex` server runtime.
 
 use crate::protocol::{BodyLimit, HttpError, ServerError};
-use bytes::Bytes;
+use bytes::{Buf, Bytes, BytesMut};
 use cordis_core::lock::{lock, read, write};
-#[cfg(not(target_arch = "wasm32"))]
-use futures_util::StreamExt;
-use futures_util::{Stream, stream};
+use futures_util::{Stream, StreamExt, stream};
 #[cfg(not(target_arch = "wasm32"))]
 use http::sse::{SSE_CONTENT_TYPE, SseEvent, SseKeepAlive};
 #[cfg(not(target_arch = "wasm32"))]
@@ -559,6 +557,384 @@ impl Request {
     let bytes = self.bytes().await?;
     serde_urlencoded::from_bytes(&bytes).map_err(|e| HttpError::new(400, Some(e.to_string())).with_code("INVALID_FORM").into())
   }
+  pub async fn multipart(&self) -> Res<Multipart> {
+    self.multipart_with_limits(MultipartLimits::default()).await
+  }
+  pub async fn multipart_with_limits(&self, limits: MultipartLimits) -> Res<Multipart> {
+    let boundary = parse_multipart_boundary(self.inner.headers.get_first("content-type"))?;
+    let stream = self.stream().await?;
+    Ok(Multipart::from_stream(stream, boundary, limits))
+  }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MultipartLimits {
+  pub max_fields: usize,
+  pub max_header_bytes: usize,
+  pub max_field_bytes: Option<usize>,
+}
+impl Default for MultipartLimits {
+  fn default() -> Self {
+    Self { max_fields: 128, max_header_bytes: 16_384, max_field_bytes: None }
+  }
+}
+impl MultipartLimits {
+  pub fn new() -> Self {
+    Self::default()
+  }
+  pub fn with_max_fields(mut self, n: usize) -> Self {
+    self.max_fields = n;
+    self
+  }
+  pub fn with_max_header_bytes(mut self, n: usize) -> Self {
+    self.max_header_bytes = n;
+    self
+  }
+  pub fn with_max_field_bytes(mut self, n: usize) -> Self {
+    self.max_field_bytes = Some(n);
+    self
+  }
+}
+
+fn bad_multipart(msg: &str) -> ServerError {
+  HttpError::new(400, Some(msg)).with_code("INVALID_MULTIPART").into()
+}
+
+fn parse_header_params(mut s: &str) -> Res<Vec<(String, String)>> {
+  let mut out = Vec::new();
+  while !s.is_empty() {
+    s = s.trim_start_matches([' ', '\t', ';']);
+    if s.is_empty() {
+      break;
+    }
+    let eq = s.find(['=', ';']);
+    let Some(pos) = eq else {
+      break;
+    };
+    if s.as_bytes()[pos] == b';' {
+      s = &s[pos + 1..];
+      continue;
+    }
+    let key = s[..pos].trim();
+    s = s[pos + 1..].trim_start_matches([' ', '\t']);
+    let val = if let Some(rest) = s.strip_prefix('"') {
+      let mut buf = String::new();
+      let mut chars = rest.char_indices();
+      let mut end = None;
+      while let Some((i, ch)) = chars.next() {
+        match ch {
+          '\\' => {
+            let Some((_, esc)) = chars.next() else {
+              return Err(bad_multipart("unterminated escape in header parameter"));
+            };
+            buf.push(esc);
+          }
+          '"' => {
+            end = Some(i + 1);
+            break;
+          }
+          _ => buf.push(ch),
+        }
+      }
+      let Some(end_idx) = end else {
+        return Err(bad_multipart("unterminated quoted header parameter"));
+      };
+      s = &rest[end_idx..];
+      if let Some(semi) = s.find(';') {
+        s = &s[semi + 1..];
+      } else {
+        s = "";
+      }
+      buf
+    } else if let Some(semi) = s.find(';') {
+      let v = s[..semi].trim_end_matches([' ', '\t']).to_owned();
+      s = &s[semi + 1..];
+      v
+    } else {
+      let v = s.trim_end_matches([' ', '\t']).to_owned();
+      s = "";
+      v
+    };
+    if !key.is_empty() {
+      out.push((key.to_ascii_lowercase(), val));
+    }
+  }
+  Ok(out)
+}
+
+fn parse_multipart_boundary(content_type: Option<&str>) -> Res<String> {
+  let ct = content_type.ok_or_else(|| herr(415, "Unsupported Media Type"))?;
+  let (media, rest) = ct.split_once(';').unwrap_or((ct, ""));
+  if !media.trim().eq_ignore_ascii_case("multipart/form-data") {
+    return Err(herr(415, "Unsupported Media Type"));
+  }
+  let params = parse_header_params(rest)?;
+  let boundary = params.into_iter().find_map(|(k, v)| (k == "boundary").then_some(v)).ok_or_else(|| bad_multipart("missing multipart boundary"))?;
+  if boundary.is_empty() || boundary.len() > 70 || boundary.ends_with(' ') || !boundary.bytes().all(|b| (0x21..=0x7e).contains(&b) || b == b' ') {
+    return Err(bad_multipart("invalid multipart boundary"));
+  }
+  Ok(boundary)
+}
+
+fn parse_content_disposition(val: &str) -> Res<(Option<String>, Option<String>)> {
+  let (_, rest) = val.split_once(';').unwrap_or((val, ""));
+  let (mut name, mut file_name) = (None, None);
+  for (k, v) in parse_header_params(rest)? {
+    if k == "name" && name.is_none() {
+      name = Some(v);
+    } else if k == "filename" && file_name.is_none() {
+      file_name = Some(v);
+    }
+  }
+  Ok((name, file_name))
+}
+
+enum MultipartState {
+  Preamble { discarded: bool },
+  AfterBoundary,
+  InField { read_bytes: usize },
+  Finished,
+}
+
+pub struct Multipart {
+  stream: BoxByteStream,
+  buf: BytesMut,
+  eof: bool,
+  limits: MultipartLimits,
+  fields_seen: usize,
+  dash_len: usize,
+  crlf_len: usize,
+  dash_finder: memchr::memmem::Finder<'static>,
+  crlf_finder: memchr::memmem::Finder<'static>,
+  state: MultipartState,
+}
+
+impl Multipart {
+  fn from_stream(stream: BoxByteStream, boundary: String, limits: MultipartLimits) -> Self {
+    let dash = format!("--{boundary}");
+    let crlf = format!("\r\n--{boundary}");
+    let (dash_len, crlf_len) = (dash.len(), crlf.len());
+    let dash_finder = memchr::memmem::Finder::new(dash.as_bytes()).into_owned();
+    let crlf_finder = memchr::memmem::Finder::new(crlf.as_bytes()).into_owned();
+    Self { stream, buf: BytesMut::new(), eof: false, limits, fields_seen: 0, dash_len, crlf_len, dash_finder, crlf_finder, state: MultipartState::Preamble { discarded: false } }
+  }
+
+  async fn fill_buf(&mut self) -> Res<bool> {
+    if self.eof {
+      return Ok(false);
+    }
+    loop {
+      match self.stream.next().await {
+        Some(Ok(chunk)) if chunk.is_empty() => continue,
+        Some(Ok(chunk)) => {
+          self.buf.extend_from_slice(&chunk);
+          return Ok(true);
+        }
+        Some(Err(e)) => return Err(e),
+        None => {
+          self.eof = true;
+          return Ok(false);
+        }
+      }
+    }
+  }
+
+  async fn consume_preamble(&mut self) -> Res<()> {
+    let mut discarded = match self.state {
+      MultipartState::Preamble { discarded } => discarded,
+      _ => return Ok(()),
+    };
+    loop {
+      if let Some(pos) = self.dash_finder.find(&self.buf) {
+        if (pos == 0 && !discarded) || (pos >= 2 && &self.buf[pos - 2..pos] == b"\r\n") {
+          self.buf.advance(pos + self.dash_len);
+          self.state = MultipartState::AfterBoundary;
+          return Ok(());
+        }
+        self.buf.advance(pos + 1);
+        discarded = true;
+        continue;
+      }
+      let keep = self.dash_len + 1;
+      if self.buf.len() > keep {
+        self.buf.advance(self.buf.len() - keep);
+        discarded = true;
+      }
+      self.state = MultipartState::Preamble { discarded };
+      if !self.fill_buf().await? {
+        return Err(bad_multipart("unexpected EOF before opening boundary"));
+      }
+    }
+  }
+
+  async fn consume_after_boundary(&mut self) -> Res<bool> {
+    let mut ws = 0usize;
+    loop {
+      while self.buf.first().is_some_and(|&b| b == b' ' || b == b'\t') {
+        if ws >= self.limits.max_header_bytes {
+          return Err(payload_too_large());
+        }
+        self.buf.advance(1);
+        ws += 1;
+      }
+      if self.buf.len() >= 2 {
+        if ws == 0 && self.buf.starts_with(b"--") {
+          self.buf.advance(2);
+          self.state = MultipartState::Finished;
+          return Ok(false);
+        }
+        if self.buf.starts_with(b"\r\n") {
+          self.buf.advance(2);
+          return Ok(true);
+        }
+        return Err(bad_multipart("malformed multipart boundary delimiter"));
+      }
+      if !self.fill_buf().await? {
+        return Err(bad_multipart("unexpected EOF after boundary"));
+      }
+    }
+  }
+
+  async fn read_part_headers(&mut self) -> Res<(Option<String>, Option<String>, Option<String>, Headers)> {
+    while self.buf.len() < 2 {
+      if !self.fill_buf().await? {
+        return Err(bad_multipart("unexpected EOF in part headers"));
+      }
+    }
+    if self.buf.starts_with(b"\r\n") {
+      self.buf.advance(2);
+      return Ok((None, None, None, Headers::new()));
+    }
+    let idx = loop {
+      if let Some(pos) = memchr::memmem::find(&self.buf, b"\r\n\r\n") {
+        if pos > self.limits.max_header_bytes {
+          return Err(payload_too_large());
+        }
+        break pos;
+      }
+      if self.buf.len() > self.limits.max_header_bytes {
+        return Err(payload_too_large());
+      }
+      if !self.fill_buf().await? {
+        return Err(bad_multipart("unexpected EOF in part headers"));
+      }
+    };
+    let raw = self.buf.split_to(idx);
+    self.buf.advance(4);
+    let text = std::str::from_utf8(&raw).map_err(|_| bad_multipart("non-UTF-8 multipart part headers"))?;
+    let mut headers = Headers::new();
+    let (mut name, mut file_name, mut content_type) = (None, None, None);
+    for line in text.split("\r\n") {
+      let Some((k, v)) = line.split_once(':') else {
+        return Err(bad_multipart("malformed multipart part header"));
+      };
+      let (k, v) = (k.trim(), v.trim());
+      if !is_valid_http_token(k) {
+        return Err(bad_multipart("invalid multipart part header name"));
+      }
+      headers.append(k, v);
+      if k.eq_ignore_ascii_case("content-disposition") {
+        let (n, f) = parse_content_disposition(v)?;
+        name = n;
+        file_name = f;
+      } else if k.eq_ignore_ascii_case("content-type") && content_type.is_none() {
+        content_type = Some(v.to_owned());
+      }
+    }
+    Ok((name, file_name, content_type, headers))
+  }
+
+  async fn next_field_chunk(&mut self) -> Res<Option<Bytes>> {
+    loop {
+      let MultipartState::InField { mut read_bytes } = self.state else {
+        return Ok(None);
+      };
+      if let Some(pos) = self.crlf_finder.find(&self.buf) {
+        if pos == 0 {
+          self.buf.advance(self.crlf_len);
+          self.state = MultipartState::AfterBoundary;
+          return Ok(None);
+        }
+        if self.limits.max_field_bytes.is_some_and(|m| read_bytes.saturating_add(pos) > m) {
+          return Err(payload_too_large());
+        }
+        let chunk = self.buf.split_to(pos).freeze();
+        self.buf.advance(self.crlf_len);
+        self.state = MultipartState::AfterBoundary;
+        return Ok(Some(chunk));
+      }
+      let safe = self.buf.len().saturating_sub(self.crlf_len - 1);
+      if safe > 0 {
+        if self.limits.max_field_bytes.is_some_and(|m| read_bytes.saturating_add(safe) > m) {
+          return Err(payload_too_large());
+        }
+        read_bytes += safe;
+        self.state = MultipartState::InField { read_bytes };
+        return Ok(Some(self.buf.split_to(safe).freeze()));
+      }
+      if !self.fill_buf().await? {
+        return Err(bad_multipart("unexpected EOF before closing boundary"));
+      }
+    }
+  }
+
+  pub async fn next_field(&mut self) -> Res<Option<MultipartField<'_>>> {
+    if matches!(self.state, MultipartState::InField { .. }) {
+      while self.next_field_chunk().await?.is_some() {}
+    }
+    match self.state {
+      MultipartState::Finished => return Ok(None),
+      MultipartState::Preamble { .. } => self.consume_preamble().await?,
+      MultipartState::AfterBoundary | MultipartState::InField { .. } => {}
+    }
+    if !self.consume_after_boundary().await? {
+      return Ok(None);
+    }
+    if self.fields_seen >= self.limits.max_fields {
+      return Err(payload_too_large());
+    }
+    self.fields_seen += 1;
+    let (name, file_name, content_type, headers) = self.read_part_headers().await?;
+    self.state = MultipartState::InField { read_bytes: 0 };
+    Ok(Some(MultipartField { multipart: self, name, file_name, content_type, headers }))
+  }
+}
+
+pub struct MultipartField<'a> {
+  multipart: &'a mut Multipart,
+  name: Option<String>,
+  file_name: Option<String>,
+  content_type: Option<String>,
+  headers: Headers,
+}
+
+impl MultipartField<'_> {
+  pub fn name(&self) -> Option<&str> {
+    self.name.as_deref()
+  }
+  pub fn file_name(&self) -> Option<&str> {
+    self.file_name.as_deref()
+  }
+  pub fn content_type(&self) -> Option<&str> {
+    self.content_type.as_deref()
+  }
+  pub fn headers(&self) -> &Headers {
+    &self.headers
+  }
+  pub async fn chunk(&mut self) -> Res<Option<Bytes>> {
+    self.multipart.next_field_chunk().await
+  }
+  pub async fn bytes(mut self) -> Res<Bytes> {
+    let mut out = BytesMut::new();
+    while let Some(c) = self.chunk().await? {
+      out.extend_from_slice(&c);
+    }
+    Ok(out.freeze())
+  }
+  pub async fn text(self) -> Res<String> {
+    let b = self.bytes().await?;
+    String::from_utf8(b.to_vec()).map_err(|e| herr(400, &format!("invalid UTF-8: {e}")))
+  }
 }
 
 #[derive(Clone)]
@@ -1051,14 +1427,15 @@ pub mod route {
 
 pub mod http {
   pub use super::{
-    BoxByteStream, FinalizedBody, Headers, HttpResponseData, Request, Response, decode_percent_lenient, format_http_date, from_json_slice, is_fresh, sanitize_header_value, to_json_vec,
+    BoxByteStream, FinalizedBody, Headers, HttpResponseData, Multipart, MultipartField, MultipartLimits, Request, Response, decode_percent_lenient, format_http_date, from_json_slice, is_fresh,
+    sanitize_header_value, to_json_vec,
   };
   #[cfg(not(target_arch = "wasm32"))]
   pub use super::{BoxNativeByteStream, NativeBytes};
   use super::{Res, is_valid_http_token};
 
   pub mod body {
-    pub use super::{BoxByteStream, FinalizedBody, Headers, HttpResponseData, Request, Response};
+    pub use super::{BoxByteStream, FinalizedBody, Headers, HttpResponseData, Multipart, MultipartField, MultipartLimits, Request, Response};
     #[cfg(not(target_arch = "wasm32"))]
     pub use super::{BoxNativeByteStream, NativeBytes};
   }
@@ -2037,6 +2414,7 @@ pub mod server {
   #[derive(Clone, Default)]
   pub struct RouteHooks {
     pre_handlers: Vec<PreHook>,
+    middlewares: Vec<HttpMiddleware>,
     on_send: Vec<OnSendHook>,
   }
   impl RouteHooks {
@@ -2047,24 +2425,51 @@ pub mod server {
       self.pre_handlers.push(Arc::new(h));
       self
     }
+    pub fn middleware(mut self, mw: HttpMiddleware) -> Self {
+      self.middlewares.push(mw);
+      self
+    }
+    pub fn wrap<F, Fut>(mut self, f: F) -> Self
+    where
+      F: Fn(Request, Response, RouteNext) -> Fut + Send + Sync + 'static,
+      Fut: std::future::Future<Output = Res<Option<HttpResponseData>>> + Send + 'static,
+    {
+      self.middlewares.push(async_middleware(f));
+      self
+    }
     pub fn on_send<F: Fn(Request, Response) -> OnSendOut + Send + Sync + 'static>(mut self, h: F) -> Self {
       self.on_send.push(Arc::new(h));
       self
     }
     pub fn extend_from(&mut self, other: &Self) {
       self.pre_handlers.extend(other.pre_handlers.iter().cloned());
+      self.middlewares.extend(other.middlewares.iter().cloned());
       self.on_send.extend(other.on_send.iter().cloned());
     }
   }
 
   fn wrap_with_hooks(cb: HttpMiddleware, hooks: RouteHooks) -> HttpMiddleware {
-    if hooks.pre_handlers.is_empty() && hooks.on_send.is_empty() {
+    if hooks.pre_handlers.is_empty() && hooks.middlewares.is_empty() && hooks.on_send.is_empty() {
       return cb;
     }
+    let wrapped = hooks.middlewares.into_iter().rev().fold(cb, |inner, mw| {
+      Arc::new(move |req: Request, res: Response, outer_next: RouteNext| {
+        let (mw, inner) = (Arc::clone(&mw), Arc::clone(&inner));
+        Box::pin(async move {
+          let (r2, s2) = (req.clone(), res.clone());
+          let next: RouteNext = Arc::new(move || inner(r2.clone(), s2.clone(), Arc::clone(&outer_next)));
+          mw(req, res, next).await
+        })
+      })
+    });
+    if hooks.pre_handlers.is_empty() && hooks.on_send.is_empty() {
+      return wrapped;
+    }
+    let (pre_handlers, on_send) = (hooks.pre_handlers, hooks.on_send);
     Arc::new(move |req, res, next| {
-      let (cb, hooks) = (Arc::clone(&cb), hooks.clone());
+      let (wrapped, pre_handlers, on_send) = (Arc::clone(&wrapped), pre_handlers.clone(), on_send.clone());
       Box::pin(async move {
-        for h in &hooks.pre_handlers {
+        for h in &pre_handlers {
           if let Some(r) = h(req.clone(), res.clone()).await? {
             res.apply_data(r);
             break;
@@ -2074,11 +2479,11 @@ pub mod server {
           }
         }
         if !res.is_finalized()
-          && let Some(d) = cb(req.clone(), res.clone(), next).await?
+          && let Some(d) = wrapped(req.clone(), res.clone(), next).await?
         {
           res.apply_data(d);
         }
-        for h in &hooks.on_send {
+        for h in &on_send {
           h(req.clone(), res.clone()).await?;
         }
         Ok(None)
@@ -2107,6 +2512,18 @@ pub mod server {
     }
     pub fn pre_handler<F: Fn(Request, Response) -> RouteOut + Send + Sync + 'static>(mut self, h: F) -> Self {
       self.hooks = self.hooks.pre_handler(h);
+      self
+    }
+    pub fn middleware(mut self, mw: HttpMiddleware) -> Self {
+      self.hooks = self.hooks.middleware(mw);
+      self
+    }
+    pub fn wrap<F, Fut>(mut self, f: F) -> Self
+    where
+      F: Fn(Request, Response, RouteNext) -> Fut + Send + Sync + 'static,
+      Fut: std::future::Future<Output = Res<Option<HttpResponseData>>> + Send + 'static,
+    {
+      self.hooks = self.hooks.wrap(f);
       self
     }
     pub fn on_send<F: Fn(Request, Response) -> OnSendOut + Send + Sync + 'static>(mut self, h: F) -> Self {
