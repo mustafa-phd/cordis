@@ -659,3 +659,201 @@ async fn interval_cb_uses_delay_missed_tick_behavior_without_bursting() {
 
   root.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn list_named_timers_returns_sorted_active_entries_and_filters_disposed() {
+  let root = Context::new();
+  let timer = TimerService::for_context(&root);
+
+  // Empty registry returns empty list
+  assert!(timer.list_named_timers().is_empty());
+
+  // Register timeout, interval, and cron in unsorted name order
+  let sched = CronSchedule::parse("*/5 * * * * *").unwrap();
+  let _h_zeta = timer.named_timeout_cb("zeta", Duration::from_millis(50), ConflictPolicy::Reject, || {}).unwrap();
+  let h_alpha = timer.named_interval_cb("alpha", Duration::from_millis(20), ConflictPolicy::Reject, || {}).unwrap();
+  let _h_mid = timer.named_cron_cb("mid", sched, ConflictPolicy::Reject, || {}).unwrap();
+
+  assert!(timer.pause_named_timer("mid"));
+
+  let listed = timer.list_named_timers();
+  let names: Vec<&str> = listed.iter().map(|i| i.name.as_str()).collect();
+  assert_eq!(names, vec!["alpha", "mid", "zeta"]);
+  assert_eq!(listed[0].kind, NamedTimerKind::Interval { delay_ms: 20 });
+  assert!(!listed[0].paused);
+  assert!(listed[0].next_run_utc_ms.is_some());
+  assert!(matches!(listed[1].kind, NamedTimerKind::Cron { .. }));
+  assert!(listed[1].paused);
+  assert_eq!(listed[2].kind, NamedTimerKind::Timeout { delay_ms: 50 });
+  assert!(!listed[2].paused);
+
+  // Handle disposal removes the entry from list_named_timers
+  h_alpha.dispose();
+  let names: Vec<String> = timer.list_named_timers().into_iter().map(|i| i.name).collect();
+  assert_eq!(names, vec!["mid", "zeta"]);
+
+  // Expired timeout auto-removes from list_named_timers
+  tokio::time::advance(Duration::from_millis(60)).await;
+  tokio::task::yield_now().await;
+  let names: Vec<String> = timer.list_named_timers().into_iter().map(|i| i.name).collect();
+  assert_eq!(names, vec!["mid"]);
+
+  // delete_named_timer removes remaining entry
+  assert!(timer.delete_named_timer("mid"));
+  assert!(timer.list_named_timers().is_empty());
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn delete_named_timer_cancels_all_kinds_and_allows_immediate_reregistration() {
+  let root = Context::new();
+  let timer = TimerService::for_context(&root);
+
+  // Deleting an unknown timer returns false
+  assert!(!timer.delete_named_timer("nonexistent"));
+
+  // 1. Timeout cancelled before firing
+  let timeout_hits = Arc::new(AtomicUsize::new(0));
+  let th = Arc::clone(&timeout_hits);
+  let _t_handle = timer
+    .named_timeout_cb("del-timeout", Duration::from_millis(30), ConflictPolicy::Reject, move || {
+      th.fetch_add(1, Ordering::SeqCst);
+    })
+    .unwrap();
+  assert!(timer.pause_named_timer("del-timeout"));
+  assert!(timer.get_named_timer("del-timeout").unwrap().paused);
+  assert!(timer.delete_named_timer("del-timeout"));
+  assert!(!timer.delete_named_timer("del-timeout"));
+  assert!(timer.get_named_timer("del-timeout").is_none());
+  assert!(!timer.pause_named_timer("del-timeout"));
+  assert!(!timer.resume_named_timer("del-timeout"));
+
+  tokio::time::advance(Duration::from_millis(50)).await;
+  tokio::task::yield_now().await;
+  assert_eq!(timeout_hits.load(Ordering::SeqCst), 0);
+
+  // 2. Interval cancelled after initial ticks; no further ticks fire
+  let interval_hits = Arc::new(AtomicUsize::new(0));
+  let ih = Arc::clone(&interval_hits);
+  let old_interval_handle = timer
+    .named_interval_cb("del-interval", Duration::from_millis(20), ConflictPolicy::Reject, move || {
+      ih.fetch_add(1, Ordering::SeqCst);
+    })
+    .unwrap();
+  advance_ticks(2, Duration::from_millis(20)).await;
+  assert_eq!(interval_hits.load(Ordering::SeqCst), 2);
+  assert!(timer.pause_named_timer("del-interval"));
+  assert!(timer.delete_named_timer("del-interval"));
+  assert!(timer.get_named_timer("del-interval").is_none());
+  advance_ticks(3, Duration::from_millis(20)).await;
+  assert_eq!(interval_hits.load(Ordering::SeqCst), 2);
+
+  // Immediate re-registration with ConflictPolicy::Reject succeeds and is isolated from stale handle / guard
+  let new_hits = Arc::new(AtomicUsize::new(0));
+  let nh = Arc::clone(&new_hits);
+  let new_interval_handle = timer
+    .named_interval_cb("del-interval", Duration::from_millis(20), ConflictPolicy::Reject, move || {
+      nh.fetch_add(1, Ordering::SeqCst);
+    })
+    .expect("re-registering after delete_named_timer with Reject should succeed");
+  tokio::task::yield_now().await;
+
+  // Stale handle disposal from the deleted generation must not affect the new generation
+  old_interval_handle.dispose();
+  let info = timer.get_named_timer("del-interval").expect("new generation must remain active");
+  assert!(!info.paused);
+  assert_eq!(info.run_count, 0);
+  assert!(info.next_run_utc_ms.is_some());
+
+  advance_ticks(2, Duration::from_millis(20)).await;
+  assert_eq!(interval_hits.load(Ordering::SeqCst), 2);
+  assert_eq!(new_hits.load(Ordering::SeqCst), 2);
+  assert_eq!(timer.get_named_timer("del-interval").unwrap().run_count, 2);
+  new_interval_handle.dispose();
+
+  // 3. Cron cancelled before firing
+  let cron_hits = Arc::new(AtomicUsize::new(0));
+  let ch = Arc::clone(&cron_hits);
+  let sched = CronSchedule::parse("* * * * * *").unwrap();
+  let _c_handle = timer
+    .named_cron_cb("del-cron", sched, ConflictPolicy::Reject, move || {
+      ch.fetch_add(1, Ordering::SeqCst);
+    })
+    .unwrap();
+  assert!(timer.delete_named_timer("del-cron"));
+  assert!(!timer.delete_named_timer("del-cron"));
+  assert!(timer.get_named_timer("del-cron").is_none());
+  tokio::time::advance(Duration::from_secs(3)).await;
+  tokio::task::yield_now().await;
+  assert_eq!(cron_hits.load(Ordering::SeqCst), 0);
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn delete_named_timer_from_running_callback_preserves_active_guard_and_stops_future_ticks() {
+  let root = Context::new();
+  let timer = TimerService::for_context(&root);
+
+  let runs = Arc::new(AtomicUsize::new(0));
+  let deleted = Arc::new(AtomicUsize::new(0));
+  let saw_running_before_delete = Arc::new(AtomicUsize::new(0));
+  let (r_ref, d_ref, run_ref, t_cb) = (Arc::clone(&runs), Arc::clone(&deleted), Arc::clone(&saw_running_before_delete), timer.clone());
+
+  let _h = timer
+    .named_interval_cb("self-delete", Duration::from_millis(20), ConflictPolicy::Reject, move || {
+      r_ref.fetch_add(1, Ordering::SeqCst);
+      if t_cb.get_named_timer("self-delete").is_some_and(|i| i.running) {
+        run_ref.fetch_add(1, Ordering::SeqCst);
+      }
+      if t_cb.delete_named_timer("self-delete") {
+        d_ref.fetch_add(1, Ordering::SeqCst);
+      }
+    })
+    .unwrap();
+
+  advance_ticks(1, Duration::from_millis(20)).await;
+  assert_eq!(runs.load(Ordering::SeqCst), 1);
+  assert_eq!(saw_running_before_delete.load(Ordering::SeqCst), 1);
+  assert_eq!(deleted.load(Ordering::SeqCst), 1);
+  assert!(timer.get_named_timer("self-delete").is_none());
+  assert!(timer.list_named_timers().is_empty());
+
+  // Subsequent ticks must never fire
+  advance_ticks(3, Duration::from_millis(20)).await;
+  assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn list_and_delete_named_timers_respect_scoped_fiber_disposal() {
+  let provider = Context::new();
+  let caller_a = Context::new();
+  let caller_b = Context::new();
+
+  let base = Arc::new(TimerService::for_context(&provider));
+  let scoped_a = TimerService::from_scoped(&Scoped::new(Arc::clone(&base), provider.clone(), caller_a.clone(), caller_a.clone()));
+  let scoped_b = TimerService::from_scoped(&Scoped::new(Arc::clone(&base), provider.clone(), caller_b.clone(), caller_b.clone()));
+
+  let _ta = scoped_a.named_interval_cb("caller-a-job", Duration::from_millis(20), ConflictPolicy::Reject, || {}).unwrap();
+  let _tb = scoped_b.named_interval_cb("caller-b-job", Duration::from_millis(20), ConflictPolicy::Reject, || {}).unwrap();
+
+  let names: Vec<String> = base.list_named_timers().into_iter().map(|i| i.name).collect();
+  assert_eq!(names, vec!["caller-a-job", "caller-b-job"]);
+
+  // Disposing caller_a hides its timer from list_named_timers and makes delete_named_timer return false
+  caller_a.fiber().dispose().await.unwrap();
+  let names: Vec<String> = base.list_named_timers().into_iter().map(|i| i.name).collect();
+  assert_eq!(names, vec!["caller-b-job"]);
+  assert!(!base.delete_named_timer("caller-a-job"));
+  assert!(!base.delete_named_timer("caller-a-job"));
+
+  // caller_b's timer is still live and deletable
+  assert!(base.delete_named_timer("caller-b-job"));
+  assert!(base.list_named_timers().is_empty());
+
+  provider.fiber().dispose().await.unwrap();
+  caller_b.fiber().dispose().await.unwrap();
+}
