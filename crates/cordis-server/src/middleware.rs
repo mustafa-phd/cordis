@@ -1,85 +1,73 @@
-//! Consolidated feature-gated server middlewares: `acl`, `cors`, `forwarded`, `rate_limit`.
+//! Feature-gated server middlewares: `acl`, `cors`, `forwarded`, `rate_limit`, `static_files`.
 
 #[cfg(feature = "acl")]
 pub mod acl {
     use serde::{Deserialize, Serialize};
-
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(untagged)]
     pub enum AllowedHosts {
         Any,
         List(Vec<String>),
     }
-
     #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(default)]
     pub struct AclConfig {
         pub allowed_hosts: Option<AllowedHosts>,
         pub deny_hosts: Vec<String>,
     }
-
-    fn normalize_host(raw: &str) -> Option<String> {
+    fn norm(raw: &str) -> Option<String> {
         let s = raw.trim().to_ascii_lowercase();
         if s.is_empty() {
-            return Some(String::new());
+            return Some(s);
         }
-        if let Some(rest) = s.strip_prefix('[') {
-            let (inner, after) = rest.split_once(']')?;
+        if let Some(r) = s.strip_prefix('[') {
+            let (inner, after) = r.split_once(']')?;
             if !after.is_empty() {
-                let port = after.strip_prefix(':')?;
-                port.parse::<u16>().ok()?;
+                after.strip_prefix(':')?.parse::<u16>().ok()?;
             }
-            let ip = inner.parse::<std::net::Ipv6Addr>().ok()?;
-            return Some(ip.to_string());
+            return inner
+                .parse::<std::net::Ipv6Addr>()
+                .ok()
+                .map(|i| i.to_string());
         }
         if let Ok(ip) = s.parse::<std::net::Ipv6Addr>() {
             return Some(ip.to_string());
         }
-        if let Some((host, port)) = s.rsplit_once(':') {
-            if host.contains(':') || port.parse::<u16>().is_err() {
-                return None;
-            }
-            return Some(host.to_owned());
+        match s.rsplit_once(':') {
+            Some((h, p)) => (!h.contains(':') && p.parse::<u16>().is_ok()).then(|| h.to_owned()),
+            None => Some(s),
         }
-        Some(s)
     }
-
     impl AclConfig {
-        pub fn allows_host(&self, raw_host: &str) -> bool {
-            let Some(host) = normalize_host(raw_host) else {
-                return false;
+        pub fn allows_host(&self, raw: &str) -> bool {
+            let Some(h) = norm(raw) else { return false };
+            let hit = |pat: &str| {
+                let Some(p) = norm(pat) else { return false };
+                let wc = p.strip_prefix("*.").is_some_and(|s| {
+                    h.len() > s.len()
+                        && h.ends_with(s)
+                        && h.as_bytes()[h.len() - s.len() - 1] == b'.'
+                });
+                p == "*" || p == h || wc
             };
-            let m = |pat: &str| {
-                let Some(p) = normalize_host(pat) else {
-                    return false;
-                };
-                p == "*"
-                    || p == host
-                    || p.strip_prefix("*.").is_some_and(|s| {
-                        host.ends_with(s)
-                            && host.len() > s.len()
-                            && host.as_bytes()[host.len() - s.len() - 1] == b'.'
-                    })
+            let ok = match &self.allowed_hosts {
+                None | Some(AllowedHosts::Any) => true,
+                Some(AllowedHosts::List(l)) => l.iter().any(|p| hit(p)),
             };
-            !self.deny_hosts.iter().any(|p| m(p))
-                && match &self.allowed_hosts {
-                    None | Some(AllowedHosts::Any) => true,
-                    Some(AllowedHosts::List(list)) => list.iter().any(|p| m(p)),
-                }
+            ok && !self.deny_hosts.iter().any(|p| hit(p))
         }
     }
-
     #[cfg(not(target_arch = "wasm32"))]
     pub fn register(
         ctx: &cordis_core::Context,
-        config: AclConfig,
+        cfg: AclConfig,
     ) -> Result<cordis_core::Disposable, cordis_core::CoreError> {
-        let cfg = std::sync::Arc::new(config);
+        let cfg = std::sync::Arc::new(cfg);
         ctx.events().on::<crate::ServerRouteCheckEvent, _>(
             move |p| {
                 Ok((!cfg.allows_host(&p.req.header("host").unwrap_or_default())).then_some(true))
             },
-            cordis_core::EventOptions::default(),
+            Default::default(),
         )
     }
 }
@@ -87,9 +75,6 @@ pub mod acl {
 #[cfg(feature = "cors")]
 pub mod cors {
     use serde::{Deserialize, Serialize};
-    #[cfg(not(target_arch = "wasm32"))]
-    use std::sync::Arc;
-
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(untagged)]
     pub enum OriginPolicy {
@@ -98,7 +83,6 @@ pub mod cors {
         Exact(String),
         List(Vec<String>),
     }
-
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(default)]
     pub struct CorsConfig {
@@ -113,13 +97,14 @@ pub mod cors {
     }
     impl Default for CorsConfig {
         fn default() -> Self {
+            let methods = ["GET", "HEAD", "PUT", "PATCH", "POST", "DELETE"]
+                .map(Into::into)
+                .to_vec();
             Self {
                 origin: OriginPolicy::Any,
-                methods: ["GET", "HEAD", "PUT", "PATCH", "POST", "DELETE"]
-                    .map(str::to_owned)
-                    .to_vec(),
+                methods,
                 allowed_headers: None,
-                exposed_headers: Vec::new(),
+                exposed_headers: vec![],
                 credentials: false,
                 max_age: None,
                 preflight_continue: false,
@@ -127,36 +112,32 @@ pub mod cors {
             }
         }
     }
-
     #[cfg(not(target_arch = "wasm32"))]
     pub fn register(
         ctx: &cordis_core::Context,
-        config: CorsConfig,
+        cfg: CorsConfig,
     ) -> Result<cordis_core::Disposable, crate::ServerError> {
-        if config.credentials && matches!(config.origin, OriginPolicy::Any) {
+        if cfg.credentials && matches!(cfg.origin, OriginPolicy::Any) {
             return Err(crate::ServerError::internal(
                 "CORS credentials cannot be combined with wildcard origin '*'",
             ));
         }
-        let cfg = Arc::new(config);
+        let cfg = std::sync::Arc::new(cfg);
         ctx.events()
             .on_cascade_async::<crate::ServerRequestEvent, _>(
                 move |p, next| {
-                    let cfg = Arc::clone(&cfg);
+                    let cfg = std::sync::Arc::clone(&cfg);
                     Box::pin(async move {
-                        let Some(allowed) =
-                            p.req.header("origin").and_then(|o| match &cfg.origin {
-                                OriginPolicy::Any => Some("*".into()),
-                                OriginPolicy::Reflect => Some(o),
-                                OriginPolicy::Exact(e) => (e == &o).then_some(o),
-                                OriginPolicy::List(l) => l.contains(&o).then_some(o),
-                            })
-                        else {
+                        let Some(o) = p.req.header("origin").and_then(|o| match &cfg.origin {
+                            OriginPolicy::Any => Some("*".into()),
+                            OriginPolicy::Reflect => Some(o),
+                            OriginPolicy::Exact(e) => (e == &o).then_some(o),
+                            OriginPolicy::List(l) => l.contains(&o).then_some(o),
+                        }) else {
                             return next().await;
                         };
-                        p.res
-                            .set_header("access-control-allow-origin", allowed.as_str());
-                        if allowed != "*" {
+                        p.res.set_header("access-control-allow-origin", o.as_str());
+                        if o != "*" {
                             p.res.append_header("vary", "Origin");
                         }
                         if cfg.credentials {
@@ -173,12 +154,13 @@ pub mod cors {
                         {
                             p.res
                                 .set_header("access-control-allow-methods", cfg.methods.join(", "));
-                            if let Some(ref ah) = cfg.allowed_headers {
-                                p.res
-                                    .set_header("access-control-allow-headers", ah.join(", "));
-                            } else if let Some(rh) = p.req.header("access-control-request-headers")
-                            {
-                                p.res.set_header("access-control-allow-headers", rh);
+                            let ah = cfg
+                                .allowed_headers
+                                .as_ref()
+                                .map(|a| a.join(", "))
+                                .or_else(|| p.req.header("access-control-request-headers"));
+                            if let Some(h) = ah {
+                                p.res.set_header("access-control-allow-headers", h);
                             }
                             if let Some(ma) = cfg.max_age {
                                 p.res.set_header("access-control-max-age", ma.to_string());
@@ -191,9 +173,9 @@ pub mod cors {
                         next().await
                     })
                 },
-                cordis_core::EventOptions::default(),
+                Default::default(),
             )
-            .map_err(crate::ServerError::from)
+            .map_err(Into::into)
     }
 }
 
@@ -201,19 +183,18 @@ pub mod cors {
 pub mod forwarded {
     use serde::{Deserialize, Serialize};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct IpRange(IpAddr, u8);
-
     impl IpRange {
         pub fn parse(cidr: &str) -> Option<Self> {
-            let (ip_s, pfx) = match cidr.trim().split_once('/') {
-                Some((i, p)) => (i, Some(p.parse::<u8>().ok()?)),
-                None => (cidr.trim(), None),
-            };
-            let ip = normalize_ip(ip_s.parse::<IpAddr>().ok()?);
+            let t = cidr.trim();
+            let (s, pfx) = t.split_once('/').map_or((t, None), |(i, p)| (i, Some(p)));
+            let ip = normalize_ip(s.parse::<IpAddr>().ok()?);
             let max = if ip.is_ipv4() { 32 } else { 128 };
-            let p = pfx.unwrap_or(max);
+            let p = match pfx {
+                Some(v) => v.parse::<u8>().ok()?,
+                None => max,
+            };
             (p <= max).then_some(Self(ip, p))
         }
         pub fn contains(self, ip: IpAddr) -> bool {
@@ -230,18 +211,16 @@ pub mod forwarded {
             }
         }
     }
-
     pub fn normalize_ip(ip: IpAddr) -> IpAddr {
         match ip {
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
             v4 => v4,
         }
     }
-
     pub fn parse_ip(raw: &str) -> Option<IpAddr> {
         let s = raw.trim().trim_matches('"');
-        if let Some(rest) = s.strip_prefix('[') {
-            return rest
+        if let Some(r) = s.strip_prefix('[') {
+            return r
                 .split(']')
                 .next()?
                 .parse::<Ipv6Addr>()
@@ -255,7 +234,6 @@ pub mod forwarded {
         p.parse::<u16>().ok()?;
         h.parse::<Ipv4Addr>().ok().map(IpAddr::V4)
     }
-
     #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(untagged)]
     pub enum TrustProxyConfig {
@@ -265,7 +243,6 @@ pub mod forwarded {
         Hops(usize),
         Ranges(Vec<String>),
     }
-
     impl TrustProxyConfig {
         pub fn resolve_client_ip(&self, peer_ip: IpAddr, xff: Option<&str>) -> IpAddr {
             let mut client = normalize_ip(peer_ip);
@@ -274,7 +251,7 @@ pub mod forwarded {
                 Self::All(true) => true,
                 Self::Hops(n) => hop < *n,
                 Self::Ranges(list) => list.iter().any(|e| {
-                    let cidrs: &[&str] = match e.trim().to_ascii_lowercase().as_str() {
+                    let cs: &[&str] = match e.trim().to_ascii_lowercase().as_str() {
                         "loopback" => &["127.0.0.0/8", "::1/128"],
                         "linklocal" => &["169.254.0.0/16", "fe80::/10"],
                         "uniquelocal" => {
@@ -282,20 +259,19 @@ pub mod forwarded {
                         }
                         other => return IpRange::parse(other).is_some_and(|r| r.contains(ip)),
                     };
-                    cidrs
-                        .iter()
+                    cs.iter()
                         .filter_map(|c| IpRange::parse(c))
                         .any(|r| r.contains(ip))
                 }),
             };
-            if !trusted(client, 0) {
-                return client;
-            }
-            let Some(xff) = xff else { return client };
-            for (i, ip) in xff.split(',').filter_map(parse_ip).rev().enumerate() {
-                client = ip;
-                if !trusted(ip, i + 1) {
-                    break;
+            if trusted(client, 0)
+                && let Some(xff) = xff
+            {
+                for (i, ip) in xff.split(',').filter_map(parse_ip).rev().enumerate() {
+                    client = ip;
+                    if !trusted(ip, i + 1) {
+                        break;
+                    }
                 }
             }
             client
@@ -305,139 +281,58 @@ pub mod forwarded {
 
 #[cfg(feature = "rate-limit")]
 pub mod rate_limit {
-    use std::collections::HashMap;
-    use std::collections::hash_map::RandomState;
-    use std::hash::BuildHasher;
-    #[cfg(not(target_arch = "wasm32"))]
-    use std::sync::Arc;
-    use std::sync::Mutex;
-    use std::time::{Duration, Instant};
-
+    use super::forwarded::TrustProxyConfig;
     use cordis_core::lock::lock;
     use serde::{Deserialize, Serialize};
+    use std::collections::{HashMap, VecDeque, hash_map::RandomState};
+    use std::{
+        hash::BuildHasher,
+        sync::Mutex,
+        time::{Duration, Instant},
+    };
 
-    use super::forwarded::TrustProxyConfig;
-    #[cfg(not(target_arch = "wasm32"))]
-    use super::forwarded::parse_ip;
-
-    const SHARD_COUNT: usize = 16;
-    const NONE: usize = usize::MAX;
-
-    struct Slot {
-        key: String,
-        count: u64,
-        expires_at: Instant,
-        prev: usize,
-        next: usize,
-    }
-
+    const SHARDS: usize = 16;
     struct Shard {
         cap: usize,
-        map: HashMap<String, usize>,
-        slots: Vec<Slot>,
-        head: usize,
-        tail: usize,
+        seq: u64,
+        map: HashMap<String, (u64, Instant, u64)>,
+        order: VecDeque<(String, u64)>,
     }
-
     impl Shard {
-        fn new(cap: usize) -> Self {
-            Self {
-                cap: cap.max(1),
-                map: HashMap::new(),
-                slots: Vec::new(),
-                head: NONE,
-                tail: NONE,
-            }
-        }
-
-        fn push_tail(&mut self, idx: usize) {
-            self.slots[idx].prev = self.tail;
-            self.slots[idx].next = NONE;
-            if self.tail != NONE {
-                self.slots[self.tail].next = idx;
-            } else {
-                self.head = idx;
-            }
-            self.tail = idx;
-        }
-
-        fn move_to_tail(&mut self, idx: usize) {
-            if self.tail == idx {
-                return;
-            }
-            let prev = self.slots[idx].prev;
-            let next = self.slots[idx].next;
-            if prev != NONE {
-                self.slots[prev].next = next;
-            } else {
-                self.head = next;
-            }
-            if next != NONE {
-                self.slots[next].prev = prev;
-            } else {
-                self.tail = prev;
-            }
-            self.push_tail(idx);
-        }
-
-        fn check(
-            &mut self,
-            key: &str,
-            now: Instant,
-            max: u64,
-            window: Duration,
-        ) -> RateLimitResult {
-            let idx = if let Some(&idx) = self.map.get(key) {
-                if now >= self.slots[idx].expires_at {
-                    self.slots[idx].count = 0;
-                    self.slots[idx].expires_at = now + window;
-                    self.move_to_tail(idx);
+        fn check(&mut self, key: &str, now: Instant, max: u64, win: Duration) -> RateLimitResult {
+            let expired = self.map.get(key).is_some_and(|e| now >= e.1);
+            if expired || !self.map.contains_key(key) {
+                while !expired
+                    && self.map.len() >= self.cap
+                    && let Some((old, g)) = self.order.pop_front()
+                {
+                    if self.map.get(&old).is_some_and(|x| x.2 == g) {
+                        self.map.remove(&old);
+                    }
                 }
-                idx
-            } else if self.slots.len() < self.cap {
-                let idx = self.slots.len();
-                let owned = key.to_owned();
-                self.slots.push(Slot {
-                    key: owned.clone(),
-                    count: 0,
-                    expires_at: now + window,
-                    prev: NONE,
-                    next: NONE,
-                });
-                self.push_tail(idx);
-                self.map.insert(owned, idx);
-                idx
-            } else {
-                let idx = self.head;
-                let owned = key.to_owned();
-                let old_key = std::mem::replace(&mut self.slots[idx].key, owned.clone());
-                self.map.remove(&old_key);
-                self.map.insert(owned, idx);
-                self.slots[idx].count = 0;
-                self.slots[idx].expires_at = now + window;
-                self.move_to_tail(idx);
-                idx
-            };
-
-            let slot = &mut self.slots[idx];
-            let reset_secs = slot
-                .expires_at
-                .saturating_duration_since(now)
-                .as_secs()
-                .max(1);
-            let allowed = slot.count < max;
-            if allowed {
-                slot.count += 1;
+                self.seq += 1;
+                self.order.push_back((key.to_owned(), self.seq));
+                self.map.insert(key.to_owned(), (0, now + win, self.seq));
+                while self
+                    .order
+                    .front()
+                    .is_some_and(|(k, g)| self.map.get(k).is_none_or(|x| x.2 != *g))
+                {
+                    self.order.pop_front();
+                }
             }
+            let (cnt, exp, _) = self.map.get_mut(key).expect("present");
+            let allowed = *cnt < max;
+            *cnt += u64::from(allowed);
+            let reset_secs = exp.saturating_duration_since(now).as_secs().max(1);
             RateLimitResult {
                 allowed,
                 limit: max,
-                remaining: max.saturating_sub(slot.count),
+                remaining: max.saturating_sub(*cnt),
                 reset_secs,
             }
         }
     }
-
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(default)]
     pub struct RateLimitConfig {
@@ -460,7 +355,6 @@ pub mod rate_limit {
             }
         }
     }
-
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct RateLimitResult {
         pub allowed: bool,
@@ -468,46 +362,45 @@ pub mod rate_limit {
         pub remaining: u64,
         pub reset_secs: u64,
     }
-
     pub struct RateLimitStore {
         max: u64,
         window: Duration,
         hasher: RandomState,
-        shards: [Mutex<Shard>; SHARD_COUNT],
+        shards: [Mutex<Shard>; SHARDS],
     }
     impl RateLimitStore {
-        pub fn new(config: &RateLimitConfig) -> Self {
-            let total = config.max_keys.max(1);
-            let base = total / SHARD_COUNT;
-            let rem = total % SHARD_COUNT;
+        pub fn new(cfg: &RateLimitConfig) -> Self {
+            let t = cfg.max_keys.max(1);
             let shards = std::array::from_fn(|i| {
-                let cap = (base + usize::from(i < rem)).max(1);
-                Mutex::new(Shard::new(cap))
+                Mutex::new(Shard {
+                    cap: (t / SHARDS + usize::from(i < t % SHARDS)).max(1),
+                    seq: 0,
+                    map: HashMap::new(),
+                    order: VecDeque::new(),
+                })
             });
             Self {
-                max: config.max,
-                window: Duration::from_millis(config.window_ms.max(1)),
+                max: cfg.max,
+                window: Duration::from_millis(cfg.window_ms.max(1)),
                 hasher: RandomState::new(),
                 shards,
             }
         }
         pub fn check(&self, key: &str) -> RateLimitResult {
-            let now = Instant::now();
-            let shard_idx = (self.hasher.hash_one(key) as usize) & (SHARD_COUNT - 1);
-            lock(&self.shards[shard_idx]).check(key, now, self.max, self.window)
+            let i = (self.hasher.hash_one(key) as usize) & (SHARDS - 1);
+            lock(&self.shards[i]).check(key, Instant::now(), self.max, self.window)
         }
     }
-
     #[cfg(not(target_arch = "wasm32"))]
     pub fn register(
         ctx: &cordis_core::Context,
-        config: RateLimitConfig,
+        cfg: RateLimitConfig,
     ) -> Result<cordis_core::Disposable, crate::ServerError> {
-        let store = Arc::new((RateLimitStore::new(&config), config));
+        let st = std::sync::Arc::new((RateLimitStore::new(&cfg), cfg));
         ctx.events()
             .on_cascade_async::<crate::ServerRequestEvent, _>(
                 move |p, next| {
-                    let st = Arc::clone(&store);
+                    let st = std::sync::Arc::clone(&st);
                     Box::pin(async move {
                         if st.1.max == 0 {
                             return next().await;
@@ -516,13 +409,15 @@ pub mod rate_limit {
                         let key = p
                             .req
                             .remote_addr()
-                            .and_then(parse_ip)
-                            .map(|ip| {
-                                st.1.trust_proxy
-                                    .resolve_client_ip(ip, xff.as_deref())
-                                    .to_string()
-                            })
-                            .unwrap_or_else(|| "unknown".into());
+                            .and_then(super::forwarded::parse_ip)
+                            .map_or_else(
+                                || "unknown".into(),
+                                |ip| {
+                                    st.1.trust_proxy
+                                        .resolve_client_ip(ip, xff.as_deref())
+                                        .to_string()
+                                },
+                            );
                         let r = st.0.check(&key);
                         if r.allowed {
                             if st.1.add_headers {
@@ -545,8 +440,368 @@ pub mod rate_limit {
                         Ok(Err(err.into()))
                     })
                 },
-                cordis_core::EventOptions::default(),
+                Default::default(),
             )
-            .map_err(crate::ServerError::from)
+            .map_err(Into::into)
+    }
+}
+
+#[cfg(feature = "static-files")]
+pub mod static_files {
+    use serde::{Deserialize, Serialize};
+    use std::collections::BTreeMap;
+    #[cfg(not(target_arch = "wasm32"))]
+    use {
+        crate::http::{decode_percent_lenient, format_http_date, is_fresh},
+        crate::{
+            HttpResponseData, HttpRoute, Request, Response, RouteNext, RouteOptions, Server,
+            ServerError,
+        },
+        bytes::Bytes,
+        cordis_core::Context,
+        cordis_fs::{EntryType, Fs, FsError, FsErrorCode, StatOptions, Stats, glob::GlobMatcher},
+        futures_util::StreamExt,
+        std::sync::Arc,
+        url::Url,
+    };
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    pub enum DotfilesPolicy {
+        #[default]
+        Ignore,
+        Deny,
+        Allow,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct StaticConfig {
+        pub root: String,
+        pub index: Vec<String>,
+        pub extensions: Vec<String>,
+        pub dotfiles: DotfilesPolicy,
+        pub etag: bool,
+        pub last_modified: bool,
+        pub max_age: u64,
+        pub immutable: bool,
+        pub cache_control: bool,
+        pub redirect: bool,
+        pub precompressed: bool,
+        pub fallthrough: bool,
+        pub accept_ranges: bool,
+        pub spa_fallback: Option<String>,
+        pub exclude: Vec<String>,
+        pub headers: BTreeMap<String, String>,
+    }
+    impl Default for StaticConfig {
+        fn default() -> Self {
+            Self {
+                root: String::new(),
+                index: vec!["index.html".into()],
+                extensions: vec![],
+                dotfiles: DotfilesPolicy::Ignore,
+                etag: true,
+                last_modified: true,
+                max_age: 0,
+                immutable: false,
+                cache_control: true,
+                redirect: true,
+                precompressed: false,
+                fallthrough: true,
+                accept_ranges: true,
+                spa_fallback: None,
+                exclude: vec![],
+                headers: BTreeMap::new(),
+            }
+        }
+    }
+    impl StaticConfig {
+        pub fn new(root: impl Into<String>) -> Self {
+            Self {
+                root: root.into(),
+                ..Self::default()
+            }
+        }
+    }
+    pub fn mime_type_for_path(path: &str) -> &'static str {
+        const M: &str = "html=text/html; charset=utf-8|htm=text/html; charset=utf-8|css=text/css; charset=utf-8|js=text/javascript; charset=utf-8|mjs=text/javascript; charset=utf-8|json=application/json; charset=utf-8|txt=text/plain; charset=utf-8|md=text/plain; charset=utf-8|xml=application/xml; charset=utf-8|svg=image/svg+xml|png=image/png|jpg=image/jpeg|jpeg=image/jpeg|gif=image/gif|webp=image/webp|ico=image/x-icon|woff2=font/woff2|wasm=application/wasm|pdf=application/pdf";
+        let ext = path.rsplit('.').next().unwrap_or("");
+        M.split('|')
+            .find_map(|p| {
+                p.split_once('=')
+                    .filter(|(k, _)| k.eq_ignore_ascii_case(ext))
+                    .map(|x| x.1)
+            })
+            .unwrap_or("application/octet-stream")
+    }
+    pub fn parse_single_byte_range(
+        hdr: &str,
+        total: u64,
+    ) -> Result<Option<(u64, u64)>, &'static str> {
+        let Some(spec) = hdr.trim().strip_prefix("bytes=") else {
+            return Ok(None);
+        };
+        let (s, e) = spec
+            .split_once('-')
+            .filter(|_| !spec.contains(',') && total > 0)
+            .ok_or("range")?;
+        let (s, e) = (s.trim(), e.trim());
+        let (a, b) = if s.is_empty() {
+            (
+                total.saturating_sub(e.parse::<u64>().ok().filter(|&n| n > 0).ok_or("range")?),
+                total - 1,
+            )
+        } else {
+            let a = s.parse::<u64>().map_err(|_| "range")?;
+            let b = if e.is_empty() {
+                total - 1
+            } else {
+                e.parse::<u64>().map_err(|_| "range")?.min(total - 1)
+            };
+            (a, b)
+        };
+        (a < total && b >= a).then_some(Some((a, b))).ok_or("range")
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub type StaticError = ServerError;
+    #[cfg(not(target_arch = "wasm32"))]
+    pub type StaticHandle = Arc<HttpRoute>;
+    #[cfg(not(target_arch = "wasm32"))]
+    struct State {
+        fs: cordis_core::Scoped<Fs>,
+        root: Url,
+        cfg: StaticConfig,
+        excludes: GlobMatcher,
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn register(ctx: &Context, cfg: StaticConfig) -> Result<StaticHandle, StaticError> {
+        let srv = ctx
+            .get_named::<Server>("std:server")
+            .ok_or_else(|| ServerError::internal("std:server not registered"))?;
+        let fs = ctx
+            .get_named::<Fs>("std:fs")
+            .ok_or_else(|| ServerError::internal("std:fs not registered"))?;
+        let raw = if cfg.root.contains("://") {
+            Url::parse(&cfg.root).map_err(|e| ServerError::internal(e.to_string()))?
+        } else {
+            let p = std::path::PathBuf::from(&cfg.root);
+            let abs = if p.is_absolute() {
+                p
+            } else {
+                std::env::current_dir().unwrap_or_default().join(p)
+            };
+            Url::from_directory_path(&abs)
+                .map_err(|_| ServerError::internal(format!("invalid root: {}", cfg.root)))?
+        };
+        let root = Url::parse(&format!("{}/", raw.as_str().trim_end_matches('/')))
+            .map_err(|e| ServerError::internal(e.to_string()))?;
+        let st = Arc::new(State {
+            fs,
+            root,
+            excludes: GlobMatcher::new(&cfg.exclude),
+            cfg,
+        });
+        srv.all(
+            ctx,
+            "/*path",
+            Arc::new(move |req, res, next| {
+                let st = Arc::clone(&st);
+                Box::pin(async move { serve(&st, req, res, next).await })
+            }),
+            RouteOptions::new(),
+        )
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn serve(
+        st: &State,
+        req: Request,
+        res: Response,
+        next: RouteNext,
+    ) -> Result<Option<HttpResponseData>, ServerError> {
+        if !matches!(req.method(), "GET" | "HEAD") {
+            return next().await;
+        }
+        let empty = |s| Ok(Some(HttpResponseData::new(s, Bytes::new())));
+        let reject = |s, next: RouteNext| async move {
+            if st.cfg.fallthrough {
+                next().await
+            } else {
+                empty(s)
+            }
+        };
+        let dec = decode_percent_lenient(req.path());
+        let rel = dec.trim_start_matches('/');
+        if rel
+            .split('/')
+            .any(|s| s == ".." || s.contains('\\') || s.contains('\0'))
+        {
+            return reject(400, next).await;
+        }
+        if rel.split('/').any(|s| s.starts_with('.') && s != ".") {
+            match st.cfg.dotfiles {
+                DotfilesPolicy::Deny => return empty(403),
+                DotfilesPolicy::Ignore => return reject(404, next).await,
+                DotfilesPolicy::Allow => {}
+            }
+        }
+        if st.excludes.is_match(rel) {
+            return reject(404, next).await;
+        }
+        let Ok(croot) = st.fs.realpath(st.root.clone()).await else {
+            return empty(500);
+        };
+        let mut target = resolve(&st.fs, &st.root, rel, &st.cfg).await;
+        if target.is_err()
+            && let Some(ref spa) = st.cfg.spa_fallback
+        {
+            target = resolve(&st.fs, &st.root, spa.trim_start_matches('/'), &st.cfg).await;
+        }
+        let (furl, stats) = match target {
+            Ok(p) => p,
+            Err(e) => {
+                return match e.code {
+                    FsErrorCode::NotFound => reject(404, next).await,
+                    FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied => empty(403),
+                    FsErrorCode::InvalidPath => empty(400),
+                    _ => empty(500),
+                };
+            }
+        };
+        let pfx = format!("{}/", croot.as_str().trim_end_matches('/'));
+        if st
+            .fs
+            .realpath(furl.clone())
+            .await
+            .is_ok_and(|c| !c.as_str().starts_with(&pfx))
+        {
+            return empty(403);
+        }
+        let (mut url, mut s, mut pre) = (furl.clone(), stats, None);
+        if st.cfg.precompressed
+            && let Some(ae) = req.header("accept-encoding")
+        {
+            let low = ae.to_ascii_lowercase();
+            for (enc, ext) in [("br", ".br"), ("gzip", ".gz")] {
+                if low.contains(enc)
+                    && let Ok(u) = Url::parse(&format!("{}{ext}", furl.as_str()))
+                    && let Some(fs) = stat_file(&st.fs, &u).await
+                {
+                    (url, s, pre) = (u, fs, Some(enc));
+                    break;
+                }
+            }
+        }
+        let etag = st
+            .cfg
+            .etag
+            .then(|| format!("W/\"{:x}-{:x}\"", s.size, s.mtime_ms.max(0) as u64));
+        if let Some(ref e) = etag {
+            res.set_header("etag", e.clone());
+        }
+        if st.cfg.last_modified
+            && s.mtime_ms >= 0
+            && let Some(d) = format_http_date((s.mtime_ms / 1000) as u64)
+        {
+            res.set_header("last-modified", d);
+        }
+        if st.cfg.cache_control {
+            let imm = if st.cfg.immutable { ", immutable" } else { "" };
+            res.set_header(
+                "cache-control",
+                format!("public, max-age={}{imm}", st.cfg.max_age),
+            );
+        }
+        res.set_header("content-type", mime_type_for_path(furl.path()));
+        if let Some(enc) = pre {
+            res.set_header("content-encoding", enc)
+                .append_header("vary", "Accept-Encoding");
+        }
+        if st.cfg.accept_ranges {
+            res.set_header("accept-ranges", "bytes");
+        }
+        for (k, v) in &st.cfg.headers {
+            res.set_header(k, v.clone());
+        }
+        if is_fresh(&req.headers(), etag.as_deref(), Some(s.mtime_ms)) {
+            res.status(304).bytes(Vec::new());
+            return Ok(None);
+        }
+        let total = s.size;
+        let range = match (st.cfg.accept_ranges, req.header("range")) {
+            (true, Some(rh)) => match parse_single_byte_range(&rh, total) {
+                Ok(r) => r,
+                Err(_) => {
+                    res.status(416)
+                        .set_header("content-range", format!("bytes */{total}"))
+                        .bytes(Vec::new());
+                    return Ok(None);
+                }
+            },
+            _ => None,
+        };
+        let mut file = st
+            .fs
+            .file(url)
+            .map_err(|e| ServerError::internal(e.to_string()))?;
+        if let Some((a, b)) = range {
+            res.status(206)
+                .set_header("content-range", format!("bytes {a}-{b}/{total}"))
+                .set_header("content-length", (b - a + 1).to_string());
+            file = file.slice(Some(a as i64), Some((b + 1) as i64));
+        } else {
+            res.set_header("content-length", total.to_string());
+        }
+        if req.method() != "HEAD" {
+            let strm = file
+                .stream(None)
+                .map_err(|e| ServerError::internal(e.to_string()))?;
+            res.stream(Box::pin(strm.map(|r| {
+                r.map(Bytes::from)
+                    .map_err(|e| ServerError::internal(e.to_string()))
+            })));
+        }
+        Ok(None)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn stat_file(fs: &Fs, url: &Url) -> Option<Stats> {
+        fs.stat(url.clone(), StatOptions::default())
+            .await
+            .ok()
+            .filter(|s| s.entry_type == EntryType::File)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn resolve(
+        fs: &Fs,
+        root: &Url,
+        rel: &str,
+        cfg: &StaticConfig,
+    ) -> Result<(Url, Stats), FsError> {
+        let bad = |e: url::ParseError| FsError::new(FsErrorCode::InvalidPath, None, e.to_string());
+        let t = root.join(rel).map_err(bad)?;
+        match fs.stat(t.clone(), StatOptions::default()).await {
+            Ok(st) if st.entry_type == EntryType::File => Ok((t, st)),
+            Ok(st) if st.entry_type == EntryType::Directory => {
+                let d =
+                    Url::parse(&format!("{}/", t.as_str().trim_end_matches('/'))).map_err(bad)?;
+                for i in &cfg.index {
+                    if let Ok(u) = d.join(i)
+                        && let Some(s) = stat_file(fs, &u).await
+                    {
+                        return Ok((u, s));
+                    }
+                }
+                Err(FsError::new(FsErrorCode::NotFound, None, "index not found"))
+            }
+            Err(e) => {
+                for x in &cfg.extensions {
+                    if let Ok(u) = root.join(&format!("{rel}.{}", x.trim_start_matches('.')))
+                        && let Some(s) = stat_file(fs, &u).await
+                    {
+                        return Ok((u, s));
+                    }
+                }
+                Err(e)
+            }
+            Ok(_) => Err(FsError::new(FsErrorCode::NotFound, None, "not a file")),
+        }
     }
 }

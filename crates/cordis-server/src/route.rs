@@ -1,30 +1,26 @@
 //! O(1) radix-tree router, route parameters, JSON Schema validation, and OpenAPI 3.1.
 
-use std::collections::BTreeMap;
-#[cfg(not(target_arch = "wasm32"))]
-use std::collections::HashMap;
-
-use cordis_core::{ValidationError, ValidationIssue};
-use serde::{Deserialize, Serialize};
-use serde_json::json;
-
 #[cfg(not(target_arch = "wasm32"))]
 use crate::http::decode_percent_lenient;
 use crate::http::{JsonValue, to_json_vec};
 use crate::protocol::{RouteDescriptor, RouteKind, RoutePatternDescriptor};
+use cordis_core::{ValidationError, ValidationIssue};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::BTreeMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RoutePath(String);
 impl RoutePath {
     pub fn new(raw: impl AsRef<str>) -> Self {
-        let mut s = raw.as_ref().trim().to_owned();
-        if !s.starts_with('/') {
-            s.insert(0, '/');
-        }
-        while s.len() > 1 && s.ends_with('/') {
-            s.pop();
-        }
-        Self(s)
+        let t = raw.as_ref().trim().trim_matches('/');
+        Self(if t.is_empty() {
+            "/".into()
+        } else {
+            format!("/{t}")
+        })
     }
     pub fn as_str(&self) -> &str {
         &self.0
@@ -57,13 +53,12 @@ struct RadixNode {
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl RadixNode {
-    fn is_empty(&self) -> bool {
+    fn empty(&self) -> bool {
         self.stat.is_empty() && self.param.is_none() && self.wc.is_empty() && self.ids.is_empty()
     }
     fn insert(&mut self, segs: &[&str], id: u64) {
         let Some((&h, rest)) = segs.split_first() else {
-            self.ids.push(id);
-            return;
+            return self.ids.push(id);
         };
         if h.starts_with('*') {
             self.wc.push(id);
@@ -76,131 +71,102 @@ impl RadixNode {
     fn remove(&mut self, segs: &[&str], id: u64) -> bool {
         let Some((&h, rest)) = segs.split_first() else {
             self.ids.retain(|&r| r != id);
-            return self.is_empty();
+            return self.empty();
         };
         if h.starts_with('*') {
             self.wc.retain(|&r| r != id);
         } else if h.starts_with(':') {
-            if let Some(c) = &mut self.param
-                && c.remove(rest, id)
-            {
+            if self.param.as_mut().is_some_and(|c| c.remove(rest, id)) {
                 self.param = None;
             }
-        } else if let Some(c) = self.stat.get_mut(h)
-            && c.remove(rest, id)
-        {
+        } else if self.stat.get_mut(h).is_some_and(|c| c.remove(rest, id)) {
             self.stat.remove(h);
         }
-        self.is_empty()
+        self.empty()
     }
     fn match_into(
         &self,
         segs: &[&str],
-        captured: &mut Vec<String>,
+        cap: &mut Vec<String>,
         out: &mut Vec<(u64, Vec<String>, Option<String>)>,
     ) {
         let Some((&h, rest)) = segs.split_first() else {
-            out.extend(self.ids.iter().map(|&id| (id, captured.clone(), None)));
-            if !self.wc.is_empty() {
-                out.extend(
-                    self.wc
-                        .iter()
-                        .map(|&id| (id, captured.clone(), Some(String::new()))),
-                );
+            for &id in &self.ids {
+                out.push((id, cap.clone(), None));
+            }
+            for &id in &self.wc {
+                out.push((id, cap.clone(), Some(String::new())));
             }
             return;
         };
         if let Some(c) = self.stat.get(h) {
-            c.match_into(rest, captured, out);
+            c.match_into(rest, cap, out);
         }
         if let Some(ref c) = self.param {
-            captured.push(decode_percent_lenient(h));
-            c.match_into(rest, captured, out);
-            captured.pop();
+            cap.push(decode_percent_lenient(h));
+            c.match_into(rest, cap, out);
+            cap.pop();
         }
         if !self.wc.is_empty() {
-            let val = decode_percent_lenient(&segs.join("/"));
-            out.extend(
-                self.wc
-                    .iter()
-                    .map(|&id| (id, captured.clone(), Some(val.clone()))),
-            );
+            let v = decode_percent_lenient(&segs.join("/"));
+            for &id in &self.wc {
+                out.push((id, cap.clone(), Some(v.clone())));
+            }
         }
     }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-struct RouteMeta {
-    pattern: String,
-    param_names: Vec<String>,
-    wildcard_name: Option<String>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub(crate) struct RouteIndex {
     radix: RadixNode,
-    routes: HashMap<u64, RouteMeta>,
+    routes: HashMap<u64, (String, Vec<String>, Option<String>)>,
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl RouteIndex {
     fn segs(norm: &str) -> Vec<&str> {
-        norm.trim_start_matches('/')
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .collect()
+        norm.split('/').filter(|s| !s.is_empty()).collect()
     }
     pub fn insert(&mut self, id: u64, pattern: &str) {
         let norm = RoutePath::new(pattern).0;
         let segs = Self::segs(&norm);
-        let mut param_names = Vec::new();
-        let mut wildcard_name = None;
-        for &seg in &segs {
-            if let Some(w) = seg.strip_prefix('*') {
-                if !w.is_empty() {
-                    wildcard_name = Some(w.to_owned());
-                }
+        let (mut params, mut wc) = (Vec::new(), None);
+        for &s in &segs {
+            if let Some(w) = s.strip_prefix('*') {
+                wc = (!w.is_empty()).then(|| w.to_owned());
                 break;
-            } else if let Some(p) = seg.strip_prefix(':') {
-                param_names.push(p.to_owned());
+            }
+            if let Some(p) = s.strip_prefix(':') {
+                params.push(p.to_owned());
             }
         }
         self.radix.insert(&segs, id);
-        self.routes.insert(
-            id,
-            RouteMeta {
-                pattern: norm,
-                param_names,
-                wildcard_name,
-            },
-        );
+        self.routes.insert(id, (norm, params, wc));
     }
     pub fn remove(&mut self, id: u64) {
-        if let Some(meta) = self.routes.remove(&id) {
-            let _ = self.radix.remove(&Self::segs(&meta.pattern), id);
+        if let Some((pat, _, _)) = self.routes.remove(&id) {
+            self.radix.remove(&Self::segs(&pat), id);
         }
     }
     pub fn match_all(&self, path: &str) -> Vec<(u64, RouteParams)> {
-        let norm = RoutePath::new(path).0;
-        let mut raw = Vec::new();
-        let mut captured = Vec::new();
+        let (norm, mut raw, mut cap) = (RoutePath::new(path).0, Vec::new(), Vec::new());
         self.radix
-            .match_into(&Self::segs(&norm), &mut captured, &mut raw);
-        raw.sort_by_key(|(id, _, _)| *id);
+            .match_into(&Self::segs(&norm), &mut cap, &mut raw);
+        raw.sort_by_key(|x| x.0);
         raw.into_iter()
             .filter_map(|(id, vals, wc)| {
-                let meta = self.routes.get(&id)?;
-                let mut params = RouteParams::default();
-                for (name, val) in meta.param_names.iter().zip(vals) {
-                    params.named.insert(name.clone(), val);
+                let (_, pnames, wname) = self.routes.get(&id)?;
+                let mut named: BTreeMap<_, _> = pnames.iter().cloned().zip(vals).collect();
+                if let (Some(wn), Some(wv)) = (wname, &wc) {
+                    named.insert(wn.clone(), wv.clone());
                 }
-                if let Some(wc_val) = wc {
-                    if let Some(ref wc_name) = meta.wildcard_name {
-                        params.named.insert(wc_name.clone(), wc_val.clone());
-                    }
-                    params.wildcard = Some(wc_val);
-                }
-                Some((id, params))
+                Some((
+                    id,
+                    RouteParams {
+                        named,
+                        wildcard: wc,
+                    },
+                ))
             })
             .collect()
     }
@@ -228,39 +194,40 @@ pub enum SchemaType {
     },
 }
 
-fn issue(issues: &mut Vec<ValidationIssue>, p: &str, msg: &str) {
-    let path = (!p.is_empty()).then(|| vec![p.to_owned()]);
-    issues.push(ValidationIssue::with_path(msg, path.unwrap_or_default()));
+fn push_err(out: &mut Vec<ValidationIssue>, p: &str, msg: &str) {
+    out.push(ValidationIssue::with_path(
+        msg,
+        (!p.is_empty()).then(|| p.to_owned()).into_iter().collect(),
+    ));
 }
 
 impl SchemaType {
-    pub fn validate(&self, val: &JsonValue, path: &str, issues: &mut Vec<ValidationIssue>) {
-        let mut check = |cond: bool, p: &str, msg: &str| {
-            if cond {
-                issue(issues, p, msg);
-            }
-        };
+    pub fn validate(&self, val: &JsonValue, p: &str, out: &mut Vec<ValidationIssue>) {
         match self {
             Self::Any => {}
-            Self::Boolean => check(!val.is_boolean(), path, "expected boolean"),
+            Self::Boolean if !val.is_boolean() => push_err(out, p, "expected boolean"),
+            Self::Boolean => {}
             Self::String {
                 min_length,
                 max_length,
                 enum_values,
             } => {
                 let Some(s) = val.as_str() else {
-                    return issue(issues, path, "expected string");
+                    return push_err(out, p, "expected string");
                 };
-                let len = s.chars().count();
-                check(min_length.is_some_and(|m| len < m), path, "below minimum");
-                check(max_length.is_some_and(|m| len > m), path, "above maximum");
-                check(
-                    enum_values
-                        .as_ref()
-                        .is_some_and(|vs| !vs.iter().any(|v| v == s)),
-                    path,
-                    "value not in enum",
-                );
+                let n = s.chars().count();
+                if min_length.is_some_and(|m| n < m) {
+                    push_err(out, p, "below minimum");
+                }
+                if max_length.is_some_and(|m| n > m) {
+                    push_err(out, p, "above maximum");
+                }
+                if enum_values
+                    .as_ref()
+                    .is_some_and(|vs| !vs.iter().any(|v| v == s))
+                {
+                    push_err(out, p, "value not in enum");
+                }
             }
             Self::Number {
                 integer,
@@ -268,14 +235,14 @@ impl SchemaType {
                 maximum,
             } => {
                 let n = if *integer {
-                    val.as_i64().map(|n| n as f64)
+                    val.as_i64().map(|x| x as f64)
                 } else {
                     val.as_f64()
                 };
                 let Some(n) = n else {
-                    return issue(
-                        issues,
-                        path,
+                    return push_err(
+                        out,
+                        p,
                         if *integer {
                             "expected integer"
                         } else {
@@ -283,15 +250,19 @@ impl SchemaType {
                         },
                     );
                 };
-                check(minimum.is_some_and(|m| n < m), path, "below minimum");
-                check(maximum.is_some_and(|m| n > m), path, "above maximum");
+                if minimum.is_some_and(|m| n < m) {
+                    push_err(out, p, "below minimum");
+                }
+                if maximum.is_some_and(|m| n > m) {
+                    push_err(out, p, "above maximum");
+                }
             }
             Self::Array(items) => match val.as_array() {
-                Some(arr) => arr
+                Some(a) => a
                     .iter()
                     .enumerate()
-                    .for_each(|(i, it)| items.validate(it, &format!("{path}[{i}]"), issues)),
-                None => issue(issues, path, "expected array"),
+                    .for_each(|(i, x)| items.validate(x, &format!("{p}[{i}]"), out)),
+                None => push_err(out, p, "expected array"),
             },
             Self::Object {
                 properties,
@@ -299,27 +270,16 @@ impl SchemaType {
                 additional_properties,
             } => {
                 let Some(obj) = val.as_object() else {
-                    return issue(issues, path, "expected object");
+                    return push_err(out, p, "expected object");
                 };
-                for req in required
-                    .iter()
-                    .filter(|req| !obj.iter().any(|(k, _)| k == req.as_str()))
-                {
-                    issue(
-                        issues,
-                        &format!("{path}.{req}"),
-                        "missing required property",
-                    );
+                for r in required.iter().filter(|r| !obj.contains_key(r.as_str())) {
+                    push_err(out, &format!("{p}.{r}"), "missing required property");
                 }
-                for (k, v) in obj.iter() {
+                for (k, v) in obj {
                     if let Some(ps) = properties.get(k) {
-                        ps.validate(v, &format!("{path}.{k}"), issues);
+                        ps.validate(v, &format!("{p}.{k}"), out);
                     } else if !*additional_properties {
-                        issue(
-                            issues,
-                            &format!("{path}.{k}"),
-                            "additional property not allowed",
-                        );
+                        push_err(out, &format!("{p}.{k}"), "additional property not allowed");
                     }
                 }
             }
@@ -395,25 +355,26 @@ pub fn build_openapi_document_bytes(
         let RoutePatternDescriptor::Pattern {
             ref full_pattern, ..
         } = r.pattern;
-        let p: String = full_pattern
+        let p = full_pattern
             .split('/')
             .map(|s| {
-                s.strip_prefix(':')
-                    .map(|n| format!("{{{n}}}"))
-                    .or_else(|| {
-                        s.strip_prefix('*')
-                            .map(|w| format!("{{{}}}", if w.is_empty() { "wildcard" } else { w }))
-                    })
-                    .unwrap_or_else(|| s.to_owned())
+                if let Some(n) = s.strip_prefix(':') {
+                    format!("{{{n}}}")
+                } else if let Some(w) = s.strip_prefix('*') {
+                    format!("{{{}}}", if w.is_empty() { "wildcard" } else { w })
+                } else {
+                    s.to_owned()
+                }
             })
             .collect::<Vec<_>>()
             .join("/");
         let mut op = BTreeMap::from([("responses", json!({ "200": { "description": "OK" } }))]);
         if let Some(s) = schema {
-            for (k, v) in [("summary", &s.summary), ("description", &s.description)] {
-                if let Some(v) = v {
-                    op.insert(k, json!(v));
-                }
+            if let Some(ref v) = s.summary {
+                op.insert("summary", json!(v));
+            }
+            if let Some(ref v) = s.description {
+                op.insert("description", json!(v));
             }
             if !s.tags.is_empty() {
                 op.insert("tags", json!(s.tags));
@@ -425,17 +386,11 @@ pub fn build_openapi_document_bytes(
                 );
             }
         }
+        let m = if method == "all" { "get" } else { method };
         paths
             .entry(if p.is_empty() { "/".into() } else { p })
             .or_default()
-            .insert(
-                if method == "all" {
-                    "get".into()
-                } else {
-                    method.clone()
-                },
-                json!(op),
-            );
+            .insert(m.to_owned(), json!(op));
     }
     to_json_vec(&json!({ "openapi": "3.1.0", "info": info, "paths": paths }))
 }
