@@ -11,3 +11,5 @@ mod file_exporter;
 mod filtering_and_dispatch;
 #[path = "logger/formatting_and_redaction.rs"]
 mod formatting_and_redaction;
+#[path = "logger/scope.rs"]
+mod scope;
