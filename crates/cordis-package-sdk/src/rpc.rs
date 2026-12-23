@@ -101,6 +101,159 @@ pub mod http {
   rpc_fn!(SERVICE_HTTP, stream_request_open(req: &HttpStreamRequestOpenRequest) => "stream_request_open", req => HttpStreamRequestOpenResponse : stream_id -> u64);
   rpc_fn!(SERVICE_HTTP, stream_write(stream_id: u64, chunk: impl AsRef<[u8]>) => "stream_write", &HttpStreamWriteReq { stream_id, chunk: chunk.as_ref() } => HttpStreamWriteResponse : written -> usize);
   rpc_fn!(SERVICE_HTTP, stream_finish(stream_id: u64) => "stream_finish", &HttpStreamFinishRequest { stream_id } => HttpStreamOpenResponse);
+
+  /// Sends a `GET` request to `url`.
+  pub fn get(url: impl Into<String>) -> Result<HttpResponse, String> {
+    request(&HttpRequest::get(url))
+  }
+
+  /// Sends a `POST` request with raw `body` bytes to `url`.
+  pub fn post_bytes(url: impl Into<String>, body: impl Into<Vec<u8>>) -> Result<HttpResponse, String> {
+    request(&HttpRequest::post(url).body(body))
+  }
+
+  /// Encodes `value` with `postcard` and sends a `POST` request to `url`.
+  pub fn post_postcard<T: Serialize + ?Sized>(url: impl Into<String>, value: &T) -> Result<HttpResponse, String> {
+    let req = HttpRequest::post(url).body_postcard(value).map_err(|e| e.to_string())?;
+    request(&req)
+  }
+
+  /// RAII guard for an outbound HTTP response stream that closes the stream on drop.
+  #[derive(Debug)]
+  pub struct HttpResponseStream {
+    stream_id: u64,
+    status: u16,
+    headers: Vec<(String, String)>,
+    closed: bool,
+  }
+
+  impl HttpResponseStream {
+    /// Opens an outbound HTTP response stream and wraps it in an RAII guard.
+    pub fn open(req: &HttpStreamOpenRequest) -> Result<Self, String> {
+      stream_open(req).map(Self::from_open_response)
+    }
+
+    /// Wraps an [`HttpStreamOpenResponse`] in an RAII guard.
+    pub fn from_open_response(resp: HttpStreamOpenResponse) -> Self {
+      Self { stream_id: resp.stream_id, status: resp.status, headers: resp.headers, closed: false }
+    }
+
+    /// Wraps a raw `stream_id` in an RAII guard.
+    pub const fn from_stream_id(stream_id: u64) -> Self {
+      Self { stream_id, status: 0, headers: Vec::new(), closed: false }
+    }
+
+    pub const fn stream_id(&self) -> u64 {
+      self.stream_id
+    }
+
+    pub const fn status(&self) -> u16 {
+      self.status
+    }
+
+    pub fn headers(&self) -> &[(String, String)] {
+      &self.headers
+    }
+
+    pub const fn is_closed(&self) -> bool {
+      self.closed
+    }
+
+    /// Reads the next chunk from the response stream.
+    pub fn read(&mut self, max_bytes: Option<usize>) -> Result<HttpStreamReadResponse, String> {
+      if self.closed {
+        return Err(String::from("http response stream is already closed"));
+      }
+      stream_read(self.stream_id, max_bytes)
+    }
+
+    /// Explicitly closes the response stream. Subsequent calls and `Drop` are no-ops.
+    pub fn close(&mut self) -> Result<bool, String> {
+      if self.closed {
+        return Ok(false);
+      }
+      self.closed = true;
+      stream_close(self.stream_id)
+    }
+  }
+
+  impl From<HttpStreamOpenResponse> for HttpResponseStream {
+    fn from(resp: HttpStreamOpenResponse) -> Self {
+      Self::from_open_response(resp)
+    }
+  }
+
+  impl Drop for HttpResponseStream {
+    fn drop(&mut self) {
+      if !self.closed {
+        self.closed = true;
+        let _ = stream_close(self.stream_id);
+      }
+    }
+  }
+
+  /// RAII guard for a streaming outbound HTTP request that closes the stream on drop unless
+  /// explicitly closed or finished.
+  #[derive(Debug)]
+  pub struct HttpRequestStream {
+    stream_id: u64,
+    closed: bool,
+  }
+
+  impl HttpRequestStream {
+    /// Opens a streaming outbound HTTP request and wraps it in an RAII guard.
+    pub fn open(req: &HttpStreamRequestOpenRequest) -> Result<Self, String> {
+      stream_request_open(req).map(Self::from_stream_id)
+    }
+
+    /// Wraps a raw request `stream_id` in an RAII guard.
+    pub const fn from_stream_id(stream_id: u64) -> Self {
+      Self { stream_id, closed: false }
+    }
+
+    pub const fn stream_id(&self) -> u64 {
+      self.stream_id
+    }
+
+    pub const fn is_closed(&self) -> bool {
+      self.closed
+    }
+
+    /// Writes a body chunk to the request stream.
+    pub fn write(&mut self, chunk: impl AsRef<[u8]>) -> Result<usize, String> {
+      if self.closed {
+        return Err(String::from("http request stream is already closed"));
+      }
+      stream_write(self.stream_id, chunk)
+    }
+
+    /// Finishes the request stream and returns an RAII-guarded [`HttpResponseStream`].
+    pub fn finish(mut self) -> Result<HttpResponseStream, String> {
+      if self.closed {
+        return Err(String::from("http request stream is already closed"));
+      }
+      self.closed = true;
+      stream_finish(self.stream_id).map(HttpResponseStream::from_open_response)
+    }
+
+    /// Explicitly closes the request stream. Subsequent calls and `Drop` are no-ops.
+    pub fn close(&mut self) -> Result<bool, String> {
+      if self.closed {
+        return Ok(false);
+      }
+      self.closed = true;
+      stream_close(self.stream_id)
+    }
+  }
+
+  impl Drop for HttpRequestStream {
+    fn drop(&mut self) {
+      if !self.closed {
+        self.closed = true;
+        let _ = stream_close(self.stream_id);
+      }
+    }
+  }
 }
 
 /// Scoped timer RPC client (`service = "timer"`).
@@ -193,6 +346,89 @@ pub mod kv {
   rpc_fn!(SERVICE_KV, list_keys(store: impl AsRef<str>) => "list_keys", &KvStoreReq { store: store.as_ref() } => KvListKeysResponse : keys -> Vec<String>);
   rpc_fn!(SERVICE_KV, list_keys_prefix(store: impl AsRef<str>, prefix: impl AsRef<str>) => "list_keys_prefix", &KvStoreKeyReq { store: store.as_ref(), key: prefix.as_ref() } => KvListKeysResponse : keys -> Vec<String>);
   rpc_fn!(SERVICE_KV, increment(store: impl AsRef<str>, key: impl AsRef<str>, delta: i64, ttl_ms: Option<u64>) => "increment", &KvIncrementReq { store: store.as_ref(), key: key.as_ref(), delta, ttl_ms } => KvIncrementResponse : value -> i64);
+
+  /// Scoped handle for an isolated Cordis key-value store.
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  pub struct KvStore {
+    store: String,
+  }
+
+  impl KvStore {
+    /// Opens a scoped handle targeting `store`.
+    pub fn open(store: impl Into<String>) -> Self {
+      Self { store: store.into() }
+    }
+
+    /// Returns the underlying store name.
+    pub fn name(&self) -> &str {
+      &self.store
+    }
+
+    pub fn get(&self, key: impl AsRef<str>) -> Result<Option<Vec<u8>>, String> {
+      get(&self.store, key)
+    }
+
+    pub fn set(&self, key: impl AsRef<str>, value: impl AsRef<[u8]>) -> Result<(), String> {
+      set(&self.store, key, value)
+    }
+
+    pub fn set_with_ttl(&self, key: impl AsRef<str>, value: impl AsRef<[u8]>, ttl_ms: u64) -> Result<(), String> {
+      set_with_ttl(&self.store, key, value, ttl_ms)
+    }
+
+    pub fn delete(&self, key: impl AsRef<str>) -> Result<bool, String> {
+      delete(&self.store, key)
+    }
+
+    pub fn exists(&self, key: impl AsRef<str>) -> Result<bool, String> {
+      exists(&self.store, key)
+    }
+
+    pub fn list_keys(&self) -> Result<Vec<String>, String> {
+      list_keys(&self.store)
+    }
+
+    pub fn list_keys_prefix(&self, prefix: impl AsRef<str>) -> Result<Vec<String>, String> {
+      list_keys_prefix(&self.store, prefix)
+    }
+
+    pub fn increment(&self, key: impl AsRef<str>, delta: i64, ttl_ms: Option<u64>) -> Result<i64, String> {
+      increment(&self.store, key, delta, ttl_ms)
+    }
+
+    /// Gets and decodes a bounded `postcard` value. Returns `Ok(None)` when missing and `Err` on decode failure.
+    pub fn get_postcard<T: DeserializeOwned>(&self, key: impl AsRef<str>) -> Result<Option<T>, String> {
+      match self.get(key)? {
+        Some(bytes) => decode(&bytes).map(Some).map_err(|e| e.to_string()),
+        None => Ok(None),
+      }
+    }
+
+    /// Encodes `value` with bounded `postcard` and stores it under `key`.
+    pub fn set_postcard<T: Serialize + ?Sized>(&self, key: impl AsRef<str>, value: &T) -> Result<(), String> {
+      let bytes = encode(value).map_err(|e| e.to_string())?;
+      self.set(key, &bytes)
+    }
+
+    /// Encodes `value` with bounded `postcard` and stores it under `key` with a TTL in milliseconds.
+    pub fn set_postcard_with_ttl<T: Serialize + ?Sized>(&self, key: impl AsRef<str>, value: &T, ttl_ms: u64) -> Result<(), String> {
+      let bytes = encode(value).map_err(|e| e.to_string())?;
+      self.set_with_ttl(key, &bytes, ttl_ms)
+    }
+
+    /// Gets a UTF-8 string value. Returns `Ok(None)` when missing and `Err` on invalid UTF-8.
+    pub fn get_str(&self, key: impl AsRef<str>) -> Result<Option<String>, String> {
+      match self.get(key)? {
+        Some(bytes) => String::from_utf8(bytes).map(Some).map_err(|e| e.to_string()),
+        None => Ok(None),
+      }
+    }
+
+    /// Stores a UTF-8 string value under `key`.
+    pub fn set_str(&self, key: impl AsRef<str>, value: impl AsRef<str>) -> Result<(), String> {
+      self.set(key, value.as_ref().as_bytes())
+    }
+  }
 }
 
 /// Per-plugin runtime variables RPC client (`service = "variables"`).

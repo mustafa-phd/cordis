@@ -251,3 +251,130 @@ fn rpc_clients_accept_borrowed_and_owned_inputs_and_enforce_wire_bounds() {
   let err = rpc::kv::set("s", "big", &oversized).unwrap_err();
   assert!(err.contains("exceeds limit"), "expected PayloadTooLarge error, got: {err}");
 }
+
+#[test]
+fn kv_store_scoped_handle_typed_helpers_and_wire_bounds() {
+  use cordis_package_sdk::KvStore as RootKvStore;
+  use cordis_package_sdk::prelude::*;
+
+  const UNSUPPORTED_HOST_MSG: &str = "cordis:plugin/host@1.0.0 is only available on wasm32 targets";
+
+  #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+  struct Profile {
+    id: u64,
+    name: String,
+  }
+
+  let store = KvStore::open("sessions");
+  let owned_store = RootKvStore::open(String::from("sessions"));
+  assert_eq!(store, owned_store);
+  assert_eq!(store.clone().name(), "sessions");
+  assert!(format!("{store:?}").contains("sessions"));
+
+  let key = String::from("user:1");
+  let val_bytes = b"raw-bytes".to_vec();
+  let profile = Profile { id: 7, name: String::from("alice") };
+
+  // Pass-through methods delegate to rpc::kv free functions with borrowed and owned inputs.
+  assert_eq!(store.get("user:1").unwrap_err(), UNSUPPORTED_HOST_MSG);
+  assert_eq!(store.get(&key).unwrap_err(), UNSUPPORTED_HOST_MSG);
+  assert_eq!(store.set("user:1", b"v").unwrap_err(), UNSUPPORTED_HOST_MSG);
+  assert_eq!(store.set(&key, &val_bytes).unwrap_err(), UNSUPPORTED_HOST_MSG);
+  assert_eq!(store.set_with_ttl(&key, &val_bytes, 5_000).unwrap_err(), UNSUPPORTED_HOST_MSG);
+  assert_eq!(store.delete("user:1").unwrap_err(), UNSUPPORTED_HOST_MSG);
+  assert_eq!(store.exists("user:1").unwrap_err(), UNSUPPORTED_HOST_MSG);
+  assert_eq!(store.list_keys().unwrap_err(), UNSUPPORTED_HOST_MSG);
+  assert_eq!(store.list_keys_prefix("user:").unwrap_err(), UNSUPPORTED_HOST_MSG);
+  assert_eq!(store.increment("counter", 1, Some(1_000)).unwrap_err(), UNSUPPORTED_HOST_MSG);
+
+  // Typed postcard and UTF-8 string helpers.
+  assert_eq!(store.get_postcard::<Profile>("user:1").unwrap_err(), UNSUPPORTED_HOST_MSG);
+  assert_eq!(store.set_postcard("user:1", &profile).unwrap_err(), UNSUPPORTED_HOST_MSG);
+  assert_eq!(store.set_postcard_with_ttl("user:1", &profile, 60_000).unwrap_err(), UNSUPPORTED_HOST_MSG);
+  assert_eq!(store.get_str("greeting").unwrap_err(), UNSUPPORTED_HOST_MSG);
+  assert_eq!(store.set_str("greeting", "hello").unwrap_err(), UNSUPPORTED_HOST_MSG);
+  assert_eq!(store.set_str(&key, String::from("owned")).unwrap_err(), UNSUPPORTED_HOST_MSG);
+
+  // Bounded postcard encoding rejects oversized payloads before hitting the host stub.
+  let oversized = vec![0u8; MAX_WIRE_PAYLOAD_BYTES + 1];
+  let oversized_str = "x".repeat(MAX_WIRE_PAYLOAD_BYTES + 1);
+  assert!(store.set_postcard("big", &oversized).unwrap_err().contains("exceeds limit"));
+  assert!(store.set_postcard_with_ttl("big", &oversized, 1_000).unwrap_err().contains("exceeds limit"));
+  assert!(store.set_str("big", &oversized_str).unwrap_err().contains("exceeds limit"));
+  assert!(store.set("big", &oversized).unwrap_err().contains("exceeds limit"));
+  assert!(store.set_with_ttl("big", &oversized, 1_000).unwrap_err().contains("exceeds limit"));
+}
+
+#[test]
+fn http_shortcuts_and_raii_stream_guards_enforce_close_idempotency_and_drop() {
+  use cordis_package_sdk::prelude::*;
+  use cordis_package_sdk::{HttpRequestStream as RootReqStream, HttpResponseStream as RootRespStream};
+
+  const UNSUPPORTED_HOST_MSG: &str = "cordis:plugin/host@1.0.0 is only available on wasm32 targets";
+
+  #[derive(Serialize)]
+  struct Body {
+    ok: bool,
+  }
+
+  // Convenience shortcuts over HttpRequest.
+  assert_eq!(rpc::http::get("https://example.test/ping").unwrap_err(), UNSUPPORTED_HOST_MSG);
+  assert_eq!(rpc::http::post_bytes("https://example.test/raw", b"abc".to_vec()).unwrap_err(), UNSUPPORTED_HOST_MSG);
+  assert_eq!(rpc::http::post_postcard("https://example.test/rpc", &Body { ok: true }).unwrap_err(), UNSUPPORTED_HOST_MSG);
+
+  let oversized = vec![0u8; MAX_WIRE_PAYLOAD_BYTES + 1];
+  assert!(rpc::http::post_bytes("https://example.test/big", oversized.clone()).unwrap_err().contains("exceeds limit"));
+  assert!(rpc::http::post_postcard("https://example.test/big", &oversized).unwrap_err().contains("exceeds limit"));
+
+  // HttpResponseStream constructors, accessors, read, explicit close idempotency, and Drop.
+  assert_eq!(HttpResponseStream::open(&http::HttpStreamOpenRequest::get("https://example.test/stream")).unwrap_err(), UNSUPPORTED_HOST_MSG);
+
+  let open_resp = http::HttpStreamOpenResponse { stream_id: 42, status: 200, headers: vec![(String::from("content-type"), String::from("text/plain"))] };
+  let mut resp_stream: HttpResponseStream = open_resp.into();
+  assert_eq!(resp_stream.stream_id(), 42);
+  assert_eq!(resp_stream.status(), 200);
+  assert_eq!(resp_stream.headers(), &[(String::from("content-type"), String::from("text/plain"))]);
+  assert!(!resp_stream.is_closed());
+  assert_eq!(resp_stream.read(Some(1024)).unwrap_err(), UNSUPPORTED_HOST_MSG);
+  assert_eq!(resp_stream.read(None).unwrap_err(), UNSUPPORTED_HOST_MSG);
+
+  // First explicit close invokes host stream_close and marks closed; second close is an Ok(false) no-op.
+  assert_eq!(resp_stream.close().unwrap_err(), UNSUPPORTED_HOST_MSG);
+  assert!(resp_stream.is_closed());
+  assert!(!resp_stream.close().unwrap());
+  assert!(resp_stream.read(Some(64)).unwrap_err().contains("already closed"));
+  drop(resp_stream);
+
+  // Dropping an unclosed HttpResponseStream suppresses stream_close errors silently.
+  let unclosed_resp = RootRespStream::from_stream_id(99);
+  assert_eq!(unclosed_resp.stream_id(), 99);
+  assert_eq!(unclosed_resp.status(), 0);
+  assert!(unclosed_resp.headers().is_empty());
+  assert!(!unclosed_resp.is_closed());
+  drop(unclosed_resp);
+
+  // HttpRequestStream constructors, write, wire bounds, explicit close/finish idempotency, and Drop.
+  let req_open = http::HttpStreamRequestOpenRequest { method: String::from("POST"), url: String::from("https://example.test/upload"), headers: Vec::new(), timeout_ms: Some(5_000) };
+  assert_eq!(HttpRequestStream::open(&req_open).unwrap_err(), UNSUPPORTED_HOST_MSG);
+
+  let mut req_stream = RootReqStream::from_stream_id(7);
+  assert_eq!(req_stream.stream_id(), 7);
+  assert!(!req_stream.is_closed());
+  assert_eq!(req_stream.write(b"part-1").unwrap_err(), UNSUPPORTED_HOST_MSG);
+  assert_eq!(req_stream.write(vec![1u8, 2, 3]).unwrap_err(), UNSUPPORTED_HOST_MSG);
+  assert!(req_stream.write(&oversized).unwrap_err().contains("exceeds limit"));
+
+  assert_eq!(req_stream.close().unwrap_err(), UNSUPPORTED_HOST_MSG);
+  assert!(req_stream.is_closed());
+  assert!(!req_stream.close().unwrap());
+  assert!(req_stream.write(b"after-close").unwrap_err().contains("already closed"));
+  assert!(req_stream.finish().unwrap_err().contains("already closed"));
+
+  // Explicit finish marks closed before calling stream_finish so Drop skips stream_close.
+  let finish_stream = HttpRequestStream::from_stream_id(8);
+  assert_eq!(finish_stream.finish().unwrap_err(), UNSUPPORTED_HOST_MSG);
+
+  // Dropping an unclosed HttpRequestStream suppresses stream_close errors silently.
+  let unclosed_req = HttpRequestStream::from_stream_id(9);
+  drop(unclosed_req);
+}
