@@ -650,3 +650,99 @@ fn island_props_codec_bounds_malformed_base64_and_trailing_bytes() {
   let encoded = base64::engine::general_purpose::STANDARD.encode(&raw);
   assert!(matches!(decode_island_props::<u32>(&encoded), Err(SsrError::Codec(ref msg)) if msg.contains("trailing")));
 }
+
+#[test]
+fn in_place_head_local_dedupe_hoisting_and_raw_fallback() {
+  // 1. In-place <head> emission and local deduplication without body Html::Head
+  let local_doc = document(
+    "en",
+    h("head").children([
+      h("title").text("First Title"),
+      h("meta").attr("charset", "latin1"),
+      h("meta").attr("name", "description").attr("content", "d1"),
+      h("meta").attr("property", "og:title").attr("content", "og1"),
+      h("link").attr("rel", "canonical").attr("href", "/v1"),
+      h("link").attr("rel", "stylesheet").attr("href", "/a.css"),
+      h("link").attr("rel", "modulepreload").attr("href", "/m.js"),
+      h("link").attr("rel", "preload").attr("as", "font").attr("href", "/f.woff2"),
+      fragment([
+        h("title").text("Second Title"),
+        h("meta").attr("charset", "utf-8"),
+        h("meta").attr("NAME", "DESCRIPTION").attr("content", "d2"),
+        h("meta").attr("PROPERTY", "OG:TITLE").attr("content", "og2"),
+        h("link").attr("rel", "CANONICAL").attr("href", "/v2"),
+        h("link").attr("rel", "STYLESHEET").attr("href", "/a.css"),
+        h("link").attr("rel", "MODULEPRELOAD").attr("href", "/m.js"),
+        h("link").attr("rel", "PRELOAD").attr("AS", "FONT").attr("href", "/f.woff2"),
+        style("body{margin:0}"),
+      ]),
+      raw("<!-- tail -->"),
+    ]),
+    h("body").child(h("main").text("in-place")),
+  );
+  assert_eq!(
+    render_sync(local_doc),
+    concat!(
+      "<!doctype html><html lang=\"en\"><head>", "<title>Second Title</title><meta charset=\"utf-8\"><meta NAME=\"DESCRIPTION\" content=\"d2\">",
+      "<meta PROPERTY=\"OG:TITLE\" content=\"og2\"><link rel=\"CANONICAL\" href=\"/v2\">", "<link rel=\"stylesheet\" href=\"/a.css\"><link rel=\"modulepreload\" href=\"/m.js\">",
+      "<link rel=\"preload\" as=\"font\" href=\"/f.woff2\"><style>body{margin:0}</style><!-- tail -->", "</head><body><main>in-place</main></body></html>",
+    )
+  );
+
+  // 2. Duplicate-only emit-once body Html::Head is a no-op on recorded <head>
+  let dup_only = document(
+    "en",
+    h("head").children([h("title").text("Keep"), h("link").attr("rel", "stylesheet").attr("href", "/app.css"), h("link").attr("rel", "modulepreload").attr("href", "/entry.js")]),
+    h("body").child(Html::Head(vec![h("link").attr("rel", "stylesheet").attr("href", "/app.css"), h("link").attr("rel", "modulepreload").attr("href", "/entry.js")])).child(h("p").text("body")),
+  );
+  assert_eq!(
+    render_sync(dup_only),
+    "<!doctype html><html lang=\"en\"><head><title>Keep</title><link rel=\"stylesheet\" href=\"/app.css\"><link rel=\"modulepreload\" href=\"/entry.js\"></head><body><p>body</p></body></html>"
+  );
+
+  // 3. Multiple body Html::Head blocks override recorded <head> keys in place and append new tags
+  let hoisted = document(
+    "en",
+    h("head").children([h("title").text("Initial"), h("meta").attr("name", "description").attr("content", "v1"), h("link").attr("rel", "stylesheet").attr("href", "/base.css"), style("a{color:red}")]),
+    h("body")
+      .child(Html::Head(vec![h("title").text("Mid"), h("link").attr("rel", "stylesheet").attr("href", "/base.css"), h("link").attr("rel", "stylesheet").attr("href", "/extra.css")]))
+      .child(h("p").text("content"))
+      .child(Html::Head(vec![
+        h("title").text("Final"),
+        h("meta").attr("name", "DESCRIPTION").attr("content", "v2"),
+        h("link").attr("rel", "stylesheet").attr("href", "/extra.css"),
+        h("meta").attr("name", "robots").attr("content", "noindex"),
+      ])),
+  );
+  assert_eq!(
+    render_sync(hoisted),
+    concat!(
+      "<!doctype html><html lang=\"en\"><head>", "<title>Final</title><meta name=\"DESCRIPTION\" content=\"v2\">", "<link rel=\"stylesheet\" href=\"/base.css\"><style>a{color:red}</style>",
+      "<link rel=\"stylesheet\" href=\"/extra.css\"><meta name=\"robots\" content=\"noindex\">", "</head><body><p>content</p></body></html>",
+    )
+  );
+
+  // 4. Html::Head appearing before <head> merges in document order
+  let before_head = fragment([
+    Html::Head(vec![h("title").text("Early"), h("link").attr("rel", "stylesheet").attr("href", "/x.css")]),
+    h("p").text("mid"),
+    h("head").children([h("title").text("Late"), h("link").attr("rel", "stylesheet").attr("href", "/x.css"), h("link").attr("rel", "stylesheet").attr("href", "/y.css")]),
+  ]);
+  assert_eq!(render_sync(before_head), "<p>mid</p><head><title>Late</title><link rel=\"stylesheet\" href=\"/x.css\"><link rel=\"stylesheet\" href=\"/y.css\"></head>");
+
+  // 5. Raw <head> fallback (deduplicating hoisted nodes before insertion) and missing <head> prepend
+  let raw_fallback = fragment([
+    raw("<!doctype html><html><head><title>Raw</title></HeAd ><body>"),
+    Html::Head(vec![
+      h("meta").attr("name", "k").attr("content", "v1"),
+      h("meta").attr("NAME", "K").attr("content", "v2"),
+      h("link").attr("rel", "stylesheet").attr("href", "/r.css"),
+      h("link").attr("rel", "stylesheet").attr("href", "/r.css"),
+    ]),
+    h("p").text("ok"),
+    raw("</body></html>"),
+  ]);
+  assert_eq!(render_sync(raw_fallback), "<!doctype html><html><head><title>Raw</title><meta NAME=\"K\" content=\"v2\"><link rel=\"stylesheet\" href=\"/r.css\"></HeAd ><body><p>ok</p></body></html>");
+  let no_head = fragment([h("main").text("m"), Html::Head(vec![h("title").text("T")])]);
+  assert_eq!(render_sync(no_head), "<title>T</title><main>m</main>");
+}
