@@ -1,11 +1,12 @@
 //! Minimal single-pass template scanner, IR structures, and content-addressed hashing.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use cordis_core::codec::encode_postcard;
 use cordis_integrity::{Blake3Hash, Blake3Hasher};
-use cordis_ssr::{find_raw_tag_close, is_event_handler_attr, is_srcdoc_attr, is_srcset_attr, is_url_attr, is_void_tag, scan_close_tag, scan_markup_decl, scan_tag_open};
+use cordis_ssr::{find_raw_tag_close, is_event_handler_attr, is_srcdoc_attr, is_srcset_attr, is_url_attr, is_void_tag, scan_close_tag, scan_html_attr, scan_markup_decl, scan_tag_open};
 use serde::{Deserialize, Serialize};
 
 use crate::eval::{Expr, Frontmatter, TemplateImport, VmLimits, compile_expression, compile_frontmatter_with_base};
@@ -243,6 +244,19 @@ impl<'a> Scanner<'a> {
       }
     }
   }
+  fn push_ops(ops: &mut Vec<IrOp>, parts: Vec<IrOp>) {
+    for op in parts {
+      match op {
+        IrOp::StaticHtml(s) => Self::push_text(ops, &s),
+        other => ops.push(other),
+      }
+    }
+  }
+  fn skip_ws(&mut self) {
+    while self.i < self.end && self.src.as_bytes()[self.i].is_ascii_whitespace() {
+      self.i += 1;
+    }
+  }
   fn dive<T>(&mut self, off: usize, f: impl FnOnce(&mut Self) -> Result<T, TemplateError>) -> Result<T, TemplateError> {
     if self.depth >= self.max_depth {
       return Err(TemplateError::parse(format!("maximum template nesting depth ({}) exceeded", self.max_depth), self.sp(off)));
@@ -258,8 +272,19 @@ impl<'a> Scanner<'a> {
     self.i = open + 2 + end;
     Ok((&self.src[open + 1..open + 1 + end], self.sp(open + 1)))
   }
-  fn scan_else(&mut self, close_kw: &str, open: usize, text_ctx: EscapeContext) -> Result<Vec<IrOp>, TemplateError> {
-    let ops = self.scan_until_ctx(None, &[close_kw], text_ctx)?;
+  fn scan_block_body(&mut self, mode: BlockMode, stop_kws: &[&str]) -> Result<Vec<IrOp>, TemplateError> {
+    match mode {
+      BlockMode::Content(ctx) => self.scan_until_ctx(None, stop_kws, ctx),
+      BlockMode::HtmlAttrs { strip_slot_attr } => {
+        let (mut ops, mut lit) = (Vec::new(), String::new());
+        let _ = self.scan_html_attrs(&mut ops, &mut lit, strip_slot_attr, stop_kws)?;
+        Self::push_text(&mut ops, &lit);
+        Ok(ops)
+      }
+    }
+  }
+  fn scan_else(&mut self, close_kw: &str, open: usize, mode: BlockMode) -> Result<Vec<IrOp>, TemplateError> {
+    let ops = self.scan_block_body(mode, &[close_kw])?;
     if self.i >= self.end || self.read_braced()?.0.trim() != close_kw {
       return Err(TemplateError::parse(format!("expected `{{{close_kw}}}` after `{{:else}}`"), self.sp(open)));
     }
@@ -269,6 +294,9 @@ impl<'a> Scanner<'a> {
     self.scan_until_ctx(close_tag, stop_kws, EscapeContext::Text)
   }
   fn scan_until_ctx(&mut self, close_tag: Option<&str>, stop_kws: &[&str], text_ctx: EscapeContext) -> Result<Vec<IrOp>, TemplateError> {
+    self.scan_body(close_tag, stop_kws, text_ctx, None)
+  }
+  fn scan_body(&mut self, close_tag: Option<&str>, stop_kws: &[&str], text_ctx: EscapeContext, mut named_slots: Option<&mut BTreeMap<String, Vec<IrOp>>>) -> Result<Vec<IrOp>, TemplateError> {
     let (mut ops, mut lit, mut same_tag_depth) = (Vec::new(), String::new(), 0usize);
     while self.i < self.end {
       let rest = self.rest();
@@ -283,7 +311,7 @@ impl<'a> Scanner<'a> {
         self.i += clen;
         continue;
       }
-      if !stop_kws.is_empty() && rest.starts_with('{') && !rest.starts_with("{{") && stop_kws.iter().any(|kw| strip_kw(rest[1..].trim_start(), kw).is_some()) {
+      if is_stop_kw(rest, stop_kws) {
         break;
       }
       if rest.starts_with("{{") || rest.starts_with("}}") {
@@ -300,14 +328,26 @@ impl<'a> Scanner<'a> {
       } else if text_ctx == EscapeContext::Text && self.try_scan_raw_text_element(&mut lit)? {
         // Raw-text element appended verbatim to `lit`.
       } else if text_ctx == EscapeContext::Text
-        && let Some((op, _)) = self.try_scan_tag(false)?
+        && let Some((op, routed)) = self.try_scan_tag(named_slots.is_some())?
       {
         Self::push_text(&mut ops, &std::mem::take(&mut lit));
-        ops.push(op);
+        if let (Some(slots), Some(sname)) = (named_slots.as_deref_mut(), routed) {
+          slots.entry(sname).or_default().push(op);
+        } else {
+          ops.push(op);
+        }
       } else if text_ctx == EscapeContext::Text && is_lowercase_html_start(rest) {
-        let (tag_name, self_closing) = self.scan_html_start_tag(&mut ops, &mut lit, false)?;
-        if !self_closing && !is_void_tag(tag_name) && close_tag.is_some_and(|ct| ct.eq_ignore_ascii_case(tag_name)) {
-          same_tag_depth += 1;
+        if let Some(slots) = named_slots.as_deref_mut()
+          && let Some(sname) = peek_static_slot_attr(rest)
+        {
+          Self::push_text(&mut ops, &std::mem::take(&mut lit));
+          let elem_ops = self.scan_slotted_html_element(rest)?;
+          slots.entry(sname).or_default().extend(elem_ops);
+        } else {
+          let (tag_name, self_closing) = self.scan_html_start_tag(&mut ops, &mut lit, false)?;
+          if named_slots.is_none() && !self_closing && !is_void_tag(tag_name) && close_tag.is_some_and(|ct| ct.eq_ignore_ascii_case(tag_name)) {
+            same_tag_depth += 1;
+          }
         }
       } else {
         let ch = rest.chars().next().unwrap();
@@ -318,6 +358,31 @@ impl<'a> Scanner<'a> {
     Self::push_text(&mut ops, &lit);
     Ok(ops)
   }
+  fn scan_slotted_html_element(&mut self, rest: &'a str) -> Result<Vec<IrOp>, TemplateError> {
+    let open = self.i;
+    let nlen = html_tag_name_len(&rest[1..]);
+    let tag = &rest[1..1 + nlen];
+    if tag.eq_ignore_ascii_case("template") {
+      let (_, self_closing) = self.scan_html_start_tag(&mut Vec::new(), &mut String::new(), true)?;
+      if self_closing {
+        return Ok(Vec::new());
+      }
+      let ops = self.dive(open, |sc| sc.scan_until(Some(tag), &[]))?;
+      self.i += scan_close_tag(self.rest(), tag).ok_or_else(|| TemplateError::parse(format!("missing `</{tag}>`"), self.sp(open)))?;
+      return Ok(ops);
+    }
+    let (mut elem_ops, mut elem_lit) = (Vec::new(), String::new());
+    let (_, self_closing) = self.scan_html_start_tag(&mut elem_ops, &mut elem_lit, true)?;
+    Self::push_text(&mut elem_ops, &elem_lit);
+    if !self_closing && !is_void_tag(tag) {
+      let body = self.dive(open, |sc| sc.scan_until(Some(tag), &[]))?;
+      let clen = scan_close_tag(self.rest(), tag).ok_or_else(|| TemplateError::parse(format!("missing `</{tag}>`"), self.sp(open)))?;
+      Self::push_ops(&mut elem_ops, body);
+      Self::push_text(&mut elem_ops, &self.rest()[..clen]);
+      self.i += clen;
+    }
+    Ok(elem_ops)
+  }
   fn scan_brace_op(&mut self, text_ctx: EscapeContext) -> Result<IrOp, TemplateError> {
     let open = self.i;
     let (raw, sp) = self.read_braced()?;
@@ -325,9 +390,9 @@ impl<'a> Scanner<'a> {
     if let Some(e) = strip_kw(t, "@html") {
       Ok(IrOp::RawExpr { expr: compile_expression(e, sp, self.limits)?, span: sp })
     } else if let Some(c) = strip_kw(t, "#if") {
-      self.dive(open, |s| s.scan_if(c, sp, open, text_ctx))
+      self.dive(open, |s| s.scan_if(c, sp, open, BlockMode::Content(text_ctx)))
     } else if let Some(e) = strip_kw(t, "#each") {
-      self.dive(open, |s| s.scan_each(e, sp, open, text_ctx))
+      self.dive(open, |s| s.scan_each(e, sp, open, BlockMode::Content(text_ctx)))
     } else if matches!(t, ":else" | "/if" | "/each") || t.starts_with(":else ") {
       Err(TemplateError::parse(format!("unexpected block directive `{{{t}}}`"), sp))
     } else {
@@ -393,9 +458,7 @@ impl<'a> Scanner<'a> {
   fn scan_html_attrs(&mut self, ops: &mut Vec<IrOp>, lit: &mut String, strip_slot_attr: bool, stop_kws: &[&str]) -> Result<bool, TemplateError> {
     while self.i < self.end {
       let ws_start = self.i;
-      while self.i < self.end && self.src.as_bytes()[self.i].is_ascii_whitespace() {
-        self.i += 1;
-      }
+      self.skip_ws();
       if self.i >= self.end {
         lit.push_str(&self.src[ws_start..self.i]);
         return Ok(false);
@@ -418,7 +481,7 @@ impl<'a> Scanner<'a> {
         return Ok(true);
       }
       if b == b'{' {
-        if !stop_kws.is_empty() && !self.rest().starts_with("{{") && stop_kws.iter().any(|kw| strip_kw(self.rest()[1..].trim_start(), kw).is_some()) {
+        if is_stop_kw(self.rest(), stop_kws) {
           lit.push_str(&self.src[ws_start..self.i]);
           return Ok(false);
         }
@@ -432,9 +495,8 @@ impl<'a> Scanner<'a> {
           ops.push(op);
           if self.i < self.end {
             let nb = self.src.as_bytes()[self.i];
-            let is_stop = nb == b'{' && !stop_kws.is_empty() && !self.rest().starts_with("{{") && stop_kws.iter().any(|kw| strip_kw(self.rest()[1..].trim_start(), kw).is_some());
             let is_close = nb == b'>' || (nb == b'/' && self.src.as_bytes().get(self.i + 1) == Some(&b'>') && self.i + 1 < self.end);
-            if !nb.is_ascii_whitespace() && !is_close && !is_stop {
+            if !nb.is_ascii_whitespace() && !is_close && !is_stop_kw(self.rest(), stop_kws) {
               return Err(TemplateError::parse("start-tag control block must be followed by whitespace or tag end", self.sp(self.i)));
             }
           }
@@ -464,16 +526,10 @@ impl<'a> Scanner<'a> {
       }
       let attr_name = &self.src[name_start..self.i];
       let after_name = self.i;
-      if after_name < self.end && self.src.as_bytes()[after_name] == b'{' {
-        let tail = &self.src[after_name..self.end];
-        let is_stop = !stop_kws.is_empty() && !tail.starts_with("{{") && stop_kws.iter().any(|kw| strip_kw(tail[1..].trim_start(), kw).is_some());
-        if !is_stop {
-          return Err(TemplateError::parse("dynamic interpolation is not allowed inside HTML attribute names", self.sp(after_name)));
-        }
+      if after_name < self.end && self.src.as_bytes()[after_name] == b'{' && !is_stop_kw(&self.src[after_name..self.end], stop_kws) {
+        return Err(TemplateError::parse("dynamic interpolation is not allowed inside HTML attribute names", self.sp(after_name)));
       }
-      while self.i < self.end && self.src.as_bytes()[self.i].is_ascii_whitespace() {
-        self.i += 1;
-      }
+      self.skip_ws();
       if self.i >= self.end || self.src.as_bytes()[self.i] != b'=' {
         if !(strip_slot_attr && attr_name.eq_ignore_ascii_case("slot")) {
           lit.push_str(&self.src[ws_start..after_name]);
@@ -481,11 +537,8 @@ impl<'a> Scanner<'a> {
         self.i = after_name;
         continue;
       }
-      // Consume `=` and optional whitespace before value.
       self.i += 1;
-      while self.i < self.end && self.src.as_bytes()[self.i].is_ascii_whitespace() {
-        self.i += 1;
-      }
+      self.skip_ws();
       if self.i >= self.end {
         if !(strip_slot_attr && attr_name.eq_ignore_ascii_case("slot")) {
           lit.push_str(&self.src[ws_start..self.i]);
@@ -525,9 +578,7 @@ impl<'a> Scanner<'a> {
 
       if forbidden {
         let parts = self.scan_sub_range(raw_start, raw_end, EscapeContext::ForbiddenAttr)?;
-        let has_dynamic = parts.iter().any(|p| !matches!(p, IrOp::StaticHtml(_)));
-        if !has_dynamic {
-          // Only escaped literal braces (`{{`/`}}`), purely static.
+        if parts.iter().all(|p| matches!(p, IrOp::StaticHtml(_))) {
           lit.push_str(&self.src[ws_start..raw_start]);
           for p in parts {
             if let IrOp::StaticHtml(s) = p {
@@ -546,11 +597,11 @@ impl<'a> Scanner<'a> {
           SanitizedAttrKind::Url => EscapeContext::UrlAttr,
           SanitizedAttrKind::Srcset => EscapeContext::SrcsetAttr,
         };
-        let parts = self.scan_sub_range(raw_start, raw_end, ctx)?;
+        let mut parts = self.scan_sub_range(raw_start, raw_end, ctx)?;
         let q = quoted.unwrap_or('"');
+        lit.push_str(&self.src[ws_start..val_start]);
+        lit.push(q);
         if parts.iter().all(|p| matches!(p, IrOp::StaticHtml(_))) {
-          lit.push_str(&self.src[ws_start..val_start]);
-          lit.push(q);
           for p in parts {
             if let IrOp::StaticHtml(s) = p {
               lit.push_str(&s);
@@ -558,14 +609,13 @@ impl<'a> Scanner<'a> {
           }
           lit.push(q);
         } else {
-          lit.push_str(&self.src[ws_start..val_start]);
-          lit.push(q);
           Self::push_text(ops, &std::mem::take(lit));
           if parts.len() == 1
             && let IrOp::TextExpr { expr, span, .. } = &parts[0]
           {
             ops.push(IrOp::TextExpr { expr: expr.clone(), span: *span, context: ctx });
           } else {
+            decode_sanitized_static_parts(&mut parts);
             ops.push(IrOp::SanitizedAttr { kind, parts, span: self.sp(raw_start) });
           }
           lit.push(q);
@@ -574,12 +624,7 @@ impl<'a> Scanner<'a> {
         let parts = self.scan_sub_range(raw_start, raw_end, EscapeContext::AttrQuoted)?;
         lit.push_str(&self.src[ws_start..raw_start]);
         Self::push_text(ops, &std::mem::take(lit));
-        for p in parts {
-          match p {
-            IrOp::StaticHtml(s) => Self::push_text(ops, &s),
-            other => ops.push(other),
-          }
-        }
+        Self::push_ops(ops, parts);
         lit.push(q);
       } else {
         let parts = self.scan_sub_range(raw_start, raw_end, EscapeContext::AttrQuoted)?;
@@ -593,12 +638,7 @@ impl<'a> Scanner<'a> {
           lit.push_str(&self.src[ws_start..val_start]);
           lit.push('"');
           Self::push_text(ops, &std::mem::take(lit));
-          for p in parts {
-            match p {
-              IrOp::StaticHtml(s) => Self::push_text(ops, &s),
-              other => ops.push(other),
-            }
-          }
+          Self::push_ops(ops, parts);
           lit.push('"');
         }
       }
@@ -609,10 +649,11 @@ impl<'a> Scanner<'a> {
     let open = self.i;
     let (raw, sp) = self.read_braced()?;
     let t = raw.trim();
+    let mode = BlockMode::HtmlAttrs { strip_slot_attr };
     if let Some(c) = strip_kw(t, "#if") {
-      self.dive(open, |s| s.scan_if_attrs(c, sp, open, strip_slot_attr))
+      self.dive(open, |s| s.scan_if(c, sp, open, mode))
     } else if let Some(e) = strip_kw(t, "#each") {
-      self.dive(open, |s| s.scan_each_attrs(e, sp, open, strip_slot_attr))
+      self.dive(open, |s| s.scan_each(e, sp, open, mode))
     } else if strip_kw(t, "@html").is_some() {
       Err(TemplateError::parse("raw `{@html ...}` expression is not allowed in HTML start-tag attribute position", sp))
     } else if matches!(t, ":else" | "/if" | "/each") || strip_kw(t, ":else").is_some() {
@@ -621,44 +662,31 @@ impl<'a> Scanner<'a> {
       Err(TemplateError::parse("bare `{...}` expression is not allowed in HTML start-tag attribute position", sp))
     }
   }
-  fn scan_html_attr_block(&mut self, strip_slot_attr: bool, stop_kws: &[&str]) -> Result<Vec<IrOp>, TemplateError> {
-    let (mut ops, mut lit) = (Vec::new(), String::new());
-    let _ = self.scan_html_attrs(&mut ops, &mut lit, strip_slot_attr, stop_kws)?;
-    Self::push_text(&mut ops, &lit);
-    Ok(ops)
-  }
-  fn scan_else_attrs(&mut self, close_kw: &str, open: usize, strip_slot_attr: bool) -> Result<Vec<IrOp>, TemplateError> {
-    let ops = self.scan_html_attr_block(strip_slot_attr, &[close_kw])?;
-    if self.i >= self.end || self.read_braced()?.0.trim() != close_kw {
-      return Err(TemplateError::parse(format!("expected `{{{close_kw}}}` after `{{:else}}`"), self.sp(open)));
-    }
-    Ok(ops)
-  }
-  fn scan_if_attrs(&mut self, cond_src: &str, sp: SourceSpan, open: usize, strip_slot_attr: bool) -> Result<IrOp, TemplateError> {
-    let mut branches = vec![(compile_expression(cond_src, sp, self.limits)?, sp, self.scan_html_attr_block(strip_slot_attr, &[":else if", ":else", "/if"])?)];
+  fn scan_if(&mut self, cond_src: &str, sp: SourceSpan, open: usize, mode: BlockMode) -> Result<IrOp, TemplateError> {
+    let mut branches = vec![(compile_expression(cond_src, sp, self.limits)?, sp, self.scan_block_body(mode, &[":else if", ":else", "/if"])?)];
     while self.i < self.end {
       let (tag, tsp) = self.read_braced()?;
       match tag.trim() {
         "/if" => return Ok(IrOp::Conditional { branches, else_ops: Vec::new() }),
-        ":else" => return Ok(IrOp::Conditional { branches, else_ops: self.scan_else_attrs("/if", open, strip_slot_attr)? }),
+        ":else" => return Ok(IrOp::Conditional { branches, else_ops: self.scan_else("/if", open, mode)? }),
         t if strip_kw(t, ":else if").is_some() => {
           let nc = strip_kw(t, ":else if").unwrap();
-          branches.push((compile_expression(nc, tsp, self.limits)?, tsp, self.scan_html_attr_block(strip_slot_attr, &[":else if", ":else", "/if"])?));
+          branches.push((compile_expression(nc, tsp, self.limits)?, tsp, self.scan_block_body(mode, &[":else if", ":else", "/if"])?));
         }
         t => return Err(TemplateError::parse(format!("expected `{{/if}}`, got `{{{t}}}`"), tsp)),
       }
     }
     Err(TemplateError::parse("unclosed `{#if}` block", self.sp(open)))
   }
-  fn scan_each_attrs(&mut self, header: &str, sp: SourceSpan, open: usize, strip_slot_attr: bool) -> Result<IrOp, TemplateError> {
+  fn scan_each(&mut self, header: &str, sp: SourceSpan, open: usize, mode: BlockMode) -> Result<IrOp, TemplateError> {
     let (iter_src, binding) = header.rsplit_once(" as ").ok_or_else(|| TemplateError::parse("expected `{#each iterable as item[, index]}`", sp))?;
     let (item, index) = binding.split_once(',').map_or_else(|| (binding.trim().to_owned(), None), |(a, b)| (a.trim().to_owned(), Some(b.trim().to_owned())));
     if item.is_empty() {
       return Err(TemplateError::parse("missing loop item variable name", sp));
     }
     let iterable = compile_expression(iter_src.trim(), sp, self.limits)?;
-    let mut body = self.scan_html_attr_block(strip_slot_attr, &[":else", "/each"])?;
-    if !body.is_empty() {
+    let mut body = self.scan_block_body(mode, &[":else", "/each"])?;
+    if matches!(mode, BlockMode::HtmlAttrs { .. }) && !body.is_empty() {
       let has_lead_ws = matches!(body.first(), Some(IrOp::StaticHtml(s)) if s.starts_with(|c: char| c.is_ascii_whitespace()));
       let has_trail_ws = matches!(body.last(), Some(IrOp::StaticHtml(s)) if s.ends_with(|c: char| c.is_ascii_whitespace()));
       if !has_lead_ws && !has_trail_ws {
@@ -674,42 +702,7 @@ impl<'a> Scanner<'a> {
     let (tag, tsp) = self.read_braced()?;
     let else_ops = match tag.trim() {
       "/each" => Vec::new(),
-      ":else" => self.scan_else_attrs("/each", open, strip_slot_attr)?,
-      other => return Err(TemplateError::parse(format!("expected `{{/each}}`, got `{{{other}}}`"), tsp)),
-    };
-    Ok(IrOp::Loop { iterable, item, index, span: sp, body, else_ops })
-  }
-  fn scan_if(&mut self, cond_src: &str, sp: SourceSpan, open: usize, text_ctx: EscapeContext) -> Result<IrOp, TemplateError> {
-    let mut branches = vec![(compile_expression(cond_src, sp, self.limits)?, sp, self.scan_until_ctx(None, &[":else if", ":else", "/if"], text_ctx)?)];
-    while self.i < self.end {
-      let (tag, tsp) = self.read_braced()?;
-      match tag.trim() {
-        "/if" => return Ok(IrOp::Conditional { branches, else_ops: Vec::new() }),
-        ":else" => return Ok(IrOp::Conditional { branches, else_ops: self.scan_else("/if", open, text_ctx)? }),
-        t if strip_kw(t, ":else if").is_some() => {
-          let nc = strip_kw(t, ":else if").unwrap();
-          branches.push((compile_expression(nc, tsp, self.limits)?, tsp, self.scan_until_ctx(None, &[":else if", ":else", "/if"], text_ctx)?));
-        }
-        t => return Err(TemplateError::parse(format!("expected `{{/if}}`, got `{{{t}}}`"), tsp)),
-      }
-    }
-    Err(TemplateError::parse("unclosed `{#if}` block", self.sp(open)))
-  }
-  fn scan_each(&mut self, header: &str, sp: SourceSpan, open: usize, text_ctx: EscapeContext) -> Result<IrOp, TemplateError> {
-    let (iter_src, binding) = header.rsplit_once(" as ").ok_or_else(|| TemplateError::parse("expected `{#each iterable as item[, index]}`", sp))?;
-    let (item, index) = binding.split_once(',').map_or_else(|| (binding.trim().to_owned(), None), |(a, b)| (a.trim().to_owned(), Some(b.trim().to_owned())));
-    if item.is_empty() {
-      return Err(TemplateError::parse("missing loop item variable name", sp));
-    }
-    let iterable = compile_expression(iter_src.trim(), sp, self.limits)?;
-    let body = self.scan_until_ctx(None, &[":else", "/each"], text_ctx)?;
-    if self.i >= self.end {
-      return Err(TemplateError::parse("unclosed `{#each}` block", self.sp(open)));
-    }
-    let (tag, tsp) = self.read_braced()?;
-    let else_ops = match tag.trim() {
-      "/each" => Vec::new(),
-      ":else" => self.scan_else("/each", open, text_ctx)?,
+      ":else" => self.scan_else("/each", open, mode)?,
       other => return Err(TemplateError::parse(format!("expected `{{/each}}`, got `{{{other}}}`"), tsp)),
     };
     Ok(IrOp::Loop { iterable, item, index, span: sp, body, else_ops })
@@ -731,7 +724,7 @@ impl<'a> Scanner<'a> {
     }
     let (open, name) = (self.i, &rest[1..1 + nlen]);
     let header_base = open + 1 + nlen;
-    let (header, after, self_closing) = scan_component_tag_open(&rest[1 + nlen..], header_base, |off| self.sp(off), name)?;
+    let (header, after, self_closing) = scan_tag_open_braced(&rest[1 + nlen..], header_base, |off| self.sp(off), name, false)?;
     self.i = self.end - after.len();
 
     if is_slot {
@@ -792,81 +785,82 @@ impl<'a> Scanner<'a> {
     Ok(Some((IrOp::ComponentCall { name: name.to_owned(), props, slots }, routed_slot)))
   }
   fn scan_component_slots(&mut self, close_tag: &str) -> Result<BTreeMap<String, Vec<IrOp>>, TemplateError> {
-    let mut slots: BTreeMap<String, Vec<IrOp>> = BTreeMap::new();
-    let mut default_ops: Vec<IrOp> = Vec::new();
-    let mut lit = String::new();
-
-    while self.i < self.end {
-      let rest = self.rest();
-      if scan_close_tag(rest, close_tag).is_some() {
-        break;
-      }
-      if rest.starts_with("{{") || rest.starts_with("}}") {
-        lit.push(rest.as_bytes()[0] as char);
-        self.i += 2;
-      } else if rest.starts_with('}') {
-        return Err(TemplateError::parse("unbalanced `}` brace", self.sp(self.i)));
-      } else if rest.starts_with('{') {
-        Self::push_text(&mut default_ops, &std::mem::take(&mut lit));
-        let op = self.scan_brace_op(EscapeContext::Text)?;
-        default_ops.push(op);
-      } else if rest.starts_with("<!") || rest.starts_with("<?") {
-        self.scan_markup_or_comment(&mut lit)?;
-      } else if self.try_scan_raw_text_element(&mut lit)? {
-        // Raw-text element appended to `lit`.
-      } else if let Some((op, routed)) = self.try_scan_tag(true)? {
-        if let Some(sname) = routed {
-          Self::push_text(&mut default_ops, &std::mem::take(&mut lit));
-          slots.entry(sname).or_default().push(op);
-        } else {
-          Self::push_text(&mut default_ops, &std::mem::take(&mut lit));
-          default_ops.push(op);
-        }
-      } else if is_lowercase_html_start(rest) {
-        if let Some(sname) = peek_static_slot_attr(rest) {
-          Self::push_text(&mut default_ops, &std::mem::take(&mut lit));
-          let open = self.i;
-          let nlen = html_tag_name_len(&rest[1..]);
-          let tag = &rest[1..1 + nlen];
-          let mut elem_ops = Vec::new();
-          let mut elem_lit = String::new();
-          if tag.eq_ignore_ascii_case("template") {
-            let (_, self_closing) = self.scan_html_start_tag(&mut Vec::new(), &mut String::new(), true)?;
-            if !self_closing {
-              elem_ops = self.dive(open, |sc| sc.scan_until(Some(tag), &[]))?;
-              self.i += scan_close_tag(self.rest(), tag).ok_or_else(|| TemplateError::parse(format!("missing `</{tag}>`"), self.sp(open)))?;
-            }
-          } else {
-            let (_, self_closing) = self.scan_html_start_tag(&mut elem_ops, &mut elem_lit, true)?;
-            Self::push_text(&mut elem_ops, &std::mem::take(&mut elem_lit));
-            if !self_closing && !is_void_tag(tag) {
-              let body = self.dive(open, |sc| sc.scan_until(Some(tag), &[]))?;
-              let clen = scan_close_tag(self.rest(), tag).ok_or_else(|| TemplateError::parse(format!("missing `</{tag}>`"), self.sp(open)))?;
-              for op in body {
-                match op {
-                  IrOp::StaticHtml(s) => Self::push_text(&mut elem_ops, &s),
-                  other => elem_ops.push(other),
-                }
-              }
-              Self::push_text(&mut elem_ops, &self.rest()[..clen]);
-              self.i += clen;
-            }
-          }
-          slots.entry(sname).or_default().extend(elem_ops);
-        } else {
-          let _ = self.scan_html_start_tag(&mut default_ops, &mut lit, false)?;
-        }
-      } else {
-        let ch = rest.chars().next().unwrap();
-        lit.push(ch);
-        self.i += ch.len_utf8();
-      }
-    }
-    Self::push_text(&mut default_ops, &lit);
+    let mut slots = BTreeMap::new();
+    let default_ops = self.scan_body(Some(close_tag), &[], EscapeContext::Text, Some(&mut slots))?;
     if !default_ops.is_empty() && !(!slots.is_empty() && is_whitespace_only(&default_ops)) {
       slots.insert(DEFAULT_SLOT.to_owned(), default_ops);
     }
     Ok(slots)
+  }
+}
+
+#[derive(Clone, Copy)]
+enum BlockMode {
+  Content(EscapeContext),
+  HtmlAttrs { strip_slot_attr: bool },
+}
+
+fn is_stop_kw(rest: &str, stop_kws: &[&str]) -> bool {
+  !stop_kws.is_empty() && rest.starts_with('{') && !rest.starts_with("{{") && stop_kws.iter().any(|kw| strip_kw(rest[1..].trim_start(), kw).is_some())
+}
+
+fn decode_html_entities(s: &str) -> Cow<'_, str> {
+  const NAMED: [(&str, char); 10] = [("amp", '&'), ("lt", '<'), ("gt", '>'), ("quot", '"'), ("apos", '\''), ("colon", ':'), ("tab", '\t'), ("newline", '\n'), ("sol", '/'), ("bsol", '\\')];
+  let Some(first) = s.find('&') else {
+    return Cow::Borrowed(s);
+  };
+  let (mut out, mut r) = (String::with_capacity(s.len()), s);
+  let mut next = first;
+  loop {
+    out.push_str(&r[..next]);
+    r = &r[next + 1..];
+    if let Some(n) = r.strip_prefix('#') {
+      let (rad, d) = n.strip_prefix(['x', 'X']).map_or((10, n), |h| (16, h));
+      let k = d.bytes().take_while(|b| b.is_ascii_digit() || (rad == 16 && b.is_ascii_hexdigit())).count();
+      if k > 0 {
+        let cp = u32::from_str_radix(&d[..k], rad).ok().filter(|&v| v > 0);
+        out.push(cp.and_then(char::from_u32).unwrap_or('\u{FFFD}'));
+        r = d[k..].strip_prefix(';').unwrap_or(&d[k..]);
+      } else {
+        out.push('&');
+      }
+    } else if let Some(e) = r[..r.len().min(8)].find(';')
+      && let Some(c) = NAMED.iter().find_map(|&(k, v)| r[..e].eq_ignore_ascii_case(k).then_some(v))
+    {
+      out.push(c);
+      r = &r[e + 1..];
+    } else {
+      out.push('&');
+    }
+    let Some(i) = r.find('&') else {
+      break;
+    };
+    next = i;
+  }
+  out.push_str(r);
+  Cow::Owned(out)
+}
+
+fn decode_sanitized_static_parts(ops: &mut [IrOp]) {
+  for op in ops {
+    match op {
+      IrOp::StaticHtml(s) => {
+        if let Cow::Owned(decoded) = decode_html_entities(s) {
+          *s = decoded;
+        }
+      }
+      IrOp::Conditional { branches, else_ops } => {
+        for (_, _, bops) in branches {
+          decode_sanitized_static_parts(bops);
+        }
+        decode_sanitized_static_parts(else_ops);
+      }
+      IrOp::Loop { body, else_ops, .. } => {
+        decode_sanitized_static_parts(body);
+        decode_sanitized_static_parts(else_ops);
+      }
+      _ => {}
+    }
   }
 }
 
@@ -921,58 +915,23 @@ fn is_lowercase_html_start(rest: &str) -> bool {
   after_lt.as_bytes().get(nlen).is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
 }
 
-fn scan_html_tag_header(s: &str) -> Option<&str> {
-  let bytes = s.as_bytes();
-  let mut p = 0usize;
-  while p < bytes.len() {
-    match bytes[p] {
-      q @ (b'"' | b'\'') => {
-        let end_q = scan_quoted_attr_end(s, p, bytes.len(), q)?;
-        p = end_q + 1;
-      }
-      b'{' => {
-        if bytes.get(p + 1) == Some(&b'{') {
-          p += 2;
-        } else {
-          let rel = find_closing_brace(&s[p + 1..])?;
-          p = p + 2 + rel;
-        }
-      }
-      b'/' if bytes.get(p + 1) == Some(&b'>') => return Some(&s[..p]),
-      b'>' => return Some(&s[..p]),
-      _ => p += 1,
-    }
-  }
-  None
-}
-
-fn peek_unquoted_attr_end(s: &str) -> Option<usize> {
-  let bytes = s.as_bytes();
-  let mut p = 0usize;
-  while p < bytes.len() {
-    let b = bytes[p];
-    if b.is_ascii_whitespace() {
-      break;
-    }
-    if b == b'{' {
-      if bytes.get(p + 1) == Some(&b'{') {
-        p += 2;
-        continue;
-      }
-      let rel = find_closing_brace(&s[p + 1..])?;
-      p = p + 2 + rel;
-      continue;
-    }
-    p += 1;
-  }
-  Some(p)
-}
-
 fn peek_static_slot_attr(rest: &str) -> Option<String> {
   let after_lt = rest.strip_prefix('<')?;
   let nlen = html_tag_name_len(after_lt);
-  let header_slice = &after_lt[nlen..];
-  let mut s = scan_html_tag_header(header_slice)?;
+  let (mut s, _, _) = scan_tag_open_braced(&after_lt[nlen..], 0, |_| SourceSpan::default(), &after_lt[..nlen], true).ok()?;
+  if !s.contains('{') {
+    while let Some((name, val, next)) = scan_html_attr(s) {
+      s = next;
+      if name.eq_ignore_ascii_case("slot")
+        && let Some(v) = val
+        && !v.is_empty()
+        && !v.contains('}')
+      {
+        return Some(v.to_owned());
+      }
+    }
+    return None;
+  }
   while !s.is_empty() {
     s = s.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '/');
     if s.is_empty() {
@@ -983,8 +942,7 @@ fn peek_static_slot_attr(rest: &str) -> Option<String> {
       continue;
     }
     if s.starts_with('{') {
-      let end = find_closing_brace(&s[1..])?;
-      s = &s[end + 2..];
+      s = &s[find_closing_brace(&s[1..])? + 2..];
       continue;
     }
     let nn = s.find(|c: char| c.is_ascii_whitespace() || matches!(c, '=' | '/' | '"' | '\'' | '{' | '}')).unwrap_or(s.len());
@@ -1000,7 +958,7 @@ fn peek_static_slot_attr(rest: &str) -> Option<String> {
         let end_q = scan_quoted_attr_end(a, 0, a.len(), q)?;
         (&a[1..end_q], &a[end_q + 1..])
       } else {
-        let end_u = peek_unquoted_attr_end(a)?;
+        let end_u = scan_unquoted_attr_end(a, 0, a.len(), &[], |_| SourceSpan::default()).ok()?;
         (&a[..end_u], &a[end_u..])
       };
       s = next;
@@ -1049,7 +1007,7 @@ fn scan_unquoted_attr_end(src: &str, start: usize, end: usize, stop_kws: &[&str]
         p += 2;
         continue;
       }
-      if !stop_kws.is_empty() && block_depth == 0 && stop_kws.iter().any(|kw| strip_kw(src[p + 1..end].trim_start(), kw).is_some()) {
+      if block_depth == 0 && is_stop_kw(&src[p..end], stop_kws) {
         break;
       }
       let rel = find_closing_brace(&src[p + 1..end]).ok_or_else(|| TemplateError::parse("unbalanced `{` brace", sp(p)))?;
@@ -1076,21 +1034,16 @@ enum ComponentAttrVal<'a> {
   Unquoted(&'a str),
 }
 
-fn scan_component_tag_open<'a>(s: &'a str, base_off: usize, sp: impl Fn(usize) -> SourceSpan, name: &str) -> Result<(&'a str, &'a str, bool), TemplateError> {
+fn scan_tag_open_braced<'a>(s: &'a str, base_off: usize, sp: impl Fn(usize) -> SourceSpan, name: &str, braces_in_quotes: bool) -> Result<(&'a str, &'a str, bool), TemplateError> {
   let bytes = s.as_bytes();
   let mut p = 0usize;
   while p < bytes.len() {
     match bytes[p] {
       q @ (b'"' | b'\'') => {
-        let mut qpos = p + 1;
-        while qpos < bytes.len() && bytes[qpos] != q {
-          qpos += 1;
-        }
-        if qpos >= bytes.len() {
-          return Err(TemplateError::parse(format!("unclosed quote in `<{name}>`"), sp(base_off + p)));
-        }
-        p = qpos + 1;
+        let end_q = if braces_in_quotes { scan_quoted_attr_end(s, p, bytes.len(), q) } else { bytes[p + 1..].iter().position(|&b| b == q).map(|rel| p + 1 + rel) };
+        p = end_q.ok_or_else(|| TemplateError::parse(format!("unclosed quote in `<{name}>`"), sp(base_off + p)))? + 1;
       }
+      b'{' if braces_in_quotes && bytes.get(p + 1) == Some(&b'{') => p += 2,
       b'{' => {
         let rel = find_closing_brace(&s[p + 1..]).ok_or_else(|| TemplateError::parse("unbalanced `{` brace in component tag", sp(base_off + p)))?;
         p = p + 2 + rel;
@@ -1105,47 +1058,38 @@ fn scan_component_tag_open<'a>(s: &'a str, base_off: usize, sp: impl Fn(usize) -
 
 fn scan_component_attr<'a>(header: &'a str, mut p: usize, base_off: usize, sp: impl Fn(usize) -> SourceSpan) -> Result<Option<(&'a str, ComponentAttrVal<'a>, usize)>, TemplateError> {
   let bytes = header.as_bytes();
-  loop {
-    while p < bytes.len() && (bytes[p].is_ascii_whitespace() || bytes[p] == b'/') {
-      p += 1;
+  let skip = |p: &mut usize, pred: fn(u8) -> bool| {
+    while *p < bytes.len() && pred(bytes[*p]) {
+      *p += 1;
     }
+  };
+  loop {
+    skip(&mut p, |b| b.is_ascii_whitespace() || b == b'/');
     if p >= bytes.len() {
       return Ok(None);
     }
     let name_start = p;
-    while p < bytes.len() && !bytes[p].is_ascii_whitespace() && !matches!(bytes[p], b'=' | b'/') {
-      p += 1;
-    }
+    skip(&mut p, |b| !b.is_ascii_whitespace() && !matches!(b, b'=' | b'/'));
     if p == name_start {
       p += 1;
       continue;
     }
     let name = &header[name_start..p];
-    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
-      p += 1;
-    }
+    skip(&mut p, |b| b.is_ascii_whitespace());
     if p >= bytes.len() || bytes[p] != b'=' {
       return Ok(Some((name, ComponentAttrVal::Bool, p)));
     }
     p += 1;
-    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
-      p += 1;
-    }
+    skip(&mut p, |b| b.is_ascii_whitespace());
     if p >= bytes.len() {
       return Ok(Some((name, ComponentAttrVal::Unquoted(""), p)));
     }
     let val = match bytes[p] {
       q @ (b'"' | b'\'') => {
         let start = p + 1;
-        let mut qpos = start;
-        while qpos < bytes.len() && bytes[qpos] != q {
-          qpos += 1;
-        }
-        if qpos >= bytes.len() {
-          return Err(TemplateError::parse("unclosed attribute quote", sp(base_off + p)));
-        }
-        p = qpos + 1;
-        ComponentAttrVal::Quoted(&header[start..qpos])
+        let rel = bytes[start..].iter().position(|&b| b == q).ok_or_else(|| TemplateError::parse("unclosed attribute quote", sp(base_off + p)))?;
+        p = start + rel + 1;
+        ComponentAttrVal::Quoted(&header[start..start + rel])
       }
       b'{' => {
         let open = p;
@@ -1155,9 +1099,7 @@ fn scan_component_attr<'a>(header: &'a str, mut p: usize, base_off: usize, sp: i
       }
       _ => {
         let start = p;
-        while p < bytes.len() && !bytes[p].is_ascii_whitespace() {
-          p += 1;
-        }
+        skip(&mut p, |b| !b.is_ascii_whitespace());
         ComponentAttrVal::Unquoted(&header[start..p])
       }
     };

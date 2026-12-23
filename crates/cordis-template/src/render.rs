@@ -1,10 +1,12 @@
 //! Unified buffered and streaming IR renderer backed by `cordis-ssr`.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use cordis_integrity::Blake3Hash;
 use cordis_ssr::{
   Html, HtmlStream, PageInfo, RenderHead, RenderOptions, SsrError, fragment, h, raw, render_stream_with_options, render_to_string_with_options, sanitize_srcset_attr, sanitize_url_attr,
   try_suspense_with_fallback, write_escaped_attr, write_escaped_text,
@@ -18,6 +20,13 @@ use crate::{SourceSpan, TemplateError, TemplateValue, VmErrorKind};
 pub const DEFAULT_MAX_COMPONENT_DEPTH: usize = 32;
 pub type AsyncSlotProducer = Arc<dyn Fn() -> BoxFuture<'static, Result<String, TemplateError>> + Send + Sync>;
 
+#[derive(Clone, Default)]
+pub(crate) struct ScopedComponents {
+  pub(crate) root: Option<PathBuf>,
+  pub(crate) by_path: HashMap<PathBuf, HashMap<String, (PathBuf, Arc<CompiledTemplate>)>>,
+  pub(crate) hash_to_path: HashMap<Blake3Hash, PathBuf>,
+}
+
 #[derive(Clone)]
 pub struct RenderContext {
   pub components: Arc<ComponentLibrary>,
@@ -26,6 +35,7 @@ pub struct RenderContext {
   pub options: RenderOptions,
   pub max_component_depth: usize,
   pub async_slots: HashMap<String, AsyncSlotProducer>,
+  pub(crate) scoped_components: Option<Arc<ScopedComponents>>,
 }
 impl Default for RenderContext {
   fn default() -> Self {
@@ -41,6 +51,7 @@ impl RenderContext {
       options: RenderOptions::default(),
       max_component_depth: DEFAULT_MAX_COMPONENT_DEPTH,
       async_slots: HashMap::new(),
+      scoped_components: None,
     }
   }
   pub fn with_options(mut self, o: RenderOptions) -> Self {
@@ -106,65 +117,42 @@ fn escaped_attr_len(s: &str) -> usize {
   })
 }
 
+fn charge_extra(budget: &mut VmBudget, need: usize, precharged: usize, sp: SourceSpan) -> Result<(), TemplateError> {
+  if need > precharged {
+    budget.charge_alloc(need - precharged, sp)?;
+  }
+  Ok(())
+}
+
+fn write_escaped_attr_charged(s: &str, budget: &mut VmBudget, sp: SourceSpan, segs: &mut Vec<Seg>, precharged: usize) -> Result<(), TemplateError> {
+  if !s.is_empty() {
+    charge_extra(budget, escaped_attr_len(s), precharged, sp)?;
+    write_escaped_attr(s, out_buf(segs));
+  }
+  Ok(())
+}
+
 fn write_str_mode(s: &str, budget: &mut VmBudget, sp: SourceSpan, segs: &mut Vec<Seg>, mode: WriteMode, precharged: usize) -> Result<(), TemplateError> {
   match mode {
-    WriteMode::Raw => {
-      if !s.is_empty() {
-        if s.len() > precharged {
-          budget.charge_alloc(s.len() - precharged, sp)?;
-        }
-        out_buf(segs).push_str(s);
-      }
+    WriteMode::Raw if !s.is_empty() => {
+      charge_extra(budget, s.len(), precharged, sp)?;
+      out_buf(segs).push_str(s);
     }
-    WriteMode::Escaped(EscapeContext::ForbiddenAttr) => {}
-    WriteMode::Escaped(EscapeContext::Text) => {
-      if !s.is_empty() {
-        let need = escaped_text_len(s);
-        if need > precharged {
-          budget.charge_alloc(need - precharged, sp)?;
-        }
-        write_escaped_text(s, out_buf(segs));
-      }
+    WriteMode::Escaped(EscapeContext::Text) if !s.is_empty() => {
+      charge_extra(budget, escaped_text_len(s), precharged, sp)?;
+      write_escaped_text(s, out_buf(segs));
     }
-    WriteMode::Escaped(EscapeContext::AttrQuoted) => {
-      if !s.is_empty() {
-        let need = escaped_attr_len(s);
-        if need > precharged {
-          budget.charge_alloc(need - precharged, sp)?;
-        }
-        write_escaped_attr(s, out_buf(segs));
-      }
-    }
+    WriteMode::Escaped(EscapeContext::AttrQuoted) => write_escaped_attr_charged(s, budget, sp, segs, precharged)?,
     WriteMode::Escaped(EscapeContext::AttrUnquoted) => {
-      let need = escaped_attr_len(s).saturating_add(2);
-      if need > precharged {
-        budget.charge_alloc(need - precharged, sp)?;
-      }
+      charge_extra(budget, escaped_attr_len(s).saturating_add(2), precharged, sp)?;
       let buf = out_buf(segs);
       buf.push('"');
       write_escaped_attr(s, buf);
       buf.push('"');
     }
-    WriteMode::Escaped(EscapeContext::UrlAttr) => {
-      let cleaned = sanitize_url_attr(s);
-      if !cleaned.is_empty() {
-        let need = escaped_attr_len(&cleaned);
-        if need > precharged {
-          budget.charge_alloc(need - precharged, sp)?;
-        }
-        write_escaped_attr(&cleaned, out_buf(segs));
-      }
-    }
-    WriteMode::Escaped(EscapeContext::SrcsetAttr) => {
-      let cleaned = sanitize_srcset_attr(s);
-      if !cleaned.is_empty() {
-        let need = escaped_attr_len(&cleaned);
-        if need > precharged {
-          budget.charge_alloc(need - precharged, sp)?;
-        }
-        write_escaped_attr(&cleaned, out_buf(segs));
-      }
-    }
+    WriteMode::Escaped(EscapeContext::UrlAttr) => write_escaped_attr_charged(&sanitize_url_attr(s), budget, sp, segs, precharged)?,
+    WriteMode::Escaped(EscapeContext::SrcsetAttr) => write_escaped_attr_charged(&sanitize_srcset_attr(s), budget, sp, segs, precharged)?,
+    WriteMode::Raw | WriteMode::Escaped(EscapeContext::Text | EscapeContext::ForbiddenAttr) => {}
   }
   Ok(())
 }
@@ -219,7 +207,7 @@ impl Eval<'_> {
     self.op_depth -= 1;
     r
   }
-  fn eval_tpl(&mut self, tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, slots: &HashMap<String, Vec<Seg>>, segs: &mut Vec<Seg>) -> Result<(), TemplateError> {
+  fn eval_tpl(&mut self, tpl: &CompiledTemplate, cur_path: Option<&Path>, props: &HashMap<String, TemplateValue>, slots: &HashMap<String, Vec<Seg>>, segs: &mut Vec<Seg>) -> Result<(), TemplateError> {
     self.budget.consume_fuel(SourceSpan::default())?;
     if self.depth > self.ctx.max_component_depth {
       return Err(TemplateError::Render(format!("maximum component nesting depth ({}) exceeded", self.ctx.max_component_depth)));
@@ -228,9 +216,9 @@ impl Eval<'_> {
     if let Some(fm) = &tpl.frontmatter {
       run_frontmatter(fm, &mut env, &self.ctx.hosts, self.budget)?;
     }
-    self.ops(&tpl.ops, &env, None, slots, segs)
+    self.ops(&tpl.ops, cur_path, &env, None, slots, segs)
   }
-  fn ops(&mut self, ops: &[IrOp], env: &EvalEnv<'_>, frames: Option<&LoopFrame<'_>>, slots: &HashMap<String, Vec<Seg>>, segs: &mut Vec<Seg>) -> Result<(), TemplateError> {
+  fn ops(&mut self, ops: &[IrOp], cur_path: Option<&Path>, env: &EvalEnv<'_>, frames: Option<&LoopFrame<'_>>, slots: &HashMap<String, Vec<Seg>>, segs: &mut Vec<Seg>) -> Result<(), TemplateError> {
     for op in ops {
       self.budget.consume_fuel(SourceSpan::default())?;
       match op {
@@ -255,7 +243,7 @@ impl Eval<'_> {
           let (prev_async, prev_raw) = (self.allow_async, self.raw_attr_mode);
           self.allow_async = false;
           self.raw_attr_mode = true;
-          let r = self.with_op_depth(*span, |e| e.ops(parts, env, frames, slots, &mut tmp_segs));
+          let r = self.with_op_depth(*span, |e| e.ops(parts, cur_path, env, frames, slots, &mut tmp_segs));
           (self.allow_async, self.raw_attr_mode) = (prev_async, prev_raw);
           r?;
           let mut combined = String::new();
@@ -283,7 +271,7 @@ impl Eval<'_> {
             Some((sp, bops)) => (sp, bops),
             None => (branches.first().map_or_else(SourceSpan::default, |(_, s, _)| *s), else_ops.as_slice()),
           };
-          self.with_op_depth(sp, |e| e.ops(target, env, frames, slots, segs))?;
+          self.with_op_depth(sp, |e| e.ops(target, cur_path, env, frames, slots, segs))?;
         }
         IrOp::Loop { iterable, item, index, span, body, else_ops } => {
           let val = eval_expr(iterable, env, frames, &self.ctx.hosts, self.budget, *span)?;
@@ -293,13 +281,13 @@ impl Eval<'_> {
             o => return Err(TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot iterate over {}", o.type_name())), *span)),
           };
           if slice.is_empty() {
-            self.with_op_depth(*span, |e| e.ops(else_ops, env, frames, slots, segs))?;
+            self.with_op_depth(*span, |e| e.ops(else_ops, cur_path, env, frames, slots, segs))?;
           } else {
             let mut frame = LoopFrame { item_name: item, item: &slice[0], index_name: index.as_deref(), index: TemplateValue::Int(0), parent: frames };
             for (i, elem) in slice.iter().enumerate() {
               self.budget.charge_loop_iteration(*span)?;
               (frame.item, frame.index) = (elem, TemplateValue::Int(i as i64));
-              self.with_op_depth(*span, |e| e.ops(body, env, Some(&frame), slots, segs))?;
+              self.with_op_depth(*span, |e| e.ops(body, cur_path, env, Some(&frame), slots, segs))?;
             }
           }
         }
@@ -320,7 +308,7 @@ impl Eval<'_> {
             let fb = if !fallback.is_empty() && self.allow_async && self.depth < self.ctx.max_component_depth {
               let (mut fb_segs, prev) = (Vec::new(), std::mem::replace(&mut self.allow_async, false));
               self.depth += 1;
-              let r = self.with_op_depth(SourceSpan::default(), |e| e.ops(fallback, env, frames, slots, &mut fb_segs));
+              let r = self.with_op_depth(SourceSpan::default(), |e| e.ops(fallback, cur_path, env, frames, slots, &mut fb_segs));
               (self.depth, self.allow_async) = (self.depth - 1, prev);
               r?;
               fb_segs.pop().and_then(|s| match s {
@@ -333,7 +321,7 @@ impl Eval<'_> {
             push_pending(segs, self.allow_async, fb, Arc::clone(prod))?;
           } else if !fallback.is_empty() {
             self.depth += 1;
-            let r = self.with_op_depth(SourceSpan::default(), |e| e.ops(fallback, env, frames, slots, segs));
+            let r = self.with_op_depth(SourceSpan::default(), |e| e.ops(fallback, cur_path, env, frames, slots, segs));
             self.depth -= 1;
             r?;
           }
@@ -351,18 +339,28 @@ impl Eval<'_> {
             };
             cp.insert(k.clone(), val);
           }
-          let child = self.ctx.components.get(name).ok_or_else(|| TemplateError::Render(format!("component `<{name}>` is not registered")))?;
+          let (child_path, child) = match (self.ctx.scoped_components.as_deref(), cur_path) {
+            (Some(sc), Some(p)) if self.depth > 0 => sc.by_path.get(p).and_then(|m| m.get(name)).map(|(dp, dt)| (Some(dp.as_path()), dt.as_ref())),
+            (Some(sc), Some(p)) => sc
+              .by_path
+              .get(p)
+              .and_then(|m| m.get(name))
+              .map(|(dp, dt)| (Some(dp.as_path()), dt.as_ref()))
+              .or_else(|| self.ctx.components.get(name).map(|dt| (sc.hash_to_path.get(&dt.hash).map(PathBuf::as_path), dt.as_ref()))),
+            (sc, _) => self.ctx.components.get(name).map(|dt| (sc.and_then(|s| s.hash_to_path.get(&dt.hash).map(PathBuf::as_path)), dt.as_ref())),
+          }
+          .ok_or_else(|| TemplateError::Render(format!("component `<{name}>` is not registered")))?;
           let mut child_slots = HashMap::with_capacity(cs.len());
           self.depth += 1;
           let res = (|| {
             for (sn, sops) in cs {
               let mut so = Vec::new();
-              self.with_op_depth(SourceSpan::default(), |e| e.ops(sops, env, frames, slots, &mut so))?;
+              self.with_op_depth(SourceSpan::default(), |e| e.ops(sops, cur_path, env, frames, slots, &mut so))?;
               if !so.is_empty() {
                 child_slots.insert(sn.clone(), so);
               }
             }
-            self.eval_tpl(child, &cp, &child_slots, segs)
+            self.eval_tpl(child, child_path, &cp, &child_slots, segs)
           })();
           self.depth -= 1;
           res?;
@@ -392,7 +390,8 @@ fn map_ssr_err(e: SsrError) -> TemplateError {
 fn eval_root(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext, allow_async: bool) -> Result<Vec<Seg>, TemplateError> {
   let cap = tpl.estimated_size.min(ctx.limits.max_allocations);
   let (mut segs, mut budget) = (vec![Seg::Ready(String::with_capacity(cap))], VmBudget::new(ctx.limits));
-  Eval { budget: &mut budget, ctx, depth: 0, op_depth: 0, allow_async, raw_attr_mode: false }.eval_tpl(tpl, props, &HashMap::new(), &mut segs)?;
+  let root_path = ctx.scoped_components.as_deref().and_then(|sc| sc.root.as_deref().or_else(|| sc.hash_to_path.get(&tpl.hash).map(PathBuf::as_path)));
+  Eval { budget: &mut budget, ctx, depth: 0, op_depth: 0, allow_async, raw_attr_mode: false }.eval_tpl(tpl, root_path, props, &HashMap::new(), &mut segs)?;
   Ok(segs)
 }
 pub fn render_to_string(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> {
@@ -455,8 +454,7 @@ mod server_impl {
           o => ServerError::internal(o.to_string()),
         };
         if stream {
-          let tpl = t.get_by_path(id.as_ref()).ok_or_else(|| HttpError::new(404, Some(format!("template `{id}` not found"))))?;
-          let rc = t.render_context();
+          let (tpl, rc) = t.resolve_for_render(id.as_ref()).map_err(map_e)?;
           res.set_html_stream_with_options(render_to_ssr_html(&tpl, &f(&req), &rc).map_err(map_e)?, rc.options);
         } else {
           res.set_html(&t.render(id.as_ref(), &f(&req)).map_err(map_e)?.html);

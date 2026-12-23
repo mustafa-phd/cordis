@@ -10,8 +10,8 @@ use cordis_ssr::RenderOptions;
 use serde::{Deserialize, Serialize};
 
 use crate::eval::{HostRegistry, VmLimits};
-use crate::ir::{CompiledTemplate, PropSchema, TemplateCompiler, compute_template_hash};
-use crate::render::{RenderContext, render_to_string};
+use crate::ir::{CompiledTemplate, ComponentLibrary, PropSchema, TemplateCompiler, compute_template_hash};
+use crate::render::{RenderContext, ScopedComponents, TemplateStream, render_stream, render_to_string};
 use crate::{TemplateError, TemplateValue};
 
 pub const TEMPLATE_SERVICE_NAME: &str = "std:template";
@@ -291,6 +291,58 @@ impl TemplateCache {
     self.ledger.append("template.reload", outcome.hash);
     Ok((outcome, affected))
   }
+  pub(crate) fn resolve_components_for(&self, root_path: &Path) -> (ComponentLibrary, ScopedComponents) {
+    let root = normalize_path(root_path);
+    let (mut by_path, mut hash_to_path, mut direct) = (HashMap::new(), HashMap::new(), ComponentLibrary::new());
+    let (mut visited, mut queue) = (HashSet::new(), VecDeque::new());
+    if let Some(root_tpl) = self.get_by_path(&root) {
+      visited.insert(root.clone());
+      hash_to_path.entry(root_tpl.hash).or_insert_with(|| root.clone());
+      queue.push_back((root.clone(), root_tpl));
+    }
+    while let Some((cur_path, cur_tpl)) = queue.pop_front() {
+      let mut local = HashMap::new();
+      for imp in &cur_tpl.imports {
+        if let Some(dep_path) = resolve_rel(&cur_path, &imp.path)
+          && let Some(dep_tpl) = self.get_by_path(&dep_path)
+        {
+          if cur_path == root {
+            direct.insert(imp.name.clone(), Arc::clone(&dep_tpl));
+          }
+          local.insert(imp.name.clone(), (dep_path.clone(), Arc::clone(&dep_tpl)));
+          hash_to_path.entry(dep_tpl.hash).or_insert_with(|| dep_path.clone());
+          if visited.insert(dep_path.clone()) {
+            queue.push_back((dep_path, dep_tpl));
+          }
+        }
+      }
+      if !local.is_empty() {
+        by_path.insert(cur_path, local);
+      }
+    }
+    (direct, ScopedComponents { root: Some(root), by_path, hash_to_path })
+  }
+  pub(crate) fn resolve_all_components(&self) -> (ComponentLibrary, ScopedComponents) {
+    let (mut by_path, mut hash_to_path, mut flat) = (HashMap::new(), HashMap::new(), ComponentLibrary::new());
+    for entry in self.entries.values() {
+      let Some(h) = entry.hash else { continue };
+      let Some(cur_tpl) = self.get_by_hash(&h) else { continue };
+      hash_to_path.entry(cur_tpl.hash).or_insert_with(|| entry.path.clone());
+      let mut local = HashMap::new();
+      for imp in &cur_tpl.imports {
+        if let Some(dep_path) = resolve_rel(&entry.path, &imp.path)
+          && let Some(dep_tpl) = self.get_by_path(&dep_path)
+        {
+          flat.insert(imp.name.clone(), Arc::clone(&dep_tpl));
+          local.insert(imp.name.clone(), (dep_path, dep_tpl));
+        }
+      }
+      if !local.is_empty() {
+        by_path.insert(entry.path.clone(), local);
+      }
+    }
+    (flat, ScopedComponents { root: None, by_path, hash_to_path })
+  }
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
@@ -376,12 +428,41 @@ impl TemplateService {
   pub fn register_host_fn<F: Fn(&[TemplateValue]) -> Result<TemplateValue, String> + Send + Sync + 'static>(&self, name: impl Into<String>, f: F) {
     Arc::make_mut(&mut *lock::write(&self.hosts)).insert(name.into(), Arc::new(f));
   }
+  fn build_render_context(&self, components: ComponentLibrary, scoped: ScopedComponents) -> RenderContext {
+    RenderContext {
+      components: Arc::new(components),
+      hosts: Arc::clone(&lock::read(&self.hosts)),
+      limits: self.limits,
+      options: self.render_options.for_request(),
+      scoped_components: Some(Arc::new(scoped)),
+      ..RenderContext::new()
+    }
+  }
   pub fn render_context(&self) -> RenderContext {
-    RenderContext { hosts: Arc::clone(&lock::read(&self.hosts)), limits: self.limits, options: self.render_options.for_request(), ..RenderContext::new() }
+    let (components, scoped) = lock::read(&self.cache).resolve_all_components();
+    self.build_render_context(components, scoped)
+  }
+  pub fn render_context_for(&self, path: impl AsRef<Path>) -> RenderContext {
+    let (components, scoped) = lock::read(&self.cache).resolve_components_for(path.as_ref());
+    self.build_render_context(components, scoped)
+  }
+  pub(crate) fn resolve_for_render(&self, path: impl AsRef<Path>) -> Result<(Arc<CompiledTemplate>, RenderContext), TemplateError> {
+    let path = path.as_ref();
+    let (tpl, components, scoped) = {
+      let cache = lock::read(&self.cache);
+      let tpl = cache.get_by_path(path).ok_or_else(|| TemplateError::Cache(format!("template `{}` not found in cache", path.display())))?;
+      let (components, scoped) = cache.resolve_components_for(path);
+      (tpl, components, scoped)
+    };
+    Ok((tpl, self.build_render_context(components, scoped)))
   }
   pub fn render(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>) -> Result<TemplateResponse, TemplateError> {
-    let tpl = self.get_by_path(path.as_ref()).ok_or_else(|| TemplateError::Cache(format!("template `{}` not found in cache", path.as_ref().display())))?;
-    Ok(TemplateResponse { digest: tpl.hash, html: render_to_string(&tpl, props, &self.render_context())? })
+    let (tpl, rc) = self.resolve_for_render(path.as_ref())?;
+    Ok(TemplateResponse { digest: tpl.hash, html: render_to_string(&tpl, props, &rc)? })
+  }
+  pub fn render_stream(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>) -> Result<TemplateStream, TemplateError> {
+    let (tpl, rc) = self.resolve_for_render(path.as_ref())?;
+    render_stream(&tpl, props, &rc)
   }
 }
 
@@ -492,29 +573,9 @@ mod watcher_impl {
             let all = c.entries.keys().copied().collect();
             Some(c.evict_ids(all))
           }
-          WatchEventKind::Remove if is_template_path(&path) => {
-            let mut c = lock::write(&cache);
-            let mut out = c.remove_path(&path);
-            if let Some(rp) = rel_path.as_ref().filter(|rp| *rp != &path) {
-              for id in c.remove_path(rp) {
-                if !out.contains(&id) {
-                  out.push(id);
-                }
-              }
-            }
-            Some(out)
-          }
+          WatchEventKind::Remove if is_template_path(&path) => Some(apply_both(&mut lock::write(&cache), &path, rel_path.as_deref(), |c, p| c.remove_path(p))),
           WatchEventKind::Create | WatchEventKind::Modify | WatchEventKind::Any if is_template_path(&path) => {
-            let mut c = lock::write(&cache);
-            let mut out = c.invalidate_path(&path);
-            if let Some(rp) = rel_path.as_ref().filter(|rp| *rp != &path) {
-              for id in c.invalidate_path(rp) {
-                if !out.contains(&id) {
-                  out.push(id);
-                }
-              }
-            }
-            Some(out)
+            Some(apply_both(&mut lock::write(&cache), &path, rel_path.as_deref(), |c, p| c.invalidate_path(p)))
           }
           _ => None,
         };
@@ -535,6 +596,17 @@ mod watcher_impl {
     fn drop(&mut self) {
       self.dispose();
     }
+  }
+  fn apply_both(cache: &mut TemplateCache, path: &Path, rel_path: Option<&Path>, op: impl Fn(&mut TemplateCache, &Path) -> Vec<TemplateId>) -> Vec<TemplateId> {
+    let mut out = op(cache, path);
+    if let Some(rp) = rel_path.filter(|rp| *rp != path) {
+      for id in op(cache, rp) {
+        if !out.contains(&id) {
+          out.push(id);
+        }
+      }
+    }
+    out
   }
   pub fn is_template_path(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("cordis") || e.eq_ignore_ascii_case("astro"))

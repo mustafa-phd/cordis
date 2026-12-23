@@ -399,3 +399,112 @@ async fn server_route_helpers_mount_buffered_and_streaming_routes() {
 
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn template_service_renders_imported_child_and_nested_components() {
+  let svc = TemplateService::new();
+  svc.register_template("components/Badge.cordis", "<span class=\"badge\">{label}</span>").unwrap();
+  svc.register_template("components/AltBadge.cordis", "<em class=\"alt\">{label}</em>").unwrap();
+  svc
+    .register_template(
+      "components/Card.cordis",
+      "---\nimport Badge from \"./Badge.cordis\";\n---\n<article><header><slot name=\"header\"><h2>{title}</h2></slot><Badge label={tag} /></header><div class=\"body\"><slot>empty</slot></div></article>",
+    )
+    .unwrap();
+  svc
+    .register_template(
+      "pages/Home.cordis",
+      "---\nimport Card from \"../components/Card.cordis\";\nimport Badge from \"../components/AltBadge.cordis\";\n---\n<main><Badge label=\"top\" /><Card title={heading} tag=\"new\"><p>Hello {user}</p></Card></main>",
+    )
+    .unwrap();
+
+  let props = HashMap::from([("heading".into(), TemplateValue::from("News")), ("user".into(), TemplateValue::from("Ada"))]);
+  let expected = "<main><em class=\"alt\">top</em><article><header><h2>News</h2><span class=\"badge\">new</span></header><div class=\"body\"><p>Hello Ada</p></div></article></main>";
+
+  // Buffered TemplateService::render resolves nested & shadowed relative imports cleanly.
+  let resp = svc.render("pages/Home.cordis", &props).unwrap();
+  assert_eq!(resp.html, expected);
+
+  // Streaming TemplateService::render_stream produces identical HTML.
+  let streamed = svc.render_stream("pages/Home.cordis", &props).unwrap().map(Result::unwrap).collect::<Vec<_>>().await.concat();
+  assert_eq!(streamed, expected);
+
+  // TemplateService::render_context() + render_to_string also resolves cached components.
+  let tpl = svc.get_by_path("pages/Home.cordis").unwrap();
+  assert_eq!(render_to_string(&tpl, &props, &svc.render_context()).unwrap(), expected);
+
+  // Reloading a leaf component invalidates dependents; re-registering renders updated child markup.
+  {
+    let cache_lock = svc.cache();
+    let mut cache = cache_lock.write().unwrap();
+    let (_, affected) = cache.reload_source("components/Badge.cordis", "<strong class=\"badge\">{label}</strong>").unwrap();
+    assert!(affected.len() >= 3);
+  }
+  assert!(matches!(svc.render("pages/Home.cordis", &props), Err(TemplateError::Cache(_))));
+  svc.register_template("components/Card.cordis", "---\nimport Badge from \"./Badge.cordis\";\n---\n<article><Badge label={tag} /><slot /></article>").unwrap();
+  svc.register_template("pages/Home.cordis", "---\nimport Card from \"../components/Card.cordis\";\n---\n<Card tag=\"v2\"><b>{user}</b></Card>").unwrap();
+  assert_eq!(svc.render("pages/Home.cordis", &props).unwrap().html, "<article><strong class=\"badge\">v2</strong><b>Ada</b></article>");
+
+  // Missing imported component fails with a Render error.
+  svc.register_template("pages/Missing.cordis", "---\nimport Ghost from \"../components/Ghost.cordis\";\n---\n<Ghost />").unwrap();
+  let missing_err = svc.render("pages/Missing.cordis", &HashMap::new()).unwrap_err();
+  assert!(matches!(missing_err, TemplateError::Render(ref m) if m.contains("Ghost")), "expected missing component error, got {missing_err:?}");
+
+  // Child component cannot accidentally access an unimported parent component.
+  svc.register_template("components/UnimportedCaller.cordis", "<Badge label=\"leak\" />").unwrap();
+  svc
+    .register_template(
+      "pages/NoLeak.cordis", "---\nimport Badge from \"../components/Badge.cordis\";\nimport UnimportedCaller from \"../components/UnimportedCaller.cordis\";\n---\n<UnimportedCaller />",
+    )
+    .unwrap();
+  let leak_err = svc.render("pages/NoLeak.cordis", &HashMap::new()).unwrap_err();
+  assert!(matches!(leak_err, TemplateError::Render(ref m) if m.contains("Badge")), "expected unimported child error, got {leak_err:?}");
+
+  // Cyclic imports (A -> B -> A) do not hang graph collection and fail cleanly at max_component_depth.
+  svc.register_template("cycle/A.cordis", "---\nimport B from \"./B.cordis\";\n---\n<div><B /></div>").unwrap();
+  svc.register_template("cycle/B.cordis", "---\nimport A from \"./A.cordis\";\n---\n<span><A /></span>").unwrap();
+  let cycle_err = svc.render("cycle/A.cordis", &HashMap::new()).unwrap_err();
+  assert!(matches!(cycle_err, TemplateError::Render(ref m) if m.contains("nesting depth")), "expected depth error for cycle, got {cycle_err:?}");
+}
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn server_routes_render_templates_with_nested_child_components() {
+  use cordis_server::{BodyLimit, FinalizedBody, Headers, Request, Server, ServerConfig};
+  use cordis_template::{mount_template_route, mount_template_stream_route};
+
+  let ctx = cordis_core::Context::new();
+  let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
+  let fiber = ctx.use_component(template_component()).unwrap();
+  fiber.await_active().await.unwrap();
+
+  let svc = ctx.get_service::<TemplateService>().unwrap();
+  svc.register_template("components/Tag.cordis", "<span>[{text}]</span>").unwrap();
+  svc.register_template("components/Panel.cordis", "---\nimport Tag from \"./Tag.cordis\";\n---\n<section><h1>{title}</h1><Tag text={badge} /><slot /></section>").unwrap();
+  svc.register_template("pages/Dash.cordis", "---\nimport Panel from \"../components/Panel.cordis\";\n---\n<Panel title={title} badge=\"live\"><p>Hi {who}</p></Panel>").unwrap();
+
+  let _r1 = mount_template_route(&ctx, "/dash", "pages/Dash.cordis", |_| HashMap::from([("title".into(), TemplateValue::from("Buffered")), ("who".into(), TemplateValue::from("Grace"))])).unwrap();
+  let _r2 =
+    mount_template_stream_route(&ctx, "/dash-stream", "pages/Dash.cordis", |_| HashMap::from([("title".into(), TemplateValue::from("Streamed")), ("who".into(), TemplateValue::from("Ada"))])).unwrap();
+
+  let buffered = server.inject(Request::new("GET", "/dash", Headers::new(), None, BodyLimit::default())).await;
+  assert_eq!(buffered.status, 200);
+  let FinalizedBody::Bytes(bytes) = buffered.body else {
+    panic!("expected buffered bytes body");
+  };
+  assert_eq!(std::str::from_utf8(&bytes).unwrap(), "<section><h1>Buffered</h1><span>[live]</span><p>Hi Grace</p></section>");
+
+  let streamed = server.inject(Request::new("GET", "/dash-stream", Headers::new(), None, BodyLimit::default())).await;
+  assert_eq!(streamed.status, 200);
+  let FinalizedBody::Stream { stream, .. } = streamed.body else {
+    panic!("expected streaming body");
+  };
+  let mut s = stream.into_inner().unwrap();
+  let mut body = Vec::new();
+  while let Some(chunk) = s.next().await {
+    body.extend_from_slice(&chunk.expect("stream chunk ok"));
+  }
+  assert_eq!(std::str::from_utf8(&body).unwrap(), "<section><h1>Streamed</h1><span>[live]</span><p>Hi Ada</p></section>");
+
+  ctx.fiber().dispose().await.unwrap();
+}
