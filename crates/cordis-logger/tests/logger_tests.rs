@@ -220,7 +220,7 @@ fn formatting_sanitization_and_postcard_round_trip() {
     level: LoggerLevel::Info.as_u8(),
     args: vec!["ready on".into(), "8080".into()],
     fiber: None,
-    bindings: BTreeMap::from([("env".to_owned(), LogValue::String("prod".into()))]),
+    bindings: Arc::new(BTreeMap::from([("env".to_owned(), LogValue::String("prod".into()))])),
   };
 
   assert_eq!(render_pretty(&msg), "[I] app ready on 8080 env=prod");
@@ -229,7 +229,7 @@ fn formatting_sanitization_and_postcard_round_trip() {
   let injected = Message {
     name: Arc::from("app\nforged"),
     args: vec!["ok\r\n[E] forged\x1b[31mred\x00\tkeep".into()],
-    bindings: BTreeMap::from([("k\r".to_owned(), LogValue::String("v\n2".into()))]),
+    bindings: Arc::new(BTreeMap::from([("k\r".to_owned(), LogValue::String("v\n2".into()))])),
     ..msg.clone()
   };
   assert_eq!(render_pretty(&injected), "[I] app\\nforged ok\\r\\n[E] forged\\x1b[31mred\\u{0000}\tkeep k\\r=v\\n2");
@@ -275,7 +275,7 @@ fn file_exporter_formats_size_and_daily_rotation() {
       level: LoggerLevel::Info.as_u8(),
       args: vec![format!("line-{i}-payload").into()],
       fiber: None,
-      bindings: BTreeMap::new(),
+      bindings: Arc::new(BTreeMap::new()),
     };
     exporter.export(&msg).expect("write json log");
   }
@@ -303,7 +303,7 @@ fn file_exporter_formats_size_and_daily_rotation() {
     level: LoggerLevel::Info.as_u8(),
     args: vec!["day-0".into()],
     fiber: None,
-    bindings: BTreeMap::new(),
+    bindings: Arc::new(BTreeMap::new()),
   };
   let next_day = Message { sn: 2, ts: (now_day + 1) * day_ms + 1_000, args: vec!["day-1".into()], ..first.clone() };
   exporter2.export(&first).expect("write day 0");
@@ -424,7 +424,7 @@ fn console_exporter_buffers_info_debug_and_flushes_on_warn_error_flush_drop() {
     },
     args: vec![text.into()],
     fiber: None,
-    bindings: BTreeMap::new(),
+    bindings: Arc::new(BTreeMap::new()),
   };
 
   let sink = Arc::new((Mutex::new(Vec::<u8>::new()), Condvar::new()));
@@ -500,7 +500,7 @@ fn concurrent_file_exporter_rotation_respects_max_files() {
           level: LoggerLevel::Info.as_u8(),
           args: vec![format!("thread-{t}-msg-{i}-payload").into()],
           fiber: None,
-          bindings: BTreeMap::new(),
+          bindings: Arc::new(BTreeMap::new()),
         };
         exp.export(&msg).expect("concurrent export");
       }
@@ -536,7 +536,8 @@ fn trace_level_silent_alias_and_formatting() {
   assert_eq!(filter.effective_level("db::pool::conn"), Some(LoggerLevel::Off.as_u8()));
   assert_eq!(filter.effective_level("other"), Some(LoggerLevel::Off.as_u8()));
 
-  let msg = Message { sn: 9, ts: 5678, name: Arc::from("net"), kind: LoggerType::Trace, level: LoggerLevel::Trace.as_u8(), args: vec!["packet".into()], fiber: None, bindings: BTreeMap::new() };
+  let msg =
+    Message { sn: 9, ts: 5678, name: Arc::from("net"), kind: LoggerType::Trace, level: LoggerLevel::Trace.as_u8(), args: vec!["packet".into()], fiber: None, bindings: Arc::new(BTreeMap::new()) };
   assert_eq!(render_pretty(&msg), "[T] net packet");
   let parsed: serde_json::Value = serde_json::from_str(&render_json(&msg)).expect("valid trace JSON");
   assert_eq!(parsed["type"], "trace");
@@ -666,7 +667,7 @@ fn postcard_decoding_rejects_trailing_and_truncated_bytes() {
     level: LoggerLevel::Warn.as_u8(),
     args: vec!["timeout".into(), "peer=1".into()],
     fiber: Some("fiber-9".to_owned()),
-    bindings: BTreeMap::from([("req_id".to_owned(), LogValue::from("req-1")), ("tenant".to_owned(), LogValue::from("acme"))]),
+    bindings: Arc::new(BTreeMap::from([("req_id".to_owned(), LogValue::from("req-1")), ("tenant".to_owned(), LogValue::from("acme"))])),
   };
 
   let encoded = msg.to_postcard().expect("encode valid postcard");
@@ -706,7 +707,7 @@ fn file_exporter_numeric_rotation_retains_newest_past_ten_and_daily_or_size() {
       level: LoggerLevel::Info.as_u8(),
       args: vec![format!("payload-record-{i:02}-padding").into()],
       fiber: None,
-      bindings: BTreeMap::new(),
+      bindings: Arc::new(BTreeMap::new()),
     };
     exporter.export(&msg).expect("export rotated record");
   }
@@ -743,7 +744,7 @@ fn file_exporter_numeric_rotation_retains_newest_past_ten_and_daily_or_size() {
       level: LoggerLevel::Info.as_u8(),
       args: vec![(*text).into()],
       fiber: None,
-      bindings: BTreeMap::new(),
+      bindings: Arc::new(BTreeMap::new()),
     };
     exporter2.export(&msg).expect("export daily-or-size record");
   }
@@ -769,7 +770,7 @@ fn file_exporter_numeric_rotation_retains_newest_past_ten_and_daily_or_size() {
       level: LoggerLevel::Info.as_u8(),
       args: vec![format!("zero-retention-msg-{i}").into()],
       fiber: None,
-      bindings: BTreeMap::new(),
+      bindings: Arc::new(BTreeMap::new()),
     };
     exporter3.export(&msg).expect("export zero-retention");
   }
@@ -907,7 +908,7 @@ fn conformance_child_bindings_level_parsing_and_invalid_env_fallback() {
 
 #[cfg(unix)]
 fn sample_message(sn: u64, ts: u64, text: &str) -> Message {
-  Message { sn, ts, name: Arc::from("svc"), kind: LoggerType::Info, level: LoggerLevel::Info.as_u8(), args: vec![text.into()], fiber: None, bindings: BTreeMap::new() }
+  Message { sn, ts, name: Arc::from("svc"), kind: LoggerType::Info, level: LoggerLevel::Info.as_u8(), args: vec![text.into()], fiber: None, bindings: Arc::new(BTreeMap::new()) }
 }
 
 #[cfg(unix)]
@@ -1044,7 +1045,7 @@ fn file_exporter_same_day_restart_and_collision_avoidance() {
     level: LoggerLevel::Info.as_u8(),
     args: vec![text.into()],
     fiber: None,
-    bindings: BTreeMap::new(),
+    bindings: Arc::new(BTreeMap::new()),
   };
 
   // First process run: trigger one rotation creating app.log.{now_day}.1.
@@ -1102,7 +1103,7 @@ fn file_exporter_midnight_rollover_stamps_prior_day_and_resets_sequence() {
     level: LoggerLevel::Info.as_u8(),
     args: vec![text.into()],
     fiber: None,
-    bindings: BTreeMap::new(),
+    bindings: Arc::new(BTreeMap::new()),
   };
 
   // Pre-seed an archive on day_after to verify rollover picks up existing max seq for the new day.
@@ -1175,7 +1176,7 @@ fn file_exporter_prune_rotated_preserves_unrelated_sibling_files() {
       level: LoggerLevel::Info.as_u8(),
       args: vec![format!("prune-record-{i}-padding-payload").into()],
       fiber: None,
-      bindings: BTreeMap::new(),
+      bindings: Arc::new(BTreeMap::new()),
     };
     exporter.export(&msg).unwrap();
   }
@@ -1235,7 +1236,7 @@ fn typed_log_value_variants_conversions_json_pretty_and_postcard() {
     level: LoggerLevel::Info.as_u8(),
     args: vec!["status".into(), LogValue::from(200u16), LogValue::from(true), LogValue::Null],
     fiber: None,
-    bindings: BTreeMap::from([
+    bindings: Arc::new(BTreeMap::from([
       ("active".to_owned(), LogValue::from(true)),
       ("count".to_owned(), LogValue::from(42u64)),
       ("delta".to_owned(), LogValue::from(-7i64)),
@@ -1245,7 +1246,7 @@ fn typed_log_value_variants_conversions_json_pretty_and_postcard() {
       ("neg_inf".to_owned(), LogValue::Float(f64::NEG_INFINITY)),
       ("note".to_owned(), LogValue::from("ok\nline2")),
       ("ratio".to_owned(), LogValue::from(0.75f64)),
-    ]),
+    ])),
   };
 
   // Native JSON output with non-finite floats mapped to null.
@@ -1274,14 +1275,14 @@ fn typed_log_value_variants_conversions_json_pretty_and_postcard() {
 
   // Postcard binary round-trip for all finite variants.
   let finite_msg = Message {
-    bindings: BTreeMap::from([
+    bindings: Arc::new(BTreeMap::from([
       ("b".to_owned(), LogValue::Bool(false)),
       ("f".to_owned(), LogValue::Float(3.25)),
       ("i".to_owned(), LogValue::Int(i64::MIN)),
       ("n".to_owned(), LogValue::Null),
       ("s".to_owned(), LogValue::String("text".to_owned())),
       ("u".to_owned(), LogValue::Uint(u64::MAX)),
-    ]),
+    ])),
     ..msg.clone()
   };
   let encoded = finite_msg.to_postcard().expect("encode finite typed message");
@@ -1420,7 +1421,7 @@ fn console_exporter_non_blocking_backpressure_and_drop_recovery() {
     level: LoggerLevel::Warn.as_u8(),
     args: vec![format!("rec-{sn}").into()],
     fiber: None,
-    bindings: BTreeMap::new(),
+    bindings: Arc::new(BTreeMap::new()),
   };
 
   exporter.export(&make_warn(1)).expect("enqueue first record");
@@ -1559,7 +1560,7 @@ fn render_json_parity_and_exporter_config_hashmap_levels() {
   assert_eq!(cfg.effective_level("other", None), LoggerLevel::Warn.as_u8());
 
   // Empty args.
-  let empty_msg = Message { sn: 1, ts: 100, name: Arc::from("svc"), kind: LoggerType::Info, level: 2, args: vec![], fiber: None, bindings: BTreeMap::new() };
+  let empty_msg = Message { sn: 1, ts: 100, name: Arc::from("svc"), kind: LoggerType::Info, level: 2, args: vec![], fiber: None, bindings: Arc::new(BTreeMap::new()) };
   assert_eq!(render_json(&empty_msg), r#"{"sn":1,"ts":100,"type":"info","level":2,"name":"svc","msg":""}"#);
 
   // Single string arg (fast path).
@@ -1575,7 +1576,7 @@ fn render_json_parity_and_exporter_config_hashmap_levels() {
     level: 1,
     args: vec!["code".into(), LogValue::Uint(503), LogValue::Bool(false), LogValue::Null],
     fiber: None,
-    bindings: BTreeMap::from([("a".to_owned(), LogValue::Int(-3)), ("b".to_owned(), LogValue::Float(f64::NAN)), ("c".to_owned(), LogValue::String("ok".into()))]),
+    bindings: Arc::new(BTreeMap::from([("a".to_owned(), LogValue::Int(-3)), ("b".to_owned(), LogValue::Float(f64::NAN)), ("c".to_owned(), LogValue::String("ok".into()))])),
   };
   assert_eq!(render_json(&multi_msg), r#"{"sn":7,"ts":200,"type":"warn","level":1,"name":"api","msg":"code 503 false null","a":-3,"b":null,"c":"ok"}"#);
 }
@@ -1614,7 +1615,7 @@ fn render_json_filters_reserved_top_level_keys_without_duplicates() {
     level: LoggerLevel::Warn.as_u8(),
     args: vec!["login failed".into()],
     fiber: None,
-    bindings: BTreeMap::from([
+    bindings: Arc::new(BTreeMap::from([
       ("env".to_owned(), LogValue::from("prod")),
       ("level".to_owned(), LogValue::Uint(0)),
       ("msg".to_owned(), LogValue::from("spoofed-msg")),
@@ -1623,7 +1624,7 @@ fn render_json_filters_reserved_top_level_keys_without_duplicates() {
       ("sn".to_owned(), LogValue::Uint(999_999)),
       ("ts".to_owned(), LogValue::Uint(1)),
       ("type".to_owned(), LogValue::from("error")),
-    ]),
+    ])),
   };
 
   let json_line = render_json(&msg);
@@ -1805,7 +1806,7 @@ fn file_exporter_restart_continuity_and_sibling_preservation_edge_cases() {
     level: LoggerLevel::Info.as_u8(),
     args: vec![text.into()],
     fiber: None,
-    bindings: BTreeMap::new(),
+    bindings: Arc::new(BTreeMap::new()),
   };
 
   // Run 1: create .1 and .2 with max_files(2).
@@ -1858,4 +1859,244 @@ fn temp_dir_guard_cleans_up_on_drop_and_panic() {
   assert!(res.is_err());
   let created = panic_path.lock().unwrap().clone().expect("path recorded before panic");
   assert!(!created.exists(), "TempDirGuard must remove directory on panic unwind");
+}
+
+#[test]
+fn level_cache_invalidation_across_all_mutators_and_arc_sharing() {
+  let svc = LoggerService::new();
+  if let Some(cid) = svc.console_exporter_id() {
+    svc.remove_exporter(cid);
+  }
+  svc.refresh_env_log_filter_from(|_| None);
+
+  let mut logger = svc.logger("svc:cache").child([("env".to_owned(), LogValue::from("prod"))]);
+
+  // Prime cache with no exporters and positive buffer_cap (default Info).
+  assert!(logger.is_enabled(LoggerLevel::Info.as_u8()));
+  assert!(!logger.is_enabled(LoggerLevel::Debug.as_u8()));
+
+  // 1. set_buffer_size transition: >0 -> 0 -> >0 invalidates cached level.
+  svc.set_buffer_size(0);
+  assert!(!logger.is_enabled(LoggerLevel::Error.as_u8()));
+  let sn_before = svc.sequence_number();
+  logger.error(vec!["suppressed-zero-buf".into()]);
+  assert_eq!(svc.sequence_number(), sn_before);
+
+  svc.set_buffer_size(16);
+  assert!(logger.is_enabled(LoggerLevel::Info.as_u8()));
+  assert!(!logger.is_enabled(LoggerLevel::Debug.as_u8()));
+
+  // 2. register_exporter / remove_exporter invalidates cached level.
+  let trace_rec = Arc::new(RecordingExporter::new(ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8())));
+  let trace_id = svc.register_exporter(trace_rec.clone());
+  assert!(logger.is_enabled(LoggerLevel::Trace.as_u8()));
+  logger.trace(vec!["accepted-trace".into()]);
+  assert_eq!(trace_rec.records.lock().unwrap().len(), 1);
+
+  // Verify Arc pointer sharing for name and bindings when no per-call extra_fields exist.
+  logger.trace(vec!["accepted-trace-2".into()]);
+  {
+    let records = trace_rec.records.lock().unwrap();
+    assert_eq!(records.len(), 2);
+    assert!(Arc::ptr_eq(&records[0].name, &records[1].name), "consecutive Message.name must share Arc<str>");
+    assert!(Arc::ptr_eq(&records[0].bindings, &logger.bindings), "Message.bindings must share Arc with Logger.bindings when no extra_fields");
+    assert!(Arc::ptr_eq(&records[0].bindings, &records[1].bindings));
+  }
+  logger.trace_fields(vec!["with-extra".into()], [("req", LogValue::from("r-1"))]);
+  {
+    let records = trace_rec.records.lock().unwrap();
+    assert_eq!(records.len(), 3);
+    assert!(Arc::ptr_eq(&records[2].name, &records[0].name));
+    assert!(!Arc::ptr_eq(&records[2].bindings, &logger.bindings));
+    assert_eq!(records[2].bindings.get("req"), Some(&LogValue::from("r-1")));
+    assert_eq!(records[2].bindings.get("env"), Some(&LogValue::from("prod")));
+  }
+
+  // Direct public field mutation `logger.name = ...` (used by cordis-cli) must not hit stale cache or stale name.
+  {
+    let mut renamed = logger.clone();
+    renamed.name = "renamed:plugin".to_owned();
+    renamed.trace(vec!["renamed-msg".into()]);
+    let records = trace_rec.records.lock().unwrap();
+    assert_eq!(records.last().unwrap().name.as_ref(), "renamed:plugin");
+  }
+
+  assert!(svc.remove_exporter(trace_id));
+  assert!(!logger.is_enabled(LoggerLevel::Trace.as_u8()));
+  assert!(logger.is_enabled(LoggerLevel::Info.as_u8()));
+
+  // 3. refresh_env_log_filter_from invalidates cached level.
+  svc.refresh_env_log_filter_from(|k| (k == "CORDIS_LOG_LEVEL").then(|| "svc=debug".to_owned()));
+  assert!(logger.is_enabled(LoggerLevel::Debug.as_u8()));
+  assert!(!logger.is_enabled(LoggerLevel::Trace.as_u8()));
+
+  svc.refresh_env_log_filter_from(|k| (k == "CORDIS_LOG_LEVEL").then(|| "off".to_owned()));
+  assert!(!logger.is_enabled(LoggerLevel::Error.as_u8()));
+
+  svc.refresh_env_log_filter_from(|_| None);
+  assert!(logger.is_enabled(LoggerLevel::Info.as_u8()));
+
+  // 4. Direct public field mutation `logger.level = ...` invalidates cached level immediately.
+  logger.level = Some(LoggerLevel::Trace.as_u8());
+  assert!(logger.is_enabled(LoggerLevel::Trace.as_u8()));
+  logger.level = Some(LoggerLevel::Error.as_u8());
+  assert!(logger.is_enabled(LoggerLevel::Error.as_u8()));
+  assert!(!logger.is_enabled(LoggerLevel::Warn.as_u8()));
+  logger.level = Some(LoggerLevel::Off.as_u8());
+  assert!(!logger.is_enabled(LoggerLevel::Error.as_u8()));
+  logger.level = None;
+  assert!(logger.is_enabled(LoggerLevel::Info.as_u8()));
+  assert!(!logger.is_enabled(LoggerLevel::Debug.as_u8()));
+}
+
+#[test]
+fn sharded_ring_buffer_ordering_capacities_and_concurrency() {
+  let svc = LoggerService::new();
+  if let Some(cid) = svc.console_exporter_id() {
+    svc.remove_exporter(cid);
+  }
+  svc.refresh_env_log_filter_from(|_| None);
+  let logger = svc.logger("ring");
+
+  for cap in [1usize, 3, 7, 8, 9, 20] {
+    svc.set_buffer_size(0);
+    assert!(svc.buffer_snapshot().is_empty());
+    svc.set_buffer_size(cap);
+    let total = cap + 15;
+    for i in 0..total {
+      logger.info(vec![LogValue::Uint(i as u64)]);
+    }
+    let snap = svc.buffer_snapshot();
+    assert_eq!(snap.len(), cap, "capacity {cap} must retain exactly {cap} newest messages");
+    for w in snap.windows(2) {
+      assert!(w[0].sn < w[1].sn, "snapshot must be strictly ordered by sn");
+    }
+    let first_expected = (total - cap) as u64;
+    assert_eq!(snap[0].args, vec![LogValue::Uint(first_expected)]);
+    assert_eq!(snap[cap - 1].args, vec![LogValue::Uint((total - 1) as u64)]);
+  }
+
+  // Shrinking capacity retains at most the new capacity sorted by sn.
+  svc.set_buffer_size(5);
+  let shrunk = svc.buffer_snapshot();
+  assert_eq!(shrunk.len(), 5);
+  for w in shrunk.windows(2) {
+    assert!(w[0].sn < w[1].sn);
+  }
+
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    svc.set_buffer_size(0);
+    svc.set_buffer_size(64);
+    let mut handles = Vec::new();
+    for t in 0..8u64 {
+      let log = svc.logger(format!("shard-t{t}"));
+      handles.push(std::thread::spawn(move || {
+        for i in 0..100u64 {
+          log.info(vec![LogValue::Uint(t * 1000 + i)]);
+        }
+      }));
+    }
+    for h in handles {
+      h.join().unwrap();
+    }
+    let snap = svc.buffer_snapshot();
+    assert_eq!(snap.len(), 64);
+    for w in snap.windows(2) {
+      assert!(w[0].sn < w[1].sn, "concurrent sharded snapshot must be sorted by sn");
+    }
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn worker_handle_concurrent_enqueue_flush_shutdown_and_last_error() {
+  use std::sync::Barrier;
+
+  struct ToggleFailWriter {
+    fail: Arc<AtomicBool>,
+    writes: Arc<std::sync::atomic::AtomicUsize>,
+  }
+  impl std::io::Write for ToggleFailWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+      if self.fail.load(Ordering::Acquire) {
+        return Err(std::io::Error::other("injected write error"));
+      }
+      self.writes.fetch_add(1, Ordering::Relaxed);
+      Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+      Ok(())
+    }
+  }
+
+  let fail = Arc::new(AtomicBool::new(false));
+  let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+  let exporter = Arc::new(ConsoleExporter::with_writer_and_capacity(
+    ExporterConfig::new().with_default_level(LoggerLevel::Info.as_u8()),
+    ToggleFailWriter { fail: Arc::clone(&fail), writes: Arc::clone(&writes) },
+    256,
+  ));
+
+  // Verify last_error transitions: None -> Some(err) -> None (exercising had_error tracking).
+  let make_warn = |sn: u64| Message {
+    sn,
+    ts: 1_700_000_000_000 + sn,
+    name: Arc::from("worker-test"),
+    kind: LoggerType::Warn,
+    level: LoggerLevel::Warn.as_u8(),
+    args: vec![format!("m-{sn}").into()],
+    fiber: None,
+    bindings: Arc::new(BTreeMap::new()),
+  };
+
+  assert!(exporter.last_error().is_none());
+  fail.store(true, Ordering::Release);
+  exporter.export(&make_warn(1)).expect("enqueue failing record");
+  exporter.flush();
+  assert!(exporter.last_error().as_deref().is_some_and(|e| e.contains("injected write error")), "expected recorded error, got {:?}", exporter.last_error());
+
+  fail.store(false, Ordering::Release);
+  exporter.export(&make_warn(2)).expect("enqueue recovery record");
+  exporter.flush();
+  assert!(exporter.last_error().is_none(), "expected last_error cleared after Ok write, got {:?}", exporter.last_error());
+
+  // Multi-threaded enqueue + concurrent flush without deadlocks or panics.
+  let threads = 8usize;
+  let barrier = Arc::new(Barrier::new(threads + 1));
+  let mut handles = Vec::with_capacity(threads);
+  for t in 0..threads {
+    let exp = Arc::clone(&exporter);
+    let b = Arc::clone(&barrier);
+    handles.push(std::thread::spawn(move || {
+      b.wait();
+      for i in 0..200u64 {
+        let msg = Arc::new(Message {
+          sn: (t as u64) * 1_000 + i + 10,
+          ts: 1_700_000_000_000 + i,
+          name: Arc::from("mt"),
+          kind: LoggerType::Info,
+          level: LoggerLevel::Info.as_u8(),
+          args: vec![LogValue::Uint(i)],
+          fiber: None,
+          bindings: Arc::new(BTreeMap::new()),
+        });
+        exp.export_shared(&msg).expect("lock-free enqueue");
+        if i % 50 == 0 {
+          exp.flush();
+        }
+      }
+    }));
+  }
+  barrier.wait();
+  for _ in 0..5 {
+    exporter.flush();
+  }
+  for h in handles {
+    h.join().unwrap();
+  }
+  exporter.flush();
+  assert!(exporter.last_error().is_none());
+  assert!(writes.load(Ordering::Relaxed) > 0);
+  drop(exporter);
 }

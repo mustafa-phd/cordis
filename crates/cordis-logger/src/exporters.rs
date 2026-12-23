@@ -8,7 +8,7 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Mutex, mpsc};
 #[cfg(not(target_arch = "wasm32"))]
@@ -35,7 +35,8 @@ enum WorkerCmd {
 
 #[cfg(not(target_arch = "wasm32"))]
 struct WorkerHandle {
-  tx: Mutex<Option<mpsc::SyncSender<WorkerCmd>>>,
+  tx: Option<mpsc::SyncSender<WorkerCmd>>,
+  closed: AtomicBool,
   worker: Mutex<Option<JoinHandle<()>>>,
   pending_dropped: Arc<AtomicU64>,
   total_dropped: Arc<AtomicU64>,
@@ -59,12 +60,14 @@ impl WorkerHandle {
     let worker_err = Arc::clone(&last_error);
 
     let handle = thread::Builder::new().name(thread_name.to_owned()).spawn(move || {
-      let report_drops = |sink: &mut S, on_record: &mut FRecord, worker_err: &Arc<Mutex<Option<String>>>| {
+      let mut had_error = false;
+      let report_drops = |sink: &mut S, on_record: &mut FRecord, worker_err: &Arc<Mutex<Option<String>>>, had_error: &mut bool| {
         let dropped = worker_pending.swap(0, Ordering::AcqRel);
         if dropped > 0 {
           let notice = dropped_notice_message(dropped);
           if let Err(err) = on_record(sink, &notice) {
             *lock(worker_err) = Some(err);
+            *had_error = true;
           }
         }
       };
@@ -72,39 +75,56 @@ impl WorkerHandle {
       while let Ok(cmd) = rx.recv() {
         match cmd {
           WorkerCmd::Record(msg) => {
-            report_drops(&mut sink, &mut on_record, &worker_err);
+            report_drops(&mut sink, &mut on_record, &worker_err, &mut had_error);
             match on_record(&mut sink, &msg) {
-              Ok(()) => *lock(&worker_err) = None,
-              Err(err) => *lock(&worker_err) = Some(err),
+              Ok(()) => {
+                if had_error {
+                  *lock(&worker_err) = None;
+                  had_error = false;
+                }
+              }
+              Err(err) => {
+                *lock(&worker_err) = Some(err);
+                had_error = true;
+              }
             }
           }
           WorkerCmd::Flush(ack) => {
-            report_drops(&mut sink, &mut on_record, &worker_err);
+            report_drops(&mut sink, &mut on_record, &worker_err, &mut had_error);
             on_flush(&mut sink);
             let _ = ack.send(());
           }
           WorkerCmd::Shutdown(ack) => {
-            report_drops(&mut sink, &mut on_record, &worker_err);
+            report_drops(&mut sink, &mut on_record, &worker_err, &mut had_error);
             on_flush(&mut sink);
             let _ = ack.send(());
             break;
           }
         }
       }
-      report_drops(&mut sink, &mut on_record, &worker_err);
+      report_drops(&mut sink, &mut on_record, &worker_err, &mut had_error);
       on_flush(&mut sink);
     })?;
 
-    Ok(Self { tx: Mutex::new(Some(tx)), worker: Mutex::new(Some(handle)), pending_dropped, total_dropped, last_error })
+    Ok(Self { tx: Some(tx), closed: AtomicBool::new(false), worker: Mutex::new(Some(handle)), pending_dropped, total_dropped, last_error })
   }
 
   fn disconnected(err: String) -> Self {
-    Self { tx: Mutex::new(None), worker: Mutex::new(None), pending_dropped: Arc::new(AtomicU64::new(0)), total_dropped: Arc::new(AtomicU64::new(0)), last_error: Arc::new(Mutex::new(Some(err))) }
+    Self {
+      tx: None,
+      closed: AtomicBool::new(true),
+      worker: Mutex::new(None),
+      pending_dropped: Arc::new(AtomicU64::new(0)),
+      total_dropped: Arc::new(AtomicU64::new(0)),
+      last_error: Arc::new(Mutex::new(Some(err))),
+    }
   }
 
   fn enqueue(&self, msg: Arc<Message>) -> Result<(), String> {
-    let guard = lock(&self.tx);
-    let Some(tx) = guard.as_ref() else {
+    if self.closed.load(Ordering::Acquire) {
+      return Err("logger worker unavailable".to_owned());
+    }
+    let Some(tx) = self.tx.as_ref() else {
       return Err("logger worker unavailable".to_owned());
     };
     match tx.try_send(WorkerCmd::Record(msg)) {
@@ -119,23 +139,26 @@ impl WorkerHandle {
   }
 
   fn flush(&self) {
-    let tx = lock(&self.tx).clone();
-    if let Some(tx) = tx {
-      let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
-      if tx.send(WorkerCmd::Flush(ack_tx)).is_ok() {
-        let _ = ack_rx.recv();
-      }
+    if self.closed.load(Ordering::Acquire) {
+      return;
+    }
+    let Some(tx) = self.tx.as_ref() else {
+      return;
+    };
+    let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
+    if tx.send(WorkerCmd::Flush(ack_tx)).is_ok() {
+      let _ = ack_rx.recv();
     }
   }
 
   fn shutdown(&self) {
-    let tx = lock(&self.tx).take();
-    if let Some(tx) = tx {
+    if !self.closed.swap(true, Ordering::AcqRel)
+      && let Some(tx) = self.tx.as_ref()
+    {
       let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
       if tx.send(WorkerCmd::Shutdown(ack_tx)).is_ok() {
         let _ = ack_rx.recv();
       }
-      drop(tx);
     }
     if let Some(handle) = lock(&self.worker).take() {
       let _ = handle.join();
@@ -168,7 +191,7 @@ fn dropped_notice_message(dropped: u64) -> Message {
     level: LoggerLevel::Warn.as_u8(),
     args: vec![LogValue::String(format!("dropped {dropped} log records due to full queue"))],
     fiber: None,
-    bindings: BTreeMap::from([("dropped".to_owned(), LogValue::Uint(dropped))]),
+    bindings: Arc::new(BTreeMap::from([("dropped".to_owned(), LogValue::Uint(dropped))])),
   }
 }
 
