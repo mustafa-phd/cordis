@@ -17,11 +17,10 @@ use cordis_fs::fs::Fs;
 async fn local_fs_symlink_policy_blocks_all_escape_vectors() {
   use std::os::unix::fs::symlink;
 
-  let unique = format!("cordis-fs-symlink-policy-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
-  let raw_root = std::env::temp_dir().join(unique);
-  std::fs::create_dir_all(raw_root.join("allowed")).unwrap();
-  std::fs::create_dir_all(raw_root.join("secret")).unwrap();
-  let root = std::fs::canonicalize(&raw_root).unwrap();
+  let dir = crate::temp_dir::TempDir::new("symlink-policy");
+  let root = dir.path();
+  std::fs::create_dir_all(root.join("allowed")).unwrap();
+  std::fs::create_dir_all(root.join("secret")).unwrap();
 
   let allowed_dir = root.join("allowed");
   let secret_dir = root.join("secret");
@@ -106,8 +105,6 @@ async fn local_fs_symlink_policy_blocks_all_escape_vectors() {
 
   // 14. Removing a symlink entry located inside allowed dir is permitted.
   scoped.remove(allowed_url.join("internal_link").unwrap(), RemoveOptions::default()).await.unwrap();
-
-  let _ = std::fs::remove_dir_all(&root);
 }
 
 #[cfg(all(feature = "local", unix))]
@@ -117,11 +114,10 @@ async fn local_fs_watch_policy_blocks_preexisting_and_dynamic_symlink_escapes() 
   use std::sync::Mutex;
   use std::time::Duration;
 
-  let unique = format!("cordis-fs-watch-symlink-policy-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
-  let raw_root = std::env::temp_dir().join(unique);
-  std::fs::create_dir_all(raw_root.join("allowed/sub")).unwrap();
-  std::fs::create_dir_all(raw_root.join("secret")).unwrap();
-  let root = std::fs::canonicalize(&raw_root).unwrap();
+  let dir = crate::temp_dir::TempDir::new("watch-symlink-policy");
+  let root = dir.path();
+  std::fs::create_dir_all(root.join("allowed/sub")).unwrap();
+  std::fs::create_dir_all(root.join("secret")).unwrap();
 
   let allowed_dir = root.join("allowed");
   let internal_sub = allowed_dir.join("sub");
@@ -210,8 +206,6 @@ async fn local_fs_watch_policy_blocks_preexisting_and_dynamic_symlink_escapes() 
       "out-of-policy watch event leaked: {ev:?}"
     );
   }
-
-  let _ = std::fs::remove_dir_all(&root);
 }
 
 #[cfg(all(feature = "local", unix))]
@@ -221,10 +215,9 @@ async fn local_fs_watch_dynamic_in_policy_directory_symlink() {
   use std::sync::Mutex;
   use std::time::Duration;
 
-  let unique = format!("cordis-fs-watch-dyn-symlink-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
-  let raw_root = std::env::temp_dir().join(unique);
-  std::fs::create_dir_all(raw_root.join("allowed/sub")).unwrap();
-  let root = std::fs::canonicalize(&raw_root).unwrap();
+  let dir = crate::temp_dir::TempDir::new("watch-dyn-symlink");
+  let root = dir.path();
+  std::fs::create_dir_all(root.join("allowed/sub")).unwrap();
 
   let allowed_dir = root.join("allowed");
   let internal_sub = allowed_dir.join("sub");
@@ -270,7 +263,6 @@ async fn local_fs_watch_dynamic_in_policy_directory_symlink() {
   .unwrap_or_else(|_| panic!("timed out waiting for /dyn_link/via_dyn.txt event, got: {recorded:?}"));
 
   watcher.dispose();
-  let _ = std::fs::remove_dir_all(&root);
 }
 
 #[cfg(all(feature = "local", unix))]
@@ -280,10 +272,9 @@ async fn local_fs_watch_symlink_removal_stops_alias_fanout() {
   use std::sync::Mutex;
   use std::time::Duration;
 
-  let unique = format!("cordis-fs-watch-remove-symlink-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
-  let raw_root = std::env::temp_dir().join(unique);
-  std::fs::create_dir_all(raw_root.join("allowed/sub")).unwrap();
-  let root = std::fs::canonicalize(&raw_root).unwrap();
+  let dir = crate::temp_dir::TempDir::new("watch-remove-symlink");
+  let root = dir.path();
+  std::fs::create_dir_all(root.join("allowed/sub")).unwrap();
 
   let allowed_dir = root.join("allowed");
   let internal_sub = allowed_dir.join("sub");
@@ -367,8 +358,6 @@ async fn local_fs_watch_symlink_removal_stops_alias_fanout() {
   for ev in &post_remove {
     assert!(!ev.url.as_str().contains("/removable_link/after_remove.txt"), "stale symlink alias leaked event after removal: {ev:?}");
   }
-
-  let _ = std::fs::remove_dir_all(&root);
 }
 
 #[cfg(all(feature = "local", unix))]
@@ -378,11 +367,10 @@ async fn local_fs_watch_symlink_cycles_do_not_hang_or_loop() {
   use std::sync::Mutex;
   use std::time::Duration;
 
-  let unique = format!("cordis-fs-watch-symlink-cycles-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
-  let raw_root = std::env::temp_dir().join(unique);
-  std::fs::create_dir_all(raw_root.join("allowed/a")).unwrap();
-  std::fs::create_dir_all(raw_root.join("allowed/b")).unwrap();
-  let root = std::fs::canonicalize(&raw_root).unwrap();
+  let dir = crate::temp_dir::TempDir::new("watch-symlink-cycles");
+  let root = dir.path();
+  std::fs::create_dir_all(root.join("allowed/a")).unwrap();
+  std::fs::create_dir_all(root.join("allowed/b")).unwrap();
 
   let allowed_dir = root.join("allowed");
   let dir_a = allowed_dir.join("a");
@@ -452,8 +440,6 @@ async fn local_fs_watch_symlink_cycles_do_not_hang_or_loop() {
     let url_str = ev.url.as_str();
     assert!(!url_str.contains("/self_loop/") && !url_str.contains("/parent_loop/"), "ancestor cycle symlink should not fan out events: {ev:?}");
   }
-
-  let _ = std::fs::remove_dir_all(&root);
 }
 
 #[cfg(all(feature = "local", unix))]
@@ -461,11 +447,10 @@ async fn local_fs_watch_symlink_cycles_do_not_hang_or_loop() {
 async fn local_fs_resolve_and_stat_respects_follow_and_policy() {
   use std::os::unix::fs::symlink;
 
-  let unique = format!("cordis-fs-resolve-and-stat-policy-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
-  let raw_root = std::env::temp_dir().join(unique);
-  std::fs::create_dir_all(raw_root.join("allowed")).unwrap();
-  std::fs::create_dir_all(raw_root.join("secret")).unwrap();
-  let root = std::fs::canonicalize(&raw_root).unwrap();
+  let dir = crate::temp_dir::TempDir::new("resolve-and-stat-policy");
+  let root = dir.path();
+  std::fs::create_dir_all(root.join("allowed")).unwrap();
+  std::fs::create_dir_all(root.join("secret")).unwrap();
 
   let allowed_dir = root.join("allowed");
   let secret_dir = root.join("secret");
@@ -507,8 +492,6 @@ async fn local_fs_resolve_and_stat_respects_follow_and_policy() {
   // Trailing slash forces follow_leaf: true, so a symlink to a denied directory is denied even with follow: false.
   let err = scoped.resolve_and_stat(allowed_url.join("dir_escape/").unwrap(), StatOptions { follow: false }).await.unwrap_err();
   assert_eq!(err.code, FsErrorCode::InterceptDenied);
-
-  let _ = std::fs::remove_dir_all(&root);
 }
 
 #[tokio::test]

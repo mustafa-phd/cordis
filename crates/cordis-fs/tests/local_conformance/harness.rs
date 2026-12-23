@@ -1,45 +1,29 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::conformance::{ConformanceCapabilities, ConformanceConditional, ConformanceFixture, ConformanceHarness};
 use cordis_fs::local::LocalFs;
 use cordis_fs::{BoxFuture, Fs};
 use url::Url;
 
-static DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-pub struct TempDir {
-  path: PathBuf,
-}
+pub struct TempDir(crate::temp_dir::TempDir);
 
 impl TempDir {
   pub fn new(prefix: &str) -> Self {
-    let id = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let path = std::env::temp_dir().join(format!("cordis-fs-local-{prefix}-{pid}-{id}"));
-    let _ = std::fs::remove_dir_all(&path);
-    std::fs::create_dir_all(&path).expect("create temp test dir");
-    Self { path }
+    Self(crate::temp_dir::TempDir::new(prefix))
   }
 
   pub fn path(&self) -> &Path {
-    &self.path
+    self.0.path()
   }
 
   pub fn url(&self, rel: &str) -> Url {
-    let mut base = Url::from_directory_path(&self.path).expect("dir URL");
+    let mut base = Url::from_directory_path(self.path()).expect("dir URL");
     if rel.is_empty() {
       return base;
     }
     base = base.join(rel).expect("join rel URL");
     base
-  }
-}
-
-impl Drop for TempDir {
-  fn drop(&mut self) {
-    let _ = std::fs::remove_dir_all(&self.path);
   }
 }
 

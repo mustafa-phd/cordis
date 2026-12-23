@@ -78,13 +78,15 @@ async fn memory_remove_and_rename_large_nested_subtree_o1_accounting() {
 
   mem.populate("memory://test/", &root_map).unwrap();
 
-  // At exact 2,111 entry limit, adding 1 more entry must be rejected.
+  // At exact 2,111 entry limit, writing 1 more file or creating 1 more dir must be rejected.
+  assert_eq!(mem.write(mem_url("/overflow.bin"), bytes_stream(b"x".to_vec()), TransferOptions::default()).await.unwrap_err().code, FsErrorCode::Unknown);
   assert_eq!(mem.mkdir(mem_url("/overflow"), false).await.unwrap_err().code, FsErrorCode::Unknown);
 
   // Rename entire large subtree -> totals must remain exact (still at 2,111 limit).
   mem.rename(mem_url("/tree"), mem_url("/moved")).await.unwrap();
   assert_eq!(mem.stat(mem_url("/tree"), false).await.unwrap_err().code, FsErrorCode::NotFound);
   assert_eq!(mem.stat(mem_url("/moved/b-00/s-00/f-00.bin"), false).await.unwrap().size, 128);
+  assert_eq!(mem.write(mem_url("/overflow.bin"), bytes_stream(b"x".to_vec()), TransferOptions::default()).await.unwrap_err().code, FsErrorCode::Unknown);
   assert_eq!(mem.mkdir(mem_url("/overflow"), false).await.unwrap_err().code, FsErrorCode::Unknown);
 
   // Move one branch out to top-level -> totals still exact (2,111).

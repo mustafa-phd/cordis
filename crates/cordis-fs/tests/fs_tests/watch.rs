@@ -37,24 +37,13 @@ fn watch_invokes_returned_disposer_when_closed_before_attach() {
 }
 
 #[cfg(feature = "local")]
-fn make_temp_watch_dir(label: &str) -> std::path::PathBuf {
-  use std::sync::atomic::AtomicU64;
-  static COUNTER: AtomicU64 = AtomicU64::new(1);
-  let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-  let dir = std::env::temp_dir().join(format!("cordis-fs-watch-{label}-{}-{id}", std::process::id()));
-  let _ = std::fs::remove_dir_all(&dir);
-  std::fs::create_dir_all(&dir).unwrap();
-  std::fs::canonicalize(&dir).unwrap()
-}
-
-#[cfg(feature = "local")]
 #[test]
 fn dropping_local_fs_watcher_without_dispose_removes_registry_entry_sync() {
-  let dir = make_temp_watch_dir("drop-sync");
+  let dir = crate::temp_dir::TempDir::new("watch-drop-sync");
   let fs = Fs::new();
   let _guard = fs.mount("file:", Arc::new(cordis_fs::LocalFs::new())).unwrap();
 
-  let url = url::Url::from_directory_path(&dir).unwrap();
+  let url = url::Url::from_directory_path(dir.path()).unwrap();
   let watcher = fs.watch(url, WatchOptions::default()).unwrap();
   let weak = Arc::downgrade(&watcher);
 
@@ -62,8 +51,6 @@ fn dropping_local_fs_watcher_without_dispose_removes_registry_entry_sync() {
   drop(watcher);
 
   assert!(weak.upgrade().is_none(), "Watcher Arc should be released immediately on drop (no Arc cycle)");
-
-  let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(feature = "local")]
@@ -72,11 +59,11 @@ async fn dropping_local_fs_watcher_without_dispose_stops_task_and_removes_entry_
   use std::sync::Mutex;
   use std::time::{Duration, Instant};
 
-  let dir = make_temp_watch_dir("drop-async");
+  let dir = crate::temp_dir::TempDir::new("watch-drop-async");
   let fs = Fs::new();
   let _guard = fs.mount("file:", Arc::new(cordis_fs::LocalFs::new())).unwrap();
 
-  let url = url::Url::from_directory_path(&dir).unwrap();
+  let url = url::Url::from_directory_path(dir.path()).unwrap();
   let watcher = fs.watch(url, WatchOptions::default()).unwrap();
   let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
   let ready_cell = Arc::new(Mutex::new(Some(ready_tx)));
@@ -100,6 +87,4 @@ async fn dropping_local_fs_watcher_without_dispose_stops_task_and_removes_entry_
   }
 
   assert!(weak.upgrade().is_none(), "Watcher Arc should be released on drop under Tokio runtime");
-
-  let _ = std::fs::remove_dir_all(&dir);
 }

@@ -2,8 +2,7 @@
 #![cfg(all(feature = "local", not(target_arch = "wasm32")))]
 
 use std::collections::HashSet;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,14 +11,9 @@ use cordis_fs::local::watcher::watch_path;
 use cordis_fs::{Fs, FsErrorCode, FsIntercept, FsPermissionSet, WatchEvent, WatchFilter, WatchOptions, Watcher};
 use url::Url;
 
-fn make_temp_dir(label: &str) -> PathBuf {
-  static COUNTER: AtomicU64 = AtomicU64::new(1);
-  let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-  let dir = std::env::temp_dir().join(format!("cordis-watcher-pub-{label}-{}-{id}", std::process::id()));
-  let _ = std::fs::remove_dir_all(&dir);
-  std::fs::create_dir_all(&dir).unwrap();
-  std::fs::canonicalize(&dir).unwrap()
-}
+#[path = "common/temp_dir.rs"]
+mod temp_dir;
+use temp_dir::TempDir;
 
 #[test]
 fn watch_path_missing_target_returns_not_found_with_url() {
@@ -40,11 +34,12 @@ fn watch_path_missing_target_returns_not_found_with_url() {
 
 #[tokio::test]
 async fn watch_path_emits_ready_and_filters_events() {
-  let root = make_temp_dir("ready-filter");
+  let root_dir = TempDir::new("watcher-pub-ready-filter");
+  let root = root_dir.path();
   std::fs::create_dir_all(root.join("src")).unwrap();
   std::fs::create_dir_all(root.join("ignored")).unwrap();
 
-  let url = Url::from_directory_path(&root).unwrap();
+  let url = Url::from_directory_path(root).unwrap();
   let watcher = Arc::new(Watcher::new(url, WatchOptions { filter: Some(WatchFilter::Patterns(vec!["**".to_owned(), "!ignored".to_owned()])), debounce_ms: Some(25) }));
 
   let events = Arc::new(Mutex::new(Vec::<WatchEvent>::new()));
@@ -59,7 +54,7 @@ async fn watch_path_emits_ready_and_filters_events() {
     }
   });
 
-  let dispose = watch_path(Arc::clone(&watcher), root.clone()).unwrap();
+  let dispose = watch_path(Arc::clone(&watcher), root.to_path_buf()).unwrap();
   assert!(watcher.is_ready());
 
   std::fs::write(root.join("ignored/skip.txt"), b"skip").unwrap();
@@ -73,7 +68,6 @@ async fn watch_path_emits_ready_and_filters_events() {
 
   watcher.dispose();
   dispose();
-  let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -81,8 +75,10 @@ fn watch_async_keeps_single_worker_tokio_responsive_with_policy() {
   let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
 
   rt.block_on(async {
-    let root = make_temp_dir("watch-async-jitter");
-    let denied = make_temp_dir("watch-async-denied");
+    let root_dir = TempDir::new("watcher-pub-watch-async-jitter");
+    let denied_dir = TempDir::new("watcher-pub-watch-async-denied");
+    let root = root_dir.path();
+    let denied = denied_dir.path();
     let mut dirs = Vec::new();
     for i in 0..30usize {
       let sub = root.join(format!("proj_{i:02}"));
@@ -94,11 +90,11 @@ fn watch_async_keeps_single_worker_tokio_responsive_with_policy() {
 
     let base_fs = Fs::new();
     base_fs.mount("file:", Arc::new(LocalFs::new())).unwrap().detach();
-    let root_url = Url::from_directory_path(&root).unwrap();
+    let root_url = Url::from_directory_path(root).unwrap();
     let fs = base_fs.with_intercept(FsIntercept::allow(root_url.as_str(), FsPermissionSet::ALL)).unwrap();
 
     // Out-of-policy watch_async must fail with InterceptDenied.
-    let denied_url = Url::from_directory_path(&denied).unwrap();
+    let denied_url = Url::from_directory_path(denied).unwrap();
     let err = match fs.watch_async(denied_url, WatchOptions::default()).await {
       Ok(w) => {
         w.dispose();
@@ -158,15 +154,14 @@ fn watch_async_keeps_single_worker_tokio_responsive_with_policy() {
     for w in watchers {
       w.dispose();
     }
-    let _ = std::fs::remove_dir_all(&root);
-    let _ = std::fs::remove_dir_all(&denied);
   });
 }
 
 #[tokio::test]
 async fn watch_path_burst_event_delivery_ordering_and_batching() {
-  let root = make_temp_dir("burst-batch");
-  let url = Url::from_directory_path(&root).unwrap();
+  let root_dir = TempDir::new("watcher-pub-burst-batch");
+  let root = root_dir.path();
+  let url = Url::from_directory_path(root).unwrap();
   let watcher = Arc::new(Watcher::new(url, WatchOptions { filter: None, debounce_ms: Some(30) }));
 
   let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<WatchEvent>();
@@ -174,7 +169,7 @@ async fn watch_path_burst_event_delivery_ordering_and_batching() {
     let _ = ev_tx.send(ev);
   });
 
-  let dispose = watch_path(Arc::clone(&watcher), root.clone()).unwrap();
+  let dispose = watch_path(Arc::clone(&watcher), root.to_path_buf()).unwrap();
   assert!(watcher.is_ready());
 
   // Rapid writes to a single file should coalesce under debounce.
@@ -215,17 +210,17 @@ async fn watch_path_burst_event_delivery_ordering_and_batching() {
 
   watcher.dispose();
   dispose();
-  let _ = std::fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
 async fn watch_path_dispose_completes_promptly_during_burst_activity() {
-  let root = make_temp_dir("dispose-burst");
+  let root_dir = TempDir::new("watcher-pub-dispose-burst");
+  let root = root_dir.path();
   for i in 0..100usize {
     std::fs::create_dir_all(root.join(format!("sub_{i:03}"))).unwrap();
   }
 
-  let url = Url::from_directory_path(&root).unwrap();
+  let url = Url::from_directory_path(root).unwrap();
   let watcher = Arc::new(Watcher::new(url, WatchOptions { filter: None, debounce_ms: Some(150) }));
 
   let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<WatchEvent>();
@@ -234,7 +229,7 @@ async fn watch_path_dispose_completes_promptly_during_burst_activity() {
     let _ = ev_tx.send(ev);
   });
 
-  let dispose = watch_path(Arc::clone(&watcher), root.clone()).unwrap();
+  let dispose = watch_path(Arc::clone(&watcher), root.to_path_buf()).unwrap();
 
   for i in 0..100usize {
     std::fs::write(root.join(format!("sub_{i:03}/item.txt")), b"burst").unwrap();
@@ -252,7 +247,6 @@ async fn watch_path_dispose_completes_promptly_during_burst_activity() {
   std::fs::write(root.join("after_dispose.txt"), b"ignored").unwrap();
   let leaked = tokio::time::timeout(Duration::from_millis(220), ev_rx.recv()).await;
   assert!(leaked.is_err(), "expected zero events emitted after disposal, got {leaked:?}");
-  let _ = std::fs::remove_dir_all(&root);
 }
 
 #[cfg(unix)]
@@ -282,25 +276,28 @@ async fn assert_no_event_matching(rx: &mut tokio::sync::mpsc::UnboundedReceiver<
 async fn watch_path_symlink_enforces_root_containment_for_external_nested_symlinks() {
   use std::os::unix::fs::symlink;
 
-  let root = make_temp_dir("symlink-contain-root");
-  let ext = make_temp_dir("symlink-contain-ext");
-  let ext_nested = make_temp_dir("symlink-contain-nested");
+  let root_dir = TempDir::new("watcher-pub-symlink-contain-root");
+  let ext_dir = TempDir::new("watcher-pub-symlink-contain-ext");
+  let ext_nested_dir = TempDir::new("watcher-pub-symlink-contain-nested");
+  let root = root_dir.path();
+  let ext = ext_dir.path();
+  let ext_nested = ext_nested_dir.path();
 
-  symlink(&ext, root.join("link_ext")).unwrap();
+  symlink(ext, root.join("link_ext")).unwrap();
 
-  let root_url = Url::from_directory_path(&root).unwrap();
-  let ext_url = Url::from_directory_path(&ext).unwrap();
+  let root_url = Url::from_directory_path(root).unwrap();
+  let ext_url = Url::from_directory_path(ext).unwrap();
   let watcher = Arc::new(Watcher::new(root_url.clone(), WatchOptions { filter: None, debounce_ms: Some(15) }));
   let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<WatchEvent>();
   let _unsub = watcher.on_event(move |ev| {
     let _ = ev_tx.send(ev);
   });
-  let dispose = watch_path(Arc::clone(&watcher), root.clone()).unwrap();
+  let dispose = watch_path(Arc::clone(&watcher), root.to_path_buf()).unwrap();
 
   // Create a directory symlink inside the external target pointing to ext_nested.
   // Because this symlink is outside `root`, it must NOT be registered as a root alias
   // and must NOT emit out-of-root URLs.
-  symlink(&ext_nested, ext.join("inner_link")).unwrap();
+  symlink(ext_nested, ext.join("inner_link")).unwrap();
   tokio::time::sleep(Duration::from_millis(80)).await;
   std::fs::write(ext_nested.join("secret.txt"), b"hidden").unwrap();
 
@@ -314,9 +311,6 @@ async fn watch_path_symlink_enforces_root_containment_for_external_nested_symlin
 
   watcher.dispose();
   dispose();
-  let _ = std::fs::remove_dir_all(&root);
-  let _ = std::fs::remove_dir_all(&ext);
-  let _ = std::fs::remove_dir_all(&ext_nested);
 }
 
 #[cfg(unix)]
@@ -324,18 +318,20 @@ async fn watch_path_symlink_enforces_root_containment_for_external_nested_symlin
 async fn watch_path_symlink_retarget_to_ancestor_cleans_up_old_external_watch() {
   use std::os::unix::fs::symlink;
 
-  let root = make_temp_dir("symlink-cycle-root");
-  let ext = make_temp_dir("symlink-cycle-ext");
+  let root_dir = TempDir::new("watcher-pub-symlink-cycle-root");
+  let ext_dir = TempDir::new("watcher-pub-symlink-cycle-ext");
+  let root = root_dir.path();
+  let ext = ext_dir.path();
   let link_path = root.join("alias");
-  symlink(&ext, &link_path).unwrap();
+  symlink(ext, &link_path).unwrap();
 
-  let root_url = Url::from_directory_path(&root).unwrap();
+  let root_url = Url::from_directory_path(root).unwrap();
   let watcher = Arc::new(Watcher::new(root_url, WatchOptions { filter: None, debounce_ms: Some(15) }));
   let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<WatchEvent>();
   let _unsub = watcher.on_event(move |ev| {
     let _ = ev_tx.send(ev);
   });
-  let dispose = watch_path(Arc::clone(&watcher), root.clone()).unwrap();
+  let dispose = watch_path(Arc::clone(&watcher), root.to_path_buf()).unwrap();
 
   // Confirm initial external alias works.
   std::fs::write(ext.join("before.txt"), b"1").unwrap();
@@ -343,7 +339,7 @@ async fn watch_path_symlink_retarget_to_ancestor_cleans_up_old_external_watch() 
 
   // Atomically retarget `alias` to `root` (an ancestor cycle).
   let tmp_link = root.join("alias_tmp_swap");
-  symlink(&root, &tmp_link).unwrap();
+  symlink(root, &tmp_link).unwrap();
   std::fs::rename(&tmp_link, &link_path).unwrap();
   tokio::time::sleep(Duration::from_millis(120)).await;
   while ev_rx.try_recv().is_ok() {}
@@ -354,8 +350,6 @@ async fn watch_path_symlink_retarget_to_ancestor_cleans_up_old_external_watch() 
 
   watcher.dispose();
   dispose();
-  let _ = std::fs::remove_dir_all(&root);
-  let _ = std::fs::remove_dir_all(&ext);
 }
 
 #[cfg(unix)]
@@ -363,20 +357,23 @@ async fn watch_path_symlink_retarget_to_ancestor_cleans_up_old_external_watch() 
 async fn watch_path_directory_rename_out_cleans_up_nested_symlink_watches() {
   use std::os::unix::fs::symlink;
 
-  let root = make_temp_dir("symlink-rename-out-root");
-  let outside = make_temp_dir("symlink-rename-out-outside");
-  let ext = make_temp_dir("symlink-rename-out-ext");
+  let root_dir = TempDir::new("watcher-pub-symlink-rename-out-root");
+  let outside_dir = TempDir::new("watcher-pub-symlink-rename-out-outside");
+  let ext_dir = TempDir::new("watcher-pub-symlink-rename-out-ext");
+  let root = root_dir.path();
+  let outside = outside_dir.path();
+  let ext = ext_dir.path();
   let container = root.join("container");
   std::fs::create_dir_all(&container).unwrap();
-  symlink(&ext, container.join("ext_link")).unwrap();
+  symlink(ext, container.join("ext_link")).unwrap();
 
-  let root_url = Url::from_directory_path(&root).unwrap();
+  let root_url = Url::from_directory_path(root).unwrap();
   let watcher = Arc::new(Watcher::new(root_url, WatchOptions { filter: None, debounce_ms: Some(15) }));
   let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<WatchEvent>();
   let _unsub = watcher.on_event(move |ev| {
     let _ = ev_tx.send(ev);
   });
-  let dispose = watch_path(Arc::clone(&watcher), root.clone()).unwrap();
+  let dispose = watch_path(Arc::clone(&watcher), root.to_path_buf()).unwrap();
 
   // Confirm initial nested external alias works.
   std::fs::write(ext.join("before_move.txt"), b"1").unwrap();
@@ -393,9 +390,6 @@ async fn watch_path_directory_rename_out_cleans_up_nested_symlink_watches() {
 
   watcher.dispose();
   dispose();
-  let _ = std::fs::remove_dir_all(&root);
-  let _ = std::fs::remove_dir_all(&outside);
-  let _ = std::fs::remove_dir_all(&ext);
 }
 
 #[cfg(unix)]
@@ -403,23 +397,25 @@ async fn watch_path_directory_rename_out_cleans_up_nested_symlink_watches() {
 async fn watch_path_overlapping_external_targets_preserve_remaining_watches() {
   use std::os::unix::fs::symlink;
 
-  let root = make_temp_dir("symlink-overlap-root");
-  let ext_parent = make_temp_dir("symlink-overlap-ext");
+  let root_dir = TempDir::new("watcher-pub-symlink-overlap-root");
+  let ext_parent_dir = TempDir::new("watcher-pub-symlink-overlap-ext");
+  let root = root_dir.path();
+  let ext_parent = ext_parent_dir.path();
   let ext_child = ext_parent.join("child");
   std::fs::create_dir_all(&ext_child).unwrap();
 
   let parent_link = root.join("link_parent");
   let child_link = root.join("link_child");
-  symlink(&ext_parent, &parent_link).unwrap();
+  symlink(ext_parent, &parent_link).unwrap();
   symlink(&ext_child, &child_link).unwrap();
 
-  let root_url = Url::from_directory_path(&root).unwrap();
+  let root_url = Url::from_directory_path(root).unwrap();
   let watcher = Arc::new(Watcher::new(root_url, WatchOptions { filter: None, debounce_ms: Some(15) }));
   let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<WatchEvent>();
   let _unsub = watcher.on_event(move |ev| {
     let _ = ev_tx.send(ev);
   });
-  let dispose = watch_path(Arc::clone(&watcher), root.clone()).unwrap();
+  let dispose = watch_path(Arc::clone(&watcher), root.to_path_buf()).unwrap();
 
   // Remove the parent link -> child_link must still receive events (re-watched if needed).
   std::fs::remove_file(&parent_link).unwrap();
@@ -430,7 +426,7 @@ async fn watch_path_overlapping_external_targets_preserve_remaining_watches() {
   wait_for_event_suffix(&mut ev_rx, "/link_child/still_watched.txt", Duration::from_secs(3)).await;
 
   // Re-add parent_link, then remove child_link -> parent_link must still watch ext_child.
-  symlink(&ext_parent, &parent_link).unwrap();
+  symlink(ext_parent, &parent_link).unwrap();
   tokio::time::sleep(Duration::from_millis(120)).await;
   std::fs::remove_file(&child_link).unwrap();
   tokio::time::sleep(Duration::from_millis(120)).await;
@@ -441,8 +437,6 @@ async fn watch_path_overlapping_external_targets_preserve_remaining_watches() {
 
   watcher.dispose();
   dispose();
-  let _ = std::fs::remove_dir_all(&root);
-  let _ = std::fs::remove_dir_all(&ext_parent);
 }
 
 #[cfg(unix)]
@@ -450,21 +444,23 @@ async fn watch_path_overlapping_external_targets_preserve_remaining_watches() {
 async fn watch_path_deleted_and_recreated_external_target_rewatches_cleanly() {
   use std::os::unix::fs::symlink;
 
-  let root = make_temp_dir("symlink-recreate-root");
-  let ext_base = make_temp_dir("symlink-recreate-base");
+  let root_dir = TempDir::new("watcher-pub-symlink-recreate-root");
+  let ext_base_dir = TempDir::new("watcher-pub-symlink-recreate-base");
+  let root = root_dir.path();
+  let ext_base = ext_base_dir.path();
   let ext_target = ext_base.join("target");
   std::fs::create_dir_all(&ext_target).unwrap();
 
   let link_path = root.join("ext_link");
   symlink(&ext_target, &link_path).unwrap();
 
-  let root_url = Url::from_directory_path(&root).unwrap();
+  let root_url = Url::from_directory_path(root).unwrap();
   let watcher = Arc::new(Watcher::new(root_url, WatchOptions { filter: None, debounce_ms: Some(15) }));
   let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<WatchEvent>();
   let _unsub = watcher.on_event(move |ev| {
     let _ = ev_tx.send(ev);
   });
-  let dispose = watch_path(Arc::clone(&watcher), root.clone()).unwrap();
+  let dispose = watch_path(Arc::clone(&watcher), root.to_path_buf()).unwrap();
 
   // Confirm initial target works.
   std::fs::write(ext_target.join("v1.txt"), b"v1").unwrap();
@@ -486,6 +482,4 @@ async fn watch_path_deleted_and_recreated_external_target_rewatches_cleanly() {
 
   watcher.dispose();
   dispose();
-  let _ = std::fs::remove_dir_all(&root);
-  let _ = std::fs::remove_dir_all(&ext_base);
 }

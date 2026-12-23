@@ -2,39 +2,19 @@
 #![cfg(all(feature = "local", unix, not(target_arch = "wasm32")))]
 
 use std::os::unix::fs::symlink;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use cordis_fs::local::LocalFs;
 use cordis_fs::{Fs, FsErrorCode, FsIntercept, FsPermissionSet, FsProvider, MountGuard, ReadOptions, TransferOptions, WriteOptions, bytes_stream};
 use url::Url;
 
-static SEC_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-  fn new(prefix: &str) -> Self {
-    let id = SEC_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("cordis-fs-sec-{prefix}-{}-{id}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&path);
-    std::fs::create_dir_all(&path).expect("create temp security dir");
-    Self(path)
-  }
-
-  fn path(&self) -> &Path {
-    &self.0
-  }
-}
-
-impl Drop for TempDir {
-  fn drop(&mut self) {
-    let _ = std::fs::remove_dir_all(&self.0);
-  }
-}
+#[path = "common/temp_dir.rs"]
+mod temp_dir;
+use temp_dir::TempDir;
 
 fn dir_url(path: &Path) -> Url {
   Url::from_directory_path(path).expect("dir url")
