@@ -834,3 +834,53 @@ async fn enforces_vm_budget_on_async_pending_segments_and_buffered_slot_snapshot
   let streamed = collect_stream(render_stream(&fb_tpl, &HashMap::new(), &ok_ctx).unwrap()).await;
   assert!(streamed.contains("0123456789") && streamed.contains("LIVE"));
 }
+
+#[tokio::test]
+async fn scans_script_raw_text_across_html5_escaped_and_double_escaped_comments() {
+  let ctx = RenderContext::new();
+  let p = props([("payload", TemplateValue::from("INJECTED"))]);
+
+  // 1. Double-escaped `<script><!-- <script></script> ... --></script>` stays a single StaticHtml literal without evaluating `{payload}`.
+  let double_escaped = "<script><!-- <script></script> var x = '{payload}'; // --></script>";
+  let tpl = compile(double_escaped);
+  assert_eq!(tpl.ops, vec![IrOp::StaticHtml(double_escaped.to_owned())]);
+  assert_eq!(render_all_modes(&tpl, &p, &ctx).await, double_escaped);
+
+  // Template text after the real outer `</script>` still compiles and renders normally as EscapeContext::Text.
+  let with_trailing = format!("{double_escaped}<p>{{payload}}</p>");
+  assert_eq!(render_all_modes(&compile(&with_trailing), &p, &ctx).await, format!("{double_escaped}<p>INJECTED</p>"));
+
+  // 2. Valid JS containing `{` and `}` after HTML5 script comment sequences compiles and renders without parse errors.
+  for js_case in [
+    "<script><!-- comment --> function f() { return 1; }</script>", "<script><!-- <script>var a = 1;</script> function f() { return 1; } // --></script>",
+    "<script><!-- <script>var a = 1;</script> --> function f() { return 1; }</script>",
+  ] {
+    let js_tpl = compile(js_case);
+    assert_eq!(js_tpl.ops, vec![IrOp::StaticHtml(js_case.to_owned())], "expected single StaticHtml for `{js_case}`");
+    assert_eq!(render_all_modes(&js_tpl, &p, &ctx).await, js_case);
+  }
+
+  // Per HTML5 script data escaped state, `</script>` without an inner `<script>` closes the script element.
+  let escaped_close = "<script><!-- comment </script> --><p>{payload}</p>";
+  assert_eq!(render_all_modes(&compile(escaped_close), &p, &ctx).await, "<script><!-- comment </script> --><p>INJECTED</p>");
+
+  // 3. Uppercase and mixed-case `<SCRIPT>` tags with HTML5 script comments scan to the real outer closing tag.
+  for cased_case in ["<SCRIPT><!-- <SCRIPT></SCRIPT> var x = '{payload}'; function f() { return 1; } // --></SCRIPT>", "<ScRiPt><!-- <ScRiPt></sCrIpT> var y = '{payload}'; // --></ScRiPt >"] {
+    let cased_tpl = compile(cased_case);
+    assert_eq!(cased_tpl.ops, vec![IrOp::StaticHtml(cased_case.to_owned())], "expected single StaticHtml for `{cased_case}`");
+    assert_eq!(render_all_modes(&cased_tpl, &p, &ctx).await, cased_case);
+  }
+
+  // 4. Unclosed `<script>` / `<SCRIPT>` ending inside escaped or double-escaped comment states returns an unclosed raw-text Parse error.
+  for unclosed in [
+    "line1\n<script><!-- unclosed escaped comment", "line1\n<script><!-- <script> unclosed double-escaped", "line1\n<script><!-- <script></script> still escaped without close",
+    "line1\n<script><!-- <script></script> var x = '{payload}'; // -->", "line1\n<SCRIPT><!-- <SCRIPT> unclosed upper double-escaped", "line1\n<SCRIPT><!-- <SCRIPT></SCRIPT> // -->",
+    "line1\n<script><!-- <script></script> // --></script",
+  ] {
+    let err = TemplateCompiler::new().compile(unclosed).unwrap_err();
+    assert!(
+      matches!(err, TemplateError::Parse { ref message, span } if span.line == 2 && message.contains("unclosed") && message.contains("raw-text element")),
+      "expected unclosed raw-text Parse error on line 2 for `{unclosed}`, got {err:?}",
+    );
+  }
+}
