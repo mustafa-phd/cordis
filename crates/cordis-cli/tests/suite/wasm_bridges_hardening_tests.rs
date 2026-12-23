@@ -7,9 +7,9 @@ use cordis_package_wasm::{KvListKeysPrefixRequest, KvListKeysRequest, KvListKeys
 #[tokio::test]
 async fn kv_list_keys_and_prefix_enforce_caller_max_payload_bytes() {
   let store = KvStore::new();
-  store.set("cache".into(), "alpha:1".into(), b"v1".to_vec(), None); // 7 bytes
-  store.set("cache".into(), "alpha:2".into(), b"v2".to_vec(), None); // 7 bytes (alpha total = 14)
-  store.set("cache".into(), "beta:1".into(), b"v3".to_vec(), None); // 6 bytes (all total = 20)
+  store.set("cache".into(), "alpha:1".into(), b"v1".to_vec(), None).unwrap(); // 7 bytes
+  store.set("cache".into(), "alpha:2".into(), b"v2".to_vec(), None).unwrap(); // 7 bytes (alpha total = 14)
+  store.set("cache".into(), "beta:1".into(), b"v3".to_vec(), None).unwrap(); // 6 bytes (all total = 20)
 
   // Direct KvStore::list_keys_bounded checks.
   assert_eq!(store.list_keys_bounded("cache", None, 20).expect("exact 20-byte budget succeeds"), vec!["alpha:1", "alpha:2", "beta:1"]);
@@ -165,7 +165,7 @@ async fn kv_bridge_rejects_overflow_ttl_and_preserves_zero_ttl() {
 
   let store = KvStore::new();
   // Direct KvStore::set must never panic even on u64::MAX.
-  store.set("cache".into(), "direct-max".into(), b"v".to_vec(), Some(u64::MAX));
+  store.set("cache".into(), "direct-max".into(), b"v".to_vec(), Some(u64::MAX)).unwrap();
   assert_eq!(store.get("cache", "direct-max"), Some(b"v".to_vec()));
 
   let rpc = kv_rpc_service(store);
@@ -774,11 +774,12 @@ async fn kv_increment_atomic_signed_updates_ttl_overflow_and_capabilities() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cordis_env_reads_dotenv_and_lists_manifest_allowed_keys_when_env_allow_is_empty() {
+async fn cordis_env_fails_closed_when_env_allow_is_empty_and_isolates_process_env() {
   use std::collections::BTreeMap;
   use std::sync::atomic::{AtomicU64, Ordering};
 
   use cordis_cli::config::WorkerConfig;
+  use cordis_cli::wasm_bridges::env_rpc_service_with_keys;
   use cordis_cli::worker::{NativeRuntime, build_logger};
   use cordis_package_wasm::{EnvGetRequest, EnvGetResponse, EnvListResponse, SERVICE_ENV, WasmRpcService};
 
@@ -790,37 +791,533 @@ async fn cordis_env_reads_dotenv_and_lists_manifest_allowed_keys_when_env_allow_
   let cfg_path = dir.join("cordis.yml");
   std::fs::write(&cfg_path, "[]\n").unwrap();
 
-  // Case 1: Empty --env-allow still backs cordis:env with live_env (.env) and lists manifest-allowed keys.
+  // Direct env_rpc_service_with_keys with empty host allowlist must fail closed.
+  let direct_env = env_rpc_service_with_keys(HashSet::new(), |_| Some("leaked".into()), || vec!["DOTENV_ONLY_KEY".into()]);
+  let manifest_allowed: Arc<HashSet<String>> = Arc::new(["DOTENV_ONLY_KEY".to_string(), "PATH".to_string()].into_iter().collect());
+  let plugin = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &WasmResourceLimits::default()).with_allowed_env(Arc::clone(&manifest_allowed));
+  let direct_err = direct_env.call_with_context(&plugin, "get", encode_postcard(&EnvGetRequest { key: "DOTENV_ONLY_KEY".into() }).unwrap()).await.expect_err("empty allowlist must deny get");
+  assert!(direct_err.contains("not in host allowlist"), "unexpected error: {direct_err}");
+  let direct_list: EnvListResponse = decode_postcard(&direct_env.call_with_context(&plugin, "list_keys", vec![]).await.expect("list_keys")).unwrap();
+  assert!(direct_list.keys.is_empty(), "empty host allowlist must return empty list_keys");
+
+  // Case 1: Empty --env-allow fails closed in NativeRuntime even when manifest allows keys.
   let cfg = WorkerConfig { base_url: Some(dir.to_string_lossy().into_owned()), path: cfg_path.to_string_lossy().into_owned(), ..WorkerConfig::default() };
   let logger_svc = build_logger(&cfg).expect("build_logger");
   let penv = BTreeMap::new();
   let rt = NativeRuntime::boot_with_env(&cfg, &logger_svc.logger("cordis"), Some(&penv)).await.expect("boot runtime");
   let env_svc = rt.ctx().service_named::<WasmRpcService>(SERVICE_ENV).expect("cordis:env service");
 
-  let manifest_allowed: Arc<HashSet<String>> = Arc::new(["DOTENV_ONLY_KEY".to_string()].into_iter().collect());
-  let plugin = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &WasmResourceLimits::default()).with_allowed_env(manifest_allowed);
-
-  let get_raw = env_svc.call_with_context(&plugin, "get", encode_postcard(&EnvGetRequest { key: "DOTENV_ONLY_KEY".into() }).unwrap()).await.expect("get dotenv key");
-  let get_resp: EnvGetResponse = decode_postcard(&get_raw).unwrap();
-  assert_eq!(get_resp.value.as_deref(), Some("from-dotenv"));
+  let get_err = env_svc.call_with_context(&plugin, "get", encode_postcard(&EnvGetRequest { key: "DOTENV_ONLY_KEY".into() }).unwrap()).await.expect_err("empty env_allow must deny get");
+  assert!(get_err.contains("not in host allowlist"), "unexpected error: {get_err}");
 
   let list_raw = env_svc.call_with_context(&plugin, "list_keys", vec![]).await.expect("list_keys with empty env_allow");
   let list_resp: EnvListResponse = decode_postcard(&list_raw).unwrap();
-  assert_eq!(list_resp.keys, vec!["DOTENV_ONLY_KEY"]);
+  assert!(list_resp.keys.is_empty(), "empty env_allow must list no keys, got: {:?}", list_resp.keys);
 
   rt.shutdown(None).await;
 
-  // Case 2: Non-empty --env-allow intersects with manifest-allowed keys.
+  // Case 2: Non-empty --env-allow intersects with manifest-allowed keys and reads through live_env
+  // without leaking raw host process env variables like PATH.
   let mut cfg2 = WorkerConfig { base_url: Some(dir.to_string_lossy().into_owned()), path: cfg_path.to_string_lossy().into_owned(), ..WorkerConfig::default() };
-  cfg2.env_allow = vec!["DOTENV_ONLY_KEY".into(), "EXTRA_HOST_KEY".into()];
+  cfg2.env_allow = vec!["DOTENV_ONLY_KEY".into(), "EXTRA_HOST_KEY".into(), "PATH".into()];
   let rt2 = NativeRuntime::boot_with_env(&cfg2, &logger_svc.logger("cordis"), Some(&penv)).await.expect("boot runtime 2");
   let env_svc2 = rt2.ctx().service_named::<WasmRpcService>(SERVICE_ENV).expect("cordis:env service 2");
-  let manifest_allowed2: Arc<HashSet<String>> = Arc::new(["DOTENV_ONLY_KEY".to_string(), "SECRET_KEY".to_string()].into_iter().collect());
+  let manifest_allowed2: Arc<HashSet<String>> = Arc::new(["DOTENV_ONLY_KEY".to_string(), "SECRET_KEY".to_string(), "PATH".to_string()].into_iter().collect());
   let plugin2 = WasmRpcCallerContext::for_plugin(2, Arc::new(HashSet::new()), &WasmResourceLimits::default()).with_allowed_env(manifest_allowed2);
+
+  let get_dotenv: EnvGetResponse =
+    decode_postcard(&env_svc2.call_with_context(&plugin2, "get", encode_postcard(&EnvGetRequest { key: "DOTENV_ONLY_KEY".into() }).unwrap()).await.expect("get dotenv key")).unwrap();
+  assert_eq!(get_dotenv.value.as_deref(), Some("from-dotenv"));
+
+  let get_path: EnvGetResponse =
+    decode_postcard(&env_svc2.call_with_context(&plugin2, "get", encode_postcard(&EnvGetRequest { key: "PATH".into() }).unwrap()).await.expect("get isolated PATH")).unwrap();
+  assert_eq!(get_path.value, None, "raw host process PATH must not leak through isolated initial_env");
+
   let list_raw2 = env_svc2.call_with_context(&plugin2, "list_keys", vec![]).await.expect("list_keys with env_allow");
   let list_resp2: EnvListResponse = decode_postcard(&list_raw2).unwrap();
-  assert_eq!(list_resp2.keys, vec!["DOTENV_ONLY_KEY"]);
+  assert_eq!(list_resp2.keys, vec!["DOTENV_ONLY_KEY", "PATH"]);
 
   rt2.shutdown(None).await;
   let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn kv_store_enforces_quotas_byte_accounting_and_compacts_expiry_heap() {
+  use cordis_package_wasm::{KvSetRequest, KvSetWithTtlRequest};
+
+  // 1. Per-store and global key-count quotas.
+  let store = KvStore::new().with_max_keys_per_store(2).with_max_total_keys(3);
+  store.set("s1".into(), "k1".into(), b"v1".to_vec(), None).unwrap();
+  store.set("s1".into(), "k2".into(), b"v2".to_vec(), None).unwrap();
+  let err_store_keys = store.set("s1".into(), "k3".into(), b"v3".to_vec(), None).expect_err("per-store key limit must reject 3rd key");
+  assert!(err_store_keys.contains("key limit exceeded"), "got: {err_store_keys}");
+  // Overwriting an existing key in s1 is allowed.
+  store.set("s1".into(), "k1".into(), b"v1-updated".to_vec(), None).unwrap();
+  // Second store can insert 1 key (total = 3), then global key limit rejects 4th.
+  store.set("s2".into(), "k1".into(), b"v1".to_vec(), None).unwrap();
+  let err_total_keys = store.set("s2".into(), "k2".into(), b"v2".to_vec(), None).expect_err("global key limit must reject 4th key");
+  assert!(err_total_keys.contains("global key limit exceeded"), "got: {err_total_keys}");
+
+  // 2. Per-store and global byte quotas + accurate accounting on overwrite, increment, delete, and expiry.
+  let bstore = KvStore::new().with_max_bytes_per_store(20).with_max_total_bytes(30);
+  // "a" (1) + "123456789" (9) = 10 bytes.
+  bstore.set("s1".into(), "a".into(), b"123456789".to_vec(), None).unwrap();
+  assert_eq!(bstore.store_bytes("s1"), 10);
+  assert_eq!(bstore.total_bytes(), 10);
+  // Overwrite shrinking to "a" (1) + "9" (1) = 2 bytes.
+  bstore.set("s1".into(), "a".into(), b"9".to_vec(), None).unwrap();
+  assert_eq!(bstore.store_bytes("s1"), 2);
+  assert_eq!(bstore.total_bytes(), 2);
+  // Increment "9" -> "10": "a" (1) + "10" (2) = 3 bytes.
+  assert_eq!(bstore.increment("s1".into(), "a".into(), 1, None).unwrap(), 10);
+  assert_eq!(bstore.store_bytes("s1"), 3);
+  assert_eq!(bstore.total_bytes(), 3);
+  // Adding 18 bytes in s1 would make 21 > 20 -> rejected cleanly without corrupting accounting.
+  let err_store_bytes = bstore.set("s1".into(), "b".into(), vec![b'x'; 17], None).expect_err("per-store byte limit must reject");
+  assert!(err_store_bytes.contains("byte limit exceeded"), "got: {err_store_bytes}");
+  assert_eq!(bstore.store_bytes("s1"), 3);
+  assert_eq!(bstore.total_keys(), 1);
+  // Adding 17 bytes in s1 succeeds (3 + 17 = 20).
+  bstore.set("s1".into(), "b".into(), vec![b'x'; 16], None).unwrap();
+  assert_eq!(bstore.store_bytes("s1"), 20);
+  // Global byte limit is 30, so s2 can only take 10 bytes, not 11.
+  let err_total_bytes = bstore.set("s2".into(), "c".into(), vec![b'y'; 10], None).expect_err("global byte limit must reject");
+  assert!(err_total_bytes.contains("global byte limit exceeded"), "got: {err_total_bytes}");
+  // Delete frees bytes accurately.
+  assert!(bstore.delete("s1", "b"));
+  assert_eq!(bstore.store_bytes("s1"), 3);
+  assert_eq!(bstore.total_bytes(), 3);
+  // Zero-TTL entry is purged and releases bytes/keys on next access.
+  bstore.set("s1".into(), "ephem".into(), b"12345".to_vec(), Some(0)).unwrap();
+  assert_eq!(bstore.get("s1", "ephem"), None);
+  assert_eq!(bstore.store_bytes("s1"), 3);
+  assert_eq!(bstore.total_keys(), 1);
+
+  // 3. RPC layer propagates KvStore quota errors.
+  let rpc = kv_rpc_service(KvStore::new().with_max_keys_per_store(1));
+  let allowed_kv: Arc<HashSet<String>> = Arc::new(["cache".to_string()].into_iter().collect());
+  let caller = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &WasmResourceLimits::default()).with_allowed_kv_stores(allowed_kv);
+  rpc.call_with_context(&caller, "set", encode_postcard(&KvSetRequest { store: "cache".into(), key: "k1".into(), value: b"v1".to_vec() }).unwrap()).await.expect("first key");
+  let rpc_err = rpc
+    .call_with_context(&caller, "set_with_ttl", encode_postcard(&KvSetWithTtlRequest { store: "cache".into(), key: "k2".into(), value: b"v2".to_vec(), ttl_ms: 10_000 }).unwrap())
+    .await
+    .expect_err("second key must hit per-store key quota");
+  assert!(rpc_err.contains("key limit exceeded"), "got: {rpc_err}");
+
+  // 4. Repeated set_with_ttl overwrites on the same key must keep expiry_heap bounded via compaction.
+  let ttl_store = KvStore::new();
+  for i in 0..500u32 {
+    ttl_store.set("cache".into(), "hot-key".into(), i.to_le_bytes().to_vec(), Some(60_000)).unwrap();
+  }
+  assert_eq!(ttl_store.total_keys(), 1);
+  assert!(ttl_store.expiry_heap_len() <= 64, "expiry_heap grew unboundedly: {}", ttl_store.expiry_heap_len());
+}
+
+#[cfg(all(feature = "server", feature = "http"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_bridge_enforces_quotas_fiber_disposal_and_inbound_body_cap() {
+  use cordis_cli::wasm_bridges::{ServerRouteRegistry, WasmHttpBridge, server_rpc_service};
+  use cordis_core::{Component, Context, FiberOptions, FiberSnapshot, Inject};
+  use cordis_http::{Http, HttpConfig};
+  use cordis_package_wasm::{HttpResponseEnvelope, RegisterRouteRequest, SERVICE_SERVER, WasmPluginConfig, WasmPluginLoader, WasmTrustPolicy};
+  use cordis_server::{Server, ServerConfig};
+
+  // 1. Per-plugin and global route quotas + fiber disposal cleanup (both regular and streaming routes).
+  let registry = ServerRouteRegistry::new().with_max_global_routes(3);
+  let rpc = server_rpc_service(registry.clone());
+  let limits = WasmResourceLimits { max_routes_per_plugin: 2, ..WasmResourceLimits::default() };
+
+  let fiber_a = Context::new();
+  let plugin_a = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &limits).with_context(fiber_a.clone());
+  let fiber_b = Context::new();
+  let plugin_b = WasmRpcCallerContext::for_plugin(2, Arc::new(HashSet::new()), &limits).with_context(fiber_b.clone());
+
+  rpc.call_with_context(&plugin_a, "register_route", encode_postcard(&RegisterRouteRequest { method: "GET".into(), path: "/a1".into(), event_name: "ev_a1".into() }).unwrap()).await.expect("a1");
+  rpc
+    .call_with_context(&plugin_a, "register_streaming_route", encode_postcard(&RegisterRouteRequest { method: "GET".into(), path: "/a2".into(), event_name: "ev_a2".into() }).unwrap())
+    .await
+    .expect("a2");
+  // Per-plugin quota = 2 blocks 3rd route for plugin A.
+  let per_plugin_err = rpc
+    .call_with_context(&plugin_a, "register_route", encode_postcard(&RegisterRouteRequest { method: "GET".into(), path: "/a3".into(), event_name: "ev_a3".into() }).unwrap())
+    .await
+    .expect_err("plugin A exceeds per-plugin route quota");
+  assert!(per_plugin_err.contains("routes per plugin"), "got: {per_plugin_err}");
+
+  // Plugin B registers 1 route (global = 3), then 2nd hits global route quota = 3.
+  rpc.call_with_context(&plugin_b, "register_route", encode_postcard(&RegisterRouteRequest { method: "GET".into(), path: "/b1".into(), event_name: "ev_b1".into() }).unwrap()).await.expect("b1");
+  let global_err = rpc
+    .call_with_context(&plugin_b, "register_streaming_route", encode_postcard(&RegisterRouteRequest { method: "GET".into(), path: "/b2".into(), event_name: "ev_b2".into() }).unwrap())
+    .await
+    .expect_err("global route quota must block 4th route");
+  assert!(global_err.contains("global route limit exceeded"), "got: {global_err}");
+  assert_eq!(registry.route_count(), 3);
+
+  // Disposing plugin A's fiber removes both its regular and streaming routes immediately.
+  fiber_a.fiber().dispose().await.expect("dispose fiber_a");
+  assert_eq!(registry.route_count(), 1);
+  // Plugin B can now register another route within the freed global quota.
+  rpc
+    .call_with_context(&plugin_b, "register_route", encode_postcard(&RegisterRouteRequest { method: "GET".into(), path: "/b2".into(), event_name: "ev_b2".into() }).unwrap())
+    .await
+    .expect("b2 after fiber_a disposal");
+  assert_eq!(registry.route_count(), 2);
+  fiber_b.fiber().dispose().await.expect("dispose fiber_b");
+  assert_eq!(registry.route_count(), 0);
+
+  // 2. End-to-end inbound body size cap (413 Payload Too Large) and no stale re-mount after disposal.
+  fn wat_bytes(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 3);
+    for b in bytes {
+      use std::fmt::Write;
+      let _ = write!(s, "\\{b:02x}");
+    }
+    s
+  }
+  let reg_payload = encode_postcard(&RegisterRouteRequest { method: "POST".into(), path: "/echo".into(), event_name: "on_echo".into() }).unwrap();
+  let ok_resp = encode_postcard(&HttpResponseEnvelope { status: 200, status_text: "OK".into(), headers: vec![], body: b"ok".to_vec() }).unwrap();
+  let wat = format!(
+    r#"
+(component
+  (import "cordis:plugin/host@1.0.0" (instance $host
+    (export "call" (func $call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
+  ))
+  (core module $mem_mod
+    (memory (export "memory") 1)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (local $ptr i32)
+      (local $mask i32)
+      (local.set $mask (i32.sub (local.get 2) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get 3)))
+      (local.get $ptr)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $mem))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+  (alias export $host "call" (func $host_call))
+  (core func $host_call_lower (canon lower (func $host_call) (memory $mem) (realloc $realloc)))
+  (core module $impl_mod
+    (import "env" "memory" (memory 1))
+    (import "host" "call" (func $call (param i32 i32 i32 i32 i32 i32 i32)))
+    (data (i32.const 512) "server")
+    (data (i32.const 520) "register_route")
+    (data (i32.const 1024) "{reg_hex}")
+    (data (i32.const 2048) "{resp_hex}")
+    (func (export "apply") (param i32 i32) (result i32)
+      (call $call (i32.const 512) (i32.const 6) (i32.const 520) (i32.const 14) (i32.const 1024) (i32.const {reg_len}) (i32.const 128))
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 2048))
+      (i32.store (i32.const 264) (i32.const {resp_len}))
+      (i32.const 256)
+    )
+    (func (export "dispose"))
+  )
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance (export "memory" (memory $mem))))
+    (with "host" (instance (export "call" (func $host_call_lower))))
+  ))
+  (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $impl_inst "apply") (memory $mem) (realloc $realloc)))
+  (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $impl_inst "on-event") (memory $mem) (realloc $realloc)))
+  (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $impl_inst "on-call") (memory $mem) (realloc $realloc)))
+  (func $dispose (canon lift (core func $impl_inst "dispose") (memory $mem) (realloc $realloc)))
+  (instance $g (export "apply" (func $apply)) (export "on-event" (func $on_event)) (export "on-call" (func $on_call)) (export "dispose" (func $dispose)))
+  (export "cordis:plugin/guest@1.0.0" (instance $g))
+)
+"#,
+    reg_hex = wat_bytes(&reg_payload),
+    reg_len = reg_payload.len(),
+    resp_hex = wat_bytes(&ok_resp),
+    resp_len = ok_resp.len(),
+  );
+  let wasm = wat::parse_str(&wat).expect("valid echo route WAT");
+
+  let ctx = Context::new();
+  let server = Server::start(&ctx, ServerConfig { host: "127.0.0.1".into(), port: 0, ..ServerConfig::default() }).await.expect("start server");
+  let base_url = server.public_url();
+  let live_reg = ServerRouteRegistry::new();
+  live_reg.attach_http_bridge(WasmHttpBridge::new(server.clone())).expect("attach bridge");
+  let _guard = ctx.provide_named(SERVICE_SERVER, Arc::new(server_rpc_service(live_reg.clone()))).expect("provide server rpc");
+
+  let tight_limits = WasmResourceLimits { max_payload_bytes: 256, ..WasmResourceLimits::default() };
+  let loader = WasmPluginLoader::new(tight_limits).expect("loader").with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let compiled = loader.compile_bytes_async("echo-plugin", wasm).await.expect("compile");
+  let comp: Component = loader.into_component(compiled, Inject::from_names([SERVICE_SERVER]));
+  let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).expect("mount");
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+  assert_eq!(live_reg.route_count(), 1);
+
+  let http = Http::register(&ctx, HttpConfig::default()).expect("http");
+  // Within 256-byte cap -> 200 OK.
+  let ok = http.post(format!("{base_url}/echo")).body(vec![b'a'; 16]).allow_loopback(true).block_private_ips(false).send().await.expect("small POST");
+  assert_eq!(ok.status, 200);
+  // Exceeding 256-byte cap -> 413 Payload Too Large.
+  let big = http.post(format!("{base_url}/echo")).body(vec![b'a'; 512]).allow_loopback(true).block_private_ips(false).send().await.expect("oversized POST");
+  assert_eq!(big.status, 413, "oversized inbound body must be rejected with 413");
+
+  // Disposing plugin fiber removes the route so re-attaching does not re-mount dead routes.
+  fiber.dispose().await.expect("dispose plugin");
+  assert_eq!(live_reg.route_count(), 0);
+  live_reg.attach_http_bridge(WasmHttpBridge::new(server.clone())).expect("re-attach bridge");
+  let gone = http.post(format!("{base_url}/echo")).body(b"hi".to_vec()).allow_loopback(true).block_private_ips(false).send().await.expect("POST after dispose");
+  assert_eq!(gone.status, 404, "disposed plugin route must not remain mounted or be re-mounted");
+
+  live_reg.detach_http_bridge();
+  let _ = server.close().await;
+}
+
+#[cfg(feature = "ssr")]
+#[tokio::test]
+async fn ssr_bridge_reload_clears_disposed_slot_provider_without_shadowing() {
+  use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
+  use cordis_core::Context;
+  use cordis_package_wasm::{RegisterSlotProviderRequest, SlotProviderSource};
+
+  let bridge = SsrBridge::new();
+  let rpc = ssr_rpc_service(bridge.clone());
+  let limits = WasmResourceLimits { max_head_hooks_per_plugin: 1, ..WasmResourceLimits::default() };
+
+  // v1 registers a high-priority (1) slot provider on fiber 1.
+  let fiber_v1 = Context::new();
+  let caller_v1 = WasmRpcCallerContext::for_plugin(50, Arc::new(HashSet::new()), &limits).with_context(fiber_v1.clone());
+  rpc
+    .call_with_context(
+      &caller_v1,
+      "register_slot_provider",
+      encode_postcard(&RegisterSlotProviderRequest { slot_name: "hero".into(), source: SlotProviderSource::Text("v1-stale".into()), priority: 1 }).unwrap(),
+    )
+    .await
+    .expect("v1 slot");
+  assert_eq!(bridge.render_slot("hero", &[]).await.as_deref(), Some("v1-stale"));
+
+  // Dispose v1 fiber (simulating HMR unload) and register v2 with lower priority (10).
+  fiber_v1.fiber().dispose().await.expect("dispose v1");
+  let fiber_v2 = Context::new();
+  let caller_v2 = WasmRpcCallerContext::for_plugin(50, Arc::new(HashSet::new()), &limits).with_context(fiber_v2.clone());
+  rpc
+    .call_with_context(
+      &caller_v2,
+      "register_slot_provider",
+      encode_postcard(&RegisterSlotProviderRequest { slot_name: "hero".into(), source: SlotProviderSource::Text("v2-fresh".into()), priority: 10 }).unwrap(),
+    )
+    .await
+    .expect("v2 slot after v1 disposal");
+  assert_eq!(bridge.render_slot("hero", &[]).await.as_deref(), Some("v2-fresh"), "reloaded plugin must not be shadowed by disposed slot provider");
+
+  fiber_v2.fiber().dispose().await.expect("dispose v2");
+  assert_eq!(bridge.slot_provider_count(), 0);
+}
+
+#[cfg(feature = "timer")]
+#[tokio::test]
+async fn timer_bridge_disposal_and_paused_named_timeout_cleanup_deterministic() {
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  use std::time::Duration;
+
+  use cordis_cli::wasm_bridges::timer_rpc_service;
+  use cordis_core::{Context, EventOptions};
+  use cordis_package_wasm::{
+    ConflictPolicy, ListNamedTimersResponse, NamedTimerKind, NamedTimerRequest, PauseNamedTimerResponse, ScheduleCronRequest, ScheduleNamedTimerRequest, ScheduleTimerRequest, WasmEvent,
+  };
+
+  let root = Context::new();
+  let fired = Arc::new(AtomicUsize::new(0));
+  let fired_c = Arc::clone(&fired);
+  let _sub = root
+    .events()
+    .on::<WasmEvent, _>(
+      move |_| {
+        fired_c.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .expect("subscribe WasmEvent");
+
+  let svc = timer_rpc_service(root.clone());
+  let allowed: Arc<HashSet<String>> = Arc::new(["app/tick".to_string()].into_iter().collect());
+  let limits = WasmResourceLimits { max_active_timers: 3, min_timer_interval_ms: 10, ..WasmResourceLimits::default() };
+
+  // 1. Fiber disposal cleans up anonymous timeout, anonymous cron, and named timer,
+  //    preventing zombie events and allowing immediate name reclaim on reload.
+  let fiber1 = Context::new();
+  let plugin1 = WasmRpcCallerContext::for_plugin(10, Arc::clone(&allowed), &limits).with_context(fiber1.clone());
+  svc
+    .call_with_context(&plugin1, "schedule", encode_postcard(&ScheduleTimerRequest { delay_ms: 25, repeat: false, event_name: "app/tick".into(), payload: vec![] }).unwrap())
+    .await
+    .expect("anon timeout");
+  svc
+    .call_with_context(
+      &plugin1,
+      "schedule_cron",
+      encode_postcard(&ScheduleCronRequest { expression: "* * * * * *".into(), utc_offset_secs: 0, event_name: "app/tick".into(), payload: vec![] }).unwrap(),
+    )
+    .await
+    .expect("anon cron");
+  svc
+    .call_with_context(
+      &plugin1,
+      "schedule_named",
+      encode_postcard(&ScheduleNamedTimerRequest {
+        name: "reload-job".into(),
+        kind: NamedTimerKind::Interval { delay_ms: 25 },
+        policy: ConflictPolicy::Reject,
+        event_name: "app/tick".into(),
+        payload: vec![],
+      })
+      .unwrap(),
+    )
+    .await
+    .expect("named interval");
+
+  fiber1.fiber().dispose().await.expect("dispose fiber1");
+  tokio::time::sleep(Duration::from_millis(60)).await;
+  assert_eq!(fired.load(Ordering::SeqCst), 0, "disposed plugin timers must not emit zombie events");
+  let list_after_dispose: ListNamedTimersResponse = decode_postcard(&svc.call_with_context(&WasmRpcCallerContext::host(), "list_named", vec![]).await.unwrap()).unwrap();
+  assert!(list_after_dispose.timers.is_empty(), "named timers must be cleaned up on fiber disposal");
+
+  // Reloaded fiber immediately reclaims the same timer name with ConflictPolicy::Reject.
+  let fiber2 = Context::new();
+  let plugin2 = WasmRpcCallerContext::for_plugin(10, Arc::clone(&allowed), &limits).with_context(fiber2.clone());
+  svc
+    .call_with_context(
+      &plugin2,
+      "schedule_named",
+      encode_postcard(&ScheduleNamedTimerRequest {
+        name: "reload-job".into(),
+        kind: NamedTimerKind::Interval { delay_ms: 5_000 },
+        policy: ConflictPolicy::Reject,
+        event_name: "app/tick".into(),
+        payload: vec![],
+      })
+      .unwrap(),
+    )
+    .await
+    .expect("reloaded fiber must immediately reclaim named timer");
+  fiber2.fiber().dispose().await.expect("dispose fiber2");
+
+  // 2. Paused named timeout reaching its deadline frees bridge handle, active quota slot, and name ownership.
+  let tight_limits = WasmResourceLimits { max_active_timers: 1, min_timer_interval_ms: 10, ..WasmResourceLimits::default() };
+  let plugin_a = WasmRpcCallerContext::for_plugin(20, Arc::clone(&allowed), &tight_limits);
+  let plugin_b = WasmRpcCallerContext::for_plugin(21, Arc::clone(&allowed), &tight_limits);
+
+  svc
+    .call_with_context(
+      &plugin_a,
+      "schedule_named",
+      encode_postcard(&ScheduleNamedTimerRequest {
+        name: "paused-oneshot".into(),
+        kind: NamedTimerKind::Timeout { delay_ms: 40 },
+        policy: ConflictPolicy::Reject,
+        event_name: "app/tick".into(),
+        payload: vec![],
+      })
+      .unwrap(),
+    )
+    .await
+    .expect("schedule paused-oneshot");
+
+  let pause_resp: PauseNamedTimerResponse =
+    decode_postcard(&svc.call_with_context(&plugin_a, "pause_named", encode_postcard(&NamedTimerRequest { name: "paused-oneshot".into() }).unwrap()).await.unwrap()).unwrap();
+  assert!(pause_resp.paused);
+
+  // While pending, plugin_a is at quota = 1 and cannot schedule another timer.
+  assert!(
+    svc.call_with_context(&plugin_a, "schedule", encode_postcard(&ScheduleTimerRequest { delay_ms: 1_000, repeat: false, event_name: "app/tick".into(), payload: vec![] }).unwrap()).await.is_err()
+  );
+
+  // Wait deterministically for the paused timeout deadline to pass and release bridge state.
+  tokio::time::timeout(Duration::from_secs(2), async {
+    loop {
+      let list: ListNamedTimersResponse = decode_postcard(&svc.call_with_context(&WasmRpcCallerContext::host(), "list_named", vec![]).await.unwrap()).unwrap();
+      if list.timers.is_empty() {
+        break;
+      }
+      tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+  })
+  .await
+  .expect("paused named timeout must be removed after deadline");
+
+  // Callback was skipped (zero events), and handle/quota/name ownership are all released.
+  assert_eq!(fired.load(Ordering::SeqCst), 0, "paused timeout must not emit event");
+
+  // Plugin A's quota slot is freed.
+  svc
+    .call_with_context(&plugin_a, "schedule", encode_postcard(&ScheduleTimerRequest { delay_ms: 5_000, repeat: false, event_name: "app/tick".into(), payload: vec![] }).unwrap())
+    .await
+    .expect("plugin A quota must be freed after paused timeout deadline");
+
+  // Plugin B can now claim the released name.
+  svc
+    .call_with_context(
+      &plugin_b,
+      "schedule_named",
+      encode_postcard(&ScheduleNamedTimerRequest {
+        name: "paused-oneshot".into(),
+        kind: NamedTimerKind::Timeout { delay_ms: 5_000 },
+        policy: ConflictPolicy::Reject,
+        event_name: "app/tick".into(),
+        payload: vec![],
+      })
+      .unwrap(),
+    )
+    .await
+    .expect("plugin B must be able to claim released timer name");
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(feature = "http")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_bridge_buffered_request_fails_fast_at_max_payload_bytes() {
+  use std::time::{Duration, Instant};
+
+  use cordis_cli::wasm_bridges::{WasmHttpPolicy, http_client_rpc_service_with_policy};
+  use cordis_core::Context;
+  use cordis_http::{Http, HttpConfig};
+  use cordis_package_wasm::{HttpRpcRequest, OutboundHostMatcher};
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio::net::TcpListener;
+
+  // Server advertises a 1 MiB Content-Length and then stalls without sending the body.
+  // With RequestConfig::max_body_bytes set, buffered http::request must fail fast on headers
+  // instead of waiting for the 5s timeout or buffering up to 64 MiB.
+  let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind oversized listener");
+  let addr = listener.local_addr().unwrap();
+  let server_task = tokio::spawn(async move {
+    if let Ok((mut sock, _)) = listener.accept().await {
+      let mut buf = [0u8; 512];
+      let _ = sock.read(&mut buf).await;
+      let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n").await;
+      tokio::time::sleep(Duration::from_secs(30)).await;
+    }
+  });
+
+  let ctx = Context::new();
+  let http = Arc::new(Http::register(&ctx, HttpConfig::default()).expect("register Http"));
+  let policy = WasmHttpPolicy::default().with_block_private_ips(false).with_allow_loopback(true).with_max_timeout_ms(5_000);
+  let rpc = http_client_rpc_service_with_policy(http, policy);
+
+  let limits = WasmResourceLimits { max_payload_bytes: 1024, ..WasmResourceLimits::default() };
+  let matcher = Arc::new(OutboundHostMatcher::compile([format!("http://{addr}").as_str()]).unwrap());
+  let caller = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &limits).with_allowed_outbound_hosts(matcher);
+
+  let t0 = Instant::now();
+  let req = HttpRpcRequest::get(format!("http://{addr}/huge")).timeout_ms(5_000);
+  let err = rpc.call_with_context(&caller, "request", encode_postcard(&req).unwrap()).await.expect_err("oversized buffered response must fail fast");
+  assert!(err.contains("exceeds maximum allowed"), "unexpected error: {err}");
+  assert!(t0.elapsed() < Duration::from_secs(2), "oversized response should fail fast before timeout, elapsed={:?}", t0.elapsed());
+
+  server_task.abort();
 }

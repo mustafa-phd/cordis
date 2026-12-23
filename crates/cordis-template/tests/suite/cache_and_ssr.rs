@@ -168,7 +168,7 @@ fn watcher_identifies_template_paths() {
 }
 
 #[test]
-fn cache_eviction_path_normalization_compile_error_non_leak_and_component_owner() {
+fn cache_eviction_path_normalization_and_compile_error_non_leak() {
   let mut cache = TemplateCache::new();
 
   // Path normalization across all cache operations.
@@ -191,20 +191,19 @@ fn cache_eviction_path_normalization_compile_error_non_leak_and_component_owner(
   assert!(cache.invalidate_path("broken.cordis").is_empty());
   assert!(cache.remove_path("broken.cordis").is_empty());
 
-  // Component ownership transfer and eviction cleanup.
+  // Bounded eviction on TemplateService removes oldest templates when capacity is exceeded.
   let svc = TemplateService::with_config(TemplateConfig { max_artifacts: 2, ..TemplateConfig::default() });
-  svc.register_component("Badge", "./components/BadgeV1.cordis", "<span>v1</span>", Default::default()).unwrap();
-  assert!(svc.render_context().components.contains_key("Badge"));
+  svc.register_template("./components/BadgeV1.cordis", "<span>v1</span>").unwrap();
+  svc.register_template("components/BadgeV2.cordis", "<span>v2</span>").unwrap();
+  assert!(svc.get_by_path("components/BadgeV1.cordis").is_some());
+  assert!(svc.get_by_path("components/BadgeV2.cordis").is_some());
 
-  // Re-registering Badge at a new path transfers ownership; invalidating old path must NOT drop Badge.
-  svc.register_component("Badge", "components/BadgeV2.cordis", "<span>v2</span>", Default::default()).unwrap();
-  svc.cache().write().unwrap().invalidate_path("components/BadgeV1.cordis");
-  assert!(svc.render_context().components.contains_key("Badge"));
-
-  // Evicting BadgeV2 by filling cache capacity removes Badge from components.
   svc.register_template("p1.cordis", "<p>1</p>").unwrap();
   svc.register_template("p2.cordis", "<p>2</p>").unwrap();
-  assert!(!svc.render_context().components.contains_key("Badge"));
+  assert!(svc.get_by_path("components/BadgeV1.cordis").is_none());
+  assert!(svc.get_by_path("components/BadgeV2.cordis").is_none());
+  assert!(svc.get_by_path("p1.cordis").is_some());
+  assert!(svc.get_by_path("p2.cordis").is_some());
 }
 
 #[cfg(not(target_arch = "wasm32"))]

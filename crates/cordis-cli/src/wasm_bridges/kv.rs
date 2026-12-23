@@ -12,6 +12,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_TTL_MS: u64 = 100 * 365 * 24 * 60 * 60 * 1_000;
+const EXPIRY_HEAP_COMPACT_MIN: usize = 64;
+
+pub const DEFAULT_MAX_KEYS_PER_STORE: usize = 10_000;
+pub const DEFAULT_MAX_TOTAL_KEYS: usize = 100_000;
+pub const DEFAULT_MAX_BYTES_PER_STORE: usize = 16 * 1024 * 1024;
+pub const DEFAULT_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 
 struct KvEntry {
   value: Vec<u8>,
@@ -20,13 +26,49 @@ struct KvEntry {
 }
 
 #[derive(Default)]
+struct StoreBucket {
+  entries: HashMap<String, KvEntry>,
+  bytes: usize,
+}
+
 struct KvInner {
-  stores: HashMap<String, HashMap<String, KvEntry>>,
+  stores: HashMap<String, StoreBucket>,
+  total_keys: usize,
+  total_bytes: usize,
+  live_ttl_entries: usize,
   expiry_heap: BinaryHeap<Reverse<(Instant, u64, String, String)>>,
   next_version: u64,
+  max_keys_per_store: usize,
+  max_total_keys: usize,
+  max_bytes_per_store: usize,
+  max_total_bytes: usize,
+}
+
+impl Default for KvInner {
+  fn default() -> Self {
+    Self {
+      stores: HashMap::new(),
+      total_keys: 0,
+      total_bytes: 0,
+      live_ttl_entries: 0,
+      expiry_heap: BinaryHeap::new(),
+      next_version: 0,
+      max_keys_per_store: DEFAULT_MAX_KEYS_PER_STORE,
+      max_total_keys: DEFAULT_MAX_TOTAL_KEYS,
+      max_bytes_per_store: DEFAULT_MAX_BYTES_PER_STORE,
+      max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
+    }
+  }
 }
 
 impl KvInner {
+  fn maybe_compact_expiry_heap(&mut self) {
+    if self.expiry_heap.len() >= EXPIRY_HEAP_COMPACT_MIN && self.expiry_heap.len() > self.live_ttl_entries.saturating_mul(2) {
+      let stores = &self.stores;
+      self.expiry_heap.retain(|Reverse((_, ver, store, key))| stores.get(store).and_then(|b| b.entries.get(key)).is_some_and(|e| e.version == *ver));
+    }
+  }
+
   fn purge_expired(&mut self, now: Instant) {
     while let Some(Reverse((exp, ver, _, _))) = self.expiry_heap.peek() {
       if *exp > now {
@@ -35,14 +77,70 @@ impl KvInner {
       let ver = *ver;
       let Reverse((_, _, store, key)) = self.expiry_heap.pop().expect("heap non-empty");
       if let Some(bucket) = self.stores.get_mut(&store) {
-        if bucket.get(&key).is_some_and(|e| e.version == ver) {
-          bucket.remove(&key);
+        if bucket.entries.get(&key).is_some_and(|e| e.version == ver)
+          && let Some(removed) = bucket.entries.remove(&key)
+        {
+          let entry_bytes = key.len().saturating_add(removed.value.len());
+          bucket.bytes = bucket.bytes.saturating_sub(entry_bytes);
+          self.total_bytes = self.total_bytes.saturating_sub(entry_bytes);
+          self.total_keys = self.total_keys.saturating_sub(1);
+          if removed.expires_at.is_some() {
+            self.live_ttl_entries = self.live_ttl_entries.saturating_sub(1);
+          }
         }
-        if bucket.is_empty() {
+        if bucket.entries.is_empty() {
           self.stores.remove(&store);
         }
       }
     }
+  }
+
+  fn put_entry(&mut self, store: String, key: String, value: Vec<u8>, expires_at: Option<Instant>) -> Result<(), String> {
+    let new_bytes = key.len().checked_add(value.len()).ok_or_else(|| "kv entry byte size overflow".to_owned())?;
+    let (bucket_keys, bucket_bytes, old_bytes, is_new_key, old_had_ttl) = match self.stores.get(&store) {
+      Some(b) => match b.entries.get(&key) {
+        Some(e) => (b.entries.len(), b.bytes, key.len().saturating_add(e.value.len()), false, e.expires_at.is_some()),
+        None => (b.entries.len(), b.bytes, 0, true, false),
+      },
+      None => (0, 0, 0, true, false),
+    };
+    let next_store_keys = bucket_keys.checked_add(usize::from(is_new_key)).ok_or_else(|| "kv store key count overflow".to_owned())?;
+    if next_store_keys > self.max_keys_per_store {
+      return Err(format!("kv store {store:?} key limit exceeded (max {} keys per store)", self.max_keys_per_store));
+    }
+    let next_total_keys = self.total_keys.checked_add(usize::from(is_new_key)).ok_or_else(|| "kv total key count overflow".to_owned())?;
+    if next_total_keys > self.max_total_keys {
+      return Err(format!("kv global key limit exceeded (max {} total keys)", self.max_total_keys));
+    }
+    let next_store_bytes = bucket_bytes.saturating_sub(old_bytes).checked_add(new_bytes).ok_or_else(|| "kv store byte size overflow".to_owned())?;
+    if next_store_bytes > self.max_bytes_per_store {
+      return Err(format!("kv store {store:?} byte limit exceeded ({next_store_bytes} > {} bytes)", self.max_bytes_per_store));
+    }
+    let next_total_bytes = self.total_bytes.saturating_sub(old_bytes).checked_add(new_bytes).ok_or_else(|| "kv global byte size overflow".to_owned())?;
+    if next_total_bytes > self.max_total_bytes {
+      return Err(format!("kv global byte limit exceeded ({next_total_bytes} > {} bytes)", self.max_total_bytes));
+    }
+
+    self.next_version = self.next_version.wrapping_add(1);
+    let version = self.next_version;
+    if let Some(exp) = expires_at {
+      self.expiry_heap.push(Reverse((exp, version, store.clone(), key.clone())));
+    }
+    let bucket = self.stores.entry(store).or_default();
+    bucket.entries.insert(key, KvEntry { value, expires_at, version });
+    bucket.bytes = next_store_bytes;
+    self.total_keys = next_total_keys;
+    self.total_bytes = next_total_bytes;
+    if old_had_ttl {
+      self.live_ttl_entries = self.live_ttl_entries.saturating_sub(1);
+    }
+    if expires_at.is_some() {
+      self.live_ttl_entries = self.live_ttl_entries.saturating_add(1);
+    }
+    if old_had_ttl || expires_at.is_some() {
+      self.maybe_compact_expiry_heap();
+    }
+    Ok(())
   }
 }
 
@@ -56,38 +154,81 @@ impl KvStore {
     Self::default()
   }
 
+  pub fn with_max_keys_per_store(self, max: usize) -> Self {
+    lock(&self.inner).max_keys_per_store = max;
+    self
+  }
+
+  pub fn with_max_total_keys(self, max: usize) -> Self {
+    lock(&self.inner).max_total_keys = max;
+    self
+  }
+
+  pub fn with_max_bytes_per_store(self, max: usize) -> Self {
+    lock(&self.inner).max_bytes_per_store = max;
+    self
+  }
+
+  pub fn with_max_total_bytes(self, max: usize) -> Self {
+    lock(&self.inner).max_total_bytes = max;
+    self
+  }
+
+  pub fn total_keys(&self) -> usize {
+    let mut g = lock(&self.inner);
+    g.purge_expired(Instant::now());
+    g.total_keys
+  }
+
+  pub fn total_bytes(&self) -> usize {
+    let mut g = lock(&self.inner);
+    g.purge_expired(Instant::now());
+    g.total_bytes
+  }
+
+  pub fn store_keys(&self, store: &str) -> usize {
+    let mut g = lock(&self.inner);
+    g.purge_expired(Instant::now());
+    g.stores.get(store).map_or(0, |b| b.entries.len())
+  }
+
+  pub fn store_bytes(&self, store: &str) -> usize {
+    let mut g = lock(&self.inner);
+    g.purge_expired(Instant::now());
+    g.stores.get(store).map_or(0, |b| b.bytes)
+  }
+
+  pub fn expiry_heap_len(&self) -> usize {
+    lock(&self.inner).expiry_heap.len()
+  }
+
   pub fn get(&self, store: &str, key: &str) -> Option<Vec<u8>> {
     let now = Instant::now();
     let mut g = lock(&self.inner);
     g.purge_expired(now);
-    g.stores.get(store)?.get(key).filter(|e| e.expires_at.is_none_or(|t| t > now)).map(|e| e.value.clone())
+    g.stores.get(store)?.entries.get(key).filter(|e| e.expires_at.is_none_or(|t| t > now)).map(|e| e.value.clone())
   }
 
   pub fn exists(&self, store: &str, key: &str) -> bool {
     let now = Instant::now();
     let mut g = lock(&self.inner);
     g.purge_expired(now);
-    g.stores.get(store).and_then(|b| b.get(key)).is_some_and(|e| e.expires_at.is_none_or(|t| t > now))
+    g.stores.get(store).and_then(|b| b.entries.get(key)).is_some_and(|e| e.expires_at.is_none_or(|t| t > now))
   }
 
-  pub fn set(&self, store: String, key: String, value: Vec<u8>, ttl_ms: Option<u64>) {
+  pub fn set(&self, store: String, key: String, value: Vec<u8>, ttl_ms: Option<u64>) -> Result<(), String> {
     let now = Instant::now();
     let mut g = lock(&self.inner);
     g.purge_expired(now);
-    g.next_version = g.next_version.wrapping_add(1);
-    let version = g.next_version;
     let expires_at = ttl_ms.and_then(|ms| now.checked_add(Duration::from_millis(ms)));
-    if let Some(exp) = expires_at {
-      g.expiry_heap.push(Reverse((exp, version, store.clone(), key.clone())));
-    }
-    g.stores.entry(store).or_default().insert(key, KvEntry { value, expires_at, version });
+    g.put_entry(store, key, value, expires_at)
   }
 
   pub fn increment(&self, store: String, key: String, delta: i64, ttl_ms: Option<u64>) -> Result<i64, String> {
     let now = Instant::now();
     let mut g = lock(&self.inner);
     g.purge_expired(now);
-    let existing = g.stores.get(&store).and_then(|b| b.get(&key)).filter(|e| e.expires_at.is_none_or(|t| t > now));
+    let existing = g.stores.get(&store).and_then(|b| b.entries.get(&key)).filter(|e| e.expires_at.is_none_or(|t| t > now));
     let (current, existing_exp) = match existing {
       Some(e) => {
         let s = std::str::from_utf8(&e.value).map_err(|_| "kv value is not a valid UTF-8 integer".to_owned())?;
@@ -97,16 +238,11 @@ impl KvStore {
       None => (0, None),
     };
     let next = current.checked_add(delta).ok_or_else(|| "kv increment overflow".to_owned())?;
-    g.next_version = g.next_version.wrapping_add(1);
-    let version = g.next_version;
     let expires_at = match ttl_ms {
       Some(ms) => now.checked_add(Duration::from_millis(ms)),
       None => existing_exp,
     };
-    if let Some(exp) = expires_at {
-      g.expiry_heap.push(Reverse((exp, version, store.clone(), key.clone())));
-    }
-    g.stores.entry(store).or_default().insert(key, KvEntry { value: next.to_string().into_bytes(), expires_at, version });
+    g.put_entry(store, key, next.to_string().into_bytes(), expires_at)?;
     Ok(next)
   }
 
@@ -114,11 +250,32 @@ impl KvStore {
     let now = Instant::now();
     let mut g = lock(&self.inner);
     g.purge_expired(now);
-    let removed = g.stores.get_mut(store).and_then(|b| b.remove(key)).is_some();
-    if g.stores.get(store).is_some_and(HashMap::is_empty) {
-      g.stores.remove(store);
+    let removed = if let Some(bucket) = g.stores.get_mut(store) {
+      let entry = bucket.entries.remove(key);
+      if let Some(ref e) = entry {
+        let entry_bytes = key.len().saturating_add(e.value.len());
+        bucket.bytes = bucket.bytes.saturating_sub(entry_bytes);
+      }
+      let empty = bucket.entries.is_empty();
+      if empty {
+        g.stores.remove(store);
+      }
+      entry
+    } else {
+      None
+    };
+    if let Some(e) = removed {
+      let entry_bytes = key.len().saturating_add(e.value.len());
+      g.total_bytes = g.total_bytes.saturating_sub(entry_bytes);
+      g.total_keys = g.total_keys.saturating_sub(1);
+      if e.expires_at.is_some() {
+        g.live_ttl_entries = g.live_ttl_entries.saturating_sub(1);
+        g.maybe_compact_expiry_heap();
+      }
+      true
+    } else {
+      false
     }
-    removed
   }
 
   pub fn list_keys(&self, store: &str, prefix: Option<&str>) -> Vec<String> {
@@ -128,7 +285,7 @@ impl KvStore {
     let Some(bucket) = g.stores.get(store) else {
       return Vec::new();
     };
-    let mut keys: Vec<String> = bucket.keys().filter(|k| prefix.is_none_or(|p| k.starts_with(p))).cloned().collect();
+    let mut keys: Vec<String> = bucket.entries.keys().filter(|k| prefix.is_none_or(|p| k.starts_with(p))).cloned().collect();
     keys.sort();
     keys
   }
@@ -142,7 +299,7 @@ impl KvStore {
     };
     let mut used = 0usize;
     let mut keys = Vec::new();
-    for k in bucket.keys().filter(|k| prefix.is_none_or(|p| k.starts_with(p))) {
+    for k in bucket.entries.keys().filter(|k| prefix.is_none_or(|p| k.starts_with(p))) {
       used = used.checked_add(k.len()).ok_or_else(|| format!("kv list_keys payload exceeds maximum allowed ({max_bytes} bytes)"))?;
       if used > max_bytes {
         return Err(format!("kv list_keys payload ({used} bytes) exceeds maximum allowed ({max_bytes} bytes)"));
@@ -172,7 +329,7 @@ pub fn kv_rpc_service(store: KvStore) -> WasmRpcService {
       if req.value.len() > caller.max_payload_bytes() {
         return Err(format!("kv value ({} bytes) exceeds maximum allowed ({} bytes)", req.value.len(), caller.max_payload_bytes()));
       }
-      store.set(req.store, req.key, req.value, None);
+      store.set(req.store, req.key, req.value, None)?;
       encode_rpc(&())
     }
     "set_with_ttl" => {
@@ -184,7 +341,7 @@ pub fn kv_rpc_service(store: KvStore) -> WasmRpcService {
       if req.ttl_ms > MAX_TTL_MS || Instant::now().checked_add(Duration::from_millis(req.ttl_ms)).is_none() {
         return Err(format!("kv ttl_ms ({}) exceeds maximum allowed ({MAX_TTL_MS}ms)", req.ttl_ms));
       }
-      store.set(req.store, req.key, req.value, Some(req.ttl_ms));
+      store.set(req.store, req.key, req.value, Some(req.ttl_ms))?;
       encode_rpc(&())
     }
     "delete" => {

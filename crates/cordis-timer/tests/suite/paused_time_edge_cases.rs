@@ -143,4 +143,40 @@ mod native {
 
     root.fiber().dispose().await.unwrap();
   }
+
+  #[tokio::test(start_paused = true)]
+  async fn paused_named_timeout_drops_callback_promptly_at_deadline() {
+    use std::sync::atomic::AtomicBool;
+
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+      fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+      }
+    }
+
+    let root = Context::new();
+    let timer = TimerService::for_context(&root);
+    let ran = Arc::new(AtomicBool::new(false));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let ran_c = Arc::clone(&ran);
+    let guard = DropFlag(Arc::clone(&dropped));
+
+    let _h = timer
+      .named_timeout_cb("paused-drop", Duration::from_millis(250), ConflictPolicy::Reject, move || {
+        let _keep = guard;
+        ran_c.store(true, Ordering::SeqCst);
+      })
+      .expect("register named timeout");
+    assert!(timer.pause_named_timer("paused-drop"));
+
+    tokio::time::advance(Duration::from_millis(250)).await;
+    yield_rounds(6).await;
+
+    assert!(!ran.load(Ordering::SeqCst), "paused named timeout callback must not execute");
+    assert!(dropped.load(Ordering::SeqCst), "paused named timeout callback must be dropped promptly at deadline");
+    assert!(timer.get_named_timer("paused-drop").is_none(), "paused named timeout must be removed from registry after deadline");
+
+    root.fiber().dispose().await.unwrap();
+  }
 }
