@@ -1,0 +1,1397 @@
+use crate::common::{assert_fiber_error, noop_component};
+use crate::{define_event, define_service};
+use cordis_core::{
+  AccessErrorKind, CascadeMode, Component, Context, CoreError, Disposable, EffectOutput, EventKey, EventOptions, FiberErrorCode, FiberOptions, FiberSnapshot, FiberState, Inject, RealmId, Service,
+  SyncMode,
+};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
+use std::thread;
+use std::time::Duration;
+
+define_event!(OrderEvent, "regression/order", SyncMode, usize);
+define_event!(BailOrderEvent, "regression/bail_order", SyncMode, usize, Option<usize>);
+define_event!(CascadeOrderEvent, "regression/cascade_order", CascadeMode, (), Vec<String>);
+
+define_event!(SharedTopicVoid, "regression/shared-typed-topic", SyncMode, u32);
+define_event!(SharedTopicOpt, "regression/shared-typed-topic", SyncMode, u32, Option<u32>);
+define_event!(SharedTopicStr, "regression/shared-typed-topic", SyncMode, String);
+define_event!(TopicAlpha, "regression/multi-topic/alpha", SyncMode, u32);
+define_event!(TopicBeta, "regression/multi-topic/beta", SyncMode, u32);
+define_event!(TopicGamma, "regression/multi-topic/gamma", SyncMode, u32);
+
+define_service!(SharedSvc(usize), "shared_svc");
+define_service!(AlphaService(u32), "perf_alpha");
+define_service!(BetaService(u32), "perf_beta");
+define_service!(MismatchService, "perf_mismatch");
+define_service!(AuxThresholdSvc(u32), "aux-threshold-svc");
+define_service!(LateParentSvc(&'static str), "late-parent-svc");
+define_service!(RootKeepAliveSvc(u32), "root-keep-alive-svc");
+
+struct GuardedService(u32);
+impl Service for GuardedService {
+  const NAME: &'static str = "perf_guarded";
+  type Metadata = ();
+  fn check(&self, dependent_ctx: &Context) -> bool {
+    dependent_ctx.meta::<bool>("allow").is_some_and(|flag| *flag)
+  }
+}
+
+struct CheckReadsFiberSvc {
+  checks: AtomicUsize,
+}
+impl Service for CheckReadsFiberSvc {
+  const NAME: &'static str = "check-reads-fiber-svc";
+  type Metadata = ();
+  fn check(&self, dependent_ctx: &Context) -> bool {
+    self.checks.fetch_add(1, Ordering::SeqCst);
+    let fiber = dependent_ctx.fiber();
+    let level = fiber.config().downcast::<u32>().map(|v| *v).unwrap_or(0);
+    let has_inject = fiber.inject().contains(Self::NAME);
+    let min_level = dependent_ctx.get_service::<AuxThresholdSvc>().map_or(u32::MAX, |s| s.0);
+    has_inject && level >= min_level
+  }
+}
+
+struct GateSvc {
+  allow: bool,
+  tag: &'static str,
+}
+impl Service for GateSvc {
+  const NAME: &'static str = "gate-replace-svc";
+  type Metadata = ();
+  fn check(&self, _dependent_ctx: &Context) -> bool {
+    self.allow
+  }
+}
+
+struct AltGateSvc {
+  allow: bool,
+  code: u32,
+}
+impl Service for AltGateSvc {
+  const NAME: &'static str = GateSvc::NAME;
+  type Metadata = ();
+  fn check(&self, _dependent_ctx: &Context) -> bool {
+    self.allow
+  }
+}
+
+// ============================================================================
+// Concurrency, event ordering, and admission indexing
+// ============================================================================
+
+#[test]
+fn strict_prepend_and_append_order_across_interleaved_updates() {
+  let root = Context::new();
+  let log = Arc::new(Mutex::new(Vec::<String>::new()));
+
+  let register = |label: &str, prepend: bool| {
+    let (log, label) = (Arc::clone(&log), label.to_owned());
+    root
+      .on::<OrderEvent, _>(
+        move |_| {
+          log.lock().unwrap().push(label.clone());
+          Ok(())
+        },
+        EventOptions { prepend, global: false },
+      )
+      .unwrap()
+  };
+
+  let mut disposables: Vec<(&str, Disposable)> =
+    vec![("a1", register("a1", false)), ("p1", register("p1", true)), ("a2", register("a2", false)), ("p2", register("p2", true)), ("a3", register("a3", false)), ("p3", register("p3", true))];
+
+  root.emit::<OrderEvent>(&1).unwrap();
+  assert_eq!(*log.lock().unwrap(), vec!["p3", "p2", "p1", "a1", "a2", "a3"]);
+
+  log.lock().unwrap().clear();
+  disposables.retain(|(name, d)| {
+    if *name == "p2" || *name == "a2" {
+      d.dispose_sync().unwrap();
+      false
+    } else {
+      true
+    }
+  });
+  disposables.push(("p4", register("p4", true)));
+  disposables.push(("a4", register("a4", false)));
+
+  root.emit::<OrderEvent>(&2).unwrap();
+  assert_eq!(*log.lock().unwrap(), vec!["p4", "p3", "p1", "a1", "a3", "a4"]);
+
+  let bail_hits = Arc::new(Mutex::new(Vec::new()));
+  let (bh1, bh2) = (Arc::clone(&bail_hits), Arc::clone(&bail_hits));
+  let _b1 = root
+    .events()
+    .on::<BailOrderEvent, _>(
+      move |_| {
+        bh1.lock().unwrap().push("append");
+        Ok(Some(1))
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  let _b2 = root
+    .events()
+    .on::<BailOrderEvent, _>(
+      move |_| {
+        bh2.lock().unwrap().push("prepend");
+        Ok(Some(2))
+      },
+      EventOptions::prepend(),
+    )
+    .unwrap();
+  assert_eq!(root.events().bail::<BailOrderEvent, _>(&0).unwrap(), Some(2));
+  assert_eq!(*bail_hits.lock().unwrap(), vec!["prepend"]);
+
+  let _c1 = root
+    .events()
+    .on_cascade::<CascadeOrderEvent, _>(
+      |_, next| {
+        let mut v = next()?;
+        v.push("append".to_owned());
+        Ok(v)
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  let _c2 = root
+    .events()
+    .on_cascade::<CascadeOrderEvent, _>(
+      |_, next| {
+        let mut v = next()?;
+        v.push("prepend".to_owned());
+        Ok(v)
+      },
+      EventOptions::prepend(),
+    )
+    .unwrap();
+  assert_eq!(root.events().cascade::<CascadeOrderEvent, _>(&(), || Ok(vec!["inner".to_owned()])).unwrap(), vec!["inner", "append", "prepend"]);
+
+  for (_, d) in disposables {
+    d.dispose_sync().unwrap();
+  }
+  assert_eq!(root.events().listener_count(OrderEvent::NAME), 0);
+  assert!(!root.events().has_hooks(OrderEvent::NAME));
+}
+
+#[test]
+fn reentrant_unregister_and_register_during_emit() {
+  let root = Context::new();
+  let called = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+  let self_handle: Arc<Mutex<Option<Disposable>>> = Arc::new(Mutex::new(None));
+  let next_handle: Arc<Mutex<Option<Disposable>>> = Arc::new(Mutex::new(None));
+  let late_handle: Arc<Mutex<Option<Disposable>>> = Arc::new(Mutex::new(None));
+
+  let (root_for_a, called_a, self_a, next_a, late_a) = (root.clone(), Arc::clone(&called), Arc::clone(&self_handle), Arc::clone(&next_handle), Arc::clone(&late_handle));
+  let d_a = root
+    .on::<OrderEvent, _>(
+      move |_| {
+        called_a.lock().unwrap().push("a");
+        if let Some(d) = self_a.lock().unwrap().take() {
+          d.dispose_sync()?;
+        }
+        if let Some(d) = next_a.lock().unwrap().take() {
+          d.dispose_sync()?;
+        }
+        let called_c = Arc::clone(&called_a);
+        let d_c = root_for_a.on::<OrderEvent, _>(
+          move |_| {
+            called_c.lock().unwrap().push("c");
+            Ok(())
+          },
+          EventOptions::default(),
+        )?;
+        *late_a.lock().unwrap() = Some(d_c);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  *self_handle.lock().unwrap() = Some(d_a);
+
+  let (called_b, called_d) = (Arc::clone(&called), Arc::clone(&called));
+  let d_b = root
+    .on::<OrderEvent, _>(
+      move |_| {
+        called_b.lock().unwrap().push("b");
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  *next_handle.lock().unwrap() = Some(d_b);
+
+  let _d_d = root
+    .on::<OrderEvent, _>(
+      move |_| {
+        called_d.lock().unwrap().push("d");
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  root.emit::<OrderEvent>(&1).unwrap();
+  assert_eq!(*called.lock().unwrap(), vec!["a", "d"]);
+
+  called.lock().unwrap().clear();
+  root.emit::<OrderEvent>(&2).unwrap();
+  assert_eq!(*called.lock().unwrap(), vec!["d", "c"]);
+
+  if let Some(d) = late_handle.lock().unwrap().take() {
+    d.dispose_sync().unwrap();
+  }
+}
+
+#[tokio::test]
+async fn duplicate_dependent_fiber_suppression_and_multi_service_notify() {
+  let root = Context::new();
+  let svc_a = root.provide_named("svc_a", Arc::new(1usize)).unwrap();
+  let svc_b = root.provide_named("svc_b", Arc::new(2usize)).unwrap();
+
+  let exec_count = Arc::new(AtomicUsize::new(0));
+  let ec = Arc::clone(&exec_count);
+  let comp = Component::new(move |ctx| {
+    assert_eq!(*ctx.service_named::<usize>("svc_a")? + *ctx.service_named::<usize>("svc_b")?, 3);
+    ec.fetch_add(1, Ordering::SeqCst);
+    Ok(EffectOutput::None)
+  })
+  .with_name("multi_dep")
+  .with_inject(Inject::from(["svc_a", "svc_b"]));
+
+  let fibers: Vec<_> = (0..8).map(|_| root.use_component(comp.clone()).unwrap()).collect();
+  root.flush().await;
+  assert_eq!(exec_count.load(Ordering::SeqCst), 8);
+  assert_eq!(root.components().get(&comp).unwrap().fibers().len(), 8);
+
+  root.services().notify(&["svc_a", "svc_b"]);
+  root.flush().await;
+  assert_eq!(exec_count.load(Ordering::SeqCst), 8);
+
+  svc_a.dispose().await.unwrap();
+  svc_b.dispose().await.unwrap();
+  root.flush().await;
+
+  for fiber in fibers {
+    fiber.dispose().await.unwrap();
+  }
+  assert!(root.components().get(&comp).is_none());
+}
+
+#[test]
+fn concurrent_read_emit_and_service_resolution_safety() {
+  let root = Context::new();
+  let _svc_disp = root.provide(Arc::new(SharedSvc(1))).unwrap();
+  let comp = noop_component("reader_comp");
+  let _fiber = root.use_component(comp.clone()).unwrap();
+
+  let total_hits = Arc::new(AtomicUsize::new(0));
+  let base_disposables: Vec<_> = (0..8)
+    .map(|_| {
+      let hits = Arc::clone(&total_hits);
+      root
+        .on::<OrderEvent, _>(
+          move |_| {
+            hits.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+          },
+          EventOptions::default(),
+        )
+        .unwrap()
+    })
+    .collect();
+
+  let barrier = Arc::new(Barrier::new(5));
+  let mut handles = Vec::new();
+  for t in 0..4usize {
+    let (ctx, comp, barrier) = (root.clone(), comp.clone(), Arc::clone(&barrier));
+    handles.push(thread::spawn(move || {
+      barrier.wait();
+      for i in 0..500 {
+        assert!(ctx.service::<SharedSvc>().unwrap().0 >= 1);
+        assert!(ctx.components().has(&comp));
+        assert!(!ctx.components().is_empty());
+        ctx.emit::<OrderEvent>(&(t * 1000 + i)).unwrap();
+      }
+    }));
+  }
+
+  {
+    let (ctx, barrier) = (root.clone(), Arc::clone(&barrier));
+    handles.push(thread::spawn(move || {
+      barrier.wait();
+      for i in 0..100 {
+        ctx.set_service(Arc::new(SharedSvc(i + 2))).unwrap();
+        let d = ctx.on::<OrderEvent, _>(|_| Ok::<(), CoreError>(()), EventOptions::prepend()).unwrap();
+        d.dispose_sync().unwrap();
+      }
+    }));
+  }
+
+  for h in handles {
+    h.join().unwrap();
+  }
+  assert!(total_hits.load(Ordering::Relaxed) >= 4 * 500 * 8);
+  for d in base_disposables {
+    d.dispose_sync().unwrap();
+  }
+}
+
+#[tokio::test]
+async fn admission_snapshot_invalidates_across_provide_dispose_isolate_replace_and_update() {
+  define_service!(Alpha(&'static str), "alpha");
+  define_service!(Beta(&'static str), "beta");
+
+  let root = Context::new();
+  let alpha_provider = root
+    .use_component(Component::new(|c| {
+      let _ = c.provide(Arc::new(Alpha("a1")))?;
+      Ok(EffectOutput::None)
+    }))
+    .unwrap();
+  let beta_provider = root
+    .use_component(Component::new(|c| {
+      let _ = c.provide(Arc::new(Beta("b1")))?;
+      Ok(EffectOutput::None)
+    }))
+    .unwrap();
+  alpha_provider.await_active().await.unwrap();
+  beta_provider.await_active().await.unwrap();
+
+  let child_ctx_slot: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));
+  let child_ctx_slot_cb = Arc::clone(&child_ctx_slot);
+  let comp_v1 = Component::with_config::<usize, _>(move |ctx, _cfg| {
+    let slot = Arc::clone(&child_ctx_slot_cb);
+    let _child = ctx.use_component(Component::new(move |c| {
+      *slot.lock().unwrap() = Some(c);
+      Ok(EffectOutput::None)
+    }))?;
+    let _u = ctx.fiber().on_update(|_next, _restart| Box::pin(async { Ok(()) }))?;
+    Ok(EffectOutput::None)
+  })
+  .with_name("parent_holder")
+  .with_inject(["alpha"]);
+
+  let parent_fiber = root.use_component_with(comp_v1.clone(), Arc::new(1usize), FiberOptions::default()).unwrap();
+  parent_fiber.await_active().await.unwrap();
+  root.flush().await;
+
+  let child_ctx = child_ctx_slot.lock().unwrap().clone().unwrap();
+  assert_eq!(child_ctx.service::<Alpha>().unwrap().0, "a1");
+  assert_eq!(child_ctx.service::<Beta>().unwrap_err().kind, AccessErrorKind::NotInjected);
+
+  parent_fiber.update(Arc::new(2usize)).await.unwrap();
+  parent_fiber.await_active().await.unwrap();
+  assert_eq!(child_ctx.service::<Alpha>().unwrap().0, "a1");
+
+  let isolated_child = child_ctx.isolate::<Alpha>(None);
+  assert_eq!(isolated_child.service::<Alpha>().unwrap_err().kind, AccessErrorKind::NotInjected);
+
+  let iso_disp = isolated_child.provide(Arc::new(Alpha("iso"))).unwrap();
+  assert_eq!(isolated_child.service::<Alpha>().unwrap().0, "iso");
+  assert_eq!(child_ctx.service::<Alpha>().unwrap().0, "a1");
+  iso_disp.dispose().await.unwrap();
+  assert_eq!(isolated_child.service::<Alpha>().unwrap_err().kind, AccessErrorKind::NotInjected);
+
+  let child_ctx_slot_v2: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));
+  let child_ctx_slot_v2_cb = Arc::clone(&child_ctx_slot_v2);
+  let comp_v2 = Component::with_config::<usize, _>(move |ctx, _cfg| {
+    let slot = Arc::clone(&child_ctx_slot_v2_cb);
+    let _child = ctx.use_component(Component::new(move |c| {
+      *slot.lock().unwrap() = Some(c);
+      Ok(EffectOutput::None)
+    }))?;
+    Ok(EffectOutput::None)
+  })
+  .with_name("parent_holder")
+  .with_inject(["beta"]);
+
+  assert_eq!(root.components().replace(&comp_v1, comp_v2).len(), 1);
+  parent_fiber.await_active().await.unwrap();
+  root.flush().await;
+
+  let child_ctx_v2 = child_ctx_slot_v2.lock().unwrap().clone().unwrap();
+  assert_eq!(child_ctx_v2.service::<Beta>().unwrap().0, "b1");
+  assert_eq!(child_ctx_v2.service::<Alpha>().unwrap_err().kind, AccessErrorKind::NotInjected);
+
+  beta_provider.dispose().await.unwrap();
+  root.flush().await;
+  assert_eq!(parent_fiber.ctx().service::<Beta>().unwrap_err().kind, AccessErrorKind::InactiveContext);
+
+  let beta_provider_2 = root
+    .use_component(Component::new(|c| {
+      let _ = c.provide(Arc::new(Beta("b2")))?;
+      Ok(EffectOutput::None)
+    }))
+    .unwrap();
+  beta_provider_2.await_active().await.unwrap();
+  parent_fiber.await_active().await.unwrap();
+  root.flush().await;
+  assert_eq!(parent_fiber.ctx().service::<Beta>().unwrap().0, "b2");
+
+  let wrong_disp = root.provide_named("wrong_type", Arc::new(42u32)).unwrap();
+  let mismatch_fiber = root
+    .inject(["wrong_type"], |ctx| {
+      assert_eq!(ctx.service_named::<String>("wrong_type").unwrap_err().kind, AccessErrorKind::TypeMismatch);
+      Ok(EffectOutput::None)
+    })
+    .unwrap();
+  mismatch_fiber.await_active().await.unwrap();
+
+  wrong_disp.dispose().await.unwrap();
+  beta_provider_2.dispose().await.unwrap();
+  alpha_provider.dispose().await.unwrap();
+  parent_fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn deep_fiber_tree_context_tables_and_multithreaded_reads() {
+  let root = Context::new();
+  let _svc = root.provide(Arc::new(SharedSvc(77))).unwrap();
+
+  let mut current_ctx = root.clone();
+  for i in 0..128usize {
+    current_ctx = current_ctx.extend_with(format!("k{i}"), i).isolate_named(format!("other_svc_{i}"), None);
+  }
+  assert_eq!(*current_ctx.meta::<usize>("k0").unwrap(), 0);
+  assert_eq!(*current_ctx.meta::<usize>("k127").unwrap(), 127);
+
+  let top_fiber = current_ctx.inject([SharedSvc::NAME], |_| Ok(EffectOutput::None)).unwrap();
+  top_fiber.await_active().await.unwrap();
+
+  let mut leaf_ctx = top_fiber.ctx();
+  for _ in 0..64 {
+    let next = leaf_ctx.use_component(Component::new(|_| Ok(EffectOutput::None))).unwrap();
+    next.await_active().await.unwrap();
+    leaf_ctx = next.ctx();
+  }
+
+  let barrier = Arc::new(Barrier::new(8));
+  let handles: Vec<_> = (0..8)
+    .map(|_| {
+      let (ctx, b) = (leaf_ctx.clone(), Arc::clone(&barrier));
+      thread::spawn(move || {
+        b.wait();
+        for _ in 0..2_000 {
+          assert_eq!(ctx.service::<SharedSvc>().unwrap().0, 77);
+          assert_eq!(*ctx.meta::<usize>("k0").unwrap(), 0);
+        }
+      })
+    })
+    .collect();
+  for h in handles {
+    h.join().unwrap();
+  }
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn context_spawn_drives_background_tasks_while_fiber_dispose_stays_lazy() {
+  let root = Context::new();
+  let ran = Arc::new(AtomicBool::new(false));
+  let ran_cb = Arc::clone(&ran);
+  root.spawn(Box::pin(async move {
+    ran_cb.store(true, Ordering::SeqCst);
+  }));
+  assert!(!ran.load(Ordering::SeqCst));
+  root.tick().await;
+  assert!(ran.load(Ordering::SeqCst));
+
+  let disposed = Arc::new(AtomicBool::new(false));
+  let disposed_cb = Arc::clone(&disposed);
+  let fiber = root
+    .use_component(Component::new(move |_| {
+      let d = Arc::clone(&disposed_cb);
+      Ok(EffectOutput::sync(move || {
+        d.store(true, Ordering::SeqCst);
+        Ok(())
+      }))
+    }))
+    .unwrap();
+  fiber.await_active().await.unwrap();
+
+  let dispose_fut = fiber.dispose();
+  root.flush().await;
+  assert!(!disposed.load(Ordering::SeqCst), "Fiber::dispose must stay lazy until polled");
+  dispose_fut.await.unwrap();
+  assert!(disposed.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn lazy_admission_scales_with_hundreds_of_child_fibers_and_preserves_isolation() {
+  let root = Context::new();
+  let non_isolated_contexts: Vec<_> = (0..200).map(|i| root.extend().use_component(noop_component(&format!("child-{i}"))).unwrap().ctx()).collect();
+
+  let iso_with_provider = root.isolate_named(SharedSvc::NAME, None);
+  let iso_with_provider_children: Vec<_> = (0..25).map(|i| iso_with_provider.use_component(noop_component(&format!("iso-a-{i}"))).unwrap().ctx()).collect();
+
+  let iso_empty = root.isolate_named(SharedSvc::NAME, None);
+  let iso_empty_children: Vec<_> = (0..25).map(|i| iso_empty.use_component(noop_component(&format!("iso-b-{i}"))).unwrap().ctx()).collect();
+
+  root.flush().await;
+  assert_eq!(root.service::<SharedSvc>().unwrap_err().kind, AccessErrorKind::NotProvided);
+  assert!(non_isolated_contexts[0].service::<SharedSvc>().is_err());
+  assert!(iso_with_provider_children[0].service::<SharedSvc>().is_err());
+
+  let root_disp = root.provide(Arc::new(SharedSvc(1))).unwrap();
+  let _iso_disp = iso_with_provider.provide(Arc::new(SharedSvc(99))).unwrap();
+
+  for ctx in &non_isolated_contexts {
+    assert_eq!(ctx.service::<SharedSvc>().unwrap().0, 1);
+    assert_eq!(ctx.service_named::<SharedSvc>(SharedSvc::NAME).unwrap().0, 1);
+  }
+  for ctx in &iso_with_provider_children {
+    assert_eq!(ctx.service::<SharedSvc>().unwrap().0, 99);
+    assert_eq!(ctx.service_named::<SharedSvc>(SharedSvc::NAME).unwrap().0, 99);
+  }
+  for ctx in &iso_empty_children {
+    assert_eq!(ctx.service::<SharedSvc>().unwrap_err().kind, AccessErrorKind::NotInjected);
+    assert_eq!(ctx.service_named::<SharedSvc>(SharedSvc::NAME).unwrap_err().kind, AccessErrorKind::NotInjected);
+  }
+
+  root_disp.dispose().await.unwrap();
+  assert_eq!(root.service::<SharedSvc>().unwrap_err().kind, AccessErrorKind::NotProvided);
+  for ctx in &non_isolated_contexts {
+    assert!(ctx.service::<SharedSvc>().is_err());
+    assert!(ctx.service_named::<SharedSvc>(SharedSvc::NAME).is_err());
+  }
+  assert_eq!(iso_with_provider_children[0].service::<SharedSvc>().unwrap().0, 99);
+
+  let _root_disp2 = root.provide(Arc::new(SharedSvc(2))).unwrap();
+  for ctx in &non_isolated_contexts {
+    assert_eq!(ctx.service::<SharedSvc>().unwrap().0, 2);
+  }
+}
+
+// ============================================================================
+// Incremental provider/subscriber indexes and isolated root fast paths
+// ============================================================================
+
+#[tokio::test]
+async fn deep_linear_chain_mount_cycle_detection_replace_and_live_provide() {
+  let root = Context::new();
+  let _err_sub = root.components().on_error(|_| Ok(())).unwrap();
+
+  let chain_len = 200usize;
+  let mut active_fibers = Vec::with_capacity(chain_len);
+  for i in 0..chain_len {
+    let prov = format!("chain_{i}");
+    let mut comp = Component::new({
+      let prov = prov.clone();
+      move |ctx| {
+        ctx.provide_named(prov.clone(), Arc::new(i))?;
+        Ok(EffectOutput::None)
+      }
+    })
+    .with_name(format!("Chain{i}"))
+    .with_provide([prov]);
+    if i > 0 {
+      comp = comp.with_inject(vec![format!("chain_{}", i - 1)]);
+    }
+    active_fibers.push(root.use_component(comp).unwrap());
+  }
+  root.flush().await;
+  for (i, f) in active_fibers.iter().enumerate() {
+    assert_eq!(f.state(), FiberState::Active, "Chain{i} should be Active");
+  }
+
+  let depth = 80usize;
+  let mut pending_comps = Vec::with_capacity(depth);
+  let mut pending_fibers = Vec::with_capacity(depth);
+  for i in 0..depth {
+    let dep = if i == 0 { "loop_end".to_owned() } else { format!("p_{}", i - 1) };
+    let comp = noop_component(&format!("P{i}")).with_inject(vec![dep]).with_provide([format!("p_{i}")]);
+    let fiber = root.use_component(comp.clone()).unwrap();
+    pending_comps.push(comp);
+    pending_fibers.push(fiber);
+  }
+
+  let closer = noop_component("PClose").with_inject(vec![format!("p_{}", depth - 1)]).with_provide(["loop_end"]);
+  let err = root.use_component(closer).expect_err("expected deep cycle rejection");
+  let fe = assert_fiber_error(&err, FiberErrorCode::CircularDependency);
+  let mut expected = vec!["PClose".to_owned()];
+  for i in (0..depth).rev() {
+    expected.push(format!("P{i}"));
+  }
+  expected.push("PClose".to_owned());
+  assert_eq!(fe.cycle, Some(expected));
+
+  let bad_last = noop_component("P79Bad").with_inject(vec![format!("p_{}", depth - 2)]).with_provide(["loop_end"]);
+  let rep_err = root.components().try_replace_batch([(pending_comps[depth - 1].clone(), bad_last)]).expect_err("expected try_replace_batch cycle rejection");
+  let fe = assert_fiber_error(&rep_err, FiberErrorCode::CircularDependency);
+  let cycle = fe.cycle.as_ref().expect("cycle path");
+  assert_eq!(cycle.first().map(String::as_str), Some("P79Bad"));
+  assert_eq!(cycle.last().map(String::as_str), Some("P79Bad"));
+  assert_eq!(cycle.len(), depth + 1);
+
+  let fb = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.provide_named("live_b", Arc::new(1u32))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("LiveB"),
+    )
+    .unwrap();
+  fb.await_active().await.unwrap();
+
+  let f_live_self = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.provide_named("live_b", Arc::new(2u32))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("LiveSelf")
+      .with_inject(["live_b"]),
+    )
+    .unwrap();
+  let live_err = f_live_self.await_active().await.unwrap_err();
+  let fe = assert_fiber_error(&live_err, FiberErrorCode::CircularDependency);
+  assert_eq!(fe.cycle, Some(vec!["LiveSelf".to_owned(), "LiveSelf".to_owned()]));
+
+  f_live_self.dispose().await.unwrap();
+  fb.dispose().await.unwrap();
+  for f in pending_fibers.into_iter().rev() {
+    f.dispose().await.unwrap();
+  }
+  for f in active_fibers.into_iter().rev() {
+    f.dispose().await.unwrap();
+  }
+  root.flush().await;
+  assert_eq!(root.components().provider_bucket_count(), 0);
+  assert_eq!(root.components().subscriber_bucket_count(), 0);
+}
+
+#[tokio::test]
+async fn independent_mounts_and_lifo_teardown_after_mid_removals() {
+  let root = Context::new();
+  let fibers: Vec<_> = (0..500).map(|i| root.use_component(noop_component(&format!("Indep{i}"))).unwrap()).collect();
+  root.flush().await;
+  assert!(fibers.iter().all(|f| f.state() == FiberState::Active));
+  assert_eq!(root.components().provider_bucket_count(), 0);
+  assert_eq!(root.components().subscriber_bucket_count(), 0);
+
+  let order = Arc::new(Mutex::new(Vec::<usize>::new()));
+  let order_c = Arc::clone(&order);
+  let f = root
+    .use_component(
+      Component::new(move |ctx| {
+        let mut disps = Vec::new();
+        for i in 0..6 {
+          let log = Arc::clone(&order_c);
+          disps.push(ctx.effect(
+            move || {
+              Ok(EffectOutput::sync(move || {
+                log.lock().unwrap().push(i);
+                Ok(())
+              }))
+            },
+            None,
+          )?);
+        }
+        disps[1].dispose_sync().unwrap();
+        disps[4].dispose_sync().unwrap();
+        Ok(EffectOutput::None)
+      })
+      .with_name("LifoCheck"),
+    )
+    .unwrap();
+  f.await_active().await.unwrap();
+  assert_eq!(*order.lock().unwrap(), vec![1, 4]);
+
+  order.lock().unwrap().clear();
+  f.dispose().await.unwrap();
+  assert_eq!(*order.lock().unwrap(), vec![5, 3, 2, 0]);
+}
+
+#[tokio::test]
+async fn isolated_root_service_get_and_optional_fast_paths() {
+  let root = Context::new();
+  let _d_alpha = root.provide(Arc::new(AlphaService(1))).unwrap();
+  let _d_beta_root = root.provide(Arc::new(BetaService(10))).unwrap();
+  let iso = root.isolate::<BetaService>(None);
+
+  assert_eq!(iso.service::<AlphaService>().unwrap().0, 1);
+  assert_eq!(iso.get_service::<AlphaService>().unwrap().0, 1);
+
+  assert_eq!(iso.service::<BetaService>().unwrap_err().kind, AccessErrorKind::NotProvided);
+  assert!(iso.get_service::<BetaService>().is_none());
+
+  let _d_beta_iso = iso.provide(Arc::new(BetaService(20))).unwrap();
+  assert_eq!(iso.service::<BetaService>().unwrap().0, 20);
+  assert_eq!(iso.get_service::<BetaService>().unwrap().0, 20);
+  assert_eq!(root.service::<BetaService>().unwrap().0, 10);
+
+  let _d_guarded_root = root.provide(Arc::new(GuardedService(100))).unwrap();
+  let iso_g = root.isolate::<BetaService>(None);
+  assert_eq!(iso_g.service::<GuardedService>().unwrap_err().kind, AccessErrorKind::NotProvided);
+  assert!(iso_g.get_service::<GuardedService>().is_none());
+
+  let iso_g_allowed = iso_g.extend_with("allow", true);
+  assert_eq!(iso_g_allowed.service::<GuardedService>().unwrap().0, 100);
+  assert_eq!(iso_g_allowed.get_service::<GuardedService>().unwrap().0, 100);
+
+  let iso_self_g = root.isolate::<GuardedService>(None);
+  let _d_guarded_iso = iso_self_g.provide(Arc::new(GuardedService(200))).unwrap();
+  assert_eq!(iso_self_g.service::<GuardedService>().unwrap_err().kind, AccessErrorKind::NotProvided);
+  assert!(iso_self_g.get_service::<GuardedService>().is_none());
+  let iso_self_g_allowed = iso_self_g.extend_with("allow", true);
+  assert_eq!(iso_self_g_allowed.service::<GuardedService>().unwrap().0, 200);
+  assert_eq!(iso_self_g_allowed.get_service::<GuardedService>().unwrap().0, 200);
+
+  let _d_mm_root = root.provide_named(MismatchService::NAME, Arc::new(42u32)).unwrap();
+  assert_eq!(iso.service::<MismatchService>().unwrap_err().kind, AccessErrorKind::TypeMismatch);
+  assert!(iso.get_service::<MismatchService>().is_none());
+
+  let iso_mm = root.isolate::<MismatchService>(None);
+  let _d_mm_iso = iso_mm.provide_named(MismatchService::NAME, Arc::new(99u32)).unwrap();
+  assert_eq!(iso_mm.service::<MismatchService>().unwrap_err().kind, AccessErrorKind::TypeMismatch);
+  assert!(iso_mm.get_service::<MismatchService>().is_none());
+
+  let handles: Vec<_> = (0..4)
+    .map(|_| {
+      let iso = iso.clone();
+      thread::spawn(move || {
+        for _ in 0..500 {
+          assert_eq!(iso.service::<AlphaService>().unwrap().0, 1);
+          assert_eq!(iso.service::<BetaService>().unwrap().0, 20);
+          assert_eq!(iso.get_service::<AlphaService>().unwrap().0, 1);
+          assert_eq!(iso.get_service::<BetaService>().unwrap().0, 20);
+        }
+      })
+    })
+    .collect();
+  for h in handles {
+    h.join().unwrap();
+  }
+}
+
+#[tokio::test]
+async fn deferred_provision_realm_filtering_replace_and_cleanup() {
+  let root = Context::new();
+  let (f1_runs, f2_runs) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+
+  let r1 = Arc::clone(&f1_runs);
+  let comp1 = Component::new(move |_| {
+    r1.fetch_add(1, Ordering::SeqCst);
+    Ok(EffectOutput::None)
+  })
+  .with_name("DeferredF1")
+  .with_inject(["deferred_svc"]);
+  let f1 = root.use_component(comp1.clone()).unwrap();
+  root.flush().await;
+
+  assert_eq!(root.realm_of("deferred_svc"), Some(RealmId::SHARED));
+  assert_eq!(f1.state(), FiberState::Pending);
+  assert_eq!(root.components().subscriber_bucket_count(), 1);
+
+  let iso = root.isolate_named("deferred_svc", None);
+  let r2 = Arc::clone(&f2_runs);
+  let f2 = iso
+    .use_component(
+      Component::new(move |_| {
+        r2.fetch_add(1, Ordering::SeqCst);
+        Ok(EffectOutput::None)
+      })
+      .with_name("DeferredF2")
+      .with_inject(["deferred_svc"]),
+    )
+    .unwrap();
+  root.flush().await;
+  assert_eq!(f2.state(), FiberState::Pending);
+
+  let _d_root = root.provide_named("deferred_svc", Arc::new(1u32)).unwrap();
+  root.flush().await;
+  assert_eq!(f1.state(), FiberState::Active);
+  assert_eq!(f1_runs.load(Ordering::SeqCst), 1);
+  assert_eq!(f2.state(), FiberState::Pending);
+  assert_eq!(f2_runs.load(Ordering::SeqCst), 0);
+
+  let _d_iso = iso.provide_named("deferred_svc", Arc::new(2u32)).unwrap();
+  root.flush().await;
+  assert_eq!(f2.state(), FiberState::Active);
+  assert_eq!(f2_runs.load(Ordering::SeqCst), 1);
+  assert_eq!(f1_runs.load(Ordering::SeqCst), 1);
+
+  let f1_new_runs = Arc::new(AtomicUsize::new(0));
+  let rn = Arc::clone(&f1_new_runs);
+  let comp1_v2 = Component::new(move |_| {
+    rn.fetch_add(1, Ordering::SeqCst);
+    Ok(EffectOutput::None)
+  })
+  .with_name("DeferredF1V2")
+  .with_inject(["new_dep"]);
+  root.components().try_replace_batch([(comp1, comp1_v2)]).unwrap();
+  root.flush().await;
+  assert_eq!(f1.state(), FiberState::Pending);
+  assert_eq!(root.components().subscriber_bucket_count(), 2);
+
+  root.services().notify(&["deferred_svc"]);
+  root.flush().await;
+  assert_eq!(f1.state(), FiberState::Pending);
+  assert_eq!(f1_new_runs.load(Ordering::SeqCst), 0);
+
+  let _d_new = root.provide_named("new_dep", Arc::new(3u32)).unwrap();
+  root.flush().await;
+  assert_eq!(f1.state(), FiberState::Active);
+  assert_eq!(f1_new_runs.load(Ordering::SeqCst), 1);
+
+  f1.dispose().await.unwrap();
+  f2.dispose().await.unwrap();
+  root.flush().await;
+  assert_eq!(root.components().subscriber_bucket_count(), 0);
+}
+
+#[tokio::test]
+async fn unrelated_notify_and_set_service_with_1000_mounted_fibers() {
+  let root = Context::new();
+  let wake_count = Arc::new(AtomicUsize::new(0));
+  let fibers: Vec<_> = (0..1000)
+    .map(|i| {
+      let wc = Arc::clone(&wake_count);
+      root
+        .use_component(
+          Component::new(move |_| {
+            wc.fetch_add(1, Ordering::Relaxed);
+            Ok(EffectOutput::None)
+          })
+          .with_name(format!("Sub{i}"))
+          .with_inject(["s0", "s1", "s2", "s3"]),
+        )
+        .unwrap()
+    })
+    .collect();
+  root.flush().await;
+  assert_eq!(root.components().subscriber_bucket_count(), 4);
+
+  let _d_unrel = root.provide(Arc::new(AlphaService(0))).unwrap();
+  for i in 1..=1000u32 {
+    root.services().notify(&[AlphaService::NAME]);
+    root.set_service(Arc::new(AlphaService(i))).unwrap();
+  }
+  root.flush().await;
+  assert_eq!(wake_count.load(Ordering::Relaxed), 0);
+
+  for f in fibers {
+    f.dispose().await.unwrap();
+  }
+  root.flush().await;
+  assert_eq!(root.components().subscriber_bucket_count(), 0);
+}
+
+// ============================================================================
+// Core bug regressions (check deadlock, late parent services, set_service, root update, mixed topics)
+// ============================================================================
+
+#[tokio::test]
+async fn service_check_reading_fiber_state_does_not_deadlock_on_startup() {
+  let root = Context::new();
+  let _aux = root.provide(Arc::new(AuxThresholdSvc(5))).unwrap();
+  let guarded = Arc::new(CheckReadsFiberSvc { checks: AtomicUsize::new(0) });
+  let _guarded = root.provide(Arc::clone(&guarded)).unwrap();
+
+  let observed = Arc::new(AtomicUsize::new(0));
+  let observed_c = Arc::clone(&observed);
+  let passing_comp = Component::with_config::<u32, _>(move |ctx, cfg| {
+    assert!(ctx.service::<CheckReadsFiberSvc>()?.checks.load(Ordering::SeqCst) > 0);
+    observed_c.store(*cfg as usize, Ordering::SeqCst);
+    Ok(EffectOutput::None)
+  })
+  .with_name("PassingConsumer")
+  .with_inject([CheckReadsFiberSvc::NAME]);
+
+  let passing = root.use_component_with(passing_comp, Arc::new(10u32), Default::default()).unwrap();
+  tokio::time::timeout(Duration::from_secs(2), passing.await_active()).await.expect("fiber startup must not deadlock when Service::check reads fiber state").unwrap();
+  assert_eq!(observed.load(Ordering::SeqCst), 10);
+
+  let gated_observed = Arc::new(AtomicUsize::new(0));
+  let gated_c = Arc::clone(&gated_observed);
+  let gated_comp = Component::with_config::<u32, _>(move |ctx, cfg| {
+    let _svc = ctx.service::<CheckReadsFiberSvc>()?;
+    gated_c.store(*cfg as usize, Ordering::SeqCst);
+    Ok(EffectOutput::None)
+  })
+  .with_name("GatedConsumer")
+  .with_inject([CheckReadsFiberSvc::NAME]);
+
+  let gated = root.use_component_with(gated_comp, Arc::new(2u32), Default::default()).unwrap();
+  let snap = tokio::time::timeout(Duration::from_secs(2), gated.settle()).await.expect("pending settle must not deadlock when Service::check reads fiber state");
+  assert_eq!(snap, FiberSnapshot::Pending { missing: vec![CheckReadsFiberSvc::NAME.to_owned()] });
+  assert_eq!(gated_observed.load(Ordering::SeqCst), 0);
+
+  tokio::time::timeout(Duration::from_secs(2), gated.update(Arc::new(7u32))).await.expect("update must not deadlock when Service::check reads fiber state").unwrap();
+  root.services().notify(&[CheckReadsFiberSvc::NAME]);
+  tokio::time::timeout(Duration::from_secs(2), gated.await_active()).await.expect("re-evaluation after notify must not deadlock").unwrap();
+  assert_eq!(gated.state(), FiberState::Active);
+  assert_eq!(gated_observed.load(Ordering::SeqCst), 7);
+}
+
+#[tokio::test]
+async fn child_and_grandchild_fibers_see_non_root_parent_services_added_after_mounting() {
+  let root = Context::new();
+  let (child_slot, grandchild_slot, isolated_child_slot) = (Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)));
+  let (child_slot_c, grandchild_slot_c, isolated_slot_c) = (Arc::clone(&child_slot), Arc::clone(&grandchild_slot), Arc::clone(&isolated_child_slot));
+
+  let parent = root
+    .use_component(
+      Component::new(move |parent_ctx| {
+        let gc_slot = Arc::clone(&grandchild_slot_c);
+        let child = parent_ctx.use_component(
+          Component::new(move |child_ctx| {
+            *gc_slot.lock().unwrap() = Some(child_ctx.use_component(noop_component("Grandchild"))?);
+            Ok(EffectOutput::None)
+          })
+          .with_name("Child"),
+        )?;
+        *child_slot_c.lock().unwrap() = Some(child);
+        *isolated_slot_c.lock().unwrap() = Some(parent_ctx.isolate::<LateParentSvc>(Some(RealmId::new())).use_component(noop_component("IsolatedChild"))?);
+        Ok(EffectOutput::None)
+      })
+      .with_name("NonRootParent"),
+    )
+    .unwrap();
+
+  parent.await_active().await.unwrap();
+  let child = child_slot.lock().unwrap().clone().expect("child mounted");
+  child.await_active().await.unwrap();
+  let grandchild = grandchild_slot.lock().unwrap().clone().expect("grandchild mounted");
+  grandchild.await_active().await.unwrap();
+  let iso_child = isolated_child_slot.lock().unwrap().clone().expect("isolated child mounted");
+  iso_child.await_active().await.unwrap();
+
+  assert_eq!(child.ctx().service::<LateParentSvc>().unwrap_err().kind, AccessErrorKind::NotInjected);
+  assert_eq!(grandchild.ctx().service::<LateParentSvc>().unwrap_err().kind, AccessErrorKind::NotInjected);
+
+  let typed_disp = parent.ctx().provide(Arc::new(LateParentSvc("late-v1"))).unwrap();
+  let named_disp = parent.ctx().provide_named("late-named-svc", Arc::new(42u32)).unwrap();
+
+  assert_eq!(child.ctx().service::<LateParentSvc>().unwrap().0, "late-v1");
+  assert_eq!(grandchild.ctx().service::<LateParentSvc>().unwrap().0, "late-v1");
+  assert_eq!(*child.ctx().service_named::<u32>("late-named-svc").unwrap(), 42);
+  assert_eq!(*grandchild.ctx().service_named::<u32>("late-named-svc").unwrap(), 42);
+  assert_eq!(iso_child.ctx().service::<LateParentSvc>().unwrap_err().kind, AccessErrorKind::NotInjected);
+
+  typed_disp.dispose().await.unwrap();
+  named_disp.dispose().await.unwrap();
+  assert_eq!(child.ctx().service::<LateParentSvc>().unwrap_err().kind, AccessErrorKind::NotInjected);
+  assert_eq!(grandchild.ctx().service::<LateParentSvc>().unwrap_err().kind, AccessErrorKind::NotInjected);
+}
+
+#[cfg(feature = "raw-events")]
+mod raw_event_regressions {
+  use crate::{define_event, define_service};
+  use cordis_core::{AsyncMode, Context, CoreError, EventKey, EventOptions, RealmId, Service, ServiceChangePayload, ServiceEvent, SyncMode, decode_postcard, encode_postcard};
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  use std::sync::{Arc, Mutex};
+
+  define_service!(RawNotifiedSvc, "raw-notified-svc");
+  define_event!(NoCodecSyncEv, "test.no-codec-sync-once", SyncMode, u32);
+  define_event!(AsyncOnceEv, "test.async-once-raw-skip", AsyncMode, u32);
+  define_event!(CodecSyncEv, "test.codec-sync-once", SyncMode, String);
+
+  #[tokio::test]
+  async fn raw_listener_receives_service_event_without_typed_service_listener() {
+    let root = Context::new();
+    root.events().register_codec::<ServiceEvent>();
+
+    let received = Arc::new(Mutex::new(Vec::<ServiceChangePayload>::new()));
+    let received_c = Arc::clone(&received);
+    let _sub = root
+      .events()
+      .on_raw(
+        ServiceEvent::NAME,
+        move |bytes| {
+          let payload: ServiceChangePayload = decode_postcard(&bytes).map_err(|e| CoreError::custom(e.to_string()))?;
+          received_c.lock().unwrap().push(payload);
+          Ok(())
+        },
+        EventOptions::default(),
+      )
+      .unwrap();
+
+    assert!(root.has_hooks_of::<ServiceEvent>());
+    assert_eq!(root.listener_count_of::<ServiceEvent>(), 1);
+
+    let disp = root.provide(Arc::new(RawNotifiedSvc)).unwrap();
+    root.set_service(Arc::new(RawNotifiedSvc)).unwrap();
+    disp.dispose().await.unwrap();
+
+    assert_eq!(
+      received.lock().unwrap().clone(),
+      vec![
+        ServiceChangePayload { name: RawNotifiedSvc::NAME.to_owned(), realm: RealmId::SHARED },
+        ServiceChangePayload { name: RawNotifiedSvc::NAME.to_owned(), realm: RealmId::SHARED },
+        ServiceChangePayload { name: RawNotifiedSvc::NAME.to_owned(), realm: RealmId::SHARED },
+      ]
+    );
+  }
+
+  #[tokio::test]
+  async fn emit_raw_does_not_consume_skipped_once_listeners() {
+    let root = Context::new();
+
+    let sync_calls = Arc::new(AtomicUsize::new(0));
+    let sync_calls_c = Arc::clone(&sync_calls);
+    let _sync_once = root
+      .once::<NoCodecSyncEv, _>(
+        move |val| {
+          assert_eq!(*val, 77);
+          sync_calls_c.fetch_add(1, Ordering::SeqCst);
+          Ok(())
+        },
+        EventOptions::default(),
+      )
+      .unwrap();
+
+    root.events().emit_raw(NoCodecSyncEv::NAME, Arc::from(&b"ignored"[..])).unwrap();
+    assert_eq!(sync_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(root.listener_count_of::<NoCodecSyncEv>(), 1);
+
+    root.emit::<NoCodecSyncEv>(&77).unwrap();
+    assert_eq!(sync_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(root.listener_count_of::<NoCodecSyncEv>(), 0);
+
+    root.events().register_codec::<AsyncOnceEv>();
+    let async_calls = Arc::new(AtomicUsize::new(0));
+    let async_calls_c = Arc::clone(&async_calls);
+    let _async_once = root
+      .once_async::<AsyncOnceEv, _, _>(
+        move |val| {
+          let calls = Arc::clone(&async_calls_c);
+          async move {
+            assert_eq!(*val, 99);
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+          }
+        },
+        EventOptions::default(),
+      )
+      .unwrap();
+
+    root.events().emit_raw(AsyncOnceEv::NAME, Arc::from(encode_postcard(&99u32).unwrap())).unwrap();
+    assert_eq!(async_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(root.listener_count_of::<AsyncOnceEv>(), 1);
+
+    root.emit_async::<AsyncOnceEv>(Arc::new(99)).await.unwrap();
+    assert_eq!(async_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(root.listener_count_of::<AsyncOnceEv>(), 0);
+
+    root.events().register_codec::<CodecSyncEv>();
+    let codec_calls = Arc::new(AtomicUsize::new(0));
+    let codec_calls_c = Arc::clone(&codec_calls);
+    let _codec_once = root
+      .once::<CodecSyncEv, _>(
+        move |val| {
+          assert_eq!(val.as_str(), "ok");
+          codec_calls_c.fetch_add(1, Ordering::SeqCst);
+          Ok(())
+        },
+        EventOptions::default(),
+      )
+      .unwrap();
+
+    assert!(root.events().emit_raw(CodecSyncEv::NAME, Arc::from(&[0xff, 0xff, 0xff][..])).is_err());
+    assert_eq!(codec_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(root.listener_count_of::<CodecSyncEv>(), 1);
+
+    root.events().emit_raw(CodecSyncEv::NAME, Arc::from(encode_postcard("ok").unwrap())).unwrap();
+    assert_eq!(codec_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(root.listener_count_of::<CodecSyncEv>(), 0);
+  }
+}
+
+#[tokio::test]
+async fn service_set_updates_check_upgrades_named_slot_and_drops_replaced_arc() {
+  let root = Context::new();
+
+  let v1 = Arc::new(GateSvc { allow: false, tag: "v1" });
+  let v1_weak = Arc::downgrade(&v1);
+  let disp = root.provide(v1).unwrap();
+  assert!(v1_weak.strong_count() > 0);
+  assert!(root.get_service::<GateSvc>().is_none());
+
+  let observed = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+  let observed_c = Arc::clone(&observed);
+  let consumer = root
+    .use_component(
+      Component::new(move |ctx| {
+        observed_c.lock().unwrap().push(ctx.service::<GateSvc>()?.tag);
+        Ok(EffectOutput::None)
+      })
+      .with_name("GateConsumer")
+      .with_inject([GateSvc::NAME]),
+    )
+    .unwrap();
+
+  let snap = tokio::time::timeout(Duration::from_secs(2), consumer.settle()).await.unwrap();
+  assert_eq!(snap, FiberSnapshot::Pending { missing: vec![GateSvc::NAME.to_owned()] });
+
+  let v2 = Arc::new(GateSvc { allow: true, tag: "v2" });
+  let v2_weak = Arc::downgrade(&v2);
+  root.set_service(v2).unwrap();
+  assert_eq!(v1_weak.strong_count(), 0, "replaced Arc<S> must be dropped immediately");
+  assert_eq!(root.get_service::<GateSvc>().unwrap().tag, "v2");
+
+  tokio::time::timeout(Duration::from_secs(2), consumer.await_active()).await.unwrap().unwrap();
+  assert_eq!(*observed.lock().unwrap(), vec!["v2"]);
+
+  root.set_service(Arc::new(GateSvc { allow: false, tag: "v3" })).unwrap();
+  assert_eq!(v2_weak.strong_count(), 0, "v2 Arc<S> must be dropped immediately after second set");
+  assert!(root.get_service::<GateSvc>().is_none());
+  assert_eq!(tokio::time::timeout(Duration::from_secs(2), consumer.settle()).await.unwrap(), FiberSnapshot::Pending { missing: vec![GateSvc::NAME.to_owned()] });
+
+  consumer.dispose().await.unwrap();
+  disp.dispose().await.unwrap();
+
+  let raw_initial = Arc::new(123u32);
+  let raw_weak = Arc::downgrade(&raw_initial);
+  let named_disp = root.provide_named(GateSvc::NAME, raw_initial).unwrap();
+  assert_eq!(*root.get_named::<u32>(GateSvc::NAME).unwrap(), 123);
+
+  let upgraded = Arc::new(GateSvc { allow: true, tag: "upgraded" });
+  let upgraded_weak = Arc::downgrade(&upgraded);
+  root.set_service(upgraded).unwrap();
+  assert_eq!(raw_weak.strong_count(), 0, "replaced named Arc must drop immediately");
+  assert_eq!(root.get_service::<GateSvc>().unwrap().tag, "upgraded");
+
+  let alt = Arc::new(AltGateSvc { allow: true, code: 777 });
+  let alt_weak = Arc::downgrade(&alt);
+  root.set_service(alt).unwrap();
+  assert_eq!(upgraded_weak.strong_count(), 0, "superseded typed Arc must drop immediately");
+  assert!(root.get_service::<GateSvc>().is_none(), "superseded SlotId::Typed must be removed");
+  assert_eq!(root.get_service::<AltGateSvc>().unwrap().code, 777);
+
+  named_disp.dispose().await.unwrap();
+  assert_eq!(alt_weak.strong_count(), 0);
+  assert!(root.get_service::<AltGateSvc>().is_none());
+  assert!(root.get_named::<AltGateSvc>(GateSvc::NAME).is_none());
+}
+
+#[tokio::test]
+async fn root_fiber_update_completes_with_and_without_hooks_and_preserves_state() {
+  let root = Context::new();
+  let _svc_disp = root.provide(Arc::new(RootKeepAliveSvc(9))).unwrap();
+  let effect_disposed = Arc::new(AtomicUsize::new(0));
+  let effect_disposed_c = Arc::clone(&effect_disposed);
+  let _eff = root
+    .effect(
+      move || {
+        Ok(EffectOutput::sync(move || {
+          effect_disposed_c.fetch_add(1, Ordering::SeqCst);
+          Ok(())
+        }))
+      },
+      Some("root-keep-alive"),
+    )
+    .unwrap();
+
+  let gen_before = root.fiber().generation();
+  let scope_before = root.fiber().ctx().scope();
+
+  tokio::time::timeout(Duration::from_secs(2), root.fiber().update(Arc::new(42u32))).await.expect("root update without hooks must not hang").unwrap();
+  assert_eq!(root.fiber().state(), FiberState::Active);
+  assert_eq!(*root.fiber().config().downcast::<u32>().unwrap(), 42);
+  assert_eq!(root.fiber().generation(), gen_before);
+  assert_eq!(root.fiber().ctx().scope(), scope_before);
+  assert_eq!(root.fiber().ctx().fiber(), root.fiber());
+  assert_eq!(root.get_service::<RootKeepAliveSvc>().unwrap().0, 9);
+  assert_eq!(effect_disposed.load(Ordering::SeqCst), 0);
+
+  let hook_seen = Arc::new(Mutex::new(Vec::<u32>::new()));
+  let hook_seen_c = Arc::clone(&hook_seen);
+  let _hook = root
+    .fiber()
+    .on_update(move |cfg, next| {
+      let seen = Arc::clone(&hook_seen_c);
+      Box::pin(async move {
+        let val = *cfg.downcast::<u32>().expect("u32 config");
+        seen.lock().unwrap().push(val);
+        if val < 100 {
+          Ok(())
+        } else if val == 100 {
+          next().await
+        } else {
+          Err(CoreError::custom("root update rejected"))
+        }
+      })
+    })
+    .unwrap();
+
+  for expected in [50u32, 100u32] {
+    tokio::time::timeout(Duration::from_secs(2), root.fiber().update(Arc::new(expected))).await.expect("root update must not hang").unwrap();
+    assert_eq!(root.fiber().state(), FiberState::Active);
+    assert_eq!(*root.fiber().config().downcast::<u32>().unwrap(), expected);
+    assert_eq!(root.fiber().generation(), gen_before);
+    assert_eq!(root.fiber().ctx().scope(), scope_before);
+    assert_eq!(root.get_service::<RootKeepAliveSvc>().unwrap().0, 9);
+    assert_eq!(effect_disposed.load(Ordering::SeqCst), 0);
+  }
+
+  let err = tokio::time::timeout(Duration::from_secs(2), root.fiber().update(Arc::new(200u32))).await.expect("rejected root update must not hang").unwrap_err();
+  assert!(err.to_string().contains("root update rejected"), "got: {err}");
+  assert_eq!(root.fiber().state(), FiberState::Active);
+  assert_eq!(*root.fiber().config().downcast::<u32>().unwrap(), 100);
+  assert_eq!(root.fiber().generation(), gen_before);
+  assert_eq!(root.fiber().ctx().scope(), scope_before);
+  assert_eq!(effect_disposed.load(Ordering::SeqCst), 0);
+  assert_eq!(*hook_seen.lock().unwrap(), vec![50, 100, 200]);
+}
+
+#[test]
+fn shared_name_distinct_typed_keys_cache_mixed_fallback_and_recover() {
+  let root = Context::new();
+  let (void_hits, opt_hits) = (Arc::new(Mutex::new(Vec::<u32>::new())), Arc::new(Mutex::new(Vec::<u32>::new())));
+
+  let vh = Arc::clone(&void_hits);
+  let d_void = root
+    .on::<SharedTopicVoid, _>(
+      move |v| {
+        vh.lock().unwrap().push(*v);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  let oh = Arc::clone(&opt_hits);
+  let d_opt = root
+    .on::<SharedTopicOpt, _>(
+      move |v| {
+        oh.lock().unwrap().push(*v);
+        Ok(Some(*v * 2))
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  assert_eq!(root.listener_count_of::<SharedTopicVoid>(), 2);
+  assert_eq!(root.listener_count_of::<SharedTopicOpt>(), 2);
+
+  for i in 1..=20u32 {
+    root.emit::<SharedTopicVoid>(&i).unwrap();
+  }
+  assert_eq!(void_hits.lock().unwrap().len(), 20);
+  assert_eq!(opt_hits.lock().unwrap().len(), 20);
+
+  let str_hits = Arc::new(AtomicUsize::new(0));
+  let sh = Arc::clone(&str_hits);
+  let d_str = root
+    .on::<SharedTopicStr, _>(
+      move |_| {
+        sh.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  let agg = root.emit::<SharedTopicVoid>(&99).unwrap_err();
+  assert_eq!(agg.errors.len(), 1);
+  assert!(agg.errors[0].contains("type mismatch"), "got: {}", agg.errors[0]);
+  assert_eq!(*void_hits.lock().unwrap().last().unwrap(), 99);
+  assert_eq!(*opt_hits.lock().unwrap().last().unwrap(), 99);
+  assert_eq!(str_hits.load(Ordering::SeqCst), 0);
+
+  let agg_str = root.emit::<SharedTopicStr>(&"hello".to_owned()).unwrap_err();
+  assert_eq!(agg_str.errors.len(), 2);
+  assert_eq!(str_hits.load(Ordering::SeqCst), 1);
+
+  d_str.dispose_sync().unwrap();
+  d_opt.dispose_sync().unwrap();
+  assert_eq!(root.listener_count_of::<SharedTopicVoid>(), 1);
+  root.emit::<SharedTopicVoid>(&123).unwrap();
+  assert_eq!(*void_hits.lock().unwrap().last().unwrap(), 123);
+
+  d_void.dispose_sync().unwrap();
+  assert_eq!(root.listener_count_of::<SharedTopicVoid>(), 0);
+  assert_eq!(root.listener_count_of::<SharedTopicOpt>(), 0);
+  assert_eq!(root.listener_count_of::<SharedTopicStr>(), 0);
+}
+
+#[test]
+fn multi_topic_insert_remove_once_and_concurrent_mutations() {
+  let root = Context::new();
+  let (alpha_hits, beta_hits, gamma_once_hits) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+
+  let ah = Arc::clone(&alpha_hits);
+  let d_alpha = root
+    .on::<TopicAlpha, _>(
+      move |_| {
+        ah.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  let bh = Arc::clone(&beta_hits);
+  let d_beta = root
+    .on::<TopicBeta, _>(
+      move |_| {
+        bh.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  let threads: Vec<_> = (0..4)
+    .map(|tid| {
+      let (root, gh) = (root.clone(), Arc::clone(&gamma_once_hits));
+      thread::spawn(move || {
+        for i in 0..200u32 {
+          let d1 = root.on::<TopicAlpha, _>(|_| Ok(()), EventOptions::default()).unwrap();
+          let gh_c = Arc::clone(&gh);
+          let _d_once = root
+            .once::<TopicGamma, _>(
+              move |_| {
+                gh_c.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+              },
+              EventOptions::default(),
+            )
+            .unwrap();
+          root.emit::<TopicAlpha>(&i).unwrap();
+          root.emit::<TopicBeta>(&i).unwrap();
+          root.emit::<TopicGamma>(&((tid as u32) * 1000 + i)).unwrap();
+          d1.dispose_sync().unwrap();
+        }
+      })
+    })
+    .collect();
+  for t in threads {
+    t.join().unwrap();
+  }
+
+  assert_eq!(alpha_hits.load(Ordering::Relaxed), 4 * 200);
+  assert_eq!(beta_hits.load(Ordering::Relaxed), 4 * 200);
+  assert_eq!(gamma_once_hits.load(Ordering::Relaxed), 4 * 200);
+  assert_eq!(root.listener_count_of::<TopicAlpha>(), 1);
+  assert_eq!(root.listener_count_of::<TopicBeta>(), 1);
+  assert_eq!(root.listener_count_of::<TopicGamma>(), 0);
+
+  d_alpha.dispose_sync().unwrap();
+  d_beta.dispose_sync().unwrap();
+  assert!(!root.has_hooks_of::<TopicAlpha>());
+  assert!(!root.has_hooks_of::<TopicBeta>());
+  assert!(!root.has_hooks_of::<TopicGamma>());
+
+  let re_hit = Arc::new(AtomicUsize::new(0));
+  let rh = Arc::clone(&re_hit);
+  let d_re = root
+    .once::<TopicGamma, _>(
+      move |v| {
+        rh.fetch_add(*v as usize, Ordering::SeqCst);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  root.emit::<TopicGamma>(&7).unwrap();
+  root.emit::<TopicGamma>(&7).unwrap();
+  assert_eq!(re_hit.load(Ordering::SeqCst), 7);
+  assert!(!root.has_hooks_of::<TopicGamma>());
+  d_re.dispose_sync().unwrap();
+}
