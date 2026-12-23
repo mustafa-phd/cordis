@@ -1155,3 +1155,115 @@ fn eviction_epoch_preserves_hot_transitive_deps_across_sweeps_and_keeps_hits_o1(
   let elapsed = start.elapsed();
   assert!(elapsed.as_secs() < 5, "steady-state cached renders took too long ({elapsed:?}), expected O(1) touch");
 }
+
+#[tokio::test]
+async fn arcswap_snapshot_concurrent_renders_live_invalidation_scoped_lookups_and_csp_nonce_rotation() {
+  use std::sync::{
+    Arc, Barrier,
+    atomic::{AtomicBool, Ordering},
+  };
+
+  use cordis_core::lock;
+
+  let (app, svc) = start_template_service().await;
+  svc.register_host_fn("tag", |args| Ok(TemplateValue::from(format!("[{}]", args[0]))));
+  svc.register_template("shared/Leaf.cordis", "<em>v1</em>").unwrap();
+  svc.register_template("pages/home.cordis", "---\nimport Leaf from \"../shared/Leaf.cordis\";\n---\n<div>{tag(name)}:<Leaf /></div>").unwrap();
+  svc.register_template("ns_a/Leaf.cordis", "<b>A1</b>").unwrap();
+  svc.register_template("ns_a/page.cordis", "---\nimport Leaf from \"./Leaf.cordis\";\n---\n<a-view><Leaf /></a-view>").unwrap();
+  svc.register_template("ns_b/Leaf.cordis", "<b>B1</b>").unwrap();
+  svc.register_template("ns_b/page.cordis", "---\nimport Leaf from \"./Leaf.cordis\";\n---\n<b-view><Leaf /></b-view>").unwrap();
+
+  let scoped_a = app.intercept::<TemplateService>(TemplateInterceptMeta { namespace: Some("ns_a".into()) }).get_service::<TemplateService>().unwrap();
+  let scoped_b = app.intercept::<TemplateService>(TemplateInterceptMeta { namespace: Some("ns_b".into()) }).get_service::<TemplateService>().unwrap();
+
+  // Warm unscoped and scoped ArcSwap snapshots.
+  let p = props([("name", TemplateValue::from("ok"))]);
+  assert_eq!(svc.render("pages/home.cordis", &p).unwrap().html, "<div>[ok]:<em>v1</em></div>");
+  assert_eq!(svc.call(TemplateRequest { path: "pages/home.cordis".into(), props: p.clone() }).unwrap().html, "<div>[ok]:<em>v1</em></div>");
+  assert_eq!(scoped_a.call(TemplateRequest { path: "page.cordis".into(), props: HashMap::new() }).unwrap().html, "<a-view><b>A1</b></a-view>");
+  assert_eq!(scoped_b.call(TemplateRequest { path: "./page.cordis".into(), props: HashMap::new() }).unwrap().html, "<b-view><b>B1</b></b-view>");
+
+  // Concurrent multi-thread renders alongside live svc.cache() mutations and host registration.
+  let done = Arc::new(AtomicBool::new(false));
+  let barrier = Arc::new(Barrier::new(5));
+  let mut handles = Vec::new();
+  for t in 0..4 {
+    let svc_c = svc.clone();
+    let scoped_a_c = scoped_a.clone();
+    let done_c = Arc::clone(&done);
+    let bar_c = Arc::clone(&barrier);
+    handles.push(std::thread::spawn(move || {
+      let p_local = props([("name", TemplateValue::from("ok"))]);
+      bar_c.wait();
+      while !done_c.load(Ordering::Acquire) {
+        if t % 2 == 0 {
+          match svc_c.render("pages/home.cordis", &p_local) {
+            Ok(resp) => assert!(resp.html == "<div>[ok]:<em>v1</em></div>" || resp.html == "<div>[ok]:<em>v2</em></div>", "unexpected html: {}", resp.html),
+            Err(TemplateError::Cache(_)) => {}
+            Err(e) => panic!("unexpected render error: {e}"),
+          }
+        } else {
+          match scoped_a_c.call(TemplateRequest { path: "page.cordis".into(), props: HashMap::new() }) {
+            Ok(resp) => assert!(resp.html == "<a-view><b>A1</b></a-view>" || resp.html == "<a-view><b>A2</b></a-view>", "unexpected scoped html: {}", resp.html),
+            Err(TemplateError::Cache(_)) => {}
+            Err(e) => panic!("unexpected scoped error: {e}"),
+          }
+        }
+      }
+    }));
+  }
+
+  let cache_arc = svc.cache();
+  barrier.wait();
+  for round in 0..8 {
+    let v = if round % 2 == 0 { "v2" } else { "v1" };
+    let a = if round % 2 == 0 { "A2" } else { "A1" };
+    {
+      let mut cache = lock::write(&cache_arc);
+      cache.reload_source("shared/Leaf.cordis", &format!("<em>{v}</em>")).unwrap();
+      cache.compile_and_insert("pages/home.cordis", "---\nimport Leaf from \"../shared/Leaf.cordis\";\n---\n<div>{tag(name)}:<Leaf /></div>").unwrap();
+      cache.reload_source("ns_a/Leaf.cordis", &format!("<b>{a}</b>")).unwrap();
+      cache.compile_and_insert("ns_a/page.cordis", "---\nimport Leaf from \"./Leaf.cordis\";\n---\n<a-view><Leaf /></a-view>").unwrap();
+    }
+    std::thread::yield_now();
+  }
+  // Final state: v2 and A2 via direct svc.cache() writes.
+  {
+    let mut cache = lock::write(&cache_arc);
+    cache.invalidate_path("shared/Leaf.cordis");
+    cache.compile_and_insert("shared/Leaf.cordis", "<em>v2</em>").unwrap();
+    cache.compile_and_insert("pages/home.cordis", "---\nimport Leaf from \"../shared/Leaf.cordis\";\n---\n<div>{tag(name)}:<Leaf /></div>").unwrap();
+    cache.invalidate_path("ns_a/Leaf.cordis");
+    cache.compile_and_insert("ns_a/Leaf.cordis", "<b>A2</b>").unwrap();
+    cache.compile_and_insert("ns_a/page.cordis", "---\nimport Leaf from \"./Leaf.cordis\";\n---\n<a-view><Leaf /></a-view>").unwrap();
+  }
+  done.store(true, Ordering::Release);
+  for h in handles {
+    h.join().unwrap();
+  }
+
+  // Readers immediately observe updated snapshots after direct cache writes, and host updates are visible.
+  assert_eq!(svc.render("pages/home.cordis", &p).unwrap().html, "<div>[ok]:<em>v2</em></div>");
+  assert_eq!(scoped_a.call(TemplateRequest { path: "page.cordis".into(), props: HashMap::new() }).unwrap().html, "<a-view><b>A2</b></a-view>");
+  assert_eq!(scoped_b.call(TemplateRequest { path: "page.cordis".into(), props: HashMap::new() }).unwrap().html, "<b-view><b>B1</b></b-view>");
+  svc.register_host_fn("tag", |args| Ok(TemplateValue::from(format!("<{}>", args[0]))));
+  assert_eq!(svc.render("pages/home.cordis", &p).unwrap().html, "<div>&lt;ok&gt;:<em>v2</em></div>");
+
+  // render_context and render_context_for still rotate per-request CSP nonces and isolate ResponseMeta.
+  let rc_all_1 = svc.render_context();
+  let rc_all_2 = svc.render_context();
+  assert!(rc_all_1.options.nonce.is_some());
+  assert!(rc_all_2.options.nonce.is_some());
+  assert_ne!(rc_all_1.options.nonce, rc_all_2.options.nonce);
+
+  let rc_for_1 = svc.render_context_for("pages/home.cordis");
+  let rc_for_2 = svc.render_context_for("pages/home.cordis");
+  assert!(rc_for_1.options.nonce.is_some());
+  assert!(rc_for_2.options.nonce.is_some());
+  assert_ne!(rc_for_1.options.nonce, rc_for_2.options.nonce);
+
+  // Streaming path still works with lock-free resolved snapshots.
+  let streamed = collect_stream(svc.render_stream("pages/home.cordis", &p).unwrap()).await;
+  assert_eq!(streamed, "<div>&lt;ok&gt;:<em>v2</em></div>");
+}
