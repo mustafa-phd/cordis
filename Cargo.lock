@@ -537,6 +537,7 @@ dependencies = [
  "cordis-integrity",
  "cordis-spec",
  "futures-util",
+ "libc",
  "postcard",
  "serde",
  "tokio",
