@@ -603,3 +603,126 @@ fn template_watcher_root_remove_dir_evicts_relative_keys_and_preserves_shared_wa
   assert!(!shared.is_closed());
   shared.dispose();
 }
+
+#[tokio::test]
+async fn root_slots_resolve_global_components_while_children_stay_strictly_scoped() {
+  use std::sync::Arc;
+
+  let svc = TemplateService::new();
+  svc.register_template("components/GlobalBadge.cordis", "<span class=\"global\">{label}</span>").unwrap();
+  svc.register_template("components/LocalBadge.cordis", "<span class=\"local\">{label}</span>").unwrap();
+  svc.register_template("components/Inner.cordis", "<div class=\"inner\"><slot><GlobalBadge label=\"child-fb\" /></slot></div>").unwrap();
+  svc.register_template("components/Outer.cordis", "---\nimport Inner from \"./Inner.cordis\";\n---\n<section><Inner><slot /></Inner></section>").unwrap();
+  svc
+    .register_template(
+      "pages/ShadowSlotPage.cordis",
+      "---\nimport Outer from \"../components/Outer.cordis\";\nimport GlobalBadge from \"../components/LocalBadge.cordis\";\n---\n<Outer><GlobalBadge label=\"shadowed\" /></Outer>",
+    )
+    .unwrap();
+  svc.register_template("components/Importer.cordis", "---\nimport GlobalBadge from \"./GlobalBadge.cordis\";\n---\n<GlobalBadge label=\"reg\" />").unwrap();
+  svc.register_template("pages/SlotPage.cordis", "---\nimport Outer from \"../components/Outer.cordis\";\n---\n<Outer><GlobalBadge label=\"from-root-slot\" /></Outer>").unwrap();
+  svc.register_template("pages/ChildFallbackLeak.cordis", "---\nimport Inner from \"../components/Inner.cordis\";\n---\n<Inner />").unwrap();
+
+  let slot_tpl = svc.get_by_path("pages/SlotPage.cordis").unwrap();
+  let shadow_tpl = svc.get_by_path("pages/ShadowSlotPage.cordis").unwrap();
+  let leak_tpl = svc.get_by_path("pages/ChildFallbackLeak.cordis").unwrap();
+
+  // 1. render_context() resolves global components inside nested root slots.
+  let all_rc = svc.render_context();
+  assert_eq!(render_to_string(&slot_tpl, &HashMap::new(), &all_rc).unwrap(), "<section><div class=\"inner\"><span class=\"global\">from-root-slot</span></div></section>");
+  assert_eq!(collect_stream(render_stream(&slot_tpl, &HashMap::new(), &all_rc).unwrap()).await, "<section><div class=\"inner\"><span class=\"global\">from-root-slot</span></div></section>");
+
+  // 2. Explicit relative imports on the root still shadow global components inside root slots.
+  assert_eq!(render_to_string(&shadow_tpl, &HashMap::new(), &all_rc).unwrap(), "<section><div class=\"inner\"><span class=\"local\">shadowed</span></div></section>");
+
+  // 3. render_context_for() with an extra global component on ctx.components also resolves inside root slots.
+  let mut scoped_rc = svc.render_context_for("pages/SlotPage.cordis");
+  Arc::make_mut(&mut scoped_rc.components).insert("GlobalBadge".into(), svc.get_by_path("components/GlobalBadge.cordis").unwrap());
+  assert_eq!(render_to_string(&slot_tpl, &HashMap::new(), &scoped_rc).unwrap(), "<section><div class=\"inner\"><span class=\"global\">from-root-slot</span></div></section>");
+
+  // 4. Child component `<slot>` fallback does NOT leak global components when unimported by the child.
+  let fb_err = render_to_string(&leak_tpl, &HashMap::new(), &all_rc).unwrap_err();
+  assert!(matches!(fb_err, TemplateError::Render(ref m) if m.contains("GlobalBadge")), "expected unimported child slot fallback error, got {fb_err:?}");
+
+  // 5. Unimported child component call still fails under render_context().
+  svc.register_template("components/BadChild.cordis", "<GlobalBadge label=\"no\" />").unwrap();
+  svc.register_template("pages/BadRoot.cordis", "---\nimport BadChild from \"../components/BadChild.cordis\";\n---\n<BadChild />").unwrap();
+  let child_err = render_to_string(&svc.get_by_path("pages/BadRoot.cordis").unwrap(), &HashMap::new(), &svc.render_context()).unwrap_err();
+  assert!(matches!(child_err, TemplateError::Render(ref m) if m.contains("GlobalBadge")), "expected unimported child error, got {child_err:?}");
+}
+
+#[test]
+fn cache_evicts_cyclic_stubs_bounds_dedup_paths_protects_hot_entries_and_isolates_colliding_siblings() {
+  // 1. Evicting a cyclic pair (A <-> B) clears outgoing deps unconditionally and leaves zero dead stubs.
+  let mut cyc = TemplateCache::new();
+  cyc.set_max_artifacts(2);
+  cyc.compile_and_insert("cyc/A.cordis", "---\nimport B from \"./B.cordis\";\n---\n<div><B /></div>").unwrap();
+  cyc.compile_and_insert("cyc/B.cordis", "---\nimport A from \"./A.cordis\";\n---\n<span><A /></span>").unwrap();
+  cyc.compile_and_insert("cyc/C.cordis", "<p>c</p>").unwrap();
+  cyc.compile_and_insert("cyc/D.cordis", "<p>d</p>").unwrap();
+  assert!(cyc.get_by_path("cyc/A.cordis").is_none());
+  assert!(cyc.get_by_path("cyc/B.cordis").is_none());
+  assert!(cyc.invalidate_path("cyc/A.cordis").is_empty(), "evicted cyclic stub A must be fully pruned");
+  assert!(cyc.invalidate_path("cyc/B.cordis").is_empty(), "evicted cyclic stub B must be fully pruned");
+
+  // 2. Deduplicated paths are strictly bounded by max_artifacts, including at capacity 1 and on shrink.
+  let mut dedup = TemplateCache::new();
+  dedup.set_max_artifacts(3);
+  for i in 0..8 {
+    let out = dedup.compile_and_insert(format!("dup/p{i}.cordis"), "<p>same</p>").unwrap();
+    assert_eq!(out.status, if i == 0 { CacheStatus::Compiled } else { CacheStatus::Deduplicated });
+    assert_eq!(dedup.artifact_count(), 1);
+  }
+  assert_eq!(dedup.compile_count(), 1);
+  for i in 0..5 {
+    assert!(dedup.get_by_path(format!("dup/p{i}.cordis")).is_none(), "old dedup path p{i} should be evicted");
+  }
+  for i in 5..8 {
+    assert!(dedup.get_by_path(format!("dup/p{i}.cordis")).is_some(), "recent dedup path p{i} should remain bound");
+  }
+  dedup.set_max_artifacts(1);
+  assert_eq!(dedup.artifact_count(), 1);
+  assert!(dedup.get_by_path("dup/p5.cordis").is_none());
+  assert!(dedup.get_by_path("dup/p6.cordis").is_none());
+  assert!(dedup.get_by_path("dup/p7.cordis").is_some());
+
+  // Inserting another deduplicated path at max_artifacts = 1 evicts the old path and keeps the new path live.
+  let single = dedup.compile_and_insert("dup/p8.cordis", "<p>same</p>").unwrap();
+  assert_eq!(single.status, CacheStatus::Deduplicated);
+  assert_eq!(dedup.artifact_count(), 1);
+  assert!(dedup.get_by_path("dup/p7.cordis").is_none());
+  assert!(dedup.get_by_path("dup/p8.cordis").is_some());
+
+  // 3. Second-chance eviction protects hot shared components over cold entries (including via resolved.by_id cache hits).
+  let hot_svc = TemplateService::with_config(TemplateConfig { max_artifacts: 3, ..TemplateConfig::default() });
+  hot_svc.register_template("shared/Leaf.cordis", "<b>hot</b>").unwrap();
+  hot_svc.register_template("cold/Unused.cordis", "<p>cold</p>").unwrap();
+  hot_svc.register_template("pages/Hot.cordis", "---\nimport Leaf from \"../shared/Leaf.cordis\";\n---\n<main><Leaf /></main>").unwrap();
+  // First render populates resolved.by_id; second render hits resolved.by_id and must still refresh hot bits.
+  assert_eq!(hot_svc.render("pages/Hot.cordis", &HashMap::new()).unwrap().html, "<main><b>hot</b></main>");
+  assert_eq!(hot_svc.render("pages/Hot.cordis", &HashMap::new()).unwrap().html, "<main><b>hot</b></main>");
+  // Inserting a 4th template evicts cold/Unused.cordis while preserving shared/Leaf.cordis and pages/Hot.cordis.
+  hot_svc.register_template("cold/New.cordis", "<p>new</p>").unwrap();
+  assert!(hot_svc.get_by_path("cold/Unused.cordis").is_none());
+  assert!(hot_svc.get_by_path("shared/Leaf.cordis").is_some());
+  assert_eq!(hot_svc.render("pages/Hot.cordis", &HashMap::new()).unwrap().html, "<main><b>hot</b></main>");
+
+  // 4. Identical templates in separate directories resolve their own siblings without hash-to-path collisions.
+  let scoped = TemplateService::new();
+  scoped.register_template("dir_a/Leaf.cordis", "<span>A</span>").unwrap();
+  scoped.register_template("dir_b/Leaf.cordis", "<span>B</span>").unwrap();
+  let shared_wrap = "---\nimport Leaf from \"./Leaf.cordis\";\n---\n<div><Leaf /></div>";
+  let a_out = scoped.register_template("dir_a/Wrap.cordis", shared_wrap).unwrap();
+  let b_out = scoped.register_template("dir_b/Wrap.cordis", shared_wrap).unwrap();
+  assert_eq!(a_out.hash, b_out.hash);
+  assert_eq!(b_out.status, CacheStatus::Deduplicated);
+
+  assert_eq!(scoped.render("dir_a/Wrap.cordis", &HashMap::new()).unwrap().html, "<div><span>A</span></div>");
+  assert_eq!(scoped.render("dir_b/Wrap.cordis", &HashMap::new()).unwrap().html, "<div><span>B</span></div>");
+
+  // In render_context(), distinct fallback names keyed via flat_paths resolve each colliding Wrap's own directory.
+  scoped.register_template("pages/UseA.cordis", "---\nimport WrapA from \"../dir_a/Wrap.cordis\";\n---\n<WrapA />").unwrap();
+  scoped.register_template("pages/UseB.cordis", "---\nimport WrapB from \"../dir_b/Wrap.cordis\";\n---\n<WrapB />").unwrap();
+  let all_rc = scoped.render_context();
+  assert_eq!(render_to_string(&compile("<WrapA /><WrapB />"), &HashMap::new(), &all_rc).unwrap(), "<div><span>A</span></div><div><span>B</span></div>");
+}

@@ -1127,12 +1127,12 @@ impl<'a> Scanner<'a> {
       return Ok(false);
     }
     let open = self.i;
-    let (_, after, self_closing) = scan_tag_open(after_lt).ok_or_else(|| TemplateError::parse(format!("unclosed `<{tag}>`"), self.sp(open)))?;
-    let after_open = self.end - after.len();
-    if self_closing {
-      lit.push_str(&self.src[open..after_open]);
-      self.i = after_open;
+    let (_, after, _) = scan_tag_open(after_lt).ok_or_else(|| TemplateError::parse(format!("unclosed `<{tag}>`"), self.sp(open)))?;
+    if tag.eq_ignore_ascii_case("plaintext") {
+      lit.push_str(&self.src[open..self.end]);
+      self.i = self.end;
     } else {
+      let after_open = self.end - after.len();
       let (_, close_end) = find_raw_tag_close(&self.src[after_open..self.end], tag).ok_or_else(|| TemplateError::parse(format!("unclosed `<{tag}>` raw-text element"), self.sp(open)))?;
       let full_end = after_open + close_end;
       lit.push_str(&self.src[open..full_end]);
@@ -1588,7 +1588,14 @@ fn html_tag_name_len(s: &str) -> usize {
 }
 
 fn is_raw_text_tag(tag: &str) -> bool {
-  tag.eq_ignore_ascii_case("style") || tag.eq_ignore_ascii_case("script") || tag.eq_ignore_ascii_case("textarea") || tag.eq_ignore_ascii_case("title")
+  tag.eq_ignore_ascii_case("style")
+    || tag.eq_ignore_ascii_case("script")
+    || tag.eq_ignore_ascii_case("textarea")
+    || tag.eq_ignore_ascii_case("title")
+    || tag.eq_ignore_ascii_case("xmp")
+    || tag.eq_ignore_ascii_case("noembed")
+    || tag.eq_ignore_ascii_case("noframes")
+    || tag.eq_ignore_ascii_case("plaintext")
 }
 
 fn is_lowercase_html_start(rest: &str) -> bool {
@@ -1837,11 +1844,18 @@ pub(crate) type ScopedByPath = HashMap<PathBuf, HashMap<String, (PathBuf, Arc<Co
 pub(crate) struct ScopedComponents {
   root: Option<PathBuf>,
   by_path: ScopedByPath,
-  hash_to_path: HashMap<Blake3Hash, PathBuf>,
+  hash_to_path: HashMap<Blake3Hash, Option<PathBuf>>,
+  flat_paths: HashMap<String, (Blake3Hash, PathBuf)>,
 }
 impl ScopedComponents {
-  pub(crate) fn new(root: Option<PathBuf>, by_path: ScopedByPath, hash_to_path: HashMap<Blake3Hash, PathBuf>) -> Self {
-    Self { root, by_path, hash_to_path }
+  pub(crate) fn new(root: Option<PathBuf>, by_path: ScopedByPath, hash_to_path: HashMap<Blake3Hash, Option<PathBuf>>, flat_paths: HashMap<String, (Blake3Hash, PathBuf)>) -> Self {
+    Self { root, by_path, hash_to_path, flat_paths }
+  }
+  pub(crate) fn by_path(&self) -> &ScopedByPath {
+    &self.by_path
+  }
+  fn resolve_fallback_path(&self, name: &str, hash: &Blake3Hash) -> Option<&Path> {
+    self.flat_paths.get(name).filter(|(h, _)| h == hash).map(|(_, p)| p.as_path()).or_else(|| self.hash_to_path.get(hash).and_then(Option::as_deref))
   }
 }
 
@@ -2148,6 +2162,7 @@ impl<'a> SlotScope<'a> {
 struct Eval<'a> {
   budget: &'a mut VmBudget,
   ctx: &'a RenderContext,
+  root_path: Option<&'a Path>,
   depth: usize,
   op_depth: usize,
   allow_async: bool,
@@ -2326,14 +2341,14 @@ impl Eval<'_> {
         }
         IrOp::ComponentCall { name, props, slots: cs } => {
           let (child_path, child) = match (self.ctx.scoped_components.as_deref(), cur_path) {
-            (Some(sc), Some(p)) if self.depth > 0 => sc.by_path.get(p).and_then(|m| m.get(name)).map(|(dp, dt)| (Some(dp.as_path()), dt.as_ref())),
+            (Some(sc), Some(p)) if self.root_path != Some(p) => sc.by_path.get(p).and_then(|m| m.get(name)).map(|(dp, dt)| (Some(dp.as_path()), dt.as_ref())),
             (Some(sc), Some(p)) => sc
               .by_path
               .get(p)
               .and_then(|m| m.get(name))
               .map(|(dp, dt)| (Some(dp.as_path()), dt.as_ref()))
-              .or_else(|| self.ctx.components.get(name).map(|dt| (sc.hash_to_path.get(&dt.hash).map(PathBuf::as_path), dt.as_ref()))),
-            (sc, _) => self.ctx.components.get(name).map(|dt| (sc.and_then(|s| s.hash_to_path.get(&dt.hash).map(PathBuf::as_path)), dt.as_ref())),
+              .or_else(|| self.ctx.components.get(name).map(|dt| (sc.resolve_fallback_path(name, &dt.hash), dt.as_ref()))),
+            (sc, _) => self.ctx.components.get(name).map(|dt| (sc.and_then(|s| s.resolve_fallback_path(name, &dt.hash)), dt.as_ref())),
           }
           .ok_or_else(|| TemplateError::Render(format!("component `<{name}>` is not registered")))?;
           let slot_scope = (!cs.is_empty()).then(|| SlotScope::new(cs, cur_path, env, frames, slots));
@@ -2378,9 +2393,9 @@ fn map_ssr_err(e: SsrError) -> TemplateError {
 fn eval_root(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext, allow_async: bool) -> Result<Vec<Seg>, TemplateError> {
   let cap = tpl.estimated_size.min(ctx.limits.max_allocations);
   let (mut segs, mut budget) = (vec![Seg::Ready(String::with_capacity(cap))], VmBudget::new(ctx.limits));
-  let root_path = ctx.scoped_components.as_deref().and_then(|sc| sc.root.as_deref().or_else(|| sc.hash_to_path.get(&tpl.hash).map(PathBuf::as_path)));
+  let root_path = ctx.scoped_components.as_deref().and_then(|sc| sc.root.as_deref().or_else(|| sc.hash_to_path.get(&tpl.hash).and_then(Option::as_deref)));
   let mut out = OutputBuf { segs: &mut segs, main_ref: None };
-  Eval { budget: &mut budget, ctx, depth: 0, op_depth: 0, allow_async, raw_attr_mode: false }.eval_tpl(tpl, root_path, Props::Root(props), None, &mut out)?;
+  Eval { budget: &mut budget, ctx, root_path, depth: 0, op_depth: 0, allow_async, raw_attr_mode: false }.eval_tpl(tpl, root_path, Props::Root(props), None, &mut out)?;
   Ok(segs)
 }
 pub fn render_to_string(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> {
