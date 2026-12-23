@@ -254,3 +254,238 @@ async fn watch_path_dispose_completes_promptly_during_burst_activity() {
   assert!(leaked.is_err(), "expected zero events emitted after disposal, got {leaked:?}");
   let _ = std::fs::remove_dir_all(&root);
 }
+
+#[cfg(unix)]
+async fn wait_for_event_suffix(rx: &mut tokio::sync::mpsc::UnboundedReceiver<WatchEvent>, suffix: &str, timeout: Duration) -> WatchEvent {
+  tokio::time::timeout(timeout, async {
+    loop {
+      let ev = rx.recv().await.expect("watch event channel closed");
+      if ev.url.as_str().ends_with(suffix) {
+        return ev;
+      }
+    }
+  })
+  .await
+  .unwrap_or_else(|_| panic!("timed out waiting for watch event ending with {suffix}"))
+}
+
+#[cfg(unix)]
+async fn assert_no_event_matching(rx: &mut tokio::sync::mpsc::UnboundedReceiver<WatchEvent>, predicate: impl Fn(&WatchEvent) -> bool, window: Duration) {
+  let deadline = tokio::time::Instant::now() + window;
+  while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+    assert!(!predicate(&ev), "unexpected watch event received: {ev:?}");
+  }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn watch_path_symlink_enforces_root_containment_for_external_nested_symlinks() {
+  use std::os::unix::fs::symlink;
+
+  let root = make_temp_dir("symlink-contain-root");
+  let ext = make_temp_dir("symlink-contain-ext");
+  let ext_nested = make_temp_dir("symlink-contain-nested");
+
+  symlink(&ext, root.join("link_ext")).unwrap();
+
+  let root_url = Url::from_directory_path(&root).unwrap();
+  let ext_url = Url::from_directory_path(&ext).unwrap();
+  let watcher = Arc::new(Watcher::new(root_url.clone(), WatchOptions { filter: None, debounce_ms: Some(15) }));
+  let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<WatchEvent>();
+  let _unsub = watcher.on_event(move |ev| {
+    let _ = ev_tx.send(ev);
+  });
+  let dispose = watch_path(Arc::clone(&watcher), root.clone()).unwrap();
+
+  // Create a directory symlink inside the external target pointing to ext_nested.
+  // Because this symlink is outside `root`, it must NOT be registered as a root alias
+  // and must NOT emit out-of-root URLs.
+  symlink(&ext_nested, ext.join("inner_link")).unwrap();
+  tokio::time::sleep(Duration::from_millis(80)).await;
+  std::fs::write(ext_nested.join("secret.txt"), b"hidden").unwrap();
+
+  // Trigger a valid in-root event through link_ext to confirm the watcher is alive.
+  std::fs::write(ext.join("visible.txt"), b"ok").unwrap();
+  let ev = wait_for_event_suffix(&mut ev_rx, "/link_ext/visible.txt", Duration::from_secs(3)).await;
+  assert!(ev.url.as_str().starts_with(root_url.as_str()));
+
+  // Ensure no out-of-root event referencing `ext` or `ext_nested` leaked.
+  assert_no_event_matching(&mut ev_rx, |e| !e.url.as_str().starts_with(root_url.as_str()) || e.url.as_str().starts_with(ext_url.as_str()), Duration::from_millis(250)).await;
+
+  watcher.dispose();
+  dispose();
+  let _ = std::fs::remove_dir_all(&root);
+  let _ = std::fs::remove_dir_all(&ext);
+  let _ = std::fs::remove_dir_all(&ext_nested);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn watch_path_symlink_retarget_to_ancestor_cleans_up_old_external_watch() {
+  use std::os::unix::fs::symlink;
+
+  let root = make_temp_dir("symlink-cycle-root");
+  let ext = make_temp_dir("symlink-cycle-ext");
+  let link_path = root.join("alias");
+  symlink(&ext, &link_path).unwrap();
+
+  let root_url = Url::from_directory_path(&root).unwrap();
+  let watcher = Arc::new(Watcher::new(root_url, WatchOptions { filter: None, debounce_ms: Some(15) }));
+  let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<WatchEvent>();
+  let _unsub = watcher.on_event(move |ev| {
+    let _ = ev_tx.send(ev);
+  });
+  let dispose = watch_path(Arc::clone(&watcher), root.clone()).unwrap();
+
+  // Confirm initial external alias works.
+  std::fs::write(ext.join("before.txt"), b"1").unwrap();
+  wait_for_event_suffix(&mut ev_rx, "/alias/before.txt", Duration::from_secs(3)).await;
+
+  // Atomically retarget `alias` to `root` (an ancestor cycle).
+  let tmp_link = root.join("alias_tmp_swap");
+  symlink(&root, &tmp_link).unwrap();
+  std::fs::rename(&tmp_link, &link_path).unwrap();
+  tokio::time::sleep(Duration::from_millis(120)).await;
+  while ev_rx.try_recv().is_ok() {}
+
+  // Writing to the old external target must no longer emit events through `/alias/`.
+  std::fs::write(ext.join("after_retarget.txt"), b"2").unwrap();
+  assert_no_event_matching(&mut ev_rx, |e| e.url.as_str().contains("after_retarget.txt"), Duration::from_millis(250)).await;
+
+  watcher.dispose();
+  dispose();
+  let _ = std::fs::remove_dir_all(&root);
+  let _ = std::fs::remove_dir_all(&ext);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn watch_path_directory_rename_out_cleans_up_nested_symlink_watches() {
+  use std::os::unix::fs::symlink;
+
+  let root = make_temp_dir("symlink-rename-out-root");
+  let outside = make_temp_dir("symlink-rename-out-outside");
+  let ext = make_temp_dir("symlink-rename-out-ext");
+  let container = root.join("container");
+  std::fs::create_dir_all(&container).unwrap();
+  symlink(&ext, container.join("ext_link")).unwrap();
+
+  let root_url = Url::from_directory_path(&root).unwrap();
+  let watcher = Arc::new(Watcher::new(root_url, WatchOptions { filter: None, debounce_ms: Some(15) }));
+  let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<WatchEvent>();
+  let _unsub = watcher.on_event(move |ev| {
+    let _ = ev_tx.send(ev);
+  });
+  let dispose = watch_path(Arc::clone(&watcher), root.clone()).unwrap();
+
+  // Confirm initial nested external alias works.
+  std::fs::write(ext.join("before_move.txt"), b"1").unwrap();
+  wait_for_event_suffix(&mut ev_rx, "/container/ext_link/before_move.txt", Duration::from_secs(3)).await;
+
+  // Rename `container` out of `root` -> RenameMode::From must clean up nested aliases.
+  std::fs::rename(&container, outside.join("container_moved")).unwrap();
+  tokio::time::sleep(Duration::from_millis(120)).await;
+  while ev_rx.try_recv().is_ok() {}
+
+  // Edits to `ext` must no longer produce events under `root`.
+  std::fs::write(ext.join("after_move.txt"), b"2").unwrap();
+  assert_no_event_matching(&mut ev_rx, |e| e.url.as_str().contains("after_move.txt"), Duration::from_millis(250)).await;
+
+  watcher.dispose();
+  dispose();
+  let _ = std::fs::remove_dir_all(&root);
+  let _ = std::fs::remove_dir_all(&outside);
+  let _ = std::fs::remove_dir_all(&ext);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn watch_path_overlapping_external_targets_preserve_remaining_watches() {
+  use std::os::unix::fs::symlink;
+
+  let root = make_temp_dir("symlink-overlap-root");
+  let ext_parent = make_temp_dir("symlink-overlap-ext");
+  let ext_child = ext_parent.join("child");
+  std::fs::create_dir_all(&ext_child).unwrap();
+
+  let parent_link = root.join("link_parent");
+  let child_link = root.join("link_child");
+  symlink(&ext_parent, &parent_link).unwrap();
+  symlink(&ext_child, &child_link).unwrap();
+
+  let root_url = Url::from_directory_path(&root).unwrap();
+  let watcher = Arc::new(Watcher::new(root_url, WatchOptions { filter: None, debounce_ms: Some(15) }));
+  let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<WatchEvent>();
+  let _unsub = watcher.on_event(move |ev| {
+    let _ = ev_tx.send(ev);
+  });
+  let dispose = watch_path(Arc::clone(&watcher), root.clone()).unwrap();
+
+  // Remove the parent link -> child_link must still receive events (re-watched if needed).
+  std::fs::remove_file(&parent_link).unwrap();
+  tokio::time::sleep(Duration::from_millis(120)).await;
+  while ev_rx.try_recv().is_ok() {}
+
+  std::fs::write(ext_child.join("still_watched.txt"), b"child-ok").unwrap();
+  wait_for_event_suffix(&mut ev_rx, "/link_child/still_watched.txt", Duration::from_secs(3)).await;
+
+  // Re-add parent_link, then remove child_link -> parent_link must still watch ext_child.
+  symlink(&ext_parent, &parent_link).unwrap();
+  tokio::time::sleep(Duration::from_millis(120)).await;
+  std::fs::remove_file(&child_link).unwrap();
+  tokio::time::sleep(Duration::from_millis(120)).await;
+  while ev_rx.try_recv().is_ok() {}
+
+  std::fs::write(ext_child.join("via_parent.txt"), b"parent-ok").unwrap();
+  wait_for_event_suffix(&mut ev_rx, "/link_parent/child/via_parent.txt", Duration::from_secs(3)).await;
+
+  watcher.dispose();
+  dispose();
+  let _ = std::fs::remove_dir_all(&root);
+  let _ = std::fs::remove_dir_all(&ext_parent);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn watch_path_deleted_and_recreated_external_target_rewatches_cleanly() {
+  use std::os::unix::fs::symlink;
+
+  let root = make_temp_dir("symlink-recreate-root");
+  let ext_base = make_temp_dir("symlink-recreate-base");
+  let ext_target = ext_base.join("target");
+  std::fs::create_dir_all(&ext_target).unwrap();
+
+  let link_path = root.join("ext_link");
+  symlink(&ext_target, &link_path).unwrap();
+
+  let root_url = Url::from_directory_path(&root).unwrap();
+  let watcher = Arc::new(Watcher::new(root_url, WatchOptions { filter: None, debounce_ms: Some(15) }));
+  let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<WatchEvent>();
+  let _unsub = watcher.on_event(move |ev| {
+    let _ = ev_tx.send(ev);
+  });
+  let dispose = watch_path(Arc::clone(&watcher), root.clone()).unwrap();
+
+  // Confirm initial target works.
+  std::fs::write(ext_target.join("v1.txt"), b"v1").unwrap();
+  wait_for_event_suffix(&mut ev_rx, "/ext_link/v1.txt", Duration::from_secs(3)).await;
+
+  // Delete external target so watched_targets prunes the stale watch.
+  std::fs::remove_dir_all(&ext_target).unwrap();
+  tokio::time::sleep(Duration::from_millis(120)).await;
+
+  // Recreate external target and recreate symlink to re-register a fresh OS watch.
+  std::fs::create_dir_all(&ext_target).unwrap();
+  std::fs::remove_file(&link_path).unwrap();
+  symlink(&ext_target, &link_path).unwrap();
+  tokio::time::sleep(Duration::from_millis(120)).await;
+  while ev_rx.try_recv().is_ok() {}
+
+  std::fs::write(ext_target.join("v2.txt"), b"v2").unwrap();
+  wait_for_event_suffix(&mut ev_rx, "/ext_link/v2.txt", Duration::from_secs(3)).await;
+
+  watcher.dispose();
+  dispose();
+  let _ = std::fs::remove_dir_all(&root);
+  let _ = std::fs::remove_dir_all(&ext_base);
+}

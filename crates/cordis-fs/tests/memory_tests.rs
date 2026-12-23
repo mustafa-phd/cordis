@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use cordis_fs::memory::*;
-use cordis_fs::{EntryType, Fs, FsErrorCode, FsProvider, ReadOptions, TransferOptions, WatchFilter, WatchOptions, WriteOptions, bytes_stream, collect_stream};
+use cordis_fs::{EntryType, Fs, FsErrorCode, FsProvider, ReadOptions, TransferOptions, WatchEvent, WatchEventKind, WatchFilter, WatchOptions, WriteOptions, bytes_stream, collect_stream};
 use futures_util::TryStreamExt;
 use url::Url;
 
@@ -110,7 +110,10 @@ async fn prefix_trie_watchers_delivery_disposal_and_rename() {
   // Rename src -> dst exercises ancestor, destination-root, descendant, exact, and skipped subtrees.
   fs.rename("src", "dst").await.unwrap();
 
-  assert_eq!(*lock(&seen_root), vec!["memory:///dst/other/c.txt", "memory:///dst/sub/a.txt", "memory:///dst/sub/b.log",]);
+  assert_eq!(
+    *lock(&seen_root),
+    vec!["memory:///src/other/c.txt", "memory:///src/sub/a.txt", "memory:///src/sub/b.log", "memory:///dst/other/c.txt", "memory:///dst/sub/a.txt", "memory:///dst/sub/b.log",]
+  );
   assert_eq!(*lock(&seen_dst), vec!["memory:///dst/other/c.txt", "memory:///dst/sub/a.txt", "memory:///dst/sub/b.log",]);
   assert_eq!(*lock(&seen_dst_sub_txt), vec!["memory:///dst/sub/a.txt"]);
   assert_eq!(*lock(&seen_exact), vec!["memory:///dst/sub/a.txt"]);
@@ -123,7 +126,7 @@ async fn prefix_trie_watchers_delivery_disposal_and_rename() {
 
   fs.file("dst/sub/a.txt").unwrap().write("updated", WriteOptions::default()).await.unwrap();
 
-  assert_eq!(lock(&seen_root).len(), 4);
+  assert_eq!(lock(&seen_root).len(), 7);
   assert_eq!(lock(&seen_dst).len(), 3);
   assert_eq!(lock(&seen_dst_sub_txt).len(), 2);
   assert_eq!(lock(&seen_exact).len(), 1);
@@ -376,4 +379,136 @@ async fn large_tree_bounded_readdir_remove_and_rename() {
   assert_eq!(mem.readdir(Url::parse("memory:///moved_050").unwrap()).await.unwrap().try_collect::<Vec<_>>().await.unwrap().len(), 25);
   mem.remove(Url::parse("memory:///moved_050").unwrap(), true).await.unwrap();
   assert_eq!(mem.readdir(Url::parse("memory:///").unwrap()).await.unwrap().try_collect::<Vec<_>>().await.unwrap().len(), 199);
+}
+
+#[tokio::test]
+async fn memory_watcher_emits_typed_events_and_filters_directories_from_on_change() {
+  let mem = Arc::new(MemoryFs::new());
+  let fs = Fs::with_base_url("memory:///").unwrap();
+  fs.mount("memory:", Arc::clone(&mem) as Arc<dyn FsProvider>).unwrap().detach();
+
+  let events = Arc::new(Mutex::new(Vec::<WatchEvent>::new()));
+  let changes = Arc::new(Mutex::new(Vec::<String>::new()));
+  let w = fs.watch("memory:///", WatchOptions::default()).unwrap();
+  let ev_cb = Arc::clone(&events);
+  let _u1 = w.on_event(move |ev| lock(&ev_cb).push(ev));
+  let ch_cb = Arc::clone(&changes);
+  let _u2 = w.on_change(move |u| lock(&ch_cb).push(u.to_string()));
+
+  // mkdir -> CreateDir (on_event only, not on_change).
+  mem.mkdir(Url::parse("memory:///dir").unwrap(), false).await.unwrap();
+  // set_permissions on dir -> skipped entirely.
+  mem.set_permissions(Url::parse("memory:///dir").unwrap(), 0o700).await.unwrap();
+  // write new file -> Create.
+  mem.write(Url::parse("memory:///dir/a.txt").unwrap(), bytes_stream(b"v1".to_vec()), TransferOptions::default()).await.unwrap();
+  // write existing file -> Modify.
+  mem.write(Url::parse("memory:///dir/a.txt").unwrap(), bytes_stream(b"v2".to_vec()), TransferOptions::default()).await.unwrap();
+  // set_permissions on file -> Modify.
+  mem.set_permissions(Url::parse("memory:///dir/a.txt").unwrap(), 0o600).await.unwrap();
+  // remove file -> Remove.
+  mem.remove(Url::parse("memory:///dir/a.txt").unwrap(), false).await.unwrap();
+  // remove empty dir -> RemoveDir (on_event only, not on_change).
+  mem.remove(Url::parse("memory:///dir").unwrap(), false).await.unwrap();
+
+  let evs: Vec<(String, WatchEventKind)> = lock(&events).iter().map(|e| (e.url.to_string(), e.kind)).collect();
+  assert_eq!(
+    evs,
+    vec![
+      ("memory:///dir".to_owned(), WatchEventKind::CreateDir),
+      ("memory:///dir/a.txt".to_owned(), WatchEventKind::Create),
+      ("memory:///dir/a.txt".to_owned(), WatchEventKind::Modify),
+      ("memory:///dir/a.txt".to_owned(), WatchEventKind::Modify),
+      ("memory:///dir/a.txt".to_owned(), WatchEventKind::Remove),
+      ("memory:///dir".to_owned(), WatchEventKind::RemoveDir),
+    ]
+  );
+
+  // on_change must only see file events (Create, Modify, Modify, Remove) and zero directory events.
+  assert_eq!(*lock(&changes), vec!["memory:///dir/a.txt", "memory:///dir/a.txt", "memory:///dir/a.txt", "memory:///dir/a.txt"]);
+
+  w.dispose();
+}
+
+#[tokio::test]
+async fn memory_watcher_applies_directory_aware_filter_rules() {
+  let mem = Arc::new(MemoryFs::new());
+  let fs = Fs::with_base_url("memory:///").unwrap();
+  fs.mount("memory:", Arc::clone(&mem) as Arc<dyn FsProvider>).unwrap().detach();
+
+  // Directory-only exclusion rule `!build/` should ignore directory events for `build`
+  // while still matching a file literally named `build` if one existed, and matching `src`.
+  let events = Arc::new(Mutex::new(Vec::<(String, WatchEventKind)>::new()));
+  let w = fs.watch("memory:///", WatchOptions { filter: Some(WatchFilter::Patterns(vec!["**".to_owned(), "!build/".to_owned()])), ..Default::default() }).unwrap();
+  let ev_cb = Arc::clone(&events);
+  let _u = w.on_event(move |ev| lock(&ev_cb).push((ev.url.to_string(), ev.kind)));
+
+  mem.mkdir(Url::parse("memory:///build").unwrap(), false).await.unwrap();
+  mem.mkdir(Url::parse("memory:///src").unwrap(), false).await.unwrap();
+  mem.write(Url::parse("memory:///src/main.rs").unwrap(), bytes_stream(b"fn main() {}".to_vec()), TransferOptions::default()).await.unwrap();
+  mem.remove(Url::parse("memory:///build").unwrap(), false).await.unwrap();
+
+  assert_eq!(*lock(&events), vec![("memory:///src".to_owned(), WatchEventKind::CreateDir), ("memory:///src/main.rs".to_owned(), WatchEventKind::Create),]);
+
+  w.dispose();
+}
+
+#[tokio::test]
+async fn memory_watcher_notifies_source_and_destination_on_file_and_dir_rename() {
+  let mem = Arc::new(MemoryFs::new());
+  let tree = BTreeMap::from([
+    ("from/file.txt".to_owned(), MemoryTree::text("hello")),
+    ("from/existing.txt".to_owned(), MemoryTree::text("new")),
+    ("to/existing.txt".to_owned(), MemoryTree::text("old")),
+    ("dir_src/sub/item.txt".to_owned(), MemoryTree::text("item")),
+  ]);
+  mem.populate("memory:", &tree).unwrap();
+
+  let fs = Fs::with_base_url("memory:///").unwrap();
+  fs.mount("memory:", Arc::clone(&mem) as Arc<dyn FsProvider>).unwrap().detach();
+
+  let attach_events = |path: &str| {
+    let seen = Arc::new(Mutex::new(Vec::<(String, WatchEventKind)>::new()));
+    let cb = Arc::clone(&seen);
+    let w = fs.watch(path, WatchOptions::default()).unwrap();
+    let u = w.on_event(move |ev| lock(&cb).push((ev.url.to_string(), ev.kind)));
+    (w, u, seen)
+  };
+
+  let (w_from, _u1, seen_from) = attach_events("memory:///from");
+  let (w_to, _u2, seen_to) = attach_events("memory:///to");
+  let (w_dir_src, _u3, seen_dir_src) = attach_events("memory:///dir_src");
+  let (w_dir_dst, _u4, seen_dir_dst) = attach_events("memory:///dir_dst");
+
+  // 1. File rename to new destination -> Remove on source, Create on destination.
+  mem.rename(Url::parse("memory:///from/file.txt").unwrap(), Url::parse("memory:///to/file.txt").unwrap()).await.unwrap();
+  // 2. File rename overwriting existing destination -> Remove on source, Modify on destination.
+  mem.rename(Url::parse("memory:///from/existing.txt").unwrap(), Url::parse("memory:///to/existing.txt").unwrap()).await.unwrap();
+
+  assert_eq!(*lock(&seen_from), vec![("memory:///from/file.txt".to_owned(), WatchEventKind::Remove), ("memory:///from/existing.txt".to_owned(), WatchEventKind::Remove),]);
+  assert_eq!(*lock(&seen_to), vec![("memory:///to/file.txt".to_owned(), WatchEventKind::Create), ("memory:///to/existing.txt".to_owned(), WatchEventKind::Modify),]);
+
+  // 3. Directory rename -> RemoveDir/Remove on source subtree, CreateDir/Create on destination subtree.
+  mem.rename(Url::parse("memory:///dir_src").unwrap(), Url::parse("memory:///dir_dst").unwrap()).await.unwrap();
+
+  assert_eq!(
+    *lock(&seen_dir_src),
+    vec![
+      ("memory:///dir_src".to_owned(), WatchEventKind::RemoveDir),
+      ("memory:///dir_src/sub".to_owned(), WatchEventKind::RemoveDir),
+      ("memory:///dir_src/sub/item.txt".to_owned(), WatchEventKind::Remove),
+    ]
+  );
+  assert_eq!(
+    *lock(&seen_dir_dst),
+    vec![
+      ("memory:///dir_dst".to_owned(), WatchEventKind::CreateDir),
+      ("memory:///dir_dst/sub".to_owned(), WatchEventKind::CreateDir),
+      ("memory:///dir_dst/sub/item.txt".to_owned(), WatchEventKind::Create),
+    ]
+  );
+
+  w_from.dispose();
+  w_to.dispose();
+  w_dir_src.dispose();
+  w_dir_dst.dispose();
 }

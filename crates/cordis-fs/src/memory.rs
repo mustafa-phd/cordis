@@ -2,7 +2,7 @@
 
 use crate::{
   BoxFuture, ByteStream, Capabilities, CompiledWatchFilter, ConditionalCapabilities, DirEntry, DirEntryStream, EntryType, FsError, FsErrorCode, FsProvider, FsResult, RangeCapability, ReadOptions,
-  ReadResult, Stats, SupportedOps, TransferOptions, WatchDisposer, Watcher, WriteResult, bytes_stream,
+  ReadResult, Stats, SupportedOps, TransferOptions, WatchDisposer, WatchEvent, WatchEventKind, Watcher, WriteResult, bytes_stream,
   error::fserr,
   now_millis,
   path::{clamp_range, with_trailing_slash},
@@ -175,8 +175,8 @@ impl Drop for BudgetGuard {
     self.release();
   }
 }
-fn emit(notes: Vec<(Arc<Watcher>, Url)>) {
-  notes.into_iter().for_each(|(w, u)| w.emit_change(u));
+fn emit(notes: Vec<(Arc<Watcher>, WatchEvent)>) {
+  notes.into_iter().for_each(|(w, ev)| w.emit_event(ev));
 }
 fn locate(url: &Url, q: Quotas) -> FsResult<Loc> {
   let (root, path) = (format!("{}://{}/", url.scheme(), url.host_str().unwrap_or("")), url.path());
@@ -219,7 +219,7 @@ fn apply_delta(st: &mut State, budget: &AtomicUsize, bd: isize, ed: isize) {
     st.total_entries = st.total_entries.saturating_sub((-ed) as usize);
   }
 }
-fn notify(st: &mut State, root: &str, segs: &[String], url: &Url) -> Vec<(Arc<Watcher>, Url)> {
+fn notify(st: &mut State, root: &str, segs: &[String], url: &Url, kind: WatchEventKind) -> Vec<(Arc<Watcher>, WatchEvent)> {
   let mut out = Vec::new();
   st.subs.retain(|sub| {
     let Some(w) = sub.watcher.upgrade().filter(|w| !w.is_closed()) else {
@@ -228,8 +228,8 @@ fn notify(st: &mut State, root: &str, segs: &[String], url: &Url) -> Vec<(Arc<Wa
     if sub.root != root || !in_subtree(segs, &sub.prefix) {
       return true;
     }
-    if segs.len() == sub.prefix.len() || sub.filter.as_ref().is_none_or(|f| f.matches(&segs[sub.prefix.len()..].join("/"), false)) {
-      out.push((w, url.clone()));
+    if segs.len() == sub.prefix.len() || sub.filter.as_ref().is_none_or(|f| f.matches(&segs[sub.prefix.len()..].join("/"), kind.is_dir())) {
+      out.push((w, WatchEvent { url: url.clone(), kind }));
     }
     true
   });
@@ -503,7 +503,8 @@ impl FsProvider for MemoryFs {
           tree.insert(loc.segs.clone(), Node::file(incoming, now, mode, ver.clone()));
         }
         apply_delta(&mut st, &self.budget, bd, ed);
-        (ver, notify(&mut st, &loc.root, &loc.segs, &url))
+        let kind = if created { WatchEventKind::Create } else { WatchEventKind::Modify };
+        (ver, notify(&mut st, &loc.root, &loc.segs, &url, kind))
       };
       emit(notes);
       Ok(WriteResult { version: Some(ver) })
@@ -514,18 +515,19 @@ impl FsProvider for MemoryFs {
       let (loc, mut st) = (locate(&url, self.quotas)?, write(&self.state));
       st.parent_ok(&loc.root, &loc.segs, &url)?;
       let mut node = st.roots.get_mut(&loc.root).and_then(|t| t.remove(&loc.segs)).ok_or_else(|| nf(&url))?;
-      let res = if loc.trail && !node.is_dir() {
+      let is_dir = node.is_dir();
+      let res = if loc.trail && !is_dir {
         Err(not_dir(&url))
       } else {
         node.mode = mode & 0o7777;
-        if !node.is_dir() {
+        if !is_dir {
           node.version = st.next_version();
         }
         Ok(())
       };
       st.roots.get_mut(&loc.root).unwrap().insert(loc.segs.clone(), node);
       res?;
-      let notes = notify(&mut st, &loc.root, &loc.segs, &url);
+      let notes = if is_dir { Vec::new() } else { notify(&mut st, &loc.root, &loc.segs, &url, WatchEventKind::Modify) };
       drop(st);
       emit(notes);
       Ok(())
@@ -570,7 +572,7 @@ impl FsProvider for MemoryFs {
           }
           has_dst = true;
         }
-        let (mut bd, mut ed, mut moved_files) = (0isize, 0isize, Vec::new());
+        let (mut bd, mut ed, mut moved) = (0isize, 0isize, Vec::new());
         let tree = st.roots.get_mut(&sl.root).unwrap();
         if !src_dir {
           if has_dst && let Some(old) = tree.remove(&dl.segs) {
@@ -596,9 +598,7 @@ impl FsProvider for MemoryFs {
               let mut nk = Vec::with_capacity(dl.segs.len() + k.len() - sl.segs.len());
               nk.extend_from_slice(&dl.segs);
               nk.extend_from_slice(&k[sl.segs.len()..]);
-              if !node.is_dir() {
-                moved_files.push(nk.clone());
-              }
+              moved.push((k, nk.clone(), node.is_dir()));
               tree.insert(nk, node);
             }
           }
@@ -613,13 +613,24 @@ impl FsProvider for MemoryFs {
         let mut n = Vec::new();
         if src_dir {
           let root_u = Url::parse(&dl.root).unwrap();
-          for segs in moved_files {
-            if let Ok(u) = resolve_path(segs.clone(), Some(&root_u)) {
-              n.extend(notify(&mut st, &dl.root, &segs, &u));
+          for (old_segs, _, is_dir) in &moved {
+            let u = if old_segs == &sl.segs { Ok(src.clone()) } else { resolve_path(old_segs.clone(), Some(&root_u)) };
+            if let Ok(u) = u {
+              let kind = if *is_dir { WatchEventKind::RemoveDir } else { WatchEventKind::Remove };
+              n.extend(notify(&mut st, &sl.root, old_segs, &u, kind));
+            }
+          }
+          for (_, new_segs, is_dir) in &moved {
+            let u = if new_segs == &dl.segs { Ok(dest.clone()) } else { resolve_path(new_segs.clone(), Some(&root_u)) };
+            if let Ok(u) = u {
+              let kind = if *is_dir { WatchEventKind::CreateDir } else { WatchEventKind::Create };
+              n.extend(notify(&mut st, &dl.root, new_segs, &u, kind));
             }
           }
         } else {
-          n.extend(notify(&mut st, &dl.root, &dl.segs, &dest));
+          n.extend(notify(&mut st, &sl.root, &sl.segs, &src, WatchEventKind::Remove));
+          let dst_kind = if has_dst { WatchEventKind::Modify } else { WatchEventKind::Create };
+          n.extend(notify(&mut st, &dl.root, &dl.segs, &dest, dst_kind));
         }
         n
       };
@@ -637,7 +648,8 @@ impl FsProvider for MemoryFs {
       let notes = {
         let mut st = write(&self.state);
         let dir = st.get_node(&loc, &url)?.is_dir();
-        let (mut bd, mut ed, tree) = (0isize, 0isize, st.roots.get_mut(&loc.root).unwrap());
+        let (mut bd, mut ed, mut removed) = (0isize, 0isize, Vec::new());
+        let tree = st.roots.get_mut(&loc.root).unwrap();
         if !dir {
           if let Some(old) = tree.remove(&loc.segs) {
             bd -= old.bytes() as isize;
@@ -656,6 +668,7 @@ impl FsProvider for MemoryFs {
             if let Some(old) = tree.remove(&k) {
               bd -= old.bytes() as isize;
               ed -= 1;
+              removed.push((k, old.is_dir()));
             }
           }
         }
@@ -663,7 +676,21 @@ impl FsProvider for MemoryFs {
           p.mtime = now;
         }
         apply_delta(&mut st, &self.budget, bd, ed);
-        notify(&mut st, &loc.root, &loc.segs, &url)
+        if dir && recursive {
+          let root_u = Url::parse(&loc.root).unwrap();
+          let mut n = Vec::new();
+          for (k, is_dir) in removed.into_iter().rev() {
+            let kind = if is_dir { WatchEventKind::RemoveDir } else { WatchEventKind::Remove };
+            let u = if k == loc.segs { Ok(url.clone()) } else { resolve_path(k.clone(), Some(&root_u)) };
+            if let Ok(u) = u {
+              n.extend(notify(&mut st, &loc.root, &k, &u, kind));
+            }
+          }
+          n
+        } else {
+          let kind = if dir { WatchEventKind::RemoveDir } else { WatchEventKind::Remove };
+          notify(&mut st, &loc.root, &loc.segs, &url, kind)
+        }
       };
       emit(notes);
       Ok(())
@@ -758,7 +785,7 @@ impl FsProvider for MemoryFs {
           tree.insert(p, Node::dir(now));
         }
         apply_delta(&mut st, &self.budget, 0, ed);
-        notify(&mut st, &loc.root, &loc.segs, &url)
+        notify(&mut st, &loc.root, &loc.segs, &url, WatchEventKind::CreateDir)
       };
       emit(notes);
       Ok(())

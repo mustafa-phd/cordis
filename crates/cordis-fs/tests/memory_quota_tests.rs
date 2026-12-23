@@ -56,7 +56,7 @@ async fn memory_quota_max_entries_enforced_across_mkdir_write_populate() {
 
 #[tokio::test]
 async fn memory_remove_and_rename_large_nested_subtree_o1_accounting() {
-  let mem = MemoryFs::new();
+  let mem = MemoryFs::new().with_max_entries(2_111);
 
   // Populate a large nested tree:
   // 1 top dir ("tree") + 10 branch dirs + 100 leaf dirs + 2000 files = 2111 entries.
@@ -78,20 +78,56 @@ async fn memory_remove_and_rename_large_nested_subtree_o1_accounting() {
 
   mem.populate("memory://test/", &root_map).unwrap();
 
-  // Rename entire large subtree -> totals must remain exact.
+  // At exact 2,111 entry limit, adding 1 more entry must be rejected.
+  assert_eq!(mem.mkdir(mem_url("/overflow"), false).await.unwrap_err().code, FsErrorCode::Unknown);
+
+  // Rename entire large subtree -> totals must remain exact (still at 2,111 limit).
   mem.rename(mem_url("/tree"), mem_url("/moved")).await.unwrap();
+  assert_eq!(mem.stat(mem_url("/tree"), false).await.unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(mem.stat(mem_url("/moved/b-00/s-00/f-00.bin"), false).await.unwrap().size, 128);
+  assert_eq!(mem.mkdir(mem_url("/overflow"), false).await.unwrap_err().code, FsErrorCode::Unknown);
 
-  // Move one branch out to top-level -> totals still exact.
+  // Move one branch out to top-level -> totals still exact (2,111).
   mem.rename(mem_url("/moved/b-00"), mem_url("/detached_b00")).await.unwrap();
+  assert_eq!(mem.stat(mem_url("/moved/b-00"), false).await.unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(mem.stat(mem_url("/detached_b00/s-00/f-00.bin"), false).await.unwrap().size, 128);
+  assert_eq!(mem.mkdir(mem_url("/overflow"), false).await.unwrap_err().code, FsErrorCode::Unknown);
 
-  // Remove the detached branch.
+  // Remove the detached branch (1 branch dir + 10 leaf dirs + 200 files = 211 entries reclaimed).
   mem.remove(mem_url("/detached_b00"), true).await.unwrap();
+  assert_eq!(mem.stat(mem_url("/detached_b00"), false).await.unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(mem.stat(mem_url("/detached_b00/s-00/f-00.bin"), false).await.unwrap_err().code, FsErrorCode::NotFound);
 
-  // Rename a file over another existing file.
+  // Verify exact 211 entries reclaimed: 212 new entries fail atomically, 211 succeed to exact limit.
+  let probe_tree = |count: usize| -> BTreeMap<String, MemoryTree> {
+    let mut files = BTreeMap::new();
+    for i in 0..count - 1 {
+      files.insert(format!("p-{i:03}.bin"), MemoryTree::bytes(b"p".to_vec()));
+    }
+    BTreeMap::from([("probe".to_string(), MemoryTree::dir(files))])
+  };
+  assert_eq!(mem.populate("memory://test/", &probe_tree(212)).unwrap_err().code, FsErrorCode::Unknown);
+  mem.populate("memory://test/", &probe_tree(211)).unwrap();
+  assert_eq!(mem.mkdir(mem_url("/overflow"), false).await.unwrap_err().code, FsErrorCode::Unknown);
+  mem.remove(mem_url("/probe"), true).await.unwrap();
+
+  // Rename a file over another existing file -> reclaims 1 additional entry (212 free total).
   mem.rename(mem_url("/moved/b-01/s-00/f-00.bin"), mem_url("/moved/b-01/s-00/f-01.bin")).await.unwrap();
+  assert_eq!(mem.stat(mem_url("/moved/b-01/s-00/f-00.bin"), false).await.unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(mem.stat(mem_url("/moved/b-01/s-00/f-01.bin"), false).await.unwrap().size, 128);
+  assert_eq!(mem.populate("memory://test/", &probe_tree(213)).unwrap_err().code, FsErrorCode::Unknown);
+  mem.populate("memory://test/", &probe_tree(212)).unwrap();
+  assert_eq!(mem.mkdir(mem_url("/overflow"), false).await.unwrap_err().code, FsErrorCode::Unknown);
+  mem.remove(mem_url("/probe"), true).await.unwrap();
 
-  // Remove the remaining large subtree recursively.
+  // Remove the remaining large subtree recursively -> reclaims all 2,111 entries.
   mem.remove(mem_url("/moved"), true).await.unwrap();
+  assert_eq!(mem.stat(mem_url("/moved"), false).await.unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(mem.stat(mem_url("/moved/b-01/s-00/f-01.bin"), false).await.unwrap_err().code, FsErrorCode::NotFound);
+
+  // Full 2,111-entry tree can be populated again, and 1 more entry still hits the exact limit.
+  mem.populate("memory://test/", &root_map).unwrap();
+  assert_eq!(mem.mkdir(mem_url("/overflow"), false).await.unwrap_err().code, FsErrorCode::Unknown);
 }
 
 #[tokio::test]
