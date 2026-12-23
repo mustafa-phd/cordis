@@ -353,16 +353,34 @@ fn filtered_dispatch_with_many_rules_and_concurrent_refresh() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn console_exporter_buffers_info_debug_and_flushes_on_warn_error_flush_drop() {
-  struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+  use std::sync::Condvar;
+  use std::time::{Duration, Instant};
+
+  struct SharedBuf(Arc<(Mutex<Vec<u8>>, Condvar)>);
   impl std::io::Write for SharedBuf {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-      self.0.lock().unwrap().extend_from_slice(buf);
+      let mut guard = self.0.0.lock().unwrap();
+      guard.extend_from_slice(buf);
+      self.0.1.notify_all();
       Ok(buf.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
+      self.0.1.notify_all();
       Ok(())
     }
   }
+
+  let wait_for_growth = |sink: &Arc<(Mutex<Vec<u8>>, Condvar)>, prev_len: usize| -> String {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut guard = sink.0.lock().unwrap();
+    while guard.len() <= prev_len {
+      let rem = deadline.saturating_duration_since(Instant::now());
+      assert!(!rem.is_zero(), "timed out waiting for worker write");
+      let (g, _) = sink.1.wait_timeout(guard, rem).unwrap();
+      guard = g;
+    }
+    String::from_utf8(guard.clone()).unwrap()
+  };
 
   let make_msg = |sn: u64, kind: LoggerType, text: &str| Message {
     sn,
@@ -381,17 +399,17 @@ fn console_exporter_buffers_info_debug_and_flushes_on_warn_error_flush_drop() {
     bindings: BTreeMap::new(),
   };
 
-  let sink = Arc::new(Mutex::new(Vec::<u8>::new()));
+  let sink = Arc::new((Mutex::new(Vec::<u8>::new()), Condvar::new()));
   let exporter = ConsoleExporter::with_writer(ExporterConfig::new().with_default_level(LoggerLevel::Debug.as_u8()), SharedBuf(Arc::clone(&sink)));
 
   // Debug and Info stay buffered.
   exporter.export(&make_msg(1, LoggerType::Debug, "d1")).unwrap();
   exporter.export(&make_msg(2, LoggerType::Info, "i1")).unwrap();
-  assert!(sink.lock().unwrap().is_empty(), "Debug/Info should remain buffered");
+  assert!(sink.0.lock().unwrap().is_empty(), "Debug/Info should remain buffered");
 
-  // Warn flushes immediately (including prior buffered records).
+  // Warn flushes immediately on the worker (including prior buffered records).
   exporter.export(&make_msg(3, LoggerType::Warn, "w1")).unwrap();
-  let after_warn = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
+  let after_warn = wait_for_growth(&sink, 0);
   assert!(after_warn.contains("d1"));
   assert!(after_warn.contains("i1"));
   assert!(after_warn.contains("w1"));
@@ -399,18 +417,18 @@ fn console_exporter_buffers_info_debug_and_flushes_on_warn_error_flush_drop() {
 
   // Subsequent Info stays buffered until Error flushes immediately.
   exporter.export(&make_msg(4, LoggerType::Info, "i2")).unwrap();
-  assert_eq!(sink.lock().unwrap().len(), len_after_warn);
+  assert_eq!(sink.0.lock().unwrap().len(), len_after_warn);
   exporter.export(&make_msg(5, LoggerType::Error, "e1")).unwrap();
-  let after_err = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
+  let after_err = wait_for_growth(&sink, len_after_warn);
   assert!(after_err.contains("i2"));
   assert!(after_err.contains("e1"));
   let len_after_err = after_err.len();
 
-  // Explicit flush() drains buffered Info.
+  // Explicit flush() drains buffered Info synchronously.
   exporter.export(&make_msg(6, LoggerType::Info, "i3")).unwrap();
-  assert_eq!(sink.lock().unwrap().len(), len_after_err);
+  assert_eq!(sink.0.lock().unwrap().len(), len_after_err);
   exporter.flush();
-  let after_flush = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
+  let after_flush = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
   assert!(after_flush.contains("i3"));
   let len_after_flush = after_flush.len();
 
@@ -419,15 +437,16 @@ fn console_exporter_buffers_info_debug_and_flushes_on_warn_error_flush_drop() {
   for sn in 7..16 {
     exporter.export(&make_msg(sn, LoggerType::Info, &big_payload)).unwrap();
   }
-  assert!(sink.lock().unwrap().len() > len_after_flush, "exceeding 8 KiB should flush buffered Info writes");
+  let after_big = wait_for_growth(&sink, len_after_flush);
+  assert!(after_big.len() > len_after_flush, "exceeding 8 KiB should flush buffered Info writes");
   exporter.flush();
-  let len_before_drop = sink.lock().unwrap().len();
+  let len_before_drop = sink.0.lock().unwrap().len();
 
-  // Drop drains any remaining buffered Info.
+  // Drop drains any remaining buffered Info synchronously.
   exporter.export(&make_msg(100, LoggerType::Info, "final-on-drop")).unwrap();
-  assert_eq!(sink.lock().unwrap().len(), len_before_drop);
+  assert_eq!(sink.0.lock().unwrap().len(), len_before_drop);
   drop(exporter);
-  let after_drop = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
+  let after_drop = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
   assert!(after_drop.contains("final-on-drop"));
 }
 
@@ -937,8 +956,9 @@ fn file_exporter_rotation_rejects_symlink_swapped_before_rotation() {
   std::fs::remove_file(&log_path).expect("remove original log file");
   symlink(&target, &log_path).expect("place symlink at log path");
 
-  let res = exporter.export(&sample_message(2, ts + 1, "post-swap-record"));
-  assert!(res.is_err(), "rotation must reject a symlink swapped into place");
+  exporter.export(&sample_message(2, ts + 1, "post-swap-record")).expect("enqueue post-swap record");
+  exporter.flush();
+  assert!(exporter.last_error().is_some(), "rotation must reject a symlink swapped into place");
   assert_eq!(std::fs::read_to_string(&target).expect("read sentinel target"), "do-not-touch\n", "symlink target must remain unmodified after rejected rotation");
 
   let rotated: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("app.log.")).collect();
@@ -1002,13 +1022,15 @@ fn file_exporter_rotation_recovers_after_external_removal_and_propagates_rename_
   std::fs::create_dir(&blocking_dir).expect("create blocking dir");
   std::fs::write(blocking_dir.join("keep"), "x").expect("populate blocking dir");
 
-  let rename_err = exporter.export(&sample_message(3, ts + 2, "blocked-rotation-record"));
-  assert!(rename_err.is_err(), "unexpected fs::rename error must be propagated");
+  exporter.export(&sample_message(3, ts + 2, "blocked-rotation-record")).expect("enqueue blocked-rotation record");
+  exporter.flush();
+  assert!(exporter.last_error().is_some(), "unexpected fs::rename error must be recorded");
 
   // Removing the blocker allows rotation to succeed with seq 2 (not skipped to seq 3).
   std::fs::remove_dir_all(&blocking_dir).expect("remove blocking dir");
   exporter.export(&sample_message(4, ts + 3, "unblocked-rotation-record")).expect("rotation must succeed once blocker is removed");
   exporter.flush();
+  assert!(exporter.last_error().is_none(), "successful rotation must clear last_error");
   assert!(blocking_dir.is_file(), "rotation sequence counter must not advance on failed rename; expected seq 2 archive");
 
   let _ = std::fs::remove_dir_all(&dir);
@@ -1112,17 +1134,20 @@ fn file_exporter_midnight_rollover_stamps_prior_day_and_resets_sequence() {
 
   // Midnight rollover to next_day: active file must be stamped .{now_day}.2, NOT .{next_day}.*!
   exporter.export(&make_msg(3, next_day, "day1-rec1-long-payload")).unwrap();
+  exporter.flush();
   assert!(dir.join(format!("app.log.{now_day}.2")).is_file(), "rollover must stamp prior day");
   assert!(std::fs::read_to_string(dir.join(format!("app.log.{now_day}.2"))).unwrap().contains("day0-rec2-long-payload"));
   assert!(!dir.join(format!("app.log.{next_day}.1")).exists(), "next_day must not have an archive yet");
 
   // Size rotation on next_day: sequence must have reset to 0, so this creates .{next_day}.1.
   exporter.export(&make_msg(4, next_day, "day1-rec2-long-payload")).unwrap();
+  exporter.flush();
   assert!(dir.join(format!("app.log.{next_day}.1")).is_file(), "sequence must reset to 1 on new day");
   assert!(std::fs::read_to_string(dir.join(format!("app.log.{next_day}.1"))).unwrap().contains("day1-rec1-long-payload"));
 
   // Rollover to day_after (which already has .5 on disk): archives next_day to .2, then next rotation on day_after uses .6.
   exporter.export(&make_msg(5, day_after, "day2-rec1-long-payload")).unwrap();
+  exporter.flush();
   assert!(dir.join(format!("app.log.{next_day}.2")).is_file());
   exporter.export(&make_msg(6, day_after, "day2-rec2-long-payload")).unwrap();
   exporter.flush();
@@ -1369,4 +1394,217 @@ fn logger_per_event_fields_override_and_lazy_filter_short_circuit() {
   assert_eq!(svc.sequence_number(), before_sn + 1);
   assert!(calls.load(Ordering::Relaxed) > 0);
   assert_eq!(rec.records.lock().unwrap().len(), 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn console_exporter_non_blocking_backpressure_and_drop_recovery() {
+  use std::sync::Condvar;
+  use std::time::{Duration, Instant};
+
+  struct GatedWriter {
+    started: Arc<(Mutex<bool>, Condvar)>,
+    gate: Arc<(Mutex<bool>, Condvar)>,
+    output: Arc<Mutex<Vec<u8>>>,
+  }
+  impl std::io::Write for GatedWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+      {
+        let mut s = self.started.0.lock().unwrap();
+        *s = true;
+        self.started.1.notify_all();
+      }
+      {
+        let mut open = self.gate.0.lock().unwrap();
+        while !*open {
+          open = self.gate.1.wait(open).unwrap();
+        }
+      }
+      self.output.lock().unwrap().extend_from_slice(buf);
+      Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+      Ok(())
+    }
+  }
+
+  let started = Arc::new((Mutex::new(false), Condvar::new()));
+  let gate = Arc::new((Mutex::new(false), Condvar::new()));
+  let output = Arc::new(Mutex::new(Vec::<u8>::new()));
+  let writer = GatedWriter { started: Arc::clone(&started), gate: Arc::clone(&gate), output: Arc::clone(&output) };
+
+  // Capacity = 4; Warn forces immediate flush so record #1 enters GatedWriter::write and blocks the worker.
+  let exporter = ConsoleExporter::with_writer_and_capacity(ExporterConfig::new().with_format(OutputFormat::Json), writer, 4);
+  let make_warn = |sn: u64| Message {
+    sn,
+    ts: 1_700_000_000_000 + sn,
+    name: Arc::from("app"),
+    kind: LoggerType::Warn,
+    level: LoggerLevel::Warn.as_u8(),
+    args: vec![format!("rec-{sn}").into()],
+    fiber: None,
+    bindings: BTreeMap::new(),
+  };
+
+  exporter.export(&make_warn(1)).expect("enqueue first record");
+  {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut s = started.0.lock().unwrap();
+    while !*s {
+      let rem = deadline.saturating_duration_since(Instant::now());
+      assert!(!rem.is_zero(), "worker did not enter write");
+      let (g, _) = started.1.wait_timeout(s, rem).unwrap();
+      s = g;
+    }
+  }
+
+  // While the worker is blocked in write(), enqueueing 20 records must return immediately and drop overflow.
+  let start = Instant::now();
+  for sn in 2..=21 {
+    exporter.export(&make_warn(sn)).expect("non-blocking enqueue");
+  }
+  assert!(start.elapsed() < Duration::from_millis(250), "export() must not block on slow writer");
+  assert_eq!(exporter.dropped_count(), 16, "4 queued + 16 dropped out of 20");
+
+  // Unblock the writer and flush to drain queued records and the drop recovery report.
+  {
+    let mut open = gate.0.lock().unwrap();
+    *open = true;
+    gate.1.notify_all();
+  }
+  exporter.flush();
+  exporter.export(&make_warn(22)).expect("enqueue recovery record");
+  exporter.flush();
+
+  let written = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+  let parsed: Vec<serde_json::Value> = written.lines().map(|l| serde_json::from_str(l).expect("valid JSON line")).collect();
+  assert!(
+    parsed.iter().any(|v| v["name"] == "logger" && v["type"] == "warn" && v["dropped"] == 16 && v["msg"].as_str().is_some_and(|m| m.contains("16"))),
+    "expected drop recovery report in output, got: {written}"
+  );
+  assert!(parsed.iter().any(|v| v["msg"] == "rec-22"), "expected post-recovery record in output");
+}
+
+#[cfg(unix)]
+#[test]
+fn file_exporter_prune_rotated_skips_symlinks_without_modifying_target() {
+  use std::os::unix::fs::symlink;
+
+  let dir = unique_unix_test_dir("prune-symlink");
+  let log_path = dir.join("app.log");
+  let target = dir.join("sentinel.txt");
+  std::fs::write(&target, "do-not-delete\n").expect("write sentinel");
+
+  let day_ms: u64 = 86_400_000;
+  let now_day = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() / 86_400;
+
+  // Place an older symlink matching the rotated archive naming pattern and an older regular archive.
+  let symlink_archive = dir.join(format!("app.log.{now_day}.1"));
+  let regular_old = dir.join(format!("app.log.{now_day}.2"));
+  symlink(&target, &symlink_archive).expect("create rotated archive symlink");
+  std::fs::write(&regular_old, "old-regular-archive\n").expect("write old regular archive");
+
+  let cfg = FileExporterConfig::new(&log_path).with_rotation(RotationPolicy::Size(20)).with_max_files(1);
+  let exporter = FileExporter::new(cfg).expect("create file exporter");
+
+  for i in 0..3u64 {
+    exporter.export(&sample_message(i + 1, now_day * day_ms + i, &format!("prune-symlink-payload-{i}"))).expect("enqueue");
+  }
+  exporter.flush();
+
+  // Symlink archive and its target must remain completely intact; older regular archive must be pruned.
+  assert!(std::fs::symlink_metadata(&symlink_archive).expect("symlink archive must remain").file_type().is_symlink());
+  assert_eq!(std::fs::read_to_string(&target).expect("read sentinel"), "do-not-delete\n");
+  assert!(!regular_old.exists(), "older regular archive must be pruned");
+
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn logger_service_flush_drains_console_and_rotating_file_exporters() {
+  struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+  impl std::io::Write for SharedBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+      self.0.lock().unwrap().extend_from_slice(buf);
+      Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+      Ok(())
+    }
+  }
+
+  let dir = std::env::temp_dir().join(format!("cordis-logger-svc-flush-{}", std::process::id()));
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let log_path = dir.join("svc.log");
+
+  let console_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+  let svc = LoggerService::new();
+  if let Some(cid) = svc.console_exporter_id() {
+    svc.remove_exporter(cid);
+  }
+  svc.refresh_env_log_filter_from(|_| None);
+  svc.register_exporter(Arc::new(ConsoleExporter::with_writer(ExporterConfig::new().with_format(OutputFormat::Json), SharedBuf(Arc::clone(&console_buf)))));
+  svc.register_exporter(Arc::new(
+    FileExporter::new(FileExporterConfig::new(&log_path).with_rotation(RotationPolicy::Size(120)).with_max_files(16).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Json)))
+      .expect("create rotating file exporter"),
+  ));
+
+  let logger = svc.logger("svc:drain");
+  for i in 0..10u64 {
+    logger.info(vec![format!("drain-event-{i:02}").into()]);
+  }
+  svc.flush();
+
+  let console_text = String::from_utf8(console_buf.lock().unwrap().clone()).unwrap();
+  assert_eq!(console_text.lines().count(), 10, "all 10 records must drain to console writer on flush()");
+
+  let mut file_lines = Vec::new();
+  for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+    let content = std::fs::read_to_string(entry.path()).unwrap();
+    file_lines.extend(content.lines().map(str::to_owned));
+  }
+  assert_eq!(file_lines.len(), 10, "all 10 records must drain across active + rotated log files on flush()");
+  for i in 0..10u64 {
+    let needle = format!("drain-event-{i:02}");
+    assert!(console_text.contains(&needle), "console missing {needle}");
+    assert!(file_lines.iter().any(|l| l.contains(&needle)), "files missing {needle}");
+  }
+
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn render_json_parity_and_exporter_config_hashmap_levels() {
+  // Verify ExporterConfig::levels is HashMap<String, u8> with O(1) prefix lookups.
+  let filter = LogLevelFilter::parse_strict("warn,net=debug,net:http=trace").expect("parse filter");
+  let cfg = ExporterConfig::new().with_level_filter(&filter);
+  let levels: &std::collections::HashMap<String, u8> = cfg.levels.as_ref().expect("levels populated");
+  assert_eq!(levels.get("net"), Some(&LoggerLevel::Debug.as_u8()));
+  assert_eq!(levels.get("net:http"), Some(&LoggerLevel::Trace.as_u8()));
+  assert_eq!(cfg.effective_level("net:http:req", None), LoggerLevel::Trace.as_u8());
+  assert_eq!(cfg.effective_level("net:tcp", None), LoggerLevel::Debug.as_u8());
+  assert_eq!(cfg.effective_level("other", None), LoggerLevel::Warn.as_u8());
+
+  // Empty args.
+  let empty_msg = Message { sn: 1, ts: 100, name: Arc::from("svc"), kind: LoggerType::Info, level: 2, args: vec![], fiber: None, bindings: BTreeMap::new() };
+  assert_eq!(render_json(&empty_msg), r#"{"sn":1,"ts":100,"type":"info","level":2,"name":"svc","msg":""}"#);
+
+  // Single string arg (fast path).
+  let single_msg = Message { args: vec!["hello \"world\"".into()], ..empty_msg.clone() };
+  assert_eq!(render_json(&single_msg), r#"{"sn":1,"ts":100,"type":"info","level":2,"name":"svc","msg":"hello \"world\""}"#);
+
+  // Multi-arg mixed LogValues + sorted bindings + non-finite floats.
+  let multi_msg = Message {
+    sn: 7,
+    ts: 200,
+    name: Arc::from("api"),
+    kind: LoggerType::Warn,
+    level: 1,
+    args: vec!["code".into(), LogValue::Uint(503), LogValue::Bool(false), LogValue::Null],
+    fiber: None,
+    bindings: BTreeMap::from([("a".to_owned(), LogValue::Int(-3)), ("b".to_owned(), LogValue::Float(f64::NAN)), ("c".to_owned(), LogValue::String("ok".into()))]),
+  };
+  assert_eq!(render_json(&multi_msg), r#"{"sn":7,"ts":200,"type":"warn","level":1,"name":"api","msg":"code 503 false null","a":-3,"b":null,"c":"ok"}"#);
 }
