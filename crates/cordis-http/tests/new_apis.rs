@@ -6,9 +6,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cordis_core::Context;
-use cordis_http::{Http, HttpConfig, HttpError, HttpErrorCode, IpClass, RedirectAction, RedirectMode, classify_ip, decode_percent_strict};
+use cordis_http::{FetchInit, Http, HttpConfig, HttpError, HttpErrorCode, IpClass, RedirectAction, RedirectMode, ResolvedProxy, classify_ip, decode_percent_strict, handle_data_url};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use url::Url;
 
 #[test]
 fn classify_ip_covers_public_loopback_and_private_ranges() {
@@ -30,9 +31,47 @@ fn zero_dep_percent_decoder_handles_valid_and_invalid_inputs() {
   assert_eq!(decode_percent_strict("hello%20world%21").unwrap(), "hello world!");
   assert_eq!(decode_percent_strict("caf%C3%A9").unwrap(), "café");
   assert_eq!(decode_percent_strict("plain+text").unwrap(), "plain+text");
-  assert!(decode_percent_strict("bad%2").is_err());
-  assert!(decode_percent_strict("bad%ZZ").is_err());
-  assert!(decode_percent_strict("%FF%FE").is_err());
+  assert_eq!(decode_percent_strict("bad%2"), Err("malformed percent-encoding"));
+  assert_eq!(decode_percent_strict("bad%ZZ"), Err("malformed percent-encoding"));
+  assert_eq!(decode_percent_strict("%FF%FE"), Err("invalid UTF-8"));
+  assert_eq!(decode_percent_strict("%FF%2"), Err("malformed percent-encoding"));
+}
+
+#[tokio::test]
+async fn data_url_rejects_malformed_percent_escapes_and_invalid_utf8() {
+  let ctx = Context::new();
+  let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+  let get_init = FetchInit { method: "GET".into(), ..FetchInit::default() };
+
+  for (raw, expected_msg) in [
+    ("data:text/plain,bad%2", "invalid percent-encoding: malformed percent-encoding"),
+    ("data:text/plain,bad%ZZ", "invalid percent-encoding: malformed percent-encoding"),
+    ("data:text/plain,%FF", "invalid percent-encoding: invalid UTF-8"),
+  ] {
+    let direct_err = handle_data_url(&Url::parse(raw).unwrap(), &get_init).expect_err(raw);
+    assert_eq!(direct_err.code(), Some(HttpErrorCode::DecodeError), "direct error code for {raw}");
+    assert_eq!(direct_err.message(), expected_msg, "direct error message for {raw}");
+
+    let http_err = http.get(raw).send().await.expect_err(raw);
+    assert_eq!(http_err.code(), Some(HttpErrorCode::DecodeError), "http error code for {raw}");
+    assert_eq!(http_err.message(), expected_msg, "http error message for {raw}");
+  }
+
+  let ok_text = http.get("data:text/plain,caf%C3%A9%21").send().await.unwrap().text().await.unwrap();
+  assert_eq!(ok_text, "café!");
+
+  for (raw, expected_msg) in [
+    ("http://user%2:pass@127.0.0.1:8080", "invalid proxy username encoding: malformed percent-encoding"),
+    ("http://user:pass%ZZ@127.0.0.1:8080", "invalid proxy password encoding: malformed percent-encoding"),
+    ("http://user%FF:pass@127.0.0.1:8080", "invalid proxy username encoding: invalid UTF-8"),
+    ("http://user:pass%FF@127.0.0.1:8080", "invalid proxy password encoding: invalid UTF-8"),
+  ] {
+    let err = ResolvedProxy::from_url(raw).expect_err(raw);
+    assert_eq!(err.code(), Some(HttpErrorCode::ConfigError), "proxy error code for {raw}");
+    assert_eq!(err.message(), expected_msg, "proxy error message for {raw}");
+  }
+
+  ctx.fiber().dispose().await.unwrap();
 }
 
 #[tokio::test]
