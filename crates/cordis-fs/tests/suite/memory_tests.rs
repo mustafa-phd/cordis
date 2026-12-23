@@ -572,3 +572,59 @@ async fn cross_mount_rename_files_dirs_and_cleanup_on_error() {
   assert!(!fs.exists("memb:///partial").await.unwrap(), "partial destination must be cleaned up on cross-mount rename error");
   assert!(fs.exists("mema:///bigtree/too_big.txt").await.unwrap(), "source must remain intact on failed cross-mount rename");
 }
+
+#[tokio::test]
+async fn failed_cross_mount_rename_preserves_preexisting_destination_directory() {
+  let mem_a = Arc::new(MemoryFs::new());
+  let mem_b = Arc::new(MemoryFs::new());
+  let fs = Fs::new();
+  let _ga = fs.mount("mema:", mem_a).unwrap();
+  let _gb = fs.mount("memb:", mem_b).unwrap();
+
+  fs.mkdir("mema:///src_dir", Default::default()).await.unwrap();
+  fs.write_file("mema:///src_dir/new.txt", "from-src", cordis_fs::WriteOptions::default()).await.unwrap();
+
+  fs.mkdir("memb:///existing_dir/nested", cordis_fs::MkdirOptions { recursive: true }).await.unwrap();
+  fs.write_file("memb:///existing_dir/keep.txt", "precious", cordis_fs::WriteOptions::default()).await.unwrap();
+  fs.write_file("memb:///existing_dir/nested/deep.txt", "also-precious", cordis_fs::WriteOptions::default()).await.unwrap();
+
+  let err = fs.rename("mema:///src_dir", "memb:///existing_dir").await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::AlreadyExists);
+
+  // Pre-existing destination directory and all of its contents must survive intact.
+  assert!(fs.exists("memb:///existing_dir").await.unwrap());
+  assert_eq!(fs.read_text("memb:///existing_dir/keep.txt", None).await.unwrap(), "precious");
+  assert_eq!(fs.read_text("memb:///existing_dir/nested/deep.txt", None).await.unwrap(), "also-precious");
+  // Source directory must also survive intact.
+  assert_eq!(fs.read_text("mema:///src_dir/new.txt", None).await.unwrap(), "from-src");
+}
+
+#[tokio::test]
+async fn failed_copy_stream_preserves_preexisting_target_file_and_directory() {
+  let mem_a = Arc::new(MemoryFs::new());
+  let mem_b = Arc::new(MemoryFs::new().with_max_file_bytes(16));
+  let fs = Fs::new();
+  let _ga = fs.mount("mema:", mem_a).unwrap();
+  let _gb = fs.mount("memb:", mem_b).unwrap();
+
+  // 1. Cross-mount copy_stream fails (exceeds destination quota) onto an existing target file:
+  //    existing target file and its contents must survive intact.
+  fs.write_file("mema:///oversized.txt", "payload larger than 16 byte limit", cordis_fs::WriteOptions::default()).await.unwrap();
+  fs.write_file("memb:///existing.txt", "original", cordis_fs::WriteOptions::default()).await.unwrap();
+
+  let err = fs.copy("mema:///oversized.txt", "memb:///existing.txt").await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::Unknown);
+  assert!(fs.exists("memb:///existing.txt").await.unwrap());
+  assert_eq!(fs.read_text("memb:///existing.txt", None).await.unwrap(), "original");
+
+  // 2. Cross-mount copy_stream fails with IsADirectory onto an existing directory:
+  //    existing directory and its contents must survive intact.
+  fs.write_file("mema:///small.txt", "small", cordis_fs::WriteOptions::default()).await.unwrap();
+  fs.mkdir("memb:///existing_dir", Default::default()).await.unwrap();
+  fs.write_file("memb:///existing_dir/inside.txt", "safe", cordis_fs::WriteOptions::default()).await.unwrap();
+
+  let err = fs.copy("mema:///small.txt", "memb:///existing_dir").await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::IsADirectory);
+  assert!(fs.exists("memb:///existing_dir").await.unwrap());
+  assert_eq!(fs.read_text("memb:///existing_dir/inside.txt", None).await.unwrap(), "safe");
+}
