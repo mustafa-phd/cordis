@@ -9,8 +9,8 @@ const STALE_WIT_MARKERS: &[&str] = &["cordis:plugin@0.2.0", "interface lifecycle
 #[test]
 fn polyglot_examples_match_canonical_wit_byte_for_byte() {
   let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-  let examples_dir = manifest_dir.parent().expect("examples directory");
-  let repo_root = examples_dir.parent().expect("repository root");
+  let repo_root = manifest_dir.parent().and_then(Path::parent).expect("repository root");
+  let examples_dir = repo_root.join("examples");
 
   let canonical_path = repo_root.join("crates/cordis-package-wasm/wit/plugin.wit");
   let canonical_bytes = std::fs::read(&canonical_path).expect("read canonical crates/cordis-package-wasm/wit/plugin.wit");
@@ -36,7 +36,8 @@ fn polyglot_examples_match_canonical_wit_byte_for_byte() {
 #[test]
 fn examples_have_no_stale_0_2_0_references() {
   let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-  let examples_dir = manifest_dir.parent().expect("examples directory");
+  let repo_root = manifest_dir.parent().and_then(Path::parent).expect("repository root");
+  let examples_dir = repo_root.join("examples");
 
   let files_to_check = [
     "wasm-plugin/Cargo.toml", "wasm-plugin/README.md", "wasmtime-plugin/README.md", "wasm-plugin-c/README.md", "wasm-plugin-c/src/plugin.c", "wasm-plugin-cpp/README.md",

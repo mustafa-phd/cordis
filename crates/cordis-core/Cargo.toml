@@ -12,7 +12,7 @@ default = []
 raw-events = []
 
 [dependencies]
-arc-swap = "1"
+arc-swap = { workspace = true }
 futures-util = { workspace = true }
 postcard = { workspace = true }
 serde = { workspace = true }

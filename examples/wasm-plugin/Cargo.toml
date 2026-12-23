@@ -14,7 +14,7 @@ description = "Minimal WebAssembly Component Model Cordis plugin example (cordis
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-cordis-package-sdk = { path = "../cordis-package-sdk" }
+cordis-package-sdk = { path = "../../crates/cordis-package-sdk" }
 postcard = { version = "1.2.0", features = ["alloc"] }
 serde = { version = "1.0.230", features = ["derive"] }
 

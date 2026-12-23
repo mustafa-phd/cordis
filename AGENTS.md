@@ -28,7 +28,7 @@ yarn format
 
 ## Rust Verification
 
-After editing any `Cargo.toml` manifest, refresh all six workspace and standalone example lockfiles (run in an environment with registry access or a populated Cargo cache; `yarn rust:lock:check` remains strictly `--locked`):
+After editing any `Cargo.toml` manifest, refresh the workspace and `e2e_guest` lockfiles (run in an environment with registry access or a populated Cargo cache; `yarn rust:lock:check` remains strictly `--locked`):
 
 ```bash
 yarn rust:lock:sync
@@ -48,21 +48,17 @@ cargo test --locked --workspace --all-targets
 cargo test --locked --workspace --all-features --all-targets
 cargo test --locked --workspace --doc
 cargo test --locked --workspace --all-features --doc
-cargo fmt --manifest-path examples/cordis-package-sdk/Cargo.toml -- --check
-cargo clippy --locked --manifest-path examples/cordis-package-sdk/Cargo.toml --all-targets -- -D warnings
-cargo clippy --locked --manifest-path examples/cordis-package-sdk/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
-cargo clippy --locked --manifest-path examples/cordis-package-sdk/Cargo.toml --target wasm32-wasip2 -- -D warnings
-cargo test --locked --manifest-path examples/cordis-package-sdk/Cargo.toml --all-targets
+cargo clippy --locked -p cordis-package-sdk --target wasm32-wasip2 -- -D warnings
 cargo fmt --manifest-path examples/wasm-plugin/Cargo.toml -- --check
-cargo clippy --locked --manifest-path examples/wasm-plugin/Cargo.toml --all-targets -- -D warnings
-cargo clippy --locked --manifest-path examples/wasm-plugin/Cargo.toml --target wasm32-wasip2 -- -D warnings
-cargo test --locked --manifest-path examples/wasm-plugin/Cargo.toml --all-targets
+cargo clippy --manifest-path examples/wasm-plugin/Cargo.toml --all-targets -- -D warnings
+cargo clippy --manifest-path examples/wasm-plugin/Cargo.toml --target wasm32-wasip2 -- -D warnings
+cargo test --manifest-path examples/wasm-plugin/Cargo.toml --all-targets
 cargo fmt --manifest-path examples/rust-server/Cargo.toml -- --check
-cargo clippy --locked --manifest-path examples/rust-server/Cargo.toml --all-targets -- -D warnings
-cargo test --locked --manifest-path examples/rust-server/Cargo.toml --all-targets
+cargo clippy --manifest-path examples/rust-server/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path examples/rust-server/Cargo.toml --all-targets
 cargo fmt --manifest-path examples/wasmtime-plugin/Cargo.toml -- --check
-cargo clippy --locked --manifest-path examples/wasmtime-plugin/Cargo.toml --all-targets -- -D warnings
-cargo test --locked --manifest-path examples/wasmtime-plugin/Cargo.toml --all-targets
+cargo clippy --manifest-path examples/wasmtime-plugin/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path examples/wasmtime-plugin/Cargo.toml --all-targets
 cargo fmt --manifest-path crates/cordis-package-wasm/tests/e2e_guest/Cargo.toml -- --check
 cargo clippy --locked --manifest-path crates/cordis-package-wasm/tests/e2e_guest/Cargo.toml --all-targets -- -D warnings
 cargo clippy --locked --manifest-path crates/cordis-package-wasm/tests/e2e_guest/Cargo.toml --target wasm32-wasip2 -- -D warnings

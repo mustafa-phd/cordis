@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 #[cfg(not(target_arch = "wasm32"))]
 use std::borrow::Borrow;
 #[cfg(not(target_arch = "wasm32"))]

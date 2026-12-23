@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 pub mod schema;
 pub mod serde_bridge;
 pub mod value;

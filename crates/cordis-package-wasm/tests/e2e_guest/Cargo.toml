@@ -11,7 +11,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-cordis-package-sdk = { path = "../../../../examples/cordis-package-sdk" }
+cordis-package-sdk = { path = "../../../cordis-package-sdk" }
 serde = { version = "1.0.230", features = ["derive"] }
 
 [profile.release]

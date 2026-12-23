@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! Native Rust core runtime for Cordis.
 
 macro_rules! impl_default_new {

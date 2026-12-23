@@ -1,14 +1,13 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-exclude = ["examples/cordis-package-sdk"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100.1"
 license = "MIT"
-repository = "https://github.com/cordiverse/cordis"
+repository = "https://github.com/mustafa-phd/cordis"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -32,6 +31,7 @@ overflow-checks = true
 panic = "unwind"
 
 [workspace.dependencies]
+arc-swap = "1"
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 blake3 = { version = "1.8.9", default-features = false }
 brotli = { version = "9", default-features = false, features = ["std"] }
@@ -42,12 +42,15 @@ fips204 = { version = "0.5.2", default-features = false, features = ["ml-dsa-65"
 flate2 = "1.1"
 futures-util = "0.3.34"
 getrandom = "0.4"
+hashbrown = { version = "0.17", default-features = false, features = ["default-hasher"] }
 httpdate = "1"
 libc = "0.2"
 memchr = "2"
+notify = "8"
 ntex = "4.13.2"
 percent-encoding = "2"
 postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 saphyr-parser = "0.0.6"
 serde = { version = "1.0.230", default-features = false, features = ["alloc", "derive"] }
@@ -69,3 +72,4 @@ wasmtime = { version = "51.0.2", default-features = false, features = [
   "cache",
 ] }
 wasmtime-wasi = "51.0.2"
+wit-bindgen = { version = "0.61.1", default-features = false, features = ["macros", "realloc"] }
