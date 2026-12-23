@@ -3,6 +3,7 @@
 use crate::protocol::{BodyLimit, HttpError, ServerError};
 use bytes::{Buf, Bytes, BytesMut};
 use cordis_core::lock::{lock, read, write};
+use cordis_integrity::codec::{PostcardDecodeError, decode_postcard_bounded};
 use futures_util::{Stream, StreamExt, stream};
 #[cfg(not(target_arch = "wasm32"))]
 use http::sse::{SSE_CONTENT_TYPE, SseEvent, SseKeepAlive};
@@ -572,7 +573,10 @@ impl Request {
     from_json_slice(&self.bytes().await?).map_err(|e| HttpError::new(400, Some(e)).with_code("INVALID_JSON").into())
   }
   pub async fn postcard<T: DeserializeOwned>(&self) -> Res<T> {
-    postcard::from_bytes(&self.bytes().await?).map_err(|e| HttpError::new(400, Some(e.to_string())).with_code("INVALID_POSTCARD").into())
+    decode_postcard_bounded(&self.bytes().await?).map_err(|e| match e {
+      PostcardDecodeError::PayloadTooLarge { .. } => payload_too_large(),
+      other => HttpError::new(400, Some(other.to_string())).with_code("INVALID_POSTCARD").into(),
+    })
   }
   fn check_form_content_type(&self) -> Res<()> {
     let Some(ct) = self.inner.headers.get_first("content-type") else {

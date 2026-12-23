@@ -567,6 +567,7 @@ dependencies = [
  "cordis-core",
  "cordis-fs",
  "cordis-http",
+ "cordis-integrity",
  "cordis-package-wasm",
  "cordis-ssr",
  "flate2",
