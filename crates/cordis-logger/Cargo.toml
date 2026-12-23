@@ -12,6 +12,8 @@ default = []
 json = ["dep:serde_json"]
 
 [dependencies]
+cordis-core = { path = "../cordis-core" }
+cordis-integrity = { path = "../cordis-integrity" }
 postcard = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, optional = true }

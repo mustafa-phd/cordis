@@ -6,23 +6,16 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::task::{Context, Poll};
 
+use cordis_core::lock::{lock, read, write};
 use serde::{Deserialize, Serialize};
+
+pub use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError};
 
 pub const DEFAULT_BUFFER_SIZE: usize = 1_000;
 pub const DEFAULT_REDACT_CENSOR: &str = "[Redacted]";
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-  m.lock().unwrap_or_else(PoisonError::into_inner)
-}
-fn read<T>(l: &RwLock<T>) -> RwLockReadGuard<'_, T> {
-  l.read().unwrap_or_else(PoisonError::into_inner)
-}
-fn write<T>(l: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
-  l.write().unwrap_or_else(PoisonError::into_inner)
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -210,14 +203,13 @@ pub struct Message {
 }
 impl Message {
   pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-    postcard::to_allocvec(self)
+    cordis_integrity::codec::encode_postcard(self)
   }
-  pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
-    let (msg, trailing) = postcard::take_from_bytes(bytes)?;
-    if !trailing.is_empty() {
-      return Err(postcard::Error::DeserializeBadEncoding);
-    }
-    Ok(msg)
+  pub fn from_postcard(bytes: &[u8]) -> Result<Self, PostcardDecodeError> {
+    cordis_integrity::codec::decode_postcard_bounded(bytes)
+  }
+  pub fn from_postcard_with_limits(bytes: &[u8], max_bytes: usize, max_depth: usize) -> Result<Self, PostcardDecodeError> {
+    cordis_integrity::codec::decode_postcard_with_limits(bytes, max_bytes, max_depth)
   }
 }
 
@@ -774,6 +766,20 @@ impl LoggerService {
     reg.exporters.push(Arc::new(Entry { id, exp, cfg, state: Arc::new(FailureState { ok: AtomicU64::new(0), err: AtomicU64::new(0) }) }));
     id
   }
+  pub fn register_exporter_scoped(&self, ctx: &cordis_core::Context, exp: Arc<dyn Exporter>) -> Result<cordis_core::Disposable, cordis_core::CoreError> {
+    let svc = self.clone();
+    ctx.effect(
+      move || {
+        let id = svc.register_exporter(Arc::clone(&exp));
+        Ok(cordis_core::EffectOutput::sync(move || {
+          svc.remove_exporter(id);
+          exp.flush();
+          Ok(())
+        }))
+      },
+      Some("logger:exporter"),
+    )
+  }
   pub fn remove_exporter(&self, id: u64) -> bool {
     let mut reg = write(&self.inner.reg);
     let before = reg.exporters.len();
@@ -931,6 +937,11 @@ impl LoggerService {
       self.dispatch((LoggerType::Error, 0, true), Arc::clone(&self.inner.logger_name), None, vec![LogValue::String(err)], &mut |_, _| Arc::clone(&self.inner.empty_bindings));
     }
   }
+}
+
+impl cordis_core::Service for LoggerService {
+  const NAME: &'static str = "std:logger";
+  type Metadata = ();
 }
 
 fn now_ms() -> u64 {

@@ -513,3 +513,106 @@ fn two_logger_services_with_matching_redact_gen_isolate_cached_scope_redaction()
 
   assert!(!Arc::ptr_eq(&recs_a[0].bindings, &recs_b[0].bindings));
 }
+
+#[test]
+fn logger_service_implements_cordis_core_service_and_scoped_exporter_unregisters_and_flushes_on_disposal() {
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  use cordis_core::{Component, Context, EffectOutput, Inject, Service};
+  use cordis_logger::{Exporter, LoggerService};
+
+  struct FlushTrackingExporter {
+    inner: RecordingExporter,
+    flushes: AtomicUsize,
+  }
+  impl FlushTrackingExporter {
+    fn new(config: ExporterConfig) -> Self {
+      Self { inner: RecordingExporter::new(config), flushes: AtomicUsize::new(0) }
+    }
+    fn flushes(&self) -> usize {
+      self.flushes.load(Ordering::Acquire)
+    }
+  }
+  impl Exporter for FlushTrackingExporter {
+    fn config(&self) -> ExporterConfig {
+      self.inner.config()
+    }
+    fn export(&self, message: &Message) -> Result<(), String> {
+      self.inner.export(message)
+    }
+    fn export_shared(&self, message: &Arc<Message>) -> Result<(), String> {
+      self.inner.export_shared(message)
+    }
+    fn flush(&self) {
+      self.flushes.fetch_add(1, Ordering::AcqRel);
+    }
+  }
+
+  assert_eq!(<LoggerService as Service>::NAME, "std:logger");
+
+  let root = Context::new();
+  let svc = Arc::new(service_clean());
+  let _prov = root.provide(Arc::clone(&svc)).expect("provide LoggerService");
+
+  // Resolve via typed Service and named lookup from a child component that injects `std:logger`.
+  let fiber_exp = Arc::new(FlushTrackingExporter::new(ExporterConfig::new().with_default_level(LoggerLevel::Info.as_u8())));
+  let explicit_exp = Arc::new(FlushTrackingExporter::new(ExporterConfig::new().with_default_level(LoggerLevel::Info.as_u8())));
+  let captured_disp = Arc::new(std::sync::Mutex::new(None));
+  let captured_ctx = Arc::new(std::sync::Mutex::new(None));
+
+  let exp_for_comp = Arc::clone(&fiber_exp);
+  let explicit_for_comp = Arc::clone(&explicit_exp);
+  let disp_slot = Arc::clone(&captured_disp);
+  let ctx_slot = Arc::clone(&captured_ctx);
+
+  let comp = Component::new(move |ctx: Context| {
+    let resolved = ctx.service::<LoggerService>()?;
+    let named = ctx.get_named::<LoggerService>("std:logger").expect("named std:logger lookup");
+    assert_eq!(resolved.sequence_number(), named.sequence_number());
+
+    let _fiber_bound = resolved.register_exporter_scoped(&ctx, Arc::clone(&exp_for_comp) as _)?;
+    let explicit = resolved.register_exporter_scoped(&ctx, Arc::clone(&explicit_for_comp) as _)?;
+    *disp_slot.lock().unwrap() = Some(explicit);
+    *ctx_slot.lock().unwrap() = Some(ctx);
+    Ok(EffectOutput::None)
+  })
+  .with_name("logger-plugin")
+  .with_inject(Inject::empty().require::<LoggerService>());
+
+  let fiber = root.use_component(comp).expect("mount logger plugin");
+  block_on(root.flush());
+  let log = svc.logger("core:test");
+
+  // Both scoped exporters receive records while active.
+  log.info(vec!["while-active".into()]);
+  assert_eq!(fiber_exp.inner.len(), 1);
+  assert_eq!(explicit_exp.inner.len(), 1);
+  assert_eq!(fiber_exp.flushes(), 0);
+  assert_eq!(explicit_exp.flushes(), 0);
+
+  // Explicit disposal unregisters and flushes only the disposed exporter immediately.
+  let explicit_disp = captured_disp.lock().unwrap().take().expect("captured disposable");
+  explicit_disp.dispose_sync().expect("dispose explicit exporter");
+  assert_eq!(explicit_exp.flushes(), 1);
+  assert_eq!(fiber_exp.flushes(), 0);
+
+  log.info(vec!["after-explicit-dispose".into()]);
+  assert_eq!(explicit_exp.inner.len(), 1, "explicitly disposed exporter must stop receiving records");
+  assert_eq!(fiber_exp.inner.len(), 2, "fiber-bound exporter remains active until fiber disposal");
+
+  // Disposing the owning fiber automatically unregisters and flushes the remaining scoped exporter.
+  block_on(fiber.dispose()).expect("dispose child fiber");
+  assert_eq!(fiber_exp.flushes(), 1, "fiber disposal must flush scoped exporter exactly once");
+  assert_eq!(explicit_exp.flushes(), 1, "already-disposed exporter must not flush twice");
+
+  log.info(vec!["after-fiber-dispose".into()]);
+  assert_eq!(fiber_exp.inner.len(), 2, "disposed fiber exporter must not receive post-disposal records");
+  assert!(!svc.has_external_exporter(), "all scoped exporters must be removed after fiber disposal");
+
+  // Registering against an already-disposed context fails cleanly without registering the exporter.
+  let stale_ctx = captured_ctx.lock().unwrap().take().expect("captured child ctx");
+  let late_exp = Arc::new(FlushTrackingExporter::new(ExporterConfig::new().with_default_level(LoggerLevel::Info.as_u8())));
+  assert!(svc.register_exporter_scoped(&stale_ctx, Arc::clone(&late_exp) as _).is_err());
+  assert!(!svc.has_external_exporter());
+  assert_eq!(late_exp.flushes(), 0);
+}

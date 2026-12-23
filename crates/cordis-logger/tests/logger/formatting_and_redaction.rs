@@ -3,7 +3,10 @@ use std::sync::Arc;
 
 #[cfg(feature = "json")]
 use cordis_logger::render_json;
-use cordis_logger::{ConsoleExporter, DEFAULT_REDACT_CENSOR, Exporter, ExporterConfig, LogLevelFilter, LogValue, LoggerLevel, LoggerType, Message, OutputFormat, RedactConfig, render_pretty};
+use cordis_logger::{
+  ConsoleExporter, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, DEFAULT_REDACT_CENSOR, Exporter, ExporterConfig, LogLevelFilter, LogValue, LoggerLevel, LoggerType, Message, OutputFormat,
+  PostcardDecodeError, RedactConfig, render_pretty,
+};
 
 use crate::common::{RecordingExporter, service_without_console};
 #[cfg(not(target_arch = "wasm32"))]
@@ -71,17 +74,27 @@ fn postcard_decoding_rejects_trailing_and_truncated_bytes() {
 
   let encoded = msg.to_postcard().expect("encode valid postcard");
   assert_eq!(Message::from_postcard(&encoded).expect("decode exact postcard bytes"), msg);
+  assert_eq!(Message::from_postcard_with_limits(&encoded, encoded.len(), DEFAULT_MAX_POSTCARD_DEPTH).expect("decode at exact byte limit"), msg);
 
   let mut with_one_trailing = encoded.clone();
   with_one_trailing.push(0x00);
-  assert_eq!(Message::from_postcard(&with_one_trailing), Err(postcard::Error::DeserializeBadEncoding));
+  assert_eq!(Message::from_postcard(&with_one_trailing), Err(PostcardDecodeError::TrailingBytes { count: 1 }));
 
   let mut with_many_trailing = encoded.clone();
   with_many_trailing.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
-  assert_eq!(Message::from_postcard(&with_many_trailing), Err(postcard::Error::DeserializeBadEncoding));
+  assert_eq!(Message::from_postcard(&with_many_trailing), Err(PostcardDecodeError::TrailingBytes { count: 4 }));
 
-  assert!(Message::from_postcard(&[]).is_err());
-  assert!(Message::from_postcard(&encoded[..encoded.len() - 1]).is_err());
+  // Oversized payloads are rejected before allocation/deserialization.
+  let oversized = vec![0u8; DEFAULT_MAX_POSTCARD_BYTES + 1];
+  assert_eq!(Message::from_postcard(&oversized), Err(PostcardDecodeError::PayloadTooLarge { actual: DEFAULT_MAX_POSTCARD_BYTES + 1, max: DEFAULT_MAX_POSTCARD_BYTES }));
+  assert_eq!(Message::from_postcard_with_limits(&encoded, encoded.len() - 1, DEFAULT_MAX_POSTCARD_DEPTH), Err(PostcardDecodeError::PayloadTooLarge { actual: encoded.len(), max: encoded.len() - 1 }));
+
+  // Excessive nesting depth is rejected deterministically.
+  assert_eq!(Message::from_postcard_with_limits(&encoded, DEFAULT_MAX_POSTCARD_BYTES, 1), Err(PostcardDecodeError::DepthExceeded { max: 1 }));
+  assert_eq!(Message::from_postcard_with_limits(&encoded, DEFAULT_MAX_POSTCARD_BYTES, 2), Err(PostcardDecodeError::DepthExceeded { max: 2 }));
+
+  assert!(matches!(Message::from_postcard(&[]), Err(PostcardDecodeError::Postcard(_))));
+  assert!(matches!(Message::from_postcard(&encoded[..encoded.len() - 1]), Err(PostcardDecodeError::Postcard(_))));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
