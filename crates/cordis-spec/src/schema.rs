@@ -1,9 +1,10 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::{self, Write as _};
 
 use serde::{Deserialize, Serialize};
 
-use crate::serde_bridge::{ConfigSerdeError, from_config_value};
+use crate::serde_bridge::{ConfigSerdeError, from_config_value, from_config_value_ref};
 use crate::value::{ConfigObject, ConfigValue};
 
 #[doc(hidden)]
@@ -83,30 +84,16 @@ pub enum ResolveError {
 impl fmt::Display for ResolveError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
-      Self::Schema(errs) => {
-        for (i, err) in errs.iter().enumerate() {
-          if i > 0 {
-            f.write_str("; ")?;
-          }
-          write!(f, "{err}")?;
-        }
-        Ok(())
-      }
+      Self::Schema(errs) => errs.iter().enumerate().try_for_each(|(i, e)| write!(f, "{}{e}", if i > 0 { "; " } else { "" })),
       Self::Serde(err) => fmt::Display::fmt(err, f),
     }
   }
 }
 impl std::error::Error for ResolveError {}
-impl From<Vec<SchemaError>> for ResolveError {
-  fn from(errs: Vec<SchemaError>) -> Self {
-    Self::Schema(errs)
-  }
+macro_rules! impl_resolve_from {
+  ($($t:ty => $v:ident),*) => { $(impl From<$t> for ResolveError { fn from(e: $t) -> Self { Self::$v(e) } })* };
 }
-impl From<ConfigSerdeError> for ResolveError {
-  fn from(err: ConfigSerdeError) -> Self {
-    Self::Serde(err)
-  }
-}
+impl_resolve_from!(Vec<SchemaError> => Schema, ConfigSerdeError => Serde);
 
 #[derive(Debug, Clone)]
 pub struct ObjectBuilder {
@@ -191,11 +178,12 @@ impl Ctx {
     self.errs.push(SchemaError { path: self.path.clone(), message });
     self.stop
   }
-  fn at(&mut self, seg: fmt::Arguments<'_>, f: impl FnOnce(&mut Self)) {
+  fn at(&mut self, seg: fmt::Arguments<'_>, f: impl FnOnce(&mut Self)) -> bool {
     let base = self.path.len();
     let _ = self.path.write_fmt(seg);
     f(self);
     self.path.truncate(base);
+    self.done()
   }
 }
 
@@ -238,47 +226,90 @@ impl SchemaType {
     c.errs.is_empty().then_some(()).ok_or(c.errs)
   }
   pub fn resolve(&self, value: &ConfigValue) -> Result<ConfigValue, Vec<SchemaError>> {
-    let resolved = self.apply_defaults(value, 0);
+    self.resolve_cow(value).map(Cow::into_owned)
+  }
+  pub fn resolve_typed<T: serde::de::DeserializeOwned>(&self, value: &ConfigValue) -> Result<T, ResolveError> {
+    Ok(match self.resolve_cow(value)? {
+      Cow::Borrowed(v) => from_config_value_ref(v)?,
+      Cow::Owned(v) => from_config_value(v)?,
+    })
+  }
+  fn resolve_cow<'a>(&self, value: &'a ConfigValue) -> Result<Cow<'a, ConfigValue>, Vec<SchemaError>> {
+    let resolved = if self.has_defaults() { self.apply_defaults(value, 0) } else { Cow::Borrowed(value) };
     self.validate_all(&resolved)?;
     Ok(resolved)
   }
-  pub fn resolve_typed<T: serde::de::DeserializeOwned>(&self, value: &ConfigValue) -> Result<T, ResolveError> {
-    Ok(from_config_value(self.resolve(value)?)?)
+  fn has_defaults(&self) -> bool {
+    self.has_defaults_at(0)
   }
-
-  fn apply_defaults(&self, val: &ConfigValue, d: usize) -> ConfigValue {
+  fn has_defaults_at(&self, d: usize) -> bool {
+    d < MAX_SCHEMA_DEPTH
+      && match self {
+        Self::Object { fields, .. } => fields.values().any(|f| f.default.is_some() || f.schema.has_defaults_at(d + 1)),
+        Self::Array { items, .. } => items.has_defaults_at(d + 1),
+        Self::Map { values } => values.has_defaults_at(d + 1),
+        Self::Optional { inner } => inner.has_defaults_at(d + 1),
+        Self::Union { variants } => variants.iter().any(|v| v.has_defaults_at(d + 1)),
+        _ => false,
+      }
+  }
+  fn apply_defaults<'a>(&self, val: &'a ConfigValue, d: usize) -> Cow<'a, ConfigValue> {
     use ConfigValue as V;
     if d >= MAX_SCHEMA_DEPTH {
-      return val.clone();
+      return Cow::Borrowed(val);
     }
     match (self, val) {
       (Self::Object { fields, .. }, V::Object(entries)) => {
-        let mut out = entries.clone();
+        let mut out: Option<ConfigObject> = None;
         for (k, f) in fields {
-          if let Some(v) = out.get_mut(k.as_str()) {
-            *v = f.schema.apply_defaults(v, d + 1);
+          if let Some(v) = entries.get(k.as_str()) {
+            if f.schema.has_defaults_at(d + 1)
+              && let Cow::Owned(updated) = f.schema.apply_defaults(v, d + 1)
+              && let Some(slot) = out.get_or_insert_with(|| entries.clone()).get_mut(k.as_str())
+            {
+              *slot = updated;
+            }
           } else if let Some(def) = &f.default {
-            out.insert(k.clone(), f.schema.apply_defaults(def, d + 1));
+            let v = if f.schema.has_defaults_at(d + 1) { f.schema.apply_defaults(def, d + 1).into_owned() } else { def.clone() };
+            out.get_or_insert_with(|| entries.clone()).insert(k.clone(), v);
           }
         }
-        V::Object(out)
+        out.map_or(Cow::Borrowed(val), |o| Cow::Owned(V::Object(o)))
       }
-      (Self::Array { items, .. }, V::Array(arr)) => V::Array(arr.iter().map(|v| items.apply_defaults(v, d + 1)).collect()),
-      (Self::Map { values }, V::Object(entries)) => V::Object(ConfigObject::from_entries(entries.iter().map(|(k, v)| (k.clone(), values.apply_defaults(v, d + 1))).collect())),
-      (Self::Optional { .. }, V::Null) => V::Null,
+      (Self::Array { items, .. }, V::Array(arr)) => {
+        let mut out: Option<Vec<ConfigValue>> = None;
+        for (i, v) in arr.iter().enumerate() {
+          if let Cow::Owned(updated) = items.apply_defaults(v, d + 1) {
+            out.get_or_insert_with(|| arr.clone())[i] = updated;
+          }
+        }
+        out.map_or(Cow::Borrowed(val), |a| Cow::Owned(V::Array(a)))
+      }
+      (Self::Map { values }, V::Object(entries)) => {
+        let mut out: Option<ConfigObject> = None;
+        for (k, v) in entries {
+          if let Cow::Owned(updated) = values.apply_defaults(v, d + 1)
+            && let Some(slot) = out.get_or_insert_with(|| entries.clone()).get_mut(k.as_str())
+          {
+            *slot = updated;
+          }
+        }
+        out.map_or(Cow::Borrowed(val), |o| Cow::Owned(V::Object(o)))
+      }
+      (Self::Optional { .. }, V::Null) => Cow::Borrowed(val),
       (Self::Optional { inner }, v) => inner.apply_defaults(v, d + 1),
       (Self::Union { variants }, v) => {
         for var in variants {
-          let cand = var.apply_defaults(v, d + 1);
+          let cand = if var.has_defaults_at(d + 1) { var.apply_defaults(v, d + 1) } else { Cow::Borrowed(v) };
           let mut vc = Ctx::new("$", true);
           var.check(&cand, &mut vc, d + 1);
           if vc.errs.is_empty() {
             return cand;
           }
         }
-        v.clone()
+        Cow::Borrowed(v)
       }
-      _ => val.clone(),
+      _ => Cow::Borrowed(val),
     }
   }
 
@@ -320,8 +351,7 @@ impl SchemaType {
       (Self::Array { items, max_items }, V::Array(a)) => {
         reject_if!(c, max_items => |m| a.len() > *m, "more than {m} items");
         for (i, v) in a.iter().enumerate() {
-          c.at(format_args!("[{i}]"), |c| items.check(v, c, d + 1));
-          if c.done() {
+          if c.at(format_args!("[{i}]"), |c| items.check(v, c, d + 1)) {
             return;
           }
         }
@@ -332,13 +362,12 @@ impl SchemaType {
           match entries.get(k.as_str()) {
             Some(v) => {
               matched += 1;
-              c.at(format_args!(".{k}"), |c| f.schema.check(v, c, d + 1));
+              if c.at(format_args!(".{k}"), |c| f.schema.check(v, c, d + 1)) {
+                return;
+              }
             }
-            None if f.required => _ = c.fail(format!("missing required field \"{k}\"")),
+            None if f.required && c.fail(format!("missing required field \"{k}\"")) => return,
             None => {}
-          }
-          if c.done() {
-            return;
           }
         }
         if *strict && matched != entries.len() {
@@ -351,8 +380,7 @@ impl SchemaType {
       }
       (Self::Map { values }, V::Object(entries)) => {
         for (k, v) in entries {
-          c.at(format_args!(".{k}"), |c| values.check(v, c, d + 1));
-          if c.done() {
+          if c.at(format_args!(".{k}"), |c| values.check(v, c, d + 1)) {
             return;
           }
         }
