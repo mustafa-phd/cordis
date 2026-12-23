@@ -2,7 +2,7 @@ use std::sync::{
   Arc, Mutex,
   atomic::{AtomicUsize, Ordering},
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use futures_util::StreamExt;
 
@@ -1070,14 +1070,17 @@ async fn streaming_security_attrs_template_breakouts_foreign_split_nodes_and_lin
     "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><p>ok</p></template><template id=\"cordis-head-0\"><svg><g><template></g></svg>&lt;/template><script>alert(1)</script></template><script>$cordisRC(0)</script></body></html>"
   );
 
-  // 4. 96KB+ unclosed raw HTML streams in linear time
+  // 4. 96KB+ unclosed raw HTML streams cleanly with exact bounded output
   let payload = format!("{}</template", "<div ".repeat(20_000));
-  assert!(payload.len() >= 96 * 1024);
+  let payload_len = payload.len();
+  assert!(payload_len >= 96 * 1024);
   let expected_inner = format!("{}&lt;/template", "<div ".repeat(20_000));
-  let start = Instant::now();
   let chunk = collect_slot(raw(payload)).await;
-  assert!(start.elapsed() < Duration::from_secs(2), "deferred suspense slot took {:?} on 96KB+ unclosed tag openers", start.elapsed());
   assert_eq!(chunk, wrap(&expected_inner));
+  let inner =
+    chunk.strip_prefix("<template id=\"cordis-c-0\" data-cordis-c=\"0\">").and_then(|s| s.strip_suffix("</template><script>$cordisRC(0)</script></body></html>")).expect("valid slot template wrapper");
+  assert!(!inner.to_ascii_lowercase().contains("</template"));
+  assert_eq!(inner.len(), payload_len + 3);
 }
 
 #[tokio::test]

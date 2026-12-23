@@ -69,6 +69,78 @@ fn outbound_host_matcher_exact_wildcard_port_and_scheme_rules() {
 }
 
 #[test]
+fn outbound_host_matcher_ipv6_userinfo_smuggling_ports_wildcards_and_path_rejection() {
+  // IPv6 literals, IPv6 explicit ports, and scheme+port wildcards.
+  let matcher = OutboundHostMatcher::compile([
+    "[::1]", "https://[2001:DB8::1]:8443", "[2001:db8::2]:8080", "https://*.cdn.example.net:8443", "*.alt.example.net:9443", "https://*.tls.example.net", "allowed.com",
+    "https://trailing.example.com/",
+  ])
+  .expect("valid IPv6 and scheme+port wildcard patterns compile");
+
+  // IPv6 literal without scheme/port matches any scheme and port.
+  assert!(matcher.is_allowed(&Url::parse("http://[::1]/health").unwrap()));
+  assert!(matcher.is_allowed(&Url::parse("https://[::1]:9000/health").unwrap()));
+  assert!(!matcher.is_allowed(&Url::parse("http://[::2]/health").unwrap()));
+
+  // IPv6 with scheme and explicit port (case-insensitive hex).
+  assert!(matcher.is_allowed(&Url::parse("https://[2001:db8::1]:8443/v1").unwrap()));
+  assert!(matcher.is_allowed(&Url::parse("https://[2001:DB8::1]:8443/v1").unwrap()));
+  assert!(!matcher.is_allowed(&Url::parse("http://[2001:db8::1]:8443/v1").unwrap()));
+  assert!(!matcher.is_allowed(&Url::parse("https://[2001:db8::1]:443/v1").unwrap()));
+
+  // IPv6 with port only (any scheme, exact port).
+  assert!(matcher.is_allowed(&Url::parse("http://[2001:db8::2]:8080/").unwrap()));
+  assert!(matcher.is_allowed(&Url::parse("https://[2001:db8::2]:8080/").unwrap()));
+  assert!(!matcher.is_allowed(&Url::parse("http://[2001:db8::2]:8081/").unwrap()));
+
+  // Scheme + port wildcards.
+  assert!(matcher.is_allowed(&Url::parse("https://edge.cdn.example.net:8443/asset").unwrap()));
+  assert!(matcher.is_allowed(&Url::parse("https://a.b.cdn.example.net:8443/asset").unwrap()));
+  assert!(!matcher.is_allowed(&Url::parse("http://edge.cdn.example.net:8443/asset").unwrap()));
+  assert!(!matcher.is_allowed(&Url::parse("https://edge.cdn.example.net/asset").unwrap()));
+  assert!(!matcher.is_allowed(&Url::parse("https://cdn.example.net:8443/asset").unwrap()));
+
+  assert!(matcher.is_allowed(&Url::parse("http://a.alt.example.net:9443/").unwrap()));
+  assert!(matcher.is_allowed(&Url::parse("https://a.alt.example.net:9443/").unwrap()));
+  assert!(!matcher.is_allowed(&Url::parse("https://a.alt.example.net/").unwrap()));
+
+  assert!(matcher.is_allowed(&Url::parse("https://eu.tls.example.net/").unwrap()));
+  assert!(!matcher.is_allowed(&Url::parse("http://eu.tls.example.net/").unwrap()));
+  assert!(!matcher.is_allowed(&Url::parse("https://eu.tls.example.net:8443/").unwrap()));
+
+  // Trailing slash in pattern is normalized and allowed.
+  assert!(matcher.is_allowed(&Url::parse("https://trailing.example.com/path").unwrap()));
+
+  // URL userinfo smuggling: https://allowed.com@evil.com resolves to host evil.com and MUST be denied.
+  assert!(matcher.is_allowed(&Url::parse("https://allowed.com/ok").unwrap()));
+  assert!(!matcher.is_allowed(&Url::parse("https://allowed.com@evil.com/steal").unwrap()));
+  assert!(!matcher.is_allowed(&Url::parse("https://allowed.com:443@evil.com/steal").unwrap()));
+
+  // Reject userinfo in patterns.
+  for smuggled_pat in ["https://allowed.com@evil.com", "user@allowed.com", "user:pass@allowed.com:443"] {
+    assert!(OutboundHostMatcher::compile([smuggled_pat]).is_err(), "pattern with userinfo {smuggled_pat:?} must be rejected");
+  }
+
+  // Reject malformed IPv6 brackets.
+  for bad_ipv6 in ["[::1", "::1]", "[]", "[::1]extra", "[::1]:abc", "[::1]:99999", "[::1]:", "[[::1]]", "foo]bar", "foo[bar"] {
+    assert!(OutboundHostMatcher::compile([bad_ipv6]).is_err(), "malformed IPv6 pattern {bad_ipv6:?} must be rejected");
+  }
+
+  // Reject malformed ports.
+  for bad_port in ["example.com:", "example.com:abc", "example.com:65536", "example.com:-1", "https://example.com:notaport", "*.example.com:99999"] {
+    assert!(OutboundHostMatcher::compile([bad_port]).is_err(), "malformed port pattern {bad_port:?} must be rejected");
+  }
+
+  // Reject patterns containing paths, queries, or fragments.
+  for bad_path in [
+    "https://api.example.com/v1", "api.example.com/v1", "https://api.example.com?foo=1", "api.example.com?foo=1", "https://api.example.com#frag", "api.example.com#frag",
+    "https://api.example.com/a?b=1#c",
+  ] {
+    assert!(OutboundHostMatcher::compile([bad_path]).is_err(), "pattern with path/query/fragment {bad_path:?} must be rejected");
+  }
+}
+
+#[test]
 fn wire_service_registration_lookup_and_unserve_are_o1() {
   let ctx = Context::new();
   let wire = Wire::for_context(&ctx).unwrap();

@@ -1143,3 +1143,72 @@ async fn optional_inject_is_excluded_from_pending_blockers_and_reloads_when_prov
   fiber.await_active().await.unwrap();
   assert_eq!(fiber.state(), FiberState::Active);
 }
+
+#[tokio::test]
+async fn wait_free_concurrent_service_lookup_set_dispose_and_cache_invalidation() {
+  let root = Context::new();
+  let iso_realm = RealmId::new();
+  let iso_ctx = root.isolate::<TargetService>(Some(iso_realm));
+
+  let provider = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.provide(Arc::new(TargetService("r0".to_owned())))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("WaitFreeProvider"),
+    )
+    .unwrap();
+  provider.await_active().await.unwrap();
+  let provider_ctx = provider.ctx();
+  let _iso_disp = iso_ctx.provide(Arc::new(TargetService("i0".to_owned()))).unwrap();
+  let _named_disp = root.provide_named("wait-free-named", Arc::new(42u64)).unwrap();
+
+  let child_fiber = root.use_component(noop_component("WaitFreeChild").with_inject([TargetService::NAME])).unwrap();
+  child_fiber.await_active().await.unwrap();
+  let child_ctx = child_fiber.ctx();
+  assert_eq!(child_ctx.service::<TargetService>().unwrap().0, "r0");
+
+  let bar = Arc::new(std::sync::Barrier::new(5));
+  let mut threads = Vec::new();
+  for t in 0..4usize {
+    let (r, c, iso, b) = (root.clone(), child_ctx.clone(), iso_ctx.clone(), Arc::clone(&bar));
+    threads.push(std::thread::spawn(move || {
+      b.wait();
+      for i in 0..500usize {
+        let rv = r.service::<TargetService>().unwrap();
+        assert!(rv.0.starts_with('r'));
+        let cv = c.service::<TargetService>().unwrap();
+        assert!(cv.0.starts_with('r'));
+        let iv = iso.get_service::<TargetService>().unwrap();
+        assert_eq!(iv.0, "i0");
+        assert_eq!(*r.service_named::<u64>("wait-free-named").unwrap(), 42);
+        assert_eq!(*r.get_named::<u64>("wait-free-named").unwrap(), 42);
+        if i % 50 == 0 {
+          assert!(r.get_named::<u64>(&format!("missing-{t}-{i}")).is_none());
+        }
+      }
+    }));
+  }
+  {
+    let (p, b) = (provider_ctx.clone(), Arc::clone(&bar));
+    threads.push(std::thread::spawn(move || {
+      b.wait();
+      for i in 1..=100usize {
+        p.set_service(Arc::new(TargetService(format!("r{i}")))).unwrap();
+      }
+    }));
+  }
+  for h in threads {
+    h.join().unwrap();
+  }
+  assert_eq!(child_ctx.service::<TargetService>().unwrap().0, "r100");
+
+  child_fiber.dispose().await.unwrap();
+  assert_eq!(child_fiber.state(), FiberState::Disposed);
+  assert_eq!(child_ctx.service::<TargetService>().expect_err("disposed child fiber must not return stale cached hit").kind, AccessErrorKind::NotInjected);
+
+  provider.dispose().await.unwrap();
+  assert_eq!(root.service::<TargetService>().expect_err("disposed provider service must fail").kind, AccessErrorKind::NotProvided);
+  assert_eq!(iso_ctx.service::<TargetService>().unwrap().0, "i0");
+}

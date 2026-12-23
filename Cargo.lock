@@ -522,8 +522,6 @@ dependencies = [
 name = "cordis-logger"
 version = "0.1.0"
 dependencies = [
- "arc-swap",
- "cordis-fs",
  "postcard",
  "serde",
  "serde_json",
@@ -602,7 +600,6 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
- "cordis-core",
  "cordis-integrity",
  "cordis-package-wasm",
  "futures-util",
@@ -635,7 +632,6 @@ name = "cordis-timer"
 version = "0.1.0"
 dependencies = [
  "cordis-core",
- "cordis-package-wasm",
  "postcard",
  "serde",
  "tokio",

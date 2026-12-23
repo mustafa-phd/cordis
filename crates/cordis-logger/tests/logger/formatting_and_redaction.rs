@@ -333,14 +333,14 @@ fn render_json_filters_reserved_top_level_keys_without_duplicates() {
 }
 
 #[test]
-fn redact_config_matching_case_insensitive_dot_paths_wildcards_and_serde() {
+fn redact_config_matching_case_insensitive_exact_and_dot_prefix_and_serde() {
   let default_cfg = RedactConfig::default();
   assert!(default_cfg.is_empty());
   assert_eq!(default_cfg.censor, DEFAULT_REDACT_CENSOR);
   assert!(!default_cfg.remove);
   assert!(!default_cfg.matches("password"));
 
-  let cfg = RedactConfig::new(["password", "req.headers.authorization", "req.headers.*", "*.secret", "**.api_key", "*token*", ""]);
+  let cfg = RedactConfig::new(["password", "req.headers.authorization", "req.headers.*", "auth.**", "secret.", ""]);
   // Case-insensitive exact keys.
   assert!(cfg.matches("password"));
   assert!(cfg.matches("PASSWORD"));
@@ -348,27 +348,17 @@ fn redact_config_matching_case_insensitive_dot_paths_wildcards_and_serde() {
   assert!(!cfg.matches("password_hint"));
   assert!(!cfg.matches("user.password"));
 
-  // Dot-path & single-segment wildcards.
+  // Exact dot-path & dot-prefix matching (O(1) per dot depth).
   assert!(cfg.matches("req.headers.authorization"));
   assert!(cfg.matches("Req.Headers.Authorization"));
   assert!(cfg.matches("req.headers.cookie"));
-  assert!(!cfg.matches("req.headers.nested.cookie"));
-  assert!(cfg.matches("db.secret"));
-  assert!(cfg.matches("AUTH.SECRET"));
-  assert!(!cfg.matches("secret"));
-  assert!(!cfg.matches("a.b.secret"));
-
-  // Multi-segment `**` wildcard.
-  assert!(cfg.matches("api_key"));
+  assert!(cfg.matches("req.headers.nested.cookie"));
+  assert!(!cfg.matches("req.headers"));
+  assert!(!cfg.matches("req.headers_extra.cookie"));
   assert!(cfg.matches("auth.api_key"));
-  assert!(cfg.matches("a.b.c.API_KEY"));
-  assert!(!cfg.matches("a.b.c.api_key_id"));
-
-  // Intra-segment glob `*`.
-  assert!(cfg.matches("access_token"));
-  assert!(cfg.matches("csrfToken"));
-  assert!(cfg.matches("TOKEN"));
-  assert!(!cfg.matches("user.access_token"));
+  assert!(cfg.matches("AUTH.nested.token"));
+  assert!(cfg.matches("secret.key"));
+  assert!(!cfg.matches("secret"));
 
   // Empty pattern never matches, non-sensitive keys untouched.
   assert!(!cfg.matches("username"));
@@ -393,7 +383,7 @@ fn redact_service_dispatch_protects_buffer_pretty_json_and_child_and_extra_field
   let rec = Arc::new(RecordingExporter::new(ExporterConfig::new().with_default_level(LoggerLevel::Debug.as_u8())));
   svc.register_exporter(rec.clone());
 
-  let redact = RedactConfig::new(["password", "req.headers.authorization", "*.secret", "*token*"]);
+  let redact = RedactConfig::new(["password", "req.headers.authorization", "db.*", "access_token"]);
   svc.set_redact_config(redact.clone());
   assert_eq!(svc.redact_config(), redact);
 
@@ -547,8 +537,8 @@ fn redact_config_exact_hashset_and_wildcard_edge_cases() {
   paths.push("req.headers.Authorization".to_owned());
   paths.push("exact.key_42".to_owned()); // duplicate exact key
   paths.push(String::new()); // empty pattern must never match
-  paths.push("*.token".to_owned());
-  paths.push("audit.**.secret".to_owned());
+  paths.push("auth.*".to_owned());
+  paths.push("audit.**".to_owned());
 
   let cfg = RedactConfig::new(paths).with_path("added.Exact").with_path("dyn.*").with_censor("[MASK]");
 
@@ -568,14 +558,15 @@ fn redact_config_exact_hashset_and_wildcard_edge_cases() {
   assert!(cfg.matches("added.exact"));
   assert!(cfg.matches("ADDED.EXACT"));
 
-  // Wildcards alongside large exact set.
+  // Dot-prefix matching alongside large exact set.
   assert!(cfg.matches("auth.token"));
   assert!(cfg.matches("AUTH.TOKEN"));
   assert!(!cfg.matches("token"));
   assert!(cfg.matches("audit.secret"));
   assert!(cfg.matches("audit.a.b.SECRET"));
   assert!(cfg.matches("dyn.anything"));
-  assert!(!cfg.matches("dyn.a.b"));
+  assert!(cfg.matches("dyn.a.b"));
+  assert!(!cfg.matches("dyn"));
   assert!(!cfg.matches(""));
 
   // apply_to_map in censor and remove modes.
@@ -608,7 +599,7 @@ fn redact_config_exact_hashset_and_wildcard_edge_cases() {
 #[test]
 fn single_pass_dispatch_redaction_shares_message_across_exporters() {
   let svc = service_without_console();
-  svc.set_redact_config(RedactConfig::new(["password", "req.headers.authorization", "*.secret"]).with_censor("[SVC]"));
+  svc.set_redact_config(RedactConfig::new(["password", "req.headers.authorization", "db.*"]).with_censor("[SVC]"));
 
   let rec_a = Arc::new(RecordingExporter::new(ExporterConfig::new().with_default_level(LoggerLevel::Info.as_u8())));
   let rec_b = Arc::new(RecordingExporter::new(ExporterConfig::new().with_default_level(LoggerLevel::Info.as_u8())));

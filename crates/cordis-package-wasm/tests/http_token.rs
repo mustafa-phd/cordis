@@ -1,4 +1,10 @@
-use cordis_package_wasm::wire::services::http::is_valid_http_token;
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+
+use cordis_package_wasm::wire::codec::encode;
+use cordis_package_wasm::wire::services::http::{HttpRequest, HttpResponse, is_valid_http_header_value, is_valid_http_token, validate_http_headers};
+use cordis_package_wasm::wire::services::server::{HttpRequestEnvelope, HttpResponseEnvelope};
 
 #[test]
 fn accepts_valid_http_tokens() {
@@ -75,4 +81,82 @@ fn matches_rfc9110_tchar_across_all_ascii_bytes() {
   }
   // 26 upper + 26 lower + 10 digits + 15 tchar punctuation = 77
   assert_eq!(valid_count, 77);
+}
+
+#[test]
+fn header_value_validator_rejects_cr_lf_and_nul_and_accepts_valid_values() {
+  for ok in ["", "application/json", "text/plain; charset=UTF-8", "a\tb", "Bearer tok_123.abc-xyz"] {
+    assert!(is_valid_http_header_value(ok), "expected {ok:?} to be valid");
+  }
+
+  for bad in ["\r", "\n", "\0", "ok\r\nX-Injected: 1", "ok\rbad", "ok\nbad", "ok\0bad", "\0prefix", "suffix\n"] {
+    assert!(!is_valid_http_header_value(bad), "expected {bad:?} to be rejected");
+  }
+
+  assert!(validate_http_headers(&[("content-type".into(), "text/plain".into()), ("x-id".into(), "1".into())]).is_ok());
+  for bad_name in ["", "X-Bad\rName", "X-Bad\nName", "X-Bad\0Name", "X Bad", "X:Bad"] {
+    assert!(validate_http_headers(&[(bad_name.into(), "ok".into())]).is_err(), "expected header name {bad_name:?} to fail");
+  }
+  for bad_val in ["v\r1", "v\n1", "v\x001", "v\r\nSet-Cookie: a=1"] {
+    assert!(validate_http_headers(&[("x-test".into(), bad_val.into())]).is_err(), "expected header value {bad_val:?} to fail");
+  }
+}
+
+#[test]
+fn http_request_and_response_envelopes_fail_fast_on_crlf_and_nul_headers() {
+  let valid_req = HttpRequestEnvelope {
+    method: "GET".into(),
+    url: "/items".into(),
+    path: "/items".into(),
+    query: Vec::new(),
+    headers: vec![("x-trace-id".into(), "abc-123".into())],
+    params: BTreeMap::new(),
+    body: Vec::new(),
+  };
+  let valid_req_bytes = valid_req.to_postcard().expect("valid request envelope encodes");
+  assert_eq!(HttpRequestEnvelope::from_postcard(&valid_req_bytes).unwrap(), valid_req);
+
+  let valid_resp = HttpResponseEnvelope::text("ok").header("x-custom", "safe-value");
+  let valid_resp_bytes = valid_resp.to_postcard().expect("valid response envelope encodes");
+  assert_eq!(HttpResponseEnvelope::from_postcard(&valid_resp_bytes).unwrap(), valid_resp);
+
+  for injected in ["bad\rval", "bad\nval", "bad\0val", "v\r\nX-Evil: 1"] {
+    let mut bad_req_val = valid_req.clone();
+    bad_req_val.headers.push(("x-test".into(), injected.into()));
+    assert!(bad_req_val.validate_headers().is_err());
+    assert!(bad_req_val.to_postcard().is_err(), "request to_postcard must reject value {injected:?}");
+    let raw = encode(&bad_req_val).unwrap();
+    assert!(HttpRequestEnvelope::from_postcard(&raw).is_err(), "request from_postcard must reject value {injected:?}");
+
+    let mut bad_req_name = valid_req.clone();
+    bad_req_name.headers.push((injected.into(), "ok".into()));
+    assert!(bad_req_name.validate_headers().is_err());
+    assert!(bad_req_name.to_postcard().is_err(), "request to_postcard must reject name {injected:?}");
+    let raw = encode(&bad_req_name).unwrap();
+    assert!(HttpRequestEnvelope::from_postcard(&raw).is_err(), "request from_postcard must reject name {injected:?}");
+
+    let bad_resp_val = HttpResponseEnvelope::text("ok").header("x-test", injected);
+    assert!(bad_resp_val.validate_headers().is_err());
+    assert!(bad_resp_val.to_postcard().is_err(), "response to_postcard must reject value {injected:?}");
+    let raw = encode(&bad_resp_val).unwrap();
+    assert!(HttpResponseEnvelope::from_postcard(&raw).is_err(), "response from_postcard must reject value {injected:?}");
+
+    let bad_resp_name = HttpResponseEnvelope::text("ok").header(injected, "ok");
+    assert!(bad_resp_name.validate_headers().is_err());
+    assert!(bad_resp_name.to_postcard().is_err(), "response to_postcard must reject name {injected:?}");
+    let raw = encode(&bad_resp_name).unwrap();
+    assert!(HttpResponseEnvelope::from_postcard(&raw).is_err(), "response from_postcard must reject name {injected:?}");
+
+    let mut bad_status_text = valid_resp.clone();
+    bad_status_text.status_text = injected.into();
+    assert!(bad_status_text.validate_headers().is_err());
+    assert!(bad_status_text.to_postcard().is_err(), "response to_postcard must reject status_text {injected:?}");
+    let raw = encode(&bad_status_text).unwrap();
+    assert!(HttpResponseEnvelope::from_postcard(&raw).is_err(), "response from_postcard must reject status_text {injected:?}");
+
+    let bad_http_req = HttpRequest::get("https://example.test/").header("x-test", injected);
+    assert!(bad_http_req.validate_headers().is_err());
+    let bad_http_resp = HttpResponse { status: 200, headers: vec![("x-test".into(), injected.into())], body: Vec::new() };
+    assert!(bad_http_resp.validate_headers().is_err());
+  }
 }

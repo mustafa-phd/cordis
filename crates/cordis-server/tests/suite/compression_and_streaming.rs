@@ -928,6 +928,204 @@ async fn streaming_compression_inline_small_and_offload_large_parity_and_errors(
   }
 }
 
+#[cfg(feature = "compression")]
+#[test]
+fn single_thread_reactor_offloads_async_4kib_batches_and_32kib_eof_flush() {
+  use std::pin::Pin;
+
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+  rt.block_on(async {
+    // 1. Async 4 KiB chunks yielded across Poll::Pending boundaries must offload once cumulative input >= 16 KiB.
+    let small_chunks: Vec<Bytes> = (0..64)
+      .map(|i| {
+        let mut v = Vec::with_capacity(4096);
+        while v.len() < 4096 {
+          v.extend_from_slice(format!("{{\"seq\":{i},\"payload\":\"cumulative-4k-offload\"}}\n").as_bytes());
+        }
+        v.truncate(4096);
+        Bytes::from(v)
+      })
+      .collect();
+    let small_expected: Vec<u8> = small_chunks.iter().flat_map(|b| b.iter().copied()).collect();
+
+    for enc in [CompressionEncoding::Br, CompressionEncoding::Gzip, CompressionEncoding::Deflate] {
+      let (tx, mut rx) = mpsc::channel::<Result<Bytes, ServerError>>(1);
+      let chunks = small_chunks.clone();
+      let producer = tokio::spawn(async move {
+        for c in chunks {
+          tx.send(Ok(c)).await.unwrap();
+          tokio::task::yield_now().await;
+        }
+      });
+
+      let done = Arc::new(AtomicBool::new(false));
+      let done_probe = Arc::clone(&done);
+      let probe = tokio::spawn(async move {
+        let mut ticks = 0usize;
+        while !done_probe.load(Ordering::Relaxed) {
+          ticks += 1;
+          tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        ticks
+      });
+
+      let mut s = compress_stream(enc, Box::pin(stream::poll_fn(move |cx| rx.poll_recv(cx))));
+      let mut out = Vec::new();
+      while let Some(item) = s.next().await {
+        out.extend_from_slice(&item.unwrap());
+      }
+      done.store(true, Ordering::Relaxed);
+      producer.await.unwrap();
+      let _ = probe.await.unwrap();
+      assert_eq!(decompress_all(enc, &out), small_expected, "async 4 KiB roundtrip mismatch for {enc:?}");
+    }
+
+    // 2. 32 KiB chunk followed by delayed EOF must offload Enc::finish() on EOF (yielding Poll::Pending after EOF arrives).
+    let block_32k = Bytes::from({
+      let mut v = Vec::with_capacity(32 * 1024);
+      while v.len() < 32 * 1024 {
+        v.extend_from_slice(b"brotli-eof-offload-verification-line-0123456789\n");
+      }
+      v.truncate(32 * 1024);
+      v
+    });
+    for enc in [CompressionEncoding::Br, CompressionEncoding::Gzip, CompressionEncoding::Deflate] {
+      let (tx, mut rx) = mpsc::channel::<Result<Bytes, ServerError>>(1);
+      let eof_sent = Arc::new(AtomicBool::new(false));
+      let eof_flag = Arc::clone(&eof_sent);
+      let payload = block_32k.clone();
+      let producer = tokio::spawn(async move {
+        tx.send(Ok(payload)).await.unwrap();
+        // Yield so the consumer processes the 32 KiB chunk before EOF arrives.
+        for _ in 0..4 {
+          tokio::task::yield_now().await;
+        }
+        eof_flag.store(true, Ordering::Release);
+        drop(tx);
+      });
+
+      let mut s = compress_stream(enc, Box::pin(stream::poll_fn(move |cx| rx.poll_recv(cx))));
+      let mut out = Vec::new();
+      let mut eof_pending_polls = 0usize;
+      loop {
+        let item = futures_util::future::poll_fn(|cx| {
+          let p = Pin::new(&mut s).poll_next(cx);
+          if p.is_pending() && eof_sent.load(Ordering::Acquire) {
+            eof_pending_polls += 1;
+          }
+          p
+        })
+        .await;
+        match item {
+          Some(Ok(b)) => out.extend_from_slice(&b),
+          Some(Err(e)) => panic!("32 KiB EOF compression failed for {enc:?}: {e}"),
+          None => break,
+        }
+      }
+      producer.await.unwrap();
+      assert_eq!(decompress_all(enc, &out), block_32k.as_ref(), "32 KiB EOF roundtrip mismatch for {enc:?}");
+      assert!(eof_pending_polls > 0, "EOF flush for 32 KiB {enc:?} must offload via spawn_blocking");
+    }
+  });
+}
+
+#[cfg(feature = "compression")]
+#[tokio::test]
+async fn single_worker_server_serves_concurrent_ping_during_4kib_and_32kib_brotli_streams() {
+  let ctx = Context::new();
+  let cfg = ServerConfig {
+    workers: Some(1),
+    compression: CompressionConfig { enabled: true, threshold: 64, encodings: vec![CompressionEncoding::Br, CompressionEncoding::Gzip, CompressionEncoding::Deflate], mime_types: None },
+    ..ServerConfig::default()
+  };
+  let server = start_server(&ctx, cfg).await;
+
+  server
+    .get(
+      &ctx,
+      "/ping",
+      Arc::new(|_, res, _| {
+        Box::pin(async move {
+          res.text("pong");
+          Ok(None)
+        })
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+
+  let make_payload = |chunk_size: usize, count: usize| -> (Vec<Bytes>, Vec<u8>) {
+    let chunks: Vec<Bytes> = (0..count)
+      .map(|i| {
+        let mut v = Vec::with_capacity(chunk_size);
+        while v.len() < chunk_size {
+          v.extend_from_slice(format!("chunk-{i:03}-cordis-brotli-stream-body\n").as_bytes());
+        }
+        v.truncate(chunk_size);
+        Bytes::from(v)
+      })
+      .collect();
+    let expected: Vec<u8> = chunks.iter().flat_map(|c| c.iter().copied()).collect();
+    (chunks, expected)
+  };
+
+  let (chunks_4k, expected_4k) = make_payload(4096, 64);
+  let (chunks_32k, expected_32k) = make_payload(32 * 1024, 8);
+
+  for (path, chunks) in [("/stream-4k", chunks_4k), ("/stream-32k", chunks_32k)] {
+    let chunks = Arc::new(chunks);
+    server
+      .get(
+        &ctx,
+        path,
+        Arc::new(move |_, res, _| {
+          let chunks = Arc::clone(&chunks);
+          Box::pin(async move {
+            let (tx, mut rx) = mpsc::channel::<Result<Bytes, ServerError>>(2);
+            tokio::spawn(async move {
+              for c in chunks.iter().cloned() {
+                if tx.send(Ok(c)).await.is_err() {
+                  break;
+                }
+                tokio::task::yield_now().await;
+              }
+            });
+            res.set_header("content-type", "text/plain; charset=utf-8").stream(Box::pin(stream::poll_fn(move |cx| rx.poll_recv(cx))));
+            Ok(None)
+          })
+        }),
+        RouteOptions::new(),
+      )
+      .unwrap();
+  }
+
+  for (path, expected) in [("/stream-4k", &expected_4k), ("/stream-32k", &expected_32k)] {
+    let stream_srv = server.clone();
+    let ping_srv = server.clone();
+    let stream_task = tokio::spawn(async move { send(&stream_srv, TestRequest::get(path).header("accept-encoding", "br")).await });
+    let ping_task = tokio::spawn(async move {
+      let mut max_ping = Duration::ZERO;
+      for _ in 0..8 {
+        let t0 = Instant::now();
+        let resp = send(&ping_srv, TestRequest::get("/ping")).await;
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.text(), "pong");
+        max_ping = max_ping.max(t0.elapsed());
+      }
+      max_ping
+    });
+
+    let stream_resp = stream_task.await.unwrap();
+    let max_ping = ping_task.await.unwrap();
+    assert_eq!(stream_resp.status, 200);
+    assert_eq!(stream_resp.headers().get("content-encoding").as_deref(), Some("br"));
+    assert_eq!(decompress_all(CompressionEncoding::Br, stream_resp.body()), *expected);
+    assert!(max_ping < Duration::from_secs(2), "concurrent /ping stalled for {max_ping:?} during {path}");
+  }
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
 #[tokio::test]
 async fn native_bytes_and_native_stream_over_loopback_and_inject() {
   let ctx = Context::new();
@@ -1597,7 +1795,7 @@ mod ssr {
             assert!(meta.insert_header("cache-control", "public, max-age=60"));
             assert!(meta.append_header("set-cookie", "a=1; Path=/"));
             assert!(meta.append_header("set-cookie", "b=2; HttpOnly"));
-            assert!(meta.insert_header("x-clean", "ok\r\nX-Injected: evil"));
+            assert!(!meta.insert_header("x-clean", "ok\r\nX-Injected: evil"));
 
             let late_meta = meta.clone();
             let page = document(
@@ -1653,7 +1851,7 @@ mod ssr {
     assert_eq!(nf.headers().get("content-type").as_deref(), Some("text/html; charset=utf-8"));
     assert_eq!(nf.headers().get("x-content-type-options").as_deref(), Some("nosniff"));
     assert_eq!(nf.headers().get_all("set-cookie"), vec!["a=1; Path=/", "b=2; HttpOnly"]);
-    assert_eq!(nf.headers().get("x-clean").as_deref(), Some("okX-Injected: evil"));
+    assert!(nf.headers().get("x-clean").is_none());
     assert!(nf.headers().get("x-injected").is_none());
     assert!(nf.text().contains("Resource Missing"));
     assert!(!late_write_succeeded.load(Ordering::SeqCst), "late mutation inside Suspense must return false");

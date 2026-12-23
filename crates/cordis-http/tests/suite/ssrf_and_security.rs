@@ -153,6 +153,7 @@ async fn pinned_direct_shares_worker_client_without_evicting_at_small_pool_limit
 
 #[tokio::test]
 async fn pinned_direct_reuses_keep_alive_across_128_hosts_beyond_pool_limit() {
+  let _fd_guard = crate::common::high_fd_test_guard().await;
   let _tls_guard = crate::common::tls_cache_read_guard().await;
   let srv = spawn_keep_alive_server("pinned-128").await;
   let addr = srv.addr();
@@ -442,6 +443,7 @@ async fn block_private_ips_rejects_redirects_to_file_and_data_schemes() {
 
 #[tokio::test]
 async fn ssrf_unpinned_reuses_keep_alive_across_more_than_64_origins_and_multi_worker_sharding() {
+  let _fd_guard = crate::common::high_fd_test_guard().await;
   let _tls_guard = crate::common::tls_cache_read_guard().await;
   let srv = spawn_keep_alive_server("ok").await;
   let addr = srv.addr();

@@ -842,8 +842,10 @@ impl Multipart {
       self.buf.advance(2);
       return Ok((None, None, None, Headers::new()));
     }
+    let mut scan_offset = 0usize;
     let idx = loop {
-      if let Some(pos) = memchr::memmem::find(&self.buf, b"\r\n\r\n") {
+      if let Some(rel) = memchr::memmem::find(&self.buf[scan_offset..], b"\r\n\r\n") {
+        let pos = scan_offset + rel;
         if pos > self.limits.max_header_bytes {
           return Err(payload_too_large());
         }
@@ -852,6 +854,7 @@ impl Multipart {
       if self.buf.len() > self.limits.max_header_bytes {
         return Err(payload_too_large());
       }
+      scan_offset = self.buf.len().saturating_sub(3);
       self.fill_or_eof("unexpected EOF in part headers").await?;
     };
     let raw = self.buf.split_to(idx);
@@ -1969,18 +1972,30 @@ pub mod http {
           CompressionEncoding::Br => Self::Br(Box::new(brotli::CompressorWriter::new(vec![], 4096, 4, 18))),
         }
       }
-      fn push(&mut self, d: &[u8]) -> std::io::Result<Vec<u8>> {
-        macro_rules! w {
-          ($x:expr) => {{
-            $x.write_all(d)?;
-            Ok(std::mem::take($x.get_mut()))
-          }};
-        }
+      fn write_all(&mut self, d: &[u8]) -> std::io::Result<()> {
         match self {
-          Self::Gzip(x) => w!(x),
-          Self::Deflate(x) => w!(x),
-          Self::Br(x) => w!(x),
+          Self::Gzip(x) => x.write_all(d),
+          Self::Deflate(x) => x.write_all(d),
+          Self::Br(x) => x.write_all(d),
         }
+      }
+      fn push(&mut self, d: &[u8]) -> std::io::Result<Vec<u8>> {
+        const MAX_RETAINED_OUT_CAP: usize = BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD * 2;
+        self.write_all(d)?;
+        let inner = match self {
+          Self::Gzip(x) => x.get_mut(),
+          Self::Deflate(x) => x.get_mut(),
+          Self::Br(x) => x.get_mut(),
+        };
+        if inner.is_empty() {
+          return Ok(Vec::new());
+        }
+        let out = inner.to_vec();
+        inner.clear();
+        if inner.capacity() > MAX_RETAINED_OUT_CAP {
+          inner.shrink_to(MAX_RETAINED_OUT_CAP);
+        }
+        Ok(out)
       }
       fn finish(self) -> std::io::Result<Vec<u8>> {
         match self {
@@ -2031,9 +2046,10 @@ pub mod http {
 
     pub fn compress_bytes(enc: CompressionEncoding, input: &[u8]) -> std::io::Result<Vec<u8>> {
       let mut e = Enc::new(enc);
-      let mut out = e.push(input)?;
-      out.extend_from_slice(&e.finish()?);
-      Ok(out)
+      if !input.is_empty() {
+        e.write_all(input)?;
+      }
+      e.finish()
     }
 
     pub async fn compress_bytes_async(enc: CompressionEncoding, input: Bytes) -> std::io::Result<Bytes> {
@@ -2056,24 +2072,20 @@ pub mod http {
 
     fn compress_batch(enc: CompressionEncoding, state: Option<Enc>, buf: &[u8], finish: bool) -> (Option<Enc>, std::io::Result<Vec<u8>>) {
       let mut e = state.unwrap_or_else(|| Enc::new(enc));
-      let mut out = if buf.is_empty() {
-        Vec::new()
-      } else {
-        match e.push(buf) {
-          Ok(v) => v,
-          Err(err) => return (None, Err(err)),
-        }
-      };
       if finish {
-        match e.finish() {
-          Ok(tail) => {
-            out.extend_from_slice(&tail);
-            (None, Ok(out))
-          }
-          Err(err) => (None, Err(err)),
+        if !buf.is_empty()
+          && let Err(err) = e.write_all(buf)
+        {
+          return (None, Err(err));
         }
-      } else {
-        (Some(e), Ok(out))
+        return (None, e.finish());
+      }
+      if buf.is_empty() {
+        return (Some(e), Ok(Vec::new()));
+      }
+      match e.push(buf) {
+        Ok(v) => (Some(e), Ok(v)),
+        Err(err) => (None, Err(err)),
       }
     }
 
@@ -2083,8 +2095,8 @@ pub mod http {
       O: Send + 'static,
       S: Stream<Item = Result<B, ServerError>> + Unpin + Send + 'static,
     {
-      stream::unfold(Some((inp, None::<Enc>, Vec::<u8>::new())), move |st| async move {
-        let (mut inp, mut enc_state, mut buf) = st?;
+      stream::unfold(Some((inp, None::<Enc>, Vec::<u8>::new(), 0usize)), move |st| async move {
+        let (mut inp, mut enc_state, mut buf, mut total_in) = st?;
         loop {
           buf.clear();
           let mut eof = false;
@@ -2119,7 +2131,9 @@ pub mod http {
               None => break,
             }
           }
-          let (next_state, res) = if buf.len() < BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD {
+          total_in = total_in.saturating_add(buf.len());
+          let offload = total_in >= BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD;
+          let (next_state, res) = if !offload {
             compress_batch(enc, enc_state, &buf, eof)
           } else {
             match Handle::try_current() {
@@ -2151,7 +2165,7 @@ pub mod http {
               return if v.is_empty() { None } else { Some((Ok(wrap(v)), None)) };
             }
             Ok(v) if !v.is_empty() => {
-              return Some((Ok(wrap(v)), Some((inp, enc_state, buf))));
+              return Some((Ok(wrap(v)), Some((inp, enc_state, buf, total_in))));
             }
             Ok(_) => {}
             Err(err) => return Some((Err(ServerError::internal(err.to_string())), None)),
@@ -2712,28 +2726,45 @@ pub mod server {
     }
   }
 
+  struct RouteChain {
+    pre_handlers: Arc<[PreHook]>,
+    middlewares: Arc<[HttpMiddleware]>,
+    on_send: Arc<[OnSendHook]>,
+    handler: HttpMiddleware,
+  }
+
+  struct MiddlewareCallCtx {
+    chain: Arc<RouteChain>,
+    req: Request,
+    res: Response,
+    outer_next: RouteNext,
+  }
+
+  fn run_route_middlewares(ctx: Arc<MiddlewareCallCtx>, idx: usize) -> RouteOut {
+    if let Some(mw) = ctx.chain.middlewares.get(idx) {
+      let next_ctx = Arc::clone(&ctx);
+      let next: RouteNext = Arc::new(move || run_route_middlewares(Arc::clone(&next_ctx), idx + 1));
+      mw(ctx.req.clone(), ctx.res.clone(), next)
+    } else {
+      (ctx.chain.handler)(ctx.req.clone(), ctx.res.clone(), Arc::clone(&ctx.outer_next))
+    }
+  }
+
   fn wrap_with_hooks(cb: HttpMiddleware, hooks: RouteHooks) -> HttpMiddleware {
     if hooks.pre_handlers.is_empty() && hooks.middlewares.is_empty() && hooks.on_send.is_empty() {
       return cb;
     }
-    let wrapped = hooks.middlewares.into_iter().rev().fold(cb, |inner, mw| {
-      Arc::new(move |req: Request, res: Response, outer_next: RouteNext| {
-        let (mw, inner) = (Arc::clone(&mw), Arc::clone(&inner));
-        Box::pin(async move {
-          let (r2, s2) = (req.clone(), res.clone());
-          let next: RouteNext = Arc::new(move || inner(r2.clone(), s2.clone(), Arc::clone(&outer_next)));
-          mw(req, res, next).await
-        })
-      })
-    });
-    if hooks.pre_handlers.is_empty() && hooks.on_send.is_empty() {
-      return wrapped;
+    let chain = Arc::new(RouteChain { pre_handlers: Arc::from(hooks.pre_handlers), middlewares: Arc::from(hooks.middlewares), on_send: Arc::from(hooks.on_send), handler: cb });
+    if chain.pre_handlers.is_empty() && chain.on_send.is_empty() {
+      return Arc::new(move |req, res, outer_next| {
+        let ctx = Arc::new(MiddlewareCallCtx { chain: Arc::clone(&chain), req, res, outer_next });
+        run_route_middlewares(ctx, 0)
+      });
     }
-    let (pre_handlers, on_send) = (hooks.pre_handlers, hooks.on_send);
-    Arc::new(move |req, res, next| {
-      let (wrapped, pre_handlers, on_send) = (Arc::clone(&wrapped), pre_handlers.clone(), on_send.clone());
+    Arc::new(move |req, res, outer_next| {
+      let chain = Arc::clone(&chain);
       Box::pin(async move {
-        for h in &pre_handlers {
+        for h in &*chain.pre_handlers {
           if let Some(r) = h(req.clone(), res.clone()).await? {
             res.apply_data(r);
             break;
@@ -2742,12 +2773,18 @@ pub mod server {
             break;
           }
         }
-        if !res.is_finalized()
-          && let Some(d) = wrapped(req.clone(), res.clone(), next).await?
-        {
-          res.apply_data(d);
+        if !res.is_finalized() {
+          let out = if chain.middlewares.is_empty() {
+            (chain.handler)(req.clone(), res.clone(), outer_next).await?
+          } else {
+            let ctx = Arc::new(MiddlewareCallCtx { chain: Arc::clone(&chain), req: req.clone(), res: res.clone(), outer_next });
+            run_route_middlewares(ctx, 0).await?
+          };
+          if let Some(d) = out {
+            res.apply_data(d);
+          }
         }
-        for h in &on_send {
+        for h in &*chain.on_send {
           h(req.clone(), res.clone()).await?;
         }
         Ok(None)

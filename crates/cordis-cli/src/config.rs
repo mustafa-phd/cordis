@@ -589,29 +589,29 @@ pub fn validate_wasm_plugin_path(path: &str) -> Result<(), PluginPolicyError> {
 }
 
 pub fn validate_log_rotate_spec(raw: &str) -> Result<String, String> {
-  #[cfg(not(target_arch = "wasm32"))]
-  {
-    let policy = cordis_logger::RotationPolicy::parse(raw)?;
-    let t = raw.trim().to_ascii_lowercase();
-    Ok(match policy {
-      cordis_logger::RotationPolicy::None => "none".into(),
-      cordis_logger::RotationPolicy::Daily => "daily".into(),
-      cordis_logger::RotationPolicy::Size(_) | cordis_logger::RotationPolicy::DailyOrSize(_) => {
-        let (pfx, rest) = t.split_once(':').unwrap_or(("size", ""));
-        let s = rest.trim();
-        let split = s.bytes().position(|b| !b.is_ascii_digit()).unwrap_or(s.len());
-        let (num, unit) = (&s[..split], s[split..].trim());
-        let cu = if unit.is_empty() { "b" } else { unit };
-        format!("{pfx}:{num}{cu}")
+  let t = raw.trim().to_ascii_lowercase();
+  match t.as_str() {
+    "none" | "daily" => Ok(t),
+    _ => {
+      let Some((pfx, rest)) = t.split_once(':') else {
+        return Err(format!("invalid log rotation policy \"{raw}\""));
+      };
+      if !matches!(pfx, "size" | "daily-or-size") {
+        return Err(format!("invalid log rotation policy \"{raw}\""));
       }
-    })
-  }
-  #[cfg(target_arch = "wasm32")]
-  {
-    let t = raw.trim().to_ascii_lowercase();
-    match t.as_str() {
-      "none" | "daily" => Ok(t),
-      _ => Err(format!("invalid log rotation policy \"{raw}\"")),
+      let s = rest.trim();
+      let split = s.bytes().position(|b| !b.is_ascii_digit()).unwrap_or(s.len());
+      let (num, unit) = (&s[..split], s[split..].trim());
+      let n: u64 = num.parse().map_err(|_| format!("invalid log rotation policy \"{raw}\""))?;
+      let cu = match unit {
+        "" | "b" => "b",
+        "kb" | "mb" | "gb" => unit,
+        _ => return Err(format!("invalid log rotation policy \"{raw}\"")),
+      };
+      if n == 0 {
+        return Err(format!("invalid log rotation policy \"{raw}\""));
+      }
+      Ok(format!("{pfx}:{num}{cu}"))
     }
   }
 }

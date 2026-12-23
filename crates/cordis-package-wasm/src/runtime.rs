@@ -1771,16 +1771,6 @@ async fn race_disposed_inner<T, F: Future<Output = T>>(
   }
 }
 
-async fn race_disposed_lazy<T, F: Future<Output = T>>(disposed: &AtomicBool, dispose_tx: &watch::Sender<bool>, dispose_rx: &mut Option<watch::Receiver<bool>>, fut: F) -> Option<T> {
-  race_disposed_inner(disposed, dispose_tx, dispose_rx, None, fut).await.and_then(Result::ok)
-}
-
-async fn race_disposed_with_deadline<T, F: Future<Output = T>>(
-  disposed: &AtomicBool, dispose_tx: &watch::Sender<bool>, dispose_rx: &mut Option<watch::Receiver<bool>>, timeout: Option<Duration>, deadline: &mut Option<Option<tokio::time::Instant>>, fut: F,
-) -> Option<Result<T, Duration>> {
-  race_disposed_inner(disposed, dispose_tx, dispose_rx, timeout.map(|dur| (dur, deadline)), fut).await
-}
-
 struct InFlightCompileGuard {
   map: InFlightCompileMap,
   digest: Blake3Hash,
@@ -1844,12 +1834,14 @@ impl WasmPluginHandle {
     let _permit = match self.pool.permits.try_acquire() {
       Ok(permit) => permit,
       Err(TryAcquireError::Closed) => return Err(disposed()),
-      Err(TryAcquireError::NoPermits) => match race_disposed_with_deadline(&self.pool.disposed, &self.pool.dispose_tx, &mut dispose_rx, timeout, &mut deadline, self.pool.permits.acquire()).await {
-        None => return Err(disposed()),
-        Some(Ok(Ok(permit))) => permit,
-        Some(Ok(Err(_))) => return Err(disposed()),
-        Some(Err(dur)) => return Err(timed_out(dur)),
-      },
+      Err(TryAcquireError::NoPermits) => {
+        match race_disposed_inner(&self.pool.disposed, &self.pool.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), self.pool.permits.acquire()).await {
+          None => return Err(disposed()),
+          Some(Ok(Ok(permit))) => permit,
+          Some(Ok(Err(_))) => return Err(disposed()),
+          Some(Err(dur)) => return Err(timed_out(dur)),
+        }
+      }
     };
     if self.pool.disposed.load(Ordering::Acquire) {
       return Err(disposed());
@@ -1860,10 +1852,13 @@ impl WasmPluginHandle {
     let maybe_idle = self.pool.lock_idle().pop();
     let mut live = match maybe_idle {
       Some(l) => l,
-      None => match race_disposed_lazy(&self.pool.disposed, &self.pool.dispose_tx, &mut dispose_rx, self.pool.factory.instantiate_and_apply()).await {
-        Some(res) => res?,
-        None => return Err(disposed()),
-      },
+      None => {
+        let inst_fut: Pin<Box<dyn Future<Output = Result<LivePluginInstance, WasmHostError>> + Send + '_>> = Box::pin(self.pool.factory.instantiate_and_apply());
+        match race_disposed_inner(&self.pool.disposed, &self.pool.dispose_tx, &mut dispose_rx, None, inst_fut).await.and_then(Result::ok) {
+          Some(res) => res?,
+          None => return Err(disposed()),
+        }
+      }
     };
     let initial_fuel = live.limits.initial_fuel.unwrap_or(u64::MAX);
     if let Err(err) = live.store.set_fuel(initial_fuel) {
@@ -1875,7 +1870,8 @@ impl WasmPluginHandle {
     live.store.data_mut().set_active_event_hops(hops);
     live.store.data_mut().reset_host_call_budget(live.limits.initial_fuel);
     let started = self.pool.factory.observer.as_ref().map(|_| Instant::now());
-    let call_outcome = race_disposed_with_deadline(&self.pool.disposed, &self.pool.dispose_tx, &mut dispose_rx, timeout, &mut deadline, with_active_plugin_fiber(fiber_id, f(&mut live))).await;
+    let call_outcome =
+      race_disposed_inner(&self.pool.disposed, &self.pool.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), with_active_plugin_fiber(fiber_id, f(&mut live))).await;
     let result = match call_outcome {
       None => {
         drop(live);
@@ -2070,7 +2066,9 @@ impl WasmPluginHandleSlot {
 
 #[derive(Default)]
 struct ObserverInner {
-  latest_handle: Mutex<Option<WasmPluginHandle>>,
+  // Type-erased `WasmPluginHandle` to break auto-trait (`Send`/`Sync`) recursion
+  // through `WasmPluginObserver -> WasmPluginHandle -> InstancePool -> Context`.
+  latest_handle: Mutex<Option<Box<dyn std::any::Any + Send + Sync>>>,
   dropped_events: AtomicU64,
   error_count: AtomicU64,
   invocation_count: AtomicU64,
@@ -2092,7 +2090,7 @@ impl WasmPluginObserver {
     Self::default()
   }
   pub fn latest_handle(&self) -> Option<WasmPluginHandle> {
-    lock(&self.inner.latest_handle).clone()
+    lock(&self.inner.latest_handle).as_ref().and_then(|h| h.downcast_ref::<WasmPluginHandle>()).cloned()
   }
   pub fn dropped_event_count(&self) -> u64 {
     self.inner.dropped_events.load(Ordering::Acquire)
@@ -2150,7 +2148,7 @@ impl WasmPluginObserver {
     *lock(&self.inner.on_error) = Some(Arc::new(h));
   }
   fn record_handle(&self, h: WasmPluginHandle) {
-    *lock(&self.inner.latest_handle) = Some(h);
+    *lock(&self.inner.latest_handle) = Some(Box::new(h));
   }
   fn record_dropped_event(&self, topic: &str) {
     self.inner.dropped_events.fetch_add(1, Ordering::Release);
