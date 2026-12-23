@@ -3,9 +3,9 @@
 use crate::catch_async_res;
 use crate::chain::{Chain, Key};
 use crate::context::Context;
+use crate::effect::{Disposable, EffectEntry, EffectOutput};
 use crate::error::{AggregateError, CoreError};
 use crate::fast_hash::FastHashMap;
-use crate::fiber::{Disposable, EffectEntry, EffectOutput};
 use crate::lock::{lock, read, write};
 use futures_util::future::BoxFuture;
 #[cfg(feature = "raw-events")]

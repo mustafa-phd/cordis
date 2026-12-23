@@ -27,7 +27,7 @@ async fn overlapping_restart_update_and_replace_runtime_never_overlap_lifecycle(
       Box::pin(async move {
         let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         max_in_flight.fetch_max(cur, Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::task::yield_now().await;
         applied_version.store(version, Ordering::SeqCst);
         applied_cfg.store(cfg_val, Ordering::SeqCst);
         in_flight.fetch_sub(1, Ordering::SeqCst);
@@ -38,7 +38,7 @@ async fn overlapping_restart_update_and_replace_runtime_never_overlap_lifecycle(
           Box::pin(async move {
             let cur = in_flight_d.fetch_add(1, Ordering::SeqCst) + 1;
             max_in_flight_d.fetch_max(cur, Ordering::SeqCst);
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::task::yield_now().await;
             in_flight_d.fetch_sub(1, Ordering::SeqCst);
             Ok(())
           })
@@ -120,10 +120,10 @@ async fn dispose_during_active_restart_serializes_without_overlapping_cleanup() 
 
   let dispose_fut = fiber.dispose();
   tokio::pin!(dispose_fut);
-  // Poll dispose once while cleanup is still blocked so mark_disposed_and_cleanup observes inertia=true.
+  // Poll dispose once while cleanup is still blocked so mark_disposed_and_cleanup observes the active driver.
   tokio::select! {
       _ = &mut dispose_fut => panic!("dispose should wait for active lifecycle task"),
-      _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+      _ = tokio::task::yield_now() => {}
   }
 
   release_cleanup.notify_waiters();

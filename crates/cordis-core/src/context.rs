@@ -2,10 +2,11 @@
 
 use crate::component::{Component, ComponentRegistry, ComponentRegistryInner, Inject};
 use crate::diagnostics::DependencyGraphSnapshot;
+use crate::effect::{Disposable, EffectOutput, RuntimeTracker};
 use crate::error::{AccessError, AggregateError, CoreError};
 use crate::events::{EventBus, EventEmitter, EventKey, EventOptions, SyncMode};
 use crate::fast_hash::FastHashMap;
-use crate::fiber::{Disposable, EffectOutput, Fiber, FiberOptions, Scheduler};
+use crate::fiber::{Fiber, FiberOptions};
 use crate::lock::lock;
 use crate::service::{Scoped, Service, ServiceRegistry, ServiceRegistryInner};
 use arc_swap::ArcSwap;
@@ -57,7 +58,7 @@ pub(crate) struct DefaultRealmsSnapshot {
 }
 
 pub(crate) struct RootState {
-  pub(crate) scheduler: Scheduler,
+  pub(crate) runtime: Arc<RuntimeTracker>,
   pub(crate) services: Arc<ServiceRegistryInner>,
   pub(crate) components: Arc<ComponentRegistryInner>,
   pub(crate) events: Arc<EventBus>,
@@ -65,6 +66,10 @@ pub(crate) struct RootState {
   pub(crate) default_realms: ArcSwap<DefaultRealmsSnapshot>,
   pub(crate) default_realms_write: Mutex<()>,
   pub(crate) root_fiber: OnceLock<Fiber>,
+  #[cfg(not(target_arch = "wasm32"))]
+  pub(crate) active_apply_tasks: Mutex<FastHashMap<tokio::task::Id, Fiber>>,
+  #[cfg(target_arch = "wasm32")]
+  pub(crate) active_apply_fibers: Mutex<Vec<Fiber>>,
 }
 
 #[derive(Clone)]
@@ -93,7 +98,7 @@ impl std::fmt::Debug for Context {
 impl Context {
   pub fn new() -> Self {
     let root = Arc::new(RootState {
-      scheduler: Scheduler::new(),
+      runtime: Arc::new(RuntimeTracker::new()),
       services: Arc::new(ServiceRegistryInner::new()),
       components: Arc::new(ComponentRegistryInner::new()),
       events: Arc::new(EventBus::new()),
@@ -101,6 +106,10 @@ impl Context {
       default_realms: ArcSwap::from_pointee(DefaultRealmsSnapshot::default()),
       default_realms_write: Mutex::new(()),
       root_fiber: OnceLock::new(),
+      #[cfg(not(target_arch = "wasm32"))]
+      active_apply_tasks: Mutex::new(FastHashMap::default()),
+      #[cfg(target_arch = "wasm32")]
+      active_apply_fibers: Mutex::new(Vec::new()),
     });
     let rf = Fiber::new_root(Arc::clone(&root));
     let _ = root.root_fiber.set(rf.clone());
@@ -242,15 +251,15 @@ impl Context {
   }
 
   pub fn spawn(&self, fut: BoxFuture<'static, ()>) {
-    self.inner.root.scheduler.spawn(fut);
+    self.inner.root.runtime.spawn(fut);
   }
 
   pub async fn tick(&self) {
-    self.inner.root.scheduler.tick().await;
+    self.inner.root.runtime.tick().await;
   }
 
   pub async fn flush(&self) {
-    self.inner.root.scheduler.flush().await;
+    self.inner.root.runtime.flush().await;
   }
 
   pub fn extend(&self) -> Context {

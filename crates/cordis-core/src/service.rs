@@ -1,17 +1,22 @@
 //! Typed service trait, explicit `Scoped<T>` handles, admission, and `ServiceRegistry`.
 
+use crate::component::Inject;
 use crate::context::{Context, RealmId};
+#[cfg(target_arch = "wasm32")]
+use crate::effect::push_waker_dedup;
+use crate::effect::{Disposable, EffectOutput};
 use crate::error::{AccessError, CoreError};
 use crate::events::{EventEmitter, EventKey, EventOptions, SyncMode};
 use crate::fast_hash::FastHashMap;
-use crate::fiber::{CachedAdmission, Disposable, EffectOutput, Fiber, FiberState, push_waker_dedup};
+use crate::fiber::{CachedAdmission, Fiber, FiberInner, FiberState};
 use crate::lock::{lock, read, write};
 use arc_swap::ArcSwap;
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+#[cfg(target_arch = "wasm32")]
 use std::task::{Poll, Waker};
 
 type AnyArc = Arc<dyn Any + Send + Sync>;
@@ -163,7 +168,10 @@ pub struct ServiceImpl {
   pub(crate) isolate: RealmId,
   pub(crate) check: Option<CheckFn>,
   value: RwLock<AnyArc>,
-  dependents: Mutex<HashMap<u64, Fiber>>,
+  dependents: Mutex<FastHashMap<u64, Fiber>>,
+  #[cfg(not(target_arch = "wasm32"))]
+  release_notify: tokio::sync::Notify,
+  #[cfg(target_arch = "wasm32")]
   release_waiters: Mutex<Vec<Waker>>,
 }
 
@@ -177,7 +185,10 @@ impl ServiceImpl {
       isolate,
       check,
       value: RwLock::new(value),
-      dependents: Mutex::new(HashMap::new()),
+      dependents: Mutex::new(FastHashMap::default()),
+      #[cfg(not(target_arch = "wasm32"))]
+      release_notify: tokio::sync::Notify::new(),
+      #[cfg(target_arch = "wasm32")]
       release_waiters: Mutex::new(Vec::new()),
     })
   }
@@ -212,6 +223,9 @@ impl ServiceImpl {
       (deps.remove(&fiber_id).is_some(), deps.is_empty())
     };
     if removed && empty {
+      #[cfg(not(target_arch = "wasm32"))]
+      self.release_notify.notify_waiters();
+      #[cfg(target_arch = "wasm32")]
       for w in std::mem::take(&mut *lock(&self.release_waiters)) {
         w.wake();
       }
@@ -220,14 +234,27 @@ impl ServiceImpl {
   }
 
   pub(crate) async fn wait_until_released(&self) {
-    futures_util::future::poll_fn(|cx| {
-      if !self.has_dependents() {
-        return Poll::Ready(());
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      loop {
+        let notified = self.release_notify.notified();
+        if !self.has_dependents() {
+          return;
+        }
+        notified.await;
       }
-      push_waker_dedup(&mut lock(&self.release_waiters), cx.waker());
-      if !self.has_dependents() { Poll::Ready(()) } else { Poll::Pending }
-    })
-    .await
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      futures_util::future::poll_fn(|cx| {
+        if !self.has_dependents() {
+          return Poll::Ready(());
+        }
+        push_waker_dedup(&mut lock(&self.release_waiters), cx.waker());
+        if !self.has_dependents() { Poll::Ready(()) } else { Poll::Pending }
+      })
+      .await;
+    }
   }
 }
 
@@ -349,15 +376,89 @@ fn wrap_entry<T: Any + Send + Sync + 'static>(name: &str, entry: &ServiceEntry, 
   Ok(Scoped::from_parts(service, def_site, use_site, caller))
 }
 
+type RealmWatchers = FastHashMap<Option<RealmId>, FastHashMap<u64, Weak<FiberInner>>>;
+
 pub(crate) struct ServiceRegistryInner {
   snapshot: ArcSwap<ServiceSnapshot>,
   write_lock: Mutex<()>,
   contenders: Mutex<HashMap<(String, RealmId), Vec<Fiber>>>,
+  watchers: RwLock<FastHashMap<String, RealmWatchers>>,
 }
 
 impl ServiceRegistryInner {
   pub(crate) fn new() -> Self {
-    Self { snapshot: ArcSwap::from_pointee(ServiceSnapshot::default()), write_lock: Mutex::new(()), contenders: Mutex::new(HashMap::new()) }
+    Self { snapshot: ArcSwap::from_pointee(ServiceSnapshot::default()), write_lock: Mutex::new(()), contenders: Mutex::new(HashMap::new()), watchers: RwLock::new(FastHashMap::default()) }
+  }
+
+  pub(crate) fn watcher_bucket_count(&self) -> usize {
+    read(&self.watchers).len()
+  }
+
+  pub(crate) fn register_watchers(&self, fiber: &Fiber, ctx: &Context, inject: &Inject) {
+    if inject.is_empty() {
+      return;
+    }
+    let mut watchers = write(&self.watchers);
+    let fid = fiber.id();
+    let weak = Arc::downgrade(&fiber.inner);
+    for name in inject.keys() {
+      let realm = ctx.isolated_realm(name);
+      watchers.entry(name.to_owned()).or_default().entry(realm).or_default().insert(fid, Weak::clone(&weak));
+    }
+  }
+
+  pub(crate) fn update_watchers(&self, fiber: &Fiber, ctx: &Context, old_inject: &Inject, new_inject: &Inject) {
+    if old_inject.is_empty() && new_inject.is_empty() {
+      return;
+    }
+    let mut watchers = write(&self.watchers);
+    let fid = fiber.id();
+    for name in old_inject.keys() {
+      if !new_inject.contains(name)
+        && let Some(by_realm) = watchers.get_mut(name)
+      {
+        let realm = ctx.isolated_realm(name);
+        if let Some(bucket) = by_realm.get_mut(&realm) {
+          bucket.remove(&fid);
+          if bucket.is_empty() {
+            by_realm.remove(&realm);
+          }
+        }
+        if by_realm.is_empty() {
+          watchers.remove(name);
+        }
+      }
+    }
+    if !new_inject.is_empty() {
+      let weak = Arc::downgrade(&fiber.inner);
+      for name in new_inject.keys() {
+        if !old_inject.contains(name) {
+          let realm = ctx.isolated_realm(name);
+          watchers.entry(name.to_owned()).or_default().entry(realm).or_default().insert(fid, Weak::clone(&weak));
+        }
+      }
+    }
+  }
+
+  pub(crate) fn unregister_watchers(&self, fiber_id: u64, ctx: &Context, inject: &Inject) {
+    if inject.is_empty() {
+      return;
+    }
+    let mut watchers = write(&self.watchers);
+    for name in inject.keys() {
+      if let Some(by_realm) = watchers.get_mut(name) {
+        let realm = ctx.isolated_realm(name);
+        if let Some(bucket) = by_realm.get_mut(&realm) {
+          bucket.remove(&fiber_id);
+          if bucket.is_empty() {
+            by_realm.remove(&realm);
+          }
+        }
+        if by_realm.is_empty() {
+          watchers.remove(name);
+        }
+      }
+    }
   }
 
   pub(crate) fn resolve_impl(&self, ctx: &Context, name: &str) -> Option<Arc<ServiceImpl>> {
@@ -365,8 +466,55 @@ impl ServiceRegistryInner {
     self.snapshot.load().by_realm.get(&(name.to_owned(), realm)).filter(|e| e.imp.check.as_ref().is_none_or(|c| c(ctx))).map(|e| Arc::clone(&e.imp))
   }
 
-  pub(crate) fn notify_service_change(&self, ctx: &Context, name: &str, realm: RealmId) {
-    ctx.root().components().on_service_changed(name, realm);
+  pub(crate) fn notify_service_change(&self, ctx: &Context, name: &str, realm: RealmId, force_reeval: bool) {
+    let is_root_realm = ctx.is_root_realm(name, realm);
+    let mut candidates = Vec::new();
+    let mut has_dead = false;
+    {
+      let watchers = read(&self.watchers);
+      if let Some(by_realm) = watchers.get(name) {
+        let mut collect = |bucket: &FastHashMap<u64, Weak<FiberInner>>| {
+          candidates.reserve(bucket.len());
+          for weak in bucket.values() {
+            if let Some(inner) = weak.upgrade() {
+              candidates.push(Fiber::from_inner(inner));
+            } else {
+              has_dead = true;
+            }
+          }
+        };
+        if let Some(b) = by_realm.get(&Some(realm)) {
+          collect(b);
+        }
+        if is_root_realm && let Some(b) = by_realm.get(&None) {
+          collect(b);
+        }
+      }
+    }
+    if has_dead {
+      let mut watchers = write(&self.watchers);
+      if let Some(by_realm) = watchers.get_mut(name) {
+        for key in [Some(realm), None] {
+          if let Some(bucket) = by_realm.get_mut(&key) {
+            bucket.retain(|_, w| w.strong_count() > 0);
+            if bucket.is_empty() {
+              by_realm.remove(&key);
+            }
+          }
+        }
+        if by_realm.is_empty() {
+          watchers.remove(name);
+        }
+      }
+    }
+    if !candidates.is_empty() {
+      let snap = self.snapshot.load();
+      let entry = snap.by_realm.get(&(name.to_owned(), realm));
+      for fiber in candidates {
+        let available = entry.is_some_and(|e| e.imp.check.as_ref().is_none_or(|c| c(&fiber.ctx())));
+        fiber.on_slot_changed(name, available, force_reeval);
+      }
+    }
     let _ = ctx.events().emit::<ServiceEvent>(&ServiceChangePayload { name: name.to_owned(), realm });
   }
 
@@ -391,7 +539,7 @@ impl ServiceRegistryInner {
     };
     imp.ctx.fiber().remove_provision(imp.id, &imp.name, imp.isolate);
     if removed {
-      self.notify_service_change(&imp.ctx, &imp.name, imp.isolate);
+      self.notify_service_change(&imp.ctx, &imp.name, imp.isolate, false);
       for dep in imp.dependents_snapshot() {
         dep.trigger_reevaluate();
       }
@@ -550,7 +698,7 @@ impl ServiceRegistry {
       }
       self.inner.snapshot.store(Arc::new(next));
     }
-    self.inner.notify_service_change(&owner, name, realm);
+    self.inner.notify_service_change(&owner, name, realm, true);
     Ok(())
   }
 
@@ -566,7 +714,7 @@ impl ServiceRegistry {
   pub fn notify(&self, names: &[&str]) {
     for &n in names {
       if let Some(r) = self.ctx.realm_of(n) {
-        self.inner.notify_service_change(&self.ctx, n, r);
+        self.inner.notify_service_change(&self.ctx, n, r, true);
       }
     }
   }
@@ -626,7 +774,7 @@ impl ServiceRegistry {
           inner.snapshot.store(Arc::new(next));
         }
         owner_e.fiber().add_provision(Arc::clone(&imp));
-        inner.notify_service_change(&owner_e, &name, realm);
+        inner.notify_service_change(&owner_e, &name, realm, false);
         let inner_d = Arc::clone(&inner);
         let imp_d = Arc::clone(&imp);
         Ok(EffectOutput::async_disposer(move || {

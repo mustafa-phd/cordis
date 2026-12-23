@@ -18,6 +18,7 @@ macro_rules! impl_default_new {
 pub mod chain;
 pub mod component;
 pub mod context;
+pub mod effect;
 pub mod events;
 pub mod fiber;
 pub mod service;
@@ -691,9 +692,8 @@ pub use codec::{
 pub use component::{Component, ComponentRegistry, ErrorEvent, FiberErrorReport, Inject, ReplaceEvent};
 pub use context::{Context, DEFAULT_APPLY_TIMEOUT, DEFAULT_DISPOSE_TIMEOUT, RealmId};
 pub use diagnostics::{DependencyGraphEdge, DependencyGraphNode, DependencyGraphSnapshot};
+pub use effect::{AbortController, AbortSignal, AbortSubscription, AbortedFuture, AbortedReasonFuture, Disposable, DisposerFn, EffectOutput};
 pub use error::{AccessError, AccessErrorInner, AccessErrorKind, AggregateError, CoreError, CoreErrorKind, FiberError, FiberErrorCode};
 pub use events::{AsyncCascadeMode, CascadeMode, EventEmitter, EventKey, EventMode, EventOptions, SyncMode};
-pub use fiber::{
-  AbortController, AbortSignal, AbortSubscription, AbortedFuture, AbortedReasonFuture, Disposable, DisposerFn, EffectOutput, Fiber, FiberOptions, FiberSnapshot, FiberState, FiberUpdateEvent,
-};
+pub use fiber::{Fiber, FiberOptions, FiberSnapshot, FiberState, FiberUpdateEvent};
 pub use service::{CallableService, CheckFn, Located, Scoped, Service, ServiceChangePayload, ServiceEvent, ServiceImpl, ServiceRegistry, locate};
