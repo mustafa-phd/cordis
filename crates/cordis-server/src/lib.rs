@@ -99,5 +99,5 @@ pub use middleware::static_files;
 pub use protocol::*;
 pub use route::{RouteParams, RoutePath};
 #[cfg(not(target_arch = "wasm32"))]
-pub use server::{FallbackHandle, HttpMiddleware, HttpRoute, RouteGroup, RouteHooks, RouteNext, Server};
+pub use server::{FallbackHandle, HttpMiddleware, HttpRoute, RouteGroup, RouteHooks, RouteNext, Server, async_handler, async_middleware};
 pub use wasm::{WasmHttpHandler, WasmPluginHandler};
