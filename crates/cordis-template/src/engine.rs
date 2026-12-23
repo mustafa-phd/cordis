@@ -217,7 +217,10 @@ struct ExprParser<'a> {
 }
 impl<'a> ExprParser<'a> {
   fn span(&self) -> SourceSpan {
-    let prefix = &self.s.as_bytes()[..self.i];
+    self.span_at(self.i)
+  }
+  fn span_at(&self, offset: usize) -> SourceSpan {
+    let prefix = &self.s.as_bytes()[..offset];
     let (mut newlines, mut last_nl) = (0usize, None);
     for (idx, &b) in prefix.iter().enumerate() {
       if b == b'\n' {
@@ -226,10 +229,10 @@ impl<'a> ExprParser<'a> {
       }
     }
     let (line, col) = match last_nl {
-      Some(nl) => (self.base.line + newlines, self.i - nl),
-      None => (self.base.line, self.base.column + self.i),
+      Some(nl) => (self.base.line + newlines, offset - nl),
+      None => (self.base.line, self.base.column + offset),
     };
-    SourceSpan::new(line, col, self.base.offset + self.i)
+    SourceSpan::new(line, col, self.base.offset + offset)
   }
   fn ws(&mut self) {
     self.i += self.s[self.i..].bytes().take_while(u8::is_ascii_whitespace).count();
@@ -373,8 +376,8 @@ impl<'a> ExprParser<'a> {
   }
   fn parse_primary(&mut self) -> Result<Expr, TemplateError> {
     self.ws();
-    let (sp, bytes) = (self.span(), self.s.as_bytes());
-    let b = *bytes.get(self.i).ok_or_else(|| TemplateError::parse("unexpected end of expression", sp))?;
+    let (start, bytes) = (self.i, self.s.as_bytes());
+    let b = *bytes.get(start).ok_or_else(|| TemplateError::parse("unexpected end of expression", self.span_at(start)))?;
     match b {
       b'(' => {
         self.i += 1;
@@ -386,14 +389,13 @@ impl<'a> ExprParser<'a> {
         Ok(Expr::List(self.parse_list("]")?))
       }
       b'"' | b'\'' => Ok(Expr::Literal(TemplateValue::String(self.parse_string()?))),
-      _ if b.is_ascii_digit() || (b == b'-' && bytes.get(self.i + 1).is_some_and(u8::is_ascii_digit)) => {
-        let start = self.i;
+      _ if b.is_ascii_digit() || (b == b'-' && bytes.get(start + 1).is_some_and(u8::is_ascii_digit)) => {
         self.i += usize::from(b == b'-') + self.s[self.i + usize::from(b == b'-')..].bytes().take_while(u8::is_ascii_digit).count();
         if bytes.get(self.i) == Some(&b'.') && bytes.get(self.i + 1).is_some_and(u8::is_ascii_digit) {
           self.i += 1 + self.s[self.i + 1..].bytes().take_while(u8::is_ascii_digit).count();
-          self.s[start..self.i].parse::<f64>().map(|f| Expr::Literal(TemplateValue::Float(f))).map_err(|_| TemplateError::parse("invalid float", sp))
+          self.s[start..self.i].parse::<f64>().map(|f| Expr::Literal(TemplateValue::Float(f))).map_err(|_| TemplateError::parse("invalid float", self.span_at(start)))
         } else {
-          self.s[start..self.i].parse::<i64>().map(|n| Expr::Literal(TemplateValue::Int(n))).map_err(|_| TemplateError::parse("invalid int", sp))
+          self.s[start..self.i].parse::<i64>().map(|n| Expr::Literal(TemplateValue::Int(n))).map_err(|_| TemplateError::parse("invalid int", self.span_at(start)))
         }
       }
       _ => match self.take_ident() {
@@ -402,7 +404,7 @@ impl<'a> ExprParser<'a> {
         Some("null") => Ok(Expr::Literal(TemplateValue::Null)),
         Some(name) if self.eat("(") => Ok(Expr::Call { name: name.to_owned(), args: self.parse_list(")")? }),
         Some(name) => Ok(Expr::Var(name.to_owned())),
-        None => Err(TemplateError::parse(format!("unexpected token at `{}`", &self.s[self.i..]), sp)),
+        None => Err(TemplateError::parse(format!("unexpected token at `{}`", &self.s[self.i..]), self.span_at(start))),
       },
     }
   }
@@ -414,8 +416,8 @@ impl<'a> ExprParser<'a> {
     })
   }
   fn parse_string(&mut self) -> Result<String, TemplateError> {
-    let sp = self.span();
-    let q = self.s.as_bytes().get(self.i).copied().filter(|&c| matches!(c, b'"' | b'\'')).ok_or_else(|| TemplateError::parse("expected quoted string", sp))?;
+    let start = self.i;
+    let q = self.s.as_bytes().get(start).copied().filter(|&c| matches!(c, b'"' | b'\'')).ok_or_else(|| TemplateError::parse("expected quoted string", self.span_at(start)))?;
     self.i += 1;
     let mut out = String::new();
     while let Some(ch) = self.s[self.i..].chars().next() {
@@ -424,7 +426,7 @@ impl<'a> ExprParser<'a> {
         return Ok(out);
       }
       let next = if ch == '\\' {
-        let e = self.s[self.i..].chars().next().ok_or_else(|| TemplateError::parse("unterminated escape", sp))?;
+        let e = self.s[self.i..].chars().next().ok_or_else(|| TemplateError::parse("unterminated escape", self.span_at(start)))?;
         self.i += e.len_utf8();
         match e {
           'n' => '\n',
@@ -437,7 +439,7 @@ impl<'a> ExprParser<'a> {
       };
       out.push(next);
     }
-    Err(TemplateError::parse("unterminated string literal", sp))
+    Err(TemplateError::parse("unterminated string literal", self.span_at(start)))
   }
 }
 
@@ -2033,9 +2035,6 @@ pub(crate) struct ScopedComponents {
 impl ScopedComponents {
   pub(crate) fn new(root: Option<PathBuf>, by_path: ScopedByPath, hash_to_path: HashMap<Blake3Hash, Option<PathBuf>>, flat_paths: HashMap<String, (Blake3Hash, PathBuf)>) -> Self {
     Self { root, by_path, hash_to_path, flat_paths }
-  }
-  pub(crate) fn by_path(&self) -> &ScopedByPath {
-    &self.by_path
   }
   fn resolve_fallback_path(&self, name: &str, hash: &Blake3Hash) -> Option<&Path> {
     self.flat_paths.get(name).filter(|(h, _)| h == hash).map(|(_, p)| p.as_path()).or_else(|| self.hash_to_path.get(hash).and_then(Option::as_deref))
