@@ -49,14 +49,21 @@ fn wire_service_registration_lookup_and_unserve_are_o1() {
   assert!(wire.get_service("demo").is_none());
 
   let svc = Arc::new(WasmRpcService::new_sync("demo", |_m, p| Ok(p)));
-  wire.serve("demo", svc);
+  let hijack = Arc::new(WasmRpcService::new_sync("demo", |_m, _p| Ok(b"hijacked".to_vec())));
+  wire.try_serve(1, "demo", Arc::clone(&svc)).unwrap();
   assert_eq!(wire.service_count(), 1);
   assert!(wire.get_service("demo").is_some());
 
-  assert!(wire.unserve("demo"));
+  // Second owner cannot overwrite or remove the first owner's service.
+  let err = wire.try_serve(2, "demo", hijack).unwrap_err();
+  assert!(err.contains("already registered"), "{err}");
+  assert!(!wire.unserve_owned(2, "demo"));
+  assert_eq!(wire.service_count(), 1);
+
+  assert!(wire.unserve_owned(1, "demo"));
   assert_eq!(wire.service_count(), 0);
   assert!(wire.get_service("demo").is_none());
-  assert!(!wire.unserve("demo"));
+  assert!(!wire.unserve_owned(1, "demo"));
 }
 
 #[test]
@@ -114,6 +121,7 @@ fn wasm_capability_set_and_source_aware_denial_hints() {
   assert!(empty.allowed_env().is_empty());
   assert!(empty.allowed_kv_stores().is_empty());
   assert!(empty.allowed_variables().is_empty());
+  assert!(empty.allowed_provides().is_empty());
 
   let invalid = WasmCapabilitySet::deny_all().with_allowed_outbound_hosts(["ftp://bad.example"]);
   assert!(matches!(invalid, Err(WasmHostError::InvalidManifest(_))));
@@ -126,7 +134,8 @@ fn wasm_capability_set_and_source_aware_denial_hints() {
     .unwrap()
     .with_allowed_env(["APP_ENV"])
     .with_allowed_kv_stores(["cache"])
-    .with_allowed_variables(["region"]);
+    .with_allowed_variables(["region"])
+    .with_allowed_provides(["custom:echo"]);
 
   assert!(configured.allowed_events().contains("evt:one"));
   assert!(configured.allowed_outbound_hosts().is_allowed(&Url::parse("https://api.example.com/v1").unwrap()));
@@ -135,6 +144,10 @@ fn wasm_capability_set_and_source_aware_denial_hints() {
   assert!(configured.allowed_env().contains("APP_ENV"));
   assert!(configured.allowed_kv_stores().contains("cache"));
   assert!(configured.allowed_variables().contains("region"));
+  assert!(configured.allowed_provides().contains("custom:echo"));
+
+  let provide_loader_msg = format_capability_denial_with_source(Some("my-plugin"), "provided service", "custom:echo", "allowed_provides", CapabilitySource::Loader);
+  assert!(provide_loader_msg.contains("WasmPluginLoader::with_allowed_provides") && !provide_loader_msg.contains("add to manifest"), "{provide_loader_msg}");
 
   let loader_msg = format_capability_denial_with_source(Some("my-plugin"), "variable", "secret_key", "allowed_variables", CapabilitySource::Loader);
   assert!(loader_msg.contains("WasmPluginLoader::with_allowed_variables") && !loader_msg.contains("add to manifest"), "{loader_msg}");

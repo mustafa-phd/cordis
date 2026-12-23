@@ -38,6 +38,7 @@ fn manifest_limits_tighten_and_clamp_to_host_ceiling_and_reject_zero() {
     max_table_elements: 2_000,
     max_payload_bytes: 4096,
     max_subscriptions: 16,
+    max_provided_services: 4,
     max_active_timers: 8,
     min_timer_interval_ms: 50,
     initial_fuel: Some(100_000),
@@ -51,6 +52,7 @@ fn manifest_limits_tighten_and_clamp_to_host_ceiling_and_reject_zero() {
     max_table_elements: Some(500),
     max_payload_bytes: Some(256),
     max_subscriptions: Some(2),
+    max_provided_services: Some(2),
     max_active_timers: Some(1),
     min_timer_interval_ms: Some(200),
     initial_fuel: Some(10_000),
@@ -63,6 +65,7 @@ fn manifest_limits_tighten_and_clamp_to_host_ceiling_and_reject_zero() {
   assert_eq!(resolved.max_table_elements, 500);
   assert_eq!(resolved.max_payload_bytes, 256);
   assert_eq!(resolved.max_subscriptions, 2);
+  assert_eq!(resolved.max_provided_services, 2);
   assert_eq!(resolved.max_active_timers, 1);
   assert_eq!(resolved.min_timer_interval_ms, 200);
   assert_eq!(resolved.initial_fuel, Some(10_000));
@@ -74,6 +77,7 @@ fn manifest_limits_tighten_and_clamp_to_host_ceiling_and_reject_zero() {
     max_table_elements: Some(99_999),
     max_payload_bytes: Some(1024 * 1024),
     max_subscriptions: Some(1024),
+    max_provided_services: Some(1024),
     max_active_timers: Some(1024),
     min_timer_interval_ms: Some(1),
     initial_fuel: Some(999_999_999),
@@ -212,6 +216,7 @@ fn manifest_postcard_roundtrip_and_default_events_are_empty() {
   let manifest = WasmPluginManifest::new("roundtrip")
     .with_inject(["logger"])
     .with_allowed_events(["app:ready"])
+    .with_allowed_provides(["custom:echo"])
     .with_fs_root("data/roundtrip")
     .with_expected_sha256("a".repeat(64))
     .with_limits(WasmManifestLimits { max_memory_bytes: Some(8 * 1024 * 1024), ..WasmManifestLimits::default() });
@@ -220,9 +225,31 @@ fn manifest_postcard_roundtrip_and_default_events_are_empty() {
   let decoded: WasmPluginManifest = decode_postcard(&encoded).expect("postcard decode manifest");
   assert_eq!(decoded, manifest);
   assert_eq!(decoded.allowed_events, HashSet::from(["app:ready".to_owned()]));
+  assert_eq!(decoded.allowed_provides, HashSet::from(["custom:echo".to_owned()]));
 
   let default_manifest = WasmPluginManifest::default();
   assert!(default_manifest.allowed_events.is_empty());
+  assert!(default_manifest.allowed_provides.is_empty());
+
+  // Reserved built-in host service names and __cordis_ prefix must be rejected by manifest validation.
+  for reserved in [
+    cordis_package_wasm::SERVICE_ENV,
+    cordis_package_wasm::SERVICE_FS,
+    cordis_package_wasm::SERVICE_HTTP,
+    cordis_package_wasm::SERVICE_KV,
+    cordis_package_wasm::SERVICE_LOGGER,
+    cordis_package_wasm::SERVICE_SERVER,
+    cordis_package_wasm::SERVICE_SSR,
+    cordis_package_wasm::SERVICE_TIMER,
+    cordis_package_wasm::SERVICE_VARIABLES,
+    "__cordis_internal",
+    " kv ",
+  ] {
+    let bad = WasmPluginManifest::new("bad").with_allowed_provides([reserved]);
+    assert!(matches!(bad.validate(), Err(WasmHostError::InvalidManifest(_))), "expected reserved service {reserved:?} to fail validation");
+  }
+  assert!(matches!(WasmPluginManifest::new("empty").with_allowed_provides(["   "]).validate(), Err(WasmHostError::InvalidManifest(_))));
+  assert!(WasmPluginManifest::new("ok").with_allowed_provides(["custom:echo"]).validate().is_ok());
 }
 
 #[test]
