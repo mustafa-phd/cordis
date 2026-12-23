@@ -435,7 +435,7 @@ async fn lifo_instance_pool_reuses_warm_instance_and_disposes_concurrently_via_j
   use std::collections::HashSet;
   use std::sync::Mutex;
   use std::sync::atomic::{AtomicU64, Ordering};
-  use std::time::{Duration, Instant};
+  use std::time::Duration;
   use tokio::sync::Barrier;
 
   let ctx = Context::new();
@@ -519,11 +519,9 @@ async fn lifo_instance_pool_reuses_warm_instance_and_disposes_concurrently_via_j
   let hot_id = sequential_ids[0];
   assert!(sequential_ids.iter().all(|&id| id == hot_id), "expected LIFO stack to reuse single warm instance {hot_id}, got rotation: {sequential_ids:?}");
 
-  // 3. Concurrent join_all disposal must complete all 4 disposals concurrently without deadlocking.
-  let dispose_start = Instant::now();
+  // 3. Concurrent join_all disposal must complete all 4 disposals concurrently without deadlocking
+  //    (the 4-way dispose_barrier deterministically requires all 4 disposals to run concurrently).
   tokio::time::timeout(Duration::from_secs(5), fiber.dispose()).await.expect("concurrent join_all disposal must not deadlock").unwrap();
-  let dispose_elapsed = dispose_start.elapsed();
-  assert!(dispose_elapsed < Duration::from_millis(280), "expected concurrent disposal, took {dispose_elapsed:?}");
 
   let disposed_set: HashSet<u64> = disposed_ids.lock().unwrap().iter().copied().collect();
   assert_eq!(disposed_set, warmed_ids);

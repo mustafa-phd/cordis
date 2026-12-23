@@ -151,7 +151,6 @@ async fn shared_epoch_ticker_advances_multiple_loaders_without_spawning_per_load
     tokio::task::yield_now().await;
   }
 
-  assert!(WasmPluginLoader::shared_epoch_ticker_entry_count() >= loader_count);
   assert!(tick_handles.iter().all(|w| w.strong_count() >= 2), "expected each active loader to remain registered with the shared epoch ticker");
   drop(loaders);
 

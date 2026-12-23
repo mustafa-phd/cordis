@@ -1,26 +1,26 @@
 pub mod abi {
   use crate::error::WasmHostError;
-  pub use cordis_package_sdk::fs::{
+  pub use crate::wire::fs::{
     DirEntry as FsDirEntry, EntryType as FsEntryType, MkdirRequest as FsMkdirRequest, ReadDirRequest as FsReadDirRequest, ReadDirResponse as FsReadDirResponse, ReadFileRequest as FsReadFileRequest,
     ReadFileResponse as FsReadFileResponse, RemoveRequest as FsRemoveRequest, RenameRequest as FsRenameRequest, StatRequest as FsStatRequest, Stats as FsStats, WatchEvent as FsWatchEvent,
     WatchEventKind as FsWatchEventKind, WriteFileRequest as FsWriteFileRequest,
   };
-  pub use cordis_package_sdk::services::env::*;
-  pub use cordis_package_sdk::services::http::{
+  pub use crate::wire::services::env::*;
+  pub use crate::wire::services::http::{
     HttpRequest as HttpRpcRequest, HttpResponse as HttpRpcResponse, HttpStreamCloseRequest, HttpStreamCloseResponse, HttpStreamFinishRequest, HttpStreamOpenRequest, HttpStreamOpenResponse,
     HttpStreamReadRequest, HttpStreamReadResponse, HttpStreamRequestOpenRequest, HttpStreamRequestOpenResponse, HttpStreamWriteRequest, HttpStreamWriteResponse,
   };
-  pub use cordis_package_sdk::services::kv::*;
-  pub use cordis_package_sdk::services::logger::{LogEntry as LogRpcRequest, LogLevel as LogRpcLevel};
-  pub use cordis_package_sdk::services::server::*;
-  pub use cordis_package_sdk::services::ssr::{
+  pub use crate::wire::services::kv::*;
+  pub use crate::wire::services::logger::{LogEntry as LogRpcRequest, LogLevel as LogRpcLevel};
+  pub use crate::wire::services::server::*;
+  pub use crate::wire::services::ssr::{
     FragmentBody as SsrFragmentBody, FragmentRequest as SsrFragmentRequest, FragmentResponse as SsrFragmentResponse, HeadElement as SsrHeadElement, RegisterHeadHookRequest, RegisterHeadHookResponse,
     RegisterSlotProviderRequest, RegisterSlotProviderResponse, RenderFragmentRequest, RenderFragmentResponse, RenderTemplateRequest, RenderTemplateResponse, SlotProviderSource,
     UnregisterHeadHookRequest, UnregisterHeadHookResponse, UnregisterSlotProviderRequest, UnregisterSlotProviderResponse,
   };
-  pub use cordis_package_sdk::services::timer::*;
-  pub use cordis_package_sdk::services::variables::*;
-  pub use cordis_package_sdk::services::{SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES};
+  pub use crate::wire::services::timer::*;
+  pub use crate::wire::services::variables::*;
+  pub use crate::wire::services::{SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES};
 
   pub const RESERVED_INTERNAL_SERVICE_PREFIX: &str = "__cordis_";
 

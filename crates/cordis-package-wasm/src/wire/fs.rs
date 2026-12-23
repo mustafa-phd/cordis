@@ -82,7 +82,7 @@ pub struct WatchEvent {
   pub kind: WatchEventKind,
 }
 
-/// Request payload for creating a virtual directory.
+/// Request payload for creating a virtual directory (`fs::mkdir`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MkdirRequest {
   /// Virtual directory path to create.
@@ -91,7 +91,7 @@ pub struct MkdirRequest {
   pub recursive: bool,
 }
 
-/// Request payload for removing a virtual file or directory.
+/// Request payload for removing a virtual file or directory (`fs::remove`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoveRequest {
   /// Virtual path to remove.
@@ -102,7 +102,7 @@ pub struct RemoveRequest {
   pub force: bool,
 }
 
-/// Request payload for renaming or moving a virtual entry.
+/// Request payload for renaming or moving a virtual entry (`fs::rename`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RenameRequest {
   /// Source virtual path.

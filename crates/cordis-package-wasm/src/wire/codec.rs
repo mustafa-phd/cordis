@@ -12,7 +12,7 @@ pub const DEFAULT_MAX_WIRE_PAYLOAD_BYTES: usize = 1024 * 1024;
 /// Maximum `postcard` wire payload size enforced by [`encode`] and [`decode`].
 pub const MAX_WIRE_PAYLOAD_BYTES: usize = DEFAULT_MAX_WIRE_PAYLOAD_BYTES;
 
-/// Errors produced by the Cordis WASM guest SDK.
+/// Errors produced by the Cordis WASM wire codec and guest SDK.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GuestError {
   /// `postcard` binary serialization or deserialization failed.
@@ -139,7 +139,7 @@ pub fn encode_into_bounded<T: Serialize + ?Sized>(value: &T, buf: &mut Vec<u8>, 
 /// # Example
 ///
 /// ```
-/// use cordis_package_sdk::codec::{decode_bounded, encode_bounded, GuestError};
+/// use cordis_package_wasm::wire::codec::{GuestError, decode_bounded, encode_bounded};
 ///
 /// let bytes = encode_bounded(&42u32, 16).unwrap();
 /// assert_eq!(decode_bounded::<u32>(&bytes, 16).unwrap(), 42);
