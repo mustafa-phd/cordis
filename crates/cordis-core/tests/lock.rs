@@ -37,3 +37,19 @@ fn read_and_write_recover_from_poisoned_rwlock() {
     write(&rw).push(4);
     assert_eq!(&*read(&rw), &[1, 2, 3, 4]);
 }
+
+#[test]
+fn into_inner_recovers_from_unpoisoned_and_poisoned_mutex() {
+    let clean = Mutex::new(String::from("healthy"));
+    assert_eq!(into_inner(clean), "healthy");
+
+    let mutex = Mutex::new(vec![10_u32, 20]);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut guard = lock(&mutex);
+        guard.push(30);
+        panic!("simulated panic while holding mutex");
+    }));
+    assert!(res.is_err());
+    assert!(mutex.is_poisoned());
+    assert_eq!(into_inner(mutex), vec![10, 20, 30]);
+}

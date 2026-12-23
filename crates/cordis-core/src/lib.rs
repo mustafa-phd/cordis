@@ -103,6 +103,11 @@ pub mod lock {
     }
 
     #[inline]
+    pub fn into_inner<T>(mutex: Mutex<T>) -> T {
+        mutex.into_inner().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[inline]
     pub fn read<T>(l: &RwLock<T>) -> RwLockReadGuard<'_, T> {
         l.read().unwrap_or_else(PoisonError::into_inner)
     }
@@ -169,6 +174,20 @@ pub mod codec {
     pub fn decode_postcard<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, postcard::Error> {
         let (v, rem) = postcard::take_from_bytes(bytes)?;
         if rem.is_empty() {
+            Ok(v)
+        } else {
+            Err(postcard::Error::DeserializeBadEncoding)
+        }
+    }
+
+    #[inline]
+    pub fn decode_postcard_with_seed<'de, S: serde::de::DeserializeSeed<'de>>(
+        seed: S,
+        bytes: &'de [u8],
+    ) -> Result<S::Value, postcard::Error> {
+        let mut de = postcard::Deserializer::from_bytes(bytes);
+        let v = seed.deserialize(&mut de)?;
+        if de.finalize()?.is_empty() {
             Ok(v)
         } else {
             Err(postcard::Error::DeserializeBadEncoding)
@@ -734,7 +753,8 @@ pub mod error {
 
 pub use codec::{
     HexDecodeError, PostcardCodec, decode_hex_array, decode_hex_bytes, decode_postcard,
-    decode_postcard_lenient, encode_hex_lower, encode_postcard, hex_nibble,
+    decode_postcard_lenient, decode_postcard_with_seed, encode_hex_lower, encode_postcard,
+    hex_nibble,
 };
 pub use component::{
     Component, ComponentRegistry, ErrorEvent, FiberErrorReport, Inject, ReplaceEvent,
