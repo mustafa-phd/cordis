@@ -758,10 +758,40 @@ pub mod http {
     (it.next().is_none() && v.as_bytes().len() <= max).then(|| v.to_str().ok()).flatten()
   }
 
+  #[derive(serde::Serialize)]
+  #[serde(untagged)]
+  enum SseEventPayload<'a> {
+    Connected { latest_seq: u64 },
+    FullReload { reason: &'a str },
+    Reloaded { path: &'a str, plugin_name: &'a str, replaced_fibers: usize },
+    Failed { path: &'a str, error: &'a super::ReloadError },
+    Skipped { path: &'a str, reason: &'a str },
+    Custom { event: &'a str, payload: &'a str },
+    CssUpdated { path: &'a str, href: &'a str, timestamp_ms: u64 },
+  }
+
+  #[derive(serde::Serialize)]
+  struct SseWireEnvelope<'a> {
+    seq: u64,
+    timestamp_ms: u64,
+    #[serde(rename = "type")]
+    event_type: &'static str,
+    event: SseEventPayload<'a>,
+  }
+
   fn encode_sse(env: &HmrEventEnvelope) -> Bytes {
-    let val = serde_json::to_value(&env.event).unwrap_or_default();
-    let ev = val.as_object().and_then(|o| o.iter().next().map(|(_, v)| v));
-    let data = serde_json::json!({ "seq": env.seq, "timestamp_ms": env.timestamp_ms, "type": env.event.event_type(), "event": ev }).to_string();
+    use super::ReloadEvent;
+    let payload = match &env.event {
+      ReloadEvent::Connected { latest_seq } => SseEventPayload::Connected { latest_seq: *latest_seq },
+      ReloadEvent::FullReload { reason } => SseEventPayload::FullReload { reason },
+      ReloadEvent::Reloaded { path, plugin_name, replaced_fibers } => SseEventPayload::Reloaded { path, plugin_name, replaced_fibers: *replaced_fibers },
+      ReloadEvent::Failed { path, error } => SseEventPayload::Failed { path, error },
+      ReloadEvent::Skipped { path, reason } => SseEventPayload::Skipped { path, reason },
+      ReloadEvent::Custom { event, payload } => SseEventPayload::Custom { event, payload },
+      ReloadEvent::CssUpdated { path, href, timestamp_ms } => SseEventPayload::CssUpdated { path, href, timestamp_ms: *timestamp_ms },
+    };
+    let wire = SseWireEnvelope { seq: env.seq, timestamp_ms: env.timestamp_ms, event_type: env.event.event_type(), event: payload };
+    let data = serde_json::to_string(&wire).unwrap_or_default();
     SseEvent::new().id(env.seq.to_string()).and_then(|e| e.event(env.event.event_type())).map(|e| Bytes::from(e.data(&data).into_bytes().to_vec())).unwrap_or_default()
   }
 
