@@ -1,4 +1,5 @@
-//! Tamper-evident BLAKE3 hash-chained audit ledger with ML-DSA-65 checkpoints.
+//! Tamper-evident BLAKE3 hash-chained audit ledger with an indexed RFC 6962
+//! binary BLAKE3 Merkle tree and ML-DSA-65 checkpoints.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -8,10 +9,372 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::codec::{decode_postcard, encode_postcard};
 use serde::{Deserialize, Serialize};
 
-use crate::{Blake3Hash, Blake3Hasher, IntegrityError, blake3_hash_postcard, ser_err};
+use crate::{Blake3Hash, Blake3Hasher, IntegrityError, blake3_hash, blake3_hash_postcard, ser_err};
 
 pub const DEFAULT_LEDGER_MAX_ENTRIES: usize = 65_536;
 const LEDGER_DOMAIN: &[u8] = b"cordis:integrity:ledger:v1\0";
+const MERKLE_LEAF_PREFIX: u8 = 0x00;
+const MERKLE_NODE_PREFIX: u8 = 0x01;
+
+#[inline]
+pub fn merkle_empty_hash() -> Blake3Hash {
+  blake3_hash(b"")
+}
+
+#[inline]
+pub fn merkle_leaf_hash(entry_hash: &Blake3Hash) -> Blake3Hash {
+  let mut h = Blake3Hasher::new();
+  h.update(&[MERKLE_LEAF_PREFIX]).update(entry_hash.as_bytes());
+  h.finalize()
+}
+
+#[inline]
+pub fn merkle_node_hash(left: &Blake3Hash, right: &Blake3Hash) -> Blake3Hash {
+  let mut h = Blake3Hasher::new();
+  h.update(&[MERKLE_NODE_PREFIX]).update(left.as_bytes()).update(right.as_bytes());
+  h.finalize()
+}
+
+#[inline]
+fn largest_pow2_lt(n: u64) -> u64 {
+  debug_assert!(n >= 2);
+  1u64 << (63 - (n - 1).leading_zeros())
+}
+
+fn fold_peak(peaks: &mut Vec<(u8, Blake3Hash)>, leaf: Blake3Hash) {
+  let mut level = 0u8;
+  let mut hash = leaf;
+  while let Some(&(top_level, top_hash)) = peaks.last() {
+    if top_level != level {
+      break;
+    }
+    peaks.pop();
+    hash = merkle_node_hash(&top_hash, &hash);
+    level += 1;
+  }
+  peaks.push((level, hash));
+}
+
+fn fold_peaks_to_root(peaks: &[(u8, Blake3Hash)]) -> Blake3Hash {
+  let mut iter = peaks.iter().rev();
+  let Some(&(_, mut acc)) = iter.next() else {
+    return merkle_empty_hash();
+  };
+  for &(_, left) in iter {
+    acc = merkle_node_hash(&left, &acc);
+  }
+  acc
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MerkleInclusionProof {
+  pub leaf_index: u64,
+  pub tree_size: u64,
+  pub audit_path: Vec<Blake3Hash>,
+}
+
+impl MerkleInclusionProof {
+  pub fn to_postcard(&self) -> Result<Vec<u8>, IntegrityError> {
+    encode_postcard(self).map_err(ser_err)
+  }
+
+  pub fn from_postcard(bytes: &[u8]) -> Result<Self, IntegrityError> {
+    decode_postcard(bytes).map_err(|e| match e {
+      postcard::Error::DeserializeBadEncoding => IntegrityError::Serialization("unexpected trailing or malformed bytes after merkle inclusion proof".into()),
+      other => ser_err(other),
+    })
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MerkleConsistencyProof {
+  pub old_size: u64,
+  pub new_size: u64,
+  pub proof_nodes: Vec<Blake3Hash>,
+}
+
+impl MerkleConsistencyProof {
+  pub fn to_postcard(&self) -> Result<Vec<u8>, IntegrityError> {
+    encode_postcard(self).map_err(ser_err)
+  }
+
+  pub fn from_postcard(bytes: &[u8]) -> Result<Self, IntegrityError> {
+    decode_postcard(bytes).map_err(|e| match e {
+      postcard::Error::DeserializeBadEncoding => IntegrityError::Serialization("unexpected trailing or malformed bytes after merkle consistency proof".into()),
+      other => ser_err(other),
+    })
+  }
+}
+
+pub fn verify_inclusion_proof(proof: &MerkleInclusionProof, entry_hash: &Blake3Hash, expected_root: &Blake3Hash) -> Result<(), IntegrityError> {
+  if proof.tree_size == 0 || proof.leaf_index >= proof.tree_size {
+    return Err(IntegrityError::InvalidMerkleProof(format!("leaf index {} out of range for tree size {}", proof.leaf_index, proof.tree_size)));
+  }
+  let mut fn_idx = proof.leaf_index;
+  let mut sn = proof.tree_size - 1;
+  let mut r = merkle_leaf_hash(entry_hash);
+  for &p in &proof.audit_path {
+    if sn == 0 {
+      return Err(IntegrityError::InvalidMerkleProof("inclusion proof has extra sibling hashes".into()));
+    }
+    if (fn_idx & 1) == 1 || fn_idx == sn {
+      r = merkle_node_hash(&p, &r);
+      while (fn_idx & 1) == 0 && fn_idx != 0 {
+        fn_idx >>= 1;
+        sn >>= 1;
+      }
+    } else {
+      r = merkle_node_hash(&r, &p);
+    }
+    fn_idx >>= 1;
+    sn >>= 1;
+  }
+  if sn != 0 {
+    return Err(IntegrityError::InvalidMerkleProof("inclusion proof is incomplete".into()));
+  }
+  if r != *expected_root {
+    return Err(IntegrityError::DigestMismatch { label: "merkle inclusion root".into(), expected: *expected_root, actual: r });
+  }
+  Ok(())
+}
+
+pub fn verify_consistency_proof(proof: &MerkleConsistencyProof, old_root: &Blake3Hash, new_root: &Blake3Hash) -> Result<(), IntegrityError> {
+  if proof.old_size > proof.new_size {
+    return Err(IntegrityError::InvalidMerkleProof(format!("old_size {} exceeds new_size {}", proof.old_size, proof.new_size)));
+  }
+  if proof.old_size == 0 {
+    if !proof.proof_nodes.is_empty() {
+      return Err(IntegrityError::InvalidMerkleProof("non-empty consistency proof for empty old tree".into()));
+    }
+    let empty = merkle_empty_hash();
+    if *old_root != empty {
+      return Err(IntegrityError::DigestMismatch { label: "merkle consistency old root".into(), expected: empty, actual: *old_root });
+    }
+    if proof.new_size == 0 && *new_root != empty {
+      return Err(IntegrityError::DigestMismatch { label: "merkle consistency new root".into(), expected: empty, actual: *new_root });
+    }
+    return Ok(());
+  }
+  if proof.old_size == proof.new_size {
+    if !proof.proof_nodes.is_empty() {
+      return Err(IntegrityError::InvalidMerkleProof("non-empty consistency proof for equal tree sizes".into()));
+    }
+    if old_root != new_root {
+      return Err(IntegrityError::DigestMismatch { label: "merkle consistency root".into(), expected: *old_root, actual: *new_root });
+    }
+    return Ok(());
+  }
+  if proof.proof_nodes.is_empty() {
+    return Err(IntegrityError::InvalidMerkleProof("empty consistency proof for distinct tree sizes".into()));
+  }
+  let mut fn_idx = proof.old_size - 1;
+  let mut sn = proof.new_size - 1;
+  let (mut fr, mut sr, nodes) = if proof.old_size.is_power_of_two() { (*old_root, *old_root, &proof.proof_nodes[..]) } else { (proof.proof_nodes[0], proof.proof_nodes[0], &proof.proof_nodes[1..]) };
+  while (fn_idx & 1) == 1 {
+    fn_idx >>= 1;
+    sn >>= 1;
+  }
+  for &c in nodes {
+    if sn == 0 {
+      return Err(IntegrityError::InvalidMerkleProof("consistency proof has extra nodes".into()));
+    }
+    if (fn_idx & 1) == 1 || fn_idx == sn {
+      fr = merkle_node_hash(&c, &fr);
+      sr = merkle_node_hash(&c, &sr);
+      while (fn_idx & 1) == 0 && fn_idx != 0 {
+        fn_idx >>= 1;
+        sn >>= 1;
+      }
+    } else {
+      sr = merkle_node_hash(&sr, &c);
+    }
+    fn_idx >>= 1;
+    sn >>= 1;
+  }
+  if sn != 0 {
+    return Err(IntegrityError::InvalidMerkleProof("consistency proof is incomplete".into()));
+  }
+  if fr != *old_root {
+    return Err(IntegrityError::DigestMismatch { label: "merkle consistency old root".into(), expected: *old_root, actual: fr });
+  }
+  if sr != *new_root {
+    return Err(IntegrityError::DigestMismatch { label: "merkle consistency new root".into(), expected: *new_root, actual: sr });
+  }
+  Ok(())
+}
+
+#[derive(Clone, Debug)]
+struct MerkleTree {
+  levels: Vec<VecDeque<Blake3Hash>>,
+  evicted_peaks: Option<Vec<(u8, Blake3Hash)>>,
+  evicted_count: u64,
+  total_count: u64,
+  root: Blake3Hash,
+}
+
+impl MerkleTree {
+  fn new() -> Self {
+    Self { levels: Vec::new(), evicted_peaks: Some(Vec::new()), evicted_count: 0, total_count: 0, root: merkle_empty_hash() }
+  }
+
+  fn from_evicted_peaks(evicted_count: u64, peaks: Option<Vec<Blake3Hash>>) -> Self {
+    let evicted_peaks = match peaks {
+      Some(hashes) => {
+        let mut leveled = Vec::with_capacity(hashes.len());
+        let mut iter = hashes.into_iter();
+        for bit in (0..64u8).rev() {
+          if ((evicted_count >> bit) & 1) == 1
+            && let Some(h) = iter.next()
+          {
+            leveled.push((bit, h));
+          }
+        }
+        Some(leveled)
+      }
+      None if evicted_count == 0 => Some(Vec::new()),
+      None => None,
+    };
+    let root = evicted_peaks.as_deref().map_or(Blake3Hash::ZERO, fold_peaks_to_root);
+    Self { levels: Vec::new(), evicted_peaks, evicted_count, total_count: evicted_count, root }
+  }
+
+  fn has_evicted_prefix(&self) -> bool {
+    self.evicted_peaks.is_some()
+  }
+
+  fn evicted_peak_hashes(&self) -> Option<Vec<Blake3Hash>> {
+    self.evicted_peaks.as_ref().map(|p| p.iter().map(|&(_, h)| h).collect())
+  }
+
+  fn evicted_peaks(&self) -> Option<&[(u8, Blake3Hash)]> {
+    self.evicted_peaks.as_deref()
+  }
+
+  fn root(&self) -> Blake3Hash {
+    self.root
+  }
+
+  fn complete_node(&self, level: u8, idx: u64) -> Result<Blake3Hash, IntegrityError> {
+    let lvl = level as usize;
+    let base = self.evicted_count >> level;
+    if lvl < self.levels.len()
+      && idx >= base
+      && let Ok(off) = usize::try_from(idx - base)
+      && let Some(&h) = self.levels[lvl].get(off)
+    {
+      return Ok(h);
+    }
+    if let Some(peaks) = &self.evicted_peaks
+      && ((self.evicted_count >> level) & 1) == 1
+      && idx == (self.evicted_count >> level) - 1
+      && let Some(&(_, h)) = peaks.iter().find(|&&(l, _)| l == level)
+    {
+      return Ok(h);
+    }
+    Err(IntegrityError::MerkleProofUnavailable(format!("subtree node (level={level}, index={idx}) is unavailable (evicted_count={})", self.evicted_count)))
+  }
+
+  fn sub_root(&self, start: u64, end: u64) -> Result<Blake3Hash, IntegrityError> {
+    if start == end {
+      return Ok(merkle_empty_hash());
+    }
+    let mut cursor = end;
+    let mut rem = end - start;
+    let mut acc: Option<Blake3Hash> = None;
+    while rem > 0 {
+      let level = rem.trailing_zeros() as u8;
+      let step = 1u64 << level;
+      cursor -= step;
+      let node = self.complete_node(level, cursor >> level)?;
+      acc = Some(match acc {
+        None => node,
+        Some(right) => merkle_node_hash(&node, &right),
+      });
+      rem -= step;
+    }
+    Ok(acc.unwrap_or_else(merkle_empty_hash))
+  }
+
+  fn push(&mut self, entry_hash: &Blake3Hash) {
+    let seq = self.total_count;
+    let new_total = seq.saturating_add(1);
+    self.total_count = new_total;
+    if self.evicted_peaks.is_none() {
+      return;
+    }
+    if self.levels.is_empty() {
+      self.levels.push(VecDeque::new());
+    }
+    self.levels[0].push_back(merkle_leaf_hash(entry_hash));
+    let completed = new_total.trailing_zeros() as usize;
+    for h in 1..=completed {
+      let idx = seq >> h;
+      let left = self.complete_node((h - 1) as u8, idx * 2).expect("left child must exist");
+      let right = self.complete_node((h - 1) as u8, idx * 2 + 1).expect("right child must exist");
+      let parent = merkle_node_hash(&left, &right);
+      if self.levels.len() <= h {
+        self.levels.resize_with(h + 1, VecDeque::new);
+      }
+      self.levels[h].push_back(parent);
+    }
+    self.root = self.sub_root(0, self.total_count).unwrap_or(Blake3Hash::ZERO);
+  }
+
+  fn evict_oldest(&mut self) {
+    let new_evicted = self.evicted_count.saturating_add(1);
+    if self.evicted_peaks.is_none() {
+      self.evicted_count = new_evicted;
+      return;
+    }
+    if let Some(leaf) = self.levels.first_mut().and_then(VecDeque::pop_front)
+      && let Some(peaks) = &mut self.evicted_peaks
+    {
+      fold_peak(peaks, leaf);
+    }
+    let dropped_levels = new_evicted.trailing_zeros() as usize;
+    for h in 1..=dropped_levels {
+      if let Some(lvl) = self.levels.get_mut(h) {
+        let _ = lvl.pop_front();
+      }
+    }
+    self.evicted_count = new_evicted;
+  }
+
+  fn audit_path(&self, m: u64, start: u64, end: u64, out: &mut Vec<Blake3Hash>) -> Result<(), IntegrityError> {
+    let n = end - start;
+    if n <= 1 {
+      return Ok(());
+    }
+    let k = largest_pow2_lt(n);
+    if m < k {
+      self.audit_path(m, start, start + k, out)?;
+      out.push(self.sub_root(start + k, end)?);
+    } else {
+      self.audit_path(m - k, start + k, end, out)?;
+      out.push(self.sub_root(start, start + k)?);
+    }
+    Ok(())
+  }
+
+  fn consistency_subproof(&self, m: u64, start: u64, end: u64, complete: bool, out: &mut Vec<Blake3Hash>) -> Result<(), IntegrityError> {
+    let n = end - start;
+    if m == n {
+      if !complete {
+        out.push(self.sub_root(start, end)?);
+      }
+      return Ok(());
+    }
+    let k = largest_pow2_lt(n);
+    if m <= k {
+      self.consistency_subproof(m, start, start + k, complete, out)?;
+      out.push(self.sub_root(start + k, end)?);
+    } else {
+      self.consistency_subproof(m - k, start + k, end, false, out)?;
+      out.push(self.sub_root(start, start + k)?);
+    }
+    Ok(())
+  }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LedgerEntry {
@@ -68,6 +431,7 @@ pub struct IntegrityLedger {
   max_entries: usize,
   evicted_count: u64,
   anchor_prev_hash: Blake3Hash,
+  merkle: MerkleTree,
   contiguous_cache: OnceLock<Vec<LedgerEntry>>,
   verified: AtomicBool,
 }
@@ -85,6 +449,7 @@ impl Clone for IntegrityLedger {
       max_entries: self.max_entries,
       evicted_count: self.evicted_count,
       anchor_prev_hash: self.anchor_prev_hash,
+      merkle: self.merkle.clone(),
       contiguous_cache: OnceLock::new(),
       verified: AtomicBool::new(self.verified.load(Ordering::Acquire)),
     }
@@ -106,6 +471,7 @@ impl fmt::Debug for IntegrityLedger {
       .field("max_entries", &self.max_entries)
       .field("evicted_count", &self.evicted_count)
       .field("anchor_prev_hash", &self.anchor_prev_hash)
+      .field("merkle_root", &self.merkle.root())
       .finish()
   }
 }
@@ -123,7 +489,7 @@ impl<'de> Deserialize<'de> for IntegrityLedger {
     if w.entries.len() > limits.max_entries || w.entries.iter().any(|e| e.kind.len() > limits.max_kind_bytes) {
       return Err(serde::de::Error::custom("ledger decode limits exceeded"));
     }
-    Ok(Self::from_wire(w, limits.max_entries))
+    Ok(Self::from_wire(w, limits.max_entries, None))
   }
 }
 
@@ -133,15 +499,28 @@ impl IntegrityLedger {
   }
 
   pub fn with_max_entries(max_entries: usize) -> Self {
-    Self { entries: VecDeque::new(), max_entries: max_entries.max(1), evicted_count: 0, anchor_prev_hash: Blake3Hash::ZERO, contiguous_cache: OnceLock::new(), verified: AtomicBool::new(true) }
+    Self {
+      entries: VecDeque::new(),
+      max_entries: max_entries.max(1),
+      evicted_count: 0,
+      anchor_prev_hash: Blake3Hash::ZERO,
+      merkle: MerkleTree::new(),
+      contiguous_cache: OnceLock::new(),
+      verified: AtomicBool::new(true),
+    }
   }
 
-  fn from_wire(w: LedgerWire, max_entries: usize) -> Self {
+  fn from_wire(w: LedgerWire, max_entries: usize, evicted_peaks: Option<Vec<Blake3Hash>>) -> Self {
+    let mut merkle = MerkleTree::from_evicted_peaks(w.evicted_count, evicted_peaks);
+    for e in &w.entries {
+      merkle.push(&e.entry_hash);
+    }
     Self {
       entries: w.entries,
       max_entries: max_entries.max(1),
       evicted_count: w.evicted_count,
       anchor_prev_hash: w.anchor_prev_hash,
+      merkle,
       contiguous_cache: OnceLock::new(),
       verified: AtomicBool::new(false),
     }
@@ -161,6 +540,45 @@ impl IntegrityLedger {
 
   pub fn total_count(&self) -> u64 {
     self.evicted_count.saturating_add(self.entries.len() as u64)
+  }
+
+  pub fn merkle_root(&self) -> Blake3Hash {
+    self.merkle.root()
+  }
+
+  pub fn inclusion_proof(&self, seq: u64) -> Result<MerkleInclusionProof, IntegrityError> {
+    let tree_size = self.total_count();
+    if seq >= tree_size {
+      return Err(IntegrityError::MerkleSequenceOutOfRange { seq, tree_size });
+    }
+    if seq < self.evicted_count {
+      return Err(IntegrityError::MerkleEntryEvicted { seq, evicted_count: self.evicted_count });
+    }
+    if !self.merkle.has_evicted_prefix() {
+      return Err(IntegrityError::MerkleProofUnavailable("evicted prefix roots were not present in decoded ledger".into()));
+    }
+    let mut audit_path = Vec::new();
+    self.merkle.audit_path(seq, 0, tree_size, &mut audit_path)?;
+    Ok(MerkleInclusionProof { leaf_index: seq, tree_size, audit_path })
+  }
+
+  pub fn consistency_proof(&self, old_size: u64, new_size: u64) -> Result<MerkleConsistencyProof, IntegrityError> {
+    let total = self.total_count();
+    if old_size > new_size {
+      return Err(IntegrityError::InvalidMerkleProof(format!("old_size {old_size} exceeds new_size {new_size}")));
+    }
+    if new_size > total {
+      return Err(IntegrityError::MerkleSequenceOutOfRange { seq: new_size, tree_size: total });
+    }
+    if old_size == 0 || old_size == new_size {
+      return Ok(MerkleConsistencyProof { old_size, new_size, proof_nodes: Vec::new() });
+    }
+    if !self.merkle.has_evicted_prefix() {
+      return Err(IntegrityError::MerkleProofUnavailable("evicted prefix roots were not present in decoded ledger".into()));
+    }
+    let mut proof_nodes = Vec::new();
+    self.merkle.consistency_subproof(old_size, 0, new_size, true, &mut proof_nodes)?;
+    Ok(MerkleConsistencyProof { old_size, new_size, proof_nodes })
   }
 
   pub fn append_postcard<T: Serialize>(&mut self, kind: impl Into<String>, payload: &T) -> Result<&LedgerEntry, IntegrityError> {
@@ -200,7 +618,13 @@ impl IntegrityLedger {
   }
 
   pub fn to_postcard(&self) -> Result<Vec<u8>, IntegrityError> {
-    encode_postcard(self).map_err(ser_err)
+    let wire = LedgerWireRef { evicted_count: self.evicted_count, anchor_prev_hash: self.anchor_prev_hash, entries: &self.entries };
+    if self.evicted_count > 0
+      && let Some(peaks) = self.merkle.evicted_peak_hashes()
+    {
+      return encode_postcard(&(wire, peaks)).map_err(ser_err);
+    }
+    encode_postcard(&wire).map_err(ser_err)
   }
 
   pub fn from_postcard_verified(bytes: &[u8]) -> Result<Self, IntegrityError> {
@@ -211,17 +635,32 @@ impl IntegrityLedger {
     if bytes.len() > limits.max_bytes {
       return Err(IntegrityError::LimitExceeded { kind: "ledger bytes", limit: limits.max_bytes, actual: bytes.len() });
     }
-    let w: LedgerWire = decode_postcard(bytes).map_err(|e| match e {
+    let (w, rem): (LedgerWire, &[u8]) = postcard::take_from_bytes(bytes).map_err(|e| match e {
       postcard::Error::DeserializeBadEncoding => IntegrityError::Serialization("unexpected trailing or malformed bytes after ledger".into()),
       other => ser_err(other),
     })?;
+    let evicted_peaks = if rem.is_empty() {
+      None
+    } else if w.evicted_count > 0 {
+      let peaks: Vec<Blake3Hash> = decode_postcard(rem).map_err(|e| match e {
+        postcard::Error::DeserializeBadEncoding => IntegrityError::Serialization("unexpected trailing or malformed bytes after ledger".into()),
+        other => ser_err(other),
+      })?;
+      let expected_peaks = w.evicted_count.count_ones() as usize;
+      if peaks.len() != expected_peaks {
+        return Err(IntegrityError::Serialization(format!("invalid evicted merkle peak count: expected {expected_peaks}, got {}", peaks.len())));
+      }
+      Some(peaks)
+    } else {
+      return Err(IntegrityError::Serialization("unexpected trailing or malformed bytes after ledger".into()));
+    };
     if w.entries.len() > limits.max_entries {
       return Err(IntegrityError::LimitExceeded { kind: "ledger entries", limit: limits.max_entries, actual: w.entries.len() });
     }
     if let Some(bad) = w.entries.iter().find(|e| e.kind.len() > limits.max_kind_bytes) {
       return Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: limits.max_kind_bytes, actual: bad.kind.len() });
     }
-    let l = Self::from_wire(w, limits.max_entries);
+    let l = Self::from_wire(w, limits.max_entries, evicted_peaks);
     l.verify()?;
     Ok(l)
   }
@@ -232,11 +671,13 @@ impl IntegrityLedger {
     let prev_hash = self.head();
     let kind = kind.into();
     let entry_hash = LedgerEntry::compute_entry_hash(seq, &prev_hash, &payload_hash, &kind);
+    self.merkle.push(&entry_hash);
     if self.entries.len() >= self.max_entries
       && let Some(evicted) = self.entries.pop_front()
     {
       self.evicted_count = self.evicted_count.saturating_add(1);
       self.anchor_prev_hash = evicted.entry_hash;
+      self.merkle.evict_oldest();
     }
     self.entries.push_back(LedgerEntry { seq, prev_hash, payload_hash, kind, entry_hash });
     self.entries.back().expect("pushed")
@@ -250,6 +691,7 @@ impl IntegrityLedger {
       return Err(IntegrityError::SequenceMismatch { index: 0, expected: self.evicted_count, actual: 0 });
     }
     let mut prev = self.anchor_prev_hash;
+    let mut merkle_peaks = self.merkle.evicted_peaks().map(|p| p.to_vec());
     for (index, e) in self.entries.iter().enumerate() {
       let Some(expected_seq) = self.evicted_count.checked_add(index as u64) else {
         return Err(IntegrityError::SequenceMismatch { index, expected: u64::MAX, actual: e.seq });
@@ -264,7 +706,23 @@ impl IntegrityLedger {
       if e.entry_hash != expected {
         return Err(IntegrityError::EntryHashMismatch { index, expected, actual: e.entry_hash });
       }
+      if let Some(peaks) = &mut merkle_peaks {
+        fold_peak(peaks, merkle_leaf_hash(&e.entry_hash));
+      }
       prev = e.entry_hash;
+    }
+    if let Some(peaks) = &merkle_peaks {
+      if self.merkle.evicted_count != self.evicted_count {
+        return Err(IntegrityError::SequenceMismatch { index: 0, expected: self.evicted_count, actual: self.merkle.evicted_count });
+      }
+      if self.merkle.total_count != self.total_count() {
+        return Err(IntegrityError::SequenceMismatch { index: self.entries.len(), expected: self.total_count(), actual: self.merkle.total_count });
+      }
+      let expected_root = fold_peaks_to_root(peaks);
+      let actual_root = self.merkle.root();
+      if actual_root != expected_root {
+        return Err(IntegrityError::DigestMismatch { label: "ledger merkle root".into(), expected: expected_root, actual: actual_root });
+      }
     }
     self.verified.store(true, Ordering::Release);
     Ok(())
@@ -282,28 +740,99 @@ impl IntegrityLedger {
 #[cfg(feature = "pqc")]
 mod pqc_ledger {
   use super::*;
-  use crate::pqc::{MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, TrustStore, decode_versioned_postcard};
+  use crate::pqc::{MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, TrustStore, sign_digest};
   use crate::sidecar_path_for;
   use std::path::{Path, PathBuf};
 
-  const LEDGER_CHECKPOINT_VERSION: u16 = 1;
-  const LEDGER_CHECKPOINT_CONTEXT: &[u8] = b"cordis:integrity:ledger-checkpoint:v1";
+  pub const LEDGER_CHECKPOINT_VERSION_V1: u16 = 1;
+  pub const LEDGER_CHECKPOINT_VERSION_V2: u16 = 2;
+  const LEDGER_CHECKPOINT_CONTEXT_V1: &[u8] = b"cordis:integrity:ledger-checkpoint:v1";
+  const LEDGER_CHECKPOINT_CONTEXT_V2: &[u8] = b"cordis:integrity:ledger-checkpoint:v2";
   const LEDGER_CHECKPOINT_SIDECAR_EXT: &str = "sig";
-  const LEDGER_CHECKPOINT_DOMAIN: &[u8] = b"cordis:integrity:ledger-checkpoint:v1\0";
+  const LEDGER_CHECKPOINT_DOMAIN_V1: &[u8] = b"cordis:integrity:ledger-checkpoint:v1\0";
+  const LEDGER_CHECKPOINT_DOMAIN_V2: &[u8] = b"cordis:integrity:ledger-checkpoint:v2\0";
 
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+  #[derive(Serialize)]
+  struct LedgerCheckpointV1WireRef<'a> {
+    version: u16,
+    entry_count: u64,
+    head_hash: &'a Blake3Hash,
+    key_id: &'a Blake3Hash,
+    signature: &'a MlDsa65Signature,
+  }
+
+  #[derive(Serialize)]
+  struct LedgerCheckpointV2WireRef<'a> {
+    version: u16,
+    entry_count: u64,
+    head_hash: &'a Blake3Hash,
+    merkle_root: Blake3Hash,
+    key_id: &'a Blake3Hash,
+    signature: &'a MlDsa65Signature,
+  }
+
+  #[derive(Debug, Clone, PartialEq, Eq)]
   pub struct LedgerCheckpoint {
     pub version: u16,
     pub entry_count: u64,
     pub head_hash: Blake3Hash,
+    pub merkle_root: Option<Blake3Hash>,
     pub key_id: Blake3Hash,
     pub signature: MlDsa65Signature,
+  }
+
+  impl Serialize for LedgerCheckpoint {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+      if self.version == LEDGER_CHECKPOINT_VERSION_V1 {
+        LedgerCheckpointV1WireRef { version: self.version, entry_count: self.entry_count, head_hash: &self.head_hash, key_id: &self.key_id, signature: &self.signature }.serialize(s)
+      } else {
+        LedgerCheckpointV2WireRef {
+          version: self.version,
+          entry_count: self.entry_count,
+          head_hash: &self.head_hash,
+          merkle_root: self.merkle_root.unwrap_or(Blake3Hash::ZERO),
+          key_id: &self.key_id,
+          signature: &self.signature,
+        }
+        .serialize(s)
+      }
+    }
+  }
+
+  impl<'de> Deserialize<'de> for LedgerCheckpoint {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+      struct Visitor;
+      impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = LedgerCheckpoint;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+          f.write_str("a versioned LedgerCheckpoint")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+          let version: u16 = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+          let entry_count: u64 = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+          let head_hash: Blake3Hash = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
+          let merkle_root = if version == LEDGER_CHECKPOINT_VERSION_V1 { None } else { Some(seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(3, &self))?) };
+          let key_id: Blake3Hash = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(4, &self))?;
+          let signature: MlDsa65Signature = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(5, &self))?;
+          Ok(LedgerCheckpoint { version, entry_count, head_hash, merkle_root, key_id, signature })
+        }
+      }
+      d.deserialize_tuple(6, Visitor)
+    }
   }
 
   impl LedgerCheckpoint {
     pub fn signing_payload(v: u16, n: u64, head: &Blake3Hash, key_id: &Blake3Hash) -> Blake3Hash {
       let mut h = Blake3Hasher::new();
-      h.update(LEDGER_CHECKPOINT_DOMAIN).update(&v.to_le_bytes()).update(&n.to_le_bytes()).update(head.as_bytes()).update(key_id.as_bytes());
+      h.update(LEDGER_CHECKPOINT_DOMAIN_V1).update(&v.to_le_bytes()).update(&n.to_le_bytes()).update(head.as_bytes()).update(key_id.as_bytes());
+      h.finalize()
+    }
+
+    pub fn signing_payload_v2(v: u16, n: u64, head: &Blake3Hash, merkle_root: &Blake3Hash, key_id: &Blake3Hash) -> Blake3Hash {
+      let mut h = Blake3Hasher::new();
+      h.update(LEDGER_CHECKPOINT_DOMAIN_V2).update(&v.to_le_bytes()).update(&n.to_le_bytes()).update(head.as_bytes()).update(merkle_root.as_bytes()).update(key_id.as_bytes());
       h.finalize()
     }
 
@@ -316,29 +845,67 @@ mod pqc_ledger {
     }
 
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, IntegrityError> {
-      decode_versioned_postcard(bytes, LEDGER_CHECKPOINT_VERSION, |cp: &Self| cp.version, "ledger checkpoint")
+      let cp: Self = decode_postcard(bytes).map_err(|e| {
+        if matches!(e, postcard::Error::DeserializeBadEncoding) {
+          IntegrityError::Serialization(format!("failed to decode ledger checkpoint (invalid encoding or unexpected trailing byte): {e}"))
+        } else {
+          IntegrityError::Serialization(format!("failed to decode ledger checkpoint: {e}"))
+        }
+      })?;
+      if cp.version != LEDGER_CHECKPOINT_VERSION_V1 && cp.version != LEDGER_CHECKPOINT_VERSION_V2 {
+        return Err(IntegrityError::Serialization(format!("unsupported ledger checkpoint version {}", cp.version)));
+      }
+      Ok(cp)
+    }
+
+    pub fn verify_signature(&self, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
+      if self.key_id != pk.key_id() {
+        return Err(IntegrityError::VerificationFailed);
+      }
+      match self.version {
+        LEDGER_CHECKPOINT_VERSION_V1 => {
+          let payload = Self::signing_payload(self.version, self.entry_count, &self.head_hash, &self.key_id);
+          pk.verify_strict(payload.as_bytes(), &self.signature, LEDGER_CHECKPOINT_CONTEXT_V1)
+        }
+        LEDGER_CHECKPOINT_VERSION_V2 => {
+          let Some(root) = self.merkle_root else {
+            return Err(IntegrityError::Serialization("version 2 ledger checkpoint missing merkle_root".into()));
+          };
+          let payload = Self::signing_payload_v2(self.version, self.entry_count, &self.head_hash, &root, &self.key_id);
+          pk.verify_strict(payload.as_bytes(), &self.signature, LEDGER_CHECKPOINT_CONTEXT_V2)
+        }
+        v => Err(IntegrityError::Serialization(format!("unsupported ledger checkpoint version {v}"))),
+      }
+    }
+
+    pub fn verify_signature_with_trust_store(&self, store: &TrustStore) -> Result<(), IntegrityError> {
+      self.verify_signature(store.resolve_key(&self.key_id)?)
     }
   }
 
   impl IntegrityLedger {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn sign_checkpoint(&self, sk: &MlDsa65SecretKey) -> Result<LedgerCheckpoint, IntegrityError> {
-      self.build_cp(sk, |m, c| sk.sign(m, c))
+      self.build_cp(sk, false)
     }
 
     pub fn sign_checkpoint_deterministic(&self, sk: &MlDsa65SecretKey) -> Result<LedgerCheckpoint, IntegrityError> {
-      self.build_cp(sk, |m, c| sk.sign_deterministic(m, c))
+      self.build_cp(sk, true)
     }
 
-    fn build_cp(&self, sk: &MlDsa65SecretKey, sign: impl FnOnce(&[u8], &[u8]) -> Result<MlDsa65Signature, IntegrityError>) -> Result<LedgerCheckpoint, IntegrityError> {
+    fn build_cp(&self, sk: &MlDsa65SecretKey, deterministic: bool) -> Result<LedgerCheckpoint, IntegrityError> {
       self.ensure_verified()?;
-      let (entry_count, head_hash, key_id) = (self.total_count(), self.head(), sk.key_id());
-      let payload = LedgerCheckpoint::signing_payload(LEDGER_CHECKPOINT_VERSION, entry_count, &head_hash, &key_id);
-      Ok(LedgerCheckpoint { version: LEDGER_CHECKPOINT_VERSION, entry_count, head_hash, key_id, signature: sign(payload.as_bytes(), LEDGER_CHECKPOINT_CONTEXT)? })
+      if self.evicted_count > 0 && !self.merkle.has_evicted_prefix() {
+        return Err(IntegrityError::MerkleProofUnavailable("cannot sign v2 checkpoint without evicted prefix roots".into()));
+      }
+      let (entry_count, head_hash, merkle_root, key_id) = (self.total_count(), self.head(), self.merkle_root(), sk.key_id());
+      let payload = LedgerCheckpoint::signing_payload_v2(LEDGER_CHECKPOINT_VERSION_V2, entry_count, &head_hash, &merkle_root, &key_id);
+      let signature = sign_digest(sk, &payload, LEDGER_CHECKPOINT_CONTEXT_V2, deterministic)?;
+      Ok(LedgerCheckpoint { version: LEDGER_CHECKPOINT_VERSION_V2, entry_count, head_hash, merkle_root: Some(merkle_root), key_id, signature })
     }
 
     pub fn verify_checkpoint(&self, cp: &LedgerCheckpoint, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
-      if cp.version != LEDGER_CHECKPOINT_VERSION {
+      if cp.version != LEDGER_CHECKPOINT_VERSION_V1 && cp.version != LEDGER_CHECKPOINT_VERSION_V2 {
         return Err(IntegrityError::Serialization(format!("unsupported ledger checkpoint version {}", cp.version)));
       }
       let actual_count = self.total_count();
@@ -349,12 +916,20 @@ mod pqc_ledger {
       if cp.head_hash != actual_head {
         return Err(IntegrityError::DigestMismatch { label: "ledger checkpoint head".into(), expected: cp.head_hash, actual: actual_head });
       }
+      if cp.version == LEDGER_CHECKPOINT_VERSION_V2 {
+        let Some(expected_root) = cp.merkle_root else {
+          return Err(IntegrityError::Serialization("version 2 ledger checkpoint missing merkle_root".into()));
+        };
+        let actual_root = self.merkle_root();
+        if expected_root != actual_root {
+          return Err(IntegrityError::DigestMismatch { label: "ledger checkpoint merkle root".into(), expected: expected_root, actual: actual_root });
+        }
+      }
       if cp.key_id != pk.key_id() {
         return Err(IntegrityError::VerificationFailed);
       }
       self.ensure_verified()?;
-      let payload = LedgerCheckpoint::signing_payload(cp.version, cp.entry_count, &cp.head_hash, &cp.key_id);
-      pk.verify_strict(payload.as_bytes(), &cp.signature, LEDGER_CHECKPOINT_CONTEXT)
+      cp.verify_signature(pk)
     }
 
     pub fn verify_checkpoint_with_trust_store(&self, checkpoint: &LedgerCheckpoint, store: &TrustStore) -> Result<(), IntegrityError> {
