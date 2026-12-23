@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::common::spawn_test_http_server;
 use cordis_cli::wasm_bridges::{WasmHttpPolicy, http_client_rpc_service_with_policy};
 use cordis_core::{Component, Context, EffectOutput, FiberOptions, FiberSnapshot, Inject};
 use cordis_http::{Http, HttpConfig};
@@ -28,35 +29,26 @@ async fn http_bridge_clamps_timeout_against_policy_resource_limits_and_redirects
   // Stalled server: accepts connections and hangs.
   let stall_hits = Arc::new(AtomicUsize::new(0));
   let stall_hits_c = Arc::clone(&stall_hits);
-  let stall_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind stalled listener");
-  let stall_addr = stall_listener.local_addr().unwrap();
-  let stall_task = tokio::spawn(async move {
-    while let Ok((mut sock, _)) = stall_listener.accept().await {
-      let hits = Arc::clone(&stall_hits_c);
-      tokio::spawn(async move {
-        let mut buf = [0u8; 512];
-        let _ = sock.read(&mut buf).await;
-        hits.fetch_add(1, Ordering::SeqCst);
-        std::future::pending::<()>().await;
-      });
+  let (stall_addr, stall_task) = spawn_test_http_server(move |mut sock| {
+    let hits = Arc::clone(&stall_hits_c);
+    async move {
+      let mut buf = [0u8; 512];
+      let _ = sock.read(&mut buf).await;
+      hits.fetch_add(1, Ordering::SeqCst);
+      std::future::pending::<()>().await;
     }
-  });
+  })
+  .await;
 
   // Redirect server: immediately 302 redirects to stalled server.
-  let redir_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind redirect listener");
-  let redir_addr = redir_listener.local_addr().unwrap();
-  let redir_task = tokio::spawn(async move {
-    while let Ok((mut sock, _)) = redir_listener.accept().await {
-      let target = stall_addr;
-      tokio::spawn(async move {
-        let mut buf = [0u8; 512];
-        let _ = sock.read(&mut buf).await;
-        let resp = format!("HTTP/1.1 302 Found\r\nLocation: http://{target}/slow\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-        let _ = sock.write_all(resp.as_bytes()).await;
-        let _ = sock.shutdown().await;
-      });
-    }
-  });
+  let (redir_addr, redir_task) = spawn_test_http_server(move |mut sock| async move {
+    let mut buf = [0u8; 512];
+    let _ = sock.read(&mut buf).await;
+    let resp = format!("HTTP/1.1 302 Found\r\nLocation: http://{stall_addr}/slow\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    let _ = sock.write_all(resp.as_bytes()).await;
+    let _ = sock.shutdown().await;
+  })
+  .await;
 
   let ctx = Context::new();
   let http = Arc::new(Http::register(&ctx, HttpConfig::default()).expect("register Http"));
@@ -112,27 +104,24 @@ async fn http_bridge_streams_over_1mib_download_in_bounded_chunks() {
   const MAX_PAYLOAD: usize = 64 * 1024; // 64 KiB
 
   let expected: Vec<u8> = (0..TOTAL_BYTES).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
-  let server_body = expected.clone();
+  let server_body = Arc::new(expected.clone());
 
-  let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind large download server");
-  let addr = listener.local_addr().unwrap();
-  let server_task = tokio::spawn(async move {
-    while let Ok((mut sock, _)) = listener.accept().await {
-      let body = server_body.clone();
-      tokio::spawn(async move {
-        let mut req_buf = [0u8; 1024];
-        let _ = sock.read(&mut req_buf).await;
-        let header = format!("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-        let _ = sock.write_all(header.as_bytes()).await;
-        for chunk in body.chunks(128 * 1024) {
-          if sock.write_all(chunk).await.is_err() {
-            return;
-          }
+  let (addr, server_task) = spawn_test_http_server(move |mut sock| {
+    let body = Arc::clone(&server_body);
+    async move {
+      let mut req_buf = [0u8; 1024];
+      let _ = sock.read(&mut req_buf).await;
+      let header = format!("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+      let _ = sock.write_all(header.as_bytes()).await;
+      for chunk in body.chunks(128 * 1024) {
+        if sock.write_all(chunk).await.is_err() {
+          return;
         }
-        let _ = sock.shutdown().await;
-      });
+      }
+      let _ = sock.shutdown().await;
     }
-  });
+  })
+  .await;
 
   let ctx = Context::new();
   let http = Arc::new(Http::register(&ctx, HttpConfig::default()).expect("register Http"));
@@ -286,18 +275,13 @@ async fn http_bridge_streams_over_1mib_upload_and_reads_response() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_bridge_enforces_stream_quota_owner_isolation_and_fiber_disposal() {
   // Server sends 200 headers immediately, then keeps body open for 30s.
-  let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind slow body server");
-  let addr = listener.local_addr().unwrap();
-  let server_task = tokio::spawn(async move {
-    while let Ok((mut sock, _)) = listener.accept().await {
-      tokio::spawn(async move {
-        let mut buf = [0u8; 512];
-        let _ = sock.read(&mut buf).await;
-        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n").await;
-        std::future::pending::<()>().await;
-      });
-    }
-  });
+  let (addr, server_task) = spawn_test_http_server(|mut sock| async move {
+    let mut buf = [0u8; 512];
+    let _ = sock.read(&mut buf).await;
+    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n").await;
+    std::future::pending::<()>().await;
+  })
+  .await;
 
   let root_ctx = Context::new();
   let http = Arc::new(Http::register(&root_ctx, HttpConfig::default()).expect("register Http"));
@@ -573,18 +557,13 @@ async fn server_bridge_streams_over_1mib_inbound_response_from_wasm_plugin() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_bridge_repeated_stream_open_close_cycles_and_fiber_disposal() {
-  let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind quick server");
-  let addr = listener.local_addr().unwrap();
-  let server_task = tokio::spawn(async move {
-    while let Ok((mut sock, _)) = listener.accept().await {
-      tokio::spawn(async move {
-        let mut buf = [0u8; 512];
-        let _ = sock.read(&mut buf).await;
-        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
-        let _ = sock.shutdown().await;
-      });
-    }
-  });
+  let (addr, server_task) = spawn_test_http_server(|mut sock| async move {
+    let mut buf = [0u8; 512];
+    let _ = sock.read(&mut buf).await;
+    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
+    let _ = sock.shutdown().await;
+  })
+  .await;
 
   let root_ctx = Context::new();
   let http = Arc::new(Http::register(&root_ctx, HttpConfig::default()).expect("register Http"));

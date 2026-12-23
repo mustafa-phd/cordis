@@ -100,6 +100,30 @@ pub(crate) async fn wait_watcher_ready(watcher: &std::sync::Arc<cordis_fs::Watch
   tokio::time::timeout(std::time::Duration::from_secs(4), rx).await.expect("watcher ready timeout").expect("watcher ready signal");
 }
 
+#[cfg(all(feature = "http", not(target_arch = "wasm32")))]
+pub(crate) async fn spawn_test_http_server<F, Fut>(handler: F) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>)
+where
+  F: Fn(tokio::net::TcpStream) -> Fut + Send + Sync + 'static,
+  Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+  let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind test HTTP listener");
+  let addr = listener.local_addr().expect("test HTTP local_addr");
+  let handler = std::sync::Arc::new(handler);
+  let task = tokio::spawn(async move {
+    while let Ok((sock, _)) = listener.accept().await {
+      let h = std::sync::Arc::clone(&handler);
+      tokio::spawn(async move { h(sock).await });
+    }
+  });
+  (addr, task)
+}
+
+#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+pub(crate) fn free_loopback_port() -> u16 {
+  let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral loopback port");
+  probe.local_addr().expect("loopback local_addr").port()
+}
+
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(crate) mod wasm_helpers {
   use std::sync::Arc;
