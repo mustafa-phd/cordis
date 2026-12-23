@@ -18,6 +18,14 @@ pub mod abi {
   pub use cordis_package_sdk::services::timer::*;
   pub use cordis_package_sdk::services::variables::*;
   pub use cordis_package_sdk::services::{SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES};
+
+  pub const RESERVED_INTERNAL_SERVICE_PREFIX: &str = "__cordis_";
+
+  pub fn is_reserved_service_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    matches!(trimmed, SERVICE_ENV | SERVICE_FS | SERVICE_HTTP | SERVICE_KV | SERVICE_LOGGER | SERVICE_SERVER | SERVICE_SSR | SERVICE_TIMER | SERVICE_VARIABLES)
+      || trimmed.starts_with(RESERVED_INTERNAL_SERVICE_PREFIX)
+  }
   use serde::{Deserialize, Serialize, de::DeserializeOwned};
   #[cfg(not(target_arch = "wasm32"))]
   use std::sync::Arc;
@@ -455,6 +463,7 @@ pub mod limits {
     pub const DEFAULT_MAX_WASI_ENV_ENTRIES: usize = 64;
     pub const DEFAULT_MAX_WASI_ARGS: usize = 64;
     pub const DEFAULT_MAX_SUBSCRIPTIONS: usize = 256;
+    pub const DEFAULT_MAX_PROVIDED_SERVICES: usize = 16;
     pub const DEFAULT_MAX_EVENT_HOPS: u8 = 8;
     pub const DEFAULT_MAX_ROUTES_PER_PLUGIN: usize = 64;
     pub const DEFAULT_MAX_GLOBAL_ROUTES: usize = 1024;
@@ -540,6 +549,7 @@ pub mod limits {
       pub wasi_allow_wall_clock: bool,
       pub wasi_allow_monotonic_clock: bool,
       pub max_subscriptions: usize,
+      pub max_provided_services: usize,
       pub max_event_hops: u8,
       pub max_routes_per_plugin: usize,
       pub max_head_hooks_per_plugin: usize,
@@ -594,6 +604,7 @@ pub mod limits {
           wasi_allow_wall_clock: true,
           wasi_allow_monotonic_clock: true,
           max_subscriptions: DEFAULT_MAX_SUBSCRIPTIONS,
+          max_provided_services: DEFAULT_MAX_PROVIDED_SERVICES,
           max_event_hops: DEFAULT_MAX_EVENT_HOPS,
           max_routes_per_plugin: DEFAULT_MAX_ROUTES_PER_PLUGIN,
           max_head_hooks_per_plugin: DEFAULT_MAX_HEAD_HOOKS_PER_PLUGIN,
@@ -649,8 +660,9 @@ pub mod limits {
         }
         cf!(
           min
-          max_memory_bytes, max_payload_bytes, max_stdio_bytes, max_stdio_line_bytes, max_stdio_buffer_bytes, max_wasi_env_entries, max_wasi_args, max_subscriptions, max_event_hops,
-          max_routes_per_plugin, max_head_hooks_per_plugin, max_active_timers, event_queue_capacity, max_concurrent_instances, max_table_elements, max_instances, max_tables, max_memories,
+          max_memory_bytes, max_payload_bytes, max_stdio_bytes, max_stdio_line_bytes, max_stdio_buffer_bytes, max_wasi_env_entries, max_wasi_args, max_subscriptions, max_provided_services,
+          max_event_hops, max_routes_per_plugin, max_head_hooks_per_plugin, max_active_timers, event_queue_capacity, max_concurrent_instances, max_table_elements, max_instances, max_tables,
+          max_memories,
         );
         cf!(and wasi_allow_stdout, wasi_allow_stderr, wasi_allow_env, wasi_allow_args, wasi_allow_wall_clock, wasi_allow_monotonic_clock);
         o.min_timer_interval_ms = self.min_timer_interval_ms.max(c.min_timer_interval_ms);
@@ -673,8 +685,8 @@ pub mod limits {
             (opt $($f:ident),+ $(,)?) => { $(if let Some(v) = o.$f { m.$f = Some(v); })+ };
           }
           set!(
-            max_memory_bytes, max_payload_bytes, max_stdio_line_bytes, max_subscriptions, max_event_hops, max_routes_per_plugin, max_head_hooks_per_plugin, max_active_timers, min_timer_interval_ms,
-            event_queue_capacity, max_concurrent_instances, max_table_elements, max_instances, max_tables, max_memories
+            max_memory_bytes, max_payload_bytes, max_stdio_line_bytes, max_subscriptions, max_provided_services, max_event_hops, max_routes_per_plugin, max_head_hooks_per_plugin, max_active_timers,
+            min_timer_interval_ms, event_queue_capacity, max_concurrent_instances, max_table_elements, max_instances, max_tables, max_memories
           );
           if let Some(v) = o.max_stdio_buffer_bytes {
             m.max_stdio_buffer_bytes = v;

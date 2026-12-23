@@ -55,6 +55,7 @@ async fn a1_strict_manifest_compile_enforces_in_memory_and_bound_sidecar_trust()
   assert!(WasmPluginManifest::new("p").with_allowed_env(["API_KEY"]).has_policy_overrides());
   assert!(WasmPluginManifest::new("p").with_allowed_kv_stores(["store"]).has_policy_overrides());
   assert!(WasmPluginManifest::new("p").with_allowed_variables(["var"]).has_policy_overrides());
+  assert!(WasmPluginManifest::new("p").with_allowed_provides(["custom_svc"]).has_policy_overrides());
   assert!(WasmPluginManifest::new("p").with_fs_root("/data").has_policy_overrides());
   assert!(WasmPluginManifest::new("p").with_profile(cordis_package_wasm::WasmResourceProfile::Standard).has_policy_overrides());
   assert!(WasmPluginManifest::new("p").with_limits(cordis_package_wasm::WasmManifestLimits::default()).has_policy_overrides());

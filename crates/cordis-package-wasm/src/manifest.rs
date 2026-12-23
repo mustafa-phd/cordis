@@ -1,4 +1,4 @@
-use crate::abi::{WasmConfigEntry, WasmConfigValue};
+use crate::abi::{WasmConfigEntry, WasmConfigValue, is_reserved_service_name};
 use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage};
 use crate::limits::WasmResourceProfile;
 use cordis_core::Inject;
@@ -380,6 +380,7 @@ pub struct WasmManifestLimits {
   pub max_stdio_line_bytes: Option<usize>,
   pub max_stdio_buffer_bytes: Option<usize>,
   pub max_subscriptions: Option<usize>,
+  pub max_provided_services: Option<usize>,
   pub max_event_hops: Option<u8>,
   pub max_routes_per_plugin: Option<usize>,
   pub max_head_hooks_per_plugin: Option<usize>,
@@ -463,6 +464,7 @@ pub struct WasmPluginManifest {
   pub allowed_env: HashSet<String>,
   pub allowed_kv_stores: HashSet<String>,
   pub allowed_variables: HashSet<String>,
+  pub allowed_provides: HashSet<String>,
   pub fs_root: Option<String>,
   pub profile: Option<WasmResourceProfile>,
   pub limits: Option<WasmManifestLimits>,
@@ -483,6 +485,7 @@ impl WasmPluginManifest {
     with_allowed_env => allowed_env,
     with_allowed_kv_stores => allowed_kv_stores,
     with_allowed_variables => allowed_variables,
+    with_allowed_provides => allowed_provides,
   );
   opt_builders! {
     with_fs_root(r: impl Into<String>) => fs_root = Some(r.into());
@@ -501,6 +504,7 @@ impl WasmPluginManifest {
       || !self.allowed_env.is_empty()
       || !self.allowed_kv_stores.is_empty()
       || !self.allowed_variables.is_empty()
+      || !self.allowed_provides.is_empty()
       || self.fs_root.is_some()
       || self.profile.is_some()
       || self.limits.is_some()
@@ -518,9 +522,15 @@ impl WasmPluginManifest {
       (&self.allowed_env, "manifest allowed_env key cannot be empty"),
       (&self.allowed_kv_stores, "manifest allowed_kv_stores name cannot be empty"),
       (&self.allowed_variables, "manifest allowed_variables key cannot be empty"),
+      (&self.allowed_provides, "manifest allowed_provides service name cannot be empty"),
     ] {
       if set.iter().any(|s| s.trim().is_empty()) {
         return Err(inv(msg));
+      }
+    }
+    for svc in &self.allowed_provides {
+      if is_reserved_service_name(svc) {
+        return Err(inv(format!("manifest allowed_provides cannot include reserved host service {svc:?}")));
       }
     }
     if self.fs_root.as_deref().is_some_and(|r| r.trim().is_empty()) {
@@ -1029,6 +1039,8 @@ pub mod signature {
         h.update(&[0]);
       }
     }
+    hash_sorted_set(&mut h, &m.allowed_provides);
+    hash_opt_u64(&mut h, m.limits.as_ref().and_then(|l| l.max_provided_services).map(|x| x as u64));
     h.finalize()
   }
   fn sign_manifest_with(sk: &MlDsa65SecretKey, wasm: &[u8], m: &WasmPluginManifest, det: bool) -> Result<WasmManifestSignature, WasmHostError> {
@@ -1067,7 +1079,7 @@ pub mod signature {
     if pk.verify(p2.as_bytes(), &sig, WASM_SIGNATURE_CONTEXT) {
       return Ok(key_id);
     }
-    if m.config_schema.is_none() {
+    if m.config_schema.is_none() && m.allowed_provides.is_empty() && m.limits.as_ref().is_none_or(|l| l.max_provided_services.is_none()) {
       let mut h = Blake3Hasher::new();
       hash_manifest_fields(&mut h, MANIFEST_DOMAIN_V1, &key_id, &digest, m);
       if pk.verify(h.finalize().as_bytes(), &sig, WASM_SIGNATURE_CONTEXT) {

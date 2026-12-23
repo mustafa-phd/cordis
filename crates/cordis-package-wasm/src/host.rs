@@ -1,4 +1,4 @@
-use crate::abi::{WasmEventEnvelope, WasmLogLevel, WasmLogSink};
+use crate::abi::{WasmEventEnvelope, WasmLogLevel, WasmLogSink, is_reserved_service_name};
 use crate::error::WasmHostError;
 use crate::limits::{
   DEFAULT_MAX_ACTIVE_TIMERS, DEFAULT_MAX_EVENT_HOPS, DEFAULT_MAX_HEAD_HOOKS_PER_PLUGIN, DEFAULT_MAX_PAYLOAD_BYTES, DEFAULT_MAX_ROUTES_PER_PLUGIN, DEFAULT_MIN_TIMER_INTERVAL_MS, WasmResourceLimits,
@@ -10,6 +10,7 @@ use cordis_core::{Context, CoreError, Disposable, EventKey, EventOptions, Inject
 use futures_util::future::BoxFuture;
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::pin::Pin;
@@ -96,10 +97,15 @@ struct TopicBucket {
   raw_listener: Option<Disposable>,
 }
 
+struct OwnedService {
+  owner_id: u64,
+  rpc: Arc<WasmRpcService>,
+}
+
 /// O(1) binary `postcard` byte-bus connecting WASM plugins and host services on a `Context`.
 pub struct Wire {
   topics: RwLock<HashMap<Arc<str>, TopicBucket>>,
-  services: RwLock<HashMap<String, Arc<WasmRpcService>>>,
+  services: RwLock<HashMap<String, OwnedService>>,
   shared_listener: Mutex<Option<Disposable>>,
 }
 
@@ -264,16 +270,29 @@ impl Wire {
     Ok(LAST_DISPATCH_COUNT.with(Cell::get))
   }
 
-  pub fn serve(&self, service: impl Into<String>, rpc: Arc<WasmRpcService>) {
-    write(&self.services).insert(service.into(), rpc);
+  pub fn try_serve(&self, owner_id: u64, service: impl Into<String>, rpc: Arc<WasmRpcService>) -> Result<(), String> {
+    let mut services = write(&self.services);
+    match services.entry(service.into()) {
+      Entry::Vacant(slot) => {
+        slot.insert(OwnedService { owner_id, rpc });
+        Ok(())
+      }
+      Entry::Occupied(existing) => Err(format!("service \"{}\" is already registered", existing.key())),
+    }
   }
 
-  pub fn unserve(&self, service: &str) -> bool {
-    write(&self.services).remove(service).is_some()
+  pub fn unserve_owned(&self, owner_id: u64, service: &str) -> bool {
+    let mut services = write(&self.services);
+    if services.get(service).is_some_and(|entry| entry.owner_id == owner_id) {
+      services.remove(service);
+      true
+    } else {
+      false
+    }
   }
 
   pub fn get_service(&self, service: &str) -> Option<Arc<WasmRpcService>> {
-    read(&self.services).get(service).cloned()
+    read(&self.services).get(service).map(|entry| Arc::clone(&entry.rpc))
   }
 
   pub fn topic_count(&self) -> usize {
@@ -312,7 +331,7 @@ pub fn format_capability_denial_with_source(plugin: Option<&str>, kind: &str, ta
   let hint = match source {
     CapabilitySource::Manifest => format!("add to manifest `{field}`"),
     CapabilitySource::Loader => match field {
-      "allowed_events" | "allowed_outbound_hosts" | "allowed_env" | "allowed_kv_stores" | "allowed_variables" => format!("grant via `WasmPluginLoader::with_{field}`"),
+      "allowed_events" | "allowed_outbound_hosts" | "allowed_env" | "allowed_kv_stores" | "allowed_variables" | "allowed_provides" => format!("grant via `WasmPluginLoader::with_{field}`"),
       "fs_root" => "configure via `WasmPluginLoader::with_fs_root`".into(),
       "inject" => "add to `Inject` passed to `WasmPluginLoader::into_component`".into(),
       other => format!("configure `{other}` on `WasmPluginLoader`"),
@@ -493,6 +512,7 @@ pub struct WasmCapabilitySet {
   pub(crate) allowed_env: Arc<HashSet<String>>,
   pub(crate) allowed_kv_stores: Arc<HashSet<String>>,
   pub(crate) allowed_variables: Arc<HashSet<String>>,
+  pub(crate) allowed_provides: Arc<HashSet<String>>,
 }
 
 impl WasmCapabilitySet {
@@ -507,6 +527,7 @@ impl WasmCapabilitySet {
       allowed_env: Arc::new(m.allowed_env.clone()),
       allowed_kv_stores: Arc::new(m.allowed_kv_stores.clone()),
       allowed_variables: Arc::new(m.allowed_variables.clone()),
+      allowed_provides: Arc::new(m.allowed_provides.clone()),
     })
   }
 
@@ -550,6 +571,16 @@ impl WasmCapabilitySet {
     &self.allowed_variables
   }
 
+  pub fn with_allowed_provides<I: IntoIterator<Item = S>, S: Into<String>>(mut self, i: I) -> Self {
+    let mut s = (*self.allowed_provides).clone();
+    s.extend(i.into_iter().map(Into::into));
+    self.allowed_provides = Arc::new(s);
+    self
+  }
+  pub fn allowed_provides(&self) -> &HashSet<String> {
+    &self.allowed_provides
+  }
+
   pub fn with_allowed_outbound_hosts<I: IntoIterator<Item = S>, S: AsRef<str>>(mut self, hosts: I) -> Result<Self, WasmHostError> {
     let pats: Vec<S> = hosts.into_iter().collect();
     let compiled = OutboundHostMatcher::compile(pats.iter().map(AsRef::as_ref))?;
@@ -576,7 +607,7 @@ struct FiberSubEntry {
 struct FiberServiceEntry {
   name: String,
   wire: Arc<Wire>,
-  ctx_disposable: Option<Disposable>,
+  ctx_disposable: Disposable,
 }
 
 #[derive(Default)]
@@ -592,13 +623,14 @@ const UNCACHED_SERVICE_EPOCH: u64 = u64::MAX;
 pub(crate) struct PluginResourceRegistry {
   fiber_id: u64,
   max_subscriptions: usize,
+  max_provided_services: usize,
   next_slot_id: AtomicU64,
   service_epoch: Arc<AtomicU64>,
   inner: Mutex<RegistryInner>,
 }
 
 impl PluginResourceRegistry {
-  pub(crate) fn new(ctx: &Context, max_subscriptions: usize) -> Arc<Self> {
+  pub(crate) fn new(ctx: &Context, max_subscriptions: usize, max_provided_services: usize) -> Arc<Self> {
     let service_epoch = Arc::new(AtomicU64::new(0));
     let ep = Arc::clone(&service_epoch);
     let listener = ctx
@@ -622,6 +654,7 @@ impl PluginResourceRegistry {
     Arc::new(Self {
       fiber_id: ctx.fiber().id(),
       max_subscriptions,
+      max_provided_services,
       next_slot_id: AtomicU64::new(1),
       service_epoch,
       inner: Mutex::new(RegistryInner { service_listener: listener, ..Default::default() }),
@@ -682,18 +715,33 @@ impl PluginResourceRegistry {
       if g.provided_services.contains_key(&service) {
         return Ok(());
       }
+      if g.provided_services.len() >= self.max_provided_services {
+        return Err(format!("provided service limit exceeded: max {} provided services allowed", self.max_provided_services));
+      }
     }
     let wire = Wire::for_context(ctx)?;
-    let ctx_disposable = ctx.provide_named(&service, Arc::clone(&rpc)).ok();
-    wire.serve(service.clone(), rpc);
+    let ctx_disposable = ctx.provide_named(&service, Arc::clone(&rpc)).map_err(|e| format!("service \"{service}\" is already registered: {e}"))?;
+    if let Err(err) = wire.try_serve(self.fiber_id, service.clone(), rpc) {
+      let _ = ctx_disposable.dispose_sync();
+      return Err(err);
+    }
     let mut g = lock(&self.inner);
     if g.closed {
       drop(g);
-      wire.unserve(&service);
-      if let Some(d) = ctx_disposable {
-        let _ = d.dispose_sync();
-      }
+      wire.unserve_owned(self.fiber_id, &service);
+      let _ = ctx_disposable.dispose_sync();
       return Err("plugin resource registry is closed".into());
+    }
+    if g.provided_services.contains_key(&service) {
+      drop(g);
+      let _ = ctx_disposable.dispose_sync();
+      return Ok(());
+    }
+    if g.provided_services.len() >= self.max_provided_services {
+      drop(g);
+      wire.unserve_owned(self.fiber_id, &service);
+      let _ = ctx_disposable.dispose_sync();
+      return Err(format!("provided service limit exceeded: max {} provided services allowed", self.max_provided_services));
     }
     g.provided_services.insert(service.clone(), FiberServiceEntry { name: service, wire, ctx_disposable });
     Ok(())
@@ -718,10 +766,8 @@ impl PluginResourceRegistry {
       sub.wire.unsubscribe(self.fiber_id, &sub.topic);
     }
     for svc in svcs {
-      svc.wire.unserve(&svc.name);
-      if let Some(d) = svc.ctx_disposable {
-        let _ = d.dispose_sync();
-      }
+      svc.wire.unserve_owned(self.fiber_id, &svc.name);
+      let _ = svc.ctx_disposable.dispose_sync();
     }
   }
 }
@@ -1123,6 +1169,7 @@ pub struct WasmStoreState {
   inject: Inject,
   capability_source: CapabilitySource,
   allowed_events: Arc<HashSet<String>>,
+  allowed_provides: Arc<HashSet<String>>,
   max_payload_bytes: usize,
   caller_context: Arc<WasmRpcCallerContext>,
   handle_slot: Option<WasmPluginHandleSlot>,
@@ -1207,6 +1254,7 @@ impl WasmStoreState {
       inject,
       capability_source,
       allowed_events: Arc::clone(&cap.allowed_events),
+      allowed_provides: Arc::clone(&cap.allowed_provides),
       max_payload_bytes: limits.max_payload_bytes,
       caller_context,
       handle_slot,
@@ -1288,6 +1336,16 @@ impl WasmStoreState {
     if self.inject.contains(service) { Ok(()) } else { Err(format_capability_denial_with_source(Some(&self.plugin_name), "service", service, "inject", self.capability_source)) }
   }
 
+  fn check_provide_capability(&self, service: &str) -> Result<(), String> {
+    if !self.allowed_provides.contains(service) {
+      return Err(format_capability_denial_with_source(Some(&self.plugin_name), "provided service", service, "allowed_provides", self.capability_source));
+    }
+    if is_reserved_service_name(service) {
+      return Err(format!("cannot provide reserved host service \"{service}\""));
+    }
+    Ok(())
+  }
+
   fn sync_service_cache_epoch(&mut self) -> bool {
     let cur = self.resources.service_epoch();
     if cur == UNCACHED_SERVICE_EPOCH {
@@ -1307,6 +1365,13 @@ impl WasmStoreState {
     if cacheable && let Some(cached) = self.service_cache.get(service) {
       return Ok(Arc::clone(cached));
     }
+    if let Some(svc) = self.ctx.get_named::<WasmRpcService>(service) {
+      let arc = svc.into_inner();
+      if cacheable {
+        self.service_cache.insert(service.to_owned(), Arc::clone(&arc));
+      }
+      return Ok(arc);
+    }
     if let Ok(wire) = Wire::for_context(&self.ctx)
       && let Some(svc) = wire.get_service(service)
     {
@@ -1314,13 +1379,6 @@ impl WasmStoreState {
         self.service_cache.insert(service.to_owned(), Arc::clone(&svc));
       }
       return Ok(svc);
-    }
-    if let Some(svc) = self.ctx.get_named::<WasmRpcService>(service) {
-      let arc = svc.into_inner();
-      if cacheable {
-        self.service_cache.insert(service.to_owned(), Arc::clone(&arc));
-      }
-      return Ok(arc);
     }
     Err(format!("service \"{service}\" is not registered"))
   }
@@ -1379,6 +1437,7 @@ impl bindings::cordis::plugin::host::Host for WasmStoreState {
     if service.trim().is_empty() {
       return Err("service name cannot be empty".into());
     }
+    self.check_provide_capability(&service)?;
     let Some(handle_slot) = self.handle_slot.clone() else {
       return Err("cannot provide a service outside a running plugin fiber".into());
     };

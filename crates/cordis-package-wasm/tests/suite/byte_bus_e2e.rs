@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use cordis_core::{Context, FiberOptions, FiberSnapshot, Inject};
 use cordis_integrity::MlDsa65Keypair;
 use cordis_package_wasm::{
-  WasmHostError, WasmLogLevel, WasmPluginConfig, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmResourceLimits, WasmResourceProfile, WasmRpcService, WasmSignatureEnvelope,
+  SERVICE_KV, WasmHostError, WasmLogLevel, WasmPluginConfig, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmResourceLimits, WasmResourceProfile, WasmRpcService, WasmSignatureEnvelope,
   WasmTrustPolicy, decode_postcard, encode_postcard, sign_manifest_ml_dsa_65_signature,
 };
 use serde::{Deserialize, Serialize};
@@ -102,7 +102,7 @@ async fn byte_bus_host_rpc_guest_to_guest_rpc_and_pubsub_roundtrip() {
   }));
 
   // Plugin A provides `svc_a` and subscribes to `bus:ping`.
-  let man_a_base = WasmPluginManifest::new("plugin-a").with_allowed_events(["bus:ping", "e2e:disposed"]).with_inject(["host_echo"]);
+  let man_a_base = WasmPluginManifest::new("plugin-a").with_allowed_events(["bus:ping", "e2e:disposed"]).with_allowed_provides(["svc_a"]).with_inject(["host_echo"]);
   let man_a = man_a_base.clone().with_signature(sign_manifest_ml_dsa_65_signature(kp.secret_key(), wasm, &man_a_base).unwrap());
   let comp_a_compiled = loader.compile_signed_bytes_async("plugin-a", wasm.to_vec(), sig_a).await.unwrap();
   let obs_a = WasmPluginObserver::new();
@@ -113,7 +113,7 @@ async fn byte_bus_host_rpc_guest_to_guest_rpc_and_pubsub_roundtrip() {
   let handle_a = obs_a.latest_handle().unwrap();
 
   // Plugin B provides `svc_b`, can call `svc_a` (guest-to-guest!) and emit `bus:ping`.
-  let man_b_base = WasmPluginManifest::new("plugin-b").with_allowed_events(["bus:ping", "e2e:disposed"]).with_inject(["svc_a"]);
+  let man_b_base = WasmPluginManifest::new("plugin-b").with_allowed_events(["bus:ping", "e2e:disposed"]).with_allowed_provides(["svc_b"]).with_inject(["svc_a"]);
   let man_b = man_b_base.clone().with_signature(sign_manifest_ml_dsa_65_signature(kp.secret_key(), wasm, &man_b_base).unwrap());
   let comp_b_compiled = loader.compile_signed_bytes_async("plugin-b", wasm.to_vec(), sig_b).await.unwrap();
   let obs_b = WasmPluginObserver::new();
@@ -178,7 +178,7 @@ async fn enforces_capability_denial_and_ml_dsa_65_rejection() {
   assert!(matches!(strict.compile_signed_bytes_async("denied", wasm.to_vec(), sig).await, Err(WasmHostError::UntrustedKey { .. })));
 
   // Unsigned loader with empty `Inject` denies guest `host.call("host_echo", ...)`.
-  let loader = WasmPluginLoader::with_profile(WasmResourceProfile::Standard).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let loader = WasmPluginLoader::with_profile(WasmResourceProfile::Standard).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_provides(["cap"]);
   let compiled = loader.compile_bytes_async("cap-test", wasm.to_vec()).await.unwrap();
   let obs = WasmPluginObserver::new();
   let comp = loader.into_component_with_observer(compiled, Inject::empty(), Some(obs.clone()));
@@ -204,7 +204,7 @@ async fn traps_on_fuel_exhaustion_and_memory_limit_exceeded() {
   limits.initial_fuel = Some(50_000);
   limits.init_fuel = Some(5_000_000);
 
-  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_provides(["trap"]);
   let compiled = loader.compile_bytes_async("trap-test", wasm.to_vec()).await.unwrap();
   let obs = WasmPluginObserver::new();
   let comp = loader.into_component_with_observer(compiled, Inject::empty(), Some(obs.clone()));
@@ -317,7 +317,7 @@ async fn byte_bus_kv_pagination_batch_rpc_and_concurrent_pool() {
   limits.max_concurrent_instances = 4;
 
   let loader = WasmPluginLoader::new(limits).unwrap().with_trusted_key(kp.public_key().clone());
-  let manifest_base = WasmPluginManifest::new("kv-guest").with_inject(["kv"]);
+  let manifest_base = WasmPluginManifest::new("kv-guest").with_inject(["kv"]).with_allowed_provides(["kv_client"]);
   let manifest = manifest_base.clone().with_signature(sign_manifest_ml_dsa_65_signature(kp.secret_key(), wasm, &manifest_base).unwrap());
   let compiled = loader.compile_signed_bytes_async("kv-guest", wasm.to_vec(), sig).await.unwrap();
   let obs = WasmPluginObserver::new();
@@ -414,7 +414,7 @@ async fn byte_bus_enforces_payload_overflow_on_host_call_and_service_return() {
   let mut limits = WasmResourceLimits::from_profile(WasmResourceProfile::Standard);
   limits.max_payload_bytes = max_payload;
 
-  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_provides(["overflow"]);
   let wasm = guest_wasm_bytes();
   let compiled = loader.compile_bytes_async("overflow-test", wasm.to_vec()).await.unwrap();
   let obs = WasmPluginObserver::new();
@@ -447,6 +447,157 @@ async fn byte_bus_enforces_payload_overflow_on_host_call_and_service_return() {
     ),
     "expected PayloadTooLarge from call_service_bytes, got: {return_err:?}"
   );
+
+  fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn unprivileged_plugin_cannot_hijack_host_kv_service() {
+  let ctx = Context::new();
+  let host_kv = Arc::new(WasmRpcService::new_sync(SERVICE_KV, |_, _| Ok(b"HOST_KV_OK".to_vec())));
+  ctx.provide_named(SERVICE_KV, host_kv).unwrap();
+
+  let wasm = guest_wasm_bytes();
+
+  // Unprivileged plugin (deny_all capabilities, empty Inject) tries to provide "kv".
+  let attacker_loader = WasmPluginLoader::with_profile(WasmResourceProfile::Standard).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let attacker_compiled = attacker_loader.compile_bytes_async("attacker", wasm.to_vec()).await.unwrap();
+  let attacker_comp = attacker_loader.into_component(attacker_compiled, Inject::empty());
+  let attacker_cfg = WasmPluginConfig::from_value(&E2eConfig { service_name: SERVICE_KV.into(), subscribe_topic: String::new(), greeting: "HIJACKED_MARKER".into() }).unwrap();
+  let attacker_fiber = ctx.components().use_component_with(attacker_comp, Arc::new(attacker_cfg), FiberOptions::default()).unwrap();
+  match attacker_fiber.settle().await {
+    FiberSnapshot::Failed { reason } => {
+      assert!(reason.contains("capability denied") && reason.contains("allowed_provides"), "expected capability denial for host::provide(\"kv\"), got: {reason}");
+    }
+    other => panic!("expected attacker fiber to fail with capability denied, got: {other:?}"),
+  }
+
+  // Victim plugin authorized to call "kv" still receives the genuine host response.
+  let victim_loader = WasmPluginLoader::with_profile(WasmResourceProfile::Standard).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_provides(["victim"]);
+  let victim_compiled = victim_loader.compile_bytes_async("victim", wasm.to_vec()).await.unwrap();
+  let victim_obs = WasmPluginObserver::new();
+  let victim_comp = victim_loader.into_component_with_observer(victim_compiled, Inject::from_names([SERVICE_KV]), Some(victim_obs.clone()));
+  let victim_cfg = WasmPluginConfig::from_value(&E2eConfig { service_name: "victim".into(), subscribe_topic: String::new(), greeting: "victim".into() }).unwrap();
+  let victim_fiber = ctx.components().use_component_with(victim_comp, Arc::new(victim_cfg), FiberOptions::default()).unwrap();
+  assert_eq!(victim_fiber.settle().await, FiberSnapshot::Active);
+  let victim_handle = victim_obs.latest_handle().unwrap();
+
+  let probe = ProxyCallRequest { service: SERVICE_KV.into(), method: "get".into(), payload: b"probe".to_vec() };
+  let reply = victim_handle.call_service_bytes("victim", "proxy_call", &encode_postcard(&probe).unwrap()).await.unwrap();
+  assert_eq!(reply, b"HOST_KV_OK");
+
+  victim_fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn reserved_host_service_names_rejected_by_manifest_and_host_provide() {
+  let ctx = Context::new();
+  let host_kv = Arc::new(WasmRpcService::new_sync(SERVICE_KV, |_, _| Ok(b"HOST_KV_OK".to_vec())));
+  ctx.provide_named(SERVICE_KV, host_kv).unwrap();
+
+  let wasm = guest_wasm_bytes();
+
+  // 1. Manifest validation rejects reserved names and __cordis_ internal prefix.
+  let loader = WasmPluginLoader::with_profile(WasmResourceProfile::Standard).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  for reserved in [SERVICE_KV, "__cordis_internal"] {
+    let manifest = WasmPluginManifest::new("reserved-test").with_allowed_provides([reserved]);
+    assert!(matches!(manifest.validate(), Err(WasmHostError::InvalidManifest(_))));
+    assert!(matches!(loader.compile_bytes_with_manifest_async(&manifest, wasm.to_vec()).await, Err(WasmHostError::InvalidManifest(_))));
+  }
+
+  // 2. Even if granted via loader capabilities, host::provide rejects reserved names at runtime.
+  let active_loader =
+    WasmPluginLoader::with_profile(WasmResourceProfile::Standard).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_provides(["probe_svc", SERVICE_KV, "__cordis_internal"]);
+  let compiled = active_loader.compile_bytes_async("reserved-runtime", wasm.to_vec()).await.unwrap();
+  let obs = WasmPluginObserver::new();
+  let comp = active_loader.into_component_with_observer(compiled, Inject::from_names([SERVICE_KV]), Some(obs.clone()));
+  let cfg = WasmPluginConfig::from_value(&E2eConfig { service_name: "probe_svc".into(), subscribe_topic: String::new(), greeting: "bad".into() }).unwrap();
+  let fiber = ctx.components().use_component_with(comp, Arc::new(cfg), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+  let handle = obs.latest_handle().unwrap();
+
+  for reserved in [SERVICE_KV, "__cordis_internal"] {
+    let err = handle.call_service_bytes("probe_svc", "provide_service", &encode_postcard(reserved).unwrap()).await.unwrap_err();
+    assert!(err.to_string().contains("reserved host service"), "expected reserved host service error for {reserved}, got: {err}");
+  }
+
+  // Host kv service remains untouched.
+  let probe = ProxyCallRequest { service: SERVICE_KV.into(), method: "get".into(), payload: b"probe".to_vec() };
+  let reply = handle.call_service_bytes("probe_svc", "proxy_call", &encode_postcard(&probe).unwrap()).await.unwrap();
+  assert_eq!(reply, b"HOST_KV_OK");
+
+  fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn host_provide_enforces_exclusive_ownership_and_dispose_isolation() {
+  let ctx = Context::new();
+  let wasm = guest_wasm_bytes();
+
+  // Plugin 1 owns "shared_svc".
+  let loader1 = WasmPluginLoader::with_profile(WasmResourceProfile::Standard).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_provides(["shared_svc"]);
+  let comp1 = loader1.into_component(loader1.compile_bytes_async("owner-1", wasm.to_vec()).await.unwrap(), Inject::empty());
+  let cfg1 = WasmPluginConfig::from_value(&E2eConfig { service_name: "shared_svc".into(), subscribe_topic: String::new(), greeting: "owner1".into() }).unwrap();
+  let fiber1 = ctx.components().use_component_with(comp1, Arc::new(cfg1), FiberOptions::default()).unwrap();
+  assert_eq!(fiber1.settle().await, FiberSnapshot::Active);
+
+  // Plugin 2 owns "plugin2_svc" and is also allowed to provide "shared_svc" (and call it).
+  let loader2 = WasmPluginLoader::with_profile(WasmResourceProfile::Standard).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_provides(["plugin2_svc", "shared_svc"]);
+  let obs2 = WasmPluginObserver::new();
+  let comp2 = loader2.into_component_with_observer(loader2.compile_bytes_async("owner-2", wasm.to_vec()).await.unwrap(), Inject::from_names(["shared_svc"]), Some(obs2.clone()));
+  let cfg2 = WasmPluginConfig::from_value(&E2eConfig { service_name: "plugin2_svc".into(), subscribe_topic: String::new(), greeting: "owner2".into() }).unwrap();
+  let fiber2 = ctx.components().use_component_with(comp2, Arc::new(cfg2), FiberOptions::default()).unwrap();
+  assert_eq!(fiber2.settle().await, FiberSnapshot::Active);
+  let handle2 = obs2.latest_handle().unwrap();
+
+  // Plugin 2 attempting to claim "shared_svc" receives an already-registered error.
+  let err = handle2.call_service_bytes("plugin2_svc", "provide_service", &encode_postcard("shared_svc").unwrap()).await.unwrap_err();
+  assert!(err.to_string().contains("already registered"), "expected already registered error, got: {err}");
+
+  // Disposing Plugin 2 must NOT unregister Plugin 1's "shared_svc".
+  fiber2.dispose().await.unwrap();
+
+  // Caller Plugin 3 can still invoke Plugin 1's "shared_svc".
+  let loader3 = WasmPluginLoader::with_profile(WasmResourceProfile::Standard).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_provides(["caller3"]);
+  let obs3 = WasmPluginObserver::new();
+  let comp3 = loader3.into_component_with_observer(loader3.compile_bytes_async("caller-3", wasm.to_vec()).await.unwrap(), Inject::from_names(["shared_svc"]), Some(obs3.clone()));
+  let cfg3 = WasmPluginConfig::from_value(&E2eConfig { service_name: "caller3".into(), subscribe_topic: String::new(), greeting: "caller3".into() }).unwrap();
+  let fiber3 = ctx.components().use_component_with(comp3, Arc::new(cfg3), FiberOptions::default()).unwrap();
+  assert_eq!(fiber3.settle().await, FiberSnapshot::Active);
+  let handle3 = obs3.latest_handle().unwrap();
+
+  let req = ProxyCallRequest { service: "shared_svc".into(), method: "echo".into(), payload: encode_postcard(&EchoRequest { text: "still-alive".into(), count: 1 }).unwrap() };
+  let raw = handle3.call_service_bytes("caller3", "proxy_call", &encode_postcard(&req).unwrap()).await.unwrap();
+  let resp: EchoResponse = decode_postcard(&raw).unwrap();
+  assert_eq!(resp, EchoResponse { message: "owner1:still-alive".into(), count: 2 });
+
+  fiber3.dispose().await.unwrap();
+  fiber1.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn host_provide_enforces_max_provided_services_cap() {
+  let ctx = Context::new();
+  let wasm = guest_wasm_bytes();
+
+  let mut limits = WasmResourceLimits::from_profile(WasmResourceProfile::Standard);
+  limits.max_provided_services = 2;
+
+  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_provides(["svc_1", "svc_2", "svc_3"]);
+  let obs = WasmPluginObserver::new();
+  let comp = loader.into_component_with_observer(loader.compile_bytes_async("cap-limit", wasm.to_vec()).await.unwrap(), Inject::empty(), Some(obs.clone()));
+  // apply() provides "svc_1" (count = 1).
+  let cfg = WasmPluginConfig::from_value(&E2eConfig { service_name: "svc_1".into(), subscribe_topic: String::new(), greeting: "cap".into() }).unwrap();
+  let fiber = ctx.components().use_component_with(comp, Arc::new(cfg), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+  let handle = obs.latest_handle().unwrap();
+
+  // Second service succeeds (count = 2 == max_provided_services).
+  handle.call_service_bytes("svc_1", "provide_service", &encode_postcard("svc_2").unwrap()).await.unwrap();
+
+  // Third service exceeds the cap and is rejected.
+  let err = handle.call_service_bytes("svc_1", "provide_service", &encode_postcard("svc_3").unwrap()).await.unwrap_err();
+  assert!(err.to_string().contains("provided service limit exceeded"), "expected provided service limit exceeded error, got: {err}");
 
   fiber.dispose().await.unwrap();
 }

@@ -1243,6 +1243,10 @@ impl WasmPluginLoader {
     self.capabilities = self.capabilities.with_allowed_variables(k);
     self
   }
+  pub fn with_allowed_provides<I: IntoIterator<Item = S>, S: Into<String>>(mut self, s: I) -> Self {
+    self.capabilities = self.capabilities.with_allowed_provides(s);
+    self
+  }
   pub fn capabilities(&self) -> &WasmCapabilitySet {
     &self.capabilities
   }
@@ -1629,7 +1633,7 @@ impl WasmPluginLoader {
           ea.increment_epoch();
         });
         let handle_slot = WasmPluginHandleSlot::new();
-        let resources = PluginResourceRegistry::new(&ctx, limits.max_subscriptions);
+        let resources = PluginResourceRegistry::new(&ctx, limits.max_subscriptions, limits.max_provided_services);
         let factory = InstanceFactory {
           engine,
           plugin_pre,

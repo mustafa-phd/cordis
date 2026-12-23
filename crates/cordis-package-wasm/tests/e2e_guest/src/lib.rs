@@ -89,6 +89,16 @@ impl CordisPlugin for E2eGuestPlugin {
         let reply: EchoResponse = call("host_echo", "echo", &req)?;
         encode(&reply).map_err(|e| e.to_string())
       }
+      "provide_service" => {
+        let name: String = decode(payload).map_err(|e| e.to_string())?;
+        let tag = greeting.clone();
+        provide(&name, move |_m, p| {
+          let mut out = format!("{tag}:").into_bytes();
+          out.extend_from_slice(p);
+          Ok(out)
+        })?;
+        Ok(Vec::new())
+      }
       "spin_forever" => loop {
         core::hint::spin_loop();
       },
