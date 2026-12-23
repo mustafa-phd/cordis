@@ -1869,6 +1869,7 @@ async fn arc_swap_snapshot_concurrent_mutation_custom_method_405_and_deferred_qu
   ctx.fiber().dispose().await.unwrap();
 }
 
+#[cfg(feature = "static-files")]
 #[test]
 fn mime_type_lookup_case_insensitive_and_edge_cases() {
   use cordis_server::static_files::mime_type_for_path;

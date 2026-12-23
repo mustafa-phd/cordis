@@ -5,7 +5,6 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 use cordis_fs::{BoxFuture as FsBoxFuture, Capabilities, FsProvider, FsResult, OpContext, ReadOptions, ReadResult, SupportedOps};
 use futures_util::stream;
@@ -249,7 +248,7 @@ where
       let (socket, _) = match listener.accept().await {
         Ok(conn) => conn,
         Err(err) if is_transient_accept_error(&err) => {
-          tokio::time::sleep(Duration::from_millis(5)).await;
+          tokio::task::yield_now().await;
           continue;
         }
         Err(_) => break,

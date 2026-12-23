@@ -998,8 +998,9 @@ async fn streaming_compression_inline_small_and_offload_large_parity_and_errors(
 #[test]
 fn single_thread_reactor_offloads_async_4kib_batches_and_32kib_eof_flush() {
   use std::pin::Pin;
+  use std::task::Poll;
 
-  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+  let rt = tokio::runtime::Builder::new_current_thread().max_blocking_threads(1).enable_all().build().unwrap();
   rt.block_on(async {
     // 1. Async 4 KiB chunks yielded across Poll::Pending boundaries must offload once cumulative input >= 16 KiB.
     let small_chunks: Vec<Bytes> = (0..64)
@@ -1024,29 +1025,18 @@ fn single_thread_reactor_offloads_async_4kib_batches_and_32kib_eof_flush() {
         }
       });
 
-      let done = Arc::new(AtomicBool::new(false));
-      let done_probe = Arc::clone(&done);
-      let probe = tokio::spawn(async move {
-        let mut ticks = 0usize;
-        while !done_probe.load(Ordering::Relaxed) {
-          ticks += 1;
-          tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        ticks
-      });
-
       let mut s = inject_compressed_stream(enc, Box::pin(stream::poll_fn(move |cx| rx.poll_recv(cx)))).await;
       let mut out = Vec::new();
       while let Some(item) = s.next().await {
         out.extend_from_slice(&item.unwrap());
       }
-      done.store(true, Ordering::Relaxed);
       producer.await.unwrap();
-      let _ = probe.await.unwrap();
       assert_eq!(decompress_all(enc, &out), small_expected, "async 4 KiB roundtrip mismatch for {enc:?}");
     }
 
-    // 2. 32 KiB chunk followed by delayed EOF must offload Enc::finish() on EOF (yielding Poll::Pending after EOF arrives).
+    // 2. 32 KiB chunk followed by delayed EOF must offload Enc::finish() on EOF.
+    // With max_blocking_threads(1), parking a synchronous barrier on the single blocking thread
+    // before sending EOF deterministically proves compress_stream yields Poll::Pending until released.
     let block_32k = Bytes::from({
       let mut v = Vec::with_capacity(32 * 1024);
       while v.len() < 32 * 1024 {
@@ -1057,39 +1047,62 @@ fn single_thread_reactor_offloads_async_4kib_batches_and_32kib_eof_flush() {
     });
     for enc in [CompressionEncoding::Br, CompressionEncoding::Gzip, CompressionEncoding::Deflate] {
       let (tx, mut rx) = mpsc::channel::<Result<Bytes, ServerError>>(1);
-      let eof_sent = Arc::new(AtomicBool::new(false));
-      let eof_flag = Arc::clone(&eof_sent);
-      let payload = block_32k.clone();
-      let mut s = inject_compressed_stream(enc, Box::pin(stream::poll_fn(move |cx| rx.poll_recv(cx)))).await;
-      let producer = tokio::spawn(async move {
-        tx.send(Ok(payload)).await.unwrap();
-        // Yield so the consumer processes the 32 KiB chunk before EOF arrives.
-        for _ in 0..4 {
-          tokio::task::yield_now().await;
-        }
-        eof_flag.store(true, Ordering::Release);
-        drop(tx);
-      });
-      let mut out = Vec::new();
-      let mut eof_pending_polls = 0usize;
-      loop {
-        let item = futures_util::future::poll_fn(|cx| {
-          let p = Pin::new(&mut s).poll_next(cx);
-          if p.is_pending() && eof_sent.load(Ordering::Acquire) {
-            eof_pending_polls += 1;
+      let chunk_taken = Arc::new(AtomicBool::new(false));
+      let waiting_for_eof = Arc::new(AtomicBool::new(false));
+      let chunk_taken_s = Arc::clone(&chunk_taken);
+      let waiting_for_eof_s = Arc::clone(&waiting_for_eof);
+      let mut s = inject_compressed_stream(
+        enc,
+        Box::pin(stream::poll_fn(move |cx| match rx.poll_recv(cx) {
+          Poll::Ready(Some(item)) => {
+            chunk_taken_s.store(true, Ordering::Release);
+            Poll::Ready(Some(item))
           }
-          p
-        })
-        .await;
-        match item {
-          Some(Ok(b)) => out.extend_from_slice(&b),
-          Some(Err(e)) => panic!("32 KiB EOF compression failed for {enc:?}: {e}"),
-          None => break,
-        }
+          Poll::Ready(None) => Poll::Ready(None),
+          Poll::Pending => {
+            if chunk_taken_s.load(Ordering::Acquire) {
+              waiting_for_eof_s.store(true, Ordering::Release);
+            }
+            Poll::Pending
+          }
+        })),
+      )
+      .await;
+
+      tx.send(Ok(block_32k.clone())).await.unwrap();
+      let mut out = Vec::new();
+      while let Some(chunk) = futures_util::future::poll_fn(|cx| match Pin::new(&mut s).poll_next(cx) {
+        Poll::Ready(Some(item)) => Poll::Ready(Some(item)),
+        Poll::Ready(None) => panic!("stream ended unexpectedly before EOF for {enc:?}"),
+        Poll::Pending if waiting_for_eof.load(Ordering::Acquire) => Poll::Ready(None),
+        Poll::Pending => Poll::Pending,
+      })
+      .await
+      {
+        out.extend_from_slice(&chunk.unwrap());
       }
-      producer.await.unwrap();
+
+      // Occupy the sole blocking thread before sending EOF.
+      let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+      let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+      let blocker = tokio::task::spawn_blocking(move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+      });
+      entered_rx.await.unwrap();
+
+      // Send EOF and verify compress_stream yields Poll::Pending while the blocking pool is occupied.
+      drop(tx);
+      let eof_poll = futures_util::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut s).poll_next(cx))).await;
+      assert!(eof_poll.is_pending(), "EOF flush for 32 KiB {enc:?} must yield Poll::Pending while blocking pool is occupied");
+
+      // Release the blocking thread and verify valid compressed EOF output.
+      release_tx.send(()).unwrap();
+      blocker.await.unwrap();
+      while let Some(item) = s.next().await {
+        out.extend_from_slice(&item.unwrap());
+      }
       assert_eq!(decompress_all(enc, &out), block_32k.as_ref(), "32 KiB EOF roundtrip mismatch for {enc:?}");
-      assert!(eof_pending_polls > 0, "EOF flush for 32 KiB {enc:?} must offload via spawn_blocking");
     }
   });
 }
