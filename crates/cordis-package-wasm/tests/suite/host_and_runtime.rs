@@ -1725,14 +1725,26 @@ async fn observer_snapshot_reset_and_handle_health_transitions() {
   assert_eq!(observer.snapshot(), WasmPluginMetricsSnapshot::default());
   assert!(observer.latest_handle().is_some());
 
-  // Polling dispose() once triggers the fiber abort signal synchronously before the async disposer runs.
-  let mut dispose_fut = Box::pin(fiber.dispose());
-  let polled = std::future::poll_fn(|cx| std::task::Poll::Ready(dispose_fut.as_mut().poll(cx))).await;
-  assert!(polled.is_pending(), "expected async disposer to stay pending on first poll");
-  assert_eq!(handle.health(), WasmPluginHealth::Aborted);
+  // Register a LIFO disposer probe on the fiber: fiber.dispose() triggers the abort signal first
+  // (transitioning health to Aborted), then runs disposers in LIFO order before the plugin's async
+  // disposer transitions health to Disposed permanently.
+  let observed_before_plugin_disposer = Arc::new(Mutex::new(None));
+  let observed_slot = Arc::clone(&observed_before_plugin_disposer);
+  let probe_handle = handle.clone();
+  let _probe = fiber
+    .effect(
+      move || {
+        Ok(cordis_core::EffectOutput::sync(move || {
+          *observed_slot.lock().unwrap() = Some(probe_handle.health());
+          Ok(())
+        }))
+      },
+      Some("health-transition-probe"),
+    )
+    .unwrap();
 
-  // Completing async disposal transitions health to Disposed permanently.
-  dispose_fut.await.unwrap();
+  fiber.dispose().await.unwrap();
+  assert_eq!(*observed_before_plugin_disposer.lock().unwrap(), Some(WasmPluginHealth::Aborted));
   assert_eq!(handle.health(), WasmPluginHealth::Disposed);
 }
 

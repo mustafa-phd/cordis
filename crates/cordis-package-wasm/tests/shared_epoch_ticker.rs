@@ -1,9 +1,24 @@
 #![forbid(unsafe_code)]
 #![cfg(all(feature = "host", not(target_arch = "wasm32")))]
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cordis_package_wasm::{WasmPluginLoader, WasmResourceLimits};
+
+async fn wait_until(timeout: Duration, poll_interval: Duration, mut condition: impl FnMut() -> bool) -> bool {
+  tokio::time::timeout(timeout, async {
+    let mut ticker = tokio::time::interval(poll_interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+      ticker.tick().await;
+      if condition() {
+        return;
+      }
+    }
+  })
+  .await
+  .is_ok()
+}
 
 #[tokio::test]
 async fn shared_epoch_ticker_advances_multiple_loaders_without_spawning_per_loader_threads_and_prunes_dropped_engines() {
@@ -20,38 +35,23 @@ async fn shared_epoch_ticker_advances_multiple_loaders_without_spawning_per_load
 
   let tick_handles: Vec<_> = loaders.iter().map(WasmPluginLoader::tick_epoch_weak).collect();
 
-  let deadline = Instant::now() + Duration::from_secs(3);
-  loop {
-    if loaders.iter().all(|l| l.tick_epoch() >= 2) {
-      break;
-    }
-    assert!(Instant::now() < deadline, "timed out waiting for all {loader_count} loaders to advance epochs");
-    tokio::task::yield_now().await;
-  }
+  assert!(wait_until(Duration::from_secs(3), Duration::from_millis(5), || loaders.iter().all(|l| l.tick_epoch() >= 2)).await, "timed out waiting for all {loader_count} loaders to advance epochs");
 
   assert!(tick_handles.iter().all(|w| w.strong_count() >= 2), "expected each active loader to remain registered with the shared epoch ticker");
   drop(loaders);
 
-  let prune_deadline = Instant::now() + Duration::from_secs(3);
-  loop {
-    if tick_handles.iter().all(|w| w.upgrade().is_none()) {
-      break;
-    }
-    let remaining = tick_handles.iter().filter(|w| w.upgrade().is_some()).count();
-    assert!(Instant::now() < prune_deadline, "timed out waiting for dropped engines to be pruned; remaining entries = {remaining}");
-    tokio::task::yield_now().await;
-  }
+  assert!(
+    wait_until(Duration::from_secs(3), Duration::from_millis(5), || tick_handles.iter().all(|w| w.upgrade().is_none())).await,
+    "timed out waiting for dropped engines to be pruned; remaining entries = {}",
+    tick_handles.iter().filter(|w| w.upgrade().is_some()).count()
+  );
 }
 
 #[tokio::test]
 async fn sub_millisecond_epoch_tick_interval_clamps_to_one_millisecond_without_spinning() {
   let loader = WasmPluginLoader::new(WasmResourceLimits { epoch_tick_interval: Some(Duration::from_nanos(1)), ..WasmResourceLimits::default() }).expect("create loader with 1ns interval");
 
-  let deadline = Instant::now() + Duration::from_secs(2);
-  while loader.tick_epoch() < 1 {
-    assert!(Instant::now() < deadline, "timed out waiting for clamped 1ms epoch ticker to advance");
-    tokio::task::yield_now().await;
-  }
+  assert!(wait_until(Duration::from_secs(2), Duration::from_millis(2), || loader.tick_epoch() >= 1).await, "timed out waiting for clamped 1ms epoch ticker to advance");
 
   let start_epoch = loader.tick_epoch();
   tokio::time::sleep(Duration::from_millis(25)).await;
