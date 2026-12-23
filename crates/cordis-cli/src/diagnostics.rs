@@ -782,16 +782,16 @@ pub use native::*;
 /// ML-DSA-65 keygen/signing/verification with zeroization and symlink-safe atomic key
 /// writes, plus WIT contract, JSON Schema, and WASM plugin manifest tooling.
 pub mod integrity {
-  pub const DEFAULT_WIT_VERSION: &str = "0.2.0";
-  pub const SUPPORTED_WIT_VERSIONS: &[&str] = &["0.2.0"];
-  pub const CORDIS_PLUGIN_WIT_V0_2_0: &str = include_str!("../../cordis-package-wasm/wit/v0_2_0/cordis-plugin.wit");
-  pub const CORDIS_PLUGIN_WIT: &str = CORDIS_PLUGIN_WIT_V0_2_0;
+  pub const DEFAULT_WIT_VERSION: &str = "1.0.0";
+  pub const SUPPORTED_WIT_VERSIONS: &[&str] = &["1.0.0"];
+  pub const CORDIS_PLUGIN_WIT_V1_0_0: &str = include_str!("../../cordis-package-wasm/wit/plugin.wit");
+  pub const CORDIS_PLUGIN_WIT: &str = CORDIS_PLUGIN_WIT_V1_0_0;
 
   pub fn resolve_wit_contract(version: &str) -> Result<(&'static str, &'static str), String> {
     let t = version.trim();
     match t.strip_prefix(['v', 'V']).unwrap_or(t) {
-      "0.2.0" | "0.2" => Ok(("0.2.0", CORDIS_PLUGIN_WIT_V0_2_0)),
-      o => Err(format!("unsupported WIT version {o:?} (supported: 0.2.0)")),
+      "1.0.0" | "1.0" => Ok(("1.0.0", CORDIS_PLUGIN_WIT_V1_0_0)),
+      o => Err(format!("unsupported WIT version {o:?} (supported: 1.0.0)")),
     }
   }
 

@@ -1,13 +1,9 @@
-//! Wasmtime Component Model host runtime for Cordis (`cordis:plugin@0.2.0`).
+//! Minimal Wasmtime Component Model byte-bus host runtime for Cordis (`cordis:plugin@1.0.0`).
 
 #![forbid(unsafe_code)]
 
 #[cfg(not(target_arch = "wasm32"))]
-pub mod bridges;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod host;
-#[cfg(all(not(target_arch = "wasm32"), feature = "ntex"))]
-pub use bridges::ntex_http as http;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod loader;
 pub mod manifest;
@@ -43,16 +39,12 @@ pub mod wasm_policy {
 }
 
 pub use abi::*;
-#[cfg(not(target_arch = "wasm32"))]
-pub use bridges::*;
 pub use error::{WasmErrorContext, WasmHostError, WasmLifecycleStage, WasmTrapKind};
 #[cfg(not(target_arch = "wasm32"))]
 pub use host::{
-  CapabilitySource, OutboundHostMatcher, WasmCapabilitySet, WasmEvent, WasmFsScope, WasmRpcCallerContext, WasmRpcContextHandler, WasmRpcHandler, WasmRpcService, WasmStoreState,
-  format_capability_denial, format_capability_denial_with_source,
+  CapabilitySource, OutboundHostMatcher, WasmCapabilitySet, WasmEvent, WasmRpcCallerContext, WasmRpcContextHandler, WasmRpcHandler, WasmRpcService, WasmStoreState, Wire, format_capability_denial,
+  format_capability_denial_with_source,
 };
-#[cfg(all(not(target_arch = "wasm32"), feature = "ntex"))]
-pub use http::{HTTP_ROUTE_EVENT_PREFIX, WasmHttpBridge, WasmHttpErrorHook, wasm_plugin_handler, wasm_route_event_name};
 pub use limits::WasmResourceProfile;
 #[cfg(not(target_arch = "wasm32"))]
 pub use limits::*;

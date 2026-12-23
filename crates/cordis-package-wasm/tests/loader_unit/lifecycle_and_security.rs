@@ -50,7 +50,6 @@ async fn subscribed_event_delivery_reports_errors_and_disposes_cleanly_while_in_
   tokio::time::timeout(Duration::from_secs(5), err_notify.notified()).await.expect("all 4 delivery errors must be observed");
   assert_eq!(observer.error_count(), 4);
   fiber.dispose().await.unwrap();
-  assert!(observer.drop_tracker().all_dropped());
 
   // Part B: Clean fiber disposal while 4 concurrent events are blocked in-flight.
   let ctx2 = Context::new();
@@ -95,7 +94,6 @@ async fn subscribed_event_delivery_reports_errors_and_disposes_cleanly_while_in_
   tokio::time::timeout(Duration::from_secs(5), all_entered.notified()).await.expect("all 4 events must be in-flight concurrently");
 
   tokio::time::timeout(Duration::from_secs(5), fiber2.dispose()).await.expect("disposal must not hang with in-flight deliveries").unwrap();
-  assert!(observer2.drop_tracker().all_dropped());
 }
 
 #[tokio::test]
@@ -118,11 +116,10 @@ async fn loader_module_root_enforces_canonical_containment_in_sync_and_async_com
 
   let manifest = WasmPluginManifest::new("confined-plugin");
 
-  // Valid paths (both absolute and relative to module_root) succeed in sync & async methods.
-  loader.compile_file(&valid_path).expect("sync compile_file inside module_root must succeed");
-  loader.compile_file("plugins/valid.wasm").expect("sync compile_file with relative path inside module_root must succeed");
-  loader.compile_file_with_manifest(&valid_path, &manifest).expect("sync compile_file_with_manifest inside module_root must succeed");
+  // Valid paths (both absolute and relative to module_root) succeed.
   loader.compile_file_async(&valid_path).await.expect("async compile_file_async inside module_root must succeed");
+  loader.compile_file_async("plugins/valid.wasm").await.expect("async compile_file_async with relative path inside module_root must succeed");
+  loader.compile_file_with_manifest_async(&valid_path, &manifest).await.expect("async compile_file_with_manifest_async inside module_root must succeed");
   loader.compile_file_with_manifest_async("plugins/valid.wasm", &manifest).await.expect("async compile_file_with_manifest_async inside module_root must succeed");
 
   // Escaping paths (../ traversal and absolute outside path) fail closed with CapabilityDenied.
@@ -141,12 +138,6 @@ async fn loader_module_root_enforces_canonical_containment_in_sync_and_async_com
   }
 
   for bad_path in &escaping_paths {
-    assert!(matches!(loader.compile_file(bad_path), Err(WasmHostError::CapabilityDenied(_))), "sync compile_file must reject {} with CapabilityDenied", bad_path.display());
-    assert!(
-      matches!(loader.compile_file_with_manifest(bad_path, &manifest), Err(WasmHostError::CapabilityDenied(_))),
-      "sync compile_file_with_manifest must reject {} with CapabilityDenied",
-      bad_path.display()
-    );
     assert!(matches!(loader.compile_file_async(bad_path).await, Err(WasmHostError::CapabilityDenied(_))), "async compile_file_async must reject {} with CapabilityDenied", bad_path.display());
     assert!(
       matches!(loader.compile_file_with_manifest_async(bad_path, &manifest).await, Err(WasmHostError::CapabilityDenied(_))),
@@ -184,29 +175,26 @@ async fn loader_module_root_confines_sidecar_sig_and_preserves_missing_signature
   let wasm_bytes = minimal_component_bytes(19);
   let loader = WasmPluginLoader::with_defaults().unwrap().with_trusted_key(kp.public_key().clone()).with_module_root(&root_dir);
 
-  // 1. Missing .wasm.sig inside module_root must still return MissingSignature (sync & async).
+  // 1. Missing .wasm.sig inside module_root must still return MissingSignature.
   let missing_wasm = root_dir.join("missing.wasm");
   std::fs::write(&missing_wasm, &wasm_bytes).unwrap();
   let missing_manifest = WasmPluginManifest::new("missing");
-  assert!(matches!(loader.compile_file(&missing_wasm), Err(WasmHostError::MissingSignature { .. })));
   assert!(matches!(loader.compile_file_async(&missing_wasm).await, Err(WasmHostError::MissingSignature { .. })));
-  assert!(matches!(loader.compile_file_with_manifest(&missing_wasm, &missing_manifest), Err(WasmHostError::MissingSignature { .. })));
   assert!(matches!(loader.compile_file_with_manifest_async(&missing_wasm, &missing_manifest).await, Err(WasmHostError::MissingSignature { .. })));
 
-  // 2. Valid in-root .wasm.sig succeeds (sync & async).
+  // 2. Valid in-root .wasm.sig succeeds.
   let valid_wasm = root_dir.join("valid.wasm");
   let valid_sig = WasmSignatureEnvelope::sidecar_path_for(&valid_wasm);
   std::fs::write(&valid_wasm, &wasm_bytes).unwrap();
   let valid_env = WasmSignatureEnvelope::sign(kp.secret_key(), &wasm_bytes, Some("valid".to_owned())).unwrap();
   std::fs::write(&valid_sig, valid_env.to_postcard().unwrap()).unwrap();
-  loader.compile_file(&valid_wasm).expect("in-root signed wasm must succeed sync");
   loader.compile_file_async(&valid_wasm).await.expect("in-root signed wasm must succeed async");
 
   #[cfg(unix)]
   {
     use std::os::unix::fs::symlink;
 
-    // 3. Symlinked .wasm.sig escaping module_root -> CapabilityDenied (sync & async).
+    // 3. Symlinked .wasm.sig escaping module_root -> CapabilityDenied.
     let escaped_wasm = root_dir.join("escaped.wasm");
     std::fs::write(&escaped_wasm, &wasm_bytes).unwrap();
     let outside_sig = outside_dir.join("escaped.wasm.sig");
@@ -215,9 +203,7 @@ async fn loader_module_root_confines_sidecar_sig_and_preserves_missing_signature
     symlink(&outside_sig, WasmSignatureEnvelope::sidecar_path_for(&escaped_wasm)).unwrap();
 
     let escaped_manifest = WasmPluginManifest::new("escaped");
-    assert!(matches!(loader.compile_file(&escaped_wasm), Err(WasmHostError::CapabilityDenied(_))));
     assert!(matches!(loader.compile_file_async(&escaped_wasm).await, Err(WasmHostError::CapabilityDenied(_))));
-    assert!(matches!(loader.compile_file_with_manifest(&escaped_wasm, &escaped_manifest), Err(WasmHostError::CapabilityDenied(_))));
     assert!(matches!(loader.compile_file_with_manifest_async(&escaped_wasm, &escaped_manifest).await, Err(WasmHostError::CapabilityDenied(_))));
 
     // 4. Symlinked .wasm.sig inside module_root pointing to non-.wasm.sig target -> CapabilityDenied.
@@ -227,21 +213,18 @@ async fn loader_module_root_confines_sidecar_sig_and_preserves_missing_signature
     let bad_suffix_env = WasmSignatureEnvelope::sign(kp.secret_key(), &wasm_bytes, Some("bad-suffix".to_owned())).unwrap();
     std::fs::write(&raw_target, bad_suffix_env.to_postcard().unwrap()).unwrap();
     symlink(&raw_target, WasmSignatureEnvelope::sidecar_path_for(&bad_suffix_wasm)).unwrap();
-    assert!(matches!(loader.compile_file(&bad_suffix_wasm), Err(WasmHostError::CapabilityDenied(_))));
     assert!(matches!(loader.compile_file_async(&bad_suffix_wasm).await, Err(WasmHostError::CapabilityDenied(_))));
 
     // 5. Symlinked .wasm.sig pointing to module_root itself -> CapabilityDenied.
     let root_link_wasm = root_dir.join("root-link.wasm");
     std::fs::write(&root_link_wasm, &wasm_bytes).unwrap();
     symlink(&root_dir, WasmSignatureEnvelope::sidecar_path_for(&root_link_wasm)).unwrap();
-    assert!(matches!(loader.compile_file(&root_link_wasm), Err(WasmHostError::CapabilityDenied(_))));
     assert!(matches!(loader.compile_file_async(&root_link_wasm).await, Err(WasmHostError::CapabilityDenied(_))));
 
     // 6. Broken symlink .wasm.sig -> CapabilityDenied.
     let broken_link_wasm = root_dir.join("broken-link.wasm");
     std::fs::write(&broken_link_wasm, &wasm_bytes).unwrap();
     symlink(outside_dir.join("nonexistent.wasm.sig"), WasmSignatureEnvelope::sidecar_path_for(&broken_link_wasm)).unwrap();
-    assert!(matches!(loader.compile_file(&broken_link_wasm), Err(WasmHostError::CapabilityDenied(_))));
     assert!(matches!(loader.compile_file_async(&broken_link_wasm).await, Err(WasmHostError::CapabilityDenied(_))));
   }
 }
@@ -262,42 +245,35 @@ async fn single_pass_manifest_verification_propagates_signer_key_id_and_rejects_
 
   let loader = WasmPluginLoader::with_defaults().unwrap().with_trusted_key(kp.public_key().clone());
 
-  // 1. Sync bytes path propagates digest and signer_key_id without duplicate decode.
-  let compiled_sync = loader.compile_bytes_with_manifest(&signed_manifest, &wasm_bytes).unwrap();
-  assert_eq!(compiled_sync.digest(), expected_digest);
-  assert_eq!(compiled_sync.signer_key_id(), Some(expected_key_id));
-
-  // 2. Async bytes path propagates digest and signer_key_id.
+  // 1. Async bytes path propagates digest and signer_key_id.
   let compiled_async = loader.compile_bytes_with_manifest_async(&signed_manifest, wasm_bytes.clone()).await.unwrap();
   assert_eq!(compiled_async.digest(), expected_digest);
   assert_eq!(compiled_async.signer_key_id(), Some(expected_key_id));
 
-  // 3. Sync & async file paths propagate digest and signer_key_id.
+  // 2. Async file paths propagate digest and signer_key_id.
   let dir = crate::common::TempDir::new("single-pass-manifest");
   let wasm_path = dir.join("plugin.wasm");
   std::fs::write(&wasm_path, &wasm_bytes).unwrap();
 
   let file_loader = loader.clone().with_module_root(&dir);
-  let compiled_file_sync = file_loader.compile_file_with_manifest(&wasm_path, &signed_manifest).unwrap();
-  assert_eq!(compiled_file_sync.digest(), expected_digest);
-  assert_eq!(compiled_file_sync.signer_key_id(), Some(expected_key_id));
+  let compiled_file = file_loader.compile_file_with_manifest_async(&wasm_path, &signed_manifest).await.unwrap();
+  assert_eq!(compiled_file.digest(), expected_digest);
+  assert_eq!(compiled_file.signer_key_id(), Some(expected_key_id));
 
   let compiled_file_async = file_loader.compile_file_with_manifest_if_changed_async(&wasm_path, &signed_manifest, None).await.unwrap().expect("must compile when skip_if_digest is None");
   assert_eq!(compiled_file_async.digest(), expected_digest);
   assert_eq!(compiled_file_async.signer_key_id(), Some(expected_key_id));
 
-  // 4. Tampered bytes fail with IntegrityMismatch and record wasm.rejected on ledger.
+  // 3. Tampered bytes fail with IntegrityMismatch and record wasm.rejected on ledger.
   let mut tampered_bytes = wasm_bytes.clone();
   tampered_bytes.push(0x00);
   let ledger_before = loader.ledger_len();
-  assert!(matches!(loader.compile_bytes_with_manifest(&signed_manifest, &tampered_bytes), Err(WasmHostError::IntegrityMismatch { .. })));
-  assert_eq!(loader.ledger_len(), ledger_before + 1);
   assert!(matches!(loader.compile_bytes_with_manifest_async(&signed_manifest, tampered_bytes).await, Err(WasmHostError::IntegrityMismatch { .. })));
-  assert_eq!(loader.ledger_len(), ledger_before + 2);
+  assert_eq!(loader.ledger_len(), ledger_before + 1);
 
-  // 5. Untrusted key fails with IntegrityMismatch and records wasm.rejected.
+  // 4. Untrusted key fails with IntegrityMismatch and records wasm.rejected.
   let untrusted_loader = WasmPluginLoader::with_defaults().unwrap();
-  assert!(matches!(untrusted_loader.compile_bytes_with_manifest(&signed_manifest, &wasm_bytes), Err(WasmHostError::IntegrityMismatch { .. })));
+  assert!(matches!(untrusted_loader.compile_bytes_with_manifest_async(&signed_manifest, wasm_bytes).await, Err(WasmHostError::IntegrityMismatch { .. })));
   assert_eq!(untrusted_loader.ledger_len(), 1);
   assert!(untrusted_loader.verify_ledger().is_ok());
 }
@@ -315,41 +291,28 @@ async fn lazy_module_root_cache_shares_across_clones_does_not_cache_missing_root
   let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_module_root(&missing_root);
   let cloned_loader = loader.clone();
 
-  // 1. Before any load, cache is empty and clones share the same Arc<OnceLock<PathBuf>>.
-  assert!(loader.canonical_module_root().get().is_none());
-  assert!(Arc::ptr_eq(loader.canonical_module_root(), cloned_loader.canonical_module_root()));
-
-  // 2. Missing root fails with CapabilityDenied and MUST NOT cache the error.
+  // 1. Missing root fails with CapabilityDenied and MUST NOT cache the error.
   let plugin_path = missing_root.join("ok.wasm");
-  assert!(matches!(loader.compile_file(&plugin_path), Err(WasmHostError::CapabilityDenied(_))));
-  assert!(loader.canonical_module_root().get().is_none());
+  assert!(matches!(loader.compile_file_async(&plugin_path).await, Err(WasmHostError::CapabilityDenied(_))));
   assert!(matches!(cloned_loader.compile_file_async(&plugin_path).await, Err(WasmHostError::CapabilityDenied(_))));
-  assert!(cloned_loader.canonical_module_root().get().is_none());
 
-  // 3. Creating the root directory later allows retry to succeed and populates the shared cache.
+  // 2. Creating the root directory later allows retry to succeed.
   std::fs::create_dir_all(&missing_root).unwrap();
   std::fs::write(&plugin_path, &wasm_bytes).unwrap();
-  let expected_canonical = std::fs::canonicalize(&missing_root).unwrap();
 
-  loader.compile_file(&plugin_path).unwrap();
-  assert_eq!(loader.canonical_module_root().get(), Some(&expected_canonical));
-  assert_eq!(cloned_loader.canonical_module_root().get(), Some(&expected_canonical));
-
-  // Async load reuses the cached canonical root cleanly.
+  loader.compile_file_async(&plugin_path).await.unwrap();
   cloned_loader.compile_file_async(&plugin_path).await.unwrap();
 
-  // 4. Calling with_module_root resets the cache on the new loader without mutating the original.
+  // 3. Calling with_module_root rebinds the new loader without mutating the original.
   let rebound_loader = loader.clone().with_module_root(&other_root);
-  assert!(rebound_loader.canonical_module_root().get().is_none());
-  assert!(!Arc::ptr_eq(loader.canonical_module_root(), rebound_loader.canonical_module_root()));
-  assert_eq!(loader.canonical_module_root().get(), Some(&expected_canonical));
+  assert_eq!(loader.module_root(), Some(missing_root.as_path()));
+  assert_eq!(rebound_loader.module_root(), Some(other_root.as_path()));
 
   let other_plugin = other_root.join("other.wasm");
   std::fs::write(&other_plugin, &wasm_bytes).unwrap();
   rebound_loader.compile_file_async(&other_plugin).await.unwrap();
-  assert_eq!(rebound_loader.canonical_module_root().get(), Some(&std::fs::canonicalize(&other_root).unwrap()));
 
-  // 5. Symlink escape outside module_root is STILL rejected even after canonical_module_root is cached.
+  // 4. Symlink escape outside module_root is STILL rejected.
   #[cfg(unix)]
   {
     use std::os::unix::fs::symlink;
@@ -359,7 +322,7 @@ async fn lazy_module_root_cache_shares_across_clones_does_not_cache_missing_root
     let escape_link = missing_root.join("escape.wasm");
     symlink(&outside_wasm, &escape_link).unwrap();
 
-    assert!(matches!(loader.compile_file(&escape_link), Err(WasmHostError::CapabilityDenied(_))));
+    assert!(matches!(loader.compile_file_async(&escape_link).await, Err(WasmHostError::CapabilityDenied(_))));
     assert!(matches!(cloned_loader.compile_file_async(&escape_link).await, Err(WasmHostError::CapabilityDenied(_))));
   }
 }

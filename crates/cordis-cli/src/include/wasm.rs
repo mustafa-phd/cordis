@@ -176,11 +176,68 @@ mod native {
     sha256: Option<String>,
   }
 
+  fn json_to_config_value(v: &serde_json::Value) -> ConfigValue {
+    match v {
+      serde_json::Value::Null => ConfigValue::Null,
+      serde_json::Value::Bool(b) => ConfigValue::Bool(*b),
+      serde_json::Value::Number(n) => {
+        if let Some(i) = n.as_i64() {
+          ConfigValue::Int(i)
+        } else {
+          ConfigValue::Float(n.as_f64().unwrap_or(0.0))
+        }
+      }
+      serde_json::Value::String(s) => ConfigValue::String(s.clone()),
+      serde_json::Value::Array(arr) => ConfigValue::Array(arr.iter().map(json_to_config_value).collect()),
+      serde_json::Value::Object(map) => ConfigValue::object(map.iter().map(|(k, v)| (k.clone(), json_to_config_value(v))).collect::<Vec<_>>()),
+    }
+  }
+
+  fn normalize_config_schema_json(val: serde_json::Value) -> serde_json::Value {
+    let serde_json::Value::Object(mut obj) = val else {
+      return val;
+    };
+    let normalize_fields = |fields: serde_json::Map<String, serde_json::Value>| -> serde_json::Value {
+      let mut out = serde_json::Map::with_capacity(fields.len());
+      for (k, v) in fields {
+        let norm = match v {
+          serde_json::Value::String(s) => serde_json::json!({ "type": s }),
+          serde_json::Value::Object(mut spec) => {
+            if let Some(def) = spec.remove("default")
+              && let Ok(cv_json) = serde_json::to_value(json_to_config_value(&def))
+            {
+              spec.insert("default".into(), cv_json);
+            }
+            serde_json::Value::Object(spec)
+          }
+          other => other,
+        };
+        out.insert(k, norm);
+      }
+      serde_json::Value::Object(out)
+    };
+    if let Some(serde_json::Value::Object(fields)) = obj.remove("fields") {
+      obj.insert("fields".into(), normalize_fields(fields));
+      return serde_json::Value::Object(obj);
+    }
+    let strict = obj.remove("strict").filter(serde_json::Value::is_boolean);
+    let mut wrapped = serde_json::Map::new();
+    if let Some(s) = strict {
+      wrapped.insert("strict".into(), s);
+    }
+    wrapped.insert("fields".into(), normalize_fields(obj));
+    serde_json::Value::Object(wrapped)
+  }
+
   fn decl_to_json(entries: &[(String, ConfigValue)]) -> serde_json::Value {
     let mut map = serde_json::Map::with_capacity(entries.len());
     for (k, v) in entries {
       let strip = matches!(k.as_str(), "limits" | "wasi");
-      map.insert(k.clone(), config_value_to_json(v, strip));
+      let mut jv = config_value_to_json(v, strip);
+      if matches!(k.as_str(), "config_schema" | "configSchema") {
+        jv = normalize_config_schema_json(jv);
+      }
+      map.insert(k.clone(), jv);
     }
     serde_json::Value::Object(map)
   }
@@ -484,7 +541,7 @@ mod native {
       let pe = |e| herr("WASM_POLICY_DENIED", e);
       l.resolve_manifest_limits(&manifest).map_err(pe)?;
       l.resolve_manifest_wasi_policy(&manifest).map_err(pe)?;
-      l.resolve_manifest_fs_scope(&manifest).map_err(pe)?;
+      l.resolve_manifest_fs_root(&manifest).map_err(pe)?;
     }
     Ok((path, manifest))
   }
@@ -535,7 +592,7 @@ mod native {
         let compiled = loader.compile_file_with_manifest_async(path, manifest).await.map_err(|e| cerr(format!("WASM_COMPILE_FAILED: {e}")))?;
         let (digest, signer_key_id) = (compiled.digest(), compiled.signer_key_id());
         let wasm_cfg = match (compiled.abi_version(), cur.get("config")) {
-          (WasmPluginAbiVersion::V0_2_0, Some(v)) => WasmPluginConfig::from_entries(lower_config_value_to_entries(v)?),
+          (WasmPluginAbiVersion::V1_0_0, Some(v)) => WasmPluginConfig::from_entries(&lower_config_value_to_entries(v)?).map_err(|e| cerr(format!("WASM_CONFIG_ENCODE_FAILED: {e}")))?,
           _ => WasmPluginConfig::empty(),
         };
         let observer = WasmPluginObserver::new();

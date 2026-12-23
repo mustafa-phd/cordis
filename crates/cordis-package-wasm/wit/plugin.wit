@@ -1,0 +1,41 @@
+package cordis:plugin@1.0.0;
+
+/// What a plugin may ask of the host.
+interface host {
+    enum level { trace, debug, info, warn, error }
+
+    /// Write a structured log message to the host log sink.
+    log: func(level: level, message: string);
+
+    /// Receive a topic through `guest.on-event`.
+    subscribe: func(topic: string) -> result<_, string>;
+
+    /// Publish to a topic. Returns how many subscribers it reached.
+    emit: func(topic: string, payload: list<u8>) -> u32;
+
+    /// Answer calls to a service through `guest.on-call`.
+    provide: func(service: string) -> result<_, string>;
+
+    /// Call a service of another plugin or the host.
+    call: func(service: string, method: string, payload: list<u8>) -> result<list<u8>, string>;
+}
+
+/// What a plugin implements.
+interface guest {
+    /// Start. The config is postcard-encoded bytes from the host plan.
+    apply: func(config: list<u8>) -> result<_, string>;
+
+    /// Handle an event delivered on a subscribed topic.
+    on-event: func(topic: string, payload: list<u8>) -> result<_, string>;
+
+    /// Handle an RPC call to a service provided by this plugin.
+    on-call: func(service: string, method: string, payload: list<u8>) -> result<list<u8>, string>;
+
+    /// Called before the instance is dropped.
+    dispose: func();
+}
+
+world plugin {
+    import host;
+    export guest;
+}

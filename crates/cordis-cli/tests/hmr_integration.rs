@@ -25,8 +25,8 @@ fn test_loader() -> WasmPluginLoader {
   WasmPluginLoader::with_defaults().expect("create WasmPluginLoader").with_trust_policy(WasmTrustPolicy::AllowUnsigned)
 }
 
-fn load_comp(loader: &WasmPluginLoader, path: &Path, man: &WasmPluginManifest, obs: Option<WasmPluginObserver>) -> Component {
-  let compiled = loader.compile_file_with_manifest(path, man).expect("compile wasm");
+async fn load_comp(loader: &WasmPluginLoader, path: &Path, man: &WasmPluginManifest, obs: Option<WasmPluginObserver>) -> Component {
+  let compiled = loader.compile_file_with_manifest_async(path, man).await.expect("compile wasm");
   loader.into_component_with_manifest(compiled, man, obs).expect("into_component")
 }
 
@@ -95,17 +95,17 @@ async fn wasm_reload_compile_failure_and_settle_rollback() {
   let man = WasmPluginManifest::new("counter");
 
   // Forbidden native extensions & non-.wasm paths are rejected on register.
-  let dummy_comp = load_comp(&loader, &wasm_path, &man, None);
+  let dummy_comp = load_comp(&loader, &wasm_path, &man, None).await;
   assert!(matches!(hmr.register(dir.path().join("bad.so"), dummy_comp.clone(), man.clone(), None), Err(HmrError::ForbiddenNativeExtension(_))));
   assert!(matches!(hmr.register(dir.path().join("bad.js"), dummy_comp, man.clone(), None), Err(HmrError::Invalid(_))));
 
   // Register real plugin with observer and boot fiber.
   let obs1 = WasmPluginObserver::new();
-  let comp1 = load_comp(&loader, &wasm_path, &man, Some(obs1.clone()));
+  let comp1 = load_comp(&loader, &wasm_path, &man, Some(obs1.clone())).await;
   hmr.register(&wasm_path, comp1.clone(), man, Some(obs1)).unwrap();
   mount_comp(&ctx, comp1.clone()).await;
   assert_eq!(hmr.get_component(&wasm_path).unwrap().id(), comp1.id());
-  let init1 = hmr.latest_observer(&wasm_path).unwrap().latest_handle().unwrap().decode_init_output::<PluginVersion>().unwrap();
+  let init1 = hmr.latest_observer(&wasm_path).unwrap().latest_handle().unwrap().call_service_typed::<(), PluginVersion>("meta", "version", &()).await.unwrap();
   assert_eq!(init1.build, 1);
 
   // 1. Live reload to v2 succeeds and updates component + observer.
@@ -121,7 +121,7 @@ async fn wasm_reload_compile_failure_and_settle_rollback() {
   ));
   let comp2 = hmr.get_component(&wasm_path).unwrap();
   assert_ne!(comp2.id(), comp1.id());
-  let init2 = hmr.latest_observer(&wasm_path).unwrap().latest_handle().unwrap().decode_init_output::<PluginVersion>().unwrap();
+  let init2 = hmr.latest_observer(&wasm_path).unwrap().latest_handle().unwrap().call_service_typed::<(), PluginVersion>("meta", "version", &()).await.unwrap();
   assert_eq!(init2.build, 2);
 
   // 2. Corrupt bytes fail in Compile phase and keep comp2 active.
@@ -185,7 +185,7 @@ async fn watch_dir_debounces_wasm_digest_skip_and_css_updates() {
   let loader = test_loader();
   let hmr = WasmHmr::new(ctx.clone(), loader.clone(), HmrConfig { debounce: Duration::from_millis(30), ..Default::default() });
   let man = WasmPluginManifest::new("watched");
-  let comp = load_comp(&loader, &wasm_path, &man, None);
+  let comp = load_comp(&loader, &wasm_path, &man, None).await;
   hmr.register(&wasm_path, comp.clone(), man, None).unwrap();
   mount_comp(&ctx, comp).await;
 
@@ -299,7 +299,7 @@ async fn http_control_security_auth_client_js_reload_and_sse() {
   let loader = test_loader();
   let hmr = WasmHmr::with_defaults(ctx.clone(), loader.clone());
   let man = WasmPluginManifest::new("svc");
-  let comp = load_comp(&loader, &wasm_path, &man, None);
+  let comp = load_comp(&loader, &wasm_path, &man, None).await;
   hmr.register(&wasm_path, comp.clone(), man, None).unwrap();
   mount_comp(&ctx, comp).await;
 
@@ -445,7 +445,7 @@ async fn configure_ntex_mounts_routes_in_real_app() {
   let loader = test_loader();
   let hmr = WasmHmr::with_defaults(ctx.clone(), loader.clone());
   let man = WasmPluginManifest::new("app");
-  let comp = load_comp(&loader, &wasm_path, &man, None);
+  let comp = load_comp(&loader, &wasm_path, &man, None).await;
   hmr.register(&wasm_path, comp.clone(), man, None).unwrap();
   mount_comp(&ctx, comp).await;
 
@@ -493,7 +493,7 @@ async fn http_auth_headers_cookies_and_reload_status_codes() {
   let loader = test_loader();
   let hmr = WasmHmr::with_defaults(ctx.clone(), loader.clone());
   let man = WasmPluginManifest::new("auth");
-  let comp = load_comp(&loader, &wasm_path, &man, None);
+  let comp = load_comp(&loader, &wasm_path, &man, None).await;
   hmr.register(&wasm_path, comp.clone(), man, None).unwrap();
   mount_comp(&ctx, comp).await;
 
@@ -640,7 +640,7 @@ async fn signed_ml_dsa_65_reload_strict_and_tamper_rejection() {
   let hmr = WasmHmr::new(ctx.clone(), loader.clone(), HmrConfig { debounce: Duration::from_millis(30), ..Default::default() });
   let man = WasmPluginManifest::new("signed");
   let obs1 = WasmPluginObserver::new();
-  let compiled1 = loader.compile_file(&wasm_path).expect("compile signed wasm");
+  let compiled1 = loader.compile_file_async(&wasm_path).await.expect("compile signed wasm");
   let comp1 = loader.into_component_with_manifest(compiled1, &man, Some(obs1.clone())).expect("into_component");
   hmr.register(&wasm_path, comp1.clone(), man, Some(obs1)).unwrap();
   mount_comp(&ctx, comp1.clone()).await;
@@ -752,7 +752,7 @@ async fn watcher_non_file_skip_custom_event_limits_concurrency_and_burst_debounc
   let loader = test_loader();
   let hmr = WasmHmr::new(ctx.clone(), loader.clone(), HmrConfig { debounce: Duration::from_millis(80), ..Default::default() });
   let man = WasmPluginManifest::new("conc");
-  let comp = load_comp(&loader, &wasm_path, &man, None);
+  let comp = load_comp(&loader, &wasm_path, &man, None).await;
   hmr.register(&wasm_path, comp.clone(), man, None).unwrap();
   mount_comp(&ctx, comp).await;
 
@@ -847,7 +847,7 @@ async fn wasm_hmr_continuous_writes_reload_within_max_wait() {
   let loader = test_loader();
   let hmr = WasmHmr::new(ctx.clone(), loader.clone(), HmrConfig { debounce: Duration::from_millis(160), max_wait: Duration::from_millis(320), ..Default::default() });
   let man = WasmPluginManifest::new("starve-test");
-  let comp = load_comp(&loader, &wasm_path, &man, None);
+  let comp = load_comp(&loader, &wasm_path, &man, None).await;
   hmr.register(&wasm_path, comp.clone(), man, None).unwrap();
   mount_comp(&ctx, comp).await;
 
@@ -910,7 +910,7 @@ async fn wasm_hmr_burst_overflow_recovers_with_full_reload_and_plugin_sweep() {
   let loader = test_loader();
   let hmr = WasmHmr::new(ctx.clone(), loader.clone(), HmrConfig { debounce: Duration::from_millis(80), max_wait: Duration::from_millis(250), max_pending: 2, channel_capacity: 4 });
   let man = WasmPluginManifest::new("overflow-test");
-  let comp = load_comp(&loader, &wasm_path, &man, None);
+  let comp = load_comp(&loader, &wasm_path, &man, None).await;
   hmr.register(&wasm_path, comp.clone(), man, None).unwrap();
   mount_comp(&ctx, comp).await;
 
@@ -975,7 +975,7 @@ async fn wasm_sig_sidecar_change_or_removal_forces_reverification_with_unchanged
   let hmr = WasmHmr::new(ctx.clone(), loader.clone(), HmrConfig { debounce: Duration::from_millis(30), ..Default::default() });
   let man = WasmPluginManifest::new("plugin");
   let obs = WasmPluginObserver::new();
-  let compiled = loader.compile_file(&wasm_path).expect("compile signed wasm");
+  let compiled = loader.compile_file_async(&wasm_path).await.expect("compile signed wasm");
   let comp = loader.into_component_with_manifest(compiled, &man, Some(obs.clone())).expect("into_component");
   hmr.register(&wasm_path, comp.clone(), man, Some(obs)).unwrap();
   mount_comp(&ctx, comp).await;
@@ -1067,7 +1067,7 @@ async fn strict_hmr_reload_enforces_manifest_policy_overrides_digests_and_manife
   let ctx = Context::new();
   let hmr = WasmHmr::new(ctx.clone(), strict_loader.clone(), HmrConfig { debounce: Duration::from_millis(30), ..Default::default() });
   let obs = WasmPluginObserver::new();
-  let comp1 = load_comp(&strict_loader, &renamed_path, &renamed_man, Some(obs.clone()));
+  let comp1 = load_comp(&strict_loader, &renamed_path, &renamed_man, Some(obs.clone())).await;
   hmr.register(&renamed_path, comp1.clone(), renamed_man, Some(obs)).unwrap();
   mount_comp(&ctx, comp1.clone()).await;
 
@@ -1087,7 +1087,7 @@ async fn strict_hmr_reload_enforces_manifest_policy_overrides_digests_and_manife
     ),
     "strict reload with manifest.name != filename must succeed, got: {reloaded:?}"
   );
-  let init2 = hmr.latest_observer(&renamed_path).unwrap().latest_handle().unwrap().decode_init_output::<PluginVersion>().unwrap();
+  let init2 = hmr.latest_observer(&renamed_path).unwrap().latest_handle().unwrap().call_service_typed::<(), PluginVersion>("meta", "version", &()).await.unwrap();
   assert_eq!(init2.build, 2);
 
   // Unchanged digest via watcher must still yield ReloadEvent::Skipped in Strict mode.
@@ -1120,7 +1120,7 @@ async fn strict_hmr_reload_enforces_manifest_policy_overrides_digests_and_manife
   std::fs::write(&override_sig_path, &override_sig).unwrap();
 
   let override_man = WasmPluginManifest::new("override_plugin").with_allowed_env(["CORDIS_DEMO"]);
-  let override_comp = load_comp(&permissive_loader, &override_path, &override_man, None);
+  let override_comp = load_comp(&permissive_loader, &override_path, &override_man, None).await;
   hmr.register(&override_path, override_comp.clone(), override_man, None).unwrap();
   mount_comp(&ctx, override_comp.clone()).await;
 
@@ -1139,7 +1139,7 @@ async fn strict_hmr_reload_enforces_manifest_policy_overrides_digests_and_manife
   std::fs::write(&blake3_sig_path, &blake3_sig_v1).unwrap();
 
   let blake3_man = WasmPluginManifest::new("pinned_blake3").with_expected_blake3(blake3_hash(&v1_bytes).to_hex());
-  let blake3_comp = load_comp(&strict_loader, &blake3_path, &blake3_man, None);
+  let blake3_comp = load_comp(&strict_loader, &blake3_path, &blake3_man, None).await;
   hmr.register(&blake3_path, blake3_comp.clone(), blake3_man, None).unwrap();
   mount_comp(&ctx, blake3_comp.clone()).await;
 
@@ -1159,7 +1159,7 @@ async fn strict_hmr_reload_enforces_manifest_policy_overrides_digests_and_manife
   std::fs::write(&sha_sig_path, &sha_sig).unwrap();
 
   let wrong_sha_man = WasmPluginManifest::new("pinned_sha256").with_expected_sha256("0".repeat(64));
-  let sha_comp = load_comp(&strict_loader, &sha_path, &WasmPluginManifest::new("pinned_sha256"), None);
+  let sha_comp = load_comp(&strict_loader, &sha_path, &WasmPluginManifest::new("pinned_sha256"), None).await;
   hmr.register(&sha_path, sha_comp.clone(), wrong_sha_man, None).unwrap();
   mount_comp(&ctx, sha_comp.clone()).await;
 

@@ -1,4 +1,5 @@
 use alloc::string::String;
+use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
 /// Entry type mirroring `cordis_fs::EntryType` with identical `postcard` wire layout.
@@ -108,4 +109,48 @@ pub struct RenameRequest {
   pub from: String,
   /// Destination virtual path.
   pub to: String,
+}
+
+/// Request payload for reading a virtual file (`fs::read_file`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadFileRequest {
+  /// Sandbox-relative virtual path.
+  pub path: String,
+}
+
+/// Response payload for reading a virtual file (`fs::read_file`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadFileResponse {
+  /// Raw file bytes.
+  pub data: Vec<u8>,
+}
+
+/// Request payload for writing a virtual file (`fs::write_file`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteFileRequest {
+  /// Sandbox-relative virtual path.
+  pub path: String,
+  /// Raw file bytes to write.
+  pub data: Vec<u8>,
+}
+
+/// Request payload for querying file metadata (`fs::stat`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatRequest {
+  /// Sandbox-relative virtual path.
+  pub path: String,
+}
+
+/// Request payload for listing a virtual directory (`fs::read_dir`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadDirRequest {
+  /// Sandbox-relative virtual directory path.
+  pub path: String,
+}
+
+/// Response payload for listing a virtual directory (`fs::read_dir`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadDirResponse {
+  /// Directory entries.
+  pub entries: Vec<DirEntry>,
 }

@@ -73,8 +73,8 @@ fn scaffolds_rust_app_default_and_wasm_plugin_offline() {
   assert!(cargo2.contains("overflow-checks = true"));
   assert!(!cargo2.contains("regex"));
   assert!(lib2.contains("#![forbid(unsafe_code)]"));
-  assert!(lib2.contains("CordisPluginV2"));
-  assert!(lib2.contains("export_plugin_v2!"));
+  assert!(lib2.contains("CordisPlugin"));
+  assert!(lib2.contains("export_plugin!"));
   assert!(lib2.contains("postcard::from_bytes"));
   assert!(lib2.contains("my-plugin"));
   assert!(r2.cwd.join("my-plugin/tests/plugin_tests.rs").is_file());
@@ -137,7 +137,7 @@ fn public_helpers_and_postcard_round_trip() {
 
 #[test]
 fn scaffolds_all_non_rust_wasm_language_templates_with_exact_wit_parity() {
-  let canonical_wit = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../cordis-package-wasm/wit/v0_2_0/cordis-plugin.wit")).expect("read canonical v0.2.0 cordis-plugin.wit");
+  let canonical_wit = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../cordis-package-wasm/wit/plugin.wit")).expect("read canonical v1.0.0 plugin.wit");
 
   let cases: &[(&str, &str, &str, &str, &str)] = &[
     ("wasm-plugin-c", "my-c-plugin", "src/plugin.c", "c", "standard"),
@@ -162,8 +162,8 @@ fn scaffolds_all_non_rust_wasm_language_templates_with_exact_wit_parity() {
     assert_eq!(res.code, 0, "scaffold {template} failed: {}", res.output);
 
     let wit = std::fs::read_to_string(res.cwd.join(project).join("wit/cordis-plugin.wit")).expect("read scaffolded wit/cordis-plugin.wit");
-    assert_eq!(wit, canonical_wit, "template {template} wit/cordis-plugin.wit must match canonical v0.2.0 host WIT");
-    assert!(wit.contains("package cordis:plugin@0.2.0;"));
+    assert_eq!(wit, canonical_wit, "template {template} wit/cordis-plugin.wit must match canonical v1.0.0 host WIT");
+    assert!(wit.contains("package cordis:plugin@1.0.0;"));
 
     let guest_src = std::fs::read_to_string(res.cwd.join(project).join(guest_file)).expect("read scaffolded guest source");
     assert!(guest_src.contains(project));

@@ -4,14 +4,13 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cordis_integrity::MlDsa65Keypair;
-use cordis_logger::{LogValue, LoggerLevel, LoggerService, LoggerType};
 use cordis_package_wasm::limits::{DEFAULT_DISK_CACHE_CLEANUP_INTERVAL, DEFAULT_DISK_CACHE_FILES_TOTAL_SIZE_SOFT_LIMIT, WasmDiskCacheConfig};
-use cordis_package_wasm::{WasmHostError, WasmPluginLoader, WasmResourceLimits, WasmSignatureEnvelope, WasmTrustPolicy, WasmTrustStore, encode_postcard};
+use cordis_package_wasm::{WasmHostError, WasmLogLevel, WasmLogSink, WasmPluginLoader, WasmResourceLimits, WasmSignatureEnvelope, WasmTrustPolicy, WasmTrustStore, encode_postcard};
 use serde::{Deserialize, Serialize};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -101,18 +100,29 @@ fn collect_files_recursively(root: &Path) -> Vec<PathBuf> {
   files
 }
 
+type CapturedLogs = Arc<Mutex<Vec<(String, WasmLogLevel, String)>>>;
+
+fn capture_sink() -> (WasmLogSink, CapturedLogs) {
+  let entries = Arc::new(Mutex::new(Vec::new()));
+  let entries_clone = Arc::clone(&entries);
+  let sink: WasmLogSink = Arc::new(move |plugin: &str, level: WasmLogLevel, msg: &str| {
+    entries_clone.lock().unwrap().push((plugin.to_owned(), level, msg.to_owned()));
+  });
+  (sink, entries)
+}
+
 #[tokio::test]
-async fn cold_start_disk_cache_reuse_sync_and_async() {
+async fn cold_start_disk_cache_reuse_async() {
   let cache_dir = TempDir::new("cold-start");
   let wasm_v1 = build_plugin(1);
   let wasm_v2 = build_plugin(2);
 
-  // 1. First loader populates the disk cache synchronously.
+  // 1. First loader populates the disk cache.
   let loader1 = WasmPluginLoader::with_defaults().unwrap().with_disk_cache_dir(cache_dir.path()).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
   assert!(loader1.is_disk_cache_active());
   assert!(loader1.disk_cache_dir().is_some());
 
-  let compiled1 = loader1.compile_bytes("cached-v1", &wasm_v1).unwrap();
+  let compiled1 = loader1.compile_bytes_async("cached-v1", wasm_v1.clone()).await.unwrap();
   assert_eq!(loader1.cached_component_count(), 1);
   assert!(loader1.disk_cache_misses() >= 1, "expected initial cold compile to miss disk cache");
 
@@ -121,38 +131,28 @@ async fn cold_start_disk_cache_reuse_sync_and_async() {
   drop(compiled1);
   drop(loader1);
 
-  // 2. Second cold loader (empty in-memory LRU) reloads synchronously from disk cache.
+  // 2. Second cold loader (empty in-memory LRU) reloads from disk cache AND populates v2.
   let loader2 = WasmPluginLoader::with_defaults().unwrap().with_disk_cache_dir(cache_dir.path()).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
   assert_eq!(loader2.cached_component_count(), 0);
 
-  let compiled2 = loader2.compile_bytes("cached-v1", &wasm_v1).unwrap();
-  assert_eq!(compiled2.name(), "cached-v1");
-  assert!(loader2.disk_cache_hits() >= 1, "expected second cold loader sync compile to hit disk cache");
+  let compiled2_v1 = loader2.compile_bytes_async("cached-v1", wasm_v1).await.unwrap();
+  assert_eq!(compiled2_v1.name(), "cached-v1");
+  assert!(loader2.disk_cache_hits() >= 1, "expected second cold loader compile to hit disk cache");
   assert_eq!(loader2.disk_cache_misses(), 0, "expected zero disk cache misses on identical component reload");
-  drop(compiled2);
+
+  let compiled2_v2 = loader2.compile_bytes_async("cached-v2", wasm_v2.clone()).await.unwrap();
+  assert_eq!(compiled2_v2.name(), "cached-v2");
+  assert!(loader2.disk_cache_misses() >= 1);
+  drop(compiled2_v1);
+  drop(compiled2_v2);
   drop(loader2);
 
-  // 3. Third cold loader reloads asynchronously from disk cache AND populates a second component asynchronously.
+  // 3. Third cold loader hits disk cache for v2.
   let loader3 = WasmPluginLoader::with_defaults().unwrap().with_disk_cache_dir(cache_dir.path()).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
-
-  let compiled3_v1 = loader3.compile_bytes_async("cached-v1", wasm_v1.clone()).await.unwrap();
-  assert_eq!(compiled3_v1.name(), "cached-v1");
-  assert!(loader3.disk_cache_hits() >= 1, "expected third cold loader async compile to hit disk cache");
-  assert_eq!(loader3.disk_cache_misses(), 0);
-
-  let compiled3_v2 = loader3.compile_bytes_async("cached-v2", wasm_v2.clone()).await.unwrap();
+  let compiled3_v2 = loader3.compile_bytes_async("cached-v2", wasm_v2).await.unwrap();
   assert_eq!(compiled3_v2.name(), "cached-v2");
-  assert!(loader3.disk_cache_misses() >= 1);
-  drop(compiled3_v1);
-  drop(compiled3_v2);
-  drop(loader3);
-
-  // 4. Fourth cold loader hits the disk cache asynchronously for the async-populated component.
-  let loader4 = WasmPluginLoader::with_defaults().unwrap().with_disk_cache_dir(cache_dir.path()).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
-  let compiled4_v2 = loader4.compile_bytes_async("cached-v2", wasm_v2).await.unwrap();
-  assert_eq!(compiled4_v2.name(), "cached-v2");
-  assert!(loader4.disk_cache_hits() >= 1);
-  assert_eq!(loader4.disk_cache_misses(), 0);
+  assert!(loader3.disk_cache_hits() >= 1);
+  assert_eq!(loader3.disk_cache_misses(), 0);
 }
 
 #[tokio::test]
@@ -160,7 +160,6 @@ async fn limits_change_and_corrupted_cache_files_recover_safely() {
   let cache_dir = TempDir::new("limits-and-corrupt");
   let wasm_bytes = build_plugin(7);
 
-  // 1. Populate cache with default pooling allocator and 512 KiB stack.
   let loader1 = WasmPluginLoader::new(WasmResourceLimits {
     enable_pooling_allocator: true,
     max_wasm_stack_bytes: 512 * 1024,
@@ -170,12 +169,10 @@ async fn limits_change_and_corrupted_cache_files_recover_safely() {
   .unwrap()
   .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
 
-  let _ = loader1.compile_bytes("limits-plugin", &wasm_bytes).unwrap();
-  let initial_files = collect_files_recursively(cache_dir.path());
-  assert!(!initial_files.is_empty());
+  let _ = loader1.compile_bytes_async("limits-plugin", wasm_bytes.clone()).await.unwrap();
+  assert!(!collect_files_recursively(cache_dir.path()).is_empty());
   drop(loader1);
 
-  // 2. Change WasmResourceLimits (disable pooling allocator and raise stack limit).
   let loader2 = WasmPluginLoader::new(WasmResourceLimits {
     enable_pooling_allocator: false,
     max_wasm_stack_bytes: 1024 * 1024,
@@ -190,55 +187,42 @@ async fn limits_change_and_corrupted_cache_files_recover_safely() {
   drop(compiled2);
   drop(loader2);
 
-  // 3. Corrupt every cached file on disk with invalid garbage bytes.
   let files_to_corrupt = collect_files_recursively(cache_dir.path());
   assert!(!files_to_corrupt.is_empty());
   for file in &files_to_corrupt {
     std::fs::write(file, b"CORRUPTED_WASMTIME_DISK_CACHE_PAYLOAD_INVALID").unwrap();
   }
 
-  // 4. New loader pointing at the corrupted cache directory safely recompiles without crashing.
   let loader3 = WasmPluginLoader::with_defaults().unwrap().with_disk_cache_dir(cache_dir.path()).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
-  let compiled3 = loader3.compile_bytes("limits-plugin", &wasm_bytes).unwrap();
+  let compiled3 = loader3.compile_bytes_async("limits-plugin", wasm_bytes).await.unwrap();
   assert_eq!(compiled3.name(), "limits-plugin");
 }
 
-#[test]
-fn graceful_fallback_on_invalid_cache_path_logs_structured_warning() {
+#[tokio::test]
+async fn graceful_fallback_on_invalid_cache_path_logs_warning() {
   let dir = TempDir::new("fallback");
-  // A regular file path cannot be used as a cache directory (fails create_dir_all on all platforms/UIDs).
   let invalid_cache_path = dir.path().join("not-a-directory");
   std::fs::write(&invalid_cache_path, b"blocking-file").unwrap();
 
   let wasm_bytes = build_plugin(11);
 
-  // 1. Immediate structured warning via new_with_logger when fallback_to_memory = true.
-  let logger = Arc::new(LoggerService::new());
+  let (sink, entries) = capture_sink();
   let limits_fallback = WasmResourceLimits { disk_cache: Some(WasmDiskCacheConfig::with_directory(&invalid_cache_path).fallback_to_memory(true)), ..WasmResourceLimits::default() };
-  let loader = WasmPluginLoader::new_with_logger(limits_fallback.clone(), Arc::clone(&logger)).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let loader = WasmPluginLoader::new(limits_fallback).unwrap().with_log_sink(sink).with_trust_policy(WasmTrustPolicy::AllowUnsigned);
   assert!(!loader.is_disk_cache_active(), "disk cache should be inactive after fallback");
 
-  let messages = logger.buffer_snapshot();
-  let warn_msg = messages.iter().find(|msg| msg.name.as_ref() == "wasm.disk_cache").expect("expected structured warning message from wasm.disk_cache");
-  assert_eq!(warn_msg.kind, LoggerType::Warn);
-  assert_eq!(warn_msg.level, LoggerLevel::Warn.as_u8());
-  assert_eq!(warn_msg.bindings.get("fallback"), Some(&LogValue::String("memory_only".to_owned())));
-  assert!(warn_msg.bindings.contains_key("directory"));
-  assert!(warn_msg.bindings.contains_key("error"));
+  {
+    let logs = entries.lock().unwrap();
+    assert!(
+      logs.iter().any(|(name, level, msg)| name == "wasm.disk_cache" && *level == WasmLogLevel::Warn && msg.contains("memory-only")),
+      "expected deferred disk cache fallback warning, got: {logs:?}"
+    );
+  }
 
-  // Compilation still works cleanly via in-memory ComponentLruCache.
-  let compiled = loader.compile_bytes("fallback-plugin", &wasm_bytes).unwrap();
+  let compiled = loader.compile_bytes_async("fallback-plugin", wasm_bytes).await.unwrap();
   assert_eq!(compiled.name(), "fallback-plugin");
   assert_eq!(loader.cached_component_count(), 1);
 
-  // 2. Deferred structured warning when .with_logger(...) is attached after WasmPluginLoader::new.
-  let logger_deferred = Arc::new(LoggerService::new());
-  let loader_deferred = WasmPluginLoader::new(limits_fallback).unwrap().with_logger(Arc::clone(&logger_deferred));
-  assert!(!loader_deferred.is_disk_cache_active());
-  let deferred_msgs = logger_deferred.buffer_snapshot();
-  assert!(deferred_msgs.iter().any(|msg| msg.name.as_ref() == "wasm.disk_cache" && msg.kind == LoggerType::Warn), "expected deferred disk cache fallback warning after attaching logger");
-
-  // 3. With fallback_to_memory = false, loader creation fails with WasmHostError::Wasmtime.
   let limits_strict = WasmResourceLimits { disk_cache: Some(WasmDiskCacheConfig::with_directory(&invalid_cache_path).fallback_to_memory(false)), ..WasmResourceLimits::default() };
   let err = WasmPluginLoader::new(limits_strict).err().unwrap();
   assert!(matches!(err, WasmHostError::Wasmtime(_)), "expected WasmHostError::Wasmtime when fallback_to_memory is false, got: {err:?}");
@@ -262,16 +246,11 @@ async fn strict_trust_policy_rejects_unsigned_and_tampered_before_disk_cache() {
   assert_eq!(loader1.trust_policy(), WasmTrustPolicy::Strict);
   assert!(loader1.is_disk_cache_active());
 
-  // 1. Unsigned bytes rejected before hitting Wasmtime disk cache.
-  let err = loader1.compile_bytes("strict-cached", &wasm_bytes).err().unwrap();
+  let err = loader1.compile_bytes_async("strict-cached", wasm_bytes.clone()).await.err().unwrap();
   assert!(matches!(err, WasmHostError::UnsignedPluginRejected { .. }));
   assert_eq!(loader1.disk_cache_hits(), 0);
   assert_eq!(loader1.disk_cache_misses(), 0);
   assert!(collect_files_recursively(cache_dir.path()).is_empty(), "unsigned component must never touch Wasmtime disk cache");
-
-  // 2. Tampered signed bytes rejected (sync and async) before hitting Wasmtime disk cache.
-  let err = loader1.compile_signed_bytes("strict-cached", &tampered_bytes, &envelope).err().unwrap();
-  assert!(matches!(err, WasmHostError::DigestMismatch { .. }));
 
   let err = loader1.compile_signed_bytes_async("strict-cached", tampered_bytes, envelope.clone()).await.err().unwrap();
   assert!(matches!(err, WasmHostError::DigestMismatch { .. }));
@@ -279,15 +258,13 @@ async fn strict_trust_policy_rejects_unsigned_and_tampered_before_disk_cache() {
   assert_eq!(loader1.disk_cache_misses(), 0);
   assert!(collect_files_recursively(cache_dir.path()).is_empty(), "tampered component must never touch Wasmtime disk cache");
 
-  // 3. Valid signed component succeeds and populates disk cache.
-  let compiled1 = loader1.compile_signed_bytes("strict-cached", &wasm_bytes, &envelope).unwrap();
+  let compiled1 = loader1.compile_signed_bytes_async("strict-cached", wasm_bytes.clone(), envelope.clone()).await.unwrap();
   assert_eq!(compiled1.name(), "strict-cached");
   assert!(loader1.disk_cache_misses() >= 1);
   assert!(!collect_files_recursively(cache_dir.path()).is_empty());
   drop(compiled1);
   drop(loader1);
 
-  // 4. Cold-start reload with valid signature hits disk cache asynchronously.
   let loader2 = WasmPluginLoader::with_defaults().unwrap().with_trust_store(trust_store).with_disk_cache_dir(cache_dir.path()).unwrap();
   let compiled2 = loader2.compile_signed_bytes_async("strict-cached", wasm_bytes, envelope).await.unwrap();
   assert_eq!(compiled2.name(), "strict-cached");
@@ -315,7 +292,6 @@ fn disk_cache_config_defaults_disable_and_clamping() {
   assert!(!toggled_off.is_disk_cache_active());
   assert!(toggled_off.disk_cache_config().is_none());
 
-  // Host ceiling disk_cache is preserved by clamp_to (manifests cannot alter it).
   let host_limits = WasmResourceLimits { disk_cache: Some(WasmDiskCacheConfig::with_directory(cache_dir.path())), ..WasmResourceLimits::default() };
   let manifest_limits = WasmResourceLimits { disk_cache: None, ..WasmResourceLimits::default() };
   let clamped = manifest_limits.clamp_to(&host_limits);
@@ -353,25 +329,16 @@ fn symlink_cache_directory_is_rejected() {
   let symlink_dir = parent.path().join("cache-link");
   symlink(&target_dir, &symlink_dir).unwrap();
 
-  // 1. fallback_to_memory = true logs structured warning and disables disk cache.
-  let logger = Arc::new(LoggerService::new());
-  let loader = WasmPluginLoader::new_with_logger(
-    WasmResourceLimits { disk_cache: Some(WasmDiskCacheConfig::with_directory(&symlink_dir).fallback_to_memory(true)), ..WasmResourceLimits::default() },
-    Arc::clone(&logger),
-  )
-  .unwrap();
+  let (sink, entries) = capture_sink();
+  let loader = WasmPluginLoader::new(WasmResourceLimits { disk_cache: Some(WasmDiskCacheConfig::with_directory(&symlink_dir).fallback_to_memory(true)), ..WasmResourceLimits::default() })
+    .unwrap()
+    .with_log_sink(sink);
   assert!(!loader.is_disk_cache_active(), "symlink cache directory must not activate disk cache");
-  let messages = logger.buffer_snapshot();
-  let warn_msg = messages.iter().find(|msg| msg.name.as_ref() == "wasm.disk_cache").expect("expected wasm.disk_cache warning for symlink directory");
-  assert_eq!(warn_msg.kind, LoggerType::Warn);
-  assert_eq!(warn_msg.level, LoggerLevel::Warn.as_u8());
-  assert_eq!(warn_msg.bindings.get("fallback"), Some(&LogValue::String("memory_only".to_owned())));
+  assert!(entries.lock().unwrap().iter().any(|(name, level, _)| name == "wasm.disk_cache" && *level == WasmLogLevel::Warn));
 
-  // 2. fallback_to_memory = false fails with WasmHostError::Wasmtime.
   let err = WasmPluginLoader::new(WasmResourceLimits { disk_cache: Some(WasmDiskCacheConfig::with_directory(&symlink_dir).fallback_to_memory(false)), ..WasmResourceLimits::default() }).err().unwrap();
-  assert!(matches!(err, WasmHostError::Wasmtime(_)), "expected WasmHostError::Wasmtime for symlink cache directory, got: {err:?}");
+  assert!(matches!(err, WasmHostError::Wasmtime(_)));
 
-  // 3. Dangling symlink is rejected without creating its target.
   let dangling_target = parent.path().join("nonexistent-target");
   let dangling_link = parent.path().join("dangling-link");
   symlink(&dangling_target, &dangling_link).unwrap();
@@ -393,24 +360,20 @@ fn group_and_world_writable_cache_directories_are_rejected() {
     std::fs::create_dir(&dir).unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
 
-    let logger = Arc::new(LoggerService::new());
-    let loader = WasmPluginLoader::new_with_logger(
-      WasmResourceLimits { disk_cache: Some(WasmDiskCacheConfig::with_directory(&dir).fallback_to_memory(true)), ..WasmResourceLimits::default() },
-      Arc::clone(&logger),
-    )
-    .unwrap();
+    let (sink, entries) = capture_sink();
+    let loader =
+      WasmPluginLoader::new(WasmResourceLimits { disk_cache: Some(WasmDiskCacheConfig::with_directory(&dir).fallback_to_memory(true)), ..WasmResourceLimits::default() }).unwrap().with_log_sink(sink);
     assert!(!loader.is_disk_cache_active(), "{label} ({mode:04o}) cache directory must not activate disk cache");
-    let messages = logger.buffer_snapshot();
-    assert!(messages.iter().any(|msg| msg.name.as_ref() == "wasm.disk_cache" && msg.kind == LoggerType::Warn), "expected wasm.disk_cache warning for {label} ({mode:04o}) cache directory");
+    assert!(entries.lock().unwrap().iter().any(|(name, level, _)| name == "wasm.disk_cache" && *level == WasmLogLevel::Warn));
 
     let err = WasmPluginLoader::new(WasmResourceLimits { disk_cache: Some(WasmDiskCacheConfig::with_directory(&dir).fallback_to_memory(false)), ..WasmResourceLimits::default() }).err().unwrap();
-    assert!(matches!(err, WasmHostError::Wasmtime(_)), "expected WasmHostError::Wasmtime for {label} ({mode:04o}) cache directory, got: {err:?}");
+    assert!(matches!(err, WasmHostError::Wasmtime(_)));
   }
 }
 
 #[cfg(unix)]
-#[test]
-fn read_only_cache_directory_triggers_fallback_warning_and_strict_error() {
+#[tokio::test]
+async fn read_only_cache_directory_triggers_fallback_warning_and_strict_error() {
   use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
   let parent = TempDir::new("readonly");
@@ -419,36 +382,24 @@ fn read_only_cache_directory_triggers_fallback_warning_and_strict_error() {
   std::fs::set_permissions(&readonly_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
 
   if std::fs::symlink_metadata(&readonly_dir).unwrap().uid() == 0 {
-    // Root bypasses POSIX 0555 read-only directory checks; skip on uid 0 runners.
     return;
   }
 
   let wasm_bytes = build_plugin(99);
 
-  // 1. fallback_to_memory = true logs structured warning, disables disk cache, and still compiles in memory.
-  let logger = Arc::new(LoggerService::new());
-  let loader = WasmPluginLoader::new_with_logger(
-    WasmResourceLimits { disk_cache: Some(WasmDiskCacheConfig::with_directory(&readonly_dir).fallback_to_memory(true)), ..WasmResourceLimits::default() },
-    Arc::clone(&logger),
-  )
-  .unwrap()
-  .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
-  assert!(!loader.is_disk_cache_active(), "0555 read-only cache directory must trigger fallback instead of reporting active");
+  let (sink, entries) = capture_sink();
+  let loader = WasmPluginLoader::new(WasmResourceLimits { disk_cache: Some(WasmDiskCacheConfig::with_directory(&readonly_dir).fallback_to_memory(true)), ..WasmResourceLimits::default() })
+    .unwrap()
+    .with_log_sink(sink)
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  assert!(!loader.is_disk_cache_active());
+  assert!(entries.lock().unwrap().iter().any(|(name, level, _)| name == "wasm.disk_cache" && *level == WasmLogLevel::Warn));
 
-  let messages = logger.buffer_snapshot();
-  let warn_msg = messages.iter().find(|msg| msg.name.as_ref() == "wasm.disk_cache").expect("expected wasm.disk_cache warning for 0555 read-only directory");
-  assert_eq!(warn_msg.kind, LoggerType::Warn);
-  assert_eq!(warn_msg.level, LoggerLevel::Warn.as_u8());
-  assert_eq!(warn_msg.bindings.get("fallback"), Some(&LogValue::String("memory_only".to_owned())));
-  assert!(warn_msg.bindings.contains_key("directory"));
-  assert!(warn_msg.bindings.contains_key("error"));
-
-  let compiled = loader.compile_bytes("readonly-fallback-plugin", &wasm_bytes).unwrap();
+  let compiled = loader.compile_bytes_async("readonly-fallback-plugin", wasm_bytes).await.unwrap();
   assert_eq!(compiled.name(), "readonly-fallback-plugin");
   assert_eq!(loader.cached_component_count(), 1);
 
-  // 2. fallback_to_memory = false fails with WasmHostError::Wasmtime.
   let err =
     WasmPluginLoader::new(WasmResourceLimits { disk_cache: Some(WasmDiskCacheConfig::with_directory(&readonly_dir).fallback_to_memory(false)), ..WasmResourceLimits::default() }).err().unwrap();
-  assert!(matches!(err, WasmHostError::Wasmtime(_)), "expected WasmHostError::Wasmtime for 0555 read-only directory when fallback_to_memory is false, got: {err:?}");
+  assert!(matches!(err, WasmHostError::Wasmtime(_)));
 }

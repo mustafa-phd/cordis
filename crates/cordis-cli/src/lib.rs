@@ -19,6 +19,8 @@ pub mod include;
 pub mod scaffold;
 #[cfg(feature = "runtime")]
 pub mod supervisor;
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub mod wasm_bridges;
 #[cfg(all(any(feature = "runtime", feature = "hmr"), not(target_arch = "wasm32")))]
 pub mod worker;
 

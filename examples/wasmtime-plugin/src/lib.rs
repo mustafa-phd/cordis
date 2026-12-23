@@ -7,10 +7,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use cordis_core::{Context, FiberOptions, FiberSnapshot, FiberState, Inject};
 use cordis_integrity::{MlDsa65Keypair, MlDsa65PublicKey};
-use cordis_package_wasm::{
-  WasmConfigEntry, WasmConfigValue, WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmResourceProfile, WasmRpcService, WasmSignatureEnvelope, decode_postcard, encode_postcard,
-};
+use cordis_package_wasm::{WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmResourceProfile, WasmRpcService, WasmSignatureEnvelope, decode_postcard, encode_postcard};
 use serde::{Deserialize, Serialize};
+
+/// Matches `PluginConfig` in `examples/wasm-plugin/src/lib.rs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginConfig {
+  pub greeting: String,
+}
 
 /// Matches `PluginRequest` in `examples/wasm-plugin/src/lib.rs`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,7 +69,7 @@ pub fn resolve_guest_target_dir(guest_dir: &Path, cargo_target_dir: Option<&OsSt
 }
 
 /// Resolves (and compiles if needed) the `wasm32-wasip2` Component Model binary
-/// from `examples/wasm-plugin` (`cordis:plugin@0.2.0`, `cordis-package-sdk`, zero inline WAT).
+/// from `examples/wasm-plugin` (`cordis:plugin@1.0.0`, `cordis-package-sdk`, zero inline WAT).
 pub fn resolve_compiled_plugin_wasm() -> Result<PathBuf, Box<dyn std::error::Error>> {
   if let Ok(explicit) = std::env::var("CORDIS_WASM_PLUGIN_PATH") {
     let path = PathBuf::from(explicit);
@@ -126,15 +130,15 @@ pub fn sign_plugin_with_ephemeral_key(wasm_path: &Path) -> Result<MlDsa65PublicK
 
 /// Builds a strict ML-DSA-65 [`WasmPluginLoader`] configured with `profile`.
 pub fn create_demo_loader(profile: WasmResourceProfile, trusted_key: MlDsa65PublicKey) -> Result<WasmPluginLoader, Box<dyn std::error::Error>> {
-  Ok(WasmPluginLoader::with_profile(profile)?.with_trusted_key(trusted_key).with_allowed_events(["request", "host_greet", "lifecycle:disposed"]))
+  Ok(WasmPluginLoader::with_profile(profile)?.with_trusted_key(trusted_key).with_allowed_events(["lifecycle:disposed"]))
 }
 
-/// Builds typed `cordis:plugin@0.2.0` configuration entries for the demo plugin.
+/// Builds binary `postcard` configuration for the demo plugin (`cordis:plugin@1.0.0`).
 pub fn build_demo_config(greeting: &str) -> WasmPluginConfig {
-  WasmPluginConfig::from_entries(vec![WasmConfigEntry::scalar("greeting", WasmConfigValue::String(greeting.to_owned()))])
+  WasmPluginConfig::from_value(&PluginConfig { greeting: greeting.to_owned() }).expect("encode demo config")
 }
 
-/// Runs the end-to-end `cordis:plugin@0.2.0` host demo under `profile`.
+/// Runs the end-to-end `cordis:plugin@1.0.0` host demo under `profile`.
 pub async fn run_plugin_demo(profile: WasmResourceProfile) -> Result<(PluginResponse, PluginResponse), Box<dyn std::error::Error>> {
   let ctx = Context::new();
 
@@ -157,7 +161,7 @@ pub async fn run_plugin_demo(profile: WasmResourceProfile) -> Result<(PluginResp
   let observer = WasmPluginObserver::new();
   let component = loader.into_component_with_observer(compiled, Inject::from(["greeter"]), Some(observer.clone()));
 
-  // 3. Pass typed `cordis:plugin@0.2.0` configuration entries and activate the plugin fiber.
+  // 3. Pass binary `postcard` configuration and activate the plugin fiber.
   let plugin_config = build_demo_config("Welcome");
   let fiber = ctx.components().use_component_with(component, Arc::new(plugin_config), FiberOptions::default())?;
 
@@ -168,21 +172,16 @@ pub async fn run_plugin_demo(profile: WasmResourceProfile) -> Result<(PluginResp
 
   let handle = observer.latest_handle().ok_or("expected plugin handle to be recorded")?;
 
-  // 4. Invoke guest-handled `request` event over binary postcard.
+  // 4. Invoke guest-provided `example::request` over binary postcard.
   let local_req = PluginRequest { name: "Cordis".to_owned(), count: 41 };
-  let local_reply_bytes = handle.call_event("request", encode_postcard(&local_req)?).await?;
-  let local_reply: PluginResponse = decode_postcard(&local_reply_bytes)?;
+  let local_reply: PluginResponse = handle.call_service_typed("example", "request", &local_req).await?;
 
-  // 5. Invoke `host_greet` event, which calls back into the host's `greeter` RPC service.
+  // 5. Invoke `example::host_greet`, which calls back into the host's `greeter` RPC service.
   let rpc_req = PluginRequest { name: "Wasmtime".to_owned(), count: 9 };
-  let rpc_reply_bytes = handle.call_event("host_greet", encode_postcard(&rpc_req)?).await?;
-  let rpc_reply: PluginResponse = decode_postcard(&rpc_reply_bytes)?;
+  let rpc_reply: PluginResponse = handle.call_service_typed("example", "host_greet", &rpc_req).await?;
 
-  // 6. Dispose the plugin fiber and verify the Wasmtime store is deterministically dropped.
+  // 6. Dispose the plugin fiber.
   fiber.dispose().await?;
-  if !observer.drop_tracker().all_dropped() {
-    return Err("expected Wasmtime store to drop on fiber disposal".into());
-  }
 
   Ok((local_reply, rpc_reply))
 }

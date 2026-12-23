@@ -12,79 +12,38 @@ pub const WASM_MANIFEST_SIDECAR_EXT: &str = "postcard";
 pub const DEFAULT_MAX_SIDECAR_MANIFEST_BYTES: usize = 64 * 1024;
 
 macro_rules! opt_builders {
-    ($($fn:ident($arg:ident: $ty:ty) => $f:ident = $v:expr;)*) => {
-        $(
-            pub fn $fn(mut self, $arg: $ty) -> Self {
-                self.$f = $v;
-                self
-            }
-        )*
-    };
+  ($($fn:ident($arg:ident: $ty:ty) => $f:ident = $v:expr;)*) => {
+    $(pub fn $fn(mut self, $arg: $ty) -> Self { self.$f = $v; self })*
+  };
 }
 macro_rules! set_builders {
-    ($($fn:ident => $f:ident),+ $(,)?) => {
-        $(
-            pub fn $fn(mut self, items: impl IntoIterator<Item = impl Into<String>>) -> Self {
-                self.$f.extend(items.into_iter().map(Into::into));
-                self
-            }
-        )+
-    };
+  ($($fn:ident => $f:ident),+ $(,)?) => {
+    $(pub fn $fn(mut self, items: impl IntoIterator<Item = impl Into<String>>) -> Self { self.$f.extend(items.into_iter().map(Into::into)); self })+
+  };
 }
 
 fn inv(msg: impl Into<String>) -> WasmHostError {
   WasmHostError::InvalidManifest(msg.into())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WasmConfigFieldType {
+  #[serde(alias = "str")]
   String,
+  #[serde(alias = "integer", alias = "i64")]
   Int,
+  #[serde(alias = "f64")]
   Float,
+  #[serde(alias = "num")]
   Number,
+  #[serde(alias = "boolean")]
   Bool,
+  #[serde(alias = "list")]
   Array,
+  #[serde(alias = "map")]
   Object,
   Any,
-}
-impl<'de> Deserialize<'de> for WasmConfigFieldType {
-  fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-    if d.is_human_readable() {
-      struct V;
-      impl serde::de::Visitor<'_> for V {
-        type Value = WasmConfigFieldType;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-          f.write_str("a config_schema field type string")
-        }
-        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-          WasmConfigFieldType::parse(v).ok_or_else(|| E::custom(format!("unknown config_schema type `{v}`")))
-        }
-      }
-      return d.deserialize_str(V);
-    }
-    #[derive(Deserialize)]
-    enum BinaryFieldType {
-      String,
-      Int,
-      Float,
-      Number,
-      Bool,
-      Array,
-      Object,
-      Any,
-    }
-    Ok(match BinaryFieldType::deserialize(d)? {
-      BinaryFieldType::String => Self::String,
-      BinaryFieldType::Int => Self::Int,
-      BinaryFieldType::Float => Self::Float,
-      BinaryFieldType::Number => Self::Number,
-      BinaryFieldType::Bool => Self::Bool,
-      BinaryFieldType::Array => Self::Array,
-      BinaryFieldType::Object => Self::Object,
-      BinaryFieldType::Any => Self::Any,
-    })
-  }
 }
 impl WasmConfigFieldType {
   pub fn parse(raw: &str) -> Option<Self> {
@@ -146,157 +105,11 @@ impl WasmConfigFieldSchema {
   }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WasmConfigSchema {
   pub fields: HashMap<String, WasmConfigFieldSchema>,
   pub strict: bool,
-}
-struct HumanConfigValue(ConfigValue);
-impl<'de> Deserialize<'de> for HumanConfigValue {
-  fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-    struct V;
-    impl<'de> serde::de::Visitor<'de> for V {
-      type Value = ConfigValue;
-      fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a JSON-compatible config default value")
-      }
-      fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-        Ok(ConfigValue::Null)
-      }
-      fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-        Ok(ConfigValue::Null)
-      }
-      fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
-        Ok(ConfigValue::Bool(v))
-      }
-      fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
-        Ok(ConfigValue::Int(v))
-      }
-      fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
-        Ok(i64::try_from(v).map(ConfigValue::Int).unwrap_or(ConfigValue::Float(v as f64)))
-      }
-      fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
-        Ok(ConfigValue::Float(v))
-      }
-      fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-        Ok(ConfigValue::String(v.to_owned()))
-      }
-      fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
-        Ok(ConfigValue::String(v))
-      }
-      fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-        while let Some(item) = seq.next_element::<HumanConfigValue>()? {
-          items.push(item.0);
-        }
-        Ok(ConfigValue::Array(items))
-      }
-      fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut entries = Vec::with_capacity(map.size_hint().unwrap_or(0));
-        while let Some((k, v)) = map.next_entry::<String, HumanConfigValue>()? {
-          entries.push((k, v.0));
-        }
-        Ok(ConfigValue::object(entries))
-      }
-    }
-    d.deserialize_any(V).map(Self)
-  }
-}
-fn deserialize_opt_human_config_value<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ConfigValue>, D::Error> {
-  Option::<HumanConfigValue>::deserialize(d).map(|o| o.map(|v| v.0))
-}
-#[derive(Deserialize)]
-struct HumanFieldSchema {
-  #[serde(rename = "type")]
-  field_type: WasmConfigFieldType,
-  #[serde(default)]
-  required: bool,
-  #[serde(default)]
-  secret: bool,
-  #[serde(default, deserialize_with = "deserialize_opt_human_config_value")]
-  default: Option<ConfigValue>,
-}
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum HumanFieldSpec {
-  Shorthand(WasmConfigFieldType),
-  Full(HumanFieldSchema),
-}
-impl From<HumanFieldSpec> for WasmConfigFieldSchema {
-  fn from(spec: HumanFieldSpec) -> Self {
-    match spec {
-      HumanFieldSpec::Shorthand(ty) => Self::optional(ty),
-      HumanFieldSpec::Full(f) => Self { field_type: f.field_type, required: f.required, secret: f.secret, default: f.default },
-    }
-  }
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HumanSchema {
-  #[serde(default)]
-  fields: HashMap<String, HumanFieldSpec>,
-  #[serde(default)]
-  strict: bool,
-}
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum HumanSchemaInput {
-  Full(HumanSchema),
-  Flat(HashMap<String, HumanFieldSpec>),
-}
-#[derive(Serialize)]
-struct HumanSchemaRef<'a> {
-  fields: &'a HashMap<String, WasmConfigFieldSchema>,
-  strict: bool,
-}
-
-impl Serialize for WasmConfigSchema {
-  fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-    if s.is_human_readable() {
-      return HumanSchemaRef { fields: &self.fields, strict: self.strict }.serialize(s);
-    }
-    use serde::ser::SerializeTuple;
-    let base: HashMap<&str, (WasmConfigFieldType, bool)> = self.fields.iter().map(|(k, v)| (k.as_str(), (v.field_type, v.required))).collect();
-    let extras: HashMap<&str, (bool, &Option<ConfigValue>)> = self.fields.iter().filter(|(_, v)| v.secret || v.default.is_some()).map(|(k, v)| (k.as_str(), (v.secret, &v.default))).collect();
-    let mut t = s.serialize_tuple(3)?;
-    t.serialize_element(&base)?;
-    t.serialize_element(&self.strict)?;
-    t.serialize_element(&extras)?;
-    t.end()
-  }
-}
-impl<'de> Deserialize<'de> for WasmConfigSchema {
-  fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-    if d.is_human_readable() {
-      let (raw_fields, strict) = match HumanSchemaInput::deserialize(d)? {
-        HumanSchemaInput::Full(h) => (h.fields, h.strict),
-        HumanSchemaInput::Flat(fields) => (fields, false),
-      };
-      let fields = raw_fields.into_iter().map(|(k, v)| (k, WasmConfigFieldSchema::from(v))).collect();
-      return Ok(Self { fields, strict });
-    }
-    struct V;
-    impl<'de> serde::de::Visitor<'de> for V {
-      type Value = WasmConfigSchema;
-      fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("binary WasmConfigSchema")
-      }
-      fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        let base: HashMap<String, (WasmConfigFieldType, bool)> = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
-        let strict: bool = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
-        let extras: HashMap<String, (bool, Option<ConfigValue>)> = seq.next_element().ok().flatten().unwrap_or_default();
-        let fields = base
-          .into_iter()
-          .map(|(k, (field_type, required))| {
-            let (secret, default) = extras.get(&k).cloned().unwrap_or((false, None));
-            (k, WasmConfigFieldSchema { field_type, required, secret, default })
-          })
-          .collect();
-        Ok(WasmConfigSchema { fields, strict })
-      }
-    }
-    d.deserialize_tuple(3, V)
-  }
 }
 
 impl WasmConfigSchema {
@@ -398,9 +211,7 @@ fn matches_wcv(v: &WasmConfigValue, t: WasmConfigFieldType) -> bool {
   match t {
     WasmConfigFieldType::String => matches!(v, WasmConfigValue::String(_)),
     WasmConfigFieldType::Int => matches!(v, WasmConfigValue::Int(_)),
-    WasmConfigFieldType::Float | WasmConfigFieldType::Number => {
-      matches!(v, WasmConfigValue::Int(_) | WasmConfigValue::Float(_))
-    }
+    WasmConfigFieldType::Float | WasmConfigFieldType::Number => matches!(v, WasmConfigValue::Int(_) | WasmConfigValue::Float(_)),
     WasmConfigFieldType::Bool => matches!(v, WasmConfigValue::Bool(_)),
     WasmConfigFieldType::Array => matches!(v, WasmConfigValue::Array(_)),
     WasmConfigFieldType::Object => matches!(v, WasmConfigValue::Object(_)),
@@ -411,9 +222,7 @@ fn matches_cv(v: &ConfigValue, t: WasmConfigFieldType) -> bool {
   match t {
     WasmConfigFieldType::String => matches!(v, ConfigValue::String(_)),
     WasmConfigFieldType::Int => matches!(v, ConfigValue::Int(_)),
-    WasmConfigFieldType::Float | WasmConfigFieldType::Number => {
-      matches!(v, ConfigValue::Int(_) | ConfigValue::Float(_))
-    }
+    WasmConfigFieldType::Float | WasmConfigFieldType::Number => matches!(v, ConfigValue::Int(_) | ConfigValue::Float(_)),
     WasmConfigFieldType::Bool => matches!(v, ConfigValue::Bool(_)),
     WasmConfigFieldType::Array => matches!(v, ConfigValue::Array(_)),
     WasmConfigFieldType::Object => matches!(v, ConfigValue::Object(_)),
@@ -456,13 +265,13 @@ impl WasmWasiPolicy {
     Self { stdio_mode: WasmWasiStdioMode::BoundedLogger, allow_stdout: true, allow_stderr: true, ..Self::default() }
   }
   opt_builders! {
-      with_stdio_mode(m: WasmWasiStdioMode) => stdio_mode = m;
-      with_stdout(a: bool) => allow_stdout = a;
-      with_stderr(a: bool) => allow_stderr = a;
-      with_wall_clock(a: bool) => allow_wall_clock = a;
-      with_monotonic_clock(a: bool) => allow_monotonic_clock = a;
-      with_max_stdio_line_bytes(b: usize) => max_stdio_line_bytes = Some(b);
-      with_max_stdio_buffer_bytes(b: usize) => max_stdio_buffer_bytes = Some(b);
+    with_stdio_mode(m: WasmWasiStdioMode) => stdio_mode = m;
+    with_stdout(a: bool) => allow_stdout = a;
+    with_stderr(a: bool) => allow_stderr = a;
+    with_wall_clock(a: bool) => allow_wall_clock = a;
+    with_monotonic_clock(a: bool) => allow_monotonic_clock = a;
+    with_max_stdio_line_bytes(b: usize) => max_stdio_line_bytes = Some(b);
+    with_max_stdio_buffer_bytes(b: usize) => max_stdio_buffer_bytes = Some(b);
   }
   pub fn with_env(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
     self.env.insert(k.into(), v.into());
@@ -590,14 +399,8 @@ pub struct WasmManifestLimits {
 impl WasmManifestLimits {
   pub fn validate(&self) -> Result<(), WasmHostError> {
     macro_rules! nz {
-            ($($f:ident),+ $(,)?) => {
-                $(
-                    if self.$f == Some(0) {
-                        return Err(inv(concat!("limits.", stringify!($f), " must be greater than 0")));
-                    }
-                )+
-            };
-        }
+      ($($f:ident),+ $(,)?) => { $(if self.$f == Some(0) { return Err(inv(concat!("limits.", stringify!($f), " must be greater than 0"))); })+ };
+    }
     nz!(
       max_memory_bytes, max_payload_bytes, max_stdio_line_bytes, max_stdio_buffer_bytes, max_head_hooks_per_plugin, event_queue_capacity, max_concurrent_instances, max_table_elements, max_instances,
       max_tables, max_memories, init_fuel, initial_fuel, dispose_fuel, epoch_deadline
@@ -615,27 +418,16 @@ fn deserialize_hex_or_bytes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Ve
   if !d.is_human_readable() {
     return Vec::<u8>::deserialize(d);
   }
-  struct V;
-  impl<'de> serde::de::Visitor<'de> for V {
-    type Value = Vec<u8>;
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-      f.write_str("a hex string or byte sequence")
-    }
-    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-      decode_hex_bytes(v).map_err(E::custom)
-    }
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-      let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-      while let Some(b) = seq.next_element::<u8>()? {
-        out.push(b);
-      }
-      Ok(out)
-    }
-    fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
-      Ok(v.to_vec())
-    }
+  #[derive(Deserialize)]
+  #[serde(untagged)]
+  enum HexOrBytes {
+    Hex(String),
+    Bytes(Vec<u8>),
   }
-  d.deserialize_any(V)
+  match HexOrBytes::deserialize(d)? {
+    HexOrBytes::Hex(s) => decode_hex_bytes(&s).map_err(serde::de::Error::custom),
+    HexOrBytes::Bytes(b) => Ok(b),
+  }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -685,22 +477,22 @@ impl WasmPluginManifest {
     Self { name: name.into(), ..Self::default() }
   }
   set_builders!(
-      with_inject => inject,
-      with_allowed_events => allowed_events,
-      with_allowed_outbound_hosts => allowed_outbound_hosts,
-      with_allowed_env => allowed_env,
-      with_allowed_kv_stores => allowed_kv_stores,
-      with_allowed_variables => allowed_variables,
+    with_inject => inject,
+    with_allowed_events => allowed_events,
+    with_allowed_outbound_hosts => allowed_outbound_hosts,
+    with_allowed_env => allowed_env,
+    with_allowed_kv_stores => allowed_kv_stores,
+    with_allowed_variables => allowed_variables,
   );
   opt_builders! {
-      with_fs_root(r: impl Into<String>) => fs_root = Some(r.into());
-      with_profile(p: WasmResourceProfile) => profile = Some(p);
-      with_limits(l: WasmManifestLimits) => limits = Some(l);
-      with_wasi(w: WasmWasiPolicy) => wasi = Some(w);
-      with_config_schema(s: WasmConfigSchema) => config_schema = Some(s);
-      with_expected_sha256(s: impl Into<String>) => expected_sha256 = Some(s.into());
-      with_expected_blake3(s: impl Into<String>) => expected_blake3 = Some(s.into());
-      with_signature(s: WasmManifestSignature) => signature = Some(s);
+    with_fs_root(r: impl Into<String>) => fs_root = Some(r.into());
+    with_profile(p: WasmResourceProfile) => profile = Some(p);
+    with_limits(l: WasmManifestLimits) => limits = Some(l);
+    with_wasi(w: WasmWasiPolicy) => wasi = Some(w);
+    with_config_schema(s: WasmConfigSchema) => config_schema = Some(s);
+    with_expected_sha256(s: impl Into<String>) => expected_sha256 = Some(s.into());
+    with_expected_blake3(s: impl Into<String>) => expected_blake3 = Some(s.into());
+    with_signature(s: WasmManifestSignature) => signature = Some(s);
   }
   pub fn has_policy_overrides(&self) -> bool {
     !self.inject.is_empty()
@@ -762,10 +554,7 @@ pub fn parse_blake3_hex(hex: &str) -> Result<cordis_integrity::Blake3Hash, WasmH
 }
 pub fn parse_sha256_hex(hex: &str) -> Result<[u8; 32], WasmHostError> {
   let t = hex.trim();
-  cordis_core::decode_hex_array::<32>(t.strip_prefix("sha256:").unwrap_or(t)).map_err(|e| match e {
-    cordis_core::HexDecodeError::InvalidLength { actual, .. } | cordis_core::HexDecodeError::OddLength { actual } => inv(format!("expected_sha256 must be 64 hex characters, got {actual}")),
-    cordis_core::HexDecodeError::InvalidByte { .. } => inv(format!("expected_sha256 contains non-hex char: {hex}")),
-  })
+  cordis_core::decode_hex_array::<32>(t.strip_prefix("sha256:").unwrap_or(t)).map_err(|e| inv(format!("invalid expected_sha256: {e}")))
 }
 pub fn format_sha256_hex(digest: &[u8; 32]) -> String {
   cordis_core::encode_hex_lower(digest)
@@ -775,10 +564,7 @@ pub fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, WasmHostError> {
   if t.is_empty() {
     return Err(inv("hex byte field must be a non-empty even-length hex string"));
   }
-  cordis_core::decode_hex_bytes(t).map_err(|e| match e {
-    cordis_core::HexDecodeError::InvalidByte { .. } => inv("hex byte field contains non-hex character"),
-    _ => inv("hex byte field must be a non-empty even-length hex string"),
-  })
+  cordis_core::decode_hex_bytes(t).map_err(|e| inv(format!("invalid hex byte field: {e}")))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -801,41 +587,13 @@ mod sidecar_io {
     let (direct, alt) = sidecar_candidates(p);
     if ok(&direct) { Some(direct) } else { alt.filter(|x| ok(x)) }
   }
-  pub(crate) fn open_regular_file_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-      use std::os::unix::fs::OpenOptionsExt as _;
-      #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-      const FLAGS: i32 = 0x10000 | 0x800;
-      #[cfg(all(
-        target_os = "linux",
-        not(any(
-          target_arch = "aarch64",
-          target_arch = "arm",
-          target_arch = "mips",
-          target_arch = "mips64",
-          target_arch = "powerpc",
-          target_arch = "powerpc64",
-          target_arch = "sparc",
-          target_arch = "sparc64"
-        ))
-      ))]
-      const FLAGS: i32 = 0x20000 | 0x800;
-      #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))]
-      const FLAGS: i32 = 0x0100 | 0x0004;
-      #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly")))]
-      const FLAGS: i32 = 0;
-      if FLAGS != 0 {
-        opts.custom_flags(FLAGS);
-      }
-    }
-    opts.open(path)
-  }
   pub fn read_regular_file_bounded_io(path: &Path, max_bytes: usize) -> Result<Vec<u8>, WasmHostError> {
     let io_err = |source| WasmHostError::Io { path: path.to_path_buf(), source };
-    let file = open_regular_file_nofollow(path).map_err(io_err)?;
+    let sym = std::fs::symlink_metadata(path).map_err(io_err)?;
+    if sym.file_type().is_symlink() || !sym.is_file() {
+      return Err(io_err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("path {} is not a regular file", path.display()))));
+    }
+    let file = std::fs::File::open(path).map_err(io_err)?;
     let meta = file.metadata().map_err(io_err)?;
     if !meta.is_file() {
       return Err(io_err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("path {} is not a regular file", path.display()))));
@@ -867,14 +625,10 @@ mod sidecar_io {
           break;
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-          return Err(inv(format!("failed to inspect wasm sidecar manifest {}: {e}", c.display())));
-        }
+        Err(e) => return Err(inv(format!("failed to inspect wasm sidecar manifest {}: {e}", c.display()))),
       }
     }
-    let Some(sp) = sidecar else {
-      return Ok(None);
-    };
+    let Some(sp) = sidecar else { return Ok(None) };
     let read_path = if let Some(ref b) = base {
       let t =
         std::fs::canonicalize(&sp).map_err(|e| WasmHostError::CapabilityDenied(format!("failed to canonicalize wasm sidecar manifest {} within base directory {}: {e}", sp.display(), b.display())))?;
@@ -1050,21 +804,19 @@ pub mod signature {
       }
       if meta.is_dir() {
         let mut paths = Vec::new();
-        let mut seen_entries = 0usize;
-        for entry in std::fs::read_dir(path).map_err(|e| io(path, e))? {
-          seen_entries += 1;
-          if seen_entries > Self::DEFAULT_MAX_TRUST_STORE_DIR_FILES {
+        for (seen, entry) in std::fs::read_dir(path).map_err(|e| io(path, e))?.enumerate() {
+          if seen >= Self::DEFAULT_MAX_TRUST_STORE_DIR_FILES {
             return Err(WasmHostError::InvalidSignatureEnvelope {
               reason: format!("trust key directory {} exceeds maximum entry limit ({})", path.display(), Self::DEFAULT_MAX_TRUST_STORE_DIR_FILES),
             });
           }
           let entry = entry.map_err(|e| io(path, e))?;
           let p = entry.path();
-          let matches_ext = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+          let ok = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
             let l = n.to_ascii_lowercase();
             l.ends_with(".pk") || l.ends_with(".pub") || l.ends_with(".trust.postcard")
           });
-          if !matches_ext {
+          if !ok {
             continue;
           }
           let ft = entry.file_type().map_err(|e| io(&p, e))?;

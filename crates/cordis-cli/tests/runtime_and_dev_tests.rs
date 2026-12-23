@@ -120,7 +120,7 @@ async fn native_runtime_wires_trust_keys_unsigned_policy_and_hmr_policy() {
 
   assert_eq!(rt.wasm_loader().trust_policy(), WasmTrustPolicy::Strict);
   // Unsigned .wasm must be rejected by the runtime loader.
-  assert!(rt.wasm_loader().compile_file(&wasm_path).is_err(), "strict loader must reject unsigned .wasm");
+  assert!(rt.wasm_loader().compile_file_async(&wasm_path).await.is_err(), "strict loader must reject unsigned .wasm");
 
   // @cordisjs/hmr service registered in Context must enforce the same strict policy.
   let hmr =
@@ -130,7 +130,7 @@ async fn native_runtime_wires_trust_keys_unsigned_policy_and_hmr_policy() {
   let env = WasmSignatureEnvelope::sign(kp.secret_key(), &wasm_bytes, Some("hello".into())).expect("sign wasm");
   std::fs::write(&sig_path, env.to_postcard().unwrap()).unwrap();
 
-  let compiled = rt.wasm_loader().compile_file(&wasm_path).expect("strict loader should accept signed .wasm");
+  let compiled = rt.wasm_loader().compile_file_async(&wasm_path).await.expect("strict loader should accept signed .wasm");
   let man = WasmPluginManifest::new("hello");
   let comp = rt.wasm_loader().into_component_with_manifest(compiled, &man, None).unwrap();
   hmr.register(&wasm_path, comp, man, None).unwrap();
@@ -147,7 +147,7 @@ async fn native_runtime_wires_trust_keys_unsigned_policy_and_hmr_policy() {
   let svc2 = build_logger(&unsigned_cfg).unwrap();
   let rt2 = NativeRuntime::boot_with_env(&unsigned_cfg, &svc2.logger("cordis"), Some(&penv)).await.expect("boot unsigned runtime");
   assert_eq!(rt2.wasm_loader().trust_policy(), WasmTrustPolicy::AllowUnsigned);
-  assert!(rt2.wasm_loader().compile_file(&wasm_path).is_ok());
+  assert!(rt2.wasm_loader().compile_file_async(&wasm_path).await.is_ok());
   rt2.shutdown(None).await;
 }
 

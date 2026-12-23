@@ -243,7 +243,7 @@ pub mod watcher {
       let l = &self.inner.loader;
       manifest.validate().map_err(HmrError::WasmHost)?;
       l.resolve_manifest_limits(&manifest).map_err(HmrError::WasmHost)?;
-      l.resolve_manifest_fs_scope(&manifest).map_err(HmrError::WasmHost)?;
+      l.resolve_manifest_fs_root(&manifest).map_err(HmrError::WasmHost)?;
       let mut map = lock(&self.inner.plugins);
       let key = map.get_key_value(p).map_or_else(|| canon(p), |(k, _)| k.clone());
       map.insert(key.clone(), Entry { component, manifest: Arc::new(manifest), observer, digest: Blake3Hash::ZERO });

@@ -1,8 +1,7 @@
 use cordis_package_sdk::testing::TestHarness;
-use cordis_package_sdk::v2::types::{ConfigEntry, ConfigValue};
-use cordis_package_sdk::{decode, encode};
+use cordis_package_sdk::{CordisPlugin, decode, encode};
 use {{crate_name}}::{
-    PluginRequest, PluginResponse, __cordis_plugin_v2_native, handle_request, handle_request_bytes,
+    Plugin, PluginConfig, PluginRequest, PluginResponse, handle_request, handle_request_bytes,
 };
 
 #[test]
@@ -48,14 +47,12 @@ fn postcard_binary_round_trip() {
 }
 
 #[test]
-fn component_v2_lifecycle_round_trip_with_test_harness() {
+fn component_lifecycle_round_trip_with_test_harness() {
     let harness = TestHarness::new();
-    let cfg = vec![ConfigEntry {
-        key: "greeting".to_string(),
-        value: ConfigValue::StringVal("Welcome".to_string()),
-        nodes: Vec::new(),
-    }];
-    __cordis_plugin_v2_native::init(cfg).expect("init plugin");
+    Plugin::apply(PluginConfig {
+        greeting: "Welcome".to_string(),
+    })
+    .expect("apply plugin");
 
     let req = encode(&PluginRequest {
         name: "Cordis".to_string(),
@@ -63,13 +60,13 @@ fn component_v2_lifecycle_round_trip_with_test_harness() {
     })
     .expect("encode request");
     let reply_bytes =
-        __cordis_plugin_v2_native::on_event("request", &req).expect("dispatch request");
+        Plugin::on_call("{{project_name}}", "request", &req).expect("dispatch request");
     let reply: PluginResponse = decode(&reply_bytes).expect("decode reply");
     assert_eq!(reply.greeting, "Welcome, Cordis!");
     assert_eq!(reply.count, 2);
     assert_eq!(reply.plugin, "{{project_name}}");
 
-    __cordis_plugin_v2_native::dispose().expect("dispose plugin");
+    Plugin::dispose();
     let disposed: Vec<String> = harness
         .emitted_events_typed("lifecycle:disposed")
         .expect("read disposed events");

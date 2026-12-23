@@ -1,19 +1,11 @@
 [package]
 name = "cordis-package-wasm"
-description = "Wasmtime Component Model host runtime for Cordis with versioned WIT interfaces, postcard binary framing, capability-scoped host imports, and in-process hot reload"
+description = "Minimal Wasmtime Component Model byte-bus host runtime for Cordis (cordis:plugin@1.0.0) with binary postcard framing, ML-DSA-65 verification, and capability sandboxing"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-
-[features]
-default = ["ntex"]
-ntex = ["dep:cordis-server"]
-http-bridge = []
-ssr-bridge = ["dep:cordis-ssr"]
-template-bridge = ["ssr-bridge", "dep:cordis-template"]
-all-bridges = ["ntex", "http-bridge", "ssr-bridge", "template-bridge"]
 
 [dependencies]
 cordis-core = { path = "../cordis-core", features = ["raw-events"] }
@@ -24,15 +16,8 @@ postcard = { workspace = true }
 serde = { workspace = true, features = ["std"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-cordis-fs = { path = "../cordis-fs" }
-cordis-http = { path = "../cordis-http" }
-cordis-logger = { path = "../cordis-logger" }
-cordis-server = { path = "../cordis-server", optional = true }
-cordis-ssr = { path = "../cordis-ssr", optional = true }
-cordis-template = { path = "../cordis-template", optional = true }
-cordis-timer = { path = "../cordis-timer" }
 futures-util = { workspace = true }
-tokio = { workspace = true, features = ["fs", "io-util", "net", "rt", "sync"] }
+tokio = { workspace = true, features = ["io-util", "rt", "sync"] }
 url = { workspace = true, features = ["serde"] }
 wasmtime = { workspace = true }
 wasmtime-wasi = { workspace = true }
