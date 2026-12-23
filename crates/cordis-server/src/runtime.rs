@@ -136,7 +136,7 @@ impl Headers {
   fn parse_pair(k: &str, v: &str) -> Option<(HeaderName, HeaderValue)> {
     Some((HeaderName::from_bytes(k.as_bytes()).ok()?, HeaderValue::from_str(&sanitize_header_value(v)).ok()?))
   }
-  pub(crate) fn set_str(&mut self, k: &str, v: &str) {
+  fn set_str(&mut self, k: &str, v: &str) {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some((n, val)) = Self::parse_pair(k, v) {
       self.inner.insert(n, val);
@@ -150,7 +150,7 @@ impl Headers {
   pub fn set(&mut self, k: impl AsRef<str>, v: impl Into<String>) {
     self.set_str(k.as_ref(), &v.into());
   }
-  pub(crate) fn append_str(&mut self, k: &str, v: &str) {
+  fn append_str(&mut self, k: &str, v: &str) {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some((n, val)) = Self::parse_pair(k, v) {
       self.inner.append(n, val);
