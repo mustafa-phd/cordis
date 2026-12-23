@@ -1003,33 +1003,8 @@ pub mod watcher {
       }
     }
     fn scan_root(&mut self, root: &Path, pol: Option<&FsPolicy>, mut nw: Option<&mut RecommendedWatcher>, known_dirs: &mut HashSet<PathBuf>) {
-      let mut stack = vec![root.to_path_buf()];
-      while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-          continue;
-        };
-        for entry in entries.flatten() {
-          let Ok(ft) = entry.file_type() else {
-            continue;
-          };
-          if !ft.is_dir() && !ft.is_symlink() {
-            continue;
-          }
-          let path = entry.path();
-          if ft.is_dir() {
-            if permits_dir(pol, &path) {
-              known_dirs.insert(path.clone());
-              stack.push(path);
-            }
-          } else {
-            let Ok(canon) = std::fs::canonicalize(&path) else {
-              continue;
-            };
-            if permits_dir(pol, &canon) && std::fs::metadata(&canon).is_ok_and(|m| m.is_dir()) {
-              self.register(root, path, canon, nw.as_deref_mut());
-            }
-          }
-        }
+      for (path, canon) in scan_subdirs(root, root, pol, known_dirs) {
+        self.register(root, path, canon, nw.as_deref_mut());
       }
     }
     fn sync_event(&mut self, root: &Path, p: &Path, update: AliasUpdate, cp: Option<&Path>, nw: &Mutex<Option<RecommendedWatcher>>) {
@@ -1081,6 +1056,38 @@ pub mod watcher {
   }
   fn permits_dir(pol: Option<&FsPolicy>, canonical_dir: &Path) -> bool {
     pol.is_none_or(|p| Url::from_directory_path(canonical_dir).is_ok_and(|u| p.permits(&u, FsPermissionSet::WATCH)))
+  }
+  fn scan_subdirs(root: &Path, start: &Path, pol: Option<&FsPolicy>, known_dirs: &mut HashSet<PathBuf>) -> Vec<(PathBuf, PathBuf)> {
+    let mut stack = vec![start.to_path_buf()];
+    let mut links = Vec::new();
+    while let Some(dir) = stack.pop() {
+      let Ok(entries) = std::fs::read_dir(&dir) else {
+        continue;
+      };
+      for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+          continue;
+        };
+        if !ft.is_dir() && !ft.is_symlink() {
+          continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() {
+          if permits_dir(pol, &path) {
+            known_dirs.insert(path.clone());
+            stack.push(path);
+          }
+        } else if path.starts_with(root) {
+          let Ok(canon) = std::fs::canonicalize(&path) else {
+            continue;
+          };
+          if permits_dir(pol, &canon) && std::fs::metadata(&canon).is_ok_and(|m| m.is_dir()) {
+            links.push((path, canon));
+          }
+        }
+      }
+    }
+    links
   }
   fn canonicalize_event_path(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.parent().and_then(|par| std::fs::canonicalize(par).ok()).zip(p.file_name()).map_or_else(|| p.to_path_buf(), |(par, name)| par.join(name)))
@@ -1216,8 +1223,11 @@ pub mod watcher {
             let is_remove_or_rename_from = matches!(ev.kind, EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From)))
               || (matches!(ev.kind, EventKind::Modify(ModifyKind::Name(RenameMode::Any))) && m.is_none());
             let was_dir = !is_file && is_remove_or_rename_from && known_dirs.remove(&p);
-            if !is_file && !is_remove_or_rename_from && m.is_some() && !is_real_dir {
-              known_dirs.remove(&p);
+            if !is_file
+              && ((is_remove_or_rename_from && (was_dir || matches!(ev.kind, EventKind::Remove(RemoveKind::Folder))))
+                || (!is_remove_or_rename_from && m.is_some() && !is_real_dir && known_dirs.remove(&p)))
+            {
+              known_dirs.retain(|d| !d.starts_with(&p));
             }
             let classified = classify_event_kind(&ev.kind, m.is_some(), is_dir, was_dir);
             let is_removed_dir = classified == Some(WatchEventKind::RemoveDir);
@@ -1234,6 +1244,15 @@ pub mod watcher {
             }
             if !is_file && !is_remove_or_rename_from && is_real_dir {
               known_dirs.insert(p.clone());
+              if matches!(ev.kind, EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Any | RenameMode::Both))) {
+                let links = scan_subdirs(&root, &p, pol, &mut known_dirs);
+                if !links.is_empty() {
+                  let mut nw_guard = lock(&nw_w);
+                  for (link, canon) in links {
+                    aliases.register(&root, link, canon, nw_guard.as_mut());
+                  }
+                }
+              }
             }
             if !is_file {
               if is_remove_or_rename_from && !p.starts_with(&root) {

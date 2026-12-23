@@ -10,7 +10,6 @@ pub mod error {
     AlreadyExists,
     NotADirectory,
     IsADirectory,
-    NotALink,
     DirectoryNotEmpty,
     PermissionDenied,
     InterceptDenied,
@@ -42,10 +41,6 @@ pub mod error {
     }
     pub fn with_cause(mut self, c: impl std::error::Error + Send + Sync + 'static) -> Self {
       self.cause = Some(Arc::new(c));
-      self
-    }
-    pub fn with_shared_cause(mut self, c: Arc<dyn std::error::Error + Send + Sync>) -> Self {
-      self.cause = Some(c);
       self
     }
     pub fn cause(&self) -> Option<&(dyn std::error::Error + Send + Sync + 'static)> {
@@ -855,9 +850,6 @@ pub mod intercept {
     }
     pub fn allow(p: impl Into<String>, perms: FsPermissionSet) -> Self {
       Self { rules: Some(vec![FsInterceptRule::new(p, perms)]), base_url: None }
-    }
-    pub fn allow_scheme(s: &str, perms: FsPermissionSet) -> Self {
-      Self::allow(scheme_prefix(s), perms)
     }
     pub fn with_rule(mut self, p: impl Into<String>, perms: FsPermissionSet) -> Self {
       self.rules.get_or_insert_with(Vec::new).push(FsInterceptRule::new(p, perms));

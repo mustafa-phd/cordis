@@ -245,7 +245,6 @@ async fn watch_path_dispose_completes_promptly_during_burst_activity() {
   assert!(leaked.is_err(), "expected zero events emitted after disposal, got {leaked:?}");
 }
 
-#[cfg(unix)]
 async fn wait_for_event_suffix(rx: &mut tokio::sync::mpsc::UnboundedReceiver<WatchEvent>, suffix: &str, timeout: Duration) -> WatchEvent {
   tokio::time::timeout(timeout, async {
     loop {
@@ -267,7 +266,6 @@ async fn assert_no_event_matching(rx: &mut tokio::sync::mpsc::UnboundedReceiver<
   }
 }
 
-#[cfg(unix)]
 async fn sync_watcher_with_sentinel(dir: &std::path::Path, rx: &mut tokio::sync::mpsc::UnboundedReceiver<WatchEvent>, marker: &str, expected_suffix: &str) {
   std::fs::write(dir.join(marker), b"sync").unwrap();
   wait_for_event_suffix(rx, expected_suffix, Duration::from_secs(3)).await;
@@ -583,6 +581,181 @@ async fn watch_path_moved_out_and_removed_dirs_emit_remove_dir_without_on_change
   let recorded = changes.lock().unwrap().clone();
   assert!(!recorded.iter().any(|u| u.as_str().contains("pre_existing")), "on_change must not fire for moved-out directory: {recorded:?}");
   assert!(!recorded.iter().any(|u| u.as_str().contains("dynamic_dir")), "on_change must not fire for removed directory: {recorded:?}");
+
+  watcher.dispose();
+  dispose();
+}
+
+#[tokio::test]
+async fn watch_path_moved_in_nested_directory_tree_classifies_nested_dir_removals() {
+  let root_dir = TempDir::new("watcher-pub-move-in-nested-root");
+  let outside_dir = TempDir::new("watcher-pub-move-in-nested-outside");
+  let root = root_dir.path();
+  let outside = outside_dir.path();
+
+  // Prepare a nested directory tree outside the watched root, including a symlink loop on Unix.
+  let staged_tree = outside.join("moved_in");
+  let staged_sub = staged_tree.join("sub");
+  let staged_deep = staged_sub.join("deep");
+  std::fs::create_dir_all(&staged_deep).unwrap();
+  #[cfg(unix)]
+  std::os::unix::fs::symlink(&staged_tree, staged_sub.join("loop_to_parent")).unwrap();
+
+  let root_url = Url::from_directory_path(root).unwrap();
+  let watcher = Arc::new(Watcher::new(root_url, WatchOptions { filter: None, debounce_ms: Some(15) }));
+  let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<WatchEvent>();
+  let _ev_unsub = watcher.on_event(move |ev| {
+    let _ = ev_tx.send(ev);
+  });
+  let changes = Arc::new(Mutex::new(Vec::<Url>::new()));
+  let changes_cb = Arc::clone(&changes);
+  let _ch_unsub = watcher.on_change(move |url| {
+    changes_cb.lock().unwrap().push(url);
+  });
+
+  let dispose = watch_path(Arc::clone(&watcher), root.to_path_buf()).unwrap();
+  assert!(watcher.is_ready());
+
+  // Move the nested directory tree into the watched root, then sync via a sentinel in `root`
+  // so notify attaches recursive watches and the watcher thread scans `known_dirs`.
+  let moved_in = root.join("moved_in");
+  std::fs::rename(&staged_tree, &moved_in).unwrap();
+  sync_watcher_with_sentinel(root, &mut ev_rx, "sync_move_in.txt", "/sync_move_in.txt").await;
+
+  // Move the nested `deep` directory out of the watched root -> must emit RemoveDir, not file Modify.
+  std::fs::rename(moved_in.join("sub").join("deep"), outside.join("deep_out")).unwrap();
+  let deep_ev = tokio::time::timeout(Duration::from_secs(3), async {
+    loop {
+      let ev = ev_rx.recv().await.expect("watch event channel closed");
+      if ev.url.as_str().ends_with("/moved_in/sub/deep/") && ev.kind == WatchEventKind::RemoveDir {
+        return ev;
+      }
+    }
+  })
+  .await
+  .expect("timed out waiting for RemoveDir on moved-out nested directory `deep`");
+  assert_eq!(deep_ev.kind, WatchEventKind::RemoveDir);
+
+  // Move `sub` out of the watched root -> must also emit RemoveDir.
+  std::fs::rename(moved_in.join("sub"), outside.join("sub_out")).unwrap();
+  let sub_ev = tokio::time::timeout(Duration::from_secs(3), async {
+    loop {
+      let ev = ev_rx.recv().await.expect("watch event channel closed");
+      if ev.url.as_str().ends_with("/moved_in/sub/") && ev.kind == WatchEventKind::RemoveDir {
+        return ev;
+      }
+    }
+  })
+  .await
+  .expect("timed out waiting for RemoveDir on moved-out nested directory `sub`");
+  assert_eq!(sub_ev.kind, WatchEventKind::RemoveDir);
+
+  let recorded = changes.lock().unwrap().clone();
+  assert!(
+    !recorded.iter().any(|u| {
+      let s = u.as_str();
+      s.ends_with("/moved_in") || s.ends_with("/moved_in/") || s.ends_with("/moved_in/sub") || s.ends_with("/moved_in/sub/") || s.ends_with("/moved_in/sub/deep") || s.ends_with("/moved_in/sub/deep/")
+    }),
+    "on_change must not fire for moved-in nested directories: {recorded:?}"
+  );
+
+  watcher.dispose();
+  dispose();
+}
+
+#[tokio::test]
+async fn watch_path_moved_out_directory_tree_prunes_nested_known_dirs() {
+  let root_dir = TempDir::new("watcher-pub-prune-nested-root");
+  let outside_dir = TempDir::new("watcher-pub-prune-nested-outside");
+  let root = root_dir.path();
+  let outside = outside_dir.path();
+
+  // Pre-existing nested directory tree inside watched root.
+  let tree = root.join("tree");
+  let nested = tree.join("nested");
+  std::fs::create_dir_all(&nested).unwrap();
+
+  let root_url = Url::from_directory_path(root).unwrap();
+  let watcher = Arc::new(Watcher::new(root_url, WatchOptions { filter: None, debounce_ms: Some(15) }));
+  let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<WatchEvent>();
+  let _ev_unsub = watcher.on_event(move |ev| {
+    let _ = ev_tx.send(ev);
+  });
+  let (ch_tx, mut ch_rx) = tokio::sync::mpsc::unbounded_channel::<Url>();
+  let _ch_unsub = watcher.on_change(move |url| {
+    let _ = ch_tx.send(url);
+  });
+
+  let dispose = watch_path(Arc::clone(&watcher), root.to_path_buf()).unwrap();
+  assert!(watcher.is_ready());
+
+  // Move `tree` (containing `nested`) out of the watched root -> prunes `tree` and `tree/nested`.
+  std::fs::rename(&tree, outside.join("tree_moved_out")).unwrap();
+  tokio::time::timeout(Duration::from_secs(3), async {
+    loop {
+      let ev = ev_rx.recv().await.expect("watch event channel closed");
+      if ev.url.as_str().ends_with("/tree/") && ev.kind == WatchEventKind::RemoveDir {
+        return;
+      }
+    }
+  })
+  .await
+  .expect("timed out waiting for RemoveDir on moved-out `tree`");
+
+  // Recreate `tree` as a directory and wait for CreateDir so notify attaches a watch to `tree`.
+  // Then create a regular file at `tree/nested` and remove it: because `tree/nested` was pruned
+  // from `known_dirs`, its removal must be classified as a file removal (`Remove`) and trigger
+  // `on_change`, not `RemoveDir`.
+  std::fs::create_dir(&tree).unwrap();
+  tokio::time::timeout(Duration::from_secs(3), async {
+    loop {
+      let ev = ev_rx.recv().await.expect("watch event channel closed");
+      if ev.url.as_str().ends_with("/tree/") && ev.kind == WatchEventKind::CreateDir {
+        return;
+      }
+    }
+  })
+  .await
+  .expect("timed out waiting for CreateDir on recreated `tree`");
+
+  let nested_file = tree.join("nested");
+  std::fs::write(&nested_file, b"now-a-file").unwrap();
+  tokio::time::timeout(Duration::from_secs(3), async {
+    loop {
+      let ev = ev_rx.recv().await.expect("watch event channel closed");
+      if ev.url.as_str().ends_with("/tree/nested") && matches!(ev.kind, WatchEventKind::Create | WatchEventKind::Modify) {
+        return;
+      }
+    }
+  })
+  .await
+  .expect("timed out waiting for file create event on recreated `tree/nested`");
+
+  while ch_rx.try_recv().is_ok() {}
+  std::fs::remove_file(&nested_file).unwrap();
+  let removed_ev = tokio::time::timeout(Duration::from_secs(3), async {
+    loop {
+      let ev = ev_rx.recv().await.expect("watch event channel closed");
+      if ev.url.as_str().ends_with("/tree/nested") || ev.url.as_str().ends_with("/tree/nested/") {
+        return ev;
+      }
+    }
+  })
+  .await
+  .expect("timed out waiting for remove event on `tree/nested` file");
+  assert_eq!(removed_ev.kind, WatchEventKind::Remove, "recreated file at former nested dir path must not be classified as RemoveDir");
+
+  let changed_url = tokio::time::timeout(Duration::from_secs(3), async {
+    loop {
+      let url = ch_rx.recv().await.expect("on_change channel closed");
+      if url.as_str().ends_with("/tree/nested") {
+        return url;
+      }
+    }
+  })
+  .await
+  .expect("timed out waiting for on_change on removed `tree/nested` file");
+  assert!(changed_url.as_str().ends_with("/tree/nested"));
 
   watcher.dispose();
   dispose();

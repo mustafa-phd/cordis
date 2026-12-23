@@ -317,7 +317,6 @@ async fn local_policy_single_file_only_staged_write_fails_closed() {
   assert_eq!(entries.len(), 1);
 }
 
-#[cfg(feature = "conformance")]
 #[tokio::test]
 async fn confined_nested_traversal_and_exclusive_leaf_creation() {
   let base = TempDir::new("cap-ok");
@@ -344,7 +343,6 @@ async fn confined_nested_traversal_and_exclusive_leaf_creation() {
   assert_eq!(err.code, FsErrorCode::AlreadyExists);
 }
 
-#[cfg(feature = "conformance")]
 #[tokio::test]
 async fn confined_rejects_escape_paths_symlinks_and_nondir_parents() {
   let base = TempDir::new("cap-reject");
