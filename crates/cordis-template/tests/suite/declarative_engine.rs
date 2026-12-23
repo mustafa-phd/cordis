@@ -1140,3 +1140,131 @@ async fn borrowed_frontmatter_locals_shadowing_chaining_and_budget() {
   owned_ctx.limits.max_allocations = expected_len * 3 - 1;
   assert!(matches!(render_to_string(&owned_tpl, &chained_props, &owned_ctx), Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { .. }, .. })));
 }
+
+#[tokio::test]
+async fn evaluates_arithmetic_operators_precedence_associativity_and_unary_negation() {
+  let hosts = HostRegistry::new();
+  let env = props([
+    ("price", TemplateValue::Int(25)),
+    ("qty", TemplateValue::Int(4)),
+    ("discount", TemplateValue::Int(10)),
+    ("offset", TemplateValue::Int(7)),
+    ("a", TemplateValue::Int(6)),
+    ("b", TemplateValue::Int(3)),
+    ("half", TemplateValue::Float(2.5)),
+    ("obj", TemplateValue::Map(props([("val", TemplateValue::Int(9))]))),
+    ("arr", TemplateValue::List(vec![TemplateValue::Int(1), TemplateValue::Int(12)])),
+  ]);
+  let mut budget = VmBudget::new(VmLimits::default());
+
+  // Precedence: *, /, % bind tighter than +, -, which bind tighter than comparisons and logical ops.
+  assert_eq!(eval_expression("2 + 3 * 4", &env, &hosts, &mut budget).unwrap(), TemplateValue::Int(14));
+  assert_eq!(eval_expression("10 - 2 * 3 + 8 / 2", &env, &hosts, &mut budget).unwrap(), TemplateValue::Int(8));
+  assert_eq!(eval_expression("price * qty - discount", &env, &hosts, &mut budget).unwrap(), TemplateValue::Int(90));
+  assert_eq!(eval_expression("qty % 2 == 0 && offset % 2 == 1", &env, &hosts, &mut budget).unwrap(), TemplateValue::Bool(true));
+  assert_eq!(eval_expression("a * b > price - offset", &env, &hosts, &mut budget).unwrap(), TemplateValue::Bool(false));
+
+  // Left-to-right associativity for -, +, *, /, %.
+  assert_eq!(eval_expression("10 - 3 - 2", &env, &hosts, &mut budget).unwrap(), TemplateValue::Int(5));
+  assert_eq!(eval_expression("10 - 3 + 2", &env, &hosts, &mut budget).unwrap(), TemplateValue::Int(9));
+  assert_eq!(eval_expression("24 / 6 / 2", &env, &hosts, &mut budget).unwrap(), TemplateValue::Int(2));
+  assert_eq!(eval_expression("12 / 3 * 2", &env, &hosts, &mut budget).unwrap(), TemplateValue::Int(8));
+  assert_eq!(eval_expression("17 % 10 % 4", &env, &hosts, &mut budget).unwrap(), TemplateValue::Int(3));
+
+  // Mixed Int/Float promotion.
+  assert_eq!(eval_expression("a - half", &env, &hosts, &mut budget).unwrap(), TemplateValue::Float(3.5));
+  assert_eq!(eval_expression("qty * half", &env, &hosts, &mut budget).unwrap(), TemplateValue::Float(10.0));
+  assert_eq!(eval_expression("offset / 2.0", &env, &hosts, &mut budget).unwrap(), TemplateValue::Float(3.5));
+  assert_eq!(eval_expression("5.5 % 2", &env, &hosts, &mut budget).unwrap(), TemplateValue::Float(1.5));
+
+  // Unary negation for variables, grouped expressions, fields, indices, double negation, floats, and i64::MIN literal.
+  assert_eq!(eval_expression("-offset", &env, &hosts, &mut budget).unwrap(), TemplateValue::Int(-7));
+  assert_eq!(eval_expression("-(a + b)", &env, &hosts, &mut budget).unwrap(), TemplateValue::Int(-9));
+  assert_eq!(eval_expression("-obj.val", &env, &hosts, &mut budget).unwrap(), TemplateValue::Int(-9));
+  assert_eq!(eval_expression("-arr[1]", &env, &hosts, &mut budget).unwrap(), TemplateValue::Int(-12));
+  assert_eq!(eval_expression("--offset", &env, &hosts, &mut budget).unwrap(), TemplateValue::Int(7));
+  assert_eq!(eval_expression("-half", &env, &hosts, &mut budget).unwrap(), TemplateValue::Float(-2.5));
+  assert_eq!(eval_expression("a - -b", &env, &hosts, &mut budget).unwrap(), TemplateValue::Int(9));
+  assert_eq!(eval_expression("a * -b", &env, &hosts, &mut budget).unwrap(), TemplateValue::Int(-18));
+  assert_eq!(eval_expression("-9223372036854775808", &env, &hosts, &mut budget).unwrap(), TemplateValue::Int(i64::MIN));
+
+  // End-to-end template rendering + postcard roundtrip for all new AST variants.
+  let tpl_src = "---\nconst net = price * qty - discount;\nconst neg = -offset;\n---\n<p>{net}|{neg}|{-(a + b)}|{#if net % 10 == 0}even{/if}</p>";
+  let tpl = compile(tpl_src);
+  assert_eq!(CompiledTemplate::from_postcard(&tpl.to_postcard().unwrap()).unwrap(), tpl);
+  assert_eq!(render_all_modes(&tpl, &env, &RenderContext::new()).await, "<p>90|-7|-9|even</p>");
+
+  // Depth limit enforcement for Expr::Neg at compile time and during postcard validation.
+  let mut shallow = VmBudget::new(VmLimits { max_depth: 3, ..VmLimits::default() });
+  assert!(matches!(eval_expression("----offset", &env, &hosts, &mut shallow), Err(TemplateError::Vm { kind: VmErrorKind::DepthExceeded { limit: 3 }, .. })));
+
+  let mut deep_neg = Expr::Var("offset".into());
+  for _ in 0..8 {
+    deep_neg = Expr::Neg(Box::new(deep_neg));
+  }
+  let mut deep_tpl = compile("");
+  deep_tpl.ops = vec![IrOp::TextExpr { expr: deep_neg, span: SourceSpan::default(), context: EscapeContext::Text }];
+  let bytes = deep_tpl.to_postcard().unwrap();
+  let tight = VmLimits { max_depth: 4, ..VmLimits::default() };
+  assert!(matches!(CompiledTemplate::from_postcard_with_limits(&bytes, &tight), Err(TemplateError::Vm { kind: VmErrorKind::DepthExceeded { limit: 4 }, .. })));
+}
+
+#[test]
+fn rejects_arithmetic_overflow_zero_division_and_type_mismatches_with_vm_errors() {
+  let hosts = HostRegistry::new();
+  let env = props([
+    ("min_i", TemplateValue::Int(i64::MIN)),
+    ("max_i", TemplateValue::Int(i64::MAX)),
+    ("neg_one", TemplateValue::Int(-1)),
+    ("zero_i", TemplateValue::Int(0)),
+    ("zero_f", TemplateValue::Float(0.0)),
+    ("s", TemplateValue::from("text")),
+    ("flag", TemplateValue::Bool(true)),
+  ]);
+
+  // Checked overflow and division/modulo by zero must return TemplateError::Vm without panicking.
+  for expr in [
+    "-min_i", "--9223372036854775808", "max_i + 1", "min_i - 1", "max_i * 2", "10 / 0", "10 / zero_i", "10 % 0", "10 % zero_i", "10.0 / 0.0", "10 / zero_f", "10.0 / zero_i", "10.0 % 0.0",
+    "10 % zero_f", "10.0 % zero_i", "min_i / -1", "min_i / neg_one", "min_i % -1", "min_i % neg_one",
+  ] {
+    let mut budget = VmBudget::new(VmLimits::default());
+    let err = eval_expression(expr, &env, &hosts, &mut budget).unwrap_err();
+    assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::ArithmeticError(_), .. }), "expected ArithmeticError for `{expr}`, got {err:?}");
+  }
+
+  // Non-numeric operands return TypeMismatch.
+  for expr in ["-s", "-flag", "s - 1", "flag * 2", "s / 2", "s % 2"] {
+    let mut budget = VmBudget::new(VmLimits::default());
+    let err = eval_expression(expr, &env, &hosts, &mut budget).unwrap_err();
+    assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::TypeMismatch(_), .. }), "expected TypeMismatch for `{expr}`, got {err:?}");
+  }
+}
+
+#[test]
+fn reports_exact_subslice_parse_error_spans_across_frontmatter_directives_props_and_multiline_exprs() {
+  let cases: &[(&str, &str)] = &[
+    ("frontmatter binding", "---\nconst x = a + $;\n---\n<p>{x}</p>"),
+    ("indented frontmatter with BOM and CRLF", "\u{FEFF}---\r\n  let total =   price * $;\r\n---\r\n<p>{total}</p>"),
+    ("@html with leading spaces", "<div>\n  {  @html   foo + $ }\n</div>"),
+    ("#if condition", "<p>\n  {#if   a + $}ok{/if}\n</p>"),
+    (":else if condition", "<p>\n  {#if ok}a\n  {:else if   b * $}b{/if}\n</p>"),
+    ("start-tag :else if condition", "<div\n  {#if ok}class=\"a\"{:else if  b + $}class=\"b\"{/if}></div>"),
+    ("#each iterable", "<ul>\n  {#each   items + $ as it}<li>{it}</li>{/each}\n</ul>"),
+    ("component prop single-line", "<Card\n  count={   a + $ } />"),
+    ("component prop multi-line", "<Card\n  count={\n    a +\n      $\n  } />"),
+    ("multi-line text expression", "<p>{\n  a +\n    b *\n      $\n}</p>"),
+    ("multi-line text expression starting on first line", "<p>{ a +\n  b -\n  $ }</p>"),
+  ];
+
+  for &(label, src) in cases {
+    let expected_off = src.find('$').expect("test case must contain `$` marker");
+    let expected = SourceSpan::from_offset(src, expected_off);
+    let err = TemplateCompiler::new().compile(src).unwrap_err();
+    assert!(
+      matches!(err, TemplateError::Parse { span, .. } if span == expected),
+      "case `{label}`: expected Parse error at {expected:?} (line {}, col {}), got {err:?}",
+      expected.line,
+      expected.column
+    );
+  }
+}
