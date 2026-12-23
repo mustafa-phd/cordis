@@ -30,8 +30,8 @@ mod security_hardening;
 mod wire_roundtrips {
   use std::collections::BTreeMap;
 
-  use cordis_package_wasm::wire::codec::{GuestError, decode, decode_bounded, encode, encode_bounded};
-  use cordis_package_wasm::wire::config::{ConfigFieldSchema, ConfigFieldType, ConfigSchema, WireConfigValue};
+  use cordis_package_wasm::wire::codec::{DEFAULT_MAX_WIRE_DEPTH, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, GuestError, decode, decode_bounded, decode_bounded_with_depth, encode, encode_bounded};
+  use cordis_package_wasm::wire::config::{ConfigFieldSchema, ConfigFieldType, ConfigSchema, WasmConfigEntry, WasmConfigField, WasmConfigValue, WireConfigValue, decode_config_entries};
   use cordis_package_wasm::wire::fs::{DirEntry, EntryType, ReadDirResponse, ReadFileRequest, ReadFileResponse, Stats, WatchEvent, WatchEventKind, WriteFileRequest};
   use cordis_package_wasm::wire::services::env::{EnvGetRequest, EnvGetResponse};
   use cordis_package_wasm::wire::services::http::{HttpRequest, HttpResponse};
@@ -157,6 +157,114 @@ mod wire_roundtrips {
       payload: b"tick".to_vec(),
     };
     assert_eq!(decode::<ScheduleNamedTimerRequest>(&encode(&timer_req).unwrap()).unwrap(), timer_req);
+  }
+
+  #[test]
+  fn wire_codec_decode_bounded_enforces_depth_size_and_trailing_limits() {
+    fn nested_wire_value(depth: usize) -> WireConfigValue {
+      let mut val = WireConfigValue::Int(42);
+      for _ in 0..depth {
+        val = WireConfigValue::Array(vec![val]);
+      }
+      val
+    }
+
+    // Shallow nesting succeeds within explicit depth limit.
+    let shallow = nested_wire_value(2);
+    let shallow_bytes = encode_bounded(&shallow, 256).unwrap();
+    assert_eq!(decode_bounded_with_depth::<WireConfigValue>(&shallow_bytes, 256, 16).unwrap(), shallow);
+
+    // Exceeding explicit depth limit returns GuestError::DepthExceeded.
+    let too_deep = nested_wire_value(8);
+    let too_deep_bytes = encode_bounded(&too_deep, 1024).unwrap();
+    assert_eq!(decode_bounded_with_depth::<WireConfigValue>(&too_deep_bytes, 1024, 4), Err(GuestError::DepthExceeded { max: 4 }));
+
+    // Exceeding default depth limit returns GuestError::DepthExceeded with DEFAULT_MAX_WIRE_DEPTH.
+    let default_overflow = nested_wire_value(DEFAULT_MAX_WIRE_DEPTH + 4);
+    let default_overflow_bytes = encode(&default_overflow).unwrap();
+    assert_eq!(decode_bounded::<WireConfigValue>(&default_overflow_bytes, DEFAULT_MAX_WIRE_PAYLOAD_BYTES), Err(GuestError::DepthExceeded { max: DEFAULT_MAX_WIRE_DEPTH }));
+
+    // Size limit takes precedence before deserialization.
+    assert_eq!(decode_bounded::<WireConfigValue>(&shallow_bytes, 2), Err(GuestError::PayloadTooLarge { size: shallow_bytes.len(), limit: 2 }));
+
+    // Trailing bytes rejected.
+    let mut with_trailing = shallow_bytes;
+    with_trailing.extend_from_slice(&[0xDE, 0xAD]);
+    assert_eq!(decode_bounded::<WireConfigValue>(&with_trailing, 256), Err(GuestError::TrailingBytes { remaining: 2 }));
+  }
+
+  #[test]
+  fn http_envelopes_bounded_and_postcard_methods_round_trip_and_enforce_bounds() {
+    let req = HttpRequestEnvelope {
+      method: "POST".to_owned(),
+      url: "/v1/items?limit=5".to_owned(),
+      path: "/v1/items".to_owned(),
+      query: vec![("limit".to_owned(), "5".to_owned())],
+      headers: vec![("content-type".to_owned(), "application/x-postcard".to_owned())],
+      params: BTreeMap::from([("id".to_owned(), "7".to_owned())]),
+      body: b"payload".to_vec(),
+    };
+    let req_bytes = req.to_postcard_bounded().expect("bounded request encode");
+    assert_eq!(HttpRequestEnvelope::from_postcard_bounded(&req_bytes).unwrap(), req);
+    assert_eq!(HttpRequestEnvelope::from_postcard(&req_bytes).unwrap(), req);
+
+    let mut req_trailing = req_bytes;
+    req_trailing.push(0x01);
+    assert_eq!(HttpRequestEnvelope::from_postcard_bounded(&req_trailing), Err(GuestError::TrailingBytes { remaining: 1 }));
+    assert_eq!(HttpRequestEnvelope::from_postcard(&req_trailing), Err(postcard::Error::DeserializeBadEncoding));
+
+    let oversized_req = HttpRequestEnvelope { body: vec![0xAA; DEFAULT_MAX_WIRE_PAYLOAD_BYTES + 16], ..req.clone() };
+    assert!(matches!(oversized_req.to_postcard_bounded(), Err(GuestError::PayloadTooLarge { limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES, .. })));
+    let raw_oversized_req = oversized_req.to_postcard().expect("raw postcard encode");
+    assert!(matches!(HttpRequestEnvelope::from_postcard_bounded(&raw_oversized_req), Err(GuestError::PayloadTooLarge { limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES, .. })));
+    assert_eq!(HttpRequestEnvelope::from_postcard(&raw_oversized_req), Err(postcard::Error::DeserializeBadEncoding));
+
+    let bad_req = HttpRequestEnvelope { headers: vec![("bad\r\nheader".to_owned(), "v".to_owned())], ..req };
+    assert!(matches!(bad_req.to_postcard_bounded(), Err(GuestError::Postcard(postcard::Error::SerdeSerCustom))));
+
+    let resp = HttpResponseEnvelope::ok(b"hello".to_vec()).header("x-id", "42");
+    let resp_bytes = resp.to_postcard_bounded().expect("bounded response encode");
+    assert_eq!(HttpResponseEnvelope::from_postcard_bounded(&resp_bytes).unwrap(), resp);
+    assert_eq!(HttpResponseEnvelope::from_postcard(&resp_bytes).unwrap(), resp);
+
+    let mut resp_trailing = resp_bytes;
+    resp_trailing.push(0xFF);
+    assert_eq!(HttpResponseEnvelope::from_postcard_bounded(&resp_trailing), Err(GuestError::TrailingBytes { remaining: 1 }));
+    assert_eq!(HttpResponseEnvelope::from_postcard(&resp_trailing), Err(postcard::Error::DeserializeBadEncoding));
+
+    let oversized_resp = HttpResponseEnvelope::ok(vec![0xBB; DEFAULT_MAX_WIRE_PAYLOAD_BYTES + 16]);
+    assert!(matches!(oversized_resp.to_postcard_bounded(), Err(GuestError::PayloadTooLarge { limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES, .. })));
+    let raw_oversized_resp = oversized_resp.to_postcard().expect("raw postcard encode");
+    assert!(matches!(HttpResponseEnvelope::from_postcard_bounded(&raw_oversized_resp), Err(GuestError::PayloadTooLarge { limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES, .. })));
+    assert_eq!(HttpResponseEnvelope::from_postcard(&raw_oversized_resp), Err(postcard::Error::DeserializeBadEncoding));
+  }
+
+  #[test]
+  fn wire_config_entries_round_trip_and_deserialize() {
+    let entries =
+      vec![WasmConfigEntry { key: "nested".to_owned(), value: WasmConfigValue::Object(vec![WasmConfigField { key: "flag".to_owned(), node: 0 }]), nodes: vec![WasmConfigValue::Bool(true)] }];
+    let encoded = encode(&entries).unwrap();
+    let decoded: Vec<WasmConfigEntry> = decode(&encoded).unwrap();
+    assert_eq!(decoded, entries);
+
+    let map: BTreeMap<String, BTreeMap<String, bool>> = decode_config_entries(&decoded).unwrap();
+    assert!(map["nested"]["flag"]);
+  }
+
+  #[cfg(feature = "host")]
+  #[test]
+  fn abi_decode_postcard_enforces_size_and_depth_bounds() {
+    use cordis_package_wasm::{WasmHostError, decode_postcard};
+
+    let oversized = vec![0u8; 4 * 1024 * 1024 + 1];
+    assert!(matches!(decode_postcard::<Vec<u8>>(&oversized), Err(WasmHostError::PayloadTooLarge { .. })));
+
+    let mut deep = WireConfigValue::Null;
+    for _ in 0..140 {
+      deep = WireConfigValue::Array(vec![deep]);
+    }
+    let deep_bytes = encode(&deep).unwrap();
+    assert!(matches!(decode_postcard::<WireConfigValue>(&deep_bytes), Err(WasmHostError::Postcard(postcard::Error::DeserializeBadEncoding))));
   }
 }
 

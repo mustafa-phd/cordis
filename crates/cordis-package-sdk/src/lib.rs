@@ -31,8 +31,8 @@ pub use alloc::format;
 pub use alloc::string::{String, ToString};
 pub use alloc::vec;
 pub use alloc::vec::Vec;
-pub use codec::{DEFAULT_MAX_WIRE_PAYLOAD_BYTES, GuestError, MAX_WIRE_PAYLOAD_BYTES, decode, decode_bounded, encode, encode_bounded};
-pub use config::{ConfigFieldSchema, ConfigFieldType, ConfigSchema, WireConfigValue};
+pub use codec::{DEFAULT_MAX_WIRE_DEPTH, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, GuestError, MAX_WIRE_PAYLOAD_BYTES, decode, decode_bounded, decode_bounded_with_depth, encode, encode_bounded};
+pub use config::{ConfigFieldSchema, ConfigFieldType, ConfigSchema, MAX_CONFIG_DECODE_DEPTH, WasmConfigEntry, WasmConfigField, WasmConfigValue, WireConfigValue, decode_config_entries};
 #[cfg(all(feature = "runtime", feature = "std"))]
 pub use rpc::http::{HttpRequestStream, HttpResponseStream};
 #[cfg(all(feature = "runtime", feature = "std"))]
@@ -622,11 +622,23 @@ pub trait CordisPlugin {
   }
 }
 
-/// Decodes `apply` bytes into `P::Config` (treating empty bytes as `postcard` empty payload) and calls `P::apply`.
+/// Decodes `apply` bytes into `P::Config` and calls `P::apply`.
+///
+/// - Empty slices `&[]` deserialize through an empty [`WasmConfigEntry`] map (supporting both `()`
+///   and `#[serde(default)]` structs).
+/// - Non-empty slices are decoded as `Vec<WasmConfigEntry>` first and deserialized via
+///   [`decode_config_entries`], falling back to positional `decode::<P::Config>` only when
+///   `Vec<WasmConfigEntry>` decoding fails.
 #[cfg(all(feature = "runtime", feature = "std"))]
 #[doc(hidden)]
 pub fn __apply_trait_plugin<P: CordisPlugin>(config_bytes: &[u8]) -> Result<(), String> {
-  let cfg: P::Config = decode(config_bytes).map_err(|e| format!("config decode failed: {e}"))?;
+  let cfg: P::Config = if config_bytes.is_empty() {
+    decode_config_entries(&[]).map_err(|e| format!("config decode failed: {e}"))?
+  } else if let Ok(entries) = decode::<Vec<WasmConfigEntry>>(config_bytes) {
+    decode_config_entries(&entries).map_err(|e| format!("config decode failed: {e}"))?
+  } else {
+    decode(config_bytes).map_err(|e| format!("config decode failed: {e}"))?
+  };
   P::apply(cfg)
 }
 
@@ -634,10 +646,11 @@ pub fn __apply_trait_plugin<P: CordisPlugin>(config_bytes: &[u8]) -> Result<(), 
 #[cfg(all(feature = "runtime", feature = "std"))]
 pub mod prelude {
   pub use crate::{
-    ConfigFieldSchema, ConfigFieldType, ConfigSchema, CordisPlugin, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Deserialize, GuestError, HostLogLevel, HttpNext, HttpRequestEnvelope, HttpRequestStream,
-    HttpResponseEnvelope, HttpResponseStream, HttpRouter, KvStore, MAX_WIRE_PAYLOAD_BYTES, SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR,
-    SERVICE_TIMER, SERVICE_VARIABLES, Serialize, ServiceRouter, String, ToString, Vec, WireConfigValue, call, call_raw, decode, decode_bounded, emit, emit_raw, encode, encode_bounded, env,
-    export_plugin, format, fs, http, kv, log, logger, on, on_dispose, on_raw, plugin, provide, register_callback, register_callback_raw, rpc, server, ssr, timer, unregister_callback, variables, vec,
+    ConfigFieldSchema, ConfigFieldType, ConfigSchema, CordisPlugin, DEFAULT_MAX_WIRE_DEPTH, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Deserialize, GuestError, HostLogLevel, HttpNext, HttpRequestEnvelope,
+    HttpRequestStream, HttpResponseEnvelope, HttpResponseStream, HttpRouter, KvStore, MAX_CONFIG_DECODE_DEPTH, MAX_WIRE_PAYLOAD_BYTES, SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_KV,
+    SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES, Serialize, ServiceRouter, String, ToString, Vec, WasmConfigEntry, WasmConfigField, WasmConfigValue, WireConfigValue,
+    call, call_raw, decode, decode_bounded, decode_bounded_with_depth, decode_config_entries, emit, emit_raw, encode, encode_bounded, env, export_plugin, format, fs, http, kv, log, logger, on,
+    on_dispose, on_raw, plugin, provide, register_callback, register_callback_raw, rpc, server, ssr, timer, unregister_callback, variables, vec,
   };
 }
 

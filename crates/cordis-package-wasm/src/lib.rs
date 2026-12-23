@@ -6,6 +6,8 @@
 extern crate alloc;
 
 pub mod wire;
+#[cfg(not(feature = "host"))]
+pub use wire::config::{WasmConfigEntry, WasmConfigField, WasmConfigValue};
 
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 mod runtime;
@@ -85,6 +87,7 @@ pub use wasm_policy::{FORBIDDEN_NATIVE_EXTENSION_STEMS, find_forbidden_native_ex
 #[cfg(feature = "host")]
 pub mod abi {
   use crate::error::WasmHostError;
+  pub use crate::wire::config::{WasmConfigEntry, WasmConfigField, WasmConfigValue};
   pub use crate::wire::fs::{
     DirEntry as FsDirEntry, EntryType as FsEntryType, MkdirRequest as FsMkdirRequest, ReadDirRequest as FsReadDirRequest, ReadDirResponse as FsReadDirResponse, ReadFileRequest as FsReadFileRequest,
     ReadFileResponse as FsReadFileResponse, RemoveRequest as FsRemoveRequest, RenameRequest as FsRenameRequest, StatRequest as FsStatRequest, Stats as FsStats, WatchEvent as FsWatchEvent,
@@ -121,7 +124,13 @@ pub mod abi {
     cordis_integrity::codec::encode_postcard(v).map_err(WasmHostError::from)
   }
   pub fn decode_postcard<T: DeserializeOwned>(b: &[u8]) -> Result<T, WasmHostError> {
-    cordis_integrity::codec::decode_postcard(b).map_err(WasmHostError::from)
+    cordis_integrity::codec::decode_postcard_bounded(b).map_err(|err| match err {
+      cordis_integrity::codec::PostcardDecodeError::PayloadTooLarge { actual, max } => WasmHostError::PayloadTooLarge { actual_bytes: actual, max_bytes: max },
+      cordis_integrity::codec::PostcardDecodeError::DepthExceeded { .. } | cordis_integrity::codec::PostcardDecodeError::TrailingBytes { .. } => {
+        WasmHostError::Postcard(postcard::Error::DeserializeBadEncoding)
+      }
+      cordis_integrity::codec::PostcardDecodeError::Postcard(e) => WasmHostError::Postcard(e),
+    })
   }
 
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -145,43 +154,6 @@ pub mod abi {
 
   #[cfg(not(target_arch = "wasm32"))]
   pub type WasmLogSink = Arc<dyn Fn(&str, WasmLogLevel, &str) + Send + Sync + 'static>;
-
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  pub struct WasmConfigField {
-    pub key: String,
-    pub node: u32,
-  }
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  pub struct WasmConfigEntry {
-    pub key: String,
-    pub value: WasmConfigValue,
-    pub nodes: Vec<WasmConfigValue>,
-  }
-  #[derive(Debug, Clone, Serialize, Deserialize)]
-  pub enum WasmConfigValue {
-    Null,
-    Bool(bool),
-    Int(i64),
-    Float(f64),
-    String(String),
-    Array(Vec<u32>),
-    Object(Vec<WasmConfigField>),
-  }
-  impl PartialEq for WasmConfigValue {
-    fn eq(&self, o: &Self) -> bool {
-      match (self, o) {
-        (Self::Null, Self::Null) => true,
-        (Self::Bool(a), Self::Bool(b)) => a == b,
-        (Self::Int(a), Self::Int(b)) => a == b,
-        (Self::Float(a), Self::Float(b)) => a.to_bits() == b.to_bits(),
-        (Self::String(a), Self::String(b)) => a == b,
-        (Self::Array(a), Self::Array(b)) => a == b,
-        (Self::Object(a), Self::Object(b)) => a == b,
-        _ => false,
-      }
-    }
-  }
-  impl Eq for WasmConfigValue {}
 
   /// Single-representation binary `postcard` configuration passed to `guest.apply(config)`.
   #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
