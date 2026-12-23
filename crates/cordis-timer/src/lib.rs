@@ -8,23 +8,10 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+pub use cordis_package_wasm::wire::services::timer::{ConflictPolicy, NamedTimerKind};
 pub use cron::{CronError, CronSchedule, MAX_UTC_OFFSET_SECS, MIN_UTC_OFFSET_SECS};
 #[cfg(not(target_arch = "wasm32"))]
 pub use service::{TimerHandle, TimerService};
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ConflictPolicy {
-  #[default]
-  Reject,
-  Replace,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum NamedTimerKind {
-  Timeout { delay_ms: u64 },
-  Interval { delay_ms: u64 },
-  Cron { expression: String, utc_offset_secs: i32 },
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NamedTimerInfo {

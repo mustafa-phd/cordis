@@ -891,6 +891,160 @@ pub mod error {
   impl std::error::Error for CoreError {}
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+mod lru {
+  use std::borrow::Borrow;
+  use std::collections::HashMap;
+  use std::hash::Hash;
+
+  struct LruEntry<K, V> {
+    key: K,
+    val: V,
+    prev: Option<usize>,
+    next: Option<usize>,
+  }
+
+  pub struct LruCache<K, V> {
+    cap: usize,
+    map: HashMap<K, usize>,
+    entries: Vec<Option<LruEntry<K, V>>>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+  }
+
+  impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
+    pub fn with_capacity(cap: usize) -> Self {
+      let c = cap.min(64);
+      Self { cap, map: HashMap::with_capacity(c), entries: Vec::with_capacity(c), free: Vec::new(), head: None, tail: None }
+    }
+    pub fn len(&self) -> usize {
+      self.map.len()
+    }
+    pub fn is_empty(&self) -> bool {
+      self.map.is_empty()
+    }
+    #[doc(hidden)]
+    pub fn slab_len(&self) -> usize {
+      self.entries.len()
+    }
+    pub fn get<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<&V>
+    where
+      K: Borrow<Q>,
+    {
+      let idx = *self.map.get(k)?;
+      self.move_to_tail(idx);
+      self.entries[idx].as_ref().map(|e| &e.val)
+    }
+    pub fn get_mut<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<&mut V>
+    where
+      K: Borrow<Q>,
+    {
+      let idx = *self.map.get(k)?;
+      self.move_to_tail(idx);
+      self.entries[idx].as_mut().map(|e| &mut e.val)
+    }
+    pub fn drain_all(&mut self) -> Vec<V> {
+      (self.head, self.tail) = (None, None);
+      self.map.clear();
+      self.free.clear();
+      self.entries.drain(..).flatten().map(|e| e.val).collect()
+    }
+    pub fn clear(&mut self) {
+      let _ = self.drain_all();
+    }
+    fn link_tail(&mut self, idx: usize) {
+      let old = self.tail.replace(idx);
+      match old {
+        Some(t) => {
+          if let Some(e) = self.entries[t].as_mut() {
+            e.next = Some(idx);
+          }
+        }
+        None => self.head = Some(idx),
+      }
+      if let Some(e) = self.entries[idx].as_mut() {
+        (e.prev, e.next) = (old, None);
+      }
+    }
+    pub fn remove<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<V>
+    where
+      K: Borrow<Q>,
+    {
+      let idx = self.map.remove(k)?;
+      self.unlink(idx);
+      self.free.push(idx);
+      self.entries[idx].take().map(|e| e.val)
+    }
+    fn unlink(&mut self, idx: usize) {
+      let Some((prev, next)) = self.entries[idx].as_ref().map(|e| (e.prev, e.next)) else {
+        return;
+      };
+      match prev {
+        Some(p) => {
+          if let Some(e) = self.entries[p].as_mut() {
+            e.next = next;
+          }
+        }
+        None => self.head = next,
+      }
+      match next {
+        Some(n) => {
+          if let Some(e) = self.entries[n].as_mut() {
+            e.prev = prev;
+          }
+        }
+        None => self.tail = prev,
+      }
+    }
+    fn move_to_tail(&mut self, idx: usize) {
+      if self.tail == Some(idx) {
+        return;
+      }
+      self.unlink(idx);
+      self.link_tail(idx);
+    }
+    pub fn insert(&mut self, k: K, v: V) -> Option<V> {
+      if self.cap == 0 {
+        return None;
+      }
+      if let Some(&idx) = self.map.get(&k) {
+        self.move_to_tail(idx);
+        return self.entries[idx].as_mut().map(|e| std::mem::replace(&mut e.val, v));
+      }
+      let mut evicted = None;
+      while self.map.len() >= self.cap
+        && let Some(idx) = self.head
+        && let Some(entry) = self.entries[idx].take()
+      {
+        self.head = entry.next;
+        match entry.next {
+          Some(n) => {
+            if let Some(e) = self.entries[n].as_mut() {
+              e.prev = None;
+            }
+          }
+          None => self.tail = None,
+        }
+        self.map.remove(&entry.key);
+        self.free.push(idx);
+        evicted = Some(entry.val);
+      }
+      let entry = LruEntry { key: k.clone(), val: v, prev: None, next: None };
+      let idx = if let Some(slot) = self.free.pop() {
+        self.entries[slot] = Some(entry);
+        slot
+      } else {
+        self.entries.push(Some(entry));
+        self.entries.len() - 1
+      };
+      self.link_tail(idx);
+      self.map.insert(k, idx);
+      evicted
+    }
+  }
+}
+
 pub use codec::{HexDecodeError, PostcardCodec, decode_hex_array, decode_hex_bytes, decode_postcard, encode_hex_lower, encode_postcard, hex_nibble};
 pub use component::{Component, ComponentRegistry, ErrorEvent, FiberErrorReport, Inject, ReplaceEvent};
 pub use context::{Context, DEFAULT_APPLY_TIMEOUT, DEFAULT_DISPOSE_TIMEOUT, RealmId};
@@ -899,5 +1053,7 @@ pub use effect::{AbortController, AbortSignal, AbortSubscription, AbortedFuture,
 pub use error::{AccessError, AccessErrorInner, AccessErrorKind, AggregateError, CoreError, CoreErrorKind, FiberError, FiberErrorCode};
 pub use events::{AsyncCascadeMode, AsyncMode, CascadeMode, EventEmitter, EventKey, EventMode, EventOptions, Scope, SyncMode};
 pub use fiber::{Fiber, FiberOptions, FiberSnapshot, FiberState, FiberUpdateEvent, RuntimeObservation, UpdateNext};
+#[cfg(not(target_arch = "wasm32"))]
+pub use lru::LruCache;
 pub use plugin::{Plugin, PluginError, PluginFiber};
 pub use service::{CallableService, Located, Scoped, Service, ServiceChangePayload, ServiceEvent, ServiceImpl, ServiceRegistry, locate};

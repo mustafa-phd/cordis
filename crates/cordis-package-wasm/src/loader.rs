@@ -8,7 +8,7 @@ use crate::manifest::{
 use crate::signature::{VerifiedWasmArtifact, WasmSignatureEnvelope, WasmTrustPolicy, WasmTrustStore, manifest_signing_payload, verify_manifest_ml_dsa_65_signature_with_digest};
 pub use crate::wasm_policy::FORBIDDEN_NATIVE_EXTENSION_STEMS as FORBIDDEN_NATIVE_EXTENSIONS;
 use cordis_core::lock::{lock, read, write};
-use cordis_core::{Component, Context, CoreError, EffectOutput, ErrorEvent, EventKey, FiberErrorReport, Inject};
+use cordis_core::{Component, Context, CoreError, EffectOutput, ErrorEvent, EventKey, FiberErrorReport, Inject, LruCache};
 use cordis_integrity::{Blake3Hash, Blake3Hasher, IntegrityError, IntegrityLedger, MlDsa65PublicKey, blake3_hash, constant_time_eq_32};
 pub use cordis_integrity::{sha256_bytes, sha256_hex};
 use cordis_spec::ConfigValue;
@@ -257,112 +257,6 @@ async fn race_disposed_with_deadline<T, F: Future<Output = T>>(
       Either::Left(_) => None,
       Either::Right((val, _)) => Some(Ok(val)),
     },
-  }
-}
-
-struct LruNode {
-  key: Blake3Hash,
-  value: Arc<PluginPre>,
-  prev: Option<usize>,
-  next: Option<usize>,
-}
-
-struct ComponentLruCache {
-  capacity: usize,
-  index: HashMap<Blake3Hash, usize>,
-  nodes: Vec<Option<LruNode>>,
-  free: Vec<usize>,
-  head: Option<usize>,
-  tail: Option<usize>,
-}
-
-impl ComponentLruCache {
-  fn new(capacity: usize) -> Self {
-    Self { capacity, index: HashMap::new(), nodes: Vec::new(), free: Vec::new(), head: None, tail: None }
-  }
-  fn len(&self) -> usize {
-    self.index.len()
-  }
-  fn node_mut(&mut self, idx: usize) -> &mut LruNode {
-    self.nodes[idx].as_mut().expect("valid lru node")
-  }
-  fn unlink(&mut self, idx: usize) {
-    let (prev, next) = {
-      let n = self.node_mut(idx);
-      (n.prev.take(), n.next.take())
-    };
-    match prev {
-      Some(p) => self.node_mut(p).next = next,
-      None => self.head = next,
-    }
-    match next {
-      Some(n) => self.node_mut(n).prev = prev,
-      None => self.tail = prev,
-    }
-  }
-  fn push_front(&mut self, idx: usize) {
-    let old_head = self.head;
-    let n = self.node_mut(idx);
-    n.prev = None;
-    n.next = old_head;
-    match old_head {
-      Some(h) => self.node_mut(h).prev = Some(idx),
-      None => self.tail = Some(idx),
-    }
-    self.head = Some(idx);
-  }
-  fn evict_slot(&mut self, idx: usize) {
-    self.unlink(idx);
-    if let Some(node) = self.nodes[idx].take() {
-      self.index.remove(&node.key);
-      self.free.push(idx);
-    }
-  }
-  fn get(&mut self, key: &Blake3Hash) -> Option<Arc<PluginPre>> {
-    let &idx = self.index.get(key)?;
-    if self.head != Some(idx) {
-      self.unlink(idx);
-      self.push_front(idx);
-    }
-    self.nodes[idx].as_ref().map(|n| Arc::clone(&n.value))
-  }
-  fn insert(&mut self, key: Blake3Hash, plugin_pre: Arc<PluginPre>) -> Arc<PluginPre> {
-    if self.capacity == 0 {
-      return plugin_pre;
-    }
-    if let Some(existing) = self.get(&key) {
-      return existing;
-    }
-    if self.index.len() >= self.capacity
-      && let Some(lru_idx) = self.tail
-    {
-      self.evict_slot(lru_idx);
-    }
-    let node = LruNode { key, value: Arc::clone(&plugin_pre), prev: None, next: None };
-    let idx = if let Some(slot) = self.free.pop() {
-      self.nodes[slot] = Some(node);
-      slot
-    } else {
-      self.nodes.push(Some(node));
-      self.nodes.len() - 1
-    };
-    self.index.insert(key, idx);
-    self.push_front(idx);
-    plugin_pre
-  }
-  fn remove(&mut self, key: &Blake3Hash) -> bool {
-    let Some(&idx) = self.index.get(key) else {
-      return false;
-    };
-    self.evict_slot(idx);
-    true
-  }
-  fn clear(&mut self) {
-    self.index.clear();
-    self.nodes.clear();
-    self.free.clear();
-    self.head = None;
-    self.tail = None;
   }
 }
 
@@ -1321,7 +1215,7 @@ pub struct WasmPluginLoader {
   trust_policy: WasmTrustPolicy,
   trust_store: Arc<WasmTrustStore>,
   ledger: Arc<Mutex<IntegrityLedger>>,
-  component_cache: Arc<Mutex<ComponentLruCache>>,
+  component_cache: Arc<Mutex<LruCache<Blake3Hash, Arc<PluginPre>>>>,
   in_flight: InFlightCompileMap,
   tick_epoch: Arc<AtomicU64>,
   compile_count: Arc<AtomicU64>,
@@ -1359,7 +1253,7 @@ impl WasmPluginLoader {
       trust_policy: WasmTrustPolicy::Strict,
       trust_store: Arc::new(WasmTrustStore::new()),
       ledger: Arc::new(Mutex::new(IntegrityLedger::new())),
-      component_cache: Arc::new(Mutex::new(ComponentLruCache::new(cap))),
+      component_cache: Arc::new(Mutex::new(LruCache::with_capacity(cap))),
       in_flight: Arc::new(Mutex::new(HashMap::new())),
       tick_epoch: built.tick_epoch,
       compile_count: Arc::new(AtomicU64::new(0)),
@@ -1374,7 +1268,7 @@ impl WasmPluginLoader {
     self.linker = built.linker;
     self.tick_epoch = built.tick_epoch;
     self.disk_cache = built.disk_cache;
-    self.component_cache = Arc::new(Mutex::new(ComponentLruCache::new(self.limits.max_cached_components)));
+    self.component_cache = Arc::new(Mutex::new(LruCache::with_capacity(self.limits.max_cached_components)));
     self.in_flight = Arc::new(Mutex::new(HashMap::new()));
     self.pending_disk_cache_warning = Arc::new(Mutex::new(built.pending_disk_cache_warning));
     Ok(())
@@ -1555,12 +1449,12 @@ impl WasmPluginLoader {
     self.lock_cache().len()
   }
   pub fn evict_cached_component(&self, bytes: &[u8]) -> bool {
-    self.lock_cache().remove(&blake3_hash(bytes))
+    self.lock_cache().remove(&blake3_hash(bytes)).is_some()
   }
   pub fn clear_component_cache(&self) {
     self.lock_cache().clear();
   }
-  fn lock_cache(&self) -> MutexGuard<'_, ComponentLruCache> {
+  fn lock_cache(&self) -> MutexGuard<'_, LruCache<Blake3Hash, Arc<PluginPre>>> {
     lock(&self.component_cache)
   }
   fn lock_in_flight(&self) -> MutexGuard<'_, HashMap<Blake3Hash, InFlightCompileSender>> {
@@ -1774,7 +1668,7 @@ impl WasmPluginLoader {
     let PreparedWasmModule { bytes, meta } = prepared;
     let digest = meta.digest;
     self.check_wasm_bytes_len(&meta.name, &bytes)?;
-    if let Some(c) = self.lock_cache().get(&digest) {
+    if let Some(c) = self.lock_cache().get(&digest).cloned() {
       return Ok(meta.into_compiled(bytes, c));
     }
     let ctx = || WasmErrorContext::new(&meta.name, WasmLifecycleStage::Compile);
@@ -1785,7 +1679,7 @@ impl WasmPluginLoader {
         let mut map = self.lock_in_flight();
         if let Some(ex) = map.get(&digest) {
           waiter_rx = Some(ex.subscribe());
-        } else if let Some(c) = self.lock_cache().get(&digest) {
+        } else if let Some(c) = self.lock_cache().get(&digest).cloned() {
           return Ok(meta.into_compiled(bytes, c));
         } else {
           let (tx, _rx) = watch::channel(None);
@@ -1812,7 +1706,16 @@ impl WasmPluginLoader {
         .and_then(|r| r.map_err(|e| WasmHostError::from(e).with_context(ctx())));
       match res {
         Ok((pre, bytes)) => {
-          let c = self.lock_cache().insert(digest, Arc::new(pre));
+          let c = {
+            let mut cache = self.lock_cache();
+            if let Some(existing) = cache.get(&digest) {
+              Arc::clone(existing)
+            } else {
+              let pre = Arc::new(pre);
+              cache.insert(digest, Arc::clone(&pre));
+              pre
+            }
+          };
           drop(guard);
           let _ = tx.send(Some(Ok(Arc::clone(&c))));
           return Ok(meta.into_compiled(bytes, c));

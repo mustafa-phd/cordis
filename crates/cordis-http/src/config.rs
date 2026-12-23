@@ -20,23 +20,12 @@ pub use cookie::{CookieJar, CookieStore};
 pub const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_DECOMPRESSION_RATIO: usize = 100;
 
-pub(crate) fn is_valid_http_token(s: &str) -> bool {
-  !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
-}
+pub(crate) use cordis_package_wasm::wire::services::http::is_valid_http_token;
 pub(crate) fn is_valid_http_field_value(s: &str) -> bool {
   s.bytes().all(|b| b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80)
 }
 pub fn decode_percent_strict(input: &str) -> Result<String, &'static str> {
-  let b = input.as_bytes();
-  let mut i = 0;
-  while let Some(pos) = memchr::memchr(b'%', &b[i..]) {
-    let p = i + pos;
-    if b.get(p + 1).copied().and_then(cordis_core::hex_nibble).is_none() || b.get(p + 2).copied().and_then(cordis_core::hex_nibble).is_none() {
-      return Err("malformed percent-encoding");
-    }
-    i = p + 3;
-  }
-  cordis_fs::decode_percent_strict(input).ok_or("invalid UTF-8")
+  cordis_fs::decode_percent_strict_result(input)
 }
 pub fn sanitize_url(raw: &str) -> String {
   Url::parse(raw).map_or_else(

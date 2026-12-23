@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 pub use cordis_package_wasm::{POSTCARD_CONTENT_TYPE, decode_postcard, encode_postcard, is_forbidden_native_extension, is_wasm_path};
 
-pub const SSE_CONTENT_TYPE: &str = "text/event-stream";
+pub use cordis_server::sse::SSE_CONTENT_TYPE;
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(50);
 pub const DEFAULT_MAX_WAIT: Duration = Duration::from_millis(250);
 pub const DEFAULT_MAX_PENDING: usize = 256;
