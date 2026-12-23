@@ -28,10 +28,9 @@ npm run build
 
 ## Loading in the Host
 
-TypeScript/JavaScript components embed StarlingMonkey and require the `polyglot` resource profile (64 MiB module limit, 128 MiB linear memory, 100M fuel). Pass `--profile polyglot` to [`examples/wasmtime-plugin`](../wasmtime-plugin):
+TypeScript/JavaScript components embed StarlingMonkey and require the `polyglot` resource profile (64 MiB module limit, 256 MiB linear memory, 500M init fuel, 25M run fuel). Set `CORDIS_WASM_PLUGIN_PATH` and pass `--profile polyglot` to [`examples/wasmtime-plugin`](../wasmtime-plugin):
 
 ```bash
-cargo run --manifest-path examples/wasmtime-plugin/Cargo.toml -- \
-  --profile polyglot \
-  examples/wasm-plugin-ts/build/cordis_example_wasm_plugin_ts.wasm
+CORDIS_WASM_PLUGIN_PATH=examples/wasm-plugin-ts/build/cordis_example_wasm_plugin_ts.wasm \
+  cargo run --manifest-path examples/wasmtime-plugin/Cargo.toml -- --profile polyglot
 ```

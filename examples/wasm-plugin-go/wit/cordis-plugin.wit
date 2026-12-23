@@ -374,6 +374,18 @@ interface kv {
         version: u64,
     }
 
+    record list-keys-page-result {
+        keys: list<string>,
+        list-complete: bool,
+        cursor: option<string>,
+    }
+
+    record set-many-entry {
+        key: string,
+        value: list<u8>,
+        ttl-ms: option<u64>,
+    }
+
     get: func(store: string, key: string) -> result<option<list<u8>>, string>;
     set: func(store: string, key: string, value: list<u8>) -> result<_, string>;
     set-with-ttl: func(store: string, key: string, value: list<u8>, ttl-ms: u64) -> result<_, string>;
@@ -381,6 +393,10 @@ interface kv {
     exists: func(store: string, key: string) -> result<bool, string>;
     list-keys: func(store: string) -> result<list<string>, string>;
     list-keys-prefix: func(store: string, prefix: string) -> result<list<string>, string>;
+    list-keys-page: func(store: string, prefix: option<string>, cursor: option<string>, limit: option<u32>) -> result<list-keys-page-result, string>;
+    get-many: func(store: string, keys: list<string>) -> result<list<option<list<u8>>>, string>;
+    set-many: func(store: string, entries: list<set-many-entry>) -> result<_, string>;
+    delete-many: func(store: string, keys: list<string>) -> result<list<bool>, string>;
     increment: func(store: string, key: string, delta: s64, ttl-ms: option<u64>) -> result<s64, string>;
     get-with-version: func(store: string, key: string) -> result<option<versioned-value>, string>;
     compare-and-swap: func(store: string, key: string, expected-version: option<u64>, value: list<u8>, ttl-ms: option<u64>) -> result<cas-result, string>;
