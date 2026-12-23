@@ -1,12 +1,12 @@
 ---
-description: Author multi-language WebAssembly Component Model plugins (cordis:plugin@0.2.0) across Rust, C, C++, Go, Python, JavaScript, and TypeScript targeting wasm32-wasip2 with typed config entries, binary postcard framing, and FIPS 204 ML-DSA-65 signing.
+description: Author multi-language WebAssembly Component Model plugins (cordis:plugin@1.0.0) across Rust, C, C++, Go, Python, JavaScript, and TypeScript targeting wasm32-wasip2 with binary postcard framing and FIPS 204 ML-DSA-65 signing.
 ---
 
 # WebAssembly Component Model Plugins
 
 Cordis enforces a **WASM-only external plugin policy**. Native dynamic libraries (`.node`, `.so`, `.dylib`, `.dll`) are rejected by `WasmPluginLoader` so every external plugin runs inside a capability-scoped Wasmtime Component Model sandbox with deterministic resource limits, WASI isolation, and post-quantum signature verification.
 
-Any language that compiles to the WebAssembly Component Model (WASI Preview 2 / `wasm32-wasip2`) can author Cordis plugins against the versioned `0.2.0` WIT contract [`crates/cordis-package-wasm/wit/v0_2_0/cordis-plugin.wit`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-package-wasm/wit/v0_2_0/cordis-plugin.wit).
+Any language that compiles to the WebAssembly Component Model (WASI Preview 2 / `wasm32-wasip2`) can author Cordis plugins against the versioned `1.0.0` WIT contract [`crates/cordis-package-wasm/wit/plugin.wit`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-package-wasm/wit/plugin.wit).
 
 ## Runnable Examples & Offline Scaffolder
 
@@ -20,11 +20,11 @@ cargo run -p cordis-cli -- new my-go-plugin     --template wasm-plugin-go     --
 cargo run -p cordis-cli -- new my-python-plugin --template wasm-plugin-python --yes
 ```
 
-Every scaffolded WASM template embeds `wit/cordis-plugin.wit` directly from `crates/cordis-package-wasm/wit/v0_2_0/cordis-plugin.wit` at compile time so the guest contract stays in lockstep with the host. For other Component Model languages such as JavaScript or TypeScript, configure an explicit `build: [...]` command and `watch_extensions: [...]` in `cordis.yml`.
+Every scaffolded WASM template embeds `wit/cordis-plugin.wit` directly from `crates/cordis-package-wasm/wit/plugin.wit` at compile time so the guest contract stays in lockstep with the host. For other Component Model languages such as JavaScript or TypeScript, configure an explicit `build: [...]` command and `watch_extensions: [...]` in `cordis.yml`.
 
 Complete standalone examples in this repository:
 
-- [`examples/wasm-plugin`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin) — Rust (`cordis-package-sdk` `CordisPluginV2`, `wasm32-wasip2`)
+- [`examples/wasm-plugin`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin) — Rust (`cordis-package-sdk` `CordisPlugin`, `wasm32-wasip2`)
 - [`examples/wasm-plugin-c`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin-c) — C (`wit-bindgen c`, `wasi-sdk`)
 - [`examples/wasm-plugin-cpp`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin-cpp) — C++20 (`wit-bindgen c`, `wasi-sdk` `clang++`)
 - [`examples/wasm-plugin-go`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin-go) — Go (TinyGo `-target=wasip2`, `wit-bindgen-go`)
@@ -35,49 +35,41 @@ Complete standalone examples in this repository:
 
 See also the [Rust Quickstart](../rust-quickstart.md).
 
-## The `cordis:plugin@0.2.0` WIT Contract
+## The `cordis:plugin@1.0.0` WIT Contract
 
-Every Cordis plugin targets the `plugin` world in `crates/cordis-package-wasm/wit/v0_2_0/cordis-plugin.wit`:
+Every Cordis plugin targets the `plugin` world in `crates/cordis-package-wasm/wit/plugin.wit`:
 
 ```wit
-package cordis:plugin@0.2.0;
+package cordis:plugin@1.0.0;
 
-interface lifecycle {
-    use types.{config-entry, http-request-envelope, http-response-envelope};
-    use fs.{watch-event};
-    use ssr.{page-info, head-element};
+interface host {
+    enum level { trace, debug, info, warn, error }
 
-    init: func(config: list<config-entry>) -> result<list<u8>, string>;
-    on-event: func(event-name: string, payload: list<u8>) -> result<list<u8>, string>;
-    on-http-request: func(event-name: string, request: http-request-envelope) -> result<http-response-envelope, string>;
-    on-fs-watch: func(event-name: string, event: watch-event) -> result<_, string>;
-    on-ssr-head: func(event-name: string, page: page-info) -> result<list<head-element>, string>;
-    on-ssr-slot: func(event-name: string, slot-name: string, props: list<config-entry>) -> result<string, string>;
-    dispose: func() -> result<_, string>;
+    log: func(level: level, message: string);
+    subscribe: func(topic: string) -> result<_, string>;
+    emit: func(topic: string, payload: list<u8>) -> u32;
+    provide: func(service: string) -> result<_, string>;
+    call: func(service: string, method: string, payload: list<u8>) -> result<list<u8>, string>;
+}
+
+interface guest {
+    apply: func(config: list<u8>) -> result<_, string>;
+    on-event: func(topic: string, payload: list<u8>) -> result<_, string>;
+    on-call: func(service: string, method: string, payload: list<u8>) -> result<list<u8>, string>;
+    dispose: func();
 }
 
 world plugin {
-    import types;
-    import service;
-    import events;
-    import fs;
-    import http;
-    import timer;
-    import logger;
-    import env;
-    import server;
-    import ssr;
-    import kv;
-    import variables;
-    export lifecycle;
+    import host;
+    export guest;
 }
 ```
 
-Key improvements in `0.2.0`:
+Key properties of `1.0.0`:
 
-- **Typed `config-entry` in `lifecycle.init`**: Configuration arrives as a typed `list<config-entry>` (`null-val`, `bool-val`, `int-val`, `float-val`, `string-val`, `array-val`, `object-val`) rather than raw bytes — eliminating hand-rolled config decoders in every language.
-- **Typed bridge interfaces**: First-class WIT interfaces for `service`, `events`, `fs`, `http`, `kv`, and `ssr` alongside typed lifecycle callbacks (`on-http-request`, `on-fs-watch`, `on-ssr-head`, `on-ssr-slot`).
-- **Binary `postcard` framing for custom event payloads**: Custom `on-event` / `service.call` / `events.emit` `list<u8>` payloads continue to use compact, deterministic binary `postcard` framing (unsigned LEB128 varints + UTF-8 strings) — never JSON strings.
+- **Minimal byte-bus WIT surface**: Five host primitives (`log`, `subscribe`, `emit`, `provide`, `call`) and four guest entrypoints (`apply`, `on-event`, `on-call`, `dispose`) keep bindings tiny and uniform across every Component Model language.
+- **Binary `postcard` framing everywhere**: Configuration passed to `guest.apply`, event payloads on `on-event` / `emit`, and host or plugin RPC payloads on `on-call` / `call` all use compact, deterministic binary `postcard` framing — never JSON strings.
+- **Capability-scoped host services**: Built-in host services (`fs`, `http`, `timer`, `logger`, `env`, `server`, `ssr`, `kv`, `variables`) are invoked through `host.call(service, method, payload)` with typed DTO wrappers in `cordis-package-sdk::rpc`.
 
 ## Resource Profiles & WASI Sandbox Policy
 
@@ -98,7 +90,7 @@ Embedded-runtime components (CPython in `componentize-py`, SpiderMonkey/Starling
 By default, `WasmPluginLoader` attaches a deny-by-default WASI Preview 2 context (`WasmWasiPolicy::Minimal`):
 
 - No inherited host environment variables, CLI arguments, stdin/stdout/stderr, host filesystem preopens, or raw network sockets.
-- All external capabilities (KV, virtual filesystem, HTTP routes, host services, events, SSR) are mediated exclusively through the capability-scoped `cordis:plugin@0.2.0` WIT imports.
+- All external capabilities (KV, virtual filesystem, HTTP routes, host services, events, SSR) are mediated exclusively through the capability-scoped `cordis:plugin@1.0.0` `host` WIT interface.
 - Host integrators can explicitly opt in to diagnostic stdout/stderr capture or deterministic clock/randomness policies via `WasmWasiPolicy` when required by polyglot runtimes.
 
 ## Polyglot `cordis dev` & `cordis build` Workflow
@@ -143,15 +135,14 @@ cordis doctor
 
 ## Authoring by Language
 
-### Rust (`cordis-package-sdk` `CordisPluginV2` + `wasm32-wasip2`)
+### Rust (`cordis-package-sdk` `CordisPlugin` + `wasm32-wasip2`)
 
 Prerequisites: Rust `1.100.1` (pinned in `rust-toolchain.toml`) with `rustfmt`, `clippy`, and the `wasm32-wasip2` target (`rustup target add wasm32-wasip2`).
 
 ```rust
 #![forbid(unsafe_code)]
 
-use cordis_package_sdk::v2::{self, CordisPluginV2};
-use cordis_package_sdk::{decode, encode, export_plugin_v2};
+use cordis_package_sdk::{CordisPlugin, call, decode, emit, encode, export_plugin, on_dispose, provide};
 use serde::{Deserialize, Serialize};
 
 fn default_greeting() -> String {
@@ -179,35 +170,41 @@ pub struct PluginResponse {
 
 pub struct MyPlugin;
 
-impl CordisPluginV2 for MyPlugin {
+impl CordisPlugin for MyPlugin {
     type Config = PluginConfig;
 
-    fn init(config: Self::Config) -> Result<Vec<u8>, String> {
+    fn apply(config: Self::Config) -> Result<(), String> {
         let greeting = if config.greeting.trim().is_empty() {
             "Hello".to_string()
         } else {
             config.greeting.trim().to_string()
         };
 
-        v2::on_reply("request", move |req: PluginRequest| {
-            Ok(PluginResponse {
-                greeting: format!("{greeting}, {}!", req.name.trim()),
-                count: req.count.saturating_add(1),
-                plugin: "my-rust-plugin".to_string(),
-            })
-        })
-        .map_err(|err| err.to_string())?;
-        v2::on_reply("host_greet", |req: PluginRequest| {
-            let payload = encode(&req).map_err(|err| err.to_string())?;
-            let reply_bytes = v2::service::call("greeter", "greet", &payload)?;
-            decode::<PluginResponse>(&reply_bytes).map_err(|err| err.to_string())
-        })
-        .map_err(|err| err.to_string())?;
-        Ok(Vec::new())
+        provide("example", move |method, payload| match method {
+            "request" => {
+                let req: PluginRequest = decode(payload).map_err(|err| err.to_string())?;
+                let reply = PluginResponse {
+                    greeting: format!("{greeting}, {}!", req.name.trim()),
+                    count: req.count.saturating_add(1),
+                    plugin: "my-rust-plugin".to_string(),
+                };
+                encode(&reply).map_err(|err| err.to_string())
+            }
+            "host_greet" => {
+                let req: PluginRequest = decode(payload).map_err(|err| err.to_string())?;
+                let reply: PluginResponse = call("greeter", "greet", &req)?;
+                encode(&reply).map_err(|err| err.to_string())
+            }
+            other => Err(format!("unknown method: {other}")),
+        })?;
+        on_dispose(|| {
+            let _ = emit("lifecycle:disposed", &"my-rust-plugin");
+        });
+        Ok(())
     }
 }
 
-export_plugin_v2!(MyPlugin);
+export_plugin!(MyPlugin);
 ```
 
 Build and test:
@@ -258,7 +255,7 @@ See [`examples/wasm-plugin-go`](https://github.com/cordiverse/cordis/tree/main/e
 
 ### Python (`componentize-py`)
 
-Package a Python `Lifecycle` implementation into a WASI Preview 2 component (`profile: polyglot`):
+Package a Python `Guest` implementation into a WASI Preview 2 component (`profile: polyglot`):
 
 ```bash
 componentize-py -d wit -w plugin bindings .
@@ -270,7 +267,7 @@ See [`examples/wasm-plugin-python`](https://github.com/cordiverse/cordis/tree/ma
 
 ### JavaScript (`jco componentize` via custom `build`)
 
-Compile an ESM module exporting `lifecycle` into a WASI Preview 2 component (`profile: polyglot`):
+Compile an ESM module exporting `guest` into a WASI Preview 2 component (`profile: polyglot`):
 
 ```bash
 npx jco componentize src/plugin.js --wit wit --world-name plugin \
@@ -335,7 +332,7 @@ cargo run --locked -p cordis-cli -- run --wasm ./build/my_plugin.wasm --trust-ke
 
 ## Testing Any Language's Component with `examples/wasmtime-plugin`
 
-You can test any compiled `cordis:plugin@0.2.0` `.wasm` binary against the Rust Wasmtime host example by setting `CORDIS_WASM_PLUGIN_PATH` and passing `--profile <minimal|standard|polyglot>`:
+You can test any compiled `cordis:plugin@1.0.0` `.wasm` binary against the Rust Wasmtime host example by setting `CORDIS_WASM_PLUGIN_PATH` and passing `--profile <minimal|standard|polyglot>`:
 
 ```bash
 # Default Rust guest (compiles examples/wasm-plugin, signs with an ephemeral ML-DSA-65 keypair, and runs)
@@ -352,6 +349,6 @@ CORDIS_WASM_PLUGIN_PATH=examples/wasm-plugin-python/build/cordis_example_wasm_pl
 
 ## Workspace WASM Crates & Runtime Support
 
-- [`crates/cordis-package-wasm`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-package-wasm) — Wasmtime Component Model host runtime with `cordis:plugin@0.2.0` WIT interfaces, `WasmWasiPolicy`, `WasmResourceProfile`, `postcard` framing, ML-DSA-65 + BLAKE3 verification, and in-process `.wasm` hot reload.
-- [`examples/cordis-package-sdk`](https://github.com/cordiverse/cordis/tree/main/examples/cordis-package-sdk) — Ergonomic Rust guest SDK (`CordisPluginV2` / `export_plugin_v2!`) targeting `wasm32-wasip2` with native `TestHarness` support.
+- [`crates/cordis-package-wasm`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-package-wasm) — Wasmtime Component Model host runtime with `cordis:plugin@1.0.0` WIT interfaces, `WasmWasiPolicy`, `WasmResourceProfile`, `postcard` framing, ML-DSA-65 + BLAKE3 verification, and in-process `.wasm` hot reload.
+- [`examples/cordis-package-sdk`](https://github.com/cordiverse/cordis/tree/main/examples/cordis-package-sdk) — Ergonomic Rust guest SDK (`CordisPlugin` / `export_plugin!`) targeting `wasm32-wasip2` with native `TestHarness` support.
 - [`crates/cordis-cli`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-cli) — Native Rust `cordis` CLI (`init`, `new`/`create`, `run`, `dev`, `build`, `check`, `doctor`, `keygen`, `sign-wasm`, `verify-wasm`), including offline scaffolding for `rust-app` and five built-in WASM Component Model plugin presets (Rust, C, C++, Go, Python), plus custom `build` steps for other languages.

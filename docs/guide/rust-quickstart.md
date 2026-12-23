@@ -116,7 +116,7 @@ cargo run --locked -p cordis-cli -- verify-wasm ./my_plugin.wasm --trust-key ./c
 
 ## 3. Load a Wasmtime Component Plugin (`cordis-package-wasm`)
 
-Cordis enforces a **WASM-only plugin policy**: native dynamic libraries (`.node`, `.so`, `.dylib`, `.dll`) are rejected by `WasmPluginLoader`, and all cross-boundary event/RPC payloads use compact binary **`postcard`** serialization over the versioned `cordis:plugin@0.2.0` WIT world (`crates/cordis-package-wasm/wit/v0_2_0/cordis-plugin.wit`).
+Cordis enforces a **WASM-only plugin policy**: native dynamic libraries (`.node`, `.so`, `.dylib`, `.dll`) are rejected by `WasmPluginLoader`, and all cross-boundary event/RPC payloads use compact binary **`postcard`** serialization over the versioned `cordis:plugin@1.0.0` WIT world (`crates/cordis-package-wasm/wit/plugin.wit`).
 
 Run the standalone Wasmtime host + guest example in [`examples/wasmtime-plugin`](https://github.com/cordiverse/cordis/tree/main/examples/wasmtime-plugin):
 
@@ -149,8 +149,8 @@ use std::sync::Arc;
 use cordis_core::integrity::MlDsa65Keypair;
 use cordis_core::{Context, FiberOptions, Inject};
 use cordis_package_wasm::{
-    WasmConfigEntry, WasmConfigValue, WasmPluginConfig, WasmPluginLoader, WasmPluginObserver,
-    WasmRpcService, WasmSignatureEnvelope, decode_postcard, encode_postcard,
+    WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmRpcService, WasmSignatureEnvelope,
+    decode_postcard, encode_postcard,
 };
 
 let ctx = Context::new();
@@ -183,10 +183,7 @@ let component = loader.into_component_with_observer(
     Some(observer.clone()),
 );
 
-let config = WasmPluginConfig::from_entries(vec![WasmConfigEntry::scalar(
-    "greeting",
-    WasmConfigValue::String("Welcome".to_owned()),
-)]);
+let config = WasmPluginConfig::from_value(&PluginConfig { greeting: "Welcome".to_owned() })?;
 let fiber = ctx
     .components()
     .use_component_with(component, Arc::new(config), FiberOptions::default())?;

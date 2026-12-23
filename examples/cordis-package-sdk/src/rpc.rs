@@ -82,6 +82,41 @@ pub mod timer {
     let resp: CancelTimerResponse = rpc(SERVICE_TIMER, "cancel", &CancelTimerRequest { timer_id })?;
     Ok(resp.cancelled)
   }
+
+  pub fn schedule_cron(req: &ScheduleCronRequest) -> Result<u64, String> {
+    let resp: ScheduleTimerResponse = rpc(SERVICE_TIMER, "schedule_cron", req)?;
+    Ok(resp.timer_id)
+  }
+
+  pub fn schedule_named(req: &ScheduleNamedTimerRequest) -> Result<u64, String> {
+    let resp: ScheduleTimerResponse = rpc(SERVICE_TIMER, "schedule_named", req)?;
+    Ok(resp.timer_id)
+  }
+
+  pub fn cancel_named(name: impl Into<String>) -> Result<bool, String> {
+    let resp: CancelTimerResponse = rpc(SERVICE_TIMER, "cancel_named", &NamedTimerRequest { name: name.into() })?;
+    Ok(resp.cancelled)
+  }
+
+  pub fn pause_named(name: impl Into<String>) -> Result<bool, String> {
+    let resp: PauseNamedTimerResponse = rpc(SERVICE_TIMER, "pause_named", &NamedTimerRequest { name: name.into() })?;
+    Ok(resp.paused)
+  }
+
+  pub fn resume_named(name: impl Into<String>) -> Result<bool, String> {
+    let resp: ResumeNamedTimerResponse = rpc(SERVICE_TIMER, "resume_named", &NamedTimerRequest { name: name.into() })?;
+    Ok(resp.resumed)
+  }
+
+  pub fn get_named(name: impl Into<String>) -> Result<Option<NamedTimerInfo>, String> {
+    let resp: GetNamedTimerResponse = rpc(SERVICE_TIMER, "get_named", &NamedTimerRequest { name: name.into() })?;
+    Ok(resp.info)
+  }
+
+  pub fn list_named() -> Result<Vec<NamedTimerInfo>, String> {
+    let resp: ListNamedTimersResponse = rpc(SERVICE_TIMER, "list_named", &())?;
+    Ok(resp.timers)
+  }
 }
 
 /// Structured logger RPC client (`service = "logger"`).
@@ -146,6 +181,11 @@ pub mod kv {
     Ok(resp.keys)
   }
 
+  pub fn list_keys_prefix(store: impl Into<String>, prefix: impl Into<String>) -> Result<Vec<String>, String> {
+    let resp: KvListKeysResponse = rpc(SERVICE_KV, "list_keys_prefix", &KvListKeysPrefixRequest { store: store.into(), prefix: prefix.into() })?;
+    Ok(resp.keys)
+  }
+
   pub fn increment(store: impl Into<String>, key: impl Into<String>, delta: i64, ttl_ms: Option<u64>) -> Result<i64, String> {
     let resp: KvIncrementResponse = rpc(SERVICE_KV, "increment", &KvIncrementRequest { store: store.into(), key: key.into(), delta, ttl_ms })?;
     Ok(resp.value)
@@ -199,6 +239,16 @@ pub mod ssr {
 
   pub fn unregister_head_hook(hook_id: u64) -> Result<bool, String> {
     let resp: UnregisterHeadHookResponse = rpc(SERVICE_SSR, "unregister_head_hook", &UnregisterHeadHookRequest { hook_id })?;
+    Ok(resp.removed)
+  }
+
+  pub fn register_slot_provider(slot_name: impl Into<String>, source: SlotProviderSource, priority: i32) -> Result<u64, String> {
+    let resp: RegisterSlotProviderResponse = rpc(SERVICE_SSR, "register_slot_provider", &RegisterSlotProviderRequest { slot_name: slot_name.into(), source, priority })?;
+    Ok(resp.slot_id)
+  }
+
+  pub fn unregister_slot_provider(slot_id: u64) -> Result<bool, String> {
+    let resp: UnregisterSlotProviderResponse = rpc(SERVICE_SSR, "unregister_slot_provider", &UnregisterSlotProviderRequest { slot_id })?;
     Ok(resp.removed)
   }
 

@@ -33,7 +33,7 @@ The fastest way to start a new Cordis application or polyglot WebAssembly plugin
 # Scaffold a native Rust Cordis server application (default: rust-app)
 cargo run -p cordis-cli -- new my-app --yes
 
-# Or scaffold a cordis:plugin@0.2.0 WebAssembly plugin in Rust, C, C++, Go, or Python
+# Or scaffold a cordis:plugin@1.0.0 WebAssembly plugin in Rust, C, C++, Go, or Python
 cargo run -p cordis-cli -- new my-plugin --template wasm-plugin --yes
 ```
 
@@ -124,8 +124,8 @@ npx cordis ./cordis.yml
 For full runnable starter projects in this repository, see:
 
 - [`examples/rust-server`](https://github.com/cordiverse/cordis/tree/main/examples/rust-server) — Primary native Rust `1.100.1` (edition `2024`) HTTP server built on `cordis-server` (`ntex` + `tokio`) with fiber-scoped routes and binary `postcard` RPC.
-- [`examples/wasm-plugin`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin) — Standalone Rust `1.100.1` (edition `2024`) WASM Component Model plugin (`cordis:plugin@0.2.0`) targeting `wasm32-wasip2` with `cordis-package-sdk` (`CordisPluginV2`) and binary `postcard`.
-- [`examples/wasmtime-plugin`](https://github.com/cordiverse/cordis/tree/main/examples/wasmtime-plugin) — Standalone Wasmtime Component Model plugin host (`cordis-package-wasm`) implementing `cordis:plugin@0.2.0` with `--profile <minimal|standard|polyglot>` over binary `postcard`.
+- [`examples/wasm-plugin`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin) — Standalone Rust `1.100.1` (edition `2024`) WASM Component Model plugin (`cordis:plugin@1.0.0`) targeting `wasm32-wasip2` with `cordis-package-sdk` (`CordisPlugin`) and binary `postcard`.
+- [`examples/wasmtime-plugin`](https://github.com/cordiverse/cordis/tree/main/examples/wasmtime-plugin) — Standalone Wasmtime Component Model plugin host (`cordis-package-wasm`) implementing `cordis:plugin@1.0.0` with `--profile <minimal|standard|polyglot>` over binary `postcard`.
 - [`examples/http-api`](https://github.com/cordiverse/cordis/tree/main/examples/http-api) — Legacy Node.js `@cordisjs/server` HTTP API example with `cordis.yml`, route component, and ephemeral-port smoke test.
 
 ## Next Steps
