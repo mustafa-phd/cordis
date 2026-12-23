@@ -383,3 +383,111 @@ async fn per_fiber_service_cache_invalidates_on_set_dispose_reprovide_isolate_an
   parent.dispose().await.unwrap();
   assert_eq!(child2.ctx().service::<BenchService>().unwrap_err().kind, AccessErrorKind::NotInjected);
 }
+
+#[derive(Debug)]
+struct CheckedSvc {
+  version: u64,
+  allow_root: bool,
+}
+
+impl Service for CheckedSvc {
+  const NAME: &'static str = "checked-svc";
+  type Metadata = ();
+
+  fn check(&self, dependent_ctx: &Context) -> bool {
+    if dependent_ctx.fiber().is_root() { self.allow_root } else { true }
+  }
+}
+
+#[tokio::test]
+async fn depth_64_isolated_and_non_root_cached_lifecycle_correctness() {
+  let root = Context::new();
+  let root_disp = root.provide(Arc::new(BenchService { version: 10 })).unwrap();
+
+  // Build a depth-64 isolated context chain with distinct realms.
+  let mut iso64 = root.clone();
+  for i in 0..63u32 {
+    iso64 = iso64.isolate_named(format!("iso-depth-{i}"), Some(RealmId::new()));
+  }
+  iso64 = iso64.isolate::<BenchService>(Some(RealmId::new()));
+  let iso_v1 = Arc::new(BenchService { version: 64 });
+  let iso_v1_weak = Arc::downgrade(&iso_v1);
+  let iso_disp = iso64.provide(iso_v1).unwrap();
+
+  // Root and depth-64 isolated lookups resolve independently via typed and named APIs.
+  assert_eq!(root.service::<BenchService>().unwrap().version, 10);
+  assert_eq!(root.get_service::<BenchService>().unwrap().version, 10);
+  assert_eq!(root.service_named::<BenchService>(BenchService::NAME).unwrap().version, 10);
+  assert_eq!(root.get_named::<BenchService>(BenchService::NAME).unwrap().version, 10);
+
+  assert_eq!(iso64.service::<BenchService>().unwrap().version, 64);
+  assert_eq!(iso64.get_service::<BenchService>().unwrap().version, 64);
+  assert_eq!(iso64.service_named::<BenchService>(BenchService::NAME).unwrap().version, 64);
+  assert_eq!(iso64.get_named::<BenchService>(BenchService::NAME).unwrap().version, 64);
+
+  // Build an isolated non-root child chain (parent injects, grandchild inherits).
+  let iso_parent = iso64.use_component(Component::new(|_| Ok(EffectOutput::None)).with_inject([BenchService::NAME])).unwrap();
+  iso_parent.await_active().await.unwrap();
+  let iso_child = iso_parent.ctx().use_component(Component::new(|_| Ok(EffectOutput::None))).unwrap();
+  iso_child.await_active().await.unwrap();
+  let iso_child_ctx = iso_child.ctx();
+
+  // Warm the per-fiber cache on the isolated non-root child.
+  for _ in 0..8 {
+    assert_eq!(iso_child_ctx.service::<BenchService>().unwrap().version, 64);
+    assert_eq!(iso_child_ctx.get_service::<BenchService>().unwrap().version, 64);
+  }
+
+  // Updating isolated service via set_service drops v1 immediately and updates both root and cached child.
+  iso64.set_service(Arc::new(BenchService { version: 65 })).unwrap();
+  assert_eq!(iso_v1_weak.strong_count(), 0, "replaced isolated service Arc must be dropped immediately");
+  assert_eq!(root.service::<BenchService>().unwrap().version, 10);
+  assert_eq!(iso64.service::<BenchService>().unwrap().version, 65);
+  for _ in 0..8 {
+    assert_eq!(iso_child_ctx.service::<BenchService>().unwrap().version, 65);
+  }
+
+  // Disposing isolated service invalidates isolated lookups while leaving shared root untouched.
+  iso_disp.dispose().await.unwrap();
+  iso_parent.settle().await;
+  assert_eq!(root.service::<BenchService>().unwrap().version, 10);
+  assert_eq!(iso64.service::<BenchService>().unwrap_err().kind, AccessErrorKind::NotProvided);
+  assert!(iso64.get_service::<BenchService>().is_none());
+  assert_eq!(iso_child_ctx.service::<BenchService>().unwrap_err().kind, AccessErrorKind::InactiveContext);
+
+  // Re-providing in the depth-64 isolated realm via a provider fiber restores both isolated root and child lookups.
+  let iso_provider = iso64
+    .use_component(Component::new(|ctx| {
+      ctx.provide(Arc::new(BenchService { version: 66 }))?;
+      Ok(EffectOutput::None)
+    }))
+    .unwrap();
+  iso_provider.await_active().await.unwrap();
+  iso_parent.await_active().await.unwrap();
+  let iso_child2 = iso_parent.ctx().use_component(Component::new(|_| Ok(EffectOutput::None))).unwrap();
+  iso_child2.await_active().await.unwrap();
+  assert_eq!(iso64.service::<BenchService>().unwrap().version, 66);
+  assert_eq!(iso_child2.ctx().service::<BenchService>().unwrap().version, 66);
+
+  // Custom Service::check() is respected on root, get_service, and cached non-root paths.
+  let checked_disp = root.provide(Arc::new(CheckedSvc { version: 1, allow_root: false })).unwrap();
+  assert_eq!(root.service::<CheckedSvc>().unwrap_err().kind, AccessErrorKind::NotProvided);
+  assert!(root.get_service::<CheckedSvc>().is_none());
+  let checked_child = root.use_component(Component::new(|_| Ok(EffectOutput::None)).with_inject([CheckedSvc::NAME])).unwrap();
+  checked_child.await_active().await.unwrap();
+  for _ in 0..4 {
+    assert_eq!(checked_child.ctx().service::<CheckedSvc>().unwrap().version, 1);
+  }
+  root.set_service(Arc::new(CheckedSvc { version: 2, allow_root: true })).unwrap();
+  assert_eq!(root.service::<CheckedSvc>().unwrap().version, 2);
+  assert_eq!(checked_child.ctx().service::<CheckedSvc>().unwrap().version, 2);
+
+  // Disposing parent fiber cascades and clears cached child admission cleanly.
+  iso_parent.dispose().await.unwrap();
+  assert_eq!(iso_child2.ctx().service::<BenchService>().unwrap_err().kind, AccessErrorKind::NotInjected);
+
+  checked_child.dispose().await.unwrap();
+  checked_disp.dispose().await.unwrap();
+  iso_provider.dispose().await.unwrap();
+  root_disp.dispose().await.unwrap();
+}
