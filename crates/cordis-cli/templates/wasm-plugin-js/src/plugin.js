@@ -104,6 +104,10 @@ export const guest = {
   },
 
   dispose() {
-    emit('lifecycle:disposed', Uint8Array.from(encodePostcardString(PLUGIN_NAME)))
+    try {
+      emit('lifecycle:disposed', Uint8Array.from(encodePostcardString(PLUGIN_NAME)))
+    } catch {
+      // Ignore host emit errors during unload so dispose never traps.
+    }
   },
 }

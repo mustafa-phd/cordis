@@ -1,19 +1,47 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [ "$#" -lt 1 ]; then
-  echo "Usage: $0 <c|cpp|go|js|python|ts>" >&2
+STRICT="${CORDIS_REQUIRE_POLYGLOT:-0}"
+LANG=""
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --strict)
+      STRICT="1"
+      shift
+      ;;
+    -h | --help)
+      echo "Usage: $0 [--strict] <c|cpp|go|js|python|ts>" >&2
+      exit 0
+      ;;
+    -*)
+      echo "ERROR: unknown option '$1'." >&2
+      echo "Usage: $0 [--strict] <c|cpp|go|js|python|ts>" >&2
+      exit 2
+      ;;
+    *)
+      if [ -n "${LANG}" ]; then
+        echo "ERROR: unexpected extra argument '$1'." >&2
+        echo "Usage: $0 [--strict] <c|cpp|go|js|python|ts>" >&2
+        exit 2
+      fi
+      LANG="$1"
+      shift
+      ;;
+  esac
+done
+
+if [ -z "${LANG}" ]; then
+  echo "Usage: $0 [--strict] <c|cpp|go|js|python|ts>" >&2
   exit 2
 fi
 
-LANG="$1"
 EXAMPLES_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO_ROOT="$(cd "${EXAMPLES_DIR}/.." && pwd)"
 WIT_DIR="${EXAMPLES_DIR}/wit"
 EXAMPLE_NAME="wasm-plugin-${LANG}"
 EXAMPLE_DIR="${EXAMPLES_DIR}/${EXAMPLE_NAME}"
 WASI_SDK_PATH="${WASI_SDK_PATH:-/opt/wasi-sdk}"
-REQUIRE_POLYGLOT="${CORDIS_REQUIRE_POLYGLOT:-0}"
 WASM_PATH="${EXAMPLE_DIR}/build/cordis_example_wasm_plugin_${LANG}.wasm"
 TMP_DIR=""
 EXTRA_CLEANUP_DIRS=()
@@ -56,11 +84,11 @@ trap cleanup EXIT
 
 missing_tool() {
   local msg="$1"
-  if [ "${REQUIRE_POLYGLOT}" = "1" ]; then
-    echo "ERROR: ${msg} (CORDIS_REQUIRE_POLYGLOT=1)." >&2
+  if [ "${STRICT}" = "1" ]; then
+    echo "ERROR: ${msg} (strict verification enabled)." >&2
     exit 1
   fi
-  echo "SKIP: ${msg}; skipping examples/${EXAMPLE_NAME} verification."
+  echo "WARNING: ${msg}; skipping examples/${EXAMPLE_NAME} verification (pass --strict or set CORDIS_REQUIRE_POLYGLOT=1 to fail)." >&2
   exit 0
 }
 
