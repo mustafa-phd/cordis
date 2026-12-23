@@ -536,3 +536,145 @@ fn redact_e2e_console_pretty_json_and_file_exporter_per_exporter_config() {
     assert!(file_rec.get("internal_note").is_none(), "per-exporter remove rule must drop internal_note");
   }
 }
+
+#[test]
+fn redact_config_exact_hashset_and_wildcard_edge_cases() {
+  let long_key = format!("req.headers.{}", "x".repeat(160));
+  let long_key_upper = format!("REQ.HEADERS.{}", "X".repeat(160));
+  let mut paths: Vec<String> = (0..1_000).map(|i| format!("exact.key_{i}")).collect();
+  paths.push(long_key.clone());
+  paths.push("café.Secret".to_owned());
+  paths.push("req.headers.Authorization".to_owned());
+  paths.push("exact.key_42".to_owned()); // duplicate exact key
+  paths.push(String::new()); // empty pattern must never match
+  paths.push("*.token".to_owned());
+  paths.push("audit.**.secret".to_owned());
+
+  let cfg = RedactConfig::new(paths).with_path("added.Exact").with_path("dyn.*").with_censor("[MASK]");
+
+  // Exact keys: lowercase fast path, mixed-case stack path, >128-byte heap fallback, UTF-8, and incremental with_path.
+  assert!(cfg.matches("exact.key_0"));
+  assert!(cfg.matches("EXACT.KEY_999"));
+  assert!(cfg.matches("Exact.Key_42"));
+  assert!(!cfg.matches("exact.key_1000"));
+  assert!(cfg.matches(&long_key));
+  assert!(cfg.matches(&long_key_upper));
+  assert!(!cfg.matches(&format!("{long_key}_extra")));
+  assert!(cfg.matches("café.secret"));
+  assert!(cfg.matches("café.SECRET"));
+  assert!(!cfg.matches("cafe.secret"));
+  assert!(cfg.matches("req.headers.authorization"));
+  assert!(cfg.matches("REQ.HEADERS.AUTHORIZATION"));
+  assert!(cfg.matches("added.exact"));
+  assert!(cfg.matches("ADDED.EXACT"));
+
+  // Wildcards alongside large exact set.
+  assert!(cfg.matches("auth.token"));
+  assert!(cfg.matches("AUTH.TOKEN"));
+  assert!(!cfg.matches("token"));
+  assert!(cfg.matches("audit.secret"));
+  assert!(cfg.matches("audit.a.b.SECRET"));
+  assert!(cfg.matches("dyn.anything"));
+  assert!(!cfg.matches("dyn.a.b"));
+  assert!(!cfg.matches(""));
+
+  // apply_to_map in censor and remove modes.
+  let mut map = BTreeMap::from([("EXACT.KEY_7".to_owned(), LogValue::from("v1")), ("auth.token".to_owned(), LogValue::from("v2")), ("safe".to_owned(), LogValue::from("keep"))]);
+  cfg.apply_to_map(&mut map);
+  assert_eq!(map.get("EXACT.KEY_7"), Some(&LogValue::from("[MASK]")));
+  assert_eq!(map.get("auth.token"), Some(&LogValue::from("[MASK]")));
+  assert_eq!(map.get("safe"), Some(&LogValue::from("keep")));
+
+  let remove_cfg = cfg.clone().with_remove(true);
+  let mut map_rm = BTreeMap::from([("EXACT.KEY_7".to_owned(), LogValue::from("v1")), ("audit.x.secret".to_owned(), LogValue::from("v2")), ("safe".to_owned(), LogValue::from("keep"))]);
+  remove_cfg.apply_to_map(&mut map_rm);
+  assert!(!map_rm.contains_key("EXACT.KEY_7"));
+  assert!(!map_rm.contains_key("audit.x.secret"));
+  assert_eq!(map_rm.get("safe"), Some(&LogValue::from("keep")));
+
+  // Serde round-trip rebuilds both exact HashSet and wildcard indices.
+  #[cfg(feature = "json")]
+  {
+    let raw = serde_json::to_string(&cfg).expect("serialize RedactConfig");
+    let decoded: RedactConfig = serde_json::from_str(&raw).expect("deserialize RedactConfig");
+    assert_eq!(decoded, cfg);
+    assert!(decoded.matches("EXACT.KEY_500"));
+    assert!(decoded.matches(&long_key_upper));
+    assert!(decoded.matches("audit.deep.secret"));
+    assert!(!decoded.matches("unrelated"));
+  }
+}
+
+#[test]
+fn single_pass_dispatch_redaction_shares_message_across_exporters() {
+  let svc = service_without_console();
+  svc.set_redact_config(RedactConfig::new(["password", "req.headers.authorization", "*.secret"]).with_censor("[SVC]"));
+
+  let rec_a = Arc::new(RecordingExporter::new(ExporterConfig::new().with_default_level(LoggerLevel::Info.as_u8())));
+  let rec_b = Arc::new(RecordingExporter::new(ExporterConfig::new().with_default_level(LoggerLevel::Info.as_u8())));
+  let rec_per_exp = Arc::new(RecordingExporter::new(ExporterConfig::new().with_default_level(LoggerLevel::Info.as_u8()).with_redact(RedactConfig::new(["internal_id", "audit.*"]).with_remove(true))));
+  let rec_nomatch = Arc::new(RecordingExporter::new(ExporterConfig::new().with_default_level(LoggerLevel::Info.as_u8()).with_redact(RedactConfig::new(["nonexistent.key"]))));
+  svc.register_exporter(rec_a.clone());
+  svc.register_exporter(rec_b.clone());
+  svc.register_exporter(rec_per_exp.clone());
+  svc.register_exporter(rec_nomatch.clone());
+
+  let log = svc.logger("auth:login").child([("password".to_owned(), LogValue::from("p@ss")), ("db.secret".to_owned(), LogValue::from("db-sec"))]);
+  log.info_fields(
+    vec!["attempt".into()],
+    [("req.headers.Authorization", LogValue::from("Bearer tok")), ("internal_id", LogValue::from("int-99")), ("audit.trace", LogValue::from("tr-1")), ("user", LogValue::from("alice"))],
+  );
+
+  let a = rec_a.snapshot();
+  let b = rec_b.snapshot();
+  let per = rec_per_exp.snapshot();
+  let nomatch = rec_nomatch.snapshot();
+  let buf = svc.buffer_snapshot();
+  assert_eq!(a.len(), 1);
+  assert_eq!(b.len(), 1);
+  assert_eq!(per.len(), 1);
+  assert_eq!(nomatch.len(), 1);
+  assert_eq!(buf.len(), 1);
+
+  // Exporters without matching per-exporter redaction share the exact same single-pass redacted Arc<Message>.
+  assert!(Arc::ptr_eq(&a[0], &b[0]), "exporters must share the single-pass redacted Arc<Message>");
+  assert!(Arc::ptr_eq(&a[0], &nomatch[0]), "non-matching per-exporter redact must still share Arc<Message>");
+  assert!(Arc::ptr_eq(&a[0].bindings, &b[0].bindings));
+
+  for key in ["password", "db.secret", "req.headers.Authorization"] {
+    assert_eq!(a[0].bindings.get(key), Some(&LogValue::from("[SVC]")));
+    assert_eq!(buf[0].bindings.get(key), Some(&LogValue::from("[SVC]")));
+    assert_eq!(per[0].bindings.get(key), Some(&LogValue::from("[SVC]")));
+  }
+  assert_eq!(a[0].bindings.get("internal_id"), Some(&LogValue::from("int-99")));
+  assert_eq!(a[0].bindings.get("audit.trace"), Some(&LogValue::from("tr-1")));
+  assert_eq!(buf[0].bindings.get("internal_id"), Some(&LogValue::from("int-99")));
+
+  // Per-exporter redaction applies only to rec_per_exp without mutating the shared message or ring buffer.
+  assert!(!Arc::ptr_eq(&a[0], &per[0]));
+  assert!(!per[0].bindings.contains_key("internal_id"));
+  assert!(!per[0].bindings.contains_key("audit.trace"));
+  assert_eq!(per[0].bindings.get("user"), Some(&LogValue::from("alice")));
+
+  // Direct ConsoleExporter::export (bypassing LoggerService::dispatch) still applies per-exporter redaction inline.
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    let (writer, out_buf) = SharedBuf::pair();
+    let direct = ConsoleExporter::with_writer(ExporterConfig::new().with_format(OutputFormat::Pretty).with_redact(RedactConfig::new(["direct_secret"]).with_censor("[DIRECT]")), writer);
+    let raw_msg = Message {
+      sn: 1,
+      ts: 1_700_000_000_000,
+      name: Arc::from("direct"),
+      kind: LoggerType::Info,
+      level: LoggerLevel::Info.as_u8(),
+      args: vec!["hi".into()],
+      bindings: Arc::new(BTreeMap::from([("direct_secret".to_owned(), LogValue::from("raw-val")), ("ok".to_owned(), LogValue::from(true))])),
+    };
+    direct.export(&raw_msg).expect("direct export");
+    direct.flush();
+    let rendered = SharedBuf::read_utf8(&out_buf);
+    assert!(rendered.contains("direct_secret=[DIRECT]"), "direct export must redact: {rendered}");
+    assert!(rendered.contains("ok=true"), "direct export must preserve non-sensitive keys: {rendered}");
+    assert!(!rendered.contains("raw-val"), "direct export leaked secret: {rendered}");
+  }
+}

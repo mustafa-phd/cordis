@@ -602,9 +602,9 @@ fn ml_dsa_65_secret_key_debug_redacts_key_bytes() {
   assert!(dbg_pretty.contains("[REDACTED]"));
   assert!(kp_dbg.contains("[REDACTED]"));
 
-  let head_hex = cordis_core::encode_hex_lower(&sk_bytes[..16]);
-  let mid_hex = cordis_core::encode_hex_lower(&sk_bytes[1024..1040]);
-  let tail_hex = cordis_core::encode_hex_lower(&sk_bytes[ML_DSA_65_SECRET_KEY_LEN - 16..]);
+  let head_hex = cordis_integrity::codec::encode_hex_lower(&sk_bytes[..16]);
+  let mid_hex = cordis_integrity::codec::encode_hex_lower(&sk_bytes[1024..1040]);
+  let tail_hex = cordis_integrity::codec::encode_hex_lower(&sk_bytes[ML_DSA_65_SECRET_KEY_LEN - 16..]);
   let raw_slice_dbg = format!("{:?}", &sk_bytes[..8]);
 
   for output in [&dbg_compact, &dbg_pretty, &kp_dbg] {
@@ -638,8 +638,8 @@ fn ml_dsa_65_malformed_keys_and_corrupted_postcard_deserialization_fail() {
 
   // Corrupted / truncated postcard payloads fail cleanly.
   let truncated = &[0x80, 0x10, 0xde, 0xad];
-  assert!(cordis_core::decode_postcard::<MlDsa65PublicKey>(truncated).is_err());
-  assert!(cordis_core::decode_postcard::<MlDsa65Signature>(truncated).is_err());
+  assert!(cordis_integrity::codec::decode_postcard::<MlDsa65PublicKey>(truncated).is_err());
+  assert!(cordis_integrity::codec::decode_postcard::<MlDsa65Signature>(truncated).is_err());
   assert!(matches!(LedgerCheckpoint::from_postcard(truncated), Err(IntegrityError::Serialization(_))));
   assert!(matches!(IntegrityLedger::from_postcard_verified(truncated), Err(IntegrityError::Serialization(_))));
 }
@@ -732,7 +732,7 @@ fn trust_store_revocation_canonical_serde_and_multiformat_decoding() {
   assert!(s_ab.contains(&id3));
 
   // Multi-format decoding: single postcard public key, raw key bytes
-  let single_pk_postcard = cordis_core::encode_postcard(kp3.public_key()).unwrap();
+  let single_pk_postcard = cordis_integrity::codec::encode_postcard(kp3.public_key()).unwrap();
   let from_single = TrustStore::from_postcard(&single_pk_postcard).expect("single pk");
   assert!(from_single.contains(&id3));
 
@@ -772,7 +772,7 @@ fn signed_envelope_wire_layout_and_revocation_rejection() {
 
   // Exact positional postcard wire layout matches a flat struct with zero framing bytes
   let flat = FlatEquivalent { version: env.version, key_id: env.key_id, name: body.name, digest: body.digest, signature: env.signature.clone() };
-  assert_eq!(wire, cordis_core::encode_postcard(&flat).unwrap());
+  assert_eq!(wire, cordis_integrity::codec::encode_postcard(&flat).unwrap());
 
   // Round-trip & trailing byte / version mismatch rejection
   let decoded: SignedEnvelope<SampleBody> = SignedEnvelope::from_postcard(&wire, 1, "sample").expect("decode");
@@ -952,4 +952,63 @@ fn ledger_unverified_deserialize_rejects_tampered_checkpoints_and_o1_mismatches(
   let raw_valid_clone = raw_valid.clone();
   assert!(raw_valid_clone.verify_checkpoint(&valid_cp, kp.public_key()).is_ok());
   assert_eq!(raw_valid_clone.sign_checkpoint_deterministic(kp.secret_key()).expect("sign after verify"), valid_cp);
+}
+
+#[test]
+fn postcard_codec_round_trip_and_rejects_trailing_bytes() {
+  use cordis_integrity::codec::{PostcardCodec, decode_postcard, encode_postcard};
+  #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+  struct Sample {
+    id: u32,
+    name: String,
+  }
+  let value = Sample { id: 7, name: "cordis".to_owned() };
+  let encoded = encode_postcard(&value).unwrap();
+  assert_eq!(decode_postcard::<Sample>(&encoded).unwrap(), value);
+  assert_eq!(<Sample as PostcardCodec>::from_postcard(&encoded).unwrap(), value);
+  let mut trailing = encoded;
+  trailing.push(0xFF);
+  assert_eq!(decode_postcard::<Sample>(&trailing), Err(postcard::Error::DeserializeBadEncoding));
+}
+
+#[test]
+fn hex_codecs_encode_and_decode_strictly() {
+  use cordis_integrity::codec::{HexDecodeError, decode_hex_array, decode_hex_bytes, encode_hex_lower};
+  assert_eq!(encode_hex_lower(&[]), "");
+  assert_eq!(encode_hex_lower(&[0x00, 0x0a, 0xde, 0xad, 0xff]), "000adeadff");
+  assert_eq!(decode_hex_bytes("").unwrap(), Vec::<u8>::new());
+  assert_eq!(decode_hex_bytes("000aDEadFF").unwrap(), vec![0x00, 0x0a, 0xde, 0xad, 0xff]);
+  assert_eq!(decode_hex_bytes("abc"), Err(HexDecodeError::OddLength { actual: 3 }));
+  assert_eq!(decode_hex_bytes("0aZZ"), Err(HexDecodeError::InvalidByte { offset: 2, byte: b'Z' }));
+  let digest_bytes = [0xab; 32];
+  let digest_hex = encode_hex_lower(&digest_bytes);
+  assert_eq!(digest_hex.len(), 64);
+  assert_eq!(decode_hex_array::<32>(&digest_hex).unwrap(), digest_bytes);
+  assert_eq!(decode_hex_array::<32>(&digest_hex.to_uppercase()).unwrap(), digest_bytes);
+  assert_eq!(decode_hex_array::<32>("deadbeef"), Err(HexDecodeError::InvalidLength { expected: 64, actual: 8 }));
+  let mut bad_hex = digest_hex;
+  bad_hex.replace_range(5..6, "g");
+  assert_eq!(decode_hex_array::<32>(&bad_hex), Err(HexDecodeError::InvalidByte { offset: 5, byte: b'g' }));
+}
+
+#[test]
+fn bounded_postcard_enforces_byte_depth_and_trailing_byte_limits() {
+  use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError, decode_postcard_bounded, decode_postcard_with_limits, encode_postcard};
+  #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+  enum Nested {
+    Leaf(u32),
+    Wrap(Box<Nested>),
+  }
+  let shallow = Nested::Wrap(Box::new(Nested::Wrap(Box::new(Nested::Leaf(9)))));
+  let bytes = encode_postcard(&shallow).unwrap();
+  assert_eq!(decode_postcard_bounded::<Nested>(&bytes).unwrap(), shallow);
+  assert_eq!(decode_postcard_with_limits::<Nested>(&bytes, bytes.len(), DEFAULT_MAX_POSTCARD_DEPTH).unwrap(), shallow);
+  assert_eq!(decode_postcard_with_limits::<Nested>(&bytes, bytes.len() - 1, DEFAULT_MAX_POSTCARD_DEPTH), Err(PostcardDecodeError::PayloadTooLarge { actual: bytes.len(), max: bytes.len() - 1 }));
+  assert_eq!(decode_postcard_with_limits::<Nested>(&bytes, DEFAULT_MAX_POSTCARD_BYTES, 2), Err(PostcardDecodeError::DepthExceeded { max: 2 }));
+  let mut deep = vec![1u8; 200];
+  deep.extend_from_slice(&[0, 0]);
+  assert_eq!(decode_postcard_bounded::<Nested>(&deep), Err(PostcardDecodeError::DepthExceeded { max: DEFAULT_MAX_POSTCARD_DEPTH }));
+  let mut trailing = bytes;
+  trailing.extend_from_slice(&[0xAA, 0xBB]);
+  assert_eq!(decode_postcard_bounded::<Nested>(&trailing), Err(PostcardDecodeError::TrailingBytes { count: 2 }));
 }

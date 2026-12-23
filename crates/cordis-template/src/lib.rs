@@ -24,11 +24,11 @@ use std::{
   fmt::{self, Write as _},
 };
 
-use cordis_core::codec::encode_postcard;
 use cordis_integrity::IntegrityError;
+use cordis_integrity::codec::encode_postcard;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-pub use cordis_core::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH};
+pub use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH};
 pub use eval::*;
 pub use ir::*;
 pub use render::*;
@@ -40,7 +40,7 @@ pub use runtime::{
 pub use runtime::{DEFAULT_TEMPLATE_DEBOUNCE_MS, InvalidationListener, TemplateWatchInvalidation, TemplateWatcher, is_template_path};
 
 pub fn from_postcard_bounded<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, TemplateError> {
-  Ok(cordis_core::codec::decode_postcard_bounded(bytes)?)
+  Ok(cordis_integrity::codec::decode_postcard_bounded(bytes)?)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -74,6 +74,7 @@ pub enum VmErrorKind {
   UnknownHostFunction(String),
   HostCallFailed(String),
   TypeMismatch(String),
+  ArithmeticError(String),
 }
 impl fmt::Display for VmErrorKind {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -85,6 +86,7 @@ impl fmt::Display for VmErrorKind {
       Self::UnknownHostFunction(n) => write!(f, "host function `{n}` is not allowlisted"),
       Self::HostCallFailed(m) => write!(f, "host call failed: {m}"),
       Self::TypeMismatch(m) => write!(f, "type mismatch: {m}"),
+      Self::ArithmeticError(m) => write!(f, "arithmetic error: {m}"),
     }
   }
 }
@@ -127,7 +129,7 @@ impl From<IntegrityError> for TemplateError {
 macro_rules! impl_codec_err {
   ($($t:ty),*) => { $(impl From<$t> for TemplateError { fn from(e: $t) -> Self { Self::Codec(e.to_string()) } })* };
 }
-impl_codec_err!(postcard::Error, cordis_core::codec::PostcardDecodeError);
+impl_codec_err!(postcard::Error, cordis_integrity::codec::PostcardDecodeError);
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub enum TemplateValue {
@@ -240,41 +242,68 @@ fn write_json_str(out: &mut String, s: &str) {
   out.push('"');
 }
 
+pub const DEFAULT_MAX_JSON_DEPTH: usize = 128;
+
+enum JsonFrame<'a> {
+  Value(&'a TemplateValue, usize),
+  Comma,
+  Key(&'a str),
+  Close(char),
+}
+
 fn write_json_value(out: &mut String, value: &TemplateValue) {
-  match value {
-    TemplateValue::Null => out.push_str("null"),
-    TemplateValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-    TemplateValue::Int(n) => {
-      let _ = write!(out, "{n}");
-    }
-    TemplateValue::Float(f) if f.is_finite() => {
-      let _ = write!(out, "{f}");
-    }
-    TemplateValue::Float(_) => out.push_str("null"),
-    TemplateValue::String(s) => write_json_str(out, s),
-    TemplateValue::List(xs) => {
-      out.push('[');
-      for (i, x) in xs.iter().enumerate() {
-        if i > 0 {
-          out.push(',');
-        }
-        write_json_value(out, x);
-      }
-      out.push(']');
-    }
-    TemplateValue::Map(m) => {
-      out.push('{');
-      let mut entries: Vec<(&String, &TemplateValue)> = m.iter().collect();
-      entries.sort_unstable_by_key(|(a, _)| *a);
-      for (i, (k, v)) in entries.into_iter().enumerate() {
-        if i > 0 {
-          out.push(',');
-        }
+  let mut stack = vec![JsonFrame::Value(value, 0)];
+  while let Some(frame) = stack.pop() {
+    match frame {
+      JsonFrame::Comma => out.push(','),
+      JsonFrame::Close(ch) => out.push(ch),
+      JsonFrame::Key(k) => {
         write_json_str(out, k);
         out.push(':');
-        write_json_value(out, v);
       }
-      out.push('}');
+      JsonFrame::Value(val, depth) => match val {
+        TemplateValue::Null => out.push_str("null"),
+        TemplateValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        TemplateValue::Int(n) => {
+          let _ = write!(out, "{n}");
+        }
+        TemplateValue::Float(f) if f.is_finite() => {
+          let _ = write!(out, "{f}");
+        }
+        TemplateValue::Float(_) => out.push_str("null"),
+        TemplateValue::String(s) => write_json_str(out, s),
+        TemplateValue::List(xs) => {
+          if depth >= DEFAULT_MAX_JSON_DEPTH {
+            out.push_str("null");
+            continue;
+          }
+          out.push('[');
+          stack.push(JsonFrame::Close(']'));
+          for (i, x) in xs.iter().enumerate().rev() {
+            stack.push(JsonFrame::Value(x, depth + 1));
+            if i > 0 {
+              stack.push(JsonFrame::Comma);
+            }
+          }
+        }
+        TemplateValue::Map(m) => {
+          if depth >= DEFAULT_MAX_JSON_DEPTH {
+            out.push_str("null");
+            continue;
+          }
+          out.push('{');
+          stack.push(JsonFrame::Close('}'));
+          let mut entries: Vec<(&String, &TemplateValue)> = m.iter().collect();
+          entries.sort_unstable_by_key(|(a, _)| *a);
+          for (i, (k, v)) in entries.into_iter().enumerate().rev() {
+            stack.push(JsonFrame::Value(v, depth + 1));
+            stack.push(JsonFrame::Key(k));
+            if i > 0 {
+              stack.push(JsonFrame::Comma);
+            }
+          }
+        }
+      },
     }
   }
 }

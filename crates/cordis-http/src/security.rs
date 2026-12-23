@@ -255,7 +255,7 @@ impl HttpTlsConfig {
     self.client_identity.as_ref()
   }
   pub fn digest(&self) -> [u8; 32] {
-    *self.digest_cache.get_or_init(|| cordis_core::codec::encode_postcard(self).map(|b| *blake3::hash(&b).as_bytes()).unwrap_or_else(|_| *blake3::hash(&[]).as_bytes()))
+    *self.digest_cache.get_or_init(|| cordis_integrity::codec::encode_postcard(self).map(|b| *blake3::hash(&b).as_bytes()).unwrap_or_else(|_| *blake3::hash(&[]).as_bytes()))
   }
   fn reset_digest(mut self) -> Self {
     self.digest_cache = Arc::new(OnceLock::new());

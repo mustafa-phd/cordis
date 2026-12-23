@@ -77,7 +77,9 @@ async fn bulk_scheduling_and_scope_disposal_drops_all_callbacks_without_firing()
   // Bulk dispose caller_a: all 2,000 callbacks must be dropped immediately before dispose() returns.
   caller_a.fiber().dispose().await.unwrap();
   assert_eq!(dropped_a.load(Ordering::SeqCst), TOTAL_A);
-  let remaining: Vec<String> = base.list_named_timers().into_iter().map(|t| t.name).collect();
+  assert!(scoped_a.list_named_timers().is_empty());
+  assert!(base.list_named_timers().is_empty());
+  let remaining: Vec<String> = scoped_b.list_named_timers().into_iter().map(|t| t.name).collect();
   assert_eq!(remaining, vec!["survivor-b"]);
 
   // Advancing virtual time fires survivor-b and zero timers from caller_a.
@@ -200,29 +202,33 @@ async fn cross_scope_named_timer_replacement_isolates_owner_disposal() {
     })
     .unwrap();
 
-  // scoped_b replaces caller_a's named timer; caller_a's callback is dropped immediately.
+  // scoped_b registers the same name in its own isolated scope; caller_a's timer is untouched.
   let hb = Arc::clone(&hits_b);
   let _new_handle = scoped_b
     .named_interval_cb("shared", Duration::from_millis(30), ConflictPolicy::Replace, move || {
       hb.fetch_add(1, Ordering::SeqCst);
     })
     .unwrap();
-  assert_eq!(dropped_a.load(Ordering::SeqCst), 1);
-  assert_eq!(base.get_named_timer("shared").unwrap().kind, NamedTimerKind::Interval { delay_ms: 30 });
+  assert_eq!(dropped_a.load(Ordering::SeqCst), 0);
+  assert_eq!(scoped_a.get_named_timer("shared").unwrap().kind, NamedTimerKind::Interval { delay_ms: 20 });
+  assert_eq!(scoped_b.get_named_timer("shared").unwrap().kind, NamedTimerKind::Interval { delay_ms: 30 });
+  assert!(base.get_named_timer("shared").is_none());
 
-  // Stale handle from caller_a must not affect caller_b's replacement.
+  // Disposing caller_a's handle only removes caller_a's timer and does not affect caller_b.
   old_handle.dispose();
-  assert!(base.get_named_timer("shared").is_some());
+  assert_eq!(dropped_a.load(Ordering::SeqCst), 1);
+  assert!(scoped_a.get_named_timer("shared").is_none());
+  assert!(scoped_b.get_named_timer("shared").is_some());
 
-  // Disposing caller_a must not cancel caller_b's replacement.
+  // Disposing caller_a must not cancel caller_b's timer.
   caller_a.fiber().dispose().await.unwrap();
   advance_ticks(2, Duration::from_millis(30)).await;
   assert_eq!(hits_a.load(Ordering::SeqCst), 0);
   assert_eq!(hits_b.load(Ordering::SeqCst), 2);
 
-  // Disposing caller_b cancels and removes "shared".
+  // Disposing caller_b cancels and removes its "shared".
   caller_b.fiber().dispose().await.unwrap();
-  assert!(base.get_named_timer("shared").is_none());
+  assert!(scoped_b.get_named_timer("shared").is_none());
   advance_ticks(2, Duration::from_millis(30)).await;
   assert_eq!(hits_b.load(Ordering::SeqCst), 2);
 

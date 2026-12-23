@@ -7,7 +7,7 @@ use cordis_core::Context;
 use cordis_http::{HttpTlsConfig, build_rustls_client_config};
 #[cfg(feature = "tls")]
 use cordis_server::tls::build_ntex_tls_server_config;
-use cordis_server::{HttpResponseData, RouteOptions, ServerConfig};
+use cordis_server::{HttpError, HttpResponseData, RouteHooks, RouteOptions, ServerConfig, async_handler, async_middleware};
 #[cfg(feature = "tls")]
 use cordis_server::{Server, ServerTlsConfig};
 #[cfg(feature = "tls")]
@@ -84,7 +84,7 @@ async fn cors_preflight_and_origin_policies() {
   assert_eq!(bad_tab.status, 400);
   assert!(bad_tab.headers().get("access-control-allow-headers").is_none());
 
-  for bad_val in ["x-foo\x00bar", "x-foo\x0bbar", "x-foo\x7fbar", "x-foo\r\nX-Injected: evil"] {
+  for bad_val in ["x-foo\x00bar", "x-foo\x0bbar", "x-foo\x7fbar", "x-foo\rbar", "x-foo\nbar", "x-foo\r\nX-Injected: evil"] {
     let mut stream = TcpStream::connect(("127.0.0.1", server.port())).await.unwrap();
     let raw_req = format!(
       "OPTIONS /api HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nOrigin: https://app.example\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: {bad_val}\r\n\r\n",
@@ -1240,4 +1240,170 @@ async fn live_server_mtls_required_pem_and_der_ca_bundles() {
 async fn live_server_mtls_optional_pem_and_der_ca_bundles() {
   run_mtls_matrix(false, false).await;
   run_mtls_matrix(true, false).await;
+}
+
+#[tokio::test]
+async fn route_group_and_hooks_wrapping_middleware() {
+  use std::sync::Mutex;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  let ctx = Context::new();
+  let server = start_server(&ctx, ServerConfig::default()).await;
+
+  let trace: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+  let inner_hits = Arc::new(AtomicUsize::new(0));
+
+  // Route outside the group must remain isolated from group middlewares.
+  server
+    .get_async(&ctx, "/public", |_req, res| async move {
+      res.text("public");
+      Ok(())
+    })
+    .unwrap();
+
+  let t_pre = Arc::clone(&trace);
+  let t_outer = Arc::clone(&trace);
+  let t_onsend = Arc::clone(&trace);
+  let api = server
+    .group(&ctx, "/api")
+    .pre_handler(move |_req, _res| {
+      let t = Arc::clone(&t_pre);
+      Box::pin(async move {
+        t.lock().unwrap().push("pre".into());
+        Ok(None)
+      })
+    })
+    .wrap(move |req, res, next| {
+      let t = Arc::clone(&t_outer);
+      async move {
+        let local_tag = format!("outer:{}", req.path());
+        t.lock().unwrap().push("outer:before".into());
+        if req.header("x-short-circuit").as_deref() == Some("1") {
+          t.lock().unwrap().push("outer:short".into());
+          return Ok(Some(HttpResponseData::text(401, "short-circuited")));
+        }
+        let out = match next().await {
+          Ok(v) => v,
+          Err(e) if req.header("x-recover").as_deref() == Some("1") => {
+            t.lock().unwrap().push("outer:recovered".into());
+            res.status(200).text(format!("recovered:{e}"));
+            None
+          }
+          Err(e) => return Err(e),
+        };
+        res.set_header("x-outer-tag", local_tag);
+        t.lock().unwrap().push("outer:after".into());
+        Ok(out)
+      }
+    })
+    .on_send(move |_req, res| {
+      let t = Arc::clone(&t_onsend);
+      Box::pin(async move {
+        res.set_header("x-on-send", "ran");
+        t.lock().unwrap().push("on_send".into());
+        Ok(())
+      })
+    });
+
+  let t_child = Arc::clone(&trace);
+  let child_mw = async_middleware(move |_req, res, next| {
+    let t = Arc::clone(&t_child);
+    async move {
+      t.lock().unwrap().push("child:before".into());
+      let out = next().await?;
+      res.set_header("x-child-mw", "1");
+      t.lock().unwrap().push("child:after".into());
+      Ok(out)
+    }
+  });
+  let v1 = api.group("/v1").middleware(child_mw);
+
+  let t_route_mw = Arc::clone(&trace);
+  let t_handler = Arc::clone(&trace);
+  let hits = Arc::clone(&inner_hits);
+  let route_hooks = RouteHooks::new().wrap(move |_req, res, next| {
+    let t = Arc::clone(&t_route_mw);
+    async move {
+      t.lock().unwrap().push("route:before".into());
+      let out = next().await?;
+      res.set_header("x-route-mw", "1");
+      t.lock().unwrap().push("route:after".into());
+      Ok(out)
+    }
+  });
+
+  v1.register_http_with_hooks(
+    "GET",
+    "/items",
+    async_handler(move |req, res| {
+      let t = Arc::clone(&t_handler);
+      let hits = Arc::clone(&hits);
+      async move {
+        hits.fetch_add(1, Ordering::SeqCst);
+        t.lock().unwrap().push("handler".into());
+        if req.header("x-fail").as_deref() == Some("1") {
+          return Err(HttpError::new(500, Some("boom")).into());
+        }
+        res.text("items-ok");
+        Ok(())
+      }
+    }),
+    RouteOptions::new(),
+    route_hooks,
+  )
+  .unwrap();
+
+  v1.fallback_async(|req, res| async move {
+    res.status(404).text(format!("v1-fb:{}", req.path()));
+    Ok(())
+  })
+  .unwrap();
+
+  // 1. Full nested ordering: pre -> outer -> child -> route -> handler -> route -> child -> outer -> on_send
+  let ok = send(&server, TestRequest::get("/api/v1/items")).await;
+  assert_eq!(ok.status(), 200);
+  assert_eq!(ok.text(), "items-ok");
+  assert_eq!(ok.headers().get("x-outer-tag").as_deref(), Some("outer:/api/v1/items"));
+  assert_eq!(ok.headers().get("x-child-mw").as_deref(), Some("1"));
+  assert_eq!(ok.headers().get("x-route-mw").as_deref(), Some("1"));
+  assert_eq!(ok.headers().get("x-on-send").as_deref(), Some("ran"));
+  assert_eq!(*trace.lock().unwrap(), vec!["pre", "outer:before", "child:before", "route:before", "handler", "route:after", "child:after", "outer:after", "on_send"]);
+  assert_eq!(inner_hits.load(Ordering::SeqCst), 1);
+
+  // 2. Short-circuiting skips inner middlewares and handler, while on_send still runs.
+  trace.lock().unwrap().clear();
+  let short = send(&server, TestRequest::get("/api/v1/items").header("x-short-circuit", "1")).await;
+  assert_eq!(short.status(), 401);
+  assert_eq!(short.text(), "short-circuited");
+  assert_eq!(short.headers().get("x-on-send").as_deref(), Some("ran"));
+  assert!(short.headers().get("x-child-mw").is_none());
+  assert_eq!(inner_hits.load(Ordering::SeqCst), 1);
+  assert_eq!(*trace.lock().unwrap(), vec!["pre", "outer:before", "outer:short", "on_send"]);
+
+  // 3. Error interception and recovery in outer wrapping middleware.
+  trace.lock().unwrap().clear();
+  let rec = send(&server, TestRequest::get("/api/v1/items").header("x-fail", "1").header("x-recover", "1")).await;
+  assert_eq!(rec.status(), 200);
+  assert_eq!(rec.text(), "recovered:boom");
+  assert_eq!(rec.headers().get("x-outer-tag").as_deref(), Some("outer:/api/v1/items"));
+  assert_eq!(rec.headers().get("x-on-send").as_deref(), Some("ran"));
+  assert_eq!(*trace.lock().unwrap(), vec!["pre", "outer:before", "child:before", "route:before", "handler", "outer:recovered", "outer:after", "on_send"]);
+
+  // 4. Fallback inherits group wrapping middlewares.
+  let fb = send(&server, TestRequest::get("/api/v1/nope")).await;
+  assert_eq!(fb.status(), 404);
+  assert_eq!(fb.text(), "v1-fb:/api/v1/nope");
+  assert_eq!(fb.headers().get("x-outer-tag").as_deref(), Some("outer:/api/v1/nope"));
+  assert_eq!(fb.headers().get("x-child-mw").as_deref(), Some("1"));
+  assert_eq!(fb.headers().get("x-on-send").as_deref(), Some("ran"));
+
+  // 5. Isolation: route outside group does not run group middlewares.
+  let pub_res = send(&server, TestRequest::get("/public")).await;
+  assert_eq!(pub_res.status(), 200);
+  assert_eq!(pub_res.text(), "public");
+  assert!(pub_res.headers().get("x-outer-tag").is_none());
+  assert!(pub_res.headers().get("x-child-mw").is_none());
+  assert!(pub_res.headers().get("x-on-send").is_none());
+
+  ctx.fiber().dispose().await.unwrap();
 }

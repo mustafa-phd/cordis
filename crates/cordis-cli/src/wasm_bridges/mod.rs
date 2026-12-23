@@ -4,7 +4,7 @@
 mod net;
 
 #[cfg(feature = "http")]
-pub use net::http::{WasmHttpPolicy, http_client_rpc_service_with_policy};
+pub use net::http::{DEFAULT_MAX_UPLOAD_BYTES, WasmHttpPolicy, http_client_rpc_service_with_policy, http_client_rpc_service_with_upload_limit};
 #[cfg(feature = "server")]
 pub use net::server::{ServerRouteRegistry, WasmHttpBridge, server_rpc_service};
 #[cfg(not(feature = "server"))]
@@ -17,7 +17,7 @@ impl ServerRouteRegistry {
   }
 }
 
-pub use fs::{WasmFsScope, fs_rpc_service};
+pub use fs::{DEFAULT_MAX_READ_DIR_ENTRIES, WasmFsScope, fs_rpc_service, fs_rpc_service_with_max_dir_entries};
 pub use kv::{KvStore, kv_rpc_service};
 #[cfg(feature = "ssr")]
 pub use ssr::{SsrBridge, ssr_rpc_service};
@@ -40,11 +40,11 @@ pub fn decode_rpc<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Str
   decode_postcard(bytes).map_err(|e| e.to_string())
 }
 
-#[cfg(any(feature = "server", feature = "http", feature = "timer"))]
+#[cfg(any(feature = "server", feature = "http", feature = "timer", feature = "ssr"))]
 #[derive(Default)]
 struct OwnerCounts(HashMap<Option<u64>, usize>);
 
-#[cfg(any(feature = "server", feature = "http", feature = "timer"))]
+#[cfg(any(feature = "server", feature = "http", feature = "timer", feature = "ssr"))]
 impl OwnerCounts {
   fn count(&self, owner: Option<u64>) -> usize {
     self.0.get(&owner).copied().unwrap_or(0)
@@ -69,6 +69,162 @@ impl OwnerCounts {
 fn dispose_cleanup(slot: &mut Option<cordis_core::Disposable>) {
   if let Some(d) = slot.take() {
     let _ = d.dispose_sync();
+  }
+}
+
+#[cfg(any(feature = "server", feature = "http", feature = "timer", feature = "ssr"))]
+struct OwnedBridgeEntry<T> {
+  owner: Option<u64>,
+  value: T,
+  disposer: Option<cordis_core::Disposable>,
+}
+
+#[cfg(any(feature = "server", feature = "http", feature = "timer", feature = "ssr"))]
+impl<T> OwnedBridgeEntry<T> {
+  fn into_value_and_detach(mut self) -> T {
+    dispose_cleanup(&mut self.disposer);
+    self.value
+  }
+
+  fn into_value_without_detach(mut self) -> T {
+    let _ = self.disposer.take();
+    self.value
+  }
+}
+
+#[cfg(any(feature = "server", feature = "http", feature = "timer", feature = "ssr"))]
+struct OwnedBridgeTable<T> {
+  entries: HashMap<u64, OwnedBridgeEntry<T>>,
+  counts: OwnerCounts,
+}
+
+#[cfg(any(feature = "server", feature = "http", feature = "timer", feature = "ssr"))]
+impl<T> Default for OwnedBridgeTable<T> {
+  fn default() -> Self {
+    Self { entries: HashMap::new(), counts: OwnerCounts::default() }
+  }
+}
+
+#[cfg(any(feature = "server", feature = "http", feature = "timer", feature = "ssr"))]
+impl<T> OwnedBridgeTable<T> {
+  fn len(&self) -> usize {
+    self.entries.len()
+  }
+
+  fn count(&self, owner: Option<u64>) -> usize {
+    self.counts.count(owner)
+  }
+
+  #[cfg(feature = "http")]
+  fn reserve(&mut self, owner: Option<u64>) {
+    self.counts.inc(owner);
+  }
+
+  #[cfg(feature = "http")]
+  fn release_reservation(&mut self, owner: Option<u64>) {
+    self.counts.dec(owner);
+  }
+
+  #[cfg(feature = "http")]
+  fn insert_reserved(&mut self, id: u64, owner: Option<u64>, value: T) {
+    self.entries.insert(id, OwnedBridgeEntry { owner, value, disposer: None });
+  }
+
+  fn insert(&mut self, id: u64, owner: Option<u64>, value: T) {
+    self.entries.insert(id, OwnedBridgeEntry { owner, value, disposer: None });
+    self.counts.inc(owner);
+  }
+
+  fn get(&self, id: u64) -> Option<&T> {
+    self.entries.get(&id).map(|e| &e.value)
+  }
+
+  #[cfg(feature = "server")]
+  fn get_mut(&mut self, id: u64) -> Option<&mut T> {
+    self.entries.get_mut(&id).map(|e| &mut e.value)
+  }
+
+  fn is_accessible_by(&self, id: u64, is_host: bool, caller_owner: Option<u64>) -> bool {
+    self.entries.get(&id).is_some_and(|e| is_host || e.owner == caller_owner)
+  }
+
+  #[cfg(feature = "http")]
+  fn get_entry(&self, id: u64) -> Option<&OwnedBridgeEntry<T>> {
+    self.entries.get(&id)
+  }
+
+  #[cfg(feature = "server")]
+  fn iter_mut(&mut self) -> impl Iterator<Item = (u64, &mut T)> {
+    self.entries.iter_mut().map(|(&id, e)| (id, &mut e.value))
+  }
+
+  #[cfg(feature = "server")]
+  fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
+    self.entries.values_mut().map(|e| &mut e.value)
+  }
+
+  fn remove(&mut self, id: u64) -> Option<OwnedBridgeEntry<T>> {
+    let entry = self.entries.remove(&id)?;
+    self.counts.dec(entry.owner);
+    Some(entry)
+  }
+
+  fn attach_disposer(&mut self, id: u64, disposer: cordis_core::Disposable) -> Option<cordis_core::Disposable> {
+    if let Some(entry) = self.entries.get_mut(&id) {
+      entry.disposer = Some(disposer);
+      None
+    } else {
+      Some(disposer)
+    }
+  }
+}
+
+#[cfg(any(feature = "server", feature = "http", feature = "timer", feature = "ssr"))]
+#[allow(clippy::too_many_arguments)]
+fn register_bridge_cleanup<S, T, A, R, D>(
+  ctx: Option<&cordis_core::Context>, state: &Arc<std::sync::Mutex<S>>, id: u64, label: &'static str, kind: &'static str, mut access: A, remove_entry: R, on_remove: D,
+) -> Result<(), String>
+where
+  S: Send + 'static,
+  A: FnMut(&mut S) -> &mut OwnedBridgeTable<T>,
+  R: Fn(&mut S, u64) -> Option<OwnedBridgeEntry<T>> + Send + Sync + Clone + 'static,
+  D: Fn(T) + Send + Sync + Clone + 'static,
+{
+  let Some(ctx) = ctx else {
+    return Ok(());
+  };
+  let st = Arc::clone(state);
+  let rm = remove_entry.clone();
+  let cleanup_fn = on_remove.clone();
+  match ctx.effect(
+    move || {
+      let st = Arc::clone(&st);
+      let rm = rm.clone();
+      let cleanup_fn = cleanup_fn.clone();
+      Ok(cordis_core::EffectOutput::sync(move || {
+        let removed = rm(&mut cordis_core::lock::lock(&st), id);
+        if let Some(entry) = removed {
+          cleanup_fn(entry.into_value_without_detach());
+        }
+        Ok(())
+      }))
+    },
+    Some(label),
+  ) {
+    Ok(disposable) => {
+      let orphaned = access(&mut cordis_core::lock::lock(state)).attach_disposer(id, disposable);
+      if let Some(d) = orphaned {
+        let _ = d.dispose_sync();
+      }
+      Ok(())
+    }
+    Err(err) => {
+      let removed = remove_entry(&mut cordis_core::lock::lock(state), id);
+      if let Some(entry) = removed {
+        on_remove(entry.into_value_without_detach());
+      }
+      Err(format!("failed to register {kind} cleanup on plugin fiber: {err}"))
+    }
   }
 }
 
@@ -172,14 +328,16 @@ pub fn variables_rpc_service(store: VariablesStore) -> WasmRpcService {
 
 pub mod kv {
   use crate::wasm_bridges::{decode_rpc, encode_rpc};
-  use cordis_core::lock::lock;
+  use cordis_core::lock::{read, write};
   use cordis_package_wasm::{
     KvDeleteRequest, KvDeleteResponse, KvExistsRequest, KvExistsResponse, KvGetRequest, KvGetResponse, KvIncrementRequest, KvIncrementResponse, KvListKeysPrefixRequest, KvListKeysRequest,
     KvListKeysResponse, KvSetRequest, KvSetWithTtlRequest, SERVICE_KV, WasmRpcService,
   };
   use std::cmp::Reverse;
-  use std::collections::{BinaryHeap, HashMap};
-  use std::sync::{Arc, Mutex};
+  use std::collections::{BTreeSet, BinaryHeap, HashMap};
+  use std::ops::Bound;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  use std::sync::{Arc, RwLock};
   use std::time::{Duration, Instant};
 
   const MAX_TTL_MS: u64 = 100 * 365 * 24 * 60 * 60 * 1_000;
@@ -198,118 +356,209 @@ pub mod kv {
 
   #[derive(Default)]
   struct StoreBucket {
-    entries: HashMap<String, KvEntry>,
+    entries: HashMap<Arc<str>, KvEntry>,
+    sorted_keys: BTreeSet<Arc<str>>,
     bytes: usize,
+    live_ttl_entries: usize,
+    expiry_heap: BinaryHeap<Reverse<(Instant, u64, Arc<str>)>>,
+    next_version: u64,
+  }
+
+  impl StoreBucket {
+    fn maybe_compact_expiry_heap(&mut self) {
+      if self.expiry_heap.len() >= EXPIRY_HEAP_COMPACT_MIN && self.expiry_heap.len() > self.live_ttl_entries.saturating_mul(2) {
+        let entries = &self.entries;
+        self.expiry_heap.retain(|Reverse((_, ver, key))| entries.get(key).is_some_and(|e| e.version == *ver));
+      }
+    }
+
+    fn purge_expired(&mut self, now: Instant) -> (usize, usize) {
+      let mut removed_keys = 0usize;
+      let mut removed_bytes = 0usize;
+      while let Some(Reverse((exp, ver, _))) = self.expiry_heap.peek() {
+        if *exp > now {
+          break;
+        }
+        let ver = *ver;
+        let Reverse((_, _, key)) = self.expiry_heap.pop().expect("heap non-empty");
+        if self.entries.get(&key).is_some_and(|e| e.version == ver)
+          && let Some(removed) = self.entries.remove(&key)
+        {
+          self.sorted_keys.remove(&key);
+          let entry_bytes = key.len().saturating_add(removed.value.len());
+          self.bytes = self.bytes.saturating_sub(entry_bytes);
+          removed_keys = removed_keys.saturating_add(1);
+          removed_bytes = removed_bytes.saturating_add(entry_bytes);
+          if removed.expires_at.is_some() {
+            self.live_ttl_entries = self.live_ttl_entries.saturating_sub(1);
+          }
+        }
+      }
+      (removed_keys, removed_bytes)
+    }
   }
 
   struct KvInner {
-    stores: HashMap<String, StoreBucket>,
-    total_keys: usize,
-    total_bytes: usize,
-    live_ttl_entries: usize,
-    expiry_heap: BinaryHeap<Reverse<(Instant, u64, String, String)>>,
-    next_version: u64,
-    max_keys_per_store: usize,
-    max_total_keys: usize,
-    max_bytes_per_store: usize,
-    max_total_bytes: usize,
+    stores: RwLock<HashMap<String, Arc<RwLock<StoreBucket>>>>,
+    total_keys: AtomicUsize,
+    total_bytes: AtomicUsize,
+    max_keys_per_store: AtomicUsize,
+    max_total_keys: AtomicUsize,
+    max_bytes_per_store: AtomicUsize,
+    max_total_bytes: AtomicUsize,
   }
 
   impl Default for KvInner {
     fn default() -> Self {
       Self {
-        stores: HashMap::new(),
-        total_keys: 0,
-        total_bytes: 0,
-        live_ttl_entries: 0,
-        expiry_heap: BinaryHeap::new(),
-        next_version: 0,
-        max_keys_per_store: DEFAULT_MAX_KEYS_PER_STORE,
-        max_total_keys: DEFAULT_MAX_TOTAL_KEYS,
-        max_bytes_per_store: DEFAULT_MAX_BYTES_PER_STORE,
-        max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
+        stores: RwLock::new(HashMap::new()),
+        total_keys: AtomicUsize::new(0),
+        total_bytes: AtomicUsize::new(0),
+        max_keys_per_store: AtomicUsize::new(DEFAULT_MAX_KEYS_PER_STORE),
+        max_total_keys: AtomicUsize::new(DEFAULT_MAX_TOTAL_KEYS),
+        max_bytes_per_store: AtomicUsize::new(DEFAULT_MAX_BYTES_PER_STORE),
+        max_total_bytes: AtomicUsize::new(DEFAULT_MAX_TOTAL_BYTES),
       }
     }
   }
 
+  enum GlobalReserveErr {
+    KeysOverflow,
+    KeysLimit(usize),
+    BytesOverflow,
+    BytesLimit { next_total: usize, max: usize },
+  }
+
   impl KvInner {
-    fn maybe_compact_expiry_heap(&mut self) {
-      if self.expiry_heap.len() >= EXPIRY_HEAP_COMPACT_MIN && self.expiry_heap.len() > self.live_ttl_entries.saturating_mul(2) {
-        let stores = &self.stores;
-        self.expiry_heap.retain(|Reverse((_, ver, store, key))| stores.get(store).and_then(|b| b.entries.get(key)).is_some_and(|e| e.version == *ver));
+    fn apply_purged(&self, removed_keys: usize, removed_bytes: usize) {
+      if removed_keys > 0 {
+        self.total_keys.fetch_sub(removed_keys, Ordering::AcqRel);
+      }
+      if removed_bytes > 0 {
+        self.total_bytes.fetch_sub(removed_bytes, Ordering::AcqRel);
       }
     }
 
-    fn purge_expired(&mut self, now: Instant) {
-      while let Some(Reverse((exp, ver, _, _))) = self.expiry_heap.peek() {
-        if *exp > now {
-          break;
-        }
-        let ver = *ver;
-        let Reverse((_, _, store, key)) = self.expiry_heap.pop().expect("heap non-empty");
-        if let Some(bucket) = self.stores.get_mut(&store) {
-          if bucket.entries.get(&key).is_some_and(|e| e.version == ver)
-            && let Some(removed) = bucket.entries.remove(&key)
-          {
-            let entry_bytes = key.len().saturating_add(removed.value.len());
-            bucket.bytes = bucket.bytes.saturating_sub(entry_bytes);
-            self.total_bytes = self.total_bytes.saturating_sub(entry_bytes);
-            self.total_keys = self.total_keys.saturating_sub(1);
-            if removed.expires_at.is_some() {
-              self.live_ttl_entries = self.live_ttl_entries.saturating_sub(1);
+    fn get_bucket(&self, store: &str) -> Option<Arc<RwLock<StoreBucket>>> {
+      read(&self.stores).get(store).cloned()
+    }
+
+    fn get_or_create_bucket(&self, store: &str) -> Arc<RwLock<StoreBucket>> {
+      if let Some(b) = read(&self.stores).get(store).cloned() {
+        return b;
+      }
+      let mut dir = write(&self.stores);
+      Arc::clone(dir.entry(store.to_owned()).or_default())
+    }
+
+    fn snapshot_buckets(&self) -> Vec<Arc<RwLock<StoreBucket>>> {
+      read(&self.stores).values().cloned().collect()
+    }
+
+    fn purge_all_expired(&self, now: Instant) {
+      for bucket in self.snapshot_buckets() {
+        let (rk, rb) = write(&bucket).purge_expired(now);
+        self.apply_purged(rk, rb);
+      }
+    }
+
+    fn try_reserve_global(&self, add_keys: usize, old_bytes: usize, new_bytes: usize) -> Result<(), GlobalReserveErr> {
+      let max_total_keys = self.max_total_keys.load(Ordering::Acquire);
+      let max_total_bytes = self.max_total_bytes.load(Ordering::Acquire);
+      let mut reserved_keys = false;
+      if add_keys > 0 {
+        let mut cur = self.total_keys.load(Ordering::Acquire);
+        loop {
+          let next = cur.checked_add(add_keys).ok_or(GlobalReserveErr::KeysOverflow)?;
+          if next > max_total_keys {
+            return Err(GlobalReserveErr::KeysLimit(max_total_keys));
+          }
+          match self.total_keys.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+              reserved_keys = true;
+              break;
             }
-          }
-          if bucket.entries.is_empty() {
-            self.stores.remove(&store);
+            Err(observed) => cur = observed,
           }
         }
       }
+      if new_bytes > old_bytes {
+        let delta = new_bytes - old_bytes;
+        let mut cur = self.total_bytes.load(Ordering::Acquire);
+        loop {
+          let Some(next) = cur.checked_add(delta) else {
+            if reserved_keys {
+              self.total_keys.fetch_sub(add_keys, Ordering::AcqRel);
+            }
+            return Err(GlobalReserveErr::BytesOverflow);
+          };
+          if next > max_total_bytes {
+            if reserved_keys {
+              self.total_keys.fetch_sub(add_keys, Ordering::AcqRel);
+            }
+            return Err(GlobalReserveErr::BytesLimit { next_total: next, max: max_total_bytes });
+          }
+          match self.total_bytes.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(observed) => cur = observed,
+          }
+        }
+      } else if old_bytes > new_bytes {
+        self.total_bytes.fetch_sub(old_bytes - new_bytes, Ordering::AcqRel);
+      }
+      Ok(())
     }
 
-    fn put_entry(&mut self, store: String, key: String, value: Vec<u8>, expires_at: Option<Instant>) -> Result<(), String> {
-      let new_bytes = key.len().checked_add(value.len()).ok_or_else(|| "kv entry byte size overflow".to_owned())?;
-      let (bucket_keys, bucket_bytes, old_bytes, is_new_key, old_had_ttl) = match self.stores.get(&store) {
-        Some(b) => match b.entries.get(&key) {
-          Some(e) => (b.entries.len(), b.bytes, key.len().saturating_add(e.value.len()), false, e.expires_at.is_some()),
-          None => (b.entries.len(), b.bytes, 0, true, false),
-        },
-        None => (0, 0, 0, true, false),
+    fn format_reserve_err(err: GlobalReserveErr) -> String {
+      match err {
+        GlobalReserveErr::KeysOverflow => "kv total key count overflow".to_owned(),
+        GlobalReserveErr::KeysLimit(max) => format!("kv global key limit exceeded (max {max} total keys)"),
+        GlobalReserveErr::BytesOverflow => "kv global byte size overflow".to_owned(),
+        GlobalReserveErr::BytesLimit { next_total, max } => format!("kv global byte limit exceeded ({next_total} > {max} bytes)"),
+      }
+    }
+
+    fn put_into_bucket(&self, store: &str, bucket: &mut StoreBucket, key: &str, value: Vec<u8>, expires_at: Option<Instant>) -> Result<(), Result<GlobalReserveErr, String>> {
+      let new_bytes = key.len().checked_add(value.len()).ok_or_else(|| Err("kv entry byte size overflow".to_owned()))?;
+      let (old_bytes, is_new_key, old_had_ttl) = match bucket.entries.get(key) {
+        Some(e) => (key.len().saturating_add(e.value.len()), false, e.expires_at.is_some()),
+        None => (0, true, false),
       };
-      let next_store_keys = bucket_keys.checked_add(usize::from(is_new_key)).ok_or_else(|| "kv store key count overflow".to_owned())?;
-      if next_store_keys > self.max_keys_per_store {
-        return Err(format!("kv store {store:?} key limit exceeded (max {} keys per store)", self.max_keys_per_store));
+      let max_keys_per_store = self.max_keys_per_store.load(Ordering::Acquire);
+      let next_store_keys = bucket.entries.len().checked_add(usize::from(is_new_key)).ok_or_else(|| Err("kv store key count overflow".to_owned()))?;
+      if next_store_keys > max_keys_per_store {
+        return Err(Err(format!("kv store {store:?} key limit exceeded (max {max_keys_per_store} keys per store)")));
       }
-      let next_total_keys = self.total_keys.checked_add(usize::from(is_new_key)).ok_or_else(|| "kv total key count overflow".to_owned())?;
-      if next_total_keys > self.max_total_keys {
-        return Err(format!("kv global key limit exceeded (max {} total keys)", self.max_total_keys));
-      }
-      let next_store_bytes = bucket_bytes.saturating_sub(old_bytes).checked_add(new_bytes).ok_or_else(|| "kv store byte size overflow".to_owned())?;
-      if next_store_bytes > self.max_bytes_per_store {
-        return Err(format!("kv store {store:?} byte limit exceeded ({next_store_bytes} > {} bytes)", self.max_bytes_per_store));
-      }
-      let next_total_bytes = self.total_bytes.saturating_sub(old_bytes).checked_add(new_bytes).ok_or_else(|| "kv global byte size overflow".to_owned())?;
-      if next_total_bytes > self.max_total_bytes {
-        return Err(format!("kv global byte limit exceeded ({next_total_bytes} > {} bytes)", self.max_total_bytes));
+      let max_bytes_per_store = self.max_bytes_per_store.load(Ordering::Acquire);
+      let next_store_bytes = bucket.bytes.saturating_sub(old_bytes).checked_add(new_bytes).ok_or_else(|| Err("kv store byte size overflow".to_owned()))?;
+      if next_store_bytes > max_bytes_per_store {
+        return Err(Err(format!("kv store {store:?} byte limit exceeded ({next_store_bytes} > {max_bytes_per_store} bytes)")));
       }
 
-      self.next_version = self.next_version.wrapping_add(1);
-      let version = self.next_version;
+      self.try_reserve_global(usize::from(is_new_key), old_bytes, new_bytes).map_err(Ok)?;
+
+      bucket.next_version = bucket.next_version.wrapping_add(1);
+      let version = bucket.next_version;
+      let shared_key: Arc<str> = if let Some(existing_key) = bucket.sorted_keys.get(key) {
+        Arc::clone(existing_key)
+      } else {
+        let k: Arc<str> = Arc::from(key);
+        bucket.sorted_keys.insert(Arc::clone(&k));
+        k
+      };
       if let Some(exp) = expires_at {
-        self.expiry_heap.push(Reverse((exp, version, store.clone(), key.clone())));
+        bucket.expiry_heap.push(Reverse((exp, version, Arc::clone(&shared_key))));
       }
-      let bucket = self.stores.entry(store).or_default();
-      bucket.entries.insert(key, KvEntry { value, expires_at, version });
+      bucket.entries.insert(shared_key, KvEntry { value, expires_at, version });
       bucket.bytes = next_store_bytes;
-      self.total_keys = next_total_keys;
-      self.total_bytes = next_total_bytes;
       if old_had_ttl {
-        self.live_ttl_entries = self.live_ttl_entries.saturating_sub(1);
+        bucket.live_ttl_entries = bucket.live_ttl_entries.saturating_sub(1);
       }
       if expires_at.is_some() {
-        self.live_ttl_entries = self.live_ttl_entries.saturating_add(1);
+        bucket.live_ttl_entries = bucket.live_ttl_entries.saturating_add(1);
       }
       if old_had_ttl || expires_at.is_some() {
-        self.maybe_compact_expiry_heap();
+        bucket.maybe_compact_expiry_heap();
       }
       Ok(())
     }
@@ -317,7 +566,7 @@ pub mod kv {
 
   #[derive(Clone, Default)]
   pub struct KvStore {
-    inner: Arc<Mutex<KvInner>>,
+    inner: Arc<KvInner>,
   }
 
   impl KvStore {
@@ -326,117 +575,158 @@ pub mod kv {
     }
 
     pub fn with_max_keys_per_store(self, max: usize) -> Self {
-      lock(&self.inner).max_keys_per_store = max;
+      self.inner.max_keys_per_store.store(max, Ordering::Release);
       self
     }
 
     pub fn with_max_total_keys(self, max: usize) -> Self {
-      lock(&self.inner).max_total_keys = max;
+      self.inner.max_total_keys.store(max, Ordering::Release);
       self
     }
 
     pub fn with_max_bytes_per_store(self, max: usize) -> Self {
-      lock(&self.inner).max_bytes_per_store = max;
+      self.inner.max_bytes_per_store.store(max, Ordering::Release);
       self
     }
 
     pub fn with_max_total_bytes(self, max: usize) -> Self {
-      lock(&self.inner).max_total_bytes = max;
+      self.inner.max_total_bytes.store(max, Ordering::Release);
       self
     }
 
     pub fn total_keys(&self) -> usize {
-      let mut g = lock(&self.inner);
-      g.purge_expired(Instant::now());
-      g.total_keys
+      self.inner.purge_all_expired(Instant::now());
+      self.inner.total_keys.load(Ordering::Acquire)
     }
 
     pub fn total_bytes(&self) -> usize {
-      let mut g = lock(&self.inner);
-      g.purge_expired(Instant::now());
-      g.total_bytes
+      self.inner.purge_all_expired(Instant::now());
+      self.inner.total_bytes.load(Ordering::Acquire)
     }
 
     pub fn store_bytes(&self, store: &str) -> usize {
-      let mut g = lock(&self.inner);
-      g.purge_expired(Instant::now());
-      g.stores.get(store).map_or(0, |b| b.bytes)
+      let Some(bucket) = self.inner.get_bucket(store) else {
+        return 0;
+      };
+      let mut g = write(&bucket);
+      let (rk, rb) = g.purge_expired(Instant::now());
+      let bytes = g.bytes;
+      drop(g);
+      self.inner.apply_purged(rk, rb);
+      bytes
     }
 
     pub fn expiry_heap_len(&self) -> usize {
-      lock(&self.inner).expiry_heap.len()
+      self.inner.snapshot_buckets().iter().map(|b| read(b).expiry_heap.len()).sum()
     }
 
     pub fn get(&self, store: &str, key: &str) -> Option<Vec<u8>> {
       let now = Instant::now();
-      let mut g = lock(&self.inner);
-      g.purge_expired(now);
-      g.stores.get(store)?.entries.get(key).filter(|e| e.expires_at.is_none_or(|t| t > now)).map(|e| e.value.clone())
+      let bucket = self.inner.get_bucket(store)?;
+      let g = read(&bucket);
+      g.entries.get(key).filter(|e| e.expires_at.is_none_or(|t| t > now)).map(|e| e.value.clone())
     }
 
     pub fn exists(&self, store: &str, key: &str) -> bool {
       let now = Instant::now();
-      let mut g = lock(&self.inner);
-      g.purge_expired(now);
-      g.stores.get(store).and_then(|b| b.entries.get(key)).is_some_and(|e| e.expires_at.is_none_or(|t| t > now))
+      let Some(bucket) = self.inner.get_bucket(store) else {
+        return false;
+      };
+      let g = read(&bucket);
+      g.entries.get(key).is_some_and(|e| e.expires_at.is_none_or(|t| t > now))
     }
 
     pub fn set(&self, store: String, key: String, value: Vec<u8>, ttl_ms: Option<u64>) -> Result<(), String> {
       let now = Instant::now();
-      let mut g = lock(&self.inner);
-      g.purge_expired(now);
       let expires_at = ttl_ms.and_then(|ms| now.checked_add(Duration::from_millis(ms)));
-      g.put_entry(store, key, value, expires_at)
+      let bucket = self.inner.get_or_create_bucket(&store);
+      let mut retried = false;
+      let mut value_opt = Some(value);
+      loop {
+        let val = value_opt.take().expect("value available");
+        let res = {
+          let mut g = write(&bucket);
+          let (rk, rb) = g.purge_expired(now);
+          self.inner.apply_purged(rk, rb);
+          let val_clone = if !retried { Some(val.clone()) } else { None };
+          match self.inner.put_into_bucket(&store, &mut g, &key, val, expires_at) {
+            Ok(()) => return Ok(()),
+            Err(Err(fatal)) => return Err(fatal),
+            Err(Ok(global_err)) => {
+              if retried {
+                return Err(KvInner::format_reserve_err(global_err));
+              }
+              value_opt = val_clone;
+              global_err
+            }
+          }
+        };
+        let _ = res;
+        self.inner.purge_all_expired(now);
+        retried = true;
+      }
     }
 
     pub fn increment(&self, store: String, key: String, delta: i64, ttl_ms: Option<u64>) -> Result<i64, String> {
       let now = Instant::now();
-      let mut g = lock(&self.inner);
-      g.purge_expired(now);
-      let existing = g.stores.get(&store).and_then(|b| b.entries.get(&key)).filter(|e| e.expires_at.is_none_or(|t| t > now));
-      let (current, existing_exp) = match existing {
-        Some(e) => {
-          let s = std::str::from_utf8(&e.value).map_err(|_| "kv value is not a valid UTF-8 integer".to_owned())?;
-          let val = s.trim().parse::<i64>().map_err(|_| "kv value is not a valid i64 integer".to_owned())?;
-          (val, e.expires_at)
+      let bucket = self.inner.get_or_create_bucket(&store);
+      let mut retried = false;
+      loop {
+        {
+          let mut g = write(&bucket);
+          let (rk, rb) = g.purge_expired(now);
+          self.inner.apply_purged(rk, rb);
+          let existing = g.entries.get(key.as_str()).filter(|e| e.expires_at.is_none_or(|t| t > now));
+          let (current, existing_exp) = match existing {
+            Some(e) => {
+              let s = std::str::from_utf8(&e.value).map_err(|_| "kv value is not a valid UTF-8 integer".to_owned())?;
+              let val = s.trim().parse::<i64>().map_err(|_| "kv value is not a valid i64 integer".to_owned())?;
+              (val, e.expires_at)
+            }
+            None => (0, None),
+          };
+          let next = current.checked_add(delta).ok_or_else(|| "kv increment overflow".to_owned())?;
+          let expires_at = match ttl_ms {
+            Some(ms) => now.checked_add(Duration::from_millis(ms)),
+            None => existing_exp,
+          };
+          match self.inner.put_into_bucket(&store, &mut g, &key, next.to_string().into_bytes(), expires_at) {
+            Ok(()) => return Ok(next),
+            Err(Err(fatal)) => return Err(fatal),
+            Err(Ok(global_err)) => {
+              if retried {
+                return Err(KvInner::format_reserve_err(global_err));
+              }
+            }
+          }
         }
-        None => (0, None),
-      };
-      let next = current.checked_add(delta).ok_or_else(|| "kv increment overflow".to_owned())?;
-      let expires_at = match ttl_ms {
-        Some(ms) => now.checked_add(Duration::from_millis(ms)),
-        None => existing_exp,
-      };
-      g.put_entry(store, key, next.to_string().into_bytes(), expires_at)?;
-      Ok(next)
+        self.inner.purge_all_expired(now);
+        retried = true;
+      }
     }
 
     pub fn delete(&self, store: &str, key: &str) -> bool {
       let now = Instant::now();
-      let mut g = lock(&self.inner);
-      g.purge_expired(now);
-      let removed = if let Some(bucket) = g.stores.get_mut(store) {
-        let entry = bucket.entries.remove(key);
-        if let Some(ref e) = entry {
-          let entry_bytes = key.len().saturating_add(e.value.len());
-          bucket.bytes = bucket.bytes.saturating_sub(entry_bytes);
-        }
-        let empty = bucket.entries.is_empty();
-        if empty {
-          g.stores.remove(store);
-        }
-        entry
-      } else {
-        None
+      let Some(bucket) = self.inner.get_bucket(store) else {
+        return false;
       };
-      if let Some(e) = removed {
+      let mut g = write(&bucket);
+      let (rk, rb) = g.purge_expired(now);
+      let removed = g.entries.remove(key);
+      if let Some(ref e) = removed {
+        g.sorted_keys.remove(key);
         let entry_bytes = key.len().saturating_add(e.value.len());
-        g.total_bytes = g.total_bytes.saturating_sub(entry_bytes);
-        g.total_keys = g.total_keys.saturating_sub(1);
+        g.bytes = g.bytes.saturating_sub(entry_bytes);
         if e.expires_at.is_some() {
           g.live_ttl_entries = g.live_ttl_entries.saturating_sub(1);
           g.maybe_compact_expiry_heap();
         }
+      }
+      drop(g);
+      self.inner.apply_purged(rk, rb);
+      if let Some(e) = removed {
+        let entry_bytes = key.len().saturating_add(e.value.len());
+        self.inner.apply_purged(1, entry_bytes);
         true
       } else {
         false
@@ -445,33 +735,67 @@ pub mod kv {
 
     pub fn list_keys(&self, store: &str, prefix: Option<&str>) -> Vec<String> {
       let now = Instant::now();
-      let mut g = lock(&self.inner);
-      g.purge_expired(now);
-      let Some(bucket) = g.stores.get(store) else {
+      let Some(bucket) = self.inner.get_bucket(store) else {
         return Vec::new();
       };
-      let mut keys: Vec<String> = bucket.entries.keys().filter(|k| prefix.is_none_or(|p| k.starts_with(p))).cloned().collect();
-      keys.sort();
+      let g = read(&bucket);
+      let mut keys = Vec::new();
+      match prefix.filter(|p| !p.is_empty()) {
+        Some(p) => {
+          for k in g.sorted_keys.range::<str, _>((Bound::Included(p), Bound::Unbounded)) {
+            if !k.starts_with(p) {
+              break;
+            }
+            if g.entries.get(k).is_some_and(|e| e.expires_at.is_none_or(|t| t > now)) {
+              keys.push(k.as_ref().to_owned());
+            }
+          }
+        }
+        None => {
+          for k in &g.sorted_keys {
+            if g.entries.get(k).is_some_and(|e| e.expires_at.is_none_or(|t| t > now)) {
+              keys.push(k.as_ref().to_owned());
+            }
+          }
+        }
+      }
       keys
     }
 
     pub fn list_keys_bounded(&self, store: &str, prefix: Option<&str>, max_bytes: usize) -> Result<Vec<String>, String> {
       let now = Instant::now();
-      let mut g = lock(&self.inner);
-      g.purge_expired(now);
-      let Some(bucket) = g.stores.get(store) else {
+      let Some(bucket) = self.inner.get_bucket(store) else {
         return Ok(Vec::new());
       };
+      let g = read(&bucket);
       let mut used = 0usize;
       let mut keys = Vec::new();
-      for k in bucket.entries.keys().filter(|k| prefix.is_none_or(|p| k.starts_with(p))) {
+      let mut push_if_live = |k: &Arc<str>| -> Result<(), String> {
+        if !g.entries.get(k).is_some_and(|e| e.expires_at.is_none_or(|t| t > now)) {
+          return Ok(());
+        }
         used = used.checked_add(k.len()).ok_or_else(|| format!("kv list_keys payload exceeds maximum allowed ({max_bytes} bytes)"))?;
         if used > max_bytes {
           return Err(format!("kv list_keys payload ({used} bytes) exceeds maximum allowed ({max_bytes} bytes)"));
         }
-        keys.push(k.clone());
+        keys.push(k.as_ref().to_owned());
+        Ok(())
+      };
+      match prefix.filter(|p| !p.is_empty()) {
+        Some(p) => {
+          for k in g.sorted_keys.range::<str, _>((Bound::Included(p), Bound::Unbounded)) {
+            if !k.starts_with(p) {
+              break;
+            }
+            push_if_live(k)?;
+          }
+        }
+        None => {
+          for k in &g.sorted_keys {
+            push_if_live(k)?;
+          }
+        }
       }
-      keys.sort();
       Ok(keys)
     }
   }
@@ -557,6 +881,7 @@ pub mod fs {
   use url::Url;
 
   const MAX_CACHED_SUB_SCOPES: usize = 1_024;
+  pub const DEFAULT_MAX_READ_DIR_ENTRIES: usize = 10_000;
 
   fn url_within(boundary: &Url, target: &Url) -> bool {
     let (r, t) = (boundary.as_str(), target.as_str());
@@ -821,6 +1146,10 @@ pub mod fs {
   }
 
   pub fn fs_rpc_service(base_scope: WasmFsScope) -> WasmRpcService {
+    fs_rpc_service_with_max_dir_entries(base_scope, DEFAULT_MAX_READ_DIR_ENTRIES)
+  }
+
+  pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entries: usize) -> WasmRpcService {
     let base_scope = Arc::new(base_scope);
     let scope_cache: Arc<RwLock<HashMap<String, Arc<WasmFsScope>>>> = Arc::new(RwLock::new(HashMap::new()));
     WasmRpcService::new_with_context(SERVICE_FS, move |caller, method, payload| {
@@ -881,8 +1210,26 @@ pub mod fs {
           "read_dir" => {
             let req: FsReadDirRequest = decode_rpc(&payload)?;
             let url = scope.resolve_canonical(&req.path).await?;
-            let entries: Vec<FsDirEntry> = scope.fs().readdir(url).await.map_err(|e| e.to_string())?.into_iter().map(map_entry).collect();
-            encode_rpc(&FsReadDirResponse { entries })
+            let raw_entries = scope.fs().readdir(url).await.map_err(|e| e.to_string())?;
+            if raw_entries.len() > max_dir_entries {
+              return Err(format!("directory listing ({} entries) exceeds maximum allowed ({max_dir_entries} entries)", raw_entries.len()));
+            }
+            let mut entries = Vec::with_capacity(raw_entries.len());
+            let mut used_bytes = 0usize;
+            for entry in raw_entries {
+              let mapped = map_entry(entry);
+              let entry_bytes = mapped.name.len().saturating_add(4);
+              used_bytes = used_bytes.checked_add(entry_bytes).ok_or_else(|| format!("directory listing payload exceeds maximum allowed ({max_bytes} bytes)"))?;
+              if used_bytes > max_bytes {
+                return Err(format!("directory listing payload ({used_bytes} bytes) exceeds maximum allowed ({max_bytes} bytes)"));
+              }
+              entries.push(mapped);
+            }
+            let encoded = encode_rpc(&FsReadDirResponse { entries })?;
+            if encoded.len() > max_bytes {
+              return Err(format!("directory listing payload ({} bytes) exceeds maximum allowed ({max_bytes} bytes)", encoded.len()));
+            }
+            Ok(encoded)
           }
           "mkdir" => {
             let req: FsMkdirRequest = decode_rpc(&payload)?;
@@ -921,8 +1268,8 @@ pub mod fs {
 #[cfg(feature = "timer")]
 pub mod timer {
   use crate::wasm_bridges::{decode_rpc, encode_rpc};
+  use cordis_core::Context;
   use cordis_core::lock::lock;
-  use cordis_core::{Context, Disposable};
   use cordis_package_wasm::{
     CancelTimerRequest, CancelTimerResponse, GetNamedTimerResponse, ListNamedTimersResponse, NamedTimerInfo, NamedTimerKind, NamedTimerRequest, PauseNamedTimerResponse, ResumeNamedTimerResponse,
     SERVICE_TIMER, ScheduleCronRequest, ScheduleNamedTimerRequest, ScheduleTimerRequest, ScheduleTimerResponse, WasmEvent, WasmEventEnvelope, WasmRpcService,
@@ -948,36 +1295,25 @@ pub mod timer {
   }
 
   struct TimerEntry {
-    owner: Option<u64>,
     name: Option<String>,
     handle: TimerHandle,
-    cleanup: Option<Disposable>,
     timeout_phase: Option<Arc<AtomicU8>>,
-  }
-
-  impl TimerEntry {
-    fn detach_cleanup(&mut self) {
-      super::dispose_cleanup(&mut self.cleanup);
-    }
   }
 
   #[derive(Default)]
   struct TimerBridgeState {
-    handles: HashMap<u64, TimerEntry>,
+    handles: super::OwnedBridgeTable<TimerEntry>,
     named_ids: HashMap<String, (Option<u64>, u64)>,
-    active_counts: super::OwnerCounts,
   }
 
   impl TimerBridgeState {
     fn insert_handle(&mut self, id: u64, owner: Option<u64>, name: Option<String>, handle: TimerHandle, timeout_phase: Option<Arc<AtomicU8>>) {
-      self.handles.insert(id, TimerEntry { owner, name, handle, cleanup: None, timeout_phase });
-      self.active_counts.inc(owner);
+      self.handles.insert(id, owner, TimerEntry { name, handle, timeout_phase });
     }
 
-    fn remove_handle(&mut self, id: u64) -> Option<TimerEntry> {
-      let entry = self.handles.remove(&id)?;
-      self.active_counts.dec(entry.owner);
-      if let Some(ref name) = entry.name
+    fn remove_handle(&mut self, id: u64) -> Option<super::OwnedBridgeEntry<TimerEntry>> {
+      let entry = self.handles.remove(id)?;
+      if let Some(ref name) = entry.value.name
         && self.named_ids.get(name).is_some_and(|(_, nid)| *nid == id)
       {
         self.named_ids.remove(name);
@@ -1015,53 +1351,15 @@ pub mod timer {
     fn drop(&mut self) {
       if self.phase.compare_exchange(PHASE_REGISTERING, PHASE_DROPPED_EARLY, Ordering::AcqRel, Ordering::Acquire).is_err() && self.phase.load(Ordering::Acquire) == PHASE_REGISTERED {
         let removed = lock(&self.state).remove_handle(self.id);
-        if let Some(mut entry) = removed {
-          entry.detach_cleanup();
+        if let Some(entry) = removed {
+          let _ = entry.into_value_and_detach();
         }
       }
     }
   }
 
   fn register_timer_cleanup(ctx: Option<&Context>, state: &Arc<Mutex<TimerBridgeState>>, id: u64) -> Result<(), String> {
-    if let Some(ctx) = ctx {
-      let st = Arc::clone(state);
-      match ctx.effect(
-        move || {
-          Ok(cordis_core::EffectOutput::sync(move || {
-            let removed = lock(&st).remove_handle(id);
-            if let Some(mut entry) = removed {
-              let _ = entry.cleanup.take();
-              entry.handle.dispose();
-            }
-            Ok(())
-          }))
-        },
-        Some("timer:handle"),
-      ) {
-        Ok(disposable) => {
-          let orphaned = {
-            let mut g = lock(state);
-            if let Some(entry) = g.handles.get_mut(&id) {
-              entry.cleanup = Some(disposable);
-              None
-            } else {
-              Some(disposable)
-            }
-          };
-          if let Some(d) = orphaned {
-            let _ = d.dispose_sync();
-          }
-        }
-        Err(err) => {
-          let removed = lock(state).remove_handle(id);
-          if let Some(entry) = removed {
-            entry.handle.dispose();
-          }
-          return Err(format!("failed to register timer cleanup on plugin fiber: {err}"));
-        }
-      }
-    }
-    Ok(())
+    super::register_bridge_cleanup(ctx, state, id, "timer:handle", "timer", |g| &mut g.handles, TimerBridgeState::remove_handle, |e| e.handle.dispose())
   }
 
   pub fn timer_rpc_service(root_ctx: Context) -> WasmRpcService {
@@ -1075,7 +1373,7 @@ pub mod timer {
         caller.check_event_capability(&req.event_name)?;
         let delay = validate_delay_ms(req.delay_ms, caller.min_timer_interval_ms())?;
         let mut g = lock(&state);
-        if g.active_counts.count(caller.owner_id()) >= caller.max_active_timers() {
+        if g.handles.count(caller.owner_id()) >= caller.max_active_timers() {
           return Err(format!("active timer limit exceeded (max {})", caller.max_active_timers()));
         }
         let id = next_id.fetch_add(1, Ordering::Relaxed);
@@ -1110,11 +1408,11 @@ pub mod timer {
         let req: CancelTimerRequest = decode_rpc(&payload)?;
         let removed = {
           let mut g = lock(&state);
-          if g.handles.get(&req.timer_id).is_some_and(|e| caller.is_host() || e.owner == caller.owner_id()) { g.remove_handle(req.timer_id) } else { None }
+          if g.handles.is_accessible_by(req.timer_id, caller.is_host(), caller.owner_id()) { g.remove_handle(req.timer_id) } else { None }
         };
-        let cancelled = if let Some(mut entry) = removed {
-          entry.handle.dispose();
-          entry.detach_cleanup();
+        let cancelled = if let Some(entry) = removed {
+          let val = entry.into_value_and_detach();
+          val.handle.dispose();
           true
         } else {
           false
@@ -1126,7 +1424,7 @@ pub mod timer {
         caller.check_event_capability(&req.event_name)?;
         let sched = CronSchedule::parse_with_offset(&req.expression, req.utc_offset_secs).map_err(|e| e.to_string())?;
         let mut g = lock(&state);
-        if g.active_counts.count(caller.owner_id()) >= caller.max_active_timers() {
+        if g.handles.count(caller.owner_id()) >= caller.max_active_timers() {
           return Err(format!("active timer limit exceeded (max {})", caller.max_active_timers()));
         }
         let id = next_id.fetch_add(1, Ordering::Relaxed);
@@ -1165,7 +1463,7 @@ pub mod timer {
           return Err(format!("access denied: named timer {:?} is owned by another caller", req.name));
         }
         let replacing_own = existing.is_some_and(|(o, _)| o == caller.owner_id());
-        if !replacing_own && g.active_counts.count(caller.owner_id()) >= caller.max_active_timers() {
+        if !replacing_own && g.handles.count(caller.owner_id()) >= caller.max_active_timers() {
           return Err(format!("active timer limit exceeded (max {})", caller.max_active_timers()));
         }
         let id = next_id.fetch_add(1, Ordering::Relaxed);
@@ -1173,7 +1471,7 @@ pub mod timer {
         let ev = req.event_name;
         let data = req.payload;
         let name = req.name;
-        let suppressed_phase = if matches!(policy, ConflictPolicy::Replace) { existing.and_then(|(_, old_id)| g.handles.get(&old_id).and_then(|e| e.timeout_phase.clone())) } else { None };
+        let suppressed_phase = if matches!(policy, ConflictPolicy::Replace) { existing.and_then(|(_, old_id)| g.handles.get(old_id).and_then(|e| e.timeout_phase.clone())) } else { None };
         if let Some(ref p) = suppressed_phase {
           p.store(PHASE_SUPPRESSED, Ordering::Release);
         }
@@ -1217,9 +1515,9 @@ pub mod timer {
           g.named_ids.insert(name, (caller.owner_id(), id));
         }
         drop(g);
-        if let Some(mut old) = old_removed {
-          old.detach_cleanup();
-          drop(old.handle);
+        if let Some(old) = old_removed {
+          let val = old.into_value_and_detach();
+          drop(val.handle);
         }
         if inserted {
           register_timer_cleanup(caller.ctx(), &state, id)?;
@@ -1239,9 +1537,9 @@ pub mod timer {
             _ => (false, None),
           }
         };
-        if let Some(mut old) = removed {
-          old.detach_cleanup();
-          drop(old.handle);
+        if let Some(old) = removed {
+          let val = old.into_value_and_detach();
+          drop(val.handle);
         }
         let cancelled = can_delete && svc.delete_named_timer(&req.name);
         encode_rpc(&CancelTimerResponse { cancelled })
@@ -1318,31 +1616,58 @@ pub mod ssr {
     WasmPluginHandleSlot, WasmRpcService,
   };
   use cordis_ssr::escape_text;
-  use std::collections::HashMap;
+  use std::collections::{BTreeSet, HashMap};
   use std::sync::atomic::{AtomicU64, Ordering};
   use std::sync::{Arc, Mutex};
 
   struct HeadHookEntry {
-    owner_id: Option<u64>,
     priority: i32,
     event_name: String,
     handle_slot: Option<WasmPluginHandleSlot>,
-    disposer: Option<cordis_core::Disposable>,
   }
 
   struct SlotProviderEntry {
-    owner_id: Option<u64>,
     priority: i32,
     slot_name: String,
     source: SlotProviderSource,
     handle_slot: Option<WasmPluginHandleSlot>,
-    disposer: Option<cordis_core::Disposable>,
   }
 
   #[derive(Default)]
   struct SsrInner {
-    head_hooks: HashMap<u64, HeadHookEntry>,
-    slot_providers: HashMap<u64, SlotProviderEntry>,
+    head_hooks: super::OwnedBridgeTable<HeadHookEntry>,
+    head_order: BTreeSet<(i32, u64)>,
+    slot_providers: super::OwnedBridgeTable<SlotProviderEntry>,
+    slots_by_name: HashMap<String, BTreeSet<(i32, u64)>>,
+  }
+
+  impl SsrInner {
+    fn insert_head_hook(&mut self, id: u64, owner: Option<u64>, entry: HeadHookEntry) {
+      self.head_order.insert((entry.priority, id));
+      self.head_hooks.insert(id, owner, entry);
+    }
+
+    fn remove_head_hook(&mut self, id: u64) -> Option<super::OwnedBridgeEntry<HeadHookEntry>> {
+      let entry = self.head_hooks.remove(id)?;
+      self.head_order.remove(&(entry.value.priority, id));
+      Some(entry)
+    }
+
+    fn insert_slot_provider(&mut self, id: u64, owner: Option<u64>, entry: SlotProviderEntry) {
+      self.slots_by_name.entry(entry.slot_name.clone()).or_default().insert((entry.priority, id));
+      self.slot_providers.insert(id, owner, entry);
+    }
+
+    fn remove_slot_provider(&mut self, id: u64) -> Option<super::OwnedBridgeEntry<SlotProviderEntry>> {
+      let entry = self.slot_providers.remove(id)?;
+      if let Some(set) = self.slots_by_name.get_mut(&entry.value.slot_name) {
+        set.remove(&(entry.value.priority, id));
+        if set.is_empty() {
+          self.slots_by_name.remove(&entry.value.slot_name);
+        }
+      }
+      Some(entry)
+    }
   }
 
   #[derive(Clone, Default)]
@@ -1369,13 +1694,18 @@ pub mod ssr {
     }
 
     pub async fn collect_head_elements(&self, path: &str, title: &str) -> Vec<SsrHeadElement> {
-      let mut hooks: Vec<(i32, u64, String, WasmPluginHandleSlot)> = {
+      let hooks: Vec<(String, WasmPluginHandleSlot)> = {
         let g = lock(&self.inner);
-        g.head_hooks.iter().filter_map(|(&id, h)| h.handle_slot.clone().map(|s| (h.priority, id, h.event_name.clone(), s))).collect()
+        g.head_order
+          .iter()
+          .filter_map(|&(_, id)| {
+            let h = g.head_hooks.get(id)?;
+            h.handle_slot.clone().map(|s| (h.event_name.clone(), s))
+          })
+          .collect()
       };
-      hooks.sort_by_key(|&(priority, id, _, _)| (priority, id));
       let mut out = Vec::new();
-      for (_, _, ev, slot) in hooks {
+      for (ev, slot) in hooks {
         if let Some(handle) = slot.get()
           && let Ok(els) = handle.call_service_typed::<(&str, &str), Vec<SsrHeadElement>>(SERVICE_SSR, &ev, &(path, title)).await
         {
@@ -1386,12 +1716,18 @@ pub mod ssr {
     }
 
     async fn render_slot_raw(&self, slot_name: &str, props: &[u8]) -> Option<String> {
-      let mut providers: Vec<(i32, u64, SlotProviderSource, Option<WasmPluginHandleSlot>)> = {
+      let providers: Vec<(SlotProviderSource, Option<WasmPluginHandleSlot>)> = {
         let g = lock(&self.inner);
-        g.slot_providers.iter().filter(|(_, p)| p.slot_name == slot_name).map(|(&id, p)| (p.priority, id, p.source.clone(), p.handle_slot.clone())).collect()
+        let order = g.slots_by_name.get(slot_name)?;
+        order
+          .iter()
+          .filter_map(|&(_, id)| {
+            let p = g.slot_providers.get(id)?;
+            Some((p.source.clone(), p.handle_slot.clone()))
+          })
+          .collect()
       };
-      providers.sort_by_key(|&(priority, id, _, _)| (priority, id));
-      for (_, _, source, slot) in providers {
+      for (source, slot) in providers {
         match source {
           SlotProviderSource::Text(text) => return Some(text),
           SlotProviderSource::Event(event_name) => {
@@ -1423,58 +1759,24 @@ pub mod ssr {
             let req: RegisterHeadHookRequest = decode_rpc(&payload)?;
             let id = {
               let mut g = lock(&bridge.inner);
-              let owned = g.head_hooks.values().filter(|h| h.owner_id == caller.owner_id()).count();
-              if owned >= caller.max_head_hooks_per_plugin() {
+              if g.head_hooks.count(caller.owner_id()) >= caller.max_head_hooks_per_plugin() {
                 return Err(format!("head hook limit exceeded (max {})", caller.max_head_hooks_per_plugin()));
               }
               let id = bridge.next_id.fetch_add(1, Ordering::Relaxed);
-              g.head_hooks.insert(id, HeadHookEntry { owner_id: caller.owner_id(), priority: req.priority, event_name: req.event_name, handle_slot: caller.plugin_handle().cloned(), disposer: None });
+              g.insert_head_hook(id, caller.owner_id(), HeadHookEntry { priority: req.priority, event_name: req.event_name, handle_slot: caller.plugin_handle().cloned() });
               id
             };
-            if let Some(ctx) = caller.ctx() {
-              let inner = Arc::clone(&bridge.inner);
-              match ctx.effect(
-                move || {
-                  Ok(cordis_core::EffectOutput::sync(move || {
-                    let removed = lock(&inner).head_hooks.remove(&id);
-                    if let Some(mut entry) = removed {
-                      let _ = entry.disposer.take();
-                    }
-                    Ok(())
-                  }))
-                },
-                Some("ssr:head-hook"),
-              ) {
-                Ok(disposable) => {
-                  let orphaned = {
-                    let mut g = lock(&bridge.inner);
-                    if let Some(entry) = g.head_hooks.get_mut(&id) {
-                      entry.disposer = Some(disposable);
-                      None
-                    } else {
-                      Some(disposable)
-                    }
-                  };
-                  if let Some(d) = orphaned {
-                    let _ = d.dispose_sync();
-                  }
-                }
-                Err(err) => {
-                  lock(&bridge.inner).head_hooks.remove(&id);
-                  return Err(format!("failed to register head hook cleanup on plugin fiber: {err}"));
-                }
-              }
-            }
+            super::register_bridge_cleanup(caller.ctx(), &bridge.inner, id, "ssr:head-hook", "head hook", |g| &mut g.head_hooks, SsrInner::remove_head_hook, |_| {})?;
             encode_rpc(&RegisterHeadHookResponse { hook_id: id })
           }
           "unregister_head_hook" => {
             let req: UnregisterHeadHookRequest = decode_rpc(&payload)?;
             let removed = {
               let mut g = lock(&bridge.inner);
-              if g.head_hooks.get(&req.hook_id).is_some_and(|h| caller.is_host() || h.owner_id == caller.owner_id()) { g.head_hooks.remove(&req.hook_id) } else { None }
+              if g.head_hooks.is_accessible_by(req.hook_id, caller.is_host(), caller.owner_id()) { g.remove_head_hook(req.hook_id) } else { None }
             };
-            let was_removed = if let Some(mut entry) = removed {
-              super::dispose_cleanup(&mut entry.disposer);
+            let was_removed = if let Some(entry) = removed {
+              let _ = entry.into_value_and_detach();
               true
             } else {
               false
@@ -1485,61 +1787,24 @@ pub mod ssr {
             let req: RegisterSlotProviderRequest = decode_rpc(&payload)?;
             let id = {
               let mut g = lock(&bridge.inner);
-              let owned = g.slot_providers.values().filter(|p| p.owner_id == caller.owner_id()).count();
-              if owned >= caller.max_head_hooks_per_plugin() {
+              if g.slot_providers.count(caller.owner_id()) >= caller.max_head_hooks_per_plugin() {
                 return Err(format!("slot provider limit exceeded (max {})", caller.max_head_hooks_per_plugin()));
               }
               let id = bridge.next_id.fetch_add(1, Ordering::Relaxed);
-              g.slot_providers.insert(
-                id,
-                SlotProviderEntry { owner_id: caller.owner_id(), priority: req.priority, slot_name: req.slot_name, source: req.source, handle_slot: caller.plugin_handle().cloned(), disposer: None },
-              );
+              g.insert_slot_provider(id, caller.owner_id(), SlotProviderEntry { priority: req.priority, slot_name: req.slot_name, source: req.source, handle_slot: caller.plugin_handle().cloned() });
               id
             };
-            if let Some(ctx) = caller.ctx() {
-              let inner = Arc::clone(&bridge.inner);
-              match ctx.effect(
-                move || {
-                  Ok(cordis_core::EffectOutput::sync(move || {
-                    let removed = lock(&inner).slot_providers.remove(&id);
-                    if let Some(mut entry) = removed {
-                      let _ = entry.disposer.take();
-                    }
-                    Ok(())
-                  }))
-                },
-                Some("ssr:slot-provider"),
-              ) {
-                Ok(disposable) => {
-                  let orphaned = {
-                    let mut g = lock(&bridge.inner);
-                    if let Some(entry) = g.slot_providers.get_mut(&id) {
-                      entry.disposer = Some(disposable);
-                      None
-                    } else {
-                      Some(disposable)
-                    }
-                  };
-                  if let Some(d) = orphaned {
-                    let _ = d.dispose_sync();
-                  }
-                }
-                Err(err) => {
-                  lock(&bridge.inner).slot_providers.remove(&id);
-                  return Err(format!("failed to register slot provider cleanup on plugin fiber: {err}"));
-                }
-              }
-            }
+            super::register_bridge_cleanup(caller.ctx(), &bridge.inner, id, "ssr:slot-provider", "slot provider", |g| &mut g.slot_providers, SsrInner::remove_slot_provider, |_| {})?;
             encode_rpc(&RegisterSlotProviderResponse { slot_id: id })
           }
           "unregister_slot_provider" => {
             let req: UnregisterSlotProviderRequest = decode_rpc(&payload)?;
             let removed = {
               let mut g = lock(&bridge.inner);
-              if g.slot_providers.get(&req.slot_id).is_some_and(|p| caller.is_host() || p.owner_id == caller.owner_id()) { g.slot_providers.remove(&req.slot_id) } else { None }
+              if g.slot_providers.is_accessible_by(req.slot_id, caller.is_host(), caller.owner_id()) { g.remove_slot_provider(req.slot_id) } else { None }
             };
-            let was_removed = if let Some(mut entry) = removed {
-              super::dispose_cleanup(&mut entry.disposer);
+            let was_removed = if let Some(entry) = removed {
+              let _ = entry.into_value_and_detach();
               true
             } else {
               false

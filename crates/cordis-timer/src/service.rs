@@ -2,6 +2,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::Poll;
@@ -9,9 +10,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cordis_core::{AbortController, AbortSignal, Context, Disposable, EffectOutput, Fiber, Scoped, Service, lock::lock};
 use tokio::sync::Notify;
+use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
-use crate::{ConflictPolicy, CronSchedule, NamedTimerError, NamedTimerInfo, NamedTimerKind};
+use crate::{ConflictPolicy, CronSchedule, NamedTimerError, NamedTimerInfo, NamedTimerKind, OverlapPolicy};
 
 const WALL_CLOCK_RESYNC_MS: i64 = 1_000;
 const HEAP_COMPACT_MIN: usize = 64;
@@ -19,6 +21,9 @@ const DRIVER_YIELD_BUDGET: usize = 128;
 
 type NamedResult = Result<TimerHandle, NamedTimerError>;
 type TimerScope = Arc<ScopeInner>;
+type BoxFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+type OnceAsyncCb = Box<dyn FnOnce() -> BoxFuture + Send>;
+type RepeatingAsyncCb = Arc<dyn Fn() -> BoxFuture + Send + Sync>;
 
 fn current_utc_ms() -> i64 {
   SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0))
@@ -54,6 +59,8 @@ struct HeapItem {
 enum Callback {
   Once(Option<Box<dyn FnOnce() + Send>>),
   Repeating(Option<Box<dyn Fn() + Send + Sync>>),
+  OnceAsync(Option<OnceAsyncCb>),
+  RepeatingAsync(OverlapPolicy, RepeatingAsyncCb),
 }
 
 enum Schedule {
@@ -107,11 +114,13 @@ struct DriverState {
   entries: HashMap<u64, TimerEntry>,
   heap: BinaryHeap<Reverse<HeapItem>>,
   scopes: HashMap<u64, Vec<u64>>,
-  named: HashMap<String, u64>,
+  named: HashMap<(u64, String), u64>,
   next_wakeup: Option<Instant>,
   driver_running: bool,
   in_flight: HashMap<u64, usize>,
   in_flight_waiters: HashMap<u64, usize>,
+  active_by_timer: HashMap<u64, HashMap<u64, (u64, Option<AbortHandle>)>>,
+  active_by_scope: HashMap<u64, HashMap<u64, (u64, Option<AbortHandle>)>>,
 }
 
 enum ScheduleAction {
@@ -146,9 +155,23 @@ struct FireTask {
   cb: FireCallback,
 }
 
+enum AsyncFireCallback {
+  Once(OnceAsyncCb),
+  Repeating(RepeatingAsyncCb),
+}
+
+struct AsyncFireTask {
+  timer_id: u64,
+  scope_id: u64,
+  run_id: u64,
+  remove_entry_on_drop: bool,
+  cb: AsyncFireCallback,
+}
+
 enum PreparedFire {
   DropOnly(Callback),
   Fire(FireTask),
+  FireAsync { task: AsyncFireTask, aborts: Vec<AbortHandle> },
 }
 
 impl DriverState {
@@ -201,13 +224,94 @@ impl DriverState {
     }
   }
 
+  fn has_active_runs(&self, timer_id: u64) -> bool {
+    self.active_by_timer.get(&timer_id).is_some_and(|m| !m.is_empty())
+  }
+
+  fn reserve_async_run(&mut self, timer_id: u64, scope_id: u64) -> u64 {
+    let run_id = self.alloc_id();
+    self.inc_in_flight(scope_id);
+    self.active_by_timer.entry(timer_id).or_default().insert(run_id, (scope_id, None));
+    self.active_by_scope.entry(scope_id).or_default().insert(run_id, (timer_id, None));
+    run_id
+  }
+
+  fn attach_abort_handle(&mut self, timer_id: u64, scope_id: u64, run_id: u64, handle: AbortHandle) -> bool {
+    let Some(scope_runs) = self.active_by_scope.get_mut(&scope_id) else {
+      return false;
+    };
+    let Some(scope_slot) = scope_runs.get_mut(&run_id) else {
+      return false;
+    };
+    scope_slot.1 = Some(handle.clone());
+    if let Some(timer_runs) = self.active_by_timer.get_mut(&timer_id)
+      && let Some(timer_slot) = timer_runs.get_mut(&run_id)
+    {
+      timer_slot.1 = Some(handle);
+    }
+    true
+  }
+
+  fn clear_async_run(&mut self, timer_id: u64, scope_id: u64, run_id: u64) {
+    if let Some(timer_runs) = self.active_by_timer.get_mut(&timer_id) {
+      timer_runs.remove(&run_id);
+      if timer_runs.is_empty() {
+        self.active_by_timer.remove(&timer_id);
+      }
+    }
+    if let Some(scope_runs) = self.active_by_scope.get_mut(&scope_id) {
+      scope_runs.remove(&run_id);
+      if scope_runs.is_empty() {
+        self.active_by_scope.remove(&scope_id);
+      }
+    }
+  }
+
+  fn take_timer_aborts(&mut self, timer_id: u64) -> Vec<AbortHandle> {
+    let Some(runs) = self.active_by_timer.remove(&timer_id) else {
+      return Vec::new();
+    };
+    let mut aborts = Vec::with_capacity(runs.len());
+    for (run_id, (scope_id, handle)) in runs {
+      if let Some(scope_runs) = self.active_by_scope.get_mut(&scope_id) {
+        scope_runs.remove(&run_id);
+        if scope_runs.is_empty() {
+          self.active_by_scope.remove(&scope_id);
+        }
+      }
+      if let Some(h) = handle {
+        aborts.push(h);
+      }
+    }
+    aborts
+  }
+
+  fn take_scope_aborts(&mut self, scope_id: u64) -> Vec<AbortHandle> {
+    let Some(runs) = self.active_by_scope.remove(&scope_id) else {
+      return Vec::new();
+    };
+    let mut aborts = Vec::with_capacity(runs.len());
+    for (run_id, (timer_id, handle)) in runs {
+      if let Some(timer_runs) = self.active_by_timer.get_mut(&timer_id) {
+        timer_runs.remove(&run_id);
+        if timer_runs.is_empty() {
+          self.active_by_timer.remove(&timer_id);
+        }
+      }
+      if let Some(h) = handle {
+        aborts.push(h);
+      }
+    }
+    aborts
+  }
+
   fn insert_entry(&mut self, id: u64, deadline: Instant, scope: TimerScope, schedule: Schedule, callback: Callback, named: Option<NamedMeta>) -> ScheduleAction {
     let scope_id = scope.id;
     let list = self.scopes.entry(scope_id).or_default();
     let scope_idx = list.len();
     list.push(id);
     if let Some(ref meta) = named {
-      self.named.insert(meta.name.clone(), id);
+      self.named.insert((scope_id, meta.name.clone()), id);
     }
     self.entries.insert(id, TimerEntry { scope, scope_idx, seq: 0, schedule, callback, named });
     self.heap.push(Reverse(HeapItem { deadline, id, seq: 0 }));
@@ -229,10 +333,11 @@ impl DriverState {
         self.scopes.remove(&scope_id);
       }
     }
-    if let Some(ref meta) = entry.named
-      && self.named.get(&meta.name).copied() == Some(id)
-    {
-      self.named.remove(&meta.name);
+    if let Some(ref meta) = entry.named {
+      let key = (scope_id, meta.name.clone());
+      if self.named.get(&key).copied() == Some(id) {
+        self.named.remove(&key);
+      }
     }
     self.maybe_compact_heap();
     Some(entry)
@@ -245,16 +350,64 @@ impl DriverState {
     let mut dropped = Vec::with_capacity(ids.len());
     for id in ids {
       if let Some(entry) = self.entries.remove(&id) {
-        if let Some(ref meta) = entry.named
-          && self.named.get(&meta.name).copied() == Some(id)
-        {
-          self.named.remove(&meta.name);
+        if let Some(ref meta) = entry.named {
+          let key = (scope_id, meta.name.clone());
+          if self.named.get(&key).copied() == Some(id) {
+            self.named.remove(&key);
+          }
         }
         dropped.push(entry.callback);
       }
     }
     self.maybe_compact_heap();
     dropped
+  }
+
+  fn prepare_repeating_async(&mut self, id: u64, scope_id: u64, next_ms: Option<i64>, next_deadline: Option<Instant>) -> Option<PreparedFire> {
+    let (overlap, cb) = match &self.entries.get(&id)?.callback {
+      Callback::RepeatingAsync(overlap, cb) => (*overlap, Arc::clone(cb)),
+      _ => {
+        let _ = self.remove_entry(id);
+        return None;
+      }
+    };
+    let is_running = self.has_active_runs(id);
+    if is_running && overlap == OverlapPolicy::SkipIfRunning {
+      if let Some(entry) = self.entries.get_mut(&id) {
+        if let Some(ref mut meta) = entry.named {
+          meta.next_ms = next_ms;
+          meta.skipped += 1;
+        }
+        if let Some(dl) = next_deadline {
+          entry.seq = entry.seq.wrapping_add(1);
+          let seq = entry.seq;
+          self.heap.push(Reverse(HeapItem { deadline: dl, id, seq }));
+        }
+      }
+      return None;
+    }
+
+    let aborts = if overlap == OverlapPolicy::CancelPrevious { self.take_timer_aborts(id) } else { Vec::new() };
+
+    let remove_entry_on_drop = next_deadline.is_none();
+    if let Some(entry) = self.entries.get_mut(&id) {
+      if let Some(ref mut meta) = entry.named {
+        meta.next_ms = next_ms;
+        meta.last_ms = Some(current_utc_ms());
+        meta.runs += 1;
+        meta.running = true;
+      }
+      if let Some(dl) = next_deadline {
+        entry.seq = entry.seq.wrapping_add(1);
+        let seq = entry.seq;
+        self.heap.push(Reverse(HeapItem { deadline: dl, id, seq }));
+      } else if entry.named.is_none() {
+        let _ = self.remove_entry(id);
+      }
+    }
+
+    let run_id = self.reserve_async_run(id, scope_id);
+    Some(PreparedFire::FireAsync { task: AsyncFireTask { timer_id: id, scope_id, run_id, remove_entry_on_drop, cb: AsyncFireCallback::Repeating(cb) }, aborts })
   }
 
   fn prepare_fire(&mut self, id: u64, now: Instant) -> Option<PreparedFire> {
@@ -268,27 +421,49 @@ impl DriverState {
           let removed = self.remove_entry(id)?;
           return Some(PreparedFire::DropOnly(removed.callback));
         }
-        let Callback::Once(slot) = &mut entry.callback else {
-          let _ = self.remove_entry(id);
-          return None;
-        };
-        let Some(cb) = slot.take() else {
-          let _ = self.remove_entry(id);
-          return None;
-        };
-        let is_named = if let Some(ref mut meta) = entry.named {
-          meta.next_ms = None;
-          meta.last_ms = Some(current_utc_ms());
-          meta.runs += 1;
-          meta.running = true;
-          true
-        } else {
-          // Anonymous one-shot: remove immediately before firing so entries stays clean.
-          let _ = self.remove_entry(id);
-          false
-        };
-        self.inc_in_flight(scope_id);
-        Some(PreparedFire::Fire(FireTask { id, scope_id, cb: FireCallback::Once { named: is_named, cb } }))
+        match &mut entry.callback {
+          Callback::Once(slot) => {
+            let Some(cb) = slot.take() else {
+              let _ = self.remove_entry(id);
+              return None;
+            };
+            let is_named = if let Some(ref mut meta) = entry.named {
+              meta.next_ms = None;
+              meta.last_ms = Some(current_utc_ms());
+              meta.runs += 1;
+              meta.running = true;
+              true
+            } else {
+              // Anonymous one-shot: remove immediately before firing so entries stays clean.
+              let _ = self.remove_entry(id);
+              false
+            };
+            self.inc_in_flight(scope_id);
+            Some(PreparedFire::Fire(FireTask { id, scope_id, cb: FireCallback::Once { named: is_named, cb } }))
+          }
+          Callback::OnceAsync(slot) => {
+            let Some(cb) = slot.take() else {
+              let _ = self.remove_entry(id);
+              return None;
+            };
+            let is_named = if let Some(ref mut meta) = entry.named {
+              meta.next_ms = None;
+              meta.last_ms = Some(current_utc_ms());
+              meta.runs += 1;
+              meta.running = true;
+              true
+            } else {
+              let _ = self.remove_entry(id);
+              false
+            };
+            let run_id = self.reserve_async_run(id, scope_id);
+            Some(PreparedFire::FireAsync { task: AsyncFireTask { timer_id: id, scope_id, run_id, remove_entry_on_drop: is_named, cb: AsyncFireCallback::Once(cb) }, aborts: Vec::new() })
+          }
+          _ => {
+            let _ = self.remove_entry(id);
+            None
+          }
+        }
       }
       Schedule::Interval { period, sched_ms, track } => {
         let period = *period;
@@ -311,22 +486,27 @@ impl DriverState {
           }
           return None;
         }
-        let Callback::Repeating(slot) = &mut entry.callback else {
-          let _ = self.remove_entry(id);
-          return None;
-        };
-        let Some(cb) = slot.take() else {
-          let _ = self.remove_entry(id);
-          return None;
-        };
-        if let Some(ref mut meta) = entry.named {
-          meta.next_ms = next_ms;
-          meta.last_ms = Some(current_utc_ms());
-          meta.runs += 1;
-          meta.running = true;
+        match &mut entry.callback {
+          Callback::Repeating(slot) => {
+            let Some(cb) = slot.take() else {
+              let _ = self.remove_entry(id);
+              return None;
+            };
+            if let Some(ref mut meta) = entry.named {
+              meta.next_ms = next_ms;
+              meta.last_ms = Some(current_utc_ms());
+              meta.runs += 1;
+              meta.running = true;
+            }
+            self.inc_in_flight(scope_id);
+            Some(PreparedFire::Fire(FireTask { id, scope_id, cb: FireCallback::Repeating { id, cb, next_deadline: NextDeadline::AfterInterval(period) } }))
+          }
+          Callback::RepeatingAsync(..) => self.prepare_repeating_async(id, scope_id, next_ms, now.checked_add(period)),
+          _ => {
+            let _ = self.remove_entry(id);
+            None
+          }
         }
-        self.inc_in_flight(scope_id);
-        Some(PreparedFire::Fire(FireTask { id, scope_id, cb: FireCallback::Repeating { id, cb, next_deadline: NextDeadline::AfterInterval(period) } }))
       }
       Schedule::Cron { sched, anchor, base, due } => {
         let now_ms = resolve_cron_now_ms(anchor, base);
@@ -349,22 +529,27 @@ impl DriverState {
           }
           return None;
         }
-        let Callback::Repeating(slot) = &mut entry.callback else {
-          let _ = self.remove_entry(id);
-          return None;
-        };
-        let Some(cb) = slot.take() else {
-          let _ = self.remove_entry(id);
-          return None;
-        };
-        if let Some(ref mut meta) = entry.named {
-          meta.next_ms = next;
-          meta.last_ms = Some(current_utc_ms());
-          meta.runs += 1;
-          meta.running = true;
+        match &mut entry.callback {
+          Callback::Repeating(slot) => {
+            let Some(cb) = slot.take() else {
+              let _ = self.remove_entry(id);
+              return None;
+            };
+            if let Some(ref mut meta) = entry.named {
+              meta.next_ms = next;
+              meta.last_ms = Some(current_utc_ms());
+              meta.runs += 1;
+              meta.running = true;
+            }
+            self.inc_in_flight(scope_id);
+            Some(PreparedFire::Fire(FireTask { id, scope_id, cb: FireCallback::Repeating { id, cb, next_deadline: NextDeadline::Fixed(next_deadline) } }))
+          }
+          Callback::RepeatingAsync(..) => self.prepare_repeating_async(id, scope_id, next, next_deadline),
+          _ => {
+            let _ = self.remove_entry(id);
+            None
+          }
         }
-        self.inc_in_flight(scope_id);
-        Some(PreparedFire::Fire(FireTask { id, scope_id, cb: FireCallback::Repeating { id, cb, next_deadline: NextDeadline::Fixed(next_deadline) } }))
       }
     }
   }
@@ -413,15 +598,19 @@ impl Driver {
   }
 
   fn cancel_timer(&self, id: u64) {
-    let (removed, wake) = {
+    let (removed, aborts, wake) = {
       let mut st = lock(&self.state);
       let removed = st.remove_entry(id);
+      let aborts = st.take_timer_aborts(id);
       let wake = removed.is_some() && st.entries.is_empty() && st.driver_running;
       if wake {
         st.next_wakeup = None;
       }
-      (removed, wake)
+      (removed, aborts, wake)
     };
+    for h in aborts {
+      h.abort();
+    }
     drop(removed);
     if wake {
       self.notify.notify_one();
@@ -445,9 +634,10 @@ impl Driver {
       }
     }
 
-    let (to_drop, wake, wait_in_flight) = {
+    let (to_drop, aborts, wake, wait_in_flight) = {
       let mut st = lock(&self.state);
       let dropped = st.remove_scope_entries(scope_id);
+      let aborts = st.take_scope_aborts(scope_id);
       let wake = st.entries.is_empty() && st.driver_running;
       if wake {
         st.next_wakeup = None;
@@ -456,9 +646,12 @@ impl Driver {
       if wait {
         *st.in_flight_waiters.entry(scope_id).or_insert(0) += 1;
       }
-      (dropped, wake, wait)
+      (dropped, aborts, wake, wait)
     };
     let _waiter_guard = wait_in_flight.then(|| WaiterGuard { driver: self, scope_id });
+    for h in aborts {
+      h.abort();
+    }
     drop(to_drop);
     if wake {
       self.notify.notify_one();
@@ -506,6 +699,61 @@ impl Drop for InFlightGuard {
   }
 }
 
+struct AsyncRunGuard {
+  driver: Arc<Driver>,
+  timer_id: u64,
+  scope_id: u64,
+  run_id: u64,
+  remove_entry_on_drop: bool,
+}
+
+impl Drop for AsyncRunGuard {
+  fn drop(&mut self) {
+    let (removed, notify) = {
+      let mut st = lock(&self.driver.state);
+      st.clear_async_run(self.timer_id, self.scope_id, self.run_id);
+      let still_running = st.has_active_runs(self.timer_id);
+      let removed = if self.remove_entry_on_drop && !still_running {
+        st.remove_entry(self.timer_id)
+      } else {
+        if let Some(entry) = st.entries.get_mut(&self.timer_id)
+          && let Some(ref mut meta) = entry.named
+        {
+          meta.running = still_running;
+        }
+        None
+      };
+      let notify = st.dec_in_flight(self.scope_id, 1);
+      (removed, notify)
+    };
+    drop(removed);
+    if notify {
+      self.driver.in_flight_done.notify_waiters();
+    }
+  }
+}
+
+fn spawn_async_fire(driver: &Arc<Driver>, task: AsyncFireTask) {
+  let timer_id = task.timer_id;
+  let scope_id = task.scope_id;
+  let run_id = task.run_id;
+  let guard = AsyncRunGuard { driver: Arc::clone(driver), timer_id, scope_id, run_id, remove_entry_on_drop: task.remove_entry_on_drop };
+  let cb = task.cb;
+  let join = tokio::spawn(async move {
+    let _guard = guard;
+    let fut = match cb {
+      AsyncFireCallback::Once(f) => f(),
+      AsyncFireCallback::Repeating(f) => f(),
+    };
+    fut.await;
+  });
+  let abort_handle = join.abort_handle();
+  let attached = lock(&driver.state).attach_abort_handle(timer_id, scope_id, run_id, abort_handle.clone());
+  if !attached {
+    abort_handle.abort();
+  }
+}
+
 fn spawn_scope_batch(driver: &Arc<Driver>, scope_id: u64, batch: Vec<FireTask>) {
   let guard = InFlightGuard { driver: Arc::clone(driver), scope_id, count: batch.len() };
   tokio::spawn(async move {
@@ -513,7 +761,13 @@ fn spawn_scope_batch(driver: &Arc<Driver>, scope_id: u64, batch: Vec<FireTask>) 
   });
 }
 
-fn dispatch_fires(driver: &Arc<Driver>, fires: Vec<FireTask>) {
+fn dispatch_fires(driver: &Arc<Driver>, fires: Vec<FireTask>, async_fires: Vec<AsyncFireTask>, aborts: Vec<AbortHandle>) {
+  for h in aborts {
+    h.abort();
+  }
+  for task in async_fires {
+    spawn_async_fire(driver, task);
+  }
   let Some(first_scope) = fires.first().map(|f| f.scope_id) else {
     return;
   };
@@ -533,10 +787,12 @@ fn dispatch_fires(driver: &Arc<Driver>, fires: Vec<FireTask>) {
 async fn run_driver(driver: Arc<Driver>) {
   let mut burst = 0usize;
   loop {
-    let (fires, drops, next_sleep) = {
+    let (fires, async_fires, aborts, drops, next_sleep) = {
       let mut st = lock(&driver.state);
       let now = Instant::now();
       let mut fires = Vec::new();
+      let mut async_fires = Vec::new();
+      let mut aborts = Vec::new();
       let mut drops = Vec::new();
       let mut next_sleep = None;
       while let Some(Reverse(top)) = st.heap.peek().copied() {
@@ -553,12 +809,17 @@ async fn run_driver(driver: Arc<Driver>) {
           if let Some(removed) = st.remove_entry(top.id) {
             drops.push(removed.callback);
           }
+          aborts.extend(st.take_timer_aborts(top.id));
           continue;
         }
         if top.deadline <= now {
           st.heap.pop();
           match st.prepare_fire(top.id, now) {
             Some(PreparedFire::Fire(task)) => fires.push(task),
+            Some(PreparedFire::FireAsync { task, aborts: task_aborts }) => {
+              aborts.extend(task_aborts);
+              async_fires.push(task);
+            }
             Some(PreparedFire::DropOnly(cb)) => drops.push(cb),
             None => {}
           }
@@ -573,10 +834,10 @@ async fn run_driver(driver: Arc<Driver>) {
         st.heap.clear();
         st.driver_running = false;
       }
-      (fires, drops, next_sleep)
+      (fires, async_fires, aborts, drops, next_sleep)
     };
 
-    dispatch_fires(&driver, fires);
+    dispatch_fires(&driver, fires, async_fires, aborts);
     for cb in drops {
       let _ = catch_unwind(AssertUnwindSafe(|| drop(cb)));
     }
@@ -837,16 +1098,58 @@ impl TimerService {
     self.schedule_anon(dl, Schedule::Cron { sched: sched.clone(), anchor, base, due }, Callback::Repeating(Some(Box::new(cb))))
   }
 
+  pub fn timeout_async<F, Fut>(&self, delay: Duration, cb: F) -> TimerHandle
+  where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+  {
+    let Some(dl) = (!self.is_disposed()).then(|| Instant::now().checked_add(delay)).flatten() else {
+      return TimerHandle::noop();
+    };
+    self.schedule_anon(dl, Schedule::Once, Callback::OnceAsync(Some(Box::new(move || Box::pin(cb())))))
+  }
+
+  pub fn interval_async<F, Fut>(&self, delay: Duration, overlap: OverlapPolicy, cb: F) -> TimerHandle
+  where
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+  {
+    let d = delay.max(Duration::from_millis(1));
+    let Some(start) = (!self.is_disposed()).then(|| Instant::now().checked_add(d)).flatten() else {
+      return TimerHandle::noop();
+    };
+    self.schedule_anon(start, Schedule::Interval { period: d, sched_ms: None, track: false }, Callback::RepeatingAsync(overlap, Arc::new(move || Box::pin(cb()))))
+  }
+
+  pub fn cron_async<F, Fut>(&self, sched: &CronSchedule, overlap: OverlapPolicy, cb: F) -> TimerHandle
+  where
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+  {
+    if self.is_disposed() {
+      return TimerHandle::noop();
+    }
+    let (mut anchor, mut base) = (Instant::now(), current_utc_ms());
+    let Some(due) = sched.next_utc_millis_after(base) else {
+      return TimerHandle::noop();
+    };
+    let Some(dl) = cron_deadline(&mut anchor, &mut base, due) else {
+      return TimerHandle::noop();
+    };
+    self.schedule_anon(dl, Schedule::Cron { sched: sched.clone(), anchor, base, due }, Callback::RepeatingAsync(overlap, Arc::new(move || Box::pin(cb()))))
+  }
+
   fn register_named(&self, meta: NamedMeta, deadline: Option<Instant>, policy: ConflictPolicy, schedule: Schedule, callback: Callback) -> NamedResult {
     if meta.name.is_empty() {
       return Err(NamedTimerError::EmptyName);
     }
-    let (scheduled, old_entry) = {
+    let (scheduled, old_entry, old_aborts) = {
       let mut st = lock(&self.driver.state);
       if self.is_disposed() {
         return Err(NamedTimerError::Disposed);
       }
-      let existing_id = st.named.get(&meta.name).copied();
+      let key = (self.scope.id, meta.name.clone());
+      let existing_id = st.named.get(&key).copied();
       if let Some(old_id) = existing_id
         && st.entries.get(&old_id).is_some_and(|e| !e.scope.is_disposed())
         && policy == ConflictPolicy::Reject
@@ -854,13 +1157,17 @@ impl TimerService {
         return Err(NamedTimerError::AlreadyExists(meta.name));
       }
       let old = existing_id.and_then(|old_id| st.remove_entry(old_id));
+      let old_aborts = existing_id.map(|old_id| st.take_timer_aborts(old_id)).unwrap_or_default();
       let scheduled = deadline.map(|dl| {
         let id = st.alloc_id();
         let action = st.insert_entry(id, dl, Arc::clone(&self.scope), schedule, callback, Some(meta));
         (id, action)
       });
-      (scheduled, old)
+      (scheduled, old, old_aborts)
     };
+    for h in old_aborts {
+      h.abort();
+    }
     drop(old_entry);
     match scheduled {
       Some((id, action)) => {
@@ -895,17 +1202,65 @@ impl TimerService {
     self.register_named(NamedMeta::new(name.into(), kind, init), Some(dl), policy, Schedule::Once, Callback::Once(Some(Box::new(cb))))
   }
 
+  pub fn named_cron_async<F, Fut>(&self, name: impl Into<String>, sched: CronSchedule, policy: ConflictPolicy, overlap: OverlapPolicy, cb: F) -> NamedResult
+  where
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+  {
+    let (mut anchor, mut base) = (Instant::now(), current_utc_ms());
+    let kind = NamedTimerKind::Cron { expression: sched.expression().to_owned(), utc_offset_secs: sched.utc_offset_secs() };
+    let next = sched.next_utc_millis_after(base);
+    let dl = next.and_then(|due| cron_deadline(&mut anchor, &mut base, due));
+    let due = next.unwrap_or(base);
+    self.register_named(NamedMeta::new(name.into(), kind, next), dl, policy, Schedule::Cron { sched, anchor, base, due }, Callback::RepeatingAsync(overlap, Arc::new(move || Box::pin(cb()))))
+  }
+
+  pub fn named_interval_async<F, Fut>(&self, name: impl Into<String>, delay: Duration, policy: ConflictPolicy, overlap: OverlapPolicy, cb: F) -> NamedResult
+  where
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+  {
+    let d = delay.max(Duration::from_millis(1));
+    let start = Instant::now().checked_add(d).ok_or(NamedTimerError::InvalidDelay)?;
+    let init = add_delay_ms(current_utc_ms(), d);
+    let kind = NamedTimerKind::Interval { delay_ms: d.as_millis().min(u128::from(u64::MAX)) as u64 };
+    self.register_named(
+      NamedMeta::new(name.into(), kind, init),
+      Some(start),
+      policy,
+      Schedule::Interval { period: d, sched_ms: init, track: true },
+      Callback::RepeatingAsync(overlap, Arc::new(move || Box::pin(cb()))),
+    )
+  }
+
+  pub fn named_timeout_async<F, Fut>(&self, name: impl Into<String>, delay: Duration, policy: ConflictPolicy, cb: F) -> NamedResult
+  where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+  {
+    let dl = Instant::now().checked_add(delay).ok_or(NamedTimerError::InvalidDelay)?;
+    let init = add_delay_ms(current_utc_ms(), delay);
+    let kind = NamedTimerKind::Timeout { delay_ms: delay.as_millis().min(u128::from(u64::MAX)) as u64 };
+    self.register_named(NamedMeta::new(name.into(), kind, init), Some(dl), policy, Schedule::Once, Callback::OnceAsync(Some(Box::new(move || Box::pin(cb())))))
+  }
+
   pub fn get_named_timer(&self, name: &str) -> Option<NamedTimerInfo> {
+    if self.is_disposed() {
+      return None;
+    }
     let st = lock(&self.driver.state);
-    let id = *st.named.get(name)?;
+    let id = *st.named.get(&(self.scope.id, name.to_owned()))?;
     let entry = st.entries.get(&id).filter(|e| !e.scope.is_disposed())?;
     entry.named.as_ref().map(NamedMeta::to_info)
   }
 
   pub fn list_named_timers(&self) -> Vec<NamedTimerInfo> {
+    if self.is_disposed() {
+      return Vec::new();
+    }
     let mut list: Vec<_> = {
       let st = lock(&self.driver.state);
-      st.named.values().filter_map(|id| st.entries.get(id)).filter(|e| !e.scope.is_disposed()).filter_map(|e| e.named.as_ref().map(NamedMeta::to_info)).collect()
+      st.scopes.get(&self.scope.id).into_iter().flatten().filter_map(|id| st.entries.get(id)).filter(|e| !e.scope.is_disposed()).filter_map(|e| e.named.as_ref().map(NamedMeta::to_info)).collect()
     };
     list.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     list
@@ -915,22 +1270,26 @@ impl TimerService {
     if self.is_disposed() {
       return false;
     }
-    let (removed, wake) = {
+    let (removed, aborts, wake) = {
       let mut st = lock(&self.driver.state);
       if self.is_disposed() {
         return false;
       }
-      let Some(id) = st.named.remove(name) else {
+      let Some(id) = st.named.remove(&(self.scope.id, name.to_owned())) else {
         return false;
       };
       let removed = st.remove_entry(id);
+      let aborts = st.take_timer_aborts(id);
       let wake = removed.is_some() && st.entries.is_empty() && st.driver_running;
       if wake {
         st.next_wakeup = None;
       }
-      (removed, wake)
+      (removed, aborts, wake)
     };
     let was_live = removed.as_ref().is_some_and(|e| !e.scope.is_disposed());
+    for h in aborts {
+      h.abort();
+    }
     drop(removed);
     if wake {
       self.driver.notify.notify_one();
@@ -946,7 +1305,7 @@ impl TimerService {
     if self.is_disposed() {
       return false;
     }
-    let Some(&id) = st.named.get(name) else {
+    let Some(&id) = st.named.get(&(self.scope.id, name.to_owned())) else {
       return false;
     };
     let Some(entry) = st.entries.get_mut(&id).filter(|e| !e.scope.is_disposed()) else {

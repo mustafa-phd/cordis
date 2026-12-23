@@ -14,7 +14,6 @@ ledger = []
 
 [dependencies]
 blake3 = { workspace = true }
-cordis-core = { path = "../cordis-core" }
 fips203 = { workspace = true, optional = true }
 fips204 = { workspace = true, optional = true }
 postcard = { workspace = true }

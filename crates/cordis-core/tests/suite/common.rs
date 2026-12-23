@@ -68,8 +68,8 @@ pub(crate) fn assert_fiber_error(err: &CoreError, expected_code: FiberErrorCode)
 }
 
 pub(crate) fn postcard_roundtrip<T: Serialize + DeserializeOwned + PartialEq + Debug>(value: &T) -> T {
-  let bytes = postcard::to_allocvec(value).expect("serialize with postcard");
-  let decoded: T = postcard::from_bytes(&bytes).expect("deserialize with postcard");
+  let bytes = cordis_integrity::codec::encode_postcard(value).expect("serialize with postcard");
+  let decoded: T = cordis_integrity::codec::decode_postcard(&bytes).expect("deserialize with postcard");
   assert_eq!(&decoded, value);
   decoded
 }

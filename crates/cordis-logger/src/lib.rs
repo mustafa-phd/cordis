@@ -1,10 +1,14 @@
 //! Structured logging service for Cordis.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use serde::{Deserialize, Serialize};
@@ -335,24 +339,88 @@ fn match_path(pattern: &str, key: &str) -> bool {
   true
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(default)]
-pub struct RedactConfig {
-  pub paths: Vec<String>,
-  pub censor: String,
-  pub remove: bool,
+struct RedactConfigRaw {
+  paths: Vec<String>,
+  censor: String,
+  remove: bool,
 }
-impl Default for RedactConfig {
+impl Default for RedactConfigRaw {
   fn default() -> Self {
     Self { paths: Vec::new(), censor: DEFAULT_REDACT_CENSOR.to_owned(), remove: false }
   }
 }
+impl From<RedactConfigRaw> for RedactConfig {
+  fn from(raw: RedactConfigRaw) -> Self {
+    Self::new(raw.paths).with_censor(raw.censor).with_remove(raw.remove)
+  }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "RedactConfigRaw")]
+pub struct RedactConfig {
+  pub paths: Vec<String>,
+  pub censor: String,
+  pub remove: bool,
+  #[serde(skip)]
+  exact: HashSet<String>,
+  #[serde(skip)]
+  wildcards: Vec<String>,
+}
+impl PartialEq for RedactConfig {
+  fn eq(&self, other: &Self) -> bool {
+    self.paths == other.paths && self.censor == other.censor && self.remove == other.remove
+  }
+}
+impl Eq for RedactConfig {}
+impl Default for RedactConfig {
+  fn default() -> Self {
+    Self { paths: Vec::new(), censor: DEFAULT_REDACT_CENSOR.to_owned(), remove: false, exact: HashSet::new(), wildcards: Vec::new() }
+  }
+}
 impl RedactConfig {
+  fn index_path(&mut self, path: &str) {
+    if path.is_empty() {
+      return;
+    }
+    if path.contains('*') {
+      self.wildcards.push(path.to_owned());
+    } else {
+      self.exact.insert(path.to_ascii_lowercase());
+    }
+  }
+  fn contains_exact(&self, key: &str) -> bool {
+    if self.exact.is_empty() {
+      return false;
+    }
+    if !key.bytes().any(|b| b.is_ascii_uppercase()) {
+      return self.exact.contains(key);
+    }
+    if key.len() <= 128 {
+      let mut buf = [0u8; 128];
+      for (dst, &src) in buf.iter_mut().zip(key.as_bytes()) {
+        *dst = src.to_ascii_lowercase();
+      }
+      if let Ok(lower) = std::str::from_utf8(&buf[..key.len()]) {
+        return self.exact.contains(lower);
+      }
+    }
+    self.exact.contains(&key.to_ascii_lowercase())
+  }
   pub fn new(paths: impl IntoIterator<Item = impl Into<String>>) -> Self {
-    Self { paths: paths.into_iter().map(Into::into).collect(), ..Self::default() }
+    let mut cfg = Self::default();
+    for path in paths {
+      let p = path.into();
+      cfg.index_path(&p);
+      cfg.paths.push(p);
+    }
+    cfg
   }
   pub fn with_path(mut self, path: impl Into<String>) -> Self {
-    self.paths.push(path.into());
+    let p = path.into();
+    self.index_path(&p);
+    self.paths.push(p);
     self
   }
   pub fn with_censor(mut self, censor: impl Into<String>) -> Self {
@@ -367,10 +435,10 @@ impl RedactConfig {
     self.paths.is_empty()
   }
   pub fn matches(&self, key: &str) -> bool {
-    self.paths.iter().any(|p| match_path(p, key))
+    self.contains_exact(key) || self.wildcards.iter().any(|p| match_path(p, key))
   }
   pub fn apply_to_map(&self, map: &mut BTreeMap<String, LogValue>) {
-    if self.paths.is_empty() {
+    if self.exact.is_empty() && self.wildcards.is_empty() {
       return;
     }
     if self.remove {
@@ -384,7 +452,7 @@ impl RedactConfig {
     }
   }
   fn apply_to_arc(&self, bindings: &Arc<BTreeMap<String, LogValue>>) -> Option<Arc<BTreeMap<String, LogValue>>> {
-    if self.paths.is_empty() || bindings.is_empty() {
+    if (self.exact.is_empty() && self.wildcards.is_empty()) || bindings.is_empty() {
       return None;
     }
     let mut iter = bindings.iter();
@@ -483,6 +551,177 @@ struct Entry {
 }
 
 type BindingsArc = Arc<BTreeMap<String, LogValue>>;
+
+thread_local! {
+  static SCOPE_STACK: RefCell<Vec<BindingsArc>> = const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn has_active_scope() -> bool {
+  SCOPE_STACK.try_with(|stack| !stack.borrow().is_empty()).unwrap_or(false)
+}
+
+#[inline]
+fn insert_field(map: &mut BTreeMap<String, LogValue>, key: String, value: LogValue, redact: Option<&RedactConfig>) {
+  if let Some(r) = redact
+    && r.matches(&key)
+  {
+    if !r.remove {
+      map.insert(key, LogValue::String(r.censor.clone()));
+    }
+    return;
+  }
+  map.insert(key, value);
+}
+
+fn single_active_scope() -> Option<BindingsArc> {
+  SCOPE_STACK
+    .try_with(|stack| {
+      let s = stack.borrow();
+      (s.len() == 1).then(|| Arc::clone(&s[0]))
+    })
+    .ok()
+    .flatten()
+}
+
+fn apply_active_scope(map: &mut BTreeMap<String, LogValue>, redact: Option<&RedactConfig>) {
+  let _ = SCOPE_STACK.try_with(|stack| {
+    for frame in stack.borrow().iter() {
+      for (k, v) in frame.iter() {
+        insert_field(map, k.clone(), v.clone(), redact);
+      }
+    }
+  });
+}
+
+struct ScopeGuard {
+  pushed: bool,
+}
+impl ScopeGuard {
+  fn enter(fields: &BindingsArc) -> Self {
+    if fields.is_empty() {
+      return Self { pushed: false };
+    }
+    let pushed = SCOPE_STACK
+      .try_with(|stack| {
+        stack.borrow_mut().push(Arc::clone(fields));
+      })
+      .is_ok();
+    Self { pushed }
+  }
+}
+impl Drop for ScopeGuard {
+  fn drop(&mut self) {
+    if self.pushed {
+      let _ = SCOPE_STACK.try_with(|stack| {
+        let _ = stack.borrow_mut().pop();
+      });
+    }
+  }
+}
+
+/// Ambient structured logging fields attached to a synchronous block or async future.
+///
+/// Detached spawned tasks do not inherit the caller's thread-local scope automatically;
+/// capture and propagate the active scope explicitly with `LogScope::current().instrument(fut)`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LogScope {
+  fields: BindingsArc,
+}
+impl LogScope {
+  pub fn new<K: Into<String>, V: Into<LogValue>>(fields: impl IntoIterator<Item = (K, V)>) -> Self {
+    let map: BTreeMap<String, LogValue> = fields.into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+    Self { fields: Arc::new(map) }
+  }
+  /// Captures the currently active merged ambient scope on this thread.
+  pub fn current() -> Self {
+    SCOPE_STACK
+      .try_with(|stack| {
+        let s = stack.borrow();
+        match s.as_slice() {
+          [] => Self::default(),
+          [only] => Self { fields: Arc::clone(only) },
+          frames => {
+            let mut merged = BTreeMap::new();
+            for frame in frames {
+              for (k, v) in frame.iter() {
+                merged.insert(k.clone(), v.clone());
+              }
+            }
+            Self { fields: Arc::new(merged) }
+          }
+        }
+      })
+      .unwrap_or_default()
+  }
+  pub fn is_empty(&self) -> bool {
+    self.fields.is_empty()
+  }
+  pub fn fields(&self) -> &BTreeMap<String, LogValue> {
+    &self.fields
+  }
+  /// Executes `f` with this scope layered on top of any active outer scope.
+  pub fn in_scope<R>(&self, f: impl FnOnce() -> R) -> R {
+    let _guard = ScopeGuard::enter(&self.fields);
+    f()
+  }
+  /// Attaches this scope to `future` so every poll runs with these fields active.
+  ///
+  /// Detached spawned tasks do not inherit scopes automatically unless explicitly wrapped
+  /// with `LogScope::current().instrument(fut)`.
+  pub fn instrument<F: Future>(self, future: F) -> WithLogScope<F> {
+    WithLogScope::new(future, self)
+  }
+}
+impl<K: Into<String>, V: Into<LogValue>> FromIterator<(K, V)> for LogScope {
+  fn from_iter<T: IntoIterator<Item = (K, V)>>(iter: T) -> Self {
+    Self::new(iter)
+  }
+}
+
+/// Runs `f` with `fields` layered onto the current thread-local log scope, restoring the prior
+/// scope on return or panic.
+pub fn with_log_scope<K: Into<String>, V: Into<LogValue>, R>(fields: impl IntoIterator<Item = (K, V)>, f: impl FnOnce() -> R) -> R {
+  let mut iter = fields.into_iter().peekable();
+  if iter.peek().is_none() {
+    return f();
+  }
+  let scope = LogScope::new(iter);
+  scope.in_scope(f)
+}
+
+/// Runtime-agnostic future wrapper that activates a [`LogScope`] around each `Future::poll`.
+#[derive(Debug)]
+pub struct WithLogScope<F> {
+  future: Pin<Box<F>>,
+  scope: LogScope,
+}
+impl<F> WithLogScope<F> {
+  pub fn new(future: F, scope: LogScope) -> Self {
+    Self { future: Box::pin(future), scope }
+  }
+  pub fn scope(&self) -> &LogScope {
+    &self.scope
+  }
+}
+impl<F: Future> Future for WithLogScope<F> {
+  type Output = F::Output;
+  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    let _guard = ScopeGuard::enter(&self.scope.fields);
+    self.future.as_mut().poll(cx)
+  }
+}
+
+/// Extension trait for attaching ambient log scope fields to any [`Future`].
+///
+/// Detached spawned tasks do not inherit scopes automatically unless explicitly wrapped
+/// with `LogScope::current().instrument(fut)`.
+pub trait LogScopeFutureExt: Future + Sized {
+  fn with_log_scope<K: Into<String>, V: Into<LogValue>>(self, fields: impl IntoIterator<Item = (K, V)>) -> WithLogScope<Self> {
+    WithLogScope::new(self, LogScope::new(fields))
+  }
+}
+impl<F: Future> LogScopeFutureExt for F {}
 
 #[derive(Default, Clone)]
 struct RegistrySnapshot {
@@ -763,7 +1002,15 @@ impl LoggerService {
         continue;
       }
       let m = msg.get_or_insert_with(&mut make_msg);
-      match e.exp.export_shared(m) {
+      let per_exporter;
+      let target_msg = match e.cfg.redact.as_ref().and_then(|r| r.apply_to_arc(&m.bindings)) {
+        Some(bindings) => {
+          per_exporter = Arc::new(Message { sn: m.sn, ts: m.ts, name: Arc::clone(&m.name), kind: m.kind, level: m.level, args: m.args.clone(), bindings });
+          &per_exporter
+        }
+        None => m,
+      };
+      match e.exp.export_shared(target_msg) {
         Ok(()) if !is_report => {
           if e.err.load(Ordering::Acquire) != 0 {
             e.ok.fetch_max(m.sn, Ordering::AcqRel);
@@ -909,29 +1156,25 @@ impl Logger {
     K: Into<String>,
   {
     let mut extra = extra_fields.into_iter().flatten().peekable();
+    let has_scope = has_active_scope();
     let base = self.static_bindings(redact, redact_gen);
-    if extra.peek().is_none() {
+    if !has_scope && extra.peek().is_none() {
       return base;
     }
+    if has_scope
+      && base.is_empty()
+      && extra.peek().is_none()
+      && redact.is_none()
+      && let Some(only) = single_active_scope()
+    {
+      return only;
+    }
     let mut map = (*base).clone();
-    match redact {
-      Some(r) => {
-        for (k, v) in extra {
-          let k = k.into();
-          if r.matches(&k) {
-            if !r.remove {
-              map.insert(k, LogValue::String(r.censor.clone()));
-            }
-          } else {
-            map.insert(k, v);
-          }
-        }
-      }
-      None => {
-        for (k, v) in extra {
-          map.insert(k.into(), v);
-        }
-      }
+    if has_scope {
+      apply_active_scope(&mut map, redact);
+    }
+    for (k, v) in extra {
+      insert_field(&mut map, k.into(), v, redact);
     }
     Arc::new(map)
   }
@@ -1020,7 +1263,7 @@ fn push_pretty_value(out: &mut impl fmt::Write, value: &LogValue) {
   }
 }
 
-fn write_pretty(out: &mut impl fmt::Write, msg: &Message) {
+fn write_pretty(out: &mut impl fmt::Write, msg: &Message, redact: Option<&RedactConfig>) {
   let _ = write!(out, "[{}] ", msg.kind.badge());
   push_sanitized(out, &msg.name);
   let _ = out.write_char(' ');
@@ -1031,6 +1274,18 @@ fn write_pretty(out: &mut impl fmt::Write, msg: &Message) {
     push_pretty_value(out, arg);
   }
   for (k, v) in msg.bindings.as_ref() {
+    if let Some(r) = redact
+      && r.matches(k)
+    {
+      if r.remove {
+        continue;
+      }
+      let _ = out.write_char(' ');
+      push_sanitized(out, k);
+      let _ = out.write_char('=');
+      push_sanitized(out, &r.censor);
+      continue;
+    }
     let _ = out.write_char(' ');
     push_sanitized(out, k);
     let _ = out.write_char('=');
@@ -1040,7 +1295,7 @@ fn write_pretty(out: &mut impl fmt::Write, msg: &Message) {
 
 pub fn render_pretty(msg: &Message) -> String {
   let mut line = String::new();
-  write_pretty(&mut line, msg);
+  write_pretty(&mut line, msg, None);
   line
 }
 
@@ -1050,7 +1305,10 @@ fn is_reserved_json_key(key: &str) -> bool {
 }
 
 #[cfg(feature = "json")]
-struct JsonRecord<'a>(&'a Message);
+struct JsonRecord<'a> {
+  msg: &'a Message,
+  redact: Option<&'a RedactConfig>,
+}
 
 #[cfg(feature = "json")]
 impl Serialize for JsonRecord<'_> {
@@ -1093,8 +1351,8 @@ impl Serialize for JsonRecord<'_> {
       }
     }
     use serde::ser::SerializeMap as _;
-    let m = self.0;
-    let extra_len = m.bindings.keys().filter(|k| !is_reserved_json_key(k)).count();
+    let m = self.msg;
+    let extra_len = m.bindings.keys().filter(|k| !is_reserved_json_key(k) && !self.redact.is_some_and(|r| r.remove && r.matches(k))).count();
     let mut map = serializer.serialize_map(Some(6 + extra_len))?;
     map.serialize_entry("sn", &m.sn)?;
     map.serialize_entry("ts", &m.ts)?;
@@ -1103,9 +1361,18 @@ impl Serialize for JsonRecord<'_> {
     map.serialize_entry("name", m.name.as_ref())?;
     map.serialize_entry("msg", &JoinedArgs(&m.args))?;
     for (k, v) in m.bindings.as_ref() {
-      if !is_reserved_json_key(k) {
-        map.serialize_entry(k.as_str(), &JsonLogValue(v))?;
+      if is_reserved_json_key(k) {
+        continue;
       }
+      if let Some(r) = self.redact
+        && r.matches(k)
+      {
+        if !r.remove {
+          map.serialize_entry(k.as_str(), r.censor.as_str())?;
+        }
+        continue;
+      }
+      map.serialize_entry(k.as_str(), &JsonLogValue(v))?;
     }
     map.end()
   }
@@ -1113,7 +1380,44 @@ impl Serialize for JsonRecord<'_> {
 
 #[cfg(feature = "json")]
 pub fn render_json(msg: &Message) -> String {
-  serde_json::to_string(&JsonRecord(msg)).unwrap_or_else(|_| "{}".into())
+  serde_json::to_string(&JsonRecord { msg, redact: None }).unwrap_or_else(|_| "{}".into())
+}
+
+struct PostcardBindings<'a> {
+  bindings: &'a BTreeMap<String, LogValue>,
+  redact: &'a RedactConfig,
+}
+impl Serialize for PostcardBindings<'_> {
+  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeMap as _;
+    let r = self.redact;
+    let len = if r.remove { self.bindings.keys().filter(|k| !r.matches(k)).count() } else { self.bindings.len() };
+    let mut map = serializer.serialize_map(Some(len))?;
+    let mut censor_val: Option<LogValue> = None;
+    for (k, v) in self.bindings {
+      if r.matches(k) {
+        if !r.remove {
+          let c = censor_val.get_or_insert_with(|| LogValue::String(r.censor.clone()));
+          map.serialize_entry(k, c)?;
+        }
+      } else {
+        map.serialize_entry(k, v)?;
+      }
+    }
+    map.end()
+  }
+}
+
+#[derive(Serialize)]
+struct PostcardRecord<'a> {
+  sn: u64,
+  ts: u64,
+  name: &'a str,
+  #[serde(rename = "type")]
+  kind: LoggerType,
+  level: u8,
+  args: &'a [LogValue],
+  bindings: PostcardBindings<'a>,
 }
 
 struct Utf8Buf<'a>(&'a mut Vec<u8>);
@@ -1126,23 +1430,16 @@ impl fmt::Write for Utf8Buf<'_> {
 
 fn encode_record_into(format: OutputFormat, redact: Option<&RedactConfig>, msg: &Message, buf: &mut Vec<u8>) -> Result<(), String> {
   buf.clear();
-  let owned;
-  let msg = match redact.and_then(|r| r.apply_to_arc(&msg.bindings)) {
-    Some(bindings) => {
-      owned = Message { sn: msg.sn, ts: msg.ts, name: Arc::clone(&msg.name), kind: msg.kind, level: msg.level, args: msg.args.clone(), bindings };
-      &owned
-    }
-    None => msg,
-  };
+  let active_redact = redact.filter(|r| !r.is_empty() && !msg.bindings.is_empty());
   match format {
     OutputFormat::Pretty => {
-      write_pretty(&mut Utf8Buf(buf), msg);
+      write_pretty(&mut Utf8Buf(buf), msg, active_redact);
       buf.push(b'\n');
       Ok(())
     }
     #[cfg(feature = "json")]
     OutputFormat::Json => {
-      if serde_json::to_writer(&mut *buf, &JsonRecord(msg)).is_err() {
+      if serde_json::to_writer(&mut *buf, &JsonRecord { msg, redact: active_redact }).is_err() {
         buf.clear();
         buf.extend_from_slice(b"{}");
       }
@@ -1154,7 +1451,14 @@ fn encode_record_into(format: OutputFormat, redact: Option<&RedactConfig>, msg: 
     OutputFormat::Postcard => {
       buf.extend_from_slice(&[0u8; 4]);
       let out = std::mem::take(buf);
-      *buf = postcard::to_extend(msg, out).map_err(|e| e.to_string())?;
+      *buf = match active_redact {
+        Some(r) => postcard::to_extend(
+          &PostcardRecord { sn: msg.sn, ts: msg.ts, name: msg.name.as_ref(), kind: msg.kind, level: msg.level, args: &msg.args, bindings: PostcardBindings { bindings: &msg.bindings, redact: r } },
+          out,
+        )
+        .map_err(|e| e.to_string())?,
+        None => postcard::to_extend(msg, out).map_err(|e| e.to_string())?,
+      };
       let len = u32::try_from(buf.len() - 4).map_err(|_| "postcard frame > u32".to_owned())?;
       buf[..4].copy_from_slice(&len.to_be_bytes());
       Ok(())

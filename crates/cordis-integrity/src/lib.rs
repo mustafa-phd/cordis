@@ -13,11 +13,16 @@ use sha2::{Digest, Sha256};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+pub mod codec;
 #[cfg(feature = "ledger")]
 pub mod ledger;
 #[cfg(feature = "pqc")]
 pub mod pqc;
 
+pub use codec::{
+  DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, HexDecodeError, PostcardCodec, PostcardDecodeError, decode_hex_array, decode_hex_bytes, decode_postcard, decode_postcard_bounded,
+  decode_postcard_with_limits, encode_hex_lower, encode_postcard, hex_nibble,
+};
 #[cfg(feature = "ledger")]
 pub use ledger::*;
 #[cfg(feature = "pqc")]
@@ -110,7 +115,7 @@ pub fn blake3_hash_postcard<T: Serialize>(v: &T) -> Result<Blake3Hash, Integrity
 
 #[inline]
 pub fn sha256_hex(d: &[u8]) -> String {
-  cordis_core::codec::encode_hex_lower(&sha256_bytes(d))
+  crate::codec::encode_hex_lower(&sha256_bytes(d))
 }
 
 #[inline]
@@ -141,11 +146,11 @@ impl Blake3Hash {
   }
 
   pub fn to_hex(&self) -> String {
-    cordis_core::codec::encode_hex_lower(&self.0)
+    crate::codec::encode_hex_lower(&self.0)
   }
 
   pub fn from_hex(h: &str) -> Result<Self, IntegrityError> {
-    cordis_core::codec::decode_hex_array::<BLAKE3_HASH_LEN>(h).map(Self).map_err(|e| IntegrityError::InvalidHex(e.to_string()))
+    crate::codec::decode_hex_array::<BLAKE3_HASH_LEN>(h).map(Self).map_err(|e| IntegrityError::InvalidHex(e.to_string()))
   }
 }
 

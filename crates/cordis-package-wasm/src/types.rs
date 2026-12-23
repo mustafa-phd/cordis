@@ -34,10 +34,10 @@ pub mod abi {
   use std::sync::Arc;
 
   pub fn encode_postcard<T: Serialize + ?Sized>(v: &T) -> Result<Vec<u8>, WasmHostError> {
-    cordis_core::encode_postcard(v).map_err(WasmHostError::from)
+    cordis_integrity::codec::encode_postcard(v).map_err(WasmHostError::from)
   }
   pub fn decode_postcard<T: DeserializeOwned>(b: &[u8]) -> Result<T, WasmHostError> {
-    cordis_core::decode_postcard(b).map_err(WasmHostError::from)
+    cordis_integrity::codec::decode_postcard(b).map_err(WasmHostError::from)
   }
 
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

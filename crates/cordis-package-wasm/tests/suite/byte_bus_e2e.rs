@@ -97,9 +97,14 @@ async fn byte_bus_host_rpc_guest_to_guest_rpc_and_pubsub_roundtrip() {
   let sig_a = WasmSignatureEnvelope::sign(kp.secret_key(), wasm, Some("plugin-a".into())).unwrap();
   let sig_b = WasmSignatureEnvelope::sign(kp.secret_key(), wasm, Some("plugin-b".into())).unwrap();
 
-  let loader = WasmPluginLoader::with_profile(WasmResourceProfile::Standard).unwrap().with_trusted_key(kp.public_key().clone()).with_log_sink(Arc::new(move |plugin, level, msg| {
-    logs_sink.lock().unwrap().push((plugin.to_owned(), level, msg.to_owned()));
-  }));
+  let loader = WasmPluginLoader::with_profile(WasmResourceProfile::Standard)
+    .unwrap()
+    .with_trusted_key(kp.public_key().clone())
+    .with_allowed_events(["bus:ping", "e2e:disposed"])
+    .with_allowed_provides(["svc_a", "svc_b"])
+    .with_log_sink(Arc::new(move |plugin, level, msg| {
+      logs_sink.lock().unwrap().push((plugin.to_owned(), level, msg.to_owned()));
+    }));
 
   // Plugin A provides `svc_a` and subscribes to `bus:ping`.
   let man_a_base = WasmPluginManifest::new("plugin-a").with_allowed_events(["bus:ping", "e2e:disposed"]).with_allowed_provides(["svc_a"]).with_inject(["host_echo"]);
@@ -338,7 +343,7 @@ async fn byte_bus_kv_pagination_batch_rpc_and_concurrent_pool() {
   let mut limits = WasmResourceLimits::from_profile(WasmResourceProfile::Standard);
   limits.max_concurrent_instances = 4;
 
-  let loader = WasmPluginLoader::new(limits).unwrap().with_trusted_key(kp.public_key().clone());
+  let loader = WasmPluginLoader::new(limits).unwrap().with_trusted_key(kp.public_key().clone()).with_allowed_provides(["kv_client"]);
   let manifest_base = WasmPluginManifest::new("kv-guest").with_inject(["kv"]).with_allowed_provides(["kv_client"]);
   let manifest = manifest_base.clone().with_signature(sign_manifest_ml_dsa_65_signature(kp.secret_key(), wasm, &manifest_base).unwrap());
   let compiled = loader.compile_signed_bytes_async("kv-guest", wasm.to_vec(), sig).await.unwrap();

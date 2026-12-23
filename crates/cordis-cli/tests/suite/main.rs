@@ -8,6 +8,8 @@ mod atomic_keys_ipc_template_tests;
 #[cfg(all(feature = "runtime", feature = "builder", feature = "integrity", not(target_arch = "wasm32")))]
 mod bounded_io_and_lookup_tests;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+mod bridge_hardening_and_kv_buckets_tests;
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod build_dev_doctor_presets_tests;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod cli_and_cwd_tests;

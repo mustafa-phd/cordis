@@ -5,8 +5,8 @@ use std::sync::{
 };
 
 use cordis_template::{
-  BinOp, CompiledTemplate, ComponentLibrary, EscapeContext, Expr, HostRegistry, IrOp, PropSchema, RenderContext, SourceSpan, TEMPLATE_HASH_DOMAIN, TemplateCompiler, TemplateError, TemplateValue,
-  VmBudget, VmErrorKind, VmLimits, eval_expression, render_stream, render_to_string, render_to_string_async, split_frontmatter,
+  BinOp, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_JSON_DEPTH, EscapeContext, Expr, HostRegistry, IrOp, PropSchema, RenderContext, SourceSpan, TEMPLATE_HASH_DOMAIN, TemplateCompiler,
+  TemplateError, TemplateValue, VmBudget, VmErrorKind, VmLimits, eval_expression, render_stream, render_to_string, render_to_string_async, split_frontmatter,
 };
 
 use crate::common::{collect_stream, compile, ctx_with_components, props, render, render_all_modes};
@@ -649,6 +649,254 @@ fn to_json_string_handles_numbers_nesting_and_deterministic_key_order() {
   assert_eq!(nested.to_string(), expected);
 }
 
+fn drop_template_value_iteratively(root: TemplateValue) {
+  let mut stack = vec![root];
+  while let Some(node) = stack.pop() {
+    match node {
+      TemplateValue::List(xs) => stack.extend(xs),
+      TemplateValue::Map(m) => stack.extend(m.into_values()),
+      _ => {}
+    }
+  }
+}
+
+fn assert_valid_json(input: &str) -> usize {
+  let bytes = input.as_bytes();
+  let mut pos = 0usize;
+  let parse_string = |p: &mut usize| {
+    assert_eq!(bytes.get(*p), Some(&b'"'), "expected '\"' at {p}");
+    *p += 1;
+    while let Some(&b) = bytes.get(*p) {
+      *p += 1;
+      match b {
+        b'"' => return,
+        b'\\' => {
+          let esc = *bytes.get(*p).expect("unterminated escape");
+          *p += 1;
+          match esc {
+            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
+            b'u' => {
+              let hex = bytes.get(*p..*p + 4).expect("short \\u escape");
+              assert!(hex.iter().all(u8::is_ascii_hexdigit), "invalid \\u escape");
+              *p += 4;
+            }
+            other => panic!("invalid escape byte 0x{other:02x}"),
+          }
+        }
+        0x00..=0x1F => panic!("unescaped control byte 0x{b:02x}"),
+        _ => {}
+      }
+    }
+    panic!("unterminated JSON string");
+  };
+
+  let mut containers: Vec<u8> = Vec::new();
+  let mut max_depth = 0usize;
+  loop {
+    let b = *bytes.get(pos).unwrap_or_else(|| panic!("unexpected EOF at {pos}"));
+    match b {
+      b'[' => {
+        pos += 1;
+        containers.push(b']');
+        max_depth = max_depth.max(containers.len());
+        if bytes.get(pos) == Some(&b']') {
+          pos += 1;
+          containers.pop();
+        } else {
+          continue;
+        }
+      }
+      b'{' => {
+        pos += 1;
+        containers.push(b'}');
+        max_depth = max_depth.max(containers.len());
+        if bytes.get(pos) == Some(&b'}') {
+          pos += 1;
+          containers.pop();
+        } else {
+          parse_string(&mut pos);
+          assert_eq!(bytes.get(pos), Some(&b':'), "expected ':' at {pos}");
+          pos += 1;
+          continue;
+        }
+      }
+      b'"' => parse_string(&mut pos),
+      b't' => {
+        assert_eq!(bytes.get(pos..pos + 4), Some(b"true".as_slice()), "invalid literal at {pos}");
+        pos += 4;
+      }
+      b'f' => {
+        assert_eq!(bytes.get(pos..pos + 5), Some(b"false".as_slice()), "invalid literal at {pos}");
+        pos += 5;
+      }
+      b'n' => {
+        assert_eq!(bytes.get(pos..pos + 4), Some(b"null".as_slice()), "invalid literal at {pos}");
+        pos += 4;
+      }
+      b'-' | b'0'..=b'9' => {
+        if bytes.get(pos) == Some(&b'-') {
+          pos += 1;
+        }
+        match bytes.get(pos) {
+          Some(&b'0') => pos += 1,
+          Some(b'1'..=b'9') => {
+            pos += 1;
+            while matches!(bytes.get(pos), Some(b'0'..=b'9')) {
+              pos += 1;
+            }
+          }
+          _ => panic!("invalid number at {pos}"),
+        }
+        if bytes.get(pos) == Some(&b'.') {
+          pos += 1;
+          assert!(matches!(bytes.get(pos), Some(b'0'..=b'9')), "invalid fraction at {pos}");
+          while matches!(bytes.get(pos), Some(b'0'..=b'9')) {
+            pos += 1;
+          }
+        }
+        if matches!(bytes.get(pos), Some(b'e' | b'E')) {
+          pos += 1;
+          if matches!(bytes.get(pos), Some(b'+' | b'-')) {
+            pos += 1;
+          }
+          assert!(matches!(bytes.get(pos), Some(b'0'..=b'9')), "invalid exponent at {pos}");
+          while matches!(bytes.get(pos), Some(b'0'..=b'9')) {
+            pos += 1;
+          }
+        }
+      }
+      other => panic!("unexpected JSON byte 0x{other:02x} at {pos}"),
+    }
+
+    loop {
+      let Some(&close) = containers.last() else {
+        assert_eq!(pos, bytes.len(), "trailing JSON bytes at {pos}");
+        return max_depth;
+      };
+      match bytes.get(pos) {
+        Some(&c) if c == close => {
+          pos += 1;
+          containers.pop();
+        }
+        Some(&b',') => {
+          pos += 1;
+          if close == b'}' {
+            parse_string(&mut pos);
+            assert_eq!(bytes.get(pos), Some(&b':'), "expected ':' after key at {pos}");
+            pos += 1;
+          }
+          break;
+        }
+        other => panic!("expected ',' or '{}' at {pos}, got {other:?}", char::from(close)),
+      }
+    }
+  }
+}
+
+fn build_nested_list(depth: usize, leaf: TemplateValue) -> TemplateValue {
+  let mut cur = leaf;
+  for _ in 0..depth {
+    cur = TemplateValue::List(vec![cur]);
+  }
+  cur
+}
+
+fn build_nested_map(depth: usize, leaf: TemplateValue) -> TemplateValue {
+  let mut cur = leaf;
+  for _ in 0..depth {
+    let mut m = HashMap::with_capacity(1);
+    m.insert("k".to_owned(), cur);
+    cur = TemplateValue::Map(m);
+  }
+  cur
+}
+
+#[test]
+fn to_json_string_respects_exact_depth_limit_for_lists_and_maps() {
+  let exact_list = build_nested_list(DEFAULT_MAX_JSON_DEPTH, TemplateValue::Int(42));
+  let exact_list_json = exact_list.to_json_string();
+  assert_eq!(exact_list_json, format!("{}42{}", "[".repeat(DEFAULT_MAX_JSON_DEPTH), "]".repeat(DEFAULT_MAX_JSON_DEPTH)));
+  assert_eq!(assert_valid_json(&exact_list_json), DEFAULT_MAX_JSON_DEPTH);
+  drop_template_value_iteratively(exact_list);
+
+  let over_list = build_nested_list(DEFAULT_MAX_JSON_DEPTH + 1, TemplateValue::Int(42));
+  let over_list_json = over_list.to_json_string();
+  assert_eq!(over_list_json, format!("{}null{}", "[".repeat(DEFAULT_MAX_JSON_DEPTH), "]".repeat(DEFAULT_MAX_JSON_DEPTH)));
+  assert_eq!(assert_valid_json(&over_list_json), DEFAULT_MAX_JSON_DEPTH);
+  drop_template_value_iteratively(over_list);
+
+  let exact_map = build_nested_map(DEFAULT_MAX_JSON_DEPTH, TemplateValue::String("ok".into()));
+  let exact_map_json = exact_map.to_json_string();
+  assert_eq!(exact_map_json, format!(r#"{}"ok"{}"#, r#"{"k":"#.repeat(DEFAULT_MAX_JSON_DEPTH), "}".repeat(DEFAULT_MAX_JSON_DEPTH)));
+  assert_eq!(assert_valid_json(&exact_map_json), DEFAULT_MAX_JSON_DEPTH);
+  drop_template_value_iteratively(exact_map);
+
+  let over_map = build_nested_map(DEFAULT_MAX_JSON_DEPTH + 1, TemplateValue::String("ok".into()));
+  let over_map_json = over_map.to_json_string();
+  assert_eq!(over_map_json, format!("{}null{}", r#"{"k":"#.repeat(DEFAULT_MAX_JSON_DEPTH), "}".repeat(DEFAULT_MAX_JSON_DEPTH)));
+  assert_eq!(assert_valid_json(&over_map_json), DEFAULT_MAX_JSON_DEPTH);
+  drop_template_value_iteratively(over_map);
+}
+
+#[test]
+fn to_json_string_handles_deeply_nested_dos_trees_without_stack_overflow() {
+  let handle = std::thread::Builder::new()
+    .name("json-depth-guard-test".to_owned())
+    .stack_size(256 * 1024)
+    .spawn(|| {
+      const DOS_DEPTH: usize = 10_000;
+
+      // 1. Deeply nested List chain.
+      let deep_list = build_nested_list(DOS_DEPTH, TemplateValue::Int(1));
+      let list_json = deep_list.to_json_string();
+      assert_eq!(list_json, format!("{}null{}", "[".repeat(DEFAULT_MAX_JSON_DEPTH), "]".repeat(DEFAULT_MAX_JSON_DEPTH)));
+      assert_eq!(assert_valid_json(&list_json), DEFAULT_MAX_JSON_DEPTH);
+      drop_template_value_iteratively(deep_list);
+
+      // 2. Deeply nested Map chain.
+      let deep_map = build_nested_map(DOS_DEPTH, TemplateValue::Bool(true));
+      let map_json = deep_map.to_json_string();
+      assert_eq!(map_json, format!("{}null{}", r#"{"k":"#.repeat(DEFAULT_MAX_JSON_DEPTH), "}".repeat(DEFAULT_MAX_JSON_DEPTH)));
+      assert_eq!(assert_valid_json(&map_json), DEFAULT_MAX_JSON_DEPTH);
+      drop_template_value_iteratively(deep_map);
+
+      // 3. Alternating Map/List chain with sibling entries before and after the deep child.
+      let mut mixed = TemplateValue::String("leaf".into());
+      for level in 0..5_000usize {
+        mixed = if level % 2 == 0 {
+          TemplateValue::List(vec![TemplateValue::Int(0), mixed, TemplateValue::Bool(true)])
+        } else {
+          let mut m = HashMap::with_capacity(3);
+          m.insert("a".to_owned(), TemplateValue::Int(1));
+          m.insert("b".to_owned(), mixed);
+          m.insert("c".to_owned(), TemplateValue::String("x".into()));
+          TemplateValue::Map(m)
+        };
+      }
+      let mixed_json = mixed.to_json_string();
+      assert_eq!(mixed_json, mixed.to_string());
+      assert_eq!(assert_valid_json(&mixed_json), DEFAULT_MAX_JSON_DEPTH);
+      assert!(mixed_json.contains("null"), "expected depth truncation to emit null");
+      drop_template_value_iteratively(mixed);
+
+      // 4. End-to-end template rendering path with deeply nested prop.
+      let tpl = compile("{@html data}");
+      let mut ctx = RenderContext::new();
+      ctx.limits.max_allocations = 1_000_000;
+      let mut p = HashMap::with_capacity(1);
+      p.insert("data".to_owned(), build_nested_list(DOS_DEPTH, TemplateValue::Int(7)));
+      let rendered = render_to_string(&tpl, &p, &ctx).unwrap();
+      assert_eq!(rendered, format!("{}null{}", "[".repeat(DEFAULT_MAX_JSON_DEPTH), "]".repeat(DEFAULT_MAX_JSON_DEPTH)));
+      assert_eq!(assert_valid_json(&rendered), DEFAULT_MAX_JSON_DEPTH);
+      for v in p.into_values() {
+        drop_template_value_iteratively(v);
+      }
+    })
+    .expect("spawn bounded-stack thread");
+
+  handle.join().expect("deep-nesting JSON test thread panicked");
+}
+
 #[tokio::test]
 async fn streams_nested_component_slots_directly_with_single_charge_budget() {
   let body_16k = "a".repeat(16 * 1024);
@@ -942,18 +1190,23 @@ async fn enforces_html5_raw_text_self_closing_xmp_noembed_noframes_plaintext_and
   let ctx = RenderContext::new();
   let p = props([("msg", TemplateValue::from("ok")), ("bad", TemplateValue::from("javascript:alert(1)")), ("doc", TemplateValue::from("<script>alert(1)</script>"))]);
 
-  // 1. Self-closing raw-text tags cannot close early in HTML5: without a closing tag they fail with Parse error.
-  for bad in ["line1\n<script src=\"app.js\" />", "line1\n<style/>", "line1\n<textarea />", "line1\n<title/>", "line1\n<xmp />", "line1\n<noembed />", "line1\n<noframes />"] {
+  // 1. Self-closing raw-text tags are rejected at compile time because HTML5 forbids self-closing raw-text elements.
+  for bad in ["line1\n<script src=\"app.js\" />", "line1\n<style/>", "line1\n<textarea />", "line1\n<title/>", "line1\n<xmp />", "line1\n<noembed />", "line1\n<noframes />", "line1\n<plaintext />"] {
     let err = TemplateCompiler::new().compile(bad).unwrap_err();
     assert!(
-      matches!(err, TemplateError::Parse { ref message, span } if span.line == 2 && message.contains("unclosed") && message.contains("raw-text element")),
-      "expected unclosed raw-text Parse error for `{bad}`, got {err:?}",
+      matches!(err, TemplateError::Parse { ref message, span } if span.line == 2 && message.contains("HTML5 forbids self-closing") && message.contains("closing tag")),
+      "expected self-closing raw-text Parse error for `{bad}`, got {err:?}",
     );
   }
 
-  // 2. Self-closing raw-text start tag followed by raw body and real close tag compiles verbatim without evaluating `{msg}`.
+  // 2. Self-closing raw-text start tag is rejected even when a matching close tag appears later; paired tags scan verbatim.
   let self_close_body = "<script/>const x = { msg };</script><p>{msg}</p>";
-  assert_eq!(render_all_modes(&compile(self_close_body), &p, &ctx).await, "<script/>const x = { msg };</script><p>ok</p>");
+  assert!(matches!(
+    TemplateCompiler::new().compile(self_close_body),
+    Err(TemplateError::Parse { ref message, span }) if span.line == 1 && span.column == 1 && message.contains("HTML5 forbids self-closing `<script>`")
+  ));
+  let paired_script = "<script src=\"app.js\"></script><p>{msg}</p>";
+  assert_eq!(render_all_modes(&compile(paired_script), &p, &ctx).await, "<script src=\"app.js\"></script><p>ok</p>");
 
   // 3. `xmp`, `noembed`, and `noframes` scan verbatim (case-insensitive) until matching close tags.
   let legacy_raw = "<xmp><div {bad}>raw</div></XMP><noembed>{missing()} <!--</noembed><NoFrames><a {bad}></NOFRAMES><p>{msg}</p>";
@@ -970,6 +1223,47 @@ async fn enforces_html5_raw_text_self_closing_xmp_noembed_noframes_plaintext_and
   // 5. `iframe` and `noscript` stay on normal start-tag attribute scanning so `src`/`srcdoc`/`href` are sanitized.
   let safe_html = render_all_modes(&compile("<iframe src={bad} srcdoc={doc}></iframe><noscript><a href={bad}>x</a></noscript>"), &p, &ctx).await;
   assert_eq!(safe_html, "<iframe src=\"about:blank\"></iframe><noscript><a href=\"about:blank\">x</a></noscript>");
+}
+
+#[tokio::test]
+async fn rejects_self_closing_raw_text_tags_with_accurate_spans() {
+  let cases = [
+    ("<script />", "script", 1, 1),
+    ("<script/>", "script", 1, 1),
+    ("<script src=\"https://example.com/app.js\" />", "script", 1, 1),
+    ("<SCRIPT/>", "SCRIPT", 1, 1),
+    ("<style />", "style", 1, 1),
+    ("<STYLE media=\"screen\" />", "STYLE", 1, 1),
+    ("<textarea rows=\"2\" />", "textarea", 1, 1),
+    ("<TextArea disabled/>", "TextArea", 1, 1),
+    ("<title />", "title", 1, 1),
+    ("<Title />", "Title", 1, 1),
+    ("<div>\n  <script src=\"app.js\" />\n</div>", "script", 2, 3),
+    ("line1\nline2\n    <STYLE />", "STYLE", 3, 5),
+    ("<p>ok</p>\n\t<textarea rows=\"2\"\n\t  cols=\"10\" />", "textarea", 2, 2),
+    ("<!DOCTYPE html>\n<html>\n  <head><Title /></head>\n</html>", "Title", 3, 9),
+  ];
+  for (src, tag, expected_line, expected_col) in cases {
+    let err = TemplateCompiler::new().compile(src).unwrap_err();
+    assert!(
+      matches!(
+        err,
+        TemplateError::Parse { ref message, span }
+          if span.line == expected_line
+            && span.column == expected_col
+            && message.contains("HTML5 forbids self-closing")
+            && message.contains(&format!("<{tag}>"))
+            && message.contains(&format!("</{tag}>"))
+      ),
+      "expected self-closing Parse error at {expected_line}:{expected_col} for `{src}`, got {err:?}",
+    );
+  }
+
+  // Paired raw-text elements (including `/` inside quoted attribute values) compile and keep following text escaped.
+  let ctx = RenderContext::new();
+  let p = props([("msg", TemplateValue::from("<img src=x onerror=alert(1)>"))]);
+  let paired = "<script src=\"https://example.com/app.js\"></script><textarea>{not_expr}</textarea><p>{msg}</p>";
+  assert_eq!(render_all_modes(&compile(paired), &p, &ctx).await, "<script src=\"https://example.com/app.js\"></script><textarea>{not_expr}</textarea><p>&lt;img src=x onerror=alert(1)&gt;</p>");
 }
 
 #[tokio::test]
@@ -1093,4 +1387,132 @@ async fn borrowed_frontmatter_locals_shadowing_chaining_and_budget() {
   assert_eq!(render_to_string(&owned_tpl, &chained_props, &owned_ctx).unwrap(), format!("{big}!"));
   owned_ctx.limits.max_allocations = expected_len * 3 - 1;
   assert!(matches!(render_to_string(&owned_tpl, &chained_props, &owned_ctx), Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { .. }, .. })));
+}
+
+#[tokio::test]
+async fn evaluates_arithmetic_operators_precedence_associativity_and_unary_negation() {
+  let hosts = HostRegistry::new();
+  let env = props([
+    ("price", TemplateValue::Int(25)),
+    ("qty", TemplateValue::Int(4)),
+    ("discount", TemplateValue::Int(10)),
+    ("offset", TemplateValue::Int(7)),
+    ("a", TemplateValue::Int(6)),
+    ("b", TemplateValue::Int(3)),
+    ("half", TemplateValue::Float(2.5)),
+    ("obj", TemplateValue::Map(props([("val", TemplateValue::Int(9))]))),
+    ("arr", TemplateValue::List(vec![TemplateValue::Int(1), TemplateValue::Int(12)])),
+  ]);
+  let mut budget = VmBudget::new(VmLimits::default());
+
+  // Precedence: *, /, % bind tighter than +, -, which bind tighter than comparisons and logical ops.
+  assert_eq!(eval_expression("2 + 3 * 4", &env, &hosts, &mut budget).unwrap(), TemplateValue::Int(14));
+  assert_eq!(eval_expression("10 - 2 * 3 + 8 / 2", &env, &hosts, &mut budget).unwrap(), TemplateValue::Int(8));
+  assert_eq!(eval_expression("price * qty - discount", &env, &hosts, &mut budget).unwrap(), TemplateValue::Int(90));
+  assert_eq!(eval_expression("qty % 2 == 0 && offset % 2 == 1", &env, &hosts, &mut budget).unwrap(), TemplateValue::Bool(true));
+  assert_eq!(eval_expression("a * b > price - offset", &env, &hosts, &mut budget).unwrap(), TemplateValue::Bool(false));
+
+  // Left-to-right associativity for -, +, *, /, %.
+  assert_eq!(eval_expression("10 - 3 - 2", &env, &hosts, &mut budget).unwrap(), TemplateValue::Int(5));
+  assert_eq!(eval_expression("10 - 3 + 2", &env, &hosts, &mut budget).unwrap(), TemplateValue::Int(9));
+  assert_eq!(eval_expression("24 / 6 / 2", &env, &hosts, &mut budget).unwrap(), TemplateValue::Int(2));
+  assert_eq!(eval_expression("12 / 3 * 2", &env, &hosts, &mut budget).unwrap(), TemplateValue::Int(8));
+  assert_eq!(eval_expression("17 % 10 % 4", &env, &hosts, &mut budget).unwrap(), TemplateValue::Int(3));
+
+  // Mixed Int/Float promotion.
+  assert_eq!(eval_expression("a - half", &env, &hosts, &mut budget).unwrap(), TemplateValue::Float(3.5));
+  assert_eq!(eval_expression("qty * half", &env, &hosts, &mut budget).unwrap(), TemplateValue::Float(10.0));
+  assert_eq!(eval_expression("offset / 2.0", &env, &hosts, &mut budget).unwrap(), TemplateValue::Float(3.5));
+  assert_eq!(eval_expression("5.5 % 2", &env, &hosts, &mut budget).unwrap(), TemplateValue::Float(1.5));
+
+  // Unary negation for variables, grouped expressions, fields, indices, double negation, floats, and i64::MIN literal.
+  assert_eq!(eval_expression("-offset", &env, &hosts, &mut budget).unwrap(), TemplateValue::Int(-7));
+  assert_eq!(eval_expression("-(a + b)", &env, &hosts, &mut budget).unwrap(), TemplateValue::Int(-9));
+  assert_eq!(eval_expression("-obj.val", &env, &hosts, &mut budget).unwrap(), TemplateValue::Int(-9));
+  assert_eq!(eval_expression("-arr[1]", &env, &hosts, &mut budget).unwrap(), TemplateValue::Int(-12));
+  assert_eq!(eval_expression("--offset", &env, &hosts, &mut budget).unwrap(), TemplateValue::Int(7));
+  assert_eq!(eval_expression("-half", &env, &hosts, &mut budget).unwrap(), TemplateValue::Float(-2.5));
+  assert_eq!(eval_expression("a - -b", &env, &hosts, &mut budget).unwrap(), TemplateValue::Int(9));
+  assert_eq!(eval_expression("a * -b", &env, &hosts, &mut budget).unwrap(), TemplateValue::Int(-18));
+  assert_eq!(eval_expression("-9223372036854775808", &env, &hosts, &mut budget).unwrap(), TemplateValue::Int(i64::MIN));
+
+  // End-to-end template rendering + postcard roundtrip for all new AST variants.
+  let tpl_src = "---\nconst net = price * qty - discount;\nconst neg = -offset;\n---\n<p>{net}|{neg}|{-(a + b)}|{#if net % 10 == 0}even{/if}</p>";
+  let tpl = compile(tpl_src);
+  assert_eq!(CompiledTemplate::from_postcard(&tpl.to_postcard().unwrap()).unwrap(), tpl);
+  assert_eq!(render_all_modes(&tpl, &env, &RenderContext::new()).await, "<p>90|-7|-9|even</p>");
+
+  // Depth limit enforcement for Expr::Neg at compile time and during postcard validation.
+  let mut shallow = VmBudget::new(VmLimits { max_depth: 3, ..VmLimits::default() });
+  assert!(matches!(eval_expression("----offset", &env, &hosts, &mut shallow), Err(TemplateError::Vm { kind: VmErrorKind::DepthExceeded { limit: 3 }, .. })));
+
+  let mut deep_neg = Expr::Var("offset".into());
+  for _ in 0..8 {
+    deep_neg = Expr::Neg(Box::new(deep_neg));
+  }
+  let mut deep_tpl = compile("");
+  deep_tpl.ops = vec![IrOp::TextExpr { expr: deep_neg, span: SourceSpan::default(), context: EscapeContext::Text }];
+  let bytes = deep_tpl.to_postcard().unwrap();
+  let tight = VmLimits { max_depth: 4, ..VmLimits::default() };
+  assert!(matches!(CompiledTemplate::from_postcard_with_limits(&bytes, &tight), Err(TemplateError::Vm { kind: VmErrorKind::DepthExceeded { limit: 4 }, .. })));
+}
+
+#[test]
+fn rejects_arithmetic_overflow_zero_division_and_type_mismatches_with_vm_errors() {
+  let hosts = HostRegistry::new();
+  let env = props([
+    ("min_i", TemplateValue::Int(i64::MIN)),
+    ("max_i", TemplateValue::Int(i64::MAX)),
+    ("neg_one", TemplateValue::Int(-1)),
+    ("zero_i", TemplateValue::Int(0)),
+    ("zero_f", TemplateValue::Float(0.0)),
+    ("s", TemplateValue::from("text")),
+    ("flag", TemplateValue::Bool(true)),
+  ]);
+
+  // Checked overflow and division/modulo by zero must return TemplateError::Vm without panicking.
+  for expr in [
+    "-min_i", "--9223372036854775808", "max_i + 1", "min_i - 1", "max_i * 2", "10 / 0", "10 / zero_i", "10 % 0", "10 % zero_i", "10.0 / 0.0", "10 / zero_f", "10.0 / zero_i", "10.0 % 0.0",
+    "10 % zero_f", "10.0 % zero_i", "min_i / -1", "min_i / neg_one", "min_i % -1", "min_i % neg_one",
+  ] {
+    let mut budget = VmBudget::new(VmLimits::default());
+    let err = eval_expression(expr, &env, &hosts, &mut budget).unwrap_err();
+    assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::ArithmeticError(_), .. }), "expected ArithmeticError for `{expr}`, got {err:?}");
+  }
+
+  // Non-numeric operands return TypeMismatch.
+  for expr in ["-s", "-flag", "s - 1", "flag * 2", "s / 2", "s % 2"] {
+    let mut budget = VmBudget::new(VmLimits::default());
+    let err = eval_expression(expr, &env, &hosts, &mut budget).unwrap_err();
+    assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::TypeMismatch(_), .. }), "expected TypeMismatch for `{expr}`, got {err:?}");
+  }
+}
+
+#[test]
+fn reports_exact_subslice_parse_error_spans_across_frontmatter_directives_props_and_multiline_exprs() {
+  let cases: &[(&str, &str)] = &[
+    ("frontmatter binding", "---\nconst x = a + $;\n---\n<p>{x}</p>"),
+    ("indented frontmatter with BOM and CRLF", "\u{FEFF}---\r\n  let total =   price * $;\r\n---\r\n<p>{total}</p>"),
+    ("@html with leading spaces", "<div>\n  {  @html   foo + $ }\n</div>"),
+    ("#if condition", "<p>\n  {#if   a + $}ok{/if}\n</p>"),
+    (":else if condition", "<p>\n  {#if ok}a\n  {:else if   b * $}b{/if}\n</p>"),
+    ("start-tag :else if condition", "<div\n  {#if ok}class=\"a\"{:else if  b + $}class=\"b\"{/if}></div>"),
+    ("#each iterable", "<ul>\n  {#each   items + $ as it}<li>{it}</li>{/each}\n</ul>"),
+    ("component prop single-line", "<Card\n  count={   a + $ } />"),
+    ("component prop multi-line", "<Card\n  count={\n    a +\n      $\n  } />"),
+    ("multi-line text expression", "<p>{\n  a +\n    b *\n      $\n}</p>"),
+    ("multi-line text expression starting on first line", "<p>{ a +\n  b -\n  $ }</p>"),
+  ];
+
+  for &(label, src) in cases {
+    let expected_off = src.find('$').expect("test case must contain `$` marker");
+    let expected = SourceSpan::from_offset(src, expected_off);
+    let err = TemplateCompiler::new().compile(src).unwrap_err();
+    assert!(
+      matches!(err, TemplateError::Parse { span, .. } if span == expected),
+      "case `{label}`: expected Parse error at {expected:?} (line {}, col {}), got {err:?}",
+      expected.line,
+      expected.column
+    );
+  }
 }

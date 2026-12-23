@@ -11,7 +11,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use cordis_core::codec::encode_postcard;
+use cordis_integrity::codec::encode_postcard;
 use cordis_integrity::{Blake3Hash, Blake3Hasher};
 use cordis_ssr::{
   Html, HtmlStream, PageInfo, RenderHead, RenderOptions, SsrError, find_raw_tag_close, fragment, h, is_event_handler_attr, is_srcdoc_attr, is_srcset_attr, is_url_attr, is_void_tag, raw,
@@ -107,6 +107,10 @@ pub enum BinOp {
   Gt,
   Ge,
   Add,
+  Sub,
+  Mul,
+  Div,
+  Mod,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -116,6 +120,7 @@ pub enum Expr {
   Field(Box<Expr>, String),
   Index(Box<Expr>, Box<Expr>),
   Not(Box<Expr>),
+  Neg(Box<Expr>),
   Binary { op: BinOp, left: Box<Expr>, right: Box<Expr> },
   Ternary { cond: Box<Expr>, then_expr: Box<Expr>, else_expr: Box<Expr> },
   Call { name: String, args: Vec<Expr> },
@@ -167,14 +172,19 @@ pub fn compile_frontmatter(src: &str, limits: &VmLimits) -> Result<Frontmatter, 
 fn compile_frontmatter_with_base(src: &str, base: SourceSpan, limits: &VmLimits) -> Result<Frontmatter, TemplateError> {
   let (mut fm, mut off, mut line_num) = (Frontmatter::default(), base.offset, base.line);
   for line in src.split_inclusive('\n') {
-    let sp = SourceSpan::new(line_num, 1, off);
+    let line_off = off;
+    let cur_line = line_num;
+    let col_base = if cur_line == base.line { base.column } else { 1 };
     off += line.len();
     line_num += 1;
-    let trimmed = strip_inline_comment(line).trim();
+    let no_comment = strip_inline_comment(line);
+    let lead_ws = no_comment.len() - no_comment.trim_start().len();
+    let trimmed = no_comment[lead_ws..].trim_end();
     if trimmed.is_empty() {
       continue;
     }
-    let mut p = ExprParser { s: trimmed.strip_suffix(';').unwrap_or(trimmed).trim(), i: 0, base: sp, depth: 0, max_depth: limits.max_depth };
+    let sp = SourceSpan::new(cur_line, col_base + lead_ws, line_off + lead_ws);
+    let mut p = ExprParser { s: trimmed.strip_suffix(';').unwrap_or(trimmed).trim_end(), i: 0, base: sp, depth: 0, max_depth: limits.max_depth };
     if p.eat_kw("import") {
       p.ws();
       let name = p.take_ident().filter(|_| p.eat_kw("from")).ok_or_else(|| TemplateError::parse("expected `import Name from \"./path\"`", sp))?.to_owned();
@@ -188,7 +198,9 @@ fn compile_frontmatter_with_base(src: &str, base: SourceSpan, limits: &VmLimits)
     } else if p.eat_kw("const") || p.eat_kw("let") {
       p.ws();
       let name = p.take_ident().filter(|_| p.eat("=")).ok_or_else(|| TemplateError::parse("expected `const name = expr`", sp))?.to_owned();
-      fm.bindings.push((name, compile_expression(&p.s[p.i..], sp, limits)?, sp));
+      p.ws();
+      let expr_sp = p.span();
+      fm.bindings.push((name, compile_expression(&p.s[p.i..], expr_sp, limits)?, expr_sp));
     } else {
       return Err(TemplateError::parse(format!("unsupported frontmatter statement `{}`", p.s), sp));
     }
@@ -205,7 +217,19 @@ struct ExprParser<'a> {
 }
 impl<'a> ExprParser<'a> {
   fn span(&self) -> SourceSpan {
-    SourceSpan::new(self.base.line, self.base.column + self.i, self.base.offset + self.i)
+    let prefix = &self.s.as_bytes()[..self.i];
+    let (mut newlines, mut last_nl) = (0usize, None);
+    for (idx, &b) in prefix.iter().enumerate() {
+      if b == b'\n' {
+        newlines += 1;
+        last_nl = Some(idx);
+      }
+    }
+    let (line, col) = match last_nl {
+      Some(nl) => (self.base.line + newlines, self.i - nl),
+      None => (self.base.line, self.base.column + self.i),
+    };
+    SourceSpan::new(line, col, self.base.offset + self.i)
   }
   fn ws(&mut self) {
     self.i += self.s[self.i..].bytes().take_while(u8::is_ascii_whitespace).count();
@@ -248,7 +272,23 @@ impl<'a> ExprParser<'a> {
   }
   fn parse_bin(&mut self, min_prec: u8) -> Result<Expr, TemplateError> {
     use BinOp::*;
-    let ops = [("||", Or, 1), ("&&", And, 2), ("===", Eq, 3), ("==", Eq, 3), ("!==", Ne, 3), ("!=", Ne, 3), ("<=", Le, 4), (">=", Ge, 4), ("<", Lt, 4), (">", Gt, 4), ("+", Add, 5)];
+    let ops = [
+      ("||", Or, 1),
+      ("&&", And, 2),
+      ("===", Eq, 3),
+      ("==", Eq, 3),
+      ("!==", Ne, 3),
+      ("!=", Ne, 3),
+      ("<=", Le, 4),
+      (">=", Ge, 4),
+      ("<", Lt, 4),
+      (">", Gt, 4),
+      ("+", Add, 5),
+      ("-", Sub, 5),
+      ("*", Mul, 6),
+      ("/", Div, 6),
+      ("%", Mod, 6),
+    ];
     let mut left = self.parse_unary()?;
     let saved_depth = self.depth;
     loop {
@@ -276,6 +316,11 @@ impl<'a> ExprParser<'a> {
   fn parse_unary(&mut self) -> Result<Expr, TemplateError> {
     if self.eat("!") {
       return Ok(Expr::Not(Box::new(self.dive(Self::parse_unary)?)));
+    }
+    self.ws();
+    if self.s.as_bytes().get(self.i) == Some(&b'-') && !self.s.as_bytes().get(self.i + 1).is_some_and(u8::is_ascii_digit) {
+      self.i += 1;
+      return Ok(Expr::Neg(Box::new(self.dive(Self::parse_unary)?)));
     }
     let mut expr = self.parse_primary()?;
     let saved_depth = self.depth;
@@ -686,6 +731,15 @@ where
       }
     }
     Expr::Not(inner) => Ok(EvalVal::Owned(TemplateValue::Bool(!eval_expr_val(inner, env, frames, hosts, budget, sp)?.is_truthy()))),
+    Expr::Neg(inner) => {
+      let v = eval_expr_val(inner, env, frames, hosts, budget, sp)?;
+      let res = match v.as_ref() {
+        TemplateValue::Int(n) => n.checked_neg().map(TemplateValue::Int).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer negation overflow".into()), sp))?,
+        TemplateValue::Float(f) => TemplateValue::Float(-*f),
+        other => return Err(TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot negate {}", other.type_name())), sp)),
+      };
+      Ok(EvalVal::Owned(res))
+    }
     Expr::Ternary { cond, then_expr, else_expr } => eval_expr_val(if eval_expr_val(cond, env, frames, hosts, budget, sp)?.is_truthy() { then_expr } else { else_expr }, env, frames, hosts, budget, sp),
     Expr::Binary { op: BinOp::Or, left, right } => {
       let l = eval_expr_val(left, env, frames, hosts, budget, sp)?;
@@ -727,7 +781,9 @@ where
           })
         }
         BinOp::Add => match (l.as_ref(), r.as_ref()) {
-          (TemplateValue::Int(a), TemplateValue::Int(b)) => TemplateValue::Int(a.wrapping_add(*b)),
+          (TemplateValue::Int(a), TemplateValue::Int(b)) => {
+            a.checked_add(*b).map(TemplateValue::Int).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer addition overflow".into()), sp))?
+          }
           (a, b) if matches!(a, TemplateValue::String(_)) || matches!(b, TemplateValue::String(_)) => {
             let rem_now = budget.remaining_alloc();
             let pre = a.alloc_weight_capped(rem_now).saturating_add(b.alloc_weight_capped(rem_now));
@@ -742,6 +798,54 @@ where
             .zip(as_f(r.as_ref()))
             .map(|(x, y)| TemplateValue::Float(x + y))
             .ok_or_else(|| TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot add {} and {}", l.as_ref().type_name(), r.as_ref().type_name())), sp))?,
+        },
+        BinOp::Sub => match (l.as_ref(), r.as_ref()) {
+          (TemplateValue::Int(a), TemplateValue::Int(b)) => {
+            a.checked_sub(*b).map(TemplateValue::Int).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer subtraction overflow".into()), sp))?
+          }
+          _ => as_f(l.as_ref())
+            .zip(as_f(r.as_ref()))
+            .map(|(x, y)| TemplateValue::Float(x - y))
+            .ok_or_else(|| TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot subtract {} and {}", l.as_ref().type_name(), r.as_ref().type_name())), sp))?,
+        },
+        BinOp::Mul => match (l.as_ref(), r.as_ref()) {
+          (TemplateValue::Int(a), TemplateValue::Int(b)) => {
+            a.checked_mul(*b).map(TemplateValue::Int).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer multiplication overflow".into()), sp))?
+          }
+          _ => as_f(l.as_ref())
+            .zip(as_f(r.as_ref()))
+            .map(|(x, y)| TemplateValue::Float(x * y))
+            .ok_or_else(|| TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot multiply {} and {}", l.as_ref().type_name(), r.as_ref().type_name())), sp))?,
+        },
+        BinOp::Div => match (l.as_ref(), r.as_ref()) {
+          (TemplateValue::Int(_), TemplateValue::Int(0)) => return Err(TemplateError::vm(VmErrorKind::ArithmeticError("division by zero".into()), sp)),
+          (TemplateValue::Int(a), TemplateValue::Int(b)) => {
+            a.checked_div(*b).map(TemplateValue::Int).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer division overflow".into()), sp))?
+          }
+          _ => {
+            let (x, y) = as_f(l.as_ref())
+              .zip(as_f(r.as_ref()))
+              .ok_or_else(|| TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot divide {} and {}", l.as_ref().type_name(), r.as_ref().type_name())), sp))?;
+            if y == 0.0 {
+              return Err(TemplateError::vm(VmErrorKind::ArithmeticError("division by zero".into()), sp));
+            }
+            TemplateValue::Float(x / y)
+          }
+        },
+        BinOp::Mod => match (l.as_ref(), r.as_ref()) {
+          (TemplateValue::Int(_), TemplateValue::Int(0)) => return Err(TemplateError::vm(VmErrorKind::ArithmeticError("modulo by zero".into()), sp)),
+          (TemplateValue::Int(a), TemplateValue::Int(b)) => {
+            a.checked_rem(*b).map(TemplateValue::Int).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer modulo overflow".into()), sp))?
+          }
+          _ => {
+            let (x, y) = as_f(l.as_ref())
+              .zip(as_f(r.as_ref()))
+              .ok_or_else(|| TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot compute modulo of {} and {}", l.as_ref().type_name(), r.as_ref().type_name())), sp))?;
+            if y == 0.0 {
+              return Err(TemplateError::vm(VmErrorKind::ArithmeticError("modulo by zero".into()), sp));
+            }
+            TemplateValue::Float(x % y)
+          }
         },
         BinOp::Or | BinOp::And => unreachable!(),
       };
@@ -939,7 +1043,7 @@ fn validate_expr_iterative(root: &Expr, max_depth: usize, nodes: &mut usize, max
     }
     match expr {
       Expr::Literal(_) | Expr::Var(_) => {}
-      Expr::Field(base, _) | Expr::Not(base) => stack.push((base, depth + 1)),
+      Expr::Field(base, _) | Expr::Not(base) | Expr::Neg(base) => stack.push((base, depth + 1)),
       Expr::Index(a, b) | Expr::Binary { left: a, right: b, .. } => {
         stack.push((a, depth + 1));
         stack.push((b, depth + 1));
@@ -1182,17 +1286,23 @@ impl<'a> Scanner<'a> {
   fn scan_brace_op(&mut self, text_ctx: EscapeContext) -> Result<IrOp, TemplateError> {
     let open = self.i;
     let (raw, sp) = self.read_braced()?;
-    let t = raw.trim();
-    if let Some(e) = strip_kw(t, "@html") {
-      Ok(IrOp::RawExpr { expr: compile_expression(e, sp, self.limits)?, span: sp })
-    } else if let Some(c) = strip_kw(t, "#if") {
-      self.dive(open, |s| s.scan_if(c, sp, open, BlockMode::Content(text_ctx)))
-    } else if let Some(e) = strip_kw(t, "#each") {
-      self.dive(open, |s| s.scan_each(e, sp, open, BlockMode::Content(text_ctx)))
+    let lead = raw.len() - raw.trim_start().len();
+    let t = raw[lead..].trim_end();
+    let t_off = sp.offset + lead;
+    if let Some((e, rel)) = strip_kw_rel(t, "@html") {
+      let esp = self.sp(t_off + rel);
+      Ok(IrOp::RawExpr { expr: compile_expression(e, esp, self.limits)?, span: esp })
+    } else if let Some((c, rel)) = strip_kw_rel(t, "#if") {
+      let csp = self.sp(t_off + rel);
+      self.dive(open, |s| s.scan_if(c, csp, open, BlockMode::Content(text_ctx)))
+    } else if let Some((e, rel)) = strip_kw_rel(t, "#each") {
+      let esp = self.sp(t_off + rel);
+      self.dive(open, |s| s.scan_each(e, esp, open, BlockMode::Content(text_ctx)))
     } else if matches!(t, ":else" | "/if" | "/each") || t.starts_with(":else ") {
-      Err(TemplateError::parse(format!("unexpected block directive `{{{t}}}`"), sp))
+      Err(TemplateError::parse(format!("unexpected block directive `{{{t}}}`"), self.sp(t_off)))
     } else {
-      Ok(IrOp::TextExpr { expr: compile_expression(t, sp, self.limits)?, span: sp, context: text_ctx })
+      let esp = self.sp(t_off);
+      Ok(IrOp::TextExpr { expr: compile_expression(t, esp, self.limits)?, span: esp, context: text_ctx })
     }
   }
   fn scan_markup_or_comment(&mut self, lit: &mut String) -> Result<(), TemplateError> {
@@ -1228,7 +1338,10 @@ impl<'a> Scanner<'a> {
       return Ok(false);
     }
     let open = self.i;
-    let (_, after, _) = scan_tag_open(after_lt).ok_or_else(|| TemplateError::parse(format!("unclosed `<{tag}>`"), self.sp(open)))?;
+    let (_, after, self_closing) = scan_tag_open(after_lt).ok_or_else(|| TemplateError::parse(format!("unclosed `<{tag}>`"), self.sp(open)))?;
+    if self_closing {
+      return Err(TemplateError::parse(format!("HTML5 forbids self-closing `<{tag}>`; use an explicit `</{tag}>` closing tag"), self.sp(open)));
+    }
     if tag.eq_ignore_ascii_case("plaintext") {
       lit.push_str(&self.src[open..self.end]);
       self.i = self.end;
@@ -1439,12 +1552,16 @@ impl<'a> Scanner<'a> {
   fn scan_html_attr_brace(&mut self) -> Result<IrOp, TemplateError> {
     let open = self.i;
     let (raw, sp) = self.read_braced()?;
-    let t = raw.trim();
+    let lead = raw.len() - raw.trim_start().len();
+    let t = raw[lead..].trim_end();
+    let t_off = sp.offset + lead;
     let mode = BlockMode::HtmlAttrs;
-    if let Some(c) = strip_kw(t, "#if") {
-      self.dive(open, |s| s.scan_if(c, sp, open, mode))
-    } else if let Some(e) = strip_kw(t, "#each") {
-      self.dive(open, |s| s.scan_each(e, sp, open, mode))
+    if let Some((c, rel)) = strip_kw_rel(t, "#if") {
+      let csp = self.sp(t_off + rel);
+      self.dive(open, |s| s.scan_if(c, csp, open, mode))
+    } else if let Some((e, rel)) = strip_kw_rel(t, "#each") {
+      let esp = self.sp(t_off + rel);
+      self.dive(open, |s| s.scan_each(e, esp, open, mode))
     } else if strip_kw(t, "@html").is_some() {
       Err(TemplateError::parse("raw `{@html ...}` expression is not allowed in HTML start-tag attribute position", sp))
     } else if matches!(t, ":else" | "/if" | "/each") || strip_kw(t, ":else").is_some() {
@@ -1457,14 +1574,20 @@ impl<'a> Scanner<'a> {
     let mut branches = vec![(compile_expression(cond_src, sp, self.limits)?, sp, self.scan_block_body(mode, &[":else if", ":else", "/if"])?)];
     while self.i < self.end {
       let (tag, tsp) = self.read_braced()?;
-      match tag.trim() {
+      let lead = tag.len() - tag.trim_start().len();
+      let trimmed = tag[lead..].trim_end();
+      let t_off = tsp.offset + lead;
+      match trimmed {
         "/if" => return Ok(IrOp::Conditional { branches, else_ops: Vec::new() }),
         ":else" => return Ok(IrOp::Conditional { branches, else_ops: self.scan_else("/if", open, mode)? }),
-        t if strip_kw(t, ":else if").is_some() => {
-          let nc = strip_kw(t, ":else if").unwrap();
-          branches.push((compile_expression(nc, tsp, self.limits)?, tsp, self.scan_block_body(mode, &[":else if", ":else", "/if"])?));
+        t => {
+          if let Some((nc, rel)) = strip_kw_rel(t, ":else if") {
+            let nc_sp = self.sp(t_off + rel);
+            branches.push((compile_expression(nc, nc_sp, self.limits)?, nc_sp, self.scan_block_body(mode, &[":else if", ":else", "/if"])?));
+          } else {
+            return Err(TemplateError::parse(format!("expected `{{/if}}`, got `{{{t}}}`"), tsp));
+          }
         }
-        t => return Err(TemplateError::parse(format!("expected `{{/if}}`, got `{{{t}}}`"), tsp)),
       }
     }
     Err(TemplateError::parse("unclosed `{#if}` block", self.sp(open)))
@@ -1475,7 +1598,10 @@ impl<'a> Scanner<'a> {
     if item.is_empty() {
       return Err(TemplateError::parse("missing loop item variable name", sp));
     }
-    let iterable = compile_expression(iter_src.trim(), sp, self.limits)?;
+    let iter_lead = iter_src.len() - iter_src.trim_start().len();
+    let iter_trimmed = iter_src[iter_lead..].trim_end();
+    let iter_sp = self.sp(sp.offset + iter_lead);
+    let iterable = compile_expression(iter_trimmed, iter_sp, self.limits)?;
     let mut body = self.scan_block_body(mode, &[":else", "/each"])?;
     if matches!(mode, BlockMode::HtmlAttrs) && !body.is_empty() {
       let has_lead_ws = matches!(body.first(), Some(IrOp::StaticHtml(s)) if s.starts_with(|c: char| c.is_ascii_whitespace()));
@@ -1496,7 +1622,7 @@ impl<'a> Scanner<'a> {
       ":else" => self.scan_else("/each", open, mode)?,
       other => return Err(TemplateError::parse(format!("expected `{{/each}}`, got `{{{other}}}`"), tsp)),
     };
-    Ok(IrOp::Loop { iterable, item, index, span: sp, body, else_ops })
+    Ok(IrOp::Loop { iterable, item, index, span: iter_sp, body, else_ops })
   }
   fn try_scan_tag(&mut self, extract_slot_prop: bool) -> Result<Option<(IrOp, Option<String>)>, TemplateError> {
     let rest = self.rest();
@@ -1558,8 +1684,10 @@ impl<'a> Scanner<'a> {
         ComponentAttrVal::Bool => PropArg::Static(TemplateValue::Bool(true)),
         ComponentAttrVal::Quoted(s) | ComponentAttrVal::Unquoted(s) => PropArg::Static(TemplateValue::String(s.to_owned())),
         ComponentAttrVal::Expr { src: expr_src, offset } => {
-          let esp = self.sp(offset);
-          PropArg::Expr { expr: compile_expression(expr_src.trim(), esp, self.limits)?, span: esp }
+          let lead = expr_src.len() - expr_src.trim_start().len();
+          let trimmed = expr_src[lead..].trim_end();
+          let esp = self.sp(offset + lead);
+          PropArg::Expr { expr: compile_expression(trimmed, esp, self.limits)?, span: esp }
         }
       };
       props.push((k.to_owned(), value));
@@ -1912,7 +2040,13 @@ fn scan_component_attr<'a>(header: &'a str, mut p: usize, base_off: usize, sp: i
 }
 
 fn strip_kw<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
-  s.strip_prefix(kw).filter(|r| r.is_empty() || r.starts_with(|c: char| c.is_ascii_whitespace() || c == '}')).map(str::trim)
+  strip_kw_rel(s, kw).map(|(rest, _)| rest)
+}
+
+fn strip_kw_rel<'a>(s: &'a str, kw: &str) -> Option<(&'a str, usize)> {
+  let after = s.strip_prefix(kw).filter(|r| r.is_empty() || r.starts_with(|c: char| c.is_ascii_whitespace() || c == '}'))?;
+  let ws = after.len() - after.trim_start().len();
+  Some((after[ws..].trim_end(), kw.len() + ws))
 }
 
 fn find_closing_brace(text: &str) -> Option<usize> {

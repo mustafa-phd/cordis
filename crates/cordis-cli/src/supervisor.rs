@@ -5,7 +5,7 @@ pub mod ipc {
   use std::collections::{BTreeMap, VecDeque};
   use std::fmt;
 
-  use cordis_core::codec::{decode_postcard, encode_postcard};
+  use cordis_integrity::codec::{decode_postcard, encode_postcard};
   use serde::{Deserialize, Serialize};
 
   use crate::config::{DaemonConfig, EXIT_CODE_FATAL, EXIT_CODE_RELOAD, SignalKind, WorkerConfig};
@@ -124,7 +124,7 @@ pub mod ipc {
 
   #[cfg(not(target_arch = "wasm32"))]
   pub mod async_io {
-    use cordis_core::codec::decode_postcard;
+    use cordis_integrity::codec::decode_postcard;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
     use super::{FRAME_HEADER_LEN, IpcError, IpcMessage, check_len, encode_frame};

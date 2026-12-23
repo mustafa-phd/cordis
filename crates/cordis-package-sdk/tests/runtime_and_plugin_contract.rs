@@ -256,3 +256,278 @@ fn cordis_plugin_defaults_apply_helper_and_macros_work_end_to_end() {
   // Function-based plugin! macro expansion behaves identically.
   fn_plugin_mod::run_contract();
 }
+
+#[test]
+fn dispatch_event_unknown_topics_and_oversized_payloads() {
+  run_disposers();
+
+  for i in 0..1_000u32 {
+    let topic = format!("unknown.topic.{i}");
+    dispatch_event(&topic, b"payload").unwrap();
+  }
+
+  let oversized = vec![0u8; MAX_WIRE_PAYLOAD_BYTES + 1];
+  assert!(matches!(emit("topic.big", &oversized), Err(GuestError::PayloadTooLarge { limit: MAX_WIRE_PAYLOAD_BYTES, .. })));
+  assert!(matches!(call::<Vec<u8>, ()>("svc", "m", &oversized), Err(GuestError::PayloadTooLarge { limit: MAX_WIRE_PAYLOAD_BYTES, .. })));
+
+  run_disposers();
+}
+
+#[test]
+fn service_router_dispatches_typed_raw_unknown_and_replaced_methods() {
+  run_disposers();
+
+  #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+  struct AddReq {
+    a: i32,
+    b: i32,
+  }
+
+  let mut calls = 0u32;
+  let mut router = ServiceRouter::default()
+    .method("add", move |req: AddReq| {
+      calls += 1;
+      Ok(req.a + req.b + calls as i32)
+    })
+    .method_raw("echo", |bytes| Ok(bytes.iter().rev().copied().collect()))
+    .method("replace_me", |x: u32| Ok(x + 1))
+    .method("replace_me", |x: u32| Ok(x * 10));
+
+  // Typed postcard dispatch (including FnMut statefulness).
+  let r1: i32 = decode(&router.dispatch("add", &encode(&AddReq { a: 2, b: 3 }).unwrap()).unwrap()).unwrap();
+  let r2: i32 = decode(&router.dispatch("add", &encode(&AddReq { a: 2, b: 3 }).unwrap()).unwrap()).unwrap();
+  assert_eq!((r1, r2), (6, 7));
+
+  // Raw byte dispatch.
+  assert_eq!(router.dispatch("echo", b"cordis").unwrap(), b"sidroc");
+
+  // Duplicate method name replaces the previous handler.
+  let replaced: u32 = decode(&router.dispatch("replace_me", &encode(&4u32).unwrap()).unwrap()).unwrap();
+  assert_eq!(replaced, 40);
+
+  // Unknown method returns a clear error naming the unknown method.
+  let err = router.dispatch("missing_op", b"").unwrap_err();
+  assert!(err.contains("missing_op"), "unknown-method error should name the method: {err}");
+
+  // Invalid postcard payload fails cleanly.
+  assert!(router.dispatch("add", &[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]).is_err());
+
+  // `ServiceRouter::register` delegates to `runtime::provide` (returns host error on non-wasm32).
+  let reg_err = ServiceRouter::new().method("ping", |_: ()| Ok(1u8)).register("math.svc").unwrap_err();
+  assert_eq!(reg_err, GuestError::Host(UNSUPPORTED_HOST_MSG.to_string()));
+  assert!(dispatch_call("math.svc", "ping", &encode(&()).unwrap()).is_err());
+
+  run_disposers();
+}
+
+#[test]
+fn http_router_registers_dispatches_and_rolls_back_on_partial_failure() {
+  run_disposers();
+
+  // Successful registration via custom host hooks assigns deterministic keys and registers one
+  // `SERVICE_SERVER` ServiceRouter for O(1) HttpRequestEnvelope -> HttpResponseEnvelope dispatch.
+  let mut registered = Vec::new();
+  let ids = HttpRouter::default()
+    .get("/health", |req| Ok(HttpResponseEnvelope::text(format!("get:{}", req.path))))
+    .post("/items", |req| Ok(HttpResponseEnvelope::text(format!("post:{}", String::from_utf8_lossy(&req.body)))))
+    .put("/items/:id", |req| Ok(HttpResponseEnvelope::text(format!("put:{}", req.params.get("id").map(String::as_str).unwrap_or("")))))
+    .patch("/items/:id", |_| Ok(HttpResponseEnvelope::text("patch")))
+    .delete("/items/:id", |_| Ok(HttpResponseEnvelope::text("delete")))
+    .route("OPTIONS", "/items", |_| Ok(HttpResponseEnvelope::text("options")))
+    .register_with(
+      |method, path, key| {
+        registered.push((method.to_string(), path.to_string(), key.to_string()));
+        Ok(registered.len() as u64)
+      },
+      |_| Ok(true),
+    )
+    .expect("http router registration should succeed");
+
+  assert_eq!(ids, vec![1, 2, 3, 4, 5, 6]);
+  assert_eq!(
+    registered,
+    vec![
+      (String::from("GET"), String::from("/health"), String::from("http:0:GET:/health")),
+      (String::from("POST"), String::from("/items"), String::from("http:1:POST:/items")),
+      (String::from("PUT"), String::from("/items/:id"), String::from("http:2:PUT:/items/:id")),
+      (String::from("PATCH"), String::from("/items/:id"), String::from("http:3:PATCH:/items/:id")),
+      (String::from("DELETE"), String::from("/items/:id"), String::from("http:4:DELETE:/items/:id")),
+      (String::from("OPTIONS"), String::from("/items"), String::from("http:5:OPTIONS:/items")),
+    ]
+  );
+
+  let get_req =
+    HttpRequestEnvelope { method: String::from("GET"), url: String::from("/health"), path: String::from("/health"), query: Vec::new(), headers: Vec::new(), params: BTreeMap::new(), body: Vec::new() };
+  let get_resp: HttpResponseEnvelope = decode(&dispatch_call(SERVICE_SERVER, "http:0:GET:/health", &encode(&get_req).unwrap()).unwrap()).unwrap();
+  assert_eq!(get_resp.status, 200);
+  assert_eq!(get_resp.body, b"get:/health");
+
+  let post_req = HttpRequestEnvelope {
+    method: String::from("POST"),
+    url: String::from("/items"),
+    path: String::from("/items"),
+    query: Vec::new(),
+    headers: Vec::new(),
+    params: BTreeMap::new(),
+    body: b"payload".to_vec(),
+  };
+  let post_resp: HttpResponseEnvelope = decode(&dispatch_call(SERVICE_SERVER, "http:1:POST:/items", &encode(&post_req).unwrap()).unwrap()).unwrap();
+  assert_eq!(post_resp.body, b"post:payload");
+
+  let put_req = HttpRequestEnvelope {
+    method: String::from("PUT"),
+    url: String::from("/items/99"),
+    path: String::from("/items/99"),
+    query: Vec::new(),
+    headers: Vec::new(),
+    params: BTreeMap::from([(String::from("id"), String::from("99"))]),
+    body: Vec::new(),
+  };
+  let put_resp: HttpResponseEnvelope = decode(&dispatch_call(SERVICE_SERVER, "http:2:PUT:/items/:id", &encode(&put_req).unwrap()).unwrap()).unwrap();
+  assert_eq!(put_resp.body, b"put:99");
+
+  let unknown_err = dispatch_call(SERVICE_SERVER, "http:99:GET:/nope", &encode(&get_req).unwrap()).unwrap_err();
+  assert!(unknown_err.contains("http:99:GET:/nope"), "unexpected error: {unknown_err}");
+
+  run_disposers();
+
+  // Partial registration failure rolls back already-registered routes in reverse order and leaves
+  // no `SERVICE_SERVER` router installed.
+  let mut next_id = 10u64;
+  let mut rolled_back = Vec::new();
+  let err = HttpRouter::new()
+    .get("/a", |_| Ok(HttpResponseEnvelope::text("a")))
+    .post("/b", |_| Ok(HttpResponseEnvelope::text("b")))
+    .delete("/c", |_| Ok(HttpResponseEnvelope::text("c")))
+    .register_with(
+      |_method, path, _key| {
+        if path == "/c" {
+          return Err(String::from("route limit exceeded"));
+        }
+        let id = next_id;
+        next_id += 1;
+        Ok(id)
+      },
+      |id| {
+        rolled_back.push(id);
+        Ok(true)
+      },
+    )
+    .unwrap_err();
+
+  assert_eq!(err, "route limit exceeded");
+  assert_eq!(rolled_back, vec![11, 10]);
+  assert!(dispatch_call(SERVICE_SERVER, "http:0:GET:/a", &encode(&get_req).unwrap()).is_err());
+
+  // Native `HttpRouter::register()` delegates to `rpc::server::register_route` (unsupported on non-wasm32).
+  let native_err = HttpRouter::new().get("/native", |_| Ok(HttpResponseEnvelope::text("native"))).register().unwrap_err();
+  assert_eq!(native_err, UNSUPPORTED_HOST_MSG);
+  assert!(dispatch_call(SERVICE_SERVER, "http:0:GET:/native", &encode(&get_req).unwrap()).is_err());
+
+  run_disposers();
+}
+
+#[test]
+fn cordis_plugin_unit_config_error_propagation_and_custom_overrides() {
+  run_disposers();
+
+  struct UnitConfigPlugin;
+  impl CordisPlugin for UnitConfigPlugin {
+    type Config = ();
+
+    fn apply((): ()) -> Result<(), String> {
+      Ok(())
+    }
+
+    fn on_event(topic: &str, payload: &[u8]) -> Result<(), String> {
+      if topic == "fail" { Err(format!("rejected:{}", payload.len())) } else { Ok(()) }
+    }
+
+    fn on_call(service: &str, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
+      Ok(format!("{service}:{method}:{}", payload.len()).into_bytes())
+    }
+  }
+
+  // Empty bytes decode as unit `()` config.
+  cordis_package_sdk::__apply_trait_plugin::<UnitConfigPlugin>(&[]).unwrap();
+  UnitConfigPlugin::on_event("ok", b"abc").unwrap();
+  assert_eq!(UnitConfigPlugin::on_event("fail", b"abcd").unwrap_err(), "rejected:4");
+  assert_eq!(UnitConfigPlugin::on_call("svc", "op", b"xy").unwrap(), b"svc:op:2");
+
+  // Error returned from `apply` propagates through `__apply_trait_plugin` and `plugin!`.
+  mod failing_fn_plugin {
+    use super::*;
+
+    fn fail_init(cfg: PluginConfig) -> Result<(), String> {
+      Err(format!("bad greeting: {}", cfg.greeting))
+    }
+
+    plugin!(PluginConfig, fail_init);
+
+    pub fn verify() {
+      let bytes = encode(&PluginConfig { greeting: String::from("nope") }).unwrap();
+      let err = cordis_package_sdk::__apply_trait_plugin::<__CordisFnPlugin>(&bytes).unwrap_err();
+      assert_eq!(err, "bad greeting: nope");
+    }
+  }
+
+  failing_fn_plugin::verify();
+  run_disposers();
+}
+
+#[test]
+fn dispatch_call_callback_precedence_service_reentrancy_and_disposer_cleanup() {
+  run_disposers();
+
+  let order = Arc::new(Mutex::new(Vec::new()));
+  let disposer_order = Arc::clone(&order);
+
+  // Register a local callback on SERVICE_SERVER and a SERVICE_SERVER router via HttpRouter.
+  register_callback(SERVICE_SERVER, "helper", |n: u32| Ok(n * 3));
+  let ids = HttpRouter::new()
+    .get("/reentrant", move |req| {
+      let o = Arc::clone(&disposer_order);
+      on_dispose(move || o.lock().unwrap().push("from_route"));
+      let inner = dispatch_call(SERVICE_SERVER, "helper", &encode(&7u32).unwrap())?;
+      let val: u32 = decode(&inner).map_err(|e| e.to_string())?;
+      Ok(HttpResponseEnvelope::text(format!("{}:{val}", req.path)))
+    })
+    .register_with(|_, _, _| Ok(1), |_| Ok(true))
+    .unwrap();
+  assert_eq!(ids, vec![1]);
+
+  let req = HttpRequestEnvelope {
+    method: String::from("GET"),
+    url: String::from("/reentrant"),
+    path: String::from("/reentrant"),
+    query: Vec::new(),
+    headers: Vec::new(),
+    params: BTreeMap::new(),
+    body: Vec::new(),
+  };
+
+  // Re-entrant dispatch from service handler into local callback succeeds and restores the service handler.
+  let r1: HttpResponseEnvelope = decode(&dispatch_call(SERVICE_SERVER, "http:0:GET:/reentrant", &encode(&req).unwrap()).unwrap()).unwrap();
+  assert_eq!(r1.body, b"/reentrant:21");
+  let r2: HttpResponseEnvelope = decode(&dispatch_call(SERVICE_SERVER, "http:0:GET:/reentrant", &encode(&req).unwrap()).unwrap()).unwrap();
+  assert_eq!(r2.body, b"/reentrant:21");
+
+  // A local callback registered for the exact same (service, method) takes precedence over service_handlers.
+  register_callback_raw(SERVICE_SERVER, "http:0:GET:/reentrant", |_| encode(&HttpResponseEnvelope::text("override")).map_err(|e| e.to_string()));
+  let overridden: HttpResponseEnvelope = decode(&dispatch_call(SERVICE_SERVER, "http:0:GET:/reentrant", &encode(&req).unwrap()).unwrap()).unwrap();
+  assert_eq!(overridden.body, b"override");
+
+  // Unregistering the local override falls back to the service handler again.
+  assert!(unregister_callback(SERVICE_SERVER, "http:0:GET:/reentrant"));
+  let restored: HttpResponseEnvelope = decode(&dispatch_call(SERVICE_SERVER, "http:0:GET:/reentrant", &encode(&req).unwrap()).unwrap()).unwrap();
+  assert_eq!(restored.body, b"/reentrant:21");
+
+  // run_disposers executes disposers in LIFO order and clears both callback and service handlers.
+  let outer_order = Arc::clone(&order);
+  on_dispose(move || outer_order.lock().unwrap().push("last"));
+  run_disposers();
+
+  assert_eq!(*order.lock().unwrap(), vec!["last", "from_route", "from_route", "from_route"]);
+  assert!(dispatch_call(SERVICE_SERVER, "helper", &encode(&1u32).unwrap()).is_err());
+  assert!(dispatch_call(SERVICE_SERVER, "http:0:GET:/reentrant", &encode(&req).unwrap()).is_err());
+}
