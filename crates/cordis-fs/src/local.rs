@@ -1610,6 +1610,8 @@ pub mod watcher {
   };
   use url::Url;
 
+  const MAX_DEBOUNCE_PENDING: usize = 16_384;
+
   pub struct DebounceQueue {
     debounce: Duration,
     max_pending: usize,
@@ -1775,12 +1777,17 @@ pub mod watcher {
   fn permits_dir(pol: Option<&FsPolicy>, dir: &Path) -> bool {
     pol.is_none_or(|p| Url::from_directory_path(dir).is_ok_and(|u| p.permits(&u, FsPermissionSet::WATCH)))
   }
+  fn permits_file(pol: Option<&FsPolicy>, file: &Path) -> bool {
+    pol.is_none_or(|p| Url::from_file_path(file).is_ok_and(|u| p.permits(&u, FsPermissionSet::WATCH)))
+  }
   fn evict_dir_subtree(set: &mut BTreeSet<PathBuf>, dir: &Path) -> Vec<PathBuf> {
     let rem: Vec<_> = set.range::<Path, _>((Bound::Included(dir), Bound::Unbounded)).take_while(|d| d.starts_with(dir)).cloned().collect();
     rem.iter().for_each(|d| _ = set.remove(d));
     rem
   }
-  fn scan_subdirs(root: &Path, start: &Path, pol: Option<&FsPolicy>, conf_dir: Option<&ConfinedDir>, known_dirs: &mut BTreeSet<PathBuf>) -> Vec<(PathBuf, PathBuf)> {
+  fn scan_subdirs(
+    root: &Path, start: &Path, pol: Option<&FsPolicy>, conf_dir: Option<&ConfinedDir>, known_dirs: &mut BTreeSet<PathBuf>, mut files: Option<(&mut Vec<PathBuf>, usize)>,
+  ) -> Vec<(PathBuf, PathBuf)> {
     let mut links = Vec::new();
     let cap = match conf_dir {
       Some(vd) => match Url::from_directory_path(&vd.root).ok().and_then(|u| clean_rel(&vd.canon_root, start, &u).or_else(|_| clean_rel(&vd.root, start, &u)).ok()) {
@@ -1797,11 +1804,11 @@ pub mod watcher {
           .into_iter()
           .flatten()
           .flatten()
-          .filter_map(|e| e.file_type().ok().map(|ft| (e.file_name(), ft.is_dir(), ft.is_symlink())))
+          .filter_map(|e| e.file_type().ok().map(|ft| (e.file_name(), ft.is_file(), ft.is_dir(), ft.is_symlink())))
           .collect(),
-        None => std::fs::read_dir(&dir).ok().into_iter().flatten().flatten().filter_map(|e| e.file_type().ok().map(|ft| (e.file_name(), ft.is_dir(), ft.is_symlink()))).collect(),
+        None => std::fs::read_dir(&dir).ok().into_iter().flatten().flatten().filter_map(|e| e.file_type().ok().map(|ft| (e.file_name(), ft.is_file(), ft.is_dir(), ft.is_symlink()))).collect(),
       };
-      for (name, is_dir, is_sym) in items {
+      for (name, is_file, is_dir, is_sym) in items {
         let path = dir.join(&name);
         if is_dir && permits_dir(pol, &path) {
           known_dirs.insert(path.clone());
@@ -1818,6 +1825,17 @@ pub mod watcher {
             std::fs::canonicalize(&path).ok().filter(|c| permits_dir(pol, c) && std::fs::metadata(c).is_ok_and(|m| m.is_dir()))
           };
           links.extend(canon.map(|c| (path, c)));
+        } else if is_file
+          && let Some((out, limit)) = files.as_mut()
+          && out.len() < *limit
+          && !name.to_str().is_some_and(is_temporary_file)
+          && (pol.is_none()
+            || match cap {
+              Some((vd, _)) => permits_file(pol, &vd.canon_root.join(&rel).join(&name)),
+              None => permits_file(pol, &path),
+            })
+        {
+          out.push(path);
         }
       }
     }
@@ -1916,7 +1934,7 @@ pub mod watcher {
     let (mut aliases, mut known_dirs) = (SymlinkAliases::default(), BTreeSet::new());
     if !is_file {
       let conf_dir = conf_state.as_mut().and_then(|cs| cs.refresh_dir(watcher.url()).ok().flatten());
-      for (path, canon) in scan_subdirs(&root, &root, watcher.policy().map(Arc::as_ref), conf_dir.as_deref(), &mut known_dirs) {
+      for (path, canon) in scan_subdirs(&root, &root, watcher.policy().map(Arc::as_ref), conf_dir.as_deref(), &mut known_dirs, None) {
         aliases.register(&root, path, canon, Some(&mut nw));
       }
     }
@@ -1925,7 +1943,7 @@ pub mod watcher {
     std::thread::Builder::new()
       .name("cordis-fs-watcher".into())
       .spawn(move || {
-        let (mut debouncer, mut candidates, mut ready) = (DebounceQueue::new(debounce, 16_384), Vec::new(), Vec::new());
+        let (mut debouncer, mut candidates, mut ready) = (DebounceQueue::new(debounce, MAX_DEBOUNCE_PENDING), Vec::new(), Vec::new());
         let stopped = || st_w.load(Ordering::Acquire);
         let mut handle_ev = |res: notify::Result<Event>, debouncer: &mut DebounceQueue| -> bool {
           let Some(w) = alive_watcher(&weak) else {
@@ -1976,11 +1994,12 @@ pub mod watcher {
               }
               continue;
             }
+            let mut scanned_files = Vec::new();
             if !is_file {
               if !is_rem && is_rdir {
                 known_dirs.insert(p.clone());
                 if matches!(ev.kind, EventKind::Create(_) | EventKind::Modify(MK::Name(RM::To | RM::Any | RM::Both))) {
-                  let links = scan_subdirs(&root, &p, pol, conf_dir_scan.as_deref(), &mut known_dirs);
+                  let links = scan_subdirs(&root, &p, pol, conf_dir_scan.as_deref(), &mut known_dirs, Some((&mut scanned_files, MAX_DEBOUNCE_PENDING)));
                   if !links.is_empty() {
                     let mut g = lock(&nw_w);
                     links.into_iter().for_each(|(l, c)| aliases.register(&root, l, c, g.as_mut()));
@@ -2001,29 +2020,41 @@ pub mod watcher {
                 aliases.remove_link(&root, &p, lock(&nw_w).as_mut());
               }
             }
-            let Some(k) = classified else {
+            if classified.is_none() && scanned_files.is_empty() {
               continue;
-            };
-            candidates.clear();
-            if is_file || p.starts_with(&root) {
-              candidates.push(p.clone());
             }
-            if !is_file && !aliases.by_target.is_empty() {
-              aliases.fanout(cp.as_deref().unwrap_or(&p), &p, &mut candidates);
-            }
-            for cand in candidates.drain(..) {
-              if !is_file
-                && let Some(ref f) = filter
-                && !cand
-                  .strip_prefix(&root)
-                  .ok()
-                  .and_then(|r| r.components().map(|c| c.as_os_str().to_str()).collect::<Option<Vec<_>>>())
-                  .filter(|v| !v.is_empty())
-                  .is_some_and(|v| f.matches(&v.join("/"), is_dir || k.is_dir()))
-              {
-                continue;
+            let mut queue = |ep: PathBuf, cp_opt: Option<&Path>, k: WatchEventKind, ep_is_dir: bool| {
+              candidates.clear();
+              if is_file || ep.starts_with(&root) {
+                candidates.push(ep.clone());
               }
-              debouncer.push(cand, k, now).into_iter().for_each(|(ep, ek)| emit_one(&w, &ep, ek));
+              if !is_file && !aliases.by_target.is_empty() {
+                aliases.fanout(cp_opt.unwrap_or(&ep), &ep, &mut candidates);
+              }
+              for cand in candidates.drain(..) {
+                if !is_file
+                  && let Some(ref f) = filter
+                  && !cand
+                    .strip_prefix(&root)
+                    .ok()
+                    .and_then(|r| r.components().map(|c| c.as_os_str().to_str()).collect::<Option<Vec<_>>>())
+                    .filter(|v| !v.is_empty())
+                    .is_some_and(|v| f.matches(&v.join("/"), ep_is_dir || k.is_dir()))
+                {
+                  continue;
+                }
+                debouncer.push(cand, k, now).into_iter().for_each(|(ep, ek)| emit_one(&w, &ep, ek));
+              }
+            };
+            if let Some(k) = classified {
+              queue(p.clone(), cp.as_deref(), k, is_dir);
+            }
+            for fp in scanned_files {
+              if stopped() {
+                return false;
+              }
+              let fcp = cp.as_deref().and_then(|c| fp.strip_prefix(&p).ok().map(|r| c.join(r)));
+              queue(fp, fcp.as_deref(), WatchEventKind::Create, false);
             }
           }
           true

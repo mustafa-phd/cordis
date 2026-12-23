@@ -958,6 +958,35 @@ fn safe_open_rejects_leaf_symlink_parent_symlink_and_parent_traversal() {
   assert!(open_file_nofollow_in(&real_dir, Path::new("../outside/secret.txt"), SafeOpenOptions::read_only()).is_err());
 }
 
+#[test]
+fn safe_open_write_create_new_applies_mode_and_rejects_existing_and_symlink() {
+  use cordis_fs::safe_open::{SafeOpenOptions, open_file_nofollow, open_file_nofollow_in};
+  use std::io::Write as _;
+
+  let base = TempDir::new("safe-open-create-new-mode");
+  let root = std::fs::canonicalize(base.path()).unwrap();
+  let opts = SafeOpenOptions::write_create_new().with_mode(0o600);
+
+  let abs_file = root.join("cache_probe.bin");
+  let mut f = open_file_nofollow(&abs_file, opts).unwrap();
+  f.write_all(b"probe").unwrap();
+  drop(f);
+  assert_eq!(std::fs::symlink_metadata(&abs_file).unwrap().permissions().mode() & 0o7777, 0o600);
+  assert_eq!(open_file_nofollow(&abs_file, opts).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+
+  let mut rel_f = open_file_nofollow_in(&root, Path::new("rel_probe.bin"), opts).unwrap();
+  rel_f.write_all(b"rel").unwrap();
+  drop(rel_f);
+  assert_eq!(std::fs::symlink_metadata(root.join("rel_probe.bin")).unwrap().permissions().mode() & 0o7777, 0o600);
+  assert_eq!(open_file_nofollow_in(&root, Path::new("rel_probe.bin"), opts).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+
+  let outside_target = root.join("outside_target.bin");
+  let dangling = root.join("dangling_probe.bin");
+  symlink(&outside_target, &dangling).unwrap();
+  assert!(open_file_nofollow(&dangling, opts).is_err());
+  assert!(!outside_target.exists());
+}
+
 fn assert_uniform_denied(err: &FsError, requested: &Url, forbidden_substrings: &[&str], label: &str) {
   assert_eq!(err.code, FsErrorCode::InterceptDenied, "{label}: expected InterceptDenied, got {err:?}");
   assert_eq!(err.url(), Some(requested), "{label}: error URL must stay on requested in-root URL");
