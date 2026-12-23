@@ -1304,15 +1304,40 @@ mod sys {
         }
     }
     #[allow(unsafe_code)]
+    fn open_root_nofollow(root: &Path) -> io::Result<OwnedFd> {
+        let c = cstr(root.as_os_str())?;
+        let fd = check_fd(unsafe {
+            libc::open(
+                c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        })?;
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+    #[allow(unsafe_code)]
+    fn create_missing_root(root: &Path, ignore_eexist: bool) -> io::Result<OwnedFd> {
+        let (pfd, leaf) = resolve_parent_and_leaf(root, root)?;
+        let rc = unsafe { libc::mkdirat(pfd.as_raw_fd(), leaf.as_ptr(), 0o777) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if !(ignore_eexist && err.raw_os_error() == Some(libc::EEXIST)) {
+                return Err(err);
+            }
+        }
+        let name = root
+            .file_name()
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EXDEV))?;
+        open_beneath_fd(&pfd, Path::new(name), libc::O_RDONLY | libc::O_DIRECTORY, 0)
+    }
+    #[allow(unsafe_code)]
     pub(super) fn mkdir_beneath(root: &Path, path: &Path, recursive: bool) -> io::Result<()> {
         let segs = normal_segments(root, path)?;
         if segs.is_empty() {
-            return match open_root(root) {
+            return match open_root_nofollow(root) {
                 Ok(_) if recursive => Ok(()),
                 Ok(_) => Err(io::Error::from_raw_os_error(libc::EEXIST)),
                 Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
-                    let (pfd, leaf) = resolve_parent_and_leaf(root, path)?;
-                    check_rc(unsafe { libc::mkdirat(pfd.as_raw_fd(), leaf.as_ptr(), 0o777) })
+                    create_missing_root(root, recursive).map(|_| ())
                 }
                 Err(e) => Err(e),
             };
@@ -1321,7 +1346,11 @@ mod sys {
             let (pfd, leaf) = resolve_parent_and_leaf(root, path)?;
             return check_rc(unsafe { libc::mkdirat(pfd.as_raw_fd(), leaf.as_ptr(), 0o777) });
         }
-        let mut cur = open_root(root)?;
+        let mut cur = match open_root_nofollow(root) {
+            Ok(fd) => fd,
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => create_missing_root(root, true)?,
+            Err(e) => return Err(e),
+        };
         for seg in segs {
             let cs = cstr(seg)?;
             let rc = unsafe { libc::mkdirat(cur.as_raw_fd(), cs.as_ptr(), 0o777) };

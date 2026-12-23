@@ -947,3 +947,136 @@ async fn local_fs_resolve_policy_url_runs_asynchronously_off_worker_thread() {
         file_url(&real_dir.join("nonexistent").join("leaf.txt"))
     );
 }
+
+#[tokio::test]
+async fn local_policy_recursive_mkdir_missing_root_rejects_symlinks_at_and_beneath_root() {
+    use cordis_fs::MkdirOptions;
+
+    let base = TempDir::new("missing-root-symlink");
+    let base_canon = std::fs::canonicalize(base.path()).expect("canonicalize base dir");
+    let outside = base_canon.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let missing_root = base_canon.join("policy_root");
+    let missing_root_url = dir_url(&missing_root);
+
+    let base_fs = Fs::new();
+    let _guard = base_fs
+        .mount("file:", Arc::new(LocalFs::new()))
+        .expect("mount LocalFs");
+    let fs = base_fs
+        .with_intercept(FsIntercept::allow(
+            missing_root_url.as_str(),
+            FsPermissionSet::ALL,
+        ))
+        .expect("apply FsIntercept");
+
+    // 1. Symlink planted AT the policy root pointing outside must be rejected for recursive mkdir.
+    symlink(&outside, &missing_root).unwrap();
+    let err = fs
+        .mkdir(missing_root_url.clone(), MkdirOptions { recursive: true })
+        .await
+        .expect_err("recursive mkdir on symlinked policy root must fail");
+    assert_eq!(err.code, FsErrorCode::InterceptDenied);
+
+    let err = fs
+        .mkdir(
+            file_url(&missing_root.join("escape").join("deep")),
+            MkdirOptions { recursive: true },
+        )
+        .await
+        .expect_err("recursive mkdir through symlinked policy root must fail");
+    assert_eq!(err.code, FsErrorCode::InterceptDenied);
+    assert!(!outside.join("escape").exists());
+
+    // 2. Remove the symlink, create the policy root and a subdir via recursive mkdir,
+    //    then plant a symlink beneath the root and verify recursive mkdir rejects it.
+    std::fs::remove_file(&missing_root).unwrap();
+    fs.mkdir(
+        file_url(&missing_root.join("sub")),
+        MkdirOptions { recursive: true },
+    )
+    .await
+    .expect("recursive mkdir under real missing root succeeds");
+    assert!(missing_root.join("sub").is_dir());
+
+    let escape_link = missing_root.join("sub").join("escape_link");
+    symlink(&outside, &escape_link).unwrap();
+    let err = fs
+        .mkdir(
+            file_url(&escape_link.join("pwned").join("nested")),
+            MkdirOptions { recursive: true },
+        )
+        .await
+        .expect_err("recursive mkdir through symlink beneath root must fail");
+    assert_eq!(err.code, FsErrorCode::InterceptDenied);
+    assert!(!outside.join("pwned").exists());
+}
+
+#[tokio::test]
+async fn local_policy_recursive_mkdir_missing_root_symlink_swap_race_fails_closed() {
+    use cordis_fs::MkdirOptions;
+
+    let base = TempDir::new("missing-root-swap-race");
+    let base_canon = std::fs::canonicalize(base.path()).expect("canonicalize base dir");
+    let outside = base_canon.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let race_root = base_canon.join("race_root");
+    let race_root_url = dir_url(&race_root);
+
+    let base_fs = Fs::new();
+    let _guard = base_fs
+        .mount("file:", Arc::new(LocalFs::new()))
+        .expect("mount LocalFs");
+    let fs = base_fs
+        .with_intercept(FsIntercept::allow(
+            race_root_url.as_str(),
+            FsPermissionSet::ALL,
+        ))
+        .expect("apply FsIntercept");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_swapper = Arc::clone(&stop);
+    let race_root_clone = race_root.clone();
+    let outside_clone = outside.clone();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+
+    // Rapidly alternate `race_root` between missing and symlink -> `outside`.
+    let swapper = std::thread::spawn(move || {
+        let mut ready_tx = Some(ready_tx);
+        while !stop_swapper.load(Ordering::Relaxed) {
+            let _ = std::fs::remove_file(&race_root_clone);
+            let _ = std::fs::remove_dir_all(&race_root_clone);
+            let _ = symlink(&outside_clone, &race_root_clone);
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(());
+            }
+            let _ = std::fs::remove_file(&race_root_clone);
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), ready_rx)
+        .await
+        .expect("timed out waiting for swapper")
+        .expect("swapper channel closed");
+
+    for i in 0..80usize {
+        let _ = fs
+            .mkdir(
+                file_url(&race_root.join(format!("dir_{i}")).join("nested")),
+                MkdirOptions { recursive: true },
+            )
+            .await;
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    swapper.join().expect("swapper panicked");
+
+    // Outside directory must remain completely empty.
+    let outside_entries: Vec<_> = std::fs::read_dir(&outside).unwrap().collect();
+    assert!(
+        outside_entries.is_empty(),
+        "recursive mkdir escaped via missing-root symlink swap race: {outside_entries:?}"
+    );
+}

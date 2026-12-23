@@ -432,3 +432,120 @@ async fn local_fs_direct_append_and_atomic_writes_with_sync_flag() {
         assert!(!is_temporary_file(&name), "unexpected temp file: {name}");
     }
 }
+
+#[tokio::test]
+async fn mkdir_recursive_under_missing_writable_policy_root_and_non_recursive_not_found() {
+    use std::sync::Arc;
+
+    use cordis_fs::{Fs, FsIntercept, FsPermissionSet, MkdirOptions};
+
+    let dir = UnitTempDir::new("mkdir-missing-root");
+    let base_canon = std::fs::canonicalize(&dir.0).expect("canonicalize base dir");
+    let missing_root = base_canon.join("workspace");
+    let missing_root_url = Url::from_directory_path(&missing_root).unwrap();
+
+    let base_fs = Fs::new();
+    let _guard = base_fs
+        .mount("file:", Arc::new(LocalFs::new()))
+        .expect("mount LocalFs");
+    let fs = base_fs
+        .with_intercept(FsIntercept::allow(
+            missing_root_url.as_str(),
+            FsPermissionSet::ALL,
+        ))
+        .expect("apply FsIntercept");
+
+    // 1. Non-recursive mkdir beneath a missing policy root must fail with NotFound and not create root.
+    let nested_child = missing_root.join("child");
+    let err = fs
+        .mkdir(
+            Url::from_file_path(&nested_child).unwrap(),
+            MkdirOptions { recursive: false },
+        )
+        .await
+        .expect_err("non-recursive mkdir under missing root must fail with NotFound");
+    assert_eq!(err.code, FsErrorCode::NotFound);
+    assert!(!missing_root.exists());
+
+    // 2. Recursive mkdir beneath a missing policy root creates both root and nested descendants.
+    let deep_dir = missing_root.join("a").join("b").join("c");
+    fs.mkdir(
+        Url::from_file_path(&deep_dir).unwrap(),
+        MkdirOptions { recursive: true },
+    )
+    .await
+    .expect("recursive mkdir under missing writable policy root must succeed");
+    assert!(deep_dir.is_dir());
+
+    // 3. Non-recursive mkdir with a missing intermediate parent beneath an existing root still fails with NotFound.
+    let missing_parent_child = missing_root.join("no_parent").join("leaf");
+    let err = fs
+        .mkdir(
+            Url::from_file_path(&missing_parent_child).unwrap(),
+            MkdirOptions { recursive: false },
+        )
+        .await
+        .expect_err("non-recursive mkdir with missing intermediate parent must fail with NotFound");
+    assert_eq!(err.code, FsErrorCode::NotFound);
+
+    // 4. Recursive mkdir on a missing policy root itself creates the root and is idempotent.
+    let self_root = base_canon.join("self-root");
+    let self_root_url = Url::from_directory_path(&self_root).unwrap();
+    let self_fs = base_fs
+        .with_intercept(FsIntercept::allow(
+            self_root_url.as_str(),
+            FsPermissionSet::ALL,
+        ))
+        .expect("apply self-root FsIntercept");
+
+    self_fs
+        .mkdir(self_root_url.clone(), MkdirOptions { recursive: true })
+        .await
+        .expect("recursive mkdir creating policy root itself must succeed");
+    assert!(self_root.is_dir());
+
+    self_fs
+        .mkdir(self_root_url.clone(), MkdirOptions { recursive: true })
+        .await
+        .expect("repeat recursive mkdir on existing policy root must succeed");
+
+    let err = self_fs
+        .mkdir(self_root_url, MkdirOptions { recursive: false })
+        .await
+        .expect_err("non-recursive mkdir on existing policy root must fail with AlreadyExists");
+    assert_eq!(err.code, FsErrorCode::AlreadyExists);
+
+    // 5. Concurrent recursive mkdir calls on a missing policy root (both root and nested children) succeed cleanly.
+    let race_root = base_canon.join("race-root");
+    let race_root_url = Url::from_directory_path(&race_root).unwrap();
+    let race_fs = Arc::new(
+        base_fs
+            .with_intercept(FsIntercept::allow(
+                race_root_url.as_str(),
+                FsPermissionSet::ALL,
+            ))
+            .expect("apply race-root FsIntercept"),
+    );
+
+    let mut handles = Vec::new();
+    for i in 0..8usize {
+        let fs_clone = Arc::clone(&race_fs);
+        let url = if i % 2 == 0 {
+            race_root_url.clone()
+        } else {
+            Url::from_file_path(race_root.join(format!("branch_{i}")).join("leaf")).unwrap()
+        };
+        handles.push(tokio::spawn(async move {
+            fs_clone.mkdir(url, MkdirOptions { recursive: true }).await
+        }));
+    }
+    for h in handles {
+        h.await
+            .expect("concurrent mkdir task panicked")
+            .expect("concurrent recursive mkdir under missing root must succeed");
+    }
+    assert!(race_root.is_dir());
+    for i in (1..8usize).step_by(2) {
+        assert!(race_root.join(format!("branch_{i}")).join("leaf").is_dir());
+    }
+}
