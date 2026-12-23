@@ -17,7 +17,7 @@ serde = { workspace = true, features = ["std"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 futures-util = { workspace = true }
-tokio = { workspace = true, features = ["io-util", "rt", "sync"] }
+tokio = { workspace = true, features = ["io-util", "rt", "sync", "time"] }
 url = { workspace = true, features = ["serde"] }
 wasmtime = { workspace = true }
 wasmtime-wasi = { workspace = true }

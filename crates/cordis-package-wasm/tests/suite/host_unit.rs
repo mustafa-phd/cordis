@@ -155,3 +155,92 @@ fn wasm_capability_set_and_source_aware_denial_hints() {
   let manifest_msg = format_capability_denial_with_source(Some("my-plugin"), "variable", "secret_key", "allowed_variables", CapabilitySource::Manifest);
   assert!(manifest_msg.contains("add to manifest `allowed_variables`") && !manifest_msg.contains("WasmPluginLoader::"), "{manifest_msg}");
 }
+
+#[test]
+fn wire_service_epoch_bumps_on_mutations_only() {
+  let ctx = Context::new();
+  let wire = Wire::for_context(&ctx).unwrap();
+  let e0 = wire.service_epoch();
+
+  let svc_a = Arc::new(WasmRpcService::new_sync("svc", |_m, p| Ok(p)));
+  let svc_b = Arc::new(WasmRpcService::new_sync("svc", |_m, _p| Ok(b"other".to_vec())));
+  wire.try_serve(10, "svc", svc_a).unwrap();
+  let e1 = wire.service_epoch();
+  assert_eq!(e1, e0 + 1);
+
+  // Colliding registration does not mutate or bump epoch.
+  assert!(wire.try_serve(20, "svc", svc_b).is_err());
+  assert_eq!(wire.service_epoch(), e1);
+
+  // Wrong owner unserve does not mutate or bump epoch.
+  assert!(!wire.unserve_owned(20, "svc"));
+  assert_eq!(wire.service_epoch(), e1);
+
+  // Owning unserve mutates and bumps epoch.
+  assert!(wire.unserve_owned(10, "svc"));
+  let e2 = wire.service_epoch();
+  assert_eq!(e2, e1 + 1);
+
+  // Repeating unserve on absent service does not bump epoch.
+  assert!(!wire.unserve_owned(10, "svc"));
+  assert_eq!(wire.service_epoch(), e2);
+}
+
+#[test]
+fn wire_publish_delivers_to_wasm_and_raw_listeners_and_skips_when_empty() {
+  use cordis_core::EventOptions;
+  use cordis_package_wasm::WasmEvent;
+  use std::sync::Mutex;
+
+  let ctx = Context::new();
+  let wire = Wire::for_context(&ctx).unwrap();
+
+  // Publishing with zero listeners succeeds and returns 0 without error.
+  assert_eq!(wire.publish(&ctx, "empty:topic", b"noop".to_vec(), 0).unwrap(), 0);
+
+  let wasm_seen = Arc::new(Mutex::new(Vec::new()));
+  let raw_seen = Arc::new(Mutex::new(Vec::new()));
+
+  let ws = Arc::clone(&wasm_seen);
+  let _d1 = ctx
+    .events()
+    .on::<WasmEvent, _>(
+      move |env| {
+        ws.lock().unwrap().push((env.event_name.clone(), env.payload.clone(), env.hops));
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  let rs = Arc::clone(&raw_seen);
+  let _d2 = ctx
+    .events()
+    .on_raw(
+      "shared:topic",
+      move |payload| {
+        rs.lock().unwrap().push(payload.to_vec());
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  let _ = wire.publish(&ctx, "shared:topic", b"hello-wire".to_vec(), 2).unwrap();
+  assert_eq!(*wasm_seen.lock().unwrap(), vec![("shared:topic".to_owned(), b"hello-wire".to_vec(), 2)]);
+  assert_eq!(*raw_seen.lock().unwrap(), vec![b"hello-wire".to_vec()]);
+}
+
+#[test]
+fn max_call_duration_clamps_to_tighter_ceiling() {
+  use std::time::Duration;
+
+  let ceiling = WasmResourceLimits { max_call_duration: Some(Duration::from_secs(5)), ..WasmResourceLimits::default() };
+  let looser = WasmResourceLimits { max_call_duration: Some(Duration::from_secs(30)), ..WasmResourceLimits::default() };
+  let tighter = WasmResourceLimits { max_call_duration: Some(Duration::from_secs(2)), ..WasmResourceLimits::default() };
+  let unbounded = WasmResourceLimits { max_call_duration: None, ..WasmResourceLimits::default() };
+
+  assert_eq!(looser.clamp_to(&ceiling).max_call_duration, Some(Duration::from_secs(5)));
+  assert_eq!(tighter.clamp_to(&ceiling).max_call_duration, Some(Duration::from_secs(2)));
+  assert_eq!(unbounded.clamp_to(&ceiling).max_call_duration, Some(Duration::from_secs(5)));
+}

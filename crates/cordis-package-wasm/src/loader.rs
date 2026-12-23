@@ -13,7 +13,10 @@ use cordis_spec::ConfigValue;
 use futures_util::future::join_all;
 use serde::{Serialize, de::DeserializeOwned};
 use std::any::Any;
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
@@ -71,24 +74,97 @@ impl CompiledWasmPlugin {
   }
 }
 
+tokio::task_local! {
+  static ACTIVE_PLUGIN_STACK: Vec<u64>;
+}
+
+pub(crate) fn active_plugin_fiber_depth(fiber_id: u64) -> usize {
+  ACTIVE_PLUGIN_STACK.try_with(|s| s.iter().filter(|&&id| id == fiber_id).count()).unwrap_or(0)
+}
+
+pub(crate) async fn with_active_plugin_fiber<F, T>(fiber_id: u64, fut: F) -> T
+where
+  F: Future<Output = T>,
+{
+  let mut next = ACTIVE_PLUGIN_STACK
+    .try_with(|s| {
+      let mut v = Vec::with_capacity(s.len() + 1);
+      v.extend_from_slice(s);
+      v
+    })
+    .unwrap_or_else(|_| Vec::with_capacity(1));
+  next.push(fiber_id);
+  ACTIVE_PLUGIN_STACK.scope(next, fut).await
+}
+
+async fn run_with_timeout<T, F: Future<Output = T>>(timeout: Option<Duration>, fut: F) -> Result<T, Duration> {
+  match timeout {
+    Some(dur) => tokio::time::timeout(dur, fut).await.map_err(|_| dur),
+    None => Ok(fut.await),
+  }
+}
+
+struct LruNode {
+  key: Blake3Hash,
+  value: Arc<PluginPre>,
+  prev: Option<usize>,
+  next: Option<usize>,
+}
+
 struct ComponentLruCache {
   capacity: usize,
-  clock: u64,
-  entries: HashMap<Blake3Hash, (u64, Arc<PluginPre>)>,
+  index: HashMap<Blake3Hash, usize>,
+  nodes: Vec<Option<LruNode>>,
+  free: Vec<usize>,
+  head: Option<usize>,
+  tail: Option<usize>,
 }
 
 impl ComponentLruCache {
   fn new(capacity: usize) -> Self {
-    Self { capacity, clock: 0, entries: HashMap::new() }
+    Self { capacity, index: HashMap::new(), nodes: Vec::new(), free: Vec::new(), head: None, tail: None }
   }
   fn len(&self) -> usize {
-    self.entries.len()
+    self.index.len()
+  }
+  fn detach(&mut self, idx: usize) {
+    let (prev, next) = {
+      let n = self.nodes[idx].as_mut().expect("valid lru node");
+      (n.prev.take(), n.next.take())
+    };
+    match prev {
+      Some(p) => self.nodes[p].as_mut().expect("valid prev lru node").next = next,
+      None => self.head = next,
+    }
+    match next {
+      Some(n) => self.nodes[n].as_mut().expect("valid next lru node").prev = prev,
+      None => self.tail = prev,
+    }
+  }
+  fn push_front(&mut self, idx: usize) {
+    let old_head = self.head;
+    {
+      let n = self.nodes[idx].as_mut().expect("valid lru node");
+      n.prev = None;
+      n.next = old_head;
+    }
+    match old_head {
+      Some(h) => self.nodes[h].as_mut().expect("valid head lru node").prev = Some(idx),
+      None => self.tail = Some(idx),
+    }
+    self.head = Some(idx);
+  }
+  fn move_to_front(&mut self, idx: usize) {
+    if self.head == Some(idx) {
+      return;
+    }
+    self.detach(idx);
+    self.push_front(idx);
   }
   fn get(&mut self, key: &Blake3Hash) -> Option<Arc<PluginPre>> {
-    let (tick, entry) = self.entries.get_mut(key)?;
-    self.clock = self.clock.wrapping_add(1);
-    *tick = self.clock;
-    Some(Arc::clone(entry))
+    let &idx = self.index.get(key)?;
+    self.move_to_front(idx);
+    self.nodes[idx].as_ref().map(|n| Arc::clone(&n.value))
   }
   fn insert(&mut self, key: Blake3Hash, plugin_pre: Arc<PluginPre>) -> Arc<PluginPre> {
     if self.capacity == 0 {
@@ -97,20 +173,46 @@ impl ComponentLruCache {
     if let Some(existing) = self.get(&key) {
       return existing;
     }
-    if self.entries.len() >= self.capacity
-      && let Some(lru) = self.entries.iter().min_by_key(|(_, (t, _))| *t).map(|(k, _)| *k)
+    if self.index.len() >= self.capacity
+      && let Some(lru_idx) = self.tail
     {
-      self.entries.remove(&lru);
+      self.detach(lru_idx);
+      if let Some(evicted) = self.nodes[lru_idx].take() {
+        self.index.remove(&evicted.key);
+        self.free.push(lru_idx);
+      }
     }
-    self.clock = self.clock.wrapping_add(1);
-    self.entries.insert(key, (self.clock, Arc::clone(&plugin_pre)));
+    let node = LruNode { key, value: Arc::clone(&plugin_pre), prev: None, next: None };
+    let idx = match self.free.pop() {
+      Some(slot) => {
+        self.nodes[slot] = Some(node);
+        slot
+      }
+      None => {
+        let slot = self.nodes.len();
+        self.nodes.push(Some(node));
+        slot
+      }
+    };
+    self.index.insert(key, idx);
+    self.push_front(idx);
     plugin_pre
   }
   fn remove(&mut self, key: &Blake3Hash) -> bool {
-    self.entries.remove(key).is_some()
+    let Some(idx) = self.index.remove(key) else {
+      return false;
+    };
+    self.detach(idx);
+    self.nodes[idx] = None;
+    self.free.push(idx);
+    true
   }
   fn clear(&mut self) {
-    self.entries.clear();
+    self.index.clear();
+    self.nodes.clear();
+    self.free.clear();
+    self.head = None;
+    self.tail = None;
   }
 }
 
@@ -153,16 +255,34 @@ impl WasmPluginHandle {
     ev.map_or(ctx.clone(), |e| ctx.with_event(e))
   }
 
-  async fn run_pooled_call<T, F>(&self, stage: WasmLifecycleStage, label: &str, hops: u8, f: F) -> Result<T, WasmHostError>
+  async fn run_pooled_call<'a, T, L, F>(&self, stage: WasmLifecycleStage, label: L, hops: u8, f: F) -> Result<T, WasmHostError>
   where
+    L: Fn() -> Cow<'a, str>,
     F: AsyncFnOnce(&mut LivePluginInstance) -> Result<Result<T, String>, wasmtime::Error>,
   {
-    let err_ctx = || WasmErrorContext::new(&*self.plugin_name, stage).with_event(label);
+    let err_ctx = || WasmErrorContext::new(&*self.plugin_name, stage).with_event(label().as_ref());
     let disposed = || WasmHostError::GuestError(format!("plugin \"{}\" has been disposed", self.plugin_name)).with_context(err_ctx());
+    let timed_out = |timeout| WasmHostError::CallTimedOut { timeout }.with_context(err_ctx().with_trap(WasmTrapKind::CallTimedOut { timeout }));
     if self.pool.disposed.load(Ordering::Acquire) {
       return Err(disposed());
     }
-    let _permit = self.pool.permits.acquire().await.map_err(|_| disposed())?;
+    let fiber_id = self.pool.resources.fiber_id();
+    let active_depth = active_plugin_fiber_depth(fiber_id);
+    if active_depth >= self.pool.max_instances {
+      return Err(
+        WasmHostError::GuestError(format!(
+          "re-entrant call cycle detected for plugin \"{}\" (fiber #{fiber_id}, active depth {active_depth} >= max_concurrent_instances {})",
+          self.plugin_name, self.pool.max_instances
+        ))
+        .with_context(err_ctx()),
+      );
+    }
+    let timeout = self.pool.factory.limits.max_call_duration;
+    let _permit = match run_with_timeout(timeout, self.pool.permits.acquire()).await {
+      Ok(Ok(permit)) => permit,
+      Ok(Err(_)) => return Err(disposed()),
+      Err(dur) => return Err(timed_out(dur)),
+    };
     if self.pool.disposed.load(Ordering::Acquire) {
       return Err(disposed());
     }
@@ -176,13 +296,24 @@ impl WasmPluginHandle {
     };
     let initial_fuel = live.limits.initial_fuel.unwrap_or(u64::MAX);
     if let Err(err) = live.store.set_fuel(initial_fuel) {
+      let lbl = label();
       drop(live);
-      return Err(contextualize_wasmtime_error(&self.plugin_name, stage, Some(label), &self.pool.factory.limits, err, None));
+      return Err(contextualize_wasmtime_error(&self.plugin_name, stage, Some(lbl.as_ref()), &self.pool.factory.limits, err, None));
     }
     live.arm_epoch_deadline();
     live.store.data_mut().set_active_event_hops(hops);
     let started = Instant::now();
-    let result = f(&mut live).await;
+    let call_outcome = run_with_timeout(timeout, with_active_plugin_fiber(fiber_id, f(&mut live))).await;
+    let result = match call_outcome {
+      Ok(res) => res,
+      Err(dur) => {
+        if let Some(obs) = &self.pool.factory.observer {
+          obs.record_invocation(0, u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
+        }
+        drop(live);
+        return Err(timed_out(dur));
+      }
+    };
     if let Some(obs) = &self.pool.factory.observer {
       let rem = live.store.get_fuel().unwrap_or(initial_fuel);
       obs.record_invocation(initial_fuel.saturating_sub(rem), u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
@@ -199,17 +330,33 @@ impl WasmPluginHandle {
         guest_res.map_err(|msg| WasmHostError::GuestError(msg).with_context(err_ctx()))
       }
       Err(err) => {
+        let lbl = label();
         let ex = live.store.data_mut().flush_stdio_and_take_stderr_excerpt();
         let limits = live.limits.clone();
         drop(live);
-        Err(contextualize_wasmtime_error(&self.plugin_name, stage, Some(label), &limits, err, ex))
+        Err(contextualize_wasmtime_error(&self.plugin_name, stage, Some(lbl.as_ref()), &limits, err, ex))
       }
     }
   }
 
-  fn check_return_size(&self, label: &str, actual: usize, max: usize) -> Result<(), WasmHostError> {
+  fn check_payload_size<'a, L>(&self, stage: WasmLifecycleStage, label: L, actual: usize, max: usize) -> Result<(), WasmHostError>
+  where
+    L: FnOnce() -> Cow<'a, str>,
+  {
     if actual > max {
-      return Err(WasmHostError::PayloadTooLarge { actual_bytes: actual, max_bytes: max }.with_context(self.decode_ctx(Some(label))));
+      let lbl = label();
+      return Err(WasmHostError::PayloadTooLarge { actual_bytes: actual, max_bytes: max }.with_context(WasmErrorContext::new(&*self.plugin_name, stage).with_event(lbl.as_ref())));
+    }
+    Ok(())
+  }
+
+  fn check_return_size<'a, L>(&self, label: L, actual: usize, max: usize) -> Result<(), WasmHostError>
+  where
+    L: FnOnce() -> Cow<'a, str>,
+  {
+    if actual > max {
+      let lbl = label();
+      return Err(WasmHostError::PayloadTooLarge { actual_bytes: actual, max_bytes: max }.with_context(self.decode_ctx(Some(lbl.as_ref()))));
     }
     Ok(())
   }
@@ -227,7 +374,8 @@ impl WasmPluginHandle {
   }
 
   async fn call_event_with_hops(&self, topic: &str, payload: &[u8], hops: u8) -> Result<(), WasmHostError> {
-    self.run_pooled_call(WasmLifecycleStage::Event, topic, hops, async |live| live.bindings.cordis_plugin_guest().call_on_event(&mut live.store, topic, payload).await).await
+    self.check_payload_size(WasmLifecycleStage::Event, || Cow::Borrowed(topic), payload.len(), self.pool.factory.limits.max_payload_bytes)?;
+    self.run_pooled_call(WasmLifecycleStage::Event, || Cow::Borrowed(topic), hops, async |live| live.bindings.cordis_plugin_guest().call_on_event(&mut live.store, topic, payload).await).await
   }
 
   pub async fn call_service(&self, service: &str, method: &str, payload: Vec<u8>) -> Result<Vec<u8>, WasmHostError> {
@@ -235,9 +383,11 @@ impl WasmPluginHandle {
   }
 
   pub async fn call_service_bytes(&self, service: &str, method: &str, payload: &[u8]) -> Result<Vec<u8>, WasmHostError> {
-    let label = format!("{service}.{method}");
-    let bytes = self.run_pooled_call(WasmLifecycleStage::Call, &label, 0, async |live| live.bindings.cordis_plugin_guest().call_on_call(&mut live.store, service, method, payload).await).await?;
-    self.check_return_size(&label, bytes.len(), self.pool.factory.limits.max_payload_bytes)?;
+    let label = || Cow::Owned(format!("{service}.{method}"));
+    let max = self.pool.factory.limits.max_payload_bytes;
+    self.check_payload_size(WasmLifecycleStage::Call, label, payload.len(), max)?;
+    let bytes = self.run_pooled_call(WasmLifecycleStage::Call, label, 0, async |live| live.bindings.cordis_plugin_guest().call_on_call(&mut live.store, service, method, payload).await).await?;
+    self.check_return_size(label, bytes.len(), max)?;
     Ok(bytes)
   }
 
@@ -542,10 +692,11 @@ struct EpochTickerEntry {
   engine: EngineWeak,
   tick_epoch: Arc<AtomicU64>,
   interval: Duration,
-  next_tick: Instant,
 }
 struct EpochTickerRegistry {
-  entries: Vec<EpochTickerEntry>,
+  entries: HashMap<u64, EpochTickerEntry>,
+  heap: BinaryHeap<Reverse<(Instant, u64)>>,
+  next_id: u64,
   generation: u64,
 }
 struct SharedEpochTicker {
@@ -556,39 +707,39 @@ static SHARED_EPOCH_TICKER: OnceLock<Arc<SharedEpochTicker>> = OnceLock::new();
 
 fn shared_epoch_ticker() -> &'static Arc<SharedEpochTicker> {
   SHARED_EPOCH_TICKER.get_or_init(|| {
-    let state = Arc::new(SharedEpochTicker { registry: Mutex::new(EpochTickerRegistry { entries: Vec::new(), generation: 0 }), notify: Condvar::new() });
+    let state = Arc::new(SharedEpochTicker { registry: Mutex::new(EpochTickerRegistry { entries: HashMap::new(), heap: BinaryHeap::new(), next_id: 0, generation: 0 }), notify: Condvar::new() });
     let worker_state = Arc::clone(&state);
     let _ = std::thread::Builder::new().name("cordis-wasm-epoch-ticker".to_owned()).spawn(move || {
       let mut to_tick: Vec<(Engine, Arc<AtomicU64>)> = Vec::new();
-      let mut to_drop: Vec<Engine> = Vec::new();
       loop {
         let (gen_before, earliest) = {
           let mut guard = lock(&worker_state.registry);
           let now = Instant::now();
-          let mut earliest: Option<Instant> = None;
-          guard.entries.retain_mut(|entry| {
-            let Some(engine) = entry.engine.upgrade() else {
-              return false;
-            };
-            if now >= entry.next_tick {
-              entry.next_tick = now + entry.interval;
-              to_tick.push((engine, Arc::clone(&entry.tick_epoch)));
-            } else {
-              to_drop.push(engine);
+          while let Some(&Reverse((deadline, _))) = guard.heap.peek() {
+            if deadline > now {
+              break;
             }
-            earliest = Some(match earliest {
-              Some(cur) => cur.min(entry.next_tick),
-              None => entry.next_tick,
-            });
-            true
-          });
+            let Some(Reverse((_, id))) = guard.heap.pop() else {
+              break;
+            };
+            let upgraded = guard.entries.get(&id).and_then(|entry| entry.engine.upgrade().map(|e| (e, Arc::clone(&entry.tick_epoch), entry.interval)));
+            match upgraded {
+              Some((engine, tick_epoch, interval)) => {
+                to_tick.push((engine, tick_epoch));
+                guard.heap.push(Reverse((now + interval, id)));
+              }
+              None => {
+                guard.entries.remove(&id);
+              }
+            }
+          }
+          let earliest = guard.heap.peek().map(|&Reverse((deadline, _))| deadline);
           (guard.generation, earliest)
         };
         for (engine, tick_epoch) in to_tick.drain(..) {
           tick_epoch.fetch_add(1, Ordering::Release);
           engine.increment_epoch();
         }
-        to_drop.clear();
         let guard = lock(&worker_state.registry);
         if guard.generation != gen_before {
           continue;
@@ -612,7 +763,11 @@ fn register_epoch_ticker(engine: &Engine, tick_epoch: Arc<AtomicU64>, interval: 
   let interval = interval.max(Duration::from_nanos(1));
   let ticker = shared_epoch_ticker();
   let mut guard = lock(&ticker.registry);
-  guard.entries.push(EpochTickerEntry { engine: engine.weak(), tick_epoch, interval, next_tick: Instant::now() + interval });
+  let id = guard.next_id;
+  guard.next_id = guard.next_id.wrapping_add(1);
+  let next_tick = Instant::now() + interval;
+  guard.entries.insert(id, EpochTickerEntry { engine: engine.weak(), tick_epoch, interval });
+  guard.heap.push(Reverse((next_tick, id)));
   guard.generation = guard.generation.wrapping_add(1);
   ticker.notify.notify_one();
 }
@@ -945,15 +1100,21 @@ impl InstanceFactory {
       let ex = store.data_mut().flush_stdio_and_take_stderr_excerpt();
       contextualize_wasmtime_error(&self.plugin_name, WasmLifecycleStage::Instantiate, None, &self.limits, e, ex)
     })?;
-    match bindings.cordis_plugin_guest().call_apply(&mut store, &self.config_bytes).await {
-      Ok(Ok(())) => store.data_mut().flush_stdio(),
-      Ok(Err(msg)) => {
+    let apply_outcome =
+      run_with_timeout(self.limits.max_call_duration, with_active_plugin_fiber(self.resources.fiber_id(), bindings.cordis_plugin_guest().call_apply(&mut store, &self.config_bytes))).await;
+    match apply_outcome {
+      Ok(Ok(Ok(()))) => store.data_mut().flush_stdio(),
+      Ok(Ok(Err(msg))) => {
         store.data_mut().flush_stdio();
         return Err(WasmHostError::GuestError(msg).with_context(WasmErrorContext::new(&*self.plugin_name, WasmLifecycleStage::Init)));
       }
-      Err(e) => {
+      Ok(Err(e)) => {
         let ex = store.data_mut().flush_stdio_and_take_stderr_excerpt();
         return Err(contextualize_wasmtime_error(&self.plugin_name, WasmLifecycleStage::Init, None, &self.limits, e, ex));
+      }
+      Err(timeout) => {
+        drop(store);
+        return Err(WasmHostError::CallTimedOut { timeout }.with_context(WasmErrorContext::new(&*self.plugin_name, WasmLifecycleStage::Init).with_trap(WasmTrapKind::CallTimedOut { timeout })));
       }
     }
     Ok(LivePluginInstance { store, bindings, limits: self.limits.clone(), tick_epoch: Arc::clone(&self.tick_epoch), deadline_tick, disposed: false })
@@ -1757,7 +1918,7 @@ impl WasmPluginLoader {
             delivery_task.abort();
             let _ = delivery_task.await;
             let max_p = u32::try_from(pool.max_instances).unwrap_or(u32::MAX);
-            let drained = pool.permits.acquire_many(max_p).await.ok();
+            let drained = run_with_timeout(pool.factory.limits.max_call_duration, pool.permits.acquire_many(max_p)).await.ok().and_then(Result::ok);
             pool.permits.close();
             drop(drained);
             let instances = std::mem::take(&mut *pool.lock_idle());
@@ -1772,11 +1933,15 @@ impl WasmPluginLoader {
                     err_out = Some(contextualize_wasmtime_error(&name, WasmLifecycleStage::Dispose, None, &live.limits, e, None));
                   } else {
                     live.arm_epoch_deadline();
-                    match live.bindings.cordis_plugin_guest().call_dispose(&mut live.store).await {
-                      Ok(()) => live.store.data_mut().flush_stdio(),
-                      Err(e) => {
+                    match run_with_timeout(live.limits.max_call_duration, live.bindings.cordis_plugin_guest().call_dispose(&mut live.store)).await {
+                      Ok(Ok(())) => live.store.data_mut().flush_stdio(),
+                      Ok(Err(e)) => {
                         let ex = live.store.data_mut().flush_stdio_and_take_stderr_excerpt();
                         err_out = Some(contextualize_wasmtime_error(&name, WasmLifecycleStage::Dispose, None, &live.limits, e, ex));
+                      }
+                      Err(timeout) => {
+                        err_out =
+                          Some(WasmHostError::CallTimedOut { timeout }.with_context(WasmErrorContext::new(&*name, WasmLifecycleStage::Dispose).with_trap(WasmTrapKind::CallTimedOut { timeout })));
                       }
                     }
                   }

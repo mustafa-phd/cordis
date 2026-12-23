@@ -139,6 +139,7 @@ pub mod error {
   use cordis_integrity::Blake3Hash;
   use std::fmt;
   use std::path::PathBuf;
+  use std::time::Duration;
 
   #[derive(Debug, Clone, Copy, PartialEq, Eq)]
   pub enum WasmLifecycleStage {
@@ -168,6 +169,7 @@ pub mod error {
   pub enum WasmTrapKind {
     OutOfFuel { budget: Option<u64> },
     EpochInterrupted { deadline_ticks: Option<u64> },
+    CallTimedOut { timeout: Duration },
     MemoryLimitExceeded { max_memory_bytes: usize },
     Unreachable,
     Other { detail: String },
@@ -179,6 +181,7 @@ pub mod error {
         Self::OutOfFuel { budget: None } => f.write_str("out of fuel"),
         Self::EpochInterrupted { deadline_ticks: Some(t) } => write!(f, "epoch interrupted (epoch deadline: {t} ticks)"),
         Self::EpochInterrupted { deadline_ticks: None } => f.write_str("epoch interrupted"),
+        Self::CallTimedOut { timeout } => write!(f, "wall-clock call timeout exceeded ({}ms)", timeout.as_millis()),
         Self::MemoryLimitExceeded { max_memory_bytes: m } => write!(f, "memory limit exceeded (max_memory_bytes: {m} bytes)"),
         Self::Unreachable => f.write_str("unreachable instruction executed"),
         Self::Other { detail } => f.write_str(detail),
@@ -240,6 +243,9 @@ pub mod error {
     #[cfg(not(target_arch = "wasm32"))]
     Wasmtime(wasmtime::Error),
     GuestError(String),
+    CallTimedOut {
+      timeout: Duration,
+    },
     CapabilityDenied(String),
     InvalidManifest(String),
     IntegrityMismatch {
@@ -324,6 +330,7 @@ pub mod error {
         #[cfg(not(target_arch = "wasm32"))]
         Self::Wasmtime(e) => write!(f, "wasmtime runtime error: {e}"),
         Self::GuestError(m) => write!(f, "wasm guest error: {m}"),
+        Self::CallTimedOut { timeout } => write!(f, "wasm call timed out after {}ms", timeout.as_millis()),
         Self::CapabilityDenied(m) => write!(f, "capability denied: {m}"),
         Self::InvalidManifest(m) => write!(f, "invalid wasm plugin manifest: {m}"),
         Self::IntegrityMismatch { plugin_name, reason } => write!(f, "integrity verification failed for plugin \"{plugin_name}\": {reason}"),
@@ -479,6 +486,7 @@ pub mod limits {
     pub const DEFAULT_POOL_TOTAL_TABLES: u32 = 256;
     pub const DEFAULT_EPOCH_TICK_INTERVAL: Duration = Duration::from_millis(50);
     pub const DEFAULT_EPOCH_DEADLINE: u64 = 100;
+    pub const DEFAULT_MAX_CALL_DURATION: Duration = Duration::from_secs(30);
     pub const DEFAULT_FUEL_ASYNC_YIELD_INTERVAL: u64 = 20_000;
     pub const DEFAULT_DISK_CACHE_CLEANUP_INTERVAL: Duration = Duration::from_secs(3600);
     pub const DEFAULT_DISK_CACHE_FILES_TOTAL_SIZE_SOFT_LIMIT: u64 = 512 * 1024 * 1024;
@@ -571,6 +579,7 @@ pub mod limits {
       pub dispose_fuel: Option<u64>,
       pub epoch_deadline: Option<u64>,
       pub epoch_tick_interval: Option<Duration>,
+      pub max_call_duration: Option<Duration>,
       pub fuel_async_yield_interval: Option<u64>,
       pub disk_cache: Option<WasmDiskCacheConfig>,
     }
@@ -626,6 +635,7 @@ pub mod limits {
           dispose_fuel: Some(1_000_000),
           epoch_deadline: Some(DEFAULT_EPOCH_DEADLINE),
           epoch_tick_interval: Some(DEFAULT_EPOCH_TICK_INTERVAL),
+          max_call_duration: Some(DEFAULT_MAX_CALL_DURATION),
           fuel_async_yield_interval: None,
           disk_cache: None,
         }
@@ -670,6 +680,7 @@ pub mod limits {
         o.initial_fuel = clamp_opt(self.initial_fuel, c.initial_fuel);
         o.dispose_fuel = clamp_opt(self.dispose_fuel, c.dispose_fuel);
         o.epoch_deadline = clamp_opt(self.epoch_deadline, c.epoch_deadline);
+        o.max_call_duration = clamp_opt_duration(self.max_call_duration, c.max_call_duration);
         o.fuel_async_yield_interval = clamp_opt(self.fuel_async_yield_interval, c.fuel_async_yield_interval);
         o
       }
@@ -698,6 +709,12 @@ pub mod limits {
       }
     }
     fn clamp_opt(r: Option<u64>, m: Option<u64>) -> Option<u64> {
+      match (r, m) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+      }
+    }
+    fn clamp_opt_duration(r: Option<Duration>, m: Option<Duration>) -> Option<Duration> {
       match (r, m) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),

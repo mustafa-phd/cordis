@@ -114,6 +114,17 @@ fn trust_store_load_from_path_enforces_file_size_symlink_and_dir_entry_bounds() 
   assert_eq!(got, b"hello-bounded");
   let err = read_regular_file_bounded_io(&small, 4).expect_err("must reject > max_bytes");
   assert!(matches!(err, WasmHostError::FileTooLarge { actual_bytes: 13, max_bytes: 4, .. }));
+
+  let dir_err = read_regular_file_bounded_io(&dir, 64).expect_err("must reject directory as non-regular file");
+  assert!(matches!(dir_err, WasmHostError::Io { .. }));
+
+  #[cfg(unix)]
+  {
+    let sym_small = dir.join("small.link");
+    std::os::unix::fs::symlink(&small, &sym_small).unwrap();
+    let sym_err = read_regular_file_bounded_io(&sym_small, 64).expect_err("must reject symlink atomically via O_NOFOLLOW");
+    assert!(matches!(sym_err, WasmHostError::Io { .. }));
+  }
 }
 
 #[tokio::test]
@@ -137,7 +148,7 @@ async fn shared_epoch_ticker_advances_multiple_loaders_without_spawning_per_load
       break;
     }
     assert!(Instant::now() < deadline, "timed out waiting for all {loader_count} loaders to advance epochs");
-    tokio::time::sleep(Duration::from_millis(5)).await;
+    tokio::task::yield_now().await;
   }
 
   assert!(WasmPluginLoader::shared_epoch_ticker_entry_count() >= loader_count);
@@ -151,6 +162,6 @@ async fn shared_epoch_ticker_advances_multiple_loaders_without_spawning_per_load
     }
     let remaining = tick_handles.iter().filter(|w| w.upgrade().is_some()).count();
     assert!(Instant::now() < prune_deadline, "timed out waiting for dropped engines to be pruned; remaining entries = {remaining}");
-    tokio::time::sleep(Duration::from_millis(5)).await;
+    tokio::task::yield_now().await;
   }
 }

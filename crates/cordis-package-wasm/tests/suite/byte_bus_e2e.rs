@@ -143,15 +143,17 @@ async fn byte_bus_host_rpc_guest_to_guest_rpc_and_pubsub_roundtrip() {
   assert_eq!(delivered, 1);
 
   // Poll until the spawned async event delivery task delivers the event to Guest A.
-  let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-  let received: Vec<(String, Vec<u8>)> = loop {
-    let batch: Vec<(String, Vec<u8>)> = handle_a.call_service_typed("svc_a", "take_events", &()).await.unwrap();
-    if !batch.is_empty() {
-      break batch;
+  let received: Vec<(String, Vec<u8>)> = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    loop {
+      let batch: Vec<(String, Vec<u8>)> = handle_a.call_service_typed("svc_a", "take_events", &()).await.unwrap();
+      if !batch.is_empty() {
+        break batch;
+      }
+      tokio::task::yield_now().await;
     }
-    assert!(tokio::time::Instant::now() < deadline, "timed out waiting for bus:ping delivery to svc_a");
-    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-  };
+  })
+  .await
+  .expect("timed out waiting for bus:ping delivery to svc_a");
   assert_eq!(received, vec![("bus:ping".to_owned(), b"hello-bus".to_vec())]);
 
   // 5. Host log sink captured guest `host.log` calls.
@@ -424,10 +426,17 @@ async fn byte_bus_enforces_payload_overflow_on_host_call_and_service_return() {
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
   let handle = obs.latest_handle().unwrap();
 
-  // 1. Oversized request payload to `host::call` is rejected before invoking the host service.
+  // 1. Oversized request payload is rejected before invoking the guest or host service.
   let oversized_req = ProxyCallRequest { service: "kv".into(), method: "set_many".into(), payload: vec![0xCCu8; max_payload + 1] };
   let req_err = handle.call_service_bytes("overflow", "proxy_call", &encode_postcard(&oversized_req).unwrap()).await.unwrap_err();
-  assert!(req_err.to_string().contains("payload size") && req_err.to_string().contains("exceeds maximum"), "expected host::call request payload overflow error, got: {req_err}");
+  assert!(
+    matches!(
+      req_err,
+      WasmHostError::Plugin { ref source, .. }
+        if matches!(**source, WasmHostError::PayloadTooLarge { actual_bytes, max_bytes } if actual_bytes > max_payload && max_bytes == max_payload)
+    ),
+    "expected inbound PayloadTooLarge error, got: {req_err}"
+  );
   assert_eq!(kv_calls.load(Ordering::Acquire), 0, "oversized host::call request must never reach the host RPC service");
 
   // 2. Oversized response payload from host RPC service is rejected by `host::call`.
@@ -598,6 +607,181 @@ async fn host_provide_enforces_max_provided_services_cap() {
   // Third service exceeds the cap and is rejected.
   let err = handle.call_service_bytes("svc_1", "provide_service", &encode_postcard("svc_3").unwrap()).await.unwrap_err();
   assert!(err.to_string().contains("provided service limit exceeded"), "expected provided service limit exceeded error, got: {err}");
+
+  fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn wire_direct_mutation_invalidates_store_service_cache() {
+  use cordis_package_wasm::host::Wire;
+
+  let ctx = Context::new();
+  let wire = Wire::for_context(&ctx).unwrap();
+  let wasm = guest_wasm_bytes();
+
+  // Register a service directly on Wire (not via ctx.provide_named).
+  let v1 = Arc::new(WasmRpcService::new_sync("wire_dyn", |_m, _p| encode_postcard(&EchoResponse { message: "v1".into(), count: 1 }).map_err(|e| e.to_string())));
+  wire.try_serve(777, "wire_dyn", v1).unwrap();
+
+  let loader = WasmPluginLoader::with_profile(WasmResourceProfile::Standard).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_provides(["caller"]);
+  let obs = WasmPluginObserver::new();
+  let comp = loader.into_component_with_observer(loader.compile_bytes_async("wire-cache", wasm.to_vec()).await.unwrap(), Inject::empty().optional_name("wire_dyn"), Some(obs.clone()));
+  let cfg = WasmPluginConfig::from_value(&E2eConfig { service_name: "caller".into(), subscribe_topic: String::new(), greeting: "c".into() }).unwrap();
+  let fiber = ctx.components().use_component_with(comp, Arc::new(cfg), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+  let handle = obs.latest_handle().unwrap();
+
+  let req = ProxyCallRequest { service: "wire_dyn".into(), method: "echo".into(), payload: Vec::new() };
+  let raw1 = handle.call_service_bytes("caller", "proxy_call", &encode_postcard(&req).unwrap()).await.unwrap();
+  let r1: EchoResponse = decode_postcard(&raw1).unwrap();
+  assert_eq!(r1.message, "v1");
+
+  // Mutate Wire directly: unserve v1 and serve v2.
+  assert!(wire.unserve_owned(777, "wire_dyn"));
+  let v2 = Arc::new(WasmRpcService::new_sync("wire_dyn", |_m, _p| encode_postcard(&EchoResponse { message: "v2".into(), count: 2 }).map_err(|e| e.to_string())));
+  wire.try_serve(777, "wire_dyn", v2).unwrap();
+
+  // Store service_cache must invalidate immediately on the next call.
+  let raw2 = handle.call_service_bytes("caller", "proxy_call", &encode_postcard(&req).unwrap()).await.unwrap();
+  let r2: EchoResponse = decode_postcard(&raw2).unwrap();
+  assert_eq!(r2.message, "v2");
+
+  // Unserving without re-registering must fail immediately instead of hitting stale cache.
+  assert!(wire.unserve_owned(777, "wire_dyn"));
+  let err = handle.call_service_bytes("caller", "proxy_call", &encode_postcard(&req).unwrap()).await.unwrap_err();
+  assert!(err.to_string().contains("not registered"), "expected not registered after unserve, got: {err}");
+
+  fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn reentrant_self_and_mutual_rpc_cycles_fail_fast_and_dispose_cleanly() {
+  let ctx = Context::new();
+  let wasm = guest_wasm_bytes();
+
+  let obs_a = WasmPluginObserver::new();
+  let obs_a_for_bridge = obs_a.clone();
+  let _bridge_disp = ctx
+    .provide_named(
+      "bridge_a",
+      Arc::new(WasmRpcService::new("bridge_a", move |method, payload| {
+        let obs = obs_a_for_bridge.clone();
+        let method = method.to_owned();
+        Box::pin(async move {
+          let handle = obs.latest_handle().ok_or_else(|| "cycle_a handle unavailable".to_owned())?;
+          handle.call_service("cycle_a", &method, payload).await.map_err(|e| e.to_string())
+        })
+      })),
+    )
+    .unwrap();
+
+  let loader_b = WasmPluginLoader::with_profile(WasmResourceProfile::Standard).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_provides(["cycle_b"]);
+  let obs_b = WasmPluginObserver::new();
+  let comp_b = loader_b.into_component_with_observer(loader_b.compile_bytes_async("cycle-b", wasm.to_vec()).await.unwrap(), Inject::from_names(["bridge_a"]), Some(obs_b.clone()));
+  let cfg_b = WasmPluginConfig::from_value(&E2eConfig { service_name: "cycle_b".into(), subscribe_topic: String::new(), greeting: "b".into() }).unwrap();
+  let fiber_b = ctx.components().use_component_with(comp_b, Arc::new(cfg_b), FiberOptions::default()).unwrap();
+  assert_eq!(fiber_b.settle().await, FiberSnapshot::Active);
+
+  let loader_a = WasmPluginLoader::with_profile(WasmResourceProfile::Standard).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_provides(["cycle_a"]);
+  let comp_a = loader_a.into_component_with_observer(loader_a.compile_bytes_async("cycle-a", wasm.to_vec()).await.unwrap(), Inject::from_names(["bridge_a", "cycle_b"]), Some(obs_a.clone()));
+  let cfg_a = WasmPluginConfig::from_value(&E2eConfig { service_name: "cycle_a".into(), subscribe_topic: String::new(), greeting: "a".into() }).unwrap();
+  let fiber_a = ctx.components().use_component_with(comp_a, Arc::new(cfg_a), FiberOptions::default()).unwrap();
+  assert_eq!(fiber_a.settle().await, FiberSnapshot::Active);
+  let handle_a = obs_a.latest_handle().unwrap();
+
+  // 1. Self-re-entrant call: cycle_a -> bridge_a -> cycle_a::echo must fail immediately.
+  let self_req = ProxyCallRequest { service: "bridge_a".into(), method: "echo".into(), payload: encode_postcard(&EchoRequest { text: "self".into(), count: 1 }).unwrap() };
+  let self_err = tokio::time::timeout(std::time::Duration::from_secs(2), handle_a.call_service_bytes("cycle_a", "proxy_call", &encode_postcard(&self_req).unwrap()))
+    .await
+    .expect("self-re-entrant call must not deadlock")
+    .unwrap_err();
+  assert!(self_err.to_string().contains("re-entrant call cycle"), "expected cycle error, got: {self_err}");
+
+  // 2. Mutual-re-entrant call: cycle_a -> cycle_b -> bridge_a -> cycle_a::echo must fail immediately.
+  let inner_req = ProxyCallRequest { service: "bridge_a".into(), method: "echo".into(), payload: encode_postcard(&EchoRequest { text: "mutual".into(), count: 2 }).unwrap() };
+  let outer_req = ProxyCallRequest { service: "cycle_b".into(), method: "proxy_call".into(), payload: encode_postcard(&inner_req).unwrap() };
+  let mutual_err = tokio::time::timeout(std::time::Duration::from_secs(2), handle_a.call_service_bytes("cycle_a", "proxy_call", &encode_postcard(&outer_req).unwrap()))
+    .await
+    .expect("mutual-re-entrant call must not deadlock")
+    .unwrap_err();
+  assert!(mutual_err.to_string().contains("re-entrant call cycle"), "expected cycle error, got: {mutual_err}");
+
+  // 3. Subsequent healthy call and disposal complete cleanly.
+  let ok_resp: EchoResponse = handle_a.call_service_typed("cycle_a", "echo", &EchoRequest { text: "ok".into(), count: 9 }).await.unwrap();
+  assert_eq!(ok_resp, EchoResponse { message: "a:ok".into(), count: 10 });
+
+  tokio::time::timeout(std::time::Duration::from_secs(2), fiber_a.dispose()).await.expect("fiber_a dispose must not hang").unwrap();
+  tokio::time::timeout(std::time::Duration::from_secs(2), fiber_b.dispose()).await.expect("fiber_b dispose must not hang").unwrap();
+}
+
+#[tokio::test]
+async fn wall_clock_call_timeout_drops_stalled_instance_releases_permit_and_recovers() {
+  use cordis_package_wasm::WasmTrapKind;
+  use std::time::Duration;
+
+  let ctx = Context::new();
+  let wasm = guest_wasm_bytes();
+
+  // Register a host RPC service that stalls forever.
+  let stalled = Arc::new(WasmRpcService::new("stalled_host", |_m, _p| Box::pin(std::future::pending())));
+  let _svc_disp = ctx.provide_named("stalled_host", stalled).unwrap();
+
+  let mut limits = WasmResourceLimits::from_profile(WasmResourceProfile::Standard);
+  limits.max_call_duration = Some(Duration::from_millis(60));
+  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_provides(["timeout_svc"]);
+  let obs = WasmPluginObserver::new();
+  let comp = loader.into_component_with_observer(loader.compile_bytes_async("timeout-plugin", wasm.to_vec()).await.unwrap(), Inject::from_names(["stalled_host"]), Some(obs.clone()));
+  let cfg = WasmPluginConfig::from_value(&E2eConfig { service_name: "timeout_svc".into(), subscribe_topic: String::new(), greeting: "alive".into() }).unwrap();
+  let fiber = ctx.components().use_component_with(comp, Arc::new(cfg), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+  let handle = obs.latest_handle().unwrap();
+
+  let stall_req = ProxyCallRequest { service: "stalled_host".into(), method: "hang".into(), payload: Vec::new() };
+  let err = tokio::time::timeout(Duration::from_secs(2), handle.call_service_bytes("timeout_svc", "proxy_call", &encode_postcard(&stall_req).unwrap()))
+    .await
+    .expect("call must time out via max_call_duration")
+    .unwrap_err();
+  assert!(matches!(err.trap_kind(), Some(WasmTrapKind::CallTimedOut { .. })), "expected CallTimedOut trap kind, got: {err:?}");
+
+  // Permit was released and cancelled instance dropped; next call instantiates fresh and succeeds.
+  let ok_resp: EchoResponse = handle.call_service_typed("timeout_svc", "echo", &EchoRequest { text: "recovered".into(), count: 3 }).await.unwrap();
+  assert_eq!(ok_resp, EchoResponse { message: "alive:recovered".into(), count: 4 });
+
+  fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn inbound_payload_limits_reject_oversized_calls_and_events_before_entering_guest() {
+  let ctx = Context::new();
+  let wasm = guest_wasm_bytes();
+
+  let mut limits = WasmResourceLimits::from_profile(WasmResourceProfile::Standard);
+  limits.max_payload_bytes = 64;
+  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_provides(["bound_svc"]).with_allowed_events(["bound:ev"]);
+  let obs = WasmPluginObserver::new();
+  let comp = loader.into_component_with_observer(loader.compile_bytes_async("inbound-bound", wasm.to_vec()).await.unwrap(), Inject::empty(), Some(obs.clone()));
+  let cfg = WasmPluginConfig::from_value(&E2eConfig { service_name: "bound_svc".into(), subscribe_topic: "bound:ev".into(), greeting: "b".into() }).unwrap();
+  let fiber = ctx.components().use_component_with(comp, Arc::new(cfg), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+  let handle = obs.latest_handle().unwrap();
+
+  let oversized = vec![0xAAu8; 128];
+  let call_err = handle.call_service_bytes("bound_svc", "echo", &oversized).await.unwrap_err();
+  let call_inner = match &call_err {
+    WasmHostError::Plugin { source, .. } => source.as_ref(),
+    other => other,
+  };
+  assert!(matches!(call_inner, WasmHostError::PayloadTooLarge { actual_bytes: 128, max_bytes: 64 }), "expected PayloadTooLarge for call, got: {call_err:?}");
+
+  let ev_err = handle.call_event_bytes("bound:ev", &oversized).await.unwrap_err();
+  let ev_inner = match &ev_err {
+    WasmHostError::Plugin { source, .. } => source.as_ref(),
+    other => other,
+  };
+  assert!(matches!(ev_inner, WasmHostError::PayloadTooLarge { actual_bytes: 128, max_bytes: 64 }), "expected PayloadTooLarge for event, got: {ev_err:?}");
+
+  // Neither oversized call entered the guest.
+  assert_eq!(obs.invocation_count(), 0);
 
   fiber.dispose().await.unwrap();
 }
