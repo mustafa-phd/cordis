@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![recursion_limit = "256"]
 
 //! Declarative command-line parser, help renderer, table-driven shell completions,
 //! and native Cordis CLI / daemon supervisor.
