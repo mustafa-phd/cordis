@@ -2,7 +2,10 @@
 
 use cordis_core::Context;
 use cordis_fs::{BoxFuture, Capabilities, FsError, FsErrorCode, FsProvider, FsResult, LocalFs, ReadOptions, ReadResult, RealpathResult, ResolveAndStatResult, StatOptions, Stats, SupportedOps};
-use cordis_server::{CompressionEncoding, Headers, Server, ServerConfig};
+#[cfg(feature = "compression")]
+use cordis_server::CompressionEncoding;
+use cordis_server::{Headers, Server, ServerConfig};
+#[cfg(feature = "compression")]
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -141,6 +144,7 @@ impl FsProvider for HookedLocalFs {
   }
 }
 
+#[cfg(feature = "compression")]
 pub fn decompress_all(enc: CompressionEncoding, data: &[u8]) -> Vec<u8> {
   let mut out = Vec::new();
   match enc {

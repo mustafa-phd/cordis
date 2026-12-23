@@ -1,23 +1,52 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+#[cfg(feature = "tls")]
+use std::sync::atomic::AtomicUsize;
+#[cfg(any(feature = "compression", feature = "tls"))]
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+#[cfg(feature = "compression")]
+use std::time::Instant;
 
+#[cfg(any(feature = "compression", feature = "tls"))]
 use bytes::Bytes;
 use cordis_core::Context;
+#[cfg(feature = "tls")]
 use cordis_http::{HttpTlsConfig, build_rustls_client_config};
+#[cfg(feature = "compression")]
+use cordis_server::CompressionEncoding;
+#[cfg(any(feature = "compression", feature = "tls"))]
+use cordis_server::HttpResponseData;
+#[cfg(feature = "compression")]
 use cordis_server::compression::{BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD, compress_bytes_async, compress_stream};
 use cordis_server::http::{format_http_date, is_fresh};
-use cordis_server::sse::{SSE_CONTENT_TYPE, SseEvent, SseKeepAlive};
-use cordis_server::{BodyLimit, CompressionConfig, CompressionEncoding, ErrorFormat, Headers, HttpResponseData, RouteOptions, Server, ServerConfig, ServerError, ServerTlsConfig};
-use futures_util::{Stream, StreamExt, future::join_all, stream};
+#[cfg(feature = "tls")]
+use cordis_server::sse::SSE_CONTENT_TYPE;
+use cordis_server::sse::{SseEvent, SseKeepAlive};
+#[cfg(feature = "tls")]
+use cordis_server::{BodyLimit, ServerTlsConfig};
+use cordis_server::{CompressionConfig, ErrorFormat, Headers, RouteOptions, Server, ServerConfig, ServerError, ServerErrorEvent};
+#[cfg(feature = "compression")]
+use futures_util::Stream;
+#[cfg(feature = "tls")]
+use futures_util::future::join_all;
+use futures_util::{StreamExt, stream};
+#[cfg(feature = "tls")]
 use ntex::SharedCfg;
+#[cfg(feature = "tls")]
 use ntex::client::Client;
+#[cfg(feature = "tls")]
 use ntex::http::{Method, Version};
+#[cfg(feature = "tls")]
 use ntex::tls::rustls::TlsConnector;
+#[cfg(feature = "tls")]
 use rcgen::{CertifiedKey, generate_simple_self_signed};
-use tokio::sync::{Barrier, Notify, mpsc};
+#[cfg(feature = "tls")]
+use tokio::sync::Barrier;
+use tokio::sync::{Notify, mpsc};
 
-use crate::common::{TestRequest, decompress_all, send, start_server};
+#[cfg(feature = "compression")]
+use crate::common::decompress_all;
+use crate::common::{TestRequest, send, start_server};
 
 #[tokio::test]
 async fn compression_sse_etag_security_headers_and_error_formats() {
@@ -70,9 +99,12 @@ async fn compression_sse_etag_security_headers_and_error_formats() {
   // Dynamic gzip compression + ETag weakening + Vary + security headers + request id
   let gz = send(&server, TestRequest::get("/compress").header("accept-encoding", "gzip")).await;
   assert_eq!(gz.status, 200);
-  assert_eq!(gz.headers().get("content-encoding").as_deref(), Some("gzip"));
-  assert_eq!(gz.headers().get("etag").as_deref(), Some("W/\"abc\""));
-  assert!(gz.headers().get("vary").unwrap_or_default().contains("Accept-Encoding"));
+  #[cfg(feature = "compression")]
+  {
+    assert_eq!(gz.headers().get("content-encoding").as_deref(), Some("gzip"));
+    assert_eq!(gz.headers().get("etag").as_deref(), Some("W/\"abc\""));
+    assert!(gz.headers().get("vary").unwrap_or_default().contains("Accept-Encoding"));
+  }
   assert_eq!(gz.headers().get("x-content-type-options").as_deref(), Some("nosniff"));
   assert!(gz.headers().has("x-request-id"));
 
@@ -83,12 +115,13 @@ async fn compression_sse_etag_security_headers_and_error_formats() {
   assert_eq!(String::from_utf8_lossy(&sse.body), "event: ping\nid: 1\ndata: line1\ndata: line2\n\n");
   assert!(SseEvent::new().event("bad\nname").is_err());
 
-  // Panic isolation + RFC 9457 ProblemDetails
+  // Panic isolation + RFC 9457 ProblemDetails (raw panic payload must be redacted)
   let pan = send(&server, TestRequest::get("/panic")).await;
   assert_eq!(pan.status, 500);
   assert_eq!(pan.headers().get("content-type").as_deref(), Some("application/problem+json"));
   let pan_body = String::from_utf8_lossy(&pan.body);
-  assert!(pan_body.contains("panicked") && pan_body.contains("boom"));
+  assert!(pan_body.contains("Internal Server Error"), "unexpected 500 body: {pan_body}");
+  assert!(!pan_body.contains("boom"), "raw panic payload leaked into 500 response: {pan_body}");
 
   // Conditional freshness helper
   let mut hdrs = Headers::new();
@@ -97,6 +130,56 @@ async fn compression_sse_etag_security_headers_and_error_formats() {
   assert!(format_http_date(0).as_deref() == Some("Thu, 01 Jan 1970 00:00:00 GMT"));
 
   ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn handler_panic_redacts_payload_in_http_500_while_reporting_to_error_event() {
+  const SECRET_SENTINEL: &str = "secret-db-password-987654";
+
+  for (format, expected_ct) in [(ErrorFormat::ProblemDetails, "application/problem+json"), (ErrorFormat::Legacy, "application/json")] {
+    let ctx = Context::new();
+    let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let captured_h = Arc::clone(&captured);
+    ctx
+      .events()
+      .on_cascade_async::<ServerErrorEvent, _>(
+        move |p, next| {
+          let captured = Arc::clone(&captured_h);
+          Box::pin(async move {
+            captured.lock().unwrap().push(p.error.to_string());
+            next().await
+          })
+        },
+        Default::default(),
+      )
+      .unwrap();
+
+    let server = start_server(&ctx, ServerConfig { error_format: format, compression: CompressionConfig::disabled(), ..ServerConfig::default() }).await;
+    server
+      .get(
+        &ctx,
+        "/panic-secret",
+        Arc::new(|_, _, _| {
+          Box::pin(async move {
+            panic!("db failure: {SECRET_SENTINEL}");
+          })
+        }),
+        RouteOptions::new(),
+      )
+      .unwrap();
+
+    let resp = send(&server, TestRequest::get("/panic-secret")).await;
+    assert_eq!(resp.status, 500);
+    assert_eq!(resp.headers().get("content-type").as_deref(), Some(expected_ct));
+    let body = resp.text();
+    assert!(!body.contains(SECRET_SENTINEL), "panic secret leaked in {format:?} response: {body}");
+    assert!(body.contains("Internal Server Error"), "missing generic 500 message in {format:?} response: {body}");
+
+    let logged = captured.lock().unwrap().clone();
+    assert!(logged.iter().any(|msg| msg.contains(SECRET_SENTINEL)), "internal ServerErrorEvent must capture raw panic payload for {format:?}, got {logged:?}");
+
+    ctx.fiber().dispose().await.unwrap();
+  }
 }
 
 #[tokio::test]
@@ -331,6 +414,7 @@ async fn sse_data_splits_all_line_endings_and_blocks_cr_injection() {
   ctx.fiber().dispose().await.unwrap();
 }
 
+#[cfg(feature = "compression")]
 #[tokio::test]
 async fn buffered_compression_large_and_small_headers_and_roundtrip() {
   assert_eq!(BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD, 16 * 1024);
@@ -421,6 +505,7 @@ async fn buffered_compression_large_and_small_headers_and_roundtrip() {
   ctx.fiber().dispose().await.unwrap();
 }
 
+#[cfg(feature = "compression")]
 #[tokio::test]
 async fn single_worker_ping_responsive_during_concurrent_large_buffered_compression() {
   let ctx = Context::new();
@@ -485,6 +570,7 @@ async fn single_worker_ping_responsive_during_concurrent_large_buffered_compress
   ctx.fiber().dispose().await.unwrap();
 }
 
+#[cfg(feature = "compression")]
 #[tokio::test]
 async fn streaming_compression_roundtrip_errors_drop_and_sync_fallback() {
   let small_chunks: Vec<Bytes> = (0..12).map(|i| Bytes::from(format!("chunk-{i:02}-{}", "a".repeat(4086)))).collect();
@@ -589,6 +675,7 @@ async fn streaming_compression_roundtrip_errors_drop_and_sync_fallback() {
   assert_eq!(decompress_all(CompressionEncoding::Gzip, &sync_out), expected_sync);
 }
 
+#[cfg(feature = "compression")]
 #[test]
 fn single_thread_runtime_timer_avoids_stalls_during_4kib_streaming_compression() {
   use std::pin::Pin;
@@ -659,6 +746,7 @@ fn single_thread_runtime_timer_avoids_stalls_during_4kib_streaming_compression()
   });
 }
 
+#[cfg(feature = "compression")]
 #[test]
 fn concurrent_compressed_streams_do_not_stall_small_blocking_pool() {
   let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(2).enable_all().build().unwrap();
@@ -722,6 +810,7 @@ fn concurrent_compressed_streams_do_not_stall_small_blocking_pool() {
   });
 }
 
+#[cfg(feature = "compression")]
 #[tokio::test]
 async fn streaming_compression_multichunk_roundtrip_and_cancellation() {
   let chunks: Vec<Bytes> = (0..32)
@@ -814,16 +903,19 @@ async fn streaming_compression_multichunk_roundtrip_and_cancellation() {
 // HTTP/2 streaming, multiplexing, SSE, and cancellation
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "tls")]
 struct SelfSignedMaterial {
   cert_pem: Vec<u8>,
   key_pem: Vec<u8>,
 }
 
+#[cfg(feature = "tls")]
 fn generate_localhost_cert() -> SelfSignedMaterial {
   let CertifiedKey { cert, signing_key } = generate_simple_self_signed(vec!["localhost".to_owned(), "127.0.0.1".to_owned()]).expect("generate self-signed cert");
   SelfSignedMaterial { cert_pem: cert.pem().into_bytes(), key_pem: signing_key.serialize_pem().into_bytes() }
 }
 
+#[cfg(feature = "tls")]
 async fn run_h2_client<F, Fut, T>(cert_pem: Vec<u8>, f: F) -> T
 where
   F: FnOnce(Client) -> Fut + Send + 'static,
@@ -844,6 +936,7 @@ where
   .expect("h2 client task panicked")
 }
 
+#[cfg(feature = "tls")]
 #[tokio::test]
 async fn h2_streamed_post_and_put_without_content_length_deliver_all_chunks() {
   let mat = generate_localhost_cert();
@@ -916,6 +1009,7 @@ async fn h2_streamed_post_and_put_without_content_length_deliver_all_chunks() {
   ctx.fiber().dispose().await.unwrap();
 }
 
+#[cfg(feature = "tls")]
 #[tokio::test]
 async fn h2_streamed_body_exceeding_body_limit_returns_413_incrementally() {
   let mat = generate_localhost_cert();
@@ -966,6 +1060,7 @@ async fn h2_streamed_body_exceeding_body_limit_returns_413_incrementally() {
   ctx.fiber().dispose().await.unwrap();
 }
 
+#[cfg(feature = "tls")]
 #[tokio::test]
 async fn h2_bodyless_get_with_end_stream_succeeds_cleanly() {
   let mat = generate_localhost_cert();
@@ -1005,6 +1100,7 @@ async fn h2_bodyless_get_with_end_stream_succeeds_cleanly() {
   ctx.fiber().dispose().await.unwrap();
 }
 
+#[cfg(feature = "tls")]
 #[tokio::test]
 async fn h2_concurrent_multiplexed_streams_over_single_connection() {
   const STREAM_COUNT: usize = 6;
@@ -1078,6 +1174,7 @@ async fn h2_concurrent_multiplexed_streams_over_single_connection() {
   ctx.fiber().dispose().await.unwrap();
 }
 
+#[cfg(feature = "tls")]
 #[tokio::test]
 async fn h2_sse_streaming_delivers_incremental_events() {
   let mat = generate_localhost_cert();
@@ -1144,11 +1241,13 @@ async fn h2_sse_streaming_delivers_incremental_events() {
   ctx.fiber().dispose().await.unwrap();
 }
 
+#[cfg(feature = "tls")]
 struct StreamDropGuard {
   dropped: Arc<AtomicBool>,
   notify: Arc<Notify>,
 }
 
+#[cfg(feature = "tls")]
 impl Drop for StreamDropGuard {
   fn drop(&mut self) {
     self.dropped.store(true, Ordering::Release);
@@ -1156,6 +1255,7 @@ impl Drop for StreamDropGuard {
   }
 }
 
+#[cfg(feature = "tls")]
 #[tokio::test]
 async fn h2_rst_stream_cancellation_cleans_up_without_breaking_siblings() {
   let mat = generate_localhost_cert();
