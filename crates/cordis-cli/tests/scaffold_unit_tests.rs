@@ -2,7 +2,7 @@
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use cordis_cli::scaffold::{
     BuiltinTemplate, CreateArgs, ScaffoldOptions, TargetState, ensure_safe_overwrite_target,
@@ -32,8 +32,8 @@ impl Drop for TempDir {
 }
 
 fn temp_test_dir(tag: &str) -> TempDir {
-    static COUNTER: AtomicUsize = AtomicUsize::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
         "cordis-scaffold-unit-{tag}-{}-{n}",
         std::process::id()
@@ -69,9 +69,6 @@ fn stdin_eof_exits_nonzero_and_leaves_no_partial_dir() {
     );
     assert_eq!(code2, 1);
     assert!(!cwd2.join("demo").exists());
-
-    let _ = std::fs::remove_dir_all(&cwd);
-    let _ = std::fs::remove_dir_all(&cwd2);
 }
 
 #[cfg(unix)]
@@ -93,8 +90,6 @@ fn refuses_preexisting_symlinked_parent_directory() {
     );
     assert!(!outside.join("main.rs").exists());
     assert!(!target.join("Cargo.toml").exists());
-
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]
@@ -137,8 +132,6 @@ fn ensure_safe_overwrite_target_blocks_cwd_and_ancestors_and_allows_siblings() {
         std::fs::read_to_string(nested.join("keep.txt")).unwrap(),
         "safe"
     );
-
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[cfg(unix)]
@@ -156,8 +149,6 @@ fn ensure_safe_overwrite_target_resolves_symlinked_cwd_and_parent() {
     let symlinked_cwd = linked_parent.join("sub");
     assert!(ensure_safe_overwrite_target(&real_sub, &symlinked_cwd, "sub").is_err());
     assert!(ensure_safe_overwrite_target(&real_parent, &symlinked_cwd, "real").is_err());
-
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]
@@ -195,8 +186,6 @@ fn ignore_existing_scaffolds_into_non_empty_cwd_preserving_existing_files() {
     assert!(cwd.join("cordis.yml").is_file());
     assert!(cwd.join("rust-toolchain.toml").is_file());
     assert!(cwd.join("README.md").is_file());
-
-    let _ = std::fs::remove_dir_all(&cwd);
 }
 
 #[test]
@@ -221,7 +210,6 @@ fn interactive_non_empty_prompt_supports_ignore_retry_and_cancel() {
         std::fs::read_to_string(dot_cwd.join("Cargo.toml")).unwrap(),
         "# keep me\n"
     );
-    let _ = std::fs::remove_dir_all(&dot_cwd);
 
     // 1. Selecting option 3 ("Ignore files and continue") on a non-empty sibling succeeds non-destructively.
     let cwd = temp_test_dir("interactive-ignore-sibling");
@@ -297,10 +285,6 @@ fn interactive_non_empty_prompt_supports_ignore_retry_and_cancel() {
         "still-here"
     );
     assert!(!cancel_target.join("Cargo.toml").exists());
-
-    let _ = std::fs::remove_dir_all(&cwd);
-    let _ = std::fs::remove_dir_all(&cwd_retry);
-    let _ = std::fs::remove_dir_all(&cwd_cancel);
 }
 
 #[test]
@@ -342,8 +326,6 @@ fn dry_run_and_yes_errors_reflect_ignore_existing_mode() {
         );
         assert_eq!(c, 1);
     }
-
-    let _ = std::fs::remove_dir_all(&cwd);
 }
 
 #[test]
@@ -386,8 +368,6 @@ fn rejects_forced_and_ignore_existing_conflict_and_file_target_with_ignore_exist
             "original-bytes"
         );
     }
-
-    let _ = std::fs::remove_dir_all(&cwd);
 }
 
 #[test]
@@ -432,8 +412,6 @@ fn ignore_existing_partial_write_cleanup_preserves_preexisting_files_and_dirs() 
         "// preexisting source\n"
     );
     assert!(cwd.join("cordis.yml").is_dir());
-
-    let _ = std::fs::remove_dir_all(&cwd);
 }
 
 #[cfg(unix)]
@@ -496,7 +474,4 @@ fn ignore_existing_refuses_symlink_targets_and_preserves_preexisting_files() {
         std::fs::read_to_string(cwd2.join("Cargo.toml")).unwrap(),
         "# preexisting cargo\n"
     );
-
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::remove_dir_all(&base2);
 }

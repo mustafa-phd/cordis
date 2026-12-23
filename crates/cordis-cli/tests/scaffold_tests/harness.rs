@@ -1,22 +1,46 @@
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_cordis")
 }
 
-pub(crate) fn make_temp_dir(prefix: &str) -> PathBuf {
-    static COUNTER: AtomicUsize = AtomicUsize::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!(
-        "cordis-create-test-{prefix}-{}-{n}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+pub(crate) struct TempDir(PathBuf);
+
+impl TempDir {
+    pub(crate) fn new(prefix: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cordis-create-test-{prefix}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for TempDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 pub(crate) struct CliRunResult {
@@ -25,20 +49,11 @@ pub(crate) struct CliRunResult {
     pub(crate) stderr: String,
     pub(crate) output: String,
     pub(crate) cwd: PathBuf,
-    cleanup: bool,
-}
-
-impl Drop for CliRunResult {
-    fn drop(&mut self) {
-        if self.cleanup {
-            let _ = std::fs::remove_dir_all(&self.cwd);
-        }
-    }
+    _owned_dir: Option<TempDir>,
 }
 
 pub(crate) struct CliRunOptions<'a> {
-    pub(crate) cwd: PathBuf,
-    pub(crate) cleanup: bool,
+    pub(crate) cwd: &'a Path,
     pub(crate) args: &'a [&'a str],
     pub(crate) stdin_data: Option<&'a str>,
     pub(crate) extra_env: &'a [(&'a str, &'a str)],
@@ -46,7 +61,7 @@ pub(crate) struct CliRunOptions<'a> {
 
 pub(crate) fn run_cli_with(opts: CliRunOptions<'_>) -> CliRunResult {
     let mut cmd = Command::new(bin_path());
-    cmd.current_dir(&opts.cwd)
+    cmd.current_dir(opts.cwd)
         .arg("new")
         .args(opts.args)
         .stdin(Stdio::piped())
@@ -73,18 +88,19 @@ pub(crate) fn run_cli_with(opts: CliRunOptions<'_>) -> CliRunResult {
         stdout,
         stderr,
         output,
-        cwd: opts.cwd,
-        cleanup: opts.cleanup,
+        cwd: opts.cwd.to_path_buf(),
+        _owned_dir: None,
     }
 }
 
 pub(crate) fn run_cli(args: &[&str], stdin_data: Option<&str>) -> CliRunResult {
-    let cwd = make_temp_dir("run");
-    run_cli_with(CliRunOptions {
-        cwd,
-        cleanup: true,
+    let dir = TempDir::new("run");
+    let mut res = run_cli_with(CliRunOptions {
+        cwd: &dir,
         args,
         stdin_data,
         extra_env: &[],
-    })
+    });
+    res._owned_dir = Some(dir);
+    res
 }

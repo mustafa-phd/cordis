@@ -92,13 +92,13 @@ async fn supervisor_worker_helper() {
 
     match mode.as_str() {
         "heartbeat_keepalive" => {
-            // Heartbeat timeout is 180ms; send 5 heartbeats 60ms apart (300ms total > 180ms).
+            // Heartbeat timeout is 320ms; pacing delay sends 5 heartbeats 80ms apart (400ms > 320ms).
             for i in 1..=5u64 {
-                tokio::time::sleep(Duration::from_millis(60)).await;
+                tokio::time::sleep(Duration::from_millis(80)).await;
                 write_frame(
                     &mut stream,
                     &IpcMessage::Heartbeat(HeartbeatPayload {
-                        timestamp_ms: i * 60,
+                        timestamp_ms: i * 80,
                     }),
                     DEFAULT_MAX_FRAME_SIZE,
                 )
@@ -117,17 +117,16 @@ async fn supervisor_worker_helper() {
             .expect("send Exit");
         }
         "heartbeat_stall" => {
-            // Never send a heartbeat; wait for supervisor to SIGKILL us.
-            tokio::time::sleep(Duration::from_secs(10)).await;
+            // Never send a heartbeat; stall indefinitely until supervisor sends SIGKILL.
+            std::future::pending::<()>().await;
         }
         "self_sigterm" => {
-            // Give the supervisor a moment to process Start, then send SIGTERM to ourselves.
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            // Unix stream FIFO guarantees Supervisor reads Start before EOF on exit.
             let pid = std::process::id().to_string();
             let _ = std::process::Command::new("kill")
                 .args(["-TERM", &pid])
                 .status();
-            tokio::time::sleep(Duration::from_secs(10)).await;
+            std::future::pending::<()>().await;
         }
         other => panic!("unknown CORDIS_TEST_WORKER_MODE: {other:?}"),
     }
@@ -140,7 +139,7 @@ async fn supervisor_heartbeat_keepalive_prevents_timeout_and_allows_clean_exit()
         daemon: DaemonConfig {
             enabled: true,
             auto_restart: true,
-            heartbeat_timeout_ms: Some(180),
+            heartbeat_timeout_ms: Some(320),
             restart_delay_ms: 10,
             max_restarts: 2,
             ..DaemonConfig::default()

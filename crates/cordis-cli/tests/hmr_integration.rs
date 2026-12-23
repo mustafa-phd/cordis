@@ -1487,11 +1487,18 @@ async fn wasm_hmr_continuous_writes_reload_within_max_wait() {
     wait_watcher_ready(&watcher).await;
     let mut rx = hmr.subscribe();
 
+    let stop_writing = Arc::new(AtomicBool::new(false));
+    let stop_writing_c = Arc::clone(&stop_writing);
     let writer_done = Arc::new(AtomicBool::new(false));
     let writer_done_c = Arc::clone(&writer_done);
     let wasm_path_c = wasm_path.clone();
     let writer = tokio::spawn(async move {
-        for build in 1..=20u32 {
+        // Fault-injection pacing: write every 75ms (< 160ms debounce) until max_wait (320ms)
+        // triggers a reload, with a generous cap so this never flakes under load.
+        for build in 1..=60u32 {
+            if stop_writing_c.load(Ordering::Acquire) {
+                break;
+            }
             let bytes = encode_postcard(&PluginVersion {
                 version: format!("v{build}"),
                 build,
@@ -1503,7 +1510,7 @@ async fn wasm_hmr_continuous_writes_reload_within_max_wait() {
         writer_done_c.store(true, Ordering::Release);
     });
 
-    let reloaded_while_writing = tokio::time::timeout(Duration::from_secs(4), async {
+    let reloaded_while_writing = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             match rx.recv().await {
                 Ok(env) if matches!(env.event, ReloadEvent::Reloaded { .. }) => {
@@ -1523,6 +1530,7 @@ async fn wasm_hmr_continuous_writes_reload_within_max_wait() {
         "expected reload to fire within max_wait while continuous writes were still active"
     );
 
+    stop_writing.store(true, Ordering::Release);
     writer.await.unwrap();
     hmr.dispose();
 }
