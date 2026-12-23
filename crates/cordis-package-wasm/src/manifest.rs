@@ -557,8 +557,147 @@ mod sidecar_io {
   use super::{DEFAULT_MAX_SIDECAR_MANIFEST_BYTES, WASM_MANIFEST_SIDECAR_EXT, WasmPluginManifest, inv};
   use crate::abi::decode_postcard;
   use crate::error::WasmHostError;
-  use std::io::Read as _;
-  use std::path::{Path, PathBuf};
+  #[cfg(any(unix, windows))]
+  use cap_std::fs::OpenOptionsExt as _;
+  use cap_std::{
+    ambient_authority,
+    fs::{Dir as CapDir, OpenOptions as CapOpenOptions},
+  };
+  use std::ffi::OsStr;
+  use std::io::{self, Read as _};
+  use std::path::{Component, Path, PathBuf};
+
+  #[cfg(windows)]
+  const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+  #[cfg(windows)]
+  const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+  #[cfg(not(any(unix, windows)))]
+  fn unsupported_target() -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, "atomic symlink-safe open is not supported on this target")
+  }
+
+  fn split_base_and_components(path: &Path) -> io::Result<(PathBuf, Vec<&OsStr>)> {
+    let mut base = PathBuf::new();
+    let mut comps = Vec::new();
+    for comp in path.components() {
+      match comp {
+        Component::Prefix(p) => base.push(p.as_os_str()),
+        Component::RootDir => base.push(comp.as_os_str()),
+        Component::CurDir => {}
+        Component::Normal(s) => comps.push(s),
+        Component::ParentDir => return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("parent traversal ('..') disallowed in path: {}", path.display()))),
+      }
+    }
+    if base.as_os_str().is_empty() {
+      base.push(".");
+    }
+    Ok((base, comps))
+  }
+
+  fn open_dir_step(dir: &CapDir, name: &OsStr) -> io::Result<CapDir> {
+    #[cfg(unix)]
+    {
+      let mut opts = CapOpenOptions::new();
+      opts.read(true).custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
+      Ok(CapDir::from_std_file(dir.open_with(name, &opts)?.into_std()))
+    }
+    #[cfg(windows)]
+    {
+      let mut opts = CapOpenOptions::new();
+      opts.read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+      let f = dir.open_with(name, &opts)?;
+      let meta = f.metadata()?;
+      if meta.file_type().is_symlink() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("symlink directory component rejected: {}", Path::new(name).display())));
+      }
+      if !meta.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::NotADirectory, format!("path component is not a directory: {}", Path::new(name).display())));
+      }
+      Ok(CapDir::from_std_file(f.into_std()))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+      let _ = (dir, name);
+      Err(unsupported_target())
+    }
+  }
+
+  pub(crate) fn open_or_create_dir_nofollow(path: &Path, mode: Option<u32>) -> io::Result<CapDir> {
+    #[cfg(not(any(unix, windows)))]
+    {
+      let _ = (path, mode);
+      return Err(unsupported_target());
+    }
+    #[cfg(any(unix, windows))]
+    {
+      let (base, comps) = split_base_and_components(path)?;
+      let mut cur = CapDir::open_ambient_dir(&base, ambient_authority())?;
+      for comp in comps {
+        cur = match open_dir_step(&cur, comp) {
+          Ok(next) => next,
+          Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+              use cap_std::fs::DirBuilderExt as _;
+              let mut b = cap_std::fs::DirBuilder::new();
+              if let Some(m) = mode {
+                b.mode(m & 0o7777);
+              }
+              match cur.create_dir_with(comp, &b) {
+                Ok(()) => {}
+                Err(ce) if ce.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(ce) => return Err(ce),
+              }
+            }
+            #[cfg(not(unix))]
+            {
+              let _ = mode;
+              match cur.create_dir(comp) {
+                Ok(()) => {}
+                Err(ce) if ce.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(ce) => return Err(ce),
+              }
+            }
+            open_dir_step(&cur, comp)?
+          }
+          Err(e) => return Err(e),
+        };
+      }
+      Ok(cur)
+    }
+  }
+
+  fn open_regular_file_nofollow_read(path: &Path) -> io::Result<std::fs::File> {
+    #[cfg(not(any(unix, windows)))]
+    {
+      let _ = path;
+      return Err(unsupported_target());
+    }
+    #[cfg(any(unix, windows))]
+    {
+      let (base, comps) = split_base_and_components(path)?;
+      let Some((&leaf, parents)) = comps.split_last() else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("path {} has no file name", path.display())));
+      };
+      let mut cur = CapDir::open_ambient_dir(&base, ambient_authority())?;
+      for comp in parents {
+        cur = open_dir_step(&cur, comp)?;
+      }
+      let mut opts = CapOpenOptions::new();
+      opts.read(true);
+      #[cfg(unix)]
+      opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+      #[cfg(windows)]
+      opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+      let file = cur.open_with(leaf, &opts)?.into_std();
+      let meta = file.metadata()?;
+      if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("path {} is not a regular file", path.display())));
+      }
+      Ok(file)
+    }
+  }
 
   fn sidecar_candidates(p: &Path) -> (PathBuf, Option<PathBuf>) {
     let mut os = p.as_os_str().to_os_string();
@@ -574,24 +713,10 @@ mod sidecar_io {
   }
   pub fn read_regular_file_bounded_io(path: &Path, max_bytes: usize) -> Result<Vec<u8>, WasmHostError> {
     let io_err = |source| WasmHostError::Io { path: path.to_path_buf(), source };
-    #[cfg(not(unix))]
-    {
-      let sym = std::fs::symlink_metadata(path).map_err(io_err)?;
-      if sym.file_type().is_symlink() || !sym.is_file() {
-        return Err(io_err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("path {} is not a regular file", path.display()))));
-      }
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-      use std::os::unix::fs::OpenOptionsExt;
-      opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
-    }
-    let file = opts.open(path).map_err(io_err)?;
+    let file = open_regular_file_nofollow_read(path).map_err(io_err)?;
     let meta = file.metadata().map_err(io_err)?;
     if !meta.is_file() {
-      return Err(io_err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("path {} is not a regular file", path.display()))));
+      return Err(io_err(io::Error::new(io::ErrorKind::InvalidInput, format!("path {} is not a regular file", path.display()))));
     }
     let len = meta.len();
     if len > max_bytes as u64 {
@@ -647,6 +772,8 @@ mod sidecar_io {
     load_wasm_sidecar_manifest_confined(wasm_path, None, DEFAULT_MAX_SIDECAR_MANIFEST_BYTES)
   }
 }
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use sidecar_io::open_or_create_dir_nofollow;
 #[cfg(not(target_arch = "wasm32"))]
 pub use sidecar_io::{find_wasm_sidecar_manifest, load_wasm_sidecar_manifest, load_wasm_sidecar_manifest_confined, read_regular_file_bounded_io};
 

@@ -168,3 +168,29 @@ fn non_regular_file_directory_at_sidecar_path_is_rejected() {
   let err = load_wasm_sidecar_manifest_confined(&wasm_alt, Some(&base_dir), DEFAULT_MAX_SIDECAR_MANIFEST_BYTES).expect_err("directory at .manifest.postcard must be rejected");
   assert!(matches!(err, WasmHostError::InvalidManifest(ref msg) if msg.contains("regular file")), "expected InvalidManifest mentioning regular file, got {err:?}");
 }
+
+#[cfg(unix)]
+#[test]
+fn read_regular_file_bounded_io_rejects_leaf_and_parent_directory_symlinks() {
+  use cordis_package_wasm::manifest::read_regular_file_bounded_io;
+  use std::os::unix::fs::symlink;
+
+  let temp = TempDir::new("bounded-io-symlinks");
+  let real_dir = temp.path().join("real");
+  let outside_dir = temp.path().join("outside");
+  std::fs::create_dir_all(&real_dir).unwrap();
+  std::fs::create_dir_all(&outside_dir).unwrap();
+
+  let secret = outside_dir.join("secret.wasm");
+  std::fs::write(&secret, b"\0asm\x0d\x00\x01\x00").unwrap();
+
+  // Leaf symlink rejected.
+  let leaf_link = real_dir.join("leaf.wasm");
+  symlink(&secret, &leaf_link).unwrap();
+  assert!(read_regular_file_bounded_io(&leaf_link, 1024).is_err());
+
+  // Parent-directory symlink rejected.
+  let parent_link = temp.path().join("sym_parent");
+  symlink(&outside_dir, &parent_link).unwrap();
+  assert!(read_regular_file_bounded_io(&parent_link.join("secret.wasm"), 1024).is_err());
+}

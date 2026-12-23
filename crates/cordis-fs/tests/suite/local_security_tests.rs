@@ -929,3 +929,51 @@ async fn local_confined_recursive_remove_over_dir_symlink_leaves_outside_intact(
   assert!(!container.exists());
   assert_eq!(std::fs::read(&outside_file).unwrap(), b"MUST_SURVIVE");
 }
+
+#[test]
+fn safe_open_rejects_leaf_symlink_parent_symlink_and_parent_traversal() {
+  use cordis_fs::safe_open::{SafeOpenOptions, create_dir_all_nofollow, open_dir_nofollow, open_file_nofollow, open_file_nofollow_in};
+  use std::io::Read as _;
+
+  let base = TempDir::new("safe-open-symlinks");
+  let root = std::fs::canonicalize(base.path()).unwrap();
+  let real_dir = root.join("real");
+  let outside = root.join("outside");
+  std::fs::create_dir_all(&real_dir).unwrap();
+  std::fs::create_dir_all(&outside).unwrap();
+
+  let real_file = real_dir.join("data.txt");
+  std::fs::write(&real_file, b"hello-safe").unwrap();
+  let outside_file = outside.join("secret.txt");
+  std::fs::write(&outside_file, b"secret").unwrap();
+
+  // 1. Regular file opens cleanly.
+  let mut buf = String::new();
+  open_file_nofollow(&real_file, SafeOpenOptions::read_only()).unwrap().read_to_string(&mut buf).unwrap();
+  assert_eq!(buf, "hello-safe");
+
+  // 2. Leaf symlink is atomically rejected.
+  let leaf_link = real_dir.join("leaf_link.txt");
+  symlink(&outside_file, &leaf_link).unwrap();
+  assert!(open_file_nofollow(&leaf_link, SafeOpenOptions::read_only()).is_err());
+  assert!(open_file_nofollow_in(&real_dir, Path::new("leaf_link.txt"), SafeOpenOptions::read_only()).is_err());
+
+  // 3. Dangling leaf symlink with create+append is rejected and target is never created.
+  let dangling_target = outside.join("must_not_create.log");
+  let dangling_link = real_dir.join("dangling.log");
+  symlink(&dangling_target, &dangling_link).unwrap();
+  assert!(open_file_nofollow(&dangling_link, SafeOpenOptions::append_create()).is_err());
+  assert!(!dangling_target.exists());
+
+  // 4. Parent-directory symlink is atomically rejected for both file and directory open/create.
+  let parent_link = root.join("sym_parent");
+  symlink(&outside, &parent_link).unwrap();
+  assert!(open_file_nofollow(&parent_link.join("secret.txt"), SafeOpenOptions::read_only()).is_err());
+  assert!(open_dir_nofollow(&parent_link).is_err());
+  assert!(create_dir_all_nofollow(&parent_link.join("nested_escape"), None).is_err());
+  assert!(!outside.join("nested_escape").exists());
+
+  // 5. Parent traversal ('..') is rejected.
+  assert!(open_file_nofollow(&real_dir.join("..").join("outside").join("secret.txt"), SafeOpenOptions::read_only()).is_err());
+  assert!(open_file_nofollow_in(&real_dir, Path::new("../outside/secret.txt"), SafeOpenOptions::read_only()).is_err());
+}

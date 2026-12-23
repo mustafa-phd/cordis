@@ -12,7 +12,7 @@ pub use native::{FileExporter, FileExporterConfig, RotationPolicy};
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
   use std::collections::BTreeMap;
-  use std::fs::{self, File, OpenOptions};
+  use std::fs::{self, File};
   use std::io::{self, BufWriter, Write};
   use std::path::{Path, PathBuf};
   use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -289,14 +289,7 @@ mod native {
     }
   }
   fn open_log_file_nofollow(path: &Path) -> io::Result<(File, fs::Metadata)> {
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-      use std::os::unix::fs::OpenOptionsExt as _;
-      opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
-    }
-    let file = opts.open(path)?;
+    let file = cordis_fs::safe_open::open_file_nofollow(path, cordis_fs::safe_open::SafeOpenOptions::append_create())?;
     let meta = file.metadata()?;
     if !meta.is_file() {
       return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("log path {} is not a regular file", path.display())));
@@ -426,7 +419,7 @@ mod native {
     }
     pub fn with_queue_capacity(config: FileExporterConfig, capacity: usize) -> io::Result<Self> {
       if let Some(p) = config.path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(p)?;
+        cordis_fs::safe_open::create_dir_all_nofollow(p, None)?;
       }
       let (f, meta) = open_log_file_nofollow(&config.path)?;
       let active_day = now_ms() / 86_400_000;

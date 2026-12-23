@@ -9,7 +9,7 @@ repository.workspace = true
 
 [features]
 default = ["local", "memory"]
-local = ["dep:cap-std", "dep:notify"]
+local = ["dep:notify"]
 memory = []
 
 [dependencies]
@@ -21,7 +21,7 @@ serde = { workspace = true }
 url = { workspace = true, features = ["serde"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-cap-std = { workspace = true, optional = true }
+cap-std = { workspace = true }
 notify = { version = "8", optional = true }
 tokio = { workspace = true, features = ["fs", "io-util", "rt"] }
 
