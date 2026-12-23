@@ -271,7 +271,7 @@ fn ledger_checkpoint_sign_verify_roundtrip_and_attack_rejection() {
 
   // 6. Reject unsupported checkpoint version (both decode and verify).
   let mut future_cp = decoded.clone();
-  future_cp.version = 3;
+  future_cp.version = 4;
   let future_wire = future_cp.to_postcard().unwrap();
   assert!(matches!(
       LedgerCheckpoint::from_postcard(&future_wire),
@@ -1227,4 +1227,190 @@ fn ml_dsa_65_secret_key_needs_drop_and_clone_survives_drop() {
   drop(kp);
   let sig = sk_clone.sign_deterministic(b"post-drop-signing", b"cordis.drop.v1").expect("cloned secret key signs after original dropped");
   assert!(pk.verify_strict(b"post-drop-signing", &sig, b"cordis.drop.v1").is_ok());
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn multi_signed_envelope_quorum_dedup_revocation_tamper_and_bounded_decode() {
+  #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+  struct ReleaseBody {
+    name: String,
+    digest: Blake3Hash,
+  }
+
+  let kp1 = MlDsa65Keypair::from_seed(&[0xc1u8; ML_DSA_65_SEED_LEN]);
+  let kp2 = MlDsa65Keypair::from_seed(&[0xc2u8; ML_DSA_65_SEED_LEN]);
+  let kp3 = MlDsa65Keypair::from_seed(&[0xc3u8; ML_DSA_65_SEED_LEN]);
+  let kp_untrusted = MlDsa65Keypair::from_seed(&[0xc4u8; ML_DSA_65_SEED_LEN]);
+
+  let mut store = TrustStore::new();
+  let id1 = store.insert(kp1.public_key().clone()).unwrap();
+  store.insert(kp2.public_key().clone()).unwrap();
+  store.insert(kp3.public_key().clone()).unwrap();
+
+  let ctx = b"cordis:test:multisig:v1";
+  let digest_fn = |ver: u16, body: &ReleaseBody| {
+    let mut h = Blake3Hasher::new();
+    h.update(b"cordis:test:multisig:v1\0").update(&ver.to_le_bytes()).update_len_prefixed(body.name.as_bytes()).update(body.digest.as_bytes());
+    h.finalize()
+  };
+
+  let body = ReleaseBody { name: "plugin.wasm".into(), digest: blake3_hash(b"wasm-artifact") };
+  let mut env = MultiSignedEnvelope::sign_deterministic(kp1.secret_key(), 1, body.clone(), ctx, digest_fn).expect("initial sign");
+  assert_eq!(env.body, body);
+  assert_eq!(env.signatures.len(), 1);
+
+  // Threshold 0 is always rejected.
+  assert_eq!(env.verify_quorum(&store, 1, ctx, 0, digest_fn), Err(IntegrityError::InvalidThreshold { threshold: 0 }));
+
+  // 1-of-3 passes threshold 1, fails threshold 2.
+  assert_eq!(env.verify_quorum(&store, 1, ctx, 1, digest_fn), Ok(1));
+  assert_eq!(env.verify_quorum(&store, 1, ctx, 2, digest_fn), Err(IntegrityError::QuorumNotMet { required: 2, verified: 1 }));
+
+  // Duplicate signature from the same trusted key must NOT count twice.
+  let mut dup_env = env.clone();
+  dup_env.cosign_deterministic(kp1.secret_key(), ctx, digest_fn).expect("duplicate cosign");
+  assert_eq!(dup_env.signatures.len(), 2);
+  assert_eq!(dup_env.verify_quorum(&store, 1, ctx, 2, digest_fn), Err(IntegrityError::QuorumNotMet { required: 2, verified: 1 }));
+
+  // Untrusted key co-signature does NOT count toward quorum.
+  let mut untrusted_env = env.clone();
+  untrusted_env.cosign_deterministic(kp_untrusted.secret_key(), ctx, digest_fn).expect("untrusted cosign");
+  assert_eq!(untrusted_env.verify_quorum(&store, 1, ctx, 2, digest_fn), Err(IntegrityError::QuorumNotMet { required: 2, verified: 1 }));
+
+  // Append second distinct trusted co-signature without mutating body.
+  env.cosign_deterministic(kp2.secret_key(), ctx, digest_fn).expect("cosign kp2");
+  assert_eq!(env.body, body);
+  assert_eq!(env.signatures.len(), 2);
+  assert_eq!(env.verify_quorum(&store, 1, ctx, 2, digest_fn), Ok(2));
+  assert_eq!(env.verify_quorum(&store, 1, ctx, 3, digest_fn), Err(IntegrityError::QuorumNotMet { required: 3, verified: 2 }));
+
+  // Postcard round-trip, trailing-byte rejection, version mismatch, and oversized rejection.
+  let wire = env.to_postcard().expect("encode multisig envelope");
+  let decoded: MultiSignedEnvelope<ReleaseBody> = MultiSignedEnvelope::from_postcard(&wire, 1, "release envelope").expect("decode multisig envelope");
+  assert_eq!(decoded, env);
+  assert_eq!(decoded.verify_quorum(&store, 1, ctx, 2, digest_fn), Ok(2));
+
+  let mut trailing = wire.clone();
+  trailing.push(0x01);
+  assert!(matches!(MultiSignedEnvelope::<ReleaseBody>::from_postcard(&trailing, 1, "release envelope"), Err(IntegrityError::Serialization(msg)) if msg.contains("trailing")));
+  assert!(matches!(MultiSignedEnvelope::<ReleaseBody>::from_postcard(&wire, 2, "release envelope"), Err(IntegrityError::Serialization(_))));
+  assert!(matches!(
+    decode_versioned_postcard_with_max_bytes::<MultiSignedEnvelope<ReleaseBody>>(&wire, wire.len() - 1, 1, |e| e.version, "release envelope"),
+    Err(IntegrityError::LimitExceeded { kind: "postcard bytes", .. })
+  ));
+
+  // Forged signature entry for kp2 before a valid signature for kp2 does not poison kp2, and kp2 still counts only once.
+  let mut forged_then_valid = decoded.clone();
+  let mut bad_sig_bytes = *forged_then_valid.signatures[1].signature.as_bytes();
+  bad_sig_bytes[0] ^= 0xff;
+  let valid_kp2 = forged_then_valid.signatures[1].clone();
+  forged_then_valid.signatures[1].signature = MlDsa65Signature::from_bytes(bad_sig_bytes);
+  forged_then_valid.signatures.push(valid_kp2);
+  assert_eq!(forged_then_valid.verify_quorum(&store, 1, ctx, 2, digest_fn), Ok(2));
+  assert_eq!(forged_then_valid.verify_quorum(&store, 1, ctx, 3, digest_fn), Err(IntegrityError::QuorumNotMet { required: 3, verified: 2 }));
+
+  // Tampered payload fails quorum verification.
+  let mut tampered = decoded.clone();
+  tampered.body.name = "evil.wasm".into();
+  assert_eq!(tampered.verify_quorum(&store, 1, ctx, 1, digest_fn), Err(IntegrityError::QuorumNotMet { required: 1, verified: 0 }));
+
+  // Revoking one of the two signers drops verified signers from 2 to 1.
+  store.revoke(id1);
+  assert_eq!(decoded.verify_quorum(&store, 1, ctx, 2, digest_fn), Err(IntegrityError::QuorumNotMet { required: 2, verified: 1 }));
+  assert_eq!(decoded.verify_quorum(&store, 1, ctx, 1, digest_fn), Ok(1));
+
+  // Third active signer restores 2-of-3 quorum after key 1 was revoked.
+  let mut restored = decoded;
+  restored.cosign_deterministic(kp3.secret_key(), ctx, digest_fn).expect("cosign kp3");
+  assert_eq!(restored.verify_quorum(&store, 1, ctx, 2, digest_fn), Ok(2));
+}
+
+#[cfg(all(feature = "pqc", feature = "ledger"))]
+#[test]
+fn ledger_checkpoint_v3_multisig_quorum_and_v1_v2_compatibility() {
+  let kp1 = MlDsa65Keypair::from_seed(&[0xd1u8; ML_DSA_65_SEED_LEN]);
+  let kp2 = MlDsa65Keypair::from_seed(&[0xd2u8; ML_DSA_65_SEED_LEN]);
+  let kp3 = MlDsa65Keypair::from_seed(&[0xd3u8; ML_DSA_65_SEED_LEN]);
+  let kp_other = MlDsa65Keypair::from_seed(&[0xd4u8; ML_DSA_65_SEED_LEN]);
+
+  let mut store = TrustStore::new();
+  let id1 = store.insert(kp1.public_key().clone()).unwrap();
+  store.insert(kp2.public_key().clone()).unwrap();
+  store.insert(kp3.public_key().clone()).unwrap();
+
+  let mut ledger = IntegrityLedger::new();
+  ledger.append("boot", blake3_hash(b"entry-0"));
+  ledger.append("deploy", blake3_hash(b"entry-1"));
+  ledger.append("audit", blake3_hash(b"entry-2"));
+
+  // V2 single-signer checkpoint verifies with threshold 1 and fails threshold 2.
+  let mut cp_v2 = ledger.sign_checkpoint_deterministic(kp1.secret_key()).expect("sign v2");
+  assert_eq!(ledger.verify_checkpoint_quorum(&cp_v2, &store, 1), Ok(1));
+  assert_eq!(ledger.verify_checkpoint_quorum(&cp_v2, &store, 2), Err(IntegrityError::QuorumNotMet { required: 2, verified: 1 }));
+  assert_eq!(ledger.verify_checkpoint_quorum(&cp_v2, &store, 0), Err(IntegrityError::InvalidThreshold { threshold: 0 }));
+  assert!(matches!(cp_v2.cosign_deterministic(kp2.secret_key()), Err(IntegrityError::Serialization(_))));
+
+  // V1 legacy single-signer checkpoint verifies with threshold 1 and fails threshold 2.
+  #[derive(Serialize)]
+  struct LegacyV1Wire {
+    version: u16,
+    entry_count: u64,
+    head_hash: Blake3Hash,
+    key_id: Blake3Hash,
+    signature: MlDsa65Signature,
+  }
+  let v1_payload = LedgerCheckpoint::signing_payload(LEDGER_CHECKPOINT_VERSION_V1, ledger.total_count(), &ledger.head(), &id1);
+  let v1_sig = kp1.secret_key().sign_deterministic(v1_payload.as_bytes(), b"cordis:integrity:ledger-checkpoint:v1").unwrap();
+  let v1_wire = postcard::to_allocvec(&LegacyV1Wire { version: LEDGER_CHECKPOINT_VERSION_V1, entry_count: ledger.total_count(), head_hash: ledger.head(), key_id: id1, signature: v1_sig }).unwrap();
+  let cp_v1 = LedgerCheckpoint::from_postcard(&v1_wire).expect("decode v1");
+  assert_eq!(ledger.verify_checkpoint_quorum(&cp_v1, &store, 1), Ok(1));
+  assert_eq!(ledger.verify_checkpoint_quorum(&cp_v1, &store, 2), Err(IntegrityError::QuorumNotMet { required: 2, verified: 1 }));
+
+  // V3 multisig checkpoint: sign with kp1, co-sign with kp2, round-trip via postcard.
+  let mut cp_v3 = ledger.sign_checkpoint_multisig_deterministic(kp1.secret_key()).expect("sign v3");
+  assert_eq!(cp_v3.version, LEDGER_CHECKPOINT_VERSION_V3);
+  assert_eq!(cp_v3.signature_count(), 1);
+  assert_eq!(ledger.verify_checkpoint_quorum(&cp_v3, &store, 1), Ok(1));
+  assert_eq!(ledger.verify_checkpoint_quorum(&cp_v3, &store, 2), Err(IntegrityError::QuorumNotMet { required: 2, verified: 1 }));
+
+  // Duplicate kp1 signature does not satisfy threshold 2.
+  let mut dup_v3 = cp_v3.clone();
+  dup_v3.cosign_deterministic(kp1.secret_key()).expect("dup cosign");
+  assert_eq!(dup_v3.signature_count(), 2);
+  assert_eq!(ledger.verify_checkpoint_quorum(&dup_v3, &store, 2), Err(IntegrityError::QuorumNotMet { required: 2, verified: 1 }));
+
+  cp_v3.cosign_deterministic(kp2.secret_key()).expect("cosign kp2");
+  assert_eq!(cp_v3.signature_count(), 2);
+
+  let v3_wire = cp_v3.to_postcard().expect("encode v3");
+  let v3_decoded = LedgerCheckpoint::from_postcard(&v3_wire).expect("decode v3");
+  assert_eq!(v3_decoded, cp_v3);
+  assert_eq!(ledger.verify_checkpoint_quorum(&v3_decoded, &store, 2), Ok(2));
+  assert!(ledger.verify_checkpoint(&v3_decoded, kp1.public_key()).is_ok());
+  assert!(ledger.verify_checkpoint(&v3_decoded, kp2.public_key()).is_ok());
+  assert_eq!(ledger.verify_checkpoint(&v3_decoded, kp_other.public_key()), Err(IntegrityError::VerificationFailed));
+  assert!(ledger.verify_checkpoint_with_trust_store(&v3_decoded, &store).is_ok());
+
+  // Trailing bytes and empty v3 signature list are rejected cleanly.
+  let mut v3_trailing = v3_wire;
+  v3_trailing.push(0xAA);
+  assert!(matches!(LedgerCheckpoint::from_postcard(&v3_trailing), Err(IntegrityError::Serialization(msg)) if msg.contains("trailing")));
+
+  let empty_v3_wire = postcard::to_allocvec(&(LEDGER_CHECKPOINT_VERSION_V3, ledger.total_count(), ledger.head(), ledger.merkle_root(), Vec::<SignatureEntry>::new())).unwrap();
+  assert!(matches!(LedgerCheckpoint::from_postcard(&empty_v3_wire), Err(IntegrityError::Serialization(_))));
+
+  // Tampered merkle_root is rejected.
+  let mut bad_root = v3_decoded.clone();
+  bad_root.merkle_root = Some(blake3_hash(b"forged-v3-root"));
+  assert!(matches!(ledger.verify_checkpoint_quorum(&bad_root, &store, 1), Err(IntegrityError::DigestMismatch { .. })));
+
+  // Revoking kp1 drops quorum below 2; co-signing with kp3 restores quorum to 2.
+  store.revoke(id1);
+  assert_eq!(ledger.verify_checkpoint_quorum(&v3_decoded, &store, 2), Err(IntegrityError::QuorumNotMet { required: 2, verified: 1 }));
+  assert_eq!(ledger.verify_checkpoint_quorum(&v3_decoded, &store, 1), Ok(1));
+
+  let mut v3_rotated = v3_decoded;
+  v3_rotated.cosign_deterministic(kp3.secret_key()).expect("cosign kp3");
+  assert_eq!(ledger.verify_checkpoint_quorum(&v3_rotated, &store, 2), Ok(2));
 }

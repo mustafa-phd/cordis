@@ -892,17 +892,24 @@ impl IntegrityLedger {
 #[cfg(feature = "pqc")]
 mod pqc_ledger {
   use super::*;
-  use crate::pqc::{MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, SignedEnvelope, TrustStore, decode_versioned_postcard};
+  use crate::pqc::{
+    MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, MultiSignedEnvelope, SignatureEntry, SignedEnvelope, TrustStore, decode_versioned_postcard, decode_versioned_postcard_with_max_bytes,
+    sign_digest,
+  };
   use crate::sidecar_path_for;
   use std::path::{Path, PathBuf};
 
   pub const LEDGER_CHECKPOINT_VERSION_V1: u16 = 1;
   pub const LEDGER_CHECKPOINT_VERSION_V2: u16 = 2;
+  pub const LEDGER_CHECKPOINT_VERSION_V3: u16 = 3;
+  pub const OFFLINE_BUNDLE_VERSION_V1: u16 = 1;
   const LEDGER_CHECKPOINT_CONTEXT_V1: &[u8] = b"cordis:integrity:ledger-checkpoint:v1";
   const LEDGER_CHECKPOINT_CONTEXT_V2: &[u8] = b"cordis:integrity:ledger-checkpoint:v2";
+  const LEDGER_CHECKPOINT_CONTEXT_V3: &[u8] = b"cordis:integrity:ledger-checkpoint:v3";
   const LEDGER_CHECKPOINT_SIDECAR_EXT: &str = "sig";
   const LEDGER_CHECKPOINT_DOMAIN_V1: &[u8] = b"cordis:integrity:ledger-checkpoint:v1\0";
   const LEDGER_CHECKPOINT_DOMAIN_V2: &[u8] = b"cordis:integrity:ledger-checkpoint:v2\0";
+  const LEDGER_CHECKPOINT_DOMAIN_V3: &[u8] = b"cordis:integrity:ledger-checkpoint:v3\0";
 
   #[derive(Serialize)]
   struct LedgerCheckpointV1WireRef<'a> {
@@ -943,6 +950,10 @@ mod pqc_ledger {
     LedgerCheckpoint::signing_payload_v2(v, body.entry_count, &body.head_hash, &body.merkle_root, key_id)
   }
 
+  fn checkpoint_digest_v3(v: u16, body: &CheckpointBodyV2) -> Blake3Hash {
+    LedgerCheckpoint::signing_payload_v3(v, body.entry_count, &body.head_hash, &body.merkle_root)
+  }
+
   #[derive(Debug, Clone, PartialEq, Eq)]
   pub struct LedgerCheckpoint {
     pub version: u16,
@@ -951,14 +962,17 @@ mod pqc_ledger {
     pub merkle_root: Option<Blake3Hash>,
     pub key_id: Blake3Hash,
     pub signature: MlDsa65Signature,
+    pub cosignatures: Vec<SignatureEntry>,
   }
 
   impl Serialize for LedgerCheckpoint {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-      if self.version == LEDGER_CHECKPOINT_VERSION_V1 {
-        LedgerCheckpointV1WireRef { version: self.version, entry_count: self.entry_count, head_hash: &self.head_hash, key_id: &self.key_id, signature: &self.signature }.serialize(s)
-      } else {
-        self.to_envelope_v2_unchecked().serialize(s)
+      match self.version {
+        LEDGER_CHECKPOINT_VERSION_V1 => {
+          LedgerCheckpointV1WireRef { version: self.version, entry_count: self.entry_count, head_hash: &self.head_hash, key_id: &self.key_id, signature: &self.signature }.serialize(s)
+        }
+        LEDGER_CHECKPOINT_VERSION_V3 => self.to_envelope_v3_unchecked().serialize(s),
+        _ => self.to_envelope_v2_unchecked().serialize(s),
       }
     }
   }
@@ -980,14 +994,24 @@ mod pqc_ledger {
             let head_hash: Blake3Hash = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
             let key_id: Blake3Hash = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(3, &self))?;
             let signature: MlDsa65Signature = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(4, &self))?;
-            Ok(LedgerCheckpoint { version, entry_count, head_hash, merkle_root: None, key_id, signature })
+            Ok(LedgerCheckpoint { version, entry_count, head_hash, merkle_root: None, key_id, signature, cosignatures: Vec::new() })
+          } else if version == LEDGER_CHECKPOINT_VERSION_V3 {
+            let entry_count: u64 = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+            let head_hash: Blake3Hash = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
+            let merkle_root: Blake3Hash = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(3, &self))?;
+            let mut signatures: Vec<SignatureEntry> = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(4, &self))?;
+            if signatures.is_empty() {
+              return Err(serde::de::Error::custom("version 3 ledger checkpoint requires at least one signature"));
+            }
+            let first = signatures.remove(0);
+            Ok(LedgerCheckpoint { version, entry_count, head_hash, merkle_root: Some(merkle_root), key_id: first.key_id, signature: first.signature, cosignatures: signatures })
           } else {
             let key_id: Blake3Hash = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
             let entry_count: u64 = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
             let head_hash: Blake3Hash = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(3, &self))?;
             let merkle_root: Blake3Hash = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(4, &self))?;
             let signature: MlDsa65Signature = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(5, &self))?;
-            Ok(LedgerCheckpoint { version, entry_count, head_hash, merkle_root: Some(merkle_root), key_id, signature })
+            Ok(LedgerCheckpoint { version, entry_count, head_hash, merkle_root: Some(merkle_root), key_id, signature, cosignatures: Vec::new() })
           }
         }
       }
@@ -997,7 +1021,31 @@ mod pqc_ledger {
 
   impl LedgerCheckpoint {
     fn from_envelope_v2(env: SignedEnvelope<CheckpointBodyV2>) -> Self {
-      Self { version: env.version, entry_count: env.body.entry_count, head_hash: env.body.head_hash, merkle_root: Some(env.body.merkle_root), key_id: env.key_id, signature: env.signature }
+      Self {
+        version: env.version,
+        entry_count: env.body.entry_count,
+        head_hash: env.body.head_hash,
+        merkle_root: Some(env.body.merkle_root),
+        key_id: env.key_id,
+        signature: env.signature,
+        cosignatures: Vec::new(),
+      }
+    }
+
+    fn from_envelope_v3(mut env: MultiSignedEnvelope<CheckpointBodyV2>) -> Result<Self, IntegrityError> {
+      if env.signatures.is_empty() {
+        return Err(IntegrityError::Serialization("version 3 ledger checkpoint requires at least one signature".into()));
+      }
+      let first = env.signatures.remove(0);
+      Ok(Self {
+        version: env.version,
+        entry_count: env.body.entry_count,
+        head_hash: env.body.head_hash,
+        merkle_root: Some(env.body.merkle_root),
+        key_id: first.key_id,
+        signature: first.signature,
+        cosignatures: env.signatures,
+      })
     }
 
     fn to_envelope_v1(&self) -> SignedEnvelope<CheckpointBodyV1> {
@@ -1013,6 +1061,25 @@ mod pqc_ledger {
       }
     }
 
+    fn to_envelope_v3_unchecked(&self) -> MultiSignedEnvelope<CheckpointBodyV2> {
+      MultiSignedEnvelope {
+        version: self.version,
+        body: CheckpointBodyV2 { entry_count: self.entry_count, head_hash: self.head_hash, merkle_root: self.merkle_root.unwrap_or(Blake3Hash::ZERO) },
+        signatures: self.signatures(),
+      }
+    }
+
+    pub fn signatures(&self) -> Vec<SignatureEntry> {
+      let mut out = Vec::with_capacity(1 + self.cosignatures.len());
+      out.push(SignatureEntry { key_id: self.key_id, signature: self.signature.clone() });
+      out.extend(self.cosignatures.iter().cloned());
+      out
+    }
+
+    pub fn signature_count(&self) -> usize {
+      1 + self.cosignatures.len()
+    }
+
     pub fn signing_payload(v: u16, n: u64, head: &Blake3Hash, key_id: &Blake3Hash) -> Blake3Hash {
       let mut h = Blake3Hasher::new();
       h.update(LEDGER_CHECKPOINT_DOMAIN_V1).update(&v.to_le_bytes()).update(&n.to_le_bytes()).update(head.as_bytes()).update(key_id.as_bytes());
@@ -1025,12 +1092,42 @@ mod pqc_ledger {
       h.finalize()
     }
 
+    pub fn signing_payload_v3(v: u16, n: u64, head: &Blake3Hash, merkle_root: &Blake3Hash) -> Blake3Hash {
+      let mut h = Blake3Hasher::new();
+      h.update(LEDGER_CHECKPOINT_DOMAIN_V3).update(&v.to_le_bytes()).update(&n.to_le_bytes()).update(head.as_bytes()).update(merkle_root.as_bytes());
+      h.finalize()
+    }
+
+    fn cosign_with(&mut self, sk: &MlDsa65SecretKey, deterministic: bool) -> Result<(), IntegrityError> {
+      if self.version != LEDGER_CHECKPOINT_VERSION_V3 {
+        return Err(IntegrityError::Serialization(format!("co-signing requires ledger checkpoint version {LEDGER_CHECKPOINT_VERSION_V3}, got {}", self.version)));
+      }
+      let Some(merkle_root) = self.merkle_root else {
+        return Err(IntegrityError::Serialization("version 3 ledger checkpoint missing merkle_root".into()));
+      };
+      let digest = Self::signing_payload_v3(self.version, self.entry_count, &self.head_hash, &merkle_root);
+      let signature = sign_digest(sk, &digest, LEDGER_CHECKPOINT_CONTEXT_V3, deterministic)?;
+      self.cosignatures.push(SignatureEntry { key_id: sk.key_id(), signature });
+      Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn cosign(&mut self, sk: &MlDsa65SecretKey) -> Result<(), IntegrityError> {
+      self.cosign_with(sk, false)
+    }
+
+    pub fn cosign_deterministic(&mut self, sk: &MlDsa65SecretKey) -> Result<(), IntegrityError> {
+      self.cosign_with(sk, true)
+    }
+
     pub fn to_postcard(&self) -> Result<Vec<u8>, IntegrityError> {
-      if self.version == LEDGER_CHECKPOINT_VERSION_V1 {
-        encode_postcard(&LedgerCheckpointV1WireRef { version: self.version, entry_count: self.entry_count, head_hash: &self.head_hash, key_id: &self.key_id, signature: &self.signature })
-          .map_err(ser_err)
-      } else {
-        self.to_envelope_v2_unchecked().to_postcard()
+      match self.version {
+        LEDGER_CHECKPOINT_VERSION_V1 => {
+          encode_postcard(&LedgerCheckpointV1WireRef { version: self.version, entry_count: self.entry_count, head_hash: &self.head_hash, key_id: &self.key_id, signature: &self.signature })
+            .map_err(ser_err)
+        }
+        LEDGER_CHECKPOINT_VERSION_V3 => self.to_envelope_v3_unchecked().to_postcard(),
+        _ => self.to_envelope_v2_unchecked().to_postcard(),
       }
     }
 
@@ -1039,12 +1136,20 @@ mod pqc_ledger {
     }
 
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, IntegrityError> {
-      if matches!(postcard::take_from_bytes::<u16>(bytes), Ok((LEDGER_CHECKPOINT_VERSION_V1, _))) {
-        let w: LedgerCheckpointV1Wire = decode_versioned_postcard(bytes, LEDGER_CHECKPOINT_VERSION_V1, |w: &LedgerCheckpointV1Wire| w.version, "ledger checkpoint")?;
-        return Ok(Self { version: w.version, entry_count: w.entry_count, head_hash: w.head_hash, merkle_root: None, key_id: w.key_id, signature: w.signature });
+      match postcard::take_from_bytes::<u16>(bytes) {
+        Ok((LEDGER_CHECKPOINT_VERSION_V1, _)) => {
+          let w: LedgerCheckpointV1Wire = decode_versioned_postcard(bytes, LEDGER_CHECKPOINT_VERSION_V1, |w: &LedgerCheckpointV1Wire| w.version, "ledger checkpoint")?;
+          Ok(Self { version: w.version, entry_count: w.entry_count, head_hash: w.head_hash, merkle_root: None, key_id: w.key_id, signature: w.signature, cosignatures: Vec::new() })
+        }
+        Ok((LEDGER_CHECKPOINT_VERSION_V3, _)) => {
+          let env = MultiSignedEnvelope::<CheckpointBodyV2>::from_postcard(bytes, LEDGER_CHECKPOINT_VERSION_V3, "ledger checkpoint")?;
+          Self::from_envelope_v3(env)
+        }
+        _ => {
+          let env = SignedEnvelope::<CheckpointBodyV2>::from_postcard(bytes, LEDGER_CHECKPOINT_VERSION_V2, "ledger checkpoint")?;
+          Ok(Self::from_envelope_v2(env))
+        }
       }
-      let env = SignedEnvelope::<CheckpointBodyV2>::from_postcard(bytes, LEDGER_CHECKPOINT_VERSION_V2, "ledger checkpoint")?;
-      Ok(Self::from_envelope_v2(env))
     }
 
     fn to_envelope_v2(&self) -> Result<SignedEnvelope<CheckpointBodyV2>, IntegrityError> {
@@ -1059,10 +1164,29 @@ mod pqc_ledger {
       })
     }
 
+    fn to_envelope_v3(&self) -> Result<MultiSignedEnvelope<CheckpointBodyV2>, IntegrityError> {
+      let Some(merkle_root) = self.merkle_root else {
+        return Err(IntegrityError::Serialization("version 3 ledger checkpoint missing merkle_root".into()));
+      };
+      Ok(MultiSignedEnvelope { version: self.version, body: CheckpointBodyV2 { entry_count: self.entry_count, head_hash: self.head_hash, merkle_root }, signatures: self.signatures() })
+    }
+
     pub fn verify_signature(&self, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
       match self.version {
         LEDGER_CHECKPOINT_VERSION_V1 => self.to_envelope_v1().verify_with_key(pk, LEDGER_CHECKPOINT_VERSION_V1, LEDGER_CHECKPOINT_CONTEXT_V1, checkpoint_digest_v1),
         LEDGER_CHECKPOINT_VERSION_V2 => self.to_envelope_v2()?.verify_with_key(pk, LEDGER_CHECKPOINT_VERSION_V2, LEDGER_CHECKPOINT_CONTEXT_V2, checkpoint_digest_v2),
+        LEDGER_CHECKPOINT_VERSION_V3 => {
+          let Some(merkle_root) = self.merkle_root else {
+            return Err(IntegrityError::Serialization("version 3 ledger checkpoint missing merkle_root".into()));
+          };
+          let digest = Self::signing_payload_v3(self.version, self.entry_count, &self.head_hash, &merkle_root);
+          let expected_id = pk.key_id();
+          if self.signatures().iter().any(|entry| entry.key_id == expected_id && pk.verify(digest.as_bytes(), &entry.signature, LEDGER_CHECKPOINT_CONTEXT_V3)) {
+            Ok(())
+          } else {
+            Err(IntegrityError::VerificationFailed)
+          }
+        }
         v => Err(IntegrityError::Serialization(format!("unsupported ledger checkpoint version {v}"))),
       }
     }
@@ -1071,8 +1195,108 @@ mod pqc_ledger {
       match self.version {
         LEDGER_CHECKPOINT_VERSION_V1 => self.to_envelope_v1().verify_with_trust_store(store, LEDGER_CHECKPOINT_VERSION_V1, LEDGER_CHECKPOINT_CONTEXT_V1, checkpoint_digest_v1),
         LEDGER_CHECKPOINT_VERSION_V2 => self.to_envelope_v2()?.verify_with_trust_store(store, LEDGER_CHECKPOINT_VERSION_V2, LEDGER_CHECKPOINT_CONTEXT_V2, checkpoint_digest_v2),
+        LEDGER_CHECKPOINT_VERSION_V3 => self.verify_quorum_with_trust_store(store, 1).map(|_| ()),
         v => Err(IntegrityError::Serialization(format!("unsupported ledger checkpoint version {v}"))),
       }
+    }
+
+    pub fn verify_quorum_with_trust_store(&self, store: &TrustStore, threshold: u16) -> Result<usize, IntegrityError> {
+      if threshold == 0 {
+        return Err(IntegrityError::InvalidThreshold { threshold });
+      }
+      match self.version {
+        LEDGER_CHECKPOINT_VERSION_V1 => {
+          let digest = Self::signing_payload(self.version, self.entry_count, &self.head_hash, &self.key_id);
+          let sig = [SignatureEntry { key_id: self.key_id, signature: self.signature.clone() }];
+          store.verify_quorum(&digest, LEDGER_CHECKPOINT_CONTEXT_V1, &sig, threshold)
+        }
+        LEDGER_CHECKPOINT_VERSION_V2 => {
+          let Some(merkle_root) = self.merkle_root else {
+            return Err(IntegrityError::Serialization("version 2 ledger checkpoint missing merkle_root".into()));
+          };
+          let digest = Self::signing_payload_v2(self.version, self.entry_count, &self.head_hash, &merkle_root, &self.key_id);
+          let sig = [SignatureEntry { key_id: self.key_id, signature: self.signature.clone() }];
+          store.verify_quorum(&digest, LEDGER_CHECKPOINT_CONTEXT_V2, &sig, threshold)
+        }
+        LEDGER_CHECKPOINT_VERSION_V3 => self.to_envelope_v3()?.verify_quorum(store, LEDGER_CHECKPOINT_VERSION_V3, LEDGER_CHECKPOINT_CONTEXT_V3, threshold, checkpoint_digest_v3),
+        v => Err(IntegrityError::Serialization(format!("unsupported ledger checkpoint version {v}"))),
+      }
+    }
+  }
+
+  /// Self-contained versioned binary `postcard` proof bundle for offline verification of a single
+  /// [`LedgerEntry`] against a signed [`LedgerCheckpoint`] without requiring the full ledger.
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+  pub struct OfflineVerificationBundle {
+    pub version: u16,
+    pub entry: LedgerEntry,
+    pub inclusion_proof: MerkleInclusionProof,
+    pub checkpoint: LedgerCheckpoint,
+    pub consistency_proof: Option<MerkleConsistencyProof>,
+  }
+
+  impl OfflineVerificationBundle {
+    pub fn to_postcard(&self) -> Result<Vec<u8>, IntegrityError> {
+      encode_postcard(self).map_err(ser_err)
+    }
+
+    pub fn from_postcard(bytes: &[u8]) -> Result<Self, IntegrityError> {
+      decode_versioned_postcard(bytes, OFFLINE_BUNDLE_VERSION_V1, |b: &Self| b.version, "offline verification bundle")
+    }
+
+    pub fn from_postcard_with_max_bytes(bytes: &[u8], max_bytes: usize) -> Result<Self, IntegrityError> {
+      decode_versioned_postcard_with_max_bytes(bytes, max_bytes, OFFLINE_BUNDLE_VERSION_V1, |b: &Self| b.version, "offline verification bundle")
+    }
+
+    fn verify_offline_structure(&self) -> Result<Blake3Hash, IntegrityError> {
+      if self.version != OFFLINE_BUNDLE_VERSION_V1 {
+        return Err(IntegrityError::Serialization(format!("unsupported offline verification bundle version {} (expected {OFFLINE_BUNDLE_VERSION_V1})", self.version)));
+      }
+      let expected_entry_hash = LedgerEntry::compute_entry_hash(self.entry.seq, &self.entry.prev_hash, &self.entry.payload_hash, &self.entry.kind);
+      if self.entry.entry_hash != expected_entry_hash {
+        return Err(IntegrityError::EntryHashMismatch { index: usize::try_from(self.entry.seq).unwrap_or(usize::MAX), expected: expected_entry_hash, actual: self.entry.entry_hash });
+      }
+      if self.checkpoint.version == LEDGER_CHECKPOINT_VERSION_V1 {
+        return Err(IntegrityError::Serialization("offline verification requires a v2 or v3 checkpoint with merkle_root".into()));
+      }
+      let Some(merkle_root) = self.checkpoint.merkle_root else {
+        return Err(IntegrityError::Serialization("checkpoint missing merkle_root for offline verification".into()));
+      };
+      if self.inclusion_proof.tree_size != self.checkpoint.entry_count {
+        return Err(IntegrityError::InvalidMerkleProof(format!("inclusion proof tree_size {} does not match checkpoint entry_count {}", self.inclusion_proof.tree_size, self.checkpoint.entry_count)));
+      }
+      if self.inclusion_proof.leaf_index != self.entry.seq {
+        return Err(IntegrityError::InvalidMerkleProof(format!("inclusion proof leaf_index {} does not match entry seq {}", self.inclusion_proof.leaf_index, self.entry.seq)));
+      }
+      if let Some(cp) = &self.consistency_proof
+        && (cp.new_size != self.checkpoint.entry_count || cp.old_size > cp.new_size)
+      {
+        return Err(IntegrityError::InvalidMerkleProof(format!("consistency proof ({}..={}) does not match checkpoint entry_count {}", cp.old_size, cp.new_size, self.checkpoint.entry_count)));
+      }
+      Ok(merkle_root)
+    }
+
+    pub fn verify_offline(&self, store: &TrustStore) -> Result<(), IntegrityError> {
+      let merkle_root = self.verify_offline_structure()?;
+      self.checkpoint.verify_signature_with_trust_store(store)?;
+      verify_inclusion_proof(&self.inclusion_proof, &self.entry.entry_hash, &merkle_root)
+    }
+
+    pub fn verify_offline_quorum(&self, store: &TrustStore, threshold: u16) -> Result<usize, IntegrityError> {
+      let merkle_root = self.verify_offline_structure()?;
+      let verified = self.checkpoint.verify_quorum_with_trust_store(store, threshold)?;
+      verify_inclusion_proof(&self.inclusion_proof, &self.entry.entry_hash, &merkle_root)?;
+      Ok(verified)
+    }
+
+    pub fn verify_consistency(&self, old_root: &Blake3Hash) -> Result<(), IntegrityError> {
+      let Some(cp) = &self.consistency_proof else {
+        return Err(IntegrityError::MerkleProofUnavailable("offline bundle does not contain a consistency proof".into()));
+      };
+      let Some(new_root) = self.checkpoint.merkle_root else {
+        return Err(IntegrityError::Serialization("checkpoint missing merkle_root for consistency verification".into()));
+      };
+      verify_consistency_proof(cp, old_root, &new_root)
     }
   }
 
@@ -1086,12 +1310,25 @@ mod pqc_ledger {
       self.build_cp(sk, true)
     }
 
-    fn build_cp(&self, sk: &MlDsa65SecretKey, deterministic: bool) -> Result<LedgerCheckpoint, IntegrityError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn sign_checkpoint_multisig(&self, sk: &MlDsa65SecretKey) -> Result<LedgerCheckpoint, IntegrityError> {
+      self.build_cp_v3(sk, false)
+    }
+
+    pub fn sign_checkpoint_multisig_deterministic(&self, sk: &MlDsa65SecretKey) -> Result<LedgerCheckpoint, IntegrityError> {
+      self.build_cp_v3(sk, true)
+    }
+
+    fn checkpoint_body_v2(&self) -> Result<CheckpointBodyV2, IntegrityError> {
       self.ensure_verified()?;
       if self.evicted_count > 0 && !self.merkle.has_evicted_prefix() {
         return Err(IntegrityError::MerkleProofUnavailable("cannot sign v2 checkpoint without evicted prefix roots".into()));
       }
-      let body = CheckpointBodyV2 { entry_count: self.total_count(), head_hash: self.head(), merkle_root: self.merkle_root() };
+      Ok(CheckpointBodyV2 { entry_count: self.total_count(), head_hash: self.head(), merkle_root: self.merkle_root() })
+    }
+
+    fn build_cp(&self, sk: &MlDsa65SecretKey, deterministic: bool) -> Result<LedgerCheckpoint, IntegrityError> {
+      let body = self.checkpoint_body_v2()?;
       let env = if deterministic {
         SignedEnvelope::sign_deterministic(sk, LEDGER_CHECKPOINT_VERSION_V2, body, LEDGER_CHECKPOINT_CONTEXT_V2, checkpoint_digest_v2)?
       } else {
@@ -1107,8 +1344,25 @@ mod pqc_ledger {
       Ok(LedgerCheckpoint::from_envelope_v2(env))
     }
 
-    pub fn verify_checkpoint(&self, cp: &LedgerCheckpoint, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
-      if cp.version != LEDGER_CHECKPOINT_VERSION_V1 && cp.version != LEDGER_CHECKPOINT_VERSION_V2 {
+    fn build_cp_v3(&self, sk: &MlDsa65SecretKey, deterministic: bool) -> Result<LedgerCheckpoint, IntegrityError> {
+      let body = self.checkpoint_body_v2()?;
+      let env = if deterministic {
+        MultiSignedEnvelope::sign_deterministic(sk, LEDGER_CHECKPOINT_VERSION_V3, body, LEDGER_CHECKPOINT_CONTEXT_V3, checkpoint_digest_v3)?
+      } else {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+          MultiSignedEnvelope::sign(sk, LEDGER_CHECKPOINT_VERSION_V3, body, LEDGER_CHECKPOINT_CONTEXT_V3, checkpoint_digest_v3)?
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+          MultiSignedEnvelope::sign_deterministic(sk, LEDGER_CHECKPOINT_VERSION_V3, body, LEDGER_CHECKPOINT_CONTEXT_V3, checkpoint_digest_v3)?
+        }
+      };
+      LedgerCheckpoint::from_envelope_v3(env)
+    }
+
+    fn check_checkpoint_state(&self, cp: &LedgerCheckpoint) -> Result<(), IntegrityError> {
+      if cp.version != LEDGER_CHECKPOINT_VERSION_V1 && cp.version != LEDGER_CHECKPOINT_VERSION_V2 && cp.version != LEDGER_CHECKPOINT_VERSION_V3 {
         return Err(IntegrityError::Serialization(format!("unsupported ledger checkpoint version {}", cp.version)));
       }
       let actual_count = self.total_count();
@@ -1119,16 +1373,21 @@ mod pqc_ledger {
       if cp.head_hash != actual_head {
         return Err(IntegrityError::DigestMismatch { label: "ledger checkpoint head".into(), expected: cp.head_hash, actual: actual_head });
       }
-      if cp.version == LEDGER_CHECKPOINT_VERSION_V2 {
+      if cp.version == LEDGER_CHECKPOINT_VERSION_V2 || cp.version == LEDGER_CHECKPOINT_VERSION_V3 {
         let Some(expected_root) = cp.merkle_root else {
-          return Err(IntegrityError::Serialization("version 2 ledger checkpoint missing merkle_root".into()));
+          return Err(IntegrityError::Serialization(format!("version {} ledger checkpoint missing merkle_root", cp.version)));
         };
         let actual_root = self.merkle_root();
         if expected_root != actual_root {
           return Err(IntegrityError::DigestMismatch { label: "ledger checkpoint merkle root".into(), expected: expected_root, actual: actual_root });
         }
       }
-      if cp.key_id != pk.key_id() {
+      Ok(())
+    }
+
+    pub fn verify_checkpoint(&self, cp: &LedgerCheckpoint, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
+      self.check_checkpoint_state(cp)?;
+      if cp.version != LEDGER_CHECKPOINT_VERSION_V3 && cp.key_id != pk.key_id() {
         return Err(IntegrityError::VerificationFailed);
       }
       self.ensure_verified()?;
@@ -1136,7 +1395,46 @@ mod pqc_ledger {
     }
 
     pub fn verify_checkpoint_with_trust_store(&self, checkpoint: &LedgerCheckpoint, store: &TrustStore) -> Result<(), IntegrityError> {
+      if checkpoint.version == LEDGER_CHECKPOINT_VERSION_V3 {
+        return self.verify_checkpoint_quorum(checkpoint, store, 1).map(|_| ());
+      }
       self.verify_checkpoint(checkpoint, store.resolve_key(&checkpoint.key_id)?)
+    }
+
+    pub fn verify_checkpoint_quorum(&self, cp: &LedgerCheckpoint, store: &TrustStore, threshold: u16) -> Result<usize, IntegrityError> {
+      if threshold == 0 {
+        return Err(IntegrityError::InvalidThreshold { threshold });
+      }
+      self.check_checkpoint_state(cp)?;
+      self.ensure_verified()?;
+      cp.verify_quorum_with_trust_store(store, threshold)
+    }
+
+    pub fn export_offline_bundle(&self, seq: u64, checkpoint: LedgerCheckpoint, consistency_proof: Option<MerkleConsistencyProof>) -> Result<OfflineVerificationBundle, IntegrityError> {
+      self.ensure_verified()?;
+      if checkpoint.version == LEDGER_CHECKPOINT_VERSION_V1 {
+        return Err(IntegrityError::Serialization("offline verification bundle requires a v2 or v3 checkpoint with merkle_root".into()));
+      }
+      self.check_checkpoint_state(&checkpoint)?;
+      if let Some(cp) = &consistency_proof
+        && (cp.new_size != checkpoint.entry_count || cp.old_size > cp.new_size)
+      {
+        return Err(IntegrityError::InvalidMerkleProof(format!("consistency proof ({}..={}) does not match checkpoint entry_count {}", cp.old_size, cp.new_size, checkpoint.entry_count)));
+      }
+      let inclusion_proof = self.inclusion_proof(seq)?;
+      let entry = self.get(seq).cloned().ok_or(IntegrityError::MerkleSequenceOutOfRange { seq, tree_size: self.total_count() })?;
+      Ok(OfflineVerificationBundle { version: OFFLINE_BUNDLE_VERSION_V1, entry, inclusion_proof, checkpoint, consistency_proof })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn sign_and_export_offline_bundle(&self, seq: u64, sk: &MlDsa65SecretKey) -> Result<OfflineVerificationBundle, IntegrityError> {
+      let checkpoint = self.sign_checkpoint(sk)?;
+      self.export_offline_bundle(seq, checkpoint, None)
+    }
+
+    pub fn sign_and_export_offline_bundle_deterministic(&self, seq: u64, sk: &MlDsa65SecretKey) -> Result<OfflineVerificationBundle, IntegrityError> {
+      let checkpoint = self.sign_checkpoint_deterministic(sk)?;
+      self.export_offline_bundle(seq, checkpoint, None)
     }
   }
 }
