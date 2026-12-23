@@ -1,6 +1,8 @@
 # `cordis:plugin@1.0.0` Binary Wire Format (`postcard`)
 
-This document specifies the binary wire framing carried inside `list<u8>` payloads across the [`plugin.wit`](./plugin.wit) (`cordis:plugin@1.0.0`) WebAssembly Component Model ABI. It is intended for non-Rust WASM plugin authors (Go, TinyGo, Zig, C/C++, AssemblyScript, TypeScript/ComponentizeJS, Python, etc.) who cannot import `cordis-package-sdk` directly.
+This document specifies the binary wire framing carried inside `list<u8>` payloads across the [`plugin.wit`](./plugin.wit) (`cordis:plugin@1.0.0`) WebAssembly Component Model ABI. It is intended for non-Rust WASM plugin authors (Go, TinyGo, Zig, C/C++, AssemblyScript, TypeScript/ComponentizeJS, Python, etc.) who cannot import `cordis-package-wasm` or `cordis-package-sdk` directly.
+
+The canonical Rust DTO definitions live in [`crates/cordis-package-wasm/src/wire/`](../src/wire/).
 
 ## 1. Codec Overview
 
@@ -16,12 +18,13 @@ All structured payloads exchanged over `cordis:plugin@1.0.0` use raw **[postcard
 | `string` (`UTF-8`)                   | `varint(byte_len)` followed by `byte_len` UTF-8 bytes                       |
 | `list<u8>` / `Vec<u8>`               | `varint(len)` followed by `len` raw bytes                                   |
 | `list<T>` / `Vec<T>`                 | `varint(count)` followed by `count` encoded `T` elements                    |
+| `map<K, V>` / `BTreeMap<K, V>`       | `varint(count)` followed by `count` encoded `(K, V)` pairs                  |
 | `Option<T>`                          | `0x00` (`None`) or `0x01` followed by encoded `T` (`Some(T)`)               |
 | `struct` / `tuple`                   | Fields concatenated in declaration order with no field names or tags        |
 | `enum`                               | `varint(variant_index)` (0-based) followed by variant payload (if any)      |
 | `()` (unit)                          | 0 bytes (empty `list<u8>`)                                                  |
 
-> **Strict decoding:** The host rejects trailing bytes after a decoded value and enforces `max_payload_bytes` (default `1 MiB`) on both inbound and outbound payloads.
+> **Strict decoding & payload bounds:** The host rejects trailing bytes after a decoded value and enforces `max_payload_bytes` (default `1 MiB` = `1_048_576` bytes) on both inbound and outbound payloads.
 
 ## 2. ABI Entry Points (`plugin.wit`)
 
@@ -34,45 +37,194 @@ All structured payloads exchanged over `cordis:plugin@1.0.0` use raw **[postcard
   - Events are subject to `allowed_events`, `max_payload_bytes`, and `max_event_hops` (default `8`).
 - **`host.call(service: string, method: string, payload: list<u8>) -> result<list<u8>, string>`** and **`guest.on-call(service: string, method: string, payload: list<u8>) -> result<list<u8>, string>`**
   - `payload` and the `Ok(list<u8>)` return value are raw `postcard`-encoded request and response structs for `(service, method)`.
-  - Calls are subject to `inject` capability checks, `max_payload_bytes`, re-entrancy cycle detection, and `max_call_duration` wall-clock timeouts.
+  - Calls are subject to `inject` capability checks, `max_payload_bytes`, re-entrancy cycle detection, and `max_call_duration` wall-clock timeouts (default `30s`).
 
 ## 3. Built-in Host Services (`host.call`)
 
-Built-in host services use reserved service names (plugins cannot register them via `host.provide`):
+Built-in host services use reserved service names (`env`, `kv`, `http`, `fs`, `logger`, `variables`, `timer`, `server`, `ssr`). Plugins cannot register these names (or any name prefixed with `__cordis_`) via `host.provide`.
 
-| Service     | Methods                                                                                                                                  | Request -> Response (`postcard` structs)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `env`       | `get`, `list`                                                                                                                            | `EnvGetRequest { key: String }` -> `EnvGetResponse { value: Option<String> }`; `()` -> `EnvListResponse { keys: Vec<String> }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| `kv`        | `get`, `set`, `set_with_ttl`, `delete`, `exists`, `list_keys`                                                                            | `KvGetRequest { store: String, key: String }` -> `KvGetResponse { value: Option<Vec<u8>> }`; `KvSetRequest { store, key, value: Vec<u8> }` -> `()`; `KvDeleteRequest { store, key }` -> `KvDeleteResponse { deleted: bool }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `http`      | `request`, `stream_open`, `stream_read`, `stream_close`, `stream_request_open`, `stream_write`, `stream_finish`                          | Buffered `HttpRequest` -> `HttpResponse`; bounded streaming (`>1 MiB` bodies in `max_payload_bytes`-bounded chunks, subject to host timeout caps and `max_open_http_streams` quota): `HttpStreamOpenRequest` -> `HttpStreamOpenResponse { stream_id, status, headers }`, `HttpStreamReadRequest { stream_id, max_bytes }` -> `HttpStreamReadResponse { chunk, eof }`, `HttpStreamCloseRequest { stream_id }` -> `HttpStreamCloseResponse { closed }`, and upload `HttpStreamRequestOpenRequest` -> `HttpStreamRequestOpenResponse { stream_id }`, `HttpStreamWriteRequest { stream_id, chunk }` -> `HttpStreamWriteResponse { written }`, `HttpStreamFinishRequest { stream_id }` -> `HttpStreamOpenResponse` |
-| `fs`        | `read_file`, `write_file`, `stat`, `read_dir`, `mkdir`, `remove`, `rename`                                                               | Path-confined virtual filesystem DTOs (e.g., `ReadFileRequest { path: String }` -> `ReadFileResponse { data: Vec<u8> }`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| `logger`    | `log`                                                                                                                                    | `LogEntry { level: LogLevel, message: String, target: Option<String> }` -> `()` (`LogLevel`: `0=Trace, 1=Debug, 2=Info, 3=Warn, 4=Error`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| `variables` | `get`, `list`                                                                                                                            | `VariableGetRequest { key: String }` -> `VariableGetResponse { value: Option<String> }`; `()` -> `VariableListResponse { keys: Vec<String> }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| `timer`     | `schedule`, `schedule_cron`, `cancel`, `schedule_named`, `get_named`, `list_named`, `pause_named`, `resume_named`                        | Scoped timer scheduling and management DTOs (delivers ticks to `guest.on-event`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| `server`    | `register_route`, `register_streaming_route`, `unregister_route`                                                                         | HTTP route registration DTOs (buffered routes dispatch `HttpRequestEnvelope` -> `HttpResponseEnvelope` via `guest.on-call`; streaming routes return `HttpStreamRouteResponse` and pull subsequent bounded chunks via `guest.on-call("server", "stream_chunk", HttpStreamChunkRequest)` with best-effort `guest.on-call("server", "stream_close", HttpStreamRouteCloseRequest)` on disconnect)                                                                                                                                                                                                                                                                                                                 |
-| `ssr`       | `register_slot_provider`, `unregister_slot_provider`, `register_head_hook`, `unregister_head_hook`, `render_fragment`, `render_template` | Server-side rendering hook and fragment DTOs                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+Every struct below lists fields in **exact wire serialization order**.
 
-For exact field definitions of every built-in service DTO, see `examples/cordis-package-sdk/src/services.rs` and `examples/cordis-package-sdk/src/fs.rs`.
+### 3.1 `env` (`SERVICE_ENV = "env"`)
+
+Allowlisted environment variable access (subject to per-plugin `allowed_env` capability and host allowlist).
+
+| Method      | Request Struct                  | Response Struct                            |
+| ----------- | ------------------------------- | ------------------------------------------ |
+| `get`       | `EnvGetRequest { key: String }` | `EnvGetResponse { value: Option<String> }` |
+| `list_keys` | `()` (0 bytes)                  | `EnvListResponse { keys: Vec<String> }`    |
+
+### 3.2 `kv` (`SERVICE_KV = "kv"`)
+
+Isolated per-store key-value storage (subject to per-plugin `allowed_kv_stores` capability). Values and `list_keys*` responses are bounded by `max_payload_bytes` (default `1 MiB`); TTLs are capped at 100 years (`3_153_600_000_000` ms).
+
+| Method             | Request Struct                                                                       | Response Struct                            |
+| ------------------ | ------------------------------------------------------------------------------------ | ------------------------------------------ |
+| `get`              | `KvGetRequest { store: String, key: String }`                                        | `KvGetResponse { value: Option<Vec<u8>> }` |
+| `set`              | `KvSetRequest { store: String, key: String, value: Vec<u8> }`                        | `()` (0 bytes)                             |
+| `set_with_ttl`     | `KvSetWithTtlRequest { store: String, key: String, value: Vec<u8>, ttl_ms: u64 }`    | `()` (0 bytes)                             |
+| `delete`           | `KvDeleteRequest { store: String, key: String }`                                     | `KvDeleteResponse { deleted: bool }`       |
+| `exists`           | `KvExistsRequest { store: String, key: String }`                                     | `KvExistsResponse { exists: bool }`        |
+| `list_keys`        | `KvListKeysRequest { store: String }`                                                | `KvListKeysResponse { keys: Vec<String> }` |
+| `list_keys_prefix` | `KvListKeysPrefixRequest { store: String, prefix: String }`                          | `KvListKeysResponse { keys: Vec<String> }` |
+| `increment`        | `KvIncrementRequest { store: String, key: String, delta: i64, ttl_ms: Option<u64> }` | `KvIncrementResponse { value: i64 }`       |
+
+### 3.3 `http` (`SERVICE_HTTP = "http"`)
+
+Outbound HTTP client with SSRF protection, redirect validation, and bounded streaming for bodies exceeding `max_payload_bytes` (default `1 MiB`). Subject to `allowed_hosts`, `max_outbound_http_timeout_ms` (default `60_000` ms), and `max_open_http_streams` (default `16`).
+
+| Method                | Request Struct                                                                                                                  | Response Struct                                                                          |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `request`             | `HttpRequest { method: String, url: String, headers: Vec<(String, String)>, body: Vec<u8>, timeout_ms: Option<u64> }`           | `HttpResponse { status: u16, headers: Vec<(String, String)>, body: Vec<u8> }`            |
+| `stream_open`         | `HttpStreamOpenRequest { method: String, url: String, headers: Vec<(String, String)>, body: Vec<u8>, timeout_ms: Option<u64> }` | `HttpStreamOpenResponse { stream_id: u64, status: u16, headers: Vec<(String, String)> }` |
+| `stream_read`         | `HttpStreamReadRequest { stream_id: u64, max_bytes: Option<usize> }`                                                            | `HttpStreamReadResponse { chunk: Vec<u8>, eof: bool }`                                   |
+| `stream_close`        | `HttpStreamCloseRequest { stream_id: u64 }`                                                                                     | `HttpStreamCloseResponse { closed: bool }`                                               |
+| `stream_request_open` | `HttpStreamRequestOpenRequest { method: String, url: String, headers: Vec<(String, String)>, timeout_ms: Option<u64> }`         | `HttpStreamRequestOpenResponse { stream_id: u64 }`                                       |
+| `stream_write`        | `HttpStreamWriteRequest { stream_id: u64, chunk: Vec<u8> }`                                                                     | `HttpStreamWriteResponse { written: usize }`                                             |
+| `stream_finish`       | `HttpStreamFinishRequest { stream_id: u64 }`                                                                                    | `HttpStreamOpenResponse { stream_id: u64, status: u16, headers: Vec<(String, String)> }` |
+
+### 3.4 `fs` (`SERVICE_FS = "fs"`)
+
+Path-confined virtual filesystem (subject to per-plugin `fs_root` capability; file reads and writes are bounded by `max_payload_bytes`).
+
+| Method       | Request Struct                                                 | Response Struct                                                                                                                             |
+| ------------ | -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `read_file`  | `ReadFileRequest { path: String }`                             | `ReadFileResponse { data: Vec<u8> }`                                                                                                        |
+| `write_file` | `WriteFileRequest { path: String, data: Vec<u8> }`             | `()` (0 bytes)                                                                                                                              |
+| `stat`       | `StatRequest { path: String }`                                 | `Stats { entry_type: EntryType, size: u64, mtime_ms: i64, mode: Option<u32>, ino: Option<u64>, dev: Option<u64>, version: Option<String> }` |
+| `read_dir`   | `ReadDirRequest { path: String }`                              | `ReadDirResponse { entries: Vec<DirEntry> }`                                                                                                |
+| `mkdir`      | `MkdirRequest { path: String, recursive: bool }`               | `()` (0 bytes)                                                                                                                              |
+| `remove`     | `RemoveRequest { path: String, recursive: bool, force: bool }` | `()` (0 bytes)                                                                                                                              |
+| `rename`     | `RenameRequest { from: String, to: String }`                   | `()` (0 bytes)                                                                                                                              |
+
+Supporting types and watch events (`guest.on-event`):
+
+- `EntryType` (enum): `0 = File`, `1 = Directory`, `2 = Symlink`, `3 = Other`
+- `DirEntry`: `{ name: String, entry_type: EntryType }`
+- `WatchEventKind` (enum): `0 = Create`, `1 = Modify`, `2 = Remove`, `3 = Any`, `4 = CreateDir`, `5 = RemoveDir`
+- `WatchEvent`: `{ path: String, kind: WatchEventKind }`
+
+### 3.5 `logger` (`SERVICE_LOGGER = "logger"`)
+
+Structured host logging bridge.
+
+| Method | Request Struct                                                                                 | Response Struct |
+| ------ | ---------------------------------------------------------------------------------------------- | --------------- |
+| `log`  | `LogEntry { level: LogLevel, target: String, message: String, fields: Vec<(String, String)> }` | `()` (0 bytes)  |
+
+Supporting enum:
+
+- `LogLevel` (enum): `0 = Error`, `1 = Warn`, `2 = Info`, `3 = Debug`
+
+### 3.6 `variables` (`SERVICE_VARIABLES = "variables"`)
+
+Per-plugin runtime variables (subject to per-plugin `allowed_variables` capability).
+
+| Method      | Request Struct                       | Response Struct                                  |
+| ----------- | ------------------------------------ | ------------------------------------------------ |
+| `get`       | `VariableGetRequest { key: String }` | `VariableGetResponse { value: Option<String> }`  |
+| `list_keys` | `()` (0 bytes)                       | `VariableListKeysResponse { keys: Vec<String> }` |
+
+### 3.7 `timer` (`SERVICE_TIMER = "timer"`)
+
+Fiber-scoped timeouts, intervals, cron schedules, and plugin-scoped named timers. Firing timers deliver `payload` via `guest.on-event(event_name, payload)`. Subject to `allowed_events`, `max_active_timers` (default `64`), `min_timer_interval_ms` (default `10` ms), max delay of 100 years (`3_153_600_000_000` ms), and `utc_offset_secs` in `-43200..=50400`.
+
+| Method           | Request Struct                                                                                                                   | Response Struct                                           |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| `schedule`       | `ScheduleTimerRequest { delay_ms: u64, event_name: String, payload: Vec<u8>, repeat: bool }`                                     | `ScheduleTimerResponse { timer_id: u64 }`                 |
+| `cancel`         | `CancelTimerRequest { timer_id: u64 }`                                                                                           | `CancelTimerResponse { cancelled: bool }`                 |
+| `schedule_cron`  | `ScheduleCronRequest { expression: String, utc_offset_secs: i32, event_name: String, payload: Vec<u8> }`                         | `ScheduleTimerResponse { timer_id: u64 }`                 |
+| `schedule_named` | `ScheduleNamedTimerRequest { name: String, kind: NamedTimerKind, policy: ConflictPolicy, event_name: String, payload: Vec<u8> }` | `ScheduleTimerResponse { timer_id: u64 }`                 |
+| `cancel_named`   | `NamedTimerRequest { name: String }`                                                                                             | `CancelTimerResponse { cancelled: bool }`                 |
+| `pause_named`    | `NamedTimerRequest { name: String }`                                                                                             | `PauseNamedTimerResponse { paused: bool }`                |
+| `resume_named`   | `NamedTimerRequest { name: String }`                                                                                             | `ResumeNamedTimerResponse { resumed: bool }`              |
+| `get_named`      | `NamedTimerRequest { name: String }`                                                                                             | `GetNamedTimerResponse { info: Option<NamedTimerInfo> }`  |
+| `list_named`     | `()` (0 bytes)                                                                                                                   | `ListNamedTimersResponse { timers: Vec<NamedTimerInfo> }` |
+
+Supporting enums and structs:
+
+- `ConflictPolicy` (enum): `0 = Reject`, `1 = Replace`
+- `NamedTimerKind` (enum):
+  - `0 = Timeout { delay_ms: u64 }`
+  - `1 = Interval { delay_ms: u64 }`
+  - `2 = Cron { expression: String, utc_offset_secs: i32 }`
+- `NamedTimerInfo`: `{ name: String, timer_id: u64, kind: NamedTimerKind, next_run_utc_ms: Option<i64>, paused: bool, last_run_utc_ms: Option<i64>, run_count: u64, skipped_count: u64, running: bool }`
+
+### 3.8 `server` (`SERVICE_SERVER = "server"`)
+
+HTTP server route registration (subject to `max_routes_per_plugin`, default `64`, and `max_payload_bytes`).
+
+| Method                     | Request Struct                                                              | Response Struct                             |
+| -------------------------- | --------------------------------------------------------------------------- | ------------------------------------------- |
+| `register_route`           | `RegisterRouteRequest { method: String, path: String, event_name: String }` | `RegisterRouteResponse { route_id: u64 }`   |
+| `register_streaming_route` | `RegisterRouteRequest { method: String, path: String, event_name: String }` | `RegisterRouteResponse { route_id: u64 }`   |
+| `unregister_route`         | `UnregisterRouteRequest { route_id: u64 }`                                  | `UnregisterRouteResponse { removed: bool }` |
+
+Host-to-guest callbacks (`guest.on-call("server", method, payload)`):
+
+- **Buffered route (`method = event_name`)**:
+  - Request: `HttpRequestEnvelope { method: String, url: String, path: String, query: Vec<(String, String)>, headers: Vec<(String, String)>, params: BTreeMap<String, String>, body: Vec<u8> }`
+  - Response: `HttpResponseEnvelope { status: u16, status_text: String, headers: Vec<(String, String)>, body: Vec<u8> }`
+- **Streaming route (`method = event_name`)**:
+  - Request: `HttpRequestEnvelope`
+  - Response: `HttpStreamRouteResponse { status: u16, status_text: String, headers: Vec<(String, String)>, stream_id: u64, initial_chunk: Vec<u8>, eof: bool }`
+- **Streaming chunk pull (`method = "stream_chunk"`)**:
+  - Request: `HttpStreamChunkRequest { stream_id: u64, max_bytes: Option<usize> }`
+  - Response: `HttpStreamChunkResponse { chunk: Vec<u8>, eof: bool }`
+- **Streaming disconnect notice (`method = "stream_close"`)**:
+  - Request: `HttpStreamRouteCloseRequest { stream_id: u64 }`
+  - Response: `HttpStreamRouteCloseResponse { closed: bool }`
+
+### 3.9 `ssr` (`SERVICE_SSR = "ssr"`)
+
+Server-side rendering head hooks, layout slot providers, fragment rendering, and host template rendering (subject to `max_head_hooks_per_plugin`, default `64`, and `max_payload_bytes`). All guest slot output is HTML-escaped on the host.
+
+| Method                     | Request Struct                                                                                 | Response Struct                                                         |
+| -------------------------- | ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| `register_head_hook`       | `RegisterHeadHookRequest { event_name: String, priority: i32 }`                                | `RegisterHeadHookResponse { hook_id: u64 }`                             |
+| `unregister_head_hook`     | `UnregisterHeadHookRequest { hook_id: u64 }`                                                   | `UnregisterHeadHookResponse { removed: bool }`                          |
+| `register_slot_provider`   | `RegisterSlotProviderRequest { slot_name: String, source: SlotProviderSource, priority: i32 }` | `RegisterSlotProviderResponse { slot_id: u64 }`                         |
+| `unregister_slot_provider` | `UnregisterSlotProviderRequest { slot_id: u64 }`                                               | `UnregisterSlotProviderResponse { removed: bool }`                      |
+| `render_fragment`          | `RenderFragmentRequest { fragment: String, path: String, props: Vec<u8> }`                     | `RenderFragmentResponse { head: Vec<HeadElement>, body: FragmentBody }` |
+| `render_template`          | `RenderTemplateRequest { template_id: String, props: Vec<u8> }`                                | `RenderTemplateResponse { html: String }`                               |
+
+Supporting enums and structs:
+
+- `HeadElement` (enum):
+  - `0 = Meta { name: String, content: String }`
+  - `1 = Link { rel: String, href: String }`
+  - `2 = Style(String)`
+- `FragmentBody` (enum): `0 = Text(String)`, `1 = Markup(String)`, `2 = Error(String)`
+- `SlotProviderSource` (enum): `0 = Text(String)`, `1 = Event(String)`
+- `TemplateValue` (enum, for `render_template` `props` decoded as `BTreeMap<String, TemplateValue>`):
+  - `0 = Null`, `1 = Bool(bool)`, `2 = Int(i64)`, `3 = Float(f64)`, `4 = String(String)`, `5 = List(Vec<TemplateValue>)`, `6 = Map(BTreeMap<String, TemplateValue>)`
+- `FragmentRequest`: `{ slot_id: u64, plugin: String, fragment: String, path: String, props: Vec<u8> }`
+- `FragmentResponse`: `{ slot_id: u64, head: Vec<HeadElement>, body: FragmentBody }`
+
+Host-to-guest callbacks (`guest.on-call("ssr", method, payload)`):
+
+- **Head hook (`method = event_name`)**: `(path: String, title: String)` -> `Vec<HeadElement>`
+- **Dynamic slot provider (`SlotProviderSource::Event(event_name)`)**: `(slot_name: String, props: Vec<u8>)` -> `String`
 
 ## 4. Concrete Byte-Level Example
 
 Encoding `EnvGetRequest { key: "APP_ENV" }` for `host.call("env", "get", payload)`:
 
 ```text
-0x07                          # varint(7) — byte length of "APP_ENV"
+0x07                                 # varint(7) — byte length of "APP_ENV"
 0x41 0x50 0x50 0x5F 0x45 0x4E 0x56   # UTF-8 bytes of "APP_ENV"
 ```
 
 Decoding `EnvGetResponse { value: Some("prod") }`:
 
 ```text
-0x01                          # Option::Some discriminant
-0x04                          # varint(4) — byte length of "prod"
-0x70 0x72 0x6F 0x64           # UTF-8 bytes of "prod"
+0x01                                 # Option::Some discriminant
+0x04                                 # varint(4) — byte length of "prod"
+0x70 0x72 0x6F 0x64                  # UTF-8 bytes of "prod"
 ```
 
 Decoding `EnvGetResponse { value: None }`:
 
 ```text
-0x00                          # Option::None discriminant
+0x00                                 # Option::None discriminant
 ```

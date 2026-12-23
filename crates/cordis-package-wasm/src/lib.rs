@@ -1,16 +1,26 @@
 //! Minimal Wasmtime Component Model byte-bus host runtime for Cordis (`cordis:plugin@1.0.0`).
 
 #![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "host"), no_std)]
 
-#[cfg(not(target_arch = "wasm32"))]
+extern crate alloc;
+
+pub mod wire;
+
+#[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 pub mod host;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 pub mod loader;
+#[cfg(feature = "host")]
 pub mod manifest;
+#[cfg(feature = "host")]
 pub use manifest::signature;
+#[cfg(feature = "host")]
 mod types;
+#[cfg(feature = "host")]
 pub use types::{abi, error, limits};
 
+#[cfg(feature = "host")]
 pub mod wasm_policy {
   pub const FORBIDDEN_NATIVE_EXTENSIONS: &[&str] = &[".node", ".so", ".dylib", ".dll", ".pyd", ".sl"];
   pub const FORBIDDEN_NATIVE_EXTENSION_STEMS: &[&str] = &["node", "so", "dylib", "dll", "pyd", "sl"];
@@ -38,21 +48,27 @@ pub mod wasm_policy {
   }
 }
 
+#[cfg(feature = "host")]
 pub use abi::*;
+#[cfg(feature = "host")]
 pub use error::{WasmErrorContext, WasmHostError, WasmLifecycleStage, WasmTrapKind};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 pub use host::{
   CapabilitySource, OutboundHostMatcher, WasmCapabilitySet, WasmEvent, WasmRpcCallerContext, WasmRpcContextHandler, WasmRpcHandler, WasmRpcService, WasmStoreState, Wire, format_capability_denial,
   format_capability_denial_with_source,
 };
+#[cfg(feature = "host")]
 pub use limits::WasmResourceProfile;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 pub use limits::*;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 pub use loader::{
   CompiledWasmPlugin, FORBIDDEN_NATIVE_EXTENSIONS, WasmEventDropHook, WasmPluginErrorHook, WasmPluginHandle, WasmPluginHandleSlot, WasmPluginLoader, WasmPluginObserver, WasmSignatureVerifier,
   sha256_bytes, sha256_hex, validate_wasm_component_header,
 };
+#[cfg(feature = "host")]
 pub use manifest::*;
+#[cfg(feature = "host")]
 pub use signature::*;
+#[cfg(feature = "host")]
 pub use wasm_policy::{FORBIDDEN_NATIVE_EXTENSION_STEMS, find_forbidden_native_extension, is_forbidden_native_extension, is_wasm_path, strip_query_and_fragment};
