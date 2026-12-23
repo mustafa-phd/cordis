@@ -28,7 +28,7 @@ type RouteRes = Res<Arc<HttpRoute>>;
 type RouteOut = BoxFuture<'static, Res<Option<HttpResponseData>>>;
 type OnSendOut = BoxFuture<'static, Res>;
 type RouteEntry = (Arc<RouteDescriptor>, HttpMiddleware);
-type FallbackEntry = (RouteOptions, HttpMiddleware);
+type FallbackEntry = (Arc<RouteDescriptor>, HttpMiddleware);
 type NtexRuntime = (ntex::server::Server, ntex::rt::System, Option<std::thread::JoinHandle<()>>);
 type PreHook = Arc<dyn Fn(Request, Response) -> RouteOut + Send + Sync + 'static>;
 type OnSendHook = Arc<dyn Fn(Request, Response) -> OnSendOut + Send + Sync + 'static>;
@@ -297,12 +297,15 @@ impl Server {
   }
   pub fn prefix_fallback(&self, ctx: &Context, prefix: impl Into<RoutePath>, h: HttpMiddleware, options: RouteOptions) -> Res<Arc<FallbackHandle>> {
     let base = self.resolve_prefix(ctx);
-    let full_prefix = join_prefix(&base, prefix.into().as_str());
+    let pattern = prefix.into().as_str().to_owned();
+    let full_prefix = join_prefix(&base, &pattern);
     let id = self.state.next_fallback_id.fetch_add(1, Ordering::Relaxed);
+    let desc =
+      Arc::new(RouteDescriptor { id, kind: RouteKind::Http { method: "all".into() }, options, pattern: RoutePatternDescriptor::Pattern { prefix: base, pattern, full_pattern: full_prefix.clone() } });
     let handle = Arc::new(FallbackHandle { id, state: Arc::clone(&self.state), disposed: AtomicBool::new(false) });
     let fd = Arc::clone(&handle);
     on_dispose(ctx, "server.fallback", move || fd.dispose())?;
-    write(&self.state.fallbacks).insert(id, Arc::new((options, h)));
+    write(&self.state.fallbacks).insert(id, Arc::new((desc, h)));
     write(&self.state.fallback_index).insert(id, &full_prefix);
     Ok(handle)
   }
@@ -581,9 +584,13 @@ async fn run_fallbacks(state: &Arc<ServerState>, req: &Request, res: &Response) 
     read(&state.fallback_index).match_longest_first(req.path()).into_iter().filter_map(|id| fbs.get(&id).cloned()).collect()
   };
   for entry in candidates {
-    req.set_body_limit(entry.0.body_limit.unwrap_or(state.config.body_limit));
+    let check = ServerRouteCheckPayload { req: req.clone(), route: Arc::clone(&entry.0) };
+    if state.ctx.events().bail::<ServerRouteCheckEvent, bool>(&check).ok() == Some(Some(true)) {
+      continue;
+    }
+    req.set_body_limit(entry.0.options.body_limit.unwrap_or(state.config.body_limit));
     res.status(404);
-    let timeout_ms = entry.0.timeout_ms.unwrap_or(state.config.request_timeout_ms);
+    let timeout_ms = entry.0.options.timeout_ms.unwrap_or(state.config.request_timeout_ms);
     let noop: RouteNext = Arc::new(|| Box::pin(async { Ok(None) }));
     let out = with_timeout(timeout_ms, (entry.1)(req.clone(), res.clone(), noop)).await?;
     if let Some(data) = out {

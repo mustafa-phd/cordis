@@ -4,7 +4,7 @@
 pub mod acl {
   use serde::{Deserialize, Serialize};
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  #[serde(untagged)]
+  #[serde(rename_all = "snake_case")]
   pub enum AllowedHosts {
     Any,
     List(Vec<String>),
@@ -97,7 +97,18 @@ pub mod acl {
   #[cfg(not(target_arch = "wasm32"))]
   pub fn register(ctx: &cordis_core::Context, cfg: AclConfig) -> Result<cordis_core::Disposable, cordis_core::CoreError> {
     let matcher = std::sync::Arc::new(cfg.compile());
-    ctx.events().on::<crate::ServerRouteCheckEvent, _>(move |p| Ok((!matcher.allows_host(&p.req.header("host").unwrap_or_default())).then_some(true)), Default::default())
+    ctx.events().on_cascade_async::<crate::ServerRequestEvent, _>(
+      move |p, next| {
+        let matcher = std::sync::Arc::clone(&matcher);
+        Box::pin(async move {
+          if !matcher.allows_host(&p.req.header("host").unwrap_or_default()) {
+            return Ok(Err(crate::HttpError::new(404, Some("Not Found")).into()));
+          }
+          next().await
+        })
+      },
+      Default::default(),
+    )
   }
 }
 
@@ -105,7 +116,7 @@ pub mod acl {
 pub mod cors {
   use serde::{Deserialize, Serialize};
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  #[serde(untagged)]
+  #[serde(rename_all = "snake_case")]
   pub enum OriginPolicy {
     Any,
     Reflect,
@@ -234,7 +245,7 @@ pub mod forwarded {
     h.parse::<Ipv4Addr>().ok().map(IpAddr::V4)
   }
   #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-  #[serde(untagged)]
+  #[serde(rename_all = "snake_case")]
   pub enum TrustProxyConfig {
     #[default]
     None,
@@ -335,6 +346,18 @@ pub mod rate_limit {
   }
   impl Shard {
     fn check(&mut self, key: &str, now: Instant, max: u64, win: Duration) -> RateLimitResult {
+      while let Some((old, g)) = self.order.front() {
+        match self.map.get(old) {
+          Some(x) if x.2 == *g && now < x.1 => break,
+          Some(x) if x.2 == *g => {
+            let (old, _) = self.order.pop_front().expect("front");
+            self.map.remove(&old);
+          }
+          _ => {
+            self.order.pop_front();
+          }
+        }
+      }
       let expired = self.map.get(key).is_some_and(|e| now >= e.1);
       if expired || !self.map.contains_key(key) {
         while !expired
@@ -348,9 +371,6 @@ pub mod rate_limit {
         self.seq += 1;
         self.order.push_back((key.to_owned(), self.seq));
         self.map.insert(key.to_owned(), (0, now + win, self.seq));
-        while self.order.front().is_some_and(|(k, g)| self.map.get(k).is_none_or(|x| x.2 != *g)) {
-          self.order.pop_front();
-        }
       }
       let (cnt, exp, _) = self.map.get_mut(key).expect("present");
       let allowed = *cnt < max;
@@ -757,14 +777,18 @@ pub mod static_files {
       },
       _ => None,
     };
-    let mut file = cached.confined_fs.file(url).map_err(|e| ServerError::internal(e.to_string()))?;
     if let Some((a, b)) = range {
       res.status(206).set_header("content-range", format!("bytes {a}-{b}/{total}")).set_header("content-length", (b - a + 1).to_string());
-      file = file.slice(Some(a as i64), Some((b + 1) as i64));
     } else {
       res.set_header("content-length", total.to_string());
     }
-    if req.method() != "HEAD" {
+    if req.method() == "HEAD" {
+      res.bytes(Vec::new());
+    } else {
+      let mut file = cached.confined_fs.file(url).map_err(|e| ServerError::internal(e.to_string()))?;
+      if let Some((a, b)) = range {
+        file = file.slice(Some(a as i64), Some((b + 1) as i64));
+      }
       let strm = file.stream(None).map_err(|e| ServerError::internal(e.to_string()))?;
       res.stream(Box::pin(strm.map(|r| r.map(Bytes::from).map_err(|e| ServerError::internal(e.to_string())))));
     }

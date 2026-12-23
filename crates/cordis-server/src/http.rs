@@ -9,7 +9,9 @@ use futures_util::{Stream, StreamExt, stream};
 use ntex::http::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Serialize, de::DeserializeOwned};
 #[cfg(not(target_arch = "wasm32"))]
-use sse::{SSE_CONTENT_TYPE, SseEvent};
+use sse::{SSE_CONTENT_TYPE, SseEvent, SseKeepAlive};
+#[cfg(not(target_arch = "wasm32"))]
+use std::task::Poll;
 use std::{
   borrow::Cow,
   collections::HashMap,
@@ -401,6 +403,31 @@ impl Response {
     let s = Box::pin(events.map(|r| r.map(SseEvent::into_bytes).map_err(Into::into)));
     self.set_header("content-type", SSE_CONTENT_TYPE).set_header("cache-control", "no-cache").stream(s)
   }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn sse_with_keepalive<S: Stream<Item = Result<SseEvent, E>> + Send + 'static, E: Into<ServerError> + 'static>(&self, events: S, keep_alive: SseKeepAlive) -> &Self {
+    let (period, frame) = keep_alive.into_parts();
+    if period.is_zero() {
+      return self.sse(events);
+    }
+    let mut events = Box::pin(events);
+    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let s: BoxByteStream = Box::pin(stream::poll_fn(move |cx| {
+      match events.as_mut().poll_next(cx) {
+        Poll::Ready(Some(item)) => {
+          ticker.reset();
+          return Poll::Ready(Some(item.map(SseEvent::into_bytes).map_err(Into::into)));
+        }
+        Poll::Ready(None) => return Poll::Ready(None),
+        Poll::Pending => {}
+      }
+      match ticker.poll_tick(cx) {
+        Poll::Ready(_) => Poll::Ready(Some(Ok(frame.clone()))),
+        Poll::Pending => Poll::Pending,
+      }
+    }));
+    self.set_header("content-type", SSE_CONTENT_TYPE).set_header("cache-control", "no-cache").stream(s)
+  }
   fn html_headers(&self) {
     self.set_defaults(&[("content-type", "text/html; charset=utf-8"), ("x-content-type-options", "nosniff"), ("cache-control", "no-store")]);
   }
@@ -599,6 +626,7 @@ pub mod sse {
   use super::Res;
   use crate::protocol::ServerError;
   use bytes::{BufMut, Bytes, BytesMut};
+  use std::{fmt::Write, time::Duration};
   pub const SSE_CONTENT_TYPE: &str = "text/event-stream";
   #[derive(Debug, Clone, Default, PartialEq, Eq)]
   pub struct SseEvent {
@@ -625,6 +653,13 @@ pub mod sse {
     pub fn id(self, id: impl AsRef<str>) -> Res<Self> {
       self.field(b"id: ", id.as_ref(), true)
     }
+    pub fn retry(mut self, duration: Duration) -> Self {
+      let _ = writeln!(self.buf, "retry: {}", duration.as_millis());
+      self
+    }
+    pub fn comment(self, text: impl AsRef<str>) -> Res<Self> {
+      self.field(b":", text.as_ref(), false)
+    }
     pub fn data(mut self, data: impl AsRef<str>) -> Self {
       for l in data.as_ref().split('\n') {
         self.buf.put_slice(b"data: ");
@@ -636,6 +671,37 @@ pub mod sse {
     pub fn into_bytes(mut self) -> Bytes {
       self.buf.put_u8(b'\n');
       self.buf.freeze()
+    }
+  }
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  pub struct SseKeepAlive {
+    interval: Duration,
+    frame: Bytes,
+  }
+  impl Default for SseKeepAlive {
+    fn default() -> Self {
+      Self { interval: Duration::from_secs(15), frame: Bytes::from_static(b":\n\n") }
+    }
+  }
+  impl SseKeepAlive {
+    pub fn new() -> Self {
+      Self::default()
+    }
+    pub fn interval(mut self, interval: Duration) -> Self {
+      self.interval = interval;
+      self
+    }
+    pub fn text(mut self, text: impl AsRef<str>) -> Res<Self> {
+      self.frame = SseEvent::new().comment(text)?.into_bytes();
+      Ok(self)
+    }
+    pub fn event(mut self, event: SseEvent) -> Self {
+      self.frame = event.into_bytes();
+      self
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn into_parts(self) -> (Duration, Bytes) {
+      (self.interval, self.frame)
     }
   }
 }

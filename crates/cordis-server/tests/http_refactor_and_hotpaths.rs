@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use common::{TestRequest, send, start_server};
+use common::{TempDirGuard, TestRequest, send, start_server};
 use cordis_core::Context;
 use cordis_server::compression::{BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD, compress_stream};
 use cordis_server::http::{format_http_date, is_fresh};
@@ -146,8 +146,8 @@ fn http_date_formatting_and_rfc9110_is_fresh() {
 async fn static_files_precompressed_respects_q_values_and_q_zero() {
   use cordis_server::static_files::{self, StaticConfig};
 
-  let base = std::env::temp_dir().join(format!("cordis-static-qval-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-  std::fs::create_dir_all(&base).unwrap();
+  let tmp = TempDirGuard::new("cordis-static-qval");
+  let base = tmp.path();
   std::fs::write(base.join("app.js"), b"RAW_JS").unwrap();
   std::fs::write(base.join("app.js.br"), b"BR_JS").unwrap();
   std::fs::write(base.join("app.js.gz"), b"GZ_JS").unwrap();
@@ -187,7 +187,6 @@ async fn static_files_precompressed_respects_q_values_and_q_zero() {
   assert_eq!(r_fallback_br.headers().get("content-encoding").as_deref(), Some("br"));
 
   ctx.fiber().dispose().await.unwrap();
-  let _ = std::fs::remove_dir_all(&base);
 }
 
 #[cfg(all(feature = "acl", feature = "forwarded"))]

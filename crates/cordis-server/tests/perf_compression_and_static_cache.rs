@@ -276,7 +276,8 @@ async fn static_files_cached_root_policy_precompressed_redirects_spa_and_symlink
     }
   }
 
-  let base = std::env::temp_dir().join(format!("cordis-static-cache-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+  let tmp = common::TempDirGuard::new("cordis-static-cache");
+  let base = tmp.path();
   let root = base.join("root");
   let docs = root.join("docs");
   let outside_dir = base.join("outside-dir");
@@ -385,5 +386,4 @@ async fn static_files_cached_root_policy_precompressed_redirects_spa_and_symlink
   assert_eq!(root_realpath_calls.load(Ordering::Relaxed), 2, "root realpath should only run once on failed init and once on cached init");
 
   ctx.fiber().dispose().await.unwrap();
-  let _ = std::fs::remove_dir_all(&base);
 }

@@ -187,8 +187,8 @@ async fn static_files_rejects_malformed_percent_encoding_and_lenient_decoder_pre
   assert_eq!(decode_percent_lenient("bad%2"), "bad%2");
   assert_eq!(decode_percent_lenient("bad%ZZ"), "bad%ZZ");
 
-  let dir = std::env::temp_dir().join(format!("cordis-percent-test-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-  std::fs::create_dir_all(&dir).unwrap();
+  let tmp = common::TempDirGuard::new("cordis-percent-test");
+  let dir = tmp.path();
   std::fs::write(dir.join("hello world.txt"), b"valid-percent").unwrap();
 
   let ctx = Context::new();
@@ -232,5 +232,4 @@ async fn static_files_rejects_malformed_percent_encoding_and_lenient_decoder_pre
   assert_eq!(ft.text(), "fell-through");
 
   ctx.fiber().dispose().await.unwrap();
-  let _ = std::fs::remove_dir_all(&dir);
 }
