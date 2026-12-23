@@ -15,6 +15,7 @@ use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
+    ops::Bound,
     sync::{
         Arc, RwLock, Weak,
         atomic::{AtomicUsize, Ordering},
@@ -54,6 +55,17 @@ fn ver_err(u: &Url) -> FsError {
 }
 fn in_subtree(k: &[String], pre: &[String]) -> bool {
     k.len() >= pre.len() && k.starts_with(pre)
+}
+fn has_children(tree: &BTreeMap<Vec<String>, Node>, prefix: &[String]) -> bool {
+    tree.range::<[String], _>((Bound::Excluded(prefix), Bound::Unbounded))
+        .next()
+        .is_some_and(|(k, _)| k.starts_with(prefix))
+}
+fn subtree_keys(tree: &BTreeMap<Vec<String>, Node>, prefix: &[String]) -> Vec<Vec<String>> {
+    tree.range::<[String], _>((Bound::Included(prefix), Bound::Unbounded))
+        .take_while(|(k, _)| k.starts_with(prefix))
+        .map(|(k, _)| k.clone())
+        .collect()
 }
 #[derive(Clone)]
 struct Node {
@@ -689,7 +701,7 @@ impl FsProvider for MemoryFs {
                 if dl.trail && !src_dir {
                     return Err(not_dir(&dest));
                 }
-                let mut dst_rem = Vec::new();
+                let mut has_dst = false;
                 if let Some(tree) = st.roots.get(&dl.root)
                     && let Some(dn) = tree.get(&dl.segs)
                 {
@@ -700,53 +712,51 @@ impl FsProvider for MemoryFs {
                             not_dir(&dest)
                         });
                     }
-                    if dn.is_dir()
-                        && tree
-                            .keys()
-                            .any(|k| k.len() > dl.segs.len() && k.starts_with(&dl.segs))
-                    {
+                    if dn.is_dir() && has_children(tree, &dl.segs) {
                         return Err(fserr(
                             FsErrorCode::DirectoryNotEmpty,
                             &dest,
                             "dir not empty",
                         ));
                     }
-                    dst_rem.push(dl.segs.clone());
-                }
-                let moved: Vec<_> = st
-                    .roots
-                    .get(&sl.root)
-                    .unwrap()
-                    .iter()
-                    .filter(|(k, _)| in_subtree(k, &sl.segs))
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
-                for (k, _) in &moved {
-                    if dl.segs.len() + k.len() - sl.segs.len() > self.quotas.max_depth {
-                        return Err(FsError::invalid_path(
-                            Some(dest),
-                            "depth exceeds max_path_depth",
-                        ));
-                    }
+                    has_dst = true;
                 }
                 let (mut bd, mut ed, mut moved_files) = (0isize, 0isize, Vec::new());
                 let tree = st.roots.get_mut(&sl.root).unwrap();
-                for k in dst_rem {
-                    if let Some(old) = tree.remove(&k) {
+                if !src_dir {
+                    if has_dst && let Some(old) = tree.remove(&dl.segs) {
                         bd -= old.bytes() as isize;
                         ed -= 1;
                     }
-                }
-                for (k, _) in &moved {
-                    tree.remove(k);
-                }
-                for (k, n) in moved {
-                    let mut nk = dl.segs.clone();
-                    nk.extend_from_slice(&k[sl.segs.len()..]);
-                    if !n.is_dir() {
-                        moved_files.push(nk.clone());
+                    if let Some(node) = tree.remove(&sl.segs) {
+                        tree.insert(dl.segs.clone(), node);
                     }
-                    tree.insert(nk, n);
+                } else {
+                    let keys = subtree_keys(tree, &sl.segs);
+                    for k in &keys {
+                        if dl.segs.len() + k.len() - sl.segs.len() > self.quotas.max_depth {
+                            return Err(FsError::invalid_path(
+                                Some(dest),
+                                "depth exceeds max_path_depth",
+                            ));
+                        }
+                    }
+                    if has_dst && let Some(old) = tree.remove(&dl.segs) {
+                        bd -= old.bytes() as isize;
+                        ed -= 1;
+                    }
+                    for k in keys {
+                        if let Some(node) = tree.remove(&k) {
+                            let mut nk =
+                                Vec::with_capacity(dl.segs.len() + k.len() - sl.segs.len());
+                            nk.extend_from_slice(&dl.segs);
+                            nk.extend_from_slice(&k[sl.segs.len()..]);
+                            if !node.is_dir() {
+                                moved_files.push(nk.clone());
+                            }
+                            tree.insert(nk, node);
+                        }
+                    }
                 }
                 if let Some(p) = tree.get_mut(&sl.segs[..sl.segs.len() - 1]) {
                     p.mtime = now;
@@ -786,22 +796,26 @@ impl FsProvider for MemoryFs {
             let notes = {
                 let mut st = write(&self.state);
                 let dir = st.get_node(&loc, &url)?.is_dir();
-                let keys: Vec<_> = st
-                    .roots
-                    .get(&loc.root)
-                    .unwrap()
-                    .keys()
-                    .filter(|k| in_subtree(k, &loc.segs))
-                    .cloned()
-                    .collect();
-                if dir && !recursive && keys.len() > 1 {
-                    return Err(fserr(FsErrorCode::DirectoryNotEmpty, &url, "dir not empty"));
-                }
                 let (mut bd, mut ed, tree) = (0isize, 0isize, st.roots.get_mut(&loc.root).unwrap());
-                for k in keys {
-                    if let Some(old) = tree.remove(&k) {
+                if !dir {
+                    if let Some(old) = tree.remove(&loc.segs) {
                         bd -= old.bytes() as isize;
                         ed -= 1;
+                    }
+                } else if !recursive {
+                    if has_children(tree, &loc.segs) {
+                        return Err(fserr(FsErrorCode::DirectoryNotEmpty, &url, "dir not empty"));
+                    }
+                    if let Some(old) = tree.remove(&loc.segs) {
+                        bd -= old.bytes() as isize;
+                        ed -= 1;
+                    }
+                } else {
+                    for k in subtree_keys(tree, &loc.segs) {
+                        if let Some(old) = tree.remove(&k) {
+                            bd -= old.bytes() as isize;
+                            ed -= 1;
+                        }
                     }
                 }
                 if let Some(p) = tree.get_mut(&loc.segs[..loc.segs.len() - 1]) {
@@ -832,19 +846,43 @@ impl FsProvider for MemoryFs {
             if !st.get_node(&loc, &url)?.is_dir() {
                 return Err(not_dir(&url));
             }
-            let entries: Vec<FsResult<DirEntry>> = st
-                .roots
-                .get(&loc.root)
-                .unwrap()
-                .iter()
-                .filter(|(k, _)| k.len() == loc.segs.len() + 1 && k.starts_with(&loc.segs))
-                .map(|(k, n)| {
-                    Ok(DirEntry {
-                        name: k.last().unwrap().clone(),
-                        entry_type: n.entry_type(),
-                    })
-                })
-                .collect();
+            let tree = st.roots.get(&loc.root).unwrap();
+            let depth = loc.segs.len();
+            let mut entries: Vec<FsResult<DirEntry>> = Vec::new();
+            let mut next_bound: Option<Vec<String>> = None;
+            'scan: loop {
+                let start = match next_bound.as_deref() {
+                    None => Bound::Excluded(loc.segs.as_slice()),
+                    Some(next) => Bound::Included(next),
+                };
+                for (k, n) in tree.range::<[String], _>((start, Bound::Unbounded)) {
+                    if !k.starts_with(&loc.segs) {
+                        break 'scan;
+                    }
+                    if k.len() == depth + 1 {
+                        let name = k[depth].clone();
+                        let is_dir = n.is_dir();
+                        entries.push(Ok(DirEntry {
+                            name: name.clone(),
+                            entry_type: n.entry_type(),
+                        }));
+                        if is_dir {
+                            let mut skip = Vec::with_capacity(depth + 1);
+                            skip.extend_from_slice(&loc.segs);
+                            skip.push(format!("{name}\0"));
+                            next_bound = Some(skip);
+                            continue 'scan;
+                        }
+                    } else {
+                        let mut skip = Vec::with_capacity(depth + 1);
+                        skip.extend_from_slice(&loc.segs);
+                        skip.push(format!("{}\0", k[depth]));
+                        next_bound = Some(skip);
+                        continue 'scan;
+                    }
+                }
+                break;
+            }
             Ok(Box::pin(stream::iter(entries)) as DirEntryStream)
         })
     }

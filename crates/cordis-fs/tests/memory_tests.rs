@@ -383,3 +383,375 @@ async fn memory_fs_accepts_sync_option_as_noop() {
         "snapshot"
     );
 }
+
+#[tokio::test]
+async fn readdir_skips_deep_subtrees_and_handles_sibling_prefixes() {
+    let mem = MemoryFs::new();
+    let tree = BTreeMap::from([
+        ("a/nested/deep/file.txt".to_owned(), MemoryTree::text("a")),
+        ("a0/child.txt".to_owned(), MemoryTree::text("a0")),
+        ("a0.txt".to_owned(), MemoryTree::text("a0-file")),
+        ("dir/sub1/sub2/x.txt".to_owned(), MemoryTree::text("x")),
+        ("dir/direct.txt".to_owned(), MemoryTree::text("direct")),
+        ("dir/empty".to_owned(), MemoryTree::Dir(BTreeMap::new())),
+        ("dir2/other.txt".to_owned(), MemoryTree::text("other")),
+        ("dir2.txt".to_owned(), MemoryTree::text("dir2-file")),
+        ("z.txt".to_owned(), MemoryTree::text("z")),
+    ]);
+    mem.populate("memory:", &tree).unwrap();
+
+    let list = |u: &str| {
+        let mem = &mem;
+        let url = Url::parse(u).unwrap();
+        async move {
+            let entries: Vec<_> = mem.readdir(url).await.unwrap().try_collect().await.unwrap();
+            entries
+                .into_iter()
+                .map(|e| (e.name, e.entry_type))
+                .collect::<Vec<_>>()
+        }
+    };
+
+    // Root readdir must skip all nested descendants and emit only direct children.
+    assert_eq!(
+        list("memory:///").await,
+        vec![
+            ("a".to_owned(), EntryType::Directory),
+            ("a0".to_owned(), EntryType::Directory),
+            ("a0.txt".to_owned(), EntryType::File),
+            ("dir".to_owned(), EntryType::Directory),
+            ("dir2".to_owned(), EntryType::Directory),
+            ("dir2.txt".to_owned(), EntryType::File),
+            ("z.txt".to_owned(), EntryType::File),
+        ]
+    );
+
+    // Nested directory with and without trailing slash must exclude sibling prefixes (/dir2, /dir2.txt).
+    let expected_dir = vec![
+        ("direct.txt".to_owned(), EntryType::File),
+        ("empty".to_owned(), EntryType::Directory),
+        ("sub1".to_owned(), EntryType::Directory),
+    ];
+    assert_eq!(list("memory:///dir").await, expected_dir);
+    assert_eq!(list("memory:///dir/").await, expected_dir);
+
+    // Sibling prefix /a must not include /a0 or /a0.txt.
+    assert_eq!(
+        list("memory:///a").await,
+        vec![("nested".to_owned(), EntryType::Directory)]
+    );
+    assert_eq!(
+        list("memory:///a0/").await,
+        vec![("child.txt".to_owned(), EntryType::File)]
+    );
+    assert!(list("memory:///dir/empty").await.is_empty());
+}
+
+#[tokio::test]
+async fn remove_respects_directory_emptiness_and_sibling_prefix_boundaries() {
+    let mem = MemoryFs::new();
+    let tree = BTreeMap::from([
+        ("dir/nested/a.txt".to_owned(), MemoryTree::text("a")),
+        ("dir2/b.txt".to_owned(), MemoryTree::text("b")),
+        ("a/c.txt".to_owned(), MemoryTree::text("c")),
+        ("a0/d.txt".to_owned(), MemoryTree::text("d")),
+        ("empty".to_owned(), MemoryTree::Dir(BTreeMap::new())),
+        ("solo.txt".to_owned(), MemoryTree::text("solo")),
+    ]);
+    mem.populate("memory:", &tree).unwrap();
+
+    // Non-recursive remove on non-empty dir fails and leaves contents intact.
+    let err = mem
+        .remove(Url::parse("memory:///dir").unwrap(), false)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, FsErrorCode::DirectoryNotEmpty);
+    assert!(
+        mem.stat(Url::parse("memory:///dir/nested/a.txt").unwrap(), false)
+            .await
+            .is_ok()
+    );
+
+    // Non-recursive remove on empty dir and single file succeeds.
+    mem.remove(Url::parse("memory:///empty").unwrap(), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        mem.stat(Url::parse("memory:///empty").unwrap(), false)
+            .await
+            .unwrap_err()
+            .code,
+        FsErrorCode::NotFound
+    );
+    mem.remove(Url::parse("memory:///solo.txt").unwrap(), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        mem.stat(Url::parse("memory:///solo.txt").unwrap(), false)
+            .await
+            .unwrap_err()
+            .code,
+        FsErrorCode::NotFound
+    );
+
+    // Recursive remove on /dir and /a must not affect sibling prefixes /dir2 or /a0.
+    mem.remove(Url::parse("memory:///dir").unwrap(), true)
+        .await
+        .unwrap();
+    mem.remove(Url::parse("memory:///a/").unwrap(), true)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        mem.stat(Url::parse("memory:///dir").unwrap(), false)
+            .await
+            .unwrap_err()
+            .code,
+        FsErrorCode::NotFound
+    );
+    assert_eq!(
+        mem.stat(Url::parse("memory:///a").unwrap(), false)
+            .await
+            .unwrap_err()
+            .code,
+        FsErrorCode::NotFound
+    );
+    assert_eq!(
+        collect_stream(
+            mem.read(
+                Url::parse("memory:///dir2/b.txt").unwrap(),
+                ReadOptions::default()
+            )
+            .await
+            .unwrap()
+            .stream
+        )
+        .await
+        .unwrap(),
+        b"b"
+    );
+    assert_eq!(
+        collect_stream(
+            mem.read(
+                Url::parse("memory:///a0/d.txt").unwrap(),
+                ReadOptions::default()
+            )
+            .await
+            .unwrap()
+            .stream
+        )
+        .await
+        .unwrap(),
+        b"d"
+    );
+}
+
+#[tokio::test]
+async fn rename_preserves_bytes_quotas_and_max_depth_atomicity() {
+    // 1. Single-file rename overwriting existing destination reclaims entry quota and preserves bytes.
+    let mem = MemoryFs::new().with_max_entries(2);
+    mem.write(
+        Url::parse("memory:///src.bin").unwrap(),
+        bytes_stream(vec![0xAB; 64]),
+        TransferOptions::default(),
+    )
+    .await
+    .unwrap();
+    mem.write(
+        Url::parse("memory:///dst.bin").unwrap(),
+        bytes_stream(vec![0xCD; 16]),
+        TransferOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    // At max_entries == 2, creating a third file fails.
+    assert_eq!(
+        mem.write(
+            Url::parse("memory:///extra.bin").unwrap(),
+            bytes_stream(b"x".to_vec()),
+            TransferOptions::default(),
+        )
+        .await
+        .unwrap_err()
+        .code,
+        FsErrorCode::Unknown
+    );
+
+    // Overwriting rename frees 1 entry so creating extra.bin now succeeds.
+    mem.rename(
+        Url::parse("memory:///src.bin").unwrap(),
+        Url::parse("memory:///dst.bin").unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        mem.stat(Url::parse("memory:///src.bin").unwrap(), false)
+            .await
+            .unwrap_err()
+            .code,
+        FsErrorCode::NotFound
+    );
+    let moved = collect_stream(
+        mem.read(
+            Url::parse("memory:///dst.bin").unwrap(),
+            ReadOptions::default(),
+        )
+        .await
+        .unwrap()
+        .stream,
+    )
+    .await
+    .unwrap();
+    assert_eq!(moved, vec![0xAB; 64]);
+
+    mem.write(
+        Url::parse("memory:///extra.bin").unwrap(),
+        bytes_stream(b"ok".to_vec()),
+        TransferOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    // 2. Directory rename exceeding max_depth rejects atomically without mutating src or empty dst.
+    let deep_mem = MemoryFs::new();
+    let mut nested_segments = vec!["src".to_owned()];
+    for i in 1..MemoryFs::DEFAULT_MAX_PATH_DEPTH - 1 {
+        nested_segments.push(format!("d{i}"));
+    }
+    nested_segments.push("leaf.txt".to_owned());
+    assert_eq!(nested_segments.len(), MemoryFs::DEFAULT_MAX_PATH_DEPTH);
+    let deep_rel = nested_segments.join("/");
+    let deep_url = Url::parse(&format!("memory:///{deep_rel}")).unwrap();
+
+    let mut deep_tree = BTreeMap::new();
+    deep_tree.insert(deep_rel, MemoryTree::bytes(b"deep-payload".to_vec()));
+    deep_tree.insert("a/b/dst".to_owned(), MemoryTree::Dir(BTreeMap::new()));
+    deep_mem.populate("memory:", &deep_tree).unwrap();
+
+    let err = deep_mem
+        .rename(
+            Url::parse("memory:///src").unwrap(),
+            Url::parse("memory:///a/b/dst").unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, FsErrorCode::InvalidPath);
+
+    // Source subtree and empty destination directory must remain completely intact.
+    assert_eq!(
+        collect_stream(
+            deep_mem
+                .read(deep_url, ReadOptions::default())
+                .await
+                .unwrap()
+                .stream
+        )
+        .await
+        .unwrap(),
+        b"deep-payload"
+    );
+    assert_eq!(
+        deep_mem
+            .stat(Url::parse("memory:///a/b/dst").unwrap(), false)
+            .await
+            .unwrap()
+            .entry_type,
+        EntryType::Directory
+    );
+}
+
+#[tokio::test]
+async fn large_tree_bounded_readdir_remove_and_rename() {
+    let mem = MemoryFs::new();
+    let mut tree = BTreeMap::new();
+    for d in 0..200usize {
+        let mut files = BTreeMap::new();
+        for f in 0..25usize {
+            files.insert(
+                format!("f_{f:02}.bin"),
+                MemoryTree::bytes(vec![d as u8; 64]),
+            );
+        }
+        tree.insert(format!("dir_{d:03}"), MemoryTree::dir(files));
+    }
+    mem.populate("memory:", &tree).unwrap();
+
+    // Root readdir skips 5,000 nested files and returns exactly 200 directories in sorted order.
+    let root_entries: Vec<_> = mem
+        .readdir(Url::parse("memory:///").unwrap())
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(root_entries.len(), 200);
+    assert_eq!(root_entries[0].name, "dir_000");
+    assert_eq!(root_entries[199].name, "dir_199");
+
+    // Nested readdir returns exactly 25 files.
+    let sub_entries: Vec<_> = mem
+        .readdir(Url::parse("memory:///dir_100").unwrap())
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(sub_entries.len(), 25);
+
+    // Single-file rename and remove preserve neighboring entries.
+    mem.rename(
+        Url::parse("memory:///dir_100/f_00.bin").unwrap(),
+        Url::parse("memory:///dir_100/f_renamed.bin").unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        collect_stream(
+            mem.read(
+                Url::parse("memory:///dir_100/f_renamed.bin").unwrap(),
+                ReadOptions::default()
+            )
+            .await
+            .unwrap()
+            .stream
+        )
+        .await
+        .unwrap(),
+        vec![100u8; 64]
+    );
+    mem.remove(Url::parse("memory:///dir_100/f_01.bin").unwrap(), false)
+        .await
+        .unwrap();
+
+    // Subtree rename and recursive remove operate cleanly on large trees.
+    mem.rename(
+        Url::parse("memory:///dir_050").unwrap(),
+        Url::parse("memory:///moved_050").unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        mem.readdir(Url::parse("memory:///moved_050").unwrap())
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .len(),
+        25
+    );
+    mem.remove(Url::parse("memory:///moved_050").unwrap(), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        mem.readdir(Url::parse("memory:///").unwrap())
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .len(),
+        199
+    );
+}
