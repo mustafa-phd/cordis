@@ -83,12 +83,13 @@ async fn compression_sse_etag_security_headers_and_error_formats() {
   assert_eq!(String::from_utf8_lossy(&sse.body), "event: ping\nid: 1\ndata: line1\ndata: line2\n\n");
   assert!(SseEvent::new().event("bad\nname").is_err());
 
-  // Panic isolation + RFC 9457 ProblemDetails
+  // Panic isolation + RFC 9457 ProblemDetails (must not leak raw panic payload)
   let pan = send(&server, TestRequest::get("/panic")).await;
   assert_eq!(pan.status, 500);
   assert_eq!(pan.headers().get("content-type").as_deref(), Some("application/problem+json"));
   let pan_body = String::from_utf8_lossy(&pan.body);
-  assert!(pan_body.contains("panicked") && pan_body.contains("boom"));
+  assert!(pan_body.contains("Internal Server Error") && pan_body.contains("INTERNAL_ERROR"));
+  assert!(!pan_body.contains("boom"));
 
   // Conditional freshness helper
   let mut hdrs = Headers::new();
