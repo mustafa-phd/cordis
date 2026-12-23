@@ -15,12 +15,70 @@
 #define PLUGIN_NAME "{{project_name}}"
 
 static char g_greeting[MAX_TEXT_LEN] = "Hello";
+static size_t g_greeting_len = 5;
+
+static bool is_valid_utf8(const uint8_t *buf, size_t len) {
+    size_t i = 0;
+    while (i < len) {
+        uint8_t b0 = buf[i];
+        if (b0 <= 0x7Fu) {
+            i += 1;
+        } else if (b0 >= 0xC2u && b0 <= 0xDFu) {
+            if (i + 1 >= len || (buf[i + 1] & 0xC0u) != 0x80u) {
+                return false;
+            }
+            i += 2;
+        } else if (b0 == 0xE0u) {
+            if (i + 2 >= len || buf[i + 1] < 0xA0u || buf[i + 1] > 0xBFu ||
+                (buf[i + 2] & 0xC0u) != 0x80u) {
+                return false;
+            }
+            i += 3;
+        } else if ((b0 >= 0xE1u && b0 <= 0xECu) || (b0 >= 0xEEu && b0 <= 0xEFu)) {
+            if (i + 2 >= len || (buf[i + 1] & 0xC0u) != 0x80u ||
+                (buf[i + 2] & 0xC0u) != 0x80u) {
+                return false;
+            }
+            i += 3;
+        } else if (b0 == 0xEDu) {
+            if (i + 2 >= len || buf[i + 1] < 0x80u || buf[i + 1] > 0x9Fu ||
+                (buf[i + 2] & 0xC0u) != 0x80u) {
+                return false;
+            }
+            i += 3;
+        } else if (b0 == 0xF0u) {
+            if (i + 3 >= len || buf[i + 1] < 0x90u || buf[i + 1] > 0xBFu ||
+                (buf[i + 2] & 0xC0u) != 0x80u || (buf[i + 3] & 0xC0u) != 0x80u) {
+                return false;
+            }
+            i += 4;
+        } else if (b0 >= 0xF1u && b0 <= 0xF3u) {
+            if (i + 3 >= len || (buf[i + 1] & 0xC0u) != 0x80u ||
+                (buf[i + 2] & 0xC0u) != 0x80u || (buf[i + 3] & 0xC0u) != 0x80u) {
+                return false;
+            }
+            i += 4;
+        } else if (b0 == 0xF4u) {
+            if (i + 3 >= len || buf[i + 1] < 0x80u || buf[i + 1] > 0x8Fu ||
+                (buf[i + 2] & 0xC0u) != 0x80u || (buf[i + 3] & 0xC0u) != 0x80u) {
+                return false;
+            }
+            i += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
 
 static bool read_varint_u32(const uint8_t *buf, size_t len, size_t *offset, uint32_t *out) {
     uint32_t result = 0;
     uint32_t shift = 0;
     while (*offset < len && shift < 35) {
         uint8_t byte = buf[(*offset)++];
+        if (shift == 28 && byte > 0x0Fu) {
+            return false;
+        }
         result |= (uint32_t)(byte & 0x7Fu) << shift;
         if ((byte & 0x80u) == 0) {
             *out = result;
@@ -51,35 +109,58 @@ static bool read_postcard_string(
     size_t len,
     size_t *offset,
     char *out,
-    size_t out_cap
+    size_t out_cap,
+    size_t *out_len
 ) {
     uint32_t str_len = 0;
     if (!read_varint_u32(buf, len, offset, &str_len)) {
         return false;
     }
-    if ((size_t)str_len > len - *offset || (size_t)str_len >= out_cap) {
+    if ((size_t)str_len > len - *offset || (size_t)str_len > out_cap) {
         return false;
     }
-    memcpy(out, buf + *offset, str_len);
-    out[str_len] = '\0';
+    if (!is_valid_utf8(buf + *offset, str_len)) {
+        return false;
+    }
+    if (str_len > 0) {
+        memcpy(out, buf + *offset, str_len);
+    }
+    *out_len = str_len;
     *offset += str_len;
     return true;
 }
 
-static bool write_postcard_string(uint8_t *buf, size_t cap, size_t *offset, const char *str) {
-    size_t str_len = strlen(str);
+static bool write_postcard_string(
+    uint8_t *buf,
+    size_t cap,
+    size_t *offset,
+    const char *str,
+    size_t str_len
+) {
+    if (str_len > UINT32_MAX) {
+        return false;
+    }
     if (!write_varint_u32(buf, cap, offset, (uint32_t)str_len)) {
         return false;
     }
     if (str_len > cap - *offset) {
         return false;
     }
-    memcpy(buf + *offset, str, str_len);
+    if (str_len > 0) {
+        memcpy(buf + *offset, str, str_len);
+    }
     *offset += str_len;
     return true;
 }
 
-static void trim_ascii_slice(const uint8_t *src, size_t len, char *dst, size_t dst_cap, const char *fallback) {
+static size_t trim_ascii_slice(
+    const uint8_t *src,
+    size_t len,
+    char *dst,
+    size_t dst_cap,
+    const char *fallback,
+    size_t fallback_len
+) {
     size_t start = 0;
     while (start < len && (src[start] == ' ' || src[start] == '\t' ||
                            src[start] == '\r' || src[start] == '\n')) {
@@ -91,30 +172,31 @@ static void trim_ascii_slice(const uint8_t *src, size_t len, char *dst, size_t d
     }
     size_t trimmed_len = len - start;
     if (trimmed_len == 0) {
-        strncpy(dst, fallback, dst_cap - 1);
-        dst[dst_cap - 1] = '\0';
-        return;
+        size_t copy_len = fallback_len < dst_cap ? fallback_len : dst_cap;
+        memcpy(dst, fallback, copy_len);
+        return copy_len;
     }
-    if (trimmed_len >= dst_cap) {
-        trimmed_len = dst_cap - 1;
+    if (trimmed_len > dst_cap) {
+        trimmed_len = dst_cap;
     }
     memcpy(dst, src + start, trimmed_len);
-    dst[trimmed_len] = '\0';
+    return trimmed_len;
 }
 
 bool exports_cordis_plugin_guest_apply(plugin_list_u8_t *config, plugin_string_t *err) {
-    strncpy(g_greeting, "Hello", sizeof(g_greeting) - 1);
-    g_greeting[sizeof(g_greeting) - 1] = '\0';
+    memcpy(g_greeting, "Hello", 5);
+    g_greeting_len = 5;
 
     if (config->len > 0) {
         size_t offset = 0;
         char raw_greeting[MAX_TEXT_LEN];
-        if (!read_postcard_string(config->ptr, config->len, &offset, raw_greeting, sizeof(raw_greeting)) ||
+        size_t raw_greeting_len = 0;
+        if (!read_postcard_string(config->ptr, config->len, &offset, raw_greeting, sizeof(raw_greeting), &raw_greeting_len) ||
             offset != config->len) {
             plugin_string_dup(err, "invalid postcard PluginConfig payload");
             return false;
         }
-        trim_ascii_slice((const uint8_t *)raw_greeting, strlen(raw_greeting), g_greeting, sizeof(g_greeting), "Hello");
+        g_greeting_len = trim_ascii_slice((const uint8_t *)raw_greeting, raw_greeting_len, g_greeting, sizeof(g_greeting), "Hello", 5);
     }
 
     plugin_string_t svc;
@@ -140,7 +222,7 @@ bool exports_cordis_plugin_guest_on_call(
     plugin_list_u8_t *ret,
     plugin_string_t *err
 ) {
-    size_t plugin_len = strlen(PLUGIN_NAME);
+    size_t plugin_len = sizeof(PLUGIN_NAME) - 1;
     if (service->len != plugin_len || memcmp(service->ptr, PLUGIN_NAME, plugin_len) != 0) {
         plugin_string_dup(err, "unknown service");
         return false;
@@ -149,8 +231,9 @@ bool exports_cordis_plugin_guest_on_call(
     if (method->len == 7 && memcmp(method->ptr, "request", 7) == 0) {
         size_t offset = 0;
         char raw_name[MAX_TEXT_LEN];
+        size_t raw_name_len = 0;
         uint32_t count = 0;
-        if (!read_postcard_string(payload->ptr, payload->len, &offset, raw_name, sizeof(raw_name)) ||
+        if (!read_postcard_string(payload->ptr, payload->len, &offset, raw_name, sizeof(raw_name), &raw_name_len) ||
             !read_varint_u32(payload->ptr, payload->len, &offset, &count) ||
             offset != payload->len) {
             plugin_string_dup(err, "invalid postcard PluginRequest payload");
@@ -158,12 +241,12 @@ bool exports_cordis_plugin_guest_on_call(
         }
 
         char clean_name[MAX_TEXT_LEN];
-        trim_ascii_slice((const uint8_t *)raw_name, strlen(raw_name), clean_name, sizeof(clean_name), "world");
+        size_t n_len = trim_ascii_slice((const uint8_t *)raw_name, raw_name_len, clean_name, sizeof(clean_name), "world", 5);
 
-        char greeting_out[MAX_TEXT_LEN * 2];
-        size_t g_len = strlen(g_greeting);
-        size_t n_len = strlen(clean_name);
-        if (g_len + 2 + n_len + 1 >= sizeof(greeting_out)) {
+        char greeting_out[MAX_TEXT_LEN * 2 + 4];
+        size_t g_len = g_greeting_len;
+        size_t formatted_len = g_len + 2 + n_len + 1;
+        if (formatted_len > sizeof(greeting_out)) {
             plugin_string_dup(err, "formatted greeting exceeds buffer");
             return false;
         }
@@ -172,15 +255,14 @@ bool exports_cordis_plugin_guest_on_call(
         greeting_out[g_len + 1] = ' ';
         memcpy(greeting_out + g_len + 2, clean_name, n_len);
         greeting_out[g_len + 2 + n_len] = '!';
-        greeting_out[g_len + 2 + n_len + 1] = '\0';
 
         uint32_t next_count = (count == UINT32_MAX) ? UINT32_MAX : (count + 1u);
 
         uint8_t out_buf[1024];
         size_t out_len = 0;
-        if (!write_postcard_string(out_buf, sizeof(out_buf), &out_len, greeting_out) ||
+        if (!write_postcard_string(out_buf, sizeof(out_buf), &out_len, greeting_out, formatted_len) ||
             !write_varint_u32(out_buf, sizeof(out_buf), &out_len, next_count) ||
-            !write_postcard_string(out_buf, sizeof(out_buf), &out_len, PLUGIN_NAME)) {
+            !write_postcard_string(out_buf, sizeof(out_buf), &out_len, PLUGIN_NAME, sizeof(PLUGIN_NAME) - 1)) {
             plugin_string_dup(err, "failed to encode postcard PluginResponse");
             return false;
         }
@@ -203,7 +285,7 @@ bool exports_cordis_plugin_guest_on_call(
 void exports_cordis_plugin_guest_dispose(void) {
     uint8_t out_buf[256];
     size_t out_len = 0;
-    if (write_postcard_string(out_buf, sizeof(out_buf), &out_len, PLUGIN_NAME)) {
+    if (write_postcard_string(out_buf, sizeof(out_buf), &out_len, PLUGIN_NAME, sizeof(PLUGIN_NAME) - 1)) {
         plugin_string_t topic;
         plugin_list_u8_t data = { .ptr = out_buf, .len = out_len };
         uint32_t delivered = 0;

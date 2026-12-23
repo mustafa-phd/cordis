@@ -9,7 +9,7 @@ import { call, emit, provide } from 'cordis:plugin/host@1.0.0'
 const PLUGIN_NAME = 'cordis-example-wasm-plugin-js'
 const MAX_U32 = 0xffff_ffff
 const encoder = new TextEncoder()
-const decoder = new TextDecoder()
+const decoder = new TextDecoder('utf-8', { fatal: true })
 
 let configuredGreeting = 'Hello'
 
@@ -30,6 +30,9 @@ function decodeVarint(bytes, offset) {
   let shift = 0
   while (offset < bytes.length && shift < 35) {
     const byte = bytes[offset++]
+    if (shift === 28 && byte > 0x0f) {
+      throw new Error('postcard u32 varint overflow')
+    }
     result |= (byte & 0x7f) << shift
     if ((byte & 0x80) === 0) {
       return [result >>> 0, offset]

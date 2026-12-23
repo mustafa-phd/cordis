@@ -21,11 +21,68 @@ namespace {
 constexpr const char *kPluginName = "cordis-example-wasm-plugin-cpp";
 std::string g_greeting = "Hello";
 
+bool is_valid_utf8(const uint8_t *buf, size_t len) {
+    size_t i = 0;
+    while (i < len) {
+        uint8_t b0 = buf[i];
+        if (b0 <= 0x7Fu) {
+            i += 1;
+        } else if (b0 >= 0xC2u && b0 <= 0xDFu) {
+            if (i + 1 >= len || (buf[i + 1] & 0xC0u) != 0x80u) {
+                return false;
+            }
+            i += 2;
+        } else if (b0 == 0xE0u) {
+            if (i + 2 >= len || buf[i + 1] < 0xA0u || buf[i + 1] > 0xBFu ||
+                (buf[i + 2] & 0xC0u) != 0x80u) {
+                return false;
+            }
+            i += 3;
+        } else if ((b0 >= 0xE1u && b0 <= 0xECu) || (b0 >= 0xEEu && b0 <= 0xEFu)) {
+            if (i + 2 >= len || (buf[i + 1] & 0xC0u) != 0x80u ||
+                (buf[i + 2] & 0xC0u) != 0x80u) {
+                return false;
+            }
+            i += 3;
+        } else if (b0 == 0xEDu) {
+            if (i + 2 >= len || buf[i + 1] < 0x80u || buf[i + 1] > 0x9Fu ||
+                (buf[i + 2] & 0xC0u) != 0x80u) {
+                return false;
+            }
+            i += 3;
+        } else if (b0 == 0xF0u) {
+            if (i + 3 >= len || buf[i + 1] < 0x90u || buf[i + 1] > 0xBFu ||
+                (buf[i + 2] & 0xC0u) != 0x80u || (buf[i + 3] & 0xC0u) != 0x80u) {
+                return false;
+            }
+            i += 4;
+        } else if (b0 >= 0xF1u && b0 <= 0xF3u) {
+            if (i + 3 >= len || (buf[i + 1] & 0xC0u) != 0x80u ||
+                (buf[i + 2] & 0xC0u) != 0x80u || (buf[i + 3] & 0xC0u) != 0x80u) {
+                return false;
+            }
+            i += 4;
+        } else if (b0 == 0xF4u) {
+            if (i + 3 >= len || buf[i + 1] < 0x80u || buf[i + 1] > 0x8Fu ||
+                (buf[i + 2] & 0xC0u) != 0x80u || (buf[i + 3] & 0xC0u) != 0x80u) {
+                return false;
+            }
+            i += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool read_varint_u32(const uint8_t *buf, size_t len, size_t &offset, uint32_t &out) {
     uint32_t result = 0;
     uint32_t shift = 0;
     while (offset < len && shift < 35) {
         uint8_t byte = buf[offset++];
+        if (shift == 28 && byte > 0x0Fu) {
+            return false;
+        }
         result |= static_cast<uint32_t>(byte & 0x7Fu) << shift;
         if ((byte & 0x80u) == 0) {
             out = result;
@@ -50,6 +107,9 @@ void write_varint_u32(std::vector<uint8_t> &out, uint32_t value) {
 bool read_postcard_string(const uint8_t *buf, size_t len, size_t &offset, std::string &out) {
     uint32_t str_len = 0;
     if (!read_varint_u32(buf, len, offset, str_len) || str_len > len - offset) {
+        return false;
+    }
+    if (!is_valid_utf8(buf + offset, str_len)) {
         return false;
     }
     out.assign(reinterpret_cast<const char *>(buf + offset), str_len);

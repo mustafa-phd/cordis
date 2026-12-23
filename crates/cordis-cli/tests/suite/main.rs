@@ -43,6 +43,8 @@ mod overlay_patch_tests;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod overrides_and_security_tests;
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+mod preset_and_guest_decoder_tests;
+#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 mod runtime_and_dev_tests;
 #[cfg(feature = "runtime")]
 mod scaffold_templates_tests;

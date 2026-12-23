@@ -49,6 +49,8 @@ def decode_varint(data: bytes, offset: int) -> tuple[int, int]:
     while offset < len(data) and shift < 35:
         byte = data[offset]
         offset += 1
+        if shift == 28 and byte > 0x0F:
+            raise ValueError("postcard u32 varint overflow")
         result |= (byte & 0x7F) << shift
         if (byte & 0x80) == 0:
             return result, offset
@@ -63,6 +65,8 @@ def encode_postcard_str(text: str) -> bytes:
 
 def decode_postcard_str(data: bytes, offset: int) -> tuple[str, int]:
     length, offset = decode_varint(data, offset)
+    if length > MAX_U32:
+        raise ValueError("postcard string length overflow")
     end = offset + length
     if end > len(data):
         raise ValueError("truncated postcard string")
@@ -94,9 +98,12 @@ class Guest(plugin.exports.Guest):
     def apply(self, config: bytes) -> None:
         self._greeting = "Hello"
         if config:
-            raw_greeting, end = decode_postcard_str(config, 0)
+            try:
+                raw_greeting, end = decode_postcard_str(config, 0)
+            except (ValueError, UnicodeDecodeError) as exc:
+                raise plugin.types.Err(str(exc)) from exc
             if end != len(config):
-                raise ValueError("trailing bytes in postcard PluginConfig")
+                raise plugin.types.Err("trailing bytes in postcard PluginConfig")
             trimmed = raw_greeting.strip()
             self._greeting = trimmed if trimmed else "Hello"
         host.provide("example")
@@ -106,9 +113,12 @@ class Guest(plugin.exports.Guest):
 
     def on_call(self, service: str, method: str, payload: bytes) -> bytes:
         if service != "example":
-            raise ValueError(f"unknown service: {service}")
+            raise plugin.types.Err(f"unknown service: {service}")
         if method == "request":
-            req = decode_plugin_request(payload)
+            try:
+                req = decode_plugin_request(payload)
+            except (ValueError, UnicodeDecodeError) as exc:
+                raise plugin.types.Err(str(exc)) from exc
             name = req.name.strip() or "world"
             next_count = min(req.count + 1, MAX_U32)
             resp = PluginResponse(
@@ -119,7 +129,7 @@ class Guest(plugin.exports.Guest):
             return encode_plugin_response(resp)
         if method == "host_greet":
             return host.call("greeter", "greet", payload)
-        raise ValueError(f"unknown method: {method}")
+        raise plugin.types.Err(f"unknown method: {method}")
 
     def dispose(self) -> None:
         try:
