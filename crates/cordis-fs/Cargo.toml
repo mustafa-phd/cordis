@@ -25,6 +25,9 @@ cap-std = { workspace = true, optional = true }
 notify = { version = "8", optional = true }
 tokio = { workspace = true, features = ["fs", "io-util", "rt"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [dev-dependencies]
 postcard = { workspace = true }
 

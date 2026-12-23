@@ -60,11 +60,11 @@ mod imp {
   }
 
   fn is_eloop(err: &io::Error) -> bool {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    return err.raw_os_error() == Some(40);
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "dragonfly", target_os = "openbsd", target_os = "netbsd"))]
-    return err.raw_os_error() == Some(62);
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "dragonfly", target_os = "openbsd", target_os = "netbsd")))]
+    #[cfg(unix)]
+    {
+      err.raw_os_error() == Some(libc::ELOOP)
+    }
+    #[cfg(not(unix))]
     {
       let _ = err;
       false
@@ -1204,9 +1204,9 @@ pub mod watcher {
 
   #[derive(Default)]
   struct SymlinkAliases {
-    by_target: HashMap<PathBuf, HashSet<PathBuf>>,
+    by_target: BTreeMap<PathBuf, HashSet<PathBuf>>,
     by_link: BTreeMap<PathBuf, PathBuf>,
-    watched_targets: HashSet<PathBuf>,
+    watched_targets: BTreeSet<PathBuf>,
   }
 
   impl SymlinkAliases {
@@ -1217,7 +1217,7 @@ pub mod watcher {
       self.by_link.contains_key(link)
     }
     fn is_covered_by_watch(&self, target: &Path) -> bool {
-      self.watched_targets.iter().any(|w| target.starts_with(w))
+      target.ancestors().any(|a| self.watched_targets.contains(a))
     }
     fn watch_if_needed(&mut self, root: &Path, target: &Path, nw: Option<&mut RecommendedWatcher>) -> bool {
       if target.starts_with(root) || self.is_covered_by_watch(target) {
@@ -1265,15 +1265,21 @@ pub mod watcher {
       if !self.watched_targets.remove(&old_target) {
         return;
       }
-      if self.by_target.keys().any(|rem| old_target.starts_with(rem)) {
+      if old_target.ancestors().any(|a| self.by_target.contains_key(a)) {
         return;
       }
       let Some(nw) = nw else {
         return;
       };
       let _ = nw.unwatch(&old_target);
-      self.watched_targets.retain(|w| !w.starts_with(&old_target));
-      let mut descendants: Vec<PathBuf> = self.by_target.keys().filter(|rem| rem.starts_with(&old_target) && !rem.starts_with(root)).cloned().collect();
+      evict_dir_subtree(&mut self.watched_targets, &old_target);
+      let mut descendants: Vec<PathBuf> = self
+        .by_target
+        .range::<Path, _>((Bound::Included(old_target.as_path()), Bound::Unbounded))
+        .take_while(|(rem, _)| rem.starts_with(&old_target))
+        .filter(|(rem, _)| !rem.starts_with(root))
+        .map(|(rem, _)| rem.clone())
+        .collect();
       descendants.sort_by_key(|p| p.components().count());
       for desc in descendants {
         if !self.is_covered_by_watch(&desc) && nw.watch(&desc, RecursiveMode::Recursive).is_ok() {
@@ -1291,13 +1297,19 @@ pub mod watcher {
       if self.watched_targets.is_empty() {
         return;
       }
-      let stale: Vec<PathBuf> = self.watched_targets.iter().filter(|w| w.starts_with(p) || cp.is_some_and(|c| w.starts_with(c))).cloned().collect();
+      let mut stale: Vec<PathBuf> = self.watched_targets.range::<Path, _>((Bound::Included(p), Bound::Unbounded)).take_while(|w| w.starts_with(p)).cloned().collect();
+      if let Some(c) = cp
+        && c != p
+      {
+        stale.extend(self.watched_targets.range::<Path, _>((Bound::Included(c), Bound::Unbounded)).take_while(|w| w.starts_with(c)).cloned());
+      }
       if stale.is_empty() {
         return;
       }
       for w in stale {
-        self.watched_targets.remove(&w);
-        if let Some(nw) = nw.as_deref_mut() {
+        if self.watched_targets.remove(&w)
+          && let Some(nw) = nw.as_deref_mut()
+        {
           let _ = nw.unwatch(&w);
         }
       }
