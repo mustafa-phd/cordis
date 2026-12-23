@@ -78,9 +78,7 @@ async fn e2e_wat_component_fixture_exercises_compile_file_async_init_on_event_an
 "#;
 
     let wasm_bytes = crate::common::parse_v2_component_wat(WAT);
-    let tmp_dir = std::env::temp_dir().join(format!("cordis-wasm-e2e-wat-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+    let tmp_dir = crate::common::TempDir::new("e2e-wat");
     let wasm_path = tmp_dir.join("wat_fixture.wasm");
     std::fs::write(&wasm_path, &wasm_bytes).expect("write WAT component binary");
 
@@ -118,5 +116,4 @@ async fn e2e_wat_component_fixture_exercises_compile_file_async_init_on_event_an
 
     fiber.dispose().await.expect("dispose must succeed");
     assert!(observer.drop_tracker().all_dropped());
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

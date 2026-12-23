@@ -152,10 +152,13 @@ async fn event_router_uses_single_shared_listener_and_handle_clone_shares_arc_in
     let hits_b = Arc::new(AtomicUsize::new(0));
 
     let hits_a_clone = Arc::clone(&hits_a);
+    let hits_a_notify = Arc::new(tokio::sync::Notify::new());
+    let hits_a_notify_cb = Arc::clone(&hits_a_notify);
     ctx.provide_named(
         "rec_a",
         Arc::new(WasmRpcService::new_sync("rec_a", move |_, _| {
             hits_a_clone.fetch_add(1, Ordering::SeqCst);
+            hits_a_notify_cb.notify_waiters();
             Ok(Vec::new())
         })),
     )
@@ -213,10 +216,17 @@ async fn event_router_uses_single_shared_listener_and_handle_clone_shares_arc_in
         })
         .unwrap();
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while hits_a.load(Ordering::SeqCst) < 1 && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let notified = hits_a_notify.notified();
+            if hits_a.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .expect("timed out waiting for topic:a delivery");
     assert_eq!(hits_a.load(Ordering::SeqCst), 1);
     assert_eq!(hits_b.load(Ordering::SeqCst), 0);
 
@@ -383,6 +393,8 @@ async fn bidirectional_native_and_wasm_typed_events_bridge_via_register_codec() 
     // 1. Native -> WASM: typed `ctx.events().emit::<NativeToWasmTopic>` delivers to WASM subscriber.
     let wasm_received = Arc::new(Mutex::new(Vec::<NativeBridgeMsg>::new()));
     let wasm_received_for_svc = Arc::clone(&wasm_received);
+    let wasm_received_notify = Arc::new(tokio::sync::Notify::new());
+    let wasm_received_notify_cb = Arc::clone(&wasm_received_notify);
     ctx.provide_named(
         "recorder",
         Arc::new(WasmRpcService::new_sync(
@@ -391,6 +403,7 @@ async fn bidirectional_native_and_wasm_typed_events_bridge_via_register_codec() 
                 let decoded: NativeBridgeMsg =
                     decode_postcard(&payload).map_err(|e| e.to_string())?;
                 wasm_received_for_svc.lock().unwrap().push(decoded);
+                wasm_received_notify_cb.notify_waiters();
                 Ok(Vec::new())
             },
         )),
@@ -432,10 +445,17 @@ async fn bidirectional_native_and_wasm_typed_events_bridge_via_register_codec() 
         .emit::<NativeToWasmTopic>(&outbound)
         .expect("typed native emit");
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while wasm_received.lock().unwrap().is_empty() && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let notified = wasm_received_notify.notified();
+            if !wasm_received.lock().unwrap().is_empty() {
+                break;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .expect("timed out waiting for native-to-wasm typed event");
     assert_eq!(*wasm_received.lock().unwrap(), vec![outbound]);
 
     // 2. WASM -> Native: WASM `events::emit("bridge:to-native", postcard_bytes)` delivers to
@@ -689,7 +709,7 @@ async fn lifo_instance_pool_reuses_warm_instance_and_disposes_concurrently_via_j
                         // All 4 pooled instances MUST reach this barrier concurrently; serial
                         // disposal would deadlock here.
                         dispose_barrier.wait().await;
-                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        tokio::task::yield_now().await;
                         disposed_ids.lock().unwrap().push(id);
                         Ok(Vec::new())
                     }
@@ -974,8 +994,11 @@ async fn pooled_event_delivery_reports_task_join_panics_via_observer_and_error_e
 
     let observer_errors = Arc::new(Mutex::new(Vec::<String>::new()));
     let observer_errors_cb = Arc::clone(&observer_errors);
+    let observer_notify = Arc::new(tokio::sync::Notify::new());
+    let observer_notify_cb = Arc::clone(&observer_notify);
     let observer = WasmPluginObserver::new().with_on_error(move |err| {
         observer_errors_cb.lock().unwrap().push(err.to_string());
+        observer_notify_cb.notify_waiters();
     });
 
     let comp = loader
@@ -999,10 +1022,17 @@ async fn pooled_event_delivery_reports_task_join_panics_via_observer_and_error_e
         })
         .unwrap();
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while observer.error_count() == 0 && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let notified = observer_notify.notified();
+            if observer.error_count() > 0 {
+                break;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .expect("timed out waiting for pooled panic error notification");
 
     assert!(
         observer.error_count() >= 1,

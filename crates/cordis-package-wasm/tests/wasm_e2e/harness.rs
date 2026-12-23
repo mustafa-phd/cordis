@@ -50,19 +50,14 @@ pub(super) fn shared_e2e_loader() -> WasmPluginLoader {
         .clone()
 }
 
-pub(super) fn compiled_e2e_guest_wasm() -> Option<PathBuf> {
-    if !has_wasm32_wasip2_target() {
-        eprintln!(
-            "[wasm_e2e] skipping Rust wasm32-wasip2 guest test: target `wasm32-wasip2` is not installed"
-        );
-        return None;
-    }
+pub(super) fn compiled_e2e_guest_wasm() -> PathBuf {
+    common::ensure_wasm32_wasip2_target();
     if let Some(path) = E2E_WASM_PATH.get() {
-        return Some(path.clone());
+        return path.clone();
     }
     let _guard = BUILD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(path) = E2E_WASM_PATH.get() {
-        return Some(path.clone());
+        return path.clone();
     }
 
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -103,26 +98,21 @@ pub(super) fn compiled_e2e_guest_wasm() -> Option<PathBuf> {
     );
 
     let _ = E2E_WASM_PATH.set(wasm_path.clone());
-    Some(wasm_path)
+    wasm_path
 }
 
-pub(super) fn compiled_e2e_guest_v2_wasm() -> Option<PathBuf> {
+pub(super) fn compiled_e2e_guest_v2_wasm() -> PathBuf {
     common::compiled_e2e_guest_v2_wasm()
 }
 
-pub(super) fn compiled_e2e_guest_v2_strict_schema_wasm() -> Option<PathBuf> {
-    if !has_wasm32_wasip2_target() {
-        eprintln!(
-            "[wasm_e2e] skipping Rust wasm32-wasip2 v2 strict schema guest test: target `wasm32-wasip2` is not installed"
-        );
-        return None;
-    }
+pub(super) fn compiled_e2e_guest_v2_strict_schema_wasm() -> PathBuf {
+    common::ensure_wasm32_wasip2_target();
     if let Some(path) = E2E_V2_STRICT_WASM_PATH.get() {
-        return Some(path.clone());
+        return path.clone();
     }
     let _guard = BUILD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(path) = E2E_V2_STRICT_WASM_PATH.get() {
-        return Some(path.clone());
+        return path.clone();
     }
 
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -165,7 +155,7 @@ pub(super) fn compiled_e2e_guest_v2_strict_schema_wasm() -> Option<PathBuf> {
     );
 
     let _ = E2E_V2_STRICT_WASM_PATH.set(wasm_path.clone());
-    Some(wasm_path)
+    wasm_path
 }
 
 pub(super) fn e2e_allowed_events() -> [&'static str; 13] {

@@ -66,9 +66,7 @@ async fn e2e_wasm32_wasip2_builtin_http_and_ssr_bridges() {
     ctx.provide_named("ssr", Arc::new(ssr_rpc_service(ssr_bridge.clone())))
         .unwrap();
 
-    let Some(wasm_path) = compiled_e2e_guest_wasm() else {
-        return;
-    };
+    let wasm_path = compiled_e2e_guest_wasm();
     let limits = WasmResourceLimits {
         max_payload_bytes: 1024,
         ..WasmResourceLimits::default()
@@ -219,9 +217,7 @@ async fn e2e_wasm32_wasip2_ssr_multi_plugin_head_collection_and_dedupe() {
     ctx.provide_named("ssr", Arc::new(ssr_rpc_service(ssr_bridge.clone())))
         .unwrap();
 
-    let Some(wasm_path) = compiled_e2e_guest_wasm() else {
-        return;
-    };
+    let wasm_path = compiled_e2e_guest_wasm();
     let loader = shared_e2e_loader();
     let compiled = loader.compile_file_async(&wasm_path).await.unwrap();
 

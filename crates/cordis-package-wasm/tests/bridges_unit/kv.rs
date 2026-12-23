@@ -442,8 +442,8 @@ async fn kv_rpc_service_list_keys_prefix_enforces_allowlist_and_filters_keys() {
     assert_eq!(all_legacy.keys, expected_all);
 }
 
-#[test]
-fn kv_store_ttl_expiration_and_lazy_quota_reclamation() {
+#[tokio::test]
+async fn kv_store_ttl_expiration_and_lazy_quota_reclamation() {
     let kv = KvStore::with_limits(KvStoreLimits {
         max_entries_per_store: 2,
         max_total_bytes_per_store: 32,
@@ -467,7 +467,7 @@ fn kv_store_ttl_expiration_and_lazy_quota_reclamation() {
             .is_err()
     );
 
-    std::thread::sleep(std::time::Duration::from_millis(40));
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
 
     // Expired keys are treated as absent in O(1) on reads and listing.
     assert_eq!(kv.get("cache", "short-1"), None);

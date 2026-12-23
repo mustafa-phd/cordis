@@ -10,9 +10,59 @@ pub use event_plugins::*;
 pub use fault_plugins::*;
 pub use fs_plugins::*;
 
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+
+static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Minimal RAII temporary directory guard combining PID + monotonic `AtomicU64`
+/// counter with automatic `std::fs::remove_dir_all` cleanup on `Drop`.
+#[derive(Debug)]
+pub struct TempDir(PathBuf);
+
+impl TempDir {
+    pub fn new(label: &str) -> Self {
+        let id = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("cordis-wasm-{label}-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp test directory");
+        Self(dir)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Deref for TempDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for TempDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::ffi::OsStr> for TempDir {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.0.as_os_str()
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 pub(super) fn escape_wat_bytes(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 3);
@@ -228,19 +278,22 @@ pub fn has_wasm32_wasip2_target() -> bool {
     })
 }
 
-pub fn compiled_e2e_guest_v2_wasm() -> Option<PathBuf> {
-    if !has_wasm32_wasip2_target() {
-        eprintln!(
-            "[wasm_e2e] skipping Rust wasm32-wasip2 v2 guest test: target `wasm32-wasip2` is not installed"
-        );
-        return None;
-    }
+pub fn ensure_wasm32_wasip2_target() {
+    assert!(
+        has_wasm32_wasip2_target(),
+        "Rust target `wasm32-wasip2` is required to run cordis-package-wasm E2E guest tests. \
+         Install it with: `rustup target add wasm32-wasip2`"
+    );
+}
+
+pub fn compiled_e2e_guest_v2_wasm() -> PathBuf {
+    ensure_wasm32_wasip2_target();
     if let Some(path) = E2E_V2_WASM_PATH.get() {
-        return Some(path.clone());
+        return path.clone();
     }
     let _guard = E2E_V2_BUILD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(path) = E2E_V2_WASM_PATH.get() {
-        return Some(path.clone());
+        return path.clone();
     }
 
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -283,5 +336,5 @@ pub fn compiled_e2e_guest_v2_wasm() -> Option<PathBuf> {
     );
 
     let _ = E2E_V2_WASM_PATH.set(wasm_path.clone());
-    Some(wasm_path)
+    wasm_path
 }

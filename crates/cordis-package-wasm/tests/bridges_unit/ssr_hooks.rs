@@ -86,9 +86,7 @@ async fn ssr_bridge_caches_sorted_snapshot_dispatches_concurrently_and_dedupes()
     use cordis_package_wasm::loader::{WasmPluginLoader, WasmPluginObserver};
     use cordis_package_wasm::signature::WasmTrustPolicy;
 
-    let Some(wasm_path) = crate::common::compiled_e2e_guest_v2_wasm() else {
-        return;
-    };
+    let wasm_path = crate::common::compiled_e2e_guest_v2_wasm();
     let wasm_bytes = std::fs::read(&wasm_path).expect("read e2e_guest v2 wasm");
 
     let ctx = Context::new();
@@ -333,9 +331,7 @@ async fn collect_head_elements_sanitizes_malicious_hrefs_before_dedupe() {
     use cordis_package_wasm::loader::{WasmPluginLoader, WasmPluginObserver};
     use cordis_package_wasm::signature::WasmTrustPolicy;
 
-    let Some(wasm_path) = crate::common::compiled_e2e_guest_v2_wasm() else {
-        return;
-    };
+    let wasm_path = crate::common::compiled_e2e_guest_v2_wasm();
     let wasm_bytes = std::fs::read(&wasm_path).expect("read e2e_guest v2 wasm");
 
     let ctx = Context::new();
@@ -520,9 +516,7 @@ async fn collect_head_elements_enforces_pre_decode_wire_cap_and_element_byte_quo
     use cordis_package_wasm::loader::{WasmPluginLoader, WasmPluginObserver};
     use cordis_package_wasm::signature::WasmTrustPolicy;
 
-    let Some(wasm_path) = crate::common::compiled_e2e_guest_v2_wasm() else {
-        return;
-    };
+    let wasm_path = crate::common::compiled_e2e_guest_v2_wasm();
     let wasm_bytes = std::fs::read(&wasm_path).expect("read e2e_guest v2 wasm");
 
     let ctx = Context::new();

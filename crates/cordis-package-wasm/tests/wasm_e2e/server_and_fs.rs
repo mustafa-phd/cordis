@@ -43,9 +43,7 @@ async fn e2e_wasm32_wasip2_live_server_routes_acls_body_limit_and_disposal() {
     )
     .unwrap();
 
-    let Some(wasm_path) = compiled_e2e_guest_wasm() else {
-        return;
-    };
+    let wasm_path = compiled_e2e_guest_wasm();
     let loader = shared_e2e_loader();
     let compiled = loader.compile_file_async(&wasm_path).await.unwrap();
     let observer = WasmPluginObserver::new();
@@ -189,9 +187,7 @@ async fn e2e_wasm32_wasip2_wit_fs_mutations_watch_unwatch_and_escape_rejection()
     .await
     .unwrap();
 
-    let Some(wasm_path) = compiled_e2e_guest_wasm() else {
-        return;
-    };
+    let wasm_path = compiled_e2e_guest_wasm();
     let scope = WasmFsScope::new(fs.clone(), Url::parse("memory:///sandbox/").unwrap()).unwrap();
     let loader = shared_e2e_loader().with_fs_scope(scope);
     let compiled = loader.compile_file_async(&wasm_path).await.unwrap();
@@ -317,9 +313,7 @@ async fn e2e_wasm32_wasip2_wit_fs_mutations_watch_unwatch_and_escape_rejection()
     {
         use cordis_fs::local::LocalFs;
 
-        let base =
-            std::env::temp_dir().join(format!("cordis-wasm-e2e-fs-symlink-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let base = crate::common::TempDir::new("e2e-fs-symlink");
         let sandbox_dir = base.join("sandbox");
         let outside_dir = base.join("outside");
         std::fs::create_dir_all(&sandbox_dir).unwrap();
@@ -386,6 +380,5 @@ async fn e2e_wasm32_wasip2_wit_fs_mutations_watch_unwatch_and_escape_rejection()
         assert!(outside_dir.join("secret.txt").exists());
         local_fiber.dispose().await.unwrap();
         assert!(local_observer.drop_tracker().all_dropped());
-        let _ = std::fs::remove_dir_all(&base);
     }
 }

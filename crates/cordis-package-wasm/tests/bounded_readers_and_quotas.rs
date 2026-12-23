@@ -10,23 +10,8 @@ use cordis_package_wasm::{
     WasmTrustPolicy, encode_postcard,
 };
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use url::Url;
-
-static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-fn unique_temp_dir(label: &str) -> PathBuf {
-    let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "cordis-wasm-bounded-{label}-{}-{seq}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("create temp dir");
-    dir
-}
 
 fn minimal_component_bytes() -> Vec<u8> {
     let wat = r#"
@@ -98,7 +83,7 @@ fn wasm_resource_limits_defaults_and_clamp_to_inherit_module_and_signature_caps(
 
 #[tokio::test]
 async fn loader_rejects_oversized_wasm_module_across_sync_and_async_compile_paths() {
-    let dir = unique_temp_dir("oversized-module");
+    let dir = common::TempDir::new("bounded-oversized-module");
     let valid_bytes = minimal_component_bytes();
     assert!(valid_bytes.len() > 64);
 
@@ -160,13 +145,11 @@ async fn loader_rejects_oversized_wasm_module_across_sync_and_async_compile_path
             .await
             .is_ok()
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
 async fn loader_rejects_oversized_signature_sidecar_and_records_wasm_rejected_ledger_event() {
-    let dir = unique_temp_dir("oversized-sig");
+    let dir = common::TempDir::new("bounded-oversized-sig");
     let valid_bytes = minimal_component_bytes();
     let wasm_path = dir.join("signed_plugin.wasm");
     std::fs::write(&wasm_path, &valid_bytes).unwrap();
@@ -222,8 +205,6 @@ async fn loader_rejects_oversized_signature_sidecar_and_records_wasm_rejected_le
             .compile_file_with_manifest_async(&wasm_path, &manifest)
             .await,
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

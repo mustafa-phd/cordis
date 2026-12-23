@@ -37,7 +37,7 @@ wasmtime = { workspace = true }
 wasmtime-wasi = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
 wat = { workspace = true }
 
 [lints]

@@ -79,7 +79,7 @@ async fn http_bridge_round_trips_postcard_through_wasm_plugin() {
     assert!(observer.drop_tracker().all_dropped());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn timer_bridge_fires_cancels_and_cleans_up_on_scope_disposal() {
     let ctx = Context::new();
     let timer_svc_slot = Arc::new(Mutex::new(None));
@@ -145,7 +145,8 @@ async fn timer_bridge_fires_cancels_and_cleans_up_on_scope_disposal() {
     let scheduled: ScheduleTimerResponse = handle.decode_init_output().unwrap();
     assert!(scheduled.timer_id >= 1);
 
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    tokio::time::advance(Duration::from_millis(60)).await;
+    tokio::task::yield_now().await;
     {
         let events = fired.lock().unwrap();
         assert_eq!(events.len(), 1);
@@ -189,7 +190,8 @@ async fn timer_bridge_fires_cancels_and_cleans_up_on_scope_disposal() {
     timer_svc.call("schedule", scoped_req).await.unwrap();
     bridge_fiber.dispose().await.unwrap();
 
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    tokio::time::advance(Duration::from_millis(120)).await;
+    tokio::task::yield_now().await;
     assert_eq!(
         fired.lock().unwrap().len(),
         1,

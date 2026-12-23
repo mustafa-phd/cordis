@@ -400,12 +400,37 @@ fn verify_manifest_ml_dsa_65_signature_accepts_only_canonical_manifest_payload_w
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+struct TempDir(std::path::PathBuf);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl TempDir {
+    fn new(label: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("cordis-{label}-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn load_from_path_directory_loads_only_typed_trust_extensions_and_preserves_single_file() {
-    let dir =
-        std::env::temp_dir().join(format!("cordis-trust-dir-ext-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let temp = TempDir::new("trust-dir-ext-test");
+    let dir = temp.path();
 
     let kp1 = MlDsa65Keypair::from_seed(&[0x11u8; ML_DSA_65_SEED_LEN]);
     let kp2 = MlDsa65Keypair::from_seed(&[0x22u8; ML_DSA_65_SEED_LEN]);
@@ -431,7 +456,7 @@ fn load_from_path_directory_loads_only_typed_trust_extensions_and_preserves_sing
     std::fs::write(dir.join("cordis.ledger.postcard"), b"ledger-bytes").unwrap();
     std::fs::write(dir.join("misc.postcard"), b"other-postcard-bytes").unwrap();
 
-    let loaded = WasmTrustStore::load_from_path(&dir).unwrap();
+    let loaded = WasmTrustStore::load_from_path(dir).unwrap();
     assert_eq!(loaded.len(), 3);
     assert!(loaded.contains(&kp1.public_key().key_id()));
     assert!(loaded.contains(&kp2.public_key().key_id()));
@@ -448,8 +473,6 @@ fn load_from_path_directory_loads_only_typed_trust_extensions_and_preserves_sing
         WasmTrustStore::load_from_path(&dir.join("release.trust.postcard")).unwrap();
     assert_eq!(single_bundle.len(), 1);
     assert!(single_bundle.contains(&kp3.public_key().key_id()));
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

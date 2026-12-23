@@ -454,3 +454,261 @@ async fn heavy_init_component_traps_on_clamped_host_fallback_init_fuel() {
         other => panic!("expected Failed snapshot for init_fuel override, got: {other:?}"),
     }
 }
+
+/// Builds a valid `cordis:plugin@0.2.0` component whose `on-event` executes
+/// `table.grow $tbl (ref.null func) delta`, where `delta` is passed as a
+/// little-endian `u32` in the first 4 bytes of the event payload.
+fn build_table_grow_plugin_wasm() -> Vec<u8> {
+    let wat = r#"
+(component
+  (core module $impl
+    (memory (export "memory") 1)
+    (table $tbl 1 funcref)
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (i32.const 4096)
+    )
+    (func (export "init") (param i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (local $delta i32)
+      (local $prev i32)
+      (local.set $delta (i32.load (local.get 2)))
+      (local.set $prev (table.grow $tbl (ref.null func) (local.get $delta)))
+      ;; Store previous table size (or -1 on non-trapping failure) as 4-byte return payload.
+      (i32.store (i32.const 512) (local.get $prev))
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 512))
+      (i32.store (i32.const 264) (i32.const 4))
+      (i32.const 256)
+    )
+    (func (export "dispose") (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+  )
+  (core instance $impl_inst (instantiate $impl))
+  (alias core export $impl_inst "memory" (core memory $memory))
+  (alias core export $impl_inst "realloc" (core func $realloc))
+  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_dispose (result (result (error string)))
+    (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
+  )
+  (instance $lifecycle_inst
+    (export "init" (func $lifted_init))
+    (export "on-event" (func $lifted_on_event))
+    (export "dispose" (func $lifted_dispose))
+  )
+  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
+)
+"#;
+    common::parse_v2_component_wat(wat)
+}
+
+/// Builds a valid `cordis:plugin@0.2.0` component that instantiates 4 core
+/// module instances during component instantiation.
+fn build_multi_core_instance_plugin_wasm() -> Vec<u8> {
+    let wat = r#"
+(component
+  (core module $helper
+    (func (export "ping") (result i32) (i32.const 7))
+  )
+  (core module $impl
+    (memory (export "memory") 1)
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (i32.const 4096)
+    )
+    (func (export "init") (param i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "dispose") (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+  )
+  (core instance $h1 (instantiate $helper))
+  (core instance $h2 (instantiate $helper))
+  (core instance $h3 (instantiate $helper))
+  (core instance $impl_inst (instantiate $impl))
+  (alias core export $impl_inst "memory" (core memory $memory))
+  (alias core export $impl_inst "realloc" (core func $realloc))
+  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_dispose (result (result (error string)))
+    (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
+  )
+  (instance $lifecycle_inst
+    (export "init" (func $lifted_init))
+    (export "on-event" (func $lifted_on_event))
+    (export "dispose" (func $lifted_dispose))
+  )
+  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
+)
+"#;
+    common::parse_v2_component_wat(wat)
+}
+
+#[tokio::test]
+async fn wasmtime_runtime_enforces_max_table_elements_on_table_grow() {
+    let wasm = build_table_grow_plugin_wasm();
+
+    for enable_pooling_allocator in [true, false] {
+        let limits = WasmResourceLimits {
+            max_table_elements: 16,
+            enable_pooling_allocator,
+            ..WasmResourceLimits::default()
+        };
+        let loader = WasmPluginLoader::new(limits)
+            .expect("create loader")
+            .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+        let compiled = loader
+            .compile_bytes("table-grow-plugin", &wasm)
+            .expect("compile table-grow component");
+        let observer = WasmPluginObserver::new();
+        let comp =
+            loader.into_component_with_observer(compiled, Inject::empty(), Some(observer.clone()));
+
+        let ctx = Context::new();
+        let fiber = ctx
+            .components()
+            .use_component_with(
+                comp,
+                Arc::new(WasmPluginConfig::empty()),
+                FiberOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+        let handle = observer.latest_handle().expect("plugin handle");
+
+        // Growing from 1 -> 5 elements stays within max_table_elements (16).
+        let ok_out = handle
+            .call_event("grow", 4u32.to_le_bytes().to_vec())
+            .await
+            .expect("table.grow within max_table_elements must succeed");
+        assert_eq!(
+            i32::from_le_bytes(ok_out.as_slice().try_into().unwrap()),
+            1,
+            "previous table size must be 1 (pooling={enable_pooling_allocator})"
+        );
+
+        // Growing by 32 elements (5 + 32 = 37 > 16) must be rejected by Wasmtime.
+        let err = handle
+            .call_event("grow", 32u32.to_le_bytes().to_vec())
+            .await
+            .expect_err("table.grow exceeding max_table_elements must fail");
+        assert!(
+            err.is_wasmtime(),
+            "expected Wasmtime trap/error on table.grow limit breach (pooling={enable_pooling_allocator}), got: {err:?}"
+        );
+
+        fiber.dispose().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn wasmtime_runtime_enforces_max_instances_on_core_component_instantiation() {
+    let wasm = build_multi_core_instance_plugin_wasm();
+
+    for enable_pooling_allocator in [true, false] {
+        // 1. Tight limit (max_instances = 2) must reject a component with 4 core instances.
+        //    With the pooling allocator enabled, Wasmtime enforces `max_core_instances_per_component`
+        //    at compile/pre-validation time; with on-demand allocation, `StoreLimits::instances`
+        //    enforces the cap at instantiation time.
+        let tight_loader = WasmPluginLoader::new(WasmResourceLimits {
+            max_instances: 2,
+            enable_pooling_allocator,
+            ..WasmResourceLimits::default()
+        })
+        .expect("create tight loader")
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+        match tight_loader.compile_bytes("multi-inst-tight", &wasm) {
+            Err(err) => {
+                assert!(
+                    enable_pooling_allocator,
+                    "on-demand allocator should defer instance limit check to instantiation, got compile error: {err:?}"
+                );
+                assert!(err.is_wasmtime(), "expected Wasmtime error, got: {err:?}");
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("instance") && msg.contains("2"),
+                    "expected pooling allocator max_instances=2 rejection, got: {msg}"
+                );
+            }
+            Ok(tight_compiled) => {
+                let tight_comp = tight_loader.into_component(tight_compiled, Inject::empty());
+                let tight_ctx = Context::new();
+                let tight_fiber = tight_ctx
+                    .components()
+                    .use_component_with(
+                        tight_comp,
+                        Arc::new(WasmPluginConfig::empty()),
+                        FiberOptions::default(),
+                    )
+                    .unwrap();
+                match tight_fiber.settle().await {
+                    FiberSnapshot::Failed { reason } => {
+                        assert!(
+                            reason.contains("instance") || reason.contains("limit"),
+                            "expected Wasmtime instance limit failure (pooling={enable_pooling_allocator}), got: {reason}"
+                        );
+                    }
+                    other => panic!(
+                        "expected Failed snapshot when core instances exceed max_instances=2 (pooling={enable_pooling_allocator}), got: {other:?}"
+                    ),
+                }
+            }
+        }
+
+        // 2. Sufficient limit (max_instances = 8) allows the exact same component to instantiate and run.
+        let wide_loader = WasmPluginLoader::new(WasmResourceLimits {
+            max_instances: 8,
+            enable_pooling_allocator,
+            ..WasmResourceLimits::default()
+        })
+        .expect("create wide loader")
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+        let wide_compiled = wide_loader
+            .compile_bytes("multi-inst-wide", &wasm)
+            .expect("compile multi-instance component");
+        let wide_observer = WasmPluginObserver::new();
+        let wide_comp = wide_loader.into_component_with_observer(
+            wide_compiled,
+            Inject::empty(),
+            Some(wide_observer.clone()),
+        );
+        let wide_ctx = Context::new();
+        let wide_fiber = wide_ctx
+            .components()
+            .use_component_with(
+                wide_comp,
+                Arc::new(WasmPluginConfig::empty()),
+                FiberOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(wide_fiber.settle().await, FiberSnapshot::Active);
+        let handle = wide_observer.latest_handle().expect("plugin handle");
+        assert!(handle.call_event("ping", Vec::new()).await.is_ok());
+        wide_fiber.dispose().await.unwrap();
+    }
+}

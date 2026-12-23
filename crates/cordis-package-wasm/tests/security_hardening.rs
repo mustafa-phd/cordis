@@ -36,9 +36,7 @@ const MAX_WASI_TOTAL_ARGS_BYTES: usize = 65536;
 
 #[tokio::test]
 async fn a1_strict_manifest_compile_enforces_in_memory_and_bound_sidecar_trust() {
-    let dir = std::env::temp_dir().join(format!("cordis-wasm-sec-a1-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::TempDir::new("sec-a1");
 
     let wasm_path = dir.join("plugin.wasm");
     let sig_path = WasmSignatureEnvelope::sidecar_path_for(&wasm_path);
@@ -200,8 +198,6 @@ async fn a1_strict_manifest_compile_enforces_in_memory_and_bound_sidecar_trust()
         loader.compile_file_with_manifest(&wasm_path, &tampered_manifest),
         Err(WasmHostError::IntegrityMismatch { .. })
     ));
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---------------------------------------------------------------------------
@@ -323,9 +319,7 @@ fn a2_wasi_policy_clamp_to_fails_closed_on_empty_ceiling_and_enforces_byte_caps(
 
 #[tokio::test]
 async fn a3_module_reads_reject_symlinks_and_non_regular_files() {
-    let dir = std::env::temp_dir().join(format!("cordis-wasm-sec-a3-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::TempDir::new("sec-a3");
 
     let real_wasm = dir.join("real.wasm");
     std::fs::write(&real_wasm, common::build_static_plugin_wasm(b"ok", b"ok")).unwrap();
@@ -367,8 +361,6 @@ async fn a3_module_reads_reject_symlinks_and_non_regular_files() {
             "symlinked .wasm must be rejected by O_NOFOLLOW (async)"
         );
     }
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---------------------------------------------------------------------------
@@ -426,52 +418,48 @@ async fn b1_guest_return_paths_enforce_max_payload_bytes() {
     fiber.dispose().await.unwrap();
 
     // 2. v0.2.0 on-http-request returning body + headers > max_payload_bytes -> PayloadTooLarge.
-    if let Some(v2_path) = common::compiled_e2e_guest_v2_wasm() {
-        let v2_bytes = std::fs::read(&v2_path).unwrap();
-        let v2_compiled = loader.compile_bytes("v2-http-big", &v2_bytes).unwrap();
-        let v2_obs = WasmPluginObserver::new();
-        let v2_comp = loader.into_component_with_observer(
-            v2_compiled,
-            Inject::default(),
-            Some(v2_obs.clone()),
-        );
-        let v2_fiber = ctx
-            .components()
-            .use_component_with(
-                v2_comp,
-                Arc::new(WasmPluginConfig::empty()),
-                FiberOptions::default(),
-            )
-            .unwrap();
-        assert_eq!(v2_fiber.settle().await, FiberSnapshot::Active);
+    let v2_path = common::compiled_e2e_guest_v2_wasm();
+    let v2_bytes = std::fs::read(&v2_path).unwrap();
+    let v2_compiled = loader.compile_bytes("v2-http-big", &v2_bytes).unwrap();
+    let v2_obs = WasmPluginObserver::new();
+    let v2_comp =
+        loader.into_component_with_observer(v2_compiled, Inject::default(), Some(v2_obs.clone()));
+    let v2_fiber = ctx
+        .components()
+        .use_component_with(
+            v2_comp,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(v2_fiber.settle().await, FiberSnapshot::Active);
 
-        let v2_handle = v2_obs.latest_handle().unwrap();
-        let req = HttpRequestEnvelope {
-            method: "POST".to_owned(),
-            url: "http://localhost/echo".to_owned(),
-            path: "/echo".to_owned(),
-            query: Vec::new(),
-            params: std::collections::BTreeMap::new(),
-            headers: vec![("x-test".to_owned(), "v".to_owned())],
-            body: vec![b'Z'; 100],
-        };
-        let http_err = v2_handle
-            .call_http_request("http:echo", &req)
-            .await
-            .expect_err("oversized on-http-request return must be rejected");
-        let inner_http_err = match &http_err {
-            WasmHostError::Plugin { source, .. } => source.as_ref(),
-            other => other,
-        };
-        assert!(
-            matches!(
-                inner_http_err,
-                WasmHostError::PayloadTooLarge { max_bytes: 64, .. }
-            ),
-            "expected PayloadTooLarge for v2 http response, got: {http_err:?}"
-        );
-        v2_fiber.dispose().await.unwrap();
-    }
+    let v2_handle = v2_obs.latest_handle().unwrap();
+    let req = HttpRequestEnvelope {
+        method: "POST".to_owned(),
+        url: "http://localhost/echo".to_owned(),
+        path: "/echo".to_owned(),
+        query: Vec::new(),
+        params: std::collections::BTreeMap::new(),
+        headers: vec![("x-test".to_owned(), "v".to_owned())],
+        body: vec![b'Z'; 100],
+    };
+    let http_err = v2_handle
+        .call_http_request("http:echo", &req)
+        .await
+        .expect_err("oversized on-http-request return must be rejected");
+    let inner_http_err = match &http_err {
+        WasmHostError::Plugin { source, .. } => source.as_ref(),
+        other => other,
+    };
+    assert!(
+        matches!(
+            inner_http_err,
+            WasmHostError::PayloadTooLarge { max_bytes: 64, .. }
+        ),
+        "expected PayloadTooLarge for v2 http response, got: {http_err:?}"
+    );
+    v2_fiber.dispose().await.unwrap();
 }
 
 // ---------------------------------------------------------------------------

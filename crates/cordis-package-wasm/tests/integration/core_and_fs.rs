@@ -50,9 +50,7 @@ async fn loads_wasm_plugin_passes_postcard_config_calls_host_service_and_returns
         &init_payload,
         None,
     );
-    let tmp_dir =
-        std::env::temp_dir().join(format!("cordis-wasm-integration-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let tmp_dir = common::TempDir::new("integration");
     let wasm_path = tmp_dir.join("echo_plugin.wasm");
     std::fs::write(&wasm_path, &wasm_bytes).unwrap();
 
@@ -94,7 +92,6 @@ async fn loads_wasm_plugin_passes_postcard_config_calls_host_service_and_returns
     // Clean disposal drops the store deterministically.
     fiber.dispose().await.unwrap();
     assert!(observer.drop_tracker().all_dropped());
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 #[tokio::test]
@@ -237,14 +234,7 @@ async fn local_fs_blocks_symlink_escapes_across_all_fs_operations_and_allows_in_
     use cordis_fs::local::LocalFs;
     use std::os::unix::fs::symlink;
 
-    let base_dir = std::env::temp_dir().join(format!(
-        "cordis-wasm-symlink-escape-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let base_dir = common::TempDir::new("symlink-escape");
     let sandbox_dir = base_dir.join("sandbox");
     let sibling_dir = base_dir.join("sandbox-other");
     let outside_dir = base_dir.join("outside");
@@ -503,8 +493,6 @@ async fn local_fs_blocks_symlink_escapes_across_all_fs_operations_and_allows_in_
             "expected generic access denied error for {name}, got: {err}"
         );
     }
-
-    let _ = std::fs::remove_dir_all(&base_dir);
 }
 
 #[test]

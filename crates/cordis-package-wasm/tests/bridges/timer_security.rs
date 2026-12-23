@@ -12,7 +12,12 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-#[tokio::test]
+async fn advance_virtual_time(duration: Duration) {
+    tokio::time::advance(duration).await;
+    tokio::task::yield_now().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn timer_bridge_enforces_event_allowlist_for_empty_and_restricted_plugins() {
     let ctx = Context::new();
     let timer_svc = Arc::new(timer_rpc_service(ctx.clone()));
@@ -128,7 +133,7 @@ async fn timer_bridge_enforces_event_allowlist_for_empty_and_restricted_plugins(
         .await
         .unwrap();
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    advance_virtual_time(Duration::from_millis(50)).await;
     {
         let events = fired.lock().unwrap();
         assert_eq!(events.len(), 1);
@@ -140,7 +145,7 @@ async fn timer_bridge_enforces_event_allowlist_for_empty_and_restricted_plugins(
     ctx.fiber().dispose().await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn timer_bridge_propagates_event_hops_and_terminates_recursive_timer_loop() {
     let ctx = Context::new();
     let timer_svc = Arc::new(timer_rpc_service(ctx.clone()));
@@ -247,8 +252,14 @@ async fn timer_bridge_propagates_event_hops_and_terminates_recursive_timer_loop(
         .unwrap();
     assert_eq!(fiber.settle().await, FiberSnapshot::Active);
 
-    // Wait for the 3 hops to fire and the 4th attempt to be rejected.
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    // Advance virtual time in steps so each 5ms hop fires, runs its async guest handler,
+    // and schedules the next hop until the 4th attempt is rejected.
+    for _ in 0..20 {
+        advance_virtual_time(Duration::from_millis(10)).await;
+        if !delivery_errors.lock().unwrap().is_empty() {
+            break;
+        }
+    }
 
     assert_eq!(
         *observed_hops.lock().unwrap(),
@@ -267,7 +278,7 @@ async fn timer_bridge_propagates_event_hops_and_terminates_recursive_timer_loop(
     ctx.fiber().dispose().await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn timer_bridge_enforces_quotas_min_interval_ownership_and_fiber_teardown() {
     let ctx = Context::new();
     let timer_svc = Arc::new(timer_rpc_service_with_global_limit(ctx.clone(), 100));
@@ -479,8 +490,8 @@ async fn timer_bridge_enforces_quotas_min_interval_ownership_and_fiber_teardown(
         "expected cross-plugin timer cancel rejection, got: {cancel_err}"
     );
 
-    // Wait for t1 (15ms one-shot) to fire and decrement plugin-a's quota.
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    // Advance virtual time past t1 (15ms one-shot) to fire and decrement plugin-a's quota.
+    advance_virtual_time(Duration::from_millis(40)).await;
     assert_eq!(*fired.lock().unwrap(), vec!["timer:a".to_owned()]);
 
     // Now plugin-a can schedule another timer because t1 freed its slot.
@@ -501,8 +512,8 @@ async fn timer_bridge_enforces_quotas_min_interval_ownership_and_fiber_teardown(
     // Dispose plugin-a's fiber BEFORE t2 (60ms interval) and t3 (50ms timeout) fire.
     fiber_a.dispose().await.unwrap();
 
-    // Wait past both deadlines: neither t2 nor t3 may fire after plugin-a's disposal.
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    // Advance virtual time past both deadlines: neither t2 nor t3 may fire after plugin-a's disposal.
+    advance_virtual_time(Duration::from_millis(120)).await;
     assert_eq!(
         *fired.lock().unwrap(),
         vec!["timer:a".to_owned()],
@@ -513,7 +524,7 @@ async fn timer_bridge_enforces_quotas_min_interval_ownership_and_fiber_teardown(
     ctx.fiber().dispose().await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn timer_bridge_schedules_utc_and_offset_cron_and_enforces_security() {
     use cordis_package_wasm::abi::{
         ConflictPolicy, NamedTimerKind, ScheduleCronRequest, ScheduleNamedTimerRequest,
@@ -694,11 +705,11 @@ async fn timer_bridge_schedules_utc_and_offset_cron_and_enforces_security() {
         .unwrap();
     assert!(offset_resp.timer_id > utc_resp.timer_id);
 
-    // Wait up to 2.2s for both cron jobs to emit at least once.
+    // Advance virtual time up to 2.5s for both cron jobs to emit at least once.
     let mut saw_utc = false;
     let mut saw_offset = false;
-    for _ in 0..44 {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    for _ in 0..10 {
+        advance_virtual_time(Duration::from_millis(250)).await;
         let events = fired.lock().unwrap();
         saw_utc = events
             .iter()
@@ -718,9 +729,9 @@ async fn timer_bridge_schedules_utc_and_offset_cron_and_enforces_security() {
 
     // Disposing the plugin fiber must cancel both cron timers so no further ticks fire.
     fiber.dispose().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    advance_virtual_time(Duration::from_millis(50)).await;
     let count_after_dispose = fired.lock().unwrap().len();
-    tokio::time::sleep(Duration::from_millis(1_150)).await;
+    advance_virtual_time(Duration::from_millis(1_150)).await;
     assert_eq!(
         fired.lock().unwrap().len(),
         count_after_dispose,
@@ -730,7 +741,7 @@ async fn timer_bridge_schedules_utc_and_offset_cron_and_enforces_security() {
     ctx.fiber().dispose().await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn timer_bridge_named_controls_isolation_conflict_policy_and_teardown() {
     use cordis_package_wasm::abi::{
         ConflictPolicy, GetNamedTimerResponse, ListNamedTimersResponse, NamedTimerKind,
@@ -878,8 +889,8 @@ async fn timer_bridge_named_controls_isolation_conflict_policy_and_teardown() {
         .await
         .unwrap();
 
-    // Wait for "sync" to fire at least once, then inspect via get_named and list_named.
-    tokio::time::sleep(Duration::from_millis(55)).await;
+    // Advance virtual time for "sync" to fire at least once, then inspect via get_named and list_named.
+    advance_virtual_time(Duration::from_millis(55)).await;
     let info_resp: GetNamedTimerResponse = handle_a
         .call_event_typed(
             "get_named",
@@ -932,14 +943,14 @@ async fn timer_bridge_named_controls_isolation_conflict_policy_and_teardown() {
         .unwrap();
     assert!(paused_info.info.unwrap().paused);
 
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    advance_virtual_time(Duration::from_millis(25)).await;
     let count_while_paused = fired
         .lock()
         .unwrap()
         .iter()
         .filter(|e| e.event_name == "named:sync")
         .count();
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    advance_virtual_time(Duration::from_millis(60)).await;
     assert_eq!(
         fired
             .lock()
@@ -962,7 +973,7 @@ async fn timer_bridge_named_controls_isolation_conflict_policy_and_teardown() {
         .await
         .unwrap();
     assert!(resumed.resumed);
-    tokio::time::sleep(Duration::from_millis(55)).await;
+    advance_virtual_time(Duration::from_millis(55)).await;
     assert!(
         fired
             .lock()
@@ -1075,14 +1086,14 @@ async fn timer_bridge_named_controls_isolation_conflict_policy_and_teardown() {
     assert!(sync_t2.timer_id > sync_t1.timer_id);
 
     // Verify old "named:sync" stops firing and new "named:sync_v2" fires, while quota remains 2/2.
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    advance_virtual_time(Duration::from_millis(25)).await;
     let v1_after_replace = fired
         .lock()
         .unwrap()
         .iter()
         .filter(|e| e.event_name == "named:sync")
         .count();
-    tokio::time::sleep(Duration::from_millis(55)).await;
+    advance_virtual_time(Duration::from_millis(55)).await;
     assert_eq!(
         fired
             .lock()
@@ -1151,14 +1162,14 @@ async fn timer_bridge_named_controls_isolation_conflict_policy_and_teardown() {
 
     // Disposing fiber_a cancels both remaining named timers ("sync" and "third") and frees global quota.
     fiber_a.dispose().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    advance_virtual_time(Duration::from_millis(25)).await;
     let v2_after_dispose = fired
         .lock()
         .unwrap()
         .iter()
         .filter(|e| e.event_name == "named:sync_v2")
         .count();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    advance_virtual_time(Duration::from_millis(100)).await;
     assert_eq!(
         fired
             .lock()
@@ -1230,7 +1241,7 @@ async fn timer_bridge_named_controls_isolation_conflict_policy_and_teardown() {
     fiber_b.dispose().await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn timer_bridge_paused_named_timeout_expiry_frees_name_and_quotas() {
     use cordis_package_wasm::abi::{
         ConflictPolicy, NamedTimerKind, NamedTimerRequest, PauseNamedTimerResponse,
@@ -1413,9 +1424,9 @@ async fn timer_bridge_paused_named_timeout_expiry_frees_name_and_quotas() {
         "expected global quota rejection while pending, got: {global_err}"
     );
 
-    // Wait past "once"'s deadline while paused: it must not fire, and must free its slots
+    // Advance virtual time past "once"'s deadline while paused: it must not fire, and must free its slots
     // automatically without calling get_named or list_named.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    advance_virtual_time(Duration::from_millis(100)).await;
     assert!(
         fired.lock().unwrap().is_empty(),
         "expired paused named timeout must not emit WasmEvent"
@@ -1477,7 +1488,7 @@ async fn timer_bridge_paused_named_timeout_expiry_frees_name_and_quotas() {
         .unwrap();
     assert!(pause_second.paused);
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    advance_virtual_time(Duration::from_millis(100)).await;
     assert!(
         fired.lock().unwrap().is_empty(),
         "second expired paused named timeout must not emit WasmEvent"
@@ -1499,7 +1510,7 @@ async fn timer_bridge_paused_named_timeout_expiry_frees_name_and_quotas() {
     assert!(reused.timer_id > second.timer_id);
 
     // Unpaused named one-shot timeout fires normally and frees its name and quota.
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    advance_virtual_time(Duration::from_millis(80)).await;
     {
         let events = fired.lock().unwrap();
         assert_eq!(events.len(), 1);
