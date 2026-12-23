@@ -19,7 +19,7 @@ bytes = { workspace = true }
 cordis-core = { path = "../cordis-core" }
 cordis-fs = { path = "../cordis-fs" }
 futures-util = { workspace = true }
-httpdate = "1"
+httpdate = { workspace = true }
 memchr = { workspace = true }
 postcard = { workspace = true }
 serde = { workspace = true }

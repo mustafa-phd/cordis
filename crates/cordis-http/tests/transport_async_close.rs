@@ -119,17 +119,16 @@ async fn http_fiber_disposal_with_ntex_transport_completes_alongside_concurrent_
   let ticker = tokio::spawn(async move {
     while !stop_task.load(Ordering::SeqCst) {
       ticks_task.fetch_add(1, Ordering::SeqCst);
-      tokio::time::sleep(Duration::from_millis(2)).await;
+      tokio::task::yield_now().await;
     }
   });
 
-  tokio::time::sleep(Duration::from_millis(10)).await;
   tokio::time::timeout(Duration::from_secs(5), ctx.fiber().dispose()).await.expect("Http fiber disposal with NtexHttpTransport timed out").unwrap();
+  let ticks_during = ticks.load(Ordering::SeqCst);
 
-  tokio::time::sleep(Duration::from_millis(10)).await;
   stop.store(true, Ordering::SeqCst);
   ticker.await.unwrap();
-  assert!(ticks.load(Ordering::SeqCst) > 0);
+  assert!(ticks_during > 0, "expected concurrent task to make progress during fiber disposal");
 
   // After fiber disposal closes the transport, subsequent requests must fail cleanly
   // without opening a new connection to the still-running server.

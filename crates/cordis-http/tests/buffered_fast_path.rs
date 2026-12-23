@@ -8,6 +8,7 @@ use cordis_core::{Context, EventOptions};
 use cordis_http::{AbortController, HeaderPatch, Http, HttpConfig, HttpErrorCode, HttpFetchEvent, HttpResponse, RedirectMode, RequestConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 
 async fn read_http_request_head(sock: &mut tokio::net::TcpStream) -> Option<String> {
   let mut buf = Vec::new();
@@ -28,12 +29,15 @@ async fn read_http_request_head(sock: &mut tokio::net::TcpStream) -> Option<Stri
 async fn inline_buffered_fast_path_handles_empty_small_boundary_timeout_abort_and_limits() {
   let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let addr = listener.local_addr().unwrap();
+  let abort_ready = Arc::new(Notify::new());
+  let abort_ready_srv = Arc::clone(&abort_ready);
 
   let server = tokio::spawn(async move {
     loop {
       let Ok((mut sock, _)) = listener.accept().await else {
         break;
       };
+      let abort_ready_c = Arc::clone(&abort_ready_srv);
       tokio::spawn(async move {
         loop {
           let Some(req) = read_http_request_head(&mut sock).await else {
@@ -78,6 +82,12 @@ async fn inline_buffered_fast_path_handles_empty_small_boundary_timeout_abort_an
             ("GET", "/stall-bounded") => {
               let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 10\r\nConnection: close\r\n\r\nhello").await;
               let _ = sock.flush().await;
+              std::future::pending::<()>().await;
+            }
+            ("GET", "/stall-bounded-abort") => {
+              let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 10\r\nConnection: close\r\n\r\nhello").await;
+              let _ = sock.flush().await;
+              abort_ready_c.notify_one();
               std::future::pending::<()>().await;
             }
             ("GET", "/sse-small") => {
@@ -144,14 +154,15 @@ async fn inline_buffered_fast_path_handles_empty_small_boundary_timeout_abort_an
   // 6. Stalled bounded response honors AbortSignal
   let ctrl = AbortController::new();
   let ctrl_bg = ctrl.clone();
-  tokio::spawn(async move {
-    tokio::time::sleep(Duration::from_millis(40)).await;
+  let aborter = tokio::spawn(async move {
+    abort_ready.notified().await;
     ctrl_bg.abort("inline-body-abort");
   });
-  let err_abort = match http.request("/stall-bounded", RequestConfig::new().signal(ctrl.signal())).await {
+  let err_abort = match http.request("/stall-bounded-abort", RequestConfig::new().signal(ctrl.signal())).await {
     Ok(resp) => resp.text().await.unwrap_err(),
     Err(err) => err,
   };
+  aborter.await.unwrap();
   assert_eq!(err_abort.code(), Some(HttpErrorCode::Aborted));
   assert!(err_abort.to_string().contains("inline-body-abort"));
 

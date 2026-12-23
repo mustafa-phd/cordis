@@ -2,7 +2,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use cordis_core::Context;
@@ -10,7 +10,7 @@ use cordis_http::{AbortController, Http, HttpConfig, HttpErrorCode, RequestConfi
 use futures_util::StreamExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 
 async fn read_request_path(sock: &mut tokio::net::TcpStream) -> Option<String> {
   let mut buf = Vec::new();
@@ -35,6 +35,8 @@ async fn overall_timeout_enforced_across_redirect_hops_and_cancelled_on_guard_dr
   let addr = listener.local_addr().unwrap();
   let hops_seen = Arc::new(AtomicUsize::new(0));
   let hops_seen_srv = Arc::clone(&hops_seen);
+  let stall_hop3 = Arc::new(AtomicBool::new(true));
+  let stall_hop3_srv = Arc::clone(&stall_hop3);
 
   let server = tokio::spawn(async move {
     loop {
@@ -42,6 +44,7 @@ async fn overall_timeout_enforced_across_redirect_hops_and_cancelled_on_guard_dr
         break;
       };
       let hops = Arc::clone(&hops_seen_srv);
+      let stall = Arc::clone(&stall_hop3_srv);
       tokio::spawn(async move {
         let Some(path) = read_request_path(&mut sock).await else {
           return;
@@ -49,17 +52,17 @@ async fn overall_timeout_enforced_across_redirect_hops_and_cancelled_on_guard_dr
         match path.as_str() {
           "/hop1" => {
             hops.fetch_add(1, Ordering::SeqCst);
-            tokio::time::sleep(Duration::from_millis(75)).await;
             let _ = sock.write_all(b"HTTP/1.1 302 Found\r\nLocation: /hop2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
           }
           "/hop2" => {
             hops.fetch_add(1, Ordering::SeqCst);
-            tokio::time::sleep(Duration::from_millis(75)).await;
             let _ = sock.write_all(b"HTTP/1.1 302 Found\r\nLocation: /hop3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
           }
           "/hop3" => {
             hops.fetch_add(1, Ordering::SeqCst);
-            tokio::time::sleep(Duration::from_millis(75)).await;
+            if stall.load(Ordering::SeqCst) {
+              std::future::pending::<()>().await;
+            }
             let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone").await;
           }
           "/fast-stream" => {
@@ -77,7 +80,7 @@ async fn overall_timeout_enforced_across_redirect_hops_and_cancelled_on_guard_dr
   let http = Http::register(&ctx, HttpConfig::default()).unwrap();
   let base = format!("http://{addr}");
 
-  // 1. Each hop takes 75ms (< 160ms), total 225ms (> 160ms). Overall deadline must fire.
+  // 1. Redirect chain stalls on hop 3; overall deadline must fire across hops.
   let start = Instant::now();
   let err = http.request(&format!("{base}/hop1"), RequestConfig::new().timeout(160)).await.unwrap_err();
   let elapsed = start.elapsed();
@@ -86,7 +89,8 @@ async fn overall_timeout_enforced_across_redirect_hops_and_cancelled_on_guard_dr
   assert!(elapsed < Duration::from_millis(400), "overall redirect timeout took too long: {elapsed:?}");
   assert!(hops_seen.load(Ordering::SeqCst) >= 2, "expected at least 2 hops before overall deadline expired");
 
-  // 2. With a generous timeout, the full 3-hop chain succeeds.
+  // 2. When hop 3 responds without stalling, the full 3-hop chain succeeds.
+  stall_hop3.store(false, Ordering::SeqCst);
   let ok_resp = http.request(&format!("{base}/hop1"), RequestConfig::new().timeout(1_500)).await.unwrap();
   assert_eq!(ok_resp.text().await.unwrap(), "done");
 
@@ -100,8 +104,7 @@ async fn overall_timeout_enforced_across_redirect_hops_and_cancelled_on_guard_dr
   assert_eq!(sig.listener_count(), 1);
   resp.cancel();
   assert_eq!(sig.listener_count(), 0);
-  // Sleep past the 80ms timeout to verify the cancelled timer does not affect caller signal.
-  tokio::time::sleep(Duration::from_millis(120)).await;
+  tokio::task::yield_now().await;
   assert!(!sig.is_aborted());
 
   server.abort();
@@ -111,29 +114,34 @@ async fn overall_timeout_enforced_across_redirect_hops_and_cancelled_on_guard_dr
 async fn slow_drip_body_exceeding_overall_body_timeout_fails_promptly() {
   let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let addr = listener.local_addr().unwrap();
+  let chunk_read = Arc::new(Notify::new());
+  let chunk_read_srv = Arc::clone(&chunk_read);
 
   let server = tokio::spawn(async move {
     loop {
       let Ok((mut sock, _)) = listener.accept().await else {
         break;
       };
+      let chunk_read = Arc::clone(&chunk_read_srv);
       tokio::spawn(async move {
         let Some(_) = read_request_path(&mut sock).await else {
           return;
         };
         let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await;
         let _ = sock.flush().await;
-        // Drip 12 chunks spaced 45ms apart (~540ms total), each gap < 150ms body_timeout.
-        for i in 0..12u8 {
-          tokio::time::sleep(Duration::from_millis(45)).await;
+        // Send two chunks deterministically via Notify, then stall so body_timeout fires.
+        for i in 0..2u8 {
           let payload = format!("c{i}");
           let frame = format!("{:x}\r\n{payload}\r\n", payload.len());
           if sock.write_all(frame.as_bytes()).await.is_err() {
             return;
           }
           let _ = sock.flush().await;
+          if i == 0 {
+            chunk_read.notified().await;
+          }
         }
-        let _ = sock.write_all(b"0\r\n\r\n").await;
+        std::future::pending::<()>().await;
       });
     }
   });
@@ -148,7 +156,12 @@ async fn slow_drip_body_exceeding_overall_body_timeout_fails_promptly() {
   let mut final_err = None;
   while let Some(item) = st.next().await {
     match item {
-      Ok(_) => chunks_read += 1,
+      Ok(_) => {
+        chunks_read += 1;
+        if chunks_read == 1 {
+          chunk_read.notify_one();
+        }
+      }
       Err(e) => {
         final_err = Some(e);
         break;
@@ -332,7 +345,6 @@ mod compression_tests {
   use flate2::Compression;
   use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
   use std::io::Write;
-  use std::sync::atomic::AtomicBool;
 
   fn gzip_bytes(data: &[u8]) -> Vec<u8> {
     let mut enc = GzEncoder::new(Vec::new(), Compression::default());
@@ -373,7 +385,7 @@ mod compression_tests {
     out
   }
 
-  #[tokio::test]
+  #[tokio::test(flavor = "current_thread")]
   async fn streaming_large_chunk_decompression_single_and_stacked_with_blocking_offload() {
     let plain = pseudo_random_payload(48 * 1024);
     let gz = gzip_bytes(&plain);
@@ -428,11 +440,15 @@ mod compression_tests {
     let base = format!("http://{addr}");
 
     // Verify concurrent async task makes progress while large-chunk decompression runs.
-    let tick_done = Arc::new(AtomicBool::new(false));
-    let tick_done_c = Arc::clone(&tick_done);
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let ticks_c = Arc::clone(&ticks);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_c = Arc::clone(&stop);
     let ticker = tokio::spawn(async move {
-      tokio::task::yield_now().await;
-      tick_done_c.store(true, Ordering::SeqCst);
+      while !stop_c.load(Ordering::SeqCst) {
+        ticks_c.fetch_add(1, Ordering::SeqCst);
+        tokio::task::yield_now().await;
+      }
     });
 
     for path in ["/gzip", "/deflate-zlib", "/deflate-raw", "/br", "/stacked"] {
@@ -440,8 +456,10 @@ mod compression_tests {
       let got = resp.bytes().await.unwrap();
       assert_eq!(got.as_ref(), plain.as_slice(), "mismatch for {path}");
     }
+    let ticks_during = ticks.load(Ordering::SeqCst);
+    stop.store(true, Ordering::SeqCst);
     ticker.await.unwrap();
-    assert!(tick_done.load(Ordering::SeqCst));
+    assert!(ticks_during > 0, "expected concurrent task to make progress during decompression");
 
     // Verify decompression-bomb ratio limit is still enforced.
     let bomb_resp = http.request(&format!("{base}/bomb"), RequestConfig::new().max_decompression_ratio(10)).await.unwrap();

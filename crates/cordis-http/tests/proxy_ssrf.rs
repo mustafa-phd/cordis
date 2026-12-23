@@ -2,6 +2,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cordis_core::Context;
 use cordis_fs::{Fs, FsProvider, LocalFs};
@@ -10,13 +11,24 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use url::Url;
 
-fn write_canary_file(name: &str) -> (std::path::PathBuf, String) {
-  let dir = std::env::temp_dir().join(format!("cordis-http-ssrf-{}", std::process::id()));
+static TEMP_DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+struct TempDirGuard(std::path::PathBuf);
+
+impl Drop for TempDirGuard {
+  fn drop(&mut self) {
+    let _ = std::fs::remove_dir_all(&self.0);
+  }
+}
+
+fn write_canary_file(name: &str) -> (TempDirGuard, std::path::PathBuf, String) {
+  let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+  let dir = std::env::temp_dir().join(format!("cordis-http-ssrf-{}-{seq}", std::process::id()));
   std::fs::create_dir_all(&dir).unwrap();
   let path = dir.join(name);
   let secret = "cordis-ssrf-canary-do-not-leak-9f8e7d6c";
   std::fs::write(&path, secret).unwrap();
-  (path, secret.to_owned())
+  (TempDirGuard(dir), path, secret.to_owned())
 }
 
 async fn spawn_redirect_server(location: String) -> (String, tokio::task::JoinHandle<()>) {
@@ -41,7 +53,7 @@ async fn spawn_redirect_server(location: String) -> (String, tokio::task::JoinHa
 
 #[tokio::test]
 async fn block_private_ips_rejects_file_data_and_non_http_schemes() {
-  let (canary_path, canary_secret) = write_canary_file("canary.txt");
+  let (_tmp_dir, canary_path, canary_secret) = write_canary_file("canary.txt");
   let file_url = format!("file://{}", canary_path.display());
   let upper_file_url = format!("FILE://{}", canary_path.display());
 
@@ -82,13 +94,11 @@ async fn block_private_ips_rejects_file_data_and_non_http_schemes() {
 
   let data_body = http_default.get("data:text/plain,allowed").send().await.expect("data: must succeed when block_private_ips=false").text().await.unwrap();
   assert_eq!(data_body, "allowed");
-
-  let _ = std::fs::remove_file(&canary_path);
 }
 
 #[tokio::test]
 async fn block_private_ips_rejects_redirects_to_file_and_data_schemes() {
-  let (canary_path, _) = write_canary_file("redirect-canary.txt");
+  let (_tmp_dir, canary_path, _) = write_canary_file("redirect-canary.txt");
   let file_url = format!("file://{}", canary_path.display());
 
   let (ctx, fs) = (Context::new(), Fs::new());
@@ -102,6 +112,4 @@ async fn block_private_ips_rejects_redirects_to_file_and_data_schemes() {
     assert_eq!(err.code(), Some(HttpErrorCode::RedirectError));
     srv.abort();
   }
-
-  let _ = std::fs::remove_file(&canary_path);
 }
