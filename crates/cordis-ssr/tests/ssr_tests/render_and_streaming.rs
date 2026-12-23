@@ -593,7 +593,9 @@ fn island_directives_runtime_contract_and_props_escaping() {
     [
       make_island("LoadIsland", Some(ClientDirective::Load)),
       make_island("IdleIsland", Some(ClientDirective::Idle)),
-      make_island("VisibleIsland", Some(ClientDirective::Visible)),
+      make_island("VisibleIsland", Some(ClientDirective::Visible(None))),
+      make_island("VisibleMarginIsland", Some(ClientDirective::Visible(Some(Cow::Borrowed("200px"))))),
+      make_island("VisibleEmptyMargin", Some(ClientDirective::Visible(Some(Cow::Borrowed(""))))),
       make_island("MediaIsland", Some(ClientDirective::Media(Cow::Borrowed("(min-width: 768px)")))),
       make_island("OnlyIsland", Some(ClientDirective::Only(Some(Cow::Borrowed("wasm"))))),
       make_island("OnlyNoHint", Some(ClientDirective::Only(None))),
@@ -605,11 +607,13 @@ fn island_directives_runtime_contract_and_props_escaping() {
   assert!(html.find(ISLAND_RUNTIME_MARKER).unwrap() < html.find("</body></html>").unwrap());
   for needle in [
     "data-cordis-island=\"LoadIsland\" data-cordis-client=\"load\"", "data-cordis-island=\"IdleIsland\" data-cordis-client=\"idle\"",
-    "data-cordis-island=\"VisibleIsland\" data-cordis-client=\"visible\"", "data-cordis-island=\"MediaIsland\" data-cordis-client=\"media\" data-cordis-media=\"(min-width: 768px)\"",
+    "data-cordis-island=\"VisibleIsland\" data-cordis-client=\"visible\" data-cordis-props=", "data-cordis-island=\"VisibleMarginIsland\" data-cordis-client=\"visible\" data-cordis-margin=\"200px\"",
+    "data-cordis-island=\"VisibleEmptyMargin\" data-cordis-client=\"visible\" data-cordis-props=",
+    "data-cordis-island=\"MediaIsland\" data-cordis-client=\"media\" data-cordis-media=\"(min-width: 768px)\"",
     "data-cordis-island=\"OnlyIsland\" data-cordis-client=\"only\" data-cordis-only=\"wasm\"", "data-cordis-island=\"OnlyNoHint\" data-cordis-client=\"only\" data-cordis-props=",
-    "data-cordis-island=\"DefaultIsland\" data-cordis-props=", "if(!customElements.get('cordis-island'))", "document.currentScript&&document.currentScript.remove()", "window.$cordisIslands", "atob(",
-    "new Uint8Array(", "requestIdleCallback", "cancelIdleCallback", "setTimeout", "clearTimeout", "IntersectionObserver", "disconnect()", "matchMedia", "removeEventListener",
-    "disconnectedCallback()",
+    "data-cordis-island=\"DefaultIsland\" data-cordis-props=", "if(!customElements.get('cordis-island'))", "document.currentScript&&document.currentScript.remove()", "window.$cordisIslands",
+    "window.$cordisRegisterIsland", "DOMContentLoaded", "data-cordis-margin", "rootMargin", "atob(", "new Uint8Array(", "requestIdleCallback", "cancelIdleCallback", "setTimeout", "clearTimeout",
+    "IntersectionObserver", "disconnect()", "matchMedia", "removeEventListener", "disconnectedCallback()",
   ] {
     assert!(html.contains(needle), "missing {needle}");
   }
@@ -651,8 +655,14 @@ fn island_directives_runtime_contract_and_props_escaping() {
     (
       "Panel",
       "x'&\"<script>evil()</script>",
-      Some(ClientDirective::Visible),
+      Some(ClientDirective::Visible(None)),
       "<cordis-island data-cordis-island=\"Panel\" data-cordis-client=\"visible\" data-cordis-props=\"x&#39;&amp;&quot;&lt;script&gt;evil()&lt;/script&gt;\">",
+    ),
+    (
+      "BelowFold",
+      "AQID",
+      Some(ClientDirective::Visible(Some("200px & \"10%\" <'0'>".into()))),
+      "<cordis-island data-cordis-island=\"BelowFold\" data-cordis-client=\"visible\" data-cordis-margin=\"200px &amp; &quot;10%&quot; &lt;&#39;0&#39;&gt;\" data-cordis-props=\"AQID\">",
     ),
     ("Counter", "AQID+/==", Some(ClientDirective::Load), "<cordis-island data-cordis-island=\"Counter\" data-cordis-client=\"load\" data-cordis-props=\"AQID+/==\">"),
     (
@@ -677,7 +687,7 @@ fn island_directives_runtime_contract_and_props_escaping() {
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn island_runtime_streaming_dedupe_and_escaped_csp_nonce() {
-  let make_page = || doc([h("title").text("Nonce")], [make_island("First", Some(ClientDirective::Load)), make_island("Second", Some(ClientDirective::Visible))]);
+  let make_page = || doc([h("title").text("Nonce")], [make_island("First", Some(ClientDirective::Load)), make_island("Second", Some(ClientDirective::Visible(None)))]);
   let make_async = || doc([h("title").text("Async")], [make_island("First", Some(ClientDirective::Load)), suspense("loading", async { make_island("Second", Some(ClientDirective::Idle)) })]);
   let nonce = "n\"1<2>&'3";
   let expected_open = "<script nonce=\"n&quot;1&lt;2&gt;&amp;&#39;3\">if(!customElements.get('cordis-island'))";
@@ -1333,4 +1343,360 @@ async fn streaming_security_attrs_template_breakouts_and_linear_slots() {
   let payload = format!("{}</template", "<div ".repeat(20_000));
   let inner = slot_template_body(&collect_slot(raw(payload.clone())).await).to_owned();
   assert!(!inner.to_ascii_lowercase().contains("</template") && inner.len() == payload.len() + 3);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn in_order_streaming_defers_island_runtime_until_final_chunk() {
+  let nonce = "io\"n<1>&'2";
+  let expected_open = "<script nonce=\"io&quot;n&lt;1&gt;&amp;&#39;2\">if(!customElements.get('cordis-island'))";
+
+  // Multi-chunk InOrder: chunk 1 has an island, chunk 2 resolves another island with children.
+  // Runtime must NOT appear in chunk 1; it must appear once in the final chunk before </body></html>.
+  let (open_gate, wait_gate) = make_gate();
+  let page = doc(
+    [h("title").text("InOrder Islands")],
+    [
+      make_island("ChunkOne", Some(ClientDirective::Load)),
+      suspense("loading", async move {
+        wait_gate.await;
+        Html::Island(Cow::Borrowed("ChunkTwo"), vec![1, 2, 3], Some(ClientDirective::Visible(Some(Cow::Borrowed("150px")))), Box::new(h("div").child(h("span").text("parsed-child"))))
+      }),
+    ],
+  );
+  let mut stream = render_stream_with_options(page, in_order_opts(ErrorMode::Fallback).with_nonce(nonce));
+  let c1 = next_ok(&mut stream).await;
+  assert!(c1.contains("data-cordis-island=\"ChunkOne\""));
+  assert_eq!(c1.matches(ISLAND_RUNTIME_MARKER).count(), 0, "chunk 1 must not emit island runtime");
+  assert!(!c1.contains("<script"), "chunk 1 must not emit script before remaining chunks");
+
+  open_gate();
+  let c2 = next_ok(&mut stream).await;
+  assert!(stream.next().await.is_none());
+  assert!(c2.contains("data-cordis-island=\"ChunkTwo\""));
+  assert!(c2.contains("data-cordis-margin=\"150px\""));
+  assert!(c2.contains("<div><span>parsed-child</span></div></cordis-island>"));
+  assert_eq!(c2.matches(ISLAND_RUNTIME_MARKER).count(), 1, "final chunk must emit island runtime once");
+  assert!(c2.contains(expected_open), "final chunk must preserve escaped CSP nonce");
+  assert!(c2.find(ISLAND_RUNTIME_MARKER).unwrap() < c2.find("</body></html>").unwrap());
+
+  // Fragment ending with an empty Suspense after an earlier island must still emit the runtime at completion.
+  let (open_empty, wait_empty) = make_gate();
+  let frag = fragment([
+    make_island("EarlyOnly", Some(ClientDirective::Load)),
+    suspense("loading", async move {
+      wait_empty.await;
+      Html::Empty
+    }),
+  ]);
+  let mut fstream = render_stream_with_options(frag, in_order_opts(ErrorMode::Fallback).with_nonce("frag-nonce"));
+  let fc1 = next_ok(&mut fstream).await;
+  assert!(fc1.contains("data-cordis-island=\"EarlyOnly\"") && !fc1.contains(ISLAND_RUNTIME_MARKER));
+  open_empty();
+  let fc2 = next_ok(&mut fstream).await;
+  assert!(fstream.next().await.is_none());
+  assert_eq!(fc2.matches(ISLAND_RUNTIME_MARKER).count(), 1);
+  assert!(fc2.starts_with("<script nonce=\"frag-nonce\">if(!customElements.get('cordis-island'))") && fc2.ends_with("</script>"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn island_runtime_js_late_registration_disconnect_margin_and_streaming() {
+  // Extract the exact emitted ISLAND_RUNTIME_BODY from cordis-ssr output.
+  let rendered =
+    render_sync(doc([h("title").text("RT")], [Html::Island(Cow::Borrowed("Probe"), vec![7, 8, 9], Some(ClientDirective::Visible(Some(Cow::Borrowed("200px 0px")))), Box::new(h("p").text("ok")))]));
+  let script_start = rendered.find("<script>").expect("script open") + "<script>".len();
+  let script_end = rendered[script_start..].find("</script>").expect("script close") + script_start;
+  let runtime_js = &rendered[script_start..script_end];
+
+  // Also render real multi-chunk InOrder and OutOfOrder streams to verify emitted order.
+  let (open_io, wait_io) = make_gate();
+  let io_page = doc(
+    [h("title").text("IO")],
+    [
+      Html::Island(Cow::Borrowed("First"), vec![1], Some(ClientDirective::Load), Box::new(h("span").text("first-child"))),
+      suspense("loading", async move {
+        wait_io.await;
+        Html::Island(Cow::Borrowed("Second"), vec![2], Some(ClientDirective::Load), Box::new(h("b").text("second-child")))
+      }),
+    ],
+  );
+  let mut io_stream = render_stream_with_options(io_page, in_order_opts(ErrorMode::Fallback));
+  let io_c1 = next_ok(&mut io_stream).await;
+  open_io();
+  let io_c2 = next_ok(&mut io_stream).await;
+  assert!(io_stream.next().await.is_none());
+  assert!(!io_c1.contains(ISLAND_RUNTIME_MARKER) && io_c2.contains(ISLAND_RUNTIME_MARKER));
+
+  let (open_ooo, wait_ooo) = make_gate();
+  let ooo_page = doc(
+    [h("title").text("OOO")],
+    [suspense("loading", async move {
+      wait_ooo.await;
+      Html::Island(Cow::Borrowed("Deferred"), vec![3, 4], Some(ClientDirective::Load), Box::new(h("em").text("ooo-child")))
+    })],
+  );
+  let mut ooo_stream = render_stream(ooo_page);
+  let _ooo_shell = next_ok(&mut ooo_stream).await;
+  open_ooo();
+  let ooo_chunk = next_ok(&mut ooo_stream).await;
+  assert!(ooo_stream.next().await.is_none());
+  assert!(ooo_chunk.contains("<em>ooo-child</em></cordis-island></template>"));
+  assert!(ooo_chunk.find(ISLAND_RUNTIME_MARKER).unwrap() < ooo_chunk.find("$cordisRC(0)").unwrap());
+
+  let node_check = std::process::Command::new("node").arg("--version").output();
+  let Ok(ver) = node_check else {
+    return;
+  };
+  if !ver.status.success() {
+    return;
+  }
+
+  let test_script = r#"
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const plain = (v) => JSON.parse(JSON.stringify(v));
+const runtimeSrc = process.env.CORDIS_RUNTIME_JS;
+assert.ok(runtimeSrc && runtimeSrc.startsWith("if(!customElements.get('cordis-island'))"));
+
+function createEnv(preIslands) {
+  const defs = new Map();
+  const docListeners = new Map();
+  const ioCalls = [];
+  const idleCbs = [];
+  const mediaListeners = new Map();
+  let nextTimerId = 1;
+  const activeTimers = new Map();
+
+  class FakeHTMLElement {
+    constructor(attrs = {}, children = []) {
+      this._attrs = Object.assign(Object.create(null), attrs);
+      this.childNodes = children;
+      this.isConnected = false;
+    }
+    getAttribute(k) {
+      return Object.prototype.hasOwnProperty.call(this._attrs, k) ? this._attrs[k] : null;
+    }
+  }
+
+  class FakeIntersectionObserver {
+    constructor(cb, opts) {
+      this.cb = cb;
+      this.opts = opts;
+      this.observed = [];
+      this.disconnected = false;
+      ioCalls.push(this);
+    }
+    observe(el) { this.observed.push(el); }
+    disconnect() { this.disconnected = true; }
+    trigger(isIntersecting) { this.cb([{ isIntersecting }]); }
+  }
+
+  const sandbox = {
+    HTMLElement: FakeHTMLElement,
+    Uint8Array,
+    Set,
+    Proxy,
+    Object,
+    atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+    customElements: {
+      get: (name) => defs.get(name),
+      define: (name, ctor) => defs.set(name, ctor),
+    },
+    document: {
+      readyState: 'loading',
+      currentScript: { removed: false, remove() { this.removed = true; } },
+      addEventListener(ev, fn, opts) {
+        if (!docListeners.has(ev)) docListeners.set(ev, []);
+        docListeners.get(ev).push({ fn, once: !!(opts && opts.once) });
+      },
+      dispatch(ev) {
+        const list = (docListeners.get(ev) || []).slice();
+        for (const item of list) {
+          if (item.once) {
+            const arr = docListeners.get(ev);
+            const idx = arr.indexOf(item);
+            if (idx >= 0) arr.splice(idx, 1);
+          }
+          item.fn();
+        }
+      },
+    },
+    IntersectionObserver: FakeIntersectionObserver,
+    requestIdleCallback(cb) {
+      const id = nextTimerId++;
+      activeTimers.set(id, cb);
+      idleCbs.push({ id, cb });
+      return id;
+    },
+    cancelIdleCallback(id) { activeTimers.delete(id); },
+    matchMedia(q) {
+      const entry = {
+        matches: false,
+        listeners: [],
+        addEventListener(ev, fn) { if (ev === 'change') this.listeners.push(fn); },
+        removeEventListener(ev, fn) {
+          const idx = this.listeners.indexOf(fn);
+          if (idx >= 0) this.listeners.splice(idx, 1);
+        },
+        fire(matches) {
+          this.matches = matches;
+          for (const fn of this.listeners.slice()) fn({ matches });
+        },
+      };
+      mediaListeners.set(q, entry);
+      return entry;
+    },
+  };
+  sandbox.window = sandbox;
+  if (preIslands !== undefined) sandbox.$cordisIslands = preIslands;
+  vm.createContext(sandbox);
+  vm.runInContext(runtimeSrc, sandbox);
+
+  const IslandCtor = defs.get('cordis-island');
+  assert.ok(IslandCtor, 'cordis-island must be defined');
+  assert.equal(sandbox.document.currentScript.removed, true);
+
+  function mount(attrs, children = []) {
+    const el = new IslandCtor(attrs, children);
+    el.isConnected = true;
+    el.connectedCallback();
+    return el;
+  }
+  function unmount(el) {
+    el.isConnected = false;
+    el.disconnectedCallback();
+  }
+  return { sandbox, mount, unmount, ioCalls, idleCbs, activeTimers, mediaListeners };
+}
+
+// 1. Pre-registered synchronous handler + own property preservation
+{
+  const calls = [];
+  const env = createEnv({
+    PreSync(el, bytes, meta) { calls.push({ el, bytes: Array.from(bytes), meta }); },
+  });
+  const el = env.mount({
+    'data-cordis-island': 'PreSync',
+    'data-cordis-client': 'load',
+    'data-cordis-props': Buffer.from([7, 8, 9]).toString('base64'),
+  }, ['child-a']);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].bytes, [7, 8, 9]);
+  assert.deepEqual(plain(calls[0].meta), { client: 'load', media: null, only: null, margin: null });
+  assert.deepEqual(calls[0].el.childNodes, ['child-a']);
+
+  // Idempotent on reconnect
+  env.unmount(el);
+  el.isConnected = true;
+  el.connectedCallback();
+  assert.equal(calls.length, 1);
+}
+
+// 2. Late Proxy assignment, non-function ignored, and prototype-property safety
+{
+  const env = createEnv();
+  const el = env.mount({ 'data-cordis-island': 'LateProxy', 'data-cordis-client': 'load', 'data-cordis-props': '' });
+  const protoEl = env.mount({ 'data-cordis-island': 'toString', 'data-cordis-client': 'load', 'data-cordis-props': '' });
+  assert.equal(el._h, undefined, '_h must remain unset until callable handler exists');
+  assert.equal(protoEl._h, undefined, 'Object.prototype.toString must not be invoked');
+
+  env.sandbox.$cordisIslands.LateProxy = 123;
+  assert.equal(el._h, undefined, 'non-function assignment must not hydrate');
+
+  const calls = [];
+  env.sandbox.$cordisIslands.LateProxy = (node, bytes, meta) => calls.push({ node, bytes: Array.from(bytes), meta });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].node, el);
+  assert.equal(el._h, 1);
+
+  // Re-assigning handler must not hydrate a second time
+  env.sandbox.$cordisIslands.LateProxy = () => calls.push('dup');
+  assert.equal(calls.length, 1);
+}
+
+// 3. $cordisRegisterIsland across idle, visible (+rootMargin), media, and overwritten $cordisIslands
+{
+  const env = createEnv();
+  const idleEl = env.mount({ 'data-cordis-island': 'IdleW', 'data-cordis-client': 'idle', 'data-cordis-props': '' });
+  const visMarginEl = env.mount({ 'data-cordis-island': 'VisMargin', 'data-cordis-client': 'visible', 'data-cordis-margin': '200px 0px', 'data-cordis-props': '' });
+  const visPlainEl = env.mount({ 'data-cordis-island': 'VisPlain', 'data-cordis-client': 'visible', 'data-cordis-props': '' });
+  const mediaEl = env.mount({ 'data-cordis-island': 'MediaW', 'data-cordis-client': 'media', 'data-cordis-media': '(min-width: 768px)', 'data-cordis-props': '' });
+
+  assert.equal(env.ioCalls.length, 2);
+  assert.deepEqual(plain(env.ioCalls[0].opts), { rootMargin: '200px 0px' });
+  assert.equal(env.ioCalls[1].opts, undefined);
+
+  // Fire all directive triggers before handlers exist
+  env.idleCbs[0].cb();
+  env.ioCalls[0].trigger(true);
+  env.ioCalls[1].trigger(true);
+  env.mediaListeners.get('(min-width: 768px)').fire(true);
+
+  assert.equal(env.ioCalls[0].disconnected, true);
+  assert.equal(env.ioCalls[1].disconnected, true);
+  assert.equal(idleEl._h, undefined);
+  assert.equal(visMarginEl._h, undefined);
+  assert.equal(visPlainEl._h, undefined);
+  assert.equal(mediaEl._h, undefined);
+
+  // Even if window.$cordisIslands was clobbered, $cordisRegisterIsland recovers and flushes
+  env.sandbox.$cordisIslands = null;
+  const seen = [];
+  env.sandbox.$cordisRegisterIsland('IdleW', (_e, _b, m) => seen.push(['IdleW', m]));
+  env.sandbox.$cordisRegisterIsland('VisMargin', (_e, _b, m) => seen.push(['VisMargin', m]));
+  env.sandbox.$cordisRegisterIsland('VisPlain', (_e, _b, m) => seen.push(['VisPlain', m]));
+  env.sandbox.$cordisRegisterIsland('MediaW', (_e, _b, m) => seen.push(['MediaW', m]));
+
+  assert.deepEqual(plain(seen), [
+    ['IdleW', { client: 'idle', media: null, only: null, margin: null }],
+    ['VisMargin', { client: 'visible', media: null, only: null, margin: '200px 0px' }],
+    ['VisPlain', { client: 'visible', media: null, only: null, margin: null }],
+    ['MediaW', { client: 'media', media: '(min-width: 768px)', only: null, margin: null }],
+  ]);
+
+  // Repeated registration stays idempotent
+  env.sandbox.$cordisRegisterIsland('VisMargin', () => seen.push('dup'));
+  assert.equal(seen.length, 4);
+}
+
+// 4. Whole-object replacement window.$cordisIslands = { ... } + DOMContentLoaded replay
+{
+  const env = createEnv();
+  const el = env.mount({ 'data-cordis-island': 'WholeObj', 'data-cordis-client': 'load', 'data-cordis-props': '' });
+  const calls = [];
+  env.sandbox.$cordisIslands = { WholeObj: (node) => calls.push(node) };
+  assert.equal(calls.length, 0, 'whole-object replacement awaits DOMContentLoaded');
+  env.sandbox.document.readyState = 'interactive';
+  env.sandbox.document.dispatch('DOMContentLoaded');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0], el);
+  // Once-only listener + idempotency
+  env.sandbox.document.dispatch('DOMContentLoaded');
+  assert.equal(calls.length, 1);
+}
+
+// 5. disconnectedCallback removes queued elements so detached nodes never hydrate
+{
+  const env = createEnv();
+  const detached1 = env.mount({ 'data-cordis-island': 'Detached', 'data-cordis-client': 'load', 'data-cordis-props': '' });
+  const alive = env.mount({ 'data-cordis-island': 'Detached', 'data-cordis-client': 'load', 'data-cordis-props': '' });
+  const detached2 = env.mount({ 'data-cordis-island': 'DetachedReg', 'data-cordis-client': 'load', 'data-cordis-props': '' });
+
+  env.unmount(detached1);
+  env.unmount(detached2);
+
+  const hydrated = [];
+  env.sandbox.$cordisIslands.Detached = (el) => hydrated.push(el);
+  env.sandbox.$cordisRegisterIsland('DetachedReg', (el) => hydrated.push(el));
+  env.sandbox.document.dispatch('DOMContentLoaded');
+
+  assert.deepEqual(hydrated, [alive]);
+  assert.equal(detached1._h, undefined);
+  assert.equal(detached2._h, undefined);
+}
+"#;
+
+  let output = std::process::Command::new("node").arg("-e").arg(test_script).env("CORDIS_RUNTIME_JS", runtime_js).output().expect("spawn node");
+  assert!(output.status.success(), "node runtime test failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
 }

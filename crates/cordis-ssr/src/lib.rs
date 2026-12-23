@@ -69,7 +69,7 @@ impl<T: Into<Html>> From<Vec<T>> for Html {
 pub enum ClientDirective {
   Load,
   Idle,
-  Visible,
+  Visible(Option<Cow<'static, str>>),
   Media(Cow<'static, str>),
   Only(Option<Cow<'static, str>>),
 }
@@ -78,7 +78,7 @@ impl ClientDirective {
     match self {
       Self::Load => "load",
       Self::Idle => "idle",
-      Self::Visible => "visible",
+      Self::Visible(_) => "visible",
       Self::Media(_) => "media",
       Self::Only(_) => "only",
     }
@@ -434,7 +434,7 @@ pub const DEFAULT_BOUNDARY_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
 const CLOSING_TAIL: &str = "</body></html>";
 const SWAP_RUNTIME_BODY: &str = "window.$cordisRC=(function(){var hk;function k(e){var n=e.tagName;if(n==='TITLE')return 't';if(n==='META'){if(e.hasAttribute('charset'))return 'mc';var a=e.getAttribute('name');if(a!==null)return 'mn:'+a.toLowerCase();a=e.getAttribute('property');if(a!==null)return 'mp:'+a.toLowerCase();}if(n==='LINK'){var r=(e.getAttribute('rel')||'').toLowerCase();if(r==='canonical')return 'lc';var u=e.getAttribute('href');if(u!==null){if(r==='stylesheet')return 'e:s:'+u;if(r==='modulepreload')return 'e:m:'+u;if(r==='preload'){var t=e.getAttribute('as');return 'e:p:'+(t===null?'0':'1'+t.toLowerCase())+'\\x00'+u;}}}return '';}function mh(h){if(!document.head)return;if(!hk){hk=Object.create(null);for(var c=document.head.firstElementChild;c;c=c.nextElementSibling){var y=k(c);if(y)hk[y]=c;}}while(h.content.firstChild){var n=h.content.firstChild;if(n.nodeType===1){var y=k(n);if(y){if(y.slice(0,2)==='e:'&&hk[y]){n.remove();continue;}var ex=hk[y];if(ex&&ex.parentNode){ex.replaceWith(n);hk[y]=n;continue;}hk[y]=n;}}document.head.appendChild(n);}h.remove();}return function(i){var h=document.getElementById('cordis-head-'+i);if(h)mh(h);var t=document.getElementById('cordis-c-'+i),s=document.getElementById('cordis-s-'+i);if(t&&s){var end='/cordis-s-'+i,a=document.activeElement,f=false,n=s.nextSibling;while(n){if(n.nodeType===8&&n.nodeValue===end){n.remove();break;}if(a&&(n===a||(n.contains&&n.contains(a))))f=true;var nx=n.nextSibling;n.remove();n=nx;}var al=!!t.content.querySelector('[role=\"alert\"]'),e=null,fb=false;if(f){e=t.content.querySelector('a[href],button:not([disabled]),input:not([disabled]):not([type=\"hidden\"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex=\"-1\"])');if(!e){e=t.content.firstElementChild;fb=true;}}s.replaceWith(t.content);t.remove();if(e){if(fb)e.setAttribute('tabindex','-1');if(e.focus)e.focus({preventScroll:true});}if(!al&&document.body){var lr=document.getElementById('cordis-live');if(!lr){lr=document.createElement('div');lr.id='cordis-live';lr.setAttribute('role','status');lr.setAttribute('aria-live','polite');lr.setAttribute('aria-atomic','true');lr.style.cssText='position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap';document.body.appendChild(lr);}lr.textContent='';setTimeout(function(){lr.textContent='Content updated';},0);}}if(document.currentScript)document.currentScript.remove();};})();if(document.currentScript)document.currentScript.remove();";
-const ISLAND_RUNTIME_BODY: &str = "if(!customElements.get('cordis-island'))customElements.define('cordis-island',class extends HTMLElement{connectedCallback(){if(this._h)return;this._x();var t=this,c=t.getAttribute('data-cordis-client')||'load';if(c==='idle'){if(window.requestIdleCallback){var i=requestIdleCallback(function(){t._y();});t._c=function(){cancelIdleCallback(i);};}else{var i=setTimeout(function(){t._y();},1);t._c=function(){clearTimeout(i);};}}else if(c==='visible'){if(window.IntersectionObserver){var o=new IntersectionObserver(function(es){for(var i=0;i<es.length;i++)if(es[i].isIntersecting){t._y();break;}});o.observe(t);t._c=function(){o.disconnect();};}else t._y();}else if(c==='media'){var q=t.getAttribute('data-cordis-media');if(q&&window.matchMedia){var m=matchMedia(q);if(m.matches)t._y();else{var f=function(e){if(e.matches)t._y();};m.addEventListener('change',f);t._c=function(){m.removeEventListener('change',f);};}}else t._y();}else t._y();}disconnectedCallback(){this._x();}_x(){if(this._c){this._c();this._c=null;}}_y(){if(this._h)return;this._h=1;this._x();var n=this.getAttribute('data-cordis-island'),r=window.$cordisIslands,fn=n&&r&&Object.prototype.hasOwnProperty.call(r,n)&&r[n];if(typeof fn==='function'){var p=this.getAttribute('data-cordis-props'),b;if(p){var s=atob(p);b=new Uint8Array(s.length);for(var i=0;i<s.length;i++)b[i]=s.charCodeAt(i);}else b=new Uint8Array(0);fn(this,b,{client:this.getAttribute('data-cordis-client'),media:this.getAttribute('data-cordis-media'),only:this.getAttribute('data-cordis-only')});}}});document.currentScript&&document.currentScript.remove();";
+const ISLAND_RUNTIME_BODY: &str = "if(!customElements.get('cordis-island')){(function(){var q=Object.create(null);function enq(n,e){var s=q[n];if(!s)q[n]=s=new Set();s.add(e);e._p=n;}function deq(e){var n=e._p;if(n){var s=q[n];if(s){s.delete(e);if(!s.size)delete q[n];}e._p=null;}}function fl(n){var s=q[n];if(!s)return;delete q[n];s.forEach(function(e){e._p=null;if(e.isConnected)e._y();});}function wrap(r){return typeof Proxy==='function'?new Proxy(r,{set:function(t,k,v){t[k]=v;if(typeof v==='function')fl(k);return true;}}):r;}var b0=window.$cordisIslands;window.$cordisIslands=wrap(b0&&typeof b0==='object'?b0:Object.create(null));window.$cordisRegisterIsland=function(n,fn){var r=window.$cordisIslands;if(!r||typeof r!=='object')r=window.$cordisIslands=wrap(Object.create(null));r[n]=fn;if(typeof fn==='function')fl(n);};if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',function(){var r=window.$cordisIslands;if(!r)return;var ks=Object.keys(q);for(var i=0;i<ks.length;i++){var k=ks[i];if(Object.prototype.hasOwnProperty.call(r,k)&&typeof r[k]==='function')fl(k);}},{once:true});customElements.define('cordis-island',class extends HTMLElement{connectedCallback(){if(this._h)return;this._x();deq(this);var t=this,c=t.getAttribute('data-cordis-client')||'load';if(c==='idle'){if(window.requestIdleCallback){var i=requestIdleCallback(function(){t._y();});t._c=function(){cancelIdleCallback(i);};}else{var i=setTimeout(function(){t._y();},1);t._c=function(){clearTimeout(i);};}}else if(c==='visible'){if(window.IntersectionObserver){var mg=t.getAttribute('data-cordis-margin');var o=new IntersectionObserver(function(es){for(var i=0;i<es.length;i++)if(es[i].isIntersecting){t._y();break;}},mg?{rootMargin:mg}:undefined);o.observe(t);t._c=function(){o.disconnect();};}else t._y();}else if(c==='media'){var mq=t.getAttribute('data-cordis-media');if(mq&&window.matchMedia){var m=matchMedia(mq);if(m.matches)t._y();else{var f=function(e){if(e.matches)t._y();};m.addEventListener('change',f);t._c=function(){m.removeEventListener('change',f);};}}else t._y();}else t._y();}disconnectedCallback(){this._x();deq(this);}_x(){if(this._c){this._c();this._c=null;}}_y(){if(this._h)return;this._x();var n=this.getAttribute('data-cordis-island'),r=window.$cordisIslands,fn=n&&r&&Object.prototype.hasOwnProperty.call(r,n)&&r[n];if(typeof fn==='function'){deq(this);if(!this.isConnected)return;this._h=1;var p=this.getAttribute('data-cordis-props'),b;if(p){var s=atob(p);b=new Uint8Array(s.length);for(var i=0;i<s.length;i++)b[i]=s.charCodeAt(i);}else b=new Uint8Array(0);fn(this,b,{client:this.getAttribute('data-cordis-client'),media:this.getAttribute('data-cordis-media'),only:this.getAttribute('data-cordis-only'),margin:this.getAttribute('data-cordis-margin')});}else if(n&&this.isConnected)enq(n,this);}});})();}document.currentScript&&document.currentScript.remove();";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ErrorMode {
@@ -698,6 +698,7 @@ pub fn write_island_open_with_encoded_props(n: &str, p: &str, d: Option<&ClientD
   if let Some(d) = d {
     write_attr(o, "data-cordis-client", d.as_str());
     match d {
+      ClientDirective::Visible(Some(m)) if !m.is_empty() => write_attr(o, "data-cordis-margin", m),
       ClientDirective::Media(q) => write_attr(o, "data-cordis-media", q),
       ClientDirective::Only(Some(h)) => write_attr(o, "data-cordis-only", h),
       _ => {}
@@ -1287,7 +1288,7 @@ impl InOrderState {
     }
     Ok(())
   }
-  async fn flush_head(&mut self) -> Result<Option<String>, SsrError> {
+  async fn flush_head(&mut self, is_final: bool) -> Result<Option<String>, SsrError> {
     let (pending_ops, nodes, span, mut emitted) = (std::mem::take(&mut self.hs.pending_ops), std::mem::take(&mut self.hs.hoisted).0, self.hs.span.take(), std::mem::take(&mut self.hs.emitted));
     let (mut replacements, mut appends) = (Vec::new(), String::new());
     for (target, segs) in pending_ops {
@@ -1303,11 +1304,9 @@ impl InOrderState {
       self.drain_target(target, segs, &mut replacements, &mut appends).await?;
     }
     let mut chunk = (!self.out.is_empty() || !replacements.is_empty() || !appends.is_empty()).then(|| patch_head(std::mem::take(&mut self.out), span, replacements, appends, 0));
-    if let Some(ref mut html) = chunk
-      && self.has_island
-      && !self.island_emitted
-    {
+    if is_final && self.has_island && !self.island_emitted {
       self.island_emitted = true;
+      let html = chunk.get_or_insert_with(String::new);
       maybe_append_island_runtime(html, true, self.nonce.as_deref());
     }
     Ok(chunk)
@@ -1315,9 +1314,9 @@ impl InOrderState {
   async fn render_buffered(mut self) -> Result<String, SsrError> {
     loop {
       match self.drain_self() {
-        DrainStop::Done => return Ok(self.flush_head().await?.unwrap_or_default()),
+        DrainStop::Done => return Ok(self.flush_head(true).await?.unwrap_or_default()),
         DrainStop::StrictErr(_, e) => return Err(e),
-        DrainStop::Blocked if !self.poll_next().await => return Ok(self.flush_head().await?.unwrap_or_default()),
+        DrainStop::Blocked if !self.poll_next().await => return Ok(self.flush_head(true).await?.unwrap_or_default()),
         DrainStop::Blocked => {}
       }
     }
@@ -1342,7 +1341,7 @@ fn in_order_stream(html: Html, opts: RenderOptions) -> HtmlStream {
     loop {
       let stop = s.drain_self();
       if !matches!(stop, DrainStop::Done) {
-        match s.flush_head().await {
+        match s.flush_head(false).await {
           Ok(Some(b)) => {
             s.flushed = true;
             if let DrainStop::StrictErr(id, e) = stop {
@@ -1356,9 +1355,9 @@ fn in_order_stream(html: Html, opts: RenderOptions) -> HtmlStream {
         }
       }
       match stop {
-        DrainStop::Done => return finish_flush(s.flush_head().await, s),
+        DrainStop::Done => return finish_flush(s.flush_head(true).await, s),
         DrainStop::StrictErr(_, e) => return Some((Err(e), InOrderState::default())),
-        DrainStop::Blocked if !s.poll_next().await => return finish_flush(s.flush_head().await, s),
+        DrainStop::Blocked if !s.poll_next().await => return finish_flush(s.flush_head(true).await, s),
         DrainStop::Blocked => {}
       }
     }
