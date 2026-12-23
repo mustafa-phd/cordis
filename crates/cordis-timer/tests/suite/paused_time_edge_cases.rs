@@ -179,4 +179,120 @@ mod native {
 
     root.fiber().dispose().await.unwrap();
   }
+
+  #[tokio::test(start_paused = true)]
+  async fn fiber_disposal_immediately_drops_all_callbacks_and_cleans_registry() {
+    use crate::common::DropCounter;
+
+    let root = Context::new();
+    let timer = TimerService::for_context(&root);
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let sched = CronSchedule::parse("* * * * * *").unwrap();
+
+    let mk = || {
+      let (g, h) = (DropCounter(Arc::clone(&dropped)), Arc::clone(&hits));
+      move || {
+        let _keep = &g;
+        h.fetch_add(1, Ordering::SeqCst);
+      }
+    };
+
+    let _t = timer.timeout_cb(Duration::from_secs(60), mk());
+    let _i = timer.interval_cb(Duration::from_secs(60), mk());
+    let _c = timer.cron_cb(&sched, mk());
+    let _nt = timer.named_timeout_cb("nt", Duration::from_secs(60), ConflictPolicy::Reject, mk()).unwrap();
+    let _ni = timer.named_interval_cb("ni", Duration::from_secs(60), ConflictPolicy::Reject, mk()).unwrap();
+    let _nc = timer.named_cron_cb("nc", sched, ConflictPolicy::Reject, mk()).unwrap();
+
+    // Disposing the fiber must cancel, drain, drop all 6 callbacks, and clean the registry before returning (no extra yields).
+    root.fiber().dispose().await.unwrap();
+    assert_eq!(dropped.load(Ordering::SeqCst), 6);
+    assert!(timer.list_named_timers().is_empty());
+
+    tokio::time::advance(Duration::from_secs(300)).await;
+    yield_rounds(4).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn fiber_disposal_drains_in_flight_callback_and_stops_interval_immediately() {
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::Notify;
+
+    use crate::common::DropCounter;
+
+    let root = Context::new();
+    let timer = TimerService::for_context(&root);
+    let rt = tokio::runtime::Handle::current();
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let cb_done = Arc::new(AtomicBool::new(false));
+    let dispose_done = Arc::new(Notify::new());
+
+    let (t_c, d_c, dd_c, root_c) = (Arc::clone(&ticks), Arc::clone(&cb_done), Arc::clone(&dispose_done), root.clone());
+    let guard = DropCounter(Arc::clone(&dropped));
+    let _h = timer.interval_cb(Duration::from_millis(10), move || {
+      let _keep = &guard;
+      if t_c.fetch_add(1, Ordering::SeqCst) == 0 {
+        let (r, done_flag, notify) = (root_c.clone(), Arc::clone(&d_c), Arc::clone(&dd_c));
+        rt.spawn(async move {
+          r.fiber().dispose().await.unwrap();
+          assert!(done_flag.load(Ordering::SeqCst), "fiber.dispose() must wait for in-flight callback");
+          notify.notify_one();
+        });
+      }
+      d_c.store(true, Ordering::SeqCst);
+    });
+
+    tokio::time::advance(Duration::from_millis(10)).await;
+    tokio::time::timeout(Duration::from_secs(5), dispose_done.notified()).await.unwrap();
+    assert_eq!(ticks.load(Ordering::SeqCst), 1);
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+
+    tokio::time::advance(Duration::from_millis(100)).await;
+    yield_rounds(4).await;
+    assert_eq!(ticks.load(Ordering::SeqCst), 1);
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn cancelling_unpolled_timers_does_not_hang_fiber_disposal() {
+    let root = Context::new();
+    let timer = TimerService::for_context(&root);
+    let sched = CronSchedule::parse("* * * * * *").unwrap();
+
+    timer.timeout_cb(Duration::from_secs(10), || {}).dispose();
+    timer.interval_cb(Duration::from_secs(10), || {}).dispose();
+    timer.cron_cb(&sched, || {}).dispose();
+    timer.named_timeout_cb("u-t", Duration::from_secs(10), ConflictPolicy::Reject, || {}).unwrap().dispose();
+    let _ = timer.named_interval_cb("u-i", Duration::from_secs(10), ConflictPolicy::Reject, || {}).unwrap();
+    assert!(timer.delete_named_timer("u-i"));
+    let _ = timer.named_cron_cb("u-c", sched, ConflictPolicy::Reject, || {}).unwrap();
+    assert!(timer.delete_named_timer("u-c"));
+
+    tokio::time::timeout(Duration::from_secs(1), root.fiber().dispose()).await.unwrap().unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn scoped_caller_disposal_immediately_frees_named_slot_for_sibling() {
+    use crate::common::{DropCounter, scoped_pair};
+
+    let (provider, caller_a, caller_b, _base, scoped_a, scoped_b) = scoped_pair();
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let guard = DropCounter(Arc::clone(&dropped));
+
+    let _ha = scoped_a
+      .named_interval_cb("shared-slot", Duration::from_millis(50), ConflictPolicy::Reject, move || {
+        let _keep = &guard;
+      })
+      .unwrap();
+
+    caller_a.fiber().dispose().await.unwrap();
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+
+    let hb = scoped_b.named_interval_cb("shared-slot", Duration::from_millis(50), ConflictPolicy::Reject, || {}).expect("sibling must be able to re-register immediately after caller_a disposal");
+    hb.dispose();
+    provider.fiber().dispose().await.unwrap();
+    caller_b.fiber().dispose().await.unwrap();
+  }
 }
