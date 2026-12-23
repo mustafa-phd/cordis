@@ -889,3 +889,91 @@ fn lazy_path_stack_and_silent_probe_formatting_parity() {
   }
   assert_eq!(compiled.resolve(&bad), root.resolve(&bad));
 }
+
+#[test]
+fn exact_64bit_integer_and_float_bounds_parity() {
+  let assert_parity = |schema: &SchemaType, val: &ConfigValue, expect_ok: bool| {
+    let compiled = schema.compile();
+    let s_one = schema.validate(val);
+    let c_one = compiled.validate(val);
+    assert_eq!(c_one, s_one, "validate parity failed for {val:?}");
+    assert_eq!(s_one.is_ok(), expect_ok, "unexpected validate result for {val:?}: {s_one:?}");
+
+    let s_all = schema.validate_all(val);
+    let c_all = compiled.validate_all(val);
+    assert_eq!(c_all, s_all, "validate_all parity failed for {val:?}");
+
+    let s_at = schema.validate_all_at(val, "$.num");
+    let c_at = compiled.validate_all_at(val, "$.num");
+    assert_eq!(c_at, s_at, "validate_all_at parity failed for {val:?}");
+
+    let s_res = schema.resolve(val);
+    let c_res = compiled.resolve(val);
+    assert_eq!(c_res, s_res, "resolve parity failed for {val:?}");
+  };
+
+  let pow53: i64 = 1_i64 << 53; // 9007199254740992
+  let pow63_f: f64 = 9_223_372_036_854_775_808.0; // 2^63 (strictly > i64::MAX)
+  let min_i64_f: f64 = -9_223_372_036_854_775_808.0; // -2^63 == i64::MIN
+  let below_min_i64_f: f64 = -9_223_372_036_854_777_856.0; // -2^63 - 2048
+
+  // i64::schema() rejects 2^63 and -2^63 - 2048 while accepting i64::MIN, i64::MAX, 42.0, -2^63.
+  let i64_s = i64::schema();
+  assert_eq!(i64_s.name(), "number");
+  assert_parity(&i64_s, &ConfigValue::Int(i64::MIN), true);
+  assert_parity(&i64_s, &ConfigValue::Int(i64::MAX), true);
+  assert_parity(&i64_s, &ConfigValue::Float(42.0), true);
+  assert_parity(&i64_s, &ConfigValue::Float(-0.0), true);
+  assert_parity(&i64_s, &ConfigValue::Float(min_i64_f), true);
+  assert_parity(&i64_s, &ConfigValue::Float(9_223_372_036_854_774_784.0), true);
+  assert_parity(&i64_s, &ConfigValue::Float(pow63_f), false);
+  assert_parity(&i64_s, &ConfigValue::Float(below_min_i64_f), false);
+  assert_parity(&i64_s, &ConfigValue::Float(42.5), false);
+  assert_parity(&i64_s, &ConfigValue::Float(f64::NAN), false);
+  assert_parity(&i64_s, &ConfigValue::Float(f64::INFINITY), false);
+
+  // isize::schema() rejects 2^63 and -2^63 - 2048 while accepting exact platform bounds.
+  let isize_s = isize::schema();
+  assert_parity(&isize_s, &ConfigValue::Int(isize::MIN as i64), true);
+  assert_parity(&isize_s, &ConfigValue::Int(isize::MAX as i64), true);
+  assert_parity(&isize_s, &ConfigValue::Float(42.0), true);
+  assert_parity(&isize_s, &ConfigValue::Float(pow63_f), false);
+  assert_parity(&isize_s, &ConfigValue::Float(below_min_i64_f), false);
+
+  // u64::schema() and usize::schema() reject negative values and 2^63.
+  for unsigned_s in [u64::schema(), usize::schema()] {
+    assert_parity(&unsigned_s, &ConfigValue::Int(0), true);
+    assert_parity(&unsigned_s, &ConfigValue::Float(-0.0), true);
+    assert_parity(&unsigned_s, &ConfigValue::Float(42.0), true);
+    assert_parity(&unsigned_s, &ConfigValue::Int(-1), false);
+    assert_parity(&unsigned_s, &ConfigValue::Int(i64::MIN), false);
+    assert_parity(&unsigned_s, &ConfigValue::Float(-1.0), false);
+    assert_parity(&unsigned_s, &ConfigValue::Float(pow63_f), false);
+  }
+  assert_parity(&u64::schema(), &ConfigValue::Int(i64::MAX), true);
+  assert_parity(&usize::schema(), &ConfigValue::Int(i64::try_from(usize::MAX).unwrap_or(i64::MAX)), true);
+
+  // Custom bounded schemas at 2^53 reject 2^53 + 1 for both SchemaType::Integer and SchemaType::Number.
+  let max_pow53_int = SchemaType::Integer { min: None, max: Some(pow53) };
+  let max_pow53_num = SchemaType::Number { min: None, max: Some(pow53 as f64), integer: true };
+  for schema in [&max_pow53_int, &max_pow53_num] {
+    assert_parity(schema, &ConfigValue::Int(pow53), true);
+    assert_parity(schema, &ConfigValue::Float(pow53 as f64), true);
+    assert_parity(schema, &ConfigValue::Int(pow53 + 1), false);
+    assert_parity(schema, &ConfigValue::Int(i64::MAX), false);
+  }
+
+  // Exact odd integer bound above 2^53 (unrepresentable in f64).
+  let exact_odd = SchemaType::Integer { min: Some(pow53 + 1), max: Some(pow53 + 1) };
+  assert_parity(&exact_odd, &ConfigValue::Int(pow53 + 1), true);
+  assert_parity(&exact_odd, &ConfigValue::Int(pow53), false);
+  assert_parity(&exact_odd, &ConfigValue::Int(pow53 + 2), false);
+  assert_parity(&exact_odd, &ConfigValue::Float(pow53 as f64), false);
+  assert_parity(&exact_odd, &ConfigValue::Float((pow53 + 2) as f64), false);
+
+  // Fractional float bounds compare accurately against integers.
+  let frac_bounds = SchemaType::Number { min: Some(-0.5), max: Some(0.5), integer: false };
+  assert_parity(&frac_bounds, &ConfigValue::Int(0), true);
+  assert_parity(&frac_bounds, &ConfigValue::Int(-1), false);
+  assert_parity(&frac_bounds, &ConfigValue::Int(1), false);
+}

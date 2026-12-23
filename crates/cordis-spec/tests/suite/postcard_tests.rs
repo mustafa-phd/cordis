@@ -118,3 +118,37 @@ fn postcard_strict_decode_rejects_corrupted_and_malformed_bytes() {
   // Invalid boolean byte in ConfigValue::Bool (variant 1; valid values are 0 or 1).
   assert_eq!(decode_strict::<ConfigValue>(&[1, 2]), Err(postcard::Error::DeserializeBadBool));
 }
+
+#[test]
+fn postcard_roundtrip_exact_numeric_bounds() {
+  let pow53_plus_1: i64 = (1_i64 << 53) + 1;
+  let schema = SchemaType::object()
+    .field("id", i64::schema(), true)
+    .field("offset", isize::schema(), false)
+    .field("count", u64::schema(), true)
+    .field("size", usize::schema(), false)
+    .field("exact_odd", SchemaType::Integer { min: Some(pow53_plus_1), max: Some(pow53_plus_1) }, true)
+    .field("ratio", SchemaType::Number { min: Some(0.5), max: Some(9_007_199_254_740_992.0), integer: false }, false)
+    .build();
+
+  let bytes = postcard::to_allocvec(&schema).expect("encode SchemaType with exact numeric bounds");
+  let decoded: SchemaType = decode_strict(&bytes).expect("decode SchemaType with exact numeric bounds");
+  assert_eq!(decoded, schema);
+
+  let valid = ConfigValue::object(vec![
+    ("id".into(), ConfigValue::Int(i64::MAX)),
+    ("count".into(), ConfigValue::Int(i64::MAX)),
+    ("exact_odd".into(), ConfigValue::Int(pow53_plus_1)),
+    ("ratio".into(), ConfigValue::Int(1_i64 << 53)),
+  ]);
+  assert!(decoded.validate(&valid).is_ok());
+
+  let invalid = ConfigValue::object(vec![
+    ("id".into(), ConfigValue::Float(9_223_372_036_854_775_808.0)),
+    ("count".into(), ConfigValue::Int(-1)),
+    ("exact_odd".into(), ConfigValue::Int(1_i64 << 53)),
+    ("ratio".into(), ConfigValue::Int(pow53_plus_1)),
+  ]);
+  let errs = decoded.validate_all(&invalid).unwrap_err();
+  assert_eq!(errs.len(), 4, "expected 4 bound errors, got: {errs:?}");
+}
