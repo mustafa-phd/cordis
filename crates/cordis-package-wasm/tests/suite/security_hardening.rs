@@ -15,7 +15,11 @@ use crate::common;
 use cordis_core::{Context, FiberOptions, FiberSnapshot, Inject};
 use cordis_integrity::{MlDsa65Keypair, blake3_hash};
 use cordis_package_wasm::signature::{WasmSignatureEnvelope, sign_manifest_ml_dsa_65_signature};
-use cordis_package_wasm::{WasmHostError, WasmPluginConfig, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmResourceLimits, WasmTrustPolicy, WasmTrustStore, WasmWasiPolicy};
+use cordis_package_wasm::{
+  WasmConfigEntry, WasmConfigFieldType, WasmConfigSchema, WasmConfigValue, WasmHostError, WasmPluginConfig, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmResourceLimits,
+  WasmTrustPolicy, WasmTrustStore, WasmWasiPolicy, decode_postcard, sha256_bytes, sha256_hex,
+};
+use cordis_spec::ConfigValue;
 use std::sync::Arc;
 
 const MAX_WASI_ENV_ENTRY_BYTES: usize = 4096;
@@ -304,4 +308,129 @@ async fn b2_dispose_closes_wire_subscriptions_before_guest_dispose_and_leaks_zer
 
   fiber.dispose().await.expect("dispose must reject subscribe-during-dispose and succeed cleanly");
   assert_eq!(wire.topic_count(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// C1: Config schema fails closed on undecodable postcard config bytes
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn c1_config_schema_fails_closed_on_undecodable_postcard_bytes() {
+  let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let wasm = common::build_static_plugin_wasm(b"init", b"ok");
+  let compiled = loader.compile_bytes_async("schema-fail-closed", wasm).await.unwrap();
+
+  let schema_manifest = WasmPluginManifest::new("schema-fail-closed").with_config_schema(WasmConfigSchema::new().with_strict(true).with_field("token", WasmConfigFieldType::String, false).with_field(
+    "retries",
+    WasmConfigFieldType::Int,
+    false,
+  ));
+  let no_schema_manifest = WasmPluginManifest::new("no-schema");
+
+  // Confirm the test payload fails both ConfigValue and Vec<WasmConfigEntry> postcard decodes.
+  let malformed_bytes = vec![0xffu8; 8];
+  assert!(decode_postcard::<ConfigValue>(&malformed_bytes).is_err());
+  assert!(decode_postcard::<Vec<WasmConfigEntry>>(&malformed_bytes).is_err());
+
+  let ctx = Context::new();
+
+  // 1. Undecodable postcard config bytes must be rejected when config_schema is declared.
+  let comp_bad = loader.into_component_with_manifest(compiled.clone(), &schema_manifest, None).unwrap();
+  let fiber_bad = ctx.components().use_component_with(comp_bad, Arc::new(WasmPluginConfig::from_raw(malformed_bytes.clone())), FiberOptions::default()).unwrap();
+  assert_ne!(fiber_bad.settle().await, FiberSnapshot::Active, "undecodable postcard config bytes must fail config_schema validation");
+
+  // 2. Valid ConfigValue payload succeeds against config_schema.
+  let obs_val = WasmPluginObserver::new();
+  let comp_val = loader.into_component_with_manifest(compiled.clone(), &schema_manifest, Some(obs_val.clone())).unwrap();
+  let valid_cfg = ConfigValue::object(vec![("token".to_owned(), ConfigValue::String("secret".to_owned())), ("retries".to_owned(), ConfigValue::Int(2))]);
+  let fiber_val = ctx.components().use_component_with(comp_val, Arc::new(WasmPluginConfig::from_value(&valid_cfg).unwrap()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber_val.settle().await, FiberSnapshot::Active);
+  assert_eq!(obs_val.latest_handle().unwrap().call_service_bytes("s", "m", &[]).await.unwrap(), b"ok");
+  fiber_val.dispose().await.unwrap();
+
+  // 3. Valid Vec<WasmConfigEntry> payload succeeds against config_schema.
+  let obs_entries = WasmPluginObserver::new();
+  let comp_entries = loader.into_component_with_manifest(compiled.clone(), &schema_manifest, Some(obs_entries.clone())).unwrap();
+  let entries = vec![
+    WasmConfigEntry { key: "token".to_owned(), value: WasmConfigValue::String("secret".to_owned()), nodes: Vec::new() },
+    WasmConfigEntry { key: "retries".to_owned(), value: WasmConfigValue::Int(5), nodes: Vec::new() },
+  ];
+  let fiber_entries = ctx.components().use_component_with(comp_entries, Arc::new(WasmPluginConfig::from_entries(&entries).unwrap()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber_entries.settle().await, FiberSnapshot::Active);
+  assert_eq!(obs_entries.latest_handle().unwrap().call_service_bytes("s", "m", &[]).await.unwrap(), b"ok");
+  fiber_entries.dispose().await.unwrap();
+
+  // 4. Empty config bytes still succeed against optional-only config_schema.
+  let comp_empty = loader.into_component_with_manifest(compiled.clone(), &schema_manifest, None).unwrap();
+  let fiber_empty = ctx.components().use_component_with(comp_empty, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber_empty.settle().await, FiberSnapshot::Active);
+  fiber_empty.dispose().await.unwrap();
+
+  // 5. Plugins without config_schema continue to accept arbitrary raw config bytes.
+  let comp_no_schema = loader.into_component_with_manifest(compiled, &no_schema_manifest, None).unwrap();
+  let fiber_no_schema = ctx.components().use_component_with(comp_no_schema, Arc::new(WasmPluginConfig::from_raw(malformed_bytes)), FiberOptions::default()).unwrap();
+  assert_eq!(fiber_no_schema.settle().await, FiberSnapshot::Active);
+  fiber_no_schema.dispose().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// C2: into_component_with_manifest enforces expected_sha256 (fresh & cached)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn c2_into_component_with_manifest_enforces_expected_sha256_including_cached_plugins() {
+  let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let wasm = common::build_static_plugin_wasm(b"init", b"sha256-ok");
+  let expected_sha256_bytes = sha256_bytes(&wasm);
+  let expected_sha256 = sha256_hex(&wasm);
+  let wrong_sha256 = "0".repeat(64);
+
+  // Compile once (cache miss) and again (LRU cache hit) to verify both paths carry sha256.
+  let compiled_fresh = loader.compile_bytes_async("sha256-plugin", wasm.clone()).await.unwrap();
+  let compiled_cached = loader.compile_bytes_async("sha256-plugin", wasm).await.unwrap();
+  assert_eq!(loader.compile_count(), 1, "second compile must hit the LRU component cache");
+  assert!(compiled_cached.same_pre(&compiled_fresh));
+  assert_eq!(compiled_fresh.sha256(), expected_sha256_bytes);
+  assert_eq!(compiled_cached.sha256(), expected_sha256_bytes);
+
+  for (label, compiled) in [("fresh", compiled_fresh), ("cached", compiled_cached)] {
+    // 1. Mismatched expected_sha256 fails with IntegrityMismatch and records wasm.rejected.
+    let mismatch_manifest = WasmPluginManifest::new("sha256-plugin").with_expected_sha256(wrong_sha256.clone());
+    let ledger_before = loader.ledger_len();
+    let err = loader.into_component_with_manifest(compiled.clone(), &mismatch_manifest, None).err().unwrap_or_else(|| panic!("{label}: mismatched expected_sha256 must fail"));
+    match err {
+      WasmHostError::IntegrityMismatch { plugin_name, reason } => {
+        assert_eq!(plugin_name, "sha256-plugin");
+        assert!(reason.contains("sha256 mismatch"), "unexpected mismatch reason: {reason}");
+      }
+      other => panic!("{label}: expected IntegrityMismatch, got {other:?}"),
+    }
+    assert_eq!(loader.ledger_len(), ledger_before + 1);
+    assert_eq!(loader.ledger_snapshot().entries().last().unwrap().kind, "wasm.rejected");
+    assert!(loader.verify_ledger().is_ok());
+
+    // 2. Malformed expected_sha256 fails with InvalidManifest (preserving parse_sha256_hex semantics).
+    for bad_hex in ["not-hex", "sha256:zzzz", "deadbeef"] {
+      let malformed_manifest = WasmPluginManifest::new("sha256-plugin").with_expected_sha256(bad_hex);
+      let err = loader.into_component_with_manifest(compiled.clone(), &malformed_manifest, None).err().unwrap_or_else(|| panic!("{label}: malformed expected_sha256 {bad_hex:?} must fail"));
+      match err {
+        WasmHostError::InvalidManifest(msg) => {
+          assert!(msg.contains("invalid expected_sha256"), "unexpected error message for {bad_hex:?}: {msg}");
+        }
+        other => panic!("{label}: expected InvalidManifest for {bad_hex:?}, got {other:?}"),
+      }
+    }
+
+    // 3. Matching expected_sha256 (plain, uppercase, and sha256:-prefixed) succeeds and runs.
+    let ctx = Context::new();
+    for matching_hex in [expected_sha256.clone(), expected_sha256.to_uppercase(), format!("sha256:{expected_sha256}")] {
+      let ok_manifest = WasmPluginManifest::new("sha256-plugin").with_expected_sha256(matching_hex);
+      let obs = WasmPluginObserver::new();
+      let comp = loader.into_component_with_manifest(compiled.clone(), &ok_manifest, Some(obs.clone())).unwrap();
+      let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+      assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+      assert_eq!(obs.latest_handle().unwrap().call_service_bytes("s", "m", &[]).await.unwrap(), b"sha256-ok");
+      fiber.dispose().await.unwrap();
+    }
+  }
 }
