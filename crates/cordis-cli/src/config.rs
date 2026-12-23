@@ -499,7 +499,7 @@ pub fn load_wasm_manifest_file(path: &std::path::Path) -> Result<cordis_package_
   Ok(m)
 }
 
-pub(crate) fn json_to_config_value(v: serde_json::Value) -> ConfigValue {
+fn json_to_config_value(v: serde_json::Value) -> ConfigValue {
   match v {
     serde_json::Value::Null => ConfigValue::Null,
     serde_json::Value::Bool(b) => ConfigValue::Bool(b),

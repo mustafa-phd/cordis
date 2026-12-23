@@ -953,6 +953,7 @@ pub mod timer {
     name: Option<String>,
     handle: TimerHandle,
     cleanup: Option<Disposable>,
+    timeout_phase: Option<Arc<AtomicU8>>,
   }
 
   impl TimerEntry {
@@ -969,8 +970,8 @@ pub mod timer {
   }
 
   impl TimerBridgeState {
-    fn insert_handle(&mut self, id: u64, owner: Option<u64>, name: Option<String>, handle: TimerHandle) {
-      self.handles.insert(id, TimerEntry { owner, name, handle, cleanup: None });
+    fn insert_handle(&mut self, id: u64, owner: Option<u64>, name: Option<String>, handle: TimerHandle, timeout_phase: Option<Arc<AtomicU8>>) {
+      self.handles.insert(id, TimerEntry { owner, name, handle, cleanup: None, timeout_phase });
       self.active_counts.inc(owner);
     }
 
@@ -1015,6 +1016,7 @@ pub mod timer {
   const PHASE_REGISTERING: u8 = 0;
   const PHASE_REGISTERED: u8 = 1;
   const PHASE_DROPPED_EARLY: u8 = 2;
+  const PHASE_SUPPRESSED: u8 = 3;
 
   struct TimeoutCleanupGuard {
     state: Arc<Mutex<TimerBridgeState>>,
@@ -1024,7 +1026,7 @@ pub mod timer {
 
   impl Drop for TimeoutCleanupGuard {
     fn drop(&mut self) {
-      if self.phase.compare_exchange(PHASE_REGISTERING, PHASE_DROPPED_EARLY, Ordering::AcqRel, Ordering::Acquire).is_err() {
+      if self.phase.compare_exchange(PHASE_REGISTERING, PHASE_DROPPED_EARLY, Ordering::AcqRel, Ordering::Acquire).is_err() && self.phase.load(Ordering::Acquire) == PHASE_REGISTERED {
         let removed = lock(&self.state).remove_handle(self.id);
         if let Some(mut entry) = removed {
           entry.detach_cleanup();
@@ -1107,9 +1109,9 @@ pub mod timer {
           });
           (h, Some(phase))
         };
-        let inserted = timeout_phase.is_none_or(|p| p.compare_exchange(PHASE_REGISTERING, PHASE_REGISTERED, Ordering::AcqRel, Ordering::Acquire).is_ok());
+        let inserted = timeout_phase.as_ref().is_none_or(|p| p.compare_exchange(PHASE_REGISTERING, PHASE_REGISTERED, Ordering::AcqRel, Ordering::Acquire).is_ok());
         if inserted {
-          g.insert_handle(id, caller.owner_id(), None, h);
+          g.insert_handle(id, caller.owner_id(), None, h, timeout_phase);
         }
         drop(g);
         if inserted {
@@ -1149,7 +1151,7 @@ pub mod timer {
             let _ = root.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: ev.clone(), payload: data.clone(), hops: 1 });
           })
           .map_err(|e| e.to_string())?;
-        g.insert_handle(id, caller.owner_id(), None, h);
+        g.insert_handle(id, caller.owner_id(), None, h, None);
         drop(g);
         register_timer_cleanup(caller.ctx(), &state, id)?;
         encode_rpc(&ScheduleTimerResponse { timer_id: id })
@@ -1184,6 +1186,10 @@ pub mod timer {
         let ev = req.event_name;
         let data = req.payload;
         let name = req.name;
+        let suppressed_phase = if matches!(policy, ConflictPolicy::Replace) { existing.and_then(|(_, old_id)| g.handles.get(&old_id).and_then(|e| e.timeout_phase.clone())) } else { None };
+        if let Some(ref p) = suppressed_phase {
+          p.store(PHASE_SUPPRESSED, Ordering::Release);
+        }
         let (res, timeout_phase) = match validated_kind {
           (Some(delay), None, false) => {
             let phase = Arc::new(AtomicU8::new(PHASE_REGISTERING));
@@ -1208,11 +1214,19 @@ pub mod timer {
           ),
           _ => unreachable!(),
         };
-        let handle = res.map_err(|e| e.to_string())?;
+        let handle = match res {
+          Ok(h) => h,
+          Err(e) => {
+            if let Some(ref p) = suppressed_phase {
+              let _ = p.compare_exchange(PHASE_SUPPRESSED, PHASE_REGISTERED, Ordering::AcqRel, Ordering::Acquire);
+            }
+            return Err(e.to_string());
+          }
+        };
         let old_removed = existing.and_then(|(_, old_id)| g.remove_handle(old_id));
-        let inserted = timeout_phase.is_none_or(|p| p.compare_exchange(PHASE_REGISTERING, PHASE_REGISTERED, Ordering::AcqRel, Ordering::Acquire).is_ok());
+        let inserted = timeout_phase.as_ref().is_none_or(|p| p.compare_exchange(PHASE_REGISTERING, PHASE_REGISTERED, Ordering::AcqRel, Ordering::Acquire).is_ok());
         if inserted {
-          g.insert_handle(id, caller.owner_id(), Some(name.clone()), handle);
+          g.insert_handle(id, caller.owner_id(), Some(name.clone()), handle, timeout_phase);
           g.named_ids.insert(name, (caller.owner_id(), id));
         }
         drop(g);

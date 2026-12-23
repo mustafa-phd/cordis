@@ -104,7 +104,7 @@ impl FsFileReader {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn read_bounded_regular_file(target: &std::path::Path, display_path: &std::path::Path, max_bytes: usize) -> Result<String, EnvError> {
+fn read_bounded_regular_file(target: &std::path::Path, display_path: &std::path::Path, max_bytes: usize) -> Result<String, EnvError> {
   use std::io::ErrorKind;
 
   let disp = display_path.display();
@@ -447,21 +447,29 @@ pub mod parser {
       } else if matches!(bytes[i], b'"' | b'\'' | b'`') {
         let quote = bytes[i];
         i += 1;
-        let (mut raw, mut closed) = (String::new(), false);
+        let (mut val, mut closed) = (String::new(), false);
         while i < len {
           if quote == b'"' && bytes[i] == b'\\' && i + 1 < len {
-            let next_ch = normalized[i + 1..].chars().next().unwrap();
-            line += usize::from(next_ch == '\n');
-            raw.push('\\');
-            raw.push(next_ch);
-            i += 1 + next_ch.len_utf8();
+            let next = normalized[i + 1..].chars().next().unwrap();
+            line += usize::from(next == '\n');
+            match next {
+              'n' => val.push('\n'),
+              'r' => val.push('\r'),
+              't' => val.push('\t'),
+              '"' | '\\' => val.push(next),
+              other => {
+                val.push('\\');
+                val.push(other);
+              }
+            }
+            i += 1 + next.len_utf8();
           } else if bytes[i] == quote {
             (i, closed) = (i + 1, true);
             break;
           } else {
             let ch = normalized[i..].chars().next().unwrap();
             line += usize::from(ch == '\n');
-            raw.push(ch);
+            val.push(ch);
             i += ch.len_utf8();
           }
         }
@@ -469,7 +477,7 @@ pub mod parser {
           diag(entry_line, EnvParseDiagnosticKind::UnclosedQuote, format!("unclosed {} quote", quote as char));
         }
         skip_eol(&mut i);
-        if quote == b'"' { unescape_double_quoted(&raw) } else { raw }
+        val
       } else {
         let val_start = i;
         while i < len && !matches!(bytes[i], b'\n' | b'#') {
@@ -494,31 +502,6 @@ pub mod parser {
   /// Parses `.env` text into declaration-ordered `(key, value)` pairs.
   pub fn parse_dotenv(src: &str) -> Vec<(String, String)> {
     parse_dotenv_with_diagnostics(src, None).entries.into_iter().map(|e| (e.key, e.value)).collect()
-  }
-
-  fn unescape_double_quoted(raw: &str) -> String {
-    if !raw.as_bytes().contains(&b'\\') {
-      return raw.to_owned();
-    }
-    let (mut out, mut chars) = (String::with_capacity(raw.len()), raw.chars());
-    while let Some(ch) = chars.next() {
-      if ch != '\\' {
-        out.push(ch);
-        continue;
-      }
-      match chars.next() {
-        Some('n') => out.push('\n'),
-        Some('r') => out.push('\r'),
-        Some('t') => out.push('\t'),
-        Some(c @ ('"' | '\\')) => out.push(c),
-        Some(other) => {
-          out.push('\\');
-          out.push(other);
-        }
-        None => out.push('\\'),
-      }
-    }
-    out
   }
 
   struct ExpandCtx<'a> {
