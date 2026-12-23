@@ -8,8 +8,10 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-postcard = { workspace = true }
 serde = { workspace = true }
+
+[dev-dependencies]
+postcard = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cordis-core = { path = "../cordis-core" }

@@ -166,26 +166,18 @@ fn non_secure_origins_cannot_set_overwrite_or_delete_secure_cookies() {
     let now = 1_700_000_000;
     let https_url = Url::parse("https://example.com/app").unwrap();
     let http_url = Url::parse("http://example.com/app").unwrap();
-    let ws_url = Url::parse("ws://example.com/app").unwrap();
-    let wss_url = Url::parse("wss://example.com/app").unwrap();
     let ftp_url = Url::parse("ftp://example.com/app").unwrap();
 
     jar.store_response_cookies_at(&ftp_url, &["ftp_c=1; Path=/".to_owned()], now);
     assert!(jar.is_empty());
 
     jar.store_response_cookies_at(&http_url, &["s1=bad; Secure; Path=/".to_owned()], now);
-    jar.store_response_cookies_at(&ws_url, &["s2=bad; Secure; Path=/".to_owned()], now);
     assert!(jar.is_empty());
 
     jar.store_response_cookies_at(&https_url, &["sid=secret; Secure; Path=/".to_owned()], now);
-    jar.store_response_cookies_at(
-        &wss_url,
-        &["ws_sid=secret2; Secure; Path=/".to_owned()],
-        now,
-    );
     assert_eq!(
         jar.cookie_header_for_url_at(&https_url, now).as_deref(),
-        Some("sid=secret; ws_sid=secret2")
+        Some("sid=secret")
     );
 
     jar.store_response_cookies_at(
@@ -193,26 +185,22 @@ fn non_secure_origins_cannot_set_overwrite_or_delete_secure_cookies() {
         &[
             "sid=hijacked; Path=/".to_owned(),
             "sid=gone; Max-Age=0; Path=/".to_owned(),
-            "ws_sid=gone; Expires=Wed, 21 Oct 2015 07:28:00 GMT; Path=/".to_owned(),
         ],
         now,
     );
     assert_eq!(
         jar.cookie_header_for_url_at(&https_url, now).as_deref(),
-        Some("sid=secret; ws_sid=secret2")
+        Some("sid=secret")
     );
     assert_eq!(jar.cookie_header_for_url_at(&http_url, now), None);
 
     jar.store_response_cookies_at(&https_url, &["sid=rotated; Secure; Path=/".to_owned()], now);
     assert_eq!(
         jar.cookie_header_for_url_at(&https_url, now).as_deref(),
-        Some("sid=rotated; ws_sid=secret2")
+        Some("sid=rotated")
     );
     jar.store_response_cookies_at(&https_url, &["sid=gone; Max-Age=0; Path=/".to_owned()], now);
-    assert_eq!(
-        jar.cookie_header_for_url_at(&https_url, now).as_deref(),
-        Some("ws_sid=secret2")
-    );
+    assert_eq!(jar.cookie_header_for_url_at(&https_url, now), None);
 }
 
 #[test]

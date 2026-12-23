@@ -190,14 +190,6 @@ mod native {
     }
 
     fn create_and_write_key(p: &Path, b: &[u8], mode: u32, lbl: &str) -> Result<(), String> {
-        if let Ok(meta) = std::fs::symlink_metadata(p)
-            && meta.file_type().is_symlink()
-        {
-            return Err(format!(
-                "refusing to overwrite symlink {lbl} {}",
-                p.display()
-            ));
-        }
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -207,17 +199,12 @@ mod native {
         }
         #[cfg(not(unix))]
         let _ = mode;
-        let mut f: File = opts.open(p).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                format!(
-                    "refusing to overwrite existing {lbl} {} without --force",
-                    p.display()
-                )
-            } else {
-                em(&format!("create {lbl}"), e)
-            }
-        })?;
-        if let Err(e) = f.write_all(b).and_then(|()| f.sync_all()) {
+        let mut f: File = opts.open(p).map_err(|e| em(&format!("create {lbl}"), e))?;
+        if let Err(e) = f
+            .write_all(b)
+            .and_then(|()| f.flush())
+            .and_then(|()| f.sync_all())
+        {
             drop(f);
             let _ = std::fs::remove_file(p);
             return Err(em(&format!("write {lbl}"), e));
@@ -225,13 +212,11 @@ mod native {
         Ok(())
     }
 
-    /// Writes a key file atomically with strict permissions (`0o600` for secret keys),
-    /// rejecting symlinks both with and without `--force`.
+    /// Writes a key file atomically via a unique sibling temporary file with strict
+    /// permissions (`0o600` for secret keys), rejecting symlink destinations both with
+    /// and without `--force`.
     fn write_key_file(p: &Path, b: &[u8], mode: u32, lbl: &str, force: bool) -> Result<(), String> {
         ensure_parent(p)?;
-        if !force {
-            return create_and_write_key(p, b, mode, lbl);
-        }
         match std::fs::symlink_metadata(p) {
             Ok(m) if m.file_type().is_symlink() => {
                 return Err(format!(
@@ -242,6 +227,12 @@ mod native {
             Ok(m) if m.is_dir() => {
                 return Err(format!(
                     "refusing to overwrite directory {lbl} {}",
+                    p.display()
+                ));
+            }
+            Ok(_) if !force => {
+                return Err(format!(
+                    "refusing to overwrite existing {lbl} {} without --force",
                     p.display()
                 ));
             }

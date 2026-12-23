@@ -60,7 +60,11 @@ pub mod wire {
         postcard::to_allocvec(v)
     }
     pub fn decode_wire<T: DeserializeOwned>(b: &[u8]) -> Result<T, postcard::Error> {
-        postcard::from_bytes(b)
+        let (value, trailing) = postcard::take_from_bytes(b)?;
+        if !trailing.is_empty() {
+            return Err(postcard::Error::DeserializeBadEncoding);
+        }
+        Ok(value)
     }
 }
 

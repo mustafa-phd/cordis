@@ -326,3 +326,60 @@ async fn bounded_write_append_and_populate_enforce_max_file_bytes() {
     let err = mem.populate("memory:", &too_big_file).unwrap_err();
     assert_eq!(err.code, FsErrorCode::Unknown);
 }
+
+#[tokio::test]
+async fn memory_fs_accepts_sync_option_as_noop() {
+    let mem = Arc::new(MemoryFs::new());
+    let fs = Fs::new();
+    let _g = fs
+        .mount("memory:", Arc::clone(&mem) as Arc<dyn FsProvider>)
+        .unwrap();
+
+    // Direct provider write with sync: true
+    let url = Url::parse("memory:///sync.txt").unwrap();
+    mem.write(
+        url.clone(),
+        bytes_stream(b"hello".to_vec()),
+        TransferOptions {
+            sync: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Append with sync: true via Fs
+    fs.append_file(
+        "memory:///sync.txt",
+        "-world",
+        WriteOptions {
+            sync: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fs.read_text("memory:///sync.txt", None).await.unwrap(),
+        "hello-world"
+    );
+
+    // Atomic write with sync: true via Fs
+    fs.write_file(
+        "memory:///atomic-sync.txt",
+        "snapshot",
+        WriteOptions {
+            atomic: true,
+            sync: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fs.read_text("memory:///atomic-sync.txt", None)
+            .await
+            .unwrap(),
+        "snapshot"
+    );
+}

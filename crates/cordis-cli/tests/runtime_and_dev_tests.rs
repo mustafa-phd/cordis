@@ -394,3 +394,191 @@ async fn run_dev_reports_initial_build_failures_and_manages_hmr_server_lifecycle
     let _ = tx2.send(());
     assert_eq!(handle2.await.unwrap().expect("clean no-hmr shutdown"), 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_runtime_watch_reloads_std_env_with_update_removal_and_rollback() {
+    let dir = TempDir::new("watch-std-env");
+    let cfg_path = dir.path().join("cordis.yml");
+    let env_path = dir.path().join(".env");
+
+    std::fs::write(
+        &env_path,
+        "APP_SECRET=initial-secret\nPROC_OVERRIDE=from-file\n",
+    )
+    .unwrap();
+    // Note: no `${VAR}` interpolation in cordis.yml so Include does not recreate the
+    // `@cordisjs/env` fiber; `std:env` must refresh via `EnvReloadRegistry`.
+    std::fs::write(&cfg_path, "- id: env-svc\n  name: \"@cordisjs/env\"\n").unwrap();
+
+    let mut cfg = base_worker_config(cfg_path.clone());
+    cfg.watch = true;
+    let svc = build_logger(&cfg).unwrap();
+    let mut penv = BTreeMap::new();
+    penv.insert("PROC_OVERRIDE".into(), "from-process".into());
+
+    let rt = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv))
+        .await
+        .expect("boot watch runtime");
+
+    let get_std_env = |r: &NativeRuntime| {
+        r.ctx()
+            .get_named::<cordis_env::LoadedEnv>("std:env")
+            .or_else(|| {
+                r.include()
+                    .children()
+                    .into_iter()
+                    .find_map(|(_, f)| f.ctx().get_named::<cordis_env::LoadedEnv>("std:env"))
+            })
+            .expect("@cordisjs/env should provide std:env")
+    };
+
+    let initial = get_std_env(&rt);
+    assert_eq!(initial.env.get("APP_SECRET"), Some("initial-secret"));
+    assert_eq!(
+        initial.env.get("PROC_OVERRIDE"),
+        Some("from-process"),
+        "process env must take precedence over .env"
+    );
+
+    // 1. Update key in .env -> std:env reflects new value while process env still wins.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    std::fs::write(
+        &env_path,
+        "APP_SECRET=updated-secret\nPROC_OVERRIDE=from-file-v2\n",
+    )
+    .unwrap();
+
+    let updated = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if get_std_env(&rt).env.get("APP_SECRET") == Some("updated-secret") {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(updated, "expected std:env to reflect updated .env key");
+    assert_eq!(
+        get_std_env(&rt).env.get("PROC_OVERRIDE"),
+        Some("from-process")
+    );
+
+    // 2. Remove APP_SECRET from .env and add ADDED_KEY -> std:env clears removed key.
+    std::fs::write(&env_path, "ADDED_KEY=fresh-val\n").unwrap();
+    let removed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let cur = get_std_env(&rt);
+            if cur.env.get("ADDED_KEY") == Some("fresh-val") && cur.env.get("APP_SECRET").is_none()
+            {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        removed,
+        "expected std:env to clear removed .env key and expose added key"
+    );
+
+    // 3. Rollback on unreadable/invalid UTF-8 .env -> std:env preserves prior valid LoadedEnv.
+    std::fs::write(&env_path, [0xff_u8, 0xfe_u8, 0x00_u8]).unwrap();
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let after_bad_env = get_std_env(&rt);
+    assert_eq!(
+        after_bad_env.env.get("ADDED_KEY"),
+        Some("fresh-val"),
+        "invalid .env bytes must preserve prior std:env"
+    );
+
+    // 4. Rollback when include.refresh_with_env fails (malformed YAML) -> std:env skipped.
+    std::fs::write(&cfg_path, ":::malformed: [yaml\n").unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    std::fs::write(&env_path, "ADDED_KEY=after-bad-yaml\n").unwrap();
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let after_bad_yaml = get_std_env(&rt);
+    assert_eq!(
+        after_bad_yaml.env.get("ADDED_KEY"),
+        Some("fresh-val"),
+        "failed include.refresh_with_env must preserve prior std:env"
+    );
+
+    rt.shutdown(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_runtime_watch_confines_env_watchers_to_config_dir() {
+    let parent = TempDir::new("watch-confine");
+    let config_dir = parent.path().join("app");
+    let outside_dir = parent.path().join("outside");
+    let nested_dir = config_dir.join("secrets");
+    std::fs::create_dir_all(&nested_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    let cfg_path = config_dir.join("cordis.yml");
+    std::fs::write(&cfg_path, "[]\n").unwrap();
+
+    let abs_outside = outside_dir.join("abs.env");
+    let parent_outside = outside_dir.join("parent.env");
+    let sym_outside = outside_dir.join("sym.env");
+    let valid_nested = nested_dir.join("custom.env");
+    std::fs::write(&abs_outside, "ABS=1\n").unwrap();
+    std::fs::write(&parent_outside, "PARENT=1\n").unwrap();
+    std::fs::write(&sym_outside, "SYM=1\n").unwrap();
+    std::fs::write(&valid_nested, "NESTED=1\n").unwrap();
+
+    let mut env_files = vec![
+        abs_outside.to_string_lossy().into_owned(),
+        "../outside/parent.env".to_string(),
+        "bad\0.env".to_string(),
+        "secrets/custom.env".to_string(),
+    ];
+
+    #[cfg(unix)]
+    {
+        let link_dir = config_dir.join("escape_link");
+        std::os::unix::fs::symlink(&outside_dir, &link_dir).unwrap();
+        env_files.push("escape_link/sym.env".to_string());
+    }
+
+    let log_path = parent.path().join("confinement.log");
+    let mut cfg = base_worker_config(cfg_path);
+    cfg.watch = true;
+    cfg.log_file = Some(log_path.to_string_lossy().into_owned());
+    cfg.env = EnvLoadOptions {
+        mode: None,
+        env_files,
+        no_env: false,
+    };
+
+    let svc = build_logger(&cfg).unwrap();
+    let penv = BTreeMap::new();
+    let rt = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv))
+        .await
+        .expect("boot watch runtime with mixed env candidates");
+
+    let expected_nested = std::fs::canonicalize(&nested_dir)
+        .unwrap()
+        .join("custom.env");
+    assert_eq!(
+        rt.watched_env_paths(),
+        std::slice::from_ref(&expected_nested),
+        "only confined relative .env paths inside config_dir may be watched"
+    );
+    assert_eq!(
+        rt.env_watch_count(),
+        1,
+        "only one OS watcher (for config_dir/secrets) should be registered"
+    );
+
+    svc.flush();
+    let log_content = std::fs::read_to_string(&log_path).expect("log file written");
+    assert!(
+        log_content.contains("skipping .env watcher candidate"),
+        "expected logger.warn for skipped escaping candidates, got:\n{log_content}"
+    );
+
+    rt.shutdown(None).await;
+}

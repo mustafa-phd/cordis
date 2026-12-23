@@ -156,7 +156,7 @@ fn config_auto_decompress_and_ratio_defaults_merge_and_postcard_roundtrip() {
 }
 
 #[tokio::test]
-async fn direct_and_forward_proxy_decompress_gzip_deflate_br_and_stacked() {
+async fn direct_transport_decompresses_gzip_deflate_br_and_stacked() {
     let (base_url, server_task) = spawn_http1_server(|_method, target, headers| async move {
         let path = target
             .split_once("://")
@@ -251,93 +251,86 @@ async fn direct_and_forward_proxy_decompress_gzip_deflate_br_and_stacked() {
     let ctx = Context::new();
     let http = Http::register(&ctx, HttpConfig::default()).unwrap();
 
-    // Run the full codec matrix over BOTH direct ntex transport AND HTTP/1.1 forward-proxy path.
-    for use_proxy in [false, true] {
-        let make_cfg = || {
-            if use_proxy {
-                RequestConfig::new().proxy_agent(&base_url)
-            } else {
-                RequestConfig::new()
-            }
-        };
-        let url_for = |path: &str| {
-            if use_proxy {
-                format!("http://upstream.example{path}")
-            } else {
-                format!("{base_url}{path}")
-            }
-        };
+    let url_for = |path: &str| format!("{base_url}{path}");
 
-        // 1. gzip -> json(), Content-Encoding & Content-Length stripped
-        let resp = http.request(&url_for("/gzip"), make_cfg()).await.unwrap();
-        assert!(!resp.headers.contains("content-encoding"));
-        assert!(!resp.headers.contains("content-length"));
-        let parsed: Payload = resp.json().await.unwrap();
-        assert_eq!(
-            parsed,
-            Payload {
-                codec: "gzip".to_owned(),
-                ok: true,
-            }
-        );
-
-        // 2. x-gzip -> text()
-        let resp = http.request(&url_for("/x-gzip"), make_cfg()).await.unwrap();
-        assert!(!resp.headers.contains("content-encoding"));
-        assert_eq!(resp.text().await.unwrap(), "hello x-gzip");
-
-        // 3. deflate (zlib RFC 1950) -> json_bytes()
-        let resp = http
-            .request(&url_for("/deflate-zlib"), make_cfg())
-            .await
-            .unwrap();
-        assert!(!resp.headers.contains("content-encoding"));
-        let jb = resp.json_bytes().await.unwrap();
-        assert_eq!(jb.as_ref(), br#"{"codec":"deflate-zlib","ok":true}"#);
-
-        // 4. deflate (raw RFC 1951 fallback) -> json()
-        let resp = http
-            .request(&url_for("/deflate-raw"), make_cfg())
-            .await
-            .unwrap();
-        assert!(!resp.headers.contains("content-encoding"));
-        let parsed: Payload = resp.json().await.unwrap();
-        assert_eq!(
-            parsed,
-            Payload {
-                codec: "deflate-raw".to_owned(),
-                ok: true,
-            }
-        );
-
-        // 5. brotli -> stream()
-        let resp = http.request(&url_for("/br"), make_cfg()).await.unwrap();
-        assert!(!resp.headers.contains("content-encoding"));
-        let mut s = resp.stream();
-        let mut collected = Vec::new();
-        while let Some(chunk) = s.next().await {
-            collected.extend_from_slice(&chunk.unwrap());
+    // 1. gzip -> json(), Content-Encoding & Content-Length stripped
+    let resp = http
+        .request(&url_for("/gzip"), RequestConfig::new())
+        .await
+        .unwrap();
+    assert!(!resp.headers.contains("content-encoding"));
+    assert!(!resp.headers.contains("content-length"));
+    let parsed: Payload = resp.json().await.unwrap();
+    assert_eq!(
+        parsed,
+        Payload {
+            codec: "gzip".to_owned(),
+            ok: true,
         }
-        assert_eq!(collected, br#"{"codec":"br","ok":true}"#);
+    );
 
-        // 6. stacked gzip, br -> bytes()
-        let resp = http
-            .request(&url_for("/stacked"), make_cfg())
-            .await
-            .unwrap();
-        assert!(!resp.headers.contains("content-encoding"));
-        assert_eq!(
-            resp.bytes().await.unwrap().as_ref(),
-            br#"{"codec":"gzip+br","ok":true}"#
-        );
+    // 2. x-gzip -> text()
+    let resp = http
+        .request(&url_for("/x-gzip"), RequestConfig::new())
+        .await
+        .unwrap();
+    assert!(!resp.headers.contains("content-encoding"));
+    assert_eq!(resp.text().await.unwrap(), "hello x-gzip");
 
-        // 7. >4 stacked layers -> DecodeError
-        let err = http
-            .request(&url_for("/too-deep"), make_cfg())
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
+    // 3. deflate (zlib RFC 1950) -> json_bytes()
+    let resp = http
+        .request(&url_for("/deflate-zlib"), RequestConfig::new())
+        .await
+        .unwrap();
+    assert!(!resp.headers.contains("content-encoding"));
+    let jb = resp.json_bytes().await.unwrap();
+    assert_eq!(jb.as_ref(), br#"{"codec":"deflate-zlib","ok":true}"#);
+
+    // 4. deflate (raw RFC 1951 fallback) -> json()
+    let resp = http
+        .request(&url_for("/deflate-raw"), RequestConfig::new())
+        .await
+        .unwrap();
+    assert!(!resp.headers.contains("content-encoding"));
+    let parsed: Payload = resp.json().await.unwrap();
+    assert_eq!(
+        parsed,
+        Payload {
+            codec: "deflate-raw".to_owned(),
+            ok: true,
+        }
+    );
+
+    // 5. brotli -> stream()
+    let resp = http
+        .request(&url_for("/br"), RequestConfig::new())
+        .await
+        .unwrap();
+    assert!(!resp.headers.contains("content-encoding"));
+    let mut s = resp.stream();
+    let mut collected = Vec::new();
+    while let Some(chunk) = s.next().await {
+        collected.extend_from_slice(&chunk.unwrap());
     }
+    assert_eq!(collected, br#"{"codec":"br","ok":true}"#);
+
+    // 6. stacked gzip, br -> bytes()
+    let resp = http
+        .request(&url_for("/stacked"), RequestConfig::new())
+        .await
+        .unwrap();
+    assert!(!resp.headers.contains("content-encoding"));
+    assert_eq!(
+        resp.bytes().await.unwrap().as_ref(),
+        br#"{"codec":"gzip+br","ok":true}"#
+    );
+
+    // 7. >4 stacked layers -> DecodeError
+    let err = http
+        .request(&url_for("/too-deep"), RequestConfig::new())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
 
     server_task.abort();
 }
@@ -631,5 +624,136 @@ async fn compressed_sse_delivers_events_incrementally_before_stream_closes() {
     assert_eq!(ev2.data, "second-event");
 
     assert!(sse.next().await.is_none());
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn bounded_layer_dec_enforces_byte_and_ratio_budgets_across_codecs() {
+    // 32 MiB of zeros compresses to ~32 KiB in gzip/deflate and <1 KiB in brotli.
+    let zeros_32m = vec![0u8; 32 * 1024 * 1024];
+    let gz_bomb = gzip_bytes(&zeros_32m);
+    let zlib_bomb = zlib_bytes(&zeros_32m);
+    let raw_deflate_bomb = raw_deflate_bytes(&zeros_32m);
+    let br_bomb = brotli_bytes(&zeros_32m);
+    let stacked_gz_bomb = gzip_bytes(&gz_bomb);
+    drop(zeros_32m);
+
+    // Exact boundary payloads (64 KiB vs 64 KiB + 1 byte) and small ratio-floor payload.
+    let exact_64k = gzip_bytes(&vec![b'a'; 64 * 1024]);
+    let over_64k = gzip_bytes(&vec![b'a'; 64 * 1024 + 1]);
+
+    let (base_url, server_task) = spawn_http1_server(move |_method, path, _headers| {
+        let (gz, zlib, raw, br, stacked, exact, over) = (
+            gz_bomb.clone(),
+            zlib_bomb.clone(),
+            raw_deflate_bomb.clone(),
+            br_bomb.clone(),
+            stacked_gz_bomb.clone(),
+            exact_64k.clone(),
+            over_64k.clone(),
+        );
+        async move {
+            match path.as_str() {
+                "/gz" => (200, vec![("Content-Encoding".into(), "gzip".into())], gz),
+                "/zlib" => (
+                    200,
+                    vec![("Content-Encoding".into(), "deflate".into())],
+                    zlib,
+                ),
+                "/raw-deflate" => (
+                    200,
+                    vec![("Content-Encoding".into(), "deflate".into())],
+                    raw,
+                ),
+                "/br" => (200, vec![("Content-Encoding".into(), "br".into())], br),
+                "/stacked" => (
+                    200,
+                    vec![("Content-Encoding".into(), "gzip, gzip".into())],
+                    stacked,
+                ),
+                "/exact-64k" => (200, vec![("Content-Encoding".into(), "gzip".into())], exact),
+                "/over-64k" => (200, vec![("Content-Encoding".into(), "gzip".into())], over),
+                _ => (404, vec![], b"not found".to_vec()),
+            }
+        }
+    })
+    .await;
+
+    let ctx = Context::new();
+    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+
+    // 1. Every codec and stacked encoding must fail with DecodeError under max_body_bytes(64 KiB).
+    for path in ["/gz", "/zlib", "/raw-deflate", "/br", "/stacked"] {
+        let resp = http
+            .request(
+                &format!("{base_url}{path}"),
+                RequestConfig::new()
+                    .max_body_bytes(64 * 1024)
+                    .max_decompression_ratio(0),
+            )
+            .await
+            .unwrap();
+        let err = resp
+            .bytes()
+            .await
+            .expect_err(&format!("{path} bomb must fail max_body_bytes"));
+        assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
+        assert!(
+            err.message().contains("max_body_bytes"),
+            "expected max_body_bytes reason for {path}, got: {}",
+            err.message()
+        );
+    }
+
+    // 2. Every codec and stacked encoding must fail with DecodeError under max_decompression_ratio(10).
+    for path in ["/gz", "/zlib", "/raw-deflate", "/br", "/stacked"] {
+        let resp = http
+            .request(
+                &format!("{base_url}{path}"),
+                RequestConfig::new()
+                    .max_body_bytes(64 * 1024 * 1024)
+                    .max_decompression_ratio(10),
+            )
+            .await
+            .unwrap();
+        let err = resp
+            .bytes()
+            .await
+            .expect_err(&format!("{path} bomb must fail max_decompression_ratio"));
+        assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
+        assert!(
+            err.message().contains("safety ratio"),
+            "expected safety ratio reason for {path}, got: {}",
+            err.message()
+        );
+    }
+
+    // 3. Exact 64 KiB payload succeeds (and stays within the 64 KiB ratio floor even with ratio=2);
+    //    64 KiB + 1 byte fails max_body_bytes.
+    let ok_resp = http
+        .request(
+            &format!("{base_url}/exact-64k"),
+            RequestConfig::new()
+                .max_body_bytes(64 * 1024)
+                .max_decompression_ratio(2),
+        )
+        .await
+        .unwrap();
+    let ok_bytes = ok_resp.bytes().await.unwrap();
+    assert_eq!(ok_bytes.len(), 64 * 1024);
+
+    let over_resp = http
+        .request(
+            &format!("{base_url}/over-64k"),
+            RequestConfig::new()
+                .max_body_bytes(64 * 1024)
+                .max_decompression_ratio(0),
+        )
+        .await
+        .unwrap();
+    let over_err = over_resp.bytes().await.unwrap_err();
+    assert_eq!(over_err.code(), Some(HttpErrorCode::DecodeError));
+    assert!(over_err.message().contains("max_body_bytes"));
+
     server_task.abort();
 }

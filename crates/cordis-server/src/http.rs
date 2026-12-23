@@ -1,166 +1,730 @@
-//! Consolidated HTTP utilities, content negotiation, cookies, SSE, and dynamic compression.
+//! HTTP utilities, `body`, `accept`, `cookie`, `sse`, and `compression`.
 
-use std::borrow::Cow;
+use crate::protocol::{BodyLimit, HttpError, ServerError};
+use crate::route::RouteParams;
+use bytes::Bytes;
+use cordis_core::lock::lock;
+use futures_util::{Stream, StreamExt, stream};
+use serde::{Serialize, de::DeserializeOwned};
+#[cfg(not(target_arch = "wasm32"))]
+use sse::{SSE_CONTENT_TYPE, SseEvent};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    pin::Pin,
+    sync::{Arc, Mutex, OnceLock},
+};
 
-use crate::body::Headers;
-
+type Res<T> = Result<T, ServerError>;
 pub type JsonValue = serde_json::Value;
+pub type BoxByteStream = Pin<Box<dyn Stream<Item = Res<Bytes>> + Send>>;
 
-pub fn sanitize_header_value(value: &str) -> Cow<'_, str> {
-    if !value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
-        return Cow::Borrowed(value);
+pub mod body {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) use super::IncomingBody;
+    pub use super::{
+        BoxByteStream, FinalizedBody, FormData, Headers, HttpResponseData, MultipartLimits,
+        Request, Response, UploadedFile, parse_form_data,
+    };
+}
+
+fn herr(s: u16, m: &str) -> ServerError {
+    HttpError::new(s, Some(m)).into()
+}
+
+pub fn sanitize_header_value(v: &str) -> Cow<'_, str> {
+    if !v.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+        return Cow::Borrowed(v);
     }
     Cow::Owned(
-        value
-            .chars()
+        v.chars()
             .filter(|&c| !matches!(c, '\x00'..='\x08' | '\x0A'..='\x1F' | '\x7F'))
             .collect(),
     )
 }
 
-pub fn decode_percent_lenient(input: &str) -> String {
-    if !input.as_bytes().contains(&b'%') {
-        return input.to_owned();
+pub fn decode_percent_lenient(s: &str) -> String {
+    if !s.as_bytes().contains(&b'%') {
+        return s.to_owned();
     }
-    let (b, mut out, mut i) = (input.as_bytes(), Vec::with_capacity(input.len()), 0);
+    let (b, mut out, mut i, hx) = (
+        s.as_bytes(),
+        Vec::with_capacity(s.len()),
+        0,
+        cordis_core::hex_nibble,
+    );
     while i < b.len() {
         if b[i] == b'%'
             && i + 2 < b.len()
-            && let (Some(hi), Some(lo)) = (
-                cordis_core::hex_nibble(b[i + 1]),
-                cordis_core::hex_nibble(b[i + 2]),
-            )
+            && let (Some(h), Some(l)) = (hx(b[i + 1]), hx(b[i + 2]))
         {
-            out.push((hi << 4) | lo);
+            out.push((h << 4) | l);
             i += 3;
         } else {
             out.push(b[i]);
             i += 1;
         }
     }
-    String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
+    String::from_utf8(out).unwrap_or_else(|_| s.to_owned())
 }
 
-pub fn format_http_date(unix_secs: u64) -> Option<String> {
+pub fn format_http_date(s: u64) -> Option<String> {
     const WD: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const MO: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    let (days, rem) = (
-        i64::try_from(unix_secs / 86_400).ok()?,
-        (unix_secs % 86_400) as u32,
-    );
+    let (days, rem) = (i64::try_from(s / 86_400).ok()?, (s % 86_400) as u32);
     let z = days.checked_add(719_468)?;
     let era = z.div_euclid(146_097);
     let doe = (z - era * 146_097) as u64;
     let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
-    let (day, month) = (
+    let (d, m) = (
         (doy - (153 * mp + 2) / 5 + 1) as u8,
         if mp < 10 { mp + 3 } else { mp - 9 } as usize,
     );
-    let year = (yoe as i64) + era * 400 + i64::from(month <= 2);
-    (0..=9999).contains(&year).then(|| {
+    let y = (yoe as i64) + era * 400 + i64::from(m <= 2);
+    let (wd, mo) = (WD[(days + 4).rem_euclid(7) as usize], MO[m - 1]);
+    (0..=9999).contains(&y).then(|| {
         format!(
-            "{}, {day:02} {} {year:04} {:02}:{:02}:{:02} GMT",
-            WD[(days + 4).rem_euclid(7) as usize],
-            MO[month - 1],
-            rem / 3_600,
-            (rem % 3_600) / 60,
+            "{wd}, {d:02} {mo} {y:04} {:02}:{:02}:{:02} GMT",
+            rem / 3600,
+            (rem % 3600) / 60,
             rem % 60
         )
     })
 }
 
-pub fn is_fresh(req_headers: &Headers, etag: Option<&str>, mtime_ms: Option<i64>) -> bool {
-    if let Some(inm) = req_headers.get("if-none-match") {
-        let t = inm.trim();
-        fn strip(s: &str) -> &str {
-            s.trim().strip_prefix("W/").unwrap_or(s.trim())
-        }
-        return t == "*"
-            || etag.is_some_and(|e| {
-                let target = strip(e);
-                t.split(',').any(|x| strip(x) == target)
-            });
+pub fn is_fresh(h: &Headers, etag: Option<&str>, mtime_ms: Option<i64>) -> bool {
+    fn strip(s: &str) -> &str {
+        s.trim().strip_prefix("W/").unwrap_or(s.trim())
     }
-    matches!(
-        (req_headers.get("if-modified-since"), mtime_ms.filter(|&m| m >= 0).and_then(|m| format_http_date((m / 1000) as u64))),
-        (Some(ims), Some(cur)) if ims.trim() == cur
-    )
+    if let Some(inm) = h.get("if-none-match") {
+        let t = inm.trim();
+        return t == "*" || etag.is_some_and(|e| t.split(',').any(|x| strip(x) == strip(e)));
+    }
+    let cur = mtime_ms
+        .filter(|&m| m >= 0)
+        .and_then(|m| format_http_date((m / 1000) as u64));
+    matches!((h.get("if-modified-since"), cur), (Some(i), Some(c)) if i.trim() == c)
 }
 
-pub fn to_json_vec<T: serde::Serialize>(v: &T) -> Result<Vec<u8>, String> {
+pub fn to_json_vec<T: Serialize>(v: &T) -> Result<Vec<u8>, String> {
     serde_json::to_vec(v).map_err(|e| e.to_string())
 }
-pub fn from_json_slice<T: serde::de::DeserializeOwned>(b: &[u8]) -> Result<T, String> {
+pub fn from_json_slice<T: DeserializeOwned>(b: &[u8]) -> Result<T, String> {
     serde_json::from_slice(b).map_err(|e| e.to_string())
 }
 
-pub mod accept {
-    fn parse_q(params: &str) -> Option<f32> {
-        for (k, v) in params.split(';').filter_map(|p| p.trim().split_once('=')) {
-            if k.trim().eq_ignore_ascii_case("q") {
-                let q: f32 = v.trim().parse().ok()?;
-                return (q.is_finite() && (0.0..=1.0).contains(&q)).then_some(q);
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Headers {
+    entries: Vec<(String, String)>,
+}
+impl Headers {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn set(&mut self, k: impl AsRef<str>, v: impl Into<String>) {
+        let k = k.as_ref().to_ascii_lowercase();
+        self.delete(&k);
+        self.entries.push((k, v.into()));
+    }
+    pub fn append(&mut self, k: impl AsRef<str>, v: impl Into<String>) {
+        self.entries
+            .push((k.as_ref().to_ascii_lowercase(), v.into()));
+    }
+    pub fn delete(&mut self, k: &str) {
+        self.entries.retain(|(n, _)| !n.eq_ignore_ascii_case(k));
+    }
+    pub fn get(&self, k: &str) -> Option<String> {
+        let v = self.get_all(k);
+        (!v.is_empty()).then(|| v.join(", "))
+    }
+    pub fn get_all(&self, k: &str) -> Vec<&str> {
+        self.entries
+            .iter()
+            .filter(|(n, _)| n.eq_ignore_ascii_case(k))
+            .map(|x| x.1.as_str())
+            .collect()
+    }
+    pub fn has(&self, k: &str) -> bool {
+        self.entries.iter().any(|(n, _)| n.eq_ignore_ascii_case(k))
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.entries.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+}
+
+pub(crate) enum IncomingBody {
+    Empty,
+    Buffered(Bytes),
+    #[cfg(not(target_arch = "wasm32"))]
+    Lazy(Box<dyn FnOnce() -> BoxByteStream + Send + 'static>),
+    Consumed,
+}
+
+pub enum FinalizedBody {
+    Empty,
+    Head {
+        content_length: Option<u64>,
+    },
+    Bytes(Bytes),
+    Stream {
+        stream: Mutex<BoxByteStream>,
+        content_length: Option<u64>,
+    },
+}
+impl FinalizedBody {
+    fn from_bytes(b: Bytes) -> Self {
+        if b.is_empty() {
+            Self::Empty
+        } else {
+            Self::Bytes(b)
+        }
+    }
+}
+
+pub struct HttpResponseData {
+    pub status: u16,
+    pub status_text: Option<String>,
+    pub headers: Headers,
+    pub body: FinalizedBody,
+    pub force_close: bool,
+}
+impl HttpResponseData {
+    pub fn new(status: u16, body: impl Into<Bytes>) -> Self {
+        let body = FinalizedBody::from_bytes(body.into());
+        Self {
+            status,
+            status_text: None,
+            headers: Headers::new(),
+            body,
+            force_close: false,
+        }
+    }
+    pub fn text(status: u16, text: impl Into<String>) -> Self {
+        Self::new(status, text.into().into_bytes())
+            .with_header("content-type", "text/plain; charset=utf-8")
+    }
+    pub fn with_header(mut self, k: impl AsRef<str>, v: impl Into<String>) -> Self {
+        self.headers.set(k, v);
+        self
+    }
+}
+
+struct RequestInner {
+    method: String,
+    url: String,
+    path: String,
+    query: Vec<(String, String)>,
+    headers: Headers,
+    body: Mutex<IncomingBody>,
+    body_limit: Mutex<BodyLimit>,
+    remote_addr: Option<String>,
+    cookies: OnceLock<HashMap<String, String>>,
+}
+
+#[derive(Clone)]
+pub struct Request {
+    inner: Arc<RequestInner>,
+    params: Arc<RouteParams>,
+}
+impl Request {
+    pub fn new(
+        m: impl Into<String>,
+        u: impl Into<String>,
+        h: Headers,
+        b: Option<Vec<u8>>,
+        lim: BodyLimit,
+    ) -> Self {
+        let inc = b
+            .filter(|x| !x.is_empty())
+            .map_or(IncomingBody::Empty, |x| IncomingBody::Buffered(x.into()));
+        Self::from_incoming(m, u, h, inc, lim)
+    }
+    pub(crate) fn from_incoming(
+        m: impl Into<String>,
+        u: impl Into<String>,
+        h: Headers,
+        body: IncomingBody,
+        lim: BodyLimit,
+    ) -> Self {
+        let url = u.into();
+        let (path, query) = match url.split_once('?') {
+            Some((p, q)) => (
+                p.to_owned(),
+                url::form_urlencoded::parse(q.as_bytes())
+                    .into_owned()
+                    .collect(),
+            ),
+            None => (url.clone(), Vec::new()),
+        };
+        let inner = RequestInner {
+            method: m.into().to_ascii_uppercase(),
+            url,
+            path,
+            query,
+            headers: h,
+            body: Mutex::new(body),
+            body_limit: Mutex::new(lim),
+            remote_addr: None,
+            cookies: OnceLock::new(),
+        };
+        Self {
+            inner: Arc::new(inner),
+            params: Arc::default(),
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn with_remote_addr(mut self, addr: String) -> Self {
+        if let Some(i) = Arc::get_mut(&mut self.inner) {
+            i.remote_addr = Some(addr);
+        }
+        self
+    }
+    pub fn method(&self) -> &str {
+        &self.inner.method
+    }
+    pub fn url(&self) -> &str {
+        &self.inner.url
+    }
+    pub fn path(&self) -> &str {
+        &self.inner.path
+    }
+    pub fn query(&self) -> &[(String, String)] {
+        &self.inner.query
+    }
+    pub fn remote_addr(&self) -> Option<&str> {
+        self.inner.remote_addr.as_deref()
+    }
+    pub fn headers(&self) -> Headers {
+        self.inner.headers.clone()
+    }
+    pub fn header(&self, k: &str) -> Option<String> {
+        self.inner.headers.get(k)
+    }
+    pub fn params(&self) -> &RouteParams {
+        &self.params
+    }
+    pub fn param(&self, k: &str) -> Option<String> {
+        self.params.get(k).map(str::to_owned)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn with_params(&self, p: RouteParams) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            params: Arc::new(p),
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_body_limit(&self, lim: BodyLimit) {
+        *lock(&self.inner.body_limit) = lim;
+    }
+    pub fn cookies(&self) -> &HashMap<String, String> {
+        self.inner.cookies.get_or_init(|| {
+            let mut m = HashMap::new();
+            for v in self.inner.headers.get_all("cookie") {
+                cookie::parse_cookie_header_into(v, &mut m);
+            }
+            m
+        })
+    }
+    pub async fn stream(&self) -> Res<BoxByteStream> {
+        let lim = match *lock(&self.inner.body_limit) {
+            BodyLimit::Bytes(n) if n > 0 => Some(n),
+            _ => None,
+        };
+        let big = || {
+            HttpError::new(413, Some("Payload Too Large"))
+                .with_code("PAYLOAD_TOO_LARGE")
+                .into()
+        };
+        match std::mem::replace(&mut *lock(&self.inner.body), IncomingBody::Consumed) {
+            IncomingBody::Empty => Ok(Box::pin(stream::empty())),
+            IncomingBody::Buffered(b) if lim.is_some_and(|m| b.len() > m) => Err(big()),
+            IncomingBody::Buffered(b) => Ok(Box::pin(stream::once(async move { Ok(b) }))),
+            #[cfg(not(target_arch = "wasm32"))]
+            IncomingBody::Lazy(f) => {
+                let s = f();
+                let Some(max) = lim else { return Ok(s) };
+                Ok(Box::pin(stream::unfold(
+                    (Some(s), 0usize),
+                    move |(s, mut seen)| async move {
+                        let mut s = s?;
+                        match s.next().await? {
+                            Ok(c) if seen.saturating_add(c.len()) > max => {
+                                Some((Err(big()), (None, seen)))
+                            }
+                            Ok(c) => {
+                                seen += c.len();
+                                Some((Ok(c), (Some(s), seen)))
+                            }
+                            Err(e) => Some((Err(e), (None, seen))),
+                        }
+                    },
+                )))
+            }
+            IncomingBody::Consumed => Err(ServerError::internal("request body already consumed")),
+        }
+    }
+    pub async fn bytes(&self) -> Res<Vec<u8>> {
+        let (mut s, mut out) = (self.stream().await?, Vec::new());
+        while let Some(c) = s.next().await {
+            out.extend_from_slice(&c?);
+        }
+        Ok(out)
+    }
+    pub async fn text(&self) -> Res<String> {
+        String::from_utf8(self.bytes().await?)
+            .map_err(|e| herr(400, &format!("invalid UTF-8: {e}")))
+    }
+    pub async fn json<T: DeserializeOwned>(&self) -> Res<T> {
+        from_json_slice(&self.bytes().await?).map_err(|e| {
+            HttpError::new(400, Some(e))
+                .with_code("INVALID_JSON")
+                .into()
+        })
+    }
+    pub async fn form(&self) -> Res<Vec<(String, String)>> {
+        let ct = self.header("content-type").unwrap_or_default();
+        let m = ct.split(';').next().unwrap_or("").trim();
+        if !m.is_empty() && !m.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
+            return Err(herr(415, "Unsupported Media Type"));
+        }
+        Ok(url::form_urlencoded::parse(&self.bytes().await?)
+            .into_owned()
+            .collect())
+    }
+    pub async fn multipart(&self, limits: MultipartLimits) -> Res<FormData> {
+        let ct = self
+            .header("content-type")
+            .ok_or_else(|| herr(415, "Unsupported Media Type"))?;
+        let mut parts = ct.split(';');
+        let ok = parts
+            .next()
+            .is_some_and(|p| p.trim().eq_ignore_ascii_case("multipart/form-data"));
+        let b = ok
+            .then(|| {
+                parts.find_map(|p| {
+                    let (k, v) = p.split_once('=')?;
+                    let v = v.trim().trim_matches('"');
+                    (k.trim().eq_ignore_ascii_case("boundary") && !v.is_empty() && v.len() <= 70)
+                        .then_some(v)
+                })
+            })
+            .flatten()
+            .ok_or_else(|| herr(415, "Unsupported Media Type"))?;
+        parse_form_data(&self.bytes().await?, b, &limits)
+    }
+}
+
+#[derive(Clone)]
+pub struct Response {
+    inner: Arc<Mutex<(HttpResponseData, bool)>>,
+}
+impl Default for Response {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl Response {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new((
+                HttpResponseData::new(200, Bytes::new()),
+                false,
+            ))),
+        }
+    }
+    pub fn status(&self, s: u16) -> &Self {
+        lock(&self.inner).0.status = s;
+        self
+    }
+    pub fn status_text(&self) -> String {
+        let g = lock(&self.inner);
+        g.0.status_text
+            .clone()
+            .unwrap_or_else(|| crate::protocol::default_status_message(g.0.status).to_owned())
+    }
+    pub fn set_header(&self, n: impl AsRef<str>, v: impl Into<String>) -> &Self {
+        lock(&self.inner).0.headers.set(n, v);
+        self
+    }
+    pub fn append_header(&self, n: impl AsRef<str>, v: impl Into<String>) -> &Self {
+        lock(&self.inner).0.headers.append(n, v);
+        self
+    }
+    pub fn is_finalized(&self) -> bool {
+        lock(&self.inner).1
+    }
+    fn set_defaults(&self, pairs: &[(&str, &str)]) {
+        let mut g = lock(&self.inner);
+        for &(k, v) in pairs {
+            if !g.0.headers.has(k) {
+                g.0.headers.set(k, v);
             }
         }
-        Some(1.0)
     }
+    fn finish(&self, body: FinalizedBody) -> &Self {
+        let mut g = lock(&self.inner);
+        (g.0.body, g.1) = (body, true);
+        self
+    }
+    pub fn bytes(&self, d: impl Into<Bytes>) -> &Self {
+        self.finish(FinalizedBody::from_bytes(d.into()))
+    }
+    pub fn text(&self, text: impl Into<String>) -> &Self {
+        self.set_defaults(&[("content-type", "text/plain; charset=utf-8")]);
+        self.bytes(text.into().into_bytes())
+    }
+    pub fn json<T: Serialize>(&self, v: &T) -> Res<&Self> {
+        let b = to_json_vec(v).map_err(ServerError::internal)?;
+        self.set_header("content-type", "application/json").bytes(b);
+        Ok(self)
+    }
+    pub fn stream(&self, s: BoxByteStream) -> &Self {
+        self.finish(FinalizedBody::Stream {
+            stream: Mutex::new(s),
+            content_length: None,
+        })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn sse<
+        S: Stream<Item = Result<SseEvent, E>> + Send + 'static,
+        E: Into<ServerError> + 'static,
+    >(
+        &self,
+        events: S,
+    ) -> &Self {
+        let s = Box::pin(events.map(|r| r.map(SseEvent::into_bytes).map_err(Into::into)));
+        self.set_header("content-type", SSE_CONTENT_TYPE)
+            .set_header("cache-control", "no-cache")
+            .stream(s)
+    }
+    fn html_headers(&self) {
+        self.set_defaults(&[
+            ("content-type", "text/html; charset=utf-8"),
+            ("x-content-type-options", "nosniff"),
+            ("cache-control", "no-store"),
+        ]);
+    }
+    pub fn set_html(&self, html: impl Into<String>) -> &Self {
+        self.html_headers();
+        self.bytes(html.into().into_bytes())
+    }
+    #[cfg(feature = "ssr")]
+    pub fn set_html_stream_with_options(
+        &self,
+        html: cordis_ssr::Html,
+        opts: cordis_ssr::RenderOptions,
+    ) -> &Self {
+        self.html_headers();
+        self.stream(cordis_ssr::into_box_byte_stream(html, opts, |e| {
+            ServerError::internal(e.to_string())
+        }))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn apply_data(&self, d: HttpResponseData) {
+        let mut g = lock(&self.inner);
+        g.0.status = d.status;
+        g.0.status_text = d.status_text.or_else(|| g.0.status_text.take());
+        for (k, v) in d.headers.iter() {
+            g.0.headers.append(k, v);
+        }
+        (g.0.body, g.1) = (d.body, true);
+    }
+    pub fn finalize(&self) -> HttpResponseData {
+        let mut g = lock(&self.inner);
+        g.1 = true;
+        let st = g.0.status;
+        std::mem::replace(&mut g.0, HttpResponseData::new(st, Bytes::new()))
+    }
+}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MultipartLimits {
+    pub max_fields: usize,
+    pub max_field_size: usize,
+    pub max_file_size: usize,
+    pub max_total_size: usize,
+}
+impl Default for MultipartLimits {
+    fn default() -> Self {
+        Self {
+            max_fields: 1_000,
+            max_field_size: 1_048_576,
+            max_file_size: 10 * 1_048_576,
+            max_total_size: 20 * 1_048_576,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadedFile {
+    pub filename: String,
+    pub content_type: Option<String>,
+    pub bytes: Vec<u8>,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FormData {
+    pub fields: Vec<(String, String)>,
+    pub files: Vec<(String, UploadedFile)>,
+}
+
+pub fn parse_form_data(body: &[u8], boundary: &str, lim: &MultipartLimits) -> Res<FormData> {
+    if body.len() > lim.max_total_size {
+        return Err(herr(413, "Payload Too Large"));
+    }
+    let delim = format!("--{boundary}");
+    let pos: Vec<_> = memchr::memmem::find_iter(body, delim.as_bytes()).collect();
+    if pos.len() < 2 {
+        return Err(herr(400, "malformed multipart body"));
+    }
+    let (mut form, mut count) = (FormData::default(), 0usize);
+    for w in pos.windows(2) {
+        let p = &body[w[0] + delim.len()..w[1]];
+        if p.starts_with(b"--") {
+            break;
+        }
+        let p = p
+            .strip_prefix(b"\r\n")
+            .or_else(|| p.strip_prefix(b"\n"))
+            .unwrap_or(p);
+        let p = p
+            .strip_suffix(b"\r\n")
+            .or_else(|| p.strip_suffix(b"\n"))
+            .unwrap_or(p);
+        let (i, n) = memchr::memmem::find(p, b"\r\n\r\n")
+            .map(|i| (i, 4))
+            .or_else(|| memchr::memmem::find(p, b"\n\n").map(|i| (i, 2)))
+            .ok_or_else(|| herr(400, "malformed multipart headers"))?;
+        let (hdr, data) = (&p[..i], &p[i + n..]);
+        count += 1;
+        if count > lim.max_fields {
+            return Err(herr(413, "Payload Too Large"));
+        }
+        let (mut name, mut fname, mut ct) = (None, None, None);
+        for (k, v) in std::str::from_utf8(hdr)
+            .unwrap_or("")
+            .lines()
+            .filter_map(|l| l.split_once(':'))
+        {
+            if k.trim().eq_ignore_ascii_case("content-disposition") {
+                for (pk, pv) in v.split(';').filter_map(|s| s.trim().split_once('=')) {
+                    let val = pv.trim().trim_matches('"').to_owned();
+                    match pk.trim().to_ascii_lowercase().as_str() {
+                        "name" => name = Some(val),
+                        "filename" => fname = Some(val),
+                        _ => {}
+                    }
+                }
+            } else if k.trim().eq_ignore_ascii_case("content-type") {
+                ct = Some(v.trim().to_owned());
+            }
+        }
+        let Some(field) = name else { continue };
+        if data.len()
+            > if fname.is_some() {
+                lim.max_file_size
+            } else {
+                lim.max_field_size
+            }
+        {
+            return Err(herr(413, "Payload Too Large"));
+        }
+        if let Some(filename) = fname {
+            form.files.push((
+                field,
+                UploadedFile {
+                    filename,
+                    content_type: ct,
+                    bytes: data.to_vec(),
+                },
+            ));
+        } else {
+            let s = String::from_utf8(data.to_vec()).map_err(|_| herr(400, "non-UTF-8 field"))?;
+            form.fields.push((field, s));
+        }
+    }
+    Ok(form)
+}
+
+pub mod accept {
+    fn parse_items(h: &str) -> Vec<(&str, f32)> {
+        h.split(',')
+            .filter_map(|item| {
+                let (k, r) = item.split_once(';').unwrap_or((item, ""));
+                let k = k.trim();
+                if k.is_empty() {
+                    return None;
+                }
+                let q = r.split(';').find_map(|p| {
+                    let (pk, pv) = p.trim().split_once('=')?;
+                    pk.trim().eq_ignore_ascii_case("q").then(|| {
+                        pv.trim()
+                            .parse::<f32>()
+                            .ok()
+                            .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+                    })
+                });
+                match q {
+                    Some(Some(v)) => Some((k, v)),
+                    Some(None) => None,
+                    None => Some((k, 1.0)),
+                }
+            })
+            .collect()
+    }
     pub fn negotiate_accept<'a>(header: Option<&str>, types: &'a [&'a str]) -> Option<&'a str> {
         let first = *types.first()?;
         let Some(h) = header.map(str::trim).filter(|s| !s.is_empty()) else {
             return Some(first);
         };
-        let specs: Vec<_> = h
-            .split(',')
-            .filter_map(|i| {
-                let (m, r) = i.split_once(';').unwrap_or((i, ""));
-                let (t, s) = m.trim().split_once('/')?;
-                Some((t.trim(), s.trim(), parse_q(r)?))
-            })
+        let specs: Vec<_> = parse_items(h)
+            .into_iter()
+            .filter_map(|(m, q)| m.split_once('/').map(|(t, s)| (t.trim(), s.trim(), q)))
             .collect();
-        types
-            .iter()
-            .filter_map(|&c| {
-                let (ct, cs) = c.split_once('/')?;
-                let (q, s) = specs
-                    .iter()
-                    .filter(|&&(t, s, _)| {
-                        (t == "*" || t.eq_ignore_ascii_case(ct))
-                            && (s == "*" || s.eq_ignore_ascii_case(cs))
-                    })
-                    .map(|&(t, s, q)| (q, (u8::from(t != "*") << 1) | u8::from(s != "*")))
-                    .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.total_cmp(&b.0)))?;
-                (q > 0.0).then_some((q, s, c))
-            })
-            .max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
-            .map(|x| x.2)
+        let mut best: Option<(f32, u8, &'a str)> = None;
+        for &c in types {
+            let Some((ct, cs)) = c.split_once('/') else {
+                continue;
+            };
+            let m = specs
+                .iter()
+                .filter(|&&(t, s, _)| {
+                    (t == "*" || t.eq_ignore_ascii_case(ct))
+                        && (s == "*" || s.eq_ignore_ascii_case(cs))
+                })
+                .map(|&(t, s, q)| (q, (u8::from(t != "*") << 1) | u8::from(s != "*")))
+                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.total_cmp(&b.0)));
+            if let Some((q, sp)) = m
+                && q > 0.0
+                && best.is_none_or(|b| q > b.0 || (q == b.0 && sp > b.1))
+            {
+                best = Some((q, sp, c));
+            }
+        }
+        best.map(|x| x.2)
     }
-
     pub fn negotiate_encodings<'a>(
         header: Option<&str>,
         encodings: &'a [&'a str],
     ) -> Option<&'a str> {
-        fn norm(s: &str) -> &str {
-            if s.eq_ignore_ascii_case("x-gzip") {
+        let eq = |a: &str, b: &str| {
+            let a = if a.eq_ignore_ascii_case("x-gzip") {
                 "gzip"
             } else {
-                s
-            }
-        }
-        let specs: Vec<_> = header?
-            .split(',')
-            .filter_map(|i| {
-                let (c, r) = i.split_once(';').unwrap_or((i, ""));
-                let c = c.trim();
-                (!c.is_empty())
-                    .then(|| parse_q(r).map(|q| (norm(c), q)))
-                    .flatten()
-            })
-            .collect();
+                a
+            };
+            let b = if b.eq_ignore_ascii_case("x-gzip") {
+                "gzip"
+            } else {
+                b
+            };
+            a.eq_ignore_ascii_case(b)
+        };
+        let specs = parse_items(header?);
         let wc = specs
             .iter()
             .filter_map(|&(c, q)| (c == "*").then_some(q))
@@ -168,24 +732,26 @@ pub mod accept {
             .unwrap_or(0.0);
         encodings
             .iter()
-            .filter_map(|&c| {
+            .copied()
+            .filter_map(|c| {
                 let q = specs
                     .iter()
-                    .filter_map(|&(k, q)| k.eq_ignore_ascii_case(norm(c)).then_some(q))
+                    .filter_map(|&(k, q)| eq(k, c).then_some(q))
                     .reduce(f32::max)
                     .unwrap_or(wc);
                 (q > 0.0).then_some((c, q))
             })
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(e, _)| e)
+            .reduce(|a, b| if b.1 > a.1 { b } else { a })
+            .map(|x| x.0)
     }
 }
 
 pub mod cookie {
+    use super::Res;
     use crate::protocol::ServerError;
     use cordis_core::integrity::{Blake3Hash, blake3_derive_key, blake3_keyed_hash};
     use serde::{Deserialize, Serialize};
-    use std::collections::HashMap;
+    use std::{collections::HashMap, fmt::Write};
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     pub enum SameSite {
@@ -193,7 +759,6 @@ pub mod cookie {
         Lax,
         None,
     }
-
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct CookieOptions {
         pub path: Option<String>,
@@ -219,30 +784,24 @@ pub mod cookie {
         pub fn new() -> Self {
             Self::default()
         }
-        pub fn with_path(mut self, path: impl Into<String>) -> Self {
-            self.path = Some(path.into());
+        pub fn with_path(mut self, p: impl Into<String>) -> Self {
+            self.path = Some(p.into());
             self
         }
-        pub fn with_same_site(mut self, same_site: SameSite) -> Self {
-            self.same_site = Some(same_site);
+        pub fn with_same_site(mut self, ss: SameSite) -> Self {
+            self.same_site = Some(ss);
             self
         }
     }
-
     pub fn parse_cookie_header_into(header: &str, out: &mut HashMap<String, String>) {
         for (k, v) in header.split(';').filter_map(|p| p.split_once('=')) {
-            let name = k.trim();
-            if !name.is_empty() && !out.contains_key(name) {
-                out.insert(name.to_owned(), v.trim().trim_matches('"').to_owned());
+            let n = k.trim();
+            if !n.is_empty() && !out.contains_key(n) {
+                out.insert(n.to_owned(), v.trim().trim_matches('"').to_owned());
             }
         }
     }
-
-    pub fn format_set_cookie(
-        name: &str,
-        value: &str,
-        opt: &CookieOptions,
-    ) -> Result<String, ServerError> {
+    pub fn format_set_cookie(name: &str, value: &str, opt: &CookieOptions) -> Res<String> {
         let inner = value
             .strip_prefix('"')
             .and_then(|s| s.strip_suffix('"'))
@@ -259,14 +818,14 @@ pub mod cookie {
         }
         let mut out = format!("{name}={value}");
         if let Some(ma) = opt.max_age {
-            out.push_str(&format!("; Max-Age={ma}"));
+            let _ = write!(out, "; Max-Age={ma}");
         }
         for (l, val) in [("Domain", &opt.domain), ("Path", &opt.path)] {
             if let Some(v) = val {
                 if v.is_empty() || !v.bytes().all(|b| (0x20..=0x7E).contains(&b) && b != b';') {
                     return Err(ServerError::internal("invalid cookie attribute"));
                 }
-                out.push_str(&format!("; {l}={v}"));
+                let _ = write!(out, "; {l}={v}");
             }
         }
         if opt.http_only {
@@ -276,17 +835,16 @@ pub mod cookie {
             out.push_str("; Secure");
         }
         if let Some(ss) = opt.same_site {
-            out.push_str(&format!("; SameSite={ss:?}"));
+            let _ = write!(out, "; SameSite={ss:?}");
         }
         Ok(out)
     }
-
     #[derive(Clone)]
     pub struct CookieSigner {
         keys: Vec<Blake3Hash>,
     }
     impl CookieSigner {
-        pub fn new(secrets: &[&[u8]]) -> Result<Self, ServerError> {
+        pub fn new(secrets: &[&[u8]]) -> Res<Self> {
             let keys: Vec<_> = secrets
                 .iter()
                 .filter(|s| !s.is_empty())
@@ -297,16 +855,12 @@ pub mod cookie {
             }
             Ok(Self { keys })
         }
-        pub fn sign(&self, value: &str) -> String {
-            format!(
-                "{value}.{}",
-                cordis_core::encode_hex_lower(
-                    blake3_keyed_hash(self.keys[0].as_bytes(), value.as_bytes()).as_bytes()
-                )
-            )
+        pub fn sign(&self, v: &str) -> String {
+            let mac = blake3_keyed_hash(self.keys[0].as_bytes(), v.as_bytes());
+            format!("{v}.{}", cordis_core::encode_hex_lower(mac.as_bytes()))
         }
         pub fn unsign<'a>(&self, signed: &'a str) -> Option<&'a str> {
-            let (value, hex) = signed.rsplit_once('.')?;
+            let (val, hex) = signed.rsplit_once('.')?;
             if hex.len() != 64 {
                 return None;
             }
@@ -314,31 +868,29 @@ pub mod cookie {
             for (i, p) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
                 raw[i] = (cordis_core::hex_nibble(p[0])? << 4) | cordis_core::hex_nibble(p[1])?;
             }
-            let expected = Blake3Hash::from_bytes(raw);
+            let exp = Blake3Hash::from_bytes(raw);
             self.keys
                 .iter()
-                .any(|k| blake3_keyed_hash(k.as_bytes(), value.as_bytes()) == expected)
-                .then_some(value)
+                .any(|k| blake3_keyed_hash(k.as_bytes(), val.as_bytes()) == exp)
+                .then_some(val)
         }
     }
 }
 
 pub mod sse {
+    use super::Res;
     use crate::protocol::ServerError;
     use bytes::{BufMut, Bytes, BytesMut};
-
     pub const SSE_CONTENT_TYPE: &str = "text/event-stream";
-
     #[derive(Debug, Clone, Default, PartialEq, Eq)]
     pub struct SseEvent {
         buf: BytesMut,
     }
-
     impl SseEvent {
         pub fn new() -> Self {
             Self::default()
         }
-        fn field(mut self, pfx: &[u8], val: &str, nul: bool) -> Result<Self, ServerError> {
+        fn field(mut self, pfx: &[u8], val: &str, nul: bool) -> Res<Self> {
             let b = val.as_bytes();
             let bad = if nul {
                 memchr::memchr3(b'\r', b'\n', b'\0', b)
@@ -353,10 +905,10 @@ pub mod sse {
             self.buf.put_u8(b'\n');
             Ok(self)
         }
-        pub fn event(self, name: impl AsRef<str>) -> Result<Self, ServerError> {
+        pub fn event(self, name: impl AsRef<str>) -> Res<Self> {
             self.field(b"event: ", name.as_ref(), false)
         }
-        pub fn id(self, id: impl AsRef<str>) -> Result<Self, ServerError> {
+        pub fn id(self, id: impl AsRef<str>) -> Res<Self> {
             self.field(b"id: ", id.as_ref(), true)
         }
         pub fn data(mut self, data: impl AsRef<str>) -> Self {
@@ -377,24 +929,13 @@ pub mod sse {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod compression {
-    use crate::body::{BoxByteStream, Headers};
+    use super::{BoxByteStream, Headers};
     use crate::protocol::{CompressionConfig, CompressionEncoding, ServerError};
     use bytes::Bytes;
-    use futures_util::{Stream, StreamExt};
-    use std::io::Write;
-    use std::pin::Pin;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::task::{Context, Poll};
-    use tokio::runtime::Handle;
-    use tokio::sync::{Notify, mpsc};
-    use tokio::task::JoinHandle;
-
     use flate2::write::{GzEncoder, ZlibEncoder};
-
-    const STREAM_OFFLOAD_THRESHOLD_BYTES: usize = 32 * 1024;
-    const WORKER_INPUT_CHANNEL_CAPACITY: usize = 4;
-    const WORKER_OUTPUT_CHANNEL_CAPACITY: usize = 8;
+    use futures_util::{StreamExt, stream};
+    use std::io::Write;
+    use tokio::{runtime::Handle, sync::mpsc};
 
     enum Enc {
         Gzip(GzEncoder<Vec<u8>>),
@@ -413,24 +954,24 @@ pub mod compression {
                 }
             }
         }
-        fn push(&mut self, data: &[u8]) -> std::io::Result<Vec<u8>> {
-            macro_rules! go {
-                ($w:expr) => {{
-                    $w.write_all(data)?;
-                    Ok(std::mem::take($w.get_mut()))
+        fn push(&mut self, d: &[u8]) -> std::io::Result<Vec<u8>> {
+            macro_rules! w {
+                ($x:expr) => {{
+                    $x.write_all(d)?;
+                    Ok(std::mem::take($x.get_mut()))
                 }};
             }
             match self {
-                Self::Gzip(w) => go!(w),
-                Self::Deflate(w) => go!(w),
-                Self::Br(w) => go!(w),
+                Self::Gzip(x) => w!(x),
+                Self::Deflate(x) => w!(x),
+                Self::Br(x) => w!(x),
             }
         }
         fn finish(self) -> std::io::Result<Vec<u8>> {
             match self {
-                Self::Gzip(w) => w.finish(),
-                Self::Deflate(w) => w.finish(),
-                Self::Br(w) => Ok(w.into_inner()),
+                Self::Gzip(x) => x.finish(),
+                Self::Deflate(x) => x.finish(),
+                Self::Br(x) => Ok(x.into_inner()),
             }
         }
     }
@@ -439,68 +980,73 @@ pub mod compression {
         cfg: &CompressionConfig,
         status: u16,
         ae: Option<&str>,
-        headers: &Headers,
-        known_len: Option<u64>,
+        h: &Headers,
+        len: Option<u64>,
     ) -> Option<CompressionEncoding> {
+        let ce = h
+            .get("content-encoding")
+            .is_some_and(|v| !v.trim().is_empty());
+        let nt = h
+            .get("cache-control")
+            .is_some_and(|c| c.to_ascii_lowercase().contains("no-transform"));
         if !cfg.enabled
             || cfg.encodings.is_empty()
             || status < 200
             || matches!(status, 204 | 206 | 304)
-            || headers
-                .get("content-encoding")
-                .is_some_and(|v| !v.trim().is_empty())
-            || headers
-                .get("cache-control")
-                .is_some_and(|cc| cc.to_ascii_lowercase().contains("no-transform"))
-            || known_len.is_some_and(|l| l < cfg.threshold as u64)
+            || ce
+            || nt
+            || len.is_some_and(|l| l < cfg.threshold as u64)
         {
             return None;
         }
-        let ct = headers.get("content-type")?;
-        let m = ct.split(';').next()?.trim().to_ascii_lowercase();
+        let m = h
+            .get("content-type")?
+            .split(';')
+            .next()?
+            .trim()
+            .to_ascii_lowercase();
+        let def_ok = m.starts_with("text/")
+            || m.ends_with("+json")
+            || m.ends_with("+xml")
+            || matches!(
+                m.as_str(),
+                "application/json"
+                    | "application/javascript"
+                    | "application/xml"
+                    | "application/wasm"
+            );
         let ok = !m.is_empty()
             && m != "text/event-stream"
-            && match cfg.mime_types.as_ref() {
-                Some(r) => r
-                    .iter()
-                    .any(|x| x == "*" || x == "*/*" || m.eq_ignore_ascii_case(x)),
-                None => {
-                    m.starts_with("text/")
-                        || m.ends_with("+json")
-                        || m.ends_with("+xml")
-                        || matches!(
-                            m.as_str(),
-                            "application/json"
-                                | "application/javascript"
-                                | "application/xml"
-                                | "application/wasm"
-                        )
-                }
-            };
+            && cfg.mime_types.as_ref().map_or(def_ok, |r| {
+                r.iter()
+                    .any(|x| x == "*" || x == "*/*" || m.eq_ignore_ascii_case(x))
+            });
         if !ok {
             return None;
         }
-        let names: Vec<&str> = cfg.encodings.iter().map(|e| e.as_str()).collect();
+        let names: Vec<_> = cfg.encodings.iter().map(|e| e.as_str()).collect();
         super::accept::negotiate_encodings(ae, &names).and_then(CompressionEncoding::parse)
     }
 
-    pub fn apply_compression_headers(headers: &mut Headers, enc: CompressionEncoding) {
-        headers.delete("content-length");
-        headers.set("content-encoding", enc.as_str());
-        if let Some(e) = headers.get("etag").filter(|e| e.trim().starts_with('"')) {
-            headers.set("etag", format!("W/{}", e.trim()));
+    pub fn apply_compression_headers(h: &mut Headers, enc: CompressionEncoding) {
+        h.delete("content-length");
+        h.set("content-encoding", enc.as_str());
+        if let Some(e) = h.get("etag").filter(|e| e.trim().starts_with('"')) {
+            h.set("etag", format!("W/{}", e.trim()));
         }
-        let v = headers.get("vary").unwrap_or_default();
+        let v = h.get("vary").unwrap_or_default();
         if !v
             .split(',')
             .any(|p| p.trim() == "*" || p.trim().eq_ignore_ascii_case("accept-encoding"))
         {
-            let next = if v.trim().is_empty() {
-                "Accept-Encoding".into()
-            } else {
-                format!("{v}, Accept-Encoding")
-            };
-            headers.set("vary", next);
+            h.set(
+                "vary",
+                if v.trim().is_empty() {
+                    "Accept-Encoding".into()
+                } else {
+                    format!("{v}, Accept-Encoding")
+                },
+            );
         }
     }
 
@@ -511,246 +1057,61 @@ pub mod compression {
         Ok(out)
     }
 
-    enum WorkerMsg {
-        Chunk(Bytes),
-        Err(ServerError),
-        Eof,
-    }
-
-    struct OffloadedCompressor {
-        out_rx: mpsc::Receiver<Result<Bytes, ServerError>>,
-        cancel: Arc<AtomicBool>,
-        cancel_notify: Arc<Notify>,
-        feeder_handle: Option<JoinHandle<()>>,
-        _worker_handle: JoinHandle<()>,
-    }
-
-    impl OffloadedCompressor {
-        fn spawn(
-            handle: &Handle,
-            mut enc: Enc,
-            mut input: BoxByteStream,
-            first_chunk: Bytes,
-        ) -> Self {
-            let (in_tx, mut in_rx) = mpsc::channel(WORKER_INPUT_CHANNEL_CAPACITY);
-            let (out_tx, out_rx) = mpsc::channel(WORKER_OUTPUT_CHANNEL_CAPACITY);
-            let cancel = Arc::new(AtomicBool::new(false));
-            let cancel_notify = Arc::new(Notify::new());
-
-            let (fc, fn_) = (Arc::clone(&cancel), Arc::clone(&cancel_notify));
-            let feeder_handle = handle.spawn(async move {
-                while !fc.load(Ordering::Acquire) {
-                    let permit = tokio::select! {
-                        biased;
-                        _ = fn_.notified() => break,
-                        res = in_tx.reserve() => match res { Ok(p) => p, Err(_) => break },
-                    };
-                    let item = tokio::select! {
-                        biased;
-                        _ = fn_.notified() => break,
-                        next = input.next() => next,
-                    };
-                    match item {
-                        Some(Ok(chunk)) if !chunk.is_empty() => {
-                            permit.send(WorkerMsg::Chunk(chunk));
-                        }
-                        Some(Ok(_)) => {}
-                        Some(Err(err)) => {
-                            permit.send(WorkerMsg::Err(err));
-                            break;
-                        }
-                        None => {
-                            permit.send(WorkerMsg::Eof);
-                            break;
-                        }
+    pub fn compress_stream(enc: CompressionEncoding, mut inp: BoxByteStream) -> BoxByteStream {
+        let mut e = Enc::new(enc);
+        if let Ok(h) = Handle::try_current() {
+            let (tx, mut rx) = mpsc::channel(8);
+            let rt = h.clone();
+            h.spawn_blocking(move || {
+                let send = |r: std::io::Result<Vec<u8>>| match r {
+                    Ok(v) if v.is_empty() => true,
+                    Ok(v) => tx.blocking_send(Ok(Bytes::from(v))).is_ok(),
+                    Err(e) => {
+                        let _ = tx.blocking_send(Err(ServerError::internal(e.to_string())));
+                        false
                     }
-                }
-            });
-
-            let (wc, wn) = (Arc::clone(&cancel), Arc::clone(&cancel_notify));
-            let worker_handle = handle.spawn_blocking(move || {
-                let signal_cancel = || {
-                    wc.store(true, Ordering::Release);
-                    wn.notify_waiters();
                 };
-                match enc.push(&first_chunk) {
-                    Ok(out) if !out.is_empty() => {
-                        if out_tx.blocking_send(Ok(Bytes::from(out))).is_err() {
-                            signal_cancel();
+                while !tx.is_closed()
+                    && let Some(msg) = rt.block_on(inp.next())
+                {
+                    match msg {
+                        Ok(b) if b.is_empty() => {}
+                        Ok(b) if !send(e.push(&b)) => return,
+                        Ok(_) => {}
+                        Err(err) => {
+                            let _ = tx.blocking_send(Err(err));
                             return;
                         }
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        let _ = out_tx.blocking_send(Err(ServerError::internal(err.to_string())));
-                        signal_cancel();
-                        return;
                     }
                 }
-                while !wc.load(Ordering::Acquire) {
-                    match in_rx.blocking_recv() {
-                        Some(WorkerMsg::Chunk(chunk)) => match enc.push(&chunk) {
-                            Ok(out) if !out.is_empty() => {
-                                if out_tx.blocking_send(Ok(Bytes::from(out))).is_err() {
-                                    signal_cancel();
-                                    return;
-                                }
-                            }
-                            Ok(_) => {}
-                            Err(err) => {
-                                let _ = out_tx
-                                    .blocking_send(Err(ServerError::internal(err.to_string())));
-                                signal_cancel();
-                                return;
-                            }
-                        },
-                        Some(WorkerMsg::Err(err)) => {
-                            let _ = out_tx.blocking_send(Err(err));
-                            signal_cancel();
-                            return;
-                        }
-                        Some(WorkerMsg::Eof) | None => {
-                            if wc.load(Ordering::Acquire) {
-                                return;
-                            }
-                            match enc.finish() {
-                                Ok(out) if !out.is_empty() => {
-                                    let _ = out_tx.blocking_send(Ok(Bytes::from(out)));
-                                }
-                                Ok(_) => {}
-                                Err(err) => {
-                                    let _ = out_tx
-                                        .blocking_send(Err(ServerError::internal(err.to_string())));
-                                }
-                            }
-                            signal_cancel();
-                            return;
-                        }
-                    }
+                if !tx.is_closed() {
+                    let _ = send(e.finish());
                 }
             });
-
-            Self {
-                out_rx,
-                cancel,
-                cancel_notify,
-                feeder_handle: Some(feeder_handle),
-                _worker_handle: worker_handle,
-            }
+            return Box::pin(stream::poll_fn(move |cx| rx.poll_recv(cx)));
         }
-    }
-
-    impl Drop for OffloadedCompressor {
-        fn drop(&mut self) {
-            self.cancel.store(true, Ordering::Release);
-            self.cancel_notify.notify_waiters();
-            self.out_rx.close();
-            if let Some(h) = self.feeder_handle.take() {
-                h.abort();
-            }
-        }
-    }
-
-    enum CompressStreamState {
-        Inline {
-            input: BoxByteStream,
-            enc: Enc,
-            seen_in: usize,
-        },
-        Offloaded(OffloadedCompressor),
-        Done,
-    }
-
-    struct CompressStream {
-        state: CompressStreamState,
-    }
-
-    impl Stream for CompressStream {
-        type Item = Result<Bytes, ServerError>;
-
-        fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            let this = self.get_mut();
+        Box::pin(stream::unfold(Some((inp, e)), |mut st| async move {
+            let (inp, e) = st.as_mut()?;
             loop {
-                match &mut this.state {
-                    CompressStreamState::Done => return Poll::Ready(None),
-                    CompressStreamState::Offloaded(worker) => {
-                        return match worker.out_rx.poll_recv(cx) {
-                            Poll::Pending => Poll::Pending,
-                            Poll::Ready(Some(item)) => Poll::Ready(Some(item)),
-                            Poll::Ready(None) => {
-                                this.state = CompressStreamState::Done;
-                                Poll::Ready(None)
-                            }
-                        };
-                    }
-                    CompressStreamState::Inline {
-                        input,
-                        enc,
-                        seen_in,
-                    } => match input.as_mut().poll_next(cx) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Some(Ok(chunk))) if chunk.is_empty() => continue,
-                        Poll::Ready(Some(Ok(chunk))) => {
-                            *seen_in = seen_in.saturating_add(chunk.len());
-                            if *seen_in >= STREAM_OFFLOAD_THRESHOLD_BYTES
-                                && let Ok(handle) = Handle::try_current()
-                            {
-                                let prev =
-                                    std::mem::replace(&mut this.state, CompressStreamState::Done);
-                                if let CompressStreamState::Inline { input, enc, .. } = prev {
-                                    this.state = CompressStreamState::Offloaded(
-                                        OffloadedCompressor::spawn(&handle, enc, input, chunk),
-                                    );
-                                }
-                                continue;
-                            } else {
-                                match enc.push(&chunk) {
-                                    Ok(out) if !out.is_empty() => {
-                                        return Poll::Ready(Some(Ok(Bytes::from(out))));
-                                    }
-                                    Ok(_) => continue,
-                                    Err(err) => {
-                                        this.state = CompressStreamState::Done;
-                                        return Poll::Ready(Some(Err(ServerError::internal(
-                                            err.to_string(),
-                                        ))));
-                                    }
-                                }
-                            }
-                        }
-                        Poll::Ready(Some(Err(err))) => {
-                            this.state = CompressStreamState::Done;
-                            return Poll::Ready(Some(Err(err)));
-                        }
-                        Poll::Ready(None) => {
-                            let prev =
-                                std::mem::replace(&mut this.state, CompressStreamState::Done);
-                            if let CompressStreamState::Inline { enc, .. } = prev {
-                                return match enc.finish() {
-                                    Ok(out) if !out.is_empty() => {
-                                        Poll::Ready(Some(Ok(Bytes::from(out))))
-                                    }
-                                    Ok(_) => Poll::Ready(None),
-                                    Err(err) => Poll::Ready(Some(Err(ServerError::internal(
-                                        err.to_string(),
-                                    )))),
-                                };
-                            }
-                            return Poll::Ready(None);
+                match inp.next().await {
+                    Some(Ok(c)) if c.is_empty() => continue,
+                    Some(Ok(c)) => match e.push(&c) {
+                        Ok(v) if !v.is_empty() => return Some((Ok(Bytes::from(v)), st)),
+                        Ok(_) => continue,
+                        Err(err) => {
+                            return Some((Err(ServerError::internal(err.to_string())), None));
                         }
                     },
+                    Some(Err(err)) => return Some((Err(err), None)),
+                    None => {
+                        return match st.take()?.1.finish() {
+                            Ok(v) if !v.is_empty() => Some((Ok(Bytes::from(v)), None)),
+                            Ok(_) => None,
+                            Err(err) => Some((Err(ServerError::internal(err.to_string())), None)),
+                        };
+                    }
                 }
             }
-        }
-    }
-
-    pub fn compress_stream(enc: CompressionEncoding, input: BoxByteStream) -> BoxByteStream {
-        Box::pin(CompressStream {
-            state: CompressStreamState::Inline {
-                input,
-                enc: Enc::new(enc),
-                seen_in: 0,
-            },
-        })
+        }))
     }
 }

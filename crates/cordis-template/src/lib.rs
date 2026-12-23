@@ -249,6 +249,7 @@ pub mod codec {
 
 pub mod value {
     use crate::{codec::from_postcard_bounded, error::TemplateError};
+    use cordis_core::codec::encode_postcard;
     use serde::{Deserialize, Serialize};
     use std::{
         collections::HashMap,
@@ -269,7 +270,7 @@ pub mod value {
 
     impl TemplateValue {
         crate::m! {
-            pub fn to_postcard(&self) -> Result<Vec<u8>, TemplateError> { Ok(postcard::to_allocvec(self)?) }
+            pub fn to_postcard(&self) -> Result<Vec<u8>, TemplateError> { Ok(encode_postcard(self)?) }
             pub fn from_postcard(b: &[u8]) -> Result<Self, TemplateError> { from_postcard_bounded(b) }
             pub fn from_postcard_map(b: &[u8]) -> Result<HashMap<String, Self>, TemplateError> { from_postcard_bounded(b) }
             pub fn is_truthy(&self) -> bool { match self { Self::Null => false, Self::Bool(b) => *b, Self::Int(n) => *n != 0, Self::Float(f) => *f != 0.0 && !f.is_nan(), Self::String(s) => !s.is_empty(), Self::List(v) => !v.is_empty(), Self::Map(m) => !m.is_empty() } }

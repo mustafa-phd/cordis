@@ -69,3 +69,95 @@ fn postcard_round_trip_all_error_codes() {
         assert_eq!(back, meta);
     }
 }
+
+#[test]
+fn error_predicates_cover_all_variants_and_none() {
+    type Expected = [bool; 8];
+    let check = |err: &HttpError, expected: Expected| {
+        let actual = [
+            err.is_timeout(),
+            err.is_status(),
+            err.is_redirect(),
+            err.is_decode(),
+            err.is_network(),
+            err.is_config(),
+            err.is_aborted(),
+            err.is_retryable(),
+        ];
+        assert_eq!(actual, expected, "predicate mismatch for {:?}", err.code());
+    };
+
+    let cases: &[(Option<HttpErrorCode>, Expected)] = &[
+        (
+            Some(HttpErrorCode::Timeout),
+            [true, false, false, false, false, false, false, true],
+        ),
+        (
+            Some(HttpErrorCode::StatusError),
+            [false, true, false, false, false, false, false, false],
+        ),
+        (
+            Some(HttpErrorCode::RedirectError),
+            [false, false, true, false, false, false, false, false],
+        ),
+        (
+            Some(HttpErrorCode::DecodeError),
+            [false, false, false, true, false, false, false, false],
+        ),
+        (
+            Some(HttpErrorCode::NetworkError),
+            [false, false, false, false, true, false, false, true],
+        ),
+        (
+            Some(HttpErrorCode::ConfigError),
+            [false, false, false, false, false, true, false, false],
+        ),
+        (
+            Some(HttpErrorCode::Aborted),
+            [false, false, false, false, false, false, true, false],
+        ),
+        (
+            None,
+            [false, false, false, false, false, false, false, false],
+        ),
+    ];
+
+    for &(code, expected) in cases {
+        let err = HttpError::new("test error", code, None, None, None, None, None);
+        check(&err, expected);
+    }
+
+    // Verify helper constructors set the matching predicate as well
+    check(
+        &HttpError::timeout("GET", "https://example.com", 500),
+        [true, false, false, false, false, false, false, true],
+    );
+    check(
+        &HttpError::status_error("GET", "https://example.com", 502, "Bad Gateway", None),
+        [false, true, false, false, false, false, false, false],
+    );
+    check(
+        &HttpError::redirect_error("GET", "https://example.com", "too many redirects"),
+        [false, false, true, false, false, false, false, false],
+    );
+    check(
+        &HttpError::decode_error("bad json"),
+        [false, false, false, true, false, false, false, false],
+    );
+    check(
+        &HttpError::network("GET", "https://example.com", "reset", None),
+        [false, false, false, false, true, false, false, true],
+    );
+    check(
+        &HttpError::config_error("bad header"),
+        [false, false, false, false, false, true, false, false],
+    );
+    check(
+        &HttpError::invalid_url("not a url"),
+        [false, false, false, false, false, true, false, false],
+    );
+    check(
+        &HttpError::aborted("cancelled"),
+        [false, false, false, false, false, false, true, false],
+    );
+}

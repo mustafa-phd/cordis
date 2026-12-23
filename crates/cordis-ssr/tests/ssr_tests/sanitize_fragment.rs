@@ -1,5 +1,5 @@
 use super::render_sync;
-use cordis_ssr::{FragmentBody, FragmentResponse, sanitize_html_fragment};
+use cordis_ssr::{FragmentBody, FragmentResponse, HeadElement, sanitize_html_fragment};
 
 #[test]
 fn sanitize_html_fragment_preserves_allowlisted_elements_and_safe_attributes() {
@@ -137,4 +137,124 @@ fn sanitize_html_fragment_handles_malformed_tags_quotes_raw_text_and_template_br
     };
     let expected = r#"<div class="ok"><a href="about:blank">link</a></div>"#;
     assert_eq!(render_sync(resp1.into_html().expect("into_html")), expected);
+}
+
+#[test]
+fn sanitize_html_fragment_drops_legacy_raw_tags_plaintext_noembed_and_xmp() {
+    // <plaintext> consumes all remaining input until EOF, even after a fake </plaintext> tag.
+    for payload in [
+        "<p>a</p><plaintext><script>alert(1)</script><p>b</p>",
+        "<p>a</p><PLAINTEXT><b>raw</b></plaintext><p>b</p>",
+        "<p>a</p><plaintext/><img src=x onerror=alert(1)></plaintext><p>b</p>",
+        "<p>a</p><plaintext title=\"x\">trailing</plaintext><p>b</p>",
+    ] {
+        assert_eq!(
+            sanitize_html_fragment(payload),
+            "<p>a</p>",
+            "plaintext must drop everything through EOF for payload: {payload}"
+        );
+    }
+
+    // <noembed> and <xmp> drop raw contents until their closing tags and never self-close.
+    for payload in [
+        "<p>a</p><noembed><script>alert(1)</script><img src=x onerror=alert(1)></noembed><p>b</p>",
+        "<p>a</p><NOEMBED><p>hidden</p></NoEmBeD ><p>b</p>",
+        "<p>a</p><noembed/><script>alert(1)</script></noembed><p>b</p>",
+        "<p>a</p><xmp><script>alert(1)</script><img src=x onerror=alert(1)></xmp><p>b</p>",
+        "<p>a</p><XMP><p>hidden</p></Xmp/foo><p>b</p>",
+        "<p>a</p><xmp/><script>alert(1)</script></xmp><p>b</p>",
+    ] {
+        assert_eq!(
+            sanitize_html_fragment(payload),
+            "<p>a</p><p>b</p>",
+            "failed for legacy raw drop tag payload: {payload}"
+        );
+    }
+
+    // Unclosed <noembed> and <xmp> drop through EOF.
+    assert_eq!(
+        sanitize_html_fragment("<p>a</p><noembed><script>alert(1)</script>"),
+        "<p>a</p>"
+    );
+    assert_eq!(
+        sanitize_html_fragment("<p>a</p><xmp><img src=x onerror=alert(1)>"),
+        "<p>a</p>"
+    );
+}
+
+#[test]
+fn sanitize_html_fragment_blocks_svg_comment_cdata_and_quoted_attr_mxss() {
+    let payloads = [
+        // Commented </svg> must not terminate <svg> early.
+        r#"<p>a</p><svg><!-- </svg> --><img src=x onerror=alert(1)></svg><p>b</p>"#,
+        r#"<p>a</p><svg><!-- </svg> --!><p>leaked</p></svg><p>b</p>"#,
+        r#"<p>a</p><svg><!-- </svg><p>leaked</p> --></svg><p>b</p>"#,
+        // Commented <svg> must not increment nesting depth and swallow trailing content.
+        r#"<p>a</p><svg><!-- <svg> --></svg><p>b</p>"#,
+        // Abruptly closed comments inside <svg>.
+        r#"<p>a</p><svg><!--></svg><p>b</p>"#,
+        r#"<p>a</p><svg><!---></svg><p>b</p>"#,
+        // Double- and single-quoted attributes containing </svg> must not close <svg> early.
+        r#"<p>a</p><svg><a title="</svg>"><img src=x onerror=alert(1)></a></svg><p>b</p>"#,
+        r#"<p>a</p><svg><desc title="</svg><img src=x onerror=alert(1)>"></desc></svg><p>b</p>"#,
+        r#"<p>a</p><svg><a title='</svg>'><p>leaked</p></a></svg><p>b</p>"#,
+        // Nested <svg> with quoted `/>` or `>` must not misclassify as self-closing.
+        r#"<p>a</p><svg><svg title="/>"><p>leaked</p></svg></svg><p>b</p>"#,
+        r#"<p>a</p><svg><svg title=">"><p>leaked</p></svg></svg><p>b</p>"#,
+        // CDATA section containing </svg> inside <svg>.
+        r#"<p>a</p><svg><![CDATA[</svg>]]><p>leaked</p></svg><p>b</p>"#,
+        // <script> with quoted `>` inside <svg>.
+        r#"<p>a</p><svg><script title=">">var s = "</svg>";</script></svg><p>b</p>"#,
+    ];
+
+    for payload in payloads {
+        let out = sanitize_html_fragment(payload);
+        assert_eq!(
+            out, "<p>a</p><p>b</p>",
+            "failed for SVG mXSS payload: {payload}"
+        );
+    }
+
+    // Unclosed comment or unclosed quoted attribute inside <svg> fails closed to EOF.
+    for unclosed in [
+        r#"<p>a</p><svg><!-- </svg><p>leaked</p>"#,
+        r#"<p>a</p><svg><a title="</svg><p>leaked</p>"#,
+        r#"<p>a</p><svg><plaintext></svg><p>leaked</p>"#,
+    ] {
+        assert_eq!(
+            sanitize_html_fragment(unclosed),
+            "<p>a</p>",
+            "unclosed SVG mXSS payload must fail closed: {unclosed}"
+        );
+    }
+}
+
+#[test]
+fn sanitize_html_fragment_and_head_link_block_protocol_relative_urls() {
+    let input = concat!(
+        r#"<a href="//evil.com/x">rel</a>"#,
+        r#"<a href="&#47;&#47;evil.com/ent">ent</a>"#,
+        r#"<a href="/\evil.com/bs">bs</a>"#,
+        r#"<img src="//evil.com/a.png" srcset="//evil.com/1x.png 1x, /safe.png 2x" alt="pic">"#,
+    );
+    let out = sanitize_html_fragment(input);
+    assert!(!out.contains("evil.com"));
+    assert_eq!(
+        out,
+        concat!(
+            r#"<a href="about:blank">rel</a>"#,
+            r#"<a href="about:blank">ent</a>"#,
+            r#"<a href="about:blank">bs</a>"#,
+            r#"<img src="about:blank" srcset="about:blank 1x, /safe.png 2x" alt="pic">"#,
+        )
+    );
+
+    let link = HeadElement::Link {
+        rel: "stylesheet".to_owned(),
+        href: "//evil.com/style.css".to_owned(),
+    };
+    assert_eq!(
+        render_sync(link.into_html()),
+        r#"<link rel="stylesheet" href="about:blank">"#
+    );
 }

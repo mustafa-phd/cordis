@@ -462,3 +462,243 @@ fn blake3_hash_postcard_round_trip_unchanged() {
     let decoded: Blake3Hash = postcard::from_bytes(&encoded).unwrap();
     assert_eq!(decoded, original);
 }
+
+#[test]
+fn ledger_ring_buffer_bounds_growth_evicts_oldest_and_verifies() {
+    let mut ledger = IntegrityLedger::with_max_entries(4);
+    assert_eq!(ledger.max_entries(), 4);
+    assert_eq!(ledger.evicted_count(), 0);
+    assert_eq!(ledger.total_count(), 0);
+
+    let mut hashes = Vec::new();
+    for i in 0..20u64 {
+        let entry = ledger.append(format!("event.{i}"), blake3_hash(&i.to_le_bytes()));
+        assert_eq!(entry.seq, i);
+        hashes.push(entry.entry_hash);
+    }
+
+    assert_eq!(ledger.len(), 4);
+    assert_eq!(ledger.evicted_count(), 16);
+    assert_eq!(ledger.total_count(), 20);
+    assert_eq!(ledger.head(), hashes[19]);
+    assert!(ledger.verify().is_ok());
+
+    for evicted_seq in 0..16u64 {
+        assert!(ledger.get(evicted_seq).is_none());
+    }
+    for retained_seq in 16..20u64 {
+        let entry = ledger.get(retained_seq).expect("retained entry");
+        assert_eq!(entry.seq, retained_seq);
+        assert_eq!(entry.kind, format!("event.{retained_seq}"));
+        assert_eq!(entry.prev_hash, hashes[(retained_seq - 1) as usize]);
+        assert_eq!(entry.entry_hash, hashes[retained_seq as usize]);
+    }
+
+    let via_entries = ledger.entries();
+    let via_iter: Vec<&LedgerEntry> = ledger.iter().collect();
+    let (front, back) = ledger.as_slices();
+    assert_eq!(via_entries.len(), 4);
+    assert_eq!(front.len() + back.len(), 4);
+    for (idx, entry) in via_entries.iter().enumerate() {
+        assert_eq!(entry, via_iter[idx]);
+        assert_eq!(entry.seq, 16 + idx as u64);
+    }
+
+    // Mutating after reading `entries()` invalidates any cached contiguous view.
+    ledger.append("event.20", blake3_hash(b"twenty"));
+    assert_eq!(ledger.len(), 4);
+    assert_eq!(ledger.evicted_count(), 17);
+    assert_eq!(ledger.total_count(), 21);
+    assert_eq!(ledger.entries()[0].seq, 17);
+    assert_eq!(ledger.entries()[3].seq, 20);
+    assert!(ledger.verify().is_ok());
+
+    // Checkpoint signing & verification accounts for total monotonic count.
+    let kp = MlDsa65Keypair::from_seed(&[0x55u8; ML_DSA_65_SEED_LEN]);
+    let cp = ledger
+        .sign_checkpoint_deterministic(kp.secret_key())
+        .expect("checkpoint on evicted ledger");
+    assert_eq!(cp.entry_count, 21);
+    assert_eq!(cp.head_hash, ledger.head());
+    assert!(ledger.verify_checkpoint(&cp, kp.public_key()).is_ok());
+
+    // Zero capacity clamps safely to 1 so append never panics.
+    let mut single = IntegrityLedger::with_max_entries(0);
+    assert_eq!(single.max_entries(), 1);
+    single.append("first", blake3_hash(b"1"));
+    single.append("second", blake3_hash(b"2"));
+    assert_eq!(single.len(), 1);
+    assert_eq!(single.evicted_count(), 1);
+    assert_eq!(single.entries()[0].kind, "second");
+    assert!(single.verify().is_ok());
+}
+
+#[test]
+fn ledger_decode_limits_rejects_oversized_and_malicious_payloads() {
+    let mut ledger = IntegrityLedger::new();
+    for i in 0..5u64 {
+        ledger.append(format!("kind-{i:02}"), blake3_hash(&i.to_le_bytes()));
+    }
+    let wire = ledger.to_postcard().unwrap();
+
+    // Exact tight limits succeed.
+    let tight = LedgerDecodeLimits {
+        max_bytes: wire.len(),
+        max_entries: 5,
+        max_kind_bytes: 7,
+    };
+    let decoded = IntegrityLedger::from_postcard_verified_with_limits(&wire, tight).unwrap();
+    assert_eq!(decoded, ledger);
+
+    // 1. Exceeding max_bytes rejected before decode.
+    assert!(matches!(
+        IntegrityLedger::from_postcard_verified_with_limits(
+            &wire,
+            LedgerDecodeLimits {
+                max_bytes: wire.len() - 1,
+                ..tight
+            }
+        ),
+        Err(IntegrityError::LimitExceeded {
+            kind: "ledger bytes",
+            limit,
+            actual,
+        }) if limit == wire.len() - 1 && actual == wire.len()
+    ));
+
+    // 2. Exceeding max_entries rejected.
+    assert!(matches!(
+        IntegrityLedger::from_postcard_verified_with_limits(
+            &wire,
+            LedgerDecodeLimits {
+                max_entries: 4,
+                ..tight
+            }
+        ),
+        Err(IntegrityError::LimitExceeded {
+            kind: "ledger entries",
+            limit: 4,
+            actual: 5,
+        })
+    ));
+
+    // 3. Exceeding max_kind_bytes rejected.
+    assert!(matches!(
+        IntegrityLedger::from_postcard_verified_with_limits(
+            &wire,
+            LedgerDecodeLimits {
+                max_kind_bytes: 6,
+                ..tight
+            }
+        ),
+        Err(IntegrityError::LimitExceeded {
+            kind: "ledger entry kind bytes",
+            limit: 6,
+            actual: 7,
+        })
+    ));
+
+    // 4. Malicious varint claiming 1_000_000_000 entries in a tiny buffer is rejected without OOM.
+    let forged_huge_len: &[u8] = &[0x80, 0x94, 0xeb, 0xdc, 0x03];
+    assert!(matches!(
+        IntegrityLedger::from_postcard_verified(forged_huge_len),
+        Err(IntegrityError::LimitExceeded {
+            kind: "ledger entries",
+            limit: DEFAULT_LEDGER_MAX_ENTRIES,
+            actual: 1_000_000_000,
+        })
+    ));
+
+    // 5. Trailing bytes after a valid ledger are rejected.
+    let mut with_trailing = wire;
+    with_trailing.push(0x42);
+    assert!(matches!(
+        IntegrityLedger::from_postcard_verified(&with_trailing),
+        Err(IntegrityError::Serialization(_))
+    ));
+}
+
+#[test]
+fn ml_dsa_65_secret_key_debug_redacts_key_bytes() {
+    let kp = MlDsa65Keypair::from_seed(&[0x7au8; ML_DSA_65_SEED_LEN]);
+    let sk = kp.secret_key();
+    let sk_bytes = sk.to_bytes();
+
+    let dbg_compact = format!("{sk:?}");
+    let dbg_pretty = format!("{sk:#?}");
+    let kp_dbg = format!("{kp:?}");
+
+    assert!(dbg_compact.contains("[REDACTED]"));
+    assert!(dbg_pretty.contains("[REDACTED]"));
+    assert!(kp_dbg.contains("[REDACTED]"));
+
+    let head_hex = cordis_core::encode_hex_lower(&sk_bytes[..16]);
+    let mid_hex = cordis_core::encode_hex_lower(&sk_bytes[1024..1040]);
+    let tail_hex = cordis_core::encode_hex_lower(&sk_bytes[ML_DSA_65_SECRET_KEY_LEN - 16..]);
+    let raw_slice_dbg = format!("{:?}", &sk_bytes[..8]);
+
+    for output in [&dbg_compact, &dbg_pretty, &kp_dbg] {
+        assert!(!output.contains(&head_hex));
+        assert!(!output.contains(&mid_hex));
+        assert!(!output.contains(&tail_hex));
+        assert!(!output.contains(&raw_slice_dbg));
+    }
+}
+
+#[test]
+fn ml_dsa_65_malformed_keys_and_corrupted_postcard_deserialization_fail() {
+    // Wrong-length slices rejected for secret key, public key, and signature.
+    for bad_len in [
+        0usize,
+        1,
+        31,
+        ML_DSA_65_SECRET_KEY_LEN - 1,
+        ML_DSA_65_SECRET_KEY_LEN + 1,
+    ] {
+        let buf = vec![0xabu8; bad_len];
+        assert!(matches!(
+            MlDsa65SecretKey::try_from_slice(&buf),
+            Err(IntegrityError::InvalidLength {
+                kind: "ML-DSA-65 secret key",
+                expected: ML_DSA_65_SECRET_KEY_LEN,
+                actual,
+            }) if actual == bad_len
+        ));
+    }
+    assert!(matches!(
+        MlDsa65PublicKey::try_from_slice(&[0u8; 16]),
+        Err(IntegrityError::InvalidLength {
+            kind: "ML-DSA-65 public key",
+            expected: ML_DSA_65_PUBLIC_KEY_LEN,
+            actual: 16,
+        })
+    ));
+    assert!(matches!(
+        MlDsa65Signature::try_from_slice(&[0u8; 16]),
+        Err(IntegrityError::InvalidLength {
+            kind: "ML-DSA-65 signature",
+            expected: ML_DSA_65_SIGNATURE_LEN,
+            actual: 16,
+        })
+    ));
+
+    // Exact-length but structurally invalid secret key bytes (out-of-range eta coefficients).
+    let invalid_sk = [0xffu8; ML_DSA_65_SECRET_KEY_LEN];
+    assert!(matches!(
+        MlDsa65SecretKey::try_from_slice(&invalid_sk),
+        Err(IntegrityError::InvalidKey(_))
+    ));
+
+    // Corrupted / truncated postcard payloads fail cleanly.
+    let truncated = &[0x80, 0x10, 0xde, 0xad];
+    assert!(cordis_core::decode_postcard::<MlDsa65PublicKey>(truncated).is_err());
+    assert!(cordis_core::decode_postcard::<MlDsa65Signature>(truncated).is_err());
+    assert!(matches!(
+        LedgerCheckpoint::from_postcard(truncated),
+        Err(IntegrityError::Serialization(_))
+    ));
+    assert!(matches!(
+        IntegrityLedger::from_postcard_verified(truncated),
+        Err(IntegrityError::Serialization(_))
+    ));
+}

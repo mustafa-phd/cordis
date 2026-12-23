@@ -4,10 +4,12 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component as PathComp, Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
+use cordis_core::codec::encode_postcard;
 use cordis_core::integrity::{
     Blake3Hash, Blake3Hasher, IntegrityError, IntegrityLedger, MlDsa65Keypair, MlDsa65PublicKey,
     MlDsa65Signature,
 };
+use cordis_core::lock;
 use cordis_core::{CallableService, Component, Context, CoreError, EffectOutput, Scoped, Service};
 use cordis_ssr::{Html, RenderOptions};
 use serde::{Deserialize, Serialize};
@@ -56,7 +58,7 @@ pub enum CacheUpdateOutcome {
 
 macro_rules! postcard_api {
     ($($t:ty),*) => { $(impl $t {
-        pub fn to_postcard(&self) -> Result<Vec<u8>, TemplateError> { Ok(postcard::to_allocvec(self)?) }
+        pub fn to_postcard(&self) -> Result<Vec<u8>, TemplateError> { Ok(encode_postcard(self)?) }
         pub fn from_postcard(b: &[u8]) -> Result<Self, TemplateError> { from_postcard_bounded(b) }
         pub fn from_postcard_with_limits(b: &[u8], mb: usize, md: usize) -> Result<Self, TemplateError> { from_postcard_with_limits(b, mb, md) }
     })* };
@@ -371,10 +373,10 @@ pub(crate) struct ComponentRegistryLink {
 impl ComponentRegistryLink {
     crate::m! {
         fn new() -> Self { Self { state: RwLock::new((Arc::new(ComponentLibrary::new()), HashMap::new())) } }
-        fn snapshot(&self) -> Arc<ComponentLibrary> { Arc::clone(&self.state.read().unwrap_or_else(|e| e.into_inner()).0) }
-        fn register(&self, id: TemplateId, name: String, tpl: Arc<CompiledTemplate>) { let mut g = self.state.write().unwrap_or_else(|e| e.into_inner()); for (&k, ns) in &mut g.1 { if k != id { ns.retain(|n| n != &name); } } let ns = g.1.entry(id).or_default(); if !ns.contains(&name) { ns.push(name.clone()); } Arc::make_mut(&mut g.0).register(name, tpl); }
-        fn refresh(&self, updates: &[(TemplateId, Arc<CompiledTemplate>)]) { let mut g = self.state.write().unwrap_or_else(|e| e.into_inner()); let items: Vec<_> = updates.iter().flat_map(|(id, t)| g.1.get(id).into_iter().flatten().map(move |n| (n.clone(), Arc::clone(t)))).collect(); if !items.is_empty() { let lib = Arc::make_mut(&mut g.0); for (n, t) in items { lib.register(n, t); } } }
-        fn evict(&self, ids: &[TemplateId], drop_index: bool) { let mut g = self.state.write().unwrap_or_else(|e| e.into_inner()); let mut names = Vec::new(); for &id in ids { if drop_index { names.extend(g.1.remove(&id).into_iter().flatten()); } else if let Some(ns) = g.1.get(&id) { names.extend(ns.iter().cloned()); } } if !names.is_empty() { let lib = Arc::make_mut(&mut g.0); for n in &names { lib.remove(n); } } }
+        fn snapshot(&self) -> Arc<ComponentLibrary> { Arc::clone(&lock::read(&self.state).0) }
+        fn register(&self, id: TemplateId, name: String, tpl: Arc<CompiledTemplate>) { let mut g = lock::write(&self.state); for (&k, ns) in &mut g.1 { if k != id { ns.retain(|n| n != &name); } } let ns = g.1.entry(id).or_default(); if !ns.contains(&name) { ns.push(name.clone()); } Arc::make_mut(&mut g.0).register(name, tpl); }
+        fn refresh(&self, updates: &[(TemplateId, Arc<CompiledTemplate>)]) { let mut g = lock::write(&self.state); let items: Vec<_> = updates.iter().flat_map(|(id, t)| g.1.get(id).into_iter().flatten().map(move |n| (n.clone(), Arc::clone(t)))).collect(); if !items.is_empty() { let lib = Arc::make_mut(&mut g.0); for (n, t) in items { lib.register(n, t); } } }
+        fn evict(&self, ids: &[TemplateId], drop_index: bool) { let mut g = lock::write(&self.state); let mut names = Vec::new(); for &id in ids { if drop_index { names.extend(g.1.remove(&id).into_iter().flatten()); } else if let Some(ns) = g.1.get(&id) { names.extend(ns.iter().cloned()); } } if !names.is_empty() { let lib = Arc::make_mut(&mut g.0); for n in &names { lib.remove(n); } } }
     }
 }
 
@@ -391,7 +393,7 @@ impl Default for TemplateService {
 
 macro_rules! fwd_cache {
     ($( $mode:ident $name:ident ( $($arg:ident : $ty:ty),* ) -> $ret:ty => $target:ident );* $(;)?) => {
-        $( pub fn $name(&self $(, $arg: $ty)*) -> $ret { self.cache.$mode().unwrap_or_else(|e| e.into_inner()).$target($($arg),*) } )*
+        $( pub fn $name(&self $(, $arg: $ty)*) -> $ret { lock::$mode(&self.cache).$target($($arg),*) } )*
     };
 }
 
@@ -419,20 +421,20 @@ impl TemplateService {
             let mut pre: Option<Arc<CompiledTemplate>> = None;
             loop {
                 if pre.is_none() {
-                    let compiler = { let g = self.cache.read().unwrap_or_else(|e| e.into_inner()); (!g.artifacts.contains_key(&hash)).then(|| g.compiler.clone()) };
+                    let compiler = { let g = lock::read(&self.cache); (!g.artifacts.contains_key(&hash)).then(|| g.compiler.clone()) };
                     if let Some(c) = compiler { pre = Some(Arc::new(c.compile_with_props(source, props.clone())?)); }
                 }
-                let mut g = self.cache.write().unwrap_or_else(|e| e.into_inner());
+                let mut g = lock::write(&self.cache);
                 if let Some(out) = g.try_commit_compiled(path, source, &props, hash, pre.as_ref()) { return Ok(out); }
             }
         }
         pub fn register_template(&self, path: impl AsRef<Path>, source: &str) -> Result<CacheUpdateOutcome, TemplateError> { self.compile_and_insert_unlocked(path.as_ref(), source, PropSchema::new()) }
         pub fn load_signed_bundle(&self, b: &SignedTemplateBundle) -> Result<(TemplateId, Arc<CompiledTemplate>), TemplateError> {
-            let (pk, max_b) = { let g = self.cache.read().unwrap_or_else(|e| e.into_inner()); (g.trust_store.get(&b.key_id).cloned(), g.max_bundle_bytes) };
+            let (pk, max_b) = { let g = lock::read(&self.cache); (g.trust_store.get(&b.key_id).cloned(), g.max_bundle_bytes) };
             b.check_hdr(max_b)?;
             let pk = pk.ok_or(TemplateError::Integrity(IntegrityError::VerificationFailed))?;
             let compiled = b.verify_with_max_bytes(&pk, max_b)?;
-            let mut g = self.cache.write().unwrap_or_else(|e| e.into_inner());
+            let mut g = lock::write(&self.cache);
             b.check_hdr(g.max_bundle_bytes)?;
             if !g.trust_store.contains(&b.key_id) { return Err(TemplateError::Integrity(IntegrityError::VerificationFailed)); }
             Ok(g.commit_verified_bundle(b, compiled))
@@ -445,12 +447,12 @@ impl TemplateService {
         pub fn cache(&self) -> Arc<RwLock<TemplateCache>> { Arc::clone(&self.cache) }
         pub fn with_trust_store(self, ts: TemplateTrustStore) -> Self { self.set_trust_store(ts); self }
         pub fn register_component(&self, name: impl Into<String>, path: impl AsRef<Path>, source: &str, props: PropSchema) -> Result<CacheUpdateOutcome, TemplateError> { let out = self.compile_and_insert_unlocked(path.as_ref(), source, props)?; self.link.register(out.id(), name.into(), Arc::clone(out.template())); Ok(out) }
-        pub fn render_context(&self) -> RenderContext { RenderContext::new().with_components(self.link.snapshot()).with_hosts(Arc::clone(&self.hosts.read().unwrap_or_else(|e| e.into_inner()))).with_limits(self.limits).with_options(self.render_options.clone()) }
+        pub fn render_context(&self) -> RenderContext { RenderContext::new().with_components(self.link.snapshot()).with_hosts(Arc::clone(&lock::read(&self.hosts))).with_limits(self.limits).with_options(self.render_options.clone()) }
         fn require(&self, path: &Path) -> Result<Arc<CompiledTemplate>, TemplateError> { self.get_by_path(path).ok_or_else(|| TemplateError::Cache(format!("template `{}` not found in cache", path.display()))) }
         pub fn render(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>) -> Result<TemplateResponse, TemplateError> { let tpl = self.require(path.as_ref())?; Ok(TemplateResponse { digest: tpl.hash, html: render_to_string(&tpl, props, &self.render_context())? }) }
         pub fn render_stream(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>) -> Result<TemplateStream, TemplateError> { let tpl = self.require(path.as_ref())?; render_stream(&tpl, props, &self.render_context()) }
         pub fn render_ssr_html(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>) -> Result<Html, TemplateError> { let tpl = self.require(path.as_ref())?; render_to_ssr_html(&tpl, props, &self.render_context()) }
-        pub fn register_host_fn<F>(&self, name: impl Into<String>, f: F) where F: Fn(&[TemplateValue]) -> Result<TemplateValue, String> + Send + Sync + 'static { Arc::make_mut(&mut *self.hosts.write().unwrap_or_else(|e| e.into_inner())).register(name, f); }
+        pub fn register_host_fn<F>(&self, name: impl Into<String>, f: F) where F: Fn(&[TemplateValue]) -> Result<TemplateValue, String> + Send + Sync + 'static { Arc::make_mut(&mut *lock::write(&self.hosts)).register(name, f); }
         pub async fn render_async(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> { let tpl = self.require(path.as_ref())?; render_to_string_async(&tpl, props, ctx).await }
     }
 }
@@ -478,6 +480,7 @@ crate::m! {
 #[cfg(not(target_arch = "wasm32"))]
 mod watcher_impl {
     use super::{TemplateCache, TemplateId, TemplateService};
+    use cordis_core::lock;
     use cordis_fs::{Fs, FsResult, PathInput, WatchEvent, WatchEventKind, WatchOptions, Watcher};
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex, RwLock};
@@ -505,7 +508,7 @@ mod watcher_impl {
             pub fn attach_with_fs(w: Arc<Watcher>, fs: Fs, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>) -> Self { Self::attach_inner(w, Some(fs), cache, on_inv) }
             pub fn watch_service(fs: &Fs, root: impl Into<PathInput>, svc: &TemplateService, debounce_ms: Option<u64>, on_inv: Option<InvalidationListener>) -> FsResult<Self> { Self::watch(fs, root, svc.cache(), debounce_ms, on_inv) }
             pub fn watcher(&self) -> &Arc<Watcher> { &self.watcher }
-            pub fn dispose(&self) { if let Some(u) = self.unsub.lock().unwrap_or_else(|e| e.into_inner()).take() { u(); } self.watcher.dispose(); }
+            pub fn dispose(&self) { if let Some(u) = lock::lock(&self.unsub).take() { u(); } self.watcher.dispose(); }
             pub async fn handle_watch_event(ev: WatchEvent, fs: Option<Fs>, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>) -> Option<TemplateWatchInvalidation> {
                 let path = extract_path(&ev)?;
                 let inv = match (&ev.kind, &fs) {
@@ -539,7 +542,7 @@ mod watcher_impl {
         fn reload_source_unlocked(cache: &RwLock<TemplateCache>, path: &Path, new_source: &str) -> Result<Vec<TemplateId>, super::TemplateError> {
             loop {
                 let (existing_id, props, hash, unchanged, need_compile, compiler, dep_snaps) = {
-                    let g = cache.read().unwrap_or_else(|e| e.into_inner());
+                    let g = lock::read(cache);
                     let existing_id = g.path_to_id.get(path).copied();
                     let props = existing_id.and_then(|id| g.entries.get(&id)).map(|e| e.props.clone()).unwrap_or_default();
                     let hash = super::compute_template_hash(new_source, &props);
@@ -554,7 +557,7 @@ mod watcher_impl {
                 let root_tpl = need_compile.then(|| compiler.compile_with_props(new_source, props.clone()).map(Arc::new)).transpose()?;
                 let mut staged = Vec::with_capacity(dep_snaps.len());
                 for (did, dp, dprops, dsrc) in &dep_snaps { staged.push((*did, dp.clone(), Arc::new(compiler.compile_with_props(dsrc, dprops.clone())?))); }
-                let mut g = cache.write().unwrap_or_else(|e| e.into_inner());
+                let mut g = lock::write(cache);
                 let cur_id = g.path_to_id.get(path).copied();
                 let cur_props = cur_id.and_then(|id| g.entries.get(&id)).map(|e| &e.props);
                 if cur_id != existing_id || cur_props.map_or(!props.is_empty(), |p| p != &props) { continue; }
@@ -574,7 +577,7 @@ mod watcher_impl {
             }
         }
         fn extract_path(ev: &WatchEvent) -> Option<PathBuf> { if !matches!(ev.kind, WatchEventKind::Create | WatchEventKind::Modify | WatchEventKind::Remove | WatchEventKind::Any) { return None; } let path = ev.url.to_file_path().unwrap_or_else(|()| PathBuf::from(ev.url.path())); is_template_path(&path).then_some(path) }
-        fn apply_event(ev: &WatchEvent, path: PathBuf, src: Option<&str>, cache: &Arc<RwLock<TemplateCache>>) -> TemplateWatchInvalidation { let (invalidated, error) = match ev.kind { WatchEventKind::Remove => (cache.write().unwrap_or_else(|e| e.into_inner()).remove_path(&path), None), WatchEventKind::Create | WatchEventKind::Modify | WatchEventKind::Any => match src { Some(s) => match reload_source_unlocked(cache, &path, s) { Ok(a) => (a, None), Err(e) => (Vec::new(), Some(e.to_string())) }, None => (cache.write().unwrap_or_else(|e| e.into_inner()).invalidate_path(&path), None) }, WatchEventKind::CreateDir | WatchEventKind::RemoveDir => (Vec::new(), None) }; TemplateWatchInvalidation { path, kind: ev.kind, invalidated, error } }
+        fn apply_event(ev: &WatchEvent, path: PathBuf, src: Option<&str>, cache: &Arc<RwLock<TemplateCache>>) -> TemplateWatchInvalidation { let (invalidated, error) = match ev.kind { WatchEventKind::Remove => (lock::write(cache).remove_path(&path), None), WatchEventKind::Create | WatchEventKind::Modify | WatchEventKind::Any => match src { Some(s) => match reload_source_unlocked(cache, &path, s) { Ok(a) => (a, None), Err(e) => (Vec::new(), Some(e.to_string())) }, None => (lock::write(cache).invalidate_path(&path), None) }, WatchEventKind::CreateDir | WatchEventKind::RemoveDir => (Vec::new(), None) }; TemplateWatchInvalidation { path, kind: ev.kind, invalidated, error } }
         pub fn is_template_path(path: &Path) -> bool { path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("cordis") || e.eq_ignore_ascii_case("astro")) }
     }
 }

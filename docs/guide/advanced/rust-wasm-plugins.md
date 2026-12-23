@@ -10,16 +10,16 @@ Any language that compiles to the WebAssembly Component Model (WASI Preview 2 / 
 
 ## Runnable Examples & Offline Scaffolder
 
-Scaffold a self-contained offline plugin starter in any of the seven supported languages using the native Rust `create-cordis` CLI (no Node.js required for scaffolding):
+Scaffold a self-contained offline plugin starter in any of the seven supported languages using `cordis create` from the native Rust `cordis-cli` crate (no Node.js required for scaffolding):
 
 ```bash
-cargo run -p create-cordis -- my-rust-plugin   --template wasm-plugin        --yes
-cargo run -p create-cordis -- my-c-plugin      --template wasm-plugin-c      --yes
-cargo run -p create-cordis -- my-cpp-plugin    --template wasm-plugin-cpp    --yes
-cargo run -p create-cordis -- my-go-plugin     --template wasm-plugin-go     --yes
-cargo run -p create-cordis -- my-python-plugin --template wasm-plugin-python --yes
-cargo run -p create-cordis -- my-js-plugin     --template wasm-plugin-js     --yes
-cargo run -p create-cordis -- my-ts-plugin     --template wasm-plugin-ts     --yes
+cargo run -p cordis-cli -- create my-rust-plugin   --template wasm-plugin        --yes
+cargo run -p cordis-cli -- create my-c-plugin      --template wasm-plugin-c      --yes
+cargo run -p cordis-cli -- create my-cpp-plugin    --template wasm-plugin-cpp    --yes
+cargo run -p cordis-cli -- create my-go-plugin     --template wasm-plugin-go     --yes
+cargo run -p cordis-cli -- create my-python-plugin --template wasm-plugin-python --yes
+cargo run -p cordis-cli -- create my-js-plugin     --template wasm-plugin-js     --yes
+cargo run -p cordis-cli -- create my-ts-plugin     --template wasm-plugin-ts     --yes
 ```
 
 Every scaffolded WASM template embeds `wit/cordis-plugin.wit` directly from `crates/cordis-package-wasm/wit/v0_2_0/cordis-plugin.wit` at compile time so the guest contract stays in lockstep with the host.
@@ -294,5 +294,4 @@ cargo run --manifest-path examples/wasmtime-plugin/Cargo.toml -- \
 
 - [`crates/cordis-package-wasm`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-package-wasm) — Wasmtime Component Model host runtime with `cordis:plugin@0.2.0` WIT interfaces, `WasmWasiPolicy`, `WasmResourceProfile`, `postcard` framing, ML-DSA-65 + BLAKE3 verification, and in-process `.wasm` hot reload.
 - [`examples/cordis-package-sdk`](https://github.com/cordiverse/cordis/tree/main/examples/cordis-package-sdk) — Ergonomic Rust guest SDK (`CordisPluginV2` / `export_plugin_v2!`) targeting `wasm32-wasip2` with native `TestHarness` support.
-- [`crates/cordis-cli`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-cli) — Native Rust `cordis` CLI (`run`, `dev`, `build`, `check`, `doctor`, `keygen`, `sign-wasm`, `verify-wasm`).
-- [`crates/create-cordis`](https://github.com/cordiverse/cordis/tree/main/crates/create-cordis) — Native Rust offline scaffolder for `rust-app` and all seven WASM Component Model plugin languages.
+- [`crates/cordis-cli`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-cli) — Native Rust `cordis` CLI (`init`, `new`/`create`, `run`, `dev`, `build`, `check`, `doctor`, `keygen`, `sign-wasm`, `verify-wasm`), including offline scaffolding for `rust-app` and all seven WASM Component Model plugin languages.

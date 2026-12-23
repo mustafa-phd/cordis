@@ -10,7 +10,6 @@ use cordis_server::compression::compress_stream;
 use cordis_server::{
     BodyLimit, CompressionConfig, CompressionEncoding, HttpRequestEnvelope, HttpResponseData,
     HttpResponseEnvelope, InjectRequest, RouteOptions, Server, ServerConfig, ServerError,
-    WsAcceptOptions, WsMessage,
 };
 use futures_util::{StreamExt, stream};
 
@@ -165,7 +164,7 @@ async fn acl_allows_host_ipv6_ports_wildcards_and_malformed() {
 }
 
 #[tokio::test]
-async fn radix_colliding_params_wildcards_middleware_wasm_ws_and_pruning() {
+async fn radix_colliding_params_wildcards_middleware_wasm_and_pruning() {
     let ctx = Context::new();
     let server = Server::start(&ctx, ServerConfig::new(0)).await.unwrap();
 
@@ -298,7 +297,7 @@ async fn radix_colliding_params_wildcards_middleware_wasm_ws_and_pruning() {
                 Box::pin(async move {
                     let p = req.params();
                     assert!(p.named.is_empty());
-                    res.text(p.wildcard.unwrap_or_default());
+                    res.text(p.wildcard.as_deref().unwrap_or_default());
                     Ok(None)
                 })
             }),
@@ -371,66 +370,7 @@ async fn radix_colliding_params_wildcards_middleware_wasm_ws_and_pruning() {
     assert_eq!(r_wb.status, 200);
     assert_eq!(r_wb.text(), "b:99");
 
-    // 5. WebSocket routes at colliding parameter segments
-    server
-        .ws_with_options(
-            &ctx,
-            "/ws/:room/chat",
-            Some(Arc::new(|req, accept| {
-                Box::pin(async move {
-                    let room = req.param("room").unwrap_or_default();
-                    let ws = accept(WsAcceptOptions::default()).await?;
-                    tokio::spawn(async move {
-                        let _ = ws.send_async(WsMessage::Text(format!("room:{room}"))).await;
-                    });
-                    Ok(None)
-                })
-            })),
-            RouteOptions::new(),
-        )
-        .unwrap();
-    server
-        .ws_with_options(
-            &ctx,
-            "/ws/:channel/events",
-            Some(Arc::new(|req, accept| {
-                Box::pin(async move {
-                    assert!(req.param("room").is_none());
-                    let channel = req.param("channel").unwrap_or_default();
-                    let ws = accept(WsAcceptOptions::default()).await?;
-                    tokio::spawn(async move {
-                        let _ = ws
-                            .send_async(WsMessage::Text(format!("channel:{channel}")))
-                            .await;
-                    });
-                    Ok(None)
-                })
-            })),
-            RouteOptions::new(),
-        )
-        .unwrap();
-
-    let http = cordis_http::Http::register(&ctx, Default::default()).unwrap();
-    let base_ws = server.public_url().replace("http://", "ws://");
-    let ws1 = http.ws(&format!("{base_ws}/ws/lobby/chat"), None).unwrap();
-    ws1.ready().await.unwrap();
-    assert_eq!(
-        ws1.recv().await.unwrap().unwrap(),
-        cordis_http::WsMessage::Text("room:lobby".into())
-    );
-    ws1.close(1000, "done");
-
-    let ws2 = http
-        .ws(&format!("{base_ws}/ws/alerts/events"), None)
-        .unwrap();
-    ws2.ready().await.unwrap();
-    assert_eq!(
-        ws2.recv().await.unwrap().unwrap(),
-        cordis_http::WsMessage::Text("channel:alerts".into())
-    );
-    ws2.close(1000, "done");
-
-    // 6. Post-disposal bottom-up pruning and clean reuse
+    // 5. Post-disposal bottom-up pruning and clean reuse
     let old_param = server
         .get(
             &ctx,

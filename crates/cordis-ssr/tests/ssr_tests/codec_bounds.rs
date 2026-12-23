@@ -88,7 +88,64 @@ fn island_props_base64_enforces_encoded_and_decoded_byte_limits() {
     let oversized_b64 = "A".repeat(max_encoded_len + 4);
     let err = decode_island_props::<Vec<u8>>(&oversized_b64)
         .expect_err("oversized base64 string must be rejected");
-    assert!(matches!(err, SsrError::Codec(_)));
+    assert!(matches!(err, SsrError::Codec(ref msg) if msg.contains("invalid base64 length")));
+}
+
+#[test]
+fn island_props_rejects_malformed_base64_padding_length_and_characters() {
+    // 1. Mid-stream `=` padding in non-final chunks.
+    for mid_stream in ["AA==AAAA", "AAA=AAAA", "AAAAAA==AAAA", "AAAAAAA=AAAA"] {
+        let err = decode_island_props::<Vec<u8>>(mid_stream)
+            .expect_err("mid-stream base64 padding must be rejected");
+        assert!(
+            matches!(err, SsrError::Codec(ref msg) if msg.contains("padding")),
+            "expected padding error for {mid_stream:?}, got {err:?}"
+        );
+    }
+
+    // 2. Invalid `=x` padding where third byte is `=` and fourth byte is not `=`.
+    for bad_pad in ["AA=A", "AA=!", "AAAAAB=C", "Zg=A"] {
+        let err = decode_island_props::<Vec<u8>>(bad_pad)
+            .expect_err("invalid =x base64 padding must be rejected");
+        assert!(
+            matches!(err, SsrError::Codec(ref msg) if msg.contains("padding")),
+            "expected padding error for {bad_pad:?}, got {err:?}"
+        );
+    }
+
+    // 3. Padding in position 0 or 1 of a 4-byte quantum.
+    for leading_pad in [
+        "=AAA", "A=AA", "====", "===A", "==AA", "AAAA==AA", "AAAA===A",
+    ] {
+        let err = decode_island_props::<Vec<u8>>(leading_pad)
+            .expect_err("padding in position 0/1 must be rejected");
+        assert!(
+            matches!(err, SsrError::Codec(ref msg) if msg.contains("base64")),
+            "expected base64 error for {leading_pad:?}, got {err:?}"
+        );
+    }
+
+    // 4. Non-multiple-of-4 lengths.
+    for bad_len in ["A", "AA", "AAA", "AA=", "AAAAA", "AAAAAA", "AAAAAAA"] {
+        let err = decode_island_props::<Vec<u8>>(bad_len)
+            .expect_err("non-multiple-of-4 base64 length must be rejected");
+        assert!(
+            matches!(err, SsrError::Codec(ref msg) if msg.contains("length")),
+            "expected length error for {bad_len:?}, got {err:?}"
+        );
+    }
+
+    // 5. Invalid base64 characters (URL-safe alphabet, whitespace, punctuation, non-ASCII).
+    for bad_chars in [
+        "AA-A", "AA_A", "AA A", "AA\nA", "AA\tA", "AA!A", "AA.A", "éé", "AAAA$AAA",
+    ] {
+        let err = decode_island_props::<Vec<u8>>(bad_chars)
+            .expect_err("invalid base64 characters must be rejected");
+        assert!(
+            matches!(err, SsrError::Codec(ref msg) if msg.contains("invalid base64")),
+            "expected invalid base64 error for {bad_chars:?}, got {err:?}"
+        );
+    }
 }
 
 #[test]

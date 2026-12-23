@@ -1,14 +1,16 @@
 //! Native built-in `@cordisjs/*` service registry, unified `serde::Deserialize` config
 //! decoding over `cordis_spec::ConfigValue` (`snake_case` + `camelCase`), and WASM RPC bridges.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-#[cfg(feature = "http")]
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
-use cordis_core::{Component, Context, CoreError, EffectOutput};
+#[cfg(feature = "http")]
+use cordis_core::lock::write;
+use cordis_core::lock::{lock, read};
+use cordis_core::{Component, Context, CoreError, Disposable, EffectOutput, FiberState};
 use cordis_env::{EnvConfig, FsFileReader, load_env_with_config};
 use cordis_fs::Fs;
 use cordis_include::ComponentMap;
@@ -25,6 +27,135 @@ pub use crate::config::normalize_config_keys;
 pub const WASM_HTTP_BRIDGE_SERVICE: &str = "std:wasm-http-bridge";
 pub const SSR_BRIDGE_SERVICE: &str = "std:ssr-bridge";
 pub type LiveEnvMap = Arc<RwLock<Arc<BTreeMap<String, String>>>>;
+
+struct EnvReloadEntry {
+    ctx: Context,
+    config: EnvConfig,
+    reader_dir: PathBuf,
+    process_env: BTreeMap<String, String>,
+    disposable: Option<Disposable>,
+}
+
+/// Tracks active `@cordisjs/env` fibers so watch-mode `.env` hot reloads can refresh `std:env`.
+#[derive(Clone, Default)]
+pub struct EnvReloadRegistry {
+    entries: Arc<Mutex<HashMap<u64, EnvReloadEntry>>>,
+    next_id: Arc<AtomicU64>,
+}
+
+impl EnvReloadRegistry {
+    pub fn new() -> Self {
+        Self {
+            entries: Arc::new(Mutex::new(HashMap::new())),
+            next_id: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    pub fn register(
+        &self,
+        ctx: Context,
+        config: EnvConfig,
+        reader_dir: PathBuf,
+        process_env: BTreeMap<String, String>,
+        disposable: Disposable,
+    ) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut entries = lock(&self.entries);
+        entries.insert(
+            id,
+            EnvReloadEntry {
+                ctx,
+                config,
+                reader_dir,
+                process_env,
+                disposable: Some(disposable),
+            },
+        );
+        id
+    }
+
+    pub fn unregister(&self, id: u64) {
+        let mut entries = lock(&self.entries);
+        entries.remove(&id);
+    }
+
+    /// Reloads all active `@cordisjs/env` fibers, replacing each fiber's `std:env` registration.
+    /// Fibers that have already been disposed are pruned cleanly, and fibers whose reload fails
+    /// keep their prior `std:env` registration.
+    pub async fn reload_all(&self) {
+        struct ReloadSnapshot {
+            id: u64,
+            ctx: Context,
+            config: EnvConfig,
+            reader_dir: PathBuf,
+            process_env: BTreeMap<String, String>,
+        }
+        let snapshot: Vec<ReloadSnapshot> = {
+            let mut entries = lock(&self.entries);
+            entries.retain(|_, e| {
+                !matches!(
+                    e.ctx.fiber().state(),
+                    FiberState::Disposed | FiberState::Unloading | FiberState::Failed
+                )
+            });
+            entries
+                .iter()
+                .map(|(&id, e)| ReloadSnapshot {
+                    id,
+                    ctx: e.ctx.clone(),
+                    config: e.config.clone(),
+                    reader_dir: e.reader_dir.clone(),
+                    process_env: e.process_env.clone(),
+                })
+                .collect()
+        };
+
+        for item in snapshot {
+            let ReloadSnapshot {
+                id,
+                ctx,
+                config,
+                reader_dir,
+                process_env,
+            } = item;
+            if matches!(
+                ctx.fiber().state(),
+                FiberState::Disposed | FiberState::Unloading | FiberState::Failed
+            ) {
+                self.unregister(id);
+                continue;
+            }
+            let reader = FsFileReader::new(reader_dir);
+            let Ok(loaded) = load_env_with_config(&reader, &process_env, &config) else {
+                continue;
+            };
+            let prior = {
+                let mut entries = lock(&self.entries);
+                let Some(entry) = entries.get_mut(&id) else {
+                    continue;
+                };
+                entry.disposable.take()
+            };
+            if let Some(old) = prior {
+                let _ = old.dispose().await;
+            }
+            if let Ok(new_disp) = ctx.provide_named("std:env", Arc::new(loaded)) {
+                let orphaned = {
+                    let mut entries = lock(&self.entries);
+                    if let Some(entry) = entries.get_mut(&id) {
+                        entry.disposable = Some(new_disp);
+                        None
+                    } else {
+                        Some(new_disp)
+                    }
+                };
+                if let Some(d) = orphaned {
+                    let _ = d.dispose().await;
+                }
+            }
+        }
+    }
+}
 
 fn ce(ctx: &str, e: impl std::fmt::Display) -> CoreError {
     CoreError::custom(format!("{ctx}: {e}"))
@@ -114,7 +245,7 @@ impl LateBindingHttpBridge {
         }
     }
     fn w(&self) -> std::sync::RwLockWriteGuard<'_, BridgeSlot> {
-        self.inner.write().unwrap_or_else(|p| p.into_inner())
+        write(&self.inner)
     }
     pub fn set_fallback(&self, s: Arc<wasm::WasmRpcService>) {
         self.w().1 = Some(s);
@@ -141,7 +272,7 @@ impl LateBindingHttpBridge {
             wasm::SERVICE_HTTP,
             move |caller, method, payload| {
                 let target = {
-                    let g = inner.read().unwrap_or_else(|p| p.into_inner());
+                    let g = read(&inner);
                     g.0.as_ref()
                         .map(|(_, s)| Arc::clone(s))
                         .or_else(|| g.1.clone())
@@ -196,8 +327,8 @@ pub fn register_wasm_rpc_bridges(
         Arc::clone(&live_env),
         wasm::ServerRouteRegistry::new(),
     );
-    let variables = wasm::VariablesStore::new()
-        .with_provider(move |_, k| ev.read().unwrap_or_else(|p| p.into_inner()).get(k).cloned());
+    let variables =
+        wasm::VariablesStore::new().with_provider(move |_, k| read(&ev).get(k).cloned());
 
     let lt = logger.clone();
     pn(
@@ -225,9 +356,7 @@ pub fn register_wasm_rpc_bridges(
     let env_svc = if allow.is_empty() {
         wasm::env_rpc_service_process(allow)
     } else {
-        wasm::env_rpc_service(allow, move |k| {
-            er.read().unwrap_or_else(|p| p.into_inner()).get(k).cloned()
-        })
+        wasm::env_rpc_service(allow, move |k| read(&er).get(k).cloned())
     };
     pn(ctx, wasm::SERVICE_ENV, env_svc)?;
     pn(ctx, wasm::SERVICE_KV, wasm::kv_rpc_service(kv.clone()))?;
@@ -326,6 +455,7 @@ pub fn register_builtin_components(
         route_registry,
         allow_loopback_http,
         None,
+        None,
         #[cfg(feature = "http")]
         http_bridge,
     );
@@ -341,19 +471,29 @@ pub fn register_builtin_components_with_wasm_loader(
     route_registry: wasm::ServerRouteRegistry,
     allow_loopback_http: bool,
     wasm_loader: Option<wasm::WasmPluginLoader>,
+    env_reload: Option<EnvReloadRegistry>,
     #[cfg(feature = "http")] http_bridge: Option<LateBindingHttpBridge>,
 ) {
     // `@cordisjs/env`: anchored strictly to `base_dir` (default `"."`) without double-prefixing.
     let (bd, em) = (base_dir.clone(), env_map.clone());
     reg_sync(map, "@cordisjs/env", move |ctx, decl| {
         let cfg = parse_env_config_value(&decl).map_err(|e| ce("@cordisjs/env config", e))?;
-        let reader = FsFileReader::new(bd.clone().unwrap_or_else(|| PathBuf::from(".")));
+        let reader_dir = bd.clone().unwrap_or_else(|| PathBuf::from("."));
+        let reader = FsFileReader::new(reader_dir.clone());
         let penv = em
             .as_ref()
             .map_or_else(|| std::env::vars().collect(), |m| (**m).clone());
         let loaded =
             load_env_with_config(&reader, &penv, &cfg).map_err(|e| ce("@cordisjs/env", e))?;
-        pn(&ctx, "std:env", loaded)?;
+        let disp = ctx.provide_named("std:env", Arc::new(loaded))?;
+        if let Some(ref reg) = env_reload {
+            let id = reg.register(ctx.clone(), cfg, reader_dir, penv, disp);
+            let reg_c = reg.clone();
+            return Ok(EffectOutput::sync(move || {
+                reg_c.unregister(id);
+                Ok(())
+            }));
+        }
         Ok(EffectOutput::None)
     });
     reg_sync(map, "@cordisjs/fs", move |ctx, _| {

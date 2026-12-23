@@ -1,9 +1,7 @@
-//! Core HTTP types: `HttpError`, `AbortController`, `ClientWebSocket`, fetch/ws events, `data:`/`file:` handlers.
+//! Core HTTP types: `HttpError`, `AbortController`, fetch event, `data:`/`file:` handlers.
 
 use std::fmt;
-use std::future::Future;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
@@ -11,17 +9,15 @@ use bytes::Bytes;
 pub use cordis_core::AbortSubscription;
 use cordis_core::{
     AbortController as CoreAbortController, AbortSignal as CoreAbortSignal, AbortedReasonFuture,
-    AsyncCascadeMode, CascadeMode, EventKey,
+    AsyncCascadeMode, EventKey,
 };
 use cordis_fs::Fs;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::body::{HttpResponse, RequestBody};
-use crate::config::{
-    HttpConfig, HttpHeaders, ProxyDescriptor, RedirectMode, decode_percent_strict, sanitize_url,
-};
-use crate::ssrf::HttpTlsConfig;
+use crate::config::{HttpConfig, HttpHeaders, RedirectMode, decode_percent_strict, sanitize_url};
+use crate::ssrf::{HttpTlsConfig, SSRF_BLOCKED_PREFIX};
 
 macro_rules! fns { ($($it:item)*) => { $($it)* }; }
 
@@ -83,7 +79,15 @@ impl HttpError {
             meta(&self) -> &HttpErrorMeta : &self.meta,
             message(&self) -> &str : &self.message,
             response(&self) -> Option<&HttpResponse> : self.response.as_deref(),
-            cause(&self) -> Option<&(dyn std::error::Error + Send + Sync + 'static)> : self.cause.as_deref()
+            cause(&self) -> Option<&(dyn std::error::Error + Send + Sync + 'static)> : self.cause.as_deref(),
+            is_timeout(&self) -> bool : self.meta.code == Some(HttpErrorCode::Timeout),
+            is_status(&self) -> bool : self.meta.code == Some(HttpErrorCode::StatusError),
+            is_redirect(&self) -> bool : self.meta.code == Some(HttpErrorCode::RedirectError),
+            is_decode(&self) -> bool : self.meta.code == Some(HttpErrorCode::DecodeError),
+            is_network(&self) -> bool : self.meta.code == Some(HttpErrorCode::NetworkError),
+            is_config(&self) -> bool : self.meta.code == Some(HttpErrorCode::ConfigError),
+            is_aborted(&self) -> bool : self.meta.code == Some(HttpErrorCode::Aborted),
+            is_retryable(&self) -> bool : self.meta.code.is_some_and(HttpErrorCode::is_retryable)
         ]
     );
     fns! {
@@ -147,150 +151,34 @@ pub struct FetchInit {
     pub headers_timeout: Option<u64>,
     pub body_timeout: Option<u64>,
     pub signal: Option<AbortSignal>,
-    pub proxy: Option<ProxyDescriptor>,
     pub pinned_addrs: Option<Vec<SocketAddr>>,
     pub block_private_ips: bool,
     pub allow_loopback: bool,
     pub tls: Option<Arc<HttpTlsConfig>>,
 }
 
-#[derive(Clone, Default)]
-pub struct WebSocketInit {
-    pub headers: HttpHeaders,
-    pub protocols: Vec<String>,
-    pub proxy: Option<ProxyDescriptor>,
-    pub timeout: Option<u64>,
-    pub max_payload: Option<usize>,
-    pub channel_capacity: Option<usize>,
-    pub pinned_addrs: Option<Vec<SocketAddr>>,
-    pub block_private_ips: bool,
-    pub allow_loopback: bool,
-    pub tls: Option<Arc<HttpTlsConfig>>,
+pub struct HttpFetchPayload {
+    pub url: Url,
+    pub init: Mutex<FetchInit>,
+    pub config: HttpConfig,
 }
-
-macro_rules! event_pair {
-    ($payload:ident, $init:ty, $ev:ident, $name:literal, $out:ty, $mode:ty) => {
-        pub struct $payload {
-            pub url: Url,
-            pub init: Mutex<$init>,
-            pub config: HttpConfig,
-        }
-        impl $payload {
-            pub fn init(&self) -> $init {
-                self.init.lock().map_or_default(|g| g.clone())
-            }
-        }
-        pub struct $ev;
-        impl EventKey for $ev {
-            const NAME: &'static str = $name;
-            type Payload = $payload;
-            type Output = Result<$out, HttpError>;
-            type Mode = $mode;
-        }
-    };
-}
-event_pair!(
-    HttpFetchPayload,
-    FetchInit,
-    HttpFetchEvent,
-    "http/fetch",
-    HttpResponse,
-    AsyncCascadeMode
-);
-event_pair!(
-    HttpWebSocketPayload,
-    WebSocketInit,
-    HttpWebSocketEvent,
-    "http/websocket",
-    ClientWebSocket,
-    CascadeMode
-);
-
-pub type WsRecvFuture = Pin<Box<dyn Future<Output = Option<Result<WsMessage, HttpError>>> + Send>>;
-pub type WsReadyFuture = Pin<Box<dyn Future<Output = Result<WsOpenInfo, HttpError>> + Send>>;
-
-#[derive(Debug, Clone, Default)]
-pub struct WsOpenInfo {
-    pub protocol: Option<String>,
-    pub headers: HttpHeaders,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WsMessage {
-    Text(String),
-    Binary(Vec<u8>),
-    Ping(Vec<u8>),
-    Pong(Vec<u8>),
-    Close { code: u16, reason: String },
-}
-
-pub trait WsHandleBackend: Send + Sync + 'static {
-    fn send(&self, msg: WsMessage) -> Result<(), HttpError>;
-    fn close(&self, code: u16, reason: &str);
-    fn is_closed(&self) -> bool {
-        false
-    }
-    fn close_info(&self) -> Option<(u16, String)> {
-        None
-    }
-    fn recv_box(&self) -> WsRecvFuture;
-    fn ready_box(&self) -> WsReadyFuture {
-        Box::pin(async { Ok(WsOpenInfo::default()) })
+impl HttpFetchPayload {
+    pub fn init(&self) -> FetchInit {
+        self.init.lock().map_or_default(|g| g.clone())
     }
 }
-
-struct MockWsBackend;
-fns! {
-    impl WsHandleBackend for MockWsBackend {
-        fn send(&self, _: WsMessage) -> Result<(), HttpError> { Ok(()) }
-        fn close(&self, _: u16, _: &str) {}
-        fn recv_box(&self) -> WsRecvFuture { Box::pin(async { None }) }
-    }
-}
-
-struct WsInner {
-    backend: Arc<dyn WsHandleBackend>,
-    closed: Mutex<Option<(u16, String)>>,
-    close_listeners: Mutex<Vec<Box<dyn FnOnce() + Send + 'static>>>,
-}
-impl Drop for WsInner {
-    fn drop(&mut self) {
-        if self.closed.lock().is_ok_and(|g| g.is_none()) {
-            self.backend.close(1000, "");
-        }
-    }
-}
-
-#[derive(Clone)]
-pub struct ClientWebSocket {
-    inner: Arc<WsInner>,
-}
-#[derive(Clone)]
-pub(crate) struct WeakWebSocket(std::sync::Weak<WsInner>);
-fns! {
-    impl WeakWebSocket { pub(crate) fn upgrade(&self) -> Option<ClientWebSocket> { self.0.upgrade().map(|inner| ClientWebSocket { inner }) } }
-    impl fmt::Debug for ClientWebSocket { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct("ClientWebSocket").field("closed", &self.is_closed()).finish() } }
-}
-impl ClientWebSocket {
-    fns! {
-        pub fn from_backend(backend: Arc<dyn WsHandleBackend>) -> Self { Self { inner: Arc::new(WsInner { backend, closed: Mutex::new(None), close_listeners: Mutex::new(Vec::new()) }) } }
-        pub(crate) fn downgrade(&self) -> WeakWebSocket { WeakWebSocket(Arc::downgrade(&self.inner)) }
-        pub fn mock() -> Self { Self::from_backend(Arc::new(MockWsBackend)) }
-        pub fn send(&self, msg: WsMessage) -> Result<(), HttpError> { if self.is_closed() { return Err(HttpError::simple(HttpErrorCode::NetworkError, "WebSocket is closed")); } self.inner.backend.send(msg) }
-        pub fn is_closed(&self) -> bool { self.inner.closed.lock().map_or(true, |g| g.is_some()) || self.inner.backend.is_closed() }
-        pub fn close_info(&self) -> Option<(u16, String)> { self.inner.closed.lock().ok().and_then(|g| g.clone()).or_else(|| self.inner.backend.close_info()) }
-        pub fn add_close_listener<F: FnOnce() + Send + 'static>(&self, cb: F) { if self.is_closed() { cb(); } else if let Ok(mut ls) = self.inner.close_listeners.lock() { ls.push(Box::new(cb)); } }
-        pub async fn recv(&self) -> Option<Result<WsMessage, HttpError>> { self.inner.backend.recv_box().await }
-        pub async fn ready(&self) -> Result<WsOpenInfo, HttpError> { self.inner.backend.ready_box().await }
-        pub fn close(&self, code: u16, reason: &str) {
-            let fire = self.inner.closed.lock().is_ok_and(|mut g| g.replace((code, reason.to_owned())).is_none());
-            self.inner.backend.close(code, reason);
-            if fire && let Ok(mut ls) = self.inner.close_listeners.lock() { for cb in std::mem::take(&mut *ls) { cb(); } }
-        }
-    }
+pub struct HttpFetchEvent;
+impl EventKey for HttpFetchEvent {
+    const NAME: &'static str = "http/fetch";
+    type Payload = HttpFetchPayload;
+    type Output = Result<HttpResponse, HttpError>;
+    type Mode = AsyncCascadeMode;
 }
 
 fns! { pub fn handle_data_url(url: &Url, init: &FetchInit) -> Result<Option<HttpResponse>, HttpError> { if url.scheme() != "data" { return Ok(None); }
+if init.block_private_ips { return Err(HttpError::config_error(format!("{SSRF_BLOCKED_PREFIX} disallowed scheme 'data'"))); }
 if !matches!(init.method.as_str(), "GET" | "HEAD") { return Ok(Some( HttpResponse::empty(405, "Method Not Allowed").with_url(url.as_str()), )); } let (meta, data) = url .as_str() .strip_prefix("data:") .unwrap_or("") .split_once(',') .ok_or_else(|| HttpError::invalid_url("invalid data: URL (missing comma)"))?; let (mut b64, mut media) = (false, Vec::new()); for p in meta.split(';') { if p.eq_ignore_ascii_case("base64") { b64 = true; } else if !p.is_empty() { media.push(p); } } let ct = match media.first() { None => "text/plain;charset=US-ASCII".into(), Some(f) if f.contains('=') => format!("text/plain;{}", media.join(";")), _ => media.join(";"), }; let bytes = if b64 { let cleaned: String = data.chars().filter(|c| !c.is_ascii_whitespace()).collect(); BASE64_STANDARD .decode(cleaned.as_bytes()) .map_err(|e| HttpError::decode_error(format!("invalid base64: {e}")))? } else { decode_percent_strict(data) .map_err(|e| HttpError::decode_error(format!("invalid percent-encoding: {e}")))? .into_bytes() }; let body = if init.method.eq_ignore_ascii_case("HEAD") { Bytes::new() } else { Bytes::from(bytes) }; Ok(Some( HttpResponse::new(200, "OK", body) .with_url(url.as_str()) .with_header("content-type", ct), )) } }
 
-fns! { pub async fn handle_file_url( url: &Url, init: &FetchInit, fs: &Fs, ) -> Result<Option<HttpResponse>, HttpError> { if url.scheme() != "file" { return Ok(None); } let href = url.as_str(); if !matches!(init.method.as_str(), "GET" | "HEAD") { return Ok(Some( HttpResponse::empty(405, "Method Not Allowed").with_url(href), )); } let Ok(file) = fs.file(href) else { return Ok(Some(HttpResponse::empty(400, "Bad Request").with_url(href))); }; let mut stream = match file.stream(None) { Ok(s) => s, Err(err) => { let msg = err.to_string(); let status = if msg.contains("NotFound") || msg.contains("not found") { 404 } else { 500 }; return Ok(Some(HttpResponse::empty(status, msg).with_url(href))); } }; let ct = match url.path().rsplit('.').next().map(str::to_ascii_lowercase).as_deref() { Some("txt" | "md" | "csv" | "log") => "text/plain; charset=utf-8", Some("html" | "htm") => "text/html; charset=utf-8", Some("json") => "application/json", Some("xml") => "application/xml", Some("js" | "mjs") => "text/javascript", Some("css") => "text/css", _ => "application/octet-stream", }; use futures_util::StreamExt as _; let first = match stream.next().await { Some(Ok(b)) => Some(Bytes::from(b)), Some(Err(err)) => { let msg = err.to_string(); let status = if msg.contains("NotFound") || msg.contains("not found") { 404 } else { 500 }; return Ok(Some(HttpResponse::empty(status, msg).with_url(href))); } None => None, }; if init.method == "HEAD" { return Ok(Some( HttpResponse::empty(200, "OK") .with_url(href) .with_header("content-type", ct), )); } let (m_o, u_o) = (init.method.clone(), href.to_owned()); let rest = stream.map(move |c| { c.map(Bytes::from) .map_err(|e| HttpError::network(&m_o, &u_o, e.to_string(), None)) }); let byte_stream = futures_util::stream::iter(first.into_iter().map(Ok)).chain(rest); Ok(Some( HttpResponse::streaming(200, "OK", byte_stream) .with_url(href) .with_header("content-type", ct), )) } }
+fns! { pub async fn handle_file_url( url: &Url, init: &FetchInit, fs: &Fs, ) -> Result<Option<HttpResponse>, HttpError> { if url.scheme() != "file" { return Ok(None); }
+if init.block_private_ips { return Err(HttpError::config_error(format!("{SSRF_BLOCKED_PREFIX} disallowed scheme 'file'"))); }
+let href = url.as_str(); if !matches!(init.method.as_str(), "GET" | "HEAD") { return Ok(Some( HttpResponse::empty(405, "Method Not Allowed").with_url(href), )); } let Ok(file) = fs.file(href) else { return Ok(Some(HttpResponse::empty(400, "Bad Request").with_url(href))); }; let mut stream = match file.stream(None) { Ok(s) => s, Err(err) => { let msg = err.to_string(); let status = if msg.contains("NotFound") || msg.contains("not found") { 404 } else { 500 }; return Ok(Some(HttpResponse::empty(status, msg).with_url(href))); } }; let ct = match url.path().rsplit('.').next().map(str::to_ascii_lowercase).as_deref() { Some("txt" | "md" | "csv" | "log") => "text/plain; charset=utf-8", Some("html" | "htm") => "text/html; charset=utf-8", Some("json") => "application/json", Some("xml") => "application/xml", Some("js" | "mjs") => "text/javascript", Some("css") => "text/css", _ => "application/octet-stream", }; use futures_util::StreamExt as _; let first = match stream.next().await { Some(Ok(b)) => Some(Bytes::from(b)), Some(Err(err)) => { let msg = err.to_string(); let status = if msg.contains("NotFound") || msg.contains("not found") { 404 } else { 500 }; return Ok(Some(HttpResponse::empty(status, msg).with_url(href))); } None => None, }; if init.method == "HEAD" { return Ok(Some( HttpResponse::empty(200, "OK") .with_url(href) .with_header("content-type", ct), )); } let (m_o, u_o) = (init.method.clone(), href.to_owned()); let rest = stream.map(move |c| { c.map(Bytes::from) .map_err(|e| HttpError::network(&m_o, &u_o, e.to_string(), None)) }); let byte_stream = futures_util::stream::iter(first.into_iter().map(Ok)).chain(rest); Ok(Some( HttpResponse::streaming(200, "OK", byte_stream) .with_url(href) .with_header("content-type", ct), )) } }

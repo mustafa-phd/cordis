@@ -11,7 +11,8 @@ use bytes::Bytes;
 use cordis_core::Context;
 use cordis_http::{
     AbortController, DecodedValue, HeaderPatch, Http, HttpConfig, HttpErrorCode, MemoryCookieJar,
-    MultipartForm, MultipartPart, RedirectMode, RequestBody, ResponseType, RetryConfig,
+    MultipartForm, MultipartPart, RedirectMode, RequestBody, RequestConfig, ResponseType,
+    RetryConfig,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -788,7 +789,7 @@ async fn builder_options_cookies_redirects_limits_retry_abort_and_ssrf() {
     )
     .unwrap();
 
-    // CookieStore + timeouts + decompression/SSE limits + proxy/no_proxy + pinned_addrs + block_private_ips + allow_loopback
+    // CookieStore + timeouts + decompression/SSE limits + pinned_addrs + block_private_ips + allow_loopback
     let jar = Arc::new(MemoryCookieJar::new());
     let r1 = http
         .get("/set-cookie")
@@ -800,8 +801,6 @@ async fn builder_options_cookies_redirects_limits_retry_abort_and_ssrf() {
         .auto_decompress(true)
         .max_decompression_ratio(20)
         .max_sse_event_bytes(1024)
-        .proxy_agent("http://127.0.0.1:1")
-        .no_proxy(vec!["127.0.0.1".into()])
         .pinned_addrs(vec![addr])
         .block_private_ips(true)
         .allow_loopback(true)
@@ -885,6 +884,285 @@ async fn builder_options_cookies_redirects_limits_retry_abort_and_ssrf() {
         .await
         .unwrap_err();
     assert_eq!(abort_err.code(), Some(HttpErrorCode::Aborted));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn try_clone_replayable_executes_independently_and_rejects_streams() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let (base, _addr, server) = spawn_test_server(move |method, path, headers, body| {
+        let hits = Arc::clone(&hits_srv);
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            let reply = EchoResponse {
+                method,
+                path,
+                auth: headers
+                    .get("authorization")
+                    .and_then(|v| v.first())
+                    .cloned(),
+                omitted_present: headers.contains_key("x-clone-only"),
+                multi: headers.get("x-shared").cloned().unwrap_or_default(),
+                content_type: headers.get("content-type").and_then(|v| v.first()).cloned(),
+                body: String::from_utf8_lossy(&body).into_owned(),
+            };
+            (
+                200,
+                vec![("Content-Type".into(), "application/json".into())],
+                serde_json::to_vec(&reply).unwrap(),
+            )
+        }
+    })
+    .await;
+
+    let ctx = Context::new();
+    let http = Http::register(
+        &ctx,
+        HttpConfig {
+            base_url: Some(base),
+            ..HttpConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Direct RequestConfig::try_clone: replayable succeeds, streaming returns None
+    let replayable_cfg = RequestConfig::new()
+        .method("POST")
+        .header("X-Test", "1")
+        .param("k", "v")
+        .body("hello");
+    let cloned_cfg = replayable_cfg
+        .try_clone()
+        .expect("replayable RequestConfig should clone");
+    assert_eq!(cloned_cfg.method.as_deref(), Some("POST"));
+    assert_eq!(cloned_cfg.params, vec![("k".into(), "v".into())]);
+    assert!(cloned_cfg.body.is_replayable());
+
+    let streaming_cfg = RequestConfig::new().body(RequestBody::stream(
+        futures_util::stream::iter(vec![Ok(Bytes::from_static(b"chunk"))]),
+        Some("application/octet-stream".into()),
+    ));
+    assert!(streaming_cfg.try_clone().is_none());
+
+    // Replayable RequestBuilder::try_clone executes both original and mutated clone independently
+    let payload = ItemPayload {
+        name: "cloned-item".into(),
+        count: 9,
+    };
+    let original = http
+        .post("/items")
+        .bearer_auth("tok_clone")
+        .header("X-Shared", "base")
+        .param("a", "1")
+        .json(&payload);
+    let cloned = original
+        .try_clone()
+        .expect("replayable RequestBuilder should clone")
+        .header("X-Clone-Only", "yes")
+        .param("b", "2");
+
+    let orig_resp: EchoResponse = original.send().await.unwrap().json().await.unwrap();
+    let clone_resp: EchoResponse = cloned.send().await.unwrap().json().await.unwrap();
+
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert_eq!(orig_resp.method, "POST");
+    assert_eq!(orig_resp.path, "/items?a=1");
+    assert_eq!(orig_resp.auth.as_deref(), Some("Bearer tok_clone"));
+    assert!(!orig_resp.omitted_present);
+    assert_eq!(orig_resp.multi, vec!["base".to_string()]);
+    assert_eq!(
+        serde_json::from_str::<ItemPayload>(&orig_resp.body).unwrap(),
+        payload
+    );
+
+    assert_eq!(clone_resp.method, "POST");
+    assert_eq!(clone_resp.path, "/items?a=1&b=2");
+    assert_eq!(clone_resp.auth.as_deref(), Some("Bearer tok_clone"));
+    assert!(clone_resp.omitted_present);
+    assert_eq!(clone_resp.multi, vec!["base".to_string()]);
+    assert_eq!(
+        serde_json::from_str::<ItemPayload>(&clone_resp.body).unwrap(),
+        payload
+    );
+
+    // Streaming RequestBuilder::try_clone returns None (direct stream, streaming multipart, and stream + build_err)
+    let stream_builder = http.post("/stream").body(RequestBody::stream(
+        futures_util::stream::iter(vec![Ok(Bytes::from_static(b"part1"))]),
+        Some("application/octet-stream".into()),
+    ));
+    assert!(stream_builder.try_clone().is_none());
+
+    let stream_multipart =
+        http.post("/upload")
+            .multipart(MultipartForm::new().part(MultipartPart::stream(
+                "file",
+                futures_util::stream::iter(vec![Ok(Bytes::from_static(b"mp"))]),
+            )));
+    assert!(stream_multipart.try_clone().is_none());
+
+    let stream_with_err = http
+        .post("/stream")
+        .body(RequestBody::stream(
+            futures_util::stream::iter(vec![Ok(Bytes::from_static(b"part1"))]),
+            None,
+        ))
+        .bearer_auth("bad\r\ntoken");
+    assert!(stream_with_err.try_clone().is_none());
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn try_clone_preserves_deferred_build_err_for_replayable_builder() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let (base, _addr, server) = spawn_test_server(move |_, _, _, _| {
+        let hits = Arc::clone(&hits_srv);
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            (200, vec![], b"ok".to_vec())
+        }
+    })
+    .await;
+
+    let ctx = Context::new();
+    let http = Http::register(
+        &ctx,
+        HttpConfig {
+            base_url: Some(base),
+            ..HttpConfig::default()
+        },
+    )
+    .unwrap();
+
+    let original = http
+        .post("/never")
+        .body("replayable")
+        .bearer_auth("invalid\r\ntoken");
+    let cloned = original
+        .try_clone()
+        .expect("replayable builder with deferred build_err should still clone");
+
+    let err_orig = original.send().await.unwrap_err();
+    let err_clone = cloned.send().await.unwrap_err();
+
+    assert!(err_orig.is_config());
+    assert!(err_clone.is_config());
+    assert_eq!(err_orig.message(), err_clone.message());
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn live_http_error_predicates_match_server_failures() {
+    let (base, _addr, server) = spawn_test_server(|_method, path, _, _| async move {
+        match path.as_str() {
+            "/status" => (
+                404,
+                vec![("Content-Type".into(), "text/plain".into())],
+                b"missing".to_vec(),
+            ),
+            "/redir" => (302, vec![("Location".into(), "/status".into())], Vec::new()),
+            "/bad-json" => (
+                200,
+                vec![("Content-Type".into(), "application/json".into())],
+                b"{not-valid-json".to_vec(),
+            ),
+            "/slow" => {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                (200, vec![], b"late".to_vec())
+            }
+            _ => (200, vec![], b"ok".to_vec()),
+        }
+    })
+    .await;
+
+    let ctx = Context::new();
+    let http = Http::register(
+        &ctx,
+        HttpConfig {
+            base_url: Some(base),
+            ..HttpConfig::default()
+        },
+    )
+    .unwrap();
+
+    // StatusError
+    let status_err = http
+        .get("/status")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap_err();
+    assert!(status_err.is_status());
+    assert!(!status_err.is_retryable());
+    assert_eq!(status_err.status(), Some(404));
+
+    // RedirectError
+    let redir_err = http
+        .get("/redir")
+        .redirect(RedirectMode::Follow)
+        .max_redirects(0)
+        .send()
+        .await
+        .unwrap_err();
+    assert!(redir_err.is_redirect());
+    assert!(!redir_err.is_retryable());
+
+    // DecodeError
+    let decode_err = http
+        .get("/bad-json")
+        .send()
+        .await
+        .unwrap()
+        .json::<ItemPayload>()
+        .await
+        .unwrap_err();
+    assert!(decode_err.is_decode());
+    assert!(!decode_err.is_retryable());
+
+    // ConfigError
+    let config_err = http
+        .get("/status")
+        .bearer_auth("bad\r\ntoken")
+        .send()
+        .await
+        .unwrap_err();
+    assert!(config_err.is_config());
+    assert!(!config_err.is_retryable());
+
+    // Aborted
+    let ctrl = AbortController::new();
+    ctrl.abort("live-abort");
+    let abort_err = http
+        .get("/status")
+        .signal(ctrl.signal())
+        .send()
+        .await
+        .unwrap_err();
+    assert!(abort_err.is_aborted());
+    assert!(!abort_err.is_retryable());
+
+    // Timeout (retryable)
+    let timeout_err = http.get("/slow").timeout(50).send().await.unwrap_err();
+    assert!(timeout_err.is_timeout());
+    assert!(timeout_err.is_retryable());
+
+    // NetworkError (retryable): bind an ephemeral port and drop it so connection is refused
+    let unused_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_port = unused_listener.local_addr().unwrap().port();
+    drop(unused_listener);
+    let net_err = http
+        .get(format!("http://127.0.0.1:{closed_port}/unreachable"))
+        .send()
+        .await
+        .unwrap_err();
+    assert!(net_err.is_network());
+    assert!(net_err.is_retryable());
 
     server.abort();
 }

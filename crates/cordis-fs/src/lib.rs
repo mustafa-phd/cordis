@@ -1,19 +1,15 @@
 //! Pure-Rust virtual filesystem core and built-in providers (`local`, `memory`) for Cordis.
 
-mod control;
 mod core;
-mod search;
-
 pub mod fs;
 #[cfg(feature = "local")]
 pub mod local;
 #[cfg(feature = "memory")]
 pub mod memory;
 
-pub use control::{intercept, watcher};
-pub use core::{entry, error, path, provider, ref_, version, write};
-pub use search::{filter, glob};
-
+pub use core::{
+    entry, error, filter, glob, intercept, path, provider, ref_, version, watcher, write,
+};
 pub use entry::{
     DirEntry, EntryType, MkdirOptions, ReadOptions, ReaddirEntry, RealpathResult, RemoveOptions,
     ResolveAndStatResult, StatOptions, Stats, TransferOptions, VersionedText, WriteOptions,

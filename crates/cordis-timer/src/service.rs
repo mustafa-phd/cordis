@@ -11,7 +11,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use cordis_core::{AbortSignal, Context, Scoped, Service, lock::lock};
 use tokio::{sync::Notify, task::AbortHandle, time::Instant};
 
-use crate::{ConflictPolicy, CronSchedule, NamedTimerError, NamedTimerInfo, NamedTimerKind};
+use crate::{
+    ConflictPolicy, CronSchedule, NamedTimerError, NamedTimerInfo, NamedTimerKind, OverlapPolicy,
+};
 
 const NO_NEXT_RUN: i64 = i64::MIN;
 const WALL_CLOCK_RESYNC_MS: i64 = 1_000;
@@ -94,18 +96,19 @@ impl TimerScope {
         start: Instant,
         d: Duration,
         mut sched: Option<i64>,
-        st: Option<Arc<NamedState>>,
-        cb: impl Fn(),
+        track_sched: bool,
+        mut on_tick: impl FnMut(Option<i64>),
     ) {
         let mut ticker = tokio::time::interval_at(start, d);
         while self.race_abort(ticker.tick()).await.is_some() {
-            if let Some(ref st) = st {
+            let next = if track_sched {
                 let base = sched.map_or_else(current_utc_ms, |ms| current_utc_ms().max(ms));
                 sched = add_delay_ms(base, d);
-                st.fire(sched, &cb);
+                sched
             } else {
-                cb();
-            }
+                None
+            };
+            on_tick(next);
         }
     }
 
@@ -114,8 +117,7 @@ impl TimerScope {
         mut anchor: Instant,
         sched: CronSchedule,
         mut base: i64,
-        st: Option<Arc<NamedState>>,
-        cb: impl Fn(),
+        mut on_tick: impl FnMut(Option<i64>),
     ) {
         let mut next = sched.next_utc_millis_after(base);
         while let Some(due) = next {
@@ -130,12 +132,141 @@ impl TimerScope {
             }
             let now = resolve_cron_now_ms(&mut anchor, &mut base);
             next = sched.next_utc_millis_after(due.max(now));
-            if let Some(ref st) = st {
-                st.fire(next, &cb);
-            } else {
-                cb();
+            on_tick(next);
+        }
+    }
+}
+
+struct ActiveGuard(Arc<AtomicUsize>);
+
+impl ActiveGuard {
+    fn acquire(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+
+    fn try_acquire_exclusive(counter: &Arc<AtomicUsize>) -> Option<Self> {
+        counter
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(Arc::clone(counter)))
+    }
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[derive(Default)]
+struct InFlightState {
+    closed: bool,
+    handles: Vec<AbortHandle>,
+}
+
+#[derive(Default)]
+struct InFlightTasks(Mutex<InFlightState>);
+
+impl InFlightTasks {
+    fn track(&self, handle: AbortHandle) {
+        let mut state = lock(&self.0);
+        if state.closed {
+            drop(state);
+            handle.abort();
+            return;
+        }
+        state.handles.retain(|h| !h.is_finished());
+        state.handles.push(handle);
+    }
+
+    fn abort_all(&self) {
+        let handles = {
+            let mut state = lock(&self.0);
+            state.closed = true;
+            std::mem::take(&mut state.handles)
+        };
+        for h in handles {
+            h.abort();
+        }
+    }
+}
+
+struct AsyncRunner {
+    scope: TimerScope,
+    overlap: OverlapPolicy,
+    state: Option<Arc<NamedState>>,
+    active: Arc<AtomicUsize>,
+    in_flight: Arc<InFlightTasks>,
+}
+
+impl AsyncRunner {
+    fn new(
+        scope: TimerScope,
+        overlap: OverlapPolicy,
+        state: Option<Arc<NamedState>>,
+        in_flight: Arc<InFlightTasks>,
+    ) -> Self {
+        let active = state
+            .as_ref()
+            .map_or_else(Arc::default, |st| Arc::clone(&st.active));
+        Self {
+            scope,
+            overlap,
+            state,
+            active,
+            in_flight,
+        }
+    }
+
+    fn on_tick<F, Fut>(&self, next: Option<i64>, cb: &F)
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        if let Some(st) = &self.state {
+            st.next_ms
+                .store(next.unwrap_or(NO_NEXT_RUN), Ordering::Release);
+            if st.paused.load(Ordering::Acquire) {
+                st.skipped.fetch_add(1, Ordering::AcqRel);
+                return;
             }
         }
+        if self.scope.is_disposed() {
+            return;
+        }
+        let guard = match self.overlap {
+            OverlapPolicy::SkipIfRunning => {
+                let Some(guard) = ActiveGuard::try_acquire_exclusive(&self.active) else {
+                    if let Some(st) = &self.state {
+                        st.skipped.fetch_add(1, Ordering::AcqRel);
+                    }
+                    return;
+                };
+                guard
+            }
+            OverlapPolicy::AllowConcurrent => ActiveGuard::acquire(&self.active),
+        };
+        if let Some(st) = &self.state {
+            st.last_ms.store(current_utc_ms(), Ordering::Release);
+            st.runs.fetch_add(1, Ordering::AcqRel);
+        }
+        let Ok(fut) = catch_unwind(AssertUnwindSafe(cb)) else {
+            return;
+        };
+        let scope = self.scope.clone();
+        let handle = tokio::spawn(async move {
+            let _guard = guard;
+            let _ = scope.race_abort(fut).await;
+        })
+        .abort_handle();
+        self.in_flight.track(handle);
+    }
+}
+
+impl Drop for AsyncRunner {
+    fn drop(&mut self) {
+        self.in_flight.abort_all();
     }
 }
 
@@ -145,7 +276,7 @@ struct NamedState {
     last_ms: AtomicI64,
     runs: AtomicU64,
     skipped: AtomicU64,
-    active: AtomicUsize,
+    active: Arc<AtomicUsize>,
 }
 
 impl NamedState {
@@ -156,19 +287,15 @@ impl NamedState {
             last_ms: AtomicI64::new(NO_NEXT_RUN),
             runs: AtomicU64::new(0),
             skipped: AtomicU64::new(0),
-            active: AtomicUsize::new(0),
+            active: Arc::new(AtomicUsize::new(0)),
         })
     }
 
     fn run(&self, f: impl FnOnce()) {
         self.last_ms.store(current_utc_ms(), Ordering::Release);
         self.runs.fetch_add(1, Ordering::AcqRel);
-        self.active.fetch_add(1, Ordering::AcqRel);
-        let res = catch_unwind(AssertUnwindSafe(f));
-        self.active.fetch_sub(1, Ordering::AcqRel);
-        if let Err(p) = res {
-            std::panic::resume_unwind(p);
-        }
+        let _guard = ActiveGuard::acquire(&self.active);
+        f();
     }
 
     fn fire(&self, next: Option<i64>, cb: &impl Fn()) {
@@ -358,7 +485,7 @@ impl Drop for TimeoutDriver {
 enum HandleKind {
     Noop,
     Timeout(Arc<dyn TimeoutTask>),
-    Abort(AbortHandle),
+    Abort(AbortHandle, Option<Arc<InFlightTasks>>),
     Named(RegistryMap, String, u64),
 }
 
@@ -370,10 +497,15 @@ impl TimerHandle {
         match &self.0 {
             HandleKind::Noop => {}
             HandleKind::Timeout(t) => t.finish(false),
-            HandleKind::Abort(ab) => ab.abort(),
+            HandleKind::Abort(ab, in_flight) => {
+                ab.abort();
+                if let Some(tasks) = in_flight {
+                    tasks.abort_all();
+                }
+            }
             HandleKind::Named(reg, name, gen_id) => {
                 if let Some(e) = remove_if_gen(&mut lock(reg).1, name, *gen_id) {
-                    e.4.abort();
+                    e.abort();
                 }
             }
         }
@@ -386,7 +518,17 @@ struct NamedEntry(
     TimerScope,
     Arc<NamedState>,
     AbortHandle,
+    Option<Arc<InFlightTasks>>,
 );
+
+impl NamedEntry {
+    fn abort(&self) {
+        self.4.abort();
+        if let Some(tasks) = &self.5 {
+            tasks.abort_all();
+        }
+    }
+}
 
 struct NamedGuard {
     registry: RegistryMap,
@@ -443,13 +585,14 @@ impl TimerService {
 
     fn spawn_abort<F: Future<Output = ()> + Send + 'static>(
         &self,
+        in_flight: Option<Arc<InFlightTasks>>,
         make: impl FnOnce(TimerScope) -> F,
     ) -> TimerHandle {
         if self.scope.is_disposed() {
             return TimerHandle(HandleKind::Noop);
         }
         let ab = tokio::spawn(make(self.scope.clone())).abort_handle();
-        TimerHandle(HandleKind::Abort(ab))
+        TimerHandle(HandleKind::Abort(ab, in_flight))
     }
 
     pub fn timeout_cb<F: FnOnce() + Send + 'static>(&self, delay: Duration, cb: F) -> TimerHandle {
@@ -460,13 +603,48 @@ impl TimerService {
             .schedule(self.scope.clone(), Instant::now() + delay, cb)
     }
 
+    pub fn timeout_async<F, Fut>(&self, delay: Duration, cb: F) -> TimerHandle
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let dl = Instant::now() + delay;
+        self.spawn_abort(None, move |s| async move {
+            if s.race_abort(tokio::time::sleep_until(dl)).await.is_some() && !s.is_disposed() {
+                let _ = s.race_abort(cb()).await;
+            }
+        })
+    }
+
     pub fn interval_cb<F: Fn() + Send + Sync + 'static>(
         &self,
         delay: Duration,
         cb: F,
     ) -> TimerHandle {
         let d = delay.max(Duration::from_millis(1));
-        self.spawn_abort(|s| s.run_interval(Instant::now() + d, d, None, None, cb))
+        self.spawn_abort(None, move |s| {
+            s.run_interval(Instant::now() + d, d, None, false, move |_| cb())
+        })
+    }
+
+    pub fn interval_async<F, Fut>(
+        &self,
+        delay: Duration,
+        overlap: OverlapPolicy,
+        cb: F,
+    ) -> TimerHandle
+    where
+        F: Fn() -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let d = delay.max(Duration::from_millis(1));
+        let in_flight = Arc::new(InFlightTasks::default());
+        self.spawn_abort(Some(Arc::clone(&in_flight)), move |s| {
+            let runner = AsyncRunner::new(s.clone(), overlap, None, in_flight);
+            s.run_interval(Instant::now() + d, d, None, false, move |next| {
+                runner.on_tick(next, &cb);
+            })
+        })
     }
 
     pub fn cron_cb<F: Fn() + Send + Sync + 'static>(
@@ -475,7 +653,29 @@ impl TimerService {
         cb: F,
     ) -> TimerHandle {
         let sched = sched.clone();
-        self.spawn_abort(|s| s.run_cron(Instant::now(), sched, current_utc_ms(), None, cb))
+        self.spawn_abort(None, move |s| {
+            s.run_cron(Instant::now(), sched, current_utc_ms(), move |_| cb())
+        })
+    }
+
+    pub fn cron_async<F, Fut>(
+        &self,
+        sched: &CronSchedule,
+        overlap: OverlapPolicy,
+        cb: F,
+    ) -> TimerHandle
+    where
+        F: Fn() -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let sched = sched.clone();
+        let in_flight = Arc::new(InFlightTasks::default());
+        self.spawn_abort(Some(Arc::clone(&in_flight)), move |s| {
+            let runner = AsyncRunner::new(s.clone(), overlap, None, in_flight);
+            s.run_cron(Instant::now(), sched, current_utc_ms(), move |next| {
+                runner.on_tick(next, &cb);
+            })
+        })
     }
 
     fn register_named<Fut: Future<Output = ()> + Send + 'static>(
@@ -484,6 +684,7 @@ impl TimerService {
         kind: NamedTimerKind,
         next: Option<i64>,
         policy: ConflictPolicy,
+        in_flight: Option<Arc<InFlightTasks>>,
         make: impl FnOnce(Arc<NamedState>) -> Fut,
     ) -> NamedResult {
         if name.is_empty() {
@@ -511,11 +712,11 @@ impl TimerService {
             fut.await;
         })
         .abort_handle();
-        let entry = NamedEntry(gen_id, kind, self.scope.clone(), state, abort);
+        let entry = NamedEntry(gen_id, kind, self.scope.clone(), state, abort, in_flight);
         let old = reg.1.insert(name.clone(), entry);
         drop(reg);
         if let Some(old) = old {
-            old.4.abort();
+            old.abort();
         }
         let h = HandleKind::Named(Arc::clone(&self.registry), name, gen_id);
         Ok(TimerHandle(h))
@@ -534,9 +735,43 @@ impl TimerService {
             expression: sched.expression().to_owned(),
             utc_offset_secs: sched.utc_offset_secs(),
         };
-        self.register_named(name.into(), kind, next, policy, move |st| {
-            scope.run_cron(anchor, sched, start, Some(st), cb)
+        self.register_named(name.into(), kind, next, policy, None, move |st| {
+            scope.run_cron(anchor, sched, start, move |next| st.fire(next, &cb))
         })
+    }
+
+    pub fn named_cron_async<F, Fut>(
+        &self,
+        name: impl Into<String>,
+        sched: CronSchedule,
+        policy: ConflictPolicy,
+        overlap: OverlapPolicy,
+        cb: F,
+    ) -> NamedResult
+    where
+        F: Fn() -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let (anchor, start, scope) = (Instant::now(), current_utc_ms(), self.scope.clone());
+        let next = sched.next_utc_millis_after(start);
+        let kind = NamedTimerKind::Cron {
+            expression: sched.expression().to_owned(),
+            utc_offset_secs: sched.utc_offset_secs(),
+        };
+        let in_flight = Arc::new(InFlightTasks::default());
+        self.register_named(
+            name.into(),
+            kind,
+            next,
+            policy,
+            Some(Arc::clone(&in_flight)),
+            move |st| {
+                let runner = AsyncRunner::new(scope.clone(), overlap, Some(st), in_flight);
+                scope.run_cron(anchor, sched, start, move |next| {
+                    runner.on_tick(next, &cb);
+                })
+            },
+        )
     }
 
     pub fn named_interval_cb<F: Fn() + Send + Sync + 'static>(
@@ -555,9 +790,46 @@ impl TimerService {
             add_delay_ms(current_utc_ms(), d),
             self.scope.clone(),
         );
-        self.register_named(name.into(), kind, init, policy, move |st| {
-            scope.run_interval(start, d, init, Some(st), cb)
+        self.register_named(name.into(), kind, init, policy, None, move |st| {
+            scope.run_interval(start, d, init, true, move |next| st.fire(next, &cb))
         })
+    }
+
+    pub fn named_interval_async<F, Fut>(
+        &self,
+        name: impl Into<String>,
+        delay: Duration,
+        policy: ConflictPolicy,
+        overlap: OverlapPolicy,
+        cb: F,
+    ) -> NamedResult
+    where
+        F: Fn() -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let d = delay.max(Duration::from_millis(1));
+        let kind = NamedTimerKind::Interval {
+            delay_ms: ms_u64(d),
+        };
+        let (start, init, scope) = (
+            Instant::now() + d,
+            add_delay_ms(current_utc_ms(), d),
+            self.scope.clone(),
+        );
+        let in_flight = Arc::new(InFlightTasks::default());
+        self.register_named(
+            name.into(),
+            kind,
+            init,
+            policy,
+            Some(Arc::clone(&in_flight)),
+            move |st| {
+                let runner = AsyncRunner::new(scope.clone(), overlap, Some(st), in_flight);
+                scope.run_interval(start, d, init, true, move |next| {
+                    runner.on_tick(next, &cb);
+                })
+            },
+        )
     }
 
     pub fn named_timeout_cb<F: FnOnce() + Send + 'static>(
@@ -575,16 +847,65 @@ impl TimerService {
             Instant::now() + delay,
             add_delay_ms(current_utc_ms(), delay),
         );
-        self.register_named(name.into(), kind, init, policy, move |st| async move {
-            let wake = tokio::time::sleep_until(dl);
-            if scope.race_abort(wake).await.is_some() {
-                if st.paused.load(Ordering::Acquire) {
-                    st.skipped.fetch_add(1, Ordering::AcqRel);
-                } else {
-                    st.run(cb);
+        self.register_named(
+            name.into(),
+            kind,
+            init,
+            policy,
+            None,
+            move |st| async move {
+                let wake = tokio::time::sleep_until(dl);
+                if scope.race_abort(wake).await.is_some() {
+                    if st.paused.load(Ordering::Acquire) {
+                        st.skipped.fetch_add(1, Ordering::AcqRel);
+                    } else {
+                        st.run(cb);
+                    }
                 }
-            }
-        })
+            },
+        )
+    }
+
+    pub fn named_timeout_async<F, Fut>(
+        &self,
+        name: impl Into<String>,
+        delay: Duration,
+        policy: ConflictPolicy,
+        cb: F,
+    ) -> NamedResult
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let kind = NamedTimerKind::Timeout {
+            delay_ms: ms_u64(delay),
+        };
+        let (scope, dl, init) = (
+            self.scope.clone(),
+            Instant::now() + delay,
+            add_delay_ms(current_utc_ms(), delay),
+        );
+        self.register_named(
+            name.into(),
+            kind,
+            init,
+            policy,
+            None,
+            move |st| async move {
+                let wake = tokio::time::sleep_until(dl);
+                if scope.race_abort(wake).await.is_some() {
+                    st.next_ms.store(NO_NEXT_RUN, Ordering::Release);
+                    if st.paused.load(Ordering::Acquire) {
+                        st.skipped.fetch_add(1, Ordering::AcqRel);
+                    } else if !scope.is_disposed() {
+                        st.last_ms.store(current_utc_ms(), Ordering::Release);
+                        st.runs.fetch_add(1, Ordering::AcqRel);
+                        let _guard = ActiveGuard::acquire(&st.active);
+                        let _ = scope.race_abort(cb()).await;
+                    }
+                }
+            },
+        )
     }
 
     fn with_named<T>(&self, name: &str, f: impl FnOnce(&NamedEntry) -> T) -> Option<T> {
