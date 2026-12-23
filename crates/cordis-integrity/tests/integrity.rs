@@ -934,14 +934,31 @@ fn trust_store_resolve_key_public_api_handles_trusted_untrusted_and_revoked() {
 
 #[cfg(feature = "pqc")]
 #[test]
-fn ml_dsa_65_secret_key_needs_drop_and_clone_survives_drop() {
-  assert!(std::mem::needs_drop::<MlDsa65SecretKey>());
+fn ml_dsa_65_secret_key_zeroize_on_drop_debug_clone_and_all_zero_after_zeroize() {
+  use zeroize::{Zeroize, ZeroizeOnDrop};
+
+  fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+  assert_zeroize_on_drop::<MlDsa65SecretKey>();
+
   let kp = MlDsa65Keypair::from_seed(&[0xb1u8; ML_DSA_65_SEED_LEN]);
-  let sk_clone = kp.secret_key().clone();
+  let mut sk_clone = kp.secret_key().clone();
   let pk = kp.public_key().clone();
+  let sk_bytes = sk_clone.to_bytes();
+  assert_ne!(sk_bytes, [0u8; ML_DSA_65_SECRET_KEY_LEN]);
+
+  // Debug redacts raw secret key material.
+  let dbg = format!("{sk_clone:?}");
+  assert!(dbg.contains("[REDACTED]"));
+  assert!(!dbg.contains(&encode_hex_lower(&sk_bytes[..16])));
+
+  // Cloned secret key survives dropping the original keypair and continues signing.
   drop(kp);
   let sig = sk_clone.sign_deterministic(b"post-drop-signing", b"cordis.drop.v1").expect("cloned secret key signs after original dropped");
   assert!(pk.verify_strict(b"post-drop-signing", &sig, b"cordis.drop.v1").is_ok());
+
+  // Explicit zeroize() wipes the underlying key bytes to all zeros.
+  sk_clone.zeroize();
+  assert_eq!(sk_clone.to_bytes(), [0u8; ML_DSA_65_SECRET_KEY_LEN]);
 }
 
 #[cfg(feature = "pqc")]
@@ -960,20 +977,6 @@ fn ml_dsa_65_verify_rejects_oversized_context_lengths() {
   assert!(!kp.public_key().verify(msg, &sig, &ctx_512));
   assert_eq!(kp.public_key().verify_strict(msg, &sig, &ctx_256), Err(IntegrityError::ContextTooLong { actual: 256 }));
   assert_eq!(kp.public_key().verify_strict(msg, &sig, &ctx_512), Err(IntegrityError::ContextTooLong { actual: 512 }));
-}
-
-#[cfg(feature = "pqc")]
-#[test]
-fn pqc_secret_types_implement_drop_zeroization() {
-  assert!(std::mem::needs_drop::<MlDsa65SecretKey>());
-
-  // Exercise full ML-DSA-65 secret key lifecycle and explicit drop.
-  let kp = MlDsa65Keypair::from_seed(&[0xA1u8; ML_DSA_65_SEED_LEN]);
-  let sk_bytes = kp.secret_key().to_bytes();
-  let sk_copy = MlDsa65SecretKey::try_from_slice(&sk_bytes).expect("parse secret key");
-  let sig = sk_copy.sign_deterministic(b"drop-test", b"ctx").expect("sign");
-  assert!(kp.public_key().verify(b"drop-test", &sig, b"ctx"));
-  drop(sk_copy);
 }
 
 #[cfg(feature = "pqc")]
@@ -1087,31 +1090,152 @@ fn ledger_streaming_deserialize_seed_rejects_oversized_kind_and_entries_mid_stre
 
 #[cfg(feature = "pqc")]
 #[test]
-fn signed_envelope_rejects_bad_version_before_body_or_signature_deserialization() {
+fn signed_envelope_negative_verification_and_decode_matrix() {
   let kp = MlDsa65Keypair::from_seed(&[0xc1u8; ML_DSA_65_SEED_LEN]);
+  let other_kp = MlDsa65Keypair::from_seed(&[0xc2u8; ML_DSA_65_SEED_LEN]);
   let mut store = TrustStore::new();
   store.insert(kp.public_key().clone()).unwrap();
 
+  let ctx = b"cordis.test.env";
   let digest_fn = |v: u16, key_id: &Blake3Hash, body: &String| {
     let mut h = Blake3Hasher::new();
     h.update(b"cordis:test:env:v1\0").update(&v.to_le_bytes()).update(key_id.as_bytes()).update_len_prefixed(body.as_bytes());
     h.finalize()
   };
 
-  let env = SignedEnvelope::sign_deterministic(kp.secret_key(), 1, "hello".to_owned(), digest_fn, b"cordis.test.env").expect("sign envelope");
+  let env = SignedEnvelope::sign_deterministic(kp.secret_key(), 1, "hello".to_owned(), digest_fn, ctx).expect("sign envelope");
   let wire = env.to_postcard().expect("encode envelope");
   let decoded = SignedEnvelope::<String>::from_postcard(&wire, 1, "test envelope").expect("decode envelope");
   assert_eq!(decoded, env);
-  assert!(decoded.verify_signature(1, kp.public_key(), digest_fn, b"cordis.test.env", "test envelope").is_ok());
-  assert_eq!(decoded.verify_with_trust_store(1, &store, digest_fn, b"cordis.test.env", "test envelope"), Ok(kp.public_key().key_id()));
+  assert!(decoded.verify_signature(1, kp.public_key(), digest_fn, ctx, "test envelope").is_ok());
+  assert_eq!(decoded.verify_with_trust_store(1, &store, digest_fn, ctx, "test envelope"), Ok(kp.public_key().key_id()));
 
-  // Truncated payload with unsupported version 99 (no key_id, no body, no signature bytes at all)
-  // must fail with unsupported version error before attempting to allocate body/signature.
+  // 1. Exact max_bytes succeeds; exact_len - 1 fails with LimitExceeded.
+  let exact = SignedEnvelope::<String>::from_postcard_with_max_bytes(&wire, wire.len(), 1, "test envelope").expect("exact max_bytes succeeds");
+  assert_eq!(exact, env);
+  assert_eq!(
+    SignedEnvelope::<String>::from_postcard_with_max_bytes(&wire, wire.len() - 1, 1, "test envelope"),
+    Err(IntegrityError::LimitExceeded { kind: "postcard bytes", limit: wire.len() - 1, actual: wire.len() })
+  );
+
+  // 2. Unsupported version numbers rejected on truncated decode, full decode, and verification.
   let bad_version_only = encode_postcard(&99u16).unwrap();
   assert!(matches!(
     SignedEnvelope::<String>::from_postcard(&bad_version_only, 1, "test envelope"),
     Err(IntegrityError::Serialization(msg)) if msg.contains("unsupported test envelope version 99")
   ));
+  let mut bad_ver = env.clone();
+  bad_ver.version = 2;
+  let bad_ver_wire = bad_ver.to_postcard().unwrap();
+  assert!(matches!(
+    SignedEnvelope::<String>::from_postcard(&bad_ver_wire, 1, "test envelope"),
+    Err(IntegrityError::Serialization(msg)) if msg.contains("unsupported test envelope version 2")
+  ));
+  assert!(matches!(
+    bad_ver.verify_signature(1, kp.public_key(), digest_fn, ctx, "test envelope"),
+    Err(IntegrityError::Serialization(msg)) if msg.contains("unsupported test envelope version 2")
+  ));
+  assert!(matches!(
+    bad_ver.verify_with_trust_store(1, &store, digest_fn, ctx, "test envelope"),
+    Err(IntegrityError::Serialization(msg)) if msg.contains("unsupported test envelope version 2")
+  ));
+
+  // 3. Wrong signer key rejected (both key_id mismatch and forged key_id).
+  assert_eq!(env.verify_signature(1, other_kp.public_key(), digest_fn, ctx, "test envelope"), Err(IntegrityError::VerificationFailed));
+  let mut swapped_key = env.clone();
+  swapped_key.key_id = other_kp.public_key().key_id();
+  assert_eq!(swapped_key.verify_signature(1, other_kp.public_key(), digest_fn, ctx, "test envelope"), Err(IntegrityError::VerificationFailed));
+
+  // 4. Wrong context string rejected.
+  assert_eq!(env.verify_signature(1, kp.public_key(), digest_fn, b"wrong.ctx", "test envelope"), Err(IntegrityError::VerificationFailed));
+  assert_eq!(env.verify_with_trust_store(1, &store, digest_fn, b"wrong.ctx", "test envelope"), Err(IntegrityError::VerificationFailed));
+
+  // 5. Tampered payload bytes rejected.
+  let mut tampered_body = env.clone();
+  tampered_body.body = "tampered".to_owned();
+  assert_eq!(tampered_body.verify_signature(1, kp.public_key(), digest_fn, ctx, "test envelope"), Err(IntegrityError::VerificationFailed));
+  assert_eq!(tampered_body.verify_with_trust_store(1, &store, digest_fn, ctx, "test envelope"), Err(IntegrityError::VerificationFailed));
+
+  // 6. Tampered ML-DSA-65 signature bytes rejected.
+  let mut tampered_sig = env.clone();
+  let mut sig_bytes = *tampered_sig.signature.as_bytes();
+  sig_bytes[0] ^= 0x01;
+  tampered_sig.signature = MlDsa65Signature::from_bytes(sig_bytes);
+  assert_eq!(tampered_sig.verify_signature(1, kp.public_key(), digest_fn, ctx, "test envelope"), Err(IntegrityError::VerificationFailed));
+  assert_eq!(tampered_sig.verify_with_trust_store(1, &store, digest_fn, ctx, "test envelope"), Err(IntegrityError::VerificationFailed));
+
+  // 7. Oversized context (ML_DSA_65_MAX_CONTEXT_LEN + 1) rejected on sign and verify.
+  let oversized_ctx = [0x42u8; ML_DSA_65_MAX_CONTEXT_LEN + 1];
+  assert_eq!(SignedEnvelope::sign_deterministic(kp.secret_key(), 1, "hello".to_owned(), digest_fn, &oversized_ctx), Err(IntegrityError::ContextTooLong { actual: ML_DSA_65_MAX_CONTEXT_LEN + 1 }));
+  assert_eq!(env.verify_signature(1, kp.public_key(), digest_fn, &oversized_ctx, "test envelope"), Err(IntegrityError::ContextTooLong { actual: ML_DSA_65_MAX_CONTEXT_LEN + 1 }));
+  assert_eq!(env.verify_with_trust_store(1, &store, digest_fn, &oversized_ctx, "test envelope"), Err(IntegrityError::ContextTooLong { actual: ML_DSA_65_MAX_CONTEXT_LEN + 1 }));
+
+  // 8. UntrustedKey rejected by TrustStore.
+  let untrusted_env = SignedEnvelope::sign_deterministic(other_kp.secret_key(), 1, "untrusted".to_owned(), digest_fn, ctx).expect("sign untrusted");
+  assert_eq!(untrusted_env.verify_with_trust_store(1, &store, digest_fn, ctx, "test envelope"), Err(IntegrityError::UntrustedKey(other_kp.public_key().key_id())));
+
+  // 9. RevokedKey rejected by TrustStore.
+  let signer_id = kp.public_key().key_id();
+  assert!(store.revoke(signer_id));
+  assert_eq!(env.verify_with_trust_store(1, &store, digest_fn, ctx, "test envelope"), Err(IntegrityError::RevokedKey(signer_id)));
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn trust_store_remove_without_revocation_and_deserialize_revoked_filtering() {
+  let kp1 = MlDsa65Keypair::from_seed(&[0xd1u8; ML_DSA_65_SEED_LEN]);
+  let kp2 = MlDsa65Keypair::from_seed(&[0xd2u8; ML_DSA_65_SEED_LEN]);
+  let pk1 = kp1.public_key().clone();
+  let pk2 = kp2.public_key().clone();
+  let id1 = pk1.key_id();
+  let id2 = pk2.key_id();
+
+  // 1. TrustStore::remove removes an active key without revoking it, allowing re-insertion.
+  let mut store = TrustStore::new();
+  assert_eq!(store.insert(pk1.clone()), Ok(id1));
+  assert!(store.contains(&id1));
+  assert_eq!(store.remove(&id1), Some(pk1.clone()));
+  assert_eq!(store.remove(&id1), None);
+  assert!(!store.contains(&id1));
+  assert!(!store.is_revoked(&id1));
+  assert!(store.get(&id1).is_none());
+  assert_eq!(store.resolve_key(&id1), Err(IntegrityError::UntrustedKey(id1)));
+
+  assert_eq!(store.insert(pk1.clone()), Ok(id1));
+  assert!(store.contains(&id1));
+  assert_eq!(store.resolve_key(&id1), Ok(&pk1));
+
+  // 2. Deserializing a wire bundle whose active key list includes a revoked key filters it out.
+  let conflicting_wire = encode_postcard(&(vec![pk1.clone(), pk2.clone()], vec![id1])).expect("encode conflicting trust store wire");
+  for decoded in [TrustStore::from_postcard(&conflicting_wire).expect("from_postcard"), decode_postcard::<TrustStore>(&conflicting_wire).expect("decode_postcard")] {
+    assert!(decoded.is_revoked(&id1));
+    assert!(!decoded.contains(&id1));
+    assert!(decoded.get(&id1).is_none());
+    assert_eq!(decoded.resolve_key(&id1), Err(IntegrityError::RevokedKey(id1)));
+    assert!(decoded.contains(&id2));
+    assert_eq!(decoded.get(&id2), Some(&pk2));
+    assert_eq!(decoded.len(), 1);
+  }
+}
+
+#[cfg(feature = "ledger")]
+#[test]
+fn ledger_verify_rejects_evicted_count_u64_max_sequence_overflow() {
+  let anchor = blake3_hash(b"max-evicted-anchor");
+  let seed_wire = encode_postcard(&(u64::MAX, anchor, Vec::<LedgerEntry>::new())).expect("encode seed ledger");
+  let mut ledger: IntegrityLedger = postcard::from_bytes(&seed_wire).expect("raw deserialize seed ledger");
+
+  // Entry 0 has seq == u64::MAX (valid at index 0); entry 1 overflows u64::MAX.checked_add(1).
+  ledger.append("boundary.0", blake3_hash(b"payload-0"));
+  ledger.append("boundary.1", blake3_hash(b"payload-1"));
+  assert_eq!(ledger.evicted_count(), u64::MAX);
+  assert_eq!(ledger.len(), 2);
+
+  let expected = IntegrityError::SequenceMismatch { index: 1, expected: u64::MAX, actual: u64::MAX };
+  assert_eq!(ledger.verify(), Err(expected.clone()));
+
+  let wire = ledger.to_postcard().expect("encode overflow ledger");
+  assert_eq!(IntegrityLedger::from_postcard_verified(&wire), Err(expected));
 }
 
 #[cfg(all(feature = "ledger", feature = "pqc"))]

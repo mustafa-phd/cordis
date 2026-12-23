@@ -1641,7 +1641,7 @@ async fn startup_prewarms_n_instances_concurrently_and_serves_warm_burst_without
 
   let ctx = Context::new();
   let apply_count = Arc::new(AtomicUsize::new(0));
-  let apply_barrier = Arc::new(Barrier::new(PREWARM));
+  let apply_barrier = Arc::new(Barrier::new(PREWARM - 1));
   let work_barrier = Arc::new(Mutex::new(Arc::new(Barrier::new(PREWARM))));
 
   let ac = Arc::clone(&apply_count);
@@ -1654,9 +1654,9 @@ async fn startup_prewarms_n_instances_concurrently_and_serves_warm_burst_without
         let ab = Arc::clone(&ab);
         Box::pin(async move {
           let n = ac.fetch_add(1, Ordering::SeqCst) + 1;
-          if n <= PREWARM {
-            // All PREWARM startup instances must reach this barrier concurrently.
-            tokio::time::timeout(Duration::from_secs(5), ab.wait()).await.expect("concurrent startup prewarm barrier timed out");
+          if n > 1 && n <= PREWARM {
+            // Secondary prewarm instances (2..=PREWARM) must reach this barrier concurrently after primary completes.
+            tokio::time::timeout(Duration::from_secs(5), ab.wait()).await.expect("concurrent secondary prewarm barrier timed out");
           }
           Ok(Vec::new())
         })

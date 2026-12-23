@@ -260,6 +260,45 @@ mod codec_and_wire {
     assert_eq!(custom.body, b"accepted");
     assert!(custom.headers.iter().any(|(k, v)| k == "x-job" && v == "42"));
   }
+
+  #[test]
+  fn http_stream_wire_builders_and_header_validation() {
+    use cordis_package_sdk::services::http::HttpStreamRequestOpenRequest;
+    use cordis_package_sdk::services::server::HttpStreamRouteResponse;
+
+    assert_eq!(HttpStreamRequestOpenRequest::new("OPTIONS", "https://s.test").method, "OPTIONS");
+    assert_eq!(HttpStreamRequestOpenRequest::get("https://s.test").method, "GET");
+    assert_eq!(HttpStreamRequestOpenRequest::post("https://s.test").method, "POST");
+    assert_eq!(HttpStreamRequestOpenRequest::put("https://s.test").method, "PUT");
+    assert_eq!(HttpStreamRequestOpenRequest::patch("https://s.test").method, "PATCH");
+    assert_eq!(HttpStreamRequestOpenRequest::delete("https://s.test").method, "DELETE");
+    assert_eq!(HttpStreamRequestOpenRequest::head("https://s.test").method, "HEAD");
+
+    let req = HttpStreamRequestOpenRequest::post("https://s.test/up").header("x-one", "1").headers([("x-two", "2")]).timeout_ms(2500);
+    assert_eq!(req.headers, vec![(String::from("x-one"), String::from("1")), (String::from("x-two"), String::from("2"))]);
+    assert_eq!(req.timeout_ms, Some(2500));
+    assert!(req.validate_headers().is_ok());
+
+    let bad_req = HttpStreamRequestOpenRequest::get("https://s.test").header("x-bad\r\n", "1");
+    assert!(bad_req.validate_headers().is_err());
+
+    let sse = HttpStreamRouteResponse::sse(7).header("x-stream", "yes").initial_chunk(b"data: hi\n\n".to_vec()).eof(false);
+    assert_eq!(sse.status, 200);
+    assert_eq!(sse.stream_id, 7);
+    assert_eq!(sse.initial_chunk, b"data: hi\n\n");
+    assert!(!sse.eof);
+    assert!(sse.headers.iter().any(|(k, v)| k == "content-type" && v.contains("text/event-stream")));
+    assert!(sse.headers.iter().any(|(k, v)| k == "cache-control" && v == "no-cache"));
+    assert!(sse.validate_headers().is_ok());
+
+    let custom = HttpStreamRouteResponse::new(206, 9).status(202).eof(true);
+    assert_eq!(custom.status, 202);
+    assert!(custom.eof);
+    assert!(custom.validate_headers().is_ok());
+
+    let bad_resp = HttpStreamRouteResponse::ok(1).header("x-bad", "val\r\ninjected");
+    assert!(bad_resp.validate_headers().is_err());
+  }
 }
 
 mod wit_contract {
@@ -521,11 +560,17 @@ mod rpc_contract {
 
     assert_eq!(HttpResponseStream::open(&http::HttpStreamOpenRequest::get("https://example.test/stream")).unwrap_err(), UNSUPPORTED_HOST_MSG);
 
-    let open_resp = HttpStreamOpenResponse { stream_id: 42, status: 200, headers: vec![(String::from("content-type"), String::from("text/plain"))] };
+    let open_resp = HttpStreamOpenResponse { stream_id: 42, status: 200, headers: vec![(String::from("Content-Type"), String::from("text/plain")), (String::from("X-Trace"), String::from("abc"))] };
     let mut resp_stream: HttpResponseStream = open_resp.into();
     assert_eq!(resp_stream.stream_id(), 42);
     assert_eq!(resp_stream.status(), 200);
-    assert_eq!(resp_stream.headers(), &[(String::from("content-type"), String::from("text/plain"))]);
+    assert!(resp_stream.is_success());
+    assert!(!resp_stream.is_client_error());
+    assert!(!resp_stream.is_server_error());
+    assert_eq!(resp_stream.header("content-type"), Some("text/plain"));
+    assert_eq!(resp_stream.header("X-TRACE"), Some("abc"));
+    assert_eq!(resp_stream.header("x-missing"), None);
+    assert_eq!(resp_stream.headers(), &[(String::from("Content-Type"), String::from("text/plain")), (String::from("X-Trace"), String::from("abc"))]);
     assert!(!resp_stream.is_closed());
     assert_eq!(resp_stream.read(Some(1024)).unwrap_err(), UNSUPPORTED_HOST_MSG);
     assert_eq!(resp_stream.read(None).unwrap_err(), UNSUPPORTED_HOST_MSG);
@@ -534,7 +579,21 @@ mod rpc_contract {
     assert!(resp_stream.is_closed());
     assert!(!resp_stream.close().unwrap());
     assert!(resp_stream.read(Some(64)).unwrap_err().contains("already closed"));
+    assert!(resp_stream.read_all(1024).unwrap_err().contains("already closed"));
     drop(resp_stream);
+
+    let mut err_404: HttpResponseStream = HttpStreamOpenResponse { stream_id: 43, status: 404, headers: Vec::new() }.into();
+    assert!(!err_404.is_success());
+    assert!(err_404.is_client_error());
+    assert!(!err_404.is_server_error());
+    assert_eq!(err_404.read_all(64).unwrap_err(), UNSUPPORTED_HOST_MSG);
+    assert!(err_404.is_closed());
+
+    let err_503: HttpResponseStream = HttpStreamOpenResponse { stream_id: 44, status: 503, headers: Vec::new() }.into();
+    assert!(!err_503.is_success());
+    assert!(!err_503.is_client_error());
+    assert!(err_503.is_server_error());
+    drop(err_503);
 
     let unclosed_resp = RootRespStream::from_stream_id(99);
     assert_eq!(unclosed_resp.stream_id(), 99);
@@ -1624,6 +1683,164 @@ mod runtime_and_plugin_contract {
 
     run_disposers();
   }
+
+  #[test]
+  fn http_router_unified_streaming_routes_middleware_nest_merge_rollback_and_managed_streams() {
+    use cordis_package_sdk::services::server::{HttpStreamChunkRequest, HttpStreamChunkResponse, HttpStreamRouteCloseRequest, HttpStreamRouteCloseResponse, HttpStreamRouteResponse};
+    run_disposers();
+
+    let closed_events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    let c1 = Arc::clone(&closed_events);
+    let c2 = Arc::clone(&closed_events);
+
+    let sub = HttpRouter::new()
+      .get("/info", |req| Ok(HttpResponseEnvelope::text(format!("info:{}", req.header("x-outer").unwrap_or("")))))
+      .stream_get("/events", move |req| {
+        let seen_outer = req.header("x-outer").unwrap_or("").to_string();
+        let seen_sub = req.header("x-sub").unwrap_or("").to_string();
+        let c1 = Arc::clone(&c1);
+        Ok(
+          HttpStreamBody::sse()
+            .initial_chunk(format!("init:{seen_outer}:{seen_sub}").into_bytes())
+            .from_chunks(vec![b"chunk-1".to_vec(), b"chunk-2".to_vec()])
+            .on_close(move || c1.lock().unwrap().push("events-closed")),
+        )
+      })
+      .wrap(|mut req, next| {
+        req.headers.push((String::from("x-sub"), String::from("1")));
+        let mut res = next(req)?;
+        res.headers.push((String::from("x-res-sub"), String::from("1")));
+        Ok(res)
+      });
+
+    let extra = HttpRouter::new()
+      .stream_post("/upload", move |_| {
+        let c2 = Arc::clone(&c2);
+        Ok(HttpStreamBody::ok().status(202).initial_chunk(b"start".to_vec()).chunks(|_| Ok(HttpStreamChunkResponse { chunk: b"more".to_vec(), eof: false })).on_close(move || {
+          c2.lock().unwrap().push("upload-closed");
+        }))
+      })
+      .stream_put("/p", |_| Ok(HttpStreamBody::ok().eof(true)))
+      .stream_patch("/pa", |_| Ok(HttpStreamBody::ok().eof(true)))
+      .stream_delete("/d", |_| Ok(HttpStreamBody::ok().eof(true)))
+      .stream_route("OPTIONS", "/o", |_| Ok(HttpStreamBody::ok().eof(true)));
+
+    let router = HttpRouter::new().nest("/api", sub).merge(extra).wrap(|mut req, next| {
+      if req.header("x-deny") == Some("1") {
+        return Ok(HttpResponseEnvelope::text("blocked").status(401));
+      }
+      req.headers.push((String::from("x-outer"), String::from("yes")));
+      let mut res = next(req)?;
+      res.headers.push((String::from("x-res-outer"), String::from("yes")));
+      Ok(res)
+    });
+
+    let mut registered = Vec::new();
+    let ids = router
+      .register_routes_with(
+        |kind, method, path, key| {
+          registered.push((kind, method.to_string(), path.to_string(), key.to_string()));
+          Ok(registered.len() as u64)
+        },
+        |_| Ok(true),
+      )
+      .expect("unified router registration should succeed");
+    assert_eq!(ids, vec![1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(registered[0].0, HttpRouteKind::Buffered);
+    assert_eq!(registered[0].2, "/api/info");
+    assert_eq!(registered[1].0, HttpRouteKind::Streaming);
+    assert_eq!(registered[1].2, "/api/events");
+    assert_eq!(registered[2].0, HttpRouteKind::Streaming);
+    assert_eq!(registered[2].2, "/upload");
+
+    // Buffered route runs shared middleware.
+    let info_resp = dispatch_http(&registered[0].3, &make_http_request("GET", "/api/info")).unwrap();
+    assert_eq!(info_resp.body, b"info:yes");
+    assert!(info_resp.headers.iter().any(|(k, v)| k == "x-res-sub" && v == "1"));
+    assert!(info_resp.headers.iter().any(|(k, v)| k == "x-res-outer" && v == "yes"));
+
+    // Streaming route runs outer + sub middleware and allocates a managed stream.
+    let open_bytes = dispatch_call(SERVICE_SERVER, &registered[1].3, &encode(&make_http_request("GET", "/api/events")).unwrap()).unwrap();
+    let open: HttpStreamRouteResponse = decode(&open_bytes).unwrap();
+    assert_eq!(open.status, 200);
+    assert_eq!(open.initial_chunk, b"init:yes:1");
+    assert!(!open.eof);
+    assert!(open.headers.iter().any(|(k, v)| k == "x-res-sub" && v == "1"));
+    assert!(open.headers.iter().any(|(k, v)| k == "x-res-outer" && v == "yes"));
+
+    let c1_bytes = dispatch_call(SERVICE_SERVER, rpc::server::METHOD_STREAM_CHUNK, &encode(&HttpStreamChunkRequest { stream_id: open.stream_id, max_bytes: Some(64) }).unwrap()).unwrap();
+    let chunk1: HttpStreamChunkResponse = decode(&c1_bytes).unwrap();
+    assert_eq!(chunk1.chunk, b"chunk-1");
+    assert!(!chunk1.eof);
+
+    let c2_bytes = dispatch_call(SERVICE_SERVER, rpc::server::METHOD_STREAM_CHUNK, &encode(&HttpStreamChunkRequest { stream_id: open.stream_id, max_bytes: Some(64) }).unwrap()).unwrap();
+    let chunk2: HttpStreamChunkResponse = decode(&c2_bytes).unwrap();
+    assert_eq!(chunk2.chunk, b"chunk-2");
+    assert!(chunk2.eof);
+
+    // Stream is removed immediately on EOF.
+    assert!(dispatch_call(SERVICE_SERVER, rpc::server::METHOD_STREAM_CHUNK, &encode(&HttpStreamChunkRequest { stream_id: open.stream_id, max_bytes: None }).unwrap()).is_err());
+
+    // Middleware short-circuiting a streaming route returns eof=true without registering an active stream.
+    let mut deny_req = make_http_request("GET", "/api/events");
+    deny_req.headers.push((String::from("x-deny"), String::from("1")));
+    let denied_bytes = dispatch_call(SERVICE_SERVER, &registered[1].3, &encode(&deny_req).unwrap()).unwrap();
+    let denied: HttpStreamRouteResponse = decode(&denied_bytes).unwrap();
+    assert_eq!(denied.status, 401);
+    assert_eq!(denied.initial_chunk, b"blocked");
+    assert!(denied.eof);
+    assert_ne!(denied.stream_id, open.stream_id);
+    assert!(dispatch_call(SERVICE_SERVER, rpc::server::METHOD_STREAM_CHUNK, &encode(&HttpStreamChunkRequest { stream_id: denied.stream_id, max_bytes: None }).unwrap()).is_err());
+
+    // Disconnect via stream_close invokes on_close and is idempotent.
+    let up_bytes = dispatch_call(SERVICE_SERVER, &registered[2].3, &encode(&make_http_request("POST", "/upload")).unwrap()).unwrap();
+    let up: HttpStreamRouteResponse = decode(&up_bytes).unwrap();
+    assert_eq!(up.status, 202);
+    assert!(!up.eof);
+    let close_bytes = dispatch_call(SERVICE_SERVER, rpc::server::METHOD_STREAM_CLOSE, &encode(&HttpStreamRouteCloseRequest { stream_id: up.stream_id }).unwrap()).unwrap();
+    let close_resp: HttpStreamRouteCloseResponse = decode(&close_bytes).unwrap();
+    assert!(close_resp.closed);
+    assert_eq!(*closed_events.lock().unwrap(), vec!["upload-closed"]);
+    let close_again: HttpStreamRouteCloseResponse =
+      decode(&dispatch_call(SERVICE_SERVER, rpc::server::METHOD_STREAM_CLOSE, &encode(&HttpStreamRouteCloseRequest { stream_id: up.stream_id }).unwrap()).unwrap()).unwrap();
+    assert!(!close_again.closed);
+
+    // Manual on_stream_chunk callback takes precedence over managed streams.
+    let up2_bytes = dispatch_call(SERVICE_SERVER, &registered[2].3, &encode(&make_http_request("POST", "/upload")).unwrap()).unwrap();
+    let up2: HttpStreamRouteResponse = decode(&up2_bytes).unwrap();
+    rpc::server::on_stream_chunk(|_| Ok(HttpStreamChunkResponse { chunk: b"manual".to_vec(), eof: false }));
+    let manual_chunk: HttpStreamChunkResponse =
+      decode(&dispatch_call(SERVICE_SERVER, rpc::server::METHOD_STREAM_CHUNK, &encode(&HttpStreamChunkRequest { stream_id: up2.stream_id, max_bytes: None }).unwrap()).unwrap()).unwrap();
+    assert_eq!(manual_chunk.chunk, b"manual");
+    assert!(rpc::server::off_stream_chunk());
+
+    // Atomic rollback on partial failure across mixed buffered + streaming routes.
+    let mut rolled_back = Vec::new();
+    let err = HttpRouter::new()
+      .get("/ok", |_| Ok(HttpResponseEnvelope::text("ok")))
+      .stream_get("/ok-stream", |_| Ok(HttpStreamBody::ok().eof(true)))
+      .stream_post("/fail-stream", |_| Ok(HttpStreamBody::ok().eof(true)))
+      .register_routes_with(
+        |_kind, _method, path, _key| {
+          if path == "/fail-stream" {
+            return Err(String::from("stream limit exceeded"));
+          }
+          Ok(if path == "/ok" { 100 } else { 101 })
+        },
+        |id| {
+          rolled_back.push(id);
+          Ok(true)
+        },
+      )
+      .unwrap_err();
+    assert_eq!(err, "stream limit exceeded");
+    assert_eq!(rolled_back, vec![101, 100]);
+
+    // run_disposers clears remaining active streams and fires on_close.
+    run_disposers();
+    assert_eq!(*closed_events.lock().unwrap(), vec!["upload-closed", "upload-closed"]);
+    assert!(dispatch_call(SERVICE_SERVER, rpc::server::METHOD_STREAM_CHUNK, &encode(&HttpStreamChunkRequest { stream_id: up2.stream_id, max_bytes: None }).unwrap()).is_err());
+  }
 }
 
 #[cfg(all(feature = "runtime", feature = "std"))]
@@ -1861,5 +2078,118 @@ mod config_entries_and_apply {
     // Non-empty entries rejected for unit type ().
     let non_empty = vec![WasmConfigEntry { key: String::from("extra"), value: WasmConfigValue::Bool(true), nodes: Vec::new() }];
     assert!(matches!(decode_config_entries::<()>(&non_empty), Err(GuestError::ConfigDecode(_))));
+  }
+
+  #[test]
+  fn apply_trait_plugin_decodes_falsy_positional_single_field_configs_and_defaults() {
+    fn default_true() -> bool {
+      true
+    }
+    fn default_num() -> u32 {
+      42
+    }
+    fn default_str() -> String {
+      String::from("non-empty")
+    }
+    fn default_opt() -> Option<String> {
+      Some(String::from("present"))
+    }
+    fn default_vec() -> Vec<u32> {
+      vec![1, 2, 3]
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    struct ReqBool {
+      flag: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    struct DefBool {
+      #[serde(default = "default_true")]
+      flag: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    struct ReqU32 {
+      count: u32,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    struct DefU32 {
+      #[serde(default = "default_num")]
+      count: u32,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    struct ReqStr {
+      text: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    struct DefStr {
+      #[serde(default = "default_str")]
+      text: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    struct ReqOpt {
+      opt: Option<String>,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    struct DefOpt {
+      #[serde(default = "default_opt")]
+      opt: Option<String>,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    struct ReqVec {
+      items: Vec<u32>,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    struct DefVec {
+      #[serde(default = "default_vec")]
+      items: Vec<u32>,
+    }
+
+    macro_rules! check_falsy {
+      ($ty:ty, $val:expr) => {{
+        std::thread_local! {
+          static OUT: RefCell<Option<$ty>> = const { RefCell::new(None) };
+        }
+        struct P;
+        impl CordisPlugin for P {
+          type Config = $ty;
+          fn apply(config: Self::Config) -> Result<(), String> {
+            OUT.with(|c| *c.borrow_mut() = Some(config));
+            Ok(())
+          }
+        }
+        let expected: $ty = $val;
+        let bytes = encode(&expected).expect("encode falsy positional");
+        assert_eq!(bytes, [0x00], "expected [0x00] collision payload for {}", core::any::type_name::<$ty>());
+        __apply_trait_plugin::<P>(&bytes).expect("apply falsy positional payload");
+        let got = OUT.with(|c| c.borrow_mut().take()).expect("captured");
+        assert_eq!(got, expected);
+      }};
+    }
+
+    check_falsy!(ReqBool, ReqBool { flag: false });
+    check_falsy!(DefBool, DefBool { flag: false });
+    check_falsy!(ReqU32, ReqU32 { count: 0 });
+    check_falsy!(DefU32, DefU32 { count: 0 });
+    check_falsy!(ReqStr, ReqStr { text: String::new() });
+    check_falsy!(DefStr, DefStr { text: String::new() });
+    check_falsy!(ReqOpt, ReqOpt { opt: None });
+    check_falsy!(DefOpt, DefOpt { opt: None });
+    check_falsy!(ReqVec, ReqVec { items: Vec::new() });
+    check_falsy!(DefVec, DefVec { items: Vec::new() });
+
+    // Legacy [0x00] empty Vec<WasmConfigEntry> still works for () and multi-field #[serde(default)] structs.
+    CAPTURED_UNIT.with(|c| *c.borrow_mut() = false);
+    __apply_trait_plugin::<UnitPlugin>(&[0x00]).expect("[0x00] should still decode unit ()");
+    assert!(CAPTURED_UNIT.with(|c| *c.borrow()));
+
+    CAPTURED_DEFAULT.with(|c| *c.borrow_mut() = None);
+    __apply_trait_plugin::<DefaultPlugin>(&[0x00]).expect("[0x00] should fall back to defaults for multi-field struct");
+    let got = CAPTURED_DEFAULT.with(|c| c.borrow_mut().take()).expect("captured default");
+    assert_eq!(got, DefaultPluginConfig { greeting: String::from("Hello"), retries: 3, enabled: false });
+
+    // Empty &[] still works for () and #[serde(default)] structs.
+    CAPTURED_UNIT.with(|c| *c.borrow_mut() = false);
+    __apply_trait_plugin::<UnitPlugin>(&[]).expect("&[] should decode unit ()");
+    assert!(CAPTURED_UNIT.with(|c| *c.borrow()));
   }
 }

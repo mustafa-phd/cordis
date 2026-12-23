@@ -40,7 +40,10 @@ pub use rpc::http::{HttpRequestStream, HttpResponseStream};
 #[cfg(all(feature = "runtime", feature = "std"))]
 pub use rpc::kv::KvStore;
 #[cfg(all(feature = "runtime", feature = "std"))]
-pub use runtime::{HttpNext, HttpRouter, ServiceRouter, call, call_raw, emit, emit_raw, log, on, on_dispose, on_raw, provide, register_callback, register_callback_raw, unregister_callback};
+pub use runtime::{
+  HttpNext, HttpRouteKind, HttpRouter, HttpStreamBody, HttpStreamProducer, ServiceRouter, call, call_raw, emit, emit_raw, log, on, on_dispose, on_raw, provide, register_callback,
+  register_callback_raw, unregister_callback,
+};
 pub use serde::{Deserialize, Serialize};
 pub use services::logger::HostLogLevel;
 pub use services::server::{HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE};
@@ -64,7 +67,9 @@ pub mod runtime {
   use crate::codec::{GuestError, decode, encode};
   use crate::rpc;
   use crate::services::SERVICE_SERVER;
-  use crate::services::server::{HttpRequestEnvelope, HttpResponseEnvelope};
+  use crate::services::server::{
+    HttpRequestEnvelope, HttpResponseEnvelope, HttpStreamChunkRequest, HttpStreamChunkResponse, HttpStreamRouteCloseRequest, HttpStreamRouteCloseResponse, HttpStreamRouteResponse,
+  };
 
   #[cfg(target_arch = "wasm32")]
   mod host {
@@ -127,10 +132,125 @@ pub mod runtime {
   /// Next-handler callback passed to [`HttpRouter::wrap`] middleware layers.
   pub type HttpNext<'a> = &'a mut dyn FnMut(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String>;
 
+  /// Pull-based chunk producer for a managed streaming HTTP route.
+  pub type HttpStreamProducer = Box<dyn FnMut(Option<usize>) -> Result<HttpStreamChunkResponse, String> + Send>;
+
+  /// Kind of HTTP route registered by [`HttpRouter`].
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  pub enum HttpRouteKind {
+    /// Buffered route returning an [`HttpResponseEnvelope`].
+    Buffered,
+    /// Streaming route returning an [`HttpStreamRouteResponse`] with managed chunk pulls.
+    Streaming,
+  }
+
+  /// Streaming HTTP route response head paired with an optional pull-based chunk producer.
+  pub struct HttpStreamBody {
+    pub status: u16,
+    pub status_text: String,
+    pub headers: Vec<(String, String)>,
+    pub initial_chunk: Vec<u8>,
+    pub eof: bool,
+    producer: Option<HttpStreamProducer>,
+    on_close: Option<DisposeCallback>,
+  }
+
+  impl HttpStreamBody {
+    /// Creates a streaming response with `status` and no initial chunk.
+    pub fn new(status: u16) -> Self {
+      Self { status, status_text: String::new(), headers: Vec::new(), initial_chunk: Vec::new(), eof: false, producer: None, on_close: None }
+    }
+
+    /// Creates a `200 OK` streaming response.
+    pub fn ok() -> Self {
+      Self::new(200)
+    }
+
+    /// Creates a `200 OK` Server-Sent Events (`text/event-stream`) streaming response.
+    pub fn sse() -> Self {
+      Self::ok().header("content-type", "text/event-stream; charset=utf-8").header("cache-control", "no-cache")
+    }
+
+    /// Sets the HTTP status code.
+    pub fn status(mut self, status: u16) -> Self {
+      self.status = status;
+      self
+    }
+
+    /// Sets the HTTP status reason phrase.
+    pub fn status_text(mut self, status_text: impl Into<String>) -> Self {
+      self.status_text = status_text.into();
+      self
+    }
+
+    /// Appends a response header.
+    pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+      self.headers.push((name.into(), value.into()));
+      self
+    }
+
+    /// Sets the initial body chunk delivered with the response head.
+    pub fn initial_chunk(mut self, chunk: impl Into<Vec<u8>>) -> Self {
+      self.initial_chunk = chunk.into();
+      self
+    }
+
+    /// Marks whether the stream ends after `initial_chunk`.
+    pub fn eof(mut self, eof: bool) -> Self {
+      self.eof = eof;
+      self
+    }
+
+    /// Attaches a pull-based chunk producer invoked on each host `stream_chunk` request.
+    pub fn chunks<F>(mut self, producer: F) -> Self
+    where
+      F: FnMut(Option<usize>) -> Result<HttpStreamChunkResponse, String> + Send + 'static,
+    {
+      self.producer = Some(Box::new(producer));
+      self
+    }
+
+    /// Attaches a finite iterator of byte chunks as the pull-based chunk producer.
+    pub fn from_chunks<I>(self, chunks: I) -> Self
+    where
+      I: IntoIterator<Item = Vec<u8>>,
+      I::IntoIter: Send + 'static,
+    {
+      let mut iter = chunks.into_iter().peekable();
+      if iter.peek().is_none() {
+        return self.eof(true);
+      }
+      self.chunks(move |_max_bytes| {
+        let chunk = iter.next().unwrap_or_default();
+        let eof = iter.peek().is_none();
+        Ok(HttpStreamChunkResponse { chunk, eof })
+      })
+    }
+
+    /// Attaches a cleanup callback invoked if the client disconnects (`stream_close`) or on dispose.
+    pub fn on_close<F>(mut self, cb: F) -> Self
+    where
+      F: FnOnce() + Send + 'static,
+    {
+      self.on_close = Some(Box::new(cb));
+      self
+    }
+  }
+
+  enum HttpRouteOutput {
+    Buffered(HttpResponseEnvelope),
+    Streaming(HttpStreamBody),
+  }
+
+  struct ActiveStream {
+    producer: HttpStreamProducer,
+    on_close: Option<DisposeCallback>,
+  }
+
   type EventHandler = Box<dyn FnMut(&[u8]) -> Result<(), String> + Send>;
   type RpcHandler = Box<dyn FnMut(&str, &[u8]) -> Result<Vec<u8>, String> + Send>;
   type CallbackHandler = Box<dyn FnMut(&[u8]) -> Result<Vec<u8>, String> + Send>;
-  type HttpHandler = Box<dyn FnMut(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String> + Send>;
+  type UnifiedHttpHandler = Box<dyn FnMut(HttpRequestEnvelope) -> Result<HttpRouteOutput, String> + Send>;
   type HttpMiddleware = Arc<dyn Fn(HttpRequestEnvelope, HttpNext<'_>) -> Result<HttpResponseEnvelope, String> + Send + Sync>;
   type DisposeCallback = Box<dyn FnOnce() + Send>;
 
@@ -139,13 +259,26 @@ pub mod runtime {
     callback_handlers: HashMap<String, HashMap<String, Option<CallbackHandler>>>,
     service_handlers: HashMap<String, RpcHandler>,
     http_route_handlers: HashMap<String, Option<CallbackHandler>>,
+    active_streams: HashMap<u64, ActiveStream>,
+    has_managed_streams: bool,
     next_http_route_key: u64,
+    next_stream_id: u64,
     disposers: Vec<DisposeCallback>,
   }
 
   impl RuntimeState {
     fn new() -> Self {
-      Self { event_handlers: HashMap::new(), callback_handlers: HashMap::new(), service_handlers: HashMap::new(), http_route_handlers: HashMap::new(), next_http_route_key: 0, disposers: Vec::new() }
+      Self {
+        event_handlers: HashMap::new(),
+        callback_handlers: HashMap::new(),
+        service_handlers: HashMap::new(),
+        http_route_handlers: HashMap::new(),
+        active_streams: HashMap::new(),
+        has_managed_streams: false,
+        next_http_route_key: 0,
+        next_stream_id: 1,
+        disposers: Vec::new(),
+      }
     }
   }
 
@@ -316,18 +449,42 @@ pub mod runtime {
       });
       return res;
     }
-    if service == SERVICE_SERVER
-      && let Some(mut cb) = with_state(|state| state.http_route_handlers.get_mut(method).and_then(Option::take))
-    {
-      let res = cb(payload);
-      with_state(|state| {
-        if let Some(slot) = state.http_route_handlers.get_mut(method)
-          && slot.is_none()
-        {
-          *slot = Some(cb);
+    if service == SERVICE_SERVER {
+      if let Some(mut cb) = with_state(|state| state.http_route_handlers.get_mut(method).and_then(Option::take)) {
+        let res = cb(payload);
+        with_state(|state| {
+          if let Some(slot) = state.http_route_handlers.get_mut(method)
+            && slot.is_none()
+          {
+            *slot = Some(cb);
+          }
+        });
+        return res;
+      }
+      if method == rpc::server::METHOD_STREAM_CHUNK && with_state(|state| state.has_managed_streams) {
+        let req: HttpStreamChunkRequest = decode(payload).map_err(|e| e.to_string())?;
+        let mut stream = with_state(|state| state.active_streams.remove(&req.stream_id)).ok_or_else(|| format!("unknown stream {}", req.stream_id))?;
+        let resp = (stream.producer)(req.max_bytes)?;
+        if !resp.eof {
+          with_state(|state| {
+            state.active_streams.entry(req.stream_id).or_insert(stream);
+          });
         }
-      });
-      return res;
+        return encode(&resp).map_err(|e| e.to_string());
+      }
+      if method == rpc::server::METHOD_STREAM_CLOSE && with_state(|state| state.has_managed_streams) {
+        let req: HttpStreamRouteCloseRequest = decode(payload).map_err(|e| e.to_string())?;
+        let removed = with_state(|state| state.active_streams.remove(&req.stream_id));
+        let closed = if let Some(stream) = removed {
+          if let Some(on_close) = stream.on_close {
+            on_close();
+          }
+          true
+        } else {
+          false
+        };
+        return encode(&HttpStreamRouteCloseResponse { closed }).map_err(|e| e.to_string());
+      }
     }
     let (key, mut handler) = with_state(|state| state.service_handlers.remove_entry(service)).ok_or_else(|| format!("no handler registered for service \"{service}\" method \"{method}\""))?;
     let res = handler(method, payload);
@@ -339,14 +496,20 @@ pub mod runtime {
 
   /// Runs all registered disposers in LIFO order and clears runtime state.
   pub fn run_disposers() {
-    let disposers = with_state(|state| {
+    let (disposers, stream_closers) = with_state(|state| {
       state.event_handlers.clear();
       state.callback_handlers.clear();
       state.service_handlers.clear();
       state.http_route_handlers.clear();
+      state.has_managed_streams = false;
       state.next_http_route_key = 0;
-      core::mem::take(&mut state.disposers)
+      state.next_stream_id = 1;
+      let stream_closers: Vec<DisposeCallback> = state.active_streams.drain().filter_map(|(_, s)| s.on_close).collect();
+      (core::mem::take(&mut state.disposers), stream_closers)
     });
+    for cb in stream_closers {
+      cb();
+    }
     for cb in disposers.into_iter().rev() {
       cb();
     }
@@ -402,9 +565,10 @@ pub mod runtime {
   }
 
   struct HttpRouteEntry {
+    kind: HttpRouteKind,
     method: String,
     path: String,
-    handler: HttpHandler,
+    handler: UnifiedHttpHandler,
   }
 
   fn join_paths(prefix: &str, path: &str) -> String {
@@ -424,14 +588,69 @@ pub mod runtime {
       for entry in &mut routes {
         let mut inner = core::mem::replace(&mut entry.handler, Box::new(|_| unreachable!()));
         let layer = Arc::clone(&mw);
-        entry.handler = Box::new(move |req| layer(req, &mut *inner));
+        let is_streaming = entry.kind == HttpRouteKind::Streaming;
+        entry.handler = Box::new(move |req| {
+          if !is_streaming {
+            let mut next = |req: HttpRequestEnvelope| match inner(req)? {
+              HttpRouteOutput::Buffered(res) => Ok(res),
+              HttpRouteOutput::Streaming(_) => unreachable!(),
+            };
+            return layer(req, &mut next).map(HttpRouteOutput::Buffered);
+          }
+          let mut stashed: Option<HttpStreamBody> = None;
+          let mut next = |req: HttpRequestEnvelope| match inner(req)? {
+            HttpRouteOutput::Buffered(res) => Ok(res),
+            HttpRouteOutput::Streaming(mut body) => {
+              let head = HttpResponseEnvelope { status: body.status, status_text: core::mem::take(&mut body.status_text), headers: core::mem::take(&mut body.headers), body: Vec::new() };
+              stashed = Some(body);
+              Ok(head)
+            }
+          };
+          let res = layer(req, &mut next)?;
+          match stashed {
+            Some(mut body) if res.body.is_empty() => {
+              body.status = res.status;
+              body.status_text = res.status_text;
+              body.headers = res.headers;
+              Ok(HttpRouteOutput::Streaming(body))
+            }
+            _ => Ok(HttpRouteOutput::Streaming(HttpStreamBody {
+              status: res.status,
+              status_text: res.status_text,
+              headers: res.headers,
+              initial_chunk: res.body,
+              eof: true,
+              producer: None,
+              on_close: None,
+            })),
+          }
+        });
       }
     }
     routes
   }
 
-  /// Declarative HTTP route builder that registers routes with the host server and dispatches
-  /// incoming [`HttpRequestEnvelope`] calls in O(1) on [`SERVICE_SERVER`].
+  fn alloc_stream_id() -> u64 {
+    with_state(|state| {
+      let id = state.next_stream_id;
+      state.next_stream_id = id.checked_add(1).unwrap_or(1);
+      id
+    })
+  }
+
+  fn finish_stream_response(body: HttpStreamBody) -> HttpStreamRouteResponse {
+    let stream_id = alloc_stream_id();
+    let eof = body.eof || body.producer.is_none();
+    if !eof && let Some(producer) = body.producer {
+      with_state(|state| {
+        state.active_streams.insert(stream_id, ActiveStream { producer, on_close: body.on_close });
+      });
+    }
+    HttpStreamRouteResponse { status: body.status, status_text: body.status_text, headers: body.headers, stream_id, initial_chunk: body.initial_chunk, eof }
+  }
+
+  /// Declarative HTTP route builder that registers buffered and streaming routes with the host
+  /// server and dispatches incoming [`HttpRequestEnvelope`] calls in O(1) on [`SERVICE_SERVER`].
   #[derive(Default)]
   pub struct HttpRouter {
     routes: Vec<HttpRouteEntry>,
@@ -444,16 +663,16 @@ pub mod runtime {
       Self::default()
     }
 
-    /// Adds an HTTP route handler for `method` and `path`.
-    pub fn route<F>(mut self, method: impl Into<String>, path: impl Into<String>, handler: F) -> Self
+    /// Adds a buffered HTTP route handler for `method` and `path`.
+    pub fn route<F>(mut self, method: impl Into<String>, path: impl Into<String>, mut handler: F) -> Self
     where
       F: FnMut(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String> + Send + 'static,
     {
-      self.routes.push(HttpRouteEntry { method: method.into(), path: path.into(), handler: Box::new(handler) });
+      self.routes.push(HttpRouteEntry { kind: HttpRouteKind::Buffered, method: method.into(), path: path.into(), handler: Box::new(move |req| handler(req).map(HttpRouteOutput::Buffered)) });
       self
     }
 
-    /// Adds a `GET` route handler for `path`.
+    /// Adds a buffered `GET` route handler for `path`.
     pub fn get<F>(self, path: impl Into<String>, handler: F) -> Self
     where
       F: FnMut(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String> + Send + 'static,
@@ -461,7 +680,7 @@ pub mod runtime {
       self.route("GET", path, handler)
     }
 
-    /// Adds a `POST` route handler for `path`.
+    /// Adds a buffered `POST` route handler for `path`.
     pub fn post<F>(self, path: impl Into<String>, handler: F) -> Self
     where
       F: FnMut(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String> + Send + 'static,
@@ -469,7 +688,7 @@ pub mod runtime {
       self.route("POST", path, handler)
     }
 
-    /// Adds a `PUT` route handler for `path`.
+    /// Adds a buffered `PUT` route handler for `path`.
     pub fn put<F>(self, path: impl Into<String>, handler: F) -> Self
     where
       F: FnMut(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String> + Send + 'static,
@@ -477,7 +696,7 @@ pub mod runtime {
       self.route("PUT", path, handler)
     }
 
-    /// Adds a `PATCH` route handler for `path`.
+    /// Adds a buffered `PATCH` route handler for `path`.
     pub fn patch<F>(self, path: impl Into<String>, handler: F) -> Self
     where
       F: FnMut(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String> + Send + 'static,
@@ -485,7 +704,7 @@ pub mod runtime {
       self.route("PATCH", path, handler)
     }
 
-    /// Adds a `DELETE` route handler for `path`.
+    /// Adds a buffered `DELETE` route handler for `path`.
     pub fn delete<F>(self, path: impl Into<String>, handler: F) -> Self
     where
       F: FnMut(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String> + Send + 'static,
@@ -493,11 +712,61 @@ pub mod runtime {
       self.route("DELETE", path, handler)
     }
 
+    /// Adds a streaming HTTP route handler for `method` and `path`.
+    pub fn stream_route<F>(mut self, method: impl Into<String>, path: impl Into<String>, mut handler: F) -> Self
+    where
+      F: FnMut(HttpRequestEnvelope) -> Result<HttpStreamBody, String> + Send + 'static,
+    {
+      self.routes.push(HttpRouteEntry { kind: HttpRouteKind::Streaming, method: method.into(), path: path.into(), handler: Box::new(move |req| handler(req).map(HttpRouteOutput::Streaming)) });
+      self
+    }
+
+    /// Adds a streaming `GET` route handler for `path`.
+    pub fn stream_get<F>(self, path: impl Into<String>, handler: F) -> Self
+    where
+      F: FnMut(HttpRequestEnvelope) -> Result<HttpStreamBody, String> + Send + 'static,
+    {
+      self.stream_route("GET", path, handler)
+    }
+
+    /// Adds a streaming `POST` route handler for `path`.
+    pub fn stream_post<F>(self, path: impl Into<String>, handler: F) -> Self
+    where
+      F: FnMut(HttpRequestEnvelope) -> Result<HttpStreamBody, String> + Send + 'static,
+    {
+      self.stream_route("POST", path, handler)
+    }
+
+    /// Adds a streaming `PUT` route handler for `path`.
+    pub fn stream_put<F>(self, path: impl Into<String>, handler: F) -> Self
+    where
+      F: FnMut(HttpRequestEnvelope) -> Result<HttpStreamBody, String> + Send + 'static,
+    {
+      self.stream_route("PUT", path, handler)
+    }
+
+    /// Adds a streaming `PATCH` route handler for `path`.
+    pub fn stream_patch<F>(self, path: impl Into<String>, handler: F) -> Self
+    where
+      F: FnMut(HttpRequestEnvelope) -> Result<HttpStreamBody, String> + Send + 'static,
+    {
+      self.stream_route("PATCH", path, handler)
+    }
+
+    /// Adds a streaming `DELETE` route handler for `path`.
+    pub fn stream_delete<F>(self, path: impl Into<String>, handler: F) -> Self
+    where
+      F: FnMut(HttpRequestEnvelope) -> Result<HttpStreamBody, String> + Send + 'static,
+    {
+      self.stream_route("DELETE", path, handler)
+    }
+
     /// Attaches a middleware layer to this router.
     ///
-    /// Middleware layers execute in outer-to-inner registration order: the first layer attached with
-    /// `wrap` runs first on the request and last on the response. Parent router middleware always
-    /// wraps nested sub-router middleware, which in turn wraps leaf route handlers.
+    /// Middleware layers execute in outer-to-inner registration order across both buffered and
+    /// streaming routes: the first layer attached with `wrap` runs first on the request and last on
+    /// the response. Parent router middleware always wraps nested sub-router middleware, which in
+    /// turn wraps leaf route handlers.
     pub fn wrap<M>(mut self, middleware: M) -> Self
     where
       M: Fn(HttpRequestEnvelope, HttpNext<'_>) -> Result<HttpResponseEnvelope, String> + Send + Sync + 'static,
@@ -534,23 +803,41 @@ pub mod runtime {
       apply_middlewares(self.routes, self.middlewares)
     }
 
-    /// Registers all routes with the host via [`rpc::server::register_route`] and additively binds
-    /// their handlers on [`SERVICE_SERVER`] for O(1) envelope dispatch.
+    /// Registers all buffered and streaming routes with the host via [`rpc::server::register_route`]
+    /// and [`rpc::server::register_streaming_route`], additively binding their handlers on
+    /// [`SERVICE_SERVER`] for O(1) envelope dispatch.
     ///
     /// If registration fails partway through, any routes already registered in this call are
     /// unregistered before returning the error without disturbing previously registered routers.
     pub fn register(self) -> Result<Vec<u64>, String> {
-      self.register_with(|method, path, key| rpc::server::register_route(method, path, key), rpc::server::unregister_route)
+      self.register_routes_with(
+        |kind, method, path, key| match kind {
+          HttpRouteKind::Buffered => rpc::server::register_route(method, path, key),
+          HttpRouteKind::Streaming => rpc::server::register_streaming_route(method, path, key),
+        },
+        rpc::server::unregister_route,
+      )
     }
 
     /// Registers all routes using custom host registration and rollback hooks, then additively binds
     /// their handlers on [`SERVICE_SERVER`] for O(1) envelope dispatch.
-    pub fn register_with<R, U>(self, mut register_route: R, mut unregister_route: U) -> Result<Vec<u64>, String>
+    pub fn register_with<R, U>(self, mut register_route: R, unregister_route: U) -> Result<Vec<u64>, String>
     where
       R: FnMut(&str, &str, &str) -> Result<u64, String>,
       U: FnMut(u64) -> Result<bool, String>,
     {
+      self.register_routes_with(|_kind, method, path, key| register_route(method, path, key), unregister_route)
+    }
+
+    /// Registers all buffered and streaming routes using custom host registration and rollback hooks
+    /// that receive each route's [`HttpRouteKind`], rolling back all routes on partial failure.
+    pub fn register_routes_with<R, U>(self, mut register_route: R, mut unregister_route: U) -> Result<Vec<u64>, String>
+    where
+      R: FnMut(HttpRouteKind, &str, &str, &str) -> Result<u64, String>,
+      U: FnMut(u64) -> Result<bool, String>,
+    {
       let routes = self.into_wrapped_routes();
+      let has_streaming = routes.iter().any(|r| r.kind == HttpRouteKind::Streaming);
       let mut registered_ids = Vec::with_capacity(routes.len());
       let mut pending_handlers: Vec<(String, CallbackHandler)> = Vec::with_capacity(routes.len());
       let base_key = with_state(|state| {
@@ -561,13 +848,15 @@ pub mod runtime {
       for (offset, mut entry) in routes.into_iter().enumerate() {
         let key_id = base_key.saturating_add(offset as u64);
         let key = format!("http:{key_id}:{}:{}", entry.method, entry.path);
-        match register_route(&entry.method, &entry.path, &key) {
+        match register_route(entry.kind, &entry.method, &entry.path, &key) {
           Ok(route_id) => {
             registered_ids.push(route_id);
             let cb: CallbackHandler = Box::new(move |payload| {
               let req: HttpRequestEnvelope = decode(payload).map_err(|e| e.to_string())?;
-              let res = (entry.handler)(req)?;
-              encode(&res).map_err(|e| e.to_string())
+              match (entry.handler)(req)? {
+                HttpRouteOutput::Buffered(res) => encode(&res).map_err(|e| e.to_string()),
+                HttpRouteOutput::Streaming(body) => encode(&finish_stream_response(body)).map_err(|e| e.to_string()),
+              }
             });
             pending_handlers.push((key, cb));
           }
@@ -580,6 +869,9 @@ pub mod runtime {
         }
       }
       with_state(|state| {
+        if has_streaming {
+          state.has_managed_streams = true;
+        }
         for (key, cb) in pending_handlers {
           state.http_route_handlers.insert(key, Some(cb));
         }
@@ -618,16 +910,24 @@ pub trait CordisPlugin {
 ///
 /// - Empty slices `&[]` deserialize through an empty [`WasmConfigEntry`] map (supporting both `()`
 ///   and `#[serde(default)]` structs).
-/// - Non-empty slices are decoded as `Vec<WasmConfigEntry>` first and deserialized via
-///   [`decode_config_entries`], falling back to positional `decode::<P::Config>` only when
-///   `Vec<WasmConfigEntry>` decoding fails.
+/// - Non-empty slices are decoded as `Vec<WasmConfigEntry>` first:
+///   - When the decoded entry list is empty (such as `[0x00]`, which also matches falsy positional
+///     single-field payloads like `false`, `0`, `""`, `None`, or `vec![]`), positional
+///     `decode::<P::Config>` is tried first, falling back to `decode_config_entries(&[])` on error.
+///   - When the decoded entry list is non-empty, [`decode_config_entries`] is tried first, falling
+///     back to positional `decode::<P::Config>` on error.
+/// - If `Vec<WasmConfigEntry>` decoding fails, positional `decode::<P::Config>` is used directly.
 #[cfg(all(feature = "runtime", feature = "std"))]
 #[doc(hidden)]
 pub fn __apply_trait_plugin<P: CordisPlugin>(config_bytes: &[u8]) -> Result<(), String> {
   let cfg: P::Config = if config_bytes.is_empty() {
     decode_config_entries(&[]).map_err(|e| format!("config decode failed: {e}"))?
   } else if let Ok(entries) = decode::<Vec<WasmConfigEntry>>(config_bytes) {
-    decode_config_entries(&entries).map_err(|e| format!("config decode failed: {e}"))?
+    if entries.is_empty() {
+      decode(config_bytes).or_else(|_| decode_config_entries(&[])).map_err(|e| format!("config decode failed: {e}"))?
+    } else {
+      decode_config_entries(&entries).or_else(|entry_err| decode(config_bytes).map_err(|_| entry_err)).map_err(|e| format!("config decode failed: {e}"))?
+    }
   } else {
     decode(config_bytes).map_err(|e| format!("config decode failed: {e}"))?
   };
@@ -639,10 +939,11 @@ pub fn __apply_trait_plugin<P: CordisPlugin>(config_bytes: &[u8]) -> Result<(), 
 pub mod prelude {
   pub use crate::{
     ConfigFieldSchema, ConfigFieldType, ConfigSchema, CordisPlugin, DEFAULT_MAX_WIRE_DEPTH, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Deserialize, GuestError, HostLogLevel, HttpNext, HttpRequestEnvelope,
-    HttpRequestStream, HttpResponseEnvelope, HttpResponseStream, HttpRouter, KvStore, MAX_CONFIG_DECODE_DEPTH, MAX_WIRE_PAYLOAD_BYTES, SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_KV,
-    SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES, Serialize, ServiceRouter, String, ToString, Vec, WasmConfigEntry, WasmConfigField, WasmConfigValue, WireConfigValue,
-    call, call_raw, config_entry_str, decode, decode_bounded, decode_bounded_with_depth, decode_config_entries, emit, emit_raw, encode, encode_bounded, env, export_plugin, format, fs, http, kv, log,
-    logger, on, on_dispose, on_raw, plugin, provide, register_callback, register_callback_raw, rpc, server, ssr, timer, unregister_callback, variables, vec,
+    HttpRequestStream, HttpResponseEnvelope, HttpResponseStream, HttpRouteKind, HttpRouter, HttpStreamBody, HttpStreamProducer, KvStore, MAX_CONFIG_DECODE_DEPTH, MAX_WIRE_PAYLOAD_BYTES, SERVICE_ENV,
+    SERVICE_FS, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES, Serialize, ServiceRouter, String, ToString, Vec, WasmConfigEntry,
+    WasmConfigField, WasmConfigValue, WireConfigValue, call, call_raw, config_entry_str, decode, decode_bounded, decode_bounded_with_depth, decode_config_entries, emit, emit_raw, encode,
+    encode_bounded, env, export_plugin, format, fs, http, kv, log, logger, on, on_dispose, on_raw, plugin, provide, register_callback, register_callback_raw, rpc, server, ssr, timer,
+    unregister_callback, variables, vec,
   };
 }
 

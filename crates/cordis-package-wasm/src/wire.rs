@@ -975,6 +975,39 @@ pub mod services {
       pub timeout_ms: Option<u64>,
     }
 
+    impl HttpStreamRequestOpenRequest {
+      pub fn new(method: impl Into<String>, url: impl Into<String>) -> Self {
+        Self { method: method.into(), url: url.into(), headers: Vec::new(), timeout_ms: None }
+      }
+
+      http_method_ctors!(get => "GET", post => "POST", put => "PUT", patch => "PATCH", delete => "DELETE", head => "HEAD");
+
+      pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+      }
+
+      pub fn headers<I, K, V>(mut self, headers: I) -> Self
+      where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+      {
+        self.headers.extend(headers.into_iter().map(|(k, v)| (k.into(), v.into())));
+        self
+      }
+
+      pub fn timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.timeout_ms = Some(timeout_ms);
+        self
+      }
+
+      #[inline]
+      pub fn validate_headers(&self) -> Result<(), &'static str> {
+        validate_http_headers(&self.headers)
+      }
+    }
+
     pub type HttpStreamRequestOpenResponse = HttpStreamCloseRequest;
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1185,6 +1218,48 @@ pub mod services {
       pub stream_id: u64,
       pub initial_chunk: Vec<u8>,
       pub eof: bool,
+    }
+
+    impl HttpStreamRouteResponse {
+      pub fn new(status: u16, stream_id: u64) -> Self {
+        Self { status, status_text: String::new(), headers: Vec::new(), stream_id, initial_chunk: Vec::new(), eof: false }
+      }
+
+      pub fn ok(stream_id: u64) -> Self {
+        Self::new(200, stream_id)
+      }
+
+      pub fn sse(stream_id: u64) -> Self {
+        Self::ok(stream_id).header("content-type", "text/event-stream; charset=utf-8").header("cache-control", "no-cache")
+      }
+
+      pub fn status(mut self, status: u16) -> Self {
+        self.status = status;
+        self
+      }
+
+      pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+      }
+
+      pub fn initial_chunk(mut self, chunk: impl Into<Vec<u8>>) -> Self {
+        self.initial_chunk = chunk.into();
+        self
+      }
+
+      pub fn eof(mut self, eof: bool) -> Self {
+        self.eof = eof;
+        self
+      }
+
+      #[inline]
+      pub fn validate_headers(&self) -> Result<(), &'static str> {
+        if !super::http::is_valid_http_header_value(&self.status_text) {
+          return Err("invalid HTTP status text");
+        }
+        super::http::validate_http_headers(&self.headers)
+      }
     }
 
     pub type HttpStreamChunkRequest = super::http::HttpStreamReadRequest;

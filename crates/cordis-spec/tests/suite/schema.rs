@@ -1100,3 +1100,206 @@ fn enforces_max_schema_depth_on_nested_defaults() {
   let (u_err_s, u_err_v) = wrap_arrays(union_outer, ConfigValue::object(vec![]), MAX_SCHEMA_DEPTH - 3);
   assert!(u_err_s.resolve(&u_err_v).is_err());
 }
+
+#[test]
+fn resolve_map_hash_index_preservation_at_and_above_threshold() {
+  let item = SchemaType::object().field("id", String::schema(), true).field_with_default("enabled", bool::schema(), ConfigValue::Bool(true)).build();
+  let map_schema = SchemaType::Map { values: Box::new(item) };
+
+  let populated = |id: &str| ConfigValue::object(vec![("id".into(), ConfigValue::String(id.into())), ("enabled".into(), ConfigValue::Bool(false))]);
+  let omitted = |id: &str| ConfigValue::object(vec![("id".into(), ConfigValue::String(id.into()))]);
+
+  for count in [8usize, 9, 16] {
+    let keys: Vec<String> = (0..count).map(|i| format!("k_{i:02}")).collect();
+    let patterns: Vec<Vec<usize>> = vec![
+      vec![],               // unchanged (borrowed/CoW)
+      vec![0],              // first key only
+      vec![count / 2],      // middle key
+      vec![7, count - 1],   // threshold boundary + tail
+      (0..count).collect(), // all keys mutated
+    ];
+
+    for mutated_indices in patterns {
+      let entries: Vec<(String, ConfigValue)> = keys.iter().enumerate().map(|(i, k)| (k.clone(), if mutated_indices.contains(&i) { omitted(k) } else { populated(k) })).collect();
+      let input = ConfigValue::object(entries);
+      let input_snapshot = input.clone();
+
+      let mut resolved = map_schema.resolve(&input).expect("resolve hash-indexed map");
+      assert_eq!(input, input_snapshot);
+
+      let resolved_keys: Vec<&str> = resolved.as_object().unwrap().iter().map(|(k, _)| k.as_str()).collect();
+      assert_eq!(resolved_keys, keys.iter().map(String::as_str).collect::<Vec<_>>());
+      assert_eq!(resolved.get("__missing__"), None);
+
+      for (i, k) in keys.iter().enumerate() {
+        let expected_enabled = mutated_indices.contains(&i);
+        let entry = resolved.get(k).expect("key lookup after map resolve");
+        assert_eq!(entry.get("id"), Some(&ConfigValue::String(k.clone())));
+        assert_eq!(entry.get("enabled"), Some(&ConfigValue::Bool(expected_enabled)));
+      }
+
+      // Verify cloned hash index supports post-resolution get_mut, insert, and swap-remove.
+      let obj = resolved.as_object_mut().unwrap();
+      let last_key = keys[count - 1].clone();
+      *obj.get_mut(&last_key).expect("get_mut tail key") = ConfigValue::Int(999);
+      assert_eq!(obj.get(&last_key), Some(&ConfigValue::Int(999)));
+
+      assert!(obj.remove(&keys[0]).is_some());
+      assert!(!obj.contains_key(&keys[0]));
+      assert_eq!(obj.get(&keys[0]), None);
+      // Tail key swapped into index 0 must remain indexed and retrievable.
+      assert_eq!(obj.as_slice()[0].0, last_key);
+      assert_eq!(obj.get(&last_key), Some(&ConfigValue::Int(999)));
+
+      obj.insert("fresh_key", ConfigValue::Bool(true));
+      assert_eq!(obj.get("fresh_key"), Some(&ConfigValue::Bool(true)));
+      assert_eq!(input.get(&keys[0]).unwrap().get("id"), Some(&ConfigValue::String(keys[0].clone())));
+    }
+
+    // Error after partial CoW mutation reports the failing key path cleanly.
+    let mut bad_entries: Vec<(String, ConfigValue)> = keys.iter().enumerate().map(|(i, k)| (k.clone(), if i == 0 { omitted(k) } else { populated(k) })).collect();
+    bad_entries[count - 1].1 = ConfigValue::object(vec![]);
+    let errs = map_schema.resolve(&ConfigValue::object(bad_entries)).unwrap_err();
+    assert_eq!(errs.len(), 1);
+    assert_eq!(errs[0].path, format!("$.{}", keys[count - 1]));
+    assert!(errs[0].message.contains("missing required field \"id\""));
+  }
+}
+
+#[test]
+fn resolve_object_hash_index_updates_and_appends_at_and_above_threshold() {
+  let item = SchemaType::object().field("id", String::schema(), true).field_with_default("enabled", bool::schema(), ConfigValue::Bool(true)).build();
+  let populated = |id: &str| ConfigValue::object(vec![("id".into(), ConfigValue::String(id.into())), ("enabled".into(), ConfigValue::Bool(false))]);
+  let omitted = |id: &str| ConfigValue::object(vec![("id".into(), ConfigValue::String(id.into()))]);
+
+  // Exercise exact threshold (8+0, 8+2), above threshold (9+0, 9+3), and crossing below->above (6+3).
+  for (present_count, append_count) in [(8usize, 0usize), (8, 2), (9, 0), (9, 3), (6, 3)] {
+    let mut builder = SchemaType::object();
+    let present_keys: Vec<String> = (0..present_count).map(|i| format!("p_{i:02}")).collect();
+    let default_keys: Vec<String> = (0..append_count).map(|i| format!("d_{i:02}")).collect();
+    for k in &present_keys {
+      builder = builder.field(k, item.clone(), true);
+    }
+    for (i, k) in default_keys.iter().enumerate() {
+      builder = builder.field_with_default(k, item.clone(), ConfigValue::object(vec![("id".into(), ConfigValue::String(format!("def_{i}")))]));
+    }
+    let schema = builder.build();
+
+    // Test all 4 paths: (update_present, omit_defaults) = unchanged, update-only, append-only, mixed.
+    for (update_present, omit_defaults) in [(false, false), (true, false), (false, true), (true, true)] {
+      let mut entries: Vec<(String, ConfigValue)> = present_keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| {
+          let use_omitted = update_present && (i == 0 || i == present_count / 2 || i == present_count - 1);
+          (k.clone(), if use_omitted { omitted(k) } else { populated(k) })
+        })
+        .collect();
+      if !omit_defaults {
+        for k in &default_keys {
+          entries.push((k.clone(), populated(k)));
+        }
+      }
+      let input = ConfigValue::object(entries);
+      let input_snapshot = input.clone();
+
+      let mut resolved = schema.resolve(&input).expect("resolve hash-indexed object");
+      assert_eq!(input, input_snapshot);
+
+      let expected_keys: Vec<String> = present_keys.iter().chain(default_keys.iter()).cloned().collect();
+      let actual_keys: Vec<&str> = resolved.as_object().unwrap().iter().map(|(k, _)| k.as_str()).collect();
+      assert_eq!(actual_keys, expected_keys.iter().map(String::as_str).collect::<Vec<_>>());
+      assert_eq!(resolved.get("__missing__"), None);
+
+      for (i, k) in present_keys.iter().enumerate() {
+        let expect_updated = update_present && (i == 0 || i == present_count / 2 || i == present_count - 1);
+        let entry = resolved.get(k).expect("lookup present key");
+        assert_eq!(entry.get("id"), Some(&ConfigValue::String(k.clone())));
+        assert_eq!(entry.get("enabled"), Some(&ConfigValue::Bool(expect_updated)));
+      }
+      for (i, k) in default_keys.iter().enumerate() {
+        let entry = resolved.get(k).expect("lookup defaulted key");
+        if omit_defaults {
+          assert_eq!(entry.get("id"), Some(&ConfigValue::String(format!("def_{i}"))));
+          assert_eq!(entry.get("enabled"), Some(&ConfigValue::Bool(true)));
+        } else {
+          assert_eq!(entry.get("id"), Some(&ConfigValue::String(k.clone())));
+          assert_eq!(entry.get("enabled"), Some(&ConfigValue::Bool(false)));
+        }
+      }
+
+      // Verify post-resolution hash-index consistency on updated and newly appended keys.
+      let obj = resolved.as_object_mut().unwrap();
+      let tail_key = expected_keys.last().unwrap().clone();
+      *obj.get_mut(&present_keys[0]).expect("get_mut first key") = ConfigValue::Int(111);
+      *obj.get_mut(&tail_key).expect("get_mut tail key") = ConfigValue::Int(222);
+      assert_eq!(obj.get(&present_keys[0]), Some(&ConfigValue::Int(111)));
+      assert_eq!(obj.get(&tail_key), Some(&ConfigValue::Int(222)));
+
+      assert_eq!(obj.remove(&present_keys[0]), Some(ConfigValue::Int(111)));
+      assert!(!obj.contains_key(&present_keys[0]));
+      assert_eq!(obj.as_slice()[0].0, tail_key);
+      assert_eq!(obj.get(&tail_key), Some(&ConfigValue::Int(222)));
+
+      obj.insert("post_resolve", ConfigValue::Bool(true));
+      assert_eq!(obj.get("post_resolve"), Some(&ConfigValue::Bool(true)));
+    }
+  }
+}
+
+#[test]
+fn validates_and_resolves_number_with_nan_bounds() {
+  let check_all = |schema: &SchemaType, val: &ConfigValue, expect_ok: bool| {
+    assert_eq!(schema.validate(val).is_ok(), expect_ok, "validate mismatch for {schema:?} on {val:?}");
+    assert_eq!(schema.validate_all(val).is_ok(), expect_ok, "validate_all mismatch for {schema:?} on {val:?}");
+    assert_eq!(schema.validate_all_at(val, "$.n").is_ok(), expect_ok, "validate_all_at mismatch for {schema:?} on {val:?}");
+    assert_eq!(schema.resolve(val).is_ok(), expect_ok, "resolve mismatch for {schema:?} on {val:?}");
+  };
+
+  let nan_min = SchemaType::Number { min: Some(f64::NAN), max: None, integer: false };
+  let nan_max = SchemaType::Number { min: None, max: Some(f64::NAN), integer: false };
+  let nan_both = SchemaType::Number { min: Some(f64::NAN), max: Some(f64::NAN), integer: false };
+  let nan_both_int = SchemaType::Number { min: Some(f64::NAN), max: Some(f64::NAN), integer: true };
+
+  // Pure NaN bounds accept finite ints and floats without panicking, while still rejecting non-finite values.
+  for schema in [&nan_min, &nan_max, &nan_both] {
+    for finite in [ConfigValue::Int(i64::MIN), ConfigValue::Int(0), ConfigValue::Int(i64::MAX), ConfigValue::Float(-1.5), ConfigValue::Float(0.0), ConfigValue::Float(42.25)] {
+      check_all(schema, &finite, true);
+    }
+    for non_finite in [ConfigValue::Float(f64::NAN), ConfigValue::Float(f64::INFINITY), ConfigValue::Float(f64::NEG_INFINITY)] {
+      check_all(schema, &non_finite, false);
+      assert!(schema.validate(&non_finite).unwrap_err().message.contains("expected finite number"));
+    }
+    let json = schema.to_json_schema(None, None);
+    assert_eq!(json.get("minimum"), None);
+    assert_eq!(json.get("maximum"), None);
+  }
+
+  // Integer mode with NaN bounds still enforces integrality on floats and rejects non-finite floats.
+  check_all(&nan_both_int, &ConfigValue::Int(42), true);
+  check_all(&nan_both_int, &ConfigValue::Float(42.0), true);
+  check_all(&nan_both_int, &ConfigValue::Float(1.5), false);
+  assert!(nan_both_int.validate(&ConfigValue::Float(1.5)).unwrap_err().message.contains("expected integer"));
+  check_all(&nan_both_int, &ConfigValue::Float(f64::NAN), false);
+
+  // Mixed NaN + finite bounds still enforce the finite bound on both Int (check_int) and Float (check_float).
+  let nan_min_finite_max = SchemaType::Number { min: Some(f64::NAN), max: Some(10.0), integer: false };
+  check_all(&nan_min_finite_max, &ConfigValue::Int(-100), true);
+  check_all(&nan_min_finite_max, &ConfigValue::Int(10), true);
+  check_all(&nan_min_finite_max, &ConfigValue::Int(11), false);
+  check_all(&nan_min_finite_max, &ConfigValue::Float(10.0), true);
+  check_all(&nan_min_finite_max, &ConfigValue::Float(10.5), false);
+  check_all(&nan_min_finite_max, &ConfigValue::Float(f64::NAN), false);
+  assert_eq!(nan_min_finite_max.to_json_schema(None, None).get("minimum"), None);
+  assert_eq!(nan_min_finite_max.to_json_schema(None, None).get("maximum"), Some(&ConfigValue::Float(10.0)));
+
+  let finite_min_nan_max = SchemaType::Number { min: Some(0.0), max: Some(f64::NAN), integer: false };
+  check_all(&finite_min_nan_max, &ConfigValue::Int(-1), false);
+  check_all(&finite_min_nan_max, &ConfigValue::Int(0), true);
+  check_all(&finite_min_nan_max, &ConfigValue::Int(100), true);
+  check_all(&finite_min_nan_max, &ConfigValue::Float(-0.5), false);
+  check_all(&finite_min_nan_max, &ConfigValue::Float(0.0), true);
+  check_all(&finite_min_nan_max, &ConfigValue::Float(f64::NAN), false);
+  assert_eq!(finite_min_nan_max.to_json_schema(None, None).get("minimum"), Some(&ConfigValue::Float(0.0)));
+  assert_eq!(finite_min_nan_max.to_json_schema(None, None).get("maximum"), None);
+}

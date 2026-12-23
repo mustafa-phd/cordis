@@ -436,6 +436,71 @@ fn validate_config_entries_covers_empty_root_types_strict_and_duplicates() {
 }
 
 #[test]
+fn validate_config_entries_rejects_mixed_empty_key_and_validates_single_empty_key_object_fields() {
+  let scalar = |key: &str, value: WasmConfigValue| WasmConfigEntry { key: key.to_owned(), value, nodes: Vec::new() };
+  let strict_schema = WasmConfigSchema::new().with_strict(true).with_field("api_key", WasmConfigFieldType::String, true).with_field("retries", WasmConfigFieldType::Int, false);
+
+  // Mixing an empty-key object entry with unknown or mistyped sibling entries must fail.
+  let mixed_first = [WasmConfigEntry { key: String::new(), value: WasmConfigValue::Object(Vec::new()), nodes: Vec::new() }, scalar("unknown", WasmConfigValue::Bool(true))];
+  let err = strict_schema.validate_config_entries("mixed-plugin", &mixed_first).unwrap_err();
+  assert!(err.to_string().contains("empty config field key cannot be mixed"), "unexpected error: {err}");
+
+  let mixed_second = [scalar("api_key", WasmConfigValue::String("ok".to_owned())), WasmConfigEntry { key: String::new(), value: WasmConfigValue::Object(Vec::new()), nodes: Vec::new() }];
+  let err = strict_schema.validate_config_entries("mixed-plugin", &mixed_second).unwrap_err();
+  assert!(err.to_string().contains("empty config field key cannot be mixed"), "unexpected error: {err}");
+
+  // Single empty-key object entry with valid fields passes strict schema.
+  let valid_root_obj = [WasmConfigEntry {
+    key: String::new(),
+    value: WasmConfigValue::Object(vec![WasmConfigField { key: "api_key".to_owned(), node: 0 }, WasmConfigField { key: "retries".to_owned(), node: 1 }]),
+    nodes: vec![WasmConfigValue::String("secret".to_owned()), WasmConfigValue::Int(3)],
+  }];
+  strict_schema.validate_config_entries("root-obj-plugin", &valid_root_obj).expect("valid single empty-key object passes");
+
+  // Single empty-key object enforces strict unknown-field check.
+  let unknown_field_root = [WasmConfigEntry {
+    key: String::new(),
+    value: WasmConfigValue::Object(vec![WasmConfigField { key: "api_key".to_owned(), node: 0 }, WasmConfigField { key: "extra".to_owned(), node: 1 }]),
+    nodes: vec![WasmConfigValue::String("secret".to_owned()), WasmConfigValue::Bool(true)],
+  }];
+  let err = strict_schema.validate_config_entries("root-obj-plugin", &unknown_field_root).unwrap_err();
+  assert!(err.to_string().contains("unknown config field `extra`"), "unexpected error: {err}");
+
+  // Single empty-key object enforces field type check.
+  let mistyped_root = [WasmConfigEntry {
+    key: String::new(),
+    value: WasmConfigValue::Object(vec![WasmConfigField { key: "api_key".to_owned(), node: 0 }, WasmConfigField { key: "retries".to_owned(), node: 1 }]),
+    nodes: vec![WasmConfigValue::String("secret".to_owned()), WasmConfigValue::String("not-an-int".to_owned())],
+  }];
+  let err = strict_schema.validate_config_entries("root-obj-plugin", &mistyped_root).unwrap_err();
+  assert!(err.to_string().contains("expected int"), "unexpected error: {err}");
+
+  // Single empty-key object rejects duplicate field keys.
+  let dup_root = [WasmConfigEntry {
+    key: String::new(),
+    value: WasmConfigValue::Object(vec![WasmConfigField { key: "api_key".to_owned(), node: 0 }, WasmConfigField { key: "api_key".to_owned(), node: 1 }]),
+    nodes: vec![WasmConfigValue::String("a".to_owned()), WasmConfigValue::String("b".to_owned())],
+  }];
+  let err = strict_schema.validate_config_entries("root-obj-plugin", &dup_root).unwrap_err();
+  assert!(err.to_string().contains("duplicate config field `api_key`"), "unexpected error: {err}");
+
+  // Single empty-key object rejects empty nested field keys.
+  let empty_nested_key =
+    [WasmConfigEntry { key: String::new(), value: WasmConfigValue::Object(vec![WasmConfigField { key: String::new(), node: 0 }]), nodes: vec![WasmConfigValue::String("v".to_owned())] }];
+  let err = strict_schema.validate_config_entries("root-obj-plugin", &empty_nested_key).unwrap_err();
+  assert!(err.to_string().contains("empty config field key"), "unexpected error: {err}");
+
+  // Single empty-key object rejects out-of-bounds node index cleanly without panicking.
+  let oob_root = [WasmConfigEntry {
+    key: String::new(),
+    value: WasmConfigValue::Object(vec![WasmConfigField { key: "api_key".to_owned(), node: 5 }]),
+    nodes: vec![WasmConfigValue::String("only-zero".to_owned())],
+  }];
+  let err = strict_schema.validate_config_entries("root-obj-plugin", &oob_root).unwrap_err();
+  assert!(err.to_string().contains("out of bounds"), "unexpected error: {err}");
+}
+
+#[test]
 fn shared_sidecar_manifest_discovery_precedence_and_error_handling() {
   let temp = TempDir::new("sidecar-helper");
   let wasm_path = temp.path().join("demo.wasm");

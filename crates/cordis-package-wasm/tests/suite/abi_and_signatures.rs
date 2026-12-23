@@ -1061,4 +1061,36 @@ mod host_abi_and_ledger {
     assert!(open_dir_nofollow(&dir_link).is_err());
     assert!(open_file_nofollow(&dir_link.join("payload.bin"), SafeOpenOptions::read_only()).is_err());
   }
+
+  #[tokio::test]
+  async fn custom_signature_verifier_pre_verified_hash_isolated_across_loaders_and_shared_on_clone() {
+    let wasm_bytes = build_plugin(91);
+    let sig = WasmManifestSignature { algorithm: "custom-ed25519".to_owned(), public_key: vec![7u8; 32], signature: vec![9u8; 64] };
+    let manifest = WasmPluginManifest::new("cross-loader-plugin").with_signature(sig);
+
+    let permissive_loader = WasmPluginLoader::with_defaults().unwrap().with_signature_verifier(Arc::new(|_bytes, _manifest, _sig| Ok(())));
+    let strict_loader = WasmPluginLoader::with_defaults().unwrap().with_signature_verifier(Arc::new(|_bytes, _manifest, _sig| Err("strict policy rejected".to_owned())));
+    let cloned_permissive = permissive_loader.clone();
+    let reconfigured_permissive = permissive_loader.clone().with_signature_verifier(Arc::new(|_bytes, _manifest, _sig| Ok(())));
+
+    let compiled = permissive_loader.compile_bytes_with_manifest_async(&manifest, wasm_bytes).await.unwrap();
+
+    // Cloned loader sharing the exact same verifier ID succeeds.
+    assert!(cloned_permissive.into_component_with_manifest(compiled.clone(), &manifest, None).is_ok());
+
+    // Stricter loader with a different verifier ID must reject with IntegrityMismatch.
+    let err = strict_loader.into_component_with_manifest(compiled.clone(), &manifest, None).err().expect("stricter loader must reject foreign pre-verified plugin");
+    assert!(matches!(err, WasmHostError::IntegrityMismatch { ref plugin_name, .. } if plugin_name == "cross-loader-plugin"), "expected IntegrityMismatch, got: {err:?}");
+
+    // Re-calling with_signature_verifier allocates a fresh ID and invalidates prior pre-verified tokens.
+    let err2 = reconfigured_permissive.into_component_with_manifest(compiled, &manifest, None).err().expect("reconfigured loader must reject old verifier ID");
+    assert!(matches!(err2, WasmHostError::IntegrityMismatch { .. }), "expected IntegrityMismatch, got: {err2:?}");
+  }
+
+  #[test]
+  fn wasm_plugin_config_from_entries_empty_serializes_as_empty_slice() {
+    let cfg = WasmPluginConfig::from_entries(&[]).expect("empty entries");
+    assert!(cfg.as_bytes().is_empty(), "empty entries must serialize as &[], got {:?}", cfg.as_bytes());
+    assert_eq!(cfg, WasmPluginConfig::empty());
+  }
 }

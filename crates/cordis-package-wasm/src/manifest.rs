@@ -83,14 +83,37 @@ impl WasmConfigSchema {
   }
   pub fn validate_config_entries(&self, plugin: &str, entries: &[WasmConfigEntry]) -> Result<(), WasmHostError> {
     let wrap = |e: WasmHostError| e.with_context(WasmErrorContext::new(plugin, WasmLifecycleStage::Init));
-    if entries.is_empty() || (entries.len() == 1 && entries[0].key.is_empty() && matches!(entries[0].value, WasmConfigValue::Null)) {
+    if entries.is_empty() {
       return self.validate_config_value(plugin, None).map_err(wrap);
+    }
+    if entries.len() == 1 && entries[0].key.is_empty() {
+      let root = &entries[0];
+      return match &root.value {
+        WasmConfigValue::Null => self.validate_config_value(plugin, None).map_err(wrap),
+        WasmConfigValue::Object(fields) => {
+          let mut seen = HashSet::with_capacity(fields.len());
+          let mut pairs = Vec::with_capacity(fields.len());
+          for field in fields {
+            if field.key.is_empty() {
+              return Err(wrap(inv(format!("wasm plugin `{plugin}`: empty config field key"))));
+            }
+            if !seen.insert(field.key.as_str()) {
+              return Err(wrap(inv(format!("wasm plugin `{plugin}`: duplicate config field `{}`", field.key))));
+            }
+            let idx = usize::try_from(field.node).map_err(|_| wrap(inv(format!("wasm plugin `{plugin}`: config field `{}` node index {} out of bounds", field.key, field.node))))?;
+            let node = root.nodes.get(idx).ok_or_else(|| wrap(inv(format!("wasm plugin `{plugin}`: config field `{}` node index {} out of bounds (len {})", field.key, idx, root.nodes.len()))))?;
+            pairs.push((field.key.clone(), wcv_to_shallow_cv(node)));
+          }
+          self.validate_config_value(plugin, Some(&ConfigValue::object(pairs))).map_err(wrap)
+        }
+        other => self.validate_config_value(plugin, Some(&wcv_to_shallow_cv(other))).map_err(wrap),
+      };
     }
     let mut seen = HashSet::with_capacity(entries.len());
     let mut pairs = Vec::with_capacity(entries.len());
     for e in entries {
       if e.key.is_empty() {
-        return self.validate_config_value(plugin, Some(&wcv_to_shallow_cv(&e.value))).map_err(wrap);
+        return Err(wrap(inv(format!("wasm plugin `{plugin}`: empty config field key cannot be mixed with named config entries"))));
       }
       if !seen.insert(e.key.as_str()) {
         return Err(wrap(inv(format!("wasm plugin `{plugin}`: duplicate config field `{}`", e.key))));
