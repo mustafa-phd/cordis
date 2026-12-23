@@ -1,6 +1,6 @@
 [package]
 name = "cordis-template"
-description = "Astro-style template manager plugin for Cordis with zero-dependency bytecode VM, flat IR component compiler, O(1) content-addressed cache, HMR reverse-dependency invalidation, and ML-DSA-65 integrity ledger"
+description = "Astro-style declarative template plugin for Cordis with single-pass scanner, direct AST evaluator, O(1) bounded cache, HMR reverse-dependency invalidation, and BLAKE3 integrity ledger"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,7 +13,7 @@ server = ["dep:cordis-server", "cordis-server?/ssr"]
 
 [dependencies]
 cordis-core = { path = "../cordis-core" }
-cordis-integrity = { path = "../cordis-integrity", features = ["pqc", "ledger"] }
+cordis-integrity = { path = "../cordis-integrity", features = ["ledger"] }
 cordis-ssr = { path = "../cordis-ssr" }
 futures-util = { workspace = true }
 postcard = { workspace = true }

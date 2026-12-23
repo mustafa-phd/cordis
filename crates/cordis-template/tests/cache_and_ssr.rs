@@ -1,0 +1,154 @@
+use std::collections::HashMap;
+
+use cordis_ssr::{PageInfo, RenderHead, RenderOptions};
+use cordis_template::{
+  CacheStatus, DEFAULT_MAX_ARTIFACTS, RenderContext, TemplateCache, TemplateCompiler, TemplateConfig, TemplateError, TemplateRequest, TemplateService, TemplateValue, render_stream, render_to_string,
+  render_to_string_async, render_via_ssr_document_stream_async, template_component,
+};
+use futures_util::StreamExt;
+
+#[test]
+fn template_cache_is_bounded_by_default_and_evicts_fifo_in_o1() {
+  let mut cache = TemplateCache::new();
+  assert_eq!(cache.max_artifacts(), DEFAULT_MAX_ARTIFACTS);
+  assert!(cache.max_artifacts() > 0);
+  assert_eq!(TemplateConfig::default().max_artifacts, DEFAULT_MAX_ARTIFACTS);
+
+  cache.set_max_artifacts(3);
+  let mut hashes = Vec::new();
+  for i in 0..8 {
+    let out = cache.compile_and_insert(format!("p{i}.cordis"), &format!("<p>{i}</p>")).unwrap();
+    assert_eq!(out.status, CacheStatus::Compiled);
+    hashes.push(out.hash);
+    assert!(cache.artifact_count() <= 3);
+  }
+  assert_eq!(cache.artifact_count(), 3);
+  for h in &hashes[..5] {
+    assert!(cache.get_by_hash(h).is_none());
+  }
+  for h in &hashes[5..] {
+    assert!(cache.get_by_hash(h).is_some());
+  }
+
+  // Shrinking capacity evicts oldest artifacts immediately without sorting.
+  cache.set_max_artifacts(1);
+  assert_eq!(cache.artifact_count(), 1);
+  assert!(cache.get_by_hash(&hashes[7]).is_some());
+
+  // Capacity 0 clamps to 1.
+  cache.set_max_artifacts(0);
+  assert_eq!(cache.max_artifacts(), 1);
+  assert!(cache.ledger().verify().is_ok());
+}
+
+#[test]
+fn cache_deduplicates_skips_unchanged_and_tracks_blake3_ledger() {
+  let mut cache = TemplateCache::new();
+  let a = cache.compile_and_insert("a.cordis", "<p>{x}</p>").unwrap();
+  assert_eq!(a.status, CacheStatus::Compiled);
+  assert_eq!(cache.compile_count(), 1);
+
+  let unchanged = cache.compile_and_insert("a.cordis", "<p>{x}</p>").unwrap();
+  assert_eq!(unchanged.status, CacheStatus::Unchanged);
+  assert_eq!(cache.skip_count(), 1);
+  assert_eq!(cache.compile_count(), 1);
+
+  let dedup = cache.compile_and_insert("b.cordis", "<p>{x}</p>").unwrap();
+  assert_eq!(dedup.status, CacheStatus::Deduplicated);
+  assert_eq!(dedup.hash, a.hash);
+  assert_eq!(cache.artifact_count(), 1);
+  assert!(cache.ledger().len() >= 2);
+  assert!(cache.ledger().verify().is_ok());
+}
+
+#[test]
+fn hmr_reverse_dependency_invalidation_and_reload() {
+  let mut cache = TemplateCache::new();
+  let leaf = cache.compile_and_insert("components/Badge.cordis", "<span>{label}</span>").unwrap();
+  let mid = cache.compile_and_insert("components/Card.cordis", "---\nimport Badge from \"./Badge.cordis\";\n---\n<div><Badge /></div>").unwrap();
+  let page = cache.compile_and_insert("pages/Home.cordis", "---\nimport Card from \"../components/Card.cordis\";\n---\n<main><Card /></main>").unwrap();
+
+  let (reloaded, affected) = cache.reload_source("components/Badge.cordis", "<b>{label}</b>").unwrap();
+  assert_eq!(reloaded.status, CacheStatus::Compiled);
+  assert!(affected.contains(&leaf.id));
+  assert!(affected.contains(&mid.id));
+  assert!(affected.contains(&page.id));
+  assert!(cache.get_by_path("components/Badge.cordis").is_some());
+  assert!(cache.get_by_path("components/Card.cordis").is_none());
+  assert!(cache.get_by_path("pages/Home.cordis").is_none());
+  assert!(cache.ledger().verify().is_ok());
+
+  // Manual dependency graph invalidation.
+  let p1 = cache.compile_and_insert("manual/a.cordis", "<p>a</p>").unwrap();
+  let p2 = cache.compile_and_insert("manual/b.cordis", "<p>b</p>").unwrap();
+  cache.add_dependency(p2.id, p1.id);
+  let evicted = cache.invalidate_path("manual/a.cordis");
+  assert_eq!(evicted, vec![p1.id, p2.id]);
+  assert!(cache.get_by_id(p1.id).is_none());
+  assert!(cache.get_by_id(p2.id).is_none());
+}
+
+#[tokio::test]
+async fn async_slots_streaming_and_document_csp_nonce() {
+  let tpl = TemplateCompiler::new().compile("<main><slot name=\"feed\">Loading...</slot></main>").unwrap();
+  let ctx = RenderContext::new().with_options(RenderOptions { nonce: Some("nonce-123".into()), ..RenderOptions::default() }).with_async_slot("feed", || async { Ok("<p>Streamed</p>".to_owned()) });
+
+  // Sync render rejects async slots.
+  assert!(matches!(render_to_string(&tpl, &HashMap::new(), &ctx), Err(TemplateError::Render(_))));
+
+  let full = render_to_string_async(&tpl, &HashMap::new(), &ctx).await.unwrap();
+  assert!(full.contains("<p>Streamed</p>"));
+
+  let chunks: Vec<String> = render_stream(&tpl, &HashMap::new(), &ctx).unwrap().map(Result::unwrap).collect().await;
+  let joined = chunks.concat();
+  assert!(joined.contains("Loading...") && joined.contains("nonce=\"nonce-123\"") && joined.contains("<p>Streamed</p>"));
+
+  let page = PageInfo { path: "/".into(), title: "Home".into() };
+  let doc_chunks: Vec<String> = render_via_ssr_document_stream_async(&tpl, &HashMap::new(), &ctx, "en", &page, &RenderHead::new()).await.unwrap().map(Result::unwrap).collect().await;
+  let doc = doc_chunks.concat();
+  assert!(doc.to_ascii_lowercase().starts_with("<!doctype html>") && doc.contains("<title>Home</title>") && doc.contains("<p>Streamed</p>"));
+}
+
+#[tokio::test]
+async fn template_service_and_callable_component_work_end_to_end() {
+  let svc = TemplateService::new();
+  svc.register_host_fn("greet", |args| Ok(TemplateValue::from(format!("Hello, {}", args.first().map(ToString::to_string).unwrap_or_default()))));
+  svc.register_template("blog/post.cordis", "<article>{greet(author)}</article>").unwrap();
+  let resp = svc.render("blog/post.cordis", &HashMap::from([("author".into(), TemplateValue::from("Grace"))])).unwrap();
+  assert_eq!(resp.html, "<article>Hello, Grace</article>");
+
+  let app = cordis_core::Context::new();
+  let fiber = app.use_component(template_component()).unwrap();
+  fiber.await_active().await.unwrap();
+  let provided = app.get_service::<TemplateService>().unwrap();
+  provided.register_template("ns/hello.cordis", "<p>{name}</p>").unwrap();
+  let req = TemplateRequest { path: "ns/hello.cordis".into(), props: HashMap::from([("name".into(), TemplateValue::from("Ada"))]) };
+  assert_eq!(provided.call(req).unwrap().html, "<p>Ada</p>");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn watcher_identifies_template_paths() {
+  use std::path::Path;
+  assert!(cordis_template::is_template_path(Path::new("pages/index.cordis")));
+  assert!(cordis_template::is_template_path(Path::new("pages/index.astro")));
+  assert!(!cordis_template::is_template_path(Path::new("pages/style.css")));
+}
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn server_route_helpers_mount_buffered_and_streaming_routes() {
+  use cordis_server::{Server, ServerConfig};
+  use cordis_template::{mount_template_route, mount_template_stream_route};
+
+  let ctx = cordis_core::Context::new();
+  let _server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
+  let fiber = ctx.use_component(template_component()).unwrap();
+  fiber.await_active().await.unwrap();
+
+  let svc = ctx.get_service::<TemplateService>().unwrap();
+  svc.register_template("home.cordis", "<h1>{title}</h1>").unwrap();
+
+  let _r1 = mount_template_route(&ctx, "/home", "home.cordis", |_| HashMap::from([("title".into(), TemplateValue::from("Buffered"))])).unwrap();
+  let _r2 = mount_template_stream_route(&ctx, "/stream", "home.cordis", |_| HashMap::from([("title".into(), TemplateValue::from("Streamed"))])).unwrap();
+}
