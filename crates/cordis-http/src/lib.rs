@@ -7,12 +7,19 @@ use std::hash::Hash;
 
 pub mod body;
 pub mod config;
-pub mod cookie;
 pub mod service;
-pub mod sse;
 pub mod ssrf;
 pub mod transport;
-pub mod types;
+
+pub mod sse {
+  pub use crate::body::{SseEvent, SseStream};
+}
+
+pub mod types {
+  pub use crate::service::{
+    AbortController, AbortFuture, AbortSignal, AbortSubscription, FetchInit, HttpError, HttpErrorCode, HttpErrorMeta, HttpFetchEvent, HttpFetchPayload, handle_data_url, handle_file_url,
+  };
+}
 
 pub mod wire {
   pub use crate::config::{default_port, normalize_method, resolve_url, sanitize_parsed_url, sanitize_url};
@@ -24,33 +31,9 @@ pub mod wire {
 pub use body::*;
 pub use bytes::Bytes;
 pub use config::*;
-pub use cookie::*;
 pub use service::*;
-pub use sse::*;
 pub use ssrf::*;
 pub use transport::*;
-pub use types::*;
-
-pub(crate) fn next_entropy_bytes() -> [u8; 16] {
-  use std::sync::atomic::{AtomicU64, Ordering};
-  static COUNTER: AtomicU64 = AtomicU64::new(1);
-  let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-  const DOMAIN: &[u8; 22] = b"cordis-http:entropy:v1";
-  let mut buf = [0u8; 22 + 8 + 16 + 4 + 8];
-  buf[..22].copy_from_slice(DOMAIN);
-  buf[22..30].copy_from_slice(&seq.to_le_bytes());
-  #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
-  if let Ok(d) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-    buf[30..46].copy_from_slice(&d.as_nanos().to_le_bytes());
-  }
-  #[cfg(not(target_arch = "wasm32"))]
-  buf[46..50].copy_from_slice(&std::process::id().to_le_bytes());
-  buf[50..58].copy_from_slice(&(std::ptr::from_ref(&seq) as usize as u64).to_le_bytes());
-  let hash = blake3::hash(&buf);
-  let mut out = [0u8; 16];
-  out.copy_from_slice(&hash.as_bytes()[..16]);
-  out
-}
 
 #[cfg(not(target_arch = "wasm32"))]
 struct LruEntry<K, V> {

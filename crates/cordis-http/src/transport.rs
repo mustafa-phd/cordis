@@ -5,7 +5,7 @@ use std::pin::Pin;
 use url::Url;
 
 use crate::body::HttpResponse;
-use crate::types::{FetchInit, HttpError};
+use crate::service::{FetchInit, HttpError};
 
 pub type FetchFuture = Pin<Box<dyn Future<Output = Result<HttpResponse, HttpError>> + Send>>;
 
@@ -60,12 +60,12 @@ mod native {
 
   use super::{FetchFuture, HttpTransport};
   use crate::LruCache;
-  use crate::body::{HttpResponse, RequestBody, ntex_bytes_to_bytes};
+  use crate::body::{HttpResponse, RequestBody};
   use crate::config::{HttpHeaders, RedirectMode, is_valid_http_field_value, is_valid_http_token, sanitize_parsed_url};
+  use crate::service::{AbortSignal, FetchInit, HttpError, abort_reason_to_error};
   use crate::ssrf::{HttpTlsConfig, SSRF_BLOCKED_PREFIX, SsrfDnsCache, is_blocked_ip};
   #[cfg(feature = "tls")]
   use crate::ssrf::{cached_http_rustls_client_config, validated_tls_cache_builds, validated_tls_cache_hits, validated_tls_cache_len};
-  use crate::types::{FetchInit, HttpError, abort_reason_to_error};
 
   const DEFAULT_CLIENT_POOL_LIMIT: usize = 64;
   const DEFAULT_WORKERS: usize = 2;
@@ -82,6 +82,10 @@ mod native {
 
   fn bytes_to_ntex(data: &Bytes) -> NtexBytes {
     if data.is_empty() { NtexBytes::new() } else { NtexBytes::copy_from_slice(data) }
+  }
+
+  fn ntex_bytes_to_bytes(b: NtexBytes) -> Bytes {
+    if b.is_empty() { Bytes::new() } else { Bytes::from_owner(b) }
   }
 
   async fn resolve_addrs(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
@@ -897,7 +901,7 @@ mod native {
     (pool_get_or_insert(pool, key.clone(), || mk_direct(pinned_vec, init.block_private_ips, "cordis-http-direct-pinned")), Some(key))
   }
 
-  async fn run_with_timeout_and_abort<F: Future<Output = T>, T>(fut: F, timeout_spec: Option<(Duration, u64)>, sig: Option<&crate::types::AbortSignal>, m: &str, u: &str) -> Result<T, HttpError> {
+  async fn run_with_timeout_and_abort<F: Future<Output = T>, T>(fut: F, timeout_spec: Option<(Duration, u64)>, sig: Option<&AbortSignal>, m: &str, u: &str) -> Result<T, HttpError> {
     let timed = async {
       match timeout_spec {
         Some((dur, reported_ms)) => timeout(dur, fut).await.map_err(|_| HttpError::timeout(m, u, reported_ms)),

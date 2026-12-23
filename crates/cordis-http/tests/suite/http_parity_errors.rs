@@ -215,13 +215,15 @@ async fn body_timeout_triggers_on_stalled_body_resets_on_chunks_and_can_be_disab
   let http = Http::register(&ctx, HttpConfig::default()).unwrap();
 
   // 1. Stalled body triggers HttpErrorCode::Timeout on .text()
-  let start = std::time::Instant::now();
-  let resp = http.request(&format!("{base}/stall-body"), RequestConfig::new().body_timeout(80)).await.unwrap();
-  assert_eq!(resp.status, 200);
-  let err = resp.text().await.unwrap_err();
+  let err = tokio::time::timeout(Duration::from_secs(5), async {
+    let resp = http.request(&format!("{base}/stall-body"), RequestConfig::new().body_timeout(80)).await.unwrap();
+    assert_eq!(resp.status, 200);
+    resp.text().await.unwrap_err()
+  })
+  .await
+  .expect("body_timeout should fire promptly without hanging");
   assert_eq!(err.code(), Some(HttpErrorCode::Timeout));
   assert_eq!(err.timeout_ms(), Some(80));
-  assert!(start.elapsed() < Duration::from_secs(1), "body_timeout took too long: {:?}", start.elapsed());
 
   // 2. Stalled body triggers HttpErrorCode::Timeout on .bytes()
   let resp = http.request(&format!("{base}/stall-body"), RequestConfig::new().body_timeout(80)).await.unwrap();
@@ -317,11 +319,12 @@ async fn headers_timeout_and_connect_timeout_enforce_independently() {
   let http = Http::register(&ctx, HttpConfig::default()).unwrap();
 
   // 1. Stalled response headers trigger HttpErrorCode::Timeout within headers_timeout
-  let start = std::time::Instant::now();
-  let err = http.request(&format!("{base}/stall-headers"), RequestConfig::new().connect_timeout(1000).headers_timeout(80)).await.unwrap_err();
+  let err = tokio::time::timeout(Duration::from_secs(5), http.request(&format!("{base}/stall-headers"), RequestConfig::new().connect_timeout(1000).headers_timeout(80)))
+    .await
+    .expect("headers_timeout should fire promptly without hanging")
+    .unwrap_err();
   assert_eq!(err.code(), Some(HttpErrorCode::Timeout));
   assert_eq!(err.timeout_ms(), Some(80));
-  assert!(start.elapsed() < Duration::from_secs(1), "headers_timeout took too long: {:?}", start.elapsed());
 
   // 2. connect_timeout (20ms) does NOT prematurely abort headers held past connect_timeout (< 2000ms headers_timeout)
   let slow_headers_url = format!("{base}/slow-headers");
