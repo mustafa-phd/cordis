@@ -126,6 +126,38 @@ async fn template_service_and_callable_component_work_end_to_end() {
   assert_eq!(provided.call(req).unwrap().html, "<p>Ada</p>");
 }
 
+#[tokio::test]
+async fn template_service_blocks_cross_namespace_path_traversal() {
+  use cordis_template::TemplateInterceptMeta;
+
+  let app = cordis_core::Context::new();
+  let fiber = app.use_component(template_component()).unwrap();
+  fiber.await_active().await.unwrap();
+
+  let root_svc = app.get_service::<TemplateService>().unwrap();
+  root_svc.register_template("tenant_a/home.cordis", "<p>tenant-a-home</p>").unwrap();
+  root_svc.register_template("tenant_a/sub/page.cordis", "<p>tenant-a-sub</p>").unwrap();
+  root_svc.register_template("tenant_b/secret.cordis", "<p>tenant-b-secret</p>").unwrap();
+  root_svc.register_template("/tenant_b/secret.cordis", "<p>abs-secret</p>").unwrap();
+
+  let scoped_ctx = app.intercept::<TemplateService>(TemplateInterceptMeta { namespace: Some("tenant_a".into()) });
+  let scoped_svc = scoped_ctx.get_service::<TemplateService>().unwrap();
+
+  // Legitimate namespace-scoped lookups succeed.
+  for (ok_path, expected) in [("home.cordis", "<p>tenant-a-home</p>"), ("./home.cordis", "<p>tenant-a-home</p>"), ("sub/page.cordis", "<p>tenant-a-sub</p>")] {
+    let resp = scoped_svc.call(TemplateRequest { path: ok_path.into(), props: HashMap::new() }).unwrap();
+    assert_eq!(resp.html, expected, "expected legitimate path `{ok_path}` to render");
+  }
+
+  // Cross-namespace traversal, leading slash, backslash, empty, and dot-only paths are blocked.
+  for bad_path in
+    ["../tenant_b/secret.cordis", "sub/../../tenant_b/secret.cordis", "/tenant_b/secret.cordis", "/home.cordis", "\\tenant_b\\secret.cordis", "..\\tenant_b\\secret.cordis", "..", ".", ""]
+  {
+    let err = scoped_svc.call(TemplateRequest { path: bad_path.into(), props: HashMap::new() }).unwrap_err();
+    assert!(matches!(err, TemplateError::Cache(_)), "expected Cache error blocking `{bad_path}`, got {err:?}");
+  }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn watcher_identifies_template_paths() {

@@ -430,6 +430,14 @@ impl<'a> Scanner<'a> {
           Self::push_text(ops, &std::mem::take(lit));
           let op = self.scan_html_attr_brace(strip_slot_attr)?;
           ops.push(op);
+          if self.i < self.end {
+            let nb = self.src.as_bytes()[self.i];
+            let is_stop = nb == b'{' && !stop_kws.is_empty() && !self.rest().starts_with("{{") && stop_kws.iter().any(|kw| strip_kw(self.rest()[1..].trim_start(), kw).is_some());
+            let is_close = nb == b'>' || (nb == b'/' && self.src.as_bytes().get(self.i + 1) == Some(&b'>') && self.i + 1 < self.end);
+            if !nb.is_ascii_whitespace() && !is_close && !is_stop {
+              return Err(TemplateError::parse("start-tag control block must be followed by whitespace or tag end", self.sp(self.i)));
+            }
+          }
         }
         continue;
       }
@@ -442,14 +450,27 @@ impl<'a> Scanner<'a> {
         self.i += 1;
       }
       if self.i == name_start {
-        let ch = self.rest().chars().next().unwrap();
-        lit.push_str(&self.src[ws_start..name_start]);
-        lit.push(ch);
-        self.i += ch.len_utf8();
-        continue;
+        match b {
+          b'/' => {
+            lit.push_str(&self.src[ws_start..name_start]);
+            lit.push('/');
+            self.i += 1;
+            continue;
+          }
+          b'}' => return Err(TemplateError::parse("unbalanced `}` brace", self.sp(self.i))),
+          b'=' => return Err(TemplateError::parse("unexpected `=` in HTML start-tag attribute position", self.sp(self.i))),
+          _ => return Err(TemplateError::parse("unexpected quote in HTML start-tag attribute position", self.sp(self.i))),
+        }
       }
       let attr_name = &self.src[name_start..self.i];
       let after_name = self.i;
+      if after_name < self.end && self.src.as_bytes()[after_name] == b'{' {
+        let tail = &self.src[after_name..self.end];
+        let is_stop = !stop_kws.is_empty() && !tail.starts_with("{{") && stop_kws.iter().any(|kw| strip_kw(tail[1..].trim_start(), kw).is_some());
+        if !is_stop {
+          return Err(TemplateError::parse("dynamic interpolation is not allowed inside HTML attribute names", self.sp(after_name)));
+        }
+      }
       while self.i < self.end && self.src.as_bytes()[self.i].is_ascii_whitespace() {
         self.i += 1;
       }
@@ -636,7 +657,17 @@ impl<'a> Scanner<'a> {
       return Err(TemplateError::parse("missing loop item variable name", sp));
     }
     let iterable = compile_expression(iter_src.trim(), sp, self.limits)?;
-    let body = self.scan_html_attr_block(strip_slot_attr, &[":else", "/each"])?;
+    let mut body = self.scan_html_attr_block(strip_slot_attr, &[":else", "/each"])?;
+    if !body.is_empty() {
+      let has_lead_ws = matches!(body.first(), Some(IrOp::StaticHtml(s)) if s.starts_with(|c: char| c.is_ascii_whitespace()));
+      let has_trail_ws = matches!(body.last(), Some(IrOp::StaticHtml(s)) if s.ends_with(|c: char| c.is_ascii_whitespace()));
+      if !has_lead_ws && !has_trail_ws {
+        match body.first_mut() {
+          Some(IrOp::StaticHtml(s)) => s.insert(0, ' '),
+          _ => body.insert(0, IrOp::StaticHtml(" ".to_owned())),
+        }
+      }
+    }
     if self.i >= self.end {
       return Err(TemplateError::parse("unclosed `{#each}` block", self.sp(open)));
     }

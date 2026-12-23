@@ -556,3 +556,31 @@ async fn scans_dynamic_url_srcset_markup_as_text_and_peeks_brace_aware_slots() {
   assert!(matches!(TemplateCompiler::new().compile("<Card><div data-gt={a > b slot=\"header\">x</div></Card>"), Err(TemplateError::Parse { .. })));
   assert!(matches!(TemplateCompiler::new().compile("<Card><div data-q=\"unclosed slot='header'>x</div></Card>"), Err(TemplateError::Parse { .. })));
 }
+
+#[tokio::test]
+async fn rejects_dynamic_attribute_name_splicing_and_prevents_loop_attr_concat() {
+  // Direct, prefixed, conditional, suffixed, and stray-equals attribute-name splices fail at compile time.
+  for bad in [
+    "line1\n<div data-{x}=\"1\"></div>", "line1\n<div data-{x}></div>", "line1\n<div on{ev}=\"alert(1)\"></div>", "line1\n<div on{#if ok}click{/if}=\"alert(1)\"></div>",
+    "line1\n<a hr{#if ok}ef{/if}=\"{#if ok}javascript:alert(1){/if}\">x</a>", "line1\n<div data-{#if ok}x{/if}=\"1\"></div>", "line1\n<a {#if ok}href{/if}=\"javascript:alert(1)\">x</a>",
+    "line1\n<div {#if ok}on{/if}click={cb}></div>", "line1\n<a {#if ok}hr{/if}ef={bad_url}>x</a>", "line1\n<iframe {#if ok}src{/if}doc={doc}></iframe>",
+    "line1\n<div {#if a}on{/if}{#if b}click={cb}{/if}></div>", "line1\n<div =\"1\"></div>", "line1\n<div }></div>",
+  ] {
+    let err = TemplateCompiler::new().compile(bad).unwrap_err();
+    assert!(matches!(err, TemplateError::Parse { span, .. } if span.line == 2), "expected Parse on line 2 for `{bad}`, got {err:?}");
+  }
+
+  // Start-tag {#each} without explicit whitespace separates iterations so adjacent iterations cannot form `onclick=` or `href=`.
+  let loop_src = "<div {#each xs as x}click={x} on{/each}></div><a {#each xs as x}ef={x} hr{/each}>x</a>";
+  let tpl = TemplateCompiler::new().compile(loop_src).unwrap();
+  let props = HashMap::from([("xs".into(), TemplateValue::List(vec![TemplateValue::from("1"), TemplateValue::from("javascript:alert(1)")]))]);
+  let ctx = RenderContext::new();
+  let html = render_to_string(&tpl, &props, &ctx).unwrap();
+  assert!(!html.contains("onclick="), "loop iterations spliced into onclick=: {html}");
+  assert!(!html.contains("href="), "loop iterations spliced into href=: {html}");
+
+  // Raw-text end tags with attributes/slashes and bang-terminated comments in templates are respected by the scanner.
+  let html5_tpl = TemplateCompiler::new().compile("<!-- c --!><script>var a = 1;</script foo=\"bar\"><p>{name}</p>").unwrap();
+  let out = render_to_string(&html5_tpl, &HashMap::from([("name".into(), TemplateValue::from("Ada"))]), &ctx).unwrap();
+  assert_eq!(out, "<!-- c --!><script>var a = 1;</script foo=\"bar\"><p>Ada</p>");
+}
