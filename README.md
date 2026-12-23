@@ -51,9 +51,9 @@ Run `cargo run -p cordis-cli -- create --help` for all options (`--template`, `-
 
 ```bash
 # Run native unit tests
-cargo test --locked --manifest-path examples/wasm-plugin/Cargo.toml --all-targets
+cargo test --manifest-path examples/wasm-plugin/Cargo.toml --all-targets
 
 # Lint and build for wasm32-wasip2
-cargo clippy --locked --manifest-path examples/wasm-plugin/Cargo.toml --target wasm32-wasip2 -- -D warnings
-cargo build --locked --manifest-path examples/wasm-plugin/Cargo.toml --target wasm32-wasip2 --release
+cargo clippy --manifest-path examples/wasm-plugin/Cargo.toml --target wasm32-wasip2 -- -D warnings
+cargo build --manifest-path examples/wasm-plugin/Cargo.toml --target wasm32-wasip2 --release
 ```

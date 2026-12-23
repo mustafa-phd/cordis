@@ -212,8 +212,8 @@ export_plugin!(MyPlugin);
 Build and test:
 
 ```bash
-cargo test --locked --manifest-path examples/wasm-plugin/Cargo.toml --all-targets
-cargo build --locked --manifest-path examples/wasm-plugin/Cargo.toml --target wasm32-wasip2 --release
+cargo test --manifest-path examples/wasm-plugin/Cargo.toml --all-targets
+cargo build --manifest-path examples/wasm-plugin/Cargo.toml --target wasm32-wasip2 --release
 ```
 
 ### C (`wit-bindgen` + `wasi-sdk`)
