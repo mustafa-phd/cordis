@@ -76,98 +76,83 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
     let c = cap.min(64);
     Self { cap, map: HashMap::with_capacity(c), entries: Vec::with_capacity(c), free: Vec::new(), head: None, tail: None }
   }
-
   pub fn len(&self) -> usize {
     self.map.len()
   }
-
   pub fn is_empty(&self) -> bool {
     self.map.is_empty()
   }
-
   #[doc(hidden)]
   pub fn slab_len(&self) -> usize {
     self.entries.len()
   }
-
   pub fn get(&mut self, k: &K) -> Option<&V> {
     let idx = *self.map.get(k)?;
     self.move_to_tail(idx);
     self.entries[idx].as_ref().map(|e| &e.val)
   }
-
   pub fn get_mut(&mut self, k: &K) -> Option<&mut V> {
     let idx = *self.map.get(k)?;
     self.move_to_tail(idx);
     self.entries[idx].as_mut().map(|e| &mut e.val)
   }
-
   pub fn drain_all(&mut self) -> Vec<V> {
+    (self.head, self.tail) = (None, None);
     self.map.clear();
     self.free.clear();
-    self.head = None;
-    self.tail = None;
     self.entries.drain(..).flatten().map(|e| e.val).collect()
   }
-
   pub fn clear(&mut self) {
     let _ = self.drain_all();
   }
-
   fn link_tail(&mut self, idx: usize) {
-    let old_tail = self.tail;
-    if let Some(t) = old_tail {
-      if let Some(te) = self.entries[t].as_mut() {
-        te.next = Some(idx);
+    let old = self.tail.replace(idx);
+    match old {
+      Some(t) => {
+        if let Some(e) = self.entries[t].as_mut() {
+          e.next = Some(idx);
+        }
       }
-    } else {
-      self.head = Some(idx);
+      None => self.head = Some(idx),
     }
-    if let Some(cur) = self.entries[idx].as_mut() {
-      cur.prev = old_tail;
-      cur.next = None;
+    if let Some(e) = self.entries[idx].as_mut() {
+      (e.prev, e.next) = (old, None);
     }
-    self.tail = Some(idx);
   }
-
+  pub fn remove(&mut self, k: &K) -> Option<V> {
+    let idx = self.map.remove(k)?;
+    self.unlink(idx);
+    self.free.push(idx);
+    self.entries[idx].take().map(|e| e.val)
+  }
+  fn unlink(&mut self, idx: usize) {
+    let Some((prev, next)) = self.entries[idx].as_ref().map(|e| (e.prev, e.next)) else {
+      return;
+    };
+    match prev {
+      Some(p) => {
+        if let Some(e) = self.entries[p].as_mut() {
+          e.next = next;
+        }
+      }
+      None => self.head = next,
+    }
+    match next {
+      Some(n) => {
+        if let Some(e) = self.entries[n].as_mut() {
+          e.prev = prev;
+        }
+      }
+      None => self.tail = prev,
+    }
+  }
   fn move_to_tail(&mut self, idx: usize) {
     if self.tail == Some(idx) {
       return;
     }
-    let Some((prev, next)) = self.entries[idx].as_ref().map(|e| (e.prev, e.next)) else {
-      return;
-    };
-    if let Some(p) = prev {
-      if let Some(pe) = self.entries[p].as_mut() {
-        pe.next = next;
-      }
-    } else {
-      self.head = next;
-    }
-    if let Some(n) = next
-      && let Some(ne) = self.entries[n].as_mut()
-    {
-      ne.prev = prev;
-    }
+    self.unlink(idx);
     self.link_tail(idx);
   }
-
-  fn pop_front(&mut self) -> Option<V> {
-    let idx = self.head?;
-    let entry = self.entries[idx].take()?;
-    self.head = entry.next;
-    if let Some(next) = entry.next {
-      if let Some(ne) = self.entries[next].as_mut() {
-        ne.prev = None;
-      }
-    } else {
-      self.tail = None;
-    }
-    self.map.remove(&entry.key);
-    self.free.push(idx);
-    Some(entry.val)
-  }
-
   pub fn insert(&mut self, k: K, v: V) -> Option<V> {
     if self.cap == 0 {
       return None;
@@ -177,8 +162,22 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
       return self.entries[idx].as_mut().map(|e| std::mem::replace(&mut e.val, v));
     }
     let mut evicted = None;
-    while self.map.len() >= self.cap {
-      evicted = self.pop_front();
+    while self.map.len() >= self.cap
+      && let Some(idx) = self.head
+      && let Some(entry) = self.entries[idx].take()
+    {
+      self.head = entry.next;
+      match entry.next {
+        Some(n) => {
+          if let Some(e) = self.entries[n].as_mut() {
+            e.prev = None;
+          }
+        }
+        None => self.tail = None,
+      }
+      self.map.remove(&entry.key);
+      self.free.push(idx);
+      evicted = Some(entry.val);
     }
     let entry = LruEntry { key: k.clone(), val: v, prev: None, next: None };
     let idx = if let Some(slot) = self.free.pop() {
