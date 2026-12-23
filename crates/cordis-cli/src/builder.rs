@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -19,10 +19,12 @@ use url::Url;
 use crate::cli::{BuildOptions, DevOptions};
 pub use crate::config::BuildRunOptions;
 use crate::config::{DEFAULT_WIT_WORLD, PluginBuildConfig, PluginPolicyError, PluginToolchain, SignalKind, extract_plugin_builds, validate_secret_key_permissions, validate_wit_world};
+use crate::env::{ConfineError, canonicalize_under_canon_root, has_traversal_or_abs};
 use crate::env_loader::is_dangerous_env_key;
 #[cfg(feature = "hmr")]
 use crate::hmr::{HmrConfig, HmrHttpControl, WasmHmr, loopback_bind_addr};
 use crate::integrity::load_secret_key;
+use crate::worker::debouncer::run_debounced_channel_loop;
 use crate::worker::{NativeRuntime, WatchDebouncer, build_logger};
 
 type Result<T> = std::result::Result<T, BuildError>;
@@ -317,10 +319,10 @@ fn load_workspace_manifests(root: &Path, parsed: &toml::Value, members: &[String
   if has_glob {
     let (mut seen, mut stack) = (HashSet::new(), vec![(String::new(), root.to_path_buf())]);
     while let Some((rel, dir)) = stack.pop() {
-      let canon = std::fs::canonicalize(&dir).map_err(|e| pol(format!("workspace dir `{}` unreadable: {e}", dir.display())))?;
-      if !canon.starts_with(root) {
-        return Err(pol(format!("workspace member `{}` escapes plugin root", dir.display())));
-      }
+      let canon = canonicalize_under_canon_root(root, &dir, true).map_err(|e| match e {
+        ConfineError::Escapes { .. } => pol(format!("workspace member `{}` escapes plugin root", dir.display())),
+        ConfineError::BaseIo(err) | ConfineError::TargetIo(err) => pol(format!("workspace dir `{}` unreadable: {err}", dir.display())),
+      })?;
       if !seen.insert(canon) {
         continue;
       }
@@ -360,11 +362,10 @@ pub fn validate_rust_plugin_source(dir: &Path, id: &str) -> Result<()> {
     check_no_cargo_config(anc, &format!("ancestor `{}`", anc.display()), &pol)?;
   }
   let inside = |t: &Path, lbl: &str| -> Result<PathBuf> {
-    let c = std::fs::canonicalize(t).map_err(|e| pol(format!("{lbl} unreadable: {e}")))?;
-    if !c.starts_with(&root) {
-      return Err(pol(format!("{lbl} escapes plugin root")));
-    }
-    Ok(c)
+    canonicalize_under_canon_root(&root, t, true).map_err(|e| match e {
+      ConfineError::Escapes { .. } => pol(format!("{lbl} escapes plugin root")),
+      ConfineError::BaseIo(err) | ConfineError::TargetIo(err) => pol(format!("{lbl} unreadable: {err}")),
+    })
   };
   let (mut visited, mut queue) = (HashSet::new(), VecDeque::from([root.clone()]));
   while let Some(cdir) = queue.pop_front() {
@@ -395,8 +396,7 @@ pub fn validate_rust_plugin_source(dir: &Path, id: &str) -> Result<()> {
         .iter()
         .map(|v| {
           let raw = v.as_str().ok_or_else(|| pol("workspace member must be a string".into()))?;
-          let bad = Path::new(raw).is_absolute() || Path::new(raw).components().any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)));
-          if bad { Err(pol(format!("workspace member `{raw}` escapes plugin root"))) } else { Ok(raw.to_string()) }
+          if has_traversal_or_abs(Path::new(raw)) { Err(pol(format!("workspace member `{raw}` escapes plugin root"))) } else { Ok(raw.to_string()) }
         })
         .collect::<Result<_>>()?;
       if !pats.is_empty() {
@@ -441,10 +441,10 @@ pub fn validate_polyglot_plugin_source(spec: &ResolvedPluginBuild, steps: &[Vec<
   for rel in ["wit", "wit/world.wit", "cordis-plugin.wit", "wit/cordis-plugin.wit"] {
     let cand = spec.source_dir.join(rel);
     if std::fs::symlink_metadata(&cand).is_ok() {
-      let c = std::fs::canonicalize(&cand).map_err(|e| pol(format!("WIT path `{rel}` unreadable: {e}")))?;
-      if !c.starts_with(&root) {
-        return Err(pol(format!("WIT path `{rel}` escapes plugin source directory")));
-      }
+      canonicalize_under_canon_root(&root, &cand, true).map_err(|e| match e {
+        ConfineError::Escapes { .. } => pol(format!("WIT path `{rel}` escapes plugin source directory")),
+        ConfineError::BaseIo(err) | ConfineError::TargetIo(err) => pol(format!("WIT path `{rel}` unreadable: {err}")),
+      })?;
     }
   }
   Ok(())
@@ -782,7 +782,7 @@ pub async fn run_dev_with_shutdown(opts: DevOptions, env_map: &BTreeMap<String, 
   let fs = Fs::new();
   let _fs_mount = fs.mount("file:", Arc::new(LocalFs::new())).map_err(bmsg)?;
   let cap = specs.len().saturating_mul(4).clamp(64, 1024);
-  let (tx, mut rx) = mpsc::channel::<usize>(cap);
+  let (tx, rx) = mpsc::channel::<usize>(cap);
   let overflow = Arc::new(AtomicBool::new(false));
   let fs_debounce_ms = (opts.debounce_ms / 4).clamp(10, 40);
   let mut ws = Vec::new();
@@ -810,73 +810,40 @@ pub async fn run_dev_with_shutdown(opts: DevOptions, env_map: &BTreeMap<String, 
   #[cfg(feature = "hmr")]
   let (hmr_bg, include_bg) = (hmr.clone(), rt.include().clone());
   let task = tokio::spawn(async move {
-    let mut deb = WatchDebouncer::with_limits(win, max_wait, sc.len().max(1));
-    loop {
-      tokio::select! {
-          biased;
-          _ = async {
-              if let Some(dl) = deb.deadline() {
-                  tokio::time::sleep_until(dl.into()).await;
-              } else {
-                  std::future::pending::<()>().await;
+    let deb = WatchDebouncer::with_limits(win, max_wait, sc.len().max(1));
+    run_debounced_channel_loop(rx, overflow, deb, move |batch| {
+      let (sc, kc, dev_env) = (sc.clone(), kc.clone(), dev_env.clone());
+      #[cfg(feature = "hmr")]
+      let (hmr_bg, include_bg) = (hmr_bg.clone(), include_bg.clone());
+      async move {
+        let dirty: Vec<_> = if batch.overflowed { sc } else { batch.items.into_iter().filter_map(|i| sc.get(i).cloned()).collect() };
+        if !dirty.is_empty() {
+          let sum = build_all_plugins_with_signing_and_env(&dirty, jobs, kc, Some(&dev_env)).await;
+          print_build_summary(&sum);
+          #[cfg(feature = "hmr")]
+          {
+            let rebuilt: Vec<String> = sum
+              .outcomes
+              .iter()
+              .filter_map(|o| match o {
+                PluginBuildOutcome::Success(s) => Some(s.output_path.to_string_lossy().into_owned()),
+                PluginBuildOutcome::Failed { .. } => None,
+              })
+              .collect();
+            if !rebuilt.is_empty() {
+              for p in include_bg.wasm_plugins().all() {
+                if hmr_bg.get_component(&p.path).is_none() {
+                  let _ = hmr_bg.register(&p.path, p.component, (*p.manifest).clone(), Some(p.observer));
+                }
               }
-          } => {
-              let now = Instant::now();
-              if overflow.swap(false, Ordering::AcqRel) {
-                  deb.mark_overflow(now);
-              }
-              if let Some(batch) = deb.drain_ready(now) {
-                  let dirty: Vec<_> = if batch.overflowed || overflow.swap(false, Ordering::AcqRel) {
-                      sc.clone()
-                  } else {
-                      batch.items.into_iter().filter_map(|i| sc.get(i).cloned()).collect()
-                  };
-                  if !dirty.is_empty() {
-                      let sum = build_all_plugins_with_signing_and_env(&dirty, jobs, kc.clone(), Some(&dev_env)).await;
-                      print_build_summary(&sum);
-                      #[cfg(feature = "hmr")]
-                      {
-                          let rebuilt: Vec<String> = sum
-                              .outcomes
-                              .iter()
-                              .filter_map(|o| match o {
-                                  PluginBuildOutcome::Success(s) => {
-                                      Some(s.output_path.to_string_lossy().into_owned())
-                                  }
-                                  PluginBuildOutcome::Failed { .. } => None,
-                              })
-                              .collect();
-                          if !rebuilt.is_empty() {
-                              for p in include_bg.wasm_plugins().all() {
-                                  if hmr_bg.get_component(&p.path).is_none() {
-                                      let _ = hmr_bg.register(
-                                          &p.path,
-                                          p.component,
-                                          (*p.manifest).clone(),
-                                          Some(p.observer),
-                                      );
-                                  }
-                              }
-                              let _ = hmr_bg.reload_paths(&rebuilt).await;
-                          }
-                      }
-                  }
-              }
+              let _ = hmr_bg.reload_paths(&rebuilt).await;
+            }
           }
-          maybe_idx = rx.recv() => {
-              match maybe_idx {
-                  Some(idx) => {
-                      let now = Instant::now();
-                      deb.push(idx, now);
-                      if overflow.swap(false, Ordering::AcqRel) {
-                          deb.mark_overflow(now);
-                      }
-                  }
-                  None => break,
-              }
-          }
+        }
+        true
       }
-    }
+    })
+    .await;
   });
 
   shutdown.await;
