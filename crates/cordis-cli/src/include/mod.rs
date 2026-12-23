@@ -698,7 +698,7 @@ pub fn build_spec_spawner(components: ComponentMap) -> SpecSpawner {
     components,
     global_realms: Arc::new(Mutex::new(HashMap::new())),
     #[cfg(not(target_arch = "wasm32"))]
-    wasm: WasmSpawnerState::new(None, None),
+    wasm: WasmSpawnerState::new(None, None, Arc::new(HashMap::new())),
   })
 }
 
@@ -799,11 +799,25 @@ pub struct IncludeConfig {
   pub env_prefix: Option<String>,
   pub env_separator: String,
   pub cli_overrides: Vec<(String, String)>,
+  #[cfg(not(target_arch = "wasm32"))]
+  pub wasm_manifests: HashMap<String, cordis_package_wasm::WasmPluginManifest>,
 }
 
 impl Default for IncludeConfig {
   fn default() -> Self {
-    Self { path: String::new(), mode: None, initial: None, patches: Vec::new(), watch: false, env: None, env_prefix: None, env_separator: DEFAULT_ENV_SEPARATOR.to_owned(), cli_overrides: Vec::new() }
+    Self {
+      path: String::new(),
+      mode: None,
+      initial: None,
+      patches: Vec::new(),
+      watch: false,
+      env: None,
+      env_prefix: None,
+      env_separator: DEFAULT_ENV_SEPARATOR.to_owned(),
+      cli_overrides: Vec::new(),
+      #[cfg(not(target_arch = "wasm32"))]
+      wasm_manifests: HashMap::new(),
+    }
   }
 }
 
@@ -821,6 +835,12 @@ impl IncludeConfig {
   #[must_use]
   pub fn with_cli_overrides(mut self, cli_overrides: Vec<(String, String)>) -> Self {
     self.cli_overrides = cli_overrides;
+    self
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  #[must_use]
+  pub fn with_wasm_manifests(mut self, wasm_manifests: HashMap<String, cordis_package_wasm::WasmPluginManifest>) -> Self {
+    self.wasm_manifests = wasm_manifests;
     self
   }
 }
@@ -964,7 +984,7 @@ impl IncludeInner {
     #[cfg(not(target_arch = "wasm32"))]
     {
       let loader = lock(&self.wasm.loader).clone();
-      validate_wasm_actions_sync(&staged.actions, self.wasm.base_dir.as_deref(), loader.as_ref(), &self.components)?;
+      validate_wasm_actions_sync(&staged.actions, self.wasm.base_dir.as_deref(), loader.as_ref(), &self.components, &self.wasm.preloaded_manifests)?;
     }
     self.commit_staged(staged)
   }
@@ -1030,7 +1050,7 @@ impl Include {
         (Some(l), Some(d)) if l.module_root().is_none() => Some(l.with_module_root(d.clone())),
         (l, _) => l,
       };
-      let wasm = WasmSpawnerState::new(loader, base_dir);
+      let wasm = WasmSpawnerState::new(loader, base_dir, Arc::new(config.wasm_manifests));
       let env = SpecRuntimeEnv { components: components.clone(), global_realms, wasm: wasm.clone() };
       (wasm, build_spec_spawner_from_env(env))
     };
@@ -1161,6 +1181,8 @@ impl Include {
       wasm_base_dir: Option<std::path::PathBuf>,
       #[cfg(not(target_arch = "wasm32"))]
       wasm_loader: Option<cordis_package_wasm::WasmPluginLoader>,
+      #[cfg(not(target_arch = "wasm32"))]
+      wasm_manifests: Arc<HashMap<String, cordis_package_wasm::WasmPluginManifest>>,
     }
 
     let snap = {
@@ -1181,6 +1203,8 @@ impl Include {
         wasm_base_dir: inner.wasm.base_dir.clone(),
         #[cfg(not(target_arch = "wasm32"))]
         wasm_loader: lock(&inner.wasm.loader).clone(),
+        #[cfg(not(target_arch = "wasm32"))]
+        wasm_manifests: Arc::clone(&inner.wasm.preloaded_manifests),
       }
     };
 
@@ -1197,7 +1221,7 @@ impl Include {
     })?;
 
     #[cfg(not(target_arch = "wasm32"))]
-    prevalidate_wasm_actions_async(staged.actions.clone(), snap.wasm_base_dir, snap.wasm_loader, snap.components).await?;
+    prevalidate_wasm_actions_async(staged.actions.clone(), snap.wasm_base_dir, snap.wasm_loader, snap.components, snap.wasm_manifests).await?;
 
     let mut inner = lock(&st.inner);
     if inner.disposed {
@@ -1519,27 +1543,6 @@ mod wasm {
       }
     }
 
-    fn strip_null_object(val: &ConfigValue, normalize_limits: bool) -> ConfigValue {
-      let ConfigValue::Object(entries) = val else {
-        return val.clone();
-      };
-      let has_snake_mps = normalize_limits && entries.iter().any(|(k, _)| k == "max_provided_services");
-      let filtered: Vec<(String, ConfigValue)> = entries
-        .iter()
-        .filter(|(_, v)| !matches!(v, ConfigValue::Null))
-        .map(|(k, v)| {
-          let key = if normalize_limits && !has_snake_mps && k == "maxProvidedServices" { "max_provided_services".to_owned() } else { k.clone() };
-          (key, v.clone())
-        })
-        .collect();
-      ConfigValue::object(filtered)
-    }
-
-    fn decode_via_json<T: serde::de::DeserializeOwned>(val: &ConfigValue) -> Result<T, String> {
-      let jv = crate::config::config_value_to_json_value(val).map_err(|e| e.to_string())?;
-      serde_json::from_value(jv).map_err(|e| e.to_string())
-    }
-
     impl DeclManifestOverlay {
       fn from_config_value(decl: &ConfigValue) -> Result<Self, String> {
         let ConfigValue::Object(entries) = decl else {
@@ -1567,10 +1570,10 @@ mod wasm {
               let ConfigValue::String(s) = v else { return Err("`profile` must be a string".into()) };
               out.profile = Some(WasmResourceProfile::parse(s).ok_or_else(|| format!("unknown profile `{s}`"))?);
             }
-            "limits" => out.limits = Some(decode_via_json(&strip_null_object(v, true))?),
-            "wasi" => out.wasi = Some(decode_via_json(&strip_null_object(v, false))?),
+            "limits" => out.limits = Some(crate::config::deserialize_config_value(v, true, true).map_err(|e| e.to_string())?),
+            "wasi" => out.wasi = Some(crate::config::deserialize_config_value(v, false, true).map_err(|e| e.to_string())?),
             "config_schema" | "configSchema" => out.config_schema = Some(parse_config_schema(v)?),
-            "signature" => out.signature = Some(decode_via_json(v)?),
+            "signature" => out.signature = Some(crate::config::deserialize_config_value(v, false, false).map_err(|e| e.to_string())?),
             "blake3" | "expected_blake3" => {
               let ConfigValue::String(s) = v else { return Err(format!("`{k}` must be a string")) };
               out.blake3 = Some(s.clone());
@@ -1829,11 +1832,12 @@ mod wasm {
       profile: WasmResourceProfile,
       pub(in crate::include) plugins: WasmPluginTable,
       pub(in crate::include) base_dir: Option<PathBuf>,
+      pub(in crate::include) preloaded_manifests: Arc<HashMap<String, WasmPluginManifest>>,
     }
 
     impl WasmSpawnerState {
-      pub(in crate::include) fn new(loader: Option<WasmPluginLoader>, base_dir: Option<PathBuf>) -> Self {
-        Self { loader: Arc::new(Mutex::new(loader)), profile: WasmResourceProfile::Minimal, plugins: WasmPluginTable::default(), base_dir }
+      pub(in crate::include) fn new(loader: Option<WasmPluginLoader>, base_dir: Option<PathBuf>, preloaded_manifests: Arc<HashMap<String, WasmPluginManifest>>) -> Self {
+        Self { loader: Arc::new(Mutex::new(loader)), profile: WasmResourceProfile::Minimal, plugins: WasmPluginTable::default(), base_dir, preloaded_manifests }
       }
       fn loader(&self) -> Result<WasmPluginLoader, CoreError> {
         let mut g = lock(&self.loader);
@@ -1846,10 +1850,28 @@ mod wasm {
       }
     }
 
-    fn prepare_wasm_decl(decl: &ConfigValue, name: &str, base_dir: Option<&Path>, loader: Option<&WasmPluginLoader>) -> Result<(PathBuf, WasmPluginManifest), HostError> {
+    fn prepare_wasm_decl(
+      decl: &ConfigValue, name: &str, base_dir: Option<&Path>, loader: Option<&WasmPluginLoader>, preloaded_manifests: &HashMap<String, WasmPluginManifest>,
+    ) -> Result<(PathBuf, WasmPluginManifest), HostError> {
       let path = resolve_confined_wasm_path(name, base_dir).map_err(|e| herr("WASM_PATH_OUTSIDE_BASE_DIR", e))?;
-      let sidecar = load_confined_sidecar(&path, base_dir).map_err(|e| herr("INVALID_WASM_MANIFEST", e))?;
-      let manifest = resolve_decl_wasm_manifest_with_sidecar(decl, sidecar).map_err(|e| herr("INVALID_WASM_MANIFEST", e))?;
+      let disk_sidecar = load_confined_sidecar(&path, base_dir).map_err(|e| herr("INVALID_WASM_MANIFEST", e))?;
+      let preloaded = decl.spec_id().and_then(|id| preloaded_manifests.get(id)).cloned();
+      let effective_sidecar = match (disk_sidecar, preloaded) {
+        (Some((sp, sc)), Some(pm)) => {
+          if sc.signature.is_some() {
+            if pm != sc {
+              return Err(herr("INVALID_WASM_MANIFEST", format!("manifest for `{name}` cannot alter signed sidecar {}", sp.display())));
+            }
+            Some((sp, sc))
+          } else {
+            Some((PathBuf::from("<cli-manifest>"), pm))
+          }
+        }
+        (Some(sc), None) => Some(sc),
+        (None, Some(pm)) => Some((PathBuf::from("<cli-manifest>"), pm)),
+        (None, None) => None,
+      };
+      let manifest = resolve_decl_wasm_manifest_with_sidecar(decl, effective_sidecar).map_err(|e| herr("INVALID_WASM_MANIFEST", e))?;
       if let Some(ref s) = manifest.config_schema {
         validate_decl_wasm_config(name, decl.get("config"), s).map_err(|e| herr("INVALID_WASM_CONFIG", e))?;
       }
@@ -1862,16 +1884,18 @@ mod wasm {
       Ok((path, manifest))
     }
 
-    pub(in crate::include) fn validate_wasm_actions_sync(actions: &[GroupAction], base_dir: Option<&Path>, loader: Option<&WasmPluginLoader>, components: &ComponentMap) -> Result<(), HostError> {
-      let ctx = (base_dir, loader, components);
-      fn walk(decl: &ConfigValue, ctx: (Option<&Path>, Option<&WasmPluginLoader>, &ComponentMap), anc_dis: bool) -> Result<(), HostError> {
+    pub(in crate::include) fn validate_wasm_actions_sync(
+      actions: &[GroupAction], base_dir: Option<&Path>, loader: Option<&WasmPluginLoader>, components: &ComponentMap, preloaded_manifests: &HashMap<String, WasmPluginManifest>,
+    ) -> Result<(), HostError> {
+      let ctx = (base_dir, loader, components, preloaded_manifests);
+      fn walk(decl: &ConfigValue, ctx: (Option<&Path>, Option<&WasmPluginLoader>, &ComponentMap, &HashMap<String, WasmPluginManifest>), anc_dis: bool) -> Result<(), HostError> {
         let (dis, name) = (anc_dis || is_decl_disabled(decl), decl_name(decl));
         if name == GROUP_NAME {
           for item in extract_group_items_slice(decl) {
             walk(item, ctx, dis)?;
           }
         } else if !dis && !ctx.2.contains(&name) && is_wasm_path(&name) {
-          let _ = prepare_wasm_decl(decl, &name, ctx.0, ctx.1)?;
+          let _ = prepare_wasm_decl(decl, &name, ctx.0, ctx.1, ctx.3)?;
         }
         Ok(())
       }
@@ -1884,17 +1908,19 @@ mod wasm {
     }
 
     pub(in crate::include) async fn prevalidate_wasm_actions_async(
-      actions: Vec<GroupAction>, base_dir: Option<PathBuf>, loader: Option<WasmPluginLoader>, components: ComponentMap,
+      actions: Vec<GroupAction>, base_dir: Option<PathBuf>, loader: Option<WasmPluginLoader>, components: ComponentMap, preloaded_manifests: Arc<HashMap<String, WasmPluginManifest>>,
     ) -> Result<(), HostError> {
       if !actions.iter().any(|a| matches!(a, GroupAction::Create { .. } | GroupAction::Update { .. })) {
         return Ok(());
       }
-      tokio::task::spawn_blocking(move || validate_wasm_actions_sync(&actions, base_dir.as_deref(), loader.as_ref(), &components)).await.map_err(|e| herr("WASM_PREVALIDATE_JOIN_ERROR", e))?
+      tokio::task::spawn_blocking(move || validate_wasm_actions_sync(&actions, base_dir.as_deref(), loader.as_ref(), &components, &preloaded_manifests))
+        .await
+        .map_err(|e| herr("WASM_PREVALIDATE_JOIN_ERROR", e))?
     }
 
     pub(in crate::include) fn spawn_wasm_inner_fiber(inner_ctx: &Context, decl: &ConfigValue, name: &str, decl_inject: Inject, wasm: &WasmSpawnerState) -> Result<Fiber, CoreError> {
       let loader = wasm.loader()?;
-      let (path, manifest) = prepare_wasm_decl(decl, name, wasm.base_dir.as_deref(), Some(&loader)).map_err(|e| cerr(format!("{}: {}", e.code, e.message)))?;
+      let (path, manifest) = prepare_wasm_decl(decl, name, wasm.base_dir.as_deref(), Some(&loader), &wasm.preloaded_manifests).map_err(|e| cerr(format!("{}: {}", e.code, e.message)))?;
       let manifest = Arc::new(manifest);
       let inject = merge_component_inject(&manifest.to_inject(), decl_inject);
       let shared = Arc::new((path, manifest, loader, wasm.plugins.clone(), name.to_owned()));

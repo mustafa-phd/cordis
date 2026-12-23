@@ -68,13 +68,181 @@ impl Serialize for ConfigValueJson<'_> {
   }
 }
 
-pub(crate) fn config_value_to_json_value(value: &ConfigValue) -> Result<serde_json::Value, serde_json::Error> {
-  serde_json::to_value(ConfigValueJson::Val(value))
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConfigDeError(String);
+
+impl fmt::Display for ConfigDeError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(&self.0)
+  }
 }
 
-pub(crate) fn extract_config<T: serde::de::DeserializeOwned>(v: &ConfigValue) -> Result<T, serde_json::Error> {
-  let json = config_value_to_json_value(&normalize_config_keys(v))?;
-  serde_json::from_value(json)
+impl std::error::Error for ConfigDeError {}
+
+impl serde::de::Error for ConfigDeError {
+  fn custom<T: fmt::Display>(msg: T) -> Self {
+    Self(msg.to_string())
+  }
+}
+
+struct ConfigValueDeserializer<'a> {
+  value: &'a ConfigValue,
+  normalize_keys: bool,
+  skip_null_fields: bool,
+}
+
+impl<'a> ConfigValueDeserializer<'a> {
+  fn new(value: &'a ConfigValue, normalize_keys: bool, skip_null_fields: bool) -> Self {
+    Self { value, normalize_keys, skip_null_fields }
+  }
+}
+
+struct ConfigSeqAccess<'a> {
+  iter: std::slice::Iter<'a, ConfigValue>,
+  normalize_keys: bool,
+  skip_null_fields: bool,
+}
+
+impl<'de> serde::de::SeqAccess<'de> for ConfigSeqAccess<'de> {
+  type Error = ConfigDeError;
+
+  fn next_element_seed<T: serde::de::DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, Self::Error> {
+    match self.iter.next() {
+      Some(v) => seed.deserialize(ConfigValueDeserializer::new(v, self.normalize_keys, self.skip_null_fields)).map(Some),
+      None => Ok(None),
+    }
+  }
+
+  fn size_hint(&self) -> Option<usize> {
+    Some(self.iter.len())
+  }
+}
+
+struct ConfigMapAccess<'a> {
+  iter: std::slice::Iter<'a, (String, ConfigValue)>,
+  next_val: Option<&'a ConfigValue>,
+  normalize_keys: bool,
+  skip_null_fields: bool,
+}
+
+impl<'de> serde::de::MapAccess<'de> for ConfigMapAccess<'de> {
+  type Error = ConfigDeError;
+
+  fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error> {
+    use serde::de::IntoDeserializer;
+    for (k, v) in &mut self.iter {
+      if self.skip_null_fields && matches!(v, ConfigValue::Null) {
+        continue;
+      }
+      self.next_val = Some(v);
+      let key =
+        if self.normalize_keys && k.bytes().any(|b| b.is_ascii_uppercase()) { seed.deserialize(camel_to_snake(k).into_deserializer())? } else { seed.deserialize(k.as_str().into_deserializer())? };
+      return Ok(Some(key));
+    }
+    Ok(None)
+  }
+
+  fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Self::Error> {
+    let v = self.next_val.take().ok_or_else(|| ConfigDeError("map value requested without key".into()))?;
+    seed.deserialize(ConfigValueDeserializer::new(v, self.normalize_keys, self.skip_null_fields))
+  }
+}
+
+struct ConfigEnumAccess<'a> {
+  variant: &'a str,
+  value: &'a ConfigValue,
+  normalize_keys: bool,
+  skip_null_fields: bool,
+}
+
+impl<'de> serde::de::EnumAccess<'de> for ConfigEnumAccess<'de> {
+  type Error = ConfigDeError;
+  type Variant = ConfigValueDeserializer<'de>;
+
+  fn variant_seed<V: serde::de::DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, Self::Variant), Self::Error> {
+    use serde::de::IntoDeserializer;
+    let v = seed.deserialize(self.variant.into_deserializer())?;
+    Ok((v, ConfigValueDeserializer::new(self.value, self.normalize_keys, self.skip_null_fields)))
+  }
+}
+
+impl<'de> serde::de::VariantAccess<'de> for ConfigValueDeserializer<'de> {
+  type Error = ConfigDeError;
+
+  fn unit_variant(self) -> Result<(), Self::Error> {
+    match self.value {
+      ConfigValue::Null => Ok(()),
+      _ => Err(ConfigDeError("expected null for unit variant".into())),
+    }
+  }
+
+  fn newtype_variant_seed<T: serde::de::DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value, Self::Error> {
+    seed.deserialize(self)
+  }
+
+  fn tuple_variant<V: serde::de::Visitor<'de>>(self, _len: usize, visitor: V) -> Result<V::Value, Self::Error> {
+    serde::Deserializer::deserialize_seq(self, visitor)
+  }
+
+  fn struct_variant<V: serde::de::Visitor<'de>>(self, _fields: &'static [&'static str], visitor: V) -> Result<V::Value, Self::Error> {
+    serde::Deserializer::deserialize_map(self, visitor)
+  }
+}
+
+impl<'de> serde::Deserializer<'de> for ConfigValueDeserializer<'de> {
+  type Error = ConfigDeError;
+
+  fn deserialize_any<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    match self.value {
+      ConfigValue::Null => visitor.visit_unit(),
+      ConfigValue::Bool(b) => visitor.visit_bool(*b),
+      ConfigValue::Int(i) => visitor.visit_i64(*i),
+      ConfigValue::Float(f) if f.is_finite() => visitor.visit_f64(*f),
+      ConfigValue::Float(_) => visitor.visit_unit(),
+      ConfigValue::String(s) => visitor.visit_borrowed_str(s),
+      ConfigValue::Array(items) => visitor.visit_seq(ConfigSeqAccess { iter: items.iter(), normalize_keys: self.normalize_keys, skip_null_fields: self.skip_null_fields }),
+      ConfigValue::Object(entries) => {
+        visitor.visit_map(ConfigMapAccess { iter: entries.as_slice().iter(), next_val: None, normalize_keys: self.normalize_keys, skip_null_fields: self.skip_null_fields })
+      }
+    }
+  }
+
+  fn deserialize_option<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    match self.value {
+      ConfigValue::Null => visitor.visit_none(),
+      ConfigValue::Float(f) if !f.is_finite() => visitor.visit_none(),
+      _ => visitor.visit_some(self),
+    }
+  }
+
+  fn deserialize_newtype_struct<V: serde::de::Visitor<'de>>(self, _name: &'static str, visitor: V) -> Result<V::Value, Self::Error> {
+    visitor.visit_newtype_struct(self)
+  }
+
+  fn deserialize_enum<V: serde::de::Visitor<'de>>(self, _name: &'static str, _variants: &'static [&'static str], visitor: V) -> Result<V::Value, Self::Error> {
+    use serde::de::IntoDeserializer;
+    match self.value {
+      ConfigValue::String(s) => visitor.visit_enum(s.as_str().into_deserializer()),
+      ConfigValue::Object(entries) if entries.len() == 1 => {
+        let (variant, value) = &entries.as_slice()[0];
+        visitor.visit_enum(ConfigEnumAccess { variant, value, normalize_keys: self.normalize_keys, skip_null_fields: self.skip_null_fields })
+      }
+      _ => Err(ConfigDeError("expected string or single-entry object for enum".into())),
+    }
+  }
+
+  serde::forward_to_deserialize_any! {
+    bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+    bytes byte_buf unit unit_struct seq tuple tuple_struct map struct identifier ignored_any
+  }
+}
+
+pub(crate) fn deserialize_config_value<T: serde::de::DeserializeOwned>(v: &ConfigValue, normalize_keys: bool, skip_null_fields: bool) -> Result<T, ConfigDeError> {
+  T::deserialize(ConfigValueDeserializer::new(v, normalize_keys, skip_null_fields))
+}
+
+pub(crate) fn extract_config<T: serde::de::DeserializeOwned>(v: &ConfigValue) -> Result<T, ConfigDeError> {
+  deserialize_config_value(v, true, false)
 }
 
 fn camel_to_snake(s: &str) -> String {
