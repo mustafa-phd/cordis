@@ -1032,7 +1032,8 @@ fn run_chain(ctx: ChainCtx, idx: usize) -> RouteOut {
             if let Some(ref s) = entry.0.options.schema
                 && s.body.is_some()
             {
-                s.validate_body(&req.bytes().await?)?;
+                let body = req.buffer_body().await?;
+                s.validate_body(&body)?;
             }
             let next_ctx = Arc::clone(&ctx);
             let next: RouteNext = Arc::new(move || run_chain(Arc::clone(&next_ctx), idx + 1));
@@ -1187,13 +1188,13 @@ fn encode_ntex_response(resp: HttpResponseData) -> HttpResponse {
         FinalizedBody::Head {
             content_length: None,
         } => b.body(Body::None),
-        FinalizedBody::Bytes(d) => b.body(NB::from(d.to_vec())),
+        FinalizedBody::Bytes(d) => b.body(NB::copy_from_slice(&d)),
         FinalizedBody::Stream {
             stream,
             content_length,
         } => {
             let s = into_inner(stream).map(|x| {
-                x.map(|d| NB::from(d.to_vec()))
+                x.map(|d| NB::copy_from_slice(&d))
                     .map_err(|e| std::io::Error::other(e.to_string()))
             });
             match content_length {
