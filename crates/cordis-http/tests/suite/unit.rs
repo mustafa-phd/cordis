@@ -539,3 +539,119 @@ mod headers_delta {
     assert_eq!(overlay.iter().count(), 0);
   }
 }
+
+mod response_helpers {
+  use bytes::Bytes;
+  use cordis_http::{HttpError, HttpErrorCode, HttpRequestMeta, HttpResponse, ResponseBody};
+  use futures_util::stream;
+
+  #[test]
+  fn content_length_tracks_buffered_and_declared_without_falsely_marking_empty() {
+    assert_eq!(ResponseBody::from_bytes(b"hello".as_slice()).content_length(), Some(5));
+    assert_eq!(ResponseBody::from_bytes(Bytes::new()).content_length(), Some(0));
+    assert_eq!(ResponseBody::empty().content_length(), None);
+
+    assert_eq!(HttpResponse::new(200, "OK", b"abc".as_slice()).content_length(), Some(3));
+    assert_eq!(HttpResponse::new(200, "OK", Bytes::new()).content_length(), Some(0));
+    assert_eq!(HttpResponse::empty(204, "No Content").content_length(), None);
+
+    let mut streamed = ResponseBody::from_stream(stream::iter(vec![Ok(Bytes::from_static(b"hi"))]));
+    assert_eq!(streamed.content_length(), None);
+    streamed.set_declared_content_length(Some(42));
+    assert_eq!(streamed.content_length(), Some(42));
+  }
+
+  #[test]
+  fn status_class_predicates_cover_all_http_ranges() {
+    let check = |status: u16, expected: [bool; 5]| {
+      let r = HttpResponse::empty(status, "");
+      assert_eq!([r.is_informational(), r.is_success(), r.is_redirection(), r.is_client_error(), r.is_server_error()], expected, "status predicate mismatch for {status}");
+    };
+
+    for s in [100, 101, 199] {
+      check(s, [true, false, false, false, false]);
+    }
+    for s in [200, 204, 299] {
+      check(s, [false, true, false, false, false]);
+    }
+    for s in [300, 302, 399] {
+      check(s, [false, false, true, false, false]);
+    }
+    for s in [400, 404, 499] {
+      check(s, [false, false, false, true, false]);
+    }
+    for s in [500, 503, 599] {
+      check(s, [false, false, false, false, true]);
+    }
+    for s in [99, 600] {
+      check(s, [false, false, false, false, false]);
+    }
+  }
+
+  #[tokio::test]
+  async fn error_for_status_ref_preserves_response_ownership_and_body_reads() {
+    let ok = HttpResponse::new(200, "OK", b"ok-body".as_slice());
+    assert_eq!(ok.error_for_status_ref().unwrap().status, 200);
+    assert_eq!(ok.text().await.unwrap(), "ok-body");
+
+    let client_err = HttpResponse::new(404, "Not Found", b"missing-item".as_slice())
+      .with_url("https://user:secret@api.example.com/items/1")
+      .with_meta(HttpRequestMeta { method: "POST".to_owned(), url: "https://user:secret@api.example.com/items/1".to_owned() });
+    let err = client_err.error_for_status_ref().unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::StatusError));
+    assert_eq!(err.status(), Some(404));
+    assert_eq!(err.method(), Some("POST"));
+    assert_eq!(err.url(), Some("https://api.example.com/items/1"));
+    assert!(err.response().is_none(), "error_for_status_ref must not move the response into HttpError");
+    assert_eq!(client_err.text().await.unwrap(), "missing-item");
+
+    let server_err = HttpResponse::new(502, "Bad Gateway", b"upstream-down".as_slice()).with_url("http://svc.local/api");
+    let err5 = server_err.error_for_status_ref().unwrap_err();
+    assert_eq!(err5.code(), Some(HttpErrorCode::StatusError));
+    assert_eq!(err5.status(), Some(502));
+    assert!(err5.response().is_none());
+    assert_eq!(server_err.text().await.unwrap(), "upstream-down");
+  }
+
+  #[tokio::test]
+  async fn response_body_chunk_handles_buffered_empty_multichunk_limits_and_cancel() {
+    let mut empty = ResponseBody::empty();
+    assert_eq!(empty.chunk().await.unwrap(), None);
+
+    let mut buffered = HttpResponse::new(200, "OK", b"hello".as_slice());
+    assert_eq!(buffered.chunk().await.unwrap(), Some(Bytes::from_static(b"hello")));
+    assert_eq!(buffered.chunk().await.unwrap(), None);
+    assert_eq!(buffered.chunk().await.unwrap(), None);
+
+    let mut multi = HttpResponse::streaming(200, "OK", stream::iter(vec![Ok(Bytes::from_static(b"one")), Ok(Bytes::from_static(b"two")), Ok(Bytes::from_static(b"three"))]));
+    assert_eq!(multi.chunk().await.unwrap(), Some(Bytes::from_static(b"one")));
+    assert_eq!(multi.chunk().await.unwrap(), Some(Bytes::from_static(b"two")));
+    assert_eq!(multi.chunk().await.unwrap(), Some(Bytes::from_static(b"three")));
+    assert_eq!(multi.chunk().await.unwrap(), None);
+
+    // Declared Content-Length exceeding max_body_bytes fails immediately.
+    let mut over_decl = HttpResponse::new(200, "OK", b"0123456789".as_slice()).with_max_body_bytes(Some(5));
+    let decl_err = over_decl.chunk().await.unwrap_err();
+    assert_eq!(decl_err.code(), Some(HttpErrorCode::DecodeError));
+
+    // Streaming body exceeding max_body_bytes fails on the chunk that crosses the limit.
+    let mut over_stream = HttpResponse::streaming(200, "OK", stream::iter(vec![Ok(Bytes::from_static(b"1234")), Ok(Bytes::from_static(b"5678"))])).with_max_body_bytes(Some(6));
+    assert_eq!(over_stream.chunk().await.unwrap(), Some(Bytes::from_static(b"1234")));
+    let lim_err = over_stream.chunk().await.unwrap_err();
+    assert_eq!(lim_err.code(), Some(HttpErrorCode::DecodeError));
+    assert_eq!(over_stream.chunk().await.unwrap(), None);
+
+    // Cancellation between chunks stops iteration immediately.
+    let mut cancelled = HttpResponse::streaming(200, "OK", stream::iter(vec![Ok(Bytes::from_static(b"first")), Ok(Bytes::from_static(b"second"))]));
+    assert_eq!(cancelled.chunk().await.unwrap(), Some(Bytes::from_static(b"first")));
+    cancelled.cancel();
+    assert_eq!(cancelled.chunk().await.unwrap(), None);
+
+    // Stream error drops the stream and returns None on subsequent calls.
+    let mut errored =
+      ResponseBody::from_stream(stream::iter(vec![Ok(Bytes::from_static(b"ok")), Err(HttpError::network("GET", "http://example.com/", "reset", None)), Ok(Bytes::from_static(b"unreachable"))]));
+    assert_eq!(errored.chunk().await.unwrap(), Some(Bytes::from_static(b"ok")));
+    assert_eq!(errored.chunk().await.unwrap_err().code(), Some(HttpErrorCode::NetworkError));
+    assert_eq!(errored.chunk().await.unwrap(), None);
+  }
+}

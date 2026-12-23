@@ -1641,3 +1641,30 @@ async fn proxy_no_proxy_bypasses_initial_request_and_redirect_hop() {
 
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[test]
+fn proxy_no_proxy_propagates_parse_errors_and_supports_wildcard_prefixes() {
+  let base = ProxyConfig::all("http://proxy.local:8080");
+
+  // Leading `*.` wildcard prefix bypasses subdomains (and apex) without matching unrelated hosts.
+  let wildcard_dom = base.clone().with_no_proxy("*.example.com, *.port.test:8443, *.trailing.org.");
+  assert_no_proxy(
+    &wildcard_dom,
+    &["http://sub.example.com/", "https://a.b.example.com/v1", "http://EXAMPLE.COM/", "https://api.port.test:8443/", "https://deep.api.port.test:8443/", "http://app.trailing.org/"],
+    &["http://badexample.com/", "http://example.org/", "http://not-example.com/", "https://api.port.test:443/", "https://badport.test:8443/", "http://nottrailing.org/"],
+  );
+
+  // Standalone `*` remains a global wildcard.
+  assert_no_proxy(&base.clone().with_no_proxy("*"), &["http://anything.example/", "https://93.184.216.34/"], &[]);
+
+  // Malformed NO_PROXY entries must fail closed in resolve_for() and validate_http_config().
+  let probe = Url::parse("http://internal.example.com/").unwrap();
+  for bad in ["a*b.example.com", "*.", "*..", "*.*.example.com", "foo*.example.com", "*:8080", "valid.example.com, a*b.example.com", "10.0.0.0/33", "example.com:0"] {
+    let cfg = base.clone().with_no_proxy(bad);
+    let err = cfg.resolve_for(&probe).expect_err(&format!("resolve_for must reject malformed no_proxy '{bad}'"));
+    assert_eq!(err.code(), Some(HttpErrorCode::ConfigError), "expected ConfigError for '{bad}': {err}");
+
+    let verr = validate_http_config(&HttpConfig::default().with_proxy(cfg)).expect_err(&format!("validate_http_config must reject malformed no_proxy '{bad}'"));
+    assert_eq!(verr.path, "proxy.no_proxy", "wrong path for '{bad}': {verr}");
+  }
+}
