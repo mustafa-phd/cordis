@@ -7,10 +7,14 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use crate::codec::{GuestError, decode, encode};
 use crate::host::{self, HostLogLevel};
+use crate::rpc;
+use crate::services::SERVICE_SERVER;
+use crate::services::server::{HttpRequestEnvelope, HttpResponseEnvelope};
 
 type EventHandler = Box<dyn FnMut(&[u8]) -> Result<(), String> + Send>;
 type RpcHandler = Box<dyn FnMut(&str, &[u8]) -> Result<Vec<u8>, String> + Send>;
 type CallbackHandler = Box<dyn FnMut(&[u8]) -> Result<Vec<u8>, String> + Send>;
+type HttpHandler = Box<dyn FnMut(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String> + Send>;
 type DisposeCallback = Box<dyn FnOnce() + Send>;
 
 #[derive(Hash)]
@@ -220,5 +224,166 @@ pub fn run_disposers() {
   });
   for cb in disposers.into_iter().rev() {
     cb();
+  }
+}
+
+/// O(1) method dispatcher for a guest-provided RPC service.
+#[derive(Default)]
+pub struct ServiceRouter {
+  handlers: HashMap<String, CallbackHandler>,
+}
+
+impl ServiceRouter {
+  /// Creates an empty [`ServiceRouter`].
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  /// Registers a typed `postcard` method handler. Replaces any existing handler for `name`.
+  pub fn method<Req, Res, F>(self, name: impl Into<String>, mut handler: F) -> Self
+  where
+    Req: DeserializeOwned + 'static,
+    Res: Serialize + 'static,
+    F: FnMut(Req) -> Result<Res, String> + Send + 'static,
+  {
+    self.method_raw(name, move |payload| {
+      let req: Req = decode(payload).map_err(|e| e.to_string())?;
+      let res = handler(req)?;
+      encode(&res).map_err(|e| e.to_string())
+    })
+  }
+
+  /// Registers a raw byte method handler. Replaces any existing handler for `name`.
+  pub fn method_raw<F>(mut self, name: impl Into<String>, handler: F) -> Self
+  where
+    F: FnMut(&[u8]) -> Result<Vec<u8>, String> + Send + 'static,
+  {
+    self.handlers.insert(name.into(), Box::new(handler));
+    self
+  }
+
+  /// Dispatches `method` with `payload` in O(1), returning an error naming unknown methods.
+  pub fn dispatch(&mut self, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
+    match self.handlers.get_mut(method) {
+      Some(handler) => handler(payload),
+      None => Err(format!("unknown method \"{method}\"")),
+    }
+  }
+
+  /// Registers this router for `service` on the byte-bus via [`provide`].
+  pub fn register(mut self, service: &str) -> Result<(), GuestError> {
+    provide(service, move |method, payload| self.dispatch(method, payload))
+  }
+
+  pub(crate) fn register_local(mut self, service: &str) {
+    state_cell::with_state(|state| {
+      state.service_handlers.insert(service.to_string(), Box::new(move |method, payload| self.dispatch(method, payload)));
+    });
+  }
+}
+
+struct HttpRouteEntry {
+  method: String,
+  path: String,
+  handler: HttpHandler,
+}
+
+/// Declarative HTTP route builder that registers routes with the host server and dispatches
+/// incoming [`HttpRequestEnvelope`] calls in O(1) via a [`ServiceRouter`] on [`SERVICE_SERVER`].
+#[derive(Default)]
+pub struct HttpRouter {
+  routes: Vec<HttpRouteEntry>,
+}
+
+impl HttpRouter {
+  /// Creates an empty [`HttpRouter`].
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  /// Adds an HTTP route handler for `method` and `path`.
+  pub fn route<F>(mut self, method: impl Into<String>, path: impl Into<String>, handler: F) -> Self
+  where
+    F: FnMut(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String> + Send + 'static,
+  {
+    self.routes.push(HttpRouteEntry { method: method.into(), path: path.into(), handler: Box::new(handler) });
+    self
+  }
+
+  /// Adds a `GET` route handler for `path`.
+  pub fn get<F>(self, path: impl Into<String>, handler: F) -> Self
+  where
+    F: FnMut(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String> + Send + 'static,
+  {
+    self.route("GET", path, handler)
+  }
+
+  /// Adds a `POST` route handler for `path`.
+  pub fn post<F>(self, path: impl Into<String>, handler: F) -> Self
+  where
+    F: FnMut(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String> + Send + 'static,
+  {
+    self.route("POST", path, handler)
+  }
+
+  /// Adds a `PUT` route handler for `path`.
+  pub fn put<F>(self, path: impl Into<String>, handler: F) -> Self
+  where
+    F: FnMut(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String> + Send + 'static,
+  {
+    self.route("PUT", path, handler)
+  }
+
+  /// Adds a `PATCH` route handler for `path`.
+  pub fn patch<F>(self, path: impl Into<String>, handler: F) -> Self
+  where
+    F: FnMut(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String> + Send + 'static,
+  {
+    self.route("PATCH", path, handler)
+  }
+
+  /// Adds a `DELETE` route handler for `path`.
+  pub fn delete<F>(self, path: impl Into<String>, handler: F) -> Self
+  where
+    F: FnMut(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String> + Send + 'static,
+  {
+    self.route("DELETE", path, handler)
+  }
+
+  /// Registers all routes with the host via [`rpc::server::register_route`] and binds one
+  /// [`SERVICE_SERVER`] [`ServiceRouter`] for O(1) envelope dispatch.
+  ///
+  /// If registration fails partway through, any routes already registered in this call are
+  /// unregistered before returning the error.
+  pub fn register(self) -> Result<Vec<u64>, String> {
+    self.register_with(|method, path, key| rpc::server::register_route(method, path, key), rpc::server::unregister_route)
+  }
+
+  /// Registers all routes using custom host registration and rollback hooks, then binds one
+  /// [`SERVICE_SERVER`] [`ServiceRouter`] for O(1) envelope dispatch.
+  pub fn register_with<R, U>(self, mut register_route: R, mut unregister_route: U) -> Result<Vec<u64>, String>
+  where
+    R: FnMut(&str, &str, &str) -> Result<u64, String>,
+    U: FnMut(u64) -> Result<bool, String>,
+  {
+    let mut registered_ids = Vec::with_capacity(self.routes.len());
+    let mut router = ServiceRouter::new();
+    for (idx, entry) in self.routes.into_iter().enumerate() {
+      let key = format!("http:{idx}:{}:{}", entry.method, entry.path);
+      match register_route(&entry.method, &entry.path, &key) {
+        Ok(route_id) => {
+          registered_ids.push(route_id);
+          router = router.method::<HttpRequestEnvelope, HttpResponseEnvelope, _>(key, entry.handler);
+        }
+        Err(err) => {
+          for route_id in registered_ids.into_iter().rev() {
+            let _ = unregister_route(route_id);
+          }
+          return Err(err);
+        }
+      }
+    }
+    router.register_local(SERVICE_SERVER);
+    Ok(registered_ids)
   }
 }
