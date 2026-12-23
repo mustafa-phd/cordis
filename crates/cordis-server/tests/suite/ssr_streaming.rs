@@ -1,12 +1,7 @@
-#![forbid(unsafe_code)]
-#![cfg(feature = "ssr")]
-
-mod common;
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use common::{TestRequest, send, start_server};
+use crate::common::{TestRequest, send, start_server};
 use cordis_core::Context;
 use cordis_server::{BodyLimit, CompressionConfig, FinalizedBody, Headers, Request, RouteOptions, Server, ServerConfig};
 use cordis_ssr::{ErrorMode, PageInfo, RenderHead, RenderOptions, ResponseMeta, SsrError, document, h, suspense, try_suspense};

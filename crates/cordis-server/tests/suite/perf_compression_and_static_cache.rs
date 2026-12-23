@@ -1,10 +1,6 @@
-#![forbid(unsafe_code)]
-
-mod common;
-use common::{TestRequest, send, start_server};
+use crate::common::{TempDirGuard, TestRequest, decompress_all, send, start_server};
 
 use std::collections::HashMap;
-use std::io::Read;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -15,22 +11,6 @@ use cordis_server::compression::{BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD, compres
 use cordis_server::{CompressionConfig, CompressionEncoding, HttpResponseData, RouteOptions, Server, ServerConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-
-fn decompress_all(enc: CompressionEncoding, data: &[u8]) -> Vec<u8> {
-  let mut out = Vec::new();
-  match enc {
-    CompressionEncoding::Gzip => {
-      flate2::read::GzDecoder::new(data).read_to_end(&mut out).unwrap();
-    }
-    CompressionEncoding::Deflate => {
-      flate2::read::ZlibDecoder::new(data).read_to_end(&mut out).unwrap();
-    }
-    CompressionEncoding::Br => {
-      brotli::Decompressor::new(data, 4096).read_to_end(&mut out).unwrap();
-    }
-  }
-  out
-}
 
 struct RawHttpResponse {
   status: u16,
@@ -276,7 +256,7 @@ async fn static_files_cached_root_policy_precompressed_redirects_spa_and_symlink
     }
   }
 
-  let tmp = common::TempDirGuard::new("cordis-static-cache");
+  let tmp = TempDirGuard::new("cordis-static-cache");
   let base = tmp.path();
   let root = base.join("root");
   let docs = root.join("docs");

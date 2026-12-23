@@ -1,35 +1,14 @@
-#![forbid(unsafe_code)]
-
-mod common;
-
-use std::io::Read;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::common::{TempDirGuard, TestRequest, decompress_all, send, start_server};
 use bytes::Bytes;
-use common::{TempDirGuard, TestRequest, send, start_server};
 use cordis_core::Context;
 use cordis_server::compression::{BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD, compress_stream};
 use cordis_server::http::{format_http_date, is_fresh};
 use cordis_server::{CompressionConfig, CompressionEncoding, Headers, ServerConfig, ServerError};
 use futures_util::{StreamExt, stream};
-
-fn decompress_all(enc: CompressionEncoding, data: &[u8]) -> Vec<u8> {
-  let mut out = Vec::new();
-  match enc {
-    CompressionEncoding::Gzip => {
-      flate2::read::GzDecoder::new(data).read_to_end(&mut out).unwrap();
-    }
-    CompressionEncoding::Deflate => {
-      flate2::read::ZlibDecoder::new(data).read_to_end(&mut out).unwrap();
-    }
-    CompressionEncoding::Br => {
-      brotli::Decompressor::new(data, 4096).read_to_end(&mut out).unwrap();
-    }
-  }
-  out
-}
 
 #[test]
 fn concurrent_compressed_streams_do_not_stall_small_blocking_pool() {

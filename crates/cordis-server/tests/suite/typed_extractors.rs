@@ -1,10 +1,6 @@
-#![forbid(unsafe_code)]
-
-mod common;
-
 use std::sync::Arc;
 
-use common::{TestRequest, send, start_server};
+use crate::common::{TestRequest, send, start_server};
 use cordis_core::Context;
 use cordis_server::{BodyLimit, RouteOptions, ServerConfig};
 use serde::{Deserialize, Serialize};
