@@ -290,13 +290,47 @@ fn redact_config_matching_wildcards_apply_and_serde() {
   #[cfg(feature = "json")]
   {
     let from_partial: RedactConfig = serde_json::from_str(r#"{"paths":["password"]}"#).unwrap();
-    assert_eq!((from_partial.paths.as_slice(), from_partial.censor.as_str(), from_partial.remove), (&["password".to_owned()][..], DEFAULT_REDACT_CENSOR, false));
+    assert_eq!((from_partial.paths(), from_partial.censor.as_str(), from_partial.remove), (&["password".to_owned()][..], DEFAULT_REDACT_CENSOR, false));
     assert_eq!(serde_json::from_str::<RedactConfig>("{}").unwrap(), RedactConfig::default());
 
     let decoded: RedactConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
     assert_eq!(decoded, cfg);
     assert!(decoded.matches("EXACT.KEY_500") && decoded.matches(&long_key_upper) && decoded.matches("req.v2.token") && !decoded.matches("unrelated"));
   }
+
+  // Cache-maintaining mutating accessors: push_path and set_paths (including clearing).
+  let mut dyn_cfg = RedactConfig::default().with_censor("[DYN]");
+  assert!(dyn_cfg.is_empty() && dyn_cfg.paths().is_empty());
+  dyn_cfg.push_path("password");
+  dyn_cfg.push_path("auth.*");
+  dyn_cfg.push_path("*.token");
+  dyn_cfg.push_path("");
+  assert_eq!(dyn_cfg.paths(), &["password", "auth.*", "*.token", ""]);
+  assert!(!dyn_cfg.is_empty());
+  assert!(dyn_cfg.matches("PASSWORD") && dyn_cfg.matches("auth.key") && dyn_cfg.matches("req.token") && !dyn_cfg.matches(""));
+  let mut dyn_map =
+    BTreeMap::from([("password".into(), LogValue::from("p1")), ("auth.key".into(), LogValue::from("k1")), ("req.token".into(), LogValue::from("t1")), ("safe".into(), LogValue::from("ok"))]);
+  dyn_cfg.apply_to_map(&mut dyn_map);
+  assert_eq!(
+    (dyn_map.get("password"), dyn_map.get("auth.key"), dyn_map.get("req.token"), dyn_map.get("safe")),
+    (Some(&LogValue::from("[DYN]")), Some(&LogValue::from("[DYN]")), Some(&LogValue::from("[DYN]")), Some(&LogValue::from("ok")))
+  );
+
+  dyn_cfg.set_paths(["api_key", "db.**", ""]);
+  assert_eq!(dyn_cfg.paths(), &["api_key", "db.**", ""]);
+  assert!(!dyn_cfg.is_empty());
+  assert!(!dyn_cfg.matches("password") && !dyn_cfg.matches("auth.key") && !dyn_cfg.matches("req.token"));
+  assert!(dyn_cfg.matches("API_KEY") && dyn_cfg.matches("db.nested.secret") && !dyn_cfg.matches(""));
+  let mut replaced_map = BTreeMap::from([("password".into(), LogValue::from("p2")), ("db.nested.secret".into(), LogValue::from("s2"))]);
+  dyn_cfg.apply_to_map(&mut replaced_map);
+  assert_eq!((replaced_map.get("password"), replaced_map.get("db.nested.secret")), (Some(&LogValue::from("p2")), Some(&LogValue::from("[DYN]"))));
+
+  dyn_cfg.set_paths(std::iter::empty::<&str>());
+  assert!(dyn_cfg.is_empty() && dyn_cfg.paths().is_empty());
+  assert!(!dyn_cfg.matches("api_key") && !dyn_cfg.matches("db.nested.secret"));
+  let mut cleared_map = BTreeMap::from([("api_key".into(), LogValue::from("raw")), ("db.nested.secret".into(), LogValue::from("raw2"))]);
+  dyn_cfg.apply_to_map(&mut cleared_map);
+  assert_eq!((cleared_map.get("api_key"), cleared_map.get("db.nested.secret")), (Some(&LogValue::from("raw")), Some(&LogValue::from("raw2"))));
 }
 
 #[test]
@@ -446,4 +480,108 @@ fn redact_e2e_console_file_and_framed_postcard_with_per_exporter_rules() {
     s.logger("test").info(vec!["hello".into()]);
     assert!(exp.last_error().unwrap().contains("json"));
   }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn live_exporter_config_switches_format_and_redaction_single_pass() {
+  use cordis_logger::{FileExporter, FileExporterConfig};
+
+  let dir = TempDirGuard::new("live-exp-cfg");
+  let log_path = dir.join("live.log");
+  let (cw, cbuf) = SharedBuf::pair();
+  let init_cfg = ExporterConfig::new().with_format(OutputFormat::Pretty).with_redact(RedactConfig::new(["init_secret"]).with_censor("[INIT]"));
+
+  let console = Arc::new(ConsoleExporter::with_writer(init_cfg.clone(), cw));
+  let file = Arc::new(FileExporter::new(FileExporterConfig::new(&log_path).with_exporter_config(init_cfg)).unwrap());
+
+  let svc = service_clean();
+  let cid = svc.register_exporter(console.clone());
+  let fid = svc.register_exporter(file.clone());
+  let log = svc.logger("live");
+
+  // 1. Initial config: Pretty + init_secret redacted.
+  log.info_fields(vec!["step-1".into()], [("init_secret", LogValue::from("i1")), ("live_secret", LogValue::from("l1"))]);
+  svc.flush();
+  let c1 = SharedBuf::read_utf8(&cbuf);
+  let f1 = std::fs::read_to_string(&log_path).unwrap();
+  assert_eq!(c1, f1);
+  assert!(c1.contains("init_secret=[INIT]") && c1.contains("live_secret=l1") && !c1.contains("i1"));
+
+  // 2. Disable redaction live: clearing initial redaction must stop masking immediately.
+  cbuf.lock().unwrap().clear();
+  std::fs::write(&log_path, "").unwrap();
+  assert!(svc.update_exporter_config(cid, |c| c.redact = None));
+  assert!(svc.update_exporter_config(fid, |c| c.redact = None));
+  log.info_fields(vec!["step-2".into()], [("init_secret", LogValue::from("i2")), ("live_secret", LogValue::from("l2"))]);
+  svc.flush();
+  let c2 = SharedBuf::read_utf8(&cbuf);
+  let f2 = std::fs::read_to_string(&log_path).unwrap();
+  assert_eq!(c2, f2);
+  assert!(c2.contains("init_secret=i2") && c2.contains("live_secret=l2") && !c2.contains("[INIT]"));
+
+  // 3. Switch format live to Postcard and apply new redaction rules.
+  cbuf.lock().unwrap().clear();
+  std::fs::write(&log_path, "").unwrap();
+  let live_redact = RedactConfig::new(["live_secret"]).with_censor("[LIVE]");
+  assert!(svc.update_exporter_config(cid, |c| {
+    c.format = OutputFormat::Postcard;
+    c.redact = Some(live_redact.clone());
+  }));
+  assert!(svc.update_exporter_config(fid, |c| {
+    c.format = OutputFormat::Postcard;
+    c.redact = Some(live_redact);
+  }));
+  log.info_fields(vec!["step-3".into()], [("init_secret", LogValue::from("i3")), ("live_secret", LogValue::from("l3"))]);
+  svc.flush();
+  let c_frames = decode_postcard_frames(&cbuf.lock().unwrap());
+  let f_frames = decode_postcard_frames(&std::fs::read(&log_path).unwrap());
+  assert_eq!((c_frames.len(), f_frames.len()), (1, 1));
+  assert_eq!(c_frames, f_frames);
+  assert_eq!((c_frames[0].bindings.get("init_secret"), c_frames[0].bindings.get("live_secret")), (Some(&LogValue::from("i3")), Some(&LogValue::from("[LIVE]"))));
+
+  // 4. Switch format live to JSON (when json feature is enabled).
+  #[cfg(feature = "json")]
+  {
+    cbuf.lock().unwrap().clear();
+    std::fs::write(&log_path, "").unwrap();
+    assert!(svc.update_exporter_config(cid, |c| c.format = OutputFormat::Json));
+    assert!(svc.update_exporter_config(fid, |c| c.format = OutputFormat::Json));
+    log.info_fields(vec!["step-4".into()], [("init_secret", LogValue::from("i4")), ("live_secret", LogValue::from("l4"))]);
+    svc.flush();
+    let cj: serde_json::Value = serde_json::from_str(SharedBuf::read_utf8(&cbuf).trim()).unwrap();
+    let fj: serde_json::Value = serde_json::from_str(std::fs::read_to_string(&log_path).unwrap().trim()).unwrap();
+    assert_eq!(cj, fj);
+    assert_eq!((cj["init_secret"].as_str(), cj["live_secret"].as_str()), (Some("i4"), Some("[LIVE]")));
+  }
+
+  // 5. Single-pass contract: export_with_config passes None for redaction (dispatch already redacted),
+  //    while direct Exporter::export still applies construction-time self.config.redact.
+  cbuf.lock().unwrap().clear();
+  std::fs::write(&log_path, "").unwrap();
+  let raw = Arc::new(Message {
+    sn: 99,
+    ts: 1_700_000_000_000,
+    name: Arc::from("single-pass"),
+    kind: LoggerType::Info,
+    level: 2,
+    args: vec!["raw".into()],
+    bindings: Arc::new(BTreeMap::from([("init_secret".into(), LogValue::from("raw-secret"))])),
+  });
+  let cfg_with_redact = ExporterConfig::new().with_format(OutputFormat::Pretty).with_redact(RedactConfig::new(["init_secret"]).with_censor("[SECOND]"));
+  console.export_with_config(&raw, &cfg_with_redact).unwrap();
+  file.export_with_config(&raw, &cfg_with_redact).unwrap();
+  file.flush();
+  let cw_out = SharedBuf::read_utf8(&cbuf);
+  let fw_out = std::fs::read_to_string(&log_path).unwrap();
+  assert!(cw_out.contains("init_secret=raw-secret") && !cw_out.contains("[INIT]") && !cw_out.contains("[SECOND]"));
+  assert!(fw_out.contains("init_secret=raw-secret") && !fw_out.contains("[INIT]") && !fw_out.contains("[SECOND]"));
+
+  cbuf.lock().unwrap().clear();
+  std::fs::write(&log_path, "").unwrap();
+  console.export(&raw).unwrap();
+  file.export(&raw).unwrap();
+  file.flush();
+  assert!(SharedBuf::read_utf8(&cbuf).contains("init_secret=[INIT]"));
+  assert!(std::fs::read_to_string(&log_path).unwrap().contains("init_secret=[INIT]"));
 }

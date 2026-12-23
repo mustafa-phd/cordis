@@ -350,26 +350,31 @@ mod native {
     let dir = TempDirGuard::new("symlink-guard");
     let outside = TempDirGuard::new("symlink-outside");
 
-    // 1. Leaf symlink (existing + dangling) and parent-dir symlink (direct + nested).
+    // 1. Leaf symlink (existing + dangling) and dangling/non-dir symlinked ancestors are rejected.
     let real_target = outside.join("target.log");
     std::fs::write(&real_target, "original\n").unwrap();
     let leaf_link = dir.join("leaf.log");
     symlink(&real_target, &leaf_link).unwrap();
-    assert!(FileExporter::new(FileExporterConfig::new(&leaf_link)).is_err());
+    let leaf_err = FileExporter::new(FileExporterConfig::new(&leaf_link)).err().unwrap();
+    assert_eq!(leaf_err.kind(), std::io::ErrorKind::InvalidInput);
     assert_eq!(std::fs::read_to_string(&real_target).unwrap(), "original\n");
 
     let dangling_target = outside.join("never-created.log");
     let dangling_link = dir.join("dangling.log");
     symlink(&dangling_target, &dangling_link).unwrap();
-    assert!(FileExporter::new(FileExporterConfig::new(&dangling_link)).is_err());
+    let dangling_err = FileExporter::new(FileExporterConfig::new(&dangling_link)).err().unwrap();
+    assert_eq!(dangling_err.kind(), std::io::ErrorKind::InvalidInput);
     assert!(!dangling_target.exists());
 
-    let sym_parent = dir.join("symdir");
-    symlink(outside.path(), &sym_parent).unwrap();
-    assert!(FileExporter::new(FileExporterConfig::new(sym_parent.join("escape.log"))).is_err());
-    assert!(!outside.join("escape.log").exists());
-    assert!(FileExporter::new(FileExporterConfig::new(sym_parent.join("newsub").join("escape.log"))).is_err());
-    assert!(!outside.join("newsub").exists());
+    let dangling_dir = dir.join("dangling_dir");
+    symlink(outside.join("missing-dir"), &dangling_dir).unwrap();
+    assert!(FileExporter::new(FileExporterConfig::new(dangling_dir.join("escape.log"))).is_err());
+    assert!(!outside.join("missing-dir").exists());
+
+    let file_sym_dir = dir.join("file_sym_dir");
+    symlink(&real_target, &file_sym_dir).unwrap();
+    let file_sym_err = FileExporter::new(FileExporterConfig::new(file_sym_dir.join("escape.log"))).err().unwrap();
+    assert_eq!(file_sym_err.kind(), std::io::ErrorKind::InvalidInput);
 
     // 2. Replacing active log with symlink before rotation & reopen must fail without touching target, then recover after unlink.
     let active = dir.join("app.log");
@@ -400,6 +405,47 @@ mod native {
     assert!(!dangling_archive.exists());
     assert!(std::fs::symlink_metadata(&planted).unwrap().file_type().is_symlink());
     assert!(list_rotated(dir2.path(), "svc.log.").iter().any(|n| n == "svc.log.2023-11-14.000002"));
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn file_exporter_allows_symlinked_ancestor_and_rotates_while_blocking_leaf_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let real_root = TempDirGuard::new("sym-ancestor-real");
+    let link_root = TempDirGuard::new("sym-ancestor-link");
+    let sym_ancestor = link_root.join("os_var");
+    symlink(real_root.path(), &sym_ancestor).unwrap();
+
+    // 1. Direct file under symlinked ancestor opens, writes, and rotates cleanly.
+    let direct_path = sym_ancestor.join("app.log");
+    let exp = FileExporter::new(FileExporterConfig::new(&direct_path).with_rotation(RotationPolicy::Size(50))).unwrap();
+    exp.export(&make_message(1, 1_700_000_000_000, "app", LoggerType::Info, "first-record-under-symlink-ancestor")).unwrap();
+    exp.export(&make_message(2, 1_700_000_000_001, "app", LoggerType::Info, "second-record-triggers-rotation-here")).unwrap();
+    exp.flush();
+    let archives = list_rotated(real_root.path(), "app.log.");
+    assert_eq!(archives.len(), 1);
+    assert!(std::fs::read_to_string(real_root.join(&archives[0])).unwrap().contains("first-record-under-symlink-ancestor"));
+    assert!(std::fs::read_to_string(real_root.join("app.log")).unwrap().contains("second-record-triggers-rotation-here"));
+
+    // 2. Missing nested subdirectories under symlinked ancestor are created and rotated cleanly.
+    let nested_path = sym_ancestor.join("nested").join("deep").join("sub.log");
+    let nested_exp = FileExporter::new(FileExporterConfig::new(&nested_path).with_rotation(RotationPolicy::Size(50))).unwrap();
+    nested_exp.export(&make_message(1, 1_700_000_000_000, "sub", LoggerType::Info, "nested-first-record-padding-0000000")).unwrap();
+    nested_exp.export(&make_message(2, 1_700_000_000_001, "sub", LoggerType::Info, "nested-second-record-triggers-rotat")).unwrap();
+    nested_exp.flush();
+    let nested_real_dir = real_root.join("nested").join("deep");
+    assert_eq!(list_rotated(&nested_real_dir, "sub.log.").len(), 1);
+    assert!(std::fs::read_to_string(nested_real_dir.join("sub.log")).unwrap().contains("nested-second-record-triggers-rotat"));
+
+    // 3. Symlinked leaf log file under the symlinked ancestor is still rejected with InvalidInput.
+    let victim = real_root.join("victim.log");
+    std::fs::write(&victim, "untouched\n").unwrap();
+    let leaf_link = sym_ancestor.join("leaf.log");
+    symlink(&victim, &leaf_link).unwrap();
+    let err = FileExporter::new(FileExporterConfig::new(&leaf_link)).err().unwrap();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched\n");
   }
 
   #[test]

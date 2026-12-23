@@ -376,3 +376,123 @@ fn logger_service_implements_cordis_core_service_and_scoped_exporter_disposal() 
   assert!(svc.register_exporter_scoped(&stale_ctx, Arc::clone(&late) as _).is_err());
   assert!(!svc.has_external_exporter() && late.flushes() == 0);
 }
+
+#[test]
+fn timed_spans_sync_nested_unwind_disabled_redacted_and_async_lifecycle() {
+  use cordis_logger::LoggerType;
+
+  // 1. Sync SpanGuard: normal exit, nested scopes, early return, and panic unwind.
+  let (svc, rec) = service_with_rec(LoggerLevel::Trace);
+  let log = svc.logger("span:svc");
+
+  {
+    let _outer = log.span("outer.op", [("req_id", "r-1")]);
+    log.info(vec!["in-outer".into()]);
+    {
+      let _inner = log.span_at(LoggerType::Debug, LoggerLevel::Debug.as_u8(), "inner.op", [("step", "db")]);
+      log.debug(vec!["in-inner".into()]);
+    }
+    log.info(vec!["after-inner".into()]);
+  }
+  log.info(vec!["outside".into()]);
+
+  let early = |early_exit: bool| -> &'static str {
+    let _g = log.span("early.op", [("flag", early_exit)]);
+    if early_exit {
+      return "early";
+    }
+    "normal"
+  };
+  assert_eq!(early(true), "early");
+
+  let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let _g = log.span("panic.op", [("stage", "boom")]);
+    panic!("span unwind");
+  }));
+  assert!(panic_res.is_err());
+  assert!(LogScope::current().is_empty());
+
+  let recs = rec.snapshot();
+  // Expected order: in-outer, in-inner, inner.op(close), after-inner, outer.op(close), outside, early.op(close), panic.op(close)
+  assert_eq!(recs.len(), 8);
+  assert_eq!((recs[0].bindings.get("req_id"), recs[0].bindings.get("span")), (Some(&LogValue::from("r-1")), Some(&LogValue::from("outer.op"))));
+  assert_eq!(
+    (recs[1].bindings.get("req_id"), recs[1].bindings.get("step"), recs[1].bindings.get("span")),
+    (Some(&LogValue::from("r-1")), Some(&LogValue::from("db")), Some(&LogValue::from("inner.op")))
+  );
+  assert_eq!(recs[2].kind, LoggerType::Debug);
+  assert_eq!(recs[2].bindings.get("span"), Some(&LogValue::from("inner.op")));
+  assert_eq!(recs[2].bindings.get("req_id"), Some(&LogValue::from("r-1")));
+  assert_eq!(recs[2].bindings.get("step"), Some(&LogValue::from("db")));
+  assert!(matches!(recs[2].bindings.get("duration_ms"), Some(LogValue::Uint(_))));
+  assert_eq!((recs[3].bindings.get("req_id"), recs[3].bindings.get("step"), recs[3].bindings.get("span")), (Some(&LogValue::from("r-1")), None, Some(&LogValue::from("outer.op"))));
+  assert_eq!((recs[4].kind, recs[4].bindings.get("span"), recs[4].bindings.get("req_id")), (LoggerType::Info, Some(&LogValue::from("outer.op")), Some(&LogValue::from("r-1"))));
+  assert!(matches!(recs[4].bindings.get("duration_ms"), Some(LogValue::Uint(_))));
+  assert!(recs[5].bindings.is_empty());
+  assert_eq!((recs[6].bindings.get("span"), recs[6].bindings.get("flag")), (Some(&LogValue::from("early.op")), Some(&LogValue::Bool(true))));
+  assert!(matches!(recs[6].bindings.get("duration_ms"), Some(LogValue::Uint(_))));
+  assert_eq!((recs[7].bindings.get("span"), recs[7].bindings.get("stage")), (Some(&LogValue::from("panic.op")), Some(&LogValue::from("boom"))));
+  assert!(matches!(recs[7].bindings.get("duration_ms"), Some(LogValue::Uint(_))));
+
+  // 2. Disabled span level skips completion log while keeping scope fields for inner error logs.
+  let (svc_err, rec_err) = service_with_rec(LoggerLevel::Error);
+  let err_log = svc_err.logger("quiet");
+  {
+    let _g = err_log.span_at(LoggerType::Debug, LoggerLevel::Debug.as_u8(), "hidden.span", [("tenant", "acme")]);
+    err_log.error(vec!["inner-failure".into()]);
+  }
+  let err_recs = rec_err.snapshot();
+  assert_eq!(err_recs.len(), 1);
+  assert_eq!(err_recs[0].args, vec![LogValue::from("inner-failure")]);
+  assert_eq!((err_recs[0].bindings.get("tenant"), err_recs[0].bindings.get("span")), (Some(&LogValue::from("acme")), Some(&LogValue::from("hidden.span"))));
+
+  // 3. Redaction applies automatically to span fields and completion logs.
+  let (svc_red, rec_red) = service_with_rec(LoggerLevel::Info);
+  svc_red.set_redact_config(RedactConfig::new(["secret"]).with_censor("[MASK]"));
+  let red_log = svc_red.logger("sec");
+  {
+    let _g = red_log.span("auth.check", [("secret", "top-secret"), ("user", "alice")]);
+    red_log.info(vec!["inside".into()]);
+  }
+  let red_recs = rec_red.snapshot();
+  assert_eq!(red_recs.len(), 2);
+  for m in &red_recs {
+    assert_eq!((m.bindings.get("secret"), m.bindings.get("user")), (Some(&LogValue::from("[MASK]")), Some(&LogValue::from("alice"))));
+  }
+
+  // 4. Async TimedFuture: normal completion across yields + cancelled future drop.
+  let (svc_async, rec_async) = service_with_rec(LoggerLevel::Trace);
+  let alog = svc_async.logger("async:svc");
+  let l1 = alog.clone();
+  let mut completed_fut = alog.instrument_span("async.ok", [("req", "a-1")], async move {
+    l1.info(vec!["before-yield".into()]);
+    YieldOnce(false).await;
+    l1.info(vec!["after-yield".into()]);
+    42usize
+  });
+  assert_eq!(poll_once(&mut completed_fut), Poll::Pending);
+  assert_eq!(poll_once(&mut completed_fut), Poll::Ready(42));
+  drop(completed_fut); // Must NOT emit a second log after Ready.
+
+  let l2 = alog.clone();
+  let mut cancelled_fut = alog.instrument_span_at(LoggerType::Warn, LoggerLevel::Warn.as_u8(), "async.cancel", [("req", "a-2")], async move {
+    l2.info(vec!["started".into()]);
+    YieldOnce(false).await;
+    l2.info(vec!["never-reached".into()]);
+  });
+  assert_eq!(poll_once(&mut cancelled_fut), Poll::Pending);
+  drop(cancelled_fut);
+
+  let arecs = rec_async.snapshot();
+  assert_eq!(arecs.len(), 5);
+  assert_eq!((arecs[0].bindings.get("req"), arecs[0].bindings.get("span")), (Some(&LogValue::from("a-1")), Some(&LogValue::from("async.ok"))));
+  assert_eq!((arecs[1].bindings.get("req"), arecs[1].bindings.get("span")), (Some(&LogValue::from("a-1")), Some(&LogValue::from("async.ok"))));
+  assert_eq!((arecs[2].bindings.get("span"), arecs[2].bindings.get("cancelled")), (Some(&LogValue::from("async.ok")), None));
+  assert!(matches!(arecs[2].bindings.get("duration_ms"), Some(LogValue::Uint(_))));
+  assert_eq!(arecs[3].args, vec![LogValue::from("started")]);
+  assert_eq!(
+    (arecs[4].kind, arecs[4].bindings.get("span"), arecs[4].bindings.get("req"), arecs[4].bindings.get("cancelled")),
+    (LoggerType::Warn, Some(&LogValue::from("async.cancel")), Some(&LogValue::from("a-2")), Some(&LogValue::Bool(true)))
+  );
+  assert!(matches!(arecs[4].bindings.get("duration_ms"), Some(LogValue::Uint(_))));
+}
