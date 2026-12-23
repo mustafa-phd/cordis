@@ -36,7 +36,7 @@ fn inv(msg: impl Into<String>) -> WasmHostError {
     WasmHostError::InvalidManifest(msg.into())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WasmConfigFieldType {
     String,
@@ -47,6 +47,45 @@ pub enum WasmConfigFieldType {
     Array,
     Object,
     Any,
+}
+impl<'de> Deserialize<'de> for WasmConfigFieldType {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        if d.is_human_readable() {
+            struct V;
+            impl serde::de::Visitor<'_> for V {
+                type Value = WasmConfigFieldType;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a config_schema field type string")
+                }
+                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    WasmConfigFieldType::parse(v)
+                        .ok_or_else(|| E::custom(format!("unknown config_schema type `{v}`")))
+                }
+            }
+            return d.deserialize_str(V);
+        }
+        #[derive(Deserialize)]
+        enum BinaryFieldType {
+            String,
+            Int,
+            Float,
+            Number,
+            Bool,
+            Array,
+            Object,
+            Any,
+        }
+        Ok(match BinaryFieldType::deserialize(d)? {
+            BinaryFieldType::String => Self::String,
+            BinaryFieldType::Int => Self::Int,
+            BinaryFieldType::Float => Self::Float,
+            BinaryFieldType::Number => Self::Number,
+            BinaryFieldType::Bool => Self::Bool,
+            BinaryFieldType::Array => Self::Array,
+            BinaryFieldType::Object => Self::Object,
+            BinaryFieldType::Any => Self::Any,
+        })
+    }
 }
 impl WasmConfigFieldType {
     pub fn parse(raw: &str) -> Option<Self> {
@@ -125,12 +164,113 @@ pub struct WasmConfigSchema {
     pub fields: HashMap<String, WasmConfigFieldSchema>,
     pub strict: bool,
 }
+struct HumanConfigValue(ConfigValue);
+impl<'de> Deserialize<'de> for HumanConfigValue {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = ConfigValue;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON-compatible config default value")
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(ConfigValue::Null)
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(ConfigValue::Null)
+            }
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(ConfigValue::Bool(v))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(ConfigValue::Int(v))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(i64::try_from(v)
+                    .map(ConfigValue::Int)
+                    .unwrap_or(ConfigValue::Float(v as f64)))
+            }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(ConfigValue::Float(v))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(ConfigValue::String(v.to_owned()))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(ConfigValue::String(v))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(item) = seq.next_element::<HumanConfigValue>()? {
+                    items.push(item.0);
+                }
+                Ok(ConfigValue::Array(items))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut entries = Vec::with_capacity(map.size_hint().unwrap_or(0));
+                while let Some((k, v)) = map.next_entry::<String, HumanConfigValue>()? {
+                    entries.push((k, v.0));
+                }
+                Ok(ConfigValue::object(entries))
+            }
+        }
+        d.deserialize_any(V).map(Self)
+    }
+}
+fn deserialize_opt_human_config_value<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<ConfigValue>, D::Error> {
+    Option::<HumanConfigValue>::deserialize(d).map(|o| o.map(|v| v.0))
+}
 #[derive(Deserialize)]
+struct HumanFieldSchema {
+    #[serde(rename = "type")]
+    field_type: WasmConfigFieldType,
+    #[serde(default)]
+    required: bool,
+    #[serde(default)]
+    secret: bool,
+    #[serde(default, deserialize_with = "deserialize_opt_human_config_value")]
+    default: Option<ConfigValue>,
+}
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum HumanFieldSpec {
+    Shorthand(WasmConfigFieldType),
+    Full(HumanFieldSchema),
+}
+impl From<HumanFieldSpec> for WasmConfigFieldSchema {
+    fn from(spec: HumanFieldSpec) -> Self {
+        match spec {
+            HumanFieldSpec::Shorthand(ty) => Self::optional(ty),
+            HumanFieldSpec::Full(f) => Self {
+                field_type: f.field_type,
+                required: f.required,
+                secret: f.secret,
+                default: f.default,
+            },
+        }
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct HumanSchema {
     #[serde(default)]
-    fields: HashMap<String, WasmConfigFieldSchema>,
+    fields: HashMap<String, HumanFieldSpec>,
     #[serde(default)]
     strict: bool,
+}
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum HumanSchemaInput {
+    Full(HumanSchema),
+    Flat(HashMap<String, HumanFieldSpec>),
 }
 #[derive(Serialize)]
 struct HumanSchemaRef<'a> {
@@ -169,11 +309,15 @@ impl Serialize for WasmConfigSchema {
 impl<'de> Deserialize<'de> for WasmConfigSchema {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         if d.is_human_readable() {
-            let h = HumanSchema::deserialize(d)?;
-            return Ok(Self {
-                fields: h.fields,
-                strict: h.strict,
-            });
+            let (raw_fields, strict) = match HumanSchemaInput::deserialize(d)? {
+                HumanSchemaInput::Full(h) => (h.fields, h.strict),
+                HumanSchemaInput::Flat(fields) => (fields, false),
+            };
+            let fields = raw_fields
+                .into_iter()
+                .map(|(k, v)| (k, WasmConfigFieldSchema::from(v)))
+                .collect();
+            return Ok(Self { fields, strict });
         }
         struct V;
         impl<'de> serde::de::Visitor<'de> for V {
@@ -423,7 +567,7 @@ pub enum WasmWasiStdioMode {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct WasmWasiPolicy {
     pub stdio_mode: WasmWasiStdioMode,
     pub allow_stdout: bool,
@@ -601,7 +745,7 @@ impl WasmWasiPolicy {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct WasmManifestLimits {
     pub max_memory_bytes: Option<usize>,
     pub max_payload_bytes: Option<usize>,
@@ -663,10 +807,42 @@ impl WasmManifestLimits {
     }
 }
 
+fn deserialize_hex_or_bytes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+    if !d.is_human_readable() {
+        return Vec::<u8>::deserialize(d);
+    }
+    struct V;
+    impl<'de> serde::de::Visitor<'de> for V {
+        type Value = Vec<u8>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a hex string or byte sequence")
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            decode_hex_bytes(v).map_err(E::custom)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+            while let Some(b) = seq.next_element::<u8>()? {
+                out.push(b);
+            }
+            Ok(out)
+        }
+        fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+            Ok(v.to_vec())
+        }
+    }
+    d.deserialize_any(V)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WasmManifestSignature {
     pub algorithm: String,
+    #[serde(alias = "publicKey", deserialize_with = "deserialize_hex_or_bytes")]
     pub public_key: Vec<u8>,
+    #[serde(deserialize_with = "deserialize_hex_or_bytes")]
     pub signature: Vec<u8>,
 }
 impl WasmManifestSignature {
