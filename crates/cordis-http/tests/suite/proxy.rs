@@ -9,8 +9,7 @@ use bytes::Bytes;
 use cordis_core::Context;
 use cordis_fs::Fs;
 use cordis_http::{
-  DnsCacheConfig, Http, HttpConfig, HttpError, HttpErrorCode, NtexHttpTransport, NtexTransportConfig, ProxyConfig, RedirectMode, RequestBody, RequestConfig, SSRF_BLOCKED_PREFIX, SsrfDnsCache,
-  validate_http_config,
+  DnsCacheConfig, Http, HttpConfig, HttpError, HttpErrorCode, NtexHttpTransport, NtexTransportConfig, ProxyConfig, RedirectMode, RequestBody, RequestConfig, SsrfDnsCache, validate_http_config,
 };
 use futures_util::stream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -18,15 +17,22 @@ use tokio::net::TcpStream;
 use tokio::sync::{Notify, mpsc};
 use url::Url;
 
-use crate::common::{read_chunked_wire_step, read_http_head, read_http_request, spawn_raw_server, spawn_raw_server_at};
+use crate::common::{
+  assert_ssrf_blocked, http_client, http_default, read_chunked_wire_step, read_http_head, read_http_request, single_worker_http, single_worker_proxy_http, spawn_raw_server, spawn_raw_server_at,
+  tls_cache_read_guard,
+};
 
-fn single_worker_proxy_http(proxy_port: u16) -> (Context, Http) {
-  let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
-  let ctx = Context::new();
-  let fs = Arc::new(Fs::new());
-  let cfg = HttpConfig::default().with_proxy(ProxyConfig::http(format!("http://127.0.0.1:{proxy_port}")));
-  let http = Http::register_with(&ctx, cfg, fs, transport).unwrap();
-  (ctx, http)
+async fn get_text(http: &Http, url: &str) -> String {
+  http.get(url).send().await.unwrap().text().await.unwrap()
+}
+
+fn assert_no_proxy(cfg: &ProxyConfig, bypassed: &[&str], proxied: &[&str]) {
+  for url in bypassed {
+    assert!(cfg.resolve_for(&Url::parse(url).unwrap()).unwrap().is_none(), "expected bypass for {url}");
+  }
+  for url in proxied {
+    assert!(cfg.resolve_for(&Url::parse(url).unwrap()).unwrap().is_some(), "expected proxy for {url}");
+  }
 }
 
 // ============================================================================
@@ -88,8 +94,7 @@ fn proxy_config_from_env_and_scheme_precedence_and_redaction() {
 
 #[tokio::test]
 async fn http_config_extend_validation_and_is_empty() {
-  let ctx = Context::new();
-  let base = Http::register(&ctx, HttpConfig::default()).unwrap();
+  let (_ctx, base) = http_default();
   let broken = base.extend(HttpConfig { base_url: Some("ftp://invalid.example".into()), ..HttpConfig::default() });
   let err = broken.request("/path", RequestConfig::new()).await.unwrap_err();
   assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
@@ -170,13 +175,10 @@ async fn http_proxy_forwards_absolute_form_with_auth_body_and_no_proxy_bypass() 
   })
   .await;
 
-  let ctx = Context::new();
-  let proxy_url = format!("http://alice%40corp:p%3Ass@127.0.0.1:{}", proxy_srv.port());
-  let http = Http::register(&ctx, HttpConfig::default().with_proxy(ProxyConfig::http(&proxy_url))).unwrap();
+  let (_ctx, http) = http_client(HttpConfig::default().with_proxy(ProxyConfig::http(format!("http://alice%40corp:p%3Ass@127.0.0.1:{}", proxy_srv.port()))));
 
   let target_get = origin_srv.url_for("/hello?x=1");
-  let body = http.get(&target_get).send().await.unwrap().text().await.unwrap();
-  assert_eq!(body, "origin:GET /hello?x=1 HTTP/1.1:");
+  assert_eq!(get_text(&http, &target_get).await, "origin:GET /hello?x=1 HTTP/1.1:");
   assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
   assert_eq!(seen_req_lines.lock().unwrap()[0], format!("GET {target_get} HTTP/1.1"));
   let expected_auth = format!("Basic {}", BASE64_STANDARD.encode("alice@corp:p:ss"));
@@ -245,18 +247,15 @@ async fn proxy_redirect_strips_auth_and_preserves_ssrf() {
   })
   .await;
 
-  let ctx = Context::new();
   let proxy_cfg = ProxyConfig::http(format!("http://user:pw@127.0.0.1:{}", proxy_srv.port()));
-  let http = Http::register(&ctx, HttpConfig::default().with_proxy(proxy_cfg.clone())).unwrap();
+  let (_ctx, http) = http_client(HttpConfig::default().with_proxy(proxy_cfg.clone()));
 
   let body = http.get(origin_a_srv.url_for("/start")).header("proxy-authorization", "Basic explicit-header").redirect(RedirectMode::Follow).send().await.unwrap().text().await.unwrap();
   assert_eq!(body, "origin-b");
   assert_eq!(proxy_hits.load(Ordering::SeqCst), 2, "both hops should go through proxy");
   assert_eq!(origin_b_seen_pauth.lock().unwrap().as_slice(), &[None], "proxy-authorization must be stripped on cross-host redirect");
 
-  let ssrf_err = http.request(&origin_a_srv.url_for("/start"), RequestConfig::new().block_private_ips(true).proxy(proxy_cfg)).await.unwrap_err();
-  assert_eq!(ssrf_err.code(), Some(HttpErrorCode::ConfigError));
-  assert!(ssrf_err.message().starts_with(SSRF_BLOCKED_PREFIX));
+  assert_ssrf_blocked(&http.request(&origin_a_srv.url_for("/start"), RequestConfig::new().block_private_ips(true).proxy(proxy_cfg)).await.unwrap_err());
   assert_eq!(proxy_hits.load(Ordering::SeqCst), 2, "SSRF-blocked request must not touch proxy");
 }
 
@@ -420,15 +419,7 @@ mod https_connect_tests {
     })
     .await;
 
-    let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
-    let ctx = Context::new();
-    let http = Http::register_with(
-      &ctx,
-      HttpConfig::default().with_proxy(ProxyConfig::https(format!("http://proxyuser:secret-concurrent-pass@127.0.0.1:{}", proxy_srv.port()))),
-      Arc::new(Fs::new()),
-      transport,
-    )
-    .unwrap();
+    let (ctx, http) = single_worker_http(HttpConfig::default().with_proxy(ProxyConfig::https(format!("http://proxyuser:secret-concurrent-pass@127.0.0.1:{}", proxy_srv.port()))));
 
     let stall_req = http.request("https://stall-target.invalid:8443/slow", RequestConfig::new().connect_timeout(120).headers_timeout(120));
     let deny_req = http.request("https://deny-target.invalid:8443/denied", RequestConfig::new().headers_timeout(5_000));
@@ -735,16 +726,11 @@ async fn direct_http_stale_socket_does_not_retry_non_idempotent_methods() {
 
   for method in ["POST", "PATCH"] {
     hits.store(0, Ordering::SeqCst);
-    let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
-    let ctx = Context::new();
-    let http = Http::register_with(&ctx, HttpConfig::default(), Arc::new(Fs::new()), transport).unwrap();
+    let (_ctx, http) = single_worker_http(HttpConfig::default());
 
-    // Seed pool with GET.
-    let seed = http.get(srv.url_for("/seed")).send().await.unwrap().text().await.unwrap();
-    assert_eq!(seed, "ok");
+    assert_eq!(get_text(&http, &srv.url_for("/seed")).await, "ok");
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-    // Next request uses stale pooled socket and must fail immediately without replaying.
     let err = http.request_builder(method, srv.url_for("/mutate")).body("side-effect").send().await.unwrap_err();
     assert_eq!(err.code(), Some(HttpErrorCode::NetworkError), "{method} must fail with NetworkError on stale disconnect");
     assert_eq!(hits.load(Ordering::SeqCst), 1, "{method} must not replay onto a fresh connection");
@@ -753,14 +739,13 @@ async fn direct_http_stale_socket_does_not_retry_non_idempotent_methods() {
 
 #[tokio::test]
 async fn direct_http_stale_socket_retries_all_rfc9110_idempotent_methods() {
-  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let _tls_guard = tls_cache_read_guard().await;
   let srv = spawn_raw_server(move |mut sock| async move {
     let mut leftover = Vec::new();
     let Some((req_line, _headers, _body)) = read_http_request(&mut sock, &mut leftover).await else {
       return;
     };
-    let is_head = req_line.starts_with("HEAD ");
-    let resp = if is_head { "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n".to_owned() } else { "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_owned() };
+    let resp = if req_line.starts_with("HEAD ") { "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n" } else { "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok" };
     let _ = sock.write_all(resp.as_bytes()).await;
     let _ = sock.flush().await;
     let mut peek = [0u8; 1];
@@ -768,9 +753,7 @@ async fn direct_http_stale_socket_retries_all_rfc9110_idempotent_methods() {
   })
   .await;
 
-  let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
-  let ctx = Context::new();
-  let http = Http::register_with(&ctx, HttpConfig::default(), Arc::new(Fs::new()), transport).unwrap();
+  let (_ctx, http) = single_worker_http(HttpConfig::default());
 
   // Seed pool.
   assert_eq!(http.get(srv.url_for("/seed")).send().await.unwrap().status, 200);
@@ -1210,9 +1193,7 @@ async fn direct_and_proxy_http_strictly_reject_malformed_headers_and_framing() {
   })
   .await;
 
-  let direct_ctx = Context::new();
-  let direct_transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
-  let direct_http = Http::register_with(&direct_ctx, HttpConfig::default(), Arc::new(Fs::new()), direct_transport).unwrap();
+  let (_direct_ctx, direct_http) = single_worker_http(HttpConfig::default());
   let (_proxy_ctx, proxy_http) = single_worker_proxy_http(srv.port());
 
   for (mode, http, base) in [("direct", &direct_http, srv.url()), ("proxy", &proxy_http, "http://example.test".to_owned())] {
@@ -1481,23 +1462,21 @@ async fn proxy_ssrf_blocks_loopback_private_and_blocked_proxy_hosts() {
   let http = Http::register_with(&ctx, http_cfg, Arc::new(Fs::new()), transport).unwrap();
 
   for proxy_url in [proxy_srv.url(), "http://10.0.0.1:8080".to_owned(), "http://localhost:8080".to_owned(), "http://private-proxy.example:8080".to_owned()] {
-    let err = http
-      .request("http://target.example/check", RequestConfig::new().block_private_ips(true).proxy(ProxyConfig::all(proxy_url.clone())))
-      .await
-      .expect_err(&format!("HTTP request via blocked proxy {proxy_url} must fail"));
-    assert_eq!(err.code(), Some(HttpErrorCode::ConfigError), "proxy {proxy_url} error: {err}");
-    assert!(err.to_string().contains(SSRF_BLOCKED_PREFIX), "proxy {proxy_url} error: {err}");
+    assert_ssrf_blocked(
+      &http
+        .request("http://target.example/check", RequestConfig::new().block_private_ips(true).proxy(ProxyConfig::all(proxy_url.clone())))
+        .await
+        .expect_err(&format!("HTTP request via blocked proxy {proxy_url} must fail")),
+    );
   }
 
   #[cfg(feature = "tls")]
-  {
-    let err = http
+  assert_ssrf_blocked(
+    &http
       .request("https://target.example/check", RequestConfig::new().block_private_ips(true).proxy(ProxyConfig::all(proxy_srv.url())))
       .await
-      .expect_err("HTTPS CONNECT request via loopback proxy must fail when allow_loopback is false");
-    assert_eq!(err.code(), Some(HttpErrorCode::ConfigError), "HTTPS proxy error: {err}");
-    assert!(err.to_string().contains(SSRF_BLOCKED_PREFIX), "HTTPS proxy error: {err}");
-  }
+      .expect_err("HTTPS CONNECT request via loopback proxy must fail when allow_loopback is false"),
+  );
 
   assert_eq!(proxy_srv.accepted_conns(), 0, "blocked proxy must never be dialed");
   ctx.fiber().dispose().await.unwrap();
@@ -1561,44 +1540,24 @@ fn proxy_no_proxy_env_loading_debug_and_serde_defaults() {
 fn proxy_no_proxy_matching_rules_and_validation() {
   let base = ProxyConfig::all("http://proxy.local:8080");
 
-  // Wildcard `*` bypasses everything.
-  let star = base.clone().with_no_proxy("*");
-  assert!(star.resolve_for(&Url::parse("http://anything.example/").unwrap()).unwrap().is_none());
-  assert!(star.resolve_for(&Url::parse("https://1.2.3.4:8443/").unwrap()).unwrap().is_none());
+  assert_no_proxy(&base.clone().with_no_proxy("*"), &["http://anything.example/", "https://1.2.3.4:8443/"], &[]);
 
-  // Domain suffixes (label-boundary safe, ASCII case-insensitive), exact hosts, empty entries, and ports.
   let dom = base.clone().with_no_proxy(" , example.com , .corp.test , api.port.test:8443 , exact.local:80 , ");
-  assert!(dom.resolve_for(&Url::parse("http://example.com/").unwrap()).unwrap().is_none());
-  assert!(dom.resolve_for(&Url::parse("https://API.EXAMPLE.COM/v1").unwrap()).unwrap().is_none());
-  assert!(dom.resolve_for(&Url::parse("http://a.b.corp.test/").unwrap()).unwrap().is_none());
-  assert!(dom.resolve_for(&Url::parse("http://corp.test/").unwrap()).unwrap().is_none());
-  assert!(dom.resolve_for(&Url::parse("http://badexample.com/").unwrap()).unwrap().is_some(), "must enforce label boundary");
-  assert!(dom.resolve_for(&Url::parse("http://notcorp.test/").unwrap()).unwrap().is_some(), "must enforce label boundary");
-  assert!(dom.resolve_for(&Url::parse("https://api.port.test:8443/").unwrap()).unwrap().is_none());
-  assert!(dom.resolve_for(&Url::parse("https://sub.api.port.test:8443/").unwrap()).unwrap().is_none());
-  assert!(dom.resolve_for(&Url::parse("https://api.port.test:443/").unwrap()).unwrap().is_some());
-  assert!(dom.resolve_for(&Url::parse("http://exact.local/").unwrap()).unwrap().is_none(), "default port 80 matches :80");
-  assert!(dom.resolve_for(&Url::parse("http://exact.local:8080/").unwrap()).unwrap().is_some());
+  assert_no_proxy(
+    &dom,
+    &["http://example.com/", "https://API.EXAMPLE.COM/v1", "http://a.b.corp.test/", "http://corp.test/", "https://api.port.test:8443/", "https://sub.api.port.test:8443/", "http://exact.local/"],
+    &["http://badexample.com/", "http://notcorp.test/", "https://api.port.test:443/", "http://exact.local:8080/"],
+  );
 
-  // IPv4, IPv6 (bracketed and unbracketed), optional ports, and CIDR blocks.
   let net = base.clone().with_no_proxy("127.0.0.1, 192.168.1.5:9000, 10.0.0.0/8, ::1, [2001:db8::1]:8443, fe80::/10");
-  assert!(net.resolve_for(&Url::parse("http://127.0.0.1:1234/").unwrap()).unwrap().is_none());
-  assert!(net.resolve_for(&Url::parse("http://192.168.1.5:9000/").unwrap()).unwrap().is_none());
-  assert!(net.resolve_for(&Url::parse("http://192.168.1.5:9001/").unwrap()).unwrap().is_some());
-  assert!(net.resolve_for(&Url::parse("http://10.25.30.40/").unwrap()).unwrap().is_none());
-  assert!(net.resolve_for(&Url::parse("http://11.0.0.1/").unwrap()).unwrap().is_some());
-  assert!(net.resolve_for(&Url::parse("http://[::1]:8080/").unwrap()).unwrap().is_none());
-  assert!(net.resolve_for(&Url::parse("https://[2001:db8::1]:8443/").unwrap()).unwrap().is_none());
-  assert!(net.resolve_for(&Url::parse("https://[2001:db8::1]:443/").unwrap()).unwrap().is_some());
-  assert!(net.resolve_for(&Url::parse("http://[fe80::1234]/").unwrap()).unwrap().is_none());
-  assert!(net.resolve_for(&Url::parse("http://[2001:4860:4860::8888]/").unwrap()).unwrap().is_some());
+  assert_no_proxy(
+    &net,
+    &["http://127.0.0.1:1234/", "http://192.168.1.5:9000/", "http://10.25.30.40/", "http://[::1]:8080/", "https://[2001:db8::1]:8443/", "http://[fe80::1234]/"],
+    &["http://192.168.1.5:9001/", "http://11.0.0.1/", "https://[2001:db8::1]:443/", "http://[2001:4860:4860::8888]/"],
+  );
 
-  // CIDR /0 matches all addresses of the same family.
-  let all_v4 = base.clone().with_no_proxy("0.0.0.0/0");
-  assert!(all_v4.resolve_for(&Url::parse("http://93.184.216.34/").unwrap()).unwrap().is_none());
-  assert!(all_v4.resolve_for(&Url::parse("http://[::1]/").unwrap()).unwrap().is_some());
+  assert_no_proxy(&base.clone().with_no_proxy("0.0.0.0/0"), &["http://93.184.216.34/"], &["http://[::1]/"]);
 
-  // Validation accepts valid rules and rejects invalid CIDRs and ports.
   assert!(validate_http_config(&HttpConfig::default().with_proxy(net)).is_ok());
   assert!(validate_http_config(&HttpConfig::default().with_proxy(base.clone().with_no_proxy(" , , "))).is_ok());
   for bad in ["10.0.0.0/33", "::1/129", "10.0.0.0/abc", "notanip/24", "example.com:0", "example.com:99999", "example.com:abc", "[::1", "[::1]:0", ":8080", "."] {
@@ -1611,37 +1570,23 @@ fn proxy_no_proxy_matching_rules_and_validation() {
 fn proxy_no_proxy_normalizes_ipv4_mapped_ipv6_and_cidr_boundaries() {
   let base = ProxyConfig::all("http://proxy.local:8080");
 
-  // IPv4 exact IP and CIDR rules match IPv4-mapped IPv6 targets (and vice versa).
-  let v4_rules = base.clone().with_no_proxy("127.0.0.1, 10.0.0.0/8, 192.168.1.5:9000");
-  assert!(v4_rules.resolve_for(&Url::parse("http://[::ffff:127.0.0.1]:8080/").unwrap()).unwrap().is_none());
-  assert!(v4_rules.resolve_for(&Url::parse("http://[::ffff:10.1.2.3]/").unwrap()).unwrap().is_none());
-  assert!(v4_rules.resolve_for(&Url::parse("http://[::ffff:11.0.0.1]/").unwrap()).unwrap().is_some());
-  assert!(v4_rules.resolve_for(&Url::parse("http://[::ffff:192.168.1.5]:9000/").unwrap()).unwrap().is_none());
-  assert!(v4_rules.resolve_for(&Url::parse("http://[::ffff:192.168.1.5]:9001/").unwrap()).unwrap().is_some());
-
-  // IPv4-mapped IPv6 rules normalize to IPv4 and match plain IPv4 targets.
-  let mapped_rules = base.clone().with_no_proxy("::ffff:10.0.0.0/104, [::ffff:192.168.1.5]:9000");
-  assert!(mapped_rules.resolve_for(&Url::parse("http://10.42.0.1/").unwrap()).unwrap().is_none());
-  assert!(mapped_rules.resolve_for(&Url::parse("http://[::ffff:10.42.0.1]/").unwrap()).unwrap().is_none());
-  assert!(mapped_rules.resolve_for(&Url::parse("http://11.0.0.1/").unwrap()).unwrap().is_some());
-  assert!(mapped_rules.resolve_for(&Url::parse("http://192.168.1.5:9000/").unwrap()).unwrap().is_none());
-  assert!(mapped_rules.resolve_for(&Url::parse("http://192.168.1.5:9001/").unwrap()).unwrap().is_some());
-
-  // CIDR /0, /32, and /128 boundary checks.
-  let boundaries = base.clone().with_no_proxy("10.0.0.1/32, 2001:db8::1/128");
-  assert!(boundaries.resolve_for(&Url::parse("http://10.0.0.1/").unwrap()).unwrap().is_none());
-  assert!(boundaries.resolve_for(&Url::parse("http://[::ffff:10.0.0.1]/").unwrap()).unwrap().is_none());
-  assert!(boundaries.resolve_for(&Url::parse("http://10.0.0.2/").unwrap()).unwrap().is_some());
-  assert!(boundaries.resolve_for(&Url::parse("http://[2001:db8::1]/").unwrap()).unwrap().is_none());
-  assert!(boundaries.resolve_for(&Url::parse("http://[2001:db8::2]/").unwrap()).unwrap().is_some());
-
-  let all_v4 = base.clone().with_no_proxy("0.0.0.0/0");
-  assert!(all_v4.resolve_for(&Url::parse("http://[::ffff:93.184.216.34]/").unwrap()).unwrap().is_none());
-  assert!(all_v4.resolve_for(&Url::parse("http://[::1]/").unwrap()).unwrap().is_some());
-
-  let all_v6 = base.clone().with_no_proxy("::/0");
-  assert!(all_v6.resolve_for(&Url::parse("http://[::1]/").unwrap()).unwrap().is_none());
-  assert!(all_v6.resolve_for(&Url::parse("http://10.0.0.1/").unwrap()).unwrap().is_some());
+  assert_no_proxy(
+    &base.clone().with_no_proxy("127.0.0.1, 10.0.0.0/8, 192.168.1.5:9000"),
+    &["http://[::ffff:127.0.0.1]:8080/", "http://[::ffff:10.1.2.3]/", "http://[::ffff:192.168.1.5]:9000/"],
+    &["http://[::ffff:11.0.0.1]/", "http://[::ffff:192.168.1.5]:9001/"],
+  );
+  assert_no_proxy(
+    &base.clone().with_no_proxy("::ffff:10.0.0.0/104, [::ffff:192.168.1.5]:9000"),
+    &["http://10.42.0.1/", "http://[::ffff:10.42.0.1]/", "http://192.168.1.5:9000/"],
+    &["http://11.0.0.1/", "http://192.168.1.5:9001/"],
+  );
+  assert_no_proxy(
+    &base.clone().with_no_proxy("10.0.0.1/32, 2001:db8::1/128"),
+    &["http://10.0.0.1/", "http://[::ffff:10.0.0.1]/", "http://[2001:db8::1]/"],
+    &["http://10.0.0.2/", "http://[2001:db8::2]/"],
+  );
+  assert_no_proxy(&base.clone().with_no_proxy("0.0.0.0/0"), &["http://[::ffff:93.184.216.34]/"], &["http://[::1]/"]);
+  assert_no_proxy(&base.clone().with_no_proxy("::/0"), &["http://[::1]/"], &["http://10.0.0.1/"]);
 }
 
 #[tokio::test]

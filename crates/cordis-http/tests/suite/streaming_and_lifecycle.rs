@@ -3,12 +3,11 @@ mod abort_lifecycle {
   use std::sync::atomic::{AtomicUsize, Ordering};
   use std::time::Duration;
 
-  use cordis_core::Context;
-  use cordis_http::{AbortController, Http, HttpConfig, HttpErrorCode, RequestConfig, RetryConfig};
+  use cordis_http::{AbortController, HttpConfig, HttpErrorCode, RequestConfig, RetryConfig};
   use futures_util::{FutureExt, StreamExt};
   use tokio::io::AsyncWriteExt;
 
-  use crate::common::{read_http_request_head, spawn_raw_server, tls_cache_read_guard};
+  use crate::common::{http_default, read_http_request_head, spawn_raw_server, tls_cache_read_guard};
 
   #[tokio::test]
   async fn repeated_http_requests_with_shared_signal_leave_zero_listeners() {
@@ -54,63 +53,40 @@ mod abort_lifecycle {
     })
     .await;
 
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+    let (_ctx, http) = http_default();
     let shared_ctrl = AbortController::new();
     let shared_sig = shared_ctrl.signal();
 
     // 1. Repeated requests WITHOUT config.timeout reuse the caller signal directly (0 listeners).
     for _ in 0..20 {
-      let resp = http.request(&server.url_for("/ok"), RequestConfig { signal: Some(shared_sig.clone()), ..RequestConfig::default() }).await.unwrap();
+      let resp = http.request(&server.url_for("/ok"), RequestConfig::new().signal(shared_sig.clone())).await.unwrap();
       assert_eq!(resp.text().await.unwrap(), "ok");
       assert_eq!(shared_sig.listener_count(), 0);
     }
 
     // 2. Repeated requests WITH config.timeout register a scoped listener and clean up immediately.
     for _ in 0..20 {
-      let resp = http
-        .request(&server.url_for("/ok"), RequestConfig { signal: Some(shared_sig.clone()), config: HttpConfig { timeout: Some(5_000), ..HttpConfig::default() }, ..RequestConfig::default() })
-        .await
-        .unwrap();
+      let resp = http.request(&server.url_for("/ok"), RequestConfig::new().signal(shared_sig.clone()).timeout(5_000)).await.unwrap();
       assert_eq!(resp.text().await.unwrap(), "ok");
       assert_eq!(shared_sig.listener_count(), 0);
     }
 
     // 3. Retried requests (503 -> 503 -> 200) with config.timeout leave 0 lingering listeners.
-    let retry_resp = http
-      .request(
-        &server.url_for("/retry"),
-        RequestConfig {
-          signal: Some(shared_sig.clone()),
-          config: HttpConfig {
-            timeout: Some(5_000),
-            retry: Some(RetryConfig { max_retries: Some(3), delay: Some(1), max_delay: Some(5), backoff_factor: Some(1.0), jitter: Some(false), ..RetryConfig::default() }),
-            ..HttpConfig::default()
-          },
-          ..RequestConfig::default()
-        },
-      )
-      .await
-      .unwrap();
+    let retry_cfg = RetryConfig { max_retries: Some(3), delay: Some(1), max_delay: Some(5), backoff_factor: Some(1.0), jitter: Some(false), ..RetryConfig::default() };
+    let retry_resp = http.request(&server.url_for("/retry"), RequestConfig::new().signal(shared_sig.clone()).timeout(5_000).retry(retry_cfg)).await.unwrap();
     assert_eq!(retry_resp.text().await.unwrap(), "recovered");
     assert_eq!(retry_hits.load(Ordering::SeqCst), 3);
     assert_eq!(shared_sig.listener_count(), 0);
 
     // 4. Streaming body with config.timeout holds the subscription until stream completion.
-    let stream_resp = http
-      .request(&server.url_for("/stream"), RequestConfig { signal: Some(shared_sig.clone()), config: HttpConfig { timeout: Some(5_000), ..HttpConfig::default() }, ..RequestConfig::default() })
-      .await
-      .unwrap();
+    let stream_resp = http.request(&server.url_for("/stream"), RequestConfig::new().signal(shared_sig.clone()).timeout(5_000)).await.unwrap();
     assert_eq!(shared_sig.listener_count(), 1);
     let body = stream_resp.text().await.unwrap();
     assert_eq!(body, "part1part2");
     assert_eq!(shared_sig.listener_count(), 0);
 
     // 5. Streaming body dropped/cancelled early unregisters immediately.
-    let dropped_resp = http
-      .request(&server.url_for("/stream"), RequestConfig { signal: Some(shared_sig.clone()), config: HttpConfig { timeout: Some(5_000), ..HttpConfig::default() }, ..RequestConfig::default() })
-      .await
-      .unwrap();
+    let dropped_resp = http.request(&server.url_for("/stream"), RequestConfig::new().signal(shared_sig.clone()).timeout(5_000)).await.unwrap();
     assert_eq!(shared_sig.listener_count(), 1);
     dropped_resp.cancel();
     assert_eq!(shared_sig.listener_count(), 0);
@@ -130,8 +106,7 @@ mod abort_lifecycle {
     })
     .await;
 
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+    let (_ctx, http) = http_default();
 
     for timeout in [None, Some(10_000)] {
       let ctrl = AbortController::new();
@@ -165,12 +140,12 @@ mod buffered_fast_path {
   use std::sync::atomic::{AtomicUsize, Ordering};
   use std::time::Duration;
 
-  use cordis_core::{Context, EventOptions};
-  use cordis_http::{AbortController, HeaderPatch, Http, HttpConfig, HttpErrorCode, HttpFetchEvent, HttpResponse, RedirectMode, RequestConfig};
+  use cordis_core::EventOptions;
+  use cordis_http::{AbortController, HeaderPatch, HttpConfig, HttpErrorCode, HttpFetchEvent, HttpResponse, RedirectMode, RequestConfig};
   use tokio::io::AsyncWriteExt;
   use tokio::sync::Notify;
 
-  use crate::common::{read_http_request_head, spawn_raw_server, tls_cache_read_guard};
+  use crate::common::{http_client, http_with_base, read_http_request_head, spawn_raw_server, tls_cache_read_guard};
 
   #[tokio::test]
   async fn inline_buffered_fast_path_handles_empty_small_boundary_timeout_abort_and_limits() {
@@ -249,8 +224,7 @@ mod buffered_fast_path {
     })
     .await;
 
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig { base_url: Some(server.url()), ..HttpConfig::default() }).unwrap();
+    let (_ctx, http) = http_with_base(server.url());
 
     // 1. Empty responses (204, Content-Length: 0, HEAD)
     let r204 = http.request("/empty-204", RequestConfig::new()).await.unwrap();
@@ -342,8 +316,7 @@ mod buffered_fast_path {
     })
     .await;
 
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig { base_url: Some(server.url()), headers: HeaderPatch::new().set("X-Client-Default", "preserved"), ..HttpConfig::default() }).unwrap();
+    let (ctx, http) = http_client(HttpConfig { base_url: Some(server.url()), headers: HeaderPatch::new().set("X-Client-Default", "preserved"), ..HttpConfig::default() });
 
     // 1. Without external http/fetch listeners: fast path preserves default headers and skips hook wrapper
     let body = http.get("/echo").send().await.unwrap().text().await.unwrap();
@@ -403,13 +376,12 @@ mod deadlines_and_streaming {
   use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
   use std::time::Duration;
 
-  use cordis_core::Context;
-  use cordis_http::{AbortController, Http, HttpConfig, HttpErrorCode, RequestConfig, RetryConfig};
+  use cordis_http::{AbortController, HttpConfig, HttpErrorCode, RequestConfig, RetryConfig};
   use futures_util::StreamExt;
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
   use tokio::sync::{Notify, oneshot};
 
-  use crate::common::{read_http_request_head, spawn_raw_server, tls_cache_read_guard};
+  use crate::common::{http_client, http_default, read_http_request_head, spawn_raw_server, tls_cache_read_guard};
 
   fn request_path(head: &str) -> &str {
     head.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/")
@@ -457,8 +429,7 @@ mod deadlines_and_streaming {
     })
     .await;
 
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+    let (_ctx, http) = http_default();
 
     // 1. Redirect chain stalls on hop 3; overall deadline must fire across hops.
     let err = tokio::time::timeout(Duration::from_secs(5), http.request(&server.url_for("/hop1"), RequestConfig::new().timeout(160))).await.expect("overall redirect timeout hung").unwrap_err();
@@ -474,10 +445,7 @@ mod deadlines_and_streaming {
     // 3. Guard drop cleanly cancels the deadline timer and unregisters the caller listener.
     let ctrl = AbortController::new();
     let sig = ctrl.signal();
-    let resp = http
-      .request(&server.url_for("/fast-stream"), RequestConfig { signal: Some(sig.clone()), config: HttpConfig { timeout: Some(80), ..HttpConfig::default() }, ..RequestConfig::default() })
-      .await
-      .unwrap();
+    let resp = http.request(&server.url_for("/fast-stream"), RequestConfig::new().signal(sig.clone()).timeout(80)).await.unwrap();
     assert_eq!(sig.listener_count(), 1);
     resp.cancel();
     assert_eq!(sig.listener_count(), 0);
@@ -516,8 +484,7 @@ mod deadlines_and_streaming {
     })
     .await;
 
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+    let (_ctx, http) = http_default();
 
     let (chunks_read, final_err) = tokio::time::timeout(Duration::from_secs(5), async {
       let resp = http.request(&server.url_for("/drip"), RequestConfig::new().body_timeout(150)).await.unwrap();
@@ -579,8 +546,7 @@ mod deadlines_and_streaming {
     })
     .await;
 
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+    let (_ctx, http) = http_default();
 
     let resp = http.request(&server.url_for("/hold"), RequestConfig::new()).await.unwrap();
     assert_eq!(resp.status, 200);
@@ -621,17 +587,12 @@ mod deadlines_and_streaming {
     })
     .await;
 
-    let ctx = Context::new();
-    let http = Http::register(
-      &ctx,
-      HttpConfig {
-        timeout: Some(500),
-        allow_loopback: Some(true),
-        retry: Some(RetryConfig { max_retries: Some(1), delay: Some(10), max_delay: Some(60), backoff_factor: Some(1.0), jitter: Some(false), ..RetryConfig::default() }),
-        ..HttpConfig::default()
-      },
-    )
-    .unwrap();
+    let (_ctx, http) = http_client(HttpConfig {
+      timeout: Some(500),
+      allow_loopback: Some(true),
+      retry: Some(RetryConfig { max_retries: Some(1), delay: Some(10), max_delay: Some(60), backoff_factor: Some(1.0), jitter: Some(false), ..RetryConfig::default() }),
+      ..HttpConfig::default()
+    });
 
     for path in ["/huge-secs", "/u64-max", "/far-future", "/zero", "/past-date"] {
       let resp = tokio::time::timeout(Duration::from_secs(5), http.get(server.url_for(path)).send()).await.expect("retry request hung past timeout").expect("clamped retry should succeed");
@@ -666,17 +627,12 @@ mod deadlines_and_streaming {
     })
     .await;
 
-    let ctx = Context::new();
-    let http = Http::register(
-      &ctx,
-      HttpConfig {
-        timeout: Some(150),
-        allow_loopback: Some(true),
-        retry: Some(RetryConfig { max_retries: Some(3), delay: Some(120), max_delay: Some(2_000), backoff_factor: Some(1.0), jitter: Some(false), ..RetryConfig::default() }),
-        ..HttpConfig::default()
-      },
-    )
-    .unwrap();
+    let (_ctx, http) = http_client(HttpConfig {
+      timeout: Some(150),
+      allow_loopback: Some(true),
+      retry: Some(RetryConfig { max_retries: Some(3), delay: Some(120), max_delay: Some(2_000), backoff_factor: Some(1.0), jitter: Some(false), ..RetryConfig::default() }),
+      ..HttpConfig::default()
+    });
 
     let err = tokio::time::timeout(Duration::from_secs(5), http.get(server.url_for("/always-503")).send()).await.expect("overall retry deadline hung").unwrap_err();
     assert_eq!(err.code(), Some(HttpErrorCode::Timeout));
@@ -735,8 +691,7 @@ mod deadlines_and_streaming {
       })
       .await;
 
-      let ctx = Context::new();
-      let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+      let (_ctx, http) = http_default();
 
       // Verify concurrent async task makes progress while large-chunk decompression runs.
       let ticks = Arc::new(AtomicUsize::new(0));
@@ -780,13 +735,12 @@ mod errors_and_timeouts {
   use std::sync::atomic::{AtomicUsize, Ordering};
   use std::time::Duration;
 
-  use cordis_core::Context;
-  use cordis_http::{Http, HttpConfig, HttpErrorCode, HttpFetchEvent, RedirectMode, RequestConfig, ResponseType, RetryConfig};
+  use cordis_http::{HttpConfig, HttpErrorCode, HttpFetchEvent, RedirectMode, RequestConfig, ResponseType, RetryConfig};
   use futures_util::StreamExt;
   use tokio::io::AsyncWriteExt;
   use tokio::sync::Notify;
 
-  use crate::common::{read_http_request_head, spawn_http_server, spawn_raw_server, tls_cache_read_guard};
+  use crate::common::{http_client, http_default, read_http_request_head, spawn_http_server, spawn_raw_server, tls_cache_read_guard};
 
   #[tokio::test]
   async fn deterministic_config_decode_and_redirect_errors_perform_zero_retries() {
@@ -808,8 +762,7 @@ mod errors_and_timeouts {
     })
     .await;
 
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+    let (ctx, http) = http_default();
     let retry_cfg = RetryConfig { max_retries: Some(3), delay: Some(10), backoff_factor: Some(1.0), max_delay: Some(50), jitter: None, status_codes: None, methods: None };
 
     // Count `http/fetch` invocations to verify 0 retries at the transport boundary.
@@ -888,8 +841,7 @@ mod errors_and_timeouts {
     })
     .await;
 
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+    let (_ctx, http) = http_default();
 
     // Direct request HttpResponse.url must strip embedded URL credentials
     let direct_url_with_creds = server.url().replace("http://", "http://alice:direct_secret@") + "/ok";
@@ -972,8 +924,7 @@ mod errors_and_timeouts {
     })
     .await;
 
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+    let (_ctx, http) = http_default();
 
     // 1. Stalled body triggers HttpErrorCode::Timeout on .text()
     let err = tokio::time::timeout(Duration::from_secs(5), async {
@@ -1060,8 +1011,7 @@ mod errors_and_timeouts {
     })
     .await;
 
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+    let (_ctx, http) = http_default();
 
     // 1. Stalled response headers trigger HttpErrorCode::Timeout within headers_timeout
     let err = tokio::time::timeout(Duration::from_secs(5), http.request(&server.url_for("/stall-headers"), RequestConfig::new().connect_timeout(1000).headers_timeout(80)))
@@ -1112,37 +1062,21 @@ mod errors_and_timeouts {
     })
     .await;
 
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+    let (ctx, http) = http_default();
     let https_url = format!("https://127.0.0.1:{}/stall-tls", stalled_tls.port());
 
-    // 1. Short connect_timeout (80ms) must fire even when total timeout (5000ms) is much longer.
-    let start = Instant::now();
-    let err = tokio::time::timeout(Duration::from_secs(3), http.request(&https_url, RequestConfig::new().connect_timeout(80).timeout(5_000)))
-      .await
-      .expect("connect_timeout must fire well before total timeout")
-      .unwrap_err();
-    assert_eq!(err.code(), Some(HttpErrorCode::Timeout));
-    assert_eq!(err.timeout_ms(), Some(80));
-    assert!(start.elapsed() < Duration::from_secs(2), "expected failure near 80ms connect_timeout, elapsed={:?}", start.elapsed());
-
-    // 2. Short connect_timeout (80ms) must fire even when explicit headers_timeout (5000ms) is much longer.
-    let start_hdr = Instant::now();
-    let err_hdr = tokio::time::timeout(Duration::from_secs(3), http.request(&https_url, RequestConfig::new().connect_timeout(80).headers_timeout(5_000)))
-      .await
-      .expect("connect_timeout must fire well before headers_timeout")
-      .unwrap_err();
-    assert_eq!(err_hdr.code(), Some(HttpErrorCode::Timeout));
-    assert_eq!(err_hdr.timeout_ms(), Some(80));
-    assert!(start_hdr.elapsed() < Duration::from_secs(2), "expected failure near 80ms connect_timeout, elapsed={:?}", start_hdr.elapsed());
-
-    // 3. When connect_timeout is unset, stalled connect falls back to total timeout / headers_timeout.
-    let start_fb = Instant::now();
-    let err_fb =
-      tokio::time::timeout(Duration::from_secs(3), http.request(&https_url, RequestConfig::new().timeout(80))).await.expect("fallback timeout must fire when connect_timeout is unset").unwrap_err();
-    assert_eq!(err_fb.code(), Some(HttpErrorCode::Timeout));
-    assert_eq!(err_fb.timeout_ms(), Some(80));
-    assert!(start_fb.elapsed() < Duration::from_secs(2), "expected fallback failure near 80ms, elapsed={:?}", start_fb.elapsed());
+    // 1. Short connect_timeout vs total timeout, 2. vs headers_timeout, 3. fallback when connect_timeout is unset.
+    for (label, cfg) in [
+      ("connect_timeout before total timeout", RequestConfig::new().connect_timeout(80).timeout(5_000)),
+      ("connect_timeout before headers_timeout", RequestConfig::new().connect_timeout(80).headers_timeout(5_000)),
+      ("fallback timeout when connect_timeout unset", RequestConfig::new().timeout(80)),
+    ] {
+      let start = Instant::now();
+      let err = tokio::time::timeout(Duration::from_secs(3), http.request(&https_url, cfg)).await.expect(label).unwrap_err();
+      assert_eq!(err.code(), Some(HttpErrorCode::Timeout), "{label}");
+      assert_eq!(err.timeout_ms(), Some(80), "{label}");
+      assert!(start.elapsed() < Duration::from_secs(2), "{label}: elapsed={:?}", start.elapsed());
+    }
 
     ctx.fiber().dispose().await.unwrap();
   }
@@ -1161,8 +1095,7 @@ mod errors_and_timeouts {
     })
     .await;
 
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig { redirect: Some(RedirectMode::Manual), max_redirects: Some(2), ..HttpConfig::default() }).unwrap();
+    let (_ctx, http) = http_client(HttpConfig { redirect: Some(RedirectMode::Manual), max_redirects: Some(2), ..HttpConfig::default() });
 
     // 1. RequestConfig::new() inherits HttpConfig::redirect = Manual
     let manual_resp = http.request(&server.url_for("/hop0"), RequestConfig::new()).await.unwrap();
@@ -1234,8 +1167,7 @@ mod errors_and_timeouts {
 
     let origin_addr = origin_server.addr();
 
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+    let (ctx, http) = http_default();
 
     // Register a passthrough `HttpFetchEvent` cascade listener so requests take the
     // `http/fetch` cascade redirect loop rather than the direct-bypass fast path.
@@ -1287,14 +1219,14 @@ mod protocols_and_streaming {
   use cordis_fs::Fs;
   use cordis_fs::memory::{MemoryFs, MemoryTree};
   use cordis_http::{
-    DecodedValue, FetchInit, HeaderPatch, Http, HttpConfig, HttpError, HttpErrorCode, HttpErrorMeta, HttpFetchEvent, HttpResponse, IpClass, NtexHttpTransport, RedirectAction, RedirectMode,
-    RequestBody, RequestConfig, ResolvedProxy, ResponseType, RetryConfig, classify_ip, decode_percent_strict, from_postcard_bytes, handle_data_url, to_postcard_bytes, validate_http_config,
+    DecodedValue, HeaderPatch, Http, HttpConfig, HttpError, HttpErrorCode, HttpErrorMeta, HttpFetchEvent, HttpResponse, IpClass, NtexHttpTransport, RedirectAction, RedirectMode, RequestBody,
+    RequestConfig, ResolvedProxy, ResponseType, RetryConfig, classify_ip, decode_percent_strict, from_postcard_bytes, handle_data_url, to_postcard_bytes, validate_http_config,
   };
   use futures_util::stream::{self, StreamExt};
   use tokio::io::AsyncWriteExt;
   use url::Url;
 
-  use crate::common::{GatedReadFs, read_chunked_wire_step, read_http_head, spawn_http_server, spawn_raw_server, tls_cache_read_guard};
+  use crate::common::{GatedReadFs, http_default, http_with_base, make_fetch_init, read_chunked_wire_step, read_http_head, spawn_http_server, spawn_raw_server, tls_cache_read_guard};
 
   #[tokio::test]
   async fn data_url_and_file_url_protocols_via_cordis_fs() {
@@ -1336,8 +1268,7 @@ mod protocols_and_streaming {
   #[tokio::test]
   async fn custom_decoder_and_http_fetch_interceptor() {
     let _tls_guard = tls_cache_read_guard().await;
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+    let (ctx, http) = http_default();
 
     // Register custom http/fetch handler
     let _fetch_guard = ctx
@@ -1436,8 +1367,7 @@ mod protocols_and_streaming {
     })
     .await;
 
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+    let (_ctx, http) = http_default();
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, HttpError>>(4);
     tokio::spawn(async move {
@@ -1509,14 +1439,8 @@ mod protocols_and_streaming {
   #[tokio::test]
   async fn data_url_rejects_malformed_percent_escapes_and_invalid_utf8() {
     let _tls_guard = tls_cache_read_guard().await;
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
-    #[allow(clippy::field_reassign_with_default)]
-    let get_init = {
-      let mut init = FetchInit::default();
-      init.method = "GET".into();
-      init
-    };
+    let (ctx, http) = http_default();
+    let get_init = make_fetch_init(|i| i.method = "GET".into());
 
     for (raw, expected_msg) in [
       ("data:text/plain,bad%2", "invalid percent-encoding: malformed percent-encoding"),
@@ -1563,8 +1487,7 @@ mod protocols_and_streaming {
     .await;
     let addr = server.addr();
 
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig { base_url: Some(server.url()), ..Default::default() }).unwrap();
+    let (_ctx, http) = http_with_base(server.url());
 
     let seen_hops = Arc::new(AtomicUsize::new(0));
     let seen_clone = Arc::clone(&seen_hops);
@@ -1604,13 +1527,12 @@ mod protocols_and_streaming {
 mod sse {
   use std::sync::Arc;
 
-  use cordis_core::Context;
-  use cordis_http::{Http, HttpConfig, SseEvent};
+  use cordis_http::SseEvent;
   use futures_util::StreamExt;
   use tokio::io::AsyncWriteExt;
   use tokio::sync::Notify;
 
-  use crate::common::{read_http_request_head, spawn_raw_server, tls_cache_read_guard};
+  use crate::common::{http_with_base, read_http_request_head, spawn_raw_server, tls_cache_read_guard};
 
   async fn write_sse_chunks(socket: &mut tokio::net::TcpStream, chunks: &[&[u8]]) {
     for chunk in chunks {
@@ -1677,8 +1599,7 @@ mod sse {
     })
     .await;
 
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig { base_url: Some(srv.url()), ..Default::default() }).unwrap();
+    let (_ctx, http) = http_with_base(srv.url());
     let resp = http.get("/events").send().await.unwrap();
     let mut stream = resp.sse();
 
@@ -1720,8 +1641,7 @@ mod sse {
     })
     .await;
 
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig { base_url: Some(srv.url()), ..Default::default() }).unwrap();
+    let (_ctx, http) = http_with_base(srv.url());
     let resp = http.get("/byte-by-byte").send().await.unwrap();
     let mut stream = resp.sse_stream();
 
@@ -1745,7 +1665,7 @@ mod transport_async_close {
   use tokio::sync::Notify;
   use url::Url;
 
-  use crate::common::{spawn_http_server, tls_cache_read_guard, tls_cache_read_guard_blocking};
+  use crate::common::{http_default, spawn_http_server, tls_cache_read_guard, tls_cache_read_guard_blocking};
 
   struct AsyncYieldTransport {
     close_started: Arc<Notify>,
@@ -1825,8 +1745,7 @@ mod transport_async_close {
     let _tls_guard = tls_cache_read_guard().await;
     let server = spawn_http_server(|_| async { (200, vec![("Content-Type".into(), "text/plain".into())], b"ok".to_vec()) }).await;
 
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+    let (ctx, http) = http_default();
     let url = server.url_for("/ping");
 
     // Verify the transport serves a real request before fiber disposal.
@@ -1920,15 +1839,14 @@ mod decompression_parity {
   use std::sync::Arc;
   use std::time::Duration;
 
-  use cordis_core::Context;
-  use cordis_http::{DEFAULT_MAX_DECOMPRESSION_RATIO, Http, HttpConfig, HttpErrorCode, RequestConfig, from_postcard_bytes, to_postcard_bytes};
+  use cordis_http::{DEFAULT_MAX_DECOMPRESSION_RATIO, HttpConfig, HttpErrorCode, RequestConfig, from_postcard_bytes, to_postcard_bytes};
   use futures_util::StreamExt;
   use serde::Deserialize;
   use tokio::io::AsyncWriteExt;
   use tokio::sync::Notify;
 
   use crate::common::compression::{brotli_bytes, gzip_bytes, raw_deflate_bytes, zlib_bytes};
-  use crate::common::{read_http_request_head, spawn_http_server, spawn_raw_server, tls_cache_read_guard};
+  use crate::common::{http_default, read_http_request_head, spawn_http_server, spawn_raw_server, tls_cache_read_guard};
 
   #[derive(Debug, Deserialize, PartialEq, Eq)]
   struct Payload {
@@ -1995,8 +1913,7 @@ mod decompression_parity {
     })
     .await;
 
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+    let (_ctx, http) = http_default();
 
     // 1. gzip -> json(), Content-Encoding & Content-Length stripped
     let resp = http.request(&server.url_for("/gzip"), RequestConfig::new()).await.unwrap();
@@ -2076,8 +1993,7 @@ mod decompression_parity {
     })
     .await;
 
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+    let (_ctx, http) = http_default();
 
     // 1. auto_decompress = false preserves raw bytes and headers
     let resp = http.request(&server.url_for("/opt-out"), RequestConfig::new().auto_decompress(false)).await.unwrap();
@@ -2130,8 +2046,7 @@ mod decompression_parity {
     })
     .await;
 
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+    let (_ctx, http) = http_default();
 
     // 1. max_body_bytes cap fails fast in read_all()
     let resp = http.request(&server.url_for("/bomb"), RequestConfig::new().max_body_bytes(32 * 1024).max_decompression_ratio(0)).await.unwrap();
@@ -2186,8 +2101,7 @@ mod decompression_parity {
     })
     .await;
 
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+    let (_ctx, http) = http_default();
     let resp = http.request(&server.url_for("/events"), RequestConfig::new()).await.unwrap();
     assert!(!resp.headers.contains("content-encoding"));
 
@@ -2239,8 +2153,7 @@ mod decompression_parity {
     })
     .await;
 
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+    let (_ctx, http) = http_default();
 
     // 1. Every codec and stacked encoding must fail with DecodeError under max_body_bytes(64 KiB).
     for path in ["/gz", "/zlib", "/raw-deflate", "/br", "/stacked"] {
@@ -2272,20 +2185,22 @@ mod decompression_parity {
 }
 
 mod transport_preflight_abort {
-  use cordis_http::{AbortController, FetchInit, HttpErrorCode, HttpTransport, NtexHttpTransport, NtexTransportConfig};
+  use cordis_http::{AbortController, HttpErrorCode, HttpTransport, NtexHttpTransport, NtexTransportConfig};
   use url::Url;
 
+  use crate::common::make_fetch_init;
+
   #[tokio::test]
-  #[allow(clippy::field_reassign_with_default)]
   async fn preflight_abort_translates_deadline_sentinel_to_timeout_and_preserves_user_aborts() {
     let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
 
     // 1. Pre-aborted with internal deadline sentinel must map to HttpErrorCode::Timeout without leaking sentinel.
     let deadline_ctrl = AbortController::new();
     deadline_ctrl.abort_with_reason("\0cordis-http-deadline-timeout:250");
-    let mut init = FetchInit::default();
-    init.method = "GET".into();
-    init.signal = Some(deadline_ctrl.signal());
+    let init = make_fetch_init(|i| {
+      i.method = "GET".into();
+      i.signal = Some(deadline_ctrl.signal());
+    });
     let err = transport.fetch(Url::parse("https://alice:secret@127.0.0.1:9/timed-out").unwrap(), init).await.unwrap_err();
     assert_eq!(err.code(), Some(HttpErrorCode::Timeout));
     assert!(err.is_timeout());
@@ -2299,9 +2214,10 @@ mod transport_preflight_abort {
     // 2. Pre-aborted with user reason maps to HttpErrorCode::Aborted.
     let user_ctrl = AbortController::new();
     user_ctrl.abort_with_reason("caller cancelled");
-    let mut init_user = FetchInit::default();
-    init_user.method = "POST".into();
-    init_user.signal = Some(user_ctrl.signal());
+    let init_user = make_fetch_init(|i| {
+      i.method = "POST".into();
+      i.signal = Some(user_ctrl.signal());
+    });
     let user_err = transport.fetch(Url::parse("http://127.0.0.1:9/user-abort").unwrap(), init_user).await.unwrap_err();
     assert_eq!(user_err.code(), Some(HttpErrorCode::Aborted));
     assert!(user_err.is_aborted());
@@ -2311,9 +2227,10 @@ mod transport_preflight_abort {
     // 3. Pre-aborted with no reason maps to HttpErrorCode::Aborted with fallback message.
     let bare_ctrl = AbortController::new();
     bare_ctrl.abort();
-    let mut init_bare = FetchInit::default();
-    init_bare.method = "DELETE".into();
-    init_bare.signal = Some(bare_ctrl.signal());
+    let init_bare = make_fetch_init(|i| {
+      i.method = "DELETE".into();
+      i.signal = Some(bare_ctrl.signal());
+    });
     let bare_err = transport.fetch(Url::parse("http://127.0.0.1:9/bare-abort").unwrap(), init_bare).await.unwrap_err();
     assert_eq!(bare_err.code(), Some(HttpErrorCode::Aborted));
     assert!(bare_err.message().contains("request aborted"));
