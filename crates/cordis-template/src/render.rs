@@ -95,28 +95,6 @@ enum WriteMode {
   Escaped(EscapeContext),
 }
 
-fn escaped_text_len(s: &str) -> usize {
-  s.bytes().fold(0usize, |acc, b| {
-    acc.saturating_add(match b {
-      b'&' => 5,
-      b'<' | b'>' => 4,
-      _ => 1,
-    })
-  })
-}
-
-fn escaped_attr_len(s: &str) -> usize {
-  s.bytes().fold(0usize, |acc, b| {
-    acc.saturating_add(match b {
-      b'&' => 5,
-      b'<' | b'>' => 4,
-      b'"' => 6,
-      b'\'' => 5,
-      _ => 1,
-    })
-  })
-}
-
 fn charge_extra(budget: &mut VmBudget, need: usize, precharged: usize, sp: SourceSpan) -> Result<(), TemplateError> {
   if need > precharged {
     budget.charge_alloc(need - precharged, sp)?;
@@ -124,10 +102,29 @@ fn charge_extra(budget: &mut VmBudget, need: usize, precharged: usize, sp: Sourc
   Ok(())
 }
 
-fn write_escaped_attr_charged(s: &str, budget: &mut VmBudget, sp: SourceSpan, segs: &mut Vec<Seg>, precharged: usize) -> Result<(), TemplateError> {
+fn write_escaped_charged(s: &str, budget: &mut VmBudget, sp: SourceSpan, segs: &mut Vec<Seg>, precharged: usize, quote: bool, write_fn: fn(&str, &mut String)) -> Result<(), TemplateError> {
+  let min_len = s.len().saturating_add(if quote { 2 } else { 0 });
+  if min_len == 0 {
+    return Ok(());
+  }
+  if min_len > precharged && min_len - precharged > budget.remaining_alloc() {
+    return budget.charge_alloc(min_len - precharged, sp);
+  }
+  let buf = out_buf(segs);
+  let before = buf.len();
+  if quote {
+    buf.push('"');
+  }
   if !s.is_empty() {
-    charge_extra(budget, escaped_attr_len(s), precharged, sp)?;
-    write_escaped_attr(s, out_buf(segs));
+    write_fn(s, buf);
+  }
+  if quote {
+    buf.push('"');
+  }
+  let written = buf.len() - before;
+  if let Err(e) = charge_extra(budget, written, precharged, sp) {
+    buf.truncate(before);
+    return Err(e);
   }
   Ok(())
 }
@@ -138,21 +135,12 @@ fn write_str_mode(s: &str, budget: &mut VmBudget, sp: SourceSpan, segs: &mut Vec
       charge_extra(budget, s.len(), precharged, sp)?;
       out_buf(segs).push_str(s);
     }
-    WriteMode::Escaped(EscapeContext::Text) if !s.is_empty() => {
-      charge_extra(budget, escaped_text_len(s), precharged, sp)?;
-      write_escaped_text(s, out_buf(segs));
-    }
-    WriteMode::Escaped(EscapeContext::AttrQuoted) => write_escaped_attr_charged(s, budget, sp, segs, precharged)?,
-    WriteMode::Escaped(EscapeContext::AttrUnquoted) => {
-      charge_extra(budget, escaped_attr_len(s).saturating_add(2), precharged, sp)?;
-      let buf = out_buf(segs);
-      buf.push('"');
-      write_escaped_attr(s, buf);
-      buf.push('"');
-    }
-    WriteMode::Escaped(EscapeContext::UrlAttr) => write_escaped_attr_charged(&sanitize_url_attr(s), budget, sp, segs, precharged)?,
-    WriteMode::Escaped(EscapeContext::SrcsetAttr) => write_escaped_attr_charged(&sanitize_srcset_attr(s), budget, sp, segs, precharged)?,
-    WriteMode::Raw | WriteMode::Escaped(EscapeContext::Text | EscapeContext::ForbiddenAttr) => {}
+    WriteMode::Escaped(EscapeContext::Text) => write_escaped_charged(s, budget, sp, segs, precharged, false, write_escaped_text)?,
+    WriteMode::Escaped(EscapeContext::AttrQuoted) => write_escaped_charged(s, budget, sp, segs, precharged, false, write_escaped_attr)?,
+    WriteMode::Escaped(EscapeContext::AttrUnquoted) => write_escaped_charged(s, budget, sp, segs, precharged, true, write_escaped_attr)?,
+    WriteMode::Escaped(EscapeContext::UrlAttr) => write_escaped_charged(&sanitize_url_attr(s), budget, sp, segs, precharged, false, write_escaped_attr)?,
+    WriteMode::Escaped(EscapeContext::SrcsetAttr) => write_escaped_charged(&sanitize_srcset_attr(s), budget, sp, segs, precharged, false, write_escaped_attr)?,
+    WriteMode::Raw | WriteMode::Escaped(EscapeContext::ForbiddenAttr) => {}
   }
   Ok(())
 }
@@ -256,10 +244,7 @@ impl Eval<'_> {
             SanitizedAttrKind::Url => sanitize_url_attr(&combined),
             SanitizedAttrKind::Srcset => sanitize_srcset_attr(&combined),
           };
-          if !cleaned.is_empty() {
-            self.budget.charge_alloc(escaped_attr_len(&cleaned), *span)?;
-            write_escaped_attr(&cleaned, out_buf(segs));
-          }
+          write_escaped_charged(&cleaned, self.budget, *span, segs, 0, false, write_escaped_attr)?;
         }
         IrOp::Conditional { branches, else_ops } => {
           let chosen = branches.iter().find_map(|(cond, sp, bops)| match eval_expr(cond, env, frames, &self.ctx.hosts, self.budget, *sp) {

@@ -153,18 +153,36 @@ impl TemplateValue {
     }
   }
   pub fn to_json_string(&self) -> String {
-    fn to_json(v: &TemplateValue) -> serde_json::Value {
-      match v {
-        TemplateValue::Null => serde_json::Value::Null,
-        TemplateValue::Bool(b) => (*b).into(),
-        TemplateValue::Int(n) => (*n).into(),
-        TemplateValue::Float(f) => serde_json::Number::from_f64(*f).map_or(serde_json::Value::Null, serde_json::Value::Number),
-        TemplateValue::String(s) => s.clone().into(),
-        TemplateValue::List(xs) => serde_json::Value::Array(xs.iter().map(to_json).collect()),
-        TemplateValue::Map(m) => serde_json::Value::Object(m.iter().map(|(k, v)| (k.clone(), to_json(v))).collect()),
+    struct JsonValue<'a>(&'a TemplateValue);
+    impl Serialize for JsonValue<'_> {
+      fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+          TemplateValue::Null => s.serialize_unit(),
+          TemplateValue::Bool(b) => s.serialize_bool(*b),
+          TemplateValue::Int(n) => s.serialize_i64(*n),
+          TemplateValue::Float(f) if f.is_finite() => s.serialize_f64(*f),
+          TemplateValue::Float(_) => s.serialize_unit(),
+          TemplateValue::String(v) => s.serialize_str(v),
+          TemplateValue::List(xs) => {
+            use serde::ser::SerializeSeq;
+            let mut seq = s.serialize_seq(Some(xs.len()))?;
+            for x in xs {
+              seq.serialize_element(&JsonValue(x))?;
+            }
+            seq.end()
+          }
+          TemplateValue::Map(m) => {
+            use serde::ser::SerializeMap;
+            let mut map = s.serialize_map(Some(m.len()))?;
+            for (k, v) in m {
+              map.serialize_entry(k, &JsonValue(v))?;
+            }
+            map.end()
+          }
+        }
       }
     }
-    serde_json::to_string(&to_json(self)).unwrap_or_default()
+    serde_json::to_string(&JsonValue(self)).unwrap_or_default()
   }
   pub fn alloc_weight_capped(&self, limit: usize) -> usize {
     let (mut total, mut st) = (0usize, vec![self]);
