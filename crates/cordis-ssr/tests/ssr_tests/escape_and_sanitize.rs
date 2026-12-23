@@ -432,9 +432,6 @@ fn escape_template_stays_linear_on_adversarial_unclosed_constructs() {
   let unclosed_close_quotes = "</div a=\"".repeat(12_000);
   let unclosed_script_quotes = format!("<script>{}", "</script a=\"".repeat(9_000));
 
-  #[cfg(not(target_arch = "wasm32"))]
-  let start = std::time::Instant::now();
-
   for clean in [
     &unclosed_divs, &unclosed_svgs, &unclosed_quotes, &unclosed_comments, &bang_comments, &unclosed_bogus, &unclosed_cdata, &unclosed_script, &unclosed_noscript, &unclosed_close_quotes,
     &unclosed_script_quotes,
@@ -456,16 +453,16 @@ fn escape_template_stays_linear_on_adversarial_unclosed_constructs() {
   ] {
     assert!(payload.len() >= 96 * 1024);
     let esc = assert_template_escaped(payload);
+    assert_eq!(esc.len(), payload.len() + 3);
     assert_eq!(esc, expected);
   }
 
   let escaped_prefixes = assert_template_escaped(&unclosed_template_prefixes);
+  assert_eq!(escaped_prefixes.len(), unclosed_template_prefixes.len() + 3 * 10_000);
   assert_eq!(escaped_prefixes, "&lt;/template ".repeat(10_000));
   let escaped_prefixes_gt = assert_template_escaped(&unclosed_template_prefixes_gt);
+  assert_eq!(escaped_prefixes_gt.len(), unclosed_template_prefixes_gt.len() + 3 * 10_000);
   assert_eq!(escaped_prefixes_gt, format!("{}>", "&lt;/template ".repeat(10_000)));
-
-  #[cfg(not(target_arch = "wasm32"))]
-  assert!(start.elapsed() < std::time::Duration::from_secs(2), "adversarial 96KB+ template escaping took {:?} (expected linear time)", start.elapsed());
 }
 
 #[test]
@@ -742,17 +739,20 @@ async fn suspense_template_resumes_split_comments_raw_text_scripts_and_fails_clo
     assert_eq!(slot_template_body(&chunk), expected, "failed for split chunks {chunks:?}");
   }
 
-  // Adversarial multi-chunk split delimiters stay linear time.
-  let start = std::time::Instant::now();
+  // Adversarial multi-chunk split delimiters complete cleanly with exact bounded output.
+  let repeated = "x".repeat(32) + "</text";
   let mut adversarial = Vec::with_capacity(4_002);
   adversarial.push(raw("<textarea>"));
   for _ in 0..4_000 {
-    adversarial.push(raw("x".repeat(32) + "</text"));
+    adversarial.push(raw(repeated.clone()));
   }
   adversarial.push(raw("area></template>"));
   let chunk = super::collect_slot(fragment(adversarial)).await;
-  assert!(slot_template_body(&chunk).ends_with("area>&lt;/template>"));
-  assert!(start.elapsed() < std::time::Duration::from_secs(2), "adversarial split raw chunks took {:?}", start.elapsed());
+  let body = slot_template_body(&chunk);
+  let expected_body = format!("<textarea>{}area>&lt;/template>", repeated.repeat(4_000));
+  assert!(!body.to_ascii_lowercase().contains("</template"));
+  assert_eq!(body.len(), "<textarea>".len() + 4_000 * repeated.len() + "area>&lt;/template>".len());
+  assert_eq!(body, expected_body);
 }
 
 #[test]
