@@ -65,8 +65,8 @@ pub mod runtime {
   use alloc::sync::Arc;
   use alloc::vec::Vec;
   use core::cell::RefCell;
-  use hashbrown::{Equivalent, HashMap};
   use serde::{Serialize, de::DeserializeOwned};
+  use std::collections::HashMap;
 
   use crate::HostLogLevel;
   use crate::codec::{GuestError, decode, encode};
@@ -142,18 +142,9 @@ pub mod runtime {
   type HttpMiddleware = Arc<dyn Fn(HttpRequestEnvelope, HttpNext<'_>) -> Result<HttpResponseEnvelope, String> + Send + Sync>;
   type DisposeCallback = Box<dyn FnOnce() + Send>;
 
-  #[derive(Hash)]
-  struct CallbackKey<'a>(&'a str, &'a str);
-
-  impl Equivalent<(String, String)> for CallbackKey<'_> {
-    fn equivalent(&self, key: &(String, String)) -> bool {
-      self.0 == key.0 && self.1 == key.1
-    }
-  }
-
   struct RuntimeState {
     event_handlers: HashMap<String, Vec<EventHandler>>,
-    callback_handlers: HashMap<(String, String), Option<CallbackHandler>>,
+    callback_handlers: HashMap<String, HashMap<String, Option<CallbackHandler>>>,
     service_handlers: HashMap<String, RpcHandler>,
     http_route_handlers: HashMap<String, Option<CallbackHandler>>,
     next_http_route_key: u64,
@@ -253,13 +244,24 @@ pub mod runtime {
     F: FnMut(&[u8]) -> Result<Vec<u8>, String> + Send + 'static,
   {
     with_state(|state| {
-      state.callback_handlers.insert((service.to_string(), method.to_string()), Some(Box::new(handler)));
+      let cb: CallbackHandler = Box::new(handler);
+      if let Some(methods) = state.callback_handlers.get_mut(service) {
+        methods.insert(method.to_string(), Some(cb));
+      } else {
+        state.callback_handlers.insert(service.to_string(), HashMap::from([(method.to_string(), Some(cb))]));
+      }
     });
   }
 
   /// Removes a local `(service, method)` callback. Returns `true` if a callback was registered.
   pub fn unregister_callback(service: &str, method: &str) -> bool {
-    with_state(|state| state.callback_handlers.remove(&CallbackKey(service, method)).is_some())
+    with_state(|state| {
+      let removed = state.callback_handlers.get_mut(service).and_then(|m| m.remove(method)).is_some();
+      if removed && state.callback_handlers.get(service).is_some_and(HashMap::is_empty) {
+        state.callback_handlers.remove(service);
+      }
+      removed
+    })
   }
 
   /// Calls a host or guest service over the binary `postcard` byte-bus.
@@ -311,10 +313,10 @@ pub mod runtime {
   /// Dispatches an incoming `guest.on-call` request to a local `(service, method)` callback
   /// or falls back to a service-level handler registered via [`provide`].
   pub fn dispatch_call(service: &str, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
-    if let Some(mut cb) = with_state(|state| state.callback_handlers.get_mut(&CallbackKey(service, method)).and_then(Option::take)) {
+    if let Some(mut cb) = with_state(|state| state.callback_handlers.get_mut(service).and_then(|m| m.get_mut(method)).and_then(Option::take)) {
       let res = cb(payload);
       with_state(|state| {
-        if let Some(slot) = state.callback_handlers.get_mut(&CallbackKey(service, method))
+        if let Some(slot) = state.callback_handlers.get_mut(service).and_then(|m| m.get_mut(method))
           && slot.is_none()
         {
           *slot = Some(cb);
@@ -338,9 +340,7 @@ pub mod runtime {
     let (key, mut handler) = with_state(|state| state.service_handlers.remove_entry(service)).ok_or_else(|| format!("no handler registered for service \"{service}\" method \"{method}\""))?;
     let res = handler(method, payload);
     with_state(|state| {
-      if !state.service_handlers.contains_key(&key) {
-        state.service_handlers.insert(key, handler);
-      }
+      state.service_handlers.entry(key).or_insert(handler);
     });
     res
   }
