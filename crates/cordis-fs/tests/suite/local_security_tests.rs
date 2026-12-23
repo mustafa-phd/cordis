@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use cordis_fs::local::LocalFs;
-use cordis_fs::{EntryType, Fs, FsError, FsErrorCode, FsIntercept, FsPermissionSet, FsProvider, ReadOptions, RealpathResult, StatOptions, SupportedOps, TransferOptions, WriteOptions, bytes_stream};
+use cordis_fs::{
+  EntryType, Fs, FsError, FsErrorCode, FsIntercept, FsPermissionSet, FsProvider, OpContext, ReadOptions, RealpathResult, StatOptions, SupportedOps, TransferOptions, WriteOptions, bytes_stream,
+};
 use url::Url;
 
 use crate::common::{ModeRestore, TempDir, dir_url, file_url, make_confined_fs};
@@ -181,14 +183,16 @@ async fn local_fifo_all_ops_reject_immediately_without_blocking() {
   let fifo_url = file_url(&fifo_path);
 
   let local = LocalFs::new();
+  let ctx = OpContext::unconfined();
   let deadline = Duration::from_secs(2);
 
   // 1. LocalFs::read on FIFO (no writer attached) must fail immediately.
-  let err = tokio::time::timeout(deadline, local.read(fifo_url.clone(), ReadOptions::default())).await.expect("LocalFs::read on FIFO blocked").err().expect("LocalFs::read on FIFO must fail");
+  let err = tokio::time::timeout(deadline, local.read(fifo_url.clone(), ReadOptions::default(), &ctx)).await.expect("LocalFs::read on FIFO blocked").err().expect("LocalFs::read on FIFO must fail");
   assert_eq!(err.code, FsErrorCode::NotSupported);
 
   // 2. LocalFs::write on FIFO (no reader attached) must fail immediately.
-  let err = tokio::time::timeout(deadline, local.write(fifo_url.clone(), bytes_stream(b"hello".to_vec()), TransferOptions::default())).await.expect("LocalFs::write on FIFO blocked").unwrap_err();
+  let err =
+    tokio::time::timeout(deadline, local.write(fifo_url.clone(), bytes_stream(b"hello".to_vec()), TransferOptions::default(), &ctx)).await.expect("LocalFs::write on FIFO blocked").unwrap_err();
   assert_eq!(err.code, FsErrorCode::NotSupported);
 
   // Also verify via confined Fs wrapper (openat2 path).
@@ -529,7 +533,7 @@ async fn local_fs_resolve_policy_url_runs_asynchronously_off_worker_thread() {
 
   let local = LocalFs::new();
   let missing_through_link = file_url(&link_dir.join("nonexistent").join("leaf.txt"));
-  let resolved = local.resolve_policy_url(missing_through_link).await.expect("LocalFs implements resolve_policy_url").expect("async policy resolution succeeds");
+  let resolved = local.resolve_policy_url(missing_through_link, &OpContext::unconfined()).await.expect("LocalFs implements resolve_policy_url").expect("async policy resolution succeeds");
   assert_eq!(resolved, file_url(&real_dir.join("nonexistent").join("leaf.txt")));
 }
 
@@ -1679,4 +1683,212 @@ async fn post_cache_ancestor_symlink_swap_is_rejected() {
   assert_eq!(confined.read_bytes(file_url(&root.join("file.txt")), None).await.unwrap_err().code, FsErrorCode::InterceptDenied);
   assert_eq!(confined.stat(file_url(&root.join("file.txt")), StatOptions::default()).await.unwrap_err().code, FsErrorCode::InterceptDenied);
   assert_eq!(confined.write_file(file_url(&root.join("pwn.txt")), b"x".to_vec(), WriteOptions::default()).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+}
+
+#[tokio::test]
+async fn explicit_op_context_fails_closed_across_tokio_spawn_and_direct_local_fs() {
+  let tmp = TempDir::new("explicit-op-ctx-direct");
+  let base = std::fs::canonicalize(tmp.path()).unwrap();
+  let inside_a = base.join("inside_a");
+  let inside_b = base.join("inside_b");
+  let outside = base.join("outside");
+  std::fs::create_dir_all(&inside_a).unwrap();
+  std::fs::create_dir_all(&inside_b).unwrap();
+  std::fs::create_dir_all(&outside).unwrap();
+
+  let secret = outside.join("secret.txt");
+  std::fs::write(&secret, b"OUTSIDE_SECRET").unwrap();
+  let in_a_file = inside_a.join("ok.txt");
+  std::fs::write(&in_a_file, b"hello-a").unwrap();
+
+  let esc_a = inside_a.join("esc.txt");
+  symlink(&secret, &esc_a).unwrap();
+  let esc_b = inside_b.join("esc_dst.txt");
+  symlink(&secret, &esc_b).unwrap();
+  let esc_b_dir = inside_b.join("esc_dir");
+  symlink(&outside, &esc_b_dir).unwrap();
+
+  // Verify OpContext constructors and accessors.
+  let unconf = OpContext::unconfined();
+  assert!(!unconf.is_confined());
+  assert_eq!(unconf.primary_root(), None);
+  assert_eq!(unconf.secondary_root(), None);
+
+  let single = OpContext::confined(&inside_a);
+  assert!(single.is_confined());
+  assert_eq!(single.primary_root(), Some(inside_a.as_path()));
+  assert_eq!(single.secondary_root(), None);
+
+  let pair = OpContext::confined_pair(inside_a.clone(), inside_b.clone());
+  assert!(pair.is_confined());
+  assert_eq!(pair.primary_root(), Some(inside_a.as_path()));
+  assert_eq!(pair.secondary_root(), Some(inside_b.as_path()));
+
+  let local = Arc::new(LocalFs::new());
+  let local_t = Arc::clone(&local);
+  let esc_a_url = file_url(&esc_a);
+  let esc_b_url = file_url(&esc_b);
+  let esc_b_dir_target_url = file_url(&esc_b_dir.join("pwn.txt"));
+  let ok_a_url = file_url(&in_a_file);
+  let ok_b_copy_url = file_url(&inside_b.join("copied.txt"));
+  let ok_b_ren_url = file_url(&inside_b.join("renamed.txt"));
+
+  // Run all direct LocalFs operations on a fresh tokio::spawn task with zero ambient task-locals.
+  tokio::spawn(async move {
+    assert_eq!(local_t.read(esc_a_url.clone(), ReadOptions::default(), &single).await.err().unwrap().code, FsErrorCode::InterceptDenied);
+    assert_eq!(local_t.write(esc_a_url.clone(), bytes_stream(b"pwn".to_vec()), TransferOptions::default(), &single).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+    assert_eq!(local_t.stat(esc_a_url.clone(), true, &single).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+    assert_eq!(local_t.realpath(esc_a_url.clone(), &single).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+    assert_eq!(local_t.resolve_and_stat(esc_a_url.clone(), true, &single).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+    let batch = local_t.resolve_and_stat_batch(&[ok_a_url.clone(), esc_a_url.clone()], StatOptions { follow: true }, &single).await;
+    assert_eq!(batch.len(), 2);
+    assert!(batch[0].is_ok());
+    assert_eq!(batch[1].as_ref().unwrap_err().code, FsErrorCode::InterceptDenied);
+
+    // Pair confinement: escaping dest is rejected, in-bounds cross-root copy and rename succeed.
+    assert_eq!(local_t.copy(ok_a_url.clone(), esc_b_url.clone(), &pair).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+    assert_eq!(local_t.copy(esc_a_url.clone(), ok_b_copy_url.clone(), &pair).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+    assert_eq!(local_t.copy(ok_a_url.clone(), ok_b_copy_url.clone(), &pair).await.unwrap(), 7);
+
+    assert_eq!(local_t.rename(ok_a_url.clone(), esc_b_dir_target_url, &pair).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+    local_t.rename(ok_a_url, ok_b_ren_url, &pair).await.unwrap();
+  })
+  .await
+  .unwrap();
+
+  assert_eq!(std::fs::read(&secret).unwrap(), b"OUTSIDE_SECRET");
+  assert!(!outside.join("pwn.txt").exists());
+  assert_eq!(std::fs::read(inside_b.join("copied.txt")).unwrap(), b"hello-a");
+  assert_eq!(std::fs::read(inside_b.join("renamed.txt")).unwrap(), b"hello-a");
+}
+
+#[tokio::test]
+async fn explicit_op_context_fs_spawned_streamed_read_staged_write_copy_rename_batch() {
+  use cordis_fs::{BoxFuture, ByteStream, Capabilities, ResolveAndStatResult, Stats, WriteResult};
+  use futures_util::TryStreamExt;
+
+  /// Thin `LocalFs` wrapper with `atomic: false` to exercise `Fs` staged writes while forwarding `OpContext`.
+  struct StagedLocalFs(LocalFs);
+  impl FsProvider for StagedLocalFs {
+    fn capabilities(&self) -> Capabilities {
+      Capabilities { atomic: false, ..self.0.capabilities() }
+    }
+    fn supported_ops(&self) -> SupportedOps {
+      self.0.supported_ops()
+    }
+    fn read(&self, url: Url, opts: ReadOptions, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<cordis_fs::ReadResult>> {
+      self.0.read(url, opts, ctx)
+    }
+    fn write(&self, url: Url, body: ByteStream, opts: TransferOptions, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<WriteResult>> {
+      self.0.write(url, body, opts, ctx)
+    }
+    fn rename(&self, src: Url, dest: Url, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<()>> {
+      self.0.rename(src, dest, ctx)
+    }
+    fn remove(&self, url: Url, recursive: bool, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<()>> {
+      self.0.remove(url, recursive, ctx)
+    }
+    fn stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<Stats>> {
+      self.0.stat(url, follow, ctx)
+    }
+    fn realpath(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<RealpathResult>> {
+      self.0.realpath(url, ctx)
+    }
+    fn copy(&self, src: Url, dest: Url, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<u64>> {
+      self.0.copy(src, dest, ctx)
+    }
+    fn resolve_and_stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<ResolveAndStatResult>> {
+      self.0.resolve_and_stat(url, follow, ctx)
+    }
+    fn resolve_and_stat_batch(&self, urls: &[Url], opts: StatOptions, ctx: &OpContext) -> BoxFuture<'_, Vec<cordis_fs::FsResult<ResolveAndStatResult>>> {
+      self.0.resolve_and_stat_batch(urls, opts, ctx)
+    }
+    fn resolve_policy_url(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, Option<cordis_fs::FsResult<Url>>> {
+      self.0.resolve_policy_url(url, ctx)
+    }
+  }
+
+  let tmp = TempDir::new("explicit-op-ctx-fs");
+  let base = std::fs::canonicalize(tmp.path()).unwrap();
+  let inside = base.join("inside");
+  let outside = base.join("outside");
+  std::fs::create_dir_all(&inside).unwrap();
+  std::fs::create_dir_all(&outside).unwrap();
+
+  let secret = outside.join("secret.txt");
+  std::fs::write(&secret, b"OUTSIDE_SECRET").unwrap();
+
+  // Multi-chunk file (> 256 KiB) to exercise LocalFs streamed read continuation across spawn.
+  let big_payload = vec![b'A'; 300 * 1024];
+  let big_file = inside.join("big.bin");
+  std::fs::write(&big_file, &big_payload).unwrap();
+
+  let escape_link = inside.join("escape.txt");
+  symlink(&secret, &escape_link).unwrap();
+  let escape_dir = inside.join("escape_dir");
+  symlink(&outside, &escape_dir).unwrap();
+
+  let root_fs = Fs::new();
+  let _guard = root_fs.mount("file:", Arc::new(StagedLocalFs(LocalFs::new()))).unwrap();
+  let fs = root_fs.with_intercept(FsIntercept::allow(dir_url(&inside).as_str(), FsPermissionSet::ALL)).unwrap();
+
+  // 1. Streamed reads across tokio::spawn (in-root succeeds, escape fails closed).
+  let fs1 = fs.clone();
+  let big_url = file_url(&big_file);
+  let esc_url = file_url(&escape_link);
+  let big_expected = big_payload.clone();
+  tokio::spawn(async move {
+    let chunks: Vec<Vec<u8>> = fs1.file(big_url).unwrap().stream(None).unwrap().try_collect().await.unwrap();
+    let combined: Vec<u8> = chunks.into_iter().flatten().collect();
+    assert_eq!(combined, big_expected);
+
+    let err = fs1.file(esc_url).unwrap().stream(None).unwrap().try_collect::<Vec<_>>().await.unwrap_err();
+    assert_eq!(err.code, FsErrorCode::InterceptDenied);
+  })
+  .await
+  .unwrap();
+
+  // 2. Staged writes across tokio::spawn (in-root succeeds, escape fails closed).
+  let fs2 = fs.clone();
+  let staged_ok = file_url(&inside.join("staged.txt"));
+  let esc_url2 = file_url(&escape_link);
+  tokio::spawn(async move {
+    fs2.write_file(staged_ok, b"staged-ok".to_vec(), WriteOptions { atomic: true, ..Default::default() }).await.unwrap();
+    let err = fs2.write_file(esc_url2, b"pwned".to_vec(), WriteOptions { atomic: true, ..Default::default() }).await.unwrap_err();
+    assert_eq!(err.code, FsErrorCode::InterceptDenied);
+  })
+  .await
+  .unwrap();
+
+  // 3. copy, rename, and resolve_and_stat_batch across tokio::spawn.
+  let fs3 = fs.clone();
+  let src_ok = file_url(&inside.join("staged.txt"));
+  let copy_ok = file_url(&inside.join("copied.txt"));
+  let ren_ok = file_url(&inside.join("renamed.txt"));
+  let esc_url3 = file_url(&escape_link);
+  let esc_dir_target = file_url(&escape_dir.join("pwn.txt"));
+  tokio::spawn(async move {
+    assert_eq!(fs3.copy(src_ok.clone(), copy_ok.clone()).await.unwrap(), 9);
+    assert_eq!(fs3.copy(esc_url3.clone(), copy_ok.clone()).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+    assert_eq!(fs3.copy(src_ok.clone(), esc_url3.clone()).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+
+    fs3.rename(copy_ok, ren_ok.clone()).await.unwrap();
+    assert_eq!(fs3.rename(ren_ok.clone(), esc_dir_target).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+
+    let batch = fs3.resolve_and_stat_batch(&[ren_ok, esc_url3], StatOptions { follow: true }).await.unwrap();
+    assert_eq!(batch.len(), 2);
+    assert!(batch[0].is_ok());
+    assert_eq!(batch[1].as_ref().unwrap_err().code, FsErrorCode::InterceptDenied);
+  })
+  .await
+  .unwrap();
+
+  // 4. Policy requiring local confinement for a file:// URL whose confinement root has no valid local path fails closed.
+  let remote_fs = root_fs.with_intercept(FsIntercept::allow("file://remote-host/share/", FsPermissionSet::READ)).unwrap();
+  let remote_err = remote_fs.stat("file://remote-host/share/data.txt", StatOptions::default()).await.unwrap_err();
+  assert_eq!(remote_err.code, FsErrorCode::InterceptDenied);
+
+  assert_eq!(std::fs::read(&secret).unwrap(), b"OUTSIDE_SECRET");
+  assert!(!outside.join("pwn.txt").exists());
+  assert_eq!(std::fs::read(inside.join("renamed.txt")).unwrap(), b"staged-ok");
 }

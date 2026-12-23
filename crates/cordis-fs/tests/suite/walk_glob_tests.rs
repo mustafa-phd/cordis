@@ -11,8 +11,8 @@ use cordis_core::lock::lock;
 use cordis_fs::LocalFs;
 #[cfg(feature = "memory")]
 use cordis_fs::{
-  EntryType, FsErrorCode, FsIntercept, FsPermissionSet, FsProvider, FsResult, MemoryFs, MemoryTree, MkdirOptions, RealpathResult, Stats, SupportedOps, TransferOptions, WriteOptions, WriteResult,
-  provider::BoxFuture, provider::ByteStream, provider::Capabilities, provider::DirEntryStream,
+  EntryType, FsErrorCode, FsIntercept, FsPermissionSet, FsProvider, FsResult, MemoryFs, MemoryTree, MkdirOptions, OpContext, RealpathResult, Stats, SupportedOps, TransferOptions, WriteOptions,
+  WriteResult, provider::BoxFuture, provider::ByteStream, provider::Capabilities, provider::DirEntryStream,
 };
 #[cfg(any(feature = "memory", feature = "local"))]
 use cordis_fs::{Fs, WalkEntry, WalkOptions};
@@ -43,27 +43,27 @@ impl FsProvider for CountingProvider {
   fn supported_ops(&self) -> SupportedOps {
     self.inner.supported_ops()
   }
-  fn write(&self, url: Url, body: ByteStream, opts: TransferOptions) -> BoxFuture<'_, FsResult<WriteResult>> {
-    self.inner.write(url, body, opts)
+  fn write(&self, url: Url, body: ByteStream, opts: TransferOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
+    self.inner.write(url, body, opts, ctx)
   }
-  fn stat(&self, url: Url, follow: bool) -> BoxFuture<'_, FsResult<Stats>> {
-    self.inner.stat(url, follow)
+  fn stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
+    self.inner.stat(url, follow, ctx)
   }
-  fn readdir(&self, url: Url) -> BoxFuture<'_, FsResult<DirEntryStream>> {
+  fn readdir(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<DirEntryStream>> {
     lock(&self.readdir_urls).push(url.as_str().to_owned());
-    self.inner.readdir(url)
+    self.inner.readdir(url, ctx)
   }
-  fn realpath(&self, url: Url) -> BoxFuture<'_, FsResult<RealpathResult>> {
-    self.inner.realpath(url)
+  fn realpath(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<RealpathResult>> {
+    self.inner.realpath(url, ctx)
   }
-  fn mkdir(&self, url: Url, recursive: bool) -> BoxFuture<'_, FsResult<()>> {
-    self.inner.mkdir(url, recursive)
+  fn mkdir(&self, url: Url, recursive: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+    self.inner.mkdir(url, recursive, ctx)
   }
-  fn symlink(&self, target: String, link: Url) -> BoxFuture<'_, FsResult<()>> {
-    self.inner.symlink(target, link)
+  fn symlink(&self, target: String, link: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+    self.inner.symlink(target, link, ctx)
   }
-  fn read_link(&self, url: Url) -> BoxFuture<'_, FsResult<String>> {
-    self.inner.read_link(url)
+  fn read_link(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<String>> {
+    self.inner.read_link(url, ctx)
   }
 }
 

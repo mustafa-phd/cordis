@@ -1,8 +1,8 @@
 //! Pure-Rust in-memory virtual filesystem provider for Cordis.
 
 use crate::{
-  BoxFuture, ByteStream, Capabilities, CompiledWatchFilter, ConditionalCapabilities, DirEntry, DirEntryStream, EntryType, FsError, FsErrorCode, FsProvider, FsResult, RangeCapability, ReadOptions,
-  ReadResult, RealpathResult, Stats, SupportedOps, TransferOptions, WatchDisposer, WatchEvent, WatchEventKind, Watcher, WriteResult, bytes_stream,
+  BoxFuture, ByteStream, Capabilities, CompiledWatchFilter, ConditionalCapabilities, DirEntry, DirEntryStream, EntryType, FsError, FsErrorCode, FsProvider, FsResult, OpContext, RangeCapability,
+  ReadOptions, ReadResult, RealpathResult, Stats, SupportedOps, TransferOptions, WatchDisposer, WatchEvent, WatchEventKind, Watcher, WriteResult, bytes_stream,
   error::fserr,
   now_millis,
   path::{clamp_range, ensure_trailing_slash},
@@ -359,8 +359,14 @@ impl MemoryFs {
   pub const DEFAULT_MAX_ENTRIES: usize = 65_536;
   pub const DEFAULT_MAX_SEGMENT_BYTES: usize = 255;
   pub const DEFAULT_MAX_PATH_DEPTH: usize = 64;
-  pub const FULL_CAPABILITIES: Capabilities =
-    Capabilities { range: Some(RangeCapability::Signed), atomic: true, exclusive: true, conditional: ConditionalCapabilities { stat: true, read: true, write: true }, append: true };
+  pub const FULL_CAPABILITIES: Capabilities = Capabilities {
+    range: Some(RangeCapability::Signed),
+    atomic: true,
+    exclusive: true,
+    conditional: ConditionalCapabilities { stat: true, read: true, write: true },
+    append: true,
+    local_confinement: false,
+  };
   pub fn new() -> Self {
     let quotas = Quotas {
       max_file: Self::DEFAULT_MAX_FILE_BYTES,
@@ -511,7 +517,7 @@ impl FsProvider for MemoryFs {
     };
     Some(read(&self.state).resolve_segs(&loc, DEEP, self.quotas).and_then(|s| segs_to_url(&loc.root, &s, loc.trail)))
   }
-  fn realpath(&self, url: Url) -> BoxFuture<'_, FsResult<RealpathResult>> {
+  fn realpath(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<RealpathResult>> {
     Box::pin(async move {
       let (loc, st) = (locate(&url, self.quotas)?, read(&self.state));
       let segs = st.resolve_segs(&loc, FOLLOW_MISS, self.quotas)?;
@@ -546,7 +552,7 @@ impl FsProvider for MemoryFs {
       }
     }))
   }
-  fn read(&self, url: Url, opts: ReadOptions) -> BoxFuture<'_, FsResult<ReadResult>> {
+  fn read(&self, url: Url, opts: ReadOptions, _ctx: &OpContext) -> BoxFuture<'_, FsResult<ReadResult>> {
     Box::pin(async move {
       let (loc, has_im) = (locate(&url, self.quotas)?, opts.if_match.is_some());
       ensure(!loc.trail && !loc.segs.is_empty(), || if has_im { ver_err(&url) } else { is_dir(&url) })?;
@@ -560,7 +566,7 @@ impl FsProvider for MemoryFs {
       Ok(ReadResult { stream: bytes_stream(data[from as usize..to as usize].to_vec()), version: Some(node.version.clone()) })
     })
   }
-  fn write(&self, url: Url, mut body: ByteStream, opts: TransferOptions) -> BoxFuture<'_, FsResult<WriteResult>> {
+  fn write(&self, url: Url, mut body: ByteStream, opts: TransferOptions, _ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
     Box::pin(async move {
       let (loc, has_im) = (locate(&url, self.quotas)?, opts.if_match.is_some());
       ensure(!loc.trail && !loc.segs.is_empty(), || if has_im { ver_err(&url) } else { is_dir(&url) })?;
@@ -606,7 +612,7 @@ impl FsProvider for MemoryFs {
       Ok(WriteResult { version: Some(ver) })
     })
   }
-  fn copy(&self, src: Url, dest: Url) -> BoxFuture<'_, FsResult<u64>> {
+  fn copy(&self, src: Url, dest: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<u64>> {
     Box::pin(async move {
       let (sl, dl) = (locate(&src, self.quotas)?, locate(&dest, self.quotas)?);
       ensure(!sl.trail && !sl.segs.is_empty(), || is_dir(&src))?;
@@ -633,7 +639,7 @@ impl FsProvider for MemoryFs {
       Ok(len)
     })
   }
-  fn symlink(&self, target: String, link: Url) -> BoxFuture<'_, FsResult<()>> {
+  fn symlink(&self, target: String, link: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
     Box::pin(async move {
       let loc = locate(&link, self.quotas)?;
       ensure(!loc.trail && !loc.segs.is_empty(), || is_dir(&link))?;
@@ -658,7 +664,7 @@ impl FsProvider for MemoryFs {
       Ok(())
     })
   }
-  fn read_link(&self, url: Url) -> BoxFuture<'_, FsResult<String>> {
+  fn read_link(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<String>> {
     Box::pin(async move {
       let (loc, st) = (locate(&url, self.quotas)?, read(&self.state));
       ensure(!loc.trail, || not_dir(&url))?;
@@ -666,7 +672,7 @@ impl FsProvider for MemoryFs {
       st.get(&loc.root, &segs).ok_or_else(|| nf(&url))?.link_target().map(str::to_owned).ok_or_else(|| FsError::invalid_path(Some(url), "not a symlink"))
     })
   }
-  fn set_permissions(&self, url: Url, mode: u32) -> BoxFuture<'_, FsResult<()>> {
+  fn set_permissions(&self, url: Url, mode: u32, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
     Box::pin(async move {
       let (loc, mut st) = (locate(&url, self.quotas)?, write(&self.state));
       let segs = st.resolve_segs(&loc, FOLLOW, self.quotas)?;
@@ -689,7 +695,7 @@ impl FsProvider for MemoryFs {
       Ok(())
     })
   }
-  fn rename(&self, src: Url, dest: Url) -> BoxFuture<'_, FsResult<()>> {
+  fn rename(&self, src: Url, dest: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
     Box::pin(async move {
       let (sl, dl) = (locate(&src, self.quotas)?, locate(&dest, self.quotas)?);
       ensure(sl.root == dl.root, || err_c(FsErrorCode::CrossesDevices, &src, "cross-root rename"))?;
@@ -749,7 +755,7 @@ impl FsProvider for MemoryFs {
       Ok(())
     })
   }
-  fn remove(&self, url: Url, recursive: bool) -> BoxFuture<'_, FsResult<()>> {
+  fn remove(&self, url: Url, recursive: bool, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
     Box::pin(async move {
       let loc = locate(&url, self.quotas)?;
       ensure(!loc.segs.is_empty(), || err_c(FsErrorCode::PermissionDenied, &url, "cannot remove root"))?;
@@ -785,7 +791,7 @@ impl FsProvider for MemoryFs {
       Ok(())
     })
   }
-  fn stat(&self, url: Url, follow: bool) -> BoxFuture<'_, FsResult<Stats>> {
+  fn stat(&self, url: Url, follow: bool, _ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
     Box::pin(async move {
       let (loc, st) = (locate(&url, self.quotas)?, read(&self.state));
       if loc.segs.is_empty() && !st.roots.contains_key(&loc.root) {
@@ -797,7 +803,7 @@ impl FsProvider for MemoryFs {
       Ok(node.stats())
     })
   }
-  fn readdir(&self, url: Url) -> BoxFuture<'_, FsResult<DirEntryStream>> {
+  fn readdir(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<DirEntryStream>> {
     Box::pin(async move {
       let (loc, st) = (locate(&url, self.quotas)?, read(&self.state));
       if loc.segs.is_empty() && !st.roots.contains_key(&loc.root) {
@@ -826,7 +832,7 @@ impl FsProvider for MemoryFs {
       Ok(Box::pin(stream::iter(entries)) as DirEntryStream)
     })
   }
-  fn mkdir(&self, url: Url, recursive: bool) -> BoxFuture<'_, FsResult<()>> {
+  fn mkdir(&self, url: Url, recursive: bool, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
     Box::pin(async move {
       let (loc, now) = (locate(&url, self.quotas)?, now_millis());
       let notes = {

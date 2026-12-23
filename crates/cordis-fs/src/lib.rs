@@ -22,7 +22,9 @@ pub use local::safe_open::{self, SafeOpenOptions, create_dir_all_nofollow, open_
 #[cfg(feature = "memory")]
 pub use memory::{MemoryFs, MemoryTree};
 pub use path::{PathInput, assert_location, decode_percent_strict, decode_percent_strict_result, encode_name, is_hierarchical, is_scheme_only, is_url, percent_decode_segment, resolve_path};
-pub use provider::{BoxFuture, ByteStream, Capabilities, ConditionalCapabilities, DirEntryStream, FsProvider, RangeCapability, ReadResult, SupportedOps, bytes_stream, collect_stream, empty_stream};
+pub use provider::{
+  BoxFuture, ByteStream, Capabilities, ConditionalCapabilities, DirEntryStream, FsProvider, OpContext, RangeCapability, ReadResult, SupportedOps, bytes_stream, collect_stream, empty_stream,
+};
 pub use ref_::{FileRef, WriteSource};
 pub use version::match_version;
 pub use watcher::{ChangeListener, ErrorListener, EventListener, ReadyListener, WatchDisposer, WatchEvent, WatchEventKind, WatchOptions, Watcher};

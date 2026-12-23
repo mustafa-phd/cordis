@@ -1,7 +1,9 @@
 #![allow(dead_code)]
 
 use cordis_core::Context;
-use cordis_fs::{BoxFuture, Capabilities, FsError, FsErrorCode, FsProvider, FsResult, LocalFs, ReadOptions, ReadResult, RealpathResult, ResolveAndStatResult, StatOptions, Stats, SupportedOps};
+use cordis_fs::{
+  BoxFuture, Capabilities, FsError, FsErrorCode, FsProvider, FsResult, LocalFs, OpContext, ReadOptions, ReadResult, RealpathResult, ResolveAndStatResult, StatOptions, Stats, SupportedOps,
+};
 #[cfg(feature = "compression")]
 use cordis_server::CompressionEncoding;
 use cordis_server::{Headers, Server, ServerConfig};
@@ -93,46 +95,46 @@ impl FsProvider for HookedLocalFs {
     self.inner.supported_ops()
   }
 
-  fn read(&self, url: Url, opts: ReadOptions) -> BoxFuture<'_, FsResult<ReadResult>> {
+  fn read(&self, url: Url, opts: ReadOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<ReadResult>> {
     self.read_calls.fetch_add(1, Ordering::SeqCst);
-    self.inner.read(url, opts)
+    self.inner.read(url, opts, ctx)
   }
 
-  fn stat(&self, url: Url, follow: bool) -> BoxFuture<'_, FsResult<Stats>> {
-    self.inner.stat(url, follow)
+  fn stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
+    self.inner.stat(url, follow, ctx)
   }
 
-  fn realpath(&self, url: Url) -> BoxFuture<'_, FsResult<RealpathResult>> {
+  fn realpath(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<RealpathResult>> {
     if self.is_root(&url) {
       self.root_realpath_calls.fetch_add(1, Ordering::Relaxed);
       if self.fail_first_root_realpath.swap(false, Ordering::SeqCst) {
         return Box::pin(async move { Err(FsError::new(FsErrorCode::NotFound, Some(url), "transient root realpath failure")) });
       }
-      return self.inner.realpath(url);
+      return self.inner.realpath(url, ctx);
     }
     if self.fail_non_root_realpath {
       return Box::pin(async move { Err(FsError::not_supported(Some(url), "no realpath")) });
     }
-    self.inner.realpath(url)
+    self.inner.realpath(url, ctx)
   }
 
-  fn resolve_and_stat(&self, url: Url, follow: bool) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
+  fn resolve_and_stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
     self.resolve_and_stat_calls.fetch_add(1, Ordering::Relaxed);
     if self.fail_non_root_realpath && !self.is_root(&url) {
       return Box::pin(async move { Err(FsError::not_supported(Some(url), "no realpath")) });
     }
-    self.inner.resolve_and_stat(url, follow)
+    self.inner.resolve_and_stat(url, follow, ctx)
   }
 
-  fn resolve_and_stat_batch(&self, urls: &[Url], opts: StatOptions) -> BoxFuture<'_, Vec<FsResult<ResolveAndStatResult>>> {
+  fn resolve_and_stat_batch(&self, urls: &[Url], opts: StatOptions, ctx: &OpContext) -> BoxFuture<'_, Vec<FsResult<ResolveAndStatResult>>> {
     self.resolve_batches.lock().unwrap().push(urls.iter().map(|u| u.as_str().to_owned()).collect());
     if self.fail_non_root_realpath {
-      let owned: Vec<Url> = urls.to_vec();
+      let (owned, ctx): (Vec<Url>, OpContext) = (urls.to_vec(), ctx.clone());
       return Box::pin(async move {
         let mut out = Vec::with_capacity(owned.len());
         for url in owned {
           if self.is_root(&url) {
-            out.push(self.inner.resolve_and_stat(url, opts.follow).await);
+            out.push(self.inner.resolve_and_stat(url, opts.follow, &ctx).await);
           } else {
             out.push(Err(FsError::not_supported(Some(url), "no realpath")));
           }
@@ -140,7 +142,7 @@ impl FsProvider for HookedLocalFs {
         out
       });
     }
-    self.inner.resolve_and_stat_batch(urls, opts)
+    self.inner.resolve_and_stat_batch(urls, opts, ctx)
   }
 }
 

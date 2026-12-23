@@ -6,7 +6,7 @@ use cordis_fs::entry::{MkdirOptions, RemoveOptions, StatOptions, WriteOptions};
 use cordis_fs::error::{FsError, FsErrorCode};
 use cordis_fs::fs::Fs;
 use cordis_fs::intercept::{FsIntercept, FsPermissionSet};
-use cordis_fs::provider::{Capabilities, FsProvider, SupportedOps};
+use cordis_fs::provider::{Capabilities, FsProvider, OpContext, SupportedOps};
 use cordis_fs::watcher::WatchOptions;
 use url::Url;
 
@@ -336,10 +336,11 @@ async fn custom_provider_defaults_compile_and_return_not_supported() {
 
   let url = Url::parse("custom:///file.txt").unwrap();
   let minimal = MinimalProvider;
-  assert_eq!(minimal.set_permissions(url.clone(), 0o644).await.unwrap_err().code, FsErrorCode::NotSupported);
-  assert_eq!(minimal.copy(url.clone(), Url::parse("custom:///copy.txt").unwrap()).await.unwrap_err().code, FsErrorCode::NotSupported);
-  assert_eq!(minimal.symlink("target".to_owned(), url.clone()).await.unwrap_err().code, FsErrorCode::NotSupported);
-  assert_eq!(minimal.read_link(url).await.unwrap_err().code, FsErrorCode::NotSupported);
+  let ctx = OpContext::unconfined();
+  assert_eq!(minimal.set_permissions(url.clone(), 0o644, &ctx).await.unwrap_err().code, FsErrorCode::NotSupported);
+  assert_eq!(minimal.copy(url.clone(), Url::parse("custom:///copy.txt").unwrap(), &ctx).await.unwrap_err().code, FsErrorCode::NotSupported);
+  assert_eq!(minimal.symlink("target".to_owned(), url.clone(), &ctx).await.unwrap_err().code, FsErrorCode::NotSupported);
+  assert_eq!(minimal.read_link(url, &ctx).await.unwrap_err().code, FsErrorCode::NotSupported);
 
   let fs = Fs::new();
   let _g1 = fs.mount("custom:", Arc::new(MinimalProvider)).unwrap();
