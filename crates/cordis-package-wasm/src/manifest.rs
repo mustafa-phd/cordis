@@ -724,13 +724,24 @@ pub mod signature {
     pub plugin_name: Option<String>,
     pub signature: MlDsa65Signature,
   }
-  #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-  pub struct WasmTrustBundle {
-    pub keys: Vec<MlDsa65PublicKey>,
-  }
   #[derive(Debug, Clone, Default, PartialEq, Eq)]
   pub struct WasmTrustStore {
     inner: TrustStore,
+  }
+
+  impl std::ops::Deref for WasmTrustStore {
+    type Target = TrustStore;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+      &self.inner
+    }
+  }
+
+  impl std::ops::DerefMut for WasmTrustStore {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+      &mut self.inner
+    }
   }
 
   impl WasmSignatureEnvelope {
@@ -768,56 +779,12 @@ pub mod signature {
     pub fn new() -> Self {
       Self::default()
     }
-    pub fn as_inner(&self) -> &TrustStore {
-      &self.inner
-    }
-    pub fn insert(&mut self, pk: MlDsa65PublicKey) -> Blake3Hash {
-      let id = pk.key_id();
-      let _ = self.inner.insert(pk);
-      id
-    }
     pub fn with_key(mut self, pk: MlDsa65PublicKey) -> Self {
-      self.insert(pk);
+      let _ = self.inner.insert(pk);
       self
     }
     pub fn extend_from(&mut self, other: Self) {
       self.inner.extend_from(other.inner);
-    }
-    pub fn revoke(&mut self, id: Blake3Hash) -> bool {
-      self.inner.revoke(id)
-    }
-    pub fn clear_revocation(&mut self, id: &Blake3Hash) -> bool {
-      self.inner.clear_revocation(id)
-    }
-    pub fn clear_revocations(&mut self) {
-      self.inner.clear_revocations();
-    }
-    pub fn is_revoked(&self, id: &Blake3Hash) -> bool {
-      self.inner.is_revoked(id)
-    }
-    pub fn revoked_len(&self) -> usize {
-      self.inner.revoked_len()
-    }
-    pub fn get(&self, id: &Blake3Hash) -> Option<&MlDsa65PublicKey> {
-      self.inner.get(id)
-    }
-    pub fn contains(&self, id: &Blake3Hash) -> bool {
-      self.inner.contains(id)
-    }
-    pub fn remove(&mut self, id: &Blake3Hash) -> Option<MlDsa65PublicKey> {
-      self.inner.remove(id)
-    }
-    pub fn len(&self) -> usize {
-      self.inner.len()
-    }
-    pub fn is_empty(&self) -> bool {
-      self.inner.is_empty()
-    }
-    pub fn key_ids(&self) -> impl Iterator<Item = &Blake3Hash> {
-      self.inner.key_ids()
-    }
-    pub fn to_postcard(&self) -> Result<Vec<u8>, WasmHostError> {
-      self.inner.to_postcard().map_err(|e| WasmHostError::InvalidSignatureEnvelope { reason: e.to_string() })
     }
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, WasmHostError> {
       TrustStore::from_postcard(bytes).map(|inner| Self { inner }).map_err(|e| WasmHostError::InvalidSignatureEnvelope { reason: e.to_string() })

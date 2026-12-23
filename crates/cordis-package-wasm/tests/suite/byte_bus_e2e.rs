@@ -785,3 +785,48 @@ async fn inbound_payload_limits_reject_oversized_calls_and_events_before_enterin
 
   fiber.dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn fiber_dispose_cancels_in_flight_host_rpc_without_hanging_at_acquire_many() {
+  use std::time::Duration;
+  use tokio::sync::Notify;
+
+  let ctx = Context::new();
+  let wasm = guest_wasm_bytes();
+  let rpc_entered = Arc::new(Notify::new());
+  let rpc_entered_cb = Arc::clone(&rpc_entered);
+
+  let stalled = Arc::new(WasmRpcService::new("blocking_host", move |_m, _p| {
+    let entered = Arc::clone(&rpc_entered_cb);
+    Box::pin(async move {
+      entered.notify_one();
+      std::future::pending::<Result<Vec<u8>, String>>().await
+    })
+  }));
+  let _svc_disp = ctx.provide_named("blocking_host", stalled).unwrap();
+
+  let mut limits = WasmResourceLimits::from_profile(WasmResourceProfile::Standard);
+  limits.max_concurrent_instances = 1;
+  limits.max_call_duration = None;
+  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_provides(["dispose_svc"]);
+  let obs = WasmPluginObserver::new();
+  let comp = loader.into_component_with_observer(loader.compile_bytes_async("dispose-cancel", wasm.to_vec()).await.unwrap(), Inject::from_names(["blocking_host"]), Some(obs.clone()));
+  let cfg = WasmPluginConfig::from_value(&E2eConfig { service_name: "dispose_svc".into(), subscribe_topic: String::new(), greeting: "d".into() }).unwrap();
+  let fiber = ctx.components().use_component_with(comp, Arc::new(cfg), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+  let handle = obs.latest_handle().unwrap();
+
+  let req = ProxyCallRequest { service: "blocking_host".into(), method: "hang".into(), payload: Vec::new() };
+  let req_bytes = encode_postcard(&req).unwrap();
+  let call_handle = handle.clone();
+  let in_flight = tokio::spawn(async move { call_handle.call_service_bytes("dispose_svc", "proxy_call", &req_bytes).await });
+
+  // Deterministically wait until the guest call has entered the pending host RPC while holding the sole permit.
+  tokio::time::timeout(Duration::from_secs(2), rpc_entered.notified()).await.expect("in-flight call must enter host RPC");
+
+  // With max_call_duration = None, fiber.dispose() must cancel the in-flight await and complete immediately rather than hanging at acquire_many.
+  tokio::time::timeout(Duration::from_secs(2), fiber.dispose()).await.expect("fiber.dispose() must not hang at acquire_many").unwrap();
+
+  let call_err = tokio::time::timeout(Duration::from_secs(2), in_flight).await.expect("in-flight call task must finish").unwrap().unwrap_err();
+  assert!(call_err.to_string().contains("disposed"), "expected disposed error for cancelled call, got: {call_err}");
+}

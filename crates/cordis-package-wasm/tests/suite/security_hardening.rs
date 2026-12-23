@@ -43,7 +43,7 @@ async fn a1_strict_manifest_compile_enforces_in_memory_and_bound_sidecar_trust()
 
   let kp = MlDsa65Keypair::generate().unwrap();
   let mut trust_store = WasmTrustStore::new();
-  let expected_key_id = trust_store.insert(kp.public_key().clone());
+  let expected_key_id = trust_store.insert(kp.public_key().clone()).unwrap();
 
   let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_store(trust_store);
   assert_eq!(loader.trust_policy(), WasmTrustPolicy::Strict);

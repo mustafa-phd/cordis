@@ -36,7 +36,7 @@ async fn rejects_core_wasm_modules_across_file_byte_signed_and_manifest_entrypoi
 
   let kp = MlDsa65Keypair::generate().expect("generate keypair");
   let mut trust_store = WasmTrustStore::new();
-  trust_store.insert(kp.public_key().clone());
+  trust_store.insert(kp.public_key().clone()).unwrap();
 
   let allow_unsigned_loader = WasmPluginLoader::with_defaults().expect("loader").with_trust_policy(WasmTrustPolicy::AllowUnsigned);
 

@@ -34,7 +34,7 @@ async fn strict_policy_accepts_valid_signed_wasm_and_rejects_unsigned_tampered_a
   let trusted_kp = MlDsa65Keypair::generate().unwrap();
   let untrusted_kp = MlDsa65Keypair::generate().unwrap();
   let mut store = WasmTrustStore::new();
-  let trusted_key_id = store.insert(trusted_kp.public_key().clone());
+  let trusted_key_id = store.insert(trusted_kp.public_key().clone()).unwrap();
 
   let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_store(store);
   assert_eq!(loader.trust_policy(), WasmTrustPolicy::Strict);
@@ -106,7 +106,7 @@ async fn allow_unsigned_opt_out_and_manifest_blake3_pin_and_ledger_lifecycle() {
 
   let kp = MlDsa65Keypair::generate().unwrap();
   let mut store = WasmTrustStore::new();
-  store.insert(kp.public_key().clone());
+  store.insert(kp.public_key().clone()).unwrap();
 
   let dev_loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
 
@@ -149,7 +149,7 @@ async fn compile_file_with_manifest_async_validation_sidecar_and_name_fallback()
   let kp = MlDsa65Keypair::generate().unwrap();
   let expected_key_id = kp.public_key().key_id();
   let mut store = WasmTrustStore::new();
-  store.insert(kp.public_key().clone());
+  store.insert(kp.public_key().clone()).unwrap();
 
   let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_store(store);
   let blank_name_manifest = WasmPluginManifest::new("   ").with_expected_blake3(digest.to_hex());
@@ -207,7 +207,7 @@ async fn compile_bytes_with_manifest_async_strict_rejection_name_fallback_and_si
   let kp = MlDsa65Keypair::generate().unwrap();
   let expected_key_id = kp.public_key().key_id();
   let mut store = WasmTrustStore::new();
-  store.insert(kp.public_key().clone());
+  store.insert(kp.public_key().clone()).unwrap();
 
   let strict_loader = WasmPluginLoader::with_defaults().unwrap().with_trust_store(store);
 
@@ -324,7 +324,7 @@ async fn v1_0_0_strict_ml_dsa_65_signature_blake3_pin_and_ledger_verification() 
   let trusted_kp = MlDsa65Keypair::generate().unwrap();
   let untrusted_kp = MlDsa65Keypair::generate().unwrap();
   let mut store = WasmTrustStore::new();
-  let trusted_key_id = store.insert(trusted_kp.public_key().clone());
+  let trusted_key_id = store.insert(trusted_kp.public_key().clone()).unwrap();
 
   let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_store(store);
   assert_eq!(loader.trust_policy(), WasmTrustPolicy::Strict);
