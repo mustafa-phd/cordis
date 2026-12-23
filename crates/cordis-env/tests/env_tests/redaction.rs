@@ -58,8 +58,8 @@ fn env_map_debug_redacts_sensitive_keys_and_preserves_postcard_round_trip() {
     );
     assert!(!dbg.contains("pw-top-secret-456"), "secret leaked: {dbg}");
 
-    let bytes = env_map.to_postcard().expect("encode EnvMap");
-    let decoded = EnvMap::from_postcard(&bytes).expect("decode EnvMap");
+    let bytes = postcard::to_allocvec(&env_map).expect("encode EnvMap");
+    let decoded: EnvMap = postcard::from_bytes(&bytes).expect("decode EnvMap");
     assert_eq!(decoded, env_map);
 
     let decoded_dbg = format!("{decoded:?}");
