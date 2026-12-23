@@ -25,6 +25,7 @@ cordis-fs = { path = "../cordis-fs" }
 cordis-server = { path = "../cordis-server", default-features = false, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+serde_json = { workspace = true, features = ["unbounded_depth"] }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 url = { workspace = true }
 

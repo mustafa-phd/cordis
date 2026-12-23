@@ -1300,3 +1300,87 @@ async fn arcswap_snapshot_concurrent_renders_live_invalidation_scoped_lookups_an
   let streamed = collect_stream(svc.render_stream("pages/home.cordis", &p).unwrap()).await;
   assert_eq!(streamed, "<div>&lt;ok&gt;:<em>v2</em></div>");
 }
+
+#[tokio::test]
+async fn per_entry_atomic_slots_handle_concurrent_cold_start_shrink_hmr_dir_evict_and_unscoped_rel_paths() {
+  use std::sync::{Arc, Barrier};
+
+  // 1. Concurrent cold-start rendering across many templates with shared component.
+  let svc = Arc::new(TemplateService::new());
+  svc.register_template("shared/Chip.cordis", "<i>{label}</i>").unwrap();
+  for i in 0..64 {
+    svc.register_template(format!("pages/p{i}.cordis"), &format!("---\nimport Chip from \"../shared/Chip.cordis\";\n---\n<p data-i=\"{i}\"><Chip label=\"v{i}\" /></p>")).unwrap();
+  }
+  let barrier = Arc::new(Barrier::new(4));
+  let mut handles = Vec::new();
+  for t in 0..4 {
+    let svc_c = Arc::clone(&svc);
+    let bar_c = Arc::clone(&barrier);
+    handles.push(std::thread::spawn(move || {
+      bar_c.wait();
+      for i in 0..64 {
+        let idx = (i + t * 17) % 64;
+        let resp = svc_c.render(format!("pages/p{idx}.cordis"), &HashMap::new()).unwrap();
+        assert_eq!(resp.html, format!("<p data-i=\"{idx}\"><i>v{idx}</i></p>"));
+      }
+    }));
+  }
+  for h in handles {
+    h.join().unwrap();
+  }
+
+  // 2. Unscoped relative path (`./pages/p0.cordis`) normalizes and hits the same cached resolved entry.
+  let (_app, provided) = start_template_service().await;
+  provided.register_template("components/Tag.cordis", "<b>tag</b>").unwrap();
+  provided.register_template("pages/home.cordis", "---\nimport Tag from \"../components/Tag.cordis\";\n---\n<div><Tag /></div>").unwrap();
+  let rc1 = provided.render_context_for("pages/home.cordis");
+  let rc2 = provided.render_context_for("./pages/home.cordis");
+  assert!(Arc::ptr_eq(&rc1.components, &rc2.components), "relative unscoped path must hit the same cached resolved graph");
+  let call_resp = provided.call(TemplateRequest { path: "./pages/home.cordis".into(), props: HashMap::new() }).unwrap();
+  assert_eq!(call_resp.html, "<div><b>tag</b></div>");
+
+  // 3. Capacity shrinkage via `set_max_artifacts` evicts excess entries cleanly in one pass.
+  {
+    let cache_arc = svc.cache();
+    let mut cache = cache_arc.write().unwrap();
+    cache.set_max_artifacts(8);
+    assert!(cache.artifact_count() <= 8);
+  }
+
+  // 4. HMR reload invalidation clears affected entries and refreshes rendered output.
+  {
+    let cache_arc = provided.cache();
+    let mut cache = cache_arc.write().unwrap();
+    let (_, affected) = cache.reload_source("components/Tag.cordis", "<em>tag2</em>").unwrap();
+    assert_eq!(affected.len(), 2);
+  }
+  assert!(matches!(provided.render("pages/home.cordis", &HashMap::new()), Err(TemplateError::Cache(_))));
+  provided.register_template("pages/home.cordis", "---\nimport Tag from \"../components/Tag.cordis\";\n---\n<div><Tag /></div>").unwrap();
+  assert_eq!(provided.render("./pages/home.cordis", &HashMap::new()).unwrap().html, "<div><em>tag2</em></div>");
+
+  // 5. Directory eviction (`evict_dir`) via TemplateWatcher removes all templates under the removed dir and invalidates dependents.
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    use cordis_fs::{WatchEvent, WatchEventKind, WatchOptions, Watcher};
+    use cordis_template::TemplateWatcher;
+
+    let root_url = url::Url::parse("file:///site").unwrap();
+    let dir_url = url::Url::parse("file:///site/blog").unwrap();
+    let watcher = Arc::new(Watcher::new(root_url, WatchOptions::default()));
+    let dir_svc = TemplateService::new();
+    dir_svc.register_template("blog/part.cordis", "<span>part</span>").unwrap();
+    dir_svc.register_template("blog/post.cordis", "---\nimport Part from \"./part.cordis\";\n---\n<article><Part /></article>").unwrap();
+    dir_svc.register_template("keep/about.cordis", "<p>keep</p>").unwrap();
+    assert_eq!(dir_svc.render("blog/post.cordis", &HashMap::new()).unwrap().html, "<article><span>part</span></article>");
+    assert_eq!(dir_svc.render("keep/about.cordis", &HashMap::new()).unwrap().html, "<p>keep</p>");
+
+    let tw = TemplateWatcher::attach(Arc::clone(&watcher), dir_svc.cache(), None);
+    watcher.emit_event(WatchEvent { url: dir_url, kind: WatchEventKind::RemoveDir });
+    assert!(dir_svc.get_by_path("blog/part.cordis").is_none());
+    assert!(dir_svc.get_by_path("blog/post.cordis").is_none());
+    assert!(matches!(dir_svc.render("blog/post.cordis", &HashMap::new()), Err(TemplateError::Cache(_))));
+    assert_eq!(dir_svc.render("keep/about.cordis", &HashMap::new()).unwrap().html, "<p>keep</p>");
+    tw.dispose();
+    watcher.dispose();
+  }
+}
