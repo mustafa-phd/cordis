@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use cordis_cli::run_supervised_worker;
 use cordis_cli::{ConfigBootstrap, DEFAULT_MAX_FRAME_SIZE, ExitPayload, HeartbeatPayload, IpcMessage, SharedState, StartPayload, encode_frame};
-use cordis_cli::{DaemonConfig, SignalKind, WorkerConfig};
+use cordis_cli::{DaemonConfig, EXIT_CODE_FATAL, EXIT_CODE_RELOAD, SignalKind, WorkerConfig};
 use cordis_cli::{Supervisor, WorkerLaunchSpec, bind_unix_listener};
 use cordis_cli::{read_frame, write_frame};
 use tokio::io::AsyncWriteExt;
@@ -96,6 +96,29 @@ async fn supervisor_worker_helper() {
       stream.write_all(&[0xff, 0xff, 0xff]).await.expect("write corrupt body");
       stream.flush().await.expect("flush corrupt frame");
       std::future::pending::<()>().await;
+    }
+    "shared_reload" => {
+      if bootstrap.shared.entries.get("generation").map(Vec::as_slice) == Some(b"1".as_slice()) {
+        assert!(bootstrap.shared.start_time_ms > 0, "shared start_time_ms must be preserved");
+        write_frame(&mut stream, &IpcMessage::Exit(ExitPayload { signal: None, reason: Some("shared state verified".into()) }), DEFAULT_MAX_FRAME_SIZE).await.expect("send Exit");
+      } else {
+        let mut next = bootstrap.shared.clone();
+        next.entries.insert("generation".into(), b"1".to_vec());
+        write_frame(&mut stream, &IpcMessage::Shared(next), DEFAULT_MAX_FRAME_SIZE).await.expect("send Shared");
+        drop(stream);
+        std::process::exit(EXIT_CODE_RELOAD);
+      }
+    }
+    "fatal_exit" => {
+      drop(stream);
+      std::process::exit(EXIT_CODE_FATAL);
+    }
+    "crash_once_for_backoff" => {
+      if let Ok(marker) = std::env::var("CORDIS_TEST_BACKOFF_PID_FILE") {
+        std::fs::write(marker, std::process::id().to_string()).expect("write worker pid");
+      }
+      drop(stream);
+      std::process::exit(1);
     }
     other => panic!("unknown CORDIS_TEST_WORKER_MODE: {other:?}"),
   }
@@ -360,11 +383,13 @@ async fn supervised_worker_sends_exit_ipc_on_sigterm_and_supervisor_cleans_sock_
 
   // Wait until the supervisor child process creates its cordis-ipc-* directory in tmp_dir.
   let created = tokio::time::timeout(Duration::from_secs(5), async {
+    let mut tick = tokio::time::interval(Duration::from_millis(10));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
+      tick.tick().await;
       if std::fs::read_dir(&tmp_dir).is_ok_and(|rd| rd.filter_map(Result::ok).any(|e| e.file_name().to_string_lossy().starts_with("cordis-ipc-"))) {
         return true;
       }
-      tokio::task::yield_now().await;
     }
   })
   .await
@@ -489,4 +514,127 @@ async fn supervised_worker_shuts_down_runtime_cleanly_on_ipc_error() {
     .expect("worker must return Ok(1) after clean shutdown instead of Err(IpcError)");
   assert_eq!(code, 1, "worker must return non-zero exit code 1 on IPC error");
   assert!(ledger_path.is_file(), "rt.shutdown(None) must flush the integrity ledger to {} before exiting", ledger_path.display());
+}
+
+#[tokio::test]
+async fn supervisor_persists_shared_state_across_reload_restarts_and_stops_on_fatal() {
+  let dir = TempDir::new("shared-reload-fatal");
+
+  // 1. IpcMessage::Shared persists across EXIT_CODE_RELOAD restart.
+  let reload_cfg = WorkerConfig { daemon: DaemonConfig { enabled: true, auto_restart: false, max_restarts: 0, ..DaemonConfig::default() }, ..WorkerConfig::default() };
+  let reload_outcome = tokio::time::timeout(Duration::from_secs(10), Supervisor::new(reload_cfg, worker_launch_spec(dir.path(), "shared_reload")).run())
+    .await
+    .expect("shared_reload supervisor timed out")
+    .expect("shared_reload supervisor failed");
+  assert_eq!(reload_outcome.exit_code, 0, "outcome: {reload_outcome:?}");
+  assert_eq!(reload_outcome.restarts, 1, "expected 1 reload restart: {reload_outcome:?}");
+
+  // 2. EXIT_CODE_FATAL stops immediately with 0 restarts even when auto_restart=true.
+  let fatal_cfg = WorkerConfig { daemon: DaemonConfig { enabled: true, auto_restart: true, max_restarts: 5, restart_delay_ms: 10, ..DaemonConfig::default() }, ..WorkerConfig::default() };
+  let fatal_outcome = tokio::time::timeout(Duration::from_secs(10), Supervisor::new(fatal_cfg, worker_launch_spec(dir.path(), "fatal_exit")).run())
+    .await
+    .expect("fatal_exit supervisor timed out")
+    .expect("fatal_exit supervisor failed");
+  assert_eq!(fatal_outcome.restarts, 0, "EXIT_CODE_FATAL must not restart: {fatal_outcome:?}");
+  assert_eq!(fatal_outcome.exit_code, EXIT_CODE_FATAL, "outcome: {fatal_outcome:?}");
+  assert!(fatal_outcome.stop_reason.contains("fatal"), "unexpected stop_reason: {}", fatal_outcome.stop_reason);
+}
+
+#[tokio::test]
+#[ignore]
+async fn supervisor_signal_driver_helper() {
+  let Ok(phase) = std::env::var("CORDIS_TEST_SIGNAL_PHASE") else {
+    return;
+  };
+  let work_dir = PathBuf::from(std::env::var("CORDIS_TEST_SIGNAL_DIR").expect("CORDIS_TEST_SIGNAL_DIR"));
+  let outcome_file = PathBuf::from(std::env::var("CORDIS_TEST_OUTCOME_FILE").expect("CORDIS_TEST_OUTCOME_FILE"));
+
+  let (config, spec) = match phase.as_str() {
+    "startup" => {
+      let marker = work_dir.join("startup.ready");
+      let wrapper = work_dir.join("startup-block.sh");
+      std::fs::write(&wrapper, format!("#!/bin/sh\ntouch '{}'\nexec sleep 30\n", marker.display())).expect("write startup blocker");
+      std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).expect("chmod startup blocker");
+      (
+        WorkerConfig { daemon: DaemonConfig { enabled: true, auto_restart: true, max_restarts: 3, ..DaemonConfig::default() }, ..WorkerConfig::default() },
+        WorkerLaunchSpec { program: wrapper, pre_args: Vec::new(), extra_env: Vec::new() },
+      )
+    }
+    "backoff" => {
+      let pid_file = work_dir.join("worker.pid");
+      let mut spec = worker_launch_spec(&work_dir, "crash_once_for_backoff");
+      spec.extra_env.push(("CORDIS_TEST_BACKOFF_PID_FILE".into(), pid_file.to_string_lossy().into_owned()));
+      (
+        WorkerConfig {
+          daemon: DaemonConfig { enabled: true, auto_restart: true, max_restarts: 3, restart_delay_ms: 5_000, max_restart_delay_ms: 5_000, ..DaemonConfig::default() },
+          ..WorkerConfig::default()
+        },
+        spec,
+      )
+    }
+    other => panic!("unknown CORDIS_TEST_SIGNAL_PHASE: {other:?}"),
+  };
+
+  let outcome = Supervisor::new(config, spec).run().await.expect("supervisor driver run");
+  std::fs::write(&outcome_file, format!("{}|{}|{}", outcome.exit_code, outcome.restarts, outcome.stop_reason)).expect("write outcome");
+}
+
+#[tokio::test]
+async fn supervisor_handles_sigterm_sigint_sighup_during_startup_and_restart_backoff() {
+  let exe = std::env::current_exe().expect("current_exe");
+
+  for (sig_flag, sig_kind) in [("-TERM", SignalKind::SigTerm), ("-INT", SignalKind::SigInt), ("-HUP", SignalKind::SigHup)] {
+    for phase in ["startup", "backoff"] {
+      let dir = TempDir::new(&format!("sup-sig-{phase}-{}", sig_kind.as_str()));
+      let outcome_file = dir.path().join("outcome.txt");
+
+      let mut child = tokio::process::Command::new(&exe)
+        .args(["--exact", "supervisor_heartbeat_signal_tests::supervisor_signal_driver_helper", "--ignored", "--nocapture"])
+        .env("CORDIS_TEST_SIGNAL_PHASE", phase)
+        .env("CORDIS_TEST_SIGNAL_DIR", dir.path())
+        .env("CORDIS_TEST_OUTCOME_FILE", &outcome_file)
+        .spawn()
+        .expect("spawn supervisor signal driver");
+
+      // Wait deterministically for the supervisor to reach the target phase using a paced interval.
+      let ready = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+          tick.tick().await;
+          if phase == "startup" {
+            if dir.path().join("startup.ready").is_file() {
+              return true;
+            }
+          } else if let Ok(pid_str) = std::fs::read_to_string(dir.path().join("worker.pid")) {
+            let pid = pid_str.trim();
+            if !pid.is_empty() && !std::process::Command::new("kill").args(["-0", pid]).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success()) {
+              // Worker has exited and been reaped; supervisor is now sleeping in restart backoff.
+              tokio::time::sleep(Duration::from_millis(30)).await;
+              return true;
+            }
+          }
+        }
+      })
+      .await
+      .unwrap_or(false);
+      assert!(ready, "timed out waiting for supervisor {phase} phase ({sig_kind})");
+
+      let spid = child.id().expect("driver pid").to_string();
+      let kstatus = std::process::Command::new("kill").args([sig_flag, &spid]).status().expect("send signal");
+      assert!(kstatus.success(), "kill {sig_flag} failed");
+
+      let status = tokio::time::timeout(Duration::from_secs(5), child.wait()).await.expect("driver exit timeout").expect("driver wait");
+      assert!(status.success(), "supervisor driver should exit 0 after recording outcome ({phase}/{sig_kind}): {status:?}");
+
+      let recorded = std::fs::read_to_string(&outcome_file).expect("read recorded outcome");
+      let parts: Vec<&str> = recorded.splitn(3, '|').collect();
+      assert_eq!(parts.len(), 3, "malformed outcome: {recorded}");
+      assert_eq!(parts[0].parse::<i32>().unwrap(), sig_kind.exit_code(), "{phase}/{sig_kind} exit_code mismatch: {recorded}");
+      let expected_restarts = if phase == "startup" { 0 } else { 1 };
+      assert_eq!(parts[1].parse::<usize>().unwrap(), expected_restarts, "{phase}/{sig_kind} restarts mismatch: {recorded}");
+      let expected_phrase = if phase == "startup" { "during startup" } else { "during restart backoff" };
+      assert!(parts[2].contains(expected_phrase) && parts[2].contains(sig_kind.as_str()), "unexpected stop_reason for {phase}/{sig_kind}: {}", parts[2]);
+    }
+  }
 }

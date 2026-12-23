@@ -345,6 +345,8 @@ async fn run_dev_reports_initial_build_failures_and_manages_hmr_server_lifecycle
   let fail_opts = DevOptions {
     config: base_worker_config(cfg_path.clone()),
     build: BuildRunOptions::default(),
+    plugins: Vec::new(),
+    skip_build: false,
     env: EnvLoadOptions::default(),
     debounce_ms: 50,
     hmr_port: 0,
@@ -364,6 +366,8 @@ async fn run_dev_reports_initial_build_failures_and_manages_hmr_server_lifecycle
   let dev_opts = DevOptions {
     config: base_worker_config(cfg_path.clone()),
     build: BuildRunOptions::default(),
+    plugins: Vec::new(),
+    skip_build: false,
     env: EnvLoadOptions::default(),
     debounce_ms: 50,
     hmr_port: port,
@@ -397,8 +401,17 @@ async fn run_dev_reports_initial_build_failures_and_manages_hmr_server_lifecycle
   // 3. --no-hmr does NOT bind the HMR port and shuts down cleanly.
   let (ready_tx2, ready_rx2) = tokio::sync::oneshot::channel::<()>();
   let (tx2, rx2) = tokio::sync::oneshot::channel::<()>();
-  let no_hmr_opts =
-    DevOptions { config: base_worker_config(cfg_path), build: BuildRunOptions::default(), env: EnvLoadOptions::default(), debounce_ms: 50, hmr_port: port, hmr_port_explicit: false, no_hmr: true };
+  let no_hmr_opts = DevOptions {
+    config: base_worker_config(cfg_path),
+    build: BuildRunOptions::default(),
+    plugins: Vec::new(),
+    skip_build: false,
+    env: EnvLoadOptions::default(),
+    debounce_ms: 50,
+    hmr_port: port,
+    hmr_port_explicit: false,
+    no_hmr: true,
+  };
   let penv_clone2 = penv.clone();
   let handle2 = tokio::spawn(async move {
     run_dev_with_shutdown(no_hmr_opts, &penv_clone2, async move {
@@ -663,7 +676,17 @@ async fn run_dev_rebuilds_under_continuous_source_writes() {
   let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
   let mut cfg = base_worker_config(cfg_path);
   cfg.allow_unsigned_wasm = true;
-  let dev_opts = DevOptions { config: cfg, build: BuildRunOptions::default(), env: EnvLoadOptions::default(), debounce_ms: 160, hmr_port, hmr_port_explicit: false, no_hmr: false };
+  let dev_opts = DevOptions {
+    config: cfg,
+    build: BuildRunOptions::default(),
+    plugins: Vec::new(),
+    skip_build: false,
+    env: EnvLoadOptions::default(),
+    debounce_ms: 160,
+    hmr_port,
+    hmr_port_explicit: false,
+    no_hmr: false,
+  };
   let penv = BTreeMap::new();
   let dev_handle = tokio::spawn(async move {
     run_dev_with_shutdown(dev_opts, &penv, async move {
@@ -812,6 +835,8 @@ async fn run_dev_wires_css_prebuilt_wasm_template_reload_and_broadcasts_compile_
   let dev_opts = DevOptions {
     config: wcfg,
     build: BuildRunOptions::default(),
+    plugins: Vec::new(),
+    skip_build: false,
     env: EnvLoadOptions { no_env: true, ..EnvLoadOptions::default() },
     debounce_ms: 40,
     hmr_port: port,
@@ -1145,4 +1170,144 @@ async fn cli_dev_reloads_dotenv_for_runtime_and_debounced_plugin_rebuilds() {
   let _ = wait_for_file_contains(&build_log, "DYNAMIC=v2|REMOVABLE=|SHADOWED=from-os", Duration::from_secs(8)).await;
 
   stop_child_gracefully(&mut child).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_dev_supports_plugin_filter_rejects_unknown_ids_and_skip_build() {
+  let dir = TempDir::new("dev-plugin-skip-build");
+  let cfg_path = dir.path().join("cordis.yml");
+  let src_a = dir.path().join("plug-a");
+  let src_b = dir.path().join("plug-b");
+  let stub_wasm = dir.path().join("stub.wasm");
+  let out_a = dir.path().join("a.wasm");
+  let out_b = dir.path().join("b.wasm");
+  let build_log = dir.path().join("builds.log");
+  std::fs::create_dir_all(&src_a).unwrap();
+  std::fs::create_dir_all(&src_b).unwrap();
+  std::fs::write(src_a.join("main.rs"), "// a\n").unwrap();
+  std::fs::write(src_b.join("main.rs"), "// b\n").unwrap();
+  std::fs::write(&stub_wasm, build_static_plugin_wasm(b"v1", b"ev")).unwrap();
+
+  let cp_a = format!("cp '{}' '{}' && echo a >> '{}'", stub_wasm.display(), out_a.display(), build_log.display());
+  let cp_b = format!("cp '{}' '{}' && echo b >> '{}'", stub_wasm.display(), out_b.display(), build_log.display());
+  std::fs::write(
+    &cfg_path,
+    format!(
+      "- id: env-svc\n  name: \"@cordisjs/env\"\n  builds:\n    - id: alpha\n      source: \"{}\"\n      output: \"{}\"\n      build:\n        - \"sh\"\n        - \"-c\"\n        - \"{}\"\n    - id: beta\n      source: \"{}\"\n      output: \"{}\"\n      build:\n        - \"sh\"\n        - \"-c\"\n        - \"{}\"\n",
+      src_a.display(),
+      out_a.display(),
+      cp_a,
+      src_b.display(),
+      out_b.display(),
+      cp_b
+    ),
+  )
+  .unwrap();
+
+  let penv = BTreeMap::new();
+
+  // 1. Unknown --plugin ID fails fast before NativeRuntime boots with cordis build diagnostics.
+  let unknown_opts = DevOptions {
+    config: base_worker_config(cfg_path.clone()),
+    build: BuildRunOptions::default(),
+    plugins: vec!["missing-plug".into()],
+    skip_build: false,
+    env: EnvLoadOptions { no_env: true, ..EnvLoadOptions::default() },
+    debounce_ms: 40,
+    hmr_port: 0,
+    hmr_port_explicit: false,
+    no_hmr: true,
+  };
+  let err = run_dev_with_shutdown(unknown_opts, &penv, std::future::pending::<()>()).await.expect_err("unknown --plugin must fail fast");
+  let err_msg = err.to_string();
+  assert!(err_msg.contains("unknown plugin `missing-plug`"), "unexpected error: {err_msg}");
+  assert!(err_msg.contains("alpha") && err_msg.contains("beta"), "error must list configured plugins: {err_msg}");
+  assert!(!out_a.exists() && !out_b.exists(), "no plugin should build when --plugin is unknown");
+
+  // 2. Empty --plugin ID fails fast before NativeRuntime boots.
+  let empty_opts = DevOptions {
+    config: base_worker_config(cfg_path.clone()),
+    build: BuildRunOptions::default(),
+    plugins: vec!["  ".into()],
+    skip_build: false,
+    env: EnvLoadOptions { no_env: true, ..EnvLoadOptions::default() },
+    debounce_ms: 40,
+    hmr_port: 0,
+    hmr_port_explicit: false,
+    no_hmr: true,
+  };
+  let empty_err = run_dev_with_shutdown(empty_opts, &penv, std::future::pending::<()>()).await.expect_err("empty --plugin must fail fast");
+  assert!(empty_err.to_string().contains("cannot be empty"), "unexpected error: {empty_err}");
+
+  // 3. --plugin alpha builds only alpha and leaves beta unbuilt.
+  let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+  let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+  let mut filtered_cfg = base_worker_config(cfg_path.clone());
+  filtered_cfg.allow_unsigned_wasm = true;
+  let filtered_opts = DevOptions {
+    config: filtered_cfg,
+    build: BuildRunOptions::default(),
+    plugins: vec!["alpha".into()],
+    skip_build: false,
+    env: EnvLoadOptions { no_env: true, ..EnvLoadOptions::default() },
+    debounce_ms: 40,
+    hmr_port: 0,
+    hmr_port_explicit: false,
+    no_hmr: true,
+  };
+  let penv_c = penv.clone();
+  let handle = tokio::spawn(async move {
+    run_dev_with_shutdown(filtered_opts, &penv_c, async move {
+      let _ = ready_tx.send(());
+      let _ = shutdown_rx.await;
+    })
+    .await
+  });
+  tokio::time::timeout(Duration::from_secs(5), ready_rx).await.expect("filtered dev startup timed out").expect("filtered dev exited early");
+  assert!(out_a.is_file(), "alpha must be built when selected with --plugin alpha");
+  assert!(!out_b.exists(), "beta must not be built when filtered to alpha");
+  let _ = shutdown_tx.send(());
+  assert_eq!(handle.await.unwrap().expect("clean filtered dev shutdown"), 0);
+
+  // 4. --skip-build skips initial build so pre-built artifact boots immediately while watch rebuilds still sign & run.
+  let skip_cfg_path = dir.path().join("skip.yml");
+  let prebuilt = dir.path().join("prebuilt.wasm");
+  let skip_log = dir.path().join("skip-builds.log");
+  std::fs::write(&prebuilt, build_static_plugin_wasm(b"v1", b"ev")).unwrap();
+  let skip_cmd = format!("cp '{}' '{}' && echo rebuilt >> '{}'", stub_wasm.display(), prebuilt.display(), skip_log.display());
+  std::fs::write(&skip_cfg_path, format!("- id: prebuilt-plug\n  name: \"./prebuilt.wasm\"\n  source: \"{}\"\n  build:\n    - \"sh\"\n    - \"-c\"\n    - \"{}\"\n", src_a.display(), skip_cmd))
+    .unwrap();
+
+  let (ready_tx2, ready_rx2) = tokio::sync::oneshot::channel::<()>();
+  let (shutdown_tx2, shutdown_rx2) = tokio::sync::oneshot::channel::<()>();
+  let mut skip_wcfg = base_worker_config(skip_cfg_path);
+  skip_wcfg.allow_unsigned_wasm = true;
+  let skip_opts = DevOptions {
+    config: skip_wcfg,
+    build: BuildRunOptions::default(),
+    plugins: Vec::new(),
+    skip_build: true,
+    env: EnvLoadOptions { no_env: true, ..EnvLoadOptions::default() },
+    debounce_ms: 40,
+    hmr_port: 0,
+    hmr_port_explicit: false,
+    no_hmr: true,
+  };
+  let handle2 = tokio::spawn(async move {
+    run_dev_with_shutdown(skip_opts, &penv, async move {
+      let _ = ready_tx2.send(());
+      let _ = shutdown_rx2.await;
+    })
+    .await
+  });
+  tokio::time::timeout(Duration::from_secs(5), ready_rx2).await.expect("skip-build dev startup timed out").expect("skip-build dev exited early");
+  assert!(!skip_log.exists(), "initial build must be skipped when --skip-build is set");
+
+  // Editing source after startup still triggers watch rebuild.
+  std::fs::write(src_a.join("main.rs"), "// trigger watch rebuild\n").unwrap();
+  let _ = wait_for_file_contains(&skip_log, "rebuilt", Duration::from_secs(5)).await;
+
+  let _ = shutdown_tx2.send(());
+  assert_eq!(handle2.await.unwrap().expect("clean skip-build dev shutdown"), 0);
 }

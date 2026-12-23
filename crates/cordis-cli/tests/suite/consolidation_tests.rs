@@ -67,12 +67,26 @@ fn export_config_json_schema_preserves_all_service_schemas() {
 
 #[test]
 fn canonical_module_paths_remain_accessible() {
-  let _ = cordis_cli::DEFAULT_WIT_VERSION;
-  let _ = std::any::type_name::<cordis_cli::IpcMessage>();
-  let _ = cordis_cli::MAX_EXPANSION_DEPTH;
-  let _ = std::any::type_name::<cordis_cli::CliEnvResult>();
-  let _ = std::any::type_name::<cordis_cli::WatchDebouncer<String>>();
-  let _ = cordis_cli::register_builtin_components;
+  assert!(!cordis_cli::DEFAULT_WIT_VERSION.is_empty());
+  assert!(std::any::type_name::<cordis_cli::IpcMessage>().ends_with("IpcMessage"));
+  const { assert!(cordis_cli::MAX_EXPANSION_DEPTH > 0) };
+  assert!(std::any::type_name::<cordis_cli::CliEnvResult>().ends_with("CliEnvResult"));
+  assert!(std::any::type_name::<cordis_cli::WatchDebouncer<String>>().contains("WatchDebouncer"));
+
+  let map = ComponentMap::new();
+  let logger_svc = cordis_logger::LoggerService::new();
+  cordis_cli::register_builtin_components(
+    &map,
+    Fs::new(),
+    logger_svc.logger("test"),
+    None,
+    None,
+    cordis_cli::ServerRouteRegistry::new(),
+    false,
+    #[cfg(feature = "http")]
+    None,
+  );
+  assert!(map.get("@cordisjs/env").is_some(), "register_builtin_components must register @cordisjs/env");
 }
 
 #[tokio::test]

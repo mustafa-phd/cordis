@@ -598,6 +598,8 @@ async fn dev_no_hmr_skips_hmr_server_and_rebuilds_cleanly() {
       ..Default::default()
     },
     build: BuildRunOptions::default(),
+    plugins: Vec::new(),
+    skip_build: false,
     env: env_opts,
     debounce_ms: 40,
     hmr_port,
