@@ -1,5 +1,7 @@
 use super::render_sync;
-use cordis_ssr::{fragment, h};
+use cordis_ssr::{
+    ClientDirective, Html, document, fragment, h, raw, write_island_open_with_encoded_props,
+};
 
 #[test]
 fn write_static_fallback_sanitizes_attrs_and_preserves_safe_urls() {
@@ -64,4 +66,79 @@ fn write_static_fallback_sanitizes_attrs_and_preserves_safe_urls() {
     assert!(out.contains(
         r#"<a href="https://example.com/safe?a=1&amp;b=2" data-href="javascript:kept-custom-attr">ok</a>"#
     ));
+}
+
+#[test]
+fn splice_head_handles_present_raw_and_missing_closing_head_tags() {
+    // 1. With h("head") offset tracked directly.
+    let with_head = document(
+        "en",
+        h("head").child(h("title").text("Base")),
+        h("body").child(fragment([
+            Html::Head(vec![
+                h("meta").attr("name", "description").attr("content", "A&B"),
+            ]),
+            h("p").text("body"),
+        ])),
+    );
+    assert_eq!(
+        render_sync(with_head),
+        r#"<!doctype html><html lang="en"><head><title>Base</title><meta name="description" content="A&amp;B"></head><body><p>body</p></body></html>"#
+    );
+
+    // 2. With raw "</head>" tag (fallback find("</head>") path).
+    let with_raw_head = fragment([
+        raw("<html><head><title>Raw</title></head><body>"),
+        Html::Head(vec![
+            h("link").attr("rel", "stylesheet").attr("href", "/a.css"),
+        ]),
+        raw("</body></html>"),
+    ]);
+    assert_eq!(
+        render_sync(with_raw_head),
+        r#"<html><head><title>Raw</title><link rel="stylesheet" href="/a.css"></head><body></body></html>"#
+    );
+
+    // 3. Without any "</head>" tag (prepends head at index 0).
+    let without_head = fragment([
+        h("main").text("content"),
+        Html::Head(vec![h("title").text("Prepended")]),
+    ]);
+    assert_eq!(
+        render_sync(without_head),
+        "<title>Prepended</title><main>content</main>"
+    );
+
+    // 4. Empty head content leaves HTML untouched.
+    let empty_head = fragment([Html::Head(vec![]), h("p").text("plain")]);
+    assert_eq!(render_sync(empty_head), "<p>plain</p>");
+}
+
+#[test]
+fn write_island_open_streams_escaped_name_directives_and_props() {
+    let mut media_out = String::new();
+    write_island_open_with_encoded_props(
+        "Nav<\"&'>",
+        "props<\"&'>",
+        Some(&ClientDirective::Media(
+            "(min-width: 1px) & 'a'<\"b\">".into(),
+        )),
+        &mut media_out,
+    );
+    assert_eq!(
+        media_out,
+        "<cordis-island data-cordis-island=\"Nav&lt;&quot;&amp;&#39;&gt;\" data-cordis-client=\"media\" data-cordis-media=\"(min-width: 1px) &amp; &#39;a&#39;&lt;&quot;b&quot;&gt;\" data-cordis-props=\"props&lt;&quot;&amp;&#39;&gt;\">"
+    );
+
+    let mut only_out = String::new();
+    write_island_open_with_encoded_props(
+        "Chart",
+        "AQID",
+        Some(&ClientDirective::Only(Some("wasm'&\"<>".into()))),
+        &mut only_out,
+    );
+    assert_eq!(
+        only_out,
+        "<cordis-island data-cordis-island=\"Chart\" data-cordis-client=\"only\" data-cordis-only=\"wasm&#39;&amp;&quot;&lt;&gt;\" data-cordis-props=\"AQID\">"
+    );
 }

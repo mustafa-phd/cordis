@@ -1,30 +1,150 @@
 //! SIMD-accelerated HTML escaping, URL sanitization, and fragment sanitization.
 
 use memchr::{memchr, memchr2, memchr3};
-use std::{borrow::Cow, fmt::Write as _};
+use std::borrow::Cow;
 
 pub const VOID_TAGS: [&str; 13] = [
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track",
     "wbr",
 ];
-const URL_ATTRS: &str = "src href cite data action poster formaction xlink:href";
-const ALLOWED_TAGS: &str = "a abbr address article aside b bdi bdo blockquote br caption cite code col colgroup data dd del details dfn div dl dt em figcaption figure footer h1 h2 h3 h4 h5 h6 header hgroup hr i img ins kbd li main mark nav ol p picture pre q rp rt ruby s samp search section small span strong sub summary sup table tbody td tfoot th thead time tr u ul var wbr";
-const RAW_DROP: &str = "iframe noembed noframes noscript plaintext script style textarea title xmp";
-const NESTED_DROP: &str = "applet math object svg template";
-const ALLOWED_ATTRS: &str = "alt class href id rel role src srcset target title";
 
-fn in_list(s: &str, l: &str) -> bool {
-    l.split(' ').any(|c| s.eq_ignore_ascii_case(c))
+fn lower_ascii_stack<'a, const N: usize>(s: &str, buf: &'a mut [u8; N]) -> Option<&'a [u8]> {
+    let bytes = s.as_bytes();
+    if bytes.len() > N {
+        return None;
+    }
+    for (dst, &b) in buf.iter_mut().zip(bytes) {
+        *dst = b.to_ascii_lowercase();
+    }
+    Some(&buf[..bytes.len()])
 }
+
+fn has_ascii_prefix(s: &str, prefix: &[u8]) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn push_ascii_lowercase(s: &str, out: &mut String) {
+    if !s.bytes().any(|b| b.is_ascii_uppercase()) {
+        out.push_str(s);
+        return;
+    }
+    out.reserve(s.len());
+    for c in s.chars() {
+        out.push(c.to_ascii_lowercase());
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TagKind {
+    RawDrop,
+    NestedDrop,
+    Allowed,
+    AllowedVoid,
+    Other,
+}
+
+fn classify_tag(tag: &str) -> TagKind {
+    let mut buf = [0u8; 16];
+    let Some(low) = lower_ascii_stack(tag, &mut buf) else {
+        return TagKind::Other;
+    };
+    match low {
+        b"iframe" | b"noembed" | b"noframes" | b"noscript" | b"plaintext" | b"script"
+        | b"style" | b"textarea" | b"title" | b"xmp" => TagKind::RawDrop,
+        b"applet" | b"math" | b"object" | b"svg" | b"template" => TagKind::NestedDrop,
+        b"br" | b"col" | b"hr" | b"img" | b"wbr" => TagKind::AllowedVoid,
+        b"a" | b"abbr" | b"address" | b"article" | b"aside" | b"b" | b"bdi" | b"bdo"
+        | b"blockquote" | b"caption" | b"cite" | b"code" | b"colgroup" | b"data" | b"dd"
+        | b"del" | b"details" | b"dfn" | b"div" | b"dl" | b"dt" | b"em" | b"figcaption"
+        | b"figure" | b"footer" | b"h1" | b"h2" | b"h3" | b"h4" | b"h5" | b"h6" | b"header"
+        | b"hgroup" | b"i" | b"ins" | b"kbd" | b"li" | b"main" | b"mark" | b"nav" | b"ol"
+        | b"p" | b"picture" | b"pre" | b"q" | b"rp" | b"rt" | b"ruby" | b"s" | b"samp"
+        | b"search" | b"section" | b"small" | b"span" | b"strong" | b"sub" | b"summary"
+        | b"sup" | b"table" | b"tbody" | b"td" | b"tfoot" | b"th" | b"thead" | b"time" | b"tr"
+        | b"u" | b"ul" | b"var" => TagKind::Allowed,
+        _ => TagKind::Other,
+    }
+}
+
+fn is_allowed_attr(n: &str) -> bool {
+    let mut buf = [0u8; 16];
+    let Some(low) = lower_ascii_stack(n, &mut buf) else {
+        return false;
+    };
+    matches!(
+        low,
+        b"alt"
+            | b"class"
+            | b"href"
+            | b"id"
+            | b"rel"
+            | b"role"
+            | b"src"
+            | b"srcset"
+            | b"target"
+            | b"title"
+    )
+}
+
+fn is_safe_url_scheme(s: &str) -> bool {
+    let mut buf = [0u8; 16];
+    let Some(low) = lower_ascii_stack(s, &mut buf) else {
+        return false;
+    };
+    matches!(low, b"http" | b"https" | b"mailto" | b"tel")
+}
+
 fn name_len(s: &str) -> usize {
     let ok = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':');
     s.bytes().take_while(ok).count()
 }
+
+pub fn is_void_tag(t: &str) -> bool {
+    let mut buf = [0u8; 16];
+    let Some(low) = lower_ascii_stack(t, &mut buf) else {
+        return false;
+    };
+    matches!(
+        low,
+        b"area"
+            | b"base"
+            | b"br"
+            | b"col"
+            | b"embed"
+            | b"hr"
+            | b"img"
+            | b"input"
+            | b"link"
+            | b"meta"
+            | b"source"
+            | b"track"
+            | b"wbr"
+    )
+}
+
+pub fn is_url_attr(n: &str) -> bool {
+    let mut buf = [0u8; 16];
+    let Some(low) = lower_ascii_stack(n, &mut buf) else {
+        return false;
+    };
+    matches!(
+        low,
+        b"src"
+            | b"href"
+            | b"cite"
+            | b"data"
+            | b"action"
+            | b"poster"
+            | b"formaction"
+            | b"xlink:href"
+    )
+}
+
 macro_rules! preds { ($($v:vis fn $f:ident($a:ident) = $e:expr;)*) => {$( $v fn $f($a: &str) -> bool { $e } )*}; }
 preds!(
-    pub fn is_void_tag(t) = VOID_TAGS.iter().any(|c| t.eq_ignore_ascii_case(c));
     pub(crate) fn valid_name(n) = !n.is_empty() && name_len(n) == n.len();
-    pub fn is_url_attr(n) = in_list(n, URL_ATTRS);
     pub fn is_event_handler_attr(n) = n.len() > 2 && n.as_bytes()[..2].eq_ignore_ascii_case(b"on");
     pub fn is_srcdoc_attr(n) = n.eq_ignore_ascii_case("srcdoc");
     pub fn is_srcset_attr(n) = n.eq_ignore_ascii_case("srcset");
@@ -75,7 +195,7 @@ fn is_protocol_relative(t: &str) -> bool {
 }
 pub fn sanitize_url_attr(url: &str) -> Cow<'_, str> {
     let t = url.trim_start_matches(|c: char| (c as u32) <= 0x20);
-    let bad = |i| t.as_bytes()[i] == b':' && !in_list(&t[..i], "http https mailto tel");
+    let bad = |i| t.as_bytes()[i] == b':' && !is_safe_url_scheme(&t[..i]);
     Cow::Borrowed(
         if is_protocol_relative(t) || t.find([':', '/', '?', '#']).is_some_and(bad) {
             "about:blank"
@@ -229,7 +349,7 @@ fn skip_drop<'a>(mut r: &'a str, tag: &str, nested: bool) -> &'a str {
                 .as_bytes()
                 .get(n)
                 .is_none_or(|c| c.is_ascii_whitespace() || *c == b'/');
-            if ok && in_list(&h[..n], RAW_DROP) {
+            if ok && classify_tag(&h[..n]) == TagKind::RawDrop {
                 r = skip_drop(r, &h[..n], false);
             } else if ok && h[..n].eq_ignore_ascii_case(tag) && !sc {
                 d += 1;
@@ -248,7 +368,7 @@ fn write_attrs(mut s: &str, out: &mut String) {
             s = &s[s.len().min(1)..];
             continue;
         }
-        let low = s[..nn].to_ascii_lowercase();
+        let name = &s[..nn];
         s = s[nn..].trim_start();
         let val = s.strip_prefix('=').map(|a| {
             let a = a.trim_start();
@@ -261,13 +381,18 @@ fn write_attrs(mut s: &str, out: &mut String) {
             s = rest;
             v
         });
-        let ok =
-            low.starts_with("aria-") || low.starts_with("data-") || in_list(&low, ALLOWED_ATTRS);
-        if valid_name(&low) && !is_event_handler_attr(&low) && !is_srcdoc_attr(&low) && ok {
-            let _ = write!(out, " {low}");
+        let ok = has_ascii_prefix(name, b"aria-")
+            || has_ascii_prefix(name, b"data-")
+            || is_allowed_attr(name);
+        if valid_name(name) && !is_event_handler_attr(name) && !is_srcdoc_attr(name) && ok {
+            out.push(' ');
+            push_ascii_lowercase(name, out);
             if let Some(rv) = val {
                 let dec = decode_entities(rv);
-                let _ = write!(out, "=\"{}\"", escape_attr(&clean_attr(&low, &dec)));
+                let cleaned = clean_attr(name, &dec);
+                out.push_str("=\"");
+                write_escaped_attr(&cleaned, out);
+                out.push('"');
             }
         }
     }
@@ -285,8 +410,10 @@ pub fn sanitize_html_fragment(html: &str) -> String {
             };
             let tag = &a[..name_len(a)];
             r = &a[gt + 1..];
-            if in_list(tag, ALLOWED_TAGS) && !is_void_tag(tag) {
-                let _ = write!(out, "</{}>", tag.to_ascii_lowercase());
+            if classify_tag(tag) == TagKind::Allowed {
+                out.push_str("</");
+                push_ascii_lowercase(tag, &mut out);
+                out.push('>');
             }
         } else if r.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
             let Some((h, t, sc)) = split_tag(r) else {
@@ -294,14 +421,20 @@ pub fn sanitize_html_fragment(html: &str) -> String {
             };
             let (tag, attrs) = h.split_at(name_len(h));
             r = t;
-            if in_list(tag, RAW_DROP) || in_list(tag, NESTED_DROP) {
-                if !sc || in_list(tag, RAW_DROP) {
-                    r = skip_drop(r, tag, in_list(tag, NESTED_DROP));
+            match classify_tag(tag) {
+                TagKind::RawDrop => r = skip_drop(r, tag, false),
+                TagKind::NestedDrop => {
+                    if !sc {
+                        r = skip_drop(r, tag, true);
+                    }
                 }
-            } else if in_list(tag, ALLOWED_TAGS) {
-                let _ = write!(out, "<{}", tag.to_ascii_lowercase());
-                write_attrs(attrs, &mut out);
-                out.push('>');
+                TagKind::Allowed | TagKind::AllowedVoid => {
+                    out.push('<');
+                    push_ascii_lowercase(tag, &mut out);
+                    write_attrs(attrs, &mut out);
+                    out.push('>');
+                }
+                TagKind::Other => {}
             }
         } else {
             out.push_str("&lt;");

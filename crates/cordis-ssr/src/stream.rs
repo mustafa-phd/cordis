@@ -159,17 +159,21 @@ pub fn write_island_open_with_encoded_props(
     d: Option<&ClientDirective>,
     o: &mut String,
 ) {
-    let _ = write!(
-        o,
-        "<cordis-island data-cordis-island=\"{}\"",
-        escape_attr(n)
-    );
+    o.push_str("<cordis-island data-cordis-island=\"");
+    write_escaped_attr(n, o);
+    o.push('"');
     if let Some(d) = d {
-        let _ = write!(o, " data-cordis-client=\"{}\"", d.as_str());
+        o.push_str(" data-cordis-client=\"");
+        o.push_str(d.as_str());
+        o.push('"');
         if let ClientDirective::Media(q) = d {
-            let _ = write!(o, " data-cordis-media=\"{}\"", escape_attr(q));
+            o.push_str(" data-cordis-media=\"");
+            write_escaped_attr(q, o);
+            o.push('"');
         } else if let ClientDirective::Only(Some(h)) = d {
-            let _ = write!(o, " data-cordis-only=\"{}\"", escape_attr(h));
+            o.push_str(" data-cordis-only=\"");
+            write_escaped_attr(h, o);
+            o.push('"');
         }
     }
     o.push_str(" data-cordis-props=\"");
@@ -241,10 +245,16 @@ fn walk(
             },
             Frame::Node(Html::Element(tag, _, ch)) if !valid_name(tag) => push_rev(st, ch),
             Frame::Node(Html::Element(tag, attrs, ch)) => {
-                let _ = write!(out, "<{tag}");
+                out.push('<');
+                out.push_str(tag);
                 for (n, v) in &attrs {
                     if valid_name(n) && !is_event_handler_attr(n) && !is_srcdoc_attr(n) {
-                        let _ = write!(out, " {n}=\"{}\"", escape_attr(&clean_attr(n, v)));
+                        let cleaned = clean_attr(n, v);
+                        out.push(' ');
+                        out.push_str(n);
+                        out.push_str("=\"");
+                        write_escaped_attr(&cleaned, out);
+                        out.push('"');
                     }
                 }
                 out.push('>');
@@ -296,16 +306,16 @@ fn walk(
         }
     }
 }
-fn splice_head(html: String, head: &str, off: Option<usize>) -> String {
+fn splice_head(mut html: String, head: &str, off: Option<usize>) -> String {
     if head.is_empty() {
         return html;
     }
-    off.filter(|&p| p <= html.len())
+    let pos = off
+        .filter(|&p| p <= html.len() && html.is_char_boundary(p))
         .or_else(|| html.find("</head>"))
-        .map_or_else(
-            || format!("{head}{html}"),
-            |p| format!("{}{head}{}", &html[..p], &html[p..]),
-        )
+        .unwrap_or(0);
+    html.insert_str(pos, head);
+    html
 }
 fn write_slot(
     id: u64,
