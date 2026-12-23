@@ -172,7 +172,9 @@ pub fn write_island_open_with_encoded_props(
             let _ = write!(o, " data-cordis-only=\"{}\"", escape_attr(h));
         }
     }
-    let _ = write!(o, " data-cordis-props=\"{p}\">");
+    o.push_str(" data-cordis-props=\"");
+    write_escaped_attr(p, o);
+    o.push_str("\">");
 }
 
 enum Frame {

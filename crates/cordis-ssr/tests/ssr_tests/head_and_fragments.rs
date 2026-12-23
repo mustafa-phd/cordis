@@ -302,6 +302,50 @@ fn island_hydration_markers_and_binary_postcard_round_trip() {
 }
 
 #[test]
+fn write_island_open_with_encoded_props_escapes_attribute_breakout_payloads() {
+    // Double quotes, single quotes, ampersands, and <script> payloads must be escaped.
+    let mut out = String::new();
+    write_island_open_with_encoded_props(
+        "Widget",
+        "\" onclick=\"alert(1)\" data-x='a&b'><script>alert(1)</script>",
+        None,
+        &mut out,
+    );
+    assert_eq!(
+        out,
+        "<cordis-island data-cordis-island=\"Widget\" data-cordis-props=\"&quot; onclick=&quot;alert(1)&quot; data-x=&#39;a&amp;b&#39;&gt;&lt;script&gt;alert(1)&lt;/script&gt;\">"
+    );
+    assert!(!out.contains("<script>"));
+    assert!(!out.contains("\" onclick="));
+
+    // Also verify escaping with a ClientDirective present.
+    let mut with_dir = String::new();
+    write_island_open_with_encoded_props(
+        "Panel",
+        "x'&\"<script>evil()</script>",
+        Some(&ClientDirective::Visible),
+        &mut with_dir,
+    );
+    assert_eq!(
+        with_dir,
+        "<cordis-island data-cordis-island=\"Panel\" data-cordis-client=\"visible\" data-cordis-props=\"x&#39;&amp;&quot;&lt;script&gt;evil()&lt;/script&gt;\">"
+    );
+
+    // Valid standard base64 props pass through unchanged via the fast path.
+    let mut valid = String::new();
+    write_island_open_with_encoded_props(
+        "Counter",
+        "AQID+/==",
+        Some(&ClientDirective::Load),
+        &mut valid,
+    );
+    assert_eq!(
+        valid,
+        "<cordis-island data-cordis-island=\"Counter\" data-cordis-client=\"load\" data-cordis-props=\"AQID+/==\">"
+    );
+}
+
+#[test]
 fn public_dedupe_head_elements_and_dedupe_head_nodes_apply_canonical_rules() {
     let deduped_elements = dedupe_head_elements([
         HeadElement::Meta {
