@@ -21,6 +21,7 @@ pub mod context;
 pub mod effect;
 pub mod events;
 pub mod fiber;
+pub mod plugin;
 pub mod service;
 
 pub(crate) mod fast_hash {
@@ -696,4 +697,5 @@ pub use effect::{AbortController, AbortSignal, AbortSubscription, AbortedFuture,
 pub use error::{AccessError, AccessErrorInner, AccessErrorKind, AggregateError, CoreError, CoreErrorKind, FiberError, FiberErrorCode};
 pub use events::{AsyncCascadeMode, CascadeMode, EventEmitter, EventKey, EventMode, EventOptions, SyncMode};
 pub use fiber::{Fiber, FiberOptions, FiberSnapshot, FiberState, FiberUpdateEvent};
+pub use plugin::{Plugin, PluginError, PluginFiber};
 pub use service::{CallableService, CheckFn, Located, Scoped, Service, ServiceChangePayload, ServiceEvent, ServiceImpl, ServiceRegistry, locate};

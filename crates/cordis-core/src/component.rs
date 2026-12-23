@@ -9,9 +9,10 @@ use crate::events::{EventBus, EventEmitter, EventKey, EventOptions, SyncMode};
 use crate::fast_hash::FastHashMap;
 use crate::fiber::{Fiber, FiberInner, FiberOptions, FiberState};
 use crate::lock::{read, write};
+use crate::plugin::{Plugin, PluginError, PluginFiber};
 use crate::service::Service;
 use futures_util::future::BoxFuture;
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, Weak};
@@ -272,6 +273,13 @@ fn cycle_dfs_indexed(
   None
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ConfigContract {
+  pub(crate) contract_id: TypeId,
+  pub(crate) payload_type: TypeId,
+  pub(crate) expected_name: &'static str,
+}
+
 #[derive(Clone)]
 pub struct Component {
   id: u64,
@@ -279,12 +287,13 @@ pub struct Component {
   inject: Inject,
   provide: Vec<String>,
   executor: ExecutorFn,
+  config_contract: Option<ConfigContract>,
 }
 
 impl Component {
   #[allow(clippy::type_complexity)]
   pub fn from_executor(executor: ExecutorFn) -> Self {
-    Self { id: NEXT_COMPONENT_ID.fetch_add(1, Ordering::Relaxed), name: None, inject: Inject::empty(), provide: Vec::new(), executor }
+    Self { id: NEXT_COMPONENT_ID.fetch_add(1, Ordering::Relaxed), name: None, inject: Inject::empty(), provide: Vec::new(), executor, config_contract: None }
   }
 
   pub fn new<F: Fn(Context) -> Result<EffectOutput, CoreError> + Send + Sync + 'static>(f: F) -> Self {
@@ -343,6 +352,11 @@ impl Component {
     self.provide = provide.into_iter().map(Into::into).collect();
     self
   }
+
+  pub(crate) fn with_config_contract(mut self, contract: ConfigContract) -> Self {
+    self.config_contract = Some(contract);
+    self
+  }
 }
 
 struct ComponentFibers {
@@ -361,12 +375,26 @@ pub struct ComponentRuntime {
   name: Option<String>,
   provide: Vec<String>,
   executor: ExecutorFn,
+  config_contract: Option<ConfigContract>,
   fibers: RwLock<ComponentFibers>,
 }
 
 impl ComponentRuntime {
   fn from_component(c: &Component) -> Arc<Self> {
-    Arc::new(Self { id: c.id, name: c.name.clone(), provide: c.provide.clone(), executor: Arc::clone(&c.executor), fibers: RwLock::new(ComponentFibers::new()) })
+    Arc::new(Self { id: c.id, name: c.name.clone(), provide: c.provide.clone(), executor: Arc::clone(&c.executor), config_contract: c.config_contract, fibers: RwLock::new(ComponentFibers::new()) })
+  }
+
+  pub fn contract_id(&self) -> Option<TypeId> {
+    self.config_contract.map(|c| c.contract_id)
+  }
+
+  pub(crate) fn validate_config(&self, fiber_name: &str, config: &Arc<dyn Any + Send + Sync>) -> Result<(), CoreError> {
+    if let Some(contract) = self.config_contract
+      && config.as_ref().type_id() != contract.payload_type
+    {
+      return Err(CoreError::custom(format!("component `{fiber_name}` config type mismatch, expected `{}`", contract.expected_name)));
+    }
+    Ok(())
   }
 
   pub(crate) fn id(&self) -> u64 {
@@ -657,6 +685,14 @@ impl ComponentRegistry {
 
   pub fn use_component(&self, component: Component) -> Result<Fiber, CoreError> {
     self.use_component_with(component, Arc::new(()), FiberOptions::default())
+  }
+
+  pub fn use_plugin<P: Plugin>(&self, plugin: P, config: P::Config, options: FiberOptions) -> Result<PluginFiber<P>, PluginError<P::PrepareError>> {
+    crate::plugin::admit_plugin(&self.ctx, plugin, config, options)
+  }
+
+  pub fn use_plugin_default<P: Plugin>(&self, plugin: P, config: P::Config) -> Result<PluginFiber<P>, PluginError<P::PrepareError>> {
+    self.use_plugin(plugin, config, FiberOptions::default())
   }
 
   pub fn inject<F: Fn(Context) -> Result<EffectOutput, CoreError> + Send + Sync + 'static>(&self, deps: impl Into<Inject>, callback: F) -> Result<Fiber, CoreError> {
