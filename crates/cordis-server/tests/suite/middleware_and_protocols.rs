@@ -803,3 +803,119 @@ fn trust_proxy_matcher_large_rule_set_o1_lookup() {
   // Multi-hop chain traversing both IPv6 and IPv4 trusted proxies
   assert_eq!(matcher.resolve_client_ip(v6_hit, Some("203.0.113.200, 198.18.0.1, 100.15.255.9")), client_ip);
 }
+
+#[cfg(all(feature = "static-files", unix))]
+#[tokio::test]
+async fn static_files_symlink_dotfile_bypass_blocked_across_policies() {
+  use cordis_server::static_files::{self, DotfilesPolicy, StaticConfig};
+
+  let tmp = TempDirGuard::new("cordis-static-symlink-dotfiles");
+  let root = tmp.path().join("root");
+  let secret_dir = root.join(".secret");
+  let sub_dir = root.join("sub");
+  std::fs::create_dir_all(&secret_dir).unwrap();
+  std::fs::create_dir_all(&sub_dir).unwrap();
+
+  std::fs::write(root.join(".env"), b"ENV_SECRET").unwrap();
+  std::fs::write(secret_dir.join("token"), b"TOKEN_SECRET").unwrap();
+  std::fs::write(secret_dir.join("index.html"), b"SECRET_INDEX").unwrap();
+  std::fs::write(root.join("hello.txt"), b"PLAIN_HELLO").unwrap();
+  std::fs::write(root.join(".hidden.gz"), b"HIDDEN_GZ_SECRET").unwrap();
+
+  // In-root symlinks targeting dotfiles and dot-directories:
+  // 1. Direct file symlink -> .env
+  std::os::unix::fs::symlink(root.join(".env"), root.join("leak-env.txt")).unwrap();
+  // 2. Direct file symlink -> .secret/token
+  std::os::unix::fs::symlink(secret_dir.join("token"), root.join("leak-token.txt")).unwrap();
+  // 3. Directory symlink -> .secret
+  std::os::unix::fs::symlink(&secret_dir, root.join("public-secret")).unwrap();
+  // 4. Index file symlink -> ../.env
+  std::os::unix::fs::symlink(root.join(".env"), sub_dir.join("index.html")).unwrap();
+  // 5. Precompressed variant symlink -> .hidden.gz
+  std::os::unix::fs::symlink(root.join(".hidden.gz"), root.join("hello.txt.gz")).unwrap();
+
+  async fn run_policy(root: &std::path::Path, policy: DotfilesPolicy, fallthrough: bool) -> (Context, Server, cordis_fs::MountGuard) {
+    let ctx = Context::new();
+    let fs = cordis_fs::Fs::new();
+    let mount = fs.mount("file:///", Arc::new(cordis_fs::LocalFs::new())).unwrap();
+    ctx.provide(Arc::new(fs)).unwrap();
+    let server = start_server(&ctx, ServerConfig { compression: cordis_server::CompressionConfig::disabled(), ..ServerConfig::default() }).await;
+    static_files::register(&ctx, StaticConfig { root: root.to_string_lossy().into_owned(), dotfiles: policy, precompressed: true, redirect: true, fallthrough, ..StaticConfig::default() }).unwrap();
+    if fallthrough {
+      server
+        .all_async(&ctx, "/*path", |_req, res| async move {
+          res.status(200).text("fell-through");
+          Ok(())
+        })
+        .unwrap();
+    }
+    (ctx, server, mount)
+  }
+
+  // 1. DotfilesPolicy::Deny -> 403 for all symlink-to-dotfile paths (never leaks content or 301 redirect)
+  {
+    let (ctx, server, _mount) = run_policy(&root, DotfilesPolicy::Deny, false).await;
+    for path in ["/leak-env.txt", "/leak-token.txt", "/public-secret", "/public-secret/", "/public-secret/token", "/sub/"] {
+      let r = send(&server, TestRequest::get(path)).await;
+      assert_eq!(r.status, 403, "Deny must return 403 for {path}, got {}", r.status);
+      let body = r.text();
+      assert!(!body.contains("SECRET"), "Deny leaked secret for {path}: {body}");
+    }
+    let pre = send(&server, TestRequest::get("/hello.txt").header("accept-encoding", "gzip")).await;
+    assert_eq!(pre.status, 403, "Deny must return 403 for precompressed symlink to dotfile");
+    assert!(!pre.text().contains("SECRET"));
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  // 2. DotfilesPolicy::Ignore (fallthrough=false -> 404; precompressed symlink skipped -> serves plain hello.txt)
+  {
+    let (ctx, server, _mount) = run_policy(&root, DotfilesPolicy::Ignore, false).await;
+    for path in ["/leak-env.txt", "/leak-token.txt", "/public-secret", "/public-secret/", "/public-secret/token", "/sub/"] {
+      let r = send(&server, TestRequest::get(path)).await;
+      assert_eq!(r.status, 404, "Ignore (fallthrough=false) must return 404 for {path}, got {}", r.status);
+      assert!(!r.text().contains("SECRET"));
+    }
+    let pre = send(&server, TestRequest::get("/hello.txt").header("accept-encoding", "gzip")).await;
+    assert_eq!(pre.status, 200);
+    assert!(pre.headers().get("content-encoding").is_none());
+    assert_eq!(pre.body, b"PLAIN_HELLO");
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  // 3. DotfilesPolicy::Ignore (fallthrough=true -> falls through to downstream route)
+  {
+    let (ctx, server, _mount) = run_policy(&root, DotfilesPolicy::Ignore, true).await;
+    for path in ["/leak-env.txt", "/leak-token.txt", "/public-secret/token", "/sub/"] {
+      let r = send(&server, TestRequest::get(path)).await;
+      assert_eq!(r.status, 200);
+      assert_eq!(r.text(), "fell-through");
+    }
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  // 4. DotfilesPolicy::Allow -> serves all dotfile targets normally
+  {
+    let (ctx, server, _mount) = run_policy(&root, DotfilesPolicy::Allow, false).await;
+    let r_env = send(&server, TestRequest::get("/leak-env.txt")).await;
+    assert_eq!(r_env.status, 200);
+    assert_eq!(r_env.body, b"ENV_SECRET");
+
+    let r_tok = send(&server, TestRequest::get("/leak-token.txt")).await;
+    assert_eq!(r_tok.status, 200);
+    assert_eq!(r_tok.body, b"TOKEN_SECRET");
+
+    let r_dir = send(&server, TestRequest::get("/public-secret/")).await;
+    assert_eq!(r_dir.status, 200);
+    assert_eq!(r_dir.body, b"SECRET_INDEX");
+
+    let r_sub = send(&server, TestRequest::get("/sub/")).await;
+    assert_eq!(r_sub.status, 200);
+    assert_eq!(r_sub.body, b"ENV_SECRET");
+
+    let r_pre = send(&server, TestRequest::get("/hello.txt").header("accept-encoding", "gzip")).await;
+    assert_eq!(r_pre.status, 200);
+    assert_eq!(r_pre.headers().get("content-encoding").as_deref(), Some("gzip"));
+    assert_eq!(r_pre.body, b"HIDDEN_GZ_SECRET");
+    ctx.fiber().dispose().await.unwrap();
+  }
+}

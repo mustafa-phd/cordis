@@ -413,6 +413,9 @@ impl Request {
       m
     })
   }
+  pub fn cookie(&self, name: &str) -> Option<&str> {
+    self.cookies().get(name).map(String::as_str)
+  }
   fn effective_body_limit(&self) -> Option<usize> {
     match *lock(&self.inner.body_limit) {
       BodyLimit::Bytes(n) if n > 0 => Some(n),
@@ -483,6 +486,9 @@ impl Request {
   }
   pub async fn json<T: DeserializeOwned>(&self) -> Res<T> {
     from_json_slice(&self.bytes().await?).map_err(|e| HttpError::new(400, Some(e)).with_code("INVALID_JSON").into())
+  }
+  pub async fn postcard<T: DeserializeOwned>(&self) -> Res<T> {
+    postcard::from_bytes(&self.bytes().await?).map_err(|e| HttpError::new(400, Some(e.to_string())).with_code("INVALID_POSTCARD").into())
   }
   fn check_form_content_type(&self) -> Res<()> {
     let ct = self.header("content-type").unwrap_or_default();
@@ -559,28 +565,58 @@ impl Response {
   pub(crate) fn native_stream(&self, s: BoxNativeByteStream) -> &Self {
     self.finish(FinalizedBody::NativeStream { stream: Mutex::new(s), content_length: None })
   }
-  pub fn text(&self, text: impl Into<String>) -> &Self {
-    self.set_defaults(&[("content-type", "text/plain; charset=utf-8")]);
+  fn finish_vec(&self, b: Vec<u8>) -> &Self {
     #[cfg(not(target_arch = "wasm32"))]
     {
-      self.native_bytes(ntex::util::Bytes::from(text.into()))
+      self.native_bytes(ntex::util::Bytes::from(b))
     }
     #[cfg(target_arch = "wasm32")]
     {
-      self.bytes(text.into().into_bytes())
+      self.bytes(b)
     }
+  }
+  pub fn text(&self, text: impl Into<String>) -> &Self {
+    self.set_defaults(&[("content-type", "text/plain; charset=utf-8")]);
+    self.finish_vec(text.into().into_bytes())
   }
   pub fn json<T: Serialize>(&self, v: &T) -> Res<&Self> {
     let b = to_json_vec(v).map_err(ServerError::internal)?;
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-      self.set_header("content-type", "application/json").native_bytes(ntex::util::Bytes::from(b));
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-      self.set_header("content-type", "application/json").bytes(b);
-    }
+    self.set_header("content-type", "application/json").finish_vec(b);
     Ok(self)
+  }
+  pub fn postcard<T: Serialize>(&self, value: &T) -> Res<&Self> {
+    let b = postcard::to_allocvec(value)?;
+    self.set_header("content-type", crate::protocol::POSTCARD_CONTENT_TYPE).finish_vec(b);
+    Ok(self)
+  }
+  /// Appends a formatted `Set-Cookie` header using `cookie::format_set_cookie`.
+  pub fn set_cookie(&self, name: &str, value: &str, options: &cookie::CookieOptions) -> Res<&Self> {
+    let header = cookie::format_set_cookie(name, value, options)?;
+    Ok(self.append_header("set-cookie", header))
+  }
+  /// Sends a `303 See Other` redirect to `location`, finalizing the response with an empty body.
+  pub fn redirect(&self, location: impl AsRef<str>) -> Res<&Self> {
+    self.redirect_with_status(303, location)
+  }
+  /// Sends a `307 Temporary Redirect` to `location`, preserving the HTTP method and body.
+  pub fn redirect_temporary(&self, location: impl AsRef<str>) -> Res<&Self> {
+    self.redirect_with_status(307, location)
+  }
+  /// Sends a `308 Permanent Redirect` to `location`, preserving the HTTP method and body.
+  pub fn redirect_permanent(&self, location: impl AsRef<str>) -> Res<&Self> {
+    self.redirect_with_status(308, location)
+  }
+  /// Sends a redirect with an explicit 3xx HTTP `status` and `Location` header.
+  /// Rejects non-3xx statuses, empty locations, and ASCII control characters (including CR/LF).
+  pub fn redirect_with_status(&self, status: u16, location: impl AsRef<str>) -> Res<&Self> {
+    if !(300..=399).contains(&status) {
+      return Err(ServerError::internal("invalid redirect status"));
+    }
+    let loc = location.as_ref();
+    if loc.is_empty() || loc.bytes().any(|b| b < 0x20 || b == 0x7f) {
+      return Err(ServerError::internal("invalid redirect location"));
+    }
+    Ok(self.status(status).set_header("location", loc).bytes(Vec::new()))
   }
   pub fn stream(&self, s: BoxByteStream) -> &Self {
     self.finish(FinalizedBody::Stream { stream: Mutex::new(s), content_length: None })
@@ -620,14 +656,7 @@ impl Response {
   }
   pub fn set_html(&self, html: impl Into<String>) -> &Self {
     self.html_headers();
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-      self.native_bytes(ntex::util::Bytes::from(html.into()))
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-      self.bytes(html.into().into_bytes())
-    }
+    self.finish_vec(html.into().into_bytes())
   }
   #[cfg(feature = "ssr")]
   pub fn set_html_stream_with_options(&self, html: cordis_ssr::Html, opts: cordis_ssr::RenderOptions) -> &Self {
@@ -734,6 +763,22 @@ pub mod cookie {
     }
     pub fn with_path(mut self, p: impl Into<String>) -> Self {
       self.path = Some(p.into());
+      self
+    }
+    pub fn with_domain(mut self, d: impl Into<String>) -> Self {
+      self.domain = Some(d.into());
+      self
+    }
+    pub fn with_max_age(mut self, secs: i64) -> Self {
+      self.max_age = Some(secs);
+      self
+    }
+    pub fn with_http_only(mut self, http_only: bool) -> Self {
+      self.http_only = http_only;
+      self
+    }
+    pub fn with_secure(mut self, secure: bool) -> Self {
+      self.secure = secure;
       self
     }
     pub fn with_same_site(mut self, ss: SameSite) -> Self {
