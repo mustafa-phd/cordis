@@ -1,55 +1,37 @@
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use bytes::Bytes;
 use cordis_core::Context;
-use cordis_http::{Http, HttpConfig, HttpErrorCode, NoProxy, ProxyConfig, RedirectMode, RequestConfig, SSRF_BLOCKED_PREFIX, validate_http_config};
+use cordis_fs::Fs;
+use cordis_http::{
+  DnsCacheConfig, Http, HttpConfig, HttpError, HttpErrorCode, NoProxy, NtexHttpTransport, NtexTransportConfig, ProxyConfig, RedirectMode, RequestBody, RequestConfig, SSRF_BLOCKED_PREFIX,
+  SsrfDnsCache, from_postcard_bytes, to_postcard_bytes, validate_http_config,
+};
+use futures_util::stream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
+use tokio::sync::{Notify, mpsc};
 use url::Url;
 
-async fn read_http_request(sock: &mut TcpStream) -> Option<(String, Vec<(String, String)>, Vec<u8>)> {
-  let mut buf = Vec::new();
-  let mut tmp = [0u8; 4096];
-  let header_end = loop {
-    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-      break pos + 4;
-    }
-    let n = sock.read(&mut tmp).await.ok()?;
-    if n == 0 {
-      return None;
-    }
-    buf.extend_from_slice(&tmp[..n]);
-  };
-  let head_text = String::from_utf8_lossy(&buf[..header_end]).into_owned();
-  let mut lines = head_text.split("\r\n");
-  let req_line = lines.next()?.to_owned();
-  let mut headers = Vec::new();
-  let mut content_len = 0usize;
-  for line in lines {
-    if line.is_empty() {
-      break;
-    }
-    if let Some((k, v)) = line.split_once(':') {
-      let (kl, vt) = (k.trim().to_ascii_lowercase(), v.trim().to_owned());
-      if kl == "content-length" {
-        content_len = vt.parse().unwrap_or(0);
-      }
-      headers.push((kl, vt));
-    }
-  }
-  let mut body = buf[header_end..].to_vec();
-  while body.len() < content_len {
-    let n = sock.read(&mut tmp).await.ok()?;
-    if n == 0 {
-      break;
-    }
-    body.extend_from_slice(&tmp[..n]);
-  }
-  body.truncate(content_len);
-  Some((req_line, headers, body))
+use crate::common::{read_chunked_wire_step, read_http_head, read_http_request, spawn_raw_server, spawn_raw_server_at};
+
+fn single_worker_proxy_http(proxy_port: u16) -> (Context, Http) {
+  let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
+  let ctx = Context::new();
+  let fs = Arc::new(Fs::new());
+  let cfg = HttpConfig::default().with_proxy(ProxyConfig::http(format!("http://127.0.0.1:{proxy_port}")));
+  let http = Http::register_with(&ctx, cfg, fs, transport).unwrap();
+  (ctx, http)
 }
+
+// ============================================================================
+// Proxy config, NoProxy matching & validation
+// ============================================================================
 
 #[test]
 fn validate_http_config_rejects_invalid_proxy_and_no_proxy() {
@@ -131,7 +113,6 @@ fn proxy_config_from_env_and_scheme_precedence_and_redaction() {
   assert!(!dbg.contains("https-secret"), "https_proxy password leaked in Debug: {dbg}");
   assert!(!dbg.contains("all-secret"), "all_proxy password leaked in Debug: {dbg}");
 
-  // Scheme precedence: https_proxy > all_proxy; http_proxy > all_proxy; fallback to all_proxy.
   let p_https = cfg.resolve_for(&Url::parse("https://external.example/").unwrap()).unwrap().unwrap();
   assert_eq!(p_https.host, "proxy-https.local");
   assert_eq!(p_https.port, 8443);
@@ -149,88 +130,131 @@ fn proxy_config_from_env_and_scheme_precedence_and_redaction() {
 }
 
 #[tokio::test]
+async fn precompiled_no_proxy_parity_serde_validation_extend_and_scaling() {
+  let np = NoProxy::from_string("Example.COM, .corp.local, api.test:8443, 127.0.0.1, [::1]:9000, 10.0.0.0/8, 0.0.0.0/0");
+  let json = serde_json::to_string(&np).unwrap();
+  let from_json: NoProxy = serde_json::from_str(&json).unwrap();
+  assert_eq!(np, from_json);
+  assert_eq!(np.rules(), from_json.rules());
+  let pc = to_postcard_bytes(&np).unwrap();
+  let from_pc: NoProxy = from_postcard_bytes(&pc).unwrap();
+  assert_eq!(np, from_pc);
+  assert!(format!("{np:?}").contains("Example.COM"));
+  assert!(from_json.matches_url(&Url::parse("https://sub.example.com./x").unwrap()));
+  assert!(from_json.matches_url(&Url::parse("http://198.51.100.1/").unwrap()));
+
+  let bad = NoProxy::from_rules(["ok.example", "10.0.0.0/33", "also-bad:0"]);
+  let err = bad.validate().unwrap_err();
+  assert_eq!(err.path, "proxy.no_proxy[1]");
+  assert!(bad.matches("sub.ok.example", Some(443)));
+
+  let bad_cfg = HttpConfig::default().with_proxy(ProxyConfig::http("http://127.0.0.1:8080").with_no_proxy(bad.clone()));
+  assert_eq!(validate_http_config(&bad_cfg).unwrap_err(), err);
+
+  let ctx = Context::new();
+  let base = Http::register(&ctx, HttpConfig::default()).unwrap();
+  let broken = base.extend(HttpConfig { base_url: Some("ftp://invalid.example".into()), ..HttpConfig::default() });
+  let err = broken.request("/path", RequestConfig::new()).await.unwrap_err();
+  assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
+  assert!(err.message().contains("base_url"));
+  let ok_resp = broken.request("data:text/plain,ok", RequestConfig::new().base_url("http://valid.example")).await.unwrap();
+  assert_eq!(ok_resp.text().await.unwrap(), "ok");
+
+  assert!(HttpConfig::default().is_empty());
+  assert!(!HttpConfig { timeout: Some(100), ..HttpConfig::default() }.is_empty());
+
+  let make_rules = |n: usize| -> NoProxy { NoProxy::from_rules((0..n).map(|i| format!("svc-{i}.internal.example"))) };
+  let np_10 = make_rules(10);
+  let np_500 = make_rules(500);
+  let miss_url = Url::parse("https://api.external.example/v1/items").unwrap();
+  let hit_first = Url::parse("https://deep.sub.svc-0.internal.example/v1/items").unwrap();
+  let hit_mid = Url::parse("https://deep.sub.svc-9.internal.example/v1/items").unwrap();
+  let hit_last = Url::parse("https://deep.sub.svc-499.internal.example/v1/items").unwrap();
+  assert!(!np_10.matches_url(&miss_url));
+  assert!(!np_500.matches_url(&miss_url));
+  assert!(np_10.matches_url(&hit_first));
+  assert!(np_10.matches_url(&hit_mid));
+  assert!(!np_10.matches_url(&hit_last));
+  assert!(np_500.matches_url(&hit_first));
+  assert!(np_500.matches_url(&hit_mid));
+  assert!(np_500.matches_url(&hit_last));
+  assert_eq!(np_500.rules().len(), 500);
+}
+
+// ============================================================================
+// Forward HTTP proxy, redirects, IPv6 & HTTPS CONNECT tunnels
+// ============================================================================
+
+#[tokio::test]
 async fn http_proxy_forwards_absolute_form_with_auth_body_and_no_proxy_bypass() {
   let _tls_guard = crate::common::tls_cache_read_guard().await;
-  // Real origin server
-  let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let origin_addr = origin_listener.local_addr().unwrap();
   let origin_hits = Arc::new(AtomicUsize::new(0));
   let origin_hits_srv = Arc::clone(&origin_hits);
-  let origin_srv = tokio::spawn(async move {
-    loop {
-      let Ok((mut sock, _)) = origin_listener.accept().await else {
-        break;
+  let origin_srv = spawn_raw_server(move |mut sock| {
+    let hits = Arc::clone(&origin_hits_srv);
+    async move {
+      let mut leftover = Vec::new();
+      let Some((req_line, _headers, body)) = read_http_request(&mut sock, &mut leftover).await else {
+        return;
       };
-      let hits = Arc::clone(&origin_hits_srv);
-      tokio::spawn(async move {
-        let Some((req_line, _headers, body)) = read_http_request(&mut sock).await else {
-          return;
-        };
-        hits.fetch_add(1, Ordering::SeqCst);
-        let payload = format!("origin:{req_line}:{}", String::from_utf8_lossy(&body));
-        let frame = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{payload}\r\n0\r\n\r\n", payload.len());
-        let _ = sock.write_all(frame.as_bytes()).await;
-      });
+      hits.fetch_add(1, Ordering::SeqCst);
+      let payload = format!("origin:{req_line}:{}", String::from_utf8_lossy(&body));
+      let frame = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{payload}\r\n0\r\n\r\n", payload.len());
+      let _ = sock.write_all(frame.as_bytes()).await;
     }
-  });
+  })
+  .await;
 
-  // Real forward HTTP proxy server
-  let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let proxy_addr = proxy_listener.local_addr().unwrap();
   let proxy_hits = Arc::new(AtomicUsize::new(0));
   let seen_req_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
   let seen_proxy_auth: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
   let (proxy_hits_srv, lines_srv, auth_srv) = (Arc::clone(&proxy_hits), Arc::clone(&seen_req_lines), Arc::clone(&seen_proxy_auth));
-  let proxy_srv = tokio::spawn(async move {
-    loop {
-      let Ok((mut client_sock, _)) = proxy_listener.accept().await else {
-        break;
+  let proxy_srv = spawn_raw_server(move |mut client_sock| {
+    let (hits, lines, auths) = (Arc::clone(&proxy_hits_srv), Arc::clone(&lines_srv), Arc::clone(&auth_srv));
+    async move {
+      let mut leftover = Vec::new();
+      let Some((req_line, headers, body)) = read_http_request(&mut client_sock, &mut leftover).await else {
+        return;
       };
-      let (hits, lines, auths) = (Arc::clone(&proxy_hits_srv), Arc::clone(&lines_srv), Arc::clone(&auth_srv));
-      tokio::spawn(async move {
-        let Some((req_line, headers, body)) = read_http_request(&mut client_sock).await else {
-          return;
-        };
-        hits.fetch_add(1, Ordering::SeqCst);
-        lines.lock().unwrap().push(req_line.clone());
-        let pauth = headers.iter().find(|(k, _)| k == "proxy-authorization").map(|(_, v)| v.clone());
-        auths.lock().unwrap().push(pauth);
+      hits.fetch_add(1, Ordering::SeqCst);
+      lines.lock().unwrap().push(req_line.clone());
+      let pauth = headers.iter().find(|(k, _)| k == "proxy-authorization").map(|(_, v)| v.clone());
+      auths.lock().unwrap().push(pauth);
 
-        let mut parts = req_line.split_whitespace();
-        let method = parts.next().unwrap_or("GET");
-        let target = parts.next().unwrap_or("/");
-        let Ok(target_url) = Url::parse(target) else {
-          let _ = client_sock.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
-          return;
-        };
-        let upstream_addr = format!("{}:{}", target_url.host_str().unwrap(), target_url.port_or_known_default().unwrap());
-        let mut upstream = TcpStream::connect(&upstream_addr).await.unwrap();
-        let path_q = match target_url.query() {
-          Some(q) => format!("{}?{q}", target_url.path()),
-          None => target_url.path().to_owned(),
-        };
-        let mut out = format!("{method} {path_q} HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: close\r\n");
-        if !body.is_empty() {
-          out.push_str(&format!("Content-Length: {}\r\n", body.len()));
-        }
-        out.push_str("\r\n");
-        upstream.write_all(out.as_bytes()).await.unwrap();
-        if !body.is_empty() {
-          upstream.write_all(&body).await.unwrap();
-        }
-        let mut resp_bytes = Vec::new();
-        upstream.read_to_end(&mut resp_bytes).await.unwrap();
-        let _ = client_sock.write_all(&resp_bytes).await;
-      });
+      let mut parts = req_line.split_whitespace();
+      let method = parts.next().unwrap_or("GET");
+      let target = parts.next().unwrap_or("/");
+      let Ok(target_url) = Url::parse(target) else {
+        let _ = client_sock.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+        return;
+      };
+      let upstream_addr = format!("{}:{}", target_url.host_str().unwrap(), target_url.port_or_known_default().unwrap());
+      let mut upstream = TcpStream::connect(&upstream_addr).await.unwrap();
+      let path_q = match target_url.query() {
+        Some(q) => format!("{}?{q}", target_url.path()),
+        None => target_url.path().to_owned(),
+      };
+      let mut out = format!("{method} {path_q} HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: close\r\n");
+      if !body.is_empty() {
+        out.push_str(&format!("Content-Length: {}\r\n", body.len()));
+      }
+      out.push_str("\r\n");
+      upstream.write_all(out.as_bytes()).await.unwrap();
+      if !body.is_empty() {
+        upstream.write_all(&body).await.unwrap();
+      }
+      let mut resp_bytes = Vec::new();
+      upstream.read_to_end(&mut resp_bytes).await.unwrap();
+      let _ = client_sock.write_all(&resp_bytes).await;
     }
-  });
+  })
+  .await;
 
   let ctx = Context::new();
-  let proxy_url = format!("http://alice%40corp:p%3Ass@127.0.0.1:{}", proxy_addr.port());
+  let proxy_url = format!("http://alice%40corp:p%3Ass@127.0.0.1:{}", proxy_srv.port());
   let http = Http::register(&ctx, HttpConfig::default().with_proxy(ProxyConfig::http(&proxy_url))).unwrap();
 
-  // 1. GET through proxy: verifies absolute-form request target + Basic Proxy-Authorization + chunked response
-  let target_get = format!("http://127.0.0.1:{}/hello?x=1", origin_addr.port());
+  let target_get = origin_srv.url_for("/hello?x=1");
   let body = http.get(&target_get).send().await.unwrap().text().await.unwrap();
   assert_eq!(body, "origin:GET /hello?x=1 HTTP/1.1:");
   assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
@@ -238,342 +262,252 @@ async fn http_proxy_forwards_absolute_form_with_auth_body_and_no_proxy_bypass() 
   let expected_auth = format!("Basic {}", BASE64_STANDARD.encode("alice@corp:p:ss"));
   assert_eq!(seen_proxy_auth.lock().unwrap()[0].as_deref(), Some(expected_auth.as_str()));
 
-  // 2. POST with body through proxy
-  let target_post = format!("http://127.0.0.1:{}/submit", origin_addr.port());
+  let target_post = origin_srv.url_for("/submit");
   let post_body = http.post(&target_post).body("payload-123").send().await.unwrap().text().await.unwrap();
   assert_eq!(post_body, "origin:POST /submit HTTP/1.1:payload-123");
   assert_eq!(proxy_hits.load(Ordering::SeqCst), 2);
 
-  // 3. NoProxy bypass: connects directly to origin without touching proxy
-  let bypassed_http = http.extend(HttpConfig::default().with_proxy(ProxyConfig::http(&proxy_url).with_no_proxy(NoProxy::from_string(&format!("127.0.0.1:{}", origin_addr.port())))));
+  let bypassed_http = http.extend(HttpConfig::default().with_proxy(ProxyConfig::http(&proxy_url).with_no_proxy(NoProxy::from_string(&format!("127.0.0.1:{}", origin_srv.port())))));
   let direct_body = bypassed_http.get(&target_get).send().await.unwrap().text().await.unwrap();
   assert_eq!(direct_body, "origin:GET /hello?x=1 HTTP/1.1:");
   assert_eq!(proxy_hits.load(Ordering::SeqCst), 2, "bypassed request must not hit proxy");
   assert_eq!(origin_hits.load(Ordering::SeqCst), 3);
-
-  proxy_srv.abort();
-  origin_srv.abort();
 }
 
 #[tokio::test]
 async fn proxy_redirect_reevaluates_no_proxy_strips_auth_and_preserves_ssrf() {
   let _tls_guard = crate::common::tls_cache_read_guard().await;
-  // Origin B (bypassed by NO_PROXY)
-  let origin_b_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let origin_b_addr = origin_b_listener.local_addr().unwrap();
   let origin_b_seen_pauth = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
   let origin_b_seen_srv = Arc::clone(&origin_b_seen_pauth);
-  let origin_b_srv = tokio::spawn(async move {
-    loop {
-      let Ok((mut sock, _)) = origin_b_listener.accept().await else {
-        break;
+  let origin_b_srv = spawn_raw_server(move |mut sock| {
+    let seen = Arc::clone(&origin_b_seen_srv);
+    async move {
+      let mut leftover = Vec::new();
+      let Some((_, headers, _)) = read_http_request(&mut sock, &mut leftover).await else {
+        return;
       };
-      let seen = Arc::clone(&origin_b_seen_srv);
-      tokio::spawn(async move {
-        let Some((_, headers, _)) = read_http_request(&mut sock).await else {
-          return;
-        };
-        let pauth = headers.iter().find(|(k, _)| k == "proxy-authorization").map(|(_, v)| v.clone());
-        seen.lock().unwrap().push(pauth);
-        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\norigin-b").await;
-      });
+      let pauth = headers.iter().find(|(k, _)| k == "proxy-authorization").map(|(_, v)| v.clone());
+      seen.lock().unwrap().push(pauth);
+      let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\norigin-b").await;
     }
-  });
+  })
+  .await;
 
-  // Origin A (proxied, redirects to Origin B)
-  let origin_a_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let origin_a_addr = origin_a_listener.local_addr().unwrap();
-  let redirect_target = format!("http://127.0.0.1:{}/final", origin_b_addr.port());
-  let redirect_target_srv = redirect_target.clone();
-  let origin_a_srv = tokio::spawn(async move {
-    loop {
-      let Ok((mut sock, _)) = origin_a_listener.accept().await else {
-        break;
+  let redirect_target = origin_b_srv.url_for("/final");
+  let origin_a_srv = spawn_raw_server(move |mut sock| {
+    let loc = redirect_target.clone();
+    async move {
+      let mut leftover = Vec::new();
+      let Some(_) = read_http_request(&mut sock, &mut leftover).await else {
+        return;
       };
-      let loc = redirect_target_srv.clone();
-      tokio::spawn(async move {
-        let Some(_) = read_http_request(&mut sock).await else {
-          return;
-        };
-        let resp = format!("HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-        let _ = sock.write_all(resp.as_bytes()).await;
-      });
+      let resp = format!("HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+      let _ = sock.write_all(resp.as_bytes()).await;
     }
-  });
+  })
+  .await;
 
-  // Forward proxy
-  let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let proxy_addr = proxy_listener.local_addr().unwrap();
   let proxy_hits = Arc::new(AtomicUsize::new(0));
   let proxy_hits_srv = Arc::clone(&proxy_hits);
-  let proxy_srv = tokio::spawn(async move {
-    loop {
-      let Ok((mut client_sock, _)) = proxy_listener.accept().await else {
-        break;
+  let proxy_srv = spawn_raw_server(move |mut client_sock| {
+    let hits = Arc::clone(&proxy_hits_srv);
+    async move {
+      let mut leftover = Vec::new();
+      let Some((req_line, _, _)) = read_http_request(&mut client_sock, &mut leftover).await else {
+        return;
       };
-      let hits = Arc::clone(&proxy_hits_srv);
-      tokio::spawn(async move {
-        let Some((req_line, _, _)) = read_http_request(&mut client_sock).await else {
-          return;
-        };
-        hits.fetch_add(1, Ordering::SeqCst);
-        let target = req_line.split_whitespace().nth(1).unwrap_or("");
-        let target_url = Url::parse(target).unwrap();
-        let upstream_addr = format!("{}:{}", target_url.host_str().unwrap(), target_url.port_or_known_default().unwrap());
-        let mut upstream = TcpStream::connect(&upstream_addr).await.unwrap();
-        let out = format!("GET {} HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: close\r\n\r\n", target_url.path());
-        upstream.write_all(out.as_bytes()).await.unwrap();
-        let mut resp_bytes = Vec::new();
-        upstream.read_to_end(&mut resp_bytes).await.unwrap();
-        let _ = client_sock.write_all(&resp_bytes).await;
-      });
+      hits.fetch_add(1, Ordering::SeqCst);
+      let target = req_line.split_whitespace().nth(1).unwrap_or("");
+      let target_url = Url::parse(target).unwrap();
+      let upstream_addr = format!("{}:{}", target_url.host_str().unwrap(), target_url.port_or_known_default().unwrap());
+      let mut upstream = TcpStream::connect(&upstream_addr).await.unwrap();
+      let out = format!("GET {} HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: close\r\n\r\n", target_url.path());
+      upstream.write_all(out.as_bytes()).await.unwrap();
+      let mut resp_bytes = Vec::new();
+      upstream.read_to_end(&mut resp_bytes).await.unwrap();
+      let _ = client_sock.write_all(&resp_bytes).await;
     }
-  });
+  })
+  .await;
 
   let ctx = Context::new();
-  let proxy_cfg = ProxyConfig::http(format!("http://user:pw@127.0.0.1:{}", proxy_addr.port())).with_no_proxy(NoProxy::from_string(&format!("127.0.0.1:{}", origin_b_addr.port())));
+  let proxy_cfg = ProxyConfig::http(format!("http://user:pw@127.0.0.1:{}", proxy_srv.port())).with_no_proxy(NoProxy::from_string(&format!("127.0.0.1:{}", origin_b_srv.port())));
   let http = Http::register(&ctx, HttpConfig::default().with_proxy(proxy_cfg.clone())).unwrap();
 
-  // Hop 1 hits Origin A via proxy; Hop 2 redirects to Origin B which matches NO_PROXY -> direct!
-  let body = http
-    .get(format!("http://127.0.0.1:{}/start", origin_a_addr.port()))
-    .header("proxy-authorization", "Basic explicit-header")
-    .redirect(RedirectMode::Follow)
-    .send()
-    .await
-    .unwrap()
-    .text()
-    .await
-    .unwrap();
+  let body = http.get(origin_a_srv.url_for("/start")).header("proxy-authorization", "Basic explicit-header").redirect(RedirectMode::Follow).send().await.unwrap().text().await.unwrap();
   assert_eq!(body, "origin-b");
   assert_eq!(proxy_hits.load(Ordering::SeqCst), 1, "only hop 1 should go through proxy");
   assert_eq!(origin_b_seen_pauth.lock().unwrap().as_slice(), &[None], "proxy-authorization must be stripped on cross-host redirect");
 
-  // SSRF check: block_private_ips=true (allow_loopback=false) still blocks private/loopback targets even with proxy configured.
-  let ssrf_err = http.request(&format!("http://127.0.0.1:{}/start", origin_a_addr.port()), RequestConfig::new().block_private_ips(true).proxy(proxy_cfg)).await.unwrap_err();
+  let ssrf_err = http.request(&origin_a_srv.url_for("/start"), RequestConfig::new().block_private_ips(true).proxy(proxy_cfg)).await.unwrap_err();
   assert_eq!(ssrf_err.code(), Some(HttpErrorCode::ConfigError));
   assert!(ssrf_err.message().starts_with(SSRF_BLOCKED_PREFIX));
   assert_eq!(proxy_hits.load(Ordering::SeqCst), 1, "SSRF-blocked request must not touch proxy");
+}
 
-  proxy_srv.abort();
-  origin_a_srv.abort();
-  origin_b_srv.abort();
+#[tokio::test]
+async fn ipv6_http_proxy_url_strips_brackets_and_forwards_requests() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let seen_req_line = Arc::new(Mutex::new(String::new()));
+  let seen_srv = Arc::clone(&seen_req_line);
+  let Ok(proxy_srv) = spawn_raw_server_at("[::1]:0", move |mut sock| {
+    let seen = Arc::clone(&seen_srv);
+    async move {
+      let mut leftover = Vec::new();
+      let Some((req_line, _headers, _body)) = read_http_request(&mut sock, &mut leftover).await else {
+        return;
+      };
+      *seen.lock().unwrap() = req_line;
+      let body = b"via-ipv6-proxy";
+      let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+      let _ = sock.write_all(resp.as_bytes()).await;
+      let _ = sock.write_all(body).await;
+      let _ = sock.flush().await;
+    }
+  })
+  .await
+  else {
+    return;
+  };
+  let proxy_port = proxy_srv.port();
+  let proxy_url = format!("http://[::1]:{proxy_port}");
+
+  let resolved = cordis_http::ResolvedProxy::from_url(&proxy_url).expect("IPv6 proxy URL must parse");
+  assert_eq!(resolved.host, "::1", "IPv6 proxy host must strip surrounding brackets");
+  assert_eq!(resolved.port, proxy_port);
+
+  let ctx = Context::new();
+  let http = Http::register(&ctx, HttpConfig::default().with_proxy(ProxyConfig::http(proxy_url))).unwrap();
+  let text = http.get("http://example.invalid/ipv6-check").send().await.expect("IPv6 proxy request must succeed").text().await.unwrap();
+  assert_eq!(text, "via-ipv6-proxy");
+  assert_eq!(*seen_req_line.lock().unwrap(), "GET http://example.invalid/ipv6-check HTTP/1.1");
+
+  ctx.fiber().dispose().await.unwrap();
 }
 
 #[cfg(feature = "tls")]
 mod https_connect_tests {
-  use std::io::Cursor;
+  use std::io::{Read, Write};
 
-  use cordis_http::{HttpTlsConfig, pq_crypto_provider};
-  use rustls::ServerConfig;
-  use rustls::pki_types::pem::PemObject;
-  use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+  use cordis_http::HttpTlsConfig;
 
   use super::*;
-
-  // ECDSA P-256 test PKI (SAN: localhost, 127.0.0.1)
-  const TEST_CA_CERT_PEM: &str = "\
------BEGIN CERTIFICATE-----
-MIIBkTCCATegAwIBAgICEAAwCgYIKoZIzj0EAwIwHjEcMBoGA1UEAwwTQ29yZGlz
-IFRlc3QgUm9vdCBDQTAgFw0yMDAxMDEwMDAwMDBaGA8yMTIwMDEwMTAwMDAwMFow
-HjEcMBoGA1UEAwwTQ29yZGlzIFRlc3QgUm9vdCBDQTBZMBMGByqGSM49AgEGCCqG
-SM49AwEHA0IABFdmQXCTd3l16drTeHdSRKE24rBTmO6psqyxTIskyTIU8zR98eO/
-vaZkIqt/Q4zVRmJsqsWlZ+tOm46vCu5/ZEOjYzBhMA8GA1UdEwEB/wQFMAMBAf8w
-DgYDVR0PAQH/BAQDAgEGMB0GA1UdDgQWBBSSPp0vDhRAtmTOz/Dkx0Ea0sPDsjAf
-BgNVHSMEGDAWgBSSPp0vDhRAtmTOz/Dkx0Ea0sPDsjAKBggqhkjOPQQDAgNIADBF
-AiANIIBnlwLeBl7hsKDYR3KJvDLR8cgtqOhPpuzldFDJ3AIhANLWOKl9UrNIPKYK
-wL/EuADw1qAxPMgGn8+QO60Kwsnu
------END CERTIFICATE-----
-";
-
-  const TEST_SERVER_CERT_PEM: &str = "\
------BEGIN CERTIFICATE-----
-MIIBtTCCAVqgAwIBAgICEAEwCgYIKoZIzj0EAwIwHjEcMBoGA1UEAwwTQ29yZGlz
-IFRlc3QgUm9vdCBDQTAgFw0yMDAxMDEwMDAwMDBaGA8yMTIwMDEwMTAwMDAwMFow
-FDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE
-gr6T+CCV/Uaz6nGSZZGY5NuZ1pezXWRhslpRj6qt4bkWqPhi6eFfKBkJ3AnV802g
-zO6sBTk8CB340ZuCrSg/t6OBjzCBjDAJBgNVHRMEAjAAMA4GA1UdDwEB/wQEAwIH
-gDATBgNVHSUEDDAKBggrBgEFBQcDATAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8A
-AAEwHQYDVR0OBBYEFP8xKw7EfjD+enx6KXwqVx8/eBlLMB8GA1UdIwQYMBaAFJI+
-nS8OFEC2ZM7P8OTHQRrSw8OyMAoGCCqGSM49BAMCA0kAMEYCIQDV2rfOxhZdx9wS
-tdqLaM6DnHrJUnHda0Hy5+VNE4OfyQIhAN5+ckcdIlOT9cAlRyCkgkT7TdOlFs+1
-vMEhMH/hWubw
------END CERTIFICATE-----
-";
-
-  const TEST_SERVER_KEY_PEM: &str = "\
------BEGIN PRIVATE KEY-----
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgGCb3MLXVALgGgvfO
-54QBfHWwe1/V27lR6Y74AN5AiyihRANCAASCvpP4IJX9RrPqcZJlkZjk25nWl7Nd
-ZGGyWlGPqq3huRao+GLp4V8oGQncCdXzTaDM7qwFOTwIHfjRm4KtKD+3
------END PRIVATE KEY-----
-";
-
-  fn build_tls_server_config() -> Arc<ServerConfig> {
-    let mut cert_reader = Cursor::new(TEST_SERVER_CERT_PEM.as_bytes());
-    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_reader_iter(&mut cert_reader).map(Result::unwrap).collect();
-    let mut key_reader = Cursor::new(TEST_SERVER_KEY_PEM.as_bytes());
-    let key = PrivateKeyDer::from_pem_reader(&mut key_reader).unwrap();
-    let mut cfg = ServerConfig::builder_with_provider(pq_crypto_provider(false)).with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(certs, key).unwrap();
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Arc::new(cfg)
-  }
+  use crate::common::tls_pki::{TEST_CA_CERT_PEM, build_default_tls_server_config, spawn_tls_raw_server};
 
   #[tokio::test]
   async fn https_connect_tunnel_over_rustls_and_non_200_error_redaction() {
     let _tls_guard = crate::common::tls_cache_read_guard().await;
-    let server_tls = build_tls_server_config();
-    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin_addr = origin_listener.local_addr().unwrap();
     let origin_saw_pauth = Arc::new(AtomicUsize::new(0));
     let origin_saw_srv = Arc::clone(&origin_saw_pauth);
 
-    let origin_srv = tokio::spawn(async move {
-      loop {
-        let Ok((sock, _)) = origin_listener.accept().await else {
-          break;
+    let origin_srv = spawn_tls_raw_server(build_default_tls_server_config(), move |stream| {
+      let mut buf = Vec::new();
+      let mut tmp = [0u8; 2048];
+      while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        let Ok(n) = stream.read(&mut tmp) else {
+          return;
         };
-        let tls_cfg = Arc::clone(&server_tls);
-        let saw_pauth = Arc::clone(&origin_saw_srv);
-        tokio::spawn(async move {
-          let std_sock = sock.into_std().unwrap();
-          std_sock.set_nonblocking(false).unwrap();
-          let _ = tokio::task::spawn_blocking(move || {
-            use std::io::{Read, Write};
-            let conn = rustls::ServerConnection::new(tls_cfg).unwrap();
-            let mut stream = rustls::StreamOwned::new(conn, std_sock);
-            let mut buf = Vec::new();
-            let mut tmp = [0u8; 2048];
-            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
-              let Ok(n) = stream.read(&mut tmp) else {
-                return;
-              };
-              if n == 0 {
-                return;
-              }
-              buf.extend_from_slice(&tmp[..n]);
-            }
-            let req_text = String::from_utf8_lossy(&buf).to_ascii_lowercase();
-            if req_text.contains("proxy-authorization") {
-              saw_pauth.fetch_add(1, Ordering::SeqCst);
-            }
-            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\ntunnel-ok!");
-            let _ = stream.flush();
-          })
-          .await;
-        });
+        if n == 0 {
+          return;
+        }
+        buf.extend_from_slice(&tmp[..n]);
       }
-    });
+      if String::from_utf8_lossy(&buf).to_ascii_lowercase().contains("proxy-authorization") {
+        origin_saw_srv.fetch_add(1, Ordering::SeqCst);
+      }
+      let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\ntunnel-ok!");
+      let _ = stream.flush();
+    })
+    .await;
 
-    // Real CONNECT proxy server
-    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = proxy_listener.local_addr().unwrap();
     let expected_auth = format!("Basic {}", BASE64_STANDARD.encode("proxyuser:very-secret-pass"));
-    let expected_auth_srv = expected_auth.clone();
     let connect_count = Arc::new(AtomicUsize::new(0));
     let connect_count_srv = Arc::clone(&connect_count);
 
-    let proxy_srv = tokio::spawn(async move {
-      loop {
-        let Ok((mut client_sock, _)) = proxy_listener.accept().await else {
-          break;
+    let proxy_srv = spawn_raw_server(move |mut client_sock| {
+      let exp_auth = expected_auth.clone();
+      let cnt = Arc::clone(&connect_count_srv);
+      async move {
+        let mut leftover = Vec::new();
+        let Some((req_line, headers, _)) = read_http_request(&mut client_sock, &mut leftover).await else {
+          return;
         };
-        let exp_auth = expected_auth_srv.clone();
-        let cnt = Arc::clone(&connect_count_srv);
-        tokio::spawn(async move {
-          let Some((req_line, headers, _)) = read_http_request(&mut client_sock).await else {
-            return;
-          };
-          let mut parts = req_line.split_whitespace();
-          let method = parts.next().unwrap_or("");
-          let authority = parts.next().unwrap_or("");
-          if method != "CONNECT" {
-            let _ = client_sock.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n").await;
-            return;
-          }
-          let got_auth = headers.iter().find(|(k, _)| k == "proxy-authorization").map(|(_, v)| v.as_str());
-          if got_auth != Some(exp_auth.as_str()) {
-            let _ = client_sock.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n").await;
-            return;
-          }
-          let Ok(mut upstream) = TcpStream::connect(authority).await else {
-            let _ = client_sock.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n").await;
-            return;
-          };
-          cnt.fetch_add(1, Ordering::SeqCst);
-          let _ = client_sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await;
-          let _ = tokio::io::copy_bidirectional(&mut client_sock, &mut upstream).await;
-        });
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let authority = parts.next().unwrap_or("");
+        if method != "CONNECT" {
+          let _ = client_sock.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n").await;
+          return;
+        }
+        let got_auth = headers.iter().find(|(k, _)| k == "proxy-authorization").map(|(_, v)| v.as_str());
+        if got_auth != Some(exp_auth.as_str()) {
+          let _ = client_sock.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n").await;
+          return;
+        }
+        let Ok(mut upstream) = TcpStream::connect(authority).await else {
+          let _ = client_sock.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n").await;
+          return;
+        };
+        cnt.fetch_add(1, Ordering::SeqCst);
+        let _ = client_sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await;
+        let _ = tokio::io::copy_bidirectional(&mut client_sock, &mut upstream).await;
       }
-    });
+    })
+    .await;
 
     let tls = HttpTlsConfig::new().with_webpki_roots(false).with_custom_ca_pem(TEST_CA_CERT_PEM.as_bytes());
     let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig::default().with_tls(tls.clone()).with_proxy(ProxyConfig::https(format!("http://proxyuser:very-secret-pass@127.0.0.1:{}", proxy_addr.port())))).unwrap();
+    let http = Http::register(&ctx, HttpConfig::default().with_tls(tls.clone()).with_proxy(ProxyConfig::https(format!("http://proxyuser:very-secret-pass@127.0.0.1:{}", proxy_srv.port())))).unwrap();
 
-    // 1. Successful HTTPS request over CONNECT tunnel
-    let text = http.get(format!("https://127.0.0.1:{}/secure", origin_addr.port())).send().await.unwrap().text().await.unwrap();
+    let text = http.get(format!("https://127.0.0.1:{}/secure", origin_srv.port())).send().await.unwrap().text().await.unwrap();
     assert_eq!(text, "tunnel-ok!");
     assert_eq!(connect_count.load(Ordering::SeqCst), 1);
     assert_eq!(origin_saw_pauth.load(Ordering::SeqCst), 0, "Proxy-Authorization must not be leaked to HTTPS origin");
 
-    // 2. Non-200 CONNECT response (407) fails cleanly without leaking proxy password
-    let bad_http = http.extend(HttpConfig::default().with_tls(tls).with_proxy(ProxyConfig::https(format!("http://proxyuser:wrong-secret-pass@127.0.0.1:{}", proxy_addr.port()))));
-    let err = bad_http.get(format!("https://127.0.0.1:{}/secure", origin_addr.port())).send().await.unwrap_err();
+    let bad_http = http.extend(HttpConfig::default().with_tls(tls).with_proxy(ProxyConfig::https(format!("http://proxyuser:wrong-secret-pass@127.0.0.1:{}", proxy_srv.port()))));
+    let err = bad_http.get(format!("https://127.0.0.1:{}/secure", origin_srv.port())).send().await.unwrap_err();
     assert_eq!(err.code(), Some(HttpErrorCode::NetworkError));
     assert!(err.message().contains("407"), "expected 407 in error message: {}", err.message());
     assert!(!err.message().contains("wrong-secret-pass"), "proxy password leaked in CONNECT error: {}", err.message());
-
-    proxy_srv.abort();
-    origin_srv.abort();
   }
 
   #[tokio::test]
   async fn concurrent_https_proxy_connect_errors_are_isolated_per_request() {
-    use cordis_fs::Fs;
-    use cordis_http::{NtexHttpTransport, NtexTransportConfig};
-    use tokio::sync::Notify;
-
     let _tls_guard = crate::common::tls_cache_read_guard().await;
-    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = proxy_listener.local_addr().unwrap();
     let stall_entered = Arc::new(Notify::new());
     let stall_entered_srv = Arc::clone(&stall_entered);
 
-    let proxy_srv = tokio::spawn(async move {
-      loop {
-        let Ok((mut client_sock, _)) = proxy_listener.accept().await else {
-          break;
+    let proxy_srv = spawn_raw_server(move |mut client_sock| {
+      let gate = Arc::clone(&stall_entered_srv);
+      async move {
+        let mut leftover = Vec::new();
+        let Some((req_line, _headers, _)) = read_http_request(&mut client_sock, &mut leftover).await else {
+          return;
         };
-        let gate = Arc::clone(&stall_entered_srv);
-        tokio::spawn(async move {
-          let Some((req_line, _headers, _)) = read_http_request(&mut client_sock).await else {
-            return;
-          };
-          let mut parts = req_line.split_whitespace();
-          let method = parts.next().unwrap_or("");
-          let authority = parts.next().unwrap_or("");
-          if method != "CONNECT" {
-            let _ = client_sock.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n").await;
-            return;
-          }
-          if authority.starts_with("stall-target.invalid:") {
-            gate.notify_one();
-            futures_util::future::pending::<()>().await;
-          } else {
-            gate.notified().await;
-            let _ = client_sock.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n").await;
-            let _ = client_sock.flush().await;
-          }
-        });
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let authority = parts.next().unwrap_or("");
+        if method != "CONNECT" {
+          let _ = client_sock.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n").await;
+          return;
+        }
+        if authority.starts_with("stall-target.invalid:") {
+          gate.notify_one();
+          futures_util::future::pending::<()>().await;
+        } else {
+          gate.notified().await;
+          let _ = client_sock.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n").await;
+          let _ = client_sock.flush().await;
+        }
       }
-    });
+    })
+    .await;
 
     let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
     let ctx = Context::new();
     let http = Http::register_with(
       &ctx,
-      HttpConfig::default().with_proxy(ProxyConfig::https(format!("http://proxyuser:secret-concurrent-pass@127.0.0.1:{}", proxy_addr.port()))),
+      HttpConfig::default().with_proxy(ProxyConfig::https(format!("http://proxyuser:secret-concurrent-pass@127.0.0.1:{}", proxy_srv.port()))),
       Arc::new(Fs::new()),
       transport,
     )
@@ -597,47 +531,781 @@ ZGGyWlGPqq3huRao+GLp4V8oGQncCdXzTaDM7qwFOTwIHfjRm4KtKD+3
     assert!(!deny_err.message().contains("secret-concurrent-pass"), "407 error must not leak proxy credentials: {}", deny_err.message());
 
     ctx.fiber().dispose().await.unwrap();
-    proxy_srv.abort();
+  }
+}
+
+// ============================================================================
+// Proxy SSRF pinning, chunked streaming & keep-alive pool invariants
+// ============================================================================
+
+#[tokio::test]
+async fn proxy_ssrf_pins_http_absolute_form_and_https_connect_and_blocks_rebinding() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let observed = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+  let observed_srv = Arc::clone(&observed);
+
+  let proxy_srv = spawn_raw_server(move |mut sock| {
+    let obs = Arc::clone(&observed_srv);
+    async move {
+      let mut buf = Vec::new();
+      let Some((req_line, headers, _)) = read_http_request(&mut sock, &mut buf).await else {
+        return;
+      };
+      let host_hdr = headers.iter().find(|(k, _)| k == "host").map(|(_, v)| v.clone());
+      obs.lock().unwrap().push((req_line.clone(), host_hdr));
+      if req_line.starts_with("CONNECT ") {
+        let _ = sock.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+      } else if req_line.contains("rebind.example") {
+        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 21\r\nConnection: close\r\n\r\nINTERNAL_CANARY_TOKEN").await;
+      } else {
+        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\npinned-ok").await;
+      }
+    }
+  })
+  .await;
+
+  let dns_cache = SsrfDnsCache::with_config_and_resolver(DnsCacheConfig::default(), |host, _| match host {
+    "rebind.example" => Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]),
+    "v6.example" => Ok(vec![IpAddr::V6(Ipv6Addr::new(0x2606, 0x2800, 0x0220, 0x0001, 0, 0, 0, 1))]),
+    "other.example" => Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 35))]),
+    _ => Err("unknown host".to_owned()),
+  });
+
+  let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).dns_cache(dns_cache)).unwrap());
+  let ctx = Context::new();
+  let fs = Arc::new(Fs::new());
+  let http_cfg = HttpConfig { block_private_ips: Some(true), allow_loopback: Some(false), proxy: Some(ProxyConfig::all(proxy_srv.url())), ..HttpConfig::default() };
+  let http = Http::register_with(&ctx, http_cfg, fs, transport).unwrap();
+
+  let body = http.request("http://rebind.example/secret", RequestConfig::new().block_private_ips(true)).await.unwrap().text().await.unwrap();
+  assert_eq!(body, "pinned-ok");
+
+  let body = http.request("http://rebind.example:8080/secret?k=1", RequestConfig::new().block_private_ips(true)).await.unwrap().text().await.unwrap();
+  assert_eq!(body, "pinned-ok");
+
+  let body = http.request("http://v6.example/v6", RequestConfig::new().block_private_ips(true)).await.unwrap().text().await.unwrap();
+  assert_eq!(body, "pinned-ok");
+
+  #[cfg(feature = "tls")]
+  {
+    let err1 = http.request("https://rebind.example/secret", RequestConfig::new().block_private_ips(true)).await.unwrap_err();
+    assert_eq!(err1.code(), Some(HttpErrorCode::NetworkError));
+    let err2 = http.request("https://v6.example:8443/v6", RequestConfig::new().block_private_ips(true)).await.unwrap_err();
+    assert_eq!(err2.code(), Some(HttpErrorCode::NetworkError));
+    let err3 = http.request("https://other.example/x", RequestConfig::new().block_private_ips(true)).await.unwrap_err();
+    assert_eq!(err3.code(), Some(HttpErrorCode::NetworkError));
+  }
+
+  let unpinned_body = http.request("http://rebind.example/open", RequestConfig::new().block_private_ips(false)).await.unwrap().text().await.unwrap();
+  assert_eq!(unpinned_body, "INTERNAL_CANARY_TOKEN");
+
+  let obs = observed.lock().unwrap().clone();
+  assert_eq!(obs[0], ("GET http://93.184.216.34/secret HTTP/1.1".into(), Some("rebind.example".into())));
+  assert_eq!(obs[1], ("GET http://93.184.216.34:8080/secret?k=1 HTTP/1.1".into(), Some("rebind.example:8080".into())));
+  assert_eq!(obs[2], ("GET http://[2606:2800:220:1::1]/v6 HTTP/1.1".into(), Some("v6.example".into())));
+  #[cfg(feature = "tls")]
+  {
+    assert_eq!(obs[3], ("CONNECT 93.184.216.34:443 HTTP/1.1".into(), Some("93.184.216.34:443".into())));
+    assert_eq!(obs[4], ("CONNECT [2606:2800:220:1::1]:8443 HTTP/1.1".into(), Some("[2606:2800:220:1::1]:8443".into())));
+    assert_eq!(obs[5], ("CONNECT 93.184.216.35:443 HTTP/1.1".into(), Some("93.184.216.35:443".into())));
+    assert_eq!(obs[6], ("GET http://rebind.example/open HTTP/1.1".into(), Some("rebind.example".into())));
+  }
+  #[cfg(not(feature = "tls"))]
+  {
+    assert_eq!(obs[3], ("GET http://rebind.example/open HTTP/1.1".into(), Some("rebind.example".into())));
   }
 }
 
 #[tokio::test]
-async fn ipv6_http_proxy_url_strips_brackets_and_forwards_requests() {
+async fn proxy_chunked_streaming_rejects_oversized_chunk_immediately_without_buffering() {
   let _tls_guard = crate::common::tls_cache_read_guard().await;
-  let proxy_listener = match TcpListener::bind("[::1]:0").await {
-    Ok(l) => l,
-    Err(_) => return,
-  };
-  let proxy_port = proxy_listener.local_addr().unwrap().port();
-  let proxy_url = format!("http://[::1]:{proxy_port}");
+  let release = Arc::new(Notify::new());
+  let release_srv = Arc::clone(&release);
 
-  let resolved = cordis_http::ResolvedProxy::from_url(&proxy_url).expect("IPv6 proxy URL must parse");
-  assert_eq!(resolved.host, "::1", "IPv6 proxy host must strip surrounding brackets");
-  assert_eq!(resolved.port, proxy_port);
-
-  let seen_req_line = Arc::new(Mutex::new(String::new()));
-  let seen_srv = Arc::clone(&seen_req_line);
-  let proxy_srv = tokio::spawn(async move {
-    let Ok((mut sock, _)) = proxy_listener.accept().await else {
-      return;
-    };
-    let Some((req_line, _headers, _body)) = read_http_request(&mut sock).await else {
-      return;
-    };
-    *seen_srv.lock().unwrap() = req_line;
-    let body = b"via-ipv6-proxy";
-    let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-    let _ = sock.write_all(resp.as_bytes()).await;
-    let _ = sock.write_all(body).await;
-    let _ = sock.flush().await;
-  });
+  let proxy_srv = spawn_raw_server(move |mut sock| {
+    let release = Arc::clone(&release_srv);
+    async move {
+      let mut buf = Vec::new();
+      let Some(_) = read_http_request(&mut sock, &mut buf).await else {
+        return;
+      };
+      let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n200000\r\n").await;
+      let _ = sock.write_all(&vec![b'a'; 64 * 1024]).await;
+      let _ = sock.flush().await;
+      release.notified().await;
+    }
+  })
+  .await;
 
   let ctx = Context::new();
-  let http = Http::register(&ctx, HttpConfig::default().with_proxy(ProxyConfig::http(proxy_url))).unwrap();
-  let text = http.get("http://example.invalid/ipv6-check").send().await.expect("IPv6 proxy request must succeed").text().await.unwrap();
-  assert_eq!(text, "via-ipv6-proxy");
-  assert_eq!(*seen_req_line.lock().unwrap(), "GET http://example.invalid/ipv6-check HTTP/1.1");
+  let mut cfg = HttpConfig::default().with_proxy(ProxyConfig::http(proxy_srv.url()));
+  cfg.max_body_bytes = Some(1024);
+  let http = Http::register(&ctx, cfg).unwrap();
 
-  ctx.fiber().dispose().await.unwrap();
-  proxy_srv.abort();
+  let resp = http.get("http://example.test/large-chunk").send().await.unwrap();
+  let err = tokio::time::timeout(Duration::from_secs(2), resp.bytes()).await.expect("must reject oversized chunk immediately without waiting for remainder").unwrap_err();
+  assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
+
+  release.notify_one();
+}
+
+#[tokio::test]
+async fn proxy_chunked_streaming_handles_multi_slice_chunks_over_64kib() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let first_chunk = vec![b'X'; 200 * 1024];
+  let second_chunk = vec![b'Y'; 10 * 1024];
+  let mut expected = Vec::with_capacity(first_chunk.len() + second_chunk.len());
+  expected.extend_from_slice(&first_chunk);
+  expected.extend_from_slice(&second_chunk);
+
+  let c1 = Arc::new(first_chunk);
+  let c2 = Arc::new(second_chunk);
+  let proxy_srv = spawn_raw_server(move |mut sock| {
+    let (c1, c2) = (Arc::clone(&c1), Arc::clone(&c2));
+    async move {
+      let mut buf = Vec::new();
+      let Some(_) = read_http_request(&mut sock, &mut buf).await else {
+        return;
+      };
+      let mut wire = Vec::new();
+      wire.extend_from_slice(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+      wire.extend_from_slice(format!("{:x}\r\n", c1.len()).as_bytes());
+      wire.extend_from_slice(&c1);
+      wire.extend_from_slice(b"\r\n");
+      wire.extend_from_slice(format!("{:x}\r\n", c2.len()).as_bytes());
+      wire.extend_from_slice(&c2);
+      wire.extend_from_slice(b"\r\n0\r\n\r\n");
+      let _ = sock.write_all(&wire).await;
+      let _ = sock.flush().await;
+    }
+  })
+  .await;
+
+  let ctx = Context::new();
+  let mut cfg = HttpConfig::default().with_proxy(ProxyConfig::http(proxy_srv.url()));
+  cfg.max_body_bytes = Some(256 * 1024);
+  let http = Http::register(&ctx, cfg).unwrap();
+
+  let got = http.get("http://example.test/multi-slice").send().await.unwrap().bytes().await.unwrap();
+  assert_eq!(got.len(), expected.len());
+  assert_eq!(got.as_ref(), expected.as_slice());
+}
+
+#[tokio::test]
+async fn proxy_http_keep_alive_reuses_connections_across_200_requests() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let total_reqs = Arc::new(AtomicUsize::new(0));
+  let close_headers = Arc::new(AtomicUsize::new(0));
+  let (r_srv, cl_srv) = (Arc::clone(&total_reqs), Arc::clone(&close_headers));
+
+  let proxy_srv = spawn_raw_server(move |mut sock| {
+    let (reqs, closes) = (Arc::clone(&r_srv), Arc::clone(&cl_srv));
+    async move {
+      let mut leftover = Vec::new();
+      while let Some((_req_line, headers, _body)) = read_http_request(&mut sock, &mut leftover).await {
+        reqs.fetch_add(1, Ordering::SeqCst);
+        let has_close = headers.iter().any(|(k, v)| k == "connection" && v.eq_ignore_ascii_case("close"));
+        if has_close {
+          closes.fetch_add(1, Ordering::SeqCst);
+          let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
+          break;
+        }
+        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+      }
+    }
+  })
+  .await;
+
+  let ctx = Context::new();
+  let mut cfg = HttpConfig::default().with_proxy(ProxyConfig::http(proxy_srv.url()));
+  cfg.keep_alive = Some(true);
+  let http = Http::register(&ctx, cfg).unwrap();
+
+  for i in 0..200 {
+    let body = http.get(format!("http://example.test/ka/{i}")).send().await.unwrap().text().await.unwrap();
+    assert_eq!(body, "ok");
+  }
+  assert_eq!(total_reqs.load(Ordering::SeqCst), 200);
+  assert!(proxy_srv.accepted_conns() <= 2, "expected <= 2 TCP connections (DEFAULT_WORKERS), got {}", proxy_srv.accepted_conns());
+  assert_eq!(close_headers.load(Ordering::SeqCst), 0, "expected zero connection: close headers with keep_alive=true");
+
+  let before_conns = proxy_srv.accepted_conns();
+  let no_ka_http = http.extend(HttpConfig { keep_alive: Some(false), ..HttpConfig::default() });
+  for i in 0..4 {
+    let body = no_ka_http.get(format!("http://example.test/noka/{i}")).send().await.unwrap().text().await.unwrap();
+    assert_eq!(body, "ok");
+  }
+  assert_eq!(proxy_srv.accepted_conns() - before_conns, 4);
+  assert_eq!(close_headers.load(Ordering::SeqCst), 4);
+
+  let before_explicit = proxy_srv.accepted_conns();
+  for i in 0..3 {
+    let body = http.get(format!("http://example.test/explicit-close/{i}")).header("connection", "close").send().await.unwrap().text().await.unwrap();
+    assert_eq!(body, "ok");
+  }
+  assert_eq!(proxy_srv.accepted_conns() - before_explicit, 3);
+  assert_eq!(close_headers.load(Ordering::SeqCst), 7);
+}
+
+#[tokio::test]
+async fn proxy_http_stale_pooled_socket_retries_once_for_get_and_post() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let conn_num = Arc::new(AtomicUsize::new(0));
+  let conn_num_srv = Arc::clone(&conn_num);
+
+  let proxy_srv = spawn_raw_server(move |mut sock| {
+    let n = conn_num_srv.fetch_add(1, Ordering::SeqCst) + 1;
+    async move {
+      let mut leftover = Vec::new();
+      let Some((req_line, _headers, body)) = read_http_request(&mut sock, &mut leftover).await else {
+        return;
+      };
+      let payload = format!("conn{n}:{req_line}:{}", String::from_utf8_lossy(&body));
+      let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{payload}", payload.len());
+      let _ = sock.write_all(resp.as_bytes()).await;
+      let _ = sock.flush().await;
+      let _ = sock.shutdown().await;
+    }
+  })
+  .await;
+
+  let (_ctx, http) = single_worker_proxy_http(proxy_srv.port());
+
+  let b1 = http.get("http://example.test/one").send().await.unwrap().text().await.unwrap();
+  assert!(b1.starts_with("conn1:GET http://example.test/one HTTP/1.1:"));
+
+  let b2 = http.get("http://example.test/two").send().await.unwrap().text().await.unwrap();
+  assert!(b2.starts_with("conn2:GET http://example.test/two HTTP/1.1:"));
+
+  let b3 = http.post("http://example.test/three").body("payload-xyz").send().await.unwrap().text().await.unwrap();
+  assert_eq!(b3, "conn3:POST http://example.test/three HTTP/1.1:payload-xyz");
+}
+
+#[tokio::test]
+async fn proxy_http_stream_body_never_reuses_stale_pooled_socket() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let conn_num = Arc::new(AtomicUsize::new(0));
+  let conn_num_srv = Arc::clone(&conn_num);
+  let conn1_closed = Arc::new(Notify::new());
+  let conn1_closed_srv = Arc::clone(&conn1_closed);
+
+  let proxy_srv = spawn_raw_server(move |mut sock| {
+    let n = conn_num_srv.fetch_add(1, Ordering::SeqCst) + 1;
+    let conn1_closed = Arc::clone(&conn1_closed_srv);
+    async move {
+      let mut leftover = Vec::new();
+      let Some((req_line, headers, mut body)) = read_http_request(&mut sock, &mut leftover).await else {
+        return;
+      };
+      let is_chunked = headers.iter().any(|(k, v)| k == "transfer-encoding" && v.eq_ignore_ascii_case("chunked"));
+      if is_chunked {
+        while let Some(Some(part)) = read_chunked_wire_step(&mut sock, &mut leftover).await {
+          body.extend_from_slice(&part);
+        }
+      }
+      let payload = format!("conn{n}:{req_line}:{}", String::from_utf8_lossy(&body));
+      let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{payload}", payload.len());
+      let _ = sock.write_all(resp.as_bytes()).await;
+      let _ = sock.flush().await;
+      let _ = sock.shutdown().await;
+      drop(sock);
+      if n == 1 {
+        conn1_closed.notify_one();
+      }
+    }
+  })
+  .await;
+
+  let (_ctx, http) = single_worker_proxy_http(proxy_srv.port());
+
+  let b1 = http.get("http://example.test/prime").send().await.unwrap().text().await.unwrap();
+  assert_eq!(b1, "conn1:GET http://example.test/prime HTTP/1.1:");
+
+  tokio::time::timeout(Duration::from_secs(2), conn1_closed.notified()).await.expect("connection 1 should close promptly");
+
+  let chunks = vec![Ok::<Bytes, HttpError>(Bytes::from_static(b"stream-")), Ok(Bytes::from_static(b"payload-ok"))];
+  let b2 = http.post("http://example.test/upload").body(RequestBody::stream(stream::iter(chunks), Some("text/plain".into()))).send().await.unwrap().text().await.unwrap();
+  assert_eq!(b2, "conn2:POST http://example.test/upload HTTP/1.1:stream-payload-ok");
+}
+
+#[tokio::test]
+async fn proxy_http_chunked_trailers_and_eof_and_dropped_stream_pool_invariants() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let proxy_srv = spawn_raw_server(|mut sock| async move {
+    let mut leftover = Vec::new();
+    while let Some((req_line, _headers, _body)) = read_http_request(&mut sock, &mut leftover).await {
+      if req_line.contains("/trailers") {
+        let wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\nX-Checksum: abc123\r\nX-Trailer-Two: ok\r\n\r\n";
+        if sock.write_all(wire).await.is_err() {
+          break;
+        }
+      } else if req_line.contains("/after-trailers") {
+        if sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nclean").await.is_err() {
+          break;
+        }
+      } else if req_line.contains("/eof-body") {
+        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\n\r\neof-data").await;
+        let _ = sock.shutdown().await;
+        break;
+      } else if req_line.contains("/dropped-stream") {
+        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npart\r\n").await;
+        let mut drain = [0u8; 64];
+        let _ = sock.read(&mut drain).await;
+        break;
+      } else if sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfresh").await.is_err() {
+        break;
+      }
+    }
+  })
+  .await;
+
+  let (_ctx, http) = single_worker_proxy_http(proxy_srv.port());
+
+  let r1 = http.get("http://example.test/trailers").send().await.unwrap().text().await.unwrap();
+  assert_eq!(r1, "hello world");
+  let r2 = http.get("http://example.test/after-trailers").send().await.unwrap().text().await.unwrap();
+  assert_eq!(r2, "clean");
+  assert_eq!(proxy_srv.accepted_conns(), 1, "chunked response with trailers must drain cleanly and reuse socket");
+
+  let r3 = http.get("http://example.test/eof-body").send().await.unwrap().text().await.unwrap();
+  assert_eq!(r3, "eof-data");
+  let conns_after_eof = proxy_srv.accepted_conns();
+  let r4 = http.get("http://example.test/fresh-after-eof").send().await.unwrap().text().await.unwrap();
+  assert_eq!(r4, "fresh");
+  assert_eq!(proxy_srv.accepted_conns(), conns_after_eof + 1, "EOF-delimited socket must not be pooled");
+
+  let conns_before_drop = proxy_srv.accepted_conns();
+  let resp_dropped = http.get("http://example.test/dropped-stream").send().await.unwrap();
+  drop(resp_dropped);
+  let r5 = http.get("http://example.test/fresh-after-drop").send().await.unwrap().text().await.unwrap();
+  assert_eq!(r5, "fresh");
+  assert!(proxy_srv.accepted_conns() > conns_before_drop, "dropped streaming response must not return socket to pool");
+}
+
+#[tokio::test]
+async fn proxy_http_pool_never_reuses_101_or_connection_upgrade_sockets() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let proxy_srv = spawn_raw_server(|mut sock| async move {
+    let mut leftover = Vec::new();
+    while let Some((req_line, _headers, _body)) = read_http_request(&mut sock, &mut leftover).await {
+      if req_line.contains("/ws") {
+        let _ = sock.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n").await;
+        let _ = sock.flush().await;
+        let mut drain = [0u8; 64];
+        let _ = sock.read(&mut drain).await;
+        break;
+      } else if req_line.contains("/after-101") {
+        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nafter-101").await;
+        let _ = sock.flush().await;
+      } else if req_line.contains("/upgrade-200") {
+        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nConnection: keep-alive, upgrade\r\nUpgrade: h2c\r\nContent-Length: 2\r\n\r\nok").await;
+        let _ = sock.flush().await;
+      } else {
+        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfresh").await;
+        let _ = sock.flush().await;
+      }
+    }
+  })
+  .await;
+
+  let (_ctx, http) = single_worker_proxy_http(proxy_srv.port());
+
+  let r1 = http.get("http://example.test/ws").send().await.unwrap();
+  assert_eq!(r1.status, 101);
+  assert_eq!(proxy_srv.accepted_conns(), 1);
+
+  let r2 = http.get("http://example.test/after-101").send().await.unwrap().text().await.unwrap();
+  assert_eq!(r2, "after-101");
+  assert_eq!(proxy_srv.accepted_conns(), 2, "101 Switching Protocols socket must never be pooled");
+
+  let r3 = http.get("http://example.test/upgrade-200").send().await.unwrap().text().await.unwrap();
+  assert_eq!(r3, "ok");
+  assert_eq!(proxy_srv.accepted_conns(), 2);
+
+  let r4 = http.get("http://example.test/after-upgrade").send().await.unwrap().text().await.unwrap();
+  assert_eq!(r4, "fresh");
+  assert_eq!(proxy_srv.accepted_conns(), 3, "Connection: upgrade socket must never be pooled");
+}
+
+#[tokio::test]
+async fn proxy_http_pool_rejects_conflicting_and_invalid_content_length_without_poisoning() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let proxy_srv = spawn_raw_server(|mut sock| async move {
+    let mut leftover = Vec::new();
+    while let Some((req_line, _headers, _body)) = read_http_request(&mut sock, &mut leftover).await {
+      let resp: &[u8] = if req_line.contains("/conflict-dup") {
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nContent-Length: 10\r\n\r\nPOISONDATA"
+      } else if req_line.contains("/conflict-comma") {
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2, 5\r\n\r\n12345"
+      } else if req_line.contains("/invalid-alpha") {
+        b"HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\nhello"
+      } else if req_line.contains("/invalid-plus") {
+        b"HTTP/1.1 200 OK\r\nContent-Length: +2\r\n\r\nok"
+      } else if req_line.contains("/same-dup") {
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nok"
+      } else if req_line.contains("/after-dup") {
+        b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nreused-ok"
+      } else {
+        b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nclean-ok"
+      };
+      if sock.write_all(resp).await.is_err() {
+        break;
+      }
+      let _ = sock.flush().await;
+    }
+  })
+  .await;
+
+  let (_ctx, http) = single_worker_proxy_http(proxy_srv.port());
+
+  let err1 = http.get("http://example.test/conflict-dup").send().await.unwrap_err();
+  assert_eq!(err1.code(), Some(HttpErrorCode::NetworkError), "unexpected error: {err1}");
+  let c1 = proxy_srv.accepted_conns();
+
+  let clean = http.get("http://example.test/clean").send().await.unwrap().text().await.unwrap();
+  assert_eq!(clean, "clean-ok");
+  assert!(proxy_srv.accepted_conns() > c1, "conflicting Content-Length socket must be closed, not pooled");
+
+  for path in ["/conflict-comma", "/invalid-alpha", "/invalid-plus", "/same-dup"] {
+    let err = http.get(format!("http://example.test{path}")).send().await.unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::NetworkError), "unexpected error for {path}: {err}");
+  }
+
+  let clean2 = http.get("http://example.test/clean").send().await.unwrap().text().await.unwrap();
+  assert_eq!(clean2, "clean-ok");
+  let c_before_reuse = proxy_srv.accepted_conns();
+  let reused = http.get("http://example.test/after-dup").send().await.unwrap().text().await.unwrap();
+  assert_eq!(reused, "reused-ok");
+  assert_eq!(proxy_srv.accepted_conns(), c_before_reuse, "valid Content-Length response should reuse pooled connection");
+}
+
+// ============================================================================
+// Proxy framing security
+// ============================================================================
+
+#[tokio::test]
+async fn proxy_http_rejects_te_cl_invalid_transfer_encoding_and_malformed_chunks() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let srv = spawn_raw_server(|mut sock| async move {
+    let mut leftover = Vec::new();
+    while let Some((req_line, _)) = read_http_head(&mut sock, &mut leftover).await {
+      let resp: &[u8] = if req_line.contains("/te-cl") {
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+      } else if req_line.contains("/te-not-final") {
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+      } else if req_line.contains("/te-unknown") {
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nhello"
+      } else if req_line.contains("/te-dup-chunked") {
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+      } else if req_line.contains("/bad-chunk-plus") {
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+5\r\nhello\r\n0\r\n\r\n"
+      } else if req_line.contains("/bad-chunk-crlf") {
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n"
+      } else {
+        b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nclean-ok"
+      };
+      if sock.write_all(resp).await.is_err() {
+        break;
+      }
+      let _ = sock.flush().await;
+    }
+  })
+  .await;
+
+  let (_ctx, http) = single_worker_proxy_http(srv.port());
+
+  for path in ["/te-cl", "/te-not-final", "/te-unknown", "/te-dup-chunked"] {
+    let err = http.get(format!("http://example.test{path}")).send().await.unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::NetworkError), "path={path}, got: {err}");
+    let conns_after_err = srv.accepted_conns();
+    let clean = http.get("http://example.test/clean").send().await.unwrap().text().await.unwrap();
+    assert_eq!(clean, "clean-ok");
+    assert!(srv.accepted_conns() > conns_after_err, "path={path} socket must not be pooled");
+  }
+
+  for path in ["/bad-chunk-plus", "/bad-chunk-crlf"] {
+    let resp = http.get(format!("http://example.test{path}")).send().await.unwrap();
+    let err = resp.bytes().await.unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::NetworkError), "path={path}, got: {err}");
+    let conns_after_err = srv.accepted_conns();
+    let clean = http.get("http://example.test/clean").send().await.unwrap().text().await.unwrap();
+    assert_eq!(clean, "clean-ok");
+    assert!(srv.accepted_conns() > conns_after_err, "path={path} socket must not be pooled");
+  }
+}
+
+#[tokio::test]
+async fn proxy_http_rejects_unbounded_1xx_informational_response_flood() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let srv = spawn_raw_server(|mut sock| async move {
+    let mut leftover = Vec::new();
+    while let Some((req_line, _)) = read_http_head(&mut sock, &mut leftover).await {
+      if req_line.contains("/info-ok") {
+        let wire = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        if sock.write_all(wire).await.is_err() {
+          break;
+        }
+      } else if req_line.contains("/info-flood") {
+        for _ in 0..256 {
+          if sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await.is_err() {
+            break;
+          }
+        }
+        break;
+      } else if sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nclean-ok").await.is_err() {
+        break;
+      }
+      let _ = sock.flush().await;
+    }
+  })
+  .await;
+
+  let (_ctx, http) = single_worker_proxy_http(srv.port());
+
+  let ok = http.get("http://example.test/info-ok").send().await.unwrap().text().await.unwrap();
+  assert_eq!(ok, "ok");
+
+  let err = tokio::time::timeout(Duration::from_secs(2), http.get("http://example.test/info-flood").send()).await.expect("1xx flood must be rejected promptly").unwrap_err();
+  assert_eq!(err.code(), Some(HttpErrorCode::NetworkError), "unexpected error: {err}");
+
+  let conns_after_flood = srv.accepted_conns();
+  let clean = http.get("http://example.test/clean").send().await.unwrap().text().await.unwrap();
+  assert_eq!(clean, "clean-ok");
+  assert!(srv.accepted_conns() > conns_after_flood, "1xx-flooded socket must be closed, not pooled");
+}
+
+#[tokio::test]
+async fn proxy_http_rejects_unbounded_chunked_trailer_flood() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let srv = spawn_raw_server(|mut sock| async move {
+    let mut leftover = Vec::new();
+    while let Some((req_line, _)) = read_http_head(&mut sock, &mut leftover).await {
+      if req_line.contains("/trailer-flood") {
+        if sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n").await.is_err() {
+          break;
+        }
+        for i in 0..512 {
+          let line = format!("X-Flood-{i}: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n");
+          if sock.write_all(line.as_bytes()).await.is_err() {
+            break;
+          }
+        }
+        break;
+      } else if sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nclean-ok").await.is_err() {
+        break;
+      }
+      let _ = sock.flush().await;
+    }
+  })
+  .await;
+
+  let (_ctx, http) = single_worker_proxy_http(srv.port());
+
+  let resp = http.get("http://example.test/trailer-flood").send().await.unwrap();
+  let err = tokio::time::timeout(Duration::from_secs(2), resp.bytes()).await.expect("trailer flood must be rejected promptly").unwrap_err();
+  assert_eq!(err.code(), Some(HttpErrorCode::NetworkError), "unexpected error: {err}");
+
+  let conns_after_flood = srv.accepted_conns();
+  let clean = http.get("http://example.test/clean").send().await.unwrap().text().await.unwrap();
+  assert_eq!(clean, "clean-ok");
+  assert!(srv.accepted_conns() > conns_after_flood, "trailer-flooded socket must be closed, not pooled");
+}
+
+#[tokio::test]
+async fn proxy_http_stream_upload_caller_chunked_and_incremental_flushing() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let chunk1_seen = Arc::new(Notify::new());
+  let chunk1_seen_srv = Arc::clone(&chunk1_seen);
+
+  let srv = spawn_raw_server(move |mut sock| {
+    let notify = Arc::clone(&chunk1_seen_srv);
+    async move {
+      let mut leftover = Vec::new();
+      let Some((_req_line, headers)) = read_http_head(&mut sock, &mut leftover).await else {
+        return;
+      };
+      let te_headers: Vec<&str> = headers.iter().filter(|(k, _)| k == "transfer-encoding").map(|(_, v)| v.as_str()).collect();
+      assert_eq!(te_headers, vec!["chunked"], "expected single Transfer-Encoding: chunked header");
+
+      let first = read_chunked_wire_step(&mut sock, &mut leftover).await.expect("expected chunk 1").expect("chunk 1 must be non-empty");
+      assert_eq!(first, b"hello");
+      notify.notify_one();
+
+      let mut full = first;
+      while let Some(part) = read_chunked_wire_step(&mut sock, &mut leftover).await.expect("valid chunked frame") {
+        full.extend_from_slice(&part);
+      }
+      let body = format!("rx:{}", String::from_utf8_lossy(&full));
+      let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+      let _ = sock.write_all(resp.as_bytes()).await;
+      let _ = sock.flush().await;
+    }
+  })
+  .await;
+
+  let (_ctx, http) = single_worker_proxy_http(srv.port());
+
+  for with_caller_te in [true, false] {
+    let (tx, rx) = mpsc::unbounded_channel::<Result<Bytes, HttpError>>();
+    let body_stream = stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) });
+    let http_client = http.clone();
+
+    let send_task = tokio::spawn(async move {
+      let mut req = http_client.post("http://example.test/stream-upload").body(RequestBody::stream(body_stream, Some("text/plain".into())));
+      if with_caller_te {
+        req = req.header("transfer-encoding", "chunked");
+      }
+      req.send().await.unwrap().text().await.unwrap()
+    });
+
+    tx.send(Ok(Bytes::from_static(b"hello"))).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), chunk1_seen.notified()).await.expect("proxy must receive chunk 1 incrementally before stream EOF");
+    tx.send(Ok(Bytes::from_static(b" world"))).unwrap();
+    drop(tx);
+
+    let reply = tokio::time::timeout(Duration::from_secs(2), send_task).await.expect("upload response").unwrap();
+    assert_eq!(reply, "rx:hello world");
+  }
+
+  let err_bad_te = http.post("http://example.test/bad-te").header("transfer-encoding", "gzip").body(RequestBody::stream(stream::empty(), None)).send().await.unwrap_err();
+  assert_eq!(err_bad_te.code(), Some(HttpErrorCode::ConfigError));
+
+  let err_te_cl =
+    http.post("http://example.test/bad-te-cl").header("transfer-encoding", "chunked").header("content-length", "5").body(RequestBody::stream(stream::empty(), None)).send().await.unwrap_err();
+  assert_eq!(err_te_cl.code(), Some(HttpErrorCode::ConfigError));
+
+  let err_te_order = http.post("http://example.test/bad-te-order").header("transfer-encoding", "chunked, gzip").body(RequestBody::stream(stream::empty(), None)).send().await.unwrap_err();
+  assert_eq!(err_te_order.code(), Some(HttpErrorCode::ConfigError));
+}
+
+#[tokio::test]
+async fn direct_and_proxy_http_strictly_reject_malformed_headers_and_framing() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let srv = spawn_raw_server(|mut sock| async move {
+    let mut leftover = Vec::new();
+    while let Some((req_line, _)) = read_http_head(&mut sock, &mut leftover).await {
+      let resp: &[u8] = if req_line.contains("/missing-colon") {
+        b"HTTP/1.1 200 OK\r\nBadHeaderWithoutColon\r\nContent-Length: 2\r\n\r\nok"
+      } else if req_line.contains("/obs-fold-sp") {
+        b"HTTP/1.1 200 OK\r\nX-Test: a\r\n folded\r\nContent-Length: 2\r\n\r\nok"
+      } else if req_line.contains("/obs-fold-tab") {
+        b"HTTP/1.1 200 OK\r\nX-Test: a\r\n\tfolded\r\nContent-Length: 2\r\n\r\nok"
+      } else if req_line.contains("/te-cl-conflict") {
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+      } else if req_line.contains("/cl-dup-conflict") {
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 5\r\n\r\nhello"
+      } else {
+        b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nclean-ok"
+      };
+      if sock.write_all(resp).await.is_err() {
+        break;
+      }
+      let _ = sock.flush().await;
+    }
+  })
+  .await;
+
+  let direct_ctx = Context::new();
+  let direct_transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
+  let direct_http = Http::register_with(&direct_ctx, HttpConfig::default(), Arc::new(Fs::new()), direct_transport).unwrap();
+  let (_proxy_ctx, proxy_http) = single_worker_proxy_http(srv.port());
+
+  for (mode, http, base) in [("direct", &direct_http, srv.url()), ("proxy", &proxy_http, "http://example.test".to_owned())] {
+    for path in ["/missing-colon", "/obs-fold-sp", "/obs-fold-tab", "/te-cl-conflict", "/cl-dup-conflict"] {
+      let err = http.get(format!("{base}{path}")).send().await.unwrap_err();
+      assert_eq!(err.code(), Some(HttpErrorCode::NetworkError), "mode={mode} path={path}, got: {err}");
+      let conns_after_err = srv.accepted_conns();
+      let clean = http.get(format!("{base}/clean")).send().await.unwrap().text().await.unwrap();
+      assert_eq!(clean, "clean-ok");
+      assert!(srv.accepted_conns() > conns_after_err, "mode={mode} path={path} socket must not be pooled");
+    }
+  }
+}
+
+#[tokio::test]
+async fn proxy_http_interim_100_continue_does_not_corrupt_body_containing_space_slash() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let interim_sent = Arc::new(Notify::new());
+  let interim_sent_srv = Arc::clone(&interim_sent);
+  let seen_req_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+  let seen_req_lines_srv = Arc::clone(&seen_req_lines);
+
+  let chunk1 = b"part1 ";
+  let chunk2 = b"payload /not-a-path HTTP/1.1 /more";
+  let expected_body: Vec<u8> = [chunk1.as_slice(), chunk2.as_slice()].concat();
+  let expected_len = expected_body.len();
+
+  let srv = spawn_raw_server(move |mut sock| {
+    let interim_sent_conn = Arc::clone(&interim_sent_srv);
+    let seen_conn = Arc::clone(&seen_req_lines_srv);
+    async move {
+      let mut leftover = Vec::new();
+      while let Some((req_line, headers)) = read_http_head(&mut sock, &mut leftover).await {
+        seen_conn.lock().unwrap().push(req_line.clone());
+        if req_line.starts_with("POST ") {
+          let cl: usize = headers.iter().find(|(k, _)| k == "content-length").and_then(|(_, v)| v.parse().ok()).expect("Content-Length header must be present");
+          assert_eq!(cl, expected_len);
+
+          let mut tmp = [0u8; 4096];
+          while leftover.len() < chunk1.len() {
+            let n = sock.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "unexpected EOF before chunk 1");
+            leftover.extend_from_slice(&tmp[..n]);
+          }
+          sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await.unwrap();
+          sock.flush().await.unwrap();
+          interim_sent_conn.notify_one();
+
+          while leftover.len() < cl {
+            let n = sock.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "unexpected EOF reading fixed body");
+            leftover.extend_from_slice(&tmp[..n]);
+          }
+          let body1: Vec<u8> = leftover.drain(..cl).collect();
+          let resp1 = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body1.len());
+          sock.write_all(resp1.as_bytes()).await.unwrap();
+          sock.write_all(&body1).await.unwrap();
+          sock.flush().await.unwrap();
+        } else {
+          sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nnext-ok").await.unwrap();
+          sock.flush().await.unwrap();
+          break;
+        }
+      }
+    }
+  })
+  .await;
+
+  let (_ctx, http) = single_worker_proxy_http(srv.port());
+  let (tx, rx) = mpsc::unbounded_channel::<Result<Bytes, HttpError>>();
+  let body_stream = stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) });
+  let http_client = http.clone();
+
+  let send_task = tokio::spawn(async move {
+    http_client
+      .post("http://example.test/upload")
+      .header("content-length", expected_len.to_string())
+      .body(RequestBody::stream(body_stream, Some("text/plain".into())))
+      .send()
+      .await
+      .unwrap()
+      .bytes()
+      .await
+      .unwrap()
+  });
+
+  tx.send(Ok(Bytes::from_static(chunk1))).unwrap();
+  tokio::time::timeout(Duration::from_secs(2), interim_sent.notified()).await.expect("proxy must send 100 Continue");
+  tx.send(Ok(Bytes::from_static(chunk2))).unwrap();
+  drop(tx);
+
+  let echoed = tokio::time::timeout(Duration::from_secs(2), send_task).await.expect("POST response").unwrap();
+  assert_eq!(echoed.as_ref(), expected_body.as_slice(), "body containing \" /\" must arrive intact without origin injection");
+
+  let next = http.get("http://example.test/after").send().await.unwrap().text().await.unwrap();
+  assert_eq!(next, "next-ok");
+
+  let lines = seen_req_lines.lock().unwrap().clone();
+  assert_eq!(lines[0], "POST http://example.test/upload HTTP/1.1");
+  assert_eq!(lines[1], "GET http://example.test/after HTTP/1.1");
 }

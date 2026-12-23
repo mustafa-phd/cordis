@@ -1,10 +1,16 @@
-use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::future::Future;
+use std::io;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use cordis_fs::{BoxFuture as FsBoxFuture, Capabilities, FsProvider, FsResult, ReadOptions, ReadResult, SupportedOps};
+use futures_util::stream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Mutex, Notify, oneshot};
 
 static TEMP_DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -29,151 +35,203 @@ impl Drop for TempDirGuard {
   }
 }
 
-/// Returns a unique path inside `std::env::temp_dir()` scoped to this process and sequence number.
 fn unique_temp_dir(prefix: &str) -> PathBuf {
   let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
   std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()))
 }
 
-/// Spawns a lightweight local HTTP/1.1 test server that reads full request bodies
-/// (supporting both `Content-Length` and `Transfer-Encoding: chunked`) and passes
-/// `(method, path, headers, body)` to `handler`.
-pub(crate) async fn spawn_http_server<F, Fut>(handler: F) -> (String, tokio::task::JoinHandle<()>)
-where
-  F: Fn(String, String, BTreeMap<String, String>, Vec<u8>) -> Fut + Send + Sync + 'static,
-  Fut: std::future::Future<Output = (u16, Vec<(String, String)>, Vec<u8>)> + Send + 'static,
-{
-  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let addr = listener.local_addr().unwrap();
-  let handler = Arc::new(handler);
-
-  let task = tokio::spawn(async move {
-    loop {
-      let Ok((mut socket, _)) = listener.accept().await else {
-        break;
-      };
-      let handler = Arc::clone(&handler);
-      tokio::spawn(async move {
-        let mut buf = Vec::new();
-        let mut tmp = [0u8; 8192];
-        let header_end = loop {
-          match socket.read(&mut tmp).await {
-            Ok(0) | Err(_) => return,
-            Ok(n) => {
-              buf.extend_from_slice(&tmp[..n]);
-              if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                break pos;
-              }
-            }
-          }
-        };
-        let header_text = String::from_utf8_lossy(&buf[..header_end]).to_string();
-        let mut lines = header_text.split("\r\n");
-        let request_line = lines.next().unwrap_or("");
-        let mut parts = request_line.split_whitespace();
-        let method = parts.next().unwrap_or("GET").to_string();
-        let path = parts.next().unwrap_or("/").to_string();
-        let mut headers = BTreeMap::new();
-        for line in lines {
-          if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-          }
-        }
-
-        let is_chunked = headers.get("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
-
-        let mut body = Vec::new();
-        let mut remainder = buf[(header_end + 4)..].to_vec();
-        if is_chunked {
-          loop {
-            while !remainder.windows(2).any(|w| w == b"\r\n") {
-              match socket.read(&mut tmp).await {
-                Ok(0) | Err(_) => return,
-                Ok(n) => remainder.extend_from_slice(&tmp[..n]),
-              }
-            }
-            let crlf = remainder.windows(2).position(|w| w == b"\r\n").unwrap();
-            let size_str = std::str::from_utf8(&remainder[..crlf]).unwrap_or("0").split(';').next().unwrap_or("0").trim();
-            let chunk_size = usize::from_str_radix(size_str, 16).unwrap_or(0);
-            remainder.drain(..(crlf + 2));
-            if chunk_size == 0 {
-              break;
-            }
-            while remainder.len() < chunk_size + 2 {
-              match socket.read(&mut tmp).await {
-                Ok(0) | Err(_) => return,
-                Ok(n) => remainder.extend_from_slice(&tmp[..n]),
-              }
-            }
-            body.extend_from_slice(&remainder[..chunk_size]);
-            remainder.drain(..(chunk_size + 2));
-          }
-        } else {
-          let content_length: usize = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
-          body = remainder;
-          while body.len() < content_length {
-            match socket.read(&mut tmp).await {
-              Ok(0) | Err(_) => break,
-              Ok(n) => body.extend_from_slice(&tmp[..n]),
-            }
-          }
-          body.truncate(content_length);
-        }
-
-        let (status, resp_headers, resp_body) = handler(method, path, headers, body).await;
-        let reason = match status {
-          200 => "OK",
-          201 => "Created",
-          204 => "No Content",
-          301 => "Moved Permanently",
-          302 => "Found",
-          303 => "See Other",
-          307 => "Temporary Redirect",
-          308 => "Permanent Redirect",
-          400 => "Bad Request",
-          404 => "Not Found",
-          429 => "Too Many Requests",
-          500 => "Internal Server Error",
-          503 => "Service Unavailable",
-          _ => "OK",
-        };
-        let mut out = format!("HTTP/1.1 {status} {reason}\r\n");
-        let mut has_cl = false;
-        for (k, v) in &resp_headers {
-          if k.eq_ignore_ascii_case("content-length") {
-            has_cl = true;
-          }
-          out.push_str(&format!("{k}: {v}\r\n"));
-        }
-        if !has_cl {
-          out.push_str(&format!("Content-Length: {}\r\n", resp_body.len()));
-        }
-        out.push_str("Connection: close\r\n\r\n");
-        let _ = socket.write_all(out.as_bytes()).await;
-        let _ = socket.write_all(&resp_body).await;
-        let _ = socket.shutdown().await;
-      });
-    }
-  });
-
-  (format!("http://127.0.0.1:{}", addr.port()), task)
+/// Minimal `FsProvider` that yields two chunks deterministically gated by a `oneshot::Receiver`.
+pub(crate) struct GatedReadFs {
+  first: Vec<u8>,
+  second: Vec<u8>,
+  release_second: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
 }
 
-/// Spawns a raw HTTP/1.1 server that writes a custom response stream per connection.
-pub(crate) async fn spawn_raw_server<F, Fut>(handler: F) -> (String, tokio::task::JoinHandle<()>)
-where
-  F: Fn(tokio::net::TcpStream) -> Fut + Send + Sync + 'static,
-  Fut: std::future::Future<Output = ()> + Send + 'static,
-{
+impl GatedReadFs {
+  pub(crate) fn new(first: impl Into<Vec<u8>>, second: impl Into<Vec<u8>>, release_second: oneshot::Receiver<()>) -> Self {
+    Self { first: first.into(), second: second.into(), release_second: Arc::new(Mutex::new(Some(release_second))) }
+  }
+}
+
+impl FsProvider for GatedReadFs {
+  fn capabilities(&self) -> Capabilities {
+    Capabilities::default()
+  }
+
+  fn supported_ops(&self) -> SupportedOps {
+    SupportedOps { read: true, ..SupportedOps::default() }
+  }
+
+  fn read(&self, _url: url::Url, _options: ReadOptions) -> FsBoxFuture<'_, FsResult<ReadResult>> {
+    let first = self.first.clone();
+    let second = self.second.clone();
+    let gate = Arc::clone(&self.release_second);
+    Box::pin(async move {
+      let rx = gate.lock().await.take();
+      let (tx, ch_rx) = tokio::sync::mpsc::channel::<FsResult<Vec<u8>>>(2);
+      tokio::spawn(async move {
+        let _ = tx.send(Ok(first)).await;
+        if let Some(rx) = rx {
+          let _ = rx.await;
+        }
+        let _ = tx.send(Ok(second)).await;
+      });
+      let byte_stream = Box::pin(stream::unfold(ch_rx, |mut r| async move { r.recv().await.map(|item| (item, r)) }));
+      Ok(ReadResult { stream: byte_stream, version: None })
+    })
+  }
+}
+
+/// Parsed HTTP/1.1 request passed to `spawn_http_server` handlers.
+pub(crate) struct TestRequest {
+  pub(crate) method: String,
+  pub(crate) path: String,
+  pub(crate) headers: HashMap<String, Vec<String>>,
+  pub(crate) body: Vec<u8>,
+}
+
+impl TestRequest {
+  pub(crate) fn header(&self, name: &str) -> Option<&str> {
+    self.headers.get(&name.to_ascii_lowercase()).and_then(|v| v.first()).map(String::as_str)
+  }
+
+  pub(crate) fn headers_all(&self, name: &str) -> &[String] {
+    self.headers.get(&name.to_ascii_lowercase()).map_or(&[], Vec::as_slice)
+  }
+}
+
+/// RAII handle for a local test server; aborts the background accept loop on drop.
+pub(crate) struct TestServer {
+  addr: SocketAddr,
+  accepted_conns: Arc<AtomicUsize>,
+  handle: tokio::task::JoinHandle<()>,
+}
+
+impl TestServer {
+  pub(crate) fn addr(&self) -> SocketAddr {
+    self.addr
+  }
+
+  pub(crate) fn port(&self) -> u16 {
+    self.addr.port()
+  }
+
+  pub(crate) fn url(&self) -> String {
+    match self.addr {
+      SocketAddr::V4(_) => format!("http://127.0.0.1:{}", self.addr.port()),
+      SocketAddr::V6(_) => format!("http://[::1]:{}", self.addr.port()),
+    }
+  }
+
+  pub(crate) fn url_for(&self, path: &str) -> String {
+    format!("{}{path}", self.url())
+  }
+
+  pub(crate) fn accepted_conns(&self) -> usize {
+    self.accepted_conns.load(Ordering::SeqCst)
+  }
+}
+
+impl Drop for TestServer {
+  fn drop(&mut self) {
+    self.handle.abort();
+  }
+}
+
+/// Binds an ephemeral loopback port and immediately closes it so connections are refused.
+pub(crate) async fn closed_ephemeral_port() -> u16 {
   let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let addr = listener.local_addr().unwrap();
+  listener.local_addr().unwrap().port()
+}
+
+/// Binds a blocking `std::net::TcpListener` on `127.0.0.1:0` (used by ntex H2 server tests).
+#[cfg(feature = "tls")]
+pub(crate) fn bind_std_loopback() -> std::net::TcpListener {
+  std::net::TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0")
+}
+
+/// Spawns a local HTTP/1.1 test server that parses full requests (supporting
+/// `Content-Length`, `Transfer-Encoding: chunked`, and multi-value headers) and
+/// writes `(status, headers, body)` responses.
+pub(crate) async fn spawn_http_server<F, Fut>(handler: F) -> TestServer
+where
+  F: Fn(TestRequest) -> Fut + Send + Sync + 'static,
+  Fut: Future<Output = (u16, Vec<(String, String)>, Vec<u8>)> + Send + 'static,
+{
+  let handler = Arc::new(handler);
+  spawn_raw_server(move |mut socket| {
+    let handler = Arc::clone(&handler);
+    async move {
+      let Some(req) = read_test_request(&mut socket).await else {
+        return;
+      };
+      let method = req.method.clone();
+      let (status, resp_headers, resp_body) = handler(req).await;
+      let reason = match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        404 => "Not Found",
+        418 => "I'm a teapot",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Status",
+      };
+      let mut out = format!("HTTP/1.1 {status} {reason}\r\n");
+      let has_cl = resp_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-length"));
+      let has_te = resp_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"));
+      for (k, v) in &resp_headers {
+        out.push_str(&format!("{k}: {v}\r\n"));
+      }
+      if !has_cl && !has_te && !matches!(status, 204 | 304) && !method.eq_ignore_ascii_case("HEAD") {
+        out.push_str(&format!("Content-Length: {}\r\n", resp_body.len()));
+      }
+      out.push_str("Connection: close\r\n\r\n");
+      let _ = socket.write_all(out.as_bytes()).await;
+      if !method.eq_ignore_ascii_case("HEAD") && !matches!(status, 204 | 304) && !resp_body.is_empty() {
+        let _ = socket.write_all(&resp_body).await;
+      }
+      let _ = socket.shutdown().await;
+    }
+  })
+  .await
+}
+
+/// Spawns a raw TCP server on `127.0.0.1:0`, invoking `handler(socket)` per connection.
+pub(crate) async fn spawn_raw_server<F, Fut>(handler: F) -> TestServer
+where
+  F: Fn(TcpStream) -> Fut + Send + Sync + 'static,
+  Fut: Future<Output = ()> + Send + 'static,
+{
+  spawn_raw_server_at("127.0.0.1:0", handler).await.expect("bind 127.0.0.1:0")
+}
+
+/// Spawns a raw TCP server on an arbitrary bind address (e.g. `"[::1]:0"`).
+pub(crate) async fn spawn_raw_server_at<F, Fut>(bind_addr: &str, handler: F) -> io::Result<TestServer>
+where
+  F: Fn(TcpStream) -> Fut + Send + Sync + 'static,
+  Fut: Future<Output = ()> + Send + 'static,
+{
+  let listener = TcpListener::bind(bind_addr).await?;
+  let addr = listener.local_addr()?;
+  let accepted_conns = Arc::new(AtomicUsize::new(0));
+  let conns_srv = Arc::clone(&accepted_conns);
   let handler = Arc::new(handler);
 
-  let task = tokio::spawn(async move {
+  let handle = tokio::spawn(async move {
     loop {
       let Ok((socket, _)) = listener.accept().await else {
         break;
       };
+      conns_srv.fetch_add(1, Ordering::SeqCst);
       let handler = Arc::clone(&handler);
       tokio::spawn(async move {
         handler(socket).await;
@@ -181,24 +239,339 @@ where
     }
   });
 
-  (format!("http://127.0.0.1:{}", addr.port()), task)
+  Ok(TestServer { addr, accepted_conns, handle })
 }
 
-pub(crate) async fn read_http_request_head(socket: &mut tokio::net::TcpStream) -> String {
-  let mut buf = Vec::new();
-  let mut tmp = [0u8; 4096];
-  loop {
-    match socket.read(&mut tmp).await {
-      Ok(0) | Err(_) => break,
-      Ok(n) => {
-        buf.extend_from_slice(&tmp[..n]);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+/// Shared keep-alive HTTP/1.1 test server with connection/request/close counters and EOF notification.
+pub(crate) struct KeepAliveServer {
+  pub(crate) server: TestServer,
+  pub(crate) total_reqs: Arc<AtomicUsize>,
+  pub(crate) close_headers_seen: Arc<AtomicUsize>,
+  pub(crate) eof_notify: Arc<Notify>,
+}
+
+impl KeepAliveServer {
+  pub(crate) fn addr(&self) -> SocketAddr {
+    self.server.addr()
+  }
+
+  pub(crate) fn accepted_conns(&self) -> usize {
+    self.server.accepted_conns()
+  }
+}
+
+pub(crate) async fn spawn_keep_alive_server(tag: &'static str) -> KeepAliveServer {
+  let total_reqs = Arc::new(AtomicUsize::new(0));
+  let close_headers_seen = Arc::new(AtomicUsize::new(0));
+  let eof_notify = Arc::new(Notify::new());
+
+  let reqs_srv = Arc::clone(&total_reqs);
+  let close_srv = Arc::clone(&close_headers_seen);
+  let eof_srv = Arc::clone(&eof_notify);
+
+  let server = spawn_raw_server(move |mut sock| {
+    let reqs_c = Arc::clone(&reqs_srv);
+    let close_c = Arc::clone(&close_srv);
+    let eof_c = Arc::clone(&eof_srv);
+    async move {
+      let mut buf = [0u8; 4096];
+      loop {
+        let n = match sock.read(&mut buf).await {
+          Ok(0) | Err(_) => {
+            eof_c.notify_waiters();
+            break;
+          }
+          Ok(n) => n,
+        };
+        reqs_c.fetch_add(1, Ordering::SeqCst);
+        let req = String::from_utf8_lossy(&buf[..n]);
+        let wants_close = req.lines().any(|line| line.split_once(':').is_some_and(|(k, v)| k.eq_ignore_ascii_case("connection") && v.trim().eq_ignore_ascii_case("close")));
+        if wants_close {
+          close_c.fetch_add(1, Ordering::SeqCst);
+        }
+        let conn_hdr = if wants_close { "close" } else { "keep-alive" };
+        let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n{tag}", tag.len());
+        if sock.write_all(resp.as_bytes()).await.is_err() {
+          break;
+        }
+        if wants_close {
+          let _ = sock.shutdown().await;
           break;
         }
       }
     }
+  })
+  .await;
+
+  KeepAliveServer { server, total_reqs, close_headers_seen, eof_notify }
+}
+
+/// Reads an HTTP request head up to `\r\n\r\n`, returning the raw string or `None` on EOF/error.
+pub(crate) async fn read_http_request_head(socket: &mut TcpStream) -> Option<String> {
+  let mut buf = Vec::new();
+  let mut tmp = [0u8; 4096];
+  loop {
+    let n = socket.read(&mut tmp).await.ok()?;
+    if n == 0 {
+      return None;
+    }
+    buf.extend_from_slice(&tmp[..n]);
+    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+      return Some(String::from_utf8_lossy(&buf).into_owned());
+    }
   }
-  String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Reads an HTTP request head from a persistent/pipelined socket, preserving leftover bytes.
+pub(crate) async fn read_http_head(sock: &mut TcpStream, leftover: &mut Vec<u8>) -> Option<(String, Vec<(String, String)>)> {
+  let mut tmp = [0u8; 4096];
+  let header_end = loop {
+    if let Some(pos) = leftover.windows(4).position(|w| w == b"\r\n\r\n") {
+      break pos + 4;
+    }
+    let n = sock.read(&mut tmp).await.ok()?;
+    if n == 0 {
+      return None;
+    }
+    leftover.extend_from_slice(&tmp[..n]);
+  };
+  let head_text = String::from_utf8_lossy(&leftover[..header_end]).into_owned();
+  let mut lines = head_text.split("\r\n");
+  let req_line = lines.next()?.to_owned();
+  let mut headers = Vec::new();
+  for line in lines {
+    if line.is_empty() {
+      break;
+    }
+    if let Some((k, v)) = line.split_once(':') {
+      headers.push((k.trim().to_ascii_lowercase(), v.trim().to_owned()));
+    }
+  }
+  leftover.drain(..header_end);
+  Some((req_line, headers))
+}
+
+/// Reads a single HTTP/1.1 request (head + optional `Content-Length` body), preserving leftover bytes.
+pub(crate) async fn read_http_request(sock: &mut TcpStream, leftover: &mut Vec<u8>) -> Option<(String, Vec<(String, String)>, Vec<u8>)> {
+  let (req_line, headers) = read_http_head(sock, leftover).await?;
+  let content_len: usize = headers.iter().find(|(k, _)| k == "content-length").and_then(|(_, v)| v.parse().ok()).unwrap_or(0);
+  let mut tmp = [0u8; 4096];
+  while leftover.len() < content_len {
+    let n = sock.read(&mut tmp).await.ok()?;
+    if n == 0 {
+      break;
+    }
+    leftover.extend_from_slice(&tmp[..n]);
+  }
+  let body: Vec<u8> = leftover.drain(..content_len.min(leftover.len())).collect();
+  Some((req_line, headers, body))
+}
+
+/// Reads one chunked wire frame (`Some(Some(data))` for a chunk, `Some(None)` for `0\r\n\r\n`, `None` on EOF).
+pub(crate) async fn read_chunked_wire_step(sock: &mut TcpStream, leftover: &mut Vec<u8>) -> Option<Option<Vec<u8>>> {
+  let mut tmp = [0u8; 4096];
+  let line_end = loop {
+    if let Some(pos) = leftover.windows(2).position(|w| w == b"\r\n") {
+      break pos;
+    }
+    let n = sock.read(&mut tmp).await.ok()?;
+    if n == 0 {
+      return None;
+    }
+    leftover.extend_from_slice(&tmp[..n]);
+  };
+  let size_str = std::str::from_utf8(&leftover[..line_end]).ok()?.split(';').next()?.trim().to_owned();
+  leftover.drain(..line_end + 2);
+  let size = usize::from_str_radix(&size_str, 16).ok()?;
+  if size == 0 {
+    while leftover.len() < 2 {
+      let n = sock.read(&mut tmp).await.ok()?;
+      if n == 0 {
+        return None;
+      }
+      leftover.extend_from_slice(&tmp[..n]);
+    }
+    assert_eq!(&leftover[..2], b"\r\n");
+    leftover.drain(..2);
+    return Some(None);
+  }
+  while leftover.len() < size + 2 {
+    let n = sock.read(&mut tmp).await.ok()?;
+    if n == 0 {
+      return None;
+    }
+    leftover.extend_from_slice(&tmp[..n]);
+  }
+  let data: Vec<u8> = leftover.drain(..size).collect();
+  assert_eq!(&leftover[..2], b"\r\n");
+  leftover.drain(..2);
+  Some(Some(data))
+}
+
+async fn read_test_request(socket: &mut TcpStream) -> Option<TestRequest> {
+  let mut leftover = Vec::new();
+  let (req_line, raw_headers) = read_http_head(socket, &mut leftover).await?;
+  let mut parts = req_line.split_whitespace();
+  let method = parts.next().unwrap_or("GET").to_owned();
+  let path = parts.next().unwrap_or("/").to_owned();
+  let mut headers: HashMap<String, Vec<String>> = HashMap::new();
+  let mut content_length = 0usize;
+  let mut is_chunked = false;
+  for (k, v) in raw_headers {
+    if k == "content-length" {
+      content_length = v.parse().unwrap_or(0);
+    }
+    if k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked") {
+      is_chunked = true;
+    }
+    headers.entry(k).or_default().push(v);
+  }
+  let body = if is_chunked {
+    let mut decoded = Vec::new();
+    while let Some(Some(part)) = read_chunked_wire_step(socket, &mut leftover).await {
+      decoded.extend_from_slice(&part);
+    }
+    decoded
+  } else {
+    let mut tmp = [0u8; 8192];
+    while leftover.len() < content_length {
+      match socket.read(&mut tmp).await {
+        Ok(0) | Err(_) => break,
+        Ok(n) => leftover.extend_from_slice(&tmp[..n]),
+      }
+    }
+    leftover.truncate(content_length);
+    leftover
+  };
+  Some(TestRequest { method, path, headers, body })
+}
+
+#[cfg(feature = "compression")]
+pub(crate) mod compression {
+  use std::io::Write;
+
+  use flate2::Compression;
+  use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
+
+  pub(crate) fn gzip_bytes(data: &[u8]) -> Vec<u8> {
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(data).unwrap();
+    enc.finish().unwrap()
+  }
+
+  pub(crate) fn zlib_bytes(data: &[u8]) -> Vec<u8> {
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(data).unwrap();
+    enc.finish().unwrap()
+  }
+
+  pub(crate) fn raw_deflate_bytes(data: &[u8]) -> Vec<u8> {
+    let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(data).unwrap();
+    enc.finish().unwrap()
+  }
+
+  pub(crate) fn brotli_bytes(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+      let mut enc = brotli::CompressorWriter::new(&mut out, 4096, 4, 22);
+      enc.write_all(data).unwrap();
+    }
+    out
+  }
+}
+
+#[cfg(feature = "tls")]
+pub(crate) mod tls_pki {
+  use std::io::Cursor;
+  use std::sync::Arc;
+  use std::time::Duration;
+
+  use cordis_http::pq_crypto_provider;
+  use rustls::ServerConfig;
+  use rustls::pki_types::pem::PemObject;
+  use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+  use super::{TestServer, spawn_raw_server};
+
+  // ECDSA P-256 test PKI (valid 2020-01-01 to 2120-01-01; SAN: localhost, 127.0.0.1)
+  pub(crate) const TEST_CA_CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBkTCCATegAwIBAgICEAAwCgYIKoZIzj0EAwIwHjEcMBoGA1UEAwwTQ29yZGlz
+IFRlc3QgUm9vdCBDQTAgFw0yMDAxMDEwMDAwMDBaGA8yMTIwMDEwMTAwMDAwMFow
+HjEcMBoGA1UEAwwTQ29yZGlzIFRlc3QgUm9vdCBDQTBZMBMGByqGSM49AgEGCCqG
+SM49AwEHA0IABFdmQXCTd3l16drTeHdSRKE24rBTmO6psqyxTIskyTIU8zR98eO/
+vaZkIqt/Q4zVRmJsqsWlZ+tOm46vCu5/ZEOjYzBhMA8GA1UdEwEB/wQFMAMBAf8w
+DgYDVR0PAQH/BAQDAgEGMB0GA1UdDgQWBBSSPp0vDhRAtmTOz/Dkx0Ea0sPDsjAf
+BgNVHSMEGDAWgBSSPp0vDhRAtmTOz/Dkx0Ea0sPDsjAKBggqhkjOPQQDAgNIADBF
+AiANIIBnlwLeBl7hsKDYR3KJvDLR8cgtqOhPpuzldFDJ3AIhANLWOKl9UrNIPKYK
+wL/EuADw1qAxPMgGn8+QO60Kwsnu
+-----END CERTIFICATE-----
+";
+
+  pub(crate) const TEST_SERVER_CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBtTCCAVqgAwIBAgICEAEwCgYIKoZIzj0EAwIwHjEcMBoGA1UEAwwTQ29yZGlz
+IFRlc3QgUm9vdCBDQTAgFw0yMDAxMDEwMDAwMDBaGA8yMTIwMDEwMTAwMDAwMFow
+FDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE
+gr6T+CCV/Uaz6nGSZZGY5NuZ1pezXWRhslpRj6qt4bkWqPhi6eFfKBkJ3AnV802g
+zO6sBTk8CB340ZuCrSg/t6OBjzCBjDAJBgNVHRMEAjAAMA4GA1UdDwEB/wQEAwIH
+gDATBgNVHSUEDDAKBggrBgEFBQcDATAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8A
+AAEwHQYDVR0OBBYEFP8xKw7EfjD+enx6KXwqVx8/eBlLMB8GA1UdIwQYMBaAFJI+
+nS8OFEC2ZM7P8OTHQRrSw8OyMAoGCCqGSM49BAMCA0kAMEYCIQDV2rfOxhZdx9wS
+tdqLaM6DnHrJUnHda0Hy5+VNE4OfyQIhAN5+ckcdIlOT9cAlRyCkgkT7TdOlFs+1
+vMEhMH/hWubw
+-----END CERTIFICATE-----
+";
+
+  pub(crate) const TEST_SERVER_KEY_PEM: &str = "\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgGCb3MLXVALgGgvfO
+54QBfHWwe1/V27lR6Y74AN5AiyihRANCAASCvpP4IJX9RrPqcZJlkZjk25nWl7Nd
+ZGGyWlGPqq3huRao+GLp4V8oGQncCdXzTaDM7qwFOTwIHfjRm4KtKD+3
+-----END PRIVATE KEY-----
+";
+
+  pub(crate) fn build_default_tls_server_config() -> Arc<ServerConfig> {
+    let mut cert_reader = Cursor::new(TEST_SERVER_CERT_PEM.as_bytes());
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_reader_iter(&mut cert_reader).map(Result::unwrap).collect();
+    let mut key_reader = Cursor::new(TEST_SERVER_KEY_PEM.as_bytes());
+    let key = PrivateKeyDer::from_pem_reader(&mut key_reader).unwrap();
+    let mut cfg = ServerConfig::builder_with_provider(pq_crypto_provider(false)).with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(certs, key).unwrap();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Arc::new(cfg)
+  }
+
+  /// Spawns a local TLS server backed by `rustls`, running `handler(stream)` on a blocking thread per connection.
+  pub(crate) async fn spawn_tls_raw_server<F>(server_cfg: Arc<ServerConfig>, handler: F) -> TestServer
+  where
+    F: Fn(&mut rustls::Stream<'_, rustls::ServerConnection, &std::net::TcpStream>) + Send + Sync + 'static,
+  {
+    let handler = Arc::new(handler);
+    spawn_raw_server(move |tcp| {
+      let cfg = Arc::clone(&server_cfg);
+      let handler = Arc::clone(&handler);
+      async move {
+        let _ = tokio::task::spawn_blocking(move || {
+          let Ok(std_tcp) = tcp.into_std() else {
+            return;
+          };
+          let _ = std_tcp.set_nonblocking(false);
+          let _ = std_tcp.set_read_timeout(Some(Duration::from_secs(5)));
+          let _ = std_tcp.set_write_timeout(Some(Duration::from_secs(5)));
+
+          let Ok(mut conn) = rustls::ServerConnection::new(cfg) else {
+            return;
+          };
+          let mut tcp_ref = &std_tcp;
+          let mut stream = rustls::Stream::new(&mut conn, &mut tcp_ref);
+          handler(&mut stream);
+        })
+        .await;
+      }
+    })
+    .await
+  }
 }
 
 #[cfg(feature = "tls")]
