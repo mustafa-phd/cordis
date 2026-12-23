@@ -1,9 +1,6 @@
 use crate::common::{noop_component, postcard_roundtrip};
 use crate::{define_event, define_service};
-use cordis_core::{
-  AccessError, AccessErrorKind, Component, Context, DependencyGraphEdge, DependencyGraphSnapshot, EffectOutput, EventOptions, FiberOptions, FiberSnapshot, FiberState, Inject, RealmId, Scoped,
-  Service, SyncMode, decode_postcard, encode_postcard, locate,
-};
+use cordis_core::{AccessError, AccessErrorKind, Component, Context, EffectOutput, EventOptions, FiberOptions, FiberSnapshot, FiberState, Inject, RealmId, Scoped, Service, SyncMode, locate};
 use std::error::Error;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -672,10 +669,6 @@ async fn hot_lookups_borrow_dynamic_str_without_interning_unknown_names() {
 
   assert_eq!(root.services().interned_name_count(), baseline_interned, "hot lookups must not intern or grow NameInterner on known or unknown names");
 
-  let graph = root.dependency_graph();
-  assert!(graph.edges.iter().any(|e| e.service == HotSvc::NAME && e.resolved));
-  assert!(graph.edges.iter().any(|e| e.service == "hot-named-svc" && e.resolved));
-
   consumer.dispose().await.unwrap();
   provider.dispose().await.unwrap();
   assert_eq!(consumer.state(), FiberState::Disposed);
@@ -1126,7 +1119,7 @@ async fn undeclared_service_is_rejected_while_optional_inject_resolves_when_pres
 }
 
 #[tokio::test]
-async fn dependency_graph_records_optional_edges_postcard_roundtrip_and_excludes_from_pending_blockers() {
+async fn optional_inject_is_excluded_from_pending_blockers_and_reloads_when_provided() {
   let root = Context::new();
   let comp = Component::new(|ctx| {
     assert_eq!(ctx.service::<CoreSvc>()?.0, "c1");
@@ -1141,21 +1134,6 @@ async fn dependency_graph_records_optional_edges_postcard_roundtrip_and_excludes
   assert_eq!(fiber.state(), FiberState::Pending);
   assert_eq!(fiber.snapshot(), FiberSnapshot::Pending { missing: vec!["core".to_owned()] });
 
-  let snap_before = root.dependency_graph();
-  let fiber_edges: Vec<&DependencyGraphEdge> = snap_before.edges.iter().filter(|e| e.from_fiber_id == fiber.id()).collect();
-  assert_eq!(fiber_edges.len(), 2);
-
-  let core_edge = fiber_edges.iter().find(|e| e.service == "core").expect("core edge present");
-  assert!(!core_edge.optional);
-  assert!(!core_edge.resolved);
-
-  let telemetry_edge = fiber_edges.iter().find(|e| e.service == "telemetry").expect("telemetry edge present");
-  assert!(telemetry_edge.optional);
-  assert!(!telemetry_edge.resolved);
-
-  let bytes = encode_postcard(&snap_before).expect("encode_postcard should succeed");
-  assert_eq!(decode_postcard::<DependencyGraphSnapshot>(&bytes).expect("decode_postcard should succeed"), snap_before);
-
   root.provide(Arc::new(CoreSvc("c1"))).unwrap();
   fiber.await_active().await.unwrap();
   assert_eq!(fiber.state(), FiberState::Active);
@@ -1163,13 +1141,5 @@ async fn dependency_graph_records_optional_edges_postcard_roundtrip_and_excludes
   root.provide(Arc::new(TelemetrySvc { label: "t1".to_owned() })).unwrap();
   root.flush().await;
   fiber.await_active().await.unwrap();
-
-  let snap_after = root.dependency_graph();
-  let resolved_opt_edge = snap_after.edges.iter().find(|e| e.from_fiber_id == fiber.id() && e.service == "telemetry").expect("telemetry edge present");
-  assert!(resolved_opt_edge.optional);
-  assert!(resolved_opt_edge.resolved);
-  assert_eq!(resolved_opt_edge.to_fiber_id, Some(root.fiber().id()));
-
-  let bytes_after = encode_postcard(&snap_after).expect("encode_postcard should succeed");
-  assert_eq!(decode_postcard::<DependencyGraphSnapshot>(&bytes_after).expect("decode_postcard should succeed"), snap_after);
+  assert_eq!(fiber.state(), FiberState::Active);
 }

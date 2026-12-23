@@ -813,13 +813,13 @@ mod request_builder {
     let server = spawn_http_server(|req| async move {
       if req.path == "/rpc" {
         assert_eq!(req.header("content-type").unwrap_or_default(), "application/x-postcard");
-        let decoded: ItemPayload = cordis_core::decode_postcard(&req.body).unwrap();
+        let decoded: ItemPayload = cordis_integrity::codec::decode_postcard(&req.body).unwrap();
         let reply = ItemPayload { name: format!("ack:{}", decoded.name), count: decoded.count + 1 };
-        let encoded = cordis_core::encode_postcard(&reply).unwrap();
+        let encoded = cordis_integrity::codec::encode_postcard(&reply).unwrap();
         return (200, vec![("Content-Type".into(), "application/x-postcard".into())], encoded);
       }
       if req.path == "/trailing" {
-        let mut encoded = cordis_core::encode_postcard(&ItemPayload { name: "ok".into(), count: 1 }).unwrap();
+        let mut encoded = cordis_integrity::codec::encode_postcard(&ItemPayload { name: "ok".into(), count: 1 }).unwrap();
         encoded.push(0xFF);
         return (200, vec![("Content-Type".into(), "application/x-postcard".into())], encoded);
       }

@@ -52,7 +52,6 @@ pub(crate) struct SharedWasmEvent {
 }
 
 thread_local! {
-  static ACTIVE_WASM_EMIT_HOPS: Cell<u8> = const { Cell::new(0) };
   static IN_WIRE_PUBLISH: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -107,7 +106,6 @@ struct TopicSubscriber {
 #[derive(Default)]
 struct TopicBucket {
   subscribers: HashMap<u64, TopicSubscriber>,
-  raw_listener: Option<ActiveListener>,
 }
 
 #[derive(Default)]
@@ -181,11 +179,6 @@ impl Wire {
     }
     (reached, dropped)
   }
-
-  fn dispatch_to_topic(&self, topic: &str, payload: Arc<[u8]>, hops: u8) -> u32 {
-    self.dispatch_to_topic_with(topic, hops, || payload)
-  }
-
   fn dispatch_to_topic_with(&self, topic: &str, hops: u8, make_payload: impl FnOnce() -> Arc<[u8]>) -> u32 {
     let (reached, dropped_info) = {
       let topics = read(&self.topics);
@@ -207,16 +200,11 @@ impl Wire {
   }
 
   fn subscribe(self: &Arc<Self>, root: &Context, fiber_id: u64, topic: &str, event_tx: mpsc::Sender<SharedWasmEvent>, observer: Option<WasmPluginObserver>) -> Result<(), String> {
-    let (needs_shared, needs_raw, topic_arc) = {
+    let needs_shared = {
       let mut topics = write(&self.topics);
-      let topic_arc = match topics.map.get_key_value(topic) {
-        Some((k, _)) => Arc::clone(k),
-        None => {
-          let k: Arc<str> = Arc::from(topic);
-          topics.map.insert(Arc::clone(&k), TopicBucket::default());
-          k
-        }
-      };
+      if !topics.map.contains_key(topic) {
+        topics.map.insert(Arc::from(topic), TopicBucket::default());
+      }
       let bucket = topics.map.get_mut(topic).expect("topic exists");
       match bucket.subscribers.get_mut(&fiber_id) {
         Some(entry) => entry.ref_count += 1,
@@ -224,8 +212,7 @@ impl Wire {
           bucket.subscribers.insert(fiber_id, TopicSubscriber { ref_count: 1, event_tx, observer });
         }
       }
-      let needs_raw = bucket.raw_listener.is_none();
-      (topics.shared_listener.is_none(), needs_raw, topic_arc)
+      topics.shared_listener.is_none()
     };
     if needs_shared {
       let listener = match self.register_shared_listener(root) {
@@ -249,54 +236,11 @@ impl Wire {
         let _ = d.dispose_sync();
       }
     }
-    if needs_raw {
-      let weak = Arc::downgrade(self);
-      let active = Arc::new(AtomicBool::new(false));
-      let active_cb = Arc::clone(&active);
-      let disposable = match root
-        .events()
-        .on_raw(
-          topic,
-          move |payload| {
-            if active_cb.load(Ordering::Acquire)
-              && !IN_WIRE_PUBLISH.with(Cell::get)
-              && let Some(wire) = weak.upgrade()
-            {
-              let _ = wire.dispatch_to_topic(&topic_arc, payload, ACTIVE_WASM_EMIT_HOPS.with(Cell::get));
-            }
-            Ok(())
-          },
-          EventOptions::default(),
-        )
-        .map_err(|e| e.to_string())
-      {
-        Ok(disposable) => ActiveListener::new(disposable, active),
-        Err(err) => {
-          self.unsubscribe(fiber_id, topic);
-          return Err(err);
-        }
-      };
-      let extra = {
-        let mut topics = write(&self.topics);
-        if let Some(bucket) = topics.map.get_mut(topic)
-          && bucket.raw_listener.is_none()
-        {
-          disposable.activate();
-          bucket.raw_listener = Some(disposable);
-          None
-        } else {
-          Some(disposable.deactivate())
-        }
-      };
-      if let Some(d) = extra {
-        let _ = d.dispose_sync();
-      }
-    }
     Ok(())
   }
 
   fn unsubscribe(&self, fiber_id: u64, topic: &str) {
-    let (raw, shared) = {
+    let shared = {
       let mut topics = write(&self.topics);
       let empty = if let Some(bucket) = topics.map.get_mut(topic) {
         if let Some(sub) = bucket.subscribers.get_mut(&fiber_id) {
@@ -309,13 +253,11 @@ impl Wire {
       } else {
         false
       };
-      let raw = empty.then(|| topics.map.remove(topic).and_then(|mut b| b.raw_listener.take().map(ActiveListener::deactivate))).flatten();
-      let shared = topics.map.is_empty().then(|| topics.shared_listener.take().map(ActiveListener::deactivate)).flatten();
-      (raw, shared)
+      if empty {
+        topics.map.remove(topic);
+      }
+      topics.map.is_empty().then(|| topics.shared_listener.take().map(ActiveListener::deactivate)).flatten()
     };
-    if let Some(d) = raw {
-      let _ = d.dispose_sync();
-    }
     if let Some(d) = shared {
       let _ = d.dispose_sync();
     }
@@ -323,27 +265,22 @@ impl Wire {
 
   pub fn publish(&self, root: &Context, topic: &str, payload: Vec<u8>, hops: u8) -> Result<u32, String> {
     let events = root.events();
-    let (reached, dropped_info, ext_wasm, ext_raw, shared_for_raw, payload_for_wasm) = {
+    let (reached, dropped_info, ext_wasm, payload_for_wasm) = {
       let topics = read(&self.topics);
       let own_shared = usize::from(topics.shared_listener.is_some());
       let entry = topics.map.get_key_value(topic);
-      let (has_local_subs, own_raw) = match entry {
-        Some((_, bucket)) => (!bucket.subscribers.is_empty(), usize::from(bucket.raw_listener.is_some())),
-        None => (false, 0),
-      };
+      let has_local_subs = entry.is_some_and(|(_, bucket)| !bucket.subscribers.is_empty());
       let ext_wasm = events.listener_count_of::<WasmEvent>() > own_shared;
-      let ext_raw = events.listener_count(topic) > own_raw;
-      if !has_local_subs && !ext_wasm && !ext_raw {
+      if !has_local_subs && !ext_wasm {
         return Ok(0);
       }
       if let Some((k, bucket)) = entry.filter(|(_, b)| !b.subscribers.is_empty()) {
         let (shared, payload_for_wasm) = if ext_wasm { (Arc::from(payload.as_slice()), Some(payload)) } else { (Arc::from(payload), None) };
-        let shared_for_raw = ext_raw.then(|| Arc::clone(&shared));
         let (reached, dropped) = Self::dispatch_bucket(k, bucket, shared, hops);
         let dropped_info = (!dropped.is_empty()).then(|| (Arc::clone(k), dropped));
-        (reached, dropped_info, ext_wasm, ext_raw, shared_for_raw, payload_for_wasm)
+        (reached, dropped_info, ext_wasm, payload_for_wasm)
       } else {
-        (0, None, ext_wasm, ext_raw, None, Some(payload))
+        (0, None, ext_wasm, Some(payload))
       }
     };
     if let Some((topic_key, dropped)) = dropped_info {
@@ -351,22 +288,10 @@ impl Wire {
         obs.record_dropped_event(&topic_key);
       }
     }
-    if ext_wasm || ext_raw {
-      let _hops_guard = TlsGuard::enter(&ACTIVE_WASM_EMIT_HOPS, hops);
+    if ext_wasm && let Some(payload) = payload_for_wasm {
       let _pub_guard = TlsGuard::enter(&IN_WIRE_PUBLISH, true);
-      let shared_for_raw = match (shared_for_raw, ext_wasm, ext_raw, payload_for_wasm) {
-        (shared, true, _, Some(payload)) => {
-          let shared = shared.or_else(|| ext_raw.then(|| Arc::from(payload.as_slice())));
-          let env = WasmEventEnvelope { event_name: topic.to_owned(), payload, hops };
-          events.emit::<WasmEvent>(&env).map_err(|e| e.to_string())?;
-          shared
-        }
-        (None, false, true, Some(payload)) => Some(Arc::from(payload)),
-        (shared, _, _, _) => shared,
-      };
-      if let Some(shared) = shared_for_raw {
-        let _ = events.emit_raw(topic, shared);
-      }
+      let env = WasmEventEnvelope { event_name: topic.to_owned(), payload, hops };
+      events.emit::<WasmEvent>(&env).map_err(|e| e.to_string())?;
     }
     Ok(reached)
   }
@@ -413,15 +338,11 @@ impl Wire {
 
 impl Drop for Wire {
   fn drop(&mut self) {
-    let (raw, shared) = {
+    let shared = {
       let mut topics = write(&self.topics);
-      let raw: Vec<_> = topics.map.drain().filter_map(|(_, mut b)| b.raw_listener.take().map(ActiveListener::deactivate)).collect();
-      let shared = topics.shared_listener.take().map(ActiveListener::deactivate);
-      (raw, shared)
+      topics.map.clear();
+      topics.shared_listener.take().map(ActiveListener::deactivate)
     };
-    for d in raw {
-      let _ = d.dispose_sync();
-    }
     if let Some(d) = shared {
       let _ = d.dispose_sync();
     }

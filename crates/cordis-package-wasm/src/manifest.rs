@@ -539,17 +539,17 @@ pub fn parse_blake3_hex(hex: &str) -> Result<cordis_integrity::Blake3Hash, WasmH
 }
 pub fn parse_sha256_hex(hex: &str) -> Result<[u8; 32], WasmHostError> {
   let t = hex.trim();
-  cordis_core::decode_hex_array::<32>(t.strip_prefix("sha256:").unwrap_or(t)).map_err(|e| inv(format!("invalid expected_sha256: {e}")))
+  cordis_integrity::codec::decode_hex_array::<32>(t.strip_prefix("sha256:").unwrap_or(t)).map_err(|e| inv(format!("invalid expected_sha256: {e}")))
 }
 pub fn format_sha256_hex(digest: &[u8; 32]) -> String {
-  cordis_core::encode_hex_lower(digest)
+  cordis_integrity::codec::encode_hex_lower(digest)
 }
 pub fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, WasmHostError> {
   let t = hex.trim();
   if t.is_empty() {
     return Err(inv("hex byte field must be a non-empty even-length hex string"));
   }
-  cordis_core::decode_hex_bytes(t).map_err(|e| inv(format!("invalid hex byte field: {e}")))
+  cordis_integrity::codec::decode_hex_bytes(t).map_err(|e| inv(format!("invalid hex byte field: {e}")))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -918,7 +918,7 @@ pub mod signature {
   use super::{WasmConfigFieldType, WasmManifestLimits, WasmManifestSignature, WasmPluginManifest, WasmWasiStdioMode};
   use crate::error::WasmHostError;
   use crate::limits::WasmResourceProfile;
-  use cordis_core::codec::encode_postcard;
+  use cordis_integrity::codec::encode_postcard;
   use cordis_integrity::{Blake3Hash, Blake3Hasher, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, TrustStore, blake3_hash, decode_versioned_postcard, sidecar_path_for, sign_digest};
   use cordis_spec::ConfigValue;
   use serde::{Deserialize, Serialize};

@@ -24,11 +24,11 @@ use std::{
   fmt::{self, Write as _},
 };
 
-use cordis_core::codec::encode_postcard;
 use cordis_integrity::IntegrityError;
+use cordis_integrity::codec::encode_postcard;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-pub use cordis_core::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH};
+pub use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH};
 pub use eval::*;
 pub use ir::*;
 pub use render::*;
@@ -40,7 +40,7 @@ pub use runtime::{
 pub use runtime::{DEFAULT_TEMPLATE_DEBOUNCE_MS, InvalidationListener, TemplateWatchInvalidation, TemplateWatcher, is_template_path};
 
 pub fn from_postcard_bounded<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, TemplateError> {
-  Ok(cordis_core::codec::decode_postcard_bounded(bytes)?)
+  Ok(cordis_integrity::codec::decode_postcard_bounded(bytes)?)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -129,7 +129,7 @@ impl From<IntegrityError> for TemplateError {
 macro_rules! impl_codec_err {
   ($($t:ty),*) => { $(impl From<$t> for TemplateError { fn from(e: $t) -> Self { Self::Codec(e.to_string()) } })* };
 }
-impl_codec_err!(postcard::Error, cordis_core::codec::PostcardDecodeError);
+impl_codec_err!(postcard::Error, cordis_integrity::codec::PostcardDecodeError);
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub enum TemplateValue {

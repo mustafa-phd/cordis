@@ -24,7 +24,7 @@ host = [
 ]
 
 [dependencies]
-cordis-core = { path = "../cordis-core", features = ["raw-events"], optional = true }
+cordis-core = { path = "../cordis-core", optional = true }
 cordis-integrity = { path = "../cordis-integrity", features = ["pqc", "ledger"], optional = true }
 cordis-spec = { path = "../cordis-spec", optional = true }
 postcard = { workspace = true }
