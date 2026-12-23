@@ -45,6 +45,8 @@ mod security_redirects_and_rebinding;
 mod sse;
 #[cfg(not(target_arch = "wasm32"))]
 mod ssrf_policy;
+#[cfg(not(target_arch = "wasm32"))]
+mod ssrf_pooling_and_sharding;
 #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
 mod tls_cache_concurrency;
 #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
