@@ -54,16 +54,19 @@ fn cli_templates_and_examples_match_canonical_wit_1_0_0_with_no_0_2_0_symbols() 
     }
   }
 
-  // 3. Verify examples/wasm-plugin-* WIT parity and absence of 0.2.0 symbols.
+  // 3. Verify examples/wit/cordis-plugin.wit parity and absence of 0.2.0 symbols in examples/wasm-plugin-*.
   let examples_dir = root.join("examples");
+  let examples_wit_path = examples_dir.join("wit/cordis-plugin.wit");
+  let examples_wit = std::fs::read_to_string(&examples_wit_path).unwrap_or_else(|e| panic!("read {}: {e}", examples_wit_path.display()));
+  assert_eq!(examples_wit, canonical_wit, "examples/wit/cordis-plugin.wit drifted from canonical plugin.wit");
+  for forbidden in FORBIDDEN_0_2_0_SYMBOLS {
+    assert!(!examples_wit.contains(forbidden), "example file {} contains forbidden legacy symbol {forbidden:?}", examples_wit_path.display());
+  }
   for name in ["wasm-plugin-c", "wasm-plugin-cpp", "wasm-plugin-go", "wasm-plugin-js", "wasm-plugin-python", "wasm-plugin-ts"] {
     let ex_dir = examples_dir.join(name);
     if !ex_dir.is_dir() {
       continue;
     }
-    let wit_path = ex_dir.join("wit/cordis-plugin.wit");
-    let wit = std::fs::read_to_string(&wit_path).unwrap_or_else(|e| panic!("read {}: {e}", wit_path.display()));
-    assert_eq!(wit, canonical_wit, "example {name} WIT drifted from canonical plugin.wit");
     let mut ex_files = Vec::new();
     collect_files(&ex_dir, &mut ex_files);
     for path in ex_files {
