@@ -735,13 +735,36 @@ mod runtime {
       let p = Path::new(raw);
       let resolved = if p.is_absolute() { p.to_path_buf() } else { base_dir.join(p) };
       let manifest = load_wasm_manifest_file(&resolved).map_err(StartupError::boot)?;
-      if !manifest.name.is_empty() {
-        manifests_by_name.entry(manifest.name.clone()).or_insert(manifests.len());
+      if !manifest.name.is_empty() && manifests_by_name.insert(manifest.name.clone(), manifests.len()).is_some() {
+        return Err(StartupError::boot(format!("duplicate --wasm-manifest name {:?}", manifest.name)));
       }
       manifests.push(manifest);
     }
     if config.wasm_plugins.is_empty() {
       return Ok((Vec::new(), HashMap::new()));
+    }
+    let mut used = vec![false; manifests.len()];
+    let mut matched_indices: Vec<Option<usize>> = vec![None; config.wasm_plugins.len()];
+    for (idx, raw) in config.wasm_plugins.iter().enumerate() {
+      let stem = Path::new(raw).file_stem().and_then(|s| s.to_str());
+      if let Some(&m_idx) = stem.and_then(|st| manifests_by_name.get(st))
+        && !used[m_idx]
+      {
+        used[m_idx] = true;
+        matched_indices[idx] = Some(m_idx);
+      }
+    }
+    if manifests.len() == config.wasm_plugins.len() {
+      for (idx, slot) in matched_indices.iter_mut().enumerate() {
+        if slot.is_none() && !used[idx] {
+          used[idx] = true;
+          *slot = Some(idx);
+        }
+      }
+    }
+    if let Some(unused_idx) = used.iter().position(|&u| !u) {
+      let label = if manifests[unused_idx].name.is_empty() { config.wasm_manifests.get(unused_idx).map(String::as_str).unwrap_or("<unnamed>") } else { manifests[unused_idx].name.as_str() };
+      return Err(StartupError::boot(format!("unmatched --wasm-manifest {label:?} does not match any --wasm plugin")));
     }
     let canon_cfg_dir = std::fs::canonicalize(cfg_dir).ok();
     let mut patches = Vec::with_capacity(config.wasm_plugins.len());
@@ -759,8 +782,7 @@ mod runtime {
           raw.clone()
         }
       };
-      let stem = Path::new(raw).file_stem().and_then(|s| s.to_str());
-      let matched = manifests.get(idx).or_else(|| stem.and_then(|st| manifests_by_name.get(st).map(|&i| &manifests[i])));
+      let matched = matched_indices[idx].map(|m_idx| &manifests[m_idx]);
       let plugin_id = matched.filter(|m| !m.name.is_empty()).map_or_else(|| format!("cli-wasm-{idx}"), |m| m.name.clone());
       let mut fields: Vec<(String, ConfigValue)> = vec![("id".into(), ConfigValue::String(plugin_id.clone())), ("name".into(), ConfigValue::String(specifier))];
       if let Some(m) = matched {
