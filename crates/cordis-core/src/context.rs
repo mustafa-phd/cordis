@@ -2,7 +2,7 @@
 
 use crate::component::{Component, ComponentRegistry, ComponentRegistryInner, Inject};
 use crate::diagnostics::DependencyGraphSnapshot;
-use crate::effect::{Disposable, EffectOutput, RuntimeObservers, RuntimeTracker};
+use crate::effect::{ActiveApplyTracker, Disposable, EffectOutput, RuntimeObservers, RuntimeTracker};
 use crate::error::{AccessError, AggregateError, CoreError};
 use crate::events::{AsyncMode, EventBus, EventEmitter, EventKey, EventOptions, Scope, SyncMode};
 use crate::fast_hash::FastHashMap;
@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 pub const DEFAULT_APPLY_TIMEOUT: Duration = Duration::from_millis(10_000);
@@ -66,10 +66,7 @@ pub(crate) struct RootState {
   pub(crate) timeouts: RwLock<TimeoutConfig>,
   pub(crate) root_fiber: OnceLock<Fiber>,
   pub(crate) admission_epoch: AtomicU64,
-  #[cfg(not(target_arch = "wasm32"))]
-  pub(crate) active_apply_tasks: Mutex<FastHashMap<tokio::task::Id, Fiber>>,
-  #[cfg(target_arch = "wasm32")]
-  pub(crate) active_apply_fibers: Mutex<Vec<Fiber>>,
+  pub(crate) active_apply: Arc<ActiveApplyTracker>,
 }
 
 #[derive(Clone)]
@@ -106,10 +103,7 @@ impl Context {
       timeouts: RwLock::new(TimeoutConfig::default()),
       root_fiber: OnceLock::new(),
       admission_epoch: AtomicU64::new(0),
-      #[cfg(not(target_arch = "wasm32"))]
-      active_apply_tasks: Mutex::new(FastHashMap::default()),
-      #[cfg(target_arch = "wasm32")]
-      active_apply_fibers: Mutex::new(Vec::new()),
+      active_apply: Arc::new(ActiveApplyTracker::new()),
     });
     let rf = Fiber::new_root(Arc::clone(&root));
     let _ = root.root_fiber.set(rf.clone());
@@ -146,6 +140,11 @@ impl Context {
   #[inline]
   pub(crate) fn root_state_arc(&self) -> Arc<RootState> {
     Arc::clone(&self.inner.root)
+  }
+
+  #[inline]
+  pub(crate) fn root_admission_epoch(&self) -> u64 {
+    self.inner.root.admission_epoch.load(Ordering::Acquire)
   }
 
   #[inline]
@@ -273,7 +272,7 @@ impl Context {
   }
 
   pub fn spawn(&self, fut: BoxFuture<'static, ()>) {
-    self.inner.root.runtime.spawn(fut);
+    self.inner.fiber.spawn(fut);
   }
 
   pub async fn tick(&self) {

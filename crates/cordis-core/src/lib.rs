@@ -80,13 +80,7 @@ pub(crate) async fn catch_async_res<T>(name: &str, f: impl FnOnce() -> futures_u
   AssertUnwindSafe(fut).catch_unwind().await.unwrap_or_else(|p| Err(CoreError::from_panic(p, name)))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub async fn sleep_ms(ms: u64) {
-  tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
-}
-
-#[cfg(target_arch = "wasm32")]
-pub async fn sleep_ms(_ms: u64) {}
+pub use effect::sleep_ms;
 
 pub mod lock {
   //! Poison-tolerant standard mutex and rwlock helpers.

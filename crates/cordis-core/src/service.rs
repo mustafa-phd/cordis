@@ -8,6 +8,7 @@ use crate::events::{EventEmitter, EventKey, EventOptions, SyncMode};
 use crate::fast_hash::FastHashMap;
 use crate::fiber::{Fiber, FiberInner};
 use crate::lock::{lock, read, write};
+use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 use std::any::{Any, TypeId};
 use std::borrow::Cow;
@@ -17,6 +18,7 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 
 type AnyArc = Arc<dyn Any + Send + Sync>;
 type ValueCheckFn = fn(&(dyn Any + Send + Sync), &Context) -> bool;
+type ResolvedCache = (Arc<ServiceImpl>, Option<Fiber>, bool);
 
 fn typed_check<S: Service>(value: &(dyn Any + Send + Sync), ctx: &Context) -> bool {
   value.downcast_ref::<S>().is_some_and(|s| s.check(ctx))
@@ -167,13 +169,20 @@ struct ServiceImplState {
   check: Option<ValueCheckFn>,
 }
 
+impl ServiceImplState {
+  #[inline]
+  fn allows(&self, ctx: &Context) -> bool {
+    self.check.is_none_or(|c| c(self.value.as_ref(), ctx))
+  }
+}
+
 pub struct ServiceImpl {
   pub(crate) id: u64,
   pub(crate) name: Cow<'static, str>,
   pub(crate) name_id: u64,
   pub(crate) ctx: Context,
   pub(crate) isolate: RealmId,
-  state: RwLock<ServiceImplState>,
+  state: ArcSwap<ServiceImplState>,
   dependents: Mutex<FastHashMap<u64, Fiber>>,
   release_waiters: Waiters,
 }
@@ -186,31 +195,24 @@ impl ServiceImpl {
       name_id,
       ctx,
       isolate,
-      state: RwLock::new(ServiceImplState { value, typed_key, check }),
+      state: ArcSwap::from_pointee(ServiceImplState { value, typed_key, check }),
       dependents: Mutex::new(FastHashMap::default()),
       release_waiters: Waiters::new(),
     })
   }
 
-  pub(crate) fn resolve_value(&self) -> AnyArc {
-    Arc::clone(&read(&self.state).value)
-  }
-
   pub(crate) fn typed_key(&self) -> Option<TypeId> {
-    read(&self.state).typed_key
+    self.state.load().typed_key
   }
 
-  fn to_slot(self: &Arc<Self>) -> ServiceSlot {
-    let st = read(&self.state);
-    ServiceSlot { imp: Arc::clone(self), value: Arc::clone(&st.value), check: st.check }
+  #[inline]
+  fn allows(&self, ctx: &Context) -> bool {
+    self.state.load().allows(ctx)
   }
 
   fn replace_state(&self, value: AnyArc, typed_key: Option<TypeId>, check: Option<ValueCheckFn>) -> (Option<TypeId>, AnyArc) {
-    let mut st = write(&self.state);
-    let old_val = std::mem::replace(&mut st.value, value);
-    let old_tid = std::mem::replace(&mut st.typed_key, typed_key);
-    st.check = check;
-    (old_tid, old_val)
+    let old = self.state.swap(Arc::new(ServiceImplState { value, typed_key, check }));
+    (old.typed_key, Arc::clone(&old.value))
   }
 
   pub(crate) fn owner_fiber_id(&self) -> u64 {
@@ -293,25 +295,34 @@ pub(crate) enum SlotId {
 
 struct NameInterner {
   next_id: AtomicU64,
-  to_id: RwLock<FastHashMap<Cow<'static, str>, u64>>,
+  to_id: ArcSwap<FastHashMap<Cow<'static, str>, u64>>,
+  write_lock: Mutex<()>,
 }
 
 impl NameInterner {
   fn new() -> Self {
-    Self { next_id: AtomicU64::new(1), to_id: RwLock::new(FastHashMap::default()) }
+    Self { next_id: AtomicU64::new(1), to_id: ArcSwap::from_pointee(FastHashMap::default()), write_lock: Mutex::new(()) }
   }
 
   #[inline]
   fn lookup(&self, name: &str) -> Option<u64> {
-    read(&self.to_id).get(name).copied()
+    self.to_id.load().get(name).copied()
   }
 
   fn intern(&self, name: Cow<'static, str>) -> u64 {
-    if let Some(&id) = read(&self.to_id).get(name.as_ref()) {
+    if let Some(&id) = self.to_id.load().get(name.as_ref()) {
       return id;
     }
-    let mut map = write(&self.to_id);
-    *map.entry(name).or_insert_with(|| self.next_id.fetch_add(1, Ordering::Relaxed))
+    let _g = lock(&self.write_lock);
+    let cur = self.to_id.load();
+    if let Some(&id) = cur.get(name.as_ref()) {
+      return id;
+    }
+    let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+    let mut next = (**cur).clone();
+    next.insert(name, id);
+    self.to_id.store(Arc::new(next));
+    id
   }
 
   fn intern_str(&self, name: &str) -> u64 {
@@ -320,25 +331,24 @@ impl NameInterner {
 }
 
 #[derive(Clone)]
-struct ServiceSlot {
-  imp: Arc<ServiceImpl>,
-  value: AnyArc,
-  check: Option<ValueCheckFn>,
+pub(crate) struct CachedServiceEntry {
+  pub(crate) imp: Weak<ServiceImpl>,
+  pub(crate) optional: bool,
+  pub(crate) ancestor: Option<Weak<FiberInner>>,
 }
 
-impl ServiceSlot {
-  #[inline]
-  fn allows(&self, ctx: &Context) -> bool {
-    self.check.is_none_or(|c| c(self.value.as_ref(), ctx))
-  }
+#[derive(Clone, Default)]
+pub(crate) struct FiberServiceCache {
+  pub(crate) service_epoch: u64,
+  pub(crate) admission_epoch: u64,
+  pub(crate) entries: FastHashMap<(TypeId, RealmId, u64), CachedServiceEntry>,
 }
 
 #[inline]
-fn wrap_slot<T: Any + Send + Sync + 'static>(name: &str, slot: &ServiceSlot, use_site: Context, caller: Option<Context>) -> Result<Scoped<T>, AccessError> {
-  let service = Arc::clone(&slot.value).downcast::<T>().map_err(|_| AccessError::type_mismatch(name, std::any::type_name::<T>()))?;
-  let def_site = (!slot.imp.ctx.ptr_eq(&use_site)).then(|| slot.imp.ctx.clone());
-  let caller = caller.filter(|c| !c.ptr_eq(&use_site));
-  Ok(Scoped::from_parts(service, def_site, use_site, caller))
+fn wrap_impl<T: Any + Send + Sync + 'static>(name: &str, imp: &ServiceImpl, state: &ServiceImplState, use_site: Context) -> Result<Scoped<T>, AccessError> {
+  let service = Arc::clone(&state.value).downcast::<T>().map_err(|_| AccessError::type_mismatch(name, std::any::type_name::<T>()))?;
+  let def_site = (!imp.ctx.ptr_eq(&use_site)).then(|| imp.ctx.clone());
+  Ok(Scoped::from_parts(service, def_site, use_site, None))
 }
 
 type RealmWatchers = FastHashMap<RealmId, FastHashMap<u64, Weak<FiberInner>>>;
@@ -346,14 +356,28 @@ type ContenderBucket = FastHashMap<u64, (Fiber, u64)>;
 
 pub(crate) struct ServiceRegistryInner {
   interner: NameInterner,
-  slots: RwLock<FastHashMap<(SlotId, RealmId), ServiceSlot>>,
+  slots: ArcSwap<FastHashMap<(SlotId, RealmId), Arc<ServiceImpl>>>,
+  slots_write: Mutex<()>,
+  service_epoch: AtomicU64,
   contenders: Mutex<FastHashMap<(u64, RealmId), ContenderBucket>>,
   watchers: RwLock<FastHashMap<u64, RealmWatchers>>,
 }
 
 impl ServiceRegistryInner {
   pub(crate) fn new() -> Self {
-    Self { interner: NameInterner::new(), slots: RwLock::new(FastHashMap::default()), contenders: Mutex::new(FastHashMap::default()), watchers: RwLock::new(FastHashMap::default()) }
+    Self {
+      interner: NameInterner::new(),
+      slots: ArcSwap::from_pointee(FastHashMap::default()),
+      slots_write: Mutex::new(()),
+      service_epoch: AtomicU64::new(1),
+      contenders: Mutex::new(FastHashMap::default()),
+      watchers: RwLock::new(FastHashMap::default()),
+    }
+  }
+
+  #[inline]
+  fn bump_epoch(&self) {
+    self.service_epoch.fetch_add(1, Ordering::Release);
   }
 
   #[inline]
@@ -430,28 +454,25 @@ impl ServiceRegistryInner {
   }
 
   #[inline]
-  fn get_slot_typed<S: Service>(&self, realm: RealmId, check_ctx: &Context) -> Option<ServiceSlot> {
-    let slot = {
-      let table = read(&self.slots);
-      table.get(&(SlotId::Typed(TypeId::of::<S>()), realm)).filter(|s| s.imp.name == S::NAME).cloned()
-    };
-    let slot = slot.or_else(|| {
+  fn get_impl_typed<S: Service>(&self, realm: RealmId, check_ctx: &Context) -> Option<Arc<ServiceImpl>> {
+    let table = self.slots.load();
+    let imp = table.get(&(SlotId::Typed(TypeId::of::<S>()), realm)).filter(|imp| imp.name == S::NAME).or_else(|| {
       let nid = self.interner.lookup(S::NAME)?;
-      read(&self.slots).get(&(SlotId::Named(nid), realm)).cloned()
+      table.get(&(SlotId::Named(nid), realm))
     })?;
-    slot.allows(check_ctx).then_some(slot)
+    imp.allows(check_ctx).then(|| Arc::clone(imp))
   }
 
   #[inline]
-  fn get_slot_named(&self, name: &str, realm: RealmId, check_ctx: &Context) -> Option<ServiceSlot> {
+  fn get_impl_named(&self, name: &str, realm: RealmId, check_ctx: &Context) -> Option<Arc<ServiceImpl>> {
     let nid = self.interner.lookup(name)?;
-    let slot = read(&self.slots).get(&(SlotId::Named(nid), realm)).cloned()?;
-    slot.allows(check_ctx).then_some(slot)
+    let table = self.slots.load();
+    let imp = table.get(&(SlotId::Named(nid), realm))?;
+    imp.allows(check_ctx).then(|| Arc::clone(imp))
   }
 
   pub(crate) fn resolve_impl(&self, ctx: &Context, name: &str) -> Option<Arc<ServiceImpl>> {
-    let realm = ctx.realm_id(name);
-    self.get_slot_named(name, realm, ctx).map(|s| s.imp)
+    self.get_impl_named(name, ctx.realm_id(name), ctx)
   }
 
   pub(crate) fn notify_service_change(&self, ctx: &Context, name: &str, name_id: u64, realm: RealmId, force_reeval: bool) {
@@ -487,9 +508,9 @@ impl ServiceRegistryInner {
       }
     }
     if !candidates.is_empty() {
-      let slot = read(&self.slots).get(&(SlotId::Named(name_id), realm)).cloned();
+      let imp = self.slots.load().get(&(SlotId::Named(name_id), realm)).cloned();
       for fiber in candidates {
-        let available = slot.as_ref().is_some_and(|s| s.allows(&fiber.ctx()));
+        let available = imp.as_ref().is_some_and(|s| s.allows(&fiber.ctx()));
         fiber.on_slot_changed(name, available, force_reeval);
       }
     }
@@ -501,15 +522,19 @@ impl ServiceRegistryInner {
   pub(crate) fn unregister_impl(&self, imp: &Arc<ServiceImpl>) -> bool {
     let named_key = (SlotId::Named(imp.name_id), imp.isolate);
     let removed = {
-      let mut table = write(&self.slots);
-      if table.get(&named_key).is_some_and(|s| s.imp.id == imp.id) {
-        table.remove(&named_key);
+      let _g = lock(&self.slots_write);
+      let cur = self.slots.load();
+      if cur.get(&named_key).is_some_and(|s| s.id == imp.id) {
+        let mut next = (**cur).clone();
+        next.remove(&named_key);
         if let Some(tid) = imp.typed_key() {
           let typed_key = (SlotId::Typed(tid), imp.isolate);
-          if table.get(&typed_key).is_some_and(|s| s.imp.id == imp.id) {
-            table.remove(&typed_key);
+          if next.get(&typed_key).is_some_and(|s| s.id == imp.id) {
+            next.remove(&typed_key);
           }
         }
+        self.slots.store(Arc::new(next));
+        self.bump_epoch();
         true
       } else {
         false
@@ -526,7 +551,7 @@ impl ServiceRegistryInner {
   }
 
   pub(crate) fn wake_contenders_if_vacant(&self, name_id: u64, realm: RealmId) {
-    let vacant = !read(&self.slots).contains_key(&(SlotId::Named(name_id), realm));
+    let vacant = !self.slots.load().contains_key(&(SlotId::Named(name_id), realm));
     if vacant && let Some(contenders) = lock(&self.contenders).remove(&(name_id, realm)) {
       for (fiber, generation) in contenders.into_values() {
         fiber.wake_as_contender(generation);
@@ -534,36 +559,83 @@ impl ServiceRegistryInner {
     }
   }
 
-  #[inline]
-  fn resolve_service_with<T: Any + Send + Sync + 'static>(&self, ctx: &Context, name: &str, realm: RealmId, slot: Option<ServiceSlot>) -> Result<Scoped<T>, AccessError> {
-    if ctx.fiber().is_root() {
-      return slot.map_or_else(|| Err(AccessError::not_provided(name)), |s| wrap_slot::<T>(name, &s, ctx.clone(), None));
-    }
-    let l = locate(ctx, name).ok_or_else(|| AccessError::not_injected(name))?;
-    if let Some(f) = &l.fiber
-      && !l.optional
+  fn resolve_non_root<T: Any + Send + Sync + 'static>(&self, ctx: &Context, name: &str, realm: RealmId, imp: Option<Arc<ServiceImpl>>) -> Result<(Scoped<T>, Option<ResolvedCache>), AccessError> {
+    let (adm_fiber, optional) = check_admission_on(ctx, name).ok_or_else(|| AccessError::not_injected(name))?;
+    if let Some(f) = &adm_fiber
+      && !optional
       && !f.is_running_or_unloading()
     {
       return Err(AccessError::inactive_context(name));
     }
-    if let Some(slot) = slot {
-      return wrap_slot::<T>(name, &slot, l.use_site, Some(l.caller));
+    if let Some(imp) = imp {
+      let scoped = wrap_impl::<T>(name, &imp, &imp.state.load(), ctx.clone())?;
+      return Ok((scoped, Some((imp, adm_fiber, optional))));
     }
-    let bound = l.fiber.as_ref().and_then(|f| f.bound_dependency(name, realm)).ok_or_else(|| AccessError::not_provided(name))?;
-    let typed = bound.resolve_value().downcast::<T>().map_err(|_| AccessError::type_mismatch(name, std::any::type_name::<T>()))?;
-    Ok(Scoped::new(typed, bound.ctx.clone(), l.use_site, l.caller))
+    let bound = adm_fiber.as_ref().and_then(|f| f.bound_dependency(name, realm)).ok_or_else(|| AccessError::not_provided(name))?;
+    let scoped = wrap_impl::<T>(name, &bound, &bound.state.load(), ctx.clone())?;
+    Ok((scoped, None))
+  }
+
+  #[inline]
+  fn resolve_service_with<T: Any + Send + Sync + 'static>(&self, ctx: &Context, name: &str, realm: RealmId, imp: Option<Arc<ServiceImpl>>) -> Result<Scoped<T>, AccessError> {
+    if ctx.fiber().is_root() {
+      let imp = imp.ok_or_else(|| AccessError::not_provided(name))?;
+      return wrap_impl::<T>(name, &imp, &imp.state.load(), ctx.clone());
+    }
+    self.resolve_non_root::<T>(ctx, name, realm, imp).map(|(s, _)| s)
   }
 
   #[inline]
   pub(crate) fn service_for<S: Service>(&self, ctx: &Context) -> Result<Scoped<S>, AccessError> {
     let realm = ctx.realm_id(S::NAME);
-    self.resolve_service_with::<S>(ctx, S::NAME, realm, self.get_slot_typed::<S>(realm, ctx))
+    let fiber = ctx.fiber();
+    if fiber.is_root() {
+      let imp = self.get_impl_typed::<S>(realm, ctx).ok_or_else(|| AccessError::not_provided(S::NAME))?;
+      return wrap_impl::<S>(S::NAME, &imp, &imp.state.load(), ctx.clone());
+    }
+
+    let svc_epoch = self.service_epoch.load(Ordering::Acquire);
+    let adm_epoch = ctx.root_admission_epoch();
+    let cache_key = (TypeId::of::<S>(), realm, ctx.isolate_version(S::NAME));
+
+    let cache = fiber.service_cache_load();
+    if cache.service_epoch == svc_epoch
+      && cache.admission_epoch == adm_epoch
+      && let Some(entry) = cache.entries.get(&cache_key)
+      && let Some(imp) = entry.imp.upgrade()
+    {
+      let st = imp.state.load();
+      if st.allows(ctx) {
+        let liveness = if entry.optional {
+          Some(true)
+        } else if let Some(weak) = &entry.ancestor {
+          weak.upgrade().map(|inner| Fiber::from_inner(inner).is_running_or_unloading())
+        } else {
+          Some(fiber.is_running_or_unloading())
+        };
+        if let Some(active) = liveness {
+          return if active { wrap_impl::<S>(S::NAME, &imp, &st, ctx.clone()) } else { Err(AccessError::inactive_context(S::NAME)) };
+        }
+      }
+    }
+    drop(cache);
+
+    let (scoped, cacheable) = self.resolve_non_root::<S>(ctx, S::NAME, realm, self.get_impl_typed::<S>(realm, ctx))?;
+    if let Some((imp, adm_fiber, optional)) = cacheable
+      && self.service_epoch.load(Ordering::Acquire) == svc_epoch
+      && ctx.root_admission_epoch() == adm_epoch
+    {
+      let ancestor = adm_fiber.filter(|f| f.id() != fiber.id()).map(|f| Arc::downgrade(&f.inner));
+      fiber.store_service_cache(svc_epoch, adm_epoch, cache_key, CachedServiceEntry { imp: Arc::downgrade(&imp), optional, ancestor });
+    }
+    Ok(scoped)
   }
 
   #[inline]
   pub(crate) fn get_for<S: Service>(&self, ctx: &Context) -> Option<Scoped<S>> {
-    let realm = ctx.realm_id(S::NAME);
-    wrap_slot::<S>(S::NAME, &self.get_slot_typed::<S>(realm, ctx)?, ctx.clone(), None).ok()
+    let imp = self.get_impl_typed::<S>(ctx.realm_id(S::NAME), ctx)?;
+    let st = imp.state.load();
+    wrap_impl::<S>(S::NAME, &imp, &st, ctx.clone()).ok()
   }
 }
 
@@ -584,7 +656,7 @@ impl ServiceRegistry {
 
   #[doc(hidden)]
   pub fn interned_name_count(&self) -> usize {
-    read(&self.inner.interner.to_id).len()
+    self.inner.interner.to_id.load().len()
   }
 
   pub fn on_service<F: Fn(&ServiceChangePayload) -> Result<(), CoreError> + Send + Sync + 'static>(&self, listener: F) -> Result<Disposable, CoreError> {
@@ -598,7 +670,7 @@ impl ServiceRegistry {
 
   pub fn service_named<T: Any + Send + Sync + 'static>(&self, name: &str) -> Result<Scoped<T>, AccessError> {
     let realm = self.ctx.realm_id(name);
-    self.inner.resolve_service_with::<T>(&self.ctx, name, realm, self.inner.get_slot_named(name, realm, &self.ctx))
+    self.inner.resolve_service_with::<T>(&self.ctx, name, realm, self.inner.get_impl_named(name, realm, &self.ctx))
   }
 
   #[inline]
@@ -607,9 +679,9 @@ impl ServiceRegistry {
   }
 
   pub fn get_named<T: Any + Send + Sync + 'static>(&self, name: &str) -> Option<Scoped<T>> {
-    let realm = self.ctx.realm_id(name);
-    let slot = self.inner.get_slot_named(name, realm, &self.ctx)?;
-    wrap_slot::<T>(name, &slot, self.ctx.clone(), None).ok()
+    let imp = self.inner.get_impl_named(name, self.ctx.realm_id(name), &self.ctx)?;
+    let st = imp.state.load();
+    wrap_impl::<T>(name, &imp, &st, self.ctx.clone()).ok()
   }
 
   pub fn set<S: Service>(&self, value: Arc<S>) -> Result<(), AccessError> {
@@ -619,27 +691,29 @@ impl ServiceRegistry {
     let name_id = self.inner.interner.lookup(name).ok_or_else(|| AccessError::cannot_set_without_provide(name))?;
     let val: AnyArc = value;
     let check: Option<ValueCheckFn> = Some(typed_check::<S>);
-    let (_old_val, _old_named, _old_typed, _old_superseded) = {
-      let mut table = write(&self.inner.slots);
+    let _old_val = {
+      let _g = lock(&self.inner.slots_write);
+      let cur = self.inner.slots.load();
       let named_key = (SlotId::Named(name_id), realm);
-      let ex = table.get(&named_key).ok_or_else(|| AccessError::cannot_set_without_provide(name))?;
-      if ex.imp.owner_fiber_id() != self.ctx.fiber().id() {
+      let imp = cur.get(&named_key).ok_or_else(|| AccessError::cannot_set_without_provide(name))?;
+      if imp.owner_fiber_id() != self.ctx.fiber().id() {
         return Err(AccessError::cannot_set_in_multiple_fibers(name));
       }
-      let imp = Arc::clone(&ex.imp);
-      let (old_tid, old_val) = imp.replace_state(Arc::clone(&val), Some(tid), check);
-      let updated = ServiceSlot { imp: Arc::clone(&imp), value: val, check };
-      let old_named = table.insert(named_key, updated.clone());
-      let old_superseded = if let Some(old_tid) = old_tid
-        && tid != old_tid
-      {
-        let old_key = (SlotId::Typed(old_tid), realm);
-        if table.get(&old_key).is_some_and(|s| s.imp.id == imp.id) { table.remove(&old_key) } else { None }
-      } else {
-        None
-      };
-      let old_typed = table.insert((SlotId::Typed(tid), realm), updated);
-      (old_val, old_named, old_typed, old_superseded)
+      let imp = Arc::clone(imp);
+      let (old_tid, old_val) = imp.replace_state(val, Some(tid), check);
+      if old_tid != Some(tid) {
+        let mut next = (**cur).clone();
+        if let Some(old_tid) = old_tid {
+          let old_key = (SlotId::Typed(old_tid), realm);
+          if next.get(&old_key).is_some_and(|s| s.id == imp.id) {
+            next.remove(&old_key);
+          }
+        }
+        next.insert((SlotId::Typed(tid), realm), imp);
+        self.inner.slots.store(Arc::new(next));
+      }
+      self.inner.bump_epoch();
+      old_val
     };
     self.inner.notify_service_change(&self.ctx, name, name_id, realm, true);
     Ok(())
@@ -654,6 +728,9 @@ impl ServiceRegistry {
   }
 
   pub fn notify(&self, names: &[&str]) {
+    if !names.is_empty() {
+      self.inner.bump_epoch();
+    }
     for &n in names {
       if let Some(nid) = self.inner.interner.lookup(n) {
         self.inner.notify_service_change(&self.ctx, n, nid, self.ctx.realm_id(n), true);
@@ -669,7 +746,6 @@ impl ServiceRegistry {
       owner.root().components().validate_provide(&owner, &name)?;
     }
     let imp = ServiceImpl::new(name.clone(), name_id, typed_key, value, owner.clone(), realm, check);
-    let slot = imp.to_slot();
     let inner = Arc::clone(&self.inner);
     let owner_e = owner.clone();
     let label = name.clone();
@@ -677,21 +753,25 @@ impl ServiceRegistry {
       &owner,
       move || {
         {
-          let mut table = write(&inner.slots);
+          let _g = lock(&inner.slots_write);
+          let cur = inner.slots.load();
           let named_key = (SlotId::Named(name_id), realm);
-          if let Some(ex) = table.get(&named_key) {
-            if ex.imp.owner_fiber_id() != owner_e.fiber().id() && !owner_e.fiber().is_root() {
+          if let Some(ex) = cur.get(&named_key) {
+            if ex.owner_fiber_id() != owner_e.fiber().id() && !owner_e.fiber().is_root() {
               let fiber = owner_e.fiber().clone();
               let fid = fiber.id();
               let generation = owner_e.generation();
               lock(&inner.contenders).entry((name_id, realm)).or_default().insert(fid, (fiber, generation));
             }
-            return Err(AccessError::already_registered(name.as_ref(), &ex.imp.ctx.fiber().name()).into());
+            return Err(AccessError::already_registered(name.as_ref(), &ex.ctx.fiber().name()).into());
           }
-          table.insert(named_key, slot.clone());
+          let mut next = (**cur).clone();
+          next.insert(named_key, Arc::clone(&imp));
           if let Some(tid) = typed_key {
-            table.insert((SlotId::Typed(tid), realm), slot);
+            next.insert((SlotId::Typed(tid), realm), Arc::clone(&imp));
           }
+          inner.slots.store(Arc::new(next));
+          inner.bump_epoch();
         }
         owner_e.fiber().add_provision(Arc::clone(&imp));
         inner.notify_service_change(&owner_e, &name, name_id, realm, false);
