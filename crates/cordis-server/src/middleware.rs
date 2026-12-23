@@ -1142,7 +1142,7 @@ pub mod static_files {
         if let Some(ref fallback) = cfg.spa_fallback {
           let spa_segs: Vec<&str> = fallback.trim_start_matches('/').split('/').filter(|s| !s.is_empty() && *s != ".").collect();
           let spa_is_dir = fallback.ends_with('/');
-          resolve_phase(fs, root, excludes, &spa_segs, cfg, spa_is_dir, false, spa_is_dir, false, pre_encs).await
+          resolve_phase(fs, root, excludes, &spa_segs, cfg, spa_is_dir, false, true, false, pre_encs).await
         } else {
           Err(e)
         }
