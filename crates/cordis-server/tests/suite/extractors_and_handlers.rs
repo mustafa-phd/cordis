@@ -3,8 +3,10 @@ use std::sync::Arc;
 use crate::common::{TestRequest, send, start_server};
 use cordis_core::Context;
 use cordis_server::cookie::{CookieOptions, SameSite, format_set_cookie};
-use cordis_server::{BodyLimit, POSTCARD_CONTENT_TYPE, Request, Response, RouteOptions, ServerConfig, ServerError, async_handler, async_middleware};
+use cordis_server::{BodyLimit, MultipartLimits, POSTCARD_CONTENT_TYPE, Request, Response, RouteOptions, ServerConfig, ServerError, async_handler, async_middleware};
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 struct SearchQuery {
@@ -556,6 +558,213 @@ async fn ergonomic_async_handlers_on_server_and_route_group() {
   let r8 = send(&server, TestRequest::get("/missing")).await;
   assert_eq!(r8.status(), 404);
   assert_eq!(r8.text(), "root-404:/missing");
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn extractor_multipart_fields_files_streaming_and_skip() {
+  let ctx = Context::new();
+  let server = start_server(&ctx, ServerConfig::default()).await;
+
+  server
+    .post_async(&ctx, "/upload", |req, res| async move {
+      let mut mp = req.multipart().await?;
+      let mut out = Vec::new();
+      while let Some(mut field) = mp.next_field().await? {
+        let name = field.name().map(str::to_owned);
+        let file_name = field.file_name().map(str::to_owned);
+        let ct = field.content_type().map(str::to_owned);
+        let tag = field.headers().get_first("x-part-tag").map(str::to_owned);
+        if name.as_deref() == Some("skip_me") {
+          // Intentionally drop without reading to verify next_field drains cleanly.
+          continue;
+        }
+        let body = if name.as_deref() == Some("after_skip") {
+          let mut buf = Vec::new();
+          while let Some(chunk) = field.chunk().await? {
+            buf.extend_from_slice(&chunk);
+          }
+          String::from_utf8(buf).unwrap()
+        } else if name.as_deref() == Some("upload") {
+          let bytes = field.bytes().await?;
+          bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join("")
+        } else {
+          field.text().await?
+        };
+        out.push(serde_json::json!({ "name": name, "file_name": file_name, "content_type": ct, "tag": tag, "body": body }));
+      }
+      res.json(&out)?;
+      Ok(())
+    })
+    .unwrap();
+
+  let bnd = "cordis-bnd-42";
+  let mut payload = Vec::new();
+  payload.extend_from_slice(b"preamble text with inline --cordis-bnd-42 ignored\r\n");
+  payload.extend_from_slice(format!("--{bnd}\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nhello 🌍\r\n").as_bytes());
+  payload.extend_from_slice(
+    format!("--{bnd}\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"report \\\"1\\\";final.bin\"\r\nContent-Type: application/octet-stream\r\nX-Part-Tag: v1\r\n\r\n").as_bytes(),
+  );
+  payload.extend_from_slice(&[0x00, 0x01, 0x0d, 0x0a, 0xff, 0xfe]);
+  payload.extend_from_slice(format!("\r\n--{bnd}\r\nContent-Disposition: form-data; name=\"empty\"\r\n\r\n\r\n").as_bytes());
+  payload.extend_from_slice(format!("--{bnd}\r\nContent-Disposition: form-data; name=\"skip_me\"\r\n\r\nunread payload bytes\r\n").as_bytes());
+  payload.extend_from_slice(format!("--{bnd}\r\nContent-Disposition: form-data; name=\"after_skip\"\r\n\r\nstreamed-ok\r\n--{bnd}--\r\n").as_bytes());
+
+  let resp = send(&server, TestRequest::post("/upload").header("content-type", format!("multipart/form-data; boundary=\"{bnd}\"")).body(payload)).await;
+  assert_eq!(resp.status(), 200, "body: {}", resp.text());
+  let items: Vec<serde_json::Value> = serde_json::from_slice(resp.body()).unwrap();
+  assert_eq!(items.len(), 4);
+  assert_eq!(items[0]["name"], "title");
+  assert_eq!(items[0]["body"], "hello 🌍");
+  assert_eq!(items[1]["name"], "upload");
+  assert_eq!(items[1]["file_name"], "report \"1\";final.bin");
+  assert_eq!(items[1]["content_type"], "application/octet-stream");
+  assert_eq!(items[1]["tag"], "v1");
+  assert_eq!(items[1]["body"], "00010d0afffe");
+  assert_eq!(items[2]["name"], "empty");
+  assert_eq!(items[2]["body"], "");
+  assert_eq!(items[3]["name"], "after_skip");
+  assert_eq!(items[3]["body"], "streamed-ok");
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn extractor_multipart_chunk_split_boundaries() {
+  let ctx = Context::new();
+  let server = start_server(&ctx, ServerConfig::default()).await;
+
+  server
+    .post_async(&ctx, "/chunked-mp", |req, res| async move {
+      let mut mp = req.multipart().await?;
+      let mut pairs = Vec::new();
+      while let Some(field) = mp.next_field().await? {
+        let name = field.name().unwrap_or_default().to_owned();
+        let val = field.text().await?;
+        pairs.push((name, val));
+      }
+      res.json(&pairs)?;
+      Ok(())
+    })
+    .unwrap();
+
+  let bnd = "SplitBoundary99";
+  let body = format!("--{bnd}\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nfirst\r\nline\r\n--{bnd}\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\nsecond-value\r\n--{bnd}--\r\n");
+
+  for chunk_size in [1usize, 3] {
+    let mut stream = TcpStream::connect(("127.0.0.1", server.port())).await.unwrap();
+    let header =
+      format!("POST /chunked-mp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: multipart/form-data; boundary={bnd}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n", server.port());
+    stream.write_all(header.as_bytes()).await.unwrap();
+    for piece in body.as_bytes().chunks(chunk_size) {
+      let frame = format!("{:x}\r\n", piece.len());
+      stream.write_all(frame.as_bytes()).await.unwrap();
+      stream.write_all(piece).await.unwrap();
+      stream.write_all(b"\r\n").await.unwrap();
+      stream.flush().await.unwrap();
+    }
+    stream.write_all(b"0\r\n\r\n").await.unwrap();
+    stream.flush().await.unwrap();
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    assert!(text.starts_with("HTTP/1.1 200"), "chunk_size={chunk_size} failed: {text}");
+    let json_body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+    let pairs: Vec<(String, String)> = serde_json::from_str(json_body).unwrap();
+    assert_eq!(pairs, vec![("a".into(), "first\r\nline".into()), ("b".into(), "second-value".into())]);
+  }
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn extractor_multipart_errors_and_limits() {
+  let ctx = Context::new();
+  let server = start_server(&ctx, ServerConfig::default()).await;
+
+  server
+    .post_async(&ctx, "/mp", |req, res| async move {
+      let mut mp = req.multipart().await?;
+      let mut count = 0usize;
+      while let Some(field) = mp.next_field().await? {
+        let _ = field.bytes().await?;
+        count += 1;
+      }
+      res.text(format!("count={count}"));
+      Ok(())
+    })
+    .unwrap();
+
+  server
+    .on_with_options(&ctx, "POST", "/mp-body-limit", RouteOptions::new().with_body_limit(BodyLimit::Bytes(64)), |req, res| async move {
+      let mut mp = req.multipart().await?;
+      while let Some(field) = mp.next_field().await? {
+        let _ = field.bytes().await?;
+      }
+      res.text("ok");
+      Ok(())
+    })
+    .unwrap();
+
+  server
+    .post_async(&ctx, "/mp-limits", |req, res| async move {
+      let limits = MultipartLimits::new().with_max_fields(2).with_max_header_bytes(48).with_max_field_bytes(8);
+      let mut mp = req.multipart_with_limits(limits).await?;
+      while let Some(field) = mp.next_field().await? {
+        let _ = field.bytes().await?;
+      }
+      res.text("ok");
+      Ok(())
+    })
+    .unwrap();
+
+  // 415: missing or non-multipart Content-Type
+  let no_ct = send(&server, TestRequest::post("/mp").body(b"--b--\r\n".to_vec())).await;
+  assert_eq!(no_ct.status(), 415);
+  let wrong_ct = send(&server, TestRequest::post("/mp").header("content-type", "application/json").body(b"{}".to_vec())).await;
+  assert_eq!(wrong_ct.status(), 415);
+
+  // 400: missing / invalid boundary
+  let no_bnd = send(&server, TestRequest::post("/mp").header("content-type", "multipart/form-data").body(b"--b--\r\n".to_vec())).await;
+  assert_eq!(no_bnd.status(), 400);
+  let empty_bnd = send(&server, TestRequest::post("/mp").header("content-type", "multipart/form-data; boundary=\"\"").body(b"--\r\n".to_vec())).await;
+  assert_eq!(empty_bnd.status(), 400);
+  let long_bnd = format!("multipart/form-data; boundary={}", "a".repeat(71));
+  let too_long_bnd = send(&server, TestRequest::post("/mp").header("content-type", long_bnd).body(b"--a--\r\n".to_vec())).await;
+  assert_eq!(too_long_bnd.status(), 400);
+  let trailing_sp = send(&server, TestRequest::post("/mp").header("content-type", "multipart/form-data; boundary=\"abc \"").body(b"--abc --\r\n".to_vec())).await;
+  assert_eq!(trailing_sp.status(), 400);
+
+  // 400: truncated stream without closing boundary
+  let truncated =
+    send(&server, TestRequest::post("/mp").header("content-type", "multipart/form-data; boundary=trunc").body(b"--trunc\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\npartial".to_vec())).await;
+  assert_eq!(truncated.status(), 400);
+
+  // 400: malformed part header (missing colon)
+  let bad_hdr = send(&server, TestRequest::post("/mp").header("content-type", "multipart/form-data; boundary=bh").body(b"--bh\r\nMalformedHeader\r\n\r\nval\r\n--bh--\r\n".to_vec())).await;
+  assert_eq!(bad_hdr.status(), 400);
+
+  // 413: BodyLimit exceeded
+  let big_body = format!("--lim\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\n{}\r\n--lim--\r\n", "x".repeat(128));
+  let body_413 = send(&server, TestRequest::post("/mp-body-limit").header("content-type", "multipart/form-data; boundary=lim").body(big_body.into_bytes())).await;
+  assert_eq!(body_413.status(), 413);
+
+  // 413: max_fields exceeded (3 > 2)
+  let too_many = b"--mf\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--mf\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\n2\r\n--mf\r\nContent-Disposition: form-data; name=\"c\"\r\n\r\n3\r\n--mf--\r\n";
+  let mf_413 = send(&server, TestRequest::post("/mp-limits").header("content-type", "multipart/form-data; boundary=mf").body(too_many.to_vec())).await;
+  assert_eq!(mf_413.status(), 413);
+
+  // 413: max_header_bytes exceeded (> 48)
+  let big_hdr = format!("--mh\r\nContent-Disposition: form-data; name=\"a\"\r\nX-Pad: {}\r\n\r\nok\r\n--mh--\r\n", "z".repeat(64));
+  let mh_413 = send(&server, TestRequest::post("/mp-limits").header("content-type", "multipart/form-data; boundary=mh").body(big_hdr.into_bytes())).await;
+  assert_eq!(mh_413.status(), 413);
+
+  // 413: max_field_bytes exceeded (12 > 8)
+  let big_field = b"--mb\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n0123456789ab\r\n--mb--\r\n";
+  let mb_413 = send(&server, TestRequest::post("/mp-limits").header("content-type", "multipart/form-data; boundary=mb").body(big_field.to_vec())).await;
+  assert_eq!(mb_413.status(), 413);
 
   ctx.fiber().dispose().await.unwrap();
 }
