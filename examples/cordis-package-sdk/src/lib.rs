@@ -20,12 +20,6 @@ pub mod runtime;
 #[doc(hidden)]
 pub mod wit;
 
-/// Native host testing harness available on non-`wasm32` targets for `cargo test`.
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-pub mod testing {
-  pub use crate::host::TestHarness;
-}
-
 pub use alloc::collections::BTreeMap;
 pub use alloc::format;
 pub use alloc::string::{String, ToString};

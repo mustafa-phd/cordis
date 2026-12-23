@@ -51,10 +51,18 @@ dependencies = [
 name = "cordis-package-sdk"
 version = "0.1.0"
 dependencies = [
+ "cordis-package-wasm",
  "hashbrown",
- "postcard",
  "serde",
  "wit-bindgen",
+]
+
+[[package]]
+name = "cordis-package-wasm"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
 ]
 
 [[package]]
