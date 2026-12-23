@@ -276,6 +276,12 @@ pub mod services {
     use core::str::Utf8Error;
     use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+    /// Returns `true` if `s` is a valid non-empty RFC 9110 HTTP token (`1*tchar`).
+    #[inline]
+    pub fn is_valid_http_token(s: &str) -> bool {
+      !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'))
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct HttpRequest {
       pub method: String,
