@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
 #[cfg(not(target_arch = "wasm32"))]
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RoutePath(String);
@@ -53,8 +53,8 @@ impl RouteParams {
 struct RadixNode {
     stat: HashMap<String, RadixNode>,
     param: Option<Box<RadixNode>>,
-    wc: Vec<u64>,
-    ids: Vec<u64>,
+    wc: HashSet<u64>,
+    ids: HashSet<u64>,
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl RadixNode {
@@ -63,10 +63,11 @@ impl RadixNode {
     }
     fn insert(&mut self, segs: &[&str], id: u64) {
         let Some((&h, rest)) = segs.split_first() else {
-            return self.ids.push(id);
+            self.ids.insert(id);
+            return;
         };
         if h.starts_with('*') {
-            self.wc.push(id);
+            self.wc.insert(id);
         } else if h.starts_with(':') {
             self.param.get_or_insert_with(Box::default).insert(rest, id);
         } else {
@@ -75,11 +76,11 @@ impl RadixNode {
     }
     fn remove(&mut self, segs: &[&str], id: u64) -> bool {
         let Some((&h, rest)) = segs.split_first() else {
-            self.ids.retain(|&r| r != id);
+            self.ids.remove(&id);
             return self.empty();
         };
         if h.starts_with('*') {
-            self.wc.retain(|&r| r != id);
+            self.wc.remove(&id);
         } else if h.starts_with(':') {
             if self.param.as_mut().is_some_and(|c| c.remove(rest, id)) {
                 self.param = None;
@@ -181,7 +182,7 @@ impl RouteIndex {
 #[derive(Default)]
 struct PrefixNode {
     children: HashMap<String, PrefixNode>,
-    ids: Vec<u64>,
+    ids: BTreeSet<u64>,
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl PrefixNode {
@@ -195,7 +196,7 @@ impl PrefixNode {
                 .entry(h.to_owned())
                 .or_default()
                 .insert(rest, id),
-            None => self.ids.push(id),
+            None => _ = self.ids.insert(id),
         }
     }
     fn remove(&mut self, segs: &[String], id: u64) -> bool {
@@ -205,7 +206,7 @@ impl PrefixNode {
                     self.children.remove(h);
                 }
             }
-            None => self.ids.retain(|&r| r != id),
+            None => _ = self.ids.remove(&id),
         }
         self.empty()
     }

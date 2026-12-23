@@ -5,6 +5,8 @@ use crate::route::RouteParams;
 use bytes::Bytes;
 use cordis_core::lock::lock;
 use futures_util::{Stream, StreamExt, stream};
+#[cfg(not(target_arch = "wasm32"))]
+use ntex::http::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Serialize, de::DeserializeOwned};
 #[cfg(not(target_arch = "wasm32"))]
 use sse::{SSE_CONTENT_TYPE, SseEvent};
@@ -43,29 +45,23 @@ pub fn sanitize_header_value(v: &str) -> Cow<'_, str> {
     )
 }
 
+fn is_http_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
 pub fn decode_percent_lenient(s: &str) -> String {
-    if !s.as_bytes().contains(&b'%') {
+    if !s.contains('%') {
         return s.to_owned();
     }
-    let (b, mut out, mut i, hx) = (
-        s.as_bytes(),
-        Vec::with_capacity(s.len()),
-        0,
-        cordis_core::hex_nibble,
-    );
-    while i < b.len() {
-        if b[i] == b'%'
-            && i + 2 < b.len()
-            && let (Some(h), Some(l)) = (hx(b[i + 1]), hx(b[i + 2]))
-        {
-            out.push((h << 4) | l);
-            i += 3;
-        } else {
-            out.push(b[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).unwrap_or_else(|_| s.to_owned())
+    let esc = s
+        .replace('+', "%2B")
+        .replace('&', "%26")
+        .replace('=', "%3D");
+    url::form_urlencoded::parse(esc.as_bytes())
+        .next()
+        .map_or_else(|| s.to_owned(), |(k, _)| k.into_owned())
 }
 
 pub fn format_http_date(s: u64) -> Option<String> {
@@ -85,15 +81,16 @@ pub fn format_http_date(s: u64) -> Option<String> {
         if mp < 10 { mp + 3 } else { mp - 9 } as usize,
     );
     let y = (yoe as i64) + era * 400 + i64::from(m <= 2);
-    let (wd, mo) = (WD[(days + 4).rem_euclid(7) as usize], MO[m - 1]);
-    (0..=9999).contains(&y).then(|| {
-        format!(
-            "{wd}, {d:02} {mo} {y:04} {:02}:{:02}:{:02} GMT",
-            rem / 3600,
-            (rem % 3600) / 60,
-            rem % 60
-        )
-    })
+    let (wd, mo, h, mi, sec) = (
+        WD[(days + 4).rem_euclid(7) as usize],
+        MO[m - 1],
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60,
+    );
+    (0..=9999)
+        .contains(&y)
+        .then(|| format!("{wd}, {d:02} {mo} {y:04} {h:02}:{mi:02}:{sec:02} GMT"))
 }
 
 pub fn is_fresh(h: &Headers, etag: Option<&str>, mtime_ms: Option<i64>) -> bool {
@@ -119,40 +116,90 @@ pub fn from_json_slice<T: DeserializeOwned>(b: &[u8]) -> Result<T, String> {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Headers {
-    entries: Vec<(String, String)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) inner: HeaderMap,
+    #[cfg(target_arch = "wasm32")]
+    inner: HashMap<String, Vec<String>>,
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl Headers {
+    fn parse_pair(k: &str, v: &str) -> Option<(HeaderName, HeaderValue)> {
+        Some((
+            HeaderName::from_bytes(k.as_bytes()).ok()?,
+            HeaderValue::from_str(&sanitize_header_value(v)).ok()?,
+        ))
+    }
+    pub fn set(&mut self, k: impl AsRef<str>, v: impl Into<String>) {
+        if let Some((n, val)) = Self::parse_pair(k.as_ref(), &v.into()) {
+            self.inner.insert(n, val);
+        }
+    }
+    pub fn append(&mut self, k: impl AsRef<str>, v: impl Into<String>) {
+        if let Some((n, val)) = Self::parse_pair(k.as_ref(), &v.into()) {
+            self.inner.append(n, val);
+        }
+    }
+    pub fn delete(&mut self, k: &str) {
+        self.inner.remove(k);
+    }
+    pub fn get_all(&self, k: &str) -> Vec<&str> {
+        self.inner
+            .get_all(k)
+            .filter_map(|v| v.to_str().ok())
+            .collect()
+    }
+    pub fn has(&self, k: &str) -> bool {
+        self.inner.contains_key(k)
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.inner
+            .iter()
+            .filter_map(|(k, v)| Some((k.as_str(), v.to_str().ok()?)))
+    }
+}
+#[cfg(target_arch = "wasm32")]
+impl Headers {
+    pub fn set(&mut self, k: impl AsRef<str>, v: impl Into<String>) {
+        if is_http_token(k.as_ref()) {
+            let val = sanitize_header_value(&v.into()).into_owned();
+            self.inner
+                .insert(k.as_ref().to_ascii_lowercase(), vec![val]);
+        }
+    }
+    pub fn append(&mut self, k: impl AsRef<str>, v: impl Into<String>) {
+        if is_http_token(k.as_ref()) {
+            let val = sanitize_header_value(&v.into()).into_owned();
+            self.inner
+                .entry(k.as_ref().to_ascii_lowercase())
+                .or_default()
+                .push(val);
+        }
+    }
+    pub fn delete(&mut self, k: &str) {
+        self.inner.remove(&k.to_ascii_lowercase());
+    }
+    pub fn get_all(&self, k: &str) -> Vec<&str> {
+        self.inner
+            .get(&k.to_ascii_lowercase())
+            .map(|v| v.iter().map(String::as_str).collect())
+            .unwrap_or_default()
+    }
+    pub fn has(&self, k: &str) -> bool {
+        self.inner.contains_key(&k.to_ascii_lowercase())
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.inner
+            .iter()
+            .flat_map(|(k, vs)| vs.iter().map(move |v| (k.as_str(), v.as_str())))
+    }
 }
 impl Headers {
     pub fn new() -> Self {
         Self::default()
     }
-    pub fn set(&mut self, k: impl AsRef<str>, v: impl Into<String>) {
-        let k = k.as_ref().to_ascii_lowercase();
-        self.delete(&k);
-        self.entries.push((k, v.into()));
-    }
-    pub fn append(&mut self, k: impl AsRef<str>, v: impl Into<String>) {
-        self.entries
-            .push((k.as_ref().to_ascii_lowercase(), v.into()));
-    }
-    pub fn delete(&mut self, k: &str) {
-        self.entries.retain(|(n, _)| !n.eq_ignore_ascii_case(k));
-    }
     pub fn get(&self, k: &str) -> Option<String> {
         let v = self.get_all(k);
         (!v.is_empty()).then(|| v.join(", "))
-    }
-    pub fn get_all(&self, k: &str) -> Vec<&str> {
-        self.entries
-            .iter()
-            .filter(|(n, _)| n.eq_ignore_ascii_case(k))
-            .map(|x| x.1.as_str())
-            .collect()
-    }
-    pub fn has(&self, k: &str) -> bool {
-        self.entries.iter().any(|(n, _)| n.eq_ignore_ascii_case(k))
-    }
-    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.entries.iter().map(|(k, v)| (k.as_str(), v.as_str()))
     }
 }
 
@@ -298,8 +345,8 @@ impl Request {
     pub fn remote_addr(&self) -> Option<&str> {
         self.inner.remote_addr.as_deref()
     }
-    pub fn headers(&self) -> Headers {
-        self.inner.headers.clone()
+    pub fn headers(&self) -> &Headers {
+        &self.inner.headers
     }
     pub fn header(&self, k: &str) -> Option<String> {
         self.inner.headers.get(k)
@@ -529,8 +576,8 @@ impl Response {
         let mut g = lock(&self.inner);
         g.0.status = d.status;
         g.0.status_text = d.status_text.or_else(|| g.0.status_text.take());
-        for (k, v) in d.headers.iter() {
-            g.0.headers.append(k, v);
+        for (k, v) in &d.headers.inner {
+            g.0.headers.inner.append(k.clone(), v.clone());
         }
         (g.0.body, g.1) = (d.body, true);
     }
@@ -625,26 +672,22 @@ pub fn parse_form_data(body: &[u8], boundary: &str, lim: &MultipartLimits) -> Re
         }
         let Some(field) = name else { continue };
         if data.len()
-            > if fname.is_some() {
-                lim.max_file_size
-            } else {
-                lim.max_field_size
-            }
+            > fname
+                .as_ref()
+                .map_or(lim.max_field_size, |_| lim.max_file_size)
         {
             return Err(herr(413, "Payload Too Large"));
         }
         if let Some(filename) = fname {
-            form.files.push((
-                field,
-                UploadedFile {
-                    filename,
-                    content_type: ct,
-                    bytes: data.to_vec(),
-                },
-            ));
+            let file = UploadedFile {
+                filename,
+                content_type: ct,
+                bytes: data.to_vec(),
+            };
+            form.files.push((field, file));
         } else {
-            let s = String::from_utf8(data.to_vec()).map_err(|_| herr(400, "non-UTF-8 field"))?;
-            form.fields.push((field, s));
+            let s = std::str::from_utf8(data).map_err(|_| herr(400, "non-UTF-8 field"))?;
+            form.fields.push((field, s.to_owned()));
         }
     }
     Ok(form)
@@ -659,7 +702,7 @@ pub mod accept {
                 if k.is_empty() {
                     return None;
                 }
-                let q = r.split(';').find_map(|p| {
+                let q = match r.split(';').find_map(|p| {
                     let (pk, pv) = p.trim().split_once('=')?;
                     pk.trim().eq_ignore_ascii_case("q").then(|| {
                         pv.trim()
@@ -667,12 +710,11 @@ pub mod accept {
                             .ok()
                             .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
                     })
-                });
-                match q {
-                    Some(Some(v)) => Some((k, v)),
-                    Some(None) => None,
-                    None => Some((k, 1.0)),
-                }
+                }) {
+                    Some(v) => v?,
+                    None => 1.0,
+                };
+                Some((k, q))
             })
             .collect()
     }
@@ -711,19 +753,13 @@ pub mod accept {
         header: Option<&str>,
         encodings: &'a [&'a str],
     ) -> Option<&'a str> {
-        let eq = |a: &str, b: &str| {
-            let a = if a.eq_ignore_ascii_case("x-gzip") {
+        fn norm(s: &str) -> &str {
+            if s.eq_ignore_ascii_case("x-gzip") {
                 "gzip"
             } else {
-                a
-            };
-            let b = if b.eq_ignore_ascii_case("x-gzip") {
-                "gzip"
-            } else {
-                b
-            };
-            a.eq_ignore_ascii_case(b)
-        };
+                s
+            }
+        }
         let specs = parse_items(header?);
         let wc = specs
             .iter()
@@ -736,7 +772,7 @@ pub mod accept {
             .filter_map(|c| {
                 let q = specs
                     .iter()
-                    .filter_map(|&(k, q)| eq(k, c).then_some(q))
+                    .filter_map(|&(k, q)| norm(k).eq_ignore_ascii_case(norm(c)).then_some(q))
                     .reduce(f32::max)
                     .unwrap_or(wc);
                 (q > 0.0).then_some((c, q))
@@ -806,10 +842,7 @@ pub mod cookie {
             .strip_prefix('"')
             .and_then(|s| s.strip_suffix('"'))
             .unwrap_or(value);
-        let ok_n = !name.is_empty()
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b));
+        let ok_n = super::is_http_token(name);
         let ok_v = inner
             .bytes()
             .all(|b| matches!(b, 0x21 | 0x23..=0x2B | 0x2D..=0x3A | 0x3C..=0x5B | 0x5D..=0x7E));
@@ -856,19 +889,14 @@ pub mod cookie {
             Ok(Self { keys })
         }
         pub fn sign(&self, v: &str) -> String {
-            let mac = blake3_keyed_hash(self.keys[0].as_bytes(), v.as_bytes());
-            format!("{v}.{}", cordis_core::encode_hex_lower(mac.as_bytes()))
+            format!(
+                "{v}.{}",
+                blake3_keyed_hash(self.keys[0].as_bytes(), v.as_bytes()).to_hex()
+            )
         }
         pub fn unsign<'a>(&self, signed: &'a str) -> Option<&'a str> {
             let (val, hex) = signed.rsplit_once('.')?;
-            if hex.len() != 64 {
-                return None;
-            }
-            let mut raw = [0u8; 32];
-            for (i, p) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-                raw[i] = (cordis_core::hex_nibble(p[0])? << 4) | cordis_core::hex_nibble(p[1])?;
-            }
-            let exp = Blake3Hash::from_bytes(raw);
+            let exp = Blake3Hash::from_hex(hex).ok()?;
             self.keys
                 .iter()
                 .any(|k| blake3_keyed_hash(k.as_bytes(), val.as_bytes()) == exp)
@@ -1039,14 +1067,7 @@ pub mod compression {
             .split(',')
             .any(|p| p.trim() == "*" || p.trim().eq_ignore_ascii_case("accept-encoding"))
         {
-            h.set(
-                "vary",
-                if v.trim().is_empty() {
-                    "Accept-Encoding".into()
-                } else {
-                    format!("{v}, Accept-Encoding")
-                },
-            );
+            h.append("vary", "Accept-Encoding");
         }
     }
 
