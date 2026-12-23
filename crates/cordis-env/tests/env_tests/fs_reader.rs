@@ -46,51 +46,40 @@ fn fs_file_reader_io_error_includes_resolved_path() {
 #[cfg(unix)]
 #[test]
 fn fs_file_reader_permission_denied_includes_resolved_path() {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::symlink;
 
-    let unique = format!(
-        "cordis-env-perm-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+    let root = unique_temp_dir("perm-test");
+    let base_dir = root.join("base");
+    std::fs::create_dir_all(&base_dir).unwrap();
+    let outside = root.join("outside.env");
+    std::fs::write(&outside, "SECRET=1\n").unwrap();
+    let env_local = base_dir.join(".env.local");
+    symlink(&outside, &env_local).unwrap();
+
+    let reader = FsFileReader::new(&base_dir);
+    let direct_err = reader.read_to_string("./.env.local").unwrap_err();
+    let cascade_err =
+        load_env_with_config(&reader, &BTreeMap::new(), &EnvConfig::default()).unwrap_err();
+
+    let _ = std::fs::remove_dir_all(&root);
+
+    let expected_path = base_dir.join("./.env.local").display().to_string();
+    assert!(
+        matches!(direct_err, EnvError::PermissionDenied(_)),
+        "got: {direct_err:?}"
     );
-    let dir = std::env::temp_dir().join(unique);
-    std::fs::create_dir_all(&dir).unwrap();
-    let env_local = dir.join(".env.local");
-    std::fs::write(&env_local, "SECRET=1\n").unwrap();
-    std::fs::set_permissions(&env_local, std::fs::Permissions::from_mode(0o000)).unwrap();
-
-    let reader = FsFileReader::new(&dir);
-    let direct_res = reader.read_to_string("./.env.local");
-    let cascade_res = load_env_with_config(&reader, &BTreeMap::new(), &EnvConfig::default());
-
-    let _ = std::fs::set_permissions(&env_local, std::fs::Permissions::from_mode(0o644));
-    let _ = std::fs::remove_dir_all(&dir);
-
-    // Root users bypass 0o000 permissions on Unix; only assert when the OS denies access.
-    if let Err(direct_err) = direct_res {
-        let expected_path = dir.join("./.env.local").display().to_string();
-        assert!(
-            matches!(direct_err, EnvError::PermissionDenied(_)),
-            "got: {direct_err:?}"
-        );
-        assert!(
-            direct_err.to_string().contains(&expected_path),
-            "expected path {expected_path:?} in: {direct_err}"
-        );
-
-        let cascade_err = cascade_res.unwrap_err();
-        assert!(
-            matches!(cascade_err, EnvError::PermissionDenied(_)),
-            "got: {cascade_err:?}"
-        );
-        assert!(
-            cascade_err.to_string().contains(&expected_path),
-            "expected path {expected_path:?} in: {cascade_err}"
-        );
-    }
+    assert!(
+        direct_err.to_string().contains(&expected_path),
+        "expected path {expected_path:?} in: {direct_err}"
+    );
+    assert!(
+        matches!(cascade_err, EnvError::PermissionDenied(_)),
+        "got: {cascade_err:?}"
+    );
+    assert!(
+        cascade_err.to_string().contains(&expected_path),
+        "expected path {expected_path:?} in: {cascade_err}"
+    );
 }
 
 #[test]

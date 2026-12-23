@@ -107,8 +107,7 @@ async fn inline_buffered_fast_path_handles_empty_small_boundary_timeout_abort_an
                                 )
                                 .await;
                             let _ = sock.flush().await;
-                            tokio::time::sleep(Duration::from_secs(5)).await;
-                            return;
+                            std::future::pending::<()>().await;
                         }
                         ("GET", "/sse-small") => {
                             let body = b"event: ping\ndata: hi\n\n";

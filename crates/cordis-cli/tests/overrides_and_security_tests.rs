@@ -236,16 +236,16 @@ fn config_prefixed_env_binding_origins_diff_and_redaction() {
         "raw secret must never appear in --origins output: {json_text}"
     );
     let parsed: serde_json::Value = serde_json::from_str(&json_text).expect("valid json");
-    assert_eq!(parsed["0.config.port"]["value"], 8080);
-    let port_origin = parsed["0.config.port"]["origin"].as_str().unwrap();
+    assert_eq!(parsed["srv.config.port"]["value"], 8080);
+    let port_origin = parsed["srv.config.port"]["origin"].as_str().unwrap();
     assert!(
         port_origin.contains("EnvPrefixed")
             && port_origin.contains("CORDIS__SRV__PORT")
             && port_origin.contains("process.env"),
         "unexpected port origin: {port_origin}"
     );
-    assert_eq!(parsed["0.config.api_token"]["value"], REDACTED_VALUE);
-    let tok_origin = parsed["0.config.api_token"]["origin"].as_str().unwrap();
+    assert_eq!(parsed["srv.config.api_token"]["value"], REDACTED_VALUE);
+    let tok_origin = parsed["srv.config.api_token"]["origin"].as_str().unwrap();
     assert!(
         tok_origin.contains("EnvPrefixed")
             && tok_origin.contains("CORDIS__SRV__API_TOKEN")
@@ -275,17 +275,27 @@ fn config_prefixed_env_binding_origins_diff_and_redaction() {
     let no_pfx_val: serde_json::Value = serde_json::from_str(&no_pfx_json).unwrap();
     assert_eq!(no_pfx_val[0]["config"]["port"], 3000);
 
-    // 4. --diff production sees .env.production prefixed override when process env doesn't shadow it.
+    // 4. --diff production --origins sees .env.production prefixed override under semantic path.
     let mut diff_opts = base_config_opts(&cfg_path);
     diff_opts.diff = Some("production".into());
+    diff_opts.origins = true;
     let ConfigOutput::Text(diff_json) =
         run_config_with_process_env(&diff_opts, &BTreeMap::new()).expect("resolve diff")
     else {
         panic!("expected text");
     };
     let diff_val: serde_json::Value = serde_json::from_str(&diff_json).unwrap();
-    assert_eq!(diff_val["changed"]["0.config.port"]["from"], 3000);
-    assert_eq!(diff_val["changed"]["0.config.port"]["to"], 9443);
+    assert_eq!(diff_val["changed"]["srv.config.port"]["from"], 3000);
+    assert_eq!(diff_val["changed"]["srv.config.port"]["to"], 9443);
+    let to_env_origin = diff_val["changed"]["srv.config.port"]["to_env_origin"]
+        .as_str()
+        .expect("to_env_origin for prefixed env override");
+    assert!(
+        to_env_origin.contains("EnvPrefixed")
+            && to_env_origin.contains("CORDIS__SRV__PORT")
+            && to_env_origin.contains(".env.production:1"),
+        "unexpected diff to_env_origin: {to_env_origin}"
+    );
 }
 
 #[test]

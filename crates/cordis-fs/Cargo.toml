@@ -22,7 +22,7 @@ url = { workspace = true, features = ["serde"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 notify = { version = "8", optional = true }
-tokio = { workspace = true, features = ["fs", "io-util", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "rt"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true, optional = true }

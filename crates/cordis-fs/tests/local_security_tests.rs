@@ -153,10 +153,13 @@ async fn local_policy_symlink_swap_race_fails_closed() {
     let outside_clone = outside.clone();
     let outside_secret_clone = outside_secret.clone();
 
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+
     // Background thread rapidly swaps:
     // 1. `inside/sub` between symlink -> `inside/real_sub` and symlink -> `outside`
     // 2. `inside/leaf.txt` between real file and symlink -> `outside/target.txt`
     let swapper = std::thread::spawn(move || {
+        let mut ready_tx = Some(ready_tx);
         let mut iter = 0u64;
         while !stop_swapper.load(Ordering::Relaxed) {
             let tmp_dir_link = inside_clone.join("sub_tmp");
@@ -179,12 +182,19 @@ async fn local_policy_symlink_swap_race_fails_closed() {
             }
             let _ = std::fs::rename(&tmp_leaf, inside_clone.join("leaf.txt"));
 
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(());
+            }
+
             iter = iter.wrapping_add(1);
         }
     });
 
-    // Give the swapper a moment to create initial links.
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    // Wait until the swapper has completed at least one full swap cycle.
+    tokio::time::timeout(Duration::from_secs(5), ready_rx)
+        .await
+        .expect("timed out waiting for swapper thread startup")
+        .expect("swapper readiness channel closed");
 
     let (fs, _guard) = make_confined_fs(&inside);
     let dir_target_url = file_url(&swapped_dir.join("target.txt"));

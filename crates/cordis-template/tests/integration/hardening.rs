@@ -416,14 +416,16 @@ async fn ssr_suspense_streaming_service_context_out_of_order_and_template_breako
         ctx.options.clone(),
     );
 
-    // Initial shell flushes immediately before either async slot resolves
+    // Initial shell (with coalesced swap runtime) flushes immediately before either async slot resolves
     let shell_chunk = stream
         .next()
         .await
         .expect("shell chunk")
         .expect("shell chunk ok");
-    assert!(shell_chunk.contains("<header>Shell</header>"));
-    assert!(shell_chunk.contains("<footer>End</footer>"));
+    assert!(shell_chunk.starts_with(
+        "<main><header>Shell</header><template id=\"cordis-s-0\" data-cordis-s=\"0\"></template><!--/cordis-s-0--><template id=\"cordis-s-1\" data-cordis-s=\"1\"></template><!--/cordis-s-1--><footer>End</footer></main><script nonce=\"req-nonce-xyz\">window.$cordisRC="
+    ));
+    assert!(shell_chunk.ends_with("</script>"));
     assert!(!shell_chunk.contains("FAST_PAYLOAD"));
     assert!(!shell_chunk.contains("SLOW_PAYLOAD"));
 
@@ -432,25 +434,15 @@ async fn ssr_suspense_streaming_service_context_out_of_order_and_template_breako
         .send("<div>FAST_PAYLOAD</template><script>alert(1)</script></div>".to_owned())
         .expect("send fast");
 
-    // Read swap runtime + fast slot chunk BEFORE resolving slow slot (deterministic out-of-order)
-    let mut before_slow = String::new();
-    while !before_slow.contains("FAST_PAYLOAD") {
-        let chunk = stream
-            .next()
-            .await
-            .expect("fast chunk before slow resolves")
-            .expect("fast chunk ok");
-        before_slow.push_str(&chunk);
-    }
-    assert!(!before_slow.contains("SLOW_PAYLOAD"));
-    assert!(before_slow.contains("nonce=\"req-nonce-xyz\""));
-    assert!(
-        !before_slow.contains("FAST_PAYLOAD</template><script>alert(1)</script>"),
-        "`</template` breakout must be escaped in deferred async chunks: {before_slow}"
-    );
-    assert!(
-        before_slow.contains("FAST_PAYLOAD&lt;/template>"),
-        "expected escaped `&lt;/template>` in deferred chunk: {before_slow}"
+    // Read single fast slot chunk BEFORE resolving slow slot (deterministic out-of-order)
+    let fast_chunk = stream
+        .next()
+        .await
+        .expect("fast chunk before slow resolves")
+        .expect("fast chunk ok");
+    assert_eq!(
+        fast_chunk,
+        "<template id=\"cordis-c-1\" data-cordis-c=\"1\"><div>FAST_PAYLOAD&lt;/template><script>alert(1)</script></div></template><script nonce=\"req-nonce-xyz\">$cordisRC(1)</script>"
     );
 
     // Now resolve slow slot after fast has already streamed
@@ -458,11 +450,16 @@ async fn ssr_suspense_streaming_service_context_out_of_order_and_template_breako
         .send("<section>SLOW_PAYLOAD</section>".to_owned())
         .expect("send slow");
 
-    let mut after_fast = String::new();
-    while let Some(chunk) = stream.next().await {
-        after_fast.push_str(&chunk.expect("slow chunk ok"));
-    }
-    assert!(after_fast.contains("<section>SLOW_PAYLOAD</section>"));
+    let slow_chunk = stream
+        .next()
+        .await
+        .expect("slow chunk")
+        .expect("slow chunk ok");
+    assert_eq!(
+        slow_chunk,
+        "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><section>SLOW_PAYLOAD</section></template><script nonce=\"req-nonce-xyz\">$cordisRC(0)</script>"
+    );
+    assert!(stream.next().await.is_none());
 
     // 4. ErrorMode::Fallback vs ErrorMode::Strict via render_ssr_stream_with_context
     let fb_ctx = service

@@ -10,16 +10,16 @@ Any language that compiles to the WebAssembly Component Model (WASI Preview 2 / 
 
 ## Runnable Examples & Offline Scaffolder
 
-Scaffold a self-contained offline plugin starter in any of the seven supported languages using `cordis create` from the native Rust `cordis-cli` crate (no Node.js required for scaffolding):
+Scaffold a self-contained offline plugin starter in any of the seven supported languages using `cordis new` (alias `create`) or `cordis init` from the native Rust `cordis-cli` crate (no Node.js required for scaffolding):
 
 ```bash
-cargo run -p cordis-cli -- create my-rust-plugin   --template wasm-plugin        --yes
-cargo run -p cordis-cli -- create my-c-plugin      --template wasm-plugin-c      --yes
-cargo run -p cordis-cli -- create my-cpp-plugin    --template wasm-plugin-cpp    --yes
-cargo run -p cordis-cli -- create my-go-plugin     --template wasm-plugin-go     --yes
-cargo run -p cordis-cli -- create my-python-plugin --template wasm-plugin-python --yes
-cargo run -p cordis-cli -- create my-js-plugin     --template wasm-plugin-js     --yes
-cargo run -p cordis-cli -- create my-ts-plugin     --template wasm-plugin-ts     --yes
+cargo run -p cordis-cli -- new my-rust-plugin   --template wasm-plugin        --yes
+cargo run -p cordis-cli -- new my-c-plugin      --template wasm-plugin-c      --yes
+cargo run -p cordis-cli -- new my-cpp-plugin    --template wasm-plugin-cpp    --yes
+cargo run -p cordis-cli -- new my-go-plugin     --template wasm-plugin-go     --yes
+cargo run -p cordis-cli -- new my-python-plugin --template wasm-plugin-python --yes
+cargo run -p cordis-cli -- new my-js-plugin     --template wasm-plugin-js     --yes
+cargo run -p cordis-cli -- new my-ts-plugin     --template wasm-plugin-ts     --yes
 ```
 
 Every scaffolded WASM template embeds `wit/cordis-plugin.wit` directly from `crates/cordis-package-wasm/wit/v0_2_0/cordis-plugin.wit` at compile time so the guest contract stays in lockstep with the host.
@@ -64,8 +64,13 @@ world plugin {
     import events;
     import fs;
     import http;
-    import kv;
+    import timer;
+    import logger;
+    import env;
+    import server;
     import ssr;
+    import kv;
+    import variables;
     export lifecycle;
 }
 ```
@@ -136,21 +141,44 @@ Prerequisites: Rust `1.100.1` (pinned in `rust-toolchain.toml`) with `rustfmt`, 
 ```rust
 #![forbid(unsafe_code)]
 
-use cordis_package_sdk::{CordisPluginV2, export_plugin_v2, v2};
+use cordis_package_sdk::v2::{self, CordisPluginV2};
+use cordis_package_sdk::{decode, encode, export_plugin_v2};
+use serde::{Deserialize, Serialize};
+
+fn default_greeting() -> String {
+    "Hello".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PluginConfig {
+    #[serde(default = "default_greeting")]
+    pub greeting: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginRequest {
+    pub name: String,
+    pub count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginResponse {
+    pub greeting: String,
+    pub count: u32,
+    pub plugin: String,
+}
 
 pub struct MyPlugin;
 
 impl CordisPluginV2 for MyPlugin {
-    fn init(config: Vec<v2::ConfigEntry>) -> Result<Vec<u8>, String> {
-        let greeting = config
-            .iter()
-            .find(|entry| entry.key == "greeting")
-            .and_then(|entry| match &entry.value {
-                v2::ConfigValue::StringVal(s) => Some(s.trim().to_string()),
-                _ => None,
-            })
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "Hello".to_string());
+    type Config = PluginConfig;
+
+    fn init(config: Self::Config) -> Result<Vec<u8>, String> {
+        let greeting = if config.greeting.trim().is_empty() {
+            "Hello".to_string()
+        } else {
+            config.greeting.trim().to_string()
+        };
 
         v2::on_reply("request", move |req: PluginRequest| {
             Ok(PluginResponse {
@@ -158,11 +186,14 @@ impl CordisPluginV2 for MyPlugin {
                 count: req.count.saturating_add(1),
                 plugin: "my-rust-plugin".to_string(),
             })
-        })?;
+        })
+        .map_err(|err| err.to_string())?;
         v2::on_reply("host_greet", |req: PluginRequest| {
-            v2::service::call::<PluginRequest, PluginResponse>("greeter", "greet", &req)
-                .map_err(|err| err.to_string())
-        })?;
+            let payload = encode(&req).map_err(|err| err.to_string())?;
+            let reply_bytes = v2::service::call("greeter", "greet", &payload)?;
+            decode::<PluginResponse>(&reply_bytes).map_err(|err| err.to_string())
+        })
+        .map_err(|err| err.to_string())?;
         Ok(Vec::new())
     }
 }
@@ -273,21 +304,19 @@ cargo run --locked -p cordis-cli -- run --wasm ./build/my_plugin.wasm --trust-ke
 
 ## Testing Any Language's Component with `examples/wasmtime-plugin`
 
-You can test any compiled `cordis:plugin@0.2.0` `.wasm` binary against the Rust Wasmtime host example by passing `--profile <minimal|standard|polyglot>` and either a positional path or `CORDIS_WASM_PLUGIN_PATH`:
+You can test any compiled `cordis:plugin@0.2.0` `.wasm` binary against the Rust Wasmtime host example by setting `CORDIS_WASM_PLUGIN_PATH` and passing `--profile <minimal|standard|polyglot>`:
 
 ```bash
 # Default Rust guest (compiles examples/wasm-plugin, signs with an ephemeral ML-DSA-65 keypair, and runs)
 cargo run --manifest-path examples/wasmtime-plugin/Cargo.toml
 
 # C / C++ / Go component under the standard profile
-cargo run --manifest-path examples/wasmtime-plugin/Cargo.toml -- \
-  --profile standard \
-  examples/wasm-plugin-go/build/cordis_example_wasm_plugin_go.wasm
+CORDIS_WASM_PLUGIN_PATH=examples/wasm-plugin-go/build/cordis_example_wasm_plugin_go.wasm \
+  cargo run --manifest-path examples/wasmtime-plugin/Cargo.toml -- --profile standard
 
 # Python / JavaScript / TypeScript component under the polyglot profile (64 MiB module / 128 MiB memory / 100M fuel)
-cargo run --manifest-path examples/wasmtime-plugin/Cargo.toml -- \
-  --profile polyglot \
-  examples/wasm-plugin-python/build/cordis_example_wasm_plugin_python.wasm
+CORDIS_WASM_PLUGIN_PATH=examples/wasm-plugin-python/build/cordis_example_wasm_plugin_python.wasm \
+  cargo run --manifest-path examples/wasmtime-plugin/Cargo.toml -- --profile polyglot
 ```
 
 ## Workspace WASM Crates & Runtime Support

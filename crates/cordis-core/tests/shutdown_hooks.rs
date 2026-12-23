@@ -5,6 +5,7 @@ use futures_util::future::join;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::Notify;
 
 struct DbService {
     name: &'static str,
@@ -263,12 +264,22 @@ async fn concurrent_and_repeated_shutdown_calls_are_single_flight_and_idempotent
     let ctx = Context::new();
     let before_count = Arc::new(AtomicUsize::new(0));
     let on_count = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
 
     let bc = Arc::clone(&before_count);
-    ctx.before_shutdown(move |_| async move {
-        bc.fetch_add(1, Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        Ok(())
+    let entered_cb = Arc::clone(&entered);
+    let release_cb = Arc::clone(&release);
+    ctx.before_shutdown(move |_| {
+        let bc = Arc::clone(&bc);
+        let entered = Arc::clone(&entered_cb);
+        let release = Arc::clone(&release_cb);
+        async move {
+            bc.fetch_add(1, Ordering::SeqCst);
+            entered.notify_one();
+            release.notified().await;
+            Ok(())
+        }
     })
     .unwrap();
 
@@ -279,7 +290,14 @@ async fn concurrent_and_repeated_shutdown_calls_are_single_flight_and_idempotent
     })
     .unwrap();
 
-    let (r1, r2) = join(ctx.shutdown(Some("SIGTERM")), ctx.shutdown(Some("SIGINT"))).await;
+    let ((r1, r2), ()) = join(
+        join(ctx.shutdown(Some("SIGTERM")), ctx.shutdown(Some("SIGINT"))),
+        async {
+            entered.notified().await;
+            release.notify_one();
+        },
+    )
+    .await;
     assert!(r1.is_ok());
     assert!(r2.is_ok());
 

@@ -87,7 +87,8 @@ fn dropping_local_fs_watcher_without_dispose_removes_registry_entry_sync() {
 #[cfg(feature = "local")]
 #[tokio::test]
 async fn dropping_local_fs_watcher_without_dispose_stops_task_and_removes_entry_async() {
-    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
 
     let dir = make_temp_watch_dir("drop-async");
     let fs = Fs::new();
@@ -97,32 +98,28 @@ async fn dropping_local_fs_watcher_without_dispose_stops_task_and_removes_entry_
 
     let url = url::Url::from_directory_path(&dir).unwrap();
     let watcher = fs.watch(url, WatchOptions::default()).unwrap();
-    let ready = Arc::new(AtomicBool::new(false));
-    let ready_cb = Arc::clone(&ready);
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let ready_cell = Arc::new(Mutex::new(Some(ready_tx)));
     let _unsub = watcher.on_ready(move || {
-        ready_cb.store(true, Ordering::SeqCst);
+        if let Some(tx) = ready_cell.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
     });
 
-    // Wait briefly for background scan to finish and emit ready.
-    for _ in 0..100 {
-        if ready.load(Ordering::SeqCst) {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    assert!(ready.load(Ordering::SeqCst), "watcher should become ready");
+    tokio::time::timeout(Duration::from_secs(5), ready_rx)
+        .await
+        .expect("timed out waiting for watcher on_ready")
+        .expect("watcher on_ready channel");
 
     let weak = Arc::downgrade(&watcher);
 
     // Drop without calling watcher.dispose()
     drop(watcher);
 
-    // Give the async task a chance to observe shutdown if it was momentarily upgrading.
-    for _ in 0..50 {
-        if weak.upgrade().is_none() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    // Yield until any momentary background Weak::upgrade completes.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while weak.upgrade().is_some() && Instant::now() < deadline {
+        tokio::task::yield_now().await;
     }
 
     assert!(
