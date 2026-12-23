@@ -144,7 +144,7 @@ async fn ssr_plugin_wires_render_head_async_hook_to_ssr_bridge() {
   let collected = render_head.collect_async(&page).await;
   assert!(collected.is_empty());
 
-  rt.shutdown(None).await;
+  rt.shutdown().await;
 }
 
 #[tokio::test]
@@ -809,7 +809,7 @@ async fn cordis_env_fails_closed_when_env_allow_is_empty_and_isolates_process_en
   let list_resp: EnvListResponse = decode_postcard(&list_raw).unwrap();
   assert!(list_resp.keys.is_empty(), "empty env_allow must list no keys, got: {:?}", list_resp.keys);
 
-  rt.shutdown(None).await;
+  rt.shutdown().await;
 
   // Case 2: Non-empty --env-allow intersects with manifest-allowed keys and reads through live_env
   // without leaking raw host process env variables like PATH.
@@ -832,7 +832,7 @@ async fn cordis_env_fails_closed_when_env_allow_is_empty_and_isolates_process_en
   let list_resp2: EnvListResponse = decode_postcard(&list_raw2).unwrap();
   assert_eq!(list_resp2.keys, vec!["DOTENV_ONLY_KEY", "PATH"]);
 
-  rt2.shutdown(None).await;
+  rt2.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -875,7 +875,7 @@ async fn cordis_variables_enforces_host_env_allowlist_preserves_explicit_values_
   }
   let list_empty: VariableListKeysResponse = decode_postcard(&var_svc_empty.call_with_context(&plugin, "list_keys", vec![]).await.expect("list_keys empty")).unwrap();
   assert!(list_empty.keys.is_empty(), "empty env_allow must list no env keys, got: {:?}", list_empty.keys);
-  rt_empty.shutdown(None).await;
+  rt_empty.shutdown().await;
 
   // Case 2: Explicit VariablesStore::set values remain accessible even when env_allow is empty,
   // while disallowed live_env keys remain hidden.
@@ -935,7 +935,7 @@ async fn cordis_variables_enforces_host_env_allowlist_preserves_explicit_values_
   let reloaded_list: VariableListKeysResponse = decode_postcard(&var_svc.call_with_context(&plugin, "list_keys", vec![]).await.unwrap()).unwrap();
   assert_eq!(reloaded_list.keys, vec!["ALLOWED_DOTENV", "ALLOWED_PROCESS"]);
 
-  rt_watch.shutdown(None).await;
+  rt_watch.shutdown().await;
 }
 
 #[tokio::test]

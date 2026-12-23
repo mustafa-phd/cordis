@@ -1,6 +1,8 @@
 use std::path::PathBuf;
+#[cfg(feature = "builder")]
 use std::process::Command;
 
+#[cfg(feature = "builder")]
 use crate::common::TempDir;
 
 use cordis_cli::cli::{CMD_SPECS, Shell, find_closest_match, find_command, show_command_help, show_command_list};
@@ -85,6 +87,7 @@ fn parse_args_parses_core_commands_and_rejects_invalid_flags() {
   assert!(parse_args(&sv(&["run", "--wasm", "bad.node"]), WorkerConfig::default()).is_err());
 }
 
+#[cfg(feature = "builder")]
 #[test]
 fn subprocess_global_cwd_executes_check_and_init_in_target_dir() {
   let bin = env!("CARGO_BIN_EXE_cordis");
@@ -103,6 +106,7 @@ fn subprocess_global_cwd_executes_check_and_init_in_target_dir() {
   assert!(init_out.status.success(), "stderr: {}", String::from_utf8_lossy(&init_out.stderr));
 }
 
+#[cfg(feature = "builder")]
 #[test]
 fn keygen_defaults_and_scaffold_flags_help_completions_and_mutual_exclusion() {
   let bin = env!("CARGO_BIN_EXE_cordis");

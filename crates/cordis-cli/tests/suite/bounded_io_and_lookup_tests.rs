@@ -310,5 +310,5 @@ async fn o1_manifest_matching_in_worker_and_cli_option_dispatch() {
   let svc = build_logger(&wcfg).unwrap();
   let penv = BTreeMap::new();
   let rt = NativeRuntime::boot_with_env(&wcfg, &svc.logger("test"), Some(&penv)).await.expect("boot runtime with manifest");
-  rt.shutdown(None).await;
+  rt.shutdown().await;
 }

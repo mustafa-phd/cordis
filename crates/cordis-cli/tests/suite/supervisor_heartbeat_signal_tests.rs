@@ -344,6 +344,7 @@ async fn supervisor_fatal_sigabrt_stops_immediately_with_zero_restarts() {
   assert!(outcome.stop_reason.contains("SIGABRT"), "expected SIGABRT stop reason, got: {}", outcome.stop_reason);
 }
 
+#[cfg(feature = "builder")]
 #[tokio::test]
 async fn supervised_worker_sends_exit_ipc_on_sigterm_and_supervisor_cleans_sock_dir_on_sigterm() {
   let dir = TempDir::new("sigterm-e2e");
