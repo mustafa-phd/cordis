@@ -23,20 +23,26 @@ fn plugin_caller(owner_id: u64, addr: std::net::SocketAddr, limits: &WasmResourc
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_bridge_clamps_timeout_against_policy_resource_limits_and_redirects() {
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
   // Stalled server: accepts connections and hangs.
+  let stall_hits = Arc::new(AtomicUsize::new(0));
+  let stall_hits_c = Arc::clone(&stall_hits);
   let stall_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind stalled listener");
   let stall_addr = stall_listener.local_addr().unwrap();
   let stall_task = tokio::spawn(async move {
     while let Ok((mut sock, _)) = stall_listener.accept().await {
+      let hits = Arc::clone(&stall_hits_c);
       tokio::spawn(async move {
         let mut buf = [0u8; 512];
         let _ = sock.read(&mut buf).await;
+        hits.fetch_add(1, Ordering::SeqCst);
         std::future::pending::<()>().await;
       });
     }
   });
 
-  // Redirect server: sleeps 60ms then 302 redirects to stalled server.
+  // Redirect server: immediately 302 redirects to stalled server.
   let redir_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind redirect listener");
   let redir_addr = redir_listener.local_addr().unwrap();
   let redir_task = tokio::spawn(async move {
@@ -45,7 +51,6 @@ async fn http_bridge_clamps_timeout_against_policy_resource_limits_and_redirects
       tokio::spawn(async move {
         let mut buf = [0u8; 512];
         let _ = sock.read(&mut buf).await;
-        tokio::time::sleep(Duration::from_millis(60)).await;
         let resp = format!("HTTP/1.1 302 Found\r\nLocation: http://{target}/slow\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         let _ = sock.write_all(resp.as_bytes()).await;
         let _ = sock.shutdown().await;
@@ -89,10 +94,12 @@ async fn http_bridge_clamps_timeout_against_policy_resource_limits_and_redirects
   assert!(t2.elapsed() < Duration::from_secs(2));
 
   // 4. Single overall deadline enforced across redirect hops.
+  let hits_before_redir = stall_hits.load(Ordering::SeqCst);
   let t3 = Instant::now();
   let req_redir = HttpRpcRequest::get(format!("http://{redir_addr}/start")).timeout_ms(10_000);
   let err_redir = rpc_wide.call_with_context(&caller_tight, "request", encode_postcard(&req_redir).unwrap()).await.expect_err("redirect chain must abort within single overall deadline");
   assert!(err_redir.contains("timed out after 80ms"), "expected 80ms overall redirect timeout, got: {err_redir}");
+  assert!(stall_hits.load(Ordering::SeqCst) > hits_before_redir, "redirect hop must reach stalled target before timing out");
   assert!(t3.elapsed() < Duration::from_secs(2));
 
   stall_task.abort();

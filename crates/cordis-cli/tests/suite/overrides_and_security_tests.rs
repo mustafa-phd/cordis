@@ -391,18 +391,11 @@ async fn runtime_cli_overrides_beat_prefixed_env_preserve_literals_survive_watch
   assert_eq!(get_field(&rt, "env_dir"), Some(ConfigValue::String("${UNSET_LITERAL_TOKEN}".into())));
   assert_eq!(get_field(&rt, "populate"), Some(ConfigValue::Bool(false)));
 
+  let (svc_notify, _svc_sub) = crate::common::subscribe_service_notify(&rt);
+
   // 2. After .env hot-reload with a new CORDIS__ENV_SVC__MODE and sibling env_prefix, CLI override still wins.
   std::fs::write(&env_path, "CORDIS__ENV_SVC__MODE=from-env-reloaded\nCORDIS__ENV_SVC__ENV_PREFIX=RELOADED_\n").unwrap();
-  let env_reloaded = tokio::time::timeout(Duration::from_secs(5), async {
-    loop {
-      if get_field(&rt, "env_prefix") == Some(ConfigValue::String("RELOADED_".into())) {
-        return true;
-      }
-      tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-  })
-  .await
-  .unwrap_or(false);
+  let env_reloaded = crate::common::wait_notified(&svc_notify, Duration::from_secs(5), || get_field(&rt, "env_prefix") == Some(ConfigValue::String("RELOADED_".into()))).await;
   assert!(env_reloaded, "expected .env hot-reload to apply CORDIS__ENV_SVC__ENV_PREFIX");
   assert_eq!(get_field(&rt, "mode"), Some(ConfigValue::String("from-cli".into())));
 
@@ -413,7 +406,7 @@ async fn runtime_cli_overrides_beat_prefixed_env_preserve_literals_survive_watch
       if get_field(&rt, "populate") == Some(ConfigValue::Bool(true)) {
         return true;
       }
-      tokio::time::sleep(Duration::from_millis(30)).await;
+      tokio::task::yield_now().await;
     }
   })
   .await
@@ -432,8 +425,20 @@ async fn runtime_cli_overrides_beat_prefixed_env_preserve_literals_survive_watch
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn env_load_errors_propagate_on_boot_info_and_reject_blank_entries() {
+  use std::sync::Arc;
+
   use cordis_cli::env::loader::resolve_cli_env_files;
   use cordis_cli::env::{EnvConfig, EnvError, try_resolve_env_files};
+  use cordis_logger::{Exporter, Message};
+  use tokio::sync::Notify;
+
+  struct NotifyExporter(Arc<Notify>);
+  impl Exporter for NotifyExporter {
+    fn export(&self, _message: &Message) -> Result<(), String> {
+      self.0.notify_one();
+      Ok(())
+    }
+  }
 
   let dir = TempDir::new("env-err-prop");
   let cfg_path = dir.path().join("cordis.yml");
@@ -472,22 +477,16 @@ async fn env_load_errors_propagate_on_boot_info_and_reject_blank_entries() {
   cfg.env.env_files = vec!["watched.env".into()];
   cfg.log_file = Some(log_path.to_string_lossy().into_owned());
   let svc2 = build_logger(&cfg).unwrap();
+  let log_notify = Arc::new(Notify::new());
+  svc2.register_exporter(Arc::new(NotifyExporter(Arc::clone(&log_notify))));
   let rt = NativeRuntime::boot_with_env(&cfg, &svc2.logger("cordis"), Some(&BTreeMap::new())).await.expect("boot watched runtime");
   // Remove the watched explicit .env file to trigger a reload error.
   std::fs::remove_file(&env_path).unwrap();
-  let logged = tokio::time::timeout(Duration::from_secs(5), async {
-    loop {
-      svc2.flush();
-      if let Ok(text) = std::fs::read_to_string(&log_path)
-        && text.contains("failed to reload .env files")
-      {
-        return true;
-      }
-      tokio::time::sleep(Duration::from_millis(40)).await;
-    }
+  let logged = crate::common::wait_notified(&log_notify, Duration::from_secs(5), || {
+    svc2.flush();
+    std::fs::read_to_string(&log_path).is_ok_and(|text| text.contains("failed to reload .env files"))
   })
-  .await
-  .unwrap_or(false);
+  .await;
   assert!(logged, "expected watcher to log .env reload error to {}", log_path.display());
   rt.shutdown(None).await;
 }

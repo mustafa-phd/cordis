@@ -47,9 +47,11 @@ async fn supervisor_worker_helper() {
 
   match mode.as_str() {
     "heartbeat_keepalive" => {
-      // Heartbeat timeout is 320ms; pacing delay sends 5 heartbeats 80ms apart (400ms > 320ms).
+      // Heartbeat timeout is 320ms; periodic ticker sends 5 heartbeats 80ms apart (400ms > 320ms).
+      let mut tick = tokio::time::interval(Duration::from_millis(80));
+      tick.tick().await;
       for i in 1..=5u64 {
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        tick.tick().await;
         write_frame(&mut stream, &IpcMessage::Heartbeat(HeartbeatPayload { timestamp_ms: i * 80 }), DEFAULT_MAX_FRAME_SIZE).await.expect("send Heartbeat");
       }
       write_frame(&mut stream, &IpcMessage::Exit(ExitPayload { signal: None, reason: Some("keepalive complete".into()) }), DEFAULT_MAX_FRAME_SIZE).await.expect("send Exit");
@@ -356,15 +358,13 @@ async fn supervised_worker_sends_exit_ipc_on_sigterm_and_supervisor_cleans_sock_
   let mut sup_child =
     tokio::process::Command::new(env!("CARGO_BIN_EXE_cordis")).env("TMPDIR", &tmp_dir).args(["run", "--no-env", cfg_path.to_str().unwrap()]).spawn().expect("spawn supervised cordis run");
 
-  // Wait until the supervisor creates its cordis-ipc-* directory in tmp_dir.
+  // Wait until the supervisor child process creates its cordis-ipc-* directory in tmp_dir.
   let created = tokio::time::timeout(Duration::from_secs(5), async {
     loop {
-      if let Ok(rd) = std::fs::read_dir(&tmp_dir)
-        && rd.filter_map(Result::ok).any(|e| e.file_name().to_string_lossy().starts_with("cordis-ipc-"))
-      {
+      if std::fs::read_dir(&tmp_dir).is_ok_and(|rd| rd.filter_map(Result::ok).any(|e| e.file_name().to_string_lossy().starts_with("cordis-ipc-"))) {
         return true;
       }
-      tokio::time::sleep(Duration::from_millis(25)).await;
+      tokio::task::yield_now().await;
     }
   })
   .await
