@@ -1414,3 +1414,47 @@ fn ledger_checkpoint_v3_multisig_quorum_and_v1_v2_compatibility() {
   v3_rotated.cosign_deterministic(kp3.secret_key()).expect("cosign kp3");
   assert_eq!(ledger.verify_checkpoint_quorum(&v3_rotated, &store, 2), Ok(2));
 }
+
+#[cfg(feature = "pqc")]
+#[test]
+fn ml_dsa_65_verify_rejects_oversized_context_lengths() {
+  let kp = MlDsa65Keypair::from_seed(&[0x91u8; ML_DSA_65_SEED_LEN]);
+  let msg = b"context-bound-check";
+  let max_ctx = [0x5Au8; ML_DSA_65_MAX_CONTEXT_LEN];
+  let sig = kp.secret_key().sign_deterministic(msg, &max_ctx).expect("sign with 255-byte context");
+  assert!(kp.public_key().verify(msg, &sig, &max_ctx));
+  assert!(kp.public_key().verify_strict(msg, &sig, &max_ctx).is_ok());
+
+  let ctx_256 = [0x5Au8; ML_DSA_65_MAX_CONTEXT_LEN + 1];
+  let ctx_512 = [0x5Au8; 512];
+  assert!(!kp.public_key().verify(msg, &sig, &ctx_256));
+  assert!(!kp.public_key().verify(msg, &sig, &ctx_512));
+  assert_eq!(kp.public_key().verify_strict(msg, &sig, &ctx_256), Err(IntegrityError::ContextTooLong { actual: 256 }));
+  assert_eq!(kp.public_key().verify_strict(msg, &sig, &ctx_512), Err(IntegrityError::ContextTooLong { actual: 512 }));
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn pqc_secret_types_implement_drop_zeroization() {
+  assert!(std::mem::needs_drop::<SessionKey>());
+  assert!(std::mem::needs_drop::<MlDsa65SecretKey>());
+  assert!(std::mem::needs_drop::<MlKem768Receiver>());
+
+  // Exercise full ML-DSA-65 secret key lifecycle and explicit drop.
+  let kp = MlDsa65Keypair::from_seed(&[0xA1u8; ML_DSA_65_SEED_LEN]);
+  let sk_bytes = kp.secret_key().to_bytes();
+  let sk_copy = MlDsa65SecretKey::try_from_slice(&sk_bytes).expect("parse secret key");
+  let sig = sk_copy.sign_deterministic(b"drop-test", b"ctx").expect("sign");
+  assert!(kp.public_key().verify(b"drop-test", &sig, b"ctx"));
+  drop(sk_copy);
+
+  // Exercise full ML-KEM-768 receiver + SessionKey lifecycle and explicit drop.
+  let receiver = MlKem768Receiver::from_seed([0xB1u8; ML_KEM_768_SEED_LEN], [0xC2u8; ML_KEM_768_SEED_LEN]);
+  let (ct, sender_key) = offer_with_seed(receiver.public(), [0xD3u8; ML_KEM_768_SEED_LEN]).expect("offer");
+  let receiver_key = receiver.accept(&ct).expect("accept");
+  let tag = sender_key.tag(b"session-drop-test");
+  assert!(receiver_key.check(b"session-drop-test", &tag));
+  drop(sender_key);
+  drop(receiver_key);
+  drop(receiver);
+}

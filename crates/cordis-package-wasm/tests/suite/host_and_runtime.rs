@@ -2180,3 +2180,265 @@ async fn host_call_fuel_enforces_unified_store_budget_and_timeout_accounting() {
     fiber.dispose().await.unwrap();
   }
 }
+
+#[tokio::test]
+async fn wire_publish_recursive_preserves_inner_and_outer_dispatch_counts() {
+  use crate::common::build_event_pubsub_plugin_wasm;
+  use cordis_core::{EventOptions, FiberSnapshot, Inject};
+  use cordis_package_wasm::{WasmEvent, WasmPluginLoader, WasmTrustPolicy};
+  use std::sync::Mutex;
+  use std::time::Duration;
+  use tokio::sync::mpsc;
+
+  const OUTER_TOPIC: &str = "rec:outer";
+  const INNER_TOPIC: &str = "rec:inner";
+
+  let ctx = Context::new();
+  let wire = Wire::for_context(&ctx).unwrap();
+
+  let (tx_o1, mut rx_o1) = mpsc::unbounded_channel::<Vec<u8>>();
+  let (tx_o2, mut rx_o2) = mpsc::unbounded_channel::<Vec<u8>>();
+  let (tx_in, mut rx_in) = mpsc::unbounded_channel::<Vec<u8>>();
+  for (name, tx) in [("rec_o1", tx_o1), ("rec_o2", tx_o2), ("rec_in", tx_in)] {
+    ctx
+      .provide_named(
+        name,
+        Arc::new(WasmRpcService::new_sync(name, move |_m, p| {
+          tx.send(p).map_err(|e| e.to_string())?;
+          Ok(Vec::new())
+        })),
+      )
+      .unwrap();
+  }
+
+  let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_events([OUTER_TOPIC, INNER_TOPIC]);
+  let f_o1 = ctx
+    .components()
+    .use_component(loader.into_component(loader.compile_bytes_async("rec-o1", build_event_pubsub_plugin_wasm(OUTER_TOPIC, "rec_o1")).await.unwrap(), Inject::from_names(["rec_o1"])))
+    .unwrap();
+  let f_o2 = ctx
+    .components()
+    .use_component(loader.into_component(loader.compile_bytes_async("rec-o2", build_event_pubsub_plugin_wasm(OUTER_TOPIC, "rec_o2")).await.unwrap(), Inject::from_names(["rec_o2"])))
+    .unwrap();
+  let f_in = ctx
+    .components()
+    .use_component(loader.into_component(loader.compile_bytes_async("rec-in", build_event_pubsub_plugin_wasm(INNER_TOPIC, "rec_in")).await.unwrap(), Inject::from_names(["rec_in"])))
+    .unwrap();
+  assert_eq!(f_o1.settle().await, FiberSnapshot::Active);
+  assert_eq!(f_o2.settle().await, FiberSnapshot::Active);
+  assert_eq!(f_in.settle().await, FiberSnapshot::Active);
+
+  let inner_count = Arc::new(Mutex::new(None::<u32>));
+  let inner_count_cb = Arc::clone(&inner_count);
+  let wire_cb = Arc::clone(&wire);
+  let ctx_cb = ctx.clone();
+  let _ext = ctx
+    .events()
+    .on::<WasmEvent, _>(
+      move |env| {
+        if env.event_name == OUTER_TOPIC {
+          let inner = wire_cb.publish(&ctx_cb, INNER_TOPIC, b"inner-payload".to_vec(), env.hops + 1).expect("recursive publish");
+          *inner_count_cb.lock().unwrap() = Some(inner);
+        }
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  let outer_reached = wire.publish(&ctx, OUTER_TOPIC, b"outer-payload".to_vec(), 0).unwrap();
+  assert_eq!(outer_reached, 2, "outer publish must report 2 local subscribers");
+  assert_eq!(*inner_count.lock().unwrap(), Some(1), "inner recursive publish must report 1 local subscriber");
+
+  assert_eq!(tokio::time::timeout(Duration::from_secs(2), rx_o1.recv()).await.unwrap().unwrap(), b"outer-payload");
+  assert_eq!(tokio::time::timeout(Duration::from_secs(2), rx_o2.recv()).await.unwrap().unwrap(), b"outer-payload");
+  assert_eq!(tokio::time::timeout(Duration::from_secs(2), rx_in.recv()).await.unwrap().unwrap(), b"inner-payload");
+
+  f_o1.dispose().await.unwrap();
+  f_o2.dispose().await.unwrap();
+  f_in.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn blocking_start_function_times_out_instantiate_and_apply() {
+  use cordis_core::{FiberOptions, FiberSnapshot, Inject};
+  use cordis_package_wasm::{WasmPluginConfig, WasmPluginLoader, WasmTrustPolicy};
+  use std::time::{Duration, Instant};
+
+  // Component whose core module has a `(start $spin)` infinite loop during instantiation.
+  let wat = r#"(component
+    (core module $m
+      (memory (export "memory") 1)
+      (func $spin (loop $l (br $l)))
+      (start $spin)
+      (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024))
+      (func (export "apply") (param i32 i32) (result i32) (i32.const 0))
+      (func (export "on_event") (param i32 i32 i32 i32) (result i32) (i32.const 0))
+      (func (export "on_call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0))
+      (func (export "dispose"))
+    )
+    (core instance $i (instantiate $m))
+    (alias core export $i "memory" (core memory $mem))
+    (alias core export $i "realloc" (core func $realloc))
+    (func $f_apply (param "config" (list u8)) (result (result (error string)))
+      (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
+    (func $f_on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string)))
+      (canon lift (core func $i "on_event") (memory $mem) (realloc $realloc)))
+    (func $f_on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+      (canon lift (core func $i "on_call") (memory $mem) (realloc $realloc)))
+    (func $f_dispose (canon lift (core func $i "dispose")))
+    (instance $guest
+      (export "apply" (func $f_apply))
+      (export "on-event" (func $f_on_event))
+      (export "on-call" (func $f_on_call))
+      (export "dispose" (func $f_dispose))
+    )
+    (export "cordis:plugin/guest@1.0.0" (instance $guest))
+  )"#;
+  let wasm = wat::parse_str(wat).expect("parse blocking-start WAT");
+
+  let timeout = Duration::from_millis(80);
+  let limits = WasmResourceLimits {
+    init_fuel: None,
+    initial_fuel: None,
+    epoch_deadline: None,
+    epoch_tick_interval: Some(Duration::from_millis(5)),
+    max_call_duration: Some(timeout),
+    ..WasmResourceLimits::default()
+  };
+  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let compiled = loader.compile_bytes_async("blocking-start", wasm).await.unwrap();
+  let comp = loader.into_component(compiled, Inject::empty());
+
+  let ctx = Context::new();
+  let started = Instant::now();
+  let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  let snap = fiber.settle().await;
+  let elapsed = started.elapsed();
+
+  let err_msg = match snap {
+    FiberSnapshot::Failed { reason } => reason,
+    other => panic!("expected Failed snapshot on blocking start, got {other:?}"),
+  };
+  assert!(err_msg.contains("instantiate") && err_msg.contains("wall-clock call timeout exceeded"), "expected instantiate CallTimedOut error, got: {err_msg}");
+  assert!(elapsed < Duration::from_secs(2), "blocking start must time out promptly near {timeout:?}, took {elapsed:?}");
+}
+
+#[tokio::test]
+async fn sticky_aborted_after_drain_timeout_rejects_subsequent_calls() {
+  use crate::common::build_service_dispatch_plugin_wasm;
+  use cordis_core::{FiberOptions, FiberSnapshot, Inject};
+  use cordis_package_wasm::{WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmTrustPolicy};
+  use std::time::Duration;
+  use tokio::sync::Notify;
+
+  let ctx = Context::new();
+  let entered = Arc::new(Notify::new());
+  let release = Arc::new(Notify::new());
+  let entered_cb = Arc::clone(&entered);
+  let release_cb = Arc::clone(&release);
+
+  ctx
+    .provide_named(
+      "blocker",
+      Arc::new(WasmRpcService::new("blocker", move |_m, _p| {
+        let entered = Arc::clone(&entered_cb);
+        let release = Arc::clone(&release_cb);
+        Box::pin(async move {
+          entered.notify_one();
+          release.notified().await;
+          Ok(Vec::new())
+        })
+      })),
+    )
+    .unwrap();
+
+  let limits =
+    WasmResourceLimits { max_concurrent_instances: 1, max_call_duration: Some(Duration::from_millis(60)), epoch_tick_interval: Some(Duration::from_millis(5)), ..WasmResourceLimits::default() };
+  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let observer = WasmPluginObserver::new();
+  let compiled = loader.compile_bytes_async("sticky-abort", build_service_dispatch_plugin_wasm("blocker")).await.unwrap();
+  let comp = loader.into_component_with_observer(compiled, Inject::from_names(["blocker"]), Some(observer.clone()));
+  let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+  let handle = observer.latest_handle().expect("handle recorded");
+
+  // Hold the single permit in an in-flight call while disposal drains with a 60ms timeout.
+  let call_handle = handle.clone();
+  let in_flight = tokio::spawn(async move { call_handle.call_service("blocker", "hold", Vec::new()).await });
+  tokio::time::timeout(Duration::from_secs(2), entered.notified()).await.expect("call entered host RPC");
+
+  // Dispose while the permit is held; drain times out and leaves aborted = true.
+  let _ = fiber.dispose().await;
+
+  // Subsequent calls must be rejected immediately.
+  let post_err = handle.call_service("blocker", "after", Vec::new()).await.expect_err("call after drain-timeout disposal must fail");
+  let msg = post_err.to_string();
+  assert!(msg.contains("has been aborted") || msg.contains("disposed"), "expected aborted/disposed rejection, got: {msg}");
+
+  release.notify_waiters();
+  let _ = in_flight.await;
+}
+
+#[tokio::test]
+async fn active_plugin_stack_propagates_across_spawned_delivery_and_joinset() {
+  use crate::common::build_event_pubsub_plugin_wasm;
+  use cordis_core::{FiberOptions, FiberSnapshot, Inject};
+  use cordis_package_wasm::{WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmTrustPolicy};
+  use std::sync::Mutex;
+  use std::time::Duration;
+  use tokio::sync::Notify;
+
+  const TOPIC: &str = "stack:joinset";
+  let ctx = Context::new();
+  let wire = Wire::for_context(&ctx).unwrap();
+  let observer = WasmPluginObserver::new();
+  let obs_for_svc = observer.clone();
+  let cycle_err = Arc::new(Mutex::new(None::<String>));
+  let cycle_err_cb = Arc::clone(&cycle_err);
+  let done = Arc::new(Notify::new());
+  let done_cb = Arc::clone(&done);
+
+  // When on-event fires (inside JoinSet::spawn under the tokio::spawn delivery task),
+  // the plugin calls `reenter_ev`. That host RPC re-enters the same plugin synchronously
+  // until depth exceeds max_concurrent_instances (2), proving ACTIVE_PLUGIN_STACK is active.
+  ctx
+    .provide_named(
+      "reenter_ev",
+      Arc::new(WasmRpcService::new("reenter_ev", move |_m, payload| {
+        let obs = obs_for_svc.clone();
+        let cycle_err = Arc::clone(&cycle_err_cb);
+        let done = Arc::clone(&done_cb);
+        Box::pin(async move {
+          let depth = payload.first().copied().unwrap_or(0);
+          let handle = obs.latest_handle().expect("handle recorded");
+          if depth < 3 {
+            match handle.call_event(TOPIC, vec![depth + 1]).await {
+              Ok(()) => {}
+              Err(e) => {
+                *cycle_err.lock().unwrap() = Some(e.to_string());
+                done.notify_one();
+              }
+            }
+          }
+          Ok(Vec::new())
+        })
+      })),
+    )
+    .unwrap();
+
+  let limits = WasmResourceLimits { max_concurrent_instances: 2, prewarm_instances: 2, ..WasmResourceLimits::default() };
+  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_events([TOPIC]);
+  let compiled = loader.compile_bytes_async("stack-joinset", build_event_pubsub_plugin_wasm(TOPIC, "reenter_ev")).await.unwrap();
+  let comp = loader.into_component_with_observer(compiled, Inject::from_names(["reenter_ev"]), Some(observer.clone()));
+  let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+
+  assert_eq!(wire.publish(&ctx, TOPIC, vec![0], 0).unwrap(), 1);
+  tokio::time::timeout(Duration::from_secs(2), done.notified()).await.expect("timed out waiting for re-entrant cycle detection");
+
+  let err = cycle_err.lock().unwrap().clone().expect("expected cycle error");
+  assert!(err.contains("re-entrant call cycle detected"), "expected re-entrant call cycle detection across JoinSet::spawn, got: {err}");
+
+  fiber.dispose().await.unwrap();
+}
