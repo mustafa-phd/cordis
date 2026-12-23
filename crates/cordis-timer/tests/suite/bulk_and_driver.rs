@@ -280,3 +280,58 @@ async fn reentrant_named_replacement_and_drop_callback_scheduling_do_not_deadloc
 
   root.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn overrunning_interval_does_not_starve_current_thread_dispose() {
+  let root = Context::new();
+  let timer = TimerService::for_context(&root);
+
+  let hits = Arc::new(AtomicUsize::new(0));
+  let ticked = Arc::new(tokio::sync::Notify::new());
+  let (h_ref, t_ref) = (Arc::clone(&hits), Arc::clone(&ticked));
+
+  let handle = timer.interval_cb(Duration::from_millis(1), move || {
+    std::thread::sleep(Duration::from_millis(2));
+    if h_ref.fetch_add(1, Ordering::SeqCst) == 1 {
+      t_ref.notify_one();
+    }
+  });
+
+  tokio::time::timeout(Duration::from_secs(2), ticked.notified()).await.expect("overrunning interval must yield to current_thread tasks");
+  handle.dispose();
+  let after_dispose = hits.load(Ordering::SeqCst);
+  assert!(after_dispose >= 2);
+
+  tokio::time::sleep(Duration::from_millis(15)).await;
+  assert_eq!(hits.load(Ordering::SeqCst), after_dispose);
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[test]
+fn schedule_panic_outside_tokio_runtime_does_not_wedge_driver() {
+  let root = Context::new();
+  let timer = TimerService::for_context(&root);
+
+  let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let _ = timer.timeout_cb(Duration::from_millis(10), || {});
+  }));
+  assert!(panic_result.is_err(), "scheduling outside a Tokio runtime should panic");
+
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+  rt.block_on(async {
+    let fired = Arc::new(AtomicUsize::new(0));
+    let done = Arc::new(tokio::sync::Notify::new());
+    let (f_ref, d_ref) = (Arc::clone(&fired), Arc::clone(&done));
+
+    let _h = timer.timeout_cb(Duration::from_millis(5), move || {
+      f_ref.fetch_add(1, Ordering::SeqCst);
+      d_ref.notify_one();
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), done.notified()).await.expect("subsequent timer inside Tokio runtime must still fire");
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+
+    root.fiber().dispose().await.unwrap();
+  });
+}
