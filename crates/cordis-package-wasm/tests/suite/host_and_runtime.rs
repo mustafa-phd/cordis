@@ -43,6 +43,29 @@ fn outbound_host_matcher_exact_wildcard_port_and_scheme_rules() {
   assert!(matcher.is_allowed(&Url::parse("https://IMG.CDN.EXAMPLE.NET./a.png").unwrap()));
   assert!(!matcher.is_allowed(&Url::parse("https://localhost/").unwrap()));
   assert!(!matcher.is_allowed(&Url::parse("https://localhost./").unwrap()));
+
+  // IPv6, scheme-less explicit default ports, and trailing slash normalization
+  let extended = OutboundHostMatcher::compile(["[::1]:8080", "[::1]", "port80.example.com:80", "port443.example.com:443", "http://plain.example.com/", "https://tls.example.com/"]).unwrap();
+  assert!(extended.is_allowed(&Url::parse("http://[::1]:8080/health").unwrap()));
+  assert!(extended.is_allowed(&Url::parse("https://[::1]/health").unwrap()));
+  assert!(extended.is_allowed(&Url::parse("http://port80.example.com/").unwrap()));
+  assert!(extended.is_allowed(&Url::parse("https://port80.example.com:80/").unwrap()));
+  assert!(!extended.is_allowed(&Url::parse("https://port80.example.com/").unwrap()));
+  assert!(extended.is_allowed(&Url::parse("https://port443.example.com/").unwrap()));
+  assert!(extended.is_allowed(&Url::parse("http://port443.example.com:443/").unwrap()));
+  assert!(!extended.is_allowed(&Url::parse("http://port443.example.com/").unwrap()));
+  assert!(extended.is_allowed(&Url::parse("http://plain.example.com/a").unwrap()));
+  assert!(!extended.is_allowed(&Url::parse("https://plain.example.com/a").unwrap()));
+  assert!(extended.is_allowed(&Url::parse("https://tls.example.com/a").unwrap()));
+  assert!(!extended.is_allowed(&Url::parse("http://tls.example.com/a").unwrap()));
+
+  // Invalid patterns rejected
+  for bad in [
+    "user@example.com", "@example.com", "https://user:pass@example.com", "ftp://example.com", "example.com/path", "https://example.com/path", "example.com?q=1", "example.com#frag", "example.com:",
+    "[::1", "*.a..b", "*.*.example.com", "a.*.example.com", "https://example.com//", "example.com:99999",
+  ] {
+    assert!(OutboundHostMatcher::compile([bad]).is_err(), "expected pattern {bad:?} to be rejected");
+  }
 }
 
 #[test]
