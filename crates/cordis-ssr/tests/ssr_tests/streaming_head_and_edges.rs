@@ -463,3 +463,77 @@ async fn in_order_stream_and_render_to_string_resolve_head_suspense_and_errors()
   assert!(matches!(to_stream.next().await.unwrap().unwrap_err(), SsrError::Timeout(_)));
   assert!(to_stream.next().await.is_none());
 }
+
+#[tokio::test]
+async fn out_of_order_slots_block_foreign_content_template_breakouts_including_split_nodes() {
+  let collect_slot = |node: Html| async move {
+    let page = document("en", h("head"), h("body").child(suspense("loading", async move { node })));
+    let mut stream = render_stream(page);
+    let _shell = stream.next().await.unwrap().unwrap();
+    let chunk = stream.next().await.unwrap().unwrap();
+    assert!(stream.next().await.is_none());
+    chunk
+  };
+
+  // 1. Single-node foreign-content breakout payloads in body slots.
+  for (payload, expected_inner) in [
+    ("<svg><style></template><script>alert(1)</script></style></svg>", "<svg><style>&lt;/template><script>alert(1)</script></style></svg>"),
+    ("<svg><title></template><script>alert(1)</script></title></svg>", "<svg><title>&lt;/template><script>alert(1)</script></title></svg>"),
+    ("<math><style></template><script>alert(1)</script></style></math>", "<math><style>&lt;/template><script>alert(1)</script></style></math>"),
+    ("<svg><template/></svg></template><script>alert(1)</script>", "<svg><template/></svg>&lt;/template><script>alert(1)</script>"),
+    ("<svg><g><template></g></svg></template><script>alert(1)</script>", "<svg><g><template></g></svg>&lt;/template><script>alert(1)</script>"),
+    (
+      "<svg><foreignObject><template></template></foreignObject></svg></template><script>alert(1)</script>",
+      "<svg><foreignObject><template></template></foreignObject></svg>&lt;/template><script>alert(1)</script>",
+    ),
+  ] {
+    let chunk = collect_slot(raw(payload)).await;
+    assert_eq!(chunk, format!("<template id=\"cordis-c-0\" data-cordis-c=\"0\">{expected_inner}</template><script>$cordisRC(0)</script></body></html>"));
+  }
+
+  // 2. Split foreign-content payloads across consecutive Html::Raw nodes in body slots.
+  let split_body_svg_style = collect_slot(fragment([raw("<svg><style>"), raw("</template><script>alert(1)</script></style></svg>")])).await;
+  assert_eq!(
+    split_body_svg_style,
+    "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><svg><style>&lt;/template><script>alert(1)</script></style></svg></template><script>$cordisRC(0)</script></body></html>"
+  );
+
+  let split_body_svg_template = collect_slot(fragment([raw("<svg><g><template>"), raw("</g></svg></template><script>alert(1)</script>")])).await;
+  assert_eq!(
+    split_body_svg_template,
+    "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><svg><g><template></g></svg>&lt;/template><script>alert(1)</script></template><script>$cordisRC(0)</script></body></html>"
+  );
+
+  let split_body_foreign_object = collect_slot(fragment([raw("<svg><foreignObject><template>"), raw("</template></foreignObject></svg></template><script>alert(1)</script>")])).await;
+  assert_eq!(
+    split_body_foreign_object,
+    "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><svg><foreignObject><template></template></foreignObject></svg>&lt;/template><script>alert(1)</script></template><script>$cordisRC(0)</script></body></html>"
+  );
+
+  // 3. Mixed Html::Element + Html::Raw foreign-content payloads in body slots.
+  let elem_svg_style = collect_slot(h("svg").child(h("style").child(raw("</template><script>alert(1)</script>")))).await;
+  assert_eq!(elem_svg_style, "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><svg><style>&lt;/template><script>alert(1)</script></style></svg></template><script>$cordisRC(0)</script></body></html>");
+
+  let elem_svg_template = collect_slot(fragment([h("svg").child(h("template")), raw("</template><script>alert(1)</script>")])).await;
+  assert_eq!(
+    elem_svg_template,
+    "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><svg><template>&lt;/template></svg>&lt;/template><script>alert(1)</script></template><script>$cordisRC(0)</script></body></html>"
+  );
+
+  // 4. Split foreign-content payloads in deferred head slots (cordis-head-0).
+  let split_head = collect_slot(fragment([Html::Head(vec![raw("<svg><style>"), raw("</template><script>alert(1)</script></style></svg>")]), h("p").text("ok")])).await;
+  assert_eq!(
+    split_head,
+    "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><p>ok</p></template><template id=\"cordis-head-0\"><svg><style>&lt;/template><script>alert(1)</script></style></svg></template><script>$cordisRC(0)</script></body></html>"
+  );
+
+  let split_head_foreign_template = collect_slot(fragment([Html::Head(vec![raw("<svg><g><template>"), raw("</g></svg></template><script>alert(1)</script>")]), h("p").text("ok")])).await;
+  assert_eq!(
+    split_head_foreign_template,
+    "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><p>ok</p></template><template id=\"cordis-head-0\"><svg><g><template></g></svg>&lt;/template><script>alert(1)</script></template><script>$cordisRC(0)</script></body></html>"
+  );
+
+  // 5. Valid nested HTML <template> split across Html::Raw nodes remains intact.
+  let valid_nested = collect_slot(fragment([raw("<template id=\"nested\"><div>"), raw("hello</div></template>")])).await;
+  assert_eq!(valid_nested, "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><template id=\"nested\"><div>hello</div></template></template><script>$cordisRC(0)</script></body></html>");
+}
