@@ -29,7 +29,7 @@ pub use codec::{DEFAULT_MAX_WIRE_PAYLOAD_BYTES, GuestError, MAX_WIRE_PAYLOAD_BYT
 #[cfg(feature = "runtime")]
 pub use host::HostLogLevel;
 #[cfg(feature = "runtime")]
-pub use runtime::{call, call_raw, emit, emit_raw, log, on, on_dispose, on_raw, provide};
+pub use runtime::{call, call_raw, emit, emit_raw, log, on, on_dispose, on_raw, provide, register_callback, register_typed_callback, unregister_callback};
 pub use serde::{Deserialize, Serialize};
 pub use services::server::{HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE};
 pub use services::{
@@ -130,8 +130,8 @@ pub mod prelude {
   pub use crate::{
     ConfigFieldSchema, ConfigFieldType, ConfigSchema, CordisPlugin, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Deserialize, GuestError, HostLogLevel, HttpRequestEnvelope, HttpResponseEnvelope,
     MAX_WIRE_PAYLOAD_BYTES, SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES, Serialize, String, ToString, Vec, call,
-    call_raw, decode, decode_bounded, emit, emit_raw, encode, encode_bounded, env, export_plugin, format, fs, http, kv, log, logger, on, on_dispose, on_raw, plugin, provide, rpc, server, ssr, timer,
-    variables, vec,
+    call_raw, decode, decode_bounded, emit, emit_raw, encode, encode_bounded, env, export_plugin, format, fs, http, kv, log, logger, on, on_dispose, on_raw, plugin, provide, register_callback,
+    register_typed_callback, rpc, server, ssr, timer, unregister_callback, variables, vec,
   };
 }
 

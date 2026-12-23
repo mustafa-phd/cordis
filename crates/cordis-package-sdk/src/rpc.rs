@@ -136,17 +136,118 @@ pub mod variables {
 /// HTTP server route registration RPC client (`service = "server"`).
 pub mod server {
   use super::*;
+  use crate::runtime::{register_typed_callback, unregister_callback};
   use crate::services::SERVICE_SERVER;
   use crate::services::server::*;
+
+  /// Host-to-guest callback method name for streaming response chunk pulls.
+  pub const METHOD_STREAM_CHUNK: &str = "stream_chunk";
+  /// Host-to-guest callback method name for streaming client disconnect notices.
+  pub const METHOD_STREAM_CLOSE: &str = "stream_close";
 
   rpc_fn!(SERVICE_SERVER, register_route(method: impl Into<String>, path: impl Into<String>, event_name: impl Into<String>) => "register_route", &RegisterRouteRequest { method: method.into(), path: path.into(), event_name: event_name.into() } => RegisterRouteResponse : route_id -> u64);
   rpc_fn!(SERVICE_SERVER, register_streaming_route(method: impl Into<String>, path: impl Into<String>, event_name: impl Into<String>) => "register_streaming_route", &RegisterRouteRequest { method: method.into(), path: path.into(), event_name: event_name.into() } => RegisterRouteResponse : route_id -> u64);
   rpc_fn!(SERVICE_SERVER, unregister_route(route_id: u64) => "unregister_route", &UnregisterRouteRequest { route_id } => UnregisterRouteResponse : removed -> bool);
+
+  /// Handle returned by [`register_route_handler`] and [`register_streaming_route_handler`]
+  /// that unregisters both the host route and the local callback.
+  #[derive(Debug, PartialEq, Eq)]
+  pub struct RouteRegistration {
+    pub route_id: u64,
+    event_name: String,
+  }
+
+  impl RouteRegistration {
+    pub fn route_id(&self) -> u64 {
+      self.route_id
+    }
+
+    pub fn event_name(&self) -> &str {
+      &self.event_name
+    }
+
+    /// Unregisters the route on the host and removes its local callback.
+    pub fn unregister(self) -> Result<bool, String> {
+      let res = unregister_route(self.route_id);
+      off_route(&self.event_name);
+      res
+    }
+  }
+
+  /// Binds a typed local callback for a buffered HTTP route (`guest.on-call("server", event_name, payload)`).
+  pub fn on_route<F>(event_name: &str, handler: F)
+  where
+    F: FnMut(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String> + Send + 'static,
+  {
+    register_typed_callback::<HttpRequestEnvelope, HttpResponseEnvelope, _>(SERVICE_SERVER, event_name, handler);
+  }
+
+  /// Binds a typed local callback for a streaming HTTP route (`guest.on-call("server", event_name, payload)`).
+  pub fn on_streaming_route<F>(event_name: &str, handler: F)
+  where
+    F: FnMut(HttpRequestEnvelope) -> Result<HttpStreamRouteResponse, String> + Send + 'static,
+  {
+    register_typed_callback::<HttpRequestEnvelope, HttpStreamRouteResponse, _>(SERVICE_SERVER, event_name, handler);
+  }
+
+  /// Binds the typed local callback for streaming chunk pulls (`guest.on-call("server", "stream_chunk", payload)`).
+  pub fn on_stream_chunk<F>(handler: F)
+  where
+    F: FnMut(HttpStreamChunkRequest) -> Result<HttpStreamChunkResponse, String> + Send + 'static,
+  {
+    register_typed_callback::<HttpStreamChunkRequest, HttpStreamChunkResponse, _>(SERVICE_SERVER, METHOD_STREAM_CHUNK, handler);
+  }
+
+  /// Binds the typed local callback for streaming disconnect notices (`guest.on-call("server", "stream_close", payload)`).
+  pub fn on_stream_close<F>(handler: F)
+  where
+    F: FnMut(HttpStreamRouteCloseRequest) -> Result<HttpStreamRouteCloseResponse, String> + Send + 'static,
+  {
+    register_typed_callback::<HttpStreamRouteCloseRequest, HttpStreamRouteCloseResponse, _>(SERVICE_SERVER, METHOD_STREAM_CLOSE, handler);
+  }
+
+  /// Removes a locally bound route callback registered under `SERVICE_SERVER`.
+  pub fn off_route(event_name: &str) -> bool {
+    unregister_callback(SERVICE_SERVER, event_name)
+  }
+
+  /// Removes the locally bound `stream_chunk` callback under `SERVICE_SERVER`.
+  pub fn off_stream_chunk() -> bool {
+    unregister_callback(SERVICE_SERVER, METHOD_STREAM_CHUNK)
+  }
+
+  /// Removes the locally bound `stream_close` callback under `SERVICE_SERVER`.
+  pub fn off_stream_close() -> bool {
+    unregister_callback(SERVICE_SERVER, METHOD_STREAM_CLOSE)
+  }
+
+  /// Registers a buffered HTTP route with the host and binds its typed local callback.
+  pub fn register_route_handler<F>(method: impl Into<String>, path: impl Into<String>, event_name: impl Into<String>, handler: F) -> Result<RouteRegistration, String>
+  where
+    F: FnMut(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String> + Send + 'static,
+  {
+    let event_name = event_name.into();
+    let route_id = register_route(method, path, event_name.clone())?;
+    on_route(&event_name, handler);
+    Ok(RouteRegistration { route_id, event_name })
+  }
+
+  /// Registers a streaming HTTP route with the host and binds its typed local callback.
+  pub fn register_streaming_route_handler<F>(method: impl Into<String>, path: impl Into<String>, event_name: impl Into<String>, handler: F) -> Result<RouteRegistration, String>
+  where
+    F: FnMut(HttpRequestEnvelope) -> Result<HttpStreamRouteResponse, String> + Send + 'static,
+  {
+    let event_name = event_name.into();
+    let route_id = register_streaming_route(method, path, event_name.clone())?;
+    on_streaming_route(&event_name, handler);
+    Ok(RouteRegistration { route_id, event_name })
+  }
 }
 
 /// Server-side rendering RPC client (`service = "ssr"`).
 pub mod ssr {
   use super::*;
+  use crate::runtime::{register_typed_callback, unregister_callback};
   use crate::services::SERVICE_SSR;
   use crate::services::ssr::*;
 
@@ -156,4 +257,103 @@ pub mod ssr {
   rpc_fn!(SERVICE_SSR, unregister_slot_provider(slot_id: u64) => "unregister_slot_provider", &UnregisterSlotProviderRequest { slot_id } => UnregisterSlotProviderResponse : removed -> bool);
   rpc_fn!(SERVICE_SSR, render_fragment(req: &RenderFragmentRequest) => "render_fragment", req => RenderFragmentResponse);
   rpc_fn!(SERVICE_SSR, render_template(req: &RenderTemplateRequest) => "render_template", req => RenderTemplateResponse);
+
+  /// Handle returned by [`register_head_hook_handler`] that unregisters both the host hook
+  /// and its local callback.
+  #[derive(Debug, PartialEq, Eq)]
+  pub struct HeadHookRegistration {
+    pub hook_id: u64,
+    event_name: String,
+  }
+
+  impl HeadHookRegistration {
+    pub fn hook_id(&self) -> u64 {
+      self.hook_id
+    }
+
+    pub fn event_name(&self) -> &str {
+      &self.event_name
+    }
+
+    /// Unregisters the head hook on the host and removes its local callback.
+    pub fn unregister(self) -> Result<bool, String> {
+      let res = unregister_head_hook(self.hook_id);
+      off_head_hook(&self.event_name);
+      res
+    }
+  }
+
+  /// Handle returned by [`register_slot_provider_handler`] that unregisters both the host slot
+  /// provider and its local callback.
+  #[derive(Debug, PartialEq, Eq)]
+  pub struct SlotProviderRegistration {
+    pub slot_id: u64,
+    event_name: String,
+  }
+
+  impl SlotProviderRegistration {
+    pub fn slot_id(&self) -> u64 {
+      self.slot_id
+    }
+
+    pub fn event_name(&self) -> &str {
+      &self.event_name
+    }
+
+    /// Unregisters the slot provider on the host and removes its local callback.
+    pub fn unregister(self) -> Result<bool, String> {
+      let res = unregister_slot_provider(self.slot_id);
+      off_slot_provider(&self.event_name);
+      res
+    }
+  }
+
+  /// Binds a typed local callback for an SSR head hook (`guest.on-call("ssr", event_name, payload)`).
+  pub fn on_head_hook<F>(event_name: &str, mut handler: F)
+  where
+    F: FnMut(String, String) -> Result<Vec<HeadElement>, String> + Send + 'static,
+  {
+    register_typed_callback::<(String, String), Vec<HeadElement>, _>(SERVICE_SSR, event_name, move |(path, title)| handler(path, title));
+  }
+
+  /// Binds a typed local callback for a dynamic SSR slot provider (`guest.on-call("ssr", event_name, payload)`).
+  pub fn on_slot_provider<F>(event_name: &str, mut handler: F)
+  where
+    F: FnMut(String, Vec<u8>) -> Result<String, String> + Send + 'static,
+  {
+    register_typed_callback::<(String, Vec<u8>), String, _>(SERVICE_SSR, event_name, move |(slot_name, props)| handler(slot_name, props));
+  }
+
+  /// Removes a locally bound SSR head hook callback under `SERVICE_SSR`.
+  pub fn off_head_hook(event_name: &str) -> bool {
+    unregister_callback(SERVICE_SSR, event_name)
+  }
+
+  /// Removes a locally bound SSR dynamic slot provider callback under `SERVICE_SSR`.
+  pub fn off_slot_provider(event_name: &str) -> bool {
+    unregister_callback(SERVICE_SSR, event_name)
+  }
+
+  /// Registers an SSR head hook with the host and binds its typed local callback.
+  pub fn register_head_hook_handler<F>(event_name: impl Into<String>, priority: i32, handler: F) -> Result<HeadHookRegistration, String>
+  where
+    F: FnMut(String, String) -> Result<Vec<HeadElement>, String> + Send + 'static,
+  {
+    let event_name = event_name.into();
+    let hook_id = register_head_hook(event_name.clone(), priority)?;
+    on_head_hook(&event_name, handler);
+    Ok(HeadHookRegistration { hook_id, event_name })
+  }
+
+  /// Registers a dynamic SSR slot provider (`SlotProviderSource::Event`) with the host and binds
+  /// its typed local callback.
+  pub fn register_slot_provider_handler<F>(slot_name: impl Into<String>, event_name: impl Into<String>, priority: i32, handler: F) -> Result<SlotProviderRegistration, String>
+  where
+    F: FnMut(String, Vec<u8>) -> Result<String, String> + Send + 'static,
+  {
+    let event_name = event_name.into();
+    let slot_id = register_slot_provider(slot_name, SlotProviderSource::Event(event_name.clone()), priority)?;
+    on_slot_provider(&event_name, handler);
+    Ok(SlotProviderRegistration { slot_id, event_name })
+  }
 }
