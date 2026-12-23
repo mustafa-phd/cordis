@@ -18,7 +18,6 @@ rate-limit = ["forwarded"]
 ssr = ["dep:cordis-ssr"]
 
 [dependencies]
-blake3 = { workspace = true }
 bytes = { workspace = true }
 cordis-core = { path = "../cordis-core" }
 cordis-package-sdk = { workspace = true }

@@ -689,7 +689,7 @@ async fn echo_empty_body() {
 #[cfg(feature = "forwarded")]
 #[test]
 fn trust_proxy_matcher_cidr_edge_prefixes_and_ipv4_mapped_v6() {
-  use cordis_server::forwarded::TrustProxyConfig;
+  use cordis_server::forwarded::{IpRange, TrustProxyConfig};
   use std::net::IpAddr;
 
   let ip = |s: &str| s.parse::<IpAddr>().unwrap();
@@ -724,8 +724,62 @@ fn trust_proxy_matcher_cidr_edge_prefixes_and_ipv4_mapped_v6() {
   assert_eq!(all_v6.resolve_client_ip(ip("198.51.100.1"), Some("1.2.3.4")), ip("198.51.100.1"));
   assert_eq!(all_v6.resolve_client_ip(ip("::ffff:198.51.100.1"), Some("1.2.3.4")), ip("198.51.100.1"));
 
+  // IPv4-mapped IPv6 CIDR /104 maps to IPv4 /8
+  let mapped_104 = IpRange::parse("::ffff:10.0.0.0/104").expect("valid /104 mapped CIDR");
+  assert_eq!(mapped_104, IpRange::parse("10.0.0.0/8").unwrap());
+  assert!(mapped_104.contains(ip("10.1.2.3")));
+  assert!(mapped_104.contains(ip("::ffff:10.1.2.3")));
+  assert!(!mapped_104.contains(ip("11.0.0.1")));
+  assert!(!mapped_104.contains(ip("2001:db8::1")));
+  let mapped_104_matcher = TrustProxyConfig::Ranges(vec!["::ffff:10.0.0.0/104".into()]).compile();
+  assert_eq!(mapped_104_matcher.resolve_client_ip(ip("10.1.2.3"), Some("1.2.3.4")), ip("1.2.3.4"));
+  assert_eq!(mapped_104_matcher.resolve_client_ip(ip("::ffff:10.1.2.3"), Some("1.2.3.4")), ip("1.2.3.4"));
+  assert_eq!(mapped_104_matcher.resolve_client_ip(ip("11.0.0.1"), Some("1.2.3.4")), ip("11.0.0.1"));
+  assert_eq!(mapped_104_matcher.resolve_client_ip(ip("2001:db8::1"), Some("1.2.3.4")), ip("2001:db8::1"));
+
+  // IPv4-mapped IPv6 /128 and bare IPv4-mapped address map to IPv4 /32
+  let mapped_128 = IpRange::parse("::ffff:127.0.0.1/128").expect("valid /128 mapped CIDR");
+  let mapped_bare = IpRange::parse("::ffff:127.0.0.1").expect("valid bare mapped IP");
+  assert_eq!(mapped_128, IpRange::parse("127.0.0.1/32").unwrap());
+  assert_eq!(mapped_bare, mapped_128);
+  for range_str in ["::ffff:127.0.0.1/128", "::ffff:127.0.0.1"] {
+    let matcher = TrustProxyConfig::Ranges(vec![range_str.into()]).compile();
+    assert_eq!(matcher.resolve_client_ip(ip("127.0.0.1"), Some("1.2.3.4")), ip("1.2.3.4"));
+    assert_eq!(matcher.resolve_client_ip(ip("::ffff:127.0.0.1"), Some("1.2.3.4")), ip("1.2.3.4"));
+    assert_eq!(matcher.resolve_client_ip(ip("127.0.0.2"), Some("1.2.3.4")), ip("127.0.0.2"));
+  }
+
+  // IPv4-mapped IPv6 /96 maps to IPv4 0.0.0.0/0 (all IPv4 and IPv4-mapped, not native IPv6)
+  let mapped_96 = IpRange::parse("::ffff:0.0.0.0/96").expect("valid /96 mapped CIDR");
+  assert_eq!(mapped_96, IpRange::parse("0.0.0.0/0").unwrap());
+  assert!(mapped_96.contains(ip("198.51.100.1")));
+  assert!(mapped_96.contains(ip("::ffff:198.51.100.1")));
+  assert!(!mapped_96.contains(ip("2001:db8::1")));
+  let mapped_96_matcher = TrustProxyConfig::Ranges(vec!["::ffff:0.0.0.0/96".into()]).compile();
+  assert_eq!(mapped_96_matcher.resolve_client_ip(ip("198.51.100.1"), Some("2001:db8::99")), ip("2001:db8::99"));
+  assert_eq!(mapped_96_matcher.resolve_client_ip(ip("::ffff:198.51.100.1"), Some("2001:db8::99")), ip("2001:db8::99"));
+  assert_eq!(mapped_96_matcher.resolve_client_ip(ip("2001:db8::1"), Some("198.51.100.9")), ip("2001:db8::1"));
+
+  // IPv4-mapped IPv6 prefix < /96 masks to non-mapped IPv6 (::/8) and never trusts IPv4
+  let mapped_8 = IpRange::parse("::ffff:10.0.0.0/8").expect("valid /8 mapped CIDR");
+  assert_eq!(mapped_8, IpRange::parse("::/8").unwrap());
+  assert!(!mapped_8.contains(ip("10.0.0.1")));
+  assert!(!mapped_8.contains(ip("1.2.3.4")));
+  assert!(!mapped_8.contains(ip("::ffff:10.0.0.1")));
+  assert!(mapped_8.contains(ip("::1")));
+  assert!(mapped_8.contains(ip("00ff::1")));
+  assert!(!mapped_8.contains(ip("0100::1")));
+  let mapped_8_matcher = TrustProxyConfig::Ranges(vec!["::ffff:10.0.0.0/8".into()]).compile();
+  assert_eq!(mapped_8_matcher.resolve_client_ip(ip("10.0.0.1"), Some("198.51.100.9")), ip("10.0.0.1"));
+  assert_eq!(mapped_8_matcher.resolve_client_ip(ip("1.2.3.4"), Some("198.51.100.9")), ip("1.2.3.4"));
+  assert_eq!(mapped_8_matcher.resolve_client_ip(ip("::ffff:10.0.0.1"), Some("198.51.100.9")), ip("10.0.0.1"));
+  assert_eq!(mapped_8_matcher.resolve_client_ip(ip("::1"), Some("198.51.100.9")), ip("198.51.100.9"));
+  assert_eq!(mapped_8_matcher.resolve_client_ip(ip("00ff::1"), Some("198.51.100.9")), ip("198.51.100.9"));
+  assert_eq!(mapped_8_matcher.resolve_client_ip(ip("0100::1"), Some("198.51.100.9")), ip("0100::1"));
+
   // Invalid entries are silently ignored and empty range trusts nothing
-  let invalid = TrustProxyConfig::Ranges(vec!["not-an-ip".into(), "10.0.0.0/33".into(), "::1/129".into()]).compile();
+  assert_eq!(IpRange::parse("::ffff:10.0.0.0/129"), None);
+  let invalid = TrustProxyConfig::Ranges(vec!["not-an-ip".into(), "10.0.0.0/33".into(), "::1/129".into(), "::ffff:10.0.0.0/129".into()]).compile();
   assert_eq!(invalid.resolve_client_ip(ip("10.0.0.1"), Some("1.2.3.4")), ip("10.0.0.1"));
 }
 
