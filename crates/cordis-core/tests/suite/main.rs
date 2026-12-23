@@ -5,6 +5,7 @@ mod disposal_and_isolation;
 mod events_dispatch;
 mod events_scoped_and_concurrency;
 mod fiber_restart_and_deadline;
+mod persistent_context_and_sharding;
 mod plugins_and_hooks;
 mod primitives;
 mod provider_lifecycle;
