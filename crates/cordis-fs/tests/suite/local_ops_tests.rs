@@ -1486,3 +1486,50 @@ async fn local_fs_write_batched_multi_chunk_and_exclusive_error_cleanup() {
   assert_eq!(err.code, FsErrorCode::Unknown);
   assert!(!excl_path.exists(), "failed exclusive multi-chunk write must unlink partial file");
 }
+
+#[tokio::test]
+async fn local_fs_truncate_and_set_times() {
+  use cordis_fs::FileTimes;
+
+  let dir = TempDir::new("ops-unit-truncate-set-times");
+  let file_path = dir.path().join("sample.bin");
+  let sub_dir = dir.path().join("subdir");
+  std::fs::create_dir_all(&sub_dir).unwrap();
+  std::fs::write(&file_path, b"hello world!").unwrap();
+
+  let fs = Fs::new();
+  let _guard = fs.mount("file:", Arc::new(LocalFs::new())).unwrap();
+
+  let file_url = Url::from_file_path(&file_path).unwrap();
+  let dir_url = Url::from_directory_path(&sub_dir).unwrap();
+  let dir_no_slash = Url::from_file_path(&sub_dir).unwrap();
+  let missing_url = Url::from_file_path(dir.path().join("missing.bin")).unwrap();
+
+  // Shrink via Fs::truncate.
+  fs.truncate(&file_url, 5).await.unwrap();
+  assert_eq!(std::fs::read(&file_path).unwrap(), b"hello");
+
+  // Zero-extend via FileRef::truncate.
+  fs.file(&file_url).unwrap().truncate(9).await.unwrap();
+  assert_eq!(std::fs::read(&file_path).unwrap(), b"hello\0\0\0\0");
+
+  // Truncate to zero.
+  fs.truncate(&file_url, 0).await.unwrap();
+  assert_eq!(std::fs::read(&file_path).unwrap(), b"");
+
+  // Directory and missing path errors.
+  assert_eq!(fs.truncate(&dir_url, 0).await.unwrap_err().code, FsErrorCode::IsADirectory);
+  assert_eq!(fs.truncate(&dir_no_slash, 0).await.unwrap_err().code, FsErrorCode::IsADirectory);
+  assert_eq!(fs.truncate(&missing_url, 0).await.unwrap_err().code, FsErrorCode::NotFound);
+
+  // set_times positive timestamp observable via stat.
+  fs.set_times(&file_url, FileTimes { accessed_ms: Some(1_700_000_000_000), modified_ms: Some(1_700_000_123_000) }).await.unwrap();
+  assert_eq!(fs.stat(&file_url, StatOptions::default()).await.unwrap().mtime_ms, 1_700_000_123_000);
+
+  // set_times pre-epoch negative timestamp handled safely without panicking and observable via stat.
+  fs.file(&file_url).unwrap().set_times(FileTimes { accessed_ms: Some(-60_000), modified_ms: Some(-86_400_000) }).await.unwrap();
+  assert_eq!(fs.stat(&file_url, StatOptions::default()).await.unwrap().mtime_ms, -86_400_000);
+
+  // set_times with missing path returns NotFound.
+  assert_eq!(fs.set_times(&missing_url, FileTimes { accessed_ms: None, modified_ms: Some(1_000) }).await.unwrap_err().code, FsErrorCode::NotFound);
+}

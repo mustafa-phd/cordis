@@ -1,8 +1,8 @@
 //! Pure-Rust in-memory virtual filesystem provider for Cordis.
 
 use crate::{
-  BoxFuture, ByteStream, Capabilities, CompiledWatchFilter, ConditionalCapabilities, DirEntry, DirEntryStream, EntryType, FsError, FsErrorCode, FsProvider, FsResult, OpContext, RangeCapability,
-  ReadOptions, ReadResult, RealpathResult, Stats, SupportedOps, TransferOptions, WatchDisposer, WatchEvent, WatchEventKind, Watcher, WriteResult, bytes_stream,
+  BoxFuture, ByteStream, Capabilities, CompiledWatchFilter, ConditionalCapabilities, DirEntry, DirEntryStream, EntryType, FileTimes, FsError, FsErrorCode, FsProvider, FsResult, OpContext,
+  RangeCapability, ReadOptions, ReadResult, RealpathResult, Stats, SupportedOps, TransferOptions, WatchDisposer, WatchEvent, WatchEventKind, Watcher, WriteResult, bytes_stream,
   error::fserr,
   now_millis,
   path::{clamp_range, ensure_trailing_slash},
@@ -690,6 +690,58 @@ impl FsProvider for MemoryFs {
       st.roots.get_mut(&loc.root).unwrap().insert(segs.clone(), node);
       res?;
       let notes = if is_d { Vec::new() } else { notify(&mut st, &loc.root, &segs, &url, WatchEventKind::Modify) };
+      drop(st);
+      emit(notes);
+      Ok(())
+    })
+  }
+  fn truncate(&self, url: Url, len: u64, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+    Box::pin(async move {
+      let loc = locate(&url, self.quotas)?;
+      ensure(!loc.trail && !loc.segs.is_empty(), || is_dir(&url))?;
+      let new_len = usize::try_from(len).ok().filter(|&n| n <= self.quotas.max_file && isize::try_from(n).is_ok()).ok_or_else(|| err_c(FsErrorCode::Unknown, &url, "exceeds max_file_bytes"))?;
+      let notes = {
+        let mut st = write(&self.state);
+        let segs = st.resolve_segs(&loc, FOLLOW, self.quotas)?;
+        ensure(!segs.is_empty(), || is_dir(&url))?;
+        let prev_len = st.get(&loc.root, &segs).ok_or_else(|| nf(&url))?.file_bytes().ok_or_else(|| is_dir(&url))?.len();
+        let bd = new_len as isize - prev_len as isize;
+        check_quotas(&st, self.quotas, bd, 0, Some(new_len), &url)?;
+        let (now, ver) = (now_millis(), st.next_version());
+        let node = st.roots.get_mut(&loc.root).unwrap().get_mut(&segs).unwrap();
+        if let NodeKind::File(ref mut buf) = node.kind {
+          buf.resize(new_len, 0);
+        }
+        (node.mtime, node.version) = (now, ver);
+        apply_delta(&mut st, &self.budget, bd, 0);
+        let ev_url = if segs == loc.segs { url.clone() } else { segs_to_url(&loc.root, &segs, false).unwrap_or_else(|_| url.clone()) };
+        notify(&mut st, &loc.root, &segs, &ev_url, WatchEventKind::Modify)
+      };
+      emit(notes);
+      Ok(())
+    })
+  }
+  fn set_times(&self, url: Url, times: FileTimes, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+    Box::pin(async move {
+      let (loc, mut st) = (locate(&url, self.quotas)?, write(&self.state));
+      let segs = st.resolve_segs(&loc, FOLLOW, self.quotas)?;
+      let mut node = st.roots.get_mut(&loc.root).and_then(|t| t.remove(&segs)).ok_or_else(|| nf(&url))?;
+      let is_d = node.is_dir();
+      let res = if loc.trail && !is_d {
+        Err(not_dir(&url))
+      } else {
+        if let Some(m) = times.modified_ms {
+          node.mtime = m;
+        }
+        if node.is_file() {
+          node.version = st.next_version();
+        }
+        Ok(())
+      };
+      st.roots.get_mut(&loc.root).unwrap().insert(segs.clone(), node);
+      res?;
+      let ev_url = if segs == loc.segs { url.clone() } else { segs_to_url(&loc.root, &segs, false).unwrap_or_else(|_| url.clone()) };
+      let notes = if is_d { Vec::new() } else { notify(&mut st, &loc.root, &segs, &ev_url, WatchEventKind::Modify) };
       drop(st);
       emit(notes);
       Ok(())

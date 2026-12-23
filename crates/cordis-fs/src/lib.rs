@@ -7,8 +7,8 @@ pub mod local;
 pub mod memory;
 
 pub use entry::{
-  DirEntry, EntryType, MkdirOptions, ReadOptions, ReaddirEntry, RealpathResult, RemoveOptions, ResolveAndStatResult, StatOptions, Stats, TransferOptions, VersionedText, WalkEntry, WalkOptions,
-  WriteOptions, WriteResult, now_millis,
+  DirEntry, EntryType, FileTimes, MkdirOptions, ReadOptions, ReaddirEntry, RealpathResult, RemoveOptions, ResolveAndStatResult, StatOptions, Stats, TransferOptions, VersionedText, WalkEntry,
+  WalkOptions, WriteOptions, WriteResult, now_millis,
 };
 pub use error::{FsError, FsErrorCode, FsResult};
 pub use filter::{CompiledWatchFilter, FilterPredicate, WatchFilter, create_filter};

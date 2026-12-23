@@ -124,6 +124,11 @@ pub mod entry {
     pub dev: Option<u64>,
     pub version: Option<String>,
   }
+  #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+  pub struct FileTimes {
+    pub accessed_ms: Option<i64>,
+    pub modified_ms: Option<i64>,
+  }
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
   pub struct DirEntry {
     pub name: String,
@@ -588,7 +593,7 @@ pub mod write {
 
 pub mod provider {
   use super::{
-    entry::{DirEntry, ReadOptions, RealpathResult, ResolveAndStatResult, StatOptions, Stats, TransferOptions, WriteResult},
+    entry::{DirEntry, FileTimes, ReadOptions, RealpathResult, ResolveAndStatResult, StatOptions, Stats, TransferOptions, WriteResult},
     error::{FsError, FsResult},
     intercept::FsPolicy,
     path::{append_encoded_segments, is_trailing_dir, split_parent_leaf},
@@ -696,6 +701,10 @@ pub mod provider {
     pub symlink: bool,
     #[serde(default)]
     pub read_link: bool,
+    #[serde(default)]
+    pub truncate: bool,
+    #[serde(default)]
+    pub set_times: bool,
   }
   impl SupportedOps {
     pub const ALL: Self = Self {
@@ -712,6 +721,8 @@ pub mod provider {
       copy: true,
       symlink: true,
       read_link: true,
+      truncate: true,
+      set_times: true,
     };
     pub const WITHOUT_SYMLINKS: Self = Self { realpath: false, symlink: false, read_link: false, ..Self::ALL };
   }
@@ -761,6 +772,12 @@ pub mod provider {
     fn read_link(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<String>> {
       unsup(url, "read_link")
     }
+    fn truncate(&self, url: Url, _len: u64, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+      unsup(url, "truncate")
+    }
+    fn set_times(&self, url: Url, _times: FileTimes, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+      unsup(url, "set_times")
+    }
     fn resolve_and_stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
       let ctx = ctx.clone();
       Box::pin(async move {
@@ -796,7 +813,7 @@ pub mod provider {
 pub mod ref_ {
   use super::{
     Fs, decode_utf8_strip_bom,
-    entry::{VersionedText, WriteOptions, WriteResult},
+    entry::{FileTimes, VersionedText, WriteOptions, WriteResult},
     error::{FsError, FsResult},
     path::percent_decode_segment,
     provider::{ByteStream, collect_stream},
@@ -878,6 +895,13 @@ pub mod ref_ {
     }
     pub async fn set_permissions(&self, mode: u32) -> FsResult<()> {
       self.fs.set_permissions(self.url.clone(), mode).await
+    }
+    pub async fn truncate(&self, len: u64) -> FsResult<()> {
+      self.reject_slice("truncate")?;
+      self.fs.truncate(self.url.clone(), len).await
+    }
+    pub async fn set_times(&self, times: FileTimes) -> FsResult<()> {
+      self.fs.set_times(self.url.clone(), times).await
     }
   }
   impl fmt::Debug for FileRef {
@@ -1964,7 +1988,7 @@ pub mod filter {
   }
 }
 
-use entry::{EntryType, MkdirOptions, ReadOptions, ReaddirEntry, RemoveOptions, ResolveAndStatResult, StatOptions, Stats, VersionedText, WalkEntry, WalkOptions, WriteOptions, WriteResult};
+use entry::{EntryType, FileTimes, MkdirOptions, ReadOptions, ReaddirEntry, RemoveOptions, ResolveAndStatResult, StatOptions, Stats, VersionedText, WalkEntry, WalkOptions, WriteOptions, WriteResult};
 use error::{FsError, FsErrorCode, FsResult, fserr};
 use glob::GlobMatcher;
 use intercept::{FsIntercept, FsPermissionSet, FsPolicy};
@@ -2512,6 +2536,16 @@ impl Fs {
     let u = self.resolve(p)?;
     let (m, c, ctx) = self.prep_confined(&u, FsPermissionSet::WRITE, |o| o.set_permissions, "set_permissions", true).await?;
     m.provider.set_permissions(c, mode, &ctx).await.map_err(|e| self.redact_policy_err(e, &u, FsPermissionSet::WRITE, "set_permissions"))
+  }
+  pub async fn truncate(&self, p: impl Into<PathInput>, len: u64) -> FsResult<()> {
+    let u = self.resolve(p)?;
+    let (m, c, ctx) = self.prep_confined(&u, FsPermissionSet::WRITE, |o| o.truncate, "truncate", true).await?;
+    m.provider.truncate(c, len, &ctx).await.map_err(|e| self.redact_policy_err(e, &u, FsPermissionSet::WRITE, "truncate"))
+  }
+  pub async fn set_times(&self, p: impl Into<PathInput>, times: FileTimes) -> FsResult<()> {
+    let u = self.resolve(p)?;
+    let (m, c, ctx) = self.prep_confined(&u, FsPermissionSet::WRITE, |o| o.set_times, "set_times", true).await?;
+    m.provider.set_times(c, times, &ctx).await.map_err(|e| self.redact_policy_err(e, &u, FsPermissionSet::WRITE, "set_times"))
   }
   pub async fn mkdir(&self, p: impl Into<PathInput>, opts: MkdirOptions) -> FsResult<()> {
     let u = self.resolve(p)?;

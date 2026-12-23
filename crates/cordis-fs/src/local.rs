@@ -209,8 +209,8 @@ mod imp {
     watcher::watch_path,
   };
   use crate::{
-    BoxFuture, ByteStream, Capabilities, ConditionalCapabilities, DirEntry, DirEntryStream, EntryType, FsError, FsErrorCode, FsProvider, FsResult, OpContext, RangeCapability, ReadOptions, ReadResult,
-    RealpathResult, ResolveAndStatResult, Stats, SupportedOps, TransferOptions, WatchDisposer, Watcher, WriteResult, error::fserr, path::ensure_trailing_slash,
+    BoxFuture, ByteStream, Capabilities, ConditionalCapabilities, DirEntry, DirEntryStream, EntryType, FileTimes, FsError, FsErrorCode, FsProvider, FsResult, OpContext, RangeCapability, ReadOptions,
+    ReadResult, RealpathResult, ResolveAndStatResult, Stats, SupportedOps, TransferOptions, WatchDisposer, Watcher, WriteResult, error::fserr, path::ensure_trailing_slash,
   };
   #[cfg(unix)]
   use cap_std::fs::MetadataExt as CapMetadataExt;
@@ -777,6 +777,46 @@ mod imp {
         }
       })?
       .map_err(|e| target.map_err(e, url, Op::Mut))
+  }
+  fn ms_to_system_time(ms: i64, url: &Url) -> FsResult<SystemTime> {
+    let dur = std::time::Duration::from_millis(ms.unsigned_abs());
+    let t = if ms >= 0 { UNIX_EPOCH.checked_add(dur) } else { UNIX_EPOCH.checked_sub(dur) };
+    t.ok_or_else(|| fserr(FsErrorCode::InvalidPath, url, format!("timestamp out of range: {ms}")))
+  }
+  fn truncate_sync(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, len: u64, url: &Url) -> FsResult<()> {
+    let (file, _) = open_local(path, root, cache, url, Op::Mut, SafeOpenOptions { write: true, ..Default::default() }, None)?;
+    file.set_len(len).map_err(|e| io_err(e, url, Op::Mut))
+  }
+  fn set_times_sync(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, times: FileTimes, trail: bool, url: &Url) -> FsResult<()> {
+    let mut std_times = std::fs::FileTimes::new();
+    if let Some(a) = times.accessed_ms {
+      std_times = std_times.set_accessed(ms_to_system_time(a, url)?);
+    }
+    if let Some(m) = times.modified_ms {
+      std_times = std_times.set_modified(ms_to_system_time(m, url)?);
+    }
+    let mut target = LocalTarget::open(path, root, cache, url, Op::Mut, false, false)?;
+    if trail {
+      let st = target.retry_io(true, true, url, false, |t| t.stat_raw(true))?.map_err(|e| target.map_err(e, url, Op::Mut))?;
+      if st.entry_type != EntryType::Directory {
+        return Err(fserr(FsErrorCode::NotADirectory, url, "expected dir"));
+      }
+    }
+    let spec = if cfg!(windows) { SafeOpenOptions { write: true, ..Default::default() } } else { SafeOpenOptions::read_only() };
+    let cap_o = spec.to_cap_options(false);
+    let file = target
+      .retry_io(true, trail, url, false, |t| match t {
+        LocalTarget::Confined { handle, rel, .. } => handle.open_with(rel, &cap_o).map(cap_std::fs::File::into_std),
+        LocalTarget::Ambient(p) => {
+          let mut o = std::fs::OpenOptions::new();
+          o.read(spec.read).write(spec.write);
+          #[cfg(unix)]
+          o.custom_flags(libc::O_NONBLOCK);
+          o.open(p)
+        }
+      })?
+      .map_err(|e| target.map_err(e, url, Op::Mut))?;
+    file.set_times(std_times).map_err(|e| target.map_err(e, url, Op::Mut))
   }
   fn unlink_if_inode(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, dev_ino: (u64, u64), url: &Url) {
     let Ok(target) = LocalTarget::open(path, root, cache, url, Op::DirMut, true, false) else {
@@ -1595,6 +1635,14 @@ mod imp {
     fn set_permissions(&self, url: Url, mode: u32, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
       let r = Arc::clone(&self.roots);
       run_entry(url, ctx, false, move |e, t, ctx, u| set_perms_sync(&e, ctx.primary_root(), Some(&r), mode, t, &u))
+    }
+    fn truncate(&self, url: Url, len: u64, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+      let r = Arc::clone(&self.roots);
+      run_entry(url, ctx, true, move |e, _, ctx, u| truncate_sync(&e, ctx.primary_root(), Some(&r), len, &u))
+    }
+    fn set_times(&self, url: Url, times: FileTimes, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+      let r = Arc::clone(&self.roots);
+      run_entry(url, ctx, false, move |e, t, ctx, u| set_times_sync(&e, ctx.primary_root(), Some(&r), times, t, &u))
     }
     fn copy(&self, src: Url, dest: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<u64>> {
       let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
