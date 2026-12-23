@@ -1366,3 +1366,85 @@ async fn memory_policy_exclusive_write_rejects_dangling_and_existing_leaf_symlin
   assert_eq!(err.code, FsErrorCode::InterceptDenied);
   assert_eq!(base.stat("memory:///outside/new.txt", StatOptions::default()).await.unwrap_err().code, FsErrorCode::NotFound);
 }
+
+#[tokio::test]
+async fn memory_truncate_and_set_times_quotas_watch_and_policy() {
+  use cordis_fs::{FileTimes, FsIntercept, FsPermissionSet, MkdirOptions};
+
+  let mem = Arc::new(MemoryFs::new().with_max_file_bytes(16).with_max_total_bytes(24));
+  let base = Fs::new();
+  base.mount("memory:", mem).unwrap().detach();
+
+  base.mkdir("memory:///dir", MkdirOptions::default()).await.unwrap();
+  base.write_file("memory:///dir/a.txt", b"hello world".to_vec(), WriteOptions::default()).await.unwrap();
+  base.write_file("memory:///dir/b.txt", b"12345678".to_vec(), WriteOptions::default()).await.unwrap();
+
+  let events = Arc::new(Mutex::new(Vec::<WatchEvent>::new()));
+  let ev_cb = Arc::clone(&events);
+  let watcher = base.watch("memory:///dir", WatchOptions::default()).unwrap();
+  let _unsub = watcher.on_event(move |ev| lock(&ev_cb).push(ev));
+
+  let s0 = base.stat("memory:///dir/a.txt", StatOptions::default()).await.unwrap();
+
+  // Shrink via Fs::truncate.
+  base.truncate("memory:///dir/a.txt", 5).await.unwrap();
+  assert_eq!(base.read_bytes("memory:///dir/a.txt", None).await.unwrap(), b"hello");
+  let s1 = base.stat("memory:///dir/a.txt", StatOptions::default()).await.unwrap();
+  assert_eq!(s1.size, 5);
+  assert_ne!(s1.version, s0.version);
+
+  // Zero-extend via FileRef::truncate.
+  base.file("memory:///dir/a.txt").unwrap().truncate(8).await.unwrap();
+  assert_eq!(base.read_bytes("memory:///dir/a.txt", None).await.unwrap(), b"hello\0\0\0");
+  let s2 = base.stat("memory:///dir/a.txt", StatOptions::default()).await.unwrap();
+  assert_eq!(s2.size, 8);
+  assert_ne!(s2.version, s1.version);
+
+  // Quota enforcement: max_file_bytes (16) and max_total_bytes (24; b.txt uses 8, so a.txt can grow up to 16, not 17).
+  assert_eq!(base.truncate("memory:///dir/a.txt", 17).await.unwrap_err().code, FsErrorCode::Unknown);
+  base.truncate("memory:///dir/a.txt", 16).await.unwrap();
+  assert_eq!(base.stat("memory:///dir/a.txt", StatOptions::default()).await.unwrap().size, 16);
+  // Now total_bytes == 24; growing b.txt by 1 byte must fail max_total_bytes.
+  assert_eq!(base.truncate("memory:///dir/b.txt", 9).await.unwrap_err().code, FsErrorCode::Unknown);
+  // Shrinking a.txt to 0 frees budget so b.txt can grow to 16.
+  base.truncate("memory:///dir/a.txt", 0).await.unwrap();
+  assert_eq!(base.read_bytes("memory:///dir/a.txt", None).await.unwrap(), b"");
+  base.truncate("memory:///dir/b.txt", 16).await.unwrap();
+  assert_eq!(base.stat("memory:///dir/b.txt", StatOptions::default()).await.unwrap().size, 16);
+
+  // Errors: IsADirectory on directory & trailing slash, NotFound on missing path.
+  assert_eq!(base.truncate("memory:///dir", 0).await.unwrap_err().code, FsErrorCode::IsADirectory);
+  assert_eq!(base.truncate("memory:///dir/", 0).await.unwrap_err().code, FsErrorCode::IsADirectory);
+  assert_eq!(base.truncate("memory:///dir/missing.txt", 0).await.unwrap_err().code, FsErrorCode::NotFound);
+
+  // set_times updates mtime_ms (positive and pre-epoch negative) and bumps version.
+  let before_times = base.stat("memory:///dir/a.txt", StatOptions::default()).await.unwrap();
+  base.set_times("memory:///dir/a.txt", FileTimes { accessed_ms: Some(1_700_000_000_000), modified_ms: Some(1_700_000_123_456) }).await.unwrap();
+  let after_pos = base.stat("memory:///dir/a.txt", StatOptions::default()).await.unwrap();
+  assert_eq!(after_pos.mtime_ms, 1_700_000_123_456);
+  assert_ne!(after_pos.version, before_times.version);
+
+  base.file("memory:///dir/a.txt").unwrap().set_times(FileTimes { accessed_ms: Some(-5_000), modified_ms: Some(-86_400_500) }).await.unwrap();
+  let after_neg = base.stat("memory:///dir/a.txt", StatOptions::default()).await.unwrap();
+  assert_eq!(after_neg.mtime_ms, -86_400_500);
+  assert_ne!(after_neg.version, after_pos.version);
+
+  // modified_ms: None preserves existing mtime_ms.
+  base.set_times("memory:///dir/a.txt", FileTimes { accessed_ms: Some(1234), modified_ms: None }).await.unwrap();
+  assert_eq!(base.stat("memory:///dir/a.txt", StatOptions::default()).await.unwrap().mtime_ms, -86_400_500);
+
+  // set_times on missing path fails with NotFound.
+  assert_eq!(base.set_times("memory:///dir/missing.txt", FileTimes::default()).await.unwrap_err().code, FsErrorCode::NotFound);
+
+  // Watch events: all successful file truncate & set_times calls emitted Modify.
+  {
+    let seen = lock(&events);
+    assert!(seen.len() >= 7, "expected Modify watch events for truncate and set_times, got {seen:?}");
+    assert!(seen.iter().all(|e| e.kind == WatchEventKind::Modify));
+  }
+
+  // Policy enforcement: read-only policy denies truncate & set_times.
+  let ro = base.with_intercept(FsIntercept::allow("memory:///dir/", FsPermissionSet::READ)).unwrap();
+  assert_eq!(ro.truncate("memory:///dir/a.txt", 0).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(ro.set_times("memory:///dir/a.txt", FileTimes { accessed_ms: None, modified_ms: Some(1000) }).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+}

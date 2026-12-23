@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cordis_core::lock::lock;
-use cordis_fs::entry::{MkdirOptions, RemoveOptions, StatOptions, WriteOptions};
+use cordis_fs::entry::{FileTimes, MkdirOptions, RemoveOptions, StatOptions, WriteOptions};
 use cordis_fs::error::{FsError, FsErrorCode};
 use cordis_fs::fs::Fs;
 use cordis_fs::intercept::{FsIntercept, FsPermissionSet};
@@ -46,6 +46,12 @@ async fn unsupported_returning_ops_report_exact_error() {
 
   let err = fs.watch("mock:///a", WatchOptions::default()).err().unwrap();
   assert_not_supported(err, "mock:///a", "mock:", "watch");
+
+  let err = fs.truncate("mock:///a", 0).await.unwrap_err();
+  assert_not_supported(err, "mock:///a", "mock:", "truncate");
+
+  let err = fs.set_times("mock:///a", FileTimes::default()).await.unwrap_err();
+  assert_not_supported(err, "mock:///a", "mock:", "set_times");
 }
 
 #[test]
@@ -327,6 +333,11 @@ fn supported_ops_postcard_roundtrip() {
     let decoded: SupportedOps = postcard::from_bytes(&encoded).unwrap();
     assert_eq!(decoded, ops);
   }
+  for times in [FileTimes::default(), FileTimes { accessed_ms: Some(1_700_000_000_000), modified_ms: Some(-86_400_500) }] {
+    let encoded = postcard::to_allocvec(&times).unwrap();
+    let decoded: FileTimes = postcard::from_bytes(&encoded).unwrap();
+    assert_eq!(decoded, times);
+  }
 }
 
 #[tokio::test]
@@ -340,7 +351,9 @@ async fn custom_provider_defaults_compile_and_return_not_supported() {
   assert_eq!(minimal.set_permissions(url.clone(), 0o644, &ctx).await.unwrap_err().code, FsErrorCode::NotSupported);
   assert_eq!(minimal.copy(url.clone(), Url::parse("custom:///copy.txt").unwrap(), &ctx).await.unwrap_err().code, FsErrorCode::NotSupported);
   assert_eq!(minimal.symlink("target".to_owned(), url.clone(), &ctx).await.unwrap_err().code, FsErrorCode::NotSupported);
-  assert_eq!(minimal.read_link(url, &ctx).await.unwrap_err().code, FsErrorCode::NotSupported);
+  assert_eq!(minimal.read_link(url.clone(), &ctx).await.unwrap_err().code, FsErrorCode::NotSupported);
+  assert_eq!(minimal.truncate(url.clone(), 10, &ctx).await.unwrap_err().code, FsErrorCode::NotSupported);
+  assert_eq!(minimal.set_times(url, FileTimes::default(), &ctx).await.unwrap_err().code, FsErrorCode::NotSupported);
 
   let fs = Fs::new();
   let _g1 = fs.mount("custom:", Arc::new(MinimalProvider)).unwrap();
@@ -349,6 +362,9 @@ async fn custom_provider_defaults_compile_and_return_not_supported() {
   assert_eq!(fs.set_permissions("custom:///a.txt", 0o644).await.unwrap_err().code, FsErrorCode::NotSupported);
   assert_eq!(fs.symlink("target", "custom:///link").await.unwrap_err().code, FsErrorCode::NotSupported);
   assert_eq!(fs.read_link("custom:///link").await.unwrap_err().code, FsErrorCode::NotSupported);
+  assert_eq!(fs.truncate("custom:///a.txt", 0).await.unwrap_err().code, FsErrorCode::NotSupported);
+  assert_eq!(fs.set_times("custom:///a.txt", FileTimes::default()).await.unwrap_err().code, FsErrorCode::NotSupported);
+  assert_eq!(fs.file("custom:///a.txt").unwrap().slice(Some(0), Some(1)).truncate(0).await.unwrap_err().code, FsErrorCode::InvalidPath);
 
   // Partial provider: set_permissions succeeds, mkdir fails fast at mount routing.
   fs.set_permissions("partial:///a.txt", 0o644).await.unwrap();

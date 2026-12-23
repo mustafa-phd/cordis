@@ -1960,3 +1960,59 @@ async fn local_scheme_policy_exclusive_write_rejects_dangling_and_existing_leaf_
   fs.write_file(file_url(&live_link), b"updated".to_vec(), WriteOptions::default()).await.unwrap();
   assert_eq!(std::fs::read(&existing).unwrap(), b"updated");
 }
+
+#[tokio::test]
+async fn local_confined_truncate_and_set_times_deny_escapes_and_redact_errors() {
+  use cordis_fs::FileTimes;
+
+  let base = TempDir::new("confined-truncate-set-times");
+  let inside = base.path().join("inside");
+  let outside = base.path().join("outside");
+  std::fs::create_dir_all(&inside).unwrap();
+  std::fs::create_dir_all(&outside).unwrap();
+
+  let in_file = inside.join("in.txt");
+  let out_file = outside.join("secret.txt");
+  std::fs::write(&in_file, b"inside-data").unwrap();
+  std::fs::write(&out_file, b"outside-secret").unwrap();
+
+  let escape_link = inside.join("escape.txt");
+  symlink(&out_file, &escape_link).unwrap();
+  let in_link = inside.join("in_link.txt");
+  symlink("in.txt", &in_link).unwrap();
+
+  let root_fs = Fs::new();
+  let _guard = root_fs.mount("file:", Arc::new(LocalFs::new())).unwrap();
+  let confined = root_fs.with_intercept(FsIntercept::allow(dir_url(&inside).as_str(), FsPermissionSet::ALL)).unwrap();
+  let read_only = root_fs.with_intercept(FsIntercept::allow(dir_url(&inside).as_str(), FsPermissionSet::READ)).unwrap();
+
+  // In-root operations (direct and via in-root symlink) succeed.
+  confined.truncate(file_url(&in_link), 6).await.unwrap();
+  assert_eq!(std::fs::read(&in_file).unwrap(), b"inside");
+  confined.set_times(file_url(&in_link), FileTimes { accessed_ms: Some(1_700_000_000_000), modified_ms: Some(1_700_000_555_000) }).await.unwrap();
+  assert_eq!(confined.stat(file_url(&in_file), StatOptions::default()).await.unwrap().mtime_ms, 1_700_000_555_000);
+
+  // Out-of-root direct calls are denied with InterceptDenied.
+  let out_url = file_url(&out_file);
+  assert_eq!(confined.truncate(&out_url, 0).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(confined.set_times(&out_url, FileTimes { accessed_ms: None, modified_ms: Some(1000) }).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+
+  // Symlink escape calls are denied with InterceptDenied and redacted (do not leak outside path).
+  let esc_url = file_url(&escape_link);
+  let trunc_err = confined.truncate(&esc_url, 0).await.unwrap_err();
+  assert_eq!(trunc_err.code, FsErrorCode::InterceptDenied);
+  assert!(!trunc_err.message.contains("outside"), "error message must not leak outside path: {}", trunc_err.message);
+  assert_eq!(trunc_err.url().map(Url::as_str), Some(esc_url.as_str()));
+
+  let times_err = confined.set_times(&esc_url, FileTimes { accessed_ms: None, modified_ms: Some(1000) }).await.unwrap_err();
+  assert_eq!(times_err.code, FsErrorCode::InterceptDenied);
+  assert!(!times_err.message.contains("outside"), "error message must not leak outside path: {}", times_err.message);
+  assert_eq!(times_err.url().map(Url::as_str), Some(esc_url.as_str()));
+
+  // Read-only policy denies truncate and set_times.
+  assert_eq!(read_only.truncate(file_url(&in_file), 0).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(read_only.set_times(file_url(&in_file), FileTimes { accessed_ms: None, modified_ms: Some(1000) }).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+
+  // Outside file remains completely untouched.
+  assert_eq!(std::fs::read(&out_file).unwrap(), b"outside-secret");
+}
