@@ -76,10 +76,7 @@ async fn default_loader_into_component_denies_all_five_bridges_with_loader_build
         .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
 
     // 1. Outbound HTTP denied by default on `into_component`.
-    let http_wasm = common::build_service_calling_plugin_wasm(SERVICE_HTTP, "request", None);
-    let http_compiled = loader.compile_bytes("default-http", &http_wasm).unwrap();
-    let http_comp = loader.into_component(http_compiled, Inject::from([SERVICE_HTTP]));
-    let http_cfg = WasmPluginConfig::from_value(&HttpRpcRequest {
+    let http_payload = encode_postcard(&HttpRpcRequest {
         method: "GET".to_owned(),
         url: "https://api.example.com/data".to_owned(),
         headers: vec![],
@@ -87,7 +84,15 @@ async fn default_loader_into_component_denies_all_five_bridges_with_loader_build
         timeout_ms: None,
     })
     .unwrap();
-    let reason = run_expect_failed(&ctx, http_comp, http_cfg).await;
+    let http_wasm = common::build_service_calling_plugin_wasm_with_payload(
+        SERVICE_HTTP,
+        "request",
+        &http_payload,
+        None,
+    );
+    let http_compiled = loader.compile_bytes("default-http", &http_wasm).unwrap();
+    let http_comp = loader.into_component(http_compiled, Inject::from([SERVICE_HTTP]));
+    let reason = run_expect_failed(&ctx, http_comp, WasmPluginConfig::empty()).await;
     assert!(
         reason.contains("capability denied")
             && reason.contains("WasmPluginLoader::with_allowed_outbound_hosts")
@@ -96,15 +101,20 @@ async fn default_loader_into_component_denies_all_five_bridges_with_loader_build
     );
 
     // 2. Env denied by default on `into_component_with_observer`.
-    let env_wasm = common::build_service_calling_plugin_wasm(SERVICE_ENV, "get", None);
-    let env_compiled = loader.compile_bytes("default-env", &env_wasm).unwrap();
-    let env_comp =
-        loader.into_component_with_observer(env_compiled, Inject::from([SERVICE_ENV]), None);
-    let env_cfg = WasmPluginConfig::from_value(&EnvGetRequest {
+    let env_payload = encode_postcard(&EnvGetRequest {
         key: "PUBLIC_KEY".to_owned(),
     })
     .unwrap();
-    let reason = run_expect_failed(&ctx, env_comp, env_cfg).await;
+    let env_wasm = common::build_service_calling_plugin_wasm_with_payload(
+        SERVICE_ENV,
+        "get",
+        &env_payload,
+        None,
+    );
+    let env_compiled = loader.compile_bytes("default-env", &env_wasm).unwrap();
+    let env_comp =
+        loader.into_component_with_observer(env_compiled, Inject::from([SERVICE_ENV]), None);
+    let reason = run_expect_failed(&ctx, env_comp, WasmPluginConfig::empty()).await;
     assert!(
         reason.contains("capability denied")
             && reason.contains("WasmPluginLoader::with_allowed_env")
@@ -113,15 +123,20 @@ async fn default_loader_into_component_denies_all_five_bridges_with_loader_build
     );
 
     // 3. KV store denied by default on `into_component`.
-    let kv_wasm = common::build_service_calling_plugin_wasm(SERVICE_KV, "get", None);
-    let kv_compiled = loader.compile_bytes("default-kv", &kv_wasm).unwrap();
-    let kv_comp = loader.into_component(kv_compiled, Inject::from([SERVICE_KV]));
-    let kv_cfg = WasmPluginConfig::from_value(&KvGetRequest {
+    let kv_payload = encode_postcard(&KvGetRequest {
         store: "app-cache".to_owned(),
         key: "k1".to_owned(),
     })
     .unwrap();
-    let reason = run_expect_failed(&ctx, kv_comp, kv_cfg).await;
+    let kv_wasm = common::build_service_calling_plugin_wasm_with_payload(
+        SERVICE_KV,
+        "get",
+        &kv_payload,
+        None,
+    );
+    let kv_compiled = loader.compile_bytes("default-kv", &kv_wasm).unwrap();
+    let kv_comp = loader.into_component(kv_compiled, Inject::from([SERVICE_KV]));
+    let reason = run_expect_failed(&ctx, kv_comp, WasmPluginConfig::empty()).await;
     assert!(
         reason.contains("capability denied")
             && reason.contains("WasmPluginLoader::with_allowed_kv_stores")
@@ -130,14 +145,19 @@ async fn default_loader_into_component_denies_all_five_bridges_with_loader_build
     );
 
     // 4. Variables denied by default on `into_component`.
-    let var_wasm = common::build_service_calling_plugin_wasm(SERVICE_VARIABLES, "get", None);
-    let var_compiled = loader.compile_bytes("default-var", &var_wasm).unwrap();
-    let var_comp = loader.into_component(var_compiled, Inject::from([SERVICE_VARIABLES]));
-    let var_cfg = WasmPluginConfig::from_value(&VariableGetRequest {
+    let var_payload = encode_postcard(&VariableGetRequest {
         key: "region".to_owned(),
     })
     .unwrap();
-    let reason = run_expect_failed(&ctx, var_comp, var_cfg).await;
+    let var_wasm = common::build_service_calling_plugin_wasm_with_payload(
+        SERVICE_VARIABLES,
+        "get",
+        &var_payload,
+        None,
+    );
+    let var_compiled = loader.compile_bytes("default-var", &var_wasm).unwrap();
+    let var_comp = loader.into_component(var_compiled, Inject::from([SERVICE_VARIABLES]));
+    let reason = run_expect_failed(&ctx, var_comp, WasmPluginConfig::empty()).await;
     assert!(
         reason.contains("capability denied")
             && reason.contains("WasmPluginLoader::with_allowed_variables")
@@ -212,15 +232,7 @@ async fn loader_builders_grant_only_configured_targets_and_manifest_ignores_load
         .with_allowed_events(["topic:allowed"]);
 
     // 1. HTTP: allowed host succeeds, other host fails with Loader hint.
-    let http_wasm = common::build_service_calling_plugin_wasm(SERVICE_HTTP, "request", None);
-    let http_compiled = loader.compile_bytes("cfg-http", &http_wasm).unwrap();
-    let http_obs = WasmPluginObserver::new();
-    let http_comp = loader.into_component_with_observer(
-        http_compiled.clone(),
-        Inject::from([SERVICE_HTTP]),
-        Some(http_obs.clone()),
-    );
-    let ok_http_cfg = WasmPluginConfig::from_value(&HttpRpcRequest {
+    let ok_http_payload = encode_postcard(&HttpRpcRequest {
         method: "GET".to_owned(),
         url: "https://api.example.com/ok".to_owned(),
         headers: vec![],
@@ -228,9 +240,26 @@ async fn loader_builders_grant_only_configured_targets_and_manifest_ignores_load
         timeout_ms: None,
     })
     .unwrap();
+    let http_wasm = common::build_service_calling_plugin_wasm_with_payload(
+        SERVICE_HTTP,
+        "request",
+        &ok_http_payload,
+        None,
+    );
+    let http_compiled = loader.compile_bytes("cfg-http", &http_wasm).unwrap();
+    let http_obs = WasmPluginObserver::new();
+    let http_comp = loader.into_component_with_observer(
+        http_compiled,
+        Inject::from([SERVICE_HTTP]),
+        Some(http_obs.clone()),
+    );
     let f = ctx
         .components()
-        .use_component_with(http_comp, Arc::new(ok_http_cfg), FiberOptions::default())
+        .use_component_with(
+            http_comp,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
         .unwrap();
     assert_eq!(f.settle().await, FiberSnapshot::Active);
     let resp: HttpRpcResponse = http_obs
@@ -241,8 +270,7 @@ async fn loader_builders_grant_only_configured_targets_and_manifest_ignores_load
     assert_eq!(resp.body, b"ok:https://api.example.com/ok");
     f.dispose().await.unwrap();
 
-    let denied_http_comp = loader.into_component(http_compiled, Inject::from([SERVICE_HTTP]));
-    let bad_http_cfg = WasmPluginConfig::from_value(&HttpRpcRequest {
+    let bad_http_payload = encode_postcard(&HttpRpcRequest {
         method: "GET".to_owned(),
         url: "https://other.example.com/nope".to_owned(),
         headers: vec![],
@@ -250,7 +278,17 @@ async fn loader_builders_grant_only_configured_targets_and_manifest_ignores_load
         timeout_ms: None,
     })
     .unwrap();
-    let reason = run_expect_failed(&ctx, denied_http_comp, bad_http_cfg).await;
+    let bad_http_wasm = common::build_service_calling_plugin_wasm_with_payload(
+        SERVICE_HTTP,
+        "request",
+        &bad_http_payload,
+        None,
+    );
+    let bad_http_compiled = loader
+        .compile_bytes("cfg-http-bad", &bad_http_wasm)
+        .unwrap();
+    let denied_http_comp = loader.into_component(bad_http_compiled, Inject::from([SERVICE_HTTP]));
+    let reason = run_expect_failed(&ctx, denied_http_comp, WasmPluginConfig::empty()).await;
     assert!(
         reason.contains("WasmPluginLoader::with_allowed_outbound_hosts")
             && !reason.contains("add to manifest"),
@@ -258,11 +296,20 @@ async fn loader_builders_grant_only_configured_targets_and_manifest_ignores_load
     );
 
     // 2. Env: allowed key succeeds, other key fails with Loader hint.
-    let env_wasm = common::build_service_calling_plugin_wasm(SERVICE_ENV, "get", None);
+    let ok_env_payload = encode_postcard(&EnvGetRequest {
+        key: "ALLOWED_KEY".to_owned(),
+    })
+    .unwrap();
+    let env_wasm = common::build_service_calling_plugin_wasm_with_payload(
+        SERVICE_ENV,
+        "get",
+        &ok_env_payload,
+        None,
+    );
     let env_compiled = loader.compile_bytes("cfg-env", &env_wasm).unwrap();
     let env_obs = WasmPluginObserver::new();
     let env_comp = loader.into_component_with_observer(
-        env_compiled.clone(),
+        env_compiled,
         Inject::from([SERVICE_ENV]),
         Some(env_obs.clone()),
     );
@@ -270,12 +317,7 @@ async fn loader_builders_grant_only_configured_targets_and_manifest_ignores_load
         .components()
         .use_component_with(
             env_comp,
-            Arc::new(
-                WasmPluginConfig::from_value(&EnvGetRequest {
-                    key: "ALLOWED_KEY".to_owned(),
-                })
-                .unwrap(),
-            ),
+            Arc::new(WasmPluginConfig::empty()),
             FiberOptions::default(),
         )
         .unwrap();
@@ -288,16 +330,19 @@ async fn loader_builders_grant_only_configured_targets_and_manifest_ignores_load
     assert_eq!(resp.value.as_deref(), Some("ok"));
     f.dispose().await.unwrap();
 
-    let denied_env_comp = loader.into_component(env_compiled, Inject::from([SERVICE_ENV]));
-    let reason = run_expect_failed(
-        &ctx,
-        denied_env_comp,
-        WasmPluginConfig::from_value(&EnvGetRequest {
-            key: "OTHER_KEY".to_owned(),
-        })
-        .unwrap(),
-    )
-    .await;
+    let bad_env_payload = encode_postcard(&EnvGetRequest {
+        key: "OTHER_KEY".to_owned(),
+    })
+    .unwrap();
+    let bad_env_wasm = common::build_service_calling_plugin_wasm_with_payload(
+        SERVICE_ENV,
+        "get",
+        &bad_env_payload,
+        None,
+    );
+    let bad_env_compiled = loader.compile_bytes("cfg-env-bad", &bad_env_wasm).unwrap();
+    let denied_env_comp = loader.into_component(bad_env_compiled, Inject::from([SERVICE_ENV]));
+    let reason = run_expect_failed(&ctx, denied_env_comp, WasmPluginConfig::empty()).await;
     assert!(
         reason.contains("WasmPluginLoader::with_allowed_env")
             && !reason.contains("add to manifest"),
@@ -305,7 +350,17 @@ async fn loader_builders_grant_only_configured_targets_and_manifest_ignores_load
     );
 
     // 3. KV: allowed store succeeds, other store fails with Loader hint.
-    let kv_wasm = common::build_service_calling_plugin_wasm(SERVICE_KV, "get", None);
+    let ok_kv_payload = encode_postcard(&KvGetRequest {
+        store: "allowed-store".to_owned(),
+        key: "k".to_owned(),
+    })
+    .unwrap();
+    let kv_wasm = common::build_service_calling_plugin_wasm_with_payload(
+        SERVICE_KV,
+        "get",
+        &ok_kv_payload,
+        None,
+    );
     let kv_compiled = loader.compile_bytes("cfg-kv", &kv_wasm).unwrap();
     let kv_obs = WasmPluginObserver::new();
     let kv_comp = loader.into_component_with_observer(
@@ -317,13 +372,7 @@ async fn loader_builders_grant_only_configured_targets_and_manifest_ignores_load
         .components()
         .use_component_with(
             kv_comp,
-            Arc::new(
-                WasmPluginConfig::from_value(&KvGetRequest {
-                    store: "allowed-store".to_owned(),
-                    key: "k".to_owned(),
-                })
-                .unwrap(),
-            ),
+            Arc::new(WasmPluginConfig::empty()),
             FiberOptions::default(),
         )
         .unwrap();
@@ -336,17 +385,20 @@ async fn loader_builders_grant_only_configured_targets_and_manifest_ignores_load
     assert_eq!(resp.value.as_deref(), Some(b"kv-ok".as_slice()));
     f.dispose().await.unwrap();
 
-    let denied_kv_comp = loader.into_component(kv_compiled.clone(), Inject::from([SERVICE_KV]));
-    let reason = run_expect_failed(
-        &ctx,
-        denied_kv_comp,
-        WasmPluginConfig::from_value(&KvGetRequest {
-            store: "other-store".to_owned(),
-            key: "k".to_owned(),
-        })
-        .unwrap(),
-    )
-    .await;
+    let bad_kv_payload = encode_postcard(&KvGetRequest {
+        store: "other-store".to_owned(),
+        key: "k".to_owned(),
+    })
+    .unwrap();
+    let bad_kv_wasm = common::build_service_calling_plugin_wasm_with_payload(
+        SERVICE_KV,
+        "get",
+        &bad_kv_payload,
+        None,
+    );
+    let bad_kv_compiled = loader.compile_bytes("cfg-kv-bad", &bad_kv_wasm).unwrap();
+    let denied_kv_comp = loader.into_component(bad_kv_compiled, Inject::from([SERVICE_KV]));
+    let reason = run_expect_failed(&ctx, denied_kv_comp, WasmPluginConfig::empty()).await;
     assert!(
         reason.contains("WasmPluginLoader::with_allowed_kv_stores")
             && !reason.contains("add to manifest"),
@@ -354,11 +406,20 @@ async fn loader_builders_grant_only_configured_targets_and_manifest_ignores_load
     );
 
     // 4. Variables: allowed var succeeds, other var fails with Loader hint.
-    let var_wasm = common::build_service_calling_plugin_wasm(SERVICE_VARIABLES, "get", None);
+    let ok_var_payload = encode_postcard(&VariableGetRequest {
+        key: "allowed_var".to_owned(),
+    })
+    .unwrap();
+    let var_wasm = common::build_service_calling_plugin_wasm_with_payload(
+        SERVICE_VARIABLES,
+        "get",
+        &ok_var_payload,
+        None,
+    );
     let var_compiled = loader.compile_bytes("cfg-var", &var_wasm).unwrap();
     let var_obs = WasmPluginObserver::new();
     let var_comp = loader.into_component_with_observer(
-        var_compiled.clone(),
+        var_compiled,
         Inject::from([SERVICE_VARIABLES]),
         Some(var_obs.clone()),
     );
@@ -366,12 +427,7 @@ async fn loader_builders_grant_only_configured_targets_and_manifest_ignores_load
         .components()
         .use_component_with(
             var_comp,
-            Arc::new(
-                WasmPluginConfig::from_value(&VariableGetRequest {
-                    key: "allowed_var".to_owned(),
-                })
-                .unwrap(),
-            ),
+            Arc::new(WasmPluginConfig::empty()),
             FiberOptions::default(),
         )
         .unwrap();
@@ -384,16 +440,20 @@ async fn loader_builders_grant_only_configured_targets_and_manifest_ignores_load
     assert_eq!(resp.value.as_deref(), Some("var-ok"));
     f.dispose().await.unwrap();
 
-    let denied_var_comp = loader.into_component(var_compiled, Inject::from([SERVICE_VARIABLES]));
-    let reason = run_expect_failed(
-        &ctx,
-        denied_var_comp,
-        WasmPluginConfig::from_value(&VariableGetRequest {
-            key: "other_var".to_owned(),
-        })
-        .unwrap(),
-    )
-    .await;
+    let bad_var_payload = encode_postcard(&VariableGetRequest {
+        key: "other_var".to_owned(),
+    })
+    .unwrap();
+    let bad_var_wasm = common::build_service_calling_plugin_wasm_with_payload(
+        SERVICE_VARIABLES,
+        "get",
+        &bad_var_payload,
+        None,
+    );
+    let bad_var_compiled = loader.compile_bytes("cfg-var-bad", &bad_var_wasm).unwrap();
+    let denied_var_comp =
+        loader.into_component(bad_var_compiled, Inject::from([SERVICE_VARIABLES]));
+    let reason = run_expect_failed(&ctx, denied_var_comp, WasmPluginConfig::empty()).await;
     assert!(
         reason.contains("WasmPluginLoader::with_allowed_variables")
             && !reason.contains("add to manifest"),

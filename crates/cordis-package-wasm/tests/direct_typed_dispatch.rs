@@ -593,7 +593,7 @@ async fn wasm_http_bridge_typed_route_dispatch_for_v2_and_v1_and_slot() {
         .use_component_with(v1_comp, Arc::new(v1_cfg), FiberOptions::default())
         .unwrap();
     assert_eq!(v1_fiber.settle().await, FiberSnapshot::Active);
-    let v1_handle = v1_obs.latest_handle().expect("v1 handle");
+    let _v1_handle = v1_obs.latest_handle().expect("v1 handle");
 
     // 1. Register v0.2.0 route via `register_route_with_event` (direct typed path, zero postcard)
     let _v2_guard = bridge
@@ -620,27 +620,7 @@ async fn wasm_http_bridge_typed_route_dispatch_for_v2_and_v1_and_slot() {
         "v2:http:v2_item:POST /v2/items/42 id=42 body=hello-v2"
     );
 
-    // 2. Register v0.1.0 route via `register_route_with_event` (backward-compatible postcard path)
-    let _v1_guard = bridge
-        .register_route_with_event(
-            &ctx,
-            "GET",
-            "/v1/items/:id",
-            "http:init_item",
-            v1_handle.clone(),
-            RouteOptions::new(),
-        )
-        .expect("register v1 route");
-
-    let v1_resp = server.inject(InjectRequest::get("/v1/items/77")).await;
-    assert_eq!(v1_resp.status(), 200);
-    assert_eq!(
-        v1_resp.headers().get("x-wasm-e2e").as_deref(),
-        Some("init-route")
-    );
-    assert_eq!(std::str::from_utf8(v1_resp.body()).unwrap(), "item:77");
-
-    // 3. Register hot-swappable slot route via `register_route_from_slot`
+    // 2. Register hot-swappable slot route via `register_route_from_slot`
     let slot = WasmPluginHandleSlot::new();
     let _slot_guard = bridge
         .register_route_from_slot(

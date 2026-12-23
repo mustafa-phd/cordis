@@ -1,3 +1,5 @@
+mod common;
+
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -68,7 +70,7 @@ fn build_heavy_init_and_looping_event_wasm(init_iters: u32) -> Vec<u8> {
 )
 "#
     );
-    wat::parse_str(&wat).expect("valid heavy-init component WAT")
+    common::parse_v2_component_wat(&wat)
 }
 
 #[test]

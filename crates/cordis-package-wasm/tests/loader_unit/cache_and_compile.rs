@@ -50,7 +50,7 @@ pub(super) fn minimal_component_bytes(tag: u8) -> Vec<u8> {
 )
 "#
     );
-    wat::parse_str(&wat).expect("valid minimal component WAT")
+    crate::common::parse_v2_component_wat(&wat)
 }
 
 #[test]
@@ -253,7 +253,7 @@ pub(super) fn subscribing_rpc_component_bytes(topic: &str, service_name: &str) -
 )
 "#
     );
-    wat::parse_str(&wat).expect("valid subscribing rpc component WAT")
+    crate::common::parse_v2_component_wat(&wat)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

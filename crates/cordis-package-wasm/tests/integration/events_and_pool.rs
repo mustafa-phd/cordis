@@ -459,7 +459,10 @@ async fn bidirectional_native_and_wasm_typed_events_bridge_via_register_codec() 
     };
     let emit_manifest =
         WasmPluginManifest::new("wasm-typed-emitter").with_allowed_events(["bridge:to-native"]);
-    let emit_wasm = common::build_event_emit_plugin_wasm("bridge:to-native");
+    let emit_wasm = common::build_event_emit_plugin_wasm_with_payload(
+        "bridge:to-native",
+        &encode_postcard(&inbound).unwrap(),
+    );
     let emit_comp = loader
         .into_component_with_manifest(
             loader
@@ -639,7 +642,7 @@ fn build_pool_probe_plugin_wasm() -> Vec<u8> {
   (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
 )
 "#;
-    wat::parse_str(wat).expect("valid pool probe component WAT")
+    crate::common::parse_v2_component_wat(wat)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

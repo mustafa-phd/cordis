@@ -16,13 +16,11 @@ use cordis_package_wasm::{
 };
 use url::Url;
 
-use super::harness::{E2eConfig, compiled_e2e_guest_v2_wasm, compiled_e2e_guest_wasm};
+use super::harness::compiled_e2e_guest_v2_wasm;
 
 #[tokio::test]
-async fn dual_world_0_1_0_and_0_2_0_coexist_on_single_loader_with_typed_config_fs_logger_env_http_and_watch()
- {
-    let (Some(v1_path), Some(v2_path)) = (compiled_e2e_guest_wasm(), compiled_e2e_guest_v2_wasm())
-    else {
+async fn v0_2_0_end_to_end_with_typed_config_fs_logger_env_http_and_watch() {
+    let Some(v2_path) = compiled_e2e_guest_v2_wasm() else {
         return;
     };
 
@@ -47,10 +45,8 @@ async fn dual_world_0_1_0_and_0_2_0_coexist_on_single_loader_with_typed_config_f
         .with_allowed_events(super::harness::e2e_allowed_events())
         .with_allowed_events(["http:v2_item", "timer:tick", "custom:event"]);
 
-    // Compile BOTH 0.1.0 and 0.2.0 artifacts on the same dual-world loader.
-    let compiled_v1 = loader.compile_file(&v1_path).expect("compile v1");
+    // Compile 0.2.0 artifact.
     let compiled_v2 = loader.compile_file(&v2_path).expect("compile v2");
-    assert_eq!(compiled_v1.abi_version(), WasmPluginAbiVersion::V0_1_0);
     assert_eq!(compiled_v2.abi_version(), WasmPluginAbiVersion::V0_2_0);
 
     // Probe 0.2.0 config-schema export.
@@ -103,27 +99,6 @@ async fn dual_world_0_1_0_and_0_2_0_coexist_on_single_loader_with_typed_config_f
         Arc::new(variables_rpc_service(vars_store)),
     )
     .unwrap();
-
-    // Load 0.1.0 plugin on the same Context.
-    let v1_observer = WasmPluginObserver::new();
-    let v1_comp = loader.into_component_with_observer(
-        compiled_v1,
-        Inject::from([SERVICE_SERVER]),
-        Some(v1_observer.clone()),
-    );
-    let v1_cfg = WasmPluginConfig::from_value(&E2eConfig {
-        mount_init_route: false,
-        init_route_path: "/unused".to_owned(),
-        register_ssr_hook: false,
-    })
-    .unwrap();
-    let v1_fiber = ctx
-        .components()
-        .use_component_with(v1_comp, Arc::new(v1_cfg), FiberOptions::default())
-        .unwrap();
-    assert_eq!(v1_fiber.settle().await, FiberSnapshot::Active);
-    let v1_handle = v1_observer.latest_handle().expect("v1 handle");
-    assert_eq!(v1_handle.abi_version(), WasmPluginAbiVersion::V0_1_0);
 
     // Load 0.2.0 plugin with typed declarative config entries (including nested object & array).
     let mut v2_manifest = WasmPluginManifest::new("e2e-v2");
@@ -307,7 +282,6 @@ async fn dual_world_0_1_0_and_0_2_0_coexist_on_single_loader_with_typed_config_f
         .await
         .expect("fs unwatch");
 
-    v1_fiber.dispose().await.unwrap();
     v2_fiber.dispose().await.unwrap();
 }
 
@@ -600,9 +574,32 @@ async fn v0_2_0_positive_http_bridge_loopback_request() {
             let Ok((mut stream, _)) = listener.accept().await else {
                 break;
             };
-            let mut buf = vec![0u8; 4096];
-            let n = stream.read(&mut buf).await.unwrap_or(0);
-            let raw = String::from_utf8_lossy(&buf[..n]);
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let body_start = hdr_end + 4;
+                    let hdrs = String::from_utf8_lossy(&buf[..hdr_end]);
+                    let content_len = hdrs
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= body_start + content_len {
+                        break;
+                    }
+                }
+            }
+            let raw = String::from_utf8_lossy(&buf);
             let first_line = raw.lines().next().unwrap_or("");
             let (status_line, extra_hdr, body) = if first_line.starts_with("POST /echo") {
                 let body_part = raw.split("\r\n\r\n").nth(1).unwrap_or("");

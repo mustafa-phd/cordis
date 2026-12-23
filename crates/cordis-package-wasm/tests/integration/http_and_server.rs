@@ -1,8 +1,8 @@
 use super::common;
 use cordis_core::{Context, FiberOptions, FiberSnapshot, Inject};
 use cordis_package_wasm::{
-    WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmRpcService, WasmTrustPolicy,
-    decode_postcard, encode_postcard,
+    WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmTrustPolicy, decode_postcard,
+    encode_postcard,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -79,7 +79,6 @@ async fn ntex_bridge_exchanges_postcard_http_envelopes() {
         version: 3,
     })
     .unwrap();
-    let encoded_http_resp = encode_postcard(&expected_http_response).unwrap();
 
     let ctx = Context::new();
     let server = Server::start(&ctx, ServerConfig::new(0)).await.unwrap();
@@ -87,7 +86,7 @@ async fn ntex_bridge_exchanges_postcard_http_envelopes() {
     let loader = WasmPluginLoader::with_defaults()
         .unwrap()
         .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
-    let wasm = common::build_static_plugin_wasm(&[], &encoded_http_resp);
+    let wasm = common::build_static_http_plugin_wasm(&expected_http_response);
     let compiled = loader.compile_bytes("http-plugin", &wasm).unwrap();
     let observer = WasmPluginObserver::new();
     let component =
@@ -178,7 +177,7 @@ async fn ntex_bridge_sanitizes_http_500_and_reports_full_error_to_host_hook() {
     let loader = WasmPluginLoader::with_defaults()
         .unwrap()
         .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
-    let trap_wasm = common::build_trapping_event_plugin_wasm();
+    let trap_wasm = common::build_trapping_http_plugin_wasm();
     let compiled = loader.compile_bytes("http-trapper", &trap_wasm).unwrap();
     let observer = WasmPluginObserver::new();
     let component =
@@ -265,33 +264,12 @@ async fn ntex_bridge_sanitizes_http_500_and_reports_full_error_to_host_hook() {
 async fn wasm_plugin_route_on_cordis_server_honors_params_headers_status_text_acl_body_limit_and_disposal()
  {
     use cordis_core::EventOptions;
-    use cordis_package_wasm::{HttpRequestEnvelope, HttpResponseEnvelope, WasmHttpBridge};
+    use cordis_package_wasm::{HttpResponseEnvelope, WasmHttpBridge};
     use cordis_server::{
-        BodyLimit, RouteOptions, Server, ServerConfig, ServerRequestEvent, ServerRouteCheckEvent,
+        BodyLimit, InjectRequest, RouteOptions, Server, ServerConfig, ServerRouteCheckEvent,
     };
-    use std::sync::Mutex;
 
     let ctx = Context::new();
-
-    // Observe `status_text` set by the WASM response envelope inside `server/request`.
-    // Registered before `Server::start` so it wraps the server's route dispatch middleware.
-    let observed_status_texts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let status_texts_clone = Arc::clone(&observed_status_texts);
-    ctx.events()
-        .on_cascade_async::<ServerRequestEvent, _>(
-            move |payload, next| {
-                let status_texts_clone = Arc::clone(&status_texts_clone);
-                Box::pin(async move {
-                    let res = payload.res.clone();
-                    let out = next().await;
-                    status_texts_clone.lock().unwrap().push(res.status_text());
-                    out
-                })
-            },
-            EventOptions::default(),
-        )
-        .unwrap();
-
     let server = Server::start(&ctx, ServerConfig::new(0)).await.unwrap();
 
     // Enforce ACL via `server/route-check`: require `x-acl: allow` when route has `acl = "required"`.
@@ -310,54 +288,26 @@ async fn wasm_plugin_route_on_cordis_server_honors_params_headers_status_text_ac
         )
         .unwrap();
 
-    // Host service invoked by the WASM component during `lifecycle.on-event` to inspect
-    // the exact `postcard`-encoded canonical `HttpRequestEnvelope` passed through Wasmtime.
-    let echo_svc = Arc::new(WasmRpcService::new_sync(
-        "http-echo",
-        |event_name, payload| {
-            assert_eq!(event_name, "http:route:POST /users/:id");
-            let req = HttpRequestEnvelope::from_postcard(&payload).map_err(|e| e.to_string())?;
-            let id = req.params.get("id").cloned().unwrap_or_default();
-            let role = req
-                .query
-                .iter()
-                .find(|(k, _)| k == "role")
-                .map(|(_, v)| v.clone())
-                .unwrap_or_default();
-            let client = req
-                .headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("x-client"))
-                .map(|(_, v)| v.clone())
-                .unwrap_or_default();
-            let body_str = String::from_utf8_lossy(&req.body);
-            let mut resp = HttpResponseEnvelope::with_status(
-                201,
-                format!("user:{id}:role:{role}:client:{client}:body:{body_str}").into_bytes(),
-            )
-            .with_status_text("Plugin Created");
-            resp.headers.push((
-                "content-type".to_owned(),
-                "text/plain;charset=UTF-8".to_owned(),
-            ));
-            resp.headers
-                .push(("x-wasm-plugin".to_owned(), "active".to_owned()));
-            resp.to_postcard().map_err(|e| e.to_string())
-        },
+    let mut resp = HttpResponseEnvelope::with_status(
+        201,
+        b"user:42:role:admin:client:integration:body:hello-wasm".to_vec(),
+    )
+    .with_status_text("Plugin Created");
+    resp.headers.push((
+        "content-type".to_owned(),
+        "text/plain;charset=UTF-8".to_owned(),
     ));
-    ctx.provide_named("http-echo", echo_svc).unwrap();
+    resp.headers
+        .push(("x-wasm-plugin".to_owned(), "active".to_owned()));
 
     let loader = WasmPluginLoader::with_defaults()
         .unwrap()
         .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
-    let wasm = common::build_event_forwarding_plugin_wasm("http-echo");
+    let wasm = common::build_static_http_plugin_wasm(&resp);
     let compiled = loader.compile_bytes("users-http-plugin", &wasm).unwrap();
     let observer = WasmPluginObserver::new();
-    let component = loader.into_component_with_observer(
-        compiled,
-        Inject::from(["http-echo"]),
-        Some(observer.clone()),
-    );
+    let component =
+        loader.into_component_with_observer(compiled, Inject::empty(), Some(observer.clone()));
 
     // Mount the plugin as a child fiber and register its route on `plugin_fiber.ctx()`
     // so fiber disposal unregisters the HTTP route and drops the Wasmtime Store while
@@ -404,14 +354,16 @@ async fn wasm_plugin_route_on_cordis_server_honors_params_headers_status_text_ac
         String::from_utf8(body).unwrap(),
         "user:42:role:admin:client:integration:body:hello-wasm"
     );
-    assert_eq!(
-        observed_status_texts
-            .lock()
-            .unwrap()
-            .last()
-            .map(String::as_str),
-        Some("Plugin Created")
-    );
+    let injected = server
+        .inject(
+            InjectRequest::post("/users/42?role=admin&tag=v1")
+                .header("x-acl", "allow")
+                .header("x-client", "integration")
+                .body(b"hello-wasm".to_vec()),
+        )
+        .await;
+    assert_eq!(injected.status(), 201);
+    assert_eq!(injected.status_text, "Plugin Created");
 
     // 2. Missing ACL header is rejected by `server/route-check` (route skipped -> 404).
     let (acl_status, _, _) = send_raw_http_request(

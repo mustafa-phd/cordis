@@ -33,7 +33,20 @@ async fn http_bridge_round_trips_postcard_through_wasm_plugin() {
     }));
     ctx.provide_named(SERVICE_HTTP, http_svc).unwrap();
 
-    let wasm = common::build_service_calling_plugin_wasm(SERVICE_HTTP, "request", None);
+    let init_payload = encode_postcard(&HttpRpcRequest {
+        method: "POST".to_owned(),
+        url: "https://api.cordis.local/items".to_owned(),
+        headers: vec![("x-trace".to_owned(), "abc".to_owned())],
+        body: b"hello".to_vec(),
+        timeout_ms: Some(1500),
+    })
+    .unwrap();
+    let wasm = common::build_service_calling_plugin_wasm_with_payload(
+        SERVICE_HTTP,
+        "request",
+        &init_payload,
+        None,
+    );
     let loader = WasmPluginLoader::with_defaults()
         .unwrap()
         .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
@@ -45,14 +58,7 @@ async fn http_bridge_round_trips_postcard_through_wasm_plugin() {
         Some(observer.clone()),
     );
 
-    let cfg = WasmPluginConfig::from_value(&HttpRpcRequest {
-        method: "POST".to_owned(),
-        url: "https://api.cordis.local/items".to_owned(),
-        headers: vec![("x-trace".to_owned(), "abc".to_owned())],
-        body: b"hello".to_vec(),
-        timeout_ms: Some(1500),
-    })
-    .unwrap();
+    let cfg = WasmPluginConfig::empty();
 
     let fiber = ctx
         .components()
@@ -102,7 +108,19 @@ async fn timer_bridge_fires_cancels_and_cleans_up_on_scope_disposal() {
         .unwrap();
 
     // 1. Schedule a short one-shot timer from a real WASM plugin with explicit event allowlist.
-    let wasm = common::build_service_calling_plugin_wasm(SERVICE_TIMER, "schedule", None);
+    let init_payload = encode_postcard(&ScheduleTimerRequest {
+        delay_ms: 15,
+        event_name: "timer:ping".to_owned(),
+        payload: encode_postcard(&42u32).unwrap(),
+        repeat: false,
+    })
+    .unwrap();
+    let wasm = common::build_service_calling_plugin_wasm_with_payload(
+        SERVICE_TIMER,
+        "schedule",
+        &init_payload,
+        None,
+    );
     let loader = WasmPluginLoader::with_defaults()
         .unwrap()
         .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
@@ -115,13 +133,7 @@ async fn timer_bridge_fires_cancels_and_cleans_up_on_scope_disposal() {
         Some(observer.clone()),
     );
 
-    let cfg = WasmPluginConfig::from_value(&ScheduleTimerRequest {
-        delay_ms: 15,
-        event_name: "timer:ping".to_owned(),
-        payload: encode_postcard(&42u32).unwrap(),
-        repeat: false,
-    })
-    .unwrap();
+    let cfg = WasmPluginConfig::empty();
 
     let fiber = ctx
         .components()
@@ -196,7 +208,19 @@ async fn logger_bridge_emits_structured_logs_from_wasm_plugin() {
     let logger_svc = Arc::new(logger_rpc_service(Arc::clone(&logger_service)));
     ctx.provide_named(SERVICE_LOGGER, logger_svc).unwrap();
 
-    let wasm = common::build_service_calling_plugin_wasm(SERVICE_LOGGER, "log", None);
+    let init_payload = encode_postcard(&LogRpcRequest {
+        level: LogRpcLevel::Info,
+        target: "demo-plugin".to_owned(),
+        message: "hello from wasm".to_owned(),
+        fields: vec![("env".to_owned(), "test".to_owned())],
+    })
+    .unwrap();
+    let wasm = common::build_service_calling_plugin_wasm_with_payload(
+        SERVICE_LOGGER,
+        "log",
+        &init_payload,
+        None,
+    );
     let loader = WasmPluginLoader::with_defaults()
         .unwrap()
         .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
@@ -208,13 +232,7 @@ async fn logger_bridge_emits_structured_logs_from_wasm_plugin() {
         Some(observer.clone()),
     );
 
-    let cfg = WasmPluginConfig::from_value(&LogRpcRequest {
-        level: LogRpcLevel::Info,
-        target: "demo-plugin".to_owned(),
-        message: "hello from wasm".to_owned(),
-        fields: vec![("env".to_owned(), "test".to_owned())],
-    })
-    .unwrap();
+    let cfg = WasmPluginConfig::empty();
 
     let fiber = ctx
         .components()
@@ -265,7 +283,16 @@ async fn env_bridge_enforces_explicit_allowlist_and_blocks_host_secrets() {
     ctx.provide_named(SERVICE_ENV, Arc::clone(&env_svc))
         .unwrap();
 
-    let wasm = common::build_service_calling_plugin_wasm(SERVICE_ENV, "get", None);
+    let ok_payload = encode_postcard(&EnvGetRequest {
+        key: "APP_MODE".to_owned(),
+    })
+    .unwrap();
+    let wasm = common::build_service_calling_plugin_wasm_with_payload(
+        SERVICE_ENV,
+        "get",
+        &ok_payload,
+        None,
+    );
     let loader = WasmPluginLoader::with_defaults()
         .unwrap()
         .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
@@ -275,17 +302,17 @@ async fn env_bridge_enforces_explicit_allowlist_and_blocks_host_secrets() {
     // Allowed key succeeds.
     let observer = WasmPluginObserver::new();
     let component = loader.into_component_with_observer(
-        compiled.clone(),
+        compiled,
         Inject::from([SERVICE_ENV]),
         Some(observer.clone()),
     );
-    let ok_cfg = WasmPluginConfig::from_value(&EnvGetRequest {
-        key: "APP_MODE".to_owned(),
-    })
-    .unwrap();
     let fiber = ctx
         .components()
-        .use_component_with(component, Arc::new(ok_cfg), FiberOptions::default())
+        .use_component_with(
+            component,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
         .unwrap();
     assert_eq!(fiber.settle().await, FiberSnapshot::Active);
     let resp: EnvGetResponse = observer
@@ -297,11 +324,21 @@ async fn env_bridge_enforces_explicit_allowlist_and_blocks_host_secrets() {
     fiber.dispose().await.unwrap();
 
     // Secret key NOT in allowlist is rejected with capability denied.
-    let denied_component = loader.into_component(compiled, Inject::from([SERVICE_ENV]));
-    let secret_cfg = WasmPluginConfig::from_value(&EnvGetRequest {
+    let secret_payload = encode_postcard(&EnvGetRequest {
         key: "DB_PASSWORD".to_owned(),
     })
     .unwrap();
+    let secret_wasm = common::build_service_calling_plugin_wasm_with_payload(
+        SERVICE_ENV,
+        "get",
+        &secret_payload,
+        None,
+    );
+    let secret_compiled = loader
+        .compile_bytes("env-caller-secret", &secret_wasm)
+        .unwrap();
+    let denied_component = loader.into_component(secret_compiled, Inject::from([SERVICE_ENV]));
+    let secret_cfg = WasmPluginConfig::empty();
     let denied_fiber = ctx
         .components()
         .use_component_with(
@@ -748,13 +785,7 @@ async fn logger_sink_bridge_stamps_host_plugin_identity_and_preserves_direct_hos
     let ctx = Context::new();
     ctx.provide_named(SERVICE_LOGGER, Arc::clone(&sink_svc))
         .unwrap();
-    let wasm = common::build_service_calling_plugin_wasm(SERVICE_LOGGER, "log", None);
-    let loader = WasmPluginLoader::with_defaults()
-        .unwrap()
-        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
-    let compiled = loader.compile_bytes("wasm-sink-plugin", &wasm).unwrap();
-    let component = loader.into_component(compiled, Inject::from([SERVICE_LOGGER]));
-    let cfg = WasmPluginConfig::from_value(&LogRpcRequest {
+    let sink_payload = encode_postcard(&LogRpcRequest {
         level: LogRpcLevel::Debug,
         target: "spoofed-wasm-target".to_owned(),
         message: "from wasm guest".to_owned(),
@@ -764,6 +795,18 @@ async fn logger_sink_bridge_stamps_host_plugin_identity_and_preserves_direct_hos
         ],
     })
     .unwrap();
+    let wasm = common::build_service_calling_plugin_wasm_with_payload(
+        SERVICE_LOGGER,
+        "log",
+        &sink_payload,
+        None,
+    );
+    let loader = WasmPluginLoader::with_defaults()
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let compiled = loader.compile_bytes("wasm-sink-plugin", &wasm).unwrap();
+    let component = loader.into_component(compiled, Inject::from([SERVICE_LOGGER]));
+    let cfg = WasmPluginConfig::empty();
     let fiber = ctx
         .components()
         .use_component_with(component, Arc::new(cfg), FiberOptions::default())
@@ -939,7 +982,7 @@ async fn wasm_plugin_observer_records_invocation_fuel_and_latency_on_normal_and_
   (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
 )
 "#;
-    let loop_wasm = wat::parse_str(loop_wat).expect("valid on-event spin WAT");
+    let loop_wasm = crate::common::parse_v2_component_wat(loop_wat);
     let compiled_loop = loader.compile_bytes("metrics-loop", &loop_wasm).unwrap();
     let trap_observer = WasmPluginObserver::new();
     let trap_comp = loader.into_component_with_observer(

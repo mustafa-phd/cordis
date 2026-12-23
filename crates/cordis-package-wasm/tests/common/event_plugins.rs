@@ -159,25 +159,33 @@ pub fn build_event_pubsub_plugin_wasm(topic: &str, recorder_service: &str) -> Ve
 "#
     );
 
-    wat::parse_str(&wat).expect("valid event-pubsub component WAT")
+    super::parse_v2_component_wat(&wat)
 }
 
 /// Builds a Component Model `.wasm` binary that emits `topic` with the `config` bytes
 /// inside `lifecycle.init` and propagates any host error string directly as `Err(string)`.
 pub fn build_event_emit_plugin_wasm(topic: &str) -> Vec<u8> {
+    build_event_emit_plugin_wasm_with_payload(topic, &[])
+}
+
+pub fn build_event_emit_plugin_wasm_with_payload(topic: &str, payload: &[u8]) -> Vec<u8> {
     let topic_hex = escape_wat_bytes(topic.as_bytes());
     let topic_len = topic.len();
+    let payload_hex = escape_wat_bytes(payload);
+    let payload_len = payload.len();
+    let pages = ((payload_len + 4096) / 65536) + 4;
+    let bump_start = (2048 + payload_len + 64).max(4096);
 
     let wat = format!(
         r#"
 (component
-  (import "cordis:plugin/events@0.1.0" (instance $events
+  (import "cordis:plugin/events@0.2.0" (instance $events
     (export "emit" (func (param "event-name" string) (param "payload" (list u8)) (result (result (error string)))))
   ))
 
   (core module $mem_mod
-    (memory (export "memory") 4)
-    (global $bump (mut i32) (i32.const 4096))
+    (memory (export "memory") {pages})
+    (global $bump (mut i32) (i32.const {bump_start}))
     (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
       (local $ptr i32)
       (local $mask i32)
@@ -195,17 +203,18 @@ pub fn build_event_emit_plugin_wasm(topic: &str) -> Vec<u8> {
   (core func $core_ev_emit (canon lower (func $ev_emit) (memory $memory) (realloc $realloc)))
 
   (core module $impl_mod
-    (import "env" "memory" (memory 4))
+    (import "env" "memory" (memory {pages}))
     (import "env" "ev_emit" (func $ev_emit (param i32 i32 i32 i32 i32)))
 
     (data (i32.const 64) "{topic_hex}")
+    (data (i32.const 2048) "{payload_hex}")
 
     (func (export "init") (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
       (i32.store (i32.const 260) (i32.const 0))
       (i32.store (i32.const 264) (i32.const 0))
       (call $ev_emit
         (i32.const 64) (i32.const {topic_len})
-        (local.get $cfg_ptr) (local.get $cfg_len)
+        (i32.const 2048) (i32.const {payload_len})
         (i32.const 256)
       )
       (i32.const 256)
@@ -246,12 +255,12 @@ pub fn build_event_emit_plugin_wasm(topic: &str) -> Vec<u8> {
     (export "on-event" (func $lifted_on_event))
     (export "dispose" (func $lifted_dispose))
   )
-  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
+  (export "cordis:plugin/lifecycle@0.2.0" (instance $lifecycle_inst))
 )
 "#
     );
 
-    wat::parse_str(&wat).expect("valid event-emit component WAT")
+    super::parse_v2_component_wat(&wat)
 }
 
 /// Builds a Component Model `.wasm` binary that subscribes to `topic` `count` times
@@ -361,7 +370,7 @@ pub fn build_event_multi_subscribe_plugin_wasm(topic: &str, count: u32) -> Vec<u
 "#
     );
 
-    wat::parse_str(&wat).expect("valid event-multi-subscribe component WAT")
+    super::parse_v2_component_wat(&wat)
 }
 
 /// Builds a Component Model `.wasm` binary that subscribes to `topic` in `init`
@@ -486,7 +495,7 @@ pub fn build_event_bounce_plugin_wasm(topic: &str, recorder_service: &str) -> Ve
 "#
     );
 
-    wat::parse_str(&wat).expect("valid event-bounce component WAT")
+    super::parse_v2_component_wat(&wat)
 }
 
 /// Builds a Component Model `.wasm` binary whose `lifecycle.on-event(event_name, payload)`
@@ -578,7 +587,7 @@ pub fn build_event_forwarding_plugin_wasm(service_name: &str) -> Vec<u8> {
 "#
     );
 
-    wat::parse_str(&wat).expect("valid event-forwarding component WAT")
+    super::parse_v2_component_wat(&wat)
 }
 
 /// Builds a Component Model `.wasm` binary that subscribes to `topic` during `init`.
@@ -705,7 +714,7 @@ pub fn build_subscribed_conditional_trap_plugin_wasm(
 "#
     );
 
-    wat::parse_str(&wat).expect("valid subscribed conditional trap component WAT")
+    super::parse_v2_component_wat(&wat)
 }
 
 /// Builds a Component Model `.wasm` binary that:
@@ -715,22 +724,30 @@ pub fn build_subscribed_conditional_trap_plugin_wasm(
 ///   `service#call("timer", "schedule", payload)` and returns its result.
 /// - In `lifecycle.dispose`: returns `Ok(())`.
 pub fn build_timer_hop_loop_plugin_wasm(topic: &str) -> Vec<u8> {
+    build_timer_hop_loop_plugin_wasm_with_payload(topic, &[])
+}
+
+pub fn build_timer_hop_loop_plugin_wasm_with_payload(topic: &str, init_payload: &[u8]) -> Vec<u8> {
     let topic_hex = escape_wat_bytes(topic.as_bytes());
     let topic_len = topic.len();
+    let payload_hex = escape_wat_bytes(init_payload);
+    let payload_len = init_payload.len();
+    let pages = ((payload_len + 4096) / 65536) + 2;
+    let bump = (2048 + payload_len + 64).max(4096);
 
     let wat = format!(
         r#"
 (component
-  (import "cordis:plugin/service@0.1.0" (instance $svc
+  (import "cordis:plugin/service@0.2.0" (instance $svc
     (export "call" (func (param "service-name" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
   ))
-  (import "cordis:plugin/events@0.1.0" (instance $events
+  (import "cordis:plugin/events@0.2.0" (instance $events
     (export "subscribe" (func (param "event-name" string) (result (result u64 (error string)))))
   ))
 
   (core module $mem_mod
-    (memory (export "memory") 2)
-    (global $bump (mut i32) (i32.const 4096))
+    (memory (export "memory") {pages})
+    (global $bump (mut i32) (i32.const {bump}))
     (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
       (local $ptr i32)
       (local $mask i32)
@@ -750,13 +767,14 @@ pub fn build_timer_hop_loop_plugin_wasm(topic: &str) -> Vec<u8> {
   (core func $core_ev_sub (canon lower (func $ev_sub) (memory $memory) (realloc $realloc)))
 
   (core module $impl_mod
-    (import "env" "memory" (memory 2))
+    (import "env" "memory" (memory {pages}))
     (import "env" "svc_call" (func $svc_call (param i32 i32 i32 i32 i32 i32 i32)))
     (import "env" "ev_sub" (func $ev_sub (param i32 i32 i32)))
 
     (data (i32.const 64) "{topic_hex}")
     (data (i32.const 192) "timer")
     (data (i32.const 208) "schedule")
+    (data (i32.const 2048) "{payload_hex}")
 
     (func (export "init") (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
       (call $ev_sub (i32.const 64) (i32.const {topic_len}) (i32.const 320))
@@ -766,7 +784,7 @@ pub fn build_timer_hop_loop_plugin_wasm(topic: &str) -> Vec<u8> {
       (call $svc_call
         (i32.const 192) (i32.const 5)
         (i32.const 208) (i32.const 8)
-        (local.get $cfg_ptr) (local.get $cfg_len)
+        (i32.const 2048) (i32.const {payload_len})
         (i32.const 256)
       )
       (i32.const 256)
@@ -816,5 +834,5 @@ pub fn build_timer_hop_loop_plugin_wasm(topic: &str) -> Vec<u8> {
 "#
     );
 
-    wat::parse_str(&wat).expect("valid timer-hop-loop component WAT")
+    super::parse_v2_component_wat(&wat)
 }

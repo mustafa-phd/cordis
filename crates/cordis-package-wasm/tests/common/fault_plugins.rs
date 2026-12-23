@@ -44,7 +44,7 @@ pub fn build_trapping_plugin_wasm() -> Vec<u8> {
   (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
 )
 "#;
-    wat::parse_str(wat).expect("valid trapping component WAT")
+    super::parse_v2_component_wat(wat)
 }
 
 /// Builds a Component Model `.wasm` binary that enters an infinite loop inside `lifecycle.init`.
@@ -97,7 +97,7 @@ pub fn build_infinite_loop_plugin_wasm() -> Vec<u8> {
   (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
 )
 "#;
-    wat::parse_str(wat).expect("valid infinite-loop component WAT")
+    super::parse_v2_component_wat(wat)
 }
 
 /// Builds a Component Model `.wasm` binary that attempts to grow linear memory beyond `StoreLimits`.
@@ -151,7 +151,7 @@ pub fn build_memory_bomb_plugin_wasm(pages_to_grow: u32) -> Vec<u8> {
 )
 "#
     );
-    wat::parse_str(&wat).expect("valid memory-bomb component WAT")
+    super::parse_v2_component_wat(&wat)
 }
 
 /// Builds a Component Model `.wasm` binary that:
@@ -261,7 +261,7 @@ pub fn build_spin_and_dispose_tracker_plugin_wasm(
 "#
     );
 
-    wat::parse_str(&wat).expect("valid spin-and-dispose-tracker component WAT")
+    super::parse_v2_component_wat(&wat)
 }
 
 /// Builds a Component Model `.wasm` binary that:
@@ -383,7 +383,7 @@ pub fn build_gated_loop_plugin_wasm(
 "#
     );
 
-    wat::parse_str(&wat).expect("valid gated-loop component WAT")
+    super::parse_v2_component_wat(&wat)
 }
 
 /// Builds a Component Model `.wasm` binary that infinitely recurses inside `lifecycle.init`
@@ -437,7 +437,7 @@ pub fn build_stack_overflow_plugin_wasm() -> Vec<u8> {
   (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
 )
 "#;
-    wat::parse_str(wat).expect("valid stack-overflow component WAT")
+    super::parse_v2_component_wat(wat)
 }
 
 /// Builds a multi-function Component Model `.wasm` binary with `fn_count` arithmetic
@@ -517,7 +517,7 @@ pub fn build_heavy_compile_plugin_wasm(fn_count: usize) -> Vec<u8> {
 "#
     );
 
-    wat::parse_str(&wat).expect("valid heavy-compile component WAT")
+    super::parse_v2_component_wat(&wat)
 }
 
 /// Builds a Component Model `.wasm` binary whose `lifecycle.dispose()` returns
@@ -589,7 +589,7 @@ pub fn build_failing_dispose_plugin_wasm(error_message: &str) -> Vec<u8> {
 "#
     );
 
-    wat::parse_str(&wat).expect("valid failing-dispose component WAT")
+    super::parse_v2_component_wat(&wat)
 }
 
 /// Builds a Component Model `.wasm` binary whose `lifecycle.dispose()` enters an
@@ -654,7 +654,7 @@ pub fn build_infinite_dispose_plugin_wasm() -> Vec<u8> {
 )
 "#;
 
-    wat::parse_str(wat).expect("valid infinite-dispose component WAT")
+    super::parse_v2_component_wat(wat)
 }
 
 /// Builds a Component Model `.wasm` binary that initializes cleanly and traps
@@ -714,5 +714,5 @@ pub fn build_trapping_event_plugin_wasm() -> Vec<u8> {
 )
 "#;
 
-    wat::parse_str(wat).expect("valid trapping-event component WAT")
+    super::parse_v2_component_wat(wat)
 }

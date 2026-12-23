@@ -1,8 +1,5 @@
 use cordis_core::Context;
-use cordis_http::{
-    ClientWebSocket, FetchInit, Http, HttpConfig, HttpError, HttpResponse, HttpTransport,
-    WebSocketInit,
-};
+use cordis_http::{FetchInit, Http, HttpConfig, HttpError, HttpResponse, HttpTransport};
 use cordis_package_wasm::abi::{HttpRpcRequest, HttpRpcResponse, decode_postcard, encode_postcard};
 use cordis_package_wasm::bridges::{WasmHttpPolicy, http_client_rpc_service_with_policy};
 use futures_util::future::BoxFuture;
@@ -89,10 +86,6 @@ impl HttpTransport for RedirectHeaderTransport {
                 }
             }
         })
-    }
-
-    fn websocket(&self, _url: Url, _init: WebSocketInit) -> Result<ClientWebSocket, HttpError> {
-        Err(HttpError::config_error("websocket unused in test"))
     }
 }
 

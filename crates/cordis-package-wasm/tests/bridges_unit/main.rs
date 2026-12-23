@@ -1,3 +1,5 @@
+#[path = "../common/mod.rs"]
+mod common;
 mod dns_cache;
 mod env;
 mod http;

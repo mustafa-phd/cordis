@@ -6,8 +6,7 @@ use cordis_core::{Context, EventOptions, FiberOptions, FiberSnapshot, Inject};
 use cordis_fs::memory::MemoryFs;
 use cordis_fs::{Fs, MkdirOptions, WriteOptions, WriteSource};
 use cordis_package_wasm::{
-    FsWatchEvent, WasmFsScope, WasmPluginConfig, WasmPluginObserver, decode_postcard,
-    encode_postcard,
+    WasmFsScope, WasmPluginConfig, WasmPluginObserver, decode_postcard, encode_postcard,
 };
 use url::Url;
 
@@ -56,12 +55,16 @@ async fn e2e_wasm32_wasip2_live_server_routes_acls_body_limit_and_disposal() {
         Some(observer.clone()),
     );
 
-    let cfg = WasmPluginConfig::from_value(&E2eConfig {
-        mount_init_route: true,
-        init_route_path: "/api/v1/items/:id".to_owned(),
-        register_ssr_hook: false,
-    })
-    .unwrap();
+    let cfg = WasmPluginConfig::from_entries(vec![
+        cordis_package_wasm::WasmConfigEntry::scalar(
+            "mount_init_route",
+            cordis_package_wasm::WasmConfigValue::Bool(true),
+        ),
+        cordis_package_wasm::WasmConfigEntry::scalar(
+            "init_route_path",
+            cordis_package_wasm::WasmConfigValue::String("/api/v1/items/:id".to_owned()),
+        ),
+    ]);
     let fiber = ctx
         .components()
         .use_component_with(component, Arc::new(cfg), FiberOptions::default())
@@ -210,17 +213,16 @@ async fn e2e_wasm32_wasip2_wit_fs_mutations_watch_unwatch_and_escape_rejection()
     let handle = observer.latest_handle().expect("plugin handle");
 
     // 1. Run full WIT fs mutation workflow (`mkdir`, `write_file`, `rename`, `read_file`, `stat`, `read_dir`, `remove`).
-    let summary: FsWorkflowSummary = decode_postcard(
-        &handle
-            .call_event("cmd:fs_workflow", encode_postcard(&()).unwrap())
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(summary.content, b"hello-wit-fs");
-    assert_eq!(summary.size, 12);
-    assert_eq!(summary.dir_entries, vec!["final.txt".to_owned()]);
-    assert!(!summary.removed_exists);
+    let summary_bytes = handle
+        .call_event("cmd:fs_workflow", Vec::new())
+        .await
+        .unwrap();
+    let summary = String::from_utf8(summary_bytes).unwrap();
+    assert!(
+        summary.contains("content=typed-v2-fs;size=11;")
+            && summary.contains("entries=final.txt:EntryType::File;exists=false"),
+        "unexpected v2 fs workflow summary: {summary}"
+    );
 
     // 2. Start a sandboxed `fs.watch`, write a file via host `Fs`, verify guest receives `FsWatchEvent`,
     //    then `fs.unwatch` cleanly.
@@ -230,16 +232,11 @@ async fn e2e_wasm32_wasip2_wit_fs_mutations_watch_unwatch_and_escape_rejection()
     )
     .await
     .unwrap();
-    let watch_id: u64 = decode_postcard(
-        &handle
-            .call_event(
-                "cmd:fs_watch",
-                encode_postcard(&("watched".to_owned(), "fs:watch".to_owned())).unwrap(),
-            )
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let watch_id: u64 =
+        String::from_utf8(handle.call_event("cmd:fs_watch", Vec::new()).await.unwrap())
+            .unwrap()
+            .parse()
+            .unwrap();
     assert!(watch_id >= 1);
 
     fs.file(Url::parse("memory:///sandbox/watched/ping.txt").unwrap())
@@ -251,34 +248,32 @@ async fn e2e_wasm32_wasip2_wit_fs_mutations_watch_unwatch_and_escape_rejection()
         .await
         .unwrap();
 
-    let mut seen_events: Vec<FsWatchEvent> = Vec::new();
+    let mut seen_events: Vec<String> = Vec::new();
     for _ in 0..30 {
         tokio::time::sleep(Duration::from_millis(20)).await;
-        let batch: Vec<FsWatchEvent> = decode_postcard(
-            &handle
-                .call_event("cmd:take_watch_events", encode_postcard(&()).unwrap())
+        let batch = String::from_utf8(
+            handle
+                .call_event("cmd:take_watch_events", Vec::new())
                 .await
                 .unwrap(),
         )
         .unwrap();
-        seen_events.extend(batch);
-        if !seen_events.is_empty() {
+        if !batch.is_empty() {
+            seen_events.extend(batch.lines().map(str::to_owned));
             break;
         }
     }
     assert!(
-        seen_events.iter().any(|ev| ev.path.contains("ping.txt")),
+        seen_events.iter().any(|ev| ev.contains("ping.txt")),
         "expected fs:watch event for ping.txt, got: {seen_events:?}"
     );
 
     // Unwatch and verify clean teardown.
-    let _: () = decode_postcard(
-        &handle
-            .call_event("cmd:fs_unwatch", encode_postcard(&watch_id).unwrap())
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let unwatch_res = handle
+        .call_event("cmd:fs_unwatch", watch_id.to_string().into_bytes())
+        .await
+        .unwrap();
+    assert_eq!(unwatch_res, b"ok");
 
     // 3. Path traversal escapes must be rejected across mkdir, remove, rename, watch.
     for (op, path, target) in [
@@ -309,16 +304,11 @@ async fn e2e_wasm32_wasip2_wit_fs_mutations_watch_unwatch_and_escape_rejection()
     }
 
     // Start one more watcher to verify fiber disposal cancels active watchers cleanly.
-    let _leaked_watch: u64 = decode_postcard(
-        &handle
-            .call_event(
-                "cmd:fs_watch",
-                encode_postcard(&("watched".to_owned(), "fs:watch".to_owned())).unwrap(),
-            )
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let _leaked_watch: u64 =
+        String::from_utf8(handle.call_event("cmd:fs_watch", Vec::new()).await.unwrap())
+            .unwrap()
+            .parse()
+            .unwrap();
     fiber.dispose().await.unwrap();
     assert!(observer.drop_tracker().all_dropped());
 

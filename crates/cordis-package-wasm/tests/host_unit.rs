@@ -225,25 +225,28 @@ async fn plugin_resource_registry_deduplicates_across_slots_and_drains() {
         .mount("memory:///", Arc::new(cordis_fs::MemoryFs::new()))
         .unwrap();
     let scope = WasmFsScope::new(fs, Url::parse("memory:///").unwrap()).unwrap();
+    let (watch_tx, _watch_rx) = mpsc::channel(8);
     let w1 = registry
-        .watch(
+        .watch_v2(
             slot1,
-            &ctx,
             &scope,
             "watched",
             "fs:changed".to_owned(),
             1024,
+            watch_tx.clone(),
+            None,
         )
         .await
         .unwrap();
     let w2 = registry
-        .watch(
+        .watch_v2(
             slot2,
-            &ctx,
             &scope,
             "watched",
             "fs:changed".to_owned(),
             1024,
+            watch_tx,
+            None,
         )
         .await
         .unwrap();
@@ -323,9 +326,8 @@ async fn cached_caller_context_updates_active_event_hops_in_place() {
 
 #[tokio::test]
 async fn read_dir_enforces_max_payload_bytes() {
-    use cordis_fs::{DirEntry, MemoryFs, MkdirOptions, WriteOptions, WriteSource};
-    use cordis_package_wasm::abi::decode_postcard;
-    use cordis_package_wasm::host::cordis::plugin::fs::Host as _;
+    use cordis_fs::{MemoryFs, MkdirOptions, WriteOptions, WriteSource};
+    use cordis_package_wasm::host::wit_v2::fs::Host as _;
 
     let fs = Fs::new();
     let _mount = fs
@@ -383,11 +385,11 @@ async fn read_dir_enforces_max_payload_bytes() {
         )
     };
 
-    // Generous limit succeeds and returns valid postcard-encoded DirEntry list.
+    // Generous limit succeeds and returns typed DirEntry list.
     let mut generous = make_state(4096);
-    let encoded = generous.read_dir("dir".to_owned()).await.unwrap();
-    let decoded: Vec<DirEntry> = decode_postcard(&encoded).unwrap();
-    assert_eq!(decoded.len(), 4);
+    let entries = generous.read_dir("dir".to_owned()).await.unwrap();
+    assert_eq!(entries.len(), 4);
+    let estimated_bytes: usize = entries.iter().map(|e| e.name.len() + 2).sum();
 
     // 1. Limit smaller than entries.len() * 2 fails fast before mapping.
     let mut tiny = make_state(4);
@@ -405,8 +407,8 @@ async fn read_dir_enforces_max_payload_bytes() {
         "unexpected error: {err}"
     );
 
-    // 3. Limit equal to encoded.len() - 1 fails on final check_payload_size(encoded.len()).
-    let tight_limit = encoded.len().saturating_sub(1);
+    // 3. Limit equal to estimated_bytes - 1 fails on cumulative check.
+    let tight_limit = estimated_bytes.saturating_sub(1);
     let mut tight = make_state(tight_limit);
     let err = tight.read_dir("dir".to_owned()).await.unwrap_err();
     assert!(
@@ -415,15 +417,15 @@ async fn read_dir_enforces_max_payload_bytes() {
         "unexpected error: {err}"
     );
 
-    // 4. Exact encoded.len() limit succeeds.
-    let mut exact = make_state(encoded.len());
+    // 4. Exact estimated_bytes limit succeeds.
+    let mut exact = make_state(estimated_bytes);
     let ok = exact.read_dir("dir".to_owned()).await.unwrap();
-    assert_eq!(ok.len(), encoded.len());
+    assert_eq!(ok.len(), entries.len());
 }
 
 #[tokio::test]
 async fn wasm_store_state_caches_rpc_services_and_invalidates_on_registry_changes() {
-    use cordis_package_wasm::host::cordis::plugin::service::Host as _;
+    use cordis_package_wasm::host::wit_v2::service::Host as _;
 
     let ctx = Context::new();
     let limits = WasmResourceLimits::default();
@@ -548,32 +550,21 @@ async fn wasm_event_router_early_returns_without_subscribers_and_watch_propagate
 
     let (watch_tx, mut watch_rx) = mpsc::channel(8);
     let _watch_id = registry
-        .watch(
+        .watch_v2(
             slot,
-            &ctx,
             &scope,
             "watched.txt",
             "fs:watch-event".to_owned(),
             4096,
+            watch_tx,
+            None,
         )
         .await
         .unwrap();
 
-    // Write while nobody is listening -> no event emitted.
+    // Write -> typed fs_watch event delivered directly with hops == 1.
     let file = fs
         .file(Url::parse("memory:///watched.txt").unwrap())
-        .unwrap();
-    file.write(
-        cordis_fs::WriteSource::Bytes(b"first".to_vec()),
-        cordis_fs::WriteOptions::default(),
-    )
-    .await
-    .unwrap();
-    assert!(watch_rx.try_recv().is_err());
-
-    // Subscribe and write again -> event delivered with hops == 1.
-    let _sub_id = registry
-        .subscribe(slot, &ctx, "fs:watch-event".to_owned(), watch_tx, None)
         .unwrap();
     file.write(
         cordis_fs::WriteSource::Bytes(b"second".to_vec()),
@@ -595,7 +586,7 @@ async fn wasm_event_router_early_returns_without_subscribers_and_watch_propagate
 
 #[tokio::test]
 async fn wasm_store_state_bypasses_rpc_service_cache_after_drain_all_during_dispose() {
-    use cordis_package_wasm::host::cordis::plugin::service::Host as _;
+    use cordis_package_wasm::host::wit_v2::service::Host as _;
 
     let ctx = Context::new();
     let limits = WasmResourceLimits::default();

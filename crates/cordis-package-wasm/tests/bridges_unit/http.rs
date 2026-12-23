@@ -91,10 +91,7 @@ async fn wasm_http_policy_blocks_ssrf_ips_schemes_and_enforces_manifest_allowlis
 #[tokio::test]
 async fn http_client_rpc_service_revalidates_redirects_and_enforces_max_redirects() {
     use cordis_core::Context;
-    use cordis_http::{
-        ClientWebSocket, FetchInit, Http, HttpConfig, HttpError, HttpResponse, HttpTransport,
-        WebSocketInit,
-    };
+    use cordis_http::{FetchInit, Http, HttpConfig, HttpError, HttpResponse, HttpTransport};
     use futures_util::future::BoxFuture;
 
     struct RedirectTestTransport;
@@ -119,10 +116,6 @@ async fn http_client_rpc_service_revalidates_redirects_and_enforces_max_redirect
                 }
                 Ok(resp)
             })
-        }
-
-        fn websocket(&self, _url: Url, _init: WebSocketInit) -> Result<ClientWebSocket, HttpError> {
-            Err(HttpError::config_error("websocket unused in test"))
         }
     }
 
@@ -245,8 +238,7 @@ async fn dns_cache_forbidden_ip_not_cached_and_loopback_resolves() {
 async fn http_client_rpc_service_strips_proxy_authorization_pins_hops_and_shares_body() {
     use cordis_core::Context;
     use cordis_http::{
-        ClientWebSocket, FetchInit, Http, HttpConfig, HttpError, HttpHeaders, HttpResponse,
-        HttpTransport, WebSocketInit,
+        FetchInit, Http, HttpConfig, HttpError, HttpHeaders, HttpResponse, HttpTransport,
     };
     use futures_util::future::BoxFuture;
 
@@ -305,10 +297,6 @@ async fn http_client_rpc_service_strips_proxy_authorization_pins_hops_and_shares
                 resp.headers.set("content-length", "4");
                 Ok(resp)
             })
-        }
-
-        fn websocket(&self, _url: Url, _init: WebSocketInit) -> Result<ClientWebSocket, HttpError> {
-            Err(HttpError::config_error("websocket unused in test"))
         }
     }
 
@@ -550,10 +538,7 @@ async fn http_client_rpc_service_blocks_loopback_and_private_targets() {
 #[tokio::test]
 async fn http_client_rpc_service_strips_forbidden_framing_hop_by_hop_and_host_headers() {
     use cordis_core::Context;
-    use cordis_http::{
-        ClientWebSocket, FetchInit, Http, HttpConfig, HttpError, HttpResponse, HttpTransport,
-        WebSocketInit,
-    };
+    use cordis_http::{FetchInit, Http, HttpConfig, HttpError, HttpResponse, HttpTransport};
     use futures_util::future::BoxFuture;
 
     struct HeaderCaptureTransport {
@@ -574,10 +559,6 @@ async fn http_client_rpc_service_strips_forbidden_framing_hop_by_hop_and_host_he
                 }
                 Ok(HttpResponse::new(200, "OK", "ok"))
             })
-        }
-
-        fn websocket(&self, _url: Url, _init: WebSocketInit) -> Result<ClientWebSocket, HttpError> {
-            Err(HttpError::config_error("websocket unused in test"))
         }
     }
 

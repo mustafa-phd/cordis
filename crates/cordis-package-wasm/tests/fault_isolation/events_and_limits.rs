@@ -116,25 +116,34 @@ async fn enforces_payload_size_limits_across_service_events_and_fs() {
         .with_allowed_events(["topic:payload"]);
 
     // 1. service::call accepts 64 bytes and rejects 65 bytes.
-    let svc_wasm = common::build_service_calling_plugin_wasm("echo", "echo", None);
-    let svc_compiled = loader.compile_bytes("svc-payload", &svc_wasm).unwrap();
+    let svc_wasm_ok =
+        common::build_service_calling_plugin_wasm_with_payload("echo", "echo", &[b'a'; 64], None);
+    let svc_compiled_ok = loader
+        .compile_bytes("svc-payload-ok", &svc_wasm_ok)
+        .unwrap();
 
     let ok_svc = ctx
         .components()
         .use_component_with(
-            loader.into_component(svc_compiled.clone(), Inject::from(["echo"])),
-            Arc::new(WasmPluginConfig::from_raw(vec![b'a'; 64])),
+            loader.into_component(svc_compiled_ok, Inject::from(["echo"])),
+            Arc::new(WasmPluginConfig::empty()),
             FiberOptions::default(),
         )
         .unwrap();
     assert_eq!(ok_svc.settle().await, FiberSnapshot::Active);
     ok_svc.dispose().await.unwrap();
 
+    let svc_wasm_bad =
+        common::build_service_calling_plugin_wasm_with_payload("echo", "echo", &[b'a'; 65], None);
+    let svc_compiled_bad = loader
+        .compile_bytes("svc-payload-bad", &svc_wasm_bad)
+        .unwrap();
+
     let bad_svc = ctx
         .components()
         .use_component_with(
-            loader.into_component(svc_compiled, Inject::from(["echo"])),
-            Arc::new(WasmPluginConfig::from_raw(vec![b'a'; 65])),
+            loader.into_component(svc_compiled_bad, Inject::from(["echo"])),
+            Arc::new(WasmPluginConfig::empty()),
             FiberOptions::default(),
         )
         .unwrap();
@@ -147,25 +156,34 @@ async fn enforces_payload_size_limits_across_service_events_and_fs() {
     }
 
     // 2. events::emit accepts 64 bytes and rejects 65 bytes.
-    let emit_wasm = common::build_event_emit_plugin_wasm("topic:payload");
-    let emit_compiled = loader.compile_bytes("emit-payload", &emit_wasm).unwrap();
+    let emit_wasm_ok =
+        common::build_event_emit_plugin_wasm_with_payload("topic:payload", &[b'b'; 64]);
+    let emit_compiled_ok = loader
+        .compile_bytes("emit-payload-ok", &emit_wasm_ok)
+        .unwrap();
 
     let ok_emit = ctx
         .components()
         .use_component_with(
-            loader.into_component(emit_compiled.clone(), Inject::empty()),
-            Arc::new(WasmPluginConfig::from_raw(vec![b'b'; 64])),
+            loader.into_component(emit_compiled_ok, Inject::empty()),
+            Arc::new(WasmPluginConfig::empty()),
             FiberOptions::default(),
         )
         .unwrap();
     assert_eq!(ok_emit.settle().await, FiberSnapshot::Active);
     ok_emit.dispose().await.unwrap();
 
+    let emit_wasm_bad =
+        common::build_event_emit_plugin_wasm_with_payload("topic:payload", &[b'b'; 65]);
+    let emit_compiled_bad = loader
+        .compile_bytes("emit-payload-bad", &emit_wasm_bad)
+        .unwrap();
+
     let bad_emit = ctx
         .components()
         .use_component_with(
-            loader.into_component(emit_compiled, Inject::empty()),
-            Arc::new(WasmPluginConfig::from_raw(vec![b'b'; 65])),
+            loader.into_component(emit_compiled_bad, Inject::empty()),
+            Arc::new(WasmPluginConfig::empty()),
             FiberOptions::default(),
         )
         .unwrap();
