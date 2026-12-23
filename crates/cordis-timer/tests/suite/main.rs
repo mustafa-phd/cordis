@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 #[cfg(not(target_arch = "wasm32"))]
+mod bulk_and_driver;
+#[cfg(not(target_arch = "wasm32"))]
 mod common;
 mod cron;
 #[cfg(not(target_arch = "wasm32"))]
