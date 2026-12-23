@@ -170,12 +170,12 @@ impl<'a> ExprParser<'a> {
     Ok(Expr::Ternary { cond: Box::new(cond), then_expr: Box::new(then_expr), else_expr: Box::new(self.dive(Self::parse_ternary)?) })
   }
   fn parse_bin(&mut self, min_prec: u8) -> Result<Expr, TemplateError> {
-    #[rustfmt::skip]
-    const OPS: &[(&str, BinOp, u8)] = &[("||", BinOp::Or, 1), ("&&", BinOp::And, 2), ("===", BinOp::Eq, 3), ("==", BinOp::Eq, 3), ("!==", BinOp::Ne, 3), ("!=", BinOp::Ne, 3), ("<=", BinOp::Le, 3), (">=", BinOp::Ge, 3), ("<", BinOp::Lt, 3), (">", BinOp::Gt, 3), ("+", BinOp::Add, 4)];
+    use BinOp::*;
+    let ops = [("||", Or, 1), ("&&", And, 2), ("===", Eq, 3), ("==", Eq, 3), ("!==", Ne, 3), ("!=", Ne, 3), ("<=", Le, 3), (">=", Ge, 3), ("<", Lt, 3), (">", Gt, 3), ("+", Add, 4)];
     let mut left = self.parse_unary()?;
     loop {
       self.ws();
-      let Some(&(tok, op, prec)) = OPS.iter().find(|&&(t, _, p)| p >= min_prec && self.s[self.i..].starts_with(t)) else { return Ok(left) };
+      let Some(&(tok, op, prec)) = ops.iter().find(|&&(t, _, p)| p >= min_prec && self.s[self.i..].starts_with(t)) else { return Ok(left) };
       self.i += tok.len();
       left = Expr::Binary { op, left: Box::new(left), right: Box::new(self.dive(|p| p.parse_bin(prec + 1))?) };
     }
