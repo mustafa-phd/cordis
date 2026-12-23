@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use cordis_cli::include::{ComponentMap, ConfigValue, Include, IncludeConfig, IncludeError, is_native_dynamic_library, parse_fs_intercept};
+use cordis_cli::{ComponentMap, ConfigValue, Include, IncludeConfig, IncludeError, is_native_dynamic_library, parse_fs_intercept};
 use cordis_core::{Component, Context, EffectOutput};
 use cordis_fs::{Fs, FsProvider, LocalFs, MountGuard};
 use url::Url;

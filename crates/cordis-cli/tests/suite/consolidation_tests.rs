@@ -5,11 +5,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use cordis_cli::config::{EnvLoadOptions, validate_log_rotate_spec};
-use cordis_cli::diagnostics::export_config_json_schema;
-use cordis_cli::env::loader::load_cli_env_for_config_with_process_env;
-use cordis_cli::include::{ComponentMap, Include, IncludeConfig, lookup_config_key, resolve_config_sync};
-use cordis_cli::worker::debouncer::{WatchBatch, WatchDebouncer, run_debounced_channel_loop};
+use cordis_cli::export_config_json_schema;
+use cordis_cli::load_cli_env_for_config_with_process_env;
+use cordis_cli::{ComponentMap, Include, IncludeConfig, lookup_config_key, resolve_config_sync};
+use cordis_cli::{EnvLoadOptions, validate_log_rotate_spec};
+use cordis_cli::{WatchBatch, WatchDebouncer, run_debounced_channel_loop};
 use cordis_core::{Component, Context, EffectOutput};
 use cordis_fs::{Fs, LocalFs};
 use cordis_spec::ConfigValue;
@@ -53,12 +53,12 @@ fn export_config_json_schema_preserves_all_service_schemas() {
 
 #[test]
 fn canonical_module_paths_remain_accessible() {
-  let _ = cordis_cli::integrity::DEFAULT_WIT_VERSION;
-  let _ = std::any::type_name::<cordis_cli::supervisor::ipc::IpcMessage>();
-  let _ = cordis_cli::env::parser::MAX_EXPANSION_DEPTH;
-  let _ = std::any::type_name::<cordis_cli::env::loader::CliEnvResult>();
-  let _ = std::any::type_name::<cordis_cli::worker::debouncer::WatchDebouncer<String>>();
-  let _ = cordis_cli::worker::builtin_registry::register_builtin_components;
+  let _ = cordis_cli::DEFAULT_WIT_VERSION;
+  let _ = std::any::type_name::<cordis_cli::IpcMessage>();
+  let _ = cordis_cli::MAX_EXPANSION_DEPTH;
+  let _ = std::any::type_name::<cordis_cli::CliEnvResult>();
+  let _ = std::any::type_name::<cordis_cli::WatchDebouncer<String>>();
+  let _ = cordis_cli::register_builtin_components;
 }
 
 #[tokio::test]
@@ -163,7 +163,7 @@ async fn sync_resolver_and_async_include_reach_parity_on_overlays_env_and_overri
 #[cfg(feature = "hmr")]
 #[ntex::test]
 async fn hmr_cookie_auth_enforces_4096_byte_and_64_pair_dos_bounds() {
-  use cordis_cli::hmr::{HMR_EVENTS_ROUTE, HMR_SESSION_COOKIE_NAME, HmrHttpControl, WasmHmr};
+  use cordis_cli::{HMR_EVENTS_ROUTE, HMR_SESSION_COOKIE_NAME, HmrHttpControl, WasmHmr};
   use cordis_package_wasm::{WasmPluginLoader, WasmResourceProfile};
   use ntex::util::Bytes;
   use ntex::web::test::TestRequest;

@@ -6,7 +6,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-pub use parser::{EnvParseDiagnostic, EnvParseDiagnosticKind, MAX_EXPANDED_VALUE_BYTES, MAX_EXPANSION_DEPTH, ParsedDotenv, ParsedEnvEntry, expand_env, parse_dotenv, parse_dotenv_with_diagnostics};
+pub use parser::{EnvParseDiagnostic, EnvParseDiagnosticKind, ParsedEnvEntry, expand_env, parse_dotenv, parse_dotenv_with_diagnostics};
 
 /// Default maximum `.env` file size read by [`FsFileReader`] (1 MiB).
 pub const DEFAULT_MAX_ENV_FILE_BYTES: usize = 1024 * 1024;
@@ -108,7 +108,7 @@ fn read_bounded_regular_file(target: &std::path::Path, display_path: &std::path:
   use std::io::ErrorKind;
 
   let disp = display_path.display();
-  crate::io::read_bounded_string_display(target, display_path, max_bytes).map_err(|e| match e.kind() {
+  crate::env::io::read_bounded_string_display(target, display_path, max_bytes).map_err(|e| match e.kind() {
     ErrorKind::NotFound => EnvError::NotFound(disp.to_string()),
     ErrorKind::PermissionDenied => EnvError::PermissionDenied(format!("{disp}: {e}")),
     _ => {
@@ -704,10 +704,15 @@ pub mod parser {
 /// Shared `.env` cascade loader for CLI commands (`check`, `doctor`, `config`, `run`, `dev`, `build`).
 #[cfg(feature = "runtime")]
 pub mod loader {
+  #[cfg(not(target_arch = "wasm32"))]
   use std::cell::RefCell;
+  #[cfg(not(target_arch = "wasm32"))]
   use std::collections::BTreeMap;
 
-  use super::{EnvConfig, EnvError, EnvMap, EnvParseDiagnostic, EnvValueSource, FileReader, LoadedEnv, load_env_from_files, try_resolve_env_files};
+  #[cfg(not(target_arch = "wasm32"))]
+  use super::{EnvConfig, EnvError, EnvMap, EnvValueSource, FileReader, load_env_from_files, try_resolve_env_files};
+  use super::{EnvParseDiagnostic, LoadedEnv};
+  #[cfg(not(target_arch = "wasm32"))]
   use crate::config::EnvLoadOptions;
 
   #[derive(Debug, Clone, PartialEq)]
@@ -718,10 +723,12 @@ pub mod loader {
     pub loaded_files: Vec<String>,
   }
 
+  #[cfg(not(target_arch = "wasm32"))]
   struct TrackingReader<'a> {
     inner: &'a dyn FileReader,
     files: RefCell<Vec<String>>,
   }
+  #[cfg(not(target_arch = "wasm32"))]
   impl FileReader for TrackingReader<'_> {
     fn read_to_string(&self, path: &str) -> Result<String, EnvError> {
       let content = self.inner.read_to_string(path)?;
@@ -730,14 +737,17 @@ pub mod loader {
     }
   }
 
+  #[cfg(not(target_arch = "wasm32"))]
   pub fn resolve_effective_mode(opts: &EnvLoadOptions, penv: &BTreeMap<String, String>) -> String {
     opts.mode.as_deref().map(str::trim).filter(|m| !m.is_empty()).or_else(|| penv.get("CORDIS_ENV").map(|m| m.trim()).filter(|m| !m.is_empty())).unwrap_or("development").to_string()
   }
 
+  #[cfg(not(target_arch = "wasm32"))]
   pub fn build_env_config(opts: &EnvLoadOptions) -> EnvConfig {
     EnvConfig { mode: opts.mode.clone(), env_file_path: opts.env_files.clone(), ..EnvConfig::default() }
   }
 
+  #[cfg(not(target_arch = "wasm32"))]
   pub fn resolve_cli_env_files(opts: &EnvLoadOptions, penv: &BTreeMap<String, String>) -> Result<Vec<String>, EnvError> {
     if opts.env_files.is_empty() {
       return try_resolve_env_files(&build_env_config(opts), penv);
@@ -756,6 +766,7 @@ pub mod loader {
     Ok(out)
   }
 
+  #[cfg(not(target_arch = "wasm32"))]
   pub fn load_cli_env_with_reader(reader: &dyn FileReader, penv: &BTreeMap<String, String>, opts: &EnvLoadOptions) -> Result<CliEnvResult, EnvError> {
     let mode = resolve_effective_mode(opts, penv);
     if opts.no_env {
@@ -902,6 +913,7 @@ pub mod io {
   }
 
   /// Reads at most `max_bytes` from a regular file at `path`.
+  #[cfg(feature = "runtime")]
   pub fn read_bounded_bytes(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
     read_bounded_bytes_display(path, path, max_bytes)
   }
@@ -913,6 +925,7 @@ pub mod io {
   }
 
   /// Reads a UTF-8 regular file of at most `max_bytes` at `path`.
+  #[cfg(feature = "runtime")]
   pub fn read_bounded_string(path: &Path, max_bytes: usize) -> io::Result<String> {
     read_bounded_string_display(path, path, max_bytes)
   }
@@ -920,6 +933,7 @@ pub mod io {
   /// Atomically opens and reads at most `max_bytes` from a regular file at `path`
   /// without following symlinks in any path component.
   #[cfg(feature = "runtime")]
+  #[cfg(feature = "builder")]
   pub fn read_bounded_bytes_nofollow(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
     let file = cordis_fs::open_file_nofollow(path, cordis_fs::SafeOpenOptions::read_only())?;
     let mut buf = Vec::new();
@@ -931,6 +945,7 @@ pub mod io {
   /// Atomically opens and reads a UTF-8 regular file of at most `max_bytes` at `path`
   /// without following symlinks in any path component.
   #[cfg(feature = "runtime")]
+  #[cfg(feature = "builder")]
   pub fn read_bounded_string_nofollow(path: &Path, max_bytes: usize) -> io::Result<String> {
     let buf = read_bounded_bytes_nofollow(path, max_bytes)?;
     String::from_utf8(buf).map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("{}: {e}", path.display())))
@@ -969,7 +984,7 @@ pub mod io {
   fn random_temp_sibling(p: &Path) -> Result<std::path::PathBuf, String> {
     let mut r = [0u8; 16];
     getrandom::fill(&mut r).map_err(|e| format!("CSPRNG failed: {e}"))?;
-    let hex: String = r.iter().map(|b| format!("{b:02x}")).collect();
+    let hex = cordis_integrity::codec::encode_hex_lower(&r);
     let name = format!(".{}.tmp.{hex}", p.file_name().and_then(|n| n.to_str()).unwrap_or("key"));
     Ok(p.parent().filter(|d| !d.as_os_str().is_empty()).map_or_else(|| std::path::PathBuf::from(&name), |d| d.join(&name)))
   }

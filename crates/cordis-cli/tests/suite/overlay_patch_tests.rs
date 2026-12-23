@@ -1,4 +1,4 @@
-use cordis_cli::include::{ConfigValue, PatchOptions, apply_patches, overlay_layers_to_patches, parse_overlay_yaml, resolve_overlay_paths, validate_mode_name};
+use cordis_cli::{ConfigValue, PatchOptions, apply_patches, overlay_layers_to_patches, parse_overlay_yaml, resolve_overlay_paths, validate_mode_name};
 
 fn obj(entries: impl IntoIterator<Item = (&'static str, ConfigValue)>) -> ConfigValue {
   ConfigValue::object(entries.into_iter().map(|(k, v)| (k.to_owned(), v)).collect::<Vec<_>>())
@@ -73,17 +73,17 @@ fn insert_patch_validates_target_group_name_and_kind() {
   let mismatch = apply_patches(&base, &[PatchOptions { id: Some("g1".into()), name: Some("other-group".into()), insert: Some(vec![new_member.clone()]), overrides: Vec::new() }]);
   assert_eq!(mismatch.warnings.len(), 1);
   assert!(mismatch.warnings[0].format.contains("patch name mismatch for %C: expected %C"), "unexpected warning: {:?}", mismatch.warnings[0]);
-  assert_eq!(cordis_cli::include::group_members(&mismatch.data[0]).map(<[_]>::len), Some(1), "mismatched insert patch must not mutate group members");
+  assert_eq!(cordis_cli::group_members(&mismatch.data[0]).map(<[_]>::len), Some(1), "mismatched insert patch must not mutate group members");
 
   // 2. Matching `name` inserts cleanly with no warnings.
   let matched = apply_patches(&base, &[PatchOptions { id: Some("g1".into()), name: Some("@cordisjs/group".into()), insert: Some(vec![new_member.clone()]), overrides: Vec::new() }]);
   assert!(matched.warnings.is_empty(), "warnings: {:?}", matched.warnings);
-  assert_eq!(cordis_cli::include::group_members(&matched.data[0]).map(<[_]>::len), Some(2));
+  assert_eq!(cordis_cli::group_members(&matched.data[0]).map(<[_]>::len), Some(2));
 
   // 3. `name: None` continues to insert cleanly.
   let unnamed = apply_patches(&base, &[PatchOptions { id: Some("g1".into()), name: None, insert: Some(vec![new_member.clone()]), overrides: Vec::new() }]);
   assert!(unnamed.warnings.is_empty(), "warnings: {:?}", unnamed.warnings);
-  assert_eq!(cordis_cli::include::group_members(&unnamed.data[0]).map(<[_]>::len), Some(2));
+  assert_eq!(cordis_cli::group_members(&unnamed.data[0]).map(<[_]>::len), Some(2));
 
   // 4. Missing target vs. non-group target emit distinct warnings without mutating.
   let missing = apply_patches(&base, &[PatchOptions { id: Some("missing".into()), name: Some("@cordisjs/group".into()), insert: Some(vec![new_member.clone()]), overrides: Vec::new() }]);

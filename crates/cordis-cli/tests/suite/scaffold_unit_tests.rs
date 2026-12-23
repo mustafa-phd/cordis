@@ -1,9 +1,7 @@
 use std::io::Cursor;
 use std::path::Path;
 
-use cordis_cli::scaffold::{
-  BuiltinTemplate, CreateArgs, ScaffoldOptions, TargetState, ensure_safe_overwrite_target, prepare_dir, run_scaffold_with_args, run_scaffold_with_args_reader, write_template_files,
-};
+use cordis_cli::{BuiltinTemplate, CreateArgs, ScaffoldOptions, TargetState, ensure_safe_overwrite_target, prepare_dir, run_scaffold_with_args, run_scaffold_with_args_reader, write_template_files};
 
 use crate::common::TempDir;
 

@@ -6,16 +6,16 @@ use std::time::Duration;
 use crate::common;
 
 #[cfg(all(unix, feature = "hmr"))]
-use cordis_cli::builder::run_dev_with_shutdown;
-use cordis_cli::builder::{resolve_plugin_builds, resolve_plugin_toolchain, run_build};
+use cordis_cli::DevOptions;
 #[cfg(all(unix, feature = "hmr"))]
-use cordis_cli::cli::DevOptions;
-use cordis_cli::cli::{BuildOptions, KeygenOptions, SignLedgerOptions, SignWasmOptions, VerifyWasmOptions};
+use cordis_cli::WorkerConfig;
 #[cfg(all(unix, feature = "hmr"))]
-use cordis_cli::config::WorkerConfig;
-use cordis_cli::config::{BuildRunOptions, EnvLoadOptions, PluginBuildConfig, PluginToolchain};
-use cordis_cli::diagnostics::{CheckStatus, build_dependency_graph_for_config, build_dependency_graph_with_env_and_overrides, run_doctor_with_env_and_overrides};
-use cordis_cli::integrity::{run_keygen, run_sign_ledger, run_sign_wasm, run_verify_wasm};
+use cordis_cli::run_dev_with_shutdown;
+use cordis_cli::{BuildOptions, KeygenOptions, SignLedgerOptions, SignWasmOptions, VerifyWasmOptions};
+use cordis_cli::{BuildRunOptions, EnvLoadOptions, PluginBuildConfig, PluginToolchain};
+use cordis_cli::{CheckStatus, build_dependency_graph_for_config, build_dependency_graph_with_env_and_overrides, run_doctor_with_env_and_overrides};
+use cordis_cli::{resolve_plugin_builds, resolve_plugin_toolchain, run_build};
+use cordis_cli::{run_keygen, run_sign_ledger, run_sign_wasm, run_verify_wasm};
 use cordis_integrity::{IntegrityLedger, blake3_hash};
 #[cfg(all(unix, feature = "hmr"))]
 use cordis_package_wasm::WasmSignatureEnvelope;
@@ -172,8 +172,8 @@ async fn run_build_resolves_mode_overlays_and_rejects_malformed_yaml() {
 #[cfg(feature = "hmr")]
 #[test]
 fn format_hmr_reload_event_reports_failures_and_reloads() {
-  use cordis_cli::builder::format_hmr_reload_event;
-  use cordis_cli::hmr::{ReloadError, ReloadErrorPhase, ReloadEvent};
+  use cordis_cli::format_hmr_reload_event;
+  use cordis_cli::{ReloadError, ReloadErrorPhase, ReloadEvent};
 
   let fail_ev = ReloadEvent::Failed {
     path: "/tmp/p.wasm".into(),

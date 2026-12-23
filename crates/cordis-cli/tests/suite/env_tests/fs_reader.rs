@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use cordis_cli::env::{DEFAULT_MAX_ENV_FILE_BYTES, EnvConfig, EnvError, FileReader, FsFileReader, load_env_with_config};
+use cordis_cli::{DEFAULT_MAX_ENV_FILE_BYTES, EnvConfig, EnvError, FileReader, FsFileReader, load_env_with_config};
 
 use crate::common::TempDir;
 

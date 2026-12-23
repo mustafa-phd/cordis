@@ -16,12 +16,12 @@ pub const DEFAULT_CONFIG_PATH: &str = "./cordis.yml";
 pub const DEFAULT_WASM_BUILD_TARGET: &str = "wasm32-wasip2";
 pub const DEFAULT_DEV_DEBOUNCE_MS: u64 = 150;
 pub const DEFAULT_DEV_HMR_PORT: u16 = 0;
+#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 pub const DEFAULT_WIT_WORLD: &str = "plugin";
 pub const SUPPORTED_WIT_WORLDS: &[&str] = &["plugin"];
 pub const DEFAULT_SECRET_KEY_PATH: &str = "./cordis.ml-dsa-65.sk";
 pub const DEFAULT_PUBLIC_KEY_PATH: &str = "./cordis.ml-dsa-65.pk";
 pub const DEFAULT_ENV_PREFIX: &str = "CORDIS";
-pub use cordis_package_wasm::WASM_MANIFEST_SIDECAR_EXT;
 
 fn default_env_prefix() -> Option<String> {
   Some(DEFAULT_ENV_PREFIX.into())
@@ -68,180 +68,52 @@ impl Serialize for ConfigValueJson<'_> {
   }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ConfigDeError(String);
-
-impl fmt::Display for ConfigDeError {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str(&self.0)
-  }
-}
-
-impl std::error::Error for ConfigDeError {}
-
-impl serde::de::Error for ConfigDeError {
-  fn custom<T: fmt::Display>(msg: T) -> Self {
-    Self(msg.to_string())
-  }
-}
-
-struct ConfigValueDeserializer<'a> {
-  value: &'a ConfigValue,
-  normalize_keys: bool,
-  skip_null_fields: bool,
-}
-
-impl<'a> ConfigValueDeserializer<'a> {
-  fn new(value: &'a ConfigValue, normalize_keys: bool, skip_null_fields: bool) -> Self {
-    Self { value, normalize_keys, skip_null_fields }
-  }
-}
-
-struct ConfigSeqAccess<'a> {
-  iter: std::slice::Iter<'a, ConfigValue>,
-  normalize_keys: bool,
-  skip_null_fields: bool,
-}
-
-impl<'de> serde::de::SeqAccess<'de> for ConfigSeqAccess<'de> {
-  type Error = ConfigDeError;
-
-  fn next_element_seed<T: serde::de::DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, Self::Error> {
-    match self.iter.next() {
-      Some(v) => seed.deserialize(ConfigValueDeserializer::new(v, self.normalize_keys, self.skip_null_fields)).map(Some),
-      None => Ok(None),
-    }
-  }
-
-  fn size_hint(&self) -> Option<usize> {
-    Some(self.iter.len())
-  }
-}
-
-struct ConfigMapAccess<'a> {
-  iter: std::slice::Iter<'a, (String, ConfigValue)>,
-  next_val: Option<&'a ConfigValue>,
-  normalize_keys: bool,
-  skip_null_fields: bool,
-}
-
-impl<'de> serde::de::MapAccess<'de> for ConfigMapAccess<'de> {
-  type Error = ConfigDeError;
-
-  fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error> {
-    use serde::de::IntoDeserializer;
-    for (k, v) in &mut self.iter {
-      if self.skip_null_fields && matches!(v, ConfigValue::Null) {
-        continue;
+pub(crate) fn config_value_to_json(v: &ConfigValue, normalize_keys: bool, skip_null_fields: bool) -> serde_json::Value {
+  use serde_json::Value as J;
+  match v {
+    ConfigValue::Null => J::Null,
+    ConfigValue::Bool(b) => J::Bool(*b),
+    ConfigValue::Int(i) => J::Number((*i).into()),
+    ConfigValue::Float(f) => serde_json::Number::from_f64(*f).map_or(J::Null, J::Number),
+    ConfigValue::String(s) => J::String(s.clone()),
+    ConfigValue::Array(xs) => J::Array(xs.iter().map(|x| config_value_to_json(x, normalize_keys, skip_null_fields)).collect()),
+    ConfigValue::Object(es) => {
+      let mut map = serde_json::Map::with_capacity(es.len());
+      for (k, v) in es {
+        if skip_null_fields && matches!(v, ConfigValue::Null) {
+          continue;
+        }
+        let key = if normalize_keys && k.bytes().any(|b| b.is_ascii_uppercase()) { camel_to_snake(k) } else { k.clone() };
+        map.insert(key, config_value_to_json(v, normalize_keys, skip_null_fields));
       }
-      self.next_val = Some(v);
-      let key =
-        if self.normalize_keys && k.bytes().any(|b| b.is_ascii_uppercase()) { seed.deserialize(camel_to_snake(k).into_deserializer())? } else { seed.deserialize(k.as_str().into_deserializer())? };
-      return Ok(Some(key));
-    }
-    Ok(None)
-  }
-
-  fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Self::Error> {
-    let v = self.next_val.take().ok_or_else(|| ConfigDeError("map value requested without key".into()))?;
-    seed.deserialize(ConfigValueDeserializer::new(v, self.normalize_keys, self.skip_null_fields))
-  }
-}
-
-struct ConfigEnumAccess<'a> {
-  variant: &'a str,
-  value: &'a ConfigValue,
-  normalize_keys: bool,
-  skip_null_fields: bool,
-}
-
-impl<'de> serde::de::EnumAccess<'de> for ConfigEnumAccess<'de> {
-  type Error = ConfigDeError;
-  type Variant = ConfigValueDeserializer<'de>;
-
-  fn variant_seed<V: serde::de::DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, Self::Variant), Self::Error> {
-    use serde::de::IntoDeserializer;
-    let v = seed.deserialize(self.variant.into_deserializer())?;
-    Ok((v, ConfigValueDeserializer::new(self.value, self.normalize_keys, self.skip_null_fields)))
-  }
-}
-
-impl<'de> serde::de::VariantAccess<'de> for ConfigValueDeserializer<'de> {
-  type Error = ConfigDeError;
-
-  fn unit_variant(self) -> Result<(), Self::Error> {
-    match self.value {
-      ConfigValue::Null => Ok(()),
-      _ => Err(ConfigDeError("expected null for unit variant".into())),
+      J::Object(map)
     }
   }
+}
 
-  fn newtype_variant_seed<T: serde::de::DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value, Self::Error> {
-    seed.deserialize(self)
-  }
-
-  fn tuple_variant<V: serde::de::Visitor<'de>>(self, _len: usize, visitor: V) -> Result<V::Value, Self::Error> {
-    serde::Deserializer::deserialize_seq(self, visitor)
-  }
-
-  fn struct_variant<V: serde::de::Visitor<'de>>(self, _fields: &'static [&'static str], visitor: V) -> Result<V::Value, Self::Error> {
-    serde::Deserializer::deserialize_map(self, visitor)
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn normalize_json_keys(v: serde_json::Value) -> serde_json::Value {
+  use serde_json::Value as J;
+  match v {
+    J::Array(xs) => J::Array(xs.into_iter().map(normalize_json_keys).collect()),
+    J::Object(map) => J::Object(
+      map
+        .into_iter()
+        .map(|(k, v)| {
+          let key = if k.bytes().any(|b| b.is_ascii_uppercase()) { camel_to_snake(&k) } else { k };
+          (key, normalize_json_keys(v))
+        })
+        .collect(),
+    ),
+    other => other,
   }
 }
 
-impl<'de> serde::Deserializer<'de> for ConfigValueDeserializer<'de> {
-  type Error = ConfigDeError;
-
-  fn deserialize_any<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-    match self.value {
-      ConfigValue::Null => visitor.visit_unit(),
-      ConfigValue::Bool(b) => visitor.visit_bool(*b),
-      ConfigValue::Int(i) => visitor.visit_i64(*i),
-      ConfigValue::Float(f) if f.is_finite() => visitor.visit_f64(*f),
-      ConfigValue::Float(_) => visitor.visit_unit(),
-      ConfigValue::String(s) => visitor.visit_borrowed_str(s),
-      ConfigValue::Array(items) => visitor.visit_seq(ConfigSeqAccess { iter: items.iter(), normalize_keys: self.normalize_keys, skip_null_fields: self.skip_null_fields }),
-      ConfigValue::Object(entries) => {
-        visitor.visit_map(ConfigMapAccess { iter: entries.as_slice().iter(), next_val: None, normalize_keys: self.normalize_keys, skip_null_fields: self.skip_null_fields })
-      }
-    }
-  }
-
-  fn deserialize_option<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-    match self.value {
-      ConfigValue::Null => visitor.visit_none(),
-      ConfigValue::Float(f) if !f.is_finite() => visitor.visit_none(),
-      _ => visitor.visit_some(self),
-    }
-  }
-
-  fn deserialize_newtype_struct<V: serde::de::Visitor<'de>>(self, _name: &'static str, visitor: V) -> Result<V::Value, Self::Error> {
-    visitor.visit_newtype_struct(self)
-  }
-
-  fn deserialize_enum<V: serde::de::Visitor<'de>>(self, _name: &'static str, _variants: &'static [&'static str], visitor: V) -> Result<V::Value, Self::Error> {
-    use serde::de::IntoDeserializer;
-    match self.value {
-      ConfigValue::String(s) => visitor.visit_enum(s.as_str().into_deserializer()),
-      ConfigValue::Object(entries) if entries.len() == 1 => {
-        let (variant, value) = &entries.as_slice()[0];
-        visitor.visit_enum(ConfigEnumAccess { variant, value, normalize_keys: self.normalize_keys, skip_null_fields: self.skip_null_fields })
-      }
-      _ => Err(ConfigDeError("expected string or single-entry object for enum".into())),
-    }
-  }
-
-  serde::forward_to_deserialize_any! {
-    bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-    bytes byte_buf unit unit_struct seq tuple tuple_struct map struct identifier ignored_any
-  }
+pub(crate) fn deserialize_config_value<T: serde::de::DeserializeOwned>(v: &ConfigValue, normalize_keys: bool, skip_null_fields: bool) -> Result<T, serde_json::Error> {
+  serde_json::from_value(config_value_to_json(v, normalize_keys, skip_null_fields))
 }
 
-pub(crate) fn deserialize_config_value<T: serde::de::DeserializeOwned>(v: &ConfigValue, normalize_keys: bool, skip_null_fields: bool) -> Result<T, ConfigDeError> {
-  T::deserialize(ConfigValueDeserializer::new(v, normalize_keys, skip_null_fields))
-}
-
-pub(crate) fn extract_config<T: serde::de::DeserializeOwned>(v: &ConfigValue) -> Result<T, ConfigDeError> {
+pub(crate) fn extract_config<T: serde::de::DeserializeOwned>(v: &ConfigValue) -> Result<T, serde_json::Error> {
   deserialize_config_value(v, true, false)
 }
 
@@ -659,11 +531,12 @@ pub fn extract_plugin_builds(value: &ConfigValue) -> Result<Vec<PluginBuildConfi
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "integrity")]
 pub use cordis_package_wasm::find_wasm_sidecar_manifest;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_wasm_manifest_file(path: &std::path::Path) -> Result<cordis_package_wasm::WasmPluginManifest, String> {
-  let b = crate::io::read_bounded_bytes(path, crate::io::MAX_MANIFEST_FILE_BYTES).map_err(|e| format!("read manifest {}: {e}", path.display()))?;
+  let b = crate::env::io::read_bounded_bytes(path, crate::env::io::MAX_MANIFEST_FILE_BYTES).map_err(|e| format!("read manifest {}: {e}", path.display()))?;
   let is_json = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("json"));
   let m: cordis_package_wasm::WasmPluginManifest = if is_json {
     serde_json::from_slice(&b).map_err(|e| format!("invalid JSON manifest {}: {e}", path.display()))?
@@ -674,7 +547,7 @@ pub fn load_wasm_manifest_file(path: &std::path::Path) -> Result<cordis_package_
   Ok(m)
 }
 
-fn json_to_config_value(v: serde_json::Value) -> ConfigValue {
+pub(crate) fn json_to_config_value(v: serde_json::Value) -> ConfigValue {
   match v {
     serde_json::Value::Null => ConfigValue::Null,
     serde_json::Value::Bool(b) => ConfigValue::Bool(b),
@@ -766,6 +639,7 @@ pub fn compiled_features() -> Vec<String> {
 }
 
 /// Returns optional `full-services` Cargo feature names that are not enabled in this build.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn disabled_optional_features() -> Vec<&'static str> {
   COMPILED_FEATURES[3..].iter().filter(|&&(_, on)| !on).map(|&(name, _)| name).collect()
 }

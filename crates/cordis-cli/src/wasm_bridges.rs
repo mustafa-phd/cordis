@@ -1,10 +1,924 @@
 //! Built-in host service `postcard` RPC adapters for WASM plugins (`cordis:plugin@1.0.0`).
 
 #[cfg(any(feature = "server", feature = "http"))]
-mod net;
+mod net {
+  //! Network WASM RPC adapters: HTTP server route registration (`cordis-server`)
+  //! and outbound HTTP client / streaming (`cordis-http`).
+
+  #[cfg(feature = "server")]
+  pub mod server {
+    use crate::wasm_bridges::{decode_rpc, encode_rpc};
+    use cordis_core::lock::lock;
+    use cordis_core::{Context, FiberState};
+    use cordis_package_wasm::{
+      HttpRequestEnvelope, HttpResponseEnvelope, HttpStreamChunkRequest, HttpStreamChunkResponse, HttpStreamRouteCloseRequest, HttpStreamRouteCloseResponse, HttpStreamRouteResponse,
+      RegisterRouteRequest, RegisterRouteResponse, SERVICE_SERVER, UnregisterRouteRequest, UnregisterRouteResponse, WasmPluginHandle, WasmPluginHandleSlot, WasmRpcService,
+    };
+    use cordis_server::{BodyLimit, BoxByteStream, HttpError, HttpMiddleware, HttpRoute, RouteOptions, Server, ServerError};
+    use futures_util::stream;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    pub use cordis_package_wasm::DEFAULT_MAX_GLOBAL_ROUTES;
+    const STREAM_CHUNK_ENVELOPE_OVERHEAD: usize = 16;
+    const MAX_CONSECUTIVE_EMPTY_CHUNKS: usize = 8;
+    const DEFAULT_RESERVED_ROUTE_PREFIXES: &[&str] = &["/hmr"];
+
+    fn path_matches_prefix(path: &str, prefix: &str, case_insensitive: bool) -> bool {
+      let p = if prefix == "/" { "/" } else { prefix.trim_end_matches('/') };
+      if p.is_empty() {
+        return false;
+      }
+      if p == "/" {
+        return path.starts_with('/');
+      }
+      let pb = path.as_bytes();
+      let rb = p.as_bytes();
+      if pb.len() < rb.len() {
+        return false;
+      }
+      let head_matches = if case_insensitive { pb[..rb.len()].eq_ignore_ascii_case(rb) } else { &pb[..rb.len()] == rb };
+      head_matches && (pb.len() == rb.len() || pb[rb.len()] == b'/')
+    }
+
+    fn validate_plugin_route_path(path: &str, reserved_prefixes: &[String], allowed_prefixes: &[String]) -> Result<(), String> {
+      if !path.starts_with('/') || path.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n' | b'\\' | b'?' | b'#')) {
+        return Err(format!("access denied: invalid plugin route path {path:?}"));
+      }
+      if path
+        .as_bytes()
+        .windows(3)
+        .any(|w| w[0] == b'%' && (w[1..].eq_ignore_ascii_case(b"2e") || w[1..].eq_ignore_ascii_case(b"2f") || w[1..].eq_ignore_ascii_case(b"5c") || w[1..].eq_ignore_ascii_case(b"00")))
+      {
+        return Err(format!("access denied: route path {path:?} cannot contain percent-encoded traversal or control bytes"));
+      }
+      for seg in path.split('/') {
+        if seg == "." || seg == ".." {
+          return Err(format!("access denied: route path {path:?} cannot contain path traversal segments"));
+        }
+      }
+      if reserved_prefixes.iter().any(|pfx| path_matches_prefix(path, pfx, true)) {
+        return Err(format!("access denied: route path {path:?} targets a reserved host prefix"));
+      }
+      if !allowed_prefixes.is_empty() && !allowed_prefixes.iter().any(|pfx| path_matches_prefix(path, pfx, false)) {
+        return Err(format!("access denied: route path {path:?} is outside allowed route prefixes"));
+      }
+      Ok(())
+    }
+
+    #[derive(Clone)]
+    pub struct WasmHttpBridge {
+      server: Server,
+    }
+
+    impl WasmHttpBridge {
+      pub fn new(server: Server) -> Self {
+        Self { server }
+      }
+      pub fn server(&self) -> &Server {
+        &self.server
+      }
+    }
+
+    #[derive(Clone)]
+    struct RouteMountSpec {
+      method: String,
+      path: String,
+      event_name: String,
+      streaming: bool,
+      max_payload_bytes: usize,
+      ctx: Option<Context>,
+      handle_slot: Option<WasmPluginHandleSlot>,
+    }
+
+    struct RouteRecord {
+      spec: RouteMountSpec,
+      live_route: Option<Arc<HttpRoute>>,
+    }
+
+    fn is_stale_ctx(ctx: Option<&Context>) -> bool {
+      ctx.is_some_and(|c| matches!(c.fiber().state(), FiberState::Disposed | FiberState::Unloading | FiberState::Failed))
+    }
+
+    struct InboundStreamState {
+      handle: WasmPluginHandle,
+      stream_id: u64,
+      pending_initial: Option<Vec<u8>>,
+      max_payload_bytes: usize,
+      eof: bool,
+    }
+
+    impl Drop for InboundStreamState {
+      fn drop(&mut self) {
+        if !self.eof
+          && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+          let handle = self.handle.clone();
+          let stream_id = self.stream_id;
+          rt.spawn(async move {
+            let _ = handle.call_service_typed::<HttpStreamRouteCloseRequest, HttpStreamRouteCloseResponse>(SERVICE_SERVER, "stream_close", &HttpStreamRouteCloseRequest { stream_id }).await;
+          });
+        }
+      }
+    }
+
+    fn build_streaming_body(handle: WasmPluginHandle, stream_id: u64, initial_chunk: Vec<u8>, max_payload_bytes: usize) -> BoxByteStream {
+      let state = InboundStreamState { handle, stream_id, pending_initial: (!initial_chunk.is_empty()).then_some(initial_chunk), max_payload_bytes, eof: false };
+      Box::pin(stream::unfold(state, |mut st| async move {
+        if let Some(init) = st.pending_initial.take() {
+          return Some((Ok(init.into()), st));
+        }
+        if st.eof {
+          return None;
+        }
+        let chunk_budget = st.max_payload_bytes.saturating_sub(STREAM_CHUNK_ENVELOPE_OVERHEAD).max(1);
+        let mut empty_pulls = 0usize;
+        loop {
+          match st
+            .handle
+            .call_service_typed::<HttpStreamChunkRequest, HttpStreamChunkResponse>(SERVICE_SERVER, "stream_chunk", &HttpStreamChunkRequest { stream_id: st.stream_id, max_bytes: Some(chunk_budget) })
+            .await
+          {
+            Ok(resp) => {
+              if resp.chunk.len() > st.max_payload_bytes {
+                st.eof = true;
+                return Some((Err(ServerError::internal(format!("streaming response chunk ({} bytes) exceeds maximum allowed ({} bytes)", resp.chunk.len(), st.max_payload_bytes))), st));
+              }
+              if resp.eof {
+                st.eof = true;
+              }
+              if !resp.chunk.is_empty() {
+                return Some((Ok(resp.chunk.into()), st));
+              }
+              if st.eof {
+                return None;
+              }
+              empty_pulls += 1;
+              if empty_pulls >= MAX_CONSECUTIVE_EMPTY_CHUNKS {
+                st.eof = true;
+                return Some((Err(ServerError::internal("streaming route handler yielded too many consecutive empty chunks")), st));
+              }
+            }
+            Err(err) => {
+              st.eof = true;
+              return Some((Err(ServerError::internal(err.to_string())), st));
+            }
+          }
+        }
+      }))
+    }
+
+    struct RegistryInner {
+      bridge: Option<(u64, WasmHttpBridge)>,
+      routes: super::super::OwnedBridgeTable<RouteRecord>,
+      max_global_routes: usize,
+      reserved_prefixes: Vec<String>,
+      allowed_prefixes: Vec<String>,
+    }
+
+    impl Default for RegistryInner {
+      fn default() -> Self {
+        Self {
+          bridge: None,
+          routes: super::super::OwnedBridgeTable::default(),
+          max_global_routes: DEFAULT_MAX_GLOBAL_ROUTES,
+          reserved_prefixes: DEFAULT_RESERVED_ROUTE_PREFIXES.iter().map(|s| (*s).to_owned()).collect(),
+          allowed_prefixes: Vec::new(),
+        }
+      }
+    }
+
+    #[derive(Clone, Default)]
+    pub struct ServerRouteRegistry {
+      inner: Arc<Mutex<RegistryInner>>,
+      next_id: Arc<AtomicU64>,
+    }
+
+    impl ServerRouteRegistry {
+      pub fn new() -> Self {
+        Self { inner: Arc::default(), next_id: Arc::new(AtomicU64::new(1)) }
+      }
+
+      pub fn with_max_global_routes(self, max: usize) -> Self {
+        lock(&self.inner).max_global_routes = max;
+        self
+      }
+
+      pub fn with_allowed_route_prefixes(self, prefixes: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        lock(&self.inner).allowed_prefixes = prefixes.into_iter().map(Into::into).collect();
+        self
+      }
+
+      pub fn with_reserved_route_prefixes(self, prefixes: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        lock(&self.inner).reserved_prefixes = prefixes.into_iter().map(Into::into).collect();
+        self
+      }
+
+      pub fn route_count(&self) -> usize {
+        lock(&self.inner).routes.len()
+      }
+
+      fn mount_route(bridge: &WasmHttpBridge, spec: &RouteMountSpec) -> Result<Option<Arc<HttpRoute>>, String> {
+        let (Some(ctx), Some(slot)) = (spec.ctx.as_ref(), spec.handle_slot.clone()) else {
+          return Ok(None);
+        };
+        let event_name = spec.event_name.clone();
+        let streaming = spec.streaming;
+        let max_payload_bytes = spec.max_payload_bytes;
+        let middleware: HttpMiddleware = Arc::new(move |req, res, _next| {
+          let slot = slot.clone();
+          let ev = event_name.clone();
+          Box::pin(async move {
+            let Some(handle) = slot.get() else {
+              res.status(503).text("wasm route handler unavailable");
+              return Ok(None);
+            };
+            let method = req.method().to_owned();
+            let url = req.url().to_owned();
+            let path = req.path().to_owned();
+            let query = req.query().to_vec();
+            let headers: Vec<(String, String)> = req.headers().iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
+            let params: BTreeMap<String, String> = req.params().named.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            let body = req.bytes().await?;
+            if body.len() > max_payload_bytes {
+              return Err(HttpError::new(413, Some("Payload Too Large")).with_code("PAYLOAD_TOO_LARGE").into());
+            }
+            let envelope = HttpRequestEnvelope { method, url, path, query, headers, params, body };
+            if streaming {
+              match handle.call_service_typed::<HttpRequestEnvelope, HttpStreamRouteResponse>(SERVICE_SERVER, &ev, &envelope).await {
+                Ok(resp) => {
+                  if resp.initial_chunk.len() > max_payload_bytes {
+                    return Err(ServerError::internal(format!("streaming response initial chunk ({} bytes) exceeds maximum allowed ({max_payload_bytes} bytes)", resp.initial_chunk.len())));
+                  }
+                  res.status(resp.status);
+                  for (k, v) in resp.headers {
+                    res.set_header(k, v);
+                  }
+                  if resp.eof {
+                    res.bytes(resp.initial_chunk);
+                  } else {
+                    res.stream(build_streaming_body(handle, resp.stream_id, resp.initial_chunk, max_payload_bytes));
+                  }
+                  Ok(None)
+                }
+                Err(err) => Err(ServerError::internal(err.to_string())),
+              }
+            } else {
+              match handle.call_service_typed::<HttpRequestEnvelope, HttpResponseEnvelope>(SERVICE_SERVER, &ev, &envelope).await {
+                Ok(resp) => {
+                  res.status(resp.status);
+                  for (k, v) in resp.headers {
+                    res.set_header(k, v);
+                  }
+                  res.bytes(resp.body);
+                  Ok(None)
+                }
+                Err(err) => Err(ServerError::internal(err.to_string())),
+              }
+            }
+          })
+        });
+        let opts = if max_payload_bytes > 0 { RouteOptions::default().with_body_limit(BodyLimit::Bytes(max_payload_bytes)) } else { RouteOptions::default() };
+        let route = bridge.server().register_route(ctx, &spec.method, spec.path.clone(), middleware, opts).map_err(|e| e.to_string())?;
+        Ok(Some(route))
+      }
+
+      fn prune_stale_route(&self, route_id: u64) {
+        let removed = lock(&self.inner).routes.remove(route_id);
+        if let Some(entry) = removed {
+          let mut rec = entry.into_value_and_detach();
+          if let Some(live) = rec.live_route.take() {
+            live.dispose();
+          }
+        }
+      }
+
+      pub fn attach_http_bridge(&self, bridge: WasmHttpBridge) -> Result<u64, String> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (old_live, snapshot) = {
+          let mut g = lock(&self.inner);
+          g.bridge = Some((id, bridge.clone()));
+          let mut old_live = Vec::new();
+          let mut snapshot = Vec::with_capacity(g.routes.len());
+          for (route_id, rec) in g.routes.iter_mut() {
+            if let Some(old) = rec.live_route.take() {
+              old_live.push(old);
+            }
+            snapshot.push((route_id, rec.spec.clone()));
+          }
+          (old_live, snapshot)
+        };
+        for old in old_live {
+          old.dispose();
+        }
+        for (route_id, spec) in snapshot {
+          if is_stale_ctx(spec.ctx.as_ref()) {
+            self.prune_stale_route(route_id);
+            continue;
+          }
+          match Self::mount_route(&bridge, &spec) {
+            Ok(Some(live)) => {
+              let displaced = {
+                let mut g = lock(&self.inner);
+                if g.bridge.as_ref().is_some_and(|(cur, _)| *cur == id)
+                  && let Some(rec) = g.routes.get_mut(route_id)
+                {
+                  rec.live_route.replace(live)
+                } else {
+                  Some(live)
+                }
+              };
+              if let Some(d) = displaced {
+                d.dispose();
+              }
+            }
+            Ok(None) => {}
+            Err(err) => {
+              if is_stale_ctx(spec.ctx.as_ref()) || err.to_ascii_lowercase().contains("disposed") {
+                self.prune_stale_route(route_id);
+                continue;
+              }
+              return Err(err);
+            }
+          }
+        }
+        Ok(id)
+      }
+
+      pub fn detach_http_bridge(&self) {
+        let old_live: Vec<Arc<HttpRoute>> = {
+          let mut g = lock(&self.inner);
+          g.bridge = None;
+          g.routes.values_mut().filter_map(|rec| rec.live_route.take()).collect()
+        };
+        for old in old_live {
+          old.dispose();
+        }
+      }
+
+      pub fn detach_http_bridge_if(&self, id: u64) -> bool {
+        let (hit, old_live) = {
+          let mut g = lock(&self.inner);
+          let hit = g.bridge.as_ref().is_some_and(|(cur, _)| *cur == id);
+          let old_live = if hit {
+            g.bridge = None;
+            g.routes.values_mut().filter_map(|rec| rec.live_route.take()).collect()
+          } else {
+            Vec::new()
+          };
+          (hit, old_live)
+        };
+        for old in old_live {
+          old.dispose();
+        }
+        hit
+      }
+    }
+
+    pub fn server_rpc_service(registry: ServerRouteRegistry) -> WasmRpcService {
+      WasmRpcService::new_sync_with_context(SERVICE_SERVER, move |caller, method, payload| match method {
+        "register_route" | "register_streaming_route" => {
+          let streaming = method == "register_streaming_route";
+          let req: RegisterRouteRequest = decode_rpc(&payload)?;
+          let (id, active_bridge, mount_spec) = {
+            let mut g = lock(&registry.inner);
+            if !caller.is_host() {
+              validate_plugin_route_path(&req.path, &g.reserved_prefixes, &g.allowed_prefixes)?;
+            }
+            if g.routes.len() >= g.max_global_routes {
+              return Err(format!("global route limit exceeded (max {} routes)", g.max_global_routes));
+            }
+            if g.routes.count(caller.owner_id()) >= caller.max_routes_per_plugin() {
+              return Err(format!("route limit exceeded (max {} routes per plugin)", caller.max_routes_per_plugin()));
+            }
+            let id = registry.next_id.fetch_add(1, Ordering::Relaxed);
+            let rec = RouteRecord {
+              spec: RouteMountSpec {
+                method: req.method,
+                path: req.path,
+                event_name: req.event_name,
+                streaming,
+                max_payload_bytes: caller.max_payload_bytes(),
+                ctx: caller.ctx().cloned(),
+                handle_slot: caller.plugin_handle().cloned(),
+              },
+              live_route: None,
+            };
+            let spec = g.bridge.as_ref().map(|_| rec.spec.clone());
+            let bridge = g.bridge.clone();
+            g.routes.insert(id, caller.owner_id(), rec);
+            (id, bridge, spec)
+          };
+          if let (Some((bridge_id, bridge)), Some(spec)) = (active_bridge, mount_spec) {
+            match ServerRouteRegistry::mount_route(&bridge, &spec) {
+              Ok(Some(live)) => {
+                let displaced = {
+                  let mut g = lock(&registry.inner);
+                  if g.bridge.as_ref().is_some_and(|(cur, _)| *cur == bridge_id)
+                    && let Some(rec) = g.routes.get_mut(id)
+                  {
+                    rec.live_route.replace(live)
+                  } else {
+                    Some(live)
+                  }
+                };
+                if let Some(d) = displaced {
+                  d.dispose();
+                }
+              }
+              Ok(None) => {}
+              Err(err) => {
+                let removed = lock(&registry.inner).routes.remove(id);
+                if let Some(entry) = removed
+                  && let Some(live) = entry.into_value_without_detach().live_route
+                {
+                  live.dispose();
+                }
+                return Err(err);
+              }
+            }
+          }
+          super::super::register_bridge_cleanup(
+            caller.ctx(),
+            &registry.inner,
+            id,
+            "server:route",
+            "route",
+            |g| &mut g.routes,
+            |g, id| g.routes.remove(id),
+            |rec| {
+              if let Some(live) = rec.live_route {
+                live.dispose();
+              }
+            },
+          )?;
+          encode_rpc(&RegisterRouteResponse { route_id: id })
+        }
+        "unregister_route" => {
+          let req: UnregisterRouteRequest = decode_rpc(&payload)?;
+          let removed = super::super::remove_owned_entry(
+            &registry.inner,
+            req.route_id,
+            caller,
+            |g| &g.routes,
+            |g, id| g.routes.remove(id),
+            |rec| {
+              if let Some(live) = rec.live_route {
+                live.dispose();
+              }
+            },
+          );
+          encode_rpc(&UnregisterRouteResponse { removed })
+        }
+        other => Err(format!("unknown server method \"{other}\"")),
+      })
+    }
+  }
+
+  #[cfg(feature = "http")]
+  pub mod http {
+    use crate::wasm_bridges::{decode_rpc, encode_rpc};
+    use cordis_core::Context;
+    use cordis_core::lock::lock;
+    use cordis_http::{BoxByteStream, Bytes, Http, HttpError, RedirectAction, RedirectMode, RequestBody, RequestConfig, ResponseBody};
+    use cordis_package_wasm::{
+      HttpRpcRequest, HttpRpcResponse, HttpStreamCloseRequest, HttpStreamCloseResponse, HttpStreamFinishRequest, HttpStreamOpenRequest, HttpStreamOpenResponse, HttpStreamReadRequest,
+      HttpStreamReadResponse, HttpStreamRequestOpenRequest, HttpStreamRequestOpenResponse, HttpStreamWriteRequest, HttpStreamWriteResponse, SERVICE_HTTP, WasmRpcCallerContext, WasmRpcService,
+    };
+    use futures_util::{StreamExt, stream};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::sync::{Mutex as AsyncMutex, mpsc};
+    use tokio::time::Instant;
+    use url::Url;
+
+    const STREAM_READ_ENVELOPE_OVERHEAD: usize = 16;
+    const UPLOAD_CHANNEL_CAPACITY: usize = 4;
+    pub const DEFAULT_MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
+    const MAX_UPLOAD_PAYLOAD_MULTIPLIER: usize = 64;
+
+    #[derive(Debug, Clone)]
+    pub struct WasmHttpPolicy {
+      pub block_private_ips: bool,
+      pub allow_loopback: bool,
+      pub max_redirects: usize,
+      pub default_timeout_ms: u64,
+      pub max_timeout_ms: u64,
+    }
+
+    impl Default for WasmHttpPolicy {
+      fn default() -> Self {
+        Self { block_private_ips: true, allow_loopback: false, max_redirects: 5, default_timeout_ms: 10_000, max_timeout_ms: 60_000 }
+      }
+    }
+
+    impl WasmHttpPolicy {
+      pub fn with_allow_loopback(mut self, allow: bool) -> Self {
+        self.allow_loopback = allow;
+        self
+      }
+      pub fn with_block_private_ips(mut self, block: bool) -> Self {
+        self.block_private_ips = block;
+        self
+      }
+      pub fn with_default_timeout_ms(mut self, ms: u64) -> Self {
+        self.default_timeout_ms = ms;
+        self
+      }
+      pub fn with_max_timeout_ms(mut self, ms: u64) -> Self {
+        self.max_timeout_ms = ms;
+        self
+      }
+    }
+
+    fn resolve_timeout_ms(policy: &WasmHttpPolicy, caller: &WasmRpcCallerContext, requested: Option<u64>) -> u64 {
+      let host_cap = policy.max_timeout_ms.min(caller.max_outbound_http_timeout_ms()).max(1);
+      let default_ms = policy.default_timeout_ms.clamp(1, host_cap);
+      requested.unwrap_or(default_ms).clamp(1, host_cap)
+    }
+
+    fn build_request_config(url: &str, method: String, headers: Vec<(String, String)>, timeout_ms: u64, policy: &WasmHttpPolicy, caller: &WasmRpcCallerContext) -> Result<RequestConfig, String> {
+      let parsed = Url::parse(url).map_err(|e| format!("invalid URL {url:?}: {e}"))?;
+      if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err(format!("unsupported HTTP URL scheme {:?}", parsed.scheme()));
+      }
+      caller.check_outbound_host(&parsed)?;
+
+      let mut cfg = RequestConfig::new()
+        .method(method)
+        .redirect(if policy.max_redirects > 0 { RedirectMode::Follow } else { RedirectMode::Manual })
+        .block_private_ips(policy.block_private_ips)
+        .allow_loopback(policy.allow_loopback)
+        .timeout(timeout_ms);
+
+      for (k, v) in headers {
+        cfg.config.headers.push_append(k, v);
+      }
+
+      let redirect_caller = caller.clone();
+      let max_redirects = policy.max_redirects;
+      cfg.on_redirect = Some(Arc::new(move |hop| {
+        let rc = redirect_caller.clone();
+        Box::pin(async move {
+          if hop.hop > max_redirects {
+            return Err(HttpError::config_error(format!("redirect limit exceeded ({max_redirects})")));
+          }
+          rc.check_outbound_host(&hop.to).map_err(HttpError::config_error)?;
+          Ok(RedirectAction::default())
+        })
+      }));
+
+      Ok(cfg)
+    }
+
+    enum CancelHandle {
+      Download(ResponseBody),
+      Upload(tokio::task::AbortHandle),
+    }
+
+    impl CancelHandle {
+      fn cancel(self) {
+        match self {
+          Self::Download(body) => body.cancel(),
+          Self::Upload(abort) => abort.abort(),
+        }
+      }
+    }
+
+    enum StreamState {
+      Download {
+        stream: BoxByteStream,
+        pending: Bytes,
+      },
+      Upload {
+        tx: Option<mpsc::Sender<Result<Bytes, HttpError>>>,
+        response_task: Option<tokio::task::JoinHandle<Result<cordis_http::HttpResponse, String>>>,
+        bytes_written: usize,
+        max_upload_bytes: usize,
+      },
+      Closed,
+    }
+
+    struct HttpStreamHandle {
+      timeout_ms: u64,
+      deadline: Instant,
+      cancel: Mutex<Option<CancelHandle>>,
+      state: AsyncMutex<StreamState>,
+    }
+
+    impl HttpStreamHandle {
+      fn cancel(&self) {
+        if let Some(c) = lock(&self.cancel).take() {
+          c.cancel();
+        }
+      }
+    }
+
+    #[derive(Default)]
+    struct HttpStreamRegistry {
+      streams: super::super::OwnedBridgeTable<Arc<HttpStreamHandle>>,
+    }
+
+    impl HttpStreamRegistry {
+      fn get_owned(&self, id: u64, caller: &WasmRpcCallerContext) -> Result<Arc<HttpStreamHandle>, String> {
+        let Some(entry) = self.streams.get_entry(id) else {
+          return Err(format!("HTTP stream {id} not found or already closed"));
+        };
+        if !caller.is_host() && entry.owner != caller.owner_id() {
+          return Err(format!("HTTP stream {id} does not belong to caller"));
+        }
+        Ok(Arc::clone(&entry.value))
+      }
+    }
+
+    struct QuotaReservation {
+      registry: Arc<Mutex<HttpStreamRegistry>>,
+      owner: Option<u64>,
+      committed: bool,
+    }
+
+    impl QuotaReservation {
+      fn acquire(registry: &Arc<Mutex<HttpStreamRegistry>>, owner: Option<u64>, max_streams: usize) -> Result<Self, String> {
+        let mut g = lock(registry);
+        if g.streams.count(owner) >= max_streams {
+          return Err(format!("open HTTP stream limit exceeded (max {max_streams} open streams per plugin)"));
+        }
+        g.streams.reserve(owner);
+        Ok(Self { registry: Arc::clone(registry), owner, committed: false })
+      }
+
+      fn commit(mut self, id: u64, handle: Arc<HttpStreamHandle>) {
+        lock(&self.registry).streams.insert_reserved(id, self.owner, handle);
+        self.committed = true;
+      }
+    }
+
+    impl Drop for QuotaReservation {
+      fn drop(&mut self) {
+        if !self.committed {
+          lock(&self.registry).streams.release_reservation(self.owner);
+        }
+      }
+    }
+
+    fn register_stream_cleanup(ctx: Option<&Context>, registry: &Arc<Mutex<HttpStreamRegistry>>, id: u64) -> Result<(), String> {
+      super::super::register_bridge_cleanup(ctx, registry, id, "http:stream", "HTTP stream", |g| &mut g.streams, |g, id| g.streams.remove(id), |h| h.cancel())
+    }
+
+    fn close_and_remove(registry: &Arc<Mutex<HttpStreamRegistry>>, id: u64) {
+      let removed = lock(registry).streams.remove(id);
+      if let Some(entry) = removed {
+        let h = entry.into_value_and_detach();
+        h.cancel();
+      }
+    }
+
+    fn close_stream_state(mut state: tokio::sync::MutexGuard<'_, StreamState>, registry: &Arc<Mutex<HttpStreamRegistry>>, id: u64) {
+      *state = StreamState::Closed;
+      drop(state);
+      close_and_remove(registry, id);
+    }
+
+    pub fn http_client_rpc_service_with_policy(http: Arc<Http>, policy: WasmHttpPolicy) -> WasmRpcService {
+      http_client_rpc_service_with_upload_limit(http, policy, DEFAULT_MAX_UPLOAD_BYTES)
+    }
+
+    pub fn http_client_rpc_service_with_upload_limit(http: Arc<Http>, policy: WasmHttpPolicy, max_upload_bytes_cap: usize) -> WasmRpcService {
+      let registry: Arc<Mutex<HttpStreamRegistry>> = Arc::new(Mutex::new(HttpStreamRegistry::default()));
+      let next_id = Arc::new(AtomicU64::new(1));
+
+      WasmRpcService::new_with_context(SERVICE_HTTP, move |caller, method, payload| {
+        let http = Arc::clone(&http);
+        let policy = policy.clone();
+        let caller = caller.clone();
+        let registry = Arc::clone(&registry);
+        let next_id = Arc::clone(&next_id);
+        let method = method.to_owned();
+        Box::pin(async move {
+          match method.as_str() {
+            "request" => {
+              let req: HttpRpcRequest = decode_rpc(&payload)?;
+              let max_bytes = caller.max_payload_bytes();
+              if req.body.len() > max_bytes {
+                return Err(format!("HTTP request body ({} bytes) exceeds maximum allowed ({max_bytes} bytes)", req.body.len()));
+              }
+              let timeout_ms = resolve_timeout_ms(&policy, &caller, req.timeout_ms);
+              let mut cfg = build_request_config(&req.url, req.method, req.headers, timeout_ms, &policy, &caller)?.max_body_bytes(max_bytes.max(1));
+              if !req.body.is_empty() {
+                cfg.body = RequestBody::from(req.body);
+              }
+
+              let map_http_err = |e: HttpError| {
+                let msg = e.to_string();
+                if msg.contains("max_body_bytes") { format!("HTTP response body exceeds maximum allowed ({max_bytes} bytes): {msg}") } else { msg }
+              };
+              let (status, headers, body) = tokio::time::timeout(Duration::from_millis(timeout_ms), async {
+                let resp = http.request(&req.url, cfg).await.map_err(map_http_err)?;
+                let status = resp.status;
+                let headers: Vec<(String, String)> = resp.headers.iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
+                let body = resp.bytes().await.map_err(map_http_err)?.to_vec();
+                Ok::<_, String>((status, headers, body))
+              })
+              .await
+              .map_err(|_| format!("HTTP request timed out after {timeout_ms}ms"))??;
+              if body.len() > max_bytes {
+                return Err(format!("HTTP response body ({} bytes) exceeds maximum allowed ({max_bytes} bytes)", body.len()));
+              }
+              encode_rpc(&HttpRpcResponse { status, headers, body })
+            }
+            "stream_open" => {
+              let req: HttpStreamOpenRequest = decode_rpc(&payload)?;
+              let max_bytes = caller.max_payload_bytes();
+              if req.body.len() > max_bytes {
+                return Err(format!("HTTP request body ({} bytes) exceeds maximum allowed ({max_bytes} bytes)", req.body.len()));
+              }
+              let timeout_ms = resolve_timeout_ms(&policy, &caller, req.timeout_ms);
+              let mut cfg = build_request_config(&req.url, req.method, req.headers, timeout_ms, &policy, &caller)?;
+              if !req.body.is_empty() {
+                cfg.body = RequestBody::from(req.body);
+              }
+
+              let reservation = QuotaReservation::acquire(&registry, caller.owner_id(), caller.max_open_http_streams())?;
+              let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+              let resp = tokio::time::timeout_at(deadline, http.request(&req.url, cfg)).await.map_err(|_| format!("HTTP stream open timed out after {timeout_ms}ms"))?.map_err(|e| e.to_string())?;
+
+              let status = resp.status;
+              let headers: Vec<(String, String)> = resp.headers.iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
+              let cancel_body = resp.body.clone();
+              let stream = resp.stream();
+              let stream_id = next_id.fetch_add(1, Ordering::Relaxed);
+              let handle = Arc::new(HttpStreamHandle {
+                timeout_ms,
+                deadline,
+                cancel: Mutex::new(Some(CancelHandle::Download(cancel_body))),
+                state: AsyncMutex::new(StreamState::Download { stream, pending: Bytes::new() }),
+              });
+              reservation.commit(stream_id, handle);
+              register_stream_cleanup(caller.ctx(), &registry, stream_id)?;
+              encode_rpc(&HttpStreamOpenResponse { stream_id, status, headers })
+            }
+            "stream_read" => {
+              let req: HttpStreamReadRequest = decode_rpc(&payload)?;
+              let handle = lock(&registry).get_owned(req.stream_id, &caller)?;
+              let max_chunk = caller.max_payload_bytes().saturating_sub(STREAM_READ_ENVELOPE_OVERHEAD).max(1);
+              let limit = req.max_bytes.unwrap_or(max_chunk).clamp(1, max_chunk);
+
+              let mut state = handle.state.lock().await;
+              let StreamState::Download { stream, pending } = &mut *state else {
+                return Err(format!("HTTP stream {} is not in readable download state", req.stream_id));
+              };
+
+              if !pending.is_empty() {
+                let take = pending.len().min(limit);
+                let chunk = pending.split_to(take).to_vec();
+                return encode_rpc(&HttpStreamReadResponse { chunk, eof: false });
+              }
+
+              loop {
+                match tokio::time::timeout_at(handle.deadline, stream.next()).await {
+                  Err(_) => {
+                    close_stream_state(state, &registry, req.stream_id);
+                    return Err(format!("HTTP stream {} timed out after {}ms", req.stream_id, handle.timeout_ms));
+                  }
+                  Ok(None) => {
+                    close_stream_state(state, &registry, req.stream_id);
+                    return encode_rpc(&HttpStreamReadResponse { chunk: Vec::new(), eof: true });
+                  }
+                  Ok(Some(Err(err))) => {
+                    close_stream_state(state, &registry, req.stream_id);
+                    return Err(err.to_string());
+                  }
+                  Ok(Some(Ok(mut bytes))) => {
+                    if bytes.is_empty() {
+                      continue;
+                    }
+                    let chunk = if bytes.len() > limit {
+                      let head = bytes.split_to(limit);
+                      *pending = bytes;
+                      head.to_vec()
+                    } else {
+                      bytes.to_vec()
+                    };
+                    return encode_rpc(&HttpStreamReadResponse { chunk, eof: false });
+                  }
+                }
+              }
+            }
+            "stream_close" => {
+              let req: HttpStreamCloseRequest = decode_rpc(&payload)?;
+              let closed = super::super::remove_owned_entry(&registry, req.stream_id, &caller, |g| &g.streams, |g, id| g.streams.remove(id), |h| h.cancel());
+              encode_rpc(&HttpStreamCloseResponse { closed })
+            }
+            "stream_request_open" => {
+              let req: HttpStreamRequestOpenRequest = decode_rpc(&payload)?;
+              let timeout_ms = resolve_timeout_ms(&policy, &caller, req.timeout_ms);
+              let mut cfg = build_request_config(&req.url, req.method, req.headers, timeout_ms, &policy, &caller)?;
+              let reservation = QuotaReservation::acquire(&registry, caller.owner_id(), caller.max_open_http_streams())?;
+              let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+              let max_upload_bytes = caller.max_payload_bytes().saturating_mul(MAX_UPLOAD_PAYLOAD_MULTIPLIER).min(max_upload_bytes_cap);
+
+              let (tx, rx) = mpsc::channel::<Result<Bytes, HttpError>>(UPLOAD_CHANNEL_CAPACITY);
+              let body_stream = stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) });
+              cfg.body = RequestBody::stream(body_stream, None);
+
+              let url = req.url;
+              let response_task = tokio::spawn(async move {
+                tokio::time::timeout_at(deadline, http.request(&url, cfg)).await.map_err(|_| format!("HTTP upload stream timed out after {timeout_ms}ms"))?.map_err(|e| e.to_string())
+              });
+              let abort_handle = response_task.abort_handle();
+              let stream_id = next_id.fetch_add(1, Ordering::Relaxed);
+              let handle = Arc::new(HttpStreamHandle {
+                timeout_ms,
+                deadline,
+                cancel: Mutex::new(Some(CancelHandle::Upload(abort_handle))),
+                state: AsyncMutex::new(StreamState::Upload { tx: Some(tx), response_task: Some(response_task), bytes_written: 0, max_upload_bytes }),
+              });
+              reservation.commit(stream_id, handle);
+              register_stream_cleanup(caller.ctx(), &registry, stream_id)?;
+              encode_rpc(&HttpStreamRequestOpenResponse { stream_id })
+            }
+            "stream_write" => {
+              let req: HttpStreamWriteRequest = decode_rpc(&payload)?;
+              let max_bytes = caller.max_payload_bytes();
+              if req.chunk.len() > max_bytes {
+                return Err(format!("HTTP upload chunk ({} bytes) exceeds maximum allowed ({max_bytes} bytes)", req.chunk.len()));
+              }
+              let handle = lock(&registry).get_owned(req.stream_id, &caller)?;
+              let mut state = handle.state.lock().await;
+              let StreamState::Upload { tx: Some(tx), bytes_written, max_upload_bytes, .. } = &mut *state else {
+                return Err(format!("HTTP stream {} is not in writable upload state", req.stream_id));
+              };
+              let len = req.chunk.len();
+              let limit = *max_upload_bytes;
+              let Some(next_total) = bytes_written.checked_add(len).filter(|&t| t <= limit) else {
+                close_stream_state(state, &registry, req.stream_id);
+                return Err(format!("HTTP upload stream {} exceeds maximum cumulative upload size ({limit} bytes)", req.stream_id));
+              };
+              if len > 0 {
+                match tokio::time::timeout_at(handle.deadline, tx.send(Ok(Bytes::from(req.chunk)))).await {
+                  Ok(Ok(())) => {
+                    *bytes_written = next_total;
+                  }
+                  Ok(Err(_)) => {
+                    close_stream_state(state, &registry, req.stream_id);
+                    return Err(format!("HTTP upload stream {} closed by remote", req.stream_id));
+                  }
+                  Err(_) => {
+                    close_stream_state(state, &registry, req.stream_id);
+                    return Err(format!("HTTP upload stream {} timed out after {}ms", req.stream_id, handle.timeout_ms));
+                  }
+                }
+              }
+              encode_rpc(&HttpStreamWriteResponse { written: len })
+            }
+            "stream_finish" => {
+              let req: HttpStreamFinishRequest = decode_rpc(&payload)?;
+              let handle = lock(&registry).get_owned(req.stream_id, &caller)?;
+              let mut state = handle.state.lock().await;
+              let task = match &mut *state {
+                StreamState::Upload { tx, response_task, .. } => {
+                  tx.take();
+                  response_task.take().ok_or_else(|| format!("HTTP upload stream {} already finished", req.stream_id))?
+                }
+                _ => return Err(format!("HTTP stream {} is not an active upload stream", req.stream_id)),
+              };
+
+              let resp = match tokio::time::timeout_at(handle.deadline, task).await {
+                Ok(Ok(Ok(r))) => r,
+                Ok(Ok(Err(err))) => {
+                  close_stream_state(state, &registry, req.stream_id);
+                  return Err(err);
+                }
+                Ok(Err(join_err)) => {
+                  close_stream_state(state, &registry, req.stream_id);
+                  return Err(format!("HTTP upload task failed: {join_err}"));
+                }
+                Err(_) => {
+                  close_stream_state(state, &registry, req.stream_id);
+                  return Err(format!("HTTP upload stream {} timed out after {}ms", req.stream_id, handle.timeout_ms));
+                }
+              };
+
+              let status = resp.status;
+              let headers: Vec<(String, String)> = resp.headers.iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
+              let cancel_body = resp.body.clone();
+              let stream = resp.stream();
+              *lock(&handle.cancel) = Some(CancelHandle::Download(cancel_body));
+              *state = StreamState::Download { stream, pending: Bytes::new() };
+              encode_rpc(&HttpStreamOpenResponse { stream_id: req.stream_id, status, headers })
+            }
+            other => Err(format!("unknown http method \"{other}\"")),
+          }
+        })
+      })
+    }
+  }
+}
 
 #[cfg(feature = "http")]
-pub use net::http::{DEFAULT_MAX_UPLOAD_BYTES, WasmHttpPolicy, http_client_rpc_service_with_policy, http_client_rpc_service_with_upload_limit};
+pub use net::http::{WasmHttpPolicy, http_client_rpc_service_with_policy, http_client_rpc_service_with_upload_limit};
 #[cfg(feature = "server")]
 pub use net::server::{ServerRouteRegistry, WasmHttpBridge, server_rpc_service};
 #[cfg(not(feature = "server"))]
@@ -17,7 +931,7 @@ impl ServerRouteRegistry {
   }
 }
 
-pub use fs::{DEFAULT_MAX_READ_DIR_ENTRIES, WasmFsScope, fs_rpc_service, fs_rpc_service_with_max_dir_entries};
+pub use fs::{WasmFsScope, fs_rpc_service, fs_rpc_service_with_max_dir_entries};
 pub use kv::{KvStore, kv_rpc_service};
 #[cfg(feature = "ssr")]
 pub use ssr::{SsrBridge, ssr_rpc_service};
@@ -225,6 +1139,24 @@ where
       }
       Err(format!("failed to register {kind} cleanup on plugin fiber: {err}"))
     }
+  }
+}
+
+#[cfg(any(feature = "server", feature = "http", feature = "timer", feature = "ssr"))]
+fn remove_owned_entry<S, T>(
+  state: &std::sync::Mutex<S>, id: u64, caller: &WasmRpcCallerContext, table: impl FnOnce(&S) -> &OwnedBridgeTable<T>, remove: impl FnOnce(&mut S, u64) -> Option<OwnedBridgeEntry<T>>,
+  cleanup: impl FnOnce(T),
+) -> bool {
+  let removed = {
+    let mut g = cordis_core::lock::lock(state);
+    if table(&g).is_accessible_by(id, caller.is_host(), caller.owner_id()) { remove(&mut g, id) } else { None }
+  };
+  match removed {
+    Some(entry) => {
+      cleanup(entry.into_value_and_detach());
+      true
+    }
+    None => false,
   }
 }
 
@@ -733,36 +1665,7 @@ pub mod kv {
       }
     }
 
-    pub fn list_keys(&self, store: &str, prefix: Option<&str>) -> Vec<String> {
-      let now = Instant::now();
-      let Some(bucket) = self.inner.get_bucket(store) else {
-        return Vec::new();
-      };
-      let g = read(&bucket);
-      let mut keys = Vec::new();
-      match prefix.filter(|p| !p.is_empty()) {
-        Some(p) => {
-          for k in g.sorted_keys.range::<str, _>((Bound::Included(p), Bound::Unbounded)) {
-            if !k.starts_with(p) {
-              break;
-            }
-            if g.entries.get(k).is_some_and(|e| e.expires_at.is_none_or(|t| t > now)) {
-              keys.push(k.as_ref().to_owned());
-            }
-          }
-        }
-        None => {
-          for k in &g.sorted_keys {
-            if g.entries.get(k).is_some_and(|e| e.expires_at.is_none_or(|t| t > now)) {
-              keys.push(k.as_ref().to_owned());
-            }
-          }
-        }
-      }
-      keys
-    }
-
-    pub fn list_keys_bounded(&self, store: &str, prefix: Option<&str>, max_bytes: usize) -> Result<Vec<String>, String> {
+    fn list_keys_impl(&self, store: &str, prefix: Option<&str>, max_bytes: Option<usize>) -> Result<Vec<String>, String> {
       let now = Instant::now();
       let Some(bucket) = self.inner.get_bucket(store) else {
         return Ok(Vec::new());
@@ -774,9 +1677,11 @@ pub mod kv {
         if !g.entries.get(k).is_some_and(|e| e.expires_at.is_none_or(|t| t > now)) {
           return Ok(());
         }
-        used = used.checked_add(k.len()).ok_or_else(|| format!("kv list_keys payload exceeds maximum allowed ({max_bytes} bytes)"))?;
-        if used > max_bytes {
-          return Err(format!("kv list_keys payload ({used} bytes) exceeds maximum allowed ({max_bytes} bytes)"));
+        if let Some(limit) = max_bytes {
+          used = used.checked_add(k.len()).ok_or_else(|| format!("kv list_keys payload exceeds maximum allowed ({limit} bytes)"))?;
+          if used > limit {
+            return Err(format!("kv list_keys payload ({used} bytes) exceeds maximum allowed ({limit} bytes)"));
+          }
         }
         keys.push(k.as_ref().to_owned());
         Ok(())
@@ -797,6 +1702,14 @@ pub mod kv {
         }
       }
       Ok(keys)
+    }
+
+    pub fn list_keys(&self, store: &str, prefix: Option<&str>) -> Vec<String> {
+      self.list_keys_impl(store, prefix, None).unwrap_or_default()
+    }
+
+    pub fn list_keys_bounded(&self, store: &str, prefix: Option<&str>, max_bytes: usize) -> Result<Vec<String>, String> {
+      self.list_keys_impl(store, prefix, Some(max_bytes))
     }
   }
 
@@ -1472,17 +2385,7 @@ pub mod timer {
       }
       "cancel" => {
         let req: CancelTimerRequest = decode_rpc(&payload)?;
-        let removed = {
-          let mut g = lock(&state);
-          if g.handles.is_accessible_by(req.timer_id, caller.is_host(), caller.owner_id()) { g.remove_handle(req.timer_id) } else { None }
-        };
-        let cancelled = if let Some(entry) = removed {
-          let val = entry.into_value_and_detach();
-          val.handle.dispose();
-          true
-        } else {
-          false
-        };
+        let cancelled = super::remove_owned_entry(&state, req.timer_id, caller, |g| &g.handles, TimerBridgeState::remove_handle, |v| v.handle.dispose());
         encode_rpc(&CancelTimerResponse { cancelled })
       }
       "schedule_cron" => {
@@ -1888,17 +2791,8 @@ pub mod ssr {
           }
           "unregister_head_hook" => {
             let req: UnregisterHeadHookRequest = decode_rpc(&payload)?;
-            let removed = {
-              let mut g = lock(&bridge.inner);
-              if g.head_hooks.is_accessible_by(req.hook_id, caller.is_host(), caller.owner_id()) { g.remove_head_hook(req.hook_id) } else { None }
-            };
-            let was_removed = if let Some(entry) = removed {
-              let _ = entry.into_value_and_detach();
-              true
-            } else {
-              false
-            };
-            encode_rpc(&UnregisterHeadHookResponse { removed: was_removed })
+            let removed = super::remove_owned_entry(&bridge.inner, req.hook_id, &caller, |g| &g.head_hooks, SsrInner::remove_head_hook, |_| {});
+            encode_rpc(&UnregisterHeadHookResponse { removed })
           }
           "register_slot_provider" => {
             let req: RegisterSlotProviderRequest = decode_rpc(&payload)?;
@@ -1919,17 +2813,8 @@ pub mod ssr {
           }
           "unregister_slot_provider" => {
             let req: UnregisterSlotProviderRequest = decode_rpc(&payload)?;
-            let removed = {
-              let mut g = lock(&bridge.inner);
-              if g.slot_providers.is_accessible_by(req.slot_id, caller.is_host(), caller.owner_id()) { g.remove_slot_provider(req.slot_id) } else { None }
-            };
-            let was_removed = if let Some(entry) = removed {
-              let _ = entry.into_value_and_detach();
-              true
-            } else {
-              false
-            };
-            encode_rpc(&UnregisterSlotProviderResponse { removed: was_removed })
+            let removed = super::remove_owned_entry(&bridge.inner, req.slot_id, &caller, |g| &g.slot_providers, SsrInner::remove_slot_provider, |_| {});
+            encode_rpc(&UnregisterSlotProviderResponse { removed })
           }
           "render_fragment" => {
             let req: RenderFragmentRequest = decode_rpc(&payload)?;

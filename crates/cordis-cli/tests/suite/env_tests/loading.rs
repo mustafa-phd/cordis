@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use cordis_cli::env::{EnvConfig, EnvError, EnvParseDiagnosticKind, EnvValueSource, FileReader, LoadedEnv, load_env_with_config, try_resolve_env_files};
+use cordis_cli::{EnvConfig, EnvError, EnvParseDiagnosticKind, EnvValueSource, FileReader, LoadedEnv, load_env_with_config, try_resolve_env_files};
 
 #[derive(Default)]
 struct MemReader(BTreeMap<String, String>);
@@ -374,7 +374,7 @@ fn load_env_from_files_supports_pre_resolved_paths_and_enforces_explicit_flag() 
   process_env.insert("PROC".into(), "yes".into());
 
   let files = vec!["/etc/cordis/base.env".to_string(), "/run/secrets/override.env".to_string()];
-  let loaded = cordis_cli::env::load_env_from_files(&reader, &process_env, &files, true, &EnvConfig::default()).expect("pre-resolved absolute paths should load via load_env_from_files");
+  let loaded = cordis_cli::load_env_from_files(&reader, &process_env, &files, true, &EnvConfig::default()).expect("pre-resolved absolute paths should load via load_env_from_files");
   assert_eq!(loaded.env.get("A"), Some("1"));
   assert_eq!(loaded.env.get("B"), Some("secret"));
   assert_eq!(loaded.env.get("C"), Some("1-secret"));
@@ -382,11 +382,11 @@ fn load_env_from_files_supports_pre_resolved_paths_and_enforces_explicit_flag() 
   assert_eq!(loaded.sources.get("B"), Some(&EnvValueSource::File { file: "/run/secrets/override.env".into(), line: 1 }));
 
   // Explicit mode rejects empty file list and missing files.
-  assert!(matches!(cordis_cli::env::load_env_from_files(&reader, &process_env, &[], true, &EnvConfig::default()), Err(EnvError::Config(_))));
-  assert!(matches!(cordis_cli::env::load_env_from_files(&reader, &process_env, &["/missing.env".to_string()], true, &EnvConfig::default()), Err(EnvError::NotFound(_))));
+  assert!(matches!(cordis_cli::load_env_from_files(&reader, &process_env, &[], true, &EnvConfig::default()), Err(EnvError::Config(_))));
+  assert!(matches!(cordis_cli::load_env_from_files(&reader, &process_env, &["/missing.env".to_string()], true, &EnvConfig::default()), Err(EnvError::NotFound(_))));
 
   // Non-explicit mode skips missing files cleanly.
-  let cascade = cordis_cli::env::load_env_from_files(&reader, &process_env, &["/missing.env".to_string(), "/etc/cordis/base.env".to_string()], false, &EnvConfig::default())
+  let cascade = cordis_cli::load_env_from_files(&reader, &process_env, &["/missing.env".to_string(), "/etc/cordis/base.env".to_string()], false, &EnvConfig::default())
     .expect("non-explicit mode should skip missing files");
   assert_eq!(cascade.env.get("A"), Some("1"));
 }

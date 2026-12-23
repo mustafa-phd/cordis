@@ -3,8 +3,10 @@
 
 use std::fmt::Write as _;
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::env::{EnvError, is_sensitive_key};
 use crate::include::GROUP_NAME;
+#[cfg(not(target_arch = "wasm32"))]
 pub use crate::include::lookup_config_key;
 use crate::include::parse_yaml;
 #[cfg(not(target_arch = "wasm32"))]
@@ -14,14 +16,14 @@ use serde::Serialize;
 
 use crate::cli::GraphFormat;
 use crate::config::{ConfigValueJson, builtin_service_feature, extract_plugin_builds, validate_wasm_plugin_path, walk_config_objects};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::env::loader::CliEnvResult;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub const WASM_POLICY_STATUS: &str = "WASM-only (native .node/.so/.dylib/.dll forbidden)";
 pub const REDACTED_VALUE: &str = "[REDACTED]";
 pub const DEFAULT_WIT_VERSION: &str = "1.0.0";
-pub const SUPPORTED_WIT_VERSIONS: &[&str] = &["1.0.0"];
-pub const CORDIS_PLUGIN_WIT_V1_0_0: &str = crate::scaffold::CANONICAL_CORDIS_PLUGIN_WIT;
-pub const CORDIS_PLUGIN_WIT: &str = CORDIS_PLUGIN_WIT_V1_0_0;
+pub const CORDIS_PLUGIN_WIT_V1_0_0: &str = crate::cli::scaffold::CANONICAL_CORDIS_PLUGIN_WIT;
 
 pub fn dump_json(value: &ConfigValue) -> String {
   serde_json::to_string_pretty(&ConfigValueJson::Val(value)).unwrap_or_default()
@@ -132,10 +134,12 @@ fn fdiag(kind: &'static str, path: &str, msg: impl Into<String>) -> CheckDiagnos
   CheckDiagnostic { kind, severity: CheckStatus::Fail, path: Some(path.into()), message: msg.into() }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn dcheck(name: &str, status: CheckStatus, msg: impl Into<String>) -> DoctorCheck {
   DoctorCheck { name: name.into(), status, message: msg.into() }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn redact_config_value(v: &ConfigValue, reveal: bool) -> ConfigValue {
   if reveal {
     return v.clone();
@@ -215,6 +219,7 @@ pub fn check_yaml_content(content: &str, cfg_path: &str, mode: &str) -> CheckRep
   CheckReport { config_path: cfg_path.into(), mode: mode.into(), diagnostics: diags }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn loaded_env_files(loaded: &crate::env::LoadedEnv) -> Vec<String> {
   let mut seen = std::collections::HashSet::new();
   let mut files = Vec::new();
@@ -228,6 +233,7 @@ fn loaded_env_files(loaded: &crate::env::LoadedEnv) -> Vec<String> {
   files
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn build_env_doctor_check(result: Result<&CliEnvResult, &EnvError>) -> DoctorCheck {
   use CheckStatus::*;
   let (st, msg) = match result {
@@ -312,141 +318,127 @@ pub fn format_info(r: &InfoReport) -> String {
 }
 
 pub fn export_config_json_schema(service: Option<&str>) -> Result<String, String> {
-  use serde_json::json;
+  use serde_json::{Map, Value, json};
   const DRAFT: &str = "https://json-schema.org/draft/2020-12/schema";
   let str_or_arr = json!({ "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] });
   let u0 = json!({ "type": "integer", "minimum": 0 });
+  let p = |ty: &str, desc: &str| if desc.is_empty() { json!({ "type": ty }) } else { json!({ "type": ty, "description": desc }) };
+  let doc = |title: &str, desc: &str, props: Map<String, Value>| json!({ "$schema": DRAFT, "title": title, "description": desc, "type": "object", "properties": props });
+  let build_props = |items: &[(&str, Value)]| items.iter().map(|(k, v)| ((*k).to_owned(), v.clone())).collect::<Map<_, _>>();
+  let extend_const = |m: &mut Map<String, Value>, keys: &[&str], val: &Value| {
+    for k in keys {
+      m.insert((*k).to_owned(), val.clone());
+    }
+  };
   let schema = match service {
-    None => json!({
-      "$schema": DRAFT,
-      "title": "cordis.yml",
-      "description": "Cordis application configuration schema",
-      "type": "object",
-      "properties": {
-        "plugins": { "type": "array", "description": "Plugin and service declarations", "items": { "$ref": "#/$defs/PluginSpec" } },
-        "wasm_plugins": { "type": "array", "description": "WASM plugin declarations", "items": { "$ref": "#/$defs/PluginSpec" } },
-        "builds": { "type": "array", "description": "WASM plugin build targets", "items": { "$ref": "#/$defs/PluginBuildConfig" } },
-        "plugin_builds": { "type": "array", "description": "WASM plugin build targets", "items": { "$ref": "#/$defs/PluginBuildConfig" } }
-      },
-      "$defs": {
-        "PluginSpec": {
-          "type": "object",
-          "required": ["name"],
-          "properties": {
-            "id": { "type": "string", "description": "Unique plugin instance identifier" },
-            "name": { "type": "string", "description": "Built-in @cordisjs/* service name or .wasm plugin path" },
-            "disabled": { "type": "boolean", "description": "Disable this plugin entry" },
-            "config": { "type": "object", "description": "Plugin or service configuration object" },
-            "inject": { "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }, { "type": "object" }], "description": "Host services injected into the plugin" },
-            "profile": { "type": "string", "enum": ["minimal", "standard", "polyglot"] },
-            "fs_root": { "type": "string", "description": "Confined filesystem root for WASM plugin" },
-            "limits": { "type": "object", "description": "WASM resource limit overrides" },
-            "wasi": { "type": "object", "description": "WASI capability policy" }
-          }
-        },
-        "PluginBuildConfig": {
-          "type": "object",
-          "required": ["source", "output"],
-          "properties": {
-            "id": { "type": "string" },
-            "source": { "type": "string", "description": "Plugin source directory" },
-            "toolchain": { "type": "string", "enum": ["auto", "rust", "c", "cpp", "go", "python", "javascript", "typescript"] },
-            "world": { "type": "string", "enum": crate::config::SUPPORTED_WIT_WORLDS },
-            "sign_key": { "type": "string", "description": "ML-DSA-65 signing secret key path" },
-            "watch": str_or_arr,
-            "watch_ignore": str_or_arr,
-            "ignore_dirs": str_or_arr,
-            "watch_extensions": str_or_arr,
-            "build": str_or_arr,
-            "output": { "type": "string", "description": "Output .wasm artifact path" },
-            "artifact": { "type": "string", "description": "Intermediate built .wasm artifact path" }
-          }
+    None => {
+      let arr_ref = |desc: &str, r: &str| json!({ "type": "array", "description": desc, "items": { "$ref": r } });
+      let mut build_cfg = build_props(&[
+        ("id", p("string", "")),
+        ("source", p("string", "Plugin source directory")),
+        ("toolchain", json!({ "type": "string", "enum": ["auto", "rust", "c", "cpp", "go", "python", "javascript", "typescript"] })),
+        ("world", json!({ "type": "string", "enum": crate::config::SUPPORTED_WIT_WORLDS })),
+        ("sign_key", p("string", "ML-DSA-65 signing secret key path")),
+        ("output", p("string", "Output .wasm artifact path")),
+        ("artifact", p("string", "Intermediate built .wasm artifact path")),
+      ]);
+      extend_const(&mut build_cfg, &["watch", "watch_ignore", "ignore_dirs", "watch_extensions", "build"], &str_or_arr);
+      json!({
+        "$schema": DRAFT, "title": "cordis.yml", "description": "Cordis application configuration schema", "type": "object",
+        "properties": build_props(&[
+          ("plugins", arr_ref("Plugin and service declarations", "#/$defs/PluginSpec")),
+          ("wasm_plugins", arr_ref("WASM plugin declarations", "#/$defs/PluginSpec")),
+          ("builds", arr_ref("WASM plugin build targets", "#/$defs/PluginBuildConfig")),
+          ("plugin_builds", arr_ref("WASM plugin build targets", "#/$defs/PluginBuildConfig")),
+        ]),
+        "$defs": {
+          "PluginSpec": {
+            "type": "object", "required": ["name"],
+            "properties": build_props(&[
+              ("id", p("string", "Unique plugin instance identifier")),
+              ("name", p("string", "Built-in @cordisjs/* service name or .wasm plugin path")),
+              ("disabled", p("boolean", "Disable this plugin entry")),
+              ("config", p("object", "Plugin or service configuration object")),
+              ("inject", json!({ "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }, { "type": "object" }], "description": "Host services injected into the plugin" })),
+              ("profile", json!({ "type": "string", "enum": ["minimal", "standard", "polyglot"] })),
+              ("fs_root", p("string", "Confined filesystem root for WASM plugin")),
+              ("limits", p("object", "WASM resource limit overrides")),
+              ("wasi", p("object", "WASI capability policy")),
+            ])
+          },
+          "PluginBuildConfig": { "type": "object", "required": ["source", "output"], "properties": build_cfg }
         }
-      }
-    }),
-    Some("@cordisjs/server" | "server") => json!({
-      "$schema": DRAFT,
-      "title": "@cordisjs/server",
-      "description": "Cordis HTTP server service configuration",
-      "type": "object",
-      "properties": {
-        "host": { "type": "string", "description": "Bind host address", "default": "127.0.0.1" },
-        "port": { "type": "integer", "description": "Bind TCP port", "minimum": 0, "maximum": 65535 },
-        "max_port": { "type": "integer", "description": "Upper port bound for fallback", "minimum": 0, "maximum": 65535 },
-        "public_url": { "type": "string", "description": "Externally visible base URL" },
-        "body_limit": { "type": "integer", "description": "Maximum request body size in bytes", "minimum": 0 },
-        "force_close_connections": { "type": "boolean", "description": "Force-close connections on shutdown" },
-        "return_503_on_closing": { "type": "boolean", "description": "Return HTTP 503 while shutting down" },
-        "close_timeout_ms": u0,
-        "workers": { "type": "integer", "description": "HTTP worker thread count", "minimum": 1 },
-        "compression": { "type": "object", "description": "Response compression settings" },
-        "request_id_header": { "type": "string" },
-        "security_headers": { "type": "object", "description": "HTTP security response header policy" },
-        "health": { "type": "object", "description": "Liveness and readiness probe configuration" },
-        "error_format": { "type": "string", "enum": ["json", "text", "html"] },
-        "tls": { "type": "object", "description": "TLS certificate and key configuration" },
-        "max_payload": u0,
-        "heartbeat_interval_ms": u0,
-        "heartbeat_timeout_ms": u0,
-        "keep_alive_ms": u0,
-        "client_request_timeout_ms": u0,
-        "request_timeout_ms": u0,
-        "max_connections": u0,
-        "max_header_bytes": u0
-      }
-    }),
-    Some("@cordisjs/http" | "http") => json!({
-      "$schema": DRAFT,
-      "title": "@cordisjs/http",
-      "description": "Cordis HTTP client service configuration",
-      "type": "object",
-      "properties": {
-        "base_url": { "type": "string", "description": "Default base URL for outbound requests" },
-        "headers": { "type": "object", "description": "Default request headers", "additionalProperties": { "type": "string" } },
-        "timeout": { "type": "integer", "description": "Total request timeout in milliseconds", "minimum": 0 },
-        "connect_timeout": { "type": "integer", "description": "TCP connect timeout in milliseconds", "minimum": 0 },
-        "redirect": { "type": "string", "enum": ["follow", "error", "manual"] },
-        "auto_decompress": { "type": "boolean" },
-        "max_decompression_ratio": { "type": "integer", "minimum": 1 },
-        "keep_alive": { "type": "boolean" },
-        "proxy_agent": { "type": "string" },
-        "no_proxy": { "type": "array", "items": { "type": "string" } },
-        "retry": { "type": "object", "description": "Retry policy configuration" },
-        "tls": { "type": "object", "description": "Outbound TLS configuration" },
-        "block_private_ips": { "type": "boolean", "description": "SSRF protection blocking private IP ranges" },
-        "allow_loopback": { "type": "boolean", "description": "Permit requests to loopback addresses" },
-        "headers_timeout": u0,
-        "body_timeout": u0,
-        "max_redirects": u0,
-        "max_body_bytes": u0,
-        "max_sse_event_bytes": u0
-      }
-    }),
-    Some("@cordisjs/env" | "env") => json!({
-      "$schema": DRAFT,
-      "title": "@cordisjs/env",
-      "description": "Cordis environment service configuration",
-      "type": "object",
-      "properties": {
-        "mode": { "type": "string", "description": "Environment mode name (e.g. development, production)" },
-        "env_dir": { "type": "string", "description": "Directory containing .env files" },
-        "env_file_path": { "type": "array", "description": "Explicit .env file paths", "items": { "type": "string" } },
-        "env_prefix": { "type": "array", "description": "Allowed environment variable prefixes", "items": { "type": "string" } }
-      }
-    }),
-    Some("@cordisjs/template" | "template") => json!({
-      "$schema": DRAFT,
-      "title": "@cordisjs/template",
-      "description": "Cordis template service configuration",
-      "type": "object",
-      "properties": {
-        "max_fuel": { "type": "integer", "description": "Maximum VM execution fuel per render", "minimum": 1 },
-        "max_depth": { "type": "integer", "description": "Maximum template nesting/call depth", "minimum": 1 },
-        "max_loop_iterations": { "type": "integer", "description": "Maximum loop iterations per render", "minimum": 1 },
-        "max_allocations": { "type": "integer", "description": "Maximum heap allocations per render", "minimum": 1 },
-        "max_artifacts": { "type": "integer", "description": "Maximum compiled templates retained in cache", "minimum": 1 }
-      }
-    }),
+      })
+    }
+    Some("@cordisjs/server" | "server") => {
+      let mut props = build_props(&[
+        ("host", json!({ "type": "string", "description": "Bind host address", "default": "127.0.0.1" })),
+        ("port", json!({ "type": "integer", "description": "Bind TCP port", "minimum": 0, "maximum": 65535 })),
+        ("max_port", json!({ "type": "integer", "description": "Upper port bound for fallback", "minimum": 0, "maximum": 65535 })),
+        ("public_url", p("string", "Externally visible base URL")),
+        ("body_limit", json!({ "type": "integer", "description": "Maximum request body size in bytes", "minimum": 0 })),
+        ("force_close_connections", p("boolean", "Force-close connections on shutdown")),
+        ("return_503_on_closing", p("boolean", "Return HTTP 503 while shutting down")),
+        ("workers", json!({ "type": "integer", "description": "HTTP worker thread count", "minimum": 1 })),
+        ("compression", p("object", "Response compression settings")),
+        ("request_id_header", p("string", "")),
+        ("security_headers", p("object", "HTTP security response header policy")),
+        ("health", p("object", "Liveness and readiness probe configuration")),
+        ("error_format", json!({ "type": "string", "enum": ["json", "text", "html"] })),
+        ("tls", p("object", "TLS certificate and key configuration")),
+      ]);
+      extend_const(
+        &mut props,
+        &[
+          "close_timeout_ms", "max_payload", "heartbeat_interval_ms", "heartbeat_timeout_ms", "keep_alive_ms", "client_request_timeout_ms", "request_timeout_ms", "max_connections", "max_header_bytes",
+        ],
+        &u0,
+      );
+      doc("@cordisjs/server", "Cordis HTTP server service configuration", props)
+    }
+    Some("@cordisjs/http" | "http") => {
+      let mut props = build_props(&[
+        ("base_url", p("string", "Default base URL for outbound requests")),
+        ("headers", json!({ "type": "object", "description": "Default request headers", "additionalProperties": { "type": "string" } })),
+        ("timeout", json!({ "type": "integer", "description": "Total request timeout in milliseconds", "minimum": 0 })),
+        ("connect_timeout", json!({ "type": "integer", "description": "TCP connect timeout in milliseconds", "minimum": 0 })),
+        ("redirect", json!({ "type": "string", "enum": ["follow", "error", "manual"] })),
+        ("auto_decompress", p("boolean", "")),
+        ("max_decompression_ratio", json!({ "type": "integer", "minimum": 1 })),
+        ("keep_alive", p("boolean", "")),
+        ("proxy_agent", p("string", "")),
+        ("no_proxy", json!({ "type": "array", "items": { "type": "string" } })),
+        ("retry", p("object", "Retry policy configuration")),
+        ("tls", p("object", "Outbound TLS configuration")),
+        ("block_private_ips", p("boolean", "SSRF protection blocking private IP ranges")),
+        ("allow_loopback", p("boolean", "Permit requests to loopback addresses")),
+      ]);
+      extend_const(&mut props, &["headers_timeout", "body_timeout", "max_redirects", "max_body_bytes", "max_sse_event_bytes"], &u0);
+      doc("@cordisjs/http", "Cordis HTTP client service configuration", props)
+    }
+    Some("@cordisjs/env" | "env") => doc(
+      "@cordisjs/env",
+      "Cordis environment service configuration",
+      build_props(&[
+        ("mode", p("string", "Environment mode name (e.g. development, production)")),
+        ("env_dir", p("string", "Directory containing .env files")),
+        ("env_file_path", json!({ "type": "array", "description": "Explicit .env file paths", "items": { "type": "string" } })),
+        ("env_prefix", json!({ "type": "array", "description": "Allowed environment variable prefixes", "items": { "type": "string" } })),
+      ]),
+    ),
+    Some("@cordisjs/template" | "template") => {
+      let props = [
+        ("max_fuel", "Maximum VM execution fuel per render"),
+        ("max_depth", "Maximum template nesting/call depth"),
+        ("max_loop_iterations", "Maximum loop iterations per render"),
+        ("max_allocations", "Maximum heap allocations per render"),
+        ("max_artifacts", "Maximum compiled templates retained in cache"),
+      ]
+      .into_iter()
+      .map(|(k, d)| (k.to_owned(), json!({ "type": "integer", "description": d, "minimum": 1 })))
+      .collect();
+      doc("@cordisjs/template", "Cordis template service configuration", props)
+    }
     Some(s) => return Err(format!("unknown service `{s}` for schema export")),
   };
   let mut out = serde_json::to_string_pretty(&schema).map_err(|e| e.to_string())?;
@@ -459,9 +451,9 @@ mod native {
   use super::*;
   use crate::cli::{CORDIS_VERSION, CheckOptions, ConfigFormat, ConfigOptions, DoctorOptions, InfoOptions};
   use crate::config::{EnvLoadOptions, compiled_features, disabled_optional_features};
+  use crate::env::io::{MAX_CONFIG_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_WASM_FILE_BYTES, read_bounded_bytes, read_bounded_string};
   use crate::env::loader::{load_cli_env_for_config_with_process_env, resolve_effective_mode};
   use crate::include::{ResolvedConfig, dump_yaml, env_origins_for_path, lookup_winning_file, resolve_config_sync, validate_mode_name};
-  use crate::io::{MAX_CONFIG_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_WASM_FILE_BYTES, read_bounded_bytes, read_bounded_string};
   use cordis_package_wasm::{WasmSignatureEnvelope, WasmTrustStore, is_wasm_path, validate_wasm_component_header};
   use std::collections::{BTreeMap, HashMap, HashSet};
   use std::path::{Path, PathBuf};
@@ -936,7 +928,9 @@ pub use native::*;
 /// writes, plus WIT contract, JSON Schema, and WASM plugin manifest tooling.
 #[cfg(feature = "integrity")]
 pub mod integrity {
-  pub use crate::diagnostics::{CORDIS_PLUGIN_WIT, CORDIS_PLUGIN_WIT_V1_0_0, DEFAULT_WIT_VERSION, SUPPORTED_WIT_VERSIONS, resolve_wit_contract};
+  pub use crate::diagnostics::DEFAULT_WIT_VERSION;
+  #[cfg(not(target_arch = "wasm32"))]
+  pub use crate::diagnostics::resolve_wit_contract;
 
   #[cfg(not(target_arch = "wasm32"))]
   mod native {
@@ -953,7 +947,7 @@ pub mod integrity {
     use crate::config::{find_wasm_sidecar_manifest, load_wasm_manifest_file, validate_secret_key_permissions};
     use crate::diagnostics::export_config_json_schema;
     pub use crate::diagnostics::load_trust_store_from_paths;
-    use crate::io::{
+    use crate::env::io::{
       MAX_KEY_FILE_BYTES, MAX_LEDGER_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_WASM_FILE_BYTES, ensure_parent, read_bounded_bytes, read_bounded_bytes_async, write_file_atomic,
       write_file_atomic_with_mode,
     };
