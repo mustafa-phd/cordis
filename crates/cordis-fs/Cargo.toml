@@ -11,7 +11,6 @@ repository.workspace = true
 default = ["local", "memory"]
 local = ["dep:cap-std", "dep:notify"]
 memory = []
-conformance = []
 
 [dependencies]
 cordis-core = { path = "../cordis-core" }
