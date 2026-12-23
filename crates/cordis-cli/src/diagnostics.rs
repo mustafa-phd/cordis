@@ -1462,7 +1462,9 @@ mod native {
 
     fn encode_config_output(val: &ConfigValue, fmt: ConfigFormat) -> Result<ConfigOutput, String> {
         match fmt {
-            ConfigFormat::Yaml => Ok(ConfigOutput::Text(dump_yaml(val))),
+            ConfigFormat::Yaml => dump_yaml(val)
+                .map(ConfigOutput::Text)
+                .map_err(|e| e.to_string()),
             ConfigFormat::Json => Ok(ConfigOutput::Text(dump_json(val))),
             ConfigFormat::Postcard => cordis_core::codec::encode_postcard(val)
                 .map(ConfigOutput::Binary)
@@ -1538,7 +1540,13 @@ mod native {
             && let Ok(resolved) =
                 resolve_config_sync(path, er, env_opts.env_prefix.as_deref(), cli_overrides)
         {
-            dump_yaml(&resolved.value)
+            match dump_yaml(&resolved.value) {
+                Ok(dumped) => dumped,
+                Err(e) => {
+                    diags.push(fdiag("yaml_error", &ps, e.to_string()));
+                    content
+                }
+            }
         } else {
             content
         };

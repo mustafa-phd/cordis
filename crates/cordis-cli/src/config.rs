@@ -167,6 +167,7 @@ pub struct WorkerConfig {
     pub log_file: Option<String>,
     pub log_rotate: Option<String>,
     pub log_max_files: Option<usize>,
+    pub ledger_out: Option<String>,
     pub config_overrides: Vec<(String, String)>,
 }
 
@@ -263,6 +264,7 @@ impl Default for WorkerConfig {
             log_file: None,
             log_rotate: None,
             log_max_files: None,
+            ledger_out: None,
             config_overrides: Vec::new(),
         }
     }

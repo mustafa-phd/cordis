@@ -145,12 +145,12 @@ fn round_trips_yaml_json_and_postcard() {
         ),
     ])];
 
-    let dumped = dump_yaml(&ConfigValue::Array(items.clone()));
+    let dumped = dump_yaml(&ConfigValue::Array(items.clone())).expect("dump yaml");
     let reparsed = parse_yaml(&dumped);
     assert!(reparsed.errors.is_empty(), "errors: {:?}", reparsed.errors);
     assert_eq!(reparsed.value, ConfigValue::Array(items.clone()));
 
-    let single_yaml = dump_yaml(&items[0]);
+    let single_yaml = dump_yaml(&items[0]).expect("dump single yaml");
     let single_parsed = parse_yaml(&single_yaml);
     assert!(
         single_parsed.errors.is_empty(),
@@ -162,4 +162,48 @@ fn round_trips_yaml_json_and_postcard() {
     let bytes = postcard::to_allocvec(&items).expect("postcard encode");
     let decoded: Vec<ConfigValue> = postcard::from_bytes(&bytes).expect("postcard decode");
     assert_eq!(decoded, items);
+}
+
+#[test]
+fn dump_yaml_rejects_excessive_nesting_depth_and_omits_dead_js_tag() {
+    // Deeply nested arrays exceeding MAX_EVAL_DEPTH must return Err instead of overflowing the stack.
+    let mut deep_arr = ConfigValue::Int(1);
+    for _ in 0..=(MAX_EVAL_DEPTH + 4) {
+        deep_arr = ConfigValue::Array(vec![deep_arr]);
+    }
+    let err = dump_yaml(&deep_arr).expect_err("deep array must exceed dump depth limit");
+    assert!(
+        err.message.contains("depth"),
+        "expected depth error, got: {err}"
+    );
+
+    // Deeply nested objects exceeding MAX_EVAL_DEPTH must also return Err.
+    let mut deep_obj = ConfigValue::String("leaf".into());
+    for _ in 0..=(MAX_EVAL_DEPTH + 4) {
+        deep_obj = obj([("nested", deep_obj)]);
+    }
+    let err = dump_yaml(&deep_obj).expect_err("deep object must exceed dump depth limit");
+    assert!(
+        err.message.contains("depth"),
+        "expected depth error, got: {err}"
+    );
+
+    // Deeply nested RawValue chains must also be rejected cleanly.
+    let mut deep_raw = ConfigValue::Bool(true);
+    for _ in 0..=(MAX_EVAL_DEPTH + 4) {
+        deep_raw = ConfigValue::RawValue(Box::new(deep_raw));
+    }
+    let err = dump_yaml(&deep_raw).expect_err("deep RawValue must exceed dump depth limit");
+    assert!(
+        err.message.contains("depth"),
+        "expected depth error, got: {err}"
+    );
+
+    // Dead `!js` tag emission must not appear in serialized YAML output.
+    let dumped_js = dump_yaml(&obj([("expr", ConfigValue::JsExpr("1 + 2".into()))]))
+        .expect("dump JsExpr as plain scalar");
+    assert!(
+        !dumped_js.contains("!js"),
+        "dump_yaml must not emit dead !js tag, got: {dumped_js}"
+    );
 }

@@ -322,13 +322,13 @@ pub(crate) fn parse_top_level_array(
     }
 }
 
-pub fn dump_yaml(value: &ConfigValue) -> String {
+pub fn dump_yaml(value: &ConfigValue) -> Result<String, YamlError> {
     let mut out = String::new();
-    emit_value(value, 0, &mut out);
+    emit_value(value, 0, 0, &mut out)?;
     if !out.ends_with('\n') {
         out.push('\n');
     }
-    out
+    Ok(out)
 }
 
 fn needs_quoting(s: &str) -> bool {
@@ -364,16 +364,34 @@ fn emit_str(s: &str, out: &mut String) {
     out.push('"');
 }
 
-fn is_inline(v: &ConfigValue) -> bool {
+fn is_inline(mut v: &ConfigValue) -> bool {
+    while let ConfigValue::RawValue(inner) = v {
+        v = inner;
+    }
     match v {
         ConfigValue::Array(a) => a.is_empty(),
         ConfigValue::Object(o) => o.is_empty(),
-        ConfigValue::RawValue(inner) => is_inline(inner),
         _ => true,
     }
 }
 
-fn emit_value(val: &ConfigValue, indent: usize, out: &mut String) {
+fn depth_err() -> YamlError {
+    YamlError::new(
+        format!("YAML nesting depth limit exceeded (max {MAX_EVAL_DEPTH})"),
+        1,
+        1,
+    )
+}
+
+fn emit_value(
+    val: &ConfigValue,
+    indent: usize,
+    depth: usize,
+    out: &mut String,
+) -> Result<(), YamlError> {
+    if depth > MAX_EVAL_DEPTH {
+        return Err(depth_err());
+    }
     match val {
         ConfigValue::Null => out.push_str("null"),
         ConfigValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -393,15 +411,11 @@ fn emit_value(val: &ConfigValue, indent: usize, out: &mut String) {
                 out.push_str(".0");
             }
         }
-        ConfigValue::String(s) => emit_str(s, out),
-        ConfigValue::JsExpr(expr) => {
-            out.push_str("!js ");
-            emit_str(expr, out);
-        }
+        ConfigValue::String(s) | ConfigValue::JsExpr(s) => emit_str(s, out),
         ConfigValue::RawValue(inner) => {
             let inl = is_inline(inner);
             out.push_str(if inl { "!raw " } else { "!raw\n" });
-            emit_value(inner, if inl { indent } else { indent + 2 }, out);
+            emit_value(inner, if inl { indent } else { indent + 2 }, depth + 1, out)?;
         }
         ConfigValue::Opaque(id) => out.push_str(&id.to_string()),
         ConfigValue::Array(items) if items.is_empty() => out.push_str("[]"),
@@ -415,25 +429,35 @@ fn emit_value(val: &ConfigValue, indent: usize, out: &mut String) {
                 match item {
                     ConfigValue::Object(obj) if !obj.is_empty() => {
                         out.push_str("- ");
-                        emit_map(obj, indent + 2, true, out);
+                        emit_map(obj, indent + 2, true, depth + 1, out)?;
                     }
                     ConfigValue::Array(sub) if !sub.is_empty() => {
                         out.push_str("-\n");
-                        emit_value(item, indent + 2, out);
+                        emit_value(item, indent + 2, depth + 1, out)?;
                     }
                     _ => {
                         out.push_str("- ");
-                        emit_value(item, indent + 2, out);
+                        emit_value(item, indent + 2, depth + 1, out)?;
                     }
                 }
             }
         }
         ConfigValue::Object(obj) if obj.is_empty() => out.push_str("{}"),
-        ConfigValue::Object(obj) => emit_map(obj, indent, false, out),
+        ConfigValue::Object(obj) => emit_map(obj, indent, false, depth, out)?,
     }
+    Ok(())
 }
 
-fn emit_map(obj: &ConfigObject, indent: usize, first_inline: bool, out: &mut String) {
+fn emit_map(
+    obj: &ConfigObject,
+    indent: usize,
+    first_inline: bool,
+    depth: usize,
+    out: &mut String,
+) -> Result<(), YamlError> {
+    if depth > MAX_EVAL_DEPTH {
+        return Err(depth_err());
+    }
     let pad = " ".repeat(indent);
     for (idx, (k, v)) in obj.iter().enumerate() {
         if idx > 0 {
@@ -444,6 +468,7 @@ fn emit_map(obj: &ConfigObject, indent: usize, first_inline: bool, out: &mut Str
         }
         emit_str(k, out);
         out.push_str(if is_inline(v) { ": " } else { ":\n" });
-        emit_value(v, indent + 2, out);
+        emit_value(v, indent + 2, depth + 1, out)?;
     }
+    Ok(())
 }

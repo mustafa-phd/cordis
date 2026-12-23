@@ -1607,3 +1607,150 @@ async fn wasm_hmr_burst_overflow_recovers_with_full_reload_and_plugin_sweep() {
 
     hmr.dispose();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasm_sig_sidecar_change_or_removal_forces_reverification_with_unchanged_wasm() {
+    use cordis_core::integrity::MlDsa65Keypair;
+    use cordis_package_wasm::{WasmSignatureEnvelope, WasmTrustStore};
+
+    let dir = TempDir::new("sig-only-reverify");
+    let wasm_path = dir.path().join("plugin.wasm");
+    let sig_path = WasmSignatureEnvelope::sidecar_path_for(&wasm_path);
+
+    let kp = MlDsa65Keypair::generate().expect("generate ML-DSA-65 keypair");
+    let store = WasmTrustStore::new().with_key(kp.public_key().clone());
+    let loader = WasmPluginLoader::with_defaults()
+        .expect("loader")
+        .with_trust_store(store)
+        .with_trust_policy(WasmTrustPolicy::Strict);
+
+    let payload = encode_postcard(&PluginVersion {
+        version: "v1".into(),
+        build: 1,
+    })
+    .unwrap();
+    let wasm_bytes = build_static_plugin_wasm(&payload, b"ev1");
+    let valid_sig =
+        WasmSignatureEnvelope::sign(kp.secret_key(), &wasm_bytes, Some("plugin".into()))
+            .expect("sign wasm")
+            .to_postcard()
+            .expect("encode sig");
+
+    std::fs::write(&wasm_path, &wasm_bytes).unwrap();
+    std::fs::write(&sig_path, &valid_sig).unwrap();
+
+    let ctx = Context::new();
+    let hmr = WasmHmr::new(
+        ctx.clone(),
+        loader.clone(),
+        HmrConfig {
+            debounce: Duration::from_millis(30),
+            ..Default::default()
+        },
+    );
+    let man = WasmPluginManifest::new("plugin");
+    let obs = WasmPluginObserver::new();
+    let compiled = loader
+        .compile_file(&wasm_path)
+        .expect("compile signed wasm");
+    let comp = loader
+        .into_component_with_manifest(compiled, &man, Some(obs.clone()))
+        .expect("into_component");
+    hmr.register(&wasm_path, comp.clone(), man, Some(obs))
+        .unwrap();
+    mount_comp(&ctx, comp).await;
+
+    // Seed stored digest via one explicit reload so skip_unchanged would normally skip unchanged .wasm.
+    let seeded = hmr.reload_path(&wasm_path).await;
+    assert!(matches!(seeded, ReloadEvent::Reloaded { .. }));
+
+    let fs = setup_local_fs();
+    let mut rx = hmr.subscribe();
+    let dir_url = url::Url::from_directory_path(dir.path()).unwrap();
+    let watcher = hmr.watch_dir(&fs, dir_url).unwrap();
+    wait_watcher_ready(&watcher).await;
+
+    // 1. Corrupting .wasm.sig while .wasm bytes remain identical must force re-verification and fail.
+    let mut bad_sig = valid_sig.clone();
+    if let Some(last) = bad_sig.last_mut() {
+        *last ^= 0xff;
+    }
+    std::fs::write(&sig_path, &bad_sig).unwrap();
+    let ev_corrupt = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let env = rx.recv().await.unwrap();
+            match env.event {
+                ReloadEvent::Failed { .. } | ReloadEvent::Reloaded { .. } => return env.event,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("receive event after .wasm.sig corruption");
+    assert!(
+        matches!(
+            ev_corrupt,
+            ReloadEvent::Failed {
+                error: ReloadError {
+                    phase: ReloadErrorPhase::Compile,
+                    ..
+                },
+                ..
+            }
+        ),
+        "corrupted .wasm.sig must trigger Compile failure, got: {ev_corrupt:?}"
+    );
+
+    // 2. Removing .wasm.sig while .wasm bytes remain identical must force re-verification and fail.
+    std::fs::remove_file(&sig_path).unwrap();
+    let ev_removed = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let env = rx.recv().await.unwrap();
+            match env.event {
+                ReloadEvent::Failed { .. } | ReloadEvent::Reloaded { .. } => return env.event,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("receive event after .wasm.sig removal");
+    assert!(
+        matches!(
+            ev_removed,
+            ReloadEvent::Failed {
+                error: ReloadError {
+                    phase: ReloadErrorPhase::Compile,
+                    ..
+                },
+                ..
+            }
+        ),
+        "removed .wasm.sig must trigger Compile failure, got: {ev_removed:?}"
+    );
+
+    // 3. Restoring valid .wasm.sig while .wasm bytes remain identical must bypass digest skip and reload.
+    std::fs::write(&sig_path, &valid_sig).unwrap();
+    let ev_restored = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let env = rx.recv().await.unwrap();
+            match env.event {
+                ReloadEvent::Reloaded { .. } | ReloadEvent::Failed { .. } => return env.event,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("receive event after restoring valid .wasm.sig");
+    assert!(
+        matches!(
+            ev_restored,
+            ReloadEvent::Reloaded {
+                replaced_fibers: 1,
+                ..
+            }
+        ),
+        "restoring valid .wasm.sig must force reload even with unchanged .wasm, got: {ev_restored:?}"
+    );
+
+    hmr.dispose();
+}

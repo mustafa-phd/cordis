@@ -76,6 +76,9 @@ impl WasmPluginTable {
     pub fn verify_ledger(&self) -> Result<(), IntegrityError> {
         lock(&self.inner).ledger.verify()
     }
+    pub fn ledger_snapshot(&self) -> IntegrityLedger {
+        lock(&self.inner).ledger.clone()
+    }
     pub fn all(&self) -> Vec<ActiveWasmPlugin> {
         lock(&self.inner)
             .by_path

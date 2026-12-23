@@ -33,6 +33,7 @@ struct Entry {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Change {
     Wasm(PathBuf),
+    WasmSig(PathBuf),
     Css(PathBuf, String),
 }
 
@@ -249,6 +250,7 @@ impl WasmHmr {
             let Ok(mut p) = url.to_file_path() else {
                 return;
             };
+            let mut is_sig = false;
             if let Some(stem) = p
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -256,6 +258,7 @@ impl WasmHmr {
                 .filter(|s| is_wasm_path(s))
             {
                 p = p.with_file_name(stem);
+                is_sig = true;
             }
             let c = canon(&p);
             let ch = if is_css_path(&c.to_string_lossy()) {
@@ -265,6 +268,8 @@ impl WasmHmr {
                     .unwrap_or_else(|| c.file_name().map(Path::new).unwrap_or(&c));
                 let href = format!("/{}", rel.to_string_lossy().replace('\\', "/"));
                 Change::Css(c, href)
+            } else if is_sig {
+                Change::WasmSig(c)
             } else {
                 Change::Wasm(c)
             };
@@ -429,13 +434,14 @@ async fn debounce_loop(
                             lock(&h.inner.plugins).keys().cloned().collect();
                         keys.sort();
                         for p in keys {
-                            let ev = h.reload_one(&p, true).await;
+                            let ev = h.reload_one(&p, false).await;
                             h.publish_event(ev);
                         }
                     } else {
                         for ch in batch.items {
                             let ev = match ch {
                                 Change::Wasm(p) => h.reload_one(&p, true).await,
+                                Change::WasmSig(p) => h.reload_one(&p, false).await,
                                 Change::Css(p, href) => ReloadEvent::CssUpdated {
                                     path: p.to_string_lossy().into_owned(),
                                     href,
