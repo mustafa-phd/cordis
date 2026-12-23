@@ -5,8 +5,9 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 
 mod exporters;
@@ -30,14 +31,6 @@ fn pack_level_cache(generation: u64, level_override: Option<u8>, max_level: u8) 
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
   m.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn read_lock<T>(rw: &RwLock<T>) -> RwLockReadGuard<'_, T> {
-  rw.read().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn write_lock<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
-  rw.write().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -407,7 +400,22 @@ impl ExporterConfig {
     self
   }
   pub fn effective_level(&self, name: &str, fallback: Option<u8>) -> u8 {
-    self.levels.as_ref().and_then(|m| lookup_prefix(name, |k| m.get(k).copied()).or_else(|| m.get("default").copied())).or(fallback).unwrap_or(LoggerLevel::Info.as_u8())
+    self
+      .levels
+      .as_ref()
+      .and_then(|m| {
+        if m.is_empty() {
+          None
+        } else if m.len() == 1
+          && let Some(&d) = m.get("default")
+        {
+          Some(d)
+        } else {
+          lookup_prefix(name, |k| m.get(k).copied()).or_else(|| m.get("default").copied())
+        }
+      })
+      .or(fallback)
+      .unwrap_or(LoggerLevel::Info.as_u8())
   }
 }
 
@@ -430,17 +438,14 @@ struct Entry {
   err: AtomicU64,
 }
 
+type BindingsArc = Arc<BTreeMap<String, LogValue>>;
+
 #[derive(Default, Clone)]
 struct RegistrySnapshot {
   exporters: Vec<Arc<Entry>>,
   env_filter: Option<LogLevelFilter>,
   redact: Option<Arc<RedactConfig>>,
-}
-
-struct Registry {
-  snapshot: Arc<RegistrySnapshot>,
   console_id: Option<u64>,
-  next_id: u64,
 }
 
 #[repr(align(64))]
@@ -450,7 +455,8 @@ struct BufferShard(Mutex<VecDeque<Arc<Message>>>);
 struct CachePadded<T>(T);
 
 struct ServiceInner {
-  registry: RwLock<Registry>,
+  snapshot: ArcSwap<RegistrySnapshot>,
+  write_lock: Mutex<u64>,
   generation: AtomicU64,
   buffer_cap: AtomicUsize,
   empty_bindings: Arc<BTreeMap<String, LogValue>>,
@@ -475,10 +481,11 @@ impl LoggerService {
     #[cfg(target_arch = "wasm32")]
     let env_filter = None;
     let console = Arc::new(Entry { id: 1, exp: Arc::new(ConsoleExporter::new()), cfg: ExporterConfig::default(), ok: AtomicU64::new(0), err: AtomicU64::new(0) });
-    let snapshot = Arc::new(RegistrySnapshot { exporters: vec![console], env_filter, redact: None });
+    let snapshot = Arc::new(RegistrySnapshot { exporters: vec![console], env_filter, redact: None, console_id: Some(1) });
     Self {
       inner: Arc::new(ServiceInner {
-        registry: RwLock::new(Registry { snapshot, console_id: Some(1), next_id: 1 }),
+        snapshot: ArcSwap::new(snapshot),
+        write_lock: Mutex::new(1),
         generation: AtomicU64::new(1),
         buffer_cap: AtomicUsize::new(DEFAULT_BUFFER_SIZE),
         empty_bindings: Arc::new(BTreeMap::new()),
@@ -489,43 +496,44 @@ impl LoggerService {
     }
   }
   pub fn console_exporter_id(&self) -> Option<u64> {
-    read_lock(&self.inner.registry).console_id
+    self.inner.snapshot.load().console_id
   }
   pub fn has_external_exporter(&self) -> bool {
-    !read_lock(&self.inner.registry).snapshot.exporters.is_empty()
+    !self.inner.snapshot.load().exporters.is_empty()
   }
   pub fn sequence_number(&self) -> u64 {
     self.inner.seq.0.load(Ordering::Acquire)
   }
   pub fn register_exporter(&self, exp: Arc<dyn Exporter>) -> u64 {
-    let mut reg = write_lock(&self.inner.registry);
-    reg.next_id += 1;
-    let (id, cfg) = (reg.next_id, exp.config());
-    let mut snap = (*reg.snapshot).clone();
+    let mut next_id = lock(&self.inner.write_lock);
+    *next_id += 1;
+    let (id, cfg) = (*next_id, exp.config());
+    let mut snap = (**self.inner.snapshot.load()).clone();
     snap.exporters.push(Arc::new(Entry { id, exp, cfg, ok: AtomicU64::new(0), err: AtomicU64::new(0) }));
-    reg.snapshot = Arc::new(snap);
+    self.inner.snapshot.store(Arc::new(snap));
     self.inner.generation.fetch_add(1, Ordering::Release);
     id
   }
   pub fn remove_exporter(&self, id: u64) -> bool {
-    let mut reg = write_lock(&self.inner.registry);
-    if !reg.snapshot.exporters.iter().any(|e| e.id == id) {
+    let _guard = lock(&self.inner.write_lock);
+    let cur = self.inner.snapshot.load();
+    if !cur.exporters.iter().any(|e| e.id == id) {
       return false;
     }
-    let mut snap = (*reg.snapshot).clone();
+    let mut snap = (**cur).clone();
     snap.exporters.retain(|e| e.id != id);
-    reg.snapshot = Arc::new(snap);
-    if reg.console_id == Some(id) {
-      reg.console_id = None;
+    if snap.console_id == Some(id) {
+      snap.console_id = None;
     }
+    self.inner.snapshot.store(Arc::new(snap));
     self.inner.generation.fetch_add(1, Ordering::Release);
     true
   }
   fn update_snapshot(&self, bump_gen: bool, f: impl FnOnce(&mut RegistrySnapshot)) {
-    let mut reg = write_lock(&self.inner.registry);
-    let mut snap = (*reg.snapshot).clone();
+    let _guard = lock(&self.inner.write_lock);
+    let mut snap = (**self.inner.snapshot.load()).clone();
     f(&mut snap);
-    reg.snapshot = Arc::new(snap);
+    self.inner.snapshot.store(Arc::new(snap));
     if bump_gen {
       self.inner.generation.fetch_add(1, Ordering::Release);
     }
@@ -537,7 +545,7 @@ impl LoggerService {
     self.update_snapshot(false, |snap| snap.redact = (!config.is_empty()).then(|| Arc::new(config)));
   }
   pub fn redact_config(&self) -> RedactConfig {
-    read_lock(&self.inner.registry).snapshot.redact.as_deref().cloned().unwrap_or_default()
+    self.inner.snapshot.load().redact.as_deref().cloned().unwrap_or_default()
   }
   pub fn set_buffer_size(&self, capacity: usize) {
     let prev = self.inner.buffer_cap.swap(capacity, Ordering::AcqRel);
@@ -573,7 +581,7 @@ impl LoggerService {
     out.into_iter().map(|m| (*m).clone()).collect()
   }
   pub fn flush(&self) {
-    let snap = Arc::clone(&read_lock(&self.inner.registry).snapshot);
+    let snap = self.inner.snapshot.load_full();
     for e in &snap.exporters {
       e.exp.flush();
     }
@@ -584,10 +592,8 @@ impl LoggerService {
     Logger { name, shared_name, level: None, bindings: Arc::clone(&self.inner.empty_bindings), service: self.clone(), level_cache: AtomicU64::new(0) }
   }
   fn max_enabled_level(&self, name: &str, level_override: Option<u8>) -> u8 {
-    let reg = read_lock(&self.inner.registry);
-    let snap = &reg.snapshot;
-    let env_lvl = snap.env_filter.as_ref().and_then(|f| f.effective_level(name));
-    let fallback = env_lvl.or(level_override);
+    let snap = self.inner.snapshot.load();
+    let fallback = snap.env_filter.as_ref().and_then(|f| f.effective_level(name)).or(level_override);
     if snap.exporters.is_empty() {
       if self.inner.buffer_cap.load(Ordering::Acquire) == 0 {
         return LoggerLevel::Off.as_u8();
@@ -609,40 +615,49 @@ impl LoggerService {
   }
   #[allow(clippy::too_many_arguments)]
   pub fn log_with_bindings(&self, kind: LoggerType, level: u8, args: Vec<LogValue>, name: &str, fiber: Option<&str>, level_override: Option<u8>, bindings: &BTreeMap<String, LogValue>) {
-    if !self.is_enabled(level, name, level_override) {
-      return;
-    }
-    let shared_name: Arc<str> = Arc::from(name);
-    let shared_bindings = if bindings.is_empty() { Arc::clone(&self.inner.empty_bindings) } else { Arc::new(bindings.clone()) };
-    self.dispatch(kind, level, args, &shared_name, fiber, level_override, &shared_bindings, None::<std::iter::Empty<(String, LogValue)>>, false);
+    self.dispatch(
+      kind,
+      level,
+      args,
+      name,
+      fiber,
+      level_override,
+      &mut || Arc::from(name),
+      &mut |redact| {
+        if bindings.is_empty() {
+          Arc::clone(&self.inner.empty_bindings)
+        } else {
+          let mut map = bindings.clone();
+          if let Some(r) = redact {
+            r.apply_to_map(&mut map);
+          }
+          Arc::new(map)
+        }
+      },
+      false,
+    );
   }
   #[allow(clippy::too_many_arguments)]
-  fn dispatch<I, K>(
-    &self, kind: LoggerType, level: u8, args: Vec<LogValue>, name: &Arc<str>, fiber: Option<&str>, level_override: Option<u8>, bindings: &Arc<BTreeMap<String, LogValue>>, extra_fields: Option<I>,
-    is_report: bool,
-  ) where
-    I: IntoIterator<Item = (K, LogValue)>,
-    K: Into<String>,
-  {
-    let snap = Arc::clone(&read_lock(&self.inner.registry).snapshot);
-    let env_lvl = snap.env_filter.as_ref().and_then(|f| f.effective_level(name));
-    let fallback = env_lvl.or(level_override);
+  fn dispatch(
+    &self, kind: LoggerType, level: u8, args: Vec<LogValue>, name: &str, fiber: Option<&str>, level_override: Option<u8>, make_name: &mut dyn FnMut() -> Arc<str>,
+    make_bindings: &mut dyn FnMut(Option<&RedactConfig>) -> BindingsArc, is_report: bool,
+  ) {
+    let snap = self.inner.snapshot.load();
+    let fallback = snap.env_filter.as_ref().and_then(|f| f.effective_level(name)).or(level_override);
 
     let mut args = Some(args);
-    let mut extra_fields = extra_fields;
     let mut msg: Option<Arc<Message>> = None;
     let redact = snap.redact.as_deref();
     let mut make_msg = || {
-      let merged = merge_and_redact_bindings(bindings, extra_fields.take(), redact);
       Arc::new(Message {
         sn: self.inner.seq.0.fetch_add(1, Ordering::Relaxed) + 1,
         ts: now_ms(),
-        name: Arc::clone(name),
+        name: make_name(),
         kind,
         level,
         args: args.take().unwrap_or_default(),
         fiber: fiber.map(str::to_owned),
-        bindings: merged,
+        bindings: make_bindings(redact),
       })
     };
 
@@ -675,34 +690,45 @@ impl LoggerService {
       }
     }
 
-    if self.inner.buffer_cap.load(Ordering::Acquire) > 0 {
-      if snap.exporters.is_empty() {
-        let fb = fallback.unwrap_or(LoggerLevel::Info.as_u8());
-        if fb != LoggerLevel::Off.as_u8() && fb >= level {
-          let _ = msg.get_or_insert_with(&mut make_msg);
-        }
+    let buffer_enabled = self.inner.buffer_cap.load(Ordering::Acquire) > 0;
+    if buffer_enabled && snap.exporters.is_empty() {
+      let fb = fallback.unwrap_or(LoggerLevel::Info.as_u8());
+      if fb != LoggerLevel::Off.as_u8() && fb >= level {
+        let _ = msg.get_or_insert_with(&mut make_msg);
       }
-      if let Some(m) = msg {
-        let shard_idx = (m.sn as usize) & (BUFFER_SHARDS - 1);
-        let mut buf = lock(&self.inner.buffer_shards[shard_idx].0);
-        let cur_cap = self.inner.buffer_cap.load(Ordering::Acquire);
-        if cur_cap > 0 {
-          let shard_cap = cur_cap.div_ceil(BUFFER_SHARDS);
-          if buf.back().is_none_or(|last| m.sn >= last.sn) {
-            buf.push_back(m);
-          } else if buf.len() < shard_cap || buf.front().is_none_or(|first| m.sn > first.sn) {
-            let idx = buf.partition_point(|entry| entry.sn < m.sn);
-            buf.insert(idx, m);
-          }
-          while buf.len() > shard_cap {
-            buf.pop_front();
-          }
+    }
+    drop(snap);
+
+    if buffer_enabled && let Some(m) = msg {
+      let shard_idx = (m.sn as usize) & (BUFFER_SHARDS - 1);
+      let mut buf = lock(&self.inner.buffer_shards[shard_idx].0);
+      let cur_cap = self.inner.buffer_cap.load(Ordering::Acquire);
+      if cur_cap > 0 {
+        let shard_cap = cur_cap.div_ceil(BUFFER_SHARDS);
+        if buf.back().is_none_or(|last| m.sn >= last.sn) {
+          buf.push_back(m);
+        } else if buf.len() < shard_cap || buf.front().is_none_or(|first| m.sn > first.sn) {
+          let idx = buf.partition_point(|entry| entry.sn < m.sn);
+          buf.insert(idx, m);
+        }
+        while buf.len() > shard_cap {
+          buf.pop_front();
         }
       }
     }
 
     for err in failures {
-      self.dispatch(LoggerType::Error, 0, vec![LogValue::String(err)], &self.inner.logger_name, None, None, &self.inner.empty_bindings, None::<std::iter::Empty<(String, LogValue)>>, true);
+      self.dispatch(
+        LoggerType::Error,
+        0,
+        vec![LogValue::String(err)],
+        &self.inner.logger_name,
+        None,
+        None,
+        &mut || Arc::clone(&self.inner.logger_name),
+        &mut |_| Arc::clone(&self.inner.empty_bindings),
+        true,
+      );
     }
   }
 }
@@ -812,12 +838,20 @@ impl Logger {
     if !self.is_enabled(level) {
       return;
     }
-    if self.name.as_str() == self.shared_name.as_ref() {
-      self.service.dispatch(kind, level, args, &self.shared_name, None, self.level, &self.bindings, fields, false);
-    } else {
-      let name: Arc<str> = Arc::from(self.name.as_str());
-      self.service.dispatch(kind, level, args, &name, None, self.level, &self.bindings, fields, false);
-    }
+    let mut fields = fields;
+    self.service.dispatch(
+      kind,
+      level,
+      args,
+      &self.name,
+      None,
+      self.level,
+      &mut || {
+        if self.name.as_str() == self.shared_name.as_ref() { Arc::clone(&self.shared_name) } else { Arc::from(self.name.as_str()) }
+      },
+      &mut |redact| merge_and_redact_bindings(&self.bindings, fields.take(), redact),
+      false,
+    );
   }
   pub fn log(&self, kind: LoggerType, level: u8, args: Vec<LogValue>) {
     self.dispatch_inner(kind, level, args, None::<std::iter::Empty<(String, LogValue)>>);
