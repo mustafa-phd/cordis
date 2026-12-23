@@ -1,8 +1,8 @@
 use super::common;
 use cordis_core::{Context, FiberOptions, FiberSnapshot, Inject};
 use cordis_package_wasm::{
-    WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmTrustPolicy, decode_postcard,
-    encode_postcard,
+    WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmResourceLimits, WasmTrustPolicy,
+    decode_postcard, encode_postcard,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -401,5 +401,306 @@ async fn wasm_plugin_route_on_cordis_server_honors_params_headers_status_text_ac
     .await;
     assert_eq!(after_dispose_status, 404);
 
+    ctx.fiber().dispose().await.unwrap();
+}
+
+#[cfg(feature = "ntex")]
+#[tokio::test]
+async fn ntex_bridge_maps_wasm_errors_and_unloaded_slots_to_semantic_http_statuses() {
+    use cordis_package_wasm::{
+        HttpResponseEnvelope, WasmHttpBridge, WasmPluginHandleSlot, WasmTrapKind,
+    };
+    use cordis_server::{InjectRequest, RouteOptions, Server, ServerConfig};
+    use std::sync::Mutex;
+
+    fn build_http_body_wat(on_http_body: &str) -> Vec<u8> {
+        let v2_wat = format!(
+            r#"
+(component
+{types}
+  (core module $impl_mod
+    (memory (export "memory") 1)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
+      (local $ptr i32) (local $mask i32)
+      (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
+      (local.get $ptr)
+    )
+    (func (export "init") (param i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32) (unreachable))
+    (func (export "on-http-request") (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)
+      {on_http_body}
+      (unreachable)
+    )
+    (func (export "on-fs-watch") (param i32 i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+    (func (export "on-ssr-head") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 0)) (i32.store (i32.const 264) (i32.const 0)) (i32.const 256))
+    (func (export "on-ssr-slot") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 0)) (i32.store (i32.const 264) (i32.const 0)) (i32.const 256))
+    (func (export "dispose") (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+  )
+  (core instance $impl_inst (instantiate $impl_mod))
+  (alias core export $impl_inst "memory" (core memory $memory))
+  (alias core export $impl_inst "realloc" (core func $realloc))
+  (func $lifted_init (param "config" (list $config-entry)) (result (result (list u8) (error string))) (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc)))
+  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc)))
+  (func $lifted_on_http_request (param "event-name" string) (param "request" $http-request-envelope) (result (result $http-response-envelope (error string))) (canon lift (core func $impl_inst "on-http-request") (memory $memory) (realloc $realloc)))
+  (func $lifted_on_fs_watch (param "event-name" string) (param "event" $watch-event) (result (result (error string))) (canon lift (core func $impl_inst "on-fs-watch") (memory $memory) (realloc $realloc)))
+  (func $lifted_on_ssr_head (param "event-name" string) (param "page" $page-info) (result (result (list $head-element) (error string))) (canon lift (core func $impl_inst "on-ssr-head") (memory $memory) (realloc $realloc)))
+  (func $lifted_on_ssr_slot (param "event-name" string) (param "slot-name" string) (param "props" (list $config-entry)) (result (result string (error string))) (canon lift (core func $impl_inst "on-ssr-slot") (memory $memory) (realloc $realloc)))
+  (func $lifted_dispose (result (result (error string))) (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc)))
+  (instance $lifecycle_inst
+    (export "init" (func $lifted_init))
+    (export "on-event" (func $lifted_on_event))
+    (export "on-http-request" (func $lifted_on_http_request))
+    (export "on-fs-watch" (func $lifted_on_fs_watch))
+    (export "on-ssr-head" (func $lifted_on_ssr_head))
+    (export "on-ssr-slot" (func $lifted_on_ssr_slot))
+    (export "dispose" (func $lifted_dispose))
+  )
+  (export "cordis:plugin/lifecycle@0.2.0" (instance $lifecycle_inst))
+)
+"#,
+            types = common::V2_TYPES_WAT,
+        );
+        wat::parse_str(&v2_wat).expect("valid v0.2.0 http test component")
+    }
+
+    let ctx = Context::new();
+    let server = Server::start(&ctx, ServerConfig::new(0)).await.unwrap();
+    type HookRecord = (String, Option<WasmTrapKind>, bool);
+    let hook_records: Arc<Mutex<Vec<HookRecord>>> = Arc::new(Mutex::new(Vec::new()));
+    let hook_records_cb = Arc::clone(&hook_records);
+    let bridge = WasmHttpBridge::new(server.clone()).with_error_hook(move |err, cid| {
+        let mut inner = err;
+        while let cordis_package_wasm::WasmHostError::Plugin { source, .. } = inner {
+            inner = source;
+        }
+        let is_too_large = matches!(
+            inner,
+            cordis_package_wasm::WasmHostError::PayloadTooLarge { .. }
+        );
+        hook_records_cb.lock().unwrap().push((
+            cid.to_owned(),
+            err.trap_kind().cloned(),
+            is_too_large,
+        ));
+    });
+
+    // 1. Unloaded slot returns HTTP 503 on both typed and legacy bytes handlers.
+    let empty_slot = WasmPluginHandleSlot::new();
+    bridge
+        .register_route_from_slot(
+            &ctx,
+            "GET",
+            "/unloaded-typed",
+            "http:unloaded",
+            empty_slot.clone(),
+            RouteOptions::new(),
+        )
+        .unwrap();
+    let bytes_handler = bridge.handler_from_slot("http:unloaded", empty_slot);
+    server
+        .register_wasm_route(
+            &ctx,
+            "GET",
+            "/unloaded-bytes",
+            bytes_handler,
+            RouteOptions::new(),
+        )
+        .unwrap();
+    assert_eq!(
+        server
+            .inject(InjectRequest::get("/unloaded-typed"))
+            .await
+            .status(),
+        503
+    );
+    assert_eq!(
+        server
+            .inject(InjectRequest::get("/unloaded-bytes"))
+            .await
+            .status(),
+        503
+    );
+
+    // 2. PayloadTooLarge -> HTTP 413.
+    let lim_413 = WasmResourceLimits {
+        max_payload_bytes: 32,
+        ..WasmResourceLimits::default()
+    };
+    let loader_413 = WasmPluginLoader::new(lim_413)
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let big_resp = HttpResponseEnvelope::text("x".repeat(128));
+    let obs_413 = WasmPluginObserver::new();
+    let f_413 = ctx
+        .components()
+        .use_component_with(
+            loader_413.into_component_with_observer(
+                loader_413
+                    .compile_bytes(
+                        "http-413",
+                        &common::build_static_http_plugin_wasm(&big_resp),
+                    )
+                    .unwrap(),
+                Inject::empty(),
+                Some(obs_413.clone()),
+            ),
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(f_413.settle().await, FiberSnapshot::Active);
+    bridge
+        .register_route(
+            &ctx,
+            "GET",
+            "/too-large",
+            obs_413.latest_handle().unwrap(),
+            RouteOptions::new(),
+        )
+        .unwrap();
+    let r_413 = server.inject(InjectRequest::get("/too-large")).await;
+    assert_eq!(r_413.status(), 413);
+    let body_413 = String::from_utf8_lossy(r_413.body());
+    assert!(body_413.contains("correlation_id:"), "{body_413}");
+
+    // 3. OutOfFuel -> HTTP 503.
+    let loop_wasm = build_http_body_wat("(loop $l (br $l))");
+    let lim_fuel = WasmResourceLimits {
+        initial_fuel: Some(500),
+        epoch_deadline: None,
+        ..WasmResourceLimits::default()
+    };
+    let loader_fuel = WasmPluginLoader::new(lim_fuel)
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let obs_fuel = WasmPluginObserver::new();
+    let f_fuel = ctx
+        .components()
+        .use_component_with(
+            loader_fuel.into_component_with_observer(
+                loader_fuel.compile_bytes("http-fuel", &loop_wasm).unwrap(),
+                Inject::empty(),
+                Some(obs_fuel.clone()),
+            ),
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(f_fuel.settle().await, FiberSnapshot::Active);
+    bridge
+        .register_route(
+            &ctx,
+            "GET",
+            "/out-of-fuel",
+            obs_fuel.latest_handle().unwrap(),
+            RouteOptions::new(),
+        )
+        .unwrap();
+    let r_fuel = server.inject(InjectRequest::get("/out-of-fuel")).await;
+    assert_eq!(r_fuel.status(), 503);
+
+    // 4. EpochInterrupted -> HTTP 504.
+    let lim_epoch = WasmResourceLimits {
+        initial_fuel: None,
+        epoch_deadline: Some(2),
+        epoch_tick_interval: Some(std::time::Duration::from_millis(5)),
+        ..WasmResourceLimits::default()
+    };
+    let loader_epoch = WasmPluginLoader::new(lim_epoch)
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let obs_epoch = WasmPluginObserver::new();
+    let f_epoch = ctx
+        .components()
+        .use_component_with(
+            loader_epoch.into_component_with_observer(
+                loader_epoch
+                    .compile_bytes("http-epoch", &loop_wasm)
+                    .unwrap(),
+                Inject::empty(),
+                Some(obs_epoch.clone()),
+            ),
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(f_epoch.settle().await, FiberSnapshot::Active);
+    bridge
+        .register_route(
+            &ctx,
+            "GET",
+            "/timeout",
+            obs_epoch.latest_handle().unwrap(),
+            RouteOptions::new(),
+        )
+        .unwrap();
+    let r_epoch = server.inject(InjectRequest::get("/timeout")).await;
+    assert_eq!(r_epoch.status(), 504);
+
+    // 5. MemoryLimitExceeded -> HTTP 503.
+    let mem_wasm = build_http_body_wat("(drop (memory.grow (i32.const 512)))");
+    let lim_mem = WasmResourceLimits {
+        max_memory_bytes: 256 * 1024,
+        ..WasmResourceLimits::default()
+    };
+    let loader_mem = WasmPluginLoader::new(lim_mem)
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let obs_mem = WasmPluginObserver::new();
+    let f_mem = ctx
+        .components()
+        .use_component_with(
+            loader_mem.into_component_with_observer(
+                loader_mem.compile_bytes("http-mem", &mem_wasm).unwrap(),
+                Inject::empty(),
+                Some(obs_mem.clone()),
+            ),
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(f_mem.settle().await, FiberSnapshot::Active);
+    bridge
+        .register_route(
+            &ctx,
+            "GET",
+            "/oom",
+            obs_mem.latest_handle().unwrap(),
+            RouteOptions::new(),
+        )
+        .unwrap();
+    let r_mem = server.inject(InjectRequest::get("/oom")).await;
+    assert_eq!(r_mem.status(), 503);
+
+    {
+        let hooks = hook_records.lock().unwrap();
+        assert_eq!(hooks.len(), 4);
+        assert!(hooks[0].2, "expected PayloadTooLarge for 413");
+        assert!(matches!(hooks[1].1, Some(WasmTrapKind::OutOfFuel { .. })));
+        assert!(matches!(
+            hooks[2].1,
+            Some(WasmTrapKind::EpochInterrupted { .. })
+        ));
+        assert!(matches!(
+            hooks[3].1,
+            Some(WasmTrapKind::MemoryLimitExceeded { .. })
+        ));
+        for (cid, _, _) in hooks.iter() {
+            assert!(!cid.is_empty());
+        }
+    }
+
+    f_413.dispose().await.unwrap();
+    f_fuel.dispose().await.unwrap();
+    f_epoch.dispose().await.unwrap();
+    f_mem.dispose().await.unwrap();
     ctx.fiber().dispose().await.unwrap();
 }

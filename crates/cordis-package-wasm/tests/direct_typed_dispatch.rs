@@ -634,7 +634,7 @@ async fn wasm_http_bridge_typed_route_dispatch_for_v2_and_v1_and_slot() {
         .expect("register slot route");
 
     let unloaded_resp = server.inject(InjectRequest::get("/slot/items/9")).await;
-    assert_eq!(unloaded_resp.status(), 500);
+    assert_eq!(unloaded_resp.status(), 503);
 
     slot.set(v2_handle.clone());
     let loaded_resp = server.inject(InjectRequest::get("/slot/items/9")).await;

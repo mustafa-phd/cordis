@@ -904,6 +904,19 @@ impl WasmPluginManifest {
         with_expected_blake3(s: impl Into<String>) => expected_blake3 = Some(s.into());
         with_signature(s: WasmManifestSignature) => signature = Some(s);
     }
+    pub fn has_policy_overrides(&self) -> bool {
+        !self.inject.is_empty()
+            || !self.allowed_events.is_empty()
+            || !self.allowed_outbound_hosts.is_empty()
+            || !self.allowed_env.is_empty()
+            || !self.allowed_kv_stores.is_empty()
+            || !self.allowed_variables.is_empty()
+            || self.fs_root.is_some()
+            || self.profile.is_some()
+            || self.limits.is_some()
+            || self.wasi.is_some()
+            || self.config_schema.is_some()
+    }
     pub fn to_inject(&self) -> Inject {
         Inject::from_names(self.inject.iter().cloned())
     }
@@ -1205,9 +1218,11 @@ pub use sidecar_io::{
 pub mod signature {
     use super::{WasmManifestSignature, WasmPluginManifest, WasmWasiStdioMode};
     use crate::error::WasmHostError;
+    use cordis_core::codec::{decode_postcard, encode_postcard};
     use cordis_core::integrity::{
         Blake3Hash, Blake3Hasher, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, blake3_hash,
     };
+    use cordis_spec::ConfigValue;
     use serde::{Deserialize, Serialize};
     use std::collections::{HashMap, HashSet};
     use std::path::{Path, PathBuf};
@@ -1303,7 +1318,7 @@ pub mod signature {
             Self::sign_with(sk, wasm, plugin_name, true)
         }
         pub fn to_postcard(&self) -> Result<Vec<u8>, WasmHostError> {
-            postcard::to_allocvec(self).map_err(WasmHostError::Postcard)
+            encode_postcard(self).map_err(WasmHostError::Postcard)
         }
         pub fn from_postcard(bytes: &[u8]) -> Result<Self, WasmHostError> {
             decode_versioned_postcard_envelope(
@@ -1359,16 +1374,16 @@ pub mod signature {
         pub fn to_postcard(&self) -> Result<Vec<u8>, WasmHostError> {
             let mut pairs: Vec<_> = self.keys.iter().map(|(&id, pk)| (id, pk)).collect();
             pairs.sort_by_key(|(id, _)| *id);
-            postcard::to_allocvec(&WasmTrustBundle {
+            encode_postcard(&WasmTrustBundle {
                 keys: pairs.into_iter().map(|(_, pk)| pk.clone()).collect(),
             })
             .map_err(WasmHostError::Postcard)
         }
         pub fn from_postcard(bytes: &[u8]) -> Result<Self, WasmHostError> {
-            if let Ok((pk, [])) = postcard::take_from_bytes::<MlDsa65PublicKey>(bytes) {
+            if let Ok(pk) = decode_postcard::<MlDsa65PublicKey>(bytes) {
                 return Ok(Self::new().with_key(pk));
             }
-            if let Ok((b, [])) = postcard::take_from_bytes::<WasmTrustBundle>(bytes) {
+            if let Ok(b) = decode_postcard::<WasmTrustBundle>(bytes) {
                 let mut s = Self::new();
                 for pk in b.keys {
                     s.insert(pk);
@@ -1541,6 +1556,59 @@ pub mod signature {
             }
         }
     }
+    fn hash_config_value(h: &mut Blake3Hasher, value: &ConfigValue) {
+        match value {
+            ConfigValue::Null => {
+                h.update(&[0]);
+            }
+            ConfigValue::Bool(b) => {
+                h.update(&[1, u8::from(*b)]);
+            }
+            ConfigValue::Int(i) => {
+                h.update(&[2]).update(&i.to_le_bytes());
+            }
+            ConfigValue::Float(f) => {
+                let bits = if *f == 0.0 {
+                    0.0f64.to_bits()
+                } else if f.is_nan() {
+                    f64::NAN.to_bits()
+                } else {
+                    f.to_bits()
+                };
+                h.update(&[3]).update(&bits.to_le_bytes());
+            }
+            ConfigValue::String(s) => {
+                h.update(&[4]).update_len_prefixed(s.as_bytes());
+            }
+            ConfigValue::Array(items) => {
+                h.update(&[5]).update(&(items.len() as u64).to_le_bytes());
+                for item in items {
+                    hash_config_value(h, item);
+                }
+            }
+            ConfigValue::Object(obj) => {
+                h.update(&[6]);
+                let mut entries: Vec<(&str, &ConfigValue)> =
+                    obj.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                entries.sort_by_key(|(k, _)| *k);
+                h.update(&(entries.len() as u64).to_le_bytes());
+                for (k, v) in entries {
+                    h.update_len_prefixed(k.as_bytes());
+                    hash_config_value(h, v);
+                }
+            }
+            ConfigValue::JsExpr(expr) => {
+                h.update(&[7]).update_len_prefixed(expr.as_bytes());
+            }
+            ConfigValue::RawValue(inner) => {
+                h.update(&[8]);
+                hash_config_value(h, inner);
+            }
+            ConfigValue::Opaque(id) => {
+                h.update(&[9]).update(&id.to_le_bytes());
+            }
+        }
+    }
     fn hash_manifest_fields(
         h: &mut Blake3Hasher,
         domain: &[u8],
@@ -1646,7 +1714,16 @@ pub mod signature {
                 for (k, f) in fs {
                     h.update_len_prefixed(k.as_bytes())
                         .update_len_prefixed(f.field_type.as_str().as_bytes())
-                        .update(&[u8::from(f.required)]);
+                        .update(&[u8::from(f.required), u8::from(f.secret)]);
+                    match f.default.as_ref() {
+                        Some(val) => {
+                            h.update(&[1]);
+                            hash_config_value(&mut h, val);
+                        }
+                        None => {
+                            h.update(&[0]);
+                        }
+                    }
                 }
             }
             None => {
@@ -1762,14 +1839,15 @@ pub mod signature {
         get_v: impl FnOnce(&T) -> u16,
         label: &str,
     ) -> Result<T, String> {
-        let (env, trailing): (T, &[u8]) = postcard::take_from_bytes(bytes)
-            .map_err(|e| format!("failed to decode {label}: {e}"))?;
-        if !trailing.is_empty() {
-            return Err(format!(
-                "{label} has {} unexpected trailing byte(s)",
-                trailing.len()
-            ));
-        }
+        let env: T = decode_postcard(bytes).map_err(|e| {
+            if matches!(e, postcard::Error::DeserializeBadEncoding) {
+                format!(
+                    "failed to decode {label} (invalid encoding or unexpected trailing byte): {e}"
+                )
+            } else {
+                format!("failed to decode {label}: {e}")
+            }
+        })?;
         let v = get_v(&env);
         if v != expected_v {
             return Err(format!(

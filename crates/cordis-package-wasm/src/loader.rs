@@ -24,6 +24,7 @@ use crate::signature::{
 };
 pub use crate::wasm_policy::FORBIDDEN_NATIVE_EXTENSION_STEMS as FORBIDDEN_NATIVE_EXTENSIONS;
 use cordis_core::integrity::constant_time_eq_32;
+use cordis_core::lock::{lock, read, write};
 use cordis_core::{
     Blake3Hash, Blake3Hasher, Component, ComponentRegistry, Context, CoreError, EffectOutput,
     ErrorEvent, EventKey, Fiber, FiberErrorReport, Inject, IntegrityError, IntegrityLedger,
@@ -163,7 +164,7 @@ impl Drop for InFlightCompileGuard {
         if !self.active {
             return;
         }
-        let mut map = self.map.lock().unwrap_or_else(|p| p.into_inner());
+        let mut map = lock(&self.map);
         if map
             .get(&self.digest)
             .is_some_and(|e| e.same_channel(&self.tx))
@@ -419,6 +420,38 @@ impl WasmPluginHandle {
     pub async fn is_alive(&self) -> bool {
         !self.pool.disposed.load(Ordering::Acquire)
     }
+    #[cfg(feature = "ssr-bridge")]
+    pub(crate) fn report_ssr_error(&self, kind: &str, target: &str, err: &WasmHostError) {
+        if let Some(obs) = &self.pool.factory.observer {
+            obs.record_error(err);
+        }
+        if let Some(logger) = &self.pool.factory.logger {
+            let mut bindings = BTreeMap::new();
+            bindings.insert(
+                "plugin".to_owned(),
+                LogValue::String(self.plugin_name.to_string()),
+            );
+            bindings.insert("ssr_kind".to_owned(), LogValue::String(kind.to_owned()));
+            bindings.insert("target".to_owned(), LogValue::String(target.to_owned()));
+            logger.log_with_bindings(
+                LoggerType::Warn,
+                LoggerLevel::Warn.as_u8(),
+                vec![LogValue::String(format!(
+                    "wasm plugin \"{}\" SSR {kind} \"{target}\" failed: {err}",
+                    self.plugin_name
+                ))],
+                "wasm.ssr",
+                None,
+                None,
+                &bindings,
+            );
+        } else {
+            eprintln!(
+                "[cordis-package-wasm] SSR {kind} \"{target}\" failed for plugin \"{}\": {err}",
+                self.plugin_name
+            );
+        }
+    }
 }
 #[derive(Clone, Default)]
 pub struct WasmPluginHandleSlot {
@@ -434,13 +467,13 @@ impl WasmPluginHandleSlot {
         }
     }
     pub fn set(&self, h: WasmPluginHandle) {
-        *self.inner.write().unwrap_or_else(|p| p.into_inner()) = Some(h);
+        *write(&self.inner) = Some(h);
     }
     pub fn get(&self) -> Option<WasmPluginHandle> {
-        self.inner.read().unwrap_or_else(|p| p.into_inner()).clone()
+        read(&self.inner).clone()
     }
     pub fn clear(&self) {
-        *self.inner.write().unwrap_or_else(|p| p.into_inner()) = None;
+        *write(&self.inner) = None;
     }
 }
 #[derive(Clone, Default)]
@@ -465,10 +498,7 @@ impl WasmPluginObserver {
         &self.drop_tracker
     }
     pub fn latest_handle(&self) -> Option<WasmPluginHandle> {
-        self.latest_handle
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
+        lock(&self.latest_handle).clone()
     }
     pub fn dropped_event_count(&self) -> u64 {
         self.dropped_events.load(Ordering::Acquire)
@@ -496,29 +526,21 @@ impl WasmPluginObserver {
         self
     }
     pub fn set_on_event_dropped<F: Fn(&str) + Send + Sync + 'static>(&self, h: F) {
-        *self
-            .on_event_dropped
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(h));
+        *lock(&self.on_event_dropped) = Some(Arc::new(h));
     }
     pub fn with_on_error<F: Fn(&WasmHostError) + Send + Sync + 'static>(self, h: F) -> Self {
         self.set_on_error(h);
         self
     }
     pub fn set_on_error<F: Fn(&WasmHostError) + Send + Sync + 'static>(&self, h: F) {
-        *self.on_error.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(h));
+        *lock(&self.on_error) = Some(Arc::new(h));
     }
     fn record_handle(&self, h: WasmPluginHandle) {
-        *self.latest_handle.lock().unwrap_or_else(|p| p.into_inner()) = Some(h);
+        *lock(&self.latest_handle) = Some(h);
     }
     pub(crate) fn record_dropped_event(&self, topic: &str) {
         self.dropped_events.fetch_add(1, Ordering::Release);
-        if let Some(h) = self
-            .on_event_dropped
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-        {
+        if let Some(h) = lock(&self.on_event_dropped).clone() {
             h(topic);
         }
     }
@@ -531,12 +553,7 @@ impl WasmPluginObserver {
     }
     pub(crate) fn record_error(&self, err: &WasmHostError) {
         self.error_count.fetch_add(1, Ordering::Release);
-        if let Some(h) = self
-            .on_error
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-        {
+        if let Some(h) = lock(&self.on_error).clone() {
             h(err);
         }
     }
@@ -633,29 +650,6 @@ fn check_confined_target(
     }
     Ok(())
 }
-async fn read_file_bounded_async(path: &Path, max_bytes: usize) -> Result<Vec<u8>, WasmHostError> {
-    let owned = path.to_path_buf();
-    tokio::task::spawn_blocking(move || read_regular_file_bounded_io(&owned, max_bytes))
-        .await
-        .map_err(|e| WasmHostError::Io {
-            path: path.to_path_buf(),
-            source: std::io::Error::other(e.to_string()),
-        })?
-}
-async fn hash_bytes_async(
-    name: &str,
-    bytes: Vec<u8>,
-) -> Result<(Vec<u8>, Blake3Hash), WasmHostError> {
-    tokio::task::spawn_blocking(move || {
-        let d = blake3_hash(&bytes);
-        (bytes, d)
-    })
-    .await
-    .map_err(|e| {
-        WasmHostError::from(e)
-            .with_context(WasmErrorContext::new(name, WasmLifecycleStage::Compile))
-    })
-}
 fn record_wasm_ledger_event(
     ledger: &Mutex<IntegrityLedger>,
     kind: &str,
@@ -676,10 +670,7 @@ fn record_wasm_ledger_event(
             h.update(&[0u8]);
         }
     }
-    ledger
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .append(kind, h.finalize());
+    lock(ledger).append(kind, h.finalize());
 }
 fn verify_manifest_integrity_with_known_digest(
     manifest: &WasmPluginManifest,
@@ -873,82 +864,67 @@ fn shared_epoch_ticker() -> &'static Arc<SharedEpochTicker> {
             notify: Condvar::new(),
         });
         let worker_state = Arc::clone(&state);
-        let _ = std::thread::Builder::new()
-            .name("cordis-wasm-epoch-ticker".to_owned())
-            .spawn(move || {
-                let mut to_tick: Vec<(Engine, Arc<AtomicU64>)> = Vec::new();
-                let mut to_drop: Vec<Engine> = Vec::new();
-                loop {
-                    let (gen_before, earliest) = {
-                        let mut guard = worker_state
-                            .registry
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        let now = Instant::now();
-                        let mut earliest: Option<Instant> = None;
-                        guard.entries.retain_mut(|entry| {
-                            let Some(engine) = entry.engine.upgrade() else {
-                                return false;
-                            };
-                            if now >= entry.next_tick {
-                                entry.next_tick = now + entry.interval;
-                                to_tick.push((engine, Arc::clone(&entry.tick_epoch)));
-                            } else {
-                                to_drop.push(engine);
-                            }
-                            earliest = Some(match earliest {
-                                Some(cur) => cur.min(entry.next_tick),
-                                None => entry.next_tick,
-                            });
-                            true
-                        });
-                        (guard.generation, earliest)
-                    };
-                    for (engine, tick_epoch) in to_tick.drain(..) {
-                        tick_epoch.fetch_add(1, Ordering::Release);
-                        engine.increment_epoch();
-                    }
-                    to_drop.clear();
-                    let guard = worker_state
-                        .registry
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if guard.generation != gen_before {
-                        continue;
-                    }
-                    match earliest {
-                        None => {
-                            drop(
-                                worker_state
-                                    .notify
-                                    .wait(guard)
-                                    .unwrap_or_else(|e| e.into_inner()),
-                            );
-                        }
-                        Some(deadline) => {
+        let _ =
+            std::thread::Builder::new()
+                .name("cordis-wasm-epoch-ticker".to_owned())
+                .spawn(move || {
+                    let mut to_tick: Vec<(Engine, Arc<AtomicU64>)> = Vec::new();
+                    let mut to_drop: Vec<Engine> = Vec::new();
+                    loop {
+                        let (gen_before, earliest) = {
+                            let mut guard = lock(&worker_state.registry);
                             let now = Instant::now();
-                            if deadline > now {
-                                drop(
-                                    worker_state
-                                        .notify
-                                        .wait_timeout(
-                                            guard,
-                                            deadline.saturating_duration_since(now),
-                                        )
-                                        .unwrap_or_else(|e| e.into_inner()),
-                                );
+                            let mut earliest: Option<Instant> = None;
+                            guard.entries.retain_mut(|entry| {
+                                let Some(engine) = entry.engine.upgrade() else {
+                                    return false;
+                                };
+                                if now >= entry.next_tick {
+                                    entry.next_tick = now + entry.interval;
+                                    to_tick.push((engine, Arc::clone(&entry.tick_epoch)));
+                                } else {
+                                    to_drop.push(engine);
+                                }
+                                earliest = Some(match earliest {
+                                    Some(cur) => cur.min(entry.next_tick),
+                                    None => entry.next_tick,
+                                });
+                                true
+                            });
+                            (guard.generation, earliest)
+                        };
+                        for (engine, tick_epoch) in to_tick.drain(..) {
+                            tick_epoch.fetch_add(1, Ordering::Release);
+                            engine.increment_epoch();
+                        }
+                        to_drop.clear();
+                        let guard = lock(&worker_state.registry);
+                        if guard.generation != gen_before {
+                            continue;
+                        }
+                        match earliest {
+                            None => {
+                                drop(worker_state.notify.wait(guard));
+                            }
+                            Some(deadline) => {
+                                let now = Instant::now();
+                                if deadline > now {
+                                    drop(worker_state.notify.wait_timeout(
+                                        guard,
+                                        deadline.saturating_duration_since(now),
+                                    ));
+                                }
                             }
                         }
                     }
-                }
-            });
+                });
         state
     })
 }
 fn register_epoch_ticker(engine: &Engine, tick_epoch: Arc<AtomicU64>, interval: Duration) {
     let interval = interval.max(Duration::from_nanos(1));
     let ticker = shared_epoch_ticker();
-    let mut guard = ticker.registry.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = lock(&ticker.registry);
     guard.entries.push(EpochTickerEntry {
         engine: engine.weak(),
         tick_epoch,
@@ -1626,7 +1602,7 @@ struct InstancePool {
 }
 impl InstancePool {
     fn lock_idle(&self) -> MutexGuard<'_, Vec<LivePluginInstance>> {
-        self.idle.lock().unwrap_or_else(|p| p.into_inner())
+        lock(&self.idle)
     }
 }
 async fn dispatch_shared_event(
@@ -1658,6 +1634,45 @@ fn handle_delivery_err(
     }
     report_delivery_error(ctx, err);
     true
+}
+fn handle_pooled_delivery_result(
+    plugin_name: &str,
+    alive: bool,
+    obs: &Option<WasmPluginObserver>,
+    ctx: &Context,
+    res: Result<Result<Vec<u8>, WasmHostError>, tokio::task::JoinError>,
+) -> bool {
+    match res {
+        Ok(Ok(_)) => true,
+        Ok(Err(err)) => handle_delivery_err(alive, obs, ctx, &err),
+        Err(join_err) => {
+            if !alive && join_err.is_cancelled() {
+                return false;
+            }
+            let err = WasmHostError::TaskJoin(join_err.to_string()).with_context(
+                WasmErrorContext::new(plugin_name, WasmLifecycleStage::Event),
+            );
+            let _ = handle_delivery_err(alive || join_err.is_panic(), obs, ctx, &err);
+            alive
+        }
+    }
+}
+struct PreparedWasmMeta {
+    name: String,
+    digest: Blake3Hash,
+    signer: Option<Blake3Hash>,
+}
+struct PreparedWasmModule {
+    bytes: Vec<u8>,
+    meta: PreparedWasmMeta,
+}
+fn compile_component_pre(
+    engine: &Engine,
+    linker: &Linker<WasmStoreState>,
+    bytes: &[u8],
+) -> wasmtime::Result<PluginPreV2> {
+    let comp = WasmComponent::new(engine, bytes)?;
+    instantiate_plugin_pre(linker, &comp)
 }
 fn clamp_wasi_with_limits(
     policy: &WasmWasiPolicy,
@@ -1820,13 +1835,9 @@ impl WasmPluginLoader {
     }
     #[doc(hidden)]
     pub fn shared_epoch_ticker_entry_count() -> usize {
-        SHARED_EPOCH_TICKER.get().map_or(0, |t| {
-            t.registry
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .entries
-                .len()
-        })
+        SHARED_EPOCH_TICKER
+            .get()
+            .map_or(0, |t| lock(&t.registry).entries.len())
     }
     #[doc(hidden)]
     pub fn in_flight_len(&self) -> usize {
@@ -1848,19 +1859,13 @@ impl WasmPluginLoader {
         }
     }
     pub fn ledger_snapshot(&self) -> IntegrityLedger {
-        self.ledger
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
+        lock(&self.ledger).clone()
     }
     pub fn ledger_len(&self) -> usize {
-        self.ledger.lock().unwrap_or_else(|p| p.into_inner()).len()
+        lock(&self.ledger).len()
     }
     pub fn verify_ledger(&self) -> Result<(), IntegrityError> {
-        self.ledger
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .verify()
+        lock(&self.ledger).verify()
     }
     fn record_ledger_event(
         &self,
@@ -1879,12 +1884,7 @@ impl WasmPluginLoader {
         self.fs_scope.as_ref()
     }
     pub fn with_logger(mut self, logger: Arc<LoggerService>) -> Self {
-        if let Some((dir, msg)) = self
-            .pending_disk_cache_warning
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-        {
+        if let Some((dir, msg)) = lock(&self.pending_disk_cache_warning).take() {
             log_disk_cache_fallback_warning(&logger, dir.as_deref(), &msg);
         }
         self.logger = Some(logger);
@@ -1994,12 +1994,10 @@ impl WasmPluginLoader {
         self.lock_cache().clear();
     }
     fn lock_cache(&self) -> MutexGuard<'_, ComponentLruCache> {
-        self.component_cache
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+        lock(&self.component_cache)
     }
     fn lock_in_flight(&self) -> MutexGuard<'_, HashMap<Blake3Hash, InFlightCompileSender>> {
-        self.in_flight.lock().unwrap_or_else(|p| p.into_inner())
+        lock(&self.in_flight)
     }
     pub fn engine(&self) -> &Engine {
         &self.engine
@@ -2086,33 +2084,6 @@ impl WasmPluginLoader {
         check_confined_target(path, &canon_root, &target, is_sig)?;
         Ok(if is_sig { target } else { cand })
     }
-    async fn resolve_confined_path_async(
-        &self,
-        path: &Path,
-        is_sig: bool,
-    ) -> Result<PathBuf, WasmHostError> {
-        let (loader, owned) = (self.clone(), path.to_path_buf());
-        tokio::task::spawn_blocking(move || loader.resolve_confined_path_sync(&owned, is_sig))
-            .await
-            .map_err(|e| WasmHostError::Io {
-                path: path.to_path_buf(),
-                source: std::io::Error::other(e.to_string()),
-            })?
-    }
-    fn prepare_manifest_bytes(
-        &self,
-        m: &WasmPluginManifest,
-        name: &str,
-        v: VerifiedWasmArtifact,
-    ) -> Result<Option<Blake3Hash>, WasmHostError> {
-        if self.trust_policy == WasmTrustPolicy::Strict && m.signature.is_none() {
-            self.record_ledger_event("wasm.rejected", name, v.digest, None);
-            return Err(WasmHostError::UnsignedPluginRejected {
-                plugin_name: name.to_owned(),
-            });
-        }
-        Ok(v.signer_key_id)
-    }
     fn check_wasm_bytes_len(&self, name: &str, bytes: &[u8]) -> Result<(), WasmHostError> {
         if bytes.len() > self.limits.max_wasm_module_bytes {
             return Err(WasmHostError::PayloadTooLarge {
@@ -2123,33 +2094,205 @@ impl WasmPluginLoader {
         }
         Ok(())
     }
-    fn compile_verified_bytes_inner(
+    fn verify_envelope_sync(
+        &self,
+        name: &str,
+        digest: Blake3Hash,
+        env: &WasmSignatureEnvelope,
+    ) -> Result<VerifiedWasmArtifact, WasmHostError> {
+        self.trust_store
+            .verify_envelope_with_digest(digest, env, Some(name))
+            .inspect_err(|_| {
+                self.record_ledger_event("wasm.rejected", name, digest, Some(env.key_id))
+            })
+    }
+    fn load_sidecar_envelope_sync(
+        &self,
+        path: &Path,
+        name: &str,
+        bytes: &[u8],
+        digest: Option<Blake3Hash>,
+    ) -> Result<WasmSignatureEnvelope, WasmHostError> {
+        let sig_path = WasmSignatureEnvelope::sidecar_path_for(path);
+        let reject = || {
+            self.record_ledger_event(
+                "wasm.rejected",
+                name,
+                digest.unwrap_or_else(|| blake3_hash(bytes)),
+                None,
+            )
+        };
+        let confined = self
+            .resolve_confined_path_sync(&sig_path, true)
+            .inspect_err(|_| reject())?;
+        let sig_bytes = read_regular_file_bounded_io(&confined, self.limits.max_signature_bytes)
+            .map_err(|err| {
+                reject();
+                match err {
+                    WasmHostError::Io { path, source }
+                        if source.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        WasmHostError::MissingSignature { path }
+                    }
+                    other => other,
+                }
+            })?;
+        WasmSignatureEnvelope::from_postcard(&sig_bytes).inspect_err(|_| reject())
+    }
+    fn prepare_unsigned_bytes(
         &self,
         name: String,
         bytes: &[u8],
-        digest: Blake3Hash,
-        signer: Option<Blake3Hash>,
+    ) -> Result<PreparedWasmMeta, WasmHostError> {
+        self.check_wasm_bytes_len(&name, bytes)?;
+        let digest = blake3_hash(bytes);
+        if self.trust_policy == WasmTrustPolicy::Strict {
+            self.record_ledger_event("wasm.rejected", &name, digest, None);
+            return Err(WasmHostError::UnsignedPluginRejected { plugin_name: name });
+        }
+        Ok(PreparedWasmMeta {
+            name,
+            digest,
+            signer: None,
+        })
+    }
+    fn prepare_signed_bytes(
+        &self,
+        name: String,
+        bytes: &[u8],
+        env: &WasmSignatureEnvelope,
+    ) -> Result<PreparedWasmMeta, WasmHostError> {
+        self.check_wasm_bytes_len(&name, bytes)?;
+        let digest = blake3_hash(bytes);
+        let v = self.verify_envelope_sync(&name, digest, env)?;
+        Ok(PreparedWasmMeta {
+            name,
+            digest: v.digest,
+            signer: v.signer_key_id,
+        })
+    }
+    fn prepare_manifest_bytes_core(
+        &self,
+        m: &WasmPluginManifest,
+        bytes: &[u8],
+    ) -> Result<PreparedWasmMeta, WasmHostError> {
+        let name = resolve_manifest_plugin_name(m, None);
+        self.check_wasm_bytes_len(&name, bytes)?;
+        let v = verify_manifest_integrity_with_known_digest(
+            m,
+            bytes,
+            blake3_hash(bytes),
+            self.signature_verifier.as_ref(),
+            self.trust_store.as_ref(),
+            self.ledger.as_ref(),
+        )?;
+        if self.trust_policy == WasmTrustPolicy::Strict && m.signature.is_none() {
+            self.record_ledger_event("wasm.rejected", &name, v.digest, None);
+            return Err(WasmHostError::UnsignedPluginRejected { plugin_name: name });
+        }
+        Ok(PreparedWasmMeta {
+            name,
+            digest: v.digest,
+            signer: v.signer_key_id,
+        })
+    }
+    fn prepare_file(&self, path: &Path) -> Result<PreparedWasmModule, WasmHostError> {
+        let path = self.resolve_confined_path_sync(path, false)?;
+        let bytes = read_regular_file_bounded_io(&path, self.limits.max_wasm_module_bytes)?;
+        validate_wasm_component_header(Some(&path), &bytes)?;
+        let (name, digest) = (default_plugin_name_from_path(&path), blake3_hash(&bytes));
+        let signer = if self.trust_policy == WasmTrustPolicy::Strict {
+            let env = self.load_sidecar_envelope_sync(&path, &name, &bytes, Some(digest))?;
+            self.verify_envelope_sync(&name, digest, &env)?
+                .signer_key_id
+        } else {
+            None
+        };
+        Ok(PreparedWasmModule {
+            bytes,
+            meta: PreparedWasmMeta {
+                name,
+                digest,
+                signer,
+            },
+        })
+    }
+    fn prepare_file_with_manifest(
+        &self,
+        path: &Path,
+        m: &WasmPluginManifest,
+        skip_if_digest: Option<Blake3Hash>,
+    ) -> Result<Option<PreparedWasmModule>, WasmHostError> {
+        let path = self.resolve_confined_path_sync(path, false)?;
+        let bytes = read_regular_file_bounded_io(&path, self.limits.max_wasm_module_bytes)?;
+        validate_wasm_component_header(Some(&path), &bytes)?;
+        let digest = blake3_hash(&bytes);
+        let v = verify_manifest_integrity_with_known_digest(
+            m,
+            &bytes,
+            digest,
+            self.signature_verifier.as_ref(),
+            self.trust_store.as_ref(),
+            self.ledger.as_ref(),
+        )?;
+        let name = resolve_manifest_plugin_name(m, Some(&path));
+        let signer = if self.trust_policy == WasmTrustPolicy::Strict && m.signature.is_none() {
+            if m.has_policy_overrides() {
+                self.record_ledger_event("wasm.rejected", &name, digest, None);
+                return Err(WasmHostError::UnsignedPluginRejected { plugin_name: name });
+            }
+            let env = self.load_sidecar_envelope_sync(&path, &name, &bytes, Some(digest))?;
+            self.verify_envelope_sync(&name, digest, &env)?
+                .signer_key_id
+        } else {
+            v.signer_key_id
+        };
+        if skip_if_digest.is_some_and(|d| d != Blake3Hash::ZERO && d == digest) {
+            return Ok(None);
+        }
+        Ok(Some(PreparedWasmModule {
+            bytes,
+            meta: PreparedWasmMeta {
+                name,
+                digest: v.digest,
+                signer,
+            },
+        }))
+    }
+    fn compile_verified_bytes_inner(
+        &self,
+        meta: PreparedWasmMeta,
+        bytes: &[u8],
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
+        let PreparedWasmMeta {
+            name,
+            digest,
+            signer,
+        } = meta;
         self.check_wasm_bytes_len(&name, bytes)?;
         if let Some(c) = self.lock_cache().get(&digest) {
             return Ok(Self::build_compiled(name, digest, signer, c));
         }
         let ctx = || WasmErrorContext::new(&name, WasmLifecycleStage::Compile);
         validate_wasm_component_header(None, bytes).map_err(|e| e.with_context(ctx()))?;
-        let comp = WasmComponent::new(&self.engine, bytes)
-            .map_err(|e| WasmHostError::from(e).with_context(ctx()))?;
-        let pre = instantiate_plugin_pre(&self.linker, &comp)
+        let pre = compile_component_pre(&self.engine, &self.linker, bytes)
             .map_err(|e| WasmHostError::from(e).with_context(ctx()))?;
         let c = self.lock_cache().insert(digest, Arc::new(pre));
         Ok(Self::build_compiled(name, digest, signer, c))
     }
     async fn compile_verified_bytes_async_inner(
         &self,
-        name: String,
-        bytes: Vec<u8>,
-        digest: Blake3Hash,
-        signer: Option<Blake3Hash>,
+        prepared: PreparedWasmModule,
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
+        let PreparedWasmModule {
+            bytes,
+            meta:
+                PreparedWasmMeta {
+                    name,
+                    digest,
+                    signer,
+                },
+        } = prepared;
         self.check_wasm_bytes_len(&name, &bytes)?;
         if let Some(c) = self.lock_cache().get(&digest) {
             return Ok(Self::build_compiled(name, digest, signer, c));
@@ -2192,7 +2335,7 @@ impl WasmPluginLoader {
             self.compile_count.fetch_add(1, Ordering::Release);
             let (engine, linker) = (self.engine.clone(), Arc::clone(&self.linker));
             let res = tokio::task::spawn_blocking(move || {
-                instantiate_plugin_pre(&linker, &WasmComponent::new(&engine, &bytes)?)
+                compile_component_pre(&engine, &linker, &bytes)
             })
             .await
             .map_err(|e| WasmHostError::from(e).with_context(ctx()))
@@ -2226,14 +2369,8 @@ impl WasmPluginLoader {
         name: impl Into<String>,
         bytes: &[u8],
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
-        let name = name.into();
-        self.check_wasm_bytes_len(&name, bytes)?;
-        let digest = blake3_hash(bytes);
-        if self.trust_policy == WasmTrustPolicy::Strict {
-            self.record_ledger_event("wasm.rejected", &name, digest, None);
-            return Err(WasmHostError::UnsignedPluginRejected { plugin_name: name });
-        }
-        self.compile_verified_bytes_inner(name, bytes, digest, None)
+        let meta = self.prepare_unsigned_bytes(name.into(), bytes)?;
+        self.compile_verified_bytes_inner(meta, bytes)
     }
     pub async fn compile_bytes_async(
         &self,
@@ -2241,43 +2378,19 @@ impl WasmPluginLoader {
         bytes: Vec<u8>,
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
         let name = name.into();
-        self.check_wasm_bytes_len(&name, &bytes)?;
-        let (bytes, digest) = hash_bytes_async(&name, bytes).await?;
-        if self.trust_policy == WasmTrustPolicy::Strict {
-            self.record_ledger_event("wasm.rejected", &name, digest, None);
-            return Err(WasmHostError::UnsignedPluginRejected { plugin_name: name });
-        }
-        self.compile_verified_bytes_async_inner(name, bytes, digest, None)
-            .await
-    }
-    fn verify_envelope_sync(
-        &self,
-        name: &str,
-        digest: Blake3Hash,
-        env: &WasmSignatureEnvelope,
-    ) -> Result<VerifiedWasmArtifact, WasmHostError> {
-        self.trust_store
-            .verify_envelope_with_digest(digest, env, Some(name))
-            .inspect_err(|_| {
-                self.record_ledger_event("wasm.rejected", name, digest, Some(env.key_id))
-            })
-    }
-    async fn verify_envelope_async(
-        &self,
-        name: &str,
-        digest: Blake3Hash,
-        env: WasmSignatureEnvelope,
-    ) -> Result<VerifiedWasmArtifact, WasmHostError> {
-        let (ts, key_id, exp) = (Arc::clone(&self.trust_store), env.key_id, name.to_owned());
-        tokio::task::spawn_blocking(move || {
-            ts.verify_envelope_with_digest(digest, &env, Some(&exp))
+        let (loader, err_name) = (self.clone(), name.clone());
+        let prepared = tokio::task::spawn_blocking(move || {
+            let meta = loader.prepare_unsigned_bytes(name, &bytes)?;
+            Ok::<_, WasmHostError>(PreparedWasmModule { bytes, meta })
         })
         .await
         .map_err(|e| {
-            WasmHostError::from(e)
-                .with_context(WasmErrorContext::new(name, WasmLifecycleStage::Compile))
-        })?
-        .inspect_err(|_| self.record_ledger_event("wasm.rejected", name, digest, Some(key_id)))
+            WasmHostError::from(e).with_context(WasmErrorContext::new(
+                &err_name,
+                WasmLifecycleStage::Compile,
+            ))
+        })??;
+        self.compile_verified_bytes_async_inner(prepared).await
     }
     pub fn compile_signed_bytes(
         &self,
@@ -2285,11 +2398,8 @@ impl WasmPluginLoader {
         bytes: &[u8],
         env: &WasmSignatureEnvelope,
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
-        let name = name.into();
-        self.check_wasm_bytes_len(&name, bytes)?;
-        let digest = blake3_hash(bytes);
-        let v = self.verify_envelope_sync(&name, digest, env)?;
-        self.compile_verified_bytes_inner(name, bytes, v.digest, v.signer_key_id)
+        let meta = self.prepare_signed_bytes(name.into(), bytes, env)?;
+        self.compile_verified_bytes_inner(meta, bytes)
     }
     pub async fn compile_signed_bytes_async(
         &self,
@@ -2298,202 +2408,78 @@ impl WasmPluginLoader {
         env: WasmSignatureEnvelope,
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
         let name = name.into();
-        self.check_wasm_bytes_len(&name, &bytes)?;
-        let (ts, key_id, exp) = (Arc::clone(&self.trust_store), env.key_id, name.clone());
-        let (bytes, digest, res) = tokio::task::spawn_blocking(move || {
-            let d = blake3_hash(&bytes);
-            let r = ts.verify_envelope_with_digest(d, &env, Some(&exp));
-            (bytes, d, r)
+        let (loader, err_name) = (self.clone(), name.clone());
+        let prepared = tokio::task::spawn_blocking(move || {
+            let meta = loader.prepare_signed_bytes(name, &bytes, &env)?;
+            Ok::<_, WasmHostError>(PreparedWasmModule { bytes, meta })
         })
         .await
         .map_err(|e| {
-            WasmHostError::from(e)
-                .with_context(WasmErrorContext::new(&name, WasmLifecycleStage::Compile))
-        })?;
-        let v = res.inspect_err(|_| {
-            self.record_ledger_event("wasm.rejected", &name, digest, Some(key_id))
-        })?;
-        self.compile_verified_bytes_async_inner(name, bytes, v.digest, v.signer_key_id)
-            .await
-    }
-    fn load_sidecar_envelope_sync(
-        &self,
-        path: &Path,
-        name: &str,
-        bytes: &[u8],
-        digest: Option<Blake3Hash>,
-    ) -> Result<WasmSignatureEnvelope, WasmHostError> {
-        let sig_path = WasmSignatureEnvelope::sidecar_path_for(path);
-        let reject = || {
-            self.record_ledger_event(
-                "wasm.rejected",
-                name,
-                digest.unwrap_or_else(|| blake3_hash(bytes)),
-                None,
-            )
-        };
-        let confined = self
-            .resolve_confined_path_sync(&sig_path, true)
-            .inspect_err(|_| reject())?;
-        let sig_bytes = read_regular_file_bounded_io(&confined, self.limits.max_signature_bytes)
-            .map_err(|err| {
-                reject();
-                match err {
-                    WasmHostError::Io { path, source }
-                        if source.kind() == std::io::ErrorKind::NotFound =>
-                    {
-                        WasmHostError::MissingSignature { path }
-                    }
-                    other => other,
-                }
-            })?;
-        WasmSignatureEnvelope::from_postcard(&sig_bytes).inspect_err(|_| reject())
-    }
-    async fn load_sidecar_envelope_async(
-        &self,
-        path: &Path,
-        name: &str,
-        digest: Blake3Hash,
-    ) -> Result<WasmSignatureEnvelope, WasmHostError> {
-        let (loader, p, n) = (self.clone(), path.to_path_buf(), name.to_owned());
-        tokio::task::spawn_blocking(move || {
-            loader.load_sidecar_envelope_sync(&p, &n, &[], Some(digest))
-        })
-        .await
-        .map_err(|e| {
-            WasmHostError::from(e)
-                .with_context(WasmErrorContext::new(name, WasmLifecycleStage::Compile))
-        })?
+            WasmHostError::from(e).with_context(WasmErrorContext::new(
+                &err_name,
+                WasmLifecycleStage::Compile,
+            ))
+        })??;
+        self.compile_verified_bytes_async_inner(prepared).await
     }
     pub fn compile_file(
         &self,
         path: impl AsRef<Path>,
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
-        let path = self.resolve_confined_path_sync(path.as_ref(), false)?;
-        let bytes = read_regular_file_bounded_io(&path, self.limits.max_wasm_module_bytes)?;
-        validate_wasm_component_header(Some(&path), &bytes)?;
-        let (name, digest) = (default_plugin_name_from_path(&path), blake3_hash(&bytes));
-        let signer = if self.trust_policy == WasmTrustPolicy::Strict {
-            let env = self.load_sidecar_envelope_sync(&path, &name, &bytes, Some(digest))?;
-            self.verify_envelope_sync(&name, digest, &env)?
-                .signer_key_id
-        } else {
-            None
-        };
-        self.compile_verified_bytes_inner(name, &bytes, digest, signer)
+        let prepared = self.prepare_file(path.as_ref())?;
+        self.compile_verified_bytes_inner(prepared.meta, &prepared.bytes)
     }
     pub async fn compile_file_async(
         &self,
         path: impl AsRef<Path>,
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
-        let path = self
-            .resolve_confined_path_async(path.as_ref(), false)
-            .await?;
-        let bytes = read_file_bounded_async(&path, self.limits.max_wasm_module_bytes).await?;
-        validate_wasm_component_header(Some(&path), &bytes)?;
-        let name = default_plugin_name_from_path(&path);
-        let (bytes, digest) = hash_bytes_async(&name, bytes).await?;
-        let signer = if self.trust_policy == WasmTrustPolicy::Strict {
-            let env = self
-                .load_sidecar_envelope_async(&path, &name, digest)
-                .await?;
-            self.verify_envelope_async(&name, digest, env)
-                .await?
-                .signer_key_id
-        } else {
-            None
-        };
-        self.compile_verified_bytes_async_inner(name, bytes, digest, signer)
+        let (loader, owned) = (self.clone(), path.as_ref().to_path_buf());
+        let err_path = owned.clone();
+        let prepared = tokio::task::spawn_blocking(move || loader.prepare_file(&owned))
             .await
-    }
-    async fn verify_manifest_async(
-        &self,
-        name: &str,
-        m: &WasmPluginManifest,
-        bytes: Vec<u8>,
-        digest: Option<Blake3Hash>,
-    ) -> Result<(Vec<u8>, VerifiedWasmArtifact), WasmHostError> {
-        let (mo, sv, ts, ledger) = (
-            m.clone(),
-            self.signature_verifier.clone(),
-            Arc::clone(&self.trust_store),
-            Arc::clone(&self.ledger),
-        );
-        let (bytes, res) = tokio::task::spawn_blocking(move || {
-            let d = digest.unwrap_or_else(|| blake3_hash(&bytes));
-            let r = verify_manifest_integrity_with_known_digest(
-                &mo,
-                &bytes,
-                d,
-                sv.as_ref(),
-                ts.as_ref(),
-                ledger.as_ref(),
-            );
-            (bytes, r)
-        })
-        .await
-        .map_err(|e| {
-            WasmHostError::from(e)
-                .with_context(WasmErrorContext::new(name, WasmLifecycleStage::Compile))
-        })?;
-        Ok((bytes, res?))
+            .map_err(|e| WasmHostError::Io {
+                path: err_path,
+                source: std::io::Error::other(e.to_string()),
+            })??;
+        self.compile_verified_bytes_async_inner(prepared).await
     }
     pub fn compile_bytes_with_manifest(
         &self,
         m: &WasmPluginManifest,
         bytes: &[u8],
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
-        let name = resolve_manifest_plugin_name(m, None);
-        self.check_wasm_bytes_len(&name, bytes)?;
-        let v = verify_manifest_integrity_with_known_digest(
-            m,
-            bytes,
-            blake3_hash(bytes),
-            self.signature_verifier.as_ref(),
-            self.trust_store.as_ref(),
-            self.ledger.as_ref(),
-        )?;
-        let signer = self.prepare_manifest_bytes(m, &name, v)?;
-        self.compile_verified_bytes_inner(name, bytes, v.digest, signer)
+        let meta = self.prepare_manifest_bytes_core(m, bytes)?;
+        self.compile_verified_bytes_inner(meta, bytes)
     }
     pub async fn compile_bytes_with_manifest_async(
         &self,
         m: &WasmPluginManifest,
         bytes: Vec<u8>,
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
-        let name = resolve_manifest_plugin_name(m, None);
-        self.check_wasm_bytes_len(&name, &bytes)?;
-        let (bytes, v) = self.verify_manifest_async(&name, m, bytes, None).await?;
-        let signer = self.prepare_manifest_bytes(m, &name, v)?;
-        self.compile_verified_bytes_async_inner(name, bytes, v.digest, signer)
-            .await
+        let err_name = resolve_manifest_plugin_name(m, None);
+        let (loader, manifest) = (self.clone(), m.clone());
+        let prepared = tokio::task::spawn_blocking(move || {
+            let meta = loader.prepare_manifest_bytes_core(&manifest, &bytes)?;
+            Ok::<_, WasmHostError>(PreparedWasmModule { bytes, meta })
+        })
+        .await
+        .map_err(|e| {
+            WasmHostError::from(e).with_context(WasmErrorContext::new(
+                &err_name,
+                WasmLifecycleStage::Compile,
+            ))
+        })??;
+        self.compile_verified_bytes_async_inner(prepared).await
     }
     pub fn compile_file_with_manifest(
         &self,
         path: impl AsRef<Path>,
         m: &WasmPluginManifest,
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
-        let path = self.resolve_confined_path_sync(path.as_ref(), false)?;
-        let bytes = read_regular_file_bounded_io(&path, self.limits.max_wasm_module_bytes)?;
-        validate_wasm_component_header(Some(&path), &bytes)?;
-        let digest = blake3_hash(&bytes);
-        let v = verify_manifest_integrity_with_known_digest(
-            m,
-            &bytes,
-            digest,
-            self.signature_verifier.as_ref(),
-            self.trust_store.as_ref(),
-            self.ledger.as_ref(),
-        )?;
-        let name = resolve_manifest_plugin_name(m, Some(&path));
-        let signer = if self.trust_policy == WasmTrustPolicy::Strict && m.signature.is_none() {
-            let env = self.load_sidecar_envelope_sync(&path, &name, &bytes, Some(digest))?;
-            self.verify_envelope_sync(&name, digest, &env)?
-                .signer_key_id
-        } else {
-            v.signer_key_id
-        };
-        self.compile_verified_bytes_inner(name, &bytes, v.digest, signer)
+        let prepared = self
+            .prepare_file_with_manifest(path.as_ref(), m, None)?
+            .expect("None skip must compile");
+        self.compile_verified_bytes_inner(prepared.meta, &prepared.bytes)
     }
     pub async fn compile_file_with_manifest_if_changed_async(
         &self,
@@ -2501,30 +2487,20 @@ impl WasmPluginLoader {
         m: &WasmPluginManifest,
         skip_if_digest: Option<Blake3Hash>,
     ) -> Result<Option<CompiledWasmPlugin>, WasmHostError> {
-        let path = self
-            .resolve_confined_path_async(path.as_ref(), false)
-            .await?;
-        let bytes = read_file_bounded_async(&path, self.limits.max_wasm_module_bytes).await?;
-        validate_wasm_component_header(Some(&path), &bytes)?;
-        let name = resolve_manifest_plugin_name(m, Some(&path));
-        let (bytes, digest) = hash_bytes_async(&name, bytes).await?;
-        let (bytes, v) = self
-            .verify_manifest_async(&name, m, bytes, Some(digest))
-            .await?;
-        let signer = if self.trust_policy == WasmTrustPolicy::Strict && m.signature.is_none() {
-            let env = self
-                .load_sidecar_envelope_async(&path, &name, digest)
-                .await?;
-            self.verify_envelope_async(&name, digest, env)
-                .await?
-                .signer_key_id
-        } else {
-            v.signer_key_id
-        };
-        if skip_if_digest.is_some_and(|d| d != Blake3Hash::ZERO && d == digest) {
+        let (loader, owned, manifest) = (self.clone(), path.as_ref().to_path_buf(), m.clone());
+        let err_path = owned.clone();
+        let Some(prepared) = tokio::task::spawn_blocking(move || {
+            loader.prepare_file_with_manifest(&owned, &manifest, skip_if_digest)
+        })
+        .await
+        .map_err(|e| WasmHostError::Io {
+            path: err_path,
+            source: std::io::Error::other(e.to_string()),
+        })??
+        else {
             return Ok(None);
-        }
-        self.compile_verified_bytes_async_inner(name, bytes, digest, signer)
+        };
+        self.compile_verified_bytes_async_inner(prepared)
             .await
             .map(Some)
     }
@@ -2785,9 +2761,13 @@ impl WasmPluginLoader {
                             let Some(res) = in_flight.join_next().await else {
                                 break;
                             };
-                            if let Ok(Err(err)) = res
-                                && !handle_delivery_err(dh.is_alive().await, &dobs, &dc, &err)
-                            {
+                            if !handle_pooled_delivery_result(
+                                dh.name(),
+                                dh.is_alive().await,
+                                &dobs,
+                                &dc,
+                                res,
+                            ) {
                                 break;
                             }
                             continue;
@@ -2815,12 +2795,17 @@ impl WasmPluginLoader {
                             }
                             Step::Event(Some(_)) => break,
                             Step::Event(None) => closed = true,
-                            Step::Done(Ok(Err(err)))
-                                if !handle_delivery_err(dh.is_alive().await, &dobs, &dc, &err) =>
-                            {
-                                break;
+                            Step::Done(res) => {
+                                if !handle_pooled_delivery_result(
+                                    dh.name(),
+                                    dh.is_alive().await,
+                                    &dobs,
+                                    &dc,
+                                    res,
+                                ) {
+                                    break;
+                                }
                             }
-                            Step::Done(_) => {}
                         }
                     }
                 });

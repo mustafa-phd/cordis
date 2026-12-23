@@ -965,9 +965,12 @@ async fn ssr_slot_isolates_trapping_malformed_and_oversized_dynamic_providers_in
     )
     .unwrap();
 
+    let logger = Arc::new(cordis_logger::LoggerService::new());
+
     let loader = WasmPluginLoader::with_defaults()
         .unwrap()
-        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+        .with_logger(Arc::clone(&logger));
     let compiled_rpc = loader
         .compile_bytes_async("slot-fault-rpc", slot_rpc_plugin_wasm("slot_fault_backend"))
         .await
@@ -977,8 +980,16 @@ async fn ssr_slot_isolates_trapping_malformed_and_oversized_dynamic_providers_in
         .await
         .unwrap();
 
-    let obs_rpc = WasmPluginObserver::new();
-    let obs_trap = WasmPluginObserver::new();
+    let rpc_errors = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let rpc_errors_cb = Arc::clone(&rpc_errors);
+    let trap_errors = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let trap_errors_cb = Arc::clone(&trap_errors);
+    let obs_rpc = WasmPluginObserver::new().with_on_error(move |err| {
+        rpc_errors_cb.lock().unwrap().push(err.to_string());
+    });
+    let obs_trap = WasmPluginObserver::new().with_on_error(move |err| {
+        trap_errors_cb.lock().unwrap().push(err.to_string());
+    });
     let comp_rpc = loader.into_component_with_observer(
         compiled_rpc,
         Inject::from_names(["slot_fault_backend"]),
@@ -1076,6 +1087,43 @@ async fn ssr_slot_isolates_trapping_malformed_and_oversized_dynamic_providers_in
         .await
         .expect("healthy static and dynamic providers must render when siblings fail");
     assert_eq!(rendered, "&lt;start&gt;&lt;b&gt;dyn&lt;/b&gt;[end]");
+
+    assert_eq!(
+        obs_trap.error_count(),
+        1,
+        "trapping slot provider must increment observer error_count"
+    );
+    assert_eq!(
+        obs_rpc.error_count(),
+        2,
+        "malformed and oversized slot providers must increment observer error_count"
+    );
+    assert_eq!(trap_errors.lock().unwrap().len(), 1);
+    assert_eq!(rpc_errors.lock().unwrap().len(), 2);
+    assert!(
+        rpc_errors
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m.contains("exceeds maximum allowed size")),
+        "oversized slot output must report PayloadTooLarge: {:?}",
+        rpc_errors.lock().unwrap()
+    );
+    assert!(
+        logger
+            .buffer_snapshot()
+            .iter()
+            .filter(|record| {
+                record.name.as_ref() == "wasm.ssr"
+                    && record
+                        .args
+                        .iter()
+                        .any(|arg| format!("{arg:?}").contains("slot"))
+            })
+            .count()
+            >= 3,
+        "all 3 failing dynamic slot providers must emit wasm.ssr warnings"
+    );
 
     fiber_rpc.dispose().await.unwrap();
     fiber_trap.dispose().await.unwrap();
