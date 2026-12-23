@@ -73,7 +73,7 @@ impl WatchEventKind {
   }
 }
 
-/// Filesystem watch event delivered over `postcard` (see `v2::fs::watch` for typed runtime calls).
+/// Filesystem watch event delivered over `postcard` via `cordis:plugin@1.0.0` `guest.on-event`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct WatchEvent {
   /// Sandbox-relative virtual path of the affected entry.

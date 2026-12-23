@@ -1,10 +1,10 @@
 # Cordis JavaScript WebAssembly Plugin Example
 
-A minimal **JavaScript** WebAssembly Component Model plugin implementing the `cordis:plugin@0.2.0` WIT world (`wit/cordis-plugin.wit`).
+A minimal **JavaScript** WebAssembly Component Model plugin implementing the `cordis:plugin@1.0.0` WIT world (`wit/cordis-plugin.wit`).
 
 > For a TypeScript starter with `tsconfig.json`, see [`examples/wasm-plugin-ts`](../wasm-plugin-ts).
 
-It reads typed `config-entry` values directly during `lifecycle.init`, handles binary `postcard`-encoded custom event payloads (zero JSON), invokes host services, and emits a `lifecycle:disposed` event on shutdown.
+It decodes binary `postcard` configuration during `guest.apply`, registers the `example` service via `host.provide`, handles `guest.on-call` RPC requests (zero JSON), invokes host services via `host.call`, and emits a `lifecycle:disposed` event via `host.emit` on shutdown.
 
 ## Prerequisites
 

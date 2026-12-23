@@ -1,70 +1,11 @@
 // Minimal TypeScript WebAssembly Component Model plugin for Cordis
-// (`cordis:plugin@0.2.0`) compiled with `tsc` + `jco componentize`.
+// (`cordis:plugin@1.0.0`) compiled with `tsc` + `jco componentize`.
 //
-// Reads typed `config-entry` values directly during `lifecycle.init` and uses
-// binary `postcard` framing for custom event payloads (zero JSON across WIT).
+// Implements `guest` (`apply`, `on-event`, `on-call`, `dispose`) with
+// binary `postcard` framing over the `host` byte-bus (zero JSON across WIT).
 
 // @ts-expect-error WIT host import resolved by `jco componentize`
-import { call as callService } from 'cordis:plugin/service@0.2.0'
-// @ts-expect-error WIT host import resolved by `jco componentize`
-import { emit as emitEvent } from 'cordis:plugin/events@0.2.0'
-
-export type ConfigValue =
-  | { tag: 'null-val' }
-  | { tag: 'bool-val'; val: boolean }
-  | { tag: 'int-val'; val: bigint }
-  | { tag: 'float-val'; val: number }
-  | { tag: 'string-val'; val: string }
-  | { tag: 'array-val'; val: Uint32Array }
-  | { tag: 'object-val'; val: { key: string; node: number }[] }
-
-export interface ConfigEntry {
-  key: string
-  value: ConfigValue
-  nodes: ConfigValue[]
-}
-
-export interface Header {
-  name: string
-  value: string
-}
-
-export interface KeyValue {
-  key: string
-  value: string
-}
-
-export interface HttpRequestEnvelope {
-  method: string
-  url: string
-  path: string
-  query: KeyValue[]
-  headers: Header[]
-  params: KeyValue[]
-  body: Uint8Array
-}
-
-export interface HttpResponseEnvelope {
-  status: number
-  statusText: string
-  headers: Header[]
-  body: Uint8Array
-}
-
-export interface WatchEvent {
-  path: string
-  kind: 'create' | 'modify' | 'remove' | 'any' | 'create-dir' | 'remove-dir'
-}
-
-export interface PageInfo {
-  path: string
-  title: string
-}
-
-export type HeadElement =
-  | { tag: 'meta'; val: { name: string; content: string } }
-  | { tag: 'link'; val: { rel: string; href: string } }
-  | { tag: 'style'; val: string }
+import { call, emit, provide } from 'cordis:plugin/host@1.0.0'
 
 interface PluginRequest {
   name: string
@@ -126,7 +67,10 @@ function decodePostcardString(bytes: Uint8Array, offset: number): [string, numbe
 
 function decodePluginRequest(bytes: Uint8Array): PluginRequest {
   const [name, offset] = decodePostcardString(bytes, 0)
-  const [count] = decodeVarint(bytes, offset)
+  const [count, end] = decodeVarint(bytes, offset)
+  if (end !== bytes.length) {
+    throw new Error('trailing bytes in postcard PluginRequest')
+  }
   return { name, count }
 }
 
@@ -138,21 +82,27 @@ function encodePluginResponse(resp: PluginResponse): Uint8Array {
   ])
 }
 
-export const lifecycle = {
-  init(config: ConfigEntry[]): Uint8Array {
+export const guest = {
+  apply(config: Uint8Array): void {
     configuredGreeting = 'Hello'
-    for (const entry of config ?? []) {
-      if (entry.key === 'greeting' && entry.value.tag === 'string-val') {
-        const trimmed = entry.value.val.trim()
-        configuredGreeting = trimmed.length > 0 ? trimmed : 'Hello'
-        break
+    if (config && config.length > 0) {
+      const [rawGreeting, end] = decodePostcardString(config, 0)
+      if (end !== config.length) {
+        throw new Error('trailing bytes in postcard PluginConfig')
       }
+      const trimmed = rawGreeting.trim()
+      configuredGreeting = trimmed.length > 0 ? trimmed : 'Hello'
     }
-    return new Uint8Array(0)
+    provide('example')
   },
 
-  onEvent(eventName: string, payload: Uint8Array): Uint8Array {
-    if (eventName === 'request') {
+  onEvent(_topic: string, _payload: Uint8Array): void {},
+
+  onCall(service: string, method: string, payload: Uint8Array): Uint8Array {
+    if (service !== 'example') {
+      throw new Error(`unknown service: ${service}`)
+    }
+    if (method === 'request') {
       const req = decodePluginRequest(payload)
       const name = req.name.trim() || 'world'
       const nextCount = req.count < MAX_U32 ? req.count + 1 : MAX_U32
@@ -162,32 +112,13 @@ export const lifecycle = {
         plugin: PLUGIN_NAME,
       })
     }
-    if (eventName === 'host_greet') {
-      return callService('greeter', 'greet', payload) as Uint8Array
+    if (method === 'host_greet') {
+      return call('greeter', 'greet', payload) as Uint8Array
     }
-    return new Uint8Array(0)
-  },
-
-  onHttpRequest(_eventName: string, _request: HttpRequestEnvelope): HttpResponseEnvelope {
-    return {
-      status: 404,
-      statusText: 'Not Found',
-      headers: [],
-      body: new Uint8Array(0),
-    }
-  },
-
-  onFsWatch(_eventName: string, _event: WatchEvent): void {},
-
-  onSsrHead(_eventName: string, _page: PageInfo): HeadElement[] {
-    return []
-  },
-
-  onSsrSlot(_eventName: string, _slotName: string, _props: ConfigEntry[]): string {
-    return ''
+    throw new Error(`unknown method: ${method}`)
   },
 
   dispose(): void {
-    emitEvent('lifecycle:disposed', Uint8Array.from(encodePostcardString(PLUGIN_NAME)))
+    emit('lifecycle:disposed', Uint8Array.from(encodePostcardString(PLUGIN_NAME)))
   },
 }

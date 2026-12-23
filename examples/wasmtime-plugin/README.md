@@ -1,6 +1,6 @@
 # Wasmtime Component Model Plugin Example (`cordis-package-wasm`)
 
-A minimal, standalone Rust `1.100.1` host example demonstrating how `cordis-package-wasm` loads a `cordis:plugin@0.2.0` WebAssembly Component Model plugin under `WasmTrustPolicy::Strict` with FIPS 204 ML-DSA-65 + BLAKE3 signature verification, passes typed `WasmPluginConfig::from_entries` configuration, mediates capability-scoped `WasmRpcService` calls, dispatches `lifecycle.on-event`, and deterministically drops the Wasmtime store on `Fiber::dispose()`.
+A minimal, standalone Rust `1.100.1` host example demonstrating how `cordis-package-wasm` loads a `cordis:plugin@1.0.0` WebAssembly Component Model plugin under `WasmTrustPolicy::Strict` with FIPS 204 ML-DSA-65 + BLAKE3 signature verification, passes binary `postcard` configuration via `WasmPluginConfig::from_value`, mediates capability-scoped `WasmRpcService` calls, dispatches `guest.on-call` / `guest.on-event`, and deterministically drops the Wasmtime store on `Fiber::dispose()`.
 
 ## Prerequisites
 
@@ -27,7 +27,7 @@ Plugin fiber disposed and Wasmtime store dropped cleanly.
 
 ## Load a Plugin Built in Any Language (`CORDIS_WASM_PLUGIN_PATH`)
 
-Point `CORDIS_WASM_PLUGIN_PATH` at any compiled `cordis:plugin@0.2.0` WASI Preview 2 component (Rust, C, C++, Go, Python, JavaScript, or TypeScript), selecting `--profile standard` (Rust/C/C++/Go) or `--profile polyglot` (Python/JavaScript/TypeScript, up to 64 MiB):
+Point `CORDIS_WASM_PLUGIN_PATH` at any compiled `cordis:plugin@1.0.0` WASI Preview 2 component (Rust, C, C++, Go, Python, JavaScript, or TypeScript), selecting `--profile standard` (Rust/C/C++/Go) or `--profile polyglot` (Python/JavaScript/TypeScript, up to 64 MiB):
 
 ```bash
 CORDIS_WASM_PLUGIN_PATH=examples/wasm-plugin-go/build/cordis_example_wasm_plugin_go.wasm \
@@ -39,7 +39,7 @@ CORDIS_WASM_PLUGIN_PATH=examples/wasm-plugin-python/build/cordis_example_wasm_pl
 
 ## Run Tests and Clippy
 
-Verify `--profile` parsing, `cordis:plugin@0.2.0` typed config + `postcard` RPC round-trip, `Inject` capability-scoping denial, and strict ML-DSA-65 verification:
+Verify `--profile` parsing, `cordis:plugin@1.0.0` binary `postcard` config + RPC round-trip, `Inject` capability-scoping denial, and strict ML-DSA-65 verification:
 
 ```bash
 cargo test --manifest-path examples/wasmtime-plugin/Cargo.toml --all-targets
@@ -50,4 +50,4 @@ cargo clippy --manifest-path examples/wasmtime-plugin/Cargo.toml --all-targets -
 
 - [Rust Quickstart](../../docs/guide/rust-quickstart.md)
 - [WebAssembly Component Model Plugins](../../docs/guide/advanced/rust-wasm-plugins.md)
-- WIT contract: [`crates/cordis-package-wasm/wit/v0_2_0/cordis-plugin.wit`](../../crates/cordis-package-wasm/wit/v0_2_0/cordis-plugin.wit)
+- WIT contract: [`crates/cordis-package-wasm/wit/plugin.wit`](../../crates/cordis-package-wasm/wit/plugin.wit)

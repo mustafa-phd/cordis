@@ -107,7 +107,7 @@ pub mod env {
   }
 
   pub fn list() -> Result<Vec<String>, String> {
-    let resp: EnvListResponse = rpc(SERVICE_ENV, "list", &())?;
+    let resp: EnvListResponse = rpc(SERVICE_ENV, "list_keys", &())?;
     Ok(resp.keys)
   }
 }
