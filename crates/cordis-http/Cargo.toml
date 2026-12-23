@@ -11,11 +11,10 @@ repository.workspace = true
 base64 = "0.23"
 blake3 = { workspace = true }
 bytes = { workspace = true }
-cordis-core = { path = "../cordis-core", features = ["integrity"] }
+cordis-core = { path = "../cordis-core" }
 cordis-fs = { path = "../cordis-fs" }
 futures-util = { workspace = true }
 httpdate = "1"
-memchr = { workspace = true }
 percent-encoding = "2"
 postcard = { workspace = true }
 serde = { workspace = true }
@@ -28,11 +27,11 @@ brotli = { workspace = true }
 flate2 = { workspace = true }
 ntex = { workspace = true, features = ["tokio", "rustls"] }
 rustls = { workspace = true }
-tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 webpki-roots = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-tokio = { workspace = true, features = ["rt", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "rt-multi-thread"] }
 
 [lints]
 workspace = true
