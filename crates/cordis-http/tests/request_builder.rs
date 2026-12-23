@@ -1071,10 +1071,7 @@ async fn live_http_error_predicates_match_server_failures() {
                 vec![("Content-Type".into(), "application/json".into())],
                 b"{not-valid-json".to_vec(),
             ),
-            "/slow" => {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                (200, vec![], b"late".to_vec())
-            }
+            "/slow" => std::future::pending().await,
             _ => (200, vec![], b"ok".to_vec()),
         }
     })

@@ -7,9 +7,13 @@ use std::time::Duration;
 use cordis_core::Context;
 use cordis_fs::Fs;
 use cordis_http::{
-    FetchInit, Http, HttpConfig, HttpError, HttpResponse, HttpTransport, NtexHttpTransport,
+    FetchInit, Http, HttpConfig, HttpError, HttpErrorCode, HttpResponse, HttpTransport,
+    NtexHttpTransport,
 };
+use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use url::Url;
 
@@ -88,8 +92,38 @@ async fn http_fiber_disposal_uses_async_disposer_without_stalling_current_thread
 
 #[tokio::test(flavor = "current_thread")]
 async fn http_fiber_disposal_with_ntex_transport_completes_alongside_concurrent_timer() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let accepted_srv = Arc::clone(&accepted);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            accepted_srv.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+                let _ = sock.flush().await;
+            });
+        }
+    });
+
     let ctx = Context::new();
-    let _http = Http::register(&ctx, HttpConfig::default()).unwrap();
+    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+    let url = format!("http://{addr}/ping");
+
+    // Verify the transport serves a real request before fiber disposal.
+    let resp = http.get(&url).send().await.unwrap();
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.text().await.unwrap(), "ok");
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
 
     let ticks = Arc::new(AtomicUsize::new(0));
     let ticks_task = Arc::clone(&ticks);
@@ -113,6 +147,19 @@ async fn http_fiber_disposal_with_ntex_transport_completes_alongside_concurrent_
     stop.store(true, Ordering::SeqCst);
     ticker.await.unwrap();
     assert!(ticks.load(Ordering::SeqCst) > 0);
+
+    // After fiber disposal closes the transport, subsequent requests must fail cleanly
+    // without opening a new connection to the still-running server.
+    let post_close_err = http.get(&url).send().await.unwrap_err();
+    assert_eq!(post_close_err.code(), Some(HttpErrorCode::NetworkError));
+    assert!(
+        post_close_err.message().contains("transport closed"),
+        "expected transport closed error, got: {}",
+        post_close_err.message()
+    );
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+    server.abort();
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -141,12 +188,32 @@ async fn dropping_unclosed_ntex_transport_on_current_thread_runtime_does_not_blo
 #[test]
 fn sync_close_and_sync_drop_work_outside_tokio_runtime() {
     let transport = NtexHttpTransport::with_workers(2);
+    assert!(!transport.is_closed());
     transport.close();
+    assert!(transport.is_closed());
     // Idempotent second synchronous close followed by Drop.
     transport.close();
+    assert!(transport.is_closed());
+
+    // Subsequent fetch on a closed transport must fail immediately with NetworkError.
+    let err = transport
+        .fetch(
+            Url::parse("http://127.0.0.1:9/after-close").unwrap(),
+            FetchInit::default(),
+        )
+        .now_or_never()
+        .expect("closed transport fetch should resolve immediately")
+        .unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::NetworkError));
+    assert!(
+        err.message().contains("transport closed"),
+        "expected transport closed error, got: {}",
+        err.message()
+    );
     drop(transport);
 
     // Dropping an unclosed transport outside any Tokio runtime joins inline cleanly.
     let unclosed = NtexHttpTransport::with_workers(2);
+    assert!(!unclosed.is_closed());
     drop(unclosed);
 }

@@ -305,11 +305,8 @@ async fn status_error_validate_status_and_sanitize_url() {
 
 #[tokio::test]
 async fn timeout_and_abort_signal() {
-    let (base, server) = spawn_http_server(|_, _, _, _| async move {
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        (200, vec![], b"late".to_vec())
-    })
-    .await;
+    let (base, server) =
+        spawn_http_server(|_, _, _, _| async move { std::future::pending().await }).await;
 
     let ctx = Context::new();
     let http = Http::register(&ctx, HttpConfig::default()).unwrap();
