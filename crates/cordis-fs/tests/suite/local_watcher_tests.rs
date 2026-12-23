@@ -763,3 +763,77 @@ async fn watch_path_moved_out_directory_tree_prunes_nested_known_dirs() {
   watcher.dispose();
   dispose();
 }
+
+#[tokio::test]
+async fn confined_watch_and_watch_async_reject_escapes_and_deliver_in_root_events() {
+  let root_dir = TempDir::new("watcher-confined-root");
+  let outside_dir = TempDir::new("watcher-confined-outside");
+  let root = root_dir.path();
+  let outside = outside_dir.path();
+  std::fs::create_dir_all(root.join("sub")).unwrap();
+  std::fs::write(outside.join("secret.txt"), "top-secret").unwrap();
+
+  let root_url = Url::from_directory_path(root).unwrap();
+  let outside_url = Url::from_directory_path(outside).unwrap();
+  let outside_file_url = Url::from_file_path(outside.join("secret.txt")).unwrap();
+
+  let fs = Fs::new();
+  let _mount = fs.mount("file:", Arc::new(LocalFs::new())).unwrap();
+  let confined = fs.with_intercept(FsIntercept::allow(root_url.as_str(), FsPermissionSet::ALL)).unwrap();
+
+  // 1. Direct outside paths are rejected by both watch and watch_async.
+  for bad in [&outside_url, &outside_file_url] {
+    let err = confined.watch(bad, WatchOptions::default()).err().expect("expected watch error");
+    assert_eq!(err.code, FsErrorCode::InterceptDenied);
+    let err = confined.watch_async(bad, WatchOptions::default()).await.err().expect("expected watch_async error");
+    assert_eq!(err.code, FsErrorCode::InterceptDenied);
+  }
+
+  // 2. Traversal via `..` is rejected by both watch and watch_async.
+  let traversal = Url::parse(&format!("{}../{}", root_url, outside.file_name().unwrap().to_string_lossy())).unwrap();
+  assert_eq!(confined.watch(&traversal, WatchOptions::default()).err().expect("expected traversal watch error").code, FsErrorCode::InterceptDenied);
+  assert_eq!(confined.watch_async(&traversal, WatchOptions::default()).await.err().expect("expected traversal watch_async error").code, FsErrorCode::InterceptDenied);
+
+  // 3. Escaping symlinks (directory and file) are rejected by both watch and watch_async.
+  #[cfg(unix)]
+  {
+    std::os::unix::fs::symlink(outside, root.join("escape_dir")).unwrap();
+    std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("escape_file")).unwrap();
+    let esc_dir_url = root_url.join("escape_dir").unwrap();
+    let esc_file_url = root_url.join("escape_file").unwrap();
+    for bad in [&esc_dir_url, &esc_file_url] {
+      assert_eq!(confined.watch(bad, WatchOptions::default()).err().expect("expected escaping symlink watch error").code, FsErrorCode::InterceptDenied);
+      assert_eq!(confined.watch_async(bad, WatchOptions::default()).await.err().expect("expected escaping symlink watch_async error").code, FsErrorCode::InterceptDenied);
+    }
+  }
+
+  // 4. Watching an in-root directory via watch_async (which runs setup in spawn_blocking)
+  // succeeds and delivers in-root events while ignoring escaping symlink subdirs.
+  let sub_url = root_url.join("sub").unwrap();
+  let watcher = confined.watch_async(&sub_url, WatchOptions::default()).await.expect("confined watch_async on in-root dir should succeed");
+
+  let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<WatchEvent>();
+  let _off = watcher.on_event(move |ev| {
+    let _ = ev_tx.send(ev.clone());
+  });
+
+  // Trigger an outside modification through the escaping symlink (should NOT leak).
+  std::fs::write(outside.join("secret.txt"), "mutated-outside").unwrap();
+  // Trigger an in-root modification (MUST be delivered).
+  std::fs::write(root.join("sub/hello.txt"), "inside").unwrap();
+
+  let seen = tokio::time::timeout(Duration::from_secs(3), async {
+    loop {
+      let ev = ev_rx.recv().await.expect("watch channel closed");
+      assert!(!ev.url.as_str().contains("secret.txt"), "confined watcher must never leak outside events: {}", ev.url);
+      if ev.url.as_str().ends_with("/sub/hello.txt") {
+        return ev;
+      }
+    }
+  })
+  .await
+  .expect("timed out waiting for in-root watch_async event");
+  assert!(seen.url.as_str().ends_with("/sub/hello.txt"));
+
+  watcher.dispose();
+}

@@ -111,17 +111,7 @@ pub mod entry {
     #[serde(default)]
     pub sync: bool,
   }
-  #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-  pub struct TransferOptions {
-    pub exclusive: bool,
-    pub atomic: bool,
-    pub mode: Option<u32>,
-    pub if_match: Option<String>,
-    #[serde(default)]
-    pub append: bool,
-    #[serde(default)]
-    pub sync: bool,
-  }
+  pub type TransferOptions = WriteOptions;
   #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
   pub struct WriteResult {
     pub version: Option<String>,
@@ -527,6 +517,7 @@ pub mod provider {
   use crate::{
     entry::{DirEntry, ReadOptions, RealpathResult, ResolveAndStatResult, StatOptions, Stats, TransferOptions, WriteResult},
     error::{FsError, FsResult},
+    intercept::FsPolicy,
     path::{append_encoded_segments, is_trailing_dir, split_parent_leaf},
     watcher::{WatchDisposer, Watcher},
   };
@@ -595,10 +586,30 @@ pub mod provider {
     pub watch: bool,
     #[serde(default)]
     pub set_permissions: bool,
+    #[serde(default)]
+    pub copy: bool,
+    #[serde(default)]
+    pub symlink: bool,
+    #[serde(default)]
+    pub read_link: bool,
   }
   impl SupportedOps {
-    pub const ALL: Self = Self { read: true, write: true, rename: true, remove: true, stat: true, readdir: true, mkdir: true, realpath: true, watch: true, set_permissions: true };
-    pub const WITHOUT_SYMLINKS: Self = Self { realpath: false, ..Self::ALL };
+    pub const ALL: Self = Self {
+      read: true,
+      write: true,
+      rename: true,
+      remove: true,
+      stat: true,
+      readdir: true,
+      mkdir: true,
+      realpath: true,
+      watch: true,
+      set_permissions: true,
+      copy: true,
+      symlink: true,
+      read_link: true,
+    };
+    pub const WITHOUT_SYMLINKS: Self = Self { realpath: false, symlink: false, read_link: false, ..Self::ALL };
   }
   fn unsup<T: Send + 'static>(url: Url, op: &'static str) -> BoxFuture<'static, FsResult<T>> {
     Box::pin(async move { Err(FsError::not_supported(Some(url), format!("provider does not support {op}()"))) })
@@ -637,6 +648,15 @@ pub mod provider {
     fn set_permissions(&self, url: Url, _m: u32) -> BoxFuture<'_, FsResult<()>> {
       unsup(url, "set_permissions")
     }
+    fn copy(&self, src: Url, _d: Url) -> BoxFuture<'_, FsResult<u64>> {
+      unsup(src, "copy")
+    }
+    fn symlink(&self, _t: String, link: Url) -> BoxFuture<'_, FsResult<()>> {
+      unsup(link, "symlink")
+    }
+    fn read_link(&self, url: Url) -> BoxFuture<'_, FsResult<String>> {
+      unsup(url, "read_link")
+    }
     fn resolve_and_stat(&self, url: Url, follow: bool) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
       Box::pin(async move {
         let fl = follow || is_trailing_dir(&url);
@@ -657,6 +677,9 @@ pub mod provider {
     }
     fn resolve_watch_url(&self, _url: &Url) -> Option<FsResult<Url>> {
       None
+    }
+    fn resolve_watch_url_with_policy(&self, url: &Url, _policy: Option<&FsPolicy>) -> Option<FsResult<Url>> {
+      self.resolve_watch_url(url)
     }
     fn resolve_policy_url(&self, url: Url) -> BoxFuture<'_, Option<FsResult<Url>>> {
       let res = self.resolve_watch_url(&url);
@@ -1137,6 +1160,9 @@ pub mod watcher {
         ready,
       )
     }
+    fn collect_hooks<T>(hooks: &HashMap<u64, Hook>, pick: impl Fn(&Hook) -> Option<T>) -> Vec<T> {
+      hooks.values().filter_map(pick).collect()
+    }
     pub fn emit_event(&self, ev: WatchEvent) {
       if (ev.url.as_str() != self.url.as_str() && is_temporary_file(ev.url.path().rsplit('/').next().unwrap_or("")))
         || self.policy.as_ref().is_some_and(|p| !p.permits(&ev.url, FsPermissionSet::WATCH))
@@ -1148,60 +1174,31 @@ pub mod watcher {
         if s.closed {
           return;
         }
-        (
-          s.hooks
-            .values()
-            .filter_map(|h| match h {
-              Hook::Event(f) => Some(Arc::clone(f)),
-              _ => None,
-            })
-            .collect::<Vec<_>>(),
-          if ev.is_file() {
-            s.hooks
-              .values()
-              .filter_map(|h| match h {
-                Hook::Change(f) => Some(Arc::clone(f)),
-                _ => None,
-              })
-              .collect::<Vec<_>>()
-          } else {
-            Vec::new()
-          },
-        )
+        let evs = Self::collect_hooks(&s.hooks, |h| if let Hook::Event(f) = h { Some(Arc::clone(f)) } else { None });
+        let chs = if ev.is_file() { Self::collect_hooks(&s.hooks, |h| if let Hook::Change(f) = h { Some(Arc::clone(f)) } else { None }) } else { Vec::new() };
+        (evs, chs)
       };
       evs.into_iter().for_each(|l| l(ev.clone()));
       chs.into_iter().for_each(|l| l(ev.url.clone()));
     }
     pub fn emit_ready(&self) {
-      let ls: Vec<_> = {
+      let ls = {
         let mut s = write(&self.state);
         if s.closed || s.ready {
           return;
         }
         s.ready = true;
-        s.hooks
-          .values()
-          .filter_map(|h| match h {
-            Hook::Ready(f) => Some(Arc::clone(f)),
-            _ => None,
-          })
-          .collect()
+        Self::collect_hooks(&s.hooks, |h| if let Hook::Ready(f) = h { Some(Arc::clone(f)) } else { None })
       };
       ls.into_iter().for_each(|l| l());
     }
     pub fn emit_error(&self, err: FsError) {
-      let ls: Vec<_> = {
+      let ls = {
         let s = read(&self.state);
         if s.closed {
           return;
         }
-        s.hooks
-          .values()
-          .filter_map(|h| match h {
-            Hook::Error(f) => Some(Arc::clone(f)),
-            _ => None,
-          })
-          .collect()
+        Self::collect_hooks(&s.hooks, |h| if let Hook::Error(f) = h { Some(Arc::clone(f)) } else { None })
       };
       ls.into_iter().for_each(|l| l(err.clone()));
     }
@@ -1371,7 +1368,7 @@ pub mod glob {
       Ok(())
     }
   }
-  fn as_literal(s: &str, braces: bool) -> Option<String> {
+  pub(super) fn as_literal(s: &str, braces: bool) -> Option<String> {
     let mut cs = s.chars();
     while let Some(c) = cs.next() {
       if c == '\\' {
@@ -1609,10 +1606,9 @@ pub mod glob {
 }
 
 pub mod filter {
-  use super::unescape_glob;
   use crate::{
     error::{FsError, FsResult},
-    glob::GlobPattern,
+    glob::{GlobPattern, as_literal},
     path::path_prefix_match,
   };
   use std::sync::Arc;
@@ -1687,18 +1683,13 @@ pub mod filter {
       let segs = norm_rel(raw).ok_or_else(|| FsError::invalid_path(None, format!("filter entry {entry:?} leads outside the watched directory")))?;
       let (mut base, mut lit) = (Vec::new(), true);
       for seg in &segs {
-        let (mut cs, mut meta) = (seg.chars(), false);
-        while let Some(c) = cs.next() {
-          if (c == '\\' && cs.next().is_none()) || matches!(c, '*' | '?' | '[') {
-            meta = true;
+        match as_literal(seg, false) {
+          Some(l) => base.push(l),
+          None => {
+            lit = false;
             break;
           }
         }
-        if meta {
-          lit = false;
-          break;
-        }
-        base.push(unescape_glob(seg));
       }
       rules.push((neg, base.join("/"), (!segs.is_empty() && !lit).then(|| GlobPattern::compile(&segs.join("/")))));
     }

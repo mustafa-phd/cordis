@@ -2,17 +2,17 @@
 
 use crate::{
   BoxFuture, ByteStream, Capabilities, CompiledWatchFilter, ConditionalCapabilities, DirEntry, DirEntryStream, EntryType, FsError, FsErrorCode, FsProvider, FsResult, RangeCapability, ReadOptions,
-  ReadResult, Stats, SupportedOps, TransferOptions, WatchDisposer, WatchEvent, WatchEventKind, Watcher, WriteResult, bytes_stream,
+  ReadResult, RealpathResult, Stats, SupportedOps, TransferOptions, WatchDisposer, WatchEvent, WatchEventKind, Watcher, WriteResult, bytes_stream,
   error::fserr,
   now_millis,
-  path::{clamp_range, with_trailing_slash},
+  path::{clamp_range, ensure_trailing_slash, with_trailing_slash},
   percent_decode_segment, resolve_path,
 };
 use cordis_core::lock::{read, write};
 use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use std::{
-  collections::{BTreeMap, HashMap},
+  collections::{BTreeMap, HashMap, VecDeque},
   ops::Bound,
   sync::{
     Arc, RwLock, Weak,
@@ -20,6 +20,8 @@ use std::{
   },
 };
 use url::Url;
+
+const MAX_LINKS: usize = 40;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MemoryTree {
   File(Vec<u8>),
@@ -60,31 +62,84 @@ fn has_children(tree: &BTreeMap<Vec<String>, Node>, prefix: &[String]) -> bool {
 fn subtree_keys(tree: &BTreeMap<Vec<String>, Node>, prefix: &[String]) -> Vec<Vec<String>> {
   tree.range::<[String], _>((Bound::Included(prefix), Bound::Unbounded)).take_while(|(k, _)| k.starts_with(prefix)).map(|(k, _)| k.clone()).collect()
 }
+type Notes = Vec<(Arc<Watcher>, WatchEvent)>;
+#[derive(Clone, Copy)]
+enum Mode {
+  Follow,
+  NoFollow,
+  FollowMiss,
+  NoFollowMiss,
+  Deep,
+}
+impl Mode {
+  fn flags(self) -> (bool, bool, bool) {
+    match self {
+      Self::Follow => (true, false, false),
+      Self::NoFollow => (false, false, false),
+      Self::FollowMiss => (true, true, false),
+      Self::NoFollowMiss => (false, true, false),
+      Self::Deep => (true, true, true),
+    }
+  }
+}
+#[derive(Clone)]
+enum NodeKind {
+  Dir,
+  File(Vec<u8>),
+  Symlink(String),
+}
 #[derive(Clone)]
 struct Node {
-  data: Option<Vec<u8>>,
+  kind: NodeKind,
   mtime: i64,
   mode: u32,
   version: String,
 }
 impl Node {
   fn dir(now: i64) -> Self {
-    Self { data: None, mtime: now, mode: 0o755, version: String::new() }
+    Self { kind: NodeKind::Dir, mtime: now, mode: 0o755, version: String::new() }
   }
   fn file(data: Vec<u8>, now: i64, mode: u32, version: String) -> Self {
-    Self { data: Some(data), mtime: now, mode, version }
+    Self { kind: NodeKind::File(data), mtime: now, mode, version }
+  }
+  fn symlink(target: String, now: i64) -> Self {
+    Self { kind: NodeKind::Symlink(target), mtime: now, mode: 0o777, version: String::new() }
   }
   fn is_dir(&self) -> bool {
-    self.data.is_none()
+    matches!(self.kind, NodeKind::Dir)
+  }
+  fn is_file(&self) -> bool {
+    matches!(self.kind, NodeKind::File(_))
   }
   fn bytes(&self) -> usize {
-    self.data.as_ref().map_or(0, Vec::len)
+    match &self.kind {
+      NodeKind::Dir => 0,
+      NodeKind::File(d) => d.len(),
+      NodeKind::Symlink(t) => t.len(),
+    }
+  }
+  fn file_bytes(&self) -> Option<&[u8]> {
+    match &self.kind {
+      NodeKind::File(d) => Some(d),
+      _ => None,
+    }
+  }
+  fn link_target(&self) -> Option<&str> {
+    match &self.kind {
+      NodeKind::Symlink(t) => Some(t),
+      _ => None,
+    }
   }
   fn entry_type(&self) -> EntryType {
-    if self.is_dir() { EntryType::Directory } else { EntryType::File }
+    match &self.kind {
+      NodeKind::Dir => EntryType::Directory,
+      NodeKind::File(_) => EntryType::File,
+      NodeKind::Symlink(_) => EntryType::Symlink,
+    }
   }
   fn stats(&self) -> Stats {
-    Stats { entry_type: self.entry_type(), size: self.bytes() as u64, mtime_ms: self.mtime, mode: Some(self.mode), version: (!self.is_dir()).then(|| self.version.clone()), dev: None, ino: None }
+    let size = self.file_bytes().map_or(0, |d| d.len() as u64);
+    Stats { entry_type: self.entry_type(), size, mtime_ms: self.mtime, mode: Some(self.mode), version: self.is_file().then(|| self.version.clone()), dev: None, ino: None }
   }
 }
 #[derive(Clone, Copy)]
@@ -126,25 +181,73 @@ impl State {
   fn root_mut(&mut self, root: &str, now: i64) -> &mut BTreeMap<Vec<String>, Node> {
     self.roots.entry(root.to_owned()).or_insert_with(|| BTreeMap::from([(Vec::new(), Node::dir(now))]))
   }
-  fn parent_ok(&self, root: &str, segs: &[String], url: &Url) -> FsResult<()> {
-    let tree = self.roots.get(root).ok_or_else(|| nf(url))?;
-    for i in 1..segs.len() {
-      match tree.get(&segs[..i]) {
-        Some(n) if n.is_dir() => {}
-        Some(_) => return Err(not_dir(url)),
+  fn get(&self, root: &str, segs: &[String]) -> Option<&Node> {
+    self.roots.get(root).and_then(|t| t.get(segs))
+  }
+  fn resolve_segs(&self, loc: &Loc, mode: Mode, q: Quotas) -> FsResult<Vec<String>> {
+    let (follow_leaf, allow_missing_leaf, deep_missing) = mode.flags();
+    let (root, segs, url) = (loc.root.as_str(), loc.segs.as_slice(), &loc.url);
+    if segs.is_empty() {
+      return Ok(Vec::new());
+    }
+    let Some(tree) = self.roots.get(root) else {
+      return if deep_missing || (allow_missing_leaf && segs.len() == 1) { Ok(segs.to_vec()) } else { Err(nf(url)) };
+    };
+    let push_seg = |cur: &mut Vec<String>, s: String| -> FsResult<()> {
+      if s == ".." {
+        cur.pop();
+        return Ok(());
+      }
+      if s.len() > q.max_seg {
+        return Err(FsError::invalid_path(Some(url.clone()), "segment too long"));
+      }
+      cur.push(s);
+      if cur.len() > q.max_depth { Err(FsError::invalid_path(Some(url.clone()), "path too deep")) } else { Ok(()) }
+    };
+    let (mut queue, mut cur, mut links) = (segs.iter().cloned().collect::<VecDeque<_>>(), Vec::<String>::new(), 0usize);
+    while let Some(seg) = queue.pop_front() {
+      let is_parent = seg == "..";
+      push_seg(&mut cur, seg)?;
+      if is_parent {
+        continue;
+      }
+      match tree.get(&cur) {
+        Some(n) if n.link_target().is_some() && (!queue.is_empty() || follow_leaf) => {
+          if links >= MAX_LINKS {
+            return Err(FsError::invalid_path(Some(url.clone()), "too many symlinks"));
+          }
+          links += 1;
+          let target = n.link_target().unwrap();
+          cur.pop();
+          if target.starts_with('/') {
+            cur.clear();
+          }
+          for part in target.split('/').filter(|s| !s.is_empty() && *s != ".").rev() {
+            queue.push_front(part.to_owned());
+          }
+        }
+        Some(n) if !queue.is_empty() && !n.is_dir() => return Err(not_dir(url)),
+        Some(_) => {}
+        None if queue.is_empty() && allow_missing_leaf => return Ok(cur),
+        None if deep_missing => {
+          for rem in queue {
+            push_seg(&mut cur, rem)?;
+          }
+          return Ok(cur);
+        }
         None => return Err(nf(url)),
       }
     }
-    Ok(())
+    Ok(cur)
   }
-  fn get_node(&self, loc: &Loc, url: &Url) -> FsResult<&Node> {
-    self.parent_ok(&loc.root, &loc.segs, url)?;
-    let node = self.roots.get(&loc.root).and_then(|t| t.get(&loc.segs)).ok_or_else(|| nf(url))?;
-    if loc.trail && !node.is_dir() {
-      return Err(not_dir(url));
-    }
-    Ok(node)
+}
+fn segs_to_url(root: &str, segs: &[String], trail: bool) -> FsResult<Url> {
+  let root_u = Url::parse(root).map_err(|e| FsError::invalid_path(None, e.to_string()))?;
+  let mut u = if segs.is_empty() { root_u } else { resolve_path(segs.to_vec(), Some(&root_u))? };
+  if trail {
+    ensure_trailing_slash(&mut u);
   }
+  Ok(u)
 }
 struct BudgetGuard {
   budget: Arc<AtomicUsize>,
@@ -152,16 +255,8 @@ struct BudgetGuard {
 }
 impl BudgetGuard {
   fn reserve(budget: &Arc<AtomicUsize>, amount: usize, max_total: usize, url: &Url) -> FsResult<Self> {
-    let mut cur = budget.load(Ordering::Acquire);
-    loop {
-      let next = cur.checked_add(amount).filter(|&n| n <= max_total).ok_or_else(|| fserr(FsErrorCode::Unknown, url, "exceeds max_total_bytes"))?;
-      match budget.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
-        Ok(_) => {
-          return Ok(Self { budget: Arc::clone(budget), amount });
-        }
-        Err(a) => cur = a,
-      }
-    }
+    budget.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| cur.checked_add(amount).filter(|&n| n <= max_total)).map_err(|_| fserr(FsErrorCode::Unknown, url, "exceeds max_total_bytes"))?;
+    Ok(Self { budget: Arc::clone(budget), amount })
   }
   fn release(&mut self) {
     if self.amount > 0 {
@@ -175,7 +270,7 @@ impl Drop for BudgetGuard {
     self.release();
   }
 }
-fn emit(notes: Vec<(Arc<Watcher>, WatchEvent)>) {
+fn emit(notes: Notes) {
   notes.into_iter().for_each(|(w, ev)| w.emit_event(ev));
 }
 fn locate(url: &Url, q: Quotas) -> FsResult<Loc> {
@@ -206,20 +301,35 @@ fn check_quotas(st: &State, q: Quotas, bd: isize, ed: isize, flen: Option<usize>
   Ok(())
 }
 fn apply_delta(st: &mut State, budget: &AtomicUsize, bd: isize, ed: isize) {
+  st.total_bytes = st.total_bytes.saturating_add_signed(bd);
+  st.total_entries = st.total_entries.saturating_add_signed(ed);
   if bd >= 0 {
-    st.total_bytes += bd as usize;
     budget.fetch_add(bd as usize, Ordering::AcqRel);
   } else {
-    st.total_bytes = st.total_bytes.saturating_sub((-bd) as usize);
     budget.fetch_sub((-bd) as usize, Ordering::AcqRel);
   }
-  if ed >= 0 {
-    st.total_entries += ed as usize;
-  } else {
-    st.total_entries = st.total_entries.saturating_sub((-ed) as usize);
+}
+fn touch_parent(tree: &mut BTreeMap<Vec<String>, Node>, segs: &[String], now: i64) {
+  if !segs.is_empty()
+    && let Some(p) = tree.get_mut(&segs[..segs.len() - 1])
+  {
+    p.mtime = now;
   }
 }
-fn notify(st: &mut State, root: &str, segs: &[String], url: &Url, kind: WatchEventKind) -> Vec<(Arc<Watcher>, WatchEvent)> {
+fn notify_subtree(
+  st: &mut State, root: &str, items: impl IntoIterator<Item = (Vec<String>, bool)>, root_segs: &[String], root_url: &Url, file_kind: WatchEventKind, dir_kind: WatchEventKind,
+) -> Notes {
+  let root_u = Url::parse(root).unwrap();
+  let mut n = Vec::new();
+  for (segs, is_dir) in items {
+    let u = if segs == root_segs { Ok(root_url.clone()) } else { resolve_path(segs.clone(), Some(&root_u)) };
+    if let Ok(u) = u {
+      n.extend(notify(st, root, &segs, &u, if is_dir { dir_kind } else { file_kind }));
+    }
+  }
+  n
+}
+fn notify(st: &mut State, root: &str, segs: &[String], url: &Url, kind: WatchEventKind) -> Notes {
   let mut out = Vec::new();
   st.subs.retain(|sub| {
     let Some(w) = sub.watcher.upgrade().filter(|w| !w.is_closed()) else {
@@ -317,19 +427,14 @@ impl MemoryFs {
     collect(tree, &base, self.quotas, &mut ops)?;
     let (now, mut st) = (now_millis(), write(&self.state));
     let (mut pending, mut bd, mut ed) = (HashMap::<(&str, &[String]), Option<usize>>::new(), 0isize, 0isize);
-    let lookup = |pending: &HashMap<(&str, &[String]), Option<usize>>, roots: &HashMap<String, BTreeMap<Vec<String>, Node>>, root: &str, segs: &[String]| -> Option<Option<usize>> {
-      if let Some(&v) = pending.get(&(root, segs)) {
-        return Some(v);
-      }
-      if let Some(n) = roots.get(root).and_then(|t| t.get(segs)) {
-        return Some((!n.is_dir()).then_some(n.bytes()));
-      }
-      segs.is_empty().then_some(None)
+    let lookup = |pending: &HashMap<(&str, &[String]), Option<usize>>, st: &State, root: &str, segs: &[String]| -> Option<Option<usize>> {
+      pending.get(&(root, segs)).copied().or_else(|| st.get(root, segs).map(|n| (!n.is_dir()).then_some(n.bytes()))).or_else(|| segs.is_empty().then_some(None))
     };
     for (loc, data) in &ops {
-      for i in 1..loc.segs.len() {
+      let dir_end = if data.is_some() { loc.segs.len() } else { loc.segs.len() + 1 };
+      for i in 1..dir_end {
         let p = &loc.segs[..i];
-        match lookup(&pending, &st.roots, &loc.root, p) {
+        match lookup(&pending, &st, &loc.root, p) {
           Some(None) => {}
           Some(Some(_)) => return Err(not_dir(&loc.url)),
           None => {
@@ -338,26 +443,16 @@ impl MemoryFs {
           }
         }
       }
-      match data {
-        Some(bytes) => {
-          match lookup(&pending, &st.roots, &loc.root, &loc.segs) {
-            Some(None) => return Err(is_dir(&loc.url)),
-            Some(Some(prev_len)) => bd += bytes.len() as isize - prev_len as isize,
-            None => {
-              bd += bytes.len() as isize;
-              ed += 1;
-            }
-          }
-          pending.insert((loc.root.as_str(), loc.segs.as_slice()), Some(bytes.len()));
-        }
-        None => match lookup(&pending, &st.roots, &loc.root, &loc.segs) {
-          Some(None) => {}
-          Some(Some(_)) => return Err(not_dir(&loc.url)),
+      if let Some(bytes) = data {
+        match lookup(&pending, &st, &loc.root, &loc.segs) {
+          Some(None) => return Err(is_dir(&loc.url)),
+          Some(Some(prev_len)) => bd += bytes.len() as isize - prev_len as isize,
           None => {
-            pending.insert((loc.root.as_str(), loc.segs.as_slice()), None);
+            bd += bytes.len() as isize;
             ed += 1;
           }
-        },
+        }
+        pending.insert((loc.root.as_str(), loc.segs.as_slice()), Some(bytes.len()));
       }
     }
     drop(pending);
@@ -367,10 +462,7 @@ impl MemoryFs {
       let ver = data.is_some().then(|| st.next_version());
       let t = st.root_mut(&loc.root, now);
       for i in 1..loc.segs.len() {
-        let p = &loc.segs[..i];
-        if !t.contains_key(p) {
-          t.insert(p.to_vec(), Node::dir(now));
-        }
+        t.entry(loc.segs[..i].to_vec()).or_insert_with(|| Node::dir(now));
       }
       match data {
         Some(bytes) => {
@@ -384,6 +476,31 @@ impl MemoryFs {
     apply_delta(&mut st, &self.budget, bd, ed);
     Ok(())
   }
+  fn commit_file(&self, st: &mut State, root: &str, segs: &[String], data: Vec<u8>, spec: (u32, bool, Option<usize>), urls: (&Url, &Url)) -> FsResult<(String, Notes)> {
+    let (mode, append, prev) = spec;
+    let (created, pb, now) = (prev.is_none(), prev.unwrap_or(0), now_millis());
+    let new_len = if append && !created { pb.saturating_add(data.len()) } else { data.len() };
+    let (bd, ed) = (new_len as isize - pb as isize, isize::from(created));
+    check_quotas(st, self.quotas, bd, ed, Some(new_len), urls.0)?;
+    let ver = st.next_version();
+    let tree = st.root_mut(root, now);
+    if created {
+      touch_parent(tree, segs, now);
+    }
+    if append && !created {
+      let node = tree.get_mut(segs).unwrap();
+      if let NodeKind::File(ref mut buf) = node.kind {
+        buf.extend_from_slice(&data);
+      } else {
+        node.kind = NodeKind::File(data);
+      }
+      (node.mtime, node.mode, node.version) = (now, mode, ver.clone());
+    } else {
+      tree.insert(segs.to_vec(), Node::file(data, now, mode, ver.clone()));
+    }
+    apply_delta(st, &self.budget, bd, ed);
+    Ok((ver, notify(st, root, segs, urls.1, if created { WatchEventKind::Create } else { WatchEventKind::Modify })))
+  }
 }
 
 impl FsProvider for MemoryFs {
@@ -391,7 +508,25 @@ impl FsProvider for MemoryFs {
     Self::FULL_CAPABILITIES
   }
   fn supported_ops(&self) -> SupportedOps {
-    SupportedOps::WITHOUT_SYMLINKS
+    SupportedOps::ALL
+  }
+  fn resolve_watch_url(&self, url: &Url) -> Option<FsResult<Url>> {
+    let loc = match locate(url, self.quotas) {
+      Ok(v) => v,
+      Err(e) => return Some(Err(e)),
+    };
+    let st = read(&self.state);
+    Some(st.resolve_segs(&loc, Mode::Deep, self.quotas).and_then(|segs| segs_to_url(&loc.root, &segs, loc.trail)))
+  }
+  fn realpath(&self, url: Url) -> BoxFuture<'_, FsResult<RealpathResult>> {
+    Box::pin(async move {
+      let (loc, st) = (locate(&url, self.quotas)?, read(&self.state));
+      let segs = st.resolve_segs(&loc, Mode::FollowMiss, self.quotas)?;
+      if loc.trail && !segs.is_empty() && st.get(&loc.root, &segs).is_some_and(|n| !n.is_dir()) {
+        return Err(not_dir(&url));
+      }
+      Ok(RealpathResult { url: segs_to_url(&loc.root, &segs, loc.trail)? })
+    })
   }
   fn watch(&self, watcher: Arc<Watcher>) -> FsResult<WatchDisposer> {
     let loc = locate(watcher.url(), self.quotas)?;
@@ -414,14 +549,16 @@ impl FsProvider for MemoryFs {
         return Err(if opts.if_match.is_some() { ver_err(&url) } else { is_dir(&url) });
       }
       let st = read(&self.state);
-      let node = match st.get_node(&loc, &url) {
-        Ok(n) => n,
-        Err(e) if e.code == FsErrorCode::NotFound && opts.if_match.is_some() => {
-          return Err(ver_err(&url));
-        }
+      let resolved = match st.resolve_segs(&loc, Mode::Follow, self.quotas) {
+        Ok(s) => s,
+        Err(e) if e.code == FsErrorCode::NotFound && opts.if_match.is_some() => return Err(ver_err(&url)),
         Err(e) => return Err(e),
       };
-      if node.is_dir() {
+      let node = match st.get(&loc.root, &resolved) {
+        Some(n) => n,
+        None => return Err(if opts.if_match.is_some() { ver_err(&url) } else { nf(&url) }),
+      };
+      if !node.is_file() {
         return Err(if opts.if_match.is_some() { ver_err(&url) } else { is_dir(&url) });
       }
       if let Some(ref exp) = opts.if_match
@@ -429,7 +566,7 @@ impl FsProvider for MemoryFs {
       {
         return Err(ver_err(&url));
       }
-      let data = node.data.as_deref().unwrap_or(&[]);
+      let data = node.file_bytes().unwrap_or(&[]);
       let (from, to) = clamp_range(opts.start, opts.end, data.len() as u64);
       Ok(ReadResult { stream: bytes_stream(data[from as usize..to as usize].to_vec()), version: Some(node.version.clone()) })
     })
@@ -440,7 +577,13 @@ impl FsProvider for MemoryFs {
       if loc.trail || loc.segs.is_empty() {
         return Err(if opts.if_match.is_some() { ver_err(&url) } else { is_dir(&url) });
       }
-      let mut credit = if opts.append { 0 } else { read(&self.state).roots.get(&loc.root).and_then(|t| t.get(&loc.segs)).filter(|n| !n.is_dir()).map_or(0, Node::bytes) };
+      let wmode = if opts.exclusive { Mode::NoFollowMiss } else { Mode::FollowMiss };
+      let mut credit = if opts.append {
+        0
+      } else {
+        let st = read(&self.state);
+        st.resolve_segs(&loc, wmode, self.quotas).ok().and_then(|segs| st.get(&loc.root, &segs).filter(|n| n.is_file()).map(Node::bytes)).unwrap_or(0)
+      };
       let (mut incoming, mut guards) = (Vec::new(), Vec::new());
       while let Some(c) = body.next().await {
         let c = c?;
@@ -461,13 +604,18 @@ impl FsProvider for MemoryFs {
       let (ver, notes) = {
         let mut st = write(&self.state);
         st.root_mut(&loc.root, now);
-        if let Err(e) = st.parent_ok(&loc.root, &loc.segs, &url) {
-          return Err(if e.code == FsErrorCode::NotFound && opts.if_match.is_some() { ver_err(&url) } else { e });
+        let segs = match st.resolve_segs(&loc, wmode, self.quotas) {
+          Ok(s) => s,
+          Err(e) if e.code == FsErrorCode::NotFound && opts.if_match.is_some() => return Err(ver_err(&url)),
+          Err(e) => return Err(e),
+        };
+        if segs.is_empty() {
+          return Err(if opts.if_match.is_some() { ver_err(&url) } else { is_dir(&url) });
         }
-        let (created, pb, prev_mode) = {
-          let prev = st.roots.get(&loc.root).and_then(|t| t.get(&loc.segs));
+        let (prev_bytes, prev_mode) = {
+          let prev = st.get(&loc.root, &segs);
           if let Some(ref exp) = opts.if_match
-            && !matches!(prev, Some(n) if !n.is_dir() && n.version == *exp)
+            && !matches!(prev, Some(n) if n.is_file() && n.version == *exp)
           {
             return Err(ver_err(&url));
           }
@@ -477,57 +625,113 @@ impl FsProvider for MemoryFs {
           if prev.is_some_and(Node::is_dir) {
             return Err(is_dir(&url));
           }
-          match prev {
-            Some(p) => (false, p.bytes(), Some(p.mode)),
-            None => (true, 0, None),
-          }
+          (prev.map(Node::bytes), prev.map(|p| p.mode))
         };
-        let new_len = if opts.append && !created { pb.saturating_add(incoming.len()) } else { incoming.len() };
-        let ed = if created { 1isize } else { 0isize };
-        let bd = new_len as isize - pb as isize;
         guards.iter_mut().for_each(BudgetGuard::release);
-        check_quotas(&st, self.quotas, bd, ed, Some(new_len), &url)?;
         let mode = opts.mode.or(prev_mode).unwrap_or(0o644) & 0o7777;
-        let ver = st.next_version();
-        let tree = st.root_mut(&loc.root, now);
-        if created && let Some(p) = tree.get_mut(&loc.segs[..loc.segs.len() - 1]) {
-          p.mtime = now;
-        }
-        if opts.append && !created {
-          let node = tree.get_mut(&loc.segs).unwrap();
-          node.data.get_or_insert_with(Vec::new).extend_from_slice(&incoming);
-          node.mtime = now;
-          node.mode = mode;
-          node.version = ver.clone();
-        } else {
-          tree.insert(loc.segs.clone(), Node::file(incoming, now, mode, ver.clone()));
-        }
-        apply_delta(&mut st, &self.budget, bd, ed);
-        let kind = if created { WatchEventKind::Create } else { WatchEventKind::Modify };
-        (ver, notify(&mut st, &loc.root, &loc.segs, &url, kind))
+        let ev_url = if segs == loc.segs { url.clone() } else { segs_to_url(&loc.root, &segs, false).unwrap_or_else(|_| url.clone()) };
+        self.commit_file(&mut st, &loc.root, &segs, incoming, (mode, opts.append, prev_bytes), (&url, &ev_url))?
       };
       emit(notes);
       Ok(WriteResult { version: Some(ver) })
     })
   }
+  fn copy(&self, src: Url, dest: Url) -> BoxFuture<'_, FsResult<u64>> {
+    Box::pin(async move {
+      let (sl, dl) = (locate(&src, self.quotas)?, locate(&dest, self.quotas)?);
+      if sl.trail || sl.segs.is_empty() {
+        return Err(is_dir(&src));
+      }
+      if dl.trail || dl.segs.is_empty() {
+        return Err(is_dir(&dest));
+      }
+      let now = now_millis();
+      let (len, notes) = {
+        let mut st = write(&self.state);
+        let s_segs = st.resolve_segs(&sl, Mode::Follow, self.quotas)?;
+        let (data, mode) = {
+          let sn = st.get(&sl.root, &s_segs).ok_or_else(|| nf(&src))?;
+          (sn.file_bytes().ok_or_else(|| is_dir(&src))?.to_vec(), sn.mode)
+        };
+        st.root_mut(&dl.root, now);
+        let d_segs = st.resolve_segs(&dl, Mode::FollowMiss, self.quotas)?;
+        if d_segs.is_empty() {
+          return Err(is_dir(&dest));
+        }
+        let prev_bytes = match st.get(&dl.root, &d_segs) {
+          Some(n) if n.is_dir() => return Err(is_dir(&dest)),
+          Some(n) => Some(n.bytes()),
+          None => None,
+        };
+        let len = data.len() as u64;
+        let (_, notes) = self.commit_file(&mut st, &dl.root, &d_segs, data, (mode, false, prev_bytes), (&dest, &dest))?;
+        (len, notes)
+      };
+      emit(notes);
+      Ok(len)
+    })
+  }
+  fn symlink(&self, target: String, link: Url) -> BoxFuture<'_, FsResult<()>> {
+    Box::pin(async move {
+      let loc = locate(&link, self.quotas)?;
+      if loc.trail || loc.segs.is_empty() {
+        return Err(is_dir(&link));
+      }
+      if target.is_empty() {
+        return Err(FsError::invalid_path(Some(link), "empty symlink target"));
+      }
+      let now = now_millis();
+      let notes = {
+        let mut st = write(&self.state);
+        st.root_mut(&loc.root, now);
+        let segs = st.resolve_segs(&loc, Mode::NoFollowMiss, self.quotas)?;
+        if segs.is_empty() {
+          return Err(is_dir(&link));
+        }
+        if st.get(&loc.root, &segs).is_some() {
+          return Err(exists(&link));
+        }
+        let bd = target.len() as isize;
+        check_quotas(&st, self.quotas, bd, 1, Some(target.len()), &link)?;
+        let tree = st.root_mut(&loc.root, now);
+        touch_parent(tree, &segs, now);
+        tree.insert(segs.clone(), Node::symlink(target, now));
+        apply_delta(&mut st, &self.budget, bd, 1);
+        notify(&mut st, &loc.root, &segs, &link, WatchEventKind::Create)
+      };
+      emit(notes);
+      Ok(())
+    })
+  }
+  fn read_link(&self, url: Url) -> BoxFuture<'_, FsResult<String>> {
+    Box::pin(async move {
+      let (loc, st) = (locate(&url, self.quotas)?, read(&self.state));
+      if loc.trail {
+        return Err(not_dir(&url));
+      }
+      let segs = st.resolve_segs(&loc, Mode::NoFollow, self.quotas)?;
+      let node = st.get(&loc.root, &segs).ok_or_else(|| nf(&url))?;
+      node.link_target().map(str::to_owned).ok_or_else(|| FsError::invalid_path(Some(url), "not a symlink"))
+    })
+  }
   fn set_permissions(&self, url: Url, mode: u32) -> BoxFuture<'_, FsResult<()>> {
     Box::pin(async move {
       let (loc, mut st) = (locate(&url, self.quotas)?, write(&self.state));
-      st.parent_ok(&loc.root, &loc.segs, &url)?;
-      let mut node = st.roots.get_mut(&loc.root).and_then(|t| t.remove(&loc.segs)).ok_or_else(|| nf(&url))?;
+      let segs = st.resolve_segs(&loc, Mode::Follow, self.quotas)?;
+      let mut node = st.roots.get_mut(&loc.root).and_then(|t| t.remove(&segs)).ok_or_else(|| nf(&url))?;
       let is_dir = node.is_dir();
       let res = if loc.trail && !is_dir {
         Err(not_dir(&url))
       } else {
         node.mode = mode & 0o7777;
-        if !is_dir {
+        if node.is_file() {
           node.version = st.next_version();
         }
         Ok(())
       };
-      st.roots.get_mut(&loc.root).unwrap().insert(loc.segs.clone(), node);
+      st.roots.get_mut(&loc.root).unwrap().insert(segs.clone(), node);
       res?;
-      let notes = if is_dir { Vec::new() } else { notify(&mut st, &loc.root, &loc.segs, &url, WatchEventKind::Modify) };
+      let notes = if is_dir { Vec::new() } else { notify(&mut st, &loc.root, &segs, &url, WatchEventKind::Modify) };
       drop(st);
       emit(notes);
       Ok(())
@@ -542,97 +746,76 @@ impl FsProvider for MemoryFs {
       if sl.segs.is_empty() || dl.segs.is_empty() {
         return Err(fserr(FsErrorCode::PermissionDenied, &src, "cannot rename root"));
       }
-      if sl.segs == dl.segs {
-        if dl.trail && !read(&self.state).get_node(&sl, &src)?.is_dir() {
-          return Err(not_dir(&dest));
-        }
-        return Ok(());
-      }
-      if dl.segs.starts_with(&sl.segs) {
-        return Err(FsError::invalid_path(Some(dest), "cannot rename into self"));
-      }
       let now = now_millis();
       let notes = {
         let mut st = write(&self.state);
-        st.parent_ok(&sl.root, &sl.segs, &src)?;
-        st.parent_ok(&dl.root, &dl.segs, &dest)?;
-        let src_dir = st.get_node(&sl, &src)?.is_dir();
+        let s_segs = st.resolve_segs(&sl, Mode::NoFollow, self.quotas)?;
+        let d_segs = st.resolve_segs(&dl, Mode::NoFollowMiss, self.quotas)?;
+        if s_segs.is_empty() || d_segs.is_empty() {
+          return Err(fserr(FsErrorCode::PermissionDenied, &src, "cannot rename root"));
+        }
+        let src_dir = st.get(&sl.root, &s_segs).ok_or_else(|| nf(&src))?.is_dir();
+        if sl.trail && !src_dir {
+          return Err(not_dir(&src));
+        }
         if dl.trail && !src_dir {
           return Err(not_dir(&dest));
         }
+        if s_segs == d_segs {
+          return Ok(());
+        }
+        if d_segs.starts_with(&s_segs) {
+          return Err(FsError::invalid_path(Some(dest), "cannot rename into self"));
+        }
         let mut has_dst = false;
         if let Some(tree) = st.roots.get(&dl.root)
-          && let Some(dn) = tree.get(&dl.segs)
+          && let Some(dn) = tree.get(&d_segs)
         {
           if dn.is_dir() != src_dir {
             return Err(if dn.is_dir() { is_dir(&dest) } else { not_dir(&dest) });
           }
-          if dn.is_dir() && has_children(tree, &dl.segs) {
+          if dn.is_dir() && has_children(tree, &d_segs) {
             return Err(fserr(FsErrorCode::DirectoryNotEmpty, &dest, "dir not empty"));
           }
           has_dst = true;
         }
         let (mut bd, mut ed, mut moved) = (0isize, 0isize, Vec::new());
         let tree = st.roots.get_mut(&sl.root).unwrap();
+        let keys = if src_dir { subtree_keys(tree, &s_segs) } else { Vec::new() };
+        if keys.iter().any(|k| d_segs.len() + k.len() - s_segs.len() > self.quotas.max_depth) {
+          return Err(FsError::invalid_path(Some(dest), "depth exceeds max_path_depth"));
+        }
+        if has_dst && let Some(old) = tree.remove(&d_segs) {
+          bd -= old.bytes() as isize;
+          ed -= 1;
+        }
         if !src_dir {
-          if has_dst && let Some(old) = tree.remove(&dl.segs) {
-            bd -= old.bytes() as isize;
-            ed -= 1;
-          }
-          if let Some(node) = tree.remove(&sl.segs) {
-            tree.insert(dl.segs.clone(), node);
+          if let Some(node) = tree.remove(&s_segs) {
+            tree.insert(d_segs.clone(), node);
           }
         } else {
-          let keys = subtree_keys(tree, &sl.segs);
-          for k in &keys {
-            if dl.segs.len() + k.len() - sl.segs.len() > self.quotas.max_depth {
-              return Err(FsError::invalid_path(Some(dest), "depth exceeds max_path_depth"));
-            }
-          }
-          if has_dst && let Some(old) = tree.remove(&dl.segs) {
-            bd -= old.bytes() as isize;
-            ed -= 1;
-          }
           for k in keys {
             if let Some(node) = tree.remove(&k) {
-              let mut nk = Vec::with_capacity(dl.segs.len() + k.len() - sl.segs.len());
-              nk.extend_from_slice(&dl.segs);
-              nk.extend_from_slice(&k[sl.segs.len()..]);
+              let mut nk = Vec::with_capacity(d_segs.len() + k.len() - s_segs.len());
+              nk.extend_from_slice(&d_segs);
+              nk.extend_from_slice(&k[s_segs.len()..]);
               moved.push((k, nk.clone(), node.is_dir()));
               tree.insert(nk, node);
             }
           }
         }
-        if let Some(p) = tree.get_mut(&sl.segs[..sl.segs.len() - 1]) {
-          p.mtime = now;
-        }
-        if let Some(p) = tree.get_mut(&dl.segs[..dl.segs.len() - 1]) {
-          p.mtime = now;
-        }
+        touch_parent(tree, &s_segs, now);
+        touch_parent(tree, &d_segs, now);
         apply_delta(&mut st, &self.budget, bd, ed);
-        let mut n = Vec::new();
         if src_dir {
-          let root_u = Url::parse(&dl.root).unwrap();
-          for (old_segs, _, is_dir) in &moved {
-            let u = if old_segs == &sl.segs { Ok(src.clone()) } else { resolve_path(old_segs.clone(), Some(&root_u)) };
-            if let Ok(u) = u {
-              let kind = if *is_dir { WatchEventKind::RemoveDir } else { WatchEventKind::Remove };
-              n.extend(notify(&mut st, &sl.root, old_segs, &u, kind));
-            }
-          }
-          for (_, new_segs, is_dir) in &moved {
-            let u = if new_segs == &dl.segs { Ok(dest.clone()) } else { resolve_path(new_segs.clone(), Some(&root_u)) };
-            if let Ok(u) = u {
-              let kind = if *is_dir { WatchEventKind::CreateDir } else { WatchEventKind::Create };
-              n.extend(notify(&mut st, &dl.root, new_segs, &u, kind));
-            }
-          }
+          let mut n = notify_subtree(&mut st, &sl.root, moved.iter().map(|(o, _, d)| (o.clone(), *d)), &s_segs, &src, WatchEventKind::Remove, WatchEventKind::RemoveDir);
+          n.extend(notify_subtree(&mut st, &dl.root, moved.into_iter().map(|(_, n, d)| (n, d)), &d_segs, &dest, WatchEventKind::Create, WatchEventKind::CreateDir));
+          n
         } else {
-          n.extend(notify(&mut st, &sl.root, &sl.segs, &src, WatchEventKind::Remove));
-          let dst_kind = if has_dst { WatchEventKind::Modify } else { WatchEventKind::Create };
-          n.extend(notify(&mut st, &dl.root, &dl.segs, &dest, dst_kind));
+          let mut n = notify(&mut st, &sl.root, &s_segs, &src, WatchEventKind::Remove);
+          n.extend(notify(&mut st, &dl.root, &d_segs, &dest, if has_dst { WatchEventKind::Modify } else { WatchEventKind::Create }));
+          n
         }
-        n
       };
       emit(notes);
       Ok(())
@@ -647,24 +830,26 @@ impl FsProvider for MemoryFs {
       let now = now_millis();
       let notes = {
         let mut st = write(&self.state);
-        let dir = st.get_node(&loc, &url)?.is_dir();
+        let segs = st.resolve_segs(&loc, Mode::NoFollow, self.quotas)?;
+        if segs.is_empty() {
+          return Err(fserr(FsErrorCode::PermissionDenied, &url, "cannot remove root"));
+        }
+        let dir = st.get(&loc.root, &segs).ok_or_else(|| nf(&url))?.is_dir();
+        if loc.trail && !dir {
+          return Err(not_dir(&url));
+        }
         let (mut bd, mut ed, mut removed) = (0isize, 0isize, Vec::new());
         let tree = st.roots.get_mut(&loc.root).unwrap();
-        if !dir {
-          if let Some(old) = tree.remove(&loc.segs) {
-            bd -= old.bytes() as isize;
-            ed -= 1;
-          }
-        } else if !recursive {
-          if has_children(tree, &loc.segs) {
+        if !dir || !recursive {
+          if dir && has_children(tree, &segs) {
             return Err(fserr(FsErrorCode::DirectoryNotEmpty, &url, "dir not empty"));
           }
-          if let Some(old) = tree.remove(&loc.segs) {
+          if let Some(old) = tree.remove(&segs) {
             bd -= old.bytes() as isize;
             ed -= 1;
           }
         } else {
-          for k in subtree_keys(tree, &loc.segs) {
+          for k in subtree_keys(tree, &segs) {
             if let Some(old) = tree.remove(&k) {
               bd -= old.bytes() as isize;
               ed -= 1;
@@ -672,37 +857,30 @@ impl FsProvider for MemoryFs {
             }
           }
         }
-        if let Some(p) = tree.get_mut(&loc.segs[..loc.segs.len() - 1]) {
-          p.mtime = now;
-        }
+        touch_parent(tree, &segs, now);
         apply_delta(&mut st, &self.budget, bd, ed);
         if dir && recursive {
-          let root_u = Url::parse(&loc.root).unwrap();
-          let mut n = Vec::new();
-          for (k, is_dir) in removed.into_iter().rev() {
-            let kind = if is_dir { WatchEventKind::RemoveDir } else { WatchEventKind::Remove };
-            let u = if k == loc.segs { Ok(url.clone()) } else { resolve_path(k.clone(), Some(&root_u)) };
-            if let Ok(u) = u {
-              n.extend(notify(&mut st, &loc.root, &k, &u, kind));
-            }
-          }
-          n
+          notify_subtree(&mut st, &loc.root, removed.into_iter().rev(), &segs, &url, WatchEventKind::Remove, WatchEventKind::RemoveDir)
         } else {
-          let kind = if dir { WatchEventKind::RemoveDir } else { WatchEventKind::Remove };
-          notify(&mut st, &loc.root, &loc.segs, &url, kind)
+          notify(&mut st, &loc.root, &segs, &url, if dir { WatchEventKind::RemoveDir } else { WatchEventKind::Remove })
         }
       };
       emit(notes);
       Ok(())
     })
   }
-  fn stat(&self, url: Url, _follow: bool) -> BoxFuture<'_, FsResult<Stats>> {
+  fn stat(&self, url: Url, follow: bool) -> BoxFuture<'_, FsResult<Stats>> {
     Box::pin(async move {
       let (loc, st) = (locate(&url, self.quotas)?, read(&self.state));
       if loc.segs.is_empty() && !st.roots.contains_key(&loc.root) {
         return Ok(Node::dir(now_millis()).stats());
       }
-      Ok(st.get_node(&loc, &url)?.stats())
+      let segs = st.resolve_segs(&loc, if follow || loc.trail { Mode::Follow } else { Mode::NoFollow }, self.quotas)?;
+      let node = st.get(&loc.root, &segs).ok_or_else(|| nf(&url))?;
+      if loc.trail && !node.is_dir() {
+        return Err(not_dir(&url));
+      }
+      Ok(node.stats())
     })
   }
   fn readdir(&self, url: Url) -> BoxFuture<'_, FsResult<DirEntryStream>> {
@@ -711,36 +889,24 @@ impl FsProvider for MemoryFs {
       if loc.segs.is_empty() && !st.roots.contains_key(&loc.root) {
         return Ok(Box::pin(stream::empty()) as DirEntryStream);
       }
-      if !st.get_node(&loc, &url)?.is_dir() {
+      let segs = st.resolve_segs(&loc, Mode::Follow, self.quotas)?;
+      if !st.get(&loc.root, &segs).ok_or_else(|| nf(&url))?.is_dir() {
         return Err(not_dir(&url));
       }
-      let tree = st.roots.get(&loc.root).unwrap();
-      let depth = loc.segs.len();
-      let mut entries: Vec<FsResult<DirEntry>> = Vec::new();
-      let mut next_bound: Option<Vec<String>> = None;
+      let (tree, depth, mut entries, mut next_bound) = (st.roots.get(&loc.root).unwrap(), segs.len(), Vec::new(), None::<Vec<String>>);
       'scan: loop {
-        let start = match next_bound.as_deref() {
-          None => Bound::Excluded(loc.segs.as_slice()),
-          Some(next) => Bound::Included(next),
-        };
+        let start = next_bound.as_deref().map_or(Bound::Excluded(segs.as_slice()), Bound::Included);
         for (k, n) in tree.range::<[String], _>((start, Bound::Unbounded)) {
-          if !k.starts_with(&loc.segs) {
+          if !k.starts_with(&segs) {
             break 'scan;
           }
-          if k.len() == depth + 1 {
-            let name = k[depth].clone();
-            let is_dir = n.is_dir();
-            entries.push(Ok(DirEntry { name: name.clone(), entry_type: n.entry_type() }));
-            if is_dir {
-              let mut skip = Vec::with_capacity(depth + 1);
-              skip.extend_from_slice(&loc.segs);
-              skip.push(format!("{name}\0"));
-              next_bound = Some(skip);
-              continue 'scan;
-            }
-          } else {
+          let is_child = k.len() == depth + 1;
+          if is_child {
+            entries.push(Ok(DirEntry { name: k[depth].clone(), entry_type: n.entry_type() }));
+          }
+          if !is_child || n.is_dir() {
             let mut skip = Vec::with_capacity(depth + 1);
-            skip.extend_from_slice(&loc.segs);
+            skip.extend_from_slice(&segs);
             skip.push(format!("{}\0", k[depth]));
             next_bound = Some(skip);
             continue 'scan;

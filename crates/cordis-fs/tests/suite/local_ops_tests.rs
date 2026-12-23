@@ -1,5 +1,7 @@
+use std::sync::Arc;
+
 use cordis_fs::local::LocalFs;
-use cordis_fs::{EntryType, FsErrorCode, FsProvider, ReadOptions};
+use cordis_fs::{EntryType, Fs, FsErrorCode, FsIntercept, FsPermissionSet, FsProvider, ReadOptions, StatOptions};
 use futures_util::StreamExt;
 use url::Url;
 
@@ -456,4 +458,62 @@ async fn resolve_and_stat_batch_local_and_custom_provider_with_policy() {
   assert_eq!(batch[2].as_ref().unwrap().stats.entry_type, EntryType::Directory);
   assert_eq!(batch[3].as_ref().unwrap_err().code, FsErrorCode::PermissionDenied);
   assert_eq!(batch[4].as_ref().unwrap_err().code, FsErrorCode::InterceptDenied, "canonical URL outside policy must be denied");
+}
+
+#[tokio::test]
+async fn local_fs_copy_symlink_read_link_and_confinement() {
+  let tmp = TempDir::new("local-copy-symlink");
+  let root = tmp.path();
+  let allowed = root.join("allowed");
+  let secret = root.join("secret");
+  std::fs::create_dir_all(allowed.join("sub")).unwrap();
+  std::fs::create_dir_all(&secret).unwrap();
+  std::fs::write(allowed.join("src.txt"), b"hello local copy").unwrap();
+  std::fs::write(secret.join("top.txt"), b"classified").unwrap();
+
+  let fs = Fs::new();
+  let _guard = fs.mount("file:", Arc::new(LocalFs::new())).unwrap();
+
+  let src_url = Url::from_file_path(allowed.join("src.txt")).unwrap();
+  let dst_url = Url::from_file_path(allowed.join("dst.txt")).unwrap();
+  let copied = fs.copy(&src_url, &dst_url).await.unwrap();
+  assert_eq!(copied, 16);
+  assert_eq!(fs.read_bytes(&dst_url, None).await.unwrap(), b"hello local copy");
+  // Copying a directory fails with IsADirectory.
+  assert_eq!(fs.copy(Url::from_directory_path(&allowed).unwrap(), &dst_url).await.unwrap_err().code, FsErrorCode::IsADirectory);
+
+  #[cfg(unix)]
+  {
+    let allowed_url = Url::from_directory_path(&allowed).unwrap();
+    let confined = fs.with_intercept(FsIntercept::allow(allowed_url.as_str(), FsPermissionSet::ALL)).unwrap();
+
+    // Valid in-root symlink, read_link, stat, and copy succeed under confinement.
+    let link_url = Url::from_file_path(allowed.join("sub/rel_link.txt")).unwrap();
+    confined.symlink("../src.txt", &link_url).await.unwrap();
+    assert_eq!(confined.read_link(&link_url).await.unwrap(), "../src.txt");
+    assert_eq!(confined.stat(&link_url, StatOptions { follow: false }).await.unwrap().entry_type, EntryType::Symlink);
+    assert_eq!(confined.stat(&link_url, StatOptions { follow: true }).await.unwrap().entry_type, EntryType::File);
+    assert_eq!(confined.read_bytes(&link_url, None).await.unwrap(), b"hello local copy");
+
+    let copied_via_link = Url::from_file_path(allowed.join("copied_via_link.txt")).unwrap();
+    assert_eq!(confined.copy(&link_url, &copied_via_link).await.unwrap(), 16);
+    assert_eq!(confined.read_bytes(&copied_via_link, None).await.unwrap(), b"hello local copy");
+
+    // Confined symlink creation escaping root (relative and absolute) is denied.
+    let bad_rel = Url::from_file_path(allowed.join("escape_rel.txt")).unwrap();
+    assert_eq!(confined.symlink("../secret/top.txt", &bad_rel).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+    assert!(!allowed.join("escape_rel.txt").exists());
+
+    let bad_abs = Url::from_file_path(allowed.join("escape_abs.txt")).unwrap();
+    assert_eq!(confined.symlink(secret.join("top.txt").to_string_lossy().into_owned(), &bad_abs).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+    assert!(!allowed.join("escape_abs.txt").exists());
+
+    // Pre-existing escaping symlink is blocked on read_link and copy.
+    std::os::unix::fs::symlink("../secret/top.txt", allowed.join("planted.txt")).unwrap();
+    let planted_url = Url::from_file_path(allowed.join("planted.txt")).unwrap();
+    assert_eq!(confined.read_link(&planted_url).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+    assert_eq!(confined.copy(&planted_url, &copied_via_link).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+    assert_eq!(confined.copy(&src_url, &planted_url).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+    assert_eq!(std::fs::read_to_string(secret.join("top.txt")).unwrap(), "classified");
+  }
 }
