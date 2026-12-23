@@ -13,8 +13,6 @@ It reads typed `config-entry` values directly during `lifecycle.init`, handles b
 
 ```bash
 make
-# or via the Cordis polyglot CLI:
-cordis build
 ```
 
 This generates the C ABI WIT bindings into `gen/` and compiles `build/cordis_example_wasm_plugin_cpp.wasm` (`wasm32-wasip2`).
@@ -29,10 +27,9 @@ This generates the C ABI WIT bindings into `gen/` and compiles `build/cordis_exa
 
 ## Loading in the Host
 
-Pass the compiled `.wasm` component to [`examples/wasmtime-plugin`](../wasmtime-plugin):
+Set `CORDIS_WASM_PLUGIN_PATH` to the compiled `.wasm` component and run [`examples/wasmtime-plugin`](../wasmtime-plugin):
 
 ```bash
-cargo run --manifest-path examples/wasmtime-plugin/Cargo.toml -- \
-  --profile standard \
-  examples/wasm-plugin-cpp/build/cordis_example_wasm_plugin_cpp.wasm
+CORDIS_WASM_PLUGIN_PATH=examples/wasm-plugin-cpp/build/cordis_example_wasm_plugin_cpp.wasm \
+  cargo run --manifest-path examples/wasmtime-plugin/Cargo.toml -- --profile standard
 ```

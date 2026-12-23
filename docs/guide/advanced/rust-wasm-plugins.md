@@ -87,11 +87,11 @@ Key improvements in `0.2.0`:
 
 `cordis-package-wasm` defines three resource profiles via `WasmResourceProfile` (configured in `cordis.yml` via `profile:` or on `WasmPluginLoader::with_profile(...)`):
 
-| Profile    | Max Module Size | Linear Memory Limit | Fuel per Call   | Intended Languages                                             |
-| :--------- | :-------------- | :------------------ | :-------------- | :------------------------------------------------------------- |
-| `minimal`  | 32 MiB          | 16 MiB              | 5,000,000       | Tiny Rust / C micro-plugins                                    |
-| `standard` | 32 MiB          | 64 MiB              | 10,000,000      | **Rust, C, C++, Go**                                           |
-| `polyglot` | **64 MiB**      | **128 MiB**         | **100,000,000** | **Python (`componentize-py`), JS/TS (`jco` / StarlingMonkey)** |
+| Profile    | Max Module Size | Linear Memory Limit | Init Fuel       | Run Fuel       | Intended Languages                                             |
+| :--------- | :-------------- | :------------------ | :-------------- | :------------- | :------------------------------------------------------------- |
+| `minimal`  | 32 MiB          | 16 MiB              | 10,000,000      | 10,000,000     | Tiny Rust / C micro-plugins                                    |
+| `standard` | 32 MiB          | 64 MiB              | 100,000,000     | 10,000,000     | **Rust, C, C++, Go**                                           |
+| `polyglot` | **64 MiB**      | **256 MiB**         | **500,000,000** | **25,000,000** | **Python (`componentize-py`), JS/TS (`jco` / StarlingMonkey)** |
 
 Embedded-runtime components (CPython in `componentize-py`, SpiderMonkey/StarlingMonkey in `jco componentize`) commonly exceed 32 MiB on disk and require larger heap/fuel budgets during startup. All Python, JavaScript, and TypeScript templates default to `profile: polyglot` in `cordis.yml`.
 
@@ -314,7 +314,7 @@ cargo run --manifest-path examples/wasmtime-plugin/Cargo.toml
 CORDIS_WASM_PLUGIN_PATH=examples/wasm-plugin-go/build/cordis_example_wasm_plugin_go.wasm \
   cargo run --manifest-path examples/wasmtime-plugin/Cargo.toml -- --profile standard
 
-# Python / JavaScript / TypeScript component under the polyglot profile (64 MiB module / 128 MiB memory / 100M fuel)
+# Python / JavaScript / TypeScript component under the polyglot profile (64 MiB module / 256 MiB memory / 500M init fuel / 25M run fuel)
 CORDIS_WASM_PLUGIN_PATH=examples/wasm-plugin-python/build/cordis_example_wasm_plugin_python.wasm \
   cargo run --manifest-path examples/wasmtime-plugin/Cargo.toml -- --profile polyglot
 ```
