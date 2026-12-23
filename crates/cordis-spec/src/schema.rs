@@ -1,7 +1,8 @@
-use crate::{ConfigObject, ConfigValue};
+use crate::{ConfigObject, ConfigValue, cmp_i64_f64};
 use hashbrown::{HashMap as FastMap, HashSet as FastSet};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::{self, Write as _};
 
@@ -21,6 +22,7 @@ pub enum SchemaType {
   Union { variants: Vec<SchemaType> },
   Optional { inner: Box<SchemaType> },
   Map { values: Box<SchemaType> },
+  Integer { min: Option<i64>, max: Option<i64> },
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -118,10 +120,11 @@ pub trait Schema {
   fn schema() -> SchemaType;
 }
 macro_rules! impl_schemas {
-  (prim: { $($t:ty => $e:expr;)* } maps: $($m:ident),*; ints: $($i:ty),*) => {
+  (prim: { $($t:ty => $e:expr;)* } maps: $($m:ident),*; sints: $($s:ty),*; uints: $($u:ty),*) => {
     $(impl Schema for $t { fn schema() -> SchemaType { $e } })*
     $(impl<T: Schema> Schema for $m<String, T> { fn schema() -> SchemaType { SchemaType::Map { values: Box::new(T::schema()) } } })*
-    $(impl Schema for $i { fn schema() -> SchemaType { SchemaType::Number { min: Some(<$i>::MIN as f64), max: Some(<$i>::MAX as f64), integer: true } } })*
+    $(impl Schema for $s { fn schema() -> SchemaType { SchemaType::Integer { min: Some(<$s>::MIN as i64), max: Some(<$s>::MAX as i64) } } })*
+    $(impl Schema for $u { fn schema() -> SchemaType { SchemaType::Integer { min: Some(0), max: Some(<$u>::MAX as i64) } } })*
     impl<T: Schema> Schema for Option<T> { fn schema() -> SchemaType { SchemaType::Optional { inner: Box::new(T::schema()) } } }
     impl<T: Schema> Schema for Vec<T> { fn schema() -> SchemaType { SchemaType::Array { items: Box::new(T::schema()), max_items: None } } }
   };
@@ -134,9 +137,12 @@ impl_schemas! {
     ConfigValue => SchemaType::Any;
     f32 => SchemaType::Number { min: None, max: None, integer: false };
     f64 => SchemaType::Number { min: None, max: None, integer: false };
+    u64 => SchemaType::Integer { min: Some(0), max: Some(i64::MAX) };
+    usize => SchemaType::Integer { min: Some(0), max: Some(i64::try_from(usize::MAX).unwrap_or(i64::MAX)) };
   }
   maps: BTreeMap, HashMap;
-  ints: i8, i16, i32, i64, isize, u8, u16, u32, u64, usize
+  sints: i8, i16, i32, i64, isize;
+  uints: u8, u16, u32
 }
 
 #[derive(Clone, Copy)]
@@ -213,23 +219,52 @@ impl<'a> Ctx<'a> {
   }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum NumericBound {
+  Int(i64),
+  Float(f64),
+}
+impl fmt::Display for NumericBound {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Int(i) => write!(f, "{i}"),
+      Self::Float(v) => write!(f, "{v}"),
+    }
+  }
+}
+impl NumericBound {
+  #[inline]
+  fn cmp_int(self, i: i64) -> Option<Ordering> {
+    match self {
+      Self::Int(b) => Some(i.cmp(&b)),
+      Self::Float(b) => cmp_i64_f64(i, b),
+    }
+  }
+  #[inline]
+  fn cmp_float(self, f: f64) -> Option<Ordering> {
+    match self {
+      Self::Int(b) => cmp_i64_f64(b, f).map(Ordering::reverse),
+      Self::Float(b) => f.partial_cmp(&b),
+    }
+  }
+}
+
 macro_rules! reject_if {
   ($c:expr, $cond:expr, $($arg:tt)+) => { if $cond && $c.fail(|| format!($($arg)+)) { return; } };
   ($c:expr, $opt:expr => |$m:ident| $cond:expr, $($arg:tt)+) => { if let Some($m) = $opt { reject_if!($c, $cond, $($arg)+); } };
 }
-fn check_int(i: i64, min: Option<f64>, max: Option<f64>, c: &mut Ctx<'_>) {
-  let n = i as f64;
-  reject_if!(c, min => |m| n < m, "{i} is below the minimum {m}");
-  reject_if!(c, max => |m| n > m, "{i} is above the maximum {m}");
+fn check_int(i: i64, min: Option<NumericBound>, max: Option<NumericBound>, c: &mut Ctx<'_>) {
+  reject_if!(c, min => |m| m.cmp_int(i) == Some(Ordering::Less), "{i} is below the minimum {m}");
+  reject_if!(c, max => |m| m.cmp_int(i) == Some(Ordering::Greater), "{i} is above the maximum {m}");
 }
-fn check_float(f: f64, min: Option<f64>, max: Option<f64>, integer: bool, c: &mut Ctx<'_>) {
+fn check_float(f: f64, min: Option<NumericBound>, max: Option<NumericBound>, integer: bool, c: &mut Ctx<'_>) {
   if !f.is_finite() {
     c.fail(|| format!("expected finite number, got {f}"));
     return;
   }
   reject_if!(c, integer && f.fract() != 0.0, "expected integer, got {f}");
-  reject_if!(c, min => |m| f < m, "{f} is below the minimum {m}");
-  reject_if!(c, max => |m| f > m, "{f} is above the maximum {m}");
+  reject_if!(c, min => |m| m.cmp_float(f) == Some(Ordering::Less), "{f} is below the minimum {m}");
+  reject_if!(c, max => |m| m.cmp_float(f) == Some(Ordering::Greater), "{f} is above the maximum {m}");
 }
 fn check_str_len(s: &str, min_len: Option<usize>, max_len: Option<usize>, c: &mut Ctx<'_>) -> bool {
   let len = if s.is_ascii() { s.len() } else { s.chars().count() };
@@ -299,7 +334,7 @@ enum NodeView<'n, N: EvalNode> {
   Any,
   Null,
   Boolean,
-  Number { min: Option<f64>, max: Option<f64>, integer: bool },
+  Number { min: Option<NumericBound>, max: Option<NumericBound>, integer: bool },
   String { min_len: Option<usize>, max_len: Option<usize>, one_of: Option<OneOf<'n>> },
   Array { items: &'n N, max_items: Option<usize> },
   Object { fields: ObjectFields<'n, N::Field>, strict: bool },
@@ -590,7 +625,7 @@ impl EvalNode for SchemaType {
       Self::Any => true,
       Self::Null => matches!(val, V::Null),
       Self::Boolean => matches!(val, V::Bool(_)),
-      Self::Number { .. } => matches!(val, V::Int(_) | V::Float(_)),
+      Self::Number { .. } | Self::Integer { .. } => matches!(val, V::Int(_) | V::Float(_)),
       Self::String { .. } => matches!(val, V::String(_)),
       Self::Array { max_items, .. } => matches!(val, V::Array(a) if max_items.is_none_or(|m| a.len() <= m)),
       Self::Map { .. } => matches!(val, V::Object(_)),
@@ -610,7 +645,8 @@ impl EvalNode for SchemaType {
       Self::Any => NodeView::Any,
       Self::Null => NodeView::Null,
       Self::Boolean => NodeView::Boolean,
-      Self::Number { min, max, integer } => NodeView::Number { min: *min, max: *max, integer: *integer },
+      Self::Number { min, max, integer } => NodeView::Number { min: min.map(NumericBound::Float), max: max.map(NumericBound::Float), integer: *integer },
+      Self::Integer { min, max } => NodeView::Number { min: min.map(NumericBound::Int), max: max.map(NumericBound::Int), integer: true },
       Self::String { min_len, max_len, one_of } => NodeView::String { min_len: *min_len, max_len: *max_len, one_of: one_of.as_deref().map(OneOf::List) },
       Self::Array { items, max_items } => NodeView::Array { items, max_items: *max_items },
       Self::Object { fields, strict } => NodeView::Object { fields: ObjectFields::Map(fields), strict: *strict },
@@ -679,7 +715,7 @@ enum CompiledKind {
   Any,
   Null,
   Boolean,
-  Number { min: Option<f64>, max: Option<f64>, integer: bool },
+  Number { min: Option<NumericBound>, max: Option<NumericBound>, integer: bool },
   String { min_len: Option<usize>, max_len: Option<usize>, one_of: Option<(FastSet<String>, String)> },
   Array { items: Box<CompiledNode>, max_items: Option<usize> },
   Object { fields: Vec<(String, CompiledField)>, field_index: Option<FastSet<String>>, required_no_default: Vec<String>, strict: bool },
@@ -824,7 +860,12 @@ impl CompiledNode {
       SchemaType::Any => Self { kind: CompiledKind::Any, has_defaults: false, kind_mask: 0b11_1111 },
       SchemaType::Null => Self { kind: CompiledKind::Null, has_defaults: false, kind_mask: 1 << 0 },
       SchemaType::Boolean => Self { kind: CompiledKind::Boolean, has_defaults: false, kind_mask: 1 << 1 },
-      SchemaType::Number { min, max, integer } => Self { kind: CompiledKind::Number { min: *min, max: *max, integer: *integer }, has_defaults: false, kind_mask: 1 << 2 },
+      SchemaType::Number { min, max, integer } => {
+        Self { kind: CompiledKind::Number { min: min.map(NumericBound::Float), max: max.map(NumericBound::Float), integer: *integer }, has_defaults: false, kind_mask: 1 << 2 }
+      }
+      SchemaType::Integer { min, max } => {
+        Self { kind: CompiledKind::Number { min: min.map(NumericBound::Int), max: max.map(NumericBound::Int), integer: true }, has_defaults: false, kind_mask: 1 << 2 }
+      }
       SchemaType::String { min_len, max_len, one_of } => {
         let compiled_one_of = one_of.as_ref().map(|a| (a.iter().cloned().collect::<FastSet<_>>(), format!("value must be one of {a:?}")));
         Self { kind: CompiledKind::String { min_len: *min_len, max_len: *max_len, one_of: compiled_one_of }, has_defaults: false, kind_mask: 1 << 3 }

@@ -1,5 +1,6 @@
 use hashbrown::{DefaultHashBuilder, HashTable};
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 use std::hash::BuildHasher;
 use std::ops::Deref;
 
@@ -182,6 +183,27 @@ impl ConfigValue {
   );
 }
 
+const I64_MIN_F64: f64 = i64::MIN as f64;
+const I64_UPPER_F64: f64 = -I64_MIN_F64;
+
+#[inline]
+pub(crate) fn cmp_i64_f64(i: i64, f: f64) -> Option<Ordering> {
+  if f.is_nan() {
+    return None;
+  }
+  if f < I64_MIN_F64 {
+    return Some(Ordering::Greater);
+  }
+  if f >= I64_UPPER_F64 {
+    return Some(Ordering::Less);
+  }
+  let trunc = f.trunc();
+  match i.cmp(&(trunc as i64)) {
+    Ordering::Equal => 0.0_f64.partial_cmp(&(f - trunc)),
+    ord => Some(ord),
+  }
+}
+
 pub fn deep_equal(a: &ConfigValue, b: &ConfigValue) -> bool {
   use ConfigValue as V;
   match (a, b) {
@@ -189,7 +211,7 @@ pub fn deep_equal(a: &ConfigValue, b: &ConfigValue) -> bool {
     (V::Bool(x), V::Bool(y)) => x == y,
     (V::Int(x), V::Int(y)) => x == y,
     (V::Float(x), V::Float(y)) => (x.is_nan() && y.is_nan()) || x == y,
-    (V::Int(x), V::Float(y)) | (V::Float(y), V::Int(x)) => (*x as f64) == *y,
+    (V::Int(x), V::Float(y)) | (V::Float(y), V::Int(x)) => cmp_i64_f64(*x, *y) == Some(Ordering::Equal),
     (V::String(x), V::String(y)) => x == y,
     (V::Array(xs), V::Array(ys)) => xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| deep_equal(x, y)),
     (V::Object(xs), V::Object(ys)) => xs == ys,

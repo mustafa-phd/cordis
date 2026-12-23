@@ -686,3 +686,98 @@ fn config_object_serde_roundtrip_preserves_order_and_supports_post_decode_mutati
   expected.push(("appended".into(), ConfigValue::Int(999)));
   assert_object_matches(&decoded, &expected);
 }
+
+#[test]
+fn deep_equal_exact_int_float_boundaries_and_equivalence() {
+  use cordis_spec::value::deep_equal;
+
+  let pow53: i64 = 1_i64 << 53; // 9007199254740992
+  let pow53_f: f64 = 9_007_199_254_740_992.0;
+  let pow63_f: f64 = 9_223_372_036_854_775_808.0; // 2^63 (out of i64 range)
+  let max_exact_i64_f: f64 = 9_223_372_036_854_774_784.0; // 2^63 - 1024
+  let min_i64_f: f64 = -9_223_372_036_854_775_808.0; // -2^63 == i64::MIN
+  let below_min_i64_f: f64 = -9_223_372_036_854_777_856.0; // -2^63 - 2048
+
+  // Exact matches across Int and Float.
+  let eq_pairs = [
+    (ConfigValue::Int(0), ConfigValue::Float(0.0)),
+    (ConfigValue::Int(0), ConfigValue::Float(-0.0)),
+    (ConfigValue::Int(42), ConfigValue::Float(42.0)),
+    (ConfigValue::Int(-42), ConfigValue::Float(-42.0)),
+    (ConfigValue::Int(pow53), ConfigValue::Float(pow53_f)),
+    (ConfigValue::Int(-pow53), ConfigValue::Float(-pow53_f)),
+    (ConfigValue::Int(9_223_372_036_854_774_784), ConfigValue::Float(max_exact_i64_f)),
+    (ConfigValue::Int(i64::MIN), ConfigValue::Float(min_i64_f)),
+  ];
+  for (a, b) in &eq_pairs {
+    assert!(deep_equal(a, b), "expected deep_equal({a:?}, {b:?})");
+    assert!(deep_equal(b, a), "expected deep_equal({b:?}, {a:?})");
+    assert_eq!(a, b);
+    assert_eq!(b, a);
+  }
+
+  // Must NOT match when precision loss or out-of-range rounding would otherwise equate them.
+  let ne_pairs = [
+    (ConfigValue::Int(pow53 + 1), ConfigValue::Float(pow53_f)),
+    (ConfigValue::Int(-pow53 - 1), ConfigValue::Float(-pow53_f)),
+    (ConfigValue::Int(i64::MAX), ConfigValue::Float(pow63_f)),
+    (ConfigValue::Int(i64::MAX), ConfigValue::Float(max_exact_i64_f)),
+    (ConfigValue::Int(i64::MIN + 1), ConfigValue::Float(min_i64_f)),
+    (ConfigValue::Int(i64::MIN), ConfigValue::Float(below_min_i64_f)),
+    (ConfigValue::Int(0), ConfigValue::Float(f64::MIN_POSITIVE)),
+    (ConfigValue::Int(0), ConfigValue::Float(-f64::MIN_POSITIVE)),
+    (ConfigValue::Int(1), ConfigValue::Float(1.5)),
+    (ConfigValue::Int(-1), ConfigValue::Float(-1.5)),
+    (ConfigValue::Int(0), ConfigValue::Float(f64::NAN)),
+    (ConfigValue::Int(i64::MAX), ConfigValue::Float(f64::INFINITY)),
+    (ConfigValue::Int(i64::MIN), ConfigValue::Float(f64::NEG_INFINITY)),
+  ];
+  for (a, b) in &ne_pairs {
+    assert!(!deep_equal(a, b), "expected !deep_equal({a:?}, {b:?})");
+    assert!(!deep_equal(b, a), "expected !deep_equal({b:?}, {a:?})");
+    assert_ne!(a, b);
+    assert_ne!(b, a);
+  }
+
+  // Verify reflexivity, symmetry, and transitivity across all boundary values.
+  let samples = [
+    ConfigValue::Int(i64::MIN),
+    ConfigValue::Int(i64::MIN + 1),
+    ConfigValue::Int(-pow53 - 1),
+    ConfigValue::Int(-pow53),
+    ConfigValue::Int(-1),
+    ConfigValue::Int(0),
+    ConfigValue::Int(1),
+    ConfigValue::Int(pow53 - 1),
+    ConfigValue::Int(pow53),
+    ConfigValue::Int(pow53 + 1),
+    ConfigValue::Int(9_223_372_036_854_774_784),
+    ConfigValue::Int(i64::MAX),
+    ConfigValue::Float(below_min_i64_f),
+    ConfigValue::Float(min_i64_f),
+    ConfigValue::Float(-pow53_f),
+    ConfigValue::Float(-1.5),
+    ConfigValue::Float(-0.0),
+    ConfigValue::Float(0.0),
+    ConfigValue::Float(1.5),
+    ConfigValue::Float(pow53_f),
+    ConfigValue::Float(max_exact_i64_f),
+    ConfigValue::Float(pow63_f),
+    ConfigValue::Float(f64::NAN),
+    ConfigValue::Float(f64::INFINITY),
+    ConfigValue::Float(f64::NEG_INFINITY),
+  ];
+  for a in &samples {
+    assert_eq!(a, a, "reflexivity failed for {a:?}");
+    for b in &samples {
+      assert_eq!(a == b, b == a, "symmetry failed for {a:?} vs {b:?}");
+      if a == b {
+        for c in &samples {
+          if b == c {
+            assert_eq!(a, c, "transitivity failed for {a:?} == {b:?} == {c:?}");
+          }
+        }
+      }
+    }
+  }
+}
