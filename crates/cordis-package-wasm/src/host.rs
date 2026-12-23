@@ -52,7 +52,7 @@ pub(crate) struct SharedWasmEvent {
 }
 
 thread_local! {
-  static IN_WIRE_PUBLISH: Cell<bool> = const { Cell::new(false) };
+  static ACTIVE_WASM_EMIT_HOPS: Cell<Option<u8>> = const { Cell::new(None) };
 }
 
 struct TlsGuard<T: 'static> {
@@ -150,10 +150,10 @@ impl Wire {
       .on::<WasmEvent, _>(
         move |env| {
           if active_cb.load(Ordering::Acquire)
-            && !IN_WIRE_PUBLISH.with(Cell::get)
+            && ACTIVE_WASM_EMIT_HOPS.with(Cell::get).is_none()
             && let Some(wire) = weak.upgrade()
           {
-            let _ = wire.dispatch_to_topic_with(&env.event_name, env.hops, || Arc::from(env.payload.as_slice()));
+            let _ = wire.dispatch_to_topic(&env.event_name, Arc::clone(&env.payload), env.hops);
           }
           Ok::<(), CoreError>(())
         },
@@ -179,7 +179,8 @@ impl Wire {
     }
     (reached, dropped)
   }
-  fn dispatch_to_topic_with(&self, topic: &str, hops: u8, make_payload: impl FnOnce() -> Arc<[u8]>) -> u32 {
+
+  fn dispatch_to_topic(&self, topic: &str, payload: Arc<[u8]>, hops: u8) -> u32 {
     let (reached, dropped_info) = {
       let topics = read(&self.topics);
       let Some((k, bucket)) = topics.map.get_key_value(topic) else {
@@ -188,7 +189,7 @@ impl Wire {
       if bucket.subscribers.is_empty() {
         return 0;
       }
-      let (reached, dropped) = Self::dispatch_bucket(k, bucket, make_payload(), hops);
+      let (reached, dropped) = Self::dispatch_bucket(k, bucket, payload, hops);
       (reached, (!dropped.is_empty()).then(|| (Arc::clone(k), dropped)))
     };
     if let Some((topic_key, dropped)) = dropped_info {
@@ -265,7 +266,7 @@ impl Wire {
 
   pub fn publish(&self, root: &Context, topic: &str, payload: Vec<u8>, hops: u8) -> Result<u32, String> {
     let events = root.events();
-    let (reached, dropped_info, ext_wasm, payload_for_wasm) = {
+    let (reached, dropped_info, ext_wasm, shared) = {
       let topics = read(&self.topics);
       let own_shared = usize::from(topics.shared_listener.is_some());
       let entry = topics.map.get_key_value(topic);
@@ -274,13 +275,13 @@ impl Wire {
       if !has_local_subs && !ext_wasm {
         return Ok(0);
       }
+      let shared: Arc<[u8]> = Arc::from(payload);
       if let Some((k, bucket)) = entry.filter(|(_, b)| !b.subscribers.is_empty()) {
-        let (shared, payload_for_wasm) = if ext_wasm { (Arc::from(payload.as_slice()), Some(payload)) } else { (Arc::from(payload), None) };
-        let (reached, dropped) = Self::dispatch_bucket(k, bucket, shared, hops);
+        let (reached, dropped) = Self::dispatch_bucket(k, bucket, Arc::clone(&shared), hops);
         let dropped_info = (!dropped.is_empty()).then(|| (Arc::clone(k), dropped));
-        (reached, dropped_info, ext_wasm, payload_for_wasm)
+        (reached, dropped_info, ext_wasm, shared)
       } else {
-        (0, None, ext_wasm, Some(payload))
+        (0, None, ext_wasm, shared)
       }
     };
     if let Some((topic_key, dropped)) = dropped_info {
@@ -288,9 +289,9 @@ impl Wire {
         obs.record_dropped_event(&topic_key);
       }
     }
-    if ext_wasm && let Some(payload) = payload_for_wasm {
-      let _pub_guard = TlsGuard::enter(&IN_WIRE_PUBLISH, true);
-      let env = WasmEventEnvelope { event_name: topic.to_owned(), payload, hops };
+    if ext_wasm {
+      let _hops_guard = TlsGuard::enter(&ACTIVE_WASM_EMIT_HOPS, Some(hops));
+      let env = WasmEventEnvelope { event_name: topic.to_owned(), payload: shared, hops };
       events.emit::<WasmEvent>(&env).map_err(|e| e.to_string())?;
     }
     Ok(reached)
@@ -1424,26 +1425,33 @@ impl bindings::cordis::plugin::host::Host for WasmStoreState {
     self.resources.subscribe(self.slot_id, &self.root_ctx, topic, self.event_tx.clone(), self.observer.clone())
   }
 
-  async fn emit(&mut self, topic: String, payload: Vec<u8>) -> u32 {
-    if let Err(err) = self.check_ident_len("event topic", &topic).and_then(|()| self.caller_context.check_event_capability(&topic)).and_then(|()| self.check_payload_size(payload.len())) {
-      if let Some(sink) = &self.log_sink {
-        sink(self.plugin_name(), WasmLogLevel::Warn, &err);
-      }
-      return 0;
-    }
-    let next_hops = match self.caller_context.next_event_hops(&topic) {
+  async fn emit(&mut self, topic: String, payload: Vec<u8>) -> Result<u32, String> {
+    let check = self
+      .check_ident_len("event topic", &topic)
+      .and_then(|()| self.caller_context.check_event_capability(&topic))
+      .and_then(|()| self.check_payload_size(payload.len()))
+      .and_then(|()| self.caller_context.next_event_hops(&topic));
+    let next_hops = match check {
       Ok(h) => h,
       Err(err) => {
         if let Some(sink) = &self.log_sink {
           sink(self.plugin_name(), WasmLogLevel::Warn, &err);
         }
-        return 0;
+        return Err(err);
       }
     };
     let Some(wire) = self.cached_wire() else {
-      return 0;
+      let err = "event wire is unavailable for this plugin context".to_owned();
+      if let Some(sink) = &self.log_sink {
+        sink(self.plugin_name(), WasmLogLevel::Warn, &err);
+      }
+      return Err(err);
     };
-    wire.publish(&self.root_ctx, &topic, payload, next_hops).unwrap_or(0)
+    wire.publish(&self.root_ctx, &topic, payload, next_hops).inspect_err(|err| {
+      if let Some(sink) = &self.log_sink {
+        sink(self.plugin_name(), WasmLogLevel::Warn, err);
+      }
+    })
   }
 
   async fn provide(&mut self, service: String) -> Result<(), String> {

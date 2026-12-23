@@ -196,9 +196,9 @@ fn compile_plugin(label: &str, s: PluginSpec<'_>) -> Vec<u8> {
       env_exports.push_str("\n      (export \"host_call\" (func $core_host_call))");
     }
     if s.host_emit {
-      host_exports.push_str("\n    (export \"emit\" (func (param \"topic\" string) (param \"payload\" (list u8)) (result u32)))");
+      host_exports.push_str("\n    (export \"emit\" (func (param \"topic\" string) (param \"payload\" (list u8)) (result (result u32 (error string)))))");
       lowers.push_str("\n  (alias export $host \"emit\" (func $host_emit))\n  (core func $core_host_emit (canon lower (func $host_emit) (memory $memory) (realloc $realloc)))");
-      core_imports.push_str("\n    (import \"env\" \"host_emit\" (func $host_emit (param i32 i32 i32 i32) (result i32)))");
+      core_imports.push_str("\n    (import \"env\" \"host_emit\" (func $host_emit (param i32 i32 i32 i32 i32)))");
       env_exports.push_str("\n      (export \"host_emit\" (func $core_host_emit))");
     }
     if s.host_sub {
@@ -316,7 +316,7 @@ pub fn build_event_pubsub_plugin_wasm(topic: &str, recorder_service: &str) -> Ve
   let on_event = format!(
     r#"(if (i32.gt_u (local.get $ev_len) (i32.const 0)) (then
         (if (i32.eq (i32.load8_u (local.get $ev_ptr)) (i32.const 33)) (then
-          (drop (call $host_emit (i32.const 64) (i32.const {}) (local.get $payload_ptr) (local.get $payload_len)))
+          (call $host_emit (i32.const 64) (i32.const {}) (local.get $payload_ptr) (local.get $payload_len) (i32.const 384))
           (i32.store (i32.const 256) (i32.const 0))
           (return (i32.const 256))
         ))
@@ -337,7 +337,7 @@ pub fn build_event_emit_plugin_wasm_with_payload(topic: &str, payload: &[u8]) ->
   let pages = ((payload.len() + 4096) / 65536) + 4;
   let bump_start = (2048 + payload.len() + 64).max(4096);
   let defs = format!(r#"(data (i32.const 64) "{}") (data (i32.const 2048) "{}")"#, escape_wat_bytes(topic.as_bytes()), escape_wat_bytes(payload));
-  let apply = format!("(drop (call $host_emit (i32.const 64) (i32.const {}) (i32.const 2048) (i32.const {}))) {OK_UNIT_WAT}", topic.len(), payload.len());
+  let apply = format!("(call $host_emit (i32.const 64) (i32.const {}) (i32.const 2048) (i32.const {}) (i32.const 384)) {OK_UNIT_WAT}", topic.len(), payload.len());
   compile_plugin("build_event_emit_plugin_wasm_with_payload", PluginSpec { pages, bump_start, host_emit: true, defs: &defs, apply: &apply, ..Default::default() })
 }
 
@@ -363,7 +363,7 @@ pub fn build_event_bounce_plugin_wasm(topic: &str, recorder_service: &str) -> Ve
   let apply = format!("(call $host_sub (i32.const 64) (i32.const {}) (i32.const 256)) (i32.const 256)", topic.len());
   let on_event = format!(
     "(call $host_call (i32.const 128) (i32.const {}) (i32.const 192) (i32.const 6) (local.get $payload_ptr) (local.get $payload_len) (i32.const 384)) \
-     (drop (call $host_emit (i32.const 64) (i32.const {}) (local.get $payload_ptr) (local.get $payload_len))) {OK_UNIT_WAT}",
+     (call $host_emit (i32.const 64) (i32.const {}) (local.get $payload_ptr) (local.get $payload_len) (i32.const 416)) {OK_UNIT_WAT}",
     recorder_service.len(),
     topic.len()
   );

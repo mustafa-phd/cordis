@@ -308,7 +308,7 @@ async fn subscribed_event_delivery_runs_concurrently_up_to_max_instances() {
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
 
   for i in 0u8..4 {
-    ctx.events().emit::<cordis_package_wasm::WasmEvent>(&cordis_package_wasm::WasmEventEnvelope { event_name: "job".to_owned(), payload: vec![i], hops: 0 }).unwrap();
+    ctx.events().emit::<cordis_package_wasm::WasmEvent>(&cordis_package_wasm::WasmEventEnvelope { event_name: "job".to_owned(), payload: Arc::from([i]), hops: 0 }).unwrap();
   }
 
   tokio::time::timeout(Duration::from_secs(5), done_notify.notified()).await.expect("all 4 concurrent deliveries must meet at the 4-party barrier");
@@ -374,7 +374,7 @@ async fn subscribed_event_delivery_is_strictly_serial_when_max_instances_is_one(
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
 
   for i in 0u8..4 {
-    ctx.events().emit::<cordis_package_wasm::WasmEvent>(&cordis_package_wasm::WasmEventEnvelope { event_name: "fifo".to_owned(), payload: vec![i], hops: 0 }).unwrap();
+    ctx.events().emit::<cordis_package_wasm::WasmEvent>(&cordis_package_wasm::WasmEventEnvelope { event_name: "fifo".to_owned(), payload: Arc::from([i]), hops: 0 }).unwrap();
   }
 
   tokio::time::timeout(Duration::from_secs(5), done_notify.notified()).await.expect("serial deliveries must finish");
@@ -550,7 +550,7 @@ async fn subscribed_event_delivery_reports_errors_and_disposes_cleanly_while_in_
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
 
   for i in 0u8..4 {
-    ctx.events().emit::<cordis_package_wasm::WasmEvent>(&cordis_package_wasm::WasmEventEnvelope { event_name: "err.ev".to_owned(), payload: vec![i], hops: 0 }).unwrap();
+    ctx.events().emit::<cordis_package_wasm::WasmEvent>(&cordis_package_wasm::WasmEventEnvelope { event_name: "err.ev".to_owned(), payload: Arc::from([i]), hops: 0 }).unwrap();
   }
 
   tokio::time::timeout(Duration::from_secs(5), err_notify.notified()).await.expect("all 4 delivery errors must be observed");
@@ -594,7 +594,7 @@ async fn subscribed_event_delivery_reports_errors_and_disposes_cleanly_while_in_
   assert_eq!(fiber2.settle().await, FiberSnapshot::Active);
 
   for i in 0u8..4 {
-    ctx2.events().emit::<cordis_package_wasm::WasmEvent>(&cordis_package_wasm::WasmEventEnvelope { event_name: "hang.ev".to_owned(), payload: vec![i], hops: 0 }).unwrap();
+    ctx2.events().emit::<cordis_package_wasm::WasmEvent>(&cordis_package_wasm::WasmEventEnvelope { event_name: "hang.ev".to_owned(), payload: Arc::from([i]), hops: 0 }).unwrap();
   }
 
   tokio::time::timeout(Duration::from_secs(5), all_entered.notified()).await.expect("all 4 events must be in-flight concurrently");

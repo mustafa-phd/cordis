@@ -1,26 +1,160 @@
 #![forbid(unsafe_code)]
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 #[path = "suite/common.rs"]
 mod common;
 
+#[cfg(feature = "host")]
 #[path = "suite/abi_and_signatures.rs"]
 mod abi_and_signatures;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 #[path = "suite/byte_bus_e2e.rs"]
 mod byte_bus_e2e;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 #[path = "suite/fault_isolation.rs"]
 mod fault_isolation;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 #[path = "suite/host_and_runtime.rs"]
 mod host_and_runtime;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 #[path = "suite/loader_and_cache.rs"]
 mod loader_and_cache;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 #[path = "suite/manifest_and_profiles.rs"]
 mod manifest_and_profiles;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 #[path = "suite/security_hardening.rs"]
 mod security_hardening;
+
+mod wire_roundtrips {
+  use std::collections::BTreeMap;
+
+  use cordis_package_wasm::wire::codec::{GuestError, decode, decode_bounded, encode, encode_bounded};
+  use cordis_package_wasm::wire::config::{ConfigFieldSchema, ConfigFieldType, ConfigSchema, WireConfigValue};
+  use cordis_package_wasm::wire::fs::{DirEntry, EntryType, ReadDirResponse, ReadFileRequest, ReadFileResponse, Stats, WatchEvent, WatchEventKind, WriteFileRequest};
+  use cordis_package_wasm::wire::services::env::{EnvGetRequest, EnvGetResponse};
+  use cordis_package_wasm::wire::services::http::{HttpRequest, HttpResponse};
+  use cordis_package_wasm::wire::services::kv::{KvIncrementRequest, KvSetWithTtlRequest};
+  use cordis_package_wasm::wire::services::logger::{LogEntry, LogLevel};
+  use cordis_package_wasm::wire::services::server::{HttpRequestEnvelope, HttpResponseEnvelope};
+  use cordis_package_wasm::wire::services::ssr::{FragmentBody, FragmentRequest, FragmentResponse, HeadElement, HtmlNode, TemplateValue};
+  use cordis_package_wasm::wire::services::timer::{ConflictPolicy, NamedTimerKind, ScheduleNamedTimerRequest};
+  use cordis_package_wasm::wire::services::{SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES};
+
+  #[test]
+  fn wire_codec_enforces_bounds_and_rejects_trailing_bytes() {
+    let payload = vec![0xABu8; 32];
+    let bytes = encode_bounded(&payload, 64).unwrap();
+    assert_eq!(decode_bounded::<Vec<u8>>(&bytes, 64).unwrap(), payload);
+
+    assert!(matches!(encode_bounded(&payload, 8), Err(GuestError::PayloadTooLarge { limit: 8, .. })));
+    assert!(matches!(decode_bounded::<Vec<u8>>(&bytes, 8), Err(GuestError::PayloadTooLarge { limit: 8, .. })));
+
+    let mut with_trailing = bytes;
+    with_trailing.push(0x00);
+    assert_eq!(decode::<Vec<u8>>(&with_trailing), Err(GuestError::TrailingBytes { remaining: 1 }));
+  }
+
+  #[test]
+  fn wire_config_schema_and_values_round_trip() {
+    assert_eq!(ConfigFieldType::parse("str"), Some(ConfigFieldType::String));
+    assert_eq!(ConfigFieldType::parse("integer"), Some(ConfigFieldType::Int));
+    assert_eq!(ConfigFieldType::parse("f64"), Some(ConfigFieldType::Float));
+    assert_eq!(ConfigFieldType::parse("num"), Some(ConfigFieldType::Number));
+    assert_eq!(ConfigFieldType::parse("boolean"), Some(ConfigFieldType::Bool));
+    assert_eq!(ConfigFieldType::parse("list"), Some(ConfigFieldType::Array));
+    assert_eq!(ConfigFieldType::parse("map"), Some(ConfigFieldType::Object));
+    assert_eq!(ConfigFieldType::parse("any"), Some(ConfigFieldType::Any));
+    assert_eq!(ConfigFieldType::parse("unknown"), None);
+    assert_eq!(ConfigFieldType::Number.as_str(), "number");
+
+    let mut schema = ConfigSchema::new().with_strict(true).with_field("endpoint", ConfigFieldType::String, true);
+    schema.fields.insert("api_key".to_owned(), ConfigFieldSchema::required(ConfigFieldType::String).with_secret(true).with_default(WireConfigValue::String("dev-key".to_owned())));
+    schema.fields.insert(
+      "nested".to_owned(),
+      ConfigFieldSchema::optional(ConfigFieldType::Object).with_default(WireConfigValue::Object(vec![
+        ("retries".to_owned(), WireConfigValue::Int(3)),
+        ("ratio".to_owned(), WireConfigValue::Float(0.25)),
+        ("tags".to_owned(), WireConfigValue::Array(vec![WireConfigValue::Bool(true), WireConfigValue::Null])),
+      ])),
+    );
+
+    let encoded = encode(&schema).unwrap();
+    let decoded: ConfigSchema = decode(&encoded).unwrap();
+    assert_eq!(decoded, schema);
+    assert!(decoded.fields["api_key"].secret);
+    assert_eq!(decoded.fields["api_key"].default, Some(WireConfigValue::String("dev-key".to_owned())));
+  }
+
+  #[test]
+  fn wire_fs_and_service_dtos_round_trip() {
+    assert_eq!(
+      [SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES],
+      ["env", "fs", "http", "kv", "logger", "server", "ssr", "timer", "variables"]
+    );
+
+    let fs_stats = Stats { entry_type: EntryType::File, size: 128, mtime_ms: 1_700_000_000_000, mode: Some(0o644), ino: Some(7), dev: Some(1), version: Some("v1".to_owned()) };
+    assert_eq!(decode::<Stats>(&encode(&fs_stats).unwrap()).unwrap(), fs_stats);
+    let read_dir = ReadDirResponse { entries: vec![DirEntry { name: "a.txt".to_owned(), entry_type: EntryType::File }] };
+    assert_eq!(decode::<ReadDirResponse>(&encode(&read_dir).unwrap()).unwrap(), read_dir);
+    let watch = WatchEvent { path: "/data/a.txt".to_owned(), kind: WatchEventKind::Modify };
+    assert_eq!(decode::<WatchEvent>(&encode(&watch).unwrap()).unwrap(), watch);
+    let rf_req = ReadFileRequest { path: "/data/a.txt".to_owned() };
+    assert_eq!(decode::<ReadFileRequest>(&encode(&rf_req).unwrap()).unwrap(), rf_req);
+    let rf_res = ReadFileResponse { data: b"hello".to_vec() };
+    assert_eq!(decode::<ReadFileResponse>(&encode(&rf_res).unwrap()).unwrap(), rf_res);
+    let wf_req = WriteFileRequest { path: "/data/b.txt".to_owned(), data: b"world".to_vec() };
+    assert_eq!(decode::<WriteFileRequest>(&encode(&wf_req).unwrap()).unwrap(), wf_req);
+
+    let env_req = EnvGetRequest { key: "APP_ENV".to_owned() };
+    assert_eq!(decode::<EnvGetRequest>(&encode(&env_req).unwrap()).unwrap(), env_req);
+    let env_res = EnvGetResponse { value: Some("prod".to_owned()) };
+    assert_eq!(decode::<EnvGetResponse>(&encode(&env_res).unwrap()).unwrap(), env_res);
+
+    let http_req = HttpRequest::post("https://example.test/api").header("x-test", "1").body_postcard(&42u32).unwrap().timeout_ms(500);
+    assert_eq!(decode::<HttpRequest>(&encode(&http_req).unwrap()).unwrap(), http_req);
+    let http_res = HttpResponse { status: 200, headers: vec![("content-type".to_owned(), "text/plain".to_owned())], body: b"ok".to_vec() };
+    assert_eq!(decode::<HttpResponse>(&encode(&http_res).unwrap()).unwrap(), http_res);
+
+    let kv_set = KvSetWithTtlRequest { store: "cache".to_owned(), key: "k".to_owned(), value: b"v".to_vec(), ttl_ms: 5_000 };
+    assert_eq!(decode::<KvSetWithTtlRequest>(&encode(&kv_set).unwrap()).unwrap(), kv_set);
+    let kv_inc = KvIncrementRequest { store: "cache".to_owned(), key: "n".to_owned(), delta: -2, ttl_ms: Some(1_000) };
+    assert_eq!(decode::<KvIncrementRequest>(&encode(&kv_inc).unwrap()).unwrap(), kv_inc);
+
+    let log_entry = LogEntry { level: LogLevel::Warn, target: "plug".to_owned(), message: "msg".to_owned(), fields: vec![("k".to_owned(), "v".to_owned())] };
+    assert_eq!(decode::<LogEntry>(&encode(&log_entry).unwrap()).unwrap(), log_entry);
+
+    let srv_req = HttpRequestEnvelope {
+      method: "GET".to_owned(),
+      url: "/items/1?q=a".to_owned(),
+      path: "/items/1".to_owned(),
+      query: vec![("q".to_owned(), "a".to_owned())],
+      headers: vec![("accept".to_owned(), "*/*".to_owned())],
+      params: BTreeMap::from([("id".to_owned(), "1".to_owned())]),
+      body: Vec::new(),
+    };
+    assert_eq!(HttpRequestEnvelope::from_postcard(&srv_req.to_postcard().unwrap()).unwrap(), srv_req);
+    let srv_res = HttpResponseEnvelope::ok_postcard(&"ok").unwrap();
+    assert_eq!(HttpResponseEnvelope::from_postcard(&srv_res.to_postcard().unwrap()).unwrap(), srv_res);
+
+    let frag_req = FragmentRequest { slot_id: 1, plugin: "p".to_owned(), fragment: "f".to_owned(), path: "/".to_owned(), props: vec![1, 2] };
+    assert_eq!(decode::<FragmentRequest>(&encode(&frag_req).unwrap()).unwrap(), frag_req);
+    let frag_res = FragmentResponse {
+      slot_id: 1,
+      head: vec![HeadElement::Meta { name: "x".to_owned(), content: "y".to_owned() }],
+      body: FragmentBody::Nodes(vec![HtmlNode::element("div").attr("id", "main").child("hi")]),
+    };
+    assert_eq!(decode::<FragmentResponse>(&encode(&frag_res).unwrap()).unwrap(), frag_res);
+    let tpl = TemplateValue::Map(BTreeMap::from([("ok".to_owned(), TemplateValue::from(true))]));
+    assert_eq!(decode::<TemplateValue>(&encode(&tpl).unwrap()).unwrap(), tpl);
+
+    let timer_req = ScheduleNamedTimerRequest {
+      name: "job".to_owned(),
+      kind: NamedTimerKind::Cron { expression: "0 * * * *".to_owned(), utc_offset_secs: 0 },
+      policy: ConflictPolicy::Replace,
+      event_name: "timer:tick".to_owned(),
+      payload: b"tick".to_vec(),
+    };
+    assert_eq!(decode::<ScheduleNamedTimerRequest>(&encode(&timer_req).unwrap()).unwrap(), timer_req);
+  }
+}

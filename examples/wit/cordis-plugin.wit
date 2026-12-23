@@ -11,7 +11,7 @@ interface host {
     subscribe: func(topic: string) -> result<_, string>;
 
     /// Publish to a topic. Returns how many subscribers it reached.
-    emit: func(topic: string, payload: list<u8>) -> u32;
+    emit: func(topic: string, payload: list<u8>) -> result<u32, string>;
 
     /// Answer calls to a service through `guest.on-call`.
     provide: func(service: string) -> result<_, string>;

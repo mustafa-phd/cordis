@@ -91,12 +91,12 @@ where
 /// Encodes `value` with `postcard` and emits it on `topic`. Returns subscriber count reached.
 pub fn emit<T: Serialize + ?Sized>(topic: &str, value: &T) -> Result<u32, GuestError> {
   let bytes = encode(value)?;
-  Ok(host::emit(topic, &bytes))
+  host::emit(topic, &bytes).map_err(GuestError::Host)
 }
 
 /// Emits raw bytes on `topic`. Returns subscriber count reached.
-pub fn emit_raw(topic: &str, payload: &[u8]) -> u32 {
-  host::emit(topic, payload)
+pub fn emit_raw(topic: &str, payload: &[u8]) -> Result<u32, GuestError> {
+  host::emit(topic, payload).map_err(GuestError::Host)
 }
 
 /// Registers a service RPC handler on the byte-bus via `host::provide`.

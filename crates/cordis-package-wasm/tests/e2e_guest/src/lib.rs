@@ -77,7 +77,7 @@ impl CordisPlugin for E2eGuestPlugin {
       }
       "emit_topic" => {
         let req: EmitRequest = decode(payload).map_err(|e| e.to_string())?;
-        let delivered = emit_raw(&req.topic, &req.payload);
+        let delivered = emit_raw(&req.topic, &req.payload).map_err(|e| e.to_string())?;
         encode(&delivered).map_err(|e| e.to_string())
       }
       "take_events" => {

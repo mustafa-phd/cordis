@@ -26,104 +26,17 @@ fn inv(msg: impl Into<String>) -> WasmHostError {
   WasmHostError::InvalidManifest(msg.into())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum WasmConfigFieldType {
-  #[serde(alias = "str")]
-  String,
-  #[serde(alias = "integer", alias = "i64")]
-  Int,
-  #[serde(alias = "f64")]
-  Float,
-  #[serde(alias = "num")]
-  Number,
-  #[serde(alias = "boolean")]
-  Bool,
-  #[serde(alias = "list")]
-  Array,
-  #[serde(alias = "map")]
-  Object,
-  Any,
-}
-impl WasmConfigFieldType {
-  pub fn parse(raw: &str) -> Option<Self> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-      "string" | "str" => Some(Self::String),
-      "int" | "integer" | "i64" => Some(Self::Int),
-      "float" | "f64" => Some(Self::Float),
-      "number" | "num" => Some(Self::Number),
-      "bool" | "boolean" => Some(Self::Bool),
-      "array" | "list" => Some(Self::Array),
-      "object" | "map" => Some(Self::Object),
-      "any" => Some(Self::Any),
-      _ => None,
-    }
-  }
-  pub const fn as_str(self) -> &'static str {
-    match self {
-      Self::String => "string",
-      Self::Int => "int",
-      Self::Float => "float",
-      Self::Number => "number",
-      Self::Bool => "bool",
-      Self::Array => "array",
-      Self::Object => "object",
-      Self::Any => "any",
-    }
-  }
-}
+pub use crate::wire::config::ConfigFieldType as WasmConfigFieldType;
+pub type WasmConfigFieldSchema = crate::wire::config::ConfigFieldSchema<ConfigValue>;
+pub type WasmConfigSchema = crate::wire::config::ConfigSchema<ConfigValue>;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct WasmConfigFieldSchema {
-  #[serde(rename = "type")]
-  pub field_type: WasmConfigFieldType,
-  #[serde(default)]
-  pub required: bool,
-  #[serde(default)]
-  pub secret: bool,
-  #[serde(default)]
-  pub default: Option<ConfigValue>,
-}
-impl Eq for WasmConfigFieldSchema {}
 impl WasmConfigFieldSchema {
-  pub const fn optional(field_type: WasmConfigFieldType) -> Self {
-    Self { field_type, required: false, secret: false, default: None }
-  }
-  pub const fn required(field_type: WasmConfigFieldType) -> Self {
-    Self { field_type, required: true, secret: false, default: None }
-  }
-  pub const fn with_secret(mut self, secret: bool) -> Self {
-    self.secret = secret;
-    self
-  }
-  pub fn with_default(mut self, default: ConfigValue) -> Self {
-    self.default = Some(default);
-    self
-  }
   fn has_non_null_default(&self) -> bool {
     self.default.as_ref().is_some_and(|v| !matches!(v, ConfigValue::Null))
   }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct WasmConfigSchema {
-  pub fields: HashMap<String, WasmConfigFieldSchema>,
-  pub strict: bool,
-}
-
 impl WasmConfigSchema {
-  pub fn new() -> Self {
-    Self::default()
-  }
-  pub fn with_field(mut self, name: impl Into<String>, field_type: WasmConfigFieldType, required: bool) -> Self {
-    self.fields.insert(name.into(), WasmConfigFieldSchema { field_type, required, secret: false, default: None });
-    self
-  }
-  pub fn with_strict(mut self, strict: bool) -> Self {
-    self.strict = strict;
-    self
-  }
   pub fn validate(&self) -> Result<(), WasmHostError> {
     for (field, spec) in &self.fields {
       if field.trim().is_empty() {

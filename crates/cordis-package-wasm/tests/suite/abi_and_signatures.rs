@@ -1,3 +1,5 @@
+#![cfg(feature = "host")]
+
 use cordis_integrity::{ML_DSA_65_SEED_LEN, MlDsa65Keypair, MlDsa65Signature, blake3_hash};
 use cordis_package_wasm::abi::{decode_postcard, encode_postcard};
 use cordis_package_wasm::error::WasmHostError;
@@ -410,7 +412,7 @@ mod host_abi_and_ledger {
       r#"
 (component
   (import "{host_import}" (instance $host
-    (export "emit" (func (param "topic" string) (param "payload" (list u8)) (result u32)))
+    (export "emit" (func (param "topic" string) (param "payload" (list u8)) (result (result u32 (error string)))))
     (export "subscribe" (func (param "topic" string) (result (result (error string)))))
   ))
 

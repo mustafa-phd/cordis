@@ -187,6 +187,20 @@ where
   ACTIVE_PLUGIN_STACK.scope(next, fut).await
 }
 
+fn current_active_plugin_stack() -> Option<ActivePluginStack> {
+  ACTIVE_PLUGIN_STACK.try_with(Clone::clone).ok()
+}
+
+async fn with_inherited_plugin_stack<F, T>(stack: Option<ActivePluginStack>, fut: F) -> T
+where
+  F: Future<Output = T>,
+{
+  match stack {
+    Some(stack) => ACTIVE_PLUGIN_STACK.scope(stack, fut).await,
+    None => fut.await,
+  }
+}
+
 async fn run_with_timeout<T, F: Future<Output = T>>(timeout: Option<Duration>, fut: F) -> Result<T, Duration> {
   match timeout {
     Some(dur) => tokio::time::timeout(dur, fut).await.map_err(|_| dur),
@@ -784,7 +798,7 @@ fn shared_epoch_ticker() -> &'static Arc<SharedEpochTicker> {
 }
 
 fn register_epoch_ticker(engine: &Engine, tick_epoch: Arc<AtomicU64>, interval: Duration) {
-  let interval = interval.max(Duration::from_nanos(1));
+  let interval = interval.max(Duration::from_millis(1));
   let ticker = shared_epoch_ticker();
   let mut guard = lock(&ticker.registry);
   let id = guard.next_id;
@@ -947,6 +961,7 @@ struct BuiltEngineComponents {
 }
 
 fn build_engine_components(limits: &WasmResourceLimits, log_sink: Option<&WasmLogSink>) -> Result<BuiltEngineComponents, WasmHostError> {
+  limits.validate()?;
   let mut cfg = Config::new();
   cfg
     .wasm_component_model(true)
@@ -1104,10 +1119,17 @@ impl InstanceFactory {
       self.log_sink.clone(),
     );
     let (mut store, deadline_tick) = configure_store(&self.engine, state, &self.plugin_name, &self.limits, &self.tick_epoch, Some(&self.aborted))?;
-    let bindings = self.plugin_pre.instantiate_async(&mut store).await.map_err(|e| {
-      let ex = store.data_mut().flush_stdio_and_take_stderr_excerpt();
-      contextualize_wasmtime_error(&self.plugin_name, WasmLifecycleStage::Instantiate, None, &self.limits, e, ex)
-    })?;
+    let bindings = match run_with_timeout(self.limits.max_call_duration, self.plugin_pre.instantiate_async(&mut store)).await {
+      Ok(Ok(bindings)) => bindings,
+      Ok(Err(e)) => {
+        let ex = store.data_mut().flush_stdio_and_take_stderr_excerpt();
+        return Err(contextualize_wasmtime_error(&self.plugin_name, WasmLifecycleStage::Instantiate, None, &self.limits, e, ex));
+      }
+      Err(timeout) => {
+        drop(store);
+        return Err(WasmHostError::CallTimedOut { timeout }.with_context(WasmErrorContext::new(&*self.plugin_name, WasmLifecycleStage::Instantiate).with_trap(WasmTrapKind::CallTimedOut { timeout })));
+      }
+    };
     let apply_outcome =
       run_with_timeout(self.limits.max_call_duration, with_active_plugin_fiber(self.resources.fiber_id(), bindings.cordis_plugin_guest().call_apply(&mut store, &self.config_bytes))).await;
     match apply_outcome {
@@ -1965,7 +1987,8 @@ impl WasmPluginLoader {
         }
         record_wasm_ledger_event(&ledger, if signer.is_some() { "wasm.load" } else { "wasm.load.unsigned" }, &plugin_name, digest, signer);
         let (dh, dc, dobs) = (handle.clone(), ctx.clone(), observer.clone());
-        let delivery_task = tokio::spawn(async move {
+        let delivery_stack = current_active_plugin_stack();
+        let delivery_task = tokio::spawn(with_inherited_plugin_stack(delivery_stack, async move {
           if max_instances == 1 {
             while let Some(env) = event_rx.recv().await {
               if !dh.is_alive().await {
@@ -2010,7 +2033,8 @@ impl WasmPluginLoader {
             match step {
               Step::Event(Some(env)) if dh.is_alive().await => {
                 let h = dh.clone();
-                in_flight.spawn(async move { h.call_event_with_hops(&env.topic, &env.payload, env.hops).await });
+                let inherited_stack = current_active_plugin_stack();
+                in_flight.spawn(with_inherited_plugin_stack(inherited_stack, async move { h.call_event_with_hops(&env.topic, &env.payload, env.hops).await }));
               }
               Step::Event(Some(_)) => break,
               Step::Event(None) => closed = true,
@@ -2021,7 +2045,7 @@ impl WasmPluginLoader {
               }
             }
           }
-        });
+        }));
         Ok(EffectOutput::async_disposer(move || {
           let (name, slot, ledger, pool) = (Arc::clone(&plugin_name), handle_slot.clone(), Arc::clone(&ledger), Arc::clone(&pool));
           Box::pin(async move {
@@ -2035,10 +2059,13 @@ impl WasmPluginLoader {
             let _ = delivery_task.await;
             let max_p = u32::try_from(pool.max_instances).unwrap_or(u32::MAX);
             let drained = run_with_timeout(pool.factory.limits.max_call_duration, pool.permits.acquire_many(max_p)).await.ok().and_then(Result::ok);
+            let all_drained = drained.is_some();
             pool.permits.close();
             drop(drained);
             let instances = std::mem::take(&mut *pool.lock_idle());
-            pool.factory.aborted.store(false, Ordering::Release);
+            if all_drained {
+              pool.factory.aborted.store(false, Ordering::Release);
+            }
             let futs = instances.into_iter().map(|mut live| {
               let name = Arc::clone(&name);
               async move {

@@ -145,7 +145,11 @@ fn server_response_envelope_constructors_and_wire_types_round_trip() {
   assert_eq!(decode::<u32>(&postcard.body).unwrap(), 42);
   assert!(postcard.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v == POSTCARD_CONTENT_TYPE));
 
-  let schema = ConfigSchema::new().with_field("name", ConfigFieldType::String, true).with_strict(true);
+  let mut schema = ConfigSchema::new().with_field("name", ConfigFieldType::String, true).with_strict(true);
+  schema.fields.insert(
+    String::from("token"),
+    cordis_package_sdk::ConfigFieldSchema::required(ConfigFieldType::String).with_secret(true).with_default(cordis_package_sdk::WireConfigValue::String(String::from("default-token"))),
+  );
   let schema_bytes = encode(&schema).unwrap();
   assert_eq!(decode::<ConfigSchema>(&schema_bytes).unwrap(), schema);
 
