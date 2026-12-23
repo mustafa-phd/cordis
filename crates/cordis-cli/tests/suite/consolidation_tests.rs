@@ -19,11 +19,25 @@ use crate::common::TempDir;
 
 #[test]
 fn validate_log_rotate_spec_delegates_to_rotation_policy() {
-  for valid in ["none", "daily", "DAILY", "size:1", "size:10b", "size:10kb", "size:50mb", "size:2gb", "daily-or-size:100mb"] {
-    assert!(validate_log_rotate_spec(valid).is_ok(), "expected valid spec `{valid}`");
+  for (raw, expected) in [
+    ("none", "none"),
+    ("  NONE ", "none"),
+    ("daily", "daily"),
+    ("DAILY", "daily"),
+    ("size:1", "size:1b"),
+    ("size:10b", "size:10b"),
+    ("size:10kb", "size:10kb"),
+    ("SIZE:50 MB", "size:50mb"),
+    ("size:2gb", "size:2gb"),
+    ("daily-or-size:100mb", "daily-or-size:100mb"),
+  ] {
+    let parsed = validate_log_rotate_spec(raw).unwrap_or_else(|e| panic!("expected valid spec `{raw}`: {e}"));
+    assert_eq!(parsed, expected);
+    assert_eq!(parsed, raw.parse::<cordis_logger::RotationPolicy>().unwrap().to_string());
   }
-  for invalid in ["", "hourly", "weekly", "size:", "size:0", "size:abc", "size:10k", "size:10x"] {
+  for invalid in ["", "hourly", "weekly", "size:", "size:0", "size:0mb", "daily-or-size:0", "size:abc", "size:10k", "size:10x", "size:18446744073709551615kb", "daily-or-size:20000000000gb"] {
     assert!(validate_log_rotate_spec(invalid).is_err(), "expected invalid spec `{invalid}`");
+    assert!(invalid.parse::<cordis_logger::RotationPolicy>().is_err(), "RotationPolicy must also reject `{invalid}`");
   }
 }
 

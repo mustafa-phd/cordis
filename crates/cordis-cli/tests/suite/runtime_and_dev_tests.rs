@@ -56,6 +56,119 @@ fn build_logger_applies_format_file_rotation_and_surfaces_errors() {
   let mut bad_file = base_worker_config(dir.path().join("cordis.yml"));
   bad_file.log_file = Some(dir.path().to_string_lossy().into_owned());
   assert!(build_logger(&bad_file).is_err(), "unwritable log_file must return StartupError");
+
+  // Zero log_max_files returns StartupError.
+  let mut zero_max = cfg.clone();
+  zero_max.log_max_files = Some(0);
+  assert!(build_logger(&zero_max).is_err(), "log_max_files = Some(0) must return StartupError");
+
+  // log_rotate or log_max_files without log_file returns StartupError.
+  let mut rot_no_file = base_worker_config(dir.path().join("cordis.yml"));
+  rot_no_file.log_rotate = Some("daily".into());
+  assert!(build_logger(&rot_no_file).is_err(), "log_rotate without log_file must return StartupError");
+
+  let mut max_no_file = base_worker_config(dir.path().join("cordis.yml"));
+  max_no_file.log_max_files = Some(2);
+  assert!(build_logger(&max_no_file).is_err(), "log_max_files without log_file must return StartupError");
+}
+
+#[test]
+fn build_logger_rotates_prunes_and_preserves_format_integrity() {
+  fn list_archives(dir: &std::path::Path, base_prefix: &str) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> =
+      std::fs::read_dir(dir).expect("read log dir").filter_map(Result::ok).map(|e| e.path()).filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(base_prefix))).collect();
+    out.sort();
+    out
+  }
+
+  fn decode_postcard_frames(mut raw: &[u8]) -> Vec<cordis_logger::Message> {
+    let mut out = Vec::new();
+    while !raw.is_empty() {
+      assert!(raw.len() >= 4, "truncated postcard frame header");
+      let len = u32::from_be_bytes(raw[..4].try_into().unwrap()) as usize;
+      raw = &raw[4..];
+      assert!(raw.len() >= len, "truncated postcard frame body");
+      out.push(cordis_logger::Message::from_postcard(&raw[..len]).expect("valid postcard log message"));
+      raw = &raw[len..];
+    }
+    out
+  }
+
+  // 1. Size rotation + max_files retention across Pretty, JSON, and Postcard formats.
+  for (label, fmt, policy) in [
+    ("pretty", OutputFormat::Pretty, "size:180b"),
+    ("json", OutputFormat::Json, "size:220b"),
+    ("postcard", OutputFormat::Postcard, "size:160b"),
+    ("daily-or-size", OutputFormat::Json, "daily-or-size:220b"),
+  ] {
+    let dir = TempDir::new(&format!("logger-rot-{label}"));
+    let log_name = format!("{label}.log");
+    let log_path = dir.path().join(&log_name);
+
+    let mut cfg = base_worker_config(dir.path().join("cordis.yml"));
+    cfg.log_format = Some(fmt);
+    cfg.log_file = Some(log_path.to_string_lossy().into_owned());
+    cfg.log_rotate = Some(policy.into());
+    cfg.log_max_files = Some(2);
+
+    let svc = build_logger(&cfg).unwrap_or_else(|e| panic!("build_logger ({label}) failed: {e}"));
+    let logger = svc.logger("rot");
+    for i in 0..12 {
+      logger.info(vec![LogValue::from(format!("{label}-record-{i:02}-padding-0123456789abcdefghijklmnopqrstuvwxyz"))]);
+    }
+    svc.flush();
+
+    let archives = list_archives(dir.path(), &format!("{log_name}."));
+    assert!(!archives.is_empty(), "{label}: expected rotated archive files on disk");
+    assert!(archives.len() <= 2, "{label}: archive count {} exceeded log_max_files=2: {archives:?}", archives.len());
+    assert!(log_path.is_file(), "{label}: active log file must exist");
+
+    let mut all_files = archives;
+    all_files.push(log_path);
+    let mut record_count = 0usize;
+    for path in &all_files {
+      match fmt {
+        OutputFormat::Pretty => {
+          let text = std::fs::read_to_string(path).expect("read pretty log");
+          for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            assert!(line.contains(&format!("{label}-record-")), "unexpected pretty line in {}: {line}", path.display());
+            record_count += 1;
+          }
+        }
+        OutputFormat::Json => {
+          let text = std::fs::read_to_string(path).expect("read json log");
+          for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            let val: serde_json::Value = serde_json::from_str(line).unwrap_or_else(|e| panic!("invalid JSON line in {}: {e}: {line}", path.display()));
+            assert!(val.is_object(), "expected JSON object record");
+            record_count += 1;
+          }
+        }
+        OutputFormat::Postcard => {
+          let bytes = std::fs::read(path).expect("read postcard log");
+          let frames = decode_postcard_frames(&bytes);
+          assert!(!frames.is_empty(), "expected non-empty postcard frames in {}", path.display());
+          record_count += frames.len();
+        }
+      }
+    }
+    assert!(record_count >= 3, "{label}: expected retained records across archives and active file, got {record_count}");
+  }
+
+  // 2. Daily rotation policy is accepted and writes cleanly to active file within the same UTC day.
+  let daily_dir = TempDir::new("logger-rot-daily");
+  let daily_path = daily_dir.path().join("daily.log");
+  let mut daily_cfg = base_worker_config(daily_dir.path().join("cordis.yml"));
+  daily_cfg.log_format = Some(OutputFormat::Json);
+  daily_cfg.log_file = Some(daily_path.to_string_lossy().into_owned());
+  daily_cfg.log_rotate = Some("daily".into());
+  daily_cfg.log_max_files = Some(5);
+
+  let svc = build_logger(&daily_cfg).expect("build_logger with daily policy");
+  svc.logger("daily").info(vec![LogValue::from("daily-policy-entry")]);
+  svc.flush();
+  let daily_text = std::fs::read_to_string(&daily_path).expect("read daily log");
+  assert!(daily_text.contains("daily-policy-entry"));
+  assert!(list_archives(daily_dir.path(), "daily.log.").is_empty(), "same-day writes should not rotate under daily policy");
 }
 
 #[cfg(feature = "hmr")]

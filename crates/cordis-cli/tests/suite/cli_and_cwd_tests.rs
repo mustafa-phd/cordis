@@ -183,3 +183,28 @@ fn parse_args_build_supports_repeatable_plugin_filter_and_json_flag() {
   assert!(help.contains("--plugin"), "build help must document --plugin:\n{help}");
   assert!(help.contains("--json"), "build help must document --json:\n{help}");
 }
+
+#[test]
+fn parse_args_validates_log_rotation_and_max_files_flags() {
+  for (subcmd, spec, expected) in [("run", "none", "none"), ("run", "DAILY", "daily"), ("start", "size:10mb", "size:10mb"), ("run", "daily-or-size:64kb", "daily-or-size:64kb")] {
+    match parse_args(&sv(&[subcmd, "--log-file", "app.log", "--log-rotate", spec, "--log-max-files", "4"]), WorkerConfig::default()).expect("valid log rotation flags") {
+      CliAction::Run(o) => {
+        assert_eq!(o.config.log_file.as_deref(), Some("app.log"));
+        assert_eq!(o.config.log_rotate.as_deref(), Some(expected));
+        assert_eq!(o.config.log_max_files, Some(4));
+      }
+      other => panic!("expected CliAction::Run, got {other:?}"),
+    }
+  }
+
+  // Invalid rotation spec and zero max-files fail fast.
+  assert!(matches!(parse_args(&sv(&["run", "--log-file", "app.log", "--log-rotate", "hourly"]), WorkerConfig::default()), Err(CliError::Syntax(_))));
+  assert!(matches!(parse_args(&sv(&["run", "--log-file", "app.log", "--log-rotate", "size:0"]), WorkerConfig::default()), Err(CliError::Syntax(_))));
+  assert!(matches!(parse_args(&sv(&["run", "--log-file", "app.log", "--log-max-files", "0"]), WorkerConfig::default()), Err(CliError::Syntax(_))));
+
+  // Setting --log-rotate or --log-max-files without --log-file fails fast.
+  for args in [&["run", "--log-rotate", "daily"][..], &["start", "--log-rotate", "size:1mb"][..], &["run", "--log-max-files", "5"][..], &["run", "--log-file", "   ", "--log-rotate", "daily"][..]] {
+    let err = parse_args(&sv(args), WorkerConfig::default()).expect_err("rotation flags without --log-file must fail");
+    assert!(err.to_string().contains("--log-file"), "error should mention --log-file for {args:?}, got: {err}");
+  }
+}

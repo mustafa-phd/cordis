@@ -666,6 +666,9 @@ mod runtime_actions {
     if let Some(mf) = p.opt("log-max-files") {
       c.log_max_files = Some(posint(cmd, "log-max-files", mf)?);
     }
+    if c.log_file.as_deref().is_none_or(|f| f.trim().is_empty()) && (c.log_rotate.is_some() || c.log_max_files.is_some()) {
+      return Err(syn(cmd, "`--log-rotate` and `--log-max-files` require `--log-file`"));
+    }
     if let Some(lo) = p.opt("ledger-out") {
       let trimmed = lo.trim();
       if trimmed.is_empty() {

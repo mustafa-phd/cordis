@@ -461,31 +461,7 @@ pub fn validate_wasm_plugin_path(path: &str) -> Result<(), PluginPolicyError> {
 }
 
 pub fn validate_log_rotate_spec(raw: &str) -> Result<String, String> {
-  let t = raw.trim().to_ascii_lowercase();
-  match t.as_str() {
-    "none" | "daily" => Ok(t),
-    _ => {
-      let Some((pfx, rest)) = t.split_once(':') else {
-        return Err(format!("invalid log rotation policy \"{raw}\""));
-      };
-      if !matches!(pfx, "size" | "daily-or-size") {
-        return Err(format!("invalid log rotation policy \"{raw}\""));
-      }
-      let s = rest.trim();
-      let split = s.bytes().position(|b| !b.is_ascii_digit()).unwrap_or(s.len());
-      let (num, unit) = (&s[..split], s[split..].trim());
-      let n: u64 = num.parse().map_err(|_| format!("invalid log rotation policy \"{raw}\""))?;
-      let cu = match unit {
-        "" | "b" => "b",
-        "kb" | "mb" | "gb" => unit,
-        _ => return Err(format!("invalid log rotation policy \"{raw}\"")),
-      };
-      if n == 0 {
-        return Err(format!("invalid log rotation policy \"{raw}\""));
-      }
-      Ok(format!("{pfx}:{num}{cu}"))
-    }
-  }
+  raw.parse::<cordis_logger::RotationPolicy>().map(|p| p.to_string())
 }
 
 fn walk_config_objects_inner<'a, E>(
