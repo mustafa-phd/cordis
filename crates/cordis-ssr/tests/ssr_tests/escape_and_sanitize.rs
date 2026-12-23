@@ -754,3 +754,62 @@ async fn suspense_template_resumes_split_comments_raw_text_scripts_and_fails_clo
   assert!(slot_template_body(&chunk).ends_with("area>&lt;/template>"));
   assert!(start.elapsed() < std::time::Duration::from_secs(2), "adversarial split raw chunks took {:?}", start.elapsed());
 }
+
+#[test]
+fn scan_close_tag_exact_and_status_variants() {
+  // Exact-case matches (plain, whitespace, slash, attributes)
+  assert_eq!(scan_close_tag_exact("</Header>rest", "Header"), Some(9));
+  assert_eq!(scan_close_tag_exact("</Header \t>rest", "Header"), Some(11));
+  assert_eq!(scan_close_tag_exact("</Header/>rest", "Header"), Some(10));
+  assert_eq!(scan_close_tag_exact("</Header/x>rest", "Header"), Some(11));
+  assert_eq!(scan_close_tag_exact("</Header a=\">\">rest", "Header"), Some(15));
+
+  // Case mismatches and prefix mismatches are rejected
+  assert_eq!(scan_close_tag_exact("</header>rest", "Header"), None);
+  assert_eq!(scan_close_tag_exact("</HEADER>rest", "Header"), None);
+  assert_eq!(scan_close_tag_exact("</HeAdEr>rest", "Header"), None);
+  assert_eq!(scan_close_tag_exact("</HeaderExtra>rest", "Header"), None);
+  assert_eq!(scan_close_tag_exact("</Header-1>rest", "Header"), None);
+  assert_eq!(scan_close_tag_exact("</ Header>rest", "Header"), None);
+  assert_eq!(scan_close_tag_exact("<Header>rest", "Header"), None);
+
+  // Case-insensitive status variant: Matched, NoMatch, NoGt
+  assert_eq!(scan_close_tag_status("</DIV>rest", "div"), CloseTagScan::Matched(6));
+  assert_eq!(scan_close_tag_status("</div \t>rest", "div"), CloseTagScan::Matched(8));
+  assert_eq!(scan_close_tag_status("</divx>rest", "div"), CloseTagScan::NoMatch);
+  assert_eq!(scan_close_tag_status("</span >rest", "div"), CloseTagScan::NoMatch);
+  assert_eq!(scan_close_tag_status("</div", "div"), CloseTagScan::NoMatch);
+  assert_eq!(scan_close_tag_status("</div  unclosed", "div"), CloseTagScan::NoGt);
+  assert_eq!(scan_close_tag_status("</DIV/unclosed", "div"), CloseTagScan::NoGt);
+  assert_eq!(scan_close_tag_status("</div a=\">unclosed", "div"), CloseTagScan::NoGt);
+
+  // Exact-case status variant: Matched, NoMatch, NoGt
+  assert_eq!(scan_close_tag_exact_status("</Card>rest", "Card"), CloseTagScan::Matched(7));
+  assert_eq!(scan_close_tag_exact_status("</Card \n>rest", "Card"), CloseTagScan::Matched(9));
+  assert_eq!(scan_close_tag_exact_status("</card>rest", "Card"), CloseTagScan::NoMatch);
+  assert_eq!(scan_close_tag_exact_status("</card  unclosed", "Card"), CloseTagScan::NoMatch);
+  assert_eq!(scan_close_tag_exact_status("</CardExtra>", "Card"), CloseTagScan::NoMatch);
+  assert_eq!(scan_close_tag_exact_status("</Card", "Card"), CloseTagScan::NoMatch);
+  assert_eq!(scan_close_tag_exact_status("</Card  unclosed", "Card"), CloseTagScan::NoGt);
+  assert_eq!(scan_close_tag_exact_status("</Card/unclosed", "Card"), CloseTagScan::NoGt);
+  assert_eq!(scan_close_tag_exact_status("</Card a=\">unclosed", "Card"), CloseTagScan::NoGt);
+}
+
+#[test]
+fn decode_entities_handles_named_numeric_utf8_and_zero_alloc() {
+  // Zero-alloc fast path when no `&` is present
+  assert_borrowed_eq(decode_entities("plain text / café 🚀"), "plain text / café 🚀", "decode_entities plain");
+
+  // All 10 named entities (including newly added colon, tab, newline, sol, bsol)
+  assert_eq!(decode_entities("&amp;&lt;&gt;&quot;&apos;&colon;&tab;&newline;&sol;&bsol;").as_ref(), "&<>\"':\t\n/\\");
+  assert_eq!(decode_entities("&AMP;&LT;&GT;&QUOT;&APOS;&COLON;&TAB;&NewLine;&SOL;&BSOL;").as_ref(), "&<>\"':\t\n/\\");
+
+  // Numeric decimal and hex character references (with and without trailing semicolon)
+  assert_eq!(decode_entities("java&#115;cript&#58;&#x61;lert&#X28;1&#41;").as_ref(), "javascript:alert(1)");
+  assert_eq!(decode_entities("&#0;&#x110000;&#xD800;").as_ref(), "\u{FFFD}\u{FFFD}\u{FFFD}");
+  assert_eq!(decode_entities("a&#58b").as_ref(), "a:b");
+
+  // Unknown, bare, and multi-byte UTF-8 inputs around the 8-byte scan window
+  assert_eq!(decode_entities("&unknown;&&colon&#;").as_ref(), "&unknown;&&colon&#;");
+  assert_eq!(decode_entities("&ééé;&日本語;&🚀colon;&colon;").as_ref(), "&ééé;&日本語;&🚀colon;:");
+}

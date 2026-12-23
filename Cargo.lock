@@ -603,6 +603,7 @@ dependencies = [
  "cordis-integrity",
  "cordis-package-wasm",
  "futures-util",
+ "getrandom 0.4.4",
  "memchr",
  "postcard",
  "serde",
@@ -621,6 +622,7 @@ dependencies = [
  "futures-util",
  "postcard",
  "serde",
+ "serde_json",
  "tokio",
  "url",
 ]

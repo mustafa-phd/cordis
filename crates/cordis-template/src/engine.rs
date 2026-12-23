@@ -14,9 +14,9 @@ use std::task::{Context, Poll};
 use cordis_integrity::codec::encode_postcard;
 use cordis_integrity::{Blake3Hash, Blake3Hasher};
 use cordis_ssr::{
-  Html, HtmlStream, PageInfo, RenderHead, RenderOptions, SsrError, find_raw_tag_close, fragment, h, is_event_handler_attr, is_srcdoc_attr, is_srcset_attr, is_url_attr, is_void_tag, raw,
-  render_stream_with_options, render_to_string_with_options, sanitize_srcset_attr, sanitize_url_attr, scan_close_tag, scan_html_attr, scan_markup_decl, scan_tag_open, try_suspense_with_fallback,
-  write_escaped_attr, write_escaped_text,
+  CloseTagScan, Html, HtmlStream, PageInfo, RenderHead, RenderOptions, SsrError, decode_entities, find_raw_tag_close, fragment, h, is_event_handler_attr, is_srcdoc_attr, is_srcset_attr, is_url_attr,
+  is_void_tag, raw, render_stream_with_options, render_to_string_with_options, sanitize_srcset_attr, sanitize_url_attr, scan_close_tag, scan_close_tag_exact, scan_close_tag_exact_status,
+  scan_close_tag_status, scan_html_attr, scan_markup_decl, scan_tag_open, try_suspense_with_fallback, write_escaped_attr, write_escaped_text,
 };
 use futures_util::{future::BoxFuture, stream::Stream};
 use serde::{Deserialize, Serialize};
@@ -1212,9 +1212,17 @@ impl<'a> Scanner<'a> {
           }
         }
         b'<' => {
-          if let Some(ct) = close_tag
-            && let Some(clen) = scan_close_tag(rest, ct)
+          let close_scan = if let Some(ct) = close_tag
+            && !self.eof_no_gt
           {
+            if named_slots.is_some() { scan_close_tag_exact_status(rest, ct) } else { scan_close_tag_status(rest, ct) }
+          } else {
+            CloseTagScan::NoMatch
+          };
+          if close_scan == CloseTagScan::NoGt {
+            self.eof_no_gt = true;
+          }
+          if let CloseTagScan::Matched(clen) = close_scan {
             if same_tag_depth == 0 {
               break;
             }
@@ -1698,7 +1706,7 @@ impl<'a> Scanner<'a> {
       BTreeMap::new()
     } else {
       let s = self.dive(open, |sc| sc.scan_component_slots(name))?;
-      self.i += scan_close_tag(self.rest(), name).ok_or_else(|| TemplateError::parse(format!("missing `</{name}>`"), self.sp(open)))?;
+      self.i += scan_close_tag_exact(self.rest(), name).ok_or_else(|| TemplateError::parse(format!("missing `</{name}>`"), self.sp(open)))?;
       s
     };
     Ok(Some((IrOp::ComponentCall { name: name.to_owned(), props, slots }, routed_slot)))
@@ -1723,48 +1731,11 @@ fn is_stop_kw(rest: &str, stop_kws: &[&str]) -> bool {
   !stop_kws.is_empty() && rest.starts_with('{') && !rest.starts_with("{{") && stop_kws.iter().any(|kw| strip_kw(rest[1..].trim_start(), kw).is_some())
 }
 
-fn decode_html_entities(s: &str) -> Cow<'_, str> {
-  const NAMED: [(&str, char); 10] = [("amp", '&'), ("lt", '<'), ("gt", '>'), ("quot", '"'), ("apos", '\''), ("colon", ':'), ("tab", '\t'), ("newline", '\n'), ("sol", '/'), ("bsol", '\\')];
-  let Some(first) = s.find('&') else {
-    return Cow::Borrowed(s);
-  };
-  let (mut out, mut r) = (String::with_capacity(s.len()), s);
-  let mut next = first;
-  loop {
-    out.push_str(&r[..next]);
-    r = &r[next + 1..];
-    if let Some(n) = r.strip_prefix('#') {
-      let (rad, d) = n.strip_prefix(['x', 'X']).map_or((10, n), |h| (16, h));
-      let k = d.bytes().take_while(|b| b.is_ascii_digit() || (rad == 16 && b.is_ascii_hexdigit())).count();
-      if k > 0 {
-        let cp = u32::from_str_radix(&d[..k], rad).ok().filter(|&v| v > 0);
-        out.push(cp.and_then(char::from_u32).unwrap_or('\u{FFFD}'));
-        r = d[k..].strip_prefix(';').unwrap_or(&d[k..]);
-      } else {
-        out.push('&');
-      }
-    } else if let Some(e) = r.as_bytes()[..r.len().min(8)].iter().position(|&b| b == b';')
-      && let Some(c) = NAMED.iter().find_map(|&(k, v)| r[..e].eq_ignore_ascii_case(k).then_some(v))
-    {
-      out.push(c);
-      r = &r[e + 1..];
-    } else {
-      out.push('&');
-    }
-    let Some(i) = r.find('&') else {
-      break;
-    };
-    next = i;
-  }
-  out.push_str(r);
-  Cow::Owned(out)
-}
-
 fn decode_sanitized_static_parts(ops: &mut [IrOp]) {
   for op in ops {
     match op {
       IrOp::StaticHtml(s) => {
-        if let Cow::Owned(decoded) = decode_html_entities(s) {
+        if let Cow::Owned(decoded) = decode_entities(s) {
           *s = decoded;
         }
       }
