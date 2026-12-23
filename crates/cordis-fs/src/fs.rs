@@ -542,6 +542,52 @@ impl Fs {
     self.check_policy(&res.url, FsPermissionSet::READ, "resolve_and_stat")?;
     Ok(res)
   }
+  pub async fn resolve_and_stat_batch(&self, urls: &[Url], opts: StatOptions) -> FsResult<Vec<FsResult<ResolveAndStatResult>>> {
+    if urls.is_empty() {
+      return Ok(Vec::new());
+    }
+    let mut routed = Vec::with_capacity(urls.len());
+    for u in urls {
+      assert_location(u)?;
+      self.check_policy(u, FsPermissionSet::READ, "resolve_and_stat_batch")?;
+      let m = self.route(u)?;
+      m.require_op(|o| o.stat, "resolve_and_stat_batch", u)?;
+      let root = conf_root(self.policy.as_deref(), u, FsPermissionSet::READ);
+      routed.push((m, root));
+    }
+    let mut out = Vec::with_capacity(urls.len());
+    let mut start = 0;
+    while start < urls.len() {
+      let (ref m, ref root) = routed[start];
+      let mut end = start + 1;
+      while end < urls.len() && routed[end].0.id == m.id && routed[end].1 == *root {
+        end += 1;
+      }
+      let slice = &urls[start..end];
+      let batch = with_conf(s_conf(root.clone()), m.provider.resolve_and_stat_batch(slice, opts)).await;
+      let short = batch.len() < slice.len();
+      for (u, res) in slice.iter().zip(batch) {
+        let checked = match res {
+          Ok(r) => self.check_policy(&r.url, FsPermissionSet::READ, "resolve_and_stat_batch").map(|()| r),
+          Err(err) => {
+            if let (Some(pol), Some(eu)) = (&self.policy, &err.url)
+              && !pol.permits(eu, FsPermissionSet::READ)
+            {
+              Err(FsError::intercept_denied(Some(u.clone()), "policy denied resolve_and_stat_batch()"))
+            } else {
+              Err(err)
+            }
+          }
+        };
+        out.push(checked);
+      }
+      if short {
+        break;
+      }
+      start = end;
+    }
+    Ok(out)
+  }
   fn open_read(&self, url: &Url, range: Option<(Option<i64>, Option<i64>)>, if_match: Option<String>) -> FsResult<impl Future<Output = FsResult<ReadResult>> + Send + 'static> {
     self.check_policy(url, FsPermissionSet::READ, "read")?;
     let mount = self.route(url)?;

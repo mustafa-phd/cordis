@@ -367,3 +367,115 @@ async fn static_files_cached_root_policy_precompressed_redirects_spa_and_symlink
 
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn static_files_uses_single_resolve_and_stat_batch_per_request() {
+  use cordis_fs::{BoxFuture, Capabilities, FsProvider, FsResult, ReadOptions, ReadResult, RealpathResult, ResolveAndStatResult, StatOptions, Stats, SupportedOps};
+  use cordis_server::middleware::static_files::{self, StaticConfig};
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  use url::Url;
+
+  struct BatchCountingLocalFs {
+    inner: cordis_fs::LocalFs,
+    batch_calls: Arc<AtomicUsize>,
+    single_calls: Arc<AtomicUsize>,
+  }
+
+  impl FsProvider for BatchCountingLocalFs {
+    fn capabilities(&self) -> Capabilities {
+      self.inner.capabilities()
+    }
+    fn supported_ops(&self) -> SupportedOps {
+      self.inner.supported_ops()
+    }
+    fn read(&self, url: Url, opts: ReadOptions) -> BoxFuture<'_, FsResult<ReadResult>> {
+      self.inner.read(url, opts)
+    }
+    fn stat(&self, url: Url, follow: bool) -> BoxFuture<'_, FsResult<Stats>> {
+      self.inner.stat(url, follow)
+    }
+    fn realpath(&self, url: Url) -> BoxFuture<'_, FsResult<RealpathResult>> {
+      self.inner.realpath(url)
+    }
+    fn resolve_and_stat(&self, url: Url, follow: bool) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
+      self.single_calls.fetch_add(1, Ordering::Relaxed);
+      self.inner.resolve_and_stat(url, follow)
+    }
+    fn resolve_and_stat_batch(&self, urls: &[Url], opts: StatOptions) -> BoxFuture<'_, Vec<FsResult<ResolveAndStatResult>>> {
+      self.batch_calls.fetch_add(1, Ordering::Relaxed);
+      self.inner.resolve_and_stat_batch(urls, opts)
+    }
+  }
+
+  let tmp = TempDirGuard::new("cordis-static-batch-count");
+  let base = tmp.path();
+  let root = base.join("root");
+  let docs = root.join("docs");
+  let outside_file = base.join("outside.txt");
+  std::fs::create_dir_all(&docs).unwrap();
+  std::fs::write(&outside_file, b"OUTSIDE").unwrap();
+  std::fs::write(root.join("index.html"), b"<h1>spa</h1>").unwrap();
+  std::fs::write(root.join("index.html.br"), b"BR_SPA").unwrap();
+  std::fs::write(root.join("app.js"), b"console.log('raw');").unwrap();
+  std::fs::write(root.join("app.js.br"), b"BR_JS").unwrap();
+  std::fs::write(root.join("about.html"), b"<h1>about</h1>").unwrap();
+  std::fs::write(docs.join("index.html"), b"<h1>docs</h1>").unwrap();
+  std::fs::write(docs.join("index.html.br"), b"BR_DOCS").unwrap();
+
+  #[cfg(unix)]
+  std::os::unix::fs::symlink(&outside_file, root.join("escape.txt")).unwrap();
+
+  let batch_calls = Arc::new(AtomicUsize::new(0));
+  let single_calls = Arc::new(AtomicUsize::new(0));
+
+  let ctx = Context::new();
+  let fs = cordis_fs::Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(BatchCountingLocalFs { inner: cordis_fs::LocalFs::new(), batch_calls: Arc::clone(&batch_calls), single_calls: Arc::clone(&single_calls) })).unwrap();
+  ctx.provide(Arc::new(fs)).unwrap();
+
+  let server = start_server(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).await;
+  static_files::register(
+    &ctx,
+    StaticConfig {
+      root: root.to_string_lossy().into_owned(),
+      precompressed: true,
+      redirect: true,
+      extensions: vec!["html".into()],
+      spa_fallback: Some("index.html".into()),
+      fallthrough: false,
+      ..StaticConfig::default()
+    },
+  )
+  .unwrap();
+
+  let cases: &[(&str, &str, u16, &[u8])] = &[
+    ("/app.js", "identity", 200, b"console.log('raw');"),
+    ("/app.js", "br, gzip", 200, b"BR_JS"),
+    ("/docs", "br", 301, b""),
+    ("/docs/", "br", 200, b"BR_DOCS"),
+    ("/about", "identity", 200, b"<h1>about</h1>"),
+    ("/dashboard/deep/route", "br", 200, b"BR_SPA"),
+  ];
+
+  for (path, ae, expected_status, expected_body) in cases {
+    batch_calls.store(0, Ordering::Relaxed);
+    let resp = send(&server, TestRequest::get(*path).header("accept-encoding", *ae)).await;
+    assert_eq!(resp.status, *expected_status, "path {path}");
+    if *expected_status == 200 {
+      assert_eq!(resp.body(), *expected_body, "path {path}");
+    }
+    assert_eq!(batch_calls.load(Ordering::Relaxed), 1, "path {path} must dispatch exactly one resolve_and_stat_batch call");
+    assert_eq!(single_calls.load(Ordering::Relaxed), 0, "path {path} must not fall back to sequential resolve_and_stat");
+  }
+
+  #[cfg(unix)]
+  {
+    batch_calls.store(0, Ordering::Relaxed);
+    let resp = send(&server, TestRequest::get("/escape.txt").header("accept-encoding", "br")).await;
+    assert_eq!(resp.status, 403);
+    assert_eq!(batch_calls.load(Ordering::Relaxed), 1, "security rejection must use one batch call");
+    assert_eq!(single_calls.load(Ordering::Relaxed), 0);
+  }
+
+  ctx.fiber().dispose().await.unwrap();
+}

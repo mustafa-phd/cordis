@@ -530,12 +530,12 @@ pub mod write {
 
 pub mod provider {
   use crate::{
-    entry::{DirEntry, ReadOptions, RealpathResult, ResolveAndStatResult, Stats, TransferOptions, WriteResult},
+    entry::{DirEntry, ReadOptions, RealpathResult, ResolveAndStatResult, StatOptions, Stats, TransferOptions, WriteResult},
     error::{FsError, FsResult},
     path::{append_encoded_segments, is_trailing_dir, split_parent_leaf},
     watcher::{WatchDisposer, Watcher},
   };
-  use futures_util::{Stream, StreamExt, stream};
+  use futures_util::{Stream, StreamExt, future::join_all, stream};
   use serde::{Deserialize, Serialize};
   use std::{future::Future, pin::Pin, sync::Arc};
   use url::Url;
@@ -549,11 +549,18 @@ pub mod provider {
     if b.is_empty() { empty_stream() } else { Box::pin(stream::once(async move { Ok(b) })) }
   }
   pub async fn collect_stream(mut s: ByteStream) -> FsResult<Vec<u8>> {
-    let mut out = Vec::new();
+    let mut out: Option<Vec<u8>> = None;
     while let Some(c) = s.next().await {
-      out.extend_from_slice(&c?);
+      let chunk = c?;
+      if chunk.is_empty() {
+        continue;
+      }
+      match &mut out {
+        None => out = Some(chunk),
+        Some(buf) => buf.extend_from_slice(&chunk),
+      }
     }
-    Ok(out)
+    Ok(out.unwrap_or_default())
   }
   pub struct ReadResult {
     pub stream: ByteStream,
@@ -645,6 +652,10 @@ pub mod provider {
         };
         Ok(ResolveAndStatResult { stats: self.stat(canonical.clone(), follow).await?, url: canonical })
       })
+    }
+    fn resolve_and_stat_batch(&self, urls: &[Url], opts: StatOptions) -> BoxFuture<'_, Vec<FsResult<ResolveAndStatResult>>> {
+      let urls = urls.to_vec();
+      Box::pin(async move { join_all(urls.into_iter().map(|u| self.resolve_and_stat(u, opts.follow))).await })
     }
     fn watch(&self, w: Arc<Watcher>) -> FsResult<WatchDisposer> {
       Err(FsError::not_supported(Some(w.url().clone()), "provider does not support watch()"))

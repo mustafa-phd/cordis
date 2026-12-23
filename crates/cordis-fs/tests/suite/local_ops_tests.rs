@@ -301,3 +301,146 @@ async fn mkdir_recursive_under_missing_writable_policy_root_and_non_recursive_no
     assert!(race_root.join(format!("branch_{i}")).join("leaf").is_dir());
   }
 }
+
+#[tokio::test]
+async fn local_read_bounds_buffer_to_file_len_and_handles_empty_eof_and_if_match() {
+  let dir = TempDir::new("ops-unit-bounded-read");
+  let fs = LocalFs::new();
+
+  // 1. Small unbounded read allocates exact remaining size (not 256 KiB).
+  let small_path = dir.path().join("tiny.txt");
+  let small_data = b"hello bounded read";
+  std::fs::write(&small_path, small_data).unwrap();
+  let small_url = Url::from_file_path(&small_path).unwrap();
+
+  let res = fs.read(small_url.clone(), ReadOptions::default()).await.unwrap();
+  let ver = res.version.clone().expect("small file version");
+  let chunks: Vec<Vec<u8>> = res.stream.map(|r| r.unwrap()).collect().await;
+  assert_eq!(chunks.len(), 1);
+  assert_eq!(chunks[0], small_data);
+  assert_eq!(chunks[0].capacity(), small_data.len(), "small unbounded read must size buffer to meta.len(), not 256 KiB");
+
+  // 2. Empty file returns empty stream with version populated.
+  let empty_path = dir.path().join("empty.txt");
+  std::fs::write(&empty_path, b"").unwrap();
+  let empty_url = Url::from_file_path(&empty_path).unwrap();
+  let res = fs.read(empty_url, ReadOptions::default()).await.unwrap();
+  assert!(res.version.is_some());
+  let chunks: Vec<Vec<u8>> = res.stream.map(|r| r.unwrap()).collect().await;
+  assert!(chunks.is_empty());
+
+  // 3. Ranged read with end past EOF clamps to meta.len() and allocates exact remaining size.
+  let res = fs.read(small_url.clone(), ReadOptions { start: Some(6), end: Some(10_000), if_match: None }).await.unwrap();
+  let chunks: Vec<Vec<u8>> = res.stream.map(|r| r.unwrap()).collect().await;
+  assert_eq!(chunks.len(), 1);
+  assert_eq!(chunks[0], &small_data[6..]);
+  assert_eq!(chunks[0].capacity(), small_data.len() - 6);
+
+  // 4. Ranged read with start >= meta.len() returns empty stream with version.
+  let res = fs.read(small_url.clone(), ReadOptions { start: Some(100), end: Some(200), if_match: None }).await.unwrap();
+  assert_eq!(res.version.as_deref(), Some(ver.as_str()));
+  let chunks: Vec<Vec<u8>> = res.stream.map(|r| r.unwrap()).collect().await;
+  assert!(chunks.is_empty());
+
+  // 5. Conditional if_match succeeds on matching version and fails on mismatch.
+  let res = fs.read(small_url.clone(), ReadOptions { start: None, end: None, if_match: Some(ver) }).await.unwrap();
+  let data = cordis_fs::collect_stream(res.stream).await.unwrap();
+  assert_eq!(data, small_data);
+
+  let err = fs.read(small_url, ReadOptions { start: None, end: None, if_match: Some("stale-version".into()) }).await.err().expect("expected VersionMismatch");
+  assert_eq!(err.code, FsErrorCode::VersionMismatch);
+}
+
+#[tokio::test]
+async fn resolve_and_stat_batch_local_and_custom_provider_with_policy() {
+  use cordis_fs::{BoxFuture, Fs, FsError, FsIntercept, FsPermissionSet, FsResult, ResolveAndStatResult, StatOptions, Stats, SupportedOps};
+  use std::collections::HashMap;
+  use std::sync::Arc;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  let dir = TempDir::new("ops-unit-batch-stat");
+  let base = std::fs::canonicalize(dir.path()).unwrap();
+  let root = base.join("root");
+  let docs = root.join("docs");
+  let outside = base.join("outside.txt");
+  std::fs::create_dir_all(&docs).unwrap();
+  std::fs::write(&outside, b"secret").unwrap();
+  std::fs::write(root.join("app.js"), b"console.log(1);").unwrap();
+  std::fs::write(docs.join("index.html"), b"<h1>docs</h1>").unwrap();
+
+  #[cfg(unix)]
+  std::os::unix::fs::symlink(&outside, root.join("escape.txt")).unwrap();
+
+  let root_url = Url::from_directory_path(&root).unwrap();
+  let base_fs = Fs::new();
+  let _g = base_fs.mount("file:", Arc::new(LocalFs::new())).unwrap();
+  let confined = base_fs.with_intercept(FsIntercept::allow(root_url.as_str(), FsPermissionSet::READ)).unwrap();
+
+  // 1. LocalFs batch short-circuits on first file match in order.
+  let missing = Url::from_file_path(root.join("missing.br")).unwrap();
+  let app = Url::from_file_path(root.join("app.js")).unwrap();
+  let docs_idx = Url::from_file_path(docs.join("index.html")).unwrap();
+  let res = confined.resolve_and_stat_batch(&[missing.clone(), app.clone(), docs_idx.clone()], StatOptions::default()).await.unwrap();
+  assert_eq!(res.len(), 2, "LocalFs batch should stop at first file match");
+  assert_eq!(res[0].as_ref().unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(res[1].as_ref().unwrap().stats.entry_type, EntryType::File);
+
+  // 2. LocalFs batch continues past Directory so index candidate resolves in the same batch.
+  let docs_url = Url::from_file_path(&docs).unwrap();
+  let res = confined.resolve_and_stat_batch(&[docs_url, docs_idx.clone()], StatOptions::default()).await.unwrap();
+  assert_eq!(res.len(), 2);
+  assert_eq!(res[0].as_ref().unwrap().stats.entry_type, EntryType::Directory);
+  assert_eq!(res[1].as_ref().unwrap().stats.entry_type, EntryType::File);
+
+  // 3. Pre-dispatch policy check rejects out-of-policy candidate URL immediately.
+  let outside_url = Url::from_file_path(&outside).unwrap();
+  let err = confined.resolve_and_stat_batch(&[app.clone(), outside_url], StatOptions::default()).await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::InterceptDenied);
+
+  // 4. Symlink escape stops batch immediately with InterceptDenied.
+  #[cfg(unix)]
+  {
+    let escape_url = Url::from_file_path(root.join("escape.txt")).unwrap();
+    let res = confined.resolve_and_stat_batch(&[missing.clone(), escape_url, app.clone()], StatOptions::default()).await.unwrap();
+    assert_eq!(res.len(), 2, "LocalFs batch should stop on security error");
+    assert_eq!(res[0].as_ref().unwrap_err().code, FsErrorCode::NotFound);
+    assert_eq!(res[1].as_ref().unwrap_err().code, FsErrorCode::InterceptDenied);
+  }
+
+  // 5. Custom/remote provider uses default concurrent join_all and enforces post-dispatch policy.
+  struct RemoteStub {
+    entries: HashMap<Url, ResolveAndStatResult>,
+    calls: Arc<AtomicUsize>,
+  }
+  impl FsProvider for RemoteStub {
+    fn supported_ops(&self) -> SupportedOps {
+      SupportedOps { stat: true, ..SupportedOps::default() }
+    }
+    fn resolve_and_stat(&self, url: Url, _follow: bool) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
+      self.calls.fetch_add(1, Ordering::Relaxed);
+      let found = self.entries.get(&url).cloned();
+      Box::pin(async move { found.ok_or_else(|| FsError::new(FsErrorCode::NotFound, Some(url), "not found")) })
+    }
+  }
+
+  let rem_a = Url::parse("remote://bucket/pub/a.txt").unwrap();
+  let rem_b = Url::parse("remote://bucket/pub/b.txt").unwrap();
+  let rem_esc = Url::parse("remote://bucket/pub/link.txt").unwrap();
+  let rem_secret = Url::parse("remote://bucket/private/secret.txt").unwrap();
+  let file_stats = Stats { entry_type: EntryType::File, size: 5, mtime_ms: 0, mode: None, ino: None, dev: None, version: None };
+  let mut entries = HashMap::new();
+  entries.insert(rem_b.clone(), ResolveAndStatResult { url: rem_b.clone(), stats: file_stats.clone() });
+  entries.insert(rem_esc.clone(), ResolveAndStatResult { url: rem_secret, stats: file_stats });
+
+  let calls = Arc::new(AtomicUsize::new(0));
+  let remote_fs = Fs::new();
+  let _rg = remote_fs.mount("remote:", Arc::new(RemoteStub { entries, calls: Arc::clone(&calls) })).unwrap();
+  let remote_confined = remote_fs.with_intercept(FsIntercept::allow("remote://bucket/pub/", FsPermissionSet::READ)).unwrap();
+
+  let batch = remote_confined.resolve_and_stat_batch(&[rem_a, rem_b.clone(), rem_esc], StatOptions::default()).await.unwrap();
+  assert_eq!(calls.load(Ordering::Relaxed), 3);
+  assert_eq!(batch.len(), 3);
+  assert_eq!(batch[0].as_ref().unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(batch[1].as_ref().unwrap().url, rem_b);
+  assert_eq!(batch[2].as_ref().unwrap_err().code, FsErrorCode::InterceptDenied, "canonical URL outside policy must be denied");
+}

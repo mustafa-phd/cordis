@@ -683,29 +683,28 @@ mod imp {
         assert_file(t, &url)?;
         let (start, end, root, u, im) = (opts.start.unwrap_or(0).max(0) as u64, opts.end.map(|e| e.max(0) as u64), current_local_confinement().primary, url.clone(), opts.if_match);
         let (sf, meta) = spawn_fs(&url, move || open_local(&p, root.as_deref(), &u, Op::Read, OpenSpec { read: true, ..Default::default() }, im.as_deref())).await?;
-        let (ver, rem) = (Some(to_version(&meta)), end.map(|e| e.saturating_sub(start)));
-        if start >= meta.len() || rem == Some(0) {
+        let ver = Some(to_version(&meta));
+        let limit = end.map_or(meta.len(), |e| e.min(meta.len()));
+        let rem = limit.saturating_sub(start);
+        if rem == 0 {
           return Ok(ReadResult { stream: crate::empty_stream(), version: ver });
         }
         let mut f = tokio::fs::File::from_std(sf);
         if start > 0 {
           f.seek(SeekFrom::Start(start)).await.map_err(|e| io_err(e, &url, Op::Read))?;
         }
-        let st = stream::unfold((f, rem, url, false), |(mut f, mut rem, u, done)| async move {
-          if done || rem == Some(0) {
+        let st = stream::unfold((f, rem, url, false), |(mut f, rem, u, done)| async move {
+          if done || rem == 0 {
             return None;
           }
-          let mut buf = vec![0u8; rem.map_or(CHUNK, |r| r.min(CHUNK as u64) as usize)];
+          let mut buf = vec![0u8; rem.min(CHUNK as u64) as usize];
           match f.read(&mut buf).await {
             Ok(0) => None,
             Ok(n) => {
               buf.truncate(n);
-              if let Some(ref mut r) = rem {
-                *r = r.saturating_sub(n as u64);
-              }
-              Some((Ok(buf), (f, rem, u, false)))
+              Some((Ok(buf), (f, rem.saturating_sub(n as u64), u, false)))
             }
-            Err(e) => Some((Err(io_err(e, &u, Op::Read)), (f, rem, u, true))),
+            Err(e) => Some((Err(io_err(e, &u, Op::Read)), (f, 0, u, true))),
           }
         });
         Ok(ReadResult { stream: Box::pin(st), version: ver })
@@ -837,28 +836,59 @@ mod imp {
     }
     fn resolve_and_stat(&self, url: Url, follow: bool) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
       Box::pin(async move {
-        let ((p, t), u, root) = (to_path(&url)?, url.clone(), current_local_confinement().primary);
-        spawn_fs(&url, move || {
-          let fl = follow || t;
-          let canonical = if fl {
-            resolve_realpath_sync(&p, t, &u, false)?
-          } else {
-            let e = to_entry(&p);
-            if let (Some(par), Some(leaf)) = (e.parent(), e.file_name()) {
-              let (mut c, _) = to_path(&resolve_realpath_sync(par, false, &u, true)?)?;
-              c.push(decode_os(leaf, &u)?);
-              path_to_url(&c, false, &u)?
-            } else {
-              resolve_realpath_sync(&p, false, &u, false)?
-            }
-          };
-          let (cp, _) = to_path(&canonical)?;
-          let stats = stat_sync(&to_entry(&cp), root.as_deref(), fl, t, &canonical)?;
-          Ok(ResolveAndStatResult { url: canonical, stats })
-        })
-        .await
+        let (u, root) = (url.clone(), current_local_confinement().primary);
+        spawn_fs(&url, move || resolve_and_stat_one_sync(&u, root.as_deref(), follow)).await
       })
     }
+    fn resolve_and_stat_batch(&self, urls: &[Url], opts: crate::StatOptions) -> BoxFuture<'_, Vec<FsResult<ResolveAndStatResult>>> {
+      let urls = urls.to_vec();
+      Box::pin(async move {
+        let Some(first) = urls.first().cloned() else {
+          return Vec::new();
+        };
+        let (root, follow) = (current_local_confinement().primary, opts.follow);
+        match spawn_fs(&first, move || {
+          let mut out = Vec::with_capacity(urls.len());
+          for u in &urls {
+            let res = resolve_and_stat_one_sync(u, root.as_deref(), follow);
+            let stop = match &res {
+              Ok(r) => r.stats.entry_type == EntryType::File,
+              Err(e) => matches!(e.code, FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied | FsErrorCode::NotSupported),
+            };
+            out.push(res);
+            if stop {
+              break;
+            }
+          }
+          Ok(out)
+        })
+        .await
+        {
+          Ok(out) => out,
+          Err(e) => vec![Err(e)],
+        }
+      })
+    }
+  }
+
+  fn resolve_and_stat_one_sync(url: &Url, root: Option<&Path>, follow: bool) -> FsResult<ResolveAndStatResult> {
+    let (p, t) = to_path(url)?;
+    let fl = follow || t;
+    let canonical = if fl {
+      resolve_realpath_sync(&p, t, url, false)?
+    } else {
+      let e = to_entry(&p);
+      if let (Some(par), Some(leaf)) = (e.parent(), e.file_name()) {
+        let (mut c, _) = to_path(&resolve_realpath_sync(par, false, url, true)?)?;
+        c.push(decode_os(leaf, url)?);
+        path_to_url(&c, false, url)?
+      } else {
+        resolve_realpath_sync(&p, false, url, false)?
+      }
+    };
+    let (cp, _) = to_path(&canonical)?;
+    let stats = stat_sync(&to_entry(&cp), root, fl, t, &canonical)?;
+    Ok(ResolveAndStatResult { url: canonical, stats })
   }
 }
 
