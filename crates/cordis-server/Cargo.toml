@@ -19,7 +19,7 @@ ssr = ["dep:cordis-ssr"]
 [dependencies]
 bytes = { workspace = true }
 cordis-core = { path = "../cordis-core" }
-cordis-package-sdk = { workspace = true }
+cordis-package-wasm = { path = "../cordis-package-wasm", default-features = false }
 cordis-ssr = { path = "../cordis-ssr", optional = true }
 futures-util = { workspace = true }
 httpdate = { workspace = true }
