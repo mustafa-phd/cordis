@@ -1,18 +1,16 @@
 //! Typed, scoped event bus supporting sync, async, bail, cascade, and raw modes.
 
-use crate::catch_async_res;
 use crate::chain::{Chain, Key};
 use crate::error::{AggregateError, CoreError};
 use crate::fast_hash::FastHashMap;
 use crate::lock::lock;
 use crate::runtime::{Context, Disposable, EffectOutput, WeakDisposable};
+use crate::{catch_async_res, catch_sync};
 use arc_swap::{ArcSwap, ArcSwapOption};
-use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, join_all, ready};
 #[cfg(feature = "raw-events")]
 use serde::{Serialize, de::DeserializeOwned};
 use std::any::{Any, TypeId};
-use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -110,14 +108,10 @@ type TypedSlot<F> = (Arc<HookEntry>, F);
 type SyncLayerCall<L, P, O> = fn(&L, &Scope, &P, SyncNext<'_, O>) -> Option<Result<O, CoreError>>;
 type AsyncLayerCall<L, P, O> = fn(&L, &Scope, Arc<P>, AsyncNext<O>) -> Option<BoxFuture<'static, Result<O, CoreError>>>;
 
-fn catch_sync<T>(name: &str, f: impl FnOnce() -> Result<T, CoreError>) -> Result<T, CoreError> {
-  std::panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|p| Err(CoreError::from_panic(p, name)))
-}
-
 fn catch_async_call<O: Send + 'static, Fut: Future<Output = Result<O, CoreError>> + Send + 'static>(name: &'static str, f: impl FnOnce() -> Fut) -> BoxFuture<'static, Result<O, CoreError>> {
-  match std::panic::catch_unwind(AssertUnwindSafe(f)) {
-    Ok(fut) => Box::pin(AssertUnwindSafe(fut).catch_unwind().map(move |r| r.unwrap_or_else(|p| Err(CoreError::from_panic(p, name))))),
-    Err(p) => Box::pin(ready(Err(CoreError::from_panic(p, name)))),
+  match catch_sync(name, || Ok(f())) {
+    Ok(fut) => Box::pin(catch_async_res(name, move || fut)),
+    Err(e) => Box::pin(ready(Err(e))),
   }
 }
 
