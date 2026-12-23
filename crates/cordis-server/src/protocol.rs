@@ -256,6 +256,8 @@ pub struct RouteOptions {
     pub metadata: BTreeMap<String, RouteOptionValue>,
     #[serde(default)]
     pub schema: Option<crate::route::RouteSchema>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
 }
 impl RouteOptions {
     pub fn new() -> Self {
@@ -265,12 +267,17 @@ impl RouteOptions {
         self.body_limit = Some(l);
         self
     }
+    pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.timeout_ms = Some(timeout_ms);
+        self
+    }
     pub fn with_meta(mut self, k: impl Into<String>, v: impl Into<RouteOptionValue>) -> Self {
         self.metadata.insert(k.into(), v.into());
         self
     }
     pub fn merge_overrides(&mut self, o: &Self) {
         self.body_limit = o.body_limit.or(self.body_limit);
+        self.timeout_ms = o.timeout_ms.or(self.timeout_ms);
         self.metadata.extend(o.metadata.clone());
         if o.schema.is_some() {
             self.schema = o.schema.clone();
@@ -340,6 +347,10 @@ impl HttpError {
     }
     pub fn with_code(mut self, code: impl Into<String>) -> Self {
         self.code = Some(code.into());
+        self
+    }
+    pub fn with_header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
+        self.headers.push((k.into(), v.into()));
         self
     }
 }

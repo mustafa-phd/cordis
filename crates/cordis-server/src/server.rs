@@ -11,7 +11,9 @@ use crate::http::compression::{
 use crate::http::{sanitize_header_value, to_json_vec};
 use crate::inject::{InjectRequest, InjectResponse};
 use crate::protocol::*;
-use crate::route::{OpenApiInfo, RouteIndex, RouteParams, RoutePath, build_openapi_document_bytes};
+use crate::route::{
+    OpenApiInfo, PrefixIndex, RouteIndex, RouteParams, RoutePath, build_openapi_document_bytes,
+};
 use crate::tls::build_ntex_tls_server_config;
 use crate::wasm::*;
 use bytes::Bytes;
@@ -22,7 +24,7 @@ use ntex::http::header::{HeaderName, HeaderValue};
 use ntex::http::{ConnectionType, HttpServiceConfig, KeepAlive, StatusCode};
 use ntex::web::{self, App, HttpRequest, HttpResponse, types::Payload};
 use ntex::{SharedCfg, time::Seconds};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -34,6 +36,7 @@ type RouteRes = Res<Arc<HttpRoute>>;
 type RouteOut = BoxFuture<'static, Res<Option<HttpResponseData>>>;
 type OnSendOut = BoxFuture<'static, Res>;
 type RouteEntry = (Arc<RouteDescriptor>, HttpMiddleware);
+type FallbackEntry = (RouteOptions, HttpMiddleware);
 type NtexRuntime = (
     ntex::server::Server,
     ntex::rt::System,
@@ -59,9 +62,12 @@ struct ServerState {
     active: AtomicUsize,
     drain: Notify,
     next_route_id: AtomicU64,
+    next_fallback_id: AtomicU64,
     next_req_id: AtomicU64,
     index: RwLock<RouteIndex>,
     routes: RwLock<HashMap<u64, Arc<RouteEntry>>>,
+    fallback_index: RwLock<PrefixIndex>,
+    fallbacks: RwLock<HashMap<u64, Arc<FallbackEntry>>>,
     health: HealthRegistry,
     runtime: Mutex<Option<NtexRuntime>>,
 }
@@ -90,6 +96,20 @@ impl RouteHandle {
 }
 pub type HttpRoute = RouteHandle;
 
+pub struct FallbackHandle {
+    id: u64,
+    state: Arc<ServerState>,
+    disposed: AtomicBool,
+}
+impl FallbackHandle {
+    pub fn dispose(&self) {
+        if !self.disposed.swap(true, Ordering::AcqRel) {
+            write(&self.state.fallbacks).remove(&self.id);
+            write(&self.state.fallback_index).remove(self.id);
+        }
+    }
+}
+
 macro_rules! http_verbs {
     (server: $($f:ident => $m:literal),*) => {
         $(pub fn $f(&self, ctx: &Context, p: impl Into<RoutePath>, h: HttpMiddleware, o: RouteOptions) -> RouteRes {
@@ -111,8 +131,17 @@ impl Service for Server {
     const NAME: &'static str = "std:server";
     type Metadata = ServerIntercept;
     fn merge_intercept(&self, v: &[Self::Metadata]) -> Self::Metadata {
+        let mut acc = String::new();
+        for item in v {
+            if let Some(ref p) = item.path {
+                let norm = RoutePath::new(p);
+                if norm.as_str() != "/" {
+                    acc = join_prefix(&acc, norm.as_str());
+                }
+            }
+        }
         ServerIntercept {
-            path: v.iter().rev().find_map(|x| x.path.clone()),
+            path: (!acc.is_empty()).then_some(acc),
         }
     }
 }
@@ -192,9 +221,12 @@ impl Server {
             active: AtomicUsize::new(0),
             drain: Notify::new(),
             next_route_id: AtomicU64::new(1),
+            next_fallback_id: AtomicU64::new(1),
             next_req_id: AtomicU64::new(1),
             index: RwLock::default(),
             routes: RwLock::default(),
+            fallback_index: RwLock::default(),
+            fallbacks: RwLock::default(),
             health: HealthRegistry::default(),
             runtime: Mutex::new(None),
         });
@@ -294,6 +326,19 @@ impl Server {
         })?;
         Ok(id)
     }
+    fn resolve_prefix(&self, ctx: &Context) -> String {
+        self.resolve_intercept(ctx)
+            .path
+            .map(|raw| {
+                let rp = RoutePath::new(raw);
+                if rp.as_str() == "/" {
+                    String::new()
+                } else {
+                    rp.as_str().to_owned()
+                }
+            })
+            .unwrap_or_default()
+    }
     pub fn register_route(
         &self,
         ctx: &Context,
@@ -302,7 +347,9 @@ impl Server {
         h: HttpMiddleware,
         options: RouteOptions,
     ) -> RouteRes {
-        let full = p.into().as_str().to_owned();
+        let pattern = p.into().as_str().to_owned();
+        let prefix = self.resolve_prefix(ctx);
+        let full = join_prefix(&prefix, &pattern);
         let id = self.state.next_route_id.fetch_add(1, Ordering::Relaxed);
         let desc = Arc::new(RouteDescriptor {
             id,
@@ -311,8 +358,8 @@ impl Server {
             },
             options,
             pattern: RoutePatternDescriptor::Pattern {
-                prefix: String::new(),
-                pattern: full.clone(),
+                prefix,
+                pattern,
                 full_pattern: full.clone(),
             },
         });
@@ -328,6 +375,40 @@ impl Server {
         Ok(handle)
     }
     http_verbs!(server: get => "GET", post => "POST", put => "PUT", patch => "PATCH", delete => "DELETE", head => "HEAD", options => "OPTIONS", all => "ALL");
+    pub fn fallback(&self, ctx: &Context, h: HttpMiddleware) -> Res<Arc<FallbackHandle>> {
+        self.prefix_fallback(ctx, "/", h, RouteOptions::new())
+    }
+    pub fn prefix_fallback(
+        &self,
+        ctx: &Context,
+        prefix: impl Into<RoutePath>,
+        h: HttpMiddleware,
+        options: RouteOptions,
+    ) -> Res<Arc<FallbackHandle>> {
+        let base = self.resolve_prefix(ctx);
+        let full_prefix = join_prefix(&base, prefix.into().as_str());
+        let id = self.state.next_fallback_id.fetch_add(1, Ordering::Relaxed);
+        let handle = Arc::new(FallbackHandle {
+            id,
+            state: Arc::clone(&self.state),
+            disposed: AtomicBool::new(false),
+        });
+        let fd = Arc::clone(&handle);
+        on_dispose(ctx, "server.fallback", move || fd.dispose())?;
+        write(&self.state.fallbacks).insert(id, Arc::new((options, h)));
+        write(&self.state.fallback_index).insert(id, &full_prefix);
+        Ok(handle)
+    }
+    pub fn fallback_typed_wasm(
+        &self,
+        ctx: &Context,
+        h: WasmHttpHandler,
+    ) -> Res<Arc<FallbackHandle>> {
+        self.fallback(ctx, typed_wasm_middleware(h))
+    }
+    pub fn fallback_wasm(&self, ctx: &Context, h: WasmPluginHandler) -> Res<Arc<FallbackHandle>> {
+        self.fallback_typed_wasm(ctx, wasm_plugin_to_http(h))
+    }
     pub fn register_wasm_route(
         &self,
         ctx: &Context,
@@ -614,6 +695,21 @@ impl RouteGroup {
     ) -> RouteRes {
         self.register_http(m, p, typed_wasm_middleware(h), o)
     }
+    pub fn fallback(&self, h: HttpMiddleware) -> Res<Arc<FallbackHandle>> {
+        let wrapped = wrap_with_hooks(h, self.hooks.clone());
+        self.server.prefix_fallback(
+            &self.ctx,
+            self.prefix.as_str(),
+            wrapped,
+            self.options.clone(),
+        )
+    }
+    pub fn fallback_typed_wasm(&self, h: WasmHttpHandler) -> Res<Arc<FallbackHandle>> {
+        self.fallback(typed_wasm_middleware(h))
+    }
+    pub fn fallback_wasm(&self, h: WasmPluginHandler) -> Res<Arc<FallbackHandle>> {
+        self.fallback_typed_wasm(wasm_plugin_to_http(h))
+    }
 }
 
 async fn evaluate_health_probe(st: &ServerState, req: &Request) -> Option<HttpResponseData> {
@@ -694,21 +790,13 @@ async fn execute_http_pipeline(
         req.method().eq_ignore_ascii_case("HEAD"),
         Response::new(),
     );
-    let fut = async {
-        match AssertUnwindSafe(dispatch_http_request(&state, &req, &res))
-            .catch_unwind()
-            .await
-        {
-            Ok(Ok(())) => None,
-            Ok(Err(e)) => Some(e),
-            Err(_) => Some(ServerError::internal("handler panicked")),
-        }
-    };
-    let err = match state.config.request_timeout_ms {
-        0 => fut.await,
-        ms => tokio::time::timeout(Duration::from_millis(ms), fut)
-            .await
-            .unwrap_or_else(|_| Some(HttpError::new(408, Some("Request Timeout")).into())),
+    let err = match AssertUnwindSafe(dispatch_http_request(&state, &req, &res))
+        .catch_unwind()
+        .await
+    {
+        Ok(Ok(())) => None,
+        Ok(Err(e)) => Some(e),
+        Err(_) => Some(ServerError::internal("handler panicked")),
     };
     if let Some(e) = err {
         handle_error(&state, &req, &res, e).await;
@@ -794,42 +882,121 @@ async fn execute_http_pipeline(
     data
 }
 
+async fn with_timeout<T>(ms: u64, fut: impl std::future::Future<Output = Res<T>>) -> Res<T> {
+    if ms == 0 {
+        fut.await
+    } else {
+        tokio::time::timeout(Duration::from_millis(ms), fut)
+            .await
+            .unwrap_or_else(|_| Err(HttpError::new(408, Some("Request Timeout")).into()))
+    }
+}
+
+async fn run_fallbacks(state: &Arc<ServerState>, req: &Request, res: &Response) -> Res<bool> {
+    let candidates: Vec<_> = {
+        let fbs = read(&state.fallbacks);
+        read(&state.fallback_index)
+            .match_longest_first(req.path())
+            .into_iter()
+            .filter_map(|id| fbs.get(&id).cloned())
+            .collect()
+    };
+    for entry in candidates {
+        req.set_body_limit(entry.0.body_limit.unwrap_or(state.config.body_limit));
+        res.status(404);
+        let timeout_ms = entry
+            .0
+            .timeout_ms
+            .unwrap_or(state.config.request_timeout_ms);
+        let noop: RouteNext = Arc::new(|| Box::pin(async { Ok(None) }));
+        let out = with_timeout(timeout_ms, (entry.1)(req.clone(), res.clone(), noop)).await?;
+        if let Some(data) = out {
+            res.apply_data(data);
+            return Ok(true);
+        }
+        if res.is_finalized() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 async fn dispatch_http_request(state: &Arc<ServerState>, req: &Request, res: &Response) -> Res {
     let payload = Arc::new(ServerRequestPayload {
         req: req.clone(),
         res: res.clone(),
     });
-    state
-        .ctx
-        .events()
-        .cascade_async::<ServerRequestEvent, _>(payload, || Box::pin(async { Ok(Ok(())) }))
-        .await
-        .map_err(ServerError::from)??;
+    with_timeout(state.config.request_timeout_ms, async {
+        state
+            .ctx
+            .events()
+            .cascade_async::<ServerRequestEvent, _>(payload, || Box::pin(async { Ok(Ok(())) }))
+            .await
+            .map_err(ServerError::from)?
+    })
+    .await?;
     if res.is_finalized() {
         return Ok(());
     }
     let method = req.method().to_ascii_lowercase();
-    let matched: Vec<_> = {
+    let (matched, other_methods) = {
         let routes = read(&state.routes);
-        read(&state.index)
-            .match_all(req.path())
-            .into_iter()
-            .filter_map(|(id, params)| {
-                let e = routes.get(&id)?;
-                let RouteKind::Http { method: ref rm } = e.0.kind;
-                (rm == "all" || rm == &method || (method == "head" && rm == "get"))
-                    .then(|| (Arc::clone(e), params))
-            })
-            .collect()
+        let mut matched = Vec::new();
+        let mut other = Vec::new();
+        for (id, params) in read(&state.index).match_all(req.path()) {
+            let Some(e) = routes.get(&id) else {
+                continue;
+            };
+            let RouteKind::Http { method: ref rm } = e.0.kind;
+            if rm == "all" || rm == &method || (method == "head" && rm == "get") {
+                matched.push((Arc::clone(e), params));
+            } else {
+                other.push((Arc::clone(&e.0), params));
+            }
+        }
+        (matched, other)
     };
     if matched.is_empty() {
-        return Err(HttpError::new(404, Some("Not Found")).into());
+        if !other_methods.is_empty() {
+            let mut allowed = BTreeSet::new();
+            for (desc, params) in other_methods {
+                let check = ServerRouteCheckPayload {
+                    req: req.with_params(params),
+                    route: Arc::clone(&desc),
+                };
+                if state
+                    .ctx
+                    .events()
+                    .bail::<ServerRouteCheckEvent, bool>(&check)
+                    .ok()
+                    == Some(Some(true))
+                {
+                    continue;
+                }
+                let RouteKind::Http { method: ref rm } = desc.kind;
+                let up = rm.to_ascii_uppercase();
+                if up == "GET" {
+                    allowed.insert("HEAD".to_owned());
+                }
+                allowed.insert(up);
+            }
+            if !allowed.is_empty() {
+                let allow_hdr = allowed.into_iter().collect::<Vec<_>>().join(", ");
+                return Err(HttpError::new(405, Some("Method Not Allowed"))
+                    .with_header("allow", allow_hdr)
+                    .into());
+            }
+        }
+        if !run_fallbacks(state, req, res).await? {
+            return Err(HttpError::new(404, Some("Not Found")).into());
+        }
+        return Ok(());
     }
     let ctx = Arc::new((Arc::clone(state), req.clone(), res.clone(), matched));
-    match run_chain(ctx, 0).await? {
-        Some(data) => res.apply_data(data),
-        None if !res.is_finalized() => return Err(HttpError::new(404, Some("Not Found")).into()),
-        None => {}
+    if let Some(data) = run_chain(ctx, 0).await? {
+        res.apply_data(data);
+    } else if !res.is_finalized() && !run_fallbacks(state, req, res).await? {
+        return Err(HttpError::new(404, Some("Not Found")).into());
     }
     Ok(())
 }
@@ -861,27 +1028,36 @@ fn run_chain(ctx: ChainCtx, idx: usize) -> RouteOut {
         {
             return run_chain(ctx, idx + 1).await;
         }
-        if let Some(ref s) = entry.0.options.schema
-            && s.body.is_some()
-        {
-            s.validate_body(&req.bytes().await?)?;
-        }
-        let next_ctx = Arc::clone(&ctx);
-        let next: RouteNext = Arc::new(move || run_chain(Arc::clone(&next_ctx), idx + 1));
-        let (h, rc, rsc) = (Arc::clone(&entry.1), req.clone(), res.clone());
-        let p = Arc::new(ServerRouteRequestPayload {
-            req: req.clone(),
-            res: res.clone(),
-            route: Arc::clone(&entry.0),
-        });
-        let cb =
-            move || Box::pin(async move { Ok(h(rc, rsc, next).await) }) as BoxFuture<'static, _>;
-        state
-            .ctx
-            .events()
-            .cascade_async::<ServerRouteRequestEvent, _>(p, cb)
-            .await
-            .map_err(ServerError::from)?
+        let timeout_ms = entry
+            .0
+            .options
+            .timeout_ms
+            .unwrap_or(state.config.request_timeout_ms);
+        with_timeout(timeout_ms, async {
+            if let Some(ref s) = entry.0.options.schema
+                && s.body.is_some()
+            {
+                s.validate_body(&req.bytes().await?)?;
+            }
+            let next_ctx = Arc::clone(&ctx);
+            let next: RouteNext = Arc::new(move || run_chain(Arc::clone(&next_ctx), idx + 1));
+            let (h, rc, rsc) = (Arc::clone(&entry.1), req.clone(), res.clone());
+            let p = Arc::new(ServerRouteRequestPayload {
+                req: req.clone(),
+                res: res.clone(),
+                route: Arc::clone(&entry.0),
+            });
+            let cb = move || {
+                Box::pin(async move { Ok(h(rc, rsc, next).await) }) as BoxFuture<'static, _>
+            };
+            state
+                .ctx
+                .events()
+                .cascade_async::<ServerRouteRequestEvent, _>(p, cb)
+                .await
+                .map_err(ServerError::from)?
+        })
+        .await
     })
 }
 

@@ -300,5 +300,7 @@ pub use route::{
     OpenApiInfo, RouteParams, RoutePath, RouteSchema, SchemaType, build_openapi_document_bytes,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use server::{HttpMiddleware, HttpRoute, RouteGroup, RouteHooks, RouteNext, Server};
+pub use server::{
+    FallbackHandle, HttpMiddleware, HttpRoute, RouteGroup, RouteHooks, RouteNext, Server,
+};
 pub use wasm::{WasmHttpHandler, WasmPluginHandler};

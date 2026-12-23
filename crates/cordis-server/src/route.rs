@@ -177,6 +177,80 @@ impl RouteIndex {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct PrefixNode {
+    children: HashMap<String, PrefixNode>,
+    ids: Vec<u64>,
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl PrefixNode {
+    fn empty(&self) -> bool {
+        self.children.is_empty() && self.ids.is_empty()
+    }
+    fn insert(&mut self, segs: &[&str], id: u64) {
+        match segs.split_first() {
+            Some((&h, rest)) => self
+                .children
+                .entry(h.to_owned())
+                .or_default()
+                .insert(rest, id),
+            None => self.ids.push(id),
+        }
+    }
+    fn remove(&mut self, segs: &[String], id: u64) -> bool {
+        match segs.split_first() {
+            Some((h, rest)) => {
+                if self.children.get_mut(h).is_some_and(|c| c.remove(rest, id)) {
+                    self.children.remove(h);
+                }
+            }
+            None => self.ids.retain(|&r| r != id),
+        }
+        self.empty()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub(crate) struct PrefixIndex {
+    root: PrefixNode,
+    entries: HashMap<u64, Vec<String>>,
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl PrefixIndex {
+    pub fn insert(&mut self, id: u64, prefix: &str) {
+        let norm = RoutePath::new(prefix).0;
+        let segs = RouteIndex::segs(&norm);
+        self.root.insert(&segs, id);
+        self.entries
+            .insert(id, segs.into_iter().map(str::to_owned).collect());
+    }
+    pub fn remove(&mut self, id: u64) {
+        if let Some(segs) = self.entries.remove(&id) {
+            self.root.remove(&segs, id);
+        }
+    }
+    pub fn match_longest_first(&self, path: &str) -> Vec<u64> {
+        let norm = RoutePath::new(path).0;
+        let mut chain = Vec::new();
+        let mut node = &self.root;
+        chain.push(&node.ids);
+        for seg in RouteIndex::segs(&norm) {
+            let Some(next) = node.children.get(seg) else {
+                break;
+            };
+            node = next;
+            chain.push(&node.ids);
+        }
+        let mut out = Vec::new();
+        for ids in chain.into_iter().rev() {
+            out.extend(ids.iter().rev().copied());
+        }
+        out
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SchemaType {
     Any,
