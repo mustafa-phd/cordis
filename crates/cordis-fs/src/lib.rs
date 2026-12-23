@@ -19,14 +19,10 @@ pub use local::LocalFs;
 pub use local::safe_open::{self, SafeOpenOptions, create_dir_all_nofollow, open_dir_nofollow, open_file_nofollow, open_file_nofollow_in};
 #[cfg(feature = "memory")]
 pub use memory::{MemoryFs, MemoryTree};
-pub use path::{PathInput, assert_location, decode_percent_strict, decode_percent_strict_result, encode_name, is_hierarchical, is_scheme_only, is_url, percent_decode_segment, resolve_path};
 pub use provider::{
   BoxFuture, ByteStream, Capabilities, ConditionalCapabilities, DirEntryStream, FsProvider, OpContext, RangeCapability, ReadResult, SupportedOps, bytes_stream, collect_stream, empty_stream,
 };
-pub use ref_::{FileRef, WriteSource};
-pub use version::match_version;
 pub use watcher::{ChangeListener, ErrorListener, EventListener, ReadyListener, WatchDisposer, WatchEvent, WatchEventKind, WatchOptions, Watcher};
-pub use write::{is_temporary_file, temporary_url};
 
 use cordis_core::{
   Scoped, Service,
@@ -37,8 +33,10 @@ use futures_util::{
   Stream, StreamExt,
   stream::{self, BoxStream},
 };
-use path::{append_encoded_segments, is_trailing_dir, normalize_prefix, split_parent_leaf};
+use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::RandomState};
+use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::{
   Arc, Mutex, RwLock, Weak,
@@ -52,14 +50,29 @@ use std::{
   task::{Context, Poll},
 };
 use url::Url;
-use write::{resolve_write_target, stat_opt};
 
 const ATOMIC_TEMP_ATTEMPTS: usize = 16;
 const ATOMIC_RENAME_RETRIES: usize = 10;
+const NAME_ENCODE_SET: &AsciiSet = &CONTROLS.remove(0x7F).add(b' ').add(b'%').add(b'?').add(b'#').add(b'\\');
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+macro_rules! impl_from {
+  ($target:ty => $( $from:ty : |$v:ident| $body:expr ),+ $(,)?) => {
+    $( impl From<$from> for $target { fn from($v: $from) -> Self { $body } } )+
+  };
+}
 
 fn fserr(code: FsErrorCode, url: &Url, msg: impl Into<String>) -> FsError {
   FsError::new(code, Some(url.clone()), msg)
+}
+fn inv_path(url: &Url, msg: impl Into<String>) -> FsError {
+  FsError::invalid_path(Some(url.clone()), msg)
+}
+fn denied(url: &Url, msg: impl Into<String>) -> FsError {
+  FsError::intercept_denied(Some(url.clone()), msg)
+}
+fn not_sup(url: &Url, msg: impl Into<String>) -> FsError {
+  FsError::not_supported(Some(url.clone()), msg)
 }
 fn ensure(ok: bool, err: impl FnOnce() -> FsError) -> FsResult<()> {
   if ok { Ok(()) } else { Err(err()) }
@@ -301,273 +314,236 @@ pub mod entry {
   }
 }
 
-mod version {
-  use super::{EntryType, FsErrorCode, FsResult, Stats, ensure, fserr};
-  use url::Url;
-  pub fn match_version(url: &Url, stats: Option<&Stats>, if_match: &str, prefix: &str) -> FsResult<()> {
-    let s = stats.ok_or_else(|| fserr(FsErrorCode::VersionMismatch, url, format!("missing {url}")))?;
-    ensure(s.entry_type == EntryType::File, || fserr(FsErrorCode::VersionMismatch, url, format!("{url} is {:?}", s.entry_type)))?;
-    match s.version.as_deref() {
-      None => Err(fserr(FsErrorCode::Unknown, url, format!("{prefix} reports no version for {url}"))),
-      Some(v) if v != if_match => Err(fserr(FsErrorCode::VersionMismatch, url, format!("{v:?} != {if_match:?}"))),
-      Some(_) => Ok(()),
-    }
+pub fn match_version(url: &Url, stats: Option<&Stats>, if_match: &str, prefix: &str) -> FsResult<()> {
+  let s = stats.ok_or_else(|| fserr(FsErrorCode::VersionMismatch, url, format!("missing {url}")))?;
+  ensure(s.entry_type == EntryType::File, || fserr(FsErrorCode::VersionMismatch, url, format!("{url} is {:?}", s.entry_type)))?;
+  match s.version.as_deref() {
+    None => Err(fserr(FsErrorCode::Unknown, url, format!("{prefix} reports no version for {url}"))),
+    Some(v) if v != if_match => Err(fserr(FsErrorCode::VersionMismatch, url, format!("{v:?} != {if_match:?}"))),
+    Some(_) => Ok(()),
   }
 }
 
-mod path {
-  use super::{FsError, FsResult, ensure, strip_to_dir};
-  use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
-  use std::borrow::Cow;
-  use url::Url;
-  const NAME_ENCODE_SET: &AsciiSet = &CONTROLS.remove(0x7F).add(b' ').add(b'%').add(b'?').add(b'#').add(b'\\');
-  #[derive(Debug, Clone, PartialEq, Eq)]
-  pub enum PathInput {
-    Url(Url),
-    Path(String),
-    Segments(Vec<String>),
-  }
-  impl From<Url> for PathInput {
-    fn from(u: Url) -> Self {
-      Self::Url(u)
-    }
-  }
-  impl From<&Url> for PathInput {
-    fn from(u: &Url) -> Self {
-      Self::Url(u.clone())
-    }
-  }
-  impl From<String> for PathInput {
-    fn from(p: String) -> Self {
-      Self::Path(p)
-    }
-  }
-  impl From<&str> for PathInput {
-    fn from(p: &str) -> Self {
-      Self::Path(p.to_owned())
-    }
-  }
-  impl From<Vec<String>> for PathInput {
-    fn from(s: Vec<String>) -> Self {
-      Self::Segments(s)
-    }
-  }
-  impl From<&[&str]> for PathInput {
-    fn from(s: &[&str]) -> Self {
-      Self::Segments(s.iter().map(|v| (*v).to_owned()).collect())
-    }
-  }
-  impl<const N: usize> From<[&str; N]> for PathInput {
-    fn from(s: [&str; N]) -> Self {
-      Self::Segments(s.into_iter().map(str::to_owned).collect())
-    }
-  }
-  fn valid_scheme(b: &[u8]) -> bool {
-    !b.is_empty() && b[0].is_ascii_alphabetic() && b[1..].iter().all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'.' | b'-'))
-  }
-  pub fn is_url(p: &str) -> bool {
-    p.as_bytes().iter().position(|&c| c == b':').is_some_and(|i| i >= 2 && valid_scheme(&p.as_bytes()[..i]))
-  }
-  pub fn is_scheme_only(s: &str) -> bool {
-    s.strip_suffix(':').is_some_and(|st| valid_scheme(st.as_bytes()))
-  }
-  pub fn is_hierarchical(url: &Url) -> bool {
-    !url.cannot_be_a_base()
-  }
-  pub fn percent_decode_segment(seg: &str, url: &Url) -> FsResult<String> {
-    decode_percent_strict(seg).ok_or_else(|| FsError::invalid_path(Some(url.clone()), format!("invalid percent-encoding in {url}")))
-  }
-  fn is_root_path(url: &Url) -> bool {
-    let (p, b) = (url.path(), url.path().as_bytes());
-    p.is_empty() || p == "/" || (url.scheme() == "file" && b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' && (b.len() == 3 || (b.len() == 4 && b[3] == b'/')))
-  }
-  pub(super) fn is_trailing_dir(url: &Url) -> bool {
-    is_hierarchical(url) && !is_root_path(url) && url.path().ends_with('/')
-  }
-  pub(super) fn split_parent_leaf(url: &Url) -> Option<(Url, String, bool)> {
-    (is_hierarchical(url) && !is_root_path(url)).then_some(())?;
-    let (path, tr) = (url.path(), url.path().ends_with('/'));
-    let trimmed = path.strip_suffix('/').unwrap_or(path);
-    let slash = trimmed.rfind('/')?;
-    let leaf = &trimmed[slash + 1..];
-    (!leaf.is_empty()).then(|| {
-      let mut parent = url.clone();
-      parent.set_path(&trimmed[..=slash]);
-      (parent, leaf.to_owned(), tr)
-    })
-  }
-  pub(super) fn append_encoded_segments(base: &Url, segs: &[String], trailing: bool) -> Url {
-    let (mut out, mut p) = (base.clone(), base.path().trim_end_matches('/').to_owned());
-    segs.iter().for_each(|s| p.extend(["/", s.as_str()]));
-    if (trailing && !p.ends_with('/')) || p.is_empty() {
-      p.push('/');
-    }
-    out.set_path(&p);
-    out
-  }
-  pub(super) fn normalize_prefix(prefix: &str, check_hier: bool, kind: &str) -> FsResult<String> {
-    if prefix.is_empty() || is_scheme_only(prefix) {
-      return Ok(prefix.to_ascii_lowercase());
-    }
-    let url = Url::parse(prefix).map_err(|e| FsError::invalid_path(None, format!("invalid {kind} prefix {prefix:?}")).with_cause(e))?;
-    assert_location(&url)?;
-    let h = url.as_str();
-    Ok(if (!check_hier || is_hierarchical(&url)) && !h.ends_with('/') { format!("{h}/") } else { h.to_owned() })
-  }
-  pub(super) fn path_prefix_match(pre: &str, path: &str) -> bool {
-    pre.is_empty() || path == pre || (path.len() > pre.len() && path.starts_with(pre) && path.as_bytes()[pre.len()] == b'/')
-  }
-  pub fn encode_name(name: &str) -> String {
-    utf8_percent_encode(name, NAME_ENCODE_SET).to_string()
-  }
-  pub fn decode_percent_strict_result(input: &str) -> Result<String, &'static str> {
-    let (b, mut i) = (input.as_bytes(), 0);
-    while let Some(rel) = b[i..].iter().position(|&c| c == b'%') {
-      let p = i + rel;
-      if !b.get(p + 1).is_some_and(u8::is_ascii_hexdigit) || !b.get(p + 2).is_some_and(u8::is_ascii_hexdigit) {
-        return Err("malformed percent-encoding");
-      }
-      i = p + 3;
-    }
-    percent_decode_str(input).decode_utf8().map(Cow::into_owned).map_err(|_| "invalid UTF-8")
-  }
-  pub fn decode_percent_strict(input: &str) -> Option<String> {
-    decode_percent_strict_result(input).ok()
-  }
-  fn to_segments(names: &[&str], prefix: &str, base: &Url) -> Vec<String> {
-    let mut segs: Vec<String> = Vec::new();
-    for &n in names.iter().filter(|&&n| !n.is_empty() && n != ".") {
-      let (mut enc, b) = (encode_name(n), n.as_bytes());
-      if base.scheme() == "file"
-        && b.len() == 2
-        && b[0].is_ascii_alphabetic()
-        && b[1] == b'|'
-        && (segs.is_empty() || segs.last().map(String::as_str) == Some(".."))
-        && base.join(&format!("{prefix}{}{}{n}", segs.join("/"), if segs.is_empty() { "" } else { "/" })).is_ok_and(|u| u.path() == format!("/{}:", &n[..1]))
-      {
-        enc = format!("{}%7C", &n[..1]);
-      }
-      segs.push(enc);
-    }
-    segs
-  }
-  pub fn resolve_path(path: impl Into<PathInput>, base: Option<&Url>) -> FsResult<Url> {
-    let (input, bad) = (path.into(), |m: &str, inp: &PathInput| FsError::invalid_path(None, format!("{m}: {inp:?}")));
-    match &input {
-      PathInput::Url(u) => Ok(u.clone()),
-      PathInput::Path(s) if is_url(s) => Url::parse(s).map_err(|e| FsError::invalid_path(None, format!("invalid URL {s:?}")).with_cause(e)),
-      _ => {
-        let base = base.ok_or_else(|| bad("missing base URL", &input))?;
-        if let PathInput::Segments(ns) = &input {
-          ensure(!ns.iter().any(|n| n.is_empty() || n == "." || n == ".." || n.contains('/')), || bad("invalid segment", &input))?;
-        }
-        ensure(is_hierarchical(base), || FsError::invalid_path(Some(base.clone()), format!("non-hierarchical {base}")))?;
-        let mut dir = base.clone();
-        strip_to_dir(&mut dir);
-        let reference = match &input {
-          PathInput::Path(s) => {
-            let (mut p, b) = (s.as_str(), s.as_bytes());
-            let pref: String = if b.len() >= 3 && matches!(b[0], b'/' | b'\\') && matches!(b[1], b'/' | b'\\') && !matches!(b[2], b'/' | b'\\') {
-              let (rest, end) = (&p[2..], p[2..].find(['/', '\\']).unwrap_or(p.len() - 2));
-              p = &rest[end..];
-              format!("//{}/", &rest[..end])
-            } else if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\') {
-              (if dir.scheme() == "file" { "///" } else { "/" }).into()
-            } else if p.starts_with(['/', '\\']) {
-              "/".into()
-            } else {
-              "./".into()
-            };
-            let names: Vec<&str> = p.split(['/', '\\']).collect();
-            let segs = to_segments(&names, &pref, &dir);
-            let is_d = !segs.is_empty() && matches!(names.last().copied().unwrap_or(""), "" | "." | "..");
-            format!("{pref}{}{}", segs.join("/"), if is_d { "/" } else { "" })
-          }
-          PathInput::Segments(ns) => format!("./{}", to_segments(&ns.iter().map(String::as_str).collect::<Vec<_>>(), "./", &dir).join("/")),
-          PathInput::Url(_) => unreachable!(),
-        };
-        dir.join(&reference).map_err(|e| bad("join failed", &input).with_cause(e))
-      }
-    }
-  }
-  pub fn assert_location(url: &Url) -> FsResult<()> {
-    let href = url.as_str();
-    if !url.path().starts_with('/') && !href.starts_with(&format!("{}://", url.scheme())) {
-      return Ok(());
-    }
-    ensure(url.query().is_none() && url.fragment().is_none() && !href.ends_with(['?', '#']), || FsError::invalid_path(Some(url.clone()), format!("query/fragment disallowed: {href}")))?;
-    url.path().split('/').try_for_each(|seg| {
-      ensure(!seg.to_ascii_lowercase().contains("%2f"), || FsError::invalid_path(Some(url.clone()), format!("encoded '/' disallowed: {href}")))?;
-      percent_decode_segment(seg, url).map(|_| ())
-    })
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathInput {
+  Url(Url),
+  Path(String),
+  Segments(Vec<String>),
+}
+impl_from!(PathInput =>
+  Url: |u| Self::Url(u),
+  &Url: |u| Self::Url(u.clone()),
+  String: |p| Self::Path(p),
+  &str: |p| Self::Path(p.to_owned()),
+  Vec<String>: |s| Self::Segments(s),
+  &[&str]: |s| Self::Segments(s.iter().map(|v| (*v).to_owned()).collect()),
+);
+impl<const N: usize> From<[&str; N]> for PathInput {
+  fn from(s: [&str; N]) -> Self {
+    Self::Segments(s.into_iter().map(str::to_owned).collect())
   }
 }
-
-mod write {
-  use super::{EntryType, FsError, FsErrorCode, FsProvider, FsResult, OpContext, Stats, ensure, fserr, is_dir_url, is_hierarchical, next_temp_name, percent_decode_segment};
-  use url::Url;
-  pub fn is_temporary_file(name: &str) -> bool {
-    let b = name.as_bytes();
-    b.len() == 24 && name[..8].eq_ignore_ascii_case(".cordis-") && name[20..].eq_ignore_ascii_case(".tmp") && b[8..20].iter().all(u8::is_ascii_hexdigit)
+fn valid_scheme(b: &[u8]) -> bool {
+  !b.is_empty() && b[0].is_ascii_alphabetic() && b[1..].iter().all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'.' | b'-'))
+}
+pub fn is_url(p: &str) -> bool {
+  p.as_bytes().iter().position(|&c| c == b':').is_some_and(|i| i >= 2 && valid_scheme(&p.as_bytes()[..i]))
+}
+pub fn is_scheme_only(s: &str) -> bool {
+  s.strip_suffix(':').is_some_and(|st| valid_scheme(st.as_bytes()))
+}
+pub fn is_hierarchical(url: &Url) -> bool {
+  !url.cannot_be_a_base()
+}
+pub fn percent_decode_segment(seg: &str, url: &Url) -> FsResult<String> {
+  decode_percent_strict(seg).ok_or_else(|| inv_path(url, format!("invalid percent-encoding in {url}")))
+}
+fn is_root_path(url: &Url) -> bool {
+  let (p, b) = (url.path(), url.path().as_bytes());
+  p.is_empty() || p == "/" || (url.scheme() == "file" && b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' && (b.len() == 3 || (b.len() == 4 && b[3] == b'/')))
+}
+fn is_trailing_dir(url: &Url) -> bool {
+  is_hierarchical(url) && !is_root_path(url) && url.path().ends_with('/')
+}
+fn split_parent_leaf(url: &Url) -> Option<(Url, String, bool)> {
+  (is_hierarchical(url) && !is_root_path(url)).then_some(())?;
+  let (path, tr) = (url.path(), url.path().ends_with('/'));
+  let trimmed = path.strip_suffix('/').unwrap_or(path);
+  let slash = trimmed.rfind('/')?;
+  let leaf = &trimmed[slash + 1..];
+  (!leaf.is_empty()).then(|| {
+    let mut parent = url.clone();
+    parent.set_path(&trimmed[..=slash]);
+    (parent, leaf.to_owned(), tr)
+  })
+}
+fn append_encoded_segments(base: &Url, segs: &[String], trailing: bool) -> Url {
+  let (mut out, mut p) = (base.clone(), base.path().trim_end_matches('/').to_owned());
+  segs.iter().for_each(|s| p.extend(["/", s.as_str()]));
+  if (trailing && !p.ends_with('/')) || p.is_empty() {
+    p.push('/');
   }
-  pub fn temporary_url(url: &Url, occupied: Option<&Url>) -> FsResult<Url> {
-    let raw = url.path().rsplit('/').next().unwrap_or(url.path());
-    let leaf = percent_decode_segment(raw, url).unwrap_or_else(|_| raw.to_owned());
-    loop {
-      let name = next_temp_name(&leaf);
-      let cand = url.join(&name).map_err(|e| FsError::not_supported(Some(url.clone()), format!("cannot stage beside {url}")).with_cause(e))?;
-      if occupied.is_none_or(|o| o.as_str() != cand.as_str()) {
-        return Ok(cand);
-      }
-    }
+  out.set_path(&p);
+  out
+}
+fn normalize_prefix(prefix: &str, check_hier: bool, kind: &str) -> FsResult<String> {
+  if prefix.is_empty() || is_scheme_only(prefix) {
+    return Ok(prefix.to_ascii_lowercase());
   }
-  pub(super) async fn stat_opt(url: &Url, prov: &dyn FsProvider, follow: bool, ctx: &OpContext) -> FsResult<Option<Stats>> {
-    if !prov.supported_ops().stat {
-      return Ok(None);
+  let url = Url::parse(prefix).map_err(|e| FsError::invalid_path(None, format!("invalid {kind} prefix {prefix:?}")).with_cause(e))?;
+  assert_location(&url)?;
+  let h = url.as_str();
+  Ok(if (!check_hier || is_hierarchical(&url)) && !h.ends_with('/') { format!("{h}/") } else { h.to_owned() })
+}
+fn path_prefix_match(pre: &str, path: &str) -> bool {
+  pre.is_empty() || path == pre || (path.len() > pre.len() && path.starts_with(pre) && path.as_bytes()[pre.len()] == b'/')
+}
+pub fn encode_name(name: &str) -> String {
+  utf8_percent_encode(name, NAME_ENCODE_SET).to_string()
+}
+pub fn decode_percent_strict_result(input: &str) -> Result<String, &'static str> {
+  let (b, mut i) = (input.as_bytes(), 0);
+  while let Some(rel) = b[i..].iter().position(|&c| c == b'%') {
+    let p = i + rel;
+    if !b.get(p + 1).is_some_and(u8::is_ascii_hexdigit) || !b.get(p + 2).is_some_and(u8::is_ascii_hexdigit) {
+      return Err("malformed percent-encoding");
     }
-    match prov.stat(url.clone(), follow, ctx).await {
-      Ok(s) => Ok(Some(s)),
-      Err(e) if e.code == FsErrorCode::NotFound => Ok(None),
-      Err(e) => Err(e),
-    }
+    i = p + 3;
   }
-  pub(super) async fn resolve_write_target(
-    url: &Url, prefix: &str, prov: &dyn FsProvider, owns: &(impl Fn(&Url) -> bool + ?Sized), staged: bool, exclusive: bool, ctx: &OpContext,
-  ) -> FsResult<(Url, Option<Stats>)> {
-    let chk = |d: &Url| ensure(!staged || is_hierarchical(d), || FsError::not_supported(Some(url.clone()), format!("cannot stage beside {d}")));
-    if is_dir_url(url) {
-      return Ok((url.clone(), None));
-    }
-    let stats = stat_opt(url, prov, false, ctx).await?;
-    let parents = is_hierarchical(url) && !prefix.is_empty() && url.as_str().len() > prefix.len() && url.as_str()[prefix.len()..].contains('/');
-    if !prov.supported_ops().realpath || (exclusive && stats.is_some()) || (!parents && stats.as_ref().map(|s| s.entry_type) != Some(EntryType::Symlink)) {
-      chk(url)?;
-      return Ok((url.clone(), stats));
-    }
-    let mut dest = prov.realpath(url.clone(), ctx).await?.url;
-    if !owns(&dest)
-      && !prefix.is_empty()
-      && !prefix.ends_with(':')
-      && let Ok(pu) = Url::parse(prefix)
-      && pu.path() != "/"
+  percent_decode_str(input).decode_utf8().map(Cow::into_owned).map_err(|_| "invalid UTF-8")
+}
+pub fn decode_percent_strict(input: &str) -> Option<String> {
+  decode_percent_strict_result(input).ok()
+}
+fn to_segments(names: &[&str], prefix: &str, base: &Url) -> Vec<String> {
+  let mut segs: Vec<String> = Vec::new();
+  for &n in names.iter().filter(|&&n| !n.is_empty() && n != ".") {
+    let (mut enc, b) = (encode_name(n), n.as_bytes());
+    if base.scheme() == "file"
+      && b.len() == 2
+      && b[0].is_ascii_alphabetic()
+      && b[1] == b'|'
+      && (segs.is_empty() || segs.last().map(String::as_str) == Some(".."))
+      && base.join(&format!("{prefix}{}{}{n}", segs.join("/"), if segs.is_empty() { "" } else { "/" })).is_ok_and(|u| u.path() == format!("/{}:", &n[..1]))
     {
-      let base = prov.realpath(pu.clone(), ctx).await?.url;
-      let b = base.as_str().trim_end_matches('/');
-      if dest.as_str() == b {
-        dest = pu;
-      } else if let Some(r) = dest.as_str().strip_prefix(b).and_then(|s| s.strip_prefix('/'))
-        && let Ok(u) = Url::parse(&format!("{prefix}{r}"))
-      {
-        dest = u;
-      }
+      enc = format!("{}%7C", &n[..1]);
     }
-    ensure(owns(&dest), || fserr(FsErrorCode::CrossesDevices, url, format!("cross-mount write {url} -> {dest}")))?;
-    if is_dir_url(&dest) {
-      return Ok((dest, None));
-    }
-    chk(&dest)?;
-    Ok((dest.clone(), stat_opt(&dest, prov, false, ctx).await?))
+    segs.push(enc);
   }
+  segs
+}
+pub fn resolve_path(path: impl Into<PathInput>, base: Option<&Url>) -> FsResult<Url> {
+  let (input, bad) = (path.into(), |m: &str, inp: &PathInput| FsError::invalid_path(None, format!("{m}: {inp:?}")));
+  match &input {
+    PathInput::Url(u) => Ok(u.clone()),
+    PathInput::Path(s) if is_url(s) => Url::parse(s).map_err(|e| FsError::invalid_path(None, format!("invalid URL {s:?}")).with_cause(e)),
+    _ => {
+      let base = base.ok_or_else(|| bad("missing base URL", &input))?;
+      if let PathInput::Segments(ns) = &input {
+        ensure(!ns.iter().any(|n| n.is_empty() || n == "." || n == ".." || n.contains('/')), || bad("invalid segment", &input))?;
+      }
+      ensure(is_hierarchical(base), || inv_path(base, format!("non-hierarchical {base}")))?;
+      let mut dir = base.clone();
+      strip_to_dir(&mut dir);
+      let reference = match &input {
+        PathInput::Path(s) => {
+          let (mut p, b) = (s.as_str(), s.as_bytes());
+          let pref: String = if b.len() >= 3 && matches!(b[0], b'/' | b'\\') && matches!(b[1], b'/' | b'\\') && !matches!(b[2], b'/' | b'\\') {
+            let (rest, end) = (&p[2..], p[2..].find(['/', '\\']).unwrap_or(p.len() - 2));
+            p = &rest[end..];
+            format!("//{}/", &rest[..end])
+          } else if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\') {
+            (if dir.scheme() == "file" { "///" } else { "/" }).into()
+          } else if p.starts_with(['/', '\\']) {
+            "/".into()
+          } else {
+            "./".into()
+          };
+          let names: Vec<&str> = p.split(['/', '\\']).collect();
+          let segs = to_segments(&names, &pref, &dir);
+          let is_d = !segs.is_empty() && matches!(names.last().copied().unwrap_or(""), "" | "." | "..");
+          format!("{pref}{}{}", segs.join("/"), if is_d { "/" } else { "" })
+        }
+        PathInput::Segments(ns) => format!("./{}", to_segments(&ns.iter().map(String::as_str).collect::<Vec<_>>(), "./", &dir).join("/")),
+        PathInput::Url(_) => unreachable!(),
+      };
+      dir.join(&reference).map_err(|e| bad("join failed", &input).with_cause(e))
+    }
+  }
+}
+pub fn assert_location(url: &Url) -> FsResult<()> {
+  let href = url.as_str();
+  if !url.path().starts_with('/') && !href.starts_with(&format!("{}://", url.scheme())) {
+    return Ok(());
+  }
+  ensure(url.query().is_none() && url.fragment().is_none() && !href.ends_with(['?', '#']), || inv_path(url, format!("query/fragment disallowed: {href}")))?;
+  url.path().split('/').try_for_each(|seg| {
+    ensure(!seg.to_ascii_lowercase().contains("%2f"), || inv_path(url, format!("encoded '/' disallowed: {href}")))?;
+    percent_decode_segment(seg, url).map(|_| ())
+  })
+}
+
+pub fn is_temporary_file(name: &str) -> bool {
+  let b = name.as_bytes();
+  b.len() == 24 && name[..8].eq_ignore_ascii_case(".cordis-") && name[20..].eq_ignore_ascii_case(".tmp") && b[8..20].iter().all(u8::is_ascii_hexdigit)
+}
+pub fn temporary_url(url: &Url, occupied: Option<&Url>) -> FsResult<Url> {
+  let raw = url.path().rsplit('/').next().unwrap_or(url.path());
+  let leaf = percent_decode_segment(raw, url).unwrap_or_else(|_| raw.to_owned());
+  loop {
+    let name = next_temp_name(&leaf);
+    let cand = url.join(&name).map_err(|e| not_sup(url, format!("cannot stage beside {url}")).with_cause(e))?;
+    if occupied.is_none_or(|o| o.as_str() != cand.as_str()) {
+      return Ok(cand);
+    }
+  }
+}
+async fn stat_opt(url: &Url, prov: &dyn FsProvider, follow: bool, ctx: &OpContext) -> FsResult<Option<Stats>> {
+  if !prov.supported_ops().stat {
+    return Ok(None);
+  }
+  match prov.stat(url.clone(), follow, ctx).await {
+    Ok(s) => Ok(Some(s)),
+    Err(e) if e.code == FsErrorCode::NotFound => Ok(None),
+    Err(e) => Err(e),
+  }
+}
+async fn resolve_write_target(
+  url: &Url, prefix: &str, prov: &dyn FsProvider, owns: &(impl Fn(&Url) -> bool + ?Sized), staged: bool, exclusive: bool, ctx: &OpContext,
+) -> FsResult<(Url, Option<Stats>)> {
+  let chk = |d: &Url| ensure(!staged || is_hierarchical(d), || not_sup(url, format!("cannot stage beside {d}")));
+  if is_dir_url(url) {
+    return Ok((url.clone(), None));
+  }
+  let stats = stat_opt(url, prov, false, ctx).await?;
+  let parents = is_hierarchical(url) && !prefix.is_empty() && url.as_str().len() > prefix.len() && url.as_str()[prefix.len()..].contains('/');
+  if !prov.supported_ops().realpath || (exclusive && stats.is_some()) || (!parents && stats.as_ref().map(|s| s.entry_type) != Some(EntryType::Symlink)) {
+    chk(url)?;
+    return Ok((url.clone(), stats));
+  }
+  let mut dest = prov.realpath(url.clone(), ctx).await?.url;
+  if !owns(&dest)
+    && !prefix.is_empty()
+    && !prefix.ends_with(':')
+    && let Ok(pu) = Url::parse(prefix)
+    && pu.path() != "/"
+  {
+    let base = prov.realpath(pu.clone(), ctx).await?.url;
+    let b = base.as_str().trim_end_matches('/');
+    if dest.as_str() == b {
+      dest = pu;
+    } else if let Some(r) = dest.as_str().strip_prefix(b).and_then(|s| s.strip_prefix('/'))
+      && let Ok(u) = Url::parse(&format!("{prefix}{r}"))
+    {
+      dest = u;
+    }
+  }
+  ensure(owns(&dest), || fserr(FsErrorCode::CrossesDevices, url, format!("cross-mount write {url} -> {dest}")))?;
+  if is_dir_url(&dest) {
+    return Ok((dest, None));
+  }
+  chk(&dest)?;
+  Ok((dest.clone(), stat_opt(&dest, prov, false, ctx).await?))
 }
 
 pub mod provider {
@@ -785,104 +761,81 @@ pub mod provider {
   }
 }
 
-mod ref_ {
-  use super::{ByteStream, FileTimes, Fs, FsError, FsResult, VersionedText, WriteOptions, WriteResult, collect_stream, decode_utf8_strip_bom, percent_decode_segment};
-  use std::fmt;
-  use url::Url;
-  pub enum WriteSource {
-    Bytes(Vec<u8>),
-    Stream(ByteStream),
+pub enum WriteSource {
+  Bytes(Vec<u8>),
+  Stream(ByteStream),
+}
+impl_from!(WriteSource =>
+  Vec<u8>: |b| Self::Bytes(b),
+  &[u8]: |b| Self::Bytes(b.to_vec()),
+  String: |t| Self::Bytes(t.into_bytes()),
+  &str: |t| Self::Bytes(t.as_bytes().to_vec()),
+  ByteStream: |s| Self::Stream(s),
+);
+#[derive(Clone)]
+pub struct FileRef {
+  fs: Fs,
+  url: Url,
+  range: Option<(Option<i64>, Option<i64>)>,
+}
+impl FileRef {
+  fn new(fs: Fs, url: Url) -> Self {
+    Self { fs, url, range: None }
   }
-  impl From<Vec<u8>> for WriteSource {
-    fn from(b: Vec<u8>) -> Self {
-      Self::Bytes(b)
-    }
+  pub fn url(&self) -> &Url {
+    &self.url
   }
-  impl From<&[u8]> for WriteSource {
-    fn from(b: &[u8]) -> Self {
-      Self::Bytes(b.to_vec())
-    }
+  pub fn name(&self) -> String {
+    let raw = self.url.path().trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    percent_decode_segment(raw, &self.url).unwrap_or_else(|_| raw.to_owned())
   }
-  impl From<String> for WriteSource {
-    fn from(t: String) -> Self {
-      Self::Bytes(t.into_bytes())
-    }
+  pub fn slice(&self, start: Option<i64>, end: Option<i64>) -> Self {
+    Self { fs: self.fs.clone(), url: self.url.clone(), range: Some((start, end)) }
   }
-  impl From<&str> for WriteSource {
-    fn from(t: &str) -> Self {
-      Self::Bytes(t.as_bytes().to_vec())
-    }
+  pub fn stream(&self, if_match: Option<String>) -> FsResult<ByteStream> {
+    self.fs.read_stream(&self.url, self.range, if_match)
   }
-  impl From<ByteStream> for WriteSource {
-    fn from(s: ByteStream) -> Self {
-      Self::Stream(s)
-    }
+  pub async fn bytes(&self, if_match: Option<String>) -> FsResult<Vec<u8>> {
+    collect_stream(self.stream(if_match)?).await
   }
-  #[derive(Clone)]
-  pub struct FileRef {
-    fs: Fs,
-    url: Url,
-    range: Option<(Option<i64>, Option<i64>)>,
+  pub async fn text(&self, if_match: Option<String>) -> FsResult<String> {
+    Ok(decode_utf8_strip_bom(self.bytes(if_match).await?))
   }
-  impl FileRef {
-    pub(super) fn new(fs: Fs, url: Url) -> Self {
-      Self { fs, url, range: None }
-    }
-    pub fn url(&self) -> &Url {
-      &self.url
-    }
-    pub fn name(&self) -> String {
-      let raw = self.url.path().trim_end_matches('/').rsplit('/').next().unwrap_or("");
-      percent_decode_segment(raw, &self.url).unwrap_or_else(|_| raw.to_owned())
-    }
-    pub fn slice(&self, start: Option<i64>, end: Option<i64>) -> Self {
-      Self { fs: self.fs.clone(), url: self.url.clone(), range: Some((start, end)) }
-    }
-    pub fn stream(&self, if_match: Option<String>) -> FsResult<ByteStream> {
-      self.fs.read_stream(&self.url, self.range, if_match)
-    }
-    pub async fn bytes(&self, if_match: Option<String>) -> FsResult<Vec<u8>> {
-      collect_stream(self.stream(if_match)?).await
-    }
-    pub async fn text(&self, if_match: Option<String>) -> FsResult<String> {
-      Ok(decode_utf8_strip_bom(self.bytes(if_match).await?))
-    }
-    pub async fn text_with_version(&self, if_match: Option<String>) -> FsResult<VersionedText> {
-      let r = self.fs.open_read(&self.url, self.range, if_match)?.await?;
-      Ok(VersionedText { text: decode_utf8_strip_bom(collect_stream(r.stream).await?), version: r.version })
-    }
-    fn reject_slice(&self, action: &str) -> FsResult<()> {
-      if self.range.is_some() { Err(FsError::invalid_path(Some(self.url.clone()), format!("cannot {action} a slice"))) } else { Ok(()) }
-    }
-    pub async fn write(&self, data: impl Into<WriteSource>, opts: WriteOptions) -> FsResult<WriteResult> {
-      self.reject_slice("write")?;
-      self.fs.write_source(&self.url, data.into(), opts).await
-    }
-    pub async fn append(&self, data: impl Into<WriteSource>, mut opts: WriteOptions) -> FsResult<WriteResult> {
-      self.reject_slice("append to")?;
-      opts.append = true;
-      self.fs.write_source(&self.url, data.into(), opts).await
-    }
-    pub async fn set_permissions(&self, mode: u32) -> FsResult<()> {
-      self.fs.set_permissions(self.url.clone(), mode).await
-    }
-    pub async fn truncate(&self, len: u64) -> FsResult<()> {
-      self.reject_slice("truncate")?;
-      self.fs.truncate(self.url.clone(), len).await
-    }
-    pub async fn set_times(&self, times: FileTimes) -> FsResult<()> {
-      self.fs.set_times(self.url.clone(), times).await
-    }
+  pub async fn text_with_version(&self, if_match: Option<String>) -> FsResult<VersionedText> {
+    let r = self.fs.open_read(&self.url, self.range, if_match)?.await?;
+    Ok(VersionedText { text: decode_utf8_strip_bom(collect_stream(r.stream).await?), version: r.version })
   }
-  impl fmt::Debug for FileRef {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-      f.debug_struct("FileRef").field("url", &self.url.as_str()).field("range", &self.range).finish()
-    }
+  fn reject_slice(&self, action: &str) -> FsResult<()> {
+    ensure(self.range.is_none(), || inv_path(&self.url, format!("cannot {action} a slice")))
+  }
+  pub async fn write(&self, data: impl Into<WriteSource>, opts: WriteOptions) -> FsResult<WriteResult> {
+    self.reject_slice("write")?;
+    self.fs.write_source(&self.url, data.into(), opts).await
+  }
+  pub async fn append(&self, data: impl Into<WriteSource>, mut opts: WriteOptions) -> FsResult<WriteResult> {
+    self.reject_slice("append to")?;
+    opts.append = true;
+    self.fs.write_source(&self.url, data.into(), opts).await
+  }
+  pub async fn set_permissions(&self, mode: u32) -> FsResult<()> {
+    self.fs.set_permissions(self.url.clone(), mode).await
+  }
+  pub async fn truncate(&self, len: u64) -> FsResult<()> {
+    self.reject_slice("truncate")?;
+    self.fs.truncate(self.url.clone(), len).await
+  }
+  pub async fn set_times(&self, times: FileTimes) -> FsResult<()> {
+    self.fs.set_times(self.url.clone(), times).await
+  }
+}
+impl fmt::Debug for FileRef {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("FileRef").field("url", &self.url.as_str()).field("range", &self.range).finish()
   }
 }
 
 pub mod intercept {
-  use super::{FsResult, normalize_prefix, path::path_prefix_match};
+  use super::{FsResult, normalize_prefix, path_prefix_match};
   use serde::{Deserialize, Serialize};
   use std::{
     collections::HashMap,
@@ -926,28 +879,14 @@ pub mod intercept {
       Self(bits & 7)
     }
   }
-  impl BitOr for FsPermissionSet {
-    type Output = Self;
-    fn bitor(self, r: Self) -> Self {
-      Self(self.0 | r.0)
-    }
+  macro_rules! impl_bitop {
+    ($tr:ident, $fn:ident, $op:tt, $tr_a:ident, $fn_a:ident, $op_a:tt) => {
+      impl $tr for FsPermissionSet { type Output = Self; fn $fn(self, r: Self) -> Self { Self(self.0 $op r.0) } }
+      impl $tr_a for FsPermissionSet { fn $fn_a(&mut self, r: Self) { self.0 $op_a r.0; } }
+    };
   }
-  impl BitOrAssign for FsPermissionSet {
-    fn bitor_assign(&mut self, r: Self) {
-      self.0 |= r.0;
-    }
-  }
-  impl BitAnd for FsPermissionSet {
-    type Output = Self;
-    fn bitand(self, r: Self) -> Self {
-      Self(self.0 & r.0)
-    }
-  }
-  impl BitAndAssign for FsPermissionSet {
-    fn bitand_assign(&mut self, r: Self) {
-      self.0 &= r.0;
-    }
-  }
+  impl_bitop!(BitOr, bitor, |, BitOrAssign, bitor_assign, |=);
+  impl_bitop!(BitAnd, bitand, &, BitAndAssign, bitand_assign, &=);
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
   pub struct FsInterceptRule {
     pub prefix: String,
@@ -1994,7 +1933,7 @@ pub mod glob {
 }
 
 pub mod filter {
-  use super::{FsError, FsResult, GlobPattern, glob::as_literal, path::path_prefix_match};
+  use super::{FsError, FsResult, GlobPattern, glob::as_literal, path_prefix_match};
   use std::sync::Arc;
   pub type FilterPredicate = Arc<dyn Fn(&str, bool) -> bool + Send + Sync>;
   #[derive(Clone)]
@@ -2127,7 +2066,7 @@ struct Mount {
 }
 impl Mount {
   fn require_op(&self, chk: fn(SupportedOps) -> bool, name: &str, url: &Url) -> FsResult<()> {
-    ensure(chk(self.provider.supported_ops()), || FsError::not_supported(Some(url.clone()), format!("the provider mounted at {} does not support {name}()", self.prefix)))
+    ensure(chk(self.provider.supported_ops()), || not_sup(url, format!("the provider mounted at {} does not support {name}()", self.prefix)))
   }
 }
 #[derive(Default)]
@@ -2265,7 +2204,7 @@ fn conf_root(policy: Option<&FsPolicy>, url: &Url, req: FsPermissionSet, op: &st
   let Some(pol) = policy.filter(|p| p.requires_local_confinement(url, req)) else {
     return Ok(None);
   };
-  Ok(Some(pol.confinement_root(url, req).and_then(|u| u.to_file_path().ok()).ok_or_else(|| FsError::intercept_denied(Some(url.clone()), format!("policy denied {op}() for {url}")))?))
+  Ok(Some(pol.confinement_root(url, req).and_then(|u| u.to_file_path().ok()).ok_or_else(|| denied(url, format!("policy denied {op}() for {url}")))?))
 }
 #[cfg(target_arch = "wasm32")]
 fn conf_root(_: Option<&FsPolicy>, _: &Url, _: FsPermissionSet, _: &str) -> FsResult<Option<PathBuf>> {
@@ -2308,7 +2247,7 @@ fn redact_err(policy: Option<&FsPolicy>, mut err: FsError, requested: &Url, req:
   if let (Some(pol), Some(eu)) = (policy, &err.url)
     && !pol.permits(eu, req)
   {
-    return FsError::intercept_denied(Some(requested.clone()), format!("policy denied {op}()"));
+    return denied(requested, format!("policy denied {op}()"));
   }
   if policy.is_some() && err.code == FsErrorCode::InterceptDenied {
     err.url = Some(Box::new(requested.clone()));
@@ -2330,7 +2269,7 @@ async fn resolve_policy_url_with(policy: Option<&FsPolicy>, m: &Mount, url: &Url
     let ctx = op_ctx(conf_root(Some(pol), url, req, op)?);
     canonicalize_for_policy(p, url, pol, req, &ctx).await.map_err(map_err)?
   };
-  ensure(pol.permits(&c, req), || FsError::intercept_denied(Some(url.clone()), format!("policy denied {op}() for {c}")))?;
+  ensure(pol.permits(&c, req), || denied(url, format!("policy denied {op}() for {c}")))?;
   Ok(c)
 }
 async fn resolve_target_with(policy: Option<&FsPolicy>, m: &Mount, url: &Url, req: FsPermissionSet, op: &str, fl: bool) -> FsResult<(Url, OpContext)> {
@@ -2575,13 +2514,15 @@ fn compile_glob(patterns: &[String]) -> FsResult<GlobMatcher> {
 }
 
 impl Fs {
-  pub fn new() -> Self {
+  fn from_base(base_url: Option<Url>) -> Self {
     let st = FsState { next_mount_id: 1, next_watcher_id: 1, mounts: MountTable::default(), watchers: HashMap::new() };
-    Self { inner: Arc::new(FsInner { base_url: None, state: RwLock::new(st) }), base_url: None, policy: None }
+    Self { inner: Arc::new(FsInner { base_url, state: RwLock::new(st) }), base_url: None, policy: None }
+  }
+  pub fn new() -> Self {
+    Self::from_base(None)
   }
   pub fn with_base_url(base: impl Into<PathInput>) -> FsResult<Self> {
-    let st = FsState { next_mount_id: 1, next_watcher_id: 1, mounts: MountTable::default(), watchers: HashMap::new() };
-    Ok(Self { inner: Arc::new(FsInner { base_url: Some(norm_base(resolve_path(base, None)?)?), state: RwLock::new(st) }), base_url: None, policy: None })
+    Ok(Self::from_base(Some(norm_base(resolve_path(base, None)?)?)))
   }
   pub fn base_url(&self) -> Option<&Url> {
     self.base_url.as_ref().or(self.inner.base_url.as_ref())
@@ -2599,7 +2540,7 @@ impl Fs {
     self.match_mount(url).ok_or_else(|| fserr(FsErrorCode::NoProvider, url, format!("no provider for {url}")))
   }
   fn check_policy(&self, url: &Url, req: FsPermissionSet, op: &str) -> FsResult<()> {
-    if self.policy.as_ref().is_none_or(|p| p.permits(url, req)) { Ok(()) } else { Err(FsError::intercept_denied(Some(url.clone()), format!("policy denied {op}() for {url}"))) }
+    if self.policy.as_ref().is_none_or(|p| p.permits(url, req)) { Ok(()) } else { Err(denied(url, format!("policy denied {op}() for {url}"))) }
   }
   fn redact_policy_err(&self, err: FsError, requested: &Url, req: FsPermissionSet, op: &str) -> FsError {
     redact_err(self.policy.as_deref(), err, requested, req, op)
@@ -2710,7 +2651,7 @@ impl Fs {
   }
   pub async fn symlink(&self, target: impl Into<String>, link: impl Into<PathInput>) -> FsResult<()> {
     let (target, u) = (target.into(), self.resolve(link)?);
-    ensure(!target.is_empty(), || FsError::invalid_path(Some(u.clone()), "empty symlink target"))?;
+    ensure(!target.is_empty(), || inv_path(&u, "empty symlink target"))?;
     self.check_policy(&u, FsPermissionSet::WRITE, "symlink")?;
     let m = self.route(&u)?;
     m.require_op(|o| o.symlink, "symlink", &u)?;
@@ -2934,7 +2875,7 @@ impl Fs {
     mount.require_op(|o| o.read, "read", url)?;
     let (ops, caps) = (mount.provider.supported_ops(), mount.provider.capabilities());
     let native = if_match.is_some() && caps.conditional.read;
-    ensure(if_match.is_none() || native || has_ver_stat(mount.provider.as_ref()), || FsError::not_supported(Some(url.clone()), "conditional read not supported"))?;
+    ensure(if_match.is_none() || native || has_ver_stat(mount.provider.as_ref()), || not_sup(url, "conditional read not supported"))?;
     let (url, policy) = (url.clone(), self.policy.clone());
     Ok(async move {
       let (p, req_url) = (mount.provider.as_ref(), url.clone());
@@ -2970,12 +2911,12 @@ impl Fs {
     let mount = self.route(url)?;
     mount.require_op(|o| o.write, "write", url)?;
     let (p, caps, ops) = (mount.provider.as_ref(), mount.provider.capabilities(), mount.provider.supported_ops());
-    ensure(!opts.append || caps.append, || FsError::not_supported(Some(url.clone()), "append not supported"))?;
-    ensure(!opts.exclusive || caps.exclusive, || FsError::not_supported(Some(url.clone()), "exclusive write not supported"))?;
+    ensure(!opts.append || caps.append, || not_sup(url, "append not supported"))?;
+    ensure(!opts.exclusive || caps.exclusive, || not_sup(url, "exclusive write not supported"))?;
     let staged = opts.atomic && !caps.atomic;
-    ensure(!staged || (!opts.exclusive && caps.exclusive && ops.rename && ops.remove), || FsError::not_supported(Some(url.clone()), "atomic write not supported"))?;
+    ensure(!staged || (!opts.exclusive && caps.exclusive && ops.rename && ops.remove), || not_sup(url, "atomic write not supported"))?;
     let native = opts.if_match.is_some() && !staged && caps.conditional.write;
-    ensure(opts.if_match.is_none() || native || has_ver_stat(p), || FsError::not_supported(Some(url.clone()), "conditional write not supported"))?;
+    ensure(opts.if_match.is_none() || native || has_ver_stat(p), || not_sup(url, "conditional write not supported"))?;
     let body = match source {
       WriteSource::Bytes(b) => WriteBody::Bytes(b),
       WriteSource::Stream(s) => WriteBody::Stream(Arc::new(Mutex::new(StreamSlot { stream: Some(s), polled: false }))),
@@ -2988,7 +2929,7 @@ impl Fs {
       let target = if opts.atomic {
         ensure(!is_dir_url(url), || fserr(FsErrorCode::IsADirectory, url, "expected file"))?;
         let cand = temporary_url(url, None)?;
-        ensure(pol.permits(&cand, FsPermissionSet::WRITE), || FsError::intercept_denied(Some(url.clone()), format!("policy denied write() for {url}")))?;
+        ensure(pol.permits(&cand, FsPermissionSet::WRITE), || denied(url, format!("policy denied write() for {url}")))?;
         cand
       } else {
         url.clone()
@@ -3028,14 +2969,14 @@ impl Fs {
       return p.write(dest, body.take(), fwd, &dest_ctx).await;
     }
     if let Some(ref s) = stats {
-      ensure(s.entry_type == EntryType::File, || FsError::not_supported(Some(url.clone()), format!("cannot replace {:?}", s.entry_type)))?;
+      ensure(s.entry_type == EntryType::File, || not_sup(url, format!("cannot replace {:?}", s.entry_type)))?;
       ensure(s.mode.is_none_or(|m| (m & 0o222) != 0), || fserr(FsErrorCode::PermissionDenied, &dest, "permission denied"))?;
     }
     (fwd.exclusive, fwd.mode) = (true, opts.mode.or_else(|| stats.as_ref().and_then(|s| s.mode)));
     let (mut temp, mut temp_root) = (None, None);
     for attempt in 0..ATOMIC_TEMP_ATTEMPTS {
       let cand = temporary_url(&dest, None)?;
-      ensure(owns(&cand), || FsError::not_supported(Some(url.clone()), "cannot stage in mount"))?;
+      ensure(owns(&cand), || not_sup(url, "cannot stage in mount"))?;
       let tr = conf_root(self.policy.as_deref(), &cand, FsPermissionSet::WRITE, "write")?;
       let tr_ctx = op_ctx(tr.clone());
       match p.write(cand.clone(), body.take(), fwd.clone(), &tr_ctx).await {
@@ -3111,7 +3052,7 @@ impl Fs {
       let r = mount
         .provider
         .resolve_watch_url_with_policy(&url, Some(pol))
-        .ok_or_else(|| FsError::intercept_denied(Some(url.clone()), "provider missing resolve_watch_url()"))?
+        .ok_or_else(|| denied(&url, "provider missing resolve_watch_url()"))?
         .map_err(|e| self.redact_policy_err(e, &url, FsPermissionSet::WATCH, "watch"))?;
       self.check_policy(&r, FsPermissionSet::WATCH, "watch")?;
       url = r;
