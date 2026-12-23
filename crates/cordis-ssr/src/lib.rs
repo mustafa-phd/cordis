@@ -856,53 +856,26 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
         out.push('>');
         if !is_void_tag(tag) {
           if tag.eq_ignore_ascii_case("head") && tmpl.is_none() {
-            match &mut mode {
-              Mode::InOrder(segs, _) => push_seg(segs, out, Seg::HeadTag(tag, ch)),
-              Mode::Ooo(pend) => {
-                if let Some(hs) = head.as_deref_mut() {
-                  if hs.span.is_none() {
-                    let mut local = std::mem::take(&mut hs.hoisted);
-                    local.extend(ch);
-                    let mut keys = vec![None; local.0.len()];
-                    for (k, i) in local.1 {
-                      keys[i] = Some(k);
-                    }
-                    let head_start = out.len();
-                    let mut sub_st = Vec::with_capacity(4);
-                    for (child, key) in local.0.into_iter().zip(keys) {
-                      let item_start = out.len();
-                      sub_st.push(Frame::Node(child));
-                      walk(&mut sub_st, out, None, None, Mode::Ooo(pend.as_deref_mut()));
-                      if let Some(k) = key {
-                        hs.emitted.insert(k, (item_start, out.len()));
-                      }
-                    }
-                    hs.span = Some((head_start, out.len()));
-                  } else {
-                    hs.hoisted.extend(ch);
-                  }
-                  out.extend(["</", tag, ">"]);
-                } else {
-                  st.push(Frame::Close(tag));
-                  push_rev(st, ch);
+            if let Mode::InOrder(segs, _) = &mut mode {
+              push_seg(segs, out, Seg::HeadTag(tag, ch));
+            } else if let Some(hs) = head.as_deref_mut() {
+              if hs.span.is_none() {
+                let mut local = std::mem::take(&mut hs.hoisted);
+                local.extend(ch);
+                let mut keys = vec![None; local.0.len()];
+                for (k, i) in local.1 {
+                  keys[i] = Some(k);
                 }
-              }
-              Mode::Sync(suspended) => {
-                if let Some(hs) = head.as_deref_mut() {
-                  if hs.span.is_none() {
-                    let mut local = std::mem::take(&mut hs.hoisted);
-                    local.extend(ch);
-                    let mut keys = vec![None; local.0.len()];
-                    for (k, i) in local.1 {
-                      keys[i] = Some(k);
-                    }
-                    let head_start = out.len();
-                    let mut iter = local.0.into_iter().zip(keys);
-                    let mut sub_st = Vec::with_capacity(4);
-                    let mut hit_suspense = false;
-                    while let Some((child, key)) = iter.next() {
-                      let item_start = out.len();
-                      sub_st.push(Frame::Node(child));
+                let head_start = out.len();
+                let mut iter = local.0.into_iter().zip(keys);
+                let mut sub_st = Vec::with_capacity(4);
+                let mut hit_suspense = false;
+                while let Some((child, key)) = iter.next() {
+                  let item_start = out.len();
+                  sub_st.push(Frame::Node(child));
+                  match &mut mode {
+                    Mode::Ooo(pend) => walk(&mut sub_st, out, None, None, Mode::Ooo(pend.as_deref_mut())),
+                    Mode::Sync(suspended) => {
                       walk(&mut sub_st, out, None, None, Mode::Sync(suspended));
                       if let Some(susp) = suspended.as_mut() {
                         let partial = out.split_off(item_start);
@@ -913,23 +886,24 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
                         hit_suspense = true;
                         break;
                       }
-                      if let Some(k) = key {
-                        hs.emitted.insert(k, (item_start, out.len()));
-                      }
                     }
-                    if hit_suspense {
-                      break;
-                    }
-                    hs.span = Some((head_start, out.len()));
-                  } else {
-                    hs.hoisted.extend(ch);
+                    Mode::InOrder(..) => unreachable!(),
                   }
-                  out.extend(["</", tag, ">"]);
-                } else {
-                  st.push(Frame::Close(tag));
-                  push_rev(st, ch);
+                  if let Some(k) = key {
+                    hs.emitted.insert(k, (item_start, out.len()));
+                  }
                 }
+                if hit_suspense {
+                  break;
+                }
+                hs.span = Some((head_start, out.len()));
+              } else {
+                hs.hoisted.extend(ch);
               }
+              out.extend(["</", tag, ">"]);
+            } else {
+              st.push(Frame::Close(tag));
+              push_rev(st, ch);
             }
           } else {
             if let Some(state) = tmpl.as_deref_mut() {
@@ -1022,6 +996,24 @@ fn patch_head(mut html: String, span: Option<HeadSpan>, mut replacements: Vec<(u
   html.insert_str(pos, &appends);
   html
 }
+enum HoistTarget {
+  Skip,
+  Replace(HeadSpan),
+  Append,
+}
+fn resolve_hoist_target(emitted: &mut HashMap<HeadKey, HeadSpan>, node: &Html) -> HoistTarget {
+  match head_key(node) {
+    Some(k) if k.0 => match emitted.entry(k) {
+      std::collections::hash_map::Entry::Vacant(e) => {
+        e.insert((0, 0));
+        HoistTarget::Append
+      }
+      std::collections::hash_map::Entry::Occupied(_) => HoistTarget::Skip,
+    },
+    Some(k) => emitted.get(&k).copied().map_or(HoistTarget::Append, HoistTarget::Replace),
+    None => HoistTarget::Append,
+  }
+}
 fn render_hoisted_ooo(hs: &mut HeadState, mut pend: Option<&mut Pend>) -> (Vec<(usize, usize, String)>, String) {
   let nodes = std::mem::take(&mut hs.hoisted).0;
   if nodes.is_empty() {
@@ -1029,23 +1021,14 @@ fn render_hoisted_ooo(hs: &mut HeadState, mut pend: Option<&mut Pend>) -> (Vec<(
   }
   let (mut replacements, mut appends) = (Vec::new(), String::new());
   for node in nodes {
-    match head_key(&node) {
-      Some(k) if k.0 => {
-        if let std::collections::hash_map::Entry::Vacant(e) = hs.emitted.entry(k) {
-          e.insert((0, 0));
-          walk_v(vec![node], &mut appends, None, None, pend.as_deref_mut());
-        }
+    match resolve_hoist_target(&mut hs.emitted, &node) {
+      HoistTarget::Skip => {}
+      HoistTarget::Replace((s, e)) => {
+        let mut buf = String::new();
+        walk_v(vec![node], &mut buf, None, None, pend.as_deref_mut());
+        replacements.push((s, e, buf));
       }
-      Some(k) => {
-        if let Some(&(s, e)) = hs.emitted.get(&k) {
-          let mut buf = String::new();
-          walk_v(vec![node], &mut buf, None, None, pend.as_deref_mut());
-          replacements.push((s, e, buf));
-        } else {
-          walk_v(vec![node], &mut appends, None, None, pend.as_deref_mut());
-        }
-      }
-      None => walk_v(vec![node], &mut appends, None, None, pend.as_deref_mut()),
+      HoistTarget::Append => walk_v(vec![node], &mut appends, None, None, pend.as_deref_mut()),
     }
   }
   (replacements, appends)
@@ -1200,11 +1183,11 @@ fn walk_or_in_order(html: Html, to: To) -> WalkOutcome {
   let (mut replacements, mut appends) = (Vec::new(), String::new());
   let mut iter = std::mem::take(&mut hs.hoisted).0.into_iter();
   while let Some(node) = iter.next() {
-    let key = head_key(&node);
-    if key.as_ref().is_some_and(|k| k.0 && hs.emitted.contains_key(k)) {
-      continue;
-    }
-    let target = key.as_ref().and_then(|k| (!k.0).then(|| hs.emitted.get(k).copied()).flatten());
+    let target = match resolve_hoist_target(&mut hs.emitted, &node) {
+      HoistTarget::Skip => continue,
+      HoistTarget::Replace(span) => Some(span),
+      HoistTarget::Append => None,
+    };
     let mut sub_st = vec![Frame::Node(node)];
     let mut buf = String::new();
     walk(&mut sub_st, &mut buf, None, None, Mode::Sync(&mut suspended));
@@ -1335,7 +1318,7 @@ impl InOrderState {
     let pending_ops = std::mem::take(&mut self.hs.pending_ops);
     let nodes = std::mem::take(&mut self.hs.hoisted).0;
     let span = self.hs.span.take();
-    let emitted = std::mem::take(&mut self.hs.emitted);
+    let mut emitted = std::mem::take(&mut self.hs.emitted);
     let (mut replacements, mut appends) = (Vec::new(), String::new());
     for (target, segs) in pending_ops {
       if let Some((s, e)) = target {
@@ -1347,11 +1330,11 @@ impl InOrderState {
       }
     }
     for node in nodes {
-      let key = head_key(&node);
-      if key.as_ref().is_some_and(|k| k.0 && emitted.contains_key(k)) {
-        continue;
-      }
-      let target = key.as_ref().and_then(|k| (!k.0).then(|| emitted.get(k).copied()).flatten());
+      let target = match resolve_hoist_target(&mut emitted, &node) {
+        HoistTarget::Skip => continue,
+        HoistTarget::Replace(span) => Some(span),
+        HoistTarget::Append => None,
+      };
       let segs = self.walk(node, to);
       if let Some((s, e)) = target {
         let mut buf = String::new();
