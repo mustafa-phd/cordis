@@ -7,12 +7,13 @@ use std::hash::Hash;
 
 pub mod body;
 pub mod config;
+pub mod cookie;
 pub mod service;
+pub mod sse;
 pub mod ssrf;
 pub mod transport;
 pub mod types;
 
-pub use config::cookie;
 pub mod wire {
   pub use crate::config::{default_port, normalize_method, resolve_url, sanitize_parsed_url, sanitize_url};
   pub fn is_scheme_only(input: &str) -> bool {
@@ -22,9 +23,10 @@ pub mod wire {
 
 pub use body::*;
 pub use bytes::Bytes;
-pub use config::cookie::*;
 pub use config::*;
+pub use cookie::*;
 pub use service::*;
+pub use sse::*;
 pub use ssrf::*;
 pub use transport::*;
 pub use types::*;
@@ -109,33 +111,10 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
   }
 
   pub fn clear(&mut self) {
-    self.map.clear();
-    self.entries.clear();
-    self.free.clear();
-    self.head = None;
-    self.tail = None;
+    let _ = self.drain_all();
   }
 
-  fn move_to_tail(&mut self, idx: usize) {
-    if self.tail == Some(idx) {
-      return;
-    }
-    let Some(entry) = self.entries[idx].as_ref() else {
-      return;
-    };
-    let (prev, next) = (entry.prev, entry.next);
-    if let Some(p) = prev {
-      if let Some(pe) = self.entries[p].as_mut() {
-        pe.next = next;
-      }
-    } else {
-      self.head = next;
-    }
-    if let Some(n) = next
-      && let Some(ne) = self.entries[n].as_mut()
-    {
-      ne.prev = prev;
-    }
+  fn link_tail(&mut self, idx: usize) {
     let old_tail = self.tail;
     if let Some(t) = old_tail {
       if let Some(te) = self.entries[t].as_mut() {
@@ -149,6 +128,28 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
       cur.next = None;
     }
     self.tail = Some(idx);
+  }
+
+  fn move_to_tail(&mut self, idx: usize) {
+    if self.tail == Some(idx) {
+      return;
+    }
+    let Some((prev, next)) = self.entries[idx].as_ref().map(|e| (e.prev, e.next)) else {
+      return;
+    };
+    if let Some(p) = prev {
+      if let Some(pe) = self.entries[p].as_mut() {
+        pe.next = next;
+      }
+    } else {
+      self.head = next;
+    }
+    if let Some(n) = next
+      && let Some(ne) = self.entries[n].as_mut()
+    {
+      ne.prev = prev;
+    }
+    self.link_tail(idx);
   }
 
   fn pop_front(&mut self) -> Option<V> {
@@ -179,23 +180,15 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
     while self.map.len() >= self.cap {
       evicted = self.pop_front();
     }
-    let entry = LruEntry { key: k.clone(), val: v, prev: self.tail, next: None };
+    let entry = LruEntry { key: k.clone(), val: v, prev: None, next: None };
     let idx = if let Some(slot) = self.free.pop() {
       self.entries[slot] = Some(entry);
       slot
     } else {
-      let slot = self.entries.len();
       self.entries.push(Some(entry));
-      slot
+      self.entries.len() - 1
     };
-    if let Some(old_tail) = self.tail {
-      if let Some(te) = self.entries[old_tail].as_mut() {
-        te.next = Some(idx);
-      }
-    } else {
-      self.head = Some(idx);
-    }
-    self.tail = Some(idx);
+    self.link_tail(idx);
     self.map.insert(k, idx);
     evicted
   }

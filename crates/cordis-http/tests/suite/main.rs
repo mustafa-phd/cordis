@@ -8,6 +8,8 @@ mod abort_lifecycle;
 #[cfg(not(target_arch = "wasm32"))]
 mod buffered_fast_path;
 #[cfg(not(target_arch = "wasm32"))]
+mod cookie_jar;
+#[cfg(not(target_arch = "wasm32"))]
 mod deadlines_and_streaming;
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 mod decompression_parity;
@@ -37,6 +39,8 @@ mod proxy_security_perf;
 mod request_builder;
 #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
 mod security_redirects_and_rebinding;
+#[cfg(not(target_arch = "wasm32"))]
+mod sse;
 #[cfg(not(target_arch = "wasm32"))]
 mod ssrf_policy;
 #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
