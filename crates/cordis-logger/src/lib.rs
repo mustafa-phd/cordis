@@ -355,14 +355,19 @@ impl RedactConfig {
     if path.is_empty() {
       return;
     }
-    let lower = path.to_ascii_lowercase();
+    let mut lower = path.to_ascii_lowercase();
     if let Some(pfx) = lower.strip_suffix(".**").or_else(|| lower.strip_suffix(".*")).or_else(|| lower.strip_suffix('.')) {
-      if !pfx.is_empty() {
-        if pfx.contains(['*', '?']) {
+      if pfx.is_empty() {
+        if lower.contains(['*', '?']) {
           self.wildcards.push(lower);
-        } else {
-          self.prefixes.insert(pfx.to_owned());
         }
+      } else if pfx.contains(['*', '?']) {
+        if lower.ends_with('.') {
+          lower.push('*');
+        }
+        self.wildcards.push(lower);
+      } else {
+        self.prefixes.insert(pfx.to_owned());
       }
     } else if lower.contains(['*', '?']) {
       self.wildcards.push(lower);

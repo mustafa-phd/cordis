@@ -334,6 +334,71 @@ fn redact_config_matching_wildcards_apply_and_serde() {
 }
 
 #[test]
+fn redact_config_wildcard_trailing_dot_and_leading_dot_rules() {
+  // Wildcard trailing-dot patterns index with a trailing '*' and match nested keys without over-matching siblings.
+  let trailing = RedactConfig::new(["*.token.", "?.cred."]).with_censor("[MASK]");
+  for hit in ["req.token.secret", "REQ.TOKEN.SECRET", "req.v1.token.nested.value", "a.cred.key", "A.CRED.NESTED"] {
+    assert!(trailing.matches(hit), "expected match for {hit:?}");
+  }
+  for miss in ["", "req.token", "req.token_other.secret", "req.other.secret", "token.secret", "ab.cred.key", "a.cred", "a.cred_extra.key"] {
+    assert!(!trailing.matches(miss), "expected non-match for {miss:?}");
+  }
+  let mut trailing_map = BTreeMap::from([
+    ("req.token.secret".into(), LogValue::from("s1")),
+    ("req.token".into(), LogValue::from("keep1")),
+    ("req.token_other.secret".into(), LogValue::from("keep2")),
+    ("a.cred.key".into(), LogValue::from("s2")),
+    ("ab.cred.key".into(), LogValue::from("keep3")),
+  ]);
+  trailing.apply_to_map(&mut trailing_map);
+  assert_eq!(
+    (trailing_map.get("req.token.secret"), trailing_map.get("req.token"), trailing_map.get("req.token_other.secret"), trailing_map.get("a.cred.key"), trailing_map.get("ab.cred.key"),),
+    (Some(&LogValue::from("[MASK]")), Some(&LogValue::from("keep1")), Some(&LogValue::from("keep2")), Some(&LogValue::from("[MASK]")), Some(&LogValue::from("keep3")))
+  );
+
+  // Leading-dot wildcard rules (.* and .**) stay active in the wildcard index and do not match non-leading-dot keys.
+  for pattern in [".*", ".**"] {
+    let leading = RedactConfig::new([pattern]).with_censor("[DOT]");
+    assert!(!leading.is_empty());
+    for hit in [".secret", ".SECRET", ".nested.secret", "."] {
+      assert!(leading.matches(hit), "pattern {pattern:?} should match {hit:?}");
+    }
+    for miss in ["", "secret", "req.secret", "a.b.secret"] {
+      assert!(!leading.matches(miss), "pattern {pattern:?} should not match {miss:?}");
+    }
+    let mut leading_map = BTreeMap::from([
+      (".secret".into(), LogValue::from("hidden")),
+      (".nested.key".into(), LogValue::from("hidden2")),
+      ("secret".into(), LogValue::from("visible")),
+      ("req.secret".into(), LogValue::from("visible2")),
+    ]);
+    leading.apply_to_map(&mut leading_map);
+    assert_eq!(
+      (leading_map.get(".secret"), leading_map.get(".nested.key"), leading_map.get("secret"), leading_map.get("req.secret")),
+      (Some(&LogValue::from("[DOT]")), Some(&LogValue::from("[DOT]")), Some(&LogValue::from("visible")), Some(&LogValue::from("visible2")))
+    );
+  }
+
+  // Bare non-wildcard "." remains inactive.
+  let bare_dot = RedactConfig::new(["."]);
+  assert!(!bare_dot.matches(".secret") && !bare_dot.matches("secret") && !bare_dot.matches("."));
+
+  // Dynamic mutation (push_path / set_paths) and coexistence with exact + prefix rules.
+  let mut mixed = RedactConfig::new(["password", "auth."]);
+  mixed.push_path("*.token.");
+  mixed.push_path(".*");
+  assert!(mixed.matches("password") && mixed.matches("auth.key") && mixed.matches("req.token.secret") && mixed.matches(".hidden"));
+  assert!(!mixed.matches("auth") && !mixed.matches("req.token") && !mixed.matches("hidden"));
+
+  #[cfg(feature = "json")]
+  {
+    let roundtrip: RedactConfig = serde_json::from_str(&serde_json::to_string(&mixed).unwrap()).unwrap();
+    assert_eq!(roundtrip, mixed);
+    assert!(roundtrip.matches("req.token.secret") && roundtrip.matches(".hidden") && !roundtrip.matches("req.token") && !roundtrip.matches("hidden"));
+  }
+}
+
+#[test]
 fn redact_service_dispatch_hot_reload_and_single_pass_arc_sharing() {
   let svc = service_without_console();
   let rec_a = rec_exporter(LoggerLevel::Info);
