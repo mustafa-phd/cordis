@@ -434,7 +434,7 @@ impl IntegrityLedger {
 #[cfg(feature = "pqc")]
 mod pqc_ledger {
   use super::*;
-  use crate::pqc::{MlDsa65Keypair, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, decode_versioned_postcard};
+  use crate::pqc::{ML_DSA_65_SIGNATURE_LEN, MlDsa65Keypair, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, decode_versioned_postcard};
   use crate::sidecar_path_for;
   use std::path::{Path, PathBuf};
 
@@ -442,6 +442,31 @@ mod pqc_ledger {
   const LEDGER_CHECKPOINT_CONTEXT: &[u8] = b"cordis:integrity:ledger-checkpoint:v1";
   const LEDGER_CHECKPOINT_SIDECAR_EXT: &str = "sig";
   const LEDGER_CHECKPOINT_DOMAIN: &[u8] = b"cordis:integrity:ledger-checkpoint:v1\0";
+
+  #[cfg(not(target_arch = "wasm32"))]
+  fn io_err(e: std::io::Error) -> IntegrityError {
+    IntegrityError::Io(e.to_string())
+  }
+
+  #[cfg(all(not(target_arch = "wasm32"), unix))]
+  const fn unix_o_nofollow() -> i32 {
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
+    {
+      0x0100
+    }
+    #[cfg(all(any(target_os = "linux", target_os = "android"), any(target_arch = "arm", target_arch = "aarch64", target_arch = "powerpc", target_arch = "powerpc64")))]
+    {
+      0o100_000
+    }
+    #[cfg(all(any(target_os = "linux", target_os = "android"), not(any(target_arch = "arm", target_arch = "aarch64", target_arch = "powerpc", target_arch = "powerpc64"))))]
+    {
+      0o400_000
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly", target_os = "linux", target_os = "android")))]
+    {
+      0
+    }
+  }
 
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
   pub struct LedgerCheckpoint {
@@ -532,6 +557,53 @@ mod pqc_ledger {
     pub signed_height: u64,
   }
 
+  fn max_frame_bytes(limits: LedgerDecodeLimits) -> usize {
+    let max_entry = 128usize.saturating_add(limits.max_kind_bytes);
+    let max_checkpoint = 128usize.saturating_add(ML_DSA_65_SIGNATURE_LEN);
+    max_entry.max(max_checkpoint).min(limits.max_bytes)
+  }
+
+  struct BoundedFrameSeed<'a> {
+    max_kind_bytes: usize,
+    limit_err: &'a mut Option<IntegrityError>,
+  }
+
+  impl<'de> DeserializeSeed<'de> for BoundedFrameSeed<'_> {
+    type Value = LedgerFrame;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<LedgerFrame, D::Error> {
+      #[derive(Deserialize)]
+      enum Variant {
+        Entry,
+        Checkpoint,
+      }
+      struct V<'a> {
+        max_kind_bytes: usize,
+        limit_err: &'a mut Option<IntegrityError>,
+      }
+      impl<'de> serde::de::Visitor<'de> for V<'_> {
+        type Value = LedgerFrame;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+          f.write_str("a LedgerFrame")
+        }
+        fn visit_enum<A: serde::de::EnumAccess<'de>>(self, data: A) -> Result<LedgerFrame, A::Error> {
+          use serde::de::VariantAccess;
+          let (variant, access) = data.variant::<Variant>()?;
+          match variant {
+            Variant::Entry => Ok(LedgerFrame::Entry(access.newtype_variant_seed(BoundedEntrySeed { max_kind_bytes: self.max_kind_bytes, limit_err: self.limit_err })?)),
+            Variant::Checkpoint => Ok(LedgerFrame::Checkpoint(access.newtype_variant()?)),
+          }
+        }
+      }
+      d.deserialize_enum("LedgerFrame", &["Entry", "Checkpoint"], V { max_kind_bytes: self.max_kind_bytes, limit_err: self.limit_err })
+    }
+  }
+
+  fn decode_frame_body(body: &[u8], limits: LedgerDecodeLimits) -> Result<LedgerFrame, IntegrityError> {
+    let mut limit_err = None;
+    decode_postcard_with_seed(BoundedFrameSeed { max_kind_bytes: limits.max_kind_bytes, limit_err: &mut limit_err }, body).map_err(|e| limit_err.take().unwrap_or_else(|| ser_err(e)))
+  }
+
   pub fn encode_frame(frame: &LedgerFrame) -> Result<Vec<u8>, IntegrityError> {
     let body = encode_postcard(frame).map_err(ser_err)?;
     let len = u32::try_from(body.len()).map_err(ser_err)?;
@@ -542,53 +614,183 @@ mod pqc_ledger {
   }
 
   pub fn decode_frames(bytes: &[u8]) -> Result<Vec<LedgerFrame>, IntegrityError> {
+    decode_frames_with_limits(bytes, LedgerDecodeLimits::default())
+  }
+
+  pub fn decode_frames_with_limits(bytes: &[u8], limits: LedgerDecodeLimits) -> Result<Vec<LedgerFrame>, IntegrityError> {
+    if bytes.len() > limits.max_bytes {
+      return Err(IntegrityError::LimitExceeded { kind: "ledger bytes", limit: limits.max_bytes, actual: bytes.len() });
+    }
+    let frame_limit = max_frame_bytes(limits);
     let mut frames = Vec::new();
+    let mut entry_count = 0usize;
     let mut rest = bytes;
     while !rest.is_empty() {
       let offset = bytes.len() - rest.len();
       let cut = IntegrityError::Truncated { offset };
       let (len_bytes, tail) = rest.split_first_chunk::<4>().ok_or(cut.clone())?;
-      let len = usize::try_from(u32::from_le_bytes(*len_bytes)).map_err(|_| cut.clone())?;
+      let raw_len = u32::from_le_bytes(*len_bytes);
+      let len = usize::try_from(raw_len).map_err(|_| IntegrityError::LimitExceeded { kind: "ledger frame bytes", limit: frame_limit, actual: usize::MAX })?;
+      if len > frame_limit {
+        return Err(IntegrityError::LimitExceeded { kind: "ledger frame bytes", limit: frame_limit, actual: len });
+      }
       let (body, tail) = tail.split_at_checked(len).ok_or(cut)?;
-      frames.push(cordis_core::codec::decode_postcard(body).map_err(ser_err)?);
+      let frame = decode_frame_body(body, limits)?;
+      if matches!(frame, LedgerFrame::Entry(_)) {
+        entry_count = entry_count.saturating_add(1);
+        if entry_count > limits.max_entries {
+          return Err(IntegrityError::LimitExceeded { kind: "ledger entries", limit: limits.max_entries, actual: entry_count });
+        }
+      }
+      frames.push(frame);
       rest = tail;
     }
     Ok(frames)
   }
 
-  /// Verifies every hash, sequence link, and ML-DSA-65 checkpoint signature from genesis to tip.
-  pub fn verify_frames<'a>(frames: impl IntoIterator<Item = &'a LedgerFrame>, pk: &MlDsa65PublicKey) -> Result<LedgerTip, IntegrityError> {
-    let mut tip = LedgerTip::default();
-    let expected_key_id = pk.key_id();
-    for frame in frames {
+  struct FrameVerifier<'a> {
+    pk: &'a MlDsa65PublicKey,
+    expected_key_id: Blake3Hash,
+    checkpoint_every: Option<u64>,
+    tip: LedgerTip,
+  }
+
+  impl<'a> FrameVerifier<'a> {
+    fn new(pk: &'a MlDsa65PublicKey, checkpoint_every: Option<u64>) -> Result<Self, IntegrityError> {
+      if checkpoint_every == Some(0) {
+        return Err(IntegrityError::Serialization("checkpoint_every must be at least 1".into()));
+      }
+      Ok(Self { pk, expected_key_id: pk.key_id(), checkpoint_every, tip: LedgerTip::default() })
+    }
+
+    fn check_cadence(&self) -> Result<(), IntegrityError> {
+      if let Some(every) = self.checkpoint_every
+        && self.tip.height.saturating_sub(self.tip.signed_height) >= every
+      {
+        return Err(IntegrityError::ForgedCheckpoint { height: self.tip.height });
+      }
+      Ok(())
+    }
+
+    fn feed(&mut self, frame: &LedgerFrame) -> Result<(), IntegrityError> {
       match frame {
         LedgerFrame::Entry(e) => {
-          let index = usize::try_from(tip.height).unwrap_or(usize::MAX);
-          if e.seq != tip.height {
-            return Err(IntegrityError::SequenceMismatch { index, expected: tip.height, actual: e.seq });
+          self.check_cadence()?;
+          let index = usize::try_from(self.tip.height).unwrap_or(usize::MAX);
+          if e.seq != self.tip.height {
+            return Err(IntegrityError::SequenceMismatch { index, expected: self.tip.height, actual: e.seq });
           }
-          if e.prev_hash != tip.head {
-            return Err(IntegrityError::BrokenLink { index, expected: tip.head, actual: e.prev_hash });
+          if e.prev_hash != self.tip.head {
+            return Err(IntegrityError::BrokenLink { index, expected: self.tip.head, actual: e.prev_hash });
           }
           let expected = LedgerEntry::compute_entry_hash(e.seq, &e.prev_hash, &e.payload_hash, &e.kind);
           if e.entry_hash != expected {
             return Err(IntegrityError::EntryHashMismatch { index, expected, actual: e.entry_hash });
           }
-          tip.height = tip.height.saturating_add(1);
-          tip.head = e.entry_hash;
+          self.tip.height = self.tip.height.saturating_add(1);
+          self.tip.head = e.entry_hash;
         }
         LedgerFrame::Checkpoint(cp) => {
           let forged = IntegrityError::ForgedCheckpoint { height: cp.entry_count };
-          if cp.version != LEDGER_CHECKPOINT_VERSION || cp.entry_count != tip.height || cp.head_hash != tip.head || cp.key_id != expected_key_id {
+          if cp.version != LEDGER_CHECKPOINT_VERSION || cp.entry_count != self.tip.height || cp.head_hash != self.tip.head || cp.key_id != self.expected_key_id {
             return Err(forged);
           }
           let payload = LedgerCheckpoint::signing_payload(cp.version, cp.entry_count, &cp.head_hash, &cp.key_id);
-          pk.verify_strict(payload.as_bytes(), &cp.signature, LEDGER_CHECKPOINT_CONTEXT).map_err(|_| forged)?;
-          tip.signed_height = tip.height;
+          self.pk.verify_strict(payload.as_bytes(), &cp.signature, LEDGER_CHECKPOINT_CONTEXT).map_err(|_| forged)?;
+          self.tip.signed_height = self.tip.height;
         }
       }
+      Ok(())
     }
-    Ok(tip)
+
+    fn finish(self) -> Result<LedgerTip, IntegrityError> {
+      self.check_cadence()?;
+      Ok(self.tip)
+    }
+  }
+
+  /// Verifies every hash, sequence link, and ML-DSA-65 checkpoint signature from genesis to tip.
+  pub fn verify_frames<'a>(frames: impl IntoIterator<Item = &'a LedgerFrame>, pk: &MlDsa65PublicKey) -> Result<LedgerTip, IntegrityError> {
+    let mut verifier = FrameVerifier::new(pk, None)?;
+    for frame in frames {
+      verifier.feed(frame)?;
+    }
+    verifier.finish()
+  }
+
+  /// Verifies every hash, sequence link, ML-DSA-65 checkpoint signature, and `checkpoint_every`
+  /// cadence from genesis to tip, failing closed if any checkpoint was stripped or if the unsigned
+  /// tail reaches `checkpoint_every`.
+  pub fn verify_frames_with_cadence<'a>(frames: impl IntoIterator<Item = &'a LedgerFrame>, pk: &MlDsa65PublicKey, checkpoint_every: u64) -> Result<LedgerTip, IntegrityError> {
+    let mut verifier = FrameVerifier::new(pk, Some(checkpoint_every))?;
+    for frame in frames {
+      verifier.feed(frame)?;
+    }
+    verifier.finish()
+  }
+
+  #[cfg(not(target_arch = "wasm32"))]
+  fn read_frame_len(reader: &mut impl std::io::Read, offset: usize) -> Result<Option<u32>, IntegrityError> {
+    let mut len_bytes = [0u8; 4];
+    let mut read = 0usize;
+    while read < 4 {
+      match reader.read(&mut len_bytes[read..]) {
+        Ok(0) if read == 0 => return Ok(None),
+        Ok(0) => return Err(IntegrityError::Truncated { offset }),
+        Ok(n) => read += n,
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+        Err(e) => return Err(io_err(e)),
+      }
+    }
+    Ok(Some(u32::from_le_bytes(len_bytes)))
+  }
+
+  #[cfg(not(target_arch = "wasm32"))]
+  fn verify_reader_frames(reader: &mut impl std::io::Read, pk: &MlDsa65PublicKey, checkpoint_every: u64, limits: LedgerDecodeLimits) -> Result<LedgerTip, IntegrityError> {
+    let frame_limit = max_frame_bytes(limits);
+    let mut verifier = FrameVerifier::new(pk, Some(checkpoint_every))?;
+    let mut bytes_read = 0usize;
+    let mut entry_count = 0usize;
+    let mut buf = Vec::new();
+    while let Some(raw_len) = read_frame_len(reader, bytes_read)? {
+      let frame_offset = bytes_read;
+      bytes_read = bytes_read.saturating_add(4);
+      if bytes_read > limits.max_bytes {
+        return Err(IntegrityError::LimitExceeded { kind: "ledger bytes", limit: limits.max_bytes, actual: bytes_read });
+      }
+      let len = usize::try_from(raw_len).map_err(|_| IntegrityError::LimitExceeded { kind: "ledger frame bytes", limit: frame_limit, actual: usize::MAX })?;
+      if len > frame_limit {
+        return Err(IntegrityError::LimitExceeded { kind: "ledger frame bytes", limit: frame_limit, actual: len });
+      }
+      let next_bytes = bytes_read.saturating_add(len);
+      if next_bytes > limits.max_bytes {
+        return Err(IntegrityError::LimitExceeded { kind: "ledger bytes", limit: limits.max_bytes, actual: next_bytes });
+      }
+      buf.resize(len, 0);
+      reader.read_exact(&mut buf).map_err(|e| if e.kind() == std::io::ErrorKind::UnexpectedEof { IntegrityError::Truncated { offset: frame_offset } } else { io_err(e) })?;
+      bytes_read = next_bytes;
+      let frame = decode_frame_body(&buf, limits)?;
+      if matches!(frame, LedgerFrame::Entry(_)) {
+        entry_count = entry_count.saturating_add(1);
+        if entry_count > limits.max_entries {
+          return Err(IntegrityError::LimitExceeded { kind: "ledger entries", limit: limits.max_entries, actual: entry_count });
+        }
+      }
+      verifier.feed(&frame)?;
+    }
+    verifier.finish()
+  }
+
+  #[cfg(not(target_arch = "wasm32"))]
+  fn write_bytes_with_rollback(file: &mut std::fs::File, bytes: &[u8], sync: bool) -> Result<(), IntegrityError> {
+    use std::io::Write;
+    let prev_len = file.metadata().map_err(io_err)?.len();
+    let res = file.write_all(bytes).and_then(|()| file.flush()).and_then(|()| if sync { file.sync_data() } else { Ok(()) });
+    if let Err(err) = res {
+      let _ = file.set_len(prev_len);
+      return Err(io_err(err));
+    }
+    Ok(())
   }
 
   /// Append-only BLAKE3-chained, ML-DSA-65 checkpointed audit ledger supporting both
@@ -624,29 +826,53 @@ mod pqc_ledger {
       })
     }
 
-    /// Opens or creates an append-only durable ledger file.
+    /// Opens or creates an append-only durable ledger file using [`LedgerDecodeLimits::default()`].
     ///
-    /// If the file already exists, every existing frame and checkpoint is verified
-    /// against `keypair.public_key()` before returning; any truncation, hash break,
-    /// or forged checkpoint fails closed without modifying the file.
+    /// If the file already exists, every existing frame, checkpoint signature, and
+    /// `checkpoint_every` cadence is verified against `keypair.public_key()` before returning;
+    /// any truncation, limit violation, hash break, or missing/forged checkpoint fails closed
+    /// without modifying the file.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open(path: impl AsRef<Path>, keypair: MlDsa65Keypair, checkpoint_every: u64) -> Result<Self, IntegrityError> {
+      Self::open_with_limits(path, keypair, checkpoint_every, LedgerDecodeLimits::default())
+    }
+
+    /// Opens or creates an append-only durable ledger file with explicit [`LedgerDecodeLimits`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_with_limits(path: impl AsRef<Path>, keypair: MlDsa65Keypair, checkpoint_every: u64, limits: LedgerDecodeLimits) -> Result<Self, IntegrityError> {
       use std::fs::OpenOptions;
       if checkpoint_every == 0 {
         return Err(IntegrityError::Serialization("checkpoint_every must be at least 1".into()));
       }
       let path = path.as_ref();
-      let tip = if path.exists() {
-        let raw = std::fs::read(path).map_err(|e| IntegrityError::Io(e.to_string()))?;
-        let frames = decode_frames(&raw)?;
-        verify_frames(&frames, keypair.public_key())?
-      } else {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-          std::fs::create_dir_all(parent).map_err(|e| IntegrityError::Io(e.to_string()))?;
-        }
-        LedgerTip::default()
-      };
-      let file = OpenOptions::new().create(true).append(true).open(path).map_err(|e| IntegrityError::Io(e.to_string()))?;
+      if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(io_err)?;
+      }
+      #[cfg(not(unix))]
+      if let Ok(sym) = std::fs::symlink_metadata(path)
+        && (sym.file_type().is_symlink() || !sym.is_file())
+      {
+        return Err(IntegrityError::Io(format!("ledger path is not a regular file: {}", path.display())));
+      }
+      let mut opts = OpenOptions::new();
+      opts.read(true).append(true).create(true);
+      #[cfg(unix)]
+      {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(unix_o_nofollow());
+      }
+      let mut file = opts.open(path).map_err(io_err)?;
+      let meta = file.metadata().map_err(io_err)?;
+      if !meta.is_file() {
+        return Err(IntegrityError::Io(format!("ledger path is not a regular file: {}", path.display())));
+      }
+      let file_len = meta.len();
+      if file_len > limits.max_bytes as u64 {
+        return Err(IntegrityError::LimitExceeded { kind: "ledger bytes", limit: limits.max_bytes, actual: usize::try_from(file_len).unwrap_or(usize::MAX) });
+      }
+      let mut reader = std::io::BufReader::new(&mut file);
+      let tip = verify_reader_frames(&mut reader, keypair.public_key(), checkpoint_every, limits)?;
+      drop(reader);
       Ok(Self { keypair, checkpoint_every, tip, frames: Vec::new(), file: Some(file) })
     }
 
@@ -663,16 +889,14 @@ mod pqc_ledger {
       &self.frames
     }
 
-    fn write_frame(&mut self, frame: LedgerFrame) -> Result<(), IntegrityError> {
+    fn sign_checkpoint_for(&self, entry_count: u64, head_hash: &Blake3Hash) -> Result<LedgerCheckpoint, IntegrityError> {
+      let key_id = self.keypair.public_key().key_id();
+      let payload = LedgerCheckpoint::signing_payload(LEDGER_CHECKPOINT_VERSION, entry_count, head_hash, &key_id);
       #[cfg(not(target_arch = "wasm32"))]
-      if let Some(file) = &mut self.file {
-        use std::io::Write;
-        let encoded = encode_frame(&frame)?;
-        file.write_all(&encoded).and_then(|()| file.flush()).map_err(|e| IntegrityError::Io(e.to_string()))?;
-        return Ok(());
-      }
-      self.frames.push(frame);
-      Ok(())
+      let signature = self.keypair.secret_key().sign(payload.as_bytes(), LEDGER_CHECKPOINT_CONTEXT)?;
+      #[cfg(target_arch = "wasm32")]
+      let signature = self.keypair.secret_key().sign_deterministic(payload.as_bytes(), LEDGER_CHECKPOINT_CONTEXT)?;
+      Ok(LedgerCheckpoint { version: LEDGER_CHECKPOINT_VERSION, entry_count, head_hash: *head_hash, key_id, signature })
     }
 
     pub fn append(&mut self, kind: impl Into<String>, payload_hash: Blake3Hash) -> Result<LedgerEntry, IntegrityError> {
@@ -681,11 +905,32 @@ mod pqc_ledger {
       let kind = kind.into();
       let entry_hash = LedgerEntry::compute_entry_hash(seq, &prev_hash, &payload_hash, &kind);
       let entry = LedgerEntry { seq, prev_hash, payload_hash, kind, entry_hash };
-      self.write_frame(LedgerFrame::Entry(entry.clone()))?;
-      self.tip.height = seq.saturating_add(1);
+      let next_height = seq.saturating_add(1);
+      let due_cp = if next_height.saturating_sub(self.tip.signed_height) >= self.checkpoint_every { Some(self.sign_checkpoint_for(next_height, &entry_hash)?) } else { None };
+      #[cfg(not(target_arch = "wasm32"))]
+      if let Some(file) = &mut self.file {
+        let mut encoded = encode_frame(&LedgerFrame::Entry(entry.clone()))?;
+        if let Some(cp) = &due_cp {
+          encoded.extend_from_slice(&encode_frame(&LedgerFrame::Checkpoint(cp.clone()))?);
+        }
+        write_bytes_with_rollback(file, &encoded, due_cp.is_some())?;
+      } else {
+        self.frames.push(LedgerFrame::Entry(entry.clone()));
+        if let Some(cp) = due_cp.clone() {
+          self.frames.push(LedgerFrame::Checkpoint(cp));
+        }
+      }
+      #[cfg(target_arch = "wasm32")]
+      {
+        self.frames.push(LedgerFrame::Entry(entry.clone()));
+        if let Some(cp) = due_cp.clone() {
+          self.frames.push(LedgerFrame::Checkpoint(cp));
+        }
+      }
+      self.tip.height = next_height;
       self.tip.head = entry_hash;
-      if self.tip.height.saturating_sub(self.tip.signed_height) >= self.checkpoint_every {
-        self.checkpoint()?;
+      if due_cp.is_some() {
+        self.tip.signed_height = next_height;
       }
       Ok(entry)
     }
@@ -698,18 +943,16 @@ mod pqc_ledger {
       if self.tip.signed_height == self.tip.height {
         return Ok(None);
       }
-      let key_id = self.keypair.public_key().key_id();
-      let payload = LedgerCheckpoint::signing_payload(LEDGER_CHECKPOINT_VERSION, self.tip.height, &self.tip.head, &key_id);
+      let cp = self.sign_checkpoint_for(self.tip.height, &self.tip.head)?;
       #[cfg(not(target_arch = "wasm32"))]
-      let signature = self.keypair.secret_key().sign(payload.as_bytes(), LEDGER_CHECKPOINT_CONTEXT)?;
-      #[cfg(target_arch = "wasm32")]
-      let signature = self.keypair.secret_key().sign_deterministic(payload.as_bytes(), LEDGER_CHECKPOINT_CONTEXT)?;
-      let cp = LedgerCheckpoint { version: LEDGER_CHECKPOINT_VERSION, entry_count: self.tip.height, head_hash: self.tip.head, key_id, signature };
-      self.write_frame(LedgerFrame::Checkpoint(cp.clone()))?;
-      #[cfg(not(target_arch = "wasm32"))]
-      if let Some(file) = &self.file {
-        file.sync_data().map_err(|e| IntegrityError::Io(e.to_string()))?;
+      if let Some(file) = &mut self.file {
+        let encoded = encode_frame(&LedgerFrame::Checkpoint(cp.clone()))?;
+        write_bytes_with_rollback(file, &encoded, true)?;
+      } else {
+        self.frames.push(LedgerFrame::Checkpoint(cp.clone()));
       }
+      #[cfg(target_arch = "wasm32")]
+      self.frames.push(LedgerFrame::Checkpoint(cp.clone()));
       self.tip.signed_height = self.tip.height;
       Ok(Some(cp))
     }
