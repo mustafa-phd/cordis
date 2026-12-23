@@ -199,14 +199,7 @@ dependencies = [
  "fips204",
  "postcard",
  "serde",
-]
-
-[[package]]
-name = "cordis-package-sdk"
-version = "0.1.0"
-dependencies = [
- "postcard",
- "serde",
+ "sha2",
 ]
 
 [[package]]
@@ -215,9 +208,9 @@ version = "0.1.0"
 dependencies = [
  "cordis-core",
  "cordis-integrity",
- "cordis-package-sdk",
  "cordis-spec",
  "futures-util",
+ "libc",
  "postcard",
  "serde",
  "tokio",
