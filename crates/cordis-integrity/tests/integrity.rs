@@ -1,5 +1,4 @@
 use cordis_integrity::*;
-use serde::Serialize;
 
 #[test]
 fn blake3_hash_and_hex_round_trip() {
@@ -9,11 +8,9 @@ fn blake3_hash_and_hex_round_trip() {
   assert_eq!(hex.len(), 64);
   assert_eq!(Blake3Hash::from_hex(&hex).unwrap(), digest);
 
-  let keyed = blake3_keyed_hash(&[0x42u8; 32], b"payload");
-  assert_ne!(keyed, blake3_hash(b"payload"));
-
-  let derived = blake3_derive_key("cordis test key", b"material");
-  assert_ne!(derived, Blake3Hash::ZERO);
+  let mut hasher = Blake3Hasher::new();
+  hasher.update(b"cordis").update_len_prefixed(b"integrity");
+  assert_ne!(hasher.finalize(), Blake3Hash::ZERO);
 
   assert!(matches!(Blake3Hash::from_hex("deadbeef"), Err(IntegrityError::InvalidHex(_))));
   assert!(matches!(Blake3Hash::try_from_slice(&[1, 2, 3]), Err(IntegrityError::InvalidLength { .. })));
@@ -115,19 +112,19 @@ fn ledger_detects_tampering() {
   chain.append("c", blake3_hash(b"payload-c"));
 
   // 1. Tamper payload_hash via serialized entries
-  let mut entries = chain.entries().to_vec();
+  let mut entries = chain.entries();
   entries[1].payload_hash = blake3_hash(b"forged");
   let wire = postcard::to_allocvec(&(0u64, Blake3Hash::ZERO, &entries)).unwrap();
   assert!(matches!(IntegrityLedger::from_postcard_verified(&wire), Err(IntegrityError::EntryHashMismatch { index: 1, .. })));
 
   // 2. Tamper kind
-  let mut entries = chain.entries().to_vec();
+  let mut entries = chain.entries();
   entries[0].kind = "evil".to_string();
   let wire = postcard::to_allocvec(&(0u64, Blake3Hash::ZERO, &entries)).unwrap();
   assert!(matches!(IntegrityLedger::from_postcard_verified(&wire), Err(IntegrityError::EntryHashMismatch { index: 0, .. })));
 
   // 3. Tamper sequence number
-  let mut entries = chain.entries().to_vec();
+  let mut entries = chain.entries();
   entries[2].seq = 99;
   let wire = postcard::to_allocvec(&(0u64, Blake3Hash::ZERO, &entries)).unwrap();
   assert!(matches!(IntegrityLedger::from_postcard_verified(&wire), Err(IntegrityError::SequenceMismatch { index: 2, expected: 2, actual: 99 })));
@@ -152,59 +149,6 @@ fn sha256_fips_180_4_vectors_and_padding_boundaries() {
 }
 
 #[test]
-fn blake3_hash_postcard_matches_allocvec_across_payload_shapes() {
-  #[derive(Serialize)]
-  enum NestedEnum {
-    Unit,
-    Tuple(u64, String),
-    Struct { flag: bool, items: Vec<i32> },
-  }
-
-  #[derive(Serialize)]
-  struct ComplexPayload {
-    id: String,
-    numbers: Vec<u64>,
-    optional: Option<String>,
-    variants: Vec<NestedEnum>,
-    blob: Vec<u8>,
-  }
-
-  let assert_equiv = |value: &dyn erased_check::Checkable| {
-    value.assert_matches_allocvec();
-  };
-
-  mod erased_check {
-    use cordis_integrity::*;
-    use serde::Serialize;
-    pub trait Checkable {
-      fn assert_matches_allocvec(&self);
-    }
-    impl<T: Serialize> Checkable for T {
-      fn assert_matches_allocvec(&self) {
-        let streamed = blake3_hash_postcard(self).unwrap();
-        let allocated = blake3_hash(&postcard::to_allocvec(self).unwrap());
-        assert_eq!(streamed, allocated);
-      }
-    }
-  }
-
-  assert_equiv(&());
-  assert_equiv(&0u8);
-  assert_equiv(&u64::MAX);
-  assert_equiv(&"");
-  assert_equiv(&"cordis streaming postcard blake3 digest");
-  assert_equiv(&Vec::<u8>::new());
-  assert_equiv(&(0..4096u32).collect::<Vec<_>>());
-  assert_equiv(&ComplexPayload {
-    id: "entry-42".to_string(),
-    numbers: vec![0, 1, 127, 128, 16_384, u64::MAX],
-    optional: Some("nested value".to_string()),
-    variants: vec![NestedEnum::Unit, NestedEnum::Tuple(99, "tuple-str".to_string()), NestedEnum::Struct { flag: true, items: vec![-1, 0, 1, i32::MIN, i32::MAX] }],
-    blob: (0..2048).map(|i| (i % 251) as u8).collect(),
-  });
-}
-
-#[test]
 fn ledger_checkpoint_sign_verify_roundtrip_and_attack_rejection() {
   let kp = MlDsa65Keypair::from_seed(&[0x33u8; ML_DSA_65_SEED_LEN]);
   let wrong_kp = MlDsa65Keypair::from_seed(&[0x44u8; ML_DSA_65_SEED_LEN]);
@@ -212,8 +156,7 @@ fn ledger_checkpoint_sign_verify_roundtrip_and_attack_rejection() {
   // Empty ledger checkpoint works cleanly.
   let empty = IntegrityLedger::new();
   let empty_cp = empty.sign_checkpoint_deterministic(kp.secret_key()).expect("sign empty ledger checkpoint");
-  assert_eq!(empty_cp.version, LEDGER_CHECKPOINT_VERSION_V2);
-  assert_eq!(empty_cp.merkle_root, Some(merkle_empty_hash()));
+  assert_eq!(empty_cp.version, LEDGER_CHECKPOINT_VERSION);
   assert_eq!(empty_cp.entry_count, 0);
   assert_eq!(empty_cp.head_hash, Blake3Hash::ZERO);
   assert_eq!(empty_cp.key_id, kp.public_key().key_id());
@@ -235,6 +178,7 @@ fn ledger_checkpoint_sign_verify_roundtrip_and_attack_rejection() {
   let decoded = LedgerCheckpoint::from_postcard(&wire).expect("decode checkpoint");
   assert_eq!(decoded, checkpoint);
   assert!(ledger.verify_checkpoint(&decoded, kp.public_key()).is_ok());
+  assert!(decoded.verify_signature(kp.public_key()).is_ok());
 
   // 1. Forged ledger with recomputed valid BLAKE3 chain (same length, different head).
   let mut forged = IntegrityLedger::new();
@@ -265,8 +209,8 @@ fn ledger_checkpoint_sign_verify_roundtrip_and_attack_rejection() {
   let mut with_trailing = wire.clone();
   with_trailing.push(0x00);
   assert!(matches!(
-      LedgerCheckpoint::from_postcard(&with_trailing),
-      Err(IntegrityError::Serialization(msg)) if msg.contains("trailing")
+    LedgerCheckpoint::from_postcard(&with_trailing),
+    Err(IntegrityError::Serialization(msg)) if msg.contains("trailing")
   ));
 
   // 6. Reject unsupported checkpoint version (both decode and verify).
@@ -274,12 +218,12 @@ fn ledger_checkpoint_sign_verify_roundtrip_and_attack_rejection() {
   future_cp.version = 4;
   let future_wire = future_cp.to_postcard().unwrap();
   assert!(matches!(
-      LedgerCheckpoint::from_postcard(&future_wire),
-      Err(IntegrityError::Serialization(msg)) if msg.contains("unsupported ledger checkpoint version")
+    LedgerCheckpoint::from_postcard(&future_wire),
+    Err(IntegrityError::Serialization(msg)) if msg.contains("unsupported ledger checkpoint version")
   ));
   assert!(matches!(
-      ledger.verify_checkpoint(&future_cp, kp.public_key()),
-      Err(IntegrityError::Serialization(msg)) if msg.contains("unsupported ledger checkpoint version")
+    ledger.verify_checkpoint(&future_cp, kp.public_key()),
+    Err(IntegrityError::Serialization(msg)) if msg.contains("unsupported ledger checkpoint version")
   ));
 
   // 7. Sidecar path helper appends `.sig`.
@@ -406,15 +350,12 @@ fn ledger_ring_buffer_bounds_growth_evicts_oldest_and_verifies() {
 
   let via_entries = ledger.entries();
   let via_iter: Vec<&LedgerEntry> = ledger.iter().collect();
-  let (front, back) = ledger.as_slices();
   assert_eq!(via_entries.len(), 4);
-  assert_eq!(front.len() + back.len(), 4);
   for (idx, entry) in via_entries.iter().enumerate() {
     assert_eq!(entry, via_iter[idx]);
     assert_eq!(entry.seq, 16 + idx as u64);
   }
 
-  // Mutating after reading `entries()` invalidates any cached contiguous view.
   ledger.append("event.20", blake3_hash(b"twenty"));
   assert_eq!(ledger.len(), 4);
   assert_eq!(ledger.evicted_count(), 17);
@@ -442,45 +383,38 @@ fn ledger_ring_buffer_bounds_growth_evicts_oldest_and_verifies() {
 }
 
 #[test]
-fn ledger_decode_limits_rejects_oversized_and_malicious_payloads() {
+fn ledger_decode_bounds_rejects_oversized_and_malicious_payloads() {
   let mut ledger = IntegrityLedger::new();
   for i in 0..5u64 {
     ledger.append(format!("kind-{i:02}"), blake3_hash(&i.to_le_bytes()));
   }
   let wire = ledger.to_postcard().unwrap();
-
-  // Exact tight limits succeed.
-  let tight = LedgerDecodeLimits { max_bytes: wire.len(), max_entries: 5, max_kind_bytes: 7 };
-  let decoded = IntegrityLedger::from_postcard_verified_with_limits(&wire, tight).unwrap();
+  let decoded = IntegrityLedger::from_postcard_verified(&wire).unwrap();
   assert_eq!(decoded, ledger);
 
-  // 1. Exceeding max_bytes rejected before decode.
-  assert!(matches!(
-      IntegrityLedger::from_postcard_verified_with_limits(
-          &wire,
-          LedgerDecodeLimits {
-              max_bytes: wire.len() - 1,
-              ..tight
-          }
-      ),
-      Err(IntegrityError::LimitExceeded {
-          kind: "ledger bytes",
-          limit,
-          actual,
-      }) if limit == wire.len() - 1 && actual == wire.len()
-  ));
+  // 1. Oversized kind (> 1024 bytes) rejected.
+  let mut oversized_kind = IntegrityLedger::new();
+  oversized_kind.append("k".repeat(1025), blake3_hash(b"payload"));
+  let oversized_kind_wire = oversized_kind.to_postcard().unwrap();
+  assert_eq!(IntegrityLedger::from_postcard_verified(&oversized_kind_wire), Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: 1024, actual: 1025 }));
+  assert!(postcard::from_bytes::<IntegrityLedger>(&oversized_kind_wire).is_err());
 
-  // 2. Exceeding max_entries rejected.
-  assert!(matches!(
-    IntegrityLedger::from_postcard_verified_with_limits(&wire, LedgerDecodeLimits { max_entries: 4, ..tight }),
-    Err(IntegrityError::LimitExceeded { kind: "ledger entries", limit: 4, actual: 5 })
-  ));
+  // 2. Oversized byte buffer (> 16 MiB) rejected before decode.
+  let oversized_buf = vec![0u8; 16 * 1024 * 1024 + 1];
+  assert!(matches!(IntegrityLedger::from_postcard_verified(&oversized_buf), Err(IntegrityError::LimitExceeded { kind: "ledger bytes", .. })));
 
-  // 3. Exceeding max_kind_bytes rejected.
-  assert!(matches!(
-    IntegrityLedger::from_postcard_verified_with_limits(&wire, LedgerDecodeLimits { max_kind_bytes: 6, ..tight }),
-    Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: 6, actual: 7 })
-  ));
+  // 3. Exceeding DEFAULT_LEDGER_MAX_ENTRIES rejected.
+  let entry_bytes = postcard::to_allocvec(ledger.get(0).unwrap()).unwrap();
+  let count = DEFAULT_LEDGER_MAX_ENTRIES + 1;
+  let mut max_stream = Vec::with_capacity(1 + BLAKE3_HASH_LEN + 5 + entry_bytes.len() * count);
+  max_stream.push(0x00);
+  max_stream.extend_from_slice(Blake3Hash::ZERO.as_bytes());
+  max_stream.extend_from_slice(&postcard::to_allocvec(&count).unwrap());
+  for _ in 0..count {
+    max_stream.extend_from_slice(&entry_bytes);
+  }
+  assert_eq!(IntegrityLedger::from_postcard_verified(&max_stream), Err(IntegrityError::LimitExceeded { kind: "ledger entries", limit: DEFAULT_LEDGER_MAX_ENTRIES, actual: count }));
+  assert!(postcard::from_bytes::<IntegrityLedger>(&max_stream).is_err());
 
   // 4. Malicious varint claiming 1_000_000_000 entries in a tiny buffer is rejected without OOM.
   let mut forged_huge_len = Vec::with_capacity(1 + BLAKE3_HASH_LEN + 5);
@@ -496,7 +430,7 @@ fn ledger_decode_limits_rejects_oversized_and_malicious_payloads() {
 }
 
 #[test]
-fn evicted_ledger_postcard_round_trip_checkpoint_tamper_and_limits() {
+fn evicted_ledger_postcard_round_trip_checkpoint_and_tamper() {
   let mut ledger = IntegrityLedger::with_max_entries(4);
   let mut hashes = Vec::new();
   for i in 0..10u64 {
@@ -522,15 +456,6 @@ fn evicted_ledger_postcard_round_trip_checkpoint_tamper_and_limits() {
   assert!(restored.get(5).is_none());
   assert_eq!(restored.get(6), ledger.get(6));
   assert_eq!(restored.get(9), ledger.get(9));
-
-  // Tight limits on evicted ledger succeed and enforce max_entries.
-  let tight = LedgerDecodeLimits { max_bytes: wire.len(), max_entries: 4, max_kind_bytes: 16 };
-  let restored_tight = IntegrityLedger::from_postcard_verified_with_limits(&wire, tight).expect("tight decode");
-  assert_eq!(restored_tight, ledger);
-  assert!(matches!(
-    IntegrityLedger::from_postcard_verified_with_limits(&wire, LedgerDecodeLimits { max_entries: 3, ..tight }),
-    Err(IntegrityError::LimitExceeded { kind: "ledger entries", limit: 3, actual: 4 })
-  ));
 
   // 2. ML-DSA-65 LedgerCheckpoint verifies on the deserialized evicted ledger.
   let kp = MlDsa65Keypair::from_seed(&[0x5au8; ML_DSA_65_SEED_LEN]);
@@ -560,8 +485,6 @@ fn evicted_ledger_postcard_round_trip_checkpoint_tamper_and_limits() {
   forged_entry.seq = 0;
   forged_entry.prev_hash = bad_anchor;
   forged_entry.payload_hash = forged_entry_payload;
-  // Recompute a valid-looking entry_hash via a temporary chain? Even if entry_hash matched,
-  // verify() must reject evicted_count == 0 with non-zero anchor before checking entries.
   let forged_non_empty_anchor = postcard::to_allocvec(&(0u64, bad_anchor, vec![forged_entry])).unwrap();
   assert!(matches!(
     IntegrityLedger::from_postcard_verified(&forged_non_empty_anchor),
@@ -573,7 +496,7 @@ fn evicted_ledger_postcard_round_trip_checkpoint_tamper_and_limits() {
   assert!(matches!(IntegrityLedger::from_postcard_verified(&forged_evicted_empty), Err(IntegrityError::SequenceMismatch { index: 0, expected: 6, actual: 0 })));
 
   // 7. Tampering with retained entry data in an evicted ledger is rejected.
-  let mut tampered_entries = ledger.entries().to_vec();
+  let mut tampered_entries = ledger.entries();
   tampered_entries[2].payload_hash = blake3_hash(b"tampered");
   let tampered_entry_wire = postcard::to_allocvec(&(6u64, hashes[5], &tampered_entries)).unwrap();
   assert!(matches!(IntegrityLedger::from_postcard_verified(&tampered_entry_wire), Err(IntegrityError::EntryHashMismatch { index: 2, .. })));
@@ -622,12 +545,12 @@ fn ml_dsa_65_malformed_keys_and_corrupted_postcard_deserialization_fail() {
   for bad_len in [0usize, 1, 31, ML_DSA_65_SECRET_KEY_LEN - 1, ML_DSA_65_SECRET_KEY_LEN + 1] {
     let buf = vec![0xabu8; bad_len];
     assert!(matches!(
-        MlDsa65SecretKey::try_from_slice(&buf),
-        Err(IntegrityError::InvalidLength {
-            kind: "ML-DSA-65 secret key",
-            expected: ML_DSA_65_SECRET_KEY_LEN,
-            actual,
-        }) if actual == bad_len
+      MlDsa65SecretKey::try_from_slice(&buf),
+      Err(IntegrityError::InvalidLength {
+        kind: "ML-DSA-65 secret key",
+        expected: ML_DSA_65_SECRET_KEY_LEN,
+        actual,
+      }) if actual == bad_len
     ));
   }
   assert!(matches!(MlDsa65PublicKey::try_from_slice(&[0u8; 16]), Err(IntegrityError::InvalidLength { kind: "ML-DSA-65 public key", expected: ML_DSA_65_PUBLIC_KEY_LEN, actual: 16 })));
@@ -643,49 +566,6 @@ fn ml_dsa_65_malformed_keys_and_corrupted_postcard_deserialization_fail() {
   assert!(cordis_integrity::codec::decode_postcard::<MlDsa65Signature>(truncated).is_err());
   assert!(matches!(LedgerCheckpoint::from_postcard(truncated), Err(IntegrityError::Serialization(_))));
   assert!(matches!(IntegrityLedger::from_postcard_verified(truncated), Err(IntegrityError::Serialization(_))));
-}
-
-#[cfg(feature = "pqc")]
-#[test]
-fn ml_kem_768_key_agreement_and_mac_verification() {
-  // Deterministic seed path (also exercises wasm32-compatible API)
-  let det_rx = MlKem768Receiver::from_seed([0x11u8; 32], [0x22u8; 32]);
-  let (det_ct, det_sender) = offer_with_seed(det_rx.public(), [0x33u8; 32]).expect("offer");
-  assert_eq!(det_ct.len(), ML_KEM_768_CT_LEN);
-  let det_recv = det_rx.accept(&det_ct).expect("accept");
-  let det_tag = det_sender.tag(b"deterministic-hello");
-  assert!(det_recv.check(b"deterministic-hello", &det_tag));
-  assert!(!det_recv.check(b"deterministic-hullo", &det_tag));
-
-  // Fresh randomized key agreement on native targets
-  #[cfg(not(target_arch = "wasm32"))]
-  {
-    let receiver = MlKem768Receiver::generate().expect("generate ML-KEM-768 receiver");
-    assert_eq!(receiver.public().len(), ML_KEM_768_EK_LEN);
-    let (ct, sender) = offer(receiver.public()).expect("encapsulate");
-    let received = receiver.accept(&ct).expect("decapsulate");
-
-    let msg = b"post-quantum authenticated payload";
-    let tag = sender.tag(msg);
-    assert!(received.check(msg, &tag));
-    assert!(!received.check(b"tampered payload", &tag));
-
-    let mut bad_tag = tag;
-    bad_tag[0] ^= 0x01;
-    assert!(!received.check(msg, &bad_tag));
-
-    // Truncated ciphertext is rejected
-    assert!(matches!(receiver.accept(&ct[1..]), Err(IntegrityError::InvalidLength { .. })));
-
-    // Implicit rejection: flipping a ciphertext byte derives an unrelated session key
-    let mut flipped_ct = ct.clone();
-    flipped_ct[0] ^= 0x80;
-    let wrong_session = receiver.accept(&flipped_ct).expect("implicit rejection");
-    assert!(!wrong_session.check(msg, &tag));
-
-    // Invalid public key length rejected
-    assert!(matches!(offer(&receiver.public()[1..]), Err(IntegrityError::InvalidLength { .. })));
-  }
 }
 
 #[cfg(feature = "pqc")]
@@ -742,57 +622,6 @@ fn trust_store_revocation_canonical_serde_and_multiformat_decoding() {
   assert!(from_raw.contains(&id3));
 }
 
-#[cfg(feature = "pqc")]
-#[test]
-fn signed_envelope_wire_layout_and_revocation_rejection() {
-  #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-  struct SampleBody {
-    name: String,
-    digest: Blake3Hash,
-  }
-  #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-  struct FlatEquivalent {
-    version: u16,
-    key_id: Blake3Hash,
-    name: String,
-    digest: Blake3Hash,
-    signature: MlDsa65Signature,
-  }
-
-  let kp = MlDsa65Keypair::from_seed(&[0x51u8; 32]);
-  let ctx = b"cordis:test:envelope:v1";
-  let digest_fn = |ver: u16, kid: &Blake3Hash, body: &SampleBody| {
-    let mut h = Blake3Hasher::new();
-    h.update(&ver.to_le_bytes()).update(kid.as_bytes()).update_len_prefixed(body.name.as_bytes()).update(body.digest.as_bytes());
-    h.finalize()
-  };
-
-  let body = SampleBody { name: "artifact.wasm".into(), digest: blake3_hash(b"payload") };
-  let env = SignedEnvelope::sign_deterministic(kp.secret_key(), 1, body.clone(), ctx, digest_fn).expect("sign envelope");
-  let wire = env.to_postcard().expect("encode envelope");
-
-  // Exact positional postcard wire layout matches a flat struct with zero framing bytes
-  let flat = FlatEquivalent { version: env.version, key_id: env.key_id, name: body.name, digest: body.digest, signature: env.signature.clone() };
-  assert_eq!(wire, cordis_integrity::codec::encode_postcard(&flat).unwrap());
-
-  // Round-trip & trailing byte / version mismatch rejection
-  let decoded: SignedEnvelope<SampleBody> = SignedEnvelope::from_postcard(&wire, 1, "sample").expect("decode");
-  assert_eq!(decoded, env);
-  let mut with_trailing = wire.clone();
-  with_trailing.push(0x00);
-  assert!(matches!(SignedEnvelope::<SampleBody>::from_postcard(&with_trailing, 1, "sample"), Err(IntegrityError::Serialization(_))));
-  assert!(matches!(SignedEnvelope::<SampleBody>::from_postcard(&wire, 2, "sample"), Err(IntegrityError::Serialization(_))));
-
-  // TrustStore verification and revoked-key rejection
-  let mut store = TrustStore::new();
-  let kid = store.insert(kp.public_key().clone()).unwrap();
-  decoded.verify_with_trust_store(&store, 1, ctx, digest_fn).expect("trusted key verifies");
-  store.revoke(kid);
-  assert_eq!(decoded.verify_with_trust_store(&store, 1, ctx, digest_fn), Err(IntegrityError::RevokedKey(kid)));
-
-  assert_eq!(sidecar_path_for(std::path::Path::new("dir/app.wasm"), "sig"), std::path::PathBuf::from("dir/app.wasm.sig"));
-}
-
 #[cfg(all(feature = "pqc", feature = "ledger"))]
 #[test]
 fn ledger_checkpoint_verify_with_trust_store_rotation_revocation_and_tamper() {
@@ -814,6 +643,7 @@ fn ledger_checkpoint_verify_with_trust_store_rotation_revocation_and_tamper() {
   store.insert(kp_new.public_key().clone()).unwrap();
   assert!(ledger_v1.verify_checkpoint_with_trust_store(&cp_old, &store).is_ok());
   assert!(ledger.verify_checkpoint_with_trust_store(&cp_new, &store).is_ok());
+  assert!(cp_new.verify_signature_with_trust_store(&store).is_ok());
 
   // Unknown key is rejected with UntrustedKey.
   let cp_unknown = ledger.sign_checkpoint_deterministic(kp_unknown.secret_key()).expect("sign unknown");
@@ -822,6 +652,7 @@ fn ledger_checkpoint_verify_with_trust_store_rotation_revocation_and_tamper() {
   // Revoking the old key rejects its checkpoint with RevokedKey while the rotated key still verifies.
   assert!(store.revoke(old_id));
   assert_eq!(ledger_v1.verify_checkpoint_with_trust_store(&cp_old, &store), Err(IntegrityError::RevokedKey(old_id)));
+  assert_eq!(cp_old.verify_signature_with_trust_store(&store), Err(IntegrityError::RevokedKey(old_id)));
   assert!(ledger.verify_checkpoint_with_trust_store(&cp_new, &store).is_ok());
 
   // Tampered checkpoint signature is rejected with VerificationFailed.
@@ -865,7 +696,7 @@ fn ml_dsa_65_cached_key_accessors_equality_and_try_from_slice_parity() {
   assert_ne!(pk_rt, *other_kp.public_key());
   assert_ne!(sk_rt.public_key(), *other_kp.public_key());
 
-  // Deterministic signatures and SignedEnvelope output match between from_seed and try_from_slice.
+  // Deterministic signatures match between from_seed and try_from_slice.
   let msg = b"cached-ml-dsa-65-key-parity";
   let ctx = b"cordis:test:key-cache:v1";
   let sig_seed = kp.secret_key().sign_deterministic(msg, ctx).expect("sign from_seed");
@@ -873,16 +704,6 @@ fn ml_dsa_65_cached_key_accessors_equality_and_try_from_slice_parity() {
   assert_eq!(sig_seed, sig_rt);
   assert!(pk_rt.verify_strict(msg, &sig_rt, ctx).is_ok());
   assert!(sk_rt.public_key_ref().verify_strict(msg, &sig_seed, ctx).is_ok());
-
-  let digest_fn = |ver: u16, kid: &Blake3Hash, body: &String| {
-    let mut h = Blake3Hasher::new();
-    h.update(&ver.to_le_bytes()).update(kid.as_bytes()).update_len_prefixed(body.as_bytes());
-    h.finalize()
-  };
-  let env_seed = SignedEnvelope::sign_deterministic(kp.secret_key(), 1, "payload".to_string(), ctx, digest_fn).expect("env seed");
-  let env_rt = SignedEnvelope::sign_deterministic(&sk_rt, 1, "payload".to_string(), ctx, digest_fn).expect("env rt");
-  assert_eq!(env_seed, env_rt);
-  assert!(env_rt.verify_with_key(&pk_rt, 1, ctx, digest_fn).is_ok());
 }
 
 #[test]
@@ -897,7 +718,7 @@ fn ledger_unverified_deserialize_rejects_tampered_checkpoints_and_o1_mismatches(
   let valid_cp = valid.sign_checkpoint_deterministic(kp.secret_key()).expect("sign valid ledger");
 
   // Build a tampered ledger with corrupted interior entry 1 while keeping total_count and head_hash identical.
-  let mut tampered_entries = valid.entries().to_vec();
+  let mut tampered_entries = valid.entries();
   tampered_entries[1].payload_hash = blake3_hash(b"forged-interior-payload");
   let tampered_wire = postcard::to_allocvec(&(0u64, Blake3Hash::ZERO, &tampered_entries)).expect("encode tampered");
   let tampered: IntegrityLedger = postcard::from_bytes(&tampered_wire).expect("raw serde deserialize");
@@ -1085,121 +906,6 @@ fn pqc_fixed_length_deserialization_rejects_oversized_and_undersized_before_allo
   assert!(MlDsa65Signature::deserialize(OversizedHintDeserializer(usize::MAX)).is_err());
 }
 
-#[cfg(feature = "ledger")]
-#[test]
-fn ledger_streaming_decode_rejects_excess_entries_and_kind_mid_stream() {
-  // Build a truncated stream claiming 100 entries but only containing 5 entries.
-  // Streaming decode with max_entries = 4 must stop at entry 5 and return LimitExceeded
-  // (rather than trying to decode all 100 entries and hitting EOF / Serialization error).
-  let mut sample = IntegrityLedger::new();
-  for i in 0..5u64 {
-    sample.append(format!("ev.{i}"), blake3_hash(&i.to_le_bytes()));
-  }
-  let mut stream = Vec::new();
-  stream.push(0x00); // evicted_count = 0
-  stream.extend_from_slice(Blake3Hash::ZERO.as_bytes());
-  stream.push(100u8); // varint claiming 100 entries
-  for entry in sample.iter() {
-    stream.extend_from_slice(&postcard::to_allocvec(entry).unwrap());
-  }
-  let limits = LedgerDecodeLimits { max_bytes: usize::MAX, max_entries: 4, max_kind_bytes: 64 };
-  assert_eq!(IntegrityLedger::from_postcard_verified_with_limits(&stream, limits), Err(IntegrityError::LimitExceeded { kind: "ledger entries", limit: 4, actual: 5 }));
-
-  // Oversized kind in the first entry of a truncated stream is rejected mid-stream before EOF.
-  let mut bad_kind_ledger = IntegrityLedger::new();
-  bad_kind_ledger.append("a".repeat(20), blake3_hash(b"payload"));
-  let mut kind_stream = Vec::new();
-  kind_stream.push(0x00);
-  kind_stream.extend_from_slice(Blake3Hash::ZERO.as_bytes());
-  kind_stream.push(10u8); // varint claiming 10 entries, only 1 present
-  kind_stream.extend_from_slice(&postcard::to_allocvec(bad_kind_ledger.get(0).unwrap()).unwrap());
-  let kind_limits = LedgerDecodeLimits { max_bytes: usize::MAX, max_entries: 16, max_kind_bytes: 8 };
-  assert_eq!(IntegrityLedger::from_postcard_verified_with_limits(&kind_stream, kind_limits), Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: 8, actual: 20 }));
-
-  // Stream claiming DEFAULT_LEDGER_MAX_ENTRIES + 1 entries stops right after DEFAULT_LEDGER_MAX_ENTRIES.
-  let entry_bytes = postcard::to_allocvec(sample.get(0).unwrap()).unwrap();
-  let count = DEFAULT_LEDGER_MAX_ENTRIES + 1;
-  let mut max_stream = Vec::with_capacity(1 + BLAKE3_HASH_LEN + 5 + entry_bytes.len() * count);
-  max_stream.push(0x00);
-  max_stream.extend_from_slice(Blake3Hash::ZERO.as_bytes());
-  max_stream.extend_from_slice(&postcard::to_allocvec(&count).unwrap());
-  for _ in 0..count {
-    max_stream.extend_from_slice(&entry_bytes);
-  }
-  assert_eq!(
-    IntegrityLedger::from_postcard_verified_with_limits(&max_stream, LedgerDecodeLimits { max_bytes: usize::MAX, ..LedgerDecodeLimits::default() }),
-    Err(IntegrityError::LimitExceeded { kind: "ledger entries", limit: DEFAULT_LEDGER_MAX_ENTRIES, actual: count })
-  );
-  assert!(postcard::from_bytes::<IntegrityLedger>(&max_stream).is_err());
-}
-
-#[test]
-fn blake3_hash_postcard_with_domain_matches_domain_separated_output() {
-  #[derive(Serialize)]
-  struct Payload {
-    tag: String,
-    count: u64,
-    bytes: Vec<u8>,
-  }
-
-  let payload = Payload { tag: "cordis-envelope".to_owned(), count: 42, bytes: vec![1, 2, 3, 4, 5] };
-  let domain_a = b"cordis:domain:a:v1\0";
-  let domain_b = b"cordis:domain:b:v1\0";
-
-  let hashed_a = blake3_hash_postcard_with_domain(domain_a, &payload).unwrap();
-  let hashed_b = blake3_hash_postcard_with_domain(domain_b, &payload).unwrap();
-
-  let mut expected = Blake3Hasher::new();
-  expected.update(domain_a).update(&postcard::to_allocvec(&payload).unwrap());
-  assert_eq!(hashed_a, expected.finalize());
-  assert_ne!(hashed_a, hashed_b);
-  assert_eq!(blake3_hash_postcard_with_domain(b"", &payload).unwrap(), blake3_hash_postcard(&payload).unwrap());
-}
-
-#[cfg(all(feature = "pqc", feature = "ledger"))]
-#[test]
-fn ledger_checkpoint_roundtrips_and_verifies_via_signed_envelope() {
-  #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-  struct CheckpointBodyWire {
-    entry_count: u64,
-    head_hash: Blake3Hash,
-    merkle_root: Blake3Hash,
-  }
-
-  let kp = MlDsa65Keypair::from_seed(&[0x99u8; ML_DSA_65_SEED_LEN]);
-  let mut store = TrustStore::new();
-  let kid = store.insert(kp.public_key().clone()).unwrap();
-
-  let mut ledger = IntegrityLedger::new();
-  ledger.append("init", blake3_hash(b"entry-0"));
-  ledger.append("commit", blake3_hash(b"entry-1"));
-
-  let cp = ledger.sign_checkpoint_deterministic(kp.secret_key()).expect("sign checkpoint");
-  let wire = cp.to_postcard().expect("encode checkpoint");
-  let decoded = LedgerCheckpoint::from_postcard(&wire).expect("decode checkpoint");
-  assert_eq!(decoded, cp);
-  assert!(decoded.verify_signature(kp.public_key()).is_ok());
-  assert!(decoded.verify_signature_with_trust_store(&store).is_ok());
-
-  // V2 checkpoint wire format decodes directly as SignedEnvelope and verifies via SignedEnvelope APIs.
-  let env: SignedEnvelope<CheckpointBodyWire> = SignedEnvelope::from_postcard(&wire, LEDGER_CHECKPOINT_VERSION_V2, "ledger checkpoint").expect("decode as SignedEnvelope");
-  assert_eq!(env.version, cp.version);
-  assert_eq!(env.key_id, cp.key_id);
-  assert_eq!(env.body.entry_count, cp.entry_count);
-  assert_eq!(env.body.head_hash, cp.head_hash);
-  assert_eq!(Some(env.body.merkle_root), cp.merkle_root);
-  assert_eq!(env.signature, cp.signature);
-
-  let ctx = b"cordis:integrity:ledger-checkpoint:v2";
-  let digest_fn = |v: u16, key_id: &Blake3Hash, body: &CheckpointBodyWire| LedgerCheckpoint::signing_payload_v2(v, body.entry_count, &body.head_hash, &body.merkle_root, key_id);
-  assert!(env.verify_with_key(kp.public_key(), LEDGER_CHECKPOINT_VERSION_V2, ctx, digest_fn).is_ok());
-  assert!(env.verify_with_trust_store(&store, LEDGER_CHECKPOINT_VERSION_V2, ctx, digest_fn).is_ok());
-
-  store.revoke(kid);
-  assert_eq!(env.verify_with_trust_store(&store, LEDGER_CHECKPOINT_VERSION_V2, ctx, digest_fn), Err(IntegrityError::RevokedKey(kid)));
-  assert_eq!(decoded.verify_signature_with_trust_store(&store), Err(IntegrityError::RevokedKey(kid)));
-}
-
 #[cfg(feature = "pqc")]
 #[test]
 fn trust_store_resolve_key_public_api_handles_trusted_untrusted_and_revoked() {
@@ -1231,192 +937,6 @@ fn ml_dsa_65_secret_key_needs_drop_and_clone_survives_drop() {
 
 #[cfg(feature = "pqc")]
 #[test]
-fn multi_signed_envelope_quorum_dedup_revocation_tamper_and_bounded_decode() {
-  #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-  struct ReleaseBody {
-    name: String,
-    digest: Blake3Hash,
-  }
-
-  let kp1 = MlDsa65Keypair::from_seed(&[0xc1u8; ML_DSA_65_SEED_LEN]);
-  let kp2 = MlDsa65Keypair::from_seed(&[0xc2u8; ML_DSA_65_SEED_LEN]);
-  let kp3 = MlDsa65Keypair::from_seed(&[0xc3u8; ML_DSA_65_SEED_LEN]);
-  let kp_untrusted = MlDsa65Keypair::from_seed(&[0xc4u8; ML_DSA_65_SEED_LEN]);
-
-  let mut store = TrustStore::new();
-  let id1 = store.insert(kp1.public_key().clone()).unwrap();
-  store.insert(kp2.public_key().clone()).unwrap();
-  store.insert(kp3.public_key().clone()).unwrap();
-
-  let ctx = b"cordis:test:multisig:v1";
-  let digest_fn = |ver: u16, body: &ReleaseBody| {
-    let mut h = Blake3Hasher::new();
-    h.update(b"cordis:test:multisig:v1\0").update(&ver.to_le_bytes()).update_len_prefixed(body.name.as_bytes()).update(body.digest.as_bytes());
-    h.finalize()
-  };
-
-  let body = ReleaseBody { name: "plugin.wasm".into(), digest: blake3_hash(b"wasm-artifact") };
-  let mut env = MultiSignedEnvelope::sign_deterministic(kp1.secret_key(), 1, body.clone(), ctx, digest_fn).expect("initial sign");
-  assert_eq!(env.body, body);
-  assert_eq!(env.signatures.len(), 1);
-
-  // Threshold 0 is always rejected.
-  assert_eq!(env.verify_quorum(&store, 1, ctx, 0, digest_fn), Err(IntegrityError::InvalidThreshold { threshold: 0 }));
-
-  // 1-of-3 passes threshold 1, fails threshold 2.
-  assert_eq!(env.verify_quorum(&store, 1, ctx, 1, digest_fn), Ok(1));
-  assert_eq!(env.verify_quorum(&store, 1, ctx, 2, digest_fn), Err(IntegrityError::QuorumNotMet { required: 2, verified: 1 }));
-
-  // Duplicate signature from the same trusted key must NOT count twice.
-  let mut dup_env = env.clone();
-  dup_env.cosign_deterministic(kp1.secret_key(), ctx, digest_fn).expect("duplicate cosign");
-  assert_eq!(dup_env.signatures.len(), 2);
-  assert_eq!(dup_env.verify_quorum(&store, 1, ctx, 2, digest_fn), Err(IntegrityError::QuorumNotMet { required: 2, verified: 1 }));
-
-  // Untrusted key co-signature does NOT count toward quorum.
-  let mut untrusted_env = env.clone();
-  untrusted_env.cosign_deterministic(kp_untrusted.secret_key(), ctx, digest_fn).expect("untrusted cosign");
-  assert_eq!(untrusted_env.verify_quorum(&store, 1, ctx, 2, digest_fn), Err(IntegrityError::QuorumNotMet { required: 2, verified: 1 }));
-
-  // Append second distinct trusted co-signature without mutating body.
-  env.cosign_deterministic(kp2.secret_key(), ctx, digest_fn).expect("cosign kp2");
-  assert_eq!(env.body, body);
-  assert_eq!(env.signatures.len(), 2);
-  assert_eq!(env.verify_quorum(&store, 1, ctx, 2, digest_fn), Ok(2));
-  assert_eq!(env.verify_quorum(&store, 1, ctx, 3, digest_fn), Err(IntegrityError::QuorumNotMet { required: 3, verified: 2 }));
-
-  // Postcard round-trip, trailing-byte rejection, version mismatch, and oversized rejection.
-  let wire = env.to_postcard().expect("encode multisig envelope");
-  let decoded: MultiSignedEnvelope<ReleaseBody> = MultiSignedEnvelope::from_postcard(&wire, 1, "release envelope").expect("decode multisig envelope");
-  assert_eq!(decoded, env);
-  assert_eq!(decoded.verify_quorum(&store, 1, ctx, 2, digest_fn), Ok(2));
-
-  let mut trailing = wire.clone();
-  trailing.push(0x01);
-  assert!(matches!(MultiSignedEnvelope::<ReleaseBody>::from_postcard(&trailing, 1, "release envelope"), Err(IntegrityError::Serialization(msg)) if msg.contains("trailing")));
-  assert!(matches!(MultiSignedEnvelope::<ReleaseBody>::from_postcard(&wire, 2, "release envelope"), Err(IntegrityError::Serialization(_))));
-  assert!(matches!(
-    decode_versioned_postcard_with_max_bytes::<MultiSignedEnvelope<ReleaseBody>>(&wire, wire.len() - 1, 1, |e| e.version, "release envelope"),
-    Err(IntegrityError::LimitExceeded { kind: "postcard bytes", .. })
-  ));
-
-  // Forged signature entry for kp2 before a valid signature for kp2 does not poison kp2, and kp2 still counts only once.
-  let mut forged_then_valid = decoded.clone();
-  let mut bad_sig_bytes = *forged_then_valid.signatures[1].signature.as_bytes();
-  bad_sig_bytes[0] ^= 0xff;
-  let valid_kp2 = forged_then_valid.signatures[1].clone();
-  forged_then_valid.signatures[1].signature = MlDsa65Signature::from_bytes(bad_sig_bytes);
-  forged_then_valid.signatures.push(valid_kp2);
-  assert_eq!(forged_then_valid.verify_quorum(&store, 1, ctx, 2, digest_fn), Ok(2));
-  assert_eq!(forged_then_valid.verify_quorum(&store, 1, ctx, 3, digest_fn), Err(IntegrityError::QuorumNotMet { required: 3, verified: 2 }));
-
-  // Tampered payload fails quorum verification.
-  let mut tampered = decoded.clone();
-  tampered.body.name = "evil.wasm".into();
-  assert_eq!(tampered.verify_quorum(&store, 1, ctx, 1, digest_fn), Err(IntegrityError::QuorumNotMet { required: 1, verified: 0 }));
-
-  // Revoking one of the two signers drops verified signers from 2 to 1.
-  store.revoke(id1);
-  assert_eq!(decoded.verify_quorum(&store, 1, ctx, 2, digest_fn), Err(IntegrityError::QuorumNotMet { required: 2, verified: 1 }));
-  assert_eq!(decoded.verify_quorum(&store, 1, ctx, 1, digest_fn), Ok(1));
-
-  // Third active signer restores 2-of-3 quorum after key 1 was revoked.
-  let mut restored = decoded;
-  restored.cosign_deterministic(kp3.secret_key(), ctx, digest_fn).expect("cosign kp3");
-  assert_eq!(restored.verify_quorum(&store, 1, ctx, 2, digest_fn), Ok(2));
-}
-
-#[cfg(all(feature = "pqc", feature = "ledger"))]
-#[test]
-fn ledger_checkpoint_v3_multisig_quorum_and_v1_v2_compatibility() {
-  let kp1 = MlDsa65Keypair::from_seed(&[0xd1u8; ML_DSA_65_SEED_LEN]);
-  let kp2 = MlDsa65Keypair::from_seed(&[0xd2u8; ML_DSA_65_SEED_LEN]);
-  let kp3 = MlDsa65Keypair::from_seed(&[0xd3u8; ML_DSA_65_SEED_LEN]);
-  let kp_other = MlDsa65Keypair::from_seed(&[0xd4u8; ML_DSA_65_SEED_LEN]);
-
-  let mut store = TrustStore::new();
-  let id1 = store.insert(kp1.public_key().clone()).unwrap();
-  store.insert(kp2.public_key().clone()).unwrap();
-  store.insert(kp3.public_key().clone()).unwrap();
-
-  let mut ledger = IntegrityLedger::new();
-  ledger.append("boot", blake3_hash(b"entry-0"));
-  ledger.append("deploy", blake3_hash(b"entry-1"));
-  ledger.append("audit", blake3_hash(b"entry-2"));
-
-  // V2 single-signer checkpoint verifies with threshold 1 and fails threshold 2.
-  let mut cp_v2 = ledger.sign_checkpoint_deterministic(kp1.secret_key()).expect("sign v2");
-  assert_eq!(ledger.verify_checkpoint_quorum(&cp_v2, &store, 1), Ok(1));
-  assert_eq!(ledger.verify_checkpoint_quorum(&cp_v2, &store, 2), Err(IntegrityError::QuorumNotMet { required: 2, verified: 1 }));
-  assert_eq!(ledger.verify_checkpoint_quorum(&cp_v2, &store, 0), Err(IntegrityError::InvalidThreshold { threshold: 0 }));
-  assert!(matches!(cp_v2.cosign_deterministic(kp2.secret_key()), Err(IntegrityError::Serialization(_))));
-
-  // V1 legacy single-signer checkpoint verifies with threshold 1 and fails threshold 2.
-  #[derive(Serialize)]
-  struct LegacyV1Wire {
-    version: u16,
-    entry_count: u64,
-    head_hash: Blake3Hash,
-    key_id: Blake3Hash,
-    signature: MlDsa65Signature,
-  }
-  let v1_payload = LedgerCheckpoint::signing_payload(LEDGER_CHECKPOINT_VERSION_V1, ledger.total_count(), &ledger.head(), &id1);
-  let v1_sig = kp1.secret_key().sign_deterministic(v1_payload.as_bytes(), b"cordis:integrity:ledger-checkpoint:v1").unwrap();
-  let v1_wire = postcard::to_allocvec(&LegacyV1Wire { version: LEDGER_CHECKPOINT_VERSION_V1, entry_count: ledger.total_count(), head_hash: ledger.head(), key_id: id1, signature: v1_sig }).unwrap();
-  let cp_v1 = LedgerCheckpoint::from_postcard(&v1_wire).expect("decode v1");
-  assert_eq!(ledger.verify_checkpoint_quorum(&cp_v1, &store, 1), Ok(1));
-  assert_eq!(ledger.verify_checkpoint_quorum(&cp_v1, &store, 2), Err(IntegrityError::QuorumNotMet { required: 2, verified: 1 }));
-
-  // V3 multisig checkpoint: sign with kp1, co-sign with kp2, round-trip via postcard.
-  let mut cp_v3 = ledger.sign_checkpoint_multisig_deterministic(kp1.secret_key()).expect("sign v3");
-  assert_eq!(cp_v3.version, LEDGER_CHECKPOINT_VERSION_V3);
-  assert_eq!(cp_v3.signature_count(), 1);
-  assert_eq!(ledger.verify_checkpoint_quorum(&cp_v3, &store, 1), Ok(1));
-  assert_eq!(ledger.verify_checkpoint_quorum(&cp_v3, &store, 2), Err(IntegrityError::QuorumNotMet { required: 2, verified: 1 }));
-
-  // Duplicate kp1 signature does not satisfy threshold 2.
-  let mut dup_v3 = cp_v3.clone();
-  dup_v3.cosign_deterministic(kp1.secret_key()).expect("dup cosign");
-  assert_eq!(dup_v3.signature_count(), 2);
-  assert_eq!(ledger.verify_checkpoint_quorum(&dup_v3, &store, 2), Err(IntegrityError::QuorumNotMet { required: 2, verified: 1 }));
-
-  cp_v3.cosign_deterministic(kp2.secret_key()).expect("cosign kp2");
-  assert_eq!(cp_v3.signature_count(), 2);
-
-  let v3_wire = cp_v3.to_postcard().expect("encode v3");
-  let v3_decoded = LedgerCheckpoint::from_postcard(&v3_wire).expect("decode v3");
-  assert_eq!(v3_decoded, cp_v3);
-  assert_eq!(ledger.verify_checkpoint_quorum(&v3_decoded, &store, 2), Ok(2));
-  assert!(ledger.verify_checkpoint(&v3_decoded, kp1.public_key()).is_ok());
-  assert!(ledger.verify_checkpoint(&v3_decoded, kp2.public_key()).is_ok());
-  assert_eq!(ledger.verify_checkpoint(&v3_decoded, kp_other.public_key()), Err(IntegrityError::VerificationFailed));
-  assert!(ledger.verify_checkpoint_with_trust_store(&v3_decoded, &store).is_ok());
-
-  // Trailing bytes and empty v3 signature list are rejected cleanly.
-  let mut v3_trailing = v3_wire;
-  v3_trailing.push(0xAA);
-  assert!(matches!(LedgerCheckpoint::from_postcard(&v3_trailing), Err(IntegrityError::Serialization(msg)) if msg.contains("trailing")));
-
-  let empty_v3_wire = postcard::to_allocvec(&(LEDGER_CHECKPOINT_VERSION_V3, ledger.total_count(), ledger.head(), ledger.merkle_root(), Vec::<SignatureEntry>::new())).unwrap();
-  assert!(matches!(LedgerCheckpoint::from_postcard(&empty_v3_wire), Err(IntegrityError::Serialization(_))));
-
-  // Tampered merkle_root is rejected.
-  let mut bad_root = v3_decoded.clone();
-  bad_root.merkle_root = Some(blake3_hash(b"forged-v3-root"));
-  assert!(matches!(ledger.verify_checkpoint_quorum(&bad_root, &store, 1), Err(IntegrityError::DigestMismatch { .. })));
-
-  // Revoking kp1 drops quorum below 2; co-signing with kp3 restores quorum to 2.
-  store.revoke(id1);
-  assert_eq!(ledger.verify_checkpoint_quorum(&v3_decoded, &store, 2), Err(IntegrityError::QuorumNotMet { required: 2, verified: 1 }));
-  assert_eq!(ledger.verify_checkpoint_quorum(&v3_decoded, &store, 1), Ok(1));
-
-  let mut v3_rotated = v3_decoded;
-  v3_rotated.cosign_deterministic(kp3.secret_key()).expect("cosign kp3");
-  assert_eq!(ledger.verify_checkpoint_quorum(&v3_rotated, &store, 2), Ok(2));
-}
-
-#[cfg(feature = "pqc")]
-#[test]
 fn ml_dsa_65_verify_rejects_oversized_context_lengths() {
   let kp = MlDsa65Keypair::from_seed(&[0x91u8; ML_DSA_65_SEED_LEN]);
   let msg = b"context-bound-check";
@@ -1436,9 +956,7 @@ fn ml_dsa_65_verify_rejects_oversized_context_lengths() {
 #[cfg(feature = "pqc")]
 #[test]
 fn pqc_secret_types_implement_drop_zeroization() {
-  assert!(std::mem::needs_drop::<SessionKey>());
   assert!(std::mem::needs_drop::<MlDsa65SecretKey>());
-  assert!(std::mem::needs_drop::<MlKem768Receiver>());
 
   // Exercise full ML-DSA-65 secret key lifecycle and explicit drop.
   let kp = MlDsa65Keypair::from_seed(&[0xA1u8; ML_DSA_65_SEED_LEN]);
@@ -1447,16 +965,23 @@ fn pqc_secret_types_implement_drop_zeroization() {
   let sig = sk_copy.sign_deterministic(b"drop-test", b"ctx").expect("sign");
   assert!(kp.public_key().verify(b"drop-test", &sig, b"ctx"));
   drop(sk_copy);
+}
 
-  // Exercise full ML-KEM-768 receiver + SessionKey lifecycle and explicit drop.
-  let receiver = MlKem768Receiver::from_seed([0xB1u8; ML_KEM_768_SEED_LEN], [0xC2u8; ML_KEM_768_SEED_LEN]);
-  let (ct, sender_key) = offer_with_seed(receiver.public(), [0xD3u8; ML_KEM_768_SEED_LEN]).expect("offer");
-  let receiver_key = receiver.accept(&ct).expect("accept");
-  let tag = sender_key.tag(b"session-drop-test");
-  assert!(receiver_key.check(b"session-drop-test", &tag));
-  drop(sender_key);
-  drop(receiver_key);
-  drop(receiver);
+#[cfg(feature = "pqc")]
+#[test]
+fn versioned_postcard_helpers_and_sidecar_path() {
+  #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+  struct VersionedItem {
+    version: u16,
+    name: String,
+  }
+
+  let item = VersionedItem { version: 1, name: "cordis".into() };
+  let wire = encode_postcard(&item).unwrap();
+  assert_eq!(decode_versioned_postcard::<VersionedItem>(&wire, 1, |i| i.version, "item").unwrap(), item);
+  assert!(matches!(decode_versioned_postcard::<VersionedItem>(&wire, 2, |i| i.version, "item"), Err(IntegrityError::Serialization(_))));
+  assert!(matches!(decode_versioned_postcard_with_max_bytes::<VersionedItem>(&wire, wire.len() - 1, 1, |i| i.version, "item"), Err(IntegrityError::LimitExceeded { kind: "postcard bytes", .. })));
+  assert_eq!(sidecar_path_for(std::path::Path::new("dir/app.wasm"), "sig"), std::path::PathBuf::from("dir/app.wasm.sig"));
 }
 
 #[test]
@@ -1508,25 +1033,4 @@ fn decode_postcard_and_postcard_codec_enforce_default_bounds_and_limits() {
   assert_eq!(decode_postcard::<Nested>(&[]), Err(postcard::Error::DeserializeUnexpectedEnd));
   assert_eq!(Nested::from_postcard(&[]), Err(postcard::Error::DeserializeUnexpectedEnd));
   assert_eq!(Nested::from_postcard_bounded(&[]), Err(PostcardDecodeError::Postcard(postcard::Error::DeserializeUnexpectedEnd)));
-}
-
-#[cfg(feature = "ledger")]
-#[test]
-fn ledger_proofs_and_evicted_peaks_surface_structured_postcard_limit_errors() {
-  let oversized = vec![0u8; DEFAULT_MAX_POSTCARD_BYTES + 1];
-  assert_eq!(MerkleInclusionProof::from_postcard(&oversized), Err(IntegrityError::LimitExceeded { kind: "postcard bytes", limit: DEFAULT_MAX_POSTCARD_BYTES, actual: oversized.len() }));
-  assert_eq!(MerkleConsistencyProof::from_postcard(&oversized), Err(IntegrityError::LimitExceeded { kind: "postcard bytes", limit: DEFAULT_MAX_POSTCARD_BYTES, actual: oversized.len() }));
-
-  // Evicted ledger whose trailing peaks slice exceeds DEFAULT_MAX_POSTCARD_BYTES surfaces LimitExceeded.
-  let mut ledger = IntegrityLedger::with_max_entries(2);
-  for i in 0..4u64 {
-    ledger.append(format!("ev.{i}"), blake3_hash(&i.to_le_bytes()));
-  }
-  let mut wire = postcard::to_allocvec(&(ledger.evicted_count(), ledger.anchor_prev_hash(), ledger.entries())).expect("encode wire");
-  wire.extend_from_slice(&oversized);
-  let limits = LedgerDecodeLimits { max_bytes: usize::MAX, ..LedgerDecodeLimits::default() };
-  assert_eq!(
-    IntegrityLedger::from_postcard_verified_with_limits(&wire, limits),
-    Err(IntegrityError::LimitExceeded { kind: "postcard bytes", limit: DEFAULT_MAX_POSTCARD_BYTES, actual: oversized.len() })
-  );
 }
