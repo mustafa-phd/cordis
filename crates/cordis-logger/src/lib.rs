@@ -1,4 +1,5 @@
 //! Lean binary-first structured logging service for Cordis.
+#![forbid(unsafe_code)]
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -290,15 +291,12 @@ impl std::str::FromStr for RotationPolicy {
 impl fmt::Display for RotationPolicy {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     let fmt_bytes = |f: &mut fmt::Formatter<'_>, pfx: &str, n: u64| {
-      if n > 0 && n.is_multiple_of(Self::GB) {
-        write!(f, "{pfx}:{}gb", n / Self::GB)
-      } else if n > 0 && n.is_multiple_of(Self::MB) {
-        write!(f, "{pfx}:{}mb", n / Self::MB)
-      } else if n > 0 && n.is_multiple_of(Self::KB) {
-        write!(f, "{pfx}:{}kb", n / Self::KB)
-      } else {
-        write!(f, "{pfx}:{n}b")
+      for (unit, div) in [("gb", Self::GB), ("mb", Self::MB), ("kb", Self::KB)] {
+        if n > 0 && n.is_multiple_of(div) {
+          return write!(f, "{pfx}:{}{unit}", n / div);
+        }
       }
+      write!(f, "{pfx}:{n}b")
     };
     match *self {
       Self::None => f.write_str("none"),
@@ -309,17 +307,18 @@ impl fmt::Display for RotationPolicy {
   }
 }
 
-#[derive(Deserialize)]
-#[serde(default)]
-struct RedactConfigRaw {
-  paths: Vec<String>,
-  censor: String,
-  remove: bool,
+fn default_censor() -> String {
+  DEFAULT_REDACT_CENSOR.to_owned()
 }
-impl Default for RedactConfigRaw {
-  fn default() -> Self {
-    Self { paths: Vec::new(), censor: DEFAULT_REDACT_CENSOR.to_owned(), remove: false }
-  }
+
+#[derive(Deserialize)]
+struct RedactConfigRaw {
+  #[serde(default)]
+  paths: Vec<String>,
+  #[serde(default = "default_censor")]
+  censor: String,
+  #[serde(default)]
+  remove: bool,
 }
 impl From<RedactConfigRaw> for RedactConfig {
   fn from(raw: RedactConfigRaw) -> Self {
@@ -380,13 +379,7 @@ impl RedactConfig {
       || self.wildcards.iter().any(|p| cordis_core::wildcard_match(p, lower))
   }
   pub fn new(paths: impl IntoIterator<Item = impl Into<String>>) -> Self {
-    let mut cfg = Self::default();
-    for path in paths {
-      let p = path.into();
-      cfg.index_path(&p);
-      cfg.paths.push(p);
-    }
-    cfg
+    paths.into_iter().fold(Self::default(), Self::with_path)
   }
   pub fn with_path(mut self, path: impl Into<String>) -> Self {
     let p = path.into();
@@ -447,6 +440,13 @@ impl RedactConfig {
   }
 }
 
+fn apply_filter_to_map(map: &mut HashMap<String, u8>, filter: &LogLevelFilter) {
+  if let Some(d) = filter.default_level() {
+    map.insert("default".into(), d);
+  }
+  map.extend(filter.targets().map(|(t, l)| (t.to_owned(), l)));
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExporterConfig {
   pub levels: Option<HashMap<String, u8>>,
@@ -462,19 +462,12 @@ impl ExporterConfig {
     self
   }
   pub fn with_level_filter(mut self, filter: &LogLevelFilter) -> Self {
-    let map = self.levels.get_or_insert_default();
-    if let Some(d) = filter.default_level() {
-      map.insert("default".into(), d);
-    }
-    map.extend(filter.targets().map(|(t, l)| (t.to_owned(), l)));
+    apply_filter_to_map(self.levels.get_or_insert_default(), filter);
     self
   }
   pub fn set_level_filter(&mut self, filter: &LogLevelFilter) {
     let mut map = HashMap::new();
-    if let Some(d) = filter.default_level() {
-      map.insert("default".into(), d);
-    }
-    map.extend(filter.targets().map(|(t, l)| (t.to_owned(), l)));
+    apply_filter_to_map(&mut map, filter);
     self.levels = (!map.is_empty()).then_some(map);
   }
   pub fn with_format(mut self, format: OutputFormat) -> Self {
@@ -549,20 +542,19 @@ fn scope_top_redacted(service_id: u64, redact: Option<&RedactConfig>, redact_gen
       };
       let mut stack = s.borrow_mut();
       let top = stack.last_mut()?;
-      if let Some(entry) = top.redacted.iter_mut().find(|e| e.0 == service_id) {
-        if entry.1 == redact_gen {
-          return Some(Arc::clone(&entry.2));
-        }
-        let red = r.apply_to_arc(&top.merged).unwrap_or_else(|| Arc::clone(&top.merged));
-        entry.1 = redact_gen;
-        entry.2 = Arc::clone(&red);
-        return Some(red);
+      if let Some(entry) = top.redacted.iter().find(|e| e.0 == service_id && e.1 == redact_gen) {
+        return Some(Arc::clone(&entry.2));
       }
       let red = r.apply_to_arc(&top.merged).unwrap_or_else(|| Arc::clone(&top.merged));
-      if top.redacted.len() >= MAX_SCOPE_REDACT_CACHE {
-        top.redacted.remove(0);
+      if let Some(entry) = top.redacted.iter_mut().find(|e| e.0 == service_id) {
+        entry.1 = redact_gen;
+        entry.2 = Arc::clone(&red);
+      } else {
+        if top.redacted.len() >= MAX_SCOPE_REDACT_CACHE {
+          top.redacted.remove(0);
+        }
+        top.redacted.push((service_id, redact_gen, Arc::clone(&red)));
       }
-      top.redacted.push((service_id, redact_gen, Arc::clone(&red)));
       Some(red)
     })
     .ok()
@@ -582,9 +574,7 @@ impl ScopeGuard {
           None => Arc::clone(fields),
           Some(prev) => {
             let mut map = (*prev.merged).clone();
-            for (k, v) in fields.iter() {
-              map.insert(k.clone(), v.clone());
-            }
+            map.extend(fields.iter().map(|(k, v)| (k.clone(), v.clone())));
             Arc::new(map)
           }
         };
@@ -669,6 +659,7 @@ pub trait LogScopeFutureExt: Future + Sized {
 }
 impl<F: Future> LogScopeFutureExt for F {}
 
+#[derive(Default)]
 struct FailureState {
   ok: AtomicU64,
   err: AtomicU64,
@@ -679,6 +670,11 @@ struct Entry {
   exp: Arc<dyn Exporter>,
   cfg: ExporterConfig,
   state: Arc<FailureState>,
+}
+impl Entry {
+  fn new(id: u64, exp: Arc<dyn Exporter>, cfg: ExporterConfig) -> Arc<Self> {
+    Arc::new(Self { id, exp, cfg, state: Arc::new(FailureState::default()) })
+  }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -750,7 +746,7 @@ impl LoggerService {
     let env_filter = env_filter(|k| std::env::var(k).ok());
     #[cfg(target_arch = "wasm32")]
     let env_filter = None;
-    let console = Arc::new(Entry { id: 1, exp: Arc::new(ConsoleExporter::new()), cfg: ExporterConfig::default(), state: Arc::new(FailureState { ok: AtomicU64::new(0), err: AtomicU64::new(0) }) });
+    let console = Entry::new(1, Arc::new(ConsoleExporter::new()), ExporterConfig::default());
     Self {
       inner: Arc::new(ServiceInner {
         id: NEXT_SERVICE_ID.fetch_add(1, Ordering::Relaxed),
@@ -776,7 +772,7 @@ impl LoggerService {
     let mut reg = write(&self.inner.reg);
     reg.next_id += 1;
     let id = reg.next_id;
-    reg.exporters.push(Arc::new(Entry { id, exp, cfg, state: Arc::new(FailureState { ok: AtomicU64::new(0), err: AtomicU64::new(0) }) }));
+    reg.exporters.push(Entry::new(id, exp, cfg));
     id
   }
   pub fn register_exporter_scoped(&self, ctx: &cordis_core::Context, exp: Arc<dyn Exporter>) -> Result<cordis_core::Disposable, cordis_core::CoreError> {
@@ -835,12 +831,8 @@ impl LoggerService {
   pub fn set_buffer_size(&self, capacity: usize) {
     let mut ring = lock(&self.inner.ring);
     ring.0 = capacity;
-    if capacity == 0 {
-      ring.1.clear();
-    } else if ring.1.len() > capacity {
-      let excess = ring.1.len() - capacity;
-      ring.1.drain(..excess);
-    }
+    let excess = ring.1.len().saturating_sub(capacity);
+    ring.1.drain(..excess);
   }
   pub fn buffer_snapshot(&self) -> Vec<Message> {
     lock(&self.inner.ring).1.iter().map(|m| (**m).clone()).collect()
@@ -894,7 +886,7 @@ impl LoggerService {
       let per_exp;
       let target_msg = match e.cfg.redact.as_ref().and_then(|r| r.apply_to_arc(&m.bindings)) {
         Some(bindings) => {
-          per_exp = Arc::new(Message { sn: m.sn, ts: m.ts, name: Arc::clone(&m.name), kind: m.kind, level: m.level, args: m.args.clone(), bindings });
+          per_exp = Arc::new(Message { bindings, ..(**m).clone() });
           &per_exp
         }
         None => m,
@@ -930,19 +922,12 @@ impl LoggerService {
     if let Some(m) = msg {
       let mut ring = lock(&self.inner.ring);
       if ring.0 > 0 {
-        if ring.1.back().is_none_or(|last| m.sn >= last.sn) {
-          if ring.1.len() == ring.0 {
-            ring.1.pop_front();
-          }
-          ring.1.push_back(m);
-        } else {
-          let pos = ring.1.partition_point(|x| x.sn < m.sn);
-          if ring.1.len() < ring.0 {
-            ring.1.insert(pos, m);
-          } else if pos > 0 {
-            ring.1.pop_front();
-            ring.1.insert(pos - 1, m);
-          }
+        let pos = if ring.1.back().is_none_or(|last| m.sn >= last.sn) { ring.1.len() } else { ring.1.partition_point(|x| x.sn < m.sn) };
+        if ring.1.len() < ring.0 {
+          ring.1.insert(pos, m);
+        } else if pos > 0 {
+          ring.1.pop_front();
+          ring.1.insert(pos - 1, m);
         }
       }
     }
@@ -1002,25 +987,11 @@ impl Logger {
     let mut extra = extra.into_iter().flatten().peekable();
     let service_id = self.service.inner.id;
     if extra.peek().is_none() {
-      let Some(scope_id) = scope_top_id() else {
-        if redact.is_none() || self.bindings.is_empty() {
-          return Arc::clone(&self.bindings);
-        }
-        let base_ptr = Arc::as_ptr(&self.bindings) as usize;
-        if let Some(c) = lock(&self.bindings_cache).as_ref()
-          && c.scope_id == 0
-          && c.base_ptr == base_ptr
-          && c.service_id == service_id
-          && c.redact_gen == redact_gen
-          && c.base_weak.strong_count() > 0
-        {
-          return Arc::clone(&c.resolved);
-        }
-        let resolved = redact.and_then(|r| r.apply_to_arc(&self.bindings)).unwrap_or_else(|| Arc::clone(&self.bindings));
-        *lock(&self.bindings_cache) = Some(BindingsCache { scope_id: 0, base_ptr, base_weak: Arc::downgrade(&self.bindings), service_id, redact_gen, resolved: Arc::clone(&resolved) });
-        return resolved;
-      };
-      if self.bindings.is_empty() {
+      let scope_id = scope_top_id().unwrap_or(0);
+      if scope_id == 0 && (redact.is_none() || self.bindings.is_empty()) {
+        return Arc::clone(&self.bindings);
+      }
+      if scope_id != 0 && self.bindings.is_empty() {
         return scope_top_redacted(service_id, redact, redact_gen).unwrap_or_else(|| Arc::clone(&self.bindings));
       }
       let base_ptr = Arc::as_ptr(&self.bindings) as usize;
@@ -1033,18 +1004,22 @@ impl Logger {
       {
         return Arc::clone(&c.resolved);
       }
-      let mut map = (*self.bindings).clone();
-      let mut active_scope_id = scope_id;
-      if let Some((top_id, scope_fields)) = scope_top_merged() {
-        active_scope_id = top_id;
-        for (k, v) in scope_fields.iter() {
-          map.insert(k.clone(), v.clone());
+      let (active_scope_id, resolved) = if scope_id == 0 {
+        (0, redact.and_then(|r| r.apply_to_arc(&self.bindings)).unwrap_or_else(|| Arc::clone(&self.bindings)))
+      } else {
+        let mut map = (*self.bindings).clone();
+        let active_id = match scope_top_merged() {
+          Some((top_id, scope_fields)) => {
+            map.extend(scope_fields.iter().map(|(k, v)| (k.clone(), v.clone())));
+            top_id
+          }
+          None => scope_id,
+        };
+        if let Some(r) = redact {
+          r.apply_to_map(&mut map);
         }
-      }
-      if let Some(r) = redact {
-        r.apply_to_map(&mut map);
-      }
-      let resolved = Arc::new(map);
+        (active_id, Arc::new(map))
+      };
       *lock(&self.bindings_cache) = Some(BindingsCache { scope_id: active_scope_id, base_ptr, base_weak: Arc::downgrade(&self.bindings), service_id, redact_gen, resolved: Arc::clone(&resolved) });
       return resolved;
     }
@@ -1052,16 +1027,12 @@ impl Logger {
       Some((_, scope_fields)) if self.bindings.is_empty() => (*scope_fields).clone(),
       Some((_, scope_fields)) => {
         let mut map = (*self.bindings).clone();
-        for (k, v) in scope_fields.iter() {
-          map.insert(k.clone(), v.clone());
-        }
+        map.extend(scope_fields.iter().map(|(k, v)| (k.clone(), v.clone())));
         map
       }
       None => (*self.bindings).clone(),
     };
-    for (k, v) in extra {
-      map.insert(k.into(), v);
-    }
+    map.extend(extra.map(|(k, v)| (k.into(), v)));
     if let Some(r) = redact {
       r.apply_to_map(&mut map);
     }
@@ -1129,6 +1100,15 @@ fn push_sanitized(out: &mut impl fmt::Write, input: &str) {
   }
 }
 
+fn write_log_value(out: &mut impl fmt::Write, val: &LogValue) {
+  match val {
+    LogValue::String(s) => push_sanitized(out, s),
+    scalar => {
+      let _ = write!(out, "{scalar}");
+    }
+  }
+}
+
 fn write_pretty(out: &mut impl fmt::Write, msg: &Message, redact: Option<&RedactConfig>) {
   let _ = write!(out, "[{}] ", msg.kind.badge());
   push_sanitized(out, &msg.name);
@@ -1137,33 +1117,19 @@ fn write_pretty(out: &mut impl fmt::Write, msg: &Message, redact: Option<&Redact
     if i > 0 {
       let _ = out.write_char(' ');
     }
-    match arg {
-      LogValue::String(s) => push_sanitized(out, s),
-      scalar => {
-        let _ = write!(out, "{scalar}");
-      }
-    }
+    write_log_value(out, arg);
   }
   for (k, v) in msg.bindings.as_ref() {
-    if let Some(r) = redact
-      && r.matches(k)
-    {
-      if !r.remove {
-        let _ = out.write_char(' ');
-        push_sanitized(out, k);
-        let _ = out.write_char('=');
-        push_sanitized(out, &r.censor);
-      }
+    let censored = redact.filter(|r| r.matches(k));
+    if censored.is_some_and(|r| r.remove) {
       continue;
     }
     let _ = out.write_char(' ');
     push_sanitized(out, k);
     let _ = out.write_char('=');
-    match v {
-      LogValue::String(s) => push_sanitized(out, s),
-      scalar => {
-        let _ = write!(out, "{scalar}");
-      }
+    match censored {
+      Some(r) => push_sanitized(out, &r.censor),
+      None => write_log_value(out, v),
     }
   }
 }
@@ -1304,19 +1270,12 @@ mod native_exporters {
   const DAY_MS: u64 = 86_400_000;
 
   #[cfg(unix)]
-  const O_NOFOLLOW: i32 = {
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
-    {
-      0x0100
-    }
-    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-    {
-      0o0100000
-    }
-    #[cfg(all(target_os = "linux", not(any(target_arch = "aarch64", target_arch = "arm"))))]
-    {
-      0o0400000
-    }
+  const O_NOFOLLOW: i32 = if cfg!(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")) {
+    0x0100
+  } else if cfg!(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm"))) {
+    0o0100000
+  } else {
+    0o0400000
   };
 
   pub(super) enum ConsoleSink {
@@ -1455,7 +1414,7 @@ mod native_exporters {
   }
   impl FileExporterConfig {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-      Self { path: path.into(), exporter: ExporterConfig::default(), rotation: RotationPolicy::None, max_files: None }
+      Self { path: path.into(), ..Self::default() }
     }
     pub fn with_exporter_config(mut self, exporter: ExporterConfig) -> Self {
       self.exporter = exporter;
@@ -1480,6 +1439,15 @@ mod native_exporters {
     scratch: Vec<u8>,
   }
   impl FileState {
+    fn day_crossed(&mut self, msg_day: u64) -> bool {
+      if self.day.is_some_and(|cur| msg_day > cur && self.size > 0) {
+        return true;
+      }
+      if self.day.is_none_or(|cur| msg_day > cur) {
+        self.day = Some(msg_day);
+      }
+      false
+    }
     fn next_archive_path(&mut self, path: &Path, archive_day: u64) -> io::Result<PathBuf> {
       let (dir, base) = archive_dir_and_name(path)?;
       let (y, m, d) = utc_ymd(archive_day);
@@ -1560,56 +1528,27 @@ mod native_exporters {
     fn export(&self, msg: &Message) -> Result<(), String> {
       let mut g = lock(&self.state);
       let res = encode_record_into(self.config.format, self.config.redact.as_ref(), msg, &mut g.scratch).and_then(|()| {
-        let rec_len = g.scratch.len() as u64;
-        let msg_day = msg.ts / DAY_MS;
+        let (rec_len, msg_day, cur_size) = (g.scratch.len() as u64, msg.ts / DAY_MS, g.size);
+        let size_exceeded = |limit| cur_size > 0 && cur_size.saturating_add(rec_len) > limit;
         let rotate = match self.rotation {
           RotationPolicy::None => false,
-          RotationPolicy::Daily => match g.day {
-            Some(cur) if msg_day > cur => {
-              if g.size == 0 {
-                g.day = Some(msg_day);
-                false
-              } else {
-                true
-              }
-            }
-            Some(_) => false,
-            None => {
-              g.day = Some(msg_day);
-              false
-            }
-          },
-          RotationPolicy::Size(limit) => g.size > 0 && g.size.saturating_add(rec_len) > limit,
-          RotationPolicy::DailyOrSize(limit) => {
-            let day_crossed = match g.day {
-              Some(cur) if msg_day > cur => {
-                if g.size == 0 {
-                  g.day = Some(msg_day);
-                  false
-                } else {
-                  true
-                }
-              }
-              Some(_) => false,
-              None => {
-                g.day = Some(msg_day);
-                false
-              }
-            };
-            day_crossed || (g.size > 0 && g.size.saturating_add(rec_len) > limit)
-          }
+          RotationPolicy::Daily => g.day_crossed(msg_day),
+          RotationPolicy::Size(limit) => size_exceeded(limit),
+          RotationPolicy::DailyOrSize(limit) => g.day_crossed(msg_day) || size_exceeded(limit),
         };
         if rotate {
           let archive_day = g.day.unwrap_or(msg_day);
           g.rotate(&self.path, self.max_files, archive_day, msg_day).map_err(|e| e.to_string())?;
         }
-        if g.file.is_none() {
-          let (file, size) = open_log_file_nofollow(&self.path).map_err(|e| e.to_string())?;
-          g.file = Some(file);
-          g.size = size;
-        }
         let state = &mut *g;
-        let file = state.file.as_mut().ok_or_else(|| "log file unavailable".to_owned())?;
+        let file = match state.file.as_mut() {
+          Some(f) => f,
+          None => {
+            let (f, size) = open_log_file_nofollow(&self.path).map_err(|e| e.to_string())?;
+            state.size = size;
+            state.file.insert(f)
+          }
+        };
         file.write_all(&state.scratch).map_err(|e| e.to_string())?;
         state.size = state.size.saturating_add(rec_len);
         Ok(())
