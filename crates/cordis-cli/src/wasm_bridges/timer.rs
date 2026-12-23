@@ -97,6 +97,23 @@ fn map_info(i: CoreNamedInfo, timer_id: u64) -> NamedTimerInfo {
   }
 }
 
+fn register_timer_cleanup(ctx: Option<&Context>, state: &Arc<Mutex<TimerBridgeState>>, id: u64) {
+  if let Some(ctx) = ctx {
+    let st = Arc::clone(state);
+    let _ = ctx.effect(
+      move || {
+        Ok(cordis_core::EffectOutput::sync(move || {
+          if let Some((_, _, h)) = lock(&st).remove_handle(id) {
+            h.dispose();
+          }
+          Ok(())
+        }))
+      },
+      Some("timer:handle"),
+    );
+  }
+}
+
 pub fn timer_rpc_service(root_ctx: Context) -> WasmRpcService {
   let svc = TimerService::for_context(&root_ctx);
   let state: Arc<Mutex<TimerBridgeState>> = Arc::new(Mutex::new(TimerBridgeState::default()));
@@ -127,6 +144,8 @@ pub fn timer_rpc_service(root_ctx: Context) -> WasmRpcService {
         })
       };
       g.insert_handle(id, caller.owner_id(), None, h);
+      drop(g);
+      register_timer_cleanup(caller.ctx(), &state, id);
       encode_rpc(&ScheduleTimerResponse { timer_id: id })
     }
     "cancel" => {
@@ -162,6 +181,8 @@ pub fn timer_rpc_service(root_ctx: Context) -> WasmRpcService {
         })
         .map_err(|e| e.to_string())?;
       g.insert_handle(id, caller.owner_id(), None, h);
+      drop(g);
+      register_timer_cleanup(caller.ctx(), &state, id);
       encode_rpc(&ScheduleTimerResponse { timer_id: id })
     }
     "schedule_named" => {
@@ -216,6 +237,8 @@ pub fn timer_rpc_service(root_ctx: Context) -> WasmRpcService {
       }
       g.insert_handle(id, caller.owner_id(), Some(name.clone()), handle);
       g.named_ids.insert(name, (caller.owner_id(), id));
+      drop(g);
+      register_timer_cleanup(caller.ctx(), &state, id);
       encode_rpc(&ScheduleTimerResponse { timer_id: id })
     }
     "cancel_named" => {

@@ -71,14 +71,15 @@ fn parse_args_parses_core_commands_and_rejects_invalid_flags() {
     }
     other => panic!("unexpected action: {other:?}"),
   }
-  match parse_args(&sv(&["build", "--release", "-j", "4", "--world", "plugin-with-schema"]), WorkerConfig::default()).unwrap() {
+  match parse_args(&sv(&["build", "--release", "-j", "4", "--world", "plugin"]), WorkerConfig::default()).unwrap() {
     CliAction::Build(o) => {
       assert!(o.build.release);
       assert_eq!(o.build.jobs, Some(4));
-      assert_eq!(o.build.world.as_deref(), Some("plugin-with-schema"));
+      assert_eq!(o.build.world.as_deref(), Some("plugin"));
     }
     other => panic!("unexpected action: {other:?}"),
   }
+  assert!(parse_args(&sv(&["build", "--world", "plugin-with-schema"]), WorkerConfig::default()).is_err());
   assert!(parse_args(&sv(&["build", "-j", "0"]), WorkerConfig::default()).is_err());
   assert!(parse_args(&sv(&["run", "--wasm", "bad.node"]), WorkerConfig::default()).is_err());
 }

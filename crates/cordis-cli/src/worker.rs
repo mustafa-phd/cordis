@@ -297,6 +297,7 @@ pub mod builtin_registry {
       max_depth: Option<usize>,
       max_loop_iterations: Option<usize>,
       max_allocations: Option<usize>,
+      max_artifacts: Option<usize>,
     }
     let d: Dto = decode_cv(v)?;
     let mut cfg = cordis_template::TemplateConfig::default();
@@ -305,6 +306,7 @@ pub mod builtin_registry {
     l.max_depth = d.max_depth.unwrap_or(l.max_depth);
     l.max_loop_iterations = d.max_loop_iterations.unwrap_or(l.max_loop_iterations);
     l.max_allocations = d.max_allocations.unwrap_or(l.max_allocations);
+    cfg.max_artifacts = d.max_artifacts.unwrap_or(cfg.max_artifacts);
     Ok(cfg)
   }
 
@@ -424,8 +426,8 @@ pub mod builtin_registry {
         }
       }),
     )?;
-    let er = Arc::clone(&live_env);
-    let env_svc = if allow.is_empty() { wasm_bridges::env_rpc_service_process(allow) } else { wasm_bridges::env_rpc_service(allow, move |k| read(&er).get(k).cloned()) };
+    let (er, ek) = (Arc::clone(&live_env), Arc::clone(&live_env));
+    let env_svc = wasm_bridges::env_rpc_service_with_keys(allow, move |k| read(&er).get(k).cloned(), move || read(&ek).keys().cloned().collect());
     pn(ctx, wasm::SERVICE_ENV, env_svc)?;
     pn(ctx, wasm::SERVICE_KV, wasm_bridges::kv_rpc_service(kv.clone()))?;
     pn(ctx, wasm::SERVICE_VARIABLES, wasm_bridges::variables_rpc_service(variables.clone()))?;

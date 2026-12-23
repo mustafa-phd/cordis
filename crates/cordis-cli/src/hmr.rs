@@ -174,6 +174,8 @@ pub mod watcher {
     events_tx: broadcast::Sender<HmrEventEnvelope>,
     next_seq: AtomicU64,
     watches: Mutex<Vec<Binding>>,
+    #[cfg(feature = "template")]
+    template_watchers: Mutex<Vec<cordis_template::TemplateWatcher>>,
     debounce: Mutex<Option<DebounceSlot>>,
   }
 
@@ -188,6 +190,10 @@ pub mod watcher {
       for (w, unsub) in std::mem::take(&mut *lock(&self.watches)) {
         unsub();
         w.dispose();
+      }
+      #[cfg(feature = "template")]
+      for tw in std::mem::take(&mut *lock(&self.template_watchers)) {
+        tw.dispose();
       }
       if let Some((_, _, t)) = lock(&self.debounce).take() {
         t.abort();
@@ -213,6 +219,8 @@ pub mod watcher {
           events_tx,
           next_seq: AtomicU64::new(0),
           watches: Mutex::new(Vec::new()),
+          #[cfg(feature = "template")]
+          template_watchers: Mutex::new(Vec::new()),
           debounce: Mutex::new(None),
         }),
       }
@@ -339,6 +347,21 @@ pub mod watcher {
         }
       });
       lock(&self.inner.watches).push((Arc::clone(&watcher), unsub));
+      #[cfg(feature = "template")]
+      if let Some(tpl_svc) = self.inner.ctx.get_service::<cordis_template::TemplateService>() {
+        let weak_tpl = Arc::downgrade(&self.inner);
+        let on_inv: cordis_template::InvalidationListener = Arc::new(move |inv| {
+          if inv.invalidated.is_empty() {
+            return;
+          }
+          let Some(inner) = weak_tpl.upgrade() else { return };
+          WasmHmr { inner }.publish_event(ReloadEvent::FullReload { reason: format!("template invalidated: {}", inv.path.display()) });
+        });
+        let debounce_ms = u64::try_from(self.inner.config.debounce.as_millis()).unwrap_or(u64::MAX);
+        if let Ok(tw) = cordis_template::TemplateWatcher::watch(fs, watcher.url().clone(), tpl_svc.cache(), Some(debounce_ms), Some(on_inv)) {
+          lock(&self.inner.template_watchers).push(tw);
+        }
+      }
       Ok(watcher)
     }
 

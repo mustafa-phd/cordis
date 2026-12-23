@@ -30,7 +30,8 @@ use crate::worker::{NativeRuntime, WatchDebouncer, build_logger};
 type Result<T> = std::result::Result<T, BuildError>;
 
 /// Directory names excluded from source watching by default (including `"gen"` for C/C++ bindings).
-pub const DEFAULT_IGNORED_WATCH_DIRS: &[&str] = &["target", ".git", ".hg", ".svn", "dist", "build", "out", "gen", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache", ".ruff_cache"];
+pub const DEFAULT_IGNORED_WATCH_DIRS: &[&str] =
+  &["target", ".git", ".hg", ".svn", "dist", "build", "out", "gen", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache", ".ruff_cache"];
 const MAX_PLUGIN_MANIFESTS: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,18 +118,24 @@ fn tget<'a>(v: &'a toml::Value, a: &str, b: &str) -> Option<&'a toml::Value> {
 pub fn detect_plugin_toolchain(dir: &Path) -> Option<PluginToolchain> {
   use PluginToolchain::*;
   let has = |f: &str| dir.join(f).is_file();
-  let by_file: &[(&[&str], PluginToolchain)] = &[(&["Cargo.toml"], Rust), (&["go.mod"], Go), (&["pyproject.toml", "app.py", "plugin.py", "main.py"], Python)];
+  let by_file: &[(&[&str], PluginToolchain)] = &[(&["Cargo.toml"], Rust), (&["go.mod"], Go), (&["pyproject.toml", "app.py", "plugin.py", "main.py"], Python), (&["tsconfig.json"], TypeScript)];
   for &(fs, tc) in by_file {
     if fs.iter().any(|f| has(f)) {
       return Some(tc);
     }
   }
-  let exts: Vec<String> = std::fs::read_dir(dir).ok()?.flatten().filter_map(|e| e.path().extension()?.to_str().map(str::to_ascii_lowercase)).collect();
+  let mut exts: Vec<String> = std::fs::read_dir(dir).ok()?.flatten().filter_map(|e| e.path().extension()?.to_str().map(str::to_ascii_lowercase)).collect();
+  if let Ok(src_rd) = std::fs::read_dir(dir.join("src")) {
+    exts.extend(src_rd.flatten().filter_map(|e| e.path().extension()?.to_str().map(str::to_ascii_lowercase)));
+  }
   let ext = |l: &[&str]| exts.iter().any(|e| l.contains(&e.as_str()));
+  if has("package.json") {
+    return Some(if ext(&["ts", "mts", "cts"]) { TypeScript } else { JavaScript });
+  }
   if has("CMakeLists.txt") {
     return Some(if ext(&["cpp", "cc", "cxx", "hpp"]) { Cpp } else { C });
   }
-  let by_ext: &[(PluginToolchain, &[&str])] = &[(Cpp, &["cpp", "cc", "cxx"]), (C, &["c"]), (Python, &["py"]), (Go, &["go"])];
+  let by_ext: &[(PluginToolchain, &[&str])] = &[(Cpp, &["cpp", "cc", "cxx"]), (C, &["c"]), (Python, &["py"]), (Go, &["go"]), (TypeScript, &["ts", "mts", "cts"]), (JavaScript, &["js", "mjs", "cjs"])];
   by_ext.iter().find(|(_, l)| ext(l)).map(|(tc, _)| *tc)
 }
 
@@ -136,7 +143,7 @@ pub fn resolve_plugin_toolchain(cfg: Option<PluginToolchain>, dir: &Path) -> Res
   match cfg {
     Some(PluginToolchain::Auto) | None => detect_plugin_toolchain(dir).ok_or_else(|| {
       bmsg(format!(
-        "unable to auto-detect plugin toolchain in `{}`; specify a built-in `toolchain` (rust, c, cpp, go, python) or configure an explicit `build: [...]` command in cordis.yml",
+        "unable to auto-detect plugin toolchain in `{}`; specify a built-in `toolchain` (rust, c, cpp, go, python, javascript, typescript) or configure an explicit `build: [...]` command in cordis.yml",
         dir.display()
       ))
     }),
@@ -220,6 +227,15 @@ pub fn preset_build_steps(tc: PluginToolchain, dir: &Path, target: &str, world: 
       let m = Path::new(&e).file_stem().and_then(|s| s.to_str()).unwrap_or("app");
       vec![with_out(argv(&format!("componentize-py -d {wit} -w {world} componentize {m} -o")))]
     }
+    PluginToolchain::JavaScript => {
+      let e = probe_entry(dir, &["js", "mjs"], "src/plugin.js");
+      vec![with_out(argv(&format!("jco componentize {e} --wit {wit} --world-name {world} -o")))]
+    }
+    PluginToolchain::TypeScript => {
+      let e = probe_entry(dir, &["ts", "mts"], "src/plugin.ts");
+      let stem = Path::new(&e).file_stem().and_then(|s| s.to_str()).unwrap_or("plugin");
+      vec![vec!["tsc".into()], with_out(argv(&format!("jco componentize dist/{stem}.js --wit {wit} --world-name {world} -o")))]
+    }
   }
 }
 
@@ -235,6 +251,8 @@ pub fn matches_source_watch_path_with_filters(rel_path: &str, tc: PluginToolchai
     PluginToolchain::Cpp => (&["CMakeLists.txt", "Makefile"], &["cpp", "cc", "cxx", "hpp", "h", "wit"]),
     PluginToolchain::Go => (&["go.mod", "go.sum"], &["go", "mod", "sum", "wit"]),
     PluginToolchain::Python => (&["pyproject.toml"], &["py", "toml", "wit"]),
+    PluginToolchain::JavaScript => (&["package.json"], &["js", "mjs", "cjs", "wit"]),
+    PluginToolchain::TypeScript => (&["package.json", "tsconfig.json"], &["ts", "mts", "cts", "wit"]),
   };
   let p = Path::new(t);
   if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| names.contains(&n)) {
@@ -427,7 +445,7 @@ pub fn validate_rust_plugin_source(dir: &Path, id: &str) -> Result<()> {
 }
 
 pub fn is_allowed_preset_compiler(program: &str) -> bool {
-  matches!(program, "cargo" | "tinygo" | "wit-bindgen-go" | "componentize-py" | "wit-bindgen" | "clang" | "clang++")
+  matches!(program, "cargo" | "tinygo" | "wit-bindgen-go" | "componentize-py" | "wit-bindgen" | "clang" | "clang++" | "jco" | "tsc")
 }
 
 pub fn validate_polyglot_plugin_source(spec: &ResolvedPluginBuild, steps: &[Vec<String>]) -> Result<()> {

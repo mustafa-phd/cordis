@@ -66,8 +66,17 @@ pub fn env_rpc_service<F>(allow: HashSet<String>, reader: F) -> WasmRpcService
 where
   F: Fn(&str) -> Option<String> + Send + Sync + 'static,
 {
+  env_rpc_service_with_keys(allow, reader, Vec::new)
+}
+
+pub fn env_rpc_service_with_keys<F, K>(allow: HashSet<String>, reader: F, keys_provider: K) -> WasmRpcService
+where
+  F: Fn(&str) -> Option<String> + Send + Sync + 'static,
+  K: Fn() -> Vec<String> + Send + Sync + 'static,
+{
   let allow = Arc::new(allow);
   let reader = Arc::new(reader);
+  let keys_provider = Arc::new(keys_provider);
   WasmRpcService::new_sync_with_context(SERVICE_ENV, move |caller, method, payload| match method {
     "get" => {
       let req: EnvGetRequest = decode_rpc(&payload)?;
@@ -78,8 +87,10 @@ where
       encode_rpc(&EnvGetResponse { value: reader(&req.key) })
     }
     "list_keys" => {
-      let mut keys: Vec<String> = allow.iter().filter(|k| caller.is_env_key_allowed(k)).cloned().collect();
+      let mut keys: Vec<String> =
+        if allow.is_empty() { keys_provider().into_iter().filter(|k| caller.is_env_key_allowed(k)).collect() } else { allow.iter().filter(|k| caller.is_env_key_allowed(k)).cloned().collect() };
       keys.sort();
+      keys.dedup();
       encode_rpc(&EnvListResponse { keys })
     }
     other => Err(format!("unknown env method \"{other}\"")),
@@ -87,7 +98,7 @@ where
 }
 
 pub fn env_rpc_service_process(allow: HashSet<String>) -> WasmRpcService {
-  env_rpc_service(allow, |k| std::env::var(k).ok())
+  env_rpc_service_with_keys(allow, |k| std::env::var(k).ok(), || std::env::vars().map(|(k, _)| k).collect())
 }
 
 type VarProvider = Arc<dyn Fn(&WasmRpcCallerContext, &str) -> Option<String> + Send + Sync + 'static>;

@@ -1,4 +1,4 @@
-# Cordis configuration for {{project_name}} (cordis:plugin@0.2.0, C / WASI Preview 2)
+# Cordis configuration for {{project_name}} (cordis:plugin@1.0.0, C / WASI Preview 2)
 # Develop with live reload using `cordis dev` (ephemeral ML-DSA-65 dev signing).
 # Build, sign with ML-DSA-65, and run under strict trust verification:
 #   cordis keygen

@@ -11,7 +11,7 @@ pub const DEFAULT_WASM_BUILD_TARGET: &str = "wasm32-wasip2";
 pub const DEFAULT_DEV_DEBOUNCE_MS: u64 = 150;
 pub const DEFAULT_DEV_HMR_PORT: u16 = 0;
 pub const DEFAULT_WIT_WORLD: &str = "plugin";
-pub const SUPPORTED_WIT_WORLDS: &[&str] = &["plugin", "plugin-with-schema"];
+pub const SUPPORTED_WIT_WORLDS: &[&str] = &["plugin"];
 pub const DEFAULT_SECRET_KEY_PATH: &str = "./cordis.ml-dsa-65.sk";
 pub const DEFAULT_PUBLIC_KEY_PATH: &str = "./cordis.ml-dsa-65.pk";
 pub const DEFAULT_ENV_PREFIX: &str = "CORDIS";
@@ -278,6 +278,10 @@ pub enum PluginToolchain {
   Cpp,
   Go,
   Python,
+  #[serde(alias = "js")]
+  JavaScript,
+  #[serde(alias = "ts")]
+  TypeScript,
 }
 
 impl PluginToolchain {
@@ -289,7 +293,11 @@ impl PluginToolchain {
       "cpp" | "c++" | "cxx" => Ok(Self::Cpp),
       "go" | "tinygo" => Ok(Self::Go),
       "python" | "py" => Ok(Self::Python),
-      o => Err(format!("unsupported plugin toolchain \"{o}\" (built-in presets: auto, rust, c, cpp, go, python; for other languages, configure an explicit `build: [...]` command in cordis.yml)")),
+      "javascript" | "js" | "jco" => Ok(Self::JavaScript),
+      "typescript" | "ts" => Ok(Self::TypeScript),
+      o => Err(format!(
+        "unsupported plugin toolchain \"{o}\" (built-in presets: auto, rust, c, cpp, go, python, javascript, typescript; for other languages, configure an explicit `build: [...]` command in cordis.yml)"
+      )),
     }
   }
 
@@ -301,6 +309,8 @@ impl PluginToolchain {
       Self::Cpp => "cpp",
       Self::Go => "go",
       Self::Python => "python",
+      Self::JavaScript => "javascript",
+      Self::TypeScript => "typescript",
     }
   }
 }
@@ -314,7 +324,6 @@ impl fmt::Display for PluginToolchain {
 pub fn validate_wit_world(raw: &str) -> Result<&'static str, String> {
   match raw.trim() {
     "plugin" => Ok("plugin"),
-    "plugin-with-schema" => Ok("plugin-with-schema"),
     o => Err(format!("unsupported WIT world \"{o}\" (expected: {})", SUPPORTED_WIT_WORLDS.join(", "))),
   }
 }

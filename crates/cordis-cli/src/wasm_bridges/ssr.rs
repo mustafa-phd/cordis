@@ -14,12 +14,14 @@ use std::sync::{Arc, Mutex};
 
 struct HeadHookEntry {
   owner_id: Option<u64>,
+  priority: i32,
   event_name: String,
   handle_slot: Option<WasmPluginHandleSlot>,
 }
 
 struct SlotProviderEntry {
   owner_id: Option<u64>,
+  priority: i32,
   slot_name: String,
   source: SlotProviderSource,
   handle_slot: Option<WasmPluginHandleSlot>,
@@ -80,12 +82,13 @@ impl SsrBridge {
   }
 
   pub async fn collect_head_elements(&self, path: &str, title: &str) -> Vec<SsrHeadElement> {
-    let hooks: Vec<(String, WasmPluginHandleSlot)> = {
+    let mut hooks: Vec<(i32, u64, String, WasmPluginHandleSlot)> = {
       let g = lock(&self.inner);
-      g.head_hooks.values().filter_map(|h| h.handle_slot.clone().map(|s| (h.event_name.clone(), s))).collect()
+      g.head_hooks.iter().filter_map(|(&id, h)| h.handle_slot.clone().map(|s| (h.priority, id, h.event_name.clone(), s))).collect()
     };
+    hooks.sort_by_key(|&(priority, id, _, _)| (priority, id));
     let mut out = Vec::new();
-    for (ev, slot) in hooks {
+    for (_, _, ev, slot) in hooks {
       if let Some(handle) = slot.get()
         && let Ok(els) = handle.call_service_typed::<(&str, &str), Vec<SsrHeadElement>>(SERVICE_SSR, &ev, &(path, title)).await
       {
@@ -96,18 +99,25 @@ impl SsrBridge {
   }
 
   pub async fn render_slot(&self, slot_name: &str, props: &[u8]) -> Option<String> {
-    let entry = {
+    let mut providers: Vec<(i32, u64, SlotProviderSource, Option<WasmPluginHandleSlot>)> = {
       let g = lock(&self.inner);
-      g.slot_providers.values().find(|p| p.slot_name == slot_name).map(|p| (p.source.clone(), p.handle_slot.clone()))
-    }?;
-    match entry.0 {
-      SlotProviderSource::Text(text) => Some(escape_text(&text).into_owned()),
-      SlotProviderSource::Event(event_name) => {
-        let handle = entry.1?.get()?;
-        let text: String = handle.call_service_typed(SERVICE_SSR, &event_name, &(slot_name, props)).await.ok()?;
-        Some(escape_text(&text).into_owned())
+      g.slot_providers.iter().filter(|(_, p)| p.slot_name == slot_name).map(|(&id, p)| (p.priority, id, p.source.clone(), p.handle_slot.clone())).collect()
+    };
+    providers.sort_by_key(|&(priority, id, _, _)| (priority, id));
+    for (_, _, source, slot) in providers {
+      match source {
+        SlotProviderSource::Text(text) => return Some(escape_text(&text).into_owned()),
+        SlotProviderSource::Event(event_name) => {
+          let Some(handle) = slot.and_then(|s| s.get()) else {
+            continue;
+          };
+          if let Ok(text) = handle.call_service_typed::<(&str, &[u8]), String>(SERVICE_SSR, &event_name, &(slot_name, props)).await {
+            return Some(escape_text(&text).into_owned());
+          }
+        }
       }
     }
+    None
   }
 }
 
@@ -120,13 +130,28 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
       match method.as_str() {
         "register_head_hook" => {
           let req: RegisterHeadHookRequest = decode_rpc(&payload)?;
-          let mut g = lock(&bridge.inner);
-          let owned = g.head_hooks.values().filter(|h| h.owner_id == caller.owner_id()).count();
-          if owned >= caller.max_head_hooks_per_plugin() {
-            return Err(format!("head hook limit exceeded (max {})", caller.max_head_hooks_per_plugin()));
+          let id = {
+            let mut g = lock(&bridge.inner);
+            let owned = g.head_hooks.values().filter(|h| h.owner_id == caller.owner_id()).count();
+            if owned >= caller.max_head_hooks_per_plugin() {
+              return Err(format!("head hook limit exceeded (max {})", caller.max_head_hooks_per_plugin()));
+            }
+            let id = bridge.next_id.fetch_add(1, Ordering::Relaxed);
+            g.head_hooks.insert(id, HeadHookEntry { owner_id: caller.owner_id(), priority: req.priority, event_name: req.event_name, handle_slot: caller.plugin_handle().cloned() });
+            id
+          };
+          if let Some(ctx) = caller.ctx() {
+            let inner = Arc::clone(&bridge.inner);
+            let _ = ctx.effect(
+              move || {
+                Ok(cordis_core::EffectOutput::sync(move || {
+                  lock(&inner).head_hooks.remove(&id);
+                  Ok(())
+                }))
+              },
+              Some("ssr:head-hook"),
+            );
           }
-          let id = bridge.next_id.fetch_add(1, Ordering::Relaxed);
-          g.head_hooks.insert(id, HeadHookEntry { owner_id: caller.owner_id(), event_name: req.event_name, handle_slot: caller.plugin_handle().cloned() });
           encode_rpc(&RegisterHeadHookResponse { hook_id: id })
         }
         "unregister_head_hook" => {
@@ -137,9 +162,29 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
         }
         "register_slot_provider" => {
           let req: RegisterSlotProviderRequest = decode_rpc(&payload)?;
-          let mut g = lock(&bridge.inner);
-          let id = bridge.next_id.fetch_add(1, Ordering::Relaxed);
-          g.slot_providers.insert(id, SlotProviderEntry { owner_id: caller.owner_id(), slot_name: req.slot_name, source: req.source, handle_slot: caller.plugin_handle().cloned() });
+          let id = {
+            let mut g = lock(&bridge.inner);
+            let owned = g.slot_providers.values().filter(|p| p.owner_id == caller.owner_id()).count();
+            if owned >= caller.max_head_hooks_per_plugin() {
+              return Err(format!("slot provider limit exceeded (max {})", caller.max_head_hooks_per_plugin()));
+            }
+            let id = bridge.next_id.fetch_add(1, Ordering::Relaxed);
+            g.slot_providers
+              .insert(id, SlotProviderEntry { owner_id: caller.owner_id(), priority: req.priority, slot_name: req.slot_name, source: req.source, handle_slot: caller.plugin_handle().cloned() });
+            id
+          };
+          if let Some(ctx) = caller.ctx() {
+            let inner = Arc::clone(&bridge.inner);
+            let _ = ctx.effect(
+              move || {
+                Ok(cordis_core::EffectOutput::sync(move || {
+                  lock(&inner).slot_providers.remove(&id);
+                  Ok(())
+                }))
+              },
+              Some("ssr:slot-provider"),
+            );
+          }
           encode_rpc(&RegisterSlotProviderResponse { slot_id: id })
         }
         "unregister_slot_provider" => {
@@ -152,7 +197,7 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
           let req: RenderFragmentRequest = decode_rpc(&payload)?;
           let body = match bridge.render_slot(&req.fragment, &req.props).await {
             Some(escaped) => SsrFragmentBody::Markup(escaped),
-            None => SsrFragmentBody::Text(escape_text(&req.path).into_owned()),
+            None => SsrFragmentBody::Text(req.path.clone()),
           };
           let head = bridge.collect_head_elements(&req.path, &req.fragment).await;
           encode_rpc(&RenderFragmentResponse { head, body })
@@ -161,7 +206,7 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
           let req: RenderTemplateRequest = decode_rpc(&payload)?;
           #[cfg(feature = "template")]
           {
-            let svc = caller.ctx().and_then(|c| c.get_service::<cordis_template::TemplateService>()).map(|s| s.into_inner()).unwrap_or_else(|| Arc::new(cordis_template::TemplateService::new()));
+            let svc = caller.ctx().and_then(|c| c.get_service::<cordis_template::TemplateService>()).map(|s| s.into_inner()).ok_or_else(|| "template service is not registered".to_owned())?;
             let props: HashMap<String, cordis_template::TemplateValue> = if req.props.is_empty() { HashMap::new() } else { decode_rpc(&req.props)? };
             let resp = svc.render(&req.template_id, &props).map_err(|e| e.to_string())?;
             encode_rpc(&RenderTemplateResponse { html: resp.html })

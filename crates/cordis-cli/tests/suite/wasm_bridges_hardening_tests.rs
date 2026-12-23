@@ -501,3 +501,326 @@ async fn fs_bridge_confines_symlinks_caches_sub_scopes_and_supports_lazy_root_an
 
   let _ = std::fs::remove_dir_all(&base);
 }
+
+#[cfg(all(feature = "hmr", feature = "template"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hmr_watch_dir_attaches_template_watcher_publishes_reload_and_disposes() {
+  use std::sync::atomic::{AtomicU64, Ordering};
+  use std::time::Duration;
+
+  use cordis_cli::hmr::{HmrConfig, ReloadEvent, WasmHmr};
+  use cordis_core::Context;
+  use cordis_fs::{Fs, FsProvider, LocalFs};
+  use cordis_package_wasm::{WasmPluginLoader, WasmResourceLimits};
+  use cordis_template::TemplateService;
+  use url::Url;
+
+  static CTR: AtomicU64 = AtomicU64::new(0);
+  let dir = std::env::temp_dir().join(format!("cordis-hmr-tpl-{}-{}", std::process::id(), CTR.fetch_add(1, Ordering::Relaxed)));
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let tpl_path = dir.join("page.cordis");
+  std::fs::write(&tpl_path, "<h1>v1</h1>").unwrap();
+
+  let ctx = Context::new();
+  let tpl_svc = Arc::new(TemplateService::new());
+  tpl_svc.register_template(&tpl_path, "<h1>v1</h1>").expect("register template");
+  assert!(tpl_svc.get_by_path(&tpl_path).is_some());
+  ctx.provide(Arc::clone(&tpl_svc)).expect("provide TemplateService");
+
+  let loader = WasmPluginLoader::new(WasmResourceLimits::default()).expect("loader");
+  let hmr = WasmHmr::new(ctx.clone(), loader, HmrConfig { debounce: Duration::from_millis(20), ..Default::default() });
+  let mut rx = hmr.subscribe();
+
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new()) as Arc<dyn FsProvider>).unwrap();
+  let dir_url = Url::from_directory_path(&dir).unwrap();
+  let _watcher = hmr.watch_dir(&fs, dir_url).expect("watch_dir");
+
+  tokio::time::sleep(Duration::from_millis(60)).await;
+  std::fs::write(&tpl_path, "<h1>v2</h1>").unwrap();
+
+  let got_reload = tokio::time::timeout(Duration::from_secs(3), async {
+    loop {
+      match rx.recv().await {
+        Ok(env) => {
+          if let ReloadEvent::FullReload { reason } = env.event
+            && reason.contains("template invalidated")
+          {
+            return true;
+          }
+        }
+        Err(_) => return false,
+      }
+    }
+  })
+  .await
+  .unwrap_or(false);
+  assert!(got_reload, "modifying a cached .cordis template must publish FullReload HMR event");
+  assert!(tpl_svc.get_by_path(&tpl_path).is_none(), "TemplateWatcher must invalidate modified template from cache");
+
+  // Disposing WasmHmr must dispose the attached TemplateWatcher too.
+  hmr.dispose();
+  tpl_svc.register_template(&tpl_path, "<h1>v3</h1>").expect("re-register template");
+  tokio::time::sleep(Duration::from_millis(50)).await;
+  std::fs::write(&tpl_path, "<h1>v4</h1>").unwrap();
+  tokio::time::sleep(Duration::from_millis(120)).await;
+  assert!(tpl_svc.get_by_path(&tpl_path).is_some(), "disposed TemplateWatcher must no longer invalidate cache");
+
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "template")]
+#[test]
+fn parse_template_config_value_applies_max_artifacts() {
+  use cordis_cli::parse_template_config_value;
+  use cordis_spec::ConfigValue;
+
+  let cfg = parse_template_config_value(&ConfigValue::object(vec![("max_artifacts".into(), ConfigValue::Int(42)), ("maxFuel".into(), ConfigValue::Int(999))])).expect("parse template config");
+  assert_eq!(cfg.max_artifacts, 42);
+  assert_eq!(cfg.limits.max_fuel, 999);
+
+  let camel = parse_template_config_value(&ConfigValue::object(vec![("maxArtifacts".into(), ConfigValue::Int(7))])).expect("parse camelCase maxArtifacts");
+  assert_eq!(camel.max_artifacts, 7);
+}
+
+#[cfg(feature = "ssr")]
+#[tokio::test]
+async fn ssr_bridge_quota_priority_disposal_dead_handle_fallback_and_missing_template_service() {
+  use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
+  use cordis_core::Context;
+  use cordis_package_wasm::{
+    RegisterHeadHookRequest, RegisterSlotProviderRequest, RenderFragmentRequest, RenderFragmentResponse, RenderTemplateRequest, SlotProviderSource, SsrFragmentBody, WasmPluginHandleSlot,
+  };
+
+  let bridge = SsrBridge::new();
+  let rpc = ssr_rpc_service(bridge.clone());
+
+  // 1. Missing TemplateService returns explicit error instead of allocating a new one.
+  #[cfg(feature = "template")]
+  {
+    let empty_ctx = Context::new();
+    let caller_no_tpl = WasmRpcCallerContext::host().with_context(empty_ctx);
+    let tpl_req = encode_postcard(&RenderTemplateRequest { template_id: "missing.cordis".into(), props: vec![] }).unwrap();
+    let err = rpc.call_with_context(&caller_no_tpl, "render_template", tpl_req).await.expect_err("must fail when TemplateService is not registered");
+    assert!(err.contains("not registered"), "expected explicit missing-service error, got: {err}");
+  }
+
+  // 2. Per-plugin quota enforced on register_slot_provider.
+  let limits = WasmResourceLimits { max_head_hooks_per_plugin: 1, ..WasmResourceLimits::default() };
+  let plugin_a = WasmRpcCallerContext::for_plugin(10, Arc::new(HashSet::new()), &limits);
+  let slot1 = encode_postcard(&RegisterSlotProviderRequest { slot_name: "sidebar".into(), source: SlotProviderSource::Text("first".into()), priority: 20 }).unwrap();
+  rpc.call_with_context(&plugin_a, "register_slot_provider", slot1).await.expect("first slot provider within quota");
+  let slot2 = encode_postcard(&RegisterSlotProviderRequest { slot_name: "sidebar".into(), source: SlotProviderSource::Text("second".into()), priority: 10 }).unwrap();
+  let quota_err = rpc.call_with_context(&plugin_a, "register_slot_provider", slot2).await.expect_err("second slot provider must exceed quota");
+  assert!(quota_err.contains("slot provider limit exceeded"), "got: {quota_err}");
+
+  // 3. Priority ordering (lower priority wins) + skipping dead Event handle slot.
+  let plugin_b = WasmRpcCallerContext::for_plugin(11, Arc::new(HashSet::new()), &limits).with_plugin_handle(WasmPluginHandleSlot::new());
+  let dead_event_slot = encode_postcard(&RegisterSlotProviderRequest { slot_name: "sidebar".into(), source: SlotProviderSource::Event("dead_ev".into()), priority: -10 }).unwrap();
+  rpc.call_with_context(&plugin_b, "register_slot_provider", dead_event_slot).await.expect("register dead event slot");
+
+  let plugin_c = WasmRpcCallerContext::for_plugin(12, Arc::new(HashSet::new()), &limits);
+  let high_prio_text = encode_postcard(&RegisterSlotProviderRequest { slot_name: "sidebar".into(), source: SlotProviderSource::Text("<b>winner</b>".into()), priority: 5 }).unwrap();
+  rpc.call_with_context(&plugin_c, "register_slot_provider", high_prio_text).await.expect("register higher priority text slot");
+
+  // Dead event provider (priority -10) is skipped, priority 5 wins over priority 20, and output is escaped.
+  let rendered = bridge.render_slot("sidebar", &[]).await.expect("slot must render");
+  assert_eq!(rendered, "&lt;b&gt;winner&lt;/b&gt;");
+
+  // 4. render_fragment fallback returns raw unescaped path so downstream cordis-ssr escapes once.
+  let frag_req = encode_postcard(&RenderFragmentRequest { path: "/docs?a=1&b=<tag>".into(), fragment: "unknown-slot".into(), props: vec![] }).unwrap();
+  let frag_raw = rpc.call_with_context(&WasmRpcCallerContext::host(), "render_fragment", frag_req).await.expect("render_fragment");
+  let frag_resp: RenderFragmentResponse = decode_postcard(&frag_raw).unwrap();
+  assert_eq!(frag_resp.body, SsrFragmentBody::Text("/docs?a=1&b=<tag>".into()));
+
+  // 5. Fiber disposal cleanup removes head hooks and slot providers automatically on plugin unload.
+  let child_ctx = Context::new();
+  let plugin_d = WasmRpcCallerContext::for_plugin(13, Arc::new(HashSet::new()), &WasmResourceLimits::default()).with_context(child_ctx.clone());
+  let before_hooks = bridge.head_hook_count();
+  let before_slots = bridge.slot_provider_count();
+  rpc.call_with_context(&plugin_d, "register_head_hook", encode_postcard(&RegisterHeadHookRequest { event_name: "head:meta".into(), priority: 1 }).unwrap()).await.expect("register head hook");
+  rpc
+    .call_with_context(
+      &plugin_d,
+      "register_slot_provider",
+      encode_postcard(&RegisterSlotProviderRequest { slot_name: "footer".into(), source: SlotProviderSource::Text("bye".into()), priority: 1 }).unwrap(),
+    )
+    .await
+    .expect("register footer slot");
+  assert_eq!(bridge.head_hook_count(), before_hooks + 1);
+  assert_eq!(bridge.slot_provider_count(), before_slots + 1);
+
+  child_ctx.fiber().dispose().await.expect("dispose plugin fiber");
+  assert_eq!(bridge.head_hook_count(), before_hooks, "head hook must be cleaned up on fiber dispose");
+  assert_eq!(bridge.slot_provider_count(), before_slots, "slot provider must be cleaned up on fiber dispose");
+}
+
+#[tokio::test]
+async fn fs_bridge_bounded_read_rejects_oversized_file_and_guards_root_rename() {
+  use cordis_cli::wasm_bridges::{WasmFsScope, fs_rpc_service};
+  use cordis_fs::{Fs, FsProvider, MemoryFs};
+  use cordis_package_wasm::{FsReadFileRequest, FsRenameRequest, FsWriteFileRequest};
+  use url::Url;
+
+  let mem_url = Url::parse("mem:///").unwrap();
+  let fs = Fs::with_base_url(mem_url.clone()).unwrap();
+  let _mount = fs.mount("mem:", Arc::new(MemoryFs::new()) as Arc<dyn FsProvider>).unwrap();
+  let scope = WasmFsScope::new(fs, mem_url).unwrap();
+  let rpc = fs_rpc_service(scope);
+
+  let host = WasmRpcCallerContext::host();
+  rpc.call_with_context(&host, "write_file", encode_postcard(&FsWriteFileRequest { path: "big.bin".into(), data: vec![b'x'; 256] }).unwrap()).await.expect("host write");
+
+  let tight_limits = WasmResourceLimits { max_payload_bytes: 64, ..WasmResourceLimits::default() };
+  let plugin = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &tight_limits).with_fs_root(Some(".".into()));
+  let err = rpc.call_with_context(&plugin, "read_file", encode_postcard(&FsReadFileRequest { path: "big.bin".into() }).unwrap()).await.expect_err("oversized read must fail");
+  assert!(err.contains("exceeds maximum allowed payload size"), "got: {err}");
+
+  let rename_root_err =
+    rpc.call_with_context(&plugin, "rename", encode_postcard(&FsRenameRequest { from: ".".into(), to: "moved".into() }).unwrap()).await.expect_err("renaming sandbox root must fail");
+  assert!(rename_root_err.contains("cannot rename sandbox root"), "got: {rename_root_err}");
+}
+
+#[cfg(feature = "timer")]
+#[tokio::test]
+async fn timer_bridge_cleans_up_timers_on_plugin_fiber_unload() {
+  use cordis_cli::wasm_bridges::timer_rpc_service;
+  use cordis_core::Context;
+  use cordis_package_wasm::{ConflictPolicy, ListNamedTimersResponse, NamedTimerKind, ScheduleNamedTimerRequest, ScheduleTimerRequest};
+
+  let root = Context::new();
+  let svc = timer_rpc_service(root.clone());
+  let child = Context::new();
+  let allowed: Arc<HashSet<String>> = Arc::new(["app/tick".to_string()].into_iter().collect());
+  let limits = WasmResourceLimits { max_active_timers: 2, min_timer_interval_ms: 10, ..WasmResourceLimits::default() };
+  let plugin = WasmRpcCallerContext::for_plugin(7, allowed, &limits).with_context(child.clone());
+
+  let anon = encode_postcard(&ScheduleTimerRequest { delay_ms: 60_000, repeat: true, event_name: "app/tick".into(), payload: vec![] }).unwrap();
+  svc.call_with_context(&plugin, "schedule", anon).await.expect("schedule anon");
+  let named = encode_postcard(&ScheduleNamedTimerRequest {
+    name: "unload-job".into(),
+    kind: NamedTimerKind::Interval { delay_ms: 60_000 },
+    policy: ConflictPolicy::Reject,
+    event_name: "app/tick".into(),
+    payload: vec![],
+  })
+  .unwrap();
+  svc.call_with_context(&plugin, "schedule_named", named).await.expect("schedule named");
+
+  // At quota = 2, another timer fails.
+  let over = encode_postcard(&ScheduleTimerRequest { delay_ms: 60_000, repeat: false, event_name: "app/tick".into(), payload: vec![] }).unwrap();
+  assert!(svc.call_with_context(&plugin, "schedule", over).await.is_err());
+
+  // Disposing plugin fiber cleans up both timers and restores quota.
+  child.fiber().dispose().await.expect("dispose child fiber");
+  let list_raw = svc.call_with_context(&WasmRpcCallerContext::host(), "list_named", vec![]).await.unwrap();
+  let list: ListNamedTimersResponse = decode_postcard(&list_raw).unwrap();
+  assert!(list.timers.is_empty(), "named timer must be cleaned up on fiber unload: {:?}", list.timers);
+
+  let plugin_fresh = WasmRpcCallerContext::for_plugin(7, Arc::new(["app/tick".to_string()].into_iter().collect()), &limits);
+  let after = encode_postcard(&ScheduleTimerRequest { delay_ms: 60_000, repeat: false, event_name: "app/tick".into(), payload: vec![] }).unwrap();
+  svc.call_with_context(&plugin_fresh, "schedule", after).await.expect("quota must be restored after unload");
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn kv_increment_atomic_signed_updates_ttl_overflow_and_capabilities() {
+  use cordis_package_wasm::{KvGetRequest, KvGetResponse, KvIncrementRequest, KvIncrementResponse, KvSetRequest};
+
+  let store = KvStore::new();
+  let rpc = kv_rpc_service(store);
+  let allowed_kv: Arc<HashSet<String>> = Arc::new(["counters".to_string()].into_iter().collect());
+  let limits = WasmResourceLimits::default();
+  let caller = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &limits).with_allowed_kv_stores(allowed_kv);
+
+  // 1. Disallowed store is rejected.
+  let denied = encode_postcard(&KvIncrementRequest { store: "secret".into(), key: "hits".into(), delta: 1, ttl_ms: None }).unwrap();
+  assert!(rpc.call_with_context(&caller, "increment", denied).await.is_err());
+
+  // 2. Missing key starts at 0 and supports positive & negative signed deltas.
+  let inc1: KvIncrementResponse = decode_postcard(
+    &rpc.call_with_context(&caller, "increment", encode_postcard(&KvIncrementRequest { store: "counters".into(), key: "hits".into(), delta: 5, ttl_ms: None }).unwrap()).await.unwrap(),
+  )
+  .unwrap();
+  assert_eq!(inc1.value, 5);
+  let inc2: KvIncrementResponse = decode_postcard(
+    &rpc.call_with_context(&caller, "increment", encode_postcard(&KvIncrementRequest { store: "counters".into(), key: "hits".into(), delta: -8, ttl_ms: None }).unwrap()).await.unwrap(),
+  )
+  .unwrap();
+  assert_eq!(inc2.value, -3);
+
+  // 3. Overflow rejected cleanly without corrupting stored value.
+  let ovf = encode_postcard(&KvIncrementRequest { store: "counters".into(), key: "hits".into(), delta: i64::MIN, ttl_ms: None }).unwrap();
+  assert!(rpc.call_with_context(&caller, "increment", ovf).await.is_err());
+
+  // 4. Non-integer existing value rejected cleanly.
+  rpc.call_with_context(&caller, "set", encode_postcard(&KvSetRequest { store: "counters".into(), key: "bad".into(), value: b"not-a-number".to_vec() }).unwrap()).await.unwrap();
+  let bad_inc = encode_postcard(&KvIncrementRequest { store: "counters".into(), key: "bad".into(), delta: 1, ttl_ms: None }).unwrap();
+  assert!(rpc.call_with_context(&caller, "increment", bad_inc).await.is_err());
+
+  // 5. Optional TTL: u64::MAX rejected; 0 expires immediately.
+  let bad_ttl = encode_postcard(&KvIncrementRequest { store: "counters".into(), key: "ttl-k".into(), delta: 1, ttl_ms: Some(u64::MAX) }).unwrap();
+  assert!(rpc.call_with_context(&caller, "increment", bad_ttl).await.is_err());
+  let zero_ttl: KvIncrementResponse = decode_postcard(
+    &rpc.call_with_context(&caller, "increment", encode_postcard(&KvIncrementRequest { store: "counters".into(), key: "ttl-k".into(), delta: 1, ttl_ms: Some(0) }).unwrap()).await.unwrap(),
+  )
+  .unwrap();
+  assert_eq!(zero_ttl.value, 1);
+  let get_after: KvGetResponse =
+    decode_postcard(&rpc.call_with_context(&caller, "get", encode_postcard(&KvGetRequest { store: "counters".into(), key: "ttl-k".into() }).unwrap()).await.unwrap()).unwrap();
+  assert_eq!(get_after.value, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cordis_env_reads_dotenv_and_lists_manifest_allowed_keys_when_env_allow_is_empty() {
+  use std::collections::BTreeMap;
+  use std::sync::atomic::{AtomicU64, Ordering};
+
+  use cordis_cli::config::WorkerConfig;
+  use cordis_cli::worker::{NativeRuntime, build_logger};
+  use cordis_package_wasm::{EnvGetRequest, EnvGetResponse, EnvListResponse, SERVICE_ENV, WasmRpcService};
+
+  static CTR: AtomicU64 = AtomicU64::new(0);
+  let dir = std::env::temp_dir().join(format!("cordis-env-live-{}-{}", std::process::id(), CTR.fetch_add(1, Ordering::Relaxed)));
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  std::fs::write(dir.join(".env"), "DOTENV_ONLY_KEY=from-dotenv\nSECRET_KEY=hidden\n").unwrap();
+  let cfg_path = dir.join("cordis.yml");
+  std::fs::write(&cfg_path, "[]\n").unwrap();
+
+  // Case 1: Empty --env-allow still backs cordis:env with live_env (.env) and lists manifest-allowed keys.
+  let cfg = WorkerConfig { base_url: Some(dir.to_string_lossy().into_owned()), path: cfg_path.to_string_lossy().into_owned(), ..WorkerConfig::default() };
+  let logger_svc = build_logger(&cfg).expect("build_logger");
+  let penv = BTreeMap::new();
+  let rt = NativeRuntime::boot_with_env(&cfg, &logger_svc.logger("cordis"), Some(&penv)).await.expect("boot runtime");
+  let env_svc = rt.ctx().service_named::<WasmRpcService>(SERVICE_ENV).expect("cordis:env service");
+
+  let manifest_allowed: Arc<HashSet<String>> = Arc::new(["DOTENV_ONLY_KEY".to_string()].into_iter().collect());
+  let plugin = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &WasmResourceLimits::default()).with_allowed_env(manifest_allowed);
+
+  let get_raw = env_svc.call_with_context(&plugin, "get", encode_postcard(&EnvGetRequest { key: "DOTENV_ONLY_KEY".into() }).unwrap()).await.expect("get dotenv key");
+  let get_resp: EnvGetResponse = decode_postcard(&get_raw).unwrap();
+  assert_eq!(get_resp.value.as_deref(), Some("from-dotenv"));
+
+  let list_raw = env_svc.call_with_context(&plugin, "list_keys", vec![]).await.expect("list_keys with empty env_allow");
+  let list_resp: EnvListResponse = decode_postcard(&list_raw).unwrap();
+  assert_eq!(list_resp.keys, vec!["DOTENV_ONLY_KEY"]);
+
+  rt.shutdown(None).await;
+
+  // Case 2: Non-empty --env-allow intersects with manifest-allowed keys.
+  let mut cfg2 = WorkerConfig { base_url: Some(dir.to_string_lossy().into_owned()), path: cfg_path.to_string_lossy().into_owned(), ..WorkerConfig::default() };
+  cfg2.env_allow = vec!["DOTENV_ONLY_KEY".into(), "EXTRA_HOST_KEY".into()];
+  let rt2 = NativeRuntime::boot_with_env(&cfg2, &logger_svc.logger("cordis"), Some(&penv)).await.expect("boot runtime 2");
+  let env_svc2 = rt2.ctx().service_named::<WasmRpcService>(SERVICE_ENV).expect("cordis:env service 2");
+  let manifest_allowed2: Arc<HashSet<String>> = Arc::new(["DOTENV_ONLY_KEY".to_string(), "SECRET_KEY".to_string()].into_iter().collect());
+  let plugin2 = WasmRpcCallerContext::for_plugin(2, Arc::new(HashSet::new()), &WasmResourceLimits::default()).with_allowed_env(manifest_allowed2);
+  let list_raw2 = env_svc2.call_with_context(&plugin2, "list_keys", vec![]).await.expect("list_keys with env_allow");
+  let list_resp2: EnvListResponse = decode_postcard(&list_raw2).unwrap();
+  assert_eq!(list_resp2.keys, vec!["DOTENV_ONLY_KEY"]);
+
+  rt2.shutdown(None).await;
+  let _ = std::fs::remove_dir_all(&dir);
+}

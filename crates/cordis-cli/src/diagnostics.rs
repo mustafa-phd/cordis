@@ -375,8 +375,8 @@ pub fn export_config_json_schema(service: Option<&str>) -> Result<String, String
         "properties": props_map([
           ("id", sp("string", "")),
           ("source", sp("string", "Plugin source directory")),
-          ("toolchain", sp_enum(&["auto", "rust", "c", "cpp", "go", "python"])),
-          ("world", sp_enum(&["plugin", "plugin-with-schema"])),
+          ("toolchain", sp_enum(&["auto", "rust", "c", "cpp", "go", "python", "javascript", "typescript"])),
+          ("world", sp_enum(crate::config::SUPPORTED_WIT_WORLDS)),
           ("sign_key", sp("string", "ML-DSA-65 signing secret key path")),
           ("watch", sp_str_or_arr()),
           ("watch_ignore", sp_str_or_arr()),
@@ -464,6 +464,7 @@ pub fn export_config_json_schema(service: Option<&str>) -> Result<String, String
         ("max_depth", sp_int(1, None, "Maximum template nesting/call depth")),
         ("max_loop_iterations", sp_int(1, None, "Maximum loop iterations per render")),
         ("max_allocations", sp_int(1, None, "Maximum heap allocations per render")),
+        ("max_artifacts", sp_int(1, None, "Maximum compiled templates retained in cache")),
       ]),
       None,
     ),

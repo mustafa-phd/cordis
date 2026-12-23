@@ -4,15 +4,15 @@ use cordis_cli::scaffold::{BUILTIN_TEMPLATES, BuiltinTemplate, CANONICAL_CORDIS_
 
 #[test]
 fn builtin_template_lookup_and_metadata() {
-  assert_eq!(BUILTIN_TEMPLATES.len(), 6);
+  assert_eq!(BUILTIN_TEMPLATES.len(), 8);
   assert_eq!(BuiltinTemplate::from_name("rust-app"), Some(BuiltinTemplate::RustApp));
   assert_eq!(BuiltinTemplate::from_name("wasm-plugin"), Some(BuiltinTemplate::WasmPlugin));
   assert_eq!(BuiltinTemplate::from_name("wasm-plugin-c"), Some(BuiltinTemplate::WasmPluginC));
   assert_eq!(BuiltinTemplate::from_name("wasm-plugin-cpp"), Some(BuiltinTemplate::WasmPluginCpp));
   assert_eq!(BuiltinTemplate::from_name("wasm-plugin-go"), Some(BuiltinTemplate::WasmPluginGo));
   assert_eq!(BuiltinTemplate::from_name("wasm-plugin-python"), Some(BuiltinTemplate::WasmPluginPython));
-  assert_eq!(BuiltinTemplate::from_name("wasm-plugin-js"), None);
-  assert_eq!(BuiltinTemplate::from_name("wasm-plugin-ts"), None);
+  assert_eq!(BuiltinTemplate::from_name("wasm-plugin-js"), Some(BuiltinTemplate::WasmPluginJs));
+  assert_eq!(BuiltinTemplate::from_name("wasm-plugin-ts"), Some(BuiltinTemplate::WasmPluginTs));
   assert_eq!(BuiltinTemplate::from_name("@cordisjs/boilerplate"), None);
   assert_eq!(BuiltinTemplate::from_name("ts-app"), None);
   assert_eq!(BuiltinTemplate::from_name(""), None);
@@ -150,7 +150,7 @@ fn templates_include_cordis_yml_native_rust_app_and_component_model_wasm_plugin(
   }
 
   let go_main = BuiltinTemplate::WasmPluginGo.files().iter().find(|f| f.path == "main.go").expect("wasm-plugin-go main.go").contents;
-  assert!(go_main.contains("\"{{project_name}}/internal/gen/cordis/plugin/lifecycle\""), "wasm-plugin-go main.go must import generated bindings via {{{{project_name}}}}");
+  assert!(go_main.contains("\"{{project_name}}/internal/gen/cordis/plugin/guest\""), "wasm-plugin-go main.go must import generated bindings via {{{{project_name}}}}");
   assert!(!go_main.contains("cordis-example-wasm-plugin-go"), "wasm-plugin-go main.go must not hardcode cordis-example-wasm-plugin-go");
 
   for &tpl in &[BuiltinTemplate::WasmPluginC, BuiltinTemplate::WasmPluginCpp, BuiltinTemplate::WasmPluginGo, BuiltinTemplate::WasmPluginPython] {

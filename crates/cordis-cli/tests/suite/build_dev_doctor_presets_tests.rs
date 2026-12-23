@@ -227,31 +227,31 @@ fn doctor_strict_unsigned_wasm_graph_overlays_and_verify_wasm_empty_keys() {
 #[test]
 fn unknown_toolchain_fails_without_custom_build_and_succeeds_with_custom_build() {
   let dir = TempDir::new("toolchain-presets");
-  let js_dir = dir.path().join("js-plugin");
-  std::fs::create_dir_all(js_dir.join("src")).unwrap();
-  std::fs::write(js_dir.join("src/plugin.js"), "export const lifecycle = {};\n").unwrap();
+  let zig_dir = dir.path().join("zig-plugin");
+  std::fs::create_dir_all(zig_dir.join("src")).unwrap();
+  std::fs::write(zig_dir.join("src/plugin.zig"), "pub fn main() void {}\n").unwrap();
 
   // 1. resolve_plugin_toolchain returns an actionable error for None and Auto in an unrecognized dir.
   for tc in [None, Some(PluginToolchain::Auto)] {
-    let err = resolve_plugin_toolchain(tc, &js_dir).expect_err("unrecognized dir must not silently fall back to Rust");
+    let err = resolve_plugin_toolchain(tc, &zig_dir).expect_err("unrecognized dir must not silently fall back to Rust");
     let msg = err.to_string();
-    assert!(msg.contains("rust, c, cpp, go, python"), "expected preset list in error, got: {msg}");
+    assert!(msg.contains("rust, c, cpp, go, python, javascript, typescript"), "expected preset list in error, got: {msg}");
     assert!(msg.contains("build:"), "expected custom build guidance in error, got: {msg}");
   }
 
   // 2. resolve_plugin_builds fails when toolchain is None/Auto and build is empty.
   let base_cfg = PluginBuildConfig {
-    id: Some("js-plug".into()),
-    source: js_dir.to_string_lossy().into_owned(),
+    id: Some("zig-plug".into()),
+    source: zig_dir.to_string_lossy().into_owned(),
     toolchain: None,
     world: None,
     sign_key: None,
     watch: vec![],
     watch_ignore: vec![],
     ignore_dirs: vec![],
-    watch_extensions: vec!["js".into(), "wit".into()],
+    watch_extensions: vec!["zig".into(), "wit".into()],
     build: vec![],
-    output: "./build/js_plug.wasm".into(),
+    output: "./build/zig_plug.wasm".into(),
     artifact: None,
   };
   assert!(resolve_plugin_builds(dir.path(), std::slice::from_ref(&base_cfg), &BuildRunOptions::default()).is_err());
@@ -266,9 +266,9 @@ fn unknown_toolchain_fails_without_custom_build_and_succeeds_with_custom_build()
   assert_eq!(resolved[0].command_steps(), &[vec!["npx", "jco", "componentize", "src/plugin.js"]]);
 
   // 4. PluginToolchain::parse lists built-in presets and mentions custom build commands.
-  for bad in ["js", "ts"] {
-    let err = PluginToolchain::parse(bad).expect_err("js/ts must be rejected");
-    assert!(err.contains("auto, rust, c, cpp, go, python"), "expected presets in parse error, got: {err}");
+  for bad in ["ruby", "zig"] {
+    let err = PluginToolchain::parse(bad).expect_err("unknown toolchain must be rejected");
+    assert!(err.contains("auto, rust, c, cpp, go, python, javascript, typescript"), "expected presets in parse error, got: {err}");
     assert!(err.contains("build:"), "expected custom build guidance in parse error, got: {err}");
   }
 }

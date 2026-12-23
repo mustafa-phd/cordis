@@ -1,7 +1,7 @@
 [project]
 name = "{{project_name}}"
 version = "0.1.0"
-description = "Cordis WebAssembly Component Model plugin (cordis:plugin@0.2.0) built with componentize-py"
+description = "Cordis WebAssembly Component Model plugin (cordis:plugin@1.0.0) built with componentize-py"
 requires-python = ">=3.11"
 dependencies = []
 

@@ -1,8 +1,8 @@
 /*
- * Minimal C++ WebAssembly Component Model plugin for Cordis (`cordis:plugin@0.2.0`).
+ * Minimal C++ WebAssembly Component Model plugin for Cordis (`cordis:plugin@1.0.0`).
  *
- * Reads typed `config-entry` values directly during `lifecycle.init` and uses
- * compact binary `postcard` framing for custom event payloads — never JSON.
+ * Implements `guest` (`apply`, `on-event`, `on-call`, `dispose`) using compact
+ * binary `postcard` framing over the `host` byte-bus — never JSON.
  */
 
 #include <cstdint>
@@ -85,45 +85,56 @@ std::string trim_ascii(std::string_view input, std::string_view fallback) {
 
 extern "C" {
 
-bool exports_cordis_plugin_lifecycle_init(
-    cordis_plugin_lifecycle_list_config_entry_t *config,
-    plugin_list_u8_t *ret,
-    plugin_string_t *err
-) {
+bool exports_cordis_plugin_guest_apply(plugin_list_u8_t *config, plugin_string_t *err) {
     g_greeting = "Hello";
-    for (size_t i = 0; i < config->len; ++i) {
-        const auto &entry = config->ptr[i];
-        std::string_view key(reinterpret_cast<const char *>(entry.key.ptr), entry.key.len);
-        if (key == "greeting" &&
-            entry.value.tag == CORDIS_PLUGIN_TYPES_CONFIG_VALUE_STRING_VAL) {
-            std::string_view val(
-                reinterpret_cast<const char *>(entry.value.val.string_val.ptr),
-                entry.value.val.string_val.len
-            );
-            g_greeting = trim_ascii(val, "Hello");
-            break;
+    if (config->len > 0) {
+        size_t offset = 0;
+        std::string raw_greeting;
+        if (!read_postcard_string(config->ptr, config->len, offset, raw_greeting) ||
+            offset != config->len) {
+            plugin_string_dup(err, "invalid postcard PluginConfig payload");
+            return false;
         }
+        g_greeting = trim_ascii(raw_greeting, "Hello");
     }
 
-    ret->ptr = nullptr;
-    ret->len = 0;
+    plugin_string_t svc;
+    plugin_string_set(&svc, kPluginName);
+    return cordis_plugin_host_provide(&svc, err);
+}
+
+bool exports_cordis_plugin_guest_on_event(
+    plugin_string_t *topic,
+    plugin_list_u8_t *payload,
+    plugin_string_t *err
+) {
+    (void)topic;
+    (void)payload;
     (void)err;
     return true;
 }
 
-bool exports_cordis_plugin_lifecycle_on_event(
-    plugin_string_t *event_name,
+bool exports_cordis_plugin_guest_on_call(
+    plugin_string_t *service,
+    plugin_string_t *method,
     plugin_list_u8_t *payload,
     plugin_list_u8_t *ret,
     plugin_string_t *err
 ) {
-    std::string_view event(reinterpret_cast<const char *>(event_name->ptr), event_name->len);
-    if (event == "request") {
+    std::string_view svc_name(reinterpret_cast<const char *>(service->ptr), service->len);
+    if (svc_name != kPluginName) {
+        plugin_string_dup(err, "unknown service");
+        return false;
+    }
+
+    std::string_view method_name(reinterpret_cast<const char *>(method->ptr), method->len);
+    if (method_name == "request") {
         size_t offset = 0;
         std::string raw_name;
         uint32_t count = 0;
         if (!read_postcard_string(payload->ptr, payload->len, offset, raw_name) ||
-            !read_varint_u32(payload->ptr, payload->len, offset, count)) {
+            !read_varint_u32(payload->ptr, payload->len, offset, count) ||
+            offset != payload->len) {
             plugin_string_dup(err, "invalid postcard PluginRequest payload");
             return false;
         }
@@ -148,89 +159,17 @@ bool exports_cordis_plugin_lifecycle_on_event(
         return true;
     }
 
-    if (event == "host_greet") {
-        plugin_string_t svc;
-        plugin_string_t method;
-        plugin_string_set(&svc, "greeter");
-        plugin_string_set(&method, "greet");
-        return cordis_plugin_service_call(&svc, &method, payload, ret, err);
-    }
-
-    ret->ptr = nullptr;
-    ret->len = 0;
-    return true;
+    plugin_string_dup(err, "unknown method");
+    return false;
 }
 
-bool exports_cordis_plugin_lifecycle_on_http_request(
-    plugin_string_t *event_name,
-    cordis_plugin_types_http_request_envelope_t *request,
-    cordis_plugin_types_http_response_envelope_t *ret,
-    plugin_string_t *err
-) {
-    (void)event_name;
-    (void)request;
-    (void)err;
-    ret->status = 404;
-    plugin_string_dup(&ret->status_text, "Not Found");
-    ret->headers.ptr = nullptr;
-    ret->headers.len = 0;
-    ret->body.ptr = nullptr;
-    ret->body.len = 0;
-    return true;
-}
-
-bool exports_cordis_plugin_lifecycle_on_fs_watch(
-    plugin_string_t *event_name,
-    cordis_plugin_fs_watch_event_t *event,
-    plugin_string_t *err
-) {
-    (void)event_name;
-    (void)event;
-    (void)err;
-    return true;
-}
-
-bool exports_cordis_plugin_lifecycle_on_ssr_head(
-    plugin_string_t *event_name,
-    cordis_plugin_ssr_page_info_t *page,
-    cordis_plugin_lifecycle_list_head_element_t *ret,
-    plugin_string_t *err
-) {
-    (void)event_name;
-    (void)page;
-    (void)err;
-    ret->ptr = nullptr;
-    ret->len = 0;
-    return true;
-}
-
-bool exports_cordis_plugin_lifecycle_on_ssr_slot(
-    plugin_string_t *event_name,
-    plugin_string_t *slot_name,
-    cordis_plugin_lifecycle_list_config_entry_t *props,
-    plugin_string_t *ret,
-    plugin_string_t *err
-) {
-    (void)event_name;
-    (void)slot_name;
-    (void)props;
-    (void)err;
-    plugin_string_dup(ret, "");
-    return true;
-}
-
-bool exports_cordis_plugin_lifecycle_dispose(plugin_string_t *err) {
+void exports_cordis_plugin_guest_dispose(void) {
     std::vector<uint8_t> encoded;
     write_postcard_string(encoded, kPluginName);
     plugin_string_t topic;
     plugin_list_u8_t data = { .ptr = encoded.data(), .len = encoded.size() };
-    plugin_string_t emit_err;
     plugin_string_set(&topic, "lifecycle:disposed");
-    if (!cordis_plugin_events_emit(&topic, &data, &emit_err)) {
-        plugin_string_free(&emit_err);
-    }
-    (void)err;
-    return true;
+    (void)cordis_plugin_host_emit(&topic, &data);
 }
 
 }  // extern "C"
