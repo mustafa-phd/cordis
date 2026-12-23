@@ -511,6 +511,24 @@ async fn avoids_double_escaping_static_entities_in_dynamic_url_and_srcset_attrs(
   }
 }
 
+#[tokio::test]
+async fn decodes_entities_safely_with_multibyte_utf8_in_dynamic_url_and_srcset_attrs() {
+  let src = concat!(
+    "<a href=\"/search?q={q}&ab=日本語&emoji=🚀✨\">i18n</a>", "<img src=\"/img?id={id}&café=日本語&日;12345678\" srcset=\"/img?id={id}&ab=日本語 1x, /img?id={id}&emoji=🚀✨;2x 2x\" />",
+    "<a href=\"/tail?q={q}&\">end-amp</a>", "<a href=\"/pre?a=1&{q}&日本語;\">pre-expr</a>", "<a href=\"/num?q={q}&#日本語&#x日本語&amp;ok=&#x41;\">mixed</a>",
+  );
+  let p = props([("q", TemplateValue::from("café")), ("id", TemplateValue::from("7"))]);
+  let html = render_all_modes(&compile(src), &p, &RenderContext::new()).await;
+
+  for expected in [
+    "<a href=\"/search?q=café&amp;ab=日本語&amp;emoji=🚀✨\">i18n</a>",
+    "<img src=\"/img?id=7&amp;café=日本語&amp;日;12345678\" srcset=\"/img?id=7&amp;ab=日本語 1x, /img?id=7&amp;emoji=🚀✨;2x 2x\" />", "<a href=\"/tail?q=café&amp;\">end-amp</a>",
+    "<a href=\"/pre?a=1&amp;café&amp;日本語;\">pre-expr</a>", "<a href=\"/num?q=café&amp;#日本語&amp;#x日本語&amp;ok=A\">mixed</a>",
+  ] {
+    assert!(html.contains(expected), "missing `{expected}` in `{html}`");
+  }
+}
+
 #[test]
 fn compiles_expression_dense_multiline_template_in_linear_time_with_exact_spans() {
   use std::fmt::Write as _;
