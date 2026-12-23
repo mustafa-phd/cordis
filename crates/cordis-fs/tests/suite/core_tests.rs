@@ -815,3 +815,23 @@ fn watch_event_kind_is_unified_with_wire_type() {
   assert!(WatchEventKind::Modify.is_file());
   assert!(!WatchEventKind::Modify.is_dir());
 }
+
+#[test]
+fn fs_policy_confinement_root_stops_at_shallowest_grant_for_nested_and_file_rules() {
+  let u = |s: &str| Url::parse(s).unwrap();
+
+  // Parent grants READ, child grants READ | WRITE:
+  // READ must stop at parent (/sandbox); WRITE and READ | WRITE must confine to child (/sandbox/sub).
+  let nested = FsPolicy::compile(FsIntercept::allow("file:///sandbox/", FsPermissionSet::READ).with_rule("file:///sandbox/sub/", FsPermissionSet::READ | FsPermissionSet::WRITE)).unwrap();
+  assert_eq!(nested.confinement_root(&u("file:///sandbox/sub/link"), FsPermissionSet::READ), Some(u("file:///sandbox")));
+  assert_eq!(nested.confinement_root(&u("file:///sandbox/sub/up_link"), FsPermissionSet::WRITE), Some(u("file:///sandbox/sub")));
+  assert_eq!(nested.confinement_root(&u("file:///sandbox/sub/up_link"), FsPermissionSet::READ | FsPermissionSet::WRITE), Some(u("file:///sandbox/sub")));
+
+  // Overlapping directory READ + single-file READ | WRITE:
+  // READ stops at directory root; WRITE confines to the file root.
+  let dir_plus_file =
+    FsPolicy::compile(FsIntercept::allow("file:///sandbox/", FsPermissionSet::READ).with_rule("file:///sandbox/config.toml", FsPermissionSet::READ | FsPermissionSet::WRITE)).unwrap();
+  assert_eq!(dir_plus_file.confinement_root(&u("file:///sandbox/config.toml"), FsPermissionSet::READ), Some(u("file:///sandbox")));
+  assert_eq!(dir_plus_file.confinement_root(&u("file:///sandbox/config.toml"), FsPermissionSet::WRITE), Some(u("file:///sandbox/config.toml")));
+  assert_eq!(dir_plus_file.confinement_root(&u("file:///sandbox/config.toml"), FsPermissionSet::READ | FsPermissionSet::WRITE), Some(u("file:///sandbox/config.toml")));
+}
