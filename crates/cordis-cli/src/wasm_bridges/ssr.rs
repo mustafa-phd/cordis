@@ -142,7 +142,7 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
           };
           if let Some(ctx) = caller.ctx() {
             let inner = Arc::clone(&bridge.inner);
-            let _ = ctx.effect(
+            if let Err(err) = ctx.effect(
               move || {
                 Ok(cordis_core::EffectOutput::sync(move || {
                   lock(&inner).head_hooks.remove(&id);
@@ -150,7 +150,10 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
                 }))
               },
               Some("ssr:head-hook"),
-            );
+            ) {
+              lock(&bridge.inner).head_hooks.remove(&id);
+              return Err(format!("failed to register head hook cleanup on plugin fiber: {err}"));
+            }
           }
           encode_rpc(&RegisterHeadHookResponse { hook_id: id })
         }
@@ -175,7 +178,7 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
           };
           if let Some(ctx) = caller.ctx() {
             let inner = Arc::clone(&bridge.inner);
-            let _ = ctx.effect(
+            if let Err(err) = ctx.effect(
               move || {
                 Ok(cordis_core::EffectOutput::sync(move || {
                   lock(&inner).slot_providers.remove(&id);
@@ -183,7 +186,10 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
                 }))
               },
               Some("ssr:slot-provider"),
-            );
+            ) {
+              lock(&bridge.inner).slot_providers.remove(&id);
+              return Err(format!("failed to register slot provider cleanup on plugin fiber: {err}"));
+            }
           }
           encode_rpc(&RegisterSlotProviderResponse { slot_id: id })
         }
