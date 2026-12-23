@@ -682,20 +682,22 @@ async fn static_files_localfs_toctou_symlink_swap_never_leaks_outside_file() {
     let tmp_file = root_swap.join(".tmp-file");
     let dst = root_swap.join("swap.txt");
     let mut iter = 0u64;
+    let mut swaps = 0u64;
     while !stop_swapper.load(Ordering::Acquire) {
       if iter.is_multiple_of(2) {
         let _ = std::fs::remove_file(&tmp_link);
-        if std::os::unix::fs::symlink(&outside_swap, &tmp_link).is_ok() {
-          let _ = std::fs::rename(&tmp_link, &dst);
+        if std::os::unix::fs::symlink(&outside_swap, &tmp_link).is_ok() && std::fs::rename(&tmp_link, &dst).is_ok() {
+          swaps += 1;
         }
       } else {
         let _ = std::fs::remove_file(&tmp_file);
-        if std::fs::hard_link(&safe_src, &tmp_file).is_ok() {
-          let _ = std::fs::rename(&tmp_file, &dst);
+        if std::fs::hard_link(&safe_src, &tmp_file).is_ok() && std::fs::rename(&tmp_file, &dst).is_ok() {
+          swaps += 1;
         }
       }
       iter = iter.wrapping_add(1);
     }
+    swaps
   });
 
   let mut saw_safe = 0usize;
@@ -728,9 +730,10 @@ async fn static_files_localfs_toctou_symlink_swap_never_leaks_outside_file() {
   }
 
   stop.store(true, Ordering::Release);
-  swapper.join().expect("swapper thread joined");
+  let swaps = swapper.join().expect("swapper thread joined");
 
-  assert!(saw_safe > 0 && saw_rejected > 0, "expected both safe ({saw_safe}) and fail-closed rejected ({saw_rejected}) outcomes during TOCTOU symlink-swap test");
+  assert!(swaps > 0, "expected swapper thread to perform symlink/file swaps during TOCTOU test");
+  assert!(saw_safe > 0 && saw_rejected > 0, "expected both safe ({saw_safe}) and fail-closed rejected ({saw_rejected}) outcomes during TOCTOU symlink-swap test (swaps={swaps})");
 
   ctx.fiber().dispose().await.unwrap();
 }
