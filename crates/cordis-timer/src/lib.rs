@@ -9,7 +9,7 @@ mod runtime {
   use std::future::Future;
   use std::sync::Arc;
   use std::sync::atomic::{AtomicBool, Ordering};
-  use std::time::{Duration, SystemTime, UNIX_EPOCH};
+  use std::time::Duration;
 
   use cordis_core::{AbortSignal, Context, Service};
   use tokio::sync::Notify;
@@ -72,8 +72,12 @@ mod runtime {
       Fut: Future<Output = ()> + Send + 'static;
   }
 
-  fn now_utc_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+  fn should_stop(signal: &AbortSignal, cancelled: &AtomicBool) -> bool {
+    if signal.is_aborted() {
+      cancelled.store(true, Ordering::Release);
+      return true;
+    }
+    cancelled.load(Ordering::Acquire)
   }
 
   fn spawn_scoped<Fut>(ctx: &Context, build: impl FnOnce(AbortSignal, Arc<AtomicBool>) -> Fut) -> TimerHandle
@@ -123,11 +127,7 @@ mod runtime {
       let deadline = Instant::now() + delay;
       spawn_scoped(self, |signal, cancelled| async move {
         tokio::time::sleep_until(deadline).await;
-        if signal.is_aborted() {
-          cancelled.store(true, Ordering::Release);
-          return;
-        }
-        if !cancelled.load(Ordering::Acquire) {
+        if !should_stop(&signal, &cancelled) {
           task.await;
         }
       })
@@ -145,11 +145,7 @@ mod runtime {
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
           ticks.tick().await;
-          if signal.is_aborted() {
-            cancelled.store(true, Ordering::Release);
-            return;
-          }
-          if cancelled.load(Ordering::Acquire) {
+          if should_stop(&signal, &cancelled) {
             return;
           }
           task().await;
@@ -162,7 +158,7 @@ mod runtime {
       F: FnMut() -> Fut + Send + 'static,
       Fut: Future<Output = ()> + Send + 'static,
     {
-      let base_wall_ms = now_utc_ms();
+      let base_wall_ms = cordis_core::now_epoch_ms() as i64;
       let base_instant = Instant::now();
       spawn_scoped(self, |signal, cancelled| async move {
         let mut cursor_ms = base_wall_ms;
@@ -175,11 +171,7 @@ mod runtime {
           let deadline = base_instant + Duration::from_millis(offset_ms);
           sleep.as_mut().reset(deadline);
           sleep.as_mut().await;
-          if signal.is_aborted() {
-            cancelled.store(true, Ordering::Release);
-            return;
-          }
-          if cancelled.load(Ordering::Acquire) {
+          if should_stop(&signal, &cancelled) {
             return;
           }
           task().await;

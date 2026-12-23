@@ -296,16 +296,8 @@ pub mod entry {
     pub entry_type: EntryType,
     pub depth: usize,
   }
-  #[cfg(not(target_arch = "wasm32"))]
   pub fn now_millis() -> i64 {
-    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-      Ok(d) => d.as_millis() as i64,
-      Err(e) => -(e.duration().as_millis() as i64),
-    }
-  }
-  #[cfg(target_arch = "wasm32")]
-  pub fn now_millis() -> i64 {
-    0
+    cordis_core::now_epoch_ms() as i64
   }
 }
 
