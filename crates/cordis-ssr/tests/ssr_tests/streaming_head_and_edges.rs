@@ -1,8 +1,6 @@
-use std::time::Duration;
-
 use futures_util::StreamExt;
 
-use super::render_sync;
+use super::{Gate, render_sync};
 use cordis_ssr::*;
 
 #[tokio::test]
@@ -89,14 +87,16 @@ async fn template_markers_preserve_html5_table_list_paragraph_grid_and_indexed_s
     ));
     assert!(!shell.contains("<div id=\"cordis-s-"));
 
-    // High-concurrency out-of-order resolution with 64 boundaries.
+    // High-concurrency out-of-order resolution with 64 boundaries across 7 deterministic waves.
+    let wave_gates: Vec<Gate> = (0..7).map(|_| Gate::new()).collect();
+    let mut wave_counts = [0usize; 7];
     let mut container = h("div");
     for idx in 0..64u64 {
-        let delay = (64 - idx) % 7;
+        let wave = ((64 - idx) % 7) as usize;
+        wave_counts[wave] += 1;
+        let wait_wave = wave_gates[wave].wait();
         container = container.child(try_suspense(format!("f-{idx}"), async move {
-            if delay > 0 {
-                tokio::time::sleep(Duration::from_millis(delay)).await;
-            }
+            wait_wave.await;
             if idx % 11 == 0 {
                 Err::<Html, _>(format!("boom-{idx}"))
             } else {
@@ -106,9 +106,26 @@ async fn template_markers_preserve_html5_table_list_paragraph_grid_and_indexed_s
     }
     let mut many_chunks = Vec::new();
     let mut many_stream = render_stream(container);
-    while let Some(item) = many_stream.next().await {
-        many_chunks.push(item.expect("many chunk"));
+    many_chunks.push(
+        many_stream
+            .next()
+            .await
+            .expect("many shell chunk")
+            .expect("many chunk"),
+    );
+    for (wave, &count) in wave_counts.iter().enumerate() {
+        wave_gates[wave].open();
+        for _ in 0..count {
+            many_chunks.push(
+                many_stream
+                    .next()
+                    .await
+                    .expect("wave chunk")
+                    .expect("many chunk"),
+            );
+        }
     }
+    assert!(many_stream.next().await.is_none());
     let joined = many_chunks.concat();
     for idx in 0..64u64 {
         if idx % 11 == 0 {
