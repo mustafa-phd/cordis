@@ -60,10 +60,40 @@ pub mod fs {
 pub mod http {
   use super::*;
   use crate::services::SERVICE_HTTP;
-  use crate::services::http::{HttpRequest, HttpResponse};
+  use crate::services::http::{
+    HttpRequest, HttpResponse, HttpStreamCloseRequest, HttpStreamCloseResponse, HttpStreamFinishRequest, HttpStreamOpenRequest, HttpStreamOpenResponse, HttpStreamReadRequest, HttpStreamReadResponse,
+    HttpStreamRequestOpenRequest, HttpStreamRequestOpenResponse, HttpStreamWriteRequest, HttpStreamWriteResponse,
+  };
 
   pub fn request(req: &HttpRequest) -> Result<HttpResponse, String> {
     rpc(SERVICE_HTTP, "request", req)
+  }
+
+  pub fn stream_open(req: &HttpStreamOpenRequest) -> Result<HttpStreamOpenResponse, String> {
+    rpc(SERVICE_HTTP, "stream_open", req)
+  }
+
+  pub fn stream_read(stream_id: u64, max_bytes: Option<usize>) -> Result<HttpStreamReadResponse, String> {
+    rpc(SERVICE_HTTP, "stream_read", &HttpStreamReadRequest { stream_id, max_bytes })
+  }
+
+  pub fn stream_close(stream_id: u64) -> Result<bool, String> {
+    let resp: HttpStreamCloseResponse = rpc(SERVICE_HTTP, "stream_close", &HttpStreamCloseRequest { stream_id })?;
+    Ok(resp.closed)
+  }
+
+  pub fn stream_request_open(req: &HttpStreamRequestOpenRequest) -> Result<u64, String> {
+    let resp: HttpStreamRequestOpenResponse = rpc(SERVICE_HTTP, "stream_request_open", req)?;
+    Ok(resp.stream_id)
+  }
+
+  pub fn stream_write(stream_id: u64, chunk: impl Into<Vec<u8>>) -> Result<usize, String> {
+    let resp: HttpStreamWriteResponse = rpc(SERVICE_HTTP, "stream_write", &HttpStreamWriteRequest { stream_id, chunk: chunk.into() })?;
+    Ok(resp.written)
+  }
+
+  pub fn stream_finish(stream_id: u64) -> Result<HttpStreamOpenResponse, String> {
+    rpc(SERVICE_HTTP, "stream_finish", &HttpStreamFinishRequest { stream_id })
   }
 }
 
@@ -217,6 +247,11 @@ pub mod server {
 
   pub fn register_route(method: impl Into<String>, path: impl Into<String>, event_name: impl Into<String>) -> Result<u64, String> {
     let resp: RegisterRouteResponse = rpc(SERVICE_SERVER, "register_route", &RegisterRouteRequest { method: method.into(), path: path.into(), event_name: event_name.into() })?;
+    Ok(resp.route_id)
+  }
+
+  pub fn register_streaming_route(method: impl Into<String>, path: impl Into<String>, event_name: impl Into<String>) -> Result<u64, String> {
+    let resp: RegisterRouteResponse = rpc(SERVICE_SERVER, "register_streaming_route", &RegisterRouteRequest { method: method.into(), path: path.into(), event_name: event_name.into() })?;
     Ok(resp.route_id)
   }
 

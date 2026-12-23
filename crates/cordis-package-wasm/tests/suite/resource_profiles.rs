@@ -420,3 +420,38 @@ async fn wasmtime_runtime_enforces_max_instances_on_core_component_instantiation
     wide_fiber.dispose().await.unwrap();
   }
 }
+
+#[test]
+fn outbound_http_timeout_and_stream_quota_limits_defaults_and_clamping() {
+  use std::collections::HashSet;
+
+  use cordis_package_wasm::{DEFAULT_MAX_OPEN_HTTP_STREAMS, DEFAULT_MAX_OUTBOUND_HTTP_TIMEOUT_MS, WasmRpcCallerContext};
+
+  assert_eq!(DEFAULT_MAX_OUTBOUND_HTTP_TIMEOUT_MS, 60_000);
+  assert_eq!(DEFAULT_MAX_OPEN_HTTP_STREAMS, 16);
+
+  for profile in [WasmResourceProfile::Minimal, WasmResourceProfile::Standard, WasmResourceProfile::Polyglot] {
+    let limits = WasmResourceLimits::from_profile(profile);
+    assert_eq!(limits.max_outbound_http_timeout_ms, DEFAULT_MAX_OUTBOUND_HTTP_TIMEOUT_MS);
+    assert_eq!(limits.max_open_http_streams, DEFAULT_MAX_OPEN_HTTP_STREAMS);
+  }
+
+  let requested = WasmResourceLimits { max_outbound_http_timeout_ms: 120_000, max_open_http_streams: 64, ..WasmResourceLimits::default() };
+  let ceiling = WasmResourceLimits { max_outbound_http_timeout_ms: 15_000, max_open_http_streams: 4, ..WasmResourceLimits::default() };
+  let clamped = requested.clamp_to(&ceiling);
+  assert_eq!(clamped.max_outbound_http_timeout_ms, 15_000);
+  assert_eq!(clamped.max_open_http_streams, 4);
+
+  let tighter_requested = WasmResourceLimits { max_outbound_http_timeout_ms: 5_000, max_open_http_streams: 2, ..WasmResourceLimits::default() };
+  let kept = tighter_requested.clamp_to(&ceiling);
+  assert_eq!(kept.max_outbound_http_timeout_ms, 5_000);
+  assert_eq!(kept.max_open_http_streams, 2);
+
+  let host_ctx = WasmRpcCallerContext::host();
+  assert_eq!(host_ctx.max_outbound_http_timeout_ms(), DEFAULT_MAX_OUTBOUND_HTTP_TIMEOUT_MS);
+  assert_eq!(host_ctx.max_open_http_streams(), DEFAULT_MAX_OPEN_HTTP_STREAMS);
+
+  let plugin_ctx = WasmRpcCallerContext::for_plugin(42, Arc::new(HashSet::new()), &kept);
+  assert_eq!(plugin_ctx.max_outbound_http_timeout_ms(), 5_000);
+  assert_eq!(plugin_ctx.max_open_http_streams(), 2);
+}

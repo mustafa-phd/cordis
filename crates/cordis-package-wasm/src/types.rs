@@ -6,7 +6,10 @@ pub mod abi {
     WatchEventKind as FsWatchEventKind, WriteFileRequest as FsWriteFileRequest,
   };
   pub use cordis_package_sdk::services::env::*;
-  pub use cordis_package_sdk::services::http::{HttpRequest as HttpRpcRequest, HttpResponse as HttpRpcResponse};
+  pub use cordis_package_sdk::services::http::{
+    HttpRequest as HttpRpcRequest, HttpResponse as HttpRpcResponse, HttpStreamCloseRequest, HttpStreamCloseResponse, HttpStreamFinishRequest, HttpStreamOpenRequest, HttpStreamOpenResponse,
+    HttpStreamReadRequest, HttpStreamReadResponse, HttpStreamRequestOpenRequest, HttpStreamRequestOpenResponse, HttpStreamWriteRequest, HttpStreamWriteResponse,
+  };
   pub use cordis_package_sdk::services::kv::*;
   pub use cordis_package_sdk::services::logger::{LogEntry as LogRpcRequest, LogLevel as LogRpcLevel};
   pub use cordis_package_sdk::services::server::*;
@@ -479,6 +482,8 @@ pub mod limits {
     pub const DEFAULT_MAX_ACTIVE_TIMERS: usize = 64;
     pub const DEFAULT_MAX_GLOBAL_ACTIVE_TIMERS: usize = 1024;
     pub const DEFAULT_MIN_TIMER_INTERVAL_MS: u64 = 10;
+    pub const DEFAULT_MAX_OUTBOUND_HTTP_TIMEOUT_MS: u64 = 60_000;
+    pub const DEFAULT_MAX_OPEN_HTTP_STREAMS: usize = 16;
     pub const DEFAULT_MAX_CACHED_COMPONENTS: usize = 64;
     pub const DEFAULT_MAX_CONCURRENT_INSTANCES: usize = 1;
     pub const DEFAULT_POOL_TOTAL_COMPONENT_INSTANCES: u32 = 128;
@@ -563,6 +568,8 @@ pub mod limits {
       pub max_head_hooks_per_plugin: usize,
       pub max_active_timers: usize,
       pub min_timer_interval_ms: u64,
+      pub max_outbound_http_timeout_ms: u64,
+      pub max_open_http_streams: usize,
       pub event_queue_capacity: usize,
       pub max_cached_components: usize,
       pub max_concurrent_instances: usize,
@@ -619,6 +626,8 @@ pub mod limits {
           max_head_hooks_per_plugin: DEFAULT_MAX_HEAD_HOOKS_PER_PLUGIN,
           max_active_timers: DEFAULT_MAX_ACTIVE_TIMERS,
           min_timer_interval_ms: DEFAULT_MIN_TIMER_INTERVAL_MS,
+          max_outbound_http_timeout_ms: DEFAULT_MAX_OUTBOUND_HTTP_TIMEOUT_MS,
+          max_open_http_streams: DEFAULT_MAX_OPEN_HTTP_STREAMS,
           event_queue_capacity: DEFAULT_EVENT_QUEUE_CAPACITY,
           max_cached_components: DEFAULT_MAX_CACHED_COMPONENTS,
           max_concurrent_instances: DEFAULT_MAX_CONCURRENT_INSTANCES,
@@ -671,8 +680,8 @@ pub mod limits {
         cf!(
           min
           max_memory_bytes, max_payload_bytes, max_stdio_bytes, max_stdio_line_bytes, max_stdio_buffer_bytes, max_wasi_env_entries, max_wasi_args, max_subscriptions, max_provided_services,
-          max_event_hops, max_routes_per_plugin, max_head_hooks_per_plugin, max_active_timers, event_queue_capacity, max_concurrent_instances, max_table_elements, max_instances, max_tables,
-          max_memories,
+          max_event_hops, max_routes_per_plugin, max_head_hooks_per_plugin, max_active_timers, max_outbound_http_timeout_ms, max_open_http_streams, event_queue_capacity, max_concurrent_instances,
+          max_table_elements, max_instances, max_tables, max_memories,
         );
         cf!(and wasi_allow_stdout, wasi_allow_stderr, wasi_allow_env, wasi_allow_args, wasi_allow_wall_clock, wasi_allow_monotonic_clock);
         o.min_timer_interval_ms = self.min_timer_interval_ms.max(c.min_timer_interval_ms);
