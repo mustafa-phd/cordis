@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use cordis_core::codec::encode_postcard;
 use cordis_core::integrity::{Blake3Hash, Blake3Hasher, blake3_hash};
 use cordis_ssr::{
     ClientDirective, escape_attr, escape_style, is_event_handler_attr, is_srcdoc_attr,
@@ -325,7 +326,7 @@ pub struct CompiledTemplate {
 }
 impl CompiledTemplate {
     crate::m! {
-        pub fn to_postcard(&self) -> Result<Vec<u8>, TemplateError> { Ok(postcard::to_allocvec(self)?) }
+        pub fn to_postcard(&self) -> Result<Vec<u8>, TemplateError> { Ok(encode_postcard(self)?) }
         pub fn from_postcard(b: &[u8]) -> Result<Self, TemplateError> { Self::from_postcard_with_limits(b, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH) }
         pub fn from_postcard_with_limits(b: &[u8], max_b: usize, max_d: usize) -> Result<Self, TemplateError> {
             let tpl: Self = from_postcard_with_limits(b, max_b, max_d)?;
