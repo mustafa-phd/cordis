@@ -31,7 +31,7 @@ async fn http_bridge_clamps_timeout_against_policy_resource_limits_and_redirects
       tokio::spawn(async move {
         let mut buf = [0u8; 512];
         let _ = sock.read(&mut buf).await;
-        tokio::time::sleep(Duration::from_secs(30)).await;
+        std::future::pending::<()>().await;
       });
     }
   });
@@ -287,7 +287,7 @@ async fn http_bridge_enforces_stream_quota_owner_isolation_and_fiber_disposal() 
         let mut buf = [0u8; 512];
         let _ = sock.read(&mut buf).await;
         let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n").await;
-        tokio::time::sleep(Duration::from_secs(30)).await;
+        std::future::pending::<()>().await;
       });
     }
   });

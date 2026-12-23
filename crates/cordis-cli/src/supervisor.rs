@@ -397,7 +397,7 @@ mod native {
         let mut cmd = Command::new(&self.launch_spec.program);
         cmd.args(&self.launch_spec.pre_args).arg(WORKER_IPC_FLAG).arg(&sock_path).stdin(Stdio::null());
         for (k, v) in &self.launch_spec.extra_env {
-          if crate::env_loader::is_dangerous_env_key(k) {
+          if crate::env::loader::is_dangerous_env_key(k) {
             eprintln!("cordis warning: supervisor skipping dangerous env key `{k}`");
             continue;
           }

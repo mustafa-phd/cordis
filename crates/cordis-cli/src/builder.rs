@@ -19,8 +19,8 @@ use url::Url;
 use crate::cli::{BuildOptions, DevOptions};
 pub use crate::config::BuildRunOptions;
 use crate::config::{DEFAULT_WIT_WORLD, PluginBuildConfig, PluginPolicyError, PluginToolchain, SignalKind, extract_plugin_builds, validate_secret_key_permissions, validate_wit_world};
+use crate::env::loader::{CliEnvResult, is_dangerous_env_key, load_cli_env_for_config_with_process_env};
 use crate::env::{ConfineError, canonicalize_under_canon_root, has_traversal_or_abs};
-use crate::env_loader::{CliEnvResult, is_dangerous_env_key, load_cli_env_for_config_with_process_env};
 #[cfg(feature = "hmr")]
 use crate::hmr::{HmrConfig, HmrHttpControl, ReloadEvent, WasmHmr, loopback_bind_addr};
 use crate::integrity::load_secret_key;
@@ -343,7 +343,7 @@ fn load_workspace_manifests(root: &Path, parsed: &toml::Value, members: &[String
     let (mut seen, mut stack) = (HashSet::new(), vec![(String::new(), root.to_path_buf())]);
     while let Some((rel, dir)) = stack.pop() {
       let canon = canonicalize_under_canon_root(root, &dir, true).map_err(|e| match e {
-        ConfineError::Escapes { .. } => pol(format!("workspace member `{}` escapes plugin root", dir.display())),
+        ConfineError::Escapes => pol(format!("workspace member `{}` escapes plugin root", dir.display())),
         ConfineError::BaseIo(err) | ConfineError::TargetIo(err) => pol(format!("workspace dir `{}` unreadable: {err}", dir.display())),
       })?;
       if !seen.insert(canon) {
@@ -386,7 +386,7 @@ pub fn validate_rust_plugin_source(dir: &Path, id: &str) -> Result<()> {
   }
   let inside = |t: &Path, lbl: &str| -> Result<PathBuf> {
     canonicalize_under_canon_root(&root, t, true).map_err(|e| match e {
-      ConfineError::Escapes { .. } => pol(format!("{lbl} escapes plugin root")),
+      ConfineError::Escapes => pol(format!("{lbl} escapes plugin root")),
       ConfineError::BaseIo(err) | ConfineError::TargetIo(err) => pol(format!("{lbl} unreadable: {err}")),
     })
   };
@@ -466,7 +466,7 @@ pub fn validate_polyglot_plugin_source(spec: &ResolvedPluginBuild, steps: &[Vec<
     let cand = spec.source_dir.join(rel);
     if std::fs::symlink_metadata(&cand).is_ok() {
       canonicalize_under_canon_root(&root, &cand, true).map_err(|e| match e {
-        ConfineError::Escapes { .. } => pol(format!("WIT path `{rel}` escapes plugin source directory")),
+        ConfineError::Escapes => pol(format!("WIT path `{rel}` escapes plugin source directory")),
         ConfineError::BaseIo(err) | ConfineError::TargetIo(err) => pol(format!("WIT path `{rel}` unreadable: {err}")),
       })?;
     }

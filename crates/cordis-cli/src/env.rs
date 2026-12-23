@@ -12,12 +12,11 @@ pub use parser::{EnvParseDiagnostic, EnvParseDiagnosticKind, MAX_EXPANDED_VALUE_
 pub const DEFAULT_MAX_ENV_FILE_BYTES: usize = 1024 * 1024;
 
 #[cfg(not(target_arch = "wasm32"))]
-#[allow(dead_code)]
 #[derive(Debug)]
 pub(crate) enum ConfineError {
   BaseIo(std::io::Error),
   TargetIo(std::io::Error),
-  Escapes { base: std::path::PathBuf },
+  Escapes,
 }
 
 /// Returns `true` if `path` is absolute or contains parent/root/prefix traversal components.
@@ -32,7 +31,7 @@ pub(crate) fn has_traversal_or_abs(path: &std::path::Path) -> bool {
 pub(crate) fn canonicalize_under_canon_root(canon_base: &std::path::Path, target: &std::path::Path, allow_equal: bool) -> Result<std::path::PathBuf, ConfineError> {
   let canon_target = std::fs::canonicalize(target).map_err(ConfineError::TargetIo)?;
   if !canon_target.starts_with(canon_base) || (!allow_equal && canon_target == canon_base) {
-    return Err(ConfineError::Escapes { base: canon_base.to_path_buf() });
+    return Err(ConfineError::Escapes);
   }
   Ok(canon_target)
 }
@@ -199,7 +198,7 @@ impl FileReader for FsFileReader {
     };
     let canon_target = canonicalize_confined(&self.base_dir, &full, true).map_err(|e| match e {
       ConfineError::BaseIo(err) | ConfineError::TargetIo(err) => io(err),
-      ConfineError::Escapes { .. } => EnvError::PermissionDenied(format!("{}: path escapes base directory", full.display())),
+      ConfineError::Escapes => EnvError::PermissionDenied(format!("{}: path escapes base directory", full.display())),
     })?;
     read_bounded_regular_file(&canon_target, &full, DEFAULT_MAX_ENV_FILE_BYTES)
   }
@@ -440,19 +439,7 @@ pub mod parser {
     if !src.as_bytes().contains(&b'\r') {
       return Cow::Borrowed(src);
     }
-    let mut out = String::with_capacity(src.len());
-    let mut chars = src.chars().peekable();
-    while let Some(ch) = chars.next() {
-      if ch == '\r' {
-        if chars.peek() == Some(&'\n') {
-          chars.next();
-        }
-        out.push('\n');
-      } else {
-        out.push(ch);
-      }
-    }
-    Cow::Owned(out)
+    Cow::Owned(src.replace("\r\n", "\n").replace('\r', "\n"))
   }
 
   /// Parses `.env` text into ordered entries with 1-based line numbers and syntax diagnostics.
@@ -570,24 +557,25 @@ pub mod parser {
   }
 
   fn unescape_double_quoted(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars();
+    if !raw.as_bytes().contains(&b'\\') {
+      return raw.to_owned();
+    }
+    let (mut out, mut chars) = (String::with_capacity(raw.len()), raw.chars());
     while let Some(ch) = chars.next() {
-      if ch == '\\' {
-        match chars.next() {
-          Some('n') => out.push('\n'),
-          Some('r') => out.push('\r'),
-          Some('t') => out.push('\t'),
-          Some('"') => out.push('"'),
-          Some('\\') => out.push('\\'),
-          Some(other) => {
-            out.push('\\');
-            out.push(other);
-          }
-          None => out.push('\\'),
-        }
-      } else {
+      if ch != '\\' {
         out.push(ch);
+        continue;
+      }
+      match chars.next() {
+        Some('n') => out.push('\n'),
+        Some('r') => out.push('\r'),
+        Some('t') => out.push('\t'),
+        Some(c @ ('"' | '\\')) => out.push(c),
+        Some(other) => {
+          out.push('\\');
+          out.push(other);
+        }
+        None => out.push('\\'),
       }
     }
     out

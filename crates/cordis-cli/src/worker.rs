@@ -649,15 +649,15 @@ mod runtime {
   use super::debouncer::{WatchDebouncer, run_debounced_channel_loop};
   use crate::config::{EnvLoadOptions, SignalKind, WorkerConfig, load_wasm_manifest_file};
   use crate::diagnostics::load_trust_store_from_paths;
+  use crate::env::loader::{load_cli_env_for_config_with_process_env, resolve_cli_env_files};
   use crate::env::{ConfineError, canonicalize_under_canon_root, has_traversal_or_abs};
-  use crate::env_loader::{load_cli_env_for_config_with_process_env, resolve_cli_env_files};
   use crate::include::{ComponentMap, Include, IncludeConfig, PatchOptions};
   use crate::io::write_file_atomic;
-  use crate::ipc::{
+  use crate::supervisor::ShutdownSignals;
+  use crate::supervisor::ipc::{
     DEFAULT_MAX_FRAME_SIZE, ExitPayload, HeartbeatPayload, IpcError, IpcMessage, StartPayload,
     async_io::{read_frame, write_frame},
   };
-  use crate::supervisor::ShutdownSignals;
 
   pub fn now_epoch_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
@@ -1139,7 +1139,7 @@ mod runtime {
       let parent = joined.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(cfg_dir);
       let parent_canon = match canonicalize_under_canon_root(&config_dir_canon, parent, true) {
         Ok(c) => c,
-        Err(ConfineError::Escapes { .. }) => {
+        Err(ConfineError::Escapes) => {
           logger.warn(vec![format!("skipping .env watcher candidate `{trimmed}`: resolved parent escapes config directory `{}`", config_dir_canon.display()).into()]);
           continue;
         }

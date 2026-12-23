@@ -6,14 +6,16 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use cordis_cli::config::{EnvLoadOptions, validate_log_rotate_spec};
-use cordis_cli::debouncer::{WatchBatch, WatchDebouncer, run_debounced_channel_loop};
 use cordis_cli::diagnostics::export_config_json_schema;
-use cordis_cli::env_loader::load_cli_env_for_config_with_process_env;
+use cordis_cli::env::loader::load_cli_env_for_config_with_process_env;
 use cordis_cli::include::{ComponentMap, Include, IncludeConfig, lookup_config_key, resolve_config_sync};
+use cordis_cli::worker::debouncer::{WatchBatch, WatchDebouncer, run_debounced_channel_loop};
 use cordis_core::{Component, Context, EffectOutput};
 use cordis_fs::{Fs, LocalFs};
 use cordis_spec::ConfigValue;
 use tokio::sync::mpsc;
+
+use crate::common::TempDir;
 
 #[test]
 fn validate_log_rotate_spec_delegates_to_rotation_policy() {
@@ -50,14 +52,13 @@ fn export_config_json_schema_preserves_all_service_schemas() {
 }
 
 #[test]
-fn public_compatibility_reexports_remain_accessible() {
-  // Ensure pre-consolidation module paths stay publicly accessible.
+fn canonical_module_paths_remain_accessible() {
   let _ = cordis_cli::integrity::DEFAULT_WIT_VERSION;
-  let _ = std::any::type_name::<cordis_cli::ipc::IpcMessage>();
+  let _ = std::any::type_name::<cordis_cli::supervisor::ipc::IpcMessage>();
   let _ = cordis_cli::env::parser::MAX_EXPANSION_DEPTH;
-  let _ = std::any::type_name::<cordis_cli::env_loader::CliEnvResult>();
-  let _ = std::any::type_name::<cordis_cli::debouncer::WatchDebouncer<String>>();
-  let _ = cordis_cli::builtin_registry::register_builtin_components;
+  let _ = std::any::type_name::<cordis_cli::env::loader::CliEnvResult>();
+  let _ = std::any::type_name::<cordis_cli::worker::debouncer::WatchDebouncer<String>>();
+  let _ = cordis_cli::worker::builtin_registry::register_builtin_components;
 }
 
 #[tokio::test]
@@ -109,8 +110,7 @@ async fn run_debounced_channel_loop_coalesces_batches_and_handles_overflow() {
 
 #[tokio::test]
 async fn sync_resolver_and_async_include_reach_parity_on_overlays_env_and_overrides() {
-  let dir = std::env::temp_dir().join(format!("cordis-parity-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-  std::fs::create_dir_all(&dir).unwrap();
+  let dir = TempDir::new("parity");
   let base_path = dir.join("cordis.yml");
   let local_path = dir.join("cordis.local.yml");
   let prod_path = dir.join("cordis.production.yml");
@@ -158,8 +158,6 @@ async fn sync_resolver_and_async_include_reach_parity_on_overlays_env_and_overri
   assert_eq!(lookup_config_key(&sync_res.value, "srv.port"), Some(&ConfigValue::Int(9090)));
   assert_eq!(lookup_config_key(&sync_res.value, "srv.nested.a"), Some(&ConfigValue::Int(99)));
   assert_eq!(lookup_config_key(&sync_res.value, "srv.nested.b"), Some(&ConfigValue::Int(20)));
-
-  let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(feature = "hmr")]

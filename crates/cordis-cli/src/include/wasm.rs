@@ -52,7 +52,7 @@ pub fn decl_wasm_manifest_schema() -> &'static SchemaType {
   })
 }
 
-#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 mod native {
   use std::collections::{HashMap, HashSet};
   use std::path::{Component as PathComponent, Path, PathBuf};
@@ -61,6 +61,7 @@ mod native {
   use cordis_core::lock::lock;
   use cordis_core::{Component, Context, CoreError, EffectOutput, Fiber, FiberOptions, Inject};
   use cordis_integrity::{Blake3Hash, IntegrityError, IntegrityLedger};
+  use cordis_package_wasm::wasm_policy::{is_wasm_path, strip_query_and_fragment};
   use cordis_package_wasm::{
     WasmConfigEntry, WasmConfigField, WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmConfigValue, WasmManifestLimits, WasmManifestSignature, WasmPluginAbiVersion, WasmPluginConfig,
     WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmResourceProfile, WasmWasiPolicy, find_wasm_sidecar_manifest, load_wasm_sidecar_manifest, parse_blake3_hex, parse_sha256_hex,
@@ -69,7 +70,7 @@ mod native {
   use url::Url;
 
   use crate::env::{ConfineError, canonicalize_confined, has_traversal_or_abs};
-  use crate::include::{ComponentMap, GROUP_NAME, GroupAction, HostError, decl_name, extract_group_items_slice, is_decl_disabled, is_wasm_specifier, merge_component_inject, strip_query_and_fragment};
+  use crate::include::{ComponentMap, GROUP_NAME, GroupAction, HostError, decl_name, extract_group_items_slice, is_decl_disabled, merge_component_inject};
 
   fn cerr(m: impl std::fmt::Display) -> CoreError {
     CoreError::custom(m.to_string())
@@ -508,12 +509,12 @@ mod native {
     canonicalize_confined(base, path, false).map_err(|e| match e {
       ConfineError::BaseIo(io) => format!("canonicalize {}: {io}", base.display()),
       ConfineError::TargetIo(io) => format!("canonicalize `{label}`: {io}"),
-      ConfineError::Escapes { base } => format!("`{label}` escapes {}", base.display()),
+      ConfineError::Escapes => format!("`{label}` escapes {}", base.display()),
     })
   }
 
   pub(crate) fn resolve_confined_wasm_path(spec: &str, base_dir: Option<&Path>) -> Result<PathBuf, String> {
-    let clean = strip_query_and_fragment(spec);
+    let clean = strip_query_and_fragment(spec).trim();
     let Some(base) = base_dir else {
       return if clean.starts_with("file://") {
         Url::parse(clean).map_err(|e| format!("INVALID_WASM_URL: `{spec}`: {e}"))?.to_file_path().map_err(|()| format!("INVALID_WASM_URL: `{spec}`"))
@@ -590,7 +591,7 @@ mod native {
         for item in extract_group_items_slice(decl) {
           walk(item, ctx, dis)?;
         }
-      } else if !dis && !ctx.2.contains(&name) && is_wasm_specifier(&name) {
+      } else if !dis && !ctx.2.contains(&name) && is_wasm_path(&name) {
         let _ = prepare_wasm_decl(decl, &name, ctx.0, ctx.1)?;
       }
       Ok(())
@@ -652,7 +653,7 @@ mod native {
   }
 }
 
-#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 pub use native::{ActiveWasmPlugin, WasmPluginTable, lower_config_value_to_entries, parse_decl_wasm_manifest, validate_decl_wasm_config};
-#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use native::{WasmSpawnerState, prevalidate_wasm_actions_async, spawn_wasm_inner_fiber, validate_wasm_actions_sync};

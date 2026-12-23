@@ -8,44 +8,33 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["runtime", "builder", "integrity", "full-services"]
-wasm-host = ["dep:cordis-package-wasm", "cordis-package-wasm/host", "dep:serde_json"]
+default = ["runtime", "wasm-host", "builder", "integrity", "full-services"]
+wasm-host = ["runtime", "cordis-package-wasm/host"]
 runtime = [
   "dep:cordis-core",
   "dep:cordis-integrity",
   "dep:cordis-fs",
   "dep:cordis-logger",
   "dep:cordis-spec",
-  "wasm-host",
+  "dep:cordis-package-wasm",
+  "cordis-package-wasm/host",
   "dep:futures-util",
   "dep:getrandom",
   "dep:postcard",
   "dep:saphyr-parser",
+  "dep:serde_json",
   "dep:tokio",
   "dep:url",
 ]
 builder = ["runtime", "integrity", "dep:toml"]
 integrity = ["runtime"]
-full-services = ["server", "http", "timer", "ssr", "template", "hmr"]
-server = ["dep:cordis-server"]
-http = ["dep:cordis-http"]
-timer = ["dep:cordis-timer"]
-ssr = ["dep:cordis-ssr"]
-template = ["dep:cordis-template", "ssr"]
-hmr = [
-  "dep:ntex",
-  "dep:cordis-core",
-  "dep:cordis-integrity",
-  "dep:cordis-fs",
-  "dep:cordis-package-wasm",
-  "cordis-package-wasm/host",
-  "dep:cordis-server",
-  "dep:futures-util",
-  "dep:getrandom",
-  "dep:serde_json",
-  "dep:tokio",
-  "dep:url",
-]
+full-services = ["runtime", "server", "http", "timer", "ssr", "template", "hmr"]
+server = ["runtime", "dep:cordis-server"]
+http = ["runtime", "dep:cordis-http"]
+timer = ["runtime", "dep:cordis-timer"]
+ssr = ["runtime", "dep:cordis-ssr"]
+template = ["runtime", "dep:cordis-template", "ssr"]
+hmr = ["runtime", "dep:ntex", "dep:cordis-server"]
 
 [[bin]]
 name = "cordis"

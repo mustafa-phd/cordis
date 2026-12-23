@@ -443,9 +443,7 @@ pub fn extract_plugin_builds(value: &ConfigValue) -> Result<Vec<PluginBuildConfi
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn find_wasm_sidecar_manifest(wasm_path: &std::path::Path) -> Option<std::path::PathBuf> {
-  cordis_package_wasm::find_wasm_sidecar_manifest(wasm_path)
-}
+pub use cordis_package_wasm::find_wasm_sidecar_manifest;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_wasm_manifest_file(path: &std::path::Path) -> Result<cordis_package_wasm::WasmPluginManifest, String> {
@@ -551,13 +549,5 @@ pub fn compiled_features() -> Vec<String> {
 
 /// Returns optional `full-services` Cargo feature names that are not enabled in this build.
 pub fn disabled_optional_features() -> Vec<&'static str> {
-  const OPTIONAL: &[(&str, bool)] = &[
-    ("server", cfg!(feature = "server")),
-    ("http", cfg!(feature = "http")),
-    ("timer", cfg!(feature = "timer")),
-    ("ssr", cfg!(feature = "ssr")),
-    ("template", cfg!(feature = "template")),
-    ("hmr", cfg!(feature = "hmr")),
-  ];
-  OPTIONAL.iter().filter(|&&(_, on)| !on).map(|&(name, _)| name).collect()
+  COMPILED_FEATURES[3..].iter().filter(|&&(_, on)| !on).map(|&(name, _)| name).collect()
 }

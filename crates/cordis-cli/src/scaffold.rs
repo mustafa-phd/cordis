@@ -300,7 +300,7 @@ mod native {
   pub fn ensure_safe_overwrite_target(root: &Path, cwd: &Path, proj: &str) -> StrRes {
     match crate::env::canonicalize_confined(root, cwd, true) {
       Ok(_) => Err(format!("refusing ancestor directory \"{proj}\"")),
-      Err(crate::env::ConfineError::Escapes { .. }) => Ok(()),
+      Err(crate::env::ConfineError::Escapes) => Ok(()),
       Err(crate::env::ConfineError::BaseIo(e) | crate::env::ConfineError::TargetIo(e)) => Err(e.to_string()),
     }
   }

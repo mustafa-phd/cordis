@@ -142,7 +142,7 @@ pub mod watcher {
   use tokio::task::JoinHandle;
 
   use super::{HmrConfig, HmrError, HmrEventEnvelope, ReloadError, ReloadErrorPhase, ReloadEvent, is_css_path, is_forbidden_native_extension, is_wasm_path};
-  use crate::debouncer::{WatchDebouncer, run_debounced_channel_loop};
+  use crate::worker::debouncer::{WatchDebouncer, run_debounced_channel_loop};
 
   const MAX_SIG_SIDECAR_BYTES: usize = 256 * 1024;
 

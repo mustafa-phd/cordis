@@ -82,8 +82,8 @@ fn full_services_check_accepts_valid_builtin_server_config() {
 async fn slim_build_reports_feature_disabled_for_uncompiled_builtin_services() {
   use std::process::Command;
 
-  use cordis_cli::builtin_registry::validate_builtin_service_config;
   use cordis_cli::config::WorkerConfig;
+  use cordis_cli::worker::builtin_registry::validate_builtin_service_config;
   use cordis_cli::worker::{NativeRuntime, build_logger};
   use cordis_spec::ConfigValue;
 

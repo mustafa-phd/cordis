@@ -432,8 +432,8 @@ async fn runtime_cli_overrides_beat_prefixed_env_preserve_literals_survive_watch
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn env_load_errors_propagate_on_boot_info_and_reject_blank_entries() {
+  use cordis_cli::env::loader::resolve_cli_env_files;
   use cordis_cli::env::{EnvConfig, EnvError, try_resolve_env_files};
-  use cordis_cli::env_loader::resolve_cli_env_files;
 
   let dir = TempDir::new("env-err-prop");
   let cfg_path = dir.path().join("cordis.yml");
