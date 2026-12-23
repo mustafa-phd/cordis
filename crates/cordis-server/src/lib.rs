@@ -254,8 +254,29 @@ pub mod protocol {
     }
     #[cfg(target_arch = "wasm32")]
     {
-      const M: &str = "200OK|201Created|204No Content|304Not Modified|400Bad Request|401Unauthorized|403Forbidden|404Not Found|405Method Not Allowed|408Request Timeout|409Conflict|413Payload Too Large|415Unsupported Media Type|416Range Not Satisfiable|429Too Many Requests|431Request Header Fields Too Large|500Internal Server Error|502Bad Gateway|503Service Unavailable|504Gateway Timeout";
-      M.split('|').find_map(|s| (s[..3].parse() == Ok(status)).then_some(&s[3..])).unwrap_or("HTTP Error")
+      match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        416 => "Range Not Satisfiable",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "HTTP Error",
+      }
     }
   }
 
