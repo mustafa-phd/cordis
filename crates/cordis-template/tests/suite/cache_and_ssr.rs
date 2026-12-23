@@ -1085,6 +1085,39 @@ async fn template_watcher_canonicalizes_symlink_root_and_scopes_overflow_evictio
     assert!(c.get_by_path(&canonical_file).is_none(), "canonical key must be evicted on overflow");
     assert!(c.get_by_path(&unrelated_file).is_some(), "unrelated cached root must be preserved on overflow");
   }
+  // 3. Non-file virtual scheme (MemoryFs) falls back cleanly to normalized raw root without host canonicalization
+  //    and scopes WatchEventKind::Any overflow to the virtual root + relative keys.
+  let mem_root = url::Url::parse("mem:///tmp/virtual_templates").unwrap();
+  let mem_file = url::Url::parse("mem:///tmp/virtual_templates/sub/page.cordis").unwrap();
+  let mem_watcher = Arc::new(Watcher::new(mem_root.clone(), WatchOptions::default()));
+  let mem_cache = Arc::new(RwLock::new(TemplateCache::new()));
+  {
+    let mut c = mem_cache.write().unwrap();
+    c.compile_and_insert("sub/page.cordis", "<p>rel</p>").unwrap();
+    c.compile_and_insert("/tmp/virtual_templates/sub/page.cordis", "<p>abs</p>").unwrap();
+    c.compile_and_insert("/other/keep.cordis", "<p>keep</p>").unwrap();
+  }
+  let _mem_tpl_watcher = TemplateWatcher::attach(Arc::clone(&mem_watcher), Arc::clone(&mem_cache), None);
+  mem_watcher.emit_event(WatchEvent { url: mem_file, kind: WatchEventKind::Modify });
+  {
+    let c = mem_cache.read().unwrap();
+    assert!(c.get_by_path("sub/page.cordis").is_none());
+    assert!(c.get_by_path("/tmp/virtual_templates/sub/page.cordis").is_none());
+    assert!(c.get_by_path("/other/keep.cordis").is_some());
+  }
+  {
+    let mut c = mem_cache.write().unwrap();
+    c.compile_and_insert("sub/page.cordis", "<p>rel2</p>").unwrap();
+    c.compile_and_insert("/tmp/virtual_templates/sub/page.cordis", "<p>abs2</p>").unwrap();
+  }
+  mem_watcher.emit_event(WatchEvent { url: mem_root, kind: WatchEventKind::Any });
+  {
+    let c = mem_cache.read().unwrap();
+    assert!(c.get_by_path("sub/page.cordis").is_none());
+    assert!(c.get_by_path("/tmp/virtual_templates/sub/page.cordis").is_none());
+    assert!(c.get_by_path("/other/keep.cordis").is_some());
+  }
+  mem_watcher.dispose();
   overflow_watcher.dispose();
 }
 

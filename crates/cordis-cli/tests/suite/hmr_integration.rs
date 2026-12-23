@@ -1341,3 +1341,109 @@ async fn watch_dir_reuses_primary_watcher_for_templates_without_skipped_or_ignor
   watcher.dispose();
   hmr.dispose();
 }
+
+#[cfg(feature = "template")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn template_hmr_coalesces_burst_edits_and_invalidates_deduplicated_child_realms() {
+  use cordis_core::EffectOutput;
+  use cordis_template::{TEMPLATE_SERVICE_NAME, TemplateConfig, TemplateService};
+
+  let dir = TempDir::new("template-debounce-realms");
+  let page_a = dir.path().join("a.cordis");
+  let page_b = dir.path().join("b.cordis");
+  let page_c = dir.path().join("c.cordis");
+  std::fs::write(&page_a, "<p>a1</p>").unwrap();
+  std::fs::write(&page_b, "<p>b1</p>").unwrap();
+  std::fs::write(&page_c, "<p>c1</p>").unwrap();
+
+  // Root context provides a TemplateService; child realms provide two distinct isolated services,
+  // one duplicate sharing svc_b's cache, and one inheriting the root service.
+  let root_ctx = Context::new();
+  let root_svc = Arc::new(TemplateService::with_config(TemplateConfig::default()));
+  let _root_prov = root_ctx.provide(Arc::clone(&root_svc)).expect("provide root TemplateService");
+
+  let svc_a = Arc::new(TemplateService::with_config(TemplateConfig::default()));
+  let svc_b = Arc::new(TemplateService::with_config(TemplateConfig::default()));
+
+  let realm_a_ctx = root_ctx.isolate::<TemplateService>(None);
+  let svc_a_for_comp = Arc::clone(&svc_a);
+  let fiber_a = realm_a_ctx
+    .use_component(Component::new(move |c: Context| Ok(EffectOutput::children(vec![c.provide(Arc::clone(&svc_a_for_comp))?]))).with_provide([TEMPLATE_SERVICE_NAME]))
+    .expect("mount realm A");
+  assert_eq!(fiber_a.settle().await, FiberSnapshot::Active);
+
+  let realm_b_ctx = root_ctx.isolate::<TemplateService>(None);
+  let svc_b_for_comp = Arc::clone(&svc_b);
+  let fiber_b = realm_b_ctx
+    .use_component(Component::new(move |c: Context| Ok(EffectOutput::children(vec![c.provide(Arc::clone(&svc_b_for_comp))?]))).with_provide([TEMPLATE_SERVICE_NAME]))
+    .expect("mount realm B");
+  assert_eq!(fiber_b.settle().await, FiberSnapshot::Active);
+
+  let realm_b_dup_ctx = root_ctx.isolate::<TemplateService>(None);
+  let svc_b_dup_for_comp = Arc::clone(&svc_b);
+  let fiber_b_dup = realm_b_dup_ctx
+    .use_component(Component::new(move |c: Context| Ok(EffectOutput::children(vec![c.provide(Arc::clone(&svc_b_dup_for_comp))?]))).with_provide([TEMPLATE_SERVICE_NAME]))
+    .expect("mount duplicate realm B");
+  assert_eq!(fiber_b_dup.settle().await, FiberSnapshot::Active);
+
+  let fiber_inherit = root_ctx.use_component(Component::new(|_: Context| Ok(EffectOutput::children(vec![])))).expect("mount inheriting child");
+  assert_eq!(fiber_inherit.settle().await, FiberSnapshot::Active);
+
+  // Seed all three distinct caches with relative paths.
+  for svc in [&root_svc, &svc_a, &svc_b] {
+    svc.register_template("a.cordis", "<p>a1</p>").unwrap();
+    svc.register_template("b.cordis", "<p>b1</p>").unwrap();
+    svc.register_template("c.cordis", "<p>c1</p>").unwrap();
+  }
+
+  let loader = test_loader();
+  let hmr = WasmHmr::new(root_ctx.clone(), loader, HmrConfig { debounce: Duration::from_millis(120), max_wait: Duration::from_millis(400), ..Default::default() });
+  let fs = setup_local_fs();
+  let dir_url = url::Url::from_directory_path(dir.path()).unwrap();
+  let watcher = hmr.watch_dir(&fs, dir_url).unwrap();
+
+  // Only the two distinct non-root child caches (svc_a, svc_b) should be attached;
+  // fiber_b_dup (shared Arc) and fiber_inherit (root Arc) must be deduplicated.
+  let attached = hmr.attach_child_template_watchers(&watcher, [fiber_a, fiber_b, fiber_b_dup, fiber_inherit]);
+  assert_eq!(attached, 2, "expected exactly 2 distinct child TemplateService caches to attach");
+  wait_watcher_ready(&watcher).await;
+
+  let mut rx = hmr.subscribe();
+
+  // Rapidly edit 3 distinct templates within the 120ms debounce window.
+  std::fs::write(&page_a, "<p>a2</p>").unwrap();
+  std::fs::write(&page_b, "<p>b2</p>").unwrap();
+  std::fs::write(&page_c, "<p>c2</p>").unwrap();
+
+  let first_ev = tokio::time::timeout(Duration::from_secs(4), async {
+    loop {
+      let env = rx.recv().await.unwrap();
+      if matches!(env.event, ReloadEvent::FullReload { .. }) {
+        return env.event;
+      }
+    }
+  })
+  .await
+  .expect("receive coalesced FullReload");
+  assert!(matches!(first_ev, ReloadEvent::FullReload { .. }));
+
+  // Coalescing check: all 3 rapid template edits across 3 attached caches must NOT emit 9 reloads;
+  // drain any trailing events over 250ms and confirm at most 1 extra reload if OS split the burst.
+  let mut extra_reloads = 0usize;
+  while let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(250), rx.recv()).await {
+    if matches!(env.event, ReloadEvent::FullReload { .. }) {
+      extra_reloads += 1;
+    }
+  }
+  assert!(extra_reloads <= 1, "expected burst template edits across multi-realm caches to coalesce, saw {} extra FullReloads", extra_reloads);
+
+  // Every distinct cache (root + child realm A + child realm B) must have been invalidated.
+  for (label, svc) in [("root", &root_svc), ("realm_a", &svc_a), ("realm_b", &svc_b)] {
+    for tpl in ["a.cordis", "b.cordis", "c.cordis"] {
+      assert!(svc.get_by_path(tpl).is_none(), "expected {label} cache to invalidate {tpl}");
+    }
+  }
+
+  watcher.dispose();
+  hmr.dispose();
+}

@@ -857,8 +857,17 @@ mod watcher_impl {
       Self::attach_inner(watcher, cache, on_inv, false)
     }
     fn attach_inner(watcher: Arc<Watcher>, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>, owns_watcher: bool) -> Self {
-      let raw_root = normalize_path(&watcher.url().to_file_path().unwrap_or_else(|()| PathBuf::from(watcher.url().path())));
-      let canonical_root = std::fs::canonicalize(&raw_root).map(|p| normalize_path(&p)).unwrap_or_else(|_| raw_root.clone());
+      let (raw_root, canonical_root) = match watcher.url().to_file_path() {
+        Ok(p) => {
+          let raw = normalize_path(&p);
+          let canon = std::fs::canonicalize(&raw).map(|c| normalize_path(&c)).unwrap_or_else(|_| raw.clone());
+          (raw, canon)
+        }
+        Err(()) => {
+          let raw = normalize_path(&PathBuf::from(watcher.url().path()));
+          (raw.clone(), raw)
+        }
+      };
       let unsub = watcher.on_event(move |ev: WatchEvent| {
         let raw_path = ev.url.to_file_path().unwrap_or_else(|()| PathBuf::from(ev.url.path()));
         let path = normalize_path(&raw_path);
