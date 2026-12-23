@@ -4,8 +4,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cordis_fs::local::LocalFs;
-use cordis_fs::local::watcher::watch_path;
-use cordis_fs::{Fs, FsErrorCode, FsIntercept, FsPermissionSet, WatchEvent, WatchFilter, WatchOptions, Watcher};
+use cordis_fs::local::watcher::{classify_event_kind, watch_path};
+use cordis_fs::{Fs, FsErrorCode, FsIntercept, FsPermissionSet, WatchEvent, WatchEventKind, WatchFilter, WatchOptions, Watcher};
+use notify::event::{CreateKind, EventKind, ModifyKind, RemoveKind, RenameMode};
 use url::Url;
 
 use crate::common::{TempDir, unique_temp_path};
@@ -480,6 +481,108 @@ async fn watch_path_deleted_and_recreated_external_target_rewatches_cleanly() {
 
   std::fs::write(ext_target.join("v2.txt"), b"v2").unwrap();
   wait_for_event_suffix(&mut ev_rx, "/ext_link/v2.txt", Duration::from_secs(3)).await;
+
+  watcher.dispose();
+  dispose();
+}
+
+#[test]
+fn classify_event_kind_handles_generic_remove_and_rename_out_for_dirs_and_files() {
+  assert_eq!(classify_event_kind(&EventKind::Remove(RemoveKind::Any), false, false, true), Some(WatchEventKind::RemoveDir));
+  assert_eq!(classify_event_kind(&EventKind::Remove(RemoveKind::Any), false, false, false), Some(WatchEventKind::Remove));
+  assert_eq!(classify_event_kind(&EventKind::Remove(RemoveKind::Folder), false, false, false), Some(WatchEventKind::RemoveDir));
+  assert_eq!(classify_event_kind(&EventKind::Modify(ModifyKind::Name(RenameMode::From)), false, false, true), Some(WatchEventKind::RemoveDir));
+  assert_eq!(classify_event_kind(&EventKind::Modify(ModifyKind::Name(RenameMode::From)), false, false, false), Some(WatchEventKind::Modify));
+  assert_eq!(classify_event_kind(&EventKind::Modify(ModifyKind::Name(RenameMode::Any)), false, false, true), Some(WatchEventKind::RemoveDir));
+  assert_eq!(classify_event_kind(&EventKind::Modify(ModifyKind::Name(RenameMode::Any)), true, true, false), None);
+  assert_eq!(classify_event_kind(&EventKind::Create(CreateKind::Folder), true, true, false), Some(WatchEventKind::CreateDir));
+}
+
+#[tokio::test]
+async fn watch_path_moved_out_and_removed_dirs_emit_remove_dir_without_on_change() {
+  let root_dir = TempDir::new("watcher-pub-dir-move-remove-root");
+  let outside_dir = TempDir::new("watcher-pub-dir-move-remove-outside");
+  let root = root_dir.path();
+  let outside = outside_dir.path();
+
+  let pre_existing = root.join("pre_existing");
+  std::fs::create_dir(&pre_existing).unwrap();
+
+  let root_url = Url::from_directory_path(root).unwrap();
+  let watcher = Arc::new(Watcher::new(root_url, WatchOptions { filter: None, debounce_ms: Some(15) }));
+  let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<WatchEvent>();
+  let _ev_unsub = watcher.on_event(move |ev| {
+    let _ = ev_tx.send(ev);
+  });
+  let changes = Arc::new(Mutex::new(Vec::<Url>::new()));
+  let changes_cb = Arc::clone(&changes);
+  let (ch_tx, mut ch_rx) = tokio::sync::mpsc::unbounded_channel::<Url>();
+  let _ch_unsub = watcher.on_change(move |url| {
+    changes_cb.lock().unwrap().push(url.clone());
+    let _ = ch_tx.send(url);
+  });
+
+  let dispose = watch_path(Arc::clone(&watcher), root.to_path_buf()).unwrap();
+  assert!(watcher.is_ready());
+
+  // Move pre-existing directory out of the watched root.
+  std::fs::rename(&pre_existing, outside.join("pre_existing_moved")).unwrap();
+  let moved_ev = tokio::time::timeout(Duration::from_secs(3), async {
+    loop {
+      let ev = ev_rx.recv().await.expect("watch event channel closed");
+      if ev.url.as_str().ends_with("/pre_existing/") && ev.kind == WatchEventKind::RemoveDir {
+        return ev;
+      }
+    }
+  })
+  .await
+  .expect("timed out waiting for RemoveDir on moved-out directory");
+  assert_eq!(moved_ev.kind, WatchEventKind::RemoveDir);
+
+  // Create a directory while watching, then remove it.
+  let dynamic_dir = root.join("dynamic_dir");
+  std::fs::create_dir(&dynamic_dir).unwrap();
+  tokio::time::timeout(Duration::from_secs(3), async {
+    loop {
+      let ev = ev_rx.recv().await.expect("watch event channel closed");
+      if ev.url.as_str().ends_with("/dynamic_dir/") && ev.kind == WatchEventKind::CreateDir {
+        return;
+      }
+    }
+  })
+  .await
+  .expect("timed out waiting for CreateDir on dynamic directory");
+
+  std::fs::remove_dir(&dynamic_dir).unwrap();
+  let removed_ev = tokio::time::timeout(Duration::from_secs(3), async {
+    loop {
+      let ev = ev_rx.recv().await.expect("watch event channel closed");
+      if ev.url.as_str().ends_with("/dynamic_dir/") && ev.kind == WatchEventKind::RemoveDir {
+        return ev;
+      }
+    }
+  })
+  .await
+  .expect("timed out waiting for RemoveDir on removed directory");
+  assert_eq!(removed_ev.kind, WatchEventKind::RemoveDir);
+
+  // Regular file edits must still fire on_change.
+  std::fs::write(root.join("edited.txt"), b"hello").unwrap();
+  let file_change = tokio::time::timeout(Duration::from_secs(3), async {
+    loop {
+      let url = ch_rx.recv().await.expect("on_change channel closed");
+      if url.as_str().ends_with("/edited.txt") {
+        return url;
+      }
+    }
+  })
+  .await
+  .expect("timed out waiting for on_change on edited.txt");
+  assert!(file_change.as_str().ends_with("/edited.txt"));
+
+  let recorded = changes.lock().unwrap().clone();
+  assert!(!recorded.iter().any(|u| u.as_str().contains("pre_existing")), "on_change must not fire for moved-out directory: {recorded:?}");
+  assert!(!recorded.iter().any(|u| u.as_str().contains("dynamic_dir")), "on_change must not fire for removed directory: {recorded:?}");
 
   watcher.dispose();
   dispose();
