@@ -886,6 +886,17 @@ mod runtime {
 
   type EnvWatchHandle = (Arc<Watcher>, Box<dyn FnOnce() + Send>);
 
+  /// Read-only handle to a runtime's live reloaded environment map.
+  #[derive(Clone)]
+  pub struct LiveEnvReader(LiveEnvMap);
+
+  impl LiveEnvReader {
+    /// Returns the latest environment snapshot after startup and any `.env` reloads.
+    pub fn snapshot(&self) -> Arc<BTreeMap<String, String>> {
+      Arc::clone(&cordis_core::lock::read(&self.0))
+    }
+  }
+
   pub struct NativeRuntime {
     ctx: Context,
     include: Include,
@@ -918,6 +929,10 @@ mod runtime {
     pub fn env_reload(&self) -> &EnvReloadRegistry {
       &self.env_reload
     }
+    /// Returns a read-only handle for reading the latest reloaded environment snapshot.
+    pub fn live_env(&self) -> LiveEnvReader {
+      LiveEnvReader(Arc::clone(&self.bridges.live_env))
+    }
     pub fn ledger_out(&self) -> Option<&Path> {
       self.ledger_out.as_deref()
     }
@@ -946,12 +961,21 @@ mod runtime {
       Self::boot_with_env(config, logger, Some(&std::env::vars().collect())).await
     }
 
-    pub async fn boot_with_env(config: &WorkerConfig, logger: &Logger, explicit_env: Option<&BTreeMap<String, String>>) -> Result<Self, StartupError> {
-      Self::boot_with_env_and_trust_keys(config, logger, explicit_env, &[]).await
+    /// Boots a [`NativeRuntime`] with an optional base OS process environment map
+    /// (`base_process_env`) before `.env` layering. When `None`, reads `std::env::vars()`.
+    pub async fn boot_with_env(config: &WorkerConfig, logger: &Logger, base_process_env: Option<&BTreeMap<String, String>>) -> Result<Self, StartupError> {
+      Self::boot_with_env_and_trust_keys(config, logger, base_process_env, &[]).await
     }
 
+    /// Boots a [`NativeRuntime`] with additional ML-DSA-65 trust keys and an optional
+    /// base OS process environment map (`base_process_env`) representing the process
+    /// environment before `.env` layering.
+    ///
+    /// Pass `None` to read the real OS process environment (`std::env::vars()`).
+    /// Do not pass a pre-layered `.env` map here, or watch-mode `.env` edits and
+    /// deletions will be shadowed by `ProcessEnv` precedence.
     pub async fn boot_with_env_and_trust_keys(
-      config: &WorkerConfig, logger: &Logger, explicit_env: Option<&BTreeMap<String, String>>, extra_trust_keys: &[MlDsa65PublicKey],
+      config: &WorkerConfig, logger: &Logger, base_process_env: Option<&BTreeMap<String, String>>, extra_trust_keys: &[MlDsa65PublicKey],
     ) -> Result<Self, StartupError> {
       config.validate_plugins().map_err(StartupError::boot)?;
       let cwd = || std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -963,7 +987,7 @@ mod runtime {
         return Err(StartupError { kind: StartupErrorKind::MissingConfig { path } });
       }
       let cfg_dir = cfg_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(&base_dir);
-      let penv = explicit_env.cloned().unwrap_or_else(|| std::env::vars().collect());
+      let penv = base_process_env.cloned().unwrap_or_else(|| std::env::vars().collect());
       let cfg_str = cfg_path.to_string_lossy().into_owned();
       let env_map = Arc::new(load_cli_env_for_config_with_process_env(&cfg_str, &config.env, &penv).map_err(StartupError::boot)?.loaded.env.as_map().clone());
       let base_dir_canon = std::fs::canonicalize(&base_dir).unwrap_or_else(|_| base_dir.clone());
@@ -1192,10 +1216,15 @@ mod runtime {
     (handles, Some(task))
   }
 
-  pub async fn run_in_process_with_env(config: WorkerConfig, explicit_env: Option<&BTreeMap<String, String>>) -> Result<i32, StartupError> {
+  /// Runs a Cordis worker in-process until a shutdown signal is received.
+  ///
+  /// `base_process_env` represents the base OS process environment before `.env` layering.
+  /// Pass `None` to use the real OS process environment (`std::env::vars()`), allowing
+  /// watch-mode `.env` reloads to observe edits and deletions.
+  pub async fn run_in_process_with_env(config: WorkerConfig, base_process_env: Option<&BTreeMap<String, String>>) -> Result<i32, StartupError> {
     let mut signals = ShutdownSignals::new().map_err(StartupError::boot)?;
     let svc = build_logger(&config)?;
-    let rt = NativeRuntime::boot_with_env(&config, &svc.logger("cordis"), explicit_env).await?;
+    let rt = NativeRuntime::boot_with_env(&config, &svc.logger("cordis"), base_process_env).await?;
     let sig = signals.recv().await;
     rt.shutdown(Some(sig)).await;
     Ok(0)

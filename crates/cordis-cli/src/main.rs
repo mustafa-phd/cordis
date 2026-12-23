@@ -129,8 +129,7 @@ mod app {
         let env = load_env(&cp, &r.env);
         (r.config.mode, r.config.env) = (Some(env.mode.clone()), r.env.clone());
         if r.in_process {
-          let ex = (!env.disabled).then(|| env.loaded.env.as_map());
-          match run_async(run_in_process_with_env(r.config, ex)) {
+          match run_async(run_in_process_with_env(r.config, None)) {
             Ok(c) => exit_if(c),
             Err(e) => die("", format_startup_error("cordis error", &e, Some(&cp))),
           }
