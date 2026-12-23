@@ -1485,23 +1485,24 @@ async fn read_only_cache_directory_triggers_fallback_warning_and_strict_error() 
 
 #[cfg(unix)]
 #[test]
-fn parent_directory_symlink_cache_path_is_rejected() {
-  use std::os::unix::fs::{PermissionsExt, symlink};
+fn parent_directory_symlink_cache_path_succeeds() {
+  use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
   let parent = TempDir::new("parent-symlink");
-  let outside = parent.path().join("outside");
-  std::fs::create_dir(&outside).unwrap();
-  std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o700)).unwrap();
+  let real_parent = parent.path().join("real-parent");
+  std::fs::create_dir(&real_parent).unwrap();
+  std::fs::set_permissions(&real_parent, std::fs::Permissions::from_mode(0o700)).unwrap();
 
   let sym_parent = parent.path().join("sym-parent");
-  symlink(&outside, &sym_parent).unwrap();
+  symlink(&real_parent, &sym_parent).unwrap();
 
-  let nested_through_symlink = sym_parent.join("cache-sub");
-  let err = WasmPluginLoader::new(WasmResourceLimits { disk_cache: Some(WasmDiskCacheConfig::with_directory(&nested_through_symlink).fallback_to_memory(false)), ..WasmResourceLimits::default() })
-    .err()
-    .unwrap();
-  assert!(matches!(err, WasmHostError::Wasmtime(_)));
-  assert!(!outside.join("cache-sub").exists(), "cache directory must never be created through a symlinked parent");
+  let nested_through_symlink = sym_parent.join("nested").join("cache-sub");
+  let loader = WasmPluginLoader::new(WasmResourceLimits { disk_cache: Some(WasmDiskCacheConfig::with_directory(&nested_through_symlink).fallback_to_memory(false)), ..WasmResourceLimits::default() })
+    .expect("disk cache under symlinked parent ancestor must succeed");
+  assert!(loader.is_disk_cache_active());
+  let meta = std::fs::symlink_metadata(real_parent.join("nested").join("cache-sub")).unwrap();
+  assert!(meta.is_dir());
+  assert_eq!(meta.mode() & 0o777, 0o700);
 }
 
 #[tokio::test]

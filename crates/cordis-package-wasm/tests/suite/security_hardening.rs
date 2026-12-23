@@ -542,3 +542,144 @@ fn trust_store_load_from_path_enforces_file_size_symlink_and_dir_entry_bounds() 
     assert!(matches!(sym_err, WasmHostError::Io { .. }));
   }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn confined_module_root_allows_ancestor_symlinks_and_rejects_in_root_symlinks() {
+  use std::os::unix::fs::symlink;
+
+  let base = common::TempDir::new("confined-ancestor-sym");
+  let real_parent = base.join("real-ancestor");
+  let real_root = real_parent.join("workspace");
+  let real_sub = real_root.join("plugins");
+  std::fs::create_dir_all(&real_sub).unwrap();
+
+  let sym_parent = base.join("sym-ancestor");
+  symlink(&real_parent, &sym_parent).unwrap();
+  let sym_root = sym_parent.join("workspace");
+
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let wasm_bytes = common::build_static_plugin_wasm(b"ok", b"pong");
+
+  let plugin_wasm = real_sub.join("good.wasm");
+  let plugin_sig = WasmSignatureEnvelope::sidecar_path_for(&plugin_wasm);
+  std::fs::write(&plugin_wasm, &wasm_bytes).unwrap();
+  let good_env = WasmSignatureEnvelope::sign(kp.secret_key(), &wasm_bytes, Some("good".to_owned())).unwrap();
+  std::fs::write(&plugin_sig, good_env.to_postcard().unwrap()).unwrap();
+
+  let loader = WasmPluginLoader::with_defaults().unwrap().with_trusted_key(kp.public_key().clone()).with_module_root(&sym_root);
+
+  // 1. Loading .wasm + .wasm.sig through a symlinked ancestor above module_root succeeds (absolute & relative).
+  let sym_plugin_path = sym_root.join("plugins").join("good.wasm");
+  loader.compile_file_async(&sym_plugin_path).await.expect("absolute path through symlinked ancestor above module_root must succeed");
+  loader.compile_file_async("plugins/good.wasm").await.expect("relative path inside module_root under symlinked ancestor must succeed");
+
+  // 2. Symlinked .wasm inside module_root fails closed.
+  let sym_wasm = real_sub.join("link.wasm");
+  symlink(&plugin_wasm, &sym_wasm).unwrap();
+  let sym_wasm_env = WasmSignatureEnvelope::sign(kp.secret_key(), &wasm_bytes, Some("link".to_owned())).unwrap();
+  std::fs::write(WasmSignatureEnvelope::sidecar_path_for(&sym_wasm), sym_wasm_env.to_postcard().unwrap()).unwrap();
+  assert!(matches!(loader.compile_file_async(sym_root.join("plugins/link.wasm")).await, Err(WasmHostError::CapabilityDenied(_))), "symlinked .wasm inside module_root must fail closed");
+
+  // 3. Symlinked .wasm.sig inside module_root pointing to another valid .wasm.sig inside module_root fails closed.
+  let target_sig_wasm = real_sub.join("siglink.wasm");
+  std::fs::write(&target_sig_wasm, &wasm_bytes).unwrap();
+  let other_sig = real_sub.join("real-target.wasm.sig");
+  let siglink_env = WasmSignatureEnvelope::sign(kp.secret_key(), &wasm_bytes, Some("siglink".to_owned())).unwrap();
+  std::fs::write(&other_sig, siglink_env.to_postcard().unwrap()).unwrap();
+  symlink(&other_sig, WasmSignatureEnvelope::sidecar_path_for(&target_sig_wasm)).unwrap();
+  assert!(
+    matches!(loader.compile_file_async(sym_root.join("plugins/siglink.wasm")).await, Err(WasmHostError::CapabilityDenied(_))),
+    "symlinked .wasm.sig inside module_root must fail closed even when target is inside module_root"
+  );
+
+  // 4. Symlinked intermediate subdirectory inside module_root fails closed.
+  let sym_sub = real_root.join("sym-plugins");
+  symlink(&real_sub, &sym_sub).unwrap();
+  assert!(matches!(loader.compile_file_async(sym_root.join("sym-plugins/good.wasm")).await, Err(WasmHostError::CapabilityDenied(_))), "symlinked subdirectory inside module_root must fail closed");
+  assert!(
+    matches!(loader.compile_file_async("sym-plugins/good.wasm").await, Err(WasmHostError::CapabilityDenied(_))),
+    "relative path through symlinked subdirectory inside module_root must fail closed"
+  );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unconfined_loader_and_sidecar_manifest_allow_ancestor_symlinks_and_parent_segments_but_reject_leaf_symlinks() {
+  use cordis_package_wasm::{encode_postcard, load_wasm_sidecar_manifest};
+  use std::os::unix::fs::symlink;
+
+  let base = common::TempDir::new("unconfined-ancestor-sym");
+  let real_parent = base.join("real-parent");
+  let sibling_dir = real_parent.join("sibling");
+  std::fs::create_dir_all(&sibling_dir).unwrap();
+
+  let sym_parent = base.join("sym-parent");
+  symlink(&real_parent, &sym_parent).unwrap();
+
+  let wasm_bytes = common::build_static_plugin_wasm(b"ok", b"ok");
+  let real_wasm = real_parent.join("plugin.wasm");
+  std::fs::write(&real_wasm, &wasm_bytes).unwrap();
+
+  let manifest = WasmPluginManifest::new("sidecar-plugin");
+  let real_sidecar = real_parent.join("plugin.wasm.postcard");
+  std::fs::write(&real_sidecar, encode_postcard(&manifest).unwrap()).unwrap();
+
+  let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+
+  // Unconfined compile_file_async & load_wasm_sidecar_manifest succeed through symlinked ancestor and `..` parent segments.
+  let via_sym = sym_parent.join("plugin.wasm");
+  let via_parent_seg = sym_parent.join("sibling").join("..").join("plugin.wasm");
+  loader.compile_file_async(&via_sym).await.expect("unconfined compile_file_async through symlinked ancestor must succeed");
+  loader.compile_file_async(&via_parent_seg).await.expect("unconfined compile_file_async through ../ parent segment must succeed");
+
+  let (_, m1) = load_wasm_sidecar_manifest(&via_sym).expect("load_wasm_sidecar_manifest through symlinked ancestor must succeed").expect("sidecar present");
+  assert_eq!(m1.name, "sidecar-plugin");
+  let (_, m2) = load_wasm_sidecar_manifest(&via_parent_seg).expect("load_wasm_sidecar_manifest through ../ parent segment must succeed").expect("sidecar present");
+  assert_eq!(m2.name, "sidecar-plugin");
+
+  // Symlinked leaves must still fail closed.
+  let leaf_wasm_link = real_parent.join("leaf-link.wasm");
+  symlink(&real_wasm, &leaf_wasm_link).unwrap();
+  assert!(loader.compile_file_async(&leaf_wasm_link).await.is_err(), "unconfined compile_file_async must reject symlinked .wasm leaf");
+
+  let sidecar_target_wasm = real_parent.join("sym-sidecar.wasm");
+  std::fs::write(&sidecar_target_wasm, &wasm_bytes).unwrap();
+  symlink(&real_sidecar, real_parent.join("sym-sidecar.wasm.postcard")).unwrap();
+  assert!(load_wasm_sidecar_manifest(&sidecar_target_wasm).is_err(), "unconfined load_wasm_sidecar_manifest must reject symlinked sidecar leaf");
+}
+
+#[cfg(unix)]
+#[test]
+fn trust_store_load_from_path_allows_symlinked_ancestors_and_rejects_symlinked_keys() {
+  use std::os::unix::fs::symlink;
+
+  let base = common::TempDir::new("trust-ancestor-sym");
+  let real_parent = base.join("real-parent");
+  let trust_dir = real_parent.join("keys");
+  std::fs::create_dir_all(&trust_dir).unwrap();
+
+  let sym_parent = base.join("sym-parent");
+  symlink(&real_parent, &sym_parent).unwrap();
+
+  let kp = MlDsa65Keypair::from_seed(&[0x33u8; ML_DSA_65_SEED_LEN]);
+  let key_store = WasmTrustStore::new().with_key(kp.public_key().clone());
+  let key_bytes = key_store.to_postcard().unwrap();
+
+  let single_key = real_parent.join("trusted.trust.postcard");
+  std::fs::write(&single_key, &key_bytes).unwrap();
+  let dir_key = trust_dir.join("k1.trust.postcard");
+  std::fs::write(&dir_key, &key_bytes).unwrap();
+
+  // Single key file and key directory under symlinked ancestor both succeed.
+  let loaded_single = WasmTrustStore::load_from_path(&sym_parent.join("trusted.trust.postcard")).expect("single trust key under symlinked ancestor must load");
+  assert!(loaded_single.get(&kp.public_key().key_id()).is_some());
+
+  let loaded_dir = WasmTrustStore::load_from_path(&sym_parent.join("keys")).expect("trust key directory under symlinked ancestor must load");
+  assert!(loaded_dir.get(&kp.public_key().key_id()).is_some());
+
+  // Symlinked key file inside the trust directory fails closed.
+  symlink(&single_key, trust_dir.join("evil.trust.postcard")).unwrap();
+  let err = WasmTrustStore::load_from_path(&sym_parent.join("keys")).expect_err("symlinked key inside trust directory must fail");
+  assert!(matches!(err, WasmHostError::Io { .. }));
+}
