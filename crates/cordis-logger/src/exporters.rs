@@ -188,7 +188,6 @@ mod native {
       kind: LoggerType::Warn,
       level: LoggerLevel::Warn.as_u8(),
       args: vec![LogValue::String(format!("dropped {dropped} log records due to full queue"))],
-      fiber: None,
       bindings: Arc::new(BTreeMap::from([("dropped".to_owned(), LogValue::Uint(dropped))])),
     }
   }

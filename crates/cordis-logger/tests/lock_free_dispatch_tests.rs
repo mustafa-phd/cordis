@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 
@@ -73,14 +73,11 @@ fn concurrent_dispatch_and_dynamic_registry_updates_are_lock_free_and_consistent
     let svc = svc.clone();
     let barrier = Arc::clone(&barrier);
     handles.push(thread::spawn(move || {
-      let mut bindings = BTreeMap::new();
-      bindings.insert("secret".to_owned(), LogValue::from("top-secret"));
-      bindings.insert("tid".to_owned(), LogValue::from(tid));
-      let name = format!("svc:api:v{tid}");
+      let logger = svc.logger(format!("svc:api:v{tid}")).child([("secret".to_owned(), LogValue::from("top-secret")), ("tid".to_owned(), LogValue::from(tid))]);
       barrier.wait();
       for i in 0..per_thread {
-        svc.log_with_bindings(LoggerType::Info, LoggerLevel::Info.as_u8(), vec![LogValue::from("bindings-info"), LogValue::from(i)], &name, Some("fiber-a"), None, &bindings);
-        svc.log_with_bindings(LoggerType::Trace, LoggerLevel::Trace.as_u8(), vec![LogValue::from("bindings-trace"), LogValue::from(i)], &name, None, None, &bindings);
+        logger.info(vec![LogValue::from("bindings-info"), LogValue::from(i)]);
+        logger.trace(vec![LogValue::from("bindings-trace"), LogValue::from(i)]);
       }
     }));
   }
@@ -145,55 +142,57 @@ fn concurrent_dispatch_and_dynamic_registry_updates_are_lock_free_and_consistent
 }
 
 #[test]
-fn log_with_bindings_single_pass_disabled_zero_side_effects_and_redaction() {
+fn logger_bindings_disabled_zero_side_effects_and_redaction() {
   let svc = LoggerService::new();
   if let Some(cid) = svc.console_exporter_id() {
-    svc.remove_exporter(cid);
+    assert!(svc.remove_exporter(cid));
+    assert!(!svc.remove_exporter(cid));
   }
   let sink = Arc::new(RecordingExporter::new(ExporterConfig::new().with_default_level(LoggerLevel::Info.as_u8())));
   let sink_id = svc.register_exporter(Arc::clone(&sink) as Arc<dyn Exporter>);
+  assert!(!svc.remove_exporter(u64::MAX));
 
-  let mut caller_bindings = BTreeMap::new();
-  caller_bindings.insert("token".to_owned(), LogValue::from("raw-secret"));
-  caller_bindings.insert("req".to_owned(), LogValue::from(42u64));
+  let base_logger = svc.logger("app:core");
+  let bound_logger = base_logger.child([("token".to_owned(), LogValue::from("raw-secret")), ("req".to_owned(), LogValue::from(42u64))]);
 
   // Disabled level must not allocate sequence numbers or populate buffer/exporters.
-  svc.log_with_bindings(LoggerType::Debug, LoggerLevel::Debug.as_u8(), vec![LogValue::from("ignored")], "app:core", None, None, &caller_bindings);
-  svc.log_with_bindings(LoggerType::Error, LoggerLevel::Off.as_u8(), vec![LogValue::from("off-level")], "app:core", None, None, &caller_bindings);
+  bound_logger.debug(vec![LogValue::from("ignored")]);
+  bound_logger.log(LoggerType::Error, LoggerLevel::Off.as_u8(), vec![LogValue::from("off-level")]);
   assert_eq!(svc.sequence_number(), 0);
   assert!(svc.buffer_snapshot().is_empty());
   assert!(sink.snapshot().is_empty());
 
-  // Enabled log with redaction redacts in-place without mutating caller bindings.
+  // Enabled log with redaction redacts without mutating logger bindings.
   svc.set_redact_config(RedactConfig::new(["token"]).with_censor("***"));
-  svc.log_with_bindings(LoggerType::Info, LoggerLevel::Info.as_u8(), vec![LogValue::from("accepted")], "app:core", Some("f-1"), None, &caller_bindings);
-  assert_eq!(caller_bindings.get("token"), Some(&LogValue::from("raw-secret")));
+  bound_logger.info(vec![LogValue::from("accepted")]);
+  assert_eq!(bound_logger.bindings.get("token"), Some(&LogValue::from("raw-secret")));
 
   let recs = sink.snapshot();
   assert_eq!(recs.len(), 1);
   assert_eq!(recs[0].sn, 1);
-  assert_eq!(recs[0].fiber.as_deref(), Some("f-1"));
   assert_eq!(recs[0].bindings.get("token"), Some(&LogValue::from("***")));
   assert_eq!(recs[0].bindings.get("req"), Some(&LogValue::from(42u64)));
 
   // Empty bindings share the service empty_bindings Arc across calls.
-  let empty = BTreeMap::new();
-  svc.log_with_bindings(LoggerType::Info, LoggerLevel::Info.as_u8(), vec![LogValue::from("e1")], "app:core", None, None, &empty);
-  svc.log_with_bindings(LoggerType::Info, LoggerLevel::Info.as_u8(), vec![LogValue::from("e2")], "app:core", None, None, &empty);
+  base_logger.info(vec![LogValue::from("e1")]);
+  base_logger.info(vec![LogValue::from("e2")]);
   let recs = sink.snapshot();
   assert_eq!(recs.len(), 3);
   assert!(Arc::ptr_eq(&recs[1].bindings, &recs[2].bindings));
 
-  // No exporters + buffer enabled respects level_override; buffer disabled has zero side effects.
+  // No exporters + buffer enabled respects level override; buffer disabled has zero side effects.
   assert!(svc.remove_exporter(sink_id));
-  svc.log_with_bindings(LoggerType::Debug, LoggerLevel::Debug.as_u8(), vec![LogValue::from("buf-disabled")], "app:core", None, None, &empty);
+  assert!(!svc.remove_exporter(sink_id));
+  base_logger.debug(vec![LogValue::from("buf-disabled")]);
   assert_eq!(svc.sequence_number(), 3);
-  svc.log_with_bindings(LoggerType::Debug, LoggerLevel::Debug.as_u8(), vec![LogValue::from("buf-enabled")], "app:core", None, Some(LoggerLevel::Debug.as_u8()), &empty);
+  let mut debug_logger = svc.logger("app:core");
+  debug_logger.level = Some(LoggerLevel::Debug.as_u8());
+  debug_logger.debug(vec![LogValue::from("buf-enabled")]);
   assert_eq!(svc.sequence_number(), 4);
   assert_eq!(svc.buffer_snapshot().last().map(|m| m.sn), Some(4));
 
   svc.set_buffer_size(0);
-  svc.log_with_bindings(LoggerType::Error, LoggerLevel::Error.as_u8(), vec![LogValue::from("dropped-no-sink")], "app:core", None, None, &empty);
+  base_logger.error(vec![LogValue::from("dropped-no-sink")]);
   assert_eq!(svc.sequence_number(), 4);
 }
 
@@ -225,17 +224,17 @@ fn hierarchical_filter_and_default_only_exporter_resolution() {
   svc.register_exporter(Arc::clone(&exp_default_only) as Arc<dyn Exporter>);
   svc.register_exporter(Arc::clone(&exp_fallback) as Arc<dyn Exporter>);
 
-  let empty = BTreeMap::new();
+  let http_router = svc.logger("app:http:router");
   // "app:http:router" -> exp_hier=Debug, exp_default_only=Warn, exp_fallback=Info (via env "app=info")
-  svc.log_with_bindings(LoggerType::Debug, LoggerLevel::Debug.as_u8(), vec![LogValue::from("http-debug")], "app:http:router", None, None, &empty);
-  svc.log_with_bindings(LoggerType::Info, LoggerLevel::Info.as_u8(), vec![LogValue::from("http-info")], "app:http:router", None, None, &empty);
-  svc.log_with_bindings(LoggerType::Warn, LoggerLevel::Warn.as_u8(), vec![LogValue::from("http-warn")], "app:http:router", None, None, &empty);
+  http_router.debug(vec![LogValue::from("http-debug")]);
+  http_router.info(vec![LogValue::from("http-info")]);
+  http_router.warn(vec![LogValue::from("http-warn")]);
 
   // "app:http:health:live" -> exp_hier=Off, exp_default_only=Warn, exp_fallback=Info
-  svc.log_with_bindings(LoggerType::Error, LoggerLevel::Error.as_u8(), vec![LogValue::from("health-err")], "app:http:health:live", None, None, &empty);
+  svc.logger("app:http:health:live").error(vec![LogValue::from("health-err")]);
 
   // "other:sub" -> exp_hier=Error, exp_default_only=Warn, exp_fallback=Debug (via env "other=debug")
-  svc.log_with_bindings(LoggerType::Debug, LoggerLevel::Debug.as_u8(), vec![LogValue::from("other-debug")], "other:sub", None, None, &empty);
+  svc.logger("other:sub").debug(vec![LogValue::from("other-debug")]);
 
   let hier_recs = exp_hier.snapshot();
   let def_recs = exp_default_only.snapshot();
