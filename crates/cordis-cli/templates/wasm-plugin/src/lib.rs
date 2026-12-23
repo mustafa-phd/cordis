@@ -1,19 +1,17 @@
 #![forbid(unsafe_code)]
 
-//! Minimal WebAssembly Component Model Cordis plugin (`cordis:plugin@0.2.0`)
-//! using `cordis-package-sdk` (`CordisPluginV2`) and binary `postcard` event framing
+//! Minimal WebAssembly Component Model Cordis plugin (`cordis:plugin@1.0.0`)
+//! using `cordis-package-sdk` (`CordisPlugin`) and binary `postcard` byte-bus framing
 //! (zero JSON, zero `regex`).
 
-use cordis_package_sdk::v2::{self, CordisPluginV2};
-use cordis_package_sdk::export_plugin_v2;
+use cordis_package_sdk::{CordisPlugin, decode, emit, encode, export_plugin, on_dispose, provide};
 use serde::{Deserialize, Serialize};
 
 fn default_greeting() -> String {
     "Hello".to_string()
 }
 
-/// Typed plugin configuration decoded directly from `cordis:plugin@0.2.0`
-/// `config-entry` items during `lifecycle.init`.
+/// Typed plugin configuration decoded from `postcard` bytes during `guest.apply`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginConfig {
     #[serde(default = "default_greeting")]
@@ -55,23 +53,27 @@ pub fn handle_request_bytes(greeting: &str, input: &[u8]) -> Result<Vec<u8>, pos
     postcard::to_allocvec(&res)
 }
 
-/// Component Model plugin implementation for `cordis:plugin@0.2.0`.
+/// Component Model plugin implementation for `cordis:plugin@1.0.0`.
 pub struct Plugin;
 
-impl CordisPluginV2 for Plugin {
+impl CordisPlugin for Plugin {
     type Config = PluginConfig;
 
-    fn init(config: Self::Config) -> Result<Vec<u8>, String> {
+    fn apply(config: Self::Config) -> Result<(), String> {
         let greeting = config.greeting;
-        v2::on_reply("request", move |req: PluginRequest| {
-            Ok(handle_request(&greeting, &req))
-        })
-        .map_err(|err| err.to_string())?;
-        v2::on_dispose(|| {
-            let _ = v2::emit("lifecycle:disposed", &"{{project_name}}");
+        provide("{{project_name}}", move |method, payload| match method {
+            "request" => {
+                let req: PluginRequest = decode(payload).map_err(|err| err.to_string())?;
+                let reply = handle_request(&greeting, &req);
+                encode(&reply).map_err(|err| err.to_string())
+            }
+            other => Err(format!("unknown method: {other}")),
+        })?;
+        on_dispose(|| {
+            let _ = emit("lifecycle:disposed", &"{{project_name}}");
         });
-        Ok(Vec::new())
+        Ok(())
     }
 }
 
-export_plugin_v2!(Plugin);
+export_plugin!(Plugin);

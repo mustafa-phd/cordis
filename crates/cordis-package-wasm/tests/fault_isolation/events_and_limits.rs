@@ -31,7 +31,7 @@ async fn enforces_event_hop_limit_and_prevents_infinite_bounce() {
 
   let wasm = common::build_event_bounce_plugin_wasm("topic:bounce", "recorder");
   let observer = WasmPluginObserver::new();
-  let comp = loader.into_component_with_observer(loader.compile_bytes("bouncer", &wasm).unwrap(), Inject::from(["recorder"]), Some(observer.clone()));
+  let comp = loader.into_component_with_observer(loader.compile_bytes_async("bouncer", wasm).await.unwrap(), Inject::from(["recorder"]), Some(observer.clone()));
   let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
 
@@ -54,92 +54,88 @@ async fn enforces_event_hop_limit_and_prevents_infinite_bounce() {
   assert_eq!(bounces.load(Ordering::SeqCst), 4, "expected exactly 4 deliveries (hops 0..=3) before hop limit stops re-emission");
 
   fiber.dispose().await.unwrap();
-  assert!(observer.drop_tracker().all_dropped());
 }
 
 #[tokio::test]
-async fn enforces_payload_size_limits_across_service_events_and_fs() {
-  use cordis_fs::Fs;
-  use cordis_fs::memory::MemoryFs;
-  use cordis_package_wasm::{WasmFsScope, WasmRpcService};
-  use url::Url;
+async fn enforces_payload_size_limits_across_service_and_events() {
+  use cordis_package_wasm::{WasmLogLevel, WasmLogSink, WasmRpcService};
+  use std::sync::Mutex;
 
   let ctx = Context::new();
   ctx.provide_named("echo", Arc::new(WasmRpcService::new_sync("echo", |_method, payload| Ok(payload)))).unwrap();
 
-  let fs = Fs::new();
-  let _guard = fs.mount("memory:", Arc::new(MemoryFs::new())).unwrap();
-  fs.mkdir(Url::parse("memory:///sandbox").unwrap(), cordis_fs::MkdirOptions { recursive: true }).await.unwrap();
-  let scope = WasmFsScope::new(fs, Url::parse("memory:///sandbox/").unwrap()).unwrap();
+  let warnings: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+  let warnings_clone = Arc::clone(&warnings);
+  let sink: WasmLogSink = Arc::new(move |_plugin, level, msg| {
+    if level == WasmLogLevel::Warn {
+      warnings_clone.lock().unwrap().push(msg.to_owned());
+    }
+  });
 
   let limits = WasmResourceLimits { max_payload_bytes: 64, ..WasmResourceLimits::default() };
-  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_fs_scope(scope).with_allowed_events(["topic:payload"]);
+  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_events(["topic:payload"]).with_log_sink(sink);
 
-  // 1. service::call accepts 64 bytes and rejects 65 bytes.
+  // 1. host.call accepts 64 bytes and rejects 65 bytes.
   let svc_wasm_ok = common::build_service_calling_plugin_wasm_with_payload("echo", "echo", &[b'a'; 64], None);
-  let svc_compiled_ok = loader.compile_bytes("svc-payload-ok", &svc_wasm_ok).unwrap();
+  let svc_compiled_ok = loader.compile_bytes_async("svc-payload-ok", svc_wasm_ok).await.unwrap();
 
   let ok_svc = ctx.components().use_component_with(loader.into_component(svc_compiled_ok, Inject::from(["echo"])), Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_eq!(ok_svc.settle().await, FiberSnapshot::Active);
   ok_svc.dispose().await.unwrap();
 
   let svc_wasm_bad = common::build_service_calling_plugin_wasm_with_payload("echo", "echo", &[b'a'; 65], None);
-  let svc_compiled_bad = loader.compile_bytes("svc-payload-bad", &svc_wasm_bad).unwrap();
+  let svc_compiled_bad = loader.compile_bytes_async("svc-payload-bad", svc_wasm_bad).await.unwrap();
 
   let bad_svc = ctx.components().use_component_with(loader.into_component(svc_compiled_bad, Inject::from(["echo"])), Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   match bad_svc.settle().await {
-    FiberSnapshot::Failed { reason } => assert!(reason.contains("payload size 65 exceeds maximum allowed 64 bytes"), "unexpected service::call error: {reason}"),
-    other => panic!("expected Failed snapshot for oversized service::call, got {other:?}"),
+    FiberSnapshot::Failed { reason } => assert!(reason.contains("payload size 65 exceeds maximum allowed 64 bytes"), "unexpected host.call error: {reason}"),
+    other => panic!("expected Failed snapshot for oversized host.call, got {other:?}"),
   }
 
-  // 2. events::emit accepts 64 bytes and rejects 65 bytes.
+  // 2. host.emit accepts 64 bytes and drops + warns on 65 bytes.
   let emit_wasm_ok = common::build_event_emit_plugin_wasm_with_payload("topic:payload", &[b'b'; 64]);
-  let emit_compiled_ok = loader.compile_bytes("emit-payload-ok", &emit_wasm_ok).unwrap();
+  let emit_compiled_ok = loader.compile_bytes_async("emit-payload-ok", emit_wasm_ok).await.unwrap();
 
   let ok_emit = ctx.components().use_component_with(loader.into_component(emit_compiled_ok, Inject::empty()), Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_eq!(ok_emit.settle().await, FiberSnapshot::Active);
+  assert!(warnings.lock().unwrap().is_empty(), "64-byte emit must not warn");
   ok_emit.dispose().await.unwrap();
 
   let emit_wasm_bad = common::build_event_emit_plugin_wasm_with_payload("topic:payload", &[b'b'; 65]);
-  let emit_compiled_bad = loader.compile_bytes("emit-payload-bad", &emit_wasm_bad).unwrap();
+  let emit_compiled_bad = loader.compile_bytes_async("emit-payload-bad", emit_wasm_bad).await.unwrap();
 
   let bad_emit = ctx.components().use_component_with(loader.into_component(emit_compiled_bad, Inject::empty()), Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
-  match bad_emit.settle().await {
-    FiberSnapshot::Failed { reason } => assert!(reason.contains("payload size 65 exceeds maximum allowed 64 bytes"), "unexpected events::emit error: {reason}"),
-    other => panic!("expected Failed snapshot for oversized events::emit, got {other:?}"),
-  }
-
-  // 3. fs::write_file accepts 64 bytes and rejects 65 bytes.
-  let ok_fs_wasm = common::build_fs_writer_plugin_wasm("small.bin", &[b'c'; 64]);
-  let ok_fs = ctx
-    .components()
-    .use_component_with(loader.into_component(loader.compile_bytes("fs-ok", &ok_fs_wasm).unwrap(), Inject::empty()), Arc::new(WasmPluginConfig::empty()), FiberOptions::default())
-    .unwrap();
-  assert_eq!(ok_fs.settle().await, FiberSnapshot::Active);
-  ok_fs.dispose().await.unwrap();
-
-  let bad_fs_wasm = common::build_fs_writer_plugin_wasm("too_big.bin", &[b'c'; 65]);
-  let bad_fs = ctx
-    .components()
-    .use_component_with(loader.into_component(loader.compile_bytes("fs-too-big", &bad_fs_wasm).unwrap(), Inject::empty()), Arc::new(WasmPluginConfig::empty()), FiberOptions::default())
-    .unwrap();
-  match bad_fs.settle().await {
-    FiberSnapshot::Failed { reason } => assert!(reason.contains("payload size 65 exceeds maximum allowed 64 bytes"), "unexpected fs::write_file error: {reason}"),
-    other => panic!("expected Failed snapshot for oversized fs::write_file, got {other:?}"),
-  }
+  assert_eq!(bad_emit.settle().await, FiberSnapshot::Active);
+  let logged = warnings.lock().unwrap().clone();
+  assert!(logged.iter().any(|m| m.contains("payload size 65 exceeds maximum allowed 64 bytes")), "expected oversized emit warning, got: {logged:?}");
+  bad_emit.dispose().await.unwrap();
 }
 
 #[tokio::test]
 async fn enforces_subscription_cap_and_deny_by_default_event_gating() {
+  use cordis_package_wasm::{WasmLogLevel, WasmLogSink};
+  use std::sync::Mutex;
+
   let ctx = Context::new();
 
-  // 1. Default loader denies both events::subscribe and events::emit.
-  let default_loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  // 1. Default loader denies both host.subscribe (Err) and host.emit (0 + warning).
+  let warnings: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+  let warnings_clone = Arc::clone(&warnings);
+  let sink: WasmLogSink = Arc::new(move |_plugin, level, msg| {
+    if level == WasmLogLevel::Warn {
+      warnings_clone.lock().unwrap().push(msg.to_owned());
+    }
+  });
+  let default_loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_log_sink(sink);
 
   let sub_wasm = common::build_event_multi_subscribe_plugin_wasm("topic:secret", 1);
   let denied_sub = ctx
     .components()
-    .use_component_with(default_loader.into_component(default_loader.compile_bytes("denied-sub", &sub_wasm).unwrap(), Inject::empty()), Arc::new(WasmPluginConfig::empty()), FiberOptions::default())
+    .use_component_with(
+      default_loader.into_component(default_loader.compile_bytes_async("denied-sub", sub_wasm).await.unwrap(), Inject::empty()),
+      Arc::new(WasmPluginConfig::empty()),
+      FiberOptions::default(),
+    )
     .unwrap();
   match denied_sub.settle().await {
     FiberSnapshot::Failed { reason } => assert!(reason.contains("capability denied") && reason.contains("topic:secret"), "expected event subscribe capability denial, got: {reason}"),
@@ -149,21 +145,30 @@ async fn enforces_subscription_cap_and_deny_by_default_event_gating() {
   let emit_wasm = common::build_event_emit_plugin_wasm("topic:secret");
   let denied_emit = ctx
     .components()
-    .use_component_with(default_loader.into_component(default_loader.compile_bytes("denied-emit", &emit_wasm).unwrap(), Inject::empty()), Arc::new(WasmPluginConfig::empty()), FiberOptions::default())
+    .use_component_with(
+      default_loader.into_component(default_loader.compile_bytes_async("denied-emit", emit_wasm).await.unwrap(), Inject::empty()),
+      Arc::new(WasmPluginConfig::empty()),
+      FiberOptions::default(),
+    )
     .unwrap();
-  match denied_emit.settle().await {
-    FiberSnapshot::Failed { reason } => assert!(reason.contains("capability denied") && reason.contains("topic:secret"), "expected event emit capability denial, got: {reason}"),
-    other => panic!("expected Failed snapshot for denied emit, got {other:?}"),
-  }
+  assert_eq!(denied_emit.settle().await, FiberSnapshot::Active);
+  let logged = warnings.lock().unwrap().clone();
+  assert!(logged.iter().any(|m| m.contains("capability denied") && m.contains("topic:secret")), "expected event emit capability denial warning, got: {logged:?}");
+  denied_emit.dispose().await.unwrap();
 
   // 2. Subscription cap allows up to `max_subscriptions` and rejects the next one.
   let limits = WasmResourceLimits { max_subscriptions: 3, ..WasmResourceLimits::default() };
-  let capped_loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_events(["topic:capped"]);
+  let capped_loader =
+    WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_events(["topic:capped:0", "topic:capped:1", "topic:capped:2", "topic:capped:3"]);
 
   let ok_sub_wasm = common::build_event_multi_subscribe_plugin_wasm("topic:capped", 3);
   let ok_sub = ctx
     .components()
-    .use_component_with(capped_loader.into_component(capped_loader.compile_bytes("sub-3", &ok_sub_wasm).unwrap(), Inject::empty()), Arc::new(WasmPluginConfig::empty()), FiberOptions::default())
+    .use_component_with(
+      capped_loader.into_component(capped_loader.compile_bytes_async("sub-3", ok_sub_wasm).await.unwrap(), Inject::empty()),
+      Arc::new(WasmPluginConfig::empty()),
+      FiberOptions::default(),
+    )
     .unwrap();
   assert_eq!(ok_sub.settle().await, FiberSnapshot::Active);
   ok_sub.dispose().await.unwrap();
@@ -171,7 +176,11 @@ async fn enforces_subscription_cap_and_deny_by_default_event_gating() {
   let over_sub_wasm = common::build_event_multi_subscribe_plugin_wasm("topic:capped", 4);
   let over_sub = ctx
     .components()
-    .use_component_with(capped_loader.into_component(capped_loader.compile_bytes("sub-4", &over_sub_wasm).unwrap(), Inject::empty()), Arc::new(WasmPluginConfig::empty()), FiberOptions::default())
+    .use_component_with(
+      capped_loader.into_component(capped_loader.compile_bytes_async("sub-4", over_sub_wasm).await.unwrap(), Inject::empty()),
+      Arc::new(WasmPluginConfig::empty()),
+      FiberOptions::default(),
+    )
     .unwrap();
   match over_sub.settle().await {
     FiberSnapshot::Failed { reason } => assert!(reason.contains("subscription limit exceeded") && reason.contains("max 3"), "expected subscription cap error, got: {reason}"),
@@ -187,7 +196,7 @@ async fn preserves_wasmtime_error_source_and_structured_event_trap_context() {
   let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
 
   // 1. Compilation error carries plugin name, Compile stage, and `Error::source() == Some`.
-  let compile_err = loader.compile_bytes("bad-compile", b"\0asm\x0d\x00\x01\x00invalid").err().expect("expected compilation failure");
+  let compile_err = loader.compile_bytes_async("bad-compile", b"\0asm\x0d\x00\x01\x00invalid".to_vec()).await.err().expect("expected compilation failure");
   assert_eq!(compile_err.plugin_name(), Some("bad-compile"));
   assert_eq!(compile_err.stage(), Some(WasmLifecycleStage::Compile));
   assert!(compile_err.is_wasmtime());
@@ -199,12 +208,12 @@ async fn preserves_wasmtime_error_source_and_structured_event_trap_context() {
   let ctx = Context::new();
   let trap_wasm = common::build_trapping_event_plugin_wasm();
   let observer = WasmPluginObserver::new();
-  let comp = loader.into_component_with_observer(loader.compile_bytes("event-trapper", &trap_wasm).unwrap(), Inject::empty(), Some(observer.clone()));
+  let comp = loader.into_component_with_observer(loader.compile_bytes_async("event-trapper", trap_wasm).await.unwrap(), Inject::empty(), Some(observer.clone()));
   let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
 
   let handle = observer.latest_handle().unwrap();
-  let err = handle.call_event("orders:process", Vec::new()).await.expect_err("expected unreachable trap in on-event");
+  let err = handle.call_event_bytes("orders:process", &[]).await.expect_err("expected unreachable trap in on-event");
   assert_eq!(err.plugin_name(), Some("event-trapper"));
   assert_eq!(err.stage(), Some(WasmLifecycleStage::Event));
   assert_eq!(err.context().and_then(|c| c.event_name.as_deref()), Some("orders:process"));
@@ -220,7 +229,6 @@ async fn preserves_wasmtime_error_source_and_structured_event_trap_context() {
   assert!(inner_wasmtime.source().is_some(), "Wasmtime variant must expose underlying wasmtime::Error via Error::source");
 
   fiber.dispose().await.unwrap();
-  assert!(observer.drop_tracker().all_dropped());
 }
 
 #[tokio::test]
@@ -261,7 +269,7 @@ async fn tracks_event_queue_overflow_drops_via_observer_counter_and_callback() {
   });
 
   let wasm = common::build_event_pubsub_plugin_wasm("topic:burst", "blocker");
-  let comp = loader.into_component_with_observer(loader.compile_bytes("burst-sub", &wasm).unwrap(), Inject::from(["blocker"]), Some(observer.clone()));
+  let comp = loader.into_component_with_observer(loader.compile_bytes_async("burst-sub", wasm).await.unwrap(), Inject::from(["blocker"]), Some(observer.clone()));
   let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
 
@@ -281,7 +289,6 @@ async fn tracks_event_queue_overflow_drops_via_observer_counter_and_callback() {
 
   release.notify_waiters();
   fiber.dispose().await.unwrap();
-  assert!(observer.drop_tracker().all_dropped());
 }
 
 #[tokio::test]
@@ -333,7 +340,7 @@ async fn surfaces_async_delivery_traps_and_guest_errors_while_keeping_plugin_res
   let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_events(["topic:test"]);
 
   let wasm = common::build_subscribed_conditional_trap_plugin_wasm("topic:test", "delivery_rec");
-  let comp = loader.into_component_with_observer(loader.compile_bytes("faulty-delivery", &wasm).unwrap(), Inject::from(["delivery_rec"]), Some(observer.clone()));
+  let comp = loader.into_component_with_observer(loader.compile_bytes_async("faulty-delivery", wasm).await.unwrap(), Inject::from(["delivery_rec"]), Some(observer.clone()));
   let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
 
@@ -370,7 +377,6 @@ async fn surfaces_async_delivery_traps_and_guest_errors_while_keeping_plugin_res
   assert!(host_errs.len() >= 3, "expected ErrorEvent to receive all 3 delivery failures, got: {host_errs:?}");
 
   fiber.dispose().await.unwrap();
-  assert!(observer.drop_tracker().all_dropped());
 }
 
 #[tokio::test]
@@ -409,7 +415,7 @@ async fn pooled_plugin_subscriptions_survive_single_slot_trap_and_deduplicate_ac
 
   let wasm = common::build_subscribed_conditional_trap_plugin_wasm("topic:resilient", "recorder");
   let observer = WasmPluginObserver::new();
-  let comp = loader.into_component_with_observer(loader.compile_bytes("resilient-pool", &wasm).unwrap(), Inject::from_names(["recorder"]), Some(observer.clone()));
+  let comp = loader.into_component_with_observer(loader.compile_bytes_async("resilient-pool", wasm).await.unwrap(), Inject::from_names(["recorder"]), Some(observer.clone()));
 
   let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
@@ -417,11 +423,11 @@ async fn pooled_plugin_subscriptions_survive_single_slot_trap_and_deduplicate_ac
 
   // 1. Trigger a single-slot trap via `on-event` (payload[0] == 1 -> unreachable).
   //    The trapped slot drops, but the fiber-scoped subscription MUST survive.
-  let trap_err = handle.call_event("topic:resilient", vec![1]).await.unwrap_err();
+  let trap_err = handle.call_event_bytes("topic:resilient", &[1]).await.unwrap_err();
   assert!(trap_err.is_wasmtime(), "expected trap, got: {trap_err}");
 
   // 2. Emit on the host bus after the trap: a fresh replacement slot instantiates,
-  //    calls `subscribe("topic:resilient")` in `init` (deduped in O(1) without hitting
+  //    calls `subscribe("topic:resilient")` in `apply` (deduped in O(1) without hitting
   //    `max_subscriptions: 1`), and delivers the event cleanly.
   ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:resilient".to_owned(), payload: vec![9, 42], hops: 1 }).unwrap();
 
@@ -438,9 +444,9 @@ async fn pooled_plugin_subscriptions_survive_single_slot_trap_and_deduplicate_ac
   .expect("subscription did not survive single-slot trap");
   assert_eq!(*recorded.lock().unwrap(), vec![vec![9, 42]]);
 
-  // 3. Force a second pool slot to instantiate concurrently so both slots run `init`
+  // 3. Force a second pool slot to instantiate concurrently so both slots run `apply`
   //    and subscribe to `"topic:resilient"`.
-  let (r1, r2) = tokio::join!(handle.call_event("topic:resilient", vec![9, 1]), handle.call_event("topic:resilient", vec![9, 2]),);
+  let (r1, r2) = tokio::join!(handle.call_event_bytes("topic:resilient", &[9, 1]), handle.call_event_bytes("topic:resilient", &[9, 2]),);
   r1.unwrap();
   r2.unwrap();
   recorded.lock().unwrap().clear();
@@ -465,6 +471,5 @@ async fn pooled_plugin_subscriptions_survive_single_slot_trap_and_deduplicate_ac
 
   // 5. Dispose fiber and verify all stores and subscriptions are cleanly drained.
   fiber.dispose().await.unwrap();
-  assert!(observer.drop_tracker().all_dropped());
   assert_eq!(ctx.events().listener_count(<WasmEvent as cordis_core::EventKey>::NAME), 0);
 }

@@ -4,6 +4,8 @@
 //! implemented in `crates/cordis-package-wasm/src/abi.rs` and `bridges.rs`.
 //! For typed runtime host calls on `cordis:plugin@0.2.0`, use [`crate::v2`].
 
+/// Canonical host RPC service name for sandboxed virtual filesystem operations.
+pub const SERVICE_FS: &str = "fs";
 /// Canonical host RPC service name for outbound HTTP requests.
 pub const SERVICE_HTTP: &str = "http";
 /// Canonical host RPC service name for scoped timers.

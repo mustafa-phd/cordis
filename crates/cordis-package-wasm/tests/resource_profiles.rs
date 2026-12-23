@@ -10,8 +10,8 @@ use cordis_package_wasm::{
   encode_postcard, manifest_signing_payload,
 };
 
-/// Builds a Component Model `.wasm` binary whose `init` runs a bounded loop of `init_iters`
-/// iterations (consuming ~6*N fuel) and whose `on-event` runs an infinite loop.
+/// Builds a `cordis:plugin@1.0.0` component whose `apply` runs a bounded loop of `init_iters`
+/// iterations and whose `on-event` runs an infinite loop.
 fn build_heavy_init_and_looping_event_wasm(init_iters: u32) -> Vec<u8> {
   let wat = format!(
     r#"
@@ -25,52 +25,37 @@ fn build_heavy_init_and_looping_event_wasm(init_iters: u32) -> Vec<u8> {
       (global.set $bump (i32.add (local.get $ptr) (local.get 3)))
       (local.get $ptr)
     )
-    (func (export "init") (param i32 i32) (result i32)
+    (func (export "apply") (param i32 i32) (result i32)
       (local $i i32)
       (local.set $i (i32.const {init_iters}))
       (loop $work
         (local.set $i (i32.sub (local.get $i) (i32.const 1)))
         (br_if $work (i32.gt_u (local.get $i) (i32.const 0)))
       )
-      ;; Return Ok(empty list): tag=0, ptr=0, len=0 at offset 256
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (loop $spin (br $spin))
+      (i32.const 256)
+    )
+    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
       (i32.store (i32.const 256) (i32.const 0))
       (i32.store (i32.const 260) (i32.const 0))
       (i32.store (i32.const 264) (i32.const 0))
       (i32.const 256)
     )
-    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
-      (loop $spin
-        (br $spin)
-      )
-      (i32.const 256)
-    )
-    (func (export "dispose") (result i32)
-      (i32.store (i32.const 256) (i32.const 0))
-      (i32.const 256)
-    )
+    (func (export "dispose"))
   )
   (core instance $impl_inst (instantiate $impl_mod))
   (alias core export $impl_inst "memory" (core memory $memory))
   (alias core export $impl_inst "realloc" (core func $realloc))
-  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
-    (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
-  )
-  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
-    (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
-  )
-  (func $lifted_dispose (result (result (error string)))
-    (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
-  )
-  (instance $lifecycle_inst
-    (export "init" (func $lifted_init))
-    (export "on-event" (func $lifted_on_event))
-    (export "dispose" (func $lifted_dispose))
-  )
-  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
+  {}
 )
-"#
+"#,
+    common::GUEST_LIFTS_AND_EXPORT_WAT
   );
-  common::parse_v2_component_wat(&wat)
+  wat::parse_str(&wat).expect("heavy init WAT")
 }
 
 #[test]
@@ -142,11 +127,9 @@ fn loader_with_profile_initializes_all_presets_including_polyglot_stack_and_pool
 async fn separate_init_fuel_funds_heavy_init_while_on_event_enforces_initial_fuel() {
   let wasm = build_heavy_init_and_looping_event_wasm(20_000);
 
-  // 1. With a generous init_fuel and tight per-call initial_fuel, heavy init succeeds
-  //    while on-event traps with OutOfFuel using the tighter initial_fuel budget.
   let limits = WasmResourceLimits { init_fuel: Some(500_000), initial_fuel: Some(5_000), epoch_deadline: None, epoch_tick_interval: None, ..WasmResourceLimits::default() };
   let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
-  let compiled = loader.compile_bytes("heavy-init", &wasm).unwrap();
+  let compiled = loader.compile_bytes_async("heavy-init", wasm.clone()).await.unwrap();
   let observer = WasmPluginObserver::new();
   let comp = loader.into_component_with_observer(compiled, Inject::empty(), Some(observer.clone()));
 
@@ -155,20 +138,17 @@ async fn separate_init_fuel_funds_heavy_init_while_on_event_enforces_initial_fue
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
 
   let handle = observer.latest_handle().expect("active plugin must expose WasmPluginHandle");
-  let event_err = handle.call_event("ping", Vec::new()).await.expect_err("infinite loop in on-event must trap with OutOfFuel");
+  let event_err = handle.call_event_bytes("ping", &[]).await.expect_err("infinite loop in on-event must trap with OutOfFuel");
   assert_eq!(event_err.trap_kind(), Some(&WasmTrapKind::OutOfFuel { budget: Some(5_000) }), "expected OutOfFuel with initial_fuel budget 5_000, got: {event_err}");
   fiber.dispose().await.unwrap();
 
-  // 2. When init_fuel is None, instantiate_and_init falls back to initial_fuel, so the same
-  //    heavy init traps with OutOfFuel under initial_fuel: Some(5_000).
   let fallback_limits = WasmResourceLimits { init_fuel: None, initial_fuel: Some(5_000), epoch_deadline: None, epoch_tick_interval: None, ..WasmResourceLimits::default() };
   let fallback_loader = WasmPluginLoader::new(fallback_limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
-  let compiled_fallback = fallback_loader.compile_bytes("heavy-init-fallback", &wasm).unwrap();
+  let compiled_fallback = fallback_loader.compile_bytes_async("heavy-init-fallback", wasm).await.unwrap();
   let fallback_comp = fallback_loader.into_component(compiled_fallback, Inject::empty());
   let fallback_ctx = Context::new();
   let fallback_fiber = fallback_ctx.components().use_component_with(fallback_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
-  let snapshot = fallback_fiber.settle().await;
-  match snapshot {
+  match fallback_fiber.settle().await {
     FiberSnapshot::Failed { reason } => {
       assert!(reason.contains("out of fuel") && reason.contains("5000"), "expected init fallback OutOfFuel with budget 5000, got: {reason}");
     }
@@ -181,7 +161,6 @@ fn manifest_profile_and_init_fuel_clamp_downward_and_affect_signing_payload() {
   let minimal_host = WasmPluginLoader::with_profile(WasmResourceProfile::Minimal).unwrap();
   let polyglot_host = WasmPluginLoader::with_profile(WasmResourceProfile::Polyglot).unwrap();
 
-  // Requesting Polyglot + higher init_fuel on a Minimal host clamps downward to Minimal without error.
   let mut high_manifest = WasmPluginManifest::new("greedy-plugin").with_profile(WasmResourceProfile::Polyglot);
   high_manifest.limits = Some(WasmManifestLimits { max_memory_bytes: Some(512 * 1024 * 1024), init_fuel: Some(900_000_000), initial_fuel: Some(100_000_000), ..WasmManifestLimits::default() });
   let clamped = minimal_host.resolve_manifest_limits(&high_manifest).unwrap();
@@ -191,8 +170,6 @@ fn manifest_profile_and_init_fuel_clamp_downward_and_affect_signing_payload() {
   assert_eq!(clamped.max_table_elements, 10_000);
   assert_eq!(clamped.max_instances, 10);
 
-  // On a Polyglot host, requesting Minimal lowers the baseline to Minimal, and explicit
-  // overrides can tighten further or raise up to the Polyglot host ceiling.
   let mut lower_manifest = WasmPluginManifest::new("modest-plugin").with_profile(WasmResourceProfile::Minimal);
   lower_manifest.limits = Some(WasmManifestLimits { init_fuel: Some(2_000_000), ..WasmManifestLimits::default() });
   let resolved_lower = polyglot_host.resolve_manifest_limits(&lower_manifest).unwrap();
@@ -208,11 +185,9 @@ fn manifest_profile_and_init_fuel_clamp_downward_and_affect_signing_payload() {
   assert_eq!(resolved_standard_plus.init_fuel, Some(500_000_000));
   assert_eq!(resolved_standard_plus.initial_fuel, Some(10_000_000));
 
-  // Zero init_fuel is rejected during validation.
   let zero_limits = WasmManifestLimits { init_fuel: Some(0), ..WasmManifestLimits::default() };
   assert!(zero_limits.validate().is_err());
 
-  // Postcard round-trip and signing payload coverage.
   let encoded = encode_postcard(&high_manifest).unwrap();
   let decoded: WasmPluginManifest = decode_postcard(&encoded).unwrap();
   assert_eq!(decoded, high_manifest);
@@ -231,8 +206,6 @@ fn manifest_profile_and_init_fuel_clamp_downward_and_affect_signing_payload() {
 
 #[test]
 fn clamp_to_uses_effective_init_fuel_for_host_fallback_and_tighter_manifest() {
-  // 1. Host with init_fuel: None and initial_fuel: Some(5_000_000) must clamp both
-  //    profile: polyglot and an explicit limits.init_fuel override down to Some(5_000_000).
   let host_fallback_limits = WasmResourceLimits { init_fuel: None, initial_fuel: Some(5_000_000), ..WasmResourceLimits::default() };
   let host_loader = WasmPluginLoader::new(host_fallback_limits.clone()).unwrap();
 
@@ -249,15 +222,11 @@ fn clamp_to_uses_effective_init_fuel_for_host_fallback_and_tighter_manifest() {
   assert_eq!(clamped_override.effective_init_fuel(), Some(5_000_000));
   assert_eq!(clamped_override.initial_fuel, Some(5_000_000));
 
-  // When manifest leaves both init_fuel and initial_fuel as None, clamping against the host
-  // fallback ceiling yields Some(5_000_000).
   let unbounded_manifest = WasmResourceLimits { init_fuel: None, initial_fuel: None, ..WasmResourceLimits::default() };
   let clamped_unbounded = unbounded_manifest.clamp_to(&host_fallback_limits);
   assert_eq!(clamped_unbounded.init_fuel, Some(5_000_000));
   assert_eq!(clamped_unbounded.effective_init_fuel(), Some(5_000_000));
 
-  // 2. Manifest with init_fuel: None and tighter initial_fuel: Some(5_000_000) must stay at
-  //    Some(5_000_000) under a host with init_fuel: Some(10_000_000), rather than inflating.
   let tighter_manifest_limits = WasmResourceLimits { init_fuel: None, initial_fuel: Some(5_000_000), ..WasmResourceLimits::default() };
   let host_explicit_limits = WasmResourceLimits { init_fuel: Some(10_000_000), ..WasmResourceLimits::default() };
   let clamped_tighter = tighter_manifest_limits.clamp_to(&host_explicit_limits);
@@ -265,7 +234,6 @@ fn clamp_to_uses_effective_init_fuel_for_host_fallback_and_tighter_manifest() {
   assert_eq!(clamped_tighter.effective_init_fuel(), Some(5_000_000));
   assert_eq!(clamped_tighter.initial_fuel, Some(5_000_000));
 
-  // 3. When both host and manifest leave init_fuel and initial_fuel as None, init_fuel stays None.
   let unbounded_host = WasmResourceLimits { init_fuel: None, initial_fuel: None, ..WasmResourceLimits::default() };
   let clamped_both_none = unbounded_manifest.clamp_to(&unbounded_host);
   assert_eq!(clamped_both_none.init_fuel, None);
@@ -278,9 +246,8 @@ async fn heavy_init_component_traps_on_clamped_host_fallback_init_fuel() {
   let host_limits = WasmResourceLimits { init_fuel: None, initial_fuel: Some(5_000), epoch_deadline: None, epoch_tick_interval: None, ..WasmResourceLimits::default() };
   let loader = WasmPluginLoader::new(host_limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
 
-  // Case A: Manifest requests Polyglot profile (500M init_fuel) on a host capped via initial_fuel fallback.
   let polyglot_manifest = WasmPluginManifest::new("heavy-init-polyglot-attempt").with_profile(WasmResourceProfile::Polyglot);
-  let compiled_polyglot = loader.compile_bytes("heavy-init-polyglot-attempt", &wasm).unwrap();
+  let compiled_polyglot = loader.compile_bytes_async("heavy-init-polyglot-attempt", wasm.clone()).await.unwrap();
   let comp_polyglot = loader.into_component_with_manifest(compiled_polyglot, &polyglot_manifest, None).unwrap();
   let ctx_polyglot = Context::new();
   let fiber_polyglot = ctx_polyglot.components().use_component_with(comp_polyglot, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
@@ -291,10 +258,9 @@ async fn heavy_init_component_traps_on_clamped_host_fallback_init_fuel() {
     other => panic!("expected Failed snapshot for Polyglot manifest, got: {other:?}"),
   }
 
-  // Case B: Manifest requests explicit limits.init_fuel exceeding the host's initial_fuel fallback.
   let mut override_manifest = WasmPluginManifest::new("heavy-init-override-attempt");
   override_manifest.limits = Some(WasmManifestLimits { init_fuel: Some(500_000), ..WasmManifestLimits::default() });
-  let compiled_override = loader.compile_bytes("heavy-init-override-attempt", &wasm).unwrap();
+  let compiled_override = loader.compile_bytes_async("heavy-init-override-attempt", wasm).await.unwrap();
   let comp_override = loader.into_component_with_manifest(compiled_override, &override_manifest, None).unwrap();
   let ctx_override = Context::new();
   let fiber_override = ctx_override.components().use_component_with(comp_override, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
@@ -306,93 +272,71 @@ async fn heavy_init_component_traps_on_clamped_host_fallback_init_fuel() {
   }
 }
 
-/// Builds a valid `cordis:plugin@0.2.0` component whose `on-event` executes
-/// `table.grow $tbl (ref.null func) delta`, where `delta` is passed as a
-/// little-endian `u32` in the first 4 bytes of the event payload.
 fn build_table_grow_plugin_wasm() -> Vec<u8> {
-  let wat = r#"
+  let wat = format!(
+    r#"
 (component
   (core module $impl
     (memory (export "memory") 1)
     (table $tbl 1 funcref)
-    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
-      (i32.const 4096)
-    )
-    (func (export "init") (param i32 i32) (result i32)
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 4096))
+    (func (export "apply") (param i32 i32) (result i32)
       (i32.store (i32.const 256) (i32.const 0))
-      (i32.store (i32.const 260) (i32.const 0))
-      (i32.store (i32.const 264) (i32.const 0))
       (i32.const 256)
     )
     (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-call") (param i32 i32 i32 i32) (param $payload_ptr i32) (param $payload_len i32) (result i32)
       (local $delta i32)
       (local $prev i32)
-      (local.set $delta (i32.load (local.get 2)))
+      (local.set $delta (i32.load (local.get $payload_ptr)))
       (local.set $prev (table.grow $tbl (ref.null func) (local.get $delta)))
-      ;; Store previous table size (or -1 on non-trapping failure) as 4-byte return payload.
       (i32.store (i32.const 512) (local.get $prev))
       (i32.store (i32.const 256) (i32.const 0))
       (i32.store (i32.const 260) (i32.const 512))
       (i32.store (i32.const 264) (i32.const 4))
       (i32.const 256)
     )
-    (func (export "dispose") (result i32)
-      (i32.store (i32.const 256) (i32.const 0))
-      (i32.const 256)
-    )
+    (func (export "dispose"))
   )
   (core instance $impl_inst (instantiate $impl))
   (alias core export $impl_inst "memory" (core memory $memory))
   (alias core export $impl_inst "realloc" (core func $realloc))
-  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
-    (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
-  )
-  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
-    (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
-  )
-  (func $lifted_dispose (result (result (error string)))
-    (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
-  )
-  (instance $lifecycle_inst
-    (export "init" (func $lifted_init))
-    (export "on-event" (func $lifted_on_event))
-    (export "dispose" (func $lifted_dispose))
-  )
-  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
+  {}
 )
-"#;
-  common::parse_v2_component_wat(wat)
+"#,
+    common::GUEST_LIFTS_AND_EXPORT_WAT
+  );
+  wat::parse_str(&wat).expect("table grow WAT")
 }
 
-/// Builds a valid `cordis:plugin@0.2.0` component that instantiates 4 core
-/// module instances during component instantiation.
 fn build_multi_core_instance_plugin_wasm() -> Vec<u8> {
-  let wat = r#"
+  let wat = format!(
+    r#"
 (component
   (core module $helper
     (func (export "ping") (result i32) (i32.const 7))
   )
   (core module $impl
     (memory (export "memory") 1)
-    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
-      (i32.const 4096)
-    )
-    (func (export "init") (param i32 i32) (result i32)
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 4096))
+    (func (export "apply") (param i32 i32) (result i32)
       (i32.store (i32.const 256) (i32.const 0))
-      (i32.store (i32.const 260) (i32.const 0))
-      (i32.store (i32.const 264) (i32.const 0))
       (i32.const 256)
     )
     (func (export "on-event") (param i32 i32 i32 i32) (result i32)
       (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
       (i32.store (i32.const 260) (i32.const 0))
       (i32.store (i32.const 264) (i32.const 0))
       (i32.const 256)
     )
-    (func (export "dispose") (result i32)
-      (i32.store (i32.const 256) (i32.const 0))
-      (i32.const 256)
-    )
+    (func (export "dispose"))
   )
   (core instance $h1 (instantiate $helper))
   (core instance $h2 (instantiate $helper))
@@ -400,24 +344,12 @@ fn build_multi_core_instance_plugin_wasm() -> Vec<u8> {
   (core instance $impl_inst (instantiate $impl))
   (alias core export $impl_inst "memory" (core memory $memory))
   (alias core export $impl_inst "realloc" (core func $realloc))
-  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
-    (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
-  )
-  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
-    (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
-  )
-  (func $lifted_dispose (result (result (error string)))
-    (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
-  )
-  (instance $lifecycle_inst
-    (export "init" (func $lifted_init))
-    (export "on-event" (func $lifted_on_event))
-    (export "dispose" (func $lifted_dispose))
-  )
-  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
+  {}
 )
-"#;
-  common::parse_v2_component_wat(wat)
+"#,
+    common::GUEST_LIFTS_AND_EXPORT_WAT
+  );
+  wat::parse_str(&wat).expect("multi core instance WAT")
 }
 
 #[tokio::test]
@@ -427,7 +359,7 @@ async fn wasmtime_runtime_enforces_max_table_elements_on_table_grow() {
   for enable_pooling_allocator in [true, false] {
     let limits = WasmResourceLimits { max_table_elements: 16, enable_pooling_allocator, ..WasmResourceLimits::default() };
     let loader = WasmPluginLoader::new(limits).expect("create loader").with_trust_policy(WasmTrustPolicy::AllowUnsigned);
-    let compiled = loader.compile_bytes("table-grow-plugin", &wasm).expect("compile table-grow component");
+    let compiled = loader.compile_bytes_async("table-grow-plugin", wasm.clone()).await.expect("compile table-grow component");
     let observer = WasmPluginObserver::new();
     let comp = loader.into_component_with_observer(compiled, Inject::empty(), Some(observer.clone()));
 
@@ -436,12 +368,10 @@ async fn wasmtime_runtime_enforces_max_table_elements_on_table_grow() {
     assert_eq!(fiber.settle().await, FiberSnapshot::Active);
     let handle = observer.latest_handle().expect("plugin handle");
 
-    // Growing from 1 -> 5 elements stays within max_table_elements (16).
-    let ok_out = handle.call_event("grow", 4u32.to_le_bytes().to_vec()).await.expect("table.grow within max_table_elements must succeed");
+    let ok_out = handle.call_service_bytes("tbl", "grow", &4u32.to_le_bytes()).await.expect("table.grow within max_table_elements must succeed");
     assert_eq!(i32::from_le_bytes(ok_out.as_slice().try_into().unwrap()), 1, "previous table size must be 1 (pooling={enable_pooling_allocator})");
 
-    // Growing by 32 elements (5 + 32 = 37 > 16) must be rejected by Wasmtime.
-    let err = handle.call_event("grow", 32u32.to_le_bytes().to_vec()).await.expect_err("table.grow exceeding max_table_elements must fail");
+    let err = handle.call_service_bytes("tbl", "grow", &32u32.to_le_bytes()).await.expect_err("table.grow exceeding max_table_elements must fail");
     assert!(err.is_wasmtime(), "expected Wasmtime trap/error on table.grow limit breach (pooling={enable_pooling_allocator}), got: {err:?}");
 
     fiber.dispose().await.unwrap();
@@ -453,14 +383,10 @@ async fn wasmtime_runtime_enforces_max_instances_on_core_component_instantiation
   let wasm = build_multi_core_instance_plugin_wasm();
 
   for enable_pooling_allocator in [true, false] {
-    // 1. Tight limit (max_instances = 2) must reject a component with 4 core instances.
-    //    With the pooling allocator enabled, Wasmtime enforces `max_core_instances_per_component`
-    //    at compile/pre-validation time; with on-demand allocation, `StoreLimits::instances`
-    //    enforces the cap at instantiation time.
     let tight_loader = WasmPluginLoader::new(WasmResourceLimits { max_instances: 2, enable_pooling_allocator, ..WasmResourceLimits::default() })
       .expect("create tight loader")
       .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
-    match tight_loader.compile_bytes("multi-inst-tight", &wasm) {
+    match tight_loader.compile_bytes_async("multi-inst-tight", wasm.clone()).await {
       Err(err) => {
         assert!(enable_pooling_allocator, "on-demand allocator should defer instance limit check to instantiation, got compile error: {err:?}");
         assert!(err.is_wasmtime(), "expected Wasmtime error, got: {err:?}");
@@ -480,18 +406,17 @@ async fn wasmtime_runtime_enforces_max_instances_on_core_component_instantiation
       }
     }
 
-    // 2. Sufficient limit (max_instances = 8) allows the exact same component to instantiate and run.
     let wide_loader = WasmPluginLoader::new(WasmResourceLimits { max_instances: 8, enable_pooling_allocator, ..WasmResourceLimits::default() })
       .expect("create wide loader")
       .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
-    let wide_compiled = wide_loader.compile_bytes("multi-inst-wide", &wasm).expect("compile multi-instance component");
+    let wide_compiled = wide_loader.compile_bytes_async("multi-inst-wide", wasm.clone()).await.expect("compile multi-instance component");
     let wide_observer = WasmPluginObserver::new();
     let wide_comp = wide_loader.into_component_with_observer(wide_compiled, Inject::empty(), Some(wide_observer.clone()));
     let wide_ctx = Context::new();
     let wide_fiber = wide_ctx.components().use_component_with(wide_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
     assert_eq!(wide_fiber.settle().await, FiberSnapshot::Active);
     let handle = wide_observer.latest_handle().expect("plugin handle");
-    assert!(handle.call_event("ping", Vec::new()).await.is_ok());
+    assert!(handle.call_event_bytes("ping", &[]).await.is_ok());
     wide_fiber.dispose().await.unwrap();
   }
 }

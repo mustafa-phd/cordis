@@ -158,6 +158,7 @@ pub mod builtin_registry {
 
   use crate::env::{EnvConfig, FsFileReader, load_env_with_config};
   use crate::include::ComponentMap;
+  use crate::wasm_bridges;
   #[cfg(feature = "http")]
   use cordis_core::lock::write;
   use cordis_core::lock::{lock, read};
@@ -377,9 +378,9 @@ pub mod builtin_registry {
 
   pub struct RegisteredWasmBridges {
     pub live_env: LiveEnvMap,
-    pub kv: wasm::KvStore,
-    pub variables: wasm::VariablesStore,
-    pub route_registry: wasm::ServerRouteRegistry,
+    pub kv: wasm_bridges::KvStore,
+    pub variables: wasm_bridges::VariablesStore,
+    pub route_registry: wasm_bridges::ServerRouteRegistry,
     #[cfg(feature = "http")]
     pub http_bridge: LateBindingHttpBridge,
   }
@@ -397,14 +398,14 @@ pub mod builtin_registry {
   ) -> Result<RegisteredWasmBridges, CoreError> {
     let allow: HashSet<String> = env_allow.iter().map(|k| k.trim()).filter(|k| !k.is_empty()).map(ToOwned::to_owned).collect();
     let live_env: LiveEnvMap = Arc::new(RwLock::new(initial_env.unwrap_or_else(|| Arc::new(std::env::vars().collect()))));
-    let (kv, ev, route_registry) = (wasm::KvStore::new(), Arc::clone(&live_env), wasm::ServerRouteRegistry::new());
-    let variables = wasm::VariablesStore::new().with_provider(move |_, k| read(&ev).get(k).cloned());
+    let (kv, ev, route_registry) = (wasm_bridges::KvStore::new(), Arc::clone(&live_env), wasm_bridges::ServerRouteRegistry::new());
+    let variables = wasm_bridges::VariablesStore::new().with_provider(move |_, k| read(&ev).get(k).cloned());
 
     let lt = logger.clone();
     pn(
       ctx,
       wasm::SERVICE_LOGGER,
-      wasm::logger_rpc_service_with_sink(move |e| {
+      wasm_bridges::logger_rpc_service_with_sink(move |e| {
         let mut ch = if e.fields.is_empty() { lt.clone() } else { lt.child(e.fields.into_iter().map(|(k, v)| (k, LogValue::String(v)))) };
         if !e.target.trim().is_empty() {
           ch.name = e.target.trim().to_owned();
@@ -419,20 +420,20 @@ pub mod builtin_registry {
       }),
     )?;
     let er = Arc::clone(&live_env);
-    let env_svc = if allow.is_empty() { wasm::env_rpc_service_process(allow) } else { wasm::env_rpc_service(allow, move |k| read(&er).get(k).cloned()) };
+    let env_svc = if allow.is_empty() { wasm_bridges::env_rpc_service_process(allow) } else { wasm_bridges::env_rpc_service(allow, move |k| read(&er).get(k).cloned()) };
     pn(ctx, wasm::SERVICE_ENV, env_svc)?;
-    pn(ctx, wasm::SERVICE_KV, wasm::kv_rpc_service(kv.clone()))?;
-    pn(ctx, wasm::SERVICE_VARIABLES, wasm::variables_rpc_service(variables.clone()))?;
+    pn(ctx, wasm::SERVICE_KV, wasm_bridges::kv_rpc_service(kv.clone()))?;
+    pn(ctx, wasm::SERVICE_VARIABLES, wasm_bridges::variables_rpc_service(variables.clone()))?;
     #[cfg(feature = "server")]
-    pn(ctx, wasm::SERVICE_SERVER, wasm::server_rpc_service(route_registry.clone()))?;
+    pn(ctx, wasm::SERVICE_SERVER, wasm_bridges::server_rpc_service(route_registry.clone()))?;
     #[cfg(feature = "timer")]
-    pn(ctx, wasm::SERVICE_TIMER, wasm::timer_rpc_service(ctx.clone()))?;
+    pn(ctx, wasm::SERVICE_TIMER, wasm_bridges::timer_rpc_service(ctx.clone()))?;
     #[cfg(feature = "http")]
     let http_bridge = {
       let bridge = LateBindingHttpBridge::new();
       if let Ok(fb) = Http::register(ctx, HttpConfig::default()) {
-        let pol = wasm::WasmHttpPolicy::default().with_allow_loopback(allow_loopback_http);
-        bridge.set_fallback(Arc::new(wasm::http_client_rpc_service_with_policy(Arc::new(fb), pol)));
+        let pol = wasm_bridges::WasmHttpPolicy::default().with_allow_loopback(allow_loopback_http);
+        bridge.set_fallback(Arc::new(wasm_bridges::http_client_rpc_service_with_policy(Arc::new(fb), pol)));
       }
       pn(ctx, wasm::SERVICE_HTTP, bridge.as_rpc_service())?;
       bridge
@@ -479,8 +480,8 @@ pub mod builtin_registry {
 
   #[allow(clippy::too_many_arguments)]
   pub fn register_builtin_components(
-    map: &ComponentMap, fs: Fs, logger: Logger, base_dir: Option<PathBuf>, env_map: Option<Arc<BTreeMap<String, String>>>, route_registry: wasm::ServerRouteRegistry, allow_loopback_http: bool,
-    #[cfg(feature = "http")] http_bridge: Option<LateBindingHttpBridge>,
+    map: &ComponentMap, fs: Fs, logger: Logger, base_dir: Option<PathBuf>, env_map: Option<Arc<BTreeMap<String, String>>>, route_registry: wasm_bridges::ServerRouteRegistry,
+    allow_loopback_http: bool, #[cfg(feature = "http")] http_bridge: Option<LateBindingHttpBridge>,
   ) {
     register_builtin_components_with_wasm_loader(
       map, fs, logger, base_dir, env_map, route_registry, allow_loopback_http, None, None, #[cfg(feature = "http")]
@@ -490,8 +491,8 @@ pub mod builtin_registry {
 
   #[allow(clippy::too_many_arguments)]
   pub fn register_builtin_components_with_wasm_loader(
-    map: &ComponentMap, fs: Fs, logger: Logger, base_dir: Option<PathBuf>, env_map: Option<Arc<BTreeMap<String, String>>>, route_registry: wasm::ServerRouteRegistry, allow_loopback_http: bool,
-    wasm_loader: Option<wasm::WasmPluginLoader>, env_reload: Option<EnvReloadRegistry>, #[cfg(feature = "http")] http_bridge: Option<LateBindingHttpBridge>,
+    map: &ComponentMap, fs: Fs, logger: Logger, base_dir: Option<PathBuf>, env_map: Option<Arc<BTreeMap<String, String>>>, route_registry: wasm_bridges::ServerRouteRegistry,
+    allow_loopback_http: bool, wasm_loader: Option<wasm::WasmPluginLoader>, env_reload: Option<EnvReloadRegistry>, #[cfg(feature = "http")] http_bridge: Option<LateBindingHttpBridge>,
   ) {
     let (bd, em) = (base_dir.clone(), env_map.clone());
     reg_sync(map, "@cordisjs/env", move |ctx, decl| {
@@ -528,7 +529,7 @@ pub mod builtin_registry {
         async move {
           let cfg = parse_server_config_value(&decl, bd.as_deref()).map_err(|e| ce("@cordisjs/server config", e))?;
           let srv = cordis_server::Server::start(&ctx, cfg).await.map_err(|e| ce("@cordisjs/server", e))?;
-          let br = Arc::new(wasm::WasmHttpBridge::new(srv));
+          let br = Arc::new(wasm_bridges::WasmHttpBridge::new(srv));
           ctx.provide_named(WASM_HTTP_BRIDGE_SERVICE, Arc::clone(&br))?;
           let id = rr.attach_http_bridge((*br).clone()).map_err(|e| ce("@cordisjs/server attach", e))?;
           Ok(EffectOutput::sync(move || {
@@ -546,8 +547,8 @@ pub mod builtin_registry {
       let cfg = parse_http_config_value(&decl).map_err(|e| ce("@cordisjs/http config", e))?;
       let http = Http::register(&ctx, cfg)?;
       if let Some(ref bridge) = http_bridge {
-        let pol = wasm::WasmHttpPolicy::default().with_allow_loopback(allow_loopback_http);
-        let rpc = Arc::new(wasm::http_client_rpc_service_with_policy(Arc::new(http), pol));
+        let pol = wasm_bridges::WasmHttpPolicy::default().with_allow_loopback(allow_loopback_http);
+        let rpc = Arc::new(wasm_bridges::http_client_rpc_service_with_policy(Arc::new(http), pol));
         let (gid, b) = (bridge.set_active(rpc), bridge.clone());
         return Ok(EffectOutput::sync(move || {
           b.clear_active_if(gid);
@@ -568,9 +569,9 @@ pub mod builtin_registry {
     #[cfg(feature = "ssr")]
     reg_sync(map, "@cordisjs/ssr", |ctx, _| {
       pn(&ctx, "std:ssr", cordis_ssr::RenderHead::new())?;
-      let br = wasm::SsrBridge::new();
+      let br = wasm_bridges::SsrBridge::new();
       pn(&ctx, SSR_BRIDGE_SERVICE, br.clone())?;
-      pn(&ctx, wasm::SERVICE_SSR, wasm::ssr_rpc_service(br))?;
+      pn(&ctx, wasm::SERVICE_SSR, wasm_bridges::ssr_rpc_service(br))?;
       Ok(EffectOutput::None)
     });
 
@@ -864,14 +865,31 @@ mod runtime {
       let env_map = Arc::new(load_cli_env_for_config_with_process_env(&cfg_str, &config.env, &penv).map_or_else(|_| penv.clone(), |r| r.loaded.env.as_map().clone()));
       let base_dir_canon = std::fs::canonicalize(&base_dir).unwrap_or_else(|_| base_dir.clone());
       let base_url = Url::from_directory_path(&base_dir_canon).map_err(|()| StartupError::boot(format!("invalid base directory: {}", base_dir_canon.display())))?;
-      let (ctx, fs) = (Context::new(), Fs::with_base_url(base_url).map_err(StartupError::boot)?);
+      let (ctx, fs) = (Context::new(), Fs::with_base_url(base_url.clone()).map_err(StartupError::boot)?);
       let fs_mount = fs.mount("file:", Arc::new(LocalFs::new())).map_err(StartupError::boot)?;
       ctx.provide(Arc::new(fs.clone())).map_err(StartupError::boot)?;
       ctx.provide_named("std:logger", Arc::new(logger.clone())).map_err(StartupError::boot)?;
+      if let Ok(fs_scope) = crate::wasm_bridges::WasmFsScope::new(fs.clone(), base_url.clone()) {
+        ctx.provide_named(cordis_package_wasm::SERVICE_FS, Arc::new(crate::wasm_bridges::fs_rpc_service(fs_scope))).map_err(StartupError::boot)?;
+      }
 
       let bridges = register_wasm_rpc_bridges(&ctx, logger, &config.env_allow, Some(Arc::clone(&env_map)), config.allow_loopback_http).map_err(StartupError::boot)?;
       let limits = WasmResourceLimits::from_profile(config.wasm_profile);
-      let mut loader = WasmPluginLoader::new(limits).map_err(StartupError::boot)?;
+      let sink_logger = logger.clone();
+      let log_sink: cordis_package_wasm::WasmLogSink = Arc::new(move |plugin, level, msg| {
+        let mut ch = sink_logger.clone();
+        if !plugin.trim().is_empty() {
+          ch.name = plugin.trim().to_owned();
+        }
+        let args = vec![msg.to_owned().into()];
+        match level {
+          cordis_package_wasm::WasmLogLevel::Error => ch.error(args),
+          cordis_package_wasm::WasmLogLevel::Warn => ch.warn(args),
+          cordis_package_wasm::WasmLogLevel::Info => ch.info(args),
+          cordis_package_wasm::WasmLogLevel::Debug | cordis_package_wasm::WasmLogLevel::Trace => ch.debug(args),
+        }
+      });
+      let mut loader = WasmPluginLoader::new(limits).map_err(StartupError::boot)?.with_log_sink(log_sink);
       if !config.trust_keys.is_empty() {
         let store = load_trust_store_from_paths(&config.trust_keys, Some(&base_dir)).map_err(StartupError::boot)?;
         loader = loader.with_trust_store(store);

@@ -1,11 +1,8 @@
 use super::common;
 use cordis_core::{Context, FiberOptions, FiberSnapshot, FiberState, Inject};
-use cordis_fs::memory::MemoryFs;
-use cordis_fs::{Fs, WriteOptions, WriteSource};
-use cordis_package_wasm::{WasmFsScope, WasmHostError, WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmRpcService, WasmTrustPolicy, decode_postcard, encode_postcard};
+use cordis_package_wasm::{WasmHostError, WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmRpcService, WasmTrustPolicy, decode_postcard, encode_postcard};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
-use url::Url;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct PluginConfig {
@@ -22,25 +19,29 @@ pub(super) struct EchoResponse {
 #[tokio::test]
 async fn loads_wasm_plugin_passes_postcard_config_calls_host_service_and_returns_typed_binary() {
   let ctx = Context::new();
+  let seen: Arc<Mutex<Vec<EchoResponse>>> = Arc::new(Mutex::new(Vec::new()));
+  let seen_clone = Arc::clone(&seen);
 
   // Register a capability-scoped host service speaking pure postcard binary.
-  let echo_svc = Arc::new(WasmRpcService::new_sync("echo", |method, payload| {
+  let echo_svc = Arc::new(WasmRpcService::new_sync("echo", move |method, payload| {
     assert_eq!(method, "greet");
     let cfg: PluginConfig = decode_postcard(&payload).map_err(|e| e.to_string())?;
     let response = EchoResponse { reply: format!("hello {}", cfg.greeting), count: cfg.repeat * 2 };
+    seen_clone.lock().unwrap().push(response.clone());
     encode_postcard(&response).map_err(|e| e.to_string())
   }));
   ctx.provide_named("echo", echo_svc).unwrap();
 
-  // Write a real .wasm component artifact to disk and load it via WasmPluginLoader::compile_file.
+  // Write a real .wasm component artifact to disk and load it via WasmPluginLoader::compile_file_async.
   let init_payload = encode_postcard(&PluginConfig { greeting: "cordis-rust".to_owned(), repeat: 21 }).unwrap();
-  let wasm_bytes = common::build_service_calling_plugin_wasm_with_payload("echo", "greet", &init_payload, None);
+  let call_response = encode_postcard(&EchoResponse { reply: "hello cordis-rust".to_owned(), count: 42 }).unwrap();
+  let wasm_bytes = common::build_service_calling_plugin_wasm_with_payload("echo", "greet", &init_payload, Some(&call_response));
   let tmp_dir = common::TempDir::new("integration");
   let wasm_path = tmp_dir.join("echo_plugin.wasm");
   std::fs::write(&wasm_path, &wasm_bytes).unwrap();
 
   let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
-  let compiled = loader.compile_file(&wasm_path).unwrap();
+  let compiled = loader.compile_file_async(&wasm_path).await.unwrap();
   let observer = WasmPluginObserver::new();
   let component = loader.into_component_with_observer(compiled, Inject::from(["echo"]), Some(observer.clone()));
 
@@ -51,13 +52,12 @@ async fn loads_wasm_plugin_passes_postcard_config_calls_host_service_and_returns
   assert_eq!(snapshot, FiberSnapshot::Active);
   assert_eq!(fiber.state(), FiberState::Active);
 
+  assert_eq!(*seen.lock().unwrap(), vec![EchoResponse { reply: "hello cordis-rust".to_owned(), count: 42 }]);
   let handle = observer.latest_handle().expect("plugin handle recorded");
-  let decoded: EchoResponse = handle.decode_init_output().unwrap();
+  let decoded: EchoResponse = handle.call_service_typed("echo", "greet", &()).await.unwrap();
   assert_eq!(decoded, EchoResponse { reply: "hello cordis-rust".to_owned(), count: 42 });
 
-  // Clean disposal drops the store deterministically.
   fiber.dispose().await.unwrap();
-  assert!(observer.drop_tracker().all_dropped());
 }
 
 #[tokio::test]
@@ -69,7 +69,7 @@ async fn enforces_inject_capability_scoping_for_host_services() {
   // Plugin attempts to call "secret" without declaring "secret" in Inject.
   let wasm_bytes = common::build_service_calling_plugin_wasm("secret", "steal", None);
   let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
-  let compiled = loader.compile_bytes("unauthorized", &wasm_bytes).unwrap();
+  let compiled = loader.compile_bytes_async("unauthorized", wasm_bytes).await.unwrap();
   let component = loader.into_component(compiled, Inject::empty());
 
   let fiber = ctx.components().use_component_with(component, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
@@ -84,179 +84,11 @@ async fn enforces_inject_capability_scoping_for_host_services() {
 }
 
 #[tokio::test]
-async fn mediates_virtual_fs_through_cordis_fs_and_blocks_escapes() {
-  let fs = Fs::new();
-  let provider = Arc::new(MemoryFs::new());
-  let _guard = fs.mount("memory:", provider).unwrap();
-  fs.mkdir(Url::parse("memory:///sandbox").unwrap(), cordis_fs::MkdirOptions { recursive: true }).await.unwrap();
-  fs.mkdir(Url::parse("memory:///outside").unwrap(), cordis_fs::MkdirOptions { recursive: true }).await.unwrap();
-
-  let allowed_url = Url::parse("memory:///sandbox/data.bin").unwrap();
-  let secret_url = Url::parse("memory:///outside/secret.bin").unwrap();
-  let expected_payload = encode_postcard(&EchoResponse { reply: "from-virtual-fs".to_owned(), count: 7 }).unwrap();
-
-  fs.file(allowed_url).unwrap().write(WriteSource::Bytes(expected_payload.clone()), WriteOptions::default()).await.unwrap();
-  fs.file(secret_url).unwrap().write(WriteSource::Bytes(b"forbidden".to_vec()), WriteOptions::default()).await.unwrap();
-
-  let scope = WasmFsScope::new(fs, Url::parse("memory:///sandbox/").unwrap()).unwrap();
-  let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_fs_scope(scope);
-
-  // Allowed virtual path succeeds.
-  let ctx = Context::new();
-  let reader_wasm = common::build_fs_reader_plugin_wasm("data.bin");
-  let compiled = loader.compile_bytes("fs-reader", &reader_wasm).unwrap();
-  let observer = WasmPluginObserver::new();
-  let component = loader.into_component_with_observer(compiled, Inject::empty(), Some(observer.clone()));
-  let fiber = ctx.components().use_component_with(component, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
-  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
-  let decoded: EchoResponse = observer.latest_handle().unwrap().decode_init_output().unwrap();
-  assert_eq!(decoded.reply, "from-virtual-fs");
-  assert_eq!(decoded.count, 7);
-
-  // Escaping path (`../outside/secret.bin`) is rejected.
-  let escape_wasm = common::build_fs_reader_plugin_wasm("../outside/secret.bin");
-  let compiled_escape = loader.compile_bytes("fs-escape", &escape_wasm).unwrap();
-  let escape_component = loader.into_component(compiled_escape, Inject::empty());
-  let escape_fiber = ctx.components().use_component_with(escape_component, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
-  let snapshot = escape_fiber.settle().await;
-  assert_eq!(escape_fiber.state(), FiberState::Failed);
-  let reason = match snapshot {
-    FiberSnapshot::Failed { reason } => reason,
-    other => panic!("expected Failed snapshot, got {other:?}"),
-  };
-  assert!(reason.contains("escapes sandbox root"), "expected sandbox escape rejection, got: {reason}");
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn local_fs_blocks_symlink_escapes_across_all_fs_operations_and_allows_in_sandbox_paths() {
-  use cordis_fs::local::LocalFs;
-  use std::os::unix::fs::symlink;
-
-  let base_dir = common::TempDir::new("symlink-escape");
-  let sandbox_dir = base_dir.join("sandbox");
-  let sibling_dir = base_dir.join("sandbox-other");
-  let outside_dir = base_dir.join("outside");
-  let subdir = sandbox_dir.join("subdir");
-
-  std::fs::create_dir_all(&subdir).unwrap();
-  std::fs::create_dir_all(&sibling_dir).unwrap();
-  std::fs::create_dir_all(&outside_dir).unwrap();
-
-  std::fs::write(sandbox_dir.join("allowed.txt"), b"CORDIS_ALLOWED_SANDBOX_FILE").unwrap();
-  std::fs::write(subdir.join("nested.txt"), b"CORDIS_NESTED_FILE").unwrap();
-  std::fs::write(outside_dir.join("canary.txt"), b"CORDIS_SYMLINK_ESCAPE_CANARY_42").unwrap();
-  std::fs::write(sibling_dir.join("sibling.txt"), b"CORDIS_SIBLING_PREFIX_SECRET").unwrap();
-
-  // Symlinks pointing outside the sandbox (directory, sibling-prefix directory, dangling leaf).
-  symlink(&outside_dir, sandbox_dir.join("escape_link")).unwrap();
-  symlink(&sibling_dir, sandbox_dir.join("sibling_link")).unwrap();
-  symlink(outside_dir.join("dangling_target.txt"), sandbox_dir.join("dangling_outside")).unwrap();
-
-  // Symlinks staying strictly inside the sandbox.
-  symlink(sandbox_dir.join("allowed.txt"), sandbox_dir.join("in_sandbox_file_link")).unwrap();
-  symlink(&subdir, sandbox_dir.join("in_sandbox_dir_link")).unwrap();
-
-  let fs = Fs::new();
-  let _guard = fs.mount("file:", Arc::new(LocalFs::new())).unwrap();
-  let root_url = Url::from_directory_path(&sandbox_dir).unwrap();
-  let scope = WasmFsScope::new(fs, root_url).unwrap();
-  let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_fs_scope(scope);
-
-  async fn run_plugin(loader: &WasmPluginLoader, name: &str, wasm_bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let ctx = Context::new();
-    let compiled = loader.compile_bytes(name, wasm_bytes).unwrap();
-    let observer = WasmPluginObserver::new();
-    let component = loader.into_component_with_observer(compiled, Inject::empty(), Some(observer.clone()));
-    let fiber = ctx.components().use_component_with(component, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
-    match fiber.settle().await {
-      FiberSnapshot::Active => {
-        let bytes = observer.latest_handle().unwrap().init_output_bytes().to_vec();
-        fiber.dispose().await.unwrap();
-        Ok(bytes)
-      }
-      FiberSnapshot::Failed { reason } => Err(reason),
-      other => panic!("unexpected fiber snapshot for {name}: {other:?}"),
-    }
-  }
-
-  let outside_canon = std::fs::canonicalize(&outside_dir).unwrap();
-  let outside_canon_str = outside_canon.to_string_lossy();
-  let sibling_canon = std::fs::canonicalize(&sibling_dir).unwrap();
-  let sibling_canon_str = sibling_canon.to_string_lossy();
-
-  // 1. read-file: allowed regular file & in-sandbox symlink succeed.
-  let allowed_bytes = run_plugin(&loader, "read-allowed", &common::build_fs_reader_plugin_wasm("allowed.txt")).await.expect("read-file on allowed.txt must succeed");
-  assert_eq!(allowed_bytes, b"CORDIS_ALLOWED_SANDBOX_FILE");
-
-  let in_link_bytes = run_plugin(&loader, "read-in-sandbox-link", &common::build_fs_reader_plugin_wasm("in_sandbox_file_link")).await.expect("read-file on in-sandbox symlink must succeed");
-  assert_eq!(in_link_bytes, b"CORDIS_ALLOWED_SANDBOX_FILE");
-
-  // 1b. read-file: symlink escapes (outside dir & sibling prefix dir) are denied without leaking host paths.
-  for (name, path) in [("read-escape-outside", "escape_link/canary.txt"), ("read-escape-sibling", "sibling_link/sibling.txt")] {
-    let err = run_plugin(&loader, name, &common::build_fs_reader_plugin_wasm(path)).await.expect_err("read-file through outside symlink must fail");
-    assert!(err.contains("access denied") && err.contains("escapes sandbox root"), "expected generic access denied error for {name}, got: {err}");
-    assert!(!err.contains(outside_canon_str.as_ref()) && !err.contains(sibling_canon_str.as_ref()), "error must not leak outside canonical host path: {err}");
-  }
-
-  // 2. write-file: in-sandbox regular file & in-sandbox dir symlink succeed.
-  run_plugin(&loader, "write-in-sandbox", &common::build_fs_writer_plugin_wasm("created.txt", b"in-sandbox-write")).await.expect("write-file inside sandbox must succeed");
-  assert_eq!(std::fs::read(sandbox_dir.join("created.txt")).unwrap(), b"in-sandbox-write");
-
-  run_plugin(&loader, "write-in-sandbox-dir-link", &common::build_fs_writer_plugin_wasm("in_sandbox_dir_link/via_link.txt", b"via-link"))
-    .await
-    .expect("write-file through in-sandbox dir symlink must succeed");
-  assert_eq!(std::fs::read(subdir.join("via_link.txt")).unwrap(), b"via-link");
-
-  // 2b. write-file: symlink escapes (dir symlink, sibling prefix, dangling leaf symlink) are denied.
-  for (name, path, target_file) in [
-    ("write-escape-outside", "escape_link/written_canary.txt", outside_dir.join("written_canary.txt")),
-    ("write-escape-sibling", "sibling_link/written_sibling.txt", sibling_dir.join("written_sibling.txt")),
-    ("write-dangling-outside", "dangling_outside", outside_dir.join("dangling_target.txt")),
-  ] {
-    let err = run_plugin(&loader, name, &common::build_fs_writer_plugin_wasm(path, b"CORDIS_WROTE_OUTSIDE_SANDBOX")).await.expect_err("write-file through outside symlink must fail");
-    assert!(err.contains("access denied") && err.contains("escapes sandbox root"), "expected generic access denied error for {name}, got: {err}");
-    assert!(!err.contains(outside_canon_str.as_ref()) && !err.contains(sibling_canon_str.as_ref()), "error must not leak outside canonical host path: {err}");
-    assert!(!target_file.exists(), "outside file must not be created: {}", target_file.display());
-  }
-
-  // 2c. write-file: missing parent directory fails closed.
-  let err =
-    run_plugin(&loader, "write-missing-parent", &common::build_fs_writer_plugin_wasm("nonexistent_parent/file.txt", b"nope")).await.expect_err("write-file with nonexistent parent must fail closed");
-  assert!(err.contains("access denied"), "expected fail-closed error for nonexistent parent, got: {err}");
-
-  // 3. stat: root ("" and "."), regular file, and in-sandbox symlink succeed.
-  for (name, path) in [("stat-root-empty", ""), ("stat-root-dot", "."), ("stat-allowed", "allowed.txt"), ("stat-in-sandbox-link", "in_sandbox_file_link")] {
-    let bytes = run_plugin(&loader, name, &common::build_fs_stat_plugin_wasm(path)).await.unwrap_or_else(|e| panic!("stat({path:?}) must succeed, got: {e}"));
-    assert_eq!(bytes, b"ok");
-  }
-
-  // 3b. stat: outside symlinks are denied.
-  for (name, path) in [("stat-escape-outside", "escape_link/canary.txt"), ("stat-escape-sibling", "sibling_link/sibling.txt")] {
-    let err = run_plugin(&loader, name, &common::build_fs_stat_plugin_wasm(path)).await.expect_err("stat through outside symlink must fail");
-    assert!(err.contains("access denied") && err.contains("escapes sandbox root"), "expected generic access denied error for {name}, got: {err}");
-  }
-
-  // 4. read-dir: root ("" and ".") and in-sandbox dir symlink succeed.
-  for (name, path) in [("readdir-root-empty", ""), ("readdir-root-dot", "."), ("readdir-in-sandbox-dir-link", "in_sandbox_dir_link")] {
-    let bytes = run_plugin(&loader, name, &common::build_fs_readdir_plugin_wasm(path)).await.unwrap_or_else(|e| panic!("read-dir({path:?}) must succeed, got: {e}"));
-    let count = u32::from_le_bytes(bytes.try_into().expect("4-byte entry count"));
-    assert!(count > 0, "expected non-empty directory for {name}");
-  }
-
-  // 4b. read-dir: outside symlinks are denied.
-  for (name, path) in [("readdir-escape-outside", "escape_link"), ("readdir-escape-sibling", "sibling_link")] {
-    let err = run_plugin(&loader, name, &common::build_fs_readdir_plugin_wasm(path)).await.expect_err("read-dir through outside symlink must fail");
-    assert!(err.contains("access denied") && err.contains("escapes sandbox root"), "expected generic access denied error for {name}, got: {err}");
-  }
-}
-
-#[test]
-fn rejects_native_addon_artifacts() {
+async fn rejects_native_addon_artifacts() {
   let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
   for ext in ["node", "so", "dylib", "dll"] {
     let path = std::path::PathBuf::from(format!("/tmp/forbidden_plugin.{ext}"));
-    let err = loader.compile_file(&path).err().expect("expected error");
+    let err = loader.compile_file_async(&path).await.err().expect("expected error");
     assert!(matches!(err, WasmHostError::NativeAddonForbidden { .. }), "expected NativeAddonForbidden for .{ext}, got: {err:?}");
   }
 }

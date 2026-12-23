@@ -1,0 +1,214 @@
+//! End-to-end tests for the `cordis:plugin@1.0.0` binary `postcard` byte-bus
+//! using a real `wasm32-wasip2` Component Model guest (`tests/e2e_guest`).
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use cordis_core::{Context, FiberOptions, FiberSnapshot, Inject};
+use cordis_integrity::MlDsa65Keypair;
+use cordis_package_wasm::{
+  WasmHostError, WasmLogLevel, WasmPluginConfig, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmResourceLimits, WasmResourceProfile, WasmRpcService, WasmSignatureEnvelope,
+  WasmTrustPolicy, decode_postcard, encode_postcard,
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct E2eConfig {
+  service_name: String,
+  subscribe_topic: String,
+  greeting: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct EchoRequest {
+  text: String,
+  count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct EchoResponse {
+  message: String,
+  count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ProxyCallRequest {
+  service: String,
+  method: String,
+  payload: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EmitRequest {
+  topic: String,
+  payload: Vec<u8>,
+}
+
+static BUILD_LOCK: Mutex<()> = Mutex::new(());
+static GUEST_WASM: OnceLock<Vec<u8>> = OnceLock::new();
+
+fn guest_wasm_bytes() -> &'static [u8] {
+  if let Some(bytes) = GUEST_WASM.get() {
+    return bytes;
+  }
+  let _g = BUILD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+  if let Some(bytes) = GUEST_WASM.get() {
+    return bytes;
+  }
+  let guest_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/e2e_guest");
+  let target_dir = guest_dir.join("target");
+  let wasm_path: PathBuf = target_dir.join("wasm32-wasip2/debug/cordis_wasm_e2e_guest.wasm");
+  if !wasm_path.exists() {
+    let status = Command::new("cargo")
+      .args(["build", "--manifest-path"])
+      .arg(guest_dir.join("Cargo.toml"))
+      .args(["--target", "wasm32-wasip2", "--target-dir"])
+      .arg(&target_dir)
+      .status()
+      .expect("spawn cargo build for e2e_guest");
+    assert!(status.success(), "failed to build e2e_guest: {status}");
+  }
+  let bytes = std::fs::read(&wasm_path).expect("read compiled e2e_guest wasm");
+  let _ = GUEST_WASM.set(bytes);
+  GUEST_WASM.get().expect("cached guest wasm")
+}
+
+#[tokio::test]
+async fn byte_bus_host_rpc_guest_to_guest_rpc_and_pubsub_roundtrip() {
+  let ctx = Context::new();
+  let logs: Arc<Mutex<Vec<(String, WasmLogLevel, String)>>> = Arc::new(Mutex::new(Vec::new()));
+  let logs_sink = Arc::clone(&logs);
+
+  // Register a host RPC service (`host_echo`) speaking binary postcard.
+  let host_echo = Arc::new(WasmRpcService::new_sync("host_echo", |method, payload| {
+    if method != "echo" {
+      return Err(format!("unknown method {method}"));
+    }
+    let req: EchoRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+    encode_postcard(&EchoResponse { message: format!("host:{}", req.text), count: req.count + 10 }).map_err(|e| e.to_string())
+  }));
+  ctx.provide_named("host_echo", host_echo).unwrap();
+
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let wasm = guest_wasm_bytes();
+  let sig_a = WasmSignatureEnvelope::sign(kp.secret_key(), wasm, Some("plugin-a".into())).unwrap();
+  let sig_b = WasmSignatureEnvelope::sign(kp.secret_key(), wasm, Some("plugin-b".into())).unwrap();
+
+  let loader = WasmPluginLoader::with_profile(WasmResourceProfile::Standard).unwrap().with_trusted_key(kp.public_key().clone()).with_log_sink(Arc::new(move |plugin, level, msg| {
+    logs_sink.lock().unwrap().push((plugin.to_owned(), level, msg.to_owned()));
+  }));
+
+  // Plugin A provides `svc_a` and subscribes to `bus:ping`.
+  let man_a = WasmPluginManifest::new("plugin-a").with_allowed_events(["bus:ping", "e2e:disposed"]).with_inject(["host_echo"]);
+  let comp_a_compiled = loader.compile_signed_bytes_async("plugin-a", wasm.to_vec(), sig_a).await.unwrap();
+  let obs_a = WasmPluginObserver::new();
+  let comp_a = loader.into_component_with_manifest(comp_a_compiled, &man_a, Some(obs_a.clone())).unwrap();
+  let cfg_a = WasmPluginConfig::from_value(&E2eConfig { service_name: "svc_a".into(), subscribe_topic: "bus:ping".into(), greeting: "from-a".into() }).unwrap();
+  let fiber_a = ctx.components().use_component_with(comp_a, Arc::new(cfg_a), FiberOptions::default()).unwrap();
+  assert_eq!(fiber_a.settle().await, FiberSnapshot::Active);
+  let handle_a = obs_a.latest_handle().unwrap();
+
+  // Plugin B provides `svc_b`, can call `svc_a` (guest-to-guest!) and emit `bus:ping`.
+  let man_b = WasmPluginManifest::new("plugin-b").with_allowed_events(["bus:ping", "e2e:disposed"]).with_inject(["svc_a"]);
+  let comp_b_compiled = loader.compile_signed_bytes_async("plugin-b", wasm.to_vec(), sig_b).await.unwrap();
+  let obs_b = WasmPluginObserver::new();
+  let comp_b = loader.into_component_with_manifest(comp_b_compiled, &man_b, Some(obs_b.clone())).unwrap();
+  let cfg_b = WasmPluginConfig::from_value(&E2eConfig { service_name: "svc_b".into(), subscribe_topic: String::new(), greeting: "from-b".into() }).unwrap();
+  let fiber_b = ctx.components().use_component_with(comp_b, Arc::new(cfg_b), FiberOptions::default()).unwrap();
+  assert_eq!(fiber_b.settle().await, FiberSnapshot::Active);
+  let handle_b = obs_b.latest_handle().unwrap();
+
+  // 1. Direct host -> guest `on-call`.
+  let r1: EchoResponse = handle_a.call_service_typed("svc_a", "echo", &EchoRequest { text: "world".into(), count: 1 }).await.unwrap();
+  assert_eq!(r1, EchoResponse { message: "from-a:world".into(), count: 2 });
+
+  // 2. Guest A -> Host `host_echo` RPC.
+  let r2: EchoResponse = handle_a.call_service_typed("svc_a", "typed_host_call", &EchoRequest { text: "ping".into(), count: 5 }).await.unwrap();
+  assert_eq!(r2, EchoResponse { message: "host:ping".into(), count: 15 });
+
+  // 3. Guest B -> Guest A (`svc_a::echo`) via O(1) Wire byte-bus!
+  let proxy_req = ProxyCallRequest { service: "svc_a".into(), method: "echo".into(), payload: encode_postcard(&EchoRequest { text: "g2g".into(), count: 41 }).unwrap() };
+  let raw_g2g = handle_b.call_service_bytes("svc_b", "proxy_call", &encode_postcard(&proxy_req).unwrap()).await.unwrap();
+  let g2g_resp: EchoResponse = decode_postcard(&raw_g2g).unwrap();
+  assert_eq!(g2g_resp, EchoResponse { message: "from-a:g2g".into(), count: 42 });
+
+  // 4. Guest B emits `bus:ping`, delivered asynchronously to Guest A via Wire pub/sub!
+  let emitted_payload = encode_postcard(&b"hello-bus".to_vec()).unwrap();
+  let delivered: u32 = handle_b.call_service_typed("svc_b", "emit_topic", &EmitRequest { topic: "bus:ping".into(), payload: emitted_payload }).await.unwrap();
+  assert_eq!(delivered, 1);
+
+  // Give the spawned async event delivery task a moment to complete.
+  tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+  let received: Vec<(String, Vec<u8>)> = handle_a.call_service_typed("svc_a", "take_events", &()).await.unwrap();
+  assert_eq!(received, vec![("bus:ping".to_owned(), b"hello-bus".to_vec())]);
+
+  // 5. Host log sink captured guest `host.log` calls.
+  {
+    let captured = logs.lock().unwrap();
+    assert!(captured.iter().any(|(p, lvl, msg)| p == "plugin-a" && *lvl == WasmLogLevel::Info && msg.contains("e2e apply: svc_a")));
+  }
+
+  // 6. Clean disposal.
+  fiber_b.dispose().await.unwrap();
+  fiber_a.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn enforces_capability_denial_and_ml_dsa_65_rejection() {
+  let ctx = Context::new();
+  let wasm = guest_wasm_bytes();
+
+  // Strict loader without trusted key rejects signed bytes.
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let sig = WasmSignatureEnvelope::sign(kp.secret_key(), wasm, Some("denied".into())).unwrap();
+  let strict = WasmPluginLoader::with_defaults().unwrap();
+  assert_eq!(strict.trust_policy(), WasmTrustPolicy::Strict);
+  assert!(matches!(strict.compile_signed_bytes_async("denied", wasm.to_vec(), sig).await, Err(WasmHostError::UntrustedKey { .. })));
+
+  // Unsigned loader with empty `Inject` denies guest `host.call("host_echo", ...)`.
+  let loader = WasmPluginLoader::with_profile(WasmResourceProfile::Standard).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let compiled = loader.compile_bytes_async("cap-test", wasm.to_vec()).await.unwrap();
+  let obs = WasmPluginObserver::new();
+  let comp = loader.into_component_with_observer(compiled, Inject::empty(), Some(obs.clone()));
+  let cfg = WasmPluginConfig::from_value(&E2eConfig { service_name: "cap".into(), subscribe_topic: String::new(), greeting: "hi".into() }).unwrap();
+  let fiber = ctx.components().use_component_with(comp, Arc::new(cfg), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+  let handle = obs.latest_handle().unwrap();
+
+  let err = handle.call_service_typed::<EchoRequest, EchoResponse>("cap", "typed_host_call", &EchoRequest { text: "x".into(), count: 1 }).await.unwrap_err();
+  assert!(err.to_string().contains("capability denied"), "expected capability denied, got: {err}");
+
+  fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn traps_on_fuel_exhaustion_and_memory_limit_exceeded() {
+  let ctx = Context::new();
+  let wasm = guest_wasm_bytes();
+
+  // Tight fuel + 8 MiB memory cap.
+  let mut limits = WasmResourceLimits::from_profile(WasmResourceProfile::Minimal);
+  limits.max_memory_bytes = 8 * 1024 * 1024;
+  limits.initial_fuel = Some(50_000);
+  limits.init_fuel = Some(5_000_000);
+
+  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let compiled = loader.compile_bytes_async("trap-test", wasm.to_vec()).await.unwrap();
+  let obs = WasmPluginObserver::new();
+  let comp = loader.into_component_with_observer(compiled, Inject::empty(), Some(obs.clone()));
+  let cfg = WasmPluginConfig::from_value(&E2eConfig { service_name: "trap".into(), subscribe_topic: String::new(), greeting: "hi".into() }).unwrap();
+  let fiber = ctx.components().use_component_with(comp, Arc::new(cfg), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+  let handle = obs.latest_handle().unwrap();
+
+  // Infinite spin must trap on out-of-fuel.
+  let fuel_err = handle.call_service_bytes("trap", "spin_forever", &[]).await.unwrap_err();
+  assert!(fuel_err.to_string().contains("out of fuel"), "expected out of fuel trap, got: {fuel_err}");
+
+  // 64 MiB allocation under 8 MiB StoreLimits must fail/trap cleanly without panicking host.
+  let mem_err = handle.call_service_bytes("trap", "alloc_huge", &[]).await.unwrap_err();
+  assert!(mem_err.to_string().contains("memory") || mem_err.to_string().contains("unreachable") || mem_err.to_string().contains("trap"), "expected memory/trap error, got: {mem_err}");
+
+  fiber.dispose().await.unwrap();
+}

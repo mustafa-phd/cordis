@@ -26,11 +26,11 @@ runtime = [
   "dep:url",
 ]
 full-services = ["server", "http", "timer", "ssr", "template", "hmr"]
-server = ["dep:cordis-server", "cordis-package-wasm?/ntex"]
-http = ["dep:cordis-http", "cordis-package-wasm?/http-bridge"]
+server = ["dep:cordis-server"]
+http = ["dep:cordis-http"]
 timer = ["dep:cordis-timer"]
-ssr = ["dep:cordis-ssr", "cordis-package-wasm?/ssr-bridge"]
-template = ["dep:cordis-template", "dep:cordis-ssr", "cordis-package-wasm?/template-bridge"]
+ssr = ["dep:cordis-ssr"]
+template = ["dep:cordis-template", "dep:cordis-ssr"]
 hmr = [
   "dep:ntex",
   "dep:cordis-core",

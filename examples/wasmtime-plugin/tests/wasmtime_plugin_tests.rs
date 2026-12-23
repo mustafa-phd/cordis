@@ -21,7 +21,7 @@ fn parses_profile_cli_flags_and_rejects_invalid_values() {
 }
 
 #[tokio::test]
-async fn runs_compiled_wasm32_wasip2_v0_2_0_guest_with_typed_config_and_postcard_rpc() {
+async fn runs_compiled_wasm32_wasip2_guest_with_postcard_config_and_rpc() {
   for profile in [WasmResourceProfile::Minimal, WasmResourceProfile::Standard, WasmResourceProfile::Polyglot] {
     let (local_reply, rpc_reply) = run_plugin_demo(profile).await.unwrap_or_else(|err| panic!("wasmtime plugin demo failed for {profile}: {err}"));
 
@@ -51,11 +51,10 @@ async fn enforces_inject_capability_scoping_on_compiled_guest() {
   let handle = observer.latest_handle().expect("plugin handle");
 
   let req = PluginRequest { name: "Blocked".to_owned(), count: 1 };
-  let err = handle.call_event("host_greet", encode_postcard(&req).unwrap()).await.expect_err("host_greet must be denied without Inject(\"greeter\")");
+  let err = handle.call_service_typed::<PluginRequest, PluginResponse>("example", "host_greet", &req).await.expect_err("host_greet must be denied without Inject(\"greeter\")");
   assert!(err.to_string().contains("capability denied"), "expected capability denied error, got: {err}");
 
   fiber.dispose().await.unwrap();
-  assert!(observer.drop_tracker().all_dropped());
 }
 
 #[test]

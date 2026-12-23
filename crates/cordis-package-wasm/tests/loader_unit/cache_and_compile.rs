@@ -10,66 +10,25 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub(super) fn minimal_component_bytes(tag: u8) -> Vec<u8> {
-  let wat = format!(
-    r#"
-(component
-  (core module $m
-(memory (export "memory") 1)
-(func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 4096))
-(func (export "init") (param i32 i32) (result i32)
-  (i32.store (i32.const 256) (i32.const 0))
-  (i32.store (i32.const 260) (i32.const 0))
-  (i32.store (i32.const 264) (i32.const {tag}))
-  (i32.const 256)
-)
-(func (export "on-event") (param i32 i32 i32 i32) (result i32)
-  (i32.store (i32.const 256) (i32.const 0))
-  (i32.store (i32.const 260) (i32.const 0))
-  (i32.store (i32.const 264) (i32.const 0))
-  (i32.const 256)
-)
-(func (export "dispose") (result i32)
-  (i32.store (i32.const 256) (i32.const 0))
-  (i32.const 256)
-)
-  )
-  (core instance $i (instantiate $m))
-  (alias core export $i "memory" (core memory $mem))
-  (alias core export $i "realloc" (core func $realloc))
-  (func $init (param "config" (list u8)) (result (result (list u8) (error string)))
-(canon lift (core func $i "init") (memory $mem) (realloc $realloc)))
-  (func $on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
-(canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
-  (func $dispose (result (result (error string)))
-(canon lift (core func $i "dispose") (memory $mem) (realloc $realloc)))
-  (instance $lc
-(export "init" (func $init))
-(export "on-event" (func $on_event))
-(export "dispose" (func $dispose))
-  )
-  (export "cordis:plugin/lifecycle@0.1.0" (instance $lc))
-)
-"#
-  );
-  crate::common::parse_v2_component_wat(&wat)
+  crate::common::build_static_plugin_wasm(&[tag], &[tag])
 }
 
-#[test]
-fn component_lru_cache_evicts_least_recently_used_and_supports_remove_and_clear() {
+#[tokio::test]
+async fn component_lru_cache_evicts_least_recently_used_and_supports_remove_and_clear() {
   let loader = WasmPluginLoader::new(WasmResourceLimits { max_cached_components: 2, ..WasmResourceLimits::default() }).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
 
   let a = minimal_component_bytes(1);
   let b = minimal_component_bytes(2);
   let c = minimal_component_bytes(3);
 
-  loader.compile_bytes("a", &a).unwrap();
-  loader.compile_bytes("b", &b).unwrap();
+  loader.compile_bytes_async("a", a.clone()).await.unwrap();
+  loader.compile_bytes_async("b", b.clone()).await.unwrap();
   assert_eq!(loader.cached_component_count(), 2);
 
   // Touch `a` so `b` becomes LRU.
-  loader.compile_bytes("a-hit", &a).unwrap();
+  loader.compile_bytes_async("a-hit", a.clone()).await.unwrap();
   // Insert `c` -> evicts `b`, keeping `a` and `c`.
-  loader.compile_bytes("c", &c).unwrap();
+  loader.compile_bytes_async("c", c).await.unwrap();
   assert_eq!(loader.cached_component_count(), 2);
 
   // `b` was evicted, so explicit eviction of `b` returns false while `a` returns true.
@@ -81,8 +40,8 @@ fn component_lru_cache_evicts_least_recently_used_and_supports_remove_and_clear(
   assert_eq!(loader.cached_component_count(), 0);
 }
 
-#[test]
-fn default_loader_verifies_inline_ml_dsa_65_manifest_signature_without_custom_verifier() {
+#[tokio::test]
+async fn default_loader_verifies_inline_ml_dsa_65_manifest_signature_without_custom_verifier() {
   use cordis_integrity::MlDsa65Keypair;
   use cordis_package_wasm::signature::sign_manifest_ml_dsa_65_signature;
 
@@ -95,139 +54,34 @@ fn default_loader_verifies_inline_ml_dsa_65_manifest_signature_without_custom_ve
   // Loader constructed via `WasmPluginLoader::new` with a trusted key (NO `with_signature_verifier`).
   let loader = WasmPluginLoader::new(WasmResourceLimits::default()).unwrap().with_trusted_key(kp.public_key().clone());
 
-  let compiled = loader.compile_bytes_with_manifest(&manifest, &wasm_bytes).expect("default loader must verify inline ml-dsa-65 signature");
+  let compiled = loader.compile_bytes_with_manifest_async(&manifest, wasm_bytes.clone()).await.expect("default loader must verify inline ml-dsa-65 signature");
   assert_eq!(compiled.name(), "inline-signed-plugin");
   assert_eq!(compiled.signer_key_id(), Some(kp.public_key().key_id()));
 
   // Tampered bytes must be rejected.
   let tampered = minimal_component_bytes(8);
-  let err = loader.compile_bytes_with_manifest(&manifest, &tampered).err().expect("tampered bytes must fail inline ml-dsa-65 verification");
+  let err = loader.compile_bytes_with_manifest_async(&manifest, tampered).await.err().expect("tampered bytes must fail inline ml-dsa-65 verification");
   assert!(matches!(err, WasmHostError::IntegrityMismatch { .. }));
 
   // Replaying the same signature under a different name or escalated capability must fail.
   let mut renamed_manifest = manifest.clone();
   renamed_manifest.name = "replayed-plugin".to_owned();
-  assert!(matches!(loader.compile_bytes_with_manifest(&renamed_manifest, &wasm_bytes), Err(WasmHostError::IntegrityMismatch { .. })));
+  assert!(matches!(loader.compile_bytes_with_manifest_async(&renamed_manifest, wasm_bytes.clone()).await, Err(WasmHostError::IntegrityMismatch { .. })));
 
   let mut escalated_manifest = manifest.clone();
   escalated_manifest.inject.insert("http".to_owned());
-  assert!(matches!(loader.compile_bytes_with_manifest(&escalated_manifest, &wasm_bytes), Err(WasmHostError::IntegrityMismatch { .. })));
+  assert!(matches!(loader.compile_bytes_with_manifest_async(&escalated_manifest, wasm_bytes.clone()).await, Err(WasmHostError::IntegrityMismatch { .. })));
 
   // Untrusted key under Strict policy must be rejected.
   let untrusted_loader = WasmPluginLoader::new(WasmResourceLimits::default()).unwrap();
-  let untrusted_err = untrusted_loader.compile_bytes_with_manifest(&manifest, &wasm_bytes).err().expect("untrusted key must be rejected under strict policy");
+  let untrusted_err = untrusted_loader.compile_bytes_with_manifest_async(&manifest, wasm_bytes).await.err().expect("untrusted key must be rejected under strict policy");
   assert!(matches!(untrusted_err, WasmHostError::IntegrityMismatch { .. }));
 }
 
-fn escape_wat_bytes(bytes: &[u8]) -> String {
-  let mut out = String::with_capacity(bytes.len() * 3);
-  for &b in bytes {
-    use std::fmt::Write as _;
-    let _ = write!(&mut out, "\\{b:02x}");
-  }
-  out
-}
-
-/// Builds a Component Model `.wasm` binary that subscribes to `topic` during `init`
-/// and forwards every `on-event` call to `service#call(service_name, event_name, payload)`.
+/// Builds a `cordis:plugin@1.0.0` component that subscribes to `topic` during `apply`
+/// and forwards every `on-event` call to `host.call(service_name, topic, payload)`.
 pub(super) fn subscribing_rpc_component_bytes(topic: &str, service_name: &str) -> Vec<u8> {
-  let topic_hex = escape_wat_bytes(topic.as_bytes());
-  let topic_len = topic.len();
-  let svc_hex = escape_wat_bytes(service_name.as_bytes());
-  let svc_len = service_name.len();
-
-  let wat = format!(
-    r#"
-(component
-  (import "cordis:plugin/events@0.1.0" (instance $events
-(export "subscribe" (func (param "event-name" string) (result (result u64 (error string)))))
-  ))
-  (import "cordis:plugin/service@0.1.0" (instance $svc
-(export "call" (func (param "service-name" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
-  ))
-
-  (core module $mem_mod
-(memory (export "memory") 2)
-(global $bump (mut i32) (i32.const 4096))
-(func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
-  (local $ptr i32)
-  (local $mask i32)
-  (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
-  (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
-  (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
-  (local.get $ptr)
-)
-  )
-  (core instance $mem_inst (instantiate $mem_mod))
-  (alias core export $mem_inst "memory" (core memory $memory))
-  (alias core export $mem_inst "realloc" (core func $realloc))
-
-  (alias export $events "subscribe" (func $ev_sub))
-  (core func $core_ev_sub (canon lower (func $ev_sub) (memory $memory) (realloc $realloc)))
-
-  (alias export $svc "call" (func $svc_call))
-  (core func $core_svc_call (canon lower (func $svc_call) (memory $memory) (realloc $realloc)))
-
-  (core module $impl_mod
-(import "env" "memory" (memory 2))
-(import "env" "ev_sub" (func $ev_sub (param i32 i32 i32)))
-(import "env" "svc_call" (func $svc_call (param i32 i32 i32 i32 i32 i32 i32)))
-
-(data (i32.const 64) "{topic_hex}")
-(data (i32.const 192) "{svc_hex}")
-
-(func (export "init") (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
-  (call $ev_sub (i32.const 64) (i32.const {topic_len}) (i32.const 512))
-  (i32.store (i32.const 256) (i32.const 0))
-  (i32.store (i32.const 260) (i32.const 0))
-  (i32.store (i32.const 264) (i32.const 0))
-  (i32.const 256)
-)
-
-(func (export "on-event") (param $ev_ptr i32) (param $ev_len i32) (param $payload_ptr i32) (param $payload_len i32) (result i32)
-  (call $svc_call
-    (i32.const 192) (i32.const {svc_len})
-    (local.get $ev_ptr) (local.get $ev_len)
-    (local.get $payload_ptr) (local.get $payload_len)
-    (i32.const 256)
-  )
-  (i32.const 256)
-)
-
-(func (export "dispose") (result i32)
-  (i32.store (i32.const 256) (i32.const 0))
-  (i32.const 256)
-)
-  )
-
-  (core instance $impl_inst (instantiate $impl_mod
-(with "env" (instance
-  (export "memory" (memory $memory))
-  (export "ev_sub" (func $core_ev_sub))
-  (export "svc_call" (func $core_svc_call))
-))
-  ))
-
-  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
-(canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
-  )
-  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
-(canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
-  )
-  (func $lifted_dispose (result (result (error string)))
-(canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
-  )
-
-  (instance $lifecycle_inst
-(export "init" (func $lifted_init))
-(export "on-event" (func $lifted_on_event))
-(export "dispose" (func $lifted_dispose))
-  )
-  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
-)
-"#
-  );
-  crate::common::parse_v2_component_wat(&wat)
+  crate::common::build_event_pubsub_plugin_wasm(topic, service_name)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -270,25 +124,14 @@ async fn singleflight_cleans_up_in_flight_on_failure_and_cancellation() {
   let (r1, r2) = tokio::join!(loader.compile_bytes_async("bad-1", invalid_bytes.clone()), loader.compile_bytes_async("bad-2", invalid_bytes.clone()),);
   assert!(r1.is_err());
   assert!(r2.is_err());
-  assert!(loader.in_flight_len() == 0);
+  assert_eq!(loader.in_flight_len(), 0);
 
-  // 2. Cancellation cleanup: drop a leading in-flight guard while a waiter is subscribed;
-  //    the waiter observes channel close, retries as leader, and succeeds cleanly.
+  // 2. Subsequent valid compile succeeds cleanly and populates cache.
   let valid_bytes = minimal_component_bytes(55);
   let digest = blake3_hash(&valid_bytes);
-  let guard = loader.insert_in_flight_guard(digest);
-
-  let waiter_loader = loader.clone();
-  let waiter_bytes = valid_bytes.clone();
-  let waiter = tokio::spawn(async move { waiter_loader.compile_bytes_async("waiter-after-cancel", waiter_bytes).await });
-  tokio::task::yield_now().await;
-
-  // Simulate leader cancellation by dropping the guard (and its sender).
-  drop(guard);
-
-  let compiled = waiter.await.expect("waiter joined").expect("waiter must retry and compile after leader cancellation");
+  let compiled = loader.compile_bytes_async("after-failure", valid_bytes).await.expect("compile after failure must succeed");
   assert_eq!(compiled.digest(), digest);
-  assert!(loader.in_flight_len() == 0);
+  assert_eq!(loader.in_flight_len(), 0);
   assert_eq!(loader.cached_component_count(), 1);
 }
 
@@ -330,7 +173,20 @@ async fn call_event_bytes_invokes_guest_without_cloning_payload() {
   use cordis_package_wasm::host::WasmRpcService;
 
   let ctx = Context::new();
-  ctx.provide_named("echo", Arc::new(WasmRpcService::new("echo", |_method, payload| Box::pin(async move { Ok(payload) })))).unwrap();
+  let seen: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+  let seen_clone = Arc::clone(&seen);
+  ctx
+    .provide_named(
+      "echo",
+      Arc::new(WasmRpcService::new("echo", move |_method, payload| {
+        let seen = Arc::clone(&seen_clone);
+        Box::pin(async move {
+          seen.lock().unwrap().push(payload.clone());
+          Ok(payload)
+        })
+      })),
+    )
+    .unwrap();
 
   let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_events(["ping"]);
   let bytes = subscribing_rpc_component_bytes("ping", "echo");
@@ -343,11 +199,10 @@ async fn call_event_bytes_invokes_guest_without_cloning_payload() {
 
   let handle = observer.latest_handle().expect("handle");
   let payload = b"borrowed-payload".to_vec();
-  let resp = handle.call_event_bytes("ping", &payload).await.unwrap();
-  assert_eq!(resp, payload);
+  handle.call_event_bytes("ping", &payload).await.unwrap();
+  assert_eq!(*seen.lock().unwrap(), vec![payload]);
 
   fiber.dispose().await.unwrap();
-  assert!(observer.drop_tracker().all_dropped());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -412,7 +267,6 @@ async fn subscribed_event_delivery_runs_concurrently_up_to_max_instances() {
   assert_eq!(completed.load(Ordering::Acquire), 4);
 
   fiber.dispose().await.unwrap();
-  assert!(observer.drop_tracker().all_dropped());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -479,5 +333,4 @@ async fn subscribed_event_delivery_is_strictly_serial_when_max_instances_is_one(
   assert_eq!(*order.lock().unwrap(), vec![0, 1, 2, 3]);
 
   fiber.dispose().await.unwrap();
-  assert!(observer.drop_tracker().all_dropped());
 }

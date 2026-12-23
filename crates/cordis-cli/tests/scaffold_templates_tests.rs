@@ -71,7 +71,7 @@ fn templates_include_cordis_yml_native_rust_app_and_component_model_wasm_plugin(
   }
 
   let wasm_desc = BuiltinTemplate::WasmPlugin.description();
-  for token in ["cordis:plugin@0.2.0", "cordis-package-sdk", "wasm32-wasip2", "postcard"] {
+  for token in ["cordis:plugin@1.0.0", "cordis-package-sdk", "wasm32-wasip2", "postcard"] {
     assert!(wasm_desc.contains(token), "wasm-plugin description must mention {token}: {wasm_desc}");
   }
 
@@ -123,7 +123,7 @@ fn templates_include_cordis_yml_native_rust_app_and_component_model_wasm_plugin(
   assert!(rust_main.contains("cordis_server"));
   assert!(rust_main.contains("POSTCARD_CONTENT_TYPE"));
 
-  assert!(CANONICAL_CORDIS_PLUGIN_WIT.contains("package cordis:plugin@0.2.0;"));
+  assert!(CANONICAL_CORDIS_PLUGIN_WIT.contains("package cordis:plugin@1.0.0;"));
 
   let wasm_templates: &[(BuiltinTemplate, &str, &str)] = &[
     (BuiltinTemplate::WasmPlugin, "rust", "standard"),
@@ -134,10 +134,10 @@ fn templates_include_cordis_yml_native_rust_app_and_component_model_wasm_plugin(
   ];
 
   for &(tpl, expected_toolchain, expected_profile) in wasm_templates {
-    assert!(tpl.description().contains("cordis:plugin@0.2.0"), "{} description must mention cordis:plugin@0.2.0: {}", tpl.name(), tpl.description());
+    assert!(tpl.description().contains("cordis:plugin@1.0.0"), "{} description must mention cordis:plugin@1.0.0: {}", tpl.name(), tpl.description());
 
     let wit_file = tpl.files().iter().find(|f| f.path == "wit/cordis-plugin.wit").unwrap_or_else(|| panic!("{} must embed wit/cordis-plugin.wit", tpl.name()));
-    assert_eq!(wit_file.contents, CANONICAL_CORDIS_PLUGIN_WIT, "{} wit/cordis-plugin.wit must match crates/cordis-package-wasm/wit/v0_2_0/cordis-plugin.wit", tpl.name());
+    assert_eq!(wit_file.contents, CANONICAL_CORDIS_PLUGIN_WIT, "{} wit/cordis-plugin.wit must match crates/cordis-package-wasm/wit/plugin.wit", tpl.name());
 
     let yml = tpl.files().iter().find(|f| f.path == "cordis.yml").unwrap_or_else(|| panic!("{} must include cordis.yml", tpl.name())).contents;
     assert!(yml.contains("source: ."), "{} cordis.yml must set source: .", tpl.name());

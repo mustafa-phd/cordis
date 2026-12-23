@@ -1,6 +1,10 @@
 pub mod abi {
   use crate::error::WasmHostError;
-  pub use cordis_package_sdk::fs::{WatchEvent as FsWatchEvent, WatchEventKind as FsWatchEventKind};
+  pub use cordis_package_sdk::fs::{
+    DirEntry as FsDirEntry, EntryType as FsEntryType, MkdirRequest as FsMkdirRequest, ReadDirRequest as FsReadDirRequest, ReadDirResponse as FsReadDirResponse, ReadFileRequest as FsReadFileRequest,
+    ReadFileResponse as FsReadFileResponse, RemoveRequest as FsRemoveRequest, RenameRequest as FsRenameRequest, StatRequest as FsStatRequest, Stats as FsStats, WatchEvent as FsWatchEvent,
+    WatchEventKind as FsWatchEventKind, WriteFileRequest as FsWriteFileRequest,
+  };
   pub use cordis_package_sdk::services::env::*;
   pub use cordis_package_sdk::services::http::{HttpRequest as HttpRpcRequest, HttpResponse as HttpRpcResponse};
   pub use cordis_package_sdk::services::kv::*;
@@ -13,8 +17,10 @@ pub mod abi {
   };
   pub use cordis_package_sdk::services::timer::*;
   pub use cordis_package_sdk::services::variables::*;
-  pub use cordis_package_sdk::services::{SERVICE_ENV, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES};
+  pub use cordis_package_sdk::services::{SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES};
   use serde::{Deserialize, Serialize, de::DeserializeOwned};
+  #[cfg(not(target_arch = "wasm32"))]
+  use std::sync::Arc;
 
   pub fn encode_postcard<T: Serialize + ?Sized>(v: &T) -> Result<Vec<u8>, WasmHostError> {
     cordis_core::encode_postcard(v).map_err(WasmHostError::from)
@@ -25,13 +31,25 @@ pub mod abi {
 
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
   pub enum WasmPluginAbiVersion {
-    V0_2_0,
+    V1_0_0,
   }
   impl std::fmt::Display for WasmPluginAbiVersion {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-      f.write_str("0.2.0")
+      f.write_str("1.0.0")
     }
   }
+
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+  pub enum WasmLogLevel {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+  }
+
+  #[cfg(not(target_arch = "wasm32"))]
+  pub type WasmLogSink = Arc<dyn Fn(&str, WasmLogLevel, &str) + Send + Sync + 'static>;
 
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
   pub struct WasmConfigField {
@@ -69,56 +87,33 @@ pub mod abi {
     }
   }
   impl Eq for WasmConfigValue {}
-  impl WasmConfigValue {
-    pub fn estimated_bytes(&self) -> usize {
-      match self {
-        Self::Null | Self::Bool(_) => 1,
-        Self::Int(_) | Self::Float(_) => 8,
-        Self::String(s) => s.len().saturating_add(4),
-        Self::Array(i) => i.len().saturating_mul(4).saturating_add(4),
-        Self::Object(fs) => fs.iter().fold(4, |a, f| a.saturating_add(f.key.len() + 8)),
-      }
-    }
-  }
-  impl WasmConfigEntry {
-    pub fn scalar(key: impl Into<String>, value: WasmConfigValue) -> Self {
-      Self { key: key.into(), value, nodes: Vec::new() }
-    }
-    pub fn estimated_bytes(&self) -> usize {
-      self.nodes.iter().fold(self.key.len().saturating_add(self.value.estimated_bytes()).saturating_add(8), |a, n| a.saturating_add(n.estimated_bytes()))
-    }
-  }
 
+  /// Single-representation binary `postcard` configuration passed to `guest.apply(config)`.
   #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
   pub struct WasmPluginConfig {
-    bytes: Vec<u8>,
-    #[serde(default)]
-    entries: Option<Vec<WasmConfigEntry>>,
+    payload: Vec<u8>,
   }
   impl WasmPluginConfig {
     pub fn empty() -> Self {
       Self::default()
     }
-    pub fn from_raw(bytes: Vec<u8>) -> Self {
-      Self { bytes, entries: None }
-    }
-    pub fn from_entries(entries: Vec<WasmConfigEntry>) -> Self {
-      Self { bytes: Vec::new(), entries: Some(entries) }
+    pub fn from_raw(payload: Vec<u8>) -> Self {
+      Self { payload }
     }
     pub fn from_value<T: Serialize + ?Sized>(v: &T) -> Result<Self, WasmHostError> {
-      Ok(Self::from_raw(encode_postcard(v)?))
+      Ok(Self { payload: encode_postcard(v)? })
+    }
+    pub fn from_entries(entries: &[WasmConfigEntry]) -> Result<Self, WasmHostError> {
+      Self::from_value(entries)
     }
     pub fn as_bytes(&self) -> &[u8] {
-      &self.bytes
-    }
-    pub fn entries(&self) -> Option<&[WasmConfigEntry]> {
-      self.entries.as_deref()
+      &self.payload
     }
     pub fn into_bytes(self) -> Vec<u8> {
-      self.bytes
+      self.payload
     }
     pub fn decode<T: DeserializeOwned>(&self) -> Result<T, WasmHostError> {
-      decode_postcard(&self.bytes)
+      decode_postcard(&self.payload)
     }
   }
 
@@ -143,6 +138,7 @@ pub mod error {
     Instantiate,
     Init,
     Event,
+    Call,
     Dispose,
     Decode,
   }
@@ -151,8 +147,9 @@ pub mod error {
       f.write_str(match self {
         Self::Compile => "compile",
         Self::Instantiate => "instantiate",
-        Self::Init => "init",
+        Self::Init => "apply",
         Self::Event => "on-event",
+        Self::Call => "on-call",
         Self::Dispose => "dispose",
         Self::Decode => "decode",
       })
@@ -306,14 +303,12 @@ pub mod error {
 
   impl fmt::Display for WasmHostError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-      const HINT: &str = "Cordis requires a WebAssembly Component Model binary (wrap core WASI Preview 1 modules with `wasm-tools component new <module>.wasm --adapt wasi_snapshot_preview1.reactor.wasm -o <component>.wasm`)";
+      const HINT: &str = "Cordis requires a WebAssembly Component Model binary";
       match self {
         Self::NativeAddonForbidden { path } => write!(f, "native addon plugin loading is forbidden (use sandboxed .wasm components): {}", path.display()),
         Self::InvalidArtifact { message } => write!(f, "invalid wasm artifact: {message}"),
         Self::UnsupportedCoreModule { path: Some(p) } => write!(f, "unsupported core WebAssembly 1.0 module {}: {HINT}", p.display()),
-        Self::UnsupportedCoreModule { path: None } => {
-          write!(f, "unsupported core WebAssembly 1.0 module: {HINT}")
-        }
+        Self::UnsupportedCoreModule { path: None } => write!(f, "unsupported core WebAssembly 1.0 module: {HINT}"),
         Self::Io { path, source } => write!(f, "failed to read wasm artifact {}: {source}", path.display()),
         Self::FileTooLarge { path, actual_bytes, max_bytes } => write!(f, "wasm artifact {} ({actual_bytes} bytes) exceeds maximum allowed size ({max_bytes} bytes)", path.display()),
         Self::PayloadTooLarge { actual_bytes, max_bytes } => write!(f, "wasm payload ({actual_bytes} bytes) exceeds maximum allowed size ({max_bytes} bytes)"),
@@ -325,26 +320,13 @@ pub mod error {
         Self::InvalidManifest(m) => write!(f, "invalid wasm plugin manifest: {m}"),
         Self::IntegrityMismatch { plugin_name, reason } => write!(f, "integrity verification failed for plugin \"{plugin_name}\": {reason}"),
         Self::MissingSignature { path } => write!(f, "missing detached ML-DSA-65 signature sidecar: {}", path.display()),
-        Self::InvalidSignatureEnvelope { reason } => {
-          write!(f, "invalid ML-DSA-65 signature envelope: {reason}")
-        }
-        Self::UntrustedKey { key_id } => {
-          write!(f, "untrusted ML-DSA-65 signing key: {key_id}")
-        }
+        Self::InvalidSignatureEnvelope { reason } => write!(f, "invalid ML-DSA-65 signature envelope: {reason}"),
+        Self::UntrustedKey { key_id } => write!(f, "untrusted ML-DSA-65 signing key: {key_id}"),
         Self::DigestMismatch { expected, actual } => write!(f, "BLAKE3 artifact digest mismatch: expected {expected}, got {actual}"),
-        Self::InvalidSignature { key_id } => {
-          write!(f, "invalid ML-DSA-65 signature for key {key_id}")
-        }
-        Self::PluginNameMismatch { expected, actual: Some(a) } => {
-          write!(f, "WASM signature plugin_name mismatch: expected \"{expected}\", got \"{a}\" (re-sign with `cordis sign-wasm <plugin>.wasm --key <secret-key.sk> --plugin-name {expected}`)")
-        }
-        Self::PluginNameMismatch { expected, actual: None } => {
-          write!(f, "WASM signature is missing bound plugin_name (expected \"{expected}\"; re-sign with `cordis sign-wasm <plugin>.wasm --key <secret-key.sk> --plugin-name {expected}`)")
-        }
-        Self::UnsignedPluginRejected { plugin_name } => write!(
-          f,
-          "unsigned WASM plugin \"{plugin_name}\" rejected under strict trust policy (sign with `cordis sign-wasm` for default manifests, embed a manifest signature when manifest policy overrides are set, or pass `--allow-unsigned-wasm` for development)"
-        ),
+        Self::InvalidSignature { key_id } => write!(f, "invalid ML-DSA-65 signature for key {key_id}"),
+        Self::PluginNameMismatch { expected, actual: Some(a) } => write!(f, "WASM signature plugin_name mismatch: expected \"{expected}\", got \"{a}\""),
+        Self::PluginNameMismatch { expected, actual: None } => write!(f, "WASM signature is missing bound plugin_name (expected \"{expected}\")"),
+        Self::UnsignedPluginRejected { plugin_name } => write!(f, "unsigned WASM plugin \"{plugin_name}\" rejected under strict trust policy"),
         Self::TaskJoin(m) => write!(f, "wasm host task join error: {m}"),
         Self::Core(e) => write!(f, "cordis core error: {e}"),
         Self::Plugin { context: c, source } => {
@@ -458,8 +440,6 @@ pub mod limits {
     use super::WasmResourceProfile;
     use crate::error::WasmHostError;
     use std::path::PathBuf;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use wasmtime::{StoreLimits, StoreLimitsBuilder};
 
@@ -664,43 +644,15 @@ pub mod limits {
       pub fn clamp_to(&self, c: &Self) -> Self {
         let mut o = c.clone();
         macro_rules! cf {
-                    (min $($f:ident),+ $(,)?) => {
-                        $(o.$f = self.$f.min(c.$f);)+
-                    };
-                    (and $($f:ident),+ $(,)?) => {
-                        $(o.$f = self.$f && c.$f;)+
-                    };
-                }
+          (min $($f:ident),+ $(,)?) => { $(o.$f = self.$f.min(c.$f);)+ };
+          (and $($f:ident),+ $(,)?) => { $(o.$f = self.$f && c.$f;)+ };
+        }
         cf!(
-            min
-            max_memory_bytes,
-            max_payload_bytes,
-            max_stdio_bytes,
-            max_stdio_line_bytes,
-            max_stdio_buffer_bytes,
-            max_wasi_env_entries,
-            max_wasi_args,
-            max_subscriptions,
-            max_event_hops,
-            max_routes_per_plugin,
-            max_head_hooks_per_plugin,
-            max_active_timers,
-            event_queue_capacity,
-            max_concurrent_instances,
-            max_table_elements,
-            max_instances,
-            max_tables,
-            max_memories,
+          min
+          max_memory_bytes, max_payload_bytes, max_stdio_bytes, max_stdio_line_bytes, max_stdio_buffer_bytes, max_wasi_env_entries, max_wasi_args, max_subscriptions, max_event_hops,
+          max_routes_per_plugin, max_head_hooks_per_plugin, max_active_timers, event_queue_capacity, max_concurrent_instances, max_table_elements, max_instances, max_tables, max_memories,
         );
-        cf!(
-            and
-            wasi_allow_stdout,
-            wasi_allow_stderr,
-            wasi_allow_env,
-            wasi_allow_args,
-            wasi_allow_wall_clock,
-            wasi_allow_monotonic_clock,
-        );
+        cf!(and wasi_allow_stdout, wasi_allow_stderr, wasi_allow_env, wasi_allow_args, wasi_allow_wall_clock, wasi_allow_monotonic_clock);
         o.min_timer_interval_ms = self.min_timer_interval_ms.max(c.min_timer_interval_ms);
         o.init_fuel = clamp_opt(self.effective_init_fuel(), c.effective_init_fuel());
         o.initial_fuel = clamp_opt(self.initial_fuel, c.initial_fuel);
@@ -717,13 +669,9 @@ pub mod limits {
         if let Some(o) = overrides {
           o.validate()?;
           macro_rules! set {
-                        ($($f:ident),+ $(,)?) => {
-                            $(if let Some(v) = o.$f { m.$f = v; })+
-                        };
-                        (opt $($f:ident),+ $(,)?) => {
-                            $(if let Some(v) = o.$f { m.$f = Some(v); })+
-                        };
-                    }
+            ($($f:ident),+ $(,)?) => { $(if let Some(v) = o.$f { m.$f = v; })+ };
+            (opt $($f:ident),+ $(,)?) => { $(if let Some(v) = o.$f { m.$f = Some(v); })+ };
+          }
           set!(
             max_memory_bytes, max_payload_bytes, max_stdio_line_bytes, max_subscriptions, max_event_hops, max_routes_per_plugin, max_head_hooks_per_plugin, max_active_timers, min_timer_interval_ms,
             event_queue_capacity, max_concurrent_instances, max_table_elements, max_instances, max_tables, max_memories
@@ -741,39 +689,6 @@ pub mod limits {
       match (r, m) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
-      }
-    }
-
-    #[derive(Debug, Default)]
-    pub struct StoreDropTracker {
-      active: AtomicUsize,
-      dropped: AtomicUsize,
-    }
-    impl StoreDropTracker {
-      pub fn new() -> Arc<Self> {
-        Arc::new(Self::default())
-      }
-      pub fn active_count(&self) -> usize {
-        self.active.load(Ordering::SeqCst)
-      }
-      pub fn dropped_count(&self) -> usize {
-        self.dropped.load(Ordering::SeqCst)
-      }
-      pub fn all_dropped(&self) -> bool {
-        self.dropped_count() > 0 && self.active_count() == 0
-      }
-      pub(crate) fn guard(self: &Arc<Self>) -> StoreDropGuard {
-        self.active.fetch_add(1, Ordering::SeqCst);
-        StoreDropGuard { tracker: Arc::clone(self) }
-      }
-    }
-    pub(crate) struct StoreDropGuard {
-      tracker: Arc<StoreDropTracker>,
-    }
-    impl Drop for StoreDropGuard {
-      fn drop(&mut self) {
-        self.tracker.active.fetch_sub(1, Ordering::SeqCst);
-        self.tracker.dropped.fetch_add(1, Ordering::SeqCst);
       }
     }
   }

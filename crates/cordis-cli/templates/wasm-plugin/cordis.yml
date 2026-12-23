@@ -1,4 +1,4 @@
-# Cordis configuration for {{project_name}} (cordis:plugin@0.2.0)
+# Cordis configuration for {{project_name}} (cordis:plugin@1.0.0)
 # Develop with live reload using `cordis dev` (ephemeral ML-DSA-65 dev signing).
 # For signed production builds:
 #   cordis keygen

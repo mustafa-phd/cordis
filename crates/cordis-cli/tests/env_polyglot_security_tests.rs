@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cordis_cli::include::{ComponentMap, parse_yaml};
+use cordis_cli::wasm_bridges::ServerRouteRegistry;
 use cordis_cli::{
   BuildError, DEFAULT_IGNORED_WATCH_DIRS, EnvLoadOptions, KeygenOptions, PluginToolchain, ResolvedPluginBuild, SignWasmOptions, Supervisor, VerifyWasmOptions, WorkerConfig, WorkerLaunchSpec,
   build_single_plugin_with_signing, check_yaml_content, extra_env_pairs, is_allowed_preset_compiler, is_dangerous_env_key, load_cli_env_for_config_with_process_env, load_secret_key,
@@ -13,7 +14,6 @@ use cordis_cli::{
 use cordis_core::{Context, FiberOptions};
 use cordis_fs::Fs;
 use cordis_logger::LoggerService;
-use cordis_package_wasm::ServerRouteRegistry;
 
 struct TempDir(PathBuf);
 impl TempDir {
