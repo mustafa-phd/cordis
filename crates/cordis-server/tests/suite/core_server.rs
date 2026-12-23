@@ -923,3 +923,68 @@ async fn sse_retry_comment_and_keepalive_heartbeats() {
 
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn sse_data_splits_all_line_endings_and_blocks_cr_injection() {
+  use cordis_server::sse::{SseEvent, SseKeepAlive};
+  use futures_util::{StreamExt, stream};
+
+  // Wire encoding for empty, bare CR, consecutive CR, mixed CRLF/CR/LF, and trailing CR
+  for (input, expected) in [
+    ("", b"data: \n\n".as_slice()),
+    ("a\rb", b"data: a\ndata: b\n\n".as_slice()),
+    ("a\r\rb", b"data: a\ndata: \ndata: b\n\n".as_slice()),
+    ("a\r\nb\rc\nd", b"data: a\ndata: b\ndata: c\ndata: d\n\n".as_slice()),
+    ("hello\r", b"data: hello\ndata: \n\n".as_slice()),
+    ("hello\r\n", b"data: hello\ndata: \n\n".as_slice()),
+    ("hello\n", b"data: hello\ndata: \n\n".as_slice()),
+    ("\n\r", b"data: \ndata: \ndata: \n\n".as_slice()),
+  ] {
+    let frame = SseEvent::new().data(input).into_bytes();
+    assert!(!frame.contains(&b'\r'), "raw CR leaked for input {input:?}: {frame:?}");
+    assert_eq!(&frame[..], expected, "unexpected frame for input {input:?}");
+  }
+
+  // Reject CR/LF (and NUL for id) in event, id, comment, and keep-alive text
+  for bad in ["bad\rval", "bad\nval", "bad\r\nval"] {
+    assert!(SseEvent::new().event(bad).is_err());
+    assert!(SseEvent::new().id(bad).is_err());
+    assert!(SseEvent::new().comment(bad).is_err());
+    assert!(SseKeepAlive::new().text(bad).is_err());
+  }
+  assert!(SseEvent::new().id("bad\0id").is_err());
+
+  // Live HTTP round-trip via cordis-http WHATWG SseStream
+  let untrusted = "hello\r\revent: injected\rid: spoofed\rretry: 100\rdata: marker";
+  let frame = SseEvent::new().event("message").unwrap().id("1").unwrap().data(untrusted).into_bytes();
+  assert!(!frame.contains(&b'\r'), "serialized SSE frame must not contain bare CR");
+
+  let ctx = Context::new();
+  let server = Server::start(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).await.unwrap();
+  server
+    .get(
+      &ctx,
+      "/sse-cr",
+      Arc::new(move |_, res, _| {
+        Box::pin(async move {
+          let ev = SseEvent::new().event("message")?.id("1")?.data(untrusted);
+          res.sse(stream::iter([Ok::<_, ServerError>(ev)]));
+          Ok(None)
+        })
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+
+  let http = cordis_http::Http::register(&ctx, Default::default()).unwrap();
+  let resp = http.get(format!("{}/sse-cr", server.public_url())).send().await.unwrap();
+  assert_eq!(resp.status, 200);
+  let events: Vec<_> = resp.sse().collect::<Vec<_>>().await.into_iter().map(Result::unwrap).collect();
+  assert_eq!(events.len(), 1, "bare CR must not split into synthetic SSE events: {events:?}");
+  assert_eq!(events[0].event, "message");
+  assert_eq!(events[0].id.as_deref(), Some("1"));
+  assert_eq!(events[0].retry, None);
+  assert_eq!(events[0].data, "hello\n\nevent: injected\nid: spoofed\nretry: 100\ndata: marker");
+
+  ctx.fiber().dispose().await.unwrap();
+}
