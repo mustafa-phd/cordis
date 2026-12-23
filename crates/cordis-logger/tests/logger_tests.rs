@@ -6,7 +6,9 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use cordis_logger::{ConsoleExporter, Exporter, ExporterConfig, LogLevelFilter, LogValue, LoggerLevel, LoggerService, LoggerType, Message, OutputFormat, render_json, render_pretty};
+use cordis_logger::{
+  ConsoleExporter, DEFAULT_REDACT_CENSOR, Exporter, ExporterConfig, LogLevelFilter, LogValue, LoggerLevel, LoggerService, LoggerType, Message, OutputFormat, RedactConfig, render_json, render_pretty,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use cordis_logger::{FileExporter, FileExporterConfig, RotationPolicy};
 
@@ -2481,4 +2483,224 @@ fn file_exporter_surfaces_errors_through_service_and_skips_directory_collisions(
     assert_eq!(count_reports(), 2, "second outage after recovery must emit a new logger error report");
     assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "untouched\n");
   }
+}
+
+#[test]
+fn redact_config_matching_case_insensitive_dot_paths_wildcards_and_serde() {
+  let default_cfg = RedactConfig::default();
+  assert!(default_cfg.is_empty());
+  assert_eq!(default_cfg.censor, DEFAULT_REDACT_CENSOR);
+  assert!(!default_cfg.remove);
+  assert!(!default_cfg.matches("password"));
+
+  let cfg = RedactConfig::new(["password", "req.headers.authorization", "req.headers.*", "*.secret", "**.api_key", "*token*", ""]);
+  // Case-insensitive exact keys.
+  assert!(cfg.matches("password"));
+  assert!(cfg.matches("PASSWORD"));
+  assert!(cfg.matches("Password"));
+  assert!(!cfg.matches("password_hint"));
+  assert!(!cfg.matches("user.password"));
+
+  // Dot-path & single-segment wildcards.
+  assert!(cfg.matches("req.headers.authorization"));
+  assert!(cfg.matches("Req.Headers.Authorization"));
+  assert!(cfg.matches("req.headers.cookie"));
+  assert!(!cfg.matches("req.headers.nested.cookie"));
+  assert!(cfg.matches("db.secret"));
+  assert!(cfg.matches("AUTH.SECRET"));
+  assert!(!cfg.matches("secret"));
+  assert!(!cfg.matches("a.b.secret"));
+
+  // Multi-segment `**` wildcard.
+  assert!(cfg.matches("api_key"));
+  assert!(cfg.matches("auth.api_key"));
+  assert!(cfg.matches("a.b.c.API_KEY"));
+  assert!(!cfg.matches("a.b.c.api_key_id"));
+
+  // Intra-segment glob `*`.
+  assert!(cfg.matches("access_token"));
+  assert!(cfg.matches("csrfToken"));
+  assert!(cfg.matches("TOKEN"));
+  assert!(!cfg.matches("user.access_token"));
+
+  // Empty pattern never matches, non-sensitive keys untouched.
+  assert!(!cfg.matches("username"));
+  assert!(!cfg.matches("req.method"));
+
+  // Serde `#[serde(default)]` backwards compatibility.
+  let from_partial: RedactConfig = serde_json::from_str(r#"{"paths":["password"]}"#).expect("deserialize partial RedactConfig");
+  assert_eq!(from_partial.paths, vec!["password"]);
+  assert_eq!(from_partial.censor, DEFAULT_REDACT_CENSOR);
+  assert!(!from_partial.remove);
+
+  let from_empty: RedactConfig = serde_json::from_str("{}").expect("deserialize empty RedactConfig");
+  assert_eq!(from_empty, RedactConfig::default());
+}
+
+#[test]
+fn redact_service_dispatch_protects_buffer_pretty_json_and_child_and_extra_fields() {
+  let svc = LoggerService::new();
+  if let Some(cid) = svc.console_exporter_id() {
+    svc.remove_exporter(cid);
+  }
+  let rec = Arc::new(RecordingExporter::new(ExporterConfig::new().with_default_level(LoggerLevel::Debug.as_u8())));
+  svc.register_exporter(rec.clone());
+
+  let redact = RedactConfig::new(["password", "req.headers.authorization", "*.secret", "*token*"]);
+  svc.set_redact_config(redact.clone());
+  assert_eq!(svc.redact_config(), redact);
+
+  let parent = svc.logger("auth");
+  let child = parent.child([("user".to_owned(), LogValue::from("alice")), ("PASSWORD".to_owned(), LogValue::from("hunter2")), ("db.secret".to_owned(), LogValue::from("s3cr3t"))]);
+
+  child.info_fields(vec!["login attempt".into()], [("req.headers.Authorization", LogValue::from("Bearer xyz-999")), ("access_token", LogValue::from("tok-12345")), ("status", LogValue::from(200u64))]);
+
+  let extra = BTreeMap::from([("password".to_owned(), LogValue::from("topsecret")), ("env".to_owned(), LogValue::from("prod"))]);
+  svc.log_with_bindings(LoggerType::Info, LoggerLevel::Info.as_u8(), vec!["direct".into()], "auth:direct", None, None, &extra);
+
+  // Verify in-memory buffer has zero unredacted secrets.
+  let buffered = svc.buffer_snapshot();
+  assert_eq!(buffered.len(), 2);
+  let b0 = &buffered[0];
+  assert_eq!(b0.bindings.get("user"), Some(&LogValue::from("alice")));
+  assert_eq!(b0.bindings.get("status"), Some(&LogValue::from(200u64)));
+  assert_eq!(b0.bindings.get("PASSWORD"), Some(&LogValue::from(DEFAULT_REDACT_CENSOR)));
+  assert_eq!(b0.bindings.get("db.secret"), Some(&LogValue::from(DEFAULT_REDACT_CENSOR)));
+  assert_eq!(b0.bindings.get("req.headers.Authorization"), Some(&LogValue::from(DEFAULT_REDACT_CENSOR)));
+  assert_eq!(b0.bindings.get("access_token"), Some(&LogValue::from(DEFAULT_REDACT_CENSOR)));
+
+  let b1 = &buffered[1];
+  assert_eq!(b1.bindings.get("password"), Some(&LogValue::from(DEFAULT_REDACT_CENSOR)));
+  assert_eq!(b1.bindings.get("env"), Some(&LogValue::from("prod")));
+
+  // Verify exported record matches pretty and JSON redaction with zero secret leaks.
+  let exported = rec.records.lock().unwrap();
+  assert_eq!(exported.len(), 2);
+  let pretty = render_pretty(&exported[0]);
+  assert!(pretty.contains("user=alice"));
+  assert!(pretty.contains("status=200"));
+  assert!(pretty.contains("PASSWORD=[Redacted]"));
+  assert!(pretty.contains("req.headers.Authorization=[Redacted]"));
+  for secret in ["hunter2", "s3cr3t", "Bearer xyz-999", "tok-12345"] {
+    assert!(!pretty.contains(secret), "pretty output leaked {secret}: {pretty}");
+  }
+
+  let json_str = render_json(&exported[0]);
+  let json_val: serde_json::Value = serde_json::from_str(&json_str).expect("valid JSON");
+  assert_eq!(json_val["user"], "alice");
+  assert_eq!(json_val["status"], 200);
+  assert_eq!(json_val["PASSWORD"], DEFAULT_REDACT_CENSOR);
+  assert_eq!(json_val["db.secret"], DEFAULT_REDACT_CENSOR);
+  assert_eq!(json_val["req.headers.Authorization"], DEFAULT_REDACT_CENSOR);
+  assert_eq!(json_val["access_token"], DEFAULT_REDACT_CENSOR);
+  for secret in ["hunter2", "s3cr3t", "Bearer xyz-999", "tok-12345"] {
+    assert!(!json_str.contains(secret), "JSON output leaked {secret}: {json_str}");
+  }
+  drop(exported);
+
+  // Clearing redaction restores passthrough fast path.
+  svc.set_redact_config(RedactConfig::default());
+  assert!(svc.redact_config().is_empty());
+  parent.info_fields(vec!["cleared".into()], [("password", LogValue::from("visible-now"))]);
+  let after_clear = svc.buffer_snapshot();
+  assert_eq!(after_clear.last().unwrap().bindings.get("password"), Some(&LogValue::from("visible-now")));
+}
+
+#[test]
+fn redact_custom_censor_and_remove_mode() {
+  let svc = LoggerService::new();
+  if let Some(cid) = svc.console_exporter_id() {
+    svc.remove_exporter(cid);
+  }
+  let log = svc.logger("api").child([("req_id".to_owned(), LogValue::from("r-1")), ("api_key".to_owned(), LogValue::from("k-secret"))]);
+
+  // Custom censor string.
+  svc.set_redact_config(RedactConfig::new(["api_key", "password"]).with_censor("***REDACTED***"));
+  log.info_fields(vec!["custom censor".into()], [("password", LogValue::from("pw-1")), ("ok", LogValue::from(true))]);
+
+  // Key removal mode (`remove: true`).
+  svc.set_redact_config(RedactConfig::new(["api_key", "password"]).with_remove(true));
+  log.info_fields(vec!["remove mode".into()], [("password", LogValue::from("pw-2")), ("ok", LogValue::from(true))]);
+
+  let snap = svc.buffer_snapshot();
+  assert_eq!(snap.len(), 2);
+
+  // Record 0: custom censor.
+  assert_eq!(snap[0].bindings.get("api_key"), Some(&LogValue::from("***REDACTED***")));
+  assert_eq!(snap[0].bindings.get("password"), Some(&LogValue::from("***REDACTED***")));
+  assert_eq!(snap[0].bindings.get("req_id"), Some(&LogValue::from("r-1")));
+  assert_eq!(snap[0].bindings.get("ok"), Some(&LogValue::from(true)));
+
+  // Record 1: removed keys completely absent from buffer, pretty, and JSON.
+  assert!(!snap[1].bindings.contains_key("api_key"));
+  assert!(!snap[1].bindings.contains_key("password"));
+  assert_eq!(snap[1].bindings.get("req_id"), Some(&LogValue::from("r-1")));
+  assert_eq!(snap[1].bindings.get("ok"), Some(&LogValue::from(true)));
+
+  let pretty = render_pretty(&snap[1]);
+  assert!(!pretty.contains("api_key") && !pretty.contains("password") && !pretty.contains("k-secret") && !pretty.contains("pw-2"));
+  assert!(pretty.contains("req_id=r-1") && pretty.contains("ok=true"));
+
+  let json_val: serde_json::Value = serde_json::from_str(&render_json(&snap[1])).expect("valid JSON");
+  assert!(json_val.get("api_key").is_none());
+  assert!(json_val.get("password").is_none());
+  assert_eq!(json_val["req_id"], "r-1");
+  assert_eq!(json_val["ok"], true);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn redact_e2e_console_pretty_json_and_file_exporter_per_exporter_config() {
+  struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+  impl std::io::Write for SharedBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+      self.0.lock().unwrap().extend_from_slice(buf);
+      Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+      Ok(())
+    }
+  }
+
+  let dir = TempDirGuard::new("redact-e2e");
+  let file_path = dir.join("redacted.jsonl");
+
+  let pretty_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+  let json_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+
+  let svc = LoggerService::new();
+  if let Some(cid) = svc.console_exporter_id() {
+    svc.remove_exporter(cid);
+  }
+  svc.set_redact_config(RedactConfig::new(["password", "req.headers.authorization"]));
+  svc.register_exporter(Arc::new(ConsoleExporter::with_writer(ExporterConfig::new().with_format(OutputFormat::Pretty), SharedBuf(Arc::clone(&pretty_buf)))));
+  svc.register_exporter(Arc::new(ConsoleExporter::with_writer(ExporterConfig::new().with_format(OutputFormat::Json), SharedBuf(Arc::clone(&json_buf)))));
+  // File exporter adds an extra per-exporter redaction rule for `internal_note`.
+  let file_exp_cfg = ExporterConfig::new().with_format(OutputFormat::Json).with_redact(RedactConfig::new(["internal_note"]).with_remove(true));
+  svc.register_exporter(Arc::new(FileExporter::new(FileExporterConfig::new(&file_path).with_exporter_config(file_exp_cfg)).expect("create file exporter")));
+
+  let log = svc.logger("http").child([("password".to_owned(), LogValue::from("p@ss")), ("req_id".to_owned(), LogValue::from("req-7"))]);
+  log.info_fields(vec!["handled".into()], [("req.headers.authorization", LogValue::from("Bearer abc")), ("internal_note", LogValue::from("debug-only"))]);
+  svc.flush();
+
+  let pretty_out = String::from_utf8(pretty_buf.lock().unwrap().clone()).unwrap();
+  assert!(pretty_out.contains("password=[Redacted]"));
+  assert!(pretty_out.contains("req.headers.authorization=[Redacted]"));
+  assert!(pretty_out.contains("req_id=req-7"));
+  assert!(pretty_out.contains("internal_note=debug-only"));
+  assert!(!pretty_out.contains("p@ss") && !pretty_out.contains("Bearer abc"));
+
+  let json_out = String::from_utf8(json_buf.lock().unwrap().clone()).unwrap();
+  let json_rec: serde_json::Value = serde_json::from_str(json_out.trim()).expect("valid console JSON");
+  assert_eq!(json_rec["password"], DEFAULT_REDACT_CENSOR);
+  assert_eq!(json_rec["req.headers.authorization"], DEFAULT_REDACT_CENSOR);
+  assert_eq!(json_rec["req_id"], "req-7");
+  assert_eq!(json_rec["internal_note"], "debug-only");
+
+  let file_out = std::fs::read_to_string(&file_path).expect("read redacted file");
+  let file_rec: serde_json::Value = serde_json::from_str(file_out.trim()).expect("valid file JSON");
+  assert_eq!(file_rec["password"], DEFAULT_REDACT_CENSOR);
+  assert_eq!(file_rec["req.headers.authorization"], DEFAULT_REDACT_CENSOR);
+  assert_eq!(file_rec["req_id"], "req-7");
+  assert!(file_rec.get("internal_note").is_none(), "per-exporter remove rule must drop internal_note");
 }

@@ -176,126 +176,63 @@ impl fmt::Display for LogValue {
     }
   }
 }
-impl From<String> for LogValue {
-  fn from(v: String) -> Self {
-    Self::String(v)
-  }
+macro_rules! impl_log_value_from {
+  ($variant:ident: $($ty:ty),+ $(,)?) => {
+    $(
+      impl From<$ty> for LogValue {
+        fn from(v: $ty) -> Self {
+          Self::$variant(v.into())
+        }
+      }
+    )+
+  };
+  ($variant:ident as $target:ty: $($ty:ty),+ $(,)?) => {
+    $(
+      impl From<$ty> for LogValue {
+        fn from(v: $ty) -> Self {
+          Self::$variant(v as $target)
+        }
+      }
+    )+
+  };
 }
-impl From<&str> for LogValue {
-  fn from(v: &str) -> Self {
-    Self::String(v.to_owned())
-  }
-}
-impl From<i8> for LogValue {
-  fn from(v: i8) -> Self {
-    Self::Int(i64::from(v))
-  }
-}
-impl From<i16> for LogValue {
-  fn from(v: i16) -> Self {
-    Self::Int(i64::from(v))
-  }
-}
-impl From<i32> for LogValue {
-  fn from(v: i32) -> Self {
-    Self::Int(i64::from(v))
-  }
-}
-impl From<i64> for LogValue {
-  fn from(v: i64) -> Self {
-    Self::Int(v)
-  }
-}
-impl From<isize> for LogValue {
-  fn from(v: isize) -> Self {
-    Self::Int(v as i64)
-  }
-}
-impl From<u8> for LogValue {
-  fn from(v: u8) -> Self {
-    Self::Uint(u64::from(v))
-  }
-}
-impl From<u16> for LogValue {
-  fn from(v: u16) -> Self {
-    Self::Uint(u64::from(v))
-  }
-}
-impl From<u32> for LogValue {
-  fn from(v: u32) -> Self {
-    Self::Uint(u64::from(v))
-  }
-}
-impl From<u64> for LogValue {
-  fn from(v: u64) -> Self {
-    Self::Uint(v)
-  }
-}
-impl From<usize> for LogValue {
-  fn from(v: usize) -> Self {
-    Self::Uint(v as u64)
-  }
-}
-impl From<f32> for LogValue {
-  fn from(v: f32) -> Self {
-    Self::Float(f64::from(v))
-  }
-}
-impl From<f64> for LogValue {
-  fn from(v: f64) -> Self {
-    Self::Float(v)
-  }
-}
-impl From<bool> for LogValue {
-  fn from(v: bool) -> Self {
-    Self::Bool(v)
-  }
-}
+impl_log_value_from!(String: String, &str);
+impl_log_value_from!(Int: i8, i16, i32, i64);
+impl_log_value_from!(Int as i64: isize);
+impl_log_value_from!(Uint: u8, u16, u32, u64);
+impl_log_value_from!(Uint as u64: usize);
+impl_log_value_from!(Float: f32, f64);
+impl_log_value_from!(Bool: bool);
 impl<T: Into<LogValue>> From<Option<T>> for LogValue {
   fn from(v: Option<T>) -> Self {
-    match v {
-      Some(inner) => inner.into(),
-      None => Self::Null,
-    }
+    v.map_or(Self::Null, Into::into)
   }
 }
 
-mod arc_str_serde {
-  use serde::{Deserialize, Deserializer, Serializer};
-  use std::sync::Arc;
-  pub fn serialize<S: Serializer>(v: &Arc<str>, s: S) -> Result<S::Ok, S::Error> {
-    s.serialize_str(v)
-  }
-  pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<str>, D::Error> {
-    String::deserialize(d).map(Arc::from)
-  }
+fn ser_arc<T: ?Sized + Serialize, S: serde::Serializer>(v: &Arc<T>, s: S) -> Result<S::Ok, S::Error> {
+  v.as_ref().serialize(s)
 }
 
-mod arc_bindings_serde {
-  use super::LogValue;
-  use serde::{Deserialize, Deserializer, Serialize, Serializer};
-  use std::collections::BTreeMap;
-  use std::sync::Arc;
-  pub fn serialize<S: Serializer>(v: &Arc<BTreeMap<String, LogValue>>, s: S) -> Result<S::Ok, S::Error> {
-    v.as_ref().serialize(s)
-  }
-  pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<BTreeMap<String, LogValue>>, D::Error> {
-    BTreeMap::<String, LogValue>::deserialize(d).map(Arc::new)
-  }
+fn de_arc_str<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Arc<str>, D::Error> {
+  String::deserialize(d).map(Arc::from)
+}
+
+fn de_arc<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(d: D) -> Result<Arc<T>, D::Error> {
+  T::deserialize(d).map(Arc::new)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
   pub sn: u64,
   pub ts: u64,
-  #[serde(with = "arc_str_serde")]
+  #[serde(serialize_with = "ser_arc", deserialize_with = "de_arc_str")]
   pub name: Arc<str>,
   #[serde(rename = "type")]
   pub kind: LoggerType,
   pub level: u8,
   pub args: Vec<LogValue>,
   pub fiber: Option<String>,
-  #[serde(default, with = "arc_bindings_serde")]
+  #[serde(default, serialize_with = "ser_arc", deserialize_with = "de_arc")]
   pub bindings: Arc<BTreeMap<String, LogValue>>,
 }
 impl Message {
@@ -337,10 +274,113 @@ impl OutputFormat {
   }
 }
 
+pub const DEFAULT_REDACT_CENSOR: &str = "[Redacted]";
+
+fn wildcard_match<T>(pat: &[T], text: &[T], is_wild: impl Fn(&T) -> bool, eq: impl Fn(&T, &T) -> bool) -> bool {
+  let (mut pi, mut ti, mut star) = (0, 0, None);
+  while ti < text.len() {
+    if pi < pat.len() && is_wild(&pat[pi]) {
+      star = Some((pi, ti));
+      pi += 1;
+    } else if pi < pat.len() && eq(&pat[pi], &text[ti]) {
+      pi += 1;
+      ti += 1;
+    } else if let Some((sp, st)) = star {
+      star = Some((sp, st + 1));
+      pi = sp + 1;
+      ti = st + 1;
+    } else {
+      return false;
+    }
+  }
+  while pi < pat.len() && is_wild(&pat[pi]) {
+    pi += 1;
+  }
+  pi == pat.len()
+}
+
+fn match_segment(pat: &[u8], text: &[u8]) -> bool {
+  wildcard_match(pat, text, |&b| b == b'*', u8::eq_ignore_ascii_case)
+}
+
+fn match_path(pattern: &str, key: &str) -> bool {
+  if pattern.is_empty() {
+    return false;
+  }
+  if !pattern.contains('.') && !key.contains('.') {
+    return match_segment(pattern.as_bytes(), key.as_bytes());
+  }
+  let pat: Vec<&str> = pattern.split('.').collect();
+  let segs: Vec<&str> = key.split('.').collect();
+  wildcard_match(&pat, &segs, |&s| s == "**", |p, k| match_segment(p.as_bytes(), k.as_bytes()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RedactConfig {
+  pub paths: Vec<String>,
+  pub censor: String,
+  pub remove: bool,
+}
+impl Default for RedactConfig {
+  fn default() -> Self {
+    Self { paths: Vec::new(), censor: DEFAULT_REDACT_CENSOR.to_owned(), remove: false }
+  }
+}
+impl RedactConfig {
+  pub fn new(paths: impl IntoIterator<Item = impl Into<String>>) -> Self {
+    Self { paths: paths.into_iter().map(Into::into).collect(), ..Self::default() }
+  }
+  pub fn with_path(mut self, path: impl Into<String>) -> Self {
+    self.paths.push(path.into());
+    self
+  }
+  pub fn with_paths(mut self, paths: impl IntoIterator<Item = impl Into<String>>) -> Self {
+    self.paths.extend(paths.into_iter().map(Into::into));
+    self
+  }
+  pub fn with_censor(mut self, censor: impl Into<String>) -> Self {
+    self.censor = censor.into();
+    self
+  }
+  pub fn with_remove(mut self, remove: bool) -> Self {
+    self.remove = remove;
+    self
+  }
+  pub fn is_empty(&self) -> bool {
+    self.paths.is_empty()
+  }
+  pub fn matches(&self, key: &str) -> bool {
+    self.paths.iter().any(|p| match_path(p, key))
+  }
+  pub fn apply_to_map(&self, map: &mut BTreeMap<String, LogValue>) {
+    if self.paths.is_empty() {
+      return;
+    }
+    if self.remove {
+      map.retain(|k, _| !self.matches(k));
+    } else {
+      for (k, v) in map.iter_mut() {
+        if self.matches(k) {
+          *v = LogValue::String(self.censor.clone());
+        }
+      }
+    }
+  }
+  fn apply_to_arc(&self, bindings: &Arc<BTreeMap<String, LogValue>>) -> Option<Arc<BTreeMap<String, LogValue>>> {
+    bindings.keys().any(|k| self.matches(k)).then(|| {
+      let mut map = (**bindings).clone();
+      self.apply_to_map(&mut map);
+      Arc::new(map)
+    })
+  }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExporterConfig {
   pub levels: Option<HashMap<String, u8>>,
   pub format: OutputFormat,
+  pub redact: Option<RedactConfig>,
 }
 impl ExporterConfig {
   pub fn new() -> Self {
@@ -360,6 +400,10 @@ impl ExporterConfig {
   }
   pub fn with_format(mut self, format: OutputFormat) -> Self {
     self.format = format;
+    self
+  }
+  pub fn with_redact(mut self, redact: RedactConfig) -> Self {
+    self.redact = (!redact.is_empty()).then_some(redact);
     self
   }
   pub fn effective_level(&self, name: &str, fallback: Option<u8>) -> u8 {
@@ -386,10 +430,11 @@ struct Entry {
   err: AtomicU64,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct RegistrySnapshot {
   exporters: Vec<Arc<Entry>>,
   env_filter: Option<LogLevelFilter>,
+  redact: Option<Arc<RedactConfig>>,
 }
 
 struct Registry {
@@ -430,7 +475,7 @@ impl LoggerService {
     #[cfg(target_arch = "wasm32")]
     let env_filter = None;
     let console = Arc::new(Entry { id: 1, exp: Arc::new(ConsoleExporter::new()), cfg: ExporterConfig::default(), ok: AtomicU64::new(0), err: AtomicU64::new(0) });
-    let snapshot = Arc::new(RegistrySnapshot { exporters: vec![console], env_filter });
+    let snapshot = Arc::new(RegistrySnapshot { exporters: vec![console], env_filter, redact: None });
     Self {
       inner: Arc::new(ServiceInner {
         registry: RwLock::new(Registry { snapshot, console_id: Some(1), next_id: 1 }),
@@ -456,9 +501,9 @@ impl LoggerService {
     let mut reg = write_lock(&self.inner.registry);
     reg.next_id += 1;
     let (id, cfg) = (reg.next_id, exp.config());
-    let mut exporters = reg.snapshot.exporters.clone();
-    exporters.push(Arc::new(Entry { id, exp, cfg, ok: AtomicU64::new(0), err: AtomicU64::new(0) }));
-    reg.snapshot = Arc::new(RegistrySnapshot { exporters, env_filter: reg.snapshot.env_filter.clone() });
+    let mut snap = (*reg.snapshot).clone();
+    snap.exporters.push(Arc::new(Entry { id, exp, cfg, ok: AtomicU64::new(0), err: AtomicU64::new(0) }));
+    reg.snapshot = Arc::new(snap);
     self.inner.generation.fetch_add(1, Ordering::Release);
     id
   }
@@ -467,19 +512,32 @@ impl LoggerService {
     if !reg.snapshot.exporters.iter().any(|e| e.id == id) {
       return false;
     }
-    let exporters = reg.snapshot.exporters.iter().filter(|e| e.id != id).cloned().collect();
-    reg.snapshot = Arc::new(RegistrySnapshot { exporters, env_filter: reg.snapshot.env_filter.clone() });
+    let mut snap = (*reg.snapshot).clone();
+    snap.exporters.retain(|e| e.id != id);
+    reg.snapshot = Arc::new(snap);
     if reg.console_id == Some(id) {
       reg.console_id = None;
     }
     self.inner.generation.fetch_add(1, Ordering::Release);
     true
   }
-  pub fn refresh_env_log_filter_from<F: Fn(&str) -> Option<String>>(&self, get_var: F) {
-    let filter = env_filter(get_var);
+  fn update_snapshot(&self, bump_gen: bool, f: impl FnOnce(&mut RegistrySnapshot)) {
     let mut reg = write_lock(&self.inner.registry);
-    reg.snapshot = Arc::new(RegistrySnapshot { exporters: reg.snapshot.exporters.clone(), env_filter: filter });
-    self.inner.generation.fetch_add(1, Ordering::Release);
+    let mut snap = (*reg.snapshot).clone();
+    f(&mut snap);
+    reg.snapshot = Arc::new(snap);
+    if bump_gen {
+      self.inner.generation.fetch_add(1, Ordering::Release);
+    }
+  }
+  pub fn refresh_env_log_filter_from<F: Fn(&str) -> Option<String>>(&self, get_var: F) {
+    self.update_snapshot(true, |snap| snap.env_filter = env_filter(get_var));
+  }
+  pub fn set_redact_config(&self, config: RedactConfig) {
+    self.update_snapshot(false, |snap| snap.redact = (!config.is_empty()).then(|| Arc::new(config)));
+  }
+  pub fn redact_config(&self) -> RedactConfig {
+    read_lock(&self.inner.registry).snapshot.redact.as_deref().cloned().unwrap_or_default()
   }
   pub fn set_buffer_size(&self, capacity: usize) {
     let prev = self.inner.buffer_cap.swap(capacity, Ordering::AcqRel);
@@ -573,23 +631,9 @@ impl LoggerService {
     let mut args = Some(args);
     let mut extra_fields = extra_fields;
     let mut msg: Option<Arc<Message>> = None;
+    let redact = snap.redact.as_deref();
     let mut make_msg = || {
-      let merged = match extra_fields.take() {
-        None => Arc::clone(bindings),
-        Some(fields) => {
-          let mut iter = fields.into_iter();
-          if let Some((k, v)) = iter.next() {
-            let mut map = (**bindings).clone();
-            map.insert(k.into(), v);
-            for (k, v) in iter {
-              map.insert(k.into(), v);
-            }
-            Arc::new(map)
-          } else {
-            Arc::clone(bindings)
-          }
-        }
-      };
+      let merged = merge_and_redact_bindings(bindings, extra_fields.take(), redact);
       Arc::new(Message {
         sn: self.inner.seq.0.fetch_add(1, Ordering::Relaxed) + 1,
         ts: now_ms(),
@@ -657,12 +701,29 @@ impl LoggerService {
       }
     }
 
-    if !failures.is_empty() {
-      for err in failures {
-        self.dispatch(LoggerType::Error, 0, vec![LogValue::String(err)], &self.inner.logger_name, None, None, &self.inner.empty_bindings, None::<std::iter::Empty<(String, LogValue)>>, true);
-      }
+    for err in failures {
+      self.dispatch(LoggerType::Error, 0, vec![LogValue::String(err)], &self.inner.logger_name, None, None, &self.inner.empty_bindings, None::<std::iter::Empty<(String, LogValue)>>, true);
     }
   }
+}
+
+fn merge_and_redact_bindings<I, K>(bindings: &Arc<BTreeMap<String, LogValue>>, extra_fields: Option<I>, redact: Option<&RedactConfig>) -> Arc<BTreeMap<String, LogValue>>
+where
+  I: IntoIterator<Item = (K, LogValue)>,
+  K: Into<String>,
+{
+  let mut extra = extra_fields.into_iter().flatten().peekable();
+  if extra.peek().is_none() {
+    return redact.and_then(|r| r.apply_to_arc(bindings)).unwrap_or_else(|| Arc::clone(bindings));
+  }
+  let mut map = (**bindings).clone();
+  for (k, v) in extra {
+    map.insert(k.into(), v);
+  }
+  if let Some(r) = redact {
+    r.apply_to_map(&mut map);
+  }
+  Arc::new(map)
 }
 
 fn now_ms() -> u64 {
@@ -670,6 +731,19 @@ fn now_ms() -> u64 {
   return std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
   #[cfg(target_arch = "wasm32")]
   0
+}
+
+macro_rules! impl_level_methods {
+  ($(($method:ident, $fields_method:ident, $kind:ident, $level:expr)),+ $(,)?) => {
+    $(
+      pub fn $method(&self, args: Vec<LogValue>) {
+        self.log(LoggerType::$kind, $level, args);
+      }
+      pub fn $fields_method<K: Into<String>>(&self, args: Vec<LogValue>, fields: impl IntoIterator<Item = (K, LogValue)>) {
+        self.log_with_fields(LoggerType::$kind, $level, args, fields);
+      }
+    )+
+  };
 }
 
 pub struct Logger {
@@ -682,12 +756,15 @@ pub struct Logger {
 }
 impl Clone for Logger {
   fn clone(&self) -> Self {
-    let (shared_name, cache) =
-      if self.name.as_str() == self.shared_name.as_ref() { (Arc::clone(&self.shared_name), self.level_cache.load(Ordering::Relaxed)) } else { (Arc::from(self.name.as_str()), 0) };
-    Self { name: self.name.clone(), level: self.level, bindings: Arc::clone(&self.bindings), shared_name, service: self.service.clone(), level_cache: AtomicU64::new(cache) }
+    self.clone_with_bindings(Arc::clone(&self.bindings))
   }
 }
 impl Logger {
+  fn clone_with_bindings(&self, bindings: Arc<BTreeMap<String, LogValue>>) -> Self {
+    let (shared_name, cache) =
+      if self.name.as_str() == self.shared_name.as_ref() { (Arc::clone(&self.shared_name), self.level_cache.load(Ordering::Relaxed)) } else { (Arc::from(self.name.as_str()), 0) };
+    Self { name: self.name.clone(), level: self.level, bindings, shared_name, service: self.service.clone(), level_cache: AtomicU64::new(cache) }
+  }
   pub fn child(&self, extra: impl IntoIterator<Item = (String, LogValue)>) -> Self {
     let mut iter = extra.into_iter();
     let Some((k, v)) = iter.next() else {
@@ -696,9 +773,7 @@ impl Logger {
     let mut bindings = (*self.bindings).clone();
     bindings.insert(k, v);
     bindings.extend(iter);
-    let (shared_name, cache) =
-      if self.name.as_str() == self.shared_name.as_ref() { (Arc::clone(&self.shared_name), self.level_cache.load(Ordering::Relaxed)) } else { (Arc::from(self.name.as_str()), 0) };
-    Self { name: self.name.clone(), level: self.level, bindings: Arc::new(bindings), shared_name, service: self.service.clone(), level_cache: AtomicU64::new(cache) }
+    self.clone_with_bindings(Arc::new(bindings))
   }
   #[inline]
   fn max_enabled_level(&self) -> u8 {
@@ -723,62 +798,32 @@ impl Logger {
     }
     max
   }
-  pub fn error(&self, args: Vec<LogValue>) {
-    self.log(LoggerType::Error, 0, args);
-  }
-  pub fn warn(&self, args: Vec<LogValue>) {
-    self.log(LoggerType::Warn, 1, args);
-  }
-  pub fn info(&self, args: Vec<LogValue>) {
-    self.log(LoggerType::Info, 2, args);
-  }
-  pub fn debug(&self, args: Vec<LogValue>) {
-    self.log(LoggerType::Debug, 3, args);
-  }
-  pub fn trace(&self, args: Vec<LogValue>) {
-    self.log(LoggerType::Trace, 4, args);
-  }
+  impl_level_methods!((error, error_fields, Error, 0), (warn, warn_fields, Warn, 1), (info, info_fields, Info, 2), (debug, debug_fields, Debug, 3), (trace, trace_fields, Trace, 4),);
   #[inline]
   pub fn is_enabled(&self, level: u8) -> bool {
     let max = self.max_enabled_level();
     max != LoggerLevel::Off.as_u8() && level <= max
   }
-  pub fn log(&self, kind: LoggerType, level: u8, args: Vec<LogValue>) {
+  fn dispatch_inner<I, K>(&self, kind: LoggerType, level: u8, args: Vec<LogValue>, fields: Option<I>)
+  where
+    I: IntoIterator<Item = (K, LogValue)>,
+    K: Into<String>,
+  {
     if !self.is_enabled(level) {
       return;
     }
     if self.name.as_str() == self.shared_name.as_ref() {
-      self.service.dispatch(kind, level, args, &self.shared_name, None, self.level, &self.bindings, None::<std::iter::Empty<(String, LogValue)>>, false);
+      self.service.dispatch(kind, level, args, &self.shared_name, None, self.level, &self.bindings, fields, false);
     } else {
       let name: Arc<str> = Arc::from(self.name.as_str());
-      self.service.dispatch(kind, level, args, &name, None, self.level, &self.bindings, None::<std::iter::Empty<(String, LogValue)>>, false);
+      self.service.dispatch(kind, level, args, &name, None, self.level, &self.bindings, fields, false);
     }
   }
-  pub fn error_fields<K: Into<String>>(&self, args: Vec<LogValue>, fields: impl IntoIterator<Item = (K, LogValue)>) {
-    self.log_with_fields(LoggerType::Error, 0, args, fields);
-  }
-  pub fn warn_fields<K: Into<String>>(&self, args: Vec<LogValue>, fields: impl IntoIterator<Item = (K, LogValue)>) {
-    self.log_with_fields(LoggerType::Warn, 1, args, fields);
-  }
-  pub fn info_fields<K: Into<String>>(&self, args: Vec<LogValue>, fields: impl IntoIterator<Item = (K, LogValue)>) {
-    self.log_with_fields(LoggerType::Info, 2, args, fields);
-  }
-  pub fn debug_fields<K: Into<String>>(&self, args: Vec<LogValue>, fields: impl IntoIterator<Item = (K, LogValue)>) {
-    self.log_with_fields(LoggerType::Debug, 3, args, fields);
-  }
-  pub fn trace_fields<K: Into<String>>(&self, args: Vec<LogValue>, fields: impl IntoIterator<Item = (K, LogValue)>) {
-    self.log_with_fields(LoggerType::Trace, 4, args, fields);
+  pub fn log(&self, kind: LoggerType, level: u8, args: Vec<LogValue>) {
+    self.dispatch_inner(kind, level, args, None::<std::iter::Empty<(String, LogValue)>>);
   }
   pub fn log_with_fields<K: Into<String>>(&self, kind: LoggerType, level: u8, args: Vec<LogValue>, fields: impl IntoIterator<Item = (K, LogValue)>) {
-    if !self.is_enabled(level) {
-      return;
-    }
-    if self.name.as_str() == self.shared_name.as_ref() {
-      self.service.dispatch(kind, level, args, &self.shared_name, None, self.level, &self.bindings, Some(fields), false);
-    } else {
-      let name: Arc<str> = Arc::from(self.name.as_str());
-      self.service.dispatch(kind, level, args, &name, None, self.level, &self.bindings, Some(fields), false);
-    }
+    self.dispatch_inner(kind, level, args, Some(fields));
   }
 }
 
@@ -894,15 +939,18 @@ pub fn render_json(msg: &Message) -> String {
   serde_json::to_string(&JsonRecord(msg)).unwrap_or_else(|_| "{}".into())
 }
 
-fn encode_record(format: OutputFormat, msg: &Message) -> Result<Vec<u8>, String> {
-  match format {
-    OutputFormat::Pretty => {
-      let mut s = render_pretty(msg);
-      s.push('\n');
-      Ok(s.into_bytes())
+fn encode_record(format: OutputFormat, redact: Option<&RedactConfig>, msg: &Message) -> Result<Vec<u8>, String> {
+  let owned;
+  let msg = match redact.and_then(|r| r.apply_to_arc(&msg.bindings)) {
+    Some(bindings) => {
+      owned = Message { bindings, ..msg.clone() };
+      &owned
     }
-    OutputFormat::Json => {
-      let mut s = render_json(msg);
+    None => msg,
+  };
+  match format {
+    OutputFormat::Pretty | OutputFormat::Json => {
+      let mut s = if format == OutputFormat::Pretty { render_pretty(msg) } else { render_json(msg) };
       s.push('\n');
       Ok(s.into_bytes())
     }
