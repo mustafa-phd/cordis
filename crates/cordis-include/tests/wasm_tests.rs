@@ -22,8 +22,9 @@ mod wasm_host_tests {
         lower_config_value_to_entries, parse_decl_wasm_manifest, validate_decl_wasm_config,
     };
     use cordis_package_wasm::{
+        WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmManifestLimits,
         WasmManifestSignature, WasmPluginLoader, WasmPluginManifest, WasmResourceProfile,
-        WasmTrustPolicy,
+        WasmTrustPolicy, WasmWasiPolicy, WasmWasiStdioMode,
     };
     use url::Url;
 
@@ -396,5 +397,380 @@ mod wasm_host_tests {
             matches!(err, IncludeError::Host(ref h) if h.code == "INVALID_WASM_MANIFEST" && h.message.contains("signed sidecar")),
             "got: {err:?}"
         );
+    }
+
+    #[test]
+    fn parses_shorthand_config_schema_numeric_types_and_defaults() {
+        let decl = obj([
+            ("id", ConfigValue::String("schema-plugin".into())),
+            ("name", ConfigValue::String("./schema.wasm".into())),
+            (
+                "config_schema",
+                obj([
+                    ("label", ConfigValue::String("str".into())),
+                    ("count", ConfigValue::String("i64".into())),
+                    ("ratio", ConfigValue::String("f64".into())),
+                    ("amount", ConfigValue::String("number".into())),
+                    ("score", ConfigValue::String("num".into())),
+                    ("enabled", ConfigValue::String("boolean".into())),
+                    ("tags", ConfigValue::String("list".into())),
+                    ("meta", ConfigValue::String("map".into())),
+                    (
+                        "retries",
+                        obj([
+                            ("type", ConfigValue::String("integer".into())),
+                            ("required", ConfigValue::Bool(true)),
+                            ("secret", ConfigValue::Bool(true)),
+                            ("default", ConfigValue::Int(3)),
+                        ]),
+                    ),
+                    (
+                        "prefix",
+                        obj([
+                            ("type", ConfigValue::String("string".into())),
+                            ("default", ConfigValue::String("ok".into())),
+                        ]),
+                    ),
+                    (
+                        "nested",
+                        obj([
+                            ("type", ConfigValue::String("object".into())),
+                            (
+                                "default",
+                                obj([(
+                                    "items",
+                                    ConfigValue::Array(vec![
+                                        ConfigValue::Int(1),
+                                        ConfigValue::Bool(true),
+                                        ConfigValue::Float(2.5),
+                                    ]),
+                                )]),
+                            ),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]);
+
+        let manifest = parse_decl_wasm_manifest(&decl).expect("parse shorthand config_schema");
+        let schema = manifest.config_schema.as_ref().expect("config_schema");
+        assert!(!schema.strict);
+        assert_eq!(
+            schema.fields["label"].field_type,
+            WasmConfigFieldType::String
+        );
+        assert_eq!(schema.fields["count"].field_type, WasmConfigFieldType::Int);
+        assert_eq!(
+            schema.fields["ratio"].field_type,
+            WasmConfigFieldType::Float
+        );
+        assert_eq!(
+            schema.fields["amount"].field_type,
+            WasmConfigFieldType::Number
+        );
+        assert_eq!(
+            schema.fields["score"].field_type,
+            WasmConfigFieldType::Number
+        );
+        assert_eq!(
+            schema.fields["enabled"].field_type,
+            WasmConfigFieldType::Bool
+        );
+        assert_eq!(schema.fields["tags"].field_type, WasmConfigFieldType::Array);
+        assert_eq!(
+            schema.fields["meta"].field_type,
+            WasmConfigFieldType::Object
+        );
+
+        let retries = &schema.fields["retries"];
+        assert_eq!(retries.field_type, WasmConfigFieldType::Int);
+        assert!(retries.required);
+        assert!(retries.secret);
+        assert_eq!(retries.default, Some(ConfigValue::Int(3)));
+        assert_eq!(
+            schema.fields["prefix"].default,
+            Some(ConfigValue::String("ok".into()))
+        );
+        assert!(matches!(
+            schema.fields["nested"].default,
+            Some(ConfigValue::Object(_))
+        ));
+
+        // `retries` is required but has a non-null default, so omitting it is valid;
+        // `number`/`num` accept both int and float, while `i64` rejects float.
+        let valid_cfg = obj([
+            ("count", ConfigValue::Int(10)),
+            ("ratio", ConfigValue::Float(1.5)),
+            ("amount", ConfigValue::Int(42)),
+            ("score", ConfigValue::Float(9.25)),
+        ]);
+        validate_decl_wasm_config("./schema.wasm", Some(&valid_cfg), schema)
+            .expect("valid numeric config");
+
+        let bad_int_cfg = obj([("count", ConfigValue::Float(1.5))]);
+        assert!(validate_decl_wasm_config("./schema.wasm", Some(&bad_int_cfg), schema).is_err());
+    }
+
+    #[test]
+    fn parses_camel_case_aliases_inject_map_raw_value_hex_signature_and_null_stripping() {
+        let blake3_upper = "A".repeat(64);
+        let sha256_upper = "B".repeat(64);
+        let decl = ConfigValue::RawValue(Box::new(obj([
+            ("id", ConfigValue::String("alias-plugin".into())),
+            ("name", ConfigValue::String("./alias.wasm".into())),
+            (
+                "inject",
+                ConfigValue::RawValue(Box::new(obj([
+                    (" logger ", ConfigValue::Bool(true)),
+                    ("disabled", ConfigValue::Bool(false)),
+                    ("ignored", ConfigValue::Null),
+                    ("fs", obj([("required", ConfigValue::Bool(true))])),
+                ]))),
+            ),
+            (
+                "allowed_events",
+                ConfigValue::Array(vec![
+                    ConfigValue::String(" app/a ".into()),
+                    ConfigValue::String("   ".into()),
+                ]),
+            ),
+            (
+                "allowedOutboundHosts",
+                ConfigValue::String("api.example.com".into()),
+            ),
+            (
+                "allowedEnv",
+                ConfigValue::Array(vec![ConfigValue::String("APP_ENV".into())]),
+            ),
+            ("allowedKvStores", ConfigValue::String("cache".into())),
+            ("allowedVariables", ConfigValue::String("SITE_URL".into())),
+            ("fsRoot", ConfigValue::String("plugins/alias".into())),
+            ("profile", ConfigValue::String("standard".into())),
+            (
+                "limits",
+                obj([
+                    ("max_memory_bytes", ConfigValue::Int(1_048_576)),
+                    ("max_instances", ConfigValue::Null),
+                ]),
+            ),
+            (
+                "wasi",
+                obj([
+                    ("stdio_mode", ConfigValue::String("bounded_logger".into())),
+                    ("allow_stdout", ConfigValue::Null),
+                    ("allow_stderr", ConfigValue::Bool(true)),
+                    ("env", obj([("FOO", ConfigValue::String("bar".into()))])),
+                    (
+                        "args",
+                        ConfigValue::Array(vec![ConfigValue::String("--flag".into())]),
+                    ),
+                ]),
+            ),
+            (
+                "configSchema",
+                obj([
+                    ("strict", ConfigValue::Bool(true)),
+                    (
+                        "fields",
+                        obj([("mode", ConfigValue::String("string".into()))]),
+                    ),
+                ]),
+            ),
+            (
+                "signature",
+                obj([
+                    ("algorithm", ConfigValue::String("ed25519".into())),
+                    ("publicKey", ConfigValue::String("0a0b0c0d".into())),
+                    ("signature", ConfigValue::String("deadbeef".into())),
+                ]),
+            ),
+            (
+                "expected_blake3",
+                ConfigValue::String(format!("  {blake3_upper}  ")),
+            ),
+            (
+                "expected_sha256",
+                ConfigValue::String(format!("  {sha256_upper}  ")),
+            ),
+        ])));
+
+        let m = parse_decl_wasm_manifest(&decl).expect("parse aliased manifest");
+        assert!(m.inject.contains("logger"));
+        assert!(m.inject.contains("fs"));
+        assert!(!m.inject.contains("disabled"));
+        assert!(!m.inject.contains("ignored"));
+        assert!(m.allowed_events.contains("app/a"));
+        assert_eq!(m.allowed_events.len(), 1);
+        assert!(m.allowed_outbound_hosts.contains("api.example.com"));
+        assert!(m.allowed_env.contains("APP_ENV"));
+        assert!(m.allowed_kv_stores.contains("cache"));
+        assert!(m.allowed_variables.contains("SITE_URL"));
+        assert_eq!(m.fs_root.as_deref(), Some("plugins/alias"));
+        assert_eq!(m.profile, Some(WasmResourceProfile::Standard));
+        assert_eq!(
+            m.limits.as_ref().and_then(|l| l.max_memory_bytes),
+            Some(1_048_576)
+        );
+        assert_eq!(m.limits.as_ref().and_then(|l| l.max_instances), None);
+        let wasi = m.wasi.as_ref().expect("wasi");
+        assert_eq!(wasi.stdio_mode, WasmWasiStdioMode::BoundedLogger);
+        assert!(!wasi.allow_stdout);
+        assert!(wasi.allow_stderr);
+        assert_eq!(wasi.env.get("FOO").map(String::as_str), Some("bar"));
+        assert_eq!(wasi.args, vec!["--flag".to_owned()]);
+        let schema = m.config_schema.as_ref().expect("config_schema");
+        assert!(schema.strict);
+        assert_eq!(
+            schema.fields["mode"].field_type,
+            WasmConfigFieldType::String
+        );
+        let sig = m.signature.as_ref().expect("signature");
+        assert_eq!(sig.algorithm, "ed25519");
+        assert_eq!(sig.public_key, vec![0x0a, 0x0b, 0x0c, 0x0d]);
+        assert_eq!(sig.signature, vec![0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(
+            m.expected_blake3.as_deref(),
+            Some(blake3_upper.to_ascii_lowercase().as_str())
+        );
+        assert_eq!(
+            m.expected_sha256.as_deref(),
+            Some(sha256_upper.to_ascii_lowercase().as_str())
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_limits_and_wasi_fields_and_invalid_hex_signature() {
+        let bad_limits = obj([
+            ("name", ConfigValue::String("./bad.wasm".into())),
+            ("limits", obj([("bogus_limit", ConfigValue::Int(10))])),
+        ]);
+        let err = parse_decl_wasm_manifest(&bad_limits).expect_err("unknown limits field");
+        assert!(err.to_string().contains("invalid wasm manifest"), "{err}");
+
+        let bad_wasi = obj([
+            ("name", ConfigValue::String("./bad.wasm".into())),
+            ("wasi", obj([("bogus_wasi", ConfigValue::Bool(true))])),
+        ]);
+        let err = parse_decl_wasm_manifest(&bad_wasi).expect_err("unknown wasi field");
+        assert!(err.to_string().contains("invalid wasm manifest"), "{err}");
+
+        let bad_sig = obj([
+            ("name", ConfigValue::String("./bad.wasm".into())),
+            (
+                "signature",
+                obj([
+                    ("algorithm", ConfigValue::String("ed25519".into())),
+                    ("publicKey", ConfigValue::String("zzzz".into())),
+                    ("signature", ConfigValue::String("deadbeef".into())),
+                ]),
+            ),
+        ]);
+        let err = parse_decl_wasm_manifest(&bad_sig).expect_err("invalid hex signature");
+        assert!(err.to_string().contains("invalid wasm manifest"), "{err}");
+
+        let bad_schema = obj([
+            ("name", ConfigValue::String("./bad.wasm".into())),
+            (
+                "config_schema",
+                obj([("x", ConfigValue::String("not_a_type".into()))]),
+            ),
+        ]);
+        assert!(parse_decl_wasm_manifest(&bad_schema).is_err());
+    }
+
+    #[tokio::test]
+    async fn signed_sidecar_postcard_round_trip_and_fill_vs_override_semantics() {
+        let ws = TempDir::new("signed-fill");
+        let wasm_bytes = minimal_component_wasm();
+        std::fs::write(ws.dir.join("signed.wasm"), &wasm_bytes).expect("write wasm");
+
+        let mut schema = WasmConfigSchema::new().with_strict(true);
+        schema.fields.insert(
+            "retries".into(),
+            WasmConfigFieldSchema::required(WasmConfigFieldType::Int)
+                .with_secret(true)
+                .with_default(ConfigValue::Int(5)),
+        );
+        schema.fields.insert(
+            "weight".into(),
+            WasmConfigFieldSchema::optional(WasmConfigFieldType::Number),
+        );
+
+        let mut sidecar = WasmPluginManifest::new("signed-plugin")
+            .with_limits(WasmManifestLimits {
+                max_memory_bytes: Some(2 * 1024 * 1024),
+                ..WasmManifestLimits::default()
+            })
+            .with_wasi(
+                WasmWasiPolicy::bounded_logger()
+                    .with_env("MODE", "prod")
+                    .with_arg("--strict"),
+            )
+            .with_config_schema(schema)
+            .with_signature(WasmManifestSignature {
+                algorithm: "ed25519".into(),
+                public_key: vec![0xaa; 32],
+                signature: vec![0xbb; 64],
+            });
+        sidecar.allowed_events.insert("safe/event".into());
+
+        // Verify binary postcard sidecar round-trip preserves every field exactly.
+        let bytes = postcard::to_allocvec(&sidecar).expect("encode sidecar");
+        let decoded: WasmPluginManifest = postcard::from_bytes(&bytes).expect("decode sidecar");
+        assert_eq!(decoded, sidecar);
+
+        std::fs::write(ws.dir.join("signed.wasm.postcard"), &bytes).expect("write sidecar");
+
+        // Inline override of `limits` on a signed sidecar must be rejected.
+        std::fs::write(
+            ws.dir.join("cordis.yml"),
+            "- id: s1\n  name: ./signed.wasm\n  limits:\n    max_memory_bytes: 4194304\n",
+        )
+        .expect("write yml");
+        let (fs, _mount) = ws.fs();
+        let err = Include::start(
+            Context::new(),
+            fs,
+            IncludeConfig {
+                path: "cordis.yml".into(),
+                ..Default::default()
+            },
+            ComponentMap::new(),
+        )
+        .await
+        .err()
+        .expect("must reject inline limits override of signed sidecar");
+        assert!(
+            matches!(err, IncludeError::Host(ref h) if h.code == "INVALID_WASM_MANIFEST" && h.message.contains("signed sidecar")),
+            "got: {err:?}"
+        );
+
+        // Inline `blake3` filling `None` on a signed sidecar is permitted and loads cleanly.
+        let digest = cordis_core::integrity::blake3_hash(&wasm_bytes).to_hex();
+        std::fs::write(
+            ws.dir.join("cordis.yml"),
+            format!("- id: s1\n  name: ./signed.wasm\n  blake3: {digest}\n"),
+        )
+        .expect("write yml");
+        let loader = WasmPluginLoader::with_profile(WasmResourceProfile::Minimal)
+            .expect("loader")
+            .with_signature_verifier(Arc::new(|_, _, _| Ok(())))
+            .with_module_root(ws.dir.clone());
+        let (fs, _mount) = ws.fs();
+        let inc = Include::start_with_wasm_loader(
+            Context::new(),
+            fs,
+            IncludeConfig {
+                path: "cordis.yml".into(),
+                ..Default::default()
+            },
+            ComponentMap::new(),
+            loader,
+            None,
+        )
+        .await
+        .expect("inline blake3 fill on signed sidecar should succeed");
+        inc.settle().await.expect("settle");
+        inc.dispose().await.expect("dispose");
     }
 }

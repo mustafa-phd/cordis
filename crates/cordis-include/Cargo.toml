@@ -9,7 +9,7 @@ repository.workspace = true
 
 [features]
 default = []
-wasm-host = ["dep:cordis-package-wasm"]
+wasm-host = ["dep:cordis-package-wasm", "dep:serde_json"]
 
 [dependencies]
 cordis-core = { path = "../cordis-core", features = ["integrity"] }
@@ -23,6 +23,7 @@ url = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cordis-package-wasm = { path = "../cordis-package-wasm", default-features = false, optional = true }
+serde_json = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt", "sync"] }
 
 [dev-dependencies]
