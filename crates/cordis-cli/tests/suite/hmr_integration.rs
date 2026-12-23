@@ -15,7 +15,7 @@ use ntex::http::body::{Body, ResponseBody};
 use ntex::util::Bytes;
 use ntex::web::test::TestRequest;
 
-use common::{PluginVersion, TempDir, build_static_plugin_wasm, build_trapping_init_plugin_wasm, extract_body_bytes, setup_local_fs};
+use common::{PluginVersion, TempDir, build_static_plugin_wasm, build_trapping_init_plugin_wasm, extract_body_bytes, setup_local_fs, wait_watcher_ready};
 
 fn test_loader() -> WasmPluginLoader {
   WasmPluginLoader::with_defaults().expect("create WasmPluginLoader").with_trust_policy(WasmTrustPolicy::AllowUnsigned)
@@ -417,17 +417,6 @@ async fn http_control_security_auth_client_js_reload_and_sse() {
   let v: serde_json::Value = serde_json::from_str(data).unwrap();
   assert_eq!(v.get("type").and_then(|x| x.as_str()), Some("failed"));
   assert_eq!(v.get("event").and_then(|e| e.get("error")).and_then(|e| e.get("phase")).and_then(|x| x.as_str()), Some("compile"));
-}
-
-async fn wait_watcher_ready(watcher: &Arc<cordis_fs::Watcher>) {
-  let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-  let tx = std::sync::Mutex::new(Some(tx));
-  let _unsub = watcher.on_ready(move || {
-    if let Some(tx) = tx.lock().unwrap().take() {
-      let _ = tx.send(());
-    }
-  });
-  tokio::time::timeout(Duration::from_secs(4), rx).await.expect("watcher ready timeout").expect("watcher ready signal");
 }
 
 #[ntex::test]
@@ -853,21 +842,24 @@ async fn wasm_hmr_continuous_writes_reload_within_max_wait() {
   wait_watcher_ready(&watcher).await;
   let mut rx = hmr.subscribe();
 
-  let stop_writing = Arc::new(AtomicBool::new(false));
-  let stop_writing_c = Arc::clone(&stop_writing);
+  let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
   let writer_done = Arc::new(AtomicBool::new(false));
   let writer_done_c = Arc::clone(&writer_done);
   let wasm_path_c = wasm_path.clone();
+  let wasm_a = build_static_plugin_wasm(&encode_postcard(&PluginVersion { version: "va".into(), build: 1 }).unwrap(), b"ea");
+  let wasm_b = build_static_plugin_wasm(&encode_postcard(&PluginVersion { version: "vb".into(), build: 2 }).unwrap(), b"eb");
   let writer = tokio::spawn(async move {
     // Fault-injection pacing: write every 75ms (< 160ms debounce) until max_wait (320ms)
-    // triggers a reload, with a generous cap so this never flakes under load.
+    // triggers a reload, exiting immediately once stop_rx is signalled.
     for build in 1..=60u32 {
-      if stop_writing_c.load(Ordering::Acquire) {
+      if *stop_rx.borrow() {
         break;
       }
-      let bytes = encode_postcard(&PluginVersion { version: format!("v{build}"), build }).unwrap();
-      std::fs::write(&wasm_path_c, build_static_plugin_wasm(&bytes, b"ec")).unwrap();
-      tokio::time::sleep(Duration::from_millis(75)).await;
+      let payload = if build % 2 == 1 { &wasm_a } else { &wasm_b };
+      std::fs::write(&wasm_path_c, payload).unwrap();
+      if tokio::time::timeout(Duration::from_millis(75), stop_rx.changed()).await.is_ok() {
+        break;
+      }
     }
     writer_done_c.store(true, Ordering::Release);
   });
@@ -889,7 +881,7 @@ async fn wasm_hmr_continuous_writes_reload_within_max_wait() {
 
   assert!(reloaded_while_writing, "expected reload to fire within max_wait while continuous writes were still active");
 
-  stop_writing.store(true, Ordering::Release);
+  let _ = stop_tx.send(true);
   writer.await.unwrap();
   hmr.dispose();
 }
@@ -1300,21 +1292,10 @@ async fn watch_dir_skips_ignored_build_and_vcs_directories() {
 
   std::fs::write(dir.path().join("target/debug/out.css"), "body { color: red; }\n").unwrap();
   std::fs::write(dir.path().join(".git/objects/out.css"), "body { color: blue; }\n").unwrap();
-  tokio::time::sleep(Duration::from_millis(120)).await;
-  assert!(rx.try_recv().is_err(), "changes under target/ and .git/ must not emit HMR events");
-
   std::fs::write(dir.path().join("real.css"), "body { color: green; }\n").unwrap();
-  let ev = tokio::time::timeout(Duration::from_secs(4), async {
-    loop {
-      let env = rx.recv().await.unwrap();
-      if matches!(env.event, ReloadEvent::CssUpdated { .. }) {
-        return env.event;
-      }
-    }
-  })
-  .await
-  .expect("receive CssUpdated for non-ignored file");
-  assert!(matches!(ev, ReloadEvent::CssUpdated { ref path, .. } if path.ends_with("real.css")), "got: {ev:?}");
+
+  let ev = tokio::time::timeout(Duration::from_secs(4), async { rx.recv().await.unwrap().event }).await.expect("receive CssUpdated for non-ignored file");
+  assert!(matches!(ev, ReloadEvent::CssUpdated { ref path, .. } if path.ends_with("real.css")), "changes under target/ and .git/ must not emit HMR events before real.css, got: {ev:?}");
 
   watcher.dispose();
   hmr.dispose();

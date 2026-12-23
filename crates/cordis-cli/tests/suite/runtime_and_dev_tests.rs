@@ -20,45 +20,10 @@ use cordis_package_wasm::{WasmPluginManifest, WasmSignatureEnvelope, WasmTrustPo
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
 
-use common::{TempDir, build_static_plugin_wasm};
+use common::{TempDir, build_static_plugin_wasm, subscribe_service_notify, wait_notified};
 
 fn base_worker_config(cfg_path: PathBuf) -> WorkerConfig {
   WorkerConfig { path: cfg_path.to_string_lossy().into_owned(), ..WorkerConfig::default() }
-}
-
-/// Wait until `pred()` becomes true, waking on `notify` without lost-wakeup races.
-async fn wait_notified(notify: &Notify, timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
-  tokio::time::timeout(timeout, async {
-    loop {
-      let notified = notify.notified();
-      tokio::pin!(notified);
-      notified.as_mut().enable();
-      if pred() {
-        return true;
-      }
-      notified.await;
-    }
-  })
-  .await
-  .unwrap_or(false)
-}
-
-/// Subscribe to global service changes on `rt` and return a `(Notify, Disposable)` pair.
-fn subscribe_service_notify(rt: &NativeRuntime) -> (Arc<Notify>, cordis_core::Disposable) {
-  let notify = Arc::new(Notify::new());
-  let notify_c = Arc::clone(&notify);
-  let sub = rt
-    .ctx()
-    .events()
-    .on::<cordis_core::ServiceEvent, _>(
-      move |_| {
-        notify_c.notify_one();
-        Ok(())
-      },
-      cordis_core::EventOptions::default(),
-    )
-    .expect("subscribe to service events");
-  (notify, sub)
 }
 
 #[test]
@@ -527,20 +492,21 @@ async fn native_runtime_env_watcher_reloads_under_continuous_writes() {
 
   let (svc_notify, _svc_sub) = subscribe_service_notify(&rt);
 
-  let stop_writing = Arc::new(AtomicBool::new(false));
-  let stop_writing_c = Arc::clone(&stop_writing);
+  let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
   let writer_done = Arc::new(AtomicBool::new(false));
   let writer_done_c = Arc::clone(&writer_done);
   let env_path_c = env_path.clone();
   let writer = tokio::spawn(async move {
     // Fault-injection pacing: write every 30ms (< 50ms debounce) until the test observes a
-    // max_wait (250ms) reload, with a generous cap so this never flakes under load.
+    // max_wait (250ms) reload, exiting immediately once stop_rx is signalled.
     for i in 1..=150u32 {
-      if stop_writing_c.load(Ordering::Acquire) {
+      if *stop_rx.borrow() {
         break;
       }
       std::fs::write(&env_path_c, format!("APP_MODE=v{i}\n")).unwrap();
-      tokio::time::sleep(Duration::from_millis(30)).await;
+      if tokio::time::timeout(Duration::from_millis(30), stop_rx.changed()).await.is_ok() {
+        break;
+      }
     }
     writer_done_c.store(true, Ordering::Release);
   });
@@ -551,7 +517,7 @@ async fn native_runtime_env_watcher_reloads_under_continuous_writes() {
   assert!(reloaded, "env watcher should reload under continuous writes");
   assert!(!writer_done.load(Ordering::Acquire), "expected .env reload to fire within max_wait while writes were still active");
 
-  stop_writing.store(true, Ordering::Release);
+  let _ = stop_tx.send(true);
   writer.await.unwrap();
   std::fs::write(&env_path, "APP_MODE=v_final\n").unwrap();
   let converged = wait_notified(&svc_notify, Duration::from_secs(5), || tree_json(&rt).contains("\"v_final\"")).await;
@@ -624,19 +590,20 @@ async fn run_dev_rebuilds_under_continuous_source_writes() {
   });
 
   // Fault-injection pacing: continuously write source file faster than debounce_ms (160ms)
-  // until rebuild #2 fires via max_wait, with a generous cap so this never flakes under load.
-  let stop_writing = Arc::new(AtomicBool::new(false));
-  let stop_writing_c = Arc::clone(&stop_writing);
+  // until rebuild #2 fires via max_wait, exiting immediately once stop_rx is signalled.
+  let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
   let writer_done = Arc::new(AtomicBool::new(false));
   let writer_done_c = Arc::clone(&writer_done);
   let src_file_c = src_file.clone();
   let writer = tokio::spawn(async move {
     for i in 1..=100u32 {
-      if stop_writing_c.load(Ordering::Acquire) {
+      if *stop_rx.borrow() {
         break;
       }
       std::fs::write(&src_file_c, format!("// v{i}\n")).unwrap();
-      tokio::time::sleep(Duration::from_millis(70)).await;
+      if tokio::time::timeout(Duration::from_millis(70), stop_rx.changed()).await.is_ok() {
+        break;
+      }
     }
     writer_done_c.store(true, Ordering::Release);
   });
@@ -645,7 +612,7 @@ async fn run_dev_rebuilds_under_continuous_source_writes() {
   assert!(rebuilt, "dev rebuild loop should fire within max_wait under continuous writes");
   assert!(!writer_done.load(Ordering::Acquire), "expected dev rebuild to fire within max_wait while source writes were still active");
 
-  stop_writing.store(true, Ordering::Release);
+  let _ = stop_tx.send(true);
   writer.await.unwrap();
   log_unsub();
   log_watcher.dispose();

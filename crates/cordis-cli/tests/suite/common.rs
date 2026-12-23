@@ -7,7 +7,6 @@ static NEXT_DIR_ID: AtomicU64 = AtomicU64::new(1);
 /// Shared RAII temporary directory for all `cordis-cli` integration tests.
 pub(crate) struct TempDir(PathBuf);
 
-#[allow(dead_code)]
 impl TempDir {
   pub(crate) fn new(prefix: &str) -> Self {
     let id = NEXT_DIR_ID.fetch_add(1, Ordering::Relaxed);
@@ -15,6 +14,11 @@ impl TempDir {
     let path = std::env::temp_dir().join(format!("cordis-cli-test-{prefix}-{pid}-{id}"));
     let _ = std::fs::remove_dir_all(&path);
     std::fs::create_dir_all(&path).expect("create temp dir");
+    Self(path)
+  }
+
+  #[cfg(all(unix, feature = "runtime"))]
+  pub(crate) fn from_existing(path: PathBuf) -> Self {
     Self(path)
   }
 
@@ -50,7 +54,53 @@ impl Drop for TempDir {
 }
 
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-#[allow(dead_code)]
+pub(crate) async fn wait_notified(notify: &tokio::sync::Notify, timeout: std::time::Duration, mut pred: impl FnMut() -> bool) -> bool {
+  tokio::time::timeout(timeout, async {
+    loop {
+      let notified = notify.notified();
+      tokio::pin!(notified);
+      notified.as_mut().enable();
+      if pred() {
+        return true;
+      }
+      notified.await;
+    }
+  })
+  .await
+  .unwrap_or(false)
+}
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) fn subscribe_service_notify(rt: &cordis_cli::worker::NativeRuntime) -> (std::sync::Arc<tokio::sync::Notify>, cordis_core::Disposable) {
+  let notify = std::sync::Arc::new(tokio::sync::Notify::new());
+  let notify_c = std::sync::Arc::clone(&notify);
+  let sub = rt
+    .ctx()
+    .events()
+    .on::<cordis_core::ServiceEvent, _>(
+      move |_| {
+        notify_c.notify_one();
+        Ok(())
+      },
+      cordis_core::EventOptions::default(),
+    )
+    .expect("subscribe to service events");
+  (notify, sub)
+}
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) async fn wait_watcher_ready(watcher: &std::sync::Arc<cordis_fs::Watcher>) {
+  let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+  let tx = std::sync::Mutex::new(Some(tx));
+  let _unsub = watcher.on_ready(move || {
+    if let Some(tx) = tx.lock().unwrap().take() {
+      let _ = tx.send(());
+    }
+  });
+  tokio::time::timeout(std::time::Duration::from_secs(4), rx).await.expect("watcher ready timeout").expect("watcher ready signal");
+}
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(crate) mod wasm_helpers {
   use std::sync::Arc;
 

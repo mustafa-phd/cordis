@@ -228,13 +228,26 @@ async fn timer_bridge_enforces_named_owner_isolation_quotas_and_delay_bounds() {
   use std::time::Duration;
 
   use cordis_cli::wasm_bridges::timer_rpc_service;
-  use cordis_core::Context;
+  use cordis_core::{Context, EventOptions};
   use cordis_package_wasm::{
     CancelTimerResponse, ConflictPolicy, GetNamedTimerResponse, ListNamedTimersResponse, NamedTimerKind, NamedTimerRequest, PauseNamedTimerResponse, ResumeNamedTimerResponse, ScheduleCronRequest,
-    ScheduleNamedTimerRequest, ScheduleTimerRequest, ScheduleTimerResponse,
+    ScheduleNamedTimerRequest, ScheduleTimerRequest, ScheduleTimerResponse, WasmEvent,
   };
+  use tokio::sync::Notify;
 
   let ctx = Context::new();
+  let tick_notify = Arc::new(Notify::new());
+  let tick_notify_c = Arc::clone(&tick_notify);
+  let _tick_sub = ctx
+    .events()
+    .on::<WasmEvent, _>(
+      move |_| {
+        tick_notify_c.notify_one();
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .expect("subscribe WasmEvent");
   let svc = timer_rpc_service(ctx.clone());
   let allowed: Arc<HashSet<String>> = Arc::new(["app/tick".to_string()].into_iter().collect());
   let limits = WasmResourceLimits { max_active_timers: 1, min_timer_interval_ms: 10, ..WasmResourceLimits::default() };
@@ -371,14 +384,18 @@ async fn timer_bridge_enforces_named_owner_isolation_quotas_and_delay_bounds() {
     payload: vec![],
   })
   .unwrap();
+  let tick_fired = tick_notify.notified();
+  tokio::pin!(tick_fired);
+  tick_fired.as_mut().enable();
   svc.call_with_context(&plugin_a, "schedule_named", oneshot_req).await.expect("schedule oneshot after cancel");
+  tokio::time::timeout(Duration::from_secs(2), tick_fired).await.expect("oneshot timer must emit WasmEvent");
   let drained = tokio::time::timeout(Duration::from_secs(2), async {
     loop {
       let list: ListNamedTimersResponse = decode_postcard(&svc.call_with_context(&plugin_a, "list_named", vec![]).await.unwrap()).unwrap();
       if list.timers.is_empty() {
         return true;
       }
-      tokio::time::sleep(Duration::from_millis(5)).await;
+      tokio::task::yield_now().await;
     }
   })
   .await
@@ -522,9 +539,8 @@ async fn hmr_watch_dir_attaches_template_watcher_publishes_reload_and_disposes()
   let fs = Fs::new();
   let _mount = fs.mount("file:///", Arc::new(LocalFs::new()) as Arc<dyn FsProvider>).unwrap();
   let dir_url = Url::from_directory_path(dir).unwrap();
-  let _watcher = hmr.watch_dir(&fs, dir_url).expect("watch_dir");
-
-  tokio::time::sleep(Duration::from_millis(60)).await;
+  let watcher = hmr.watch_dir(&fs, dir_url).expect("watch_dir");
+  crate::common::wait_watcher_ready(&watcher).await;
   std::fs::write(&tpl_path, "<h1>v2</h1>").unwrap();
 
   let got_reload = tokio::time::timeout(Duration::from_secs(3), async {
@@ -1109,15 +1125,22 @@ async fn timer_bridge_disposal_and_paused_named_timeout_cleanup_deterministic() 
   use cordis_package_wasm::{
     ConflictPolicy, ListNamedTimersResponse, NamedTimerKind, NamedTimerRequest, PauseNamedTimerResponse, ScheduleCronRequest, ScheduleNamedTimerRequest, ScheduleTimerRequest, WasmEvent,
   };
+  use tokio::sync::Notify;
 
   let root = Context::new();
   let fired = Arc::new(AtomicUsize::new(0));
   let fired_c = Arc::clone(&fired);
+  let sentinel_notify = Arc::new(Notify::new());
+  let sentinel_notify_c = Arc::clone(&sentinel_notify);
   let _sub = root
     .events()
     .on::<WasmEvent, _>(
-      move |_| {
-        fired_c.fetch_add(1, Ordering::SeqCst);
+      move |ev| {
+        if ev.event_name == "app/sentinel" {
+          sentinel_notify_c.notify_one();
+        } else {
+          fired_c.fetch_add(1, Ordering::SeqCst);
+        }
         Ok(())
       },
       EventOptions::default(),
@@ -1161,7 +1184,14 @@ async fn timer_bridge_disposal_and_paused_named_timeout_cleanup_deterministic() 
     .expect("named interval");
 
   fiber1.fiber().dispose().await.expect("dispose fiber1");
-  tokio::time::sleep(Duration::from_millis(60)).await;
+  let sentinel1 = sentinel_notify.notified();
+  tokio::pin!(sentinel1);
+  sentinel1.as_mut().enable();
+  svc
+    .call_with_context(&WasmRpcCallerContext::host(), "schedule", encode_postcard(&ScheduleTimerRequest { delay_ms: 45, repeat: false, event_name: "app/sentinel".into(), payload: vec![] }).unwrap())
+    .await
+    .expect("schedule sentinel timer");
+  tokio::time::timeout(Duration::from_secs(2), sentinel1).await.expect("sentinel timer must fire");
   assert_eq!(fired.load(Ordering::SeqCst), 0, "disposed plugin timers must not emit zombie events");
   let list_after_dispose: ListNamedTimersResponse = decode_postcard(&svc.call_with_context(&WasmRpcCallerContext::host(), "list_named", vec![]).await.unwrap()).unwrap();
   assert!(list_after_dispose.timers.is_empty(), "named timers must be cleaned up on fiber disposal");
@@ -1217,17 +1247,26 @@ async fn timer_bridge_disposal_and_paused_named_timeout_cleanup_deterministic() 
   );
 
   // Wait deterministically for the paused timeout deadline to pass and release bridge state.
-  tokio::time::timeout(Duration::from_secs(2), async {
+  let sentinel2 = sentinel_notify.notified();
+  tokio::pin!(sentinel2);
+  sentinel2.as_mut().enable();
+  svc
+    .call_with_context(&WasmRpcCallerContext::host(), "schedule", encode_postcard(&ScheduleTimerRequest { delay_ms: 55, repeat: false, event_name: "app/sentinel".into(), payload: vec![] }).unwrap())
+    .await
+    .expect("schedule paused-timeout sentinel");
+  tokio::time::timeout(Duration::from_secs(2), sentinel2).await.expect("paused-timeout sentinel must fire");
+  let removed = tokio::time::timeout(Duration::from_secs(2), async {
     loop {
       let list: ListNamedTimersResponse = decode_postcard(&svc.call_with_context(&WasmRpcCallerContext::host(), "list_named", vec![]).await.unwrap()).unwrap();
       if list.timers.is_empty() {
-        break;
+        return true;
       }
-      tokio::time::sleep(Duration::from_millis(10)).await;
+      tokio::task::yield_now().await;
     }
   })
   .await
-  .expect("paused named timeout must be removed after deadline");
+  .unwrap_or(false);
+  assert!(removed, "paused named timeout must be removed after deadline");
 
   // Callback was skipped (zero events), and handle/quota/name ownership are all released.
   assert_eq!(fired.load(Ordering::SeqCst), 0, "paused timeout must not emit event");
@@ -1308,12 +1347,26 @@ async fn timer_bridge_repeated_fire_cancel_replace_cycles_and_fiber_disposal() {
   use std::time::Duration;
 
   use cordis_cli::wasm_bridges::timer_rpc_service;
-  use cordis_core::Context;
+  use cordis_core::{Context, EventOptions};
   use cordis_package_wasm::{
     CancelTimerRequest, CancelTimerResponse, ConflictPolicy, ListNamedTimersResponse, NamedTimerKind, NamedTimerRequest, ScheduleNamedTimerRequest, ScheduleTimerRequest, ScheduleTimerResponse,
+    WasmEvent,
   };
+  use tokio::sync::Notify;
 
   let root = Context::new();
+  let fired_notify = Arc::new(Notify::new());
+  let fired_notify_c = Arc::clone(&fired_notify);
+  let _sub = root
+    .events()
+    .on::<WasmEvent, _>(
+      move |_| {
+        fired_notify_c.notify_one();
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .expect("subscribe WasmEvent");
   let svc = timer_rpc_service(root.clone());
   let fiber = Context::new();
   let allowed: Arc<HashSet<String>> = Arc::new(["app/tick".to_string()].into_iter().collect());
@@ -1355,11 +1408,15 @@ async fn timer_bridge_repeated_fire_cancel_replace_cycles_and_fiber_disposal() {
   svc.call_with_context(&plugin, "cancel_named", encode_postcard(&NamedTimerRequest { name: "hot-job".into() }).unwrap()).await.expect("cancel_named");
 
   // 3. Short one-shot timeout firing naturally cleans up its handle and quota.
+  let fired = fired_notify.notified();
+  tokio::pin!(fired);
+  fired.as_mut().enable();
   svc
     .call_with_context(&plugin, "schedule", encode_postcard(&ScheduleTimerRequest { delay_ms: 5, repeat: false, event_name: "app/tick".into(), payload: vec![] }).unwrap())
     .await
     .expect("short timeout");
-  tokio::time::sleep(Duration::from_millis(30)).await;
+  tokio::time::timeout(Duration::from_secs(2), fired).await.expect("short timeout must fire");
+  tokio::task::yield_now().await;
 
   // Quota = 2 is completely free: schedule two active timers, then dispose fiber.
   svc

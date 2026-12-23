@@ -255,15 +255,14 @@ async fn ipc_sync_and_async_error_boundaries() {
 async fn private_socket_dir_and_unix_listener_enforce_restrictive_permissions() {
   use std::os::unix::fs::PermissionsExt;
 
-  let sock_dir = create_private_socket_dir().expect("create_private_socket_dir");
-  let dir_mode = std::fs::symlink_metadata(&sock_dir).expect("stat socket dir").permissions().mode() & 0o777;
+  let sock_dir = TempDir::from_existing(create_private_socket_dir().expect("create_private_socket_dir"));
+  let dir_mode = std::fs::symlink_metadata(sock_dir.path()).expect("stat socket dir").permissions().mode() & 0o777;
   assert_eq!(dir_mode, 0o700, "private socket dir must have 0o700 permissions");
 
-  let sock_path = sock_dir.join("supervisor.sock");
+  let sock_path = sock_dir.path().join("supervisor.sock");
   let listener = bind_unix_listener(&sock_path).expect("bind_unix_listener");
   let sock_mode = std::fs::symlink_metadata(&sock_path).expect("stat unix socket").permissions().mode() & 0o777;
   assert_eq!(sock_mode, 0o600, "unix socket must have 0o600 permissions");
 
   drop(listener);
-  let _ = std::fs::remove_dir_all(&sock_dir);
 }
