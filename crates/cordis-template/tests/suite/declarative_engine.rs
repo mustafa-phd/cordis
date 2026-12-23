@@ -1,9 +1,14 @@
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{
+  Arc,
+  atomic::{AtomicUsize, Ordering},
+};
 
 use cordis_template::{
-  ComponentLibrary, HostRegistry, PropSchema, RenderContext, TemplateCompiler, TemplateError, TemplateValue, VmBudget, VmErrorKind, VmLimits, eval_expression, render_to_string, split_frontmatter,
+  BinOp, CompiledTemplate, ComponentLibrary, EscapeContext, Expr, HostRegistry, IrOp, PropSchema, RenderContext, SourceSpan, TEMPLATE_HASH_DOMAIN, TemplateCompiler, TemplateError, TemplateValue,
+  VmBudget, VmErrorKind, VmLimits, eval_expression, render_stream, render_to_string, render_to_string_async, split_frontmatter,
 };
+use futures_util::StreamExt;
 
 fn render(src: &str, props: HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> {
   let tpl = TemplateCompiler::new().compile(src)?;
@@ -13,10 +18,10 @@ fn render(src: &str, props: HashMap<String, TemplateValue>, ctx: &RenderContext)
 #[test]
 fn escapes_interpolations_and_preserves_raw_html_and_literal_braces() {
   let props = HashMap::from([("title".into(), TemplateValue::from(r#"<script>alert("x" & 'y')</script>"#)), ("trusted".into(), TemplateValue::from("<strong>ok</strong>"))]);
-  let html = render("<h1 data-t=\"{title}\">{title}</h1><div>{@html trusted}</div><style>body {{ color: red; }}</style>", props, &RenderContext::new()).unwrap();
+  let html = render("<h1 data-t=\"{title}\">{title}</h1><div>{@html trusted}</div><style>body { color: red; }</style>", props, &RenderContext::new()).unwrap();
   assert_eq!(
     html,
-    "<h1 data-t=\"&lt;script&gt;alert(&quot;x&quot; &amp; &#39;y&#39;)&lt;/script&gt;\">&lt;script&gt;alert(&quot;x&quot; &amp; &#39;y&#39;)&lt;/script&gt;</h1><div><strong>ok</strong></div><style>body { color: red; }</style>"
+    "<h1 data-t=\"&lt;script&gt;alert(&quot;x&quot; &amp; &#39;y&#39;)&lt;/script&gt;\">&lt;script&gt;alert(\"x\" &amp; 'y')&lt;/script&gt;</h1><div><strong>ok</strong></div><style>body { color: red; }</style>"
   );
 }
 
@@ -94,7 +99,7 @@ fn composes_components_prop_defaults_and_slots() {
   let mut ctx = RenderContext::new();
   ctx.components = Arc::new(comps);
 
-  let page = TemplateCompiler::new().compile("<Card title=\"{heading}\"><p>Hello {user}</p></Card><Card title=\"Empty\" />").unwrap();
+  let page = TemplateCompiler::new().compile("<Card title={heading}><p>Hello {user}</p></Card><Card title=\"Empty\" />").unwrap();
   let props = HashMap::from([("heading".into(), TemplateValue::from("News")), ("user".into(), TemplateValue::from("Ada"))]);
   let html = render_to_string(&page, &props, &ctx).unwrap();
   assert_eq!(html, "<section role=\"region\"><h2>News</h2><p>Hello Ada</p></section><section role=\"region\"><h2>Empty</h2>default-body</section>");
@@ -116,4 +121,328 @@ fn roundtrips_compiled_template_and_value_via_bounded_postcard() {
   let val = TemplateValue::Map(HashMap::from([("k".into(), TemplateValue::List(vec![TemplateValue::Int(7), TemplateValue::Bool(true)]))]));
   assert_eq!(TemplateValue::from_postcard(&val.to_postcard().unwrap()).unwrap(), val);
   assert!(TemplateValue::from_postcard_map(&[0xFF; 64]).is_err());
+}
+
+#[tokio::test]
+async fn sanitizes_url_srcset_unquoted_and_forbidden_attributes_across_render_modes() {
+  assert_eq!(TEMPLATE_HASH_DOMAIN, b"cordis-template-ir-v3\0");
+
+  let src = concat!(
+    "<a href=\"{u1}\">1</a>", "<a href={u2}>2</a>", "<a href=\"{proto}:{target}\">3</a>", "<a href={proto}:{target}>4</a>", "<form action=\"{u1}\"><button formaction=\"{u3}\">go</button></form>",
+    "<video poster=\"{u4}\" src=\"{u5}\"></video>", "<object data=\"{u1}\"></object>", "<blockquote cite=\"{u1}\"></blockquote>", "<a xlink:href=\"{u1}\">x</a>", "<img srcset=\"{ss}\" />",
+    "<img srcset=\"{sa} 1x, {sb} 2x\" />", "<div class={cls}></div>", "<span data-null={missing}></span>", "<button id=\"b1\" onclick=\"{cb}\" class=\"btn\">Click</button>",
+    "<button onclick={cb}>Click2</button>", "<iframe srcdoc=\"{doc}\"></iframe>", "<a href=\"{safe}\">ok</a>",
+  );
+  let tpl = TemplateCompiler::new().compile(src).unwrap();
+  // Round-trip all EscapeContext & SanitizedAttr variants via postcard.
+  let bytes = tpl.to_postcard().unwrap();
+  let decoded = CompiledTemplate::from_postcard(&bytes).unwrap();
+  assert_eq!(decoded, tpl);
+  assert!(tpl.ops.iter().any(|op| matches!(op, IrOp::TextExpr { context: EscapeContext::UrlAttr, .. })));
+  assert!(tpl.ops.iter().any(|op| matches!(op, IrOp::TextExpr { context: EscapeContext::SrcsetAttr, .. })));
+  assert!(tpl.ops.iter().any(|op| matches!(op, IrOp::TextExpr { context: EscapeContext::AttrUnquoted, .. })));
+  assert!(tpl.ops.iter().any(|op| matches!(op, IrOp::TextExpr { context: EscapeContext::ForbiddenAttr, .. })));
+  assert!(tpl.ops.iter().any(|op| matches!(op, IrOp::SanitizedAttr { .. })));
+
+  let props = HashMap::from([
+    ("u1".into(), TemplateValue::from("javascript:alert(1)")),
+    ("u2".into(), TemplateValue::from(" \t\nJaVaScRiPt:alert(2)")),
+    ("u3".into(), TemplateValue::from("vbscript:msgbox(1)")),
+    ("u4".into(), TemplateValue::from("data:text/html,<script>alert(1)</script>")),
+    ("u5".into(), TemplateValue::from("//evil.test/x.mp4")),
+    ("proto".into(), TemplateValue::from("javascript")),
+    ("target".into(), TemplateValue::from("alert(3)")),
+    ("ss".into(), TemplateValue::from("javascript:alert(1) 1x, https://example.com/a.png 2x")),
+    ("sa".into(), TemplateValue::from("javascript:bad")),
+    ("sb".into(), TemplateValue::from("https://example.com/b.png")),
+    ("cls".into(), TemplateValue::from("foo onmouseover=alert(1)")),
+    ("cb".into(), TemplateValue::from("alert(1)")),
+    ("doc".into(), TemplateValue::from("<script>alert(1)</script>")),
+    ("safe".into(), TemplateValue::from("https://example.com/p?a=1&b=2")),
+  ]);
+
+  let ctx = RenderContext::new();
+  let sync_html = render_to_string(&tpl, &props, &ctx).unwrap();
+  let async_html = render_to_string_async(&tpl, &props, &ctx).await.unwrap();
+  let stream_html = render_stream(&tpl, &props, &ctx).unwrap().map(Result::unwrap).collect::<Vec<_>>().await.concat();
+  assert_eq!(sync_html, async_html);
+  assert_eq!(sync_html, stream_html);
+
+  assert!(sync_html.contains("<a href=\"about:blank\">1</a>"));
+  assert!(sync_html.contains("<a href=\"about:blank\">2</a>"));
+  assert!(sync_html.contains("<a href=\"about:blank\">3</a>"));
+  assert!(sync_html.contains("<a href=\"about:blank\">4</a>"));
+  assert!(sync_html.contains("action=\"about:blank\""));
+  assert!(sync_html.contains("formaction=\"about:blank\""));
+  assert!(sync_html.contains("poster=\"about:blank\""));
+  assert!(sync_html.contains("src=\"about:blank\""));
+  assert!(sync_html.contains("data=\"about:blank\""));
+  assert!(sync_html.contains("cite=\"about:blank\""));
+  assert!(sync_html.contains("xlink:href=\"about:blank\""));
+  assert!(sync_html.contains("srcset=\"about:blank 1x, https://example.com/a.png 2x\""));
+  assert!(sync_html.contains("srcset=\"about:blank 1x, https://example.com/b.png 2x\""));
+  assert!(sync_html.contains("<div class=\"foo onmouseover=alert(1)\"></div>"));
+  assert!(sync_html.contains("<span data-null=\"\"></span>"));
+  assert!(sync_html.contains("<button id=\"b1\" class=\"btn\">Click</button>"));
+  assert!(sync_html.contains("<button>Click2</button>"));
+  assert!(sync_html.contains("<iframe></iframe>"));
+  assert!(!sync_html.contains("onclick"));
+  assert!(!sync_html.contains("srcdoc"));
+  assert!(sync_html.contains("<a href=\"https://example.com/p?a=1&amp;b=2\">ok</a>"));
+}
+
+#[test]
+fn skips_html_comments_declarations_and_raw_text_elements() {
+  let src = concat!(
+    "<!DOCTYPE html>", "<!-- {missing()} <MissingComp /> -->", "<![CDATA[{raw}]]>", "<?xml version=\"1.0\"?>", "<style>body { color: red; }</STYLE>", "<script>const x = { a: 1 };</SCRIPT>",
+    "<script src=\"app.js\" />", "<textarea>{not_expr}</textarea>", "<title>{not_expr}</title>", "<p>{msg}</p>",
+  );
+  let html = render(src, HashMap::from([("msg".into(), TemplateValue::from("ok"))]), &RenderContext::new()).unwrap();
+  assert!(html.contains("<!-- {missing()} <MissingComp /> -->"));
+  assert!(html.contains("<style>body { color: red; }</STYLE>"));
+  assert!(html.contains("<script>const x = { a: 1 };</SCRIPT>"));
+  assert!(html.contains("<script src=\"app.js\" />"));
+  assert!(html.contains("<textarea>{not_expr}</textarea>"));
+  assert!(html.contains("<title>{not_expr}</title>"));
+  assert!(html.ends_with("<p>ok</p>"));
+
+  // Unclosed comments, CDATA, style, and script return Parse errors with accurate line numbers.
+  let err_comment = TemplateCompiler::new().compile("line1\n<!-- unclosed").unwrap_err();
+  assert!(matches!(err_comment, TemplateError::Parse { span, .. } if span.line == 2));
+  let err_cdata = TemplateCompiler::new().compile("line1\n<![CDATA[unclosed").unwrap_err();
+  assert!(matches!(err_cdata, TemplateError::Parse { span, .. } if span.line == 2));
+  let err_style = TemplateCompiler::new().compile("line1\n<style>body {}").unwrap_err();
+  assert!(matches!(err_style, TemplateError::Parse { span, .. } if span.line == 2));
+  let err_script = TemplateCompiler::new().compile("line1\n<script>const x = 1;").unwrap_err();
+  assert!(matches!(err_script, TemplateError::Parse { span, .. } if span.line == 2));
+}
+
+#[tokio::test]
+async fn parses_brace_aware_component_props_named_slots_and_reusable_slots() {
+  let widget = Arc::new(TemplateCompiler::new().compile("<div data-sum=\"{sum}\" data-ok=\"{ok}\" data-json=\"{data}\" data-pat=\"{pattern}\" data-flag=\"{flag}\"></div>").unwrap());
+  let card = Arc::new(
+    TemplateCompiler::new()
+      .compile("<article><header><slot name=\"header\">no-hdr</slot></header><main><slot>fallback-body</slot></main><footer><slot name=\"footer\">no-ftr</slot></footer></article>")
+      .unwrap(),
+  );
+  let dup = Arc::new(TemplateCompiler::new().compile("<section><slot />|<slot /></section>").unwrap());
+  let dup_async = Arc::new(TemplateCompiler::new().compile("<section><slot name=\"feed\" />|<slot name=\"feed\" /></section>").unwrap());
+
+  let mut comps = ComponentLibrary::new();
+  comps.insert("Widget".into(), widget);
+  comps.insert("Card".into(), card);
+  comps.insert("Dup".into(), dup);
+  comps.insert("DupAsync".into(), dup_async);
+
+  let host_calls = Arc::new(AtomicUsize::new(0));
+  let hc = Arc::clone(&host_calls);
+  let mut hosts = HostRegistry::new();
+  hosts.insert(
+    "once".into(),
+    Arc::new(move |_| {
+      let n = hc.fetch_add(1, Ordering::SeqCst) + 1;
+      Ok(TemplateValue::from(format!("call-{n}")))
+    }),
+  );
+
+  let async_calls = Arc::new(AtomicUsize::new(0));
+  let ac = Arc::clone(&async_calls);
+  let mut ctx = RenderContext::new().with_async_slot("feed", move || {
+    let ac = Arc::clone(&ac);
+    async move {
+      let n = ac.fetch_add(1, Ordering::SeqCst) + 1;
+      Ok(format!("async-{n}"))
+    }
+  });
+  ctx.components = Arc::new(comps);
+  ctx.hosts = Arc::new(hosts);
+
+  // Brace-aware component props: spaces, `>`, quoted JSON, quoted braces, boolean shorthand.
+  let page1 = TemplateCompiler::new().compile("<Widget sum={a + b} ok={a > b} data='{\"a\":1}' pattern=\"{id}\" flag />").unwrap();
+  let html1 = render_to_string(&page1, &HashMap::from([("a".into(), TemplateValue::Int(5)), ("b".into(), TemplateValue::Int(2))]), &ctx).unwrap();
+  assert_eq!(html1, "<div data-sum=\"7\" data-ok=\"true\" data-json=\"{&quot;a&quot;:1}\" data-pat=\"{id}\" data-flag=\"true\"></div>");
+
+  // Unclosed brace in component prop returns Parse error with accurate span.
+  let err_brace = TemplateCompiler::new().compile("line1\n<Widget sum={a + b />").unwrap_err();
+  assert!(matches!(err_brace, TemplateError::Parse { span, .. } if span.line == 2));
+
+  // Named slots + <template slot="..."> + nested same-tag + default slot.
+  let page2 = TemplateCompiler::new().compile("<Card><div slot=\"header\" class=\"h\"><span>{title}</span></div><template slot=\"footer\"><em>End</em></template><p>Body</p></Card>").unwrap();
+  let html2 = render_to_string(&page2, &HashMap::from([("title".into(), TemplateValue::from("Hi"))]), &ctx).unwrap();
+  assert_eq!(html2, "<article><header><div class=\"h\"><span>Hi</span></div></header><main><p>Body</p></main><footer><em>End</em></footer></article>");
+
+  // Whitespace-only default slot when named slots exist falls back to <slot>fallback-body</slot>.
+  let page3 = TemplateCompiler::new().compile("<Card>\n  <h2 slot=\"header\">OnlyHdr</h2>\n</Card>").unwrap();
+  let html3 = render_to_string(&page3, &HashMap::new(), &ctx).unwrap();
+  assert_eq!(html3, "<article><header><h2>OnlyHdr</h2></header><main>fallback-body</main><footer>no-ftr</footer></article>");
+
+  // Repeated <slot /> renders identical content while evaluating slot expression only once.
+  let page4 = TemplateCompiler::new().compile("<Dup><b>{once()}</b></Dup>").unwrap();
+  let html4 = render_to_string(&page4, &HashMap::new(), &ctx).unwrap();
+  assert_eq!(html4, "<section><b>call-1</b>|<b>call-1</b></section>");
+  assert_eq!(host_calls.load(Ordering::SeqCst), 1);
+
+  // Repeated async <slot name="feed" /> re-invokes AsyncSlotProducer.
+  let page5 = TemplateCompiler::new().compile("<DupAsync />").unwrap();
+  let html5 = render_to_string_async(&page5, &HashMap::new(), &ctx).await.unwrap();
+  assert_eq!(html5, "<section>async-1|async-2</section>");
+  assert_eq!(async_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn enforces_depth_limits_and_validates_postcard_templates() {
+  let hosts = HostRegistry::new();
+  let env = HashMap::new();
+
+  // Deep left-associative binary chain rejected at compile time.
+  let mut low_depth = VmBudget::new(VmLimits { max_depth: 4, ..VmLimits::default() });
+  assert!(matches!(eval_expression("1 + 1 + 1 + 1 + 1 + 1", &env, &hosts, &mut low_depth), Err(TemplateError::Vm { kind: VmErrorKind::DepthExceeded { limit: 4 }, .. })));
+
+  // Deep field and index chains rejected at compile time.
+  assert!(matches!(eval_expression("x.a.b.c.d.e", &env, &hosts, &mut low_depth), Err(TemplateError::Vm { kind: VmErrorKind::DepthExceeded { limit: 4 }, .. })));
+  assert!(matches!(eval_expression("x[0][0][0][0][0]", &env, &hosts, &mut low_depth), Err(TemplateError::Vm { kind: VmErrorKind::DepthExceeded { limit: 4 }, .. })));
+
+  // Deep manually constructed Expr tree rejected at runtime by eval_expr.
+  let mut deep_expr = Expr::Literal(TemplateValue::Int(1));
+  for _ in 0..10 {
+    deep_expr = Expr::Binary { op: BinOp::Add, left: Box::new(deep_expr), right: Box::new(Expr::Literal(TemplateValue::Int(1))) };
+  }
+  let mut deep_tpl = TemplateCompiler::new().compile("").unwrap();
+  deep_tpl.ops = vec![IrOp::TextExpr { expr: deep_expr, span: SourceSpan::default(), context: EscapeContext::Text }];
+  let mut ctx = RenderContext::new();
+  ctx.limits.max_depth = 4;
+  assert!(matches!(render_to_string(&deep_tpl, &env, &ctx), Err(TemplateError::Vm { kind: VmErrorKind::DepthExceeded { limit: 4 }, .. })));
+
+  // Deep manually constructed IrOp::Conditional tree rejected at runtime and by from_postcard_with_limits.
+  let mut deep_op = IrOp::StaticHtml("ok".into());
+  for _ in 0..10 {
+    deep_op = IrOp::Conditional { branches: vec![(Expr::Literal(TemplateValue::Bool(true)), SourceSpan::default(), vec![deep_op])], else_ops: vec![] };
+  }
+  let mut deep_op_tpl = TemplateCompiler::new().compile("").unwrap();
+  deep_op_tpl.ops = vec![deep_op];
+  assert!(matches!(render_to_string(&deep_op_tpl, &env, &ctx), Err(TemplateError::Vm { kind: VmErrorKind::DepthExceeded { limit: 4 }, .. })));
+  let deep_bytes = deep_op_tpl.to_postcard().unwrap();
+  assert!(matches!(CompiledTemplate::from_postcard_with_limits(&deep_bytes, &ctx.limits), Err(TemplateError::Vm { kind: VmErrorKind::DepthExceeded { limit: 4 }, .. })));
+
+  // Crafted postcard payload with estimated_size = usize::MAX is clamped and renders safely across all entry points.
+  let mut huge_est = TemplateCompiler::new().compile("<p>safe</p>").unwrap();
+  huge_est.estimated_size = usize::MAX;
+  let bytes = huge_est.to_postcard().unwrap();
+  let decoded = CompiledTemplate::from_postcard(&bytes).unwrap();
+  assert_eq!(decoded.estimated_size, VmLimits::default().max_allocations);
+
+  // Even a directly mutated struct with estimated_size = usize::MAX renders safely without panicking.
+  let default_ctx = RenderContext::new();
+  assert_eq!(render_to_string(&huge_est, &env, &default_ctx).unwrap(), "<p>safe</p>");
+  assert_eq!(render_to_string_async(&huge_est, &env, &default_ctx).await.unwrap(), "<p>safe</p>");
+  let streamed = render_stream(&huge_est, &env, &default_ctx).unwrap().map(Result::unwrap).collect::<Vec<_>>().await.concat();
+  assert_eq!(streamed, "<p>safe</p>");
+}
+
+#[test]
+fn enforces_comprehensive_fuel_and_allocation_budgets() {
+  // 1. Billion-laughs component DAG fails deterministically with FuelExhausted.
+  let mut comps = ComponentLibrary::new();
+  comps.insert("L0".into(), Arc::new(TemplateCompiler::new().compile("x").unwrap()));
+  for i in 1..=20 {
+    let src = format!("<L{p} /><L{p} />", p = i - 1);
+    comps.insert(format!("L{i}"), Arc::new(TemplateCompiler::new().compile(&src).unwrap()));
+  }
+  let root = TemplateCompiler::new().compile("<L20 />").unwrap();
+  let mut ctx = RenderContext::new();
+  ctx.components = Arc::new(comps);
+  ctx.limits.max_fuel = 500;
+  assert!(matches!(render_to_string(&root, &HashMap::new(), &ctx), Err(TemplateError::Vm { kind: VmErrorKind::FuelExhausted { limit: 500 }, .. })));
+
+  // 2. Static-HTML loop charges allocations and fails with AllocationLimitExceeded.
+  let loop_tpl = TemplateCompiler::new().compile("{#each xs as x}<div>0123456789</div>{/each}").unwrap();
+  let mut loop_ctx = RenderContext::new();
+  loop_ctx.limits.max_allocations = 50;
+  let xs = HashMap::from([("xs".into(), TemplateValue::List(vec![TemplateValue::Int(1); 10]))]);
+  assert!(matches!(render_to_string(&loop_tpl, &xs, &loop_ctx), Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 50 }, .. })));
+
+  // 3. Escaped attribute expansion charges exact escaped byte length (6x for `"`).
+  let esc_tpl = TemplateCompiler::new().compile("<div title=\"{s}\"></div>").unwrap();
+  let mut esc_ctx = RenderContext::new();
+  esc_ctx.limits.max_allocations = 30;
+  let quotes = HashMap::from([("s".into(), TemplateValue::from("\"\"\"\"\"\""))]); // 6 quotes -> 36 bytes
+  assert!(matches!(render_to_string(&esc_tpl, &quotes, &esc_ctx), Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 30 }, .. })));
+
+  // 4. Primitive loop output charges allocations.
+  let prim_tpl = TemplateCompiler::new().compile("{#each xs as x}{x}{/each}").unwrap();
+  let mut prim_ctx = RenderContext::new();
+  prim_ctx.limits.max_allocations = 10;
+  let big_ints = HashMap::from([("xs".into(), TemplateValue::List(vec![TemplateValue::Int(123_456); 5]))]);
+  assert!(matches!(render_to_string(&prim_tpl, &big_ints, &prim_ctx), Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 10 }, .. })));
+
+  // 5. Repeated <slot /> copies charge allocations on each emit.
+  let mut slot_comps = ComponentLibrary::new();
+  slot_comps.insert("Repeat".into(), Arc::new(TemplateCompiler::new().compile("<slot /><slot /><slot /><slot />").unwrap()));
+  let slot_root = TemplateCompiler::new().compile("<Repeat>0123456789</Repeat>").unwrap();
+  let mut slot_ctx = RenderContext::new();
+  slot_ctx.components = Arc::new(slot_comps);
+  slot_ctx.limits.max_allocations = 35;
+  assert!(matches!(render_to_string(&slot_root, &HashMap::new(), &slot_ctx), Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 35 }, .. })));
+
+  // 6. Expr::Var("props") and BinOp::Add pre-charge allocations.
+  let hosts = HostRegistry::new();
+  let big_map = HashMap::from([("a".into(), TemplateValue::from("0123456789abcdef")), ("b".into(), TemplateValue::from("0123456789abcdef"))]);
+  let mut tiny_alloc = VmBudget::new(VmLimits { max_allocations: 10, ..VmLimits::default() });
+  assert!(matches!(eval_expression("props", &big_map, &hosts, &mut tiny_alloc), Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 10 }, .. })));
+  let mut tiny_alloc2 = VmBudget::new(VmLimits { max_allocations: 10, ..VmLimits::default() });
+  assert!(matches!(eval_expression("a + b", &big_map, &hosts, &mut tiny_alloc2), Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 10 }, .. })));
+}
+
+#[test]
+fn evaluates_comparison_precedence_prop_defaults_and_frontmatter_edge_cases() {
+  // 1. Relational operators bind tighter than equality, and `+` binds tighter than relational.
+  let hosts = HostRegistry::new();
+  let env = HashMap::from([
+    ("flag".into(), TemplateValue::Bool(true)),
+    ("items".into(), TemplateValue::List(vec![TemplateValue::Int(1)])),
+    ("a".into(), TemplateValue::Int(2)),
+    ("b".into(), TemplateValue::Int(2)),
+  ]);
+  let mut budget = VmBudget::new(VmLimits::default());
+  assert_eq!(eval_expression("flag == items.length > 0", &env, &hosts, &mut budget).unwrap(), TemplateValue::Bool(true));
+  assert_eq!(eval_expression("a + 1 > b == true", &env, &hosts, &mut budget).unwrap(), TemplateValue::Bool(true));
+
+  // 2. prop_schema defaults for props["role"], aliased props, explicit Null override, and shadowing.
+  let mut schema = PropSchema::new();
+  schema.insert("role".into(), Some(TemplateValue::from("region")));
+  schema.insert("opt".into(), Some(TemplateValue::from("default-opt")));
+  let src = "---\nconst p = props; // inline comment\n---\n{props[\"role\"]}|{p.role}|{p[\"opt\"]}|{opt}";
+  let tpl = TemplateCompiler::new().compile_with_props(src, schema).unwrap();
+  let html = render_to_string(&tpl, &HashMap::from([("opt".into(), TemplateValue::Null)]), &RenderContext::new()).unwrap();
+  // Explicit Null in props is NOT overwritten by prop_schema default.
+  assert_eq!(html, "region|region||");
+
+  // Local shadowing of `props` is respected.
+  let shadow_src = "---\nconst props = \"shadowed\";\n---\n{props}";
+  let shadow_tpl = TemplateCompiler::new().compile(shadow_src).unwrap();
+  assert_eq!(render_to_string(&shadow_tpl, &HashMap::new(), &RenderContext::new()).unwrap(), "shadowed");
+
+  // 3. Inline `//` comments (preserving URLs in strings) and tab-separated keywords.
+  let fm_src = "---\nimport\tCard\tfrom\t\"./Card.cordis\"; // import comment\nconst\turl = \"https://example.com//path\"; // trailing\nlet\tlabel = 'a\\' // b'; // ok\n---\n{url}|{label}";
+  let fm_tpl = TemplateCompiler::new().compile(fm_src).unwrap();
+  assert_eq!(fm_tpl.imports.len(), 1);
+  assert_eq!(fm_tpl.imports[0].name, "Card");
+  assert_eq!(fm_tpl.imports[0].path, "./Card.cordis");
+  assert_eq!(render_to_string(&fm_tpl, &HashMap::new(), &RenderContext::new()).unwrap(), "https://example.com//path|a' // b");
+
+  // 4. Accurate 1-based line numbers for frontmatter errors (including BOM and CRLF).
+  let err_lf = TemplateCompiler::new().compile("---\nconst ok = 1;\nbad_statement\n---\n<p>hi</p>").unwrap_err();
+  assert!(matches!(err_lf, TemplateError::Parse { span, .. } if span.line == 3));
+  let err_bom_crlf = TemplateCompiler::new().compile("\u{FEFF}---\r\nconst ok = 1;\r\nbad_statement\r\n---\r\n<p>hi</p>").unwrap_err();
+  assert!(matches!(err_bom_crlf, TemplateError::Parse { span, .. } if span.line == 3));
+
+  // Verify BTreeMap deterministic slot order in IrOp::ComponentCall.
+  let slot_tpl = TemplateCompiler::new().compile("<Card><p slot=\"z\">Z</p><p slot=\"a\">A</p></Card>").unwrap();
+  if let IrOp::ComponentCall { slots, .. } = &slot_tpl.ops[0] {
+    let keys: Vec<&String> = slots.keys().collect();
+    assert_eq!(keys, vec!["a", "z"]);
+    let _: &BTreeMap<String, Vec<IrOp>> = slots;
+  } else {
+    panic!("expected ComponentCall");
+  }
 }

@@ -58,6 +58,7 @@ pub struct TemplateCache {
   max_artifacts: usize,
   path_to_id: HashMap<PathBuf, TemplateId>,
   entries: HashMap<TemplateId, Entry>,
+  comp_owner: HashMap<String, TemplateId>,
   components: Arc<ComponentLibrary>,
   ledger: IntegrityLedger,
   compiler: TemplateCompiler,
@@ -78,6 +79,7 @@ impl TemplateCache {
       max_artifacts: DEFAULT_MAX_ARTIFACTS,
       path_to_id: HashMap::new(),
       entries: HashMap::new(),
+      comp_owner: HashMap::new(),
       components: Arc::new(ComponentLibrary::new()),
       ledger: IntegrityLedger::new(),
       compiler: TemplateCompiler::new(),
@@ -101,7 +103,8 @@ impl TemplateCache {
     self.get_by_hash(&self.entries.get(&id)?.hash?)
   }
   pub fn get_by_path(&self, p: impl AsRef<Path>) -> Option<Arc<CompiledTemplate>> {
-    self.get_by_id(*self.path_to_id.get(p.as_ref())?)
+    let norm = normalize_path(p.as_ref());
+    self.get_by_id(*self.path_to_id.get(&norm)?)
   }
   pub fn artifact_count(&self) -> usize {
     self.artifacts.len()
@@ -127,7 +130,8 @@ impl TemplateCache {
     }
   }
   pub fn invalidate_path(&mut self, path: impl AsRef<Path>) -> Vec<TemplateId> {
-    self.path_to_id.get(path.as_ref()).copied().map_or_else(Vec::new, |id| self.invalidate(id))
+    let norm = normalize_path(path.as_ref());
+    self.path_to_id.get(&norm).copied().map_or_else(Vec::new, |id| self.invalidate(id))
   }
   fn evict_to(&mut self, target: usize) {
     while self.artifacts.len() > target {
@@ -136,10 +140,28 @@ impl TemplateCache {
         && let Some(art) = self.artifacts.remove(&h)
       {
         for tid in art.ids {
-          if let Some(e) = self.entries.get_mut(&tid)
-            && e.hash == Some(h)
-          {
-            e.hash = None;
+          let (comp_names, should_remove) = match self.entries.get_mut(&tid) {
+            Some(e) if e.hash == Some(h) => {
+              e.hash = None;
+              let names = std::mem::take(&mut e.comp_names);
+              (names, e.rdeps.is_empty())
+            }
+            _ => continue,
+          };
+          if !comp_names.is_empty() {
+            let lib = Arc::make_mut(&mut self.components);
+            for n in comp_names {
+              if self.comp_owner.get(&n) == Some(&tid) {
+                self.comp_owner.remove(&n);
+                lib.remove(&n);
+              }
+            }
+          }
+          if should_remove {
+            self.set_dependencies(tid, HashSet::new());
+            if let Some(e) = self.entries.remove(&tid) {
+              self.path_to_id.remove(&e.path);
+            }
           }
         }
       }
@@ -198,7 +220,7 @@ impl TemplateCache {
     out
   }
   pub fn intern_path(&mut self, path: impl AsRef<Path>) -> TemplateId {
-    let pb = path.as_ref().to_path_buf();
+    let pb = normalize_path(path.as_ref());
     if let Some(&id) = self.path_to_id.get(&pb) {
       return id;
     }
@@ -227,9 +249,12 @@ impl TemplateCache {
     let mut to_release = Vec::new();
     for &id in &evicted {
       let prev = self.entries.get_mut(&id).and_then(|e| {
-        e.comp_names.iter().for_each(|n| {
-          lib.remove(n);
-        });
+        for n in &e.comp_names {
+          if self.comp_owner.get(n) == Some(&id) {
+            self.comp_owner.remove(n);
+            lib.remove(n);
+          }
+        }
         e.hash.take()
       });
       if let Some(h) = prev {
@@ -245,7 +270,8 @@ impl TemplateCache {
     self.evict_ids(evicted)
   }
   pub fn remove_path(&mut self, path: impl AsRef<Path>) -> Vec<TemplateId> {
-    let Some(&id) = self.path_to_id.get(path.as_ref()) else { return Vec::new() };
+    let norm = normalize_path(path.as_ref());
+    let Some(&id) = self.path_to_id.get(&norm) else { return Vec::new() };
     let evicted = self.invalidate(id);
     self.set_dependencies(id, HashSet::new());
     if self.entries.get(&id).is_some_and(|e| !e.rdeps.is_empty()) {
@@ -254,15 +280,16 @@ impl TemplateCache {
         e.comp_names.clear();
       }
     } else {
-      self.path_to_id.remove(path.as_ref());
+      self.path_to_id.remove(&norm);
       self.entries.remove(&id);
     }
     evicted
   }
   pub fn compile_and_insert_with_props(&mut self, path: impl AsRef<Path>, source: &str, props: PropSchema) -> Result<CacheUpdateOutcome, TemplateError> {
-    let (path, hash) = (path.as_ref(), compute_template_hash(source, &props));
-    let id = self.intern_path(path);
-    if self.entries.get(&id).and_then(|e| e.hash) == Some(hash)
+    let norm = normalize_path(path.as_ref());
+    let hash = compute_template_hash(source, &props);
+    if let Some(&id) = self.path_to_id.get(&norm)
+      && self.entries.get(&id).and_then(|e| e.hash) == Some(hash)
       && let Some(a) = self.artifacts.get(&hash)
     {
       let template = Arc::clone(&a.tpl);
@@ -276,18 +303,19 @@ impl TemplateCache {
       Some(a) => (Arc::clone(&a.tpl), true),
       None => (Arc::new(self.compiler.compile_with_props(source, props.clone())?), false),
     };
+    let id = self.intern_path(&norm);
     if !dedup {
       self.insert_artifact(hash, Arc::clone(&template));
       self.compile_count += 1;
     }
-    self.bind(id, path, hash, props, &template);
+    self.bind(id, &norm, hash, props, &template);
     self.ledger.append(if dedup { "template.deduplicate" } else { "template.compile" }, hash);
     Ok(CacheUpdateOutcome { status: if dedup { CacheStatus::Deduplicated } else { CacheStatus::Compiled }, id, hash, template })
   }
   pub fn reload_source(&mut self, path: impl AsRef<Path>, new_source: &str) -> Result<(CacheUpdateOutcome, Vec<TemplateId>), TemplateError> {
-    let path = path.as_ref();
-    let props = self.path_to_id.get(path).and_then(|id| self.entries.get(id)).map(|e| e.props.clone()).unwrap_or_default();
-    let outcome = self.compile_and_insert_with_props(path, new_source, props)?;
+    let norm = normalize_path(path.as_ref());
+    let props = self.path_to_id.get(&norm).and_then(|id| self.entries.get(id)).map(|e| e.props.clone()).unwrap_or_default();
+    let outcome = self.compile_and_insert_with_props(&norm, new_source, props)?;
     if outcome.status == CacheStatus::Unchanged {
       return Ok((outcome, Vec::new()));
     }
@@ -298,12 +326,9 @@ impl TemplateCache {
   }
 }
 
-fn resolve_rel(parent: &Path, spec: &str) -> Option<PathBuf> {
-  if !spec.starts_with("./") && !spec.starts_with("../") {
-    return None;
-  }
+fn normalize_path(path: &Path) -> PathBuf {
   let mut out = PathBuf::new();
-  for c in parent.parent().unwrap_or(Path::new("")).join(spec).components() {
+  for c in path.components() {
     match c {
       PathComp::CurDir => {}
       PathComp::ParentDir if matches!(out.components().next_back(), Some(PathComp::Normal(_))) => {
@@ -313,6 +338,14 @@ fn resolve_rel(parent: &Path, spec: &str) -> Option<PathBuf> {
       other => out.push(other.as_os_str()),
     }
   }
+  out
+}
+
+fn resolve_rel(parent: &Path, spec: &str) -> Option<PathBuf> {
+  if !spec.starts_with("./") && !spec.starts_with("../") {
+    return None;
+  }
+  let out = normalize_path(&parent.parent().unwrap_or(Path::new("")).join(spec));
   (!out.as_os_str().is_empty()).then_some(out)
 }
 
@@ -376,7 +409,12 @@ impl TemplateService {
   pub fn register_component(&self, name: impl Into<String>, path: impl AsRef<Path>, source: &str, props: PropSchema) -> Result<CacheUpdateOutcome, TemplateError> {
     let mut g = lock::write(&self.cache);
     let (out, name) = (g.compile_and_insert_with_props(path, source, props)?, name.into());
-    g.entries.iter_mut().filter(|&(&k, _)| k != out.id).for_each(|(_, e)| e.comp_names.retain(|n| n != &name));
+    if let Some(prev_id) = g.comp_owner.insert(name.clone(), out.id)
+      && prev_id != out.id
+      && let Some(prev_entry) = g.entries.get_mut(&prev_id)
+    {
+      prev_entry.comp_names.retain(|n| n != &name);
+    }
     if let Some(e) = g.entries.get_mut(&out.id)
       && !e.comp_names.contains(&name)
     {
@@ -430,9 +468,10 @@ pub fn template_component_with_config(config: TemplateConfig) -> Component {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod watcher_impl {
-  use super::{TemplateCache, TemplateId};
+  use super::{TemplateCache, TemplateId, normalize_path};
   use cordis_core::lock;
   use cordis_fs::{Fs, FsResult, PathInput, WatchEvent, WatchEventKind, WatchOptions, Watcher};
+  use std::collections::HashSet;
   use std::path::{Path, PathBuf};
   use std::sync::{Arc, Mutex, RwLock};
 
@@ -456,22 +495,55 @@ mod watcher_impl {
       Ok(Self::attach(w, cache, on_inv))
     }
     pub fn attach(watcher: Arc<Watcher>, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>) -> Self {
-      let root = watcher.url().to_file_path().unwrap_or_else(|()| PathBuf::from(watcher.url().path()));
+      let root = normalize_path(&watcher.url().to_file_path().unwrap_or_else(|()| PathBuf::from(watcher.url().path())));
       let unsub = watcher.on_event(move |ev: WatchEvent| {
-        let path = ev.url.to_file_path().unwrap_or_else(|()| PathBuf::from(ev.url.path()));
+        let raw_path = ev.url.to_file_path().unwrap_or_else(|()| PathBuf::from(ev.url.path()));
+        let path = normalize_path(&raw_path);
+        let rel_path = path.strip_prefix(&root).ok().map(normalize_path).filter(|p| !p.as_os_str().is_empty());
         let inv = match ev.kind {
           WatchEventKind::RemoveDir => {
             let mut c = lock::write(&cache);
-            let paths: Vec<_> = c.path_to_id.keys().filter(|p| p.starts_with(&path)).cloned().collect();
-            Some(paths.iter().flat_map(|p| c.remove_path(p)).collect())
+            let paths: Vec<_> = c.path_to_id.keys().filter(|p| p.starts_with(&path) || rel_path.as_ref().is_some_and(|rp| p.starts_with(rp))).cloned().collect();
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            for p in &paths {
+              for id in c.remove_path(p) {
+                if seen.insert(id) {
+                  out.push(id);
+                }
+              }
+            }
+            Some(out)
           }
           WatchEventKind::Any if !is_template_path(&path) && root == path => {
             let mut c = lock::write(&cache);
             let all = c.entries.keys().copied().collect();
             Some(c.evict_ids(all))
           }
-          WatchEventKind::Remove if is_template_path(&path) => Some(lock::write(&cache).remove_path(&path)),
-          WatchEventKind::Create | WatchEventKind::Modify | WatchEventKind::Any if is_template_path(&path) => Some(lock::write(&cache).invalidate_path(&path)),
+          WatchEventKind::Remove if is_template_path(&path) => {
+            let mut c = lock::write(&cache);
+            let mut out = c.remove_path(&path);
+            if let Some(rp) = rel_path.as_ref().filter(|rp| *rp != &path) {
+              for id in c.remove_path(rp) {
+                if !out.contains(&id) {
+                  out.push(id);
+                }
+              }
+            }
+            Some(out)
+          }
+          WatchEventKind::Create | WatchEventKind::Modify | WatchEventKind::Any if is_template_path(&path) => {
+            let mut c = lock::write(&cache);
+            let mut out = c.invalidate_path(&path);
+            if let Some(rp) = rel_path.as_ref().filter(|rp| *rp != &path) {
+              for id in c.invalidate_path(rp) {
+                if !out.contains(&id) {
+                  out.push(id);
+                }
+              }
+            }
+            Some(out)
+          }
           _ => None,
         };
         if let (Some(invalidated), Some(l)) = (inv, on_inv.as_ref()) {

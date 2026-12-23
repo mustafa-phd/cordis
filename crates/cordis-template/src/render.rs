@@ -1,18 +1,18 @@
 //! Unified buffered and streaming IR renderer backed by `cordis-ssr`.
 
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use cordis_ssr::{
-  Html, HtmlStream, PageInfo, RenderHead, RenderOptions, SsrError, fragment, h, raw, render_stream_with_options, render_to_string_with_options, try_suspense_with_fallback, write_escaped_attr,
+  Html, HtmlStream, PageInfo, RenderHead, RenderOptions, SsrError, fragment, h, raw, render_stream_with_options, render_to_string_with_options, sanitize_srcset_attr, sanitize_url_attr,
+  try_suspense_with_fallback, write_escaped_attr, write_escaped_text,
 };
 use futures_util::{future::BoxFuture, stream::Stream};
 
 use crate::eval::{EvalEnv, HostRegistry, LoopFrame, VmBudget, VmLimits, eval_expr, eval_expr_owned, run_frontmatter};
-use crate::ir::{CompiledTemplate, ComponentLibrary, DEFAULT_SLOT, IrOp, PropArg};
+use crate::ir::{CompiledTemplate, ComponentLibrary, DEFAULT_SLOT, EscapeContext, IrOp, PropArg, SanitizedAttrKind};
 use crate::{SourceSpan, TemplateError, TemplateValue, VmErrorKind};
 
 pub const DEFAULT_MAX_COMPONENT_DEPTH: usize = 32;
@@ -59,7 +59,7 @@ impl RenderContext {
 
 enum Seg {
   Ready(String),
-  Pending(Option<String>, BoxFuture<'static, Result<String, TemplateError>>),
+  Pending(Option<String>, AsyncSlotProducer),
 }
 fn out_buf(segs: &mut Vec<Seg>) -> &mut String {
   if !matches!(segs.last(), Some(Seg::Ready(_))) {
@@ -70,29 +70,132 @@ fn out_buf(segs: &mut Vec<Seg>) -> &mut String {
     _ => unreachable!(),
   }
 }
-fn push_pending(segs: &mut Vec<Seg>, allow_async: bool, fb: Option<String>, fut: BoxFuture<'static, Result<String, TemplateError>>) -> Result<(), TemplateError> {
+fn push_pending(segs: &mut Vec<Seg>, allow_async: bool, fb: Option<String>, producer: AsyncSlotProducer) -> Result<(), TemplateError> {
   if !allow_async {
     return Err(TemplateError::Render("template contains async slots; use render_to_string_async or render_stream".into()));
   }
-  segs.push(Seg::Pending(fb, fut));
+  segs.push(Seg::Pending(fb, producer));
   Ok(())
 }
 
-fn write_val(v: &TemplateValue, budget: &mut VmBudget, sp: SourceSpan, segs: &mut Vec<Seg>, escape: bool) -> Result<(), TemplateError> {
-  match v {
-    TemplateValue::Null => {}
-    TemplateValue::Bool(_) | TemplateValue::Int(_) | TemplateValue::Float(_) => {
-      let _ = write!(out_buf(segs), "{v}");
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteMode {
+  Raw,
+  Escaped(EscapeContext),
+}
+
+fn escaped_text_len(s: &str) -> usize {
+  s.bytes().fold(0usize, |acc, b| {
+    acc.saturating_add(match b {
+      b'&' => 5,
+      b'<' | b'>' => 4,
+      _ => 1,
+    })
+  })
+}
+
+fn escaped_attr_len(s: &str) -> usize {
+  s.bytes().fold(0usize, |acc, b| {
+    acc.saturating_add(match b {
+      b'&' => 5,
+      b'<' | b'>' => 4,
+      b'"' => 6,
+      b'\'' => 5,
+      _ => 1,
+    })
+  })
+}
+
+fn write_str_mode(s: &str, budget: &mut VmBudget, sp: SourceSpan, segs: &mut Vec<Seg>, mode: WriteMode, precharged: usize) -> Result<(), TemplateError> {
+  match mode {
+    WriteMode::Raw => {
+      if !s.is_empty() {
+        if s.len() > precharged {
+          budget.charge_alloc(s.len() - precharged, sp)?;
+        }
+        out_buf(segs).push_str(s);
+      }
     }
-    TemplateValue::String(s) if s.is_empty() => {}
+    WriteMode::Escaped(EscapeContext::ForbiddenAttr) => {}
+    WriteMode::Escaped(EscapeContext::Text) => {
+      if !s.is_empty() {
+        let need = escaped_text_len(s);
+        if need > precharged {
+          budget.charge_alloc(need - precharged, sp)?;
+        }
+        write_escaped_text(s, out_buf(segs));
+      }
+    }
+    WriteMode::Escaped(EscapeContext::AttrQuoted) => {
+      if !s.is_empty() {
+        let need = escaped_attr_len(s);
+        if need > precharged {
+          budget.charge_alloc(need - precharged, sp)?;
+        }
+        write_escaped_attr(s, out_buf(segs));
+      }
+    }
+    WriteMode::Escaped(EscapeContext::AttrUnquoted) => {
+      let need = escaped_attr_len(s).saturating_add(2);
+      if need > precharged {
+        budget.charge_alloc(need - precharged, sp)?;
+      }
+      let buf = out_buf(segs);
+      buf.push('"');
+      write_escaped_attr(s, buf);
+      buf.push('"');
+    }
+    WriteMode::Escaped(EscapeContext::UrlAttr) => {
+      let cleaned = sanitize_url_attr(s);
+      if !cleaned.is_empty() {
+        let need = escaped_attr_len(&cleaned);
+        if need > precharged {
+          budget.charge_alloc(need - precharged, sp)?;
+        }
+        write_escaped_attr(&cleaned, out_buf(segs));
+      }
+    }
+    WriteMode::Escaped(EscapeContext::SrcsetAttr) => {
+      let cleaned = sanitize_srcset_attr(s);
+      if !cleaned.is_empty() {
+        let need = escaped_attr_len(&cleaned);
+        if need > precharged {
+          budget.charge_alloc(need - precharged, sp)?;
+        }
+        write_escaped_attr(&cleaned, out_buf(segs));
+      }
+    }
+  }
+  Ok(())
+}
+
+fn write_val(v: &TemplateValue, budget: &mut VmBudget, sp: SourceSpan, segs: &mut Vec<Seg>, mode: WriteMode) -> Result<(), TemplateError> {
+  if mode == WriteMode::Escaped(EscapeContext::ForbiddenAttr) {
+    return Ok(());
+  }
+  match v {
+    TemplateValue::Null => {
+      if mode == WriteMode::Escaped(EscapeContext::AttrUnquoted) {
+        budget.charge_alloc(2, sp)?;
+        out_buf(segs).push_str("\"\"");
+      }
+    }
+    TemplateValue::Bool(b) => {
+      let s = if *b { "true" } else { "false" };
+      write_str_mode(s, budget, sp, segs, mode, 0)?;
+    }
+    TemplateValue::Int(_) | TemplateValue::Float(_) => {
+      let s = v.to_string();
+      write_str_mode(&s, budget, sp, segs, mode, 0)?;
+    }
     TemplateValue::String(s) => {
-      budget.charge_alloc(s.len(), sp)?;
-      if escape { write_escaped_attr(s, out_buf(segs)) } else { out_buf(segs).push_str(s) }
+      write_str_mode(s, budget, sp, segs, mode, 0)?;
     }
     other => {
-      budget.charge_alloc(other.alloc_weight_capped(budget.limits.max_allocations.saturating_sub(budget.allocations)), sp)?;
+      let pre = other.alloc_weight_capped(budget.remaining_alloc());
+      budget.charge_alloc(pre, sp)?;
       let s = other.to_json_string();
-      if escape { write_escaped_attr(&s, out_buf(segs)) } else { out_buf(segs).push_str(&s) }
+      write_str_mode(&s, budget, sp, segs, mode, pre)?;
     }
   }
   Ok(())
@@ -102,10 +205,22 @@ struct Eval<'a> {
   budget: &'a mut VmBudget,
   ctx: &'a RenderContext,
   depth: usize,
+  op_depth: usize,
   allow_async: bool,
+  raw_attr_mode: bool,
 }
 impl Eval<'_> {
-  fn eval_tpl(&mut self, tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, slots: &mut HashMap<String, Vec<Seg>>, segs: &mut Vec<Seg>) -> Result<(), TemplateError> {
+  fn with_op_depth<T>(&mut self, sp: SourceSpan, f: impl FnOnce(&mut Self) -> Result<T, TemplateError>) -> Result<T, TemplateError> {
+    if self.op_depth >= self.ctx.limits.max_depth {
+      return Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit: self.ctx.limits.max_depth }, sp));
+    }
+    self.op_depth += 1;
+    let r = f(self);
+    self.op_depth -= 1;
+    r
+  }
+  fn eval_tpl(&mut self, tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, slots: &HashMap<String, Vec<Seg>>, segs: &mut Vec<Seg>) -> Result<(), TemplateError> {
+    self.budget.consume_fuel(SourceSpan::default())?;
     if self.depth > self.ctx.max_component_depth {
       return Err(TemplateError::Render(format!("maximum component nesting depth ({}) exceeded", self.ctx.max_component_depth)));
     }
@@ -115,20 +230,60 @@ impl Eval<'_> {
     }
     self.ops(&tpl.ops, &env, None, slots, segs)
   }
-  fn ops(&mut self, ops: &[IrOp], env: &EvalEnv<'_>, frames: Option<&LoopFrame<'_>>, slots: &mut HashMap<String, Vec<Seg>>, segs: &mut Vec<Seg>) -> Result<(), TemplateError> {
+  fn ops(&mut self, ops: &[IrOp], env: &EvalEnv<'_>, frames: Option<&LoopFrame<'_>>, slots: &HashMap<String, Vec<Seg>>, segs: &mut Vec<Seg>) -> Result<(), TemplateError> {
     for op in ops {
+      self.budget.consume_fuel(SourceSpan::default())?;
       match op {
-        IrOp::StaticHtml(h) if !h.is_empty() => out_buf(segs).push_str(h),
+        IrOp::StaticHtml(h) if !h.is_empty() => {
+          self.budget.charge_alloc(h.len(), SourceSpan::default())?;
+          out_buf(segs).push_str(h);
+        }
         IrOp::StaticHtml(_) => {}
-        IrOp::TextExpr { expr, span } => write_val(eval_expr(expr, env, frames, &self.ctx.hosts, self.budget, *span)?.as_ref(), self.budget, *span, segs, true)?,
-        IrOp::RawExpr { expr, span } => write_val(eval_expr(expr, env, frames, &self.ctx.hosts, self.budget, *span)?.as_ref(), self.budget, *span, segs, false)?,
+        IrOp::TextExpr { expr, span, context } => {
+          let mode = if self.raw_attr_mode { WriteMode::Raw } else { WriteMode::Escaped(*context) };
+          if mode != WriteMode::Escaped(EscapeContext::ForbiddenAttr) {
+            let val = eval_expr(expr, env, frames, &self.ctx.hosts, self.budget, *span)?;
+            write_val(val.as_ref(), self.budget, *span, segs, mode)?;
+          }
+        }
+        IrOp::RawExpr { expr, span } => {
+          let val = eval_expr(expr, env, frames, &self.ctx.hosts, self.budget, *span)?;
+          write_val(val.as_ref(), self.budget, *span, segs, WriteMode::Raw)?;
+        }
+        IrOp::SanitizedAttr { kind, parts, span } => {
+          let mut tmp_segs = Vec::new();
+          let (prev_async, prev_raw) = (self.allow_async, self.raw_attr_mode);
+          self.allow_async = false;
+          self.raw_attr_mode = true;
+          let r = self.with_op_depth(*span, |e| e.ops(parts, env, frames, slots, &mut tmp_segs));
+          (self.allow_async, self.raw_attr_mode) = (prev_async, prev_raw);
+          r?;
+          let mut combined = String::new();
+          for seg in tmp_segs {
+            if let Seg::Ready(s) = seg {
+              combined.push_str(&s);
+            }
+          }
+          let cleaned = match kind {
+            SanitizedAttrKind::Url => sanitize_url_attr(&combined),
+            SanitizedAttrKind::Srcset => sanitize_srcset_attr(&combined),
+          };
+          if !cleaned.is_empty() {
+            self.budget.charge_alloc(escaped_attr_len(&cleaned), *span)?;
+            write_escaped_attr(&cleaned, out_buf(segs));
+          }
+        }
         IrOp::Conditional { branches, else_ops } => {
           let chosen = branches.iter().find_map(|(cond, sp, bops)| match eval_expr(cond, env, frames, &self.ctx.hosts, self.budget, *sp) {
-            Ok(v) if v.is_truthy() => Some(Ok(bops.as_slice())),
+            Ok(v) if v.is_truthy() => Some(Ok((*sp, bops.as_slice()))),
             Ok(_) => None,
             Err(e) => Some(Err(e)),
           });
-          self.ops(chosen.transpose()?.unwrap_or(else_ops), env, frames, slots, segs)?;
+          let (sp, target) = match chosen.transpose()? {
+            Some((sp, bops)) => (sp, bops),
+            None => (branches.first().map_or_else(SourceSpan::default, |(_, s, _)| *s), else_ops.as_slice()),
+          };
+          self.with_op_depth(sp, |e| e.ops(target, env, frames, slots, segs))?;
         }
         IrOp::Loop { iterable, item, index, span, body, else_ops } => {
           let val = eval_expr(iterable, env, frames, &self.ctx.hosts, self.budget, *span)?;
@@ -138,31 +293,34 @@ impl Eval<'_> {
             o => return Err(TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot iterate over {}", o.type_name())), *span)),
           };
           if slice.is_empty() {
-            self.ops(else_ops, env, frames, slots, segs)?;
+            self.with_op_depth(*span, |e| e.ops(else_ops, env, frames, slots, segs))?;
           } else {
             let mut frame = LoopFrame { item_name: item, item: &slice[0], index_name: index.as_deref(), index: TemplateValue::Int(0), parent: frames };
             for (i, elem) in slice.iter().enumerate() {
               self.budget.charge_loop_iteration(*span)?;
               (frame.item, frame.index) = (elem, TemplateValue::Int(i as i64));
-              self.ops(body, env, Some(&frame), slots, segs)?;
+              self.with_op_depth(*span, |e| e.ops(body, env, Some(&frame), slots, segs))?;
             }
           }
         }
         IrOp::SlotOutlet { name, fallback } => {
           let key = name.as_deref().unwrap_or(DEFAULT_SLOT);
-          if let Some(provided) = slots.get_mut(key) {
-            for s in std::mem::take(provided) {
+          if let Some(provided) = slots.get(key) {
+            for s in provided {
               match s {
-                Seg::Ready(t) if !t.is_empty() => out_buf(segs).push_str(&t),
+                Seg::Ready(t) if !t.is_empty() => {
+                  self.budget.charge_alloc(t.len(), SourceSpan::default())?;
+                  out_buf(segs).push_str(t);
+                }
                 Seg::Ready(_) => {}
-                Seg::Pending(fb, f) => push_pending(segs, self.allow_async, fb, f)?,
+                Seg::Pending(fb, prod) => push_pending(segs, self.allow_async, fb.clone(), Arc::clone(prod))?,
               }
             }
           } else if let Some(prod) = self.ctx.async_slots.get(key) {
             let fb = if !fallback.is_empty() && self.allow_async && self.depth < self.ctx.max_component_depth {
               let (mut fb_segs, prev) = (Vec::new(), std::mem::replace(&mut self.allow_async, false));
               self.depth += 1;
-              let r = self.ops(fallback, env, frames, slots, &mut fb_segs);
+              let r = self.with_op_depth(SourceSpan::default(), |e| e.ops(fallback, env, frames, slots, &mut fb_segs));
               (self.depth, self.allow_async) = (self.depth - 1, prev);
               r?;
               fb_segs.pop().and_then(|s| match s {
@@ -172,39 +330,39 @@ impl Eval<'_> {
             } else {
               None
             };
-            push_pending(segs, self.allow_async, fb, prod())?;
+            push_pending(segs, self.allow_async, fb, Arc::clone(prod))?;
           } else if !fallback.is_empty() {
             self.depth += 1;
-            let r = self.ops(fallback, env, frames, slots, segs);
+            let r = self.with_op_depth(SourceSpan::default(), |e| e.ops(fallback, env, frames, slots, segs));
             self.depth -= 1;
             r?;
           }
         }
         IrOp::ComponentCall { name, props, slots: cs } => {
-          let cp = props
-            .iter()
-            .map(|(k, v)| {
-              Ok((
-                k.clone(),
-                match v {
-                  PropArg::Static(s) => s.clone(),
-                  PropArg::Expr { expr, span } => eval_expr_owned(expr, env, frames, &self.ctx.hosts, self.budget, *span)?,
-                },
-              ))
-            })
-            .collect::<Result<HashMap<_, _>, TemplateError>>()?;
+          let mut cp = HashMap::with_capacity(props.len());
+          for (k, v) in props {
+            let val = match v {
+              PropArg::Static(s) => {
+                let rem = self.budget.remaining_alloc();
+                self.budget.charge_alloc(s.alloc_weight_capped(rem), SourceSpan::default())?;
+                s.clone()
+              }
+              PropArg::Expr { expr, span } => eval_expr_owned(expr, env, frames, &self.ctx.hosts, self.budget, *span)?,
+            };
+            cp.insert(k.clone(), val);
+          }
           let child = self.ctx.components.get(name).ok_or_else(|| TemplateError::Render(format!("component `<{name}>` is not registered")))?;
           let mut child_slots = HashMap::with_capacity(cs.len());
           self.depth += 1;
           let res = (|| {
             for (sn, sops) in cs {
               let mut so = Vec::new();
-              self.ops(sops, env, frames, slots, &mut so)?;
+              self.with_op_depth(SourceSpan::default(), |e| e.ops(sops, env, frames, slots, &mut so))?;
               if !so.is_empty() {
                 child_slots.insert(sn.clone(), so);
               }
             }
-            self.eval_tpl(child, &cp, &mut child_slots, segs)
+            self.eval_tpl(child, &cp, &child_slots, segs)
           })();
           self.depth -= 1;
           res?;
@@ -232,8 +390,9 @@ fn map_ssr_err(e: SsrError) -> TemplateError {
   }
 }
 fn eval_root(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext, allow_async: bool) -> Result<Vec<Seg>, TemplateError> {
-  let (mut segs, mut budget) = (vec![Seg::Ready(String::with_capacity(tpl.estimated_size))], VmBudget::new(ctx.limits));
-  Eval { budget: &mut budget, ctx, depth: 0, allow_async }.eval_tpl(tpl, props, &mut HashMap::new(), &mut segs)?;
+  let cap = tpl.estimated_size.min(ctx.limits.max_allocations);
+  let (mut segs, mut budget) = (vec![Seg::Ready(String::with_capacity(cap))], VmBudget::new(ctx.limits));
+  Eval { budget: &mut budget, ctx, depth: 0, op_depth: 0, allow_async, raw_attr_mode: false }.eval_tpl(tpl, props, &HashMap::new(), &mut segs)?;
   Ok(segs)
 }
 pub fn render_to_string(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> {
@@ -254,7 +413,8 @@ pub fn render_to_ssr_html(tpl: &CompiledTemplate, props: &HashMap<String, Templa
     .filter_map(|seg| match seg {
       Seg::Ready(s) if s.is_empty() => None,
       Seg::Ready(s) => Some(raw(s)),
-      Seg::Pending(fb, fut) => {
+      Seg::Pending(fb, prod) => {
+        let fut = prod();
         let mapped: BoxFuture<'static, Result<Html, SsrError>> = Box::pin(async move { fut.await.map(raw).map_err(|e| SsrError::Deferred(e.to_string())) });
         let (loading, err_fb) = fb.filter(|f| !f.is_empty()).map_or((Html::Empty, None), |s| (raw(s.clone()), Some(raw(s))));
         Some(try_suspense_with_fallback(loading, err_fb, mapped))
