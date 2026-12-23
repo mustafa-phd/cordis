@@ -4,7 +4,9 @@ use crate::protocol::{BodyLimit, HttpError, ServerError};
 use crate::route::RouteParams;
 use bytes::Bytes;
 use cordis_core::lock::{lock, read, write};
-use futures_util::{Stream, StreamExt, stream};
+#[cfg(not(target_arch = "wasm32"))]
+use futures_util::StreamExt;
+use futures_util::{Stream, stream};
 #[cfg(not(target_arch = "wasm32"))]
 use ntex::http::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Serialize, de::DeserializeOwned};
@@ -203,6 +205,10 @@ impl Headers {
     let v = self.get_all(k);
     (!v.is_empty()).then(|| v.join(", "))
   }
+  #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+  pub(crate) fn get_first(&self, k: &str) -> Option<&str> {
+    self.inner.get(k)?.to_str().ok()
+  }
 }
 
 pub(crate) enum IncomingBody {
@@ -303,7 +309,8 @@ impl Request {
     Self::from_incoming(m, u, h, inc, lim)
   }
   pub(crate) fn from_incoming(m: impl Into<String>, u: impl Into<String>, h: Headers, body: IncomingBody, lim: BodyLimit) -> Self {
-    let method = m.into().to_ascii_uppercase();
+    let mut method = m.into();
+    method.make_ascii_uppercase();
     let url = u.into();
     let valid_target = is_valid_request_target(&method, &url);
     let (path, query) = match url.split_once('?') {
@@ -449,21 +456,14 @@ impl Request {
     }
   }
   pub async fn bytes(&self) -> Res<Vec<u8>> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-      let native = {
-        let mut guard = lock(&self.inner.body);
-        if matches!(*guard, IncomingBody::NativeStream(_)) {
-          match std::mem::replace(&mut *guard, IncomingBody::Consumed) {
-            IncomingBody::NativeStream(s) => Some(s),
-            _ => unreachable!(),
-          }
-        } else {
-          None
-        }
-      };
-      if let Some(mut s) = native {
-        let lim = self.effective_body_limit();
+    let lim = self.effective_body_limit();
+    let body = std::mem::replace(&mut *lock(&self.inner.body), IncomingBody::Consumed);
+    match body {
+      IncomingBody::Empty => Ok(Vec::new()),
+      IncomingBody::Buffered(b) if lim.is_some_and(|m| b.len() > m) => Err(payload_too_large()),
+      IncomingBody::Buffered(b) => Ok(b.into()),
+      #[cfg(not(target_arch = "wasm32"))]
+      IncomingBody::NativeStream(mut s) => {
         let mut out = Vec::new();
         while let Some(c) = s.next().await {
           let chunk = c?;
@@ -472,14 +472,10 @@ impl Request {
           }
           out.extend_from_slice(&chunk);
         }
-        return Ok(out);
+        Ok(out)
       }
+      IncomingBody::Consumed => Err(ServerError::internal("request body already consumed")),
     }
-    let (mut s, mut out) = (self.stream().await?, Vec::new());
-    while let Some(c) = s.next().await {
-      out.extend_from_slice(&c?);
-    }
-    Ok(out)
   }
   pub async fn text(&self) -> Res<String> {
     String::from_utf8(self.bytes().await?).map_err(|e| herr(400, &format!("invalid UTF-8: {e}")))
@@ -948,7 +944,7 @@ pub mod sse {
   }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 pub mod compression {
   use super::{BoxByteStream, BoxNativeByteStream, Headers};
   use crate::protocol::{CompressionConfig, CompressionEncoding, ServerError};
@@ -994,19 +990,23 @@ pub mod compression {
   }
 
   pub fn select_compression(cfg: &CompressionConfig, status: u16, ae: Option<&str>, h: &Headers, len: Option<u64>) -> Option<CompressionEncoding> {
-    let ce = h.get("content-encoding").is_some_and(|v| !v.trim().is_empty());
-    let nt = h.get("cache-control").is_some_and(|c| c.to_ascii_lowercase().contains("no-transform"));
+    let ce = h.inner.get_all("content-encoding").any(|v| v.to_str().is_ok_and(|s| !s.trim().is_empty()));
+    let nt = h.inner.get_all("cache-control").any(|v| v.to_str().is_ok_and(|c| c.to_ascii_lowercase().contains("no-transform")));
     if !cfg.enabled || cfg.encodings.is_empty() || status < 200 || matches!(status, 204 | 206 | 304) || ce || nt || len.is_some_and(|l| l < cfg.threshold as u64) {
       return None;
     }
-    let m = h.get("content-type")?.split(';').next()?.trim().to_ascii_lowercase();
+    let m = h.get_first("content-type")?.split(';').next()?.trim().to_ascii_lowercase();
     let def_ok = m.starts_with("text/") || m.ends_with("+json") || m.ends_with("+xml") || matches!(m.as_str(), "application/json" | "application/javascript" | "application/xml" | "application/wasm");
     let ok = !m.is_empty() && m != "text/event-stream" && cfg.mime_types.as_ref().map_or(def_ok, |r| r.iter().any(|x| x == "*" || x == "*/*" || m.eq_ignore_ascii_case(x)));
     if !ok {
       return None;
     }
-    let names: Vec<_> = cfg.encodings.iter().map(|e| e.as_str()).collect();
-    super::accept::negotiate_encodings(ae, &names).and_then(CompressionEncoding::parse)
+    let mut names = [""; 3];
+    let n = cfg.encodings.len().min(3);
+    for (dst, enc) in names.iter_mut().zip(cfg.encodings.iter()) {
+      *dst = enc.as_str();
+    }
+    super::accept::negotiate_encodings(ae, &names[..n]).and_then(CompressionEncoding::parse)
   }
 
   pub fn apply_compression_headers(h: &mut Headers, enc: CompressionEncoding) {
