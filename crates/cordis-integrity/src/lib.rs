@@ -948,7 +948,7 @@ pub mod pqc {
   use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
   use serde::de::{self, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor};
   use serde::{Deserialize, Serialize};
-  use zeroize::Zeroize;
+  use zeroize::{Zeroize, ZeroizeOnDrop};
 
   use crate::{Blake3Hash, Blake3Hasher, IntegrityError, MAX_ML_DSA_65_CONTEXT_LEN, blake3_hash, map_decode_err, ser_err, to_arr};
 
@@ -1116,18 +1116,26 @@ pub mod pqc {
     public: MlDsa65PublicKey,
   }
 
-  impl Drop for MlDsa65SecretKey {
-    fn drop(&mut self) {
+  impl Zeroize for MlDsa65SecretKey {
+    fn zeroize(&mut self) {
       if let Some(mut sk) = self.inner.take() {
-        sk.zeroize();
+        (*sk).zeroize();
       }
       core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     }
   }
 
+  impl ZeroizeOnDrop for MlDsa65SecretKey {}
+
+  impl Drop for MlDsa65SecretKey {
+    fn drop(&mut self) {
+      self.zeroize();
+    }
+  }
+
   impl MlDsa65SecretKey {
-    fn inner(&self) -> &ml_dsa_65::PrivateKey {
-      self.inner.as_deref().expect("ML-DSA-65 secret key not dropped")
+    fn inner(&self) -> Result<&ml_dsa_65::PrivateKey, IntegrityError> {
+      self.inner.as_deref().ok_or_else(|| IntegrityError::InvalidKey("ML-DSA-65 secret key has been zeroized".into()))
     }
 
     pub fn try_from_slice(s: &[u8]) -> Result<Self, IntegrityError> {
@@ -1140,7 +1148,7 @@ pub mod pqc {
     }
 
     pub fn to_bytes(&self) -> [u8; ML_DSA_65_SECRET_KEY_LEN] {
-      self.inner().clone().into_bytes()
+      self.inner.as_deref().map_or([0u8; ML_DSA_65_SECRET_KEY_LEN], |sk| sk.clone().into_bytes())
     }
 
     pub fn key_id(&self) -> Blake3Hash {
@@ -1158,12 +1166,12 @@ pub mod pqc {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn sign(&self, msg: &[u8], ctx: &[u8]) -> Result<MlDsa65Signature, IntegrityError> {
       check_pqc_ctx(ctx)?;
-      self.inner().try_sign(msg, ctx).map(MlDsa65Signature::from_bytes).map_err(|e| IntegrityError::SigningFailed(e.to_string()))
+      self.inner()?.try_sign(msg, ctx).map(MlDsa65Signature::from_bytes).map_err(|e| IntegrityError::SigningFailed(e.to_string()))
     }
 
     pub fn sign_deterministic(&self, msg: &[u8], ctx: &[u8]) -> Result<MlDsa65Signature, IntegrityError> {
       check_pqc_ctx(ctx)?;
-      self.inner().try_sign_with_seed(&[0u8; ML_DSA_65_SEED_LEN], msg, ctx).map(MlDsa65Signature::from_bytes).map_err(|e| IntegrityError::SigningFailed(e.to_string()))
+      self.inner()?.try_sign_with_seed(&[0u8; ML_DSA_65_SEED_LEN], msg, ctx).map(MlDsa65Signature::from_bytes).map_err(|e| IntegrityError::SigningFailed(e.to_string()))
     }
   }
 
