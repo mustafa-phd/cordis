@@ -103,7 +103,7 @@ async fn async_slots_streaming_and_document_csp_nonce() {
   let joined = chunks.concat();
   assert!(joined.contains("Loading...") && joined.contains("nonce=\"nonce-123\"") && joined.contains("<p>Streamed</p>"));
 
-  let page = PageInfo { path: "/".into(), title: "Home".into() };
+  let page = PageInfo::new("/", "Home");
   let doc_chunks: Vec<String> = render_via_ssr_document_stream_async(&tpl, &HashMap::new(), &ctx, "en", &page, &RenderHead::new()).await.unwrap().map(Result::unwrap).collect().await;
   let doc = doc_chunks.concat();
   assert!(doc.to_ascii_lowercase().starts_with("<!doctype html>") && doc.contains("<title>Home</title>") && doc.contains("<p>Streamed</p>"));
