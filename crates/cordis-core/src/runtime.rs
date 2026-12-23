@@ -4,7 +4,7 @@ use crate::chain::{Chain, Key};
 use crate::error::{AccessError, AggregateError, CoreError, CoreErrorKind, FiberError, FiberErrorCode};
 use crate::lock::{lock, read, write};
 use arc_swap::{ArcSwap, ArcSwapOption, Guard};
-use futures_util::future::{BoxFuture, join_all, ready};
+use futures_util::future::{BoxFuture, Either, join_all, ready, select};
 use serde::{Deserialize, Serialize};
 use std::any::{Any, TypeId, type_name};
 use std::borrow::Cow;
@@ -721,6 +721,55 @@ impl EventEmitter {
   ) -> Result<Disposable, CoreError> {
     self.reg_async::<E, F, Fut>(l, o, true)
   }
+  pub fn wait_for<E: EventKey<Mode = SyncMode>>(&self, o: EventOptions, signal: Option<AbortSignal>) -> BoxFuture<'static, Result<E::Payload, CoreError>>
+  where
+    E::Payload: Clone,
+    E::Output: Default,
+  {
+    if let Some(ref sig) = signal
+      && sig.is_aborted()
+    {
+      return Box::pin(ready(Err(abort_err(sig))));
+    }
+    let (tx, rx) = wait_channel();
+    let tx = Mutex::new(Some(tx));
+    match self.once::<E, _>(
+      move |p| {
+        if let Some(tx) = lock(&tx).take() {
+          tx.send(p.clone());
+        }
+        Ok(E::Output::default())
+      },
+      o,
+    ) {
+      Ok(d) => wait_for_future(rx, d, signal),
+      Err(e) => Box::pin(ready(Err(e))),
+    }
+  }
+  pub fn wait_for_async<E: EventKey<Mode = AsyncMode>>(&self, o: EventOptions, signal: Option<AbortSignal>) -> BoxFuture<'static, Result<Arc<E::Payload>, CoreError>>
+  where
+    E::Output: Default,
+  {
+    if let Some(ref sig) = signal
+      && sig.is_aborted()
+    {
+      return Box::pin(ready(Err(abort_err(sig))));
+    }
+    let (tx, rx) = wait_channel();
+    let tx = Mutex::new(Some(tx));
+    match self.once_async::<E, _, _>(
+      move |p| {
+        if let Some(tx) = lock(&tx).take() {
+          tx.send(p);
+        }
+        ready(Ok(E::Output::default()))
+      },
+      o,
+    ) {
+      Ok(d) => wait_for_future(rx, d, signal),
+      Err(e) => Box::pin(ready(Err(e))),
+    }
+  }
   pub fn on_cascade<E: EventKey<Mode = CascadeMode>, F: Fn(&E::Payload, SyncNext<'_, E::Output>) -> Result<E::Output, CoreError> + Send + Sync + 'static>(
     &self, l: F, o: EventOptions,
   ) -> Result<Disposable, CoreError> {
@@ -862,6 +911,83 @@ impl<F: FnOnce()> Drop for DropGuard<F> {
       f();
     }
   }
+}
+
+struct WaitSlot<T> {
+  value: Option<T>,
+  closed: bool,
+  waker: Option<Waker>,
+}
+struct WaitSender<T>(Arc<Mutex<WaitSlot<T>>>);
+impl<T> WaitSender<T> {
+  fn send(self, value: T) {
+    let waker = {
+      let mut g = lock(&self.0);
+      (g.value, g.closed) = (Some(value), true);
+      g.waker.take()
+    };
+    if let Some(w) = waker {
+      w.wake();
+    }
+  }
+}
+impl<T> Drop for WaitSender<T> {
+  fn drop(&mut self) {
+    let waker = {
+      let mut g = lock(&self.0);
+      if g.closed {
+        return;
+      }
+      g.closed = true;
+      g.waker.take()
+    };
+    if let Some(w) = waker {
+      w.wake();
+    }
+  }
+}
+struct WaitReceiver<T>(Arc<Mutex<WaitSlot<T>>>);
+impl<T> Future for WaitReceiver<T> {
+  type Output = Result<T, ()>;
+  fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+    let mut g = lock(&self.0);
+    if let Some(v) = g.value.take() {
+      Poll::Ready(Ok(v))
+    } else if g.closed {
+      Poll::Ready(Err(()))
+    } else {
+      g.waker = Some(cx.waker().clone());
+      Poll::Pending
+    }
+  }
+}
+fn wait_channel<T>() -> (WaitSender<T>, WaitReceiver<T>) {
+  let slot = Arc::new(Mutex::new(WaitSlot { value: None, closed: false, waker: None }));
+  (WaitSender(Arc::clone(&slot)), WaitReceiver(slot))
+}
+
+fn abort_err(signal: &AbortSignal) -> CoreError {
+  match signal.reason() {
+    Some(reason) => CoreError::custom(format!("aborted: {reason}")),
+    None => CoreError::aborted(),
+  }
+}
+
+fn wait_for_future<T: Send + 'static>(rx: WaitReceiver<T>, disposable: Disposable, signal: Option<AbortSignal>) -> BoxFuture<'static, Result<T, CoreError>> {
+  let guard = DropGuard(Some(move || {
+    let _ = disposable.dispose_sync();
+  }));
+  Box::pin(async move {
+    let _g = guard;
+    match signal {
+      Some(sig) => match select(rx, sig.aborted_with_reason()).await {
+        Either::Left((Ok(v), _)) => Ok(v),
+        Either::Left((Err(_), _)) => Err(FiberError::new(FiberErrorCode::Disposed).into()),
+        Either::Right((reason, _)) => Err(if sig.reason().is_some() { CoreError::custom(format!("aborted: {reason}")) } else { CoreError::aborted() }),
+      },
+      None => rx.await.map_err(|_| FiberError::new(FiberErrorCode::Disposed).into()),
+    }
+  })
 }
 
 struct WorkCounter {
@@ -1853,6 +1979,19 @@ impl Context {
   ) -> Result<Disposable, CoreError> {
     self.events().once_async::<E, F, Fut>(l, o)
   }
+  pub fn wait_for<E: EventKey<Mode = SyncMode>>(&self, o: EventOptions, signal: Option<AbortSignal>) -> BoxFuture<'static, Result<E::Payload, CoreError>>
+  where
+    E::Payload: Clone,
+    E::Output: Default,
+  {
+    self.events().wait_for::<E>(o, signal)
+  }
+  pub fn wait_for_async<E: EventKey<Mode = AsyncMode>>(&self, o: EventOptions, signal: Option<AbortSignal>) -> BoxFuture<'static, Result<Arc<E::Payload>, CoreError>>
+  where
+    E::Output: Default,
+  {
+    self.events().wait_for_async::<E>(o, signal)
+  }
   #[inline]
   pub fn emit<E: EventKey<Mode = SyncMode>>(&self, payload: &E::Payload) -> Result<(), AggregateError> {
     self.inner.root.events.emit_in_scope::<E>(self.scope_ref(), payload)
@@ -2414,6 +2553,8 @@ impl ServiceRegistryInner {
     };
     if let Some((adm_fiber, optional)) = cacheable
       && ctx.root_admission_epoch() == adm_epoch
+      && !fiber.inner.liveness.is_disposed()
+      && adm_fiber.as_ref().is_none_or(|f| !f.inner.liveness.is_disposed())
     {
       let ancestor = adm_fiber.filter(|f| f.id() != fiber.id()).map(|f| f.liveness_handle());
       fiber.store_service_cache(adm_epoch, cache_key, CachedServiceEntry { optional, ancestor });
@@ -3285,6 +3426,10 @@ impl FiberLiveness {
     let _ = self.0.try_update(Ordering::Release, Ordering::Relaxed, |cur| Some((cur & Self::DISPOSED_BIT) | (state as u8)));
   }
   #[inline]
+  fn is_disposed(&self) -> bool {
+    (self.0.load(Ordering::Acquire) & Self::DISPOSED_BIT) != 0
+  }
+  #[inline]
   fn is_running_or_unloading(&self) -> bool {
     let raw = self.0.load(Ordering::Acquire);
     let state = FiberState::from_u8(raw & Self::STATE_MASK);
@@ -3359,7 +3504,15 @@ impl Fiber {
   fn cached_service_active(&self, admission_epoch: u64, key: (TypeId, u64)) -> Option<bool> {
     let cache = self.inner.service_cache.load();
     (cache.admission_epoch == admission_epoch)
-      .then(|| cache.entries.get(&key).map(|entry| entry.optional || entry.ancestor.as_ref().map_or_else(|| self.is_running_or_unloading(), |a| a.is_running_or_unloading())))
+      .then(|| {
+        cache.entries.get(&key).map(|entry| {
+          if entry.optional {
+            !self.inner.liveness.is_disposed() && entry.ancestor.as_ref().is_none_or(|a| !a.is_disposed())
+          } else {
+            entry.ancestor.as_ref().map_or_else(|| self.is_running_or_unloading(), |a| a.is_running_or_unloading())
+          }
+        })
+      })
       .flatten()
   }
   fn invalidate_service_cache(&self) {
@@ -3514,7 +3667,7 @@ impl Fiber {
   }
   fn store_service_cache(&self, admission_epoch: u64, key: (TypeId, u64), entry: CachedServiceEntry) {
     self.inner.service_cache.rcu(|cur| {
-      if cur.admission_epoch > admission_epoch {
+      if self.inner.liveness.is_disposed() || cur.admission_epoch > admission_epoch {
         return Arc::clone(cur);
       }
       let mut next = if cur.admission_epoch == admission_epoch { (**cur).clone() } else { FiberServiceCache { admission_epoch, entries: FastHashMap::default() } };
@@ -3950,7 +4103,7 @@ impl Fiber {
   pub fn task<T: Send + 'static, Fut: Future<Output = T> + Send + 'static>(&self, fut: Fut) -> Result<BoxFuture<'static, T>, FiberError> {
     {
       let d = read(&self.inner.data);
-      if d.state == FiberState::Disposed {
+      if d.disposed || d.state == FiberState::Disposed {
         return Err(FiberError::new(FiberErrorCode::Disposed));
       } else if !d.is_running() {
         return Err(FiberError::new(FiberErrorCode::NotRunning));
@@ -3958,8 +4111,9 @@ impl Fiber {
       self.inner.tasks.enter();
     }
     let fiber = self.clone();
+    let guard = DropGuard(Some(move || fiber.inner.tasks.exit()));
     Ok(Box::pin(async move {
-      let _g = DropGuard(Some(move || fiber.inner.tasks.exit()));
+      let _g = guard;
       fut.await
     }))
   }

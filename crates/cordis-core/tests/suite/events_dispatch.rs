@@ -778,3 +778,143 @@ async fn intercept_merge_preserves_declaring_fiber_and_nested_layer_precedence()
   assert_eq!(Service::resolve_intercept(&*svc, &use_site_only), TraceMeta { layers: strings(&["site-outer", "site-inner"]) });
   assert_eq!(Service::resolve_intercept(&*svc, &root), TraceMeta::default());
 }
+
+define_event!(WaitSyncEvent, "test/wait-sync", SyncMode, String);
+define_event!(WaitAsyncEvent, "test/wait-async", cordis_core::AsyncMode, String);
+
+#[tokio::test]
+async fn wait_for_and_wait_for_async_resolve_on_emitter_and_context() {
+  let root = Context::new();
+
+  // Context::wait_for (SyncMode)
+  let sync_fut = root.wait_for::<WaitSyncEvent>(EventOptions::default(), None);
+  assert_eq!(root.listener_count_of::<WaitSyncEvent>(), 1);
+  root.emit::<WaitSyncEvent>(&"hello-ctx".to_owned()).unwrap();
+  assert_eq!(sync_fut.await.unwrap(), "hello-ctx");
+  assert_eq!(root.listener_count_of::<WaitSyncEvent>(), 0);
+
+  // EventEmitter::wait_for (SyncMode)
+  let emitter = root.events();
+  let emitter_sync_fut = emitter.wait_for::<WaitSyncEvent>(EventOptions::default(), None);
+  assert_eq!(emitter.listener_count_of::<WaitSyncEvent>(), 1);
+  emitter.emit::<WaitSyncEvent>(&"hello-emitter".to_owned()).unwrap();
+  assert_eq!(emitter_sync_fut.await.unwrap(), "hello-emitter");
+  assert_eq!(emitter.listener_count_of::<WaitSyncEvent>(), 0);
+
+  // Context::wait_for_async (AsyncMode)
+  let async_fut = root.wait_for_async::<WaitAsyncEvent>(EventOptions::default(), None);
+  assert_eq!(root.listener_count_of::<WaitAsyncEvent>(), 1);
+  root.events().emit_async::<WaitAsyncEvent>(Arc::new("async-ctx".to_owned())).await.unwrap();
+  assert_eq!(*async_fut.await.unwrap(), "async-ctx");
+  assert_eq!(root.listener_count_of::<WaitAsyncEvent>(), 0);
+
+  // EventEmitter::wait_for_async (AsyncMode)
+  let emitter_async_fut = emitter.wait_for_async::<WaitAsyncEvent>(EventOptions::default(), None);
+  assert_eq!(emitter.listener_count_of::<WaitAsyncEvent>(), 1);
+  emitter.emit_async::<WaitAsyncEvent>(Arc::new("async-emitter".to_owned())).await.unwrap();
+  assert_eq!(*emitter_async_fut.await.unwrap(), "async-emitter");
+  assert_eq!(emitter.listener_count_of::<WaitAsyncEvent>(), 0);
+
+  // Scope filtering vs EventOptions::global()
+  let scope_a = root.with_child_scope();
+  let scope_b = root.with_child_scope();
+  let scoped_fut = scope_a.wait_for::<WaitSyncEvent>(EventOptions::default(), None);
+  let global_fut = scope_a.wait_for::<WaitSyncEvent>(EventOptions::global(), None);
+  scope_b.emit::<WaitSyncEvent>(&"from-b".to_owned()).unwrap();
+  assert_eq!(global_fut.await.unwrap(), "from-b");
+  assert_eq!(root.listener_count_of::<WaitSyncEvent>(), 1);
+  scope_a.emit::<WaitSyncEvent>(&"from-a".to_owned()).unwrap();
+  assert_eq!(scoped_fut.await.unwrap(), "from-a");
+  assert_eq!(root.listener_count_of::<WaitSyncEvent>(), 0);
+}
+
+#[tokio::test]
+async fn wait_for_abort_signal_pre_aborted_and_mid_wait() {
+  let root = Context::new();
+
+  // Pre-aborted without reason -> no listener registered
+  let pre_ctrl = cordis_core::AbortController::new();
+  pre_ctrl.abort();
+  let err = root.wait_for::<WaitSyncEvent>(EventOptions::default(), Some(pre_ctrl.signal())).await.unwrap_err();
+  assert_eq!(err.kind(), &cordis_core::CoreErrorKind::Aborted);
+  assert_eq!(root.listener_count_of::<WaitSyncEvent>(), 0);
+
+  // Pre-aborted with reason (async mode) -> no listener registered
+  let pre_reason = cordis_core::AbortController::new();
+  pre_reason.abort_with_reason("already cancelled");
+  let err = root.wait_for_async::<WaitAsyncEvent>(EventOptions::default(), Some(pre_reason.signal())).await.unwrap_err();
+  assert!(err.to_string().contains("already cancelled"), "unexpected error: {err}");
+  assert_eq!(root.listener_count_of::<WaitAsyncEvent>(), 0);
+
+  // Mid-wait abort (SyncMode, no reason)
+  let mid_ctrl = cordis_core::AbortController::new();
+  let mid_sig = mid_ctrl.signal();
+  let handle = tokio::spawn(root.wait_for::<WaitSyncEvent>(EventOptions::default(), Some(mid_sig.clone())));
+  tokio::task::yield_now().await;
+  assert_eq!(root.listener_count_of::<WaitSyncEvent>(), 1);
+  mid_ctrl.abort();
+  let err = handle.await.unwrap().unwrap_err();
+  assert_eq!(err.kind(), &cordis_core::CoreErrorKind::Aborted);
+  assert_eq!(root.listener_count_of::<WaitSyncEvent>(), 0);
+  assert_eq!(mid_sig.waker_count(), 0);
+
+  // Mid-wait abort (AsyncMode, with reason)
+  let mid_async_ctrl = cordis_core::AbortController::new();
+  let mid_async_sig = mid_async_ctrl.signal();
+  let handle = tokio::spawn(root.wait_for_async::<WaitAsyncEvent>(EventOptions::default(), Some(mid_async_sig.clone())));
+  tokio::task::yield_now().await;
+  assert_eq!(root.listener_count_of::<WaitAsyncEvent>(), 1);
+  mid_async_ctrl.abort_with_reason("deadline exceeded");
+  let err = handle.await.unwrap().unwrap_err();
+  assert!(err.to_string().contains("deadline exceeded"), "unexpected error: {err}");
+  assert_eq!(root.listener_count_of::<WaitAsyncEvent>(), 0);
+  assert_eq!(mid_async_sig.waker_count(), 0);
+}
+
+#[tokio::test]
+async fn wait_for_early_drop_and_fiber_disposal_cleanup() {
+  let root = Context::new();
+
+  // Unpolled early drop cleans up in O(1) without leaking listeners
+  let sync_fut = root.wait_for::<WaitSyncEvent>(EventOptions::default(), None);
+  let async_fut = root.wait_for_async::<WaitAsyncEvent>(EventOptions::default(), None);
+  assert_eq!(root.listener_count_of::<WaitSyncEvent>(), 1);
+  assert_eq!(root.listener_count_of::<WaitAsyncEvent>(), 1);
+  drop(sync_fut);
+  drop(async_fut);
+  assert_eq!(root.listener_count_of::<WaitSyncEvent>(), 0);
+  assert_eq!(root.listener_count_of::<WaitAsyncEvent>(), 0);
+
+  // Polled early drop with AbortSignal cleans up both listener and abort waker
+  let ctrl = cordis_core::AbortController::new();
+  let sig = ctrl.signal();
+  {
+    let mut fut = root.wait_for::<WaitSyncEvent>(EventOptions::default(), Some(sig.clone()));
+    let waker = futures_util::task::noop_waker();
+    let mut cx = std::task::Context::from_waker(&waker);
+    assert!(std::future::Future::poll(fut.as_mut(), &mut cx).is_pending());
+    assert_eq!(root.listener_count_of::<WaitSyncEvent>(), 1);
+    assert_eq!(sig.waker_count(), 1);
+  }
+  assert_eq!(root.listener_count_of::<WaitSyncEvent>(), 0);
+  assert_eq!(sig.waker_count(), 0);
+
+  // Owning fiber disposal resolves pending wait_for / wait_for_async with FiberErrorCode::Disposed
+  let fiber = root.use_component(noop_component("wait-for-owner")).unwrap();
+  fiber.await_active().await.unwrap();
+  let child_ctx = fiber.ctx();
+
+  let sync_wait = tokio::spawn(child_ctx.wait_for::<WaitSyncEvent>(EventOptions::default(), None));
+  let async_wait = tokio::spawn(child_ctx.wait_for_async::<WaitAsyncEvent>(EventOptions::default(), None));
+  tokio::task::yield_now().await;
+  assert_eq!(root.listener_count_of::<WaitSyncEvent>(), 1);
+  assert_eq!(root.listener_count_of::<WaitAsyncEvent>(), 1);
+
+  fiber.dispose().await.unwrap();
+  let sync_err = tokio::time::timeout(std::time::Duration::from_secs(2), sync_wait).await.expect("wait_for should resolve on disposal").unwrap().unwrap_err();
+  let async_err = tokio::time::timeout(std::time::Duration::from_secs(2), async_wait).await.expect("wait_for_async should resolve on disposal").unwrap().unwrap_err();
+  crate::common::assert_fiber_error(&sync_err, cordis_core::FiberErrorCode::Disposed);
+  crate::common::assert_fiber_error(&async_err, cordis_core::FiberErrorCode::Disposed);
+  assert_eq!(root.listener_count_of::<WaitSyncEvent>(), 0);
+  assert_eq!(root.listener_count_of::<WaitAsyncEvent>(), 0);
+}
