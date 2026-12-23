@@ -9,9 +9,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use cordis_core::Context;
-use cordis_http::{
-  AbortController, DecodedValue, HeaderPatch, Http, HttpConfig, HttpErrorCode, MemoryCookieJar, MultipartForm, MultipartPart, RedirectMode, RequestBody, RequestConfig, ResponseType, RetryConfig,
-};
+use cordis_http::{AbortController, CookieStore, DecodedValue, HeaderPatch, Http, HttpConfig, HttpErrorCode, RedirectMode, RequestBody, RequestConfig, ResponseType, RetryConfig};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -323,16 +321,6 @@ async fn forms_form_pairs_multipart_and_response_extraction() {
   let pairs_out = http.post("/pairs").form_pairs([("a", "1"), ("b", "two words")]).send().await.unwrap().text().await.unwrap();
   assert_eq!(pairs_out, "POST|application/x-www-form-urlencoded|a=1&b=two+words");
 
-  // .multipart(...)
-  let mp = MultipartForm::new().text("field1", "val1").part(MultipartPart::bytes("file", Bytes::from_static(b"abc")).with_filename("a.bin"));
-  let mp_bytes = http.post("/upload").multipart(mp).send().await.unwrap().bytes().await.unwrap();
-  let mp_str = String::from_utf8_lossy(&mp_bytes);
-  assert!(mp_str.starts_with("POST|multipart/form-data; boundary="));
-  assert!(mp_str.contains("name=\"field1\""));
-  assert!(mp_str.contains("val1"));
-  assert!(mp_str.contains("filename=\"a.bin\""));
-  assert!(mp_str.contains("abc"));
-
   // error_for_status() on 404
   let status_err = http.get("/err").send().await.unwrap().error_for_status().unwrap_err();
   assert_eq!(status_err.code(), Some(HttpErrorCode::StatusError));
@@ -464,8 +452,20 @@ async fn builder_options_cookies_redirects_limits_retry_abort_and_ssrf() {
   let ctx = Context::new();
   let http = Http::register(&ctx, HttpConfig { base_url: Some(base), ..HttpConfig::default() }).unwrap();
 
-  // CookieStore + timeouts + decompression/SSE limits + pinned_addrs + block_private_ips + allow_loopback
-  let jar = Arc::new(MemoryCookieJar::new());
+  // CookieStore + timeouts + decompression limits + pinned_addrs + block_private_ips + allow_loopback
+  struct SimpleJar(std::sync::Mutex<Option<String>>);
+  impl CookieStore for SimpleJar {
+    fn cookie_header_for_url(&self, _url: &url::Url) -> Option<String> {
+      self.0.lock().unwrap().clone()
+    }
+    fn store_response_cookies(&self, _url: &url::Url, set_cookie_headers: &[String]) {
+      if let Some(first) = set_cookie_headers.first() {
+        let pair = first.split(';').next().unwrap_or(first).trim().to_string();
+        *self.0.lock().unwrap() = Some(pair);
+      }
+    }
+  }
+  let jar = Arc::new(SimpleJar(std::sync::Mutex::new(None)));
   let r1 = http
     .get("/set-cookie")
     .cookie_store(Arc::clone(&jar) as Arc<dyn cordis_http::CookieStore>)
@@ -475,7 +475,6 @@ async fn builder_options_cookies_redirects_limits_retry_abort_and_ssrf() {
     .body_timeout(2_000)
     .auto_decompress(true)
     .max_decompression_ratio(20)
-    .max_sse_event_bytes(1024)
     .pinned_addrs(vec![addr])
     .block_private_ips(true)
     .allow_loopback(true)
@@ -487,7 +486,7 @@ async fn builder_options_cookies_redirects_limits_retry_abort_and_ssrf() {
     .unwrap();
   assert_eq!(r1, "cookie-set");
 
-  let r2 = http.get("/check-cookie").cookie_store(jar).send().await.unwrap().text().await.unwrap();
+  let r2 = http.get("/check-cookie").cookie_store(jar as Arc<dyn CookieStore>).send().await.unwrap().text().await.unwrap();
   assert_eq!(r2, "sid=abc");
 
   // redirect + max_redirects
@@ -580,12 +579,9 @@ async fn try_clone_replayable_executes_independently_and_rejects_streams() {
   assert_eq!(clone_resp.multi, vec!["base".to_string()]);
   assert_eq!(serde_json::from_str::<ItemPayload>(&clone_resp.body).unwrap(), payload);
 
-  // Streaming RequestBuilder::try_clone returns None (direct stream, streaming multipart, and stream + build_err)
+  // Streaming RequestBuilder::try_clone returns None (direct stream and stream + build_err)
   let stream_builder = http.post("/stream").body(RequestBody::stream(futures_util::stream::iter(vec![Ok(Bytes::from_static(b"part1"))]), Some("application/octet-stream".into())));
   assert!(stream_builder.try_clone().is_none());
-
-  let stream_multipart = http.post("/upload").multipart(MultipartForm::new().part(MultipartPart::stream("file", futures_util::stream::iter(vec![Ok(Bytes::from_static(b"mp"))]))));
-  assert!(stream_multipart.try_clone().is_none());
 
   let stream_with_err = http.post("/stream").body(RequestBody::stream(futures_util::stream::iter(vec![Ok(Bytes::from_static(b"part1"))]), None)).bearer_auth("bad\r\ntoken");
   assert!(stream_with_err.try_clone().is_none());

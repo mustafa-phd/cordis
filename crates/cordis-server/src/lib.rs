@@ -25,64 +25,6 @@ pub mod events {
   ev!(ServerErrorEvent, "server/error", AsyncCascadeMode, Result<(), ServerError>, ServerErrorPayload { error: ServerError, req: Request, res: Response });
 }
 
-pub mod health {
-  pub use crate::protocol::{HealthProbeConfig, HealthReport, HealthStatus, IndicatorReport, POSTCARD_CONTENT_TYPE};
-  use cordis_core::lock::{read, write};
-  use futures_util::future::{BoxFuture, join_all};
-  use std::collections::HashMap;
-  use std::sync::{
-    Arc, RwLock,
-    atomic::{AtomicU64, Ordering},
-  };
-
-  pub type HealthIndicatorFn = Arc<dyn Fn() -> BoxFuture<'static, Result<(), String>> + Send + Sync + 'static>;
-  #[derive(Default)]
-  pub struct HealthRegistry {
-    next_id: AtomicU64,
-    indicators: RwLock<HashMap<u64, (String, HealthIndicatorFn)>>,
-  }
-  impl HealthRegistry {
-    pub fn register(&self, name: impl Into<String>, check: HealthIndicatorFn) -> u64 {
-      let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-      write(&self.indicators).insert(id, (name.into(), check));
-      id
-    }
-    pub fn unregister(&self, id: u64) -> bool {
-      write(&self.indicators).remove(&id).is_some()
-    }
-    pub async fn evaluate_all(&self, timeout_ms: u64) -> HealthReport {
-      let mut snap: Vec<_> = read(&self.indicators).iter().map(|(&id, (n, c))| (id, n.clone(), Arc::clone(c))).collect();
-      snap.sort_by_key(|x| x.0);
-      let indicators = join_all(snap.into_iter().map(|(_, name, check)| async move {
-        #[cfg(target_arch = "wasm32")]
-        let (res, duration_ms) = {
-          let _ = timeout_ms;
-          (check().await, 0)
-        };
-        #[cfg(not(target_arch = "wasm32"))]
-        let (res, duration_ms) = {
-          let t0 = std::time::Instant::now();
-          let r = if timeout_ms > 0 {
-            let d = std::time::Duration::from_millis(timeout_ms);
-            tokio::time::timeout(d, check()).await.unwrap_or_else(|_| Err("health indicator timed out".into()))
-          } else {
-            check().await
-          };
-          (r, t0.elapsed().as_millis() as u64)
-        };
-        IndicatorReport { name, healthy: res.is_ok(), message: res.err(), duration_ms }
-      }))
-      .await;
-      let status = if indicators.iter().all(|i| i.healthy) { HealthStatus::Ok } else { HealthStatus::Error };
-      HealthReport { status, indicators }
-    }
-  }
-  pub fn encode_health_report(r: &HealthReport, accept: Option<&str>) -> (&'static str, Vec<u8>) {
-    let ct = crate::http::accept::negotiate_accept(accept, &["application/json", POSTCARD_CONTENT_TYPE]);
-    if ct == Some(POSTCARD_CONTENT_TYPE) { (POSTCARD_CONTENT_TYPE, cordis_core::encode_postcard(r).unwrap_or_default()) } else { ("application/json", crate::http::to_json_vec(r).unwrap_or_default()) }
-  }
-}
-
 pub mod wasm {
   use crate::{HttpRequestEnvelope, HttpResponseEnvelope, ServerError};
   use futures_util::future::BoxFuture;
@@ -117,57 +59,6 @@ pub mod echo {
       }),
       crate::RouteOptions::new(),
     )
-  }
-}
-
-pub mod inject {
-  use crate::body::Headers;
-  #[derive(Debug, Clone)]
-  pub struct InjectRequest {
-    pub method: String,
-    pub url: String,
-    pub headers: Headers,
-    pub body: Option<Vec<u8>>,
-  }
-  impl InjectRequest {
-    pub fn new(m: impl Into<String>, url: impl Into<String>) -> Self {
-      Self { method: m.into().to_ascii_uppercase(), url: url.into(), headers: Headers::new(), body: None }
-    }
-    pub fn get(url: impl Into<String>) -> Self {
-      Self::new("GET", url)
-    }
-    pub fn post(url: impl Into<String>) -> Self {
-      Self::new("POST", url)
-    }
-    pub fn header(mut self, k: impl AsRef<str>, v: impl Into<String>) -> Self {
-      self.headers.append(k, v);
-      self
-    }
-    pub fn body(mut self, b: impl Into<Vec<u8>>) -> Self {
-      self.body = Some(b.into());
-      self
-    }
-  }
-  #[derive(Debug, Clone)]
-  pub struct InjectResponse {
-    pub status: u16,
-    pub status_text: String,
-    pub headers: Headers,
-    pub body: Vec<u8>,
-  }
-  impl InjectResponse {
-    pub fn status(&self) -> u16 {
-      self.status
-    }
-    pub fn body(&self) -> &[u8] {
-      &self.body
-    }
-    pub fn text(&self) -> String {
-      String::from_utf8_lossy(&self.body).into_owned()
-    }
-    pub fn headers(&self) -> &Headers {
-      &self.headers
-    }
   }
 }
 
@@ -221,11 +112,9 @@ pub mod tls {
 }
 
 pub use events::*;
-pub use health::{HealthIndicatorFn, HealthRegistry};
 #[cfg(not(target_arch = "wasm32"))]
 pub use http::compression;
 pub use http::{accept, body, body::*, cookie, sse};
-pub use inject::{InjectRequest, InjectResponse};
 #[cfg(feature = "acl")]
 pub use middleware::acl;
 #[cfg(feature = "cors")]
@@ -237,7 +126,7 @@ pub use middleware::rate_limit;
 #[cfg(feature = "static-files")]
 pub use middleware::static_files;
 pub use protocol::*;
-pub use route::{OpenApiInfo, RouteParams, RoutePath, RouteSchema, SchemaType, build_openapi_document_bytes};
+pub use route::{RouteParams, RoutePath};
 #[cfg(not(target_arch = "wasm32"))]
 pub use server::{FallbackHandle, HttpMiddleware, HttpRoute, RouteGroup, RouteHooks, RouteNext, Server};
 pub use wasm::{WasmHttpHandler, WasmPluginHandler};

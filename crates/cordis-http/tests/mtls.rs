@@ -8,8 +8,8 @@ use std::time::Duration;
 use cordis_core::Context;
 use cordis_fs::Fs;
 use cordis_http::{
-  ClientIdentity, Http, HttpConfig, HttpErrorCode, HttpTlsConfig, NtexHttpTransport, RequestConfig, build_rustls_client_config, from_postcard_bytes, pq_crypto_provider, to_postcard_bytes,
-  validate_http_config,
+  ClientIdentity, Http, HttpConfig, HttpErrorCode, HttpTlsConfig, NtexHttpTransport, NtexTransportConfig, RequestConfig, build_rustls_client_config, from_postcard_bytes, pq_crypto_provider,
+  to_postcard_bytes, validate_http_config,
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
@@ -206,7 +206,7 @@ fn client_sec1_key_der_bytes() -> Vec<u8> {
 }
 
 fn make_http_with_tls(ctx: &Context, tls: HttpTlsConfig) -> Http {
-  let transport = Arc::new(NtexHttpTransport::with_tls_config(tls).expect("build transport"));
+  let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().tls(tls)).expect("build transport"));
   Http::register_with(ctx, HttpConfig::default(), Arc::new(Fs::new()), transport).unwrap()
 }
 
@@ -349,8 +349,8 @@ fn mtls_validation_and_builder_reject_invalid_and_mismatched_credentials() {
     let err = build_rustls_client_config(&tls_cfg, vec![b"http/1.1".to_vec()]).expect_err(&format!("build_rustls_client_config must reject {label}"));
     assert_eq!(err.code(), Some(HttpErrorCode::ConfigError), "expected ConfigError for {label}, got: {err}");
 
-    // 3. NtexHttpTransport::with_tls_config returns HttpErrorCode::ConfigError
-    let transport_err = NtexHttpTransport::with_tls_config(tls_cfg.clone()).err().unwrap_or_else(|| panic!("with_tls_config must reject {label}"));
+    // 3. NtexHttpTransport::with_config returns HttpErrorCode::ConfigError
+    let transport_err = NtexHttpTransport::with_config(NtexTransportConfig::new().tls(tls_cfg.clone())).err().unwrap_or_else(|| panic!("with_config must reject {label}"));
     assert_eq!(transport_err.code(), Some(HttpErrorCode::ConfigError));
 
     // 4. Http::register fails

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use cordis_core::Context;
 use cordis_fs::Fs;
-use cordis_http::{FetchInit, Http, HttpConfig, HttpError, HttpErrorCode, HttpResponse, HttpTransport, NtexHttpTransport};
+use cordis_http::{FetchInit, Http, HttpConfig, HttpError, HttpErrorCode, HttpResponse, HttpTransport, NtexHttpTransport, NtexTransportConfig};
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -143,7 +143,7 @@ async fn http_fiber_disposal_with_ntex_transport_completes_alongside_concurrent_
 
 #[tokio::test(flavor = "current_thread")]
 async fn dropping_unclosed_ntex_transport_on_current_thread_runtime_does_not_block() {
-  let transport = NtexHttpTransport::with_workers(4);
+  let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(4)).unwrap();
 
   let task_completed = Arc::new(AtomicBool::new(false));
   let task_completed_inner = Arc::clone(&task_completed);
@@ -163,7 +163,7 @@ async fn dropping_unclosed_ntex_transport_on_current_thread_runtime_does_not_blo
 
 #[test]
 fn sync_close_and_sync_drop_work_outside_tokio_runtime() {
-  let transport = NtexHttpTransport::with_workers(2);
+  let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(2)).unwrap();
   assert!(!transport.is_closed());
   transport.close();
   assert!(transport.is_closed());
@@ -178,7 +178,7 @@ fn sync_close_and_sync_drop_work_outside_tokio_runtime() {
   drop(transport);
 
   // Dropping an unclosed transport outside any Tokio runtime joins inline cleanly.
-  let unclosed = NtexHttpTransport::with_workers(2);
+  let unclosed = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(2)).unwrap();
   assert!(!unclosed.is_closed());
   drop(unclosed);
 }

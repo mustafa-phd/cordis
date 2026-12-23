@@ -87,41 +87,7 @@ impl Default for SecurityHeadersConfig {
   }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct HealthProbeConfig {
-  pub enabled: bool,
-  pub liveness_path: String,
-  pub readiness_path: String,
-  pub indicator_timeout_ms: u64,
-}
-impl Default for HealthProbeConfig {
-  fn default() -> Self {
-    Self { enabled: true, liveness_path: "/healthz".into(), readiness_path: "/readyz".into(), indicator_timeout_ms: 2_000 }
-  }
-}
-cfg_disabled!(CompressionConfig, SecurityHeadersConfig, HealthProbeConfig);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum HealthStatus {
-  Ok,
-  Draining,
-  Error,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IndicatorReport {
-  pub name: String,
-  pub healthy: bool,
-  pub message: Option<String>,
-  pub duration_ms: u64,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HealthReport {
-  pub status: HealthStatus,
-  pub indicators: Vec<IndicatorReport>,
-}
+cfg_disabled!(CompressionConfig, SecurityHeadersConfig);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -162,7 +128,6 @@ pub struct ServerConfig {
   pub max_connections: usize,
   pub max_header_bytes: usize,
   pub security_headers: SecurityHeadersConfig,
-  pub health: HealthProbeConfig,
   pub error_format: ErrorFormat,
   pub tls: Option<ServerTlsConfig>,
 }
@@ -186,7 +151,6 @@ impl Default for ServerConfig {
       max_connections: 1024,
       max_header_bytes: 16_384,
       security_headers: Default::default(),
-      health: Default::default(),
       error_format: Default::default(),
       tls: None,
     }
@@ -226,8 +190,6 @@ pub struct RouteOptions {
   pub body_limit: Option<BodyLimit>,
   pub metadata: BTreeMap<String, RouteOptionValue>,
   #[serde(default)]
-  pub schema: Option<crate::route::RouteSchema>,
-  #[serde(default)]
   pub timeout_ms: Option<u64>,
 }
 impl RouteOptions {
@@ -250,9 +212,6 @@ impl RouteOptions {
     self.body_limit = o.body_limit.or(self.body_limit);
     self.timeout_ms = o.timeout_ms.or(self.timeout_ms);
     self.metadata.extend(o.metadata.clone());
-    if o.schema.is_some() {
-      self.schema = o.schema.clone();
-    }
   }
 }
 

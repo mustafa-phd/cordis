@@ -1,19 +1,19 @@
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+mod common;
+
 use std::io::Read;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use common::{TestRequest, send, start_server};
 use cordis_core::Context;
 use cordis_server::compression::{BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD, compress_stream};
-use cordis_server::http::{format_http_date, is_fresh, parse_form_data};
-use cordis_server::{BodyLimit, CompressionConfig, CompressionEncoding, Headers, InjectRequest, MultipartLimits, RouteOptions, RouteSchema, SchemaType, Server, ServerConfig, ServerError};
+use cordis_server::http::{format_http_date, is_fresh};
+use cordis_server::{CompressionConfig, CompressionEncoding, Headers, ServerConfig, ServerError};
 use futures_util::{StreamExt, stream};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 fn decompress_all(enc: CompressionEncoding, data: &[u8]) -> Vec<u8> {
   let mut out = Vec::new();
@@ -29,114 +29,6 @@ fn decompress_all(enc: CompressionEncoding, data: &[u8]) -> Vec<u8> {
     }
   }
   out
-}
-
-#[tokio::test]
-async fn route_schema_buffers_validated_body_for_inject_and_live_ntex() {
-  let ctx = Context::new();
-  let server = Server::start(&ctx, ServerConfig::new(0)).await.unwrap();
-
-  let mut props = BTreeMap::new();
-  props.insert("name".to_owned(), SchemaType::String { min_length: Some(2), max_length: Some(32), enum_values: None });
-  let item_schema = RouteSchema { body: Some(SchemaType::Object { properties: props, required: vec!["name".into()], additional_properties: false }), ..RouteSchema::default() };
-
-  // Route reading validated body via req.json()
-  server
-    .post(
-      &ctx,
-      "/validated-json",
-      Arc::new(|req, res, _| {
-        Box::pin(async move {
-          let body: serde_json::Value = req.json().await?;
-          res.status(201).text(format!("json:{}", body["name"].as_str().unwrap_or_default()));
-          Ok(None)
-        })
-      }),
-      RouteOptions { schema: Some(item_schema.clone()), body_limit: Some(BodyLimit::Bytes(64)), ..RouteOptions::new() },
-    )
-    .unwrap();
-
-  // Route reading validated body via req.bytes()
-  server
-    .post(
-      &ctx,
-      "/validated-bytes",
-      Arc::new(|req, res, _| {
-        Box::pin(async move {
-          let raw = req.bytes().await?;
-          res.status(200).bytes(raw);
-          Ok(None)
-        })
-      }),
-      RouteOptions { schema: Some(item_schema.clone()), ..RouteOptions::new() },
-    )
-    .unwrap();
-
-  // Route attempting a second read after consuming the re-buffered body
-  server
-    .post(
-      &ctx,
-      "/validated-second-read",
-      Arc::new(|req, res, _| {
-        Box::pin(async move {
-          let first = req.bytes().await?;
-          assert!(!first.is_empty());
-          let second = req.bytes().await;
-          assert!(second.is_err());
-          let err_msg = second.unwrap_err().to_string();
-          assert!(err_msg.contains("already consumed"), "unexpected second-read error: {err_msg}");
-          res.status(200).text("second-read-failed-as-expected");
-          Ok(None)
-        })
-      }),
-      RouteOptions { schema: Some(item_schema), ..RouteOptions::new() },
-    )
-    .unwrap();
-
-  // 1. Server::inject: req.json() & req.bytes() & 400 & 413 & second-read
-  let inj_json = server.inject(InjectRequest::post("/validated-json").body(br#"{"name":"inject-ok"}"#.to_vec())).await;
-  assert_eq!(inj_json.status, 201);
-  assert_eq!(inj_json.text(), "json:inject-ok");
-
-  let inj_bytes = server.inject(InjectRequest::post("/validated-bytes").body(br#"{"name":"raw-bytes"}"#.to_vec())).await;
-  assert_eq!(inj_bytes.status, 200);
-  assert_eq!(inj_bytes.body(), br#"{"name":"raw-bytes"}"#);
-
-  let inj_400 = server.inject(InjectRequest::post("/validated-json").body(br#"{"name":"x"}"#.to_vec())).await;
-  assert_eq!(inj_400.status, 400);
-  assert!(inj_400.text().contains("VALIDATION_ERROR"));
-
-  let oversized = format!("{{\"name\":\"{}\"}}", "a".repeat(80));
-  let inj_413 = server.inject(InjectRequest::post("/validated-json").body(oversized.as_bytes().to_vec())).await;
-  assert_eq!(inj_413.status, 413);
-
-  let inj_second = server.inject(InjectRequest::post("/validated-second-read").body(br#"{"name":"consume-once"}"#.to_vec())).await;
-  assert_eq!(inj_second.status, 200);
-  assert_eq!(inj_second.text(), "second-read-failed-as-expected");
-
-  // 2. Live ntex TCP requests (IncomingBody::Lazy)
-  let http = cordis_http::Http::register(&ctx, Default::default()).unwrap();
-  let base = server.public_url();
-
-  let live_json = http.post(format!("{base}/validated-json")).body(br#"{"name":"live-ntex"}"#.to_vec()).send().await.unwrap();
-  assert_eq!(live_json.status, 201);
-  assert_eq!(live_json.text().await.unwrap(), "json:live-ntex");
-
-  let live_bytes = http.post(format!("{base}/validated-bytes")).body(br#"{"name":"live-raw"}"#.to_vec()).send().await.unwrap();
-  assert_eq!(live_bytes.status, 200);
-  assert_eq!(live_bytes.bytes().await.unwrap().as_ref(), br#"{"name":"live-raw"}"#);
-
-  let live_400 = http.post(format!("{base}/validated-json")).body(br#"{"name":"x","extra":true}"#.to_vec()).send().await.unwrap();
-  assert_eq!(live_400.status, 400);
-
-  let live_413 = http.post(format!("{base}/validated-json")).body(oversized.into_bytes()).send().await.unwrap();
-  assert_eq!(live_413.status, 413);
-
-  let live_second = http.post(format!("{base}/validated-second-read")).body(br#"{"name":"live-once"}"#.to_vec()).send().await.unwrap();
-  assert_eq!(live_second.status, 200);
-  assert_eq!(live_second.text().await.unwrap(), "second-read-failed-as-expected");
-
-  ctx.fiber().dispose().await.unwrap();
 }
 
 #[test]
@@ -249,78 +141,6 @@ fn http_date_formatting_and_rfc9110_is_fresh() {
   assert!(!is_fresh(&h_inm, Some("\"actual\""), Some(mtime_ms)));
 }
 
-#[tokio::test]
-async fn multipart_embedded_boundary_quoted_filename_and_streaming_limit() {
-  // 1. Embedded --boundary inside binary payload + quoted filename with ';', '=', '\"', '\\'
-  let boundary = "BOUND123";
-  let mut binary_payload = Vec::new();
-  binary_payload.extend_from_slice(b"\x00\x01prefix --BOUND123 mid-line\r\n");
-  binary_payload.extend_from_slice(b"--BOUND123not-a-delimiter\r\n");
-  binary_payload.extend_from_slice(b"tail\xfe\xff");
-
-  let mut body = Vec::new();
-  body.extend_from_slice(b"--BOUND123\r\n");
-  body.extend_from_slice(b"Content-Disposition: form-data; name=\"doc;1\"; filename=\"report;v=1\\\"final\\\\copy.bin\"\r\n");
-  body.extend_from_slice(b"Content-Type: application/octet-stream\r\n\r\n");
-  body.extend_from_slice(&binary_payload);
-  body.extend_from_slice(b"\r\n--BOUND123\r\n");
-  body.extend_from_slice(b"Content-Disposition: form-data; name=\"note\"\r\n\r\n");
-  body.extend_from_slice(b"hello --BOUND123 inline");
-  body.extend_from_slice(b"\r\n--BOUND123--\r\n");
-
-  let parsed = parse_form_data(&body, boundary, &MultipartLimits::default()).unwrap();
-  assert_eq!(parsed.files.len(), 1);
-  assert_eq!(parsed.files[0].0, "doc;1");
-  assert_eq!(parsed.files[0].1.filename, "report;v=1\"final\\copy.bin");
-  assert_eq!(parsed.files[0].1.content_type.as_deref(), Some("application/octet-stream"));
-  assert_eq!(parsed.files[0].1.bytes, binary_payload);
-  assert_eq!(parsed.fields, vec![("note".to_owned(), "hello --BOUND123 inline".to_owned())]);
-
-  // 2. Streaming max_total_size rejects with 413 before buffering oversized live stream
-  let ctx = Context::new();
-  let server = Server::start(&ctx, ServerConfig { port: 0, workers: Some(1), body_limit: BodyLimit::Unlimited, ..ServerConfig::default() }).await.unwrap();
-  let port = server.port();
-
-  server
-    .post(
-      &ctx,
-      "/upload",
-      Arc::new(|req, res, _| {
-        Box::pin(async move {
-          let limits = MultipartLimits { max_total_size: 256, ..MultipartLimits::default() };
-          let form = req.multipart(limits).await?;
-          res.status(200).text(format!("files={}", form.files.len()));
-          Ok(None)
-        })
-      }),
-      RouteOptions::new(),
-    )
-    .unwrap();
-
-  // Send chunked HTTP/1.1 request that exceeds max_total_size (256 bytes) across multiple chunks.
-  // The server must reject with 413 without waiting for/buffering an unbounded body.
-  let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-  let head = format!("POST /upload HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: multipart/form-data; boundary=LIM\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
-  tcp.write_all(head.as_bytes()).await.unwrap();
-  let chunk_data = vec![b'x'; 200];
-  let chunk_frame = format!("{:x}\r\n", chunk_data.len());
-  // Send two 200-byte chunks (400 > 256) and do NOT even send the terminating 0-chunk yet.
-  for _ in 0..2 {
-    tcp.write_all(chunk_frame.as_bytes()).await.unwrap();
-    tcp.write_all(&chunk_data).await.unwrap();
-    tcp.write_all(b"\r\n").await.unwrap();
-  }
-  tcp.flush().await.unwrap();
-
-  let mut resp_buf = vec![0u8; 4096];
-  let n = tokio::time::timeout(Duration::from_secs(3), tcp.read(&mut resp_buf)).await.expect("server should respond 413 without waiting for full oversized stream").unwrap();
-  let resp_str = String::from_utf8_lossy(&resp_buf[..n]);
-  assert!(resp_str.starts_with("HTTP/1.1 413"), "expected 413 Payload Too Large, got: {resp_str}");
-  drop(tcp);
-
-  ctx.fiber().dispose().await.unwrap();
-}
-
 #[cfg(feature = "static-files")]
 #[tokio::test]
 async fn static_files_precompressed_respects_q_values_and_q_zero() {
@@ -339,29 +159,29 @@ async fn static_files_precompressed_respects_q_values_and_q_zero() {
   let _mount = fs.mount("file:///", Arc::new(cordis_fs::LocalFs::new())).unwrap();
   ctx.provide(Arc::new(fs)).unwrap();
 
-  let server = Server::new_in_memory(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).unwrap();
+  let server = start_server(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).await;
   static_files::register(&ctx, StaticConfig { root: base.to_string_lossy().into_owned(), precompressed: true, fallthrough: false, ..StaticConfig::default() }).unwrap();
 
   // br;q=0, gzip;q=1 -> must serve .gz, NOT .br
-  let r_gz = server.inject(InjectRequest::get("/app.js").header("accept-encoding", "br;q=0, gzip;q=1")).await;
+  let r_gz = send(&server, TestRequest::get("/app.js").header("accept-encoding", "br;q=0, gzip;q=1")).await;
   assert_eq!(r_gz.status, 200);
   assert_eq!(r_gz.body(), b"GZ_JS");
   assert_eq!(r_gz.headers().get("content-encoding").as_deref(), Some("gzip"));
 
   // br;q=0, gzip;q=0 -> must serve uncompressed
-  let r_raw = server.inject(InjectRequest::get("/app.js").header("accept-encoding", "br;q=0, gzip;q=0")).await;
+  let r_raw = send(&server, TestRequest::get("/app.js").header("accept-encoding", "br;q=0, gzip;q=0")).await;
   assert_eq!(r_raw.status, 200);
   assert_eq!(r_raw.body(), b"RAW_JS");
   assert!(r_raw.headers().get("content-encoding").is_none());
 
   // br;q=0.5, gzip;q=1 -> prefers .gz when both exist
-  let r_pref_gz = server.inject(InjectRequest::get("/app.js").header("accept-encoding", "br;q=0.5, gzip;q=1")).await;
+  let r_pref_gz = send(&server, TestRequest::get("/app.js").header("accept-encoding", "br;q=0.5, gzip;q=1")).await;
   assert_eq!(r_pref_gz.status, 200);
   assert_eq!(r_pref_gz.body(), b"GZ_JS");
   assert_eq!(r_pref_gz.headers().get("content-encoding").as_deref(), Some("gzip"));
 
   // br;q=0.5, gzip;q=1 on file with only .br -> falls back to .br
-  let r_fallback_br = server.inject(InjectRequest::get("/only_br.js").header("accept-encoding", "br;q=0.5, gzip;q=1")).await;
+  let r_fallback_br = send(&server, TestRequest::get("/only_br.js").header("accept-encoding", "br;q=0.5, gzip;q=1")).await;
   assert_eq!(r_fallback_br.status, 200);
   assert_eq!(r_fallback_br.body(), b"BR_ONLY");
   assert_eq!(r_fallback_br.headers().get("content-encoding").as_deref(), Some("br"));

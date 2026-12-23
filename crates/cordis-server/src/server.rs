@@ -2,12 +2,10 @@
 
 use crate::body::{FinalizedBody, Headers, HttpResponseData, IncomingBody, Request, Response};
 use crate::events::*;
-use crate::health::{HealthIndicatorFn, HealthRegistry, HealthReport, HealthStatus, encode_health_report};
 use crate::http::compression::{apply_compression_headers, compress_bytes_async, compress_stream, select_compression};
 use crate::http::to_json_vec;
-use crate::inject::{InjectRequest, InjectResponse};
 use crate::protocol::*;
-use crate::route::{OpenApiInfo, PrefixIndex, RouteIndex, RouteParams, RoutePath, build_openapi_document_bytes};
+use crate::route::{PrefixIndex, RouteIndex, RouteParams, RoutePath};
 use crate::tls::build_ntex_tls_server_config;
 use crate::wasm::*;
 use bytes::Bytes;
@@ -52,7 +50,6 @@ struct ServerState {
   routes: RwLock<HashMap<u64, Arc<RouteEntry>>>,
   fallback_index: RwLock<PrefixIndex>,
   fallbacks: RwLock<HashMap<u64, Arc<FallbackEntry>>>,
-  health: HealthRegistry,
   runtime: Mutex<Option<NtexRuntime>>,
 }
 
@@ -94,13 +91,16 @@ impl FallbackHandle {
   }
 }
 
-macro_rules! http_verbs {
-    (server: $($f:ident => $m:literal),*) => {
+macro_rules! impl_http_verbs {
+    ($mode:ident) => {
+        impl_http_verbs!(@emit $mode: get => "GET", post => "POST", put => "PUT", patch => "PATCH", delete => "DELETE", head => "HEAD", options => "OPTIONS", all => "ALL");
+    };
+    (@emit server: $($f:ident => $m:literal),*) => {
         $(pub fn $f(&self, ctx: &Context, p: impl Into<RoutePath>, h: HttpMiddleware, o: RouteOptions) -> RouteRes {
             self.register_route(ctx, $m, p, h, o)
         })*
     };
-    (group: $($f:ident => $m:literal),*) => {
+    (@emit group: $($f:ident => $m:literal),*) => {
         $(pub fn $f(&self, p: impl Into<RoutePath>, h: HttpMiddleware, o: RouteOptions) -> RouteRes {
             self.register_http($m, p, h, o)
         })*
@@ -201,7 +201,6 @@ impl Server {
       routes: RwLock::default(),
       fallback_index: RwLock::default(),
       fallbacks: RwLock::default(),
-      health: HealthRegistry::default(),
       runtime: Mutex::new(None),
     });
     let server = Self { state };
@@ -268,17 +267,6 @@ impl Server {
     v.sort_by_key(|d| d.id);
     v
   }
-  pub fn openapi_document_bytes(&self, info: &OpenApiInfo) -> Res<Vec<u8>> {
-    build_openapi_document_bytes(info, &self.routes()).map_err(ServerError::internal)
-  }
-  pub fn register_health_indicator(&self, ctx: &Context, name: impl Into<String>, c: HealthIndicatorFn) -> Res<u64> {
-    let id = self.state.health.register(name, c);
-    let st = Arc::clone(&self.state);
-    on_dispose(ctx, "server.health_indicator", move || {
-      st.health.unregister(id);
-    })?;
-    Ok(id)
-  }
   fn resolve_prefix(&self, ctx: &Context) -> String {
     self
       .resolve_intercept(ctx)
@@ -303,7 +291,7 @@ impl Server {
     write(&self.state.index).insert(id, &full);
     Ok(handle)
   }
-  http_verbs!(server: get => "GET", post => "POST", put => "PUT", patch => "PATCH", delete => "DELETE", head => "HEAD", options => "OPTIONS", all => "ALL");
+  impl_http_verbs!(server);
   pub fn fallback(&self, ctx: &Context, h: HttpMiddleware) -> Res<Arc<FallbackHandle>> {
     self.prefix_fallback(ctx, "/", h, RouteOptions::new())
   }
@@ -334,26 +322,6 @@ impl Server {
     let p = RoutePath::new(prefix.into());
     let prefix = if p.as_str() == "/" { String::new() } else { p.as_str().to_owned() };
     RouteGroup { server: self.clone(), ctx: ctx.clone(), prefix, options: RouteOptions::new(), hooks: RouteHooks::new() }
-  }
-  pub async fn inject(&self, req: InjectRequest) -> InjectResponse {
-    let hb = req.headers.iter().fold(0usize, |a, (k, v)| a.saturating_add(k.len() + v.len() + 4));
-    let r = Request::new(req.method, req.url, req.headers, req.body, self.state.config.body_limit);
-    let resp = execute_http_pipeline(Arc::clone(&self.state), r, hb).await;
-    let body = match resp.body {
-      FinalizedBody::Empty | FinalizedBody::Head { .. } => Vec::new(),
-      FinalizedBody::Bytes(b) => b.to_vec(),
-      FinalizedBody::Stream { stream, .. } => {
-        let (mut s, mut out) = (into_inner(stream), Vec::new());
-        while let Some(c) = s.next().await {
-          if let Ok(b) = c {
-            out.extend_from_slice(&b);
-          }
-        }
-        out
-      }
-    };
-    let status_text = resp.status_text.unwrap_or_else(|| default_status_message(resp.status).to_owned());
-    InjectResponse { status: resp.status, status_text, headers: resp.headers, body }
   }
   pub async fn close(&self) {
     if self.state.closing.swap(true, Ordering::AcqRel) {
@@ -507,7 +475,7 @@ impl RouteGroup {
     let full = join_prefix(&self.prefix, p.into().as_str());
     self.server.register_route(&self.ctx, m, full, wrap_with_hooks(cb, hooks), opts)
   }
-  http_verbs!(group: get => "GET", post => "POST", put => "PUT", patch => "PATCH", delete => "DELETE", head => "HEAD", options => "OPTIONS", all => "ALL");
+  impl_http_verbs!(group);
   pub fn register_wasm_route(&self, m: &str, p: impl Into<RoutePath>, h: WasmPluginHandler, o: RouteOptions) -> RouteRes {
     self.register_typed_wasm_route(m, p, wasm_plugin_to_http(h), o)
   }
@@ -526,29 +494,7 @@ impl RouteGroup {
   }
 }
 
-async fn evaluate_health_probe(st: &ServerState, req: &Request) -> Option<HttpResponseData> {
-  let hc = &st.config.health;
-  if !hc.enabled || !matches!(req.method(), "GET" | "HEAD") {
-    return None;
-  }
-  let empty = |status| HealthReport { status, indicators: Vec::new() };
-  let (live, ready) = (hc.liveness_path.trim(), hc.readiness_path.trim());
-  let rep = match req.path() {
-    p if !live.is_empty() && p == live => empty(HealthStatus::Ok),
-    p if !ready.is_empty() && p == ready && st.closing.load(Ordering::Acquire) => empty(HealthStatus::Draining),
-    p if !ready.is_empty() && p == ready => st.health.evaluate_all(hc.indicator_timeout_ms).await,
-    _ => return None,
-  };
-  let (ct, bytes) = encode_health_report(&rep, req.header("accept").as_deref());
-  let mut r = HttpResponseData::new(if rep.status == HealthStatus::Ok { 200 } else { 503 }, Bytes::new()).with_header("content-type", ct).with_header("cache-control", "no-store");
-  r.body = if req.method() == "HEAD" { FinalizedBody::Head { content_length: Some(bytes.len() as u64) } } else { FinalizedBody::Bytes(Bytes::from(bytes)) };
-  Some(r)
-}
-
 async fn execute_http_pipeline(state: Arc<ServerState>, req: Request, hbytes: usize) -> HttpResponseData {
-  if let Some(resp) = evaluate_health_probe(&state, &req).await {
-    return resp;
-  }
   state.active.fetch_add(1, Ordering::AcqRel);
   let _guard = ActiveGuard(Arc::clone(&state));
   let early = |s, body: &'static [u8], close_hdr: bool| {
@@ -724,12 +670,6 @@ fn run_chain(ctx: ChainCtx, idx: usize) -> RouteOut {
     }
     let timeout_ms = entry.0.options.timeout_ms.unwrap_or(state.config.request_timeout_ms);
     with_timeout(timeout_ms, async {
-      if let Some(ref s) = entry.0.options.schema
-        && s.body.is_some()
-      {
-        let body = req.buffer_body().await?;
-        s.validate_body(&body)?;
-      }
       let next_ctx = Arc::clone(&ctx);
       let next: RouteNext = Arc::new(move || run_chain(Arc::clone(&next_ctx), idx + 1));
       let (h, rc, rsc) = (Arc::clone(&entry.1), req.clone(), res.clone());
@@ -780,9 +720,8 @@ async fn handle_ntex_request(state: Arc<ServerState>, nreq: HttpRequest, mut pay
   let inc = if matches!(payload.0, ntex::http::Payload::None) {
     IncomingBody::Empty
   } else {
-    let (dtx, drx) = oneshot::channel::<mpsc::Sender<Res<Bytes>>>();
+    let (tx, mut rx) = mpsc::channel::<Res<Bytes>>(4);
     ntex::rt::spawn(async move {
-      let Ok(tx) = drx.await else { return };
       while let Some(c) = payload.next().await {
         let it = c.map(|b| Bytes::copy_from_slice(&b)).map_err(|e| ServerError::internal(format!("payload read: {e}")));
         if tx.send(it).await.is_err() {
@@ -790,11 +729,7 @@ async fn handle_ntex_request(state: Arc<ServerState>, nreq: HttpRequest, mut pay
         }
       }
     });
-    IncomingBody::Lazy(Box::new(move || {
-      let (tx, mut rx) = mpsc::channel(4);
-      let _ = dtx.send(tx);
-      Box::pin(futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx)))
-    }))
+    IncomingBody::Stream(Box::pin(futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx))))
   };
   let uri = nreq.uri().path_and_query().as_str().to_owned();
   let mut req = Request::from_incoming(nreq.method().as_str(), uri, headers, inc, state.config.body_limit);

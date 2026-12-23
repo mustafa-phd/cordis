@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use cordis_core::{Context, EventOptions};
 use cordis_http::{AbortController, HeaderPatch, Http, HttpConfig, HttpErrorCode, HttpFetchEvent, HttpResponse, RedirectMode, RequestConfig};
-use futures_util::StreamExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -156,13 +155,10 @@ async fn inline_buffered_fast_path_handles_empty_small_boundary_timeout_abort_an
   assert_eq!(err_abort.code(), Some(HttpErrorCode::Aborted));
   assert!(err_abort.to_string().contains("inline-body-abort"));
 
-  // 7. SSE response preserves event_stream() semantics
+  // 7. Small streamed response preserves body bytes
   let r_sse = http.request("/sse-small", RequestConfig::new()).await.unwrap();
-  let mut sse = r_sse.event_stream();
-  let ev = sse.next().await.unwrap().unwrap();
-  assert_eq!(ev.event, "ping");
-  assert_eq!(ev.data, "hi");
-  assert!(sse.next().await.is_none());
+  let sse_text = r_sse.text().await.unwrap();
+  assert!(sse_text.contains("event: ping") && sse_text.contains("data: hi"));
 
   server.abort();
 }

@@ -1,10 +1,13 @@
 #![forbid(unsafe_code)]
 
+mod common;
+
 use std::sync::Arc;
 
+use common::{TestRequest, send, start_server};
 use cordis_core::Context;
 use cordis_server::http::decode_percent_lenient;
-use cordis_server::{Headers, InjectRequest, RouteOptions, Server, ServerConfig};
+use cordis_server::{Headers, RouteOptions, Server, ServerConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -92,7 +95,7 @@ async fn live_ntex_multi_value_headers_borrowing_and_sanitization() {
 #[tokio::test]
 async fn dynamic_route_and_prefix_unregistration_preserves_order() {
   let ctx = Context::new();
-  let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
+  let server = start_server(&ctx, ServerConfig::default()).await;
 
   fn make_step(label: &'static str, terminal: bool) -> cordis_server::HttpMiddleware {
     Arc::new(move |_req, res, next| {
@@ -113,22 +116,22 @@ async fn dynamic_route_and_prefix_unregistration_preserves_order() {
   let r2 = server.get(&ctx, "/items", make_step("r2", false), RouteOptions::new()).unwrap();
   let r3 = server.get(&ctx, "/items", make_step("r3", true), RouteOptions::new()).unwrap();
 
-  let resp = server.inject(InjectRequest::get("/items")).await;
+  let resp = send(&server, TestRequest::get("/items")).await;
   assert_eq!(resp.status(), 200);
   assert_eq!(resp.headers().get_all("x-trace"), vec!["r1", "r2", "r3"]);
 
   r2.dispose();
-  let resp = server.inject(InjectRequest::get("/items")).await;
+  let resp = send(&server, TestRequest::get("/items")).await;
   assert_eq!(resp.status(), 200);
   assert_eq!(resp.headers().get_all("x-trace"), vec!["r1", "r3"]);
 
   r1.dispose();
-  let resp = server.inject(InjectRequest::get("/items")).await;
+  let resp = send(&server, TestRequest::get("/items")).await;
   assert_eq!(resp.status(), 200);
   assert_eq!(resp.headers().get_all("x-trace"), vec!["r3"]);
 
   r3.dispose();
-  let resp = server.inject(InjectRequest::get("/items")).await;
+  let resp = send(&server, TestRequest::get("/items")).await;
   assert_eq!(resp.status(), 404);
 
   // Wildcard path: 3 routes, unregister middle, verify registration order preserved
@@ -137,7 +140,7 @@ async fn dynamic_route_and_prefix_unregistration_preserves_order() {
   let w3 = server.get(&ctx, "/files/*rest", make_step("w3", true), RouteOptions::new()).unwrap();
 
   w2.dispose();
-  let resp = server.inject(InjectRequest::get("/files/a/b")).await;
+  let resp = send(&server, TestRequest::get("/files/a/b")).await;
   assert_eq!(resp.status(), 200);
   assert_eq!(resp.headers().get_all("x-trace"), vec!["w1", "w3"]);
   w1.dispose();
@@ -150,7 +153,7 @@ async fn dynamic_route_and_prefix_unregistration_preserves_order() {
   let api2 = server.prefix_fallback(&ctx, "/api", make_step("api2", false), RouteOptions::new()).unwrap();
   let api3 = server.prefix_fallback(&ctx, "/api", make_step("api3", false), RouteOptions::new()).unwrap();
 
-  let resp = server.inject(InjectRequest::get("/api/v1/test")).await;
+  let resp = send(&server, TestRequest::get("/api/v1/test")).await;
   assert_eq!(resp.status(), 404);
   assert_eq!(resp.text(), "root1");
   assert_eq!(resp.headers().get_all("x-trace"), vec!["api3", "api2", "api1", "root2", "root1"]);
@@ -160,16 +163,17 @@ async fn dynamic_route_and_prefix_unregistration_preserves_order() {
   api3.dispose();
   root2.dispose();
 
-  let resp = server.inject(InjectRequest::get("/api/v1/test")).await;
+  let resp = send(&server, TestRequest::get("/api/v1/test")).await;
   assert_eq!(resp.status(), 404);
   assert_eq!(resp.text(), "root1");
   assert_eq!(resp.headers().get_all("x-trace"), vec!["api1", "root1"]);
 
   api1.dispose();
   root1.dispose();
-  let resp = server.inject(InjectRequest::get("/api/v1/test")).await;
+  let resp = send(&server, TestRequest::get("/api/v1/test")).await;
   assert_eq!(resp.status(), 404);
   assert!(resp.headers().get_all("x-trace").is_empty());
+  ctx.fiber().dispose().await.unwrap();
 }
 
 #[cfg(feature = "static-files")]
@@ -191,18 +195,18 @@ async fn static_files_rejects_malformed_percent_encoding_and_lenient_decoder_pre
   let fs = cordis_fs::Fs::new();
   let _mount = fs.mount("file:///", Arc::new(cordis_fs::LocalFs::new())).unwrap();
   ctx.provide(Arc::new(fs)).unwrap();
-  let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
+  let server = start_server(&ctx, ServerConfig::default()).await;
 
   let handle = static_files::register(&ctx, StaticConfig { root: dir.to_string_lossy().into_owned(), fallthrough: false, ..StaticConfig::default() }).unwrap();
 
   // Valid percent-encoding succeeds
-  let ok = server.inject(InjectRequest::get("/hello%20world.txt")).await;
+  let ok = send(&server, TestRequest::get("/hello%20world.txt")).await;
   assert_eq!(ok.status(), 200);
   assert_eq!(ok.body(), b"valid-percent");
 
   // Malformed percent-encodings are strictly rejected with 400
   for bad in ["/%2", "/%ZZ", "/hello%2gworld.txt", "/%FF"] {
-    let r = server.inject(InjectRequest::get(bad)).await;
+    let r = send(&server, TestRequest::get(bad)).await;
     assert_eq!(r.status(), 400, "expected 400 for {bad}");
   }
 
@@ -223,9 +227,10 @@ async fn static_files_rejects_malformed_percent_encoding_and_lenient_decoder_pre
     )
     .unwrap();
 
-  let ft = server.inject(InjectRequest::get("/%ZZ")).await;
+  let ft = send(&server, TestRequest::get("/%ZZ")).await;
   assert_eq!(ft.status(), 200);
   assert_eq!(ft.text(), "fell-through");
 
+  ctx.fiber().dispose().await.unwrap();
   let _ = std::fs::remove_dir_all(&dir);
 }

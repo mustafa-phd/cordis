@@ -1,80 +1,24 @@
 use std::sync::Arc;
 
 use cordis_core::Context;
-use cordis_http::{CookieStore, Http, HttpConfig, HttpTlsConfig, MemoryCookieJar, RedirectMode, RequestConfig, from_postcard_bytes, to_postcard_bytes, validate_http_config};
+use cordis_http::{CookieStore, Http, HttpConfig, HttpTlsConfig, RequestConfig, from_postcard_bytes, to_postcard_bytes, validate_http_config};
 use url::Url;
 
 use crate::harness::spawn_http_server;
 
 // ============================================================================
-// 3. Automatic RFC 6265 CookieStore & Domain-Indexed MemoryCookieJar
+// 3. Custom CookieStore trait hook
 // ============================================================================
 
 #[tokio::test]
-async fn cookie_jar_persists_across_redirects_and_strips_cross_origin() {
-  // Origin A: sets cookie on 302 -> /step2, checks cookie on /step2 -> 307 to /step3,
-  // and also has /cross-origin redirecting to Origin B.
-  let (origin_b_ip, server_b) = spawn_http_server(|_method, path, headers, _body| async move {
+async fn custom_cookie_store_and_postcard_skip() {
+  let (origin_a, server_a) = spawn_http_server(|_method, _path, headers, _body| async move {
     let cookie = headers.get("cookie").cloned().unwrap_or_default();
-    if path == "/seed-b" {
-      return (200, vec![("Set-Cookie".into(), "b_tok=from_b; Path=/".into())], b"seeded".to_vec());
-    }
-    let body = serde_json::json!({ "origin": "B", "cookie": cookie });
+    let body = serde_json::json!({ "cookie": cookie });
     (200, vec![("Content-Type".into(), "application/json".into())], serde_json::to_vec(&body).unwrap())
   })
   .await;
-  // Use `localhost` for Origin B so it has a distinct RFC 6265 host from `127.0.0.1`
-  let origin_b = origin_b_ip.replace("127.0.0.1", "localhost");
 
-  let origin_b_for_a = origin_b.clone();
-  let (origin_a, server_a) = spawn_http_server(move |_method, path, headers, _body| {
-    let origin_b_for_a = origin_b_for_a.clone();
-    async move {
-      let cookie = headers.get("cookie").cloned().unwrap_or_default();
-      match path.as_str() {
-        "/start" => (302, vec![("Location".into(), "/step2".into()), ("Set-Cookie".into(), "a_sess=111; Path=/".into())], vec![]),
-        "/step2" => (307, vec![("Location".into(), "/final".into()), ("Set-Cookie".into(), "a_step=222; Path=/".into())], vec![]),
-        "/final" => {
-          let body = serde_json::json!({ "origin": "A", "cookie": cookie });
-          (200, vec![("Content-Type".into(), "application/json".into())], serde_json::to_vec(&body).unwrap())
-        }
-        "/cross-origin" => (302, vec![("Location".into(), format!("{origin_b_for_a}/landing")), ("Set-Cookie".into(), "a_secret=stay_on_a; Path=/".into())], vec![]),
-        "/manual-cookie" => (302, vec![("Location".into(), "/final".into()), ("Set-Cookie".into(), "manual_c=ok; Path=/".into())], vec![]),
-        _ => (404, vec![], vec![]),
-      }
-    }
-  })
-  .await;
-
-  let jar = Arc::new(MemoryCookieJar::new());
-  let ctx = Context::new();
-  let http = Http::register(&ctx, HttpConfig { cookie_store: Some(jar.clone()), ..Default::default() }).unwrap();
-
-  // 1. Multi-hop redirect chain accumulates Set-Cookie on each hop
-  let resp: serde_json::Value = http.request(&format!("{origin_a}/start"), RequestConfig::default()).await.unwrap().json().await.unwrap();
-  let cookie_hdr = resp["cookie"].as_str().unwrap();
-  assert!(cookie_hdr.contains("a_sess=111"));
-  assert!(cookie_hdr.contains("a_step=222"));
-
-  // 2. Explicit caller Cookie header is respected on initial request (not overwritten by jar)
-  let resp: serde_json::Value = http.request(&format!("{origin_a}/final"), RequestConfig::new().header("Cookie", "explicit=yes")).await.unwrap().json().await.unwrap();
-  assert_eq!(resp["cookie"].as_str().unwrap(), "explicit=yes");
-
-  // 3. Seed Origin B, then follow cross-origin redirect from A -> B with explicit Cookie on A.
-  //    Origin B must NOT receive A's cookies or the explicit caller cookie, ONLY B's jar cookie!
-  let _ = http.request(&format!("{origin_b}/seed-b"), RequestConfig::default()).await.unwrap().text().await.unwrap();
-  let resp: serde_json::Value = http.request(&format!("{origin_a}/cross-origin"), RequestConfig::new().header("Cookie", "caller_secret=nope")).await.unwrap().json().await.unwrap();
-  assert_eq!(resp["origin"].as_str().unwrap(), "B");
-  assert_eq!(resp["cookie"].as_str().unwrap(), "b_tok=from_b");
-
-  // 4. RedirectMode::Manual still persists Set-Cookie headers
-  let manual_resp = http.request(&format!("{origin_a}/manual-cookie"), RequestConfig::new().redirect(RedirectMode::Manual)).await.unwrap();
-  assert_eq!(manual_resp.status, 302);
-  let url_a = Url::parse(&format!("{origin_a}/final")).unwrap();
-  let header_a = jar.cookie_header_for_url(&url_a).unwrap();
-  assert!(header_a.contains("manual_c=ok"));
-
-  // 5. Custom CookieStore via RequestConfig override
   struct StaticCookieStore;
   impl CookieStore for StaticCookieStore {
     fn cookie_header_for_url(&self, _url: &Url) -> Option<String> {
@@ -83,27 +27,19 @@ async fn cookie_jar_persists_across_redirects_and_strips_cross_origin() {
     fn store_response_cookies(&self, _url: &Url, _set_cookie_headers: &[String]) {}
   }
 
+  let ctx = Context::new();
+  let http = Http::register(&ctx, HttpConfig::default()).unwrap();
   let resp: serde_json::Value = http.request(&format!("{origin_a}/final"), RequestConfig::new().cookie_store(Arc::new(StaticCookieStore))).await.unwrap().json().await.unwrap();
   assert_eq!(resp["cookie"].as_str().unwrap(), "custom_store=42");
 
-  // 6. postcard round-trip of HttpConfig ignores #[serde(skip)] cookie_store
-  let cfg = HttpConfig { base_url: Some(origin_a.clone()), cookie_store: Some(jar), ..Default::default() };
+  // postcard round-trip of HttpConfig ignores #[serde(skip)] cookie_store
+  let cfg = HttpConfig { base_url: Some(origin_a), cookie_store: Some(Arc::new(StaticCookieStore)), ..Default::default() };
   let encoded = to_postcard_bytes(&cfg).unwrap();
   let decoded: HttpConfig = from_postcard_bytes(&encoded).unwrap();
   assert_eq!(decoded.base_url, cfg.base_url);
   assert!(decoded.cookie_store.is_none());
 
-  // 7. MemoryCookieJar postcard snapshot persists non-session cookies and skips session cookies
-  let snap_jar = MemoryCookieJar::new();
-  let snap_url = Url::parse("https://app.example.com/v1").unwrap();
-  snap_jar.store_response_cookies(&snap_url, &["persist=yes; Max-Age=3600; Path=/".to_string(), "session_only=no; Path=/".to_string()]);
-  let snap_bytes = snap_jar.to_postcard_bytes().unwrap();
-  let restored = MemoryCookieJar::from_postcard_bytes(&snap_bytes).unwrap();
-  let restored_hdr = restored.cookie_header_for_url(&snap_url).unwrap();
-  assert_eq!(restored_hdr, "persist=yes");
-
   server_a.abort();
-  server_b.abort();
 }
 
 // ============================================================================

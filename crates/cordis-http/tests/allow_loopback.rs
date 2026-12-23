@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 
-use cordis_http::{FetchInit, HttpErrorCode, HttpHeaders, HttpTransport, NtexHttpTransport, RedirectMode, RequestBody, RequestConfig};
+use cordis_http::{FetchInit, HttpErrorCode, HttpHeaders, HttpTransport, NtexHttpTransport, NtexTransportConfig, RedirectMode, RequestBody, RequestConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use url::Url;
@@ -69,7 +69,7 @@ fn request_config_allow_loopback_defaults_false_and_builder_sets_true() {
 #[tokio::test]
 async fn direct_allow_loopback_permits_loopback_blocks_private_and_isolates_pools() {
   let (addr, server_handle) = spawn_keep_alive_ok_server().await;
-  let transport = NtexHttpTransport::with_workers(1);
+  let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
   let loopback_url = Url::parse(&format!("http://127.0.0.1:{}/probe", addr.port())).unwrap();
   let pinned_url = Url::parse(&format!("http://loopback.cordis.invalid:{}/probe", addr.port())).unwrap();
 

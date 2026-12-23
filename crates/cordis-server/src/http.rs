@@ -24,7 +24,7 @@ pub type BoxByteStream = Pin<Box<dyn Stream<Item = Res<Bytes>> + Send>>;
 pub mod body {
   #[cfg(not(target_arch = "wasm32"))]
   pub(crate) use super::IncomingBody;
-  pub use super::{BoxByteStream, FinalizedBody, FormData, Headers, HttpResponseData, MultipartLimits, Request, Response, UploadedFile, parse_form_data};
+  pub use super::{BoxByteStream, FinalizedBody, Headers, HttpResponseData, Request, Response};
 }
 
 fn herr(s: u16, m: &str) -> ServerError {
@@ -90,64 +90,71 @@ pub struct Headers {
   #[cfg(target_arch = "wasm32")]
   inner: HashMap<String, Vec<String>>,
 }
-#[cfg(not(target_arch = "wasm32"))]
 impl Headers {
+  pub fn new() -> Self {
+    Self::default()
+  }
+  #[cfg(not(target_arch = "wasm32"))]
   fn parse_pair(k: &str, v: &str) -> Option<(HeaderName, HeaderValue)> {
     Some((HeaderName::from_bytes(k.as_bytes()).ok()?, HeaderValue::from_str(&sanitize_header_value(v)).ok()?))
   }
   pub fn set(&mut self, k: impl AsRef<str>, v: impl Into<String>) {
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some((n, val)) = Self::parse_pair(k.as_ref(), &v.into()) {
       self.inner.insert(n, val);
     }
-  }
-  pub fn append(&mut self, k: impl AsRef<str>, v: impl Into<String>) {
-    if let Some((n, val)) = Self::parse_pair(k.as_ref(), &v.into()) {
-      self.inner.append(n, val);
-    }
-  }
-  pub fn delete(&mut self, k: &str) {
-    self.inner.remove(k);
-  }
-  pub fn get_all(&self, k: &str) -> Vec<&str> {
-    self.inner.get_all(k).filter_map(|v| v.to_str().ok()).collect()
-  }
-  pub fn has(&self, k: &str) -> bool {
-    self.inner.contains_key(k)
-  }
-  pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-    self.inner.iter().filter_map(|(k, v)| Some((k.as_str(), v.to_str().ok()?)))
-  }
-}
-#[cfg(target_arch = "wasm32")]
-impl Headers {
-  pub fn set(&mut self, k: impl AsRef<str>, v: impl Into<String>) {
+    #[cfg(target_arch = "wasm32")]
     if is_http_token(k.as_ref()) {
       let val = sanitize_header_value(&v.into()).into_owned();
       self.inner.insert(k.as_ref().to_ascii_lowercase(), vec![val]);
     }
   }
   pub fn append(&mut self, k: impl AsRef<str>, v: impl Into<String>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some((n, val)) = Self::parse_pair(k.as_ref(), &v.into()) {
+      self.inner.append(n, val);
+    }
+    #[cfg(target_arch = "wasm32")]
     if is_http_token(k.as_ref()) {
       let val = sanitize_header_value(&v.into()).into_owned();
       self.inner.entry(k.as_ref().to_ascii_lowercase()).or_default().push(val);
     }
   }
   pub fn delete(&mut self, k: &str) {
+    #[cfg(not(target_arch = "wasm32"))]
+    self.inner.remove(k);
+    #[cfg(target_arch = "wasm32")]
     self.inner.remove(&k.to_ascii_lowercase());
   }
   pub fn get_all(&self, k: &str) -> Vec<&str> {
-    self.inner.get(&k.to_ascii_lowercase()).map(|v| v.iter().map(String::as_str).collect()).unwrap_or_default()
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      self.inner.get_all(k).filter_map(|v| v.to_str().ok()).collect()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      self.inner.get(&k.to_ascii_lowercase()).map(|v| v.iter().map(String::as_str).collect()).unwrap_or_default()
+    }
   }
   pub fn has(&self, k: &str) -> bool {
-    self.inner.contains_key(&k.to_ascii_lowercase())
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      self.inner.contains_key(k)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      self.inner.contains_key(&k.to_ascii_lowercase())
+    }
   }
   pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-    self.inner.iter().flat_map(|(k, vs)| vs.iter().map(move |v| (k.as_str(), v.as_str())))
-  }
-}
-impl Headers {
-  pub fn new() -> Self {
-    Self::default()
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      self.inner.iter().filter_map(|(k, v)| Some((k.as_str(), v.to_str().ok()?)))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      self.inner.iter().flat_map(|(k, vs)| vs.iter().map(move |v| (k.as_str(), v.as_str())))
+    }
   }
   pub fn get(&self, k: &str) -> Option<String> {
     let v = self.get_all(k);
@@ -159,7 +166,7 @@ pub(crate) enum IncomingBody {
   Empty,
   Buffered(Bytes),
   #[cfg(not(target_arch = "wasm32"))]
-  Lazy(Box<dyn FnOnce() -> BoxByteStream + Send + 'static>),
+  Stream(BoxByteStream),
   Consumed,
 }
 
@@ -289,8 +296,7 @@ impl Request {
       IncomingBody::Buffered(b) if lim.is_some_and(|m| b.len() > m) => Err(big()),
       IncomingBody::Buffered(b) => Ok(Box::pin(stream::once(async move { Ok(b) }))),
       #[cfg(not(target_arch = "wasm32"))]
-      IncomingBody::Lazy(f) => {
-        let s = f();
+      IncomingBody::Stream(s) => {
         let Some(max) = lim else { return Ok(s) };
         Ok(Box::pin(stream::unfold((Some(s), 0usize), move |(s, mut seen)| async move {
           let mut s = s?;
@@ -314,12 +320,6 @@ impl Request {
     }
     Ok(out)
   }
-  #[cfg(not(target_arch = "wasm32"))]
-  pub(crate) async fn buffer_body(&self) -> Res<Bytes> {
-    let bytes = Bytes::from(self.bytes().await?);
-    *lock(&self.inner.body) = IncomingBody::Buffered(bytes.clone());
-    Ok(bytes)
-  }
   pub async fn text(&self) -> Res<String> {
     String::from_utf8(self.bytes().await?).map_err(|e| herr(400, &format!("invalid UTF-8: {e}")))
   }
@@ -333,31 +333,6 @@ impl Request {
       return Err(herr(415, "Unsupported Media Type"));
     }
     Ok(url::form_urlencoded::parse(&self.bytes().await?).into_owned().collect())
-  }
-  pub async fn multipart(&self, limits: MultipartLimits) -> Res<FormData> {
-    let ct = self.header("content-type").ok_or_else(|| herr(415, "Unsupported Media Type"))?;
-    let mut parts = ct.split(';');
-    let ok = parts.next().is_some_and(|p| p.trim().eq_ignore_ascii_case("multipart/form-data"));
-    let b = ok
-      .then(|| {
-        parts.find_map(|p| {
-          let (k, v) = p.split_once('=')?;
-          let v = v.trim().trim_matches('"');
-          (k.trim().eq_ignore_ascii_case("boundary") && !v.is_empty() && v.len() <= 70).then_some(v)
-        })
-      })
-      .flatten()
-      .ok_or_else(|| herr(415, "Unsupported Media Type"))?;
-    let mut s = self.stream().await?;
-    let mut buf = Vec::new();
-    while let Some(c) = s.next().await {
-      let chunk = c?;
-      if buf.len().saturating_add(chunk.len()) > limits.max_total_size {
-        return Err(herr(413, "Payload Too Large"));
-      }
-      buf.extend_from_slice(&chunk);
-    }
-    parse_form_data(&buf, b, &limits)
   }
 }
 
@@ -454,159 +429,6 @@ impl Response {
     let st = g.0.status;
     std::mem::replace(&mut g.0, HttpResponseData::new(st, Bytes::new()))
   }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MultipartLimits {
-  pub max_fields: usize,
-  pub max_field_size: usize,
-  pub max_file_size: usize,
-  pub max_total_size: usize,
-}
-impl Default for MultipartLimits {
-  fn default() -> Self {
-    Self { max_fields: 1_000, max_field_size: 1_048_576, max_file_size: 10 * 1_048_576, max_total_size: 20 * 1_048_576 }
-  }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UploadedFile {
-  pub filename: String,
-  pub content_type: Option<String>,
-  pub bytes: Vec<u8>,
-}
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct FormData {
-  pub fields: Vec<(String, String)>,
-  pub files: Vec<(String, UploadedFile)>,
-}
-
-fn parse_disposition_params(header_value: &str) -> (Option<String>, Option<String>) {
-  let Some((_, rest)) = header_value.split_once(';') else {
-    return (None, None);
-  };
-  let bytes = rest.as_bytes();
-  let mut i = 0usize;
-  let (mut name, mut fname) = (None, None);
-  while i < bytes.len() {
-    while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b';') {
-      i += 1;
-    }
-    if i >= bytes.len() {
-      break;
-    }
-    let k_start = i;
-    while i < bytes.len() && bytes[i] != b'=' && bytes[i] != b';' {
-      i += 1;
-    }
-    let key = rest[k_start..i].trim();
-    if i >= bytes.len() || bytes[i] == b';' {
-      i += 1;
-      continue;
-    }
-    i += 1; // skip '='
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-      i += 1;
-    }
-    let val = if i < bytes.len() && bytes[i] == b'"' {
-      i += 1;
-      let mut out = String::new();
-      while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-          if let Some(ch) = rest[i + 1..].chars().next() {
-            out.push(ch);
-            i += 1 + ch.len_utf8();
-          } else {
-            break;
-          }
-        } else if bytes[i] == b'"' {
-          i += 1;
-          break;
-        } else if let Some(ch) = rest[i..].chars().next() {
-          out.push(ch);
-          i += ch.len_utf8();
-        } else {
-          break;
-        }
-      }
-      while i < bytes.len() && bytes[i] != b';' {
-        i += 1;
-      }
-      out
-    } else {
-      let v_start = i;
-      while i < bytes.len() && bytes[i] != b';' {
-        i += 1;
-      }
-      rest[v_start..i].trim().to_owned()
-    };
-    if key.eq_ignore_ascii_case("name") {
-      name = Some(val);
-    } else if key.eq_ignore_ascii_case("filename") {
-      fname = Some(val);
-    }
-  }
-  (name, fname)
-}
-
-pub fn parse_form_data(body: &[u8], boundary: &str, lim: &MultipartLimits) -> Res<FormData> {
-  if body.len() > lim.max_total_size {
-    return Err(herr(413, "Payload Too Large"));
-  }
-  let delim = format!("--{boundary}");
-  let db = delim.as_bytes();
-  let pos: Vec<_> = memchr::memmem::find_iter(body, db)
-    .filter(|&i| {
-      let before_ok = i == 0 || body[i - 1] == b'\n';
-      let after = &body[i + db.len()..];
-      let after_ok = after.starts_with(b"\r\n") || after.starts_with(b"\n") || after.starts_with(b"--");
-      before_ok && after_ok
-    })
-    .collect();
-  if pos.len() < 2 {
-    return Err(herr(400, "malformed multipart body"));
-  }
-  let (mut form, mut count) = (FormData::default(), 0usize);
-  for w in pos.windows(2) {
-    let p = &body[w[0] + db.len()..w[1]];
-    if p.starts_with(b"--") {
-      break;
-    }
-    let p = p.strip_prefix(b"\r\n").or_else(|| p.strip_prefix(b"\n")).unwrap_or(p);
-    let p = p.strip_suffix(b"\r\n").or_else(|| p.strip_suffix(b"\n")).unwrap_or(p);
-    let (i, n) = memchr::memmem::find(p, b"\r\n\r\n").map(|i| (i, 4)).or_else(|| memchr::memmem::find(p, b"\n\n").map(|i| (i, 2))).ok_or_else(|| herr(400, "malformed multipart headers"))?;
-    let (hdr, data) = (&p[..i], &p[i + n..]);
-    count += 1;
-    if count > lim.max_fields {
-      return Err(herr(413, "Payload Too Large"));
-    }
-    let (mut name, mut fname, mut ct) = (None, None, None);
-    for (k, v) in std::str::from_utf8(hdr).unwrap_or("").lines().filter_map(|l| l.split_once(':')) {
-      if k.trim().eq_ignore_ascii_case("content-disposition") {
-        let (n, f) = parse_disposition_params(v);
-        if n.is_some() {
-          name = n;
-        }
-        if f.is_some() {
-          fname = f;
-        }
-      } else if k.trim().eq_ignore_ascii_case("content-type") {
-        ct = Some(v.trim().to_owned());
-      }
-    }
-    let Some(field) = name else { continue };
-    if data.len() > fname.as_ref().map_or(lim.max_field_size, |_| lim.max_file_size) {
-      return Err(herr(413, "Payload Too Large"));
-    }
-    if let Some(filename) = fname {
-      let file = UploadedFile { filename, content_type: ct, bytes: data.to_vec() };
-      form.files.push((field, file));
-    } else {
-      let s = std::str::from_utf8(data).map_err(|_| herr(400, "non-UTF-8 field"))?;
-      form.fields.push((field, s.to_owned()));
-    }
-  }
-  Ok(form)
 }
 
 pub mod accept {
