@@ -19,7 +19,7 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::task::{Poll, Waker};
 use std::time::Duration;
 
@@ -234,7 +234,7 @@ pub(crate) struct FiberInner {
   inherited_epoch: u64,
   root: Arc<RootState>,
   options: FiberOptions,
-  events: Arc<EventBus>,
+  events: OnceLock<Arc<EventBus>>,
   tasks: TaskTracker,
   state: AtomicU8,
   disposed: AtomicBool,
@@ -284,7 +284,7 @@ impl Fiber {
         inherited_epoch,
         root,
         options,
-        events: Arc::new(EventBus::new()),
+        events: OnceLock::new(),
         tasks: TaskTracker::new(),
         state: AtomicU8::new(state as u8),
         disposed: AtomicBool::new(false),
@@ -519,7 +519,7 @@ impl Fiber {
   }
 
   pub fn events(&self) -> EventEmitter {
-    EventEmitter::new(self.ctx(), Arc::clone(&self.inner.events))
+    EventEmitter::new(self.ctx(), Arc::clone(self.inner.events.get_or_init(|| Arc::new(EventBus::new()))))
   }
 
   fn transition_state_locked(&self, d: &mut FiberData, new_state: FiberState) -> Option<FiberState> {
@@ -588,8 +588,25 @@ impl Fiber {
   }
 
   pub(crate) fn init_dep_watchers(&self) {
+    let inject = {
+      let d = read(&self.inner.data);
+      if d.inject.is_empty() {
+        if d.dep_states.is_empty() && d.missing == 0 {
+          return;
+        }
+        drop(d);
+        let mut d = write(&self.inner.data);
+        if d.inject.is_empty() {
+          d.dep_states.clear();
+          d.missing = 0;
+          return;
+        }
+        d.inject.clone()
+      } else {
+        d.inject.clone()
+      }
+    };
     let base = self.ctx();
-    let inject = self.inject();
     {
       let reqs = inject.required_names();
       let mut d = write(&self.inner.data);
@@ -1208,9 +1225,12 @@ impl Fiber {
     if let Some(sig) = signal {
       sig.trigger();
     }
-    let deadline = SharedDeadline::start(self.resolved_timeout(false));
+    let mut deadline: Option<SharedDeadline> = None;
+    let mut get_deadline = || *deadline.get_or_insert_with(|| SharedDeadline::start(self.resolved_timeout(false)));
     let mut timeout_err = None;
-    if let Err(d) = deadline.run(self.inner.tasks.wait_idle_with(|cx| self.inner.root.runtime.poll_deferred(cx))).await {
+    if !self.inner.tasks.is_idle()
+      && let Err(d) = get_deadline().run(self.inner.tasks.wait_idle_with(|cx| self.inner.root.runtime.poll_deferred(cx))).await
+    {
       if let Some(cancel) = tasks_cancel {
         cancel.trigger();
       }
@@ -1221,18 +1241,24 @@ impl Fiber {
     }
     for imp in provisions.values() {
       if imp.has_dependents()
-        && let Err(d) = deadline.run(imp.wait_until_released()).await
+        && let Err(d) = get_deadline().run(imp.wait_until_released()).await
       {
         timeout_err.get_or_insert_with(|| self.timeout_err("dispose", d));
         break;
       }
     }
     while let Some(entry) = disposables.pop_back() {
-      match deadline.run(entry.dispose_async()).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => self.report_error(e),
-        Err(d) => {
-          timeout_err.get_or_insert_with(|| self.timeout_err("dispose", d));
+      if !entry.has_async_disposer() {
+        if let Err(e) = entry.dispose_sync_only() {
+          self.report_error(e);
+        }
+      } else {
+        match get_deadline().run(entry.dispose_async()).await {
+          Ok(Ok(())) => {}
+          Ok(Err(e)) => self.report_error(e),
+          Err(d) => {
+            timeout_err.get_or_insert_with(|| self.timeout_err("dispose", d));
+          }
         }
       }
     }
@@ -1585,7 +1611,7 @@ impl Fiber {
       d.live = true;
       let run_ctx = d.parent.clone().unwrap_or_else(|| self.ctx()).child_for_fiber(self.clone(), d.generation);
       d.ctx = Some(run_ctx.clone());
-      d.signal = Some(AbortSignal::new());
+      d.signal = None;
       d.failure = None;
       d.retry_on_failure_gen = None;
       d.optional_ids = opt_resolved.iter().map(|(n, o)| (n.clone(), o.as_ref().map(|i| i.id))).collect();
@@ -1614,11 +1640,17 @@ impl Fiber {
           let entry = EffectEntry::from_output(output, Some("component"), Some(Arc::downgrade(&self.inner)));
           let attached = self.attach_disposable_locked(&mut write(&self.inner.data), run_ctx.generation(), &entry);
           if !attached {
-            let deadline = SharedDeadline::start(self.resolved_timeout(false));
-            match deadline.run(entry.dispose_async()).await {
-              Ok(Ok(())) => {}
-              Ok(Err(e)) => self.report_error(e),
-              Err(d) => self.report_error(self.timeout_err("dispose", d)),
+            if !entry.has_async_disposer() {
+              if let Err(e) = entry.dispose_sync_only() {
+                self.report_error(e);
+              }
+            } else {
+              let deadline = SharedDeadline::start(self.resolved_timeout(false));
+              match deadline.run(entry.dispose_async()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => self.report_error(e),
+                Err(d) => self.report_error(self.timeout_err("dispose", d)),
+              }
             }
             return;
           }
@@ -1653,7 +1685,8 @@ impl Fiber {
     if read(&self.inner.data).disposed {
       return Err(FiberError::new(FiberErrorCode::Disposed).into());
     }
-    if self.state() == FiberState::Active && self.events().has_hooks(FiberUpdateEvent::NAME) {
+    let has_update_hooks = self.inner.events.get().is_some_and(|bus| bus.listener_count_of::<FiberUpdateEvent>() > 0);
+    if self.state() == FiberState::Active && has_update_hooks {
       self.set_state(FiberState::Updating);
       let payload_cell = Arc::new(Mutex::new(Arc::clone(&to_commit)));
       *lock(&self.inner.active_update) = Some(Arc::clone(&payload_cell));
