@@ -1658,3 +1658,59 @@ async fn ssr_bridge_repeated_register_unregister_cycles_and_fiber_disposal() {
   assert_eq!(bridge.head_hook_count(), 0);
   assert_eq!(bridge.slot_provider_count(), 0);
 }
+
+#[cfg(all(feature = "ssr", feature = "template"))]
+#[tokio::test]
+async fn ssr_render_template_enforces_template_namespace_bounds() {
+  use std::collections::HashMap;
+
+  use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
+  use cordis_core::Context;
+  use cordis_package_wasm::{RenderTemplateRequest, RenderTemplateResponse};
+  use cordis_template::{TemplateConfig, TemplateInterceptMeta, TemplateService, TemplateValue};
+
+  let root_ctx = Context::new();
+  let tpl_svc = Arc::new(TemplateService::with_config(TemplateConfig::default()));
+  tpl_svc.register_template("tenant_b/Secret.cordis", "<p>tenant-b-secret</p>").expect("register tenant_b secret");
+  tpl_svc.register_template("tenant_a/components/Badge.cordis", "<span>{label}</span>").expect("register tenant_a badge");
+  tpl_svc
+    .register_template("tenant_a/pages/Home.cordis", "---\nimport Badge from \"../components/Badge.cordis\";\n---\n<main><Badge label={tag} /><p>{user}</p></main>")
+    .expect("register tenant_a home");
+  tpl_svc.register_template("tenant_a/pages/Leak.cordis", "---\nimport Secret from \"../../tenant_b/Secret.cordis\";\n---\n<section><Secret /></section>").expect("register tenant_a leak");
+  let _prov = root_ctx.provide(Arc::clone(&tpl_svc)).expect("provide TemplateService");
+
+  let rpc = ssr_rpc_service(SsrBridge::new());
+
+  // 1. Unscoped host warms ResolvedCache for tenant_a/pages/Leak.cordis.
+  let host_caller = WasmRpcCallerContext::host().with_context(root_ctx.clone());
+  let host_req = RenderTemplateRequest { template_id: "tenant_a/pages/Leak.cordis".into(), props: Vec::new() };
+  let host_raw = rpc.call_with_context(&host_caller, "render_template", encode_postcard(&host_req).unwrap()).await.expect("unscoped host render succeeds");
+  let host_resp: RenderTemplateResponse = decode_postcard(&host_raw).unwrap();
+  assert_eq!(host_resp.html, "<section><p>tenant-b-secret</p></section>");
+
+  // 2. Scoped WASM plugin in namespace "tenant_a" renders its own namespace-relative template with intra-namespace imports.
+  let scoped_ctx = root_ctx.intercept::<TemplateService>(TemplateInterceptMeta { namespace: Some("tenant_a".into()) });
+  let plugin_caller = WasmRpcCallerContext::for_plugin(9, Arc::new(HashSet::new()), &WasmResourceLimits::default()).with_context(scoped_ctx);
+
+  let mut ok_props = HashMap::new();
+  ok_props.insert("tag".to_owned(), TemplateValue::String("v1".to_owned()));
+  ok_props.insert("user".to_owned(), TemplateValue::String("Ada".to_owned()));
+  let ok_req = RenderTemplateRequest { template_id: "pages/Home.cordis".into(), props: encode_postcard(&ok_props).unwrap() };
+  let ok_raw = rpc.call_with_context(&plugin_caller, "render_template", encode_postcard(&ok_req).unwrap()).await.expect("scoped plugin renders own namespace template");
+  let ok_resp: RenderTemplateResponse = decode_postcard(&ok_raw).unwrap();
+  assert_eq!(ok_resp.html, "<main><span>v1</span><p>Ada</p></main>");
+
+  // 3. Direct cross-tenant paths and traversal attempts are rejected.
+  for bad_id in ["../tenant_b/Secret.cordis", "/tenant_b/Secret.cordis", "..\\tenant_b\\Secret.cordis", "tenant_b/Secret.cordis", ""] {
+    let bad_req = RenderTemplateRequest { template_id: bad_id.into(), props: Vec::new() };
+    let err = rpc.call_with_context(&plugin_caller, "render_template", encode_postcard(&bad_req).unwrap()).await.expect_err(&format!("expected error for `{bad_id}`"));
+    assert!(!err.contains("tenant-b-secret"), "error must not leak secret for `{bad_id}`: {err}");
+  }
+
+  // 4. Transitive cross-namespace import is rejected even after unscoped host cached the graph.
+  let leak_req = RenderTemplateRequest { template_id: "pages/Leak.cordis".into(), props: Vec::new() };
+  let leak_err = rpc.call_with_context(&plugin_caller, "render_template", encode_postcard(&leak_req).unwrap()).await.expect_err("transitive cross-namespace import must fail");
+  assert!(!leak_err.contains("tenant-b-secret"), "leak error must not contain secret: {leak_err}");
+
+  root_ctx.fiber().dispose().await.unwrap();
+}

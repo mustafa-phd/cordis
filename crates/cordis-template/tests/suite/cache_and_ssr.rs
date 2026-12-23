@@ -893,9 +893,12 @@ async fn scoped_graph_resolution_blocks_transitive_cross_namespace_imports_and_p
   // Tenant A transitive cross-namespace import (pages/Leak -> components/Bridge -> ../../tenant_b/Secret).
   root_svc.register_template("tenant_a/components/Bridge.cordis", "---\nimport Secret from \"../../tenant_b/Secret.cordis\";\n---\n<div><Secret /></div>").unwrap();
   root_svc.register_template("tenant_a/pages/Leak.cordis", "---\nimport Bridge from \"../components/Bridge.cordis\";\n---\n<section><Bridge /></section>").unwrap();
-  // Direct invalid import specifiers inside namespace (leading slash, backslash, NUL, namespace root itself).
+  // Direct invalid import specifiers inside namespace (leading slash, backslash, NUL, sibling-prefix, namespace root itself).
+  root_svc.register_template("tenant_a_other/Secret.cordis", "<p>sibling-secret</p>").unwrap();
   root_svc.register_template("tenant_a/pages/AbsImport.cordis", "---\nimport S from \"/tenant_b/Secret.cordis\";\n---\n<S />").unwrap();
   root_svc.register_template("tenant_a/pages/BackslashImport.cordis", "---\nimport S from \"..\\\\tenant_b\\\\Secret.cordis\";\n---\n<S />").unwrap();
+  root_svc.register_template("tenant_a/pages/NulImport.cordis", "---\nimport S from \"../components/Badge.cordis\0\";\n---\n<S />").unwrap();
+  root_svc.register_template("tenant_a/pages/SiblingImport.cordis", "---\nimport S from \"../../tenant_a_other/Secret.cordis\";\n---\n<S />").unwrap();
   root_svc.register_template("tenant_a/pages/RootImport.cordis", "---\nimport R from \"../\";\n---\n<p>root</p>").unwrap();
   // Identical content in tenant_a and tenant_b still deduplicates in TemplateCache::artifacts.
   let dup_a = root_svc.register_template("tenant_a/pages/Shared.cordis", "<p>shared-body</p>").unwrap();
@@ -919,7 +922,7 @@ async fn scoped_graph_resolution_blocks_transitive_cross_namespace_imports_and_p
   assert_eq!(shared_resp.html, "<p>shared-body</p>");
 
   // Transitive cross-namespace import is rejected even after unscoped render cached the graph.
-  for bad_entry in ["pages/Leak.cordis", "pages/AbsImport.cordis", "pages/BackslashImport.cordis", "pages/RootImport.cordis"] {
+  for bad_entry in ["pages/Leak.cordis", "pages/AbsImport.cordis", "pages/BackslashImport.cordis", "pages/NulImport.cordis", "pages/SiblingImport.cordis", "pages/RootImport.cordis"] {
     let err = scoped_svc.call(TemplateRequest { path: bad_entry.into(), props: HashMap::new() }).unwrap_err();
     assert!(matches!(err, TemplateError::Cache(_)), "expected Cache error for `{bad_entry}`, got {err:?}");
   }
