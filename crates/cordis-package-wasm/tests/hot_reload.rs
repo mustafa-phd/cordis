@@ -440,7 +440,7 @@ async fn cycle_safe_reload_rejects_circular_dependencies_and_preserves_live_fibe
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compile_file_with_manifest_if_changed_async_reverifies_trust_before_skipping_compile() {
-    use cordis_core::integrity::{Blake3Hash, MlDsa65Keypair, blake3_hash};
+    use cordis_integrity::{Blake3Hash, MlDsa65Keypair, blake3_hash};
     use cordis_package_wasm::{
         WasmHostError, WasmPluginManifest, WasmSignatureEnvelope, WasmTrustStore,
         sign_manifest_ml_dsa_65_signature,

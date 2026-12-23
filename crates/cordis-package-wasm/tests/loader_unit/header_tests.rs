@@ -1,4 +1,4 @@
-use cordis_core::{MlDsa65Keypair, blake3_hash};
+use cordis_integrity::{MlDsa65Keypair, blake3_hash};
 use cordis_package_wasm::error::{WasmHostError, WasmLifecycleStage};
 use cordis_package_wasm::loader::WasmPluginLoader;
 use cordis_package_wasm::manifest::WasmPluginManifest;

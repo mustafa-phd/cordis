@@ -20,8 +20,6 @@ pub mod component;
 pub mod context;
 pub mod events;
 pub mod fiber;
-#[cfg(feature = "integrity")]
-pub mod integrity;
 pub mod service;
 
 pub(crate) mod fast_hash {
@@ -775,8 +773,6 @@ pub use fiber::{
     Disposable, DisposerFn, EffectOutput, Fiber, FiberOptions, FiberSnapshot, FiberState,
     FiberUpdateEvent, ScheduledFuture,
 };
-#[cfg(feature = "integrity")]
-pub use integrity::*;
 pub use service::{
     CallableService, CheckFn, Located, Scoped, Service, ServiceChangePayload, ServiceEvent,
     ServiceImpl, ServiceRegistry, ServiceScope, locate,

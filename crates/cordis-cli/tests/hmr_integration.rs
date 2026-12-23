@@ -1129,7 +1129,7 @@ async fn loopback_security_obfuscated_ips_referer_and_sec_fetch_site() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn signed_ml_dsa_65_reload_strict_and_tamper_rejection() {
-    use cordis_core::integrity::MlDsa65Keypair;
+    use cordis_integrity::MlDsa65Keypair;
     use cordis_package_wasm::{WasmSignatureEnvelope, WasmTrustStore};
 
     let dir = TempDir::new("signed-hmr");
@@ -1618,7 +1618,7 @@ async fn wasm_hmr_burst_overflow_recovers_with_full_reload_and_plugin_sweep() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wasm_sig_sidecar_change_or_removal_forces_reverification_with_unchanged_wasm() {
-    use cordis_core::integrity::MlDsa65Keypair;
+    use cordis_integrity::MlDsa65Keypair;
     use cordis_package_wasm::{WasmSignatureEnvelope, WasmTrustStore};
 
     let dir = TempDir::new("sig-only-reverify");
@@ -1765,7 +1765,7 @@ async fn wasm_sig_sidecar_change_or_removal_forces_reverification_with_unchanged
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn strict_hmr_reload_enforces_manifest_policy_overrides_digests_and_manifest_name() {
-    use cordis_core::integrity::{MlDsa65Keypair, blake3_hash};
+    use cordis_integrity::{MlDsa65Keypair, blake3_hash};
     use cordis_package_wasm::{WasmSignatureEnvelope, WasmTrustStore};
 
     let dir = TempDir::new("strict-manifest-checks");

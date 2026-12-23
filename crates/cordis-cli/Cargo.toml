@@ -12,6 +12,7 @@ default = ["runtime", "full-services"]
 wasm-host = ["dep:cordis-package-wasm", "dep:serde_json"]
 runtime = [
   "dep:cordis-core",
+  "dep:cordis-integrity",
   "dep:cordis-fs",
   "dep:cordis-logger",
   "dep:cordis-spec",
@@ -33,6 +34,7 @@ template = ["dep:cordis-template", "dep:cordis-ssr", "cordis-package-wasm?/templ
 hmr = [
   "dep:ntex",
   "dep:cordis-core",
+  "dep:cordis-integrity",
   "dep:cordis-fs",
   "dep:cordis-package-wasm",
   "dep:cordis-server",
@@ -48,7 +50,8 @@ name = "cordis"
 path = "src/main.rs"
 required-features = ["runtime"]
 [dependencies]
-cordis-core = { path = "../cordis-core", features = ["pqc"], optional = true }
+cordis-core = { path = "../cordis-core", optional = true }
+cordis-integrity = { path = "../cordis-integrity", features = ["pqc", "ledger"], optional = true }
 cordis-fs = { path = "../cordis-fs", optional = true }
 cordis-logger = { path = "../cordis-logger", optional = true }
 cordis-spec = { path = "../cordis-spec", optional = true }

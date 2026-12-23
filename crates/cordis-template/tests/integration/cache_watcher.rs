@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use cordis_core::integrity::{IntegrityError, MlDsa65Keypair, blake3_hash};
+use cordis_integrity::{IntegrityError, MlDsa65Keypair, blake3_hash};
 use cordis_template::{
     CacheUpdateOutcome, CompiledTemplate, PropSchema, RenderContext, SignedTemplateBundle,
     TemplateCache, TemplateCompiler, TemplateConfig, TemplateError, TemplateService, TemplateValue,

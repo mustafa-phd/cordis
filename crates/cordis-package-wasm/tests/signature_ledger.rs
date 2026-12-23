@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use cordis_core::integrity::{MlDsa65Keypair, blake3_hash};
 use cordis_core::{Context, FiberOptions, FiberState, Inject};
+use cordis_integrity::{MlDsa65Keypair, blake3_hash};
 use cordis_package_wasm::{
     WasmHostError, WasmManifestSignature, WasmPluginConfig, WasmPluginLoader, WasmPluginManifest,
     WasmPluginObserver, WasmSignatureEnvelope, WasmTrustPolicy, WasmTrustStore, encode_postcard,
@@ -145,7 +145,7 @@ async fn strict_policy_accepts_valid_signed_wasm_and_rejects_unsigned_tampered_a
     let mut bad_env = envelope.clone();
     let mut sig_bytes = *bad_env.signature.as_bytes();
     sig_bytes[0] ^= 0xff;
-    bad_env.signature = cordis_core::integrity::MlDsa65Signature::from_bytes(sig_bytes);
+    bad_env.signature = cordis_integrity::MlDsa65Signature::from_bytes(sig_bytes);
     std::fs::write(&sig_path, bad_env.to_postcard().unwrap()).unwrap();
     let err = loader.compile_file(&wasm_path).err().unwrap();
     assert!(
@@ -872,7 +872,7 @@ async fn strict_manifest_file_compilation_verifies_sidecar_binding_missing_and_s
     let mut tampered_env = bound_env.clone();
     let mut sig_bytes = *tampered_env.signature.as_bytes();
     sig_bytes[0] ^= 0xff;
-    tampered_env.signature = cordis_core::integrity::MlDsa65Signature::from_bytes(sig_bytes);
+    tampered_env.signature = cordis_integrity::MlDsa65Signature::from_bytes(sig_bytes);
     std::fs::write(&sig_path, tampered_env.to_postcard().unwrap()).unwrap();
     assert!(matches!(
         loader

@@ -2,7 +2,7 @@
 
 mod common;
 
-use cordis_core::integrity::{ML_DSA_65_SEED_LEN, MlDsa65Keypair};
+use cordis_integrity::{ML_DSA_65_SEED_LEN, MlDsa65Keypair};
 use cordis_package_wasm::{
     KvStore, KvStoreLimits, WasmHostError, WasmLifecycleStage, WasmPluginLoader,
     WasmPluginManifest, WasmResourceLimits, WasmSignatureEnvelope, WasmTrustPolicy, WasmTrustStore,

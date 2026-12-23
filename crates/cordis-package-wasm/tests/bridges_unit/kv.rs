@@ -1,4 +1,4 @@
-use cordis_core::integrity::MlDsa65Keypair;
+use cordis_integrity::MlDsa65Keypair;
 use cordis_package_wasm::abi::*;
 use cordis_package_wasm::bridges::*;
 use cordis_package_wasm::host::WasmRpcCallerContext;

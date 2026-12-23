@@ -14,8 +14,9 @@ compression = ["dep:brotli", "dep:flate2"]
 
 [dependencies]
 base64 = { workspace = true }
+blake3 = { workspace = true }
 bytes = { workspace = true }
-cordis-core = { path = "../cordis-core", features = ["integrity"] }
+cordis-core = { path = "../cordis-core" }
 cordis-fs = { path = "../cordis-fs" }
 futures-util = { workspace = true }
 httpdate = "1"

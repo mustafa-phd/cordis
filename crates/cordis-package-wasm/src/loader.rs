@@ -23,14 +23,16 @@ use crate::signature::{
     verify_manifest_ml_dsa_65_signature_with_digest,
 };
 pub use crate::wasm_policy::FORBIDDEN_NATIVE_EXTENSION_STEMS as FORBIDDEN_NATIVE_EXTENSIONS;
-use cordis_core::integrity::constant_time_eq_32;
 use cordis_core::lock::{lock, read, write};
 use cordis_core::{
-    Blake3Hash, Blake3Hasher, Component, ComponentRegistry, Context, CoreError, EffectOutput,
-    ErrorEvent, EventKey, Fiber, FiberErrorReport, Inject, IntegrityError, IntegrityLedger,
-    MlDsa65PublicKey, blake3_hash,
+    Component, ComponentRegistry, Context, CoreError, EffectOutput, ErrorEvent, EventKey, Fiber,
+    FiberErrorReport, Inject,
 };
-pub use cordis_core::{sha256_bytes, sha256_hex};
+use cordis_integrity::{
+    Blake3Hash, Blake3Hasher, IntegrityError, IntegrityLedger, MlDsa65PublicKey, blake3_hash,
+    constant_time_eq_32,
+};
+pub use cordis_integrity::{sha256_bytes, sha256_hex};
 use cordis_logger::{LogValue, LoggerLevel, LoggerService, LoggerType};
 use cordis_spec::ConfigValue;
 use futures_util::future::join_all;

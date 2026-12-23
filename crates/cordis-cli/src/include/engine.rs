@@ -2,10 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use cordis_core::integrity::{Blake3Hash, IntegrityError, IntegrityLedger, blake3_hash};
 use cordis_core::lock::lock;
 use cordis_core::{Context, Fiber};
 use cordis_fs::{FileRef, Fs, FsErrorCode, PathInput, WatchFilter, WatchOptions, Watcher};
+use cordis_integrity::{Blake3Hash, IntegrityError, IntegrityLedger, blake3_hash};
 use cordis_spec::ConfigValue;
 use url::Url;
 

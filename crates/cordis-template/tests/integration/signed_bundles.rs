@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use cordis_core::integrity::{IntegrityError, MlDsa65Keypair};
+use cordis_integrity::{IntegrityError, MlDsa65Keypair};
 use cordis_template::{
     CompiledTemplate, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, SignedTemplateBundle,
     TEMPLATE_BUNDLE_VERSION, TemplateCache, TemplateCompiler, TemplateConfig, TemplateError,
@@ -117,7 +117,7 @@ fn signed_bundle_verify_rejects_unsupported_version_and_all_tampered_fields() {
     let mut bad_digest = valid.clone();
     let mut raw_digest = *bad_digest.digest.as_bytes();
     raw_digest[0] ^= 0x01;
-    bad_digest.digest = cordis_core::integrity::Blake3Hash::from_bytes(raw_digest);
+    bad_digest.digest = cordis_integrity::Blake3Hash::from_bytes(raw_digest);
     assert!(matches!(
         bad_digest.verify(kp1.public_key()),
         Err(TemplateError::Integrity(
@@ -409,4 +409,27 @@ fn pre_allocation_byte_caps_enforced_across_codec_bundle_template_cache_and_serv
     service
         .load_signed_bundle_postcard(&bundle_bytes)
         .expect("service loads within updated max_bundle_bytes");
+}
+
+#[test]
+fn signed_template_bundle_wire_layout_matches_signed_envelope() {
+    use cordis_integrity::{Blake3Hash, SignedEnvelope};
+
+    let kp = MlDsa65Keypair::from_seed(&[0x73u8; 32]);
+    let compiled = TemplateCompiler::new()
+        .compile("<p>wire-check</p>")
+        .expect("compile");
+    let bundle = SignedTemplateBundle::sign_deterministic("pages/wire.cordis", &compiled, &kp)
+        .expect("sign");
+    let wire = bundle.to_postcard().expect("encode");
+
+    let generic: SignedEnvelope<(String, Vec<u8>, Blake3Hash)> =
+        SignedEnvelope::from_postcard(&wire, 1, "template bundle")
+            .expect("decode as SignedEnvelope");
+    assert_eq!(generic.version, bundle.version);
+    assert_eq!(generic.key_id, bundle.key_id);
+    assert_eq!(generic.body.0, bundle.path);
+    assert_eq!(generic.body.1, bundle.payload);
+    assert_eq!(generic.body.2, bundle.digest);
+    assert_eq!(generic.to_postcard().unwrap(), wire);
 }

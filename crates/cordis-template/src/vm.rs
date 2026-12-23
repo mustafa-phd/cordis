@@ -4,7 +4,7 @@ use std::cmp::Ordering as CmpOrd;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use cordis_core::integrity::{Blake3Hash, Blake3Hasher};
+use cordis_integrity::{Blake3Hash, Blake3Hasher};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};

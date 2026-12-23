@@ -56,7 +56,7 @@ pub use vm::{
 };
 
 pub mod error {
-    use cordis_core::integrity::IntegrityError;
+    use cordis_integrity::IntegrityError;
     use serde::{Deserialize, Serialize};
     use std::fmt;
 

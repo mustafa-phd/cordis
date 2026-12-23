@@ -6,7 +6,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use cordis_core::integrity::Blake3Hash;
+use cordis_integrity::Blake3Hash;
 use cordis_ssr::{
     ClientDirective, Html, HtmlStream, PageInfo, RenderHead, RenderOptions, SsrError,
     encode_island_props, fragment, h, raw, render_stream_with_options,

@@ -861,7 +861,7 @@ pub mod accept {
 pub mod cookie {
     use super::Res;
     use crate::protocol::ServerError;
-    use cordis_core::integrity::{Blake3Hash, blake3_derive_key, blake3_keyed_hash};
+    use cordis_core::codec::{decode_hex_array, encode_hex_lower};
     use serde::{Deserialize, Serialize};
     use std::{collections::HashMap, fmt::Write};
 
@@ -950,14 +950,14 @@ pub mod cookie {
     }
     #[derive(Clone)]
     pub struct CookieSigner {
-        keys: Vec<Blake3Hash>,
+        keys: Vec<[u8; 32]>,
     }
     impl CookieSigner {
         pub fn new(secrets: &[&[u8]]) -> Res<Self> {
             let keys: Vec<_> = secrets
                 .iter()
                 .filter(|s| !s.is_empty())
-                .map(|s| blake3_derive_key("cordis-server cookie-signer v1", s))
+                .map(|s| blake3::derive_key("cordis-server cookie-signer v1", s))
                 .collect();
             if keys.is_empty() {
                 return Err(ServerError::internal("empty cookie secret"));
@@ -967,15 +967,15 @@ pub mod cookie {
         pub fn sign(&self, v: &str) -> String {
             format!(
                 "{v}.{}",
-                blake3_keyed_hash(self.keys[0].as_bytes(), v.as_bytes()).to_hex()
+                encode_hex_lower(blake3::keyed_hash(&self.keys[0], v.as_bytes()).as_bytes())
             )
         }
         pub fn unsign<'a>(&self, signed: &'a str) -> Option<&'a str> {
             let (val, hex) = signed.rsplit_once('.')?;
-            let exp = Blake3Hash::from_hex(hex).ok()?;
+            let exp = blake3::Hash::from(decode_hex_array::<32>(hex).ok()?);
             self.keys
                 .iter()
-                .any(|k| blake3_keyed_hash(k.as_bytes(), val.as_bytes()) == exp)
+                .any(|k| blake3::keyed_hash(k, val.as_bytes()) == exp)
                 .then_some(val)
         }
     }

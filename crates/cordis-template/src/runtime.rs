@@ -5,12 +5,12 @@ use std::path::{Component as PathComp, Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use cordis_core::codec::encode_postcard;
-use cordis_core::integrity::{
-    Blake3Hash, Blake3Hasher, IntegrityError, IntegrityLedger, MlDsa65Keypair, MlDsa65PublicKey,
-    MlDsa65Signature,
-};
 use cordis_core::lock;
 use cordis_core::{CallableService, Component, Context, CoreError, EffectOutput, Scoped, Service};
+use cordis_integrity::{
+    Blake3Hash, Blake3Hasher, IntegrityError, IntegrityLedger, MlDsa65Keypair, MlDsa65PublicKey,
+    MlDsa65Signature, TrustStore, sign_digest,
+};
 use cordis_ssr::{Html, RenderOptions};
 use serde::{Deserialize, Serialize};
 
@@ -99,9 +99,7 @@ impl SignedTemplateBundle {
         tpl: &CompiledTemplate,
         kp: &MlDsa65Keypair,
     ) -> Result<Self, TemplateError> {
-        Self::sign_with(path.into(), tpl, kp, |k, d| {
-            k.secret_key().sign(d.as_bytes(), TEMPLATE_BUNDLE_CONTEXT)
-        })
+        Self::sign_with(path.into(), tpl, kp, false)
     }
 
     pub fn compute_digest(ver: u16, key_id: &Blake3Hash, path: &str, payload: &[u8]) -> Blake3Hash {
@@ -119,16 +117,13 @@ impl SignedTemplateBundle {
         tpl: &CompiledTemplate,
         kp: &MlDsa65Keypair,
     ) -> Result<Self, TemplateError> {
-        Self::sign_with(path.into(), tpl, kp, |k, d| {
-            k.secret_key()
-                .sign_deterministic(d.as_bytes(), TEMPLATE_BUNDLE_CONTEXT)
-        })
+        Self::sign_with(path.into(), tpl, kp, true)
     }
     fn sign_with(
         path: String,
         tpl: &CompiledTemplate,
         kp: &MlDsa65Keypair,
-        f: impl FnOnce(&MlDsa65Keypair, &Blake3Hash) -> Result<MlDsa65Signature, IntegrityError>,
+        det: bool,
     ) -> Result<Self, TemplateError> {
         let (key_id, payload) = (kp.public_key().key_id(), tpl.to_postcard()?);
         let digest = Self::compute_digest(TEMPLATE_BUNDLE_VERSION, &key_id, &path, &payload);
@@ -138,7 +133,7 @@ impl SignedTemplateBundle {
             path,
             payload,
             digest,
-            signature: f(kp, &digest)?,
+            signature: sign_digest(kp.secret_key(), &digest, TEMPLATE_BUNDLE_CONTEXT, det)?,
         })
     }
     pub fn verify(&self, pk: &MlDsa65PublicKey) -> Result<CompiledTemplate, TemplateError> {
@@ -202,125 +197,60 @@ impl SignedTemplateBundle {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct TrustStoreWire {
-    keys: Vec<MlDsa65PublicKey>,
-    revoked: Vec<Blake3Hash>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct TemplateTrustStore {
-    keys: HashMap<Blake3Hash, MlDsa65PublicKey>,
-    revoked: HashSet<Blake3Hash>,
+    inner: TrustStore,
 }
 impl TemplateTrustStore {
     pub fn new() -> Self {
         Self::default()
     }
+    pub fn as_inner(&self) -> &TrustStore {
+        &self.inner
+    }
     pub fn insert(&mut self, pk: MlDsa65PublicKey) -> Result<Blake3Hash, TemplateError> {
-        let id = pk.key_id();
-        if self.revoked.contains(&id) {
-            return Err(TemplateError::Integrity(IntegrityError::InvalidKey(
-                format!("cannot insert revoked ML-DSA-65 key {id}"),
-            )));
-        }
-        self.keys.insert(id, pk);
-        Ok(id)
+        self.inner.insert(pk).map_err(TemplateError::Integrity)
     }
     pub fn with_key(mut self, pk: MlDsa65PublicKey) -> Result<Self, TemplateError> {
         self.insert(pk)?;
         Ok(self)
     }
     pub fn remove(&mut self, id: &Blake3Hash) -> Option<MlDsa65PublicKey> {
-        self.keys.remove(id)
+        self.inner.remove(id)
     }
     pub fn revoke(&mut self, id: Blake3Hash) -> bool {
-        self.keys.remove(&id);
-        self.revoked.insert(id)
+        self.inner.revoke(id)
     }
     pub fn clear_revocation(&mut self, id: &Blake3Hash) -> bool {
-        self.revoked.remove(id)
+        self.inner.clear_revocation(id)
     }
     pub fn clear_revocations(&mut self) {
-        self.revoked.clear();
+        self.inner.clear_revocations();
     }
     pub fn extend_from(&mut self, other: Self) {
-        for id in other.revoked {
-            self.keys.remove(&id);
-            self.revoked.insert(id);
-        }
-        for (id, pk) in other.keys {
-            if !self.revoked.contains(&id) {
-                self.keys.insert(id, pk);
-            }
-        }
+        self.inner.extend_from(other.inner);
     }
     pub fn get(&self, id: &Blake3Hash) -> Option<&MlDsa65PublicKey> {
-        (!self.revoked.contains(id))
-            .then(|| self.keys.get(id))
-            .flatten()
+        self.inner.get(id)
     }
     pub fn contains(&self, id: &Blake3Hash) -> bool {
-        !self.revoked.contains(id) && self.keys.contains_key(id)
+        self.inner.contains(id)
     }
     pub fn is_revoked(&self, id: &Blake3Hash) -> bool {
-        self.revoked.contains(id)
+        self.inner.is_revoked(id)
     }
     pub fn len(&self) -> usize {
-        self.keys.len()
+        self.inner.len()
     }
     pub fn is_empty(&self) -> bool {
-        self.keys.is_empty()
+        self.inner.is_empty()
     }
     pub fn revoked_len(&self) -> usize {
-        self.revoked.len()
+        self.inner.revoked_len()
     }
     pub fn digest(&self) -> Blake3Hash {
-        let (mut a, mut r): (Vec<_>, Vec<_>) = (
-            self.keys.keys().copied().collect(),
-            self.revoked.iter().copied().collect(),
-        );
-        a.sort_unstable();
-        r.sort_unstable();
-        let mut h = Blake3Hasher::new();
-        h.update(b"cordis-template-trust-store-v1\0")
-            .update(&(a.len() as u64).to_le_bytes());
-        for id in a {
-            h.update(id.as_bytes());
-        }
-        h.update(&(r.len() as u64).to_le_bytes());
-        for id in r {
-            h.update(id.as_bytes());
-        }
-        h.finalize()
-    }
-}
-impl Serialize for TemplateTrustStore {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let mut pairs: Vec<_> = self.keys.iter().map(|(&id, pk)| (id, pk)).collect();
-        pairs.sort_unstable_by_key(|(id, _)| *id);
-        let mut revoked: Vec<_> = self.revoked.iter().copied().collect();
-        revoked.sort_unstable();
-        TrustStoreWire {
-            keys: pairs.into_iter().map(|(_, pk)| pk.clone()).collect(),
-            revoked,
-        }
-        .serialize(s)
-    }
-}
-impl<'de> Deserialize<'de> for TemplateTrustStore {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let wire = TrustStoreWire::deserialize(d)?;
-        let revoked: HashSet<_> = wire.revoked.into_iter().collect();
-        let keys = wire
-            .keys
-            .into_iter()
-            .filter_map(|pk| {
-                let id = pk.key_id();
-                (!revoked.contains(&id)).then_some((id, pk))
-            })
-            .collect();
-        Ok(Self { keys, revoked })
+        self.inner.digest(b"cordis-template-trust-store-v1\0")
     }
 }
 

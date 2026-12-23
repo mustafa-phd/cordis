@@ -4,10 +4,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use cordis_core::integrity::Blake3Hash;
 use cordis_core::lock::lock;
 use cordis_core::{Component, Context, FiberSnapshot};
 use cordis_fs::{Fs, PathInput, WatchFilter, WatchOptions, Watcher};
+use cordis_integrity::Blake3Hash;
 use cordis_package_wasm::{WasmPluginLoader, WasmPluginManifest, WasmPluginObserver};
 use futures_util::future::join_all;
 use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc};

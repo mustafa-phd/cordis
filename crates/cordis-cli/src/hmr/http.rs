@@ -2,7 +2,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use cordis_core::encode_hex_lower;
-use cordis_core::integrity::{Blake3Hash, blake3_hash};
+use cordis_integrity::{Blake3Hash, blake3_hash};
 use cordis_server::cookie::{CookieOptions, SameSite, format_set_cookie};
 use cordis_server::sse::SseEvent;
 use futures_util::stream;

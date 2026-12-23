@@ -1,4 +1,4 @@
-use cordis_core::integrity::*;
+use cordis_integrity::*;
 use serde::Serialize;
 
 #[test]
@@ -223,7 +223,7 @@ fn blake3_hash_postcard_matches_allocvec_across_payload_shapes() {
     };
 
     mod erased_check {
-        use cordis_core::integrity::*;
+        use cordis_integrity::*;
         use serde::Serialize;
         pub trait Checkable {
             fn assert_matches_allocvec(&self);
@@ -384,7 +384,7 @@ fn blake3_hash_equality_and_constant_time_eq_32_edge_cases() {
     let identical = Blake3Hash::from_bytes(*base.as_bytes());
     assert_eq!(base, identical);
     assert!(constant_time_eq_32(base.as_bytes(), identical.as_bytes()));
-    assert!(cordis_core::constant_time_eq_32(
+    assert!(cordis_integrity::constant_time_eq_32(
         base.as_bytes(),
         identical.as_bytes()
     ));
@@ -701,4 +701,305 @@ fn ml_dsa_65_malformed_keys_and_corrupted_postcard_deserialization_fail() {
         IntegrityLedger::from_postcard_verified(truncated),
         Err(IntegrityError::Serialization(_))
     ));
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn ml_kem_768_key_agreement_and_mac_verification() {
+    // Deterministic seed path (also exercises wasm32-compatible API)
+    let det_rx = MlKem768Receiver::from_seed([0x11u8; 32], [0x22u8; 32]);
+    let (det_ct, det_sender) = offer_with_seed(det_rx.public(), [0x33u8; 32]).expect("offer");
+    assert_eq!(det_ct.len(), ML_KEM_768_CT_LEN);
+    let det_recv = det_rx.accept(&det_ct).expect("accept");
+    let det_tag = det_sender.tag(b"deterministic-hello");
+    assert!(det_recv.check(b"deterministic-hello", &det_tag));
+    assert!(!det_recv.check(b"deterministic-hullo", &det_tag));
+
+    // Fresh randomized key agreement on native targets
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let receiver = Receiver::generate().expect("generate ML-KEM-768 receiver");
+        assert_eq!(receiver.public().len(), ML_KEM_768_EK_LEN);
+        let (ct, sender) = offer(receiver.public()).expect("encapsulate");
+        let received = receiver.accept(&ct).expect("decapsulate");
+
+        let msg = b"post-quantum authenticated payload";
+        let tag = sender.tag(msg);
+        assert!(received.check(msg, &tag));
+        assert!(!received.check(b"tampered payload", &tag));
+
+        let mut bad_tag = tag;
+        bad_tag[0] ^= 0x01;
+        assert!(!received.check(msg, &bad_tag));
+
+        // Truncated ciphertext is rejected
+        assert!(matches!(
+            receiver.accept(&ct[1..]),
+            Err(IntegrityError::InvalidLength { .. })
+        ));
+
+        // Implicit rejection: flipping a ciphertext byte derives an unrelated session key
+        let mut flipped_ct = ct.clone();
+        flipped_ct[0] ^= 0x80;
+        let wrong_session = receiver.accept(&flipped_ct).expect("implicit rejection");
+        assert!(!wrong_session.check(msg, &tag));
+
+        // Invalid public key length rejected
+        assert!(matches!(
+            offer(&receiver.public()[1..]),
+            Err(IntegrityError::InvalidLength { .. })
+        ));
+    }
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn trust_store_revocation_canonical_serde_and_multiformat_decoding() {
+    let kp1 = MlDsa65Keypair::from_seed(&[0x41u8; 32]);
+    let kp2 = MlDsa65Keypair::from_seed(&[0x42u8; 32]);
+    let kp3 = MlDsa65Keypair::from_seed(&[0x43u8; 32]);
+    let id1 = kp1.public_key().key_id();
+    let id2 = kp2.public_key().key_id();
+    let id3 = kp3.public_key().key_id();
+
+    // Canonical serialization & digest are insertion-order independent
+    let mut s_ab = TrustStore::new();
+    s_ab.insert(kp1.public_key().clone()).unwrap();
+    s_ab.insert(kp2.public_key().clone()).unwrap();
+    let mut s_ba = TrustStore::new();
+    s_ba.insert(kp2.public_key().clone()).unwrap();
+    s_ba.insert(kp1.public_key().clone()).unwrap();
+    assert_eq!(s_ab.to_postcard().unwrap(), s_ba.to_postcard().unwrap());
+    assert_eq!(s_ab.digest(b"domain-a\0"), s_ba.digest(b"domain-a\0"));
+    assert_ne!(s_ab.digest(b"domain-a\0"), s_ab.digest(b"domain-b\0"));
+
+    // Revocation removes active key, blocks re-insertion, and survives postcard round-trip
+    assert!(s_ab.revoke(id1));
+    assert!(s_ab.is_revoked(&id1));
+    assert!(!s_ab.contains(&id1));
+    assert!(s_ab.get(&id1).is_none());
+    assert!(matches!(
+        s_ab.insert(kp1.public_key().clone()),
+        Err(IntegrityError::InvalidKey(_))
+    ));
+
+    let encoded = s_ab.to_postcard().unwrap();
+    let decoded = TrustStore::from_postcard(&encoded).expect("decode full trust store");
+    assert_eq!(decoded, s_ab);
+    assert!(decoded.is_revoked(&id1));
+    assert!(decoded.contains(&id2));
+
+    // extend_from: revocation in either store takes precedence
+    let mut other = TrustStore::new();
+    other.insert(kp1.public_key().clone()).unwrap();
+    other.insert(kp3.public_key().clone()).unwrap();
+    other.revoke(id2);
+    s_ab.extend_from(other);
+    assert!(s_ab.is_revoked(&id1));
+    assert!(s_ab.is_revoked(&id2));
+    assert!(s_ab.contains(&id3));
+
+    // Multi-format decoding: single postcard public key, legacy key-only bundle, raw key bytes
+    let single_pk_postcard = cordis_core::encode_postcard(kp3.public_key()).unwrap();
+    let from_single = TrustStore::from_postcard(&single_pk_postcard).expect("single pk");
+    assert!(from_single.contains(&id3));
+
+    #[derive(serde::Serialize)]
+    struct LegacyKeysOnly {
+        keys: Vec<MlDsa65PublicKey>,
+    }
+    let legacy_bytes = cordis_core::encode_postcard(&LegacyKeysOnly {
+        keys: vec![kp1.public_key().clone(), kp2.public_key().clone()],
+    })
+    .unwrap();
+    let from_legacy = TrustStore::from_postcard(&legacy_bytes).expect("legacy bundle");
+    assert!(from_legacy.contains(&id1));
+    assert!(from_legacy.contains(&id2));
+    assert_eq!(from_legacy.revoked_len(), 0);
+
+    let raw_pk = kp3.public_key().to_bytes();
+    let from_raw = TrustStore::from_postcard(&raw_pk).expect("raw pk bytes");
+    assert!(from_raw.contains(&id3));
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn signed_envelope_wire_layout_and_revocation_rejection() {
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    struct SampleBody {
+        name: String,
+        digest: Blake3Hash,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    struct FlatEquivalent {
+        version: u16,
+        key_id: Blake3Hash,
+        name: String,
+        digest: Blake3Hash,
+        signature: MlDsa65Signature,
+    }
+
+    let kp = MlDsa65Keypair::from_seed(&[0x51u8; 32]);
+    let ctx = b"cordis:test:envelope:v1";
+    let digest_fn = |ver: u16, kid: &Blake3Hash, body: &SampleBody| {
+        let mut h = Blake3Hasher::new();
+        h.update(&ver.to_le_bytes())
+            .update(kid.as_bytes())
+            .update_len_prefixed(body.name.as_bytes())
+            .update(body.digest.as_bytes());
+        h.finalize()
+    };
+
+    let body = SampleBody {
+        name: "artifact.wasm".into(),
+        digest: blake3_hash(b"payload"),
+    };
+    let env = SignedEnvelope::sign_deterministic(kp.secret_key(), 1, body.clone(), ctx, digest_fn)
+        .expect("sign envelope");
+    let wire = env.to_postcard().expect("encode envelope");
+
+    // Exact positional postcard wire layout matches a flat struct with zero framing bytes
+    let flat = FlatEquivalent {
+        version: env.version,
+        key_id: env.key_id,
+        name: body.name,
+        digest: body.digest,
+        signature: env.signature.clone(),
+    };
+    assert_eq!(wire, cordis_core::encode_postcard(&flat).unwrap());
+
+    // Round-trip & trailing byte / version mismatch rejection
+    let decoded: SignedEnvelope<SampleBody> =
+        SignedEnvelope::from_postcard(&wire, 1, "sample").expect("decode");
+    assert_eq!(decoded, env);
+    let mut with_trailing = wire.clone();
+    with_trailing.push(0x00);
+    assert!(matches!(
+        SignedEnvelope::<SampleBody>::from_postcard(&with_trailing, 1, "sample"),
+        Err(IntegrityError::Serialization(_))
+    ));
+    assert!(matches!(
+        SignedEnvelope::<SampleBody>::from_postcard(&wire, 2, "sample"),
+        Err(IntegrityError::Serialization(_))
+    ));
+
+    // TrustStore verification and revoked-key rejection
+    let mut store = TrustStore::new();
+    let kid = store.insert(kp.public_key().clone()).unwrap();
+    decoded
+        .verify_with_trust_store(&store, 1, ctx, digest_fn)
+        .expect("trusted key verifies");
+    store.revoke(kid);
+    assert_eq!(
+        decoded.verify_with_trust_store(&store, 1, ctx, digest_fn),
+        Err(IntegrityError::RevokedKey(kid))
+    );
+
+    assert_eq!(
+        sidecar_path_for(std::path::Path::new("dir/app.wasm"), "sig"),
+        std::path::PathBuf::from("dir/app.wasm.sig")
+    );
+}
+
+#[cfg(all(feature = "pqc", feature = "ledger", not(target_arch = "wasm32")))]
+#[test]
+fn durable_ledger_on_disk_persistence_restart_tamper_forged_and_truncation_checks() {
+    let kp = MlDsa65Keypair::from_seed(&[0x61u8; 32]);
+    let stranger = MlDsa65Keypair::from_seed(&[0x62u8; 32]);
+
+    // 1. In-memory mode: detects entry tamper, removal, and forged checkpoint
+    let mut mem = DurableLedger::in_memory(kp.clone(), 3).expect("in-memory ledger");
+    for i in 0..5u64 {
+        mem.append("event.mem", blake3_hash(&i.to_le_bytes()))
+            .expect("append");
+    }
+    mem.checkpoint().expect("final checkpoint");
+    let tip = mem.tip();
+    assert_eq!(tip.height, 5);
+    assert_eq!(tip.signed_height, 5);
+    assert_eq!(verify_frames(mem.frames(), kp.public_key()), Ok(tip));
+
+    let mut tampered = mem.frames().to_vec();
+    if let LedgerFrame::Entry(ref mut e) = tampered[1] {
+        e.kind = "event.tampered".into();
+    }
+    assert!(matches!(
+        verify_frames(&tampered, kp.public_key()),
+        Err(IntegrityError::EntryHashMismatch { index: 1, .. })
+    ));
+
+    let mut removed = mem.frames().to_vec();
+    removed.remove(1);
+    assert!(matches!(
+        verify_frames(&removed, kp.public_key()),
+        Err(IntegrityError::SequenceMismatch { index: 1, .. })
+    ));
+
+    assert!(matches!(
+        verify_frames(mem.frames(), stranger.public_key()),
+        Err(IntegrityError::ForgedCheckpoint { .. })
+    ));
+
+    // 2. On-disk mode: persists frames with sync_data(), continues across restarts,
+    //    and fails closed on truncation or tampering.
+    let path = std::env::temp_dir().join(format!(
+        "cordis-durable-ledger-{}-{}.bin",
+        std::process::id(),
+        blake3_hash(b"durable-test").to_hex()
+    ));
+    let _ = std::fs::remove_file(&path);
+
+    let first_tip = {
+        let mut disk = DurableLedger::open(&path, kp.clone(), 2).expect("open new ledger");
+        disk.append("boot", blake3_hash(b"boot-1")).unwrap();
+        disk.append("load", blake3_hash(b"wasm-1")).unwrap();
+        disk.append("ready", blake3_hash(b"ready-1")).unwrap();
+        disk.checkpoint().unwrap();
+        disk.tip()
+    };
+    assert_eq!(first_tip.height, 3);
+    assert_eq!(first_tip.signed_height, 3);
+
+    // Re-open with same key continues chain seamlessly
+    let second_tip = {
+        let mut disk = DurableLedger::open(&path, kp.clone(), 2).expect("reopen ledger");
+        assert_eq!(disk.tip(), first_tip);
+        disk.append("reload", blake3_hash(b"wasm-2")).unwrap();
+        disk.checkpoint().unwrap();
+        disk.tip()
+    };
+    assert_eq!(second_tip.height, 4);
+    assert_eq!(second_tip.signed_height, 4);
+
+    let raw = std::fs::read(&path).expect("read ledger file");
+    let frames = decode_frames(&raw).expect("decode frames");
+    assert_eq!(verify_frames(&frames, kp.public_key()), Ok(second_tip));
+
+    // Wrong key fails closed on open
+    assert!(matches!(
+        DurableLedger::open(&path, stranger.clone(), 2),
+        Err(IntegrityError::ForgedCheckpoint { .. })
+    ));
+
+    // Truncated file fails closed on decode and open
+    let mut truncated = raw.clone();
+    truncated.pop();
+    assert!(matches!(
+        decode_frames(&truncated),
+        Err(IntegrityError::Truncated { .. })
+    ));
+    std::fs::write(&path, &truncated).expect("write truncated ledger");
+    assert!(matches!(
+        DurableLedger::open(&path, kp.clone(), 2),
+        Err(IntegrityError::Truncated { .. })
+    ));
+
+    // Corrupting an entry payload byte fails closed on open
+    let mut corrupted = raw;
+    let mid = corrupted.len() / 4;
+    corrupted[mid] ^= 0xff;
+    std::fs::write(&path, &corrupted).expect("write corrupted ledger");
+    assert!(DurableLedger::open(&path, kp, 2).is_err());
+
+    let _ = std::fs::remove_file(&path);
 }

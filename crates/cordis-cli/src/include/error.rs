@@ -1,8 +1,8 @@
 use std::fmt;
 
-use cordis_core::integrity::IntegrityError;
 use cordis_core::{AggregateError, CoreError};
 use cordis_fs::FsError;
+use cordis_integrity::IntegrityError;
 use cordis_spec::PathSegment;
 use serde::{Deserialize, Serialize};
 

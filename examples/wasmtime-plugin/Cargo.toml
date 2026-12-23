@@ -12,6 +12,7 @@ description = "Minimal Wasmtime Component Model plugin host example using cordis
 
 [dependencies]
 cordis-core = { path = "../../crates/cordis-core" }
+cordis-integrity = { path = "../../crates/cordis-integrity", features = ["pqc"] }
 cordis-package-wasm = { path = "../../crates/cordis-package-wasm" }
 postcard = { version = "1.2.0", features = ["alloc"] }
 serde = { version = "1.0.230", features = ["derive"] }

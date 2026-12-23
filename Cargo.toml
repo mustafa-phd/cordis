@@ -37,6 +37,7 @@ blake3 = { version = "1.8.9", default-features = false }
 brotli = { version = "9", default-features = false, features = ["std"] }
 bytes = "1"
 cordis-package-sdk = { path = "examples/cordis-package-sdk", default-features = false }
+fips203 = { version = "0.5.0", default-features = false, features = ["ml-kem-768"] }
 fips204 = { version = "0.5.2", default-features = false, features = ["ml-dsa-65"] }
 flate2 = "1.1"
 futures-util = "0.3.34"

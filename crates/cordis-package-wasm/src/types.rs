@@ -162,7 +162,7 @@ pub mod abi {
 
 pub mod error {
     use cordis_core::CoreError;
-    use cordis_core::integrity::Blake3Hash;
+    use cordis_integrity::Blake3Hash;
     use std::fmt;
     use std::path::PathBuf;
 

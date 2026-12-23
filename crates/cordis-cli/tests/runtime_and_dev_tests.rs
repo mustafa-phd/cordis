@@ -15,7 +15,7 @@ use cordis_cli::cli::DevOptions;
 use cordis_cli::config::{BuildRunOptions, EnvLoadOptions, WorkerConfig};
 use cordis_cli::hmr::{HMR_CLIENT_ROUTE, WasmHmr};
 use cordis_cli::worker::{NativeRuntime, build_logger};
-use cordis_core::integrity::MlDsa65Keypair;
+use cordis_integrity::MlDsa65Keypair;
 use cordis_logger::{LogValue, OutputFormat};
 use cordis_package_wasm::{WasmPluginManifest, WasmSignatureEnvelope, WasmTrustPolicy};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
