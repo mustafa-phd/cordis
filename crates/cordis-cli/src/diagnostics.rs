@@ -845,9 +845,9 @@ pub mod integrity {
     use crate::config::{find_wasm_sidecar_manifest, load_wasm_manifest_file, validate_secret_key_permissions};
     use crate::diagnostics::export_config_json_schema;
     pub use crate::diagnostics::load_trust_store_from_paths;
-    pub(crate) use crate::io::write_file_atomic;
     use crate::io::{
-      MAX_KEY_FILE_BYTES, MAX_LEDGER_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_WASM_FILE_BYTES, ensure_parent, read_bounded_bytes, read_bounded_bytes_async, write_file_atomic_with_mode,
+      MAX_KEY_FILE_BYTES, MAX_LEDGER_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_WASM_FILE_BYTES, ensure_parent, read_bounded_bytes, read_bounded_bytes_async, write_file_atomic,
+      write_file_atomic_with_mode,
     };
 
     const SECRET_KEY_FILE_VERSION: u16 = 1;

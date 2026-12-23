@@ -223,7 +223,7 @@ fn ssr_bridge_render_head_elements_sanitizes_style_and_link_href() {
 }
 
 #[cfg(feature = "timer")]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn timer_bridge_enforces_named_owner_isolation_quotas_and_delay_bounds() {
   use std::time::Duration;
 
@@ -388,6 +388,7 @@ async fn timer_bridge_enforces_named_owner_isolation_quotas_and_delay_bounds() {
   tokio::pin!(tick_fired);
   tick_fired.as_mut().enable();
   svc.call_with_context(&plugin_a, "schedule_named", oneshot_req).await.expect("schedule oneshot after cancel");
+  tokio::time::advance(Duration::from_millis(10)).await;
   tokio::time::timeout(Duration::from_secs(2), tick_fired).await.expect("oneshot timer must emit WasmEvent");
   let drained = tokio::time::timeout(Duration::from_secs(2), async {
     loop {
@@ -1218,7 +1219,7 @@ async fn ssr_bridge_reload_clears_disposed_slot_provider_without_shadowing() {
 }
 
 #[cfg(feature = "timer")]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn timer_bridge_disposal_and_paused_named_timeout_cleanup_deterministic() {
   use std::sync::atomic::{AtomicUsize, Ordering};
   use std::time::Duration;
@@ -1294,6 +1295,7 @@ async fn timer_bridge_disposal_and_paused_named_timeout_cleanup_deterministic() 
     .call_with_context(&WasmRpcCallerContext::host(), "schedule", encode_postcard(&ScheduleTimerRequest { delay_ms: 45, repeat: false, event_name: "app/sentinel".into(), payload: vec![] }).unwrap())
     .await
     .expect("schedule sentinel timer");
+  tokio::time::advance(Duration::from_millis(45)).await;
   tokio::time::timeout(Duration::from_secs(2), sentinel1).await.expect("sentinel timer must fire");
   assert_eq!(fired.load(Ordering::SeqCst), 0, "disposed plugin timers must not emit zombie events");
   let list_after_dispose: ListNamedTimersResponse = decode_postcard(&svc.call_with_context(&WasmRpcCallerContext::host(), "list_named", vec![]).await.unwrap()).unwrap();
@@ -1357,6 +1359,7 @@ async fn timer_bridge_disposal_and_paused_named_timeout_cleanup_deterministic() 
     .call_with_context(&WasmRpcCallerContext::host(), "schedule", encode_postcard(&ScheduleTimerRequest { delay_ms: 55, repeat: false, event_name: "app/sentinel".into(), payload: vec![] }).unwrap())
     .await
     .expect("schedule paused-timeout sentinel");
+  tokio::time::advance(Duration::from_millis(55)).await;
   tokio::time::timeout(Duration::from_secs(2), sentinel2).await.expect("paused-timeout sentinel must fire");
   let removed = tokio::time::timeout(Duration::from_secs(2), async {
     loop {
@@ -1445,7 +1448,7 @@ async fn http_bridge_buffered_request_fails_fast_at_max_payload_bytes() {
 }
 
 #[cfg(feature = "timer")]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn timer_bridge_repeated_fire_cancel_replace_cycles_and_fiber_disposal() {
   use std::time::Duration;
 
@@ -1518,8 +1521,8 @@ async fn timer_bridge_repeated_fire_cancel_replace_cycles_and_fiber_disposal() {
     .call_with_context(&plugin, "schedule", encode_postcard(&ScheduleTimerRequest { delay_ms: 5, repeat: false, event_name: "app/tick".into(), payload: vec![] }).unwrap())
     .await
     .expect("short timeout");
+  tokio::time::advance(Duration::from_millis(5)).await;
   tokio::time::timeout(Duration::from_secs(2), fired).await.expect("short timeout must fire");
-  tokio::task::yield_now().await;
 
   // Quota = 2 is completely free: schedule two active timers, then dispose fiber.
   svc

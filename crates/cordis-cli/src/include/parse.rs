@@ -249,7 +249,7 @@ pub fn parse_yaml(content: &str) -> ParsedDocument {
   ParsedDocument { value: root.unwrap_or(ConfigValue::Null), errors, root_pos }
 }
 
-pub(crate) fn parse_top_level_array(filename: &str, content: &str) -> Result<Vec<ConfigValue>, Vec<YamlError>> {
+pub(super) fn parse_top_level_array(filename: &str, content: &str) -> Result<Vec<ConfigValue>, Vec<YamlError>> {
   let mut doc = parse_yaml(content);
   let fname = (!filename.is_empty()).then(|| filename.to_owned());
   if !doc.errors.is_empty() {
@@ -271,41 +271,30 @@ pub(crate) fn parse_top_level_array(filename: &str, content: &str) -> Result<Vec
 
 pub fn dump_yaml(value: &ConfigValue) -> Result<String, YamlError> {
   let mut out = String::new();
-  emit_value(value, 0, 0, &mut out)?;
+  emit_yaml(value, 0, false, 0, &mut out)?;
   if !out.ends_with('\n') {
     out.push('\n');
   }
   Ok(out)
 }
 
-fn needs_quoting(s: &str) -> bool {
-  s.is_empty()
+fn emit_yaml_str(s: &str, out: &mut String) {
+  let needs_quote = s.is_empty()
     || s.starts_with(' ')
     || s.ends_with([' ', ':'])
     || s.contains(": ")
     || s.contains(" #")
     || s.bytes().any(|b| b < 0x20)
     || !matches!(resolve_core_scalar(s), ConfigValue::String(_))
-    || b"!&*?:-[]{},#|>'\"%@`".contains(&s.as_bytes()[0])
-}
-
-fn emit_str(s: &str, out: &mut String) {
-  if !needs_quoting(s) {
+    || b"!&*?:-[]{},#|>'\"%@`".contains(&s.as_bytes()[0]);
+  if !needs_quote {
     out.push_str(s);
   } else if let Ok(quoted) = serde_json::to_string(s) {
     out.push_str(&quoted);
   }
 }
 
-fn is_inline(v: &ConfigValue) -> bool {
-  match v {
-    ConfigValue::Array(a) => a.is_empty(),
-    ConfigValue::Object(o) => o.is_empty(),
-    _ => true,
-  }
-}
-
-fn emit_value(val: &ConfigValue, indent: usize, depth: usize, out: &mut String) -> Result<(), YamlError> {
+fn emit_yaml(val: &ConfigValue, indent: usize, first_inline: bool, depth: usize, out: &mut String) -> Result<(), YamlError> {
   if depth > MAX_EVAL_DEPTH {
     return Err(YamlError::new(format!("YAML nesting depth limit exceeded (max {MAX_EVAL_DEPTH})"), 1, 1));
   }
@@ -324,7 +313,7 @@ fn emit_value(val: &ConfigValue, indent: usize, depth: usize, out: &mut String) 
         out.push_str(".0");
       }
     }
-    ConfigValue::String(s) => emit_str(s, out),
+    ConfigValue::String(s) => emit_yaml_str(s, out),
     ConfigValue::Array(items) if items.is_empty() => out.push_str("[]"),
     ConfigValue::Array(items) => {
       let pad = " ".repeat(indent);
@@ -333,43 +322,31 @@ fn emit_value(val: &ConfigValue, indent: usize, depth: usize, out: &mut String) 
           out.push('\n');
         }
         out.push_str(&pad);
-        match item {
-          ConfigValue::Object(obj) if !obj.is_empty() => {
-            out.push_str("- ");
-            emit_map(obj, indent + 2, true, depth + 1, out)?;
-          }
-          ConfigValue::Array(sub) if !sub.is_empty() => {
-            out.push_str("-\n");
-            emit_value(item, indent + 2, depth + 1, out)?;
-          }
-          _ => {
-            out.push_str("- ");
-            emit_value(item, indent + 2, depth + 1, out)?;
-          }
-        }
+        let inline_obj = matches!(item, ConfigValue::Object(o) if !o.is_empty());
+        out.push_str(if matches!(item, ConfigValue::Array(a) if !a.is_empty()) { "-\n" } else { "- " });
+        emit_yaml(item, indent + 2, inline_obj, depth + 1, out)?;
       }
     }
     ConfigValue::Object(obj) if obj.is_empty() => out.push_str("{}"),
-    ConfigValue::Object(obj) => emit_map(obj, indent, false, depth, out)?,
-  }
-  Ok(())
-}
-
-fn emit_map(obj: &ConfigObject, indent: usize, first_inline: bool, depth: usize, out: &mut String) -> Result<(), YamlError> {
-  if depth > MAX_EVAL_DEPTH {
-    return Err(YamlError::new(format!("YAML nesting depth limit exceeded (max {MAX_EVAL_DEPTH})"), 1, 1));
-  }
-  let pad = " ".repeat(indent);
-  for (idx, (k, v)) in obj.iter().enumerate() {
-    if idx > 0 {
-      out.push('\n');
+    ConfigValue::Object(obj) => {
+      let pad = " ".repeat(indent);
+      for (idx, (k, v)) in obj.iter().enumerate() {
+        if idx > 0 {
+          out.push('\n');
+        }
+        if idx > 0 || !first_inline {
+          out.push_str(&pad);
+        }
+        emit_yaml_str(k, out);
+        let inline = match v {
+          ConfigValue::Array(a) => a.is_empty(),
+          ConfigValue::Object(o) => o.is_empty(),
+          _ => true,
+        };
+        out.push_str(if inline { ": " } else { ":\n" });
+        emit_yaml(v, indent + 2, false, depth + 1, out)?;
+      }
     }
-    if idx > 0 || !first_inline {
-      out.push_str(&pad);
-    }
-    emit_str(k, out);
-    out.push_str(if is_inline(v) { ": " } else { ":\n" });
-    emit_value(v, indent + 2, depth + 1, out)?;
   }
   Ok(())
 }
@@ -676,7 +653,7 @@ pub fn interpolate_env_with<E: EnvLookup>(v: &ConfigValue, env: &E, base: &[Path
   InterpolateEnvResponse { value, issues }
 }
 
-pub(crate) fn interpolate_env_items<E: EnvLookup>(items: &[ConfigValue], env: &E, base: &[PathSegment]) -> (Vec<ConfigValue>, Vec<InterpolationIssue>) {
+pub(super) fn interpolate_env_items<E: EnvLookup>(items: &[ConfigValue], env: &E, base: &[PathSegment]) -> (Vec<ConfigValue>, Vec<InterpolationIssue>) {
   let (mut path, mut issues) = (base.to_vec(), Vec::new());
   let mut out = Vec::with_capacity(items.len());
   for (idx, item) in items.iter().enumerate() {
