@@ -4,9 +4,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use cordis_cli::config::{DaemonConfig, EXIT_CODE_FATAL, EXIT_CODE_RELOAD, SignalKind};
 use cordis_cli::ipc::async_io::{read_frame, write_frame};
-use cordis_cli::ipc::{DEFAULT_MAX_FRAME_SIZE, FRAME_HEADER_LEN, HeartbeatPayload, IpcError, IpcMessage, decode_frame, encode_frame};
+use cordis_cli::ipc::{DEFAULT_MAX_FRAME_SIZE, ExitDecision, FRAME_HEADER_LEN, HeartbeatPayload, IpcError, IpcMessage, SupervisorPolicy, WorkerExitStatus, decode_frame, encode_frame};
 use cordis_cli::scaffold::{BuiltinTemplate, CreateArgs, ScaffoldOptions, run_scaffold_with_args};
+#[cfg(unix)]
+use cordis_cli::supervisor::{bind_unix_listener, create_private_socket_dir};
 use cordis_cli::{KeygenOptions, load_secret_key, run_keygen};
 
 struct TempDir(PathBuf);
@@ -151,4 +154,141 @@ fn rust_app_template_has_no_inline_cfg_test_and_scaffolds_tests_file() {
   assert!(disk_tests.contains("\"my-demo-app\""));
   assert!(!disk_tests.contains("{{crate_name}}"));
   assert!(!disk_tests.contains("{{project_name}}"));
+}
+
+#[test]
+fn supervisor_policy_evaluate_exit_transitions_and_backoff_boundaries() {
+  let base_cfg = DaemonConfig {
+    enabled: true,
+    auto_restart: true,
+    max_restarts: 3,
+    crash_window_ms: 10_000,
+    stability_threshold_ms: 5_000,
+    restart_delay_ms: 100,
+    max_restart_delay_ms: 250,
+    backoff_multiplier: 2.0,
+    ..DaemonConfig::default()
+  };
+
+  let mut policy = SupervisorPolicy::new(base_cfg.clone());
+
+  // 1. !started stops immediately.
+  let d = policy.evaluate_exit(WorkerExitStatus { code: Some(1), signal: None, started: false, uptime_ms: None, exiting: false, heartbeat_timed_out: false }, 1_000);
+  assert!(matches!(d, ExitDecision::Stop { exit_code: 1, ref reason } if reason.contains("before sending Start")), "got: {d:?}");
+
+  // 2. exiting stops immediately.
+  let d = policy.evaluate_exit(WorkerExitStatus { code: Some(0), signal: None, started: true, uptime_ms: Some(100), exiting: true, heartbeat_timed_out: false }, 1_000);
+  assert!(matches!(d, ExitDecision::Stop { exit_code: 0, ref reason } if reason.contains("graceful shutdown")), "got: {d:?}");
+
+  // 3. Clean exit code 0 stops immediately.
+  let d = policy.evaluate_exit(WorkerExitStatus { code: Some(0), signal: None, started: true, uptime_ms: Some(100), exiting: false, heartbeat_timed_out: false }, 1_000);
+  assert!(matches!(d, ExitDecision::Stop { exit_code: 0, .. }), "got: {d:?}");
+
+  // 4. EXIT_CODE_FATAL stops immediately.
+  let d = policy.evaluate_exit(WorkerExitStatus { code: Some(EXIT_CODE_FATAL), signal: None, started: true, uptime_ms: Some(100), exiting: false, heartbeat_timed_out: false }, 1_000);
+  assert!(matches!(d, ExitDecision::Stop { exit_code: EXIT_CODE_FATAL, .. }), "got: {d:?}");
+
+  // 5. Signal terminations (including fatal crash signals) stop immediately without restart.
+  for sig in [SignalKind::SigTerm, SignalKind::SigAbrt, SignalKind::SigBus, SignalKind::SigFpe, SignalKind::SigIll, SignalKind::SigSegv, SignalKind::SigStop] {
+    let d = policy.evaluate_exit(WorkerExitStatus { code: None, signal: Some(sig), started: true, uptime_ms: Some(100), exiting: false, heartbeat_timed_out: false }, 1_000);
+    assert!(matches!(d, ExitDecision::Stop { exit_code, .. } if exit_code == sig.exit_code()), "signal {sig} should stop: {d:?}");
+  }
+
+  // 6. EXIT_CODE_RELOAD always restarts immediately without incrementing crash count.
+  let d = policy.evaluate_exit(WorkerExitStatus { code: Some(EXIT_CODE_RELOAD), signal: None, started: true, uptime_ms: Some(100), exiting: false, heartbeat_timed_out: false }, 1_000);
+  assert_eq!(d, ExitDecision::RestartImmediate);
+  assert_eq!(policy.crash_count(), 0);
+
+  // 7. Heartbeat-timeout SigKill restarts when auto_restart=true, stops when auto_restart=false.
+  let d = policy.evaluate_exit(WorkerExitStatus { code: None, signal: Some(SignalKind::SigKill), started: true, uptime_ms: Some(100), exiting: false, heartbeat_timed_out: true }, 1_000);
+  assert_eq!(d, ExitDecision::RestartAfter { delay_ms: 100 });
+  assert_eq!(policy.crash_count(), 1);
+
+  let mut no_auto = SupervisorPolicy::new(DaemonConfig { auto_restart: false, ..base_cfg.clone() });
+  let d_no_auto = no_auto.evaluate_exit(WorkerExitStatus { code: None, signal: Some(SignalKind::SigKill), started: true, uptime_ms: Some(100), exiting: false, heartbeat_timed_out: true }, 1_000);
+  assert!(matches!(d_no_auto, ExitDecision::Stop { exit_code, .. } if exit_code == SignalKind::SigKill.exit_code()), "got: {d_no_auto:?}");
+
+  // 8. Exponential backoff clamps to max_restart_delay_ms, then exceeds max_restarts with non-zero exit code.
+  let crash = WorkerExitStatus { code: Some(1), signal: None, started: true, uptime_ms: Some(100), exiting: false, heartbeat_timed_out: false };
+  assert_eq!(policy.evaluate_exit(crash, 1_500), ExitDecision::RestartAfter { delay_ms: 200 }); // 2nd crash: 100 * 2^1
+  assert_eq!(policy.evaluate_exit(crash, 2_000), ExitDecision::RestartAfter { delay_ms: 250 }); // 3rd crash: 100 * 2^2 = 400 -> clamped to 250
+  let limit_stop = policy.evaluate_exit(WorkerExitStatus { code: None, signal: None, started: true, uptime_ms: Some(100), exiting: false, heartbeat_timed_out: false }, 2_500);
+  assert!(matches!(limit_stop, ExitDecision::Stop { exit_code: 1, ref reason } if reason.contains("limit: 3")), "got: {limit_stop:?}");
+
+  // 9. stability_threshold_ms resets crash window.
+  let mut stable_policy = SupervisorPolicy::new(base_cfg.clone());
+  assert_eq!(stable_policy.evaluate_exit(crash, 1_000), ExitDecision::RestartAfter { delay_ms: 100 });
+  assert_eq!(stable_policy.evaluate_exit(crash, 2_000), ExitDecision::RestartAfter { delay_ms: 200 });
+  assert_eq!(stable_policy.crash_count(), 2);
+  let stable_crash = WorkerExitStatus { uptime_ms: Some(5_000), ..crash };
+  assert_eq!(stable_policy.evaluate_exit(stable_crash, 7_000), ExitDecision::RestartAfter { delay_ms: 100 });
+  assert_eq!(stable_policy.crash_count(), 1);
+
+  // 10. crash_window_ms expiry evicts old crashes.
+  let mut window_policy = SupervisorPolicy::new(base_cfg.clone());
+  assert_eq!(window_policy.evaluate_exit(crash, 1_000), ExitDecision::RestartAfter { delay_ms: 100 });
+  assert_eq!(window_policy.evaluate_exit(crash, 2_000), ExitDecision::RestartAfter { delay_ms: 200 });
+  // After > 10_000ms from 2_000, both previous crashes expire.
+  assert_eq!(window_policy.evaluate_exit(crash, 20_000), ExitDecision::RestartAfter { delay_ms: 100 });
+  assert_eq!(window_policy.crash_count(), 1);
+
+  // 11. Zero restart_delay_ms yields RestartImmediate.
+  let mut zero_delay = SupervisorPolicy::new(DaemonConfig { restart_delay_ms: 0, max_restart_delay_ms: 0, ..base_cfg });
+  assert_eq!(zero_delay.evaluate_exit(crash, 1_000), ExitDecision::RestartImmediate);
+}
+
+#[tokio::test]
+async fn ipc_sync_and_async_error_boundaries() {
+  let msg = IpcMessage::Heartbeat(HeartbeatPayload { timestamp_ms: 42 });
+  let frame = encode_frame(&msg, DEFAULT_MAX_FRAME_SIZE).expect("encode valid frame");
+  let payload_len = frame.len() - FRAME_HEADER_LEN;
+
+  // Exact max boundary succeeds; max - 1 fails with FrameTooLarge.
+  let exact = encode_frame(&msg, payload_len).expect("exact payload_len max must succeed");
+  assert_eq!(decode_frame(&exact, payload_len).expect("decode exact max").0, msg);
+  assert!(matches!(encode_frame(&msg, payload_len - 1), Err(IpcError::FrameTooLarge { len, max }) if len == payload_len && max == payload_len - 1));
+  assert!(matches!(decode_frame(&exact, payload_len - 1), Err(IpcError::FrameTooLarge { len, max }) if len == payload_len && max == payload_len - 1));
+
+  // EmptyFrame (length prefix == 0).
+  let zero_hdr = 0u32.to_be_bytes();
+  assert!(matches!(decode_frame(&zero_hdr, DEFAULT_MAX_FRAME_SIZE), Err(IpcError::EmptyFrame)));
+  let mut zero_cursor = std::io::Cursor::new(zero_hdr.to_vec());
+  assert!(matches!(read_frame(&mut zero_cursor, DEFAULT_MAX_FRAME_SIZE).await, Err(IpcError::EmptyFrame)));
+
+  // TruncatedFrame: short header (< 4 bytes).
+  assert!(matches!(decode_frame(&[0x00, 0x01], DEFAULT_MAX_FRAME_SIZE), Err(IpcError::TruncatedFrame { expected: 4, actual: 2 })));
+  let mut short_hdr_cursor = std::io::Cursor::new(vec![0x00, 0x01]);
+  assert!(matches!(read_frame(&mut short_hdr_cursor, DEFAULT_MAX_FRAME_SIZE).await, Err(IpcError::TruncatedFrame { expected: 4, actual: 2 })));
+
+  // TruncatedFrame: valid header but truncated payload.
+  let truncated = &frame[..frame.len() - 1];
+  assert!(matches!(decode_frame(truncated, DEFAULT_MAX_FRAME_SIZE), Err(IpcError::TruncatedFrame { .. })));
+  let mut trunc_cursor = std::io::Cursor::new(truncated.to_vec());
+  assert!(matches!(read_frame(&mut trunc_cursor, DEFAULT_MAX_FRAME_SIZE).await, Err(IpcError::TruncatedFrame { .. })));
+
+  // Async FrameTooLarge.
+  let mut too_large_cursor = std::io::Cursor::new(frame.clone());
+  assert!(matches!(read_frame(&mut too_large_cursor, payload_len - 1).await, Err(IpcError::FrameTooLarge { .. })));
+
+  // Async clean EOF returns Ok(None).
+  let mut empty_cursor = std::io::Cursor::new(Vec::<u8>::new());
+  assert_eq!(read_frame(&mut empty_cursor, DEFAULT_MAX_FRAME_SIZE).await.expect("clean EOF"), None);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn private_socket_dir_and_unix_listener_enforce_restrictive_permissions() {
+  use std::os::unix::fs::PermissionsExt;
+
+  let sock_dir = create_private_socket_dir().expect("create_private_socket_dir");
+  let dir_mode = std::fs::symlink_metadata(&sock_dir).expect("stat socket dir").permissions().mode() & 0o777;
+  assert_eq!(dir_mode, 0o700, "private socket dir must have 0o700 permissions");
+
+  let sock_path = sock_dir.join("supervisor.sock");
+  let listener = bind_unix_listener(&sock_path).expect("bind_unix_listener");
+  let sock_mode = std::fs::symlink_metadata(&sock_path).expect("stat unix socket").permissions().mode() & 0o777;
+  assert_eq!(sock_mode, 0o600, "unix socket must have 0o600 permissions");
+
+  drop(listener);
+  let _ = std::fs::remove_dir_all(&sock_dir);
 }

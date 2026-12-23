@@ -903,6 +903,7 @@ pub const PRECEDENCE_OVERLAY_BASE: u16 = 1;
 pub const PRECEDENCE_PATCH: u16 = 100;
 pub const PRECEDENCE_ENV_INTERPOLATION: u16 = 200;
 pub const PRECEDENCE_ENV_PREFIXED: u16 = 300;
+pub const PRECEDENCE_CLI_OVERRIDE: u16 = 400;
 
 pub const DECL_RESERVED_FIELDS: &[&str] = &["id", "name", "config", "disabled", "inject", "isolate", "when", "manifest"];
 
@@ -917,6 +918,7 @@ pub enum ProvenanceSource {
   Patch { index: usize },
   EnvInterpolation { vars: Vec<String> },
   EnvPrefixed { var: String },
+  CliOverride { key: String },
 }
 
 /// Per-key provenance metadata for a resolved configuration path.
@@ -1158,9 +1160,102 @@ pub fn bind_prefixed_env(items: &mut [ConfigValue], env: &HashMap<String, String
   applied
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn resolve_key_preserve_case(obj: &ConfigObject, seg: &str) -> String {
   if obj.contains_key(seg) { seg.to_owned() } else { obj.iter().find(|(k, _)| k.eq_ignore_ascii_case(seg)).map_or_else(|| seg.to_owned(), |(k, _)| k.clone()) }
+}
+
+fn set_nested_preserve_case(root: &mut ConfigValue, segments: &[&str], value: ConfigValue) -> Option<Vec<String>> {
+  if segments.is_empty() {
+    return None;
+  }
+  let mut resolved_keys = Vec::with_capacity(segments.len());
+  let mut cur = root;
+  for (idx, seg) in segments.iter().enumerate() {
+    if let ConfigValue::RawValue(inner) = cur {
+      cur = inner;
+    }
+    if idx + 1 == segments.len() {
+      match cur {
+        ConfigValue::Object(obj) => {
+          let key = resolve_key_preserve_case(obj, seg);
+          resolved_keys.push(key.clone());
+          obj.insert(key, value);
+          return Some(resolved_keys);
+        }
+        ConfigValue::Array(xs) => {
+          let i = seg.parse::<usize>().ok()?;
+          if i < xs.len() {
+            resolved_keys.push(i.to_string());
+            xs[i] = value;
+            return Some(resolved_keys);
+          }
+          return None;
+        }
+        _ => return None,
+      }
+    }
+    match cur {
+      ConfigValue::Object(obj) => {
+        let key = resolve_key_preserve_case(obj, seg);
+        resolved_keys.push(key.clone());
+        if !obj.contains_key(&key) {
+          obj.insert(key.clone(), ConfigValue::Object(ConfigObject::new()));
+        }
+        cur = obj.get_mut(&key)?;
+      }
+      ConfigValue::Array(xs) => {
+        let i = seg.parse::<usize>().ok()?;
+        resolved_keys.push(i.to_string());
+        cur = xs.get_mut(i)?;
+      }
+      _ => return None,
+    }
+  }
+  None
+}
+
+/// Applies raw CLI `--config key=value` overrides in place onto top-level declarations,
+/// returning applied `(canonical_path, raw_key)` pairs without storing raw values.
+pub fn bind_cli_overrides(items: &mut [ConfigValue], overrides: &[(String, String)]) -> Vec<(String, String)> {
+  if items.is_empty() || overrides.is_empty() {
+    return Vec::new();
+  }
+  let mut applied = Vec::with_capacity(overrides.len());
+  for (raw_key, raw_val) in overrides {
+    let segs: Vec<&str> = raw_key.split('.').map(str::trim).filter(|s| !s.is_empty()).collect();
+    if segs.len() < 2 || segs[1].eq_ignore_ascii_case("id") {
+      continue;
+    }
+    let target = if let Ok(i) = segs[0].parse::<usize>()
+      && i < items.len()
+    {
+      &mut items[i]
+    } else if let Some(decl) = find_decl_mut(items, segs[0]) {
+      decl
+    } else {
+      continue;
+    };
+    let decl_id = target.spec_id().unwrap_or(segs[0]).to_owned();
+    let parsed = crate::config::parse_cli_config_value(raw_val);
+    let bound_keys = if !is_reserved_or_existing_field(target, segs[1]) {
+      let mut full = Vec::with_capacity(segs.len());
+      full.push("config");
+      full.extend_from_slice(&segs[1..]);
+      set_nested_preserve_case(target, &full, parsed)
+    } else {
+      set_nested_preserve_case(target, &segs[1..], parsed)
+    };
+    if let Some(keys) = bound_keys {
+      let mut canonical = String::with_capacity(decl_id.len() + raw_key.len() + 8);
+      canonical.push_str(&decl_id);
+      for key in keys {
+        canonical.push('.');
+        canonical.push_str(&key);
+      }
+      applied.push((canonical, raw_key.clone()));
+    }
+  }
+  applied
 }
 
 fn array_spec_id_counts(xs: &[ConfigValue]) -> HashMap<&str, usize> {
@@ -1459,10 +1554,8 @@ mod sync_resolver {
     Some(cur)
   }
 
-  /// Shared CLI `--set` override applicator used by both `resolve_config_sync` and
-  /// `build_cli_config_override_patches`. Returns `(decl_id, top_field)` pairs modified.
-  fn apply_cli_overrides_core(value: &mut ConfigValue, overrides: &[(String, String)], mut origins: Option<(&mut OriginMap, &mut OriginMap)>, skip_id_override: bool) -> Vec<(String, String)> {
-    let mut dirty: Vec<(String, String)> = Vec::new();
+  /// CLI `--config` override applicator used by `resolve_config_sync` with origin tracking.
+  fn apply_cli_overrides_with_origins(value: &mut ConfigValue, overrides: &[(String, String)], file_origins: &mut OriginMap, env_origins: &mut OriginMap) {
     for (raw_key, raw_val) in overrides {
       let segs: Vec<&str> = raw_key.split('.').map(str::trim).filter(|s| !s.is_empty()).collect();
       if segs.is_empty() {
@@ -1471,9 +1564,6 @@ mod sync_resolver {
       let parsed = parse_cli_config_value(raw_val);
       match value {
         ConfigValue::Array(items) if segs.len() >= 2 => {
-          if skip_id_override && segs[1].eq_ignore_ascii_case("id") {
-            continue;
-          }
           let pos_path = if let Ok(i) = segs[0].parse::<usize>()
             && i < items.len()
           {
@@ -1483,69 +1573,21 @@ mod sync_resolver {
           };
           let Some(pos_path) = pos_path else { continue };
           let Some(target) = resolve_pos_path_mut(value, &pos_path) else { continue };
-          let decl_id = target.spec_id().map(str::to_owned);
           let first = segs[1];
-          let orig_ref = origins.as_mut().map(|(f, e)| (&mut **f, &mut **e));
-          let top_field = if !is_reserved_or_existing_field(target, first) {
+          if !is_reserved_or_existing_field(target, first) {
             let mut full = Vec::with_capacity(segs.len());
             full.push("config");
             full.extend_from_slice(&segs[1..]);
-            set_nested_with_origin(target, &full, parsed, &pos_path, "cli", orig_ref).then(|| "config".to_owned())
-          } else if set_nested_with_origin(target, &segs[1..], parsed, &pos_path, "cli", orig_ref) {
-            Some(target.as_object_ref().map_or_else(|| first.to_owned(), |o| resolve_key_preserve_case(o, first)))
+            set_nested_with_origin(target, &full, parsed, &pos_path, "cli", Some((file_origins, env_origins)));
           } else {
-            None
-          };
-          if let (Some(id), Some(tf)) = (decl_id, top_field)
-            && !dirty.iter().any(|(d, f)| d == &id && f == &tf)
-          {
-            dirty.push((id, tf));
+            set_nested_with_origin(target, &segs[1..], parsed, &pos_path, "cli", Some((file_origins, env_origins)));
           }
         }
-        _ if !skip_id_override => {
-          let orig_ref = origins.as_mut().map(|(f, e)| (&mut **f, &mut **e));
-          set_nested_with_origin(value, &segs, parsed, &[], "cli", orig_ref);
-        }
-        _ => {}
-      }
-    }
-    dirty
-  }
-
-  pub fn build_cli_config_override_patches(cfg_path: &Path, mode: Option<&str>, config_overrides: &[(String, String)]) -> Vec<PatchOptions> {
-    if config_overrides.is_empty() {
-      return Vec::new();
-    }
-    let cs = cfg_path.to_string_lossy().into_owned();
-    let Ok(raw) = std::fs::read_to_string(cfg_path) else { return Vec::new() };
-    let ConfigValue::Array(mut items) = parse_yaml(&raw).value else { return Vec::new() };
-    if let Ok(ov_paths) = resolve_overlay_paths(&cs, mode) {
-      for ov_path in ov_paths.into_iter().flatten() {
-        if let Ok(ov_raw) = std::fs::read_to_string(&ov_path)
-          && let Ok(layer) = parse_overlay_yaml(&ov_path, &ov_raw)
-        {
-          let ov_patches = overlay_layers_to_patches(&items, &[layer.as_slice()]);
-          items = apply_patches(&items, &ov_patches).data;
+        _ => {
+          set_nested_with_origin(value, &segs, parsed, &[], "cli", Some((file_origins, env_origins)));
         }
       }
     }
-
-    let mut root = ConfigValue::Array(items);
-    let dirty = apply_cli_overrides_core(&mut root, config_overrides, None, true);
-    let ConfigValue::Array(mut items) = root else { return Vec::new() };
-    let mut patches: Vec<PatchOptions> = Vec::new();
-    for (decl_id, field) in dirty {
-      let Some(decl) = find_decl_mut(&mut items, &decl_id) else { continue };
-      let Some(val) = decl.get(&field).cloned() else { continue };
-      if let Some(existing) = patches.iter_mut().find(|p| p.id.as_deref() == Some(decl_id.as_str())) {
-        existing.set_override(field, val);
-      } else {
-        let mut patch = PatchOptions { id: Some(decl_id), ..Default::default() };
-        patch.set_override(field, val);
-        patches.push(patch);
-      }
-    }
-    patches
   }
 
   pub fn resolve_config_sync(cfg_path: &Path, env_res: &CliEnvResult, env_prefix: Option<&str>, cli_overrides: &[(String, String)]) -> Result<ResolvedConfig, String> {
@@ -1652,7 +1694,7 @@ mod sync_resolver {
       }
     }
     if !cli_overrides.is_empty() {
-      let _ = apply_cli_overrides_core(&mut resolved_value, cli_overrides, Some((&mut file_origins, &mut env_origins)), false);
+      apply_cli_overrides_with_origins(&mut resolved_value, cli_overrides, &mut file_origins, &mut env_origins);
     }
 
     Ok(ResolvedConfig { value: resolved_value, mode, file_origins, env_origins })
@@ -1660,4 +1702,4 @@ mod sync_resolver {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use sync_resolver::{ResolvedConfig, build_cli_config_override_patches, env_origins_for_path, lookup_winning_file, resolve_config_sync};
+pub use sync_resolver::{ResolvedConfig, env_origins_for_path, lookup_winning_file, resolve_config_sync};

@@ -562,14 +562,12 @@ mod native {
     }
   }
 
-  pub fn collect_info(o: &InfoOptions) -> InfoReport {
-    let penv: BTreeMap<String, String> = std::env::vars().collect();
-    let env_res = load_cli_env_for_config_with_process_env(&o.config_path, &o.env, &penv);
-    let (mut mode, env_files_loaded) = match &env_res {
-      Ok(r) => (r.mode.clone(), loaded_env_files(&r.loaded)),
-      Err(_) => (resolve_effective_mode(&o.env, &penv), Vec::new()),
+  fn build_info_report(o: &InfoOptions, env_res: Option<&crate::env_loader::CliEnvResult>, penv: &BTreeMap<String, String>) -> InfoReport {
+    let (mut mode, env_files_loaded) = match env_res {
+      Some(r) => (r.mode.clone(), loaded_env_files(&r.loaded)),
+      None => (resolve_effective_mode(&o.env, penv), Vec::new()),
     };
-    let resolved = env_res.as_ref().ok().and_then(|er| resolve_config_sync(Path::new(&o.config_path), er, o.env.env_prefix.as_deref(), &o.config_overrides).ok());
+    let resolved = env_res.and_then(|er| resolve_config_sync(Path::new(&o.config_path), er, o.env.env_prefix.as_deref(), &o.config_overrides).ok());
     if o.env.mode.is_none()
       && let Some(ref res) = resolved
       && let Some(m) = lookup_config_key(&res.value, "mode").and_then(ConfigValue::as_str).map(str::trim).filter(|s| !s.is_empty())
@@ -590,6 +588,18 @@ mod native {
       })
       .unwrap_or_else(|| "info".into());
     InfoReport { version: CORDIS_VERSION.into(), config_path: o.config_path.clone(), mode, log_level, wasm_policy: WASM_POLICY_STATUS.into(), env_files_loaded }
+  }
+
+  pub fn try_collect_info(o: &InfoOptions) -> Result<InfoReport, String> {
+    let penv: BTreeMap<String, String> = std::env::vars().collect();
+    let env_res = load_cli_env_for_config_with_process_env(&o.config_path, &o.env, &penv).map_err(|e| format!("failed to load .env files: {e}"))?;
+    Ok(build_info_report(o, Some(&env_res), &penv))
+  }
+
+  pub fn collect_info(o: &InfoOptions) -> InfoReport {
+    let penv: BTreeMap<String, String> = std::env::vars().collect();
+    let env_res = load_cli_env_for_config_with_process_env(&o.config_path, &o.env, &penv).ok();
+    build_info_report(o, env_res.as_ref(), &penv)
   }
 
   pub fn run_check(o: &CheckOptions) -> CheckReport {

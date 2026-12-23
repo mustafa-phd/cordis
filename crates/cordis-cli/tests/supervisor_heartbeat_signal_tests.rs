@@ -5,11 +5,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use cordis_cli::config::{DaemonConfig, WorkerConfig};
+use cordis_cli::config::{DaemonConfig, SignalKind, WorkerConfig};
 use cordis_cli::ipc::async_io::{read_frame, write_frame};
-use cordis_cli::ipc::{ConfigBootstrap, DEFAULT_MAX_FRAME_SIZE, ExitPayload, HeartbeatPayload, IpcMessage, SharedState, StartPayload};
+use cordis_cli::ipc::{ConfigBootstrap, DEFAULT_MAX_FRAME_SIZE, ExitPayload, HeartbeatPayload, IpcMessage, SharedState, StartPayload, encode_frame};
 use cordis_cli::supervisor::{Supervisor, WorkerLaunchSpec, bind_unix_listener};
 use cordis_cli::worker::run_supervised_worker;
+use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
 
 struct TempDir(PathBuf);
@@ -83,6 +84,11 @@ async fn supervisor_worker_helper() {
       // Unix stream FIFO guarantees Supervisor reads Start before EOF on exit.
       let pid = std::process::id().to_string();
       let _ = std::process::Command::new("kill").args(["-TERM", &pid]).status();
+      std::future::pending::<()>().await;
+    }
+    "self_sigabrt" => {
+      let pid = std::process::id().to_string();
+      let _ = std::process::Command::new("kill").args(["-ABRT", &pid]).status();
       std::future::pending::<()>().await;
     }
     "exit_stall" => {
@@ -249,4 +255,130 @@ async fn supervised_worker_emits_heartbeats_for_explicit_and_derived_intervals_a
   run_case("worker-hb-explicit", Some(40), Some(240), 3).await;
   // 3. Both unset / zero disables the heartbeat timer.
   run_case("worker-hb-disabled", Some(0), Some(0), 0).await;
+}
+
+#[tokio::test]
+async fn supervised_worker_preserves_split_ipc_frames_across_heartbeat_ticks() {
+  let dir = TempDir::new("split-frame");
+  std::fs::write(dir.path().join("cordis.yml"), "[]\n").expect("write cordis.yml");
+  let sock_path = dir.path().join("worker.sock");
+  let listener = bind_unix_listener(&sock_path).expect("bind socket");
+
+  let config = WorkerConfig {
+    base_url: Some(dir.path().to_string_lossy().into_owned()),
+    path: "cordis.yml".into(),
+    daemon: DaemonConfig { enabled: true, auto_restart: false, heartbeat_interval_ms: Some(30), heartbeat_timeout_ms: Some(300), ..DaemonConfig::default() },
+    ..WorkerConfig::default()
+  };
+
+  let sock_for_worker = sock_path.clone();
+  let worker_task = tokio::spawn(async move { run_supervised_worker(&sock_for_worker).await });
+
+  let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.expect("accept timeout").expect("accept failed");
+  write_frame(&mut stream, &IpcMessage::ConfigBootstrap(ConfigBootstrap { config, shared: SharedState { start_time_ms: 1, entries: Default::default() } }), DEFAULT_MAX_FRAME_SIZE)
+    .await
+    .expect("send bootstrap");
+
+  let start = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut stream, DEFAULT_MAX_FRAME_SIZE)).await.expect("start timeout").expect("read start");
+  assert!(matches!(start, Some(IpcMessage::Start(_))));
+
+  let exit_bytes = encode_frame(&IpcMessage::Exit(ExitPayload { signal: Some(SignalKind::SigTerm), reason: Some("split-frame-test".into()) }), DEFAULT_MAX_FRAME_SIZE).expect("encode exit");
+  assert!(exit_bytes.len() > 6, "exit frame should be large enough to split header and payload");
+
+  // Chunk 1: first 2 bytes of the 4-byte length header.
+  stream.write_all(&exit_bytes[..2]).await.expect("write hdr part 1");
+  stream.flush().await.expect("flush hdr part 1");
+  let hb1 = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut stream, DEFAULT_MAX_FRAME_SIZE)).await.expect("hb1 timeout").expect("read hb1");
+  assert!(matches!(hb1, Some(IpcMessage::Heartbeat(_))), "expected Heartbeat while header is split, got: {hb1:?}");
+
+  // Chunk 2: remaining 2 bytes of header + first 2 bytes of payload.
+  stream.write_all(&exit_bytes[2..6]).await.expect("write hdr part 2 + payload part 1");
+  stream.flush().await.expect("flush part 2");
+  let hb2 = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut stream, DEFAULT_MAX_FRAME_SIZE)).await.expect("hb2 timeout").expect("read hb2");
+  assert!(matches!(hb2, Some(IpcMessage::Heartbeat(_))), "expected Heartbeat while payload is split, got: {hb2:?}");
+
+  // Chunk 3: remainder of payload.
+  stream.write_all(&exit_bytes[6..]).await.expect("write payload rest");
+  stream.flush().await.expect("flush payload rest");
+
+  let code = tokio::time::timeout(Duration::from_secs(5), worker_task).await.expect("worker exit timeout").expect("worker join").expect("worker ok");
+  assert_eq!(code, 0, "worker must decode split Exit frame cleanly across heartbeat ticks");
+}
+
+#[tokio::test]
+async fn supervisor_fatal_sigabrt_stops_immediately_with_zero_restarts() {
+  let dir = TempDir::new("sigabrt");
+  let config = WorkerConfig { daemon: DaemonConfig { enabled: true, auto_restart: true, heartbeat_timeout_ms: None, max_restarts: 5, ..DaemonConfig::default() }, ..WorkerConfig::default() };
+
+  let outcome =
+    tokio::time::timeout(Duration::from_secs(10), Supervisor::new(config, worker_launch_spec(dir.path(), "self_sigabrt")).run()).await.expect("supervisor timed out").expect("supervisor run failed");
+
+  assert_eq!(outcome.restarts, 0, "fatal SIGABRT must not restart, outcome: {outcome:?}");
+  assert_eq!(outcome.exit_code, 134, "expected 128+6 (SIGABRT), got: {outcome:?}");
+  assert!(outcome.stop_reason.contains("SIGABRT"), "expected SIGABRT stop reason, got: {}", outcome.stop_reason);
+}
+
+#[tokio::test]
+async fn supervised_worker_sends_exit_ipc_on_sigterm_and_supervisor_cleans_sock_dir_on_sigterm() {
+  let dir = TempDir::new("sigterm-e2e");
+  let cfg_path = dir.path().join("cordis.yml");
+  std::fs::write(&cfg_path, "[]\n").expect("write cordis.yml");
+
+  // 1. Spawn real `cordis --worker-ipc <sock>` and send SIGTERM directly to the worker.
+  let sock_path = dir.path().join("direct-worker.sock");
+  let listener = bind_unix_listener(&sock_path).expect("bind socket");
+  let mut worker_child = tokio::process::Command::new(env!("CARGO_BIN_EXE_cordis")).args(["--worker-ipc", sock_path.to_str().unwrap()]).spawn().expect("spawn cordis worker");
+
+  let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.expect("accept worker").expect("accept ok");
+  let config = WorkerConfig {
+    base_url: Some(dir.path().to_string_lossy().into_owned()),
+    path: "cordis.yml".into(),
+    daemon: DaemonConfig { enabled: true, auto_restart: false, ..DaemonConfig::default() },
+    ..WorkerConfig::default()
+  };
+  write_frame(&mut stream, &IpcMessage::ConfigBootstrap(ConfigBootstrap { config, shared: SharedState { start_time_ms: 1, entries: Default::default() } }), DEFAULT_MAX_FRAME_SIZE)
+    .await
+    .expect("send bootstrap");
+  let start = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut stream, DEFAULT_MAX_FRAME_SIZE)).await.expect("read start").expect("start ok");
+  assert!(matches!(start, Some(IpcMessage::Start(_))));
+
+  let wpid = worker_child.id().expect("worker pid").to_string();
+  let status = std::process::Command::new("kill").args(["-TERM", &wpid]).status().expect("send SIGTERM to worker");
+  assert!(status.success());
+
+  let exit_frame = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut stream, DEFAULT_MAX_FRAME_SIZE)).await.expect("read worker exit").expect("exit ok");
+  assert!(matches!(exit_frame, Some(IpcMessage::Exit(ExitPayload { signal: Some(SignalKind::SigTerm), .. }))), "supervised worker must send IpcMessage::Exit(SigTerm) on SIGTERM, got: {exit_frame:?}");
+  let wstatus = tokio::time::timeout(Duration::from_secs(5), worker_child.wait()).await.expect("worker exit wait").expect("wait ok");
+  assert!(wstatus.success(), "worker should exit 0 cleanly on SIGTERM, got: {wstatus:?}");
+
+  // 2. Spawn supervised `cordis run` in a private TMPDIR, send SIGTERM, verify clean exit & sock_dir cleanup.
+  let tmp_dir = dir.path().join("tmp");
+  std::fs::create_dir_all(&tmp_dir).unwrap();
+  let mut sup_child =
+    tokio::process::Command::new(env!("CARGO_BIN_EXE_cordis")).env("TMPDIR", &tmp_dir).args(["run", "--no-env", cfg_path.to_str().unwrap()]).spawn().expect("spawn supervised cordis run");
+
+  // Wait until the supervisor creates its cordis-ipc-* directory in tmp_dir.
+  let created = tokio::time::timeout(Duration::from_secs(5), async {
+    loop {
+      if let Ok(rd) = std::fs::read_dir(&tmp_dir)
+        && rd.filter_map(Result::ok).any(|e| e.file_name().to_string_lossy().starts_with("cordis-ipc-"))
+      {
+        return true;
+      }
+      tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+  })
+  .await
+  .unwrap_or(false);
+  assert!(created, "supervisor must create cordis-ipc-* socket dir in TMPDIR");
+
+  let spid = sup_child.id().expect("supervisor pid").to_string();
+  let kstatus = std::process::Command::new("kill").args(["-TERM", &spid]).status().expect("send SIGTERM to supervisor");
+  assert!(kstatus.success());
+
+  let sup_status = tokio::time::timeout(Duration::from_secs(5), sup_child.wait()).await.expect("supervisor must exit on SIGTERM").expect("wait supervisor");
+  assert!(sup_status.code().is_some(), "supervisor should exit cleanly instead of dying to unhandled SIGTERM: {sup_status:?}");
+
+  let leftovers: Vec<_> = std::fs::read_dir(&tmp_dir).unwrap().filter_map(Result::ok).filter(|e| e.file_name().to_string_lossy().starts_with("cordis-ipc-")).collect();
+  assert!(leftovers.is_empty(), "supervisor RAII guard must remove sock_dir on SIGTERM, leftovers: {leftovers:?}");
 }

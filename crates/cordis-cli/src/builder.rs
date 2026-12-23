@@ -739,13 +739,19 @@ impl HmrServerHandle {
 }
 
 pub async fn run_dev(opts: DevOptions, env_map: &BTreeMap<String, String>) -> Result<i32> {
-  run_dev_with_shutdown(opts, env_map, async {
-    let _ = tokio::signal::ctrl_c().await;
+  let mut signals = crate::supervisor::ShutdownSignals::new().map_err(|e| bctx("register shutdown signals", e))?;
+  run_dev_with_shutdown_signal(opts, env_map, async move { Some(signals.recv().await) }).await
+}
+
+pub async fn run_dev_with_shutdown(opts: DevOptions, env_map: &BTreeMap<String, String>, shutdown: impl std::future::Future<Output = ()>) -> Result<i32> {
+  run_dev_with_shutdown_signal(opts, env_map, async move {
+    shutdown.await;
+    Some(SignalKind::SigInt)
   })
   .await
 }
 
-pub async fn run_dev_with_shutdown(opts: DevOptions, env_map: &BTreeMap<String, String>, shutdown: impl std::future::Future<Output = ()>) -> Result<i32> {
+async fn run_dev_with_shutdown_signal(opts: DevOptions, env_map: &BTreeMap<String, String>, shutdown: impl std::future::Future<Output = Option<SignalKind>>) -> Result<i32> {
   let (specs, key) = prepare_builds(&opts.config.path, &opts.build)?;
   if !specs.is_empty() {
     let sum = build_all_plugins_with_signing_and_env(&specs, opts.build.jobs, key.clone(), Some(env_map)).await;
@@ -846,7 +852,7 @@ pub async fn run_dev_with_shutdown(opts: DevOptions, env_map: &BTreeMap<String, 
     .await;
   });
 
-  shutdown.await;
+  let sig = shutdown.await;
   task.abort();
   for (w, unsub) in ws {
     unsub();
@@ -859,6 +865,6 @@ pub async fn run_dev_with_shutdown(opts: DevOptions, env_map: &BTreeMap<String, 
     }
     hmr.dispose();
   }
-  rt.shutdown(Some(SignalKind::SigInt)).await;
+  rt.shutdown(sig).await;
   Ok(0)
 }

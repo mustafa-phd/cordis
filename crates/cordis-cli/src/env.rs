@@ -307,9 +307,11 @@ pub fn try_resolve_env_files(config: &EnvConfig, process_env: &BTreeMap<String, 
     return config
       .env_file_path
       .iter()
-      .map(|p| p.trim())
-      .filter(|p| !p.is_empty())
-      .map(|p| {
+      .map(|raw| {
+        let p = raw.trim();
+        if p.is_empty() {
+          return Err(EnvError::Config("env_file_path must not contain empty file paths".into()));
+        }
         validate_rel_path(p, "env_file_path")?;
         Ok(if p.starts_with("./") || prefix == "./" { p.to_string() } else { format!("{prefix}{p}") })
       })
@@ -853,12 +855,10 @@ pub mod loader {
         return Err(EnvError::Config("env_file_path must not contain NUL bytes".into()));
       }
       let t = raw.trim();
-      if !t.is_empty() {
-        out.push(t.to_string());
+      if t.is_empty() {
+        return Err(EnvError::Config("env_file_path must not contain empty file paths".into()));
       }
-    }
-    if out.is_empty() {
-      return Err(EnvError::Config("env_file_path must contain at least one non-empty file path".into()));
+      out.push(t.to_string());
     }
     Ok(out)
   }

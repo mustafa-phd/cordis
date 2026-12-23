@@ -54,7 +54,9 @@ pub fn http_client_rpc_service_with_policy(http: Arc<Http>, policy: WasmHttpPoli
         return Err(format!("HTTP request body ({} bytes) exceeds maximum allowed ({max_bytes} bytes)", req.body.len()));
       }
 
-      let timeout_ms = req.timeout_ms.unwrap_or(policy.default_timeout_ms).min(policy.max_timeout_ms);
+      let max_timeout_ms = policy.max_timeout_ms.max(1);
+      let default_timeout_ms = policy.default_timeout_ms.clamp(1, max_timeout_ms);
+      let timeout_ms = req.timeout_ms.unwrap_or(default_timeout_ms).clamp(1, max_timeout_ms);
       let mut cfg = RequestConfig::new()
         .method(req.method)
         .redirect(if policy.max_redirects > 0 { RedirectMode::Follow } else { RedirectMode::Manual })
@@ -82,10 +84,15 @@ pub fn http_client_rpc_service_with_policy(http: Arc<Http>, policy: WasmHttpPoli
         })
       }));
 
-      let resp = http.request(&req.url, cfg).await.map_err(|e| e.to_string())?;
-      let status = resp.status;
-      let headers: Vec<(String, String)> = resp.headers.iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
-      let body = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
+      let (status, headers, body) = tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), async {
+        let resp = http.request(&req.url, cfg).await.map_err(|e| e.to_string())?;
+        let status = resp.status;
+        let headers: Vec<(String, String)> = resp.headers.iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
+        let body = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
+        Ok::<_, String>((status, headers, body))
+      })
+      .await
+      .map_err(|_| format!("HTTP request timed out after {timeout_ms}ms"))??;
       if body.len() > max_bytes {
         return Err(format!("HTTP response body ({} bytes) exceeds maximum allowed ({max_bytes} bytes)", body.len()));
       }

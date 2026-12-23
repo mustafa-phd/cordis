@@ -9,7 +9,7 @@ use cordis_cli::config::{EnvLoadOptions, validate_log_rotate_spec};
 use cordis_cli::debouncer::{WatchBatch, WatchDebouncer, run_debounced_channel_loop};
 use cordis_cli::diagnostics::export_config_json_schema;
 use cordis_cli::env_loader::load_cli_env_for_config_with_process_env;
-use cordis_cli::include::{ComponentMap, Include, IncludeConfig, build_cli_config_override_patches, lookup_config_key, resolve_config_sync};
+use cordis_cli::include::{ComponentMap, Include, IncludeConfig, lookup_config_key, resolve_config_sync};
 use cordis_core::{Component, Context, EffectOutput};
 use cordis_fs::{Fs, LocalFs};
 use cordis_spec::ConfigValue;
@@ -125,7 +125,6 @@ async fn sync_resolver_and_async_include_reach_parity_on_overlays_env_and_overri
   let overrides = vec![("srv.port".to_owned(), "9090".to_owned())];
 
   let sync_res = resolve_config_sync(&base_path, &cli_env, Some("APP"), &overrides).expect("sync resolve");
-  let patches = build_cli_config_override_patches(&base_path, Some("production"), &overrides);
 
   let components = ComponentMap::new();
   components.register("test:svc", Component::new(|_| Ok(EffectOutput::None)));
@@ -138,9 +137,9 @@ async fn sync_resolver_and_async_include_reach_parity_on_overlays_env_and_overri
     IncludeConfig {
       path: format!("file://{}", base_path.display()),
       mode: Some("production".to_owned()),
-      patches,
       env: Some(Arc::new(env_hm)),
       env_prefix: Some("APP".to_owned()),
+      cli_overrides: overrides,
       ..Default::default()
     },
     components,

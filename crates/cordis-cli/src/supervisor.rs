@@ -264,15 +264,72 @@ mod native {
     pub stop_reason: String,
   }
 
-  pub fn create_private_socket_dir() -> std::io::Result<PathBuf> {
-    let mut rnd = [0u8; 8];
-    let _ = getrandom::fill(&mut rnd);
-    let hex: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
-    let dir = std::env::temp_dir().join(format!("cordis-ipc-{}-{hex}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
+  pub struct ShutdownSignals {
     #[cfg(unix)]
-    std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
-    Ok(dir)
+    sigint: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    sigterm: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    sighup: tokio::signal::unix::Signal,
+  }
+
+  impl ShutdownSignals {
+    pub fn new() -> std::io::Result<Self> {
+      #[cfg(unix)]
+      {
+        use tokio::signal::unix::{SignalKind as TokioSignalKind, signal};
+        Ok(Self { sigint: signal(TokioSignalKind::interrupt())?, sigterm: signal(TokioSignalKind::terminate())?, sighup: signal(TokioSignalKind::hangup())? })
+      }
+      #[cfg(not(unix))]
+      {
+        Ok(Self {})
+      }
+    }
+
+    pub async fn recv(&mut self) -> SignalKind {
+      #[cfg(unix)]
+      {
+        tokio::select! {
+          _ = self.sigint.recv() => SignalKind::SigInt,
+          _ = self.sigterm.recv() => SignalKind::SigTerm,
+          _ = self.sighup.recv() => SignalKind::SigHup,
+        }
+      }
+      #[cfg(not(unix))]
+      {
+        let _ = tokio::signal::ctrl_c().await;
+        SignalKind::SigInt
+      }
+    }
+  }
+
+  struct SocketDirGuard(PathBuf);
+
+  impl Drop for SocketDirGuard {
+    fn drop(&mut self) {
+      let _ = std::fs::remove_dir_all(&self.0);
+    }
+  }
+
+  pub fn create_private_socket_dir() -> std::io::Result<PathBuf> {
+    const MAX_ATTEMPTS: usize = 16;
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..MAX_ATTEMPTS {
+      let mut rnd = [0u8; 8];
+      getrandom::fill(&mut rnd).map_err(|e| std::io::Error::other(format!("getrandom failed: {e}")))?;
+      let hex: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+      let dir = base.join(format!("cordis-ipc-{pid}-{hex}"));
+      let mut builder = std::fs::DirBuilder::new();
+      #[cfg(unix)]
+      std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+      match builder.create(&dir) {
+        Ok(()) => return Ok(dir),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+        Err(e) => return Err(e),
+      }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "failed to create unique private socket directory"))
   }
 
   pub fn bind_unix_listener(socket_path: &Path) -> std::io::Result<UnixListener> {
@@ -287,11 +344,26 @@ mod native {
     #[cfg(unix)]
     {
       use std::os::unix::process::ExitStatusExt;
+      #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
+      const SIGBUS_NUM: i32 = 10;
+      #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")))]
+      const SIGBUS_NUM: i32 = 7;
+      #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
+      const SIGSTOP_NUM: i32 = 17;
+      #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")))]
+      const SIGSTOP_NUM: i32 = 19;
+
       match status.signal() {
         Some(1) => Some(SignalKind::SigHup),
         Some(2) => Some(SignalKind::SigInt),
+        Some(4) => Some(SignalKind::SigIll),
+        Some(6) => Some(SignalKind::SigAbrt),
+        Some(n) if n == SIGBUS_NUM => Some(SignalKind::SigBus),
+        Some(8) => Some(SignalKind::SigFpe),
         Some(9) => Some(SignalKind::SigKill),
+        Some(11) => Some(SignalKind::SigSegv),
         Some(15) => Some(SignalKind::SigTerm),
+        Some(n) if n == SIGSTOP_NUM => Some(SignalKind::SigStop),
         _ => None,
       }
     }
@@ -313,8 +385,9 @@ mod native {
     }
 
     pub async fn run(self) -> Result<SupervisorOutcome, IpcError> {
-      let sock_dir = create_private_socket_dir()?;
-      let sock_path = sock_dir.join("worker.sock");
+      let mut signals = ShutdownSignals::new()?;
+      let sock_dir_guard = SocketDirGuard(create_private_socket_dir()?);
+      let sock_path = sock_dir_guard.0.join("worker.sock");
       let mut policy = SupervisorPolicy::new(self.config.daemon.clone());
       let mut shared = SharedState { start_time_ms: now_epoch_ms(), entries: Default::default() };
       let mut restarts = 0usize;
@@ -334,10 +407,17 @@ mod native {
         let (mut started, mut started_at, mut exiting) = (false, None::<Instant>, false);
         let mut exit_timeout_ms = self.config.daemon.exit_timeout_ms;
         let (mut heartbeat_timeout, mut heartbeat_deadline, mut heartbeat_timed_out) = (None::<Duration>, None::<tokio::time::Instant>, false);
+        let mut startup_signal = None::<SignalKind>;
 
         let accepted = tokio::select! {
             res = listener.accept() => Some(res?),
             _ = child.wait() => None,
+            sig = signals.recv() => {
+                exiting = true;
+                startup_signal = Some(sig);
+                let _ = child.start_kill();
+                None
+            }
         };
         if let Some((mut stream, _)) = accepted {
           write_frame(&mut stream, &IpcMessage::ConfigBootstrap(ConfigBootstrap { config: self.config.clone(), shared: shared.clone() }), self.max_frame_size).await?;
@@ -371,9 +451,9 @@ mod native {
                     let _ = child.start_kill();
                     break;
                 }
-                _ = tokio::signal::ctrl_c() => {
+                sig = signals.recv() => {
                     exiting = true;
-                    let _ = write_frame(&mut stream, &IpcMessage::Exit(ExitPayload { signal: Some(SignalKind::SigInt), reason: None }), self.max_frame_size).await;
+                    let _ = write_frame(&mut stream, &IpcMessage::Exit(ExitPayload { signal: Some(sig), reason: None }), self.max_frame_size).await;
                     break;
                 }
             }
@@ -390,6 +470,9 @@ mod native {
         } else {
           child.wait().await?
         };
+        if let Some(sig) = startup_signal {
+          break SupervisorOutcome { exit_code: sig.exit_code(), restarts, stop_reason: format!("supervisor received {sig} during startup") };
+        }
         let exit_status =
           WorkerExitStatus { code: status.code(), signal: exit_status_signal(&status), started, uptime_ms: started_at.map(|t| t.elapsed().as_millis() as u64), exiting, heartbeat_timed_out };
         match policy.evaluate_exit(exit_status, now_epoch_ms()) {
@@ -399,15 +482,20 @@ mod native {
           ExitDecision::RestartImmediate => restarts += 1,
           ExitDecision::RestartAfter { delay_ms } => {
             restarts += 1;
-            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            tokio::select! {
+              _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+              sig = signals.recv() => {
+                break SupervisorOutcome { exit_code: sig.exit_code(), restarts, stop_reason: format!("supervisor received {sig} during restart backoff") };
+              }
+            }
           }
         }
       };
-      let _ = std::fs::remove_dir_all(&sock_dir);
+      drop(sock_dir_guard);
       Ok(outcome)
     }
   }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::{Supervisor, SupervisorOutcome, WORKER_IPC_FLAG, WorkerLaunchSpec, bind_unix_listener, create_private_socket_dir};
+pub use native::{ShutdownSignals, Supervisor, SupervisorOutcome, WORKER_IPC_FLAG, WorkerLaunchSpec, bind_unix_listener, create_private_socket_dir};

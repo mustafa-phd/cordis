@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cordis_cli::include::{
-  ComponentMap, ConfigValue, DEFAULT_ENV_SEPARATOR, Include, IncludeConfig, PRECEDENCE_BASE, PRECEDENCE_ENV_INTERPOLATION, PRECEDENCE_ENV_PREFIXED, PRECEDENCE_OVERLAY_BASE, PRECEDENCE_PATCH,
-  PatchOptions, ProvenanceSnapshot, ProvenanceSource, apply_patches, bind_prefixed_env, coerce_env_scalar,
+  ComponentMap, ConfigValue, DEFAULT_ENV_SEPARATOR, Include, IncludeConfig, PRECEDENCE_BASE, PRECEDENCE_CLI_OVERRIDE, PRECEDENCE_ENV_INTERPOLATION, PRECEDENCE_ENV_PREFIXED, PRECEDENCE_OVERLAY_BASE,
+  PRECEDENCE_PATCH, PatchOptions, ProvenanceSnapshot, ProvenanceSource, apply_patches, bind_cli_overrides, bind_prefixed_env, coerce_env_scalar,
 };
 use cordis_core::{Component, Context, EffectOutput};
 use cordis_fs::{Fs, FsProvider, LocalFs, MountGuard};
@@ -365,6 +365,95 @@ async fn concurrent_env_and_patch_mutations_during_reload_never_lose_updates() {
   assert_eq!(tree[0].get("disabled"), Some(&ConfigValue::Bool(false)));
   assert_eq!(inc.provenance("app.config.port").map(|p| p.source), Some(ProvenanceSource::EnvPrefixed { var: "CORDIS__APP__CONFIG__PORT".into() }));
   assert_eq!(inc.provenance("app.disabled").map(|p| p.source), Some(ProvenanceSource::Patch { index: 0 }));
+
+  inc.dispose().await.expect("dispose");
+}
+
+#[tokio::test]
+async fn cli_override_stage_beats_prefixed_env_records_rank_400_and_redacts_secrets() {
+  assert_eq!(PRECEDENCE_CLI_OVERRIDE, 400);
+  const { assert!(PRECEDENCE_CLI_OVERRIDE > PRECEDENCE_ENV_PREFIXED) };
+
+  // Unit-check bind_cli_overrides rules: index lookup, case-insensitive ID, id mutation blocked.
+  let mut items = vec![obj([
+    ("id", ConfigValue::String("AppSvc".into())),
+    ("name", ConfigValue::String("echo".into())),
+    ("config", obj([("mode", ConfigValue::String("base".into())), ("port", ConfigValue::Int(3000))])),
+  ])];
+  let bound = bind_cli_overrides(&mut items, &[("appsvc.mode".into(), "debug".into()), ("0.port".into(), "8080".into()), ("appsvc.id".into(), "hijacked".into())]);
+  assert_eq!(bound, vec![("AppSvc.config.mode".into(), "appsvc.mode".into()), ("AppSvc.config.port".into(), "0.port".into())]);
+  assert_eq!(items[0].spec_id(), Some("AppSvc"), "id mutation must be blocked");
+  assert_eq!(items[0].get("config").and_then(|c| c.get("mode")), Some(&ConfigValue::String("debug".into())));
+  assert_eq!(items[0].get("config").and_then(|c| c.get("port")), Some(&ConfigValue::Int(8080)));
+
+  // Full Include provenance + watch-mode sibling key preservation.
+  let ws = TempWorkspace::new("cli-ovr-prov");
+  ws.write(
+    "cordis.yml", r#"
+- id: app
+  name: echo
+  config:
+    mode: "base"
+    sibling: "v1"
+    pattern: "default"
+    api_token: "placeholder"
+"#,
+  );
+
+  let ctx = Context::new();
+  let comps = ComponentMap::new();
+  comps.register("echo", Component::new(|_| Ok(EffectOutput::None)));
+
+  let cli_secret = "cli-s3cr3t-DO-NOT-LEAK-99999";
+  let mut env = HashMap::new();
+  env.insert("CORDIS__APP__MODE".into(), "from-prefixed-env".into());
+
+  let (fs, _mount) = ws.fs();
+  let config = IncludeConfig { path: "cordis.yml".into(), ..Default::default() }.with_env(Arc::new(env)).with_env_prefix("CORDIS").with_cli_overrides(vec![
+    ("app.mode".into(), "from-cli".into()),
+    ("app.pattern".into(), "${UNSET_VAR}".into()),
+    ("app.api_token".into(), cli_secret.into()),
+  ]);
+
+  let inc = Include::start(ctx, fs, config, comps).await.expect("start include with cli_overrides");
+  inc.settle().await.expect("settle");
+
+  let tree = inc.effective_tree();
+  let cfg = tree[0].get("config").expect("app config");
+  assert_eq!(cfg.get("mode"), Some(&ConfigValue::String("from-cli".into())));
+  assert_eq!(cfg.get("pattern"), Some(&ConfigValue::String("${UNSET_VAR}".into())));
+  assert_eq!(cfg.get("sibling"), Some(&ConfigValue::String("v1".into())));
+
+  let p_mode = inc.provenance("app.config.mode").expect("cli mode provenance");
+  assert_eq!(p_mode.precedence, PRECEDENCE_CLI_OVERRIDE);
+  assert_eq!(p_mode.source, ProvenanceSource::CliOverride { key: "app.mode".into() });
+
+  // Secret hygiene: raw CLI value must never appear in provenance snapshot or postcard encoding.
+  let snap = inc.provenance_snapshot();
+  let encoded = postcard::to_allocvec(&snap).expect("encode provenance snapshot");
+  let decoded: ProvenanceSnapshot = postcard::from_bytes(&encoded).expect("decode provenance snapshot");
+  assert_eq!(snap, decoded);
+  assert!(!format!("{snap:?}").contains(cli_secret));
+  assert!(!encoded.windows(cli_secret.len()).any(|w| w == cli_secret.as_bytes()));
+
+  // Sibling key edit in cordis.yml survives refresh while CLI override remains pinned.
+  ws.write(
+    "cordis.yml", r#"
+- id: app
+  name: echo
+  config:
+    mode: "edited-base"
+    sibling: "v2"
+    pattern: "edited-pattern"
+    api_token: "placeholder"
+"#,
+  );
+  inc.refresh().await.expect("refresh after sibling edit");
+  let tree2 = inc.effective_tree();
+  let cfg2 = tree2[0].get("config").expect("app config 2");
+  assert_eq!(cfg2.get("sibling"), Some(&ConfigValue::String("v2".into())));
+  assert_eq!(cfg2.get("mode"), Some(&ConfigValue::String("from-cli".into())));
+  assert_eq!(cfg2.get("pattern"), Some(&ConfigValue::String("${UNSET_VAR}".into())));
 
   inc.dispose().await.expect("dispose");
 }

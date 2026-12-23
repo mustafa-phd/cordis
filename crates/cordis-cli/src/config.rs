@@ -58,6 +58,12 @@ pub enum SignalKind {
   SigTerm,
   SigHup,
   SigKill,
+  SigAbrt,
+  SigBus,
+  SigFpe,
+  SigIll,
+  SigSegv,
+  SigStop,
 }
 impl SignalKind {
   pub const fn as_str(self) -> &'static str {
@@ -66,14 +72,26 @@ impl SignalKind {
       Self::SigTerm => "SIGTERM",
       Self::SigHup => "SIGHUP",
       Self::SigKill => "SIGKILL",
+      Self::SigAbrt => "SIGABRT",
+      Self::SigBus => "SIGBUS",
+      Self::SigFpe => "SIGFPE",
+      Self::SigIll => "SIGILL",
+      Self::SigSegv => "SIGSEGV",
+      Self::SigStop => "SIGSTOP",
     }
   }
   pub const fn exit_code(self) -> i32 {
     match self {
       Self::SigHup => 129,
       Self::SigInt => 130,
+      Self::SigIll => 132,
+      Self::SigAbrt => 134,
+      Self::SigBus => 135,
+      Self::SigFpe => 136,
       Self::SigKill => 137,
+      Self::SigSegv => 139,
       Self::SigTerm => 143,
+      Self::SigStop => 147,
     }
   }
 }

@@ -390,3 +390,119 @@ fn cpp_template_makefile_matches_example_build_flags() {
   assert!(makefile.contains("-fno-exceptions"), "Makefile must pass -fno-exceptions to clang++:\n{makefile}");
   assert!(makefile.contains("$(OUT_DIR)/plugin_wit.o"), "Makefile must link $(OUT_DIR)/plugin_wit.o:\n{makefile}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_cli_overrides_beat_prefixed_env_preserve_literals_survive_watch_and_reject_native_libs() {
+  let dir = TempDir::new("cli-ovr-stage");
+  let cfg_path = dir.path().join("cordis.yml");
+  let env_path = dir.path().join(".env");
+
+  std::fs::write(&env_path, "CORDIS__ENV_SVC__MODE=from-env-initial\n").unwrap();
+  std::fs::write(&cfg_path, "- id: env_svc\n  name: \"@cordisjs/env\"\n  config:\n    mode: base-mode\n    populate: false\n    env_dir: base-dir\n").unwrap();
+
+  let mut cfg = WorkerConfig {
+    path: cfg_path.to_string_lossy().into_owned(),
+    watch: true,
+    config_overrides: vec![("env_svc.mode".into(), "from-cli".into()), ("env_svc.env_dir".into(), "${UNSET_LITERAL_TOKEN}".into())],
+    ..WorkerConfig::default()
+  };
+  let svc = build_logger(&cfg).unwrap();
+  let penv = BTreeMap::new();
+  let rt = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv)).await.expect("boot runtime with --config beating CORDIS_* and literal ${...}");
+
+  let get_field = |r: &NativeRuntime, field: &str| r.include().effective_tree().first().and_then(|d| d.get("config")).and_then(|c| c.get(field)).cloned();
+  // 1. CLI override beats CORDIS_* env var at boot and preserves literal ${...} without interpolation.
+  assert_eq!(get_field(&rt, "mode"), Some(ConfigValue::String("from-cli".into())));
+  assert_eq!(get_field(&rt, "env_dir"), Some(ConfigValue::String("${UNSET_LITERAL_TOKEN}".into())));
+  assert_eq!(get_field(&rt, "populate"), Some(ConfigValue::Bool(false)));
+
+  // 2. After .env hot-reload with a new CORDIS__ENV_SVC__MODE, CLI override still wins.
+  std::fs::write(&env_path, "CORDIS__ENV_SVC__MODE=from-env-reloaded\n").unwrap();
+  tokio::time::sleep(Duration::from_millis(250)).await;
+  assert_eq!(get_field(&rt, "mode"), Some(ConfigValue::String("from-cli".into())));
+
+  // 3. Watch-mode edit to sibling key (`populate: true`) in cordis.yml persists while CLI-overridden keys stay pinned.
+  std::fs::write(&cfg_path, "- id: env_svc\n  name: \"@cordisjs/env\"\n  config:\n    mode: edited-base\n    populate: true\n    env_dir: edited-dir\n").unwrap();
+  let sibling_updated = tokio::time::timeout(Duration::from_secs(5), async {
+    loop {
+      if get_field(&rt, "populate") == Some(ConfigValue::Bool(true)) {
+        return true;
+      }
+      tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+  })
+  .await
+  .unwrap_or(false);
+  assert!(sibling_updated, "sibling key edit in cordis.yml must survive watch-mode reload");
+  assert_eq!(get_field(&rt, "mode"), Some(ConfigValue::String("from-cli".into())));
+  assert_eq!(get_field(&rt, "env_dir"), Some(ConfigValue::String("${UNSET_LITERAL_TOKEN}".into())));
+  rt.shutdown(None).await;
+
+  // 4. Forbidden .so native library path via --config is still rejected at runtime boot.
+  cfg.watch = false;
+  cfg.config_overrides = vec![("env_svc.name".into(), "evil.so".into())];
+  let err = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv)).await.err().expect("native .so via --config must be rejected at boot");
+  assert!(err.to_string().contains("NATIVE_MODULE_REJECTED") || err.to_string().contains("forbidden"), "unexpected error: {err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn env_load_errors_propagate_on_boot_info_and_reject_blank_entries() {
+  use cordis_cli::env::{EnvConfig, EnvError, try_resolve_env_files};
+  use cordis_cli::env_loader::resolve_cli_env_files;
+
+  let dir = TempDir::new("env-err-prop");
+  let cfg_path = dir.path().join("cordis.yml");
+  std::fs::write(&cfg_path, "[]\n").unwrap();
+
+  // 1. Blank env file entries rejected in both resolvers.
+  for bad in [vec![".env".into(), String::new()], vec!["   ".into()], vec![String::new(), ".env".into()]] {
+    let e1 = try_resolve_env_files(&EnvConfig { env_file_path: bad.clone(), ..EnvConfig::default() }, &BTreeMap::new()).expect_err("try_resolve_env_files must reject blank entry");
+    assert!(matches!(e1, EnvError::Config(_)), "expected EnvError::Config, got {e1:?}");
+
+    let e2 = resolve_cli_env_files(&EnvLoadOptions { env_files: bad, ..EnvLoadOptions::default() }, &BTreeMap::new()).expect_err("resolve_cli_env_files must reject blank entry");
+    assert!(matches!(e2, EnvError::Config(_)), "expected EnvError::Config, got {e2:?}");
+  }
+
+  // 2. NativeRuntime::boot_with_env fails fast on missing explicit --env-file (including under --watch).
+  let mut cfg = WorkerConfig {
+    path: cfg_path.to_string_lossy().into_owned(),
+    watch: true,
+    env: EnvLoadOptions { env_files: vec!["./does-not-exist.env".into()], ..EnvLoadOptions::default() },
+    ..WorkerConfig::default()
+  };
+  let svc = build_logger(&cfg).unwrap();
+  let err = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&BTreeMap::new())).await.err().expect("boot_with_env must fail on missing explicit .env");
+  assert!(err.to_string().contains("does-not-exist.env") || err.to_string().contains("not found"), "unexpected error: {err}");
+
+  // 3. `cordis info --env-file /nonexistent` prints error to stderr and exits non-zero.
+  let out = Command::new(env!("CARGO_BIN_EXE_cordis")).args(["info", "--env-file", "/nonexistent/cordis-missing.env", cfg_path.to_str().unwrap()]).output().expect("spawn cordis info");
+  assert!(!out.status.success(), "cordis info must exit non-zero on missing --env-file");
+  let stderr = String::from_utf8_lossy(&out.stderr);
+  assert!(stderr.contains("cordis-missing.env") || stderr.contains("failed to load .env"), "unexpected stderr: {stderr}");
+
+  // 4. Watcher logs reload error to log file while preserving last valid live env.
+  let env_path = dir.path().join("watched.env");
+  let log_path = dir.path().join("watch.log");
+  std::fs::write(&env_path, "CORDIS_WATCH_KEY=initial-ok\n").unwrap();
+  cfg.env.env_files = vec!["watched.env".into()];
+  cfg.log_file = Some(log_path.to_string_lossy().into_owned());
+  let svc2 = build_logger(&cfg).unwrap();
+  let rt = NativeRuntime::boot_with_env(&cfg, &svc2.logger("cordis"), Some(&BTreeMap::new())).await.expect("boot watched runtime");
+  // Remove the watched explicit .env file to trigger a reload error.
+  std::fs::remove_file(&env_path).unwrap();
+  let logged = tokio::time::timeout(Duration::from_secs(5), async {
+    loop {
+      svc2.flush();
+      if let Ok(text) = std::fs::read_to_string(&log_path)
+        && text.contains("failed to reload .env files")
+      {
+        return true;
+      }
+      tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+  })
+  .await
+  .unwrap_or(false);
+  assert!(logged, "expected watcher to log .env reload error to {}", log_path.display());
+  rt.shutdown(None).await;
+}

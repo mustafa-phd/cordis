@@ -171,4 +171,59 @@ async fn native_runtime_persists_unified_ledger_on_shutdown_and_verify_ledger_va
     .is_err(),
     "tampered ledger must be rejected in signed mode"
   );
+
+  // 9. Multi-key --trust-key succeeds when any provided trusted key matches the signer.
+  let multi_verified = run_verify_ledger(&VerifyLedgerOptions {
+    ledger_path: ledger_path.to_string_lossy().into_owned(),
+    sig_path: Some(signed.signature_path.to_string_lossy().into_owned()),
+    trust_keys: vec![other_pk.to_string_lossy().into_owned(), pk_path.to_string_lossy().into_owned()],
+  })
+  .expect("multi-key --trust-key verification must succeed when signer is in trust set");
+  assert_eq!(multi_verified.signer_key_id, Some(kg.key_id));
+}
+
+#[tokio::test]
+async fn keygen_rollback_raw_secret_key_loading_and_unsupported_version_rejection() {
+  use cordis_cli::integrity::{load_secret_key, load_secret_key_async};
+  use cordis_integrity::{ML_DSA_65_SECRET_KEY_LEN, MlDsa65Keypair};
+
+  let dir = TempDir::new("keygen-boundary");
+
+  // 1. Rollback: if public-key write fails with force=false (e.g. out_public already exists),
+  //    the newly created secret key must be removed.
+  let sk_rollback = dir.path().join("rollback.sk");
+  let pk_existing = dir.path().join("existing.pk");
+  std::fs::write(&pk_existing, b"already-here").unwrap();
+  let rollback_err = run_keygen(&KeygenOptions { out_secret: sk_rollback.to_string_lossy().into_owned(), out_public: pk_existing.to_string_lossy().into_owned(), force: false })
+    .expect_err("keygen with force=false must fail when public key path already exists");
+  assert!(rollback_err.contains("refusing to overwrite existing public key"), "unexpected error: {rollback_err}");
+  assert!(!sk_rollback.exists(), "secret key must be rolled back when public key write fails");
+
+  // 2. Raw ML_DSA_65_SECRET_KEY_LEN (4032-byte) secret key loads via both sync and async loaders.
+  let kp = MlDsa65Keypair::generate().expect("generate keypair");
+  let raw_bytes = kp.secret_key().to_bytes();
+  assert_eq!(raw_bytes.len(), ML_DSA_65_SECRET_KEY_LEN);
+  let raw_sk_path = dir.path().join("raw.sk");
+  std::fs::write(&raw_sk_path, raw_bytes).unwrap();
+
+  let loaded_sync = load_secret_key(&raw_sk_path).expect("sync load of raw 4032-byte secret key");
+  let loaded_async = load_secret_key_async(&raw_sk_path).await.expect("async load of raw 4032-byte secret key");
+  assert_eq!(loaded_sync.to_bytes(), raw_bytes);
+  assert_eq!(loaded_async.to_bytes(), raw_bytes);
+
+  // 3. Unsupported secret-key envelope version must be rejected cleanly by both loaders.
+  #[derive(serde::Serialize)]
+  struct BadVersionEnvelope {
+    version: u16,
+    secret_key_bytes: Vec<u8>,
+  }
+  let bad_env_bytes = postcard::to_allocvec(&BadVersionEnvelope { version: 99, secret_key_bytes: raw_bytes.to_vec() }).unwrap();
+  assert_ne!(bad_env_bytes.len(), ML_DSA_65_SECRET_KEY_LEN);
+  let bad_env_path = dir.path().join("bad-version.sk");
+  std::fs::write(&bad_env_path, &bad_env_bytes).unwrap();
+
+  let sync_err = load_secret_key(&bad_env_path).expect_err("sync loader must reject unsupported version");
+  assert!(sync_err.contains("unsupported secret key version 99"), "got: {sync_err}");
+  let async_err = load_secret_key_async(&bad_env_path).await.expect_err("async loader must reject unsupported version");
+  assert!(async_err.contains("unsupported secret key version 99"), "got: {async_err}");
 }

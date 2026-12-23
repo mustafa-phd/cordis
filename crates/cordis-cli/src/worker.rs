@@ -568,8 +568,25 @@ pub mod builtin_registry {
 
     #[cfg(feature = "ssr")]
     reg_sync(map, "@cordisjs/ssr", |ctx, _| {
-      pn(&ctx, "std:ssr", cordis_ssr::RenderHead::new())?;
       let br = wasm_bridges::SsrBridge::new();
+      let mut head = cordis_ssr::RenderHead::new();
+      let hook_br = br.clone();
+      head.register_async_fn(move |info| {
+        let br = hook_br.clone();
+        let (path, title) = (info.path.clone(), info.title.clone());
+        async move {
+          br.collect_head_elements(&path, &title)
+            .await
+            .into_iter()
+            .map(|el| match el {
+              wasm::SsrHeadElement::Meta { name, content } => cordis_ssr::h("meta").attr("name", name).attr("content", content),
+              wasm::SsrHeadElement::Link { rel, href } => cordis_ssr::h("link").attr("rel", rel).attr("href", href),
+              wasm::SsrHeadElement::Style(css) => cordis_ssr::style(css),
+            })
+            .collect()
+        }
+      });
+      pn(&ctx, "std:ssr", head)?;
       pn(&ctx, SSR_BRIDGE_SERVICE, br.clone())?;
       pn(&ctx, wasm::SERVICE_SSR, wasm_bridges::ssr_rpc_service(br))?;
       Ok(EffectOutput::None)
@@ -629,12 +646,13 @@ mod runtime {
   use crate::config::{EnvLoadOptions, SignalKind, WorkerConfig, json_to_config_value, load_wasm_manifest_file};
   use crate::env::{ConfineError, canonicalize_under_canon_root, has_traversal_or_abs};
   use crate::env_loader::{load_cli_env_for_config_with_process_env, resolve_cli_env_files};
-  use crate::include::{ComponentMap, Include, IncludeConfig, PatchOptions, build_cli_config_override_patches};
+  use crate::include::{ComponentMap, Include, IncludeConfig, PatchOptions};
   use crate::integrity::{load_trust_store_from_paths, write_file_atomic};
   use crate::ipc::{
     DEFAULT_MAX_FRAME_SIZE, ExitPayload, HeartbeatPayload, IpcError, IpcMessage, StartPayload,
     async_io::{read_frame, write_frame},
   };
+  use crate::supervisor::ShutdownSignals;
 
   pub fn now_epoch_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
@@ -862,7 +880,7 @@ mod runtime {
       let cfg_dir = cfg_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(&base_dir);
       let penv = explicit_env.cloned().unwrap_or_else(|| std::env::vars().collect());
       let cfg_str = cfg_path.to_string_lossy().into_owned();
-      let env_map = Arc::new(load_cli_env_for_config_with_process_env(&cfg_str, &config.env, &penv).map_or_else(|_| penv.clone(), |r| r.loaded.env.as_map().clone()));
+      let env_map = Arc::new(load_cli_env_for_config_with_process_env(&cfg_str, &config.env, &penv).map_err(StartupError::boot)?.loaded.env.as_map().clone());
       let base_dir_canon = std::fs::canonicalize(&base_dir).unwrap_or_else(|_| base_dir.clone());
       let base_url = Url::from_directory_path(&base_dir_canon).map_err(|()| StartupError::boot(format!("invalid base directory: {}", base_dir_canon.display())))?;
       let (ctx, fs) = (Context::new(), Fs::with_base_url(base_url.clone()).map_err(StartupError::boot)?);
@@ -913,17 +931,29 @@ mod runtime {
         #[cfg(feature = "http")]
         Some(bridges.http_bridge.clone()),
       );
-      let mut patches = build_cli_wasm_patches(config, &base_dir, cfg_dir)?;
-      patches.extend(build_cli_config_override_patches(&cfg_path, config.mode.as_deref(), &config.config_overrides));
+      let patches = build_cli_wasm_patches(config, &base_dir, cfg_dir)?;
       let ienv: HashMap<String, String> = env_map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
       let env_prefix = config.env.env_prefix.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned);
-      let icfg = IncludeConfig { path: cfg_str.clone(), mode: config.mode.clone(), initial: None, patches, watch: config.watch, env: Some(Arc::new(ienv)), env_prefix, ..Default::default() };
+      let icfg = IncludeConfig {
+        path: cfg_str.clone(),
+        mode: config.mode.clone(),
+        initial: None,
+        patches,
+        watch: config.watch,
+        env: Some(Arc::new(ienv)),
+        env_prefix,
+        cli_overrides: config.config_overrides.clone(),
+        ..Default::default()
+      };
       let include = Include::start_with_wasm_loader(ctx.clone(), fs.clone(), icfg, components, loader.clone(), None).await.map_err(StartupError::boot)?;
       include.settle().await.map_err(StartupError::boot)?;
       let (watched_env_paths, env_watches, env_watch_task) = if config.watch {
         let (confined_paths, by_dir) = collect_confined_env_watch_targets(cfg_dir, &config.env, &penv, logger);
-        let (watches, task) =
-          if !by_dir.is_empty() { spawn_env_watcher(&fs, by_dir, cfg_str, config.env.clone(), penv, include.clone(), Arc::clone(&bridges.live_env), env_reload.clone()) } else { (Vec::new(), None) };
+        let (watches, task) = if !by_dir.is_empty() {
+          spawn_env_watcher(&fs, by_dir, cfg_str, config.env.clone(), penv, include.clone(), Arc::clone(&bridges.live_env), env_reload.clone(), logger.clone())
+        } else {
+          (Vec::new(), None)
+        };
         (confined_paths, watches, task)
       } else {
         (Vec::new(), Vec::new(), None)
@@ -1011,7 +1041,7 @@ mod runtime {
   #[allow(clippy::too_many_arguments)]
   fn spawn_env_watcher(
     fs: &Fs, by_dir: HashMap<PathBuf, HashSet<String>>, cfg_str: String, env_opts: EnvLoadOptions, penv: BTreeMap<String, String>, include: Include, live_env: LiveEnvMap,
-    env_reload: EnvReloadRegistry,
+    env_reload: EnvReloadRegistry, logger: Logger,
   ) -> (Vec<EnvWatchHandle>, Option<JoinHandle<()>>) {
     if by_dir.is_empty() {
       return (Vec::new(), None);
@@ -1045,14 +1075,25 @@ mod runtime {
     let task = tokio::spawn(async move {
       let deb = WatchDebouncer::with_limits(Duration::from_millis(50), Duration::from_millis(250), 1);
       run_debounced_channel_loop(rx, Arc::new(AtomicBool::new(false)), deb, move |_batch| {
-        let (cfg_str, env_opts, penv, include, live_env, env_reload) = (cfg_str.clone(), env_opts.clone(), penv.clone(), include.clone(), Arc::clone(&live_env), env_reload.clone());
+        let (cfg_str, env_opts, penv, include, live_env, env_reload, logger) =
+          (cfg_str.clone(), env_opts.clone(), penv.clone(), include.clone(), Arc::clone(&live_env), env_reload.clone(), logger.clone());
         async move {
-          if let Ok(res) = load_cli_env_for_config_with_process_env(&cfg_str, &env_opts, &penv) {
-            let next_map = Arc::new(res.loaded.env.as_map().clone());
-            let ienv: HashMap<String, String> = next_map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-            if include.refresh_with_env(Arc::new(ienv)).await.is_ok() {
-              *cordis_core::lock::write(&live_env) = next_map;
-              env_reload.reload_all().await;
+          match load_cli_env_for_config_with_process_env(&cfg_str, &env_opts, &penv) {
+            Ok(res) => {
+              let next_map = Arc::new(res.loaded.env.as_map().clone());
+              let ienv: HashMap<String, String> = next_map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+              match include.refresh_with_env(Arc::new(ienv)).await {
+                Ok(()) => {
+                  *cordis_core::lock::write(&live_env) = next_map;
+                  env_reload.reload_all().await;
+                }
+                Err(err) => {
+                  logger.error(vec![format!("failed to refresh config after .env reload: {err}").into()]);
+                }
+              }
+            }
+            Err(err) => {
+              logger.error(vec![format!("failed to reload .env files: {err}").into()]);
             }
           }
           true
@@ -1064,14 +1105,16 @@ mod runtime {
   }
 
   pub async fn run_in_process_with_env(config: WorkerConfig, explicit_env: Option<&BTreeMap<String, String>>) -> Result<i32, StartupError> {
+    let mut signals = ShutdownSignals::new().map_err(StartupError::boot)?;
     let svc = build_logger(&config)?;
     let rt = NativeRuntime::boot_with_env(&config, &svc.logger("cordis"), explicit_env).await?;
-    let _ = tokio::signal::ctrl_c().await;
-    rt.shutdown(Some(SignalKind::SigInt)).await;
+    let sig = signals.recv().await;
+    rt.shutdown(Some(sig)).await;
     Ok(0)
   }
 
   pub async fn run_supervised_worker(socket_path: &Path) -> Result<i32, IpcError> {
+    let mut signals = ShutdownSignals::new()?;
     let mut stream = UnixStream::connect(socket_path).await?;
     let Some(IpcMessage::ConfigBootstrap(bs)) = read_frame(&mut stream, DEFAULT_MAX_FRAME_SIZE).await? else {
       return Ok(1);
@@ -1092,6 +1135,7 @@ mod runtime {
     };
     let start = IpcMessage::Start(StartPayload { daemon: bs.config.daemon.clone() });
     write_frame(&mut stream, &start, DEFAULT_MAX_FRAME_SIZE).await?;
+    let (mut rd, mut wr) = stream.into_split();
     let heartbeat_interval_ms = bs.config.daemon.heartbeat_interval_ms.filter(|&ms| ms > 0).or_else(|| bs.config.daemon.heartbeat_timeout_ms.filter(|&ms| ms > 0).map(|ms| (ms / 3).max(1)));
     let mut heartbeat = heartbeat_interval_ms.map(|ms| {
       let period = Duration::from_millis(ms);
@@ -1100,25 +1144,39 @@ mod runtime {
       iv
     });
     loop {
-      tokio::select! {
-          msg = read_frame(&mut stream, DEFAULT_MAX_FRAME_SIZE) => match msg? {
-              Some(IpcMessage::Exit(ExitPayload { signal, .. })) => { rt.shutdown(signal).await; return Ok(0); }
-              None => { rt.shutdown(None).await; return Ok(0); }
-              _ => {}
-          },
-          _ = async {
-              match heartbeat.as_mut() {
-                  Some(iv) => { iv.tick().await; }
-                  None => std::future::pending::<()>().await,
-              }
-          } => {
-              let hb = IpcMessage::Heartbeat(HeartbeatPayload { timestamp_ms: now_epoch_ms() });
-              if write_frame(&mut stream, &hb, DEFAULT_MAX_FRAME_SIZE).await.is_err() {
-                  rt.shutdown(None).await;
-                  return Ok(0);
-              }
-          }
-          _ = tokio::signal::ctrl_c() => { rt.shutdown(Some(SignalKind::SigInt)).await; return Ok(0); }
+      let mut read_fut = std::pin::pin!(read_frame(&mut rd, DEFAULT_MAX_FRAME_SIZE));
+      let msg = loop {
+        tokio::select! {
+            res = &mut read_fut => break res,
+            _ = async {
+                match heartbeat.as_mut() {
+                    Some(iv) => { iv.tick().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                let hb = IpcMessage::Heartbeat(HeartbeatPayload { timestamp_ms: now_epoch_ms() });
+                if write_frame(&mut wr, &hb, DEFAULT_MAX_FRAME_SIZE).await.is_err() {
+                    rt.shutdown(None).await;
+                    return Ok(0);
+                }
+            }
+            sig = signals.recv() => {
+                let _ = write_frame(&mut wr, &IpcMessage::Exit(ExitPayload { signal: Some(sig), reason: None }), DEFAULT_MAX_FRAME_SIZE).await;
+                rt.shutdown(Some(sig)).await;
+                return Ok(0);
+            }
+        }
+      };
+      match msg? {
+        Some(IpcMessage::Exit(ExitPayload { signal, .. })) => {
+          rt.shutdown(signal).await;
+          return Ok(0);
+        }
+        None => {
+          rt.shutdown(None).await;
+          return Ok(0);
+        }
+        _ => {}
       }
     }
   }

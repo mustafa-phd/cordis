@@ -30,7 +30,7 @@ server = ["dep:cordis-server"]
 http = ["dep:cordis-http"]
 timer = ["dep:cordis-timer"]
 ssr = ["dep:cordis-ssr"]
-template = ["dep:cordis-template", "dep:cordis-ssr"]
+template = ["dep:cordis-template", "ssr"]
 hmr = [
   "dep:ntex",
   "dep:cordis-core",
