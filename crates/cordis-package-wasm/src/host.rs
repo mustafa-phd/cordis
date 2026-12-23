@@ -3675,6 +3675,119 @@ impl wit_v2::kv::Host for WasmStoreState {
             |r: KvListKeysResponse| r.keys
         )
     }
+    async fn list_keys_page(
+        &mut self,
+        store: String,
+        prefix: Option<String>,
+        cursor: Option<String>,
+        limit: Option<u32>,
+    ) -> Result<wit_v2::kv::ListKeysPageResult, String> {
+        let map = |r: KvListKeysPageResponse| wit_v2::kv::ListKeysPageResult {
+            keys: r.keys,
+            list_complete: r.list_complete,
+            cursor: r.cursor,
+        };
+        wit_dispatch!(
+            self,
+            SERVICE_KV,
+            store
+                .len()
+                .saturating_add(prefix.as_ref().map_or(0, String::len))
+                .saturating_add(cursor.as_ref().map_or(0, String::len))
+                .saturating_add(4),
+            TypedBridge::Kv => |kv| {
+                self.caller_context.check_kv_store(&store)?;
+                let page = kv.list_keys_page_with_budget(
+                    &store,
+                    prefix.as_deref(),
+                    cursor.as_deref(),
+                    limit.map(|l| l as usize),
+                    self.max_payload_bytes,
+                )?;
+                self.check_payload_size(
+                    estimate_string_list_bytes(&page.keys)
+                        .saturating_add(page.cursor.as_ref().map_or(0, String::len))
+                        .saturating_add(2),
+                )?;
+                Ok(map(page))
+            },
+            "list_keys_page",
+            KvListKeysPageRequest { store, prefix, cursor, limit } => KvListKeysPageResponse,
+            map
+        )
+    }
+    async fn get_many(
+        &mut self,
+        store: String,
+        keys: Vec<String>,
+    ) -> Result<Vec<Option<Vec<u8>>>, String> {
+        wit_dispatch!(
+            self,
+            SERVICE_KV,
+            store.len().saturating_add(estimate_string_list_bytes(&keys)),
+            TypedBridge::Kv => |kv| {
+                self.caller_context.check_kv_store(&store)?;
+                let values = kv.get_many(&store, &keys)?;
+                let resp_bytes = values.iter().fold(0usize, |acc, v| {
+                    acc.saturating_add(v.as_ref().map_or(1, |b| b.len().saturating_add(1)))
+                });
+                self.check_payload_size(resp_bytes)?;
+                Ok(values)
+            },
+            "get_many",
+            KvGetManyRequest { store, keys } => KvGetManyResponse,
+            |r: KvGetManyResponse| r.values
+        )
+    }
+    async fn set_many(
+        &mut self,
+        store: String,
+        entries: Vec<wit_v2::kv::SetManyEntry>,
+    ) -> Result<(), String> {
+        let req_bytes = store
+            .len()
+            .saturating_add(entries.iter().fold(0usize, |acc, e| {
+                acc.saturating_add(e.key.len())
+                    .saturating_add(e.value.len())
+                    .saturating_add(9)
+            }));
+        let entries: Vec<KvSetManyEntry> = entries
+            .into_iter()
+            .map(|e| KvSetManyEntry {
+                key: e.key,
+                value: e.value,
+                ttl_ms: e.ttl_ms,
+            })
+            .collect();
+        wit_dispatch!(
+            self,
+            SERVICE_KV,
+            req_bytes,
+            TypedBridge::Kv => |kv| {
+                self.caller_context.check_kv_store(&store)?;
+                kv.set_many(&store, entries)
+            },
+            "set_many",
+            KvSetManyRequest { store, entries } => (),
+            |()| ()
+        )
+    }
+    async fn delete_many(&mut self, store: String, keys: Vec<String>) -> Result<Vec<bool>, String> {
+        wit_dispatch!(
+            self,
+            SERVICE_KV,
+            store.len().saturating_add(estimate_string_list_bytes(&keys)),
+            TypedBridge::Kv => |kv| {
+                self.caller_context.check_kv_store(&store)?;
+                let deleted = kv.delete_many(&store, &keys)?;
+                self.check_payload_size(deleted.len())?;
+                Ok(deleted)
+            },
+            "delete_many",
+            KvDeleteManyRequest { store, keys } => KvDeleteManyResponse,
+            |r: KvDeleteManyResponse| r.deleted
+        )
+    }
     async fn increment(
         &mut self,
         store: String,

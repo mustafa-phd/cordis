@@ -1004,3 +1004,424 @@ fn kv_store_zero_ttl_writes_validate_inputs_delete_keys_and_avoid_empty_buckets(
     assert_eq!(kv.get("cas-pop", "k"), None);
     assert!(!kv.contains_store_bucket("cas-pop"));
 }
+
+#[tokio::test]
+async fn kv_list_keys_page_enumerates_over_1mib_store_via_store_and_rpc() {
+    use cordis_package_wasm::limits::DEFAULT_MAX_PAYLOAD_BYTES;
+
+    let kv = KvStore::new();
+    let mut expected = Vec::with_capacity(2_000);
+    for i in 0..2_000usize {
+        // 1,000-byte keys -> ~2 MiB total key material, exceeding 1 MiB DEFAULT_MAX_PAYLOAD_BYTES.
+        let key = format!("k:{i:04}:{}", "x".repeat(993));
+        assert_eq!(key.len(), 1_000);
+        kv.set("big", key.clone(), vec![1]).unwrap();
+        expected.push(key);
+    }
+    expected.sort();
+
+    // 1. Direct KvStore pagination.
+    let mut collected = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0usize;
+    loop {
+        let page = kv
+            .list_keys_page("big", None, cursor.as_deref(), None)
+            .unwrap();
+        pages += 1;
+        assert!(!page.keys.is_empty());
+        let encoded = encode_postcard(&page).unwrap();
+        assert!(
+            encoded.len() <= DEFAULT_MAX_PAYLOAD_BYTES,
+            "page {pages} encoded {} bytes > {DEFAULT_MAX_PAYLOAD_BYTES}",
+            encoded.len()
+        );
+        collected.extend(page.keys);
+        if page.list_complete {
+            assert!(page.cursor.is_none());
+            break;
+        }
+        assert!(page.cursor.is_some());
+        cursor = page.cursor;
+    }
+    assert!(
+        pages >= 2,
+        "expected >=2 pages for 2,000 x 1,000-byte keys, got {pages}"
+    );
+    assert_eq!(collected, expected);
+
+    // Verify byte-budget early stop triggers well below the 1,000-key cap.
+    let small_budget = 4_096usize;
+    let p_budget = kv
+        .list_keys_page_with_budget("big", None, None, Some(1_000), small_budget)
+        .unwrap();
+    assert!(!p_budget.list_complete);
+    assert!(
+        p_budget.keys.len() < 10,
+        "expected byte budget to cap page well below 1,000 keys, got {}",
+        p_budget.keys.len()
+    );
+    assert!(encode_postcard(&p_budget).unwrap().len() <= small_budget);
+
+    // 2. Postcard RPC pagination via kv_rpc_service.
+    let svc = kv_rpc_service(kv);
+    let caller = WasmRpcCallerContext::for_plugin(
+        1,
+        Arc::new(HashSet::new()),
+        &WasmResourceLimits::default(),
+    )
+    .with_plugin_name("pager")
+    .with_allowed_kv_stores(Arc::new(HashSet::from(["big".to_owned()])));
+
+    let mut rpc_collected = Vec::new();
+    let mut rpc_cursor: Option<String> = None;
+    loop {
+        let raw = svc
+            .call_with_context(
+                &caller,
+                "list_keys_page",
+                encode_postcard(&KvListKeysPageRequest {
+                    store: "big".to_owned(),
+                    prefix: None,
+                    cursor: rpc_cursor.clone(),
+                    limit: Some(5_000), // clamped to 1,000 and bounded by 1 MiB
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(raw.len() <= DEFAULT_MAX_PAYLOAD_BYTES);
+        let page: KvListKeysPageResponse = decode_postcard(&raw).unwrap();
+        rpc_collected.extend(page.keys);
+        if page.list_complete {
+            assert!(page.cursor.is_none());
+            break;
+        }
+        rpc_cursor = page.cursor;
+        assert!(rpc_cursor.is_some());
+    }
+    assert_eq!(rpc_collected, expected);
+}
+
+#[test]
+fn kv_list_keys_page_prefix_cursor_limit_and_expired_keys() {
+    let kv = KvStore::new();
+    // Limit 0 rejected.
+    assert!(kv.list_keys_page("s", None, None, Some(0)).is_err());
+    // Missing store returns complete empty page.
+    let empty = kv.list_keys_page("missing", None, None, Some(10)).unwrap();
+    assert!(empty.keys.is_empty() && empty.list_complete && empty.cursor.is_none());
+
+    // Populate live + soon-to-expire keys across prefixes.
+    kv.set("s", "a:01".to_owned(), b"1".to_vec()).unwrap();
+    kv.set_with_ttl("s", "a:02".to_owned(), b"2".to_vec(), 15)
+        .unwrap();
+    kv.set("s", "a:03".to_owned(), b"3".to_vec()).unwrap();
+    kv.set_with_ttl("s", "a:04".to_owned(), b"4".to_vec(), 15)
+        .unwrap();
+    kv.set("s", "a:05".to_owned(), b"5".to_vec()).unwrap();
+    kv.set_with_ttl("s", "a:06".to_owned(), b"6".to_vec(), 15)
+        .unwrap();
+    kv.set_with_ttl("s", "a:07".to_owned(), b"7".to_vec(), 15)
+        .unwrap();
+    kv.set("s", "b:01".to_owned(), b"b".to_vec()).unwrap();
+
+    std::thread::sleep(std::time::Duration::from_millis(30));
+
+    // Page size 2 under prefix "a:": page 1 -> [a:01, a:03], not complete; page 2 -> [a:05], complete
+    // even though expired keys a:06 and a:07 follow a:05.
+    let p1 = kv.list_keys_page("s", Some("a:"), None, Some(2)).unwrap();
+    assert_eq!(p1.keys, vec!["a:01", "a:03"]);
+    assert!(!p1.list_complete);
+    assert_eq!(p1.cursor.as_deref(), Some("a:03"));
+
+    let p2 = kv
+        .list_keys_page("s", Some("a:"), p1.cursor.as_deref(), Some(2))
+        .unwrap();
+    assert_eq!(p2.keys, vec!["a:05"]);
+    assert!(p2.list_complete);
+    assert!(p2.cursor.is_none());
+
+    // Cursor before prefix still filters strictly to prefix.
+    let p_before = kv
+        .list_keys_page("s", Some("b:"), Some("a:01"), Some(10))
+        .unwrap();
+    assert_eq!(p_before.keys, vec!["b:01"]);
+    assert!(p_before.list_complete);
+}
+
+#[test]
+fn kv_batch_ops_get_set_delete_many_atomicity_caps_and_ttl() {
+    let kv = KvStore::with_limits(KvStoreLimits {
+        max_entries_per_store: 3,
+        max_key_bytes: 16,
+        max_value_bytes: 32,
+        max_total_bytes_per_store: 40,
+        ..KvStoreLimits::default()
+    });
+
+    // Seed one entry.
+    kv.set("s", "k1".to_owned(), b"v1".to_vec()).unwrap();
+
+    // Atomic rollback on entry quota breach (1 existing + 3 new = 4 > 3): zero new keys written.
+    let err = kv
+        .set_many(
+            "s",
+            vec![
+                KvSetManyEntry {
+                    key: "k2".to_owned(),
+                    value: b"v2".to_vec(),
+                    ttl_ms: None,
+                },
+                KvSetManyEntry {
+                    key: "k3".to_owned(),
+                    value: b"v3".to_vec(),
+                    ttl_ms: None,
+                },
+                KvSetManyEntry {
+                    key: "k4".to_owned(),
+                    value: b"v4".to_vec(),
+                    ttl_ms: None,
+                },
+            ],
+        )
+        .unwrap_err();
+    assert!(err.contains("entry quota exceeded"), "{err}");
+    assert_eq!(kv.list_keys("s", None), vec!["k1"]);
+
+    // Atomic rollback on byte quota breach: k1 (4 bytes) + k2 (22 bytes) + k3 (22 bytes) = 48 > 40.
+    let err = kv
+        .set_many(
+            "s",
+            vec![
+                KvSetManyEntry {
+                    key: "k2".to_owned(),
+                    value: vec![b'a'; 20],
+                    ttl_ms: None,
+                },
+                KvSetManyEntry {
+                    key: "k3".to_owned(),
+                    value: vec![b'b'; 20],
+                    ttl_ms: None,
+                },
+            ],
+        )
+        .unwrap_err();
+    assert!(err.contains("byte quota exceeded"), "{err}");
+    assert_eq!(kv.list_keys("s", None), vec!["k1"]);
+
+    // Atomic rollback on invalid key in batch: zero entries written.
+    let err = kv
+        .set_many(
+            "s",
+            vec![
+                KvSetManyEntry {
+                    key: "k2".to_owned(),
+                    value: b"ok".to_vec(),
+                    ttl_ms: None,
+                },
+                KvSetManyEntry {
+                    key: String::new(),
+                    value: b"bad".to_vec(),
+                    ttl_ms: None,
+                },
+            ],
+        )
+        .unwrap_err();
+    assert!(err.contains("non-empty"), "{err}");
+    assert_eq!(kv.list_keys("s", None), vec!["k1"]);
+
+    // Valid atomic set_many with overwrite, duplicate key (last write wins), TTL, and Some(0) delete.
+    kv.set_many(
+        "s",
+        vec![
+            KvSetManyEntry {
+                key: "k1".to_owned(),
+                value: b"deleted".to_vec(),
+                ttl_ms: Some(0),
+            },
+            KvSetManyEntry {
+                key: "k2".to_owned(),
+                value: b"first".to_vec(),
+                ttl_ms: None,
+            },
+            KvSetManyEntry {
+                key: "k2".to_owned(),
+                value: b"second".to_vec(),
+                ttl_ms: None,
+            },
+            KvSetManyEntry {
+                key: "k3".to_owned(),
+                value: b"short".to_vec(),
+                ttl_ms: Some(20),
+            },
+        ],
+    )
+    .unwrap();
+
+    // get_many preserves input key order.
+    let got = kv
+        .get_many(
+            "s",
+            &[
+                "k3".to_owned(),
+                "k1".to_owned(),
+                "k2".to_owned(),
+                "missing".to_owned(),
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        got,
+        vec![
+            Some(b"short".to_vec()),
+            None,
+            Some(b"second".to_vec()),
+            None,
+        ]
+    );
+
+    // Wait for k3 to expire; get_many returns None for expired k3.
+    std::thread::sleep(std::time::Duration::from_millis(35));
+    let got_after = kv
+        .get_many("s", &["k3".to_owned(), "k2".to_owned()])
+        .unwrap();
+    assert_eq!(got_after, vec![None, Some(b"second".to_vec())]);
+
+    // delete_many reports per-key live deletion flags in order and prunes empty bucket.
+    let del = kv
+        .delete_many(
+            "s",
+            &[
+                "k3".to_owned(), // expired -> false
+                "k2".to_owned(), // live -> true
+                "k2".to_owned(), // duplicate already deleted -> false
+                "missing".to_owned(),
+            ],
+        )
+        .unwrap();
+    assert_eq!(del, vec![false, true, false, false]);
+    assert!(!kv.contains_store_bucket("s"));
+
+    // Batch cap (>100) rejected on get_many, set_many, delete_many.
+    let too_many_keys: Vec<String> = (0..101).map(|i| format!("k{i}")).collect();
+    assert!(kv.get_many("s", &too_many_keys).is_err());
+    assert!(kv.delete_many("s", &too_many_keys).is_err());
+    let too_many_entries: Vec<KvSetManyEntry> = (0..101)
+        .map(|i| KvSetManyEntry {
+            key: format!("k{i}"),
+            value: vec![1],
+            ttl_ms: None,
+        })
+        .collect();
+    assert!(kv.set_many("s", too_many_entries).is_err());
+}
+
+#[tokio::test]
+async fn kv_rpc_service_enforces_allowlist_and_payload_caps_for_pagination_and_batch_routes() {
+    let kv = KvStore::new();
+    let svc = kv_rpc_service(kv.clone());
+    let caller = WasmRpcCallerContext::for_plugin(
+        7,
+        Arc::new(HashSet::new()),
+        &WasmResourceLimits::default(),
+    )
+    .with_plugin_name("batch-plugin")
+    .with_allowed_kv_stores(Arc::new(HashSet::from(["allowed".to_owned()])));
+
+    // Store allowlist enforced on all four new RPC routes.
+    for (method, payload) in [
+        (
+            "list_keys_page",
+            encode_postcard(&KvListKeysPageRequest {
+                store: "forbidden".to_owned(),
+                prefix: None,
+                cursor: None,
+                limit: Some(10),
+            })
+            .unwrap(),
+        ),
+        (
+            "get_many",
+            encode_postcard(&KvGetManyRequest {
+                store: "forbidden".to_owned(),
+                keys: vec!["k1".to_owned()],
+            })
+            .unwrap(),
+        ),
+        (
+            "set_many",
+            encode_postcard(&KvSetManyRequest {
+                store: "forbidden".to_owned(),
+                entries: vec![KvSetManyEntry {
+                    key: "k1".to_owned(),
+                    value: b"v1".to_vec(),
+                    ttl_ms: None,
+                }],
+            })
+            .unwrap(),
+        ),
+        (
+            "delete_many",
+            encode_postcard(&KvDeleteManyRequest {
+                store: "forbidden".to_owned(),
+                keys: vec!["k1".to_owned()],
+            })
+            .unwrap(),
+        ),
+    ] {
+        let err = svc
+            .call_with_context(&caller, method, payload)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("batch-plugin") && err.contains("allowed_kv_stores"),
+            "method {method}: {err}"
+        );
+    }
+
+    // Response payload cap (>1 MiB) enforced on get_many.
+    kv.set("allowed", "big1".to_owned(), vec![b'a'; 600 * 1024])
+        .unwrap();
+    kv.set("allowed", "big2".to_owned(), vec![b'b'; 600 * 1024])
+        .unwrap();
+    let resp_err = svc
+        .call_with_context(
+            &caller,
+            "get_many",
+            encode_postcard(&KvGetManyRequest {
+                store: "allowed".to_owned(),
+                keys: vec!["big1".to_owned(), "big2".to_owned()],
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert!(resp_err.contains("exceeds maximum"), "{resp_err}");
+
+    // Request payload cap (>1 MiB) enforced on set_many.
+    let req_err = svc
+        .call_with_context(
+            &caller,
+            "set_many",
+            encode_postcard(&KvSetManyRequest {
+                store: "allowed".to_owned(),
+                entries: vec![
+                    KvSetManyEntry {
+                        key: "p1".to_owned(),
+                        value: vec![1u8; 600 * 1024],
+                        ttl_ms: None,
+                    },
+                    KvSetManyEntry {
+                        key: "p2".to_owned(),
+                        value: vec![2u8; 600 * 1024],
+                        ttl_ms: None,
+                    },
+                ],
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert!(req_err.contains("exceeds maximum"), "{req_err}");
+}

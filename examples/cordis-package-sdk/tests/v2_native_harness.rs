@@ -858,3 +858,83 @@ fn v2_kv_ttl_increment_and_compare_and_swap_round_trip() {
     assert_eq!(kv::get("cache", "ephemeral").unwrap(), None);
     assert!(!kv::exists("cache", "ephemeral").unwrap());
 }
+
+#[test]
+fn v2_kv_list_keys_page_and_batch_ops_round_trip() {
+    let _harness = TestHarness::new();
+
+    kv::set_many(
+        "batch",
+        &[
+            kv::SetManyEntry {
+                key: String::from("item:1"),
+                value: b"v1".to_vec(),
+                ttl_ms: None,
+            },
+            kv::SetManyEntry {
+                key: String::from("item:2"),
+                value: b"v2".to_vec(),
+                ttl_ms: Some(60_000),
+            },
+            kv::SetManyEntry {
+                key: String::from("item:3"),
+                value: b"v3".to_vec(),
+                ttl_ms: None,
+            },
+            kv::SetManyEntry {
+                key: String::from("other:1"),
+                value: b"o1".to_vec(),
+                ttl_ms: None,
+            },
+        ],
+    )
+    .unwrap();
+
+    let got = kv::get_many(
+        "batch",
+        &[
+            String::from("item:3"),
+            String::from("missing"),
+            String::from("item:1"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(got, vec![Some(b"v3".to_vec()), None, Some(b"v1".to_vec())]);
+
+    let p1 = kv::list_keys_page("batch", Some("item:"), None, Some(2)).unwrap();
+    assert_eq!(p1.keys, vec!["item:1", "item:2"]);
+    assert!(!p1.list_complete);
+    assert_eq!(p1.cursor.as_deref(), Some("item:2"));
+
+    let p2 = kv::list_keys_page("batch", Some("item:"), p1.cursor.as_deref(), Some(2)).unwrap();
+    assert_eq!(p2.keys, vec!["item:3"]);
+    assert!(p2.list_complete);
+    assert!(p2.cursor.is_none());
+
+    // Delete item:2 via set_many ttl_ms = Some(0), then delete_many remaining.
+    kv::set_many(
+        "batch",
+        &[kv::SetManyEntry {
+            key: String::from("item:2"),
+            value: Vec::new(),
+            ttl_ms: Some(0),
+        }],
+    )
+    .unwrap();
+    let del = kv::delete_many(
+        "batch",
+        &[
+            String::from("item:2"),
+            String::from("item:1"),
+            String::from("item:3"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(del, vec![false, true, true]);
+
+    // Batch size > 100 rejected.
+    let too_many: Vec<String> = (0..101).map(|i| format!("k{i}")).collect();
+    assert!(kv::get_many("batch", &too_many).is_err());
+    assert!(kv::delete_many("batch", &too_many).is_err());
+    assert!(kv::list_keys_page("batch", None, None, Some(0)).is_err());
+}
