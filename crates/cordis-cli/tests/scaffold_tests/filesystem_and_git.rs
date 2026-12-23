@@ -1,6 +1,6 @@
 use cordis_cli::scaffold::{CreateArgs, ScaffoldOptions, run_scaffold_with_args};
 
-use crate::harness::{CliRunOptions, make_temp_dir, run_cli, run_cli_with};
+use crate::harness::{CliRunOptions, TempDir, run_cli, run_cli_with};
 
 #[test]
 fn dry_run_prints_planned_actions_and_leaves_disk_untouched() {
@@ -15,12 +15,11 @@ fn dry_run_prints_planned_actions_and_leaves_disk_untouched() {
     assert!(!r1.cwd.join("demo").exists());
 
     // 2. --dry-run on existing non-empty directory with --force leaves files untouched
-    let cwd2 = make_temp_dir("dry-run-existing");
+    let cwd2 = TempDir::new("dry-run-existing");
     std::fs::create_dir_all(cwd2.join("demo/.git")).unwrap();
     std::fs::write(cwd2.join("demo/keep.txt"), "do-not-delete").unwrap();
     let r2 = run_cli_with(CliRunOptions {
-        cwd: cwd2,
-        cleanup: true,
+        cwd: &cwd2,
         args: &["demo", "--template", "wasm-plugin", "--dry-run", "--force"],
         stdin_data: None,
         extra_env: &[],
@@ -35,12 +34,11 @@ fn dry_run_prints_planned_actions_and_leaves_disk_untouched() {
     assert!(!r2.cwd.join("demo/Cargo.toml").exists());
 
     // 3. Dry run with --yes on non-empty dir without --force fails validation without modifying disk
-    let cwd3 = make_temp_dir("dry-run-non-empty-fail");
+    let cwd3 = TempDir::new("dry-run-non-empty-fail");
     std::fs::create_dir_all(cwd3.join("demo")).unwrap();
     std::fs::write(cwd3.join("demo/keep.txt"), "safe").unwrap();
     let r3 = run_cli_with(CliRunOptions {
-        cwd: cwd3,
-        cleanup: true,
+        cwd: &cwd3,
         args: &["demo", "--template", "rust-app", "--yes", "--dry-run"],
         stdin_data: None,
         extra_env: &[],
@@ -56,14 +54,13 @@ fn dry_run_prints_planned_actions_and_leaves_disk_untouched() {
 #[test]
 fn force_flag_clears_non_git_entries_and_preserves_git() {
     for flag in ["--force", "-f"] {
-        let cwd = make_temp_dir("force-alias");
+        let cwd = TempDir::new("force-alias");
         std::fs::create_dir_all(cwd.join("demo/.git")).unwrap();
         std::fs::write(cwd.join("demo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
         std::fs::write(cwd.join("demo/stale.txt"), "old").unwrap();
 
         let r = run_cli_with(CliRunOptions {
-            cwd,
-            cleanup: true,
+            cwd: &cwd,
             args: &["demo", "--template", "rust-app", "--yes", flag],
             stdin_data: None,
             extra_env: &[],
@@ -84,15 +81,14 @@ fn force_flag_clears_non_git_entries_and_preserves_git() {
 fn refuses_symlink_target_directory() {
     use std::os::unix::fs::symlink;
 
-    let cwd = make_temp_dir("symlink-target");
+    let cwd = TempDir::new("symlink-target");
     let real_dir = cwd.join("real-dir");
     std::fs::create_dir_all(&real_dir).unwrap();
     std::fs::write(real_dir.join("keep.txt"), "untouched").unwrap();
     symlink(&real_dir, cwd.join("linked-app")).unwrap();
 
     let r = run_cli_with(CliRunOptions {
-        cwd,
-        cleanup: true,
+        cwd: &cwd,
         args: &["linked-app", "--yes", "--force"],
         stdin_data: None,
         extra_env: &[],
@@ -107,7 +103,7 @@ fn refuses_symlink_target_directory() {
 
 #[test]
 fn refuses_to_overwrite_non_empty_cwd_or_ancestors_in_all_modes() {
-    let base = make_temp_dir("refuse-ancestors");
+    let base = TempDir::new("refuse-ancestors");
     let parent = base.join("workspace");
     let workdir = parent.join("app");
     std::fs::create_dir_all(&workdir).unwrap();
@@ -127,8 +123,7 @@ fn refuses_to_overwrite_non_empty_cwd_or_ancestors_in_all_modes() {
     for target in targets {
         // 1. --force + --yes must fail with exit code 1
         let r_forced = run_cli_with(CliRunOptions {
-            cwd: workdir.clone(),
-            cleanup: false,
+            cwd: &workdir,
             args: &[target, "--template", "rust-app", "--yes", "--force"],
             stdin_data: None,
             extra_env: &[],
@@ -146,8 +141,7 @@ fn refuses_to_overwrite_non_empty_cwd_or_ancestors_in_all_modes() {
 
         // 2. --dry-run + --force must also fail with exit code 1
         let r_dry = run_cli_with(CliRunOptions {
-            cwd: workdir.clone(),
-            cleanup: false,
+            cwd: &workdir,
             args: &[target, "--template", "rust-app", "--dry-run", "--force"],
             stdin_data: None,
             extra_env: &[],
@@ -165,8 +159,7 @@ fn refuses_to_overwrite_non_empty_cwd_or_ancestors_in_all_modes() {
 
         // 3. Interactive confirmation ("y\n") must fail BEFORE deleting
         let r_interactive = run_cli_with(CliRunOptions {
-            cwd: workdir.clone(),
-            cleanup: false,
+            cwd: &workdir,
             args: &[target, "--template", "rust-app"],
             stdin_data: Some("y\n"),
             extra_env: &[],
@@ -206,17 +199,14 @@ fn refuses_to_overwrite_non_empty_cwd_or_ancestors_in_all_modes() {
     );
     assert!(!workdir.join("Cargo.toml").exists());
     assert!(!parent.join("Cargo.toml").exists());
-
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]
 fn allows_scaffolding_into_empty_cwd_and_non_empty_sibling() {
     // 1. Scaffolding into an empty current directory (`.`) still succeeds.
-    let empty_cwd = make_temp_dir("empty-dot");
+    let empty_cwd = TempDir::new("empty-dot");
     let r_dot = run_cli_with(CliRunOptions {
-        cwd: empty_cwd,
-        cleanup: true,
+        cwd: &empty_cwd,
         args: &[".", "--template", "rust-app", "--yes"],
         stdin_data: None,
         extra_env: &[],
@@ -227,7 +217,7 @@ fn allows_scaffolding_into_empty_cwd_and_non_empty_sibling() {
     assert!(r_dot.cwd.join("src/main.rs").exists());
 
     // 2. Overwriting a non-empty sibling directory (including shared-prefix `app` from `app2`) succeeds.
-    let base = make_temp_dir("sibling-overwrite");
+    let base = TempDir::new("sibling-overwrite");
     let sibling = base.join("app");
     let workdir = base.join("app2");
     std::fs::create_dir_all(&sibling).unwrap();
@@ -236,8 +226,7 @@ fn allows_scaffolding_into_empty_cwd_and_non_empty_sibling() {
     std::fs::write(workdir.join("cwd.txt"), "keep-me").unwrap();
 
     let r_sib = run_cli_with(CliRunOptions {
-        cwd: workdir.clone(),
-        cleanup: false,
+        cwd: &workdir,
         args: &["../app", "--template", "wasm-plugin", "--yes", "--force"],
         stdin_data: None,
         extra_env: &[],
@@ -251,14 +240,12 @@ fn allows_scaffolding_into_empty_cwd_and_non_empty_sibling() {
         std::fs::read_to_string(workdir.join("cwd.txt")).unwrap(),
         "keep-me"
     );
-
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[cfg(unix)]
 #[test]
 fn init_git_succeeds_via_scaffold_api() {
-    let cwd = make_temp_dir("git-api");
+    let cwd = TempDir::new("git-api");
     let code = run_scaffold_with_args(
         ScaffoldOptions::default(),
         CreateArgs {
@@ -271,5 +258,4 @@ fn init_git_succeeds_via_scaffold_api() {
     );
     assert_eq!(code, 0);
     assert!(cwd.join("git-app/.git").is_dir());
-    let _ = std::fs::remove_dir_all(&cwd);
 }

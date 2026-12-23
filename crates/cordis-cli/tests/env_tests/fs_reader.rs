@@ -1,21 +1,54 @@
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use cordis_cli::env::{
     DEFAULT_MAX_ENV_FILE_BYTES, EnvConfig, EnvError, FileReader, FsFileReader, load_env_with_config,
 };
 
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("cordis-env-{label}-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for TempDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::ffi::OsStr> for TempDir {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.0.as_os_str()
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn fs_file_reader_io_error_includes_resolved_path() {
-    let unique = format!(
-        "cordis-env-io-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    let dir = std::env::temp_dir().join(unique);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("io-test");
     let env_path = dir.join(".env");
     // Invalid UTF-8 triggers an Io error on std::fs::read_to_string across all platforms.
     std::fs::write(&env_path, [0xff, 0xfe]).unwrap();
@@ -24,8 +57,6 @@ fn fs_file_reader_io_error_includes_resolved_path() {
     let direct_err = reader.read_to_string("./.env").unwrap_err();
     let cascade_err =
         load_env_with_config(&reader, &BTreeMap::new(), &EnvConfig::default()).unwrap_err();
-
-    let _ = std::fs::remove_dir_all(&dir);
 
     let expected_path = dir.join("./.env").display().to_string();
     assert!(matches!(direct_err, EnvError::Io(_)), "got: {direct_err:?}");
@@ -48,7 +79,7 @@ fn fs_file_reader_io_error_includes_resolved_path() {
 fn fs_file_reader_permission_denied_includes_resolved_path() {
     use std::os::unix::fs::symlink;
 
-    let root = unique_temp_dir("perm-test");
+    let root = TempDir::new("perm-test");
     let base_dir = root.join("base");
     std::fs::create_dir_all(&base_dir).unwrap();
     let outside = root.join("outside.env");
@@ -60,8 +91,6 @@ fn fs_file_reader_permission_denied_includes_resolved_path() {
     let direct_err = reader.read_to_string("./.env.local").unwrap_err();
     let cascade_err =
         load_env_with_config(&reader, &BTreeMap::new(), &EnvConfig::default()).unwrap_err();
-
-    let _ = std::fs::remove_dir_all(&root);
 
     let expected_path = base_dir.join("./.env.local").display().to_string();
     assert!(
@@ -84,16 +113,7 @@ fn fs_file_reader_permission_denied_includes_resolved_path() {
 
 #[test]
 fn fs_file_reader_missing_explicit_env_file_returns_not_found_with_path() {
-    let unique = format!(
-        "cordis-env-missing-explicit-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    let dir = std::env::temp_dir().join(unique);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("missing-explicit");
 
     let reader = FsFileReader::new(&dir);
     let cfg = EnvConfig {
@@ -101,29 +121,14 @@ fn fs_file_reader_missing_explicit_env_file_returns_not_found_with_path() {
         ..Default::default()
     };
     let err = load_env_with_config(&reader, &BTreeMap::new(), &cfg).unwrap_err();
-    let _ = std::fs::remove_dir_all(&dir);
 
     let expected_path = dir.join(".env.does-not-exist").display().to_string();
     assert_eq!(err, EnvError::NotFound(expected_path));
 }
 
-fn unique_temp_dir(label: &str) -> std::path::PathBuf {
-    let unique = format!(
-        "cordis-env-{label}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    let dir = std::env::temp_dir().join(unique);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
 #[test]
 fn fs_file_reader_rejects_parent_traversal_absolute_paths_and_nul_bytes() {
-    let root = unique_temp_dir("confinement");
+    let root = TempDir::new("confinement");
     let base_dir = root.join("base");
     std::fs::create_dir_all(&base_dir).unwrap();
     let outside = root.join("outside.env");
@@ -143,8 +148,6 @@ fn fs_file_reader_rejects_parent_traversal_absolute_paths_and_nul_bytes() {
             "expected PermissionDenied for {bad_path:?}, got: {err:?}"
         );
     }
-
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[cfg(unix)]
@@ -152,7 +155,7 @@ fn fs_file_reader_rejects_parent_traversal_absolute_paths_and_nul_bytes() {
 fn fs_file_reader_rejects_escaping_symlink_and_allows_in_tree_symlink() {
     use std::os::unix::fs::symlink;
 
-    let root = unique_temp_dir("symlinks");
+    let root = TempDir::new("symlinks");
     let base_dir = root.join("base");
     let nested_dir = base_dir.join("nested");
     std::fs::create_dir_all(&nested_dir).unwrap();
@@ -184,13 +187,11 @@ fn fs_file_reader_rejects_escaping_symlink_and_allows_in_tree_symlink() {
         .read_to_string(".env.inside")
         .expect("in-tree symlink should be allowed");
     assert_eq!(inside_content, "INSIDE=ok\n");
-
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
 fn fs_file_reader_enforces_max_bytes_limit() {
-    let dir = unique_temp_dir("max-bytes");
+    let dir = TempDir::new("max-bytes");
     let exact = dir.join(".env.exact");
     let oversized = dir.join(".env.oversized");
     let exact_body = format!("A={}", "x".repeat(DEFAULT_MAX_ENV_FILE_BYTES - 2));
@@ -212,13 +213,11 @@ fn fs_file_reader_enforces_max_bytes_limit() {
         err.to_string().contains(&expected_path),
         "expected path {expected_path:?} in: {err}"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn fs_file_reader_rejects_directory_target() {
-    let dir = unique_temp_dir("dir-target");
+    let dir = TempDir::new("dir-target");
     let subdir = dir.join("subdir");
     std::fs::create_dir_all(&subdir).unwrap();
 
@@ -228,14 +227,12 @@ fn fs_file_reader_rejects_directory_target() {
         matches!(err, EnvError::Io(_)),
         "expected Io error for directory target, got: {err:?}"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(unix)]
 #[test]
 fn fs_file_reader_rejects_fifo_target_without_blocking() {
-    let dir = unique_temp_dir("fifo-target");
+    let dir = TempDir::new("fifo-target");
     let fifo_path = dir.join(".env.fifo");
     let status = std::process::Command::new("mkfifo")
         .arg(&fifo_path)
@@ -249,6 +246,4 @@ fn fs_file_reader_rejects_fifo_target_without_blocking() {
         matches!(err, EnvError::Io(_)),
         "expected Io error for FIFO target, got: {err:?}"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }

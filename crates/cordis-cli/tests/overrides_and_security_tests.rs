@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -426,15 +427,30 @@ async fn worker_applies_prefixed_env_hot_reload_and_cli_config_overrides() {
         "expected --config override applied via PatchOptions: {initial_tree}"
     );
 
-    // Hot-reload .env with new CORDIS__ value.
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // Hot-reload .env with new CORDIS__ value (OS watcher is registered synchronously at boot).
+    let svc_notify = Arc::new(tokio::sync::Notify::new());
+    let svc_notify_c = Arc::clone(&svc_notify);
+    let _svc_sub = rt
+        .ctx()
+        .events()
+        .on::<cordis_core::ServiceEvent, _>(
+            move |_| {
+                svc_notify_c.notify_one();
+                Ok(())
+            },
+            cordis_core::EventOptions::global(),
+        )
+        .expect("subscribe to service events");
     std::fs::write(&env_path, "CORDIS__ENV_SVC__MODE=prefixed-reloaded\n").unwrap();
     let reloaded = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
+            let notified = svc_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if tree_json(&rt).contains("prefixed-reloaded") {
                 return true;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            notified.await;
         }
     })
     .await

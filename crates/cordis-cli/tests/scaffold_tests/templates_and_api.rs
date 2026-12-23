@@ -5,7 +5,7 @@ use cordis_cli::scaffold::{
     validate_template_rel_path,
 };
 
-use crate::harness::{make_temp_dir, run_cli};
+use crate::harness::{TempDir, run_cli};
 
 #[test]
 fn scaffolds_rust_app_default_and_wasm_plugin_offline() {
@@ -320,7 +320,7 @@ fn scaffolds_all_non_rust_wasm_language_templates_with_exact_wit_parity() {
 
 #[test]
 fn run_scaffold_with_args_executes_pre_parsed_args_directly() {
-    let cwd = make_temp_dir("with-args");
+    let cwd = TempDir::new("with-args");
 
     // 1. Named rust-app project
     let code = run_scaffold_with_args(
@@ -353,7 +353,7 @@ fn run_scaffold_with_args_executes_pre_parsed_args_directly() {
     assert!(!cwd.join("dry-only").exists());
 
     // 3. In-place `.` with only `.git` succeeds and preserves `.git`
-    let inplace = make_temp_dir("with-args-inplace");
+    let inplace = TempDir::new("with-args-inplace");
     std::fs::create_dir_all(inplace.join(".git")).unwrap();
     std::fs::write(inplace.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     let code = run_scaffold_with_args(
@@ -405,7 +405,4 @@ fn run_scaffold_with_args_executes_pre_parsed_args_directly() {
     );
     assert_eq!(code, 1);
     assert!(!cwd.join("bad-tpl").exists());
-
-    let _ = std::fs::remove_dir_all(&cwd);
-    let _ = std::fs::remove_dir_all(&inplace);
 }

@@ -1,4 +1,4 @@
-use crate::harness::{CliRunOptions, make_temp_dir, run_cli, run_cli_with};
+use crate::harness::{CliRunOptions, TempDir, run_cli, run_cli_with};
 
 #[test]
 fn stdin_eof_exits_nonzero_with_guidance_and_leaves_no_partial_files() {
@@ -16,12 +16,11 @@ fn stdin_eof_exits_nonzero_with_guidance_and_leaves_no_partial_files() {
     assert!(!r2.cwd.join("cancelled").exists());
 
     // 3. EOF on overwrite confirmation leaves existing directory untouched
-    let cwd3 = make_temp_dir("eof-overwrite");
+    let cwd3 = TempDir::new("eof-overwrite");
     std::fs::create_dir_all(cwd3.join("existing")).unwrap();
     std::fs::write(cwd3.join("existing/keep.txt"), "important").unwrap();
     let r3 = run_cli_with(CliRunOptions {
-        cwd: cwd3,
-        cleanup: true,
+        cwd: &cwd3,
         args: &["existing", "--template", "rust-app"],
         stdin_data: Some(""),
         extra_env: &[],
@@ -41,11 +40,10 @@ fn stdin_eof_exits_nonzero_with_guidance_and_leaves_no_partial_files() {
     assert!(!r3.cwd.join("existing/Cargo.toml").exists());
 
     // 4. EOF on overwrite confirmation for an existing file leaves the file untouched
-    let cwd4 = make_temp_dir("eof-overwrite-file");
+    let cwd4 = TempDir::new("eof-overwrite-file");
     std::fs::write(cwd4.join("existing-file"), "keep me").unwrap();
     let r4 = run_cli_with(CliRunOptions {
-        cwd: cwd4,
-        cleanup: true,
+        cwd: &cwd4,
         args: &["existing-file", "--template", "rust-app"],
         stdin_data: Some(""),
         extra_env: &[],
