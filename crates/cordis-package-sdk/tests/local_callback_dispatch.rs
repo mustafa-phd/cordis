@@ -40,7 +40,7 @@ fn local_callback_registers_without_host_provide_and_dispatches_via_default_plug
     }
   }
 
-  register_callback(SERVICE_SERVER, "health", |payload| {
+  register_callback_raw(SERVICE_SERVER, "health", |payload| {
     let mut out = b"ok:".to_vec();
     out.extend_from_slice(payload);
     Ok(out)
@@ -71,7 +71,7 @@ fn o1_callback_table_routes_many_service_method_pairs_replacement_and_reentrancy
   for i in 0..256u32 {
     let svc = if i % 2 == 0 { SERVICE_SERVER } else { SERVICE_SSR };
     let method = format!("route_{i}");
-    register_typed_callback::<u32, u32, _>(svc, &method, move |x| Ok(x + i));
+    register_callback::<u32, u32, _>(svc, &method, move |x| Ok(x + i));
   }
 
   for i in [0u32, 1, 7, 128, 255] {
@@ -82,12 +82,12 @@ fn o1_callback_table_routes_many_service_method_pairs_replacement_and_reentrancy
   }
 
   // Replacing an existing `(service, method)` callback overwrites the previous handler.
-  register_typed_callback::<u32, u32, _>(SERVICE_SERVER, "route_0", |x| Ok(x * 100));
+  register_callback::<u32, u32, _>(SERVICE_SERVER, "route_0", |x| Ok(x * 100));
   let replaced = dispatch_call(SERVICE_SERVER, "route_0", &encode(&4u32).unwrap()).unwrap();
   assert_eq!(decode::<u32>(&replaced).unwrap(), 400);
 
   // Re-entrant `dispatch_call` from inside a callback does not panic on RefCell borrow.
-  register_typed_callback::<u32, u32, _>(SERVICE_SERVER, "outer", |x| {
+  register_callback::<u32, u32, _>(SERVICE_SERVER, "outer", |x| {
     let inner_bytes = dispatch_call(SERVICE_SSR, "route_1", &encode(&x).map_err(|e| e.to_string())?)?;
     let inner_val: u32 = decode(&inner_bytes).map_err(|e| e.to_string())?;
     Ok(inner_val * 2)
@@ -306,8 +306,8 @@ fn run_disposers_clears_all_local_callbacks_and_runs_disposers_lifo() {
   let o2 = Arc::clone(&order);
   on_dispose(move || o2.lock().unwrap().push(2));
 
-  register_callback(SERVICE_SERVER, "cb1", |_| Ok(vec![1]));
-  register_callback(SERVICE_SSR, "cb2", |_| Ok(vec![2]));
+  register_callback_raw(SERVICE_SERVER, "cb1", |_| Ok(vec![1]));
+  register_callback_raw(SERVICE_SSR, "cb2", |_| Ok(vec![2]));
   assert_eq!(dispatch_call(SERVICE_SERVER, "cb1", b"").unwrap(), vec![1]);
   assert_eq!(dispatch_call(SERVICE_SSR, "cb2", b"").unwrap(), vec![2]);
 

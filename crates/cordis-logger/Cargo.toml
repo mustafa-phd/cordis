@@ -25,4 +25,3 @@ workspace = true
 
 [[test]]
 name = "logger_tests"
-required-features = ["json"]
