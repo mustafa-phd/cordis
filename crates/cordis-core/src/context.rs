@@ -2,16 +2,17 @@
 
 use crate::component::{Component, ComponentRegistry, ComponentRegistryInner, Inject};
 use crate::diagnostics::DependencyGraphSnapshot;
-use crate::effect::{Disposable, EffectOutput, RuntimeTracker};
+use crate::effect::{Disposable, EffectOutput, RuntimeObservers, RuntimeTracker};
 use crate::error::{AccessError, AggregateError, CoreError};
 use crate::events::{AsyncMode, EventBus, EventEmitter, EventKey, EventOptions, Scope, SyncMode};
 use crate::fast_hash::FastHashMap;
-use crate::fiber::{Fiber, FiberOptions};
+use crate::fiber::{Fiber, FiberOptions, RuntimeObservation, UpdateNext};
 use crate::plugin::{Plugin, PluginError, PluginFiber};
 use crate::service::{Scoped, Service, ServiceRegistry, ServiceRegistryInner};
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::any::Any;
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
@@ -61,6 +62,7 @@ pub(crate) struct RootState {
   pub(crate) services: Arc<ServiceRegistryInner>,
   pub(crate) components: Arc<ComponentRegistryInner>,
   pub(crate) events: Arc<EventBus>,
+  pub(crate) observers: Arc<RuntimeObservers>,
   pub(crate) timeouts: RwLock<TimeoutConfig>,
   pub(crate) root_fiber: OnceLock<Fiber>,
   pub(crate) admission_epoch: AtomicU64,
@@ -100,6 +102,7 @@ impl Context {
       services: Arc::new(ServiceRegistryInner::new()),
       components: Arc::new(ComponentRegistryInner::new()),
       events: Arc::new(EventBus::new()),
+      observers: Arc::new(RuntimeObservers::new()),
       timeouts: RwLock::new(TimeoutConfig::default()),
       root_fiber: OnceLock::new(),
       admission_epoch: AtomicU64::new(0),
@@ -211,6 +214,53 @@ impl Context {
 
   pub fn dependency_graph(&self) -> DependencyGraphSnapshot {
     self.components().dependency_graph()
+  }
+
+  /// Subscribes to push-based runtime lifecycle observations (fiber admission, state transitions, and removal).
+  ///
+  /// Callbacks are always invoked outside internal runtime locks. Disposing the returned [`Disposable`]
+  /// (or disposing the owning fiber) unregisters the observer in O(1).
+  pub fn observe_runtime<F: Fn(&RuntimeObservation) + Send + Sync + 'static>(&self, observer: F) -> Result<Disposable, CoreError> {
+    let owner = self.use_site();
+    let observers = Arc::clone(&self.inner.root.observers);
+    let cb: Arc<dyn Fn(&RuntimeObservation) + Send + Sync> = Arc::new(observer);
+    owner.fiber().effect_in_context(
+      &owner,
+      move || {
+        let key = observers.insert(cb);
+        let obs_d = Arc::clone(&observers);
+        Ok(EffectOutput::sync(move || {
+          obs_d.remove(key);
+          Ok(())
+        }))
+      },
+      Some("observe_runtime"),
+    )
+  }
+
+  /// Reads the current fiber's committed configuration downcast to `T`.
+  #[inline]
+  pub fn config<T: Any + Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+    self.fiber().config_as::<T>()
+  }
+
+  /// Registers a typed async update hook on this context's fiber without manual downcasting or `Box::pin`.
+  pub fn on_update<T, F, Fut>(&self, listener: F) -> Result<Disposable, CoreError>
+  where
+    T: Any + Send + Sync + 'static,
+    F: Fn(Arc<T>, UpdateNext<T>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<(), CoreError>> + Send + 'static,
+  {
+    self.fiber().on_update_typed::<T, F, Fut>(listener)
+  }
+
+  /// Registers a typed synchronous update hook on this context's fiber.
+  pub fn on_update_sync<T, F>(&self, listener: F) -> Result<Disposable, CoreError>
+  where
+    T: Any + Send + Sync + 'static,
+    F: Fn(Arc<T>) -> Result<Option<T>, CoreError> + Send + Sync + 'static,
+  {
+    self.fiber().on_update_typed_sync::<T, F>(listener)
   }
 
   pub fn events(&self) -> EventEmitter {

@@ -2,9 +2,7 @@
 
 use crate::component::Inject;
 use crate::context::{Context, RealmId};
-#[cfg(target_arch = "wasm32")]
-use crate::effect::push_waker_dedup;
-use crate::effect::{Disposable, EffectOutput};
+use crate::effect::{Disposable, EffectOutput, Waiters};
 use crate::error::{AccessError, CoreError};
 use crate::events::{EventEmitter, EventKey, EventOptions, SyncMode};
 use crate::fast_hash::FastHashMap;
@@ -16,11 +14,8 @@ use std::borrow::Cow;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
-#[cfg(target_arch = "wasm32")]
-use std::task::{Poll, Waker};
 
 type AnyArc = Arc<dyn Any + Send + Sync>;
-pub type CheckFn = Arc<dyn Fn(&Context) -> bool + Send + Sync>;
 type ValueCheckFn = fn(&(dyn Any + Send + Sync), &Context) -> bool;
 
 fn typed_check<S: Service>(value: &(dyn Any + Send + Sync), ctx: &Context) -> bool {
@@ -180,10 +175,7 @@ pub struct ServiceImpl {
   pub(crate) isolate: RealmId,
   state: RwLock<ServiceImplState>,
   dependents: Mutex<FastHashMap<u64, Fiber>>,
-  #[cfg(not(target_arch = "wasm32"))]
-  release_notify: tokio::sync::Notify,
-  #[cfg(target_arch = "wasm32")]
-  release_waiters: Mutex<Vec<Waker>>,
+  release_waiters: Waiters,
 }
 
 impl ServiceImpl {
@@ -196,10 +188,7 @@ impl ServiceImpl {
       isolate,
       state: RwLock::new(ServiceImplState { value, typed_key, check }),
       dependents: Mutex::new(FastHashMap::default()),
-      #[cfg(not(target_arch = "wasm32"))]
-      release_notify: tokio::sync::Notify::new(),
-      #[cfg(target_arch = "wasm32")]
-      release_waiters: Mutex::new(Vec::new()),
+      release_waiters: Waiters::new(),
     })
   }
 
@@ -246,40 +235,13 @@ impl ServiceImpl {
       (deps.remove(&fiber_id).is_some(), deps.is_empty())
     };
     if removed && empty {
-      #[cfg(not(target_arch = "wasm32"))]
-      self.release_notify.notify_waiters();
-      #[cfg(target_arch = "wasm32")]
-      for w in std::mem::take(&mut *lock(&self.release_waiters)) {
-        w.wake();
-      }
+      self.release_waiters.wake_all();
     }
     removed
   }
 
   pub(crate) async fn wait_until_released(&self) {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-      loop {
-        let notified = self.release_notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if !self.has_dependents() {
-          return;
-        }
-        notified.await;
-      }
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-      futures_util::future::poll_fn(|cx| {
-        if !self.has_dependents() {
-          return Poll::Ready(());
-        }
-        push_waker_dedup(&mut lock(&self.release_waiters), cx.waker());
-        if !self.has_dependents() { Poll::Ready(()) } else { Poll::Pending }
-      })
-      .await;
-    }
+    self.release_waiters.wait_until(|_| !self.has_dependents()).await;
   }
 }
 
@@ -349,25 +311,11 @@ impl NameInterner {
       return id;
     }
     let mut map = write(&self.to_id);
-    if let Some(&id) = map.get(name.as_ref()) {
-      return id;
-    }
-    let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-    map.insert(name, id);
-    id
+    *map.entry(name).or_insert_with(|| self.next_id.fetch_add(1, Ordering::Relaxed))
   }
 
   fn intern_str(&self, name: &str) -> u64 {
-    if let Some(&id) = read(&self.to_id).get(name) {
-      return id;
-    }
-    let mut map = write(&self.to_id);
-    if let Some(&id) = map.get(name) {
-      return id;
-    }
-    let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-    map.insert(Cow::Owned(name.to_owned()), id);
-    id
+    self.lookup(name).unwrap_or_else(|| self.intern(Cow::Owned(name.to_owned())))
   }
 }
 
@@ -431,6 +379,20 @@ impl ServiceRegistryInner {
     }
   }
 
+  fn remove_watcher_locked(watchers: &mut FastHashMap<u64, RealmWatchers>, nid: u64, realm: RealmId, fid: u64) {
+    if let Some(by_realm) = watchers.get_mut(&nid) {
+      if let Some(bucket) = by_realm.get_mut(&realm) {
+        bucket.remove(&fid);
+        if bucket.is_empty() {
+          by_realm.remove(&realm);
+        }
+      }
+      if by_realm.is_empty() {
+        watchers.remove(&nid);
+      }
+    }
+  }
+
   pub(crate) fn update_watchers(&self, fiber: &Fiber, ctx: &Context, old_inject: &Inject, new_inject: &Inject) {
     if old_inject.is_empty() && new_inject.is_empty() {
       return;
@@ -440,18 +402,8 @@ impl ServiceRegistryInner {
     for name in old_inject.keys() {
       if !new_inject.contains(name)
         && let Some(nid) = self.interner.lookup(name)
-        && let Some(by_realm) = watchers.get_mut(&nid)
       {
-        let realm = ctx.realm_id(name);
-        if let Some(bucket) = by_realm.get_mut(&realm) {
-          bucket.remove(&fid);
-          if bucket.is_empty() {
-            by_realm.remove(&realm);
-          }
-        }
-        if by_realm.is_empty() {
-          watchers.remove(&nid);
-        }
+        Self::remove_watcher_locked(&mut watchers, nid, ctx.realm_id(name), fid);
       }
     }
     if !new_inject.is_empty() {
@@ -459,8 +411,7 @@ impl ServiceRegistryInner {
       for name in new_inject.keys() {
         if !old_inject.contains(name) {
           let nid = self.interner.intern_str(name);
-          let realm = ctx.realm_id(name);
-          watchers.entry(nid).or_default().entry(realm).or_default().insert(fid, Weak::clone(&weak));
+          watchers.entry(nid).or_default().entry(ctx.realm_id(name)).or_default().insert(fid, Weak::clone(&weak));
         }
       }
     }
@@ -472,19 +423,8 @@ impl ServiceRegistryInner {
     }
     let mut watchers = write(&self.watchers);
     for name in inject.keys() {
-      if let Some(nid) = self.interner.lookup(name)
-        && let Some(by_realm) = watchers.get_mut(&nid)
-      {
-        let realm = ctx.realm_id(name);
-        if let Some(bucket) = by_realm.get_mut(&realm) {
-          bucket.remove(&fiber_id);
-          if bucket.is_empty() {
-            by_realm.remove(&realm);
-          }
-        }
-        if by_realm.is_empty() {
-          watchers.remove(&nid);
-        }
+      if let Some(nid) = self.interner.lookup(name) {
+        Self::remove_watcher_locked(&mut watchers, nid, ctx.realm_id(name), fiber_id);
       }
     }
   }
@@ -595,35 +535,35 @@ impl ServiceRegistryInner {
   }
 
   #[inline]
-  pub(crate) fn service_for<S: Service>(&self, ctx: &Context) -> Result<Scoped<S>, AccessError> {
-    let realm = ctx.realm_id(S::NAME);
+  fn resolve_service_with<T: Any + Send + Sync + 'static>(&self, ctx: &Context, name: &str, realm: RealmId, slot: Option<ServiceSlot>) -> Result<Scoped<T>, AccessError> {
     if ctx.fiber().is_root() {
-      return match self.get_slot_typed::<S>(realm, ctx) {
-        Some(slot) => wrap_slot::<S>(S::NAME, &slot, ctx.clone(), None),
-        None => Err(AccessError::not_provided(S::NAME)),
-      };
+      return slot.map_or_else(|| Err(AccessError::not_provided(name)), |s| wrap_slot::<T>(name, &s, ctx.clone(), None));
     }
-    let l = locate(ctx, S::NAME).ok_or_else(|| AccessError::not_injected(S::NAME))?;
+    let l = locate(ctx, name).ok_or_else(|| AccessError::not_injected(name))?;
     if let Some(f) = &l.fiber
       && !l.optional
       && !f.is_running_or_unloading()
     {
-      return Err(AccessError::inactive_context(S::NAME));
+      return Err(AccessError::inactive_context(name));
     }
-    if let Some(slot) = self.get_slot_typed::<S>(realm, ctx) {
-      return wrap_slot::<S>(S::NAME, &slot, ctx.clone(), None);
+    if let Some(slot) = slot {
+      return wrap_slot::<T>(name, &slot, l.use_site, Some(l.caller));
     }
-    if let Some(imp) = l.fiber.as_ref().and_then(|f| f.bound_dependency(S::NAME, realm)) {
-      return ServiceRegistry::wrap_scoped(S::NAME, imp, ctx.clone(), ctx.clone());
-    }
-    Err(AccessError::not_provided(S::NAME))
+    let bound = l.fiber.as_ref().and_then(|f| f.bound_dependency(name, realm)).ok_or_else(|| AccessError::not_provided(name))?;
+    let typed = bound.resolve_value().downcast::<T>().map_err(|_| AccessError::type_mismatch(name, std::any::type_name::<T>()))?;
+    Ok(Scoped::new(typed, bound.ctx.clone(), l.use_site, l.caller))
+  }
+
+  #[inline]
+  pub(crate) fn service_for<S: Service>(&self, ctx: &Context) -> Result<Scoped<S>, AccessError> {
+    let realm = ctx.realm_id(S::NAME);
+    self.resolve_service_with::<S>(ctx, S::NAME, realm, self.get_slot_typed::<S>(realm, ctx))
   }
 
   #[inline]
   pub(crate) fn get_for<S: Service>(&self, ctx: &Context) -> Option<Scoped<S>> {
     let realm = ctx.realm_id(S::NAME);
-    let slot = self.get_slot_typed::<S>(realm, ctx)?;
-    wrap_slot::<S>(S::NAME, &slot, ctx.clone(), None).ok()
+    wrap_slot::<S>(S::NAME, &self.get_slot_typed::<S>(realm, ctx)?, ctx.clone(), None).ok()
   }
 }
 
@@ -658,14 +598,7 @@ impl ServiceRegistry {
 
   pub fn service_named<T: Any + Send + Sync + 'static>(&self, name: &str) -> Result<Scoped<T>, AccessError> {
     let realm = self.ctx.realm_id(name);
-    if self.ctx.fiber().is_root() {
-      return match self.inner.get_slot_named(name, realm, &self.ctx) {
-        Some(slot) => wrap_slot::<T>(name, &slot, self.ctx.clone(), None),
-        None => Err(AccessError::not_provided(name)),
-      };
-    }
-    let l = locate(&self.ctx, name).ok_or_else(|| AccessError::not_injected(name))?;
-    self.finish_service::<T>(name, realm, self.inner.get_slot_named(name, realm, &self.ctx), l)
+    self.inner.resolve_service_with::<T>(&self.ctx, name, realm, self.inner.get_slot_named(name, realm, &self.ctx))
   }
 
   #[inline]
@@ -726,25 +659,6 @@ impl ServiceRegistry {
         self.inner.notify_service_change(&self.ctx, n, nid, self.ctx.realm_id(n), true);
       }
     }
-  }
-
-  fn wrap_scoped<T: Any + Send + Sync + 'static>(name: &str, imp: Arc<ServiceImpl>, use_site: Context, caller: Context) -> Result<Scoped<T>, AccessError> {
-    let typed = imp.resolve_value().downcast::<T>().map_err(|_| AccessError::type_mismatch(name, std::any::type_name::<T>()))?;
-    Ok(Scoped::new(typed, imp.ctx.clone(), use_site, caller))
-  }
-
-  fn finish_service<T: Any + Send + Sync + 'static>(&self, name: &str, realm: RealmId, slot: Option<ServiceSlot>, l: Located) -> Result<Scoped<T>, AccessError> {
-    if let Some(f) = &l.fiber
-      && !l.optional
-      && !f.is_running_or_unloading()
-    {
-      return Err(AccessError::inactive_context(name));
-    }
-    if let Some(slot) = slot {
-      return wrap_slot::<T>(name, &slot, l.use_site, Some(l.caller));
-    }
-    let bound = l.fiber.as_ref().and_then(|f| f.bound_dependency(name, realm));
-    Self::wrap_scoped(name, bound.ok_or_else(|| AccessError::not_provided(name))?, l.use_site, l.caller)
   }
 
   fn provide_inner(&self, name: Cow<'static, str>, typed_key: Option<TypeId>, value: AnyArc, check: Option<ValueCheckFn>) -> Result<Disposable, CoreError> {
