@@ -170,7 +170,7 @@ struct OverrideSpec<'a> {
   name: String,
   ctx: Context,
   inject: &'a Inject,
-  provide: Vec<(String, Option<RealmId>)>,
+  provide: Vec<(String, RealmId)>,
 }
 
 #[derive(Default)]
@@ -213,12 +213,12 @@ fn downcast_cfg<C: Any + Send + Sync + 'static>(name: &str, cfg: Arc<dyn Any + S
   cfg.downcast::<C>().map_err(|_| CoreError::custom(format!("component `{name}` config type mismatch, expected `{}`", std::any::type_name::<C>())))
 }
 
-fn declared_provisions(ctx: &Context, provide: &[String]) -> Vec<(String, Option<RealmId>)> {
-  provide.iter().map(|n| (n.clone(), ctx.realm_of(n))).collect()
+fn declared_provisions(ctx: &Context, provide: &[String]) -> Vec<(String, RealmId)> {
+  provide.iter().map(|n| (n.clone(), ctx.realm_id(n))).collect()
 }
 
-fn fiber_provisions(f: &Fiber) -> Vec<(String, Option<RealmId>)> {
-  let mut provs: Vec<_> = f.live_provisions().into_iter().map(|(n, r)| (n, Some(r))).collect();
+fn fiber_provisions(f: &Fiber) -> Vec<(String, RealmId)> {
+  let mut provs = f.live_provisions();
   if let Some(rt) = f.runtime() {
     provs.extend(declared_provisions(&f.ctx(), rt.provide()));
   }
@@ -237,7 +237,7 @@ fn cycle_dfs_indexed(
     (f.ctx(), f.required_inject_names())
   };
   for dep in req_deps {
-    let realm = ctx.realm_of(&dep);
+    let realm = ctx.realm_id(&dep);
     let mut next_ids: Vec<u64> = Vec::new();
     if let Some(ov_ids) = overlay_providers.get(&dep) {
       for &oid in ov_ids {
@@ -560,7 +560,7 @@ impl ComponentRegistryInner {
     out
   }
 
-  fn detect_cycle_for(&self, id: u64, name: &str, ctx: &Context, inject: &Inject, provide: &[(String, Option<RealmId>)]) -> Result<(), FiberError> {
+  fn detect_cycle_for(&self, id: u64, name: &str, ctx: &Context, inject: &Inject, provide: &[(String, RealmId)]) -> Result<(), FiberError> {
     if !inject.has_required() || provide.is_empty() {
       return Ok(());
     }
@@ -600,7 +600,7 @@ impl ComponentRegistryInner {
       let mut realms: BTreeSet<RealmId> = live.iter().map(|(_, r)| *r).collect();
       let inject = f.inject();
       for dep in inject.names() {
-        let realm_id = ctx.realm_of_or_init(&dep);
+        let realm_id = ctx.realm_id(&dep);
         realms.insert(realm_id);
         let to_fiber_id = providers.get(&(dep.clone(), realm_id)).copied();
         edges.push(DependencyGraphEdge { from_fiber_id: f.id(), to_fiber_id, optional: inject.is_optional(&dep), service: dep, realm_id, resolved: to_fiber_id.is_some() });
@@ -719,7 +719,7 @@ impl ComponentRegistry {
       return Ok(());
     }
     let mut provs = fiber_provisions(fiber);
-    provs.push((name.to_owned(), owner.realm_of(name)));
+    provs.push((name.to_owned(), owner.realm_id(name)));
     self.inner.detect_cycle_for(fiber.id(), &fiber.name(), &fiber.ctx(), &fiber.inject(), &provs)?;
     Ok(())
   }
@@ -775,7 +775,7 @@ impl ComponentRegistry {
       for f in old_rt.fibers() {
         let fid = f.id();
         let fctx = f.ctx();
-        let provide = if inherit_live { f.live_provisions().into_iter().map(|(svc, realm)| (svc, Some(realm))).collect() } else { declared_provisions(&fctx, &new_c.provide) };
+        let provide = if inherit_live { f.live_provisions() } else { declared_provisions(&fctx, &new_c.provide) };
         for (svc, _) in &provide {
           let ids = overlay_providers.entry(svc.clone()).or_default();
           if !ids.contains(&fid) {

@@ -51,7 +51,8 @@ impl Service for Bar {
 
 impl Bar {
   fn config(&self, scope: &Scoped<Self>) -> FooConfig {
-    scope.shadow_ctx().service::<Foo>().unwrap().resolve_intercept()
+    let target = scope.def_site().service::<Foo>().unwrap();
+    target.resolve_intercept_with_caller(scope.use_site(), Some(scope.def_site()))
   }
 }
 

@@ -120,7 +120,7 @@ async fn lean_scoped_preserves_def_site_use_site_caller_and_shadow() {
   let inner_via_shadow = outer.shadow_ctx().service::<InnerSvc>().unwrap();
   assert_eq!(inner_via_shadow.0, "ok");
   assert!(inner_via_shadow.def_site().ptr_eq(&inner_fiber.ctx()));
-  assert!(inner_via_shadow.use_site().fiber().is_root());
+  assert!(inner_via_shadow.use_site().ptr_eq(&outer_fiber.ctx()));
   assert!(inner_via_shadow.caller().ptr_eq(&outer_fiber.ctx()));
 }
 
@@ -286,29 +286,24 @@ async fn provide_named_with_canonical_service_name_remains_reachable_by_typed_lo
   assert_eq!(root.service::<TypedTargetSvc>().unwrap().label, "named-canonical-v1");
   assert_eq!(root.get_service::<TypedTargetSvc>().unwrap().label, "named-canonical-v1");
 
-  // Child consumer with inject resolves cleanly and hits the wait-free admission cache without rewriting it.
+  // Child consumer with inject resolves cleanly via O(1) in-place slot lookup.
   let consumer = root.use_component(Component::new(|_| Ok(EffectOutput::None)).with_inject([TypedTargetSvc::NAME])).unwrap();
   consumer.await_active().await.unwrap();
   let consumer_ctx = consumer.ctx();
-  assert_eq!(consumer_ctx.service::<TypedTargetSvc>().unwrap().label, "named-canonical-v1");
-  let cache_ptr_after_warm = consumer.admission_cache_ptr();
   for _ in 0..8 {
     assert_eq!(consumer_ctx.service::<TypedTargetSvc>().unwrap().label, "named-canonical-v1");
-    assert_eq!(consumer.admission_cache_ptr(), cache_ptr_after_warm, "repeated child lookups for provide_named service must not rewrite admission_cache");
   }
 
-  // Updating via typed set_service keeps typed_key=None (by_realm only) and must still hit the read-only fast path.
+  // Updating via typed set_service updates the in-place slot cleanly.
   root.set_service(Arc::new(TypedTargetSvc { label: "named-canonical-v2" })).unwrap();
   assert_eq!(root.service::<TypedTargetSvc>().unwrap().label, "named-canonical-v2");
   for _ in 0..8 {
     assert_eq!(consumer_ctx.service::<TypedTargetSvc>().unwrap().label, "named-canonical-v2");
-    assert_eq!(consumer.admission_cache_ptr(), cache_ptr_after_warm, "repeated child lookups after set_service on provide_named must not rewrite admission_cache");
   }
 
   // Non-canonical alias registered alongside canonical named service must stay isolated.
   let alias_disp = root.provide_named("other-alias", Arc::new(TypedTargetSvc { label: "alias" })).unwrap();
   assert_eq!(consumer_ctx.service::<TypedTargetSvc>().unwrap().label, "named-canonical-v2");
-  assert_eq!(consumer.admission_cache_ptr(), cache_ptr_after_warm);
   alias_disp.dispose().await.unwrap();
 
   disp.dispose().await.unwrap();
