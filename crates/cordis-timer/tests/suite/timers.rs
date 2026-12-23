@@ -142,22 +142,35 @@ async fn concurrent_non_blocking_execution_when_one_callback_sleeps() {
 
 #[tokio::test(start_paused = true)]
 async fn self_disposal_from_inside_timer_callback_completes_without_deadlock() {
+  struct DropFlag {
+    dropped: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+  }
+  impl Drop for DropFlag {
+    fn drop(&mut self) {
+      self.dropped.store(true, Ordering::SeqCst);
+      self.notify.notify_one();
+    }
+  }
+
   let root = Context::new();
   let disposed = Arc::new(Notify::new());
-  let done_flag = Arc::new(AtomicBool::new(false));
+  let dropped_flag = Arc::new(AtomicBool::new(false));
+  let completed_after_dispose = Arc::new(AtomicBool::new(false));
   let sibling_fired = Arc::new(AtomicBool::new(false));
 
   let ctx_clone = root.clone();
   let d_notify = Arc::clone(&disposed);
-  let d_flag = Arc::clone(&done_flag);
-  let _self_disposer = root.after(Duration::from_millis(20), async move {
+  let d_dropped = Arc::clone(&dropped_flag);
+  let d_after = Arc::clone(&completed_after_dispose);
+  let self_disposer = root.after(Duration::from_millis(20), async move {
+    let _guard = DropFlag { dropped: d_dropped, notify: d_notify };
     ctx_clone.fiber().dispose().await.expect("self-disposal must not deadlock");
-    d_flag.store(true, Ordering::SeqCst);
-    d_notify.notify_one();
+    d_after.store(true, Ordering::SeqCst);
   });
 
   let sf = Arc::clone(&sibling_fired);
-  let _sibling = root.after(Duration::from_millis(100), async move {
+  let sibling = root.after(Duration::from_millis(100), async move {
     sf.store(true, Ordering::SeqCst);
   });
 
@@ -166,10 +179,182 @@ async fn self_disposal_from_inside_timer_callback_completes_without_deadlock() {
   notified.as_mut().enable();
   tokio::time::advance(Duration::from_millis(20)).await;
   tokio::time::timeout(Duration::from_secs(2), notified).await.expect("self-disposal must complete promptly");
-  assert!(done_flag.load(Ordering::SeqCst));
+  tokio::time::timeout(Duration::from_secs(2), root.fiber().settle()).await.expect("fiber settle must complete promptly");
+  assert!(dropped_flag.load(Ordering::SeqCst), "self-disposing callback must be cancelled and dropped");
+  assert!(!completed_after_dispose.load(Ordering::SeqCst), "cancelled callback must not run past self-disposal");
+  assert!(self_disposer.is_cancelled(), "self-disposing timer handle must report cancelled");
+  assert!(sibling.is_cancelled(), "sibling timer handle must report cancelled");
 
   tokio::time::sleep(Duration::from_millis(200)).await;
   assert!(!sibling_fired.load(Ordering::SeqCst), "sibling timer must be cancelled by self-disposal");
+}
+
+#[tokio::test(start_paused = true)]
+async fn fiber_disposal_cancels_in_flight_callbacks_and_marks_handles_cancelled() {
+  struct DropMarker(Arc<AtomicBool>);
+  impl Drop for DropMarker {
+    fn drop(&mut self) {
+      self.0.store(true, Ordering::SeqCst);
+    }
+  }
+
+  let root = Context::new();
+  let after_started = Arc::new(Notify::new());
+  let after_dropped = Arc::new(AtomicBool::new(false));
+  let after_completed = Arc::new(AtomicBool::new(false));
+  let every_started = Arc::new(Notify::new());
+  let every_dropped = Arc::new(AtomicBool::new(false));
+  let every_completed = Arc::new(AtomicBool::new(false));
+  let cron_started = Arc::new(Notify::new());
+  let cron_dropped = Arc::new(AtomicBool::new(false));
+  let cron_completed = Arc::new(AtomicBool::new(false));
+
+  let child_handles = Arc::new(std::sync::Mutex::new(None::<(cordis_timer::TimerHandle, cordis_timer::TimerHandle, cordis_timer::TimerHandle)>));
+  let child_ctx_slot = Arc::new(std::sync::Mutex::new(None::<Context>));
+
+  let (as_n, ad, ac) = (Arc::clone(&after_started), Arc::clone(&after_dropped), Arc::clone(&after_completed));
+  let (es_n, ed, ec) = (Arc::clone(&every_started), Arc::clone(&every_dropped), Arc::clone(&every_completed));
+  let (cs_n, cd, cc) = (Arc::clone(&cron_started), Arc::clone(&cron_dropped), Arc::clone(&cron_completed));
+  let handles_slot = Arc::clone(&child_handles);
+  let ctx_slot = Arc::clone(&child_ctx_slot);
+
+  let child_fiber = root
+    .inject(cordis_core::Inject::default(), move |ctx| {
+      *ctx_slot.lock().unwrap() = Some(ctx.clone());
+
+      let (as_n, ad, ac) = (Arc::clone(&as_n), Arc::clone(&ad), Arc::clone(&ac));
+      let h_after = ctx.after(Duration::from_millis(10), async move {
+        let _drop = DropMarker(ad);
+        as_n.notify_one();
+        std::future::pending::<()>().await;
+        ac.store(true, Ordering::SeqCst);
+      });
+
+      let (es_n, ed, ec) = (Arc::clone(&es_n), Arc::clone(&ed), Arc::clone(&ec));
+      let h_every = ctx.every(Duration::from_millis(10), move || {
+        let (es_n, ed, ec) = (Arc::clone(&es_n), Arc::clone(&ed), Arc::clone(&ec));
+        async move {
+          let _drop = DropMarker(ed);
+          es_n.notify_one();
+          std::future::pending::<()>().await;
+          ec.store(true, Ordering::SeqCst);
+        }
+      });
+
+      let (cs_n, cd, cc) = (Arc::clone(&cs_n), Arc::clone(&cd), Arc::clone(&cc));
+      let h_cron = ctx.cron(CronSchedule::parse("* * * * * *").unwrap(), move || {
+        let (cs_n, cd, cc) = (Arc::clone(&cs_n), Arc::clone(&cd), Arc::clone(&cc));
+        async move {
+          let _drop = DropMarker(cd);
+          cs_n.notify_one();
+          std::future::pending::<()>().await;
+          cc.store(true, Ordering::SeqCst);
+        }
+      });
+
+      *handles_slot.lock().unwrap() = Some((h_after, h_every, h_cron));
+      Ok(EffectOutput::None)
+    })
+    .expect("mount child plugin");
+
+  let a_wait = after_started.notified();
+  let e_wait = every_started.notified();
+  let c_wait = cron_started.notified();
+  tokio::pin!(a_wait);
+  tokio::pin!(e_wait);
+  tokio::pin!(c_wait);
+  a_wait.as_mut().enable();
+  e_wait.as_mut().enable();
+  c_wait.as_mut().enable();
+
+  yield_rounds(4).await;
+  tokio::time::advance(Duration::from_secs(1)).await;
+  tokio::time::timeout(Duration::from_secs(2), async {
+    a_wait.await;
+    e_wait.await;
+    c_wait.await;
+  })
+  .await
+  .expect("all three callbacks must enter execution before disposal");
+
+  assert!(!after_dropped.load(Ordering::SeqCst));
+  assert!(!every_dropped.load(Ordering::SeqCst));
+  assert!(!cron_dropped.load(Ordering::SeqCst));
+
+  let (h_after, h_every, h_cron) = child_handles.lock().unwrap().clone().unwrap();
+  assert!(!h_after.is_cancelled());
+  assert!(!h_every.is_cancelled());
+  assert!(!h_cron.is_cancelled());
+
+  // Fiber disposal must cancel and drain all three in-flight callbacks before returning.
+  tokio::time::timeout(Duration::from_secs(2), child_fiber.dispose()).await.expect("dispose must not hang on in-flight callbacks").expect("child dispose must succeed");
+
+  assert!(after_dropped.load(Ordering::SeqCst), "in-flight after callback must be dropped before dispose returns");
+  assert!(every_dropped.load(Ordering::SeqCst), "in-flight every callback must be dropped before dispose returns");
+  assert!(cron_dropped.load(Ordering::SeqCst), "in-flight cron callback must be dropped before dispose returns");
+  assert!(!after_completed.load(Ordering::SeqCst));
+  assert!(!every_completed.load(Ordering::SeqCst));
+  assert!(!cron_completed.load(Ordering::SeqCst));
+  assert!(h_after.is_cancelled(), "disposed after handle must report is_cancelled() == true");
+  assert!(h_every.is_cancelled(), "disposed every handle must report is_cancelled() == true");
+  assert!(h_cron.is_cancelled(), "disposed cron handle must report is_cancelled() == true");
+
+  // Scheduling on an already-disposed fiber must return cancelled handles without spawning work.
+  let disposed_ctx = child_ctx_slot.lock().unwrap().clone().unwrap();
+  let late_ran = Arc::new(AtomicBool::new(false));
+  let lr1 = Arc::clone(&late_ran);
+  let lr2 = Arc::clone(&late_ran);
+  let lr3 = Arc::clone(&late_ran);
+  let late_after = disposed_ctx.after(Duration::from_millis(1), async move {
+    lr1.store(true, Ordering::SeqCst);
+  });
+  let late_every = disposed_ctx.every(Duration::from_millis(1), move || {
+    let lr2 = Arc::clone(&lr2);
+    async move {
+      lr2.store(true, Ordering::SeqCst);
+    }
+  });
+  let late_cron = disposed_ctx.cron(CronSchedule::parse("* * * * * *").unwrap(), move || {
+    let lr3 = Arc::clone(&lr3);
+    async move {
+      lr3.store(true, Ordering::SeqCst);
+    }
+  });
+  assert!(late_after.is_cancelled());
+  assert!(late_every.is_cancelled());
+  assert!(late_cron.is_cancelled());
+  tokio::time::advance(Duration::from_secs(2)).await;
+  yield_rounds(4).await;
+  assert!(!late_ran.load(Ordering::SeqCst), "timers on disposed fiber must never run");
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn fiber_disposal_marks_sleeping_timers_cancelled_while_completed_timer_stays_uncancelled() {
+  let root = Context::new();
+
+  let completed_hits = Arc::new(AtomicUsize::new(0));
+  let ch = Arc::clone(&completed_hits);
+  let completed_after = root.after(Duration::from_millis(10), async move {
+    ch.fetch_add(1, Ordering::SeqCst);
+  });
+
+  let sleeping_after = root.after(Duration::from_secs(60), async {});
+  let sleeping_every = root.every(Duration::from_secs(60), || async {});
+  let sleeping_cron = root.cron(CronSchedule::parse("0 0 1 1 *").unwrap(), || async {});
+
+  tokio::time::sleep(Duration::from_millis(20)).await;
+  yield_rounds(4).await;
+  assert_eq!(completed_hits.load(Ordering::SeqCst), 1);
+  assert!(!completed_after.is_cancelled(), "naturally completed timer must not be marked cancelled");
+
+  root.fiber().dispose().await.unwrap();
+
+  assert!(!completed_after.is_cancelled(), "naturally completed timer must stay uncancelled after disposal");
+  assert!(sleeping_after.is_cancelled(), "sleeping after timer must be marked cancelled on disposal");
+  assert!(sleeping_every.is_cancelled(), "sleeping every timer must be marked cancelled on disposal");
+  assert!(sleeping_cron.is_cancelled(), "sleeping cron timer must be marked cancelled on disposal");
 }
 
 #[tokio::test(start_paused = true)]

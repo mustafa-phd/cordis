@@ -12,7 +12,7 @@ mod runtime {
   use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
   use cordis_core::{AbortSignal, Context, Service};
-  use tokio::task::AbortHandle;
+  use tokio::sync::Notify;
   use tokio::time::{Instant, MissedTickBehavior};
 
   use crate::CronSchedule;
@@ -23,21 +23,21 @@ mod runtime {
   /// disposes; call [`TimerHandle::cancel`] or [`TimerHandle::dispose`] to stop it early.
   #[derive(Debug, Clone)]
   pub struct TimerHandle {
-    abort: Option<AbortHandle>,
+    cancel_notify: Option<Arc<Notify>>,
     cancelled: Arc<AtomicBool>,
   }
 
   impl TimerHandle {
     fn cancelled() -> Self {
-      Self { abort: None, cancelled: Arc::new(AtomicBool::new(true)) }
+      Self { cancel_notify: None, cancelled: Arc::new(AtomicBool::new(true)) }
     }
 
     /// Cancels the scheduled timer immediately.
     pub fn cancel(&self) {
       if !self.cancelled.swap(true, Ordering::AcqRel)
-        && let Some(ref abort) = self.abort
+        && let Some(ref notify) = self.cancel_notify
       {
-        abort.abort();
+        notify.notify_waiters();
       }
     }
 
@@ -85,8 +85,30 @@ mod runtime {
       return TimerHandle::cancelled();
     }
     let cancelled = Arc::new(AtomicBool::new(false));
-    let join = tokio::spawn(build(signal, Arc::clone(&cancelled)));
-    TimerHandle { abort: Some(join.abort_handle()), cancelled }
+    let cancel_notify = Arc::new(Notify::new());
+    let task_cancelled = Arc::clone(&cancelled);
+    let task_notify = Arc::clone(&cancel_notify);
+    let body = build(signal.clone(), Arc::clone(&cancelled));
+    let Ok(tracked) = ctx.fiber().task(async move {
+      let notified = task_notify.notified();
+      tokio::pin!(notified);
+      notified.as_mut().enable();
+      if task_cancelled.load(Ordering::Acquire) {
+        return;
+      }
+      tokio::select! {
+        biased;
+        () = notified => {}
+        () = signal.aborted() => {
+          task_cancelled.store(true, Ordering::Release);
+        }
+        () = body => {}
+      }
+    }) else {
+      return TimerHandle::cancelled();
+    };
+    tokio::spawn(tracked);
+    TimerHandle { cancel_notify: Some(cancel_notify), cancelled }
   }
 
   impl Timers for Context {
@@ -96,12 +118,12 @@ mod runtime {
     {
       let deadline = Instant::now() + delay;
       spawn_scoped(self, |signal, cancelled| async move {
-        tokio::select! {
-          biased;
-          () = signal.aborted() => return,
-          () = tokio::time::sleep_until(deadline) => {}
+        tokio::time::sleep_until(deadline).await;
+        if signal.is_aborted() {
+          cancelled.store(true, Ordering::Release);
+          return;
         }
-        if !signal.is_aborted() && !cancelled.load(Ordering::Acquire) {
+        if !cancelled.load(Ordering::Acquire) {
           task.await;
         }
       })
@@ -118,12 +140,12 @@ mod runtime {
         let mut ticks = tokio::time::interval_at(first, period);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
-          tokio::select! {
-            biased;
-            () = signal.aborted() => return,
-            _ = ticks.tick() => {}
+          ticks.tick().await;
+          if signal.is_aborted() {
+            cancelled.store(true, Ordering::Release);
+            return;
           }
-          if signal.is_aborted() || cancelled.load(Ordering::Acquire) {
+          if cancelled.load(Ordering::Acquire) {
             return;
           }
           task().await;
@@ -146,12 +168,12 @@ mod runtime {
           };
           let offset_ms = next_ms.saturating_sub(base_wall_ms).max(0) as u64;
           let deadline = base_instant + Duration::from_millis(offset_ms);
-          tokio::select! {
-            biased;
-            () = signal.aborted() => return,
-            () = tokio::time::sleep_until(deadline) => {}
+          tokio::time::sleep_until(deadline).await;
+          if signal.is_aborted() {
+            cancelled.store(true, Ordering::Release);
+            return;
           }
-          if signal.is_aborted() || cancelled.load(Ordering::Acquire) {
+          if cancelled.load(Ordering::Acquire) {
             return;
           }
           task().await;
