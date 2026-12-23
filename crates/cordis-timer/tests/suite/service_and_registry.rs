@@ -195,8 +195,9 @@ async fn dual_signal_fiber_scoping_isolates_callers_and_cleans_up_on_provider_di
   caller_a.fiber().dispose().await.unwrap();
   assert!(scoped_a.is_disposed());
   assert!(!scoped_b.is_disposed());
-  assert!(base.get_named_timer("a").is_none());
-  assert!(base.get_named_timer("b").is_some());
+  assert!(scoped_a.get_named_timer("a").is_none());
+  assert!(base.get_named_timer("b").is_none());
+  assert!(scoped_b.get_named_timer("b").is_some());
 
   tokio::time::advance(Duration::from_millis(25)).await;
   tokio::task::yield_now().await;
@@ -206,7 +207,7 @@ async fn dual_signal_fiber_scoping_isolates_callers_and_cleans_up_on_provider_di
   // Disposing provider stops "b" too
   provider_ctx.fiber().dispose().await.unwrap();
   assert!(scoped_b.is_disposed());
-  assert!(base.get_named_timer("b").is_none());
+  assert!(scoped_b.get_named_timer("b").is_none());
   caller_b.fiber().dispose().await.unwrap();
 }
 
@@ -817,19 +818,23 @@ async fn list_and_delete_named_timers_respect_scoped_fiber_disposal() {
   let _ta = scoped_a.named_interval_cb("caller-a-job", Duration::from_millis(20), ConflictPolicy::Reject, || {}).unwrap();
   let _tb = scoped_b.named_interval_cb("caller-b-job", Duration::from_millis(20), ConflictPolicy::Reject, || {}).unwrap();
 
-  let names: Vec<String> = base.list_named_timers().into_iter().map(|i| i.name).collect();
-  assert_eq!(names, vec!["caller-a-job", "caller-b-job"]);
+  let names_a: Vec<String> = scoped_a.list_named_timers().into_iter().map(|i| i.name).collect();
+  let names_b: Vec<String> = scoped_b.list_named_timers().into_iter().map(|i| i.name).collect();
+  assert_eq!(names_a, vec!["caller-a-job"]);
+  assert_eq!(names_b, vec!["caller-b-job"]);
+  assert!(base.list_named_timers().is_empty());
 
   // Disposing caller_a hides its timer from list_named_timers and makes delete_named_timer return false
   caller_a.fiber().dispose().await.unwrap();
-  let names: Vec<String> = base.list_named_timers().into_iter().map(|i| i.name).collect();
-  assert_eq!(names, vec!["caller-b-job"]);
-  assert!(!base.delete_named_timer("caller-a-job"));
-  assert!(!base.delete_named_timer("caller-a-job"));
+  assert!(scoped_a.list_named_timers().is_empty());
+  let names_b: Vec<String> = scoped_b.list_named_timers().into_iter().map(|i| i.name).collect();
+  assert_eq!(names_b, vec!["caller-b-job"]);
+  assert!(!scoped_a.delete_named_timer("caller-a-job"));
+  assert!(!base.delete_named_timer("caller-b-job"));
 
-  // caller_b's timer is still live and deletable
-  assert!(base.delete_named_timer("caller-b-job"));
-  assert!(base.list_named_timers().is_empty());
+  // caller_b's timer is still live and deletable from its own scope
+  assert!(scoped_b.delete_named_timer("caller-b-job"));
+  assert!(scoped_b.list_named_timers().is_empty());
 
   provider.fiber().dispose().await.unwrap();
   caller_b.fiber().dispose().await.unwrap();
@@ -885,21 +890,21 @@ async fn disposed_consumer_scope_cannot_mutate_other_scopes_named_timers() {
 
   // Disposed caller_a cannot pause or delete caller_b's active named timer.
   assert!(!scoped_a.pause_named_timer("active-b"));
-  assert!(!base.get_named_timer("active-b").unwrap().paused);
+  assert!(!scoped_b.get_named_timer("active-b").unwrap().paused);
   assert!(!scoped_a.delete_named_timer("active-b"));
-  assert!(base.get_named_timer("active-b").is_some());
+  assert!(scoped_b.get_named_timer("active-b").is_some());
 
   // Even when paused by active caller_b, disposed caller_a cannot resume or delete it.
   assert!(scoped_b.pause_named_timer("active-b"));
-  assert!(base.get_named_timer("active-b").unwrap().paused);
+  assert!(scoped_b.get_named_timer("active-b").unwrap().paused);
   assert!(!scoped_a.resume_named_timer("active-b"));
-  assert!(base.get_named_timer("active-b").unwrap().paused);
+  assert!(scoped_b.get_named_timer("active-b").unwrap().paused);
   assert!(!scoped_a.delete_named_timer("active-b"));
-  assert!(base.get_named_timer("active-b").is_some());
+  assert!(scoped_b.get_named_timer("active-b").is_some());
 
   // Active caller_b can still resume and run its timer normally.
   assert!(scoped_b.resume_named_timer("active-b"));
-  assert!(!base.get_named_timer("active-b").unwrap().paused);
+  assert!(!scoped_b.get_named_timer("active-b").unwrap().paused);
   advance_ticks(2, Duration::from_millis(20)).await;
   assert_eq!(hits_b.load(Ordering::SeqCst), 2);
 

@@ -67,12 +67,13 @@ mod native {
     assert_all_named_apis_return_disposed(&scoped_a, ConflictPolicy::Replace);
 
     let h_b = scoped_b.named_interval_cb("still-alive", Duration::from_millis(20), ConflictPolicy::Reject, || {}).expect("sibling caller must still be able to schedule named timers");
-    assert!(base.get_named_timer("still-alive").is_some());
+    assert!(scoped_b.get_named_timer("still-alive").is_some());
+    assert!(base.get_named_timer("still-alive").is_none());
 
     // Disposing provider makes scoped_b return Disposed too
     provider.fiber().dispose().await.unwrap();
     assert!(scoped_b.is_disposed());
-    assert!(base.get_named_timer("still-alive").is_none());
+    assert!(scoped_b.get_named_timer("still-alive").is_none());
     assert_all_named_apis_return_disposed(&scoped_b, ConflictPolicy::Reject);
     assert_all_named_apis_return_disposed(&scoped_b, ConflictPolicy::Replace);
 
