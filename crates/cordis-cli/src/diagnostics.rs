@@ -5,7 +5,9 @@ use std::fmt::Write as _;
 
 use crate::env::{EnvError, is_sensitive_key};
 pub use crate::include::lookup_config_key;
-use crate::include::{DiffLeaf, collect_diff_leaves, format_yaml_errors, lookup_config_key_with_paths, parse_yaml};
+use crate::include::parse_yaml;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::include::{DiffLeaf, collect_diff_leaves, format_yaml_errors, lookup_config_key_with_paths};
 use cordis_spec::{ConfigValue, GROUP_NAME};
 use serde::Serialize;
 
@@ -274,160 +276,178 @@ pub fn format_info(r: &InfoReport) -> String {
   format!("Cordis CLI  : v{}\nConfig      : {}\nMode        : {}\nLog Level   : {}\nWASM Policy : {}\nEnv Files   : {e}", r.version, r.config_path, r.mode, r.log_level, r.wasm_policy)
 }
 
+fn schema_doc(title: &str, desc: &str, props: serde_json::Map<String, serde_json::Value>, defs: Option<serde_json::Map<String, serde_json::Value>>) -> serde_json::Value {
+  let mut root = serde_json::Map::new();
+  root.insert("$schema".into(), "https://json-schema.org/draft/2020-12/schema".into());
+  root.insert("title".into(), title.into());
+  root.insert("description".into(), desc.into());
+  root.insert("type".into(), "object".into());
+  root.insert("properties".into(), serde_json::Value::Object(props));
+  if let Some(d) = defs {
+    root.insert("$defs".into(), serde_json::Value::Object(d));
+  }
+  serde_json::Value::Object(root)
+}
+
+fn sp(ty: &str, desc: &str) -> serde_json::Value {
+  let mut m = serde_json::Map::new();
+  m.insert("type".into(), ty.into());
+  if !desc.is_empty() {
+    m.insert("description".into(), desc.into());
+  }
+  serde_json::Value::Object(m)
+}
+
+fn sp_int(min: i64, max: Option<i64>, desc: &str) -> serde_json::Value {
+  let mut v = sp("integer", desc);
+  let m = v.as_object_mut().expect("object");
+  m.insert("minimum".into(), min.into());
+  if let Some(mx) = max {
+    m.insert("maximum".into(), mx.into());
+  }
+  v
+}
+
+fn sp_enum(vals: &[&str]) -> serde_json::Value {
+  serde_json::json!({ "type": "string", "enum": vals })
+}
+
+fn sp_str_arr(desc: &str) -> serde_json::Value {
+  let mut v = sp("array", desc);
+  v.as_object_mut().expect("object").insert("items".into(), serde_json::json!({ "type": "string" }));
+  v
+}
+
+fn sp_ref_arr(r: &str, desc: &str) -> serde_json::Value {
+  let mut v = sp("array", desc);
+  v.as_object_mut().expect("object").insert("items".into(), serde_json::json!({ "$ref": r }));
+  v
+}
+
+fn sp_str_or_arr() -> serde_json::Value {
+  serde_json::json!({ "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] })
+}
+
+fn props_map(entries: impl IntoIterator<Item = (&'static str, serde_json::Value)>) -> serde_json::Map<String, serde_json::Value> {
+  entries.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
+}
+
 pub fn export_config_json_schema(service: Option<&str>) -> Result<String, String> {
   let schema = match service {
-    None => serde_json::json!({
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "cordis.yml",
-        "description": "Cordis application configuration schema",
+    None => {
+      let plugin_spec = serde_json::json!({
         "type": "object",
-        "properties": {
-            "plugins": {
-                "type": "array",
-                "description": "Plugin and service declarations",
-                "items": { "$ref": "#/$defs/PluginSpec" }
-            },
-            "wasm_plugins": {
-                "type": "array",
-                "description": "WASM plugin declarations",
-                "items": { "$ref": "#/$defs/PluginSpec" }
-            },
-            "builds": {
-                "type": "array",
-                "description": "WASM plugin build targets",
-                "items": { "$ref": "#/$defs/PluginBuildConfig" }
-            },
-            "plugin_builds": {
-                "type": "array",
-                "description": "WASM plugin build targets",
-                "items": { "$ref": "#/$defs/PluginBuildConfig" }
-            }
-        },
-        "$defs": {
-            "PluginSpec": {
-                "type": "object",
-                "required": ["name"],
-                "properties": {
-                    "id": { "type": "string", "description": "Unique plugin instance identifier" },
-                    "name": { "type": "string", "description": "Built-in @cordisjs/* service name or .wasm plugin path" },
-                    "disabled": { "type": "boolean", "description": "Disable this plugin entry" },
-                    "config": { "type": "object", "description": "Plugin or service configuration object" },
-                    "inject": {
-                        "oneOf": [
-                            { "type": "string" },
-                            { "type": "array", "items": { "type": "string" } },
-                            { "type": "object" }
-                        ],
-                        "description": "Host services injected into the plugin"
-                    },
-                    "profile": { "type": "string", "enum": ["minimal", "standard", "polyglot"] },
-                    "fs_root": { "type": "string", "description": "Confined filesystem root for WASM plugin" },
-                    "limits": { "type": "object", "description": "WASM resource limit overrides" },
-                    "wasi": { "type": "object", "description": "WASI capability policy" }
-                }
-            },
-            "PluginBuildConfig": {
-                "type": "object",
-                "required": ["source", "output"],
-                "properties": {
-                    "id": { "type": "string" },
-                    "source": { "type": "string", "description": "Plugin source directory" },
-                    "toolchain": { "type": "string", "enum": ["auto", "rust", "c", "cpp", "go", "python"] },
-                    "world": { "type": "string", "enum": ["plugin", "plugin-with-schema"] },
-                    "sign_key": { "type": "string", "description": "ML-DSA-65 signing secret key path" },
-                    "watch": { "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] },
-                    "watch_ignore": { "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] },
-                    "ignore_dirs": { "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] },
-                    "watch_extensions": { "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] },
-                    "build": { "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] },
-                    "output": { "type": "string", "description": "Output .wasm artifact path" },
-                    "artifact": { "type": "string", "description": "Intermediate built .wasm artifact path" }
-                }
-            }
-        }
-    }),
-    Some("@cordisjs/server" | "server") => serde_json::json!({
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "@cordisjs/server",
-        "description": "Cordis HTTP server service configuration",
+        "required": ["name"],
+        "properties": props_map([
+          ("id", sp("string", "Unique plugin instance identifier")),
+          ("name", sp("string", "Built-in @cordisjs/* service name or .wasm plugin path")),
+          ("disabled", sp("boolean", "Disable this plugin entry")),
+          ("config", sp("object", "Plugin or service configuration object")),
+          ("inject", serde_json::json!({ "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }, { "type": "object" }], "description": "Host services injected into the plugin" })),
+          ("profile", sp_enum(&["minimal", "standard", "polyglot"])),
+          ("fs_root", sp("string", "Confined filesystem root for WASM plugin")),
+          ("limits", sp("object", "WASM resource limit overrides")),
+          ("wasi", sp("object", "WASI capability policy")),
+        ])
+      });
+      let build_cfg = serde_json::json!({
         "type": "object",
-        "properties": {
-            "host": { "type": "string", "default": "127.0.0.1", "description": "Bind host address" },
-            "port": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Bind TCP port" },
-            "max_port": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Upper port bound for fallback" },
-            "public_url": { "type": "string", "description": "Externally visible base URL" },
-            "body_limit": { "type": "integer", "minimum": 0, "description": "Maximum request body size in bytes" },
-            "force_close_connections": { "type": "boolean", "description": "Force-close connections on shutdown" },
-            "return_503_on_closing": { "type": "boolean", "description": "Return HTTP 503 while shutting down" },
-            "close_timeout_ms": { "type": "integer", "minimum": 0 },
-            "workers": { "type": "integer", "minimum": 1, "description": "HTTP worker thread count" },
-            "compression": { "type": "object", "description": "Response compression settings" },
-            "request_id_header": { "type": "string" },
-            "max_payload": { "type": "integer", "minimum": 0 },
-            "heartbeat_interval_ms": { "type": "integer", "minimum": 0 },
-            "heartbeat_timeout_ms": { "type": "integer", "minimum": 0 },
-            "keep_alive_ms": { "type": "integer", "minimum": 0 },
-            "client_request_timeout_ms": { "type": "integer", "minimum": 0 },
-            "request_timeout_ms": { "type": "integer", "minimum": 0 },
-            "max_connections": { "type": "integer", "minimum": 0 },
-            "max_header_bytes": { "type": "integer", "minimum": 0 },
-            "security_headers": { "type": "object", "description": "HTTP security response header policy" },
-            "health": { "type": "object", "description": "Liveness and readiness probe configuration" },
-            "error_format": { "type": "string", "enum": ["json", "text", "html"] },
-            "tls": { "type": "object", "description": "TLS certificate and key configuration" }
-        }
-    }),
-    Some("@cordisjs/http" | "http") => serde_json::json!({
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "@cordisjs/http",
-        "description": "Cordis HTTP client service configuration",
-        "type": "object",
-        "properties": {
-            "base_url": { "type": "string", "description": "Default base URL for outbound requests" },
-            "headers": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Default request headers" },
-            "timeout": { "type": "integer", "minimum": 0, "description": "Total request timeout in milliseconds" },
-            "connect_timeout": { "type": "integer", "minimum": 0, "description": "TCP connect timeout in milliseconds" },
-            "headers_timeout": { "type": "integer", "minimum": 0 },
-            "body_timeout": { "type": "integer", "minimum": 0 },
-            "redirect": { "type": "string", "enum": ["follow", "error", "manual"] },
-            "max_redirects": { "type": "integer", "minimum": 0 },
-            "max_body_bytes": { "type": "integer", "minimum": 0 },
-            "max_sse_event_bytes": { "type": "integer", "minimum": 0 },
-            "auto_decompress": { "type": "boolean" },
-            "max_decompression_ratio": { "type": "integer", "minimum": 1 },
-            "keep_alive": { "type": "boolean" },
-            "proxy_agent": { "type": "string" },
-            "no_proxy": { "type": "array", "items": { "type": "string" } },
-            "retry": { "type": "object", "description": "Retry policy configuration" },
-            "tls": { "type": "object", "description": "Outbound TLS configuration" },
-            "block_private_ips": { "type": "boolean", "description": "SSRF protection blocking private IP ranges" },
-            "allow_loopback": { "type": "boolean", "description": "Permit requests to loopback addresses" }
-        }
-    }),
-    Some("@cordisjs/env" | "env") => serde_json::json!({
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "@cordisjs/env",
-        "description": "Cordis environment service configuration",
-        "type": "object",
-        "properties": {
-            "mode": { "type": "string", "description": "Environment mode name (e.g. development, production)" },
-            "env_dir": { "type": "string", "description": "Directory containing .env files" },
-            "env_file_path": { "type": "array", "items": { "type": "string" }, "description": "Explicit .env file paths" },
-            "env_prefix": { "type": "array", "items": { "type": "string" }, "description": "Allowed environment variable prefixes" }
-        }
-    }),
-    Some("@cordisjs/template" | "template") => serde_json::json!({
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "@cordisjs/template",
-        "description": "Cordis template service configuration",
-        "type": "object",
-        "properties": {
-            "max_fuel": { "type": "integer", "minimum": 1, "description": "Maximum VM execution fuel per render" },
-            "max_depth": { "type": "integer", "minimum": 1, "description": "Maximum template nesting/call depth" },
-            "max_loop_iterations": { "type": "integer", "minimum": 1, "description": "Maximum loop iterations per render" },
-            "max_allocations": { "type": "integer", "minimum": 1, "description": "Maximum heap allocations per render" }
-        }
-    }),
+        "required": ["source", "output"],
+        "properties": props_map([
+          ("id", sp("string", "")),
+          ("source", sp("string", "Plugin source directory")),
+          ("toolchain", sp_enum(&["auto", "rust", "c", "cpp", "go", "python"])),
+          ("world", sp_enum(&["plugin", "plugin-with-schema"])),
+          ("sign_key", sp("string", "ML-DSA-65 signing secret key path")),
+          ("watch", sp_str_or_arr()),
+          ("watch_ignore", sp_str_or_arr()),
+          ("ignore_dirs", sp_str_or_arr()),
+          ("watch_extensions", sp_str_or_arr()),
+          ("build", sp_str_or_arr()),
+          ("output", sp("string", "Output .wasm artifact path")),
+          ("artifact", sp("string", "Intermediate built .wasm artifact path")),
+        ])
+      });
+      let props = props_map([
+        ("plugins", sp_ref_arr("#/$defs/PluginSpec", "Plugin and service declarations")),
+        ("wasm_plugins", sp_ref_arr("#/$defs/PluginSpec", "WASM plugin declarations")),
+        ("builds", sp_ref_arr("#/$defs/PluginBuildConfig", "WASM plugin build targets")),
+        ("plugin_builds", sp_ref_arr("#/$defs/PluginBuildConfig", "WASM plugin build targets")),
+      ]);
+      let defs = props_map([("PluginSpec", plugin_spec), ("PluginBuildConfig", build_cfg)]);
+      schema_doc("cordis.yml", "Cordis application configuration schema", props, Some(defs))
+    }
+    Some("@cordisjs/server" | "server") => {
+      let mut host = sp("string", "Bind host address");
+      host.as_object_mut().expect("object").insert("default".into(), "127.0.0.1".into());
+      let mut props = props_map([
+        ("host", host),
+        ("port", sp_int(0, Some(65535), "Bind TCP port")),
+        ("max_port", sp_int(0, Some(65535), "Upper port bound for fallback")),
+        ("public_url", sp("string", "Externally visible base URL")),
+        ("body_limit", sp_int(0, None, "Maximum request body size in bytes")),
+        ("force_close_connections", sp("boolean", "Force-close connections on shutdown")),
+        ("return_503_on_closing", sp("boolean", "Return HTTP 503 while shutting down")),
+        ("close_timeout_ms", sp_int(0, None, "")),
+        ("workers", sp_int(1, None, "HTTP worker thread count")),
+        ("compression", sp("object", "Response compression settings")),
+        ("request_id_header", sp("string", "")),
+        ("security_headers", sp("object", "HTTP security response header policy")),
+        ("health", sp("object", "Liveness and readiness probe configuration")),
+        ("error_format", sp_enum(&["json", "text", "html"])),
+        ("tls", sp("object", "TLS certificate and key configuration")),
+      ]);
+      for k in ["max_payload", "heartbeat_interval_ms", "heartbeat_timeout_ms", "keep_alive_ms", "client_request_timeout_ms", "request_timeout_ms", "max_connections", "max_header_bytes"] {
+        props.insert(k.into(), sp_int(0, None, ""));
+      }
+      schema_doc("@cordisjs/server", "Cordis HTTP server service configuration", props, None)
+    }
+    Some("@cordisjs/http" | "http") => {
+      let mut headers = sp("object", "Default request headers");
+      headers.as_object_mut().expect("object").insert("additionalProperties".into(), serde_json::json!({ "type": "string" }));
+      let mut props = props_map([
+        ("base_url", sp("string", "Default base URL for outbound requests")),
+        ("headers", headers),
+        ("timeout", sp_int(0, None, "Total request timeout in milliseconds")),
+        ("connect_timeout", sp_int(0, None, "TCP connect timeout in milliseconds")),
+        ("redirect", sp_enum(&["follow", "error", "manual"])),
+        ("auto_decompress", sp("boolean", "")),
+        ("max_decompression_ratio", sp_int(1, None, "")),
+        ("keep_alive", sp("boolean", "")),
+        ("proxy_agent", sp("string", "")),
+        ("no_proxy", sp_str_arr("")),
+        ("retry", sp("object", "Retry policy configuration")),
+        ("tls", sp("object", "Outbound TLS configuration")),
+        ("block_private_ips", sp("boolean", "SSRF protection blocking private IP ranges")),
+        ("allow_loopback", sp("boolean", "Permit requests to loopback addresses")),
+      ]);
+      for k in ["headers_timeout", "body_timeout", "max_redirects", "max_body_bytes", "max_sse_event_bytes"] {
+        props.insert(k.into(), sp_int(0, None, ""));
+      }
+      schema_doc("@cordisjs/http", "Cordis HTTP client service configuration", props, None)
+    }
+    Some("@cordisjs/env" | "env") => schema_doc(
+      "@cordisjs/env",
+      "Cordis environment service configuration",
+      props_map([
+        ("mode", sp("string", "Environment mode name (e.g. development, production)")),
+        ("env_dir", sp("string", "Directory containing .env files")),
+        ("env_file_path", sp_str_arr("Explicit .env file paths")),
+        ("env_prefix", sp_str_arr("Allowed environment variable prefixes")),
+      ]),
+      None,
+    ),
+    Some("@cordisjs/template" | "template") => schema_doc(
+      "@cordisjs/template",
+      "Cordis template service configuration",
+      props_map([
+        ("max_fuel", sp_int(1, None, "Maximum VM execution fuel per render")),
+        ("max_depth", sp_int(1, None, "Maximum template nesting/call depth")),
+        ("max_loop_iterations", sp_int(1, None, "Maximum loop iterations per render")),
+        ("max_allocations", sp_int(1, None, "Maximum heap allocations per render")),
+      ]),
+      None,
+    ),
     Some(s) => return Err(format!("unknown service `{s}` for schema export")),
   };
   let mut out = serde_json::to_string_pretty(&schema).map_err(|e| e.to_string())?;
@@ -437,12 +457,12 @@ pub fn export_config_json_schema(service: Option<&str>) -> Result<String, String
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
+  use super::integrity::load_trust_store_from_paths;
   use super::*;
   use crate::cli::{CORDIS_VERSION, CheckOptions, ConfigFormat, ConfigOptions, DoctorOptions, InfoOptions};
   use crate::config::EnvLoadOptions;
   use crate::env_loader::{load_cli_env_for_config_with_process_env, resolve_effective_mode};
   use crate::include::{ResolvedConfig, dump_yaml, env_origins_for_path, lookup_winning_file, resolve_config_sync, validate_mode_name};
-  use crate::integrity::load_trust_store_from_paths;
   use cordis_package_wasm::{WasmSignatureEnvelope, is_wasm_path, validate_wasm_component_header};
   use cordis_spec::dump_json;
   use std::collections::{BTreeMap, HashMap};
@@ -758,3 +778,377 @@ mod native {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::*;
+
+/// ML-DSA-65 keygen/signing/verification with zeroization and symlink-safe atomic key
+/// writes, plus WIT contract, JSON Schema, and WASM plugin manifest tooling.
+pub mod integrity {
+  pub const DEFAULT_WIT_VERSION: &str = "0.2.0";
+  pub const SUPPORTED_WIT_VERSIONS: &[&str] = &["0.2.0"];
+  pub const CORDIS_PLUGIN_WIT_V0_2_0: &str = include_str!("../../cordis-package-wasm/wit/v0_2_0/cordis-plugin.wit");
+  pub const CORDIS_PLUGIN_WIT: &str = CORDIS_PLUGIN_WIT_V0_2_0;
+
+  pub fn resolve_wit_contract(version: &str) -> Result<(&'static str, &'static str), String> {
+    let t = version.trim();
+    match t.strip_prefix(['v', 'V']).unwrap_or(t) {
+      "0.2.0" | "0.2" => Ok(("0.2.0", CORDIS_PLUGIN_WIT_V0_2_0)),
+      o => Err(format!("unsupported WIT version {o:?} (supported: 0.2.0)")),
+    }
+  }
+
+  #[cfg(not(target_arch = "wasm32"))]
+  mod native {
+    use std::fmt;
+    use std::fs::{File, OpenOptions};
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+
+    use cordis_core::PostcardCodec;
+    use cordis_integrity::{Blake3Hash, IntegrityLedger, LedgerCheckpoint, ML_DSA_65_SECRET_KEY_LEN, MlDsa65Keypair, MlDsa65SecretKey};
+    use cordis_package_wasm::{WasmSignatureEnvelope, WasmTrustStore, decode_postcard, encode_postcard, validate_wasm_component_header};
+    use serde::{Deserialize, Serialize};
+
+    use super::resolve_wit_contract;
+    use crate::cli::{KeygenOptions, ManifestAction, SignLedgerOptions, SignWasmOptions, VerifyLedgerOptions, VerifyWasmOptions};
+    use crate::config::{find_wasm_sidecar_manifest, load_wasm_manifest_file};
+    use crate::diagnostics::export_config_json_schema;
+
+    const SECRET_KEY_FILE_VERSION: u16 = 1;
+
+    fn wipe_bytes(buf: &mut [u8]) {
+      buf.fill(0);
+      std::hint::black_box(buf);
+      std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+
+    struct SecretBytes(Vec<u8>);
+
+    impl SecretBytes {
+      fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+      }
+    }
+
+    impl std::ops::Deref for SecretBytes {
+      type Target = [u8];
+
+      fn deref(&self) -> &Self::Target {
+        &self.0
+      }
+    }
+
+    impl Drop for SecretBytes {
+      fn drop(&mut self) {
+        wipe_bytes(&mut self.0);
+      }
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct SecretKeyFileEnvelope {
+      version: u16,
+      secret_key_bytes: Vec<u8>,
+    }
+
+    impl Drop for SecretKeyFileEnvelope {
+      fn drop(&mut self) {
+        self.version = 0;
+        std::hint::black_box(&mut self.version);
+        wipe_bytes(&mut self.secret_key_bytes);
+      }
+    }
+
+    macro_rules! impl_disp {
+      ($($t:ty => |$s:ident, $f:ident| $b:expr;)*) => {
+        $(impl fmt::Display for $t { fn fmt(&$s, $f: &mut fmt::Formatter<'_>) -> fmt::Result { $b } })*
+      };
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct KeygenOutput {
+      pub secret_key_path: PathBuf,
+      pub public_key_path: PathBuf,
+      pub key_id: Blake3Hash,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct SignWasmOutput {
+      pub wasm_path: PathBuf,
+      pub signature_path: PathBuf,
+      pub digest: Blake3Hash,
+      pub signer_key_id: Blake3Hash,
+      pub plugin_name: String,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct SignLedgerOutput {
+      pub ledger_path: PathBuf,
+      pub signature_path: PathBuf,
+      pub entry_count: u64,
+      pub head_hash: Blake3Hash,
+      pub signer_key_id: Blake3Hash,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct VerifyLedgerOutput {
+      pub ledger_path: PathBuf,
+      pub signature_path: Option<PathBuf>,
+      pub entry_count: u64,
+      pub head_hash: Blake3Hash,
+      pub signer_key_id: Option<Blake3Hash>,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct VerifyWasmOutput {
+      pub wasm_path: PathBuf,
+      pub signature_path: PathBuf,
+      pub digest: Blake3Hash,
+      pub signer_key_id: Blake3Hash,
+      pub plugin_name: Option<String>,
+    }
+
+    impl_disp! {
+      KeygenOutput => |self, f| write!(f, "Generated ML-DSA-65 keypair\nSecret key : {}\nPublic key : {}\nKey ID     : {}", self.secret_key_path.display(), self.public_key_path.display(), self.key_id.to_hex());
+      SignWasmOutput => |self, f| write!(f, "Signed WASM component\nWASM      : {}\nSignature : {}\nPlugin    : {}\nDigest    : {}\nSigner ID : {}", self.wasm_path.display(), self.signature_path.display(), self.plugin_name, self.digest.to_hex(), self.signer_key_id.to_hex());
+      SignLedgerOutput => |self, f| write!(f, "Signed integrity ledger\nLedger    : {}\nSignature : {}\nEntries   : {}\nHead Hash : {}\nSigner ID : {}", self.ledger_path.display(), self.signature_path.display(), self.entry_count, self.head_hash.to_hex(), self.signer_key_id.to_hex());
+      VerifyLedgerOutput => |self, f| match (&self.signature_path, &self.signer_key_id) {
+        (Some(sig), Some(kid)) => write!(f, "Verified integrity ledger and checkpoint\nLedger    : {}\nSignature : {}\nEntries   : {}\nHead Hash : {}\nSigner ID : {}", self.ledger_path.display(), sig.display(), self.entry_count, self.head_hash.to_hex(), kid.to_hex()),
+        _ => write!(f, "Verified integrity ledger\nLedger    : {}\nEntries   : {}\nHead Hash : {}", self.ledger_path.display(), self.entry_count, self.head_hash.to_hex()),
+      };
+      VerifyWasmOutput => |self, f| write!(f, "Verified WASM signature\nWASM      : {}\nSignature : {}\nPlugin    : {}\nDigest    : {}\nSigner ID : {}", self.wasm_path.display(), self.signature_path.display(), self.plugin_name.as_deref().unwrap_or("<unspecified>"), self.digest.to_hex(), self.signer_key_id.to_hex());
+    }
+
+    fn em(ctx: &str, e: impl fmt::Display) -> String {
+      format!("{ctx}: {e}")
+    }
+    fn ensure_parent(p: &Path) -> Result<(), String> {
+      if let Some(d) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(d).map_err(|e| em("create dir", e))?;
+      }
+      Ok(())
+    }
+    fn write_out(p: &Path, b: &[u8], lbl: &str) -> Result<(), String> {
+      ensure_parent(p)?;
+      std::fs::write(p, b).map_err(|e| em(&format!("write {lbl}"), e))
+    }
+    fn read_valid_wasm(p: &Path) -> Result<Vec<u8>, String> {
+      let b = std::fs::read(p).map_err(|e| em("read wasm", e))?;
+      validate_wasm_component_header(Some(p), &b).map_err(|e| em("invalid WASM component", e))?;
+      Ok(b)
+    }
+
+    pub fn load_trust_store_from_paths(paths: &[String], base: Option<&Path>) -> Result<WasmTrustStore, String> {
+      let mut store = WasmTrustStore::new();
+      for raw in paths {
+        let p = Path::new(raw);
+        let res = if p.is_absolute() { p.to_path_buf() } else { base.map_or_else(|| p.to_path_buf(), |b| b.join(p)) };
+        store.extend_from(WasmTrustStore::load_from_path(&res).map_err(|e| em("load trust key", e))?);
+      }
+      Ok(store)
+    }
+
+    fn decode_secret_key(b: &SecretBytes, p: &Path) -> Result<MlDsa65SecretKey, String> {
+      if b.len() == ML_DSA_65_SECRET_KEY_LEN {
+        return MlDsa65SecretKey::try_from_slice(b).map_err(|e| em("invalid raw secret key", e));
+      }
+      let env: SecretKeyFileEnvelope = decode_postcard(b).map_err(|e| em("invalid secret key envelope", e))?;
+      if env.version != SECRET_KEY_FILE_VERSION {
+        return Err(format!("unsupported secret key version {} in {}", env.version, p.display()));
+      }
+      MlDsa65SecretKey::try_from_slice(&env.secret_key_bytes).map_err(|e| em("invalid secret key", e))
+    }
+
+    pub fn load_secret_key(p: &Path) -> Result<MlDsa65SecretKey, String> {
+      decode_secret_key(&SecretBytes::new(std::fs::read(p).map_err(|e| em("read secret key", e))?), p)
+    }
+
+    pub async fn load_secret_key_async(p: &Path) -> Result<MlDsa65SecretKey, String> {
+      let raw = tokio::fs::read(p).await.map_err(|e| em("read secret key", e))?;
+      decode_secret_key(&SecretBytes::new(raw), p)
+    }
+
+    fn random_temp_sibling(p: &Path) -> Result<PathBuf, String> {
+      let mut r = [0u8; 16];
+      getrandom::fill(&mut r).map_err(|e| em("CSPRNG failed", e))?;
+      let hex: String = r.iter().map(|b| format!("{b:02x}")).collect();
+      let name = format!(".{}.tmp.{hex}", p.file_name().and_then(|n| n.to_str()).unwrap_or("key"));
+      Ok(p.parent().filter(|d| !d.as_os_str().is_empty()).map_or_else(|| PathBuf::from(&name), |d| d.join(&name)))
+    }
+
+    fn create_and_write_key(p: &Path, b: &[u8], mode: u32, lbl: &str) -> Result<(), String> {
+      let mut opts = OpenOptions::new();
+      opts.write(true).create_new(true);
+      #[cfg(unix)]
+      {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode);
+      }
+      #[cfg(not(unix))]
+      let _ = mode;
+      let mut f: File = opts.open(p).map_err(|e| em(&format!("create {lbl}"), e))?;
+      if let Err(e) = f.write_all(b).and_then(|()| f.flush()).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = std::fs::remove_file(p);
+        return Err(em(&format!("write {lbl}"), e));
+      }
+      Ok(())
+    }
+
+    /// Writes a key file atomically via a unique sibling temporary file with strict
+    /// permissions (`0o600` for secret keys), rejecting symlink destinations both with
+    /// and without `--force`.
+    fn write_key_file(p: &Path, b: &[u8], mode: u32, lbl: &str, force: bool) -> Result<(), String> {
+      ensure_parent(p)?;
+      match std::fs::symlink_metadata(p) {
+        Ok(m) if m.file_type().is_symlink() => return Err(format!("refusing to overwrite symlink {lbl} {}", p.display())),
+        Ok(m) if m.is_dir() => return Err(format!("refusing to overwrite directory {lbl} {}", p.display())),
+        Ok(_) if !force => return Err(format!("refusing to overwrite existing {lbl} {} without --force", p.display())),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(em(&format!("inspect {lbl}"), e)),
+      }
+      let tmp = random_temp_sibling(p)?;
+      create_and_write_key(&tmp, b, mode, "temp key")?;
+      std::fs::rename(&tmp, p).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        em(&format!("replace {lbl}"), e)
+      })
+    }
+
+    /// Writes a file atomically via a unique sibling temporary file and rename,
+    /// refusing symlink or directory destinations.
+    pub(crate) fn write_file_atomic(p: &Path, b: &[u8], lbl: &str) -> Result<(), String> {
+      write_key_file(p, b, 0o644, lbl, true)
+    }
+
+    pub fn run_keygen(o: &KeygenOptions) -> Result<KeygenOutput, String> {
+      let (sk_p, pk_p) = (PathBuf::from(&o.out_secret), PathBuf::from(&o.out_public));
+      let kp = MlDsa65Keypair::generate().map_err(|e| em("keygen failed", e))?;
+      let key_id = kp.public_key().key_id();
+      let env = SecretKeyFileEnvelope { version: SECRET_KEY_FILE_VERSION, secret_key_bytes: kp.secret_key().to_bytes().to_vec() };
+      let sk_b = SecretBytes::new(encode_postcard(&env).map_err(|e| em("encode secret key", e))?);
+      let pk_b = kp.public_key().to_postcard().map_err(|e| em("encode public key", e))?;
+      write_key_file(&sk_p, &sk_b, 0o600, "secret key", o.force)?;
+      if let Err(err) = write_key_file(&pk_p, &pk_b, 0o644, "public key", o.force) {
+        if !o.force {
+          let _ = std::fs::remove_file(&sk_p);
+        }
+        return Err(err);
+      }
+      Ok(KeygenOutput { secret_key_path: sk_p, public_key_path: pk_p, key_id })
+    }
+
+    pub fn run_sign_wasm(o: &SignWasmOptions) -> Result<SignWasmOutput, String> {
+      let wp = PathBuf::from(&o.wasm_path);
+      let (bytes, sk) = (read_valid_wasm(&wp)?, load_secret_key(Path::new(&o.secret_key_path))?);
+      let plugin_name = o
+        .plugin_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| find_wasm_sidecar_manifest(&wp).and_then(|m| load_wasm_manifest_file(&m).ok()).map(|m| m.name))
+        .or_else(|| wp.file_stem().and_then(|s| s.to_str()).map(String::from))
+        .ok_or_else(|| "unable to determine plugin name (pass --plugin-name)".to_string())?;
+      let env = WasmSignatureEnvelope::sign(&sk, &bytes, Some(plugin_name.clone())).map_err(|e| em("sign failed", e))?;
+      let sp = o.out_path.as_ref().map_or_else(|| WasmSignatureEnvelope::sidecar_path_for(&wp), PathBuf::from);
+      write_out(&sp, &env.to_postcard().map_err(|e| e.to_string())?, "signature")?;
+      let (digest, signer_key_id) = (env.artifact_digest, env.key_id);
+      Ok(SignWasmOutput { wasm_path: wp, signature_path: sp, digest, signer_key_id, plugin_name })
+    }
+
+    pub fn run_sign_ledger(o: &SignLedgerOptions) -> Result<SignLedgerOutput, String> {
+      let lp = PathBuf::from(&o.ledger_path);
+      let raw = std::fs::read(&lp).map_err(|e| em("read ledger", e))?;
+      let ledger = IntegrityLedger::from_postcard_verified(&raw).map_err(|e| em("invalid ledger", e))?;
+      let cp = ledger.sign_checkpoint(&load_secret_key(Path::new(&o.secret_key_path))?).map_err(|e| em("sign checkpoint", e))?;
+      let sp = o.out_path.as_ref().map_or_else(|| PathBuf::from(format!("{}.sig", lp.display())), PathBuf::from);
+      write_out(&sp, &cp.to_postcard().map_err(|e| e.to_string())?, "checkpoint")?;
+      let (entry_count, head_hash, signer_key_id) = (cp.entry_count, cp.head_hash, cp.key_id);
+      Ok(SignLedgerOutput { ledger_path: lp, signature_path: sp, entry_count, head_hash, signer_key_id })
+    }
+
+    pub fn run_verify_ledger(o: &VerifyLedgerOptions) -> Result<VerifyLedgerOutput, String> {
+      let lp = PathBuf::from(&o.ledger_path);
+      let raw = std::fs::read(&lp).map_err(|e| em("read ledger", e))?;
+      let ledger = IntegrityLedger::from_postcard_verified(&raw).map_err(|e| em("invalid ledger", e))?;
+      let (entry_count, head_hash) = (ledger.total_count(), ledger.head());
+      if o.sig_path.is_none() && o.trust_keys.is_empty() {
+        return Ok(VerifyLedgerOutput { ledger_path: lp, signature_path: None, entry_count, head_hash, signer_key_id: None });
+      }
+      if o.trust_keys.is_empty() {
+        return Err("missing required `--trust-key <path>` to verify ledger checkpoint".to_owned());
+      }
+      let sp = o.sig_path.as_ref().map_or_else(|| LedgerCheckpoint::sidecar_path_for(&lp), PathBuf::from);
+      let sig_raw = std::fs::read(&sp).map_err(|e| em("read checkpoint", e))?;
+      let cp = LedgerCheckpoint::from_postcard(&sig_raw).map_err(|e| em("invalid checkpoint", e))?;
+      let store = load_trust_store_from_paths(&o.trust_keys, None)?;
+      let Some(pk) = store.get(&cp.key_id) else {
+        return Err(format!("verify checkpoint failed: untrusted signer key {}", cp.key_id.to_hex()));
+      };
+      ledger.verify_checkpoint(&cp, pk).map_err(|e| em("verify checkpoint failed", e))?;
+      Ok(VerifyLedgerOutput { ledger_path: lp, signature_path: Some(sp), entry_count, head_hash, signer_key_id: Some(cp.key_id) })
+    }
+
+    pub fn run_verify_wasm(o: &VerifyWasmOptions) -> Result<VerifyWasmOutput, String> {
+      let wp = PathBuf::from(&o.wasm_path);
+      let bytes = read_valid_wasm(&wp)?;
+      let sp = o.sig_path.as_ref().map_or_else(|| WasmSignatureEnvelope::sidecar_path_for(&wp), PathBuf::from);
+      let raw = std::fs::read(&sp).map_err(|e| em("read sig", e))?;
+      let env = WasmSignatureEnvelope::from_postcard(&raw).map_err(|e| em("invalid sig", e))?;
+      load_trust_store_from_paths(&o.trust_keys, None)?.verify_envelope(&bytes, &env, o.plugin_name.as_deref()).map_err(|e| em("verify failed", e))?;
+      let (digest, signer_key_id, plugin_name) = (env.artifact_digest, env.key_id, env.plugin_name);
+      Ok(VerifyWasmOutput { wasm_path: wp, signature_path: sp, digest, signer_key_id, plugin_name })
+    }
+
+    pub fn run_wit(version: &str, out_path: Option<&str>) -> Result<String, String> {
+      let (v, content) = resolve_wit_contract(version)?;
+      let Some(p) = out_path else {
+        return Ok(content.to_string());
+      };
+      write_out(Path::new(p), content.as_bytes(), "WIT")?;
+      Ok(format!("Wrote cordis:plugin@{v} WIT contract to {p} ({} bytes)", content.len()))
+    }
+
+    pub fn run_schema(service: Option<&str>, out_path: Option<&str>) -> Result<String, String> {
+      let schema = export_config_json_schema(service)?;
+      let Some(p) = out_path else {
+        return Ok(schema);
+      };
+      write_out(Path::new(p), schema.as_bytes(), "schema")?;
+      Ok(format!("Wrote JSON Schema to {p} ({} bytes)", schema.len()))
+    }
+
+    pub fn default_manifest_output_path(input: &Path) -> PathBuf {
+      let s = input.to_string_lossy();
+      let stem = s.strip_suffix(".manifest.json").or_else(|| s.strip_suffix(".json")).unwrap_or(&s);
+      PathBuf::from(format!("{stem}.manifest"))
+    }
+
+    pub fn run_manifest(action: &ManifestAction) -> Result<String, String> {
+      match action {
+        ManifestAction::Compile { input_path, out_path } => {
+          let ip = Path::new(input_path);
+          let m = load_wasm_manifest_file(ip)?;
+          let b = encode_postcard(&m).map_err(|e| em("encode manifest", e))?;
+          let op = out_path.as_ref().map_or_else(|| default_manifest_output_path(ip), PathBuf::from);
+          write_out(&op, &b, "manifest")?;
+          Ok(format!("Compiled WASM manifest\nInput   : {}\nOutput  : {}\nPlugin  : {}\nSize    : {} bytes", ip.display(), op.display(), m.name, b.len()))
+        }
+        ManifestAction::Inspect { path, json } => {
+          let m = load_wasm_manifest_file(Path::new(path))?;
+          if *json { serde_json::to_string_pretty(&m).map_err(|e| e.to_string()) } else { Ok(format!("Manifest: {path}\nName    : {}\nInject  : {:?}", m.name, m.inject)) }
+        }
+        ManifestAction::Validate { path, json } => {
+          let m = load_wasm_manifest_file(Path::new(path))?;
+          if *json {
+            serde_json::to_string(&serde_json::json!({ "path": path, "name": m.name, "valid": true })).map_err(|e| e.to_string())
+          } else {
+            Ok(format!("OK: valid WASM manifest {path} ({})", m.name))
+          }
+        }
+      }
+    }
+  }
+
+  #[cfg(not(target_arch = "wasm32"))]
+  pub use native::*;
+}

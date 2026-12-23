@@ -353,32 +353,31 @@ pub fn validate_wasm_plugin_path(path: &str) -> Result<(), PluginPolicyError> {
 }
 
 pub fn validate_log_rotate_spec(raw: &str) -> Result<String, String> {
-  let t = raw.trim();
-  if t.eq_ignore_ascii_case("none") || t.eq_ignore_ascii_case("daily") {
-    return Ok(t.to_ascii_lowercase());
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    let policy = cordis_logger::RotationPolicy::parse(raw)?;
+    let t = raw.trim().to_ascii_lowercase();
+    Ok(match policy {
+      cordis_logger::RotationPolicy::None => "none".into(),
+      cordis_logger::RotationPolicy::Daily => "daily".into(),
+      cordis_logger::RotationPolicy::Size(_) | cordis_logger::RotationPolicy::DailyOrSize(_) => {
+        let (pfx, rest) = t.split_once(':').unwrap_or(("size", ""));
+        let s = rest.trim();
+        let split = s.bytes().position(|b| !b.is_ascii_digit()).unwrap_or(s.len());
+        let (num, unit) = (&s[..split], s[split..].trim());
+        let cu = if unit.is_empty() { "b" } else { unit };
+        format!("{pfx}:{num}{cu}")
+      }
+    })
   }
-  let bad = || format!("invalid log rotation policy \"{raw}\"");
-  let (pfx, rest) = t.split_once(':').ok_or_else(bad)?;
-  let name = match pfx.to_ascii_lowercase().as_str() {
-    "size" => "size",
-    "daily-or-size" => "daily-or-size",
-    _ => return Err(bad()),
-  };
-  let s = rest.trim();
-  let (num, unit) = s.split_at(s.bytes().position(|b| !b.is_ascii_digit()).unwrap_or(s.len()));
-  let count = num.parse::<u64>().map_err(|_| bad())?;
-  if count == 0 {
-    return Err(format!("{}: rotation size must be greater than zero", bad()));
+  #[cfg(target_arch = "wasm32")]
+  {
+    let t = raw.trim().to_ascii_lowercase();
+    match t.as_str() {
+      "none" | "daily" => Ok(t),
+      _ => Err(format!("invalid log rotation policy \"{raw}\"")),
+    }
   }
-  let (mult, cu) = match unit.to_ascii_lowercase().as_str() {
-    "" | "b" => (1u64, "b"),
-    "kb" => (1024, "kb"),
-    "mb" => (1024 * 1024, "mb"),
-    "gb" => (1024 * 1024 * 1024, "gb"),
-    _ => return Err(format!("{}: unknown size unit \"{unit}\"", bad())),
-  };
-  count.checked_mul(mult).ok_or_else(|| format!("{}: size exceeds u64", bad()))?;
-  Ok(format!("{name}:{count}{cu}"))
 }
 
 pub fn extract_plugin_builds(value: &ConfigValue) -> Result<Vec<PluginBuildConfig>, PluginPolicyError> {

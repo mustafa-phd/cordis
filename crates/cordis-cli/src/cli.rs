@@ -522,119 +522,26 @@ mod runtime_actions {
       err: "unsupported config format"
   }
 
-  #[derive(Debug, Clone, PartialEq, Eq)]
-  pub struct ScaffoldActionOptions {
-    pub target: Option<String>,
-    pub template: Option<String>,
-    pub yes: bool,
-    pub force: bool,
-    pub ignore_existing: bool,
-    pub git: bool,
-    pub dry_run: bool,
+  macro_rules! define_opts {
+    ($($(#[$meta:meta])* pub struct $name:ident { $($f:ident : $t:ty),* $(,)? })*) => {
+      $($(#[$meta])* #[derive(Debug, Clone, PartialEq)] pub struct $name { $(pub $f: $t),* })*
+    };
   }
 
-  #[derive(Debug, Clone, PartialEq)]
-  pub struct RunOptions {
-    pub config: WorkerConfig,
-    pub in_process: bool,
-    pub env: EnvLoadOptions,
-  }
-
-  #[derive(Debug, Clone, PartialEq)]
-  pub struct DevOptions {
-    pub config: WorkerConfig,
-    pub build: BuildRunOptions,
-    pub debounce_ms: u64,
-    pub hmr_port: u16,
-    pub no_hmr: bool,
-    pub env: EnvLoadOptions,
-  }
-
-  #[derive(Debug, Clone, PartialEq, Eq)]
-  pub struct BuildOptions {
-    pub path: String,
-    pub build: BuildRunOptions,
-    pub env: EnvLoadOptions,
-  }
-
-  #[derive(Debug, Clone, PartialEq, Eq)]
-  pub struct InfoOptions {
-    pub config_path: String,
-    pub log_level: Option<String>,
-    pub env: EnvLoadOptions,
-    pub config_overrides: Vec<(String, String)>,
-    pub json: bool,
-    pub graph: Option<GraphFormat>,
-  }
-
-  #[derive(Debug, Clone, PartialEq, Eq)]
-  pub struct CheckOptions {
-    pub path: String,
-    pub extra_plugins: Vec<String>,
-    pub env: EnvLoadOptions,
-    pub config_overrides: Vec<(String, String)>,
-    pub json: bool,
-    pub graph: Option<GraphFormat>,
-  }
-
-  #[derive(Debug, Clone, PartialEq, Eq)]
-  pub struct ConfigOptions {
-    pub path: String,
-    pub env: EnvLoadOptions,
-    pub config_overrides: Vec<(String, String)>,
-    pub format: ConfigFormat,
-    pub key: Option<String>,
-    pub origins: bool,
-    pub diff: Option<String>,
-    pub reveal: bool,
-  }
-
-  #[derive(Debug, Clone, PartialEq, Eq)]
-  pub struct DoctorOptions {
-    pub path: String,
-    pub extra_plugins: Vec<String>,
-    pub trust_keys: Vec<String>,
-    pub allow_unsigned_wasm: bool,
-    pub env: EnvLoadOptions,
-    pub config_overrides: Vec<(String, String)>,
-    pub json: bool,
-  }
-
-  #[derive(Debug, Clone, PartialEq, Eq)]
-  pub struct KeygenOptions {
-    pub out_secret: String,
-    pub out_public: String,
-    pub force: bool,
-  }
-
-  #[derive(Debug, Clone, PartialEq, Eq)]
-  pub struct SignWasmOptions {
-    pub wasm_path: String,
-    pub secret_key_path: String,
-    pub out_path: Option<String>,
-    pub plugin_name: Option<String>,
-  }
-
-  #[derive(Debug, Clone, PartialEq, Eq)]
-  pub struct SignLedgerOptions {
-    pub ledger_path: String,
-    pub secret_key_path: String,
-    pub out_path: Option<String>,
-  }
-
-  #[derive(Debug, Clone, PartialEq, Eq)]
-  pub struct VerifyLedgerOptions {
-    pub ledger_path: String,
-    pub sig_path: Option<String>,
-    pub trust_keys: Vec<String>,
-  }
-
-  #[derive(Debug, Clone, PartialEq, Eq)]
-  pub struct VerifyWasmOptions {
-    pub wasm_path: String,
-    pub sig_path: Option<String>,
-    pub trust_keys: Vec<String>,
-    pub plugin_name: Option<String>,
+  define_opts! {
+    #[derive(Eq)] pub struct ScaffoldActionOptions { target: Option<String>, template: Option<String>, yes: bool, force: bool, ignore_existing: bool, git: bool, dry_run: bool }
+    pub struct RunOptions { config: WorkerConfig, in_process: bool, env: EnvLoadOptions }
+    pub struct DevOptions { config: WorkerConfig, build: BuildRunOptions, debounce_ms: u64, hmr_port: u16, no_hmr: bool, env: EnvLoadOptions }
+    #[derive(Eq)] pub struct BuildOptions { path: String, build: BuildRunOptions, env: EnvLoadOptions }
+    #[derive(Eq)] pub struct InfoOptions { config_path: String, log_level: Option<String>, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, json: bool, graph: Option<GraphFormat> }
+    #[derive(Eq)] pub struct CheckOptions { path: String, extra_plugins: Vec<String>, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, json: bool, graph: Option<GraphFormat> }
+    #[derive(Eq)] pub struct ConfigOptions { path: String, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, format: ConfigFormat, key: Option<String>, origins: bool, diff: Option<String>, reveal: bool }
+    #[derive(Eq)] pub struct DoctorOptions { path: String, extra_plugins: Vec<String>, trust_keys: Vec<String>, allow_unsigned_wasm: bool, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, json: bool }
+    #[derive(Eq)] pub struct KeygenOptions { out_secret: String, out_public: String, force: bool }
+    #[derive(Eq)] pub struct SignWasmOptions { wasm_path: String, secret_key_path: String, out_path: Option<String>, plugin_name: Option<String> }
+    #[derive(Eq)] pub struct SignLedgerOptions { ledger_path: String, secret_key_path: String, out_path: Option<String> }
+    #[derive(Eq)] pub struct VerifyLedgerOptions { ledger_path: String, sig_path: Option<String>, trust_keys: Vec<String> }
+    #[derive(Eq)] pub struct VerifyWasmOptions { wasm_path: String, sig_path: Option<String>, trust_keys: Vec<String>, plugin_name: Option<String> }
   }
 
   impl ScaffoldActionOptions {
@@ -683,12 +590,19 @@ mod runtime_actions {
     Completions(Shell),
   }
 
+  fn merge_overrides(mut base: Vec<(String, String)>, p: &Parsed, cmd: &str) -> Result<Vec<(String, String)>, CliError> {
+    base.extend(p.config_overrides(cmd)?);
+    Ok(base)
+  }
+
   fn apply_worker(cmd: &str, p: &Parsed, mut c: WorkerConfig) -> Result<WorkerConfig, CliError> {
     if let Some(path) = p.pos.first().filter(|s| !s.is_empty()) {
       c.path = path.clone();
     }
     c.daemon.enabled |= p.fl("daemon");
     c.watch |= p.fl("watch");
+    c.allow_unsigned_wasm |= p.fl("allow-unsigned-wasm");
+    c.allow_loopback_http |= p.fl("allow-loopback-http");
     if let Some(lvl) = p.opt("log-level") {
       let l = lvl.to_ascii_lowercase();
       if !matches!(l.as_str(), "trace" | "debug" | "info" | "warn" | "error" | "silent") {
@@ -703,9 +617,7 @@ mod runtime_actions {
         _ => return Err(syn(cmd, format!("invalid log format `{fmt}`"))),
       });
     }
-    if let Some(lf) = p.sopt("log-file") {
-      c.log_file = Some(lf);
-    }
+    c.log_file = p.sopt("log-file").or(c.log_file);
     if let Some(r) = p.opt("log-rotate") {
       c.log_rotate = Some(validate_log_rotate_spec(r).map_err(|e| syn(cmd, e))?);
     }
@@ -732,9 +644,7 @@ mod runtime_actions {
     c.wasm_inject.extend(p.list("wasm-inject"));
     c.env_allow.extend(p.list("env-allow"));
     c.trust_keys.extend(p.list("trust-key"));
-    c.config_overrides.extend(p.config_overrides(cmd)?);
-    c.allow_unsigned_wasm |= p.fl("allow-unsigned-wasm");
-    c.allow_loopback_http |= p.fl("allow-loopback-http");
+    c.config_overrides = merge_overrides(c.config_overrides, p, cmd)?;
     Ok(c)
   }
 
@@ -762,8 +672,7 @@ mod runtime_actions {
     if p.fl("help") {
       return Ok(CliAction::Output(show_command_help(spec.name).unwrap_or_else(show_command_list)));
     }
-    let (c, path) = (spec.name, p.pos0(&base.path));
-    let env = p.env(c)?;
+    let (c, path, env) = (spec.name, p.pos0(&base.path), p.env(spec.name)?);
     let graph = || p.opt("graph").map(|g| GraphFormat::parse(g).map_err(|e| syn(c, e))).transpose();
     let req_key = || p.sopt("key").ok_or_else(|| syn(c, "missing required `--key <path>`"));
     match c {
@@ -790,34 +699,42 @@ mod runtime_actions {
         Ok(CliAction::Dev(Box::new(DevOptions { config, build: p.build_opts(c)?, debounce_ms, hmr_port, no_hmr: p.fl("no-hmr"), env })))
       }
       "build" => Ok(CliAction::Build(BuildOptions { path, build: p.build_opts(c)?, env })),
-      "info" => {
-        let mut config_overrides = base.config_overrides;
-        config_overrides.extend(p.config_overrides(c)?);
-        Ok(CliAction::Info(InfoOptions { config_path: path, log_level: p.sopt("log-level").or(base.log_level), env, config_overrides, json: p.fl("json"), graph: graph()? }))
-      }
-      "check" => {
-        let mut config_overrides = base.config_overrides;
-        config_overrides.extend(p.config_overrides(c)?);
-        Ok(CliAction::Check(CheckOptions { path, extra_plugins: p.wasm(c, base.wasm_plugins)?, env, config_overrides, json: p.fl("json"), graph: graph()? }))
-      }
-      "config" => {
-        let format = p.opt("format").map(|f| ConfigFormat::parse(f).map_err(|e| syn(c, e))).transpose()?.unwrap_or_default();
-        let mut config_overrides = base.config_overrides;
-        config_overrides.extend(p.config_overrides(c)?);
-        Ok(CliAction::Config(ConfigOptions { path, env, config_overrides, format, key: p.sopt("key"), origins: p.fl("origins"), diff: p.sopt("diff"), reveal: p.fl("reveal") }))
-      }
+      "info" => Ok(CliAction::Info(InfoOptions {
+        config_path: path,
+        log_level: p.sopt("log-level").or(base.log_level),
+        env,
+        config_overrides: merge_overrides(base.config_overrides, &p, c)?,
+        json: p.fl("json"),
+        graph: graph()?,
+      })),
+      "check" => Ok(CliAction::Check(CheckOptions {
+        path,
+        extra_plugins: p.wasm(c, base.wasm_plugins)?,
+        env,
+        config_overrides: merge_overrides(base.config_overrides, &p, c)?,
+        json: p.fl("json"),
+        graph: graph()?,
+      })),
+      "config" => Ok(CliAction::Config(ConfigOptions {
+        path,
+        env,
+        config_overrides: merge_overrides(base.config_overrides, &p, c)?,
+        format: p.opt("format").map(|f| ConfigFormat::parse(f).map_err(|e| syn(c, e))).transpose()?.unwrap_or_default(),
+        key: p.sopt("key"),
+        origins: p.fl("origins"),
+        diff: p.sopt("diff"),
+        reveal: p.fl("reveal"),
+      })),
       "doctor" => {
         let mut trust_keys = base.trust_keys;
         trust_keys.extend(p.list("trust-key"));
-        let mut config_overrides = base.config_overrides;
-        config_overrides.extend(p.config_overrides(c)?);
         Ok(CliAction::Doctor(DoctorOptions {
           path,
           extra_plugins: p.wasm(c, base.wasm_plugins)?,
           trust_keys,
           allow_unsigned_wasm: base.allow_unsigned_wasm || p.fl("allow-unsigned-wasm"),
           env,
-          config_overrides,
+          config_overrides: merge_overrides(base.config_overrides, &p, c)?,
           json: p.fl("json"),
         }))
       }

@@ -83,23 +83,17 @@ pub fn validate_template_rel_path(p: &str) -> Result<PathBuf, String> {
 
 pub fn format_unknown_template_error(tpl: &str) -> String {
   let q = tpl.to_ascii_lowercase();
-  let (qb, mut best) = (q.as_bytes(), (usize::MAX, ""));
-  for &t in BUILTIN_TEMPLATES {
-    let nb = t.name().as_bytes();
-    let mut v: Vec<usize> = (0..=nb.len()).collect();
-    for (i, &x) in qb.iter().enumerate() {
-      let (mut prev, _) = (i, v[0] = i + 1);
-      for (j, &y) in nb.iter().enumerate() {
-        let c = (v[j + 1] + 1).min(v[j] + 1).min(prev + usize::from(x != y));
-        prev = std::mem::replace(&mut v[j + 1], c);
-      }
-    }
-    let d = v[nb.len()];
-    if qb.len() >= 2 && d <= ((qb.len().max(nb.len()) * 2) / 5).clamp(1, 3) && d < best.0 {
-      best = (d, t.name());
-    }
-  }
-  let h = (!best.1.is_empty()).then(|| format!(" Did you mean \"{}\"? ", best.1));
+  let best = BUILTIN_TEMPLATES
+    .iter()
+    .filter_map(|&t| {
+      let name = t.name();
+      let d = crate::cli::edit_distance(&q, name);
+      let max_d = ((q.len().max(name.len()) * 2) / 5).clamp(1, 3);
+      (q.len() >= 2 && d <= max_d).then_some((d, name))
+    })
+    .min_by_key(|&(d, _)| d)
+    .map(|(_, n)| n);
+  let h = best.map(|n| format!(" Did you mean \"{n}\"? "));
   let sep = h.as_deref().unwrap_or(" ");
   format!("unknown template \"{tpl}\".{sep}Supported templates: {SUPPORTED_TEMPLATE_NAMES}")
 }
@@ -302,9 +296,11 @@ mod native {
 
   #[doc(hidden)]
   pub fn ensure_safe_overwrite_target(root: &Path, cwd: &Path, proj: &str) -> StrRes {
-    let cr = fs::canonicalize(root).map_err(|e| e.to_string())?;
-    let cc = fs::canonicalize(cwd).map_err(|e| e.to_string())?;
-    (!cc.starts_with(&cr)).then_some(()).ok_or_else(|| format!("refusing ancestor directory \"{proj}\""))
+    match crate::env::canonicalize_confined(root, cwd, true) {
+      Ok(_) => Err(format!("refusing ancestor directory \"{proj}\"")),
+      Err(crate::env::ConfineError::Escapes { .. }) => Ok(()),
+      Err(crate::env::ConfineError::BaseIo(e) | crate::env::ConfineError::TargetIo(e)) => Err(e.to_string()),
+    }
   }
 
   #[doc(hidden)]
