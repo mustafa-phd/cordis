@@ -222,31 +222,7 @@ fn verify_manifest_ml_dsa_65_signature_accepts_only_canonical_manifest_payload_w
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-struct TempDir(std::path::PathBuf);
-
-#[cfg(not(target_arch = "wasm32"))]
-impl TempDir {
-  fn new(label: &str) -> Self {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("cordis-{label}-{}-{id}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    Self(dir)
-  }
-
-  fn path(&self) -> &std::path::Path {
-    &self.0
-  }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Drop for TempDir {
-  fn drop(&mut self) {
-    let _ = std::fs::remove_dir_all(&self.0);
-  }
-}
+use crate::common::TempDir;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]

@@ -1,6 +1,4 @@
-#![cfg(not(target_arch = "wasm32"))]
-
-mod common;
+use crate::common;
 
 use cordis_integrity::{ML_DSA_65_SEED_LEN, MlDsa65Keypair};
 use cordis_package_wasm::{
@@ -131,6 +129,8 @@ async fn shared_epoch_ticker_advances_multiple_loaders_without_spawning_per_load
     })
     .collect();
 
+  let tick_handles: Vec<_> = loaders.iter().map(WasmPluginLoader::tick_epoch_weak).collect();
+
   let deadline = Instant::now() + Duration::from_secs(3);
   loop {
     if loaders.iter().all(|l| l.tick_epoch() >= 2) {
@@ -141,14 +141,16 @@ async fn shared_epoch_ticker_advances_multiple_loaders_without_spawning_per_load
   }
 
   assert!(WasmPluginLoader::shared_epoch_ticker_entry_count() >= loader_count);
+  assert!(tick_handles.iter().all(|w| w.strong_count() >= 2), "expected each active loader to remain registered with the shared epoch ticker");
   drop(loaders);
 
   let prune_deadline = Instant::now() + Duration::from_secs(3);
   loop {
-    if WasmPluginLoader::shared_epoch_ticker_entry_count() == 0 {
+    if tick_handles.iter().all(|w| w.upgrade().is_none()) {
       break;
     }
-    assert!(Instant::now() < prune_deadline, "timed out waiting for dropped engines to be pruned; remaining entries = {}", WasmPluginLoader::shared_epoch_ticker_entry_count());
+    let remaining = tick_handles.iter().filter(|w| w.upgrade().is_some()).count();
+    assert!(Instant::now() < prune_deadline, "timed out waiting for dropped engines to be pruned; remaining entries = {remaining}");
     tokio::time::sleep(Duration::from_millis(5)).await;
   }
 }

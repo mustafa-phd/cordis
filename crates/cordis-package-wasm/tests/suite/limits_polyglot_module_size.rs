@@ -1,5 +1,3 @@
-#![cfg(not(target_arch = "wasm32"))]
-
 use cordis_package_wasm::{WasmPluginLoader, WasmResourceLimits, WasmResourceProfile};
 
 #[test]

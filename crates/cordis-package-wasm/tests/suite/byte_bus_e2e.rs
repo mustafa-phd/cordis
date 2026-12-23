@@ -142,9 +142,16 @@ async fn byte_bus_host_rpc_guest_to_guest_rpc_and_pubsub_roundtrip() {
   let delivered: u32 = handle_b.call_service_typed("svc_b", "emit_topic", &EmitRequest { topic: "bus:ping".into(), payload: emitted_payload }).await.unwrap();
   assert_eq!(delivered, 1);
 
-  // Give the spawned async event delivery task a moment to complete.
-  tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-  let received: Vec<(String, Vec<u8>)> = handle_a.call_service_typed("svc_a", "take_events", &()).await.unwrap();
+  // Poll until the spawned async event delivery task delivers the event to Guest A.
+  let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+  let received: Vec<(String, Vec<u8>)> = loop {
+    let batch: Vec<(String, Vec<u8>)> = handle_a.call_service_typed("svc_a", "take_events", &()).await.unwrap();
+    if !batch.is_empty() {
+      break batch;
+    }
+    assert!(tokio::time::Instant::now() < deadline, "timed out waiting for bus:ping delivery to svc_a");
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+  };
   assert_eq!(received, vec![("bus:ping".to_owned(), b"hello-bus".to_vec())]);
 
   // 5. Host log sink captured guest `host.log` calls.

@@ -10,7 +10,7 @@
 //! - B1: Guest return sizes are bounded by `limits.max_payload_bytes` on `call_service_bytes`.
 //! - B2: Subscriptions are drained and rejected during guest `dispose` so zero hooks leak.
 
-mod common;
+use crate::common;
 
 use cordis_core::{Context, FiberOptions, FiberSnapshot, Inject};
 use cordis_integrity::{MlDsa65Keypair, blake3_hash};

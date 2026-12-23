@@ -1,5 +1,3 @@
-#![allow(dead_code, unused_imports)]
-
 mod core_plugins;
 mod event_plugins;
 mod fault_plugins;
@@ -16,8 +14,31 @@ use std::sync::{Mutex, OnceLock};
 
 static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(unix)]
+fn restore_writable_permissions_recursively(root: &Path) {
+  use std::os::unix::fs::PermissionsExt;
+  let mut stack = vec![root.to_path_buf()];
+  while let Some(path) = stack.pop() {
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+      continue;
+    };
+    if meta.file_type().is_symlink() {
+      continue;
+    }
+    if meta.is_dir() {
+      let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+      if let Ok(entries) = std::fs::read_dir(&path) {
+        for entry in entries.flatten() {
+          stack.push(entry.path());
+        }
+      }
+    }
+  }
+}
+
 /// Minimal RAII temporary directory guard combining PID + monotonic `AtomicU64`
-/// counter with automatic `std::fs::remove_dir_all` cleanup on `Drop`.
+/// counter with restrictive `0o700` permissions on Unix and automatic
+/// `std::fs::remove_dir_all` cleanup on `Drop` (including on panic).
 #[derive(Debug)]
 pub struct TempDir(PathBuf);
 
@@ -26,7 +47,19 @@ impl TempDir {
     let id = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("cordis-wasm-{label}-{}-{id}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("create temp test directory");
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::DirBuilderExt;
+      builder.mode(0o700);
+    }
+    builder.create(&dir).expect("create temp test directory");
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::PermissionsExt;
+      std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("set temp test directory permissions");
+    }
     Self(dir)
   }
 
@@ -57,6 +90,8 @@ impl AsRef<std::ffi::OsStr> for TempDir {
 
 impl Drop for TempDir {
   fn drop(&mut self) {
+    #[cfg(unix)]
+    restore_writable_permissions_recursively(&self.0);
     let _ = std::fs::remove_dir_all(&self.0);
   }
 }

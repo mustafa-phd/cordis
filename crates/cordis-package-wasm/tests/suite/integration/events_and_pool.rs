@@ -1,5 +1,5 @@
-use super::common;
 use super::core_and_fs::EchoResponse;
+use crate::common;
 use cordis_core::{Context, FiberOptions, FiberSnapshot, Inject};
 use cordis_package_wasm::{WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmResourceLimits, WasmRpcService, WasmTrustPolicy, decode_postcard, encode_postcard};
 use serde::{Deserialize, Serialize};
