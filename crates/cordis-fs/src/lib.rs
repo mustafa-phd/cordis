@@ -309,7 +309,7 @@ pub mod entry {
   }
 }
 
-pub mod version {
+mod version {
   use super::{EntryType, FsErrorCode, FsResult, Stats, ensure, fserr};
   use url::Url;
   pub fn match_version(url: &Url, stats: Option<&Stats>, if_match: &str, prefix: &str) -> FsResult<()> {
@@ -323,7 +323,7 @@ pub mod version {
   }
 }
 
-pub mod path {
+mod path {
   use super::{FsError, FsResult, ensure, strip_to_dir};
   use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
   use std::borrow::Cow;
@@ -511,7 +511,7 @@ pub mod path {
   }
 }
 
-pub mod write {
+mod write {
   use super::{EntryType, FsError, FsErrorCode, FsProvider, FsResult, OpContext, Stats, ensure, fserr, is_dir_url, is_hierarchical, next_temp_name, percent_decode_segment};
   use url::Url;
   pub fn is_temporary_file(name: &str) -> bool {
@@ -793,7 +793,7 @@ pub mod provider {
   }
 }
 
-pub mod ref_ {
+mod ref_ {
   use super::{ByteStream, FileTimes, Fs, FsError, FsResult, VersionedText, WriteOptions, WriteResult, collect_stream, decode_utf8_strip_bom, percent_decode_segment};
   use std::fmt;
   use url::Url;

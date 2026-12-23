@@ -1726,3 +1726,81 @@ async fn watch_path_intra_root_dir_rename_emits_remove_dir_without_on_change() {
   watcher.dispose();
   dispose();
 }
+
+#[tokio::test]
+async fn watch_path_emits_create_for_preexisting_files_in_new_directory_subtree() {
+  let root_dir = TempDir::new("watcher-new-dir-files-root");
+  let stage_dir = TempDir::new("watcher-new-dir-files-stage");
+  let root = std::fs::canonicalize(root_dir.path()).unwrap();
+  let stage = std::fs::canonicalize(stage_dir.path()).unwrap();
+
+  let staged = stage.join("incoming");
+  std::fs::create_dir_all(staged.join("sub/nested")).unwrap();
+  std::fs::create_dir_all(staged.join("ignored")).unwrap();
+  std::fs::write(staged.join("sub/a.txt"), b"alpha").unwrap();
+  std::fs::write(staged.join("sub/nested/b.txt"), b"beta").unwrap();
+  std::fs::write(staged.join("sub/.cordis-0123456789ab.tmp"), b"temp").unwrap();
+  std::fs::write(staged.join("ignored/skip.txt"), b"filtered").unwrap();
+  #[cfg(unix)]
+  {
+    let outside_dir = stage.join("outside_dir");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let outside_secret = outside_dir.join("outside_secret.txt");
+    std::fs::write(&outside_secret, b"secret").unwrap();
+    std::os::unix::fs::symlink(&outside_secret, staged.join("sub/escape_link.txt")).unwrap();
+    std::os::unix::fs::symlink(&outside_dir, staged.join("sub/escape_dir")).unwrap();
+  }
+
+  let root_url = Url::from_directory_path(&root).unwrap();
+  let base_fs = Fs::new();
+  base_fs.mount("file:", Arc::new(LocalFs::new())).unwrap().detach();
+  let confined = base_fs.with_intercept(FsIntercept::allow(root_url.as_str(), FsPermissionSet::ALL)).unwrap();
+
+  let watcher =
+    confined.watch_async(root_url.clone(), WatchOptions { filter: Some(WatchFilter::Patterns(vec!["**".to_owned(), "!incoming/ignored".to_owned()])), debounce_ms: Some(15) }).await.unwrap();
+
+  let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<WatchEvent>();
+  let _ev_unsub = watcher.on_event(move |ev| {
+    let _ = ev_tx.send(ev);
+  });
+  let changes = Arc::new(Mutex::new(Vec::<Url>::new()));
+  let ch_cb = Arc::clone(&changes);
+  let _ch_unsub = watcher.on_change(move |url| {
+    ch_cb.lock().unwrap().push(url);
+  });
+
+  std::fs::rename(&staged, root.join("incoming")).unwrap();
+  std::fs::write(root.join("sentinel.txt"), b"done").unwrap();
+
+  let mut created = HashSet::new();
+  let mut saw_sentinel = false;
+  let mut all_events = Vec::new();
+  tokio::time::timeout(Duration::from_secs(5), async {
+    while !(created.len() == 2 && saw_sentinel) {
+      let ev = ev_rx.recv().await.expect("watch event channel closed");
+      if ev.kind == WatchEventKind::Create {
+        for suffix in ["/incoming/sub/a.txt", "/incoming/sub/nested/b.txt"] {
+          if ev.url.as_str().ends_with(suffix) {
+            created.insert(suffix);
+          }
+        }
+      }
+      if ev.url.as_str().ends_with("/sentinel.txt") {
+        saw_sentinel = true;
+      }
+      all_events.push(ev);
+    }
+  })
+  .await
+  .expect("timed out waiting for Create events on pre-existing regular files in new subtree");
+
+  assert_eq!(created.len(), 2, "expected Create events for both regular files, got {created:?}");
+  for forbidden in [".cordis-0123456789ab.tmp", "/incoming/ignored/skip.txt", "escape_link.txt", "escape_dir", "outside_secret.txt"] {
+    assert!(!all_events.iter().any(|ev| ev.url.as_str().contains(forbidden)), "unexpected event matching {forbidden:?}: {all_events:?}");
+  }
+  let recorded_changes = changes.lock().unwrap().clone();
+  assert!(recorded_changes.iter().any(|u| u.as_str().ends_with("/incoming/sub/a.txt")));
+  assert!(recorded_changes.iter().any(|u| u.as_str().ends_with("/incoming/sub/nested/b.txt")));
+
+  watcher.dispose();
+}
