@@ -1608,3 +1608,263 @@ fn render_json_parity_and_exporter_config_hashmap_levels() {
   };
   assert_eq!(render_json(&multi_msg), r#"{"sn":7,"ts":200,"type":"warn","level":1,"name":"api","msg":"code 503 false null","a":-3,"b":null,"c":"ok"}"#);
 }
+
+#[test]
+fn render_json_filters_reserved_top_level_keys_without_duplicates() {
+  struct UniqueKeyObject(Vec<(String, serde_json::Value)>);
+  impl<'de> serde::Deserialize<'de> for UniqueKeyObject {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+      struct ObjVisitor;
+      impl<'de> serde::de::Visitor<'de> for ObjVisitor {
+        type Value = UniqueKeyObject;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+          f.write_str("a JSON object with unique keys")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+          let mut entries: Vec<(String, serde_json::Value)> = Vec::new();
+          while let Some((k, v)) = map.next_entry::<String, serde_json::Value>()? {
+            if entries.iter().any(|(existing, _)| existing == &k) {
+              return Err(serde::de::Error::custom(format!("duplicate JSON key: {k}")));
+            }
+            entries.push((k, v));
+          }
+          Ok(UniqueKeyObject(entries))
+        }
+      }
+      deserializer.deserialize_map(ObjVisitor)
+    }
+  }
+
+  let msg = Message {
+    sn: 42,
+    ts: 1_700_000_000_000,
+    name: Arc::from("auth"),
+    kind: LoggerType::Warn,
+    level: LoggerLevel::Warn.as_u8(),
+    args: vec!["login failed".into()],
+    fiber: None,
+    bindings: BTreeMap::from([
+      ("env".to_owned(), LogValue::from("prod")),
+      ("level".to_owned(), LogValue::Uint(0)),
+      ("msg".to_owned(), LogValue::from("spoofed-msg")),
+      ("name".to_owned(), LogValue::from("spoofed-name")),
+      ("req_id".to_owned(), LogValue::from("req-99")),
+      ("sn".to_owned(), LogValue::Uint(999_999)),
+      ("ts".to_owned(), LogValue::Uint(1)),
+      ("type".to_owned(), LogValue::from("error")),
+    ]),
+  };
+
+  let json_line = render_json(&msg);
+  let unique: UniqueKeyObject = serde_json::from_str(&json_line).expect("JSON must not contain duplicate keys");
+  assert_eq!(unique.0.len(), 8, "6 reserved top-level keys + 2 non-reserved bindings, got: {json_line}");
+  let parsed: serde_json::Value = serde_json::from_str(&json_line).expect("valid JSON");
+  assert_eq!(parsed["sn"], 42);
+  assert_eq!(parsed["ts"], 1_700_000_000_000u64);
+  assert_eq!(parsed["type"], "warn");
+  assert_eq!(parsed["level"], 1);
+  assert_eq!(parsed["name"], "auth");
+  assert_eq!(parsed["msg"], "login failed");
+  assert_eq!(parsed["env"], "prod");
+  assert_eq!(parsed["req_id"], "req-99");
+
+  // Reserved keys remain intact in Message.bindings for render_pretty and postcard.
+  let pretty = render_pretty(&msg);
+  assert!(pretty.contains("msg=spoofed-msg"));
+  assert!(pretty.contains("sn=999999"));
+  let encoded = msg.to_postcard().expect("encode postcard");
+  let decoded = Message::from_postcard(&encoded).expect("decode postcard");
+  assert_eq!(decoded, msg);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn concurrent_exporter_failure_suppression_atomic_no_duplicates_or_regression() {
+  use std::sync::{Barrier, mpsc};
+
+  // Part 1: Concurrent threads failing simultaneously across multiple outage/recovery cycles
+  // must emit exactly one failure report per outage.
+  struct BarrierFlakyExporter {
+    fail: AtomicBool,
+    barrier: Mutex<Option<Arc<Barrier>>>,
+  }
+  impl Exporter for BarrierFlakyExporter {
+    fn config(&self) -> ExporterConfig {
+      ExporterConfig::new().with_default_level(LoggerLevel::Debug.as_u8())
+    }
+    fn export(&self, message: &Message) -> Result<(), String> {
+      if message.name.as_ref() != "logger" {
+        let maybe_barrier = self.barrier.lock().unwrap().clone();
+        if let Some(b) = maybe_barrier {
+          b.wait();
+        }
+      }
+      if self.fail.load(Ordering::Acquire) {
+        return Err("concurrent sink failure".to_owned());
+      }
+      Ok(())
+    }
+  }
+
+  let svc = LoggerService::new();
+  if let Some(cid) = svc.console_exporter_id() {
+    svc.remove_exporter(cid);
+  }
+  svc.refresh_env_log_filter_from(|_| None);
+
+  let observer = Arc::new(RecordingExporter::new(ExporterConfig::new().with_default_level(LoggerLevel::Debug.as_u8())));
+  let flaky = Arc::new(BarrierFlakyExporter { fail: AtomicBool::new(true), barrier: Mutex::new(None) });
+  svc.register_exporter(observer.clone());
+  svc.register_exporter(flaky.clone());
+
+  let threads = 8usize;
+  let rounds = 15usize;
+  for round in 1..=rounds {
+    flaky.fail.store(true, Ordering::Release);
+    *flaky.barrier.lock().unwrap() = Some(Arc::new(Barrier::new(threads)));
+
+    let mut handles = Vec::with_capacity(threads);
+    for t in 0..threads {
+      let svc = svc.clone();
+      handles.push(std::thread::spawn(move || {
+        svc.logger(format!("worker-{t}")).info(vec![format!("round-{round}-t-{t}").into()]);
+      }));
+    }
+    for h in handles {
+      h.join().unwrap();
+    }
+
+    let report_count = observer.records.lock().unwrap().iter().filter(|m| m.name.as_ref() == "logger" && m.kind == LoggerType::Error).count();
+    assert_eq!(report_count, round, "round {round}: concurrent failures must emit exactly one report per outage");
+
+    // Recover with a single successful export before the next outage round.
+    *flaky.barrier.lock().unwrap() = None;
+    flaky.fail.store(false, Ordering::Release);
+    svc.logger("recovery").info(vec![format!("ok-{round}").into()]);
+  }
+
+  // Part 2: Out-of-order delayed failure with lower sn must not duplicate reports or regress e.err.
+  struct StagedExporter {
+    gate_msg: &'static str,
+    entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+    release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+    fail: AtomicBool,
+  }
+  impl Exporter for StagedExporter {
+    fn config(&self) -> ExporterConfig {
+      ExporterConfig::new().with_default_level(LoggerLevel::Debug.as_u8())
+    }
+    fn export(&self, message: &Message) -> Result<(), String> {
+      if message.args.first().and_then(LogValue::as_str) == Some(self.gate_msg) {
+        if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+          let _ = tx.send(());
+        }
+        if let Some(rx) = self.release_rx.lock().unwrap().take() {
+          let _ = rx.recv();
+        }
+        return Err("delayed stale failure".to_owned());
+      }
+      if self.fail.load(Ordering::Acquire) {
+        return Err("immediate failure".to_owned());
+      }
+      Ok(())
+    }
+  }
+
+  let svc2 = LoggerService::new();
+  if let Some(cid) = svc2.console_exporter_id() {
+    svc2.remove_exporter(cid);
+  }
+  svc2.refresh_env_log_filter_from(|_| None);
+
+  let (entered_tx, entered_rx) = mpsc::channel();
+  let (release_tx, release_rx) = mpsc::channel();
+  let observer2 = Arc::new(RecordingExporter::new(ExporterConfig::new().with_default_level(LoggerLevel::Debug.as_u8())));
+  let staged = Arc::new(StagedExporter { gate_msg: "slow-fail", entered_tx: Mutex::new(Some(entered_tx)), release_rx: Mutex::new(Some(release_rx)), fail: AtomicBool::new(true) });
+  svc2.register_exporter(observer2.clone());
+  svc2.register_exporter(staged.clone());
+
+  // Thread A acquires sn=1 and blocks inside export() before failing.
+  let svc_a = svc2.clone();
+  let handle_a = std::thread::spawn(move || {
+    svc_a.logger("worker").info(vec!["slow-fail".into()]);
+  });
+  entered_rx.recv().expect("thread A must enter export()");
+
+  // Main thread acquires sn=2, fails immediately -> sets e.err = 2 and emits 1 report.
+  svc2.logger("worker").info(vec!["fast-fail".into()]);
+  let reports_mid = observer2.records.lock().unwrap().iter().filter(|m| m.name.as_ref() == "logger" && m.kind == LoggerType::Error).count();
+  assert_eq!(reports_mid, 1);
+
+  // Release thread A (sn=1) to return Err: must NOT duplicate the report or regress e.err from 2 to 1.
+  release_tx.send(()).unwrap();
+  handle_a.join().unwrap();
+  let reports_after_stale = observer2.records.lock().unwrap().iter().filter(|m| m.name.as_ref() == "logger" && m.kind == LoggerType::Error).count();
+  assert_eq!(reports_after_stale, 1, "delayed lower-sn failure must not emit duplicate report");
+
+  // Recover with sn=4 (sn=3 was the error report), then fail on sn=5 -> emits exactly 1 new report.
+  staged.fail.store(false, Ordering::Release);
+  svc2.logger("worker").info(vec!["recovered".into()]);
+  staged.fail.store(true, Ordering::Release);
+  svc2.logger("worker").info(vec!["post-recovery-fail".into()]);
+  let reports_final = observer2.records.lock().unwrap().iter().filter(|m| m.name.as_ref() == "logger" && m.kind == LoggerType::Error).count();
+  assert_eq!(reports_final, 2, "failure after recovery must emit exactly one new report");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn file_exporter_restart_continuity_and_sibling_preservation_edge_cases() {
+  static NEXT_ID: AtomicUsize = AtomicUsize::new(500);
+  let dir = std::env::temp_dir().join(format!("cordis-logger-hardening-{}-{}", std::process::id(), NEXT_ID.fetch_add(1, Ordering::Relaxed)));
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let log_path = dir.join("app.log");
+
+  // Extra malformed sibling names including trailing segments, negative signs, and u64 overflow.
+  let siblings =
+    [("app.log.2026.1.tmp", "tmp-sibling"), ("app.log.-1.2", "neg-day-sibling"), ("app.log.2026.-2", "neg-seq-sibling"), ("app.log.99999999999999999999999999999.1", "overflow-day-sibling")];
+  for (name, content) in siblings {
+    std::fs::write(dir.join(name), content).unwrap();
+  }
+
+  let day_ms: u64 = 86_400_000;
+  let now_day = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() / 86_400;
+  let make_msg = |sn: u64, text: &str| Message {
+    sn,
+    ts: now_day * day_ms + sn,
+    name: Arc::from("svc"),
+    kind: LoggerType::Info,
+    level: LoggerLevel::Info.as_u8(),
+    args: vec![text.into()],
+    fiber: None,
+    bindings: BTreeMap::new(),
+  };
+
+  // Run 1: create .1 and .2 with max_files(2).
+  {
+    let cfg = FileExporterConfig::new(&log_path).with_rotation(RotationPolicy::Size(20)).with_max_files(2);
+    let exporter = FileExporter::new(cfg).expect("create run1 exporter");
+    exporter.export(&make_msg(1, "run1-rec1-padding-payload")).unwrap();
+    exporter.export(&make_msg(2, "run1-rec2-padding-payload")).unwrap();
+    exporter.export(&make_msg(3, "run1-rec3-padding-payload")).unwrap();
+    exporter.flush();
+  }
+  assert!(dir.join(format!("app.log.{now_day}.1")).is_file());
+  assert!(dir.join(format!("app.log.{now_day}.2")).is_file());
+
+  // Run 2 (same-day restart with max_files=2): rotates active log to .3, prunes .1, preserves .2 & .3 and all siblings.
+  {
+    let cfg = FileExporterConfig::new(&log_path).with_rotation(RotationPolicy::Size(20)).with_max_files(2);
+    let exporter = FileExporter::new(cfg).expect("create run2 exporter");
+    exporter.export(&make_msg(4, "run2-rec1-padding-payload")).unwrap();
+    exporter.flush();
+  }
+  assert!(!dir.join(format!("app.log.{now_day}.1")).exists(), ".1 should be pruned by max_files(2)");
+  assert!(dir.join(format!("app.log.{now_day}.2")).is_file(), ".2 must be preserved across restart");
+  assert!(dir.join(format!("app.log.{now_day}.3")).is_file(), "restart must advance sequence to .3");
+  for (name, content) in siblings {
+    assert_eq!(std::fs::read_to_string(dir.join(name)).expect("sibling must remain intact"), content, "sibling {name} was altered or deleted");
+  }
+
+  let _ = std::fs::remove_dir_all(&dir);
+}
