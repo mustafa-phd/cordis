@@ -1,20 +1,19 @@
-pub(crate) mod propagation_server {
-  use std::io::{Cursor, Read, Write};
+pub mod propagation_server {
+  use std::io::{Read, Write};
   use std::sync::Arc;
   use std::sync::atomic::{AtomicUsize, Ordering};
 
   use cordis_http::{HttpTlsConfig, pq_crypto_provider};
   use rustls::crypto::aws_lc_rs::{self, kx_group};
-  use rustls::pki_types::pem::PemObject;
-  use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+  use rustls::pki_types::CertificateDer;
   use rustls::server::WebPkiClientVerifier;
   use rustls::{RootCertStore, ServerConfig};
 
   use crate::common::TestServer;
-  use crate::common::tls_pki::spawn_tls_raw_server;
+  use crate::common::tls_pki::{pem_certs, pem_key, spawn_tls_raw_server};
 
   // ECDSA P-256 test PKI (valid 2020-01-01 to 2120-01-01)
-  pub(crate) const PROP_CA_CERT_PEM: &str = "\
+  pub const PROP_CA_CERT_PEM: &str = "\
 -----BEGIN CERTIFICATE-----
 MIIBpzCCAU2gAwIBAgICEAAwCgYIKoZIzj0EAwIwKTEnMCUGA1UEAwweQ29yZGlz
 IFRMUyBQcm9wYWdhdGlvbiBUZXN0IENBMCAXDTIwMDEwMTAwMDAwMFoYDzIxMjAw
@@ -51,7 +50,7 @@ U9KSZbQ/PQI6gE/TQpLFRjnaBEUo4c+9oBWxKrV1araHdxQA8YvGMCFl
 -----END PRIVATE KEY-----
 ";
 
-  pub(crate) const TEST_CLIENT_A_CERT_PEM: &str = "\
+  pub const TEST_CLIENT_A_CERT_PEM: &str = "\
 -----BEGIN CERTIFICATE-----
 MIIBpzCCAU2gAwIBAgICEAIwCgYIKoZIzj0EAwIwKTEnMCUGA1UEAwweQ29yZGlz
 IFRMUyBQcm9wYWdhdGlvbiBUZXN0IENBMCAXDTIwMDEwMTAwMDAwMFoYDzIxMjAw
@@ -65,7 +64,7 @@ tshlGEZ2NYkjAiB0OtKd6NkEkUuzDYNRQ9o5FwgS56mFy/9olkjEcRGkfQ==
 -----END CERTIFICATE-----
 ";
 
-  pub(crate) const TEST_CLIENT_A_KEY_PEM: &str = "\
+  pub const TEST_CLIENT_A_KEY_PEM: &str = "\
 -----BEGIN PRIVATE KEY-----
 MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgcfkOmEp1Tzp3D3lA
 Haa1KtrJD1q4u8R+BL5pbP8u526hRANCAAQtEWjOnhKMxKiUoslwajN6RlxBndM+
@@ -73,7 +72,7 @@ QAyacerU/H8m0dWIPFzM8bis+eKCVJEDBksePXtP9/V8M3vSKKEOSyco
 -----END PRIVATE KEY-----
 ";
 
-  pub(crate) const TEST_CLIENT_B_CERT_PEM: &str = "\
+  pub const TEST_CLIENT_B_CERT_PEM: &str = "\
 -----BEGIN CERTIFICATE-----
 MIIBqDCCAU2gAwIBAgICEAMwCgYIKoZIzj0EAwIwKTEnMCUGA1UEAwweQ29yZGlz
 IFRMUyBQcm9wYWdhdGlvbiBUZXN0IENBMCAXDTIwMDEwMTAwMDAwMFoYDzIxMjAw
@@ -87,7 +86,7 @@ PhWrRJw4yrtPAiEAkK7IKg2UPsc9n6GsSznuPZ+lKL+ecTdmbqEL9H/WyWQ=
 -----END CERTIFICATE-----
 ";
 
-  pub(crate) const TEST_CLIENT_B_KEY_PEM: &str = "\
+  pub const TEST_CLIENT_B_KEY_PEM: &str = "\
 -----BEGIN PRIVATE KEY-----
 MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgob+nsfuGik50Essh
 9SJM75M/CPFR1nf+HNlyChh5RaahRANCAAQHi7qDpzIKaqsDdEnbf8SQxwUkav83
@@ -95,21 +94,20 @@ MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgob+nsfuGik50Essh
 -----END PRIVATE KEY-----
 ";
 
-  pub(crate) fn cert_der(pem: &str) -> Vec<u8> {
-    let mut reader = Cursor::new(pem.as_bytes());
-    CertificateDer::pem_reader_iter(&mut reader).next().unwrap().unwrap().as_ref().to_vec()
+  pub fn cert_der(pem: &str) -> Vec<u8> {
+    pem_certs(pem)[0].as_ref().to_vec()
   }
 
-  pub(crate) fn mtls_config_a() -> HttpTlsConfig {
+  pub fn mtls_config_a() -> HttpTlsConfig {
     HttpTlsConfig::new().with_webpki_roots(false).with_custom_ca_pem(PROP_CA_CERT_PEM.as_bytes()).with_client_identity_pem(TEST_CLIENT_A_CERT_PEM.as_bytes(), TEST_CLIENT_A_KEY_PEM.as_bytes())
   }
 
-  pub(crate) fn mtls_config_b() -> HttpTlsConfig {
+  pub fn mtls_config_b() -> HttpTlsConfig {
     HttpTlsConfig::new().with_webpki_roots(false).with_custom_ca_pem(PROP_CA_CERT_PEM.as_bytes()).with_client_identity_pem(TEST_CLIENT_B_CERT_PEM.as_bytes(), TEST_CLIENT_B_KEY_PEM.as_bytes())
   }
 
   #[derive(Clone, Copy)]
-  pub(crate) enum ServerKexMode {
+  pub enum ServerKexMode {
     Hybrid,
     PqOnly,
     ClassicalOnly,
@@ -125,31 +123,23 @@ MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgob+nsfuGik50Essh
         Arc::new(p)
       }
     };
-
-    let mut cert_reader = Cursor::new(PROP_SERVER_CERT_PEM.as_bytes());
-    let server_certs: Vec<_> = CertificateDer::pem_reader_iter(&mut cert_reader).map(|r| r.unwrap()).collect();
-    let mut key_reader = Cursor::new(PROP_SERVER_KEY_PEM.as_bytes());
-    let server_key = PrivateKeyDer::from_pem_reader(&mut key_reader).unwrap();
-
+    let (server_certs, server_key) = (pem_certs(PROP_SERVER_CERT_PEM), pem_key(PROP_SERVER_KEY_PEM));
     let versions: &[&'static rustls::SupportedProtocolVersion] = match kex_mode {
       ServerKexMode::PqOnly => &[&rustls::version::TLS13],
       ServerKexMode::Hybrid | ServerKexMode::ClassicalOnly => &[&rustls::version::TLS13, &rustls::version::TLS12],
     };
-
     let builder = ServerConfig::builder_with_provider(Arc::clone(&provider)).with_protocol_versions(versions).unwrap();
 
     let mut cfg = if require_client_auth {
-      let mut ca_reader = Cursor::new(PROP_CA_CERT_PEM.as_bytes());
       let mut client_roots = RootCertStore::empty();
-      for cert in CertificateDer::pem_reader_iter(&mut ca_reader) {
-        client_roots.add(cert.unwrap()).unwrap();
+      for cert in pem_certs(PROP_CA_CERT_PEM) {
+        client_roots.add(cert).unwrap();
       }
-      let client_verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), Arc::clone(&provider)).build().expect("build mTLS client verifier");
-      builder.with_client_cert_verifier(client_verifier).with_single_cert(server_certs, server_key).unwrap()
+      let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), Arc::clone(&provider)).build().expect("build mTLS client verifier");
+      builder.with_client_cert_verifier(verifier).with_single_cert(server_certs, server_key).unwrap()
     } else {
       builder.with_no_client_auth().with_single_cert(server_certs, server_key).unwrap()
     };
-
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     Arc::new(cfg)
   }
@@ -158,18 +148,16 @@ MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgob+nsfuGik50Essh
     let Some(first) = peer_certs.and_then(|c| c.first()) else {
       return "none";
     };
-    let a_der = cert_der(TEST_CLIENT_A_CERT_PEM);
-    let b_der = cert_der(TEST_CLIENT_B_CERT_PEM);
-    if first.as_ref() == a_der.as_slice() {
+    if first.as_ref() == cert_der(TEST_CLIENT_A_CERT_PEM).as_slice() {
       "client-a"
-    } else if first.as_ref() == b_der.as_slice() {
+    } else if first.as_ref() == cert_der(TEST_CLIENT_B_CERT_PEM).as_slice() {
       "client-b"
     } else {
       "unknown"
     }
   }
 
-  pub(crate) async fn spawn_tls_server(require_client_auth: bool, kex_mode: ServerKexMode) -> (TestServer, Arc<AtomicUsize>) {
+  pub async fn spawn_tls_server(require_client_auth: bool, kex_mode: ServerKexMode) -> (TestServer, Arc<AtomicUsize>) {
     let server_cfg = build_server_config(require_client_auth, kex_mode);
     let conn_counter = Arc::new(AtomicUsize::new(0));
     let conn_counter_srv = Arc::clone(&conn_counter);
@@ -382,28 +370,30 @@ mod tls_cache_concurrency {
     HttpTlsConfig::new().with_session_cache_capacity(session_cap)
   }
 
+  fn contended_cached_builds(threads: usize, cfg: &HttpTlsConfig) -> Vec<Arc<rustls::ClientConfig>> {
+    let barrier = Arc::new(Barrier::new(threads));
+    thread::scope(|s| {
+      let handles: Vec<_> = (0..threads)
+        .map(|_| {
+          let (c, b) = (cfg.clone(), Arc::clone(&barrier));
+          s.spawn(move || {
+            b.wait();
+            cached_http_rustls_client_config(&c).expect("concurrent TLS config build must succeed")
+          })
+        })
+        .collect();
+      handles.into_iter().map(|h| h.join().expect("worker thread must not panic")).collect()
+    })
+  }
+
   #[test]
   fn concurrent_cached_tls_config_contention_converges_on_single_arc() {
     let _guard = crate::common::tls_cache_exclusive_guard();
 
     const THREADS: usize = 16;
     let cold_cfg = distinct_tls_config(100_001);
-    let barrier = Arc::new(Barrier::new(THREADS));
     let builds_before = validated_tls_cache_builds();
-
-    let cold_results: Vec<_> = thread::scope(|s| {
-      let handles: Vec<_> = (0..THREADS)
-        .map(|_| {
-          let cfg = cold_cfg.clone();
-          let b = Arc::clone(&barrier);
-          s.spawn(move || {
-            b.wait();
-            cached_http_rustls_client_config(&cfg).expect("cold concurrent TLS config build must succeed")
-          })
-        })
-        .collect();
-      handles.into_iter().map(|h| h.join().expect("worker thread must not panic")).collect()
-    });
+    let cold_results = contended_cached_builds(THREADS, &cold_cfg);
 
     let canonical = &cold_results[0];
     for arc in &cold_results[1..] {
@@ -412,24 +402,8 @@ mod tls_cache_concurrency {
     assert_eq!(canonical.alpn_protocols, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
     assert!(validated_tls_cache_builds() > builds_before);
 
-    let builds_warm_before = validated_tls_cache_builds();
-    let hits_warm_before = validated_tls_cache_hits();
-    let warm_barrier = Arc::new(Barrier::new(THREADS));
-
-    let warm_results: Vec<_> = thread::scope(|s| {
-      let handles: Vec<_> = (0..THREADS)
-        .map(|_| {
-          let cfg = cold_cfg.clone();
-          let b = Arc::clone(&warm_barrier);
-          s.spawn(move || {
-            b.wait();
-            cached_http_rustls_client_config(&cfg).expect("warm concurrent TLS config lookup must succeed")
-          })
-        })
-        .collect();
-      handles.into_iter().map(|h| h.join().expect("worker thread must not panic")).collect()
-    });
-
+    let (builds_warm_before, hits_warm_before) = (validated_tls_cache_builds(), validated_tls_cache_hits());
+    let warm_results = contended_cached_builds(THREADS, &cold_cfg);
     assert_eq!(validated_tls_cache_builds(), builds_warm_before, "warm lookups must never trigger additional builds");
     assert!(validated_tls_cache_hits() >= hits_warm_before + THREADS as u64);
     for arc in &warm_results {
@@ -538,7 +512,7 @@ mod tls_cache_concurrency {
 }
 
 mod mtls {
-  use std::io::{Cursor, Read, Write};
+  use std::io::{Read, Write};
   use std::sync::Arc;
   use std::sync::atomic::{AtomicUsize, Ordering};
   use std::time::Duration;
@@ -549,13 +523,12 @@ mod mtls {
     ClientIdentity, Http, HttpConfig, HttpErrorCode, HttpTlsConfig, NtexHttpTransport, NtexTransportConfig, RequestConfig, build_rustls_client_config, from_postcard_bytes, pq_crypto_provider,
     to_postcard_bytes, validate_http_config,
   };
-  use rustls::pki_types::pem::PemObject;
-  use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+  use rustls::pki_types::ServerName;
   use rustls::server::WebPkiClientVerifier;
   use rustls::{ClientConnection, NamedGroup, ProtocolVersion, RootCertStore, ServerConfig};
 
   use crate::common::TestServer;
-  use crate::common::tls_pki::{TEST_CA_CERT_PEM, TEST_SERVER_CERT_PEM, TEST_SERVER_KEY_PEM, spawn_tls_raw_server};
+  use crate::common::tls_pki::{TEST_CA_CERT_PEM, TEST_SERVER_CERT_PEM, TEST_SERVER_KEY_PEM, pem_certs, pem_key, spawn_tls_raw_server};
 
   const TEST_CLIENT_CERT_PEM: &str = "\
 -----BEGIN CERTIFICATE-----
@@ -610,76 +583,58 @@ sxlsHs7YUQ7B/KwUiydeuoi/buOSEfbpdhmVlKFH40HaIjcS/FAnHR9o
 ";
 
   fn build_mtls_server_config(require_pq_kex: bool) -> Arc<ServerConfig> {
-    let mut ca_reader = Cursor::new(TEST_CA_CERT_PEM.as_bytes());
     let mut client_roots = RootCertStore::empty();
-    for cert in CertificateDer::pem_reader_iter(&mut ca_reader) {
-      client_roots.add(cert.unwrap()).unwrap();
+    for cert in pem_certs(TEST_CA_CERT_PEM) {
+      client_roots.add(cert).unwrap();
     }
-
     let provider = pq_crypto_provider(require_pq_kex);
-    let client_verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), Arc::clone(&provider)).build().expect("build mTLS client verifier");
-
-    let mut cert_reader = Cursor::new(TEST_SERVER_CERT_PEM.as_bytes());
-    let server_certs: Vec<_> = CertificateDer::pem_reader_iter(&mut cert_reader).map(|r| r.unwrap()).collect();
-    let mut key_reader = Cursor::new(TEST_SERVER_KEY_PEM.as_bytes());
-    let server_key = PrivateKeyDer::from_pem_reader(&mut key_reader).unwrap();
-
+    let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), Arc::clone(&provider)).build().expect("build mTLS client verifier");
     let versions: &[&'static rustls::SupportedProtocolVersion] = if require_pq_kex { &[&rustls::version::TLS13] } else { &[&rustls::version::TLS13, &rustls::version::TLS12] };
-
-    let mut cfg =
-      ServerConfig::builder_with_provider(provider).with_protocol_versions(versions).unwrap().with_client_cert_verifier(client_verifier).with_single_cert(server_certs, server_key).unwrap();
+    let mut cfg = ServerConfig::builder_with_provider(provider)
+      .with_protocol_versions(versions)
+      .unwrap()
+      .with_client_cert_verifier(verifier)
+      .with_single_cert(pem_certs(TEST_SERVER_CERT_PEM), pem_key(TEST_SERVER_KEY_PEM))
+      .unwrap();
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     Arc::new(cfg)
   }
 
   async fn spawn_mtls_server(require_pq_kex: bool) -> (TestServer, Arc<AtomicUsize>) {
-    let server_cfg = build_mtls_server_config(require_pq_kex);
     let authed_count = Arc::new(AtomicUsize::new(0));
     let authed_srv = Arc::clone(&authed_count);
-
-    let server = spawn_tls_raw_server(server_cfg, move |stream| {
-      let mut buf = Vec::new();
-      let mut tmp = [0u8; 4096];
-      loop {
-        match stream.read(&mut tmp) {
-          Ok(0) | Err(_) => return,
-          Ok(n) => {
-            buf.extend_from_slice(&tmp[..n]);
-            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-              break;
-            }
-          }
+    let server = spawn_tls_raw_server(build_mtls_server_config(require_pq_kex), move |stream| {
+      let (mut buf, mut tmp) = (Vec::new(), [0u8; 4096]);
+      while let Ok(n @ 1..) = stream.read(&mut tmp) {
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+          break;
         }
       }
-      let peer_certs = stream.conn.peer_certificates().map(|c| c.len()).unwrap_or(0);
+      let peer_certs = stream.conn.peer_certificates().map_or(0, |c| c.len());
       if peer_certs == 0 {
         return;
       }
       authed_srv.fetch_add(1, Ordering::SeqCst);
-
       let body = format!("mtls-ok:certs={peer_certs}");
       let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-      let _ = stream.write_all(resp.as_bytes());
-      let _ = stream.flush();
+      let _ = (stream.write_all(resp.as_bytes()), stream.flush());
     })
     .await;
-
     (server, authed_count)
   }
 
+  fn base_tls() -> HttpTlsConfig {
+    HttpTlsConfig::new().with_webpki_roots(false).with_custom_ca_pem(TEST_CA_CERT_PEM.as_bytes())
+  }
   fn client_cert_der_bytes() -> Vec<u8> {
-    let mut reader = Cursor::new(TEST_CLIENT_CERT_PEM.as_bytes());
-    CertificateDer::pem_reader_iter(&mut reader).next().unwrap().unwrap().as_ref().to_vec()
+    pem_certs(TEST_CLIENT_CERT_PEM)[0].as_ref().to_vec()
   }
-
   fn client_pkcs8_key_der_bytes() -> Vec<u8> {
-    let mut reader = Cursor::new(TEST_CLIENT_KEY_PEM.as_bytes());
-    PrivateKeyDer::from_pem_reader(&mut reader).unwrap().secret_der().to_vec()
+    pem_key(TEST_CLIENT_KEY_PEM).secret_der().to_vec()
   }
-
   fn client_sec1_key_der_bytes() -> Vec<u8> {
-    let mut reader = Cursor::new(TEST_CLIENT_SEC1_KEY_PEM.as_bytes());
-    PrivateKeyDer::from_pem_reader(&mut reader).unwrap().secret_der().to_vec()
+    pem_key(TEST_CLIENT_SEC1_KEY_PEM).secret_der().to_vec()
   }
 
   fn make_http_with_tls(ctx: &Context, tls: HttpTlsConfig) -> Http {
@@ -692,35 +647,23 @@ sxlsHs7YUQ7B/KwUiydeuoi/buOSEfbpdhmVlKFH40HaIjcS/FAnHR9o
     let _tls_guard = crate::common::tls_cache_read_guard().await;
     let (srv, authed_count) = spawn_mtls_server(false).await;
     let port = srv.port();
+    let combined_pem = [TEST_CLIENT_CERT_PEM.as_bytes(), TEST_CLIENT_KEY_PEM.as_bytes()].concat();
 
-    let mut combined_pem = Vec::new();
-    combined_pem.extend_from_slice(TEST_CLIENT_CERT_PEM.as_bytes());
-    combined_pem.extend_from_slice(TEST_CLIENT_KEY_PEM.as_bytes());
-
-    let cases: Vec<(&str, HttpTlsConfig)> = vec![
-      (
-        "separate-pem",
-        HttpTlsConfig::new().with_webpki_roots(false).with_custom_ca_pem(TEST_CA_CERT_PEM.as_bytes()).with_client_identity_pem(TEST_CLIENT_CERT_PEM.as_bytes(), TEST_CLIENT_KEY_PEM.as_bytes()),
-      ),
-      ("pem-bundle", HttpTlsConfig::new().with_webpki_roots(false).with_custom_ca_pem(TEST_CA_CERT_PEM.as_bytes()).with_client_identity_pem_bundle(combined_pem)),
-      (
-        "der-pkcs8",
-        HttpTlsConfig::new().with_webpki_roots(false).with_custom_ca_pem(TEST_CA_CERT_PEM.as_bytes()).with_client_identity_der(vec![client_cert_der_bytes()], client_pkcs8_key_der_bytes()),
-      ),
-      ("der-sec1", HttpTlsConfig::new().with_webpki_roots(false).with_custom_ca_pem(TEST_CA_CERT_PEM.as_bytes()).with_client_identity_der(vec![client_cert_der_bytes()], client_sec1_key_der_bytes())),
+    let cases = [
+      ("separate-pem", base_tls().with_client_identity_pem(TEST_CLIENT_CERT_PEM.as_bytes(), TEST_CLIENT_KEY_PEM.as_bytes())),
+      ("pem-bundle", base_tls().with_client_identity_pem_bundle(combined_pem)),
+      ("der-pkcs8", base_tls().with_client_identity_der(vec![client_cert_der_bytes()], client_pkcs8_key_der_bytes())),
+      ("der-sec1", base_tls().with_client_identity_der(vec![client_cert_der_bytes()], client_sec1_key_der_bytes())),
     ];
 
     for (label, tls_cfg) in cases {
       let ctx = Context::new();
       let http = make_http_with_tls(&ctx, tls_cfg);
-
       let resp = http.request(&format!("https://localhost:{port}/mtls/{label}"), RequestConfig::new()).await.unwrap_or_else(|e| panic!("HTTPS mTLS failed for {label}: {e}"));
       assert_eq!(resp.status, 200);
       assert_eq!(resp.text().await.unwrap(), "mtls-ok:certs=1");
-
       ctx.fiber().dispose().await.unwrap();
     }
-
     assert_eq!(authed_count.load(Ordering::SeqCst), 4);
   }
 
@@ -730,31 +673,13 @@ sxlsHs7YUQ7B/KwUiydeuoi/buOSEfbpdhmVlKFH40HaIjcS/FAnHR9o
     let (srv, authed_count) = spawn_mtls_server(false).await;
     let port = srv.port();
 
-    {
+    for (path, tls) in [("/no-id", base_tls()), ("/untrusted", base_tls().with_client_identity_pem(TEST_UNTRUSTED_CLIENT_CERT_PEM.as_bytes(), TEST_UNTRUSTED_CLIENT_KEY_PEM.as_bytes()))] {
       let ctx = Context::new();
-      let tls_no_id = HttpTlsConfig::new().with_webpki_roots(false).with_custom_ca_pem(TEST_CA_CERT_PEM.as_bytes());
-      let http = make_http_with_tls(&ctx, tls_no_id);
-
-      let err = http.request(&format!("https://localhost:{port}/no-id"), RequestConfig::new().timeout(3_000)).await.expect_err("HTTPS without client cert must be rejected by mTLS server");
+      let http = make_http_with_tls(&ctx, tls);
+      let err = http.request(&format!("https://localhost:{port}{path}"), RequestConfig::new().timeout(3_000)).await.expect_err("invalid client cert must be rejected");
       assert_ne!(err.code(), Some(HttpErrorCode::ConfigError));
-
       ctx.fiber().dispose().await.unwrap();
     }
-
-    {
-      let ctx = Context::new();
-      let tls_untrusted = HttpTlsConfig::new()
-        .with_webpki_roots(false)
-        .with_custom_ca_pem(TEST_CA_CERT_PEM.as_bytes())
-        .with_client_identity_pem(TEST_UNTRUSTED_CLIENT_CERT_PEM.as_bytes(), TEST_UNTRUSTED_CLIENT_KEY_PEM.as_bytes());
-      let http = make_http_with_tls(&ctx, tls_untrusted);
-
-      let err = http.request(&format!("https://localhost:{port}/untrusted"), RequestConfig::new().timeout(3_000)).await.expect_err("HTTPS with untrusted client cert must be rejected");
-      assert_ne!(err.code(), Some(HttpErrorCode::ConfigError));
-
-      ctx.fiber().dispose().await.unwrap();
-    }
-
     assert_eq!(authed_count.load(Ordering::SeqCst), 0);
   }
 
@@ -880,16 +805,21 @@ mod tls_propagation {
     RequestConfig { config: cfg, ..RequestConfig::new() }
   }
 
+  fn register_with_workers(workers: usize) -> (Context, Arc<NtexHttpTransport>, Http) {
+    let ctx = Context::new();
+    let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(workers)).unwrap());
+    let root = Http::register_with(&ctx, HttpConfig::default(), Arc::new(Fs::new()), Arc::clone(&transport) as Arc<dyn cordis_http::HttpTransport>).unwrap();
+    (ctx, transport, root)
+  }
+
   #[tokio::test]
   async fn extended_client_custom_ca_and_mtls_succeeds_while_root_fails() {
     let _tls_guard = crate::common::tls_cache_read_guard().await;
     let (srv, _conns) = spawn_tls_server(true, ServerKexMode::Hybrid).await;
     let port = srv.port();
 
-    let ctx = Context::new();
-    let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(2)).unwrap());
+    let (ctx, transport, root) = register_with_workers(2);
     let initial_threads = transport.thread_count();
-    let root = Http::register_with(&ctx, HttpConfig::default(), Arc::new(Fs::new()), Arc::clone(&transport) as Arc<dyn cordis_http::HttpTransport>).unwrap();
 
     let root_err = root.request(&format!("https://localhost:{port}/root"), RequestConfig::new().timeout(3_000)).await.expect_err("root client must fail verification against custom CA mTLS server");
     assert_ne!(root_err.code(), Some(HttpErrorCode::ConfigError));
@@ -955,9 +885,7 @@ mod tls_propagation {
     let addr = srv.addr();
     let url = format!("https://localhost:{}/pool", srv.port());
 
-    let ctx = Context::new();
-    let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
-    let root = Http::register_with(&ctx, HttpConfig::default(), Arc::new(Fs::new()), Arc::clone(&transport) as Arc<dyn cordis_http::HttpTransport>).unwrap();
+    let (ctx, _transport, root) = register_with_workers(1);
 
     let client_a = root.extend(HttpConfig::default().with_tls(mtls_config_a()));
     let client_b = root.extend(HttpConfig::default().with_tls(mtls_config_b()));
@@ -1019,9 +947,7 @@ mod tls_propagation {
     let (srv, _) = spawn_tls_server(true, ServerKexMode::Hybrid).await;
     let port = srv.port();
 
-    let ctx = Context::new();
-    let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(2)).unwrap());
-    let root = Http::register_with(&ctx, HttpConfig::default(), Arc::new(Fs::new()), Arc::clone(&transport) as Arc<dyn cordis_http::HttpTransport>).unwrap();
+    let (ctx, transport, root) = register_with_workers(2);
 
     let builds_0 = transport.tls_cache_builds();
     let _ = root.request(&format!("https://localhost:{port}/root-match"), req_with_config(HttpConfig::default().with_tls(HttpTlsConfig::default())).timeout(2_000)).await;
@@ -1103,9 +1029,7 @@ mod tls_propagation {
     validate_http_config(&HttpConfig::default().with_tls(tls_initial.clone())).unwrap();
     let cached_after_validate = cached_http_rustls_client_config(&tls_initial).unwrap();
 
-    let ctx = Context::new();
-    let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
-    let root = Http::register_with(&ctx, HttpConfig::default(), Arc::new(Fs::new()), Arc::clone(&transport) as Arc<dyn cordis_http::HttpTransport>).unwrap();
+    let (ctx, transport, root) = register_with_workers(1);
 
     let hits_before_reqs = transport.tls_cache_hits();
     let client = root.extend(HttpConfig::default().with_tls(tls_initial.clone()));

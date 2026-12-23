@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use cordis_fs::{BoxFuture as FsBoxFuture, Capabilities, FsProvider, FsResult, OpContext, ReadOptions, ReadResult, SupportedOps};
+use cordis_core::Context;
+use cordis_fs::{BoxFuture as FsBoxFuture, Capabilities, Fs, FsProvider, FsResult, OpContext, ReadOptions, ReadResult, SupportedOps};
+use cordis_http::{FetchInit, Http, HttpConfig, HttpError, HttpErrorCode, NtexHttpTransport, NtexTransportConfig, ProxyConfig, SSRF_BLOCKED_PREFIX};
 use futures_util::stream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -14,58 +16,79 @@ use tokio::sync::{Mutex, Notify, oneshot};
 
 static TEMP_DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
 
-/// RAII temporary directory guard that removes the directory on drop.
-pub(crate) struct TempDirGuard(PathBuf);
-
+pub struct TempDirGuard(PathBuf);
 impl TempDirGuard {
-  pub(crate) fn new(prefix: &str) -> Self {
-    let dir = unique_temp_dir(prefix);
+  pub fn new(prefix: &str) -> Self {
+    let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     Self(dir)
   }
-
-  pub(crate) fn path(&self) -> &Path {
+  pub fn path(&self) -> &Path {
     &self.0
   }
 }
-
 impl Drop for TempDirGuard {
   fn drop(&mut self) {
     let _ = std::fs::remove_dir_all(&self.0);
   }
 }
 
-fn unique_temp_dir(prefix: &str) -> PathBuf {
-  let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-  std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()))
+pub fn http_client(cfg: HttpConfig) -> (Context, Http) {
+  let ctx = Context::new();
+  let http = Http::register(&ctx, cfg).unwrap();
+  (ctx, http)
 }
 
-/// Minimal `FsProvider` that yields two chunks deterministically gated by a `oneshot::Receiver`.
-pub(crate) struct GatedReadFs {
+pub fn http_default() -> (Context, Http) {
+  http_client(HttpConfig::default())
+}
+
+pub fn http_with_base(base_url: String) -> (Context, Http) {
+  http_client(HttpConfig { base_url: Some(base_url), ..HttpConfig::default() })
+}
+
+pub fn single_worker_http(cfg: HttpConfig) -> (Context, Http) {
+  let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
+  let ctx = Context::new();
+  let http = Http::register_with(&ctx, cfg, Arc::new(Fs::new()), transport).unwrap();
+  (ctx, http)
+}
+
+pub fn single_worker_proxy_http(proxy_port: u16) -> (Context, Http) {
+  single_worker_http(HttpConfig::default().with_proxy(ProxyConfig::http(format!("http://127.0.0.1:{proxy_port}"))))
+}
+
+pub fn make_fetch_init(configure: impl FnOnce(&mut FetchInit)) -> FetchInit {
+  let mut init = FetchInit::default();
+  configure(&mut init);
+  init
+}
+
+pub fn assert_ssrf_blocked(err: &HttpError) {
+  assert_eq!(err.code(), Some(HttpErrorCode::ConfigError), "expected ConfigError, got: {err}");
+  assert!(err.message().contains(SSRF_BLOCKED_PREFIX), "expected SSRF blocked message, got: {}", err.message());
+}
+
+pub struct GatedReadFs {
   first: Vec<u8>,
   second: Vec<u8>,
   release_second: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
 }
-
 impl GatedReadFs {
-  pub(crate) fn new(first: impl Into<Vec<u8>>, second: impl Into<Vec<u8>>, release_second: oneshot::Receiver<()>) -> Self {
+  pub fn new(first: impl Into<Vec<u8>>, second: impl Into<Vec<u8>>, release_second: oneshot::Receiver<()>) -> Self {
     Self { first: first.into(), second: second.into(), release_second: Arc::new(Mutex::new(Some(release_second))) }
   }
 }
-
 impl FsProvider for GatedReadFs {
   fn capabilities(&self) -> Capabilities {
     Capabilities::default()
   }
-
   fn supported_ops(&self) -> SupportedOps {
     SupportedOps { read: true, ..SupportedOps::default() }
   }
-
   fn read(&self, _url: url::Url, _options: ReadOptions, _ctx: &OpContext) -> FsBoxFuture<'_, FsResult<ReadResult>> {
-    let first = self.first.clone();
-    let second = self.second.clone();
-    let gate = Arc::clone(&self.release_second);
+    let (first, second, gate) = (self.first.clone(), self.second.clone(), Arc::clone(&self.release_second));
     Box::pin(async move {
       let rx = gate.lock().await.take();
       let (tx, ch_rx) = tokio::sync::mpsc::channel::<FsResult<Vec<u8>>>(2);
@@ -76,84 +99,67 @@ impl FsProvider for GatedReadFs {
         }
         let _ = tx.send(Ok(second)).await;
       });
-      let byte_stream = Box::pin(stream::unfold(ch_rx, |mut r| async move { r.recv().await.map(|item| (item, r)) }));
-      Ok(ReadResult { stream: byte_stream, version: None })
+      Ok(ReadResult { stream: Box::pin(stream::unfold(ch_rx, |mut r| async move { r.recv().await.map(|item| (item, r)) })), version: None })
     })
   }
 }
 
-/// Parsed HTTP/1.1 request passed to `spawn_http_server` handlers.
-pub(crate) struct TestRequest {
-  pub(crate) method: String,
-  pub(crate) path: String,
-  pub(crate) headers: HashMap<String, Vec<String>>,
-  pub(crate) body: Vec<u8>,
+pub struct TestRequest {
+  pub method: String,
+  pub path: String,
+  pub headers: HashMap<String, Vec<String>>,
+  pub body: Vec<u8>,
 }
-
 impl TestRequest {
-  pub(crate) fn header(&self, name: &str) -> Option<&str> {
+  pub fn header(&self, name: &str) -> Option<&str> {
     self.headers.get(&name.to_ascii_lowercase()).and_then(|v| v.first()).map(String::as_str)
   }
-
-  pub(crate) fn headers_all(&self, name: &str) -> &[String] {
+  pub fn headers_all(&self, name: &str) -> &[String] {
     self.headers.get(&name.to_ascii_lowercase()).map_or(&[], Vec::as_slice)
   }
 }
 
-/// RAII handle for a local test server; aborts the background accept loop on drop.
-pub(crate) struct TestServer {
+pub struct TestServer {
   addr: SocketAddr,
   accepted_conns: Arc<AtomicUsize>,
   handle: tokio::task::JoinHandle<()>,
 }
-
 impl TestServer {
-  pub(crate) fn addr(&self) -> SocketAddr {
+  pub fn addr(&self) -> SocketAddr {
     self.addr
   }
-
-  pub(crate) fn port(&self) -> u16 {
+  pub fn port(&self) -> u16 {
     self.addr.port()
   }
-
-  pub(crate) fn url(&self) -> String {
+  pub fn url(&self) -> String {
     match self.addr {
       SocketAddr::V4(_) => format!("http://127.0.0.1:{}", self.addr.port()),
       SocketAddr::V6(_) => format!("http://[::1]:{}", self.addr.port()),
     }
   }
-
-  pub(crate) fn url_for(&self, path: &str) -> String {
+  pub fn url_for(&self, path: &str) -> String {
     format!("{}{path}", self.url())
   }
-
-  pub(crate) fn accepted_conns(&self) -> usize {
+  pub fn accepted_conns(&self) -> usize {
     self.accepted_conns.load(Ordering::SeqCst)
   }
 }
-
 impl Drop for TestServer {
   fn drop(&mut self) {
     self.handle.abort();
   }
 }
 
-/// Binds an ephemeral loopback port and immediately closes it so connections are refused.
-pub(crate) async fn closed_ephemeral_port() -> u16 {
-  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-  listener.local_addr().unwrap().port()
+pub async fn closed_ephemeral_port() -> u16 {
+  TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port()
 }
 
-/// Binds a blocking `std::net::TcpListener` on `127.0.0.1:0` (used by ntex H2 server tests).
 #[cfg(feature = "tls")]
-pub(crate) fn bind_std_loopback() -> std::net::TcpListener {
+pub fn bind_std_loopback() -> std::net::TcpListener {
   std::net::TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0")
 }
 
-/// Spawns a local HTTP/1.1 test server that parses full requests (supporting
-/// `Content-Length`, `Transfer-Encoding: chunked`, and multi-value headers) and
-/// writes `(status, headers, body)` responses.
-pub(crate) async fn spawn_http_server<F, Fut>(handler: F) -> TestServer
+pub async fn spawn_http_server<F, Fut>(handler: F) -> TestServer
 where
   F: Fn(TestRequest) -> Fut + Send + Sync + 'static,
   Fut: Future<Output = (u16, Vec<(String, String)>, Vec<u8>)> + Send + 'static,
@@ -205,8 +211,7 @@ where
   .await
 }
 
-/// Spawns a raw TCP server on `127.0.0.1:0`, invoking `handler(socket)` per connection.
-pub(crate) async fn spawn_raw_server<F, Fut>(handler: F) -> TestServer
+pub async fn spawn_raw_server<F, Fut>(handler: F) -> TestServer
 where
   F: Fn(TcpStream) -> Fut + Send + Sync + 'static,
   Fut: Future<Output = ()> + Send + 'static,
@@ -220,19 +225,16 @@ fn is_transient_accept_error(err: &io::Error) -> bool {
   }
   #[cfg(unix)]
   if matches!(err.raw_os_error(), Some(23 | 24)) {
-    // ENFILE (23) / EMFILE (24)
     return true;
   }
   #[cfg(windows)]
   if matches!(err.raw_os_error(), Some(10024)) {
-    // WSAEMFILE (10024)
     return true;
   }
   false
 }
 
-/// Spawns a raw TCP server on an arbitrary bind address (e.g. `"[::1]:0"`).
-pub(crate) async fn spawn_raw_server_at<F, Fut>(bind_addr: &str, handler: F) -> io::Result<TestServer>
+pub async fn spawn_raw_server_at<F, Fut>(bind_addr: &str, handler: F) -> io::Result<TestServer>
 where
   F: Fn(TcpStream) -> Fut + Send + Sync + 'static,
   Fut: Future<Output = ()> + Send + 'static,
@@ -240,9 +242,7 @@ where
   let listener = TcpListener::bind(bind_addr).await?;
   let addr = listener.local_addr()?;
   let accepted_conns = Arc::new(AtomicUsize::new(0));
-  let conns_srv = Arc::clone(&accepted_conns);
-  let handler = Arc::new(handler);
-
+  let (conns_srv, handler) = (Arc::clone(&accepted_conns), Arc::new(handler));
   let handle = tokio::spawn(async move {
     loop {
       let (socket, _) = match listener.accept().await {
@@ -255,46 +255,32 @@ where
       };
       conns_srv.fetch_add(1, Ordering::SeqCst);
       let handler = Arc::clone(&handler);
-      tokio::spawn(async move {
-        handler(socket).await;
-      });
+      tokio::spawn(async move { handler(socket).await });
     }
   });
-
   Ok(TestServer { addr, accepted_conns, handle })
 }
 
-/// Shared keep-alive HTTP/1.1 test server with connection/request/close counters and EOF notification.
-pub(crate) struct KeepAliveServer {
-  pub(crate) server: TestServer,
-  pub(crate) total_reqs: Arc<AtomicUsize>,
-  pub(crate) close_headers_seen: Arc<AtomicUsize>,
-  pub(crate) eof_notify: Arc<Notify>,
+pub struct KeepAliveServer {
+  pub server: TestServer,
+  pub total_reqs: Arc<AtomicUsize>,
+  pub close_headers_seen: Arc<AtomicUsize>,
+  pub eof_notify: Arc<Notify>,
 }
-
 impl KeepAliveServer {
-  pub(crate) fn addr(&self) -> SocketAddr {
+  pub fn addr(&self) -> SocketAddr {
     self.server.addr()
   }
-
-  pub(crate) fn accepted_conns(&self) -> usize {
+  pub fn accepted_conns(&self) -> usize {
     self.server.accepted_conns()
   }
 }
 
-pub(crate) async fn spawn_keep_alive_server(tag: &'static str) -> KeepAliveServer {
-  let total_reqs = Arc::new(AtomicUsize::new(0));
-  let close_headers_seen = Arc::new(AtomicUsize::new(0));
-  let eof_notify = Arc::new(Notify::new());
-
-  let reqs_srv = Arc::clone(&total_reqs);
-  let close_srv = Arc::clone(&close_headers_seen);
-  let eof_srv = Arc::clone(&eof_notify);
-
+pub async fn spawn_keep_alive_server(tag: &'static str) -> KeepAliveServer {
+  let (total_reqs, close_headers_seen, eof_notify) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(Notify::new()));
+  let (reqs_srv, close_srv, eof_srv) = (Arc::clone(&total_reqs), Arc::clone(&close_headers_seen), Arc::clone(&eof_notify));
   let server = spawn_raw_server(move |mut sock| {
-    let reqs_c = Arc::clone(&reqs_srv);
-    let close_c = Arc::clone(&close_srv);
-    let eof_c = Arc::clone(&eof_srv);
+    let (reqs_c, close_c, eof_c) = (Arc::clone(&reqs_srv), Arc::clone(&close_srv), Arc::clone(&eof_srv));
     async move {
       let mut buf = [0u8; 4096];
       loop {
@@ -324,14 +310,11 @@ pub(crate) async fn spawn_keep_alive_server(tag: &'static str) -> KeepAliveServe
     }
   })
   .await;
-
   KeepAliveServer { server, total_reqs, close_headers_seen, eof_notify }
 }
 
-/// Reads an HTTP request head up to `\r\n\r\n`, returning the raw string or `None` on EOF/error.
-pub(crate) async fn read_http_request_head(socket: &mut TcpStream) -> Option<String> {
-  let mut buf = Vec::new();
-  let mut tmp = [0u8; 4096];
+pub async fn read_http_request_head(socket: &mut TcpStream) -> Option<String> {
+  let (mut buf, mut tmp) = (Vec::new(), [0u8; 4096]);
   loop {
     let n = socket.read(&mut tmp).await.ok()?;
     if n == 0 {
@@ -344,8 +327,7 @@ pub(crate) async fn read_http_request_head(socket: &mut TcpStream) -> Option<Str
   }
 }
 
-/// Reads an HTTP request head from a persistent/pipelined socket, preserving leftover bytes.
-pub(crate) async fn read_http_head(sock: &mut TcpStream, leftover: &mut Vec<u8>) -> Option<(String, Vec<(String, String)>)> {
+pub async fn read_http_head(sock: &mut TcpStream, leftover: &mut Vec<u8>) -> Option<(String, Vec<(String, String)>)> {
   let mut tmp = [0u8; 4096];
   let header_end = loop {
     if let Some(pos) = leftover.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -360,21 +342,12 @@ pub(crate) async fn read_http_head(sock: &mut TcpStream, leftover: &mut Vec<u8>)
   let head_text = String::from_utf8_lossy(&leftover[..header_end]).into_owned();
   let mut lines = head_text.split("\r\n");
   let req_line = lines.next()?.to_owned();
-  let mut headers = Vec::new();
-  for line in lines {
-    if line.is_empty() {
-      break;
-    }
-    if let Some((k, v)) = line.split_once(':') {
-      headers.push((k.trim().to_ascii_lowercase(), v.trim().to_owned()));
-    }
-  }
+  let headers = lines.take_while(|l| !l.is_empty()).filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned())).collect();
   leftover.drain(..header_end);
   Some((req_line, headers))
 }
 
-/// Reads a single HTTP/1.1 request (head + optional `Content-Length` body), preserving leftover bytes.
-pub(crate) async fn read_http_request(sock: &mut TcpStream, leftover: &mut Vec<u8>) -> Option<(String, Vec<(String, String)>, Vec<u8>)> {
+pub async fn read_http_request(sock: &mut TcpStream, leftover: &mut Vec<u8>) -> Option<(String, Vec<(String, String)>, Vec<u8>)> {
   let (req_line, headers) = read_http_head(sock, leftover).await?;
   let content_len: usize = headers.iter().find(|(k, _)| k == "content-length").and_then(|(_, v)| v.parse().ok()).unwrap_or(0);
   let mut tmp = [0u8; 4096];
@@ -389,8 +362,19 @@ pub(crate) async fn read_http_request(sock: &mut TcpStream, leftover: &mut Vec<u
   Some((req_line, headers, body))
 }
 
-/// Reads one chunked wire frame (`Some(Some(data))` for a chunk, `Some(None)` for `0\r\n\r\n`, `None` on EOF).
-pub(crate) async fn read_chunked_wire_step(sock: &mut TcpStream, leftover: &mut Vec<u8>) -> Option<Option<Vec<u8>>> {
+async fn read_at_least(sock: &mut TcpStream, leftover: &mut Vec<u8>, need: usize) -> Option<()> {
+  let mut tmp = [0u8; 4096];
+  while leftover.len() < need {
+    let n = sock.read(&mut tmp).await.ok()?;
+    if n == 0 {
+      return None;
+    }
+    leftover.extend_from_slice(&tmp[..n]);
+  }
+  Some(())
+}
+
+pub async fn read_chunked_wire_step(sock: &mut TcpStream, leftover: &mut Vec<u8>) -> Option<Option<Vec<u8>>> {
   let mut tmp = [0u8; 4096];
   let line_end = loop {
     if let Some(pos) = leftover.windows(2).position(|w| w == b"\r\n") {
@@ -405,40 +389,20 @@ pub(crate) async fn read_chunked_wire_step(sock: &mut TcpStream, leftover: &mut 
   let size_str = std::str::from_utf8(&leftover[..line_end]).ok()?.split(';').next()?.trim().to_owned();
   leftover.drain(..line_end + 2);
   let size = usize::from_str_radix(&size_str, 16).ok()?;
-  if size == 0 {
-    while leftover.len() < 2 {
-      let n = sock.read(&mut tmp).await.ok()?;
-      if n == 0 {
-        return None;
-      }
-      leftover.extend_from_slice(&tmp[..n]);
-    }
-    assert_eq!(&leftover[..2], b"\r\n");
-    leftover.drain(..2);
-    return Some(None);
-  }
-  while leftover.len() < size + 2 {
-    let n = sock.read(&mut tmp).await.ok()?;
-    if n == 0 {
-      return None;
-    }
-    leftover.extend_from_slice(&tmp[..n]);
-  }
+  read_at_least(sock, leftover, size + 2).await?;
   let data: Vec<u8> = leftover.drain(..size).collect();
   assert_eq!(&leftover[..2], b"\r\n");
   leftover.drain(..2);
-  Some(Some(data))
+  Some(if size == 0 { None } else { Some(data) })
 }
 
 async fn read_test_request(socket: &mut TcpStream) -> Option<TestRequest> {
   let mut leftover = Vec::new();
   let (req_line, raw_headers) = read_http_head(socket, &mut leftover).await?;
   let mut parts = req_line.split_whitespace();
-  let method = parts.next().unwrap_or("GET").to_owned();
-  let path = parts.next().unwrap_or("/").to_owned();
+  let (method, path) = (parts.next().unwrap_or("GET").to_owned(), parts.next().unwrap_or("/").to_owned());
   let mut headers: HashMap<String, Vec<String>> = HashMap::new();
-  let mut content_length = 0usize;
-  let mut is_chunked = false;
+  let (mut content_length, mut is_chunked) = (0usize, false);
   for (k, v) in raw_headers {
     if k == "content-length" {
       content_length = v.parse().unwrap_or(0);
@@ -469,42 +433,36 @@ async fn read_test_request(socket: &mut TcpStream) -> Option<TestRequest> {
 }
 
 #[cfg(feature = "compression")]
-pub(crate) mod compression {
+pub mod compression {
   use std::io::Write;
 
   use flate2::Compression;
   use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
 
-  pub(crate) fn gzip_bytes(data: &[u8]) -> Vec<u8> {
+  pub fn gzip_bytes(data: &[u8]) -> Vec<u8> {
     let mut enc = GzEncoder::new(Vec::new(), Compression::default());
     enc.write_all(data).unwrap();
     enc.finish().unwrap()
   }
-
-  pub(crate) fn zlib_bytes(data: &[u8]) -> Vec<u8> {
+  pub fn zlib_bytes(data: &[u8]) -> Vec<u8> {
     let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
     enc.write_all(data).unwrap();
     enc.finish().unwrap()
   }
-
-  pub(crate) fn raw_deflate_bytes(data: &[u8]) -> Vec<u8> {
+  pub fn raw_deflate_bytes(data: &[u8]) -> Vec<u8> {
     let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
     enc.write_all(data).unwrap();
     enc.finish().unwrap()
   }
-
-  pub(crate) fn brotli_bytes(data: &[u8]) -> Vec<u8> {
+  pub fn brotli_bytes(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
-    {
-      let mut enc = brotli::CompressorWriter::new(&mut out, 4096, 4, 22);
-      enc.write_all(data).unwrap();
-    }
+    brotli::CompressorWriter::new(&mut out, 4096, 4, 22).write_all(data).unwrap();
     out
   }
 }
 
 #[cfg(feature = "tls")]
-pub(crate) mod tls_pki {
+pub mod tls_pki {
   use std::io::Cursor;
   use std::sync::Arc;
   use std::time::Duration;
@@ -517,7 +475,7 @@ pub(crate) mod tls_pki {
   use super::{TestServer, spawn_raw_server};
 
   // ECDSA P-256 test PKI (valid 2020-01-01 to 2120-01-01; SAN: localhost, 127.0.0.1)
-  pub(crate) const TEST_CA_CERT_PEM: &str = "\
+  pub const TEST_CA_CERT_PEM: &str = "\
 -----BEGIN CERTIFICATE-----
 MIIBkTCCATegAwIBAgICEAAwCgYIKoZIzj0EAwIwHjEcMBoGA1UEAwwTQ29yZGlz
 IFRlc3QgUm9vdCBDQTAgFw0yMDAxMDEwMDAwMDBaGA8yMTIwMDEwMTAwMDAwMFow
@@ -531,7 +489,7 @@ wL/EuADw1qAxPMgGn8+QO60Kwsnu
 -----END CERTIFICATE-----
 ";
 
-  pub(crate) const TEST_SERVER_CERT_PEM: &str = "\
+  pub const TEST_SERVER_CERT_PEM: &str = "\
 -----BEGIN CERTIFICATE-----
 MIIBtTCCAVqgAwIBAgICEAEwCgYIKoZIzj0EAwIwHjEcMBoGA1UEAwwTQ29yZGlz
 IFRlc3QgUm9vdCBDQTAgFw0yMDAxMDEwMDAwMDBaGA8yMTIwMDEwMTAwMDAwMFow
@@ -546,7 +504,7 @@ vMEhMH/hWubw
 -----END CERTIFICATE-----
 ";
 
-  pub(crate) const TEST_SERVER_KEY_PEM: &str = "\
+  pub const TEST_SERVER_KEY_PEM: &str = "\
 -----BEGIN PRIVATE KEY-----
 MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgGCb3MLXVALgGgvfO
 54QBfHWwe1/V27lR6Y74AN5AiyihRANCAASCvpP4IJX9RrPqcZJlkZjk25nWl7Nd
@@ -554,40 +512,39 @@ ZGGyWlGPqq3huRao+GLp4V8oGQncCdXzTaDM7qwFOTwIHfjRm4KtKD+3
 -----END PRIVATE KEY-----
 ";
 
-  pub(crate) fn build_default_tls_server_config() -> Arc<ServerConfig> {
-    let mut cert_reader = Cursor::new(TEST_SERVER_CERT_PEM.as_bytes());
-    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_reader_iter(&mut cert_reader).map(Result::unwrap).collect();
-    let mut key_reader = Cursor::new(TEST_SERVER_KEY_PEM.as_bytes());
-    let key = PrivateKeyDer::from_pem_reader(&mut key_reader).unwrap();
-    let mut cfg = ServerConfig::builder_with_provider(pq_crypto_provider(false)).with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(certs, key).unwrap();
+  pub fn pem_certs(pem: &str) -> Vec<CertificateDer<'static>> {
+    CertificateDer::pem_reader_iter(&mut Cursor::new(pem.as_bytes())).map(Result::unwrap).collect()
+  }
+
+  pub fn pem_key(pem: &str) -> PrivateKeyDer<'static> {
+    PrivateKeyDer::from_pem_reader(&mut Cursor::new(pem.as_bytes())).unwrap()
+  }
+
+  pub fn build_default_tls_server_config() -> Arc<ServerConfig> {
+    let mut cfg = ServerConfig::builder_with_provider(pq_crypto_provider(false))
+      .with_safe_default_protocol_versions()
+      .unwrap()
+      .with_no_client_auth()
+      .with_single_cert(pem_certs(TEST_SERVER_CERT_PEM), pem_key(TEST_SERVER_KEY_PEM))
+      .unwrap();
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     Arc::new(cfg)
   }
 
-  /// Spawns a local TLS server backed by `rustls`, running `handler(stream)` on a blocking thread per connection.
-  pub(crate) async fn spawn_tls_raw_server<F>(server_cfg: Arc<ServerConfig>, handler: F) -> TestServer
+  pub async fn spawn_tls_raw_server<F>(server_cfg: Arc<ServerConfig>, handler: F) -> TestServer
   where
     F: Fn(&mut rustls::Stream<'_, rustls::ServerConnection, &std::net::TcpStream>) + Send + Sync + 'static,
   {
     let handler = Arc::new(handler);
     spawn_raw_server(move |tcp| {
-      let cfg = Arc::clone(&server_cfg);
-      let handler = Arc::clone(&handler);
+      let (cfg, handler) = (Arc::clone(&server_cfg), Arc::clone(&handler));
       async move {
         let _ = tokio::task::spawn_blocking(move || {
-          let Ok(std_tcp) = tcp.into_std() else {
-            return;
-          };
-          let _ = std_tcp.set_nonblocking(false);
-          let _ = std_tcp.set_read_timeout(Some(Duration::from_secs(5)));
-          let _ = std_tcp.set_write_timeout(Some(Duration::from_secs(5)));
-
-          let Ok(mut conn) = rustls::ServerConnection::new(cfg) else {
-            return;
-          };
+          let Ok(std_tcp) = tcp.into_std() else { return };
+          let _ = (std_tcp.set_nonblocking(false), std_tcp.set_read_timeout(Some(Duration::from_secs(5))), std_tcp.set_write_timeout(Some(Duration::from_secs(5))));
+          let Ok(mut conn) = rustls::ServerConnection::new(cfg) else { return };
           let mut tcp_ref = &std_tcp;
-          let mut stream = rustls::Stream::new(&mut conn, &mut tcp_ref);
-          handler(&mut stream);
+          handler(&mut rustls::Stream::new(&mut conn, &mut tcp_ref));
         })
         .await;
       }
@@ -597,43 +554,36 @@ ZGGyWlGPqq3huRao+GLp4V8oGQncCdXzTaDM7qwFOTwIHfjRm4KtKD+3
 }
 
 static HIGH_FD_TEST_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
-
-pub(crate) async fn high_fd_test_guard() -> tokio::sync::MutexGuard<'static, ()> {
+pub async fn high_fd_test_guard() -> tokio::sync::MutexGuard<'static, ()> {
   HIGH_FD_TEST_LOCK.lock().await
 }
 
 #[cfg(feature = "tls")]
 static TLS_CACHE_LOCK: std::sync::LazyLock<tokio::sync::RwLock<()>> = std::sync::LazyLock::new(|| tokio::sync::RwLock::new(()));
-
 #[cfg(feature = "tls")]
-pub(crate) async fn tls_cache_read_guard() -> tokio::sync::RwLockReadGuard<'static, ()> {
+pub async fn tls_cache_read_guard() -> tokio::sync::RwLockReadGuard<'static, ()> {
   TLS_CACHE_LOCK.read().await
 }
-
-#[cfg(not(feature = "tls"))]
-pub(crate) struct TlsCacheGuard;
-
-#[cfg(not(feature = "tls"))]
-pub(crate) async fn tls_cache_read_guard() -> TlsCacheGuard {
-  TlsCacheGuard
-}
-
 #[cfg(feature = "tls")]
-pub(crate) fn tls_cache_read_guard_blocking() -> tokio::sync::RwLockReadGuard<'static, ()> {
+pub fn tls_cache_read_guard_blocking() -> tokio::sync::RwLockReadGuard<'static, ()> {
   TLS_CACHE_LOCK.blocking_read()
 }
-
-#[cfg(not(feature = "tls"))]
-pub(crate) fn tls_cache_read_guard_blocking() -> TlsCacheGuard {
-  TlsCacheGuard
-}
-
 #[cfg(feature = "tls")]
-pub(crate) fn tls_cache_exclusive_guard() -> tokio::sync::RwLockWriteGuard<'static, ()> {
+pub fn tls_cache_exclusive_guard() -> tokio::sync::RwLockWriteGuard<'static, ()> {
   TLS_CACHE_LOCK.blocking_write()
 }
-
 #[cfg(feature = "tls")]
-pub(crate) async fn tls_cache_write_guard() -> tokio::sync::RwLockWriteGuard<'static, ()> {
+pub async fn tls_cache_write_guard() -> tokio::sync::RwLockWriteGuard<'static, ()> {
   TLS_CACHE_LOCK.write().await
+}
+
+#[cfg(not(feature = "tls"))]
+pub struct TlsCacheGuard;
+#[cfg(not(feature = "tls"))]
+pub async fn tls_cache_read_guard() -> TlsCacheGuard {
+  TlsCacheGuard
+}
+#[cfg(not(feature = "tls"))]
+pub fn tls_cache_read_guard_blocking() -> TlsCacheGuard {
+  TlsCacheGuard
 }

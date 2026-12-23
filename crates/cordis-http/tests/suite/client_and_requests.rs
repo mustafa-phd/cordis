@@ -4,14 +4,14 @@ mod core_parity {
   use std::time::Duration;
 
   use bytes::Bytes;
-  use cordis_core::{Context, Service};
+  use cordis_core::Service;
   use cordis_http::{
-    AbortController, HeaderPatch, Http, HttpConfig, HttpErrorCode, RedirectMode, RequestBody, RequestConfig, RetryConfig, compute_backoff_delay, merge_headers, parse_retry_after,
-    parse_retry_after_at, resolve_retry_policy, resolve_url, sanitize_url,
+    AbortController, HeaderPatch, HttpConfig, HttpErrorCode, RedirectMode, RequestBody, RequestConfig, RetryConfig, compute_backoff_delay, merge_headers, parse_retry_after, parse_retry_after_at,
+    resolve_retry_policy, resolve_url, sanitize_url,
   };
   use tokio::sync::Notify;
 
-  use crate::common::{spawn_http_server, tls_cache_read_guard};
+  use crate::common::{http_client, http_default, http_with_base, spawn_http_server, tls_cache_read_guard};
 
   #[tokio::test]
   async fn basic_get_post_put_patch_delete_head_and_auto_json() {
@@ -37,8 +37,7 @@ mod core_parity {
     })
     .await;
 
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig { base_url: Some(server.url()), ..HttpConfig::default() }).unwrap();
+    let (_ctx, http) = http_with_base(server.url());
 
     // GET text
     let text = http.get("/text").send_decoded().await.unwrap().into_text().unwrap();
@@ -112,8 +111,7 @@ mod core_parity {
     assert_eq!(abs.as_str(), "https://other.test/path");
 
     // Service extend + intercept merging
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig { base_url: Some("https://base.example".into()), timeout: Some(5000), headers: base_headers.clone(), ..HttpConfig::default() }).unwrap();
+    let (_ctx, http) = http_client(HttpConfig { base_url: Some("https://base.example".into()), timeout: Some(5000), headers: base_headers.clone(), ..HttpConfig::default() });
 
     let child = http.extend(HttpConfig { timeout: Some(2500), headers: override_headers.clone(), ..HttpConfig::default() });
     let effective = child.resolve_config(None);
@@ -136,8 +134,7 @@ mod core_parity {
     })
     .await;
 
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+    let (_ctx, http) = http_default();
 
     // Non-2xx returns HttpError::StatusError with sanitized URL (credentials stripped)
     let url_with_creds = server.url().replace("http://", "http://alice:supersecret@") + "/500";
@@ -174,8 +171,7 @@ mod core_parity {
     })
     .await;
 
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+    let (_ctx, http) = http_default();
 
     // Timeout
     let url_with_creds = server.url().replace("http://", "http://u:p@") + "/slow";
@@ -213,8 +209,7 @@ mod core_parity {
     })
     .await;
 
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+    let (_ctx, http) = http_default();
     let start_url = server.url_for("/start");
 
     // Follow (default)
@@ -270,15 +265,10 @@ mod core_parity {
     })
     .await;
 
-    let ctx = Context::new();
-    let http = Http::register(
-      &ctx,
-      HttpConfig {
-        retry: Some(RetryConfig { max_retries: Some(3), delay: Some(10), backoff_factor: Some(1.0), max_delay: Some(50), jitter: None, status_codes: None, methods: None }),
-        ..HttpConfig::default()
-      },
-    )
-    .unwrap();
+    let (_ctx, http) = http_client(HttpConfig {
+      retry: Some(RetryConfig { max_retries: Some(3), delay: Some(10), backoff_factor: Some(1.0), max_delay: Some(50), jitter: None, status_codes: None, methods: None }),
+      ..HttpConfig::default()
+    });
 
     // GET retries and succeeds on 3rd try
     let body = http.get(server.url_for("/flaky")).send().await.unwrap().text().await.unwrap();
@@ -297,18 +287,32 @@ mod headers_and_redirects {
   use std::sync::Arc;
   use std::sync::atomic::{AtomicUsize, Ordering};
 
-  use cordis_core::Context;
-  use cordis_http::{HeaderPatch, Http, HttpConfig, HttpErrorCode, HttpFetchEvent, HttpHeaders, RedirectMode, RequestConfig, from_postcard_bytes, merge_headers, to_postcard_bytes};
+  use cordis_http::{HeaderPatch, HttpConfig, HttpErrorCode, HttpFetchEvent, HttpHeaders, RedirectMode, RequestConfig, from_postcard_bytes, merge_headers, to_postcard_bytes};
   use tokio::io::AsyncWriteExt;
   use tokio::sync::mpsc;
 
-  use crate::common::{read_http_request_head, spawn_http_server, spawn_raw_server, tls_cache_read_guard};
+  use crate::common::{TestServer, http_client, http_default, http_with_base, read_http_request_head, spawn_http_server, spawn_raw_server, tls_cache_read_guard};
 
   fn extract_host_header(raw_head: &str) -> Option<String> {
     raw_head.split("\r\n").skip(1).find_map(|line| {
       let (name, value) = line.split_once(':')?;
       if name.eq_ignore_ascii_case("host") { Some(value.trim().to_owned()) } else { None }
     })
+  }
+
+  async fn spawn_host_capture_server(resp_fn: impl Fn(&str) -> String + Send + Sync + 'static) -> (TestServer, mpsc::UnboundedReceiver<Option<String>>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let resp_fn = Arc::new(resp_fn);
+    let srv = spawn_raw_server(move |mut sock| {
+      let (tx, resp_fn) = (tx.clone(), Arc::clone(&resp_fn));
+      async move {
+        let Some(head) = read_http_request_head(&mut sock).await else { return };
+        let _ = tx.send(extract_host_header(&head));
+        let _ = sock.write_all(resp_fn(&head).as_bytes()).await;
+      }
+    })
+    .await;
+    (srv, rx)
   }
 
   #[tokio::test]
@@ -361,8 +365,7 @@ mod headers_and_redirects {
     })
     .await;
 
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+    let (ctx, http) = http_default();
     let cfg = RequestConfig::new().append_header("cookie", "k1=v1").append_header("cookie", "k2=v2").append_header("x-multi", "one").append_header("x-multi", "two");
     let resp = http.request(&server.url_for("/multi"), cfg).await.unwrap();
 
@@ -381,8 +384,7 @@ mod headers_and_redirects {
   #[tokio::test]
   async fn direct_fetch_rejects_invalid_headers_with_config_error() {
     let _tls_guard = tls_cache_read_guard().await;
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+    let (ctx, http) = http_default();
 
     // Direct fetch: invalid header name
     let bad_name_err = http.request("http://127.0.0.1:1/test", RequestConfig::new().header("X-Bad Name", "ok")).await.unwrap_err();
@@ -407,8 +409,7 @@ mod headers_and_redirects {
     })
     .await;
 
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig { keep_alive: Some(false), ..HttpConfig::default() }).unwrap();
+    let (ctx, http) = http_client(HttpConfig { keep_alive: Some(false), ..HttpConfig::default() });
 
     let echoed1 = http.get(server.url_for("/close-default")).send().await.unwrap().text().await.unwrap();
     assert!(echoed1.to_ascii_lowercase().contains("connection: close"), "expected Connection: close when keep_alive=Some(false), got:\n{echoed1}");
@@ -434,8 +435,7 @@ mod headers_and_redirects {
     })
     .await;
 
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig { base_url: Some(server.url()), ..HttpConfig::default() }).unwrap();
+    let (_ctx, http) = http_with_base(server.url());
 
     // 2xx succeeds and returns headers.
     let ok_headers = http.head("/ok").send_decoded().await.unwrap().into_headers().unwrap();
@@ -462,87 +462,34 @@ mod headers_and_redirects {
   #[tokio::test]
   async fn cross_origin_redirect_strips_caller_host_on_direct_path() {
     let _tls_guard = tls_cache_read_guard().await;
-    let (target_tx, mut target_rx) = mpsc::unbounded_channel();
-    let target_server = spawn_raw_server(move |mut sock| {
-      let tx = target_tx.clone();
-      async move {
-        let Some(head) = read_http_request_head(&mut sock).await else {
-          return;
-        };
-        let _ = tx.send(extract_host_header(&head));
-        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", head.len(), head);
-        let _ = sock.write_all(resp.as_bytes()).await;
-      }
-    })
-    .await;
+    let (target_server, mut target_rx) =
+      spawn_host_capture_server(|head| format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{head}", head.len())).await;
     let target_port = target_server.port();
     let target_host = format!("127.0.0.1:{target_port}");
+    let (origin_server, mut origin_rx) =
+      spawn_host_capture_server(move |_| format!("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")).await;
 
-    let (origin_tx, mut origin_rx) = mpsc::unbounded_channel();
-    let origin_server = spawn_raw_server(move |mut sock| {
-      let tx = origin_tx.clone();
-      async move {
-        let Some(head) = read_http_request_head(&mut sock).await else {
-          return;
-        };
-        let _ = tx.send(extract_host_header(&head));
-        let resp = format!("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-        let _ = sock.write_all(resp.as_bytes()).await;
-      }
-    })
-    .await;
-
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
-
-    // Mixed-case Host header name is normalized and stripped on cross-origin redirect.
+    let (ctx, http) = http_default();
     let resp = http.request(&origin_server.url_for("/start"), RequestConfig::new().header("HoSt", "spoofed.direct.test")).await.unwrap();
     assert_eq!(resp.status, 200);
     let _ = resp.text().await.unwrap();
 
     assert_eq!(origin_rx.recv().await.unwrap().as_deref(), Some("spoofed.direct.test"));
     assert_eq!(target_rx.recv().await.unwrap().as_deref(), Some(target_host.as_str()));
-
     ctx.fiber().dispose().await.unwrap();
   }
 
   #[tokio::test]
   async fn cross_origin_redirect_strips_caller_host_on_cascade_path() {
     let _tls_guard = tls_cache_read_guard().await;
-    let (target_tx, mut target_rx) = mpsc::unbounded_channel();
-    let target_server = spawn_raw_server(move |mut sock| {
-      let tx = target_tx.clone();
-      async move {
-        let Some(head) = read_http_request_head(&mut sock).await else {
-          return;
-        };
-        let _ = tx.send(extract_host_header(&head));
-        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", head.len(), head);
-        let _ = sock.write_all(resp.as_bytes()).await;
-      }
-    })
-    .await;
+    let (target_server, mut target_rx) =
+      spawn_host_capture_server(|head| format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{head}", head.len())).await;
     let target_port = target_server.port();
     let target_host = format!("127.0.0.1:{target_port}");
+    let (origin_server, mut origin_rx) =
+      spawn_host_capture_server(move |_| format!("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/cascade-final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")).await;
 
-    let (origin_tx, mut origin_rx) = mpsc::unbounded_channel();
-    let origin_server = spawn_raw_server(move |mut sock| {
-      let tx = origin_tx.clone();
-      async move {
-        let Some(head) = read_http_request_head(&mut sock).await else {
-          return;
-        };
-        let _ = tx.send(extract_host_header(&head));
-        let resp = format!("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/cascade-final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-        let _ = sock.write_all(resp.as_bytes()).await;
-      }
-    })
-    .await;
-
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
-
-    // Register a passthrough `HttpFetchEvent` listener so the request enters the cascade loop.
+    let (ctx, http) = http_default();
     let cascade_hits = Arc::new(AtomicUsize::new(0));
     let cascade_hits_clone = Arc::clone(&cascade_hits);
     let _hook = ctx
@@ -566,104 +513,52 @@ mod headers_and_redirects {
     assert_eq!(cascade_hits.load(Ordering::SeqCst), 1);
     assert_eq!(origin_rx.recv().await.unwrap().as_deref(), Some("spoofed.cascade.test"));
     assert_eq!(target_rx.recv().await.unwrap().as_deref(), Some(target_host.as_str()));
-
     ctx.fiber().dispose().await.unwrap();
   }
 
   #[tokio::test]
   async fn multi_hop_cross_origin_redirect_chain_does_not_reintroduce_original_host() {
     let _tls_guard = tls_cache_read_guard().await;
-    let (hop3_tx, mut hop3_rx) = mpsc::unbounded_channel();
-    let hop3_server = spawn_raw_server(move |mut sock| {
-      let tx = hop3_tx.clone();
-      async move {
-        let Some(head) = read_http_request_head(&mut sock).await else {
-          return;
-        };
-        let _ = tx.send(extract_host_header(&head));
-        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
-      }
-    })
-    .await;
+    let (hop3_server, mut hop3_rx) = spawn_host_capture_server(|_| "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".into()).await;
     let hop3_port = hop3_server.port();
-    let hop3_host = format!("127.0.0.1:{hop3_port}");
-
-    let (hop2_tx, mut hop2_rx) = mpsc::unbounded_channel();
-    let hop2_server = spawn_raw_server(move |mut sock| {
-      let tx = hop2_tx.clone();
-      async move {
-        let Some(head) = read_http_request_head(&mut sock).await else {
-          return;
-        };
-        let _ = tx.send(extract_host_header(&head));
-        let resp = format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{hop3_port}/hop3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-        let _ = sock.write_all(resp.as_bytes()).await;
-      }
-    })
-    .await;
+    let (hop2_server, mut hop2_rx) =
+      spawn_host_capture_server(move |_| format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{hop3_port}/hop3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")).await;
     let hop2_port = hop2_server.port();
-    let hop2_host = format!("127.0.0.1:{hop2_port}");
+    let (hop1_server, mut hop1_rx) =
+      spawn_host_capture_server(move |_| format!("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{hop2_port}/hop2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")).await;
 
-    let (hop1_tx, mut hop1_rx) = mpsc::unbounded_channel();
-    let hop1_server = spawn_raw_server(move |mut sock| {
-      let tx = hop1_tx.clone();
-      async move {
-        let Some(head) = read_http_request_head(&mut sock).await else {
-          return;
-        };
-        let _ = tx.send(extract_host_header(&head));
-        let resp = format!("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{hop2_port}/hop2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-        let _ = sock.write_all(resp.as_bytes()).await;
-      }
-    })
-    .await;
-
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
-
+    let (ctx, http) = http_default();
     let resp = http.request(&hop1_server.url_for("/hop1"), RequestConfig::new().header("hOsT", "initial.multihop.test")).await.unwrap();
     assert_eq!(resp.status, 200);
     assert_eq!(resp.text().await.unwrap(), "ok");
 
     assert_eq!(hop1_rx.recv().await.unwrap().as_deref(), Some("initial.multihop.test"));
-    assert_eq!(hop2_rx.recv().await.unwrap().as_deref(), Some(hop2_host.as_str()));
-    assert_eq!(hop3_rx.recv().await.unwrap().as_deref(), Some(hop3_host.as_str()));
-
+    assert_eq!(hop2_rx.recv().await.unwrap().as_deref(), Some(format!("127.0.0.1:{hop2_port}").as_str()));
+    assert_eq!(hop3_rx.recv().await.unwrap().as_deref(), Some(format!("127.0.0.1:{hop3_port}").as_str()));
     ctx.fiber().dispose().await.unwrap();
   }
 
   #[tokio::test]
   async fn same_origin_redirect_and_manual_mode_preserve_caller_host() {
     let _tls_guard = tls_cache_read_guard().await;
-    let (host_tx, mut host_rx) = mpsc::unbounded_channel();
-    let server = spawn_raw_server(move |mut sock| {
-      let tx = host_tx.clone();
-      async move {
-        let Some(head) = read_http_request_head(&mut sock).await else {
-          return;
-        };
-        let _ = tx.send(extract_host_header(&head));
-        let resp = if head.starts_with("GET /start ") {
-          "HTTP/1.1 302 Found\r\nLocation: /dest\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        } else if head.starts_with("GET /dest ") {
-          "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone"
-        } else {
-          "HTTP/1.1 302 Found\r\nLocation: http://other.example.test/elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        };
-        let _ = sock.write_all(resp.as_bytes()).await;
+    let (server, mut host_rx) = spawn_host_capture_server(|head| {
+      if head.starts_with("GET /start ") {
+        "HTTP/1.1 302 Found\r\nLocation: /dest\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+      } else if head.starts_with("GET /dest ") {
+        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone"
+      } else {
+        "HTTP/1.1 302 Found\r\nLocation: http://other.example.test/elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
       }
+      .into()
     })
     .await;
 
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+    let (ctx, http) = http_default();
 
-    // Same-origin redirect preserves caller-supplied Host on both hops.
     let resp = http.request(&server.url_for("/start"), RequestConfig::new().header("Host", "vhost.same-origin.test")).await.unwrap();
     assert_eq!(resp.status, 200);
     assert_eq!(resp.text().await.unwrap(), "done");
 
-    // RedirectMode::Manual preserves caller-supplied Host and returns the 302 directly.
     let manual_resp = http.request(&server.url_for("/manual"), RequestConfig::new().header("Host", "vhost.manual.test").redirect(RedirectMode::Manual)).await.unwrap();
     assert_eq!(manual_resp.status, 302);
     manual_resp.cancel();
@@ -671,7 +566,6 @@ mod headers_and_redirects {
     assert_eq!(host_rx.recv().await.unwrap().as_deref(), Some("vhost.same-origin.test"));
     assert_eq!(host_rx.recv().await.unwrap().as_deref(), Some("vhost.same-origin.test"));
     assert_eq!(host_rx.recv().await.unwrap().as_deref(), Some("vhost.manual.test"));
-
     ctx.fiber().dispose().await.unwrap();
   }
 }
@@ -1218,14 +1112,29 @@ mod delta_config_compile {
     use std::sync::Arc;
 
     use cordis_core::{Context, EventOptions};
-    use cordis_fs::Fs;
-    use cordis_http::{
-      HeaderPatch, Http, HttpConfig, HttpErrorCode, HttpFetchEvent, HttpTlsConfig, NtexHttpTransport, NtexTransportConfig, RequestConfig, cached_http_rustls_client_config, validated_tls_cache_builds,
-      validated_tls_cache_hits,
-    };
+    use cordis_http::{HeaderPatch, HttpConfig, HttpErrorCode, HttpFetchEvent, HttpTlsConfig, RequestConfig, cached_http_rustls_client_config, validated_tls_cache_builds, validated_tls_cache_hits};
 
-    use crate::common::tls_cache_write_guard;
+    use crate::common::{single_worker_http, tls_cache_write_guard};
     use crate::tls_and_h2::propagation_server::{ServerKexMode, mtls_config_a, mtls_config_b, spawn_tls_server};
+
+    fn attach_tls_swap_hook(ctx: &Context, tls: HttpTlsConfig) -> cordis_core::Disposable {
+      let replacement = Arc::new(tls);
+      ctx
+        .events()
+        .on_cascade_async::<HttpFetchEvent, _>(
+          move |payload, next| {
+            let replacement = Arc::clone(&replacement);
+            Box::pin(async move {
+              if let Ok(mut guard) = payload.init.lock() {
+                guard.tls = Some(replacement);
+              }
+              next().await
+            })
+          },
+          EventOptions::prepend(),
+        )
+        .unwrap()
+    }
 
     #[tokio::test]
     async fn overridden_requests_inheriting_custom_tls_trigger_zero_tls_cache_hits() {
@@ -1234,43 +1143,21 @@ mod delta_config_compile {
       let url = format!("https://localhost:{}/delta-tls", server.port());
 
       let unique_tls = mtls_config_a().with_session_cache_capacity(811);
-      let ctx = Context::new();
-      let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
-      let base_cfg = HttpConfig { headers: HeaderPatch::new().set("x-base", "base-val"), tls: Some(unique_tls.clone()), ..HttpConfig::default() };
-      let http = Http::register_with(&ctx, base_cfg, Arc::new(Fs::new()), Arc::clone(&transport) as Arc<dyn cordis_http::HttpTransport>).unwrap();
+      let (ctx, http) = single_worker_http(HttpConfig { headers: HeaderPatch::new().set("x-base", "base-val"), tls: Some(unique_tls.clone()), ..HttpConfig::default() });
+      let (hits_before, builds_before) = (validated_tls_cache_hits(), validated_tls_cache_builds());
 
-      // Baseline request with no overrides: 0 new TLS cache hits/builds after client registration.
-      let hits_before = validated_tls_cache_hits();
-      let builds_before = validated_tls_cache_builds();
-
-      let resp_base = http.request(&url, RequestConfig::new()).await.expect("baseline custom-TLS request must succeed");
-      assert_eq!(resp_base.status, 200);
-      assert!(resp_base.text().await.unwrap().contains("client=client-a"));
-      assert_eq!(validated_tls_cache_hits(), hits_before, "baseline request must not lock validated_tls_cache");
-      assert_eq!(validated_tls_cache_builds(), builds_before, "baseline request must not rebuild TLS config");
-
-      // Per-request header override inheriting custom TLS: 0 new TLS cache hits/builds.
-      let resp_hdr = http.request(&url, RequestConfig::new().header("x-request-id", "req-1")).await.expect("header-overridden custom-TLS request must succeed");
-      assert_eq!(resp_hdr.status, 200);
-      assert!(resp_hdr.text().await.unwrap().contains("client=client-a"));
-      assert_eq!(validated_tls_cache_hits(), hits_before, "header override must not lock validated_tls_cache");
-      assert_eq!(validated_tls_cache_builds(), builds_before, "header override must not rebuild TLS config");
-
-      // Per-request timeout override inheriting custom TLS: 0 new TLS cache hits/builds.
-      let resp_timeout = http.request(&url, RequestConfig::new().timeout(5_000)).await.expect("timeout-overridden custom-TLS request must succeed");
-      assert_eq!(resp_timeout.status, 200);
-      assert!(resp_timeout.text().await.unwrap().contains("client=client-a"));
-      assert_eq!(validated_tls_cache_hits(), hits_before, "timeout override must not lock validated_tls_cache");
-      assert_eq!(validated_tls_cache_builds(), builds_before, "timeout override must not rebuild TLS config");
-
-      // Per-request TLS override with identical digest: 0 new TLS cache hits/builds.
-      let same_tls_req = RequestConfig { config: HttpConfig::default().with_tls(unique_tls), ..RequestConfig::new() };
-      let resp_same_tls = http.request(&url, same_tls_req).await.expect("same-digest TLS override must succeed");
-      assert_eq!(resp_same_tls.status, 200);
-      assert!(resp_same_tls.text().await.unwrap().contains("client=client-a"));
-      assert_eq!(validated_tls_cache_hits(), hits_before, "same-digest TLS override must reuse pre-resolved handle");
-      assert_eq!(validated_tls_cache_builds(), builds_before, "same-digest TLS override must not rebuild TLS config");
-
+      for cfg in [
+        RequestConfig::new(),
+        RequestConfig::new().header("x-request-id", "req-1"),
+        RequestConfig::new().timeout(5_000),
+        RequestConfig { config: HttpConfig::default().with_tls(unique_tls), ..RequestConfig::new() },
+      ] {
+        let resp = http.request(&url, cfg).await.expect("custom-TLS request must succeed");
+        assert_eq!(resp.status, 200);
+        assert!(resp.text().await.unwrap().contains("client=client-a"));
+        assert_eq!(validated_tls_cache_hits(), hits_before, "request must not lock validated_tls_cache");
+        assert_eq!(validated_tls_cache_builds(), builds_before, "request must not rebuild TLS config");
+      }
       ctx.fiber().dispose().await.unwrap();
     }
 
@@ -1282,62 +1169,22 @@ mod delta_config_compile {
 
       let tls_a = mtls_config_a().with_session_cache_capacity(812);
       let tls_b = mtls_config_b().with_session_cache_capacity(813);
-      // Warm tls_b in the global cache so we can observe an exact cache hit on fallback.
       let _ = cached_http_rustls_client_config(&tls_b).unwrap();
 
-      let ctx = Context::new();
-      let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
-      let http = Http::register_with(&ctx, HttpConfig::default().with_tls(tls_a), Arc::new(Fs::new()), Arc::clone(&transport) as Arc<dyn cordis_http::HttpTransport>).unwrap();
-
-      // Without interceptor, server sees client-a.
+      let (ctx, http) = single_worker_http(HttpConfig::default().with_tls(tls_a));
       let before = http.request(&url, RequestConfig::new().header("x-phase", "before")).await.unwrap().text().await.unwrap();
       assert!(before.contains("client=client-a"), "expected client-a before interceptor, got: {before}");
 
-      // Attach HttpFetchEvent interceptor that replaces init.tls with tls_b.
-      let tls_b_for_hook = Arc::new(tls_b);
-      let hook = ctx
-        .events()
-        .on_cascade_async::<HttpFetchEvent, _>(
-          move |payload, next| {
-            let replacement = Arc::clone(&tls_b_for_hook);
-            Box::pin(async move {
-              if let Ok(mut guard) = payload.init.lock() {
-                guard.tls = Some(replacement);
-              }
-              next().await
-            })
-          },
-          EventOptions::prepend(),
-        )
-        .unwrap();
-
+      let hook = attach_tls_swap_hook(&ctx, tls_b);
       let hits_before_swap = validated_tls_cache_hits();
       let after = http.request(&url, RequestConfig::new().header("x-phase", "after")).await.unwrap().text().await.unwrap();
       assert!(after.contains("client=client-b"), "interceptor-swapped init.tls must present client-b, got: {after}");
       assert!(validated_tls_cache_hits() > hits_before_swap, "replacing init.tls with a different digest must fall back to cached_http_rustls_client_config");
 
-      // Also verify replacing init.tls with an invalid HttpTlsConfig fails closed instead of using stale tls_a.
       hook.dispose().await.unwrap();
-      let bad_tls = Arc::new(HttpTlsConfig::new().with_custom_ca_pem(b"not-valid-pem".to_vec()));
-      let _bad_hook = ctx
-        .events()
-        .on_cascade_async::<HttpFetchEvent, _>(
-          move |payload, next| {
-            let bad = Arc::clone(&bad_tls);
-            Box::pin(async move {
-              if let Ok(mut guard) = payload.init.lock() {
-                guard.tls = Some(bad);
-              }
-              next().await
-            })
-          },
-          EventOptions::prepend(),
-        )
-        .unwrap();
-
+      let _bad_hook = attach_tls_swap_hook(&ctx, HttpTlsConfig::new().with_custom_ca_pem(b"not-valid-pem".to_vec()));
       let err = http.request(&url, RequestConfig::new()).await.expect_err("invalid interceptor-swapped init.tls must fail closed");
       assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
-
       ctx.fiber().dispose().await.unwrap();
     }
   }

@@ -6,27 +6,32 @@ use std::time::Duration;
 use cordis_core::Context;
 use cordis_fs::{Fs, FsProvider, LocalFs};
 use cordis_http::{
-  DnsCacheConfig, FetchInit, Http, HttpConfig, HttpErrorCode, HttpHeaders, HttpTransport, NtexHttpTransport, NtexTransportConfig, RedirectMode, RequestBody, RequestConfig, SSRF_BLOCKED_PREFIX,
-  SsrfDnsCache, SsrfError, handle_data_url, handle_file_url,
+  DnsCacheConfig, FetchInit, Http, HttpConfig, HttpErrorCode, HttpTransport, NtexHttpTransport, NtexTransportConfig, RedirectMode, RequestConfig, SSRF_BLOCKED_PREFIX, SsrfDnsCache, SsrfError,
+  handle_data_url, handle_file_url,
 };
 use url::Url;
 
-use crate::common::{TempDirGuard, spawn_http_server, spawn_keep_alive_server};
+use crate::common::{TempDirGuard, assert_ssrf_blocked, make_fetch_init, spawn_http_server, spawn_keep_alive_server, tls_cache_read_guard};
 
-#[allow(clippy::field_reassign_with_default)]
 fn direct_fetch_init(pinned_addrs: Option<Vec<SocketAddr>>, block_private_ips: bool, allow_loopback: bool, keep_alive: Option<bool>) -> FetchInit {
-  let mut init = FetchInit::default();
-  init.method = "GET".to_owned();
-  init.headers = HttpHeaders::new();
-  init.body = RequestBody::Empty;
-  init.keep_alive = keep_alive;
-  init.redirect = RedirectMode::Manual;
-  init.connect_timeout = Some(2_000);
-  init.headers_timeout = Some(2_000);
-  init.pinned_addrs = pinned_addrs;
-  init.block_private_ips = block_private_ips;
-  init.allow_loopback = allow_loopback;
-  init
+  make_fetch_init(|init| {
+    init.method = "GET".to_owned();
+    init.keep_alive = keep_alive;
+    init.redirect = RedirectMode::Manual;
+    init.connect_timeout = Some(2_000);
+    init.headers_timeout = Some(2_000);
+    init.pinned_addrs = pinned_addrs;
+    init.block_private_ips = block_private_ips;
+    init.allow_loopback = allow_loopback;
+  })
+}
+
+fn single_worker_transport() -> NtexHttpTransport {
+  NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap()
+}
+
+async fn fetch_text(transport: &NtexHttpTransport, url: Url, init: FetchInit) -> String {
+  transport.fetch(url, init).await.unwrap().text().await.unwrap()
 }
 
 fn write_canary_file(name: &str) -> (TempDirGuard, std::path::PathBuf, String) {
@@ -43,118 +48,91 @@ fn write_canary_file(name: &str) -> (TempDirGuard, std::path::PathBuf, String) {
 
 #[tokio::test]
 async fn pinned_direct_requests_reuse_keep_alive_connection() {
-  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let _tls_guard = tls_cache_read_guard().await;
   let srv = spawn_keep_alive_server("pooled-ok").await;
-  let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
+  let transport = single_worker_transport();
 
   for i in 0..20 {
     let host = if i % 2 == 0 { "Pinned.Cordis.Invalid" } else { "pinned.cordis.invalid" };
     let url = Url::parse(&format!("http://{host}:{}/req/{i}", srv.addr().port())).unwrap();
     let addrs = if i % 3 == 0 { vec![srv.addr(), srv.addr()] } else { vec![srv.addr()] };
-    let resp = transport.fetch(url, direct_fetch_init(Some(addrs), false, false, None)).await.expect("pinned direct request must succeed");
-    assert_eq!(resp.text().await.unwrap(), "pooled-ok");
+    assert_eq!(fetch_text(&transport, url, direct_fetch_init(Some(addrs), false, false, None)).await, "pooled-ok");
   }
 
   assert_eq!(srv.total_reqs.load(Ordering::SeqCst), 20);
   assert_eq!(srv.accepted_conns(), 1, "repeated pinned direct requests to the same host/port/IP set must reuse 1 keep-alive connection");
   assert_eq!(srv.close_headers_seen.load(Ordering::SeqCst), 0, "pooled pinned direct requests must not inject Connection: close by default");
-
   transport.close();
 }
 
 #[tokio::test]
 async fn pinned_direct_respects_explicit_keep_alive_false() {
-  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let _tls_guard = tls_cache_read_guard().await;
   let srv = spawn_keep_alive_server("close-ok").await;
-  let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
+  let transport = single_worker_transport();
   let url = Url::parse(&format!("http://close-test.cordis.invalid:{}/probe", srv.addr().port())).unwrap();
 
   for _ in 0..3 {
-    let resp = transport.fetch(url.clone(), direct_fetch_init(Some(vec![srv.addr()]), false, false, Some(false))).await.expect("pinned direct request with keep_alive=false must succeed");
-    assert_eq!(resp.text().await.unwrap(), "close-ok");
+    assert_eq!(fetch_text(&transport, url.clone(), direct_fetch_init(Some(vec![srv.addr()]), false, false, Some(false))).await, "close-ok");
   }
 
   assert_eq!(srv.total_reqs.load(Ordering::SeqCst), 3);
   assert_eq!(srv.close_headers_seen.load(Ordering::SeqCst), 3);
   assert_eq!(srv.accepted_conns(), 3);
-
   transport.close();
 }
 
 #[tokio::test]
 async fn pinned_direct_isolates_same_hostname_across_ip_sets_and_fails_closed() {
-  let _tls_guard = crate::common::tls_cache_read_guard().await;
-  let srv_a = spawn_keep_alive_server("server-a").await;
-  let srv_b = spawn_keep_alive_server("server-b").await;
-  let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
+  let _tls_guard = tls_cache_read_guard().await;
+  let (srv_a, srv_b) = (spawn_keep_alive_server("server-a").await, spawn_keep_alive_server("server-b").await);
+  let transport = single_worker_transport();
   let url = Url::parse(&format!("http://same-host.cordis.invalid:{}/probe", srv_a.addr().port())).unwrap();
 
   for _ in 0..3 {
-    let resp = transport.fetch(url.clone(), direct_fetch_init(Some(vec![srv_a.addr()]), false, false, None)).await.unwrap();
-    assert_eq!(resp.text().await.unwrap(), "server-a");
+    assert_eq!(fetch_text(&transport, url.clone(), direct_fetch_init(Some(vec![srv_a.addr()]), false, false, None)).await, "server-a");
   }
-
   for _ in 0..3 {
-    let resp = transport.fetch(url.clone(), direct_fetch_init(Some(vec![srv_b.addr()]), false, false, None)).await.unwrap();
-    assert_eq!(resp.text().await.unwrap(), "server-b");
+    assert_eq!(fetch_text(&transport, url.clone(), direct_fetch_init(Some(vec![srv_b.addr()]), false, false, None)).await, "server-b");
   }
+  assert_eq!(fetch_text(&transport, url.clone(), direct_fetch_init(Some(vec![srv_a.addr()]), false, false, None)).await, "server-a");
 
-  let resp = transport.fetch(url.clone(), direct_fetch_init(Some(vec![srv_a.addr()]), false, false, None)).await.unwrap();
-  assert_eq!(resp.text().await.unwrap(), "server-a");
-
-  assert_eq!(srv_a.accepted_conns(), 1);
-  assert_eq!(srv_a.total_reqs.load(Ordering::SeqCst), 4);
-  assert_eq!(srv_b.accepted_conns(), 3);
-  assert_eq!(srv_b.total_reqs.load(Ordering::SeqCst), 3);
+  assert_eq!((srv_a.accepted_conns(), srv_a.total_reqs.load(Ordering::SeqCst)), (1, 4));
+  assert_eq!((srv_b.accepted_conns(), srv_b.total_reqs.load(Ordering::SeqCst)), (3, 3));
 
   let empty_err = transport.fetch(url.clone(), direct_fetch_init(Some(Vec::new()), false, false, None)).await.expect_err("empty pinned_addrs must fail closed");
   assert_eq!(empty_err.code(), Some(HttpErrorCode::NetworkError));
 
-  let ssrf_err = transport.fetch(url.clone(), direct_fetch_init(Some(vec![srv_a.addr()]), true, false, None)).await.expect_err("private pinned_addrs with block_private_ips=true must fail closed");
-  assert_eq!(ssrf_err.code(), Some(HttpErrorCode::ConfigError));
-  assert!(ssrf_err.message().contains(SSRF_BLOCKED_PREFIX), "expected SSRF blocked message, got: {}", ssrf_err.message());
+  let ssrf_err = transport.fetch(url, direct_fetch_init(Some(vec![srv_a.addr()]), true, false, None)).await.expect_err("private pinned_addrs with block_private_ips=true must fail closed");
+  assert_ssrf_blocked(&ssrf_err);
   assert_eq!(srv_a.total_reqs.load(Ordering::SeqCst), 4, "blocked request must not dial or reuse server A's socket");
-
   transport.close();
 }
 
 #[tokio::test]
 async fn pinned_direct_shares_worker_client_without_evicting_at_small_pool_limit() {
-  let _tls_guard = crate::common::tls_cache_read_guard().await;
-  let srv_a = spawn_keep_alive_server("srv-a").await;
-  let srv_b = spawn_keep_alive_server("srv-b").await;
-  let srv_c = spawn_keep_alive_server("srv-c").await;
-
+  let _tls_guard = tls_cache_read_guard().await;
+  let (srv_a, srv_b, srv_c) = (spawn_keep_alive_server("srv-a").await, spawn_keep_alive_server("srv-b").await, spawn_keep_alive_server("srv-c").await);
   let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).pool_limit(2)).unwrap();
 
   let url_a = Url::parse(&format!("http://a.cordis.invalid:{}/", srv_a.addr().port())).unwrap();
   let url_b = Url::parse(&format!("http://b.cordis.invalid:{}/", srv_b.addr().port())).unwrap();
   let url_c = Url::parse(&format!("http://c.cordis.invalid:{}/", srv_c.addr().port())).unwrap();
 
-  let r_a = transport.fetch(url_a.clone(), direct_fetch_init(Some(vec![srv_a.addr()]), false, false, None)).await.unwrap();
-  assert_eq!(r_a.text().await.unwrap(), "srv-a");
-
-  let r_b = transport.fetch(url_b.clone(), direct_fetch_init(Some(vec![srv_b.addr()]), false, false, None)).await.unwrap();
-  assert_eq!(r_b.text().await.unwrap(), "srv-b");
-
-  let r_c = transport.fetch(url_c.clone(), direct_fetch_init(Some(vec![srv_c.addr()]), false, false, None)).await.unwrap();
-  assert_eq!(r_c.text().await.unwrap(), "srv-c");
-
-  let r_b2 = transport.fetch(url_b, direct_fetch_init(Some(vec![srv_b.addr()]), false, false, None)).await.unwrap();
-  assert_eq!(r_b2.text().await.unwrap(), "srv-b");
+  assert_eq!(fetch_text(&transport, url_a.clone(), direct_fetch_init(Some(vec![srv_a.addr()]), false, false, None)).await, "srv-a");
+  assert_eq!(fetch_text(&transport, url_b.clone(), direct_fetch_init(Some(vec![srv_b.addr()]), false, false, None)).await, "srv-b");
+  assert_eq!(fetch_text(&transport, url_c, direct_fetch_init(Some(vec![srv_c.addr()]), false, false, None)).await, "srv-c");
+  assert_eq!(fetch_text(&transport, url_b, direct_fetch_init(Some(vec![srv_b.addr()]), false, false, None)).await, "srv-b");
   assert_eq!(srv_b.accepted_conns(), 1);
-
-  let r_a2 = transport.fetch(url_a, direct_fetch_init(Some(vec![srv_a.addr()]), false, false, None)).await.unwrap();
-  assert_eq!(r_a2.text().await.unwrap(), "srv-a");
+  assert_eq!(fetch_text(&transport, url_a, direct_fetch_init(Some(vec![srv_a.addr()]), false, false, None)).await, "srv-a");
   assert_eq!(srv_a.accepted_conns(), 1, "pinned direct hosts share the worker direct client and must not be evicted by pool_limit");
-
   transport.close();
 }
 
 #[tokio::test]
 async fn pinned_direct_reuses_keep_alive_across_128_hosts_beyond_pool_limit() {
   let _fd_guard = crate::common::high_fd_test_guard().await;
-  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let _tls_guard = tls_cache_read_guard().await;
   let srv = spawn_keep_alive_server("pinned-128").await;
   let addr = srv.addr();
   let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).pool_limit(4)).unwrap();
@@ -162,55 +140,37 @@ async fn pinned_direct_reuses_keep_alive_across_128_hosts_beyond_pool_limit() {
   const HOST_COUNT: usize = 128;
   let urls: Vec<Url> = (0..HOST_COUNT).map(|i| Url::parse(&format!("http://pinned-{i}.cordis.invalid:{}/probe", addr.port())).unwrap()).collect();
 
-  for url in &urls {
-    let resp = transport.fetch(url.clone(), direct_fetch_init(Some(vec![addr]), false, false, Some(true))).await.unwrap();
-    assert_eq!(resp.text().await.unwrap(), "pinned-128");
+  for round in 1..=2 {
+    for url in &urls {
+      assert_eq!(fetch_text(&transport, url.clone(), direct_fetch_init(Some(vec![addr]), false, false, Some(true))).await, "pinned-128");
+    }
+    assert_eq!(srv.total_reqs.load(Ordering::SeqCst), HOST_COUNT * round);
+    assert_eq!(srv.accepted_conns(), HOST_COUNT, "all 128 pinned hosts must reuse keep-alive connections without LRU thrashing");
   }
-  assert_eq!(srv.total_reqs.load(Ordering::SeqCst), HOST_COUNT);
-  assert_eq!(srv.accepted_conns(), HOST_COUNT);
-
-  for url in &urls {
-    let resp = transport.fetch(url.clone(), direct_fetch_init(Some(vec![addr]), false, false, Some(true))).await.unwrap();
-    assert_eq!(resp.text().await.unwrap(), "pinned-128");
-  }
-  assert_eq!(srv.total_reqs.load(Ordering::SeqCst), HOST_COUNT * 2);
-  assert_eq!(srv.accepted_conns(), HOST_COUNT, "all 128 pinned hosts must reuse keep-alive connections without LRU thrashing");
-
   transport.close();
 }
 
 #[tokio::test]
 async fn keep_alive_false_reuses_no_keepalive_client_without_pooling_sockets() {
-  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let _tls_guard = tls_cache_read_guard().await;
   let srv = spawn_keep_alive_server("noka-ok").await;
   let addr = srv.addr();
-  let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
+  let transport = single_worker_transport();
   let direct_url = Url::parse(&format!("http://127.0.0.1:{}/direct", addr.port())).unwrap();
   let pinned_url = Url::parse(&format!("http://noka-pin.cordis.invalid:{}/pinned", addr.port())).unwrap();
 
-  // Warm keep-alive connection first.
-  let r0 = transport.fetch(direct_url.clone(), direct_fetch_init(None, false, false, Some(true))).await.unwrap();
-  assert_eq!(r0.text().await.unwrap(), "noka-ok");
+  assert_eq!(fetch_text(&transport, direct_url.clone(), direct_fetch_init(None, false, false, Some(true))).await, "noka-ok");
   assert_eq!(srv.accepted_conns(), 1);
 
-  // Repeated keep_alive=false direct and pinned requests must each open a fresh connection
-  // while reusing the cached no-keepalive worker client.
   for _ in 0..5 {
-    let r = transport.fetch(direct_url.clone(), direct_fetch_init(None, false, false, Some(false))).await.unwrap();
-    assert_eq!(r.text().await.unwrap(), "noka-ok");
-  }
-  for _ in 0..5 {
-    let r = transport.fetch(pinned_url.clone(), direct_fetch_init(Some(vec![addr]), false, false, Some(false))).await.unwrap();
-    assert_eq!(r.text().await.unwrap(), "noka-ok");
+    assert_eq!(fetch_text(&transport, direct_url.clone(), direct_fetch_init(None, false, false, Some(false))).await, "noka-ok");
+    assert_eq!(fetch_text(&transport, pinned_url.clone(), direct_fetch_init(Some(vec![addr]), false, false, Some(false))).await, "noka-ok");
   }
   assert_eq!(srv.close_headers_seen.load(Ordering::SeqCst), 10);
   assert_eq!(srv.accepted_conns(), 11);
 
-  // Follow-up keep_alive=true direct request must still reuse the original pooled connection.
-  let r_after = transport.fetch(direct_url, direct_fetch_init(None, false, false, Some(true))).await.unwrap();
-  assert_eq!(r_after.text().await.unwrap(), "noka-ok");
+  assert_eq!(fetch_text(&transport, direct_url, direct_fetch_init(None, false, false, Some(true))).await, "noka-ok");
   assert_eq!(srv.accepted_conns(), 11, "keep_alive=false traffic must not disturb keep-alive pool");
-
   transport.close();
 }
 
@@ -298,17 +258,11 @@ async fn ssrf_direct_uses_single_dns_lookup_and_fails_closed_without_validated_a
   assert_eq!(resp.text().await.unwrap(), "single-dns-ok");
   assert_eq!(resolve_calls.load(Ordering::SeqCst), 1, "unpinned SSRF direct request must resolve DNS exactly once via worker-local pin table");
 
-  // Empty DNS result with block_private_ips=true must fail closed with SSRF_BLOCKED_PREFIX.
   let empty_dns_url = Url::parse(&format!("http://empty-dns.cordis.test:{}/check", addr.port())).unwrap();
-  let empty_dns_err = transport.fetch(empty_dns_url, direct_fetch_init(None, true, true, None)).await.expect_err("empty DNS result must fail closed");
-  assert_eq!(empty_dns_err.code(), Some(HttpErrorCode::ConfigError));
-  assert!(empty_dns_err.message().starts_with(SSRF_BLOCKED_PREFIX), "unexpected error: {}", empty_dns_err.message());
+  assert_ssrf_blocked(&transport.fetch(empty_dns_url, direct_fetch_init(None, true, true, None)).await.expect_err("empty DNS result must fail closed"));
 
-  // Empty explicit pinned_addrs with block_private_ips=true must fail closed with SSRF_BLOCKED_PREFIX.
   let empty_pin_url = Url::parse(&format!("http://no-pin.cordis.test:{}/check", addr.port())).unwrap();
-  let empty_pin_err = transport.fetch(empty_pin_url, direct_fetch_init(Some(Vec::new()), true, true, None)).await.expect_err("empty pinned_addrs with block_private_ips=true must fail closed");
-  assert_eq!(empty_pin_err.code(), Some(HttpErrorCode::ConfigError));
-  assert!(empty_pin_err.message().starts_with(SSRF_BLOCKED_PREFIX), "unexpected error: {}", empty_pin_err.message());
+  assert_ssrf_blocked(&transport.fetch(empty_pin_url, direct_fetch_init(Some(Vec::new()), true, true, None)).await.expect_err("empty pinned_addrs with block_private_ips=true must fail closed"));
   assert_eq!(srv.total_reqs.load(Ordering::SeqCst), 1, "fail-closed SSRF requests must never dial the server");
 
   transport.close();
@@ -331,48 +285,35 @@ fn request_config_allow_loopback_defaults_false_and_builder_sets_true() {
 
 #[tokio::test]
 async fn direct_allow_loopback_permits_loopback_blocks_private_and_isolates_pools() {
-  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let _tls_guard = tls_cache_read_guard().await;
   let srv = spawn_keep_alive_server("ok").await;
   let addr = srv.addr();
-  let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
+  let transport = single_worker_transport();
   let loopback_url = Url::parse(&format!("http://127.0.0.1:{}/probe", addr.port())).unwrap();
   let pinned_url = Url::parse(&format!("http://loopback.cordis.invalid:{}/probe", addr.port())).unwrap();
 
-  let resp = transport.fetch(loopback_url.clone(), direct_fetch_init(None, true, true, Some(true))).await.expect("unpinned allow_loopback=true must permit 127.0.0.1");
-  assert_eq!(resp.text().await.unwrap(), "ok");
+  assert_eq!(fetch_text(&transport, loopback_url.clone(), direct_fetch_init(None, true, true, Some(true))).await, "ok");
+  assert_ssrf_blocked(&transport.fetch(loopback_url, direct_fetch_init(None, true, false, Some(true))).await.expect_err("strict unpinned must fail closed on 127.0.0.1"));
 
-  let strict_err = transport.fetch(loopback_url.clone(), direct_fetch_init(None, true, false, Some(true))).await.expect_err("strict unpinned request must fail closed on 127.0.0.1");
-  assert_eq!(strict_err.code(), Some(HttpErrorCode::ConfigError));
-  assert!(strict_err.message().contains(SSRF_BLOCKED_PREFIX));
-
-  let pinned_resp = transport.fetch(pinned_url.clone(), direct_fetch_init(Some(vec![addr]), true, true, Some(true))).await.expect("pinned allow_loopback=true must permit 127.0.0.1");
-  assert_eq!(pinned_resp.text().await.unwrap(), "ok");
-
-  let strict_pinned_err = transport.fetch(pinned_url.clone(), direct_fetch_init(Some(vec![addr]), true, false, Some(true))).await.expect_err("strict pinned request must fail closed on 127.0.0.1");
-  assert_eq!(strict_pinned_err.code(), Some(HttpErrorCode::ConfigError));
-  assert!(strict_pinned_err.message().contains(SSRF_BLOCKED_PREFIX));
+  assert_eq!(fetch_text(&transport, pinned_url.clone(), direct_fetch_init(Some(vec![addr]), true, true, Some(true))).await, "ok");
+  assert_ssrf_blocked(&transport.fetch(pinned_url.clone(), direct_fetch_init(Some(vec![addr]), true, false, Some(true))).await.expect_err("strict pinned must fail closed on 127.0.0.1"));
 
   for blocked_url in ["http://169.254.169.254/latest/meta-data/", "http://10.0.0.1/secret", "http://[::ffff:127.0.0.1]:80/secret", "http://[fec0::1]:80/secret"] {
-    let err = transport.fetch(Url::parse(blocked_url).unwrap(), direct_fetch_init(None, true, true, Some(true))).await.expect_err("non-native-loopback private target must fail closed");
-    assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
-    assert!(err.message().contains(SSRF_BLOCKED_PREFIX));
+    assert_ssrf_blocked(&transport.fetch(Url::parse(blocked_url).unwrap(), direct_fetch_init(None, true, true, Some(true))).await.expect_err("non-native-loopback private target must fail closed"));
   }
 
   let pinned_meta: SocketAddr = "169.254.169.254:80".parse().unwrap();
-  let pinned_meta_err =
-    transport.fetch(pinned_url, direct_fetch_init(Some(vec![pinned_meta]), true, true, Some(true))).await.expect_err("pinned metadata IP must fail closed even with allow_loopback=true");
-  assert_eq!(pinned_meta_err.code(), Some(HttpErrorCode::ConfigError));
-  assert!(pinned_meta_err.message().contains(SSRF_BLOCKED_PREFIX));
-
+  assert_ssrf_blocked(
+    &transport.fetch(pinned_url, direct_fetch_init(Some(vec![pinned_meta]), true, true, Some(true))).await.expect_err("pinned metadata IP must fail closed even with allow_loopback=true"),
+  );
   transport.close();
 }
 
 #[tokio::test]
 async fn block_private_ips_rejects_file_data_and_non_http_schemes() {
-  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let _tls_guard = tls_cache_read_guard().await;
   let (_tmp_dir, canary_path, canary_secret) = write_canary_file("canary.txt");
-  let file_url = format!("file://{}", canary_path.display());
-  let upper_file_url = format!("FILE://{}", canary_path.display());
+  let (file_url, upper_file_url) = (format!("file://{}", canary_path.display()), format!("FILE://{}", canary_path.display()));
 
   let (ctx, fs) = (Context::new(), Fs::new());
   let _mount = fs.mount("file://", Arc::new(LocalFs::new()) as Arc<dyn FsProvider>).unwrap();
@@ -380,38 +321,23 @@ async fn block_private_ips_rejects_file_data_and_non_http_schemes() {
 
   let http_default = Http::register(&ctx, HttpConfig::default()).unwrap();
   for url in [file_url.as_str(), upper_file_url.as_str(), "data:text/plain,hello", "ftp://example.com/resource.txt"] {
-    let err = http_default.get(url).block_private_ips(true).send().await.expect_err(&format!("expected SSRF rejection for {url}"));
-    assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
-    assert!(err.message().starts_with(SSRF_BLOCKED_PREFIX), "unexpected error for {url}: {}", err.message());
+    assert_ssrf_blocked(&http_default.get(url).block_private_ips(true).send().await.expect_err(&format!("expected SSRF rejection for {url}")));
   }
 
   let http_strict = http_default.extend(HttpConfig { block_private_ips: Some(true), ..HttpConfig::default() });
   for url in [file_url.as_str(), "data:text/plain;base64,SGVsbG8="] {
-    let err = http_strict.request(url, RequestConfig::new()).await.expect_err(&format!("expected config-level SSRF rejection for {url}"));
-    assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
-    assert!(err.message().starts_with(SSRF_BLOCKED_PREFIX));
+    assert_ssrf_blocked(&http_strict.request(url, RequestConfig::new()).await.expect_err(&format!("expected config-level SSRF rejection for {url}")));
   }
 
-  #[allow(clippy::field_reassign_with_default)]
-  let blocked_init = {
-    let mut init = FetchInit::default();
-    init.method = "GET".to_owned();
-    init.block_private_ips = true;
-    init
-  };
-  let direct_file_err = handle_file_url(&Url::parse(&file_url).unwrap(), &blocked_init, &fs).await.expect_err("direct handle_file_url must reject when block_private_ips=true");
-  assert_eq!(direct_file_err.code(), Some(HttpErrorCode::ConfigError));
-  assert!(direct_file_err.message().starts_with(SSRF_BLOCKED_PREFIX));
+  let blocked_init = make_fetch_init(|i| {
+    i.method = "GET".to_owned();
+    i.block_private_ips = true;
+  });
+  assert_ssrf_blocked(&handle_file_url(&Url::parse(&file_url).unwrap(), &blocked_init, &fs).await.expect_err("direct handle_file_url must reject when block_private_ips=true"));
+  assert_ssrf_blocked(&handle_data_url(&Url::parse("data:text/plain,secret").unwrap(), &blocked_init).expect_err("direct handle_data_url must reject when block_private_ips=true"));
 
-  let direct_data_err = handle_data_url(&Url::parse("data:text/plain,secret").unwrap(), &blocked_init).expect_err("direct handle_data_url must reject when block_private_ips=true");
-  assert_eq!(direct_data_err.code(), Some(HttpErrorCode::ConfigError));
-  assert!(direct_data_err.message().starts_with(SSRF_BLOCKED_PREFIX));
-
-  let file_body = http_default.get(&file_url).send().await.expect("file:// must succeed when block_private_ips=false").text().await.unwrap();
-  assert_eq!(file_body, canary_secret);
-
-  let data_body = http_default.get("data:text/plain,allowed").send().await.expect("data: must succeed when block_private_ips=false").text().await.unwrap();
-  assert_eq!(data_body, "allowed");
+  assert_eq!(http_default.get(&file_url).send().await.expect("file:// must succeed when block_private_ips=false").text().await.unwrap(), canary_secret);
+  assert_eq!(http_default.get("data:text/plain,allowed").send().await.expect("data: must succeed when block_private_ips=false").text().await.unwrap(), "allowed");
 }
 
 #[tokio::test]
@@ -504,43 +430,20 @@ async fn poll_until_pending<F: std::future::Future>(mut fut: std::pin::Pin<&mut 
   .await
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn ssrf_dns_cache_singleflight_coalesces_concurrent_cold_and_expired_misses() {
-  let resolve_calls = Arc::new(AtomicUsize::new(0));
-  let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
-  let (release_tx, release_rx) = mpsc::channel::<()>();
-  let release_rx = Arc::new(Mutex::new(release_rx));
-
-  let calls_r = Arc::clone(&resolve_calls);
-  let started_r = Mutex::new(Some(started_tx));
-  let release_r = Arc::clone(&release_rx);
-
-  let cache = SsrfDnsCache::with_config_and_resolver(DnsCacheConfig { capacity: 16, ttl: Duration::from_secs(60) }, move |host, _| {
-    assert_eq!(host, "singleflight.cordis.test");
-    calls_r.fetch_add(1, Ordering::SeqCst);
-    if let Some(tx) = started_r.lock().unwrap().take() {
-      let _ = tx.send(());
-    }
-    let _ = release_r.lock().unwrap().recv();
-    Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))])
-  });
-
-  const CALLERS: usize = 16;
-  let mut handles = Vec::with_capacity(CALLERS);
-  let leader_cache = cache.clone();
-  handles.push(tokio::spawn(async move { leader_cache.resolve_host_port_with_loopback("SingleFlight.Cordis.Test.", 8000, false).await }));
+async fn run_singleflight_burst(
+  cache: &SsrfDnsCache, hosts: impl Fn(usize) -> &'static str, base_port: u16, callers: usize, started_rx: tokio::sync::oneshot::Receiver<()>, release_tx: mpsc::Sender<()>, expected_ip: Ipv4Addr,
+) {
+  let mut handles = Vec::with_capacity(callers);
+  let (leader_cache, leader_host) = (cache.clone(), hosts(0));
+  handles.push(tokio::spawn(async move { leader_cache.resolve_host_port_with_loopback(leader_host, base_port, false).await }));
 
   tokio::time::timeout(Duration::from_secs(2), started_rx).await.expect("leader must enter resolver").expect("leader started channel closed");
 
   let (joined_tx, mut joined_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
-  for i in 1..CALLERS {
-    let c = cache.clone();
-    let tx = joined_tx.clone();
-    let host = if i % 2 == 0 { "SingleFlight.Cordis.Test." } else { "singleflight.cordis.test" };
-    let port = 8000 + i as u16;
+  for i in 1..callers {
+    let (c, tx, host, port) = (cache.clone(), joined_tx.clone(), hosts(i), base_port + i as u16);
     handles.push(tokio::spawn(async move {
-      let fut = c.resolve_host_port_with_loopback(host, port, false);
-      let mut fut = std::pin::pin!(fut);
+      let mut fut = std::pin::pin!(c.resolve_host_port_with_loopback(host, port, false));
       if let Some(res) = poll_until_pending(fut.as_mut()).await {
         let _ = tx.send(false);
         return res;
@@ -551,83 +454,62 @@ async fn ssrf_dns_cache_singleflight_coalesces_concurrent_cold_and_expired_misse
   }
   drop(joined_tx);
 
-  for _ in 1..CALLERS {
-    let suspended = tokio::time::timeout(Duration::from_secs(2), joined_rx.recv()).await.expect("follower must join singleflight").expect("follower arrival channel closed");
+  for _ in 1..callers {
+    let suspended = tokio::time::timeout(Duration::from_secs(2), joined_rx.recv()).await.expect("follower must join singleflight").expect("follower channel closed");
     assert!(suspended, "follower must suspend on in-flight singleflight lookup");
   }
   release_tx.send(()).unwrap();
 
   for (i, h) in handles.into_iter().enumerate() {
     let addrs = h.await.unwrap().expect("coalesced DNS lookup must succeed");
-    assert_eq!(addrs, vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 8000 + i as u16)]);
+    assert_eq!(addrs, vec![SocketAddr::new(IpAddr::V4(expected_ip), base_port + i as u16)]);
   }
-  assert_eq!(resolve_calls.load(Ordering::SeqCst), 1, "16 concurrent cold misses must coalesce into exactly 1 resolver invocation");
+}
 
-  let warm = cache.resolve_host_port_with_loopback("singleflight.cordis.test", 443, false).await.unwrap();
-  assert_eq!(warm, vec!["93.184.216.34:443".parse().unwrap()]);
+#[tokio::test(flavor = "current_thread")]
+async fn ssrf_dns_cache_singleflight_coalesces_concurrent_cold_and_expired_misses() {
+  let resolve_calls = Arc::new(AtomicUsize::new(0));
+  let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+  let (release_tx, release_rx) = mpsc::channel::<()>();
+  let (calls_r, started_r, release_r) = (Arc::clone(&resolve_calls), Mutex::new(Some(started_tx)), Arc::new(Mutex::new(release_rx)));
+  let cold_ip = Ipv4Addr::new(93, 184, 216, 34);
+
+  let cache = SsrfDnsCache::with_config_and_resolver(DnsCacheConfig { capacity: 16, ttl: Duration::from_secs(60) }, move |host, _| {
+    assert_eq!(host, "singleflight.cordis.test");
+    calls_r.fetch_add(1, Ordering::SeqCst);
+    if let Some(tx) = started_r.lock().unwrap().take() {
+      let _ = tx.send(());
+    }
+    let _ = release_r.lock().unwrap().recv();
+    Ok(vec![IpAddr::V4(cold_ip)])
+  });
+
+  run_singleflight_burst(&cache, |i| if i % 2 == 0 { "SingleFlight.Cordis.Test." } else { "singleflight.cordis.test" }, 8000, 16, started_rx, release_tx, cold_ip).await;
+  assert_eq!(resolve_calls.load(Ordering::SeqCst), 1, "16 concurrent cold misses must coalesce into exactly 1 resolver invocation");
+  assert_eq!(cache.resolve_host_port_with_loopback("singleflight.cordis.test", 443, false).await.unwrap(), vec!["93.184.216.34:443".parse().unwrap()]);
   assert_eq!(resolve_calls.load(Ordering::SeqCst), 1);
 
   let exp_calls = Arc::new(AtomicUsize::new(0));
   let (exp_started_tx, exp_started_rx) = tokio::sync::oneshot::channel::<()>();
   let (exp_release_tx, exp_release_rx) = mpsc::channel::<()>();
-  let exp_release_rx = Arc::new(Mutex::new(exp_release_rx));
-
-  let exp_calls_r = Arc::clone(&exp_calls);
-  let exp_started_r = Mutex::new(Some(exp_started_tx));
-  let exp_release_r = Arc::clone(&exp_release_rx);
+  let (exp_calls_r, exp_started_r, exp_release_r) = (Arc::clone(&exp_calls), Mutex::new(Some(exp_started_tx)), Arc::new(Mutex::new(exp_release_rx)));
+  let exp_ip = Ipv4Addr::new(93, 184, 216, 35);
 
   let exp_cache = SsrfDnsCache::with_config_and_resolver(DnsCacheConfig { capacity: 16, ttl: Duration::ZERO }, move |host, _| {
     assert_eq!(host, "expired.cordis.test");
-    let n = exp_calls_r.fetch_add(1, Ordering::SeqCst);
-    if n == 1 {
+    if exp_calls_r.fetch_add(1, Ordering::SeqCst) == 1 {
       if let Some(tx) = exp_started_r.lock().unwrap().take() {
         let _ = tx.send(());
       }
       let _ = exp_release_r.lock().unwrap().recv();
     }
-    Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 35))])
+    Ok(vec![IpAddr::V4(exp_ip)])
   });
 
-  let primed = exp_cache.resolve_host_port_with_loopback("expired.cordis.test", 80, false).await.unwrap();
-  assert_eq!(primed, vec!["93.184.216.35:80".parse().unwrap()]);
+  assert_eq!(exp_cache.resolve_host_port_with_loopback("expired.cordis.test", 80, false).await.unwrap(), vec!["93.184.216.35:80".parse().unwrap()]);
   assert_eq!(exp_calls.load(Ordering::SeqCst), 1);
 
-  const EXP_CALLERS: usize = 12;
-  let mut exp_handles = Vec::with_capacity(EXP_CALLERS);
-  let exp_leader_cache = exp_cache.clone();
-  exp_handles.push(tokio::spawn(async move { exp_leader_cache.resolve_host_port_with_loopback("expired.cordis.test", 9000, false).await }));
-
-  tokio::time::timeout(Duration::from_secs(2), exp_started_rx).await.expect("expired-miss leader must enter resolver").expect("expired-miss started channel closed");
-
-  let (exp_joined_tx, mut exp_joined_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
-  for i in 1..EXP_CALLERS {
-    let c = exp_cache.clone();
-    let tx = exp_joined_tx.clone();
-    let port = 9000 + i as u16;
-    exp_handles.push(tokio::spawn(async move {
-      let fut = c.resolve_host_port_with_loopback("expired.cordis.test", port, false);
-      let mut fut = std::pin::pin!(fut);
-      if let Some(res) = poll_until_pending(fut.as_mut()).await {
-        let _ = tx.send(false);
-        return res;
-      }
-      let _ = tx.send(true);
-      fut.await
-    }));
-  }
-  drop(exp_joined_tx);
-
-  for _ in 1..EXP_CALLERS {
-    let suspended =
-      tokio::time::timeout(Duration::from_secs(2), exp_joined_rx.recv()).await.expect("expired-miss follower must join singleflight").expect("expired-miss follower arrival channel closed");
-    assert!(suspended, "expired-miss follower must suspend on in-flight singleflight lookup");
-  }
-  exp_release_tx.send(()).unwrap();
-
-  for (i, h) in exp_handles.into_iter().enumerate() {
-    let addrs = h.await.unwrap().expect("coalesced expired lookup must succeed");
-    assert_eq!(addrs, vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 35)), 9000 + i as u16)]);
-  }
+  run_singleflight_burst(&exp_cache, |_| "expired.cordis.test", 9000, 12, exp_started_rx, exp_release_tx, exp_ip).await;
   assert_eq!(exp_calls.load(Ordering::SeqCst), 2, "12 concurrent expired misses must coalesce into 1 refresh lookup");
 }
 
@@ -718,20 +600,12 @@ async fn ssrf_dns_cache_two_phase_dns_rebinding_rejects_private_and_loopback_aft
   assert_eq!(cache.len(), 1);
   assert_eq!(resolve_calls.load(Ordering::SeqCst), 1);
 
-  phase.store(1, Ordering::SeqCst);
-  let err_lb = cache.resolve_url(&url).await.expect_err("phase 2 rebinding to 127.0.0.1 must be rejected");
-  assert_eq!(err_lb, SsrfError::BlockedIp { host: "rebind.cordis.test".to_owned(), ip: IpAddr::V4(Ipv4Addr::LOCALHOST) });
-  assert_eq!(resolve_calls.load(Ordering::SeqCst), 2);
-
-  phase.store(2, Ordering::SeqCst);
-  let err_meta = cache.resolve_url(&url).await.expect_err("phase 2 rebinding to metadata IP must be rejected");
-  assert_eq!(err_meta, SsrfError::BlockedIp { host: "rebind.cordis.test".to_owned(), ip: IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)) });
-  assert_eq!(resolve_calls.load(Ordering::SeqCst), 3);
-
-  phase.store(3, Ordering::SeqCst);
-  let err_priv = cache.resolve_url(&url).await.expect_err("phase 2 rebinding to 10.0.0.1 must be rejected");
-  assert_eq!(err_priv, SsrfError::BlockedIp { host: "rebind.cordis.test".to_owned(), ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)) });
-  assert_eq!(resolve_calls.load(Ordering::SeqCst), 4);
+  for (next_phase, ip) in [(1, Ipv4Addr::LOCALHOST), (2, Ipv4Addr::new(169, 254, 169, 254)), (3, Ipv4Addr::new(10, 0, 0, 1))] {
+    phase.store(next_phase, Ordering::SeqCst);
+    let err = cache.resolve_url(&url).await.expect_err("phase 2 rebinding must be rejected");
+    assert_eq!(err, SsrfError::BlockedIp { host: "rebind.cordis.test".to_owned(), ip: IpAddr::V4(ip) });
+    assert_eq!(resolve_calls.load(Ordering::SeqCst), next_phase + 1);
+  }
 }
 
 #[tokio::test]
@@ -764,8 +638,7 @@ async fn end_to_end_http_fetch_rejects_two_phase_dns_rebinding_to_local_listener
   phase.store(1, Ordering::SeqCst);
 
   let err = http.get(&target_url).block_private_ips(true).send().await.expect_err("phase 2 rebinding fetch to 127.0.0.1 must be blocked");
-  assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
-  assert!(err.message().starts_with(SSRF_BLOCKED_PREFIX), "expected SSRF blocked prefix, got: {}", err.message());
+  assert_ssrf_blocked(&err);
   assert_eq!(srv.accepted_conns(), 0, "local listener must receive zero connections when DNS rebinding is blocked");
 
   ctx.fiber().dispose().await.unwrap();
@@ -959,49 +832,32 @@ async fn allow_loopback_permits_loopback_hostnames_but_blocks_metadata_internal_
   // End-to-end transport check with block_private_ips=true and allow_loopback=true.
   let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).dns_cache(dns_cache)).unwrap();
   for blocked_url in ["http://metadata.google.internal/latest/meta-data/", "http://METADATA.GOOGLE.INTERNAL./", "http://foo.internal/secret", "http://printer.local/status"] {
-    let err = transport.fetch(Url::parse(blocked_url).unwrap(), direct_fetch_init(None, true, true, Some(true))).await.expect_err(&format!("expected SSRF rejection for {blocked_url}"));
-    assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
-    assert!(err.message().starts_with(SSRF_BLOCKED_PREFIX), "unexpected error for {blocked_url}: {}", err.message());
+    assert_ssrf_blocked(&transport.fetch(Url::parse(blocked_url).unwrap(), direct_fetch_init(None, true, true, Some(true))).await.expect_err(&format!("expected SSRF rejection for {blocked_url}")));
   }
   assert_eq!(resolve_calls.load(Ordering::SeqCst), 0, "end-to-end blocked metadata/internal/local requests must not invoke DNS");
-
   transport.close();
 }
 
 #[tokio::test]
 async fn unpinned_keep_alive_pool_isolated_from_pinned_addrs_http() {
-  let _tls_guard = crate::common::tls_cache_read_guard().await;
-  let srv_a = spawn_keep_alive_server("server-a").await;
-  let srv_b = spawn_keep_alive_server("server-b").await;
+  let _tls_guard = tls_cache_read_guard().await;
+  let (srv_a, srv_b) = (spawn_keep_alive_server("server-a").await, spawn_keep_alive_server("server-b").await);
   let url = Url::parse(&format!("http://127.0.0.1:{}/probe", srv_a.addr().port())).unwrap();
 
-  // Order 1: unpinned keep-alive request to server A, then pinned request for same URL to server B.
-  let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
-  let r1 = transport.fetch(url.clone(), direct_fetch_init(None, false, false, Some(true))).await.unwrap();
-  assert_eq!(r1.text().await.unwrap(), "server-a");
-  assert_eq!(srv_a.accepted_conns(), 1);
-  assert_eq!(srv_a.total_reqs.load(Ordering::SeqCst), 1);
+  let transport = single_worker_transport();
+  assert_eq!(fetch_text(&transport, url.clone(), direct_fetch_init(None, false, false, Some(true))).await, "server-a");
+  assert_eq!((srv_a.accepted_conns(), srv_a.total_reqs.load(Ordering::SeqCst)), (1, 1));
 
-  let r2 = transport.fetch(url.clone(), direct_fetch_init(Some(vec![srv_b.addr()]), false, false, Some(true))).await.unwrap();
-  assert_eq!(r2.text().await.unwrap(), "server-b", "pinned request must not reuse idle unpinned keep-alive socket to server A");
-  assert_eq!(srv_b.accepted_conns(), 1);
-  assert_eq!(srv_b.total_reqs.load(Ordering::SeqCst), 1);
-  assert_eq!(srv_a.total_reqs.load(Ordering::SeqCst), 1);
+  assert_eq!(fetch_text(&transport, url.clone(), direct_fetch_init(Some(vec![srv_b.addr()]), false, false, Some(true))).await, "server-b");
+  assert_eq!((srv_b.accepted_conns(), srv_b.total_reqs.load(Ordering::SeqCst), srv_a.total_reqs.load(Ordering::SeqCst)), (1, 1, 1));
 
-  // Follow-up unpinned request still reuses server A's keep-alive connection.
-  let r3 = transport.fetch(url.clone(), direct_fetch_init(None, false, false, Some(true))).await.unwrap();
-  assert_eq!(r3.text().await.unwrap(), "server-a");
-  assert_eq!(srv_a.accepted_conns(), 1, "unpinned keep-alive requests must continue sharing their socket");
-  assert_eq!(srv_a.total_reqs.load(Ordering::SeqCst), 2);
+  assert_eq!(fetch_text(&transport, url.clone(), direct_fetch_init(None, false, false, Some(true))).await, "server-a");
+  assert_eq!((srv_a.accepted_conns(), srv_a.total_reqs.load(Ordering::SeqCst)), (1, 2));
   transport.close();
 
-  // Order 2 (reverse): pinned keep-alive request to server B first, then unpinned request to server A.
-  let transport2 = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
-  let r_pin = transport2.fetch(url.clone(), direct_fetch_init(Some(vec![srv_b.addr()]), false, false, Some(true))).await.unwrap();
-  assert_eq!(r_pin.text().await.unwrap(), "server-b");
-
-  let r_unpin = transport2.fetch(url, direct_fetch_init(None, false, false, Some(true))).await.unwrap();
-  assert_eq!(r_unpin.text().await.unwrap(), "server-a", "unpinned request must not reuse idle pinned keep-alive socket to server B");
+  let transport2 = single_worker_transport();
+  assert_eq!(fetch_text(&transport2, url.clone(), direct_fetch_init(Some(vec![srv_b.addr()]), false, false, Some(true))).await, "server-b");
+  assert_eq!(fetch_text(&transport2, url, direct_fetch_init(None, false, false, Some(true))).await, "server-a");
   transport2.close();
 }
 
@@ -1014,19 +870,13 @@ async fn unpinned_keep_alive_pool_isolated_from_pinned_addrs_tls() {
 
   use crate::common::tls_pki::{TEST_CA_CERT_PEM, build_default_tls_server_config, spawn_tls_raw_server};
 
-  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let _tls_guard = tls_cache_read_guard().await;
   let spawn_tls_ka = |tag: &'static str| async move {
     spawn_tls_raw_server(build_default_tls_server_config(), move |stream| {
       let mut buf = [0u8; 4096];
-      loop {
-        let n = match stream.read(&mut buf) {
-          Ok(0) | Err(_) => break,
-          Ok(n) => n,
-        };
-        let req = String::from_utf8_lossy(&buf[..n]);
-        let wants_close = req.lines().any(|line| line.split_once(':').is_some_and(|(k, v)| k.eq_ignore_ascii_case("connection") && v.trim().eq_ignore_ascii_case("close")));
-        let conn_hdr = if wants_close { "close" } else { "keep-alive" };
-        let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n{tag}", tag.len());
+      while let Ok(n @ 1..) = stream.read(&mut buf) {
+        let wants_close = String::from_utf8_lossy(&buf[..n]).lines().any(|l| l.split_once(':').is_some_and(|(k, v)| k.eq_ignore_ascii_case("connection") && v.trim().eq_ignore_ascii_case("close")));
+        let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n{tag}", tag.len(), if wants_close { "close" } else { "keep-alive" });
         if stream.write_all(resp.as_bytes()).is_err() || stream.flush().is_err() || wants_close {
           break;
         }
@@ -1035,31 +885,23 @@ async fn unpinned_keep_alive_pool_isolated_from_pinned_addrs_tls() {
     .await
   };
 
-  let srv_a = spawn_tls_ka("tls-server-a").await;
-  let srv_b = spawn_tls_ka("tls-server-b").await;
+  let (srv_a, srv_b) = (spawn_tls_ka("tls-server-a").await, spawn_tls_ka("tls-server-b").await);
   let url = Url::parse(&format!("https://127.0.0.1:{}/probe", srv_a.port())).unwrap();
   let tls = HttpTlsConfig::new().with_webpki_roots(false).with_custom_ca_pem(TEST_CA_CERT_PEM.as_bytes());
 
-  // 1. Default transport TLS pool (`direct[0]`): unpinned -> pinned -> unpinned.
   let transport_default = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).tls(tls.clone())).unwrap();
-  let d1 = transport_default.fetch(url.clone(), direct_fetch_init(None, false, false, Some(true))).await.unwrap();
-  assert_eq!(d1.text().await.unwrap(), "tls-server-a");
-  let d2 = transport_default.fetch(url.clone(), direct_fetch_init(Some(vec![srv_b.addr()]), false, false, Some(true))).await.unwrap();
-  assert_eq!(d2.text().await.unwrap(), "tls-server-b", "pinned TLS request must not reuse idle unpinned keep-alive socket");
-  let d3 = transport_default.fetch(url.clone(), direct_fetch_init(None, false, false, Some(true))).await.unwrap();
-  assert_eq!(d3.text().await.unwrap(), "tls-server-a");
+  assert_eq!(fetch_text(&transport_default, url.clone(), direct_fetch_init(None, false, false, Some(true))).await, "tls-server-a");
+  assert_eq!(fetch_text(&transport_default, url.clone(), direct_fetch_init(Some(vec![srv_b.addr()]), false, false, Some(true))).await, "tls-server-b");
+  assert_eq!(fetch_text(&transport_default, url.clone(), direct_fetch_init(None, false, false, Some(true))).await, "tls-server-a");
   transport_default.close();
 
-  // 2. Per-request custom TLS pool (`ClientPoolKey::DirectTls`): unpinned -> pinned.
-  let transport_custom = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
-  let mut init_unpin = direct_fetch_init(None, false, false, Some(true));
-  init_unpin.tls = Some(Arc::new(tls.clone()));
-  let c1 = transport_custom.fetch(url.clone(), init_unpin).await.unwrap();
-  assert_eq!(c1.text().await.unwrap(), "tls-server-a");
-
-  let mut init_pin = direct_fetch_init(Some(vec![srv_b.addr()]), false, false, Some(true));
-  init_pin.tls = Some(Arc::new(tls));
-  let c2 = transport_custom.fetch(url, init_pin).await.unwrap();
-  assert_eq!(c2.text().await.unwrap(), "tls-server-b", "pinned custom-TLS request must not reuse idle unpinned DirectTls socket");
+  let transport_custom = single_worker_transport();
+  let init_tls = |pin| {
+    let mut init = direct_fetch_init(pin, false, false, Some(true));
+    init.tls = Some(Arc::new(tls.clone()));
+    init
+  };
+  assert_eq!(fetch_text(&transport_custom, url.clone(), init_tls(None)).await, "tls-server-a");
+  assert_eq!(fetch_text(&transport_custom, url, init_tls(Some(vec![srv_b.addr()]))).await, "tls-server-b");
   transport_custom.close();
 }
