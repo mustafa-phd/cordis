@@ -1,8 +1,10 @@
 //! Declarative static CLI command table, parser, help renderer, suggestions,
 //! global `-C`/`--cwd` extractor, and table-driven shell completion emitter.
 
+use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -170,7 +172,20 @@ pub const CMD_SPECS: &[CmdSpec] = cmd_table! {
 };
 
 pub fn find_command(name: &str) -> Option<&'static CmdSpec> {
-  CMD_SPECS.iter().find(|s| s.name == name || (!name.is_empty() && s.aliases.contains(&name)))
+  static CMD_INDEX: OnceLock<HashMap<&'static str, &'static CmdSpec>> = OnceLock::new();
+  let index = CMD_INDEX.get_or_init(|| {
+    let mut map = HashMap::with_capacity(CMD_SPECS.len() * 2);
+    for spec in CMD_SPECS {
+      map.entry(spec.name).or_insert(spec);
+      for &alias in spec.aliases {
+        if !alias.is_empty() {
+          map.entry(alias).or_insert(spec);
+        }
+      }
+    }
+    map
+  });
+  index.get(name).copied()
 }
 
 /// Pure single-pass O(N) extractor for global `-C <dir>` / `--cwd <dir>` root flags.
@@ -366,7 +381,7 @@ mod runtime_actions {
     BuildRunOptions, DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_DEV_HMR_PORT, DEFAULT_ENV_PREFIX, DEFAULT_PUBLIC_KEY_PATH, DEFAULT_SECRET_KEY_PATH, DEFAULT_WASM_BUILD_TARGET, EnvLoadOptions, WorkerConfig,
     validate_log_rotate_spec, validate_wasm_plugin_path, validate_wit_world,
   };
-  use crate::integrity::{DEFAULT_WIT_VERSION, resolve_wit_contract};
+  use crate::diagnostics::{DEFAULT_WIT_VERSION, resolve_wit_contract};
   use cordis_logger::OutputFormat;
   use cordis_package_wasm::WasmResourceProfile;
   use std::collections::HashMap;
@@ -447,7 +462,34 @@ mod runtime_actions {
     }
   }
 
-  fn parse_for_spec(spec: &CmdSpec, args: &[String]) -> Result<Parsed, CliError> {
+  struct CmdOptIndex {
+    by_long: HashMap<&'static str, &'static OptSpec>,
+    by_short: HashMap<char, &'static OptSpec>,
+  }
+
+  fn opt_index_for(spec: &'static CmdSpec) -> &'static CmdOptIndex {
+    static OPT_INDICES: OnceLock<HashMap<&'static str, CmdOptIndex>> = OnceLock::new();
+    let all = OPT_INDICES.get_or_init(|| {
+      CMD_SPECS
+        .iter()
+        .map(|s| {
+          let mut by_long = HashMap::with_capacity(s.options.len());
+          let mut by_short = HashMap::with_capacity(s.options.len());
+          for o in s.options {
+            by_long.entry(o.long).or_insert(o);
+            if let Some(ch) = o.short {
+              by_short.entry(ch).or_insert(o);
+            }
+          }
+          (s.name, CmdOptIndex { by_long, by_short })
+        })
+        .collect()
+    });
+    &all[spec.name]
+  }
+
+  fn parse_for_spec(spec: &'static CmdSpec, args: &[String]) -> Result<Parsed, CliError> {
+    let idx = opt_index_for(spec);
     let (mut p, mut i, mut end) = (Parsed::default(), 0, false);
     while i < args.len() {
       let tok = &args[i];
@@ -462,7 +504,7 @@ mod runtime_actions {
       }
       let (opt, inline, lbl) = if let Some(rest) = tok.strip_prefix("--") {
         let (name, inl) = rest.split_once('=').map_or((rest, None), |(n, v)| (n, Some(v.to_string())));
-        let Some(o) = spec.options.iter().find(|o| o.long == name) else {
+        let Some(&o) = idx.by_long.get(name) else {
           let ns: Vec<&str> = spec.options.iter().map(|o| o.long).collect();
           let h = find_closest_match(name, &ns).map_or_else(String::new, |m| format!(" (did you mean `--{m}`?)"));
           return Err(syn(spec.name, format!("unknown option `--{name}`{h}")));
@@ -471,12 +513,12 @@ mod runtime_actions {
       } else {
         let mut chs = tok[1..].chars();
         let ch = chs.next().unwrap();
-        let o = spec.options.iter().find(|o| o.short == Some(ch)).ok_or_else(|| syn(spec.name, format!("unknown option `-{ch}`")))?;
+        let &o = idx.by_short.get(&ch).ok_or_else(|| syn(spec.name, format!("unknown option `-{ch}`")))?;
         let tail: String = chs.collect();
         if matches!(o.kind, OptKind::Bool) {
           p.flags.insert(o.long, true);
           for e in tail.chars() {
-            let eo = spec.options.iter().find(|o| o.short == Some(e) && matches!(o.kind, OptKind::Bool)).ok_or_else(|| syn(spec.name, format!("unknown flag `-{e}`")))?;
+            let eo = idx.by_short.get(&e).copied().filter(|o| matches!(o.kind, OptKind::Bool)).ok_or_else(|| syn(spec.name, format!("unknown flag `-{e}`")))?;
             p.flags.insert(eo.long, true);
           }
           i += 1;

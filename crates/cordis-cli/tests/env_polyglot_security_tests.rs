@@ -87,7 +87,17 @@ async fn p1_builtin_env_service_anchors_relative_env_dir_and_rejects_escape() {
   let ctx = Context::new();
   let map = ComponentMap::new();
   let logger_svc = LoggerService::new();
-  register_builtin_components(&map, Fs::new(), logger_svc.logger("test"), Some(dir.path().to_path_buf()), Some(Arc::new(BTreeMap::new())), ServerRouteRegistry::new(), false, None);
+  register_builtin_components(
+    &map,
+    Fs::new(),
+    logger_svc.logger("test"),
+    Some(dir.path().to_path_buf()),
+    Some(Arc::new(BTreeMap::new())),
+    ServerRouteRegistry::new(),
+    false,
+    #[cfg(feature = "http")]
+    None,
+  );
   let comp = map.get("@cordisjs/env").expect("registered");
   let decl = parse_yaml("envDir: config\n").value;
   let parsed_cfg = parse_env_config_value(&decl).unwrap();

@@ -1303,14 +1303,14 @@ pub fn lookup_config_key_with_paths<'a>(v: &'a ConfigValue, key_path: &str) -> O
     cur = unwrap_raw(cur);
     match cur {
       ConfigValue::Object(es) => {
-        if let Some((_, val)) = es.iter().find(|(k, _)| k == seg) {
+        if let Some(val) = es.get(seg) {
           push_sem(&mut semantic_prefix, seg);
           pos_path.push(PathSegment::Key(seg.to_owned()));
           cur = val;
         } else if cur.spec_name().is_some()
-          && let Some((_, cfg_val)) = es.iter().find(|(k, _)| k == "config")
+          && let Some(cfg_val) = es.get("config")
           && let ConfigValue::Object(cfg_es) = unwrap_raw(cfg_val)
-          && let Some((_, val)) = cfg_es.iter().find(|(k, _)| k == seg)
+          && let Some(val) = cfg_es.get(seg)
         {
           push_sem(&mut semantic_prefix, "config");
           pos_path.push(PathSegment::Key("config".to_owned()));
@@ -1593,7 +1593,7 @@ mod sync_resolver {
   pub fn resolve_config_sync(cfg_path: &Path, env_res: &CliEnvResult, env_prefix: Option<&str>, cli_overrides: &[(String, String)]) -> Result<ResolvedConfig, String> {
     let mode = validate_mode_name(&env_res.mode).map_err(|e| e.to_string())?.to_owned();
     let cs = cfg_path.to_string_lossy().into_owned();
-    let raw = std::fs::read_to_string(cfg_path).map_err(|e| format!("read {cs}: {e}"))?;
+    let raw = crate::io::read_bounded_string(cfg_path, crate::io::MAX_CONFIG_FILE_BYTES).map_err(|e| format!("read {cs}: {e}"))?;
     let doc = parse_yaml(&raw);
     if !doc.errors.is_empty() {
       return Err(format_yaml_errors(&cs, &doc.errors));
@@ -1609,7 +1609,7 @@ mod sync_resolver {
       if !p.exists() {
         continue;
       }
-      let ov_raw = std::fs::read_to_string(p).map_err(|e| format!("read overlay {ov_path}: {e}"))?;
+      let ov_raw = crate::io::read_bounded_string(p, crate::io::MAX_CONFIG_FILE_BYTES).map_err(|e| format!("read overlay {ov_path}: {e}"))?;
       match &merged {
         ConfigValue::Array(cur_items) => {
           let layer = parse_overlay_yaml(&ov_path, &ov_raw).map_err(|errs| format_yaml_errors(&ov_path, &errs))?;

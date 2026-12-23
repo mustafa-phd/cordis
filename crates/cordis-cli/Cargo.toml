@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["runtime", "full-services"]
+default = ["runtime", "builder", "integrity"]
 wasm-host = ["dep:cordis-package-wasm", "dep:serde_json"]
 runtime = [
   "dep:cordis-core",
@@ -22,9 +22,10 @@ runtime = [
   "dep:postcard",
   "dep:saphyr-parser",
   "dep:tokio",
-  "dep:toml",
   "dep:url",
 ]
+builder = ["runtime", "integrity", "dep:toml"]
+integrity = ["runtime"]
 full-services = ["server", "http", "timer", "ssr", "template", "hmr"]
 server = ["dep:cordis-server"]
 http = ["dep:cordis-http"]
@@ -48,7 +49,7 @@ hmr = [
 [[bin]]
 name = "cordis"
 path = "src/main.rs"
-required-features = ["runtime"]
+required-features = ["runtime", "builder", "integrity"]
 [dependencies]
 cordis-core = { path = "../cordis-core", optional = true }
 cordis-integrity = { path = "../cordis-integrity", features = ["pqc", "ledger"], optional = true }

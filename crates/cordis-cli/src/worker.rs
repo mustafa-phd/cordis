@@ -644,10 +644,11 @@ mod runtime {
   use super::builtin_registry::{EnvReloadRegistry, LiveEnvMap, RegisteredWasmBridges, register_builtin_components_with_wasm_loader, register_wasm_rpc_bridges};
   use super::debouncer::{WatchDebouncer, run_debounced_channel_loop};
   use crate::config::{EnvLoadOptions, SignalKind, WorkerConfig, json_to_config_value, load_wasm_manifest_file};
+  use crate::diagnostics::load_trust_store_from_paths;
   use crate::env::{ConfineError, canonicalize_under_canon_root, has_traversal_or_abs};
   use crate::env_loader::{load_cli_env_for_config_with_process_env, resolve_cli_env_files};
   use crate::include::{ComponentMap, Include, IncludeConfig, PatchOptions};
-  use crate::integrity::{load_trust_store_from_paths, write_file_atomic};
+  use crate::io::write_file_atomic;
   use crate::ipc::{
     DEFAULT_MAX_FRAME_SIZE, ExitPayload, HeartbeatPayload, IpcError, IpcMessage, StartPayload,
     async_io::{read_frame, write_frame},
@@ -734,10 +735,15 @@ mod runtime {
 
   fn build_cli_wasm_patches(config: &WorkerConfig, base_dir: &Path, cfg_dir: &Path) -> Result<Vec<PatchOptions>, StartupError> {
     let mut manifests = Vec::with_capacity(config.wasm_manifests.len());
+    let mut manifests_by_name: HashMap<String, usize> = HashMap::with_capacity(config.wasm_manifests.len());
     for raw in &config.wasm_manifests {
       let p = Path::new(raw);
       let resolved = if p.is_absolute() { p.to_path_buf() } else { base_dir.join(p) };
-      manifests.push(load_wasm_manifest_file(&resolved).map_err(StartupError::boot)?);
+      let manifest = load_wasm_manifest_file(&resolved).map_err(StartupError::boot)?;
+      if !manifest.name.is_empty() {
+        manifests_by_name.entry(manifest.name.clone()).or_insert(manifests.len());
+      }
+      manifests.push(manifest);
     }
     if config.wasm_plugins.is_empty() {
       return Ok(Vec::new());
@@ -758,7 +764,7 @@ mod runtime {
         }
       };
       let stem = Path::new(raw).file_stem().and_then(|s| s.to_str());
-      let matched = manifests.get(idx).or_else(|| stem.and_then(|st| manifests.iter().find(|m| m.name == st)));
+      let matched = manifests.get(idx).or_else(|| stem.and_then(|st| manifests_by_name.get(st).map(|&i| &manifests[i])));
       let plugin_id = matched.filter(|m| !m.name.is_empty()).map_or_else(|| format!("cli-wasm-{idx}"), |m| m.name.clone());
       let mut fields: Vec<(String, ConfigValue)> = vec![("id".into(), ConfigValue::String(plugin_id)), ("name".into(), ConfigValue::String(specifier))];
       let mut inject_set: Vec<String> = Vec::new();

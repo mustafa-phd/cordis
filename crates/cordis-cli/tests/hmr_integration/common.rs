@@ -179,6 +179,7 @@ pub(crate) struct PluginVersion {
   pub(crate) build: u32,
 }
 
+#[cfg(feature = "hmr")]
 pub(crate) fn extract_body_bytes(resp: ntex::web::HttpResponse) -> ntex::util::Bytes {
   match resp.body() {
     ntex::http::body::ResponseBody::Body(ntex::http::body::Body::Bytes(bytes)) => bytes.clone(),

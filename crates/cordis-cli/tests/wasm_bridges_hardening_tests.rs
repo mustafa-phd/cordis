@@ -1,20 +1,11 @@
 #![forbid(unsafe_code)]
 #![cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
-use cordis_cli::config::WorkerConfig;
-use cordis_cli::wasm_bridges::{KvStore, WasmHttpPolicy, http_client_rpc_service_with_policy, kv_rpc_service};
-use cordis_cli::worker::{NativeRuntime, build_logger};
-use cordis_core::Context;
-use cordis_http::{Http, HttpConfig};
-use cordis_package_wasm::{
-  HttpRpcRequest, HttpRpcResponse, KvListKeysPrefixRequest, KvListKeysRequest, KvListKeysResponse, WasmResourceLimits, WasmRpcCallerContext, decode_postcard, encode_postcard,
-};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use cordis_cli::wasm_bridges::{KvStore, kv_rpc_service};
+use cordis_package_wasm::{KvListKeysPrefixRequest, KvListKeysRequest, KvListKeysResponse, WasmResourceLimits, WasmRpcCallerContext, decode_postcard, encode_postcard};
 
 #[tokio::test]
 async fn kv_list_keys_and_prefix_enforce_caller_max_payload_bytes() {
@@ -60,8 +51,18 @@ async fn kv_list_keys_and_prefix_enforce_caller_max_payload_bytes() {
   assert_eq!(all_resp.keys, vec!["alpha:1", "alpha:2", "beta:1"]);
 }
 
+#[cfg(feature = "http")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_bridge_clamps_zero_timeout_and_enforces_wall_clock_timeout() {
+  use std::time::{Duration, Instant};
+
+  use cordis_cli::wasm_bridges::{WasmHttpPolicy, http_client_rpc_service_with_policy};
+  use cordis_core::Context;
+  use cordis_http::{Http, HttpConfig};
+  use cordis_package_wasm::{HttpRpcRequest, HttpRpcResponse};
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio::net::TcpListener;
+
   // 1. Stalled TCP server that accepts a connection and never sends a response.
   let stall_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind stalled listener");
   let stall_addr = stall_listener.local_addr().unwrap();
@@ -127,7 +128,11 @@ async fn http_bridge_clamps_zero_timeout_and_enforces_wall_clock_timeout() {
 #[cfg(feature = "ssr")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ssr_plugin_wires_render_head_async_hook_to_ssr_bridge() {
+  use std::collections::BTreeMap;
   use std::sync::atomic::{AtomicU64, Ordering};
+
+  use cordis_cli::config::WorkerConfig;
+  use cordis_cli::worker::{NativeRuntime, build_logger};
 
   static CTR: AtomicU64 = AtomicU64::new(0);
   let dir = std::env::temp_dir().join(format!("cordis-cli-ssr-wiring-{}-{}", std::process::id(), CTR.fetch_add(1, Ordering::Relaxed)));
