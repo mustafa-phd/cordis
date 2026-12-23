@@ -340,7 +340,7 @@ async fn deferred_provision_realm_filtering_replace_and_cleanup() {
   let f1 = root.use_component(comp1.clone()).unwrap();
   root.flush().await;
 
-  assert!(root.realm_of("deferred_svc").is_none(), "mounting a fiber must not eagerly initialize default_realms");
+  assert_eq!(root.realm_of("deferred_svc"), Some(cordis_core::RealmId::SHARED));
   assert_eq!(f1.state(), FiberState::Pending);
   assert_eq!(root.components().subscriber_bucket_count(), 1);
 

@@ -310,18 +310,22 @@ fn hook_bucket_single_slot_fast_path_and_invalidation_on_register_and_dispose() 
 fn root_realm_flag_transitions_from_empty_to_populated_and_builtin_std_namespace_is_seeded() {
   let ctx = Context::new();
 
-  // Fresh context has no root realms yet (lock-free None fast path).
-  assert_eq!(ctx.realm_of(TargetService::NAME), None);
-  assert_eq!(ctx.realm_of("custom-service"), None);
+  // Fresh un-isolated context resolves directly to RealmId::SHARED with zero map allocation.
+  assert_eq!(ctx.realm_of(TargetService::NAME), Some(cordis_core::RealmId::SHARED));
+  assert_eq!(ctx.realm_of("custom-service"), Some(cordis_core::RealmId::SHARED));
 
-  // Providing a typed service populates root realms and flips has_root_realms.
+  // Providing typed and named services uses RealmId::SHARED without mutating any default_realms map.
   let _d1 = ctx.provide(Arc::new(TargetService { label: "root".to_owned() })).unwrap();
-  assert!(ctx.realm_of(TargetService::NAME).is_some());
-  assert_eq!(ctx.realm_of("custom-service"), None);
+  assert_eq!(ctx.realm_of(TargetService::NAME), Some(cordis_core::RealmId::SHARED));
 
-  // Providing a named service populates its root realm as well.
   let _d2 = ctx.provide_named("custom-service", Arc::new(99u32)).unwrap();
-  assert!(ctx.realm_of("custom-service").is_some());
+  assert_eq!(ctx.realm_of("custom-service"), Some(cordis_core::RealmId::SHARED));
+
+  // Isolated contexts allocate distinct non-shared RealmIds in O(1).
+  let iso = ctx.isolate::<TargetService>(None);
+  let iso_realm = iso.realm_of(TargetService::NAME).unwrap();
+  assert!(!iso_realm.is_shared());
+  assert_ne!(iso_realm, cordis_core::RealmId::SHARED);
 }
 
 #[tokio::test]

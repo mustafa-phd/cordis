@@ -7,13 +7,11 @@ use crate::error::{AccessError, AggregateError, CoreError};
 use crate::events::{AsyncMode, EventBus, EventEmitter, EventKey, EventOptions, Scope, SyncMode};
 use crate::fast_hash::FastHashMap;
 use crate::fiber::{Fiber, FiberOptions};
-use crate::lock::lock;
 use crate::plugin::{Plugin, PluginError, PluginFiber};
 use crate::service::{Scoped, Service, ServiceRegistry, ServiceRegistryInner};
-use arc_swap::ArcSwap;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
-use std::any::{Any, TypeId};
+use std::any::Any;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -30,6 +28,8 @@ pub struct RealmId(u64);
 impl_default_new!(RealmId);
 
 impl RealmId {
+  pub const SHARED: Self = Self(0);
+
   #[inline]
   pub fn new() -> Self {
     Self(NEXT_REALM_ID.fetch_add(1, Ordering::Relaxed))
@@ -38,6 +38,11 @@ impl RealmId {
   #[inline]
   pub fn raw(self) -> u64 {
     self.0
+  }
+
+  #[inline]
+  pub fn is_shared(self) -> bool {
+    self.0 == 0
   }
 }
 
@@ -52,20 +57,12 @@ impl Default for TimeoutConfig {
   }
 }
 
-#[derive(Clone, Default)]
-pub(crate) struct DefaultRealmsSnapshot {
-  by_name: HashMap<String, RealmId>,
-  by_type: FastHashMap<TypeId, RealmId>,
-}
-
 pub(crate) struct RootState {
   pub(crate) runtime: Arc<RuntimeTracker>,
   pub(crate) services: Arc<ServiceRegistryInner>,
   pub(crate) components: Arc<ComponentRegistryInner>,
   pub(crate) events: Arc<EventBus>,
   pub(crate) timeouts: RwLock<TimeoutConfig>,
-  pub(crate) default_realms: ArcSwap<DefaultRealmsSnapshot>,
-  pub(crate) default_realms_write: Mutex<()>,
   pub(crate) root_fiber: OnceLock<Fiber>,
   #[cfg(not(target_arch = "wasm32"))]
   pub(crate) active_apply_tasks: Mutex<FastHashMap<tokio::task::Id, Fiber>>,
@@ -79,7 +76,6 @@ struct ContextInner {
   fiber: Fiber,
   generation: u64,
   scope: Scope,
-  shadow: Option<Arc<ContextInner>>,
   isolate_named: Arc<FastHashMap<String, (RealmId, u64)>>,
   intercept: Arc<HashMap<String, Vec<Arc<dyn Any + Send + Sync>>>>,
   meta: Arc<HashMap<String, Arc<dyn Any + Send + Sync>>>,
@@ -105,8 +101,6 @@ impl Context {
       components: Arc::new(ComponentRegistryInner::new()),
       events: Arc::new(EventBus::new()),
       timeouts: RwLock::new(TimeoutConfig::default()),
-      default_realms: ArcSwap::from_pointee(DefaultRealmsSnapshot::default()),
-      default_realms_write: Mutex::new(()),
       root_fiber: OnceLock::new(),
       #[cfg(not(target_arch = "wasm32"))]
       active_apply_tasks: Mutex::new(FastHashMap::default()),
@@ -125,7 +119,6 @@ impl Context {
         fiber,
         generation: 1,
         scope: Scope::root(),
-        shadow: None,
         isolate_named: Arc::new(FastHashMap::default()),
         intercept: Arc::new(HashMap::new()),
         meta: Arc::new(HashMap::new()),
@@ -140,7 +133,7 @@ impl Context {
   }
 
   pub(crate) fn child_for_fiber(&self, fiber: Fiber, generation: u64) -> Self {
-    self.use_site().map_inner(|i| {
+    self.map_inner(|i| {
       i.fiber = fiber;
       i.generation = generation;
     })
@@ -162,62 +155,13 @@ impl Context {
   }
 
   #[inline]
-  pub(crate) fn has_shadow(&self) -> bool {
-    self.inner.shadow.is_some()
-  }
-
-  #[inline]
   pub(crate) fn isolated_realm(&self, name: &str) -> Option<RealmId> {
     if self.inner.isolate_named.is_empty() { None } else { self.inner.isolate_named.get(name).map(|(r, _)| *r) }
   }
 
   #[inline]
-  pub(crate) fn is_root_realm(&self, name: &str, realm: RealmId) -> bool {
-    self.inner.root.default_realms.load().by_name.get(name) == Some(&realm)
-  }
-
-  pub(crate) fn with_shadow(&self, def_site: &Context) -> Context {
-    self.use_site().map_inner(|i| i.shadow = Some(Arc::clone(&def_site.def_site().inner)))
-  }
-
-  pub(crate) fn realm_of_or_init(&self, name: &str) -> RealmId {
-    self.realm_of_or_init_opt(name, None)
-  }
-
-  pub(crate) fn realm_of_or_init_typed(&self, name: &str, type_id: TypeId) -> RealmId {
-    self.realm_of_or_init_opt(name, Some(type_id))
-  }
-
-  fn realm_of_or_init_opt(&self, name: &str, type_id: Option<TypeId>) -> RealmId {
-    if !self.inner.isolate_named.is_empty()
-      && let Some((r, _)) = self.inner.isolate_named.get(name)
-    {
-      return *r;
-    }
-    {
-      let s = self.inner.root.default_realms.load();
-      if let Some(&r) = s.by_name.get(name)
-        && type_id.is_none_or(|t| s.by_type.get(&t) == Some(&r))
-      {
-        return r;
-      }
-    }
-    let _g = lock(&self.inner.root.default_realms_write);
-    let cur = self.inner.root.default_realms.load();
-    let existing = cur.by_name.get(name).copied();
-    if let Some(r) = existing
-      && type_id.is_none_or(|t| cur.by_type.get(&t) == Some(&r))
-    {
-      return r;
-    }
-    let mut next = (**cur).clone();
-    let realm = existing.unwrap_or_default();
-    next.by_name.entry(name.to_owned()).or_insert(realm);
-    if let Some(t) = type_id {
-      next.by_type.insert(t, realm);
-    }
-    self.inner.root.default_realms.store(Arc::new(next));
-    realm
+  pub(crate) fn realm_id(&self, name: &str) -> RealmId {
+    self.isolated_realm(name).unwrap_or(RealmId::SHARED)
   }
 
   pub(crate) fn collect_intercepts_with_leading<M: Clone + Send + Sync + 'static>(&self, name: &str, leading: Option<M>) -> Vec<M> {
@@ -228,12 +172,9 @@ impl Context {
     out
   }
 
+  #[inline]
   pub fn def_site(&self) -> Context {
-    let mut cur = &self.inner;
-    while let Some(next) = &cur.shadow {
-      cur = next;
-    }
-    Self { inner: Arc::clone(cur) }
+    self.clone()
   }
 
   pub fn root(&self) -> Context {
@@ -296,8 +237,9 @@ impl Context {
     self.map_inner(|_| {})
   }
 
+  #[inline]
   pub fn use_site(&self) -> Context {
-    if self.inner.shadow.is_none() { self.clone() } else { self.map_inner(|i| i.shadow = None) }
+    self.clone()
   }
 
   pub fn extend_with<T: Any + Send + Sync + 'static>(&self, key: impl Into<String>, value: T) -> Context {
@@ -335,26 +277,9 @@ impl Context {
     if self.inner.isolate_named.is_empty() { 0 } else { self.inner.isolate_named.get(name).map_or(0, |(_, v)| *v) }
   }
 
-  pub fn realm_of(&self, name: &str) -> Option<RealmId> {
-    if !self.inner.isolate_named.is_empty()
-      && let Some((r, _)) = self.inner.isolate_named.get(name)
-    {
-      Some(*r)
-    } else {
-      self.inner.root.default_realms.load().by_name.get(name).copied()
-    }
-  }
-
   #[inline]
-  pub(crate) fn realm_of_typed<S: Service>(&self) -> Option<RealmId> {
-    if !self.inner.isolate_named.is_empty()
-      && let Some((r, _)) = self.inner.isolate_named.get(S::NAME)
-    {
-      Some(*r)
-    } else {
-      let snap = self.inner.root.default_realms.load();
-      snap.by_type.get(&TypeId::of::<S>()).copied().or_else(|| snap.by_name.get(S::NAME).copied())
-    }
+  pub fn realm_of(&self, name: &str) -> Option<RealmId> {
+    Some(self.realm_id(name))
   }
 
   pub fn intercept<S: Service>(&self, metadata: S::Metadata) -> Context {

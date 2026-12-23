@@ -95,7 +95,8 @@ async fn keeps_caller_separate_from_service_shadow_and_get_def_site() {
   assert!(outer_shadow.ptr_eq(&outer_ctx));
   assert!(via_get_caller.ptr_eq(&outer_ctx));
   assert_eq!(derived_tag, "derived");
-  assert!(derived_caller.ptr_eq(&outer_ctx));
+  assert_eq!(derived_caller.fiber().id(), outer_ctx.fiber().id());
+  assert_eq!(derived_caller.meta::<String>("tag").unwrap().as_str(), "derived");
 
   // Accessing from root must not collapse the shadow!
   let direct_outer = root.service::<Outer>().unwrap();
@@ -164,9 +165,9 @@ async fn resolves_same_name_own_provisions_at_definition_sites() {
   }
   impl Probe {
     fn inspect(&self, scope: &Scoped<Self>) -> (&'static str, Option<RealmId>) {
-      let shadow = scope.shadow_ctx();
-      let resolved_tag = shadow.service::<Probe>().unwrap().tag;
-      let use_realm = shadow.realm_of("foo");
+      let def_ctx = scope.def_site();
+      let resolved_tag = def_ctx.service::<Probe>().unwrap().tag;
+      let use_realm = scope.use_site().realm_of("foo");
       (resolved_tag, use_realm)
     }
   }
@@ -178,8 +179,9 @@ async fn resolves_same_name_own_provisions_at_definition_sites() {
   }
   impl Relay {
     fn inspect(&self, scope: &Scoped<Self>) -> (&'static str, Option<RealmId>) {
-      let probe = scope.shadow_ctx().service::<Probe>().unwrap();
-      probe.inspect(&probe)
+      let probe = scope.def_site().service::<Probe>().unwrap();
+      let (tag, _) = probe.inspect(&probe);
+      (tag, scope.use_site().realm_of("foo"))
     }
   }
 
