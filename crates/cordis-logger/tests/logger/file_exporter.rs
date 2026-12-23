@@ -13,20 +13,23 @@ fn file_exporter_formats_size_and_daily_rotation() {
   assert!(RotationPolicy::parse("size:0").is_err());
   assert!(RotationPolicy::parse("invalid").is_err());
 
-  // Size rotation with JSON format and max_files pruning.
-  let dir = TempDirGuard::new("test");
-  let log_path = dir.join("app.log");
-  let cfg = FileExporterConfig::new(&log_path).with_rotation(RotationPolicy::Size(40)).with_max_files(2).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Json));
-  let exporter = FileExporter::new(cfg).expect("create file exporter");
+  #[cfg(feature = "json")]
+  {
+    // Size rotation with JSON format and max_files pruning.
+    let dir = TempDirGuard::new("test");
+    let log_path = dir.join("app.log");
+    let cfg = FileExporterConfig::new(&log_path).with_rotation(RotationPolicy::Size(40)).with_max_files(2).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Json));
+    let exporter = FileExporter::new(cfg).expect("create file exporter");
 
-  for i in 0..5u64 {
-    exporter.export(&make_message(i + 1, 1_700_000_000_000 + i, "app", LoggerType::Info, &format!("line-{i}-payload"))).expect("write json log");
+    for i in 0..5u64 {
+      exporter.export(&make_message(i + 1, 1_700_000_000_000 + i, "app", LoggerType::Info, &format!("line-{i}-payload"))).expect("write json log");
+    }
+    exporter.flush();
+
+    let rotated = list_rotated(&dir, "app.log.");
+    assert!((1..=2).contains(&rotated.len()), "expected 1..=2 rotated files, got {rotated:?}");
+    assert!(std::fs::read_to_string(&log_path).expect("read active log").contains("line-4-payload"));
   }
-  exporter.flush();
-
-  let rotated = list_rotated(&dir, "app.log.");
-  assert!((1..=2).contains(&rotated.len()), "expected 1..=2 rotated files, got {rotated:?}");
-  assert!(std::fs::read_to_string(&log_path).expect("read active log").contains("line-4-payload"));
 
   // Daily rotation and length-prefixed Postcard framing.
   let dir2 = TempDirGuard::new("test");
@@ -46,6 +49,7 @@ fn file_exporter_formats_size_and_daily_rotation() {
   assert_eq!(frames, vec![next_day]);
 }
 
+#[cfg(feature = "json")]
 #[test]
 fn concurrent_file_exporter_rotation_respects_max_files() {
   let dir = TempDirGuard::new("concurrent-rot");
@@ -440,6 +444,25 @@ mod unix {
 
   #[test]
   fn file_exporter_rotation_recovers_after_external_removal_and_propagates_rename_errors() {
+    use std::os::unix::process::CommandExt as _;
+    use std::process::Command;
+
+    let uid_out = Command::new("id").arg("-u").output().expect("run id -u");
+    assert!(uid_out.status.success(), "id -u failed");
+    let uid: u32 = String::from_utf8_lossy(&uid_out.stdout).trim().parse().expect("parse uid");
+    if uid == 0 && std::env::var_os("CORDIS_LOGGER_UNPRIV_CHILD").is_none() {
+      let exe = std::env::current_exe().expect("current_exe");
+      let status = Command::new(exe)
+        .args(["--exact", "file_exporter::unix::file_exporter_rotation_recovers_after_external_removal_and_propagates_rename_errors", "--nocapture"])
+        .env("CORDIS_LOGGER_UNPRIV_CHILD", "1")
+        .uid(65534)
+        .gid(65534)
+        .status()
+        .expect("spawn unprivileged child test");
+      assert!(status.success(), "unprivileged child test failed: {status}");
+      return;
+    }
+
     let dir = TempDirGuard::new("nofollow-external-removal");
     let log_path = dir.join("recover.log");
     let cfg = FileExporterConfig::new(&log_path).with_rotation(RotationPolicy::Size(16)).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Pretty));
@@ -475,20 +498,18 @@ mod unix {
     let rw = std::fs::Permissions::from_mode(0o755);
     std::fs::set_permissions(&dir, ro).expect("make dir read-only");
     let write_blocked = std::fs::File::create(dir.join("perm-probe")).is_err();
-    if write_blocked {
-      exporter.export(&info_message(4, ts + 3, "readonly-dir-rename-fail")).expect("enqueue record with read-only dir");
-      exporter.flush();
-      assert!(exporter.last_error().is_some(), "unexpected fs::rename error must be recorded");
+    assert!(write_blocked, "read-only directory must block file creation when running unprivileged");
 
-      std::fs::set_permissions(&dir, rw).expect("restore dir permissions");
-      let surfaced = exporter.export(&info_message(5, ts + 4, "unblocked-rotation-record")).expect_err("latched rename error must surface on next enqueue");
-      assert!(!surfaced.is_empty());
-      exporter.flush();
-      assert!(exporter.last_error().is_none(), "successful rotation must clear last_error");
-      assert!(dir.join(format!("recover.log.{day}.4")).is_file(), "rotation sequence counter must not advance on failed rename; expected seq 4 archive");
-    } else {
-      std::fs::set_permissions(&dir, rw).expect("restore dir permissions");
-    }
+    exporter.export(&info_message(4, ts + 3, "readonly-dir-rename-fail")).expect("enqueue record with read-only dir");
+    exporter.flush();
+    assert!(exporter.last_error().is_some(), "unexpected fs::rename error must be recorded");
+
+    std::fs::set_permissions(&dir, rw).expect("restore dir permissions");
+    let surfaced = exporter.export(&info_message(5, ts + 4, "unblocked-rotation-record")).expect_err("latched rename error must surface on next enqueue");
+    assert!(!surfaced.is_empty());
+    exporter.flush();
+    assert!(exporter.last_error().is_none(), "successful rotation must clear last_error");
+    assert!(dir.join(format!("recover.log.{day}.4")).is_file(), "rotation sequence counter must not advance on failed rename; expected seq 4 archive");
   }
 
   #[test]
