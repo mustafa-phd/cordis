@@ -1762,3 +1762,246 @@ async fn wasm_sig_sidecar_change_or_removal_forces_reverification_with_unchanged
 
     hmr.dispose();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn strict_hmr_reload_enforces_manifest_policy_overrides_digests_and_manifest_name() {
+    use cordis_core::integrity::{MlDsa65Keypair, blake3_hash};
+    use cordis_package_wasm::{WasmSignatureEnvelope, WasmTrustStore};
+
+    let dir = TempDir::new("strict-manifest-checks");
+    let kp = MlDsa65Keypair::generate().expect("generate ML-DSA-65 keypair");
+    let store = WasmTrustStore::new().with_key(kp.public_key().clone());
+    let strict_loader = WasmPluginLoader::with_defaults()
+        .expect("strict loader")
+        .with_trust_store(store)
+        .with_trust_policy(WasmTrustPolicy::Strict);
+    let permissive_loader = test_loader();
+
+    let v1_bytes = build_static_plugin_wasm(
+        &encode_postcard(&PluginVersion {
+            version: "v1".into(),
+            build: 1,
+        })
+        .unwrap(),
+        b"ev1",
+    );
+    let v2_bytes = build_static_plugin_wasm(
+        &encode_postcard(&PluginVersion {
+            version: "v2".into(),
+            build: 2,
+        })
+        .unwrap(),
+        b"ev2",
+    );
+
+    // 1. Valid sidecar-signed plugin whose manifest.name differs from the .wasm filename reloads in Strict mode.
+    let renamed_path = dir.path().join("artifact_file.wasm");
+    let renamed_sig_path = WasmSignatureEnvelope::sidecar_path_for(&renamed_path);
+    let renamed_man = WasmPluginManifest::new("custom-manifest-name");
+    let sig_v1 = WasmSignatureEnvelope::sign(
+        kp.secret_key(),
+        &v1_bytes,
+        Some("custom-manifest-name".into()),
+    )
+    .expect("sign v1")
+    .to_postcard()
+    .expect("encode sig v1");
+    std::fs::write(&renamed_path, &v1_bytes).unwrap();
+    std::fs::write(&renamed_sig_path, &sig_v1).unwrap();
+
+    let ctx = Context::new();
+    let hmr = WasmHmr::new(
+        ctx.clone(),
+        strict_loader.clone(),
+        HmrConfig {
+            debounce: Duration::from_millis(30),
+            ..Default::default()
+        },
+    );
+    let obs = WasmPluginObserver::new();
+    let comp1 = load_comp(
+        &strict_loader,
+        &renamed_path,
+        &renamed_man,
+        Some(obs.clone()),
+    );
+    hmr.register(&renamed_path, comp1.clone(), renamed_man, Some(obs))
+        .unwrap();
+    mount_comp(&ctx, comp1.clone()).await;
+
+    let sig_v2 = WasmSignatureEnvelope::sign(
+        kp.secret_key(),
+        &v2_bytes,
+        Some("custom-manifest-name".into()),
+    )
+    .expect("sign v2")
+    .to_postcard()
+    .expect("encode sig v2");
+    std::fs::write(&renamed_path, &v2_bytes).unwrap();
+    std::fs::write(&renamed_sig_path, &sig_v2).unwrap();
+
+    let reloaded = hmr.reload_path(&renamed_path).await;
+    assert!(
+        matches!(
+            reloaded,
+            ReloadEvent::Reloaded {
+                ref plugin_name,
+                replaced_fibers: 1,
+                ..
+            } if plugin_name == "custom-manifest-name"
+        ),
+        "strict reload with manifest.name != filename must succeed, got: {reloaded:?}"
+    );
+    let init2 = hmr
+        .latest_observer(&renamed_path)
+        .unwrap()
+        .latest_handle()
+        .unwrap()
+        .decode_init_output::<PluginVersion>()
+        .unwrap();
+    assert_eq!(init2.build, 2);
+
+    // Unchanged digest via watcher must still yield ReloadEvent::Skipped in Strict mode.
+    let fs = setup_local_fs();
+    let mut rx = hmr.subscribe();
+    let dir_url = url::Url::from_directory_path(dir.path()).unwrap();
+    let watcher = hmr.watch_dir(&fs, dir_url).unwrap();
+    wait_watcher_ready(&watcher).await;
+    std::fs::write(&renamed_path, &v2_bytes).unwrap();
+    let skipped = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let env = rx.recv().await.unwrap();
+            if matches!(env.event, ReloadEvent::Skipped { .. }) {
+                return env.event;
+            }
+        }
+    })
+    .await
+    .expect("receive digest-unchanged Skipped in strict mode");
+    assert!(matches!(
+        skipped,
+        ReloadEvent::Skipped { ref reason, .. } if reason.contains("digest unchanged")
+    ));
+
+    // 2. Unsigned manifest with policy overrides must be rejected in Strict mode even with a valid sidecar.
+    let override_path = dir.path().join("override_plugin.wasm");
+    let override_sig_path = WasmSignatureEnvelope::sidecar_path_for(&override_path);
+    let override_sig =
+        WasmSignatureEnvelope::sign(kp.secret_key(), &v1_bytes, Some("override_plugin".into()))
+            .expect("sign override")
+            .to_postcard()
+            .expect("encode override sig");
+    std::fs::write(&override_path, &v1_bytes).unwrap();
+    std::fs::write(&override_sig_path, &override_sig).unwrap();
+
+    let override_man = WasmPluginManifest::new("override_plugin").with_allowed_env(["CORDIS_DEMO"]);
+    let override_comp = load_comp(&permissive_loader, &override_path, &override_man, None);
+    hmr.register(&override_path, override_comp.clone(), override_man, None)
+        .unwrap();
+    mount_comp(&ctx, override_comp.clone()).await;
+
+    let override_ev = hmr.reload_path(&override_path).await;
+    assert!(
+        matches!(
+            override_ev,
+            ReloadEvent::Failed {
+                error: ReloadError {
+                    phase: ReloadErrorPhase::Compile,
+                    ..
+                },
+                ..
+            }
+        ),
+        "strict HMR must reject unsigned manifest with policy overrides, got: {override_ev:?}"
+    );
+    assert_eq!(
+        hmr.get_component(&override_path).unwrap().id(),
+        override_comp.id()
+    );
+
+    // 3. expected_blake3 mismatch must be rejected on strict reload.
+    let blake3_path = dir.path().join("pinned_blake3.wasm");
+    let blake3_sig_path = WasmSignatureEnvelope::sidecar_path_for(&blake3_path);
+    let blake3_sig_v1 =
+        WasmSignatureEnvelope::sign(kp.secret_key(), &v1_bytes, Some("pinned_blake3".into()))
+            .expect("sign blake3 v1")
+            .to_postcard()
+            .expect("encode blake3 sig v1");
+    std::fs::write(&blake3_path, &v1_bytes).unwrap();
+    std::fs::write(&blake3_sig_path, &blake3_sig_v1).unwrap();
+
+    let blake3_man = WasmPluginManifest::new("pinned_blake3")
+        .with_expected_blake3(blake3_hash(&v1_bytes).to_hex());
+    let blake3_comp = load_comp(&strict_loader, &blake3_path, &blake3_man, None);
+    hmr.register(&blake3_path, blake3_comp.clone(), blake3_man, None)
+        .unwrap();
+    mount_comp(&ctx, blake3_comp.clone()).await;
+
+    let blake3_sig_v2 =
+        WasmSignatureEnvelope::sign(kp.secret_key(), &v2_bytes, Some("pinned_blake3".into()))
+            .expect("sign blake3 v2")
+            .to_postcard()
+            .expect("encode blake3 sig v2");
+    std::fs::write(&blake3_path, &v2_bytes).unwrap();
+    std::fs::write(&blake3_sig_path, &blake3_sig_v2).unwrap();
+
+    let blake3_ev = hmr.reload_path(&blake3_path).await;
+    assert!(
+        matches!(
+            blake3_ev,
+            ReloadEvent::Failed {
+                error: ReloadError {
+                    phase: ReloadErrorPhase::Compile,
+                    ..
+                },
+                ..
+            }
+        ),
+        "strict HMR must reject expected_blake3 mismatch, got: {blake3_ev:?}"
+    );
+    assert_eq!(
+        hmr.get_component(&blake3_path).unwrap().id(),
+        blake3_comp.id()
+    );
+
+    // 4. expected_sha256 mismatch must be rejected on strict reload.
+    let sha_path = dir.path().join("pinned_sha256.wasm");
+    let sha_sig_path = WasmSignatureEnvelope::sidecar_path_for(&sha_path);
+    let sha_sig =
+        WasmSignatureEnvelope::sign(kp.secret_key(), &v1_bytes, Some("pinned_sha256".into()))
+            .expect("sign sha")
+            .to_postcard()
+            .expect("encode sha sig");
+    std::fs::write(&sha_path, &v1_bytes).unwrap();
+    std::fs::write(&sha_sig_path, &sha_sig).unwrap();
+
+    let wrong_sha_man =
+        WasmPluginManifest::new("pinned_sha256").with_expected_sha256("0".repeat(64));
+    let sha_comp = load_comp(
+        &strict_loader,
+        &sha_path,
+        &WasmPluginManifest::new("pinned_sha256"),
+        None,
+    );
+    hmr.register(&sha_path, sha_comp.clone(), wrong_sha_man, None)
+        .unwrap();
+    mount_comp(&ctx, sha_comp.clone()).await;
+
+    let sha_ev = hmr.reload_path(&sha_path).await;
+    assert!(
+        matches!(
+            sha_ev,
+            ReloadEvent::Failed {
+                error: ReloadError {
+                    phase: ReloadErrorPhase::Compile,
+                    ..
+                },
+                ..
+            }
+        ),
+        "strict HMR must reject expected_sha256 mismatch, got: {sha_ev:?}"
+    );
+    assert_eq!(hmr.get_component(&sha_path).unwrap().id(), sha_comp.id());
+
+    hmr.dispose();
+}

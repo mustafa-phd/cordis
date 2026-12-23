@@ -207,10 +207,26 @@ fn apply_patches_owned(mut out: Vec<ConfigValue>, patches: &[PatchOptions]) -> P
             match p.id.as_deref() {
                 None => out.extend(ins.iter().cloned()),
                 Some(gid) => {
-                    match find_entry_mut(&mut out, gid).and_then(ConfigValue::group_members_mut) {
+                    let Some(entry) = find_entry_mut(&mut out, gid) else {
+                        warn(
+                            "cannot insert into group %C: not found",
+                            vec![gid.to_owned()],
+                        );
+                        continue;
+                    };
+                    if let Some(ref exp) = p.name
+                        && entry.spec_name() != Some(exp.as_str())
+                    {
+                        warn(
+                            "patch name mismatch for %C: expected %C",
+                            vec![gid.to_owned(), exp.clone()],
+                        );
+                        continue;
+                    }
+                    match entry.group_members_mut() {
                         Some(m) => m.extend(ins.iter().cloned()),
                         None => warn(
-                            "cannot insert into group %C: not found",
+                            "cannot insert into group %C: not a group",
                             vec![gid.to_owned()],
                         ),
                     }

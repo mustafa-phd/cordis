@@ -34,7 +34,7 @@ use crate::config::{
 use crate::env_loader::{load_cli_env_for_config_with_process_env, resolve_cli_env_files};
 use crate::integrity::{load_trust_store_from_paths, write_file_atomic};
 use crate::ipc::{
-    DEFAULT_MAX_FRAME_SIZE, ExitPayload, IpcError, IpcMessage, StartPayload,
+    DEFAULT_MAX_FRAME_SIZE, ExitPayload, HeartbeatPayload, IpcError, IpcMessage, StartPayload,
     async_io::{read_frame, write_frame},
 };
 
@@ -721,6 +721,24 @@ pub async fn run_supervised_worker(socket_path: &Path) -> Result<i32, IpcError> 
         daemon: bs.config.daemon.clone(),
     });
     write_frame(&mut stream, &start, DEFAULT_MAX_FRAME_SIZE).await?;
+    let heartbeat_interval_ms = bs
+        .config
+        .daemon
+        .heartbeat_interval_ms
+        .filter(|&ms| ms > 0)
+        .or_else(|| {
+            bs.config
+                .daemon
+                .heartbeat_timeout_ms
+                .filter(|&ms| ms > 0)
+                .map(|ms| (ms / 3).max(1))
+        });
+    let mut heartbeat = heartbeat_interval_ms.map(|ms| {
+        let period = Duration::from_millis(ms);
+        let mut iv = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        iv
+    });
     loop {
         tokio::select! {
             msg = read_frame(&mut stream, DEFAULT_MAX_FRAME_SIZE) => match msg? {
@@ -728,6 +746,22 @@ pub async fn run_supervised_worker(socket_path: &Path) -> Result<i32, IpcError> 
                 None => { rt.shutdown(None).await; return Ok(0); }
                 _ => {}
             },
+            _ = async {
+                match heartbeat.as_mut() {
+                    Some(iv) => {
+                        iv.tick().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                let hb = IpcMessage::Heartbeat(HeartbeatPayload {
+                    timestamp_ms: now_epoch_ms(),
+                });
+                if write_frame(&mut stream, &hb, DEFAULT_MAX_FRAME_SIZE).await.is_err() {
+                    rt.shutdown(None).await;
+                    return Ok(0);
+                }
+            }
             _ = tokio::signal::ctrl_c() => { rt.shutdown(Some(SignalKind::SigInt)).await; return Ok(0); }
         }
     }

@@ -307,3 +307,92 @@ async fn supports_isolate_realms_and_fs_intercept_parsing() {
 
     inc.dispose().await.expect("dispose");
 }
+
+#[tokio::test]
+async fn children_order_stays_in_sync_across_reorders_and_mid_list_insertions() {
+    let ws = TempWorkspace::new("children-order");
+    ws.write(
+        "cordis.yml",
+        r#"
+- id: a
+  name: item
+- id: b
+  name: item
+- id: c
+  name: item
+"#,
+    );
+
+    let ctx = Context::new();
+    let comps = ComponentMap::new();
+    comps.register("item", Component::new(|_| Ok(EffectOutput::None)));
+
+    let (fs, _mount) = ws.fs();
+    let inc = Include::start(
+        ctx,
+        fs,
+        IncludeConfig {
+            path: "cordis.yml".into(),
+            ..Default::default()
+        },
+        comps,
+    )
+    .await
+    .expect("start include");
+    inc.settle().await.expect("settle");
+
+    let initial = inc.children();
+    let initial_ids: Vec<&str> = initial.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(initial_ids, vec!["a", "b", "c"]);
+    let fiber_ids: HashMap<String, _> =
+        initial.iter().map(|(id, f)| (id.clone(), f.id())).collect();
+
+    // 1. Pure sibling reorder (zero GroupActions) updates children() order without recreating fibers.
+    ws.write(
+        "cordis.yml",
+        r#"
+- id: c
+  name: item
+- id: a
+  name: item
+- id: b
+  name: item
+"#,
+    );
+    inc.refresh().await.expect("refresh reorder");
+    inc.settle().await.expect("settle reorder");
+
+    let reordered = inc.children();
+    let reordered_ids: Vec<&str> = reordered.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(reordered_ids, vec!["c", "a", "b"]);
+    for (id, f) in &reordered {
+        assert_eq!(
+            fiber_ids.get(id),
+            Some(&f.id()),
+            "pure reorder must preserve existing fiber for {id}"
+        );
+    }
+
+    // 2. Mid-list insertion places the new sibling at its declared position instead of appending at the end.
+    ws.write(
+        "cordis.yml",
+        r#"
+- id: c
+  name: item
+- id: d
+  name: item
+- id: a
+  name: item
+- id: b
+  name: item
+"#,
+    );
+    inc.refresh().await.expect("refresh mid-list insert");
+    inc.settle().await.expect("settle mid-list insert");
+
+    let inserted = inc.children();
+    let inserted_ids: Vec<&str> = inserted.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(inserted_ids, vec!["c", "d", "a", "b"]);
+
+    inc.dispose().await.expect("dispose");
+}

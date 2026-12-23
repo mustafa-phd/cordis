@@ -121,6 +121,7 @@ impl Supervisor {
             }
             let mut child = cmd.spawn()?;
             let (mut started, mut started_at, mut exiting) = (false, None::<Instant>, false);
+            let mut exit_timeout_ms = self.config.daemon.exit_timeout_ms;
             let (mut heartbeat_timeout, mut heartbeat_deadline, mut heartbeat_timed_out) =
                 (None::<Duration>, None::<tokio::time::Instant>, false);
 
@@ -151,6 +152,7 @@ impl Supervisor {
                                     .map(Duration::from_millis);
                                 heartbeat_deadline =
                                     heartbeat_timeout.map(|d| tokio::time::Instant::now() + d);
+                                exit_timeout_ms = s.daemon.exit_timeout_ms;
                                 policy.set_config(s.daemon);
                             }
                             Some(IpcMessage::Shared(st)) => shared = st,
@@ -180,7 +182,19 @@ impl Supervisor {
                     }
                 }
             }
-            let status = child.wait().await?;
+            let status = if exiting && exit_timeout_ms > 0 {
+                match tokio::time::timeout(Duration::from_millis(exit_timeout_ms), child.wait())
+                    .await
+                {
+                    Ok(res) => res?,
+                    Err(_) => {
+                        let _ = child.start_kill();
+                        child.wait().await?
+                    }
+                }
+            } else {
+                child.wait().await?
+            };
             let exit_status = WorkerExitStatus {
                 code: status.code(),
                 signal: exit_status_signal(&status),
