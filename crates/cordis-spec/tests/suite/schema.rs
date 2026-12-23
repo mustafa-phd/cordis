@@ -422,3 +422,157 @@ fn field_postcard_roundtrip_compatibility() {
   assert!(trailing.is_empty());
   assert_eq!(decoded, rich);
 }
+
+#[test]
+fn resolve_without_any_defaults_preserves_values_and_reports_errors() {
+  #[derive(Debug, PartialEq, serde::Deserialize)]
+  struct Item {
+    name: String,
+    count: u32,
+  }
+  #[derive(Debug, PartialEq, serde::Deserialize)]
+  struct NoDefaultCfg {
+    items: Vec<Item>,
+    labels: BTreeMap<String, String>,
+    note: Option<String>,
+    mode: String,
+  }
+
+  let item_schema = SchemaType::object().field("name", String::schema(), true).field("count", u32::schema(), true).build();
+  let schema = SchemaType::object()
+    .field("items", SchemaType::Array { items: Box::new(item_schema), max_items: None }, true)
+    .field("labels", SchemaType::Map { values: Box::new(String::schema()) }, true)
+    .field("note", SchemaType::Optional { inner: Box::new(String::schema()) }, false)
+    .field("mode", SchemaType::Union { variants: vec![SchemaType::Boolean, String::schema()] }, true)
+    .build();
+
+  let input = ConfigValue::object(vec![
+    ("mode".into(), ConfigValue::String("fast".into())),
+    ("items".into(), ConfigValue::Array(vec![ConfigValue::object(vec![("count".into(), ConfigValue::Int(2)), ("name".into(), ConfigValue::String("a".into()))])])),
+    ("labels".into(), ConfigValue::object(vec![("env".into(), ConfigValue::String("prod".into())), ("tier".into(), ConfigValue::String("edge".into()))])),
+    ("note".into(), ConfigValue::Null),
+  ]);
+
+  let resolved = schema.resolve(&input).expect("resolve schema without defaults");
+  assert_eq!(resolved, input);
+  let keys: Vec<&str> = resolved.as_object().unwrap().iter().map(|(k, _)| k.as_str()).collect();
+  assert_eq!(keys, vec!["mode", "items", "labels", "note"]);
+
+  let typed: NoDefaultCfg = schema.resolve_typed(&input).expect("resolve_typed without defaults");
+  assert_eq!(
+    typed,
+    NoDefaultCfg { items: vec![Item { name: "a".into(), count: 2 }], labels: BTreeMap::from([("env".into(), "prod".into()), ("tier".into(), "edge".into())]), note: None, mode: "fast".into() }
+  );
+
+  // Invalid input on a no-default schema still reports all validation errors.
+  let bad = ConfigValue::object(vec![
+    ("mode".into(), ConfigValue::Int(99)),
+    ("items".into(), ConfigValue::Array(vec![ConfigValue::object(vec![("name".into(), ConfigValue::String("a".into()))])])),
+    ("labels".into(), ConfigValue::object(vec![("k".into(), ConfigValue::Bool(false))])),
+  ]);
+  let errs = schema.resolve(&bad).unwrap_err();
+  assert!(errs.iter().any(|e| e.path == "$.mode" && e.message.contains("no union variant matched")));
+  assert!(errs.iter().any(|e| e.path == "$.items[0]" && e.message.contains("missing required field \"count\"")));
+  assert!(errs.iter().any(|e| e.path == "$.labels.k" && e.message == "expected string, got boolean"));
+}
+
+#[test]
+fn resolve_mixed_defaults_and_already_populated_fields() {
+  let plain_nested = SchemaType::object().field("id", String::schema(), true).field("tags", Vec::<String>::schema(), false).build();
+  let defaulted_item = SchemaType::object().field("name", String::schema(), true).field_with_default("enabled", bool::schema(), ConfigValue::Bool(true)).build();
+  let schema = SchemaType::object()
+    .field("meta", plain_nested, true)
+    .field("items", SchemaType::Array { items: Box::new(defaulted_item.clone()), max_items: None }, false)
+    .field("services", SchemaType::Map { values: Box::new(defaulted_item.clone()) }, false)
+    .field("optional_item", SchemaType::Optional { inner: Box::new(defaulted_item) }, false)
+    .field_with_default("retries", u32::schema(), ConfigValue::Int(3))
+    .build();
+
+  // Case 1: All defaulted fields are already explicitly provided -> values preserved identically.
+  let fully_populated = ConfigValue::object(vec![
+    ("meta".into(), ConfigValue::object(vec![("id".into(), ConfigValue::String("m1".into())), ("tags".into(), ConfigValue::Array(vec![ConfigValue::String("v1".into())]))])),
+    ("items".into(), ConfigValue::Array(vec![ConfigValue::object(vec![("name".into(), ConfigValue::String("i1".into())), ("enabled".into(), ConfigValue::Bool(false))])])),
+    ("services".into(), ConfigValue::object(vec![("s1".into(), ConfigValue::object(vec![("name".into(), ConfigValue::String("svc".into())), ("enabled".into(), ConfigValue::Bool(false))]))])),
+    ("optional_item".into(), ConfigValue::object(vec![("name".into(), ConfigValue::String("opt".into())), ("enabled".into(), ConfigValue::Bool(false))])),
+    ("retries".into(), ConfigValue::Int(7)),
+  ]);
+  let resolved_full = schema.resolve(&fully_populated).expect("resolve fully populated");
+  assert_eq!(resolved_full, fully_populated);
+
+  // Case 2: Partial input populates only missing defaults in array, map, optional, and root while keeping plain sibling untouched.
+  let partial = ConfigValue::object(vec![
+    ("meta".into(), ConfigValue::object(vec![("id".into(), ConfigValue::String("m2".into()))])),
+    (
+      "items".into(),
+      ConfigValue::Array(vec![
+        ConfigValue::object(vec![("name".into(), ConfigValue::String("keep".into())), ("enabled".into(), ConfigValue::Bool(false))]),
+        ConfigValue::object(vec![("name".into(), ConfigValue::String("fill".into()))]),
+      ]),
+    ),
+    (
+      "services".into(),
+      ConfigValue::object(vec![
+        ("a".into(), ConfigValue::object(vec![("name".into(), ConfigValue::String("sa".into())), ("enabled".into(), ConfigValue::Bool(false))])),
+        ("b".into(), ConfigValue::object(vec![("name".into(), ConfigValue::String("sb".into()))])),
+      ]),
+    ),
+    ("optional_item".into(), ConfigValue::object(vec![("name".into(), ConfigValue::String("opt2".into()))])),
+  ]);
+  let resolved_partial = schema.resolve(&partial).expect("resolve partial");
+  assert_eq!(resolved_partial.get("retries"), Some(&ConfigValue::Int(3)));
+  assert_eq!(resolved_partial.get("items").unwrap().as_array().unwrap()[0].get("enabled"), Some(&ConfigValue::Bool(false)));
+  assert_eq!(resolved_partial.get("items").unwrap().as_array().unwrap()[1].get("enabled"), Some(&ConfigValue::Bool(true)));
+  assert_eq!(resolved_partial.get("services").unwrap().get("a").unwrap().get("enabled"), Some(&ConfigValue::Bool(false)));
+  assert_eq!(resolved_partial.get("services").unwrap().get("b").unwrap().get("enabled"), Some(&ConfigValue::Bool(true)));
+  assert_eq!(resolved_partial.get("optional_item").unwrap().get("enabled"), Some(&ConfigValue::Bool(true)));
+}
+
+#[test]
+fn resolve_union_with_mixed_default_and_non_default_variants() {
+  let no_default_obj = SchemaType::object().field("token", String::schema(), true).build();
+  let defaulted_obj = SchemaType::object().field("host", String::schema(), true).field_with_default("port", u16::schema(), ConfigValue::Int(443)).build();
+  let union = SchemaType::Union { variants: vec![no_default_obj, defaulted_obj, SchemaType::Boolean] };
+
+  // Matches first (no-default) variant without applying second variant's defaults.
+  let token_in = ConfigValue::object(vec![("token".into(), ConfigValue::String("abc".into()))]);
+  let token_out = union.resolve(&token_in).expect("resolve token variant");
+  assert_eq!(token_out, token_in);
+  assert_eq!(token_out.get("port"), None);
+
+  // Fails first variant, matches second variant and materializes its default.
+  let host_in = ConfigValue::object(vec![("host".into(), ConfigValue::String("example.com".into()))]);
+  let host_out = union.resolve(&host_in).expect("resolve defaulted host variant");
+  assert_eq!(host_out.get("host"), Some(&ConfigValue::String("example.com".into())));
+  assert_eq!(host_out.get("port"), Some(&ConfigValue::Int(443)));
+
+  // Matches third (no-default primitive) variant after skipping defaulted second variant.
+  assert_eq!(union.resolve(&ConfigValue::Bool(true)).expect("resolve bool variant"), ConfigValue::Bool(true));
+
+  // Matches no variant -> reports union failure with per-variant reasons.
+  let errs = union.resolve(&ConfigValue::Int(123)).unwrap_err();
+  assert_eq!(errs.len(), 1);
+  assert!(errs[0].message.starts_with("no union variant matched a number"));
+}
+
+#[test]
+fn resolve_respects_max_schema_depth_with_nested_defaults() {
+  // Just below MAX_SCHEMA_DEPTH: nested default is applied and validates.
+  let mut ok_schema = SchemaType::object().field_with_default("v", u32::schema(), ConfigValue::Int(42)).build();
+  let mut ok_val = ConfigValue::object(vec![]);
+  for _ in 0..(MAX_SCHEMA_DEPTH - 2) {
+    ok_schema = SchemaType::Array { items: Box::new(ok_schema), max_items: None };
+    ok_val = ConfigValue::Array(vec![ok_val]);
+  }
+  let resolved = ok_schema.resolve(&ok_val).expect("resolve just below max depth");
+  let mut cur = &resolved;
+  for _ in 0..(MAX_SCHEMA_DEPTH - 2) {
+    cur = &cur.as_array().unwrap()[0];
+  }
+  assert_eq!(cur.get("v"), Some(&ConfigValue::Int(42)));
+
+  // Exceeding MAX_SCHEMA_DEPTH: returns nesting depth exceeded error without stack overflow.
+  let too_deep_schema = SchemaType::Array { items: Box::new(SchemaType::Array { items: Box::new(ok_schema), max_items: None }), max_items: None };
+  let too_deep_val = ConfigValue::Array(vec![ConfigValue::Array(vec![ok_val])]);
+  let errs = too_deep_schema.resolve(&too_deep_val).unwrap_err();
+  assert!(errs.iter().any(|e| e.message.contains("nesting depth exceeded")), "unexpected errors: {errs:?}");
+}
