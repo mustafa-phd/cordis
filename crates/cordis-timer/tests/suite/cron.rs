@@ -367,3 +367,45 @@ fn rejects_invalid_extended_cron_tokens() {
     assert!(err.to_string().contains(expected), "expected '{expected}' in error '{err}' for '{expr}'");
   }
 }
+
+#[test]
+fn utc_offset_bounds_timestamp_overflow_and_dow_seven_step() {
+  // Positive and negative UTC offset out-of-range rejection.
+  for bad_offset in [MAX_UTC_OFFSET_SECS + 1, MIN_UTC_OFFSET_SECS - 1] {
+    let err = CronSchedule::parse_with_offset("@daily", bad_offset).unwrap_err();
+    assert!(err.to_string().contains("out of range"), "expected out of range for {bad_offset}, got '{err}'");
+    let err2 = CronSchedule::parse("@daily").unwrap().with_utc_offset(bad_offset).unwrap_err();
+    assert!(err2.to_string().contains("out of range"), "expected out of range for {bad_offset}, got '{err2}'");
+  }
+
+  // i64::MAX timestamp overflow and boundary handling.
+  let every_sec = CronSchedule::parse("* * * * * *").unwrap();
+  assert_eq!(every_sec.next_utc_secs_after(i64::MAX), None);
+  assert_eq!(every_sec.next_utc_millis_after(i64::MAX), None);
+  assert_eq!(every_sec.next_utc_secs_after(i64::MAX - 1), Some(i64::MAX));
+  assert!(every_sec.matches_utc_secs(i64::MAX));
+  assert!(!every_sec.matches_utc_millis(i64::MAX));
+
+  let pos_offset = CronSchedule::parse_with_offset("* * * * * *", 3600).unwrap();
+  assert_eq!(pos_offset.next_utc_secs_after(i64::MAX), None);
+  assert_eq!(pos_offset.next_utc_secs_after(i64::MAX - 1), None);
+  assert_eq!(pos_offset.next_utc_millis_after(i64::MAX), None);
+  assert!(!pos_offset.matches_utc_secs(i64::MAX));
+
+  // 7/2 day-of-week step expression: 7 maps to Sunday and clamps upper bound to 7 (Sunday only).
+  let dow_7_step = CronSchedule::parse("0 0 * * 7/2").unwrap();
+  // Jan 2025 Sundays are Jan 5, Jan 12, Jan 19.
+  let runs: Vec<i64> = dow_7_step.upcoming_utc_secs_after(utc(2025, 1, 1, 0, 0, 0)).take(3).collect();
+  assert_eq!(runs, vec![utc(2025, 1, 5, 0, 0, 0), utc(2025, 1, 12, 0, 0, 0), utc(2025, 1, 19, 0, 0, 0)]);
+  assert!(dow_7_step.matches_utc_secs(utc(2025, 1, 5, 0, 0, 0)));
+  assert!(!dow_7_step.matches_utc_secs(utc(2025, 1, 7, 0, 0, 0)));
+
+  // Range ending at 7 with step 2 matches Friday (5) and Sunday (7 -> 0).
+  let dow_5_to_7_step = CronSchedule::parse("0 0 * * 5-7/2").unwrap();
+  let fri_sun: Vec<i64> = dow_5_to_7_step.upcoming_utc_secs_after(utc(2025, 1, 1, 0, 0, 0)).take(3).collect();
+  assert_eq!(fri_sun, vec![utc(2025, 1, 3, 0, 0, 0), utc(2025, 1, 5, 0, 0, 0), utc(2025, 1, 10, 0, 0, 0)]);
+
+  // Out-of-bounds DOW step expressions are rejected.
+  assert!(CronSchedule::parse("0 0 * * 8/2").unwrap_err().to_string().contains("out of range"));
+  assert!(CronSchedule::parse("0 0 * * 7/0").unwrap_err().to_string().contains("step value must be > 0"));
+}
