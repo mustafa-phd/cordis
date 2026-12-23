@@ -916,6 +916,31 @@ fn accept_negotiate_media_type_rfc9110() {
   assert_eq!(negotiate_media_type(Some("application/json; q=0.1234"), &["application/json"]), None);
   assert_eq!(negotiate_media_type(Some("application/json; q=2.0"), &["application/json"]), None);
 
+  // Escaped quotes/backslashes, unterminated quotes, and trailing unescaped backslashes
+  assert_eq!(negotiate_media_type(Some(r#"text/html; note="a\"b\\c""#), &["text/html", r#"text/html; note="a\"b\\c""#]), Some(r#"text/html; note="a\"b\\c""#));
+  assert_eq!(negotiate_media_type(Some(r#"text/html; note="unterminated"#), &[r#"text/html; note="unterminated""#]), None);
+  assert_eq!(negotiate_media_type(Some(r#"text/html; note="bad\", text/plain; q=0.5"#), &["text/html", "text/plain"]), None);
+  assert_eq!(negotiate_media_type(Some(r#"text/html; note="a"extra, text/plain; q=0.5"#), &["text/html", "text/plain"]), Some("text/plain"));
+
+  // Invalid parameter name tokens are rejected
+  assert_eq!(negotiate_media_type(Some("text/html; bad name=1, text/plain; q=0.5"), &["text/html", "text/plain"]), Some("text/plain"));
+  assert_eq!(negotiate_media_type(Some("text/html; a/b=1"), &["text/html"]), None);
+
+  // Duplicate parameter keys (case-insensitive) do not inflate specificity
+  assert_eq!(
+    negotiate_media_type(Some("text/html; level=1; LEVEL=1; q=0.8, text/html; level=1; charset=utf-8; q=0.8"), &["text/html; level=1", "text/html; level=1; charset=utf-8"]),
+    Some("text/html; level=1; charset=utf-8")
+  );
+  assert_eq!(negotiate_media_type(Some("text/html; level=1; level=1; q=0.8, text/html; charset=utf-8; q=0.8"), &["text/html; charset=utf-8", "text/html; level=1"]), Some("text/html; charset=utf-8"));
+
+  // accept-ext parameters after q are ignored for media-type matching and specificity
+  assert_eq!(negotiate_media_type(Some("text/html; q=0.8; ext=1; flag=yes, text/plain; q=0.5"), &["text/plain", "text/html"]), Some("text/html"));
+  assert_eq!(negotiate_media_type(Some("text/html; q=0.8; ext1=a; ext2=b, text/html; level=1; q=0.8"), &["text/html", "text/html; level=1"]), Some("text/html; level=1"));
+
+  // Malformed */subtype wildcard is rejected
+  assert_eq!(negotiate_media_type(Some("*/html"), &["text/html"]), None);
+  assert_eq!(negotiate_media_type(Some("*/html, text/plain; q=0.5"), &["text/html", "text/plain"]), Some("text/plain"));
+
   // Request::accepts combines multiple Accept headers
   let mut headers = Headers::new();
   headers.append("Accept", "text/html; q=0.4");

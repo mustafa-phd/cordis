@@ -657,7 +657,12 @@ fn unquote_param_strict(v: &str) -> Result<Cow<'_, str>, &'static str> {
         }
         buf.push(esc);
       }
-      '"' => return Ok(if buf.is_empty() { Cow::Borrowed(&rest[..i]) } else { Cow::Owned(buf) }),
+      '"' => {
+        if chars.next().is_some() {
+          return Err("trailing characters after quoted header parameter");
+        }
+        return Ok(if buf.is_empty() { Cow::Borrowed(&rest[..i]) } else { Cow::Owned(buf) });
+      }
       _ if !buf.is_empty() => buf.push(ch),
       _ => {}
     }
@@ -1594,8 +1599,8 @@ pub mod http {
       q: f32,
     }
 
-    fn unquote_param(v: &str) -> Cow<'_, str> {
-      if v.starts_with('"') && v.ends_with('"') { unquote_param_strict(v).unwrap_or(Cow::Borrowed(v)) } else { Cow::Borrowed(v) }
+    fn unquote_param(v: &str) -> Option<Cow<'_, str>> {
+      if v.starts_with('"') { unquote_param_strict(v).ok() } else { Some(Cow::Borrowed(v)) }
     }
 
     fn parse_qvalue(s: &str) -> Option<f32> {
@@ -1627,7 +1632,7 @@ pub mod http {
       } else if ty == "*" || sub == "*" {
         return None;
       }
-      let mut params = Vec::new();
+      let mut params: Vec<(&str, Cow<'_, str>)> = Vec::new();
       let mut q = 1.0f32;
       for part in parts {
         let part = part.trim();
@@ -1636,14 +1641,19 @@ pub mod http {
         }
         let (pk, pv) = part.split_once('=')?;
         let (pk, pv) = (pk.trim(), pv.trim());
-        if pk.is_empty() || pv.is_empty() {
+        if pk.is_empty() || pv.is_empty() || !super::is_valid_http_token(pk) {
           return None;
         }
         if allow_wildcard && pk.eq_ignore_ascii_case("q") {
           q = parse_qvalue(pv)?;
           break;
         }
-        params.push((pk, unquote_param(pv)));
+        let val = unquote_param(pv)?;
+        if let Some((_, existing)) = params.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(pk)) {
+          *existing = val;
+        } else {
+          params.push((pk, val));
+        }
       }
       Some(MediaRange { ty, sub, params, q })
     }
