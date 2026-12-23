@@ -2,7 +2,7 @@ use cordis_core::{
     AccessErrorKind, Component, Context, CoreErrorKind, EffectOutput, FiberState, Service,
 };
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::Notify;
 
 #[derive(Debug)]
@@ -59,21 +59,14 @@ async fn replacement_provider_admitted_while_retiring_holder_is_unloading() {
     let dispose_fut = primary_fiber.dispose();
     tokio::pin!(dispose_fut);
 
-    // Poll until primary enters Unloading and dependent starts unloading.
-    let mut primary_unloading = false;
-    for _ in 0..20 {
-        tokio::task::yield_now().await;
-        if primary_fiber.state() == FiberState::Unloading {
-            primary_unloading = true;
-            break;
-        }
-        tokio::select! {
-            _ = &mut dispose_fut => panic!("primary should still be waiting for slow dependent"),
-            _ = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
-        }
+    // Wait until dependent enters its async disposer, guaranteeing primary is Unloading.
+    tokio::select! {
+        res = &mut dispose_fut => panic!("primary should still be waiting for slow dependent: {res:?}"),
+        () = dep_entered_dispose.notified() => {}
     }
-    assert!(
-        primary_unloading,
+    assert_eq!(
+        primary_fiber.state(),
+        FiberState::Unloading,
         "expected primary fiber to be Unloading while dependent tears down"
     );
 
@@ -93,7 +86,7 @@ async fn replacement_provider_admitted_while_retiring_holder_is_unloading() {
     assert_eq!(*val, 200);
 
     // Now let the slow dependent finish teardown so primary completes disposal.
-    release_dep.notify_waiters();
+    release_dep.notify_one();
     dispose_fut.await.unwrap();
     assert_eq!(primary_fiber.state(), FiberState::Disposed);
 
@@ -106,6 +99,7 @@ async fn replacement_provider_admitted_while_retiring_holder_is_unloading() {
 async fn replacement_with_different_type_clears_stale_typed_store_entry() {
     let root = Context::new();
     let release_dep = Arc::new(Notify::new());
+    let dep_entered_dispose = Arc::new(Notify::new());
 
     let primary = Component::new(|ctx| {
         ctx.provide(Arc::new(SvcA(1)))?;
@@ -118,10 +112,13 @@ async fn replacement_with_different_type_clears_stale_typed_store_entry() {
     assert_eq!(root.service::<SvcA>().unwrap().0, 1);
 
     let release_for_dep = Arc::clone(&release_dep);
+    let entered_for_dep = Arc::clone(&dep_entered_dispose);
     let dep = Component::new(move |_ctx| {
         let release = Arc::clone(&release_for_dep);
+        let entered = Arc::clone(&entered_for_dep);
         Ok(EffectOutput::async_disposer(move || {
             Box::pin(async move {
+                entered.notify_one();
                 release.notified().await;
                 Ok(())
             })
@@ -134,14 +131,9 @@ async fn replacement_with_different_type_clears_stale_typed_store_entry() {
 
     let dispose_fut = primary_fiber.dispose();
     tokio::pin!(dispose_fut);
-    for _ in 0..20 {
-        if primary_fiber.state() == FiberState::Unloading {
-            break;
-        }
-        tokio::select! {
-            _ = &mut dispose_fut => panic!("primary disposed prematurely"),
-            _ = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
-        }
+    tokio::select! {
+        res = &mut dispose_fut => panic!("primary disposed prematurely: {res:?}"),
+        () = dep_entered_dispose.notified() => {}
     }
     assert_eq!(primary_fiber.state(), FiberState::Unloading);
 
@@ -160,7 +152,7 @@ async fn replacement_with_different_type_clears_stale_typed_store_entry() {
     let new_svc = root.service::<SvcB>().unwrap();
     assert_eq!(new_svc.0, "v2");
 
-    release_dep.notify_waiters();
+    release_dep.notify_one();
     dispose_fut.await.unwrap();
     assert_eq!(root.service::<SvcB>().unwrap().0, "v2");
 }
@@ -276,6 +268,7 @@ async fn contenders_transfer_across_hot_reload_and_retry_when_replacement_dispos
     let root = Context::new();
     let _err_sub = root.components().on_error(|_| Ok(())).unwrap();
     let release_dep = Arc::new(Notify::new());
+    let dep_entered_dispose = Arc::new(Notify::new());
 
     let primary = Component::new(|ctx| {
         ctx.provide_named("broker", Arc::new("v1"))?;
@@ -298,10 +291,17 @@ async fn contenders_transfer_across_hot_reload_and_retry_when_replacement_dispos
 
     // Slow dependent keeps primary in `Unloading` during hot reload.
     let release_for_dep = Arc::clone(&release_dep);
+    let entered_for_dep = Arc::clone(&dep_entered_dispose);
+    let block_first_dispose = Arc::new(AtomicBool::new(true));
     let dep = Component::new(move |_ctx| {
+        if !block_first_dispose.swap(false, Ordering::SeqCst) {
+            return Ok(EffectOutput::None);
+        }
         let release = Arc::clone(&release_for_dep);
+        let entered = Arc::clone(&entered_for_dep);
         Ok(EffectOutput::async_disposer(move || {
             Box::pin(async move {
+                entered.notify_one();
                 release.notified().await;
                 Ok(())
             })
@@ -313,14 +313,9 @@ async fn contenders_transfer_across_hot_reload_and_retry_when_replacement_dispos
 
     let dispose_primary = primary_fiber.dispose();
     tokio::pin!(dispose_primary);
-    for _ in 0..20 {
-        if primary_fiber.state() == FiberState::Unloading {
-            break;
-        }
-        tokio::select! {
-            _ = &mut dispose_primary => panic!("primary should wait on slow dependent"),
-            _ = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
-        }
+    tokio::select! {
+        res = &mut dispose_primary => panic!("primary should wait on slow dependent: {res:?}"),
+        () = dep_entered_dispose.notified() => {}
     }
     assert_eq!(primary_fiber.state(), FiberState::Unloading);
 
@@ -334,7 +329,7 @@ async fn contenders_transfer_across_hot_reload_and_retry_when_replacement_dispos
     replacement_fiber.await_active().await.unwrap();
 
     // Primary finishes unloading; replacement holds the key so contender stays Failed.
-    release_dep.notify_waiters();
+    release_dep.notify_one();
     dispose_primary.await.unwrap();
     root.flush().await;
     assert_eq!(contender_fiber.state(), FiberState::Failed);
