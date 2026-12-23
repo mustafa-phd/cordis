@@ -46,13 +46,13 @@ fn payload_too_large() -> ServerError {
 }
 
 pub fn sanitize_header_value(v: &str) -> Cow<'_, str> {
-  if !v.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+  if cordis_http::is_valid_http_field_value(v) {
     return Cow::Borrowed(v);
   }
   Cow::Owned(v.chars().filter(|&c| !matches!(c, '\x00'..='\x08' | '\x0A'..='\x1F' | '\x7F')).collect())
 }
 
-use cordis_package_wasm::wire::services::http::is_valid_http_token;
+use cordis_http::is_valid_http_token;
 
 pub fn decode_percent_lenient(s: &str) -> Cow<'_, str> {
   percent_encoding::percent_decode_str(s).decode_utf8_lossy()
@@ -771,6 +771,17 @@ impl Multipart {
     }
   }
 
+  async fn fill_or_eof(&mut self, eof_msg: &str) -> Res<()> {
+    if self.fill_buf().await? { Ok(()) } else { Err(bad_multipart(eof_msg)) }
+  }
+
+  fn check_field_limit(&self, read_bytes: usize, add: usize) -> Res<()> {
+    if self.limits.max_field_bytes.is_some_and(|m| read_bytes.saturating_add(add) > m) {
+      return Err(payload_too_large());
+    }
+    Ok(())
+  }
+
   async fn consume_preamble(&mut self) -> Res<()> {
     let mut discarded = match self.state {
       MultipartState::Preamble { discarded } => discarded,
@@ -793,9 +804,7 @@ impl Multipart {
         discarded = true;
       }
       self.state = MultipartState::Preamble { discarded };
-      if !self.fill_buf().await? {
-        return Err(bad_multipart("unexpected EOF before opening boundary"));
-      }
+      self.fill_or_eof("unexpected EOF before opening boundary").await?;
     }
   }
 
@@ -821,17 +830,13 @@ impl Multipart {
         }
         return Err(bad_multipart("malformed multipart boundary delimiter"));
       }
-      if !self.fill_buf().await? {
-        return Err(bad_multipart("unexpected EOF after boundary"));
-      }
+      self.fill_or_eof("unexpected EOF after boundary").await?;
     }
   }
 
   async fn read_part_headers(&mut self) -> Res<(Option<String>, Option<String>, Option<String>, Headers)> {
     while self.buf.len() < 2 {
-      if !self.fill_buf().await? {
-        return Err(bad_multipart("unexpected EOF in part headers"));
-      }
+      self.fill_or_eof("unexpected EOF in part headers").await?;
     }
     if self.buf.starts_with(b"\r\n") {
       self.buf.advance(2);
@@ -847,9 +852,7 @@ impl Multipart {
       if self.buf.len() > self.limits.max_header_bytes {
         return Err(payload_too_large());
       }
-      if !self.fill_buf().await? {
-        return Err(bad_multipart("unexpected EOF in part headers"));
-      }
+      self.fill_or_eof("unexpected EOF in part headers").await?;
     };
     let raw = self.buf.split_to(idx);
     self.buf.advance(4);
@@ -887,9 +890,7 @@ impl Multipart {
           self.state = MultipartState::AfterBoundary;
           return Ok(None);
         }
-        if self.limits.max_field_bytes.is_some_and(|m| read_bytes.saturating_add(pos) > m) {
-          return Err(payload_too_large());
-        }
+        self.check_field_limit(read_bytes, pos)?;
         let chunk = self.buf.split_to(pos).freeze();
         self.buf.advance(self.crlf_len);
         self.state = MultipartState::AfterBoundary;
@@ -897,16 +898,12 @@ impl Multipart {
       }
       let safe = self.buf.len().saturating_sub(self.crlf_len - 1);
       if safe > 0 {
-        if self.limits.max_field_bytes.is_some_and(|m| read_bytes.saturating_add(safe) > m) {
-          return Err(payload_too_large());
-        }
+        self.check_field_limit(read_bytes, safe)?;
         read_bytes += safe;
         self.state = MultipartState::InField { read_bytes };
         return Ok(Some(self.buf.split_to(safe).freeze()));
       }
-      if !self.fill_buf().await? {
-        return Err(bad_multipart("unexpected EOF before closing boundary"));
-      }
+      self.fill_or_eof("unexpected EOF before closing boundary").await?;
     }
   }
 
@@ -1607,69 +1604,40 @@ impl<E: Clone> RouteSnapshot<E> {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
-struct PrefixNode {
-  children: HashMap<String, PrefixNode>,
-  ids: BTreeSet<u64>,
-}
-#[cfg(not(target_arch = "wasm32"))]
-impl PrefixNode {
-  fn empty(&self) -> bool {
-    self.children.is_empty() && self.ids.is_empty()
-  }
-  fn insert(&mut self, segs: &[&str], id: u64) {
-    match segs.split_first() {
-      Some((&h, rest)) => self.children.entry(h.to_owned()).or_default().insert(rest, id),
-      None => _ = self.ids.insert(id),
-    }
-  }
-  fn remove(&mut self, segs: &[String], id: u64) -> bool {
-    match segs.split_first() {
-      Some((h, rest)) => {
-        if self.children.get_mut(h).is_some_and(|c| c.remove(rest, id)) {
-          self.children.remove(h);
-        }
-      }
-      None => _ = self.ids.remove(&id),
-    }
-    self.empty()
-  }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Default)]
 struct PrefixIndex {
-  root: PrefixNode,
-  entries: HashMap<u64, Vec<String>>,
+  by_prefix: HashMap<String, BTreeSet<u64>>,
+  entries: HashMap<u64, String>,
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl PrefixIndex {
   pub fn insert(&mut self, id: u64, prefix: &str) {
-    let norm = RoutePath::new(prefix).0;
-    let segs = path_segs(&norm);
-    self.root.insert(&segs, id);
-    self.entries.insert(id, segs.into_iter().map(str::to_owned).collect());
+    let key = path_segs(&RoutePath::new(prefix).0).join("/");
+    self.by_prefix.entry(key.clone()).or_default().insert(id);
+    self.entries.insert(id, key);
   }
   pub fn remove(&mut self, id: u64) {
-    if let Some(segs) = self.entries.remove(&id) {
-      self.root.remove(&segs, id);
+    if let Some(key) = self.entries.remove(&id)
+      && let Some(ids) = self.by_prefix.get_mut(&key)
+    {
+      ids.remove(&id);
+      if ids.is_empty() {
+        self.by_prefix.remove(&key);
+      }
     }
   }
   pub fn match_longest_first(&self, path: &str) -> Vec<u64> {
-    let mut chain = Vec::new();
-    let mut node = &self.root;
-    chain.push(&node.ids);
-    let mut rest = path.trim().trim_matches('/');
-    while let Some((seg, next_rest)) = next_seg(rest) {
-      let Some(next) = node.children.get(seg) else {
-        break;
-      };
-      node = next;
-      chain.push(&node.ids);
-      rest = next_rest;
-    }
+    let trimmed = path.trim().trim_matches('/');
+    let norm: Cow<'_, str> = if trimmed.contains("//") { Cow::Owned(path_segs(trimmed).join("/")) } else { Cow::Borrowed(trimmed) };
     let mut out = Vec::new();
-    for ids in chain.into_iter().rev() {
-      out.extend(ids.iter().rev().copied());
+    let mut cur: &str = &norm;
+    loop {
+      if let Some(ids) = self.by_prefix.get(cur) {
+        out.extend(ids.iter().rev().copied());
+      }
+      if cur.is_empty() {
+        break;
+      }
+      cur = cur.rsplit_once('/').map_or("", |(parent, _)| parent);
     }
     out
   }
@@ -2349,39 +2317,68 @@ pub mod server {
     }
   }
 
-  macro_rules! impl_http_verbs {
-    ($mode:ident) => {
-        impl_http_verbs!(@emit $mode: get / get_async => "GET", post / post_async => "POST", put / put_async => "PUT", patch / patch_async => "PATCH", delete / delete_async => "DELETE", head / head_async => "HEAD", options / options_async => "OPTIONS", all / all_async => "ALL");
+  macro_rules! impl_route_methods {
+    (server) => {
+      impl_route_methods!(@common (ctx: &Context,) (ctx,) register_route fallback);
     };
-    (@emit server: $($f:ident / $fa:ident => $m:literal),*) => {
-        $(
-            pub fn $f(&self, ctx: &Context, p: impl Into<RoutePath>, h: HttpMiddleware, o: RouteOptions) -> RouteRes {
-                self.register_route(ctx, $m, p, h, o)
-            }
-            pub fn $fa<F, Fut>(&self, ctx: &Context, p: impl Into<RoutePath>, h: F) -> RouteRes
-            where
-                F: Fn(Request, Response) -> Fut + Send + Sync + 'static,
-                Fut: std::future::Future<Output = Res> + Send + 'static,
-            {
-                self.on(ctx, $m, p, h)
-            }
-        )*
+    (group) => {
+      impl_route_methods!(@common () () register_http fallback);
     };
-    (@emit group: $($f:ident / $fa:ident => $m:literal),*) => {
-        $(
-            pub fn $f(&self, p: impl Into<RoutePath>, h: HttpMiddleware, o: RouteOptions) -> RouteRes {
-                self.register_http($m, p, h, o)
-            }
-            pub fn $fa<F, Fut>(&self, p: impl Into<RoutePath>, h: F) -> RouteRes
-            where
-                F: Fn(Request, Response) -> Fut + Send + Sync + 'static,
-                Fut: std::future::Future<Output = Res> + Send + 'static,
-            {
-                self.on($m, p, h)
-            }
-        )*
+    (@common ($($ctx_arg:ident: $ctx_ty:ty,)?) ($($ctx_pass:ident,)?) $reg:ident $fb:ident) => {
+      pub fn on<F, Fut>(&self, $($ctx_arg: $ctx_ty,)? m: &str, p: impl Into<RoutePath>, h: F) -> RouteRes
+      where
+        F: Fn(Request, Response) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Res> + Send + 'static,
+      {
+        self.on_with_options($($ctx_pass,)? m, p, RouteOptions::new(), h)
+      }
+      pub fn on_with_options<F, Fut>(&self, $($ctx_arg: $ctx_ty,)? m: &str, p: impl Into<RoutePath>, o: RouteOptions, h: F) -> RouteRes
+      where
+        F: Fn(Request, Response) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Res> + Send + 'static,
+      {
+        self.$reg($($ctx_pass,)? m, p, async_handler(h), o)
+      }
+      impl_route_methods!(@verbs ($($ctx_arg: $ctx_ty,)?) ($($ctx_pass,)?) $reg:
+        get / get_async => "GET", post / post_async => "POST", put / put_async => "PUT", patch / patch_async => "PATCH",
+        delete / delete_async => "DELETE", head / head_async => "HEAD", options / options_async => "OPTIONS", all / all_async => "ALL"
+      );
+      pub fn register_wasm_route(&self, $($ctx_arg: $ctx_ty,)? m: &str, p: impl Into<RoutePath>, h: WasmPluginHandler, o: RouteOptions) -> RouteRes {
+        self.register_typed_wasm_route($($ctx_pass,)? m, p, wasm_plugin_to_http(h), o)
+      }
+      pub fn register_typed_wasm_route(&self, $($ctx_arg: $ctx_ty,)? m: &str, p: impl Into<RoutePath>, h: WasmHttpHandler, o: RouteOptions) -> RouteRes {
+        self.$reg($($ctx_pass,)? m, p, typed_wasm_middleware(h), o)
+      }
+      pub fn fallback_async<F, Fut>(&self, $($ctx_arg: $ctx_ty,)? h: F) -> Res<Arc<FallbackHandle>>
+      where
+        F: Fn(Request, Response) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Res> + Send + 'static,
+      {
+        self.$fb($($ctx_pass,)? async_handler(h))
+      }
+      pub fn fallback_typed_wasm(&self, $($ctx_arg: $ctx_ty,)? h: WasmHttpHandler) -> Res<Arc<FallbackHandle>> {
+        self.$fb($($ctx_pass,)? typed_wasm_middleware(h))
+      }
+      pub fn fallback_wasm(&self, $($ctx_arg: $ctx_ty,)? h: WasmPluginHandler) -> Res<Arc<FallbackHandle>> {
+        self.fallback_typed_wasm($($ctx_pass,)? wasm_plugin_to_http(h))
+      }
     };
-}
+    (@verbs $ca:tt $cp:tt $reg:ident: $($f:ident / $fa:ident => $m:literal),*) => {
+      $(impl_route_methods!(@verb $ca $cp $reg $f / $fa => $m);)*
+    };
+    (@verb ($($ctx_arg:ident: $ctx_ty:ty,)?) ($($ctx_pass:ident,)?) $reg:ident $f:ident / $fa:ident => $m:literal) => {
+      pub fn $f(&self, $($ctx_arg: $ctx_ty,)? p: impl Into<RoutePath>, h: HttpMiddleware, o: RouteOptions) -> RouteRes {
+        self.$reg($($ctx_pass,)? $m, p, h, o)
+      }
+      pub fn $fa<F, Fut>(&self, $($ctx_arg: $ctx_ty,)? p: impl Into<RoutePath>, h: F) -> RouteRes
+      where
+        F: Fn(Request, Response) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Res> + Send + 'static,
+      {
+        self.on($($ctx_pass,)? $m, p, h)
+      }
+    };
+  }
 
   #[derive(Clone)]
   pub struct Server {
@@ -2574,30 +2571,9 @@ pub mod server {
       self.state.routes.store(Arc::new(reg.snapshot()));
       Ok(handle)
     }
-    pub fn on<F, Fut>(&self, ctx: &Context, m: &str, p: impl Into<RoutePath>, h: F) -> RouteRes
-    where
-      F: Fn(Request, Response) -> Fut + Send + Sync + 'static,
-      Fut: std::future::Future<Output = Res> + Send + 'static,
-    {
-      self.on_with_options(ctx, m, p, RouteOptions::new(), h)
-    }
-    pub fn on_with_options<F, Fut>(&self, ctx: &Context, m: &str, p: impl Into<RoutePath>, o: RouteOptions, h: F) -> RouteRes
-    where
-      F: Fn(Request, Response) -> Fut + Send + Sync + 'static,
-      Fut: std::future::Future<Output = Res> + Send + 'static,
-    {
-      self.register_route(ctx, m, p, async_handler(h), o)
-    }
-    impl_http_verbs!(server);
+    impl_route_methods!(server);
     pub fn fallback(&self, ctx: &Context, h: HttpMiddleware) -> Res<Arc<FallbackHandle>> {
       self.prefix_fallback(ctx, "/", h, RouteOptions::new())
-    }
-    pub fn fallback_async<F, Fut>(&self, ctx: &Context, h: F) -> Res<Arc<FallbackHandle>>
-    where
-      F: Fn(Request, Response) -> Fut + Send + Sync + 'static,
-      Fut: std::future::Future<Output = Res> + Send + 'static,
-    {
-      self.fallback(ctx, async_handler(h))
     }
     pub fn prefix_fallback(&self, ctx: &Context, prefix: impl Into<RoutePath>, h: HttpMiddleware, options: RouteOptions) -> Res<Arc<FallbackHandle>> {
       let base = self.resolve_prefix(ctx);
@@ -2617,18 +2593,6 @@ pub mod server {
       table.fallbacks.insert(id, Arc::new((desc, h)));
       table.index.insert(id, &full_prefix);
       Ok(handle)
-    }
-    pub fn fallback_typed_wasm(&self, ctx: &Context, h: WasmHttpHandler) -> Res<Arc<FallbackHandle>> {
-      self.fallback(ctx, typed_wasm_middleware(h))
-    }
-    pub fn fallback_wasm(&self, ctx: &Context, h: WasmPluginHandler) -> Res<Arc<FallbackHandle>> {
-      self.fallback_typed_wasm(ctx, wasm_plugin_to_http(h))
-    }
-    pub fn register_wasm_route(&self, ctx: &Context, m: &str, p: impl Into<RoutePath>, h: WasmPluginHandler, o: RouteOptions) -> RouteRes {
-      self.register_typed_wasm_route(ctx, m, p, wasm_plugin_to_http(h), o)
-    }
-    pub fn register_typed_wasm_route(&self, ctx: &Context, m: &str, p: impl Into<RoutePath>, h: WasmHttpHandler, o: RouteOptions) -> RouteRes {
-      self.register_route(ctx, m, p, typed_wasm_middleware(h), o)
     }
     pub fn group(&self, ctx: &Context, prefix: impl Into<String>) -> RouteGroup {
       RouteGroup { server: self.clone(), ctx: ctx.clone(), prefix: prefix_from_path(prefix.into()), options: RouteOptions::new(), hooks: RouteHooks::new() }
@@ -2840,43 +2804,10 @@ pub mod server {
       let full = join_prefix(&self.prefix, p.into().as_str());
       self.server.register_route(&self.ctx, m, full, wrap_with_hooks(cb, hooks), opts)
     }
-    pub fn on<F, Fut>(&self, m: &str, p: impl Into<RoutePath>, h: F) -> RouteRes
-    where
-      F: Fn(Request, Response) -> Fut + Send + Sync + 'static,
-      Fut: std::future::Future<Output = Res> + Send + 'static,
-    {
-      self.on_with_options(m, p, RouteOptions::new(), h)
-    }
-    pub fn on_with_options<F, Fut>(&self, m: &str, p: impl Into<RoutePath>, o: RouteOptions, h: F) -> RouteRes
-    where
-      F: Fn(Request, Response) -> Fut + Send + Sync + 'static,
-      Fut: std::future::Future<Output = Res> + Send + 'static,
-    {
-      self.register_http(m, p, async_handler(h), o)
-    }
-    impl_http_verbs!(group);
-    pub fn register_wasm_route(&self, m: &str, p: impl Into<RoutePath>, h: WasmPluginHandler, o: RouteOptions) -> RouteRes {
-      self.register_typed_wasm_route(m, p, wasm_plugin_to_http(h), o)
-    }
-    pub fn register_typed_wasm_route(&self, m: &str, p: impl Into<RoutePath>, h: WasmHttpHandler, o: RouteOptions) -> RouteRes {
-      self.register_http(m, p, typed_wasm_middleware(h), o)
-    }
+    impl_route_methods!(group);
     pub fn fallback(&self, h: HttpMiddleware) -> Res<Arc<FallbackHandle>> {
       let wrapped = wrap_with_hooks(h, self.hooks.clone());
       self.server.prefix_fallback(&self.ctx, self.prefix.as_str(), wrapped, self.options.clone())
-    }
-    pub fn fallback_async<F, Fut>(&self, h: F) -> Res<Arc<FallbackHandle>>
-    where
-      F: Fn(Request, Response) -> Fut + Send + Sync + 'static,
-      Fut: std::future::Future<Output = Res> + Send + 'static,
-    {
-      self.fallback(async_handler(h))
-    }
-    pub fn fallback_typed_wasm(&self, h: WasmHttpHandler) -> Res<Arc<FallbackHandle>> {
-      self.fallback(typed_wasm_middleware(h))
-    }
-    pub fn fallback_wasm(&self, h: WasmPluginHandler) -> Res<Arc<FallbackHandle>> {
-      self.fallback_typed_wasm(wasm_plugin_to_http(h))
     }
   }
 
@@ -3170,8 +3101,6 @@ pub mod server {
     detail: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     code: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    issues: Option<&'a [ValidationIssue]>,
   }
 
   #[derive(serde::Serialize)]
@@ -3180,8 +3109,6 @@ pub mod server {
     message: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     code: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    issues: Option<&'a [ValidationIssue]>,
   }
 
   async fn handle_error(state: &Arc<ServerState>, req: &Request, res: &Response, err: ServerError) {
@@ -3192,12 +3119,11 @@ pub mod server {
         return;
       }
     }
-    let (status, msg, code, extra, issues) = match err {
-      ServerError::Http(e) => (e.status, e.message, e.code, e.headers, None),
-      ServerError::Validation(e) => (400, "Validation failed".into(), Some("VALIDATION_ERROR".into()), vec![], Some(e.issues)),
+    let (status, msg, code, extra) = match err {
+      ServerError::Http(e) => (e.status, e.message, e.code, e.headers),
       ServerError::Internal(_) | ServerError::Core(_) => {
         let detail = if state.config.expose_internal_errors { err.to_string() } else { default_status_message(500).into() };
-        (500, detail, Some("INTERNAL_ERROR".into()), vec![], None)
+        (500, detail, Some("INTERNAL_ERROR".into()), vec![])
       }
     };
     res.status(status);
@@ -3205,11 +3131,10 @@ pub mod server {
       res.append_header(k, v);
     }
     let (ct, body) = match state.config.error_format {
-      ErrorFormat::ProblemDetails => (
-        "application/problem+json",
-        to_json_vec(&ProblemErrorBody { r#type: "about:blank", title: default_status_message(status), status, detail: &msg, code: code.as_deref(), issues: issues.as_deref() }).unwrap_or_default(),
-      ),
-      ErrorFormat::Legacy => ("application/json", to_json_vec(&LegacyErrorBody { status, message: &msg, code: code.as_deref(), issues: issues.as_deref() }).unwrap_or_default()),
+      ErrorFormat::ProblemDetails => {
+        ("application/problem+json", to_json_vec(&ProblemErrorBody { r#type: "about:blank", title: default_status_message(status), status, detail: &msg, code: code.as_deref() }).unwrap_or_default())
+      }
+      ErrorFormat::Legacy => ("application/json", to_json_vec(&LegacyErrorBody { status, message: &msg, code: code.as_deref() }).unwrap_or_default()),
     };
     res.set_header_str("content-type", ct).native_bytes(ntex::util::Bytes::from(body));
   }

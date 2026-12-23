@@ -15,12 +15,13 @@ cors = []
 acl = []
 rate-limit = ["forwarded"]
 ssr = ["dep:cordis-ssr"]
-tls = ["dep:rustls", "ntex/rustls"]
+tls = ["dep:rustls", "ntex/rustls", "cordis-http/tls"]
 compression = ["dep:brotli", "dep:flate2"]
 
 [dependencies]
 bytes = { workspace = true }
 cordis-core = { path = "../cordis-core" }
+cordis-http = { path = "../cordis-http", default-features = false }
 cordis-package-wasm = { path = "../cordis-package-wasm", default-features = false }
 cordis-ssr = { path = "../cordis-ssr", optional = true }
 futures-util = { workspace = true }
