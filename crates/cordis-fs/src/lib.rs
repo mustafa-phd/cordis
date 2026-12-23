@@ -1373,22 +1373,81 @@ pub mod glob {
     Fail,
   }
   #[derive(Debug, Clone)]
+  enum CompiledPat {
+    Wild(Box<[Box<str>]>),
+    Seq(Vec<Pat>),
+  }
+  impl CompiledPat {
+    fn matches(&self, text: &str, mode: StepMode) -> bool {
+      match self {
+        Self::Wild(segs) => match_wildcard_segs(segs, text, mode),
+        Self::Seq(seq) => match_seq(seq, text, mode),
+      }
+    }
+    fn prefix_dirs(&self) -> Vec<String> {
+      match self {
+        Self::Wild(segs) => segs.iter().take_while(|s| !s.is_empty() && s.as_ref() != "." && s.as_ref() != ".." && !has_wild(s)).map(|s| (**s).to_owned()).collect(),
+        Self::Seq(seq) => pat_prefix_dirs(seq),
+      }
+    }
+    fn max_depth(&self) -> Option<usize> {
+      match self {
+        Self::Wild(segs) => (!segs.iter().any(|s| &**s == "**")).then_some(segs.len()),
+        Self::Seq(seq) => Some(pat_max_slashes(seq)? + 1),
+      }
+    }
+    fn can_end_with_slash(&self) -> bool {
+      match self {
+        Self::Wild(segs) => segs.last().is_some_and(|s| &**s == "**" || (segs.len() > 1 && s.bytes().all(|b| b == b'*'))),
+        Self::Seq(seq) => pat_can_end_with_slash(seq),
+      }
+    }
+    fn first_segments(&self) -> Option<Vec<String>> {
+      match self {
+        Self::Wild(segs) => (segs.len() > 1 && !has_wild(&segs[0])).then(|| vec![(*segs[0]).to_owned()]),
+        Self::Seq(seq) => extract_first_segments(seq),
+      }
+    }
+    fn required_ext(&self) -> Option<String> {
+      match self {
+        Self::Wild(segs) => {
+          let last = segs.last()?;
+          let (_, ext) = last.rsplit_once('.')?;
+          (&**last != "**" && !ext.is_empty() && !has_wild(ext)).then(|| ext.to_owned())
+        }
+        Self::Seq(seq) => extract_required_ext(seq),
+      }
+    }
+    fn first_byte(&self) -> Option<u8> {
+      match self {
+        Self::Wild(segs) => segs.first().and_then(|s| s.as_bytes().first().copied()).filter(|&b| b != b'*' && b != b'?'),
+        Self::Seq(seq) => extract_first_byte(seq),
+      }
+    }
+  }
+  #[derive(Debug, Clone)]
   enum PatRepr {
     Lit(String),
-    Seq(Vec<Pat>),
+    Compiled(CompiledPat),
   }
   #[derive(Debug, Clone)]
   pub struct GlobPattern(PatRepr);
   impl GlobPattern {
     pub fn compile(pat: &str) -> Self {
       let p = pat.trim_end_matches('/');
-      Self(as_literal(p, false).map_or_else(|| PatRepr::Seq(parse_seq(p, p, false, 0, true, &mut 0, usize::MAX).unwrap()), PatRepr::Lit))
+      Self(if let Some(lit) = as_literal(p, false) {
+        PatRepr::Lit(lit)
+      } else if let Some(segs) = as_wildcard_segments(p, false) {
+        PatRepr::Compiled(CompiledPat::Wild(segs))
+      } else {
+        PatRepr::Compiled(CompiledPat::Seq(parse_seq(p, p, false, 0, true, &mut 0, usize::MAX).unwrap()))
+      })
     }
     pub fn matches(&self, path: &str) -> bool {
       let p = path.trim_start_matches('/');
       match &self.0 {
         PatRepr::Lit(l) => l == p,
-        PatRepr::Seq(seq) => match_seq(seq, p, StepMode::Exact),
+        PatRepr::Compiled(pat) => pat.matches(p, StepMode::Exact),
       }
     }
   }
@@ -1397,7 +1456,7 @@ pub mod glob {
     literals: HashSet<String>,
     literal_ancestors: HashSet<String>,
     dir_literals: HashSet<String>,
-    patterns: Vec<Vec<Pat>>,
+    patterns: Vec<CompiledPat>,
     seg_buckets: HashMap<String, Vec<usize>>,
     ext_buckets: HashMap<String, Vec<usize>>,
     byte_buckets: HashMap<u8, Vec<usize>>,
@@ -1417,7 +1476,7 @@ pub mod glob {
       m
     }
     fn check_buckets(&self, s: &str, mode: StepMode, check_all_exts: bool) -> bool {
-      let any = |v: &[usize]| v.iter().any(|&i| match_seq(&self.patterns[i], s, mode));
+      let any = |v: &[usize]| v.iter().any(|&i| self.patterns[i].matches(s, mode));
       self.seg_buckets.get(s.split('/').next().unwrap_or(s)).is_some_and(|v| any(v))
         || self.byte_buckets.get(&s.as_bytes()[0]).is_some_and(|v| any(v))
         || if check_all_exts {
@@ -1440,14 +1499,14 @@ pub mod glob {
           || (self.has_trailing_slash_pat && self.check_buckets(n, StepMode::TrailingSlash, false)))
     }
     pub fn static_prefix_dirs(&self) -> Vec<String> {
-      common_prefix(self.literals.iter().map(|l| split_valid_prefix_dirs(l.rsplit_once('/').map_or("", |(d, _)| d))).chain(self.patterns.iter().map(|s| pat_prefix_dirs(s))))
+      common_prefix(self.literals.iter().map(|l| split_valid_prefix_dirs(l.rsplit_once('/').map_or("", |(d, _)| d))).chain(self.patterns.iter().map(CompiledPat::prefix_dirs)))
     }
     pub fn max_depth(&self) -> Option<usize> {
       if self.literals.is_empty() && self.patterns.is_empty() {
         return Some(0);
       }
       let best = self.literals.iter().map(|l| l.trim_end_matches('/').bytes().filter(|&b| b == b'/').count() + 1).max().unwrap_or(0);
-      self.patterns.iter().try_fold(best, |b, seq| Some(b.max(pat_max_slashes(seq)? + 1)))
+      self.patterns.iter().try_fold(best, |b, pat| Some(b.max(pat.max_depth()?)))
     }
     pub fn can_match_under(&self, dir_rel: &str) -> bool {
       let d = dir_rel.trim_matches('/');
@@ -1464,21 +1523,89 @@ pub mod glob {
         self.literals.insert(lit);
         return Ok(());
       }
-      let seq = parse_seq(t, raw, true, 0, true, &mut self.states, MAX_EXPANDED)?;
-      self.has_trailing_slash_pat |= pat_can_end_with_slash(&seq);
+      let pat = if let Some(segs) = as_wildcard_segments(t, true) {
+        self.states = self.states.saturating_add(t.chars().count());
+        if self.states > MAX_EXPANDED {
+          return Err(GlobError::PatternTooComplex { pattern: raw.into(), max_states: MAX_EXPANDED });
+        }
+        CompiledPat::Wild(segs)
+      } else {
+        CompiledPat::Seq(parse_seq(t, raw, true, 0, true, &mut self.states, MAX_EXPANDED)?)
+      };
+      self.has_trailing_slash_pat |= pat.can_end_with_slash();
       let idx = self.patterns.len();
-      if let Some(segs) = extract_first_segments(&seq) {
+      if let Some(segs) = pat.first_segments() {
         segs.into_iter().for_each(|s| self.seg_buckets.entry(s).or_default().push(idx));
-      } else if let Some(ext) = extract_required_ext(&seq) {
+      } else if let Some(ext) = pat.required_ext() {
         self.ext_buckets.entry(ext).or_default().push(idx);
-      } else if let Some(b) = extract_first_byte(&seq) {
+      } else if let Some(b) = pat.first_byte() {
         self.byte_buckets.entry(b).or_default().push(idx);
       } else {
         self.fallback.push(idx);
       }
-      self.patterns.push(seq);
+      self.patterns.push(pat);
       Ok(())
     }
+  }
+  fn has_wild(s: &str) -> bool {
+    s.bytes().any(|b| b == b'*' || b == b'?')
+  }
+  fn as_wildcard_segments(s: &str, braces: bool) -> Option<Box<[Box<str>]>> {
+    if s.bytes().any(|b| b == b'\\' || b == b'[' || (braces && b == b'{')) {
+      return None;
+    }
+    Some(s.trim_start_matches('/').split('/').map(Box::from).collect())
+  }
+  fn next_seg<'a>(rem: &mut Option<&'a str>) -> Option<&'a str> {
+    let s = (*rem)?;
+    match s.split_once('/') {
+      Some((head, tail)) => {
+        *rem = Some(tail);
+        Some(head)
+      }
+      None => {
+        *rem = None;
+        Some(s)
+      }
+    }
+  }
+  fn match_wildcard_segs(segs: &[Box<str>], text: &str, mode: StepMode) -> bool {
+    let (mut pi, mut rem, mut trailing) = (0usize, Some(text), mode == StepMode::TrailingSlash);
+    let mut star: Option<(usize, Option<&str>, bool)> = None;
+    loop {
+      while segs.get(pi).is_some_and(|s| &**s == "**") {
+        pi += 1;
+        if pi == segs.len() {
+          return true;
+        }
+        star = Some((pi, rem, trailing));
+      }
+      let seg = if let Some(s) = next_seg(&mut rem) {
+        s
+      } else if trailing {
+        trailing = false;
+        ""
+      } else {
+        break;
+      };
+      if pi < segs.len() && cordis_core::wildcard_match(&segs[pi], seg) {
+        pi += 1;
+        continue;
+      }
+      let Some((sp, mut sr, mut st)) = star else {
+        return false;
+      };
+      if next_seg(&mut sr).is_none() {
+        if st {
+          st = false;
+        } else {
+          return false;
+        }
+      }
+      star = Some((sp, sr, st));
+      (pi, rem, trailing) = (sp, sr, st);
+    }
+    if mode == StepMode::Prefix { star.is_some() || pi < segs.len() } else { segs[pi..].iter().all(|s| &**s == "**") }
   }
   fn insert_literal_ancestors(ancestors: &mut HashSet<String>, lit: &str) {
     let mut end = lit.len();
