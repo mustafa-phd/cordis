@@ -120,4 +120,7 @@ class Guest(plugin.exports.Guest):
         raise ValueError(f"unknown method: {method}")
 
     def dispose(self) -> None:
-        host.emit("lifecycle:disposed", encode_postcard_str(PLUGIN_NAME))
+        try:
+            host.emit("lifecycle:disposed", encode_postcard_str(PLUGIN_NAME))
+        except Exception:
+            pass

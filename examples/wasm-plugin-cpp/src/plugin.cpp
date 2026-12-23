@@ -176,8 +176,12 @@ void exports_cordis_plugin_guest_dispose(void) {
     write_postcard_string(encoded, kPluginName);
     plugin_string_t topic;
     plugin_list_u8_t data = { .ptr = encoded.data(), .len = encoded.size() };
+    uint32_t delivered = 0;
+    plugin_string_t err = {};
     plugin_string_set(&topic, "lifecycle:disposed");
-    (void)cordis_plugin_host_emit(&topic, &data);
+    if (!cordis_plugin_host_emit(&topic, &data, &delivered, &err)) {
+        plugin_string_free(&err);
+    }
 }
 
 }  // extern "C"

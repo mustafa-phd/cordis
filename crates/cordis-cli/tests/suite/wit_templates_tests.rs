@@ -122,3 +122,157 @@ fn wit_world_validation_removes_plugin_with_schema_and_js_ts_presets_work() {
   assert_eq!(BuiltinTemplate::from_name("wasm-plugin-js"), Some(BuiltinTemplate::WasmPluginJs));
   assert_eq!(BuiltinTemplate::from_name("wasm-plugin-ts"), Some(BuiltinTemplate::WasmPluginTs));
 }
+
+fn extract_call_args(source: &str, callee: &str) -> Vec<Vec<String>> {
+  let mut calls = Vec::new();
+  let mut search_from = 0;
+  while let Some(rel) = source[search_from..].find(callee) {
+    let start = search_from + rel;
+    let after_name = start + callee.len();
+    let prev_ok = start == 0 || !source[..start].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+    search_from = after_name;
+    if !prev_ok {
+      continue;
+    }
+    let rest = &source[after_name..];
+    let ws_len = rest.len() - rest.trim_start().len();
+    let open_idx = after_name + ws_len;
+    if !source[open_idx..].starts_with('(') {
+      continue;
+    }
+    let mut depth = 0usize;
+    let mut arg_start = open_idx + 1;
+    let mut args = Vec::new();
+    for (offset, ch) in source[open_idx..].char_indices() {
+      match ch {
+        '(' => depth += 1,
+        ')' => {
+          depth -= 1;
+          if depth == 0 {
+            let tail = source[arg_start..open_idx + offset].trim();
+            if !tail.is_empty() || !args.is_empty() {
+              args.push(tail.to_string());
+            }
+            calls.push(args);
+            search_from = open_idx + offset + 1;
+            break;
+          }
+        }
+        ',' if depth == 1 => {
+          args.push(source[arg_start..open_idx + offset].trim().to_string());
+          arg_start = open_idx + offset + 1;
+        }
+        _ => {}
+      }
+    }
+  }
+  calls
+}
+
+fn assert_c_emit_contract(label: &str, source: &str) {
+  let calls = extract_call_args(source, "cordis_plugin_host_emit");
+  assert!(!calls.is_empty(), "{label} must call cordis_plugin_host_emit");
+  for args in calls {
+    assert_eq!(args.len(), 4, "{label} must call cordis_plugin_host_emit with 4 arguments (&topic, &data, &delivered, &err), got {args:?}");
+    assert!(args.iter().all(|arg| !arg.is_empty()), "{label} has empty argument in cordis_plugin_host_emit call: {args:?}");
+    let err_arg = &args[3];
+    let free_call = format!("plugin_string_free({err_arg})");
+    assert!(source.contains(&free_call), "{label} must free emit error string with `{free_call}`");
+  }
+}
+
+fn extract_js_dispose_body(source: &str) -> Option<&str> {
+  let start = source.find("dispose(")?;
+  let brace_rel = source[start..].find('{')?;
+  let body_start = start + brace_rel + 1;
+  let mut depth = 1usize;
+  for (offset, ch) in source[body_start..].char_indices() {
+    match ch {
+      '{' => depth += 1,
+      '}' => {
+        depth -= 1;
+        if depth == 0 {
+          return Some(&source[body_start..body_start + offset]);
+        }
+      }
+      _ => {}
+    }
+  }
+  None
+}
+
+fn assert_js_dispose_guards_emit(label: &str, source: &str) {
+  let body = extract_js_dispose_body(source).unwrap_or_else(|| panic!("{label} missing dispose() block"));
+  let try_idx = body.find("try").unwrap_or_else(|| panic!("{label} dispose() must guard emit with try/catch"));
+  let emit_idx = body.find("emit(").unwrap_or_else(|| panic!("{label} dispose() must call emit(...)"));
+  let catch_idx = body.find("catch").unwrap_or_else(|| panic!("{label} dispose() must guard emit with try/catch"));
+  assert!(try_idx < emit_idx && emit_idx < catch_idx, "{label} dispose() must wrap emit(...) inside try {{ ... }} catch");
+}
+
+fn extract_py_dispose_body(source: &str) -> Option<String> {
+  let mut lines = source.lines();
+  let def_line = lines.find(|line| line.trim_start().starts_with("def dispose("))?;
+  let def_indent = def_line.len() - def_line.trim_start().len();
+  let mut body = Vec::new();
+  for line in lines {
+    if line.trim().is_empty() {
+      body.push(line);
+      continue;
+    }
+    let indent = line.len() - line.trim_start().len();
+    if indent <= def_indent {
+      break;
+    }
+    body.push(line);
+  }
+  Some(body.join("\n"))
+}
+
+fn assert_py_dispose_guards_emit(label: &str, source: &str) {
+  let body = extract_py_dispose_body(source).unwrap_or_else(|| panic!("{label} missing def dispose(...)"));
+  let try_idx = body.find("try:").unwrap_or_else(|| panic!("{label} dispose() must guard host.emit with try/except"));
+  let emit_idx = body.find("host.emit(").unwrap_or_else(|| panic!("{label} dispose() must call host.emit(...)"));
+  let except_idx = body.find("except").unwrap_or_else(|| panic!("{label} dispose() must guard host.emit with try/except"));
+  assert!(try_idx < emit_idx && emit_idx < except_idx, "{label} dispose() must wrap host.emit(...) inside try/except");
+}
+
+#[test]
+fn polyglot_examples_and_templates_enforce_emit_arity_and_dispose_guards() {
+  assert_eq!(extract_call_args("(void)cordis_plugin_host_emit(&topic, &data);", "cordis_plugin_host_emit"), vec![vec!["&topic".to_string(), "&data".to_string()]]);
+
+  let root = workspace_root();
+
+  for rel in [
+    "examples/wasm-plugin-c/src/plugin.c", "examples/wasm-plugin-cpp/src/plugin.cpp", "crates/cordis-cli/templates/wasm-plugin-c/src/plugin.c",
+    "crates/cordis-cli/templates/wasm-plugin-cpp/src/plugin.cpp",
+  ] {
+    let body = std::fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+    assert_c_emit_contract(rel, &body);
+  }
+
+  for (tpl, file_path) in [(BuiltinTemplate::WasmPluginC, "src/plugin.c"), (BuiltinTemplate::WasmPluginCpp, "src/plugin.cpp")] {
+    let file = tpl.files().iter().find(|f| f.path == file_path).unwrap_or_else(|| panic!("{} missing {file_path}", tpl.name()));
+    assert_c_emit_contract(&format!("embedded {}:{}", tpl.name(), file_path), file.contents);
+  }
+
+  for rel in [
+    "examples/wasm-plugin-js/src/plugin.js", "examples/wasm-plugin-ts/src/plugin.ts", "crates/cordis-cli/templates/wasm-plugin-js/src/plugin.js",
+    "crates/cordis-cli/templates/wasm-plugin-ts/src/plugin.ts",
+  ] {
+    let body = std::fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+    assert_js_dispose_guards_emit(rel, &body);
+  }
+
+  for (tpl, file_path) in [(BuiltinTemplate::WasmPluginJs, "src/plugin.js"), (BuiltinTemplate::WasmPluginTs, "src/plugin.ts")] {
+    let file = tpl.files().iter().find(|f| f.path == file_path).unwrap_or_else(|| panic!("{} missing {file_path}", tpl.name()));
+    assert_js_dispose_guards_emit(&format!("embedded {}:{}", tpl.name(), file_path), file.contents);
+  }
+
+  for rel in ["examples/wasm-plugin-python/app.py", "crates/cordis-cli/templates/wasm-plugin-python/app.py"] {
+    let body = std::fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+    assert_py_dispose_guards_emit(rel, &body);
+  }
+
+  let py_file = BuiltinTemplate::WasmPluginPython.files().iter().find(|f| f.path == "app.py").expect("wasm-plugin-python missing app.py");
+  assert_py_dispose_guards_emit("embedded wasm-plugin-python:app.py", py_file.contents);
+}

@@ -206,7 +206,11 @@ void exports_cordis_plugin_guest_dispose(void) {
     if (write_postcard_string(out_buf, sizeof(out_buf), &out_len, PLUGIN_NAME)) {
         plugin_string_t topic;
         plugin_list_u8_t data = { .ptr = out_buf, .len = out_len };
+        uint32_t delivered = 0;
+        plugin_string_t err = { 0 };
         plugin_string_set(&topic, "lifecycle:disposed");
-        (void)cordis_plugin_host_emit(&topic, &data);
+        if (!cordis_plugin_host_emit(&topic, &data, &delivered, &err)) {
+            plugin_string_free(&err);
+        }
     }
 }
