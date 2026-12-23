@@ -491,7 +491,7 @@ async fn plugin_update_propagates_apply_error_and_records_failed_state() {
   assert_eq!(reports.lock().unwrap().len(), 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fiber_update_propagates_apply_timeout_missing_service_and_concurrent_disposal() {
   use cordis_core::Component;
   use std::time::Duration;

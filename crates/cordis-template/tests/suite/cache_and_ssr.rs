@@ -210,23 +210,43 @@ fn cache_eviction_path_normalization_compile_error_non_leak_and_component_owner(
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn template_watcher_invalidates_normalized_absolute_and_relative_paths() {
-  use cordis_fs::Fs;
+  use cordis_fs::{Fs, WatchOptions};
   use cordis_template::TemplateWatcher;
+  use std::path::{Path, PathBuf};
   use std::sync::{
     Arc, Mutex, RwLock,
     atomic::{AtomicU64, Ordering},
   };
   use std::time::{Duration, SystemTime, UNIX_EPOCH};
+  use tokio::sync::{Notify, oneshot};
 
-  static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
-  let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-  let dir = std::env::temp_dir().join(format!("cordis-tpl-watch-{}-{nonce}", NEXT_DIR.fetch_add(1, Ordering::Relaxed)));
-  let sub = dir.join("sub");
+  struct TempDirGuard(PathBuf);
+  impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+      static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
+      let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+      let path = std::env::temp_dir().join(format!("{prefix}-{}-{}-{nonce}", std::process::id(), NEXT_DIR.fetch_add(1, Ordering::Relaxed)));
+      std::fs::create_dir_all(&path).unwrap();
+      Self(path)
+    }
+
+    fn path(&self) -> &Path {
+      &self.0
+    }
+  }
+  impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+      let _ = std::fs::remove_dir_all(&self.0);
+    }
+  }
+
+  let dir = TempDirGuard::new("cordis-tpl-watch");
+  let sub = dir.path().join("sub");
   std::fs::create_dir_all(&sub).unwrap();
   let file_rel = sub.join("page.cordis");
   std::fs::write(&file_rel, "<p>v1</p>").unwrap();
 
-  let canonical_dir = std::fs::canonicalize(&dir).unwrap();
+  let canonical_dir = std::fs::canonicalize(dir.path()).unwrap();
   let canonical_file = canonical_dir.join("sub/page.cordis");
 
   let cache = Arc::new(RwLock::new(TemplateCache::new()));
@@ -239,32 +259,55 @@ async fn template_watcher_invalidates_normalized_absolute_and_relative_paths() {
 
   let events = Arc::new(Mutex::new(Vec::new()));
   let ev_sink = Arc::clone(&events);
+  let inv_notify = Arc::new(Notify::new());
+  let inv_notify_cb = Arc::clone(&inv_notify);
   let fs = Fs::new();
   let _mount = fs.mount("file://", Arc::new(cordis_fs::LocalFs::new())).unwrap();
   let watch_url = url::Url::from_directory_path(&canonical_dir).unwrap();
-  let watcher = TemplateWatcher::watch(
-    &fs,
-    watch_url,
+
+  // Exercise TemplateWatcher::watch constructor as well as deterministic attach + on_ready.
+  TemplateWatcher::watch(&fs, watch_url.clone(), Arc::clone(&cache), Some(10), None).unwrap().dispose();
+
+  let fs_watcher = fs.watch(watch_url, WatchOptions { filter: None, debounce_ms: Some(10) }).unwrap();
+  let (ready_tx, ready_rx) = oneshot::channel::<()>();
+  let ready_cell = Arc::new(Mutex::new(Some(ready_tx)));
+  let _ready_unsub = fs_watcher.on_ready(move || {
+    if let Some(tx) = ready_cell.lock().unwrap().take() {
+      let _ = tx.send(());
+    }
+  });
+  let watcher = TemplateWatcher::attach(
+    fs_watcher,
     Arc::clone(&cache),
-    Some(10),
     Some(Arc::new(move |inv| {
       ev_sink.lock().unwrap().push(inv);
+      inv_notify_cb.notify_one();
     })),
-  )
-  .unwrap();
+  );
+  tokio::time::timeout(Duration::from_secs(5), ready_rx).await.expect("timed out waiting for template watcher readiness").expect("watcher ready channel closed");
 
-  tokio::time::sleep(Duration::from_millis(50)).await;
-  std::fs::write(&canonical_file, "<p>v2</p>").unwrap();
-
-  let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-  while tokio::time::Instant::now() < deadline {
-    let rel_gone = cache.read().unwrap().get_by_path("sub/page.cordis").is_none();
-    let abs_gone = cache.read().unwrap().get_by_path(&canonical_file).is_none();
-    if rel_gone && abs_gone {
-      break;
+  let wait_for_eviction = |reason: &'static str| {
+    let cache = Arc::clone(&cache);
+    let canonical_file = canonical_file.clone();
+    let inv_notify = Arc::clone(&inv_notify);
+    async move {
+      tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+          let rel_gone = cache.read().unwrap().get_by_path("sub/page.cordis").is_none();
+          let abs_gone = cache.read().unwrap().get_by_path(&canonical_file).is_none();
+          if rel_gone && abs_gone {
+            break;
+          }
+          inv_notify.notified().await;
+        }
+      })
+      .await
+      .unwrap_or_else(|_| panic!("timed out waiting for template cache invalidation ({reason})"));
     }
-    tokio::time::sleep(Duration::from_millis(25)).await;
-  }
+  };
+
+  std::fs::write(&canonical_file, "<p>v2</p>").unwrap();
+  wait_for_eviction("modify").await;
 
   assert!(cache.read().unwrap().get_by_path("sub/page.cordis").is_none(), "relative cached entry should be invalidated");
   assert!(cache.read().unwrap().get_by_path(&canonical_file).is_none(), "absolute cached entry should be invalidated");
@@ -277,20 +320,11 @@ async fn template_watcher_invalidates_normalized_absolute_and_relative_paths() {
     c.compile_and_insert(&canonical_file, "<p>abs2</p>").unwrap();
   }
   std::fs::remove_dir_all(&sub).unwrap();
-  let deadline2 = tokio::time::Instant::now() + Duration::from_secs(3);
-  while tokio::time::Instant::now() < deadline2 {
-    let rel_gone = cache.read().unwrap().get_by_path("sub/page.cordis").is_none();
-    let abs_gone = cache.read().unwrap().get_by_path(&canonical_file).is_none();
-    if rel_gone && abs_gone {
-      break;
-    }
-    tokio::time::sleep(Duration::from_millis(25)).await;
-  }
+  wait_for_eviction("remove_dir").await;
   assert!(cache.read().unwrap().get_by_path("sub/page.cordis").is_none(), "relative cached entry should be removed on RemoveDir");
   assert!(cache.read().unwrap().get_by_path(&canonical_file).is_none(), "absolute cached entry should be removed on RemoveDir");
 
   watcher.dispose();
-  let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]

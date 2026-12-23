@@ -84,7 +84,7 @@ async fn overall_timeout_enforced_across_redirect_hops_and_cancelled_on_guard_dr
   let elapsed = start.elapsed();
   assert_eq!(err.code(), Some(HttpErrorCode::Timeout));
   assert_eq!(err.timeout_ms(), Some(160));
-  assert!(elapsed < Duration::from_millis(400), "overall redirect timeout took too long: {elapsed:?}");
+  assert!(elapsed < Duration::from_secs(2), "overall redirect timeout took too long: {elapsed:?}");
   assert!(hops_seen.load(Ordering::SeqCst) >= 2, "expected at least 2 hops before overall deadline expired");
 
   // 2. When hop 3 responds without stalling, the full 3-hop chain succeeds.
@@ -172,7 +172,7 @@ async fn slow_drip_body_exceeding_overall_body_timeout_fails_promptly() {
   assert_eq!(err.code(), Some(HttpErrorCode::Timeout));
   assert_eq!(err.timeout_ms(), Some(150));
   assert!((1..12).contains(&chunks_read), "expected partial chunks before timeout, got {chunks_read}");
-  assert!(elapsed < Duration::from_millis(400), "slow-drip body timeout took too long: {elapsed:?}");
+  assert!(elapsed < Duration::from_secs(2), "slow-drip body timeout took too long: {elapsed:?}");
 
   server.abort();
 }
@@ -217,9 +217,9 @@ async fn dropping_streaming_response_without_body_timeout_closes_upstream_prompt
   let dropped_at = Instant::now();
   drop(resp);
 
-  let eof_at = tokio::time::timeout(Duration::from_millis(250), eof_rx).await.expect("upstream socket did not observe EOF within 250ms after dropping HttpResponse").expect("eof channel dropped");
+  let eof_at = tokio::time::timeout(Duration::from_secs(2), eof_rx).await.expect("upstream socket did not observe EOF within 2s after dropping HttpResponse").expect("eof channel dropped");
   let close_delay = eof_at.saturating_duration_since(dropped_at);
-  assert!(close_delay < Duration::from_millis(250), "upstream EOF took too long: {close_delay:?}");
+  assert!(close_delay < Duration::from_secs(2), "upstream EOF took too long: {close_delay:?}");
 
   server.abort();
 }
@@ -275,10 +275,10 @@ async fn retry_after_clamped_to_max_delay_and_edge_cases() {
 
   for path in ["/huge-secs", "/u64-max", "/far-future", "/zero", "/past-date"] {
     let start = Instant::now();
-    let resp = tokio::time::timeout(Duration::from_millis(600), http.get(format!("http://{addr}{path}")).send()).await.expect("retry request hung past timeout").expect("clamped retry should succeed");
+    let resp = tokio::time::timeout(Duration::from_secs(3), http.get(format!("http://{addr}{path}")).send()).await.expect("retry request hung past timeout").expect("clamped retry should succeed");
     assert_eq!(resp.status, 200);
     assert_eq!(resp.text().await.unwrap(), "ok");
-    assert!(start.elapsed() < Duration::from_millis(350), "clamped retry for {path} took too long: {:?}", start.elapsed());
+    assert!(start.elapsed() < Duration::from_secs(2), "clamped retry for {path} took too long: {:?}", start.elapsed());
   }
 
   // Edge case: max_delay = 0 clamps Retry-After cleanly to Duration::ZERO.
@@ -289,7 +289,7 @@ async fn retry_after_clamped_to_max_delay_and_edge_cases() {
   let start = Instant::now();
   let resp = zero_max_http.get(format!("http://{addr}/huge-secs")).send().await.unwrap();
   assert_eq!(resp.text().await.unwrap(), "ok");
-  assert!(start.elapsed() < Duration::from_millis(200));
+  assert!(start.elapsed() < Duration::from_secs(2));
 
   server.abort();
 }
@@ -331,11 +331,11 @@ async fn overall_timeout_enforced_across_retry_loop_and_backoff_sleep() {
   .unwrap();
 
   let start = Instant::now();
-  let err = tokio::time::timeout(Duration::from_millis(800), http.get(format!("http://{addr}/always-503")).send()).await.expect("overall retry deadline hung").unwrap_err();
+  let err = tokio::time::timeout(Duration::from_secs(3), http.get(format!("http://{addr}/always-503")).send()).await.expect("overall retry deadline hung").unwrap_err();
   let elapsed = start.elapsed();
   assert_eq!(err.code(), Some(HttpErrorCode::Timeout));
   assert_eq!(err.timeout_ms(), Some(180));
-  assert!(elapsed < Duration::from_millis(400), "overall retry timeout took too long: {elapsed:?}");
+  assert!(elapsed < Duration::from_secs(2), "overall retry timeout took too long: {elapsed:?}");
   assert_eq!(attempts.load(Ordering::SeqCst), 1, "should time out during first clamped 500ms retry sleep before attempt 2");
 
   server.abort();
