@@ -70,9 +70,19 @@ impl ConfigObject {
     }
   }
   pub fn remove(&mut self, key: &str) -> Option<ConfigValue> {
-    let removed = self.entries.remove(self.pos(key)?).1;
-    if self.index.take().is_some() && self.entries.len() > OBJECT_INDEX_THRESHOLD {
-      self.rebuild_index();
+    let idx = self.pos(key)?;
+    let removed = self.entries.swap_remove(idx).1;
+    if let Some(ref mut map) = self.index {
+      if self.entries.len() <= OBJECT_INDEX_THRESHOLD {
+        self.index = None;
+      } else {
+        map.remove(key);
+        if let Some((moved_key, _)) = self.entries.get(idx)
+          && let Some(slot) = map.get_mut(moved_key)
+        {
+          *slot = idx;
+        }
+      }
     }
     Some(removed)
   }
