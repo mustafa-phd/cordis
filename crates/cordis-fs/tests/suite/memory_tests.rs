@@ -1102,3 +1102,101 @@ async fn failed_copy_stream_preserves_preexisting_target_file_and_directory() {
   assert!(fs.exists("memb:///existing_dir").await.unwrap());
   assert_eq!(fs.read_text("memb:///existing_dir/inside.txt", None).await.unwrap(), "safe");
 }
+
+#[tokio::test]
+async fn memory_mkdir_resolves_symlinks_with_local_parity() {
+  use cordis_fs::MkdirOptions;
+
+  let mem = Arc::new(MemoryFs::new());
+  let fs = Fs::with_base_url("memory:///").unwrap();
+  let _guard = fs.mount("memory:", Arc::clone(&mem) as Arc<dyn FsProvider>).unwrap();
+
+  fs.mkdir("dir", MkdirOptions::default()).await.unwrap();
+  fs.write_file("file.txt", "hello", WriteOptions::default()).await.unwrap();
+  fs.symlink("dir", "link").await.unwrap();
+  fs.symlink("file.txt", "file_link").await.unwrap();
+  fs.symlink("missing", "dangling").await.unwrap();
+  fs.symlink("loop_b", "loop_a").await.unwrap();
+  fs.symlink("loop_a", "loop_b").await.unwrap();
+
+  // Watcher on resolved target directory observes CreateDir through symlink.
+  let events = Arc::new(Mutex::new(Vec::<(String, WatchEventKind)>::new()));
+  let w = fs.watch("memory:///dir", WatchOptions::default()).unwrap();
+  let ev_cb = Arc::clone(&events);
+  let _u = w.on_event(move |ev| lock(&ev_cb).push((ev.url.to_string(), ev.kind)));
+
+  // 1. Parent symlink to directory: non-recursive and recursive creation succeed.
+  fs.mkdir("link/sub", MkdirOptions { recursive: false }).await.unwrap();
+  assert_eq!(fs.stat("dir/sub", StatOptions { follow: false }).await.unwrap().entry_type, EntryType::Directory);
+
+  fs.mkdir("link/a/b", MkdirOptions { recursive: true }).await.unwrap();
+  assert_eq!(fs.stat("dir/a/b", StatOptions { follow: false }).await.unwrap().entry_type, EntryType::Directory);
+  assert_eq!(*lock(&events), vec![("memory:///link/sub".to_owned(), WatchEventKind::CreateDir), ("memory:///link/a/b".to_owned(), WatchEventKind::CreateDir)]);
+  w.dispose();
+
+  // 2. Leaf symlink to existing directory: recursive returns Ok(()), non-recursive returns AlreadyExists.
+  fs.mkdir("link", MkdirOptions { recursive: true }).await.unwrap();
+  assert_eq!(fs.mkdir("link", MkdirOptions { recursive: false }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+
+  // 3. Symlink to regular file: parent fails with NotADirectory, leaf fails with AlreadyExists.
+  assert_eq!(fs.mkdir("file_link/sub", MkdirOptions { recursive: false }).await.unwrap_err().code, FsErrorCode::NotADirectory);
+  assert_eq!(fs.mkdir("file_link/sub", MkdirOptions { recursive: true }).await.unwrap_err().code, FsErrorCode::NotADirectory);
+  assert_eq!(fs.mkdir("file_link", MkdirOptions { recursive: false }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert_eq!(fs.mkdir("file_link", MkdirOptions { recursive: true }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+
+  // 4. Dangling symlink: never creates target; leaf -> AlreadyExists, parent non-recursive -> NotFound, parent recursive -> AlreadyExists.
+  assert_eq!(fs.mkdir("dangling", MkdirOptions { recursive: false }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert_eq!(fs.mkdir("dangling", MkdirOptions { recursive: true }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert_eq!(fs.mkdir("dangling/sub", MkdirOptions { recursive: false }).await.unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(fs.mkdir("dangling/sub", MkdirOptions { recursive: true }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert!(!fs.exists("missing").await.unwrap(), "mkdir through or on dangling symlink must not create target");
+
+  // 5. Symlink loop: parent fails with InvalidPath; leaf non-recursive -> AlreadyExists, recursive -> InvalidPath.
+  assert_eq!(fs.mkdir("loop_a/sub", MkdirOptions { recursive: false }).await.unwrap_err().code, FsErrorCode::InvalidPath);
+  assert_eq!(fs.mkdir("loop_a/sub", MkdirOptions { recursive: true }).await.unwrap_err().code, FsErrorCode::InvalidPath);
+  assert_eq!(fs.mkdir("loop_a", MkdirOptions { recursive: false }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert_eq!(fs.mkdir("loop_a", MkdirOptions { recursive: true }).await.unwrap_err().code, FsErrorCode::InvalidPath);
+
+  // 6. Verify parity against LocalFs on Unix.
+  #[cfg(all(feature = "local", unix))]
+  {
+    use std::os::unix::fs::symlink;
+
+    let tmp = crate::common::TempDir::new("mem-mkdir-symlink-parity");
+    let root = tmp.path();
+    std::fs::create_dir(root.join("dir")).unwrap();
+    std::fs::write(root.join("file.txt"), "hello").unwrap();
+    symlink("dir", root.join("link")).unwrap();
+    symlink("file.txt", root.join("file_link")).unwrap();
+    symlink("missing", root.join("dangling")).unwrap();
+    symlink("loop_b", root.join("loop_a")).unwrap();
+    symlink("loop_a", root.join("loop_b")).unwrap();
+
+    let local_fs = Fs::new();
+    let _local_guard = local_fs.mount("file:", Arc::new(cordis_fs::local::LocalFs::new())).unwrap();
+
+    local_fs.mkdir(tmp.url("link/sub"), MkdirOptions { recursive: false }).await.unwrap();
+    assert!(root.join("dir/sub").is_dir());
+
+    local_fs.mkdir(tmp.url("link/a/b"), MkdirOptions { recursive: true }).await.unwrap();
+    assert!(root.join("dir/a/b").is_dir());
+
+    local_fs.mkdir(tmp.url("link"), MkdirOptions { recursive: true }).await.unwrap();
+    assert_eq!(local_fs.mkdir(tmp.url("link"), MkdirOptions { recursive: false }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+
+    assert_eq!(local_fs.mkdir(tmp.url("file_link/sub"), MkdirOptions { recursive: false }).await.unwrap_err().code, FsErrorCode::NotADirectory);
+    assert_eq!(local_fs.mkdir(tmp.url("file_link/sub"), MkdirOptions { recursive: true }).await.unwrap_err().code, FsErrorCode::NotADirectory);
+    assert_eq!(local_fs.mkdir(tmp.url("file_link"), MkdirOptions { recursive: false }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+    assert_eq!(local_fs.mkdir(tmp.url("file_link"), MkdirOptions { recursive: true }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+
+    assert_eq!(local_fs.mkdir(tmp.url("dangling"), MkdirOptions { recursive: false }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+    assert_eq!(local_fs.mkdir(tmp.url("dangling"), MkdirOptions { recursive: true }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+    assert_eq!(local_fs.mkdir(tmp.url("dangling/sub"), MkdirOptions { recursive: false }).await.unwrap_err().code, FsErrorCode::NotFound);
+    assert_eq!(local_fs.mkdir(tmp.url("dangling/sub"), MkdirOptions { recursive: true }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+    assert!(!root.join("missing").exists());
+
+    assert_eq!(local_fs.mkdir(tmp.url("loop_a/sub"), MkdirOptions { recursive: false }).await.unwrap_err().code, FsErrorCode::InvalidPath);
+    assert_eq!(local_fs.mkdir(tmp.url("loop_a/sub"), MkdirOptions { recursive: true }).await.unwrap_err().code, FsErrorCode::InvalidPath);
+    assert_eq!(local_fs.mkdir(tmp.url("loop_a"), MkdirOptions { recursive: false }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  }
+}

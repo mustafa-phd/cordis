@@ -1159,17 +1159,25 @@ mod imp {
       if rel.as_os_str().is_empty() {
         return Err(fserr(FsErrorCode::IsADirectory, url, "is a directory"));
       }
-      let (resolved_rel, _) = resolve_rel_in_dir(&vd.dir, &vd.root, &vd.canon_root, &rel, false, url, false).map_err(&map_missing_if_match)?;
-      if resolved_rel.as_os_str().is_empty() {
-        return Err(fserr(FsErrorCode::IsADirectory, url, "is a directory"));
-      }
-      let leaf = resolved_rel.file_name().ok_or_else(|| fserr(FsErrorCode::InvalidPath, url, "no filename"))?.to_os_string();
-      let par_rel = resolved_rel.parent().unwrap_or_else(|| Path::new(""));
+      let (par_rel, leaf) = if opts.exclusive {
+        let leaf = rel.file_name().ok_or_else(|| fserr(FsErrorCode::InvalidPath, url, "no filename"))?.to_os_string();
+        let par = rel.parent().unwrap_or_else(|| Path::new(""));
+        let resolved_par = if par.as_os_str().is_empty() { PathBuf::new() } else { resolve_rel_in_dir(&vd.dir, &vd.root, &vd.canon_root, par, true, url, false).map_err(&map_missing_if_match)?.0 };
+        (resolved_par, leaf)
+      } else {
+        let (resolved_rel, _) = resolve_rel_in_dir(&vd.dir, &vd.root, &vd.canon_root, &rel, false, url, false).map_err(&map_missing_if_match)?;
+        if resolved_rel.as_os_str().is_empty() {
+          return Err(fserr(FsErrorCode::IsADirectory, url, "is a directory"));
+        }
+        let leaf = resolved_rel.file_name().ok_or_else(|| fserr(FsErrorCode::InvalidPath, url, "no filename"))?.to_os_string();
+        let par_rel = resolved_rel.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+        (par_rel, leaf)
+      };
       let handle =
         if par_rel.as_os_str().is_empty() { DirHandle::Cached(Arc::clone(&vd)) } else { DirHandle::Owned(vd.dir.open_dir(par_rel).map_err(|e| map_missing_if_match(map_conf_err(e, url, Op::Mut)))?) };
       (handle, leaf, true)
     } else {
-      let dest_path = if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+      let dest_path = if !opts.exclusive && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
         let resolved_url = resolve_realpath_sync(path, false, None, None, url, false).map_err(&map_missing_if_match)?;
         to_path(&resolved_url)?.0
       } else {
@@ -1199,11 +1207,11 @@ mod imp {
       if st.entry_type == EntryType::Directory {
         return Err(fserr(FsErrorCode::IsADirectory, url, "is a directory"));
       }
-      if st.entry_type != EntryType::File {
-        return Err(fserr(FsErrorCode::NotSupported, url, format!("cannot replace {:?}", st.entry_type)));
-      }
       if opts.exclusive {
         return Err(fserr(FsErrorCode::AlreadyExists, url, "file exists"));
+      }
+      if st.entry_type != EntryType::File {
+        return Err(fserr(FsErrorCode::NotSupported, url, format!("cannot replace {:?}", st.entry_type)));
       }
       if st.mode.is_some_and(|m| (m & 0o222) == 0) {
         return Err(fserr(FsErrorCode::PermissionDenied, url, "permission denied"));

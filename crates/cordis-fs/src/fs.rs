@@ -835,7 +835,7 @@ impl Fs {
     }
     let owns = |loc: &Url| self.match_mount(loc).is_some_and(|m| m.id == mount.id);
     let canon_root = conf_root(self.policy.as_deref(), &canon, FsPermissionSet::WRITE);
-    let (dest, stats) = match with_conf(s_conf(canon_root), resolve_write_target(&canon, &mount.prefix, p, &owns, staged)).await {
+    let (dest, stats) = match with_conf(s_conf(canon_root), resolve_write_target(&canon, &mount.prefix, p, &owns, staged, opts.exclusive)).await {
       Ok(v) => v,
       Err(err) => {
         if let Some(ref exp) = opts.if_match
