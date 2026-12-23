@@ -476,6 +476,322 @@ async fn local_fs_watch_policy_blocks_preexisting_and_dynamic_symlink_escapes() 
 
 #[cfg(all(feature = "local", unix))]
 #[tokio::test]
+async fn local_fs_watch_dynamic_in_policy_directory_symlink() {
+    use std::os::unix::fs::symlink;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    let unique = format!(
+        "cordis-fs-watch-dyn-symlink-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let raw_root = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(raw_root.join("allowed/sub")).unwrap();
+    let root = std::fs::canonicalize(&raw_root).unwrap();
+
+    let allowed_dir = root.join("allowed");
+    let internal_sub = allowed_dir.join("sub");
+    let allowed_url = Url::from_directory_path(&allowed_dir).unwrap();
+
+    let fs = Fs::new();
+    let _guard = fs
+        .mount("file:", Arc::new(cordis_fs::LocalFs::new()))
+        .unwrap();
+    let scoped = fs
+        .with_intercept(FsIntercept::allow(
+            allowed_url.as_str(),
+            FsPermissionSet::ALL,
+        ))
+        .unwrap();
+
+    let watcher = scoped
+        .watch(allowed_url.clone(), WatchOptions::default())
+        .expect("watch on allowed dir succeeds");
+
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let ready_cell = Arc::new(Mutex::new(Some(ready_tx)));
+    let _unsub_ready = watcher.on_ready(move || {
+        if let Some(tx) = ready_cell.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+    });
+
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<cordis_fs::WatchEvent>();
+    let _unsub_ev = watcher.on_event(move |ev| {
+        let _ = ev_tx.send(ev);
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), ready_rx)
+        .await
+        .expect("timed out waiting for watcher on_ready")
+        .expect("watcher on_ready channel");
+
+    // Dynamically create an in-policy directory symlink and write through its target.
+    symlink(&internal_sub, allowed_dir.join("dyn_link")).unwrap();
+    std::fs::write(internal_sub.join("via_dyn.txt"), b"dynamic-ok").unwrap();
+
+    let mut recorded = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = ev_rx.recv().await.expect("watch event channel closed");
+            let matched = ev.url.as_str().ends_with("/dyn_link/via_dyn.txt");
+            recorded.push(ev);
+            if matched {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("timed out waiting for /dyn_link/via_dyn.txt event, got: {recorded:?}")
+    });
+
+    watcher.dispose();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(all(feature = "local", unix))]
+#[tokio::test]
+async fn local_fs_watch_symlink_removal_stops_alias_fanout() {
+    use std::os::unix::fs::symlink;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    let unique = format!(
+        "cordis-fs-watch-remove-symlink-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let raw_root = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(raw_root.join("allowed/sub")).unwrap();
+    let root = std::fs::canonicalize(&raw_root).unwrap();
+
+    let allowed_dir = root.join("allowed");
+    let internal_sub = allowed_dir.join("sub");
+    let link_path = allowed_dir.join("removable_link");
+    symlink(&internal_sub, &link_path).unwrap();
+
+    let allowed_url = Url::from_directory_path(&allowed_dir).unwrap();
+
+    let fs = Fs::new();
+    let _guard = fs
+        .mount("file:", Arc::new(cordis_fs::LocalFs::new()))
+        .unwrap();
+    let scoped = fs
+        .with_intercept(FsIntercept::allow(
+            allowed_url.as_str(),
+            FsPermissionSet::ALL,
+        ))
+        .unwrap();
+
+    let watcher = scoped
+        .watch(allowed_url.clone(), WatchOptions::default())
+        .expect("watch on allowed dir succeeds");
+
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let ready_cell = Arc::new(Mutex::new(Some(ready_tx)));
+    let _unsub_ready = watcher.on_ready(move || {
+        if let Some(tx) = ready_cell.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+    });
+
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<cordis_fs::WatchEvent>();
+    let _unsub_ev = watcher.on_event(move |ev| {
+        let _ = ev_tx.send(ev);
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), ready_rx)
+        .await
+        .expect("timed out waiting for watcher on_ready")
+        .expect("watcher on_ready channel");
+
+    // Verify alias fan-out works before removal.
+    std::fs::write(internal_sub.join("before_remove.txt"), b"before").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = ev_rx.recv().await.expect("watch event channel closed");
+            if ev
+                .url
+                .as_str()
+                .ends_with("/removable_link/before_remove.txt")
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for before_remove.txt via symlink");
+
+    // Remove the symlink and wait for its removal event to be processed.
+    std::fs::remove_file(&link_path).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = ev_rx.recv().await.expect("watch event channel closed");
+            if ev.url.as_str().ends_with("/removable_link")
+                && matches!(ev.kind, cordis_fs::WatchEventKind::Remove)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for removable_link removal event");
+
+    // Write another file into the target dir and a sentinel; no event should fan out
+    // under the removed symlink path.
+    std::fs::write(internal_sub.join("after_remove.txt"), b"after").unwrap();
+    std::fs::write(allowed_dir.join("sentinel.txt"), b"done").unwrap();
+
+    let mut post_remove = Vec::new();
+    let mut saw_canonical = false;
+    let mut saw_sentinel = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(saw_canonical && saw_sentinel) {
+            let ev = ev_rx.recv().await.expect("watch event channel closed");
+            if ev.url.as_str().ends_with("/sub/after_remove.txt") {
+                saw_canonical = true;
+            }
+            if ev.url.as_str().ends_with("/sentinel.txt") {
+                saw_sentinel = true;
+            }
+            post_remove.push(ev);
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for post-remove events (saw_canonical={saw_canonical}, saw_sentinel={saw_sentinel}), got: {post_remove:?}"
+        )
+    });
+
+    watcher.dispose();
+
+    for ev in &post_remove {
+        assert!(
+            !ev.url.as_str().contains("/removable_link/after_remove.txt"),
+            "stale symlink alias leaked event after removal: {ev:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(all(feature = "local", unix))]
+#[tokio::test]
+async fn local_fs_watch_symlink_cycles_do_not_hang_or_loop() {
+    use std::os::unix::fs::symlink;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    let unique = format!(
+        "cordis-fs-watch-symlink-cycles-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let raw_root = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(raw_root.join("allowed/a")).unwrap();
+    std::fs::create_dir_all(raw_root.join("allowed/b")).unwrap();
+    let root = std::fs::canonicalize(&raw_root).unwrap();
+
+    let allowed_dir = root.join("allowed");
+    let dir_a = allowed_dir.join("a");
+    let dir_b = allowed_dir.join("b");
+
+    // Self-cycle, parent-cycle, mutual directory cycle, and ELOOP symlink-to-symlink cycle.
+    symlink(&allowed_dir, allowed_dir.join("self_loop")).unwrap();
+    symlink(&allowed_dir, dir_a.join("parent_loop")).unwrap();
+    symlink(&dir_b, dir_a.join("to_b")).unwrap();
+    symlink(&dir_a, dir_b.join("to_a")).unwrap();
+    symlink(allowed_dir.join("eloop_b"), allowed_dir.join("eloop_a")).unwrap();
+    symlink(allowed_dir.join("eloop_a"), allowed_dir.join("eloop_b")).unwrap();
+
+    let allowed_url = Url::from_directory_path(&allowed_dir).unwrap();
+
+    let fs = Fs::new();
+    let _guard = fs
+        .mount("file:", Arc::new(cordis_fs::LocalFs::new()))
+        .unwrap();
+    let scoped = fs
+        .with_intercept(FsIntercept::allow(
+            allowed_url.as_str(),
+            FsPermissionSet::ALL,
+        ))
+        .unwrap();
+
+    let watcher = scoped
+        .watch(allowed_url.clone(), WatchOptions::default())
+        .expect("watch on cyclic tree succeeds without hanging");
+
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let ready_cell = Arc::new(Mutex::new(Some(ready_tx)));
+    let _unsub_ready = watcher.on_ready(move || {
+        if let Some(tx) = ready_cell.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+    });
+
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<cordis_fs::WatchEvent>();
+    let _unsub_ev = watcher.on_event(move |ev| {
+        let _ = ev_tx.send(ev);
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), ready_rx)
+        .await
+        .expect("timed out waiting for watcher on_ready on cyclic tree")
+        .expect("watcher on_ready channel");
+
+    // Write files in both sides of the mutual cycle plus a sentinel.
+    std::fs::write(dir_a.join("ping.txt"), b"ping").unwrap();
+    std::fs::write(allowed_dir.join("cycle_sentinel.txt"), b"ok").unwrap();
+
+    let mut recorded = Vec::new();
+    let mut saw_canonical = false;
+    let mut saw_alias = false;
+    let mut saw_sentinel = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(saw_canonical && saw_alias && saw_sentinel) {
+            let ev = ev_rx.recv().await.expect("watch event channel closed");
+            if ev.url.as_str().ends_with("/a/ping.txt") {
+                saw_canonical = true;
+            }
+            if ev.url.as_str().ends_with("/b/to_a/ping.txt") {
+                saw_alias = true;
+            }
+            if ev.url.as_str().ends_with("/cycle_sentinel.txt") {
+                saw_sentinel = true;
+            }
+            recorded.push(ev);
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("timed out waiting for cyclic tree watch events, got: {recorded:?}")
+    });
+
+    watcher.dispose();
+
+    // Ensure self_loop and parent_loop did not produce recursive fan-out paths.
+    for ev in &recorded {
+        let url_str = ev.url.as_str();
+        assert!(
+            !url_str.contains("/self_loop/") && !url_str.contains("/parent_loop/"),
+            "ancestor cycle symlink should not fan out events: {ev:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(all(feature = "local", unix))]
+#[tokio::test]
 async fn local_fs_resolve_and_stat_respects_follow_and_policy() {
     use std::os::unix::fs::symlink;
 
