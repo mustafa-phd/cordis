@@ -3,8 +3,8 @@
 use crate::wasm_bridges::{decode_rpc, encode_rpc};
 use cordis_core::lock::lock;
 use cordis_package_wasm::{
-  KvDeleteRequest, KvDeleteResponse, KvExistsRequest, KvExistsResponse, KvGetRequest, KvGetResponse, KvListKeysPrefixRequest, KvListKeysRequest, KvListKeysResponse, KvSetRequest, KvSetWithTtlRequest,
-  SERVICE_KV, WasmRpcService,
+  KvDeleteRequest, KvDeleteResponse, KvExistsRequest, KvExistsResponse, KvGetRequest, KvGetResponse, KvIncrementRequest, KvIncrementResponse, KvListKeysPrefixRequest, KvListKeysRequest,
+  KvListKeysResponse, KvSetRequest, KvSetWithTtlRequest, SERVICE_KV, WasmRpcService,
 };
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -81,6 +81,33 @@ impl KvStore {
       g.expiry_heap.push(Reverse((exp, version, store.clone(), key.clone())));
     }
     g.stores.entry(store).or_default().insert(key, KvEntry { value, expires_at, version });
+  }
+
+  pub fn increment(&self, store: String, key: String, delta: i64, ttl_ms: Option<u64>) -> Result<i64, String> {
+    let now = Instant::now();
+    let mut g = lock(&self.inner);
+    g.purge_expired(now);
+    let existing = g.stores.get(&store).and_then(|b| b.get(&key)).filter(|e| e.expires_at.is_none_or(|t| t > now));
+    let (current, existing_exp) = match existing {
+      Some(e) => {
+        let s = std::str::from_utf8(&e.value).map_err(|_| "kv value is not a valid UTF-8 integer".to_owned())?;
+        let val = s.trim().parse::<i64>().map_err(|_| "kv value is not a valid i64 integer".to_owned())?;
+        (val, e.expires_at)
+      }
+      None => (0, None),
+    };
+    let next = current.checked_add(delta).ok_or_else(|| "kv increment overflow".to_owned())?;
+    g.next_version = g.next_version.wrapping_add(1);
+    let version = g.next_version;
+    let expires_at = match ttl_ms {
+      Some(ms) => now.checked_add(Duration::from_millis(ms)),
+      None => existing_exp,
+    };
+    if let Some(exp) = expires_at {
+      g.expiry_heap.push(Reverse((exp, version, store.clone(), key.clone())));
+    }
+    g.stores.entry(store).or_default().insert(key, KvEntry { value: next.to_string().into_bytes(), expires_at, version });
+    Ok(next)
   }
 
   pub fn delete(&self, store: &str, key: &str) -> bool {
@@ -174,6 +201,17 @@ pub fn kv_rpc_service(store: KvStore) -> WasmRpcService {
       let req: KvListKeysPrefixRequest = decode_rpc(&payload)?;
       caller.check_kv_store(&req.store)?;
       encode_rpc(&KvListKeysResponse { keys: store.list_keys_bounded(&req.store, Some(req.prefix.as_str()), caller.max_payload_bytes())? })
+    }
+    "increment" => {
+      let req: KvIncrementRequest = decode_rpc(&payload)?;
+      caller.check_kv_store(&req.store)?;
+      if let Some(ttl_ms) = req.ttl_ms
+        && (ttl_ms > MAX_TTL_MS || Instant::now().checked_add(Duration::from_millis(ttl_ms)).is_none())
+      {
+        return Err(format!("kv ttl_ms ({ttl_ms}) exceeds maximum allowed ({MAX_TTL_MS}ms)"));
+      }
+      let value = store.increment(req.store, req.key, req.delta, req.ttl_ms)?;
+      encode_rpc(&KvIncrementResponse { value })
     }
     other => Err(format!("unknown kv method \"{other}\"")),
   })

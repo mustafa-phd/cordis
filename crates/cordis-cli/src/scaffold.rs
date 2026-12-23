@@ -14,7 +14,7 @@ const fn tf(path: &'static str, contents: &'static str) -> TemplateFile {
 }
 
 pub const CANONICAL_CORDIS_PLUGIN_WIT: &str = include_str!("../../cordis-package-wasm/wit/plugin.wit");
-pub const SUPPORTED_TEMPLATE_NAMES: &str = "rust-app, wasm-plugin, wasm-plugin-c, wasm-plugin-cpp, wasm-plugin-go, wasm-plugin-python";
+pub const SUPPORTED_TEMPLATE_NAMES: &str = "rust-app, wasm-plugin, wasm-plugin-c, wasm-plugin-cpp, wasm-plugin-go, wasm-plugin-python, wasm-plugin-js, wasm-plugin-ts";
 
 macro_rules! f {
   (wit) => {
@@ -47,6 +47,8 @@ define_templates! {
     WasmPluginCpp, "wasm-plugin-cpp", "Cordis C++ WASM Component Model plugin (cordis:plugin@1.0.0, wit-bindgen, wasi-sdk clang++, postcard)", [f!(wit), f!("cordis.yml" => "wasm-plugin-cpp/cordis.yml"), f!("Makefile" => "wasm-plugin-cpp/Makefile"), f!("src/plugin.cpp" => "wasm-plugin-cpp/src/plugin.cpp"), f!(".gitignore" => "wasm-plugin-cpp/gitignore.tmpl"), f!("README.md" => "wasm-plugin-cpp/README.md")];
     WasmPluginGo, "wasm-plugin-go", "Cordis Go WASM Component Model plugin (cordis:plugin@1.0.0, TinyGo wasip2, postcard)", [f!(wit), f!("cordis.yml" => "wasm-plugin-go/cordis.yml"), f!("go.mod" => "wasm-plugin-go/go.mod"), f!("main.go" => "wasm-plugin-go/main.go"), f!(".gitignore" => "wasm-plugin-go/gitignore.tmpl"), f!("README.md" => "wasm-plugin-go/README.md")];
     WasmPluginPython, "wasm-plugin-python", "Cordis Python WASM Component Model plugin (cordis:plugin@1.0.0, componentize-py, postcard)", [f!(wit), f!("cordis.yml" => "wasm-plugin-python/cordis.yml"), f!("pyproject.toml" => "wasm-plugin-python/pyproject.toml"), f!("app.py" => "wasm-plugin-python/app.py"), f!(".gitignore" => "wasm-plugin-python/gitignore.tmpl"), f!("README.md" => "wasm-plugin-python/README.md")];
+    WasmPluginJs, "wasm-plugin-js", "Cordis JavaScript WASM Component Model plugin (cordis:plugin@1.0.0, jco componentize, postcard)", [f!(wit), f!("cordis.yml" => "wasm-plugin-js/cordis.yml"), f!("package.json" => "wasm-plugin-js/package.json"), f!("src/plugin.js" => "wasm-plugin-js/src/plugin.js"), f!(".gitignore" => "wasm-plugin-js/gitignore.tmpl"), f!("README.md" => "wasm-plugin-js/README.md")];
+    WasmPluginTs, "wasm-plugin-ts", "Cordis TypeScript WASM Component Model plugin (cordis:plugin@1.0.0, tsc + jco componentize, postcard)", [f!(wit), f!("cordis.yml" => "wasm-plugin-ts/cordis.yml"), f!("package.json" => "wasm-plugin-ts/package.json"), f!("tsconfig.json" => "wasm-plugin-ts/tsconfig.json"), f!("src/plugin.ts" => "wasm-plugin-ts/src/plugin.ts"), f!(".gitignore" => "wasm-plugin-ts/gitignore.tmpl"), f!("README.md" => "wasm-plugin-ts/README.md")];
 }
 
 pub fn to_valid_cargo_name(name: &str) -> String {

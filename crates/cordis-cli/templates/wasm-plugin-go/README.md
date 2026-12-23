@@ -1,6 +1,6 @@
 # {{project_name}}
 
-Minimal Go WebAssembly Component Model plugin (`cordis:plugin@0.2.0`) targeting WASI Preview 2 (`wasip2`) via TinyGo with typed `config-entry` configuration and binary `postcard` event framing (zero JSON across the WIT boundary).
+Minimal Go WebAssembly Component Model plugin (`cordis:plugin@1.0.0`) targeting WASI Preview 2 (`wasip2`) via TinyGo with `guest` (`apply`, `on-event`, `on-call`, `dispose`) and binary `postcard` framing over the `host` byte-bus (zero JSON across the WIT boundary).
 
 ## Prerequisites
 
@@ -8,10 +8,10 @@ Minimal Go WebAssembly Component Model plugin (`cordis:plugin@0.2.0`) targeting 
 - [`wit-bindgen-go`](https://pkg.go.dev/go.bytecodealliance.org/cmd/wit-bindgen-go)
 - `cordis` CLI (`cordis dev`, `cordis build`, `cordis keygen`, `cordis sign-wasm`, `cordis verify-wasm`, `cordis run`)
 
-## Typed `0.2.0` Config & Binary `postcard` Events
+## Binary `postcard` Config, RPC & Events (`1.0.0`)
 
-- `lifecycle.init` receives typed `list<config-entry>` records directly from `cordis.yml` (no manual config deserialization).
-- Custom events (`lifecycle.on-event`, `service.call`, `events.emit`) use compact binary `postcard` encoding (never JSON):
+- `guest.apply` receives `postcard`-encoded configuration bytes from `cordis.yml` and registers the `{{project_name}}` service via `host.provide`.
+- `guest.on-call`, `guest.on-event`, and `host.emit` exchange compact binary `postcard` payloads (never JSON):
   - `PluginRequest { name: String, count: u32 }`
   - `PluginResponse { greeting: String, count: u32, plugin: String }`
 

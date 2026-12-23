@@ -8,6 +8,7 @@ use cordis_package_wasm::{
   FsDirEntry, FsMkdirRequest, FsReadDirRequest, FsReadDirResponse, FsReadFileRequest, FsReadFileResponse, FsRemoveRequest, FsRenameRequest, FsStatRequest, FsWriteFileRequest, SERVICE_FS,
   WasmHostError, WasmRpcService, format_capability_denial_with_source,
 };
+use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -338,9 +339,14 @@ pub fn fs_rpc_service(base_scope: WasmFsScope) -> WasmRpcService {
         "read_file" => {
           let req: FsReadFileRequest = decode_rpc(&payload)?;
           let url = scope.resolve_canonical(&req.path).await?;
-          let buf = scope.fs().read_bytes(url, None).await.map_err(|e| e.to_string())?;
-          if buf.len() > max_bytes {
-            return Err(format!("file exceeds maximum allowed payload size ({max_bytes} bytes)"));
+          let mut stream = scope.fs().file(url).map_err(|e| e.to_string())?.stream(None).map_err(|e| e.to_string())?;
+          let mut buf = Vec::new();
+          while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| e.to_string())?;
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
+              return Err(format!("file exceeds maximum allowed payload size ({max_bytes} bytes)"));
+            }
+            buf.extend_from_slice(&chunk);
           }
           encode_rpc(&FsReadFileResponse { data: buf })
         }
@@ -384,6 +390,10 @@ pub fn fs_rpc_service(base_scope: WasmFsScope) -> WasmRpcService {
         "rename" => {
           let req: FsRenameRequest = decode_rpc(&payload)?;
           let from = scope.resolve_canonical(&req.from).await?;
+          let canon_root = scope.canonical_root_url().await?;
+          if from.as_str().trim_end_matches('/') == canon_root.as_str().trim_end_matches('/') {
+            return Err("access denied: cannot rename sandbox root".into());
+          }
           let to = scope.resolve_canonical_for_write(&req.to).await?;
           scope.fs().rename(from, to).await.map_err(|e| e.to_string())?;
           encode_rpc(&())

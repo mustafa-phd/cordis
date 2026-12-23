@@ -72,12 +72,9 @@ fn interactive_template_picker_lists_and_selects_all_six_templates() {
   // Numeric selection 3 -> wasm-plugin-c
   let r_c = run_cli(&["c-demo"], Some("3\n"));
   assert_eq!(r_c.code, 0, "output: {}", r_c.output);
-  assert!(r_c.stdout.contains("[1-6 or name]"), "interactive picker prompt must show [1-6 or name]:\n{}", r_c.stdout);
-  for expected in ["rust-app", "wasm-plugin", "wasm-plugin-c", "wasm-plugin-cpp", "wasm-plugin-go", "wasm-plugin-python"] {
+  assert!(r_c.stdout.contains("[1-8 or name]"), "interactive picker prompt must show [1-8 or name]:\n{}", r_c.stdout);
+  for expected in ["rust-app", "wasm-plugin", "wasm-plugin-c", "wasm-plugin-cpp", "wasm-plugin-go", "wasm-plugin-python", "wasm-plugin-js", "wasm-plugin-ts"] {
     assert!(r_c.stdout.contains(expected), "interactive picker must list {expected}:\n{}", r_c.stdout);
-  }
-  for removed in ["wasm-plugin-js", "wasm-plugin-ts"] {
-    assert!(!r_c.stdout.contains(removed), "interactive picker must not list removed template {removed}:\n{}", r_c.stdout);
   }
   assert!(r_c.cwd.join("c-demo/src/plugin.c").exists());
   assert!(r_c.cwd.join("c-demo/wit/cordis-plugin.wit").exists());
@@ -96,6 +93,16 @@ fn interactive_template_picker_lists_and_selects_all_six_templates() {
   let r_py = run_cli(&["py-demo"], Some("6\n"));
   assert_eq!(r_py.code, 0, "output: {}", r_py.output);
   assert!(r_py.cwd.join("py-demo/app.py").exists());
+
+  // Numeric selection 7 -> wasm-plugin-js
+  let r_js = run_cli(&["js-demo"], Some("7\n"));
+  assert_eq!(r_js.code, 0, "output: {}", r_js.output);
+  assert!(r_js.cwd.join("js-demo/src/plugin.js").exists());
+
+  // Numeric selection 8 -> wasm-plugin-ts
+  let r_ts = run_cli(&["ts-demo"], Some("8\n"));
+  assert_eq!(r_ts.code, 0, "output: {}", r_ts.output);
+  assert!(r_ts.cwd.join("ts-demo/src/plugin.ts").exists());
 }
 
 #[test]

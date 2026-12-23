@@ -214,19 +214,28 @@ fn write_executable_script(path: &Path, body: &str) {
 async fn legacy_js_ts_toolchains_are_rejected_and_missing_output_dirs_are_created() {
   let dir = TempDir::new("sec");
 
-  // Legacy JS/TS toolchain names must be rejected by PluginToolchain::parse.
-  for legacy in ["js", "javascript", "ts", "typescript", "node"] {
-    assert!(PluginToolchain::parse(legacy).is_err(), "legacy toolchain {legacy:?} must be rejected");
+  // Built-in JS/TS toolchain names parse cleanly while unknown ones are rejected.
+  assert_eq!(PluginToolchain::parse("js").unwrap(), PluginToolchain::JavaScript);
+  assert_eq!(PluginToolchain::parse("javascript").unwrap(), PluginToolchain::JavaScript);
+  assert_eq!(PluginToolchain::parse("ts").unwrap(), PluginToolchain::TypeScript);
+  assert_eq!(PluginToolchain::parse("typescript").unwrap(), PluginToolchain::TypeScript);
+  for unknown in ["node", "deno", "bun", "ruby"] {
+    assert!(PluginToolchain::parse(unknown).is_err(), "unknown toolchain {unknown:?} must be rejected");
   }
 
-  // Directories containing only JS/TS files must not be auto-detected as a plugin toolchain.
+  // Directories containing tsconfig.json auto-detect as TypeScript; JS-only detects as JavaScript.
+  let ts_dir = dir.path().join("ts-plugin");
+  std::fs::create_dir_all(ts_dir.join("src")).unwrap();
+  std::fs::write(ts_dir.join("package.json"), "{}").unwrap();
+  std::fs::write(ts_dir.join("tsconfig.json"), "{}").unwrap();
+  std::fs::write(ts_dir.join("src/index.ts"), "export default {};\n").unwrap();
+  assert_eq!(cordis_cli::builder::detect_plugin_toolchain(&ts_dir), Some(PluginToolchain::TypeScript));
+
   let js_dir = dir.path().join("js-plugin");
   std::fs::create_dir_all(js_dir.join("src")).unwrap();
   std::fs::write(js_dir.join("package.json"), "{}").unwrap();
-  std::fs::write(js_dir.join("tsconfig.json"), "{}").unwrap();
   std::fs::write(js_dir.join("src/index.js"), "export default {};\n").unwrap();
-  std::fs::write(js_dir.join("src/index.ts"), "export default {};\n").unwrap();
-  assert_eq!(cordis_cli::builder::detect_plugin_toolchain(&js_dir), None);
+  assert_eq!(cordis_cli::builder::detect_plugin_toolchain(&js_dir), Some(PluginToolchain::JavaScript));
 
   // Verify build_single_plugin_with_signing creates missing output parent dirs before spawning.
   let py_dir = dir.path().join("py-plugin");
@@ -257,11 +266,11 @@ async fn legacy_js_ts_toolchains_are_rejected_and_missing_output_dirs_are_create
 #[test]
 fn validate_polyglot_plugin_source_rejects_removed_js_compilers_and_path_separators() {
   let dir = TempDir::new("sec");
-  for prog in ["cargo", "tinygo", "wit-bindgen-go", "componentize-py", "wit-bindgen", "clang", "clang++"] {
+  for prog in ["cargo", "tinygo", "wit-bindgen-go", "componentize-py", "wit-bindgen", "clang", "clang++", "jco", "tsc"] {
     assert!(is_allowed_preset_compiler(prog), "{prog} should be allowed");
   }
-  for removed in ["jco", "esbuild", "tsc", "node", "node_modules/.bin/jco", "sh"] {
-    assert!(!is_allowed_preset_compiler(removed), "{removed} must not be an allowed preset compiler");
+  for disallowed in ["esbuild", "node", "node_modules/.bin/jco", "sh"] {
+    assert!(!is_allowed_preset_compiler(disallowed), "{disallowed} must not be an allowed preset compiler");
   }
 
   let spec = ResolvedPluginBuild {
@@ -283,9 +292,8 @@ fn validate_polyglot_plugin_source_rejects_removed_js_compilers_and_path_separat
   };
 
   for bad in [
-    vec!["jco".to_string(), "componentize".into()],
     vec!["esbuild".to_string()],
-    vec!["tsc".to_string()],
+    vec!["node".to_string()],
     vec!["./componentize-py".to_string()],
     vec!["/usr/bin/componentize-py".to_string()],
     vec!["sh".to_string(), "-c".into(), "true".into()],
@@ -304,7 +312,7 @@ fn validate_polyglot_plugin_source_rejects_removed_js_compilers_and_path_separat
 fn e2e_cli_build_rejects_legacy_js_and_ts_toolchains() {
   let cordis_bin = env!("CARGO_BIN_EXE_cordis");
 
-  for (label, toolchain) in [("js", "js"), ("ts", "ts")] {
+  for (label, toolchain) in [("node", "node"), ("ruby", "ruby")] {
     let dir = TempDir::new("sec");
     let plugin_dir = dir.path().join("plugin");
     std::fs::create_dir_all(plugin_dir.join("src")).unwrap();
@@ -313,7 +321,7 @@ fn e2e_cli_build_rejects_legacy_js_and_ts_toolchains() {
 
     let output = std::process::Command::new(cordis_bin).args(["build", "--no-env", cfg.to_str().unwrap()]).output().expect("spawn cordis build");
 
-    assert!(!output.status.success(), "build must fail for removed toolchain {label}");
+    assert!(!output.status.success(), "build must fail for unsupported toolchain {label}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("toolchain") || stderr.contains(toolchain), "expected toolchain rejection error for {label}, got: {stderr}");
   }

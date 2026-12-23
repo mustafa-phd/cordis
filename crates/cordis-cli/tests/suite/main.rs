@@ -52,5 +52,7 @@ mod supervisor_heartbeat_signal_tests;
 mod wasm_bridges_hardening_tests;
 #[cfg(feature = "runtime")]
 mod wasm_tests;
+#[cfg(all(feature = "runtime", feature = "builder", not(target_arch = "wasm32")))]
+mod wit_templates_tests;
 #[cfg(feature = "runtime")]
 mod yaml_tests;

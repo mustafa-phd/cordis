@@ -170,7 +170,7 @@ fn scaffolds_all_non_rust_wasm_language_templates_with_exact_wit_parity() {
     assert!(!guest_src.contains("{{project_name}}"));
     assert!(!guest_src.contains("{{crate_name}}"));
     if template == "wasm-plugin-go" {
-      assert!(guest_src.contains(&format!("\"{project}/internal/gen/cordis/plugin/lifecycle\"")), "Go template must import generated bindings from module path {project}");
+      assert!(guest_src.contains(&format!("\"{project}/internal/gen/cordis/plugin/guest\"")), "Go template must import generated bindings from module path {project}");
     }
 
     let yml = std::fs::read_to_string(res.cwd.join(project).join("cordis.yml")).expect("read scaffolded cordis.yml");
@@ -201,12 +201,22 @@ fn scaffolds_all_non_rust_wasm_language_templates_with_exact_wit_parity() {
   assert!(plain.stdout.contains("cordis verify-wasm ./build/demo.wasm --trust-key ./cordis.ml-dsa-65.pk\n"));
   assert!(!plain.stdout.contains("--plugin-name"));
 
-  // Legacy JS/TS templates must be rejected as unknown templates.
-  for removed in ["wasm-plugin-js", "wasm-plugin-ts"] {
-    let rejected = run_cli(&["legacy-demo", "--template", removed, "--yes"], None);
-    assert_eq!(rejected.code, 1, "removed template {removed} must fail: {}", rejected.output);
-    assert!(rejected.stderr.contains("unknown template"), "expected unknown template error for {removed}, got: {}", rejected.stderr);
+  // JS/TS templates scaffold cleanly with exact WIT parity.
+  for (template, project, guest_file, toolchain) in [("wasm-plugin-js", "my-js-plugin", "src/plugin.js", "javascript"), ("wasm-plugin-ts", "my-ts-plugin", "src/plugin.ts", "typescript")] {
+    let res = run_cli(&[project, "--template", template, "--yes"], None);
+    assert_eq!(res.code, 0, "scaffold {template} failed: {}", res.output);
+    let wit = std::fs::read_to_string(res.cwd.join(project).join("wit/cordis-plugin.wit")).expect("read scaffolded wit/cordis-plugin.wit");
+    assert_eq!(wit, canonical_wit, "template {template} wit/cordis-plugin.wit must match canonical v1.0.0 host WIT");
+    let guest_src = std::fs::read_to_string(res.cwd.join(project).join(guest_file)).expect("read scaffolded guest source");
+    assert!(guest_src.contains(project));
+    let yml = std::fs::read_to_string(res.cwd.join(project).join("cordis.yml")).expect("read scaffolded cordis.yml");
+    assert!(yml.contains(&format!("toolchain: {toolchain}")));
   }
+
+  // Unknown templates must still be rejected.
+  let rejected = run_cli(&["legacy-demo", "--template", "wasm-plugin-ruby", "--yes"], None);
+  assert_eq!(rejected.code, 1, "unknown template must fail: {}", rejected.output);
+  assert!(rejected.stderr.contains("unknown template"), "expected unknown template error, got: {}", rejected.stderr);
 }
 
 #[test]
