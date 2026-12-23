@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+#[cfg(feature = "http")]
+use cordis_core::lock::write;
+use cordis_core::lock::{lock, read};
 use cordis_core::{Component, Context, CoreError, Disposable, EffectOutput, FiberState};
 use cordis_env::{EnvConfig, FsFileReader, load_env_with_config};
 use cordis_fs::Fs;
@@ -57,7 +60,7 @@ impl EnvReloadRegistry {
         disposable: Disposable,
     ) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        let mut entries = lock(&self.entries);
         entries.insert(
             id,
             EnvReloadEntry {
@@ -72,7 +75,7 @@ impl EnvReloadRegistry {
     }
 
     pub fn unregister(&self, id: u64) {
-        let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        let mut entries = lock(&self.entries);
         entries.remove(&id);
     }
 
@@ -88,7 +91,7 @@ impl EnvReloadRegistry {
             process_env: BTreeMap<String, String>,
         }
         let snapshot: Vec<ReloadSnapshot> = {
-            let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+            let mut entries = lock(&self.entries);
             entries.retain(|_, e| {
                 !matches!(
                     e.ctx.fiber().state(),
@@ -127,7 +130,7 @@ impl EnvReloadRegistry {
                 continue;
             };
             let prior = {
-                let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+                let mut entries = lock(&self.entries);
                 let Some(entry) = entries.get_mut(&id) else {
                     continue;
                 };
@@ -138,7 +141,7 @@ impl EnvReloadRegistry {
             }
             if let Ok(new_disp) = ctx.provide_named("std:env", Arc::new(loaded)) {
                 let orphaned = {
-                    let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut entries = lock(&self.entries);
                     if let Some(entry) = entries.get_mut(&id) {
                         entry.disposable = Some(new_disp);
                         None
@@ -242,7 +245,7 @@ impl LateBindingHttpBridge {
         }
     }
     fn w(&self) -> std::sync::RwLockWriteGuard<'_, BridgeSlot> {
-        self.inner.write().unwrap_or_else(|p| p.into_inner())
+        write(&self.inner)
     }
     pub fn set_fallback(&self, s: Arc<wasm::WasmRpcService>) {
         self.w().1 = Some(s);
@@ -269,7 +272,7 @@ impl LateBindingHttpBridge {
             wasm::SERVICE_HTTP,
             move |caller, method, payload| {
                 let target = {
-                    let g = inner.read().unwrap_or_else(|p| p.into_inner());
+                    let g = read(&inner);
                     g.0.as_ref()
                         .map(|(_, s)| Arc::clone(s))
                         .or_else(|| g.1.clone())
@@ -324,8 +327,8 @@ pub fn register_wasm_rpc_bridges(
         Arc::clone(&live_env),
         wasm::ServerRouteRegistry::new(),
     );
-    let variables = wasm::VariablesStore::new()
-        .with_provider(move |_, k| ev.read().unwrap_or_else(|p| p.into_inner()).get(k).cloned());
+    let variables =
+        wasm::VariablesStore::new().with_provider(move |_, k| read(&ev).get(k).cloned());
 
     let lt = logger.clone();
     pn(
@@ -353,9 +356,7 @@ pub fn register_wasm_rpc_bridges(
     let env_svc = if allow.is_empty() {
         wasm::env_rpc_service_process(allow)
     } else {
-        wasm::env_rpc_service(allow, move |k| {
-            er.read().unwrap_or_else(|p| p.into_inner()).get(k).cloned()
-        })
+        wasm::env_rpc_service(allow, move |k| read(&er).get(k).cloned())
     };
     pn(ctx, wasm::SERVICE_ENV, env_svc)?;
     pn(ctx, wasm::SERVICE_KV, wasm::kv_rpc_service(kv.clone()))?;

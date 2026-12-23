@@ -625,7 +625,7 @@ fn spawn_env_watcher(
                             .map(|(k, v)| (k.clone(), v.clone()))
                             .collect();
                         if include.refresh_with_env(Arc::new(ienv)).await.is_ok() {
-                            *live_env.write().unwrap_or_else(|p| p.into_inner()) = next_map;
+                            *cordis_core::lock::write(&live_env) = next_map;
                             env_reload.reload_all().await;
                         }
                     }
