@@ -17,7 +17,7 @@ use crate::route::{
 use crate::tls::build_ntex_tls_server_config;
 use crate::wasm::*;
 use bytes::Bytes;
-use cordis_core::lock::{lock, read, write};
+use cordis_core::lock::{into_inner, lock, read, write};
 use cordis_core::{Context, EffectOutput, Service};
 use futures_util::{FutureExt, StreamExt, future::BoxFuture};
 use ntex::http::header::{HeaderName, HeaderValue};
@@ -461,10 +461,7 @@ impl Server {
             FinalizedBody::Empty | FinalizedBody::Head { .. } => Vec::new(),
             FinalizedBody::Bytes(b) => b.to_vec(),
             FinalizedBody::Stream { stream, .. } => {
-                let (mut s, mut out) = (
-                    stream.into_inner().unwrap_or_else(|e| e.into_inner()),
-                    Vec::new(),
-                );
+                let (mut s, mut out) = (into_inner(stream), Vec::new());
                 while let Some(c) = s.next().await {
                     if let Ok(b) = c {
                         out.extend_from_slice(&b);
@@ -865,7 +862,7 @@ async fn execute_http_pipeline(
             } => match select_compression(comp, data.status, ae.as_deref(), &data.headers, None) {
                 Some(e) => {
                     apply_compression_headers(&mut data.headers, e);
-                    let inner = stream.into_inner().unwrap_or_else(|e| e.into_inner());
+                    let inner = into_inner(stream);
                     FinalizedBody::Stream {
                         stream: Mutex::new(compress_stream(e, inner)),
                         content_length: None,
@@ -1201,13 +1198,10 @@ fn encode_ntex_response(resp: HttpResponseData) -> HttpResponse {
             stream,
             content_length,
         } => {
-            let s = stream
-                .into_inner()
-                .unwrap_or_else(|e| e.into_inner())
-                .map(|x| {
-                    x.map(|d| NB::from(d.to_vec()))
-                        .map_err(|e| std::io::Error::other(e.to_string()))
-                });
+            let s = into_inner(stream).map(|x| {
+                x.map(|d| NB::from(d.to_vec()))
+                    .map_err(|e| std::io::Error::other(e.to_string()))
+            });
             match content_length {
                 Some(len) => b.body(Body::from_message(SizedStream::new(
                     len,
