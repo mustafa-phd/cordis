@@ -226,14 +226,6 @@ impl EnvMap {
     pub fn as_map(&self) -> &BTreeMap<String, String> {
         &self.values
     }
-
-    pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-        postcard::to_allocvec(self)
-    }
-
-    pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        postcard::from_bytes(bytes)
-    }
 }
 
 impl fmt::Debug for EnvMap {
