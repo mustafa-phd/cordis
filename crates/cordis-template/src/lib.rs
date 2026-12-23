@@ -287,27 +287,71 @@ pub mod value {
             /// stack-safe. Non-finite floats (`NaN`, `Infinity`, `-Infinity`) serialize as `null`.
             /// `TemplateValue::Map` entries are emitted in `HashMap` iteration order.
             pub fn write_json(&self, out: &mut String) {
-                enum F<'a> { Val(&'a TemplateValue), ArrVal(&'a TemplateValue, bool), ArrEnd, ObjKey(&'a str, bool), ObjVal(&'a TemplateValue), ObjEnd }
-                let (mut fmt, mut buf, mut st) = (CompactFormatter, Vec::new(), vec![F::Val(self)]);
-                while let Some(fr) = st.pop() {
-                    match fr {
-                        F::ArrEnd => { let _ = fmt.end_array(&mut buf); }
-                        F::ObjEnd => { let _ = fmt.end_object(&mut buf); }
-                        F::ArrVal(v, first) => { let _ = fmt.begin_array_value(&mut buf, first); st.push(F::Val(v)); }
-                        F::ObjKey(k, first) => { let _ = fmt.begin_object_key(&mut buf, first); let _ = serde_json::to_writer(&mut buf, k); let _ = fmt.end_object_key(&mut buf); }
-                        F::ObjVal(v) => { let _ = fmt.begin_object_value(&mut buf); st.push(F::Val(v)); }
-                        F::Val(Self::Null) => { let _ = fmt.write_null(&mut buf); }
-                        F::Val(Self::Bool(b)) => { let _ = fmt.write_bool(&mut buf, *b); }
-                        F::Val(Self::Int(n)) => { let _ = fmt.write_i64(&mut buf, *n); }
-                        F::Val(Self::Float(f)) => { let _ = serde_json::to_writer(&mut buf, f); }
-                        F::Val(Self::String(s)) => { let _ = serde_json::to_writer(&mut buf, s); }
-                        F::Val(Self::List(v)) => { let _ = fmt.begin_array(&mut buf); st.push(F::ArrEnd); for (i, x) in v.iter().enumerate().rev() { st.push(F::ArrVal(x, i == 0)); } }
-                        F::Val(Self::Map(m)) => { let _ = fmt.begin_object(&mut buf); st.push(F::ObjEnd); let len = m.len(); for (i, (k, v)) in m.iter().enumerate() { st.push(F::ObjVal(v)); st.push(F::ObjKey(k, i + 1 == len)); } }
-                    }
-                }
-                if let Ok(s) = String::from_utf8(buf) { out.push_str(&s); }
+                write_json_frames(vec![JsonFrame::Val(self)], out);
             }
-            pub fn alloc_weight_bounded(&self, limit: usize) -> Result<usize, usize> { let (mut total, mut st) = (0usize, vec![self]); while let Some(node) = st.pop() { let add = match node { Self::Null | Self::Bool(_) | Self::Int(_) | Self::Float(_) => 1, Self::String(s) => s.len().max(1), Self::List(v) => { st.extend(v); 1 } Self::Map(m) => m.iter().fold(1usize, |w, (k, v)| { st.push(v); w.saturating_add(k.len().max(1)) }) }; total = total.saturating_add(add); if total > limit { return Err(total); } } Ok(total) }
+            pub(crate) fn write_map_json(m: &HashMap<String, Self>, out: &mut String) {
+                let mut st = Vec::with_capacity(m.len() * 2 + 2);
+                st.push(JsonFrame::ObjEnd);
+                let len = m.len();
+                for (i, (k, v)) in m.iter().enumerate() {
+                    st.push(JsonFrame::ObjVal(v));
+                    st.push(JsonFrame::ObjKey(k, i + 1 == len));
+                }
+                st.push(JsonFrame::ObjBegin);
+                write_json_frames(st, out);
+            }
+            pub(crate) fn map_alloc_weight_capped(m: &HashMap<String, Self>, limit: usize) -> usize {
+                let mut total = 1usize;
+                let mut st = Vec::with_capacity(m.len());
+                for (k, v) in m {
+                    total = total.saturating_add(k.len().max(1));
+                    if total > limit { return total; }
+                    st.push(v);
+                }
+                alloc_weight_stack(total, st, limit).unwrap_or_else(|o| o)
+            }
+            pub fn alloc_weight_bounded(&self, limit: usize) -> Result<usize, usize> { alloc_weight_stack(0, vec![self], limit) }
+        }
+    }
+
+    enum JsonFrame<'a> {
+        Val(&'a TemplateValue),
+        ArrVal(&'a TemplateValue, bool),
+        ArrEnd,
+        ObjBegin,
+        ObjKey(&'a str, bool),
+        ObjVal(&'a TemplateValue),
+        ObjEnd,
+    }
+    crate::m! {
+        fn write_json_frames(mut st: Vec<JsonFrame<'_>>, out: &mut String) {
+            let (mut fmt, mut buf) = (CompactFormatter, Vec::new());
+            while let Some(fr) = st.pop() {
+                match fr {
+                    JsonFrame::ArrEnd => { let _ = fmt.end_array(&mut buf); }
+                    JsonFrame::ObjBegin => { let _ = fmt.begin_object(&mut buf); }
+                    JsonFrame::ObjEnd => { let _ = fmt.end_object(&mut buf); }
+                    JsonFrame::ArrVal(v, first) => { let _ = fmt.begin_array_value(&mut buf, first); st.push(JsonFrame::Val(v)); }
+                    JsonFrame::ObjKey(k, first) => { let _ = fmt.begin_object_key(&mut buf, first); let _ = serde_json::to_writer(&mut buf, k); let _ = fmt.end_object_key(&mut buf); }
+                    JsonFrame::ObjVal(v) => { let _ = fmt.begin_object_value(&mut buf); st.push(JsonFrame::Val(v)); }
+                    JsonFrame::Val(TemplateValue::Null) => { let _ = fmt.write_null(&mut buf); }
+                    JsonFrame::Val(TemplateValue::Bool(b)) => { let _ = fmt.write_bool(&mut buf, *b); }
+                    JsonFrame::Val(TemplateValue::Int(n)) => { let _ = fmt.write_i64(&mut buf, *n); }
+                    JsonFrame::Val(TemplateValue::Float(f)) => { let _ = serde_json::to_writer(&mut buf, f); }
+                    JsonFrame::Val(TemplateValue::String(s)) => { let _ = serde_json::to_writer(&mut buf, s); }
+                    JsonFrame::Val(TemplateValue::List(v)) => { let _ = fmt.begin_array(&mut buf); st.push(JsonFrame::ArrEnd); for (i, x) in v.iter().enumerate().rev() { st.push(JsonFrame::ArrVal(x, i == 0)); } }
+                    JsonFrame::Val(TemplateValue::Map(m)) => { let _ = fmt.begin_object(&mut buf); st.push(JsonFrame::ObjEnd); let len = m.len(); for (i, (k, v)) in m.iter().enumerate() { st.push(JsonFrame::ObjVal(v)); st.push(JsonFrame::ObjKey(k, i + 1 == len)); } }
+                }
+            }
+            if let Ok(s) = String::from_utf8(buf) { out.push_str(&s); }
+        }
+        fn alloc_weight_stack(mut total: usize, mut st: Vec<&TemplateValue>, limit: usize) -> Result<usize, usize> {
+            while let Some(node) = st.pop() {
+                let add = match node { TemplateValue::Null | TemplateValue::Bool(_) | TemplateValue::Int(_) | TemplateValue::Float(_) => 1, TemplateValue::String(s) => s.len().max(1), TemplateValue::List(v) => { st.extend(v); 1 } TemplateValue::Map(m) => m.iter().fold(1usize, |w, (k, v)| { st.push(v); w.saturating_add(k.len().max(1)) }) };
+                total = total.saturating_add(add);
+                if total > limit { return Err(total); }
+            }
+            Ok(total)
         }
     }
 

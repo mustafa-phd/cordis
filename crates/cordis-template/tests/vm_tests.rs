@@ -646,3 +646,154 @@ fn indexed_reads_preserve_bounds_type_errors_and_extracted_value_budget() {
         })
     ));
 }
+
+#[test]
+fn thousand_row_each_table_renders_under_default_limits_with_exact_html() {
+    let tpl_src = concat!(
+        "<table><tbody>",
+        "{#each items as item, idx}",
+        "<tr data-row={idx}><td>{idx}</td><td>{item.name}</td><td>{item.role}</td><td>{item.score}</td></tr>",
+        "{/each}",
+        "</tbody></table>"
+    );
+    let schema = PropSchema::new().with_prop("items");
+    let compiled = TemplateCompiler::new()
+        .compile_with_props(tpl_src, schema)
+        .expect("compile 1000-row table");
+
+    // Round-trip through postcard to verify compiled bytecode serialization
+    let decoded =
+        CompiledTemplate::from_postcard(&compiled.to_postcard().expect("encode")).expect("decode");
+    assert_eq!(decoded, compiled);
+
+    let items: Vec<TemplateValue> = (0..1_000)
+        .map(|i| {
+            TemplateValue::Map(HashMap::from([
+                ("name".to_owned(), TemplateValue::from(format!("User{i}"))),
+                (
+                    "role".to_owned(),
+                    TemplateValue::from(if i % 2 == 0 { "eng" } else { "ops" }),
+                ),
+                ("score".to_owned(), TemplateValue::Int((i * 10) as i64)),
+            ]))
+        })
+        .collect();
+    let props = HashMap::from([("items".to_owned(), TemplateValue::List(items))]);
+
+    let html = render_to_string(&decoded, &props, &RenderContext::new())
+        .expect("1000-row table must succeed under VmLimits::default()");
+
+    let mut expected = String::from("<table><tbody>");
+    for i in 0..1_000 {
+        let role = if i % 2 == 0 { "eng" } else { "ops" };
+        expected.push_str(&format!(
+            "<tr data-row=\"{i}\"><td>{i}</td><td>User{i}</td><td>{role}</td><td>{}</td></tr>",
+            i * 10
+        ));
+    }
+    expected.push_str("</tbody></table>");
+    assert_eq!(html, expected);
+}
+
+#[test]
+fn bytecode_vm_arithmetic_short_circuit_nested_loops_and_frontmatter_mutations() {
+    let tpl_src = r#"---
+        let sum = 0;
+        let bonus = 1 + 2 * 3 - 4 / 2 + 7 % 4;
+        const neg = -bonus;
+        const sc_and = false && (1 / 0);
+        const sc_or = true || (1 / 0);
+        const tern = bonus == 8 ? (sc_or ? "yes" : "no") : "bad";
+        for n in [1, 2, 3, 4] {
+            sum = sum + n;
+        }
+    ---
+<p>{sum}|{bonus}|{neg}|{sc_and}|{sc_or}|{tern}</p>{#each groups as g, gi}[{gi}:{#each g.vals as v, vi}{vi}={v},{/each}]{/each}"#;
+
+    let schema = PropSchema::new().with_prop("groups");
+    let compiled = TemplateCompiler::new()
+        .compile_with_props(tpl_src, schema)
+        .expect("compile");
+    let decoded =
+        CompiledTemplate::from_postcard(&compiled.to_postcard().expect("encode")).expect("decode");
+    assert_eq!(decoded, compiled);
+
+    let props = HashMap::from([(
+        "groups".to_owned(),
+        TemplateValue::List(vec![
+            TemplateValue::Map(HashMap::from([(
+                "vals".to_owned(),
+                TemplateValue::List(vec![TemplateValue::Int(10), TemplateValue::Int(20)]),
+            )])),
+            TemplateValue::Map(HashMap::from([(
+                "vals".to_owned(),
+                TemplateValue::List(vec![TemplateValue::Int(30)]),
+            )])),
+        ]),
+    )]);
+
+    let html = render_to_string(&decoded, &props, &RenderContext::new()).expect("render");
+    assert_eq!(html, "<p>10|8|-8|false|true|yes</p>[0:0=10,1=20,][1:0=30,]");
+
+    // Reassigning a prop or const in frontmatter fails with ConstReassignment
+    let prop_reassign = TemplateCompiler::new()
+        .compile_with_props(
+            "---\nval = 2;\n---\n<p>{val}</p>",
+            PropSchema::new().with_prop("val"),
+        )
+        .expect("compile");
+    let err = render_to_string(
+        &prop_reassign,
+        &HashMap::from([("val".to_owned(), TemplateValue::Int(1))]),
+        &RenderContext::new(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        TemplateError::Vm {
+            kind: VmErrorKind::ConstReassignment(ref n),
+            ..
+        } if n == "val"
+    ));
+}
+
+#[test]
+fn deserialized_malformed_bytecode_is_rejected_with_invalid_bytecode() {
+    // Compile a template with a ternary (has JumpIfFalse + Jump + Const + Load)
+    let compiled = TemplateCompiler::new()
+        .compile("<p>{flag ? 100 : 200}</p>")
+        .expect("compile");
+    let valid_bytes = compiled.to_postcard().expect("encode");
+    assert_eq!(
+        CompiledTemplate::from_postcard(&valid_bytes).expect("valid decode"),
+        compiled
+    );
+
+    // Mutating bytes inside the serialized CompiledScript ops/indices must trigger
+    // VmErrorKind::InvalidBytecode on out-of-bounds jump targets or pool indices.
+    let mut saw_invalid_bytecode = false;
+    for pos in 0..valid_bytes.len() {
+        for replacement in [0x7eu8, 0x7fu8] {
+            let mut mutated = valid_bytes.clone();
+            if mutated[pos] == replacement {
+                continue;
+            }
+            mutated[pos] = replacement;
+            if let Err(TemplateError::Vm {
+                kind: VmErrorKind::InvalidBytecode(_),
+                ..
+            }) = CompiledTemplate::from_postcard(&mutated)
+            {
+                saw_invalid_bytecode = true;
+                break;
+            }
+        }
+        if saw_invalid_bytecode {
+            break;
+        }
+    }
+    assert!(
+        saw_invalid_bytecode,
+        "expected mutated bytecode payload to trigger VmErrorKind::InvalidBytecode"
+    );
+}
