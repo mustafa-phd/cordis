@@ -326,7 +326,7 @@ pub fn compute_backoff_delay_with_random(p: &ResolvedRetryPolicy, attempt: u32, 
   let raw = (p.delay.as_millis() as f64 * p.backoff_factor.powi(attempt.min(30) as i32)).min(p.max_delay.as_millis() as f64);
   Duration::from_millis((if p.jitter { raw * (0.5 + 0.5 * rand.clamp(0.0, 1.0)) } else { raw }).max(0.0) as u64)
 }
-pub fn compute_backoff_delay(p: &ResolvedRetryPolicy, attempt: u32) -> Duration {
+fn next_entropy_bytes() -> [u8; 16] {
   static SEQ: AtomicU64 = AtomicU64::new(1);
   let mut h = blake3::Hasher::new();
   h.update(b"cordis-http:entropy:v1").update(&SEQ.fetch_add(1, Ordering::Relaxed).to_le_bytes());
@@ -336,7 +336,10 @@ pub fn compute_backoff_delay(p: &ResolvedRetryPolicy, attempt: u32) -> Duration 
   }
   #[cfg(not(target_arch = "wasm32"))]
   h.update(&std::process::id().to_le_bytes());
-  let bits = u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().unwrap_or([0; 8]));
+  h.finalize().as_bytes()[..16].try_into().unwrap_or([0; 16])
+}
+pub fn compute_backoff_delay(p: &ResolvedRetryPolicy, attempt: u32) -> Duration {
+  let bits = u64::from_le_bytes(next_entropy_bytes()[..8].try_into().unwrap_or([0; 8]));
   compute_backoff_delay_with_random(p, attempt, (bits >> 11) as f64 / ((1u64 << 53) as f64))
 }
 pub fn default_validate_status(status: u16) -> bool {
@@ -543,6 +546,7 @@ macro_rules! req_cfg_methods {
     pub fn json<T: Serialize + ?Sized>(mut self, v: &T) -> Result<Self, HttpError> { self.body = RequestBody::json(v)?; Ok(self) }
     pub fn form<T: Serialize + ?Sized>(mut self, v: &T) -> Result<Self, HttpError> { self.body = RequestBody::form(v)?; Ok(self) }
     pub fn form_pairs<I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(mut self, p: I) -> Self { self.body = RequestBody::form_pairs(p); self }
+    pub fn multipart(mut self, form: MultipartForm) -> Result<Self, HttpError> { self.body = RequestBody::multipart(form)?; Ok(self) }
     pub fn validate_status<F: Fn(u16) -> bool + Send + Sync + 'static>(mut self, f: F) -> Self { self.validate_status = Some(Arc::new(f)); self }
   };
 }
@@ -766,6 +770,176 @@ fn decode_json_bytes<T: DeserializeOwned>(b: &[u8]) -> Result<T, HttpError> {
   serde_json::from_slice(b).map_err(|e| HttpError::decode_error(format!("JSON decode: {e}")))
 }
 
+fn generate_multipart_boundary() -> String {
+  const HEX: &[u8; 16] = b"0123456789abcdef";
+  let entropy = next_entropy_bytes();
+  let mut out = String::with_capacity(32);
+  for b in entropy {
+    out.push(HEX[(b >> 4) as usize] as char);
+    out.push(HEX[(b & 0x0f) as usize] as char);
+  }
+  out
+}
+fn is_valid_multipart_boundary(s: &str) -> bool {
+  (1..=70).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'\''))
+}
+fn escaped_param_len(s: &str) -> usize {
+  s.len() + s.bytes().filter(|&b| b == b'"' || b == b'\\').count()
+}
+fn push_escaped_param(buf: &mut Vec<u8>, s: &str) {
+  for b in s.bytes() {
+    if b == b'"' || b == b'\\' {
+      buf.push(b'\\');
+    }
+    buf.push(b);
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultipartPart {
+  body: Bytes,
+  file_name: Option<String>,
+  mime_str: Option<String>,
+  headers: Vec<(String, String)>,
+}
+impl MultipartPart {
+  pub fn text(value: impl Into<String>) -> Self {
+    Self::bytes(Bytes::from(value.into()))
+  }
+  pub fn bytes(value: impl Into<Bytes>) -> Self {
+    Self { body: value.into(), file_name: None, mime_str: None, headers: Vec::new() }
+  }
+  pub fn file_name(mut self, filename: impl Into<String>) -> Self {
+    self.file_name = Some(filename.into());
+    self
+  }
+  pub fn mime_str(mut self, mime: impl Into<String>) -> Self {
+    self.mime_str = Some(mime.into());
+    self
+  }
+  pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+    self.headers.push((name.into(), value.into()));
+    self
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultipartForm {
+  boundary: String,
+  parts: Vec<(String, MultipartPart)>,
+}
+impl Default for MultipartForm {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+impl MultipartForm {
+  pub fn new() -> Self {
+    Self { boundary: generate_multipart_boundary(), parts: Vec::new() }
+  }
+  pub fn with_boundary(boundary: impl Into<String>) -> Self {
+    Self { boundary: boundary.into(), parts: Vec::new() }
+  }
+  pub fn boundary(&self) -> &str {
+    &self.boundary
+  }
+  pub fn text(self, name: impl Into<String>, value: impl Into<String>) -> Self {
+    self.part(name, MultipartPart::text(value))
+  }
+  pub fn bytes(self, name: impl Into<String>, value: impl Into<Bytes>) -> Self {
+    self.part(name, MultipartPart::bytes(value))
+  }
+  pub fn part(mut self, name: impl Into<String>, part: MultipartPart) -> Self {
+    self.parts.push((name.into(), part));
+    self
+  }
+  pub fn encode(&self) -> Result<(String, Bytes), HttpError> {
+    const DASHES: &[u8] = b"--";
+    const CRLF: &[u8] = b"\r\n";
+    const CD_PREFIX: &[u8] = b"Content-Disposition: form-data; name=\"";
+    const FN_PREFIX: &[u8] = b"; filename=\"";
+    const CT_PREFIX: &[u8] = b"Content-Type: ";
+    const COLON_SPACE: &[u8] = b": ";
+
+    if !is_valid_multipart_boundary(&self.boundary) {
+      return Err(HttpError::config_error("invalid multipart boundary"));
+    }
+    let add = |acc: usize, n: usize| acc.checked_add(n).ok_or_else(|| HttpError::config_error("multipart payload size overflow"));
+    let mut total = 0usize;
+    for (name, part) in &self.parts {
+      if !is_valid_http_field_value(name) {
+        return Err(HttpError::config_error("invalid multipart part name"));
+      }
+      total = add(total, DASHES.len() + self.boundary.len() + CRLF.len())?;
+      total = add(total, CD_PREFIX.len() + escaped_param_len(name) + 1)?;
+      if let Some(filename) = &part.file_name {
+        if !is_valid_http_field_value(filename) {
+          return Err(HttpError::config_error("invalid multipart filename"));
+        }
+        total = add(total, FN_PREFIX.len() + escaped_param_len(filename) + 1)?;
+      }
+      total = add(total, CRLF.len())?;
+      if let Some(mime) = &part.mime_str {
+        if mime.is_empty() || !is_valid_http_field_value(mime) {
+          return Err(HttpError::config_error("invalid multipart part Content-Type"));
+        }
+        total = add(total, CT_PREFIX.len() + mime.len() + CRLF.len())?;
+      }
+      for (hk, hv) in &part.headers {
+        if !is_valid_http_token(hk) {
+          return Err(HttpError::config_error("invalid multipart part header name"));
+        }
+        if !is_valid_http_field_value(hv) {
+          return Err(HttpError::config_error("invalid multipart part header value"));
+        }
+        total = add(total, hk.len() + COLON_SPACE.len() + hv.len() + CRLF.len())?;
+      }
+      total = add(total, CRLF.len())?;
+      total = add(total, part.body.len())?;
+      total = add(total, CRLF.len())?;
+    }
+    total = add(total, DASHES.len() + self.boundary.len() + DASHES.len() + CRLF.len())?;
+
+    let mut buf = Vec::with_capacity(total);
+    let boundary = self.boundary.as_bytes();
+    for (name, part) in &self.parts {
+      buf.extend_from_slice(DASHES);
+      buf.extend_from_slice(boundary);
+      buf.extend_from_slice(CRLF);
+      buf.extend_from_slice(CD_PREFIX);
+      push_escaped_param(&mut buf, name);
+      buf.push(b'"');
+      if let Some(filename) = &part.file_name {
+        buf.extend_from_slice(FN_PREFIX);
+        push_escaped_param(&mut buf, filename);
+        buf.push(b'"');
+      }
+      buf.extend_from_slice(CRLF);
+      if let Some(mime) = &part.mime_str {
+        buf.extend_from_slice(CT_PREFIX);
+        buf.extend_from_slice(mime.as_bytes());
+        buf.extend_from_slice(CRLF);
+      }
+      for (hk, hv) in &part.headers {
+        buf.extend_from_slice(hk.as_bytes());
+        buf.extend_from_slice(COLON_SPACE);
+        buf.extend_from_slice(hv.as_bytes());
+        buf.extend_from_slice(CRLF);
+      }
+      buf.extend_from_slice(CRLF);
+      buf.extend_from_slice(&part.body);
+      buf.extend_from_slice(CRLF);
+    }
+    buf.extend_from_slice(DASHES);
+    buf.extend_from_slice(boundary);
+    buf.extend_from_slice(DASHES);
+    buf.extend_from_slice(CRLF);
+    debug_assert_eq!(buf.len(), total);
+
+    Ok((format!("multipart/form-data; boundary={}", self.boundary), Bytes::from(buf)))
+  }
+}
+
 #[derive(Clone, Default)]
 pub enum RequestBody {
   #[default]
@@ -821,6 +995,10 @@ impl RequestBody {
       ser.append_pair(k.as_ref(), v.as_ref());
     }
     Self::bytes_with_content_type(Bytes::from(ser.finish()), "application/x-www-form-urlencoded")
+  }
+  pub fn multipart(form: MultipartForm) -> Result<Self, HttpError> {
+    let (ct, data) = form.encode()?;
+    Ok(Self::bytes_with_content_type(data, ct))
   }
   pub fn is_empty(&self) -> bool {
     matches!(self, Self::Empty)
@@ -2158,6 +2336,9 @@ impl<'a> RequestBuilder<'a> {
   }
   pub fn form<T: Serialize + ?Sized>(self, v: &T) -> Self {
     self.set_body_res(RequestBody::form(v))
+  }
+  pub fn multipart(self, form: MultipartForm) -> Self {
+    self.set_body_res(RequestBody::multipart(form))
   }
   pub async fn send(mut self) -> Result<HttpResponse, HttpError> {
     if let Some(err) = self.build_err.take() {

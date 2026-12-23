@@ -1697,3 +1697,195 @@ mod enhancements {
     assert_eq!(full.len(), 256);
   }
 }
+
+mod multipart {
+  use std::collections::HashSet;
+  use std::sync::Arc;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  use bytes::Bytes;
+  use cordis_core::Context;
+  use cordis_http::{Http, HttpConfig, HttpErrorCode, MultipartForm, MultipartPart, RedirectMode, RequestBody, RetryConfig};
+
+  use crate::common::{spawn_http_server, tls_cache_read_guard};
+
+  #[tokio::test]
+  async fn multipart_http_upload_text_and_binary_with_headers() {
+    let _tls_guard = tls_cache_read_guard().await;
+    let server = spawn_http_server(|req| async move {
+      let ct = req.header("content-type").unwrap_or_default();
+      let cl = req.header("content-length").unwrap_or_default();
+      let resp = serde_json::json!({
+        "content_type": ct,
+        "content_length": cl,
+        "body": req.body,
+      });
+      (200, vec![("Content-Type".into(), "application/json".into())], serde_json::to_vec(&resp).unwrap())
+    })
+    .await;
+
+    let ctx = Context::new();
+    let http = Http::register(&ctx, HttpConfig { base_url: Some(server.url()), ..Default::default() }).unwrap();
+
+    let binary = vec![0x00, 0x89, b'P', b'N', b'G', b'\r', b'\n', 0xff];
+    let form = MultipartForm::with_boundary("cordis-test-boundary_1.0")
+      .text("caption", "hello multipart")
+      .part("avatar", MultipartPart::bytes(binary.clone()).file_name("pic.png").mime_str("image/png").header("X-Part-Id", "p-42"));
+
+    let resp: serde_json::Value = http.post("/upload").multipart(form).send().await.unwrap().json().await.unwrap();
+    assert_eq!(resp["content_type"], "multipart/form-data; boundary=cordis-test-boundary_1.0");
+
+    let mut expected = Vec::new();
+    expected.extend_from_slice(b"--cordis-test-boundary_1.0\r\n");
+    expected.extend_from_slice(b"Content-Disposition: form-data; name=\"caption\"\r\n\r\n");
+    expected.extend_from_slice(b"hello multipart\r\n");
+    expected.extend_from_slice(b"--cordis-test-boundary_1.0\r\n");
+    expected.extend_from_slice(b"Content-Disposition: form-data; name=\"avatar\"; filename=\"pic.png\"\r\n");
+    expected.extend_from_slice(b"Content-Type: image/png\r\n");
+    expected.extend_from_slice(b"X-Part-Id: p-42\r\n\r\n");
+    expected.extend_from_slice(&binary);
+    expected.extend_from_slice(b"\r\n--cordis-test-boundary_1.0--\r\n");
+
+    let got_body: Vec<u8> = serde_json::from_value(resp["body"].clone()).unwrap();
+    assert_eq!(got_body, expected);
+    assert_eq!(resp["content_length"], expected.len().to_string());
+  }
+
+  #[test]
+  fn multipart_escapes_quotes_and_backslashes_and_encodes_empty_form() {
+    let form = MultipartForm::with_boundary("esc-bound").part(r#"field"a\b"#, MultipartPart::text("val").file_name(r#"dir\sub"file".txt"#));
+    let body = RequestBody::multipart(form).unwrap();
+    assert_eq!(body.default_content_type(), Some("multipart/form-data; boundary=esc-bound"));
+    let RequestBody::Bytes { data, .. } = body else {
+      panic!("expected RequestBody::Bytes");
+    };
+    let expected = concat!("--esc-bound\r\n", "Content-Disposition: form-data; name=\"field\\\"a\\\\b\"; filename=\"dir\\\\sub\\\"file\\\".txt\"\r\n\r\n", "val\r\n", "--esc-bound--\r\n",);
+    assert_eq!(data.as_ref(), expected.as_bytes());
+
+    let empty = MultipartForm::with_boundary("empty-bound");
+    let empty_body = RequestBody::multipart(empty).unwrap();
+    assert_eq!(empty_body.default_content_type(), Some("multipart/form-data; boundary=empty-bound"));
+    let RequestBody::Bytes { data: empty_data, .. } = empty_body else {
+      panic!("expected RequestBody::Bytes");
+    };
+    assert_eq!(empty_data.as_ref(), b"--empty-bound--\r\n");
+  }
+
+  #[tokio::test]
+  async fn multipart_rejects_header_injection_and_invalid_boundaries() {
+    let _tls_guard = tls_cache_read_guard().await;
+    let ctx = Context::new();
+    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+
+    // Valid edge-case boundaries (1 byte and 70 bytes)
+    assert!(RequestBody::multipart(MultipartForm::with_boundary("a")).is_ok());
+    assert!(RequestBody::multipart(MultipartForm::with_boundary("a".repeat(70))).is_ok());
+
+    // Invalid boundaries: empty, >70 chars, space, semicolon, quote, CR/LF, non-ASCII
+    for bad in ["", &"a".repeat(71), "bad boundary", "bad;boundary", "bad\"boundary", "bad\r\nboundary", "bad\nboundary", "b\u{00e9}"] {
+      let err = RequestBody::multipart(MultipartForm::with_boundary(bad)).unwrap_err();
+      assert_eq!(err.code(), Some(HttpErrorCode::ConfigError), "expected ConfigError for boundary {bad:?}");
+      let builder_err = http.post("http://127.0.0.1:1/unused").multipart(MultipartForm::with_boundary(bad)).send().await.unwrap_err();
+      assert_eq!(builder_err.code(), Some(HttpErrorCode::ConfigError), "expected RequestBuilder ConfigError for boundary {bad:?}");
+    }
+
+    // Header injection in part name, filename, MIME type, custom header name, custom header value
+    let bad_forms = [
+      MultipartForm::with_boundary("ok").text("bad\r\nX-Injected: 1", "v"),
+      MultipartForm::with_boundary("ok").text("bad\nname", "v"),
+      MultipartForm::with_boundary("ok").text("bad\0name", "v"),
+      MultipartForm::with_boundary("ok").part("f", MultipartPart::text("v").file_name("a.txt\r\nX-Evil: 1")),
+      MultipartForm::with_boundary("ok").part("f", MultipartPart::text("v").file_name("a\nb.txt")),
+      MultipartForm::with_boundary("ok").part("f", MultipartPart::text("v").file_name("a\0b.txt")),
+      MultipartForm::with_boundary("ok").part("f", MultipartPart::text("v").mime_str("")),
+      MultipartForm::with_boundary("ok").part("f", MultipartPart::text("v").mime_str("text/plain\r\nX-Evil: 1")),
+      MultipartForm::with_boundary("ok").part("f", MultipartPart::text("v").mime_str("text/plain\n")),
+      MultipartForm::with_boundary("ok").part("f", MultipartPart::text("v").header("Bad Header", "1")),
+      MultipartForm::with_boundary("ok").part("f", MultipartPart::text("v").header("X-Bad\r\nName", "1")),
+      MultipartForm::with_boundary("ok").part("f", MultipartPart::text("v").header("", "1")),
+      MultipartForm::with_boundary("ok").part("f", MultipartPart::text("v").header("X-Ok", "val\r\nX-Evil: 1")),
+      MultipartForm::with_boundary("ok").part("f", MultipartPart::text("v").header("X-Ok", "val\nnext")),
+      MultipartForm::with_boundary("ok").part("f", MultipartPart::text("v").header("X-Ok", "val\0nul")),
+    ];
+
+    for form in bad_forms {
+      let err = RequestBody::multipart(form.clone()).unwrap_err();
+      assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
+      let builder_err = http.post("http://127.0.0.1:1/unused").multipart(form).send().await.unwrap_err();
+      assert_eq!(builder_err.code(), Some(HttpErrorCode::ConfigError));
+    }
+  }
+
+  #[test]
+  fn multipart_default_boundaries_are_unique_32_hex_chars() {
+    let mut seen = HashSet::new();
+    for _ in 0..64 {
+      let form = MultipartForm::new();
+      let b = form.boundary();
+      assert_eq!(b.len(), 32);
+      assert!(b.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')), "boundary not lowercase hex: {b}");
+      assert!(seen.insert(b.to_owned()), "duplicate boundary generated: {b}");
+    }
+  }
+
+  #[tokio::test]
+  async fn multipart_body_is_replayable_across_307_redirect_and_503_retry() {
+    let _tls_guard = tls_cache_read_guard().await;
+    let form = MultipartForm::with_boundary("replay-bound")
+      .text("note", "keep-me")
+      .part("blob", MultipartPart::bytes(Bytes::from_static(b"\x01\x02\x03")).file_name("blob.bin").mime_str("application/octet-stream"));
+    let body = RequestBody::multipart(form.clone()).unwrap();
+    assert!(body.is_replayable());
+    assert!(body.try_clone_replayable().is_some());
+
+    let retry_hits = Arc::new(AtomicUsize::new(0));
+    let retry_hits_srv = Arc::clone(&retry_hits);
+    let server = spawn_http_server(move |req| {
+      let retry_hits_srv = Arc::clone(&retry_hits_srv);
+      async move {
+        if req.path == "/redirect" {
+          return (307, vec![("Location".into(), "/final".into())], Vec::new());
+        }
+        if req.path == "/flaky" {
+          let n = retry_hits_srv.fetch_add(1, Ordering::SeqCst);
+          if n == 0 {
+            return (503, vec![], b"try again".to_vec());
+          }
+        }
+        let resp = serde_json::json!({
+          "method": req.method,
+          "path": req.path,
+          "content_type": req.header("content-type"),
+          "body": req.body,
+        });
+        (200, vec![("Content-Type".into(), "application/json".into())], serde_json::to_vec(&resp).unwrap())
+      }
+    })
+    .await;
+
+    let ctx = Context::new();
+    let http = Http::register(&ctx, HttpConfig { base_url: Some(server.url()), ..Default::default() }).unwrap();
+
+    let RequestBody::Bytes { data: expected_bytes, .. } = body else {
+      panic!("expected RequestBody::Bytes");
+    };
+
+    // 1. 307 redirect preserves method, Content-Type, and full multipart body
+    let redirected: serde_json::Value = http.post("/redirect").redirect(RedirectMode::Follow).multipart(form.clone()).send().await.unwrap().json().await.unwrap();
+    assert_eq!(redirected["method"], "POST");
+    assert_eq!(redirected["path"], "/final");
+    assert_eq!(redirected["content_type"], "multipart/form-data; boundary=replay-bound");
+    let got_redirect_body: Vec<u8> = serde_json::from_value(redirected["body"].clone()).unwrap();
+    assert_eq!(got_redirect_body, expected_bytes.as_ref());
+
+    // 2. 503 retry replays the exact multipart body and Content-Type
+    let retry_cfg =
+      RetryConfig { max_retries: Some(2), delay: Some(1), max_delay: Some(10), jitter: Some(false), methods: Some(vec!["POST".into()]), status_codes: Some(vec![503]), ..Default::default() };
+    let retried: serde_json::Value = http.post("/flaky").retry(retry_cfg).multipart(form).send().await.unwrap().json().await.unwrap();
+    assert_eq!(retry_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(retried["method"], "POST");
+    assert_eq!(retried["content_type"], "multipart/form-data; boundary=replay-bound");
+    let got_retry_body: Vec<u8> = serde_json::from_value(retried["body"].clone()).unwrap();
+    assert_eq!(got_retry_body, expected_bytes.as_ref());
+  }
+}

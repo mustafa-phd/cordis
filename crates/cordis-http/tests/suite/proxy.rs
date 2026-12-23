@@ -263,9 +263,13 @@ async fn proxy_redirect_strips_auth_and_preserves_ssrf() {
 #[tokio::test]
 async fn ipv6_http_proxy_url_strips_brackets_and_forwards_requests() {
   let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let parsed = cordis_http::ResolvedProxy::from_url("http://[::1]:8080").expect("IPv6 proxy URL must parse");
+  assert_eq!(parsed.host, "::1", "IPv6 proxy host must strip surrounding brackets");
+  assert_eq!(parsed.port, 8080);
+
   let seen_req_line = Arc::new(Mutex::new(String::new()));
   let seen_srv = Arc::clone(&seen_req_line);
-  let Ok(proxy_srv) = spawn_raw_server_at("[::1]:0", move |mut sock| {
+  let proxy_srv = spawn_raw_server_at("[::1]:0", move |mut sock| {
     let seen = Arc::clone(&seen_srv);
     async move {
       let mut leftover = Vec::new();
@@ -281,9 +285,7 @@ async fn ipv6_http_proxy_url_strips_brackets_and_forwards_requests() {
     }
   })
   .await
-  else {
-    return;
-  };
+  .expect("failed to bind IPv6 loopback [::1]:0 for proxy test");
   let proxy_port = proxy_srv.port();
   let proxy_url = format!("http://[::1]:{proxy_port}");
 
