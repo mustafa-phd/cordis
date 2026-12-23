@@ -1384,6 +1384,47 @@ mod build_impl {
     Ok(dirs)
   }
 
+  fn find_enclosing_workspace_root(root: &Path, home: Option<&Path>, pol: &impl Fn(String) -> BuildError) -> Option<PathBuf> {
+    let root_manifest = canonicalize_under_canon_root(root, &root.join("Cargo.toml"), true).ok()?;
+    let root_text = crate::cli::env::io::read_bounded_string_nofollow(&root_manifest, crate::cli::env::io::MAX_CONFIG_FILE_BYTES).ok()?;
+    let root_parsed: toml::Value = toml::from_str(&root_text).ok()?;
+    if root_parsed.get("workspace").is_some() {
+      return None;
+    }
+    for anc in root.ancestors().skip(1) {
+      if home == Some(anc) {
+        break;
+      }
+      let cand = anc.join("Cargo.toml");
+      let Ok(canon_cand) = canonicalize_under_canon_root(anc, &cand, true) else {
+        continue;
+      };
+      let Ok(text) = crate::cli::env::io::read_bounded_string_nofollow(&canon_cand, crate::cli::env::io::MAX_CONFIG_FILE_BYTES) else {
+        continue;
+      };
+      let Ok(parsed) = toml::from_str::<toml::Value>(&text) else {
+        continue;
+      };
+      if parsed.get("workspace").is_none() {
+        continue;
+      }
+      let members = tget(&parsed, "workspace", "members").and_then(toml::Value::as_array)?;
+      let pats: Option<Vec<String>> = members.iter().map(|v| v.as_str().filter(|raw| !has_traversal_or_abs(Path::new(raw))).map(ToString::to_string)).collect();
+      let pats = pats?;
+      if pats.is_empty() {
+        return None;
+      }
+      let Ok(member_dirs) = load_workspace_manifests(anc, &parsed, &pats, pol) else {
+        return None;
+      };
+      if member_dirs.iter().any(|md| canonicalize_under_canon_root(anc, md, true).ok().as_deref() == Some(root)) {
+        return Some(anc.to_path_buf());
+      }
+      return None;
+    }
+    None
+  }
+
   /// Fail-closed pre-build gate for Rust plugin sources, reusing `GlobMatcher` and
   /// `load_workspace_manifests` while enforcing symlink and path-traversal containment.
   pub fn validate_rust_plugin_source(dir: &Path, id: &str) -> Result<()> {
@@ -1399,9 +1440,12 @@ mod build_impl {
       }
       check_no_cargo_config(anc, &format!("ancestor `{}`", anc.display()), &pol)?;
     }
-    let inside = |t: &Path, lbl: &str| -> Result<PathBuf> {
-      canonicalize_under_canon_root(&root, t, true).map_err(|e| match e {
-        ConfineError::Escapes => pol(format!("{lbl} escapes plugin root")),
+    let enclosing_ws = find_enclosing_workspace_root(&root, home.as_deref(), &pol);
+    let confinement_root = enclosing_ws.as_deref().unwrap_or(&root);
+    let scope_label = if enclosing_ws.is_some() { "workspace root" } else { "plugin root" };
+    let inside = |base: &Path, t: &Path, lbl: &str, root_lbl: &str| -> Result<PathBuf> {
+      canonicalize_under_canon_root(base, t, true).map_err(|e| match e {
+        ConfineError::Escapes => pol(format!("{lbl} escapes {root_lbl}")),
         ConfineError::BaseIo(err) | ConfineError::TargetIo(err) => pol(format!("{lbl} unreadable: {err}")),
       })
     };
@@ -1414,15 +1458,24 @@ mod build_impl {
         return Err(pol(format!("exceeds {MAX_PLUGIN_MANIFESTS} manifests")));
       }
       let lbl = format!("crate `{}`", cdir.display());
-      if !cdir.starts_with(&root) {
-        return Err(pol(format!("{lbl} escapes plugin root")));
+      if !cdir.starts_with(confinement_root) {
+        return Err(pol(format!("{lbl} escapes {scope_label}")));
       }
       check_no_cargo_config(&cdir, &lbl, &pol)?;
+      for anc in cdir.ancestors().skip(1) {
+        if !anc.starts_with(confinement_root) {
+          break;
+        }
+        check_no_cargo_config(anc, &format!("ancestor `{}`", anc.display()), &pol)?;
+        if anc == confinement_root {
+          break;
+        }
+      }
       let cap_cdir = cordis_fs::open_dir_nofollow(&cdir).map_err(|e| pol(format!("{lbl} unreadable: {e}")))?;
       if cap_cdir.symlink_metadata("build.rs").is_ok() {
         return Err(pol(format!("build.rs is forbidden in {lbl}")));
       }
-      let mpath = inside(&cdir.join("Cargo.toml"), &format!("{lbl} Cargo.toml"))?;
+      let mpath = inside(&cdir, &cdir.join("Cargo.toml"), &format!("{lbl} Cargo.toml"), "crate root")?;
       let parsed: toml::Value = toml::from_str(&crate::cli::env::io::read_bounded_string_nofollow(&mpath, crate::cli::env::io::MAX_CONFIG_FILE_BYTES).map_err(|e| pol(e.to_string()))?)
         .map_err(|e| pol(format!("invalid {lbl} Cargo.toml: {e}")))?;
       if tget(&parsed, "package", "build").is_some_and(|b| b.as_bool() != Some(false)) {
@@ -1436,12 +1489,12 @@ mod build_impl {
           .iter()
           .map(|v| {
             let raw = v.as_str().ok_or_else(|| pol("workspace member must be a string".into()))?;
-            if has_traversal_or_abs(Path::new(raw)) { Err(pol(format!("workspace member `{raw}` escapes plugin root"))) } else { Ok(raw.to_string()) }
+            if has_traversal_or_abs(Path::new(raw)) { Err(pol(format!("workspace member `{raw}` escapes {scope_label}"))) } else { Ok(raw.to_string()) }
           })
           .collect::<Result<_>>()?;
         if !pats.is_empty() {
           for md in load_workspace_manifests(&cdir, &parsed, &pats, &pol)? {
-            let c = inside(&md, &format!("workspace member `{}`", md.display()))?;
+            let c = inside(&cdir, &md, &format!("workspace member `{}`", md.display()), "workspace root")?;
             if !visited.contains(&c) {
               queue.push_back(c);
             }
@@ -1451,7 +1504,7 @@ mod build_impl {
       let mut deps = Vec::new();
       collect_local_path_deps(&parsed, &mut deps);
       for (dlbl, dp) in deps {
-        let c = inside(&cdir.join(&dp), &dlbl)?;
+        let c = inside(confinement_root, &cdir.join(&dp), &dlbl, scope_label)?;
         if !visited.contains(&c) {
           queue.push_back(c);
         }

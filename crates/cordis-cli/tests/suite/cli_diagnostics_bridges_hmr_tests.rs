@@ -487,6 +487,117 @@ async fn ssr_bridge_enforces_global_caps_and_collect_head_caps() {
   assert_eq!(collected_bytes.len(), MAX_COLLECTED_HEAD_BYTES / (32 * 1024), "must stop once MAX_COLLECTED_HEAD_BYTES is reached");
 }
 
+#[cfg(feature = "ssr")]
+#[tokio::test]
+async fn ssr_bridge_builder_caps_slot_output_bounds_and_priority_ordering() {
+  use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
+  use cordis_package_wasm::{
+    RegisterHeadHookRequest, RegisterSlotProviderRequest, RenderFragmentRequest, RenderFragmentResponse, SlotProviderSource, SsrFragmentBody, SsrHtmlNode, UnregisterSlotProviderRequest,
+    decode_postcard,
+  };
+
+  // 1. Custom builder global caps + per-owner O(1) quota + unregister decrement.
+  let bridge = SsrBridge::new().with_max_global_head_hooks(2).with_max_global_slot_providers(3).with_max_rendered_slot_bytes(10);
+  let svc = ssr_rpc_service(bridge.clone());
+  let limits = WasmResourceLimits { max_head_hooks_per_plugin: 2, ..WasmResourceLimits::default() };
+  let owner1 = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &limits);
+  let owner2 = WasmRpcCallerContext::for_plugin(2, Arc::new(HashSet::new()), &limits);
+
+  // Global head hook cap of 2 across two owners.
+  svc.call_with_context(&owner1, "register_head_hook", encode_postcard(&RegisterHeadHookRequest { priority: 10, event_name: "h1".into() }).unwrap()).await.unwrap();
+  svc.call_with_context(&owner2, "register_head_hook", encode_postcard(&RegisterHeadHookRequest { priority: 5, event_name: "h2".into() }).unwrap()).await.unwrap();
+  let err =
+    svc.call_with_context(&owner1, "register_head_hook", encode_postcard(&RegisterHeadHookRequest { priority: 1, event_name: "h3".into() }).unwrap()).await.expect_err("custom global head cap");
+  assert!(err.contains("global head hook limit exceeded (max 2)"), "got: {err}");
+
+  // Per-owner slot cap of 2 and slot priority ordering (lower priority value wins).
+  let s1: cordis_package_wasm::RegisterSlotProviderResponse = decode_postcard(
+    &svc
+      .call_with_context(
+        &owner1,
+        "register_slot_provider",
+        encode_postcard(&RegisterSlotProviderRequest { priority: 20, slot_name: "banner".into(), source: SlotProviderSource::Text("low".into()) }).unwrap(),
+      )
+      .await
+      .unwrap(),
+  )
+  .unwrap();
+  let s2: cordis_package_wasm::RegisterSlotProviderResponse = decode_postcard(
+    &svc
+      .call_with_context(
+        &owner1,
+        "register_slot_provider",
+        encode_postcard(&RegisterSlotProviderRequest { priority: 5, slot_name: "banner".into(), source: SlotProviderSource::Text("hi<>&\"123456".into()) }).unwrap(),
+      )
+      .await
+      .unwrap(),
+  )
+  .unwrap();
+  let per_owner_err = svc
+    .call_with_context(
+      &owner1,
+      "register_slot_provider",
+      encode_postcard(&RegisterSlotProviderRequest { priority: 1, slot_name: "other".into(), source: SlotProviderSource::Text("x".into()) }).unwrap(),
+    )
+    .await
+    .expect_err("per-plugin slot provider cap");
+  assert!(per_owner_err.contains("slot provider limit exceeded (max 2)"), "got: {per_owner_err}");
+
+  // Owner 2 can still register up to global cap 3, then 4th fails global cap.
+  svc
+    .call_with_context(
+      &owner2,
+      "register_slot_provider",
+      encode_postcard(&RegisterSlotProviderRequest { priority: 1, slot_name: "utf8".into(), source: SlotProviderSource::Text("éééééé".into()) }).unwrap(),
+    )
+    .await
+    .unwrap();
+  let global_slot_err = svc
+    .call_with_context(
+      &owner2,
+      "register_slot_provider",
+      encode_postcard(&RegisterSlotProviderRequest { priority: 2, slot_name: "utf8".into(), source: SlotProviderSource::Text("z".into()) }).unwrap(),
+    )
+    .await
+    .expect_err("custom global slot cap");
+  assert!(global_slot_err.contains("global slot provider limit exceeded (max 3)"), "got: {global_slot_err}");
+
+  // 2. Priority 5 wins over 20; render_slot caps HTML-escaped output to <= 10 bytes without splitting entities.
+  // "hi<>&\"123456" -> raw truncated to 10 bytes = "hi<>&\"1234"; escaped char-by-char within 10 bytes = "hi&lt;&gt;" (10 bytes).
+  let escaped = bridge.render_slot("banner", &[]).await.expect("banner slot");
+  assert!(escaped.len() <= 10, "escaped slot must be <= 10 bytes, got {escaped:?} ({} bytes)", escaped.len());
+  assert_eq!(escaped, "hi&lt;&gt;");
+
+  // Multi-byte UTF-8 slot ("é" is 2 bytes each, 6 chars = 12 bytes) truncates cleanly on char boundary to 10 bytes (5 chars).
+  let utf8_rendered = bridge.render_slot("utf8", &[]).await.expect("utf8 slot");
+  assert_eq!(utf8_rendered, "ééééé");
+  assert!(utf8_rendered.len() <= 10);
+
+  // render_fragment RPC also caps raw slot text to max_rendered_slot_bytes.
+  let frag_resp: RenderFragmentResponse = decode_postcard(
+    &svc
+      .call_with_context(&WasmRpcCallerContext::host(), "render_fragment", encode_postcard(&RenderFragmentRequest { path: "/".into(), fragment: "banner".into(), props: Vec::new() }).unwrap())
+      .await
+      .unwrap(),
+  )
+  .unwrap();
+  assert_eq!(frag_resp.body, SsrFragmentBody::Nodes(vec![SsrHtmlNode::Text("hi<>&\"1234".into())]));
+
+  // Unregistering priority 5 promotes priority 20 ("low") and frees owner1 quota.
+  svc.call_with_context(&owner1, "unregister_slot_provider", encode_postcard(&UnregisterSlotProviderRequest { slot_id: s2.slot_id }).unwrap()).await.unwrap();
+  assert_eq!(bridge.render_slot("banner", &[]).await.as_deref(), Some("low"));
+  svc
+    .call_with_context(
+      &owner1,
+      "register_slot_provider",
+      encode_postcard(&RegisterSlotProviderRequest { priority: 1, slot_name: "banner".into(), source: SlotProviderSource::Text("top".into()) }).unwrap(),
+    )
+    .await
+    .expect("quota freed after unregister");
+  assert_eq!(bridge.render_slot("banner", &[]).await.as_deref(), Some("top"));
+  let _ = s1;
+}
+
 #[cfg(all(feature = "hmr", feature = "builder"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hmr_watches_and_atomically_reloads_sidecar_manifest_with_rollback() {
