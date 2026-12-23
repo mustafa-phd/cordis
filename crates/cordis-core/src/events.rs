@@ -6,7 +6,7 @@ use crate::context::Context;
 use crate::effect::{Disposable, EffectEntry, EffectOutput};
 use crate::error::{AggregateError, CoreError};
 use crate::fast_hash::FastHashMap;
-use crate::lock::lock;
+use crate::lock::{lock, read, write};
 use arc_swap::ArcSwap;
 use futures_util::future::{BoxFuture, join_all};
 #[cfg(feature = "raw-events")]
@@ -14,7 +14,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::any::{Any, TypeId};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -242,6 +242,10 @@ struct BucketSnapshot {
 }
 
 impl BucketSnapshot {
+  fn empty() -> Self {
+    Self { entries: Arc::from([]), typed: None, mixed: false }
+  }
+
   #[inline]
   fn len(&self) -> usize {
     self.entries.len()
@@ -259,14 +263,17 @@ impl BucketSnapshot {
   }
 }
 
-#[derive(Clone, Default)]
-struct BusSnapshot {
-  by_type: FastHashMap<TypeId, Arc<BucketSnapshot>>,
-  by_name: FastHashMap<String, Arc<BucketSnapshot>>,
+type BucketCell = Arc<ArcSwap<BucketSnapshot>>;
+
+#[derive(Default)]
+struct TopicIndex {
+  by_type: FastHashMap<TypeId, BucketCell>,
+  by_name: FastHashMap<Arc<str>, BucketCell>,
 }
 
 struct EventBucket {
-  name: String,
+  name: Arc<str>,
+  cell: BucketCell,
   entries: Chain<Arc<HookEntry>>,
   snapshot: Option<Arc<[Arc<HookEntry>]>>,
   typed: Option<ArcAny>,
@@ -305,15 +312,18 @@ enum TypedLookup<F> {
 struct BusState {
   buckets: Chain<EventBucket>,
   by_type: FastHashMap<TypeId, Key>,
-  by_name: FastHashMap<String, Key>,
+  by_name: FastHashMap<Arc<str>, Key>,
 }
 
 impl BusState {
-  fn bind_type(&mut self, tid: TypeId, bkey: Key) {
-    if self.by_type.insert(tid, bkey).is_none()
-      && let Some(bucket) = self.buckets.get_mut(bkey)
-    {
-      bucket.types.push(tid);
+  fn bind_type(&mut self, tid: TypeId, bkey: Key) -> bool {
+    if self.by_type.insert(tid, bkey).is_none() {
+      if let Some(bucket) = self.buckets.get_mut(bkey) {
+        bucket.types.push(tid);
+      }
+      true
+    } else {
+      false
     }
   }
 }
@@ -327,7 +337,7 @@ struct CodecEntry {
 
 pub(crate) struct EventBus {
   total_hooks: AtomicUsize,
-  snapshot: ArcSwap<BusSnapshot>,
+  index: RwLock<TopicIndex>,
   state: Mutex<BusState>,
   #[cfg(feature = "raw-events")]
   codecs: ArcSwap<FastHashMap<String, CodecEntry>>,
@@ -339,7 +349,7 @@ impl EventBus {
   pub(crate) fn new() -> Self {
     Self {
       total_hooks: AtomicUsize::new(0),
-      snapshot: ArcSwap::from_pointee(BusSnapshot::default()),
+      index: RwLock::new(TopicIndex::default()),
       state: Mutex::new(BusState::default()),
       #[cfg(feature = "raw-events")]
       codecs: ArcSwap::from_pointee(FastHashMap::default()),
@@ -355,36 +365,64 @@ impl EventBus {
 
   fn publish_bucket_locked(&self, bucket: &mut EventBucket) {
     let bsnap = bucket.build_published();
-    let mut next = (**self.snapshot.load()).clone();
-    next.by_name.insert(bucket.name.clone(), Arc::clone(&bsnap));
-    for &tid in &bucket.types {
-      next.by_type.insert(tid, Arc::clone(&bsnap));
+    bucket.cell.store(bsnap);
+  }
+
+  fn index_bucket_locked(&self, bucket: &EventBucket, is_new: bool, new_tid: Option<TypeId>) {
+    if !is_new && new_tid.is_none() {
+      return;
     }
-    self.snapshot.store(Arc::new(next));
+    let mut index = write(&self.index);
+    if is_new {
+      index.by_name.insert(Arc::clone(&bucket.name), Arc::clone(&bucket.cell));
+    }
+    if let Some(tid) = new_tid {
+      index.by_type.insert(tid, Arc::clone(&bucket.cell));
+    }
   }
 
   fn unpublish_bucket_locked(&self, removed: EventBucket) {
-    let mut next = (**self.snapshot.load()).clone();
-    next.by_name.remove(&removed.name);
+    removed.cell.store(Arc::new(BucketSnapshot::empty()));
+    let mut index = write(&self.index);
+    index.by_name.remove(&removed.name);
     for tid in removed.types {
-      next.by_type.remove(&tid);
+      index.by_type.remove(&tid);
     }
-    self.snapshot.store(Arc::new(next));
   }
 
   fn insert(&self, tid: Option<TypeId>, name: &str, entry: Arc<HookEntry>, prepend: bool) -> (Key, Key) {
     let mut state = lock(&self.state);
-    let bkey = tid.and_then(|t| state.by_type.get(&t).copied()).unwrap_or_else(|| {
-      let k = state.by_name.get(name).copied().unwrap_or_else(|| {
-        let k = state.buckets.push_back(EventBucket { name: name.to_owned(), entries: Chain::new(), snapshot: None, typed: None, mixed: false, types: Vec::new() });
-        state.by_name.insert(name.to_owned(), k);
+    let mut is_new = false;
+    let mut new_tid = None;
+    let bkey = if let Some(t) = tid
+      && let Some(&k) = state.by_type.get(&t)
+    {
+      k
+    } else {
+      let k = if let Some(&k) = state.by_name.get(name) {
         k
-      });
-      if let Some(t) = tid {
-        state.bind_type(t, k);
+      } else {
+        is_new = true;
+        let arc_name: Arc<str> = Arc::from(name);
+        let k = state.buckets.push_back(EventBucket {
+          name: Arc::clone(&arc_name),
+          cell: Arc::new(ArcSwap::from_pointee(BucketSnapshot::empty())),
+          entries: Chain::new(),
+          snapshot: None,
+          typed: None,
+          mixed: false,
+          types: Vec::new(),
+        });
+        state.by_name.insert(arc_name, k);
+        k
+      };
+      if let Some(t) = tid
+        && state.bind_type(t, k)
+      {
+        new_tid = Some(t);
       }
       k
-    });
+    };
     let bucket = state.buckets.get_mut(bkey).expect("bucket exists");
     let ekey = if prepend { bucket.entries.push_front(Arc::clone(&entry)) } else { bucket.entries.push_back(Arc::clone(&entry)) };
     bucket.snapshot = None;
@@ -392,6 +430,7 @@ impl EventBus {
     bucket.mixed = false;
     let _ = entry.slot.set((bkey, ekey));
     self.publish_bucket_locked(bucket);
+    self.index_bucket_locked(bucket, is_new, new_tid);
     self.total_hooks.fetch_add(1, Ordering::Release);
     (bkey, ekey)
   }
@@ -432,22 +471,23 @@ impl EventBus {
     }
     let tid = TypeId::of::<E>();
     {
-      let snap = self.snapshot.load();
-      if let Some(bucket) = snap.by_type.get(&tid) {
-        if let Some(hit) = bucket.try_cached::<F>() {
+      let index = read(&self.index);
+      if let Some(cell) = index.by_type.get(&tid) {
+        if let Some(hit) = cell.load().try_cached::<F>() {
           return hit;
         }
-      } else if !snap.by_name.contains_key(E::NAME) {
+      } else if !index.by_name.contains_key(E::NAME) {
         return TypedLookup::Empty;
       }
     }
 
     let mut state = lock(&self.state);
-    let mut bound = false;
+    let mut new_tid = None;
     let Some(bkey) = state.by_type.get(&tid).copied().or_else(|| {
       let k = *state.by_name.get(E::NAME)?;
-      state.bind_type(tid, k);
-      bound = true;
+      if state.bind_type(tid, k) {
+        new_tid = Some(tid);
+      }
       Some(k)
     }) else {
       return TypedLookup::Empty;
@@ -456,16 +496,13 @@ impl EventBus {
       return TypedLookup::Empty;
     };
     if let Some(hit) = bucket.try_cached::<F>() {
-      if bound {
-        self.publish_bucket_locked(bucket);
-      }
+      self.index_bucket_locked(bucket, false, new_tid);
       return hit;
     }
     if bucket.typed.is_some() || bucket.mixed {
       let entries = bucket.ensure_snapshot();
-      if bound {
-        self.publish_bucket_locked(bucket);
-      }
+      self.publish_bucket_locked(bucket);
+      self.index_bucket_locked(bucket, false, new_tid);
       return TypedLookup::Fallback(entries);
     }
 
@@ -474,9 +511,10 @@ impl EventBus {
       match entry.typed.as_deref().and_then(|a| a.downcast_ref::<F>()) {
         Some(f) => slots.push((Arc::clone(entry), f.clone())),
         None => {
-          bucket.mixed = entry.typed.is_none();
+          bucket.mixed = true;
           let entries = bucket.ensure_snapshot();
           self.publish_bucket_locked(bucket);
+          self.index_bucket_locked(bucket, false, new_tid);
           return TypedLookup::Fallback(entries);
         }
       }
@@ -484,6 +522,7 @@ impl EventBus {
     let snap = Arc::new(slots);
     bucket.typed = Some(Arc::clone(&snap) as ArcAny);
     self.publish_bucket_locked(bucket);
+    self.index_bucket_locked(bucket, false, new_tid);
     TypedLookup::Typed(snap)
   }
 
@@ -492,7 +531,7 @@ impl EventBus {
     if self.is_empty() {
       return None;
     }
-    self.snapshot.load().by_name.get(name).map(|b| Arc::clone(&b.entries))
+    read(&self.index).by_name.get(name).map(|cell| Arc::clone(&cell.load().entries))
   }
 
   #[cfg(feature = "raw-events")]
@@ -505,8 +544,8 @@ impl EventBus {
     if self.is_empty() {
       return 0;
     }
-    let snap = self.snapshot.load();
-    snap.by_type.get(&TypeId::of::<E>()).or_else(|| snap.by_name.get(E::NAME)).map_or(0, |b| b.len())
+    let index = read(&self.index);
+    index.by_type.get(&TypeId::of::<E>()).or_else(|| index.by_name.get(E::NAME)).map_or(0, |cell| cell.load().len())
   }
 
   #[cold]
@@ -698,7 +737,7 @@ impl EventEmitter {
     if self.bus.is_empty() {
       return 0;
     }
-    self.bus.snapshot.load().by_name.get(name).map_or(0, |b| b.len())
+    read(&self.bus.index).by_name.get(name).map_or(0, |cell| cell.load().len())
   }
 
   #[inline]
