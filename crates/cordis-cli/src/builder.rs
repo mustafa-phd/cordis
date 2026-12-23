@@ -145,8 +145,9 @@ pub mod hmr {
     use tokio::task::JoinHandle;
 
     use super::{HmrConfig, HmrError, HmrEventEnvelope, ReloadError, ReloadErrorPhase, ReloadEvent, is_css_path, is_forbidden_native_extension, is_wasm_path};
-    use crate::cli::internal::{non_empty_parent, now_epoch_ms};
+    use crate::cli::internal::non_empty_parent;
     use crate::runtime::worker::debouncer::{WatchDebouncer, run_debounced_channel_loop};
+    use cordis_core::now_epoch_ms;
 
     const MAX_SIG_SIDECAR_BYTES: usize = 256 * 1024;
 
@@ -664,7 +665,7 @@ pub mod hmr {
 
     use super::watcher::WasmHmr;
     use super::{HmrEventEnvelope, HmrReloadRequest, HmrReloadResponse, POSTCARD_CONTENT_TYPE, ReloadEvent, SSE_CONTENT_TYPE, decode_postcard, encode_postcard};
-    use crate::cli::internal::now_epoch_ms;
+    use cordis_core::now_epoch_ms;
 
     pub const HMR_RELOAD_ROUTE: &str = "/hmr/reload";
     pub const HMR_EVENTS_ROUTE: &str = "/hmr/events";

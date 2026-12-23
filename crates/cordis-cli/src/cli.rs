@@ -1407,11 +1407,6 @@ pub(crate) mod internal {
   #[cfg(not(target_arch = "wasm32"))]
   use std::path::{Component, Path, PathBuf};
 
-  #[cfg(feature = "runtime")]
-  pub fn now_epoch_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
-  }
-
   #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
   pub fn non_empty_parent(path: &Path) -> Option<&Path> {
     path.parent().filter(|d| !d.as_os_str().is_empty())

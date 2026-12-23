@@ -365,14 +365,7 @@ async fn server_bridge_streams_over_1mib_inbound_response_from_wasm_plugin() {
   const TOTAL_EXPECTED_BYTES: usize = CHUNK_LEN * (1 + EXTRA_CHUNKS as usize);
   const MAX_PAYLOAD: usize = 64 * 1024;
 
-  fn wat_bytes(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 3);
-    for &b in bytes {
-      use std::fmt::Write;
-      let _ = write!(s, "\\{b:02x}");
-    }
-    s
-  }
+  use crate::common::wasm_helpers::escape_wat_bytes as wat_bytes;
 
   let reg_payload = encode_postcard(&RegisterRouteRequest { method: "GET".into(), path: "/stream-large".into(), event_name: "large".into() }).unwrap();
   let open_resp_bytes = encode_postcard(&HttpStreamRouteResponse {

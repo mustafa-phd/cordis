@@ -1337,3 +1337,61 @@ async fn run_dev_supports_plugin_filter_rejects_unknown_ids_and_skip_build() {
   let _ = shutdown_tx2.send(());
   assert_eq!(handle2.await.unwrap().expect("clean skip-build dev shutdown"), 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn env_reload_replaces_std_env_atomically_without_empty_lookup_gap() {
+  use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+  let dir = TempDir::new("atomic-std-env");
+  let cfg_path = dir.path().join("cordis.yml");
+  let env_path = dir.path().join(".env");
+
+  std::fs::write(&env_path, "SEQ=0\n").unwrap();
+  std::fs::write(&cfg_path, "- id: env-svc\n  name: \"@cordisjs/env\"\n").unwrap();
+
+  let cfg = base_worker_config(cfg_path);
+  let svc = build_logger(&cfg).unwrap();
+  let penv = BTreeMap::new();
+  let rt = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv)).await.expect("boot runtime");
+
+  let env_ctx = rt.include().children().into_iter().find_map(|(_, f)| f.ctx().get_named::<cordis_cli::cli::env::LoadedEnv>("std:env").map(|_| f.ctx().clone())).unwrap_or_else(|| rt.ctx().clone());
+  assert_eq!(env_ctx.get_named::<cordis_cli::cli::env::LoadedEnv>("std:env").expect("initial std:env").env.get("SEQ"), Some("0"));
+
+  let done = Arc::new(AtomicBool::new(false));
+  let empty_gaps = Arc::new(AtomicUsize::new(0));
+  let total_reads = Arc::new(AtomicUsize::new(0));
+
+  let mut readers = Vec::new();
+  for _ in 0..3 {
+    let ctx_c = env_ctx.clone();
+    let done_c = Arc::clone(&done);
+    let gaps_c = Arc::clone(&empty_gaps);
+    let reads_c = Arc::clone(&total_reads);
+    readers.push(tokio::spawn(async move {
+      while !done_c.load(Ordering::Acquire) {
+        if ctx_c.get_named::<cordis_cli::cli::env::LoadedEnv>("std:env").is_none() {
+          gaps_c.fetch_add(1, Ordering::Relaxed);
+        }
+        reads_c.fetch_add(1, Ordering::Relaxed);
+        tokio::task::yield_now().await;
+      }
+    }));
+  }
+
+  for seq in 1..=30 {
+    std::fs::write(&env_path, format!("SEQ={seq}\n")).unwrap();
+    rt.env_reload().reload_all().await;
+    let cur = env_ctx.get_named::<cordis_cli::cli::env::LoadedEnv>("std:env").expect("std:env present immediately after reload");
+    assert_eq!(cur.env.get("SEQ"), Some(seq.to_string().as_str()));
+  }
+
+  done.store(true, Ordering::Release);
+  for h in readers {
+    h.await.expect("reader task");
+  }
+
+  assert_eq!(empty_gaps.load(Ordering::Relaxed), 0, "atomic Context::set_named must never expose an empty std:env lookup gap");
+  assert!(total_reads.load(Ordering::Relaxed) > 0, "concurrent readers should have polled std:env");
+
+  rt.shutdown().await;
+}

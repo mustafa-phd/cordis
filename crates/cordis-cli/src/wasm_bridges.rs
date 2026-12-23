@@ -169,9 +169,22 @@ mod net {
       }))
     }
 
+    type RouteDedupKey = (Option<u64>, String, String, String, bool);
+
+    fn route_dedup_key(owner: Option<u64>, spec: &RouteMountSpec) -> RouteDedupKey {
+      (owner, spec.method.clone(), spec.path.clone(), spec.event_name.clone(), spec.streaming)
+    }
+
+    fn dispose_live_route(rec: RouteRecord) {
+      if let Some(live) = rec.live_route {
+        live.dispose();
+      }
+    }
+
     struct RegistryInner {
       bridge: Option<(u64, WasmHttpBridge)>,
       routes: super::super::OwnedBridgeTable<RouteRecord>,
+      route_dedup: std::collections::HashMap<RouteDedupKey, u64>,
       max_global_routes: usize,
       reserved_prefixes: Vec<String>,
       allowed_prefixes: Vec<String>,
@@ -182,10 +195,27 @@ mod net {
         Self {
           bridge: None,
           routes: super::super::OwnedBridgeTable::default(),
+          route_dedup: std::collections::HashMap::new(),
           max_global_routes: DEFAULT_MAX_GLOBAL_ROUTES,
           reserved_prefixes: DEFAULT_RESERVED_ROUTE_PREFIXES.iter().map(|s| (*s).to_owned()).collect(),
           allowed_prefixes: Vec::new(),
         }
+      }
+    }
+
+    impl RegistryInner {
+      fn insert_route(&mut self, id: u64, owner: Option<u64>, rec: RouteRecord) {
+        self.route_dedup.entry(route_dedup_key(owner, &rec.spec)).or_insert(id);
+        self.routes.insert(id, owner, rec);
+      }
+
+      fn remove_route(&mut self, id: u64) -> Option<super::super::OwnedBridgeEntry<RouteRecord>> {
+        let entry = self.routes.remove(id)?;
+        let key = route_dedup_key(entry.owner, &entry.value.spec);
+        if self.route_dedup.get(&key) == Some(&id) {
+          self.route_dedup.remove(&key);
+        }
+        Some(entry)
       }
     }
 
@@ -285,12 +315,9 @@ mod net {
       }
 
       fn prune_stale_route(&self, route_id: u64) {
-        let removed = lock(&self.inner).routes.remove(route_id);
+        let removed = lock(&self.inner).remove_route(route_id);
         if let Some(entry) = removed {
-          let mut rec = entry.into_value_and_detach();
-          if let Some(live) = rec.live_route.take() {
-            live.dispose();
-          }
+          dispose_live_route(entry.into_value_and_detach());
         }
       }
 
@@ -381,6 +408,11 @@ mod net {
         "register_route" | "register_streaming_route" => {
           let streaming = method == "register_streaming_route";
           let req: RegisterRouteRequest = decode_rpc(&payload)?;
+          if caller.is_secondary_apply() {
+            let key = (caller.owner_id(), req.method, req.path, req.event_name, streaming);
+            let existing = lock(&registry.inner).route_dedup.get(&key).copied().unwrap_or(0);
+            return encode_rpc(&RegisterRouteResponse { route_id: existing });
+          }
           let (id, active_bridge, mount_spec) = {
             let mut g = lock(&registry.inner);
             if !caller.is_host() {
@@ -407,7 +439,7 @@ mod net {
             };
             let spec = g.bridge.as_ref().map(|_| rec.spec.clone());
             let bridge = g.bridge.clone();
-            g.routes.insert(id, caller.owner_id(), rec);
+            g.insert_route(id, caller.owner_id(), rec);
             (id, bridge, spec)
           };
           if let (Some((bridge_id, bridge)), Some(spec)) = (active_bridge, mount_spec) {
@@ -429,46 +461,19 @@ mod net {
               }
               Ok(None) => {}
               Err(err) => {
-                let removed = lock(&registry.inner).routes.remove(id);
-                if let Some(entry) = removed
-                  && let Some(live) = entry.into_value_without_detach().live_route
-                {
-                  live.dispose();
+                if let Some(entry) = lock(&registry.inner).remove_route(id) {
+                  dispose_live_route(entry.into_value_without_detach());
                 }
                 return Err(err);
               }
             }
           }
-          super::super::register_bridge_cleanup(
-            caller.ctx(),
-            &registry.inner,
-            id,
-            "server:route",
-            "route",
-            |g| &mut g.routes,
-            |g, id| g.routes.remove(id),
-            |rec| {
-              if let Some(live) = rec.live_route {
-                live.dispose();
-              }
-            },
-          )?;
+          super::super::register_bridge_cleanup(caller.ctx(), &registry.inner, id, "server:route", "route", |g| &mut g.routes, RegistryInner::remove_route, dispose_live_route)?;
           encode_rpc(&RegisterRouteResponse { route_id: id })
         }
         "unregister_route" => {
           let req: UnregisterRouteRequest = decode_rpc(&payload)?;
-          let removed = super::super::remove_owned_entry(
-            &registry.inner,
-            req.route_id,
-            caller,
-            |g| &g.routes,
-            |g, id| g.routes.remove(id),
-            |rec| {
-              if let Some(live) = rec.live_route {
-                live.dispose();
-              }
-            },
-          );
+          let removed = super::super::remove_owned_entry(&registry.inner, req.route_id, caller, |g| &g.routes, RegistryInner::remove_route, dispose_live_route);
           encode_rpc(&UnregisterRouteResponse { removed })
         }
         other => Err(format!("unknown server method \"{other}\"")),
@@ -1233,16 +1238,15 @@ impl VariablesStore {
   }
 
   pub fn list_keys(&self, caller: &WasmRpcCallerContext) -> Vec<String> {
-    let mut keys: Vec<String> = read(&self.values).keys().filter(|k| caller.is_variable_allowed(k)).cloned().collect();
+    let mut keys: std::collections::BTreeSet<String> = read(&self.values).keys().filter(|k| caller.is_variable_allowed(k)).cloned().collect();
     if let Some(allowed) = caller.allowed_variables() {
       for k in allowed {
         if !keys.contains(k) && self.provider.as_ref().is_some_and(|p| p(caller, k).is_some()) {
-          keys.push(k.clone());
+          keys.insert(k.clone());
         }
       }
     }
-    keys.sort();
-    keys
+    keys.into_iter().collect()
   }
 }
 
@@ -2247,7 +2251,7 @@ pub mod timer {
   const MAX_TIMER_DELAY_MS: u64 = 100 * 365 * 24 * 60 * 60 * 1_000;
 
   fn now_utc_ms() -> i64 {
-    crate::cli::internal::now_epoch_ms() as i64
+    cordis_core::now_epoch_ms() as i64
   }
 
   struct TimerEvent {
@@ -2332,8 +2336,15 @@ pub mod timer {
     }
   }
 
+  #[derive(Clone, PartialEq, Eq, Hash)]
+  enum TimerDedupKey {
+    Schedule { owner: Option<u64>, delay_ms: u64, repeat: bool, event_name: String },
+    Cron { owner: Option<u64>, expression: String, utc_offset_secs: i32, event_name: String },
+  }
+
   struct TimerEntry {
     name: Option<String>,
+    dedup_key: Option<TimerDedupKey>,
     handle: TimerHandle,
     timeout_phase: Option<Arc<AtomicU8>>,
   }
@@ -2342,11 +2353,15 @@ pub mod timer {
   struct TimerBridgeState {
     handles: super::OwnedBridgeTable<TimerEntry>,
     named: BTreeMap<String, NamedEntry>,
+    dedup: std::collections::HashMap<TimerDedupKey, u64>,
   }
 
   impl TimerBridgeState {
-    fn insert_handle(&mut self, id: u64, owner: Option<u64>, name: Option<String>, handle: TimerHandle, timeout_phase: Option<Arc<AtomicU8>>) {
-      self.handles.insert(id, owner, TimerEntry { name, handle, timeout_phase });
+    fn insert_handle(&mut self, id: u64, owner: Option<u64>, name: Option<String>, dedup_key: Option<TimerDedupKey>, handle: TimerHandle, timeout_phase: Option<Arc<AtomicU8>>) {
+      if let Some(ref key) = dedup_key {
+        self.dedup.entry(key.clone()).or_insert(id);
+      }
+      self.handles.insert(id, owner, TimerEntry { name, dedup_key, handle, timeout_phase });
     }
 
     fn remove_handle(&mut self, id: u64) -> Option<super::OwnedBridgeEntry<TimerEntry>> {
@@ -2355,6 +2370,11 @@ pub mod timer {
         && self.named.get(name).is_some_and(|n| n.timer_id == id)
       {
         self.named.remove(name);
+      }
+      if let Some(ref key) = entry.value.dedup_key
+        && self.dedup.get(key) == Some(&id)
+      {
+        self.dedup.remove(key);
       }
       Some(entry)
     }
@@ -2399,6 +2419,11 @@ pub mod timer {
       "schedule" => {
         let req: ScheduleTimerRequest = decode_rpc(&payload)?;
         caller.check_event_capability(&req.event_name)?;
+        let dedup_key = TimerDedupKey::Schedule { owner: caller.owner_id(), delay_ms: req.delay_ms, repeat: req.repeat, event_name: req.event_name.clone() };
+        if caller.is_secondary_apply() {
+          let existing = lock(&state).dedup.get(&dedup_key).copied().unwrap_or(0);
+          return encode_rpc(&ScheduleTimerResponse { timer_id: existing });
+        }
         let delay = validate_delay_ms(req.delay_ms, caller.min_timer_interval_ms())?;
         let mut g = lock(&state);
         if g.handles.count(caller.owner_id()) >= caller.max_active_timers() {
@@ -2419,7 +2444,7 @@ pub mod timer {
         };
         let inserted = timeout_phase.as_ref().is_none_or(|p| p.compare_exchange(PHASE_REGISTERING, PHASE_REGISTERED, Ordering::AcqRel, Ordering::Acquire).is_ok());
         if inserted {
-          g.insert_handle(id, caller.owner_id(), None, h, timeout_phase);
+          g.insert_handle(id, caller.owner_id(), None, Some(dedup_key), h, timeout_phase);
         }
         drop(g);
         if inserted {
@@ -2435,6 +2460,11 @@ pub mod timer {
       "schedule_cron" => {
         let req: ScheduleCronRequest = decode_rpc(&payload)?;
         caller.check_event_capability(&req.event_name)?;
+        let dedup_key = TimerDedupKey::Cron { owner: caller.owner_id(), expression: req.expression.clone(), utc_offset_secs: req.utc_offset_secs, event_name: req.event_name.clone() };
+        if caller.is_secondary_apply() {
+          let existing = lock(&state).dedup.get(&dedup_key).copied().unwrap_or(0);
+          return encode_rpc(&ScheduleTimerResponse { timer_id: existing });
+        }
         let sched = CronSchedule::parse_with_offset(&req.expression, req.utc_offset_secs).map_err(|e| e.to_string())?;
         let mut g = lock(&state);
         if g.handles.count(caller.owner_id()) >= caller.max_active_timers() {
@@ -2448,7 +2478,7 @@ pub mod timer {
           let (root, ev, data) = (root.clone(), ev.clone(), Arc::clone(&data));
           async move { emit_wasm_event(&root, &ev, &data) }
         });
-        g.insert_handle(id, caller.owner_id(), None, h, None);
+        g.insert_handle(id, caller.owner_id(), None, Some(dedup_key), h, None);
         drop(g);
         register_timer_cleanup(caller.ctx(), &state, id)?;
         encode_rpc(&ScheduleTimerResponse { timer_id: id })
@@ -2461,6 +2491,10 @@ pub mod timer {
         }
         if !caller.is_host() && req.name.starts_with(ANON_CRON_PREFIX) {
           return Err(format!("access denied: timer name {:?} is reserved", req.name));
+        }
+        if caller.is_secondary_apply() {
+          let existing = lock(&state).named.get(&req.name).filter(|e| e.owner == caller.owner_id()).map_or(0, |e| e.timer_id);
+          return encode_rpc(&ScheduleTimerResponse { timer_id: existing });
         }
         let policy = req.policy;
         let validated_kind = match &req.kind {
@@ -2519,7 +2553,7 @@ pub mod timer {
         let old_removed = existing.and_then(|(_, old_id)| g.remove_handle(old_id));
         let inserted = timeout_phase.as_ref().is_none_or(|p| p.compare_exchange(PHASE_REGISTERING, PHASE_REGISTERED, Ordering::AcqRel, Ordering::Acquire).is_ok());
         if inserted {
-          g.insert_handle(id, caller.owner_id(), Some(name.clone()), handle, timeout_phase);
+          g.insert_handle(id, caller.owner_id(), Some(name.clone()), None, handle, timeout_phase);
           g.named.insert(name, NamedEntry { timer_id: id, owner: caller.owner_id(), kind: req.kind, paused, metrics });
         }
         drop(g);
@@ -2610,6 +2644,25 @@ pub mod ssr {
   pub const MAX_GLOBAL_SLOT_PROVIDERS: usize = 512;
   pub const MAX_COLLECTED_HEAD_ELEMENTS: usize = 256;
   pub const MAX_COLLECTED_HEAD_BYTES: usize = 256 * 1024;
+  pub const MAX_SSR_RENDER_DEPTH: usize = 8;
+
+  tokio::task_local! {
+    static SSR_RENDER_DEPTH: usize;
+  }
+
+  fn current_ssr_depth() -> usize {
+    SSR_RENDER_DEPTH.try_with(|&d| d).unwrap_or(0)
+  }
+
+  type HeadDedupKey = (Option<u64>, i32, String);
+  type SlotDedupKey = (Option<u64>, String, i32, (u8, String));
+
+  fn slot_source_key(src: &SlotProviderSource) -> (u8, String) {
+    match src {
+      SlotProviderSource::Text(s) => (0, s.clone()),
+      SlotProviderSource::Event(s) => (1, s.clone()),
+    }
+  }
 
   fn head_element_bytes(el: &SsrHeadElement) -> usize {
     match el {
@@ -2636,12 +2689,15 @@ pub mod ssr {
   struct SsrInner {
     head_hooks: super::OwnedBridgeTable<HeadHookEntry>,
     head_order: BTreeSet<(i32, u64)>,
+    head_dedup: HashMap<HeadDedupKey, u64>,
     slot_providers: super::OwnedBridgeTable<SlotProviderEntry>,
     slots_by_name: HashMap<String, BTreeSet<(i32, u64)>>,
+    slot_dedup: HashMap<SlotDedupKey, u64>,
   }
 
   impl SsrInner {
     fn insert_head_hook(&mut self, id: u64, owner: Option<u64>, entry: HeadHookEntry) {
+      self.head_dedup.entry((owner, entry.priority, entry.event_name.clone())).or_insert(id);
       self.head_order.insert((entry.priority, id));
       self.head_hooks.insert(id, owner, entry);
     }
@@ -2649,10 +2705,15 @@ pub mod ssr {
     fn remove_head_hook(&mut self, id: u64) -> Option<super::OwnedBridgeEntry<HeadHookEntry>> {
       let entry = self.head_hooks.remove(id)?;
       self.head_order.remove(&(entry.value.priority, id));
+      let key = (entry.owner, entry.value.priority, entry.value.event_name.clone());
+      if self.head_dedup.get(&key) == Some(&id) {
+        self.head_dedup.remove(&key);
+      }
       Some(entry)
     }
 
     fn insert_slot_provider(&mut self, id: u64, owner: Option<u64>, entry: SlotProviderEntry) {
+      self.slot_dedup.entry((owner, entry.slot_name.clone(), entry.priority, slot_source_key(&entry.source))).or_insert(id);
       self.slots_by_name.entry(entry.slot_name.clone()).or_default().insert((entry.priority, id));
       self.slot_providers.insert(id, owner, entry);
     }
@@ -2664,6 +2725,10 @@ pub mod ssr {
         if set.is_empty() {
           self.slots_by_name.remove(&entry.value.slot_name);
         }
+      }
+      let key = (entry.owner, entry.value.slot_name.clone(), entry.value.priority, slot_source_key(&entry.value.source));
+      if self.slot_dedup.get(&key) == Some(&id) {
+        self.slot_dedup.remove(&key);
       }
       Some(entry)
     }
@@ -2693,6 +2758,10 @@ pub mod ssr {
     }
 
     pub async fn collect_head_elements(&self, path: &str, title: &str) -> Vec<SsrHeadElement> {
+      let depth = current_ssr_depth();
+      if depth >= MAX_SSR_RENDER_DEPTH {
+        return Vec::new();
+      }
       let hooks: Vec<(String, WasmPluginHandleSlot)> = {
         let g = lock(&self.inner);
         g.head_order
@@ -2710,7 +2779,7 @@ pub mod ssr {
           break;
         }
         if let Some(handle) = slot.get()
-          && let Ok(els) = handle.call_service_typed::<(&str, &str), Vec<SsrHeadElement>>(SERVICE_SSR, &ev, &(path, title)).await
+          && let Ok(els) = SSR_RENDER_DEPTH.scope(depth + 1, handle.call_service_typed::<(&str, &str), Vec<SsrHeadElement>>(SERVICE_SSR, &ev, &(path, title))).await
         {
           for el in els {
             if out.len() >= MAX_COLLECTED_HEAD_ELEMENTS {
@@ -2729,6 +2798,10 @@ pub mod ssr {
     }
 
     async fn render_slot_raw(&self, slot_name: &str, props: &[u8]) -> Option<String> {
+      let depth = current_ssr_depth();
+      if depth >= MAX_SSR_RENDER_DEPTH {
+        return None;
+      }
       let providers: Vec<(SlotProviderSource, Option<WasmPluginHandleSlot>)> = {
         let g = lock(&self.inner);
         let order = g.slots_by_name.get(slot_name)?;
@@ -2747,7 +2820,7 @@ pub mod ssr {
             let Some(handle) = slot.and_then(|s| s.get()) else {
               continue;
             };
-            if let Ok(text) = handle.call_service_typed::<(&str, &[u8]), String>(SERVICE_SSR, &event_name, &(slot_name, props)).await {
+            if let Ok(text) = SSR_RENDER_DEPTH.scope(depth + 1, handle.call_service_typed::<(&str, &[u8]), String>(SERVICE_SSR, &event_name, &(slot_name, props))).await {
               return Some(text);
             }
           }
@@ -2761,6 +2834,16 @@ pub mod ssr {
     }
   }
 
+  fn check_ssr_quota<T>(table: &super::OwnedBridgeTable<T>, owner: Option<u64>, global_max: usize, plugin_max: usize, kind: &str) -> Result<(), String> {
+    if table.len() >= global_max {
+      return Err(format!("global {kind} limit exceeded (max {global_max})"));
+    }
+    if table.count(owner) >= plugin_max {
+      return Err(format!("{kind} limit exceeded (max {plugin_max})"));
+    }
+    Ok(())
+  }
+
   pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
     WasmRpcService::new_with_context(SERVICE_SSR, move |caller, method, payload| {
       let bridge = bridge.clone();
@@ -2770,14 +2853,14 @@ pub mod ssr {
         match method.as_str() {
           "register_head_hook" => {
             let req: RegisterHeadHookRequest = decode_rpc(&payload)?;
+            if caller.is_secondary_apply() {
+              let key = (caller.owner_id(), req.priority, req.event_name);
+              let existing = lock(&bridge.inner).head_dedup.get(&key).copied().unwrap_or(0);
+              return encode_rpc(&RegisterHeadHookResponse { hook_id: existing });
+            }
             let id = {
               let mut g = lock(&bridge.inner);
-              if g.head_hooks.len() >= MAX_GLOBAL_HEAD_HOOKS {
-                return Err(format!("global head hook limit exceeded (max {MAX_GLOBAL_HEAD_HOOKS})"));
-              }
-              if g.head_hooks.count(caller.owner_id()) >= caller.max_head_hooks_per_plugin() {
-                return Err(format!("head hook limit exceeded (max {})", caller.max_head_hooks_per_plugin()));
-              }
+              check_ssr_quota(&g.head_hooks, caller.owner_id(), MAX_GLOBAL_HEAD_HOOKS, caller.max_head_hooks_per_plugin(), "head hook")?;
               let id = bridge.next_id.fetch_add(1, Ordering::Relaxed);
               g.insert_head_hook(id, caller.owner_id(), HeadHookEntry { priority: req.priority, event_name: req.event_name, handle_slot: caller.plugin_handle().cloned() });
               id
@@ -2792,14 +2875,14 @@ pub mod ssr {
           }
           "register_slot_provider" => {
             let req: RegisterSlotProviderRequest = decode_rpc(&payload)?;
+            if caller.is_secondary_apply() {
+              let key = (caller.owner_id(), req.slot_name, req.priority, slot_source_key(&req.source));
+              let existing = lock(&bridge.inner).slot_dedup.get(&key).copied().unwrap_or(0);
+              return encode_rpc(&RegisterSlotProviderResponse { slot_id: existing });
+            }
             let id = {
               let mut g = lock(&bridge.inner);
-              if g.slot_providers.len() >= MAX_GLOBAL_SLOT_PROVIDERS {
-                return Err(format!("global slot provider limit exceeded (max {MAX_GLOBAL_SLOT_PROVIDERS})"));
-              }
-              if g.slot_providers.count(caller.owner_id()) >= caller.max_head_hooks_per_plugin() {
-                return Err(format!("slot provider limit exceeded (max {})", caller.max_head_hooks_per_plugin()));
-              }
+              check_ssr_quota(&g.slot_providers, caller.owner_id(), MAX_GLOBAL_SLOT_PROVIDERS, caller.max_head_hooks_per_plugin(), "slot provider")?;
               let id = bridge.next_id.fetch_add(1, Ordering::Relaxed);
               g.insert_slot_provider(id, caller.owner_id(), SlotProviderEntry { priority: req.priority, slot_name: req.slot_name, source: req.source, handle_slot: caller.plugin_handle().cloned() });
               id
@@ -2813,6 +2896,9 @@ pub mod ssr {
             encode_rpc(&UnregisterSlotProviderResponse { removed })
           }
           "render_fragment" => {
+            if current_ssr_depth() >= MAX_SSR_RENDER_DEPTH {
+              return Err(format!("SSR render recursion depth limit exceeded (max {MAX_SSR_RENDER_DEPTH})"));
+            }
             let req: RenderFragmentRequest = decode_rpc(&payload)?;
             let body = match bridge.render_slot_raw(&req.fragment, &req.props).await {
               Some(text) => SsrFragmentBody::Nodes(vec![SsrHtmlNode::Text(text)]),
