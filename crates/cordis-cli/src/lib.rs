@@ -16,10 +16,10 @@ pub mod hmr;
 #[cfg(feature = "runtime")]
 pub mod include;
 #[cfg(feature = "integrity")]
-pub mod integrity;
+pub use diagnostics::integrity;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
-pub mod io;
+pub use env::io;
 #[cfg(feature = "runtime")]
 pub mod scaffold;
 #[cfg(feature = "runtime")]

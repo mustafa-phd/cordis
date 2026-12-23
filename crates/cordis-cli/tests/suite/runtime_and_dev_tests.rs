@@ -653,3 +653,180 @@ async fn run_dev_rebuilds_under_continuous_source_writes() {
   let exit_code = dev_handle.await.unwrap().expect("clean dev shutdown");
   assert_eq!(exit_code, 0);
 }
+
+#[cfg(feature = "hmr")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_dev_wires_css_prebuilt_wasm_template_reload_and_broadcasts_compile_errors() {
+  use cordis_cli::hmr::HMR_EVENTS_ROUTE;
+
+  const MINIMAL_GUEST_WAT: &str = r#"
+(component
+  (core module $m
+    (memory (export "memory") 1)
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024))
+    (func (export "apply") (param i32 i32) (result i32) (i32.store (i32.const 0) (i32.const 0)) (i32.const 0))
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 0) (i32.const 0)) (i32.const 0))
+    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 0) (i32.const 0))
+      (i32.store (i32.const 4) (i32.const 16))
+      (i32.store (i32.const 8) (i32.const 0))
+      (i32.const 0))
+    (func (export "dispose"))
+  )
+  (core instance $i (instantiate $m))
+  (alias core export $i "memory" (core memory $mem))
+  (alias core export $i "realloc" (core func $realloc))
+  (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
+  (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
+  (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $realloc)))
+  (func $dispose (canon lift (core func $i "dispose") (memory $mem) (realloc $realloc)))
+  (instance $g (export "apply" (func $apply)) (export "on-event" (func $on_event)) (export "on-call" (func $on_call)) (export "dispose" (func $dispose)))
+  (export "cordis:plugin/guest@1.0.0" (instance $g))
+)
+"#;
+  let wasm_v1 = wat::parse_str(MINIMAL_GUEST_WAT).expect("parse minimal guest WAT v1");
+  let wasm_v2 = wat::parse_str(MINIMAL_GUEST_WAT.replace("(i32.const 1024)", "(i32.const 2048)")).expect("parse minimal guest WAT v2");
+
+  let dir = TempDir::new("dev-hmr-wiring");
+  let src_dir = dir.path().join("plug-src");
+  let target_dir = dir.path().join("target");
+  let git_dir = dir.path().join(".git");
+  std::fs::create_dir_all(&src_dir).unwrap();
+  std::fs::create_dir_all(&target_dir).unwrap();
+  std::fs::create_dir_all(&git_dir).unwrap();
+
+  let src_file = src_dir.join("lib.rs");
+  let fail_flag = dir.path().join("fail.flag");
+  let stub_v1 = dir.path().join("stub_v1.wasm");
+  let stub_v2 = dir.path().join("stub_v2.wasm");
+  let prebuilt_wasm = dir.path().join("prebuilt.wasm");
+  let built_wasm = dir.path().join("built.wasm");
+  let css_file = dir.path().join("app.css");
+  let cfg_path = dir.path().join("cordis.yml");
+
+  std::fs::write(&src_file, "// v1\n").unwrap();
+  std::fs::write(&stub_v1, &wasm_v1).unwrap();
+  std::fs::write(&stub_v2, &wasm_v2).unwrap();
+  std::fs::write(&prebuilt_wasm, &wasm_v1).unwrap();
+  std::fs::write(&css_file, "body { color: black; }\n").unwrap();
+
+  // Build script fails with an error message when fail.flag exists, otherwise alternates stub_v1/stub_v2.
+  let build_script = format!("if [ -f '{}' ]; then echo 'simulated compile error' >&2; exit 1; fi; cp '{}' '{}'", fail_flag.display(), stub_v2.display(), built_wasm.display());
+
+  #[cfg(feature = "template")]
+  let tpl_section = "- id: tpl\n  name: \"@cordisjs/template\"\n";
+  #[cfg(not(feature = "template"))]
+  let tpl_section = "";
+
+  std::fs::write(
+    &cfg_path,
+    format!(
+      "{tpl_section}- id: prebuilt\n  name: \"./prebuilt.wasm\"\n- id: buildable\n  name: \"./built.wasm\"\n  source: \"{}\"\n  watch_extensions:\n    - \"rs\"\n  build:\n    - \"sh\"\n    - \"-c\"\n    - \"{}\"\n",
+      src_dir.display(),
+      build_script
+    ),
+  )
+  .unwrap();
+
+  let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+  let port = probe.local_addr().unwrap().port();
+  drop(probe);
+
+  let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+  let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+  let mut wcfg = base_worker_config(cfg_path.clone());
+  wcfg.allow_unsigned_wasm = true;
+  let dev_opts = DevOptions {
+    config: wcfg,
+    build: BuildRunOptions::default(),
+    env: EnvLoadOptions { no_env: true, ..EnvLoadOptions::default() },
+    debounce_ms: 40,
+    hmr_port: port,
+    hmr_port_explicit: true,
+    no_hmr: false,
+  };
+  let dev_handle = tokio::spawn(async move {
+    run_dev_with_shutdown(dev_opts, &BTreeMap::new(), async move {
+      let _ = ready_tx.send(());
+      let _ = shutdown_rx.await;
+    })
+    .await
+  });
+
+  if tokio::time::timeout(Duration::from_secs(8), ready_rx).await.expect("dev server startup timed out").is_err() {
+    let res = dev_handle.await.expect("join dev task");
+    panic!("dev server exited early: {res:?}");
+  }
+
+  // 1. Fetch /hmr/client.js to obtain session cookie.
+  let mut js_stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.expect("connect HMR client.js");
+  js_stream.write_all(format!("GET {HMR_CLIENT_ROUTE} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+  let mut js_resp = String::new();
+  js_stream.read_to_string(&mut js_resp).await.unwrap();
+  assert!(js_resp.starts_with("HTTP/1.1 200"), "client.js response: {js_resp}");
+  let cookie = js_resp
+    .lines()
+    .find_map(|l| {
+      let (k, v) = l.split_once(':')?;
+      if k.eq_ignore_ascii_case("set-cookie") { v.trim().split(';').next().map(str::to_owned) } else { None }
+    })
+    .expect("Set-Cookie header on /hmr/client.js");
+
+  // 2. Open /hmr/events SSE stream.
+  let mut sse_stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.expect("connect HMR events");
+  sse_stream.write_all(format!("GET {HMR_EVENTS_ROUTE} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\n\r\n").as_bytes()).await.unwrap();
+
+  let mut sse_buf = String::new();
+  let mut wait_for_sse = async |needle: &str| {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let mut chunk = [0u8; 4096];
+    loop {
+      if sse_buf.contains(needle) {
+        return sse_buf.clone();
+      }
+      let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+      assert!(!rem.is_zero(), "timed out waiting for SSE `{needle}`, buffer so far:\n{sse_buf}");
+      let n = tokio::time::timeout(rem, sse_stream.read(&mut chunk)).await.unwrap_or_else(|_| panic!("timed out waiting for SSE `{needle}`, buffer:\n{sse_buf}")).expect("read SSE");
+      assert!(n > 0, "SSE stream closed before `{needle}`, buffer:\n{sse_buf}");
+      sse_buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
+    }
+  };
+
+  // Wait for initial connected frame.
+  let _ = wait_for_sse("event: connected").await;
+
+  // 3. CSS edit in base dir emits css-updated; ignored dirs (target/, .git/) emit nothing.
+  std::fs::write(target_dir.join("ignored.css"), "body { color: red; }\n").unwrap();
+  std::fs::write(git_dir.join("ignored.css"), "body { color: blue; }\n").unwrap();
+  std::fs::write(&css_file, "body { color: green; }\n").unwrap();
+  let snap = wait_for_sse("event: css-update").await;
+  assert!(!snap.contains("ignored.css"), "ignored dirs must not emit HMR events:\n{snap}");
+
+  // 4. Prebuilt .wasm overwrite emits reloaded.
+  std::fs::write(&prebuilt_wasm, &wasm_v2).unwrap();
+  let _ = wait_for_sse("prebuilt.wasm").await;
+
+  // 5. Template edit emits full-reload when template feature is enabled.
+  #[cfg(feature = "template")]
+  {
+    std::fs::write(dir.path().join("page.cordis"), "<h1>Updated</h1>\n").unwrap();
+    let _ = wait_for_sse("event: full-reload").await;
+  }
+
+  // 6. Failing dev rebuild broadcasts ReloadEvent::Failed with phase "compile".
+  std::fs::write(&fail_flag, "1").unwrap();
+  std::fs::write(&src_file, "// trigger compile failure\n").unwrap();
+  let fail_snap = wait_for_sse("event: failed").await;
+  assert!(fail_snap.contains("\"phase\":\"compile\""), "expected compile phase in failed event:\n{fail_snap}");
+
+  // 7. Fixing build and editing source triggers successful rebuild and ReloadEvent::Reloaded.
+  std::fs::remove_file(&fail_flag).unwrap();
+  std::fs::write(&src_file, "// trigger recovery\n").unwrap();
+  let rec_snap = wait_for_sse("built.wasm").await;
+  assert!(rec_snap.contains("event: reloaded"), "expected reloaded event on recovery:\n{rec_snap}");
+
+  drop(sse_stream);
+  let _ = shutdown_tx.send(());
+  let exit_code = dev_handle.await.unwrap().expect("clean dev shutdown");
+  assert_eq!(exit_code, 0);
+}

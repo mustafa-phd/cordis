@@ -3,7 +3,12 @@ use std::fmt;
 use crate::include::GROUP_NAME;
 use cordis_package_wasm::{WasmResourceProfile, find_forbidden_native_extension, is_wasm_path};
 use cordis_spec::ConfigValue;
+use serde::ser::{SerializeMap, SerializeSeq, Serializer};
 use serde::{Deserialize, Serialize};
+
+/// Directory names excluded from source and HMR watching by default (including `"gen"` for C/C++ bindings).
+pub const DEFAULT_IGNORED_WATCH_DIRS: &[&str] =
+  &["target", ".git", ".hg", ".svn", "dist", "build", "out", "gen", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache", ".ruff_cache"];
 
 pub const EXIT_CODE_RELOAD: i32 = 51;
 pub const EXIT_CODE_FATAL: i32 = 52;
@@ -31,8 +36,44 @@ pub fn normalize_config_keys(v: &ConfigValue) -> ConfigValue {
   }
 }
 
+pub(crate) enum ConfigValueJson<'a> {
+  Val(&'a ConfigValue),
+  Arr(&'a [ConfigValue]),
+}
+
+impl Serialize for ConfigValueJson<'_> {
+  fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    use ConfigValue as V;
+    match *self {
+      Self::Arr(items) => {
+        let mut seq = s.serialize_seq(Some(items.len()))?;
+        items.iter().try_for_each(|x| seq.serialize_element(&Self::Val(x)))?;
+        seq.end()
+      }
+      Self::Val(v) => match v {
+        V::Null => s.serialize_unit(),
+        V::Bool(b) => s.serialize_bool(*b),
+        V::Int(i) => s.serialize_i64(*i),
+        V::Float(f) if f.is_finite() => s.serialize_f64(*f),
+        V::Float(_) => s.serialize_unit(),
+        V::String(st) => s.serialize_str(st),
+        V::Array(items) => Self::Arr(items).serialize(s),
+        V::Object(obj) => {
+          let mut m = s.serialize_map(Some(obj.len()))?;
+          obj.iter().try_for_each(|(k, v)| m.serialize_entry(k, &Self::Val(v)))?;
+          m.end()
+        }
+      },
+    }
+  }
+}
+
+pub(crate) fn config_value_to_json_value(value: &ConfigValue) -> Result<serde_json::Value, serde_json::Error> {
+  serde_json::to_value(ConfigValueJson::Val(value))
+}
+
 pub(crate) fn extract_config<T: serde::de::DeserializeOwned>(v: &ConfigValue) -> Result<T, serde_json::Error> {
-  let json = crate::diagnostics::config_value_to_json_value(&normalize_config_keys(v))?;
+  let json = config_value_to_json_value(&normalize_config_keys(v))?;
   serde_json::from_value(json)
 }
 
@@ -515,6 +556,7 @@ pub const BUILTIN_SERVICE_FEATURES: &[BuiltinServiceFeature] = &[
   BuiltinServiceFeature { service: "@cordisjs/timer", feature: "timer", enabled: cfg!(feature = "timer") },
   BuiltinServiceFeature { service: "@cordisjs/ssr", feature: "ssr", enabled: cfg!(feature = "ssr") },
   BuiltinServiceFeature { service: "@cordisjs/template", feature: "template", enabled: cfg!(feature = "template") },
+  BuiltinServiceFeature { service: "@cordisjs/hmr", feature: "hmr", enabled: cfg!(feature = "hmr") },
 ];
 
 /// O(1) lookup of an optional built-in service's Cargo feature metadata.
@@ -525,6 +567,7 @@ pub const fn builtin_service_feature(name: &str) -> Option<BuiltinServiceFeature
     b"@cordisjs/timer" => Some(BUILTIN_SERVICE_FEATURES[2]),
     b"@cordisjs/ssr" => Some(BUILTIN_SERVICE_FEATURES[3]),
     b"@cordisjs/template" => Some(BUILTIN_SERVICE_FEATURES[4]),
+    b"@cordisjs/hmr" => Some(BUILTIN_SERVICE_FEATURES[5]),
     _ => None,
   }
 }

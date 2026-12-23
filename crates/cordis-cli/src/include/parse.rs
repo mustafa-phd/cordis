@@ -292,23 +292,9 @@ fn needs_quoting(s: &str) -> bool {
 fn emit_str(s: &str, out: &mut String) {
   if !needs_quoting(s) {
     out.push_str(s);
-    return;
+  } else if let Ok(quoted) = serde_json::to_string(s) {
+    out.push_str(&quoted);
   }
-  out.push('"');
-  for ch in s.chars() {
-    match ch {
-      '"' => out.push_str("\\\""),
-      '\\' => out.push_str("\\\\"),
-      '\n' => out.push_str("\\n"),
-      '\r' => out.push_str("\\r"),
-      '\t' => out.push_str("\\t"),
-      c if (c as u32) < 0x20 => {
-        let _ = write!(out, "\\u{:04x}", c as u32);
-      }
-      c => out.push(c),
-    }
-  }
-  out.push('"');
 }
 
 fn is_inline(v: &ConfigValue) -> bool {

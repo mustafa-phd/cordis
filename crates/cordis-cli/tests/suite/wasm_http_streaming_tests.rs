@@ -563,3 +563,136 @@ async fn server_bridge_streams_over_1mib_inbound_response_from_wasm_plugin() {
   registry.detach_http_bridge();
   let _ = server.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_bridge_repeated_stream_open_close_cycles_and_fiber_disposal() {
+  let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind quick server");
+  let addr = listener.local_addr().unwrap();
+  let server_task = tokio::spawn(async move {
+    while let Ok((mut sock, _)) = listener.accept().await {
+      tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        let _ = sock.read(&mut buf).await;
+        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
+        let _ = sock.shutdown().await;
+      });
+    }
+  });
+
+  let root_ctx = Context::new();
+  let http = Arc::new(Http::register(&root_ctx, HttpConfig::default()).expect("register Http"));
+  let policy = WasmHttpPolicy::default().with_block_private_ips(false).with_allow_loopback(true).with_max_timeout_ms(5_000);
+  let rpc = http_client_rpc_service_with_policy(http, policy);
+  let limits = WasmResourceLimits { max_open_http_streams: 2, ..WasmResourceLimits::default() };
+
+  let fiber_ctx = Context::new();
+  let caller = plugin_caller(401, addr, &limits).with_context(fiber_ctx.clone());
+  let open_req = encode_postcard(&HttpStreamOpenRequest::get(format!("http://{addr}/ok")).timeout_ms(5_000)).unwrap();
+
+  // Repeatedly open and close streams (both via EOF read and explicit stream_close) on a single fiber.
+  for i in 0..40usize {
+    let opened: HttpStreamOpenResponse = decode_postcard(&rpc.call_with_context(&caller, "stream_open", open_req.clone()).await.expect("stream_open")).unwrap();
+    if i % 2 == 0 {
+      loop {
+        let raw = rpc.call_with_context(&caller, "stream_read", encode_postcard(&HttpStreamReadRequest { stream_id: opened.stream_id, max_bytes: Some(1024) }).unwrap()).await.expect("stream_read");
+        let r: HttpStreamReadResponse = decode_postcard(&raw).unwrap();
+        if r.eof {
+          break;
+        }
+      }
+    } else {
+      let closed: HttpStreamCloseResponse =
+        decode_postcard(&rpc.call_with_context(&caller, "stream_close", encode_postcard(&HttpStreamCloseRequest { stream_id: opened.stream_id }).unwrap()).await.expect("stream_close")).unwrap();
+      assert!(closed.closed);
+    }
+  }
+
+  // Open one final active stream and dispose the fiber; active stream must be cleaned up cleanly.
+  let active: HttpStreamOpenResponse = decode_postcard(&rpc.call_with_context(&caller, "stream_open", open_req).await.expect("final stream_open")).unwrap();
+  fiber_ctx.fiber().dispose().await.expect("dispose fiber cleanly");
+
+  let err = rpc
+    .call_with_context(&plugin_caller(401, addr, &limits), "stream_read", encode_postcard(&HttpStreamReadRequest { stream_id: active.stream_id, max_bytes: None }).unwrap())
+    .await
+    .expect_err("active stream must be removed on fiber disposal");
+  assert!(err.contains("not found or already closed"), "got: {err}");
+
+  server_task.abort();
+}
+
+#[cfg(feature = "server")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_bridge_unregister_detaches_disposer_and_reattach_prunes_stale_routes() {
+  use cordis_cli::wasm_bridges::{ServerRouteRegistry, WasmHttpBridge, server_rpc_service};
+  use cordis_package_wasm::{RegisterRouteRequest, RegisterRouteResponse, UnregisterRouteRequest, UnregisterRouteResponse};
+  use cordis_server::{Server, ServerConfig};
+
+  let registry = ServerRouteRegistry::new();
+  let rpc = server_rpc_service(registry.clone());
+  let limits = WasmResourceLimits { max_routes_per_plugin: 2, ..WasmResourceLimits::default() };
+
+  let root = Context::new();
+  // 1. Repeated register/unregister cycles on a single fiber restore quota and detach disposers cleanly.
+  let long_f = root.inject(cordis_core::Inject::default(), |_| Ok(cordis_core::EffectOutput::None)).expect("child fiber");
+  long_f.settle().await;
+  let long_fiber = long_f.ctx();
+  let caller = WasmRpcCallerContext::for_plugin(10, Arc::new(HashSet::new()), &limits).with_context(long_fiber.clone());
+  for i in 0..50usize {
+    let path = format!("/ephem-{i}");
+    let method = if i % 2 == 0 { "register_route" } else { "register_streaming_route" };
+    let reg: RegisterRouteResponse =
+      decode_postcard(&rpc.call_with_context(&caller, method, encode_postcard(&RegisterRouteRequest { method: "GET".into(), path, event_name: "ev".into() }).unwrap()).await.expect("register"))
+        .unwrap();
+    let unreg: UnregisterRouteResponse =
+      decode_postcard(&rpc.call_with_context(&caller, "unregister_route", encode_postcard(&UnregisterRouteRequest { route_id: reg.route_id }).unwrap()).await.expect("unregister")).unwrap();
+    assert!(unreg.removed);
+  }
+  assert_eq!(registry.route_count(), 0);
+  long_fiber.fiber().dispose().await.expect("dispose long_fiber");
+
+  // 2. Registering on an already-disposed fiber fails cleanly without leaking into registry or quota.
+  let dead_caller = WasmRpcCallerContext::for_plugin(10, Arc::new(HashSet::new()), &limits).with_context(long_fiber);
+  assert!(
+    rpc.call_with_context(&dead_caller, "register_route", encode_postcard(&RegisterRouteRequest { method: "GET".into(), path: "/dead".into(), event_name: "ev".into() }).unwrap()).await.is_err()
+  );
+  assert_eq!(registry.route_count(), 0);
+
+  // 3. Disposing fiber A before attach_http_bridge must not abort mounting healthy fiber B's route.
+  let server = Server::start(&root, ServerConfig { host: "127.0.0.1".into(), port: 0, ..ServerConfig::default() }).await.expect("start server");
+  let fa = root.inject(cordis_core::Inject::default(), |_| Ok(cordis_core::EffectOutput::None)).expect("fiber_a");
+  let fb = root.inject(cordis_core::Inject::default(), |_| Ok(cordis_core::EffectOutput::None)).expect("fiber_b");
+  fa.settle().await;
+  fb.settle().await;
+  let fiber_a = fa.ctx();
+  let fiber_b = fb.ctx();
+  let caller_a = WasmRpcCallerContext::for_plugin(20, Arc::new(HashSet::new()), &limits).with_context(fiber_a.clone());
+  let caller_b = WasmRpcCallerContext::for_plugin(21, Arc::new(HashSet::new()), &limits).with_context(fiber_b.clone());
+
+  let reg_a: RegisterRouteResponse = decode_postcard(
+    &rpc
+      .call_with_context(&caller_a, "register_route", encode_postcard(&RegisterRouteRequest { method: "GET".into(), path: "/stale-a".into(), event_name: "ev_a".into() }).unwrap())
+      .await
+      .expect("reg a"),
+  )
+  .unwrap();
+  rpc
+    .call_with_context(&caller_b, "register_route", encode_postcard(&RegisterRouteRequest { method: "GET".into(), path: "/healthy-b".into(), event_name: "ev_b".into() }).unwrap())
+    .await
+    .expect("reg b");
+  assert_eq!(registry.route_count(), 2);
+
+  fiber_a.fiber().dispose().await.expect("dispose fiber_a");
+  assert_eq!(registry.route_count(), 1);
+
+  registry.attach_http_bridge(WasmHttpBridge::new(server.clone())).expect("attach_http_bridge must succeed with healthy route");
+  assert_eq!(registry.route_count(), 1);
+  let unreg_a: UnregisterRouteResponse =
+    decode_postcard(&rpc.call_with_context(&WasmRpcCallerContext::host(), "unregister_route", encode_postcard(&UnregisterRouteRequest { route_id: reg_a.route_id }).unwrap()).await.expect("unreg a"))
+      .unwrap();
+  assert!(!unreg_a.removed, "stale route A must already be removed");
+
+  fiber_b.fiber().dispose().await.expect("dispose fiber_b");
+  assert_eq!(registry.route_count(), 0);
+  registry.detach_http_bridge();
+  let _ = server.close().await;
+}

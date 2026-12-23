@@ -301,7 +301,21 @@ pub mod watcher {
     pub fn watch_dir(&self, fs: &Fs, dir: impl Into<PathInput>) -> Result<Arc<Watcher>, HmrError> {
       let input = dir.into();
       let root = fs.resolve(input.clone()).ok().filter(|u| u.scheme() == "file").and_then(|u| u.to_file_path().ok()).map(|p| canon(&p));
-      let opts = WatchOptions { filter: Some(WatchFilter::Patterns(vec!["**/*.wasm".into(), "**/*.wasm.sig".into(), "**/*.wasm.SIG".into(), "**/*.css".into()])), ..Default::default() };
+      let filter = WatchFilter::Predicate(Arc::new(|rel: &str, is_dir: bool| {
+        let norm = rel.replace('\\', "/");
+        let t = norm.trim_start_matches("./").trim_start_matches('/');
+        if t.split('/').any(|seg| crate::config::DEFAULT_IGNORED_WATCH_DIRS.contains(&seg)) {
+          return false;
+        }
+        if is_dir {
+          return true;
+        }
+        if t.is_empty() {
+          return false;
+        }
+        is_css_path(t) || is_wasm_path(t) || t.strip_suffix(".sig").or_else(|| t.strip_suffix(".SIG")).is_some_and(is_wasm_path)
+      }));
+      let opts = WatchOptions { filter: Some(filter), ..Default::default() };
       let watcher = fs.watch(input, opts).map_err(HmrError::Fs)?;
       let (tx, overflow) = {
         let mut slot = lock(&self.inner.debounce);
@@ -349,20 +363,28 @@ pub mod watcher {
       lock(&self.inner.watches).push((Arc::clone(&watcher), unsub));
       #[cfg(feature = "template")]
       if let Some(tpl_svc) = self.inner.ctx.get_service::<cordis_template::TemplateService>() {
-        let weak_tpl = Arc::downgrade(&self.inner);
-        let on_inv: cordis_template::InvalidationListener = Arc::new(move |inv| {
-          if inv.invalidated.is_empty() {
-            return;
-          }
-          let Some(inner) = weak_tpl.upgrade() else { return };
-          WasmHmr { inner }.publish_event(ReloadEvent::FullReload { reason: format!("template invalidated: {}", inv.path.display()) });
-        });
-        let debounce_ms = u64::try_from(self.inner.config.debounce.as_millis()).unwrap_or(u64::MAX);
-        if let Ok(tw) = cordis_template::TemplateWatcher::watch(fs, watcher.url().clone(), tpl_svc.cache(), Some(debounce_ms), Some(on_inv)) {
-          lock(&self.inner.template_watchers).push(tw);
-        }
+        let _ = self.watch_template_dir(fs, watcher.url().clone(), tpl_svc.cache());
       }
       Ok(watcher)
+    }
+
+    #[cfg(feature = "template")]
+    pub fn watch_template_dir(&self, fs: &Fs, dir: impl Into<PathInput>, cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>) -> Result<(), HmrError> {
+      let weak_tpl = Arc::downgrade(&self.inner);
+      let on_inv: cordis_template::InvalidationListener = Arc::new(move |inv| {
+        if inv.path.components().any(|c| c.as_os_str().to_str().is_some_and(|s| crate::config::DEFAULT_IGNORED_WATCH_DIRS.contains(&s))) {
+          return;
+        }
+        if inv.invalidated.is_empty() && !cordis_template::is_template_path(&inv.path) {
+          return;
+        }
+        let Some(inner) = weak_tpl.upgrade() else { return };
+        WasmHmr { inner }.publish_event(ReloadEvent::FullReload { reason: format!("template invalidated: {}", inv.path.display()) });
+      });
+      let debounce_ms = u64::try_from(self.inner.config.debounce.as_millis()).unwrap_or(u64::MAX);
+      let tw = cordis_template::TemplateWatcher::watch(fs, dir, cache, Some(debounce_ms), Some(on_inv)).map_err(HmrError::Fs)?;
+      lock(&self.inner.template_watchers).push(tw);
+      Ok(())
     }
 
     pub async fn reload_path(&self, path: impl AsRef<Path>) -> ReloadEvent {

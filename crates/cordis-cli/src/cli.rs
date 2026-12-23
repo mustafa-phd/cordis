@@ -131,6 +131,7 @@ const TG: OptSpec = opt!(v "target", None, "target", "WASM build target");
 const WD: OptSpec = opt!(v "world", None, "world", "WIT world");
 const RL: OptSpec = opt!(b "release", None, "Release build");
 const JB: OptSpec = opt!(v "jobs", Some('j'), "n", "Max parallel builds");
+const PL: OptSpec = opt!(m "plugin", Some('p'), "id", "Build only the specified plugin ID");
 const SK: OptSpec = opt!(v "sign-key", None, "path", "ML-DSA-65 signing key");
 const JS: OptSpec = opt!(b "json", None, "Emit JSON");
 const GR: OptSpec = opt!(v "graph", None, "fmt", "Dependency graph format");
@@ -155,7 +156,7 @@ pub const CMD_SPECS: &[CmdSpec] = cmd_table! {
     "new" ["create"] "cordis new [name] [options]" => "Create a new Cordis project" : [SCAF_O[0], SCAF_O[1], SCAF_O[2], SCAF_O[3], SCAF_O[4], SCAF_O[5], H];
     "run" ["start"] "cordis run [config] [options]" => "Start a Cordis application" : [opt!(b "daemon", None, "Enable daemon supervision"), opt!(b "watch", Some('w'), "Watch for hot reload"), opt!(b "in-process", None, "Run in-process"), opt!(v "log-file", None, "path", "Log file path"), opt!(v "log-rotate", None, "spec", "Log rotation policy"), opt!(v "log-max-files", None, "n", "Max rotated log files"), LO, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, TK, UW, LH, H];
     "dev" [] "cordis dev [config] [options]" => "Build, watch, and run in dev mode" : [opt!(v "debounce", None, "ms", "Watch debounce window"), opt!(v "hmr-port", None, "port", "Dev HMR port"), opt!(b "no-hmr", None, "Disable HMR server"), LO, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, TK, UW, LH, H];
-    "build" [] "cordis build [config] [options]" => "Build configured WASM plugins" : [TG, WD, RL, JB, SK, MD, EF, NE, H];
+    "build" [] "cordis build [config] [options]" => "Build configured WASM plugins" : [PL, TG, WD, RL, JB, SK, MD, EF, NE, JS, H];
     "info" [] "cordis info [config] [options]" => "Show runtime and config summary" : [LL, MD, EF, NE, CF, JS, GR, H];
     "check" ["validate"] "cordis check [config] [options]" => "Validate config & policies" : [WS, MD, EF, NE, EP, NEP, CF, JS, GR, H];
     "config" [] "cordis config [config] [options]" => "Inspect resolved configuration" : [opt!(v "format", None, "fmt", "Output format (yaml, json, postcard)"), opt!(v "key", None, "path", "Inspect dot-separated key"), opt!(b "origins", None, "Show key origins"), opt!(v "diff", None, "mode", "Diff against mode"), opt!(b "reveal", None, "Reveal redacted secrets"), MD, EF, NE, EP, NEP, CF, H];
@@ -574,7 +575,7 @@ mod runtime_actions {
     #[derive(Eq)] pub struct ScaffoldActionOptions { target: Option<String>, template: Option<String>, yes: bool, force: bool, ignore_existing: bool, git: bool, dry_run: bool }
     pub struct RunOptions { config: WorkerConfig, in_process: bool, env: EnvLoadOptions }
     pub struct DevOptions { config: WorkerConfig, build: BuildRunOptions, debounce_ms: u64, hmr_port: u16, hmr_port_explicit: bool, no_hmr: bool, env: EnvLoadOptions }
-    #[derive(Eq)] pub struct BuildOptions { path: String, build: BuildRunOptions, env: EnvLoadOptions }
+    #[derive(Eq)] pub struct BuildOptions { path: String, build: BuildRunOptions, env: EnvLoadOptions, plugins: Vec<String>, json: bool }
     #[derive(Eq)] pub struct InfoOptions { config_path: String, log_level: Option<String>, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, json: bool, graph: Option<GraphFormat> }
     #[derive(Eq)] pub struct CheckOptions { path: String, extra_plugins: Vec<String>, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, json: bool, graph: Option<GraphFormat> }
     #[derive(Eq)] pub struct ConfigOptions { path: String, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, format: ConfigFormat, key: Option<String>, origins: bool, diff: Option<String>, reveal: bool }
@@ -742,7 +743,7 @@ mod runtime_actions {
         let hmr_port = hmr_port_opt.map_or(Ok(DEFAULT_DEV_HMR_PORT), |v| v.parse().map_err(|_| syn(c, format!("invalid hmr-port `{v}`"))))?;
         Ok(CliAction::Dev(Box::new(DevOptions { config, build: p.build_opts(c)?, debounce_ms, hmr_port, hmr_port_explicit, no_hmr: p.fl("no-hmr"), env })))
       }
-      "build" => Ok(CliAction::Build(BuildOptions { path, build: p.build_opts(c)?, env })),
+      "build" => Ok(CliAction::Build(BuildOptions { path, build: p.build_opts(c)?, env, plugins: p.list("plugin"), json: p.fl("json") })),
       "info" => Ok(CliAction::Info(InfoOptions {
         config_path: path,
         log_level: p.sopt("log-level").or(base.log_level),

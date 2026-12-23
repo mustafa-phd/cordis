@@ -17,21 +17,19 @@ use tokio::sync::{Semaphore, mpsc};
 use url::Url;
 
 use crate::cli::{BuildOptions, DevOptions};
-pub use crate::config::BuildRunOptions;
+pub use crate::config::{BuildRunOptions, DEFAULT_IGNORED_WATCH_DIRS};
 use crate::config::{DEFAULT_WIT_WORLD, PluginBuildConfig, PluginPolicyError, PluginToolchain, SignalKind, extract_plugin_builds, validate_secret_key_permissions, validate_wit_world};
 use crate::env::loader::{CliEnvResult, is_dangerous_env_key, load_cli_env_for_config_with_process_env};
 use crate::env::{ConfineError, canonicalize_under_canon_root, has_traversal_or_abs};
 #[cfg(feature = "hmr")]
-use crate::hmr::{HmrConfig, HmrHttpControl, ReloadEvent, WasmHmr, loopback_bind_addr};
+use crate::hmr::{HmrConfig, HmrHttpControl, ReloadError, ReloadErrorPhase, ReloadEvent, WasmHmr, loopback_bind_addr};
 use crate::integrity::load_secret_key;
+use crate::io::write_file_atomic;
 use crate::worker::debouncer::run_debounced_channel_loop;
 use crate::worker::{NativeRuntime, WatchDebouncer, build_logger};
 
 type Result<T> = std::result::Result<T, BuildError>;
 
-/// Directory names excluded from source watching by default (including `"gen"` for C/C++ bindings).
-pub const DEFAULT_IGNORED_WATCH_DIRS: &[&str] =
-  &["target", ".git", ".hg", ".svn", "dist", "build", "out", "gen", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache", ".ruff_cache"];
 const MAX_PLUGIN_MANIFESTS: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -474,24 +472,13 @@ pub fn validate_polyglot_plugin_source(spec: &ResolvedPluginBuild, steps: &[Vec<
   Ok(())
 }
 
-fn atomic_write(dest: &Path, bytes: &[u8], ext: &str) -> Result<()> {
-  if let Some(p) = dest.parent().filter(|d| !d.as_os_str().is_empty()) {
-    std::fs::create_dir_all(p).map_err(|e| bctx("create dir", e))?;
-  }
-  let tmp = dest.with_extension(ext);
-  std::fs::write(&tmp, bytes).map_err(bmsg)?;
-  std::fs::rename(&tmp, dest).map_err(|e| {
-    let _ = std::fs::remove_file(&tmp);
-    bmsg(e)
-  })
-}
 pub fn atomic_write_wasm(dest: &Path, bytes: &[u8]) -> Result<()> {
   validate_wasm_component_header(Some(dest), bytes).map_err(|e| bctx("invalid WASM component", e))?;
-  atomic_write(dest, bytes, "wasm.tmp")
+  write_file_atomic(dest, bytes, "wasm artifact").map_err(bmsg)
 }
 pub fn atomic_write_wasm_signature(dest: &Path, env: &WasmSignatureEnvelope) -> Result<PathBuf> {
   let sp = WasmSignatureEnvelope::sidecar_path_for(dest);
-  atomic_write(&sp, &env.to_postcard().map_err(bmsg)?, "sig.tmp")?;
+  write_file_atomic(&sp, &env.to_postcard().map_err(bmsg)?, "wasm signature").map_err(bmsg)?;
   Ok(sp)
 }
 
@@ -724,19 +711,67 @@ fn print_build_summary(sum: &BuildSummary) {
   }
 }
 
+pub fn format_build_summary_json(sum: &BuildSummary) -> Result<String> {
+  let outcomes: Vec<serde_json::Value> = sum
+    .outcomes
+    .iter()
+    .map(|o| match o {
+      PluginBuildOutcome::Success(s) => serde_json::json!({
+        "id": s.id,
+        "status": "success",
+        "output_path": s.output_path.to_string_lossy(),
+        "bytes": s.bytes,
+        "duration_ms": s.duration_ms,
+        "signed": s.signed,
+      }),
+      PluginBuildOutcome::Failed { id, error } => serde_json::json!({
+        "id": id,
+        "status": "failed",
+        "error": error.to_string(),
+      }),
+    })
+    .collect();
+  serde_json::to_string_pretty(&serde_json::json!({ "ok": sum.all_succeeded(), "outcomes": outcomes })).map_err(bmsg)
+}
+
 pub async fn run_build(opts: &BuildOptions, env_map: &BTreeMap<String, String>) -> Result<i32> {
   let env = load_cli_env_for_config_with_process_env(&opts.path, &opts.env, env_map).map_err(|e| bctx("failed to load .env files", e))?;
   run_build_with_cli_env(opts, &env, opts.env.env_prefix.as_deref(), &[]).await
 }
 
 pub async fn run_build_with_cli_env(opts: &BuildOptions, env: &CliEnvResult, env_prefix: Option<&str>, config_overrides: &[(String, String)]) -> Result<i32> {
-  let (specs, key) = prepare_builds(&opts.path, &opts.build, env, env_prefix, config_overrides)?;
+  let (mut specs, key) = prepare_builds(&opts.path, &opts.build, env, env_prefix, config_overrides)?;
+  if !opts.plugins.is_empty() {
+    let available: HashSet<&str> = specs.iter().map(|s| s.id.as_str()).collect();
+    let mut selected: HashSet<&str> = HashSet::with_capacity(opts.plugins.len());
+    for raw in &opts.plugins {
+      let id = raw.trim();
+      if id.is_empty() {
+        return Err(bmsg("`--plugin` filter cannot be empty"));
+      }
+      if !available.contains(id) {
+        let mut known: Vec<&str> = available.iter().copied().collect();
+        known.sort_unstable();
+        return Err(bmsg(format!("unknown plugin `{id}` in `{}` (configured: {})", opts.path, if known.is_empty() { "<none>".to_owned() } else { known.join(", ") })));
+      }
+      selected.insert(id);
+    }
+    specs.retain(|s| selected.contains(s.id.as_str()));
+  }
   if specs.is_empty() {
-    println!("No plugin builds configured in {}", opts.path);
+    if opts.json {
+      println!("{}", format_build_summary_json(&BuildSummary::default())?);
+    } else {
+      println!("No plugin builds configured in {}", opts.path);
+    }
     return Ok(0);
   }
   let sum = build_all_plugins_with_signing_and_env(&specs, opts.build.jobs, key, Some(env.loaded.env.as_map())).await;
-  print_build_summary(&sum);
+  if opts.json {
+    println!("{}", format_build_summary_json(&sum)?);
+  } else {
+    print_build_summary(&sum);
+  }
   Ok(i32::from(!sum.all_succeeded()))
 }
 
@@ -847,6 +882,9 @@ async fn run_dev_with_shutdown_signal(mut opts: DevOptions, env: &CliEnvResult, 
   let win = Duration::from_millis(opts.debounce_ms.max(10));
   let max_wait = win.saturating_mul(4);
 
+  let fs = Fs::new();
+  let _fs_mount = fs.mount("file:", Arc::new(LocalFs::new())).map_err(bmsg)?;
+
   #[cfg(feature = "hmr")]
   let hmr = {
     let hmr = WasmHmr::new(rt.ctx().clone(), rt.wasm_loader().clone(), HmrConfig { debounce: win, max_wait, ..Default::default() });
@@ -858,6 +896,41 @@ async fn run_dev_with_shutdown_signal(mut opts: DevOptions, env: &CliEnvResult, 
 
   #[cfg(feature = "hmr")]
   let hmr_server = if !opts.no_hmr {
+    let mut watch_candidates: Vec<PathBuf> = Vec::new();
+    let cfg_path = Path::new(&opts.config.path);
+    let cfg_base = cfg_path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    if let Ok(canon_base) = std::fs::canonicalize(cfg_base) {
+      watch_candidates.push(canon_base);
+    }
+    for p in rt.include().wasm_plugins().all() {
+      if let Some(parent) = p.path.parent().filter(|d| !d.as_os_str().is_empty())
+        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+      {
+        watch_candidates.push(canon_parent);
+      }
+    }
+    watch_candidates.sort_by(|a, b| a.components().count().cmp(&b.components().count()).then_with(|| a.cmp(b)));
+    #[cfg(feature = "template")]
+    let child_template_svc = if rt.ctx().get_service::<cordis_template::TemplateService>().is_none() {
+      rt.include().children().into_iter().find_map(|(_, f)| f.ctx().get_service::<cordis_template::TemplateService>())
+    } else {
+      None
+    };
+    let mut watched_dirs: HashSet<PathBuf> = HashSet::with_capacity(watch_candidates.len());
+    for dir in watch_candidates {
+      if dir.ancestors().any(|anc| watched_dirs.contains(anc)) {
+        continue;
+      }
+      if let Ok(url) = Url::from_directory_path(&dir)
+        && hmr.watch_dir(&fs, url.clone()).is_ok()
+      {
+        #[cfg(feature = "template")]
+        if let Some(ref tpl_svc) = child_template_svc {
+          let _ = hmr.watch_template_dir(&fs, url, tpl_svc.cache());
+        }
+        watched_dirs.insert(dir);
+      }
+    }
     let ctrl = HmrHttpControl::new(hmr.clone());
     let srv = HmrServerHandle::start(opts.hmr_port, ctrl).await?;
     println!("HMR server listening on http://{}", srv.addr);
@@ -871,8 +944,6 @@ async fn run_dev_with_shutdown_signal(mut opts: DevOptions, env: &CliEnvResult, 
     eprintln!("cordis dev warning: HMR is unavailable in this build (missing `hmr` feature); rebuild with `--features hmr` or `--features full-services` to enable hot reload");
   }
 
-  let fs = Fs::new();
-  let _fs_mount = fs.mount("file:", Arc::new(LocalFs::new())).map_err(bmsg)?;
   let cap = specs.len().saturating_mul(4).clamp(64, 1024);
   let (tx, rx) = mpsc::channel::<usize>(cap);
   let overflow = Arc::new(AtomicBool::new(false));
@@ -916,14 +987,21 @@ async fn run_dev_with_shutdown_signal(mut opts: DevOptions, env: &CliEnvResult, 
           print_build_summary(&sum);
           #[cfg(feature = "hmr")]
           {
-            let rebuilt: Vec<String> = sum
-              .outcomes
-              .iter()
-              .filter_map(|o| match o {
-                PluginBuildOutcome::Success(s) => Some(s.output_path.to_string_lossy().into_owned()),
-                PluginBuildOutcome::Failed { .. } => None,
-              })
-              .collect();
+            let mut rebuilt = Vec::new();
+            for (outcome, spec) in sum.outcomes.iter().zip(dirty.iter()) {
+              match outcome {
+                PluginBuildOutcome::Success(s) => rebuilt.push(s.output_path.to_string_lossy().into_owned()),
+                PluginBuildOutcome::Failed { id, error } => {
+                  let canon_path = std::fs::canonicalize(&spec.output_path).unwrap_or_else(|_| spec.output_path.clone());
+                  let path = canon_path.to_string_lossy().into_owned();
+                  let env = hmr_bg.publish_event(ReloadEvent::Failed {
+                    path: path.clone(),
+                    error: ReloadError { phase: ReloadErrorPhase::Compile, plugin_name: id.clone(), path, message: error.to_string(), fiber_ids: Vec::new() },
+                  });
+                  log_hmr_reload_events(std::slice::from_ref(&env.event));
+                }
+              }
+            }
             if !rebuilt.is_empty() {
               for p in include_bg.wasm_plugins().all() {
                 if hmr_bg.get_component(&p.path).is_none() {

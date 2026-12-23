@@ -8,13 +8,14 @@ use crate::common::TempDir;
 
 #[test]
 fn builtin_service_feature_table_is_complete_and_matches_compile_time_cfg() {
-  assert_eq!(BUILTIN_SERVICE_FEATURES.len(), 5);
+  assert_eq!(BUILTIN_SERVICE_FEATURES.len(), 6);
   for &(svc, feat, enabled) in &[
     ("@cordisjs/server", "server", cfg!(feature = "server")),
     ("@cordisjs/http", "http", cfg!(feature = "http")),
     ("@cordisjs/timer", "timer", cfg!(feature = "timer")),
     ("@cordisjs/ssr", "ssr", cfg!(feature = "ssr")),
     ("@cordisjs/template", "template", cfg!(feature = "template")),
+    ("@cordisjs/hmr", "hmr", cfg!(feature = "hmr")),
   ] {
     let entry = builtin_service_feature(svc).unwrap_or_else(|| panic!("missing table entry for {svc}"));
     assert_eq!(entry.service, svc);

@@ -4,4 +4,3 @@ mod fs_reader;
 mod loading;
 mod parser;
 mod redaction;
-mod units;
