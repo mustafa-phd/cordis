@@ -12,7 +12,7 @@ use cordis_spec::{ConfigValue, GROUP_NAME};
 use serde::Serialize;
 
 use crate::cli::GraphFormat;
-use crate::config::{extract_plugin_builds, validate_wasm_plugin_path, walk_config_objects};
+use crate::config::{builtin_service_feature, extract_plugin_builds, validate_wasm_plugin_path, walk_config_objects};
 use crate::env_loader::CliEnvResult;
 
 pub const WASM_POLICY_STATUS: &str = "WASM-only (native .node/.so/.dylib/.dll forbidden)";
@@ -82,6 +82,7 @@ pub struct InfoReport {
   pub mode: String,
   pub log_level: String,
   pub wasm_policy: String,
+  pub features: Vec<String>,
   pub env_files_loaded: Vec<String>,
 }
 
@@ -171,10 +172,22 @@ fn check_config_value(value: &ConfigValue, cfg_path: &str, diags: &mut Vec<Check
     } else {
       #[cfg(not(target_arch = "wasm32"))]
       if let Err(e) = crate::builtin_registry::validate_builtin_service_config(name, cfg) {
-        diags.push(fdiag("invalid_config", name, format!("{name}: {e}")));
+        let kind = if builtin_service_feature(name).is_some_and(|c| !c.enabled) { "feature_disabled" } else { "invalid_config" };
+        diags.push(fdiag(kind, name, format!("{name}: {e}")));
       }
       #[cfg(target_arch = "wasm32")]
-      let _ = cfg;
+      {
+        let _ = cfg;
+        if let Some(cap) = builtin_service_feature(name)
+          && !cap.enabled
+        {
+          diags.push(fdiag(
+            "feature_disabled",
+            name,
+            format!("{name}: feature_disabled: built-in service `{name}` is not enabled in this build; rebuild with `--features {}` or `--features full-services`", cap.feature),
+          ));
+        }
+      }
     }
   }
 }
@@ -274,8 +287,12 @@ pub fn format_doctor_report(r: &DoctorReport) -> String {
 }
 
 pub fn format_info(r: &InfoReport) -> String {
+  let f = if r.features.is_empty() { "(none)".into() } else { r.features.join(", ") };
   let e = if r.env_files_loaded.is_empty() { "(none)".into() } else { r.env_files_loaded.join(", ") };
-  format!("Cordis CLI  : v{}\nConfig      : {}\nMode        : {}\nLog Level   : {}\nWASM Policy : {}\nEnv Files   : {e}", r.version, r.config_path, r.mode, r.log_level, r.wasm_policy)
+  format!(
+    "Cordis CLI  : v{}\nConfig      : {}\nMode        : {}\nLog Level   : {}\nWASM Policy : {}\nFeatures    : {f}\nEnv Files   : {e}",
+    r.version, r.config_path, r.mode, r.log_level, r.wasm_policy
+  )
 }
 
 fn schema_doc(title: &str, desc: &str, props: serde_json::Map<String, serde_json::Value>, defs: Option<serde_json::Map<String, serde_json::Value>>) -> serde_json::Value {
@@ -461,7 +478,7 @@ pub fn export_config_json_schema(service: Option<&str>) -> Result<String, String
 mod native {
   use super::*;
   use crate::cli::{CORDIS_VERSION, CheckOptions, ConfigFormat, ConfigOptions, DoctorOptions, InfoOptions};
-  use crate::config::EnvLoadOptions;
+  use crate::config::{EnvLoadOptions, compiled_features, disabled_optional_features};
   use crate::env_loader::{load_cli_env_for_config_with_process_env, resolve_effective_mode};
   use crate::include::{ResolvedConfig, dump_yaml, env_origins_for_path, lookup_winning_file, resolve_config_sync, validate_mode_name};
   use crate::io::{MAX_CONFIG_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_WASM_FILE_BYTES, read_bounded_bytes, read_bounded_string};
@@ -599,7 +616,7 @@ mod native {
         })
       })
       .unwrap_or_else(|| "info".into());
-    InfoReport { version: CORDIS_VERSION.into(), config_path: o.config_path.clone(), mode, log_level, wasm_policy: WASM_POLICY_STATUS.into(), env_files_loaded }
+    InfoReport { version: CORDIS_VERSION.into(), config_path: o.config_path.clone(), mode, log_level, wasm_policy: WASM_POLICY_STATUS.into(), features: compiled_features(), env_files_loaded }
   }
 
   pub fn try_collect_info(o: &InfoOptions) -> Result<InfoReport, String> {
@@ -737,7 +754,18 @@ mod native {
     use CheckStatus::*;
     let cs = cfg_path.to_string_lossy().into_owned();
     let env_res = load_cli_env_for_config_with_process_env(&cs, env_opts, penv);
-    let mut checks = vec![build_env_doctor_check(env_res.as_ref())];
+    let enabled_feats = compiled_features();
+    let disabled_feats = disabled_optional_features();
+    let features_check = if disabled_feats.is_empty() {
+      dcheck("features", Pass, format!("compiled features: {}", enabled_feats.join(", ")))
+    } else {
+      dcheck(
+        "features",
+        Warn,
+        format!("compiled features: {} (disabled: {}; rebuild with `--features full-services` for all built-in services and HMR)", enabled_feats.join(", "), disabled_feats.join(", ")),
+      )
+    };
+    let mut checks = vec![build_env_doctor_check(env_res.as_ref()), features_check];
     let mut wasm_paths = extra.to_vec();
     match &env_res {
       Ok(er) => match resolve_config_sync(cfg_path, er, env_opts.env_prefix.as_deref(), cli_overrides) {

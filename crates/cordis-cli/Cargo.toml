@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["runtime", "builder", "integrity"]
+default = ["runtime", "builder", "integrity", "full-services"]
 wasm-host = ["dep:cordis-package-wasm", "dep:serde_json"]
 runtime = [
   "dep:cordis-core",

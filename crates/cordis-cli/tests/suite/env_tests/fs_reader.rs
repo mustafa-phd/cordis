@@ -1,0 +1,150 @@
+use std::collections::BTreeMap;
+
+use cordis_cli::env::{DEFAULT_MAX_ENV_FILE_BYTES, EnvConfig, EnvError, FileReader, FsFileReader, load_env_with_config};
+
+use crate::common::TempDir;
+
+#[test]
+fn fs_file_reader_io_error_includes_resolved_path() {
+  let dir = TempDir::new("io-test");
+  let env_path = dir.join(".env");
+  // Invalid UTF-8 triggers an Io error on std::fs::read_to_string across all platforms.
+  std::fs::write(&env_path, [0xff, 0xfe]).unwrap();
+
+  let reader = FsFileReader::new(&dir);
+  let direct_err = reader.read_to_string("./.env").unwrap_err();
+  let cascade_err = load_env_with_config(&reader, &BTreeMap::new(), &EnvConfig::default()).unwrap_err();
+
+  let expected_path = dir.join("./.env").display().to_string();
+  assert!(matches!(direct_err, EnvError::Io(_)), "got: {direct_err:?}");
+  assert!(direct_err.to_string().contains(&expected_path), "expected path {expected_path:?} in: {direct_err}");
+  assert!(matches!(cascade_err, EnvError::Io(_)), "got: {cascade_err:?}");
+  assert!(cascade_err.to_string().contains(&expected_path), "expected path {expected_path:?} in: {cascade_err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn fs_file_reader_permission_denied_includes_resolved_path() {
+  use std::os::unix::fs::symlink;
+
+  let root = TempDir::new("perm-test");
+  let base_dir = root.join("base");
+  std::fs::create_dir_all(&base_dir).unwrap();
+  let outside = root.join("outside.env");
+  std::fs::write(&outside, "SECRET=1\n").unwrap();
+  let env_local = base_dir.join(".env.local");
+  symlink(&outside, &env_local).unwrap();
+
+  let reader = FsFileReader::new(&base_dir);
+  let direct_err = reader.read_to_string("./.env.local").unwrap_err();
+  let cascade_err = load_env_with_config(&reader, &BTreeMap::new(), &EnvConfig::default()).unwrap_err();
+
+  let expected_path = base_dir.join("./.env.local").display().to_string();
+  assert!(matches!(direct_err, EnvError::PermissionDenied(_)), "got: {direct_err:?}");
+  assert!(direct_err.to_string().contains(&expected_path), "expected path {expected_path:?} in: {direct_err}");
+  assert!(matches!(cascade_err, EnvError::PermissionDenied(_)), "got: {cascade_err:?}");
+  assert!(cascade_err.to_string().contains(&expected_path), "expected path {expected_path:?} in: {cascade_err}");
+}
+
+#[test]
+fn fs_file_reader_missing_explicit_env_file_returns_not_found_with_path() {
+  let dir = TempDir::new("missing-explicit");
+
+  let reader = FsFileReader::new(&dir);
+  let cfg = EnvConfig { env_file_path: vec![".env.does-not-exist".into()], ..Default::default() };
+  let err = load_env_with_config(&reader, &BTreeMap::new(), &cfg).unwrap_err();
+
+  let expected_path = dir.join(".env.does-not-exist").display().to_string();
+  assert_eq!(err, EnvError::NotFound(expected_path));
+}
+
+#[test]
+fn fs_file_reader_rejects_parent_traversal_absolute_paths_and_nul_bytes() {
+  let root = TempDir::new("confinement");
+  let base_dir = root.join("base");
+  std::fs::create_dir_all(&base_dir).unwrap();
+  let outside = root.join("outside.env");
+  std::fs::write(&outside, "SECRET=outside\n").unwrap();
+
+  let reader = FsFileReader::new(&base_dir);
+
+  for bad_path in ["../outside.env", "sub/../../outside.env", outside.to_str().unwrap(), ".env\0"] {
+    let err = reader.read_to_string(bad_path).unwrap_err();
+    assert!(matches!(err, EnvError::PermissionDenied(_)), "expected PermissionDenied for {bad_path:?}, got: {err:?}");
+  }
+}
+
+#[cfg(unix)]
+#[test]
+fn fs_file_reader_rejects_escaping_symlink_and_allows_in_tree_symlink() {
+  use std::os::unix::fs::symlink;
+
+  let root = TempDir::new("symlinks");
+  let base_dir = root.join("base");
+  let nested_dir = base_dir.join("nested");
+  std::fs::create_dir_all(&nested_dir).unwrap();
+
+  let outside_file = root.join("outside.env");
+  std::fs::write(&outside_file, "OUTSIDE=1\n").unwrap();
+  let escaping_link = base_dir.join(".env.escape");
+  symlink(&outside_file, &escaping_link).unwrap();
+
+  let inside_target = nested_dir.join("real.env");
+  std::fs::write(&inside_target, "INSIDE=ok\n").unwrap();
+  let inside_link = base_dir.join(".env.inside");
+  symlink(&inside_target, &inside_link).unwrap();
+
+  let reader = FsFileReader::new(&base_dir);
+
+  let escape_err = reader.read_to_string(".env.escape").unwrap_err();
+  assert!(matches!(escape_err, EnvError::PermissionDenied(_)), "expected PermissionDenied for escaping symlink, got: {escape_err:?}");
+  let expected_escape_path = base_dir.join(".env.escape").display().to_string();
+  assert!(escape_err.to_string().contains(&expected_escape_path), "expected path {expected_escape_path:?} in: {escape_err}");
+
+  let inside_content = reader.read_to_string(".env.inside").expect("in-tree symlink should be allowed");
+  assert_eq!(inside_content, "INSIDE=ok\n");
+}
+
+#[test]
+fn fs_file_reader_enforces_max_bytes_limit() {
+  let dir = TempDir::new("max-bytes");
+  let exact = dir.join(".env.exact");
+  let oversized = dir.join(".env.oversized");
+  let exact_body = format!("A={}", "x".repeat(DEFAULT_MAX_ENV_FILE_BYTES - 2));
+  let oversized_body = format!("A={}", "x".repeat(DEFAULT_MAX_ENV_FILE_BYTES - 1));
+  std::fs::write(&exact, &exact_body).unwrap();
+  std::fs::write(&oversized, &oversized_body).unwrap();
+
+  let reader = FsFileReader::new(&dir);
+
+  assert_eq!(reader.read_to_string(".env.exact").unwrap(), exact_body);
+
+  let err = reader.read_to_string(".env.oversized").unwrap_err();
+  assert!(matches!(err, EnvError::Io(_)), "expected Io error for oversized file, got: {err:?}");
+  let expected_path = dir.join(".env.oversized").display().to_string();
+  assert!(err.to_string().contains(&expected_path), "expected path {expected_path:?} in: {err}");
+}
+
+#[test]
+fn fs_file_reader_rejects_directory_target() {
+  let dir = TempDir::new("dir-target");
+  let subdir = dir.join("subdir");
+  std::fs::create_dir_all(&subdir).unwrap();
+
+  let reader = FsFileReader::new(&dir);
+  let err = reader.read_to_string("subdir").unwrap_err();
+  assert!(matches!(err, EnvError::Io(_)), "expected Io error for directory target, got: {err:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn fs_file_reader_rejects_fifo_target_without_blocking() {
+  let dir = TempDir::new("fifo-target");
+  let fifo_path = dir.join(".env.fifo");
+  let status = std::process::Command::new("mkfifo").arg(&fifo_path).status().expect("mkfifo should be available on unix");
+  assert!(status.success(), "mkfifo failed with status: {status}");
+
+  let reader = FsFileReader::new(&dir);
+  let err = reader.read_to_string(".env.fifo").unwrap_err();
+  assert!(matches!(err, EnvError::Io(_)), "expected Io error for FIFO target, got: {err:?}");
+}
