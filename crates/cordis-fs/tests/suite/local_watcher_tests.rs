@@ -473,6 +473,9 @@ fn classify_event_kind_handles_generic_remove_and_rename_out_for_dirs_and_files(
   assert_eq!(classify_event_kind(&EventKind::Modify(ModifyKind::Name(RenameMode::From)), false, false, false), Some(WatchEventKind::Modify));
   assert_eq!(classify_event_kind(&EventKind::Modify(ModifyKind::Name(RenameMode::Any)), false, false, true), Some(WatchEventKind::RemoveDir));
   assert_eq!(classify_event_kind(&EventKind::Modify(ModifyKind::Name(RenameMode::Any)), true, true, false), None);
+  assert_eq!(classify_event_kind(&EventKind::Modify(ModifyKind::Name(RenameMode::Both)), false, false, true), Some(WatchEventKind::RemoveDir));
+  assert_eq!(classify_event_kind(&EventKind::Modify(ModifyKind::Name(RenameMode::Both)), false, false, false), Some(WatchEventKind::Modify));
+  assert_eq!(classify_event_kind(&EventKind::Modify(ModifyKind::Name(RenameMode::Both)), true, true, false), None);
   assert_eq!(classify_event_kind(&EventKind::Create(CreateKind::Folder), true, true, false), Some(WatchEventKind::CreateDir));
 }
 
@@ -1648,4 +1651,73 @@ async fn local_watch_rejects_ancestor_symlink_above_confinement_parent() {
 
   let err = confined.watch(sym_root_url, WatchOptions::default()).err().expect("watcher must reject symlink ancestor");
   assert_eq!(err.code, FsErrorCode::InterceptDenied);
+}
+
+#[tokio::test]
+async fn watch_path_intra_root_dir_rename_emits_remove_dir_without_on_change() {
+  let root_dir = TempDir::new("watcher-pub-intra-root-dir-rename");
+  let root = root_dir.path();
+  let old_dir = root.join("old_dir");
+  let new_dir = root.join("new_dir");
+  std::fs::create_dir(&old_dir).unwrap();
+  std::fs::write(old_dir.join("nested.txt"), b"inside").unwrap();
+
+  let root_url = Url::from_directory_path(root).unwrap();
+  let watcher = Arc::new(Watcher::new(root_url, WatchOptions { filter: None, debounce_ms: Some(15) }));
+  let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<WatchEvent>();
+  let _ev_unsub = watcher.on_event(move |ev| {
+    let _ = ev_tx.send(ev);
+  });
+  let changes = Arc::new(Mutex::new(Vec::<Url>::new()));
+  let changes_cb = Arc::clone(&changes);
+  let _ch_unsub = watcher.on_change(move |url| {
+    changes_cb.lock().unwrap().push(url);
+  });
+
+  let dispose = watch_path(Arc::clone(&watcher), root.to_path_buf()).unwrap();
+  assert!(watcher.is_ready());
+
+  // Intra-root directory rename (Linux inotify emits RenameMode::Both([old_dir, new_dir])).
+  std::fs::rename(&old_dir, &new_dir).unwrap();
+  let rem_ev = tokio::time::timeout(Duration::from_secs(3), async {
+    loop {
+      let ev = ev_rx.recv().await.expect("watch event channel closed");
+      if ev.url.as_str().ends_with("/old_dir/") && ev.kind == WatchEventKind::RemoveDir {
+        return ev;
+      }
+    }
+  })
+  .await
+  .expect("timed out waiting for RemoveDir on renamed source directory");
+  assert_eq!(rem_ev.kind, WatchEventKind::RemoveDir);
+
+  sync_watcher_with_sentinel(root, &mut ev_rx, "sync_rename.txt", "/sync_rename.txt").await;
+
+  // Removing the renamed destination directory must also emit RemoveDir (confirming destination tracking).
+  std::fs::remove_dir_all(&new_dir).unwrap();
+  let rem_new = tokio::time::timeout(Duration::from_secs(3), async {
+    loop {
+      let ev = ev_rx.recv().await.expect("watch event channel closed");
+      if ev.url.as_str().ends_with("/new_dir/") && ev.kind == WatchEventKind::RemoveDir {
+        return ev;
+      }
+    }
+  })
+  .await
+  .expect("timed out waiting for RemoveDir on removed destination directory");
+  assert_eq!(rem_new.kind, WatchEventKind::RemoveDir);
+
+  sync_watcher_with_sentinel(root, &mut ev_rx, "sync_remove.txt", "/sync_remove.txt").await;
+
+  let recorded = changes.lock().unwrap().clone();
+  assert!(
+    !recorded.iter().any(|u| {
+      let s = u.as_str();
+      s.ends_with("/old_dir") || s.ends_with("/old_dir/") || s.ends_with("/new_dir") || s.ends_with("/new_dir/")
+    }),
+    "on_change must not fire for intra-root renamed directories: {recorded:?}"
+  );
+
+  watcher.dispose();
+  dispose();
 }

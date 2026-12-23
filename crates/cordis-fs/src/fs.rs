@@ -2937,7 +2937,7 @@ impl Fs {
         return p.write(url.clone(), body.take(), fwd, &ctx).await.map_err(|e| self.redact_policy_err(e, url, FsPermissionSet::WRITE, "write"));
       }
     }
-    let canon = self.resolve_policy_url(&mount, url, FsPermissionSet::WRITE, "write", true).await?;
+    let canon = self.resolve_policy_url(&mount, url, FsPermissionSet::WRITE, "write", !opts.exclusive).await?;
     let canon_ctx = op_ctx(conf_root(self.policy.as_deref(), &canon, FsPermissionSet::WRITE, "write")?);
     if !staged && !(opts.exclusive && ops.realpath) {
       if opts.if_match.is_some() && !native {
