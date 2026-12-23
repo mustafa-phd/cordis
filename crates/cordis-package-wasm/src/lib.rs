@@ -584,6 +584,8 @@ pub mod limits {
     pub const DEFAULT_MAX_OPEN_HTTP_STREAMS: usize = 16;
     pub const DEFAULT_MAX_CACHED_COMPONENTS: usize = 64;
     pub const DEFAULT_MAX_CONCURRENT_INSTANCES: usize = 1;
+    pub const DEFAULT_PREWARM_INSTANCES: usize = 1;
+    pub const DEFAULT_MIN_IDLE_INSTANCES: usize = 1;
     pub const DEFAULT_POOL_TOTAL_COMPONENT_INSTANCES: u32 = 128;
     pub const DEFAULT_POOL_TOTAL_MEMORIES: u32 = 256;
     pub const DEFAULT_POOL_TOTAL_TABLES: u32 = 256;
@@ -675,6 +677,8 @@ pub mod limits {
       pub event_queue_capacity: usize,
       pub max_cached_components: usize,
       pub max_concurrent_instances: usize,
+      pub prewarm_instances: usize,
+      pub min_idle_instances: usize,
       pub enable_pooling_allocator: bool,
       pub pool_total_component_instances: u32,
       pub pool_total_memories: u32,
@@ -737,6 +741,8 @@ pub mod limits {
           event_queue_capacity: DEFAULT_EVENT_QUEUE_CAPACITY,
           max_cached_components: DEFAULT_MAX_CACHED_COMPONENTS,
           max_concurrent_instances: DEFAULT_MAX_CONCURRENT_INSTANCES,
+          prewarm_instances: DEFAULT_PREWARM_INSTANCES,
+          min_idle_instances: DEFAULT_MIN_IDLE_INSTANCES,
           enable_pooling_allocator: true,
           pool_total_component_instances: DEFAULT_POOL_TOTAL_COMPONENT_INSTANCES,
           pool_total_memories: DEFAULT_POOL_TOTAL_MEMORIES,
@@ -795,8 +801,12 @@ pub mod limits {
           min
           max_memory_bytes, max_payload_bytes, max_stdio_bytes, max_stdio_line_bytes, max_stdio_buffer_bytes, max_wasi_env_entries, max_wasi_args, max_subscriptions, max_provided_services,
           max_event_hops, max_routes_per_plugin, max_head_hooks_per_plugin, max_active_timers, max_outbound_http_timeout_ms, max_open_http_streams, event_queue_capacity, max_concurrent_instances,
-          max_table_elements, max_instances, max_tables, max_memories,
+          prewarm_instances, min_idle_instances, max_table_elements, max_instances, max_tables, max_memories,
         );
+        let warm_cap =
+          if o.enable_pooling_allocator { o.max_concurrent_instances.min(usize::try_from(o.pool_total_component_instances.max(1)).unwrap_or(usize::MAX)) } else { o.max_concurrent_instances };
+        o.prewarm_instances = o.prewarm_instances.min(warm_cap);
+        o.min_idle_instances = o.min_idle_instances.min(warm_cap);
         cf!(and wasi_allow_stdout, wasi_allow_stderr, wasi_allow_env, wasi_allow_args, wasi_allow_wall_clock, wasi_allow_monotonic_clock);
         o.min_timer_interval_ms = self.min_timer_interval_ms.max(c.min_timer_interval_ms);
         o.init_fuel = clamp_opt_min(self.effective_init_fuel(), c.effective_init_fuel());
@@ -822,7 +832,7 @@ pub mod limits {
           }
           set!(
             max_memory_bytes, max_payload_bytes, max_stdio_line_bytes, max_subscriptions, max_provided_services, max_event_hops, max_routes_per_plugin, max_head_hooks_per_plugin, max_active_timers,
-            min_timer_interval_ms, event_queue_capacity, max_concurrent_instances, max_table_elements, max_instances, max_tables, max_memories
+            min_timer_interval_ms, event_queue_capacity, max_concurrent_instances, prewarm_instances, min_idle_instances, max_table_elements, max_instances, max_tables, max_memories
           );
           if let Some(v) = o.max_stdio_buffer_bytes {
             m.max_stdio_buffer_bytes = v;

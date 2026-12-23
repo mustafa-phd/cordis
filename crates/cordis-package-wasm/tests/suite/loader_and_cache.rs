@@ -1639,3 +1639,258 @@ async fn loader_metrics_snapshot_reports_cache_compile_ledger_and_allocator_metr
   assert_eq!(snap_hit.compile_count, 1);
   assert!(snap_hit.disk_cache_hits >= 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn startup_prewarms_n_instances_concurrently_and_serves_warm_burst_without_cold_fallback() {
+  use cordis_core::FiberOptions;
+  use tokio::sync::Barrier;
+
+  const PREWARM: usize = 3;
+  const MAX_CONC: usize = 4;
+
+  let ctx = Context::new();
+  let apply_count = Arc::new(AtomicUsize::new(0));
+  let apply_barrier = Arc::new(Barrier::new(PREWARM));
+  let work_barrier = Arc::new(Mutex::new(Arc::new(Barrier::new(PREWARM))));
+
+  let ac = Arc::clone(&apply_count);
+  let ab = Arc::clone(&apply_barrier);
+  ctx
+    .provide_named(
+      "apply-probe",
+      Arc::new(WasmRpcService::new("apply-probe", move |_method, _payload| {
+        let ac = Arc::clone(&ac);
+        let ab = Arc::clone(&ab);
+        Box::pin(async move {
+          let n = ac.fetch_add(1, Ordering::SeqCst) + 1;
+          if n <= PREWARM {
+            // All PREWARM startup instances must reach this barrier concurrently.
+            tokio::time::timeout(Duration::from_secs(5), ab.wait()).await.expect("concurrent startup prewarm barrier timed out");
+          }
+          Ok(Vec::new())
+        })
+      })),
+    )
+    .unwrap();
+
+  let wb = Arc::clone(&work_barrier);
+  ctx
+    .provide_named(
+      "work-gate",
+      Arc::new(WasmRpcService::new("work-gate", move |_method, payload| {
+        let barrier = Arc::clone(&wb.lock().unwrap());
+        Box::pin(async move {
+          tokio::time::timeout(Duration::from_secs(5), barrier.wait()).await.expect("concurrent work barrier timed out");
+          Ok(payload)
+        })
+      })),
+    )
+    .unwrap();
+
+  let limits = WasmResourceLimits { max_concurrent_instances: MAX_CONC, prewarm_instances: PREWARM, min_idle_instances: 2, ..WasmResourceLimits::default() };
+  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let wasm = common::build_prewarm_and_fault_probe_plugin_wasm("apply-probe", "work-gate");
+  let compiled = loader.compile_bytes_async("prewarm-burst", wasm).await.unwrap();
+  let observer = WasmPluginObserver::new();
+  let comp = loader.into_component_with_observer(compiled, Inject::from_names(["apply-probe", "work-gate"]), Some(observer.clone()));
+
+  let fiber = ctx.components().use_component_with(comp, Arc::new(()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+
+  // Startup warmed exactly PREWARM instances concurrently.
+  assert_eq!(apply_count.load(Ordering::SeqCst), PREWARM);
+  let handle = observer.latest_handle().expect("handle");
+  let initial_metrics = handle.pool_metrics();
+  assert_eq!(initial_metrics.max_instances, MAX_CONC);
+  assert_eq!(initial_metrics.idle_instances, PREWARM);
+  assert_eq!(initial_metrics.active_instances, 0);
+
+  // Concurrent calls up to PREWARM execute simultaneously on warm slots with ZERO cold fallback.
+  let mut tasks = tokio::task::JoinSet::new();
+  for idx in 0..PREWARM {
+    let h = handle.clone();
+    tasks.spawn(async move { h.call_service("svc", "echo", vec![idx as u8]).await });
+  }
+  while let Some(res) = tasks.join_next().await {
+    assert!(res.unwrap().is_ok());
+  }
+  assert_eq!(apply_count.load(Ordering::SeqCst), PREWARM, "warm burst must not trigger cold instantiate_and_apply");
+  assert_eq!(handle.pool_metrics().idle_instances, PREWARM);
+
+  // Burst exceeding PREWARM (up to MAX_CONC) still succeeds via inline instantiate_and_apply fallback.
+  *work_barrier.lock().unwrap() = Arc::new(Barrier::new(MAX_CONC));
+  let mut burst_tasks = tokio::task::JoinSet::new();
+  for idx in 0..MAX_CONC {
+    let h = handle.clone();
+    burst_tasks.spawn(async move { h.call_service("svc", "echo", vec![idx as u8]).await });
+  }
+  while let Some(res) = burst_tasks.join_next().await {
+    assert!(res.unwrap().is_ok());
+  }
+  assert_eq!(apply_count.load(Ordering::SeqCst), MAX_CONC, "burst above prewarm floor must use inline fallback");
+  assert_eq!(handle.pool_metrics().idle_instances, MAX_CONC);
+
+  fiber.dispose().await.unwrap();
+  assert_eq!(loader.metrics_snapshot().allocator.unwrap().component_instances, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trap_and_timeout_recovery_replenish_idle_slots_asynchronously_without_exceeding_max_instances() {
+  use cordis_core::FiberOptions;
+
+  const MAX_CONC: usize = 3;
+  const MIN_IDLE: usize = 2;
+
+  let ctx = Context::new();
+  let apply_count = Arc::new(AtomicUsize::new(0));
+  let apply_notify = Arc::new(Notify::new());
+  let ac = Arc::clone(&apply_count);
+  let an = Arc::clone(&apply_notify);
+  ctx
+    .provide_named(
+      "apply-probe",
+      Arc::new(WasmRpcService::new("apply-probe", move |_method, _payload| {
+        let ac = Arc::clone(&ac);
+        let an = Arc::clone(&an);
+        Box::pin(async move {
+          ac.fetch_add(1, Ordering::SeqCst);
+          an.notify_waiters();
+          Ok(Vec::new())
+        })
+      })),
+    )
+    .unwrap();
+
+  ctx
+    .provide_named(
+      "work-gate",
+      Arc::new(WasmRpcService::new("work-gate", move |_method, payload| {
+        Box::pin(async move {
+          if payload.first() == Some(&b'S') {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+          }
+          Ok(payload)
+        })
+      })),
+    )
+    .unwrap();
+
+  let limits = WasmResourceLimits {
+    max_concurrent_instances: MAX_CONC,
+    prewarm_instances: MIN_IDLE,
+    min_idle_instances: MIN_IDLE,
+    max_call_duration: Some(Duration::from_millis(120)),
+    ..WasmResourceLimits::default()
+  };
+  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let wasm = common::build_prewarm_and_fault_probe_plugin_wasm("apply-probe", "work-gate");
+  let compiled = loader.compile_bytes_async("replenish-probe", wasm).await.unwrap();
+  let observer = WasmPluginObserver::new();
+  let comp = loader.into_component_with_observer(compiled, Inject::from_names(["apply-probe", "work-gate"]), Some(observer.clone()));
+
+  let fiber = ctx.components().use_component_with(comp, Arc::new(()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+  let handle = observer.latest_handle().expect("handle");
+  assert_eq!(apply_count.load(Ordering::SeqCst), MIN_IDLE);
+  assert_eq!(handle.pool_metrics().idle_instances, MIN_IDLE);
+
+  let wait_for_idle = |expected_applies: usize| {
+    let handle = handle.clone();
+    let apply_count = Arc::clone(&apply_count);
+    let apply_notify = Arc::clone(&apply_notify);
+    async move {
+      tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+          if apply_count.load(Ordering::SeqCst) >= expected_applies && handle.pool_metrics().idle_instances == MIN_IDLE && handle.pool_metrics().active_instances == 0 {
+            break;
+          }
+          tokio::select! {
+            _ = apply_notify.notified() => {}
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+          }
+        }
+      })
+      .await
+      .expect("timed out waiting for async pool replenishment");
+    }
+  };
+
+  // 1. Trigger a guest trap (`unreachable`) and verify async replenishment restores MIN_IDLE.
+  let trap_err = handle.call_service("svc", "trap", b"T".to_vec()).await.unwrap_err();
+  assert!(matches!(trap_err.trap_kind(), Some(WasmTrapKind::Unreachable)));
+  wait_for_idle(MIN_IDLE + 1).await;
+  assert_eq!(apply_count.load(Ordering::SeqCst), MIN_IDLE + 1);
+  assert_eq!(handle.pool_metrics().idle_instances, MIN_IDLE);
+  assert_eq!(handle.pool_metrics().available_permits, MAX_CONC);
+  assert!(loader.metrics_snapshot().allocator.unwrap().component_instances <= MAX_CONC as u64);
+
+  // 2. Trigger a wall-clock call timeout and verify async replenishment restores MIN_IDLE again.
+  let timeout_err = handle.call_service("svc", "slow", b"S".to_vec()).await.unwrap_err();
+  assert!(matches!(timeout_err.trap_kind(), Some(WasmTrapKind::CallTimedOut { .. })));
+  wait_for_idle(MIN_IDLE + 2).await;
+  assert_eq!(apply_count.load(Ordering::SeqCst), MIN_IDLE + 2);
+  assert_eq!(handle.pool_metrics().idle_instances, MIN_IDLE);
+  assert_eq!(handle.pool_metrics().available_permits, MAX_CONC);
+  assert!(loader.metrics_snapshot().allocator.unwrap().component_instances <= MAX_CONC as u64);
+
+  // 3. Subsequent calls hit the replenished warm instances without any additional apply().
+  assert_eq!(handle.call_service("svc", "ok", b"ping".to_vec()).await.unwrap(), b"ping");
+  assert_eq!(apply_count.load(Ordering::SeqCst), MIN_IDLE + 2);
+
+  fiber.dispose().await.unwrap();
+  assert_eq!(loader.metrics_snapshot().allocator.unwrap().component_instances, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plugin_disposal_cancels_in_flight_replenishment_without_leaking_instances() {
+  use cordis_core::FiberOptions;
+
+  let ctx = Context::new();
+  let apply_count = Arc::new(AtomicUsize::new(0));
+  let replenish_started = Arc::new(Notify::new());
+  let ac = Arc::clone(&apply_count);
+  let rs = Arc::clone(&replenish_started);
+  ctx
+    .provide_named(
+      "apply-gate",
+      Arc::new(WasmRpcService::new("apply-gate", move |_method, _payload| {
+        let ac = Arc::clone(&ac);
+        let rs = Arc::clone(&rs);
+        Box::pin(async move {
+          let n = ac.fetch_add(1, Ordering::SeqCst) + 1;
+          if n > 2 {
+            rs.notify_one();
+            std::future::pending::<()>().await;
+          }
+          Ok(Vec::new())
+        })
+      })),
+    )
+    .unwrap();
+  ctx.provide_named("work-gate", Arc::new(WasmRpcService::new_sync("work-gate", |_m, p| Ok(p)))).unwrap();
+
+  let limits = WasmResourceLimits { max_concurrent_instances: 2, prewarm_instances: 2, min_idle_instances: 2, ..WasmResourceLimits::default() };
+  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let wasm = common::build_prewarm_and_fault_probe_plugin_wasm("apply-gate", "work-gate");
+  let compiled = loader.compile_bytes_async("dispose-replenish", wasm).await.unwrap();
+  let observer = WasmPluginObserver::new();
+  let comp = loader.into_component_with_observer(compiled, Inject::from_names(["apply-gate", "work-gate"]), Some(observer.clone()));
+
+  let fiber = ctx.components().use_component_with(comp, Arc::new(()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+  let handle = observer.latest_handle().expect("handle");
+  assert_eq!(handle.pool_metrics().idle_instances, 2);
+
+  // Trigger a trap so background replenishment starts and parks inside `apply-gate`.
+  let err = handle.call_service("svc", "trap", b"T".to_vec()).await.unwrap_err();
+  assert!(matches!(err.trap_kind(), Some(WasmTrapKind::Unreachable)));
+  tokio::time::timeout(Duration::from_secs(5), replenish_started.notified()).await.expect("replenishment task did not start");
+  assert_eq!(handle.pool_metrics().active_instances, 1);
+  assert_eq!(handle.pool_metrics().idle_instances, 1);
+
+  // Disposing the plugin must immediately cancel the blocked replenishment task and leak zero instances.
+  tokio::time::timeout(Duration::from_secs(5), fiber.dispose()).await.expect("plugin disposal hung on in-flight replenishment").unwrap();
+  assert_eq!(handle.health(), WasmPluginHealth::Disposed);
+  assert_eq!(handle.pool_metrics().idle_instances, 0);
+  assert_eq!(loader.metrics_snapshot().allocator.unwrap().component_instances, 0);
+}

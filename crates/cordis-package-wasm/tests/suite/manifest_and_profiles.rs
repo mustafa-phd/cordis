@@ -1161,3 +1161,60 @@ fn polyglot_profile_raises_max_wasm_module_bytes_to_64_mib_while_keeping_minimal
   let clamped = polyglot.clamp_to(&minimal);
   assert_eq!(clamped.max_wasm_module_bytes, 32 * 1024 * 1024);
 }
+
+#[test]
+fn prewarm_and_min_idle_defaults_validation_and_clamping() {
+  // 1. All built-in profiles default to prewarm_instances = 1 and min_idle_instances = 1.
+  assert_eq!(WasmResourceLimits::default().prewarm_instances, 1);
+  assert_eq!(WasmResourceLimits::default().min_idle_instances, 1);
+  for profile in [WasmResourceProfile::Minimal, WasmResourceProfile::Standard, WasmResourceProfile::Polyglot] {
+    let limits = WasmResourceLimits::from_profile(profile);
+    assert_eq!(limits.prewarm_instances, 1);
+    assert_eq!(limits.min_idle_instances, 1);
+  }
+
+  // 2. Manifest validation rejects zero and values exceeding manifest max_concurrent_instances.
+  for bad in [
+    WasmManifestLimits { prewarm_instances: Some(0), ..WasmManifestLimits::default() },
+    WasmManifestLimits { min_idle_instances: Some(0), ..WasmManifestLimits::default() },
+    WasmManifestLimits { max_concurrent_instances: Some(2), prewarm_instances: Some(3), ..WasmManifestLimits::default() },
+    WasmManifestLimits { max_concurrent_instances: Some(2), min_idle_instances: Some(3), ..WasmManifestLimits::default() },
+  ] {
+    assert!(matches!(bad.validate(), Err(WasmHostError::InvalidManifest(_))), "expected invalid manifest for {bad:?}");
+  }
+
+  // 3. Manifest overrides tighten within host ceilings and clamp strictly to ceilings and max_concurrent_instances.
+  let host_ceiling = WasmResourceLimits { max_concurrent_instances: 4, prewarm_instances: 3, min_idle_instances: 2, ..WasmResourceLimits::default() };
+
+  let tighter = WasmManifestLimits { max_concurrent_instances: Some(3), prewarm_instances: Some(2), min_idle_instances: Some(1), ..WasmManifestLimits::default() };
+  let resolved = host_ceiling.apply_manifest_limits(&tighter).unwrap();
+  assert_eq!(resolved.max_concurrent_instances, 3);
+  assert_eq!(resolved.prewarm_instances, 2);
+  assert_eq!(resolved.min_idle_instances, 1);
+
+  // Oversized manifest overrides clamp strictly to host ceilings.
+  let oversized = WasmManifestLimits { prewarm_instances: Some(16), min_idle_instances: Some(16), ..WasmManifestLimits::default() };
+  let clamped = host_ceiling.apply_manifest_limits(&oversized).unwrap();
+  assert_eq!(clamped.max_concurrent_instances, 4);
+  assert_eq!(clamped.prewarm_instances, 3);
+  assert_eq!(clamped.min_idle_instances, 2);
+
+  // Lowering max_concurrent_instances via manifest also clamps prewarm_instances and min_idle_instances.
+  let lower_conc = WasmManifestLimits { max_concurrent_instances: Some(1), ..WasmManifestLimits::default() };
+  let clamped_conc = host_ceiling.apply_manifest_limits(&lower_conc).unwrap();
+  assert_eq!(clamped_conc.max_concurrent_instances, 1);
+  assert_eq!(clamped_conc.prewarm_instances, 1);
+  assert_eq!(clamped_conc.min_idle_instances, 1);
+
+  // Direct clamp_to enforces pool_total_component_instances ceiling when pooling allocator is enabled.
+  let tight_pool_ceiling = WasmResourceLimits { max_concurrent_instances: 8, prewarm_instances: 6, min_idle_instances: 6, pool_total_component_instances: 2, ..WasmResourceLimits::default() };
+  let req = WasmResourceLimits { max_concurrent_instances: 8, prewarm_instances: 8, min_idle_instances: 8, ..WasmResourceLimits::default() };
+  let clamped_pool = req.clamp_to(&tight_pool_ceiling);
+  assert_eq!(clamped_pool.prewarm_instances, 2);
+  assert_eq!(clamped_pool.min_idle_instances, 2);
+
+  // Postcard round-trip preserves prewarm_instances and min_idle_instances.
+  let manifest = WasmPluginManifest::new("prewarm-rt").with_limits(tighter);
+  let decoded: WasmPluginManifest = decode_postcard(&encode_postcard(&manifest).unwrap()).unwrap();
+  assert_eq!(decoded, manifest);
+}
