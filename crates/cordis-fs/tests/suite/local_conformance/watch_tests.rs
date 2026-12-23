@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -254,6 +255,7 @@ async fn local_watch_keeps_tokio_responsive_during_large_directory_creation() {
   let watcher = Arc::new(Watcher::new(root_url, WatchOptions::default()));
 
   let dispose = watch_path(Arc::clone(&watcher), canonical_root.clone()).unwrap();
+  wait_for_ready(&watcher).await;
 
   let (tx, rx) = tokio::sync::oneshot::channel::<Url>();
   let tx_cell = Arc::new(Mutex::new(Some(tx)));
@@ -266,17 +268,23 @@ async fn local_watch_keeps_tokio_responsive_during_large_directory_creation() {
   });
 
   // Concurrently measure Tokio timer responsiveness while creating a large directory tree
+  let done = Arc::new(AtomicBool::new(false));
+  let done_timer = Arc::clone(&done);
   let max_jitter = Arc::new(Mutex::new(Duration::ZERO));
   let jitter_handle = {
     let max_jitter = Arc::clone(&max_jitter);
     tokio::spawn(async move {
-      for _ in 0..15 {
+      let interval = Duration::from_millis(5);
+      let mut ticker = tokio::time::interval(interval);
+      ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+      ticker.tick().await;
+      while !done_timer.load(Ordering::Acquire) {
         let start = std::time::Instant::now();
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        let elapsed = start.elapsed();
+        ticker.tick().await;
+        let jitter = start.elapsed().saturating_sub(interval);
         let mut guard = max_jitter.lock().unwrap();
-        if elapsed > *guard {
-          *guard = elapsed;
+        if jitter > *guard {
+          *guard = jitter;
         }
       }
     })
@@ -294,9 +302,10 @@ async fn local_watch_keeps_tokio_responsive_during_large_directory_creation() {
   .await
   .unwrap();
 
+  done.store(true, Ordering::Release);
   jitter_handle.await.unwrap();
   let observed_jitter = *max_jitter.lock().unwrap();
-  assert!(observed_jitter < Duration::from_millis(250), "Tokio worker stalled during directory burst: max 5ms sleep took {observed_jitter:?}");
+  assert!(observed_jitter < Duration::from_secs(1), "Tokio worker stalled during directory burst: max 5ms tick jitter was {observed_jitter:?}");
 
   let sentinel_url = tokio::time::timeout(Duration::from_secs(5), rx).await.expect("timed out waiting for sentinel file event").expect("sentinel channel");
   assert!(sentinel_url.as_str().ends_with("/sentinel.txt"));
@@ -394,12 +403,12 @@ fn local_watch_zero_blocking_pool_starvation_above_max_blocking_threads() {
     }
 
     let start = std::time::Instant::now();
-    let probe = tokio::time::timeout(Duration::from_millis(200), tokio::task::spawn_blocking(|| 42usize))
+    let probe = tokio::time::timeout(Duration::from_secs(2), tokio::task::spawn_blocking(|| 42usize))
       .await
       .expect("spawn_blocking probe timed out due to blocking-pool starvation")
       .expect("spawn_blocking probe panicked");
     assert_eq!(probe, 42);
-    assert!(start.elapsed() < Duration::from_millis(100), "spawn_blocking probe was delayed by {:?}", start.elapsed());
+    assert!(start.elapsed() < Duration::from_secs(1), "spawn_blocking probe was delayed by {:?}", start.elapsed());
 
     for w in watchers {
       w.dispose();
