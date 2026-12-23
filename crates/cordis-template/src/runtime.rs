@@ -10,7 +10,7 @@ use cordis_ssr::RenderOptions;
 use serde::{Deserialize, Serialize};
 
 use crate::eval::{HostRegistry, VmLimits};
-use crate::ir::{CompiledTemplate, ComponentLibrary, PropSchema, TemplateCompiler, compute_template_hash};
+use crate::ir::{CompiledTemplate, PropSchema, TemplateCompiler, compute_template_hash};
 use crate::render::{RenderContext, render_to_string};
 use crate::{TemplateError, TemplateValue};
 
@@ -49,7 +49,6 @@ struct Entry {
   props: PropSchema,
   deps: HashSet<TemplateId>,
   rdeps: HashSet<TemplateId>,
-  comp_names: Vec<String>,
 }
 
 pub struct TemplateCache {
@@ -58,8 +57,6 @@ pub struct TemplateCache {
   max_artifacts: usize,
   path_to_id: HashMap<PathBuf, TemplateId>,
   entries: HashMap<TemplateId, Entry>,
-  comp_owner: HashMap<String, TemplateId>,
-  components: Arc<ComponentLibrary>,
   ledger: IntegrityLedger,
   compiler: TemplateCompiler,
   next_seq: u64,
@@ -79,8 +76,6 @@ impl TemplateCache {
       max_artifacts: DEFAULT_MAX_ARTIFACTS,
       path_to_id: HashMap::new(),
       entries: HashMap::new(),
-      comp_owner: HashMap::new(),
-      components: Arc::new(ComponentLibrary::new()),
       ledger: IntegrityLedger::new(),
       compiler: TemplateCompiler::new(),
       next_seq: 1,
@@ -140,23 +135,13 @@ impl TemplateCache {
         && let Some(art) = self.artifacts.remove(&h)
       {
         for tid in art.ids {
-          let (comp_names, should_remove) = match self.entries.get_mut(&tid) {
+          let should_remove = match self.entries.get_mut(&tid) {
             Some(e) if e.hash == Some(h) => {
               e.hash = None;
-              let names = std::mem::take(&mut e.comp_names);
-              (names, e.rdeps.is_empty())
+              e.rdeps.is_empty()
             }
             _ => continue,
           };
-          if !comp_names.is_empty() {
-            let lib = Arc::make_mut(&mut self.components);
-            for n in comp_names {
-              if self.comp_owner.get(&n) == Some(&tid) {
-                self.comp_owner.remove(&n);
-                lib.remove(&n);
-              }
-            }
-          }
           if should_remove {
             self.set_dependencies(tid, HashSet::new());
             if let Some(e) = self.entries.remove(&tid) {
@@ -186,10 +171,8 @@ impl TemplateCache {
     }
   }
   fn bind(&mut self, id: TemplateId, path: &Path, hash: Blake3Hash, props: PropSchema, tpl: &Arc<CompiledTemplate>) {
-    let mut comp_names = Vec::new();
     let prev = self.entries.get_mut(&id).and_then(|e| {
       e.props = props;
-      comp_names = e.comp_names.clone();
       (e.hash != Some(hash)).then(|| e.hash.replace(hash)).flatten()
     });
     if let Some(p) = prev {
@@ -200,12 +183,6 @@ impl TemplateCache {
     }
     let deps = tpl.imports.iter().filter_map(|i| resolve_rel(path, &i.path)).map(|p| self.intern_path(p)).filter(|&d| d != id).collect();
     self.set_dependencies(id, deps);
-    if !comp_names.is_empty() {
-      let lib = Arc::make_mut(&mut self.components);
-      comp_names.into_iter().for_each(|n| {
-        lib.insert(n, Arc::clone(tpl));
-      });
-    }
   }
   fn reverse_dependents(&self, root: TemplateId) -> Vec<TemplateId> {
     let (mut seen, mut q, mut out) = (HashSet::from([root]), VecDeque::from([root]), Vec::new());
@@ -245,18 +222,9 @@ impl TemplateCache {
     }
   }
   fn evict_ids(&mut self, evicted: Vec<TemplateId>) -> Vec<TemplateId> {
-    let lib = Arc::make_mut(&mut self.components);
     let mut to_release = Vec::new();
     for &id in &evicted {
-      let prev = self.entries.get_mut(&id).and_then(|e| {
-        for n in &e.comp_names {
-          if self.comp_owner.get(n) == Some(&id) {
-            self.comp_owner.remove(n);
-            lib.remove(n);
-          }
-        }
-        e.hash.take()
-      });
+      let prev = self.entries.get_mut(&id).and_then(|e| e.hash.take());
       if let Some(h) = prev {
         to_release.push((id, h));
       }
@@ -277,7 +245,6 @@ impl TemplateCache {
     if self.entries.get(&id).is_some_and(|e| !e.rdeps.is_empty()) {
       if let Some(e) = self.entries.get_mut(&id) {
         e.hash = None;
-        e.comp_names.clear();
       }
     } else {
       self.path_to_id.remove(&norm);
@@ -406,34 +373,11 @@ impl TemplateService {
   pub fn register_template(&self, path: impl AsRef<Path>, source: &str) -> Result<CacheUpdateOutcome, TemplateError> {
     lock::write(&self.cache).compile_and_insert(path, source)
   }
-  pub fn register_component(&self, name: impl Into<String>, path: impl AsRef<Path>, source: &str, props: PropSchema) -> Result<CacheUpdateOutcome, TemplateError> {
-    let mut g = lock::write(&self.cache);
-    let (out, name) = (g.compile_and_insert_with_props(path, source, props)?, name.into());
-    if let Some(prev_id) = g.comp_owner.insert(name.clone(), out.id)
-      && prev_id != out.id
-      && let Some(prev_entry) = g.entries.get_mut(&prev_id)
-    {
-      prev_entry.comp_names.retain(|n| n != &name);
-    }
-    if let Some(e) = g.entries.get_mut(&out.id)
-      && !e.comp_names.contains(&name)
-    {
-      e.comp_names.push(name.clone());
-    }
-    Arc::make_mut(&mut g.components).insert(name, Arc::clone(&out.template));
-    Ok(out)
-  }
   pub fn register_host_fn<F: Fn(&[TemplateValue]) -> Result<TemplateValue, String> + Send + Sync + 'static>(&self, name: impl Into<String>, f: F) {
     Arc::make_mut(&mut *lock::write(&self.hosts)).insert(name.into(), Arc::new(f));
   }
   pub fn render_context(&self) -> RenderContext {
-    RenderContext {
-      components: Arc::clone(&lock::read(&self.cache).components),
-      hosts: Arc::clone(&lock::read(&self.hosts)),
-      limits: self.limits,
-      options: self.render_options.for_request(),
-      ..RenderContext::new()
-    }
+    RenderContext { hosts: Arc::clone(&lock::read(&self.hosts)), limits: self.limits, options: self.render_options.for_request(), ..RenderContext::new() }
   }
   pub fn render(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>) -> Result<TemplateResponse, TemplateError> {
     let tpl = self.get_by_path(path.as_ref()).ok_or_else(|| TemplateError::Cache(format!("template `{}` not found in cache", path.as_ref().display())))?;
