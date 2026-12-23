@@ -16,10 +16,10 @@ bindings:
 
 $(TARGET_WASM): bindings src/plugin.cpp
 	mkdir -p $(OUT_DIR)
-	$(CC) --target=wasm32-wasip2 -O2 -c $(GEN_DIR)/plugin.c -o $(GEN_DIR)/plugin.o
-	$(CXX) --target=wasm32-wasip2 -std=c++20 -O2 -mexec-model=reactor \
+	$(CC) --target=wasm32-wasip2 -O2 -c -I$(GEN_DIR) $(GEN_DIR)/plugin.c -o $(OUT_DIR)/plugin_wit.o
+	$(CXX) --target=wasm32-wasip2 -std=c++20 -O2 -fno-exceptions -mexec-model=reactor \
 		-I$(GEN_DIR) \
-		src/plugin.cpp $(GEN_DIR)/plugin.o $(GEN_DIR)/plugin_component_type.o \
+		src/plugin.cpp $(OUT_DIR)/plugin_wit.o $(GEN_DIR)/plugin_component_type.o \
 		-o $(TARGET_WASM)
 
 clean:

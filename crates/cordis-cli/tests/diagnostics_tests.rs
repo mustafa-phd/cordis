@@ -47,6 +47,7 @@ fn base_config_opts(cfg_path: &std::path::Path) -> ConfigOptions {
         diff: None,
         reveal: false,
         env: EnvLoadOptions::default(),
+        config_overrides: Vec::new(),
     }
 }
 

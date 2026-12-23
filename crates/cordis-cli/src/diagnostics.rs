@@ -509,13 +509,13 @@ mod native {
     use crate::cli::{
         CORDIS_VERSION, CheckOptions, ConfigFormat, ConfigOptions, DoctorOptions, InfoOptions,
     };
-    use crate::config::EnvLoadOptions;
+    use crate::config::{EnvLoadOptions, parse_cli_config_value};
     use crate::env_loader::{load_cli_env_for_config_with_process_env, resolve_effective_mode};
     use crate::integrity::load_trust_store_from_paths;
     use cordis_env::EnvValueSource;
     use cordis_include::{
-        apply_patches, dump_yaml, interpolate_env_with, overlay_layers_to_patches,
-        parse_overlay_yaml, resolve_overlay_paths, validate_mode_name,
+        DEFAULT_ENV_SEPARATOR, apply_patches, bind_prefixed_env, dump_yaml, interpolate_env_with,
+        overlay_layers_to_patches, parse_overlay_yaml, resolve_overlay_paths, validate_mode_name,
     };
     use cordis_package_wasm::{
         WasmSignatureEnvelope, is_wasm_path, validate_wasm_component_header,
@@ -792,9 +792,291 @@ mod native {
         }
     }
 
+    const DECL_RESERVED_FIELDS: &[&str] = &[
+        "id", "name", "config", "disabled", "inject", "isolate", "when", "manifest",
+    ];
+
+    fn find_decl_pos_path(
+        items: &[ConfigValue],
+        target_id: &str,
+        prefix: &[PathSegment],
+    ) -> Option<Vec<PathSegment>> {
+        for (idx, item) in items.iter().enumerate() {
+            let mut cur = prefix.to_vec();
+            cur.push(PathSegment::Index(idx));
+            let unwrapped = unwrap_raw(item);
+            if unwrapped.spec_id() == Some(target_id) {
+                return Some(cur);
+            }
+            if let Some(members) = unwrapped.group_members() {
+                cur.push(PathSegment::Key("config".to_owned()));
+                if let Some(found) = find_decl_pos_path(members, target_id, &cur) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    fn find_decl_pos_path_ci(
+        items: &[ConfigValue],
+        target_id: &str,
+        prefix: &[PathSegment],
+    ) -> Option<Vec<PathSegment>> {
+        if let Some(exact) = find_decl_pos_path(items, target_id, prefix) {
+            return Some(exact);
+        }
+        for (idx, item) in items.iter().enumerate() {
+            let mut cur = prefix.to_vec();
+            cur.push(PathSegment::Index(idx));
+            let unwrapped = unwrap_raw(item);
+            if unwrapped
+                .spec_id()
+                .is_some_and(|id| id.eq_ignore_ascii_case(target_id))
+            {
+                return Some(cur);
+            }
+            if let Some(members) = unwrapped.group_members() {
+                cur.push(PathSegment::Key("config".to_owned()));
+                if let Some(found) = find_decl_pos_path_ci(members, target_id, &cur) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    fn format_prefixed_env_origin(
+        var_name: &str,
+        sources: &BTreeMap<String, EnvValueSource>,
+    ) -> String {
+        let src = match sources.get(var_name) {
+            Some(EnvValueSource::File { file, line }) => format!("{file}:{line}"),
+            Some(EnvValueSource::ProcessEnv) | None => "process.env".to_owned(),
+        };
+        format!("EnvPrefixed({var_name} via {src})")
+    }
+
+    fn apply_prefixed_env_to_items(
+        items: &mut [ConfigValue],
+        env_map: &HashMap<String, String>,
+        prefix: &str,
+        sources: &BTreeMap<String, EnvValueSource>,
+        root_prefix: &[PathSegment],
+        env_origins: &mut HashMap<Vec<PathSegment>, String>,
+    ) {
+        let bound = bind_prefixed_env(items, env_map, prefix, DEFAULT_ENV_SEPARATOR);
+        for (canonical, var_name) in bound {
+            let origin = format_prefixed_env_origin(&var_name, sources);
+            if let Some((decl_id, rest)) = canonical.split_once('.')
+                && let Some(mut pos_path) = find_decl_pos_path(items, decl_id, root_prefix)
+            {
+                for seg in rest.split('.').filter(|s| !s.is_empty()) {
+                    pos_path.push(PathSegment::Key(seg.to_owned()));
+                }
+                env_origins.insert(pos_path, origin);
+            } else {
+                let mut fallback = root_prefix.to_vec();
+                for seg in canonical.split('.').filter(|s| !s.is_empty()) {
+                    fallback.push(PathSegment::Key(seg.to_owned()));
+                }
+                env_origins.insert(fallback, origin);
+            }
+        }
+    }
+
+    fn remove_origins_under_prefix(
+        origins: &mut HashMap<Vec<PathSegment>, String>,
+        prefix: &[PathSegment],
+    ) {
+        origins.retain(|path, _| !path.starts_with(prefix));
+    }
+
+    fn set_nested_with_origin(
+        root: &mut ConfigValue,
+        segments: &[&str],
+        value: ConfigValue,
+        base_pos: &[PathSegment],
+        source: &str,
+        file_origins: &mut HashMap<Vec<PathSegment>, String>,
+        env_origins: &mut HashMap<Vec<PathSegment>, String>,
+    ) {
+        if segments.is_empty() {
+            return;
+        }
+        let mut cur = root;
+        let mut pos_path = base_pos.to_vec();
+        for (idx, seg) in segments.iter().enumerate() {
+            if let ConfigValue::RawValue(inner) = cur {
+                cur = inner;
+            }
+            if idx + 1 == segments.len() {
+                match cur {
+                    ConfigValue::Object(obj) => {
+                        let key = if obj.contains_key(seg) {
+                            (*seg).to_owned()
+                        } else {
+                            obj.iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case(seg))
+                                .map_or_else(|| (*seg).to_owned(), |(k, _)| k.clone())
+                        };
+                        pos_path.push(PathSegment::Key(key.clone()));
+                        remove_origins_under_prefix(file_origins, &pos_path);
+                        remove_origins_under_prefix(env_origins, &pos_path);
+                        record_leaf_origins(&value, &mut pos_path, source, file_origins);
+                        obj.insert(key, value);
+                    }
+                    ConfigValue::Array(xs) => {
+                        if let Ok(i) = seg.parse::<usize>()
+                            && i < xs.len()
+                        {
+                            pos_path.push(PathSegment::Index(i));
+                            remove_origins_under_prefix(file_origins, &pos_path);
+                            remove_origins_under_prefix(env_origins, &pos_path);
+                            record_leaf_origins(&value, &mut pos_path, source, file_origins);
+                            xs[i] = value;
+                        }
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            match cur {
+                ConfigValue::Object(obj) => {
+                    let key = if obj.contains_key(seg) {
+                        (*seg).to_owned()
+                    } else {
+                        obj.iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(seg))
+                            .map_or_else(|| (*seg).to_owned(), |(k, _)| k.clone())
+                    };
+                    pos_path.push(PathSegment::Key(key.clone()));
+                    if !obj.contains_key(&key) {
+                        obj.insert(
+                            key.clone(),
+                            ConfigValue::Object(cordis_spec::ConfigObject::new()),
+                        );
+                    }
+                    let Some(next) = obj.get_mut(&key) else {
+                        return;
+                    };
+                    cur = next;
+                }
+                ConfigValue::Array(xs) => {
+                    let Ok(i) = seg.parse::<usize>() else {
+                        return;
+                    };
+                    let Some(next) = xs.get_mut(i) else {
+                        return;
+                    };
+                    pos_path.push(PathSegment::Index(i));
+                    cur = next;
+                }
+                _ => return,
+            }
+        }
+    }
+
+    fn resolve_pos_path_mut<'a>(
+        mut cur: &'a mut ConfigValue,
+        pos_path: &[PathSegment],
+    ) -> Option<&'a mut ConfigValue> {
+        for seg in pos_path {
+            if let ConfigValue::RawValue(inner) = cur {
+                cur = inner;
+            }
+            cur = match (cur, seg) {
+                (ConfigValue::Array(xs), PathSegment::Index(i)) => xs.get_mut(*i)?,
+                (ConfigValue::Object(o), PathSegment::Key(k)) => o.get_mut(k)?,
+                _ => return None,
+            };
+        }
+        Some(cur)
+    }
+
+    fn apply_cli_overrides_with_origins(
+        value: &mut ConfigValue,
+        overrides: &[(String, String)],
+        file_origins: &mut HashMap<Vec<PathSegment>, String>,
+        env_origins: &mut HashMap<Vec<PathSegment>, String>,
+    ) {
+        for (raw_key, raw_val) in overrides {
+            let segs: Vec<&str> = raw_key
+                .split('.')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if segs.is_empty() {
+                continue;
+            }
+            let parsed = parse_cli_config_value(raw_val);
+            match value {
+                ConfigValue::Array(items) if segs.len() >= 2 => {
+                    let pos_path = if let Ok(i) = segs[0].parse::<usize>()
+                        && i < items.len()
+                    {
+                        Some(vec![PathSegment::Index(i)])
+                    } else {
+                        find_decl_pos_path_ci(items, segs[0], &[])
+                    };
+                    let Some(pos_path) = pos_path else {
+                        continue;
+                    };
+                    let Some(target) = resolve_pos_path_mut(value, &pos_path) else {
+                        continue;
+                    };
+                    let first = segs[1];
+                    let is_reserved_or_existing = DECL_RESERVED_FIELDS
+                        .iter()
+                        .any(|f| f.eq_ignore_ascii_case(first))
+                        || target
+                            .as_object_ref()
+                            .is_some_and(|o| o.iter().any(|(k, _)| k.eq_ignore_ascii_case(first)));
+                    if !is_reserved_or_existing {
+                        let mut full = Vec::with_capacity(segs.len());
+                        full.push("config");
+                        full.extend_from_slice(&segs[1..]);
+                        set_nested_with_origin(
+                            target,
+                            &full,
+                            parsed,
+                            &pos_path,
+                            "cli",
+                            file_origins,
+                            env_origins,
+                        );
+                    } else {
+                        set_nested_with_origin(
+                            target,
+                            &segs[1..],
+                            parsed,
+                            &pos_path,
+                            "cli",
+                            file_origins,
+                            env_origins,
+                        );
+                    }
+                }
+                _ => {
+                    set_nested_with_origin(
+                        value,
+                        &segs,
+                        parsed,
+                        &[],
+                        "cli",
+                        file_origins,
+                        env_origins,
+                    );
+                }
+            }
+        }
+    }
+
     fn resolve_config_sync(
         cfg_path: &Path,
         env_res: &CliEnvResult,
+        env_prefix: Option<&str>,
+        cli_overrides: &[(String, String)],
     ) -> Result<ResolvedConfig, String> {
         let mode = validate_mode_name(&env_res.mode)
             .map_err(|e| e.to_string())?
@@ -911,8 +1193,52 @@ mod native {
             return Err(msg);
         }
 
+        let mut resolved_value = interp.value;
+        if let Some(prefix) = env_prefix.map(str::trim).filter(|s| !s.is_empty()) {
+            let env_hash: HashMap<String, String> = env_res
+                .loaded
+                .env
+                .as_map()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            match &mut resolved_value {
+                ConfigValue::Array(items) => {
+                    apply_prefixed_env_to_items(
+                        items,
+                        &env_hash,
+                        prefix,
+                        &env_res.loaded.sources,
+                        &[],
+                        &mut env_origins,
+                    );
+                }
+                ConfigValue::Object(obj) => {
+                    if let Some(ConfigValue::Array(items)) = obj.get_mut("plugins") {
+                        apply_prefixed_env_to_items(
+                            items,
+                            &env_hash,
+                            prefix,
+                            &env_res.loaded.sources,
+                            &[PathSegment::Key("plugins".to_owned())],
+                            &mut env_origins,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !cli_overrides.is_empty() {
+            apply_cli_overrides_with_origins(
+                &mut resolved_value,
+                cli_overrides,
+                &mut file_origins,
+                &mut env_origins,
+            );
+        }
+
         Ok(ResolvedConfig {
-            value: interp.value,
+            value: resolved_value,
             mode,
             file_origins,
             env_origins,
@@ -1075,7 +1401,13 @@ mod native {
 
     pub fn run_check(o: &CheckOptions) -> CheckReport {
         let env = std::env::vars().collect();
-        run_check_with_env(Path::new(&o.path), &o.extra_plugins, &o.env, &env)
+        run_check_with_env_and_overrides(
+            Path::new(&o.path),
+            &o.extra_plugins,
+            &o.env,
+            &env,
+            &o.config_overrides,
+        )
     }
 
     pub fn run_check_with_env(
@@ -1084,10 +1416,21 @@ mod native {
         env_opts: &EnvLoadOptions,
         penv: &BTreeMap<String, String>,
     ) -> CheckReport {
+        run_check_with_env_and_overrides(path, extra, env_opts, penv, &[])
+    }
+
+    pub fn run_check_with_env_and_overrides(
+        path: &Path,
+        extra: &[String],
+        env_opts: &EnvLoadOptions,
+        penv: &BTreeMap<String, String>,
+        cli_overrides: &[(String, String)],
+    ) -> CheckReport {
         let ps = path.to_string_lossy().into_owned();
         let (mut mode, mut diags) = (resolve_effective_mode(env_opts, penv), Vec::new());
-        match load_cli_env_for_config_with_process_env(&ps, env_opts, penv) {
-            Ok(r) => mode = r.mode,
+        let env_res = load_cli_env_for_config_with_process_env(&ps, env_opts, penv);
+        match &env_res {
+            Ok(r) => mode = r.mode.clone(),
             Err(e) => diags.push(fdiag("env_error", &ps, e.to_string())),
         }
         let Ok(content) = std::fs::read_to_string(path) else {
@@ -1102,9 +1445,18 @@ mod native {
                 diagnostics: diags,
             };
         };
-        diags.append(&mut check_yaml_content(&content, &ps, &mode).diagnostics);
+        let effective_content = if !cli_overrides.is_empty()
+            && let Ok(ref er) = env_res
+            && let Ok(resolved) =
+                resolve_config_sync(path, er, env_opts.env_prefix.as_deref(), cli_overrides)
+        {
+            dump_yaml(&resolved.value)
+        } else {
+            content
+        };
+        diags.append(&mut check_yaml_content(&effective_content, &ps, &mode).diagnostics);
         let base = base_dir(path);
-        for n in config_wasm_paths(&content) {
+        for n in config_wasm_paths(&effective_content) {
             let wp = resolve_rel(base, &n);
             if !wp.is_file() {
                 diags.push(fdiag(
@@ -1142,7 +1494,12 @@ mod native {
     ) -> Result<ConfigOutput, String> {
         let env_res = load_cli_env_for_config_with_process_env(&o.path, &o.env, penv)
             .map_err(|e| format!("failed to load .env files: {e}"))?;
-        let active = resolve_config_sync(Path::new(&o.path), &env_res)?;
+        let active = resolve_config_sync(
+            Path::new(&o.path),
+            &env_res,
+            o.env.env_prefix.as_deref(),
+            &o.config_overrides,
+        )?;
 
         if let Some(ref target_mode_raw) = o.diff {
             let target_mode = validate_mode_name(target_mode_raw)
@@ -1154,7 +1511,12 @@ mod native {
                 load_cli_env_for_config_with_process_env(&o.path, &target_env_opts, penv).map_err(
                     |e| format!("failed to load .env files for mode `{target_mode}`: {e}"),
                 )?;
-            let target = resolve_config_sync(Path::new(&o.path), &target_env)?;
+            let target = resolve_config_sync(
+                Path::new(&o.path),
+                &target_env,
+                target_env_opts.env_prefix.as_deref(),
+                &o.config_overrides,
+            )?;
             let diff_val =
                 diff_resolved_configs(&active, &target, o.key.as_deref(), o.reveal, o.origins);
             return encode_config_output(&diff_val, o.format);
@@ -1203,7 +1565,7 @@ mod native {
 
     pub fn run_doctor(o: &DoctorOptions) -> DoctorReport {
         let (p, env) = (Path::new(&o.path), std::env::vars().collect());
-        run_doctor_with_env(
+        run_doctor_with_env_and_overrides(
             p,
             &o.env,
             &env,
@@ -1211,6 +1573,7 @@ mod native {
             &o.trust_keys,
             o.allow_unsigned_wasm,
             base_dir(p),
+            &o.config_overrides,
         )
     }
 
@@ -1223,13 +1586,41 @@ mod native {
         unsigned: bool,
         base: &Path,
     ) -> DoctorReport {
+        run_doctor_with_env_and_overrides(
+            cfg_path,
+            env_opts,
+            penv,
+            extra,
+            keys,
+            unsigned,
+            base,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_doctor_with_env_and_overrides(
+        cfg_path: &Path,
+        env_opts: &EnvLoadOptions,
+        penv: &BTreeMap<String, String>,
+        extra: &[String],
+        keys: &[String],
+        unsigned: bool,
+        base: &Path,
+        cli_overrides: &[(String, String)],
+    ) -> DoctorReport {
         use CheckStatus::*;
         let cs = cfg_path.to_string_lossy().into_owned();
         let env_res = load_cli_env_for_config_with_process_env(&cs, env_opts, penv);
         let mut checks = vec![build_env_doctor_check(env_res.as_ref())];
         let mut wasm_paths = extra.to_vec();
         match &env_res {
-            Ok(er) => match resolve_config_sync(cfg_path, er) {
+            Ok(er) => match resolve_config_sync(
+                cfg_path,
+                er,
+                env_opts.env_prefix.as_deref(),
+                cli_overrides,
+            ) {
                 Ok(resolved) => {
                     checks.push(dcheck(
                         "config",

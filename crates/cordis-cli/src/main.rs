@@ -146,8 +146,16 @@ mod app {
                 exit_if(i32::from(r.has_failures()));
             }
             Ok(CliAction::Keygen(o)) => emit_res("keygen", run_keygen(&o)),
-            Ok(CliAction::SignWasm(o)) => emit_res("sign-wasm", run_sign_wasm(&o)),
-            Ok(CliAction::SignLedger(o)) => emit_res("sign-ledger", run_sign_ledger(&o)),
+            Ok(CliAction::SignWasm(o)) => {
+                let res = validate_secret_key_permissions(Path::new(&o.secret_key_path))
+                    .and_then(|()| run_sign_wasm(&o));
+                emit_res("sign-wasm", res);
+            }
+            Ok(CliAction::SignLedger(o)) => {
+                let res = validate_secret_key_permissions(Path::new(&o.secret_key_path))
+                    .and_then(|()| run_sign_ledger(&o));
+                emit_res("sign-ledger", res);
+            }
             Ok(CliAction::VerifyWasm(o)) => emit_res("verify-wasm", run_verify_wasm(&o)),
             Ok(CliAction::Wit { version, out_path }) => {
                 emit_res("wit", run_wit(&version, out_path.as_deref()))

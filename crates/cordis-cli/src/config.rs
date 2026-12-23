@@ -14,7 +14,12 @@ pub const DEFAULT_WIT_WORLD: &str = "plugin";
 pub const SUPPORTED_WIT_WORLDS: &[&str] = &["plugin", "plugin-with-schema"];
 pub const DEFAULT_SECRET_KEY_PATH: &str = "./cordis.ml-dsa-65.sk";
 pub const DEFAULT_PUBLIC_KEY_PATH: &str = "./cordis.ml-dsa-65.pk";
+pub const DEFAULT_ENV_PREFIX: &str = "CORDIS";
 pub use cordis_package_wasm::WASM_MANIFEST_SIDECAR_EXT;
+
+fn default_env_prefix() -> Option<String> {
+    Some(DEFAULT_ENV_PREFIX.into())
+}
 
 /// Recursively converts `camelCase` object keys in a [`ConfigValue`] to `snake_case`.
 pub fn normalize_config_keys(v: &ConfigValue) -> ConfigValue {
@@ -94,12 +99,12 @@ macro_rules! cstructs {
 cstructs! {
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub struct DaemonConfig { pub enabled: bool, pub auto_restart: bool, pub heartbeat_interval_ms: Option<u64>, pub heartbeat_timeout_ms: Option<u64>, pub exit_timeout_ms: u64, pub restart_delay_ms: u64, pub max_restart_delay_ms: u64, pub backoff_multiplier: f64, pub max_restarts: usize, pub crash_window_ms: u64, pub stability_threshold_ms: u64 }
-    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct EnvLoadOptions { pub mode: Option<String>, pub env_files: Vec<String>, pub no_env: bool }
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct EnvLoadOptions { pub mode: Option<String>, #[serde(default)] pub env_files: Vec<String>, #[serde(default)] pub no_env: bool, #[serde(default = "default_env_prefix")] pub env_prefix: Option<String> }
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct PluginBuildConfig { #[serde(default)] pub id: Option<String>, pub source: String, #[serde(default)] pub toolchain: Option<PluginToolchain>, #[serde(default)] pub world: Option<String>, #[serde(default)] pub sign_key: Option<String>, #[serde(default, deserialize_with = "de_str_or_vec")] pub watch: Vec<String>, #[serde(default, deserialize_with = "de_str_or_vec")] pub watch_ignore: Vec<String>, #[serde(default, deserialize_with = "de_str_or_vec")] pub ignore_dirs: Vec<String>, #[serde(default, deserialize_with = "de_str_or_vec")] pub watch_extensions: Vec<String>, #[serde(default, deserialize_with = "de_str_or_vec")] pub build: Vec<String>, #[serde(alias = "name")] pub output: String, #[serde(default)] pub artifact: Option<String> }
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(default)]
-    pub struct WorkerConfig { pub base_url: Option<String>, pub path: String, pub mode: Option<String>, pub env: EnvLoadOptions, pub daemon: DaemonConfig, pub watch: bool, pub log_level: Option<String>, pub wasm_profile: WasmResourceProfile, pub wasm_plugins: Vec<String>, pub wasm_manifests: Vec<String>, pub wasm_inject: Vec<String>, pub env_allow: Vec<String>, pub plugin_builds: Vec<PluginBuildConfig>, pub allow_unsigned_wasm: bool, pub allow_loopback_http: bool, pub trust_keys: Vec<String>, pub log_format: Option<cordis_logger::OutputFormat>, pub log_file: Option<String>, pub log_rotate: Option<String>, pub log_max_files: Option<usize> }
+    pub struct WorkerConfig { pub base_url: Option<String>, pub path: String, pub mode: Option<String>, pub env: EnvLoadOptions, pub daemon: DaemonConfig, pub watch: bool, pub log_level: Option<String>, pub wasm_profile: WasmResourceProfile, pub wasm_plugins: Vec<String>, pub wasm_manifests: Vec<String>, pub wasm_inject: Vec<String>, pub env_allow: Vec<String>, pub plugin_builds: Vec<PluginBuildConfig>, pub allow_unsigned_wasm: bool, pub allow_loopback_http: bool, pub trust_keys: Vec<String>, pub log_format: Option<cordis_logger::OutputFormat>, pub log_file: Option<String>, pub log_rotate: Option<String>, pub log_max_files: Option<usize>, pub config_overrides: Vec<(String, String)> }
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct PluginPolicyError { pub path: String, pub reason: String }
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,11 +141,14 @@ macro_rules! cimpl {
     ($($t:tt)*) => { $($t)* };
 }
 cimpl! {
+    impl Default for EnvLoadOptions {
+        fn default() -> Self { Self { mode: None, env_files: Vec::new(), no_env: false, env_prefix: default_env_prefix() } }
+    }
     impl Default for DaemonConfig {
         fn default() -> Self { Self { enabled: false, auto_restart: true, heartbeat_interval_ms: None, heartbeat_timeout_ms: None, exit_timeout_ms: 10_000, restart_delay_ms: 1_000, max_restart_delay_ms: 30_000, backoff_multiplier: 2.0, max_restarts: 5, crash_window_ms: 60_000, stability_threshold_ms: 30_000 } }
     }
     impl Default for WorkerConfig {
-        fn default() -> Self { Self { base_url: None, path: DEFAULT_CONFIG_PATH.into(), mode: None, env: EnvLoadOptions::default(), daemon: DaemonConfig::default(), watch: false, log_level: None, wasm_profile: WasmResourceProfile::default(), wasm_plugins: Vec::new(), wasm_manifests: Vec::new(), wasm_inject: Vec::new(), env_allow: Vec::new(), plugin_builds: Vec::new(), allow_unsigned_wasm: false, allow_loopback_http: false, trust_keys: Vec::new(), log_format: None, log_file: None, log_rotate: None, log_max_files: None } }
+        fn default() -> Self { Self { base_url: None, path: DEFAULT_CONFIG_PATH.into(), mode: None, env: EnvLoadOptions::default(), daemon: DaemonConfig::default(), watch: false, log_level: None, wasm_profile: WasmResourceProfile::default(), wasm_plugins: Vec::new(), wasm_manifests: Vec::new(), wasm_inject: Vec::new(), env_allow: Vec::new(), plugin_builds: Vec::new(), allow_unsigned_wasm: false, allow_loopback_http: false, trust_keys: Vec::new(), log_format: None, log_file: None, log_rotate: None, log_max_files: None, config_overrides: Vec::new() } }
     }
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)] #[serde(rename_all = "lowercase")]
     pub enum PluginToolchain { Auto, Rust, C, Cpp, Go, Python, Js, Ts }
@@ -347,4 +355,59 @@ pub fn load_wasm_manifest_file(
     m.validate()
         .map_err(|e| format!("invalid manifest {}: {e}", path.display()))?;
     Ok(m)
+}
+
+pub(crate) fn json_to_config_value(v: serde_json::Value) -> ConfigValue {
+    match v {
+        serde_json::Value::Null => ConfigValue::Null,
+        serde_json::Value::Bool(b) => ConfigValue::Bool(b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                ConfigValue::Int(i)
+            } else if let Some(u) = n.as_u64() {
+                ConfigValue::Int(i64::try_from(u).unwrap_or(i64::MAX))
+            } else {
+                ConfigValue::Float(n.as_f64().unwrap_or(0.0))
+            }
+        }
+        serde_json::Value::String(s) => ConfigValue::String(s),
+        serde_json::Value::Array(xs) => {
+            ConfigValue::Array(xs.into_iter().map(json_to_config_value).collect())
+        }
+        serde_json::Value::Object(map) => ConfigValue::object(
+            map.into_iter()
+                .map(|(k, val)| (k, json_to_config_value(val)))
+                .collect::<Vec<_>>(),
+        ),
+    }
+}
+
+/// Parses a CLI `--config key=value` value using `serde_json::from_str` with fallback to
+/// [`cordis_include::coerce_env_scalar`].
+pub fn parse_cli_config_value(raw: &str) -> ConfigValue {
+    serde_json::from_str::<serde_json::Value>(raw)
+        .map(json_to_config_value)
+        .unwrap_or_else(|_| cordis_include::coerce_env_scalar(raw))
+}
+
+/// Rejects group/world-readable (`0o077`) secret key file permissions on Unix.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn validate_secret_key_permissions(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(path)
+            .map_err(|e| format!("inspect secret key {}: {e}", path.display()))?;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "refusing to load secret key {} with overly permissive mode {:04o} (must not be group/world-accessible; run `chmod 600`)",
+                path.display(),
+                mode
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }

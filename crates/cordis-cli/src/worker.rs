@@ -9,7 +9,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cordis_core::Context;
 use cordis_fs::{Fs, LocalFs, MountGuard, WatchFilter, WatchOptions, Watcher};
-use cordis_include::{ComponentMap, Include, IncludeConfig, PatchOptions};
+use cordis_include::{
+    ComponentMap, Include, IncludeConfig, PatchOptions, apply_patches, overlay_layers_to_patches,
+    parse_overlay_yaml, parse_yaml, resolve_overlay_paths,
+};
 use cordis_logger::{
     ConsoleExporter, ExporterConfig, FileExporter, FileExporterConfig, Logger, LoggerService,
     RotationPolicy,
@@ -25,7 +28,10 @@ use crate::builtin_registry::{
     EnvReloadRegistry, RegisteredWasmBridges, register_builtin_components_with_wasm_loader,
     register_wasm_rpc_bridges,
 };
-use crate::config::{EnvLoadOptions, SignalKind, WorkerConfig, load_wasm_manifest_file};
+use crate::config::{
+    EnvLoadOptions, SignalKind, WorkerConfig, json_to_config_value, load_wasm_manifest_file,
+    parse_cli_config_value,
+};
 use crate::env_loader::{load_cli_env_for_config_with_process_env, resolve_cli_env_files};
 use crate::integrity::load_trust_store_from_paths;
 use crate::ipc::{
@@ -167,29 +173,194 @@ pub fn resolve_watched_env_paths(
         .collect()
 }
 
-fn json_to_config_value(v: serde_json::Value) -> ConfigValue {
-    match v {
-        serde_json::Value::Null => ConfigValue::Null,
-        serde_json::Value::Bool(b) => ConfigValue::Bool(b),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                ConfigValue::Int(i)
-            } else if let Some(u) = n.as_u64() {
-                ConfigValue::Int(i64::try_from(u).unwrap_or(i64::MAX))
+const DECL_RESERVED_FIELDS: &[&str] = &[
+    "id", "name", "config", "disabled", "inject", "isolate", "when", "manifest",
+];
+
+fn has_exact_decl(items: &[ConfigValue], target: &str) -> bool {
+    items.iter().any(|item| {
+        item.spec_id() == Some(target)
+            || item
+                .group_members()
+                .is_some_and(|m| has_exact_decl(m, target))
+    })
+}
+
+fn find_decl_by_id_mut<'a>(
+    items: &'a mut [ConfigValue],
+    target: &str,
+) -> Option<&'a mut ConfigValue> {
+    let exact = has_exact_decl(items, target);
+    find_decl_by_id_mut_mode(items, target, exact)
+}
+
+fn find_decl_by_id_mut_mode<'a>(
+    items: &'a mut [ConfigValue],
+    target: &str,
+    exact: bool,
+) -> Option<&'a mut ConfigValue> {
+    for item in items {
+        let matched = item.spec_id().is_some_and(|id| {
+            if exact {
+                id == target
             } else {
-                ConfigValue::Float(n.as_f64().unwrap_or(0.0))
+                id.eq_ignore_ascii_case(target)
+            }
+        });
+        if matched {
+            return Some(item);
+        }
+        if let Some(found) = item
+            .group_members_mut()
+            .and_then(|m| find_decl_by_id_mut_mode(m, target, exact))
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn set_nested_config_field(root: &mut ConfigValue, segments: &[&str], value: ConfigValue) -> bool {
+    if segments.is_empty() {
+        return false;
+    }
+    let mut cur = root;
+    for (idx, seg) in segments.iter().enumerate() {
+        let Some(obj) = cur.as_object_mut() else {
+            return false;
+        };
+        let key = if obj.contains_key(seg) {
+            (*seg).to_owned()
+        } else {
+            obj.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(seg))
+                .map_or_else(|| (*seg).to_owned(), |(k, _)| k.clone())
+        };
+        if idx + 1 == segments.len() {
+            obj.insert(key, value);
+            return true;
+        }
+        if !obj.contains_key(&key) {
+            obj.insert(
+                key.clone(),
+                ConfigValue::Object(cordis_spec::ConfigObject::new()),
+            );
+        }
+        let Some(next) = obj.get_mut(&key) else {
+            return false;
+        };
+        cur = next;
+    }
+    false
+}
+
+fn build_cli_config_override_patches(config: &WorkerConfig, cfg_path: &Path) -> Vec<PatchOptions> {
+    if config.config_overrides.is_empty() {
+        return Vec::new();
+    }
+    let cs = cfg_path.to_string_lossy().into_owned();
+    let Ok(raw) = std::fs::read_to_string(cfg_path) else {
+        return Vec::new();
+    };
+    let doc = parse_yaml(&raw);
+    let ConfigValue::Array(mut items) = doc.value else {
+        return Vec::new();
+    };
+    if let Ok(ov_paths) = resolve_overlay_paths(&cs, config.mode.as_deref()) {
+        for ov_path in ov_paths.into_iter().flatten() {
+            if let Ok(ov_raw) = std::fs::read_to_string(&ov_path)
+                && let Ok(layer) = parse_overlay_yaml(&ov_path, &ov_raw)
+            {
+                let ov_patches = overlay_layers_to_patches(&items, &[layer.as_slice()]);
+                items = apply_patches(&items, &ov_patches).data;
             }
         }
-        serde_json::Value::String(s) => ConfigValue::String(s),
-        serde_json::Value::Array(xs) => {
-            ConfigValue::Array(xs.into_iter().map(json_to_config_value).collect())
-        }
-        serde_json::Value::Object(map) => ConfigValue::object(
-            map.into_iter()
-                .map(|(k, val)| (k, json_to_config_value(val)))
-                .collect::<Vec<_>>(),
-        ),
     }
+
+    let mut dirty: Vec<(String, String)> = Vec::new();
+    for (raw_key, raw_val) in &config.config_overrides {
+        let segs: Vec<&str> = raw_key
+            .split('.')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if segs.len() < 2 {
+            continue;
+        }
+        let decl = if let Ok(idx) = segs[0].parse::<usize>() {
+            items.get_mut(idx)
+        } else {
+            find_decl_by_id_mut(&mut items, segs[0])
+        };
+        let Some(decl) = decl else {
+            continue;
+        };
+        let Some(decl_id) = decl.spec_id().map(str::to_owned) else {
+            continue;
+        };
+        let first = segs[1];
+        if first.eq_ignore_ascii_case("id") {
+            continue;
+        }
+        let is_reserved_or_existing = DECL_RESERVED_FIELDS
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(first))
+            || decl
+                .as_object_ref()
+                .is_some_and(|o| o.iter().any(|(k, _)| k.eq_ignore_ascii_case(first)));
+        let parsed_val = parse_cli_config_value(raw_val);
+        let top_field = if !is_reserved_or_existing {
+            let mut path = Vec::with_capacity(segs.len());
+            path.push("config");
+            path.extend_from_slice(&segs[1..]);
+            if set_nested_config_field(decl, &path, parsed_val) {
+                Some("config".to_owned())
+            } else {
+                None
+            }
+        } else if set_nested_config_field(decl, &segs[1..], parsed_val) {
+            Some(
+                decl.as_object_ref()
+                    .and_then(|o| {
+                        o.iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(first))
+                            .map(|(k, _)| k.clone())
+                    })
+                    .unwrap_or_else(|| first.to_owned()),
+            )
+        } else {
+            None
+        };
+        if let Some(tf) = top_field
+            && !dirty.iter().any(|(id, f)| id == &decl_id && f == &tf)
+        {
+            dirty.push((decl_id, tf));
+        }
+    }
+
+    let mut patches: Vec<PatchOptions> = Vec::new();
+    for (decl_id, field) in dirty {
+        let Some(decl) = find_decl_by_id_mut(&mut items, &decl_id) else {
+            continue;
+        };
+        let Some(val) = decl.get(&field).cloned() else {
+            continue;
+        };
+        if let Some(existing) = patches
+            .iter_mut()
+            .find(|p| p.id.as_deref() == Some(decl_id.as_str()))
+        {
+            existing.set_override(field, val);
+        } else {
+            let mut patch = PatchOptions {
+                id: Some(decl_id),
+                ..Default::default()
+            };
+            patch.set_override(field, val);
+            patches.push(patch);
+        }
+    }
+    patches
 }
 
 fn build_cli_wasm_patches(
@@ -409,11 +580,19 @@ impl NativeRuntime {
             #[cfg(feature = "http")]
             Some(bridges.http_bridge.clone()),
         );
-        let patches = build_cli_wasm_patches(config, &base_dir, cfg_dir)?;
+        let mut patches = build_cli_wasm_patches(config, &base_dir, cfg_dir)?;
+        patches.extend(build_cli_config_override_patches(config, &cfg_path));
         let ienv: HashMap<String, String> = env_map
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
+        let env_prefix = config
+            .env
+            .env_prefix
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         let icfg = IncludeConfig {
             path: cfg_str.clone(),
             mode: config.mode.clone(),
@@ -421,6 +600,7 @@ impl NativeRuntime {
             patches,
             watch: config.watch,
             env: Some(Arc::new(ienv)),
+            env_prefix,
             ..Default::default()
         };
         let include = Include::start_with_wasm_loader(
