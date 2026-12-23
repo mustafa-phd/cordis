@@ -907,10 +907,6 @@ impl WasmRpcCallerContext {
     self.fs_root = r;
     self
   }
-  pub fn with_active_event_hops(mut self, h: u8) -> Self {
-    self.active_event_hops = Arc::new(AtomicU8::new(h));
-    self
-  }
   pub(crate) fn set_active_event_hops(&self, h: u8) {
     self.active_event_hops.store(h, Ordering::Release);
   }

@@ -10,7 +10,7 @@ use cordis_core::{Component, Context, CoreError, EffectOutput, ErrorEvent, Event
 use cordis_integrity::{Blake3Hash, Blake3Hasher, IntegrityError, IntegrityLedger, MlDsa65PublicKey, blake3_hash, constant_time_eq_32};
 pub use cordis_integrity::{sha256_bytes, sha256_hex};
 use cordis_spec::ConfigValue;
-use futures_util::future::join_all;
+use futures_util::future::{Either, join_all, select};
 use serde::{Serialize, de::DeserializeOwned};
 use std::any::Any;
 use std::borrow::Cow;
@@ -18,6 +18,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -101,6 +102,16 @@ async fn run_with_timeout<T, F: Future<Output = T>>(timeout: Option<Duration>, f
   match timeout {
     Some(dur) => tokio::time::timeout(dur, fut).await.map_err(|_| dur),
     None => Ok(fut.await),
+  }
+}
+
+async fn race_disposed<T, F: Future<Output = T>>(dispose_rx: &mut watch::Receiver<bool>, fut: F) -> Option<T> {
+  if *dispose_rx.borrow() {
+    return None;
+  }
+  match select(pin!(dispose_rx.wait_for(|&d| d)), pin!(fut)).await {
+    Either::Left(_) => None,
+    Either::Right((val, _)) => Some(val),
   }
 }
 
@@ -278,10 +289,12 @@ impl WasmPluginHandle {
       );
     }
     let timeout = self.pool.factory.limits.max_call_duration;
-    let _permit = match run_with_timeout(timeout, self.pool.permits.acquire()).await {
-      Ok(Ok(permit)) => permit,
-      Ok(Err(_)) => return Err(disposed()),
-      Err(dur) => return Err(timed_out(dur)),
+    let mut dispose_rx = self.pool.dispose_tx.subscribe();
+    let _permit = match race_disposed(&mut dispose_rx, run_with_timeout(timeout, self.pool.permits.acquire())).await {
+      None => return Err(disposed()),
+      Some(Ok(Ok(permit))) => permit,
+      Some(Ok(Err(_))) => return Err(disposed()),
+      Some(Err(dur)) => return Err(timed_out(dur)),
     };
     if self.pool.disposed.load(Ordering::Acquire) {
       return Err(disposed());
@@ -292,7 +305,10 @@ impl WasmPluginHandle {
     let maybe_idle = self.pool.lock_idle().pop();
     let mut live = match maybe_idle {
       Some(l) => l,
-      None => self.pool.factory.instantiate_and_apply().await?,
+      None => match race_disposed(&mut dispose_rx, self.pool.factory.instantiate_and_apply()).await {
+        Some(res) => res?,
+        None => return Err(disposed()),
+      },
     };
     let initial_fuel = live.limits.initial_fuel.unwrap_or(u64::MAX);
     if let Err(err) = live.store.set_fuel(initial_fuel) {
@@ -303,10 +319,14 @@ impl WasmPluginHandle {
     live.arm_epoch_deadline();
     live.store.data_mut().set_active_event_hops(hops);
     let started = Instant::now();
-    let call_outcome = run_with_timeout(timeout, with_active_plugin_fiber(fiber_id, f(&mut live))).await;
+    let call_outcome = race_disposed(&mut dispose_rx, run_with_timeout(timeout, with_active_plugin_fiber(fiber_id, f(&mut live)))).await;
     let result = match call_outcome {
-      Ok(res) => res,
-      Err(dur) => {
+      None => {
+        drop(live);
+        return Err(disposed());
+      }
+      Some(Ok(res)) => res,
+      Some(Err(dur)) => {
         if let Some(obs) = &self.pool.factory.observer {
           obs.record_invocation(0, u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
         }
@@ -369,10 +389,6 @@ impl WasmPluginHandle {
     self.call_event_with_hops(topic, payload, 0).await
   }
 
-  pub async fn call_event_typed<Req: Serialize + ?Sized>(&self, topic: &str, req: &Req) -> Result<(), WasmHostError> {
-    self.call_event(topic, encode_postcard(req)?).await
-  }
-
   async fn call_event_with_hops(&self, topic: &str, payload: &[u8], hops: u8) -> Result<(), WasmHostError> {
     self.check_payload_size(WasmLifecycleStage::Event, || Cow::Borrowed(topic), payload.len(), self.pool.factory.limits.max_payload_bytes)?;
     self.run_pooled_call(WasmLifecycleStage::Event, || Cow::Borrowed(topic), hops, async |live| live.bindings.cordis_plugin_guest().call_on_event(&mut live.store, topic, payload).await).await
@@ -409,9 +425,6 @@ pub struct WasmPluginHandleSlot {
 impl WasmPluginHandleSlot {
   pub fn new() -> Self {
     Self::default()
-  }
-  pub fn with_handle(h: WasmPluginHandle) -> Self {
-    Self { inner: Arc::new(RwLock::new(Some(h))) }
   }
   pub fn set(&self, h: WasmPluginHandle) {
     *write(&self.inner) = Some(h);
@@ -1126,6 +1139,7 @@ struct InstancePool {
   permits: Arc<Semaphore>,
   idle: Mutex<Vec<LivePluginInstance>>,
   disposed: AtomicBool,
+  dispose_tx: watch::Sender<bool>,
   resources: Arc<PluginResourceRegistry>,
   factory: InstanceFactory,
 }
@@ -1312,7 +1326,7 @@ impl WasmPluginLoader {
   }
   pub fn with_trusted_key(mut self, pk: MlDsa65PublicKey) -> Self {
     let mut s = (*self.trust_store).clone();
-    s.insert(pk);
+    let _ = s.insert(pk);
     self.trust_store = Arc::new(s);
     self
   }
@@ -1844,7 +1858,8 @@ impl WasmPluginLoader {
         let max_instances = limits.max_concurrent_instances.max(1);
         let mut idle = Vec::with_capacity(max_instances);
         idle.push(initial);
-        let pool = Arc::new(InstancePool { max_instances, permits: Arc::new(Semaphore::new(max_instances)), idle: Mutex::new(idle), disposed: AtomicBool::new(false), resources, factory });
+        let (dispose_tx, _dispose_rx) = watch::channel(false);
+        let pool = Arc::new(InstancePool { max_instances, permits: Arc::new(Semaphore::new(max_instances)), idle: Mutex::new(idle), disposed: AtomicBool::new(false), dispose_tx, resources, factory });
         let handle = WasmPluginHandle { plugin_name: Arc::clone(&plugin_name), pool: Arc::clone(&pool) };
         handle_slot.set(handle.clone());
         if let Some(obs) = &observer {
@@ -1913,6 +1928,9 @@ impl WasmPluginLoader {
           let (name, slot, ledger, pool) = (Arc::clone(&plugin_name), handle_slot.clone(), Arc::clone(&ledger), Arc::clone(&pool));
           Box::pin(async move {
             pool.disposed.store(true, Ordering::Release);
+            let _ = pool.dispose_tx.send(true);
+            pool.factory.aborted.store(true, Ordering::Release);
+            pool.factory.engine.increment_epoch();
             slot.clear();
             pool.resources.close();
             delivery_task.abort();

@@ -476,11 +476,8 @@ pub mod limits {
     pub const DEFAULT_MAX_PROVIDED_SERVICES: usize = 16;
     pub const DEFAULT_MAX_EVENT_HOPS: u8 = 8;
     pub const DEFAULT_MAX_ROUTES_PER_PLUGIN: usize = 64;
-    pub const DEFAULT_MAX_GLOBAL_ROUTES: usize = 1024;
     pub const DEFAULT_MAX_HEAD_HOOKS_PER_PLUGIN: usize = 64;
-    pub const DEFAULT_MAX_GLOBAL_HEAD_HOOKS: usize = 1024;
     pub const DEFAULT_MAX_ACTIVE_TIMERS: usize = 64;
-    pub const DEFAULT_MAX_GLOBAL_ACTIVE_TIMERS: usize = 1024;
     pub const DEFAULT_MIN_TIMER_INTERVAL_MS: u64 = 10;
     pub const DEFAULT_MAX_OUTBOUND_HTTP_TIMEOUT_MS: u64 = 60_000;
     pub const DEFAULT_MAX_OPEN_HTTP_STREAMS: usize = 16;

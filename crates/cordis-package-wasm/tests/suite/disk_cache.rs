@@ -175,7 +175,7 @@ async fn strict_trust_policy_rejects_unsigned_and_tampered_before_disk_cache() {
 
   let keypair = MlDsa65Keypair::generate().unwrap();
   let mut trust_store = WasmTrustStore::new();
-  trust_store.insert(keypair.public_key().clone());
+  trust_store.insert(keypair.public_key().clone()).unwrap();
 
   let envelope = WasmSignatureEnvelope::sign(keypair.secret_key(), &wasm_bytes, Some("strict-cached".to_owned())).unwrap();
 
