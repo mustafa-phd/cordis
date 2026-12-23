@@ -1881,3 +1881,153 @@ fn mime_type_lookup_case_insensitive_and_edge_cases() {
   assert_eq!(mime_type_for_path("/no_extension"), "application/octet-stream");
   assert_eq!(mime_type_for_path("/emoji.🦀"), "application/octet-stream");
 }
+
+#[tokio::test]
+async fn error_hooks_reset_pre_error_response_for_passive_and_active_handlers() {
+  // 1. Passive ServerErrorEvent logging hook must still produce default 500 fallback
+  // even when res was already finalized before entering handle_error.
+  {
+    let ctx = Context::new();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_hook = Arc::clone(&seen);
+    ctx
+      .events()
+      .on_cascade_async::<ServerErrorEvent, _>(
+        move |p, next| {
+          let seen_hook = Arc::clone(&seen_hook);
+          Box::pin(async move {
+            seen_hook.lock().unwrap().push(p.error.to_string());
+            next().await
+          })
+        },
+        Default::default(),
+      )
+      .unwrap();
+
+    let server = start_server(&ctx, ServerConfig::default()).await;
+
+    server
+      .group(&ctx, "")
+      .register_http_with_hooks(
+        "GET",
+        "/on-send-err",
+        Arc::new(|_, res, _| {
+          Box::pin(async move {
+            res.set_header("content-length", "2").set_header("content-encoding", "gzip").text("ok");
+            Ok(None)
+          })
+        }),
+        RouteOptions::new(),
+        cordis_server::RouteHooks::new().on_send(|_, _| Box::pin(async { Err(ServerError::internal("on-send-boom")) })),
+      )
+      .unwrap();
+
+    server
+      .group(&ctx, "")
+      .register_http_with_hooks(
+        "GET",
+        "/on-send-panic",
+        Arc::new(|_, res, _| {
+          Box::pin(async move {
+            res.text("ok");
+            Ok(None)
+          })
+        }),
+        RouteOptions::new(),
+        cordis_server::RouteHooks::new().on_send(|_, _| {
+          Box::pin(async {
+            panic!("on-send-panic-boom");
+          })
+        }),
+      )
+      .unwrap();
+
+    server
+      .get(
+        &ctx,
+        "/post-write-err",
+        Arc::new(|_, res, _| {
+          Box::pin(async move {
+            res.status(200).set_header("content-length", "15").text("already-written");
+            Err(ServerError::internal("post-write-boom"))
+          })
+        }),
+        RouteOptions::new(),
+      )
+      .unwrap();
+
+    for path in ["/on-send-err", "/on-send-panic", "/post-write-err"] {
+      let resp = send(&server, TestRequest::get(path)).await;
+      assert_eq!(resp.status(), 500, "expected 500 for {path}, got {}", resp.status());
+      assert_eq!(resp.headers().get("content-type").as_deref(), Some("application/json"));
+      assert!(resp.headers().get("content-encoding").is_none(), "stale content-encoding leaked on {path}");
+      let body = resp.text();
+      assert!(body.contains("INTERNAL_ERROR"), "missing INTERNAL_ERROR on {path}: {body}");
+      assert!(!body.contains("already-written"), "pre-error body leaked on {path}: {body}");
+    }
+
+    let logged = seen.lock().unwrap().clone();
+    assert_eq!(logged.len(), 3, "passive hook should observe all 3 errors: {logged:?}");
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  // 2. Active ServerErrorEvent hook can still write a custom status and body after pre-error writes.
+  {
+    let ctx = Context::new();
+    ctx
+      .events()
+      .on_cascade_async::<ServerErrorEvent, _>(
+        move |p, _next| {
+          Box::pin(async move {
+            assert!(!p.res.is_finalized(), "res should not be finalized on entering error hook");
+            p.res.status(503).text("custom-error-fallback");
+            Ok(Ok(()))
+          })
+        },
+        Default::default(),
+      )
+      .unwrap();
+
+    let server = start_server(&ctx, ServerConfig::default()).await;
+
+    server
+      .group(&ctx, "")
+      .register_http_with_hooks(
+        "GET",
+        "/on-send-err",
+        Arc::new(|_, res, _| {
+          Box::pin(async move {
+            res.set_header("content-type", "text/html").set_header("content-encoding", "gzip").text("<h1>ok</h1>");
+            Ok(None)
+          })
+        }),
+        RouteOptions::new(),
+        cordis_server::RouteHooks::new().on_send(|_, _| Box::pin(async { Err(ServerError::internal("on-send-boom")) })),
+      )
+      .unwrap();
+
+    server
+      .get(
+        &ctx,
+        "/post-write-err",
+        Arc::new(|_, res, _| {
+          Box::pin(async move {
+            res.status(200).text("already-written");
+            Err(ServerError::internal("post-write-boom"))
+          })
+        }),
+        RouteOptions::new(),
+      )
+      .unwrap();
+
+    for path in ["/on-send-err", "/post-write-err"] {
+      let resp = send(&server, TestRequest::get(path)).await;
+      assert_eq!(resp.status(), 503, "expected custom 503 for {path}");
+      assert_eq!(resp.headers().get("content-type").as_deref(), Some("text/plain; charset=utf-8"));
+      assert!(resp.headers().get("content-encoding").is_none());
+      assert_eq!(resp.text(), "custom-error-fallback");
+    }
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+}
