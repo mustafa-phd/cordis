@@ -33,35 +33,6 @@ pub mod wasm {
   pub type WasmHttpHandler = Arc<dyn Fn(HttpRequestEnvelope) -> BoxFuture<'static, Result<HttpResponseEnvelope, ServerError>> + Send + Sync + 'static>;
 }
 
-#[cfg(feature = "echo")]
-pub mod echo {
-  #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-  pub struct EchoConfig {}
-  impl EchoConfig {
-    pub fn new() -> Self {
-      Self {}
-    }
-  }
-  #[cfg(not(target_arch = "wasm32"))]
-  pub fn register(ctx: &cordis_core::Context, _: EchoConfig) -> Result<std::sync::Arc<crate::HttpRoute>, crate::ServerError> {
-    let srv = ctx.get_named::<crate::Server>("std:server").ok_or_else(|| crate::ServerError::internal("std:server not registered"))?;
-    srv.all(
-      ctx,
-      "/*path",
-      std::sync::Arc::new(|req, _, _| {
-        Box::pin(async move {
-          let mut r = crate::HttpResponseData::new(200, req.bytes().await?);
-          if let Some(ct) = req.header("content-type") {
-            r.headers.set("content-type", ct);
-          }
-          Ok(Some(r))
-        })
-      }),
-      crate::RouteOptions::new(),
-    )
-  }
-}
-
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tls {
   use crate::{ServerError, ServerTlsConfig};

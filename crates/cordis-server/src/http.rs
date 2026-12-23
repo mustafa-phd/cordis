@@ -23,7 +23,6 @@ use std::{
 };
 
 type Res<T> = Result<T, ServerError>;
-pub type JsonValue = serde_json::Value;
 pub type BoxByteStream = Pin<Box<dyn Stream<Item = Res<Bytes>> + Send>>;
 #[cfg(not(target_arch = "wasm32"))]
 pub type BoxNativeByteStream = Pin<Box<dyn Stream<Item = Res<ntex::util::Bytes>> + Send>>;
@@ -53,30 +52,8 @@ fn is_http_token(s: &str) -> bool {
   !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
-pub fn decode_percent_lenient(s: &str) -> String {
-  let bytes = s.as_bytes();
-  let Some(first) = memchr::memchr(b'%', bytes) else {
-    return s.to_owned();
-  };
-  let mut out = Vec::with_capacity(bytes.len());
-  out.extend_from_slice(&bytes[..first]);
-  let mut i = first;
-  while i < bytes.len() {
-    if bytes[i] == b'%'
-      && i + 2 < bytes.len()
-      && let (Some(hi), Some(lo)) = (cordis_core::hex_nibble(bytes[i + 1]), cordis_core::hex_nibble(bytes[i + 2]))
-    {
-      out.push((hi << 4) | lo);
-      i += 3;
-    } else {
-      out.push(bytes[i]);
-      i += 1;
-    }
-  }
-  match String::from_utf8(out) {
-    Ok(decoded) => decoded,
-    Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
-  }
+pub fn decode_percent_lenient(s: &str) -> Cow<'_, str> {
+  percent_encoding::percent_decode_str(s).decode_utf8_lossy()
 }
 
 pub(crate) fn is_valid_request_target(method: &str, target: &str) -> bool {
@@ -706,31 +683,6 @@ pub mod accept {
         Some((k, q))
       })
       .collect()
-  }
-  pub fn negotiate_accept<'a>(header: Option<&str>, types: &'a [&'a str]) -> Option<&'a str> {
-    let first = *types.first()?;
-    let Some(h) = header.map(str::trim).filter(|s| !s.is_empty()) else {
-      return Some(first);
-    };
-    let specs: Vec<_> = parse_items(h).into_iter().filter_map(|(m, q)| m.split_once('/').map(|(t, s)| (t.trim(), s.trim(), q))).collect();
-    let mut best: Option<(f32, u8, &'a str)> = None;
-    for &c in types {
-      let Some((ct, cs)) = c.split_once('/') else {
-        continue;
-      };
-      let m = specs
-        .iter()
-        .filter(|&&(t, s, _)| (t == "*" || t.eq_ignore_ascii_case(ct)) && (s == "*" || s.eq_ignore_ascii_case(cs)))
-        .map(|&(t, s, q)| (q, (u8::from(t != "*") << 1) | u8::from(s != "*")))
-        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.total_cmp(&b.0)));
-      if let Some((q, sp)) = m
-        && q > 0.0
-        && best.is_none_or(|b| q > b.0 || (q == b.0 && sp > b.1))
-      {
-        best = Some((q, sp, c));
-      }
-    }
-    best.map(|x| x.2)
   }
   pub fn negotiate_encodings<'a>(header: Option<&str>, encodings: &'a [&'a str]) -> Option<&'a str> {
     fn norm(s: &str) -> &str {
