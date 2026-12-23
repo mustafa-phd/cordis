@@ -247,6 +247,135 @@ impl<K, V> BucketMap<K, V> {
   }
 }
 
+#[inline]
+fn hash_u64<Q: Hash + ?Sized>(key: &Q) -> u64 {
+  let mut h = FastHasher::default();
+  key.hash(&mut h);
+  let mut x = h.finish();
+  x ^= x >> 33;
+  x = x.wrapping_mul(0xff51afd7ed558ccd);
+  x ^= x >> 33;
+  x
+}
+
+enum MapNode<K, V> {
+  Leaf(u64, Box<[(K, V)]>),
+  Branch(u16, Box<[Arc<MapNode<K, V>>]>),
+}
+
+impl<K: Eq + Clone, V: Clone> MapNode<K, V> {
+  fn insert_at(self: &Arc<Self>, shift: u32, hash: u64, key: K, value: V) -> Arc<Self> {
+    match self.as_ref() {
+      Self::Leaf(eh, entries) if *eh == hash || shift >= 64 => {
+        let mut next = entries.to_vec();
+        if let Some(pos) = next.iter().position(|(k, _)| *k == key) {
+          next[pos] = (key, value);
+        } else {
+          next.push((key, value));
+        }
+        Arc::new(Self::Leaf(*eh, next.into_boxed_slice()))
+      }
+      Self::Leaf(eh, _) => {
+        let old_nib = ((*eh >> shift) & 0xf) as u32;
+        let new_nib = ((hash >> shift) & 0xf) as u32;
+        if old_nib == new_nib {
+          Arc::new(Self::Branch(1u16 << old_nib, Box::new([self.insert_at(shift + 4, hash, key, value)])))
+        } else {
+          let leaf = Arc::new(Self::Leaf(hash, Box::new([(key, value)])));
+          let children = if old_nib < new_nib { [Arc::clone(self), leaf] } else { [leaf, Arc::clone(self)] };
+          Arc::new(Self::Branch((1u16 << old_nib) | (1u16 << new_nib), Box::new(children)))
+        }
+      }
+      Self::Branch(bitmap, children) => {
+        let bit = 1u16 << (((hash >> shift) & 0xf) as u32);
+        let idx = (*bitmap & (bit - 1)).count_ones() as usize;
+        if (*bitmap & bit) != 0 {
+          let mut next = children.to_vec();
+          next[idx] = children[idx].insert_at(shift + 4, hash, key, value);
+          Arc::new(Self::Branch(*bitmap, next.into_boxed_slice()))
+        } else {
+          let mut next = Vec::with_capacity(children.len() + 1);
+          next.extend_from_slice(&children[..idx]);
+          next.push(Arc::new(Self::Leaf(hash, Box::new([(key, value)]))));
+          next.extend_from_slice(&children[idx..]);
+          Arc::new(Self::Branch(*bitmap | bit, next.into_boxed_slice()))
+        }
+      }
+    }
+  }
+}
+
+struct PersistentMap<K, V>(Option<Arc<MapNode<K, V>>>);
+impl<K, V> Clone for PersistentMap<K, V> {
+  #[inline]
+  fn clone(&self) -> Self {
+    Self(self.0.clone())
+  }
+}
+impl<K, V> Default for PersistentMap<K, V> {
+  #[inline]
+  fn default() -> Self {
+    Self(None)
+  }
+}
+impl<K, V> PersistentMap<K, V> {
+  #[inline]
+  fn is_empty(&self) -> bool {
+    self.0.is_none()
+  }
+  #[inline]
+  fn get<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> Option<&V>
+  where
+    K: Borrow<Q>,
+  {
+    let mut node = self.0.as_deref()?;
+    let hash = hash_u64(key);
+    let mut shift = 0u32;
+    loop {
+      match node {
+        MapNode::Leaf(eh, entries) => {
+          return (*eh == hash || shift >= 64).then(|| entries.iter().find(|(k, _)| k.borrow() == key).map(|(_, v)| v)).flatten();
+        }
+        MapNode::Branch(bitmap, children) => {
+          let bit = 1u16 << (((hash >> shift) & 0xf) as u32);
+          if (*bitmap & bit) == 0 {
+            return None;
+          }
+          node = &children[(*bitmap & (bit - 1)).count_ones() as usize];
+          shift += 4;
+        }
+      }
+    }
+  }
+  fn insert_in_place(&mut self, key: K, value: V)
+  where
+    K: Hash + Eq + Clone,
+    V: Clone,
+  {
+    let hash = hash_u64(&key);
+    self.0 = Some(match &self.0 {
+      Some(root) => root.insert_at(0, hash, key, value),
+      None => Arc::new(MapNode::Leaf(hash, Box::new([(key, value)]))),
+    });
+  }
+}
+
+struct InterceptLink {
+  parent: Option<Arc<InterceptLink>>,
+  value: AnyArc,
+}
+impl Drop for InterceptLink {
+  fn drop(&mut self) {
+    let mut cur = self.parent.take();
+    while let Some(arc) = cur {
+      match Arc::try_unwrap(arc) {
+        Ok(mut node) => cur = node.parent.take(),
+        Err(_) => break,
+      }
+    }
+  }
+}
+
 fn catch_sync<T>(name: &str, f: impl FnOnce() -> Result<T, CoreError>) -> Result<T, CoreError> {
   std::panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|p| Err(CoreError::from_panic(p, name)))
 }
@@ -1772,9 +1901,9 @@ struct ContextInner {
   fiber: Fiber,
   generation: u64,
   scope: Scope,
-  isolate_named: Arc<FastHashMap<String, (RealmId, u64)>>,
-  intercept: Arc<FastHashMap<String, Vec<AnyArc>>>,
-  meta: Arc<FastHashMap<String, AnyArc>>,
+  isolate_named: PersistentMap<Cow<'static, str>, (RealmId, u64)>,
+  intercept: PersistentMap<Cow<'static, str>, Arc<InterceptLink>>,
+  meta: PersistentMap<Box<str>, AnyArc>,
 }
 
 #[derive(Clone)]
@@ -1807,15 +1936,7 @@ impl Context {
   }
   fn root_with_fiber(root: Arc<RootState>, fiber: Fiber) -> Self {
     Self {
-      inner: Arc::new(ContextInner {
-        root,
-        fiber,
-        generation: 1,
-        scope: Scope::root(),
-        isolate_named: Arc::new(FastHashMap::default()),
-        intercept: Arc::new(FastHashMap::default()),
-        meta: Arc::new(FastHashMap::default()),
-      }),
+      inner: Arc::new(ContextInner { root, fiber, generation: 1, scope: Scope::root(), isolate_named: PersistentMap::default(), intercept: PersistentMap::default(), meta: PersistentMap::default() }),
     }
   }
   fn map_inner(&self, f: impl FnOnce(&mut ContextInner)) -> Self {
@@ -1823,12 +1944,84 @@ impl Context {
     f(&mut i);
     Self { inner: Arc::new(i) }
   }
-  fn collect_intercepts_with_leading<M: Clone + Send + Sync + 'static>(&self, name: &str, leading: Option<M>) -> Vec<M> {
-    let mut out: Vec<M> = leading.into_iter().collect();
-    if let Some(stack) = self.inner.intercept.get(name) {
-      out.extend(stack.iter().filter_map(|item| item.downcast_ref::<M>().cloned()));
+  fn with_intercepts<M: Clone + Default + Send + Sync + 'static, R>(&self, name: &str, leading: Option<M>, f: impl FnOnce(&[M]) -> R) -> R {
+    const INLINE_CAP: usize = 16;
+    let Some(head) = self.inner.intercept.get(name) else {
+      return match leading {
+        Some(m) => f(std::slice::from_ref(&m)),
+        None => f(&[]),
+      };
+    };
+    let mut stack_refs: [Option<&M>; INLINE_CAP] = [None; INLINE_CAP];
+    let mut count = 0usize;
+    let mut spill: Vec<&M> = Vec::new();
+    let mut cur = Some(head.as_ref());
+    while let Some(node) = cur {
+      if let Some(m) = node.value.downcast_ref::<M>() {
+        if count < INLINE_CAP {
+          stack_refs[count] = Some(m);
+        } else {
+          if spill.is_empty() {
+            spill.reserve(INLINE_CAP + 8);
+            spill.extend(stack_refs.iter().flatten().copied());
+          }
+          spill.push(m);
+        }
+        count += 1;
+      }
+      cur = node.parent.as_deref();
     }
-    out
+    let has_leading = leading.is_some();
+    let total = count + usize::from(has_leading);
+    match total {
+      0 => f(&[]),
+      1 => match leading {
+        Some(m) => f(std::slice::from_ref(&m)),
+        None => f(std::slice::from_ref(stack_refs[0].unwrap())),
+      },
+      2..=4 => {
+        let mut lead = leading;
+        let buf: [M; 4] = std::array::from_fn(|idx| {
+          if idx >= total {
+            M::default()
+          } else if has_leading && idx == 0 {
+            lead.take().unwrap()
+          } else {
+            stack_refs[count - 1 - (idx - usize::from(has_leading))].unwrap().clone()
+          }
+        });
+        f(&buf[..total])
+      }
+      5..=INLINE_CAP => {
+        let mut lead = leading;
+        let buf: [M; INLINE_CAP] = std::array::from_fn(|idx| {
+          if idx >= total {
+            M::default()
+          } else if has_leading && idx == 0 {
+            lead.take().unwrap()
+          } else {
+            stack_refs[count - 1 - (idx - usize::from(has_leading))].unwrap().clone()
+          }
+        });
+        f(&buf[..total])
+      }
+      _ => {
+        let mut out = Vec::with_capacity(total);
+        if let Some(m) = leading {
+          out.push(m);
+        }
+        if spill.is_empty() {
+          for i in (0..count).rev() {
+            out.push(stack_refs[i].unwrap().clone());
+          }
+        } else {
+          for &m in spill.iter().rev() {
+            out.push(m.clone());
+          }
+        }
+        f(&out)
+      }
+    }
   }
   pub fn observe_runtime<F: Fn(&RuntimeObservation) + Send + Sync + 'static>(&self, observer: F) -> Result<Disposable, CoreError> {
     let (owner, observers, cb): (_, _, RuntimeObserverFn) = (self.use_site(), Arc::clone(&self.inner.root.observers), Arc::new(observer));
@@ -1845,17 +2038,26 @@ impl Context {
       Some("observe_runtime"),
     )
   }
+  fn isolate_cow(&self, name: Cow<'static, str>, realm: Option<RealmId>) -> Context {
+    self.map_inner(|i| {
+      i.isolate_named.insert_in_place(name, (realm.unwrap_or_default(), NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed)));
+    })
+  }
+  fn intercept_cow(&self, name: Cow<'static, str>, value: AnyArc) -> Context {
+    self.map_inner(|i| {
+      let parent = i.intercept.get(name.as_ref()).cloned();
+      i.intercept.insert_in_place(name, Arc::new(InterceptLink { parent, value }));
+    })
+  }
   pub fn isolate_named_batch<I: IntoIterator<Item = (N, Option<RealmId>)>, N: Into<String>>(&self, entries: I) -> Context {
     let mut it = entries.into_iter().peekable();
     if it.peek().is_none() {
       return self.clone();
     }
     self.map_inner(|i| {
-      let mut m = (*i.isolate_named).clone();
       for (n, r) in it {
-        m.insert(n.into(), (r.unwrap_or_default(), NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed)));
+        i.isolate_named.insert_in_place(Cow::Owned(n.into()), (r.unwrap_or_default(), NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed)));
       }
-      i.isolate_named = Arc::new(m);
     })
   }
   pub fn intercept_named_batch<I: IntoIterator<Item = (N, AnyArc)>, N: Into<String>>(&self, entries: I) -> Context {
@@ -1864,11 +2066,11 @@ impl Context {
       return self.clone();
     }
     self.map_inner(|i| {
-      let mut m = (*i.intercept).clone();
-      for (n, v) in it {
-        m.entry(n.into()).or_default().push(v);
+      for (n, value) in it {
+        let name: Cow<'static, str> = Cow::Owned(n.into());
+        let parent = i.intercept.get(name.as_ref()).cloned();
+        i.intercept.insert_in_place(name, Arc::new(InterceptLink { parent, value }));
       }
-      i.intercept = Arc::new(m);
     })
   }
   pub async fn tick(&self) {
@@ -1979,26 +2181,24 @@ impl Context {
   }
   pub fn extend_with<T: Any + Send + Sync + 'static>(&self, key: impl Into<String>, value: T) -> Context {
     self.map_inner(|i| {
-      let mut m = (*i.meta).clone();
-      m.insert(key.into(), Arc::new(value));
-      i.meta = Arc::new(m);
+      i.meta.insert_in_place(key.into().into_boxed_str(), Arc::new(value));
     })
   }
   pub fn isolate<S: Service>(&self, realm: Option<RealmId>) -> Context {
-    self.isolate_named(S::NAME, realm)
+    self.isolate_cow(Cow::Borrowed(S::NAME), realm)
   }
   pub fn isolate_named(&self, name: impl Into<String>, realm: Option<RealmId>) -> Context {
-    self.isolate_named_batch([(name.into(), realm)])
+    self.isolate_cow(Cow::Owned(name.into()), realm)
   }
   #[inline]
   pub fn realm_of(&self, name: &str) -> Option<RealmId> {
     Some(self.realm_id(name))
   }
   pub fn intercept<S: Service>(&self, metadata: S::Metadata) -> Context {
-    self.intercept_named(S::NAME, metadata)
+    self.intercept_cow(Cow::Borrowed(S::NAME), Arc::new(metadata))
   }
   pub fn intercept_named<M: Any + Send + Sync + 'static>(&self, name: impl Into<String>, metadata: M) -> Context {
-    self.intercept_named_batch([(name.into(), Arc::new(metadata) as AnyArc)])
+    self.intercept_cow(Cow::Owned(name.into()), Arc::new(metadata))
   }
   #[inline]
   pub fn service<S: Service>(&self) -> Result<Scoped<S>, AccessError> {
@@ -2196,7 +2396,7 @@ pub trait Service: Any + Send + Sync + 'static {
       let f = l.fiber?;
       (!f.has_provision_in_realm(Self::NAME, l.def_site.realm_id(Self::NAME))).then(|| f.inject_metadata::<Self::Metadata>(Self::NAME))?
     });
-    self.merge_intercept(&use_site.collect_intercepts_with_leading::<Self::Metadata>(Self::NAME, leading))
+    use_site.with_intercepts::<Self::Metadata, _>(Self::NAME, leading, |values| self.merge_intercept(values))
   }
   fn filter(&self, service_ctx: &Context, target: &Context) -> bool {
     service_ctx.realm_of(Self::NAME) == target.realm_of(Self::NAME)
