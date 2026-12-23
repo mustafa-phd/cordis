@@ -6,14 +6,15 @@ use crate::context::Context;
 use crate::effect::{Disposable, EffectEntry, EffectOutput};
 use crate::error::{AggregateError, CoreError};
 use crate::fast_hash::FastHashMap;
-use crate::lock::{lock, read, write};
+use crate::lock::lock;
+use arc_swap::ArcSwap;
 use futures_util::future::{BoxFuture, join_all};
 #[cfg(feature = "raw-events")]
 use serde::{Serialize, de::DeserializeOwned};
 use std::any::{Any, TypeId};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -244,6 +245,36 @@ impl HookEntry {
   }
 }
 
+struct BucketSnapshot {
+  entries: Arc<[Arc<HookEntry>]>,
+  typed: Option<ArcAny>,
+  mixed: bool,
+}
+
+impl BucketSnapshot {
+  #[inline]
+  fn len(&self) -> usize {
+    self.entries.len()
+  }
+
+  #[inline]
+  fn try_cached<F: Clone + Send + Sync + 'static>(&self) -> Option<TypedLookup<F>> {
+    if let Some(cached) = &self.typed {
+      if let Ok(snap) = Arc::clone(cached).downcast::<Vec<TypedSlot<F>>>() {
+        return Some(TypedLookup::Typed(snap));
+      }
+      return Some(TypedLookup::Fallback(Arc::clone(&self.entries)));
+    }
+    self.mixed.then(|| TypedLookup::Fallback(Arc::clone(&self.entries)))
+  }
+}
+
+#[derive(Clone, Default)]
+struct BusSnapshot {
+  by_type: FastHashMap<TypeId, Arc<BucketSnapshot>>,
+  by_name: FastHashMap<String, Arc<BucketSnapshot>>,
+}
+
 struct EventBucket {
   name: String,
   entries: Chain<Arc<HookEntry>>,
@@ -256,6 +287,11 @@ struct EventBucket {
 impl EventBucket {
   fn ensure_snapshot(&mut self) -> Arc<[Arc<HookEntry>]> {
     Arc::clone(self.snapshot.get_or_insert_with(|| self.entries.iter().map(|(_, e)| Arc::clone(e)).collect::<Vec<_>>().into()))
+  }
+
+  fn build_published(&mut self) -> Arc<BucketSnapshot> {
+    let entries = self.ensure_snapshot();
+    Arc::new(BucketSnapshot { entries, typed: self.typed.clone(), mixed: self.mixed })
   }
 
   fn try_cached<F: Clone + Send + Sync + 'static>(&self) -> Option<TypedLookup<F>> {
@@ -293,6 +329,7 @@ impl BusState {
 }
 
 #[cfg(feature = "raw-events")]
+#[derive(Clone)]
 struct CodecEntry {
   encode: RawEncodeFn,
   decode: RawDecodeFn,
@@ -300,18 +337,24 @@ struct CodecEntry {
 
 pub(crate) struct EventBus {
   total_hooks: AtomicUsize,
-  state: RwLock<BusState>,
+  snapshot: ArcSwap<BusSnapshot>,
+  state: Mutex<BusState>,
   #[cfg(feature = "raw-events")]
-  codecs: RwLock<FastHashMap<String, CodecEntry>>,
+  codecs: ArcSwap<FastHashMap<String, CodecEntry>>,
+  #[cfg(feature = "raw-events")]
+  codecs_write: Mutex<()>,
 }
 
 impl EventBus {
   pub(crate) fn new() -> Self {
     Self {
       total_hooks: AtomicUsize::new(0),
-      state: RwLock::new(BusState::default()),
+      snapshot: ArcSwap::from_pointee(BusSnapshot::default()),
+      state: Mutex::new(BusState::default()),
       #[cfg(feature = "raw-events")]
-      codecs: RwLock::new(FastHashMap::default()),
+      codecs: ArcSwap::from_pointee(FastHashMap::default()),
+      #[cfg(feature = "raw-events")]
+      codecs_write: Mutex::new(()),
     }
   }
 
@@ -320,8 +363,27 @@ impl EventBus {
     self.total_hooks.load(Ordering::Acquire) == 0
   }
 
+  fn publish_bucket_locked(&self, bucket: &mut EventBucket) {
+    let bsnap = bucket.build_published();
+    let mut next = (**self.snapshot.load()).clone();
+    next.by_name.insert(bucket.name.clone(), Arc::clone(&bsnap));
+    for &tid in &bucket.types {
+      next.by_type.insert(tid, Arc::clone(&bsnap));
+    }
+    self.snapshot.store(Arc::new(next));
+  }
+
+  fn unpublish_bucket_locked(&self, removed: EventBucket) {
+    let mut next = (**self.snapshot.load()).clone();
+    next.by_name.remove(&removed.name);
+    for tid in removed.types {
+      next.by_type.remove(&tid);
+    }
+    self.snapshot.store(Arc::new(next));
+  }
+
   fn insert(&self, tid: Option<TypeId>, name: &str, entry: Arc<HookEntry>, prepend: bool) -> (Key, Key) {
-    let mut state = write(&self.state);
+    let mut state = lock(&self.state);
     let bkey = tid.and_then(|t| state.by_type.get(&t).copied()).unwrap_or_else(|| {
       let k = state.by_name.get(name).copied().unwrap_or_else(|| {
         let k = state.buckets.push_back(EventBucket { name: name.to_owned(), entries: Chain::new(), snapshot: None, typed: None, mixed: false, types: Vec::new() });
@@ -339,27 +401,38 @@ impl EventBus {
     bucket.typed = None;
     bucket.mixed = false;
     let _ = entry.slot.set((bkey, ekey));
+    self.publish_bucket_locked(bucket);
     self.total_hooks.fetch_add(1, Ordering::Release);
     (bkey, ekey)
   }
 
   fn remove(&self, bkey: Key, ekey: Key) {
-    let mut state = write(&self.state);
+    let mut state = lock(&self.state);
+    let mut removed_entry = false;
     let empty = state.buckets.get_mut(bkey).is_some_and(|bucket| {
       if bucket.entries.remove(ekey).is_some() {
-        self.total_hooks.fetch_sub(1, Ordering::Release);
+        removed_entry = true;
         bucket.snapshot = None;
         bucket.typed = None;
         bucket.mixed = false;
       }
       bucket.entries.is_empty()
     });
-    if empty && let Some(removed) = state.buckets.remove(bkey) {
-      state.by_name.remove(&removed.name);
-      for tid in removed.types {
-        state.by_type.remove(&tid);
-      }
+    if !removed_entry {
+      return;
     }
+    if empty {
+      if let Some(removed) = state.buckets.remove(bkey) {
+        state.by_name.remove(&removed.name);
+        for &tid in &removed.types {
+          state.by_type.remove(&tid);
+        }
+        self.unpublish_bucket_locked(removed);
+      }
+    } else if let Some(bucket) = state.buckets.get_mut(bkey) {
+      self.publish_bucket_locked(bucket);
+    }
+    self.total_hooks.fetch_sub(1, Ordering::Release);
   }
 
   #[inline]
@@ -369,20 +442,22 @@ impl EventBus {
     }
     let tid = TypeId::of::<E>();
     {
-      let state = read(&self.state);
-      if let Some(&bkey) = state.by_type.get(&tid) {
-        if let Some(hit) = state.buckets.get(bkey).and_then(EventBucket::try_cached::<F>) {
+      let snap = self.snapshot.load();
+      if let Some(bucket) = snap.by_type.get(&tid) {
+        if let Some(hit) = bucket.try_cached::<F>() {
           return hit;
         }
-      } else if !state.by_name.contains_key(E::NAME) {
+      } else if !snap.by_name.contains_key(E::NAME) {
         return TypedLookup::Empty;
       }
     }
 
-    let mut state = write(&self.state);
+    let mut state = lock(&self.state);
+    let mut bound = false;
     let Some(bkey) = state.by_type.get(&tid).copied().or_else(|| {
       let k = *state.by_name.get(E::NAME)?;
       state.bind_type(tid, k);
+      bound = true;
       Some(k)
     }) else {
       return TypedLookup::Empty;
@@ -391,10 +466,17 @@ impl EventBus {
       return TypedLookup::Empty;
     };
     if let Some(hit) = bucket.try_cached::<F>() {
+      if bound {
+        self.publish_bucket_locked(bucket);
+      }
       return hit;
     }
     if bucket.typed.is_some() || bucket.mixed {
-      return TypedLookup::Fallback(bucket.ensure_snapshot());
+      let entries = bucket.ensure_snapshot();
+      if bound {
+        self.publish_bucket_locked(bucket);
+      }
+      return TypedLookup::Fallback(entries);
     }
 
     let mut slots = Vec::with_capacity(bucket.entries.len());
@@ -403,12 +485,15 @@ impl EventBus {
         Some(f) => slots.push((Arc::clone(entry), f.clone())),
         None => {
           bucket.mixed = entry.typed.is_none();
-          return TypedLookup::Fallback(bucket.ensure_snapshot());
+          let entries = bucket.ensure_snapshot();
+          self.publish_bucket_locked(bucket);
+          return TypedLookup::Fallback(entries);
         }
       }
     }
     let snap = Arc::new(slots);
     bucket.typed = Some(Arc::clone(&snap) as ArcAny);
+    self.publish_bucket_locked(bucket);
     TypedLookup::Typed(snap)
   }
 
@@ -417,16 +502,7 @@ impl EventBus {
     if self.is_empty() {
       return None;
     }
-    {
-      let state = read(&self.state);
-      let bkey = *state.by_name.get(name)?;
-      if let Some(snap) = state.buckets.get(bkey).and_then(|b| b.snapshot.as_ref()) {
-        return Some(Arc::clone(snap));
-      }
-    }
-    let mut state = write(&self.state);
-    let bkey = *state.by_name.get(name)?;
-    Some(state.buckets.get_mut(bkey)?.ensure_snapshot())
+    self.snapshot.load().by_name.get(name).map(|b| Arc::clone(&b.entries))
   }
 
   #[cfg(feature = "raw-events")]
@@ -439,8 +515,7 @@ impl EventBus {
     if self.is_empty() {
       return 0;
     }
-    let state = read(&self.state);
-    state.by_type.get(&TypeId::of::<E>()).and_then(|&k| state.buckets.get(k)).map_or(0, |b| b.entries.len())
+    self.snapshot.load().by_type.get(&TypeId::of::<E>()).map_or(0, |b| b.len())
   }
 
   #[cold]
@@ -455,7 +530,7 @@ impl EventBus {
       let res: Result<(), CoreError> = match &h.handler {
         Handler::Sync(f) => f(payload).map(|_| ()),
         #[cfg(feature = "raw-events")]
-        Handler::Raw(f) => match Self::cached(&mut enc, || read(&self.codecs).get(E::NAME).map(|c| (c.encode)(payload))) {
+        Handler::Raw(f) => match Self::cached(&mut enc, || self.codecs.load().get(E::NAME).map(|c| (c.encode)(payload))) {
           Some(r) => r.and_then(|b| f(b)),
           None => continue,
         },
@@ -499,7 +574,7 @@ impl EventBus {
       let res: Result<(), CoreError> = match &h.handler {
         Handler::Async(f) => f(Arc::clone(&payload) as ArcAny).await.map(|_| ()),
         #[cfg(feature = "raw-events")]
-        Handler::Raw(f) => match Self::cached(&mut enc, || read(&self.codecs).get(E::NAME).map(|c| (c.encode)(payload.as_ref()))) {
+        Handler::Raw(f) => match Self::cached(&mut enc, || self.codecs.load().get(E::NAME).map(|c| (c.encode)(payload.as_ref()))) {
           Some(r) => r.and_then(|b| f(b)),
           None => continue,
         },
@@ -545,7 +620,7 @@ impl EventBus {
           futs.push(Box::pin(async move { fut.await.map(|_| ()) }));
         }
         #[cfg(feature = "raw-events")]
-        Handler::Raw(f) => match Self::cached(&mut enc, || read(&self.codecs).get(E::NAME).map(|c| (c.encode)(payload.as_ref()))) {
+        Handler::Raw(f) => match Self::cached(&mut enc, || self.codecs.load().get(E::NAME).map(|c| (c.encode)(payload.as_ref()))) {
           Some(Ok(b)) => {
             let f = Arc::clone(f);
             futs.push(Box::pin(async move { f(b) }));
@@ -632,8 +707,7 @@ impl EventEmitter {
     if self.bus.is_empty() {
       return 0;
     }
-    let state = read(&self.bus.state);
-    state.by_name.get(name).and_then(|&k| state.buckets.get(k)).map_or(0, |b| b.entries.len())
+    self.bus.snapshot.load().by_name.get(name).map_or(0, |b| b.len())
   }
 
   #[inline]
@@ -812,7 +886,9 @@ impl EventEmitter {
   where
     E::Payload: Serialize + DeserializeOwned,
   {
-    write(&self.bus.codecs).insert(
+    let _guard = lock(&self.bus.codecs_write);
+    let mut next = (**self.bus.codecs.load()).clone();
+    next.insert(
       E::NAME.to_owned(),
       CodecEntry {
         encode: Arc::new(|p| {
@@ -822,6 +898,7 @@ impl EventEmitter {
         decode: Arc::new(|b| crate::codec::decode_postcard::<E::Payload>(b).map(|v| Arc::new(v) as ArcAny).map_err(|e| CoreError::custom(e.to_string()))),
       },
     );
+    self.bus.codecs.store(Arc::new(next));
   }
 
   #[cfg(feature = "raw-events")]
@@ -838,7 +915,7 @@ impl EventEmitter {
       }
       let res = match &h.handler {
         Handler::Raw(f) => f(Arc::clone(&payload)),
-        Handler::Sync(f) => match EventBus::cached(&mut dec, || read(&self.bus.codecs).get(name).map(|c| (c.decode)(&payload))) {
+        Handler::Sync(f) => match EventBus::cached(&mut dec, || self.bus.codecs.load().get(name).map(|c| (c.decode)(&payload))) {
           Some(r) => r.and_then(|v| f(v.as_ref()).map(|_| ())),
           None => continue,
         },

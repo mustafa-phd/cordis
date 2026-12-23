@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn apply_timeout_aborts_hung_executor_rolls_back_partial_effects_and_fails() {
   let root = Context::new();
   let partial_cleaned = Arc::new(AtomicBool::new(false));
@@ -41,7 +41,7 @@ async fn apply_timeout_aborts_hung_executor_rolls_back_partial_effects_and_fails
   assert!(partial_cleaned.load(Ordering::SeqCst), "partial effects registered before timeout must be rolled back");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn dispose_timeout_aborts_hung_disposer_cleans_siblings_and_fails_on_reload() {
   let root = Context::new();
   let sibling_cleaned = Arc::new(AtomicUsize::new(0));

@@ -614,6 +614,11 @@ impl ServiceRegistry {
     self.ctx.events()
   }
 
+  #[doc(hidden)]
+  pub fn interned_name_count(&self) -> usize {
+    read(&self.inner.interner.to_id).len()
+  }
+
   pub fn on_service<F: Fn(&ServiceChangePayload) -> Result<(), CoreError> + Send + Sync + 'static>(&self, listener: F) -> Result<Disposable, CoreError> {
     self.ctx.events().on::<ServiceEvent, _>(listener, EventOptions::default())
   }

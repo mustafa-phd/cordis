@@ -13,7 +13,7 @@ use crate::plugin::{Plugin, PluginError, PluginFiber};
 use crate::service::Service;
 use futures_util::future::BoxFuture;
 use std::any::{Any, TypeId};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 
@@ -52,7 +52,7 @@ struct InjectEntry {
 
 #[derive(Clone, Default)]
 pub struct Inject {
-  entries: HashMap<String, InjectEntry>,
+  entries: FastHashMap<String, InjectEntry>,
 }
 
 impl Inject {
@@ -440,8 +440,8 @@ impl ComponentRuntime {
 const DISPOSED_RETENTION_CAP: usize = 256;
 
 pub(crate) struct ComponentRegistryInner {
-  runtimes: RwLock<HashMap<u64, Arc<ComponentRuntime>>>,
-  aliases: RwLock<HashMap<u64, Component>>,
+  runtimes: RwLock<FastHashMap<u64, Arc<ComponentRuntime>>>,
+  aliases: RwLock<FastHashMap<u64, Component>>,
   disposed_nodes: RwLock<VecDeque<DependencyGraphNode>>,
   providers: RwLock<ProviderIndex>,
   events: Arc<EventBus>,
@@ -450,8 +450,8 @@ pub(crate) struct ComponentRegistryInner {
 impl ComponentRegistryInner {
   pub(crate) fn new() -> Self {
     Self {
-      runtimes: RwLock::new(HashMap::new()),
-      aliases: RwLock::new(HashMap::new()),
+      runtimes: RwLock::new(FastHashMap::default()),
+      aliases: RwLock::new(FastHashMap::default()),
       disposed_nodes: RwLock::new(VecDeque::new()),
       providers: RwLock::new(ProviderIndex::default()),
       events: Arc::new(EventBus::new()),
@@ -586,10 +586,10 @@ impl ComponentRegistryInner {
   pub(crate) fn snapshot_graph(&self, root_fiber: &Fiber) -> DependencyGraphSnapshot {
     let mut fibers = vec![root_fiber.clone()];
     fibers.extend(self.all_fibers().into_iter().filter(|f| f.state() != FiberState::Disposed));
-    let mut providers: HashMap<(String, RealmId), u64> = HashMap::new();
+    let mut providers: FastHashMap<String, FastHashMap<RealmId, u64>> = FastHashMap::default();
     for f in &fibers {
       for (svc, realm) in f.live_provisions() {
-        providers.insert((svc, realm), f.id());
+        providers.entry(svc).or_default().insert(realm, f.id());
       }
     }
     let mut nodes = Vec::with_capacity(fibers.len());
@@ -602,7 +602,7 @@ impl ComponentRegistryInner {
       for dep in inject.names() {
         let realm_id = ctx.realm_id(&dep);
         realms.insert(realm_id);
-        let to_fiber_id = providers.get(&(dep.clone(), realm_id)).copied();
+        let to_fiber_id = providers.get(dep.as_str()).and_then(|by_realm| by_realm.get(&realm_id)).copied();
         edges.push(DependencyGraphEdge { from_fiber_id: f.id(), to_fiber_id, optional: inject.is_optional(&dep), service: dep, realm_id, resolved: to_fiber_id.is_some() });
       }
       nodes.push(DependencyGraphNode {
