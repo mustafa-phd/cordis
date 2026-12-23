@@ -96,11 +96,10 @@ fn restricted_watch_enforces_resolve_watch_url_for_symlink_capable_non_file_prov
 async fn append_file_fails_closed_on_symlink_outside_policy() {
   use std::os::unix::fs::symlink;
 
-  let unique = format!("cordis-fs-append-policy-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
-  let raw_root = std::env::temp_dir().join(unique);
-  std::fs::create_dir_all(raw_root.join("allowed")).unwrap();
-  std::fs::create_dir_all(raw_root.join("secret")).unwrap();
-  let root = std::fs::canonicalize(&raw_root).unwrap();
+  let dir = crate::temp_dir::TempDir::new("append-policy");
+  let root = dir.path();
+  std::fs::create_dir_all(root.join("allowed")).unwrap();
+  std::fs::create_dir_all(root.join("secret")).unwrap();
   let allowed_dir = root.join("allowed");
   let secret_file = root.join("secret/marker.txt");
   std::fs::write(&secret_file, "secret").unwrap();
@@ -115,8 +114,6 @@ async fn append_file_fails_closed_on_symlink_outside_policy() {
   let err = scoped.append_file(escape_url, "pwned", WriteOptions::default()).await.unwrap_err();
   assert_eq!(err.code, FsErrorCode::InterceptDenied);
   assert_eq!(std::fs::read_to_string(&secret_file).unwrap(), "secret");
-
-  let _ = std::fs::remove_dir_all(&root);
 }
 
 #[tokio::test]

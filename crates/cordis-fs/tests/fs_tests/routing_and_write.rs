@@ -379,17 +379,15 @@ async fn memory_read_with_version_matches_stat_and_strips_bom() {
 async fn local_read_with_version_matches_stat_for_empty_small_and_large_files() {
   use cordis_fs::local::LocalFs;
 
-  let temp_dir = std::env::temp_dir().join(format!("cordis-fs-versioned-read-test-{}", std::process::id()));
-  let _ = std::fs::remove_dir_all(&temp_dir);
-  std::fs::create_dir_all(&temp_dir).unwrap();
+  let temp_dir = crate::temp_dir::TempDir::new("versioned-read-test");
 
   let fs = Fs::new();
   let local = Arc::new(LocalFs::new());
   let _guard = fs.mount("file:", local).unwrap();
 
-  let empty_url = Url::from_file_path(temp_dir.join("empty.yml")).unwrap();
-  let small_url = Url::from_file_path(temp_dir.join("small.yml")).unwrap();
-  let large_url = Url::from_file_path(temp_dir.join("large.yml")).unwrap();
+  let empty_url = Url::from_file_path(temp_dir.path().join("empty.yml")).unwrap();
+  let small_url = Url::from_file_path(temp_dir.path().join("small.yml")).unwrap();
+  let large_url = Url::from_file_path(temp_dir.path().join("large.yml")).unwrap();
 
   // 1. Empty file (ReadInit::Empty)
   fs.file(empty_url.clone()).unwrap().write("", WriteOptions::default()).await.unwrap();
@@ -413,8 +411,6 @@ async fn local_read_with_version_matches_stat_for_empty_small_and_large_files() 
   let large_read = fs.file(large_url.clone()).unwrap().text_with_version(None).await.unwrap();
   assert_eq!(large_read.text.len(), large_body.len());
   assert_eq!(large_read.version, large_stats.version);
-
-  let _ = std::fs::remove_dir_all(&temp_dir);
 }
 
 #[cfg(feature = "memory")]

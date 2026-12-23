@@ -122,17 +122,19 @@ async fn intercept_policy_enforces_set_permissions_on_memory() {
 }
 
 #[cfg(all(feature = "local", unix))]
+#[path = "common/temp_dir.rs"]
+mod temp_dir;
+
+#[cfg(all(feature = "local", unix))]
 #[tokio::test]
 async fn local_fs_set_permissions_and_symlink_policy_enforcement() {
   use cordis_fs::LocalFs;
   use std::os::unix::fs::symlink;
-  use std::time::UNIX_EPOCH;
 
-  let unique = format!("cordis-fs-metadata-ops-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
-  let raw_root = std::env::temp_dir().join(unique);
-  std::fs::create_dir_all(raw_root.join("allowed")).unwrap();
-  std::fs::create_dir_all(raw_root.join("secret")).unwrap();
-  let root = std::fs::canonicalize(&raw_root).unwrap();
+  let dir = temp_dir::TempDir::new("metadata-ops");
+  let root = dir.path();
+  std::fs::create_dir_all(root.join("allowed")).unwrap();
+  std::fs::create_dir_all(root.join("secret")).unwrap();
 
   let allowed_dir = root.join("allowed");
   let secret_dir = root.join("secret");
@@ -159,6 +161,4 @@ async fn local_fs_set_permissions_and_symlink_policy_enforcement() {
   let escape_url = allowed_url.join("escape.txt").unwrap();
   assert_eq!(scoped.set_permissions(escape_url, 0o777).await.unwrap_err().code, FsErrorCode::InterceptDenied);
   assert_eq!(std::fs::read_to_string(&secret_file).unwrap(), "classified");
-
-  let _ = std::fs::remove_dir_all(&root);
 }
