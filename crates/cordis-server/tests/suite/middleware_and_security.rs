@@ -6,10 +6,10 @@ use cordis_core::Context;
 #[cfg(feature = "tls")]
 use cordis_http::{HttpTlsConfig, build_rustls_client_config};
 #[cfg(feature = "tls")]
-use cordis_server::tls::build_ntex_tls_server_config;
-use cordis_server::{HttpError, HttpResponseData, RouteHooks, RouteOptions, ServerConfig, async_handler, async_middleware};
+use cordis_server::ServerTlsConfig;
 #[cfg(feature = "tls")]
-use cordis_server::{Server, ServerTlsConfig};
+use cordis_server::tls::build_ntex_tls_server_config;
+use cordis_server::{BodyLimit, FinalizedBody, Headers, HttpError, HttpResponseData, Request, RouteHooks, RouteOptions, Server, ServerConfig, async_handler, async_middleware};
 #[cfg(feature = "tls")]
 use ntex::SharedCfg;
 #[cfg(feature = "tls")]
@@ -1404,6 +1404,212 @@ async fn route_group_and_hooks_wrapping_middleware() {
   assert!(pub_res.headers().get("x-outer-tag").is_none());
   assert!(pub_res.headers().get("x-child-mw").is_none());
   assert!(pub_res.headers().get("x-on-send").is_none());
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn route_chain_indexed_dispatch_via_inject_covers_fast_paths_hooks_errors_and_fallback() {
+  use std::sync::Mutex;
+
+  let ctx = Context::new();
+  let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
+  let trace = Arc::new(Mutex::new(Vec::<String>::new()));
+
+  let inject_get = |srv: &Server, path: &str, hdrs: &[(&str, &str)]| {
+    let mut headers = Headers::new();
+    for (k, v) in hdrs {
+      headers.set(*k, *v);
+    }
+    let req = Request::new("GET", path, headers, None, BodyLimit::default());
+    let srv = srv.clone();
+    async move { srv.inject(req).await }
+  };
+  let body_text = |resp: &HttpResponseData| -> String {
+    match &resp.body {
+      FinalizedBody::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+      FinalizedBody::NativeBytes(b) => String::from_utf8_lossy(b).into_owned(),
+      FinalizedBody::Empty => String::new(),
+      other => panic!("unexpected body variant: {}", std::any::type_name_of_val(other)),
+    }
+  };
+
+  // 1. Middleware-only fast path (no pre_handler, no on_send) with stacked middlewares and repeated next() support.
+  let mut mw_group = server.group(&ctx, "/mw-only");
+  for idx in 0..4usize {
+    let t = Arc::clone(&trace);
+    mw_group = mw_group.wrap(move |req, res, next| {
+      let t = Arc::clone(&t);
+      async move {
+        t.lock().unwrap().push(format!("m{idx}:in"));
+        if idx == 1 && req.header("x-double-next").as_deref() == Some("1") {
+          let _ = next().await?;
+        }
+        let out = next().await?;
+        res.set_header(format!("x-m{idx}"), "1");
+        t.lock().unwrap().push(format!("m{idx}:out"));
+        Ok(out)
+      }
+    });
+  }
+  let t_leaf = Arc::clone(&trace);
+  mw_group
+    .get(
+      "/hit",
+      async_handler(move |_req, res| {
+        let t = Arc::clone(&t_leaf);
+        async move {
+          t.lock().unwrap().push("leaf".into());
+          res.text("mw-only-ok");
+          Ok(())
+        }
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+
+  let r1 = inject_get(&server, "/mw-only/hit", &[]).await;
+  assert_eq!(r1.status, 200);
+  assert_eq!(body_text(&r1), "mw-only-ok");
+  for idx in 0..4 {
+    assert_eq!(r1.headers.get(&format!("x-m{idx}")).as_deref(), Some("1"));
+  }
+  assert_eq!(*trace.lock().unwrap(), vec!["m0:in", "m1:in", "m2:in", "m3:in", "leaf", "m3:out", "m2:out", "m1:out", "m0:out"]);
+
+  // Repeated next() call re-enters downstream middlewares cleanly.
+  trace.lock().unwrap().clear();
+  let r1_dup = inject_get(&server, "/mw-only/hit", &[("x-double-next", "1")]).await;
+  assert_eq!(r1_dup.status, 200);
+  assert_eq!(trace.lock().unwrap().iter().filter(|s| s.as_str() == "leaf").count(), 2);
+
+  // 2. Full RouteChain with multiple pre_handlers, middlewares, on_send hooks, and fallback.
+  let t_p1 = Arc::clone(&trace);
+  let t_p2 = Arc::clone(&trace);
+  let t_m = Arc::clone(&trace);
+  let t_s1 = Arc::clone(&trace);
+  let t_s2 = Arc::clone(&trace);
+  let hooked = server
+    .group(&ctx, "/hooked")
+    .pre_handler(move |req, res| {
+      let t = Arc::clone(&t_p1);
+      Box::pin(async move {
+        t.lock().unwrap().push("pre1".into());
+        if req.header("x-pre-data").as_deref() == Some("1") {
+          return Ok(Some(HttpResponseData::text(403, "pre-data")));
+        }
+        if req.header("x-pre-final").as_deref() == Some("1") {
+          res.status(401).text("pre-final");
+          return Ok(None);
+        }
+        if req.header("x-pre-err").as_deref() == Some("1") {
+          return Err(HttpError::new(400, Some("pre-err")).into());
+        }
+        Ok(None)
+      })
+    })
+    .pre_handler(move |_req, _res| {
+      let t = Arc::clone(&t_p2);
+      Box::pin(async move {
+        t.lock().unwrap().push("pre2".into());
+        Ok(None)
+      })
+    })
+    .wrap(move |req, _res, next| {
+      let t = Arc::clone(&t_m);
+      async move {
+        t.lock().unwrap().push("mw".into());
+        if req.header("x-mw-err").as_deref() == Some("1") {
+          return Err(HttpError::new(502, Some("mw-err")).into());
+        }
+        next().await
+      }
+    })
+    .on_send(move |_req, res| {
+      let t = Arc::clone(&t_s1);
+      Box::pin(async move {
+        res.set_header("x-s1", "1");
+        t.lock().unwrap().push("send1".into());
+        Ok(())
+      })
+    })
+    .on_send(move |_req, res| {
+      let t = Arc::clone(&t_s2);
+      Box::pin(async move {
+        res.set_header("x-s2", "1");
+        t.lock().unwrap().push("send2".into());
+        Ok(())
+      })
+    });
+
+  let t_h = Arc::clone(&trace);
+  hooked
+    .get(
+      "/ok",
+      async_handler(move |_req, res| {
+        let t = Arc::clone(&t_h);
+        async move {
+          t.lock().unwrap().push("handler".into());
+          res.text("hooked-ok");
+          Ok(())
+        }
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+
+  let t_fb = Arc::clone(&trace);
+  hooked
+    .fallback(async_handler(move |_req, res| {
+      let t = Arc::clone(&t_fb);
+      async move {
+        t.lock().unwrap().push("fallback".into());
+        res.status(404).text("hooked-fb");
+        Ok(())
+      }
+    }))
+    .unwrap();
+
+  // Normal path runs all hooks in order.
+  trace.lock().unwrap().clear();
+  let ok = inject_get(&server, "/hooked/ok", &[]).await;
+  assert_eq!(ok.status, 200);
+  assert_eq!(body_text(&ok), "hooked-ok");
+  assert_eq!(ok.headers.get("x-s1").as_deref(), Some("1"));
+  assert_eq!(ok.headers.get("x-s2").as_deref(), Some("1"));
+  assert_eq!(*trace.lock().unwrap(), vec!["pre1", "pre2", "mw", "handler", "send1", "send2"]);
+
+  // pre_handler returning Some(data) skips pre2/mw/handler, still runs on_send.
+  trace.lock().unwrap().clear();
+  let pre_data = inject_get(&server, "/hooked/ok", &[("x-pre-data", "1")]).await;
+  assert_eq!(pre_data.status, 403);
+  assert_eq!(body_text(&pre_data), "pre-data");
+  assert_eq!(*trace.lock().unwrap(), vec!["pre1", "send1", "send2"]);
+
+  // pre_handler finalizing res skips pre2/mw/handler, still runs on_send.
+  trace.lock().unwrap().clear();
+  let pre_final = inject_get(&server, "/hooked/ok", &[("x-pre-final", "1")]).await;
+  assert_eq!(pre_final.status, 401);
+  assert_eq!(body_text(&pre_final), "pre-final");
+  assert_eq!(*trace.lock().unwrap(), vec!["pre1", "send1", "send2"]);
+
+  // pre_handler error skips remaining hooks including on_send.
+  trace.lock().unwrap().clear();
+  let pre_err = inject_get(&server, "/hooked/ok", &[("x-pre-err", "1")]).await;
+  assert_eq!(pre_err.status, 400);
+  assert_eq!(*trace.lock().unwrap(), vec!["pre1"]);
+
+  // middleware error skips handler and on_send.
+  trace.lock().unwrap().clear();
+  let mw_err = inject_get(&server, "/hooked/ok", &[("x-mw-err", "1")]).await;
+  assert_eq!(mw_err.status, 502);
+  assert_eq!(*trace.lock().unwrap(), vec!["pre1", "pre2", "mw"]);
+
+  // Group fallback inherits RouteChain hooks and middlewares.
+  trace.lock().unwrap().clear();
+  let fb = inject_get(&server, "/hooked/missing", &[]).await;
+  assert_eq!(fb.status, 404);
+  assert_eq!(body_text(&fb), "hooked-fb");
+  assert_eq!(*trace.lock().unwrap(), vec!["pre1", "pre2", "mw", "fallback", "send1", "send2"]);
 
   ctx.fiber().dispose().await.unwrap();
 }
