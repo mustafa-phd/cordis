@@ -4,12 +4,17 @@ use crate::wasm_bridges::{decode_rpc, encode_rpc};
 use cordis_core::Context;
 use cordis_core::lock::lock;
 use cordis_package_wasm::{
-  HttpRequestEnvelope, HttpResponseEnvelope, RegisterRouteRequest, RegisterRouteResponse, SERVICE_SERVER, UnregisterRouteRequest, UnregisterRouteResponse, WasmPluginHandleSlot, WasmRpcService,
+  HttpRequestEnvelope, HttpResponseEnvelope, HttpStreamChunkRequest, HttpStreamChunkResponse, HttpStreamRouteCloseRequest, HttpStreamRouteCloseResponse, HttpStreamRouteResponse, RegisterRouteRequest,
+  RegisterRouteResponse, SERVICE_SERVER, UnregisterRouteRequest, UnregisterRouteResponse, WasmPluginHandle, WasmPluginHandleSlot, WasmRpcService,
 };
-use cordis_server::{HttpMiddleware, HttpRoute, RouteOptions, Server, ServerError};
+use cordis_server::{BoxByteStream, HttpMiddleware, HttpRoute, RouteOptions, Server, ServerError};
+use futures_util::stream;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+const STREAM_CHUNK_ENVELOPE_OVERHEAD: usize = 16;
+const MAX_CONSECUTIVE_EMPTY_CHUNKS: usize = 8;
 
 #[derive(Clone)]
 pub struct WasmHttpBridge {
@@ -30,9 +35,79 @@ struct RouteRecord {
   method: String,
   path: String,
   event_name: String,
+  streaming: bool,
+  max_payload_bytes: usize,
   ctx: Option<Context>,
   handle_slot: Option<WasmPluginHandleSlot>,
   live_route: Option<Arc<HttpRoute>>,
+}
+
+struct InboundStreamState {
+  handle: WasmPluginHandle,
+  stream_id: u64,
+  pending_initial: Option<Vec<u8>>,
+  max_payload_bytes: usize,
+  eof: bool,
+}
+
+impl Drop for InboundStreamState {
+  fn drop(&mut self) {
+    if !self.eof
+      && let Ok(rt) = tokio::runtime::Handle::try_current()
+    {
+      let handle = self.handle.clone();
+      let stream_id = self.stream_id;
+      rt.spawn(async move {
+        let _ = handle.call_service_typed::<HttpStreamRouteCloseRequest, HttpStreamRouteCloseResponse>(SERVICE_SERVER, "stream_close", &HttpStreamRouteCloseRequest { stream_id }).await;
+      });
+    }
+  }
+}
+
+fn build_streaming_body(handle: WasmPluginHandle, stream_id: u64, initial_chunk: Vec<u8>, max_payload_bytes: usize) -> BoxByteStream {
+  let state = InboundStreamState { handle, stream_id, pending_initial: (!initial_chunk.is_empty()).then_some(initial_chunk), max_payload_bytes, eof: false };
+  Box::pin(stream::unfold(state, |mut st| async move {
+    if let Some(init) = st.pending_initial.take() {
+      return Some((Ok(init.into()), st));
+    }
+    if st.eof {
+      return None;
+    }
+    let chunk_budget = st.max_payload_bytes.saturating_sub(STREAM_CHUNK_ENVELOPE_OVERHEAD).max(1);
+    let mut empty_pulls = 0usize;
+    loop {
+      match st
+        .handle
+        .call_service_typed::<HttpStreamChunkRequest, HttpStreamChunkResponse>(SERVICE_SERVER, "stream_chunk", &HttpStreamChunkRequest { stream_id: st.stream_id, max_bytes: Some(chunk_budget) })
+        .await
+      {
+        Ok(resp) => {
+          if resp.chunk.len() > st.max_payload_bytes {
+            st.eof = true;
+            return Some((Err(ServerError::internal(format!("streaming response chunk ({} bytes) exceeds maximum allowed ({} bytes)", resp.chunk.len(), st.max_payload_bytes))), st));
+          }
+          if resp.eof {
+            st.eof = true;
+          }
+          if !resp.chunk.is_empty() {
+            return Some((Ok(resp.chunk.into()), st));
+          }
+          if st.eof {
+            return None;
+          }
+          empty_pulls += 1;
+          if empty_pulls >= MAX_CONSECUTIVE_EMPTY_CHUNKS {
+            st.eof = true;
+            return Some((Err(ServerError::internal("streaming route handler yielded too many consecutive empty chunks")), st));
+          }
+        }
+        Err(err) => {
+          st.eof = true;
+          return Some((Err(ServerError::internal(err.to_string())), st));
+        }
+      }
+    }
+  }))
 }
 
 #[derive(Default)]
@@ -57,6 +132,8 @@ impl ServerRouteRegistry {
       return Ok(None);
     };
     let event_name = rec.event_name.clone();
+    let streaming = rec.streaming;
+    let max_payload_bytes = rec.max_payload_bytes;
     let middleware: HttpMiddleware = Arc::new(move |req, res, _next| {
       let slot = slot.clone();
       let ev = event_name.clone();
@@ -73,16 +150,37 @@ impl ServerRouteRegistry {
         let params: BTreeMap<String, String> = req.params().named.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         let body = req.bytes().await.unwrap_or_default().to_vec();
         let envelope = HttpRequestEnvelope { method, url, path, query, headers, params, body };
-        match handle.call_service_typed::<HttpRequestEnvelope, HttpResponseEnvelope>(SERVICE_SERVER, &ev, &envelope).await {
-          Ok(resp) => {
-            res.status(resp.status);
-            for (k, v) in resp.headers {
-              res.set_header(k, v);
+        if streaming {
+          match handle.call_service_typed::<HttpRequestEnvelope, HttpStreamRouteResponse>(SERVICE_SERVER, &ev, &envelope).await {
+            Ok(resp) => {
+              if resp.initial_chunk.len() > max_payload_bytes {
+                return Err(ServerError::internal(format!("streaming response initial chunk ({} bytes) exceeds maximum allowed ({max_payload_bytes} bytes)", resp.initial_chunk.len())));
+              }
+              res.status(resp.status);
+              for (k, v) in resp.headers {
+                res.set_header(k, v);
+              }
+              if resp.eof {
+                res.bytes(resp.initial_chunk);
+              } else {
+                res.stream(build_streaming_body(handle, resp.stream_id, resp.initial_chunk, max_payload_bytes));
+              }
+              Ok(None)
             }
-            res.bytes(resp.body);
-            Ok(None)
+            Err(err) => Err(ServerError::internal(err.to_string())),
           }
-          Err(err) => Err(ServerError::internal(err.to_string())),
+        } else {
+          match handle.call_service_typed::<HttpRequestEnvelope, HttpResponseEnvelope>(SERVICE_SERVER, &ev, &envelope).await {
+            Ok(resp) => {
+              res.status(resp.status);
+              for (k, v) in resp.headers {
+                res.set_header(k, v);
+              }
+              res.bytes(resp.body);
+              Ok(None)
+            }
+            Err(err) => Err(ServerError::internal(err.to_string())),
+          }
         }
       })
     });
@@ -130,7 +228,8 @@ impl ServerRouteRegistry {
 
 pub fn server_rpc_service(registry: ServerRouteRegistry) -> WasmRpcService {
   WasmRpcService::new_sync_with_context(SERVICE_SERVER, move |caller, method, payload| match method {
-    "register_route" => {
+    "register_route" | "register_streaming_route" => {
+      let streaming = method == "register_streaming_route";
       let req: RegisterRouteRequest = decode_rpc(&payload)?;
       let mut g = lock(&registry.inner);
       let owned = g.routes.values().filter(|r| r.owner_id == caller.owner_id()).count();
@@ -143,6 +242,8 @@ pub fn server_rpc_service(registry: ServerRouteRegistry) -> WasmRpcService {
         method: req.method,
         path: req.path,
         event_name: req.event_name,
+        streaming,
+        max_payload_bytes: caller.max_payload_bytes(),
         ctx: caller.ctx().cloned(),
         handle_slot: caller.plugin_handle().cloned(),
         live_route: None,

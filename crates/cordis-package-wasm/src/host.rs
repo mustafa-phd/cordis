@@ -1,7 +1,8 @@
 use crate::abi::{WasmEventEnvelope, WasmLogLevel, WasmLogSink, is_reserved_service_name};
 use crate::error::WasmHostError;
 use crate::limits::{
-  DEFAULT_MAX_ACTIVE_TIMERS, DEFAULT_MAX_EVENT_HOPS, DEFAULT_MAX_HEAD_HOOKS_PER_PLUGIN, DEFAULT_MAX_PAYLOAD_BYTES, DEFAULT_MAX_ROUTES_PER_PLUGIN, DEFAULT_MIN_TIMER_INTERVAL_MS, WasmResourceLimits,
+  DEFAULT_MAX_ACTIVE_TIMERS, DEFAULT_MAX_EVENT_HOPS, DEFAULT_MAX_HEAD_HOOKS_PER_PLUGIN, DEFAULT_MAX_OPEN_HTTP_STREAMS, DEFAULT_MAX_OUTBOUND_HTTP_TIMEOUT_MS, DEFAULT_MAX_PAYLOAD_BYTES,
+  DEFAULT_MAX_ROUTES_PER_PLUGIN, DEFAULT_MIN_TIMER_INTERVAL_MS, WasmResourceLimits,
 };
 use crate::loader::{WasmPluginHandleSlot, WasmPluginObserver, active_plugin_fiber_depth, with_active_plugin_fiber};
 use crate::manifest::{WasmPluginManifest, WasmWasiPolicy};
@@ -844,6 +845,8 @@ pub struct WasmRpcCallerContext {
   max_head_hooks_per_plugin: usize,
   max_active_timers: usize,
   min_timer_interval_ms: u64,
+  max_outbound_http_timeout_ms: u64,
+  max_open_http_streams: usize,
 }
 
 impl WasmRpcCallerContext {
@@ -867,6 +870,8 @@ impl WasmRpcCallerContext {
       max_head_hooks_per_plugin: DEFAULT_MAX_HEAD_HOOKS_PER_PLUGIN,
       max_active_timers: DEFAULT_MAX_ACTIVE_TIMERS,
       min_timer_interval_ms: DEFAULT_MIN_TIMER_INTERVAL_MS,
+      max_outbound_http_timeout_ms: DEFAULT_MAX_OUTBOUND_HTTP_TIMEOUT_MS,
+      max_open_http_streams: DEFAULT_MAX_OPEN_HTTP_STREAMS,
     }
   }
 
@@ -884,6 +889,8 @@ impl WasmRpcCallerContext {
       max_head_hooks_per_plugin: limits.max_head_hooks_per_plugin,
       max_active_timers: limits.max_active_timers,
       min_timer_interval_ms: limits.min_timer_interval_ms,
+      max_outbound_http_timeout_ms: limits.max_outbound_http_timeout_ms,
+      max_open_http_streams: limits.max_open_http_streams,
       ..Self::host()
     }
   }
@@ -958,6 +965,12 @@ impl WasmRpcCallerContext {
   }
   pub fn min_timer_interval_ms(&self) -> u64 {
     self.min_timer_interval_ms
+  }
+  pub fn max_outbound_http_timeout_ms(&self) -> u64 {
+    self.max_outbound_http_timeout_ms
+  }
+  pub fn max_open_http_streams(&self) -> usize {
+    self.max_open_http_streams
   }
   pub fn plugin_name(&self) -> Option<&str> {
     self.plugin_name.as_deref()
@@ -1285,6 +1298,8 @@ impl WasmStoreState {
       max_head_hooks_per_plugin: limits.max_head_hooks_per_plugin,
       max_active_timers: limits.max_active_timers,
       min_timer_interval_ms: limits.min_timer_interval_ms,
+      max_outbound_http_timeout_ms: limits.max_outbound_http_timeout_ms,
+      max_open_http_streams: limits.max_open_http_streams,
     });
     let root_ctx = ctx.root();
     let wire = Wire::for_context(&root_ctx).ok();

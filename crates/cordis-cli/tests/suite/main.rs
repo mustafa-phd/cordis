@@ -52,6 +52,8 @@ mod staged_env_provenance_tests;
 mod supervisor_heartbeat_signal_tests;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod wasm_bridges_hardening_tests;
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+mod wasm_http_streaming_tests;
 #[cfg(feature = "runtime")]
 mod wasm_tests;
 #[cfg(all(feature = "runtime", feature = "builder", not(target_arch = "wasm32")))]
