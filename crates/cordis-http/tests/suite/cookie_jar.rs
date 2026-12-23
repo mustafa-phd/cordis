@@ -252,3 +252,197 @@ fn cookie_jar_concurrent_read_path_returns_consistent_headers() {
     j.join().unwrap();
   }
 }
+
+#[test]
+fn cookie_jar_rejects_public_suffix_and_malformed_domains_while_preserving_valid_hosts() {
+  let jar = CookieJar::new();
+
+  // Single-label and malformed Domain attributes must be rejected.
+  let evil_com = Url::parse("https://evil.com/").unwrap();
+  let victim_com = Url::parse("https://victim.com/").unwrap();
+  let example_url = Url::parse("https://sub.example/").unwrap();
+  let localhost_url = Url::parse("http://localhost:3000/app").unwrap();
+
+  for raw in [
+    "tld1=1; Domain=com; Path=/", "tld2=1; Domain=.com; Path=/", "tld3=1; Domain=.; Path=/", "tld4=1; Domain=..; Path=/", "empty_lbl=1; Domain=a..evil.com; Path=/", "ws=1; Domain=evil .com; Path=/",
+    "ctl=1; Domain=evil.com\r\n; Path=/", "nul=1; Domain=evil\0.com; Path=/",
+  ] {
+    jar.add_cookie_str(raw, &evil_com);
+  }
+  jar.add_cookie_str("single=1; Domain=.example; Path=/", &example_url);
+  jar.add_cookie_str("local_dom=1; Domain=localhost; Path=/", &localhost_url);
+  assert_eq!(jar.cookie_header_for_url(&victim_com), None);
+  assert!(jar.is_empty());
+
+  // Common multi-label public suffixes must be rejected when set via Domain=.
+  for suffix in
+    ["co.uk", "com.au", "org.uk", "gov.uk", "ac.uk", "co.jp", "ne.jp", "or.jp", "com.br", "com.cn", "co.nz", "github.io", "pages.dev", "vercel.app", "netlify.app", "herokuapp.com", "appspot.com"]
+  {
+    let attacker = Url::parse(&format!("https://evil.{suffix}/")).unwrap();
+    let victim = Url::parse(&format!("https://victim.{suffix}/")).unwrap();
+    jar.add_cookie_str(&format!("ps1=1; Domain={suffix}; Path=/"), &attacker);
+    jar.add_cookie_str(&format!("ps2=1; Domain=.{suffix}.; Path=/"), &attacker);
+    assert_eq!(jar.cookie_header_for_url(&victim), None, "public suffix {suffix} must be rejected");
+  }
+  assert!(jar.is_empty());
+
+  // Host-only cookies on localhost and valid registrable domains under public suffixes still work.
+  jar.add_cookie_str("local_sid=ok; Path=/", &localhost_url);
+  assert_eq!(jar.cookie_header_for_url(&localhost_url).as_deref(), Some("local_sid=ok"));
+
+  let uk_app = Url::parse("https://api.shop.co.uk/").unwrap();
+  let uk_sub = Url::parse("https://www.shop.co.uk/").unwrap();
+  jar.add_cookie_str("uk_sid=ok; Domain=.shop.co.uk; Path=/", &uk_app);
+  assert_eq!(jar.cookie_header_for_url(&uk_sub).as_deref(), Some("uk_sid=ok"));
+
+  let gh_site = Url::parse("https://sub.myorg.github.io/").unwrap();
+  let gh_root = Url::parse("https://myorg.github.io/").unwrap();
+  jar.add_cookie_str("gh_sid=ok; Domain=myorg.github.io; Path=/", &gh_site);
+  assert_eq!(jar.cookie_header_for_url(&gh_root).as_deref(), Some("gh_sid=ok"));
+}
+
+#[test]
+fn cookie_jar_rejects_control_bytes_and_invalid_tokens_but_accepts_quoted_and_jwt_values() {
+  let jar = CookieJar::new();
+  let url = Url::parse("https://attacker.test/").unwrap();
+
+  for bad in [
+    "probe_ctl=ok\r\nX-Injected: 1; Path=/", "ctl_lf=ok\n; Path=/", "ctl_cr=ok\r; Path=/", "ctl_nul=ok\0val; Path=/", "ctl_del=ok\x7fval; Path=/", "ctl_tab=ok\tval; Path=/",
+    "ctl_path=ok; Path=/app\r\n", "ctl_path_nul=ok; Path=/app\0", "bad name=1; Path=/", "bad\tname=1; Path=/", "bad\r\nname=1; Path=/", "\r\nleading=1; Path=/", "bad,name=1; Path=/",
+    "bad(name)=1; Path=/", "bad/name=1; Path=/", "bad\"name=1; Path=/", "=noname; Path=/",
+  ] {
+    jar.add_cookie_str(bad, &url);
+  }
+  assert_eq!(jar.cookie_header_for_url(&url), None);
+  assert!(jar.is_empty());
+
+  // Quoted values, base64, and JWT tokens must remain accepted.
+  let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+  jar.add_cookie_str("quoted=\"abc\"; Path=/", &url);
+  jar.add_cookie_str("b64=aGVsbG8+d29ybGQ/==; Path=/", &url);
+  jar.add_cookie_str(&format!("jwt={jwt}; Path=/"), &url);
+  assert_eq!(jar.cookie_header_for_url(&url).as_deref(), Some(format!("quoted=\"abc\"; b64=aGVsbG8+d29ybGQ/==; jwt={jwt}").as_str()));
+}
+
+#[test]
+fn cookie_jar_enforces_per_cookie_size_cap() {
+  let jar = CookieJar::new();
+  let url = Url::parse("https://flood.test/").unwrap();
+
+  // 64 KiB cookie rejected.
+  let big = format!("big={}; Path=/", "A".repeat(65_536));
+  jar.store_response_cookies(&url, &[big]);
+  assert_eq!(jar.len(), 0);
+
+  // 4,097 bytes (name + value) rejected.
+  let over = format!("k={}; Path=/", "B".repeat(4_096));
+  jar.store_response_cookies(&url, &[over]);
+  assert_eq!(jar.len(), 0);
+
+  // Exactly 4,096 bytes (name + value) accepted.
+  let exact_val = "C".repeat(4_095);
+  let exact = format!("k={exact_val}; Path=/");
+  jar.store_response_cookies(&url, &[exact]);
+  assert_eq!(jar.len(), 1);
+  assert_eq!(jar.cookie_header_for_url(&url).as_deref(), Some(format!("k={exact_val}").as_str()));
+}
+
+#[test]
+fn cookie_jar_enforces_per_domain_cap_with_expired_first_and_oldest_eviction() {
+  use std::time::{Duration, SystemTime};
+
+  let jar = CookieJar::new();
+  let url = Url::parse("https://cap.example.test/").unwrap();
+  let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+  // Fill domain to exact cap (50).
+  for i in 0..50 {
+    jar.store_response_cookies_at(&url, &[format!("c{i}=v{i}; Path=/")], t0);
+  }
+  assert_eq!(jar.raw_stored_count(), 50);
+
+  // In-place update at cap must NOT evict any cookie.
+  jar.store_response_cookies_at(&url, &["c0=updated; Path=/".to_owned()], t0);
+  assert_eq!(jar.raw_stored_count(), 50);
+  let hdr = jar.cookie_header_for_url_at(&url, t0).unwrap();
+  assert!(hdr.starts_with("c0=updated; c1=v1;"));
+
+  // Inserting 51st live cookie deterministically evicts oldest (c0).
+  jar.store_response_cookies_at(&url, &["c50=v50; Path=/".to_owned()], t0);
+  assert_eq!(jar.raw_stored_count(), 50);
+  let hdr = jar.cookie_header_for_url_at(&url, t0).unwrap();
+  assert!(!hdr.contains("c0="));
+  assert!(hdr.starts_with("c1=v1;"));
+  assert!(hdr.ends_with("; c50=v50"));
+
+  // Expired entries are pruned before evicting live entries when cap is reached.
+  jar.clear();
+  for i in 0..10 {
+    jar.store_response_cookies_at(&url, &[format!("exp{i}=1; Path=/; Max-Age=10")], t0);
+  }
+  for i in 0..40 {
+    jar.store_response_cookies_at(&url, &[format!("live{i}=1; Path=/; Max-Age=3600")], t0);
+  }
+  assert_eq!(jar.raw_stored_count(), 50);
+
+  let t1 = t0 + Duration::from_secs(20);
+  jar.store_response_cookies_at(&url, &["fresh=1; Path=/; Max-Age=3600".to_owned()], t1);
+  assert_eq!(jar.raw_stored_count(), 41, "10 expired cookies should be pruned, keeping all 40 live + 1 fresh");
+  let hdr = jar.cookie_header_for_url_at(&url, t1).unwrap();
+  assert!(hdr.contains("live0=1"));
+  assert!(hdr.contains("live39=1"));
+  assert!(hdr.contains("fresh=1"));
+  assert!(!hdr.contains("exp0="));
+}
+
+#[test]
+fn cookie_jar_enforces_global_cap_with_expired_first_and_oldest_eviction() {
+  use std::time::{Duration, SystemTime};
+
+  let jar = CookieJar::new();
+  let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+  // Fill jar to global cap (3,000) across 100 domains x 30 cookies each.
+  for d in 0..100 {
+    let url = Url::parse(&format!("https://d{d}.flood.test/")).unwrap();
+    let batch: Vec<String> = (0..30).map(|i| format!("k{i}=v{i}; Path=/")).collect();
+    jar.store_response_cookies_at(&url, &batch, t0);
+  }
+  assert_eq!(jar.raw_stored_count(), 3_000);
+
+  // Inserting 5 more cookies on a new domain evicts the 5 oldest cookies (d0 k0..k4).
+  let extra = Url::parse("https://overflow.flood.test/").unwrap();
+  let batch: Vec<String> = (0..5).map(|i| format!("n{i}=1; Path=/")).collect();
+  jar.store_response_cookies_at(&extra, &batch, t0);
+  assert_eq!(jar.raw_stored_count(), 3_000);
+
+  let d0 = Url::parse("https://d0.flood.test/").unwrap();
+  let d0_hdr = jar.cookie_header_for_url_at(&d0, t0).unwrap();
+  for i in 0..5 {
+    assert!(!d0_hdr.contains(&format!("k{i}=")), "oldest cookie k{i} should have been evicted");
+  }
+  assert!(d0_hdr.starts_with("k5=v5;"));
+  assert_eq!(jar.cookie_header_for_url_at(&extra, t0).as_deref(), Some("n0=1; n1=1; n2=1; n3=1; n4=1"));
+
+  // Expired cookies are pruned globally before evicting live cookies at global cap.
+  jar.clear();
+  for d in 0..4 {
+    let url = Url::parse(&format!("https://exp{d}.flood.test/")).unwrap();
+    let batch: Vec<String> = (0..25).map(|i| format!("e{i}=1; Path=/; Max-Age=10")).collect();
+    jar.store_response_cookies_at(&url, &batch, t0);
+  }
+  for d in 0..100 {
+    let url = Url::parse(&format!("https://live{d}.flood.test/")).unwrap();
+    let batch: Vec<String> = (0..29).map(|i| format!("l{i}=1; Path=/; Max-Age=3600")).collect();
+    jar.store_response_cookies_at(&url, &batch, t0);
+  }
+  assert_eq!(jar.raw_stored_count(), 3_000);
+
+  let t1 = t0 + Duration::from_secs(20);
+  let fresh = Url::parse("https://fresh.flood.test/").unwrap();
+  jar.store_response_cookies_at(&fresh, &["ok=1; Path=/; Max-Age=3600".to_owned()], t1);
+  assert_eq!(jar.raw_stored_count(), 2_901);
+  let live0 = Url::parse("https://live0.flood.test/").unwrap();
+  assert!(jar.cookie_header_for_url_at(&live0, t1).unwrap().starts_with("l0=1;"));
+  assert_eq!(jar.cookie_header_for_url_at(&fresh, t1).as_deref(), Some("ok=1"));
+}

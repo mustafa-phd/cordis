@@ -1034,12 +1034,16 @@ pub mod cookie {
     fn cookie_header_for_url(&self, url: &Url) -> Option<String>;
   }
 
+  const MAX_COOKIE_BYTES: usize = 4_096;
+  const MAX_COOKIES_PER_DOMAIN: usize = 50;
+  const MAX_COOKIES_TOTAL: usize = 3_000;
+
+  type CookieKey = (String, String);
+
   #[derive(Debug, Clone)]
   struct StoredCookie {
-    name: String,
     value: String,
     host_only: bool,
-    path: String,
     expires: Option<SystemTime>,
     secure: bool,
     created_seq: u64,
@@ -1047,8 +1051,83 @@ pub mod cookie {
 
   #[derive(Debug, Default)]
   struct JarInner {
-    buckets: HashMap<String, Vec<StoredCookie>>,
+    buckets: HashMap<String, HashMap<CookieKey, StoredCookie>>,
+    total: usize,
     next_seq: u64,
+  }
+
+  impl JarInner {
+    fn prune_expired_in_domain(&mut self, domain: &str, now: Option<SystemTime>) {
+      if now.is_none() {
+        return;
+      }
+      let empty = if let Some(bucket) = self.buckets.get_mut(domain) {
+        let before = bucket.len();
+        bucket.retain(|_, c| !is_expired(c, now));
+        self.total = self.total.saturating_sub(before - bucket.len());
+        bucket.is_empty()
+      } else {
+        false
+      };
+      if empty {
+        self.buckets.remove(domain);
+      }
+    }
+
+    fn prune_expired_all(&mut self, now: Option<SystemTime>) {
+      if now.is_none() {
+        return;
+      }
+      let mut removed = 0usize;
+      self.buckets.retain(|_, bucket| {
+        let before = bucket.len();
+        bucket.retain(|_, c| !is_expired(c, now));
+        removed += before - bucket.len();
+        !bucket.is_empty()
+      });
+      self.total = self.total.saturating_sub(removed);
+    }
+
+    fn evict_oldest_in_domain(&mut self, domain: &str) -> bool {
+      let Some(bucket) = self.buckets.get_mut(domain) else {
+        return false;
+      };
+      let Some(oldest_key) = bucket.iter().min_by_key(|(_, c)| c.created_seq).map(|(k, _)| k.clone()) else {
+        return false;
+      };
+      bucket.remove(&oldest_key);
+      self.total = self.total.saturating_sub(1);
+      if bucket.is_empty() {
+        self.buckets.remove(domain);
+      }
+      true
+    }
+
+    fn evict_oldest_global(&mut self) -> bool {
+      let mut oldest: Option<(u64, &str, &CookieKey)> = None;
+      for (domain, bucket) in &self.buckets {
+        for (key, cookie) in bucket {
+          if oldest.is_none_or(|(seq, _, _)| cookie.created_seq < seq) {
+            oldest = Some((cookie.created_seq, domain.as_str(), key));
+          }
+        }
+      }
+      let Some((_, domain, key)) = oldest else {
+        return false;
+      };
+      let (domain, key) = (domain.to_owned(), key.clone());
+      if let Some(bucket) = self.buckets.get_mut(&domain) {
+        if bucket.remove(&key).is_some() {
+          self.total = self.total.saturating_sub(1);
+        }
+        if bucket.is_empty() {
+          self.buckets.remove(&domain);
+        }
+        true
+      } else {
+        false
+      }
+    }
   }
 
   #[derive(Clone, Default)]
@@ -1058,7 +1137,7 @@ pub mod cookie {
 
   impl fmt::Debug for CookieJar {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-      let count: usize = self.inner.read().map_or(0, |g| g.buckets.values().map(Vec::len).sum());
+      let count = self.inner.read().map_or(0, |g| g.total);
       f.debug_struct("CookieJar").field("count", &count).finish()
     }
   }
@@ -1072,6 +1151,76 @@ pub mod cookie {
     {
       None
     }
+  }
+
+  fn trim_ows(s: &str) -> &str {
+    s.trim_matches([' ', '\t'])
+  }
+
+  fn is_valid_cookie_value(s: &str) -> bool {
+    s.bytes().all(|b| b >= 0x20 && b != 0x7f && b != b';')
+  }
+
+  fn is_valid_domain_attr(s: &str) -> bool {
+    s.bytes().all(|b| b > 0x20 && b != 0x7f)
+  }
+
+  fn is_public_suffix(domain: &str) -> bool {
+    matches!(
+      domain,
+      "co.uk"
+        | "org.uk"
+        | "gov.uk"
+        | "ac.uk"
+        | "me.uk"
+        | "net.uk"
+        | "com.au"
+        | "org.au"
+        | "net.au"
+        | "gov.au"
+        | "edu.au"
+        | "co.jp"
+        | "ne.jp"
+        | "or.jp"
+        | "ac.jp"
+        | "go.jp"
+        | "com.br"
+        | "org.br"
+        | "net.br"
+        | "gov.br"
+        | "com.cn"
+        | "org.cn"
+        | "net.cn"
+        | "gov.cn"
+        | "edu.cn"
+        | "co.nz"
+        | "org.nz"
+        | "net.nz"
+        | "govt.nz"
+        | "co.in"
+        | "co.kr"
+        | "co.za"
+        | "com.mx"
+        | "com.tw"
+        | "com.hk"
+        | "com.sg"
+        | "github.io"
+        | "gitlab.io"
+        | "pages.dev"
+        | "workers.dev"
+        | "vercel.app"
+        | "netlify.app"
+        | "herokuapp.com"
+        | "appspot.com"
+        | "web.app"
+        | "firebaseapp.com"
+        | "cloudfront.net"
+        | "amazonaws.com"
+        | "s3.amazonaws.com"
+        | "azurewebsites.net"
+        | "fly.dev"
+        | "onrender.com"
+    )
   }
 
   fn is_ip_host(host: &str) -> bool {
@@ -1146,17 +1295,18 @@ pub mod cookie {
     pub fn clear(&self) {
       if let Ok(mut guard) = self.inner.write() {
         guard.buckets.clear();
+        guard.total = 0;
       }
     }
 
     pub fn len(&self) -> usize {
       let now = current_time();
-      self.inner.read().map_or(0, |g| g.buckets.values().flat_map(|b| b.iter()).filter(|c| !is_expired(c, now)).count())
+      self.inner.read().map_or(0, |g| g.buckets.values().flat_map(HashMap::values).filter(|c| !is_expired(c, now)).count())
     }
 
     #[doc(hidden)]
     pub fn raw_stored_count(&self) -> usize {
-      self.inner.read().map_or(0, |g| g.buckets.values().map(Vec::len).sum())
+      self.inner.read().map_or(0, |g| g.total)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1172,36 +1322,46 @@ pub mod cookie {
         return;
       };
       for raw in set_cookie_headers {
-        let Some((domain, mut cookie, expired_now)) = parse_set_cookie(raw, url, now) else {
+        let Some((domain, key, mut cookie, expired_now)) = parse_set_cookie(raw, url, now) else {
           continue;
         };
         if expired_now {
-          if let Some(bucket) = guard.buckets.get_mut(&domain) {
-            if let Some(idx) = bucket.iter().position(|c| c.name == cookie.name && c.path == cookie.path)
-              && (!bucket[idx].secure || is_https)
+          let inner = &mut *guard;
+          if let Some(bucket) = inner.buckets.get_mut(&domain) {
+            if let Some(existing) = bucket.get(&key)
+              && (!existing.secure || is_https)
             {
-              bucket.swap_remove(idx);
+              bucket.remove(&key);
+              inner.total = inner.total.saturating_sub(1);
             }
             if bucket.is_empty() {
-              guard.buckets.remove(&domain);
+              inner.buckets.remove(&domain);
             }
           }
           continue;
         }
-        let inner = &mut *guard;
-        let next_seq = &mut inner.next_seq;
-        let bucket = inner.buckets.entry(domain).or_default();
-        if let Some(idx) = bucket.iter().position(|c| c.name == cookie.name && c.path == cookie.path) {
-          if bucket[idx].secure && !is_https {
+        if let Some(bucket) = guard.buckets.get_mut(&domain)
+          && let Some(existing) = bucket.get_mut(&key)
+        {
+          if existing.secure && !is_https {
             continue;
           }
-          cookie.created_seq = bucket[idx].created_seq;
-          bucket[idx] = cookie;
-        } else {
-          cookie.created_seq = *next_seq;
-          *next_seq = next_seq.wrapping_add(1);
-          bucket.push(cookie);
+          cookie.created_seq = existing.created_seq;
+          *existing = cookie;
+          continue;
         }
+        if guard.buckets.get(&domain).is_some_and(|b| b.len() >= MAX_COOKIES_PER_DOMAIN) {
+          guard.prune_expired_in_domain(&domain, now);
+          while guard.buckets.get(&domain).is_some_and(|b| b.len() >= MAX_COOKIES_PER_DOMAIN) && guard.evict_oldest_in_domain(&domain) {}
+        }
+        if guard.total >= MAX_COOKIES_TOTAL {
+          guard.prune_expired_all(now);
+          while guard.total >= MAX_COOKIES_TOTAL && guard.evict_oldest_global() {}
+        }
+        cookie.created_seq = guard.next_seq;
+        guard.next_seq = guard.next_seq.wrapping_add(1);
+        guard.buckets.entry(domain).or_default().insert(key, cookie);
+        guard.total += 1;
       }
     }
 
@@ -1214,32 +1374,32 @@ pub mod cookie {
       let mut saw_expired = false;
       let out = {
         let guard = self.inner.read().ok()?;
-        let mut matched: Vec<&StoredCookie> = Vec::new();
+        let mut matched: Vec<(&str, &str, &StoredCookie)> = Vec::new();
         visit_domain_candidates(&req_host, is_ip, |candidate, is_exact| {
           let Some(bucket) = guard.buckets.get(candidate) else {
             return;
           };
-          for c in bucket {
+          for ((path, name), c) in bucket {
             if is_expired(c, now) {
               saw_expired = true;
               continue;
             }
-            if (!is_exact && c.host_only) || (c.secure && !is_https) || !path_matches(req_path, &c.path) {
+            if (!is_exact && c.host_only) || (c.secure && !is_https) || !path_matches(req_path, path) {
               continue;
             }
-            matched.push(c);
+            matched.push((path.as_str(), name.as_str(), c));
           }
         });
         if matched.is_empty() {
           None
         } else {
-          matched.sort_by(|a, b| b.path.len().cmp(&a.path.len()).then_with(|| a.created_seq.cmp(&b.created_seq)));
+          matched.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.2.created_seq.cmp(&b.2.created_seq)));
           let mut out = String::new();
-          for (i, c) in matched.iter().enumerate() {
+          for (i, (_, name, c)) in matched.iter().enumerate() {
             if i > 0 {
               out.push_str("; ");
             }
-            out.push_str(&c.name);
+            out.push_str(name);
             out.push('=');
             out.push_str(&c.value);
           }
@@ -1249,15 +1409,7 @@ pub mod cookie {
 
       if saw_expired && let Ok(mut guard) = self.inner.write() {
         visit_domain_candidates(&req_host, is_ip, |candidate, _| {
-          let empty = if let Some(bucket) = guard.buckets.get_mut(candidate) {
-            bucket.retain(|c| !is_expired(c, now));
-            bucket.is_empty()
-          } else {
-            false
-          };
-          if empty {
-            guard.buckets.remove(candidate);
-          }
+          guard.prune_expired_in_domain(candidate, now);
         });
       }
 
@@ -1272,16 +1424,16 @@ pub mod cookie {
     }
   }
 
-  fn parse_set_cookie(raw: &str, url: &Url, now: Option<SystemTime>) -> Option<(String, StoredCookie, bool)> {
+  fn parse_set_cookie(raw: &str, url: &Url, now: Option<SystemTime>) -> Option<(String, CookieKey, StoredCookie, bool)> {
     let req_host = url.host_str()?.to_ascii_lowercase();
     let is_https = url.scheme().eq_ignore_ascii_case("https");
     let mut parts = raw.split(';');
     let (name_raw, val_raw) = parts.next()?.split_once('=')?;
-    let name = name_raw.trim();
-    if name.is_empty() {
+    let name = trim_ows(name_raw);
+    let value = trim_ows(val_raw);
+    if !super::is_valid_http_token(name) || !is_valid_cookie_value(value) || name.len().saturating_add(value.len()) > MAX_COOKIE_BYTES {
       return None;
     }
-    let value = val_raw.trim().to_owned();
 
     let mut attr_domain: Option<String> = None;
     let mut attr_path: Option<String> = None;
@@ -1290,17 +1442,26 @@ pub mod cookie {
     let mut secure = false;
 
     for attr in parts {
-      let attr = attr.trim();
+      let attr = trim_ows(attr);
       if attr.is_empty() {
         continue;
       }
-      let (k, v) = attr.split_once('=').map_or((attr, ""), |(k, v)| (k.trim(), v.trim()));
+      let (k, v) = attr.split_once('=').map_or((attr, ""), |(k, v)| (trim_ows(k), trim_ows(v)));
       if k.eq_ignore_ascii_case("domain") {
-        let norm = v.trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase();
-        if !norm.is_empty() {
+        if !is_valid_domain_attr(v) {
+          return None;
+        }
+        if !v.is_empty() {
+          let norm = v.trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase();
+          if norm.is_empty() {
+            return None;
+          }
           attr_domain = Some(norm);
         }
       } else if k.eq_ignore_ascii_case("path") {
+        if !is_valid_cookie_value(v) {
+          return None;
+        }
         if v.starts_with('/') {
           attr_path = Some(v.to_owned());
         }
@@ -1322,7 +1483,7 @@ pub mod cookie {
     }
 
     let (domain, host_only) = if let Some(d) = attr_domain {
-      if is_ip_host(&req_host) || is_ip_host(&d) || !d.contains('.') || d.split('.').any(str::is_empty) || !domain_matches(&req_host, &d) {
+      if is_ip_host(&req_host) || is_ip_host(&d) || !d.contains('.') || d.split('.').any(str::is_empty) || is_public_suffix(&d) || !domain_matches(&req_host, &d) {
         return None;
       }
       (d, false)
@@ -1343,7 +1504,7 @@ pub mod cookie {
       }
     };
 
-    Some((domain, StoredCookie { name: name.to_owned(), value, host_only, path, expires, secure, created_seq: 0 }, expired_now))
+    Some((domain, (path, name.to_owned()), StoredCookie { value: value.to_owned(), host_only, expires, secure, created_seq: 0 }, expired_now))
   }
 
   impl CookieStore for CookieJar {
