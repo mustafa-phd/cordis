@@ -1967,3 +1967,216 @@ async fn host_call_cap_and_fuel_charging_enforce_budgets_and_reset_across_pooled
 
   fiber.dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn host_call_fuel_enforces_unified_store_budget_and_timeout_accounting() {
+  use cordis_package_wasm::WasmTrapKind;
+  use std::time::Duration;
+
+  // Component guest supporting three methods in `on-call`:
+  // - "burn" ('b'): burns ~60_000 instruction fuel (7_500 iters * 8 instrs), then invokes `host.log` 3 times.
+  // - "once" ('o'): invokes `host.log` once (used to test host_call_fuel_cost > remaining store fuel).
+  // - "slow" ('s'): burns ~8_000 instruction fuel, then invokes `host.call("slow", "hang", b"")`.
+  let wat = r#"(component
+    (import "cordis:plugin/host@1.0.0" (instance $host
+      (type $level' (enum "trace" "debug" "info" "warn" "error"))
+      (export "level" (type $level (eq $level')))
+      (export "log" (func (param "level" $level) (param "message" string)))
+      (export "call" (func (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
+    ))
+    (core module $mem_mod
+      (memory (export "memory") 1)
+      (global $bump (mut i32) (i32.const 1024))
+      (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+        (local $p i32)
+        (local.set $p (global.get $bump))
+        (global.set $bump (i32.add (local.get $p) (local.get 3)))
+        (local.get $p))
+    )
+    (core instance $mem_inst (instantiate $mem_mod))
+    (alias core export $mem_inst "memory" (core memory $memory))
+    (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+    (alias export $host "log" (func $host_log))
+    (alias export $host "call" (func $host_call))
+    (core func $core_host_log (canon lower (func $host_log) (memory $memory) (realloc $realloc)))
+    (core func $core_host_call (canon lower (func $host_call) (memory $memory) (realloc $realloc)))
+    (core module $impl_mod
+      (import "env" "memory" (memory 1))
+      (import "env" "host_log" (func $host_log (param i32 i32 i32)))
+      (import "env" "host_call" (func $host_call (param i32 i32 i32 i32 i32 i32 i32)))
+      (data (i32.const 512) "msg")
+      (data (i32.const 520) "slow")
+      (data (i32.const 528) "hang")
+      (func (export "apply") (param i32 i32) (result i32)
+        (i32.store (i32.const 256) (i32.const 0))
+        (i32.const 256))
+      (func (export "on_event") (param i32 i32 i32 i32) (result i32)
+        (i32.store (i32.const 256) (i32.const 0))
+        (i32.const 256))
+      (func (export "on_call") (param $svc_ptr i32) (param $svc_len i32) (param $meth_ptr i32) (param $meth_len i32) (param $p_ptr i32) (param $p_len i32) (result i32)
+        (local $tag i32)
+        (local $i i32)
+        (local.set $tag (i32.load8_u (local.get $meth_ptr)))
+        (if (i32.eq (local.get $tag) (i32.const 98)) ;; 'b' -> burn ~60k instrs + 3 host logs
+          (then
+            (local.set $i (i32.const 0))
+            (loop $burn
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br_if $burn (i32.lt_u (local.get $i) (i32.const 7500))))
+            (local.set $i (i32.const 0))
+            (loop $logs
+              (call $host_log (i32.const 2) (i32.const 512) (i32.const 3))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br_if $logs (i32.lt_u (local.get $i) (i32.const 3))))
+            (i32.store (i32.const 256) (i32.const 0))
+            (i32.store (i32.const 260) (i32.const 0))
+            (i32.store (i32.const 264) (i32.const 0))
+            (return (i32.const 256))))
+        (if (i32.eq (local.get $tag) (i32.const 111)) ;; 'o' -> single host log
+          (then
+            (call $host_log (i32.const 2) (i32.const 512) (i32.const 3))
+            (i32.store (i32.const 256) (i32.const 0))
+            (i32.store (i32.const 260) (i32.const 0))
+            (i32.store (i32.const 264) (i32.const 0))
+            (return (i32.const 256))))
+        ;; 's' -> burn ~8k instrs + call slow RPC
+        (local.set $i (i32.const 0))
+        (loop $burn_slow
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $burn_slow (i32.lt_u (local.get $i) (i32.const 1000))))
+        (call $host_call (i32.const 520) (i32.const 4) (i32.const 528) (i32.const 4) (i32.const 0) (i32.const 0) (i32.const 256))
+        (i32.const 256))
+      (func (export "dispose"))
+    )
+    (core instance $impl_inst (instantiate $impl_mod
+      (with "env" (instance
+        (export "memory" (memory $memory))
+        (export "host_log" (func $core_host_log))
+        (export "host_call" (func $core_host_call))
+      ))
+    ))
+    (func $f_apply (param "config" (list u8)) (result (result (error string)))
+      (canon lift (core func $impl_inst "apply") (memory $memory) (realloc $realloc)))
+    (func $f_on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string)))
+      (canon lift (core func $impl_inst "on_event") (memory $memory) (realloc $realloc)))
+    (func $f_on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+      (canon lift (core func $impl_inst "on_call") (memory $memory) (realloc $realloc)))
+    (func $f_dispose (canon lift (core func $impl_inst "dispose")))
+    (instance $guest_inst
+      (export "apply" (func $f_apply))
+      (export "on-event" (func $f_on_event))
+      (export "on-call" (func $f_on_call))
+      (export "dispose" (func $f_dispose))
+    )
+    (export "cordis:plugin/guest@1.0.0" (instance $guest_inst))
+  )"#;
+  let wasm = wat::parse_str(wat).expect("unified-fuel WAT must parse");
+
+  // 1. Unified budget (~60% instruction fuel + ~60% host-call fuel = ~120% > 100%): must trap OutOfFuel.
+  {
+    let ctx = Context::new();
+    let log_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let log_count_cb = Arc::clone(&log_count);
+    let limits = WasmResourceLimits { initial_fuel: Some(100_000), host_call_fuel_cost: Some(20_000), epoch_deadline: None, epoch_tick_interval: None, ..WasmResourceLimits::default() };
+    let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_log_sink(Arc::new(move |_p, _l, _m| {
+      log_count_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
+    let observer = WasmPluginObserver::new();
+    let compiled = loader.compile_bytes_async("unified-fuel", wasm.clone()).await.unwrap();
+    let comp = loader.into_component_with_observer(compiled, Inject::default(), Some(observer.clone()));
+    let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+    let handle = observer.latest_handle().unwrap();
+
+    let err = handle.call_service("svc", "burn", Vec::new()).await.expect_err("60% instr + 60% host fuel must trap OutOfFuel");
+    assert_eq!(err.trap_kind(), Some(&WasmTrapKind::OutOfFuel { budget: Some(100_000) }), "expected OutOfFuel(100_000), got: {err}");
+    assert!(log_count.load(std::sync::atomic::Ordering::SeqCst) < 3, "trapping host call must not execute");
+    assert_eq!(observer.last_fuel_consumed(), 100_000, "exhausted budget must be recorded without double-accounting");
+
+    fiber.dispose().await.unwrap();
+  }
+
+  // 2. Host-call cost exceeding remaining store fuel must trap OutOfFuel without underflow.
+  {
+    let ctx = Context::new();
+    let log_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let log_count_cb = Arc::clone(&log_count);
+    let limits = WasmResourceLimits { initial_fuel: Some(100_000), host_call_fuel_cost: Some(250_000), epoch_deadline: None, epoch_tick_interval: None, ..WasmResourceLimits::default() };
+    let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_log_sink(Arc::new(move |_p, _l, _m| {
+      log_count_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
+    let observer = WasmPluginObserver::new();
+    let compiled = loader.compile_bytes_async("host-fuel-underflow", wasm.clone()).await.unwrap();
+    let comp = loader.into_component_with_observer(compiled, Inject::default(), Some(observer.clone()));
+    let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+    let handle = observer.latest_handle().unwrap();
+
+    let err = handle.call_service("svc", "once", Vec::new()).await.expect_err("host_call_fuel_cost > remaining fuel must trap OutOfFuel");
+    assert_eq!(err.trap_kind(), Some(&WasmTrapKind::OutOfFuel { budget: Some(100_000) }), "expected OutOfFuel(100_000), got: {err}");
+    assert_eq!(log_count.load(std::sync::atomic::Ordering::SeqCst), 0, "host call must not run when fuel is insufficient");
+    assert_eq!(observer.last_fuel_consumed(), 100_000);
+
+    fiber.dispose().await.unwrap();
+  }
+
+  // 3. Disabled fuel metering (`initial_fuel: None`): same workload succeeds and still reports consumed fuel.
+  {
+    let ctx = Context::new();
+    let log_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let log_count_cb = Arc::clone(&log_count);
+    let limits = WasmResourceLimits { initial_fuel: None, host_call_fuel_cost: Some(20_000), epoch_deadline: None, epoch_tick_interval: None, ..WasmResourceLimits::default() };
+    let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_log_sink(Arc::new(move |_p, _l, _m| {
+      log_count_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
+    let observer = WasmPluginObserver::new();
+    let compiled = loader.compile_bytes_async("unbounded-fuel", wasm.clone()).await.unwrap();
+    let comp = loader.into_component_with_observer(compiled, Inject::default(), Some(observer.clone()));
+    let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+    let handle = observer.latest_handle().unwrap();
+
+    handle.call_service("svc", "burn", Vec::new()).await.expect("unbounded fuel invocation must succeed");
+    assert_eq!(log_count.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert!(observer.last_fuel_consumed() >= 110_000, "expected combined instr + host fuel >= 110_000, got {}", observer.last_fuel_consumed());
+
+    fiber.dispose().await.unwrap();
+  }
+
+  // 4. Timeout path records actual consumed store fuel (instructions + host call) instead of 0.
+  {
+    let ctx = Context::new();
+    let _svc = ctx
+      .provide_named(
+        "slow",
+        Arc::new(WasmRpcService::new("slow", |_m, _p| {
+          Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            Ok(Vec::new())
+          })
+        })),
+      )
+      .unwrap();
+    let limits = WasmResourceLimits {
+      initial_fuel: Some(1_000_000),
+      host_call_fuel_cost: Some(20_000),
+      max_call_duration: Some(Duration::from_millis(80)),
+      epoch_deadline: None,
+      epoch_tick_interval: None,
+      ..WasmResourceLimits::default()
+    };
+    let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let observer = WasmPluginObserver::new();
+    let compiled = loader.compile_bytes_async("timeout-fuel", wasm).await.unwrap();
+    let comp = loader.into_component_with_observer(compiled, Inject::from_names(["slow"]), Some(observer.clone()));
+    let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+    let handle = observer.latest_handle().unwrap();
+
+    let err = handle.call_service("svc", "slow", Vec::new()).await.expect_err("slow RPC must time out");
+    assert!(matches!(err.trap_kind(), Some(WasmTrapKind::CallTimedOut { .. })), "expected CallTimedOut, got: {err}");
+    assert!(observer.last_fuel_consumed() >= 25_000, "timeout must record actual consumed store fuel (>= 25_000), got {}", observer.last_fuel_consumed());
+
+    fiber.dispose().await.unwrap();
+  }
+}

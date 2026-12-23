@@ -35,7 +35,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Semaphore, TryAcquireError, mpsc, watch};
 use url::Url;
 use wasmtime::component::{Component as WasmComponent, Linker};
-use wasmtime::{Cache, CacheConfig, Config, Engine, EngineWeak, InstanceAllocationStrategy, PoolingAllocationConfig, Store, StoreLimits, Trap, UpdateDeadline};
+use wasmtime::{Cache, CacheConfig, Config, Engine, EngineWeak, InstanceAllocationStrategy, PoolingAllocationConfig, Store, StoreContextMut, StoreLimits, Trap, UpdateDeadline};
 use wasmtime_wasi::cli::{IsTerminal, StdoutStream};
 use wasmtime_wasi::clocks::{HostMonotonicClock, HostWallClock};
 use wasmtime_wasi::p2::OutputStream;
@@ -1203,7 +1203,6 @@ pub struct WasmStoreState {
   service_cache: HashMap<String, Arc<WasmRpcService>>,
   service_cache_epoch: (u64, u64),
   host_calls_used: u32,
-  host_fuel_charged: u64,
   invocation_fuel_budget: Option<u64>,
 }
 
@@ -1281,7 +1280,6 @@ impl WasmStoreState {
       service_cache: HashMap::new(),
       resources,
       host_calls_used: 0,
-      host_fuel_charged: 0,
       invocation_fuel_budget: limits.effective_init_fuel(),
     }
   }
@@ -1296,32 +1294,7 @@ impl WasmStoreState {
 
   fn reset_host_call_budget(&mut self, fuel_budget: Option<u64>) {
     self.host_calls_used = 0;
-    self.host_fuel_charged = 0;
     self.invocation_fuel_budget = fuel_budget;
-  }
-
-  fn host_fuel_charged(&self) -> u64 {
-    self.host_fuel_charged
-  }
-
-  fn charge_host_call(&mut self, import_name: &str) -> Result<(), String> {
-    let next_calls = self.host_calls_used.saturating_add(1);
-    if let Some(max_calls) = self.caller_context.limits.max_host_calls
-      && next_calls > max_calls
-    {
-      return Err(format!("host call limit exceeded on `{import_name}`: max {max_calls} host calls per invocation"));
-    }
-    let fuel_cost = self.caller_context.limits.host_call_fuel_cost.unwrap_or(0);
-    let next_fuel = self.host_fuel_charged.saturating_add(fuel_cost);
-    if let Some(budget) = self.invocation_fuel_budget
-      && fuel_cost > 0
-      && next_fuel > budget
-    {
-      return Err(format!("host call fuel budget exceeded on `{import_name}`: charged {next_fuel} exceeds invocation fuel budget {budget}"));
-    }
-    self.host_calls_used = next_calls;
-    self.host_fuel_charged = next_fuel;
-    Ok(())
   }
 
   pub fn ctx(&self) -> &Context {
@@ -1437,13 +1410,7 @@ impl WasmStoreState {
     }
     Err(format!("service \"{service}\" is not registered"))
   }
-}
-
-impl bindings::cordis::plugin::host::Host for WasmStoreState {
-  async fn log(&mut self, level: bindings::cordis::plugin::host::Level, message: String) {
-    if self.charge_host_call("log").is_err() {
-      return;
-    }
+  fn host_log(&mut self, level: bindings::cordis::plugin::host::Level, message: String) {
     use bindings::cordis::plugin::host::Level as L;
     let mapped = match level {
       L::Trace => WasmLogLevel::Trace,
@@ -1459,20 +1426,13 @@ impl bindings::cordis::plugin::host::Host for WasmStoreState {
     }
   }
 
-  async fn subscribe(&mut self, topic: String) -> Result<(), String> {
-    self.charge_host_call("subscribe")?;
+  fn host_subscribe(&mut self, topic: String) -> Result<(), String> {
     self.check_ident_len("event topic", &topic)?;
     self.caller_context.check_event_capability(&topic)?;
     self.resources.subscribe(self.slot_id, &self.root_ctx, topic, self.event_tx.clone(), self.observer.clone())
   }
 
-  async fn emit(&mut self, topic: String, payload: Vec<u8>) -> Result<u32, String> {
-    if let Err(err) = self.charge_host_call("emit") {
-      if let Some(sink) = &self.log_sink {
-        sink(self.plugin_name(), WasmLogLevel::Warn, &err);
-      }
-      return Err(err);
-    }
+  fn host_emit(&mut self, topic: String, payload: Vec<u8>) -> Result<u32, String> {
     let check = self
       .check_ident_len("event topic", &topic)
       .and_then(|()| self.caller_context.check_event_capability(&topic))
@@ -1501,8 +1461,7 @@ impl bindings::cordis::plugin::host::Host for WasmStoreState {
     })
   }
 
-  async fn provide(&mut self, service: String) -> Result<(), String> {
-    self.charge_host_call("provide")?;
+  fn host_provide(&mut self, service: String) -> Result<(), String> {
     self.check_ident_len("service name", &service)?;
     if service.trim().is_empty() {
       return Err("service name cannot be empty".into());
@@ -1526,8 +1485,7 @@ impl bindings::cordis::plugin::host::Host for WasmStoreState {
     self.resources.provide(&self.ctx, service, rpc)
   }
 
-  async fn call(&mut self, service: String, method: String, payload: Vec<u8>) -> Result<Vec<u8>, String> {
-    self.charge_host_call("call")?;
+  async fn host_call(&mut self, service: String, method: String, payload: Vec<u8>) -> Result<Vec<u8>, String> {
     self.check_ident_len("service name", &service)?;
     self.check_ident_len("rpc method name", &method)?;
     self.check_service_capability(&service)?;
@@ -1552,6 +1510,73 @@ impl bindings::cordis::plugin::host::Host for WasmStoreState {
     self.check_payload_size(response.len())?;
     Ok(response)
   }
+}
+
+fn charge_host_call(store: &mut StoreContextMut<'_, WasmStoreState>, import_name: &str) -> wasmtime::Result<Result<(), String>> {
+  let next_calls = store.data().host_calls_used.saturating_add(1);
+  if let Some(max_calls) = store.data().caller_context.limits.max_host_calls
+    && next_calls > max_calls
+  {
+    return Ok(Err(format!("host call limit exceeded on `{import_name}`: max {max_calls} host calls per invocation")));
+  }
+  let fuel_cost = store.data().caller_context.limits.host_call_fuel_cost.unwrap_or(0);
+  if fuel_cost > 0
+    && let Ok(remaining) = store.get_fuel()
+  {
+    if store.data().invocation_fuel_budget.is_some() {
+      if remaining < fuel_cost {
+        let _ = store.set_fuel(0);
+        return Err(wasmtime::Error::from(Trap::OutOfFuel));
+      }
+      store.set_fuel(remaining - fuel_cost)?;
+    } else {
+      let _ = store.set_fuel(remaining.saturating_sub(fuel_cost));
+    }
+  }
+  store.data_mut().host_calls_used = next_calls;
+  Ok(Ok(()))
+}
+
+fn add_host_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Result<()> {
+  let mut inst = linker.instance("cordis:plugin/host@1.0.0")?;
+  inst.func_wrap("log", |mut store, (level, message): (bindings::cordis::plugin::host::Level, String)| {
+    if charge_host_call(&mut store, "log")?.is_err() {
+      return Ok(());
+    }
+    store.data_mut().host_log(level, message);
+    Ok(())
+  })?;
+  inst.func_wrap("subscribe", |mut store, (topic,): (String,)| {
+    if let Err(err) = charge_host_call(&mut store, "subscribe")? {
+      return Ok((Err(err),));
+    }
+    Ok((store.data_mut().host_subscribe(topic),))
+  })?;
+  inst.func_wrap("emit", |mut store, (topic, payload): (String, Vec<u8>)| {
+    if let Err(err) = charge_host_call(&mut store, "emit")? {
+      let state = store.data();
+      if let Some(sink) = &state.log_sink {
+        sink(state.plugin_name(), WasmLogLevel::Warn, &err);
+      }
+      return Ok((Err(err),));
+    }
+    Ok((store.data_mut().host_emit(topic, payload),))
+  })?;
+  inst.func_wrap("provide", |mut store, (service,): (String,)| {
+    if let Err(err) = charge_host_call(&mut store, "provide")? {
+      return Ok((Err(err),));
+    }
+    Ok((store.data_mut().host_provide(service),))
+  })?;
+  inst.func_wrap_async("call", |mut store, (service, method, payload): (String, String, Vec<u8>)| {
+    Box::new(async move {
+      if let Err(err) = charge_host_call(&mut store, "call")? {
+        return Ok((Err(err),));
+      }
+      Ok((store.data_mut().host_call(service, method, payload).await,))
+    })
+  })?;
+  Ok(())
 }
 
 pub type WasmEventDropHook = Arc<dyn Fn(&str) + Send + Sync + 'static>;
@@ -1880,13 +1905,16 @@ impl WasmPluginHandle {
       Some(Ok(res)) => res,
       Some(Err(dur)) => {
         if let (Some(obs), Some(started)) = (&self.pool.factory.observer, started) {
-          obs.record_invocation(0, u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
+          let consumed = match live.store.get_fuel() {
+            Ok(rem) => initial_fuel.saturating_sub(rem),
+            Err(_) => live.limits.initial_fuel.unwrap_or(0),
+          };
+          obs.record_invocation(consumed, u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
         }
         drop(live);
         return Err(timed_out(dur));
       }
     };
-    reconcile_host_fuel(&mut live.store);
     if let (Some(obs), Some(started)) = (&self.pool.factory.observer, started) {
       let rem = live.store.get_fuel().unwrap_or(initial_fuel);
       obs.record_invocation(initial_fuel.saturating_sub(rem), u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
@@ -2033,15 +2061,6 @@ pub struct WasmLoaderMetricsSnapshot {
   pub disk_cache_misses: usize,
   pub ledger_len: usize,
   pub allocator: Option<WasmAllocatorMetricsSnapshot>,
-}
-
-fn reconcile_host_fuel(store: &mut Store<WasmStoreState>) {
-  let host_fuel = store.data().host_fuel_charged();
-  if host_fuel > 0
-    && let Ok(rem) = store.get_fuel()
-  {
-    let _ = store.set_fuel(rem.saturating_sub(host_fuel));
-  }
 }
 
 #[derive(Clone, Default)]
@@ -2603,7 +2622,7 @@ fn build_engine_components(limits: &WasmResourceLimits, log_sink: Option<&WasmLo
   let engine = Engine::new(&cfg)?;
   let mut linker = Linker::<WasmStoreState>::new(&engine);
   add_selective_wasi_to_linker_async(&mut linker)?;
-  bindings::Plugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
+  add_host_to_linker(&mut linker)?;
   let tick_epoch = Arc::new(AtomicU64::new(0));
   if let Some(interval) = limits.epoch_tick_interval {
     register_epoch_ticker(&engine, Arc::clone(&tick_epoch), interval);
@@ -2739,7 +2758,6 @@ impl InstanceFactory {
       run_with_timeout(self.limits.max_call_duration, with_active_plugin_fiber(self.resources.fiber_id(), bindings.cordis_plugin_guest().call_apply(&mut store, &self.config_bytes))).await;
     match apply_outcome {
       Ok(Ok(Ok(()))) => {
-        reconcile_host_fuel(&mut store);
         store.data_mut().flush_stdio();
       }
       Ok(Ok(Err(msg))) => {
@@ -3705,7 +3723,6 @@ impl WasmPluginLoader {
                     live.store.data_mut().reset_host_call_budget(live.limits.dispose_fuel);
                     match run_with_timeout(live.limits.max_call_duration, live.bindings.cordis_plugin_guest().call_dispose(&mut live.store)).await {
                       Ok(Ok(())) => {
-                        reconcile_host_fuel(&mut live.store);
                         live.store.data_mut().flush_stdio();
                       }
                       Ok(Err(e)) => {
