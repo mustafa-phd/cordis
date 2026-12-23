@@ -16,7 +16,7 @@ use cordis_integrity::{Blake3Hash, Blake3Hasher};
 use cordis_ssr::{
   CloseTagScan, Html, HtmlStream, PageInfo, RenderHead, RenderOptions, SsrError, decode_entities, find_raw_tag_close, fragment, h, is_event_handler_attr, is_srcdoc_attr, is_srcset_attr, is_url_attr,
   is_void_tag, raw, render_stream_with_options, render_to_string_with_options, sanitize_srcset_attr, sanitize_url_attr, scan_close_tag, scan_close_tag_exact, scan_close_tag_exact_status,
-  scan_close_tag_status, scan_html_attr, scan_markup_decl, scan_tag_open, try_suspense_with_fallback, write_escaped_attr, write_escaped_text,
+  scan_close_tag_status, scan_markup_decl, scan_tag_open, try_suspense_with_fallback, write_escaped_attr, write_escaped_text,
 };
 use futures_util::{future::BoxFuture, stream::Stream};
 use serde::{Deserialize, Serialize};
@@ -751,11 +751,6 @@ where
     }
     Expr::Binary { op, left, right } => {
       let (l, r) = (eval_expr_val(left, env, frames, hosts, budget, sp)?, eval_expr_val(right, env, frames, hosts, budget, sp)?);
-      let as_f = |v: &TemplateValue| match v {
-        TemplateValue::Int(n) => Some(*n as f64),
-        TemplateValue::Float(f) => Some(*f),
-        _ => None,
-      };
       let res = match op {
         BinOp::Eq | BinOp::Ne => {
           let eq = match (l.as_ref(), r.as_ref()) {
@@ -768,8 +763,8 @@ where
           let ord = match (l.as_ref(), r.as_ref()) {
             (TemplateValue::Int(x), TemplateValue::Int(y)) => x.cmp(y),
             (TemplateValue::String(x), TemplateValue::String(y)) => x.cmp(y),
-            _ => as_f(l.as_ref())
-              .zip(as_f(r.as_ref()))
+            _ => as_f64(l.as_ref())
+              .zip(as_f64(r.as_ref()))
               .and_then(|(a, b)| a.partial_cmp(&b))
               .ok_or_else(|| TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot compare {} and {}", l.as_ref().type_name(), r.as_ref().type_name())), sp))?,
           };
@@ -780,73 +775,18 @@ where
             _ => ord != Ordering::Less,
           })
         }
-        BinOp::Add => match (l.as_ref(), r.as_ref()) {
-          (TemplateValue::Int(a), TemplateValue::Int(b)) => {
-            a.checked_add(*b).map(TemplateValue::Int).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer addition overflow".into()), sp))?
+        BinOp::Add if matches!(l.as_ref(), TemplateValue::String(_)) || matches!(r.as_ref(), TemplateValue::String(_)) => {
+          let (a, b) = (l.as_ref(), r.as_ref());
+          let rem_now = budget.remaining_alloc();
+          let pre = a.alloc_weight_capped(rem_now).saturating_add(b.alloc_weight_capped(rem_now));
+          budget.charge_alloc(pre, sp)?;
+          let s = format!("{a}{b}");
+          if s.len() > pre {
+            budget.charge_alloc(s.len() - pre, sp)?;
           }
-          (a, b) if matches!(a, TemplateValue::String(_)) || matches!(b, TemplateValue::String(_)) => {
-            let rem_now = budget.remaining_alloc();
-            let pre = a.alloc_weight_capped(rem_now).saturating_add(b.alloc_weight_capped(rem_now));
-            budget.charge_alloc(pre, sp)?;
-            let s = format!("{a}{b}");
-            if s.len() > pre {
-              budget.charge_alloc(s.len() - pre, sp)?;
-            }
-            TemplateValue::String(s)
-          }
-          _ => as_f(l.as_ref())
-            .zip(as_f(r.as_ref()))
-            .map(|(x, y)| TemplateValue::Float(x + y))
-            .ok_or_else(|| TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot add {} and {}", l.as_ref().type_name(), r.as_ref().type_name())), sp))?,
-        },
-        BinOp::Sub => match (l.as_ref(), r.as_ref()) {
-          (TemplateValue::Int(a), TemplateValue::Int(b)) => {
-            a.checked_sub(*b).map(TemplateValue::Int).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer subtraction overflow".into()), sp))?
-          }
-          _ => as_f(l.as_ref())
-            .zip(as_f(r.as_ref()))
-            .map(|(x, y)| TemplateValue::Float(x - y))
-            .ok_or_else(|| TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot subtract {} and {}", l.as_ref().type_name(), r.as_ref().type_name())), sp))?,
-        },
-        BinOp::Mul => match (l.as_ref(), r.as_ref()) {
-          (TemplateValue::Int(a), TemplateValue::Int(b)) => {
-            a.checked_mul(*b).map(TemplateValue::Int).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer multiplication overflow".into()), sp))?
-          }
-          _ => as_f(l.as_ref())
-            .zip(as_f(r.as_ref()))
-            .map(|(x, y)| TemplateValue::Float(x * y))
-            .ok_or_else(|| TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot multiply {} and {}", l.as_ref().type_name(), r.as_ref().type_name())), sp))?,
-        },
-        BinOp::Div => match (l.as_ref(), r.as_ref()) {
-          (TemplateValue::Int(_), TemplateValue::Int(0)) => return Err(TemplateError::vm(VmErrorKind::ArithmeticError("division by zero".into()), sp)),
-          (TemplateValue::Int(a), TemplateValue::Int(b)) => {
-            a.checked_div(*b).map(TemplateValue::Int).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer division overflow".into()), sp))?
-          }
-          _ => {
-            let (x, y) = as_f(l.as_ref())
-              .zip(as_f(r.as_ref()))
-              .ok_or_else(|| TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot divide {} and {}", l.as_ref().type_name(), r.as_ref().type_name())), sp))?;
-            if y == 0.0 {
-              return Err(TemplateError::vm(VmErrorKind::ArithmeticError("division by zero".into()), sp));
-            }
-            TemplateValue::Float(x / y)
-          }
-        },
-        BinOp::Mod => match (l.as_ref(), r.as_ref()) {
-          (TemplateValue::Int(_), TemplateValue::Int(0)) => return Err(TemplateError::vm(VmErrorKind::ArithmeticError("modulo by zero".into()), sp)),
-          (TemplateValue::Int(a), TemplateValue::Int(b)) => {
-            a.checked_rem(*b).map(TemplateValue::Int).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer modulo overflow".into()), sp))?
-          }
-          _ => {
-            let (x, y) = as_f(l.as_ref())
-              .zip(as_f(r.as_ref()))
-              .ok_or_else(|| TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot compute modulo of {} and {}", l.as_ref().type_name(), r.as_ref().type_name())), sp))?;
-            if y == 0.0 {
-              return Err(TemplateError::vm(VmErrorKind::ArithmeticError("modulo by zero".into()), sp));
-            }
-            TemplateValue::Float(x % y)
-          }
-        },
+          TemplateValue::String(s)
+        }
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => eval_numeric_binop(*op, l.as_ref(), r.as_ref(), sp)?,
         BinOp::Or | BinOp::And => unreachable!(),
       };
       Ok(EvalVal::Owned(res))
@@ -862,6 +802,46 @@ where
       let out: Vec<_> = items.iter().map(|i| eval_expr_owned(i, env, frames, hosts, budget, sp)).collect::<Result<_, _>>()?;
       budget.charge_alloc(out.len().max(1), sp)?;
       Ok(EvalVal::Owned(TemplateValue::List(out)))
+    }
+  }
+}
+
+fn as_f64(v: &TemplateValue) -> Option<f64> {
+  match v {
+    TemplateValue::Int(n) => Some(*n as f64),
+    TemplateValue::Float(f) => Some(*f),
+    _ => None,
+  }
+}
+
+fn eval_numeric_binop(op: BinOp, l: &TemplateValue, r: &TemplateValue, sp: SourceSpan) -> Result<TemplateValue, TemplateError> {
+  type IntOp = fn(i64, i64) -> Option<i64>;
+  type FloatOp = fn(f64, f64) -> f64;
+  let (int_op, float_op, zero_err, overflow_err, verb): (IntOp, FloatOp, Option<&str>, &str, &str) = match op {
+    BinOp::Add => (i64::checked_add, |a, b| a + b, None, "integer addition overflow", "add"),
+    BinOp::Sub => (i64::checked_sub, |a, b| a - b, None, "integer subtraction overflow", "subtract"),
+    BinOp::Mul => (i64::checked_mul, |a, b| a * b, None, "integer multiplication overflow", "multiply"),
+    BinOp::Div => (i64::checked_div, |a, b| a / b, Some("division by zero"), "integer division overflow", "divide"),
+    BinOp::Mod => (i64::checked_rem, |a, b| a % b, Some("modulo by zero"), "integer modulo overflow", "compute modulo of"),
+    _ => unreachable!(),
+  };
+  match (l, r) {
+    (TemplateValue::Int(a), TemplateValue::Int(b)) => {
+      if let Some(msg) = zero_err
+        && *b == 0
+      {
+        return Err(TemplateError::vm(VmErrorKind::ArithmeticError(msg.into()), sp));
+      }
+      int_op(*a, *b).map(TemplateValue::Int).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError(overflow_err.into()), sp))
+    }
+    _ => {
+      let (x, y) = as_f64(l).zip(as_f64(r)).ok_or_else(|| TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot {verb} {} and {}", l.type_name(), r.type_name())), sp))?;
+      if let Some(msg) = zero_err
+        && y == 0.0
+      {
+        return Err(TemplateError::vm(VmErrorKind::ArithmeticError(msg.into()), sp));
+      }
+      Ok(TemplateValue::Float(float_op(x, y)))
     }
   }
 }
@@ -1423,18 +1403,10 @@ impl<'a> Scanner<'a> {
         }
         continue;
       }
-      let name_start = self.i;
-      while self.i < self.end {
-        let nb = self.src.as_bytes()[self.i];
-        if nb.is_ascii_whitespace() || matches!(nb, b'=' | b'>' | b'/' | b'"' | b'\'' | b'{' | b'}') {
-          break;
-        }
-        self.i += 1;
-      }
-      if self.i == name_start {
+      let Some(attr) = scan_html_attr_item(self.src, self.i, self.end, stop_kws, |off| self.sp(off))? else {
         match b {
           b'/' => {
-            lit.push_str(&self.src[ws_start..name_start]);
+            lit.push_str(&self.src[ws_start..self.i]);
             lit.push('/');
             self.i += 1;
             continue;
@@ -1443,38 +1415,20 @@ impl<'a> Scanner<'a> {
           b'=' => return Err(TemplateError::parse("unexpected `=` in HTML start-tag attribute position", self.sp(self.i))),
           _ => return Err(TemplateError::parse("unexpected quote in HTML start-tag attribute position", self.sp(self.i))),
         }
+      };
+      let attr_name = attr.name;
+      if attr.after_name < self.end && self.src.as_bytes()[attr.after_name] == b'{' && !is_stop_kw(&self.src[attr.after_name..self.end], stop_kws) {
+        return Err(TemplateError::parse("dynamic interpolation is not allowed inside HTML attribute names", self.sp(attr.after_name)));
       }
-      let attr_name = &self.src[name_start..self.i];
-      let after_name = self.i;
-      if after_name < self.end && self.src.as_bytes()[after_name] == b'{' && !is_stop_kw(&self.src[after_name..self.end], stop_kws) {
-        return Err(TemplateError::parse("dynamic interpolation is not allowed inside HTML attribute names", self.sp(after_name)));
-      }
-      self.skip_ws();
-      if self.i >= self.end || self.src.as_bytes()[self.i] != b'=' {
-        if !(strip_slot_attr && attr_name.eq_ignore_ascii_case("slot")) {
-          lit.push_str(&self.src[ws_start..after_name]);
-        }
-        self.i = after_name;
-        continue;
-      }
-      self.i += 1;
-      self.skip_ws();
-      if self.i >= self.end {
+      self.i = attr.next;
+      let Some((val_start, quoted, raw_start, raw_end)) = attr.val else {
         if !(strip_slot_attr && attr_name.eq_ignore_ascii_case("slot")) {
           lit.push_str(&self.src[ws_start..self.i]);
         }
-        return Ok(false);
-      }
-      let val_start = self.i;
-      let qb = self.src.as_bytes()[val_start];
-      let (quoted, raw_start, raw_end) = if matches!(qb, b'"' | b'\'') {
-        let end_q = scan_quoted_attr_end(self.src, val_start, self.end, qb).ok_or_else(|| TemplateError::parse("unclosed attribute quote", self.sp(val_start)))?;
-        self.i = end_q + 1;
-        (Some(qb as char), val_start + 1, end_q)
-      } else {
-        let end_u = scan_unquoted_attr_end(self.src, val_start, self.end, stop_kws, |off| self.sp(off))?;
-        self.i = end_u;
-        (None, val_start, end_u)
+        if attr.trailing_eq {
+          return Ok(false);
+        }
+        continue;
       };
 
       if strip_slot_attr && attr_name.eq_ignore_ascii_case("slot") {
@@ -1809,62 +1763,90 @@ fn is_lowercase_html_start(rest: &str) -> bool {
   nlen > 0 && after_lt.as_bytes().get(nlen).is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
 }
 
+struct HtmlAttrItem<'a> {
+  name: &'a str,
+  after_name: usize,
+  val: Option<(usize, Option<char>, usize, usize)>,
+  trailing_eq: bool,
+  next: usize,
+}
+
+fn update_block_depth(depth: &mut usize, inner: &str) {
+  if strip_kw(inner, "#if").is_some() || strip_kw(inner, "#each").is_some() {
+    *depth += 1;
+  } else if matches!(inner, "/if" | "/each") {
+    *depth = depth.saturating_sub(1);
+  }
+}
+
+fn scan_html_attr_item<'a>(src: &'a str, start: usize, end: usize, stop_kws: &[&str], sp: impl Fn(usize) -> SourceSpan) -> Result<Option<HtmlAttrItem<'a>>, TemplateError> {
+  let bytes = src.as_bytes();
+  let mut p = start;
+  while p < end && !bytes[p].is_ascii_whitespace() && !matches!(bytes[p], b'=' | b'>' | b'/' | b'"' | b'\'' | b'{' | b'}') {
+    p += 1;
+  }
+  if p == start {
+    return Ok(None);
+  }
+  let (name, after_name) = (&src[start..p], p);
+  while p < end && bytes[p].is_ascii_whitespace() {
+    p += 1;
+  }
+  if p >= end || bytes[p] != b'=' {
+    return Ok(Some(HtmlAttrItem { name, after_name, val: None, trailing_eq: false, next: after_name }));
+  }
+  p += 1;
+  while p < end && bytes[p].is_ascii_whitespace() {
+    p += 1;
+  }
+  if p >= end {
+    return Ok(Some(HtmlAttrItem { name, after_name, val: None, trailing_eq: true, next: p }));
+  }
+  let val_start = p;
+  let qb = bytes[val_start];
+  let (quoted, raw_start, raw_end, next) = if matches!(qb, b'"' | b'\'') {
+    let end_q = scan_quoted_attr_end(src, val_start, end, qb).ok_or_else(|| TemplateError::parse("unclosed attribute quote", sp(val_start)))?;
+    (Some(qb as char), val_start + 1, end_q, end_q + 1)
+  } else {
+    let end_u = scan_unquoted_attr_end(src, val_start, end, stop_kws, sp)?;
+    (None, val_start, end_u, end_u)
+  };
+  Ok(Some(HtmlAttrItem { name, after_name, val: Some((val_start, quoted, raw_start, raw_end)), trailing_eq: false, next }))
+}
+
 fn peek_static_slot_attr(rest: &str) -> Option<String> {
   let after_lt = rest.strip_prefix('<')?;
   let nlen = html_tag_name_len(after_lt);
-  let (mut s, _, _) = scan_tag_open_braced(&after_lt[nlen..], 0, |_| SourceSpan::default(), &after_lt[..nlen], true).ok()?;
-  if !s.contains('{') {
-    while let Some((name, val, next)) = scan_html_attr(s) {
-      s = next;
-      if name.eq_ignore_ascii_case("slot")
-        && let Some(v) = val
-        && !v.is_empty()
-        && !v.contains('}')
-      {
-        return Some(v.to_owned());
-      }
+  let (s, _, _) = scan_tag_open_braced(&after_lt[nlen..], 0, |_| SourceSpan::default(), &after_lt[..nlen], true).ok()?;
+  let (bytes, mut p, mut block_depth) = (s.as_bytes(), 0usize, 0usize);
+  while p < bytes.len() {
+    while p < bytes.len() && (bytes[p].is_ascii_whitespace() || bytes[p] == b'/') {
+      p += 1;
     }
-    return None;
-  }
-  let mut block_depth = 0usize;
-  while !s.is_empty() {
-    s = s.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '/');
-    if s.is_empty() {
+    if p >= bytes.len() {
       break;
     }
-    if s.starts_with("{{") {
-      s = &s[2..];
+    if s[p..].starts_with("{{") {
+      p += 2;
       continue;
     }
-    if s.starts_with('{') {
-      let rel = find_closing_brace(&s[1..])?;
-      let inner = s[1..1 + rel].trim();
-      if strip_kw(inner, "#if").is_some() || strip_kw(inner, "#each").is_some() {
-        block_depth += 1;
-      } else if matches!(inner, "/if" | "/each") {
-        block_depth = block_depth.saturating_sub(1);
-      }
-      s = &s[rel + 2..];
+    if bytes[p] == b'{' {
+      let rel = find_closing_brace(&s[p + 1..])?;
+      update_block_depth(&mut block_depth, s[p + 1..p + 1 + rel].trim());
+      p += rel + 2;
       continue;
     }
-    let nn = s.find(|c: char| c.is_ascii_whitespace() || matches!(c, '=' | '/' | '"' | '\'' | '{' | '}')).unwrap_or(s.len());
-    if nn == 0 {
-      s = &s[1..];
+    let Some(attr) = scan_html_attr_item(s, p, bytes.len(), &[], |_| SourceSpan::default()).ok()? else {
+      p += 1;
       continue;
-    }
-    let name = &s[..nn];
-    s = s[nn..].trim_start();
-    if let Some(after_eq) = s.strip_prefix('=') {
-      let a = after_eq.trim_start();
-      let (val, next) = if let Some(&q @ (b'"' | b'\'')) = a.as_bytes().first() {
-        let end_q = scan_quoted_attr_end(a, 0, a.len(), q)?;
-        (&a[1..end_q], &a[end_q + 1..])
-      } else {
-        let end_u = scan_unquoted_attr_end(a, 0, a.len(), &[], |_| SourceSpan::default()).ok()?;
-        (&a[..end_u], &a[end_u..])
-      };
-      s = next;
-      if block_depth == 0 && name.eq_ignore_ascii_case("slot") && !val.is_empty() && !val.contains('{') && !val.contains('}') {
+    };
+    p = attr.next;
+    if block_depth == 0
+      && attr.name.eq_ignore_ascii_case("slot")
+      && let Some((_, _, raw_start, raw_end)) = attr.val
+    {
+      let val = &s[raw_start..raw_end];
+      if !val.is_empty() && !val.contains('{') && !val.contains('}') {
         return Some(val.to_owned());
       }
     }
@@ -1915,12 +1897,7 @@ fn scan_unquoted_attr_end(src: &str, start: usize, end: usize, stop_kws: &[&str]
       }
       let rel = find_closing_brace(&src[p + 1..end]).ok_or_else(|| TemplateError::parse("unbalanced `{` brace", sp(p)))?;
       if !stop_kws.is_empty() {
-        let inner = src[p + 1..p + 1 + rel].trim();
-        if strip_kw(inner, "#if").is_some() || strip_kw(inner, "#each").is_some() {
-          block_depth += 1;
-        } else if matches!(inner, "/if" | "/each") {
-          block_depth = block_depth.saturating_sub(1);
-        }
+        update_block_depth(&mut block_depth, src[p + 1..p + 1 + rel].trim());
       }
       p = p + 2 + rel;
       continue;
@@ -2133,14 +2110,6 @@ fn push_pending(segs: &mut Vec<Seg>, budget: &mut VmBudget, allow_async: bool, f
   segs.push(Seg::Pending(fb, producer));
   Ok(())
 }
-fn push_pending_ref(segs: &mut Vec<Seg>, budget: &mut VmBudget, allow_async: bool, fb: Option<&str>, producer: &AsyncSlotProducer) -> Result<(), TemplateError> {
-  if !allow_async {
-    return Err(TemplateError::Render("template contains async slots; use render_to_string_async or render_stream".into()));
-  }
-  budget.charge_alloc(pending_cost(fb), SourceSpan::default())?;
-  segs.push(Seg::Pending(fb.map(str::to_owned), Arc::clone(producer)));
-  Ok(())
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WriteMode {
@@ -2277,75 +2246,30 @@ impl OutputBuf<'_> {
   }
 }
 
-fn snapshot_seg_range(src: &[Seg], start: SegPos, end: SegPos, budget: &mut VmBudget) -> Result<Vec<Seg>, TemplateError> {
-  let mut out = Vec::new();
-  for (idx, seg) in src.iter().enumerate().take(seg_last_idx(end) + 1).skip(start.seg_idx) {
-    match seg {
-      Seg::Ready(s) => {
-        let (lo, hi) = seg_slice_bounds(idx, s.len(), start, end);
-        if hi > lo {
-          budget.charge_alloc(hi - lo, SourceSpan::default())?;
-          out_buf(&mut out).push_str(&s[lo..hi]);
-        }
-      }
-      Seg::Pending(fb, prod) => {
-        budget.charge_alloc(pending_cost(fb.as_deref()), SourceSpan::default())?;
-        out.push(Seg::Pending(fb.clone(), Arc::clone(prod)));
-      }
-    }
+fn copy_seg_range(src: Option<&[Seg]>, start: SegPos, end: SegPos, dst: &mut Vec<Seg>, budget: &mut VmBudget, allow_async: bool) -> Result<(), TemplateError> {
+  if start == end {
+    return Ok(());
   }
-  Ok(out)
-}
-
-fn replay_seg_range_disjoint(src: &[Seg], start: SegPos, end: SegPos, dst: &mut Vec<Seg>, budget: &mut VmBudget, allow_async: bool) -> Result<(), TemplateError> {
-  for (idx, seg) in src.iter().enumerate().take(seg_last_idx(end) + 1).skip(start.seg_idx) {
-    match seg {
-      Seg::Ready(s) => {
-        let (lo, hi) = seg_slice_bounds(idx, s.len(), start, end);
-        if hi > lo {
-          budget.charge_alloc(hi - lo, SourceSpan::default())?;
-          out_buf(dst).push_str(&s[lo..hi]);
-        }
-      }
-      Seg::Pending(fb, prod) => push_pending_ref(dst, budget, allow_async, fb.as_deref(), prod)?,
-    }
-  }
-  Ok(())
-}
-
-fn replay_seg_range_in_place(segs: &mut Vec<Seg>, start: SegPos, end: SegPos, budget: &mut VmBudget, allow_async: bool) -> Result<(), TemplateError> {
   for idx in start.seg_idx..=seg_last_idx(end) {
-    match &segs[idx] {
+    match src.map_or_else(|| &dst[idx], |s| &s[idx]) {
       Seg::Ready(s) => {
         let (lo, hi) = seg_slice_bounds(idx, s.len(), start, end);
         if hi > lo {
           budget.charge_alloc(hi - lo, SourceSpan::default())?;
-          let copy = s[lo..hi].to_owned();
-          out_buf(segs).push_str(&copy);
+          if let Some(src_slice) = src {
+            if let Seg::Ready(t) = &src_slice[idx] {
+              out_buf(dst).push_str(&t[lo..hi]);
+            }
+          } else {
+            let copy = s[lo..hi].to_owned();
+            out_buf(dst).push_str(&copy);
+          }
         }
       }
       Seg::Pending(fb, prod) => {
-        if !allow_async {
-          return Err(TemplateError::Render("template contains async slots; use render_to_string_async or render_stream".into()));
-        }
-        budget.charge_alloc(pending_cost(fb.as_deref()), SourceSpan::default())?;
         let (fb, prod) = (fb.clone(), Arc::clone(prod));
-        segs.push(Seg::Pending(fb, prod));
+        push_pending(dst, budget, allow_async, fb, prod)?;
       }
-    }
-  }
-  Ok(())
-}
-
-fn replay_buffered_segs(buf: &[Seg], dst: &mut Vec<Seg>, budget: &mut VmBudget, allow_async: bool) -> Result<(), TemplateError> {
-  for s in buf {
-    match s {
-      Seg::Ready(t) if !t.is_empty() => {
-        budget.charge_alloc(t.len(), SourceSpan::default())?;
-        out_buf(dst).push_str(t);
-      }
-      Seg::Ready(_) => {}
-      Seg::Pending(fb, prod) => push_pending_ref(dst, budget, allow_async, fb.as_deref(), prod)?,
     }
   }
   Ok(())
@@ -2535,22 +2459,24 @@ impl Eval<'_> {
                   *state_cell.borrow_mut() = SlotState::Empty;
                 } else {
                   handled = true;
-                  *state_cell.borrow_mut() = if out.is_main() { SlotState::InMain { start, end } } else { SlotState::Buffered(snapshot_seg_range(out.segs, start, end, self.budget)?) };
+                  *state_cell.borrow_mut() = if out.is_main() {
+                    SlotState::InMain { start, end }
+                  } else {
+                    let mut buf = Vec::new();
+                    copy_seg_range(Some(out.segs), start, end, &mut buf, self.budget, true)?;
+                    SlotState::Buffered(buf)
+                  };
                 }
               }
               SlotAction::Empty => {}
               SlotAction::ReplayMain(start, end) => {
                 handled = true;
-                if let Some(main) = out.main_ref {
-                  replay_seg_range_disjoint(main, start, end, out.segs, self.budget, self.allow_async)?;
-                } else {
-                  replay_seg_range_in_place(out.segs, start, end, self.budget, self.allow_async)?;
-                }
+                copy_seg_range(out.main_ref, start, end, out.segs, self.budget, self.allow_async)?;
               }
               SlotAction::ReplayBuffered => {
                 handled = true;
                 if let SlotState::Buffered(buf) = &*state_cell.borrow() {
-                  replay_buffered_segs(buf, out.segs, self.budget, self.allow_async)?;
+                  copy_seg_range(Some(buf), SegPos { seg_idx: 0, byte_off: 0 }, seg_pos(buf), out.segs, self.budget, self.allow_async)?;
                 }
               }
             }
