@@ -1300,3 +1300,44 @@ async fn watch_dir_skips_ignored_build_and_vcs_directories() {
   watcher.dispose();
   hmr.dispose();
 }
+
+#[cfg(feature = "template")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watch_dir_reuses_primary_watcher_for_templates_without_skipped_or_ignored_dir_invalidation() {
+  let dir = TempDir::new("watch-dir-template-reuse");
+  let target_sub = dir.path().join("target/debug");
+  std::fs::create_dir_all(&target_sub).unwrap();
+  let tpl_path = dir.path().join("page.cordis");
+  std::fs::write(&tpl_path, "<p>v1</p>").unwrap();
+
+  let ctx = Context::new();
+  let tpl_svc = Arc::new(cordis_template::TemplateService::with_config(cordis_template::TemplateConfig::default()));
+  tpl_svc.register_template(&tpl_path, "<p>v1</p>").expect("seed template cache");
+  let _prov = ctx.provide(Arc::clone(&tpl_svc)).expect("provide TemplateService");
+
+  let loader = test_loader();
+  let hmr = WasmHmr::new(ctx, loader, HmrConfig { debounce: Duration::from_millis(30), ..Default::default() });
+  let fs = setup_local_fs();
+  let mut rx = hmr.subscribe();
+  let dir_url = url::Url::from_directory_path(dir.path()).unwrap();
+  let watcher = hmr.watch_dir(&fs, dir_url).unwrap();
+  wait_watcher_ready(&watcher).await;
+
+  // 1. Changes and directory removals inside ignored target/ must not trigger template invalidation or FullReload.
+  let ignored_tpl = target_sub.join("ignored.cordis");
+  std::fs::write(&ignored_tpl, "<p>ignored</p>").unwrap();
+  std::fs::remove_dir_all(&target_sub).unwrap();
+
+  // 2. Editing a real .cordis template triggers FullReload and must NOT emit ReloadEvent::Skipped.
+  std::fs::write(&tpl_path, "<p>v2</p>").unwrap();
+  let first_ev = tokio::time::timeout(Duration::from_secs(4), async { rx.recv().await.unwrap().event }).await.expect("receive FullReload for template edit");
+  assert!(matches!(first_ev, ReloadEvent::FullReload { ref reason } if reason.contains("page.cordis")), "expected FullReload for page.cordis (with target/ ignored and no Skipped), got: {first_ev:?}");
+
+  // Confirm no trailing ReloadEvent::Skipped is emitted by the debouncer for page.cordis.
+  while let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(150), rx.recv()).await {
+    assert!(!matches!(env.event, ReloadEvent::Skipped { .. }), "template edit must not emit ReloadEvent::Skipped, got: {:?}", env.event);
+  }
+
+  watcher.dispose();
+  hmr.dispose();
+}

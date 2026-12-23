@@ -917,6 +917,25 @@ pub mod io {
     read_bounded_string_display(path, path, max_bytes)
   }
 
+  /// Atomically opens and reads at most `max_bytes` from a regular file at `path`
+  /// without following symlinks in any path component.
+  #[cfg(feature = "runtime")]
+  pub fn read_bounded_bytes_nofollow(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let file = cordis_fs::open_file_nofollow(path, cordis_fs::SafeOpenOptions::read_only())?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1) as u64).read_to_end(&mut buf)?;
+    ensure_within_limit(buf.len(), max_bytes, path)?;
+    Ok(buf)
+  }
+
+  /// Atomically opens and reads a UTF-8 regular file of at most `max_bytes` at `path`
+  /// without following symlinks in any path component.
+  #[cfg(feature = "runtime")]
+  pub fn read_bounded_string_nofollow(path: &Path, max_bytes: usize) -> io::Result<String> {
+    let buf = read_bounded_bytes_nofollow(path, max_bytes)?;
+    String::from_utf8(buf).map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("{}: {e}", path.display())))
+  }
+
   /// Asynchronously reads at most `max_bytes` from a regular file at `path`.
   #[cfg(feature = "runtime")]
   pub async fn read_bounded_bytes_async(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
@@ -959,16 +978,10 @@ pub mod io {
   fn create_and_write_file(p: &Path, b: &[u8], mode: u32, lbl: &str) -> Result<(), String> {
     use std::io::Write;
 
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-      use std::os::unix::fs::OpenOptionsExt;
-      opts.mode(mode);
-    }
-    #[cfg(not(unix))]
-    let _ = mode;
-    let mut f = opts.open(p).map_err(|e| format!("create {lbl}: {e}"))?;
+    let parent = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let canon_parent = std::fs::canonicalize(parent).map_err(|e| format!("create {lbl}: {e}"))?;
+    let name = p.file_name().ok_or_else(|| format!("create {lbl}: path {} has no file name", p.display()))?;
+    let mut f = cordis_fs::open_file_nofollow_in(&canon_parent, Path::new(name), cordis_fs::SafeOpenOptions::write_create_new().with_mode(mode)).map_err(|e| format!("create {lbl}: {e}"))?;
     if let Err(e) = f.write_all(b).and_then(|()| f.flush()).and_then(|()| f.sync_all()) {
       drop(f);
       let _ = std::fs::remove_file(p);

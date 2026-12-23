@@ -306,11 +306,19 @@ fn collect_local_path_deps(parsed: &toml::Value, out: &mut Vec<(String, String)>
 }
 
 fn check_no_cargo_config(dir: &Path, lbl: &str, pol: &impl Fn(String) -> BuildError) -> Result<()> {
-  if std::fs::symlink_metadata(dir.join(".cargo")).is_ok_and(|m| m.file_type().is_symlink()) {
-    return Err(pol(format!("forbidden symlinked `.cargo` in {lbl}")));
-  }
-  for rel in [".cargo/config.toml", ".cargo/config"] {
-    if std::fs::symlink_metadata(dir.join(rel)).is_ok() {
+  let cargo_dir = match cordis_fs::open_dir_nofollow(&dir.join(".cargo")) {
+    Ok(d) => d,
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+    Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => {
+      if cordis_fs::open_dir_nofollow(dir).and_then(|d| d.symlink_metadata(".cargo")).is_ok_and(|m| !m.file_type().is_symlink()) {
+        return Ok(());
+      }
+      return Err(pol(format!("forbidden symlinked `.cargo` in {lbl}")));
+    }
+    Err(_) => return Err(pol(format!("forbidden symlinked `.cargo` in {lbl}"))),
+  };
+  for (name, rel) in [("config.toml", ".cargo/config.toml"), ("config", ".cargo/config")] {
+    if cargo_dir.symlink_metadata(name).is_ok() {
       return Err(pol(format!("forbidden Cargo config `{rel}` in {lbl}")));
     }
   }
@@ -401,12 +409,13 @@ pub fn validate_rust_plugin_source(dir: &Path, id: &str) -> Result<()> {
       return Err(pol(format!("{lbl} escapes plugin root")));
     }
     check_no_cargo_config(&cdir, &lbl, &pol)?;
-    if std::fs::symlink_metadata(cdir.join("build.rs")).is_ok() {
+    let cap_cdir = cordis_fs::open_dir_nofollow(&cdir).map_err(|e| pol(format!("{lbl} unreadable: {e}")))?;
+    if cap_cdir.symlink_metadata("build.rs").is_ok() {
       return Err(pol(format!("build.rs is forbidden in {lbl}")));
     }
     let mpath = inside(&cdir.join("Cargo.toml"), &format!("{lbl} Cargo.toml"))?;
     let parsed: toml::Value =
-      toml::from_str(&crate::io::read_bounded_string(&mpath, crate::io::MAX_CONFIG_FILE_BYTES).map_err(|e| pol(e.to_string()))?).map_err(|e| pol(format!("invalid {lbl} Cargo.toml: {e}")))?;
+      toml::from_str(&crate::io::read_bounded_string_nofollow(&mpath, crate::io::MAX_CONFIG_FILE_BYTES).map_err(|e| pol(e.to_string()))?).map_err(|e| pol(format!("invalid {lbl} Cargo.toml: {e}")))?;
     if tget(&parsed, "package", "build").is_some_and(|b| b.as_bool() != Some(false)) {
       return Err(pol(format!("custom package.build is forbidden in {lbl}")));
     }
@@ -918,12 +927,14 @@ async fn run_dev_with_shutdown_signal(mut opts: DevOptions, env: &CliEnvResult, 
         continue;
       }
       if let Ok(url) = Url::from_directory_path(&dir)
-        && hmr.watch_dir(&fs, url.clone()).is_ok()
+        && let Ok(watcher) = hmr.watch_dir(&fs, url)
       {
         #[cfg(feature = "template")]
         if let Some(ref tpl_svc) = child_template_svc {
-          let _ = hmr.watch_template_dir(&fs, url, tpl_svc.cache());
+          hmr.attach_template_watcher(watcher, tpl_svc.cache());
         }
+        #[cfg(not(feature = "template"))]
+        let _ = watcher;
         watched_dirs.insert(dir);
       }
     }

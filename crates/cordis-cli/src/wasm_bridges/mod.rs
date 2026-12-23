@@ -65,7 +65,7 @@ impl OwnerCounts {
   }
 }
 
-#[cfg(any(feature = "server", feature = "http", feature = "timer"))]
+#[cfg(any(feature = "server", feature = "http", feature = "timer", feature = "ssr"))]
 fn dispose_cleanup(slot: &mut Option<cordis_core::Disposable>) {
   if let Some(d) = slot.take() {
     let _ = d.dispose_sync();
@@ -1340,6 +1340,7 @@ pub mod ssr {
     priority: i32,
     event_name: String,
     handle_slot: Option<WasmPluginHandleSlot>,
+    disposer: Option<cordis_core::Disposable>,
   }
 
   struct SlotProviderEntry {
@@ -1348,6 +1349,7 @@ pub mod ssr {
     slot_name: String,
     source: SlotProviderSource,
     handle_slot: Option<WasmPluginHandleSlot>,
+    disposer: Option<cordis_core::Disposable>,
   }
 
   #[derive(Default)]
@@ -1460,31 +1462,58 @@ pub mod ssr {
                 return Err(format!("head hook limit exceeded (max {})", caller.max_head_hooks_per_plugin()));
               }
               let id = bridge.next_id.fetch_add(1, Ordering::Relaxed);
-              g.head_hooks.insert(id, HeadHookEntry { owner_id: caller.owner_id(), priority: req.priority, event_name: req.event_name, handle_slot: caller.plugin_handle().cloned() });
+              g.head_hooks.insert(id, HeadHookEntry { owner_id: caller.owner_id(), priority: req.priority, event_name: req.event_name, handle_slot: caller.plugin_handle().cloned(), disposer: None });
               id
             };
             if let Some(ctx) = caller.ctx() {
               let inner = Arc::clone(&bridge.inner);
-              if let Err(err) = ctx.effect(
+              match ctx.effect(
                 move || {
                   Ok(cordis_core::EffectOutput::sync(move || {
-                    lock(&inner).head_hooks.remove(&id);
+                    let removed = lock(&inner).head_hooks.remove(&id);
+                    if let Some(mut entry) = removed {
+                      let _ = entry.disposer.take();
+                    }
                     Ok(())
                   }))
                 },
                 Some("ssr:head-hook"),
               ) {
-                lock(&bridge.inner).head_hooks.remove(&id);
-                return Err(format!("failed to register head hook cleanup on plugin fiber: {err}"));
+                Ok(disposable) => {
+                  let orphaned = {
+                    let mut g = lock(&bridge.inner);
+                    if let Some(entry) = g.head_hooks.get_mut(&id) {
+                      entry.disposer = Some(disposable);
+                      None
+                    } else {
+                      Some(disposable)
+                    }
+                  };
+                  if let Some(d) = orphaned {
+                    let _ = d.dispose_sync();
+                  }
+                }
+                Err(err) => {
+                  lock(&bridge.inner).head_hooks.remove(&id);
+                  return Err(format!("failed to register head hook cleanup on plugin fiber: {err}"));
+                }
               }
             }
             encode_rpc(&RegisterHeadHookResponse { hook_id: id })
           }
           "unregister_head_hook" => {
             let req: UnregisterHeadHookRequest = decode_rpc(&payload)?;
-            let mut g = lock(&bridge.inner);
-            let removed = if g.head_hooks.get(&req.hook_id).is_some_and(|h| caller.is_host() || h.owner_id == caller.owner_id()) { g.head_hooks.remove(&req.hook_id).is_some() } else { false };
-            encode_rpc(&UnregisterHeadHookResponse { removed })
+            let removed = {
+              let mut g = lock(&bridge.inner);
+              if g.head_hooks.get(&req.hook_id).is_some_and(|h| caller.is_host() || h.owner_id == caller.owner_id()) { g.head_hooks.remove(&req.hook_id) } else { None }
+            };
+            let was_removed = if let Some(mut entry) = removed {
+              super::dispose_cleanup(&mut entry.disposer);
+              true
+            } else {
+              false
+            };
+            encode_rpc(&UnregisterHeadHookResponse { removed: was_removed })
           }
           "register_slot_provider" => {
             let req: RegisterSlotProviderRequest = decode_rpc(&payload)?;
@@ -1495,32 +1524,61 @@ pub mod ssr {
                 return Err(format!("slot provider limit exceeded (max {})", caller.max_head_hooks_per_plugin()));
               }
               let id = bridge.next_id.fetch_add(1, Ordering::Relaxed);
-              g.slot_providers
-                .insert(id, SlotProviderEntry { owner_id: caller.owner_id(), priority: req.priority, slot_name: req.slot_name, source: req.source, handle_slot: caller.plugin_handle().cloned() });
+              g.slot_providers.insert(
+                id,
+                SlotProviderEntry { owner_id: caller.owner_id(), priority: req.priority, slot_name: req.slot_name, source: req.source, handle_slot: caller.plugin_handle().cloned(), disposer: None },
+              );
               id
             };
             if let Some(ctx) = caller.ctx() {
               let inner = Arc::clone(&bridge.inner);
-              if let Err(err) = ctx.effect(
+              match ctx.effect(
                 move || {
                   Ok(cordis_core::EffectOutput::sync(move || {
-                    lock(&inner).slot_providers.remove(&id);
+                    let removed = lock(&inner).slot_providers.remove(&id);
+                    if let Some(mut entry) = removed {
+                      let _ = entry.disposer.take();
+                    }
                     Ok(())
                   }))
                 },
                 Some("ssr:slot-provider"),
               ) {
-                lock(&bridge.inner).slot_providers.remove(&id);
-                return Err(format!("failed to register slot provider cleanup on plugin fiber: {err}"));
+                Ok(disposable) => {
+                  let orphaned = {
+                    let mut g = lock(&bridge.inner);
+                    if let Some(entry) = g.slot_providers.get_mut(&id) {
+                      entry.disposer = Some(disposable);
+                      None
+                    } else {
+                      Some(disposable)
+                    }
+                  };
+                  if let Some(d) = orphaned {
+                    let _ = d.dispose_sync();
+                  }
+                }
+                Err(err) => {
+                  lock(&bridge.inner).slot_providers.remove(&id);
+                  return Err(format!("failed to register slot provider cleanup on plugin fiber: {err}"));
+                }
               }
             }
             encode_rpc(&RegisterSlotProviderResponse { slot_id: id })
           }
           "unregister_slot_provider" => {
             let req: UnregisterSlotProviderRequest = decode_rpc(&payload)?;
-            let mut g = lock(&bridge.inner);
-            let removed = if g.slot_providers.get(&req.slot_id).is_some_and(|p| caller.is_host() || p.owner_id == caller.owner_id()) { g.slot_providers.remove(&req.slot_id).is_some() } else { false };
-            encode_rpc(&UnregisterSlotProviderResponse { removed })
+            let removed = {
+              let mut g = lock(&bridge.inner);
+              if g.slot_providers.get(&req.slot_id).is_some_and(|p| caller.is_host() || p.owner_id == caller.owner_id()) { g.slot_providers.remove(&req.slot_id) } else { None }
+            };
+            let was_removed = if let Some(mut entry) = removed {
+              super::dispose_cleanup(&mut entry.disposer);
+              true
+            } else {
+              false
+            };
+            encode_rpc(&UnregisterSlotProviderResponse { removed: was_removed })
           }
           "render_fragment" => {
             let req: RenderFragmentRequest = decode_rpc(&payload)?;
@@ -1536,7 +1594,7 @@ pub mod ssr {
             #[cfg(feature = "template")]
             {
               let svc = caller.ctx().and_then(|c| c.get_service::<cordis_template::TemplateService>()).map(|s| s.into_inner()).ok_or_else(|| "template service is not registered".to_owned())?;
-              let props: HashMap<String, cordis_template::TemplateValue> = if req.props.is_empty() { HashMap::new() } else { decode_rpc(&req.props)? };
+              let props = if req.props.is_empty() { HashMap::new() } else { cordis_template::TemplateValue::from_postcard_map(&req.props).map_err(|e| e.to_string())? };
               let resp = svc.render(&req.template_id, &props).map_err(|e| e.to_string())?;
               encode_rpc(&RenderTemplateResponse { html: resp.html })
             }

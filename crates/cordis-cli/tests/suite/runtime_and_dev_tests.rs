@@ -244,9 +244,7 @@ async fn run_dev_reports_initial_build_failures_and_manages_hmr_server_lifecycle
   // 2. Valid config with HMR enabled binds loopback server on requested port and serves /hmr/client.js.
   std::fs::write(&cfg_path, "[]\n").unwrap();
   // Pick a free ephemeral loopback port.
-  let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-  let port = probe.local_addr().unwrap().port();
-  drop(probe);
+  let port = crate::common::free_loopback_port();
 
   let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
   let (tx, rx) = tokio::sync::oneshot::channel::<()>();
@@ -547,9 +545,7 @@ async fn run_dev_rebuilds_under_continuous_source_writes() {
   let build_script = format!("cp '{}' '{}' && echo built >> '{}'", stub_wasm.display(), out_wasm.display(), build_log.display());
   std::fs::write(&cfg_path, format!("- id: fast-plug\n  name: \"./plug.wasm\"\n  source: \"{}\"\n  build:\n    - \"sh\"\n    - \"-c\"\n    - \"{}\"\n", src_dir.display(), build_script,)).unwrap();
 
-  let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-  let hmr_port = probe.local_addr().unwrap().port();
-  drop(probe);
+  let hmr_port = crate::common::free_loopback_port();
 
   let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
   let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
@@ -695,9 +691,7 @@ async fn run_dev_wires_css_prebuilt_wasm_template_reload_and_broadcasts_compile_
   )
   .unwrap();
 
-  let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-  let port = probe.local_addr().unwrap().port();
-  drop(probe);
+  let port = crate::common::free_loopback_port();
 
   let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
   let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();

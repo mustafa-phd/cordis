@@ -53,37 +53,29 @@ async fn kv_list_keys_and_prefix_enforce_caller_max_payload_bytes() {
 async fn http_bridge_clamps_zero_timeout_and_enforces_wall_clock_timeout() {
   use std::time::{Duration, Instant};
 
+  use crate::common::spawn_test_http_server;
   use cordis_cli::wasm_bridges::{WasmHttpPolicy, http_client_rpc_service_with_policy};
   use cordis_core::Context;
   use cordis_http::{Http, HttpConfig};
   use cordis_package_wasm::{HttpRpcRequest, HttpRpcResponse};
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
-  use tokio::net::TcpListener;
 
   // 1. Stalled TCP server that accepts a connection and never sends a response.
-  let stall_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind stalled listener");
-  let stall_addr = stall_listener.local_addr().unwrap();
-  let stall_task = tokio::spawn(async move {
-    while let Ok((mut sock, _)) = stall_listener.accept().await {
-      tokio::spawn(async move {
-        let mut buf = [0u8; 512];
-        let _ = sock.read(&mut buf).await;
-        std::future::pending::<()>().await;
-      });
-    }
-  });
+  let (stall_addr, stall_task) = spawn_test_http_server(|mut sock| async move {
+    let mut buf = [0u8; 512];
+    let _ = sock.read(&mut buf).await;
+    std::future::pending::<()>().await;
+  })
+  .await;
 
   // 2. Fast HTTP/1.1 server that immediately responds 200 OK.
-  let ok_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind fast listener");
-  let ok_addr = ok_listener.local_addr().unwrap();
-  let ok_task = tokio::spawn(async move {
-    if let Ok((mut sock, _)) = ok_listener.accept().await {
-      let mut buf = [0u8; 512];
-      let _ = sock.read(&mut buf).await;
-      let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
-      let _ = sock.shutdown().await;
-    }
-  });
+  let (ok_addr, ok_task) = spawn_test_http_server(|mut sock| async move {
+    let mut buf = [0u8; 512];
+    let _ = sock.read(&mut buf).await;
+    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
+    let _ = sock.shutdown().await;
+  })
+  .await;
 
   let ctx = Context::new();
   let http = Arc::new(Http::register(&ctx, HttpConfig::default()).expect("register Http client"));
@@ -1408,26 +1400,23 @@ async fn timer_bridge_disposal_and_paused_named_timeout_cleanup_deterministic() 
 async fn http_bridge_buffered_request_fails_fast_at_max_payload_bytes() {
   use std::time::{Duration, Instant};
 
+  use crate::common::spawn_test_http_server;
   use cordis_cli::wasm_bridges::{WasmHttpPolicy, http_client_rpc_service_with_policy};
   use cordis_core::Context;
   use cordis_http::{Http, HttpConfig};
   use cordis_package_wasm::{HttpRpcRequest, OutboundHostMatcher};
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
-  use tokio::net::TcpListener;
 
   // Server advertises a 1 MiB Content-Length and then stalls without sending the body.
   // With RequestConfig::max_body_bytes set, buffered http::request must fail fast on headers
   // instead of waiting for the 5s timeout or buffering up to 64 MiB.
-  let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind oversized listener");
-  let addr = listener.local_addr().unwrap();
-  let server_task = tokio::spawn(async move {
-    if let Ok((mut sock, _)) = listener.accept().await {
-      let mut buf = [0u8; 512];
-      let _ = sock.read(&mut buf).await;
-      let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n").await;
-      std::future::pending::<()>().await;
-    }
-  });
+  let (addr, server_task) = spawn_test_http_server(|mut sock| async move {
+    let mut buf = [0u8; 512];
+    let _ = sock.read(&mut buf).await;
+    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n").await;
+    std::future::pending::<()>().await;
+  })
+  .await;
 
   let ctx = Context::new();
   let http = Arc::new(Http::register(&ctx, HttpConfig::default()).expect("register Http"));
@@ -1549,4 +1538,118 @@ async fn timer_bridge_repeated_fire_cancel_replace_cycles_and_fiber_disposal() {
   let list: ListNamedTimersResponse = decode_postcard(&svc.call_with_context(&WasmRpcCallerContext::host(), "list_named", vec![]).await.unwrap()).unwrap();
   assert!(list.timers.is_empty(), "named timer must be cleaned up on fiber disposal");
   root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(all(feature = "ssr", feature = "template"))]
+#[tokio::test]
+async fn ssr_render_template_rejects_deeply_nested_props_and_renders_shallow_props() {
+  use std::collections::HashMap;
+
+  use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
+  use cordis_core::Context;
+  use cordis_package_wasm::{RenderTemplateRequest, RenderTemplateResponse};
+  use cordis_template::{TemplateConfig, TemplateService, TemplateValue};
+
+  let ctx = Context::new();
+  let tpl_svc = Arc::new(TemplateService::with_config(TemplateConfig::default()));
+  tpl_svc.register_template("hello.cordis", "<p>Hello {name}</p>").expect("register template");
+  let _prov = ctx.provide(Arc::clone(&tpl_svc)).expect("provide TemplateService");
+
+  let rpc = ssr_rpc_service(SsrBridge::new());
+  let caller = WasmRpcCallerContext::host().with_context(ctx.clone());
+
+  // 1. Deeply nested TemplateValue::List props (> DEFAULT_MAX_POSTCARD_DEPTH) must be rejected cleanly.
+  let depth = 200usize;
+  let mut deep_bytes = Vec::with_capacity(4 + depth * 2);
+  deep_bytes.extend_from_slice(&[1, 1, b'x']); // map(1) -> key "x"
+  for _ in 0..depth {
+    deep_bytes.extend_from_slice(&[5, 1]); // TemplateValue::List(vec len 1)
+  }
+  deep_bytes.push(0); // TemplateValue::Null
+  let deep_req = RenderTemplateRequest { template_id: "hello.cordis".into(), props: deep_bytes };
+  let err = rpc.call_with_context(&caller, "render_template", encode_postcard(&deep_req).unwrap()).await.expect_err("deeply nested props must be rejected");
+  assert!(err.to_ascii_lowercase().contains("depth") || err.to_ascii_lowercase().contains("nesting"), "expected depth error, got: {err}");
+
+  // 2. Valid shallow props still render normally.
+  let mut shallow_props = HashMap::new();
+  shallow_props.insert("name".to_owned(), TemplateValue::String("Cordis".to_owned()));
+  let ok_req = RenderTemplateRequest { template_id: "hello.cordis".into(), props: encode_postcard(&shallow_props).unwrap() };
+  let raw = rpc.call_with_context(&caller, "render_template", encode_postcard(&ok_req).unwrap()).await.expect("shallow props must render");
+  let resp: RenderTemplateResponse = decode_postcard(&raw).unwrap();
+  assert!(resp.html.contains("Hello Cordis"), "unexpected html: {}", resp.html);
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[cfg(feature = "ssr")]
+#[tokio::test]
+async fn ssr_bridge_repeated_register_unregister_cycles_and_fiber_disposal() {
+  use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
+  use cordis_core::Context;
+  use cordis_package_wasm::{
+    RegisterHeadHookRequest, RegisterHeadHookResponse, RegisterSlotProviderRequest, RegisterSlotProviderResponse, SlotProviderSource, UnregisterHeadHookRequest, UnregisterHeadHookResponse,
+    UnregisterSlotProviderRequest, UnregisterSlotProviderResponse,
+  };
+
+  let bridge = SsrBridge::new();
+  let rpc = ssr_rpc_service(bridge.clone());
+  let fiber = Context::new();
+  let limits = WasmResourceLimits { max_head_hooks_per_plugin: 2, ..WasmResourceLimits::default() };
+  let plugin = WasmRpcCallerContext::for_plugin(77, Arc::new(HashSet::new()), &limits).with_context(fiber.clone());
+
+  // 1. Repeated register + unregister cycles must dispose fiber cleanup effects without leaking or hitting quota.
+  for i in 0..40u32 {
+    let hook: RegisterHeadHookResponse = decode_postcard(
+      &rpc
+        .call_with_context(&plugin, "register_head_hook", encode_postcard(&RegisterHeadHookRequest { priority: i as i32, event_name: format!("ssr:head:{i}") }).unwrap())
+        .await
+        .expect("register_head_hook"),
+    )
+    .unwrap();
+    let unreg_hook: UnregisterHeadHookResponse =
+      decode_postcard(&rpc.call_with_context(&plugin, "unregister_head_hook", encode_postcard(&UnregisterHeadHookRequest { hook_id: hook.hook_id }).unwrap()).await.expect("unregister_head_hook"))
+        .unwrap();
+    assert!(unreg_hook.removed);
+
+    let slot: RegisterSlotProviderResponse = decode_postcard(
+      &rpc
+        .call_with_context(
+          &plugin,
+          "register_slot_provider",
+          encode_postcard(&RegisterSlotProviderRequest { priority: i as i32, slot_name: "banner".into(), source: SlotProviderSource::Text(format!("v{i}")) }).unwrap(),
+        )
+        .await
+        .expect("register_slot_provider"),
+    )
+    .unwrap();
+    let unreg_slot: UnregisterSlotProviderResponse = decode_postcard(
+      &rpc.call_with_context(&plugin, "unregister_slot_provider", encode_postcard(&UnregisterSlotProviderRequest { slot_id: slot.slot_id }).unwrap()).await.expect("unregister_slot_provider"),
+    )
+    .unwrap();
+    assert!(unreg_slot.removed);
+  }
+  assert_eq!(bridge.head_hook_count(), 0);
+  assert_eq!(bridge.slot_provider_count(), 0);
+
+  // 2. Register active entries up to quota, then verify fiber disposal cleans them up cleanly without re-entrant panics.
+  for i in 0..2 {
+    rpc
+      .call_with_context(&plugin, "register_head_hook", encode_postcard(&RegisterHeadHookRequest { priority: i, event_name: format!("live:head:{i}") }).unwrap())
+      .await
+      .expect("register active head hook");
+    rpc
+      .call_with_context(
+        &plugin,
+        "register_slot_provider",
+        encode_postcard(&RegisterSlotProviderRequest { priority: i, slot_name: "footer".into(), source: SlotProviderSource::Text(format!("live-{i}")) }).unwrap(),
+      )
+      .await
+      .expect("register active slot provider");
+  }
+  assert_eq!(bridge.head_hook_count(), 2);
+  assert_eq!(bridge.slot_provider_count(), 2);
+
+  fiber.fiber().dispose().await.expect("dispose fiber cleanly");
+  assert_eq!(bridge.head_hook_count(), 0);
+  assert_eq!(bridge.slot_provider_count(), 0);
 }
