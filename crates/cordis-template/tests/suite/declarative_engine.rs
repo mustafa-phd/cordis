@@ -659,136 +659,32 @@ fn drop_template_value_iteratively(root: TemplateValue) {
 }
 
 fn assert_valid_json(input: &str) -> usize {
-  let bytes = input.as_bytes();
-  let mut pos = 0usize;
-  let parse_string = |p: &mut usize| {
-    assert_eq!(bytes.get(*p), Some(&b'"'), "expected '\"' at {p}");
-    *p += 1;
-    while let Some(&b) = bytes.get(*p) {
-      *p += 1;
-      match b {
-        b'"' => return,
-        b'\\' => {
-          let esc = *bytes.get(*p).expect("unterminated escape");
-          *p += 1;
-          match esc {
-            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
-            b'u' => {
-              let hex = bytes.get(*p..*p + 4).expect("short \\u escape");
-              assert!(hex.iter().all(u8::is_ascii_hexdigit), "invalid \\u escape");
-              *p += 4;
-            }
-            other => panic!("invalid escape byte 0x{other:02x}"),
-          }
-        }
-        0x00..=0x1F => panic!("unescaped control byte 0x{b:02x}"),
-        _ => {}
-      }
-    }
-    panic!("unterminated JSON string");
-  };
-
-  let mut containers: Vec<u8> = Vec::new();
+  let mut de = serde_json::Deserializer::from_str(input);
+  de.disable_recursion_limit();
+  let val = <serde_json::Value as serde::Deserialize>::deserialize(&mut de).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
+  de.end().unwrap_or_else(|e| panic!("trailing JSON data: {e}"));
   let mut max_depth = 0usize;
-  loop {
-    let b = *bytes.get(pos).unwrap_or_else(|| panic!("unexpected EOF at {pos}"));
-    match b {
-      b'[' => {
-        pos += 1;
-        containers.push(b']');
-        max_depth = max_depth.max(containers.len());
-        if bytes.get(pos) == Some(&b']') {
-          pos += 1;
-          containers.pop();
-        } else {
-          continue;
+  let mut stack = vec![(&val, 0usize)];
+  while let Some((node, depth)) = stack.pop() {
+    match node {
+      serde_json::Value::Array(items) => {
+        let next = depth + 1;
+        max_depth = max_depth.max(next);
+        for item in items {
+          stack.push((item, next));
         }
       }
-      b'{' => {
-        pos += 1;
-        containers.push(b'}');
-        max_depth = max_depth.max(containers.len());
-        if bytes.get(pos) == Some(&b'}') {
-          pos += 1;
-          containers.pop();
-        } else {
-          parse_string(&mut pos);
-          assert_eq!(bytes.get(pos), Some(&b':'), "expected ':' at {pos}");
-          pos += 1;
-          continue;
+      serde_json::Value::Object(map) => {
+        let next = depth + 1;
+        max_depth = max_depth.max(next);
+        for v in map.values() {
+          stack.push((v, next));
         }
       }
-      b'"' => parse_string(&mut pos),
-      b't' => {
-        assert_eq!(bytes.get(pos..pos + 4), Some(b"true".as_slice()), "invalid literal at {pos}");
-        pos += 4;
-      }
-      b'f' => {
-        assert_eq!(bytes.get(pos..pos + 5), Some(b"false".as_slice()), "invalid literal at {pos}");
-        pos += 5;
-      }
-      b'n' => {
-        assert_eq!(bytes.get(pos..pos + 4), Some(b"null".as_slice()), "invalid literal at {pos}");
-        pos += 4;
-      }
-      b'-' | b'0'..=b'9' => {
-        if bytes.get(pos) == Some(&b'-') {
-          pos += 1;
-        }
-        match bytes.get(pos) {
-          Some(&b'0') => pos += 1,
-          Some(b'1'..=b'9') => {
-            pos += 1;
-            while matches!(bytes.get(pos), Some(b'0'..=b'9')) {
-              pos += 1;
-            }
-          }
-          _ => panic!("invalid number at {pos}"),
-        }
-        if bytes.get(pos) == Some(&b'.') {
-          pos += 1;
-          assert!(matches!(bytes.get(pos), Some(b'0'..=b'9')), "invalid fraction at {pos}");
-          while matches!(bytes.get(pos), Some(b'0'..=b'9')) {
-            pos += 1;
-          }
-        }
-        if matches!(bytes.get(pos), Some(b'e' | b'E')) {
-          pos += 1;
-          if matches!(bytes.get(pos), Some(b'+' | b'-')) {
-            pos += 1;
-          }
-          assert!(matches!(bytes.get(pos), Some(b'0'..=b'9')), "invalid exponent at {pos}");
-          while matches!(bytes.get(pos), Some(b'0'..=b'9')) {
-            pos += 1;
-          }
-        }
-      }
-      other => panic!("unexpected JSON byte 0x{other:02x} at {pos}"),
-    }
-
-    loop {
-      let Some(&close) = containers.last() else {
-        assert_eq!(pos, bytes.len(), "trailing JSON bytes at {pos}");
-        return max_depth;
-      };
-      match bytes.get(pos) {
-        Some(&c) if c == close => {
-          pos += 1;
-          containers.pop();
-        }
-        Some(&b',') => {
-          pos += 1;
-          if close == b'}' {
-            parse_string(&mut pos);
-            assert_eq!(bytes.get(pos), Some(&b':'), "expected ':' after key at {pos}");
-            pos += 1;
-          }
-          break;
-        }
-        other => panic!("expected ',' or '{}' at {pos}, got {other:?}", char::from(close)),
-      }
+      _ => {}
     }
   }
+  max_depth
 }
 
 fn build_nested_list(depth: usize, leaf: TemplateValue) -> TemplateValue {
@@ -848,14 +744,12 @@ fn to_json_string_handles_deeply_nested_dos_trees_without_stack_overflow() {
       let deep_list = build_nested_list(DOS_DEPTH, TemplateValue::Int(1));
       let list_json = deep_list.to_json_string();
       assert_eq!(list_json, format!("{}null{}", "[".repeat(DEFAULT_MAX_JSON_DEPTH), "]".repeat(DEFAULT_MAX_JSON_DEPTH)));
-      assert_eq!(assert_valid_json(&list_json), DEFAULT_MAX_JSON_DEPTH);
       drop_template_value_iteratively(deep_list);
 
       // 2. Deeply nested Map chain.
       let deep_map = build_nested_map(DOS_DEPTH, TemplateValue::Bool(true));
       let map_json = deep_map.to_json_string();
       assert_eq!(map_json, format!("{}null{}", r#"{"k":"#.repeat(DEFAULT_MAX_JSON_DEPTH), "}".repeat(DEFAULT_MAX_JSON_DEPTH)));
-      assert_eq!(assert_valid_json(&map_json), DEFAULT_MAX_JSON_DEPTH);
       drop_template_value_iteratively(deep_map);
 
       // 3. Alternating Map/List chain with sibling entries before and after the deep child.
@@ -873,7 +767,6 @@ fn to_json_string_handles_deeply_nested_dos_trees_without_stack_overflow() {
       }
       let mixed_json = mixed.to_json_string();
       assert_eq!(mixed_json, mixed.to_string());
-      assert_eq!(assert_valid_json(&mixed_json), DEFAULT_MAX_JSON_DEPTH);
       assert!(mixed_json.contains("null"), "expected depth truncation to emit null");
       drop_template_value_iteratively(mixed);
 
@@ -885,14 +778,17 @@ fn to_json_string_handles_deeply_nested_dos_trees_without_stack_overflow() {
       p.insert("data".to_owned(), build_nested_list(DOS_DEPTH, TemplateValue::Int(7)));
       let rendered = render_to_string(&tpl, &p, &ctx).unwrap();
       assert_eq!(rendered, format!("{}null{}", "[".repeat(DEFAULT_MAX_JSON_DEPTH), "]".repeat(DEFAULT_MAX_JSON_DEPTH)));
-      assert_eq!(assert_valid_json(&rendered), DEFAULT_MAX_JSON_DEPTH);
       for v in p.into_values() {
         drop_template_value_iteratively(v);
       }
+      (list_json, map_json, mixed_json, rendered)
     })
     .expect("spawn bounded-stack thread");
 
-  handle.join().expect("deep-nesting JSON test thread panicked");
+  let (list_json, map_json, mixed_json, rendered) = handle.join().expect("deep-nesting JSON test thread panicked");
+  for json in [&list_json, &map_json, &mixed_json, &rendered] {
+    assert_eq!(assert_valid_json(json), DEFAULT_MAX_JSON_DEPTH);
+  }
 }
 
 #[tokio::test]
@@ -1753,4 +1649,183 @@ async fn stack_buffered_props_and_slots_match_heap_fallbacks_and_restore_nested_
   );
   assert_eq!(svc.render("pages/index.cordis", &data).unwrap().html, expected);
   assert_eq!(collect_stream(svc.render_stream("pages/index.cordis", &data).unwrap()).await, expected);
+}
+
+#[test]
+fn rejects_dangling_equals_and_unquoted_quotes_in_html_attributes() {
+  for bad in [
+    "<iframe {#if x}srcdoc={/if} title=\"{payload}\"></iframe>", "<div {#if x}onclick={:else}data-a=1{/if} title=\"{payload}\"></div>",
+    "<div {#each xs as x}onclick={/each} title=\"{payload}\"></div>", "<a href=>link</a>", "<img src=/>", "<div data-x=", "<div data-x=a\"{payload}\"></div>", "<div data-x=a'{payload}'></div>",
+    "<a href=https://example.com/\"{payload}>link</a>", "<a href=https://example.com/'{payload}>link</a>", "<div data-x=foo\"bar></div>",
+  ] {
+    let err = TemplateCompiler::new().compile(bad).unwrap_err();
+    assert!(matches!(err, TemplateError::Parse { .. }), "expected Parse error for `{bad}`, got {err:?}");
+  }
+
+  // Valid unquoted dynamic attributes (including quotes inside `{...}` expressions) still compile and render safely.
+  let p = props([("id", TemplateValue::from("42\" onclick=alert(1)")), ("path", TemplateValue::from("a/b")), ("ok", TemplateValue::Bool(true))]);
+  assert_eq!(
+    render("<div data-id=item-{id} data-tag=pre-{ok ? \"yes\" : 'no'}><a href=https://example.com/{path}>ok</a></div>", &p, &RenderContext::new()).unwrap(),
+    "<div data-id=\"item-42&quot; onclick=alert(1)\" data-tag=\"pre-yes\"><a href=\"https://example.com/a/b\">ok</a></div>"
+  );
+  assert_eq!(render("<div {#if ok}class=active{/if} title=\"hi\">ok</div>", &p, &RenderContext::new()).unwrap(), "<div class=active title=\"hi\">ok</div>");
+}
+
+#[test]
+fn routes_direct_slot_outlets_via_static_slot_attributes() {
+  let ctx = ctx_with_components([
+    ("Inner", "<article><header><slot name=\"hdr\">inner-hdr</slot></header><main><slot>inner-body</slot></main><aside><slot name=\"dst\">inner-dst</slot></aside></article>"),
+    ("OuterDirect", "<Inner><slot name=\"hdr\" slot=\"hdr\" /><slot name=\"src\" slot=\"dst\">outer-dst-fb</slot><slot /></Inner>"),
+    ("OuterDefaultToNamed", "<Inner><slot slot=\"hdr\">default-hdr-fb</slot></Inner>"),
+    ("OuterEdgeAttrs", "<Inner><slot slot=\"\" /><slot slot /><slot slot={dyn_slot} /><slot name=\"hdr\" slot=\"first\" slot=\"hdr\" /></Inner>"),
+  ]);
+
+  // Direct `<slot name="hdr" slot="hdr" />` and `<slot name="src" slot="dst" />` route without polluting default slot.
+  assert_eq!(
+    render("<OuterDirect><h1 slot=\"hdr\">Title</h1><p slot=\"src\">FromSrc</p><span>Body</span></OuterDirect>", &HashMap::new(), &ctx).unwrap(),
+    "<article><header><h1>Title</h1></header><main><span>Body</span></main><aside><p>FromSrc</p></aside></article>"
+  );
+
+  // Absent forwarded slots fall back cleanly without polluting the default slot.
+  assert_eq!(render("<OuterDirect />", &HashMap::new(), &ctx).unwrap(), "<article><header>inner-hdr</header><main>inner-body</main><aside>outer-dst-fb</aside></article>");
+
+  // `<slot slot="hdr" />` routes caller's default slot into `Inner`'s `hdr` slot and leaves `Inner`'s default slot on fallback.
+  assert_eq!(
+    render("<OuterDefaultToNamed><em>MainAsHdr</em></OuterDefaultToNamed>", &HashMap::new(), &ctx).unwrap(),
+    "<article><header><em>MainAsHdr</em></header><main>inner-body</main><aside>inner-dst</aside></article>"
+  );
+  assert_eq!(render("<OuterDefaultToNamed />", &HashMap::new(), &ctx).unwrap(), "<article><header>default-hdr-fb</header><main>inner-body</main><aside>inner-dst</aside></article>");
+
+  // Empty, boolean, and dynamic `slot` attrs stay unrouted (default slot); repeated static `slot` uses last-wins.
+  assert_eq!(
+    render("<OuterEdgeAttrs><b slot=\"hdr\">Win</b></OuterEdgeAttrs>", &props([("dyn_slot", TemplateValue::from("dst"))]), &ctx).unwrap(),
+    "<article><header><b>Win</b></header><main>inner-body</main><aside>inner-dst</aside></article>"
+  );
+}
+
+#[test]
+fn many_named_slots_o1_lookup_replay_fallback_and_bounded_alloc_weight() {
+  use std::fmt::Write as _;
+
+  // 1. Component with 16 named slots (> SMALL_SLOTS = 8): lookup, replay, and missing-slot fallback.
+  let mut comp = String::from("<section>");
+  let mut call = String::from("<Many>");
+  let mut expected = String::from("<section>");
+  for i in 0..16 {
+    let _ = write!(comp, "<slot name=\"s{i}\">fb{i}</slot>|");
+    if i % 4 != 3 {
+      let _ = write!(call, "<span slot=\"s{i}\">v{i}</span>");
+      let _ = write!(expected, "<span>v{i}</span>|");
+    } else {
+      let _ = write!(expected, "fb{i}|");
+    }
+  }
+  comp.push_str("<slot name=\"s0\">fb0</slot>|<slot name=\"missing\">miss</slot></section>");
+  call.push_str("</Many>");
+  expected.push_str("<span>v0</span>|miss</section>");
+
+  let ctx = ctx_with_components([("Many", comp.as_str())]);
+  assert_eq!(render(&call, &HashMap::new(), &ctx).unwrap(), expected);
+
+  // 2. `alloc_weight_capped` exact parity and O(1) oversized collection rejection.
+  assert_eq!(cordis_template::alloc_weight_capped(&TemplateValue::List(vec![]), 0), 1);
+  assert_eq!(cordis_template::alloc_weight_capped(&TemplateValue::List(vec![]), 10), 1);
+  assert_eq!(cordis_template::alloc_weight_capped(&TemplateValue::Map(BTreeMap::new()), 0), 1);
+  assert_eq!(cordis_template::alloc_weight_capped(&TemplateValue::Map(BTreeMap::new()), 10), 1);
+
+  let big_list = TemplateValue::List(vec![TemplateValue::Int(1); 100_000]);
+  assert!(cordis_template::alloc_weight_capped(&big_list, 0) > 0);
+  assert!(cordis_template::alloc_weight_capped(&big_list, 10) > 10);
+  assert_eq!(cordis_template::alloc_weight_capped(&big_list, 100_001), 100_001);
+  assert_eq!(cordis_template::alloc_weight_capped(&big_list, usize::MAX), 100_001);
+
+  let mut big_map = BTreeMap::new();
+  for i in 0..50_000 {
+    big_map.insert(format!("k{i:05}"), TemplateValue::Int(i as i64));
+  }
+  let big_map_val = TemplateValue::Map(big_map);
+  let expected_map_weight = 1 + 50_000 * (6 + 1);
+  assert!(cordis_template::alloc_weight_capped(&big_map_val, 0) > 0);
+  assert!(cordis_template::alloc_weight_capped(&big_map_val, 10) > 10);
+  assert!(cordis_template::alloc_weight_capped(&big_map_val, expected_map_weight - 1) > expected_map_weight - 1);
+  assert_eq!(cordis_template::alloc_weight_capped(&big_map_val, expected_map_weight), expected_map_weight);
+  assert_eq!(cordis_template::alloc_weight_capped(&big_map_val, usize::MAX), expected_map_weight);
+}
+
+#[test]
+fn bounds_vm_comparisons_by_fuel_and_depth_with_nested_numeric_and_nan_semantics() {
+  use cordis_template::eval::{VmBudget, eval_expression};
+
+  // 1. Nested Int/Float equality and IEEE 754 NaN inequality.
+  let hosts = HostRegistry::new();
+  let env = props([
+    ("l_int", TemplateValue::List(vec![TemplateValue::Int(1), TemplateValue::Map(map([("n", TemplateValue::Int(2))]))])),
+    ("l_flt", TemplateValue::List(vec![TemplateValue::Float(1.0), TemplateValue::Map(map([("n", TemplateValue::Float(2.0))]))])),
+    ("nan_a", TemplateValue::List(vec![TemplateValue::Float(f64::NAN)])),
+    ("nan_b", TemplateValue::List(vec![TemplateValue::Float(f64::NAN)])),
+    ("s_a", TemplateValue::from("café_a")),
+    ("s_b", TemplateValue::from("café_b")),
+  ]);
+  let mut budget = VmBudget::new(VmLimits::default());
+  assert_eq!(eval_expression("l_int == l_flt", &env, &hosts, &mut budget).unwrap(), TemplateValue::Bool(true));
+  assert_eq!(eval_expression("l_int != l_flt", &env, &hosts, &mut budget).unwrap(), TemplateValue::Bool(false));
+  assert_eq!(eval_expression("nan_a == nan_b", &env, &hosts, &mut budget).unwrap(), TemplateValue::Bool(false));
+  assert_eq!(eval_expression("nan_a != nan_b", &env, &hosts, &mut budget).unwrap(), TemplateValue::Bool(true));
+  assert_eq!(eval_expression("s_a < s_b", &env, &hosts, &mut budget).unwrap(), TemplateValue::Bool(true));
+  assert_eq!(eval_expression("s_b > s_a", &env, &hosts, &mut budget).unwrap(), TemplateValue::Bool(true));
+
+  // 2. Fuel exhaustion on large string and container comparisons.
+  let big_str = "a".repeat(20_000);
+  let big_list = TemplateValue::List(vec![TemplateValue::Int(1); 5_000]);
+  let big_env = props([("sa", TemplateValue::String(big_str.clone())), ("sb", TemplateValue::String(big_str)), ("la", big_list.clone()), ("lb", big_list)]);
+  for expr in ["sa == sb", "sa < sb", "la == lb"] {
+    let mut low = VmBudget::new(VmLimits { max_fuel: 50, ..VmLimits::default() });
+    let err = eval_expression(expr, &big_env, &hosts, &mut low).unwrap_err();
+    assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::FuelExhausted { .. }, .. }), "expected FuelExhausted for `{expr}`, got {err:?}");
+  }
+
+  // 3. 10,000-level deep tree equality returns DepthExceeded on a 256 KiB stack without stack overflow.
+  let handle = std::thread::Builder::new()
+    .name("vm-eq-depth-test".to_owned())
+    .stack_size(256 * 1024)
+    .spawn(|| {
+      let a = build_nested_list(10_000, TemplateValue::Int(1));
+      let b = build_nested_list(10_000, TemplateValue::Int(1));
+      let mut deep_env = HashMap::new();
+      deep_env.insert("a".to_owned(), a);
+      deep_env.insert("b".to_owned(), b);
+      let mut bgt = VmBudget::new(VmLimits::default());
+      let err = eval_expression("a == b", &deep_env, &HostRegistry::new(), &mut bgt).unwrap_err();
+      assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::DepthExceeded { .. }, .. }), "expected DepthExceeded, got {err:?}");
+      for v in deep_env.into_values() {
+        drop_template_value_iteratively(v);
+      }
+    })
+    .expect("spawn bounded-stack thread");
+  handle.join().expect("deep-eq test thread panicked");
+}
+
+#[test]
+fn stop_keyword_matching_is_linear_and_enforces_exact_boundaries() {
+  use std::fmt::Write as _;
+
+  // 1. Thousands of `{:else if}` branches with large trailing whitespace compile linearly and render accurately.
+  let mut src = String::from("{#if flag}hit");
+  for i in 0..2_000 {
+    let _ = write!(src, "{{:else if x == {i}}}b{i}");
+  }
+  src.push_str("{:else}none{/if}");
+  src.push_str(&" ".repeat(64 * 1024));
+
+  let tpl = compile(&src);
+  let mut ctx = RenderContext::new();
+  ctx.limits.max_allocations = 128 * 1024;
+  let rendered = render_to_string(&tpl, &props([("flag", TemplateValue::Bool(false)), ("x", TemplateValue::Int(1_999))]), &ctx).unwrap();
+  assert!(rendered.starts_with("b1999"));
+
+  // 2. Exact keyword boundary acceptance (`{ /if }`, `{:else}`, `{:else if x}`) vs rejection (`{:elseif}`, `{/iffy}`, `{:else_if}`, `{/if2}`).
+  assert_eq!(render("{#if a}A{:else if b}B{:else}C{ /if }", &props([("a", TemplateValue::Bool(false)), ("b", TemplateValue::Bool(true))]), &RenderContext::new()).unwrap(), "B");
+  for bad in ["{#if a}ok{:elseif b}no{/if}", "{#if a}ok{/iffy}", "{#if a}ok{:else_if b}no{/if}", "{#if a}ok{/if2}"] {
+    assert!(matches!(TemplateCompiler::new().compile(bad), Err(TemplateError::Parse { .. })), "expected Parse error for `{bad}`");
+  }
 }

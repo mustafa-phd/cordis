@@ -155,6 +155,43 @@ pub fn template_value_from_postcard_map(bytes: &[u8]) -> Result<HashMap<String, 
   from_postcard_bounded(bytes)
 }
 
+pub fn alloc_weight_capped(value: &TemplateValue, limit: usize) -> usize {
+  let (mut total, mut st) = (0usize, vec![value]);
+  while let Some(node) = st.pop() {
+    match node {
+      TemplateValue::String(s) => total = total.saturating_add(s.len().max(1)),
+      TemplateValue::List(v) => {
+        total = total.saturating_add(1);
+        let lower = total.saturating_add(st.len()).saturating_add(v.len());
+        if lower > limit {
+          return lower;
+        }
+        st.extend(v);
+      }
+      TemplateValue::Map(m) => {
+        total = total.saturating_add(1);
+        let lower = total.saturating_add(st.len()).saturating_add(m.len().saturating_mul(2));
+        if lower > limit {
+          return lower;
+        }
+        for (k, v) in m {
+          total = total.saturating_add(k.len().max(1));
+          let bound = total.saturating_add(st.len()).saturating_add(1);
+          if bound > limit {
+            return bound;
+          }
+          st.push(v);
+        }
+      }
+      _ => total = total.saturating_add(1),
+    }
+    if total > limit {
+      return total;
+    }
+  }
+  total
+}
+
 pub const DEFAULT_SLOT: &str = "default";
 pub const TEMPLATE_HASH_DOMAIN: &[u8] = b"cordis-template-ir-v3\0";
 pub const DEFAULT_MAX_COMPONENT_DEPTH: usize = 32;
@@ -214,9 +251,12 @@ impl VmBudget {
   pub fn exit_depth(&mut self) {
     self.depth = self.depth.saturating_sub(1);
   }
-  pub fn consume_fuel(&mut self, sp: SourceSpan) -> Result<(), TemplateError> {
-    self.fuel_remaining = self.fuel_remaining.checked_sub(1).ok_or_else(|| TemplateError::vm(VmErrorKind::FuelExhausted { limit: self.limits.max_fuel }, sp))?;
+  pub fn charge_fuel(&mut self, units: u64, sp: SourceSpan) -> Result<(), TemplateError> {
+    self.fuel_remaining = self.fuel_remaining.checked_sub(units).ok_or_else(|| TemplateError::vm(VmErrorKind::FuelExhausted { limit: self.limits.max_fuel }, sp))?;
     Ok(())
+  }
+  pub fn consume_fuel(&mut self, sp: SourceSpan) -> Result<(), TemplateError> {
+    self.charge_fuel(1, sp)
   }
   pub fn charge_loop_iteration(&mut self, sp: SourceSpan) -> Result<(), TemplateError> {
     self.loop_iterations = self.loop_iterations.saturating_add(1);
@@ -638,7 +678,7 @@ impl<'a, 'e> EvalVal<'a, 'e> {
       Self::Borrowed(v) => Ok(Cow::Borrowed(v)),
       Self::Owned(v) => Ok(Cow::Owned(v)),
       Self::Local(v) => {
-        budget.charge_alloc(v.alloc_weight_capped(budget.remaining_alloc()), sp)?;
+        budget.charge_alloc(alloc_weight_capped(v, budget.remaining_alloc()), sp)?;
         Ok(Cow::Owned(v.clone()))
       }
     }
@@ -726,7 +766,7 @@ fn map_get<'a, 'e>(v: EvalVal<'a, 'e>, k: &str) -> EvalVal<'a, 'e> {
 fn props_merged_weight_capped(props: Props<'_>, schema: Option<&PropSchema>, limit: usize) -> usize {
   let mut total = 1usize;
   let mut add_entry = |k: &str, v: &TemplateValue| -> bool {
-    total = total.saturating_add(k.len().max(1)).saturating_add(v.alloc_weight_capped(limit.saturating_sub(total)));
+    total = total.saturating_add(k.len().max(1)).saturating_add(alloc_weight_capped(v, limit.saturating_sub(total)));
     total > limit
   };
   match props {
@@ -866,16 +906,13 @@ where
       let (l, r) = (eval_expr_val(left, env, frames, hosts, budget, sp)?, eval_expr_val(right, env, frames, hosts, budget, sp)?);
       let res = match op {
         BinOp::Eq | BinOp::Ne => {
-          let eq = match (l.as_ref(), r.as_ref()) {
-            (TemplateValue::Int(x), TemplateValue::Float(y)) | (TemplateValue::Float(y), TemplateValue::Int(x)) => (*x as f64) == *y,
-            (a, b) => a == b,
-          };
+          let eq = eval_value_eq(l.as_ref(), r.as_ref(), budget, sp)?;
           TemplateValue::Bool(if *op == BinOp::Eq { eq } else { !eq })
         }
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
           let ord = match (l.as_ref(), r.as_ref()) {
             (TemplateValue::Int(x), TemplateValue::Int(y)) => x.cmp(y),
-            (TemplateValue::String(x), TemplateValue::String(y)) => x.cmp(y),
+            (TemplateValue::String(x), TemplateValue::String(y)) => eval_str_cmp(x, y, budget, sp)?,
             _ => as_f64(l.as_ref())
               .zip(as_f64(r.as_ref()))
               .and_then(|(a, b)| a.partial_cmp(&b))
@@ -891,7 +928,7 @@ where
         BinOp::Add if matches!(l.as_ref(), TemplateValue::String(_)) || matches!(r.as_ref(), TemplateValue::String(_)) => {
           let (a, b) = (l.as_ref(), r.as_ref());
           let rem_now = budget.remaining_alloc();
-          let pre = a.alloc_weight_capped(rem_now).saturating_add(b.alloc_weight_capped(rem_now));
+          let pre = alloc_weight_capped(a, rem_now).saturating_add(alloc_weight_capped(b, rem_now));
           budget.charge_alloc(pre, sp)?;
           let s = format!("{a}{b}");
           if s.len() > pre {
@@ -908,7 +945,7 @@ where
       let func = hosts.get(name).ok_or_else(|| TemplateError::vm(VmErrorKind::UnknownHostFunction(name.clone()), sp))?;
       let evaluated: Vec<_> = args.iter().map(|a| eval_expr_owned(a, env, frames, hosts, budget, sp)).collect::<Result<_, _>>()?;
       let out = func(&evaluated).map_err(|m| TemplateError::vm(VmErrorKind::HostCallFailed(m), sp))?;
-      budget.charge_alloc(out.alloc_weight_capped(budget.remaining_alloc()), sp)?;
+      budget.charge_alloc(alloc_weight_capped(&out, budget.remaining_alloc()), sp)?;
       Ok(EvalVal::Owned(out))
     }
     Expr::List(items) => {
@@ -917,6 +954,100 @@ where
       Ok(EvalVal::Owned(TemplateValue::List(out)))
     }
   }
+}
+
+const STR_CMP_CHUNK: usize = 64;
+
+fn eval_str_cmp(a: &str, b: &str, budget: &mut VmBudget, sp: SourceSpan) -> Result<Ordering, TemplateError> {
+  let (ab, bb) = (a.as_bytes(), b.as_bytes());
+  let min_len = ab.len().min(bb.len());
+  let mut off = 0usize;
+  while off < min_len {
+    budget.charge_fuel(1, sp)?;
+    let end = (off + STR_CMP_CHUNK).min(min_len);
+    match ab[off..end].cmp(&bb[off..end]) {
+      Ordering::Equal => off = end,
+      ord => return Ok(ord),
+    }
+  }
+  Ok(ab.len().cmp(&bb.len()))
+}
+
+fn eval_value_eq(left: &TemplateValue, right: &TemplateValue, budget: &mut VmBudget, sp: SourceSpan) -> Result<bool, TemplateError> {
+  let mut stack = vec![(left, right, budget.depth)];
+  while let Some((l, r, depth)) = stack.pop() {
+    match (l, r) {
+      (TemplateValue::Null, TemplateValue::Null) => {}
+      (TemplateValue::Bool(a), TemplateValue::Bool(b)) => {
+        if a != b {
+          return Ok(false);
+        }
+      }
+      (TemplateValue::Int(a), TemplateValue::Int(b)) => {
+        if a != b {
+          return Ok(false);
+        }
+      }
+      (TemplateValue::Float(a), TemplateValue::Float(b)) => {
+        if a != b {
+          return Ok(false);
+        }
+      }
+      (TemplateValue::Int(a), TemplateValue::Float(b)) | (TemplateValue::Float(b), TemplateValue::Int(a)) => {
+        if (*a as f64) != *b {
+          return Ok(false);
+        }
+      }
+      (TemplateValue::String(a), TemplateValue::String(b)) => {
+        if a.len() != b.len() {
+          return Ok(false);
+        }
+        if eval_str_cmp(a, b, budget, sp)? != Ordering::Equal {
+          return Ok(false);
+        }
+      }
+      (TemplateValue::List(a), TemplateValue::List(b)) => {
+        if a.len() != b.len() {
+          return Ok(false);
+        }
+        if a.is_empty() {
+          continue;
+        }
+        let next_depth = depth.saturating_add(1);
+        if next_depth > budget.limits.max_depth {
+          return Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit: budget.limits.max_depth }, sp));
+        }
+        budget.charge_fuel(a.len() as u64, sp)?;
+        for (x, y) in a.iter().zip(b.iter()).rev() {
+          stack.push((x, y, next_depth));
+        }
+      }
+      (TemplateValue::Map(a), TemplateValue::Map(b)) => {
+        if a.len() != b.len() {
+          return Ok(false);
+        }
+        if a.is_empty() {
+          continue;
+        }
+        let next_depth = depth.saturating_add(1);
+        if next_depth > budget.limits.max_depth {
+          return Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit: budget.limits.max_depth }, sp));
+        }
+        budget.charge_fuel(a.len() as u64, sp)?;
+        for (k, v) in a {
+          if k.len() > STR_CMP_CHUNK {
+            budget.charge_fuel((k.len() / STR_CMP_CHUNK) as u64, sp)?;
+          }
+          let Some(rv) = b.get(k) else {
+            return Ok(false);
+          };
+          stack.push((v, rv, next_depth));
+        }
+      }
+      _ => return Ok(false),
+    }
+  }
+  Ok(true)
 }
 
 fn as_f64(v: &TemplateValue) -> Option<f64> {
@@ -963,7 +1094,7 @@ fn eval_expr_owned(expr: &Expr, env: &EvalEnv<'_, '_>, frames: Option<&LoopFrame
   match eval_expr(expr, env, frames, hosts, budget, sp)? {
     Cow::Owned(v) => Ok(v),
     Cow::Borrowed(v) => {
-      budget.charge_alloc(v.alloc_weight_capped(budget.remaining_alloc()), sp)?;
+      budget.charge_alloc(alloc_weight_capped(v, budget.remaining_alloc()), sp)?;
       Ok(v.clone())
     }
   }
@@ -1403,7 +1534,7 @@ impl<'a> Scanner<'a> {
         }
         BlockMode::HtmlAttrs => Err(TemplateError::parse("raw `{@html ...}` expression is not allowed in HTML start-tag attribute position", sp)),
       }
-    } else if matches!(t, ":else" | "/if" | "/each") || strip_kw(t, ":else").is_some() {
+    } else if matches!(t, ":else" | "/if" | "/each") || has_kw(t, ":else") {
       let err_sp = if matches!(mode, BlockMode::HtmlAttrs) { sp } else { self.sp(t_off) };
       Err(TemplateError::parse(format!("unexpected block directive `{{{t}}}`"), err_sp))
     } else {
@@ -1556,9 +1687,6 @@ impl<'a> Scanner<'a> {
         if !(strip_slot_attr && attr_name.eq_ignore_ascii_case("slot")) {
           lit.push_str(&self.src[ws_start..self.i]);
         }
-        if attr.trailing_eq {
-          return Ok(false);
-        }
         continue;
       };
 
@@ -1603,6 +1731,9 @@ impl<'a> Scanner<'a> {
         lit.push_str(&self.src[ws_start..val_start]);
         lit.push(q);
         if parts.iter().all(|p| matches!(p, IrOp::StaticHtml(_))) {
+          if quoted.is_none() {
+            escape_static_dquotes(&mut parts);
+          }
           push_static_parts(lit, parts);
           lit.push(q);
         } else {
@@ -1624,7 +1755,7 @@ impl<'a> Scanner<'a> {
         Self::push_ops(ops, parts);
         lit.push(q);
       } else {
-        let parts = self.scan_sub_range(raw_start, raw_end, EscapeContext::AttrQuoted)?;
+        let mut parts = self.scan_sub_range(raw_start, raw_end, EscapeContext::AttrQuoted)?;
         if parts.len() == 1
           && let IrOp::TextExpr { expr, span, .. } = &parts[0]
         {
@@ -1635,6 +1766,7 @@ impl<'a> Scanner<'a> {
           lit.push_str(&self.src[ws_start..val_start]);
           lit.push('"');
           Self::push_text(ops, &std::mem::take(lit));
+          escape_static_dquotes(&mut parts);
           Self::push_ops(ops, parts);
           lit.push('"');
         }
@@ -1723,6 +1855,7 @@ impl<'a> Scanner<'a> {
         ops
       };
       let mut slot_name = None;
+      let mut routed_slot = None;
       let mut cur = 0usize;
       while let Some((k, v, next)) = scan_component_attr(header, cur, header_base, |off| self.sp(off))? {
         if k == "name" {
@@ -1730,10 +1863,17 @@ impl<'a> Scanner<'a> {
             ComponentAttrVal::Quoted(s) | ComponentAttrVal::Unquoted(s) => Some(s.to_owned()),
             _ => None,
           };
+        } else if extract_slot_prop && k == "slot" {
+          match v {
+            ComponentAttrVal::Quoted(s) | ComponentAttrVal::Unquoted(s) if !s.is_empty() => {
+              routed_slot = Some(s.to_owned());
+            }
+            _ => {}
+          }
         }
         cur = next;
       }
-      return Ok(Some((IrOp::SlotOutlet { name: slot_name, fallback: children }, None)));
+      return Ok(Some((IrOp::SlotOutlet { name: slot_name, fallback: children }, routed_slot)));
     }
 
     let mut props = Vec::new();
@@ -1789,7 +1929,30 @@ enum BlockMode {
 }
 
 fn is_stop_kw(rest: &str, stop_kws: &[&str]) -> bool {
-  !stop_kws.is_empty() && rest.starts_with('{') && !rest.starts_with("{{") && stop_kws.iter().any(|kw| strip_kw(rest[1..].trim_start(), kw).is_some())
+  if stop_kws.is_empty() || !rest.starts_with('{') || rest.starts_with("{{") {
+    return false;
+  }
+  let trimmed = rest[1..].trim_start();
+  stop_kws.iter().any(|kw| has_kw(trimmed, kw))
+}
+
+fn escape_static_dquotes(ops: &mut [IrOp]) {
+  for op in ops {
+    match op {
+      IrOp::StaticHtml(s) if s.contains('"') => *s = s.replace('"', "&quot;"),
+      IrOp::Conditional { branches, else_ops } => {
+        for (_, _, bops) in branches {
+          escape_static_dquotes(bops);
+        }
+        escape_static_dquotes(else_ops);
+      }
+      IrOp::Loop { body, else_ops, .. } => {
+        escape_static_dquotes(body);
+        escape_static_dquotes(else_ops);
+      }
+      _ => {}
+    }
+  }
 }
 
 fn decode_sanitized_static_parts(ops: &mut [IrOp]) {
@@ -1921,12 +2084,11 @@ struct HtmlAttrItem<'a> {
   name: &'a str,
   after_name: usize,
   val: Option<(usize, Option<char>, usize, usize)>,
-  trailing_eq: bool,
   next: usize,
 }
 
 fn update_block_depth(depth: &mut usize, inner: &str) {
-  if strip_kw(inner, "#if").is_some() || strip_kw(inner, "#each").is_some() {
+  if has_kw(inner, "#if") || has_kw(inner, "#each") {
     *depth += 1;
   } else if matches!(inner, "/if" | "/each") {
     *depth = depth.saturating_sub(1);
@@ -1947,14 +2109,14 @@ fn scan_html_attr_item<'a>(src: &'a str, start: usize, end: usize, stop_kws: &[&
     p += 1;
   }
   if p >= end || bytes[p] != b'=' {
-    return Ok(Some(HtmlAttrItem { name, after_name, val: None, trailing_eq: false, next: after_name }));
+    return Ok(Some(HtmlAttrItem { name, after_name, val: None, next: after_name }));
   }
   p += 1;
   while p < end && bytes[p].is_ascii_whitespace() {
     p += 1;
   }
   if p >= end {
-    return Ok(Some(HtmlAttrItem { name, after_name, val: None, trailing_eq: true, next: p }));
+    return Err(TemplateError::parse("missing HTML attribute value after `=`", sp(p)));
   }
   let val_start = p;
   let qb = bytes[val_start];
@@ -1962,10 +2124,13 @@ fn scan_html_attr_item<'a>(src: &'a str, start: usize, end: usize, stop_kws: &[&
     let end_q = scan_quoted_attr_end(src, val_start, end, qb).ok_or_else(|| TemplateError::parse("unclosed attribute quote", sp(val_start)))?;
     (Some(qb as char), val_start + 1, end_q, end_q + 1)
   } else {
-    let end_u = scan_unquoted_attr_end(src, val_start, end, stop_kws, sp)?;
+    let end_u = scan_unquoted_attr_end(src, val_start, end, stop_kws, &sp)?;
+    if val_start == end_u {
+      return Err(TemplateError::parse("missing HTML attribute value after `=`", sp(val_start)));
+    }
     (None, val_start, end_u, end_u)
   };
-  Ok(Some(HtmlAttrItem { name, after_name, val: Some((val_start, quoted, raw_start, raw_end)), trailing_eq: false, next }))
+  Ok(Some(HtmlAttrItem { name, after_name, val: Some((val_start, quoted, raw_start, raw_end)), next }))
 }
 
 fn peek_static_slot_attr(rest: &str) -> Option<String> {
@@ -2040,6 +2205,9 @@ fn scan_unquoted_attr_end(src: &str, start: usize, end: usize, stop_kws: &[&str]
     let b = bytes[p];
     if b.is_ascii_whitespace() || b == b'>' || (b == b'/' && bytes.get(p + 1) == Some(&b'>') && p + 1 < end) {
       break;
+    }
+    if matches!(b, b'"' | b'\'') {
+      return Err(TemplateError::parse("unexpected quote in unquoted HTML attribute value", sp(p)));
     }
     if b == b'{' {
       if bytes.get(p + 1) == Some(&b'{') && p + 1 < end {
@@ -2141,8 +2309,8 @@ fn scan_component_attr<'a>(header: &'a str, mut p: usize, base_off: usize, sp: i
   }
 }
 
-fn strip_kw<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
-  strip_kw_rel(s, kw).map(|(rest, _)| rest)
+fn has_kw(s: &str, kw: &str) -> bool {
+  s.strip_prefix(kw).is_some_and(|r| r.as_bytes().first().is_none_or(|&b| b.is_ascii_whitespace() || b == b'}'))
 }
 
 fn strip_kw_rel<'a>(s: &'a str, kw: &str) -> Option<(&'a str, usize)> {
@@ -2350,7 +2518,7 @@ fn write_val(v: &TemplateValue, budget: &mut VmBudget, sp: SourceSpan, segs: &mu
     TemplateValue::Float(f) => write_num_mode(f, budget, sp, segs, mode)?,
     TemplateValue::String(s) => write_str_mode(s, budget, sp, segs, mode, 0)?,
     other => {
-      let pre = other.alloc_weight_capped(budget.remaining_alloc());
+      let pre = alloc_weight_capped(other, budget.remaining_alloc());
       budget.charge_alloc(pre, sp)?;
       let s = other.to_json_string();
       write_str_mode(&s, budget, sp, segs, mode, pre)?;
@@ -2434,10 +2602,10 @@ enum SlotAction {
 const SMALL_SLOTS: usize = 8;
 
 #[allow(clippy::large_enum_variant)]
-enum SlotStates {
+enum SlotStates<'a> {
   Single(RefCell<SlotState>),
   Small([RefCell<SlotState>; SMALL_SLOTS]),
-  Many(Vec<RefCell<SlotState>>),
+  Many(HashMap<&'a str, (&'a [IrOp], RefCell<SlotState>)>),
 }
 
 fn find_slot<'a, 'b>(slots: &'a BTreeMap<String, Vec<IrOp>>, cells: &'b [RefCell<SlotState>], key: &str) -> Option<(&'a [IrOp], &'b RefCell<SlotState>)> {
@@ -2452,7 +2620,7 @@ struct FrameScope<'a> {
 
 struct SlotScope<'a> {
   slots: &'a BTreeMap<String, Vec<IrOp>>,
-  states: SlotStates,
+  states: SlotStates<'a>,
   scope: FrameScope<'a>,
   env: &'a EvalEnv<'a, 'a>,
   frames: Option<&'a LoopFrame<'a>>,
@@ -2463,7 +2631,7 @@ impl<'a> SlotScope<'a> {
     let states = match slots.len() {
       1 => SlotStates::Single(RefCell::new(SlotState::Unrendered)),
       2..=SMALL_SLOTS => SlotStates::Small([const { RefCell::new(SlotState::Unrendered) }; SMALL_SLOTS]),
-      _ => SlotStates::Many((0..slots.len()).map(|_| RefCell::new(SlotState::Unrendered)).collect()),
+      _ => SlotStates::Many(slots.iter().map(|(k, ops)| (k.as_str(), (ops.as_slice(), RefCell::new(SlotState::Unrendered)))).collect()),
     };
     Self { slots, states, scope, env, frames, parent_slots }
   }
@@ -2471,7 +2639,7 @@ impl<'a> SlotScope<'a> {
     match &self.states {
       SlotStates::Single(cell) => self.slots.iter().next().filter(|(k, _)| k.as_str() == key).map(|(_, ops)| (ops.as_slice(), cell)),
       SlotStates::Small(cells) => find_slot(self.slots, cells, key),
-      SlotStates::Many(cells) => find_slot(self.slots, cells, key),
+      SlotStates::Many(map) => map.get(key).map(|(ops, cell)| (*ops, cell)),
     }
   }
 }
