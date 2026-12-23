@@ -537,3 +537,20 @@ async fn out_of_order_slots_block_foreign_content_template_breakouts_including_s
   let valid_nested = collect_slot(fragment([raw("<template id=\"nested\"><div>"), raw("hello</div></template>")])).await;
   assert_eq!(valid_nested, "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><template id=\"nested\"><div>hello</div></template></template><script>$cordisRC(0)</script></body></html>");
 }
+
+#[tokio::test]
+async fn deferred_suspense_slot_streams_large_unclosed_raw_html_in_linear_time() {
+  let payload = format!("{}</template", "<div ".repeat(20_000));
+  assert!(payload.len() >= 96 * 1024);
+  let expected_inner = format!("{}&lt;/template", "<div ".repeat(20_000));
+
+  let start = std::time::Instant::now();
+  let page = document("en", h("head"), h("body").child(suspense("loading", async move { raw(payload) })));
+  let mut stream = render_stream(page);
+  let _shell = stream.next().await.unwrap().unwrap();
+  let chunk = stream.next().await.unwrap().unwrap();
+  assert!(stream.next().await.is_none());
+
+  assert!(start.elapsed() < std::time::Duration::from_secs(2), "deferred suspense slot took {:?} on 96KB+ unclosed tag openers", start.elapsed());
+  assert_eq!(chunk, format!("<template id=\"cordis-c-0\" data-cordis-c=\"0\">{expected_inner}</template><script>$cordisRC(0)</script></body></html>"));
+}
