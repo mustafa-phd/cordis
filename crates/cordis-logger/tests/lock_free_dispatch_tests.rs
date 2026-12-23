@@ -1,43 +1,21 @@
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Barrier, Mutex};
-use std::thread;
+#![forbid(unsafe_code)]
 
-use cordis_logger::{Exporter, ExporterConfig, LogLevelFilter, LogValue, LoggerLevel, LoggerService, LoggerType, Message, RedactConfig};
+mod common;
 
-struct RecordingExporter {
-  cfg: ExporterConfig,
-  records: Mutex<Vec<Arc<Message>>>,
-}
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
-impl RecordingExporter {
-  fn new(cfg: ExporterConfig) -> Self {
-    Self { cfg, records: Mutex::new(Vec::new()) }
-  }
+use cordis_logger::{Exporter, ExporterConfig, LogLevelFilter, LogValue, LoggerLevel, LoggerService, LoggerType, RedactConfig};
 
-  fn snapshot(&self) -> Vec<Arc<Message>> {
-    self.records.lock().unwrap().clone()
-  }
-}
-
-impl Exporter for RecordingExporter {
-  fn config(&self) -> ExporterConfig {
-    self.cfg.clone()
-  }
-
-  fn export(&self, message: &Message) -> Result<(), String> {
-    self.records.lock().unwrap().push(Arc::new(message.clone()));
-    Ok(())
-  }
-
-  fn export_shared(&self, message: &Arc<Message>) -> Result<(), String> {
-    self.records.lock().unwrap().push(Arc::clone(message));
-    Ok(())
-  }
-}
+use crate::common::{RecordingExporter, service_without_console};
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn concurrent_dispatch_and_dynamic_registry_updates_are_lock_free_and_consistent() {
+  use std::collections::HashSet;
+  use std::sync::Barrier;
+  use std::thread;
+
   let svc = LoggerService::new();
   if let Some(cid) = svc.console_exporter_id() {
     assert!(svc.remove_exporter(cid));
@@ -138,7 +116,7 @@ fn concurrent_dispatch_and_dynamic_registry_updates_are_lock_free_and_consistent
   svc.register_exporter(Arc::clone(&fallback_exp) as Arc<dyn Exporter>);
   assert!(cached.is_enabled(LoggerLevel::Debug.as_u8()));
   cached.debug(vec![LogValue::from("after-invalidation")]);
-  assert_eq!(fallback_exp.snapshot().len(), 1);
+  assert_eq!(fallback_exp.len(), 1);
 }
 
 #[test]
@@ -160,7 +138,7 @@ fn logger_bindings_disabled_zero_side_effects_and_redaction() {
   bound_logger.log(LoggerType::Error, LoggerLevel::Off.as_u8(), vec![LogValue::from("off-level")]);
   assert_eq!(svc.sequence_number(), 0);
   assert!(svc.buffer_snapshot().is_empty());
-  assert!(sink.snapshot().is_empty());
+  assert!(sink.is_empty());
 
   // Enabled log with redaction redacts without mutating logger bindings.
   svc.set_redact_config(RedactConfig::new(["token"]).with_censor("***"));
@@ -209,10 +187,7 @@ fn hierarchical_filter_and_default_only_exporter_resolution() {
   assert_eq!(empty_levels.effective_level("a:b", Some(LoggerLevel::Debug.as_u8())), LoggerLevel::Debug.as_u8());
   assert_eq!(empty_levels.effective_level("a:b", None), LoggerLevel::Info.as_u8());
 
-  let svc = LoggerService::new();
-  if let Some(cid) = svc.console_exporter_id() {
-    svc.remove_exporter(cid);
-  }
+  let svc = service_without_console();
   svc.refresh_env_log_filter_from(|k| (k == "CORDIS_LOG_LEVEL").then(|| "app=info,other=debug".to_owned()));
 
   let hierarchical_filter = LogLevelFilter::parse("app=warn,app:http=debug,app:http:health=off,*=error").expect("valid filter");
@@ -254,12 +229,8 @@ fn hierarchical_filter_and_default_only_exporter_resolution() {
 fn no_default_features_json_format_returns_error() {
   use cordis_logger::{ConsoleExporter, OutputFormat};
 
-  let exp = ConsoleExporter::with_writer(ExporterConfig::new().with_format(OutputFormat::Json), Vec::<u8>::new());
-  let svc = LoggerService::new();
-  if let Some(cid) = svc.console_exporter_id() {
-    svc.remove_exporter(cid);
-  }
-  let exp = Arc::new(exp);
+  let exp = Arc::new(ConsoleExporter::with_writer(ExporterConfig::new().with_format(OutputFormat::Json), Vec::<u8>::new()));
+  let svc = service_without_console();
   svc.register_exporter(Arc::clone(&exp) as Arc<dyn Exporter>);
   svc.logger("test").info(vec![LogValue::from("hello")]);
   svc.flush();
@@ -321,12 +292,7 @@ fn redact_dotted_and_wildcard_edge_cases() {
 
 #[test]
 fn static_bindings_redaction_cache_hot_reload_and_no_match_preservation() {
-  use std::collections::BTreeMap;
-
-  let svc = LoggerService::new();
-  if let Some(cid) = svc.console_exporter_id() {
-    svc.remove_exporter(cid);
-  }
+  let svc = service_without_console();
   let sink = Arc::new(RecordingExporter::new(ExporterConfig::new().with_default_level(LoggerLevel::Info.as_u8())));
   svc.register_exporter(Arc::clone(&sink) as Arc<dyn Exporter>);
 
@@ -413,50 +379,19 @@ fn static_bindings_redaction_cache_hot_reload_and_no_match_preservation() {
 fn multi_record_framed_postcard_console_and_file_exporters_with_per_exporter_redaction() {
   use cordis_logger::{ConsoleExporter, FileExporter, FileExporterConfig, OutputFormat};
 
-  struct SharedBuf(Arc<Mutex<Vec<u8>>>);
-  impl std::io::Write for SharedBuf {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-      self.0.lock().unwrap().extend_from_slice(buf);
-      Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-      Ok(())
-    }
-  }
+  use crate::common::{SharedBuf, TempDirGuard, decode_postcard_frames};
 
-  fn decode_frames(mut raw: &[u8]) -> Vec<Message> {
-    let mut out = Vec::new();
-    while !raw.is_empty() {
-      assert!(raw.len() >= 4, "truncated frame length header");
-      let len = u32::from_be_bytes(raw[..4].try_into().unwrap()) as usize;
-      raw = &raw[4..];
-      assert!(raw.len() >= len, "truncated frame body: need {len}, have {}", raw.len());
-      out.push(Message::from_postcard(&raw[..len]).expect("decode framed postcard message"));
-      raw = &raw[len..];
-    }
-    out
-  }
-
-  let dir = std::env::temp_dir().join(format!("cordis-logger-postcard-frames-{}", std::process::id()));
-  let _ = std::fs::remove_dir_all(&dir);
-  std::fs::create_dir_all(&dir).expect("create temp dir");
+  let dir = TempDirGuard::new("postcard-frames");
   let file_path = dir.join("events.bin");
+  let (console_redact_writer, console_redact_buf) = SharedBuf::pair();
+  let (console_nomatch_writer, console_nomatch_buf) = SharedBuf::pair();
 
-  let console_redact_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
-  let console_nomatch_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
-
-  let svc = LoggerService::new();
-  if let Some(cid) = svc.console_exporter_id() {
-    svc.remove_exporter(cid);
-  }
+  let svc = service_without_console();
   svc.register_exporter(Arc::new(ConsoleExporter::with_writer(
     ExporterConfig::new().with_format(OutputFormat::Postcard).with_redact(RedactConfig::new(["exp.secret"]).with_censor("[EXP]")),
-    SharedBuf(Arc::clone(&console_redact_buf)),
+    console_redact_writer,
   )));
-  svc.register_exporter(Arc::new(ConsoleExporter::with_writer(
-    ExporterConfig::new().with_format(OutputFormat::Postcard).with_redact(RedactConfig::new(["does.not.match"])),
-    SharedBuf(Arc::clone(&console_nomatch_buf)),
-  )));
+  svc.register_exporter(Arc::new(ConsoleExporter::with_writer(ExporterConfig::new().with_format(OutputFormat::Postcard).with_redact(RedactConfig::new(["does.not.match"])), console_nomatch_writer)));
   svc.register_exporter(Arc::new(
     FileExporter::new(
       FileExporterConfig::new(&file_path).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Postcard).with_redact(RedactConfig::new(["file.**"]).with_remove(true))),
@@ -473,10 +408,9 @@ fn multi_record_framed_postcard_console_and_file_exporters_with_per_exporter_red
   log.info(vec!["small-3".into()]);
   svc.flush();
 
-  let console_redacted = decode_frames(&console_redact_buf.lock().unwrap());
-  let console_nomatch = decode_frames(&console_nomatch_buf.lock().unwrap());
-  let file_frames = decode_frames(&std::fs::read(&file_path).expect("read postcard file"));
-  let _ = std::fs::remove_dir_all(&dir);
+  let console_redacted = decode_postcard_frames(&console_redact_buf.lock().unwrap());
+  let console_nomatch = decode_postcard_frames(&console_nomatch_buf.lock().unwrap());
+  let file_frames = decode_postcard_frames(&std::fs::read(&file_path).expect("read postcard file"));
 
   assert_eq!(console_redacted.len(), 5);
   assert_eq!(console_nomatch.len(), 5);
