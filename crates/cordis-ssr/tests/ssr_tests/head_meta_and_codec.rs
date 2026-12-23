@@ -558,7 +558,9 @@ fn island_hydration_markers_and_encoded_props_escaping() {
 
   let props_bytes = postcard::to_allocvec(&props).expect("postcard props");
   let rendered = render_sync(Html::Island(Cow::Borrowed("counter\"<1>"), props_bytes.clone(), None, Box::new(h("button").text("7"))));
-  assert_eq!(rendered, format!("<cordis-island data-cordis-island=\"counter&quot;&lt;1&gt;\" data-cordis-props=\"{encoded}\"><button>7</button></cordis-island>"));
+  let (island_html, runtime_script) = rendered.split_once("<script>").expect("island hydration runtime script");
+  assert_eq!(island_html, format!("<cordis-island data-cordis-island=\"counter&quot;&lt;1&gt;\" data-cordis-props=\"{encoded}\"><button>7</button></cordis-island>"));
+  assert!(runtime_script.contains("customElements.define('cordis-island'") && runtime_script.ends_with("</script>"));
   assert!(!rendered.contains("\"initial\""));
 
   for (name, directive, child, expected) in [
@@ -584,7 +586,10 @@ fn island_hydration_markers_and_encoded_props_escaping() {
     ),
     ("Chart", Some(ClientDirective::Only(None)), Html::Empty, format!("<cordis-island data-cordis-island=\"Chart\" data-cordis-client=\"only\" data-cordis-props=\"{encoded}\"></cordis-island>")),
   ] {
-    assert_eq!(render_sync(Html::Island(Cow::Borrowed(name), props_bytes.clone(), directive, Box::new(child))), expected);
+    let out = render_sync(Html::Island(Cow::Borrowed(name), props_bytes.clone(), directive, Box::new(child)));
+    let (markup, script) = out.split_once("<script>").expect("island hydration runtime script");
+    assert_eq!(markup, expected);
+    assert!(script.contains("customElements.define('cordis-island'") && script.ends_with("</script>"));
   }
 
   for (name, raw_props, directive, expected) in [

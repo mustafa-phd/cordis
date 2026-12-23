@@ -460,6 +460,7 @@ pub const DEFAULT_BOUNDARY_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
 const CLOSING_TAIL: &str = "</body></html>";
 const SWAP_RUNTIME_BODY: &str = "window.$cordisRC=(function(){var hk;function k(e){var n=e.tagName;if(n==='TITLE')return 't';if(n==='META'){if(e.hasAttribute('charset'))return 'mc';var a=e.getAttribute('name');if(a!==null)return 'mn:'+a.toLowerCase();a=e.getAttribute('property');if(a!==null)return 'mp:'+a.toLowerCase();}if(n==='LINK'){var r=(e.getAttribute('rel')||'').toLowerCase();if(r==='canonical')return 'lc';var u=e.getAttribute('href');if(u!==null){if(r==='stylesheet')return 'e:s:'+u;if(r==='modulepreload')return 'e:m:'+u;if(r==='preload'){var t=e.getAttribute('as');return 'e:p:'+(t===null?'0':'1'+t.toLowerCase())+'\\x00'+u;}}}return '';}function mh(h){if(!document.head)return;if(!hk){hk=Object.create(null);for(var c=document.head.firstElementChild;c;c=c.nextElementSibling){var y=k(c);if(y)hk[y]=c;}}while(h.content.firstChild){var n=h.content.firstChild;if(n.nodeType===1){var y=k(n);if(y){if(y.slice(0,2)==='e:'&&hk[y]){n.remove();continue;}var ex=hk[y];if(ex&&ex.parentNode){ex.replaceWith(n);hk[y]=n;continue;}hk[y]=n;}}document.head.appendChild(n);}h.remove();}return function(i){var h=document.getElementById('cordis-head-'+i);if(h)mh(h);var t=document.getElementById('cordis-c-'+i),s=document.getElementById('cordis-s-'+i);if(t&&s){var end='/cordis-s-'+i,a=document.activeElement,f=false,n=s.nextSibling;while(n){if(n.nodeType===8&&n.nodeValue===end){n.remove();break;}if(a&&(n===a||(n.contains&&n.contains(a))))f=true;var nx=n.nextSibling;n.remove();n=nx;}var al=!!t.content.querySelector('[role=\"alert\"]'),e=null,fb=false;if(f){e=t.content.querySelector('a[href],button:not([disabled]),input:not([disabled]):not([type=\"hidden\"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex=\"-1\"])');if(!e){e=t.content.firstElementChild;fb=true;}}s.replaceWith(t.content);t.remove();if(e){if(fb)e.setAttribute('tabindex','-1');if(e.focus)e.focus({preventScroll:true});}if(!al&&document.body){var lr=document.getElementById('cordis-live');if(!lr){lr=document.createElement('div');lr.id='cordis-live';lr.setAttribute('role','status');lr.setAttribute('aria-live','polite');lr.setAttribute('aria-atomic','true');lr.style.cssText='position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap';document.body.appendChild(lr);}lr.textContent='';setTimeout(function(){lr.textContent='Content updated';},0);}}if(document.currentScript)document.currentScript.remove();};})();if(document.currentScript)document.currentScript.remove();";
+const ISLAND_RUNTIME_BODY: &str = "if(!customElements.get('cordis-island'))customElements.define('cordis-island',class extends HTMLElement{connectedCallback(){if(this._h)return;this._x();var t=this,c=t.getAttribute('data-cordis-client')||'load';if(c==='idle'){if(window.requestIdleCallback){var i=requestIdleCallback(function(){t._y();});t._c=function(){cancelIdleCallback(i);};}else{var i=setTimeout(function(){t._y();},1);t._c=function(){clearTimeout(i);};}}else if(c==='visible'){if(window.IntersectionObserver){var o=new IntersectionObserver(function(es){for(var i=0;i<es.length;i++)if(es[i].isIntersecting){t._y();break;}});o.observe(t);t._c=function(){o.disconnect();};}else t._y();}else if(c==='media'){var q=t.getAttribute('data-cordis-media');if(q&&window.matchMedia){var m=matchMedia(q);if(m.matches)t._y();else{var f=function(e){if(e.matches)t._y();};m.addEventListener('change',f);t._c=function(){m.removeEventListener('change',f);};}}else t._y();}else t._y();}disconnectedCallback(){this._x();}_x(){if(this._c){this._c();this._c=null;}}_y(){if(this._h)return;this._h=1;this._x();var n=this.getAttribute('data-cordis-island'),r=window.$cordisIslands,fn=n&&r&&Object.prototype.hasOwnProperty.call(r,n)&&r[n];if(typeof fn==='function'){var p=this.getAttribute('data-cordis-props'),b;if(p){var s=atob(p);b=new Uint8Array(s.length);for(var i=0;i<s.length;i++)b[i]=s.charCodeAt(i);}else b=new Uint8Array(0);fn(this,b,{client:this.getAttribute('data-cordis-client'),media:this.getAttribute('data-cordis-media'),only:this.getAttribute('data-cordis-only')});}}});document.currentScript&&document.currentScript.remove();";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ErrorMode {
@@ -778,7 +779,7 @@ enum Mode<'a> {
   InOrder(&'a mut Vec<Seg>, &'a mut Pend),
 }
 enum WalkOutcome {
-  Sync(String),
+  Sync(String, bool),
   Async(Box<InOrderState>),
 }
 enum DrainStop {
@@ -809,12 +810,12 @@ fn prepend(q: &mut VecDeque<Seg>, segs: Vec<Seg>) {
 fn push_rev(st: &mut Vec<Frame>, v: Vec<Html>) {
   st.extend(v.into_iter().rev().map(Frame::Node));
 }
-fn walk_v(v: Vec<Html>, o: &mut String, h: Option<&mut HeadState>, t: Option<&mut TemplateScanState>, p: Option<&mut Pend>) {
+fn walk_v(v: Vec<Html>, o: &mut String, h: Option<&mut HeadState>, t: Option<&mut TemplateScanState>, p: Option<&mut Pend>, has_island: &mut bool) {
   let mut st = Vec::with_capacity(v.len());
   push_rev(&mut st, v);
-  walk(&mut st, o, h, t, Mode::Ooo(p));
+  walk(&mut st, o, h, t, Mode::Ooo(p), has_island);
 }
-fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>, mut tmpl: Option<&mut TemplateScanState>, mut mode: Mode<'_>) {
+fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>, mut tmpl: Option<&mut TemplateScanState>, mut mode: Mode<'_>, has_island: &mut bool) {
   while let Some(f) = st.pop() {
     match f {
       Frame::Close(t) => {
@@ -881,9 +882,9 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
                   let item_start = out.len();
                   sub_st.push(Frame::Node(child));
                   match &mut mode {
-                    Mode::Ooo(pend) => walk(&mut sub_st, out, None, None, Mode::Ooo(pend.as_deref_mut())),
+                    Mode::Ooo(pend) => walk(&mut sub_st, out, None, None, Mode::Ooo(pend.as_deref_mut()), has_island),
                     Mode::Sync(suspended) => {
-                      walk(&mut sub_st, out, None, None, Mode::Sync(suspended));
+                      walk(&mut sub_st, out, None, None, Mode::Sync(suspended), has_island);
                       if let Some(susp) = suspended.as_mut() {
                         let partial = out.split_off(item_start);
                         hs.span = Some((head_start, item_start));
@@ -922,6 +923,7 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
         }
       }
       Frame::Node(Html::Island(name, props, dir, ch)) => {
+        *has_island = true;
         let mut b64 = String::new();
         STANDARD.encode_string(&props, &mut b64);
         write_island_open_with_encoded_props(&name, &b64, dir.as_ref(), out);
@@ -1021,7 +1023,20 @@ fn resolve_hoist_target(emitted: &mut HashMap<HeadKey, HeadSpan>, node: &Html) -
     None => HoistTarget::Append,
   }
 }
-fn render_hoisted_ooo(hs: &mut HeadState, mut pend: Option<&mut Pend>) -> (Vec<(usize, usize, String)>, String) {
+fn script_open(nonce: Option<&str>) -> String {
+  nonce.map_or_else(|| "<script>".into(), |n| format!("<script nonce=\"{}\">", escape_attr(n)))
+}
+fn append_island_runtime(html: &mut String, open: &str) {
+  let has_tail = html.ends_with(CLOSING_TAIL);
+  if has_tail {
+    html.truncate(html.len() - CLOSING_TAIL.len());
+  }
+  let _ = write!(html, "{open}{ISLAND_RUNTIME_BODY}</script>");
+  if has_tail {
+    html.push_str(CLOSING_TAIL);
+  }
+}
+fn render_hoisted_ooo(hs: &mut HeadState, mut pend: Option<&mut Pend>, has_island: &mut bool) -> (Vec<(usize, usize, String)>, String) {
   let nodes = std::mem::take(&mut hs.hoisted).0;
   if nodes.is_empty() {
     return (Vec::new(), String::new());
@@ -1032,33 +1047,38 @@ fn render_hoisted_ooo(hs: &mut HeadState, mut pend: Option<&mut Pend>) -> (Vec<(
       HoistTarget::Skip => {}
       HoistTarget::Replace((s, e)) => {
         let mut buf = String::new();
-        walk_v(vec![node], &mut buf, None, None, pend.as_deref_mut());
+        walk_v(vec![node], &mut buf, None, None, pend.as_deref_mut(), has_island);
         replacements.push((s, e, buf));
       }
-      HoistTarget::Append => walk_v(vec![node], &mut appends, None, None, pend.as_deref_mut()),
+      HoistTarget::Append => walk_v(vec![node], &mut appends, None, None, pend.as_deref_mut(), has_island),
     }
   }
   (replacements, appends)
 }
 fn render_sync_buffered(html: Html) -> String {
-  let (mut out, mut hs) = (String::with_capacity(initial_capacity(&html)), HeadState::default());
-  walk_v(vec![html], &mut out, Some(&mut hs), None, None);
-  let (replacements, appends) = render_hoisted_ooo(&mut hs, None);
+  let (mut out, mut hs, mut has_island) = (String::with_capacity(initial_capacity(&html)), HeadState::default(), false);
+  walk_v(vec![html], &mut out, Some(&mut hs), None, None, &mut has_island);
+  let (replacements, appends) = render_hoisted_ooo(&mut hs, None, &mut has_island);
   patch_head(out, hs.span, replacements, appends, 0)
 }
-fn write_template(id_attr: impl fmt::Display, nodes: Vec<Html>, head: Option<&mut HeadState>, out: &mut String, p: Option<&mut Pend>) {
+fn write_template(id_attr: impl fmt::Display, nodes: Vec<Html>, head: Option<&mut HeadState>, out: &mut String, p: Option<&mut Pend>, has_island: &mut bool) {
   let _ = write!(out, "<template {id_attr}>");
   let mut state = TemplateScanState::default();
-  walk_v(nodes, out, head, Some(&mut state), p);
+  walk_v(nodes, out, head, Some(&mut state), p, has_island);
   state.close_unclosed_templates(out);
   out.push_str("</template>");
 }
-fn write_slot(id: u64, body: Html, open: &str, em: &mut HashSet<HeadKey>, out: &mut String, mut p: Option<&mut Pend>) {
+fn write_slot(id: u64, body: Html, open: &str, em: &mut HashSet<HeadKey>, out: &mut String, mut p: Option<&mut Pend>, island_emitted: &mut bool) {
   let mut hs = HeadState::default();
-  write_template(format_args!("id=\"cordis-c-{id}\" data-cordis-c=\"{id}\""), vec![body], Some(&mut hs), out, p.as_deref_mut());
+  let mut has_island = false;
+  write_template(format_args!("id=\"cordis-c-{id}\" data-cordis-c=\"{id}\""), vec![body], Some(&mut hs), out, p.as_deref_mut(), &mut has_island);
   let nodes = hs.hoisted.filter_emit_once(em);
   if !nodes.is_empty() {
-    write_template(format_args!("id=\"cordis-head-{id}\""), nodes, None, out, p);
+    write_template(format_args!("id=\"cordis-head-{id}\""), nodes, None, out, p, &mut has_island);
+  }
+  if has_island && !*island_emitted {
+    *island_emitted = true;
+    let _ = write!(out, "{open}{ISLAND_RUNTIME_BODY}</script>");
   }
   let _ = write!(out, "{open}$cordisRC({id})</script>");
 }
@@ -1089,24 +1109,32 @@ fn make_to(opts: &RenderOptions) -> To {
 }
 
 fn out_of_order_stream(html: Html, opts: RenderOptions) -> HtmlStream {
-  let (mut shell, mut hs, mut pend) = (String::with_capacity(initial_capacity(&html)), HeadState::default(), (Vec::new(), 0u64));
-  walk_v(vec![html], &mut shell, Some(&mut hs), None, Some(&mut pend));
-  let (replacements, appends) = render_hoisted_ooo(&mut hs, Some(&mut pend));
+  let (mut shell, mut hs, mut pend, mut has_island) = (String::with_capacity(initial_capacity(&html)), HeadState::default(), (Vec::new(), 0u64), false);
+  walk_v(vec![html], &mut shell, Some(&mut hs), None, Some(&mut pend), &mut has_island);
+  let (replacements, appends) = render_hoisted_ooo(&mut hs, Some(&mut pend), &mut has_island);
   let (pending, nid) = pend;
   if pending.is_empty() {
-    let init = patch_head(shell, hs.span, replacements, appends, 0);
+    let mut init = patch_head(shell, hs.span, replacements, appends, 0);
+    if has_island {
+      let open = script_open(opts.nonce.as_deref());
+      append_island_runtime(&mut init, &open);
+    }
     return Box::pin(iter((!init.is_empty()).then_some(Ok(init))));
   }
   let em: HashSet<HeadKey> = hs.emitted.into_keys().filter(|k| k.0).collect();
-  let open = opts.nonce.as_deref().map_or_else(|| "<script>".into(), |n| format!("<script nonce=\"{}\">", escape_attr(n)));
+  let open = script_open(opts.nonce.as_deref());
   let tail = shell.ends_with(CLOSING_TAIL).then(|| shell.split_off(shell.len() - CLOSING_TAIL.len()));
-  let mut init = patch_head(shell, hs.span, replacements, appends, open.len() + SWAP_RUNTIME_BODY.len() + "</script>".len());
+  let extra = open.len() + SWAP_RUNTIME_BODY.len() + "</script>".len() + if has_island { open.len() + ISLAND_RUNTIME_BODY.len() + "</script>".len() } else { 0 };
+  let mut init = patch_head(shell, hs.span, replacements, appends, extra);
   let _ = write!(init, "{open}{SWAP_RUNTIME_BODY}</script>");
+  if has_island {
+    let _ = write!(init, "{open}{ISLAND_RUNTIME_BODY}</script>");
+  }
   let (to, mode, fb) = (make_to(&opts), opts.error_mode, opts.error_fallback);
   let (mut act, mut err_fbs, mut inf) = (BTreeSet::new(), HashMap::new(), InFlight::new());
   spawn_all(pending, Some(&mut act), &mut err_fbs, &mut inf, to);
   let i = (!init.is_empty()).then_some(init);
-  let st = (i, None::<SsrError>, tail, open, nid, act, em, inf, err_fbs);
+  let st = (i, None::<SsrError>, tail, open, nid, act, em, inf, err_fbs, has_island);
   Box::pin(unfold(st, move |mut s| {
     let fb = fb.clone();
     async move {
@@ -1123,7 +1151,7 @@ fn out_of_order_stream(html: Html, opts: RenderOptions) -> HtmlStream {
           s.8.clear();
           let mut c = String::new();
           for rid in std::mem::take(&mut s.5) {
-            write_slot(rid, raw(FALLBACK), &s.3, &mut s.6, &mut c, None);
+            write_slot(rid, raw(FALLBACK), &s.3, &mut s.6, &mut c, None, &mut s.9);
           }
           c.push_str(s.2.take().as_deref().unwrap_or(""));
           s.1 = Some(e);
@@ -1135,7 +1163,7 @@ fn out_of_order_stream(html: Html, opts: RenderOptions) -> HtmlStream {
         }
       };
       let (mut chunk, mut pend) = (String::new(), (Vec::new(), s.4));
-      write_slot(id, node, &s.3, &mut s.6, &mut chunk, Some(&mut pend));
+      write_slot(id, node, &s.3, &mut s.6, &mut chunk, Some(&mut pend), &mut s.9);
       s.4 = pend.1;
       spawn_all(pend.0, Some(&mut s.5), &mut s.8, &mut s.7, to);
       if s.7.is_empty() {
@@ -1145,47 +1173,48 @@ fn out_of_order_stream(html: Html, opts: RenderOptions) -> HtmlStream {
     }
   }))
 }
-fn build_suspense_segs(prefix: String, slot_id: u64, mut st: Vec<Frame>, pend: &mut Pend) -> Vec<Seg> {
+fn build_suspense_segs(prefix: String, slot_id: u64, mut st: Vec<Frame>, pend: &mut Pend, has_island: &mut bool) -> Vec<Seg> {
   let mut segs = Vec::new();
   if !prefix.is_empty() {
     segs.push(Seg::Html(prefix));
   }
   segs.push(Seg::Slot(slot_id));
   let mut tail_out = String::new();
-  walk(&mut st, &mut tail_out, None, None, Mode::InOrder(&mut segs, pend));
+  walk(&mut st, &mut tail_out, None, None, Mode::InOrder(&mut segs, pend), has_island);
   if !tail_out.is_empty() {
     segs.push(Seg::Html(tail_out));
   }
   segs
 }
-fn walk_or_in_order(html: Html, to: To) -> WalkOutcome {
-  let (mut out, mut hs, mut st, mut suspended) = (String::with_capacity(initial_capacity(&html)), HeadState::default(), vec![Frame::Node(html)], None);
-  walk(&mut st, &mut out, Some(&mut hs), None, Mode::Sync(&mut suspended));
+fn walk_or_in_order(html: Html, to: To, nonce: Option<String>) -> WalkOutcome {
+  let (mut out, mut hs, mut st, mut suspended, mut has_island) = (String::with_capacity(initial_capacity(&html)), HeadState::default(), vec![Frame::Node(html)], None, false);
+  walk(&mut st, &mut out, Some(&mut hs), None, Mode::Sync(&mut suspended), &mut has_island);
   if let Some(susp) = suspended {
-    let mut state = InOrderState::default();
+    let mut state = InOrderState { nonce, ..InOrderState::default() };
     let mut pend: Pend = (vec![(0, susp.err_fb, susp.content)], 1);
     let mut segs = Vec::new();
     if !out.is_empty() {
       segs.push(Seg::Html(out));
     }
     if let Some((partial, sub_st)) = susp.head_ctx {
-      hs.pending_ops.push((None, build_suspense_segs(partial, 0, sub_st, &mut pend)));
+      hs.pending_ops.push((None, build_suspense_segs(partial, 0, sub_st, &mut pend, &mut has_island)));
     } else {
       segs.push(Seg::Slot(0));
     }
     let mut tail_out = String::new();
-    walk(&mut st, &mut tail_out, None, None, Mode::InOrder(&mut segs, &mut pend));
+    walk(&mut st, &mut tail_out, None, None, Mode::InOrder(&mut segs, &mut pend), &mut has_island);
     if !tail_out.is_empty() {
       segs.push(Seg::Html(tail_out));
     }
     state.nid = pend.1;
+    state.has_island = has_island;
     spawn_all(pend.0, None, &mut state.err_fbs, &mut state.inf, to);
     state.q = VecDeque::from(segs);
     state.hs = hs;
     return WalkOutcome::Async(Box::new(state));
   }
   if hs.hoisted.0.is_empty() {
-    return WalkOutcome::Sync(out);
+    return WalkOutcome::Sync(out, has_island);
   }
   let (mut replacements, mut appends) = (Vec::new(), String::new());
   let mut iter = std::mem::take(&mut hs.hoisted).0.into_iter();
@@ -1197,7 +1226,7 @@ fn walk_or_in_order(html: Html, to: To) -> WalkOutcome {
     };
     let mut sub_st = vec![Frame::Node(node)];
     let mut buf = String::new();
-    walk(&mut sub_st, &mut buf, None, None, Mode::Sync(&mut suspended));
+    walk(&mut sub_st, &mut buf, None, None, Mode::Sync(&mut suspended), &mut has_island);
     if let Some(susp) = suspended {
       for (s, e, rep) in replacements {
         hs.pending_ops.push((Some((s, e)), vec![Seg::Html(rep)]));
@@ -1206,9 +1235,9 @@ fn walk_or_in_order(html: Html, to: To) -> WalkOutcome {
         hs.pending_ops.push((None, vec![Seg::Html(appends)]));
       }
       let mut pend: Pend = (vec![(0, susp.err_fb, susp.content)], 1);
-      hs.pending_ops.push((target, build_suspense_segs(buf, 0, sub_st, &mut pend)));
+      hs.pending_ops.push((target, build_suspense_segs(buf, 0, sub_st, &mut pend, &mut has_island)));
       hs.hoisted.extend(iter);
-      let mut state = InOrderState::default();
+      let mut state = InOrderState { nonce, has_island, ..InOrderState::default() };
       if !out.is_empty() {
         state.q.push_back(Seg::Html(out));
       }
@@ -1223,7 +1252,7 @@ fn walk_or_in_order(html: Html, to: To) -> WalkOutcome {
       appends.push_str(&buf);
     }
   }
-  WalkOutcome::Sync(patch_head(out, hs.span, replacements, appends, 0))
+  WalkOutcome::Sync(patch_head(out, hs.span, replacements, appends, 0), has_island)
 }
 #[derive(Default)]
 struct InOrderState {
@@ -1231,6 +1260,9 @@ struct InOrderState {
   out: String,
   hs: HeadState,
   flushed: bool,
+  has_island: bool,
+  island_emitted: bool,
+  nonce: Option<String>,
   nid: u64,
   inf: InFlight,
   ready: HashMap<u64, Result<Vec<Seg>, SsrError>>,
@@ -1239,7 +1271,7 @@ struct InOrderState {
 impl InOrderState {
   fn walk(&mut self, html: Html, to: To) -> Vec<Seg> {
     let (mut st, mut out, mut segs, mut pend) = (vec![Frame::Node(html)], String::new(), Vec::new(), (Vec::new(), self.nid));
-    walk(&mut st, &mut out, None, None, Mode::InOrder(&mut segs, &mut pend));
+    walk(&mut st, &mut out, None, None, Mode::InOrder(&mut segs, &mut pend), &mut self.has_island);
     if !out.is_empty() {
       segs.push(Seg::Html(out));
     }
@@ -1252,9 +1284,9 @@ impl InOrderState {
     segs.push(Seg::Html(format!("</{tag}>")));
     prepend(q, segs);
   }
-  fn push_fallback(err_fbs: &mut HashMap<u64, Html>, id: u64, err: &SsrError, out: &mut String, fb: Option<&ErrorFallback>) {
+  fn push_fallback(err_fbs: &mut HashMap<u64, Html>, id: u64, err: &SsrError, out: &mut String, fb: Option<&ErrorFallback>, has_island: &mut bool) {
     if let Some(node) = err_fbs.remove(&id) {
-      walk_v(vec![node], out, None, None, None);
+      walk_v(vec![node], out, None, None, None, has_island);
     } else {
       out.push_str(&fallback_html(fb, err));
     }
@@ -1288,7 +1320,7 @@ impl InOrderState {
         Seg::HeadTag(tag, ch) => self.expand_head_tag(q, tag, ch, to),
         Seg::Slot(id) => match self.ready.remove(&id) {
           Some(Err(e)) if mode == ErrorMode::Strict => return DrainStop::StrictErr(id, e),
-          Some(Err(e)) => Self::push_fallback(&mut self.err_fbs, id, &e, out, fb),
+          Some(Err(e)) => Self::push_fallback(&mut self.err_fbs, id, &e, out, fb, &mut self.has_island),
           Some(Ok(segs)) => {
             self.err_fbs.remove(&id);
             prepend(q, segs);
@@ -1351,7 +1383,16 @@ impl InOrderState {
         self.drain_segs(segs, &mut appends, to, mode, fb).await?;
       }
     }
-    Ok((!self.out.is_empty() || !replacements.is_empty() || !appends.is_empty()).then(|| patch_head(std::mem::take(&mut self.out), span, replacements, appends, 0)))
+    let mut chunk = (!self.out.is_empty() || !replacements.is_empty() || !appends.is_empty()).then(|| patch_head(std::mem::take(&mut self.out), span, replacements, appends, 0));
+    if let Some(ref mut html) = chunk
+      && self.has_island
+      && !self.island_emitted
+    {
+      self.island_emitted = true;
+      let open = script_open(self.nonce.as_deref());
+      append_island_runtime(html, &open);
+    }
+    Ok(chunk)
   }
   async fn render_buffered(mut self, to: To, mode: ErrorMode, fb: Option<&ErrorFallback>) -> Result<String, SsrError> {
     loop {
@@ -1375,9 +1416,15 @@ fn finish_flush(res: Result<Option<String>, SsrError>, s: InOrderState) -> Optio
   }
 }
 fn in_order_stream(html: Html, opts: RenderOptions) -> HtmlStream {
-  let (to, mode, fb) = (make_to(&opts), opts.error_mode, opts.error_fallback);
-  let st = match walk_or_in_order(html, to) {
-    WalkOutcome::Sync(out) => return Box::pin(iter((!out.is_empty()).then_some(Ok(out)))),
+  let (to, mode, fb, nonce) = (make_to(&opts), opts.error_mode, opts.error_fallback, opts.nonce);
+  let st = match walk_or_in_order(html, to, nonce.clone()) {
+    WalkOutcome::Sync(mut out, has_island) => {
+      if has_island {
+        let open = script_open(nonce.as_deref());
+        append_island_runtime(&mut out, &open);
+      }
+      return Box::pin(iter((!out.is_empty()).then_some(Ok(out))));
+    }
     WalkOutcome::Async(st) => *st,
   };
   Box::pin(unfold(st, move |mut s| {
@@ -1419,8 +1466,14 @@ pub async fn render_to_string(html: Html) -> String {
 }
 pub async fn render_to_string_with_options(html: Html, opts: &RenderOptions) -> Result<String, SsrError> {
   let to = make_to(opts);
-  match walk_or_in_order(html, to) {
-    WalkOutcome::Sync(out) => Ok(out),
+  match walk_or_in_order(html, to, opts.nonce.clone()) {
+    WalkOutcome::Sync(mut out, has_island) => {
+      if has_island {
+        let open = script_open(opts.nonce.as_deref());
+        append_island_runtime(&mut out, &open);
+      }
+      Ok(out)
+    }
     WalkOutcome::Async(state) => state.render_buffered(to, opts.error_mode, opts.error_fallback.as_ref()).await,
   }
 }
