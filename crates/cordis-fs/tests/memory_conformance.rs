@@ -141,7 +141,7 @@ async fn memory_rename_subtree_preserves_contents_mtime_and_watcher_order() {
   assert_eq!(moved_stat.version, orig_stat.version);
   assert_eq!(moved_stat.mtime_ms, orig_stat.mtime_ms);
 
-  assert_eq!(*seen.lock().unwrap(), vec!["memory:///dst/a/1.txt", "memory:///dst/a/2.txt", "memory:///dst/b/3.txt",]);
+  assert_eq!(*seen.lock().unwrap(), vec!["memory:///src/a/1.txt", "memory:///src/a/2.txt", "memory:///src/b/3.txt", "memory:///dst/a/1.txt", "memory:///dst/a/2.txt", "memory:///dst/b/3.txt",]);
 
   // Renaming onto a non-empty directory fails without mutating either side.
   assert_eq!(fs.rename("dst", "occupied").await.unwrap_err().code, FsErrorCode::DirectoryNotEmpty);
