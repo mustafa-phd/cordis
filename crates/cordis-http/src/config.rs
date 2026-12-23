@@ -13,9 +13,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use url::Url;
 
 use crate::body::RequestBody;
+use crate::service::{AbortSignal, HttpError};
 use crate::ssrf::HttpTlsConfig;
-use crate::types::{AbortSignal, HttpError};
-use cookie::CookieStore;
+pub use cookie::{CookieJar, CookieStore};
 
 pub const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_DECOMPRESSION_RATIO: usize = 100;
@@ -71,9 +71,6 @@ pub fn sanitize_parsed_url(url: &Url) -> String {
   let mut c = url.clone();
   let _ = (c.set_username(""), c.set_password(None));
   c.into()
-}
-pub(crate) fn redirect_changes_host_or_port(a: &Url, b: &Url) -> bool {
-  a.host_str().map(str::to_ascii_lowercase) != b.host_str().map(str::to_ascii_lowercase) || a.port_or_known_default() != b.port_or_known_default() || !a.scheme().eq_ignore_ascii_case(b.scheme())
 }
 pub fn to_postcard_bytes<T: Serialize + ?Sized>(v: &T) -> Result<Vec<u8>, HttpError> {
   cordis_core::codec::encode_postcard(v).map_err(|e| HttpError::decode_error(format!("postcard serialize: {e}")))
@@ -274,8 +271,29 @@ pub fn compute_backoff_delay_with_random(p: &ResolvedRetryPolicy, attempt: u32, 
   let ms = if p.jitter { raw * (0.5 + 0.5 * rand.clamp(0.0, 1.0)) } else { raw };
   Duration::from_millis(ms.max(0.0) as u64)
 }
+fn next_entropy_bytes() -> [u8; 16] {
+  use std::sync::atomic::{AtomicU64, Ordering};
+  static COUNTER: AtomicU64 = AtomicU64::new(1);
+  let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+  const DOMAIN: &[u8; 22] = b"cordis-http:entropy:v1";
+  let mut buf = [0u8; 22 + 8 + 16 + 4 + 8];
+  buf[..22].copy_from_slice(DOMAIN);
+  buf[22..30].copy_from_slice(&seq.to_le_bytes());
+  #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
+  if let Ok(d) = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) {
+    buf[30..46].copy_from_slice(&d.as_nanos().to_le_bytes());
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  buf[46..50].copy_from_slice(&std::process::id().to_le_bytes());
+  buf[50..58].copy_from_slice(&(std::ptr::from_ref(&seq) as usize as u64).to_le_bytes());
+  let hash = blake3::hash(&buf);
+  let mut out = [0u8; 16];
+  out.copy_from_slice(&hash.as_bytes()[..16]);
+  out
+}
+
 pub fn compute_backoff_delay(p: &ResolvedRetryPolicy, attempt: u32) -> Duration {
-  let r = crate::next_entropy_bytes();
+  let r = next_entropy_bytes();
   let bits = u64::from_le_bytes([r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]]);
   compute_backoff_delay_with_random(p, attempt, (bits >> 11) as f64 / ((1u64 << 53) as f64))
 }
@@ -626,14 +644,14 @@ impl ProxyConfig {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct CompiledProxy {
+struct CompiledProxy {
   http: Option<Arc<ResolvedProxy>>,
   https: Option<Arc<ResolvedProxy>>,
   no_proxy: NoProxy,
 }
 
 impl CompiledProxy {
-  pub(crate) fn compile(cfg: &ProxyConfig) -> Result<Self, ConfigValidationError> {
+  fn compile(cfg: &ProxyConfig) -> Result<Self, ConfigValidationError> {
     let parse_opt = |path: &str, raw_opt: &Option<String>| -> Result<Option<Arc<ResolvedProxy>>, ConfigValidationError> {
       raw_opt.as_deref().map(|raw| ResolvedProxy::from_url(raw).map(Arc::new).map_err(|e| ConfigValidationError { path: path.into(), message: e.message().to_owned() })).transpose()
     };
@@ -643,7 +661,7 @@ impl CompiledProxy {
     cfg.no_proxy.validate()?;
     Ok(Self { http: http_proxy.or_else(|| all_proxy.clone()), https: https_proxy.or(all_proxy), no_proxy: cfg.no_proxy.clone() })
   }
-  pub(crate) fn resolve_for(&self, url: &Url) -> Option<ResolvedProxy> {
+  fn resolve_for(&self, url: &Url) -> Option<ResolvedProxy> {
     if !matches!(url.scheme(), "http" | "https") || self.no_proxy.matches_url(url) {
       return None;
     }
@@ -831,14 +849,14 @@ impl fmt::Display for ConfigValidationError {
   }
 }
 impl std::error::Error for ConfigValidationError {}
-pub(crate) fn validate_base_url(base: &str) -> Result<(), ConfigValidationError> {
+fn validate_base_url(base: &str) -> Result<(), ConfigValidationError> {
   if !Url::parse(base).is_ok_and(|u| matches!(u.scheme(), "http" | "https")) {
     return Err(ConfigValidationError { path: "base_url".into(), message: "must be a valid http/https URL".into() });
   }
   Ok(())
 }
 
-pub(crate) fn validate_header_patch(headers: &HeaderPatch) -> Result<(), ConfigValidationError> {
+fn validate_header_patch(headers: &HeaderPatch) -> Result<(), ConfigValidationError> {
   for (name, op) in headers.entries() {
     if !is_valid_http_token(name) {
       return Err(ConfigValidationError { path: format!("headers.{name}"), message: "invalid HTTP header name".into() });
@@ -852,7 +870,7 @@ pub(crate) fn validate_header_patch(headers: &HeaderPatch) -> Result<(), ConfigV
   Ok(())
 }
 
-pub(crate) fn validate_retry_config(r: &RetryConfig) -> Result<(), ConfigValidationError> {
+fn validate_retry_config(r: &RetryConfig) -> Result<(), ConfigValidationError> {
   if r.backoff_factor.is_some_and(|f| !f.is_finite() || f < 1.0) {
     return Err(ConfigValidationError { path: "retry.backoff_factor".into(), message: "must be finite and >= 1.0".into() });
   }
@@ -879,14 +897,14 @@ fn validate_tls_client_identity(tls: &HttpTlsConfig) -> Result<(), ConfigValidat
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
-pub(crate) fn validate_tls_config(tls: &HttpTlsConfig) -> Result<([u8; 32], Arc<rustls::ClientConfig>), ConfigValidationError> {
+fn validate_tls_config(tls: &HttpTlsConfig) -> Result<([u8; 32], Arc<rustls::ClientConfig>), ConfigValidationError> {
   validate_tls_client_identity(tls)?;
   let cfg = crate::ssrf::cached_http_rustls_client_config(tls).map_err(|e| ConfigValidationError { path: "tls".into(), message: e.message().to_owned() })?;
   Ok((tls.digest(), cfg))
 }
 
 #[cfg(not(all(not(target_arch = "wasm32"), feature = "tls")))]
-pub(crate) fn validate_tls_config(tls: &HttpTlsConfig) -> Result<(), ConfigValidationError> {
+fn validate_tls_config(tls: &HttpTlsConfig) -> Result<(), ConfigValidationError> {
   validate_tls_client_identity(tls)?;
   #[cfg(all(not(target_arch = "wasm32"), not(feature = "tls")))]
   return Err(ConfigValidationError { path: "tls".into(), message: "TLS configuration requires the `tls` feature".into() });
@@ -911,4 +929,369 @@ pub fn validate_http_config(config: &HttpConfig) -> Result<(), ConfigValidationE
   Ok(())
 }
 
-pub use crate::cookie;
+pub(crate) struct CompiledHttpConfig {
+  pub(crate) config: HttpConfig,
+  pub(crate) headers: Arc<HttpHeaders>,
+  proxy: Option<Arc<CompiledProxy>>,
+  pub(crate) retry: Option<Arc<ResolvedRetryPolicy>>,
+  #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+  pub(crate) resolved_tls: Option<([u8; 32], Arc<rustls::ClientConfig>)>,
+}
+
+impl CompiledHttpConfig {
+  pub(crate) fn compile(config: HttpConfig) -> Result<Arc<Self>, ConfigValidationError> {
+    if let Some(base) = &config.base_url {
+      validate_base_url(base)?;
+    }
+    validate_header_patch(&config.headers)?;
+    if let Some(r) = &config.retry {
+      validate_retry_config(r)?;
+    }
+    let proxy = config.proxy.as_ref().map(CompiledProxy::compile).transpose()?.map(Arc::new);
+    #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+    let resolved_tls = config.tls.as_ref().map(validate_tls_config).transpose()?;
+    #[cfg(not(all(not(target_arch = "wasm32"), feature = "tls")))]
+    if let Some(tls) = &config.tls {
+      validate_tls_config(tls)?;
+    }
+    let headers = Arc::new(merge_headers([&config.headers]));
+    let retry = config.retry.as_ref().map(|r| Arc::new(resolve_retry_policy(r)));
+    Ok(Arc::new(Self {
+      config,
+      headers,
+      proxy,
+      retry,
+      #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+      resolved_tls,
+    }))
+  }
+
+  pub(crate) fn with_override(&self, ov: &HttpConfig) -> Result<Arc<Self>, ConfigValidationError> {
+    if let Some(base) = &ov.base_url {
+      validate_base_url(base)?;
+    }
+    let headers = if ov.headers.is_empty() {
+      Arc::clone(&self.headers)
+    } else {
+      validate_header_patch(&ov.headers)?;
+      let mut merged = (*self.headers).clone();
+      ov.headers.apply_to(&mut merged);
+      Arc::new(merged)
+    };
+    let retry = if let Some(r) = &ov.retry {
+      validate_retry_config(r)?;
+      Some(Arc::new(resolve_retry_policy(r)))
+    } else {
+      self.retry.as_ref().map(Arc::clone)
+    };
+    let proxy = if let Some(p) = &ov.proxy { Some(Arc::new(CompiledProxy::compile(p)?)) } else { self.proxy.as_ref().map(Arc::clone) };
+    #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+    let resolved_tls = if let Some(tls) = &ov.tls {
+      let dig = tls.digest();
+      if let Some((base_dig, base_cfg)) = &self.resolved_tls
+        && *base_dig == dig
+      {
+        Some((*base_dig, Arc::clone(base_cfg)))
+      } else {
+        Some(validate_tls_config(tls)?)
+      }
+    } else {
+      self.resolved_tls.as_ref().map(|(d, c)| (*d, Arc::clone(c)))
+    };
+    #[cfg(not(all(not(target_arch = "wasm32"), feature = "tls")))]
+    if let Some(tls) = &ov.tls {
+      validate_tls_config(tls)?;
+    }
+    let config = self.config.merge(ov);
+    Ok(Arc::new(Self {
+      config,
+      headers,
+      proxy,
+      retry,
+      #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+      resolved_tls,
+    }))
+  }
+
+  pub(crate) fn resolve_proxy(&self, url: &Url) -> Option<ResolvedProxy> {
+    self.proxy.as_ref().and_then(|p| p.resolve_for(url))
+  }
+}
+
+pub mod cookie {
+  //! Cookie storage trait (`CookieStore`) and in-memory RFC 6265 `CookieJar`.
+
+  use std::fmt;
+  use std::net::IpAddr;
+  use std::sync::{Arc, RwLock};
+  use std::time::{Duration, SystemTime};
+
+  use url::Url;
+
+  pub trait CookieStore: Send + Sync + 'static {
+    fn store_response_cookies(&self, url: &Url, set_cookie_headers: &[String]);
+    fn cookie_header_for_url(&self, url: &Url) -> Option<String>;
+  }
+
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  enum SameSite {
+    Strict,
+    Lax,
+    None,
+  }
+
+  #[derive(Debug, Clone)]
+  struct StoredCookie {
+    name: String,
+    value: String,
+    domain: String,
+    host_only: bool,
+    path: String,
+    expires: Option<SystemTime>,
+    secure: bool,
+    #[allow(dead_code)]
+    http_only: bool,
+    #[allow(dead_code)]
+    same_site: Option<SameSite>,
+    created_seq: u64,
+  }
+
+  #[derive(Debug, Default)]
+  struct JarInner {
+    cookies: Vec<StoredCookie>,
+    next_seq: u64,
+  }
+
+  #[derive(Clone, Default)]
+  pub struct CookieJar {
+    inner: Arc<RwLock<JarInner>>,
+  }
+
+  impl fmt::Debug for CookieJar {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      let count = self.inner.read().map_or(0, |g| g.cookies.len());
+      f.debug_struct("CookieJar").field("count", &count).finish()
+    }
+  }
+
+  fn current_time() -> Option<SystemTime> {
+    #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
+    {
+      Some(SystemTime::now())
+    }
+    #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+    {
+      None
+    }
+  }
+
+  fn is_ip_host(host: &str) -> bool {
+    host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok()
+  }
+
+  fn domain_matches(host: &str, domain: &str) -> bool {
+    if host == domain {
+      return true;
+    }
+    !is_ip_host(host) && host.len() > domain.len() && host.ends_with(domain) && host.as_bytes()[host.len() - domain.len() - 1] == b'.'
+  }
+
+  fn default_path(url: &Url) -> String {
+    let path = url.path();
+    if !path.starts_with('/') {
+      return "/".to_owned();
+    }
+    match path.rfind('/') {
+      Some(0) | None => "/".to_owned(),
+      Some(idx) => path[..idx].to_owned(),
+    }
+  }
+
+  fn path_matches(req_path: &str, cookie_path: &str) -> bool {
+    if req_path == cookie_path {
+      return true;
+    }
+    req_path.starts_with(cookie_path) && (cookie_path.ends_with('/') || req_path.as_bytes().get(cookie_path.len()) == Some(&b'/'))
+  }
+
+  fn parse_expires(val: &str) -> Option<SystemTime> {
+    httpdate::parse_http_date(val).ok().or_else(|| val.contains('-').then(|| httpdate::parse_http_date(&val.replace('-', " ")).ok()).flatten())
+  }
+
+  impl CookieJar {
+    pub fn new() -> Self {
+      Self::default()
+    }
+
+    pub fn add_cookie_str(&self, cookie: &str, url: &Url) {
+      self.store_response_cookies(url, &[cookie.to_owned()]);
+    }
+
+    pub fn clear(&self) {
+      if let Ok(mut guard) = self.inner.write() {
+        guard.cookies.clear();
+      }
+    }
+
+    pub fn len(&self) -> usize {
+      let now = current_time();
+      self.inner.read().map_or(0, |g| g.cookies.iter().filter(|c| !is_expired(c, now)).count())
+    }
+
+    pub fn is_empty(&self) -> bool {
+      self.len() == 0
+    }
+  }
+
+  fn is_expired(cookie: &StoredCookie, now: Option<SystemTime>) -> bool {
+    match (cookie.expires, now) {
+      (Some(exp), Some(n)) => exp <= n,
+      _ => false,
+    }
+  }
+
+  fn parse_set_cookie(raw: &str, url: &Url, now: Option<SystemTime>) -> Option<(StoredCookie, bool)> {
+    let req_host = url.host_str()?.to_ascii_lowercase();
+    let mut parts = raw.split(';');
+    let (name_raw, val_raw) = parts.next()?.split_once('=')?;
+    let name = name_raw.trim();
+    if name.is_empty() {
+      return None;
+    }
+    let value = val_raw.trim().to_owned();
+
+    let mut attr_domain: Option<String> = None;
+    let mut attr_path: Option<String> = None;
+    let mut max_age: Option<i64> = None;
+    let mut expires_at: Option<SystemTime> = None;
+    let mut secure = false;
+    let mut http_only = false;
+    let mut same_site = None;
+
+    for attr in parts {
+      let attr = attr.trim();
+      if attr.is_empty() {
+        continue;
+      }
+      let (k, v) = attr.split_once('=').map_or((attr, ""), |(k, v)| (k.trim(), v.trim()));
+      if k.eq_ignore_ascii_case("domain") {
+        let norm = v.trim_start_matches('.').to_ascii_lowercase();
+        if !norm.is_empty() {
+          attr_domain = Some(norm);
+        }
+      } else if k.eq_ignore_ascii_case("path") {
+        if v.starts_with('/') {
+          attr_path = Some(v.to_owned());
+        }
+      } else if k.eq_ignore_ascii_case("max-age") {
+        if let Ok(secs) = v.parse::<i64>() {
+          max_age = Some(secs);
+        }
+      } else if k.eq_ignore_ascii_case("expires") {
+        if let Some(ts) = parse_expires(v) {
+          expires_at = Some(ts);
+        }
+      } else if k.eq_ignore_ascii_case("secure") {
+        secure = true;
+      } else if k.eq_ignore_ascii_case("httponly") {
+        http_only = true;
+      } else if k.eq_ignore_ascii_case("samesite") {
+        same_site = if v.eq_ignore_ascii_case("strict") {
+          Some(SameSite::Strict)
+        } else if v.eq_ignore_ascii_case("lax") {
+          Some(SameSite::Lax)
+        } else if v.eq_ignore_ascii_case("none") {
+          Some(SameSite::None)
+        } else {
+          None
+        };
+      }
+    }
+
+    let (domain, host_only) = if let Some(d) = attr_domain {
+      if is_ip_host(&req_host) || is_ip_host(&d) || !domain_matches(&req_host, &d) {
+        return None;
+      }
+      (d, false)
+    } else {
+      (req_host, true)
+    };
+
+    let path = attr_path.unwrap_or_else(|| default_path(url));
+    let (expires, expired_now) = match max_age {
+      Some(secs) if secs <= 0 => (Some(SystemTime::UNIX_EPOCH), true),
+      Some(secs) => (now.and_then(|n| n.checked_add(Duration::from_secs(secs as u64))), false),
+      None => {
+        let expired = match (expires_at, now) {
+          (Some(exp), Some(n)) => exp <= n,
+          _ => false,
+        };
+        (expires_at, expired)
+      }
+    };
+
+    Some((StoredCookie { name: name.to_owned(), value, domain, host_only, path, expires, secure, http_only, same_site, created_seq: 0 }, expired_now))
+  }
+
+  impl CookieStore for CookieJar {
+    fn store_response_cookies(&self, url: &Url, set_cookie_headers: &[String]) {
+      let now = current_time();
+      let Ok(mut guard) = self.inner.write() else {
+        return;
+      };
+      for raw in set_cookie_headers {
+        let Some((mut cookie, expired_now)) = parse_set_cookie(raw, url, now) else {
+          continue;
+        };
+        let existing_idx = guard.cookies.iter().position(|c| c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path);
+        if expired_now {
+          if let Some(idx) = existing_idx {
+            guard.cookies.swap_remove(idx);
+          }
+          continue;
+        }
+        if let Some(idx) = existing_idx {
+          cookie.created_seq = guard.cookies[idx].created_seq;
+          guard.cookies[idx] = cookie;
+        } else {
+          cookie.created_seq = guard.next_seq;
+          guard.next_seq = guard.next_seq.wrapping_add(1);
+          guard.cookies.push(cookie);
+        }
+      }
+    }
+
+    fn cookie_header_for_url(&self, url: &Url) -> Option<String> {
+      let req_host = url.host_str()?.to_ascii_lowercase();
+      let req_path = url.path();
+      let is_https = url.scheme().eq_ignore_ascii_case("https");
+      let now = current_time();
+
+      let mut guard = self.inner.write().ok()?;
+      guard.cookies.retain(|c| !is_expired(c, now));
+
+      let mut matched: Vec<&StoredCookie> = guard
+        .cookies
+        .iter()
+        .filter(|c| (!c.secure || is_https) && (if c.host_only { req_host == c.domain } else { domain_matches(&req_host, &c.domain) }) && path_matches(req_path, &c.path))
+        .collect();
+
+      if matched.is_empty() {
+        return None;
+      }
+
+      matched.sort_by(|a, b| b.path.len().cmp(&a.path.len()).then_with(|| a.created_seq.cmp(&b.created_seq)));
+
+      let mut out = String::new();
+      for (i, c) in matched.iter().enumerate() {
+        if i > 0 {
+          out.push_str("; ");
+        }
+        out.push_str(&c.name);
+        out.push('=');
+        out.push_str(&c.value);
+      }
+      Some(out)
+    }
+  }
+}

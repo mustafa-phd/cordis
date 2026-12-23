@@ -30,7 +30,7 @@ impl Drop for TempDirGuard {
 }
 
 /// Returns a unique path inside `std::env::temp_dir()` scoped to this process and sequence number.
-pub(crate) fn unique_temp_dir(prefix: &str) -> PathBuf {
+fn unique_temp_dir(prefix: &str) -> PathBuf {
   let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
   std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()))
 }

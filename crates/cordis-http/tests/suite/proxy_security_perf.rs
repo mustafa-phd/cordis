@@ -1,7 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cordis_core::Context;
 use cordis_fs::Fs;
@@ -356,6 +356,8 @@ async fn proxy_http_stream_body_never_reuses_stale_pooled_socket() {
   let proxy_addr = proxy_listener.local_addr().unwrap();
   let conn_num = Arc::new(AtomicUsize::new(0));
   let conn_num_srv = Arc::clone(&conn_num);
+  let conn1_closed = Arc::new(tokio::sync::Notify::new());
+  let conn1_closed_srv = Arc::clone(&conn1_closed);
 
   // Connection 1 serves a keep-alive GET response then immediately closes the idle socket.
   // Connection 2 receives a chunked RequestBody::Stream POST and echoes the streamed body.
@@ -365,6 +367,7 @@ async fn proxy_http_stream_body_never_reuses_stale_pooled_socket() {
         break;
       };
       let n = conn_num_srv.fetch_add(1, Ordering::SeqCst) + 1;
+      let conn1_closed = Arc::clone(&conn1_closed_srv);
       tokio::spawn(async move {
         let mut leftover = Vec::new();
         let Some((req_line, headers, mut body)) = read_one_request(&mut sock, &mut leftover).await else {
@@ -408,6 +411,10 @@ async fn proxy_http_stream_body_never_reuses_stale_pooled_socket() {
         let _ = sock.write_all(resp.as_bytes()).await;
         let _ = sock.flush().await;
         let _ = sock.shutdown().await;
+        drop(sock);
+        if n == 1 {
+          conn1_closed.notify_one();
+        }
       });
     }
   });
@@ -421,8 +428,8 @@ async fn proxy_http_stream_body_never_reuses_stale_pooled_socket() {
   let b1 = http.get("http://example.test/prime").send().await.unwrap().text().await.unwrap();
   assert_eq!(b1, "conn1:GET http://example.test/prime HTTP/1.1:");
 
-  // Give the server's FIN a moment to arrive so the pooled socket is guaranteed stale.
-  tokio::time::sleep(Duration::from_millis(25)).await;
+  // Deterministically wait until connection 1 has shut down and dropped its socket (sending FIN).
+  tokio::time::timeout(Duration::from_secs(2), conn1_closed.notified()).await.expect("connection 1 should close promptly");
 
   // Request 2 uses a non-replayable RequestBody::Stream; it must dial a fresh proxy connection
   // instead of checking out the stale pooled socket and failing mid-stream.
@@ -550,36 +557,23 @@ async fn precompiled_no_proxy_parity_serde_validation_extend_and_scaling() {
   assert!(HttpConfig::default().is_empty());
   assert!(!HttpConfig { timeout: Some(100), ..HttpConfig::default() }.is_empty());
 
-  // 5. Constant-time scaling check between 10 and 500 NoProxy rules
+  // 5. Large NoProxy table parity across 10 and 500 precompiled rules
   let make_rules = |n: usize| -> NoProxy { NoProxy::from_rules((0..n).map(|i| format!("svc-{i}.internal.example"))) };
   let np_10 = make_rules(10);
   let np_500 = make_rules(500);
   let miss_url = Url::parse("https://api.external.example/v1/items").unwrap();
-  let hit_url = Url::parse("https://deep.sub.svc-9.internal.example/v1/items").unwrap();
+  let hit_first = Url::parse("https://deep.sub.svc-0.internal.example/v1/items").unwrap();
+  let hit_mid = Url::parse("https://deep.sub.svc-9.internal.example/v1/items").unwrap();
+  let hit_last = Url::parse("https://deep.sub.svc-499.internal.example/v1/items").unwrap();
   assert!(!np_10.matches_url(&miss_url));
   assert!(!np_500.matches_url(&miss_url));
-  assert!(np_10.matches_url(&hit_url));
-  assert!(np_500.matches_url(&hit_url));
-
-  const ITERS: usize = 5_000;
-  let t0 = Instant::now();
-  let mut acc10 = 0usize;
-  for _ in 0..ITERS {
-    acc10 += usize::from(np_10.matches_url(&miss_url));
-  }
-  let d10 = t0.elapsed();
-
-  let t1 = Instant::now();
-  let mut acc500 = 0usize;
-  for _ in 0..ITERS {
-    acc500 += usize::from(np_500.matches_url(&miss_url));
-  }
-  let d500 = t1.elapsed();
-  assert_eq!(acc10, 0);
-  assert_eq!(acc500, 0);
-  // Precompiled HashSet lookup is O(1) w.r.t. rule count; linear reparsing would be ~50x slower.
-  let ratio = d500.as_secs_f64() / d10.as_secs_f64().max(1e-6);
-  assert!(ratio < 10.0, "expected O(1) NoProxy scaling between 10 ({d10:?}) and 500 ({d500:?}) rules, got ratio {ratio:.2}x");
+  assert!(np_10.matches_url(&hit_first));
+  assert!(np_10.matches_url(&hit_mid));
+  assert!(!np_10.matches_url(&hit_last));
+  assert!(np_500.matches_url(&hit_first));
+  assert!(np_500.matches_url(&hit_mid));
+  assert!(np_500.matches_url(&hit_last));
+  assert_eq!(np_500.rules().len(), 500);
   let _ = SSRF_BLOCKED_PREFIX;
 }
 

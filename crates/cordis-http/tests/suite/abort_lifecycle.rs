@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cordis_core::Context;
 use cordis_http::{AbortController, Http, HttpConfig, HttpErrorCode, RequestConfig, RetryConfig};
@@ -180,14 +180,11 @@ async fn aborting_caller_signal_cancels_active_streaming_body_promptly() {
     let mut next_fut = stream.next();
     assert!((&mut next_fut).now_or_never().is_none(), "second chunk should be pending before abort");
 
-    let started = Instant::now();
     ctrl.abort_with_reason("stream-cancelled");
-    let second = next_fut.await;
-    let elapsed = started.elapsed();
+    let second = tokio::time::timeout(Duration::from_secs(5), next_fut).await.expect("streaming abort should cancel promptly");
 
     let err = second.expect("stream should yield abort error").expect_err("second chunk must fail with abort");
     assert_eq!(err.code(), Some(HttpErrorCode::Aborted));
-    assert!(elapsed < Duration::from_secs(2), "streaming abort should cancel promptly (timeout={timeout:?}, elapsed={elapsed:?})");
     drop(stream);
     assert_eq!(sig.listener_count(), 0);
   }

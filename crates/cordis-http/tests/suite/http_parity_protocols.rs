@@ -312,8 +312,12 @@ mod new_apis {
     let _tls_guard = crate::common::tls_cache_read_guard().await;
     let ctx = Context::new();
     let http = Http::register(&ctx, HttpConfig::default()).unwrap();
-    let mut get_init = FetchInit::default();
-    get_init.method = "GET".into();
+    #[allow(clippy::field_reassign_with_default)]
+    let get_init = {
+      let mut init = FetchInit::default();
+      init.method = "GET".into();
+      init
+    };
 
     for (raw, expected_msg) in [
       ("data:text/plain,bad%2", "invalid percent-encoding: malformed percent-encoding"),

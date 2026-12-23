@@ -1,16 +1,14 @@
-use std::time::Duration;
+use std::sync::Arc;
 
 use cordis_core::Context;
 use cordis_http::{Http, HttpConfig, SseEvent};
 use futures_util::StreamExt;
 use tokio::io::AsyncWriteExt;
+use tokio::sync::Notify;
 
 use crate::common::{read_http_request_head, spawn_raw_server};
 
-async fn send_chunked_sse(socket: &mut tokio::net::TcpStream, chunks: &[&[u8]]) {
-  let _ = read_http_request_head(socket).await;
-  let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
-  let _ = socket.write_all(head.as_bytes()).await;
+async fn write_sse_chunks(socket: &mut tokio::net::TcpStream, chunks: &[&[u8]]) {
   for chunk in chunks {
     if chunk.is_empty() {
       continue;
@@ -20,8 +18,16 @@ async fn send_chunked_sse(socket: &mut tokio::net::TcpStream, chunks: &[&[u8]]) 
     let _ = socket.write_all(chunk).await;
     let _ = socket.write_all(b"\r\n").await;
     let _ = socket.flush().await;
-    tokio::time::sleep(Duration::from_millis(2)).await;
+    tokio::task::yield_now().await;
   }
+}
+
+async fn send_chunked_sse(socket: &mut tokio::net::TcpStream, chunks: &[&[u8]]) {
+  let _ = socket.set_nodelay(true);
+  let _ = read_http_request_head(socket).await;
+  let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+  let _ = socket.write_all(head.as_bytes()).await;
+  write_sse_chunks(socket, chunks).await;
   let _ = socket.write_all(b"0\r\n\r\n").await;
   let _ = socket.shutdown().await;
 }
@@ -29,36 +35,45 @@ async fn send_chunked_sse(socket: &mut tokio::net::TcpStream, chunks: &[&[u8]]) 
 #[tokio::test]
 async fn sse_stream_parses_bom_split_chunks_multiline_comments_ids_retry_and_mixed_line_endings() {
   let _tls_guard = crate::common::tls_cache_read_guard().await;
-  let (base, srv) = spawn_raw_server(|mut socket| async move {
-    // Deliberately split across UTF-8 BOM, multi-byte UTF-8 emoji, CRLF boundaries,
-    // comments, single leading space stripping, multi-line data, event/id/retry,
-    // invalid retry, NUL id, empty-data blank-line skip, empty `data:` value,
-    // and an incomplete trailing event without a blank line.
-    let raw_chunks: &[&[u8]] = &[
-      // Split UTF-8 BOM (0xEF, 0xBB, 0xBF) across two chunks
-      &[0xEF, 0xBB],
-      &[0xBF],
-      // Comment line + empty-data event block (must be skipped, event type reset)
-      b": keep-alive comment\r\nevent: ignored_without_data\n\n",
-      // Event 1: custom event, id, retry, multi-line data, single-space stripping, mixed CRLF/CR/LF
-      b"event: update\r",
-      b"\nid: 42\r",
-      b"retry: 2500\ndata: first line\r\ndata:  leading-space-preserved\rdata:caf",
-      // Split multi-byte UTF-8 character 'é' (0xC3 0xA9) across chunks
-      &[0xC3],
-      &[0xA9],
-      b"\r",
-      b"\n\r\n",
-      // Event 2: invalid retry ignored, NUL id ignored (keeps last_event_id = "42"), default event = "message"
-      b"retry: 12ms\nretry: -5\nretry: \nid: bad\0id\ndata: {\"ok\":true}\n\n",
-      // Event 3: empty `data:` value dispatches empty string, empty `id:` clears last_event_id
-      b"id:\ndata:\n\n",
-      // Event 4: bare `data` without colon dispatches empty string
-      b"data\n\n",
-      // Incomplete trailing event without blank line: must be discarded at EOF
-      b"event: dangling\nid: 999\ndata: never-dispatched",
-    ];
-    send_chunked_sse(&mut socket, raw_chunks).await;
+  let advance = Arc::new(Notify::new());
+  let advance_srv = Arc::clone(&advance);
+  let (base, srv) = spawn_raw_server(move |mut socket| {
+    let advance = Arc::clone(&advance_srv);
+    async move {
+      let _ = socket.set_nodelay(true);
+      let _ = read_http_request_head(&mut socket).await;
+      let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+      let _ = socket.write_all(head.as_bytes()).await;
+      // Deliberately split across UTF-8 BOM, multi-byte UTF-8 emoji, CRLF boundaries,
+      // comments, single leading space stripping, multi-line data, event/id/retry,
+      // invalid retry, NUL id, empty-data blank-line skip, empty `data:` value,
+      // and an incomplete trailing event without a blank line.
+      // Stage 1: BOM + comment + ignored empty-data event + Event 1
+      write_sse_chunks(
+        &mut socket,
+        &[
+          &[0xEF, 0xBB],
+          &[0xBF],
+          b": keep-alive comment\r\nevent: ignored_without_data\n\n",
+          b"event: update\r",
+          b"\nid: 42\r",
+          b"retry: 2500\ndata: first line\r\ndata:  leading-space-preserved\rdata:caf",
+          &[0xC3],
+          &[0xA9],
+          b"\r",
+          b"\n\r\n",
+        ],
+      )
+      .await;
+      advance.notified().await;
+      // Stage 2: Event 2 (invalid retry ignored, NUL id ignored)
+      write_sse_chunks(&mut socket, &[b"retry: 12ms\nretry: -5\nretry: \nid: bad\0id\ndata: {\"ok\":true}\n\n"]).await;
+      advance.notified().await;
+      // Stage 3: Event 3 (empty `data:`, empty `id:` clears last_event_id), Event 4, and dangling tail
+      write_sse_chunks(&mut socket, &[b"id:\ndata:\n\n", b"data\n\n", b"event: dangling\nid: 999\ndata: never-dispatched"]).await;
+      let _ = socket.write_all(b"0\r\n\r\n").await;
+      let _ = socket.shutdown().await;
+    }
   })
   .await;
 
@@ -71,6 +86,7 @@ async fn sse_stream_parses_bom_split_chunks_multiline_comments_ids_retry_and_mix
   assert_eq!(ev1, SseEvent { event: "update".into(), data: "first line\n leading-space-preserved\ncafé".into(), id: Some("42".into()), retry: Some(2500) });
   assert_eq!(stream.last_event_id(), "42");
   assert_eq!(stream.retry_ms(), Some(2500));
+  advance.notify_one();
 
   let ev2 = stream.next().await.unwrap().unwrap();
   assert_eq!(ev2.event, "message");
@@ -81,6 +97,7 @@ async fn sse_stream_parses_bom_split_chunks_multiline_comments_ids_retry_and_mix
   assert_eq!(parsed["ok"], serde_json::json!(true));
   assert_eq!(stream.last_event_id(), "42");
   assert_eq!(stream.retry_ms(), Some(2500));
+  advance.notify_one();
 
   let ev3 = stream.next().await.unwrap().unwrap();
   assert_eq!(ev3, SseEvent { event: "message".into(), data: String::new(), id: None, retry: None });

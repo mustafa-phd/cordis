@@ -8,6 +8,7 @@ mod allow_loopback {
 
   const SSRF_PREFIX: &str = "SSRF blocked:";
 
+  #[allow(clippy::field_reassign_with_default)]
   fn make_fetch_init(pinned_addrs: Option<Vec<SocketAddr>>, block_private_ips: bool, allow_loopback: bool) -> FetchInit {
     let mut init = FetchInit::default();
     init.method = "GET".to_owned();
@@ -173,9 +174,13 @@ mod proxy_ssrf {
     }
 
     // 3. Defense-in-depth: direct handle_file_url and handle_data_url fail closed.
-    let mut blocked_init = FetchInit::default();
-    blocked_init.method = "GET".to_owned();
-    blocked_init.block_private_ips = true;
+    #[allow(clippy::field_reassign_with_default)]
+    let blocked_init = {
+      let mut init = FetchInit::default();
+      init.method = "GET".to_owned();
+      init.block_private_ips = true;
+      init
+    };
     let direct_file_err = handle_file_url(&Url::parse(&file_url).unwrap(), &blocked_init, &fs).await.expect_err("direct handle_file_url must reject when block_private_ips=true");
     assert_eq!(direct_file_err.code(), Some(HttpErrorCode::ConfigError));
     assert!(direct_file_err.message().starts_with(SSRF_BLOCKED_PREFIX));

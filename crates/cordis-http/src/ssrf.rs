@@ -311,7 +311,7 @@ mod native {
   use super::{SsrfError, is_blocked_hostname, is_blocked_ip, normalize_hostname};
   use crate::LruCache;
   #[cfg(feature = "tls")]
-  use crate::types::HttpError;
+  use crate::service::HttpError;
 
   pub const DEFAULT_DNS_CACHE_CAPACITY: usize = 512;
   pub const DEFAULT_DNS_CACHE_TTL_MS: u64 = 30_000;

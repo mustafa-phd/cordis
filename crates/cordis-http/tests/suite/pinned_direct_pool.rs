@@ -9,6 +9,7 @@ use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use url::Url;
 
+#[allow(clippy::field_reassign_with_default)]
 fn pinned_fetch_init(pinned_addrs: Vec<SocketAddr>, block_private_ips: bool, keep_alive: Option<bool>) -> FetchInit {
   let mut init = FetchInit::default();
   init.method = "GET".to_owned();

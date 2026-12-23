@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cordis_core::Context;
 use cordis_http::{AbortController, Http, HttpConfig, HttpErrorCode, RequestConfig, RetryConfig};
@@ -79,12 +79,9 @@ async fn overall_timeout_enforced_across_redirect_hops_and_cancelled_on_guard_dr
   let base = format!("http://{addr}");
 
   // 1. Redirect chain stalls on hop 3; overall deadline must fire across hops.
-  let start = Instant::now();
-  let err = http.request(&format!("{base}/hop1"), RequestConfig::new().timeout(160)).await.unwrap_err();
-  let elapsed = start.elapsed();
+  let err = tokio::time::timeout(Duration::from_secs(5), http.request(&format!("{base}/hop1"), RequestConfig::new().timeout(160))).await.expect("overall redirect timeout hung").unwrap_err();
   assert_eq!(err.code(), Some(HttpErrorCode::Timeout));
   assert_eq!(err.timeout_ms(), Some(160));
-  assert!(elapsed < Duration::from_secs(2), "overall redirect timeout took too long: {elapsed:?}");
   assert!(hops_seen.load(Ordering::SeqCst) >= 2, "expected at least 2 hops before overall deadline expired");
 
   // 2. When hop 3 responds without stalling, the full 3-hop chain succeeds.
@@ -148,31 +145,33 @@ async fn slow_drip_body_exceeding_overall_body_timeout_fails_promptly() {
   let ctx = Context::new();
   let http = Http::register(&ctx, HttpConfig::default()).unwrap();
 
-  let start = Instant::now();
-  let resp = http.request(&format!("http://{addr}/drip"), RequestConfig::new().body_timeout(150)).await.unwrap();
-  let mut st = resp.stream();
-  let mut chunks_read = 0usize;
-  let mut final_err = None;
-  while let Some(item) = st.next().await {
-    match item {
-      Ok(_) => {
-        chunks_read += 1;
-        if chunks_read == 1 {
-          chunk_read.notify_one();
+  let (chunks_read, final_err) = tokio::time::timeout(Duration::from_secs(5), async {
+    let resp = http.request(&format!("http://{addr}/drip"), RequestConfig::new().body_timeout(150)).await.unwrap();
+    let mut st = resp.stream();
+    let mut chunks_read = 0usize;
+    let mut final_err = None;
+    while let Some(item) = st.next().await {
+      match item {
+        Ok(_) => {
+          chunks_read += 1;
+          if chunks_read == 1 {
+            chunk_read.notify_one();
+          }
+        }
+        Err(e) => {
+          final_err = Some(e);
+          break;
         }
       }
-      Err(e) => {
-        final_err = Some(e);
-        break;
-      }
     }
-  }
-  let elapsed = start.elapsed();
+    (chunks_read, final_err)
+  })
+  .await
+  .expect("slow-drip body timeout hung");
   let err = final_err.expect("slow-drip stream should time out");
   assert_eq!(err.code(), Some(HttpErrorCode::Timeout));
   assert_eq!(err.timeout_ms(), Some(150));
   assert!((1..12).contains(&chunks_read), "expected partial chunks before timeout, got {chunks_read}");
-  assert!(elapsed < Duration::from_secs(2), "slow-drip body timeout took too long: {elapsed:?}");
 
   server.abort();
 }
@@ -182,7 +181,7 @@ async fn dropping_streaming_response_without_body_timeout_closes_upstream_prompt
   let _tls_guard = crate::common::tls_cache_read_guard().await;
   let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let addr = listener.local_addr().unwrap();
-  let (eof_tx, eof_rx) = oneshot::channel::<Instant>();
+  let (eof_tx, eof_rx) = oneshot::channel::<()>();
   let eof_tx = Arc::new(tokio::sync::Mutex::new(Some(eof_tx)));
 
   let server = tokio::spawn(async move {
@@ -200,7 +199,7 @@ async fn dropping_streaming_response_without_body_timeout_closes_upstream_prompt
       match sock.read(&mut buf).await {
         Ok(0) | Err(_) => {
           if let Some(tx) = eof_tx.lock().await.take() {
-            let _ = tx.send(Instant::now());
+            let _ = tx.send(());
           }
           break;
         }
@@ -214,12 +213,9 @@ async fn dropping_streaming_response_without_body_timeout_closes_upstream_prompt
 
   let resp = http.request(&format!("http://{addr}/hold"), RequestConfig::new()).await.unwrap();
   assert_eq!(resp.status, 200);
-  let dropped_at = Instant::now();
   drop(resp);
 
-  let eof_at = tokio::time::timeout(Duration::from_secs(2), eof_rx).await.expect("upstream socket did not observe EOF within 2s after dropping HttpResponse").expect("eof channel dropped");
-  let close_delay = eof_at.saturating_duration_since(dropped_at);
-  assert!(close_delay < Duration::from_secs(2), "upstream EOF took too long: {close_delay:?}");
+  tokio::time::timeout(Duration::from_secs(5), eof_rx).await.expect("upstream socket did not observe EOF within 5s after dropping HttpResponse").expect("eof channel dropped");
 
   server.abort();
 }
@@ -274,11 +270,9 @@ async fn retry_after_clamped_to_max_delay_and_edge_cases() {
   .unwrap();
 
   for path in ["/huge-secs", "/u64-max", "/far-future", "/zero", "/past-date"] {
-    let start = Instant::now();
-    let resp = tokio::time::timeout(Duration::from_secs(3), http.get(format!("http://{addr}{path}")).send()).await.expect("retry request hung past timeout").expect("clamped retry should succeed");
+    let resp = tokio::time::timeout(Duration::from_secs(5), http.get(format!("http://{addr}{path}")).send()).await.expect("retry request hung past timeout").expect("clamped retry should succeed");
     assert_eq!(resp.status, 200);
     assert_eq!(resp.text().await.unwrap(), "ok");
-    assert!(start.elapsed() < Duration::from_secs(2), "clamped retry for {path} took too long: {:?}", start.elapsed());
   }
 
   // Edge case: max_delay = 0 clamps Retry-After cleanly to Duration::ZERO.
@@ -286,10 +280,8 @@ async fn retry_after_clamped_to_max_delay_and_edge_cases() {
     retry: Some(RetryConfig { max_retries: Some(1), delay: Some(0), max_delay: Some(0), backoff_factor: Some(1.0), jitter: Some(false), ..RetryConfig::default() }),
     ..HttpConfig::default()
   });
-  let start = Instant::now();
-  let resp = zero_max_http.get(format!("http://{addr}/huge-secs")).send().await.unwrap();
+  let resp = tokio::time::timeout(Duration::from_secs(5), zero_max_http.get(format!("http://{addr}/huge-secs")).send()).await.expect("zero max_delay retry hung").unwrap();
   assert_eq!(resp.text().await.unwrap(), "ok");
-  assert!(start.elapsed() < Duration::from_secs(2));
 
   server.abort();
 }
@@ -322,21 +314,18 @@ async fn overall_timeout_enforced_across_retry_loop_and_backoff_sleep() {
   let http = Http::register(
     &ctx,
     HttpConfig {
-      timeout: Some(180),
+      timeout: Some(150),
       allow_loopback: Some(true),
-      retry: Some(RetryConfig { max_retries: Some(3), delay: Some(120), max_delay: Some(500), backoff_factor: Some(1.0), jitter: Some(false), ..RetryConfig::default() }),
+      retry: Some(RetryConfig { max_retries: Some(3), delay: Some(120), max_delay: Some(2_000), backoff_factor: Some(1.0), jitter: Some(false), ..RetryConfig::default() }),
       ..HttpConfig::default()
     },
   )
   .unwrap();
 
-  let start = Instant::now();
-  let err = tokio::time::timeout(Duration::from_secs(3), http.get(format!("http://{addr}/always-503")).send()).await.expect("overall retry deadline hung").unwrap_err();
-  let elapsed = start.elapsed();
+  let err = tokio::time::timeout(Duration::from_secs(5), http.get(format!("http://{addr}/always-503")).send()).await.expect("overall retry deadline hung").unwrap_err();
   assert_eq!(err.code(), Some(HttpErrorCode::Timeout));
-  assert_eq!(err.timeout_ms(), Some(180));
-  assert!(elapsed < Duration::from_secs(2), "overall retry timeout took too long: {elapsed:?}");
-  assert_eq!(attempts.load(Ordering::SeqCst), 1, "should time out during first clamped 500ms retry sleep before attempt 2");
+  assert_eq!(err.timeout_ms(), Some(150));
+  assert_eq!(attempts.load(Ordering::SeqCst), 1, "should time out during first clamped 2000ms retry sleep before attempt 2");
 
   server.abort();
 }

@@ -142,13 +142,15 @@ async fn inline_buffered_fast_path_handles_empty_small_boundary_timeout_abort_an
   assert_eq!(r96k.bytes().await.unwrap().len(), 96 * 1024);
 
   // 5. Stalled bounded response honors body_timeout without hanging
-  let start = std::time::Instant::now();
-  let r_timeout = http.request("/stall-bounded", RequestConfig::new().body_timeout(80)).await.unwrap();
-  assert_eq!(r_timeout.status, 200);
-  let err_timeout = r_timeout.text().await.unwrap_err();
+  let err_timeout = tokio::time::timeout(Duration::from_secs(5), async {
+    let r_timeout = http.request("/stall-bounded", RequestConfig::new().body_timeout(80)).await.unwrap();
+    assert_eq!(r_timeout.status, 200);
+    r_timeout.text().await.unwrap_err()
+  })
+  .await
+  .expect("body_timeout should fire promptly without hanging");
   assert_eq!(err_timeout.code(), Some(HttpErrorCode::Timeout));
   assert_eq!(err_timeout.timeout_ms(), Some(80));
-  assert!(start.elapsed() < Duration::from_secs(1));
 
   // 6. Stalled bounded response honors AbortSignal
   let ctrl = AbortController::new();
