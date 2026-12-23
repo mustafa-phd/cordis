@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![recursion_limit = "256"]
 
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 #[path = "suite/common.rs"]
