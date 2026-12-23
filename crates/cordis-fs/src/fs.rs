@@ -8,7 +8,7 @@ use crate::{
   error::{FsError, FsErrorCode, FsResult, fserr},
   intercept::{FsIntercept, FsPermissionSet, FsPolicy},
   path::{PathInput, append_encoded_segments, assert_location, clamp_range, ensure_trailing_slash, is_hierarchical, is_trailing_dir, normalize_prefix, resolve_path, split_parent_leaf},
-  provider::{ByteStream, FsProvider, RangeCapability, ReadResult, SupportedOps, bytes_stream, collect_stream, empty_stream},
+  provider::{ByteStream, FsProvider, RangeCapability, ReadResult, SupportedOps, bytes_stream, collect_stream},
   ref_::{FileRef, WriteSource},
   version::match_version,
   watcher::{WatchOptions, Watcher},
@@ -16,19 +16,61 @@ use crate::{
 };
 use cordis_core::{
   Scoped, Service,
-  lock::{read, write},
+  lock::{lock, read, write},
   sleep_ms,
 };
-use futures_util::{StreamExt, stream};
+use futures_util::{Stream, StreamExt, stream};
 use std::{
   collections::HashMap,
   future::Future,
   path::PathBuf,
-  sync::{Arc, RwLock, Weak},
+  pin::Pin,
+  sync::{Arc, Mutex, RwLock, Weak},
+  task::{Context, Poll},
 };
 use url::Url;
 const TEMP_ATTEMPTS: usize = 16;
 const RENAME_RETRIES: usize = 10;
+struct StreamSlot {
+  stream: Option<ByteStream>,
+  polled: bool,
+}
+struct ReclaimableStream(Arc<Mutex<StreamSlot>>);
+impl Stream for ReclaimableStream {
+  type Item = FsResult<Vec<u8>>;
+  fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    let mut guard = lock(&self.0);
+    guard.polled = true;
+    match guard.stream.as_mut() {
+      Some(s) => {
+        let res = s.as_mut().poll_next(cx);
+        if matches!(res, Poll::Ready(None)) {
+          guard.stream = None;
+        }
+        res
+      }
+      None => Poll::Ready(None),
+    }
+  }
+}
+enum WriteBody {
+  Bytes(Vec<u8>),
+  Stream(Arc<Mutex<StreamSlot>>),
+}
+impl WriteBody {
+  fn take(&self) -> ByteStream {
+    match self {
+      Self::Bytes(b) => bytes_stream(b.clone()),
+      Self::Stream(slot) => Box::pin(ReclaimableStream(Arc::clone(slot))),
+    }
+  }
+  fn can_retry(&self) -> bool {
+    match self {
+      Self::Bytes(_) => true,
+      Self::Stream(slot) => !lock(slot).polled,
+    }
+  }
+}
 fn unsup<T>(u: &Url, m: impl Into<String>) -> FsResult<T> {
   Err(FsError::not_supported(Some(u.clone()), m))
 }
@@ -499,13 +541,9 @@ impl Fs {
     if opts.if_match.is_some() && !native && !has_ver_stat(p) {
       return unsup(url, "conditional write not supported");
     }
-    let (bytes, mut stream_opt) = match source {
-      WriteSource::Bytes(b) => (Some(b), None),
-      WriteSource::Stream(s) => (None, Some(s)),
-    };
-    let mut take_body = || match &bytes {
-      Some(b) => bytes_stream(b.clone()),
-      None => stream_opt.take().unwrap_or_else(empty_stream),
+    let body = match source {
+      WriteSource::Bytes(b) => WriteBody::Bytes(b),
+      WriteSource::Stream(s) => WriteBody::Stream(Arc::new(Mutex::new(StreamSlot { stream: Some(s), polled: false }))),
     };
     let mut fwd =
       TransferOptions { exclusive: opts.exclusive, atomic: opts.atomic && !staged, mode: opts.mode, if_match: native.then(|| opts.if_match.clone()).flatten(), append: opts.append, sync: opts.sync };
@@ -517,7 +555,7 @@ impl Fs {
           return Err(fserr(FsErrorCode::IsADirectory, url, "expected file"));
         }
       }
-      return with_conf(s_conf(conf_root(self.policy.as_deref(), &canon, FsPermissionSet::WRITE)), p.write(canon, take_body(), fwd)).await;
+      return with_conf(s_conf(conf_root(self.policy.as_deref(), &canon, FsPermissionSet::WRITE)), p.write(canon, body.take(), fwd)).await;
     }
     let owns = |loc: &Url| self.match_mount(loc).is_some_and(|m| m.id == mount.id);
     let (dest, stats) = match resolve_write_target(&canon, &mount.prefix, p, &owns, staged).await {
@@ -543,7 +581,7 @@ impl Fs {
     }
     let dest_root = conf_root(self.policy.as_deref(), &dest, FsPermissionSet::WRITE);
     if !staged {
-      return with_conf(s_conf(dest_root), p.write(dest, take_body(), fwd)).await;
+      return with_conf(s_conf(dest_root), p.write(dest, body.take(), fwd)).await;
     }
     if let Some(ref s) = stats {
       if s.entry_type != EntryType::File {
@@ -563,13 +601,17 @@ impl Fs {
         return unsup(url, "cannot stage in mount");
       }
       let tr = conf_root(self.policy.as_deref(), &cand, FsPermissionSet::WRITE).or_else(|| dest_root.clone());
-      match with_conf(s_conf(tr.clone()), p.write(cand.clone(), take_body(), fwd.clone())).await {
+      match with_conf(s_conf(tr.clone()), p.write(cand.clone(), body.take(), fwd.clone())).await {
         Ok(_) => {
           temp = Some(cand);
           temp_root = tr;
           break;
         }
-        Err(e) if e.code == FsErrorCode::AlreadyExists && attempt + 1 < TEMP_ATTEMPTS => {}
+        Err(e) if e.code == FsErrorCode::AlreadyExists => {
+          if !body.can_retry() || attempt + 1 >= TEMP_ATTEMPTS {
+            return Err(e);
+          }
+        }
         Err(e) => {
           let _ = with_conf(s_conf(tr), p.remove(cand, false)).await;
           return Err(e);

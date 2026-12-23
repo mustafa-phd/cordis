@@ -295,9 +295,9 @@ mod imp {
         }
         return Ok(Confined { dir, rel: PathBuf::from(name), is_root: false });
       }
-      match CapDir::open_ambient_dir(root, ambient_authority()) {
+      match open_root_strict(root, url, op) {
         Ok(dir) => return Ok(Confined { dir, rel: PathBuf::from("."), is_root: true }),
-        Err(e) if (e.kind() == ErrorKind::NotADirectory || (allow_missing_root && e.kind() == ErrorKind::NotFound)) && root.parent().is_some() && root.file_name().is_some() => {
+        Err(e) if (e.code == FsErrorCode::NotADirectory || (allow_missing_root && e.code == FsErrorCode::NotFound)) && root.parent().is_some() && root.file_name().is_some() => {
           let dir = CapDir::open_ambient_dir(root.parent().unwrap(), ambient_authority()).map_err(|err| map_conf_err(err, url, op))?;
           let name = root.file_name().unwrap();
           if dir.symlink_metadata(name).is_ok_and(|m| m.file_type().is_symlink()) {
@@ -305,7 +305,7 @@ mod imp {
           }
           return Ok(Confined { dir, rel: PathBuf::from(name), is_root: false });
         }
-        Err(e) => return Err(map_conf_err(e, url, op)),
+        Err(e) => return Err(e),
       }
     }
     let dir = open_root_strict(root, url, op)?;
@@ -442,18 +442,58 @@ mod imp {
     }
   }
 
+  fn unlink_if_inode_confined(path: &Path, root: &Path, dev_ino: (u64, u64), url: &Url) {
+    let Ok(c) = open_confined(root, path, url, Op::DirMut, true, false) else {
+      return;
+    };
+    #[cfg(unix)]
+    {
+      let Ok(meta) = c.dir.symlink_metadata(&c.rel) else {
+        return;
+      };
+      if meta.dev() != dev_ino.0 || meta.ino() != dev_ino.1 {
+        return;
+      }
+    }
+    #[cfg(not(unix))]
+    {
+      let _ = dev_ino;
+    }
+    let _ = c.dir.remove_file(&c.rel);
+  }
+
   fn mkdir_sync(path: &Path, root: Option<&Path>, recursive: bool, url: &Url) -> FsResult<()> {
     let Some(rp) = root else {
       return (if recursive { std::fs::create_dir_all(path) } else { std::fs::create_dir(path) }).map_err(|e| io_err(e, url, Op::Other));
     };
     let rel = clean_rel(rp, path, url)?;
     let create_root = |ignore_exists: bool| -> FsResult<CapDir> {
-      let (par, name) = (rp.parent().ok_or_else(|| fserr(FsErrorCode::InterceptDenied, url, "no parent"))?, rp.file_name().ok_or_else(|| fserr(FsErrorCode::InterceptDenied, url, "no filename"))?);
-      let pdir = CapDir::open_ambient_dir(par, ambient_authority()).map_err(|e| map_conf_err(e, url, Op::Other))?;
-      if let Err(e) = pdir.create_dir(name)
-        && !(ignore_exists && e.kind() == ErrorKind::AlreadyExists)
-      {
-        return Err(map_conf_err(e, url, Op::Other));
+      if !recursive {
+        let (par, name) = (rp.parent().ok_or_else(|| fserr(FsErrorCode::InterceptDenied, url, "no parent"))?, rp.file_name().ok_or_else(|| fserr(FsErrorCode::InterceptDenied, url, "no filename"))?);
+        let pdir = CapDir::open_ambient_dir(par, ambient_authority()).map_err(|e| map_conf_err(e, url, Op::Other))?;
+        if let Err(e) = pdir.create_dir(name)
+          && !(ignore_exists && e.kind() == ErrorKind::AlreadyExists)
+        {
+          return Err(map_conf_err(e, url, Op::Other));
+        }
+        return open_root_strict(rp, url, Op::Other);
+      }
+      let mut cur = rp;
+      let mut missing = Vec::new();
+      while std::fs::symlink_metadata(cur).is_err() {
+        let Some(name) = cur.file_name() else {
+          return Err(fserr(FsErrorCode::NotFound, url, "no existing ancestor"));
+        };
+        missing.push(name);
+        cur = cur.parent().ok_or_else(|| fserr(FsErrorCode::NotFound, url, "no existing ancestor"))?;
+      }
+      if !missing.is_empty() {
+        let base_dir = open_root_strict(cur, url, Op::Other)?;
+        let mut sub = PathBuf::new();
+        for seg in missing.into_iter().rev() {
+          sub.push(seg);
+        }
+        base_dir.create_dir_all(&sub).map_err(|e| map_conf_err(e, url, Op::Other))?;
       }
       open_root_strict(rp, url, Op::Other)
     };
@@ -676,6 +716,7 @@ mod imp {
         let (p, t) = to_path(&url)?;
         assert_file(t, &url)?;
         let (root, op_p, op_u, im) = (current_local_confinement().primary, p.clone(), url.clone(), opts.if_match.clone());
+        let cleanup_root = root.clone();
         let spec = OpenSpec {
           write: !opts.append,
           append: opts.append,
@@ -721,14 +762,23 @@ mod imp {
         drop(f);
         if let Err(err) = res {
           if let Some((dev, ino)) = created {
-            #[cfg(unix)]
-            if tokio::fs::symlink_metadata(&p).await.is_ok_and(|m| m.dev() == dev && m.ino() == ino) {
-              let _ = tokio::fs::remove_file(&p).await;
-            }
-            #[cfg(not(unix))]
-            {
-              let _ = (dev, ino);
-              let _ = tokio::fs::remove_file(&p).await;
+            if let Some(cr) = cleanup_root {
+              let u = url.clone();
+              let _ = spawn_fs(&url, move || {
+                unlink_if_inode_confined(&p, &cr, (dev, ino), &u);
+                Ok(())
+              })
+              .await;
+            } else {
+              #[cfg(unix)]
+              if tokio::fs::symlink_metadata(&p).await.is_ok_and(|m| m.dev() == dev && m.ino() == ino) {
+                let _ = tokio::fs::remove_file(&p).await;
+              }
+              #[cfg(not(unix))]
+              {
+                let _ = (dev, ino);
+                let _ = tokio::fs::remove_file(&p).await;
+              }
             }
           }
           return Err(err);
