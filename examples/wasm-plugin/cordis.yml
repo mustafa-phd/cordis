@@ -7,5 +7,7 @@
   source: .
   toolchain: rust
   profile: standard
+  allowed_provides: [example]
+  allowed_events: [lifecycle:disposed]
   config:
     greeting: Hello
