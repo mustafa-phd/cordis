@@ -692,6 +692,8 @@ impl EvalNode for SchemaType {
   }
 }
 
+const JSON_SCHEMA_DRAFT_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";
+
 impl SchemaType {
   pub fn object() -> ObjectBuilder {
     ObjectBuilder { fields: BTreeMap::new(), strict: true, last: None }
@@ -713,6 +715,108 @@ impl SchemaType {
   }
   pub fn resolve(&self, value: &ConfigValue) -> Result<ConfigValue, Vec<SchemaError>> {
     resolve_node(self, value)
+  }
+  pub fn to_json_schema(&self, title: Option<&str>, description: Option<&str>) -> ConfigValue {
+    let mut entries = Vec::with_capacity(6);
+    entries.push(("$schema".into(), ConfigValue::String(JSON_SCHEMA_DRAFT_2020_12.into())));
+    if let Some(t) = title {
+      entries.push(("title".into(), ConfigValue::String(t.into())));
+    }
+    if let Some(d) = description {
+      entries.push(("description".into(), ConfigValue::String(d.into())));
+    }
+    self.write_json_schema(0, &mut entries);
+    ConfigValue::object(entries)
+  }
+  fn to_json_schema_node(&self, depth: usize) -> ConfigValue {
+    let mut entries = Vec::new();
+    self.write_json_schema(depth, &mut entries);
+    ConfigValue::object(entries)
+  }
+  fn write_json_schema(&self, depth: usize, out: &mut Vec<(String, ConfigValue)>) {
+    use ConfigValue as V;
+    if depth >= MAX_SCHEMA_DEPTH {
+      return;
+    }
+    let int_len = |n: usize| V::Int(i64::try_from(n).unwrap_or(i64::MAX));
+    match self {
+      Self::Any => {}
+      Self::Null => out.push(("type".into(), V::String("null".into()))),
+      Self::Boolean => out.push(("type".into(), V::String("boolean".into()))),
+      Self::Number { min, max, integer } => {
+        out.push(("type".into(), V::String(if *integer { "integer" } else { "number" }.into())));
+        if let Some(m) = min.filter(|v| v.is_finite()) {
+          out.push(("minimum".into(), V::Float(m)));
+        }
+        if let Some(m) = max.filter(|v| v.is_finite()) {
+          out.push(("maximum".into(), V::Float(m)));
+        }
+      }
+      Self::Integer { min, max } => {
+        out.push(("type".into(), V::String("integer".into())));
+        if let Some(m) = min {
+          out.push(("minimum".into(), V::Int(*m)));
+        }
+        if let Some(m) = max {
+          out.push(("maximum".into(), V::Int(*m)));
+        }
+      }
+      Self::String { min_len, max_len, one_of } => {
+        out.push(("type".into(), V::String("string".into())));
+        if let Some(m) = min_len {
+          out.push(("minLength".into(), int_len(*m)));
+        }
+        if let Some(m) = max_len {
+          out.push(("maxLength".into(), int_len(*m)));
+        }
+        if let Some(vals) = one_of {
+          out.push(("enum".into(), V::Array(vals.iter().cloned().map(V::String).collect())));
+        }
+      }
+      Self::Array { items, max_items } => {
+        out.push(("type".into(), V::String("array".into())));
+        out.push(("items".into(), items.to_json_schema_node(depth + 1)));
+        if let Some(m) = max_items {
+          out.push(("maxItems".into(), int_len(*m)));
+        }
+      }
+      Self::Object { fields, strict } => {
+        out.push(("type".into(), V::String("object".into())));
+        let mut props = Vec::with_capacity(fields.len());
+        let mut required = Vec::new();
+        for (name, field) in fields {
+          let mut prop = Vec::new();
+          field.schema.write_json_schema(depth + 1, &mut prop);
+          if let Some(desc) = &field.description {
+            prop.push(("description".into(), V::String(desc.clone())));
+          }
+          if let Some(def) = &field.default {
+            prop.push(("default".into(), def.clone()));
+          }
+          props.push((name.clone(), V::object(prop)));
+          if field.required {
+            required.push(V::String(name.clone()));
+          }
+        }
+        out.push(("properties".into(), V::object(props)));
+        if !required.is_empty() {
+          out.push(("required".into(), V::Array(required)));
+        }
+        if *strict {
+          out.push(("additionalProperties".into(), V::Bool(false)));
+        }
+      }
+      Self::Union { variants } => {
+        out.push(("anyOf".into(), V::Array(variants.iter().map(|v| v.to_json_schema_node(depth + 1)).collect())));
+      }
+      Self::Optional { inner } => {
+        out.push(("anyOf".into(), V::Array(vec![inner.to_json_schema_node(depth + 1), V::object(vec![("type".into(), V::String("null".into()))])])));
+      }
+      Self::Map { values } => {
+        out.push(("type".into(), V::String("object".into())));
+        out.push(("additionalProperties".into(), values.to_json_schema_node(depth + 1)));
+      }
+    }
   }
 }
 

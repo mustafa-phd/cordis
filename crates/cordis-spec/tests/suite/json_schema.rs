@@ -1,0 +1,258 @@
+use std::collections::{BTreeMap, HashMap};
+
+use cordis_spec::schema::*;
+use cordis_spec::value::ConfigValue;
+
+const DRAFT_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";
+
+#[test]
+fn emits_draft_2020_12_root_metadata_and_primitives() {
+  let any_plain = SchemaType::Any.to_json_schema(None, None);
+  assert_eq!(any_plain, ConfigValue::object(vec![("$schema".into(), ConfigValue::String(DRAFT_2020_12.into()))]));
+
+  let any_titled = SchemaType::Any.to_json_schema(Some("AnyConfig"), None);
+  assert_eq!(any_titled, ConfigValue::object(vec![("$schema".into(), ConfigValue::String(DRAFT_2020_12.into())), ("title".into(), ConfigValue::String("AnyConfig".into()))]));
+
+  let null_desc = SchemaType::Null.to_json_schema(None, Some("Must be null"));
+  assert_eq!(
+    null_desc,
+    ConfigValue::object(vec![
+      ("$schema".into(), ConfigValue::String(DRAFT_2020_12.into())),
+      ("description".into(), ConfigValue::String("Must be null".into())),
+      ("type".into(), ConfigValue::String("null".into())),
+    ])
+  );
+
+  let bool_full = SchemaType::Boolean.to_json_schema(Some("Flag"), Some("Toggle feature"));
+  assert_eq!(
+    bool_full,
+    ConfigValue::object(vec![
+      ("$schema".into(), ConfigValue::String(DRAFT_2020_12.into())),
+      ("title".into(), ConfigValue::String("Flag".into())),
+      ("description".into(), ConfigValue::String("Toggle feature".into())),
+      ("type".into(), ConfigValue::String("boolean".into())),
+    ])
+  );
+}
+
+#[test]
+fn emits_number_and_integer_variants_with_bounds() {
+  let float_plain = SchemaType::Number { min: None, max: None, integer: false }.to_json_schema(None, None);
+  assert_eq!(float_plain.get("type"), Some(&ConfigValue::String("number".into())));
+  assert_eq!(float_plain.get("minimum"), None);
+  assert_eq!(float_plain.get("maximum"), None);
+
+  let float_bounded = SchemaType::Number { min: Some(-1.5), max: Some(99.25), integer: false }.to_json_schema(None, None);
+  assert_eq!(float_bounded.get("type"), Some(&ConfigValue::String("number".into())));
+  assert_eq!(float_bounded.get("minimum"), Some(&ConfigValue::Float(-1.5)));
+  assert_eq!(float_bounded.get("maximum"), Some(&ConfigValue::Float(99.25)));
+
+  let num_int = SchemaType::Number { min: Some(0.0), max: Some(100.0), integer: true }.to_json_schema(None, None);
+  assert_eq!(num_int.get("type"), Some(&ConfigValue::String("integer".into())));
+  assert_eq!(num_int.get("minimum"), Some(&ConfigValue::Float(0.0)));
+  assert_eq!(num_int.get("maximum"), Some(&ConfigValue::Float(100.0)));
+
+  let non_finite = SchemaType::Number { min: Some(f64::NAN), max: Some(f64::INFINITY), integer: false }.to_json_schema(None, None);
+  assert_eq!(non_finite.get("type"), Some(&ConfigValue::String("number".into())));
+  assert_eq!(non_finite.get("minimum"), None);
+  assert_eq!(non_finite.get("maximum"), None);
+
+  let int_unbounded = SchemaType::Integer { min: None, max: None }.to_json_schema(None, None);
+  assert_eq!(int_unbounded.get("type"), Some(&ConfigValue::String("integer".into())));
+  assert_eq!(int_unbounded.get("minimum"), None);
+  assert_eq!(int_unbounded.get("maximum"), None);
+
+  let int_exact = SchemaType::Integer { min: Some(i64::MIN), max: Some(i64::MAX) }.to_json_schema(None, None);
+  assert_eq!(int_exact.get("type"), Some(&ConfigValue::String("integer".into())));
+  assert!(matches!(int_exact.get("minimum"), Some(ConfigValue::Int(i64::MIN))));
+  assert!(matches!(int_exact.get("maximum"), Some(ConfigValue::Int(i64::MAX))));
+
+  let port = u16::schema().to_json_schema(None, None);
+  assert_eq!(port.get("type"), Some(&ConfigValue::String("integer".into())));
+  assert_eq!(port.get("minimum"), Some(&ConfigValue::Int(0)));
+  assert_eq!(port.get("maximum"), Some(&ConfigValue::Int(65535)));
+}
+
+#[test]
+fn emits_string_array_map_union_and_optional_variants() {
+  let str_schema = SchemaType::String { min_len: Some(2), max_len: Some(16), one_of: Some(vec!["dev".into(), "prod".into()]) }.to_json_schema(None, None);
+  assert_eq!(str_schema.get("type"), Some(&ConfigValue::String("string".into())));
+  assert_eq!(str_schema.get("minLength"), Some(&ConfigValue::Int(2)));
+  assert_eq!(str_schema.get("maxLength"), Some(&ConfigValue::Int(16)));
+  assert_eq!(str_schema.get("enum"), Some(&ConfigValue::Array(vec![ConfigValue::String("dev".into()), ConfigValue::String("prod".into())])));
+
+  let str_plain = String::schema().to_json_schema(None, None);
+  assert_eq!(str_plain.get("type"), Some(&ConfigValue::String("string".into())));
+  assert_eq!(str_plain.get("minLength"), None);
+  assert_eq!(str_plain.get("maxLength"), None);
+  assert_eq!(str_plain.get("enum"), None);
+
+  let arr_bounded = SchemaType::Array { items: Box::new(SchemaType::Boolean), max_items: Some(5) }.to_json_schema(None, None);
+  assert_eq!(arr_bounded.get("type"), Some(&ConfigValue::String("array".into())));
+  assert_eq!(arr_bounded.get("items"), Some(&ConfigValue::object(vec![("type".into(), ConfigValue::String("boolean".into()))])));
+  assert_eq!(arr_bounded.get("maxItems"), Some(&ConfigValue::Int(5)));
+
+  let arr_unbounded = Vec::<String>::schema().to_json_schema(None, None);
+  assert_eq!(arr_unbounded.get("maxItems"), None);
+  assert_eq!(arr_unbounded.get("items"), Some(&ConfigValue::object(vec![("type".into(), ConfigValue::String("string".into()))])));
+
+  let map_schema = BTreeMap::<String, u16>::schema().to_json_schema(None, None);
+  assert_eq!(map_schema.get("type"), Some(&ConfigValue::String("object".into())));
+  assert_eq!(
+    map_schema.get("additionalProperties"),
+    Some(&ConfigValue::object(vec![("type".into(), ConfigValue::String("integer".into())), ("minimum".into(), ConfigValue::Int(0)), ("maximum".into(), ConfigValue::Int(65535)),]))
+  );
+
+  let union_schema = SchemaType::Union { variants: vec![SchemaType::Boolean, String::schema()] }.to_json_schema(None, None);
+  assert_eq!(
+    union_schema.get("anyOf"),
+    Some(&ConfigValue::Array(vec![
+      ConfigValue::object(vec![("type".into(), ConfigValue::String("boolean".into()))]),
+      ConfigValue::object(vec![("type".into(), ConfigValue::String("string".into()))]),
+    ]))
+  );
+
+  let opt_schema = Option::<String>::schema().to_json_schema(None, None);
+  assert_eq!(
+    opt_schema.get("anyOf"),
+    Some(&ConfigValue::Array(vec![ConfigValue::object(vec![("type".into(), ConfigValue::String("string".into()))]), ConfigValue::object(vec![("type".into(), ConfigValue::String("null".into()))]),]))
+  );
+}
+
+#[test]
+fn emits_object_strict_lenient_required_defaults_and_descriptions() {
+  let strict_obj = SchemaType::object()
+    .field("host", String::schema(), true)
+    .with_description("Bind hostname")
+    .field_with_default("port", u16::schema(), ConfigValue::Int(8080))
+    .with_description("TCP listening port")
+    .field("extra", SchemaType::Any, false)
+    .with_default(ConfigValue::object(vec![("enabled".into(), ConfigValue::Bool(true))]))
+    .with_description("Arbitrary extension payload")
+    .build();
+
+  let json = strict_obj.to_json_schema(Some("ServerConfig"), Some("HTTP server configuration"));
+  assert_eq!(json.get("$schema"), Some(&ConfigValue::String(DRAFT_2020_12.into())));
+  assert_eq!(json.get("title"), Some(&ConfigValue::String("ServerConfig".into())));
+  assert_eq!(json.get("description"), Some(&ConfigValue::String("HTTP server configuration".into())));
+  assert_eq!(json.get("type"), Some(&ConfigValue::String("object".into())));
+  assert_eq!(json.get("additionalProperties"), Some(&ConfigValue::Bool(false)));
+  assert_eq!(json.get("required"), Some(&ConfigValue::Array(vec![ConfigValue::String("host".into())])));
+
+  let props = json.get("properties").and_then(ConfigValue::as_object_ref).expect("properties object");
+  let prop_keys: Vec<&str> = props.as_slice().iter().map(|(k, _)| k.as_str()).collect();
+  assert_eq!(prop_keys, vec!["extra", "host", "port"]);
+
+  let host = props.get("host").expect("host property");
+  assert_eq!(host.get("type"), Some(&ConfigValue::String("string".into())));
+  assert_eq!(host.get("description"), Some(&ConfigValue::String("Bind hostname".into())));
+  assert_eq!(host.get("default"), None);
+
+  let port = props.get("port").expect("port property");
+  assert_eq!(port.get("type"), Some(&ConfigValue::String("integer".into())));
+  assert_eq!(port.get("minimum"), Some(&ConfigValue::Int(0)));
+  assert_eq!(port.get("maximum"), Some(&ConfigValue::Int(65535)));
+  assert_eq!(port.get("description"), Some(&ConfigValue::String("TCP listening port".into())));
+  assert_eq!(port.get("default"), Some(&ConfigValue::Int(8080)));
+
+  let extra = props.get("extra").expect("extra property");
+  assert_eq!(extra.get("type"), None);
+  assert_eq!(extra.get("description"), Some(&ConfigValue::String("Arbitrary extension payload".into())));
+  assert_eq!(extra.get("default"), Some(&ConfigValue::object(vec![("enabled".into(), ConfigValue::Bool(true))])));
+
+  // Lenient object with no required fields omits `required` and `additionalProperties`.
+  let lenient_empty = SchemaType::object().lenient().build().to_json_schema(None, None);
+  assert_eq!(lenient_empty.get("type"), Some(&ConfigValue::String("object".into())));
+  assert_eq!(lenient_empty.get("properties"), Some(&ConfigValue::object(vec![])));
+  assert_eq!(lenient_empty.get("required"), None);
+  assert_eq!(lenient_empty.get("additionalProperties"), None);
+}
+
+#[test]
+fn emits_complex_nested_schema_and_round_trips_postcard() {
+  let retry = SchemaType::object()
+    .field_with_default("attempts", u8::schema(), ConfigValue::Int(3))
+    .with_description("Max retry attempts")
+    .field("backoff", SchemaType::Number { min: Some(1.0), max: Some(60.0), integer: false }, false)
+    .lenient()
+    .build();
+
+  let root = SchemaType::object()
+    .field("mode", SchemaType::String { min_len: Some(1), max_len: Some(12), one_of: Some(vec!["dev".into(), "prod".into()]) }, true)
+    .field("retry", SchemaType::Optional { inner: Box::new(retry) }, false)
+    .with_description("Optional retry policy")
+    .field("headers", HashMap::<String, String>::schema(), false)
+    .field("targets", SchemaType::Array { items: Box::new(SchemaType::Union { variants: vec![String::schema(), <()>::schema()] }), max_items: Some(10) }, true)
+    .build();
+
+  let emitted = root.to_json_schema(Some("PluginConfig"), None);
+
+  assert_eq!(emitted.get("required"), Some(&ConfigValue::Array(vec![ConfigValue::String("mode".into()), ConfigValue::String("targets".into())])));
+  let props = emitted.get("properties").expect("properties");
+
+  let retry_prop = props.get("retry").expect("retry");
+  assert_eq!(retry_prop.get("description"), Some(&ConfigValue::String("Optional retry policy".into())));
+  let retry_any_of = retry_prop.get("anyOf").and_then(ConfigValue::as_array).expect("retry anyOf");
+  assert_eq!(retry_any_of.len(), 2);
+  assert_eq!(retry_any_of[0].get("type"), Some(&ConfigValue::String("object".into())));
+  assert_eq!(retry_any_of[0].get("additionalProperties"), None);
+  assert_eq!(retry_any_of[1], ConfigValue::object(vec![("type".into(), ConfigValue::String("null".into()))]));
+
+  let headers_prop = props.get("headers").expect("headers");
+  assert_eq!(headers_prop.get("type"), Some(&ConfigValue::String("object".into())));
+  assert_eq!(headers_prop.get("additionalProperties"), Some(&ConfigValue::object(vec![("type".into(), ConfigValue::String("string".into()))])));
+
+  let targets_prop = props.get("targets").expect("targets");
+  assert_eq!(targets_prop.get("maxItems"), Some(&ConfigValue::Int(10)));
+  let item_any_of = targets_prop.get("items").and_then(|i| i.get("anyOf")).and_then(ConfigValue::as_array).expect("items anyOf");
+  assert_eq!(item_any_of.len(), 2);
+
+  // Emitted ConfigValue round-trips losslessly through postcard.
+  let bytes = postcard::to_allocvec(&emitted).expect("encode emitted json schema");
+  let (decoded, trailing): (ConfigValue, _) = postcard::take_from_bytes(&bytes).expect("decode emitted json schema");
+  assert!(trailing.is_empty());
+  assert_eq!(decoded, emitted);
+}
+
+#[test]
+fn enforces_max_schema_depth_boundary_without_stack_overflow() {
+  // Depth MAX_SCHEMA_DEPTH - 1: leaf sits at depth MAX_SCHEMA_DEPTH - 1 (< MAX_SCHEMA_DEPTH), so leaf emits.
+  let mut at_limit = SchemaType::Boolean;
+  for _ in 0..(MAX_SCHEMA_DEPTH - 1) {
+    at_limit = SchemaType::Array { items: Box::new(at_limit), max_items: None };
+  }
+  let emitted_ok = at_limit.to_json_schema(None, None);
+  let mut cursor = &emitted_ok;
+  for _ in 0..(MAX_SCHEMA_DEPTH - 1) {
+    assert_eq!(cursor.get("type"), Some(&ConfigValue::String("array".into())));
+    cursor = cursor.get("items").expect("items at valid depth");
+  }
+  assert_eq!(cursor.get("type"), Some(&ConfigValue::String("boolean".into())));
+
+  // Depth MAX_SCHEMA_DEPTH + 64: terminates at MAX_SCHEMA_DEPTH with empty schema `{}` and never overflows.
+  let mut over_limit = SchemaType::Boolean;
+  for _ in 0..(MAX_SCHEMA_DEPTH + 64) {
+    over_limit = SchemaType::Array { items: Box::new(over_limit), max_items: None };
+  }
+  let emitted_bounded = over_limit.to_json_schema(None, None);
+  let mut cursor = &emitted_bounded;
+  for _ in 0..MAX_SCHEMA_DEPTH {
+    assert_eq!(cursor.get("type"), Some(&ConfigValue::String("array".into())));
+    cursor = cursor.get("items").expect("items before depth cutoff");
+  }
+  assert_eq!(cursor, &ConfigValue::object(vec![]));
+
+  // Also verify depth cutoff across Object / Map / Optional / Union wrappers.
+  let mut mixed = SchemaType::String { min_len: Some(1), max_len: None, one_of: None };
+  for i in 0..(MAX_SCHEMA_DEPTH + 16) {
+    mixed = match i % 4 {
+      0 => SchemaType::object().field("next", mixed, true).build(),
+      1 => SchemaType::Map { values: Box::new(mixed) },
+      2 => SchemaType::Optional { inner: Box::new(mixed) },
+      _ => SchemaType::Union { variants: vec![mixed] },
+    };
+  }
+  let mixed_emitted = mixed.to_json_schema(Some("DeepMixed"), None);
+  assert_eq!(mixed_emitted.get("$schema"), Some(&ConfigValue::String(DRAFT_2020_12.into())));
+  assert_eq!(mixed_emitted.get("title"), Some(&ConfigValue::String("DeepMixed".into())));
+}
