@@ -884,3 +884,121 @@ fn durable_ledger_on_disk_persistence_restart_tamper_forged_and_truncation_check
 
   let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn ml_dsa_65_cached_key_accessors_equality_and_try_from_slice_parity() {
+  let kp = MlDsa65Keypair::from_seed(&[0x71u8; ML_DSA_65_SEED_LEN]);
+  let other_kp = MlDsa65Keypair::from_seed(&[0x72u8; ML_DSA_65_SEED_LEN]);
+
+  let sk_bytes = kp.secret_key().to_bytes();
+  let sk_rt = MlDsa65SecretKey::try_from_slice(&sk_bytes).expect("decode secret key");
+  let pk_bytes = kp.public_key().to_bytes();
+  let pk_rt = MlDsa65PublicKey::try_from_slice(&pk_bytes).expect("decode public key");
+
+  // Cached key_id, public_key, public_key_ref, as_bytes, and to_bytes all match.
+  assert_eq!(kp.secret_key().key_id(), kp.public_key().key_id());
+  assert_eq!(sk_rt.key_id(), kp.public_key().key_id());
+  assert_eq!(pk_rt.key_id(), kp.public_key().key_id());
+  assert_eq!(kp.secret_key().public_key_ref(), kp.public_key());
+  assert_eq!(sk_rt.public_key_ref(), kp.public_key());
+  assert_eq!(sk_rt.public_key(), *kp.public_key());
+  assert_eq!(kp.public_key().as_bytes(), &pk_bytes);
+  assert_eq!(pk_rt.as_bytes(), &pk_bytes);
+  assert_eq!(sk_rt.public_key_ref().as_bytes(), &pk_bytes);
+  assert_eq!(sk_rt.to_bytes(), sk_bytes);
+
+  // PartialEq matches for equivalent keys and rejects distinct keys.
+  assert_eq!(pk_rt, *kp.public_key());
+  assert_eq!(sk_rt.public_key(), pk_rt);
+  assert_ne!(pk_rt, *other_kp.public_key());
+  assert_ne!(sk_rt.public_key(), *other_kp.public_key());
+
+  // Deterministic signatures and SignedEnvelope output match between from_seed and try_from_slice.
+  let msg = b"cached-ml-dsa-65-key-parity";
+  let ctx = b"cordis:test:key-cache:v1";
+  let sig_seed = kp.secret_key().sign_deterministic(msg, ctx).expect("sign from_seed");
+  let sig_rt = sk_rt.sign_deterministic(msg, ctx).expect("sign try_from_slice");
+  assert_eq!(sig_seed, sig_rt);
+  assert!(pk_rt.verify_strict(msg, &sig_rt, ctx).is_ok());
+  assert!(sk_rt.public_key_ref().verify_strict(msg, &sig_seed, ctx).is_ok());
+
+  let digest_fn = |ver: u16, kid: &Blake3Hash, body: &String| {
+    let mut h = Blake3Hasher::new();
+    h.update(&ver.to_le_bytes()).update(kid.as_bytes()).update_len_prefixed(body.as_bytes());
+    h.finalize()
+  };
+  let env_seed = SignedEnvelope::sign_deterministic(kp.secret_key(), 1, "payload".to_string(), ctx, digest_fn).expect("env seed");
+  let env_rt = SignedEnvelope::sign_deterministic(&sk_rt, 1, "payload".to_string(), ctx, digest_fn).expect("env rt");
+  assert_eq!(env_seed, env_rt);
+  assert!(env_rt.verify_with_key(&pk_rt, 1, ctx, digest_fn).is_ok());
+}
+
+#[test]
+fn ledger_unverified_deserialize_rejects_tampered_checkpoints_and_o1_mismatches() {
+  let kp = MlDsa65Keypair::from_seed(&[0x81u8; ML_DSA_65_SEED_LEN]);
+  let wrong_kp = MlDsa65Keypair::from_seed(&[0x82u8; ML_DSA_65_SEED_LEN]);
+
+  let mut valid = IntegrityLedger::new();
+  valid.append("step.0", blake3_hash(b"zero"));
+  valid.append("step.1", blake3_hash(b"one"));
+  valid.append("step.2", blake3_hash(b"two"));
+  let valid_cp = valid.sign_checkpoint_deterministic(kp.secret_key()).expect("sign valid ledger");
+
+  // Build a tampered ledger with corrupted interior entry 1 while keeping total_count and head_hash identical.
+  let mut tampered_entries = valid.entries().to_vec();
+  tampered_entries[1].payload_hash = blake3_hash(b"forged-interior-payload");
+  let tampered_wire = postcard::to_allocvec(&(0u64, Blake3Hash::ZERO, &tampered_entries)).expect("encode tampered");
+  let tampered: IntegrityLedger = postcard::from_bytes(&tampered_wire).expect("raw serde deserialize");
+
+  // Unverified tampered ledger must be rejected by signing, verifying, cloning, and appending.
+  assert!(matches!(tampered.sign_checkpoint_deterministic(kp.secret_key()), Err(IntegrityError::EntryHashMismatch { index: 1, .. })));
+  #[cfg(not(target_arch = "wasm32"))]
+  assert!(matches!(tampered.sign_checkpoint(kp.secret_key()), Err(IntegrityError::EntryHashMismatch { index: 1, .. })));
+  assert!(matches!(tampered.verify_checkpoint(&valid_cp, kp.public_key()), Err(IntegrityError::EntryHashMismatch { index: 1, .. })));
+
+  let tampered_clone = tampered.clone();
+  assert!(matches!(tampered_clone.sign_checkpoint_deterministic(kp.secret_key()), Err(IntegrityError::EntryHashMismatch { index: 1, .. })));
+  assert!(matches!(tampered_clone.verify_checkpoint(&valid_cp, kp.public_key()), Err(IntegrityError::EntryHashMismatch { index: 1, .. })));
+
+  // Appending to an unverified deserialized ledger must NOT mark it verified.
+  let mut tampered_appended = tampered.clone();
+  tampered_appended.append("step.3", blake3_hash(b"three"));
+  assert!(matches!(tampered_appended.sign_checkpoint_deterministic(kp.secret_key()), Err(IntegrityError::EntryHashMismatch { index: 1, .. })));
+  let mut valid_extended = valid.clone();
+  valid_extended.append("step.3", blake3_hash(b"three"));
+  let extended_cp = valid_extended.sign_checkpoint_deterministic(kp.secret_key()).expect("sign extended valid");
+  assert_eq!(tampered_appended.total_count(), extended_cp.entry_count);
+  assert_eq!(tampered_appended.head(), extended_cp.head_hash);
+  assert!(matches!(tampered_appended.verify_checkpoint(&extended_cp, kp.public_key()), Err(IntegrityError::EntryHashMismatch { index: 1, .. })));
+
+  // O(1) mismatch checks in verify_checkpoint run BEFORE ensure_verified() on unverified ledgers.
+  let mut bad_version = valid_cp.clone();
+  bad_version.version = 99;
+  assert!(matches!(tampered.verify_checkpoint(&bad_version, kp.public_key()), Err(IntegrityError::Serialization(_))));
+
+  let mut bad_count = valid_cp.clone();
+  bad_count.entry_count = 999;
+  assert!(matches!(tampered.verify_checkpoint(&bad_count, kp.public_key()), Err(IntegrityError::SequenceMismatch { expected: 999, actual: 3, .. })));
+
+  let mut bad_head = valid_cp.clone();
+  bad_head.head_hash = blake3_hash(b"wrong-head");
+  assert!(matches!(tampered.verify_checkpoint(&bad_head, kp.public_key()), Err(IntegrityError::DigestMismatch { .. })));
+
+  assert!(matches!(tampered.verify_checkpoint(&valid_cp, wrong_kp.public_key()), Err(IntegrityError::VerificationFailed)));
+
+  // Verified deserialized ledgers and their clones succeed for checkpoint signing and verification.
+  let valid_wire = valid.to_postcard().expect("encode valid");
+  let restored = IntegrityLedger::from_postcard_verified(&valid_wire).expect("verified decode");
+  let restored_clone = restored.clone();
+  assert!(restored.verify_checkpoint(&valid_cp, kp.public_key()).is_ok());
+  assert!(restored_clone.verify_checkpoint(&valid_cp, kp.public_key()).is_ok());
+  let clone_cp = restored_clone.sign_checkpoint_deterministic(kp.secret_key()).expect("sign cloned verified");
+  assert_eq!(clone_cp, valid_cp);
+
+  // Explicit verify() latches verified state on a valid raw-deserialized ledger and propagates across clone().
+  let raw_valid: IntegrityLedger = postcard::from_bytes(&valid_wire).expect("raw deserialize valid");
+  raw_valid.verify().expect("explicit verify latches state");
+  let raw_valid_clone = raw_valid.clone();
+  assert!(raw_valid_clone.verify_checkpoint(&valid_cp, kp.public_key()).is_ok());
+  assert_eq!(raw_valid_clone.sign_checkpoint_deterministic(kp.secret_key()).expect("sign after verify"), valid_cp);
+}

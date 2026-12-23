@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 
 use cordis_core::codec::{decode_postcard, encode_postcard};
 use fips203::ml_kem_768;
@@ -81,27 +82,49 @@ impl fmt::Debug for MlDsa65Signature {
 
 impl_pqc_serde!(MlDsa65Signature, |s| => s.as_slice());
 
+struct MlDsa65PublicKeyInner {
+  key: ml_dsa_65::PublicKey,
+  bytes: [u8; ML_DSA_65_PUBLIC_KEY_LEN],
+  key_id: Blake3Hash,
+}
+
 #[derive(Clone)]
 pub struct MlDsa65PublicKey {
-  inner: Box<ml_dsa_65::PublicKey>,
+  inner: Arc<MlDsa65PublicKeyInner>,
 }
 
 impl MlDsa65PublicKey {
+  fn from_parts(key: ml_dsa_65::PublicKey, bytes: [u8; ML_DSA_65_PUBLIC_KEY_LEN]) -> Self {
+    let key_id = blake3_hash(&bytes);
+    Self { inner: Arc::new(MlDsa65PublicKeyInner { key, bytes, key_id }) }
+  }
+
+  fn from_parsed(key: ml_dsa_65::PublicKey) -> Self {
+    let bytes = key.clone().into_bytes();
+    Self::from_parts(key, bytes)
+  }
+
   pub fn try_from_slice(s: &[u8]) -> Result<Self, IntegrityError> {
-    ml_dsa_65::PublicKey::try_from_bytes(to_arr(s, "ML-DSA-65 public key")?).map(|k| Self { inner: Box::new(k) }).map_err(|e| IntegrityError::InvalidKey(e.to_string()))
+    let bytes = to_arr::<ML_DSA_65_PUBLIC_KEY_LEN>(s, "ML-DSA-65 public key")?;
+    let key = ml_dsa_65::PublicKey::try_from_bytes(bytes).map_err(|e| IntegrityError::InvalidKey(e.to_string()))?;
+    Ok(Self::from_parts(key, bytes))
+  }
+
+  pub fn as_bytes(&self) -> &[u8; ML_DSA_65_PUBLIC_KEY_LEN] {
+    &self.inner.bytes
   }
 
   pub fn to_bytes(&self) -> [u8; ML_DSA_65_PUBLIC_KEY_LEN] {
-    (*self.inner).clone().into_bytes()
+    self.inner.bytes
   }
 
   pub fn key_id(&self) -> Blake3Hash {
-    blake3_hash(&self.to_bytes())
+    self.inner.key_id
   }
 
   #[must_use]
   pub fn verify(&self, msg: &[u8], sig: &MlDsa65Signature, ctx: &[u8]) -> bool {
-    self.inner.verify(msg, sig.as_bytes(), ctx)
+    self.inner.key.verify(msg, sig.as_bytes(), ctx)
   }
 
   pub fn verify_strict(&self, msg: &[u8], sig: &MlDsa65Signature, ctx: &[u8]) -> Result<(), IntegrityError> {
@@ -112,7 +135,7 @@ impl MlDsa65PublicKey {
 
 impl PartialEq for MlDsa65PublicKey {
   fn eq(&self, o: &Self) -> bool {
-    self.to_bytes() == o.to_bytes()
+    Arc::ptr_eq(&self.inner, &o.inner) || (self.inner.key_id == o.inner.key_id && self.inner.bytes == o.inner.bytes)
   }
 }
 
@@ -124,50 +147,49 @@ impl fmt::Debug for MlDsa65PublicKey {
   }
 }
 
-impl_pqc_serde!(MlDsa65PublicKey, |s| => &s.to_bytes());
+impl_pqc_serde!(MlDsa65PublicKey, |s| => s.as_bytes());
 
 #[derive(Clone)]
-pub struct MlDsa65SecretKey(Box<[u8; ML_DSA_65_SECRET_KEY_LEN]>);
-
-impl Drop for MlDsa65SecretKey {
-  fn drop(&mut self) {
-    zeroize_bytes(&mut self.0[..]);
-  }
+pub struct MlDsa65SecretKey {
+  inner: Box<ml_dsa_65::PrivateKey>,
+  public: MlDsa65PublicKey,
 }
 
 impl MlDsa65SecretKey {
   pub fn try_from_slice(s: &[u8]) -> Result<Self, IntegrityError> {
     let mut raw = to_arr::<ML_DSA_65_SECRET_KEY_LEN>(s, "ML-DSA-65 secret key")?;
-    if let Err(e) = ml_dsa_65::PrivateKey::try_from_bytes(raw) {
-      zeroize_bytes(&mut raw);
-      return Err(IntegrityError::InvalidKey(e.to_string()));
-    }
-    let boxed = Box::new(raw);
+    let res = ml_dsa_65::PrivateKey::try_from_bytes(raw);
     zeroize_bytes(&mut raw);
-    Ok(Self(boxed))
+    let inner = res.map_err(|e| IntegrityError::InvalidKey(e.to_string()))?;
+    let public = MlDsa65PublicKey::from_parsed(inner.get_public_key());
+    Ok(Self { inner: Box::new(inner), public })
   }
 
   pub fn to_bytes(&self) -> [u8; ML_DSA_65_SECRET_KEY_LEN] {
-    *self.0
+    (*self.inner).clone().into_bytes()
   }
 
-  fn to_private_key(&self) -> Result<ml_dsa_65::PrivateKey, IntegrityError> {
-    ml_dsa_65::PrivateKey::try_from_bytes(*self.0).map_err(|e| IntegrityError::InvalidKey(e.to_string()))
+  pub fn key_id(&self) -> Blake3Hash {
+    self.public.key_id()
+  }
+
+  pub fn public_key_ref(&self) -> &MlDsa65PublicKey {
+    &self.public
   }
 
   pub fn public_key(&self) -> MlDsa65PublicKey {
-    MlDsa65PublicKey { inner: Box::new(self.to_private_key().expect("validated ML-DSA-65 secret key").get_public_key()) }
+    self.public.clone()
   }
 
   #[cfg(not(target_arch = "wasm32"))]
   pub fn sign(&self, msg: &[u8], ctx: &[u8]) -> Result<MlDsa65Signature, IntegrityError> {
     check_pqc_ctx(ctx)?;
-    self.to_private_key()?.try_sign(msg, ctx).map(MlDsa65Signature::from_bytes).map_err(|e| IntegrityError::SigningFailed(e.to_string()))
+    self.inner.try_sign(msg, ctx).map(MlDsa65Signature::from_bytes).map_err(|e| IntegrityError::SigningFailed(e.to_string()))
   }
 
   pub fn sign_deterministic(&self, msg: &[u8], ctx: &[u8]) -> Result<MlDsa65Signature, IntegrityError> {
     check_pqc_ctx(ctx)?;
-    self.to_private_key()?.try_sign_with_seed(&[0u8; ML_DSA_65_SEED_LEN], msg, ctx).map(MlDsa65Signature::from_bytes).map_err(|e| IntegrityError::SigningFailed(e.to_string()))
+    self.inner.try_sign_with_seed(&[0u8; ML_DSA_65_SEED_LEN], msg, ctx).map(MlDsa65Signature::from_bytes).map_err(|e| IntegrityError::SigningFailed(e.to_string()))
   }
 }
 
@@ -185,10 +207,9 @@ pub struct MlDsa65Keypair {
 
 impl MlDsa65Keypair {
   fn from_raw(pk: ml_dsa_65::PublicKey, sk: ml_dsa_65::PrivateKey) -> Self {
-    let mut raw = sk.into_bytes();
-    let secret = MlDsa65SecretKey(Box::new(raw));
-    zeroize_bytes(&mut raw);
-    Self { public: MlDsa65PublicKey { inner: Box::new(pk) }, secret }
+    let public = MlDsa65PublicKey::from_parsed(pk);
+    let secret = MlDsa65SecretKey { inner: Box::new(sk), public: public.clone() };
+    Self { public, secret }
   }
 
   #[cfg(not(target_arch = "wasm32"))]
@@ -526,14 +547,14 @@ pub struct SignedEnvelope<B> {
 impl<B> SignedEnvelope<B> {
   #[cfg(not(target_arch = "wasm32"))]
   pub fn sign(sk: &MlDsa65SecretKey, version: u16, body: B, ctx: &[u8], digest_fn: impl FnOnce(u16, &Blake3Hash, &B) -> Blake3Hash) -> Result<Self, IntegrityError> {
-    let key_id = sk.public_key().key_id();
+    let key_id = sk.key_id();
     let digest = digest_fn(version, &key_id, &body);
     let signature = sk.sign(digest.as_bytes(), ctx)?;
     Ok(Self { version, key_id, body, signature })
   }
 
   pub fn sign_deterministic(sk: &MlDsa65SecretKey, version: u16, body: B, ctx: &[u8], digest_fn: impl FnOnce(u16, &Blake3Hash, &B) -> Blake3Hash) -> Result<Self, IntegrityError> {
-    let key_id = sk.public_key().key_id();
+    let key_id = sk.key_id();
     let digest = digest_fn(version, &key_id, &body);
     let signature = sk.sign_deterministic(digest.as_bytes(), ctx)?;
     Ok(Self { version, key_id, body, signature })
