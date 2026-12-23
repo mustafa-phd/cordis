@@ -469,7 +469,7 @@ version = "0.1.0"
 dependencies = [
  "cap-std",
  "cordis-core",
- "cordis-package-sdk",
+ "cordis-package-wasm",
  "futures-util",
  "notify",
  "percent-encoding",
@@ -527,14 +527,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cordis-package-sdk"
-version = "0.1.0"
-dependencies = [
- "cordis-package-wasm",
- "serde",
-]
-
-[[package]]
 name = "cordis-package-wasm"
 version = "0.1.0"
 dependencies = [
@@ -560,7 +552,7 @@ dependencies = [
  "cordis-core",
  "cordis-fs",
  "cordis-http",
- "cordis-package-sdk",
+ "cordis-package-wasm",
  "cordis-ssr",
  "flate2",
  "futures-util",
