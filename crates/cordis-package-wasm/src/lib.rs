@@ -1,5 +1,7 @@
 //! Wasmtime Component Model host runtime for Cordis (`cordis:plugin@0.2.0`).
 
+#![forbid(unsafe_code)]
+
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bridges;
 #[cfg(not(target_arch = "wasm32"))]

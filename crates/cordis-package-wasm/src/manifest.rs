@@ -1072,7 +1072,7 @@ mod sidecar_io {
         }
         opts.open(path)
     }
-    pub(crate) fn read_regular_file_bounded_io(
+    pub fn read_regular_file_bounded_io(
         path: &Path,
         max_bytes: usize,
     ) -> Result<Vec<u8>, WasmHostError> {
@@ -1197,10 +1197,9 @@ mod sidecar_io {
     }
 }
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use sidecar_io::read_regular_file_bounded_io;
-#[cfg(not(target_arch = "wasm32"))]
 pub use sidecar_io::{
     find_wasm_sidecar_manifest, load_wasm_sidecar_manifest, load_wasm_sidecar_manifest_confined,
+    read_regular_file_bounded_io,
 };
 
 pub mod signature {
@@ -1383,6 +1382,9 @@ pub mod signature {
                 reason: "failed to decode ML-DSA-65 public key or trust bundle".into(),
             })
         }
+        pub const DEFAULT_MAX_TRUST_STORE_FILE_BYTES: usize = 64 * 1024;
+        pub const DEFAULT_MAX_TRUST_STORE_DIR_FILES: usize = 256;
+
         #[cfg(not(target_arch = "wasm32"))]
         pub fn load_from_path(path: &Path) -> Result<Self, WasmHostError> {
             let io = |p: &Path, source| WasmHostError::Io {
@@ -1391,31 +1393,61 @@ pub mod signature {
             };
             let meta = std::fs::metadata(path).map_err(|e| io(path, e))?;
             if meta.is_file() {
-                return Self::from_postcard(&std::fs::read(path).map_err(|e| io(path, e))?);
+                let bytes = super::read_regular_file_bounded_io(
+                    path,
+                    Self::DEFAULT_MAX_TRUST_STORE_FILE_BYTES,
+                )?;
+                return Self::from_postcard(&bytes);
             }
             if meta.is_dir() {
-                let mut paths: Vec<PathBuf> = std::fs::read_dir(path)
-                    .map_err(|e| io(path, e))?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|e| io(path, e))?
-                    .into_iter()
-                    .map(|e| e.path())
-                    .filter(|p| {
-                        p.is_file()
-                            && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                                let l = n.to_ascii_lowercase();
-                                l.ends_with(".pk")
-                                    || l.ends_with(".pub")
-                                    || l.ends_with(".trust.postcard")
-                            })
-                    })
-                    .collect();
+                let mut paths = Vec::new();
+                let mut seen_entries = 0usize;
+                for entry in std::fs::read_dir(path).map_err(|e| io(path, e))? {
+                    seen_entries += 1;
+                    if seen_entries > Self::DEFAULT_MAX_TRUST_STORE_DIR_FILES {
+                        return Err(WasmHostError::InvalidSignatureEnvelope {
+                            reason: format!(
+                                "trust key directory {} exceeds maximum entry limit ({})",
+                                path.display(),
+                                Self::DEFAULT_MAX_TRUST_STORE_DIR_FILES
+                            ),
+                        });
+                    }
+                    let entry = entry.map_err(|e| io(path, e))?;
+                    let p = entry.path();
+                    let matches_ext = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                        let l = n.to_ascii_lowercase();
+                        l.ends_with(".pk") || l.ends_with(".pub") || l.ends_with(".trust.postcard")
+                    });
+                    if !matches_ext {
+                        continue;
+                    }
+                    let ft = entry.file_type().map_err(|e| io(&p, e))?;
+                    if ft.is_dir() {
+                        continue;
+                    }
+                    if ft.is_symlink() {
+                        return Err(io(
+                            &p,
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                format!(
+                                    "trust key path {} must be a regular file, not a symlink",
+                                    p.display()
+                                ),
+                            ),
+                        ));
+                    }
+                    paths.push(p);
+                }
                 paths.sort();
                 let mut store = Self::new();
                 for p in paths {
-                    store.extend_from(Self::from_postcard(
-                        &std::fs::read(&p).map_err(|e| io(&p, e))?,
-                    )?);
+                    let bytes = super::read_regular_file_bounded_io(
+                        &p,
+                        Self::DEFAULT_MAX_TRUST_STORE_FILE_BYTES,
+                    )?;
+                    store.extend_from(Self::from_postcard(&bytes)?);
                 }
                 return Ok(store);
             }
