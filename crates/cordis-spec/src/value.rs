@@ -1,6 +1,8 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::ops::Deref;
 
+use serde::de::{self, DeserializeOwned, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
 const OBJECT_INDEX_THRESHOLD: usize = 8;
@@ -188,6 +190,65 @@ impl ConfigValue {
       Self::RawValue(i) => i.as_array_mut(),
       _ => None,
     }
+  }
+
+  pub fn from_value<T: DeserializeOwned>(&self) -> Result<T, serde_json::Error> {
+    serde_json::from_value(serde_json::to_value(crate::Ser::Val(self))?)
+  }
+
+  pub fn to_value<T: Serialize>(value: &T) -> Result<Self, serde_json::Error> {
+    let json = serde_json::to_string(value)?;
+    serde_json::from_str::<JsonVal>(&json).map(|v| v.0)
+  }
+}
+
+struct JsonVal(ConfigValue);
+
+impl<'de> Deserialize<'de> for JsonVal {
+  fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    struct JsonValVisitor;
+    impl<'de> Visitor<'de> for JsonValVisitor {
+      type Value = ConfigValue;
+      fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any valid JSON value")
+      }
+      fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(ConfigValue::Null)
+      }
+      fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(ConfigValue::Bool(v))
+      }
+      fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(ConfigValue::Int(v))
+      }
+      fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(i64::try_from(v).map_or(ConfigValue::Float(v as f64), ConfigValue::Int))
+      }
+      fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        Ok(ConfigValue::Float(v))
+      }
+      fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(ConfigValue::String(v.to_owned()))
+      }
+      fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+        Ok(ConfigValue::String(v))
+      }
+      fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+        while let Some(JsonVal(v)) = seq.next_element()? {
+          items.push(v);
+        }
+        Ok(ConfigValue::Array(items))
+      }
+      fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut entries = Vec::with_capacity(map.size_hint().unwrap_or(0));
+        while let Some((k, JsonVal(v))) = map.next_entry::<String, JsonVal>()? {
+          entries.push((k, v));
+        }
+        Ok(ConfigValue::Object(ConfigObject::from_entries(entries)))
+      }
+    }
+    d.deserialize_any(JsonValVisitor).map(JsonVal)
   }
 }
 
