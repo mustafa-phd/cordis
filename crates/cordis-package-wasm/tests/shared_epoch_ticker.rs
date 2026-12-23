@@ -51,11 +51,6 @@ async fn shared_epoch_ticker_advances_multiple_loaders_without_spawning_per_load
 async fn sub_millisecond_epoch_tick_interval_clamps_to_one_millisecond_without_spinning() {
   let loader = WasmPluginLoader::new(WasmResourceLimits { epoch_tick_interval: Some(Duration::from_nanos(1)), ..WasmResourceLimits::default() }).expect("create loader with 1ns interval");
 
+  assert_eq!(loader.effective_epoch_tick_interval(), Some(Duration::from_millis(1)), "expected 1ns epoch_tick_interval to clamp deterministically to 1ms");
   assert!(wait_until(Duration::from_secs(2), Duration::from_millis(2), || loader.tick_epoch() >= 1).await, "timed out waiting for clamped 1ms epoch ticker to advance");
-
-  let start_epoch = loader.tick_epoch();
-  tokio::time::sleep(Duration::from_millis(25)).await;
-  let delta = loader.tick_epoch().saturating_sub(start_epoch);
-  assert!(delta >= 1, "expected clamped 1ms epoch ticker to advance during 25ms window");
-  assert!(delta <= 100, "expected 1ns interval to clamp to >=1ms without spinning; got {delta} ticks in 25ms");
 }

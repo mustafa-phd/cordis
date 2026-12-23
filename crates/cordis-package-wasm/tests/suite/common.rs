@@ -1,8 +1,19 @@
+use cordis_package_wasm::encode_postcard;
+use serde::{Deserialize, Serialize};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevTag {
+  pub rev: u32,
+}
+
+pub fn build_plugin(rev: u32) -> Vec<u8> {
+  build_static_plugin_wasm(&encode_postcard(&RevTag { rev }).unwrap(), &[])
+}
 
 static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 

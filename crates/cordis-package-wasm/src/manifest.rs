@@ -4,7 +4,7 @@ use crate::limits::WasmResourceProfile;
 use cordis_core::Inject;
 use cordis_spec::ConfigValue;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 pub use cordis_integrity::constant_time_eq_32;
 
@@ -138,7 +138,7 @@ pub struct WasmWasiPolicy {
   pub stdio_mode: WasmWasiStdioMode,
   pub allow_stdout: bool,
   pub allow_stderr: bool,
-  pub env: HashMap<String, String>,
+  pub env: BTreeMap<String, String>,
   pub args: Vec<String>,
   pub allow_wall_clock: bool,
   pub allow_monotonic_clock: bool,
@@ -216,12 +216,10 @@ impl WasmWasiPolicy {
     let res_buf = self.max_stdio_buffer_bytes.map_or(eff_buf, |r| r.min(eff_buf));
     let eff_line = ceiling.max_stdio_line_bytes.map_or(line_c, |c| c.min(line_c)).min(res_buf);
     let res_line = self.max_stdio_line_bytes.map_or(eff_line, |r| r.min(eff_line));
-    let mut env = HashMap::new();
+    let mut env = BTreeMap::new();
     if env_c && max_env > 0 && !ceiling.env.is_empty() {
-      let mut el: Vec<_> = self.env.iter().filter(|(k, v)| ceiling.env.contains_key(*k) && k.len() + v.len() <= MAX_ITEM).collect();
-      el.sort_unstable_by_key(|(k, _)| *k);
       let mut tot = 0usize;
-      for (k, v) in el {
+      for (k, v) in self.env.iter().filter(|(k, v)| ceiling.env.contains_key(*k) && k.len() + v.len() <= MAX_ITEM) {
         if env.len() >= max_env {
           break;
         }
@@ -822,9 +820,8 @@ pub use sidecar_io::{find_wasm_sidecar_manifest, load_wasm_sidecar_manifest, loa
 pub(crate) use sidecar_io::{open_or_create_dir_nofollow, read_regular_file_relative_bounded_io};
 
 pub mod signature {
-  use super::{WasmConfigFieldType, WasmManifestLimits, WasmManifestSignature, WasmPluginManifest, WasmWasiStdioMode};
+  use super::{WasmManifestSignature, WasmPluginManifest};
   use crate::error::WasmHostError;
-  use crate::limits::WasmResourceProfile;
   use cordis_integrity::codec::encode_postcard;
   use cordis_integrity::{Blake3Hash, Blake3Hasher, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, TrustStore, blake3_hash, decode_versioned_postcard, sidecar_path_for, sign_digest};
   use cordis_spec::ConfigValue;
@@ -1037,92 +1034,33 @@ pub mod signature {
     }
   }
 
-  #[derive(Serialize)]
-  struct CanonicalConfigFieldSchema<'a> {
-    field_type: WasmConfigFieldType,
-    required: bool,
-    secret: bool,
-    default: Option<CanonicalConfigValue<'a>>,
-  }
-
-  #[derive(Serialize)]
-  struct CanonicalConfigSchema<'a> {
-    strict: bool,
-    fields: BTreeMap<&'a str, CanonicalConfigFieldSchema<'a>>,
-  }
-
-  #[derive(Serialize)]
-  struct CanonicalWasi<'a> {
-    stdio_mode: WasmWasiStdioMode,
-    allow_stdout: bool,
-    allow_stderr: bool,
-    allow_wall_clock: bool,
-    allow_monotonic_clock: bool,
-    max_stdio_line_bytes: Option<usize>,
-    max_stdio_buffer_bytes: Option<usize>,
-    env: BTreeMap<&'a str, &'a str>,
-    args: &'a [String],
-  }
-
-  #[derive(Serialize)]
-  struct CanonicalManifestPayload<'a> {
-    key_id: &'a Blake3Hash,
-    digest: &'a Blake3Hash,
-    name: &'a str,
-    inject: BTreeSet<&'a str>,
-    allowed_events: BTreeSet<&'a str>,
-    allowed_outbound_hosts: BTreeSet<&'a str>,
-    allowed_env: BTreeSet<&'a str>,
-    allowed_kv_stores: BTreeSet<&'a str>,
-    allowed_variables: BTreeSet<&'a str>,
-    allowed_provides: BTreeSet<&'a str>,
-    fs_root: Option<&'a str>,
-    profile: Option<WasmResourceProfile>,
-    limits: Option<&'a WasmManifestLimits>,
-    wasi: Option<CanonicalWasi<'a>>,
-    config_schema: Option<CanonicalConfigSchema<'a>>,
-  }
-
   pub fn manifest_signing_payload(key_id: &Blake3Hash, digest: &Blake3Hash, m: &WasmPluginManifest) -> Blake3Hash {
     fn sorted_set(s: &std::collections::HashSet<String>) -> BTreeSet<&str> {
       s.iter().map(String::as_str).collect()
     }
-    let payload = CanonicalManifestPayload {
+    let wasi =
+      m.wasi.as_ref().map(|w| (w.stdio_mode, w.allow_stdout, w.allow_stderr, w.allow_wall_clock, w.allow_monotonic_clock, w.max_stdio_line_bytes, w.max_stdio_buffer_bytes, &w.env, w.args.as_slice()));
+    let config_schema = m.config_schema.as_ref().map(|s| {
+      let fields: BTreeMap<&str, _> = s.fields.iter().map(|(k, f)| (k.as_str(), (f.field_type, f.required, f.secret, f.default.as_ref().map(CanonicalConfigValue::from_value)))).collect();
+      (s.strict, fields)
+    });
+    let payload = (
       key_id,
       digest,
-      name: m.name.as_str(),
-      inject: sorted_set(&m.inject),
-      allowed_events: sorted_set(&m.allowed_events),
-      allowed_outbound_hosts: sorted_set(&m.allowed_outbound_hosts),
-      allowed_env: sorted_set(&m.allowed_env),
-      allowed_kv_stores: sorted_set(&m.allowed_kv_stores),
-      allowed_variables: sorted_set(&m.allowed_variables),
-      allowed_provides: sorted_set(&m.allowed_provides),
-      fs_root: m.fs_root.as_deref(),
-      profile: m.profile,
-      limits: m.limits.as_ref(),
-      wasi: m.wasi.as_ref().map(|w| CanonicalWasi {
-        stdio_mode: w.stdio_mode,
-        allow_stdout: w.allow_stdout,
-        allow_stderr: w.allow_stderr,
-        allow_wall_clock: w.allow_wall_clock,
-        allow_monotonic_clock: w.allow_monotonic_clock,
-        max_stdio_line_bytes: w.max_stdio_line_bytes,
-        max_stdio_buffer_bytes: w.max_stdio_buffer_bytes,
-        env: w.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect(),
-        args: w.args.as_slice(),
-      }),
-      config_schema: m.config_schema.as_ref().map(|s| CanonicalConfigSchema {
-        strict: s.strict,
-        fields: s
-          .fields
-          .iter()
-          .map(|(k, f)| {
-            (k.as_str(), CanonicalConfigFieldSchema { field_type: f.field_type, required: f.required, secret: f.secret, default: f.default.as_ref().map(CanonicalConfigValue::from_value) })
-          })
-          .collect(),
-      }),
-    };
+      m.name.as_str(),
+      sorted_set(&m.inject),
+      sorted_set(&m.allowed_events),
+      sorted_set(&m.allowed_outbound_hosts),
+      sorted_set(&m.allowed_env),
+      sorted_set(&m.allowed_kv_stores),
+      sorted_set(&m.allowed_variables),
+      sorted_set(&m.allowed_provides),
+      m.fs_root.as_deref(),
+      m.profile,
+      m.limits.as_ref(),
+      wasi,
+      config_schema,
+    );
     let encoded = encode_postcard(&payload).expect("canonical manifest payload serializes");
     let mut h = Blake3Hasher::new();
     h.update(MANIFEST_DOMAIN_V2).update(&encoded);

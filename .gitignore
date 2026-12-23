@@ -9,6 +9,7 @@ examples/*/pkg/
 examples/*/target/
 examples/*/Cargo.lock
 crates/cordis-package-wasm/tests/e2e_guest/target/
+crates/cordis-package-wasm/tests/e2e_guest/Cargo.lock
 
 /external
 /docs/.release

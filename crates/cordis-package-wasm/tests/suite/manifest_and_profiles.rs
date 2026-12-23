@@ -8,7 +8,6 @@ use cordis_package_wasm::{
   decode_postcard, encode_postcard, find_wasm_sidecar_manifest, load_wasm_sidecar_manifest, manifest_signing_payload, sha256_hex,
 };
 use cordis_spec::ConfigValue;
-use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -28,10 +27,7 @@ fn make_sig_verifier(expected_algo: &'static str, calls: Arc<AtomicUsize>, accep
   })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct RevTag {
-  rev: u32,
-}
+use crate::common::RevTag;
 
 #[test]
 fn manifest_limits_tighten_and_clamp_to_host_ceiling_and_reject_zero() {

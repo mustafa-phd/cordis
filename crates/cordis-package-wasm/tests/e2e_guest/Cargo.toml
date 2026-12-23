@@ -4,6 +4,7 @@
 name = "cordis-wasm-e2e-guest"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.100.1"
 license = "MIT"
 publish = false
 
@@ -17,3 +18,9 @@ serde = { version = "1.0.230", features = ["derive"] }
 [profile.release]
 opt-level = "s"
 strip = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

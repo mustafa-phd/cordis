@@ -855,6 +855,7 @@ pub struct WasmRpcCallerContext {
   capabilities: Option<WasmCapabilitySet>,
   limits: Arc<WasmResourceLimits>,
   active_event_hops: Arc<AtomicU8>,
+  secondary_apply: Arc<AtomicBool>,
 }
 
 impl WasmRpcCallerContext {
@@ -869,6 +870,7 @@ impl WasmRpcCallerContext {
       capabilities: None,
       limits: Arc::new(WasmResourceLimits::default()),
       active_event_hops: Arc::new(AtomicU8::new(0)),
+      secondary_apply: Arc::new(AtomicBool::new(false)),
     }
   }
 
@@ -890,6 +892,9 @@ impl WasmRpcCallerContext {
   }
   fn set_active_event_hops(&self, h: u8) {
     self.active_event_hops.store(h, Ordering::Release);
+  }
+  fn set_secondary_apply(&self, v: bool) {
+    self.secondary_apply.store(v, Ordering::Release);
   }
   pub fn with_allowed_outbound_hosts(mut self, v: Arc<OutboundHostMatcher>) -> Self {
     self.capabilities.get_or_insert_with(WasmCapabilitySet::deny_all).allowed_outbound_hosts = v;
@@ -963,6 +968,9 @@ impl WasmRpcCallerContext {
   }
   pub fn active_event_hops(&self) -> u8 {
     self.active_event_hops.load(Ordering::Acquire)
+  }
+  pub fn is_secondary_apply(&self) -> bool {
+    self.secondary_apply.load(Ordering::Acquire)
   }
   pub fn allowed_variables(&self) -> Option<&HashSet<String>> {
     self.capabilities.as_ref().map(|c| c.allowed_variables())
@@ -1244,8 +1252,7 @@ impl WasmStoreState {
       wb.args(&wp.args);
     }
     if !wp.env.is_empty() {
-      let mut env: Vec<(&str, &str)> = wp.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-      env.sort_unstable_by_key(|(k, _)| *k);
+      let env: Vec<(&str, &str)> = wp.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
       wb.envs(&env);
     }
     if !wp.allow_wall_clock {
@@ -1264,6 +1271,7 @@ impl WasmStoreState {
       capabilities: Some(cap.clone()),
       limits: Arc::new(limits.clone()),
       active_event_hops: Arc::new(AtomicU8::new(0)),
+      secondary_apply: Arc::new(AtomicBool::new(false)),
     });
     let root_ctx = ctx.root();
     let wire = Wire::for_context(&root_ctx).ok();
@@ -2177,13 +2185,12 @@ impl WasmPluginObserver {
     WasmPluginMetricsSnapshot { dropped_events, error_count, invocation_count, total_fuel_consumed, last_fuel_consumed, total_latency_us, max_latency_us, avg_latency_us }
   }
   pub fn reset_metrics(&self) {
-    self.inner.dropped_events.swap(0, Ordering::AcqRel);
-    self.inner.error_count.swap(0, Ordering::AcqRel);
-    self.inner.invocation_count.swap(0, Ordering::AcqRel);
-    self.inner.total_fuel_consumed.swap(0, Ordering::AcqRel);
-    self.inner.last_fuel_consumed.swap(0, Ordering::AcqRel);
-    self.inner.total_latency_us.swap(0, Ordering::AcqRel);
-    self.inner.max_latency_us.swap(0, Ordering::AcqRel);
+    for counter in [
+      &self.inner.dropped_events, &self.inner.error_count, &self.inner.invocation_count, &self.inner.total_fuel_consumed, &self.inner.last_fuel_consumed, &self.inner.total_latency_us,
+      &self.inner.max_latency_us,
+    ] {
+      counter.swap(0, Ordering::AcqRel);
+    }
   }
   pub fn with_on_event_dropped<F: Fn(&str) + Send + Sync + 'static>(self, h: F) -> Self {
     self.set_on_event_dropped(h);
@@ -2453,7 +2460,7 @@ fn shared_epoch_ticker() -> &'static Arc<SharedEpochTicker> {
   })
 }
 
-fn register_epoch_ticker(engine: &Engine, tick_epoch: Arc<AtomicU64>, interval: Duration) {
+fn register_epoch_ticker(engine: &Engine, tick_epoch: Arc<AtomicU64>, interval: Duration) -> Duration {
   let interval = interval.max(Duration::from_millis(1));
   let ticker = shared_epoch_ticker();
   let mut guard = lock(&ticker.registry);
@@ -2464,6 +2471,7 @@ fn register_epoch_ticker(engine: &Engine, tick_epoch: Arc<AtomicU64>, interval: 
   guard.heap.push(Reverse((next_tick, id)));
   guard.generation = guard.generation.wrapping_add(1);
   ticker.notify.notify_one();
+  interval
 }
 
 fn extract_config_bytes(raw: &Arc<dyn Any + Send + Sync>, max_bytes: usize) -> Result<Vec<u8>, CoreError> {
@@ -2612,6 +2620,7 @@ struct BuiltEngineComponents {
   engine: Engine,
   linker: Arc<Linker<WasmStoreState>>,
   tick_epoch: Arc<AtomicU64>,
+  epoch_tick_interval: Option<Duration>,
   disk_cache: Option<Cache>,
   pending_disk_cache_warning: Option<PendingDiskCacheWarning>,
 }
@@ -2657,10 +2666,8 @@ fn build_engine_components(limits: &WasmResourceLimits, log_sink: Option<&WasmLo
   add_selective_wasi_to_linker_async(&mut linker)?;
   add_host_to_linker(&mut linker)?;
   let tick_epoch = Arc::new(AtomicU64::new(0));
-  if let Some(interval) = limits.epoch_tick_interval {
-    register_epoch_ticker(&engine, Arc::clone(&tick_epoch), interval);
-  }
-  Ok(BuiltEngineComponents { engine, linker: Arc::new(linker), tick_epoch, disk_cache, pending_disk_cache_warning })
+  let epoch_tick_interval = limits.epoch_tick_interval.map(|interval| register_epoch_ticker(&engine, Arc::clone(&tick_epoch), interval));
+  Ok(BuiltEngineComponents { engine, linker: Arc::new(linker), tick_epoch, epoch_tick_interval, disk_cache, pending_disk_cache_warning })
 }
 
 fn instantiate_plugin_pre(linker: &Linker<WasmStoreState>, component: &WasmComponent) -> Result<PluginPre, wasmtime::Error> {
@@ -2739,6 +2746,7 @@ struct InstanceFactory {
   resources: Arc<PluginResourceRegistry>,
   tick_epoch: Arc<AtomicU64>,
   aborted: Arc<AtomicBool>,
+  primary_apply_done: AtomicBool,
   config_bytes: Arc<[u8]>,
 }
 
@@ -2759,6 +2767,7 @@ fn validate_manifest_config_bytes(schema: &WasmConfigSchema, plugin_name: &str, 
 
 impl InstanceFactory {
   async fn instantiate_and_apply(&self) -> Result<LivePluginInstance, WasmHostError> {
+    let is_secondary = self.primary_apply_done.swap(true, Ordering::AcqRel);
     let state = WasmStoreState::new_with_capabilities(
       Arc::clone(&self.plugin_name),
       self.ctx.clone(),
@@ -2788,6 +2797,17 @@ impl InstanceFactory {
       }
     };
     store.data_mut().reset_host_call_budget(self.limits.effective_init_fuel());
+    struct SecondaryApplyGuard(Arc<WasmRpcCallerContext>);
+    impl Drop for SecondaryApplyGuard {
+      fn drop(&mut self) {
+        self.0.set_secondary_apply(false);
+      }
+    }
+    let secondary_guard = is_secondary.then(|| {
+      let caller = Arc::clone(&store.data().caller_context);
+      caller.set_secondary_apply(true);
+      SecondaryApplyGuard(caller)
+    });
     let apply_outcome = match (self.limits.max_call_duration, init_started) {
       (Some(total), Some(started)) => {
         let remaining = total.saturating_sub(started.elapsed());
@@ -2799,6 +2819,7 @@ impl InstanceFactory {
       }
       _ => run_with_timeout(None, with_active_plugin_fiber(self.resources.fiber_id(), bindings.cordis_plugin_guest().call_apply(&mut store, &self.config_bytes))).await,
     };
+    drop(secondary_guard);
     match apply_outcome {
       Ok(Ok(Ok(()))) => {
         store.data_mut().flush_stdio();
@@ -3055,6 +3076,7 @@ pub struct WasmPluginLoader {
   component_cache: Arc<Mutex<LruCache<Blake3Hash, Arc<PluginPre>>>>,
   in_flight: InFlightCompileMap,
   tick_epoch: Arc<AtomicU64>,
+  epoch_tick_interval: Option<Duration>,
   compile_count: Arc<AtomicU64>,
   disk_cache: Option<Cache>,
   pending_disk_cache_warning: Arc<Mutex<Option<PendingDiskCacheWarning>>>,
@@ -3093,6 +3115,7 @@ impl WasmPluginLoader {
       component_cache: Arc::new(Mutex::new(LruCache::with_capacity(cap))),
       in_flight: Arc::new(Mutex::new(HashMap::new())),
       tick_epoch: built.tick_epoch,
+      epoch_tick_interval: built.epoch_tick_interval,
       compile_count: Arc::new(AtomicU64::new(0)),
       disk_cache: built.disk_cache,
       pending_disk_cache_warning: Arc::new(Mutex::new(built.pending_disk_cache_warning)),
@@ -3104,6 +3127,7 @@ impl WasmPluginLoader {
     self.engine = built.engine;
     self.linker = built.linker;
     self.tick_epoch = built.tick_epoch;
+    self.epoch_tick_interval = built.epoch_tick_interval;
     self.disk_cache = built.disk_cache;
     self.component_cache = Arc::new(Mutex::new(LruCache::with_capacity(self.limits.max_cached_components)));
     self.in_flight = Arc::new(Mutex::new(HashMap::new()));
@@ -3171,6 +3195,10 @@ impl WasmPluginLoader {
   #[doc(hidden)]
   pub fn tick_epoch(&self) -> u64 {
     self.tick_epoch.load(Ordering::Acquire)
+  }
+  #[doc(hidden)]
+  pub fn effective_epoch_tick_interval(&self) -> Option<Duration> {
+    self.epoch_tick_interval
   }
   #[doc(hidden)]
   pub fn tick_epoch_weak(&self) -> std::sync::Weak<AtomicU64> {
@@ -3792,6 +3820,7 @@ impl WasmPluginLoader {
           resources: Arc::clone(&resources),
           tick_epoch,
           aborted,
+          primary_apply_done: AtomicBool::new(false),
           config_bytes,
         };
         let max_instances = limits.max_concurrent_instances.max(1);
@@ -3799,12 +3828,8 @@ impl WasmPluginLoader {
         let effective_warm_cap = max_instances.min(pool_slot_cap);
         let prewarm_target = limits.prewarm_instances.clamp(1, effective_warm_cap);
         let min_idle_instances = limits.min_idle_instances.min(effective_warm_cap);
-        let mut idle = Vec::with_capacity(max_instances);
-        if prewarm_target == 1 {
-          idle.push(factory.instantiate_and_apply().await?);
-        } else {
-          idle.extend(try_join_all((0..prewarm_target).map(|_| factory.instantiate_and_apply())).await?);
-        }
+        let mut idle = try_join_all((0..prewarm_target).map(|_| factory.instantiate_and_apply())).await?;
+        idle.reserve(max_instances.saturating_sub(idle.len()));
         let initial_count = idle.len();
         let (dispose_tx, _dispose_rx) = watch::channel(false);
         let pool = Arc::new(InstancePool {
@@ -3833,19 +3858,6 @@ impl WasmPluginLoader {
         let (dh, dc, dobs) = (handle.clone(), ctx.clone(), observer.clone());
         let delivery_stack = current_active_plugin_stack();
         let delivery_task = tokio::spawn(with_inherited_plugin_stack(delivery_stack, async move {
-          if max_instances == 1 {
-            while let Some(env) = event_rx.recv().await {
-              if !dh.is_alive().await {
-                break;
-              }
-              if let Err(err) = dh.call_event_with_hops(&env.topic, &env.payload, env.hops).await
-                && !handle_delivery_err(dh.is_alive().await, &dobs, &dc, &err)
-              {
-                break;
-              }
-            }
-            return;
-          }
           enum Step {
             Event(Option<SharedWasmEvent>),
             Done(Result<Result<(), WasmHostError>, tokio::task::JoinError>),

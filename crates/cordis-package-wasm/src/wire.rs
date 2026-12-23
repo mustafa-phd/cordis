@@ -757,15 +757,8 @@ pub mod fs {
     pub data: Vec<u8>,
   }
 
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  pub struct StatRequest {
-    pub path: String,
-  }
-
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  pub struct ReadDirRequest {
-    pub path: String,
-  }
+  pub type StatRequest = ReadFileRequest;
+  pub type ReadDirRequest = ReadFileRequest;
 
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
   pub struct ReadDirResponse {
@@ -967,10 +960,7 @@ pub mod services {
       pub timeout_ms: Option<u64>,
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct HttpStreamRequestOpenResponse {
-      pub stream_id: u64,
-    }
+    pub type HttpStreamRequestOpenResponse = HttpStreamCloseRequest;
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct HttpStreamWriteRequest {
@@ -983,10 +973,7 @@ pub mod services {
       pub written: usize,
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct HttpStreamFinishRequest {
-      pub stream_id: u64,
-    }
+    pub type HttpStreamFinishRequest = HttpStreamCloseRequest;
   }
 
   pub mod server {
@@ -1011,14 +998,34 @@ pub mod services {
       pub route_id: u64,
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct UnregisterRouteRequest {
-      pub route_id: u64,
-    }
+    pub type UnregisterRouteRequest = RegisterRouteResponse;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     pub struct UnregisterRouteResponse {
       pub removed: bool,
+    }
+
+    fn encode_validated_postcard<T: Serialize>(v: &T, valid: Result<(), &'static str>) -> Result<Vec<u8>, postcard::Error> {
+      valid.map_err(|_| postcard::Error::SerdeSerCustom)?;
+      postcard::to_allocvec(v)
+    }
+
+    fn encode_validated_postcard_bounded<T: Serialize>(v: &T, valid: Result<(), &'static str>) -> Result<Vec<u8>, GuestError> {
+      valid.map_err(|_| GuestError::Postcard(postcard::Error::SerdeSerCustom))?;
+      crate::wire::codec::encode(v)
+    }
+
+    fn decode_validated_postcard_bounded<T: DeserializeOwned>(bytes: &[u8], validate: impl FnOnce(&T) -> Result<(), &'static str>) -> Result<T, GuestError> {
+      let value: T = crate::wire::codec::decode(bytes)?;
+      validate(&value).map_err(|_| GuestError::Postcard(postcard::Error::DeserializeBadEncoding))?;
+      Ok(value)
+    }
+
+    fn decode_validated_postcard<T: DeserializeOwned>(bytes: &[u8], validate: impl FnOnce(&T) -> Result<(), &'static str>) -> Result<T, postcard::Error> {
+      decode_validated_postcard_bounded(bytes, validate).map_err(|err| match err {
+        GuestError::Postcard(e) => e,
+        _ => postcard::Error::DeserializeBadEncoding,
+      })
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1059,26 +1066,19 @@ pub mod services {
       }
 
       pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-        self.validate_headers().map_err(|_| postcard::Error::SerdeSerCustom)?;
-        postcard::to_allocvec(self)
+        encode_validated_postcard(self, self.validate_headers())
       }
 
       pub fn to_postcard_bounded(&self) -> Result<Vec<u8>, GuestError> {
-        self.validate_headers().map_err(|_| GuestError::Postcard(postcard::Error::SerdeSerCustom))?;
-        crate::wire::codec::encode(self)
+        encode_validated_postcard_bounded(self, self.validate_headers())
       }
 
       pub fn from_postcard_bounded(bytes: &[u8]) -> Result<Self, GuestError> {
-        let value: Self = crate::wire::codec::decode(bytes)?;
-        value.validate_headers().map_err(|_| GuestError::Postcard(postcard::Error::DeserializeBadEncoding))?;
-        Ok(value)
+        decode_validated_postcard_bounded(bytes, Self::validate_headers)
       }
 
       pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        Self::from_postcard_bounded(bytes).map_err(|err| match err {
-          GuestError::Postcard(e) => e,
-          _ => postcard::Error::DeserializeBadEncoding,
-        })
+        decode_validated_postcard(bytes, Self::validate_headers)
       }
     }
 
@@ -1146,26 +1146,19 @@ pub mod services {
       }
 
       pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-        self.validate_headers().map_err(|_| postcard::Error::SerdeSerCustom)?;
-        postcard::to_allocvec(self)
+        encode_validated_postcard(self, self.validate_headers())
       }
 
       pub fn to_postcard_bounded(&self) -> Result<Vec<u8>, GuestError> {
-        self.validate_headers().map_err(|_| GuestError::Postcard(postcard::Error::SerdeSerCustom))?;
-        crate::wire::codec::encode(self)
+        encode_validated_postcard_bounded(self, self.validate_headers())
       }
 
       pub fn from_postcard_bounded(bytes: &[u8]) -> Result<Self, GuestError> {
-        let value: Self = crate::wire::codec::decode(bytes)?;
-        value.validate_headers().map_err(|_| GuestError::Postcard(postcard::Error::DeserializeBadEncoding))?;
-        Ok(value)
+        decode_validated_postcard_bounded(bytes, Self::validate_headers)
       }
 
       pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        Self::from_postcard_bounded(bytes).map_err(|err| match err {
-          GuestError::Postcard(e) => e,
-          _ => postcard::Error::DeserializeBadEncoding,
-        })
+        decode_validated_postcard(bytes, Self::validate_headers)
       }
     }
 
@@ -1179,27 +1172,10 @@ pub mod services {
       pub eof: bool,
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct HttpStreamChunkRequest {
-      pub stream_id: u64,
-      pub max_bytes: Option<usize>,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct HttpStreamChunkResponse {
-      pub chunk: Vec<u8>,
-      pub eof: bool,
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct HttpStreamRouteCloseRequest {
-      pub stream_id: u64,
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct HttpStreamRouteCloseResponse {
-      pub closed: bool,
-    }
+    pub type HttpStreamChunkRequest = super::http::HttpStreamReadRequest;
+    pub type HttpStreamChunkResponse = super::http::HttpStreamReadResponse;
+    pub type HttpStreamRouteCloseRequest = super::http::HttpStreamCloseRequest;
+    pub type HttpStreamRouteCloseResponse = super::http::HttpStreamCloseResponse;
   }
 
   pub mod ssr {
@@ -1312,15 +1288,8 @@ pub mod services {
       pub hook_id: u64,
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct UnregisterHeadHookRequest {
-      pub hook_id: u64,
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct UnregisterHeadHookResponse {
-      pub removed: bool,
-    }
+    pub type UnregisterHeadHookRequest = RegisterHeadHookResponse;
+    pub type UnregisterHeadHookResponse = super::server::UnregisterRouteResponse;
 
     /// Wire-compatible with `cordis_template::TemplateValue` (exact 7-variant order).
     #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1381,15 +1350,8 @@ pub mod services {
       pub slot_id: u64,
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct UnregisterSlotProviderRequest {
-      pub slot_id: u64,
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct UnregisterSlotProviderResponse {
-      pub removed: bool,
-    }
+    pub type UnregisterSlotProviderRequest = RegisterSlotProviderResponse;
+    pub type UnregisterSlotProviderResponse = super::server::UnregisterRouteResponse;
   }
 
   pub mod timer {
@@ -1410,10 +1372,7 @@ pub mod services {
       pub timer_id: u64,
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct CancelTimerRequest {
-      pub timer_id: u64,
-    }
+    pub type CancelTimerRequest = ScheduleTimerResponse;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     pub struct CancelTimerResponse {
@@ -1534,22 +1493,14 @@ pub mod services {
       pub value: Vec<u8>,
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct KvDeleteRequest {
-      pub store: String,
-      pub key: String,
-    }
+    pub type KvDeleteRequest = KvGetRequest;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     pub struct KvDeleteResponse {
       pub deleted: bool,
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct KvExistsRequest {
-      pub store: String,
-      pub key: String,
-    }
+    pub type KvExistsRequest = KvGetRequest;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     pub struct KvExistsResponse {
@@ -1567,10 +1518,7 @@ pub mod services {
       pub prefix: String,
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct KvListKeysResponse {
-      pub keys: Vec<String>,
-    }
+    pub type KvListKeysResponse = super::env::EnvListResponse;
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct KvSetWithTtlRequest {

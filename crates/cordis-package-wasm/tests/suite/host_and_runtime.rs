@@ -2164,7 +2164,7 @@ async fn host_call_fuel_enforces_unified_store_budget_and_timeout_accounting() {
         "slow",
         Arc::new(WasmRpcService::new("slow", |_m, _p| {
           Box::pin(async move {
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            std::future::pending::<()>().await;
             Ok(Vec::new())
           })
         })),
@@ -2452,6 +2452,324 @@ async fn active_plugin_stack_propagates_across_spawned_delivery_and_joinset() {
 
   let err = cycle_err.lock().unwrap().clone().expect("expected cycle error");
   assert!(err.contains("re-entrant call cycle detected"), "expected re-entrant call cycle detection across JoinSet::spawn, got: {err}");
+
+  fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn instantiate_and_apply_hands_remaining_budget_to_call_apply_and_handles_zero_remaining() {
+  use crate::common::build_prewarm_and_fault_probe_plugin_wasm;
+  use cordis_core::{FiberOptions, FiberSnapshot, Inject};
+  use cordis_package_wasm::{WasmPluginConfig, WasmPluginLoader, WasmTrustPolicy};
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  use std::time::Duration;
+
+  // 1. Remaining timeout handoff into `call_apply`: instantiation succeeds quickly and hands
+  // the remaining `max_call_duration` budget to `call_apply`, which times out in `apply`.
+  {
+    let ctx = Context::new();
+    let apply_entered = Arc::new(AtomicUsize::new(0));
+    let entered_cb = Arc::clone(&apply_entered);
+    ctx
+      .provide_named(
+        "apply-hang",
+        Arc::new(WasmRpcService::new("apply-hang", move |_m, _p| {
+          let entered = Arc::clone(&entered_cb);
+          Box::pin(async move {
+            entered.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+            Ok(Vec::new())
+          })
+        })),
+      )
+      .unwrap();
+    ctx.provide_named("work-noop", Arc::new(WasmRpcService::new_sync("work-noop", |_m, p| Ok(p)))).unwrap();
+
+    let limits =
+      WasmResourceLimits { init_fuel: None, initial_fuel: None, epoch_deadline: None, epoch_tick_interval: None, max_call_duration: Some(Duration::from_millis(80)), ..WasmResourceLimits::default() };
+    let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let wasm = build_prewarm_and_fault_probe_plugin_wasm("apply-hang", "work-noop");
+    let compiled = loader.compile_bytes_async("apply-handoff-timeout", wasm).await.unwrap();
+    let comp = loader.into_component(compiled, Inject::from_names(["apply-hang", "work-noop"]));
+    let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+    let err_msg = match fiber.settle().await {
+      FiberSnapshot::Failed { reason } => reason,
+      other => panic!("expected Failed snapshot on call_apply timeout, got {other:?}"),
+    };
+    assert!(err_msg.contains("apply") && err_msg.contains("wall-clock call timeout exceeded"), "expected apply CallTimedOut error, got: {err_msg}");
+    assert_eq!(apply_entered.load(Ordering::SeqCst), 1, "call_apply must have been entered with remaining budget");
+  }
+
+  // 2. `remaining.is_zero()` branch: finite `(start $burn)` finishes after the 1ns total budget
+  // without epoch interruption, so `instantiate_and_apply` aborts before invoking `call_apply`.
+  {
+    let wat = r#"(component
+      (import "cordis:plugin/host@1.0.0" (instance $host
+        (export "call" (func (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
+      ))
+      (core module $m
+        (import "env" "host_call" (func $host_call (param i32 i32 i32 i32 i32 i32 i32)))
+        (memory (export "memory") 1)
+        (data (i32.const 16) "apply-never")
+        (data (i32.const 48) "init")
+        (func $burn
+          (local $i i32)
+          (loop $l
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br_if $l (i32.lt_u (local.get $i) (i32.const 200000)))
+          )
+        )
+        (start $burn)
+        (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024))
+        (func (export "apply") (param i32 i32) (result i32)
+          (call $host_call (i32.const 16) (i32.const 11) (i32.const 48) (i32.const 4) (i32.const 0) (i32.const 0) (i32.const 256))
+          (i32.store (i32.const 256) (i32.const 0))
+          (i32.const 256)
+        )
+        (func (export "on_event") (param i32 i32 i32 i32) (result i32) (i32.const 0))
+        (func (export "on_call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0))
+        (func (export "dispose"))
+      )
+      (core module $mem_mod
+        (memory (export "memory") 1)
+        (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024))
+      )
+      (core instance $mem_inst (instantiate $mem_mod))
+      (alias core export $mem_inst "memory" (core memory $mem))
+      (alias core export $mem_inst "realloc" (core func $realloc))
+      (alias export $host "call" (func $host_call))
+      (core func $core_host_call (canon lower (func $host_call) (memory $mem) (realloc $realloc)))
+      (core instance $env (export "host_call" (func $core_host_call)))
+      (core instance $i (instantiate $m (with "env" (instance $env))))
+      (alias core export $i "memory" (core memory $imem))
+      (alias core export $i "realloc" (core func $irealloc))
+      (func $f_apply (param "config" (list u8)) (result (result (error string)))
+        (canon lift (core func $i "apply") (memory $imem) (realloc $irealloc)))
+      (func $f_on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string)))
+        (canon lift (core func $i "on_event") (memory $imem) (realloc $irealloc)))
+      (func $f_on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
+        (canon lift (core func $i "on_call") (memory $imem) (realloc $irealloc)))
+      (func $f_dispose (canon lift (core func $i "dispose")))
+      (instance $guest
+        (export "apply" (func $f_apply))
+        (export "on-event" (func $f_on_event))
+        (export "on-call" (func $f_on_call))
+        (export "dispose" (func $f_dispose))
+      )
+      (export "cordis:plugin/guest@1.0.0" (instance $guest))
+    )"#;
+    let wasm = wat::parse_str(wat).expect("parse finite-start WAT");
+
+    let ctx = Context::new();
+    let apply_called = Arc::new(AtomicUsize::new(0));
+    let called_cb = Arc::clone(&apply_called);
+    ctx
+      .provide_named(
+        "apply-never",
+        Arc::new(WasmRpcService::new_sync("apply-never", move |_m, _p| {
+          called_cb.fetch_add(1, Ordering::SeqCst);
+          Ok(Vec::new())
+        })),
+      )
+      .unwrap();
+
+    let limits =
+      WasmResourceLimits { init_fuel: None, initial_fuel: None, epoch_deadline: None, epoch_tick_interval: None, max_call_duration: Some(Duration::from_nanos(1)), ..WasmResourceLimits::default() };
+    let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+    let compiled = loader.compile_bytes_async("zero-remaining-apply", wasm).await.unwrap();
+    let comp = loader.into_component(compiled, Inject::from_names(["apply-never"]));
+    let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+    let err_msg = match fiber.settle().await {
+      FiberSnapshot::Failed { reason } => reason,
+      other => panic!("expected Failed snapshot on remaining.is_zero(), got {other:?}"),
+    };
+    assert!(err_msg.contains("apply") && err_msg.contains("wall-clock call timeout exceeded"), "expected apply CallTimedOut when remaining.is_zero(), got: {err_msg}");
+    assert_eq!(apply_called.load(Ordering::SeqCst), 0, "call_apply must not execute when remaining budget is zero");
+  }
+}
+
+#[tokio::test]
+async fn schedule_replenishment_propagates_active_plugin_stack_into_reentrant_apply() {
+  use crate::common::{build_prewarm_and_fault_probe_plugin_wasm, build_service_dispatch_plugin_wasm};
+  use cordis_core::{FiberOptions, FiberSnapshot, Inject};
+  use cordis_package_wasm::{WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmTrustPolicy};
+  use std::sync::Mutex;
+  use std::time::Duration;
+  use tokio::sync::Notify;
+
+  let ctx = Context::new();
+  let obs_a = WasmPluginObserver::new();
+  let obs_b = WasmPluginObserver::new();
+  let cycle_err = Arc::new(Mutex::new(None::<String>));
+  let done = Arc::new(Notify::new());
+
+  // Plugin A calls `trigger-b`, which invokes Plugin B's trap path while Plugin A is on
+  // `ACTIVE_PLUGIN_STACK`. Plugin B's trap calls `InstancePool::schedule_replenishment()`,
+  // which spawns replenishment `apply()` inheriting `[fiber_A]`. Inside replenishment `apply()`,
+  // `apply-reenter` calls back into Plugin A and must hit cycle detection.
+  let obs_b_for_trigger = obs_b.clone();
+  ctx
+    .provide_named(
+      "trigger-b",
+      Arc::new(WasmRpcService::new("trigger-b", move |_m, _p| {
+        let obs_b = obs_b_for_trigger.clone();
+        Box::pin(async move {
+          let handle_b = obs_b.latest_handle().expect("plugin B handle");
+          let _ = handle_b.call_service("svc", "trap", b"T".to_vec()).await;
+          Ok(Vec::new())
+        })
+      })),
+    )
+    .unwrap();
+
+  let obs_a_for_reenter = obs_a.clone();
+  let cycle_err_cb = Arc::clone(&cycle_err);
+  let done_cb = Arc::clone(&done);
+  ctx
+    .provide_named(
+      "apply-reenter",
+      Arc::new(WasmRpcService::new_with_context("apply-reenter", move |caller, _m, _p| {
+        let is_secondary = caller.is_secondary_apply();
+        let obs_a = obs_a_for_reenter.clone();
+        let cycle_err = Arc::clone(&cycle_err_cb);
+        let done = Arc::clone(&done_cb);
+        Box::pin(async move {
+          if is_secondary {
+            let handle_a = obs_a.latest_handle().expect("plugin A handle");
+            let res = handle_a.call_service("svc", "ok", Vec::new()).await;
+            *cycle_err.lock().unwrap() = Some(match res {
+              Ok(_) => "unexpectedly succeeded without cycle detection".to_owned(),
+              Err(e) => e.to_string(),
+            });
+            done.notify_one();
+          }
+          Ok(Vec::new())
+        })
+      })),
+    )
+    .unwrap();
+  ctx.provide_named("work-b", Arc::new(WasmRpcService::new_sync("work-b", |_m, p| Ok(p)))).unwrap();
+
+  let limits = WasmResourceLimits { max_concurrent_instances: 1, prewarm_instances: 1, min_idle_instances: 1, ..WasmResourceLimits::default() };
+  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+
+  let comp_a = loader.into_component_with_observer(
+    loader.compile_bytes_async("replenish-caller-a", build_service_dispatch_plugin_wasm("trigger-b")).await.unwrap(),
+    Inject::from_names(["trigger-b"]),
+    Some(obs_a.clone()),
+  );
+  let comp_b = loader.into_component_with_observer(
+    loader.compile_bytes_async("replenish-target-b", build_prewarm_and_fault_probe_plugin_wasm("apply-reenter", "work-b")).await.unwrap(),
+    Inject::from_names(["apply-reenter", "work-b"]),
+    Some(obs_b.clone()),
+  );
+
+  let fiber_a = ctx.components().use_component_with(comp_a, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  let fiber_b = ctx.components().use_component_with(comp_b, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber_a.settle().await, FiberSnapshot::Active);
+  assert_eq!(fiber_b.settle().await, FiberSnapshot::Active);
+
+  let handle_a = obs_a.latest_handle().expect("plugin A handle");
+  handle_a.call_service("trigger-b", "go", Vec::new()).await.expect("outer call to plugin A succeeds");
+
+  tokio::time::timeout(Duration::from_secs(2), done.notified()).await.expect("timed out waiting for replenishment apply");
+  let err = cycle_err.lock().unwrap().clone().expect("expected cycle detection error");
+  assert!(err.contains("re-entrant call cycle detected"), "expected ACTIVE_PLUGIN_STACK propagation into schedule_replenishment apply(), got: {err}");
+
+  fiber_b.dispose().await.unwrap();
+  fiber_a.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn secondary_apply_flag_is_false_on_primary_and_true_only_during_secondary_and_respawn_apply() {
+  use crate::common::build_prewarm_and_fault_probe_plugin_wasm;
+  use cordis_core::{FiberOptions, FiberSnapshot, Inject};
+  use cordis_package_wasm::{WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmTrapKind, WasmTrustPolicy};
+  use std::sync::Mutex;
+  use std::time::Duration;
+  use tokio::sync::Notify;
+
+  let ctx = Context::new();
+  let apply_flags = Arc::new(Mutex::new(Vec::<bool>::new()));
+  let work_flags = Arc::new(Mutex::new(Vec::<bool>::new()));
+  let apply_notify = Arc::new(Notify::new());
+
+  let af = Arc::clone(&apply_flags);
+  let an = Arc::clone(&apply_notify);
+  ctx
+    .provide_named(
+      "apply-flag-probe",
+      Arc::new(WasmRpcService::new_sync_with_context("apply-flag-probe", move |caller, _m, _p| {
+        af.lock().unwrap().push(caller.is_secondary_apply());
+        an.notify_waiters();
+        Ok(Vec::new())
+      })),
+    )
+    .unwrap();
+
+  let wf = Arc::clone(&work_flags);
+  ctx
+    .provide_named(
+      "work-flag-probe",
+      Arc::new(WasmRpcService::new_sync_with_context("work-flag-probe", move |caller, _m, p| {
+        wf.lock().unwrap().push(caller.is_secondary_apply());
+        Ok(p)
+      })),
+    )
+    .unwrap();
+
+  let limits = WasmResourceLimits { max_concurrent_instances: 2, prewarm_instances: 2, min_idle_instances: 2, ..WasmResourceLimits::default() };
+  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let wasm = build_prewarm_and_fault_probe_plugin_wasm("apply-flag-probe", "work-flag-probe");
+  let compiled = loader.compile_bytes_async("secondary-apply-probe", wasm).await.unwrap();
+  let observer = WasmPluginObserver::new();
+  let comp = loader.into_component_with_observer(compiled, Inject::from_names(["apply-flag-probe", "work-flag-probe"]), Some(observer.clone()));
+
+  let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+  let handle = observer.latest_handle().expect("handle");
+
+  // Concurrent startup prewarm: exactly one primary (false) and one secondary (true).
+  {
+    let startup_flags = apply_flags.lock().unwrap();
+    assert_eq!(startup_flags.len(), 2);
+    assert_eq!(startup_flags.iter().filter(|&&f| !f).count(), 1, "expected 1 primary apply, got {startup_flags:?}");
+    assert_eq!(startup_flags.iter().filter(|&&f| f).count(), 1, "expected 1 secondary apply, got {startup_flags:?}");
+  }
+
+  // Normal on_call must always observe is_secondary_apply() == false.
+  assert_eq!(handle.call_service("svc", "ok", b"ping".to_vec()).await.unwrap(), b"ping");
+  assert_eq!(*work_flags.lock().unwrap(), vec![false]);
+
+  // Trigger a trap to force replenishment respawn; respawn apply() must observe true.
+  let trap_err = handle.call_service("svc", "trap", b"T".to_vec()).await.unwrap_err();
+  assert!(matches!(trap_err.trap_kind(), Some(WasmTrapKind::Unreachable)));
+  tokio::time::timeout(Duration::from_secs(2), async {
+    loop {
+      let notified = apply_notify.notified();
+      let len = apply_flags.lock().unwrap().len();
+      if len >= 3 && handle.pool_metrics().idle_instances == 2 {
+        break;
+      }
+      if len < 3 {
+        notified.await;
+      } else {
+        tokio::task::yield_now().await;
+      }
+    }
+  })
+  .await
+  .expect("timed out waiting for respawn apply");
+
+  {
+    let all_flags = apply_flags.lock().unwrap();
+    assert_eq!(all_flags.len(), 3);
+    assert!(all_flags[2], "respawn apply must observe is_secondary_apply() == true, got {all_flags:?}");
+  }
+
+  // Post-respawn normal on_call must again observe is_secondary_apply() == false.
+  assert_eq!(handle.call_service("svc", "ok", b"pong".to_vec()).await.unwrap(), b"pong");
+  assert_eq!(*work_flags.lock().unwrap(), vec![false, false]);
 
   fiber.dispose().await.unwrap();
 }
