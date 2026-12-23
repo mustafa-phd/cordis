@@ -46,8 +46,8 @@ fn export_config_json_schema_preserves_all_service_schemas() {
   let root: serde_json::Value = serde_json::from_str(&export_config_json_schema(None).expect("root schema")).expect("valid json");
   assert_eq!(root["title"], "cordis.yml");
   assert_eq!(root["$schema"], "https://json-schema.org/draft/2020-12/schema");
-  assert!(root["$defs"]["PluginSpec"]["properties"]["inject"]["oneOf"].is_array());
-  assert!(root["$defs"]["PluginBuildConfig"]["properties"]["toolchain"]["enum"].is_array());
+  assert!(root["properties"]["plugins"]["items"]["properties"]["inject"]["anyOf"].is_array());
+  assert!(root["properties"]["builds"]["items"]["properties"]["toolchain"]["enum"].is_array());
 
   for (arg, title, key) in [
     ("server", "@cordisjs/server", "port"),

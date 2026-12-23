@@ -192,7 +192,7 @@ fn exported_config_json_schema_omits_js_ts_and_populate() {
   let schema_str = export_config_json_schema(None).expect("export config JSON schema");
   let schema: serde_json::Value = serde_json::from_str(&schema_str).expect("valid config JSON schema");
 
-  let toolchain_enum = schema["$defs"]["PluginBuildConfig"]["properties"]["toolchain"]["enum"].as_array().expect("PluginBuildConfig.properties.toolchain.enum array");
+  let toolchain_enum = schema["properties"]["builds"]["items"]["properties"]["toolchain"]["enum"].as_array().expect("builds.items.properties.toolchain.enum array");
   let toolchains: Vec<&str> = toolchain_enum.iter().filter_map(|v| v.as_str()).collect();
   assert!(!toolchains.contains(&"js"), "schema must omit js: {toolchains:?}");
   assert!(!toolchains.contains(&"ts"), "schema must omit ts: {toolchains:?}");
