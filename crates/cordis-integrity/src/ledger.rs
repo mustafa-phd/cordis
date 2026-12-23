@@ -65,11 +65,6 @@ impl LedgerEntry {
     h.update(LEDGER_DOMAIN).update(&seq.to_le_bytes()).update(prev.as_bytes()).update(payload.as_bytes()).update_len_prefixed(kind.as_bytes());
     h.finalize()
   }
-
-  #[must_use]
-  pub fn verify_hash(&self) -> bool {
-    Self::compute_entry_hash(self.seq, &self.prev_hash, &self.payload_hash, &self.kind) == self.entry_hash
-  }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

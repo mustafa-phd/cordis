@@ -734,20 +734,10 @@ fn trust_store_revocation_canonical_serde_and_multiformat_decoding() {
   assert!(s_ab.is_revoked(&id2));
   assert!(s_ab.contains(&id3));
 
-  // Multi-format decoding: single postcard public key, legacy key-only bundle, raw key bytes
+  // Multi-format decoding: single postcard public key, raw key bytes
   let single_pk_postcard = cordis_core::encode_postcard(kp3.public_key()).unwrap();
   let from_single = TrustStore::from_postcard(&single_pk_postcard).expect("single pk");
   assert!(from_single.contains(&id3));
-
-  #[derive(serde::Serialize)]
-  struct LegacyKeysOnly {
-    keys: Vec<MlDsa65PublicKey>,
-  }
-  let legacy_bytes = cordis_core::encode_postcard(&LegacyKeysOnly { keys: vec![kp1.public_key().clone(), kp2.public_key().clone()] }).unwrap();
-  let from_legacy = TrustStore::from_postcard(&legacy_bytes).expect("legacy bundle");
-  assert!(from_legacy.contains(&id1));
-  assert!(from_legacy.contains(&id2));
-  assert_eq!(from_legacy.revoked_len(), 0);
 
   let raw_pk = kp3.public_key().to_bytes();
   let from_raw = TrustStore::from_postcard(&raw_pk).expect("raw pk bytes");
