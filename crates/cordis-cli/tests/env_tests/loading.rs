@@ -68,13 +68,23 @@ fn loads_mode_specific_env_between_local_and_mode_local() {
         .insert(".env.production.local", "D=4\n");
 
     let mut process_env = BTreeMap::new();
-    process_env.insert("NODE_ENV".into(), "production".into());
+    process_env.insert("CORDIS_ENV".into(), "production".into());
 
     let loaded = load_default(&reader, &process_env).unwrap();
     assert_eq!(loaded.env.get("A"), Some("1"));
     assert_eq!(loaded.env.get("B"), Some("2"));
     assert_eq!(loaded.env.get("C"), Some("3"));
     assert_eq!(loaded.env.get("D"), Some("4"));
+
+    // NODE_ENV must not trigger mode-specific .env files; blank CORDIS_ENV falls back to development.
+    let mut node_only_env = BTreeMap::new();
+    node_only_env.insert("NODE_ENV".into(), "production".into());
+    node_only_env.insert("CORDIS_ENV".into(), "   ".into());
+    let loaded_dev = load_default(&reader, &node_only_env).unwrap();
+    assert_eq!(loaded_dev.env.get("A"), Some("1"));
+    assert_eq!(loaded_dev.env.get("B"), Some("2"));
+    assert_eq!(loaded_dev.env.get("C"), Some("2"));
+    assert_eq!(loaded_dev.env.get("D"), Some("2"));
 }
 
 #[test]
@@ -423,11 +433,11 @@ fn whitespace_only_explicit_env_file_path_returns_config_error() {
 fn missing_default_cascade_files_succeed_cleanly() {
     let reader = MemReader::new();
     let mut process_env = BTreeMap::new();
-    process_env.insert("NODE_ENV".into(), "production".into());
+    process_env.insert("CORDIS_ENV".into(), "production".into());
     process_env.insert("APP_PORT".into(), "8080".into());
 
     let loaded = load_env_with_config(&reader, &process_env, &EnvConfig::default()).unwrap();
-    assert_eq!(loaded.env.get("NODE_ENV"), Some("production"));
+    assert_eq!(loaded.env.get("CORDIS_ENV"), Some("production"));
     assert_eq!(loaded.env.get("APP_PORT"), Some("8080"));
     assert!(loaded.file_keys.is_empty());
     assert!(loaded.diagnostics.is_empty());
@@ -500,12 +510,12 @@ fn load_env_with_config_rejects_unsafe_mode_in_config_and_process_env() {
         );
 
         let mut process_env = BTreeMap::new();
-        process_env.insert("NODE_ENV".into(), bad_mode.into());
+        process_env.insert("CORDIS_ENV".into(), bad_mode.into());
         let env_err =
             load_env_with_config(&reader, &process_env, &EnvConfig::default()).unwrap_err();
         assert!(
             matches!(env_err, EnvError::Config(_)),
-            "expected EnvError::Config for NODE_ENV={bad_mode:?}, got: {env_err:?}"
+            "expected EnvError::Config for CORDIS_ENV={bad_mode:?}, got: {env_err:?}"
         );
     }
 }

@@ -62,6 +62,25 @@ pub fn bind_unix_listener(socket_path: &Path) -> std::io::Result<UnixListener> {
     Ok(listener)
 }
 
+fn exit_status_signal(status: &std::process::ExitStatus) -> Option<SignalKind> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        match status.signal() {
+            Some(1) => Some(SignalKind::SigHup),
+            Some(2) => Some(SignalKind::SigInt),
+            Some(9) => Some(SignalKind::SigKill),
+            Some(15) => Some(SignalKind::SigTerm),
+            _ => None,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        None
+    }
+}
+
 pub struct Supervisor {
     config: WorkerConfig,
     launch_spec: WorkerLaunchSpec,
@@ -102,6 +121,8 @@ impl Supervisor {
             }
             let mut child = cmd.spawn()?;
             let (mut started, mut started_at, mut exiting) = (false, None::<Instant>, false);
+            let (mut heartbeat_timeout, mut heartbeat_deadline, mut heartbeat_timed_out) =
+                (None::<Duration>, None::<tokio::time::Instant>, false);
 
             let accepted = tokio::select! {
                 res = listener.accept() => Some(res?),
@@ -123,13 +144,34 @@ impl Supervisor {
                             Some(IpcMessage::Start(s)) => {
                                 started = true;
                                 started_at = Some(Instant::now());
-                                policy = SupervisorPolicy::new(s.daemon);
+                                heartbeat_timeout = s
+                                    .daemon
+                                    .heartbeat_timeout_ms
+                                    .filter(|&ms| ms > 0)
+                                    .map(Duration::from_millis);
+                                heartbeat_deadline =
+                                    heartbeat_timeout.map(|d| tokio::time::Instant::now() + d);
+                                policy.set_config(s.daemon);
                             }
                             Some(IpcMessage::Shared(st)) => shared = st,
-                            Some(IpcMessage::Heartbeat(_)) => {}
+                            Some(IpcMessage::Heartbeat(_)) => {
+                                if let Some(d) = heartbeat_timeout {
+                                    heartbeat_deadline = Some(tokio::time::Instant::now() + d);
+                                }
+                            }
                             Some(IpcMessage::Exit(_)) => { exiting = true; break; }
                             Some(IpcMessage::ConfigBootstrap(_)) | None => break,
                         },
+                        _ = async {
+                            match heartbeat_deadline {
+                                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {
+                            heartbeat_timed_out = true;
+                            let _ = child.start_kill();
+                            break;
+                        }
                         _ = tokio::signal::ctrl_c() => {
                             exiting = true;
                             let _ = write_frame(&mut stream, &IpcMessage::Exit(ExitPayload { signal: Some(SignalKind::SigInt), reason: None }), self.max_frame_size).await;
@@ -141,11 +183,11 @@ impl Supervisor {
             let status = child.wait().await?;
             let exit_status = WorkerExitStatus {
                 code: status.code(),
-                signal: None,
+                signal: exit_status_signal(&status),
                 started,
                 uptime_ms: started_at.map(|t| t.elapsed().as_millis() as u64),
                 exiting,
-                heartbeat_timed_out: false,
+                heartbeat_timed_out,
             };
             match policy.evaluate_exit(exit_status, now_epoch_ms()) {
                 ExitDecision::Stop { exit_code, reason } => {

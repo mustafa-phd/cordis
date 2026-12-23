@@ -216,6 +216,9 @@ impl SupervisorPolicy {
             crash_timestamps: VecDeque::new(),
         }
     }
+    pub fn set_config(&mut self, config: DaemonConfig) {
+        self.config = config;
+    }
     pub fn crash_count(&self) -> usize {
         self.crash_timestamps.len()
     }

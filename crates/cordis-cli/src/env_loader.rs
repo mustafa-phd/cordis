@@ -39,7 +39,11 @@ pub fn resolve_effective_mode(opts: &EnvLoadOptions, penv: &BTreeMap<String, Str
         .as_deref()
         .map(str::trim)
         .filter(|m| !m.is_empty())
-        .or_else(|| penv.get("NODE_ENV").map(String::as_str))
+        .or_else(|| {
+            penv.get("CORDIS_ENV")
+                .map(|m| m.trim())
+                .filter(|m| !m.is_empty())
+        })
         .unwrap_or("development")
         .to_string()
 }

@@ -207,20 +207,6 @@ fn scaffolds_all_non_rust_wasm_language_templates_with_exact_wit_parity() {
             "python",
             "polyglot",
         ),
-        (
-            "wasm-plugin-js",
-            "my-js-plugin",
-            "src/plugin.js",
-            "js",
-            "polyglot",
-        ),
-        (
-            "wasm-plugin-ts",
-            "my-ts-plugin",
-            "src/plugin.ts",
-            "ts",
-            "polyglot",
-        ),
     ];
 
     for &(template, project, guest_file, toolchain, profile) in cases {
@@ -264,9 +250,6 @@ fn scaffolds_all_non_rust_wasm_language_templates_with_exact_wit_parity() {
                 )),
                 "Go template must import generated bindings from module path {project}"
             );
-        }
-        if template == "wasm-plugin-ts" {
-            assert!(res.cwd.join(project).join("tsconfig.json").is_file());
         }
 
         let yml = std::fs::read_to_string(res.cwd.join(project).join("cordis.yml"))
@@ -318,6 +301,21 @@ fn scaffolds_all_non_rust_wasm_language_templates_with_exact_wit_parity() {
             .contains("cordis verify-wasm ./build/demo.wasm --trust-key ./cordis.ml-dsa-65.pk\n")
     );
     assert!(!plain.stdout.contains("--plugin-name"));
+
+    // Legacy JS/TS templates must be rejected as unknown templates.
+    for removed in ["wasm-plugin-js", "wasm-plugin-ts"] {
+        let rejected = run_cli(&["legacy-demo", "--template", removed, "--yes"], None);
+        assert_eq!(
+            rejected.code, 1,
+            "removed template {removed} must fail: {}",
+            rejected.output
+        );
+        assert!(
+            rejected.stderr.contains("unknown template"),
+            "expected unknown template error for {removed}, got: {}",
+            rejected.stderr
+        );
+    }
 }
 
 #[test]

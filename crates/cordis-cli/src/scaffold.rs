@@ -15,7 +15,8 @@ const fn tf(path: &'static str, contents: &'static str) -> TemplateFile {
 
 pub const CANONICAL_CORDIS_PLUGIN_WIT: &str =
     include_str!("../../cordis-package-wasm/wit/v0_2_0/cordis-plugin.wit");
-pub const SUPPORTED_TEMPLATE_NAMES: &str = "rust-app, wasm-plugin, wasm-plugin-c, wasm-plugin-cpp, wasm-plugin-go, wasm-plugin-python, wasm-plugin-js, wasm-plugin-ts";
+pub const SUPPORTED_TEMPLATE_NAMES: &str =
+    "rust-app, wasm-plugin, wasm-plugin-c, wasm-plugin-cpp, wasm-plugin-go, wasm-plugin-python";
 
 macro_rules! f {
     (wit) => {
@@ -48,8 +49,6 @@ define_templates! {
     WasmPluginCpp, "wasm-plugin-cpp", "Cordis C++ WASM Component Model plugin (cordis:plugin@0.2.0, wit-bindgen, wasi-sdk clang++, postcard)", [f!(wit), f!("cordis.yml" => "wasm-plugin-cpp/cordis.yml"), f!("Makefile" => "wasm-plugin-cpp/Makefile"), f!("src/plugin.cpp" => "wasm-plugin-cpp/src/plugin.cpp"), f!(".gitignore" => "wasm-plugin-cpp/gitignore.tmpl"), f!("README.md" => "wasm-plugin-cpp/README.md")];
     WasmPluginGo, "wasm-plugin-go", "Cordis Go WASM Component Model plugin (cordis:plugin@0.2.0, TinyGo wasip2, postcard)", [f!(wit), f!("cordis.yml" => "wasm-plugin-go/cordis.yml"), f!("go.mod" => "wasm-plugin-go/go.mod"), f!("main.go" => "wasm-plugin-go/main.go"), f!(".gitignore" => "wasm-plugin-go/gitignore.tmpl"), f!("README.md" => "wasm-plugin-go/README.md")];
     WasmPluginPython, "wasm-plugin-python", "Cordis Python WASM Component Model plugin (cordis:plugin@0.2.0, componentize-py, postcard)", [f!(wit), f!("cordis.yml" => "wasm-plugin-python/cordis.yml"), f!("pyproject.toml" => "wasm-plugin-python/pyproject.toml"), f!("app.py" => "wasm-plugin-python/app.py"), f!(".gitignore" => "wasm-plugin-python/gitignore.tmpl"), f!("README.md" => "wasm-plugin-python/README.md")];
-    WasmPluginJs, "wasm-plugin-js", "Cordis JavaScript WASM Component Model plugin (cordis:plugin@0.2.0, jco componentize, postcard)", [f!(wit), f!("cordis.yml" => "wasm-plugin-js/cordis.yml"), f!("package.json" => "wasm-plugin-js/package.json"), f!("src/plugin.js" => "wasm-plugin-js/src/plugin.js"), f!(".gitignore" => "wasm-plugin-js/gitignore.tmpl"), f!("README.md" => "wasm-plugin-js/README.md")];
-    WasmPluginTs, "wasm-plugin-ts", "Cordis TypeScript WASM Component Model plugin (cordis:plugin@0.2.0, tsc, jco componentize, postcard)", [f!(wit), f!("cordis.yml" => "wasm-plugin-ts/cordis.yml"), f!("package.json" => "wasm-plugin-ts/package.json"), f!("tsconfig.json" => "wasm-plugin-ts/tsconfig.json"), f!("src/plugin.ts" => "wasm-plugin-ts/src/plugin.ts"), f!(".gitignore" => "wasm-plugin-ts/gitignore.tmpl"), f!("README.md" => "wasm-plugin-ts/README.md")];
 }
 
 pub fn to_valid_cargo_name(name: &str) -> String {
@@ -251,6 +250,7 @@ mod native {
                 }
             }
             NonEmptyDir => {
+                ensure_safe_overwrite_target(&root, cwd, proj)?;
                 println!(
                     "  Target directory \"{proj}\" is not empty.\n  1) Cancel operation\n  2) Remove existing files and continue\n  3) Ignore files and continue"
                 );
@@ -448,8 +448,12 @@ mod native {
             println!("  {}) {:<18} - {}", i + 1, t.name(), t.description());
         }
         let eof = format!("pass --template <{SUPPORTED_TEMPLATE_NAMES}> or --yes");
+        let msg = format!(
+            "Template [1-{} or name] (rust-app): ",
+            BUILTIN_TEMPLATES.len()
+        );
         loop {
-            let raw = prompt("Template [1-8 or name] (rust-app): ", &eof, r)?;
+            let raw = prompt(&msg, &eof, r)?;
             let t = raw.trim();
             if t.is_empty() {
                 return Ok(BuiltinTemplate::RustApp);

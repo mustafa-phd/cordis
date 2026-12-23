@@ -201,16 +201,40 @@ fn ignore_existing_scaffolds_into_non_empty_cwd_preserving_existing_files() {
 
 #[test]
 fn interactive_non_empty_prompt_supports_ignore_retry_and_cancel() {
-    // 1. Selecting option 3 ("Ignore files and continue") on non-empty `.` succeeds non-destructively.
-    let cwd = temp_test_dir("interactive-ignore-dot");
-    std::fs::write(cwd.join("Cargo.toml"), "# keep me\n").unwrap();
-    std::fs::write(cwd.join("notes.txt"), "do not delete").unwrap();
+    // 0. Non-empty `.` fails fast before the interactive overwrite menu.
+    let dot_cwd = temp_test_dir("interactive-unsafe-dot");
+    std::fs::write(dot_cwd.join("Cargo.toml"), "# keep me\n").unwrap();
+    let mut dot_input = Cursor::new(b"3\n".to_vec());
+    let dot_code = run_scaffold_with_args_reader(
+        ScaffoldOptions::default(),
+        CreateArgs {
+            project: Some(".".to_string()),
+            template: Some("rust-app".to_string()),
+            ..Default::default()
+        },
+        &dot_cwd,
+        &mut dot_input,
+    );
+    assert_eq!(dot_code, 1);
+    assert_eq!(dot_input.position(), 0, "must fail before reading stdin");
+    assert_eq!(
+        std::fs::read_to_string(dot_cwd.join("Cargo.toml")).unwrap(),
+        "# keep me\n"
+    );
+    let _ = std::fs::remove_dir_all(&dot_cwd);
+
+    // 1. Selecting option 3 ("Ignore files and continue") on a non-empty sibling succeeds non-destructively.
+    let cwd = temp_test_dir("interactive-ignore-sibling");
+    let target = cwd.join("existing-app");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("Cargo.toml"), "# keep me\n").unwrap();
+    std::fs::write(target.join("notes.txt"), "do not delete").unwrap();
 
     let mut input = Cursor::new(b"3\n".to_vec());
     let code = run_scaffold_with_args_reader(
         ScaffoldOptions::default(),
         CreateArgs {
-            project: Some(".".to_string()),
+            project: Some("existing-app".to_string()),
             template: Some("rust-app".to_string()),
             ..Default::default()
         },
@@ -219,15 +243,15 @@ fn interactive_non_empty_prompt_supports_ignore_retry_and_cancel() {
     );
     assert_eq!(code, 0);
     assert_eq!(
-        std::fs::read_to_string(cwd.join("Cargo.toml")).unwrap(),
+        std::fs::read_to_string(target.join("Cargo.toml")).unwrap(),
         "# keep me\n"
     );
     assert_eq!(
-        std::fs::read_to_string(cwd.join("notes.txt")).unwrap(),
+        std::fs::read_to_string(target.join("notes.txt")).unwrap(),
         "do not delete"
     );
-    assert!(cwd.join("src/main.rs").is_file());
-    assert!(cwd.join("cordis.yml").is_file());
+    assert!(target.join("src/main.rs").is_file());
+    assert!(target.join("cordis.yml").is_file());
 
     // 2. Invalid choice retries and keyword "ignore" succeeds.
     let cwd_retry = temp_test_dir("interactive-ignore-retry");
@@ -253,12 +277,14 @@ fn interactive_non_empty_prompt_supports_ignore_retry_and_cancel() {
 
     // 3. Selecting option 1 (or empty Enter) cancels cleanly without writing files.
     let cwd_cancel = temp_test_dir("interactive-cancel");
-    std::fs::write(cwd_cancel.join("keep.txt"), "still-here").unwrap();
+    let cancel_target = cwd_cancel.join("cancel-app");
+    std::fs::create_dir_all(&cancel_target).unwrap();
+    std::fs::write(cancel_target.join("keep.txt"), "still-here").unwrap();
     let mut input_cancel = Cursor::new(b"\n".to_vec());
     let code_cancel = run_scaffold_with_args_reader(
         ScaffoldOptions::default(),
         CreateArgs {
-            project: Some(".".to_string()),
+            project: Some("cancel-app".to_string()),
             template: Some("rust-app".to_string()),
             ..Default::default()
         },
@@ -267,10 +293,10 @@ fn interactive_non_empty_prompt_supports_ignore_retry_and_cancel() {
     );
     assert_eq!(code_cancel, 0);
     assert_eq!(
-        std::fs::read_to_string(cwd_cancel.join("keep.txt")).unwrap(),
+        std::fs::read_to_string(cancel_target.join("keep.txt")).unwrap(),
         "still-here"
     );
-    assert!(!cwd_cancel.join("Cargo.toml").exists());
+    assert!(!cancel_target.join("Cargo.toml").exists());
 
     let _ = std::fs::remove_dir_all(&cwd);
     let _ = std::fs::remove_dir_all(&cwd_retry);

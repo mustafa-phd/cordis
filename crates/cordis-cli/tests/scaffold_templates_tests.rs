@@ -9,7 +9,7 @@ use cordis_cli::scaffold::{
 
 #[test]
 fn builtin_template_lookup_and_metadata() {
-    assert_eq!(BUILTIN_TEMPLATES.len(), 8);
+    assert_eq!(BUILTIN_TEMPLATES.len(), 6);
     assert_eq!(
         BuiltinTemplate::from_name("rust-app"),
         Some(BuiltinTemplate::RustApp)
@@ -34,14 +34,8 @@ fn builtin_template_lookup_and_metadata() {
         BuiltinTemplate::from_name("wasm-plugin-python"),
         Some(BuiltinTemplate::WasmPluginPython)
     );
-    assert_eq!(
-        BuiltinTemplate::from_name("wasm-plugin-js"),
-        Some(BuiltinTemplate::WasmPluginJs)
-    );
-    assert_eq!(
-        BuiltinTemplate::from_name("wasm-plugin-ts"),
-        Some(BuiltinTemplate::WasmPluginTs)
-    );
+    assert_eq!(BuiltinTemplate::from_name("wasm-plugin-js"), None);
+    assert_eq!(BuiltinTemplate::from_name("wasm-plugin-ts"), None);
     assert_eq!(BuiltinTemplate::from_name("@cordisjs/boilerplate"), None);
     assert_eq!(BuiltinTemplate::from_name("ts-app"), None);
     assert_eq!(BuiltinTemplate::from_name(""), None);
@@ -146,27 +140,6 @@ fn templates_include_cordis_yml_native_rust_app_and_component_model_wasm_plugin(
         );
     }
 
-    let js_desc = BuiltinTemplate::WasmPluginJs.description();
-    assert!(js_desc.contains("JavaScript"), "js_desc: {js_desc}");
-    assert!(
-        !js_desc.contains("JS/TS"),
-        "js_desc must not say JS/TS: {js_desc}"
-    );
-    assert!(
-        !js_desc.contains("TypeScript"),
-        "js_desc must not claim TypeScript: {js_desc}"
-    );
-
-    let ts_desc = BuiltinTemplate::WasmPluginTs.description();
-    assert!(ts_desc.contains("TypeScript"), "ts_desc: {ts_desc}");
-    assert!(
-        BuiltinTemplate::WasmPluginTs
-            .files()
-            .iter()
-            .any(|f| f.path == "tsconfig.json"),
-        "wasm-plugin-ts must include tsconfig.json"
-    );
-
     let rust_cargo = BuiltinTemplate::RustApp
         .files()
         .iter()
@@ -264,8 +237,6 @@ fn templates_include_cordis_yml_native_rust_app_and_component_model_wasm_plugin(
         (BuiltinTemplate::WasmPluginCpp, "cpp", "standard"),
         (BuiltinTemplate::WasmPluginGo, "go", "standard"),
         (BuiltinTemplate::WasmPluginPython, "python", "polyglot"),
-        (BuiltinTemplate::WasmPluginJs, "js", "polyglot"),
-        (BuiltinTemplate::WasmPluginTs, "ts", "polyglot"),
     ];
 
     for &(tpl, expected_toolchain, expected_profile) in wasm_templates {
@@ -350,8 +321,6 @@ fn templates_include_cordis_yml_native_rust_app_and_component_model_wasm_plugin(
         BuiltinTemplate::WasmPluginCpp,
         BuiltinTemplate::WasmPluginGo,
         BuiltinTemplate::WasmPluginPython,
-        BuiltinTemplate::WasmPluginJs,
-        BuiltinTemplate::WasmPluginTs,
     ] {
         let readme = tpl
             .files()

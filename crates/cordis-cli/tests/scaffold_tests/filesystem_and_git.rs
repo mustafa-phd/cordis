@@ -184,8 +184,14 @@ fn refuses_to_overwrite_non_empty_cwd_or_ancestors_in_all_modes() {
         assert!(
             !r_interactive
                 .stdout
-                .contains("Remove existing files and continue?"),
-            "must reject unsafe target before interactive prompt for {target:?}"
+                .contains("Remove existing files and continue"),
+            "must reject unsafe target before interactive prompt for {target:?}, stdout: {}",
+            r_interactive.stdout
+        );
+        assert!(
+            !r_interactive.stdout.contains("Select an action"),
+            "must reject unsafe target before interactive menu for {target:?}, stdout: {}",
+            r_interactive.stdout
         );
     }
 

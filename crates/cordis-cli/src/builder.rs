@@ -33,7 +33,6 @@ type Result<T> = std::result::Result<T, BuildError>;
 /// Directory names excluded from source watching by default (including `"gen"` for C/C++ bindings).
 pub const DEFAULT_IGNORED_WATCH_DIRS: &[&str] = &[
     "target",
-    "node_modules",
     ".git",
     ".hg",
     ".svn",
@@ -139,7 +138,6 @@ pub fn detect_plugin_toolchain(dir: &Path) -> Option<PluginToolchain> {
     let by_file: &[(&[&str], PluginToolchain)] = &[
         (&["Cargo.toml"], Rust),
         (&["go.mod"], Go),
-        (&["tsconfig.json"], Ts),
         (
             &["pyproject.toml", "app.py", "plugin.py", "main.py"],
             Python,
@@ -149,13 +147,6 @@ pub fn detect_plugin_toolchain(dir: &Path) -> Option<PluginToolchain> {
         if fs.iter().any(|f| has(f)) {
             return Some(tc);
         }
-    }
-    if has("package.json") {
-        return Some(if has("src/index.ts") || has("index.ts") {
-            Ts
-        } else {
-            Js
-        });
     }
     let exts: Vec<String> = std::fs::read_dir(dir)
         .ok()?
@@ -173,8 +164,6 @@ pub fn detect_plugin_toolchain(dir: &Path) -> Option<PluginToolchain> {
     let by_ext: &[(PluginToolchain, &[&str])] = &[
         (Cpp, &["cpp", "cc", "cxx"]),
         (C, &["c"]),
-        (Ts, &["ts"]),
-        (Js, &["js", "mjs"]),
         (Python, &["py"]),
         (Go, &["go"]),
     ];
@@ -230,6 +219,7 @@ pub fn preset_build_steps(
         }
         PluginToolchain::C => {
             let entry = probe_entry(dir, &["c"], "src/plugin.c");
+            let world_stem = world.replace('-', "_");
             let mut step = vec!["clang".into(), "--target=wasm32-wasip2".into()];
             if let Ok(sdk) = std::env::var("WASI_SDK_PATH") {
                 let sysroot = PathBuf::from(sdk).join("share/wasi-sysroot");
@@ -240,7 +230,9 @@ pub fn preset_build_steps(
             step.push(if release { "-O2" } else { "-O0" }.into());
             step.extend(argv("-mexec-model=reactor -Igen"));
             step.push(entry);
-            step.extend(argv("gen/plugin.c gen/plugin_component_type.o -o"));
+            step.extend(argv(&format!(
+                "gen/{world_stem}.c gen/{world_stem}_component_type.o -o"
+            )));
             vec![
                 argv(&format!(
                     "wit-bindgen c --world {world} --out-dir gen {wit}"
@@ -309,25 +301,6 @@ pub fn preset_build_steps(
                 "componentize-py -d {wit} -w {world} componentize {m} -o"
             )))]
         }
-        PluginToolchain::Js => {
-            let mut c = argv("jco componentize");
-            c.push(probe_entry(dir, &["js", "mjs"], "src/index.js"));
-            c.extend(argv(&format!("--wit {wit} --world-name {world} -o")));
-            vec![with_out(c)]
-        }
-        PluginToolchain::Ts => {
-            let entry = probe_entry(dir, &["ts"], "src/plugin.ts");
-            let stem = Path::new(&entry)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("plugin");
-            vec![
-                vec!["tsc".into()],
-                with_out(argv(&format!(
-                    "jco componentize dist/{stem}.js --wit {wit} --world-name {world} -o"
-                ))),
-            ]
-        }
     }
 }
 
@@ -358,14 +331,6 @@ pub fn matches_source_watch_path_with_filters(
         ),
         PluginToolchain::Go => (&["go.mod", "go.sum"], &["go", "mod", "sum", "wit"]),
         PluginToolchain::Python => (&["pyproject.toml"], &["py", "toml", "wit"]),
-        PluginToolchain::Js => (
-            &["package.json", "tsconfig.json"],
-            &["js", "mjs", "cjs", "json", "wit"],
-        ),
-        PluginToolchain::Ts => (
-            &["package.json", "tsconfig.json"],
-            &["ts", "mts", "js", "json", "wit"],
-        ),
     };
     let p = Path::new(t);
     if p.file_name()
@@ -634,22 +599,10 @@ pub fn is_allowed_preset_compiler(program: &str) -> bool {
             | "tinygo"
             | "wit-bindgen-go"
             | "componentize-py"
-            | "jco"
-            | "esbuild"
-            | "tsc"
             | "wit-bindgen"
             | "clang"
             | "clang++"
     )
-}
-
-fn missing_toolchain_hint(program: &str) -> Option<&'static str> {
-    match program {
-        "jco" => Some("install `jco` on trusted host PATH (e.g. `npm i -g @bytecodealliance/jco`)"),
-        "tsc" => Some("install `tsc` on trusted host PATH (e.g. `npm i -g typescript`)"),
-        "esbuild" => Some("install `esbuild` on trusted host PATH"),
-        _ => None,
-    }
 }
 
 pub fn validate_polyglot_plugin_source(
@@ -784,6 +737,14 @@ pub async fn build_single_plugin_with_signing(
     spec: &ResolvedPluginBuild,
     cli_key: Option<Arc<MlDsa65SecretKey>>,
 ) -> Result<PluginBuildSuccess> {
+    build_single_plugin_with_signing_and_env(spec, cli_key, None).await
+}
+
+pub async fn build_single_plugin_with_signing_and_env(
+    spec: &ResolvedPluginBuild,
+    cli_key: Option<Arc<MlDsa65SecretKey>>,
+    env_map: Option<&BTreeMap<String, String>>,
+) -> Result<PluginBuildSuccess> {
     let start = Instant::now();
     if spec.uses_preset_build {
         validate_polyglot_plugin_source(spec, spec.command_steps())?;
@@ -804,6 +765,18 @@ pub async fn build_single_plugin_with_signing(
         };
         let mut cmd = Command::new(prog);
         cmd.args(args).current_dir(&spec.source_dir);
+        if let Some(env) = env_map {
+            for (k, v) in env {
+                if spec.uses_preset_build
+                    && is_dangerous_env_key(k)
+                    && !k.eq_ignore_ascii_case("PATH")
+                    && !k.eq_ignore_ascii_case("TMPDIR")
+                {
+                    continue;
+                }
+                cmd.env(k, v);
+            }
+        }
         if spec.uses_preset_build {
             for (k, _) in std::env::vars_os() {
                 if let Some(ks) = k.to_str()
@@ -815,7 +788,9 @@ pub async fn build_single_plugin_with_signing(
                 }
             }
             if matches!(prog.as_str(), "clang" | "clang++")
-                && let Ok(sdk) = std::env::var("WASI_SDK_PATH")
+                && let Some(sdk) = env_map
+                    .and_then(|m| m.get("WASI_SDK_PATH").cloned())
+                    .or_else(|| std::env::var("WASI_SDK_PATH").ok())
             {
                 let bin = PathBuf::from(sdk).join("bin");
                 if bin.join(prog).is_file() {
@@ -829,13 +804,10 @@ pub async fn build_single_plugin_with_signing(
                 }
             }
         }
-        let out = cmd.output().await.map_err(|e| {
-            let hint = (e.kind() == std::io::ErrorKind::NotFound)
-                .then(|| missing_toolchain_hint(prog))
-                .flatten()
-                .map_or(String::new(), |h| format!(" ({h})"));
-            bmsg(format!("spawn `{prog}`: {e}{hint}"))
-        })?;
+        let out = cmd
+            .output()
+            .await
+            .map_err(|e| bmsg(format!("spawn `{prog}`: {e}")))?;
         if !out.status.success() {
             return Err(bmsg(format!(
                 "plugin {:?} failed (`{prog}`): {}",
@@ -913,18 +885,28 @@ pub async fn build_all_plugins_with_signing(
     jobs: Option<usize>,
     cli_key: Option<Arc<MlDsa65SecretKey>>,
 ) -> BuildSummary {
+    build_all_plugins_with_signing_and_env(specs, jobs, cli_key, None).await
+}
+
+pub async fn build_all_plugins_with_signing_and_env(
+    specs: &[ResolvedPluginBuild],
+    jobs: Option<usize>,
+    cli_key: Option<Arc<MlDsa65SecretKey>>,
+    env_map: Option<&BTreeMap<String, String>>,
+) -> BuildSummary {
     let sem = Arc::new(Semaphore::new(
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get()))
             .max(1),
     ));
+    let shared_env = env_map.map(|m| Arc::new(m.clone()));
     let hs: Vec<_> = specs
         .iter()
         .cloned()
         .map(|spec| {
-            let (sem, key) = (Arc::clone(&sem), cli_key.clone());
+            let (sem, key, env) = (Arc::clone(&sem), cli_key.clone(), shared_env.clone());
             tokio::spawn(async move {
                 let _p = sem.acquire_owned().await.expect("semaphore");
-                match build_single_plugin_with_signing(&spec, key).await {
+                match build_single_plugin_with_signing_and_env(&spec, key, env.as_deref()).await {
                     Ok(ok) => PluginBuildOutcome::Success(ok),
                     Err(error) => PluginBuildOutcome::Failed { id: spec.id, error },
                 }
@@ -982,13 +964,14 @@ fn print_build_summary(sum: &BuildSummary) {
     }
 }
 
-pub async fn run_build(opts: &BuildOptions, _env_map: &BTreeMap<String, String>) -> Result<i32> {
+pub async fn run_build(opts: &BuildOptions, env_map: &BTreeMap<String, String>) -> Result<i32> {
     let (specs, key) = prepare_builds(&opts.path, &opts.build)?;
     if specs.is_empty() {
         println!("No plugin builds configured in {}", opts.path);
         return Ok(0);
     }
-    let sum = build_all_plugins_with_signing(&specs, opts.build.jobs, key).await;
+    let sum =
+        build_all_plugins_with_signing_and_env(&specs, opts.build.jobs, key, Some(env_map)).await;
     print_build_summary(&sum);
     Ok(i32::from(!sum.all_succeeded()))
 }
@@ -1075,7 +1058,13 @@ pub async fn run_dev_with_shutdown(
 ) -> Result<i32> {
     let (specs, key) = prepare_builds(&opts.config.path, &opts.build)?;
     if !specs.is_empty() {
-        let sum = build_all_plugins_with_signing(&specs, opts.build.jobs, key.clone()).await;
+        let sum = build_all_plugins_with_signing_and_env(
+            &specs,
+            opts.build.jobs,
+            key.clone(),
+            Some(env_map),
+        )
+        .await;
         print_build_summary(&sum);
         if !sum.all_succeeded() {
             return Ok(1);
@@ -1159,7 +1148,7 @@ pub async fn run_dev_with_shutdown(
         }
     }
     drop(tx);
-    let (sc, kc, jobs) = (specs, key, opts.build.jobs);
+    let (sc, kc, jobs, dev_env) = (specs, key, opts.build.jobs, env_map.clone());
     #[cfg(feature = "hmr")]
     let (hmr_bg, include_bg) = (hmr.clone(), rt.include().clone());
     let task = tokio::spawn(async move {
@@ -1185,7 +1174,7 @@ pub async fn run_dev_with_shutdown(
                             batch.items.into_iter().filter_map(|i| sc.get(i).cloned()).collect()
                         };
                         if !dirty.is_empty() {
-                            let sum = build_all_plugins_with_signing(&dirty, jobs, kc.clone()).await;
+                            let sum = build_all_plugins_with_signing_and_env(&dirty, jobs, kc.clone(), Some(&dev_env)).await;
                             print_build_summary(&sum);
                             #[cfg(feature = "hmr")]
                             {
