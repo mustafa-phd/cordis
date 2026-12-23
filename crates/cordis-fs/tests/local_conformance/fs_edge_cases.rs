@@ -162,8 +162,6 @@ async fn local_single_file_watch_reports_atomic_rename_replace() {
         }
     });
 
-    // Give OS watcher a brief moment to settle, then perform atomic replace via rename
-    tokio::time::sleep(Duration::from_millis(50)).await;
     fs.file(dir.url("a.txt"))
         .unwrap()
         .write(
@@ -235,10 +233,23 @@ async fn local_permissions_and_host_rejection() {
 async fn local_readdir_eager_errors_before_polling() {
     use cordis_fs::FsProvider;
 
+    let provider = LocalFs::new();
+
+    #[cfg(unix)]
+    if let Some(unreadable_dir) = std::env::var_os("CORDIS_FS_TEST_UNREADABLE_DIR") {
+        let path = std::path::PathBuf::from(unreadable_dir);
+        let url = Url::from_directory_path(&path).expect("unreadable dir url");
+        let err = provider
+            .readdir(url)
+            .await
+            .err()
+            .expect("unreadable dir should fail eagerly as unprivileged user");
+        assert_eq!(err.code, FsErrorCode::PermissionDenied);
+        return;
+    }
+
     let dir = TempDir::new("readdir-eager-err");
     std::fs::write(dir.path().join("file.txt"), "hello").unwrap();
-
-    let provider = LocalFs::new();
 
     // Missing directory fails eagerly before returning a stream
     let err = provider
@@ -264,22 +275,52 @@ async fn local_readdir_eager_errors_before_polling() {
         .expect("non-file URL should fail eagerly");
     assert_eq!(err.code, FsErrorCode::InvalidPath);
 
-    // Unreadable directory fails eagerly with PermissionDenied (non-root Unix)
-    #[cfg(all(unix, feature = "conformance"))]
+    // Unreadable directory fails eagerly with PermissionDenied on Unix (both non-root and root)
+    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt;
 
-        if !cordis_fs::local::__test_support::is_effective_root() {
-            let secret = dir.path().join("no-read");
-            std::fs::create_dir(&secret).unwrap();
-            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
-            let err = provider
-                .readdir(dir.url("no-read/"))
-                .await
-                .err()
-                .expect("unreadable dir should fail eagerly");
-            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o755)).unwrap();
-            assert_eq!(err.code, FsErrorCode::PermissionDenied);
+        struct ModeRestore(std::path::PathBuf);
+        impl Drop for ModeRestore {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        // Ensure parent temp dir is traversable if we drop privileges to uid 65534.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let secret = dir.path().join("no-read");
+        std::fs::create_dir(&secret).unwrap();
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let _restore = ModeRestore(secret.clone());
+
+        match provider.readdir(dir.url("no-read/")).await {
+            Err(err) => assert_eq!(err.code, FsErrorCode::PermissionDenied),
+            Ok(_) => {
+                // Running with DAC bypass (e.g. uid 0 / CAP_DAC_OVERRIDE): re-exec this test
+                // as unprivileged `nobody` (65534:65534) so the OS permission check is exercised
+                // instead of silently skipping the assertion.
+                let exe = std::env::current_exe().expect("locate test binary");
+                let output = std::process::Command::new(exe)
+                    .args([
+                        "--exact",
+                        "fs_edge_cases::local_readdir_eager_errors_before_polling",
+                        "--nocapture",
+                    ])
+                    .env("CORDIS_FS_TEST_UNREADABLE_DIR", &secret)
+                    .uid(65534)
+                    .gid(65534)
+                    .output()
+                    .expect("re-exec unreadable directory permission check as uid 65534");
+                assert!(
+                    output.status.success(),
+                    "unprivileged re-exec failed (status={:?})\nstdout:\n{}\nstderr:\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
+                );
+            }
         }
     }
 }

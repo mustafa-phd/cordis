@@ -88,7 +88,6 @@ async fn local_watch_trailing_negated_rule_and_custom_predicate_exclusions() {
 
     wait_for_ready(&watcher_pat).await;
     wait_for_ready(&watcher_pred).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
 
     fs.file(dir.url("node_modules/pkg/index.js"))
         .unwrap()
@@ -155,10 +154,9 @@ async fn local_watch_debounce_coalesces_rapid_burst_writes() {
         .unwrap()
         .detach();
 
-    let events = Arc::new(Mutex::new(Vec::<WatchEvent>::new()));
     let changes = Arc::new(Mutex::new(Vec::<Url>::new()));
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let tx_cell = Arc::new(Mutex::new(Some(tx)));
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<WatchEvent>();
+    let _keep_tx = ev_tx.clone();
 
     let watcher = fs
         .watch(
@@ -170,42 +168,35 @@ async fn local_watch_debounce_coalesces_rapid_burst_writes() {
         )
         .unwrap();
 
-    let ev_cb = Arc::clone(&events);
     let _unsub_ev = watcher.on_event(move |ev| {
-        ev_cb.lock().unwrap().push(ev);
-        if let Some(tx) = tx_cell.lock().unwrap().take() {
-            let _ = tx.send(());
-        }
+        let _ = ev_tx.send(ev);
     });
     let ch_cb = Arc::clone(&changes);
     let _unsub_ch = watcher.on_change(move |url| {
         ch_cb.lock().unwrap().push(url);
     });
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for_ready(&watcher).await;
 
     // Perform 5 rapid burst writes well within the 150ms debounce window
     for i in 1..=5 {
         std::fs::write(&file_path, format!("v{i}")).unwrap();
-        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    tokio::time::timeout(Duration::from_secs(3), rx)
+    let first_event = tokio::time::timeout(Duration::from_secs(3), ev_rx.recv())
         .await
         .expect("timed out waiting for coalesced debounce event")
-        .expect("debounce channel");
+        .expect("debounce channel closed");
+    assert!(first_event.url.as_str().ends_with("/burst.txt"));
 
-    // Wait an additional window to confirm no duplicate trailing events arrive
-    tokio::time::sleep(Duration::from_millis(220)).await;
-
-    let captured_events = events.lock().unwrap().clone();
-    let captured_changes = changes.lock().unwrap().clone();
-    assert_eq!(
-        captured_events.len(),
-        1,
-        "expected 1 coalesced event, got {captured_events:?}"
+    // Confirm no duplicate trailing events arrive over an additional debounce window
+    let trailing = tokio::time::timeout(Duration::from_millis(220), ev_rx.recv()).await;
+    assert!(
+        trailing.is_err(),
+        "expected 1 coalesced event, got unexpected trailing event {trailing:?}"
     );
-    assert!(captured_events[0].url.as_str().ends_with("/burst.txt"));
+
+    let captured_changes = changes.lock().unwrap().clone();
     assert_eq!(
         captured_changes.len(),
         1,
@@ -248,7 +239,7 @@ async fn local_watch_reports_file_removal_to_on_event_and_on_change() {
         ch_cb.lock().unwrap().push(url);
     });
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for_ready(&watcher).await;
     std::fs::remove_file(&file_path).unwrap();
 
     let remove_ev = tokio::time::timeout(Duration::from_secs(3), rx)
@@ -294,9 +285,21 @@ async fn local_watch_prunes_excluded_dirs_and_dynamically_watches_new_subdirs() 
     wait_for_ready(&watcher).await;
 
     // Dynamically create a new non-excluded subdirectory and write a file inside it
+    let (dir_tx, dir_rx) = tokio::sync::oneshot::channel::<()>();
+    let dir_tx_cell = Arc::new(Mutex::new(Some(dir_tx)));
     let (tx, rx) = tokio::sync::oneshot::channel::<WatchEvent>();
     let tx_cell = Arc::new(Mutex::new(Some(tx)));
     let _unsub = watcher.on_event(move |ev| {
+        if ev.kind == WatchEventKind::CreateDir
+            && ev
+                .url
+                .as_str()
+                .trim_end_matches('/')
+                .ends_with("/src/dynamic")
+            && let Some(tx) = dir_tx_cell.lock().unwrap().take()
+        {
+            let _ = tx.send(());
+        }
         if ev.url.as_str().ends_with("/src/dynamic/hello.ts")
             && let Some(tx) = tx_cell.lock().unwrap().take()
         {
@@ -304,10 +307,12 @@ async fn local_watch_prunes_excluded_dirs_and_dynamically_watches_new_subdirs() 
         }
     });
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
     let dynamic_dir = canonical_root.join("src/dynamic");
     std::fs::create_dir_all(&dynamic_dir).unwrap();
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    tokio::time::timeout(Duration::from_secs(3), dir_rx)
+        .await
+        .expect("timed out waiting for dynamic subdir creation event")
+        .expect("dynamic subdir ready channel");
     std::fs::write(dynamic_dir.join("hello.ts"), "export const x = 1;").unwrap();
 
     let ev = tokio::time::timeout(Duration::from_secs(3), rx)
@@ -339,27 +344,24 @@ async fn local_watch_dispose_cancels_pending_debounce_and_releases_handles() {
 
     let dispose = watch_path(Arc::clone(&watcher), canonical_root.clone()).unwrap();
 
-    let events = Arc::new(Mutex::new(Vec::<WatchEvent>::new()));
-    let ev_cb = Arc::clone(&events);
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<WatchEvent>();
+    let _keep_tx = ev_tx.clone();
     let _unsub = watcher.on_event(move |ev| {
-        ev_cb.lock().unwrap().push(ev);
+        let _ = ev_tx.send(ev);
     });
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for_ready(&watcher).await;
     // Trigger an event that enters the 250ms debounce buffer
     std::fs::write(&file_path, "modified-before-dispose").unwrap();
-    tokio::time::sleep(Duration::from_millis(40)).await;
 
     // Dispose before the debounce timer fires
     watcher.dispose();
     dispose();
 
-    tokio::time::sleep(Duration::from_millis(320)).await;
-
-    let captured = events.lock().unwrap().clone();
+    let leaked = tokio::time::timeout(Duration::from_millis(320), ev_rx.recv()).await;
     assert!(
-        captured.is_empty(),
-        "expected 0 events after disposing before debounce elapsed, got {captured:?}"
+        leaked.is_err(),
+        "expected 0 events after disposing before debounce elapsed, got {leaked:?}"
     );
 }
 
@@ -441,12 +443,24 @@ async fn local_watch_filters_directory_modify_and_excludes_dirs_from_on_change()
 
     let events = Arc::new(Mutex::new(Vec::<WatchEvent>::new()));
     let changes = Arc::new(Mutex::new(Vec::<Url>::new()));
+    let (dir_tx, dir_rx) = tokio::sync::oneshot::channel::<()>();
+    let dir_tx_cell = Arc::new(Mutex::new(Some(dir_tx)));
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let tx_cell = Arc::new(Mutex::new(Some(tx)));
 
     let watcher = fs.watch(dir.url(""), WatchOptions::default()).unwrap();
     let ev_cb = Arc::clone(&events);
     let _unsub_ev = watcher.on_event(move |ev| {
+        if ev.kind == WatchEventKind::CreateDir
+            && ev
+                .url
+                .as_str()
+                .trim_end_matches('/')
+                .ends_with("/ephemeral_dir")
+            && let Some(tx) = dir_tx_cell.lock().unwrap().take()
+        {
+            let _ = tx.send(());
+        }
         ev_cb.lock().unwrap().push(ev);
     });
     let ch_cb = Arc::clone(&changes);
@@ -460,7 +474,6 @@ async fn local_watch_filters_directory_modify_and_excludes_dirs_from_on_change()
     });
 
     wait_for_ready(&watcher).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
 
     // Create and remove a new empty directory, and touch metadata on existing subdir
     let transient_dir = dir.path().join("ephemeral_dir");
@@ -470,7 +483,10 @@ async fn local_watch_filters_directory_modify_and_excludes_dirs_from_on_change()
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    tokio::time::timeout(Duration::from_secs(3), dir_rx)
+        .await
+        .expect("timed out waiting for ephemeral_dir CreateDir event")
+        .expect("ephemeral_dir ready channel");
     std::fs::remove_dir(&transient_dir).unwrap();
 
     // Write a marker file so we know the watcher has processed all prior events
@@ -599,10 +615,10 @@ async fn local_watch_dispose_during_background_scan_emits_zero_events_and_drains
         },
     ));
 
-    let events = Arc::new(Mutex::new(Vec::<WatchEvent>::new()));
-    let ev_cb = Arc::clone(&events);
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<WatchEvent>();
+    let _keep_tx = ev_tx.clone();
     let _unsub = watcher.on_event(move |ev| {
-        ev_cb.lock().unwrap().push(ev);
+        let _ = ev_tx.send(ev);
     });
 
     let dispose = watch_path(Arc::clone(&watcher), canonical_root.clone()).unwrap();
@@ -610,11 +626,9 @@ async fn local_watch_dispose_during_background_scan_emits_zero_events_and_drains
     dispose();
 
     std::fs::write(canonical_root.join("after_dispose.txt"), "ignored").unwrap();
-    tokio::time::sleep(Duration::from_millis(220)).await;
-
+    let leaked = tokio::time::timeout(Duration::from_millis(220), ev_rx.recv()).await;
     assert!(
-        events.lock().unwrap().is_empty(),
-        "expected zero events after disposal, got {:?}",
-        events.lock().unwrap()
+        leaked.is_err(),
+        "expected zero events after disposal, got {leaked:?}"
     );
 }
