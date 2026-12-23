@@ -847,3 +847,12 @@ mod lru_cache {
     assert!(cache.slab_len() <= CAP);
   }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn now_epoch_ms_returns_positive_timestamp_on_native() {
+  let t1 = cordis_core::now_epoch_ms();
+  let t2 = cordis_core::now_epoch_ms();
+  assert!(t1 > 1_700_000_000_000, "expected post-2023 epoch ms timestamp, got {t1}");
+  assert!(t2 >= t1);
+}

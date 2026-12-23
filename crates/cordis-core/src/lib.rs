@@ -206,6 +206,18 @@ pub fn hex_nibble(b: u8) -> Option<u8> {
   }
 }
 
+#[inline]
+pub fn now_epoch_ms() -> u64 {
+  #[cfg(target_arch = "wasm32")]
+  {
+    0
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+  }
+}
+
 pub use effect::sleep_ms;
 
 pub mod lock {
