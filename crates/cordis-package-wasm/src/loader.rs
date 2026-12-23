@@ -42,6 +42,7 @@ static NEXT_DISK_CACHE_PROBE_ID: AtomicU64 = AtomicU64::new(1);
 pub struct CompiledWasmPlugin {
   name: String,
   digest: Blake3Hash,
+  sha256: [u8; 32],
   signer_key_id: Option<Blake3Hash>,
   verified_custom_manifest: Option<Blake3Hash>,
   plugin_pre: Arc<PluginPre>,
@@ -57,6 +58,9 @@ impl CompiledWasmPlugin {
   }
   pub fn digest(&self) -> Blake3Hash {
     self.digest
+  }
+  pub fn sha256(&self) -> [u8; 32] {
+    self.sha256
   }
   pub fn signer_key_id(&self) -> Option<Blake3Hash> {
     self.signer_key_id
@@ -444,7 +448,7 @@ fn verified_custom_manifest_hash(digest: Blake3Hash, m: &WasmPluginManifest, sig
 }
 
 fn verify_manifest_integrity_with_known_digest(
-  manifest: &WasmPluginManifest, wasm_bytes: &[u8], digest: Blake3Hash, sig_verifier: Option<&WasmSignatureVerifier>, trust_store: &WasmTrustStore, ledger: &Mutex<IntegrityLedger>,
+  manifest: &WasmPluginManifest, wasm_bytes: &[u8], digest: Blake3Hash, sha256: [u8; 32], sig_verifier: Option<&WasmSignatureVerifier>, trust_store: &WasmTrustStore, ledger: &Mutex<IntegrityLedger>,
 ) -> Result<VerifiedWasmArtifact, WasmHostError> {
   manifest.validate()?;
   let reject = || record_wasm_ledger_event(ledger, "wasm.rejected", &manifest.name, digest, None);
@@ -457,12 +461,11 @@ fn verify_manifest_integrity_with_known_digest(
   }
   if let Some(ref hex) = manifest.expected_sha256 {
     let expected = parse_sha256_hex(hex)?;
-    let actual = sha256_bytes(wasm_bytes);
-    if !constant_time_eq_32(&actual, &expected) {
+    if !constant_time_eq_32(&sha256, &expected) {
       reject();
       return Err(WasmHostError::IntegrityMismatch {
         plugin_name: manifest.name.clone(),
-        reason: format!("sha256 mismatch: expected {}, got {}", format_sha256_hex(&expected), format_sha256_hex(&actual)),
+        reason: format!("sha256 mismatch: expected {}, got {}", format_sha256_hex(&expected), format_sha256_hex(&sha256)),
       });
     }
   }
@@ -915,6 +918,11 @@ impl InstanceFactory {
         schema.validate_config_value(&self.plugin_name, Some(&val))?;
       } else if let Ok(entries) = decode_postcard::<Vec<WasmConfigEntry>>(&self.config_bytes) {
         schema.validate_config_entries(&self.plugin_name, &entries)?;
+      } else {
+        return Err(
+          WasmHostError::InvalidManifest(format!("wasm plugin `{}`: config payload could not be decoded as ConfigValue or Vec<WasmConfigEntry> for config_schema validation", self.plugin_name))
+            .with_context(WasmErrorContext::new(&*self.plugin_name, WasmLifecycleStage::Init)),
+        );
       }
     }
     let state = WasmStoreState::new_with_capabilities(
@@ -996,6 +1004,7 @@ fn handle_pooled_delivery_result(plugin_name: &str, alive: bool, obs: &Option<Wa
 struct PreparedWasmMeta {
   name: String,
   digest: Blake3Hash,
+  sha256: [u8; 32],
   signer: Option<Blake3Hash>,
   verified_custom_manifest: Option<Blake3Hash>,
 }
@@ -1305,8 +1314,10 @@ impl WasmPluginLoader {
     self.engine.increment_epoch();
   }
 
-  fn build_compiled(name: String, digest: Blake3Hash, signer_key_id: Option<Blake3Hash>, verified_custom_manifest: Option<Blake3Hash>, plugin_pre: Arc<PluginPre>) -> CompiledWasmPlugin {
-    CompiledWasmPlugin { name, digest, signer_key_id, verified_custom_manifest, plugin_pre }
+  fn build_compiled(
+    name: String, digest: Blake3Hash, sha256: [u8; 32], signer_key_id: Option<Blake3Hash>, verified_custom_manifest: Option<Blake3Hash>, plugin_pre: Arc<PluginPre>,
+  ) -> CompiledWasmPlugin {
+    CompiledWasmPlugin { name, digest, sha256, signer_key_id, verified_custom_manifest, plugin_pre }
   }
 
   fn resolve_confined_path_sync(&self, path: &Path, is_sig: bool) -> Result<PathBuf, WasmHostError> {
@@ -1377,26 +1388,29 @@ impl WasmPluginLoader {
       self.record_ledger_event("wasm.rejected", &name, digest, None);
       return Err(WasmHostError::UnsignedPluginRejected { plugin_name: name });
     }
-    Ok(PreparedWasmMeta { name, digest, signer: None, verified_custom_manifest: None })
+    let sha256 = sha256_bytes(bytes);
+    Ok(PreparedWasmMeta { name, digest, sha256, signer: None, verified_custom_manifest: None })
   }
 
   fn prepare_signed_bytes(&self, name: String, bytes: &[u8], env: &WasmSignatureEnvelope) -> Result<PreparedWasmMeta, WasmHostError> {
     self.check_wasm_bytes_len(&name, bytes)?;
     let digest = blake3_hash(bytes);
     let v = self.verify_envelope_sync(&name, digest, env)?;
-    Ok(PreparedWasmMeta { name, digest: v.digest, signer: v.signer_key_id, verified_custom_manifest: None })
+    let sha256 = sha256_bytes(bytes);
+    Ok(PreparedWasmMeta { name, digest: v.digest, sha256, signer: v.signer_key_id, verified_custom_manifest: None })
   }
 
   fn prepare_manifest_bytes_core(&self, m: &WasmPluginManifest, bytes: &[u8]) -> Result<PreparedWasmMeta, WasmHostError> {
     let name = resolve_manifest_plugin_name(m, None);
     self.check_wasm_bytes_len(&name, bytes)?;
-    let v = verify_manifest_integrity_with_known_digest(m, bytes, blake3_hash(bytes), self.signature_verifier.as_ref(), self.trust_store.as_ref(), self.ledger.as_ref())?;
+    let sha256 = sha256_bytes(bytes);
+    let v = verify_manifest_integrity_with_known_digest(m, bytes, blake3_hash(bytes), sha256, self.signature_verifier.as_ref(), self.trust_store.as_ref(), self.ledger.as_ref())?;
     if self.trust_policy == WasmTrustPolicy::Strict && m.signature.is_none() {
       self.record_ledger_event("wasm.rejected", &name, v.digest, None);
       return Err(WasmHostError::UnsignedPluginRejected { plugin_name: name });
     }
     let verified_custom_manifest = self.signature_verifier.as_ref().and(m.signature.as_ref()).map(|sig| verified_custom_manifest_hash(v.digest, m, sig));
-    Ok(PreparedWasmMeta { name, digest: v.digest, signer: v.signer_key_id, verified_custom_manifest })
+    Ok(PreparedWasmMeta { name, digest: v.digest, sha256, signer: v.signer_key_id, verified_custom_manifest })
   }
 
   fn prepare_file(&self, path: &Path) -> Result<PreparedWasmModule, WasmHostError> {
@@ -1410,7 +1424,8 @@ impl WasmPluginLoader {
     } else {
       None
     };
-    Ok(PreparedWasmModule { bytes, meta: PreparedWasmMeta { name, digest, signer, verified_custom_manifest: None } })
+    let sha256 = sha256_bytes(&bytes);
+    Ok(PreparedWasmModule { bytes, meta: PreparedWasmMeta { name, digest, sha256, signer, verified_custom_manifest: None } })
   }
 
   fn prepare_file_with_manifest(&self, path: &Path, m: &WasmPluginManifest, skip_if_digest: Option<Blake3Hash>) -> Result<Option<PreparedWasmModule>, WasmHostError> {
@@ -1418,7 +1433,8 @@ impl WasmPluginLoader {
     let bytes = read_regular_file_bounded_io(&path, self.limits.max_wasm_module_bytes)?;
     validate_wasm_component_header(Some(&path), &bytes)?;
     let digest = blake3_hash(&bytes);
-    let v = verify_manifest_integrity_with_known_digest(m, &bytes, digest, self.signature_verifier.as_ref(), self.trust_store.as_ref(), self.ledger.as_ref())?;
+    let sha256 = sha256_bytes(&bytes);
+    let v = verify_manifest_integrity_with_known_digest(m, &bytes, digest, sha256, self.signature_verifier.as_ref(), self.trust_store.as_ref(), self.ledger.as_ref())?;
     let name = resolve_manifest_plugin_name(m, Some(&path));
     let signer = if self.trust_policy == WasmTrustPolicy::Strict && m.signature.is_none() {
       if m.has_policy_overrides() {
@@ -1434,14 +1450,14 @@ impl WasmPluginLoader {
       return Ok(None);
     }
     let verified_custom_manifest = self.signature_verifier.as_ref().and(m.signature.as_ref()).map(|sig| verified_custom_manifest_hash(v.digest, m, sig));
-    Ok(Some(PreparedWasmModule { bytes, meta: PreparedWasmMeta { name, digest: v.digest, signer, verified_custom_manifest } }))
+    Ok(Some(PreparedWasmModule { bytes, meta: PreparedWasmMeta { name, digest: v.digest, sha256, signer, verified_custom_manifest } }))
   }
 
   async fn compile_verified_bytes_async_inner(&self, prepared: PreparedWasmModule) -> Result<CompiledWasmPlugin, WasmHostError> {
-    let PreparedWasmModule { bytes, meta: PreparedWasmMeta { name, digest, signer, verified_custom_manifest } } = prepared;
+    let PreparedWasmModule { bytes, meta: PreparedWasmMeta { name, digest, sha256, signer, verified_custom_manifest } } = prepared;
     self.check_wasm_bytes_len(&name, &bytes)?;
     if let Some(c) = self.lock_cache().get(&digest) {
-      return Ok(Self::build_compiled(name, digest, signer, verified_custom_manifest, c));
+      return Ok(Self::build_compiled(name, digest, sha256, signer, verified_custom_manifest, c));
     }
     let ctx = || WasmErrorContext::new(&name, WasmLifecycleStage::Compile);
     validate_wasm_component_header(None, &bytes).map_err(|e| e.with_context(ctx()))?;
@@ -1452,7 +1468,7 @@ impl WasmPluginLoader {
         if let Some(ex) = map.get(&digest) {
           waiter_rx = Some(ex.subscribe());
         } else if let Some(c) = self.lock_cache().get(&digest) {
-          return Ok(Self::build_compiled(name, digest, signer, verified_custom_manifest, c));
+          return Ok(Self::build_compiled(name, digest, sha256, signer, verified_custom_manifest, c));
         } else {
           let (tx, _rx) = watch::channel(None);
           map.insert(digest, tx.clone());
@@ -1462,7 +1478,7 @@ impl WasmPluginLoader {
       if let Some(mut rx) = waiter_rx {
         match rx.wait_for(|v| v.is_some()).await {
           Ok(g) => match g.as_ref().expect("watch value present") {
-            Ok(c) => return Ok(Self::build_compiled(name, digest, signer, verified_custom_manifest, Arc::clone(c))),
+            Ok(c) => return Ok(Self::build_compiled(name, digest, sha256, signer, verified_custom_manifest, Arc::clone(c))),
             Err(m) => return Err(WasmHostError::InvalidArtifact { message: m.clone() }.with_context(ctx())),
           },
           Err(_) => continue,
@@ -1488,7 +1504,7 @@ impl WasmPluginLoader {
           rm();
           guard.active = false;
           let _ = tx.send(Some(Ok(Arc::clone(&c))));
-          return Ok(Self::build_compiled(name, digest, signer, verified_custom_manifest, c));
+          return Ok(Self::build_compiled(name, digest, sha256, signer, verified_custom_manifest, c));
         }
         Err(err) => {
           let msg = err.to_string();
@@ -1579,6 +1595,14 @@ impl WasmPluginLoader {
       if digest != expected {
         self.record_ledger_event("wasm.rejected", &plugin_name, digest, None);
         return Err(WasmHostError::DigestMismatch { expected, actual: digest });
+      }
+    }
+    if let Some(ref hex) = m.expected_sha256 {
+      let expected = parse_sha256_hex(hex)?;
+      let actual = compiled.sha256();
+      if !constant_time_eq_32(&actual, &expected) {
+        self.record_ledger_event("wasm.rejected", &plugin_name, digest, None);
+        return Err(WasmHostError::IntegrityMismatch { plugin_name, reason: format!("sha256 mismatch: expected {}, got {}", format_sha256_hex(&expected), format_sha256_hex(&actual)) });
       }
     }
     if let Some(ref sig) = m.signature {
