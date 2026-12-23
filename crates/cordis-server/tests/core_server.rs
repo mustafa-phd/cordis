@@ -438,7 +438,7 @@ async fn per_route_timeout_ms_overrides_server_default_and_middleware() {
       |p, next| {
         Box::pin(async move {
           if p.req.header("x-slow-mw").is_some() {
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            futures_util::future::pending::<()>().await;
           }
           next().await
         })
@@ -449,14 +449,14 @@ async fn per_route_timeout_ms_overrides_server_default_and_middleware() {
 
   let server = Server::start(&ctx, ServerConfig { port: 0, request_timeout_ms: 40, error_format: ErrorFormat::ProblemDetails, ..ServerConfig::default() }).await.unwrap();
 
-  // Default inherits server 40ms -> times out on 80ms sleep
+  // Default inherits server 40ms -> times out on pending future
   server
     .get(
       &ctx,
       "/default-slow",
       Arc::new(|_, _, _| {
         Box::pin(async {
-          tokio::time::sleep(Duration::from_millis(80)).await;
+          futures_util::future::pending::<()>().await;
           Ok(Some(HttpResponseData::text(200, "late")))
         })
       }),
@@ -464,14 +464,14 @@ async fn per_route_timeout_ms_overrides_server_default_and_middleware() {
     )
     .unwrap();
 
-  // Tightened 15ms timeout -> times out on 35ms sleep (below 40ms global)
+  // Tightened 15ms timeout -> times out on pending future
   server
     .get(
       &ctx,
       "/tight",
       Arc::new(|_, _, _| {
         Box::pin(async {
-          tokio::time::sleep(Duration::from_millis(35)).await;
+          futures_util::future::pending::<()>().await;
           Ok(Some(HttpResponseData::text(200, "late")))
         })
       }),
@@ -712,6 +712,133 @@ async fn server_intercept_concatenates_nested_prefixes_and_populates_descriptor(
 
   let unprefixed = send(&server, TestRequest::get("/items/42")).await;
   assert_eq!(unprefixed.status, 404);
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn sse_retry_comment_and_keepalive_heartbeats() {
+  use cordis_server::sse::{SseEvent, SseKeepAlive};
+  use futures_util::stream;
+  use std::time::Duration;
+
+  // Wire encoding for retry and comment
+  let frame = SseEvent::new().comment("welcome").unwrap().retry(Duration::from_millis(2500)).event("update").unwrap().id("7").unwrap().data("hello").into_bytes();
+  assert_eq!(&frame[..], b":welcome\nretry: 2500\nevent: update\nid: 7\ndata: hello\n\n");
+
+  // Reject \r and \n in SseEvent::comment and SseKeepAlive::text
+  assert!(SseEvent::new().comment("bad\ncomment").is_err());
+  assert!(SseEvent::new().comment("bad\rcomment").is_err());
+  assert!(SseKeepAlive::new().text("bad\nping").is_err());
+  assert!(SseKeepAlive::new().text("bad\rping").is_err());
+
+  let ctx = Context::new();
+  let server = Server::start(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).await.unwrap();
+
+  // Round-trip SSE with retry + comment parsed via cordis-http
+  server
+    .get(
+      &ctx,
+      "/sse-basic",
+      Arc::new(|_, res, _| {
+        Box::pin(async move {
+          let ev = SseEvent::new().comment("ignored-comment")?.retry(Duration::from_millis(3000)).event("tick")?.id("1")?.data("payload");
+          res.sse(stream::iter([Ok::<_, ServerError>(ev)]));
+          Ok(None)
+        })
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+
+  // Keep-alive idle heartbeat emission + clean stream termination
+  server
+    .get(
+      &ctx,
+      "/sse-ka",
+      Arc::new(|_, res, _| {
+        Box::pin(async move {
+          let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<SseEvent, ServerError>>(4);
+          tokio::spawn(async move {
+            let _ = tx.send(Ok(SseEvent::new().data("first"))).await;
+            tokio::time::sleep(Duration::from_millis(75)).await;
+            let _ = tx.send(Ok(SseEvent::new().data("second"))).await;
+          });
+          let ka = SseKeepAlive::new().interval(Duration::from_millis(25)).text("hb")?;
+          res.sse_with_keepalive(stream::poll_fn(move |cx| rx.poll_recv(cx)), ka);
+          Ok(None)
+        })
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+
+  // Timer reset on real events: events every 20ms with 60ms keep-alive emit zero heartbeats
+  server
+    .get(
+      &ctx,
+      "/sse-reset",
+      Arc::new(|_, res, _| {
+        Box::pin(async move {
+          let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<SseEvent, ServerError>>(4);
+          tokio::spawn(async move {
+            for i in 0..3 {
+              tokio::time::sleep(Duration::from_millis(20)).await;
+              let _ = tx.send(Ok(SseEvent::new().data(format!("e{i}")))).await;
+            }
+          });
+          let ka = SseKeepAlive::new().interval(Duration::from_millis(60)).text("should-not-fire")?;
+          res.sse_with_keepalive(stream::poll_fn(move |cx| rx.poll_recv(cx)), ka);
+          Ok(None)
+        })
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+
+  // Duration::ZERO delegates safely to Response::sse without panicking
+  server
+    .get(
+      &ctx,
+      "/sse-zero",
+      Arc::new(|_, res, _| {
+        Box::pin(async move {
+          let ka = SseKeepAlive::new().interval(Duration::ZERO).event(SseEvent::new().data("unused"));
+          res.sse_with_keepalive(stream::iter([Ok::<_, ServerError>(SseEvent::new().data("zero-ok"))]), ka);
+          Ok(None)
+        })
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+
+  // Verify live SSE response headers and wire format (retry, event, id, data, comment)
+  let http = cordis_http::Http::register(&ctx, Default::default()).unwrap();
+  let basic = http.get(format!("{}/sse-basic", server.public_url())).send().await.unwrap();
+  assert_eq!(basic.status, 200);
+  assert_eq!(basic.headers.get("content-type"), Some("text/event-stream"));
+  assert_eq!(basic.headers.get("cache-control"), Some("no-cache"));
+  let basic_text = basic.text().await.unwrap();
+  assert_eq!(basic_text, ":ignored-comment\nretry: 3000\nevent: tick\nid: 1\ndata: payload\n\n");
+
+  // Verify idle heartbeat frames appear between first and second events and stream terminates cleanly
+  let ka_resp = send(&server, TestRequest::get("/sse-ka")).await;
+  assert_eq!(ka_resp.status, 200);
+  let ka_text = ka_resp.text();
+  assert!(ka_text.contains("data: first\n\n"), "missing first event: {ka_text:?}");
+  assert!(ka_text.contains(":hb\n\n"), "missing keep-alive heartbeat: {ka_text:?}");
+  assert!(ka_text.contains("data: second\n\n"), "missing second event: {ka_text:?}");
+
+  // Verify real events reset the keep-alive timer
+  let reset_resp = send(&server, TestRequest::get("/sse-reset")).await;
+  assert_eq!(reset_resp.status, 200);
+  let reset_text = reset_resp.text();
+  assert_eq!(reset_text, "data: e0\n\ndata: e1\n\ndata: e2\n\n");
+
+  // Verify Duration::ZERO works cleanly
+  let zero_resp = send(&server, TestRequest::get("/sse-zero")).await;
+  assert_eq!(zero_resp.status, 200);
+  assert_eq!(zero_resp.text(), "data: zero-ok\n\n");
 
   ctx.fiber().dispose().await.unwrap();
 }

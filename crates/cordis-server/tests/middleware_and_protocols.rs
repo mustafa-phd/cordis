@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod common;
-use common::{TestRequest, send, start_server};
+use common::{TempDirGuard, TestRequest, send, start_server};
 
 use std::sync::Arc;
 
@@ -143,8 +143,8 @@ async fn rate_limit_enforces_quota_and_headers() {
 async fn static_files_etag_range_precompressed_spa_and_security() {
   use cordis_server::static_files::{self, DotfilesPolicy, StaticConfig};
 
-  let dir = std::env::temp_dir().join(format!("cordis-static-test-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-  std::fs::create_dir_all(&dir).unwrap();
+  let tmp = TempDirGuard::new("cordis-static-test");
+  let dir = tmp.path();
   std::fs::write(dir.join("index.html"), b"<h1>home</h1>").unwrap();
   std::fs::write(dir.join("hello.txt"), b"0123456789").unwrap();
   std::fs::write(dir.join("hello.txt.gz"), b"fake-gz").unwrap();
@@ -201,7 +201,6 @@ async fn static_files_etag_range_precompressed_spa_and_security() {
   assert_eq!(trav.status, 400);
 
   ctx.fiber().dispose().await.unwrap();
-  let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(feature = "static-files")]
@@ -213,7 +212,8 @@ async fn static_files_confinement_hardening_and_directory_redirect() {
   use futures_util::future::BoxFuture;
   use url::Url;
 
-  let base = std::env::temp_dir().join(format!("cordis-static-hardening-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+  let tmp = TempDirGuard::new("cordis-static-hardening");
+  let base = tmp.path();
   let root = base.join("root");
   let docs = root.join("docs");
   let outside = base.join("outside.txt");
@@ -346,7 +346,266 @@ async fn static_files_confinement_hardening_and_directory_redirect() {
 
   ctx_fc.fiber().dispose().await.unwrap();
   ctx.fiber().dispose().await.unwrap();
-  let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "static-files")]
+#[tokio::test]
+async fn static_files_head_finalizes_without_opening_stream_or_triggering_fallback() {
+  use cordis_fs::{Capabilities, FsProvider, FsResult, ReadOptions, ReadResult, RealpathResult, ResolveAndStatResult, Stats, SupportedOps};
+  use cordis_server::static_files::{self, StaticConfig};
+  use futures_util::future::BoxFuture;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  use url::Url;
+
+  struct CountingReadFs {
+    inner: cordis_fs::LocalFs,
+    reads: Arc<AtomicUsize>,
+  }
+  impl FsProvider for CountingReadFs {
+    fn capabilities(&self) -> Capabilities {
+      self.inner.capabilities()
+    }
+    fn supported_ops(&self) -> SupportedOps {
+      self.inner.supported_ops()
+    }
+    fn read(&self, url: Url, o: ReadOptions) -> BoxFuture<'_, FsResult<ReadResult>> {
+      self.reads.fetch_add(1, Ordering::SeqCst);
+      self.inner.read(url, o)
+    }
+    fn stat(&self, url: Url, f: bool) -> BoxFuture<'_, FsResult<Stats>> {
+      self.inner.stat(url, f)
+    }
+    fn realpath(&self, url: Url) -> BoxFuture<'_, FsResult<RealpathResult>> {
+      self.inner.realpath(url)
+    }
+    fn resolve_and_stat(&self, url: Url, f: bool) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
+      self.inner.resolve_and_stat(url, f)
+    }
+  }
+
+  let tmp = TempDirGuard::new("cordis-static-head");
+  let dir = tmp.path();
+  std::fs::write(dir.join("hello.txt"), b"0123456789").unwrap();
+  std::fs::write(dir.join("hello.txt.gz"), b"fake-gz").unwrap();
+
+  let reads = Arc::new(AtomicUsize::new(0));
+  let ctx = Context::new();
+  let fs = cordis_fs::Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(CountingReadFs { inner: cordis_fs::LocalFs::new(), reads: Arc::clone(&reads) })).unwrap();
+  ctx.provide(Arc::new(fs)).unwrap();
+  let server = start_server(&ctx, ServerConfig { compression: cordis_server::CompressionConfig::disabled(), ..ServerConfig::default() }).await;
+  static_files::register(&ctx, StaticConfig { root: dir.to_string_lossy().into_owned(), precompressed: true, fallthrough: true, ..StaticConfig::default() }).unwrap();
+  let fb = server.fallback(&ctx, Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "FALLBACK_CANARY"))) }))).unwrap();
+
+  // HEAD 200: accurate metadata, empty body, no stream opened, no fallback triggered
+  let h200 = send(&server, TestRequest::new("HEAD", "/hello.txt")).await;
+  assert_eq!(h200.status, 200);
+  assert_eq!(h200.headers().get("content-length").as_deref(), Some("10"));
+  assert!(h200.headers().get("etag").is_some());
+  assert!(h200.headers().get("content-type").is_some_and(|ct| ct.starts_with("text/plain")));
+  assert!(h200.body.is_empty());
+  assert_eq!(reads.load(Ordering::SeqCst), 0);
+
+  // HEAD 206: byte range metadata, empty body, no stream opened
+  let h206 = send(&server, TestRequest::new("HEAD", "/hello.txt").header("range", "bytes=2-5")).await;
+  assert_eq!(h206.status, 206);
+  assert_eq!(h206.headers().get("content-range").as_deref(), Some("bytes 2-5/10"));
+  assert_eq!(h206.headers().get("content-length").as_deref(), Some("4"));
+  assert!(h206.body.is_empty());
+  assert_eq!(reads.load(Ordering::SeqCst), 0);
+
+  // HEAD 304: If-None-Match
+  let etag = h200.headers().get("etag").unwrap();
+  let h304 = send(&server, TestRequest::new("HEAD", "/hello.txt").header("if-none-match", etag)).await;
+  assert_eq!(h304.status, 304);
+  assert!(h304.body.is_empty());
+  assert_eq!(reads.load(Ordering::SeqCst), 0);
+
+  // HEAD precompressed negotiation
+  let hgz = send(&server, TestRequest::new("HEAD", "/hello.txt").header("accept-encoding", "gzip")).await;
+  assert_eq!(hgz.status, 200);
+  assert_eq!(hgz.headers().get("content-encoding").as_deref(), Some("gzip"));
+  assert_eq!(hgz.headers().get("content-length").as_deref(), Some("7"));
+  assert!(hgz.body.is_empty());
+  assert_eq!(reads.load(Ordering::SeqCst), 0);
+
+  // HEAD 404 on missing file when no fallback catches it
+  fb.dispose();
+  let h404 = send(&server, TestRequest::new("HEAD", "/missing.txt")).await;
+  assert_eq!(h404.status, 404);
+  assert!(h404.body.is_empty());
+  assert_eq!(reads.load(Ordering::SeqCst), 0);
+
+  // Sanity check: GET does open the file stream
+  let g200 = send(&server, TestRequest::get("/hello.txt")).await;
+  assert_eq!(g200.status, 200);
+  assert_eq!(g200.body, b"0123456789");
+  assert!(reads.load(Ordering::SeqCst) > 0);
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[cfg(feature = "acl")]
+#[tokio::test]
+async fn acl_blocks_disallowed_hosts_on_fallbacks_and_health_routes_and_route_check_applies_to_fallbacks() {
+  use cordis_server::acl::{self, AclConfig, AllowedHosts};
+  use cordis_server::{RoutePatternDescriptor, ServerRouteCheckEvent};
+
+  let ctx = Context::new();
+  let server = start_server(&ctx, ServerConfig::default()).await;
+  acl::register(&ctx, AclConfig { allowed_hosts: Some(AllowedHosts::List(vec!["app.example".into()])), deny_hosts: vec![] }).unwrap();
+  server.get(&ctx, "/explicit", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "explicit-ok"))) })), RouteOptions::new()).unwrap();
+  server.get(&ctx, "/healthz", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "health-ok"))) })), RouteOptions::new()).unwrap();
+  server.get(&ctx, "/readyz", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "internal-db-canary"))) })), RouteOptions::new()).unwrap();
+  server.prefix_fallback(&ctx, "/api", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "API_FALLBACK_CANARY"))) })), RouteOptions::new()).unwrap();
+  server.fallback(&ctx, Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "FALLBACK_CANARY"))) }))).unwrap();
+
+  // Disallowed host must receive 404 with no Allow header across explicit routes, fallbacks, and health routes
+  for (method, path) in [("GET", "/explicit"), ("POST", "/explicit"), ("GET", "/unmatched"), ("GET", "/api/unmatched"), ("GET", "/healthz"), ("GET", "/readyz")] {
+    let resp = send(&server, TestRequest::new(method, path).header("host", "evil.example")).await;
+    assert_eq!(resp.status, 404, "{method} {path} with disallowed host must return 404");
+    assert!(resp.headers().get("allow").is_none(), "{method} {path} must not leak Allow header");
+    let body = resp.text();
+    assert!(!body.contains("FALLBACK_CANARY"));
+    assert!(!body.contains("API_FALLBACK_CANARY"));
+    assert!(!body.contains("internal-db-canary"));
+  }
+
+  // Allowed host reaches explicit routes, health routes, and fallbacks normally
+  assert_eq!(send(&server, TestRequest::get("/explicit").header("host", "app.example")).await.text(), "explicit-ok");
+  assert_eq!(send(&server, TestRequest::get("/healthz").header("host", "app.example")).await.text(), "health-ok");
+  assert_eq!(send(&server, TestRequest::get("/readyz").header("host", "app.example")).await.text(), "internal-db-canary");
+  assert_eq!(send(&server, TestRequest::get("/api/unmatched").header("host", "app.example")).await.text(), "API_FALLBACK_CANARY");
+  assert_eq!(send(&server, TestRequest::get("/unmatched").header("host", "app.example")).await.text(), "FALLBACK_CANARY");
+
+  ctx.fiber().dispose().await.unwrap();
+
+  // Custom ServerRouteCheckEvent listener skips rejected fallback candidates
+  let ctx2 = Context::new();
+  let server2 = start_server(&ctx2, ServerConfig::default()).await;
+  ctx2
+    .events()
+    .on::<ServerRouteCheckEvent, _>(
+      |p| {
+        let RoutePatternDescriptor::Pattern { ref full_pattern, .. } = p.route.pattern;
+        if p.req.header("x-skip-all").is_some() {
+          return Ok(Some(true));
+        }
+        Ok((full_pattern == "/api" && p.req.header("x-skip-api").is_some()).then_some(true))
+      },
+      Default::default(),
+    )
+    .unwrap();
+  server2.prefix_fallback(&ctx2, "/api", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "api-fb"))) })), RouteOptions::new()).unwrap();
+  server2.fallback(&ctx2, Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "root-fb"))) }))).unwrap();
+
+  let normal = send(&server2, TestRequest::get("/api/miss")).await;
+  assert_eq!(normal.status, 200);
+  assert_eq!(normal.text(), "api-fb");
+
+  let skipped_api = send(&server2, TestRequest::get("/api/miss").header("x-skip-api", "1")).await;
+  assert_eq!(skipped_api.status, 200);
+  assert_eq!(skipped_api.text(), "root-fb");
+
+  let skipped_all = send(&server2, TestRequest::get("/api/miss").header("x-skip-all", "1")).await;
+  assert_eq!(skipped_all.status, 404);
+  assert!(!skipped_all.text().contains("fb"));
+
+  ctx2.fiber().dispose().await.unwrap();
+}
+
+#[cfg(feature = "rate-limit")]
+#[tokio::test]
+async fn rate_limit_store_prunes_expired_front_keys_before_eviction() {
+  use cordis_server::rate_limit::{RateLimitConfig, RateLimitStore};
+  use std::time::Duration;
+
+  // 64 max_keys across 16 shards -> capacity 4 per shard
+  let store = RateLimitStore::new(&RateLimitConfig { max: 1, window_ms: 40, max_keys: 64, ..RateLimitConfig::default() });
+
+  // Fill every shard with keys expiring at t=40ms
+  for i in 0..128 {
+    assert!(store.check(&format!("old-{i}")).allowed);
+  }
+
+  // At t=25ms, insert an active client that exhausts its quota (expires at t=65ms)
+  tokio::time::sleep(Duration::from_millis(25)).await;
+  assert!(store.check("active-client").allowed);
+  assert!(!store.check("active-client").allowed);
+
+  // At t=50ms, all old-* entries are expired while active-client is still active
+  tokio::time::sleep(Duration::from_millis(25)).await;
+  for i in 0..16 {
+    assert!(store.check(&format!("new-{i}")).allowed);
+  }
+
+  // Expired front entries were pruned instead of evicting active-client
+  assert!(!store.check("active-client").allowed);
+
+  // After active-client's own window expires, it is allowed again
+  tokio::time::sleep(Duration::from_millis(30)).await;
+  assert!(store.check("active-client").allowed);
+}
+
+#[cfg(all(feature = "acl", feature = "cors", feature = "forwarded"))]
+#[tokio::test]
+async fn tagged_serde_roundtrips_json_and_postcard_for_acl_cors_and_trust_proxy() {
+  use cordis_server::acl::{AclConfig, AllowedHosts};
+  use cordis_server::cors::{self, CorsConfig, OriginPolicy};
+  use cordis_server::forwarded::TrustProxyConfig;
+
+  fn assert_roundtrip<T>(val: &T)
+  where
+    T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+  {
+    let json = serde_json::to_string(val).unwrap();
+    let from_json: T = serde_json::from_str(&json).unwrap();
+    assert_eq!(&from_json, val, "JSON round-trip mismatch for {json}");
+
+    let bin = postcard::to_allocvec(val).unwrap();
+    let from_bin: T = postcard::from_bytes(&bin).unwrap();
+    assert_eq!(&from_bin, val, "postcard round-trip mismatch");
+  }
+
+  // AllowedHosts inside AclConfig: None vs Some(Any) vs Some(List)
+  let acl_none = AclConfig { allowed_hosts: None, deny_hosts: vec![] };
+  let acl_any = AclConfig { allowed_hosts: Some(AllowedHosts::Any), deny_hosts: vec!["bad.example".into()] };
+  let acl_list = AclConfig { allowed_hosts: Some(AllowedHosts::List(vec!["app.example".into(), "*.svc.example".into()])), deny_hosts: vec![] };
+  assert_roundtrip(&acl_none);
+  assert_roundtrip(&acl_any);
+  assert_roundtrip(&acl_list);
+  assert_ne!(serde_json::to_string(&acl_none.allowed_hosts).unwrap(), serde_json::to_string(&acl_any.allowed_hosts).unwrap());
+
+  // OriginPolicy variants
+  for origin in [OriginPolicy::Any, OriginPolicy::Reflect, OriginPolicy::Exact("https://app.example".into()), OriginPolicy::List(vec!["https://a.example".into(), "https://b.example".into()])] {
+    assert_roundtrip(&origin);
+  }
+
+  // TrustProxyConfig variants
+  for tp in [TrustProxyConfig::None, TrustProxyConfig::All(true), TrustProxyConfig::All(false), TrustProxyConfig::Hops(2), TrustProxyConfig::Ranges(vec!["loopback".into(), "10.0.0.0/8".into()])] {
+    assert_roundtrip(&tp);
+  }
+
+  // Round-tripped CorsConfig with OriginPolicy::Reflect + credentials: true registers and reflects origins
+  let cors_cfg = CorsConfig { origin: OriginPolicy::Reflect, credentials: true, ..CorsConfig::default() };
+  let cors_json = serde_json::to_string(&cors_cfg).unwrap();
+  let cors_from_json: CorsConfig = serde_json::from_str(&cors_json).unwrap();
+  assert_eq!(cors_from_json, cors_cfg);
+  let cors_bin = postcard::to_allocvec(&cors_cfg).unwrap();
+  let cors_from_bin: CorsConfig = postcard::from_bytes(&cors_bin).unwrap();
+  assert_eq!(cors_from_bin, cors_cfg);
+
+  let ctx = Context::new();
+  let server = start_server(&ctx, ServerConfig::default()).await;
+  cors::register(&ctx, cors_from_bin).unwrap();
+  server.get(&ctx, "/reflect", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })), RouteOptions::new()).unwrap();
+
+  let resp = send(&server, TestRequest::get("/reflect").header("origin", "https://browser.example")).await;
+  assert_eq!(resp.status, 200);
+  assert_eq!(resp.headers().get("access-control-allow-origin").as_deref(), Some("https://browser.example"));
+  assert_eq!(resp.headers().get("access-control-allow-credentials").as_deref(), Some("true"));
+
+  ctx.fiber().dispose().await.unwrap();
 }
 
 #[test]
