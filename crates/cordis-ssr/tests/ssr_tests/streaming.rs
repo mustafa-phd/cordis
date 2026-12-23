@@ -1079,3 +1079,112 @@ async fn streaming_security_attrs_template_breakouts_foreign_split_nodes_and_lin
   assert!(start.elapsed() < Duration::from_secs(2), "deferred suspense slot took {:?} on 96KB+ unclosed tag openers", start.elapsed());
   assert_eq!(chunk, wrap(&expected_inner));
 }
+
+#[tokio::test]
+async fn single_pass_suspense_in_head_body_head_and_ooo_wave_dedupe() {
+  // 1. out_of_order_stream seeds emit-once set from both in-place <head> and shell body Html::Head
+  let (open_w1, wait_w1) = make_gate();
+  let ooo_doc = document(
+    "en",
+    h("head").children([
+      h("title").text("Init"),
+      h("link").attr("rel", "stylesheet").attr("href", "/head.css"),
+      h("link").attr("rel", "modulepreload").attr("href", "/head.js"),
+      h("link").attr("rel", "preload").attr("as", "font").attr("href", "/font.woff2"),
+    ]),
+    h("body")
+      .child(Html::Head(vec![h("title").text("Shell Hoisted"), h("link").attr("rel", "stylesheet").attr("href", "/shell-hoisted.css")]))
+      .child(suspense("fb-0", async {
+        fragment([
+          Html::Head(vec![
+            h("title").text("Wave 0 Title"),
+            h("link").attr("rel", "stylesheet").attr("href", "/head.css"),
+            h("link").attr("rel", "stylesheet").attr("href", "/shell-hoisted.css"),
+            h("link").attr("rel", "modulepreload").attr("href", "/head.js"),
+            h("link").attr("rel", "preload").attr("as", "font").attr("href", "/font.woff2"),
+            h("link").attr("rel", "stylesheet").attr("href", "/wave0.css"),
+          ]),
+          h("p").text("w0"),
+        ])
+      }))
+      .child(suspense("fb-1", async move {
+        wait_w1.await;
+        fragment([
+          Html::Head(vec![
+            h("link").attr("rel", "stylesheet").attr("href", "/head.css"),
+            h("link").attr("rel", "stylesheet").attr("href", "/wave0.css"),
+            h("link").attr("rel", "stylesheet").attr("href", "/wave1.css"),
+          ]),
+          h("p").text("w1"),
+        ])
+      })),
+  );
+  let mut ooo = render_stream(ooo_doc);
+  let c0 = ooo.next().await.unwrap().unwrap();
+  assert!(c0.starts_with(concat!(
+    "<!doctype html><html lang=\"en\"><head>", "<title>Shell Hoisted</title>", "<link rel=\"stylesheet\" href=\"/head.css\">", "<link rel=\"modulepreload\" href=\"/head.js\">",
+    "<link rel=\"preload\" as=\"font\" href=\"/font.woff2\">", "<link rel=\"stylesheet\" href=\"/shell-hoisted.css\">", "</head><body>",
+  )));
+  let c1 = ooo.next().await.unwrap().unwrap();
+  assert!(c1.contains("<template id=\"cordis-head-0\"><title>Wave 0 Title</title><link rel=\"stylesheet\" href=\"/wave0.css\"></template>"));
+  for dup in ["/head.css", "/shell-hoisted.css", "/head.js", "/font.woff2"] {
+    assert!(!c1.contains(dup), "wave 0 must suppress already-emitted {dup}");
+  }
+  open_w1();
+  let c2 = ooo.next().await.unwrap().unwrap();
+  assert!(c2.contains("<template id=\"cordis-head-1\"><link rel=\"stylesheet\" href=\"/wave1.css\"></template>"));
+  assert!(!c2.contains("/head.css") && !c2.contains("/wave0.css"));
+  assert!(ooo.next().await.is_none());
+
+  // 2. Single-pass lazy transition with Html::Suspense inside <head> + body Html::Head override
+  let make_head_susp = || {
+    document(
+      "en",
+      h("head").children([
+        h("title").text("Init"),
+        h("meta").attr("charset", "utf-8"),
+        suspense(h("meta").attr("name", "s").attr("content", "loading"), async { h("meta").attr("name", "s").attr("content", "ready") }),
+        h("meta").attr("name", "after").attr("content", "1"),
+      ]),
+      h("body").child(Html::Head(vec![h("title").text("Overridden"), h("meta").attr("name", "extra").attr("content", "2")])).child(h("main").text("ok")),
+    )
+  };
+  let expected_head_susp = concat!(
+    "<!doctype html><html lang=\"en\"><head>", "<title>Overridden</title><meta charset=\"utf-8\">",
+    "<meta name=\"s\" content=\"ready\"><meta name=\"after\" content=\"1\"><meta name=\"extra\" content=\"2\">", "</head><body><main>ok</main></body></html>",
+  );
+  assert_eq!(render_to_string(make_head_susp()).await, expected_head_susp);
+  let io_head = collect_stream(make_head_susp(), Some(opts(StreamingMode::InOrder, ErrorMode::Fallback, None, None))).await.concat();
+  assert_eq!(io_head, expected_head_susp);
+  assert_js_free_in_order_html(&io_head);
+
+  // 3. Nested Html::Suspense inside an element inside <head>
+  let make_nested_head_susp = || document("en", h("head").child(h("title").child(suspense("loading", async { Html::from("Async Title") }))), h("body").child(h("p").text("body")));
+  let expected_nested = "<!doctype html><html lang=\"en\"><head><title>Async Title</title></head><body><p>body</p></body></html>";
+  assert_eq!(render_to_string(make_nested_head_susp()).await, expected_nested);
+  assert_eq!(collect_stream(make_nested_head_susp(), Some(opts(StreamingMode::InOrder, ErrorMode::Fallback, None, None))).await.concat(), expected_nested);
+
+  // 4. Html::Suspense inside body Html::Head overriding in-place <title> with sync body
+  let make_hoisted_susp = || {
+    document(
+      "en",
+      h("head").child(h("title").text("Old")).child(h("meta").attr("charset", "utf-8")),
+      h("body")
+        .child(Html::Head(vec![h("title").child(suspense("loading", async { Html::from("Hoisted Async Title") })), h("meta").attr("name", "extra").attr("content", "yes")]))
+        .child(h("main").text("sync-body")),
+    )
+  };
+  let expected_hoisted =
+    "<!doctype html><html lang=\"en\"><head><title>Hoisted Async Title</title><meta charset=\"utf-8\"><meta name=\"extra\" content=\"yes\"></head><body><main>sync-body</main></body></html>";
+  assert_eq!(render_to_string(make_hoisted_susp()).await, expected_hoisted);
+  assert_eq!(collect_stream(make_hoisted_susp(), Some(opts(StreamingMode::InOrder, ErrorMode::Fallback, None, None))).await.concat(), expected_hoisted);
+
+  // Strict error inside body Html::Head suspense yields Err without flushing partial prefix
+  let make_hoisted_err =
+    || document("en", h("head").child(h("title").text("Old")), h("body").child(Html::Head(vec![try_suspense("wait", async { Err::<Html, _>("hoisted-boom") })])).child(h("p").text("ok")));
+  let strict_io = opts(StreamingMode::InOrder, ErrorMode::Strict, None, None);
+  assert_eq!(render_to_string_with_options(make_hoisted_err(), &strict_io).await.unwrap_err(), SsrError::Deferred("hoisted-boom".to_owned()));
+  let mut err_stream = render_stream_with_options(make_hoisted_err(), strict_io);
+  assert_eq!(err_stream.next().await.unwrap().unwrap_err(), SsrError::Deferred("hoisted-boom".to_owned()));
+  assert!(err_stream.next().await.is_none());
+}

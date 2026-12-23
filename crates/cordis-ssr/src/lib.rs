@@ -615,7 +615,14 @@ type SuspFut = BoxFuture<'static, Result<Html, SsrError>>;
 type PendItem = (u64, Option<Html>, SuspFut);
 type Pend = (Vec<PendItem>, u64);
 type InFlight = FuturesUnordered<BoxFuture<'static, (u64, Result<Html, SsrError>)>>;
-type HeadState = (HeadCollector, Option<usize>);
+type HeadSpan = (usize, usize);
+#[derive(Default)]
+struct HeadState {
+  hoisted: HeadCollector,
+  span: Option<HeadSpan>,
+  emitted: HashMap<HeadKey, HeadSpan>,
+  pending_ops: Vec<(Option<HeadSpan>, Vec<Seg>)>,
+}
 
 async fn await_timeout<T, F: Future<Output = Result<T, SsrError>>>(fut: F, boundary: Option<Duration>, rem: Option<Duration>, label: &str, id: u64) -> Result<T, SsrError> {
   #[cfg(not(target_arch = "wasm32"))]
@@ -677,14 +684,33 @@ enum Seg {
   HeadTag(&'static str, Vec<Html>),
   Slot(u64),
 }
+struct SyncSuspend {
+  err_fb: Option<Html>,
+  content: SuspFut,
+  head_ctx: Option<(String, Vec<Frame>)>,
+}
 enum Mode<'a> {
   Ooo(Option<&'a mut Pend>),
+  Sync(&'a mut Option<SyncSuspend>),
   InOrder(&'a mut Vec<Seg>, &'a mut Pend),
+}
+enum WalkOutcome {
+  Sync(String),
+  Async(Box<InOrderState>),
 }
 enum DrainStop {
   Done,
   Blocked,
   StrictErr(u64, SsrError),
+}
+fn initial_capacity(html: &Html) -> usize {
+  match html {
+    Html::Empty => 0,
+    Html::Text(s) | Html::Raw(s) => s.len(),
+    Html::Fragment(v) if matches!(v.first(), Some(Html::Raw(r)) if r.len() >= 15 && r.as_bytes()[..15].eq_ignore_ascii_case(b"<!doctype html>")) => 4096,
+    Html::Element(tag, _, _) if tag.eq_ignore_ascii_case("html") => 4096,
+    _ => 0,
+  }
 }
 fn push_seg(segs: &mut Vec<Seg>, out: &mut String, seg: Seg) {
   if !out.is_empty() {
@@ -732,9 +758,9 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
       Frame::Node(Html::Fragment(v)) => push_rev(st, v),
       Frame::Node(Html::Head(v)) => match &mut mode {
         Mode::InOrder(segs, _) => push_seg(segs, out, Seg::Head(v)),
-        Mode::Ooo(_) => {
-          if let Some((h, _)) = head.as_deref_mut() {
-            h.extend(v);
+        Mode::Ooo(_) | Mode::Sync(_) => {
+          if let Some(hs) = head.as_deref_mut() {
+            hs.hoisted.extend(v);
           } else {
             let mut hc = HeadCollector::default();
             hc.extend(v);
@@ -754,15 +780,80 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
         out.push('>');
         if !is_void_tag(tag) {
           if tag.eq_ignore_ascii_case("head") && tmpl.is_none() {
-            if let Mode::InOrder(segs, _) = &mut mode {
-              push_seg(segs, out, Seg::HeadTag(tag, ch));
-            } else if let Some((h, off)) = head.as_deref_mut() {
-              h.extend(ch);
-              off.get_or_insert(out.len());
-              out.extend(["</", tag, ">"]);
-            } else {
-              st.push(Frame::Close(tag));
-              push_rev(st, ch);
+            match &mut mode {
+              Mode::InOrder(segs, _) => push_seg(segs, out, Seg::HeadTag(tag, ch)),
+              Mode::Ooo(pend) => {
+                if let Some(hs) = head.as_deref_mut() {
+                  if hs.span.is_none() {
+                    let mut local = std::mem::take(&mut hs.hoisted);
+                    local.extend(ch);
+                    let mut keys = vec![None; local.0.len()];
+                    for (k, i) in local.1 {
+                      keys[i] = Some(k);
+                    }
+                    let head_start = out.len();
+                    let mut sub_st = Vec::with_capacity(4);
+                    for (child, key) in local.0.into_iter().zip(keys) {
+                      let item_start = out.len();
+                      sub_st.push(Frame::Node(child));
+                      walk(&mut sub_st, out, None, None, Mode::Ooo(pend.as_deref_mut()));
+                      if let Some(k) = key {
+                        hs.emitted.insert(k, (item_start, out.len()));
+                      }
+                    }
+                    hs.span = Some((head_start, out.len()));
+                  } else {
+                    hs.hoisted.extend(ch);
+                  }
+                  out.extend(["</", tag, ">"]);
+                } else {
+                  st.push(Frame::Close(tag));
+                  push_rev(st, ch);
+                }
+              }
+              Mode::Sync(suspended) => {
+                if let Some(hs) = head.as_deref_mut() {
+                  if hs.span.is_none() {
+                    let mut local = std::mem::take(&mut hs.hoisted);
+                    local.extend(ch);
+                    let mut keys = vec![None; local.0.len()];
+                    for (k, i) in local.1 {
+                      keys[i] = Some(k);
+                    }
+                    let head_start = out.len();
+                    let mut iter = local.0.into_iter().zip(keys);
+                    let mut sub_st = Vec::with_capacity(4);
+                    let mut hit_suspense = false;
+                    while let Some((child, key)) = iter.next() {
+                      let item_start = out.len();
+                      sub_st.push(Frame::Node(child));
+                      walk(&mut sub_st, out, None, None, Mode::Sync(suspended));
+                      if let Some(susp) = suspended.as_mut() {
+                        let partial = out.split_off(item_start);
+                        hs.span = Some((head_start, item_start));
+                        out.extend(["</", tag, ">"]);
+                        hs.hoisted.extend(iter.map(|(n, _)| n));
+                        susp.head_ctx = Some((partial, sub_st));
+                        hit_suspense = true;
+                        break;
+                      }
+                      if let Some(k) = key {
+                        hs.emitted.insert(k, (item_start, out.len()));
+                      }
+                    }
+                    if hit_suspense {
+                      break;
+                    }
+                    hs.span = Some((head_start, out.len()));
+                  } else {
+                    hs.hoisted.extend(ch);
+                  }
+                  out.extend(["</", tag, ">"]);
+                } else {
+                  st.push(Frame::Close(tag));
+                  push_rev(st, ch);
+                }
+              }
             }
           } else {
             if let Some(state) = tmpl.as_deref_mut() {
@@ -786,6 +877,10 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
           v.push((id, err_fb.map(|b| *b), content));
           push_seg(segs, out, Seg::Slot(id));
         }
+        Mode::Sync(suspended) => {
+          **suspended = Some(SyncSuspend { err_fb: err_fb.map(|b| *b), content, head_ctx: None });
+          break;
+        }
         Mode::Ooo(pend) => {
           if let Some((v, nid)) = pend.as_deref_mut() {
             let id = *nid;
@@ -800,66 +895,90 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
     }
   }
 }
-fn has_suspense(root: &Html) -> bool {
-  match root {
-    Html::Suspense(..) => return true,
-    Html::Text(_) | Html::Raw(_) | Html::Empty => return false,
-    _ => {}
-  }
-  let mut st = vec![root];
-  while let Some(node) = st.pop() {
-    match node {
-      Html::Suspense(..) => return true,
-      Html::Element(_, _, ch) | Html::Fragment(ch) | Html::Head(ch) => st.extend(ch.iter()),
-      Html::Island(_, _, _, ch) => st.push(ch),
-      Html::Text(_) | Html::Raw(_) | Html::Empty => {}
-    }
-  }
-  false
-}
-fn find_head_close(html: &str, off: Option<usize>) -> usize {
-  off.filter(|&p| p <= html.len() && html.is_char_boundary(p)).or_else(|| find_raw_tag_close(html, "head").map(|(p, _)| p)).unwrap_or(0)
-}
-fn splice_head(mut html: String, mut head: String, off: Option<usize>, extra_cap: usize) -> String {
-  if head.is_empty() {
+fn patch_head(mut html: String, span: Option<HeadSpan>, mut replacements: Vec<(usize, usize, String)>, mut appends: String, extra_cap: usize) -> String {
+  if replacements.is_empty() && appends.is_empty() {
     if extra_cap > 0 {
       html.reserve(extra_cap);
     }
     return html;
   }
+  if let Some((head_start, head_end)) = span {
+    if replacements.is_empty() {
+      html.reserve(appends.len() + extra_cap);
+      html.insert_str(head_end, &appends);
+      return html;
+    }
+    replacements.sort_unstable_by_key(|r| r.0);
+    let mut new_head = String::with_capacity((head_end - head_start) + appends.len());
+    let mut cursor = head_start;
+    for (s, e, rep) in replacements {
+      new_head.push_str(&html[cursor..s]);
+      new_head.push_str(&rep);
+      cursor = e;
+    }
+    new_head.push_str(&html[cursor..head_end]);
+    new_head.push_str(&appends);
+    let grow = new_head.len().saturating_sub(head_end - head_start);
+    if grow + extra_cap > 0 {
+      html.reserve(grow + extra_cap);
+    }
+    html.replace_range(head_start..head_end, &new_head);
+    return html;
+  }
   if html.is_empty() {
     if extra_cap > 0 {
-      head.reserve(extra_cap);
+      appends.reserve(extra_cap);
     }
-    return head;
+    return appends;
   }
-  let pos = find_head_close(&html, off);
+  let pos = find_raw_tag_close(&html, "head").map_or(0, |(p, _)| p);
   if pos == html.len() {
-    html.reserve(head.len() + extra_cap);
-    html.push_str(&head);
+    html.reserve(appends.len() + extra_cap);
+    html.push_str(&appends);
     return html;
   }
   if pos == 0 {
-    head.reserve(html.len() + extra_cap);
-    head.push_str(&html);
-    return head;
+    appends.reserve(html.len() + extra_cap);
+    appends.push_str(&html);
+    return appends;
   }
-  let (prefix, suffix) = html.split_at(pos);
-  let mut out = String::with_capacity(html.len() + head.len() + extra_cap);
-  out.push_str(prefix);
-  out.push_str(&head);
-  out.push_str(suffix);
-  out
+  html.reserve(appends.len() + extra_cap);
+  html.insert_str(pos, &appends);
+  html
+}
+fn render_hoisted_ooo(hs: &mut HeadState, mut pend: Option<&mut Pend>) -> (Vec<(usize, usize, String)>, String) {
+  let nodes = std::mem::take(&mut hs.hoisted).0;
+  if nodes.is_empty() {
+    return (Vec::new(), String::new());
+  }
+  let (mut replacements, mut appends) = (Vec::new(), String::new());
+  for node in nodes {
+    match head_key(&node) {
+      Some(k) if k.0 => {
+        if let std::collections::hash_map::Entry::Vacant(e) = hs.emitted.entry(k) {
+          e.insert((0, 0));
+          walk_v(vec![node], &mut appends, None, None, pend.as_deref_mut());
+        }
+      }
+      Some(k) => {
+        if let Some(&(s, e)) = hs.emitted.get(&k) {
+          let mut buf = String::new();
+          walk_v(vec![node], &mut buf, None, None, pend.as_deref_mut());
+          replacements.push((s, e, buf));
+        } else {
+          walk_v(vec![node], &mut appends, None, None, pend.as_deref_mut());
+        }
+      }
+      None => walk_v(vec![node], &mut appends, None, None, pend.as_deref_mut()),
+    }
+  }
+  (replacements, appends)
 }
 fn render_sync_buffered(html: Html) -> String {
-  let (mut out, mut hs) = (String::new(), HeadState::default());
+  let (mut out, mut hs) = (String::with_capacity(initial_capacity(&html)), HeadState::default());
   walk_v(vec![html], &mut out, Some(&mut hs), None, None);
-  if hs.0.0.is_empty() {
-    return out;
-  }
-  let mut hbuf = String::new();
-  walk_v(hs.0.0, &mut hbuf, None, None, None);
-  splice_head(out, hbuf, hs.1, 0)
+  let (replacements, appends) = render_hoisted_ooo(&mut hs, None);
+  patch_head(out, hs.span, replacements, appends, 0)
 }
 fn write_template(id_attr: impl fmt::Display, nodes: Vec<Html>, head: Option<&mut HeadState>, out: &mut String, p: Option<&mut Pend>) {
   let _ = write!(out, "<template {id_attr}>");
@@ -871,7 +990,7 @@ fn write_template(id_attr: impl fmt::Display, nodes: Vec<Html>, head: Option<&mu
 fn write_slot(id: u64, body: Html, open: &str, em: &mut HashSet<HeadKey>, out: &mut String, mut p: Option<&mut Pend>) {
   let mut hs = HeadState::default();
   write_template(format_args!("id=\"cordis-c-{id}\" data-cordis-c=\"{id}\""), vec![body], Some(&mut hs), out, p.as_deref_mut());
-  let nodes = hs.0.filter_emit_once(em);
+  let nodes = hs.hoisted.filter_emit_once(em);
   if !nodes.is_empty() {
     write_template(format_args!("id=\"cordis-head-{id}\""), nodes, None, out, p);
   }
@@ -904,20 +1023,18 @@ fn make_to(opts: &RenderOptions) -> To {
 }
 
 fn out_of_order_stream(html: Html, opts: RenderOptions) -> HtmlStream {
-  let (mut shell, mut hs, mut pend) = (String::new(), HeadState::default(), (Vec::new(), 0u64));
+  let (mut shell, mut hs, mut pend) = (String::with_capacity(initial_capacity(&html)), HeadState::default(), (Vec::new(), 0u64));
   walk_v(vec![html], &mut shell, Some(&mut hs), None, Some(&mut pend));
-  let (HeadCollector(head_nodes, head_idx), head_off) = hs;
-  let mut hbuf = String::new();
-  walk_v(head_nodes, &mut hbuf, None, None, Some(&mut pend));
+  let (replacements, appends) = render_hoisted_ooo(&mut hs, Some(&mut pend));
   let (pending, nid) = pend;
   if pending.is_empty() {
-    let init = splice_head(shell, hbuf, head_off, 0);
+    let init = patch_head(shell, hs.span, replacements, appends, 0);
     return Box::pin(iter((!init.is_empty()).then_some(Ok(init))));
   }
-  let em: HashSet<HeadKey> = head_idx.into_keys().filter(|k| k.0).collect();
+  let em: HashSet<HeadKey> = hs.emitted.into_keys().filter(|k| k.0).collect();
   let open = opts.nonce.as_deref().map_or_else(|| "<script>".into(), |n| format!("<script nonce=\"{}\">", escape_attr(n)));
   let tail = shell.ends_with(CLOSING_TAIL).then(|| shell.split_off(shell.len() - CLOSING_TAIL.len()));
-  let mut init = splice_head(shell, hbuf, head_off, open.len() + SWAP_RUNTIME_BODY.len() + "</script>".len());
+  let mut init = patch_head(shell, hs.span, replacements, appends, open.len() + SWAP_RUNTIME_BODY.len() + "</script>".len());
   let _ = write!(init, "{open}{SWAP_RUNTIME_BODY}</script>");
   let (to, mode, fb) = (make_to(&opts), opts.error_mode, opts.error_fallback);
   let (mut act, mut err_fbs, mut inf) = (BTreeSet::new(), HashMap::new(), InFlight::new());
@@ -962,6 +1079,86 @@ fn out_of_order_stream(html: Html, opts: RenderOptions) -> HtmlStream {
     }
   }))
 }
+fn build_suspense_segs(prefix: String, slot_id: u64, mut st: Vec<Frame>, pend: &mut Pend) -> Vec<Seg> {
+  let mut segs = Vec::new();
+  if !prefix.is_empty() {
+    segs.push(Seg::Html(prefix));
+  }
+  segs.push(Seg::Slot(slot_id));
+  let mut tail_out = String::new();
+  walk(&mut st, &mut tail_out, None, None, Mode::InOrder(&mut segs, pend));
+  if !tail_out.is_empty() {
+    segs.push(Seg::Html(tail_out));
+  }
+  segs
+}
+fn walk_or_in_order(html: Html, to: To) -> WalkOutcome {
+  let (mut out, mut hs, mut st, mut suspended) = (String::with_capacity(initial_capacity(&html)), HeadState::default(), vec![Frame::Node(html)], None);
+  walk(&mut st, &mut out, Some(&mut hs), None, Mode::Sync(&mut suspended));
+  if let Some(susp) = suspended {
+    let mut state = InOrderState::default();
+    let mut pend: Pend = (vec![(0, susp.err_fb, susp.content)], 1);
+    let mut segs = Vec::new();
+    if !out.is_empty() {
+      segs.push(Seg::Html(out));
+    }
+    if let Some((partial, sub_st)) = susp.head_ctx {
+      hs.pending_ops.push((None, build_suspense_segs(partial, 0, sub_st, &mut pend)));
+    } else {
+      segs.push(Seg::Slot(0));
+    }
+    let mut tail_out = String::new();
+    walk(&mut st, &mut tail_out, None, None, Mode::InOrder(&mut segs, &mut pend));
+    if !tail_out.is_empty() {
+      segs.push(Seg::Html(tail_out));
+    }
+    state.nid = pend.1;
+    spawn_all(pend.0, None, &mut state.err_fbs, &mut state.inf, to);
+    state.q = VecDeque::from(segs);
+    state.hs = hs;
+    return WalkOutcome::Async(Box::new(state));
+  }
+  if hs.hoisted.0.is_empty() {
+    return WalkOutcome::Sync(out);
+  }
+  let (mut replacements, mut appends) = (Vec::new(), String::new());
+  let mut iter = std::mem::take(&mut hs.hoisted).0.into_iter();
+  while let Some(node) = iter.next() {
+    let key = head_key(&node);
+    if key.as_ref().is_some_and(|k| k.0 && hs.emitted.contains_key(k)) {
+      continue;
+    }
+    let target = key.as_ref().and_then(|k| (!k.0).then(|| hs.emitted.get(k).copied()).flatten());
+    let mut sub_st = vec![Frame::Node(node)];
+    let mut buf = String::new();
+    walk(&mut sub_st, &mut buf, None, None, Mode::Sync(&mut suspended));
+    if let Some(susp) = suspended {
+      for (s, e, rep) in replacements {
+        hs.pending_ops.push((Some((s, e)), vec![Seg::Html(rep)]));
+      }
+      if !appends.is_empty() {
+        hs.pending_ops.push((None, vec![Seg::Html(appends)]));
+      }
+      let mut pend: Pend = (vec![(0, susp.err_fb, susp.content)], 1);
+      hs.pending_ops.push((target, build_suspense_segs(buf, 0, sub_st, &mut pend)));
+      hs.hoisted.extend(iter);
+      let mut state = InOrderState::default();
+      if !out.is_empty() {
+        state.q.push_back(Seg::Html(out));
+      }
+      state.nid = pend.1;
+      spawn_all(pend.0, None, &mut state.err_fbs, &mut state.inf, to);
+      state.hs = hs;
+      return WalkOutcome::Async(Box::new(state));
+    }
+    if let Some((s, e)) = target {
+      replacements.push((s, e, buf));
+    } else {
+      appends.push_str(&buf);
+    }
+  }
+  WalkOutcome::Sync(patch_head(out, hs.span, replacements, appends, 0))
+}
 #[derive(Default)]
 struct InOrderState {
   q: VecDeque<Seg>,
@@ -999,10 +1196,16 @@ impl InOrderState {
   fn drain_queue(&mut self, q: &mut VecDeque<Seg>, out: &mut String, hoist_head: bool, to: To, mode: ErrorMode, fb: Option<&ErrorFallback>) -> DrainStop {
     while let Some(seg) = q.pop_front() {
       match seg {
-        Seg::Html(h) => out.push_str(&h),
+        Seg::Html(h) => {
+          if out.is_empty() {
+            *out = h;
+          } else {
+            out.push_str(&h);
+          }
+        }
         Seg::Head(v) if hoist_head => {
           if !self.flushed {
-            self.hs.0.extend(v);
+            self.hs.hoisted.extend(v);
           }
         }
         Seg::Head(v) => {
@@ -1012,8 +1215,8 @@ impl InOrderState {
           prepend(q, segs);
         }
         Seg::HeadTag(tag, ch) if hoist_head && !self.flushed => {
-          self.hs.0.extend(ch);
-          self.hs.1.get_or_insert(out.len());
+          self.hs.hoisted.extend(ch);
+          self.hs.span.get_or_insert((out.len(), out.len()));
           out.extend(["</", tag, ">"]);
         }
         Seg::HeadTag(tag, ch) => self.expand_head_tag(q, tag, ch, to),
@@ -1041,35 +1244,58 @@ impl InOrderState {
     self.ready.insert(id, entry);
     true
   }
-  async fn flush_head(&mut self, to: To, mode: ErrorMode, fb: Option<&ErrorFallback>) -> Result<Option<String>, SsrError> {
-    let nodes = std::mem::take(&mut self.hs.0).0;
-    let off = self.hs.1.take();
-    let mut head = String::new();
-    if !nodes.is_empty() {
-      let mut hq = VecDeque::from(self.walk(Html::Fragment(nodes), to));
-      loop {
-        match self.drain_queue(&mut hq, &mut head, false, to, mode, fb) {
-          DrainStop::Done => break,
-          DrainStop::StrictErr(_, e) => return Err(e),
-          DrainStop::Blocked if !self.poll_next(to).await => break,
-          DrainStop::Blocked => {}
-        }
+  async fn drain_segs(&mut self, segs: Vec<Seg>, out: &mut String, to: To, mode: ErrorMode, fb: Option<&ErrorFallback>) -> Result<(), SsrError> {
+    let mut hq = VecDeque::from(segs);
+    loop {
+      match self.drain_queue(&mut hq, out, false, to, mode, fb) {
+        DrainStop::Done => return Ok(()),
+        DrainStop::StrictErr(_, e) => return Err(e),
+        DrainStop::Blocked if !self.poll_next(to).await => return Ok(()),
+        DrainStop::Blocked => {}
       }
     }
-    Ok((!self.out.is_empty() || !head.is_empty()).then(|| splice_head(std::mem::take(&mut self.out), head, off, 0)))
   }
-  async fn render_buffered(html: Html, opts: &RenderOptions) -> Result<String, SsrError> {
-    let (to, mode, fb) = (make_to(opts), opts.error_mode, opts.error_fallback.as_ref());
-    let mut s = Self::default();
-    s.q = VecDeque::from(s.walk(html, to));
+  async fn flush_head(&mut self, to: To, mode: ErrorMode, fb: Option<&ErrorFallback>) -> Result<Option<String>, SsrError> {
+    let pending_ops = std::mem::take(&mut self.hs.pending_ops);
+    let nodes = std::mem::take(&mut self.hs.hoisted).0;
+    let span = self.hs.span.take();
+    let emitted = std::mem::take(&mut self.hs.emitted);
+    let (mut replacements, mut appends) = (Vec::new(), String::new());
+    for (target, segs) in pending_ops {
+      if let Some((s, e)) = target {
+        let mut buf = String::new();
+        self.drain_segs(segs, &mut buf, to, mode, fb).await?;
+        replacements.push((s, e, buf));
+      } else {
+        self.drain_segs(segs, &mut appends, to, mode, fb).await?;
+      }
+    }
+    for node in nodes {
+      let key = head_key(&node);
+      if key.as_ref().is_some_and(|k| k.0 && emitted.contains_key(k)) {
+        continue;
+      }
+      let target = key.as_ref().and_then(|k| (!k.0).then(|| emitted.get(k).copied()).flatten());
+      let segs = self.walk(node, to);
+      if let Some((s, e)) = target {
+        let mut buf = String::new();
+        self.drain_segs(segs, &mut buf, to, mode, fb).await?;
+        replacements.push((s, e, buf));
+      } else {
+        self.drain_segs(segs, &mut appends, to, mode, fb).await?;
+      }
+    }
+    Ok((!self.out.is_empty() || !replacements.is_empty() || !appends.is_empty()).then(|| patch_head(std::mem::take(&mut self.out), span, replacements, appends, 0)))
+  }
+  async fn render_buffered(mut self, to: To, mode: ErrorMode, fb: Option<&ErrorFallback>) -> Result<String, SsrError> {
     loop {
-      let (mut q, mut out) = (std::mem::take(&mut s.q), std::mem::take(&mut s.out));
-      let stop = s.drain_queue(&mut q, &mut out, true, to, mode, fb);
-      (s.q, s.out) = (q, out);
+      let (mut q, mut out) = (std::mem::take(&mut self.q), std::mem::take(&mut self.out));
+      let stop = self.drain_queue(&mut q, &mut out, true, to, mode, fb);
+      (self.q, self.out) = (q, out);
       match stop {
-        DrainStop::Done => return Ok(s.flush_head(to, mode, fb).await?.unwrap_or_default()),
+        DrainStop::Done => return Ok(self.flush_head(to, mode, fb).await?.unwrap_or_default()),
         DrainStop::StrictErr(_, e) => return Err(e),
-        DrainStop::Blocked if !s.poll_next(to).await => return Ok(s.flush_head(to, mode, fb).await?.unwrap_or_default()),
+        DrainStop::Blocked if !self.poll_next(to).await => return Ok(self.flush_head(to, mode, fb).await?.unwrap_or_default()),
         DrainStop::Blocked => {}
       }
     }
@@ -1083,13 +1309,11 @@ fn finish_flush(res: Result<Option<String>, SsrError>, s: InOrderState) -> Optio
   }
 }
 fn in_order_stream(html: Html, opts: RenderOptions) -> HtmlStream {
-  if !has_suspense(&html) {
-    let out = render_sync_buffered(html);
-    return Box::pin(iter((!out.is_empty()).then_some(Ok(out))));
-  }
   let (to, mode, fb) = (make_to(&opts), opts.error_mode, opts.error_fallback);
-  let mut st = InOrderState::default();
-  st.q = VecDeque::from(st.walk(html, to));
+  let st = match walk_or_in_order(html, to) {
+    WalkOutcome::Sync(out) => return Box::pin(iter((!out.is_empty()).then_some(Ok(out)))),
+    WalkOutcome::Async(st) => *st,
+  };
   Box::pin(unfold(st, move |mut s| {
     let fb = fb.clone();
     async move {
@@ -1128,10 +1352,11 @@ pub async fn render_to_string(html: Html) -> String {
   render_to_string_with_options(html, &RenderOptions::default()).await.expect("Fallback")
 }
 pub async fn render_to_string_with_options(html: Html, opts: &RenderOptions) -> Result<String, SsrError> {
-  if !has_suspense(&html) {
-    return Ok(render_sync_buffered(html));
+  let to = make_to(opts);
+  match walk_or_in_order(html, to) {
+    WalkOutcome::Sync(out) => Ok(out),
+    WalkOutcome::Async(state) => state.render_buffered(to, opts.error_mode, opts.error_fallback.as_ref()).await,
   }
-  InOrderState::render_buffered(html, opts).await
 }
 pub fn render_stream(html: Html) -> HtmlStream {
   render_stream_with_options(html, RenderOptions::default())
