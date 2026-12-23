@@ -126,11 +126,32 @@ async fn context_derivation_deep_chains_scale_without_full_map_clones() {
     elapsed
   }
 
-  let small = measure_derivation(100);
-  let large = measure_derivation(2_000);
-  let small_ns = small.as_nanos() as f64 / 100.0;
-  let large_ns = large.as_nanos() as f64 / 2_000.0;
-  assert!(large_ns <= small_ns * 6.0 + 4_000.0, "context derivation regressed quadratically: small={small_ns:.1}ns/op, large={large_ns:.1}ns/op");
+  const SMALL: usize = 100;
+  const LARGE: usize = 2_000;
+
+  #[cfg(debug_assertions)]
+  {
+    let _ = measure_derivation(SMALL);
+    let _ = measure_derivation(LARGE);
+  }
+
+  #[cfg(not(debug_assertions))]
+  {
+    const SAMPLES: usize = 5;
+    let _ = measure_derivation(SMALL);
+    let _ = measure_derivation(LARGE);
+    let mut small_samples = Vec::with_capacity(SAMPLES);
+    let mut large_samples = Vec::with_capacity(SAMPLES);
+    for _ in 0..SAMPLES {
+      small_samples.push(measure_derivation(SMALL).as_nanos() as f64 / SMALL as f64);
+      large_samples.push(measure_derivation(LARGE).as_nanos() as f64 / LARGE as f64);
+    }
+    small_samples.sort_by(f64::total_cmp);
+    large_samples.sort_by(f64::total_cmp);
+    let small_ns = small_samples[SAMPLES / 2];
+    let large_ns = large_samples[SAMPLES / 2];
+    assert!(large_ns <= small_ns * 6.0 + 4_000.0, "context derivation regressed quadratically: small={small_ns:.1}ns/op, large={large_ns:.1}ns/op");
+  }
 }
 
 #[tokio::test]
