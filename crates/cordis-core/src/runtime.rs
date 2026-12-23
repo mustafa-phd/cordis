@@ -3,11 +3,11 @@
 use crate::chain::{Chain, Key};
 use crate::error::{AccessError, AggregateError, CoreError, CoreErrorKind, FiberError, FiberErrorCode};
 use crate::lock::{lock, read, write};
-use arc_swap::{ArcSwap, ArcSwapOption, Guard};
+use arc_swap::{ArcSwap, ArcSwapOption};
 use futures_util::future::{BoxFuture, Either, join_all, ready, select};
 use serde::{Deserialize, Serialize};
 use std::any::{Any, TypeId, type_name};
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
@@ -60,55 +60,190 @@ impl Hasher for FastHasher {
 type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
 type FastHashSet<T> = HashSet<T, BuildHasherDefault<FastHasher>>;
 
-struct MapShard<K, V> {
-  map: ArcSwap<FastHashMap<K, V>>,
+type Bucket<K, V> = Box<[(K, V)]>;
+
+struct BucketTable<K, V> {
+  buckets: Box<[ArcSwapOption<Bucket<K, V>>]>,
+  mask: usize,
+}
+
+enum BucketOp<K, V> {
+  Keep,
+  Set(K, V),
+  Remove,
+}
+
+struct BucketMap<K, V> {
+  table: ArcSwap<BucketTable<K, V>>,
+  len: AtomicUsize,
   write: Mutex<()>,
 }
-impl<K, V> MapShard<K, V> {
-  fn try_update<R>(&self, f: impl FnOnce(&FastHashMap<K, V>) -> (Option<FastHashMap<K, V>>, R)) -> R {
-    let _g = lock(&self.write);
-    let cur = self.map.load();
-    let (next, res) = f(&cur);
-    if let Some(next) = next {
-      self.map.store(Arc::new(next));
-    }
-    res
+
+impl<K, V> Default for BucketMap<K, V> {
+  fn default() -> Self {
+    Self { table: ArcSwap::from_pointee(BucketTable { buckets: Box::new([]), mask: 0 }), len: AtomicUsize::new(0), write: Mutex::new(()) }
   }
 }
 
-struct ShardedMap<K, V, const N: usize = 16>([MapShard<K, V>; N]);
-impl<K, V, const N: usize> Default for ShardedMap<K, V, N> {
-  fn default() -> Self {
-    const { assert!(N.is_power_of_two()) };
-    Self(std::array::from_fn(|_| MapShard { map: ArcSwap::from_pointee(FastHashMap::default()), write: Mutex::new(()) }))
-  }
+#[inline]
+fn hash_key<Q: Hash + ?Sized>(key: &Q) -> usize {
+  let mut h = FastHasher::default();
+  key.hash(&mut h);
+  let h = h.finish();
+  (h ^ (h >> 32)) as usize
 }
-impl<K, V, const N: usize> ShardedMap<K, V, N> {
+
+impl<K, V> BucketMap<K, V> {
+  const INITIAL_BUCKETS: usize = 16;
+
   #[inline]
-  fn shard_of<Q: Hash + ?Sized>(&self, key: &Q) -> &MapShard<K, V> {
-    let mut h = FastHasher::default();
-    key.hash(&mut h);
-    let h = h.finish();
-    &self.0[((h ^ (h >> 32)) as usize) & (N - 1)]
+  fn is_empty(&self) -> bool {
+    self.len.load(Ordering::Acquire) == 0
   }
+
   #[inline]
-  fn load_shard<Q: Hash + ?Sized>(&self, key: &Q) -> Guard<Arc<FastHashMap<K, V>>> {
-    self.shard_of(key).map.load()
-  }
-  fn update_shard<Q: Hash + ?Sized, R>(&self, key: &Q, f: impl FnOnce(&mut FastHashMap<K, V>) -> R) -> R
+  fn with_get<Q: Hash + Eq + ?Sized, R>(&self, key: &Q, f: impl FnOnce(&V) -> R) -> Option<R>
   where
-    K: Clone,
+    K: Borrow<Q>,
+  {
+    let table = self.table.load();
+    if table.buckets.is_empty() {
+      return None;
+    }
+    let bucket = table.buckets[hash_key(key) & table.mask].load();
+    drop(table);
+    let entries = bucket.as_deref()?;
+    entries.iter().find(|(k, _)| k.borrow() == key).map(|(_, v)| f(v))
+  }
+
+  #[inline]
+  fn contains_key<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> bool
+  where
+    K: Borrow<Q>,
+  {
+    self.with_get(key, |_| ()).is_some()
+  }
+
+  fn set_locked(&self, table: &BucketTable<K, V>, key: K, value: V) -> Option<V>
+  where
+    K: Eq + Hash + Clone,
     V: Clone,
   {
-    let shard = self.shard_of(key);
-    let _g = lock(&shard.write);
-    let mut next = (**shard.map.load()).clone();
-    let res = f(&mut next);
-    shard.map.store(Arc::new(next));
-    res
+    let cap = table.buckets.len();
+    if cap > 0 {
+      let idx = hash_key(&key) & table.mask;
+      let cur = table.buckets[idx].load();
+      if let Some(entries) = cur.as_deref()
+        && let Some(pos) = entries.iter().position(|(k, _)| *k == key)
+      {
+        let mut next = entries.to_vec();
+        let old = std::mem::replace(&mut next[pos], (key, value)).1;
+        table.buckets[idx].store(Some(Arc::new(next.into_boxed_slice())));
+        return Some(old);
+      }
+      let cur_len = self.len.load(Ordering::Relaxed);
+      if cur_len < (cap * 3) / 4 {
+        let mut next = match cur.as_deref() {
+          Some(entries) => {
+            let mut v = Vec::with_capacity(entries.len() + 1);
+            v.extend_from_slice(entries);
+            v
+          }
+          None => Vec::with_capacity(1),
+        };
+        next.push((key, value));
+        table.buckets[idx].store(Some(Arc::new(next.into_boxed_slice())));
+        self.len.store(cur_len + 1, Ordering::Release);
+        return None;
+      }
+    }
+    let cur_len = self.len.load(Ordering::Relaxed);
+    let new_cap = if cap == 0 { Self::INITIAL_BUCKETS } else { cap * 2 };
+    let new_mask = new_cap - 1;
+    let mut staged: Vec<Vec<(K, V)>> = (0..new_cap).map(|_| Vec::new()).collect();
+    for slot in table.buckets.iter() {
+      if let Some(entries) = slot.load().as_deref() {
+        for (k, v) in entries.iter() {
+          staged[hash_key(k) & new_mask].push((k.clone(), v.clone()));
+        }
+      }
+    }
+    staged[hash_key(&key) & new_mask].push((key, value));
+    let buckets: Box<[ArcSwapOption<Bucket<K, V>>]> = staged.into_iter().map(|v| if v.is_empty() { ArcSwapOption::empty() } else { ArcSwapOption::from_pointee(v.into_boxed_slice()) }).collect();
+    self.table.store(Arc::new(BucketTable { buckets, mask: new_mask }));
+    self.len.store(cur_len + 1, Ordering::Release);
+    None
   }
-  fn try_update_shard<Q: Hash + ?Sized, R>(&self, key: &Q, f: impl FnOnce(&FastHashMap<K, V>) -> (Option<FastHashMap<K, V>>, R)) -> R {
-    self.shard_of(key).try_update(f)
+
+  fn remove_locked<Q: Hash + Eq + ?Sized>(&self, table: &BucketTable<K, V>, key: &Q) -> Option<V>
+  where
+    K: Borrow<Q> + Clone,
+    V: Clone,
+  {
+    if table.buckets.is_empty() {
+      return None;
+    }
+    let idx = hash_key(key) & table.mask;
+    let cur = table.buckets[idx].load();
+    let entries = cur.as_deref()?;
+    let pos = entries.iter().position(|(k, _)| k.borrow() == key)?;
+    let old = entries[pos].1.clone();
+    if entries.len() == 1 {
+      table.buckets[idx].store(None);
+    } else {
+      let mut next = Vec::with_capacity(entries.len() - 1);
+      next.extend_from_slice(&entries[..pos]);
+      next.extend_from_slice(&entries[pos + 1..]);
+      table.buckets[idx].store(Some(Arc::new(next.into_boxed_slice())));
+    }
+    self.len.fetch_sub(1, Ordering::Release);
+    Some(old)
+  }
+
+  fn insert(&self, key: K, value: V) -> Option<V>
+  where
+    K: Eq + Hash + Clone,
+    V: Clone,
+  {
+    let _g = lock(&self.write);
+    let table = self.table.load();
+    self.set_locked(&table, key, value)
+  }
+
+  fn remove<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> Option<V>
+  where
+    K: Borrow<Q> + Clone,
+    V: Clone,
+  {
+    let _g = lock(&self.write);
+    let table = self.table.load();
+    self.remove_locked(&table, key)
+  }
+
+  fn try_update_key<Q: Hash + Eq + ?Sized, R>(&self, key: &Q, f: impl FnOnce(Option<&V>) -> (BucketOp<K, V>, R)) -> R
+  where
+    K: Borrow<Q> + Eq + Hash + Clone,
+    V: Clone,
+  {
+    let _g = lock(&self.write);
+    let table = self.table.load();
+    let (op, res) = if table.buckets.is_empty() {
+      f(None)
+    } else {
+      let bucket = table.buckets[hash_key(key) & table.mask].load();
+      let existing = bucket.as_deref().and_then(|es| es.iter().find(|(k, _)| k.borrow() == key).map(|(_, v)| v));
+      f(existing)
+    };
+    match op {
+      BucketOp::Keep => {}
+      BucketOp::Set(k, v) => {
+        let _ = self.set_locked(&table, k, v);
+      }
+      BucketOp::Remove => {
+        let _ = self.remove_locked(&table, key);
+      }
+    }
+    res
   }
 }
 
@@ -353,8 +488,8 @@ type BucketCell = Arc<BucketCellInner>;
 
 #[derive(Default)]
 struct TopicIndex {
-  by_type: ShardedMap<TypeId, BucketCell>,
-  by_name: ShardedMap<Arc<str>, BucketCell>,
+  by_type: BucketMap<TypeId, BucketCell>,
+  by_name: BucketMap<Arc<str>, BucketCell>,
 }
 
 struct EventBucket {
@@ -438,10 +573,10 @@ impl EventBus {
   }
   fn index_bucket_locked(&self, bucket: &EventBucket, is_new: bool, new_tid: Option<TypeId>) {
     if is_new {
-      self.index.by_name.update_shard(bucket.name.as_ref(), |m| m.insert(Arc::clone(&bucket.name), Arc::clone(&bucket.cell)));
+      self.index.by_name.insert(Arc::clone(&bucket.name), Arc::clone(&bucket.cell));
     }
     if let Some(tid) = new_tid {
-      self.index.by_type.update_shard(&tid, |m| m.insert(tid, Arc::clone(&bucket.cell)));
+      self.index.by_type.insert(tid, Arc::clone(&bucket.cell));
     }
   }
   fn bind_type(st: &mut BusState, tid: TypeId, k: Key) -> Option<TypeId> {
@@ -458,10 +593,10 @@ impl EventBus {
       return 0;
     }
     let tid = TypeId::of::<E>();
-    if let Some(count) = self.index.by_type.load_shard(&tid).get(&tid).map(|c| c.count.load(Ordering::Acquire)) {
+    if let Some(count) = self.index.by_type.with_get(&tid, |c| c.count.load(Ordering::Acquire)) {
       return count;
     }
-    self.index.by_name.load_shard(E::NAME).get(E::NAME).map_or(0, |c| c.count.load(Ordering::Acquire))
+    self.index.by_name.with_get(E::NAME, |c| c.count.load(Ordering::Acquire)).unwrap_or(0)
   }
   fn insert(&self, tid: TypeId, name: &str, entry: Arc<HookEntry>, prepend: bool) -> (Key, Key) {
     let mut st = lock(&self.state);
@@ -517,8 +652,8 @@ impl EventBus {
     }
     for b in emptied {
       b.cell.snapshot.store(None);
-      self.index.by_name.update_shard(b.name.as_ref(), |m| m.remove(b.name.as_ref()));
-      b.types.into_iter().for_each(|tid| _ = self.index.by_type.update_shard(&tid, |m| m.remove(&tid)));
+      self.index.by_name.remove(b.name.as_ref());
+      b.types.into_iter().for_each(|tid| _ = self.index.by_type.remove(&tid));
     }
     self.total_hooks.fetch_sub(removed, Ordering::Release);
   }
@@ -562,21 +697,19 @@ impl EventBus {
       return f(TypedLookupRef::Empty);
     }
     let tid = TypeId::of::<E>();
-    {
-      let shard = self.index.by_type.load_shard(&tid);
-      if let Some(cell) = shard.get(&tid) {
-        let snap = cell.snapshot.load();
-        if let Some(s) = snap.as_deref()
-          && let Some(hit) = try_cached_ref::<F>(s)
-        {
-          return f(hit);
-        }
-      } else if !self.index.by_name.load_shard(E::NAME).contains_key(E::NAME) {
-        return f(TypedLookupRef::Empty);
+    let mut f = Some(f);
+    if let Some(res) = self.index.by_type.with_get(&tid, |cell| {
+      let snap = cell.snapshot.load();
+      snap.as_deref().and_then(try_cached_ref::<F>).map(|hit| f.take().unwrap()(hit))
+    }) {
+      if let Some(res) = res {
+        return res;
       }
+    } else if !self.index.by_name.contains_key(E::NAME) {
+      return f.take().unwrap()(TypedLookupRef::Empty);
     }
     let lookup = self.typed_snapshot_slow::<E, F>();
-    f(lookup.as_ref())
+    f.take().unwrap()(lookup.as_ref())
   }
   #[inline]
   fn typed_snapshot<E: EventKey, F: Clone + Send + Sync + 'static>(&self) -> TypedLookup<F> {
@@ -584,17 +717,12 @@ impl EventBus {
       return TypedLookup::Empty;
     }
     let tid = TypeId::of::<E>();
-    {
-      let shard = self.index.by_type.load_shard(&tid);
-      if let Some(cell) = shard.get(&tid) {
-        if let Some(s) = cell.snapshot.load().as_deref()
-          && let Some(hit) = try_cached::<F>(s)
-        {
-          return hit;
-        }
-      } else if !self.index.by_name.load_shard(E::NAME).contains_key(E::NAME) {
-        return TypedLookup::Empty;
+    if let Some(hit) = self.index.by_type.with_get(&tid, |cell| cell.snapshot.load().as_deref().and_then(try_cached::<F>)) {
+      if let Some(hit) = hit {
+        return hit;
       }
+    } else if !self.index.by_name.contains_key(E::NAME) {
+      return TypedLookup::Empty;
     }
     self.typed_snapshot_slow::<E, F>()
   }
@@ -696,7 +824,7 @@ impl EventEmitter {
     self.listener_count(name) > 0
   }
   pub fn listener_count(&self, name: &str) -> usize {
-    if self.bus.is_empty() { 0 } else { self.bus.index.by_name.load_shard(name).get(name).map_or(0, |c| c.count.load(Ordering::Acquire)) }
+    if self.bus.is_empty() { 0 } else { self.bus.index.by_name.with_get(name, |c| c.count.load(Ordering::Acquire)).unwrap_or(0) }
   }
   #[inline]
   pub fn has_hooks_of<E: EventKey>(&self) -> bool {
@@ -2336,24 +2464,16 @@ impl ServiceSlot {
 
 #[derive(Default)]
 struct ServiceSlots {
-  shared_typed: ShardedMap<TypeId, ServiceSlot>,
-  isolated_typed: ShardedMap<(TypeId, RealmId), ServiceSlot>,
-  named: ShardedMap<(u64, RealmId), ServiceSlot>,
+  shared_typed: BucketMap<TypeId, ServiceSlot>,
+  isolated_typed: BucketMap<(TypeId, RealmId), ServiceSlot>,
+  named: BucketMap<(u64, RealmId), ServiceSlot>,
 }
 impl ServiceSlots {
   fn insert_typed(&self, tid: TypeId, realm: RealmId, slot: ServiceSlot) -> Option<ServiceSlot> {
-    if realm.is_shared() { self.shared_typed.update_shard(&tid, |m| m.insert(tid, slot)) } else { self.isolated_typed.update_shard(&(tid, realm), |m| m.insert((tid, realm), slot)) }
+    if realm.is_shared() { self.shared_typed.insert(tid, slot) } else { self.isolated_typed.insert((tid, realm), slot) }
   }
-  fn remove_slot_if_id<K: Eq + Hash + Clone>(map: &ShardedMap<K, ServiceSlot>, key: &K, imp_id: u64) -> Option<ServiceSlot> {
-    map.try_update_shard(key, |cur| {
-      if cur.get(key).is_some_and(|s| s.imp.id == imp_id) {
-        let mut next = cur.clone();
-        let old = next.remove(key);
-        (Some(next), old)
-      } else {
-        (None, None)
-      }
-    })
+  fn remove_slot_if_id<K: Eq + Hash + Clone>(map: &BucketMap<K, ServiceSlot>, key: &K, imp_id: u64) -> Option<ServiceSlot> {
+    map.try_update_key(key, |cur| if cur.is_some_and(|s| s.imp.id == imp_id) { (BucketOp::Remove, cur.cloned()) } else { (BucketOp::Keep, None) })
   }
   fn remove_typed_if_id(&self, tid: TypeId, realm: RealmId, imp_id: u64) -> Option<ServiceSlot> {
     if realm.is_shared() { Self::remove_slot_if_id(&self.shared_typed, &tid, imp_id) } else { Self::remove_slot_if_id(&self.isolated_typed, &(tid, realm), imp_id) }
@@ -2366,11 +2486,11 @@ impl ServiceSlots {
 struct NameInterner {
   next_id: AtomicU64,
   count: AtomicUsize,
-  to_id: ShardedMap<Cow<'static, str>, u64>,
+  to_id: BucketMap<Cow<'static, str>, u64>,
 }
 impl NameInterner {
   fn new() -> Self {
-    Self { next_id: AtomicU64::new(1), count: AtomicUsize::new(0), to_id: ShardedMap::default() }
+    Self { next_id: AtomicU64::new(1), count: AtomicUsize::new(0), to_id: BucketMap::default() }
   }
   #[inline]
   fn len(&self) -> usize {
@@ -2378,21 +2498,18 @@ impl NameInterner {
   }
   #[inline]
   fn lookup(&self, name: &str) -> Option<u64> {
-    self.to_id.load_shard(name).get(name).copied()
+    self.to_id.with_get(name, |&id| id)
   }
   fn intern(&self, name: Cow<'static, str>) -> u64 {
     if let Some(id) = self.lookup(name.as_ref()) {
       return id;
     }
-    let shard = self.to_id.shard_of(name.as_ref());
-    let (id, inserted) = shard.try_update(|cur| {
-      if let Some(&id) = cur.get(name.as_ref()) {
-        return (None, (id, false));
+    let (id, inserted) = self.to_id.try_update_key(name.as_ref(), |cur| {
+      if let Some(&id) = cur {
+        return (BucketOp::Keep, (id, false));
       }
       let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-      let mut next = cur.clone();
-      next.insert(name, id);
-      (Some(next), (id, true))
+      (BucketOp::Set(name.clone(), id), (id, true))
     });
     if inserted {
       self.count.fetch_add(1, Ordering::Release);
@@ -2411,11 +2528,11 @@ struct CachedAdmissionEntry {
   optional: bool,
   ancestor: Option<Fiber>,
 }
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct FiberServiceCache {
   admission_epoch: u64,
-  entries: FastHashMap<(TypeId, u64), CachedServiceEntry>,
-  named: FastHashMap<(u64, u64), CachedAdmissionEntry>,
+  entries: BucketMap<(TypeId, u64), CachedServiceEntry>,
+  named: BucketMap<(u64, u64), CachedAdmissionEntry>,
 }
 type RealmWatchers = FastHashMap<RealmId, FastHashMap<u64, Weak<FiberInner>>>;
 type ContenderBucket = FastHashMap<u64, (Weak<FiberInner>, u64)>;
@@ -2446,29 +2563,20 @@ impl ServiceRegistryInner {
   }
   #[inline]
   fn with_slot_typed<S: Service, R>(&self, realm: RealmId, f: impl FnOnce(&ServiceSlot) -> R) -> Option<R> {
+    let mut f = Some(f);
     if realm.is_shared() {
-      let tid = TypeId::of::<S>();
-      let shard = self.slots.shared_typed.load_shard(&tid);
-      if let Some(slot) = shard.get(&tid) {
-        return Some(f(slot));
+      if let Some(res) = self.slots.shared_typed.with_get(&TypeId::of::<S>(), |slot| f.take().unwrap()(slot)) {
+        return Some(res);
       }
-    } else {
-      let key = (TypeId::of::<S>(), realm);
-      let shard = self.slots.isolated_typed.load_shard(&key);
-      if let Some(slot) = shard.get(&key) {
-        return Some(f(slot));
-      }
+    } else if let Some(res) = self.slots.isolated_typed.with_get(&(TypeId::of::<S>(), realm), |slot| f.take().unwrap()(slot)) {
+      return Some(res);
     }
     let key = (self.interner.lookup(S::NAME)?, realm);
-    let shard = self.slots.named.load_shard(&key);
-    shard.get(&key).map(f)
+    self.slots.named.with_get(&key, |slot| f.take().unwrap()(slot))
   }
   #[inline]
   fn with_slot_named_id<R>(&self, name_id: u64, realm: RealmId, check_ctx: &Context, f: impl FnOnce(&ServiceSlot) -> R) -> Option<R> {
-    let key = (name_id, realm);
-    let shard = self.slots.named.load_shard(&key);
-    let slot = shard.get(&key)?;
-    slot.allows(check_ctx).then(|| f(slot))
+    self.slots.named.with_get(&(name_id, realm), |slot| slot.allows(check_ctx).then(|| f(slot))).flatten()
   }
   #[inline]
   fn with_slot_named<R>(&self, name: &str, realm: RealmId, check_ctx: &Context, f: impl FnOnce(&ServiceSlot) -> R) -> Option<R> {
@@ -2548,7 +2656,7 @@ impl ServiceRegistryInner {
   }
   fn wake_contenders_if_vacant(&self, name_id: u64, realm: RealmId) {
     let key = (name_id, realm);
-    let vacant = !self.slots.named.load_shard(&key).contains_key(&key);
+    let vacant = !self.slots.named.contains_key(&key);
     if vacant && let Some(cs) = lock(&self.contenders).remove(&key) {
       for (weak, generation) in cs.into_values() {
         if let Some(inner) = weak.upgrade() {
@@ -2592,10 +2700,9 @@ impl ServiceRegistryInner {
     }
     if !candidates.is_empty() {
       let key = (name_id, realm);
-      let shard = self.slots.named.load_shard(&key);
-      let slot = shard.get(&key);
+      let slot = self.slots.named.with_get(&key, Clone::clone);
       for fiber in candidates {
-        fiber.on_slot_changed(name, slot.is_some_and(|s| s.allows(&fiber.ctx())), force_reeval);
+        fiber.on_slot_changed(name, slot.as_ref().is_some_and(|s| s.allows(&fiber.ctx())), force_reeval);
       }
     }
     if ctx.has_hooks_of::<ServiceEvent>() {
@@ -2772,19 +2879,18 @@ impl ServiceRegistry {
     let (_old_val, _old_named, _old_typed, _prev_typed) = {
       let _g = lock(&self.inner.slots_write);
       let named_key = (name_id, realm);
-      let (imp, old, updated, old_named) = self.inner.slots.named.try_update_shard(&named_key, |cur| {
-        let Some(ex) = cur.get(&named_key) else {
-          return (None, Err(AccessError::cannot_set_without_provide(name)));
+      let (imp, old, updated, old_named) = self.inner.slots.named.try_update_key(&named_key, |cur| {
+        let Some(ex) = cur else {
+          return (BucketOp::Keep, Err(AccessError::cannot_set_without_provide(name)));
         };
         if ex.imp.ctx.fiber().id() != self.ctx.fiber().id() {
-          return (None, Err(AccessError::cannot_set_in_multiple_fibers(name)));
+          return (BucketOp::Keep, Err(AccessError::cannot_set_in_multiple_fibers(name)));
         }
         let imp = Arc::clone(&ex.imp);
         let old = imp.state.swap(Arc::new(ServiceImplState { value: Arc::clone(&val), typed_key: Some(tid) }));
         let updated = ServiceSlot { imp: Arc::clone(&imp), value: val, check: Some(typed_check::<S>) };
-        let mut next = cur.clone();
-        let old_named = next.insert(named_key, updated.clone());
-        (Some(next), Ok((imp, old, updated, old_named)))
+        let old_named = Some(ex.clone());
+        (BucketOp::Set(named_key, updated.clone()), Ok((imp, old, updated, old_named)))
       })?;
       let old_typed = old.typed_key.filter(|&old_tid| old_tid != tid).and_then(|old_tid| self.inner.slots.remove_typed_if_id(old_tid, realm, imp.id));
       let prev_typed = self.inner.slots.insert_typed(tid, realm, updated);
@@ -2806,15 +2912,8 @@ impl ServiceRegistry {
         let _old_typed = {
           let _g = lock(&inner.slots_write);
           let named_key = (name_id, realm);
-          let existing = inner.slots.named.try_update_shard(&named_key, |cur| {
-            if let Some(ex) = cur.get(&named_key) {
-              (None, Some(Arc::clone(&ex.imp)))
-            } else {
-              let mut next = cur.clone();
-              next.insert(named_key, slot.clone());
-              (Some(next), None)
-            }
-          });
+          let existing =
+            inner.slots.named.try_update_key(&named_key, |cur| if let Some(ex) = cur { (BucketOp::Keep, Some(Arc::clone(&ex.imp))) } else { (BucketOp::Set(named_key, slot.clone()), None) });
           if let Some(ex_imp) = existing {
             let contended = (ex_imp.ctx.fiber().id() != owner_e.fiber().id() && !owner_e.fiber().is_root()).then(|| {
               let f = owner_e.fiber();
@@ -3672,7 +3771,7 @@ impl Fiber {
     let cache = self.inner.service_cache.load();
     (cache.admission_epoch == admission_epoch)
       .then(|| {
-        cache.entries.get(&key).map(|entry| {
+        cache.entries.with_get(&key, |entry| {
           if entry.optional {
             !self.inner.liveness.is_disposed() && entry.ancestor.as_ref().is_none_or(|a| !a.is_disposed())
           } else {
@@ -3688,18 +3787,22 @@ impl Fiber {
     if cache.admission_epoch != admission_epoch || self.inner.liveness.is_disposed() {
       return None;
     }
-    let entry = cache.named.get(&key)?;
-    if entry.ancestor.as_ref().is_some_and(|a| a.inner.liveness.is_disposed()) {
-      return None;
-    }
-    Some((Some(entry.ancestor.clone().unwrap_or_else(|| self.clone())), entry.optional))
+    cache
+      .named
+      .with_get(&key, |entry| {
+        if entry.ancestor.as_ref().is_some_and(|a| a.inner.liveness.is_disposed()) {
+          return None;
+        }
+        Some((Some(entry.ancestor.clone().unwrap_or_else(|| self.clone())), entry.optional))
+      })
+      .flatten()
   }
   #[inline]
   fn cached_named_active(&self, admission_epoch: u64, key: (u64, u64)) -> Option<bool> {
     let cache = self.inner.service_cache.load();
     (cache.admission_epoch == admission_epoch)
       .then(|| {
-        cache.named.get(&key).map(|entry| {
+        cache.named.with_get(&key, |entry| {
           if entry.optional {
             !self.inner.liveness.is_disposed() && entry.ancestor.as_ref().is_none_or(|a| !a.inner.liveness.is_disposed())
           } else {
@@ -3866,24 +3969,35 @@ impl Fiber {
       Ok(())
     }
   }
-  fn store_service_cache(&self, admission_epoch: u64, key: (TypeId, u64), entry: CachedServiceEntry) {
-    self.inner.service_cache.rcu(|cur| {
-      if self.inner.liveness.is_disposed() || cur.admission_epoch > admission_epoch {
-        return Arc::clone(cur);
+  fn with_service_cache_for_epoch(&self, admission_epoch: u64, f: impl FnOnce(&FiberServiceCache)) {
+    loop {
+      if self.inner.liveness.is_disposed() {
+        return;
       }
-      let mut next = if cur.admission_epoch == admission_epoch { (**cur).clone() } else { FiberServiceCache { admission_epoch, entries: FastHashMap::default(), named: FastHashMap::default() } };
-      next.entries.insert(key, entry.clone());
-      Arc::new(next)
+      let cur = self.inner.service_cache.load();
+      if cur.admission_epoch == admission_epoch {
+        f(&cur);
+        return;
+      }
+      if cur.admission_epoch > admission_epoch {
+        return;
+      }
+      let fresh = Arc::new(FiberServiceCache { admission_epoch, entries: BucketMap::default(), named: BucketMap::default() });
+      let prev = self.inner.service_cache.compare_and_swap(&cur, Arc::clone(&fresh));
+      if Arc::ptr_eq(&prev, &cur) {
+        f(&fresh);
+        return;
+      }
+    }
+  }
+  fn store_service_cache(&self, admission_epoch: u64, key: (TypeId, u64), entry: CachedServiceEntry) {
+    self.with_service_cache_for_epoch(admission_epoch, |cache| {
+      cache.entries.insert(key, entry);
     });
   }
   fn store_named_cache(&self, admission_epoch: u64, key: (u64, u64), entry: CachedAdmissionEntry) {
-    self.inner.service_cache.rcu(|cur| {
-      if self.inner.liveness.is_disposed() || cur.admission_epoch > admission_epoch {
-        return Arc::clone(cur);
-      }
-      let mut next = if cur.admission_epoch == admission_epoch { (**cur).clone() } else { FiberServiceCache { admission_epoch, entries: FastHashMap::default(), named: FastHashMap::default() } };
-      next.named.insert(key, entry.clone());
-      Arc::new(next)
+    self.with_service_cache_for_epoch(admission_epoch, |cache| {
+      cache.named.insert(key, entry);
     });
   }
   fn new_child(parent: Context, runtime: Arc<ComponentRuntime>, config: AnyArc, inject: Inject, options: FiberOptions) -> Self {
