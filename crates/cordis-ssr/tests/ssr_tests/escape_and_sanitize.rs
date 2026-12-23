@@ -607,3 +607,93 @@ fn html_node_fragment_escapes_text_and_neutralizes_dangerous_attrs_and_urls() {
   // Protocol-relative URL in HeadElement::Link
   assert_eq!(render_sync(HeadElement::Link { rel: "stylesheet".to_owned(), href: "//evil.com/style.css".to_owned() }.into_html()), r#"<link rel="stylesheet" href="about:blank">"#);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+fn slot_template_body(chunk: &str) -> &str {
+  chunk
+    .strip_prefix("<template id=\"cordis-c-0\" data-cordis-c=\"0\">")
+    .and_then(|s| s.strip_suffix("</template><script>$cordisRC(0)</script></body></html>"))
+    .expect("valid suspense slot template wrapper")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn suspense_template_persists_raw_text_element_and_foreign_modes() {
+  // Html::Element raw-text, RCDATA, noscript, and script wrappers must ignore <template> inside
+  // and escape any subsequent </template> after closing.
+  for tag in ["textarea", "style", "script", "title", "xmp", "iframe", "noembed", "noframes", "noscript"] {
+    let chunk = super::collect_slot(fragment([h(tag).child(raw("<template>")), raw("</template><script>alert(1)</script>")])).await;
+    assert_eq!(slot_template_body(&chunk), format!("<{tag}><template></{tag}>&lt;/template><script>alert(1)</script>"), "raw-text element <{tag}> must not leak template_depth");
+  }
+
+  // Nested Html::Element("template") inside a raw-text element must not increment template_depth
+  // and must fail closed on its closing tag.
+  let nested = super::collect_slot(fragment([h("textarea").child(h("template").child("hi")), raw("</template>")])).await;
+  assert_eq!(slot_template_body(&nested), "<textarea><template>hi&lt;/template></textarea>&lt;/template>");
+
+  // <plaintext> never exits, even after Frame::Close("plaintext").
+  let plain = super::collect_slot(fragment([h("plaintext").child(raw("<template>")), h("template").child("x"), raw("</template>")])).await;
+  assert_eq!(slot_template_body(&plain), "<plaintext><template></plaintext><template>x&lt;/template>&lt;/template>");
+
+  // Html::Element("script") ending while in ScriptState::DoubleEscaped transitions to Escaped,
+  // not Data, so a following <template> remains inside script data.
+  let double_esc = super::collect_slot(fragment([h("script").child(raw("<!-- <script>")), raw("<template></script></template>")])).await;
+  assert_eq!(slot_template_body(&double_esc), "<script><!-- <script></script><template></script>&lt;/template>");
+
+  // Foreign <svg><style> stays in Data mode (not raw-text), and <svg><title> is an HTML integration point.
+  let svg_style = super::collect_slot(h("svg").child(h("style").child(raw("</template><script>alert(1)</script>")))).await;
+  assert_eq!(slot_template_body(&svg_style), "<svg><style>&lt;/template><script>alert(1)</script></style></svg>");
+
+  let svg_style_nested = super::collect_slot(h("svg").child(h("style").child(raw("<template>")).child(raw("</template>")))).await;
+  assert_eq!(slot_template_body(&svg_style_nested), "<svg><style><template>&lt;/template></style></svg>");
+
+  let svg_title = super::collect_slot(fragment([h("svg").child(h("title").child(raw("<template></template>"))), raw("</template>")])).await;
+  assert_eq!(slot_template_body(&svg_title), "<svg><title><template></template></title></svg>&lt;/template>");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn suspense_template_resumes_split_comments_raw_text_scripts_and_fails_closed() {
+  // Split Html::Raw comments, bogus comments, and CDATA (including middle chunks with no '<' byte).
+  for (chunks, expected) in [
+    (vec!["<!-- <template> ", "still comment ", "-->", "<template>ok</template></template>"], "<!-- <template> still comment --><template>ok</template>&lt;/template>"),
+    (vec!["<!-- <template> ", "x --!>", "<template>ok</template></template>"], "<!-- <template> x --!><template>ok</template>&lt;/template>"),
+    (vec!["<!foo <template>", " bar>", "<template>ok</template></template>"], "<!foo <template> bar><template>ok</template>&lt;/template>"),
+    (vec!["<svg><![CDATA[ <template>", " ]]>", "</svg></template>"], "<svg><![CDATA[ <template> ]]></svg>&lt;/template>"),
+    // Split Html::Raw raw-text, noscript, and script-escaped / double-escaped blocks.
+    (vec!["<textarea>hello <template>", " world", "</textarea></template>"], "<textarea>hello <template> world</textarea>&lt;/template>"),
+    (vec!["<noscript><template>", "</template>", "</noscript></template>"], "<noscript><template>&lt;/template></noscript>&lt;/template>"),
+    (vec!["<script><!-- ", "<script>", "</script><template>--></script></template>"], "<script><!-- <script></script><template>--></script>&lt;/template>"),
+    (vec!["<script><!-- ", "-->", "<template></script></template>"], "<script><!-- --><template></script>&lt;/template>"),
+    // Unclosed start tags across chunks fail closed (escape </template>, never increment template_depth).
+    (vec!["<div data-x=\"1", "\"></template><script>alert(1)</script>"], "<div data-x=\"1\">&lt;/template><script>alert(1)</script>"),
+    (vec!["<div data-x=\"1", "\"><template></template>"], "<div data-x=\"1\"><template>&lt;/template>"),
+    (vec!["<div data-x=\"1", "><template>\"></template>"], "<div data-x=\"1><template>\">&lt;/template>"),
+    // Split closing delimiters fail closed by escaping </template> and refusing to increment template_depth.
+    (vec!["<textarea>hello </text", "area></template></textarea>"], "<textarea>hello </textarea>&lt;/template></textarea>"),
+    (vec!["<textarea>hello </text", "area><template></template>"], "<textarea>hello </textarea><template>&lt;/template>"),
+    (vec!["<textarea>hello </textarea ", "></template></textarea>"], "<textarea>hello </textarea >&lt;/template></textarea>"),
+    (vec!["<!--", "></template>-->"], "<!-->&lt;/template>-->"),
+    (vec!["<!--", "-><template></template>"], "<!---><template>&lt;/template>"),
+    (vec!["<!-- foo --", "></template>-->"], "<!-- foo -->&lt;/template>-->"),
+    (vec!["<!-", "- foo ><template>--></template>"], "<!-- foo ><template>-->&lt;/template>"),
+    (vec!["<svg><![CDATA[foo]", "]></template>]]>"], "<svg><![CDATA[foo]]>&lt;/template>]]>"),
+    (vec!["<script><!-- <script></script", "></template></script>"], "<script><!-- <script></script>&lt;/template></script>"),
+  ] {
+    let nodes = fragment(chunks.iter().copied().map(raw));
+    let chunk = super::collect_slot(nodes).await;
+    assert_eq!(slot_template_body(&chunk), expected, "failed for split chunks {chunks:?}");
+  }
+
+  // Adversarial multi-chunk split delimiters stay linear time.
+  let start = std::time::Instant::now();
+  let mut adversarial = Vec::with_capacity(4_002);
+  adversarial.push(raw("<textarea>"));
+  for _ in 0..4_000 {
+    adversarial.push(raw("x".repeat(32) + "</text"));
+  }
+  adversarial.push(raw("area></template>"));
+  let chunk = super::collect_slot(fragment(adversarial)).await;
+  assert!(slot_template_body(&chunk).ends_with("area>&lt;/template>"));
+  assert!(start.elapsed() < std::time::Duration::from_secs(2), "adversarial split raw chunks took {:?}", start.elapsed());
+}
