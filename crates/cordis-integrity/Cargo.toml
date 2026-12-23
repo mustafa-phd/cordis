@@ -9,7 +9,7 @@ repository.workspace = true
 
 [features]
 default = []
-pqc = ["dep:fips203", "dep:fips204"]
+pqc = ["dep:fips203", "dep:fips204", "dep:zeroize"]
 ledger = []
 
 [dependencies]
@@ -19,6 +19,7 @@ fips204 = { workspace = true, optional = true }
 postcard = { workspace = true }
 serde = { workspace = true }
 sha2 = { workspace = true }
+zeroize = { version = "1.9", default-features = false, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 fips203 = { workspace = true, features = ["default-rng"], optional = true }

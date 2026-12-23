@@ -2760,6 +2760,7 @@ impl InstanceFactory {
       self.log_sink.clone(),
     );
     let (mut store, deadline_tick) = configure_store(&self.engine, state, &self.plugin_name, &self.limits, &self.tick_epoch, Some(&self.aborted))?;
+    let init_started = self.limits.max_call_duration.map(|_| Instant::now());
     let bindings = match run_with_timeout(self.limits.max_call_duration, self.plugin_pre.instantiate_async(&mut store)).await {
       Ok(Ok(bindings)) => bindings,
       Ok(Err(e)) => {
@@ -2772,8 +2773,17 @@ impl InstanceFactory {
       }
     };
     store.data_mut().reset_host_call_budget(self.limits.effective_init_fuel());
-    let apply_outcome =
-      run_with_timeout(self.limits.max_call_duration, with_active_plugin_fiber(self.resources.fiber_id(), bindings.cordis_plugin_guest().call_apply(&mut store, &self.config_bytes))).await;
+    let apply_outcome = match (self.limits.max_call_duration, init_started) {
+      (Some(total), Some(started)) => {
+        let remaining = total.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+          Err(total)
+        } else {
+          run_with_timeout(Some(remaining), with_active_plugin_fiber(self.resources.fiber_id(), bindings.cordis_plugin_guest().call_apply(&mut store, &self.config_bytes))).await.map_err(|_| total)
+        }
+      }
+      _ => run_with_timeout(None, with_active_plugin_fiber(self.resources.fiber_id(), bindings.cordis_plugin_guest().call_apply(&mut store, &self.config_bytes))).await,
+    };
     match apply_outcome {
       Ok(Ok(Ok(()))) => {
         store.data_mut().flush_stdio();
@@ -2900,7 +2910,8 @@ impl InstancePool {
       let task_id = s.next_replenish_id;
       s.next_replenish_id = s.next_replenish_id.wrapping_add(1);
       let pool = Arc::clone(self);
-      let handle = tokio::spawn(async move {
+      let inherited_stack = current_active_plugin_stack();
+      let handle = tokio::spawn(with_inherited_plugin_stack(inherited_stack, async move {
         let guard = ReplenishGuard { pool: Arc::clone(&pool), task_id, _permit: permit, committed: false };
         if pool.disposed.load(Ordering::Acquire) || pool.factory.aborted.load(Ordering::Acquire) {
           return;
@@ -2912,7 +2923,7 @@ impl InstancePool {
         {
           drop(discarded);
         }
-      });
+      }));
       s.replenish_tasks.insert(task_id, handle.abort_handle());
     }
   }

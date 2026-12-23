@@ -11,6 +11,7 @@ use fips203::traits::{Decaps, Encaps, KeyGen as KemKeyGen, SerDes as KemSerDes};
 use fips204::ml_dsa_65;
 use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 use crate::{Blake3Hash, Blake3Hasher, IntegrityError, MAX_ML_DSA_65_CONTEXT_LEN, blake3_derive_key, blake3_hash, blake3_keyed_hash, constant_time_eq_32, ser_err, to_arr};
 
@@ -30,9 +31,7 @@ fn check_pqc_ctx(c: &[u8]) -> Result<(), IntegrityError> {
 }
 
 fn zeroize_bytes(buf: &mut [u8]) {
-  buf.fill(0);
-  core::hint::black_box(buf);
-  core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+  buf.zeroize();
 }
 
 macro_rules! impl_pqc_serde {
@@ -155,6 +154,9 @@ impl MlDsa65PublicKey {
 
   #[must_use]
   pub fn verify(&self, msg: &[u8], sig: &MlDsa65Signature, ctx: &[u8]) -> bool {
+    if ctx.len() > ML_DSA_65_MAX_CONTEXT_LEN {
+      return false;
+    }
     self.inner.key.verify(msg, sig.as_bytes(), ctx)
   }
 
@@ -188,9 +190,9 @@ pub struct MlDsa65SecretKey {
 
 impl Drop for MlDsa65SecretKey {
   fn drop(&mut self) {
-    // Explicitly drop the boxed FIPS 204 PrivateKey (which implements ZeroizeOnDrop)
-    // and emit a compiler fence so secret material is wiped before deallocation.
-    drop(self.inner.take());
+    if let Some(mut sk) = self.inner.take() {
+      sk.zeroize();
+    }
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
   }
 }
@@ -316,6 +318,13 @@ impl SessionKey {
 pub struct MlKem768Receiver {
   dk: ml_kem_768::DecapsKey,
   ek_bytes: Box<[u8; ML_KEM_768_EK_LEN]>,
+}
+
+impl Drop for MlKem768Receiver {
+  fn drop(&mut self) {
+    self.dk.zeroize();
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+  }
 }
 
 impl fmt::Debug for MlKem768Receiver {
