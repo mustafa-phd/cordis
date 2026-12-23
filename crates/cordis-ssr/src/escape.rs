@@ -5,30 +5,37 @@ use std::borrow::Cow;
 
 pub const VOID_TAGS: [&str; 13] = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"];
 
-fn lower_ascii_stack<'a, const N: usize>(s: &str, buf: &'a mut [u8; N]) -> Option<&'a [u8]> {
-  let bytes = s.as_bytes();
-  if bytes.len() > N {
-    return None;
-  }
-  for (dst, &b) in buf.iter_mut().zip(bytes) {
-    *dst = b.to_ascii_lowercase();
-  }
-  Some(&buf[..bytes.len()])
+fn lower_ascii<'a>(s: &str, buf: &'a mut [u8; 16]) -> Option<&'a [u8]> {
+  let b = s.as_bytes();
+  (b.len() <= 16).then(|| {
+    for (dst, &c) in buf.iter_mut().zip(b) {
+      *dst = c.to_ascii_lowercase();
+    }
+    &buf[..b.len()]
+  })
+}
+
+macro_rules! is_ascii_lower {
+  ($s:expr, $pat:pat) => {
+    lower_ascii($s, &mut [0; 16]).is_some_and(|l| matches!(l, $pat))
+  };
 }
 
 fn has_ascii_prefix(s: &str, prefix: &[u8]) -> bool {
   s.as_bytes().get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
-
 fn push_ascii_lowercase(s: &str, out: &mut String) {
   if !s.bytes().any(|b| b.is_ascii_uppercase()) {
-    out.push_str(s);
-    return;
+    return out.push_str(s);
   }
   out.reserve(s.len());
-  for c in s.chars() {
-    out.push(c.to_ascii_lowercase());
-  }
+  out.extend(s.chars().map(|c| c.to_ascii_lowercase()));
+}
+fn name_len(s: &str) -> usize {
+  s.bytes().take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':')).count()
+}
+fn is_tag_boundary(s: &str, n: usize, allow_gt: bool) -> bool {
+  s.as_bytes().get(n).is_none_or(|&c| c.is_ascii_whitespace() || c == b'/' || (allow_gt && c == b'>'))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -41,8 +48,8 @@ enum TagKind {
 }
 
 fn classify_tag(tag: &str) -> TagKind {
-  let mut buf = [0u8; 16];
-  let Some(low) = lower_ascii_stack(tag, &mut buf) else {
+  let mut buf = [0; 16];
+  let Some(low) = lower_ascii(tag, &mut buf) else {
     return TagKind::Other;
   };
   match low {
@@ -57,50 +64,27 @@ fn classify_tag(tag: &str) -> TagKind {
   }
 }
 
-fn is_allowed_attr(n: &str) -> bool {
-  let mut buf = [0u8; 16];
-  let Some(low) = lower_ascii_stack(n, &mut buf) else {
-    return false;
-  };
-  matches!(low, b"alt" | b"class" | b"href" | b"id" | b"rel" | b"role" | b"src" | b"srcset" | b"target" | b"title")
-}
-
-fn is_safe_url_scheme(s: &str) -> bool {
-  let mut buf = [0u8; 16];
-  let Some(low) = lower_ascii_stack(s, &mut buf) else {
-    return false;
-  };
-  matches!(low, b"http" | b"https" | b"mailto" | b"tel")
-}
-
-fn name_len(s: &str) -> usize {
-  let ok = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':');
-  s.bytes().take_while(ok).count()
-}
-
-pub fn is_void_tag(t: &str) -> bool {
-  let mut buf = [0u8; 16];
-  let Some(low) = lower_ascii_stack(t, &mut buf) else {
-    return false;
-  };
-  matches!(low, b"area" | b"base" | b"br" | b"col" | b"embed" | b"hr" | b"img" | b"input" | b"link" | b"meta" | b"source" | b"track" | b"wbr")
-}
-
-pub fn is_url_attr(n: &str) -> bool {
-  let mut buf = [0u8; 16];
-  let Some(low) = lower_ascii_stack(n, &mut buf) else {
-    return false;
-  };
-  matches!(low, b"src" | b"href" | b"cite" | b"data" | b"action" | b"poster" | b"formaction" | b"xlink:href")
-}
-
 macro_rules! preds { ($($v:vis fn $f:ident($a:ident) = $e:expr;)*) => {$( $v fn $f($a: &str) -> bool { $e } )*}; }
 preds!(
-    pub(crate) fn valid_name(n) = !n.is_empty() && name_len(n) == n.len();
-    pub fn is_event_handler_attr(n) = n.len() > 2 && n.as_bytes()[..2].eq_ignore_ascii_case(b"on");
-    pub fn is_srcdoc_attr(n) = n.eq_ignore_ascii_case("srcdoc");
-    pub fn is_srcset_attr(n) = n.eq_ignore_ascii_case("srcset");
+  fn is_allowed_attr(n) = is_ascii_lower!(n, b"alt" | b"class" | b"href" | b"id" | b"rel" | b"role" | b"src" | b"srcset" | b"target" | b"title");
+  fn is_safe_url_scheme(s) = is_ascii_lower!(s, b"http" | b"https" | b"mailto" | b"tel");
+  pub fn is_void_tag(t) = is_ascii_lower!(t, b"area" | b"base" | b"br" | b"col" | b"embed" | b"hr" | b"img" | b"input" | b"link" | b"meta" | b"source" | b"track" | b"wbr");
+  pub fn is_url_attr(n) = is_ascii_lower!(n, b"src" | b"href" | b"cite" | b"data" | b"action" | b"poster" | b"formaction" | b"xlink:href");
+  pub(crate) fn valid_name(n) = !n.is_empty() && name_len(n) == n.len();
+  pub fn is_event_handler_attr(n) = n.len() > 2 && n.as_bytes()[..2].eq_ignore_ascii_case(b"on");
+  pub fn is_srcdoc_attr(n) = n.eq_ignore_ascii_case("srcdoc");
+  pub fn is_srcset_attr(n) = n.eq_ignore_ascii_case("srcset");
+  fn is_font_breakout_attr(n) = is_ascii_lower!(n, b"color" | b"face" | b"size");
+  fn is_annotation_xml_html_encoding(v) = v.eq_ignore_ascii_case("text/html") || v.eq_ignore_ascii_case("application/xhtml+xml");
 );
+
+fn is_foreign_breakout_tag_name(tag: &str) -> bool {
+  const TAGS: &[&[u8]] = &[
+    b"b", b"big", b"blockquote", b"body", b"br", b"center", b"code", b"dd", b"div", b"dl", b"dt", b"em", b"embed", b"h1", b"h2", b"h3", b"h4", b"h5", b"h6", b"head", b"hr", b"i", b"img", b"li",
+    b"listing", b"menu", b"meta", b"nobr", b"ol", b"p", b"pre", b"ruby", b"s", b"small", b"span", b"strike", b"strong", b"sub", b"sup", b"table", b"tt", b"u", b"ul", b"var",
+  ];
+  lower_ascii(tag, &mut [0; 16]).is_some_and(|low| TAGS.binary_search(&low).is_ok())
+}
 
 type FindFn = fn(&str, usize) -> Option<usize>;
 type EmitFn = fn(&str, usize, &mut String) -> usize;
@@ -137,89 +121,8 @@ def_esc!(
     escape_script_json, write_escaped_script_json, |s: &str, i: usize| s[i..].find(['<', '>', '&', '\u{2028}', '\u{2029}']).map(|r| i + r), |s: &str, p: usize, o: &mut String| { let c = s[p..].chars().next().expect("valid"); o.push_str(match c { '<' => r"\u003c", '>' => r"\u003e", '&' => r"\u0026", '\u{2028}' => r"\u2028", _ => r"\u2029" }); c.len_utf8() };
 );
 
-fn is_template_raw_text_tag(tag: &str) -> bool {
-  let mut buf = [0u8; 10];
-  let Some(low) = lower_ascii_stack(tag, &mut buf) else {
-    return false;
-  };
-  matches!(low, b"iframe" | b"noembed" | b"noframes" | b"script" | b"style" | b"textarea" | b"title" | b"xmp")
-}
-
 fn hash_tag_ascii_lower(tag: &str) -> u64 {
-  let mut h = 0xcbf2_9ce4_8422_2325u64;
-  for b in tag.bytes() {
-    h ^= u64::from(b.to_ascii_lowercase());
-    h = h.wrapping_mul(0x0100_0000_01b3);
-  }
-  h
-}
-
-fn is_foreign_breakout_tag_name(tag: &str) -> bool {
-  let mut buf = [0u8; 12];
-  let Some(low) = lower_ascii_stack(tag, &mut buf) else {
-    return false;
-  };
-  matches!(
-    low,
-    b"b"
-      | b"big"
-      | b"blockquote"
-      | b"body"
-      | b"br"
-      | b"center"
-      | b"code"
-      | b"dd"
-      | b"div"
-      | b"dl"
-      | b"dt"
-      | b"em"
-      | b"embed"
-      | b"h1"
-      | b"h2"
-      | b"h3"
-      | b"h4"
-      | b"h5"
-      | b"h6"
-      | b"head"
-      | b"hr"
-      | b"i"
-      | b"img"
-      | b"li"
-      | b"listing"
-      | b"menu"
-      | b"meta"
-      | b"nobr"
-      | b"ol"
-      | b"p"
-      | b"pre"
-      | b"ruby"
-      | b"s"
-      | b"small"
-      | b"span"
-      | b"strong"
-      | b"strike"
-      | b"sub"
-      | b"sup"
-      | b"table"
-      | b"tt"
-      | b"u"
-      | b"ul"
-      | b"var"
-  )
-}
-
-fn is_font_breakout_attr(name: &str) -> bool {
-  name.eq_ignore_ascii_case("color") || name.eq_ignore_ascii_case("face") || name.eq_ignore_ascii_case("size")
-}
-
-fn is_annotation_xml_html_encoding(val: &str) -> bool {
-  val.eq_ignore_ascii_case("text/html") || val.eq_ignore_ascii_case("application/xhtml+xml")
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ForeignNs {
-  Svg,
-  Math,
+  tag.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b.to_ascii_lowercase())).wrapping_mul(0x0100_0000_01b3))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -229,10 +132,10 @@ enum Integration {
   MathText,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum ScanScope {
-  HtmlTemplate,
-  Foreign { ns: ForeignNs, integration: Integration, tag_hash: u64, html_depth: u32 },
+  Template,
+  Foreign { svg: bool, integration: Integration, tag_hash: u64, html_depth: u32 },
 }
 
 #[derive(Default)]
@@ -242,67 +145,45 @@ pub(crate) struct TemplateScanState {
 }
 
 impl TemplateScanState {
-  const MAX_FOREIGN_SEARCH: usize = 64;
-
   fn in_foreign_for_start_tag(&self, tag: &str) -> bool {
     match self.stack.last() {
-      None | Some(ScanScope::HtmlTemplate) => false,
-      Some(ScanScope::Foreign { html_depth, .. }) if *html_depth > 0 => false,
-      Some(ScanScope::Foreign { integration: Integration::None, .. }) => true,
-      Some(ScanScope::Foreign { integration: Integration::Html, .. }) => false,
-      Some(ScanScope::Foreign { integration: Integration::MathText, .. }) => tag.eq_ignore_ascii_case("mglyph") || tag.eq_ignore_ascii_case("malignmark"),
+      Some(ScanScope::Foreign { html_depth: 0, integration: Integration::None, .. }) => true,
+      Some(ScanScope::Foreign { html_depth: 0, integration: Integration::MathText, .. }) => tag.eq_ignore_ascii_case("mglyph") || tag.eq_ignore_ascii_case("malignmark"),
+      _ => false,
     }
   }
-
-  fn in_foreign_for_cdata(&self) -> bool {
-    matches!(self.stack.last(), Some(ScanScope::Foreign { html_depth: 0, .. }))
-  }
-
   fn pop_foreign_until_html_or_integration(&mut self) {
-    while let Some(ScanScope::Foreign { integration: Integration::None, .. }) = self.stack.last() {
+    while matches!(self.stack.last(), Some(ScanScope::Foreign { integration: Integration::None, .. })) {
       self.stack.pop();
     }
   }
-
-  fn foreign_integration(ns: ForeignNs, tag: &str, html_encoding: bool) -> Integration {
-    let mut buf = [0u8; 16];
-    let Some(low) = lower_ascii_stack(tag, &mut buf) else {
-      return Integration::None;
-    };
-    match ns {
-      ForeignNs::Svg if matches!(low, b"foreignobject" | b"desc" | b"title") => Integration::Html,
-      ForeignNs::Math if matches!(low, b"mi" | b"mo" | b"mn" | b"ms" | b"mtext") => Integration::MathText,
-      ForeignNs::Math if low == b"annotation-xml" && html_encoding => Integration::Html,
+  fn foreign_integration(svg: bool, tag: &str, html_encoding: bool) -> Integration {
+    lower_ascii(tag, &mut [0; 16]).map_or(Integration::None, |low| match (svg, low) {
+      (true, b"foreignobject" | b"desc" | b"title") => Integration::Html,
+      (false, b"mi" | b"mo" | b"mn" | b"ms" | b"mtext") => Integration::MathText,
+      (false, b"annotation-xml") if html_encoding => Integration::Html,
       _ => Integration::None,
-    }
+    })
   }
-
   fn on_start_tag(&mut self, tag: &str, self_closing: bool, font_breakout: bool, html_encoding: bool, raw_text_self_contained: bool) -> bool {
     if self.in_foreign_for_start_tag(tag) {
       if is_foreign_breakout_tag_name(tag) || (tag.eq_ignore_ascii_case("font") && font_breakout) {
         self.pop_foreign_until_html_or_integration();
       } else {
-        if !self_closing && let Some(&ScanScope::Foreign { ns, .. }) = self.stack.last() {
-          let integration = Self::foreign_integration(ns, tag, html_encoding);
-          self.stack.push(ScanScope::Foreign { ns, integration, tag_hash: hash_tag_ascii_lower(tag), html_depth: 0 });
+        if !self_closing && let Some(&ScanScope::Foreign { svg, .. }) = self.stack.last() {
+          self.stack.push(ScanScope::Foreign { svg, integration: Self::foreign_integration(svg, tag, html_encoding), tag_hash: hash_tag_ascii_lower(tag), html_depth: 0 });
         }
         return false;
       }
     }
-    if tag.eq_ignore_ascii_case("svg") {
+    if tag.eq_ignore_ascii_case("svg") || tag.eq_ignore_ascii_case("math") {
       if !self_closing {
-        self.stack.push(ScanScope::Foreign { ns: ForeignNs::Svg, integration: Integration::None, tag_hash: hash_tag_ascii_lower("svg"), html_depth: 0 });
-      }
-      return false;
-    }
-    if tag.eq_ignore_ascii_case("math") {
-      if !self_closing {
-        self.stack.push(ScanScope::Foreign { ns: ForeignNs::Math, integration: Integration::None, tag_hash: hash_tag_ascii_lower("math"), html_depth: 0 });
+        self.stack.push(ScanScope::Foreign { svg: tag.len() == 3, integration: Integration::None, tag_hash: hash_tag_ascii_lower(tag), html_depth: 0 });
       }
       return false;
     }
     if tag.eq_ignore_ascii_case("template") {
-      self.stack.push(ScanScope::HtmlTemplate);
+      self.stack.push(ScanScope::Template);
       self.template_depth += 1;
       return false;
     }
@@ -314,45 +195,34 @@ impl TemplateScanState {
     }
     true
   }
-
   fn on_start_tag_raw(&mut self, tag: &str, attrs: &str, self_closing: bool) -> bool {
-    let mut font_breakout = false;
-    let mut html_encoding = false;
+    let (mut font_breakout, mut html_encoding) = (false, false);
     if tag.eq_ignore_ascii_case("font") || tag.eq_ignore_ascii_case("annotation-xml") {
       let mut s = attrs;
       while let Some((name, val, rest)) = scan_html_attr(s) {
         s = rest;
-        if is_font_breakout_attr(name) {
-          font_breakout = true;
-        }
-        if name.eq_ignore_ascii_case("encoding") && val.is_some_and(is_annotation_xml_html_encoding) {
-          html_encoding = true;
-        }
+        font_breakout |= is_font_breakout_attr(name);
+        html_encoding |= name.eq_ignore_ascii_case("encoding") && val.is_some_and(is_annotation_xml_html_encoding);
       }
     }
-    let raw_text_self_contained = is_template_raw_text_tag(tag) || tag.eq_ignore_ascii_case("noscript") || tag.eq_ignore_ascii_case("plaintext");
-    self.on_start_tag(tag, self_closing, font_breakout, html_encoding, raw_text_self_contained)
+    self.on_start_tag(tag, self_closing, font_breakout, html_encoding, classify_tag(tag) == TagKind::RawDrop)
   }
-
   pub(crate) fn on_element_open(&mut self, tag: &str, attrs: &[(&str, Cow<'static, str>)]) {
     let font_breakout = tag.eq_ignore_ascii_case("font") && attrs.iter().any(|(k, _)| is_font_breakout_attr(k));
     let html_encoding = tag.eq_ignore_ascii_case("annotation-xml") && attrs.iter().any(|(k, v)| k.eq_ignore_ascii_case("encoding") && is_annotation_xml_html_encoding(v));
     self.on_start_tag(tag, false, font_breakout, html_encoding, false);
   }
-
   fn on_template_close(&mut self) -> bool {
-    if self.template_depth > 0 && matches!(self.stack.last(), Some(ScanScope::HtmlTemplate)) {
+    let ok = self.template_depth > 0 && matches!(self.stack.last(), Some(ScanScope::Template));
+    if ok {
       self.stack.pop();
       self.template_depth -= 1;
-      true
-    } else {
-      false
     }
+    ok
   }
-
   pub(crate) fn on_end_tag(&mut self, tag: &str) {
     match self.stack.last_mut() {
-      None | Some(ScanScope::HtmlTemplate) => {}
+      None | Some(ScanScope::Template) => {}
       Some(ScanScope::Foreign { tag_hash, html_depth, .. }) if *html_depth > 0 => {
         if *tag_hash == hash_tag_ascii_lower(tag) {
           self.stack.pop();
@@ -362,23 +232,18 @@ impl TemplateScanState {
       }
       Some(ScanScope::Foreign { integration, .. }) => {
         if *integration == Integration::None && (tag.eq_ignore_ascii_case("br") || tag.eq_ignore_ascii_case("p")) {
-          self.pop_foreign_until_html_or_integration();
-          return;
+          return self.pop_foreign_until_html_or_integration();
         }
-        let target = hash_tag_ascii_lower(tag);
-        let len = self.stack.len();
-        let start = len.saturating_sub(Self::MAX_FOREIGN_SEARCH);
+        let (target, len) = (hash_tag_ascii_lower(tag), self.stack.len());
+        let start = len.saturating_sub(64);
         let mut hit_cap = start > 0;
         for idx in (start..len).rev() {
           match self.stack[idx] {
-            ScanScope::HtmlTemplate => {
+            ScanScope::Template => {
               hit_cap = false;
               break;
             }
-            ScanScope::Foreign { tag_hash, .. } if tag_hash == target => {
-              self.stack.truncate(idx);
-              return;
-            }
+            ScanScope::Foreign { tag_hash, .. } if tag_hash == target => return self.stack.truncate(idx),
             ScanScope::Foreign { .. } => {}
           }
         }
@@ -388,7 +253,6 @@ impl TemplateScanState {
       }
     }
   }
-
   pub(crate) fn on_element_close(&mut self, tag: &str) -> bool {
     if tag.eq_ignore_ascii_case("template") {
       self.on_template_close()
@@ -397,27 +261,19 @@ impl TemplateScanState {
       true
     }
   }
-
   pub(crate) fn close_unclosed_templates(&self, out: &mut String) {
-    for _ in 0..self.template_depth {
-      out.push_str("</template>");
-    }
+    (0..self.template_depth).for_each(|_| out.push_str("</template>"));
   }
 }
 
 fn is_template_close_at(rest: &str) -> bool {
-  let Some(after_slash) = rest.strip_prefix("</") else {
-    return false;
-  };
-  after_slash.len() >= 8 && after_slash.as_bytes()[..8].eq_ignore_ascii_case(b"template") && after_slash.as_bytes().get(8).is_none_or(|c| c.is_ascii_whitespace() || matches!(c, b'/' | b'>'))
+  rest.strip_prefix("</").is_some_and(|a| has_ascii_prefix(a, b"template") && is_tag_boundary(a, 8, true))
 }
-
-fn escape_template_closes_in(s: &str, mut i: usize, emit_escape: &mut impl FnMut(usize)) {
-  let b = s.as_bytes();
-  while let Some(rel) = memchr(b'<', &b[i..]) {
+fn escape_template_closes_in(s: &str, mut i: usize, emit: &mut impl FnMut(usize)) {
+  while let Some(rel) = memchr(b'<', &s.as_bytes()[i..]) {
     let pos = i + rel;
     if is_template_close_at(&s[pos..]) {
-      emit_escape(pos);
+      emit(pos);
       i = pos + 10;
     } else {
       i = pos + 1;
@@ -426,33 +282,19 @@ fn escape_template_closes_in(s: &str, mut i: usize, emit_escape: &mut impl FnMut
 }
 
 fn scan_template_escapes(s: &str, state: &mut TemplateScanState, mut emit_escape: impl FnMut(usize)) {
-  let b = s.as_bytes();
-  let mut i = 0;
+  let (b, mut i) = (s.as_bytes(), 0);
   while let Some(rel) = memchr(b'<', &b[i..]) {
-    let pos = i + rel;
-    let rest = &s[pos..];
-    let after_lt = &s[pos + 1..];
+    let (pos, rest, after_lt) = (i + rel, &s[i + rel..], &s[i + rel + 1..]);
     if after_lt.starts_with(['!', '?']) {
-      if rest.starts_with("<!--") {
-        if let Some(len) = scan_html_comment(rest) {
-          i = pos + len;
-        } else {
-          escape_template_closes_in(s, pos + 4, &mut emit_escape);
-          return;
-        }
-      } else if state.in_foreign_for_cdata() && after_lt.as_bytes().get(..8).is_some_and(|h| h.eq_ignore_ascii_case(b"![cdata[")) {
-        if let Some(end) = after_lt[8..].find("]]>") {
-          i = pos + 12 + end;
-        } else {
-          escape_template_closes_in(s, pos + 9, &mut emit_escape);
-          return;
-        }
-      } else if let Some(gt) = memchr(b'>', after_lt.as_bytes()) {
-        i = pos + 1 + gt + 1;
+      let (end, fail_off) = if rest.starts_with("<!--") {
+        (scan_html_comment(rest).map(|l| pos + l), 4)
+      } else if matches!(state.stack.last(), Some(ScanScope::Foreign { html_depth: 0, .. })) && has_ascii_prefix(after_lt, b"![cdata[") {
+        (after_lt[8..].find("]]>").map(|e| pos + 12 + e), 9)
       } else {
-        escape_template_closes_in(s, pos + 2, &mut emit_escape);
-        return;
-      }
+        (memchr(b'>', after_lt.as_bytes()).map(|gt| pos + 2 + gt), 2)
+      };
+      let Some(next) = end else { return escape_template_closes_in(s, pos + fail_off, &mut emit_escape) };
+      i = next;
     } else if let Some(after_slash) = after_lt.strip_prefix('/') {
       if is_template_close_at(rest) {
         if !state.on_template_close() {
@@ -461,7 +303,7 @@ fn scan_template_escapes(s: &str, state: &mut TemplateScanState, mut emit_escape
         i = pos + 10;
       } else {
         let n = name_len(after_slash);
-        if n > 0 && after_slash.as_bytes().get(n).is_none_or(|c| c.is_ascii_whitespace() || matches!(c, b'/' | b'>')) {
+        if n > 0 && is_tag_boundary(after_slash, n, true) {
           state.on_end_tag(&after_slash[..n]);
         }
         i = pos + 2 + n;
@@ -471,73 +313,55 @@ fn scan_template_escapes(s: &str, state: &mut TemplateScanState, mut emit_escape
         i = pos + 1;
         continue;
       };
-      let next_i = s.len() - tail.len();
-      let n = name_len(header);
+      let (next_i, n) = (s.len() - tail.len(), name_len(header));
       let tag = &header[..n];
-      let boundary = header.as_bytes().get(n).is_none_or(|c| c.is_ascii_whitespace() || *c == b'/');
-      if !boundary || !state.on_start_tag_raw(tag, &header[n..], self_closing) {
-        i = next_i;
-      } else if tag.eq_ignore_ascii_case("plaintext") {
-        escape_template_closes_in(s, next_i, &mut emit_escape);
-        return;
-      } else if tag.eq_ignore_ascii_case("noscript") {
-        let end = find_raw_tag_close(&s[next_i..], tag).map_or(s.len(), |(_, e)| next_i + e);
-        escape_template_closes_in(&s[..end], next_i, &mut emit_escape);
-        i = end;
-      } else if is_template_raw_text_tag(tag) {
-        if let Some((_, end)) = find_raw_tag_close(&s[next_i..], tag) {
+      i = next_i;
+      if is_tag_boundary(header, n, false) && state.on_start_tag_raw(tag, &header[n..], self_closing) {
+        if tag.eq_ignore_ascii_case("plaintext") {
+          return escape_template_closes_in(s, next_i, &mut emit_escape);
+        } else if tag.eq_ignore_ascii_case("noscript") {
+          i = find_raw_tag_close(&s[next_i..], tag).map_or(s.len(), |(_, e)| next_i + e);
+          escape_template_closes_in(&s[..i], next_i, &mut emit_escape);
+        } else if classify_tag(tag) == TagKind::RawDrop {
+          let Some((_, end)) = find_raw_tag_close(&s[next_i..], tag) else {
+            return escape_template_closes_in(s, next_i, &mut emit_escape);
+          };
           i = next_i + end;
-        } else {
-          escape_template_closes_in(s, next_i, &mut emit_escape);
-          return;
         }
-      } else {
-        i = next_i;
       }
     } else {
       i = pos + 1;
     }
   }
 }
-
 pub(crate) fn write_escaped_template_with_state(s: &str, out: &mut String, state: &mut TemplateScanState) {
   if memchr(b'<', s.as_bytes()).is_none() {
-    out.push_str(s);
-    return;
+    return out.push_str(s);
   }
   let mut last = 0;
   scan_template_escapes(s, state, |pos| {
-    out.push_str(&s[last..pos]);
-    out.push_str("&lt;");
+    out.extend([&s[last..pos], "&lt;"]);
     last = pos + 1;
   });
   out.push_str(&s[last..]);
 }
-
 pub fn write_escaped_template(s: &str, o: &mut String) {
   write_escaped_template_with_state(s, o, &mut TemplateScanState::default());
 }
-
 pub fn escape_template(s: &str) -> Cow<'_, str> {
   if memchr(b'<', s.as_bytes()).is_none() {
     return Cow::Borrowed(s);
   }
-  let mut state = TemplateScanState::default();
-  let mut out: Option<String> = None;
-  let mut last = 0;
+  let (mut state, mut out, mut last) = (TemplateScanState::default(), None::<String>, 0);
   scan_template_escapes(s, &mut state, |pos| {
     let buf = out.get_or_insert_with(|| String::with_capacity(s.len() + 8));
-    buf.push_str(&s[last..pos]);
-    buf.push_str("&lt;");
+    buf.extend([&s[last..pos], "&lt;"]);
     last = pos + 1;
   });
-  match out {
-    Some(mut buf) => {
-      buf.push_str(&s[last..]);
-      Cow::Owned(buf)
-    }
-    None => Cow::Borrowed(s),
-  }
+  out.map_or(Cow::Borrowed(s), |mut buf| {
+    buf.push_str(&s[last..]);
+    Cow::Owned(buf)
+  })
 }
 
 fn is_protocol_relative(t: &str) -> bool {
@@ -566,35 +390,29 @@ fn srcset_descriptor_end(t: &str) -> usize {
 pub fn sanitize_srcset_attr(srcset: &str) -> Cow<'_, str> {
   let (mut out, mut r, mut chg) = (String::new(), srcset, false);
   while !r.is_empty() {
-    let ws = r.find(|c: char| !c.is_ascii_whitespace() && c != ',');
-    let (w, rest) = r.split_at(ws.unwrap_or(r.len()));
+    let (w, rest) = r.split_at(r.find(|c: char| !c.is_ascii_whitespace() && c != ',').unwrap_or(r.len()));
     out.push_str(w);
     if rest.is_empty() {
       break;
     }
-    let sp = rest.find(|c: char| c.is_ascii_whitespace());
-    let (u, t) = rest.split_at(sp.unwrap_or(rest.len()));
+    let (u, t) = rest.split_at(rest.find(|c: char| c.is_ascii_whitespace()).unwrap_or(rest.len()));
     let trimmed = u.trim_end_matches(',');
-    let trail = &u[trimmed.len()..];
     let cl = sanitize_url_attr(trimmed);
     chg |= cl.as_ref() != trimmed;
-    out.push_str(&cl);
-    let end = if !trail.is_empty() {
-      out.push_str(trail);
-      0
-    } else {
-      srcset_descriptor_end(t)
-    };
+    out.extend([cl.as_ref(), &u[trimmed.len()..]]);
+    let end = if trimmed.len() < u.len() { 0 } else { srcset_descriptor_end(t) };
     out.push_str(&t[..end]);
     r = &t[end..];
   }
   if chg { Cow::Owned(out) } else { Cow::Borrowed(srcset) }
 }
 pub(crate) fn clean_attr<'a>(n: &str, v: &'a str) -> Cow<'a, str> {
-  match () {
-    _ if is_url_attr(n) => sanitize_url_attr(v),
-    _ if is_srcset_attr(n) => sanitize_srcset_attr(v),
-    _ => Cow::Borrowed(v),
+  if is_url_attr(n) {
+    sanitize_url_attr(v)
+  } else if is_srcset_attr(n) {
+    sanitize_srcset_attr(v)
+  } else {
+    Cow::Borrowed(v)
   }
 }
 
@@ -609,11 +427,9 @@ fn decode_entities(s: &str) -> Cow<'_, str> {
     r = &r[i + 1..];
     if let Some(n) = r.strip_prefix('#') {
       let (rad, d) = n.strip_prefix(['x', 'X']).map_or((10, n), |h| (16, h));
-      let ok = |b: &u8| b.is_ascii_digit() || (rad == 16 && b.is_ascii_hexdigit());
-      let k = d.bytes().take_while(ok).count();
+      let k = d.bytes().take_while(|b| b.is_ascii_digit() || (rad == 16 && b.is_ascii_hexdigit())).count();
       if k > 0 {
-        let cp = u32::from_str_radix(&d[..k], rad).ok().filter(|&v| v > 0);
-        out.push(cp.and_then(char::from_u32).unwrap_or('\u{FFFD}'));
+        out.push(u32::from_str_radix(&d[..k], rad).ok().filter(|&v| v > 0).and_then(char::from_u32).unwrap_or('\u{FFFD}'));
         r = d[k..].strip_prefix(';').unwrap_or(&d[k..]);
         continue;
       }
@@ -629,27 +445,19 @@ fn decode_entities(s: &str) -> Cow<'_, str> {
   out.push_str(r);
   Cow::Owned(out)
 }
+
 /// Scans an HTML start-tag header starting immediately after `<`.
 /// Returns `(header_before_close, rest_after_gt, self_closing)` while skipping quoted attribute values.
 pub fn scan_tag_open(s: &str) -> Option<(&str, &str, bool)> {
   let (b, mut p, mut after_eq) = (s.as_bytes(), 0, false);
   while p < b.len() {
     match b[p] {
-      b'=' => {
-        after_eq = true;
-        p += 1;
-      }
+      b'=' => (after_eq, p) = (true, p + 1),
       c if c.is_ascii_whitespace() => p += 1,
-      b'"' | b'\'' if after_eq => {
-        p += memchr(b[p], &b[p + 1..])? + 2;
-        after_eq = false;
-      }
+      b'"' | b'\'' if after_eq => (after_eq, p) = (false, p + memchr(b[p], &b[p + 1..])? + 2),
       b'/' if b.get(p + 1) == Some(&b'>') => return Some((&s[..p], &s[p + 2..], true)),
       b'>' => return Some((&s[..p], &s[p + 1..], false)),
-      _ => {
-        after_eq = false;
-        p += 1;
-      }
+      _ => (after_eq, p) = (false, p + 1),
     }
   }
   None
@@ -666,8 +474,7 @@ pub fn scan_html_comment(src: &str) -> Option<usize> {
     return Some(6);
   }
   let normal = c.find("-->").map(|i| i + 3);
-  let bang = c[..normal.unwrap_or(c.len())].find("--!>").map(|i| i + 4);
-  bang.or(normal).map(|end| 4 + end)
+  c[..normal.unwrap_or(c.len())].find("--!>").map(|i| i + 4).or(normal).map(|end| 4 + end)
 }
 
 /// Scans an HTML markup declaration (`<!...>` or `<?...>`, including comments and CDATA) starting at `<`.
@@ -676,7 +483,7 @@ pub fn scan_markup_decl(src: &str) -> Option<usize> {
   let r = src.strip_prefix('<')?;
   if r.starts_with("!--") {
     scan_html_comment(src)
-  } else if r.as_bytes().get(..8).is_some_and(|s| s.eq_ignore_ascii_case(b"![cdata[")) {
+  } else if has_ascii_prefix(r, b"![cdata[") {
     r[8..].find("]]>").map(|i| 12 + i)
   } else if r.starts_with(['!', '?']) {
     memchr(b'>', r.as_bytes()).map(|i| i + 2)
@@ -689,15 +496,15 @@ pub fn scan_markup_decl(src: &str) -> Option<usize> {
 /// returning its byte length.
 pub fn scan_close_tag(src: &str, tag: &str) -> Option<usize> {
   let rest = src.strip_prefix("</")?;
-  let lead = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_whitespace()).len();
-  let after_ws = &rest[lead..];
-  if after_ws.len() < tag.len() || !after_ws.as_bytes()[..tag.len()].eq_ignore_ascii_case(tag.as_bytes()) {
+  let after_ws = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+  if !has_ascii_prefix(after_ws, tag.as_bytes()) {
     return None;
   }
+  let prefix = 2 + (rest.len() - after_ws.len()) + tag.len();
   let after_name = &after_ws[tag.len()..];
   match after_name.as_bytes().first()? {
-    b'>' => Some(2 + lead + tag.len() + 1),
-    b if b.is_ascii_whitespace() || *b == b'/' => memchr(b'>', after_name.as_bytes()).map(|gt| 2 + lead + tag.len() + gt + 1),
+    b'>' => Some(prefix + 1),
+    b if b.is_ascii_whitespace() || *b == b'/' => memchr(b'>', after_name.as_bytes()).map(|gt| prefix + gt + 1),
     _ => None,
   }
 }
@@ -724,7 +531,7 @@ pub fn scan_html_attr(mut s: &str) -> Option<(&str, Option<&str>, &str)> {
     }
     let nn = s.find(|c: char| c.is_ascii_whitespace() || matches!(c, '=' | '/')).unwrap_or(s.len());
     if nn == 0 {
-      s = &s[s.len().min(1)..];
+      s = &s[1..];
       continue;
     }
     let name = &s[..nn];
@@ -753,51 +560,46 @@ fn skip_drop<'a>(mut r: &'a str, tag: &str, nested: bool) -> &'a str {
   }
   let mut d = 1usize;
   while d > 0 {
-    let Some(lt) = memchr(b'<', r.as_bytes()) else {
-      return "";
-    };
+    let Some(lt) = memchr(b'<', r.as_bytes()) else { return "" };
     let from_lt = &r[lt..];
     if from_lt[1..].starts_with(['!', '?']) {
       r = scan_markup_decl(from_lt).map_or("", |len| &from_lt[len..]);
     } else if let Some(len) = scan_close_tag(from_lt, tag) {
       r = &from_lt[len..];
       d -= 1;
-    } else {
-      r = &from_lt[1..];
-      if r.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
-        let Some((h, t, sc)) = scan_tag_open(r) else {
-          return "";
-        };
-        r = t;
-        let n = name_len(h);
-        let ok = h.as_bytes().get(n).is_none_or(|c| c.is_ascii_whitespace() || *c == b'/');
-        if ok && classify_tag(&h[..n]) == TagKind::RawDrop {
+    } else if from_lt.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic) {
+      let Some((h, t, sc)) = scan_tag_open(&from_lt[1..]) else { return "" };
+      let n = name_len(h);
+      r = t;
+      if is_tag_boundary(h, n, false) {
+        if classify_tag(&h[..n]) == TagKind::RawDrop {
           r = skip_drop(r, &h[..n], false);
-        } else if ok && h[..n].eq_ignore_ascii_case(tag) && !sc {
+        } else if h[..n].eq_ignore_ascii_case(tag) && !sc {
           d += 1;
         }
       }
+    } else {
+      r = &from_lt[1..];
     }
   }
   r
 }
+
 fn write_attrs(mut s: &str, out: &mut String) {
   while let Some((name, val, rest)) = scan_html_attr(s) {
     s = rest;
-    let ok = has_ascii_prefix(name, b"aria-") || has_ascii_prefix(name, b"data-") || is_allowed_attr(name);
-    if valid_name(name) && !is_event_handler_attr(name) && !is_srcdoc_attr(name) && ok {
+    if valid_name(name) && (has_ascii_prefix(name, b"aria-") || has_ascii_prefix(name, b"data-") || is_allowed_attr(name)) {
       out.push(' ');
       push_ascii_lowercase(name, out);
       if let Some(rv) = val {
-        let dec = decode_entities(rv);
-        let cleaned = clean_attr(name, &dec);
         out.push_str("=\"");
-        write_escaped_attr(&cleaned, out);
+        write_escaped_attr(&clean_attr(name, &decode_entities(rv)), out);
         out.push('"');
       }
     }
   }
 }
+
 pub fn sanitize_html_fragment(html: &str) -> String {
   let (mut out, mut r) = (String::with_capacity(html.len()), html);
   while let Some(lt) = memchr(b'<', r.as_bytes()) {
@@ -807,9 +609,7 @@ pub fn sanitize_html_fragment(html: &str) -> String {
     if r.starts_with(['!', '?']) {
       r = scan_markup_decl(from_lt).map_or("", |len| &from_lt[len..]);
     } else if let Some(a) = r.strip_prefix('/') {
-      let Some(gt) = memchr(b'>', a.as_bytes()) else {
-        return out;
-      };
+      let Some(gt) = memchr(b'>', a.as_bytes()) else { return out };
       let tag = &a[..name_len(a)];
       r = &a[gt + 1..];
       if classify_tag(tag) == TagKind::Allowed {
@@ -818,25 +618,19 @@ pub fn sanitize_html_fragment(html: &str) -> String {
         out.push('>');
       }
     } else if r.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
-      let Some((h, t, sc)) = scan_tag_open(r) else {
-        return out;
-      };
+      let Some((h, t, sc)) = scan_tag_open(r) else { return out };
       let (tag, attrs) = h.split_at(name_len(h));
       r = t;
       match classify_tag(tag) {
         TagKind::RawDrop => r = skip_drop(r, tag, false),
-        TagKind::NestedDrop => {
-          if !sc {
-            r = skip_drop(r, tag, true);
-          }
-        }
+        TagKind::NestedDrop if !sc => r = skip_drop(r, tag, true),
         TagKind::Allowed | TagKind::AllowedVoid => {
           out.push('<');
           push_ascii_lowercase(tag, &mut out);
           write_attrs(attrs, &mut out);
           out.push('>');
         }
-        TagKind::Other => {}
+        TagKind::NestedDrop | TagKind::Other => {}
       }
     } else {
       out.push_str("&lt;");

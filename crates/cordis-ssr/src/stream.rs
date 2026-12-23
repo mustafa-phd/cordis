@@ -37,23 +37,10 @@ pub enum StreamingMode {
 }
 pub type ErrorFallback = Arc<dyn Fn(&SsrError) -> String + Send + Sync>;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum HeaderOp {
-  Set(String, String),
-  Append(String, String),
-}
-impl HeaderOp {
-  fn name(&self) -> &str {
-    match self {
-      Self::Set(k, _) | Self::Append(k, _) => k,
-    }
-  }
-}
-
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct ResponseMetaState {
   status: Option<u16>,
-  headers: Vec<HeaderOp>,
+  headers: Vec<(bool, String, String)>,
   sealed: bool,
 }
 
@@ -73,8 +60,7 @@ impl PartialEq for ResponseMeta {
       return true;
     }
     let a = lock(&self.0).clone();
-    let b = lock(&other.0);
-    a == *b
+    a == *lock(&other.0)
   }
 }
 impl Eq for ResponseMeta {}
@@ -103,11 +89,9 @@ impl ResponseMeta {
       return false;
     }
     if replace {
-      g.headers.retain(|op| !op.name().eq_ignore_ascii_case(&name));
-      g.headers.push(HeaderOp::Set(name, value));
-    } else {
-      g.headers.push(HeaderOp::Append(name, value));
+      g.headers.retain(|(_, k, _)| !k.eq_ignore_ascii_case(&name));
     }
+    g.headers.push((replace, name, value));
     true
   }
   pub fn insert_header(&self, name: impl Into<String>, value: impl Into<String>) -> bool {
@@ -125,8 +109,8 @@ impl ResponseMeta {
       return false;
     }
     g.status = Some(status);
-    g.headers.retain(|op| !op.name().eq_ignore_ascii_case("location"));
-    g.headers.push(HeaderOp::Set("location".into(), location.into()));
+    g.headers.retain(|(_, k, _)| !k.eq_ignore_ascii_case("location"));
+    g.headers.push((true, "location".into(), location.into()));
     true
   }
   pub fn seal(&self) {
@@ -139,21 +123,12 @@ impl ResponseMeta {
     lock(&self.0).status
   }
   pub fn headers(&self) -> Vec<(String, String)> {
-    lock(&self.0)
-      .headers
-      .iter()
-      .map(|op| match op {
-        HeaderOp::Set(k, v) | HeaderOp::Append(k, v) => (k.clone(), v.clone()),
-      })
-      .collect()
+    lock(&self.0).headers.iter().map(|(_, k, v)| (k.clone(), v.clone())).collect()
   }
   pub fn apply_headers(&self, mut set: impl FnMut(&str, &str), mut append: impl FnMut(&str, &str)) {
     let ops = lock(&self.0).headers.clone();
-    for op in &ops {
-      match op {
-        HeaderOp::Set(k, v) => set(k, v),
-        HeaderOp::Append(k, v) => append(k, v),
-      }
+    for (replace, k, v) in ops {
+      if replace { set(&k, &v) } else { append(&k, &v) }
     }
   }
 }
@@ -263,27 +238,25 @@ async fn await_to(fut: SuspFut, to: To, id: u64) -> Result<Html, SsrError> {
   let rem = None;
   await_timeout(fut, to.0, rem, "boundary", id).await
 }
-pub fn write_island_open_with_encoded_props(n: &str, p: &str, d: Option<&ClientDirective>, o: &mut String) {
-  o.push_str("<cordis-island data-cordis-island=\"");
-  write_escaped_attr(n, o);
+fn write_attr(o: &mut String, name: &str, val: &str) {
+  o.extend([" ", name, "=\""]);
+  write_escaped_attr(val, o);
   o.push('"');
+}
+
+pub fn write_island_open_with_encoded_props(n: &str, p: &str, d: Option<&ClientDirective>, o: &mut String) {
+  o.push_str("<cordis-island");
+  write_attr(o, "data-cordis-island", n);
   if let Some(d) = d {
-    o.push_str(" data-cordis-client=\"");
-    o.push_str(d.as_str());
-    o.push('"');
-    if let ClientDirective::Media(q) = d {
-      o.push_str(" data-cordis-media=\"");
-      write_escaped_attr(q, o);
-      o.push('"');
-    } else if let ClientDirective::Only(Some(h)) = d {
-      o.push_str(" data-cordis-only=\"");
-      write_escaped_attr(h, o);
-      o.push('"');
+    write_attr(o, "data-cordis-client", d.as_str());
+    match d {
+      ClientDirective::Media(q) => write_attr(o, "data-cordis-media", q),
+      ClientDirective::Only(Some(h)) => write_attr(o, "data-cordis-only", h),
+      _ => {}
     }
   }
-  o.push_str(" data-cordis-props=\"");
-  write_escaped_attr(p, o);
-  o.push_str("\">");
+  write_attr(o, "data-cordis-props", p);
+  o.push('>');
 }
 
 enum Frame {
@@ -361,12 +334,7 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
         out.push_str(tag);
         for (n, v) in &attrs {
           if valid_name(n) && !is_event_handler_attr(n) && !is_srcdoc_attr(n) {
-            let cleaned = clean_attr(n, v);
-            out.push(' ');
-            out.push_str(n);
-            out.push_str("=\"");
-            write_escaped_attr(&cleaned, out);
-            out.push('"');
+            write_attr(out, n, &clean_attr(n, v));
           }
         }
         out.push('>');
@@ -426,20 +394,19 @@ fn splice_head(mut html: String, head: &str, off: Option<usize>) -> String {
   html.insert_str(pos, head);
   html
 }
-fn write_slot(id: u64, body: Html, open: &str, em: &mut HashSet<HeadKey>, out: &mut String, mut p: Option<&mut Pend>) {
-  let _ = write!(out, "<template id=\"cordis-c-{id}\" data-cordis-c=\"{id}\">");
-  let mut hs = HeadState::default();
+fn write_template(id_attr: impl fmt::Display, nodes: Vec<Html>, head: Option<&mut HeadState>, out: &mut String, p: Option<&mut Pend>) {
+  let _ = write!(out, "<template {id_attr}>");
   let mut state = TemplateScanState::default();
-  walk_v(vec![body], out, Some(&mut hs), Some(&mut state), p.as_deref_mut());
+  walk_v(nodes, out, head, Some(&mut state), p);
   state.close_unclosed_templates(out);
   out.push_str("</template>");
+}
+fn write_slot(id: u64, body: Html, open: &str, em: &mut HashSet<HeadKey>, out: &mut String, mut p: Option<&mut Pend>) {
+  let mut hs = HeadState::default();
+  write_template(format_args!("id=\"cordis-c-{id}\" data-cordis-c=\"{id}\""), vec![body], Some(&mut hs), out, p.as_deref_mut());
   let nodes = hs.0.filter_emit_once(em);
   if !nodes.is_empty() {
-    let _ = write!(out, "<template id=\"cordis-head-{id}\">");
-    let mut head_state = TemplateScanState::default();
-    walk_v(nodes, out, None, Some(&mut head_state), p);
-    head_state.close_unclosed_templates(out);
-    out.push_str("</template>");
+    write_template(format_args!("id=\"cordis-head-{id}\""), nodes, None, out, p);
   }
   let _ = write!(out, "{open}$cordisRC({id})</script>");
 }
@@ -552,8 +519,8 @@ impl InOrderState {
     segs.push(Seg::Html(format!("</{tag}>")));
     prepend(q, segs);
   }
-  fn push_fallback(&mut self, id: u64, err: &SsrError, out: &mut String, fb: Option<&ErrorFallback>) {
-    if let Some(node) = self.err_fbs.remove(&id) {
+  fn push_fallback(err_fbs: &mut HashMap<u64, Html>, id: u64, err: &SsrError, out: &mut String, fb: Option<&ErrorFallback>) {
+    if let Some(node) = err_fbs.remove(&id) {
       walk_v(vec![node], out, None, None, None);
     } else {
       out.push_str(&fallback_html(fb, err));
@@ -586,7 +553,7 @@ impl InOrderState {
             Seg::HeadTag(tag, ch) => self.expand_head_tag(&mut hq, tag, ch, to),
             Seg::Slot(id) => match self.ready.remove(&id) {
               Some(Err(e)) if mode == ErrorMode::Strict => return Err(e),
-              Some(Err(e)) => self.push_fallback(id, &e, &mut head, fb),
+              Some(Err(e)) => Self::push_fallback(&mut self.err_fbs, id, &e, &mut head, fb),
               Some(Ok(segs)) => {
                 self.err_fbs.remove(&id);
                 prepend(&mut hq, segs);
@@ -652,11 +619,7 @@ fn in_order_stream(html: Html, opts: RenderOptions, buf_all: bool) -> HtmlStream
                 }
                 return Some((Err(e), InOrderState::default()));
               }
-              Some(Err(e)) => {
-                let mut out = std::mem::take(&mut s.out);
-                s.push_fallback(id, &e, &mut out, fb.as_ref());
-                s.out = out;
-              }
+              Some(Err(e)) => InOrderState::push_fallback(&mut s.err_fbs, id, &e, &mut s.out, fb.as_ref()),
               Some(Ok(segs)) => {
                 s.err_fbs.remove(&id);
                 prepend(&mut s.q, segs);
