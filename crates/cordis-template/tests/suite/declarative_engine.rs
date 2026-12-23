@@ -692,8 +692,8 @@ fn serializes_template_value_to_json_string_for_all_variants() {
 
   let map =
     TemplateValue::Map(HashMap::from([("num".into(), TemplateValue::Int(9)), ("nested".into(), TemplateValue::List(vec![TemplateValue::String("ok".into()), TemplateValue::Float(f64::INFINITY)]))]));
-  let parsed: serde_json::Value = serde_json::from_str(&map.to_json_string()).unwrap();
-  assert_eq!(parsed, serde_json::json!({ "num": 9, "nested": ["ok", null] }));
+  let map_json = map.to_json_string();
+  assert!(map_json == r#"{"num":9,"nested":["ok",null]}"# || map_json == r#"{"nested":["ok",null],"num":9}"#, "unexpected map JSON: {map_json}");
 
   // Verify TemplateValue postcard wire format round-trip remains intact.
   let roundtrip = TemplateValue::from_postcard(&map.to_postcard().unwrap()).unwrap();
