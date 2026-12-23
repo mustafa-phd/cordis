@@ -509,7 +509,7 @@ impl ResolvedProxy {
       return Err(HttpError::config_error(format!("unsupported proxy scheme '{}' (only http is supported)", parsed.scheme())));
     }
     let raw_host = parsed.host_str().filter(|h| !h.is_empty()).ok_or_else(|| HttpError::config_error("proxy URL missing host"))?;
-    let host = raw_host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(raw_host).to_owned();
+    let host = normalize_hostname(raw_host);
     let authorization = if !parsed.username().is_empty() || parsed.password().is_some() {
       let user = decode_percent_strict(parsed.username()).map_err(|e| HttpError::config_error(format!("invalid proxy username encoding: {e}")))?;
       let pass = parsed.password().map(decode_percent_strict).transpose().map_err(|e| HttpError::config_error(format!("invalid proxy password encoding: {e}")))?.unwrap_or_default();
@@ -524,54 +524,90 @@ impl ResolvedProxy {
   }
 }
 
-enum NoProxyRule<'a> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IpRange(IpAddr, u8);
+impl IpRange {
+  pub const fn new(network: IpAddr, prefix: u8) -> Self {
+    Self(network, prefix)
+  }
+  pub const fn parts(self) -> (IpAddr, u8) {
+    (self.0, self.1)
+  }
+  pub const fn mask_v4(prefix: u8) -> u32 {
+    if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) }
+  }
+  pub const fn mask_v6(prefix: u8) -> u128 {
+    if prefix == 0 { 0 } else { u128::MAX << (128 - prefix) }
+  }
+  pub fn parse(cidr: &str) -> Option<Self> {
+    let t = cidr.trim();
+    let (raw_ip, pfx) = t.split_once('/').map_or((t, None), |(i, p)| (i, Some(p)));
+    let ip: IpAddr = raw_ip.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(raw_ip).parse().ok()?;
+    let max = if ip.is_ipv4() { 32u8 } else { 128u8 };
+    let p = match pfx {
+      Some(v) => v.parse::<u8>().ok()?,
+      None => max,
+    };
+    if p > max {
+      return None;
+    }
+    if let IpAddr::V6(v6) = ip
+      && let Some(v4) = v6.to_ipv4_mapped()
+    {
+      return Some(if p >= 96 { Self(IpAddr::V4(v4), p - 96) } else { Self(IpAddr::V6(Ipv6Addr::from(u128::from(v6) & Self::mask_v6(p))), p) });
+    }
+    Some(Self(ip, p))
+  }
+  pub fn contains(self, ip: IpAddr) -> bool {
+    match (self.0, normalize_ip(ip)) {
+      (IpAddr::V4(a), IpAddr::V4(b)) => (u32::from(a) & Self::mask_v4(self.1)) == (u32::from(b) & Self::mask_v4(self.1)),
+      (IpAddr::V6(a), IpAddr::V6(b)) => (u128::from(a) & Self::mask_v6(self.1)) == (u128::from(b) & Self::mask_v6(self.1)),
+      _ => false,
+    }
+  }
+}
+
+pub fn parse_bracketed_ipv6(s: &str) -> Option<(Ipv6Addr, Option<u16>)> {
+  let (inner, after) = s.strip_prefix('[')?.split_once(']')?;
+  let port = if after.is_empty() {
+    None
+  } else {
+    let p = after.strip_prefix(':')?;
+    Some(p.bytes().all(|b| b.is_ascii_digit()).then(|| p.parse::<u16>().ok()).flatten()?)
+  };
+  Some((inner.parse().ok()?, port))
+}
+
+pub fn split_host_port(s: &str) -> Option<(&str, Option<u16>)> {
+  match s.rsplit_once(':') {
+    Some((h, p)) if !h.contains(':') && p.bytes().all(|b| b.is_ascii_digit()) => Some((h, Some(p.parse::<u16>().ok()?))),
+    Some(_) => None,
+    None => Some((s, None)),
+  }
+}
+
+#[derive(Clone)]
+enum NoProxyRule {
   Wildcard,
-  Cidr(IpAddr, u8),
+  Cidr(IpRange),
   Ip(IpAddr, Option<u16>),
-  Domain(&'a str, Option<u16>),
+  Domain(String, Option<u16>),
 }
-fn parse_no_proxy_port(raw: &str, entry: &str) -> Result<u16, String> {
-  raw.parse::<u16>().ok().filter(|&p| p > 0).ok_or_else(|| format!("invalid port in no_proxy entry '{entry}'"))
-}
-fn parse_no_proxy_entry(entry: &str) -> Result<NoProxyRule<'_>, String> {
+fn parse_no_proxy_entry(entry: &str) -> Result<NoProxyRule, String> {
   if entry == "*" {
     return Ok(NoProxyRule::Wildcard);
   }
-  if let Some((addr_s, pfx_s)) = entry.split_once('/') {
-    let addr_s = addr_s.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(addr_s);
-    let net: IpAddr = addr_s.parse().map_err(|_| format!("invalid CIDR address in no_proxy entry '{entry}'"))?;
-    let pfx: u8 = pfx_s.parse().map_err(|_| format!("invalid CIDR prefix in no_proxy entry '{entry}'"))?;
-    let max_pfx = if net.is_ipv4() { 32 } else { 128 };
-    if pfx > max_pfx {
-      return Err(format!("CIDR prefix /{pfx} out of range in no_proxy entry '{entry}'"));
-    }
-    return Ok(NoProxyRule::Cidr(net, pfx));
+  if entry.contains('/') {
+    return IpRange::parse(entry).map(NoProxyRule::Cidr).ok_or_else(|| format!("invalid CIDR in no_proxy entry '{entry}'"));
   }
-  if let Some(after_open) = entry.strip_prefix('[') {
-    let Some((ip_s, rest)) = after_open.split_once(']') else {
-      return Err(format!("unclosed IPv6 bracket in no_proxy entry '{entry}'"));
-    };
-    let ip: Ipv6Addr = ip_s.parse().map_err(|_| format!("invalid IPv6 address in no_proxy entry '{entry}'"))?;
-    let port = if rest.is_empty() {
-      None
-    } else if let Some(p_s) = rest.strip_prefix(':') {
-      Some(parse_no_proxy_port(p_s, entry)?)
-    } else {
-      return Err(format!("invalid suffix after IPv6 address in no_proxy entry '{entry}'"));
-    };
-    return Ok(NoProxyRule::Ip(IpAddr::V6(ip), port));
+  if entry.starts_with('[') {
+    let (ip, port) = parse_bracketed_ipv6(entry).filter(|(_, p)| p.is_none_or(|n| n > 0)).ok_or_else(|| format!("invalid IPv6 in no_proxy entry '{entry}'"))?;
+    return Ok(NoProxyRule::Ip(normalize_ip(IpAddr::V6(ip)), port));
   }
   if let Ok(ip) = entry.parse::<Ipv6Addr>() {
-    return Ok(NoProxyRule::Ip(IpAddr::V6(ip), None));
+    return Ok(NoProxyRule::Ip(normalize_ip(IpAddr::V6(ip)), None));
   }
-  let (host_part, port) = if let Some((h, p_s)) = entry.rsplit_once(':') {
-    if h.contains(':') {
-      return Err(format!("invalid IPv6 or port in no_proxy entry '{entry}'"));
-    }
-    (h, Some(parse_no_proxy_port(p_s, entry)?))
-  } else {
-    (entry, None)
-  };
+  let (host_part, port) = split_host_port(entry).filter(|(_, p)| p.is_none_or(|n| n > 0)).ok_or_else(|| format!("invalid host or port in no_proxy entry '{entry}'"))?;
   if let Ok(ip) = host_part.parse::<Ipv4Addr>() {
     return Ok(NoProxyRule::Ip(IpAddr::V4(ip), port));
   }
@@ -579,53 +615,27 @@ fn parse_no_proxy_entry(entry: &str) -> Result<NoProxyRule<'_>, String> {
   if domain.is_empty() || domain.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
     return Err(format!("invalid host in no_proxy entry '{entry}'"));
   }
-  Ok(NoProxyRule::Domain(domain, port))
+  Ok(NoProxyRule::Domain(domain.to_ascii_lowercase(), port))
 }
-fn validate_no_proxy(rules: &str) -> Result<(), String> {
-  for entry in rules.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-    let _ = parse_no_proxy_entry(entry)?;
-  }
-  Ok(())
-}
-fn cidr_matches(net: IpAddr, prefix: u8, target: IpAddr) -> bool {
-  match (net, target) {
-    (IpAddr::V4(n), IpAddr::V4(t)) => prefix == 0 || (u32::from(n) ^ u32::from(t)) >> (32 - prefix) == 0,
-    (IpAddr::V6(n), IpAddr::V6(t)) => prefix == 0 || (u128::from(n) ^ u128::from(t)) >> (128 - prefix) == 0,
-    _ => false,
-  }
+fn parse_no_proxy_rules(rules: &str) -> Result<Arc<[NoProxyRule]>, String> {
+  rules.split(',').map(str::trim).filter(|s| !s.is_empty()).map(parse_no_proxy_entry).collect::<Result<Vec<_>, _>>().map(Arc::from)
 }
 fn host_matches_domain(host: &str, domain: &str) -> bool {
-  if host.len() == domain.len() {
-    host.eq_ignore_ascii_case(domain)
-  } else if host.len() > domain.len() {
-    let split = host.len() - domain.len();
-    host.as_bytes()[split - 1] == b'.' && host[split..].eq_ignore_ascii_case(domain)
-  } else {
-    false
-  }
+  host.eq_ignore_ascii_case(domain) || (host.len() > domain.len() && host.as_bytes()[host.len() - domain.len() - 1] == b'.' && host[host.len() - domain.len()..].eq_ignore_ascii_case(domain))
 }
-fn matches_no_proxy(rules: &str, url: &Url) -> bool {
+fn matches_no_proxy_rules(rules: &[NoProxyRule], url: &Url) -> bool {
   let Some(raw_host) = url.host_str() else {
     return false;
   };
-  let host = raw_host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(raw_host).trim_end_matches('.');
+  let host = normalize_hostname(raw_host);
   let target_port = url.port_or_known_default();
-  let target_ip = host.parse::<IpAddr>().ok();
-  for entry in rules.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-    let Ok(rule) = parse_no_proxy_entry(entry) else {
-      continue;
-    };
-    let matched = match rule {
-      NoProxyRule::Wildcard => true,
-      NoProxyRule::Cidr(net, pfx) => target_ip.is_some_and(|ip| cidr_matches(net, pfx, ip)),
-      NoProxyRule::Ip(ip, port) => port.is_none_or(|p| Some(p) == target_port) && target_ip == Some(ip),
-      NoProxyRule::Domain(dom, port) => port.is_none_or(|p| Some(p) == target_port) && host_matches_domain(host, dom),
-    };
-    if matched {
-      return true;
-    }
-  }
-  false
+  let target_ip = host.parse::<IpAddr>().ok().map(normalize_ip);
+  rules.iter().any(|rule| match rule {
+    NoProxyRule::Wildcard => true,
+    NoProxyRule::Cidr(range) => target_ip.is_some_and(|ip| range.contains(ip)),
+    NoProxyRule::Ip(ip, port) => port.is_none_or(|p| Some(p) == target_port) && target_ip == Some(*ip),
+    NoProxyRule::Domain(dom, port) => port.is_none_or(|p| Some(p) == target_port) && host_matches_domain(&host, dom),
+  })
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -678,7 +688,11 @@ impl ProxyConfig {
     Self { http_proxy: pick("HTTP_PROXY", "http_proxy"), https_proxy: pick("HTTPS_PROXY", "https_proxy"), all_proxy: pick("ALL_PROXY", "all_proxy"), no_proxy: pick("NO_PROXY", "no_proxy") }
   }
   pub fn resolve_for(&self, url: &Url) -> Result<Option<ResolvedProxy>, HttpError> {
-    if self.no_proxy.as_deref().is_some_and(|rules| matches_no_proxy(rules, url)) {
+    let parsed = self.no_proxy.as_deref().and_then(|rules| parse_no_proxy_rules(rules).ok());
+    self.resolve_for_with_rules(url, parsed.as_deref())
+  }
+  fn resolve_for_with_rules(&self, url: &Url, no_proxy: Option<&[NoProxyRule]>) -> Result<Option<ResolvedProxy>, HttpError> {
+    if no_proxy.is_some_and(|rules| matches_no_proxy_rules(rules, url)) {
       return Ok(None);
     }
     let sel = match url.scheme() {
@@ -868,7 +882,7 @@ fn validate_http_config_non_tls(config: &HttpConfig) -> Result<(), ConfigValidat
       }
     }
     if let Some(np) = &p.no_proxy {
-      validate_no_proxy(np).map_err(|message| ConfigValidationError { path: "proxy.no_proxy".into(), message })?;
+      parse_no_proxy_rules(np).map_err(|message| ConfigValidationError { path: "proxy.no_proxy".into(), message })?;
     }
   }
   Ok(())
@@ -1025,9 +1039,6 @@ fn generate_multipart_boundary() -> String {
 fn is_valid_multipart_boundary(s: &str) -> bool {
   (1..=70).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'\''))
 }
-fn escaped_param_len(s: &str) -> usize {
-  s.len() + s.bytes().filter(|&b| b == b'"' || b == b'\\').count()
-}
 fn push_escaped_param(buf: &mut Vec<u8>, s: &str) {
   for b in s.bytes() {
     if b == b'"' || b == b'\\' {
@@ -1096,36 +1107,34 @@ impl MultipartForm {
     self
   }
   pub fn encode(&self) -> Result<(String, Bytes), HttpError> {
-    const DASHES: &[u8] = b"--";
-    const CRLF: &[u8] = b"\r\n";
-    const CD_PREFIX: &[u8] = b"Content-Disposition: form-data; name=\"";
-    const FN_PREFIX: &[u8] = b"; filename=\"";
-    const CT_PREFIX: &[u8] = b"Content-Type: ";
-    const COLON_SPACE: &[u8] = b": ";
-
     if !is_valid_multipart_boundary(&self.boundary) {
       return Err(HttpError::config_error("invalid multipart boundary"));
     }
-    let add = |acc: usize, n: usize| acc.checked_add(n).ok_or_else(|| HttpError::config_error("multipart payload size overflow"));
-    let mut total = 0usize;
+    let est = self.parts.iter().fold(self.boundary.len() + 8, |acc, (_, p)| acc.saturating_add(p.body.len()).saturating_add(128));
+    let mut buf = Vec::with_capacity(est);
+    let boundary = self.boundary.as_bytes();
+    let push = |buf: &mut Vec<u8>, parts: &[&[u8]]| parts.iter().for_each(|s| buf.extend_from_slice(s));
     for (name, part) in &self.parts {
       if !is_valid_http_field_value(name) {
         return Err(HttpError::config_error("invalid multipart part name"));
       }
-      total = add(total, DASHES.len() + self.boundary.len() + CRLF.len())?;
-      total = add(total, CD_PREFIX.len() + escaped_param_len(name) + 1)?;
+      push(&mut buf, &[b"--", boundary, b"\r\nContent-Disposition: form-data; name=\""]);
+      push_escaped_param(&mut buf, name);
+      buf.push(b'"');
       if let Some(filename) = &part.file_name {
         if !is_valid_http_field_value(filename) {
           return Err(HttpError::config_error("invalid multipart filename"));
         }
-        total = add(total, FN_PREFIX.len() + escaped_param_len(filename) + 1)?;
+        buf.extend_from_slice(b"; filename=\"");
+        push_escaped_param(&mut buf, filename);
+        buf.push(b'"');
       }
-      total = add(total, CRLF.len())?;
+      buf.extend_from_slice(b"\r\n");
       if let Some(mime) = &part.mime_str {
         if mime.is_empty() || !is_valid_http_field_value(mime) {
           return Err(HttpError::config_error("invalid multipart part Content-Type"));
         }
-        total = add(total, CT_PREFIX.len() + mime.len() + CRLF.len())?;
+        push(&mut buf, &[b"Content-Type: ", mime.as_bytes(), b"\r\n"]);
       }
       for (hk, hv) in &part.headers {
         if !is_valid_http_token(hk) {
@@ -1134,50 +1143,11 @@ impl MultipartForm {
         if !is_valid_http_field_value(hv) {
           return Err(HttpError::config_error("invalid multipart part header value"));
         }
-        total = add(total, hk.len() + COLON_SPACE.len() + hv.len() + CRLF.len())?;
+        push(&mut buf, &[hk.as_bytes(), b": ", hv.as_bytes(), b"\r\n"]);
       }
-      total = add(total, CRLF.len())?;
-      total = add(total, part.body.len())?;
-      total = add(total, CRLF.len())?;
+      push(&mut buf, &[b"\r\n", &part.body, b"\r\n"]);
     }
-    total = add(total, DASHES.len() + self.boundary.len() + DASHES.len() + CRLF.len())?;
-
-    let mut buf = Vec::with_capacity(total);
-    let boundary = self.boundary.as_bytes();
-    for (name, part) in &self.parts {
-      buf.extend_from_slice(DASHES);
-      buf.extend_from_slice(boundary);
-      buf.extend_from_slice(CRLF);
-      buf.extend_from_slice(CD_PREFIX);
-      push_escaped_param(&mut buf, name);
-      buf.push(b'"');
-      if let Some(filename) = &part.file_name {
-        buf.extend_from_slice(FN_PREFIX);
-        push_escaped_param(&mut buf, filename);
-        buf.push(b'"');
-      }
-      buf.extend_from_slice(CRLF);
-      if let Some(mime) = &part.mime_str {
-        buf.extend_from_slice(CT_PREFIX);
-        buf.extend_from_slice(mime.as_bytes());
-        buf.extend_from_slice(CRLF);
-      }
-      for (hk, hv) in &part.headers {
-        buf.extend_from_slice(hk.as_bytes());
-        buf.extend_from_slice(COLON_SPACE);
-        buf.extend_from_slice(hv.as_bytes());
-        buf.extend_from_slice(CRLF);
-      }
-      buf.extend_from_slice(CRLF);
-      buf.extend_from_slice(&part.body);
-      buf.extend_from_slice(CRLF);
-    }
-    buf.extend_from_slice(DASHES);
-    buf.extend_from_slice(boundary);
-    buf.extend_from_slice(DASHES);
-    buf.extend_from_slice(CRLF);
-    debug_assert_eq!(buf.len(), total);
-
+    push(&mut buf, &[b"--", boundary, b"--\r\n"]);
     Ok((format!("multipart/form-data; boundary={}", self.boundary), Bytes::from(buf)))
   }
 }
@@ -2041,39 +2011,56 @@ pub fn default_transport() -> Arc<dyn HttpTransport> {
   return Arc::new(WasmStubTransport);
 }
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+type ResolvedTls = Option<([u8; 32], Arc<rustls::ClientConfig>)>;
+#[cfg(not(all(not(target_arch = "wasm32"), feature = "tls")))]
+type ResolvedTls = ();
+
+fn resolve_tls_config(tls: Option<&HttpTlsConfig>, base: Option<&CachedConfig>) -> Result<ResolvedTls, ConfigValidationError> {
+  #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+  {
+    let Some(t) = tls else { return Ok(None) };
+    let dig = t.digest();
+    if let Some((bd, bc)) = base.and_then(|b| b.resolved_tls.as_ref())
+      && *bd == dig
+    {
+      return Ok(Some((dig, Arc::clone(bc))));
+    }
+    validate_tls(t)?;
+    Ok(Some((dig, cached_http_rustls_client_config(t).map_err(|e| ConfigValidationError { path: "tls".into(), message: e.message().to_owned() })?)))
+  }
+  #[cfg(not(all(not(target_arch = "wasm32"), feature = "tls")))]
+  {
+    let _ = base;
+    if let Some(t) = tls {
+      validate_tls(t)?;
+    }
+    Ok(())
+  }
+}
+
+fn check_redirect_scheme(method: &str, from_url: &str, next_url: &Url) -> Result<(), HttpError> {
+  if matches!(next_url.scheme(), "http" | "https") { Ok(()) } else { Err(HttpError::redirect_error(method, from_url, format!("disallowed redirect scheme: {}", next_url.scheme()))) }
+}
+
+fn compile_no_proxy(proxy: Option<&ProxyConfig>) -> Result<Option<Arc<[NoProxyRule]>>, ConfigValidationError> {
+  proxy.and_then(|p| p.no_proxy.as_deref()).map(|np| parse_no_proxy_rules(np).map_err(|message| ConfigValidationError { path: "proxy.no_proxy".into(), message })).transpose()
+}
+
 struct CachedConfig {
   config: HttpConfig,
   headers: HttpHeaders,
   headers_auto_dec: Option<HttpHeaders>,
   retry: Option<Arc<ResolvedRetryPolicy>>,
-  #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
-  resolved_tls: Option<([u8; 32], Arc<rustls::ClientConfig>)>,
+  no_proxy: Option<Arc<[NoProxyRule]>>,
+  #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+  resolved_tls: ResolvedTls,
 }
 impl CachedConfig {
   fn compile(config: HttpConfig, base: Option<&Self>) -> Result<Arc<Self>, ConfigValidationError> {
     validate_http_config_non_tls(&config)?;
-    #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
-    let resolved_tls = match &config.tls {
-      Some(t) => {
-        let dig = t.digest();
-        if let Some((bd, bc)) = base.and_then(|b| b.resolved_tls.as_ref())
-          && *bd == dig
-        {
-          Some((dig, Arc::clone(bc)))
-        } else {
-          validate_tls(t)?;
-          Some((dig, cached_http_rustls_client_config(t).map_err(|e| ConfigValidationError { path: "tls".into(), message: e.message().to_owned() })?))
-        }
-      }
-      None => None,
-    };
-    #[cfg(not(all(not(target_arch = "wasm32"), feature = "tls")))]
-    {
-      let _ = base;
-      if let Some(t) = &config.tls {
-        validate_tls(t)?;
-      }
-    }
+    let no_proxy = compile_no_proxy(config.proxy.as_ref())?;
+    let resolved_tls = resolve_tls_config(config.tls.as_ref(), base)?;
     let headers = merge_headers([&config.headers]);
     let headers_auto_dec = (config.effective_auto_decompress() && !headers.contains("accept-encoding") && !headers.contains("range")).then(|| {
       let mut entries = (*headers.entries).clone();
@@ -2081,14 +2068,7 @@ impl CachedConfig {
       HttpHeaders { entries: Arc::new(entries), delta: None }
     });
     let retry = config.retry.as_ref().map(|r| Arc::new(resolve_retry_policy(r)));
-    Ok(Arc::new(Self {
-      config,
-      headers,
-      headers_auto_dec,
-      retry,
-      #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
-      resolved_tls,
-    }))
+    Ok(Arc::new(Self { config, headers, headers_auto_dec, retry, no_proxy, resolved_tls }))
   }
 }
 
@@ -2096,104 +2076,38 @@ struct ResolvedRequestConfig<'a> {
   base: &'a CachedConfig,
   ov: Option<&'a HttpConfig>,
   retry_override: Option<Arc<ResolvedRetryPolicy>>,
-  #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
-  tls_override: Option<([u8; 32], Arc<rustls::ClientConfig>)>,
+  no_proxy_override: Option<Arc<[NoProxyRule]>>,
+  #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+  tls_override: ResolvedTls,
+}
+macro_rules! resolve_getters {
+  (copy $($n:ident: $ty:ty),*) => { $(fn $n(&self) -> Option<$ty> { self.ov.and_then(|o| o.$n).or(self.base.config.$n) })* };
+  (default $($n:ident => $f:ident: $ty:ty = $d:expr),*) => { $(fn $n(&self) -> $ty { self.ov.and_then(|o| o.$f).or(self.base.config.$f).unwrap_or($d) })* };
+  (limit $($n:ident => $f:ident = $d:expr),*) => { $(fn $n(&self) -> Option<usize> { match self.ov.and_then(|o| o.$f).or(self.base.config.$f) { Some(0) => None, Some(n) => Some(n), None => Some($d) } })* };
+  (ref $($n:ident: $ty:ty),*) => { $(fn $n(&self) -> Option<&$ty> { self.ov.and_then(|o| o.$n.as_ref()).or(self.base.config.$n.as_ref()) })* };
 }
 impl<'a> ResolvedRequestConfig<'a> {
   fn resolve(base: &'a CachedConfig, ov: Option<&'a HttpConfig>) -> Result<Self, ConfigValidationError> {
-    let Some(ov) = ov else {
-      return Ok(Self {
-        base,
-        ov: None,
-        retry_override: None,
-        #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
-        tls_override: None,
-      });
-    };
-    validate_http_config_non_tls(ov)?;
-    let retry_override = ov.retry.as_ref().map(|r| Arc::new(resolve_retry_policy(r)));
-    #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
-    let tls_override = match &ov.tls {
-      Some(t) => {
-        let dig = t.digest();
-        if let Some((bd, bc)) = base.resolved_tls.as_ref()
-          && *bd == dig
-        {
-          Some((dig, Arc::clone(bc)))
-        } else {
-          validate_tls(t)?;
-          Some((dig, cached_http_rustls_client_config(t).map_err(|e| ConfigValidationError { path: "tls".into(), message: e.message().to_owned() })?))
-        }
-      }
-      None => None,
-    };
-    #[cfg(not(all(not(target_arch = "wasm32"), feature = "tls")))]
-    if let Some(t) = &ov.tls {
-      validate_tls(t)?;
+    if let Some(ov) = ov {
+      validate_http_config_non_tls(ov)?;
     }
-    Ok(Self {
-      base,
-      ov: Some(ov),
-      retry_override,
-      #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
-      tls_override,
-    })
+    let retry_override = ov.and_then(|o| o.retry.as_ref()).map(|r| Arc::new(resolve_retry_policy(r)));
+    let no_proxy_override = compile_no_proxy(ov.and_then(|o| o.proxy.as_ref()))?;
+    let tls_override = resolve_tls_config(ov.and_then(|o| o.tls.as_ref()), Some(base))?;
+    Ok(Self { base, ov, retry_override, no_proxy_override, tls_override })
   }
   fn base_url(&self) -> Option<&str> {
     self.ov.and_then(|o| o.base_url.as_deref()).or(self.base.config.base_url.as_deref())
   }
-  fn timeout(&self) -> Option<u64> {
-    self.ov.and_then(|o| o.timeout).or(self.base.config.timeout)
-  }
-  fn connect_timeout(&self) -> Option<u64> {
-    self.ov.and_then(|o| o.connect_timeout).or(self.base.config.connect_timeout)
-  }
-  fn headers_timeout(&self) -> Option<u64> {
-    self.ov.and_then(|o| o.headers_timeout).or(self.base.config.headers_timeout)
-  }
-  fn body_timeout(&self) -> Option<u64> {
-    self.ov.and_then(|o| o.body_timeout).or(self.base.config.body_timeout)
-  }
-  fn redirect(&self) -> RedirectMode {
-    self.ov.and_then(|o| o.redirect).or(self.base.config.redirect).unwrap_or(RedirectMode::Follow)
-  }
-  fn max_redirects(&self) -> usize {
-    self.ov.and_then(|o| o.max_redirects).or(self.base.config.max_redirects).unwrap_or(DEFAULT_MAX_REDIRECTS)
-  }
-  fn effective_keep_alive(&self) -> bool {
-    self.ov.and_then(|o| o.keep_alive).or(self.base.config.keep_alive).unwrap_or(true)
-  }
-  fn effective_auto_decompress(&self) -> bool {
-    self.ov.and_then(|o| o.auto_decompress).or(self.base.config.auto_decompress).unwrap_or(true)
-  }
-  fn effective_max_body_bytes(&self) -> Option<usize> {
-    match self.ov.and_then(|o| o.max_body_bytes).or(self.base.config.max_body_bytes) {
-      Some(0) => None,
-      Some(n) => Some(n),
-      None => Some(DEFAULT_MAX_BODY_BYTES),
-    }
-  }
-  fn effective_max_decompression_ratio(&self) -> Option<usize> {
-    match self.ov.and_then(|o| o.max_decompression_ratio).or(self.base.config.max_decompression_ratio) {
-      Some(0) => None,
-      Some(n) => Some(n),
-      None => Some(DEFAULT_MAX_DECOMPRESSION_RATIO),
-    }
-  }
-  fn block_private_ips(&self) -> bool {
-    self.ov.and_then(|o| o.block_private_ips).or(self.base.config.block_private_ips).unwrap_or(false)
-  }
-  fn allow_loopback(&self) -> bool {
-    self.ov.and_then(|o| o.allow_loopback).or(self.base.config.allow_loopback).unwrap_or(false)
-  }
-  fn tls(&self) -> Option<&HttpTlsConfig> {
-    self.ov.and_then(|o| o.tls.as_ref()).or(self.base.config.tls.as_ref())
-  }
-  fn proxy(&self) -> Option<&ProxyConfig> {
-    self.ov.and_then(|o| o.proxy.as_ref()).or(self.base.config.proxy.as_ref())
-  }
+  resolve_getters!(copy timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64);
+  resolve_getters!(default redirect => redirect: RedirectMode = RedirectMode::Follow, max_redirects => max_redirects: usize = DEFAULT_MAX_REDIRECTS, effective_keep_alive => keep_alive: bool = true, effective_auto_decompress => auto_decompress: bool = true, block_private_ips => block_private_ips: bool = false, allow_loopback => allow_loopback: bool = false);
+  resolve_getters!(limit effective_max_body_bytes => max_body_bytes = DEFAULT_MAX_BODY_BYTES, effective_max_decompression_ratio => max_decompression_ratio = DEFAULT_MAX_DECOMPRESSION_RATIO);
+  resolve_getters!(ref tls: HttpTlsConfig, proxy: ProxyConfig);
   fn retry(&self) -> Option<&ResolvedRetryPolicy> {
     self.retry_override.as_deref().or(self.base.retry.as_deref())
+  }
+  fn no_proxy(&self) -> Option<&Arc<[NoProxyRule]>> {
+    if self.ov.and_then(|o| o.proxy.as_ref()).is_some() { self.no_proxy_override.as_ref() } else { self.base.no_proxy.as_ref() }
   }
   #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
   fn resolved_tls(&self) -> Option<([u8; 32], Arc<rustls::ClientConfig>)> {
@@ -2202,22 +2116,13 @@ impl<'a> ResolvedRequestConfig<'a> {
   fn build_headers(&self, default_ct: Option<&str>) -> (HttpHeaders, bool) {
     let eff_auto_dec = self.effective_auto_decompress();
     let ov_headers = self.ov.map(|o| &o.headers).filter(|h| !h.is_empty());
-    let (mut cur_headers, auto_dec) = match ov_headers {
-      None if eff_auto_dec => match &self.base.headers_auto_dec {
-        Some(h) => (h.clone(), true),
-        None => {
-          let mut h = self.base.headers.clone();
-          let auto_dec = !h.contains("accept-encoding") && !h.contains("range");
-          if auto_dec {
-            h.set_lower("accept-encoding".to_owned(), AUTO_ACCEPT_ENCODING.to_owned());
-          }
-          (h, auto_dec)
-        }
-      },
-      None => (self.base.headers.clone(), false),
-      Some(patch) => {
+    let (mut cur_headers, auto_dec) = match (ov_headers, eff_auto_dec, &self.base.headers_auto_dec) {
+      (None, true, Some(h)) => (h.clone(), true),
+      (patch, _, _) => {
         let mut h = self.base.headers.clone();
-        patch.apply_to(&mut h);
+        if let Some(p) = patch {
+          p.apply_to(&mut h);
+        }
         let auto_dec = eff_auto_dec && !h.contains("accept-encoding") && !h.contains("range");
         if auto_dec {
           h.set_lower("accept-encoding".to_owned(), AUTO_ACCEPT_ENCODING.to_owned());
@@ -2420,17 +2325,34 @@ impl Http {
       resolved_tls: resolved.resolved_tls(),
     };
     if !self.ctx.has_hooks_of::<HttpFetchEvent>() {
-      return self.run_fetch_hops(initial_url.clone(), base_init, resolved.proxy(), overall_sig, req_cfg.on_redirect.as_ref(), redirect_mode, max_redirects, max_body, max_ratio, auto_dec).await;
+      return self
+        .run_fetch_hops(
+          initial_url.clone(),
+          base_init,
+          resolved.proxy(),
+          resolved.no_proxy().map(Arc::as_ref),
+          overall_sig,
+          req_cfg.on_redirect.as_ref(),
+          redirect_mode,
+          max_redirects,
+          max_body,
+          max_ratio,
+          auto_dec,
+        )
+        .await;
     }
     let payload = Arc::new(HttpFetchPayload { url: initial_url.clone(), init: Mutex::new(base_init), config: resolved.materialize_config() });
-    let (p_in, http, proxy_c, req_sig, on_redirect) = (Arc::clone(&payload), self.clone(), resolved.proxy().cloned(), overall_sig.cloned(), req_cfg.on_redirect.clone());
+    let (p_in, http, proxy_c, no_proxy_c, req_sig, on_redirect) =
+      (Arc::clone(&payload), self.clone(), resolved.proxy().cloned(), resolved.no_proxy().cloned(), overall_sig.cloned(), req_cfg.on_redirect.clone());
     self
       .ctx
       .events()
       .cascade_async::<HttpFetchEvent, _>(payload, move || {
         Box::pin(async move {
           let init = p_in.take_init();
-          let res = http.run_fetch_hops(p_in.url.clone(), init, proxy_c.as_ref(), req_sig.as_ref(), on_redirect.as_ref(), redirect_mode, max_redirects, max_body, max_ratio, auto_dec).await;
+          let res = http
+            .run_fetch_hops(p_in.url.clone(), init, proxy_c.as_ref(), no_proxy_c.as_deref(), req_sig.as_ref(), on_redirect.as_ref(), redirect_mode, max_redirects, max_body, max_ratio, auto_dec)
+            .await;
           Ok(res)
         })
       })
@@ -2439,16 +2361,21 @@ impl Http {
   }
   #[allow(clippy::too_many_arguments)]
   async fn run_fetch_hops(
-    &self, mut cur_url: Url, mut init: FetchInit, proxy: Option<&ProxyConfig>, req_sig: Option<&AbortSignal>, on_redirect: Option<&RedirectHook>, redirect_mode: RedirectMode, max_redirects: usize,
-    max_body: Option<usize>, max_ratio: Option<usize>, auto_dec: bool,
+    &self, mut cur_url: Url, mut init: FetchInit, proxy: Option<&ProxyConfig>, no_proxy: Option<&[NoProxyRule]>, req_sig: Option<&AbortSignal>, on_redirect: Option<&RedirectHook>,
+    redirect_mode: RedirectMode, max_redirects: usize, max_body: Option<usize>, max_ratio: Option<usize>, auto_dec: bool,
   ) -> Result<HttpResponse, HttpError> {
+    let finalize = |mut resp: HttpResponse, method: String, url: &Url| {
+      resp.body.set_max_body_bytes(max_body);
+      resp = resp.with_meta(HttpRequestMeta { method, url: sanitize_parsed_url(url) });
+      if auto_dec { maybe_decompress_response(resp, max_body, max_ratio) } else { Ok(resp) }
+    };
     let mut hops = 0usize;
     loop {
       check_abort(req_sig, &init.method, cur_url.as_str())?;
       let follow = redirect_mode == RedirectMode::Follow;
       let body_backup = if follow { init.body.try_clone_replayable() } else { None };
       init.signal = req_sig.cloned();
-      init.proxy = proxy.and_then(|p| p.resolve_for(&cur_url).ok().flatten());
+      init.proxy = proxy.and_then(|p| p.resolve_for_with_rules(&cur_url, no_proxy).ok().flatten());
       if init.block_private_ips && !matches!(cur_url.scheme(), "http" | "https") {
         return Err(HttpError::config_error(format!("{SSRF_BLOCKED_PREFIX} disallowed scheme '{}'", cur_url.scheme())));
       }
@@ -2466,77 +2393,71 @@ impl Http {
           return Ok(r.with_max_body_bytes(max_body));
         }
       }
-      if !follow {
-        let method = init.method.clone();
-        let mut resp = self.shared.transport.fetch(cur_url.clone(), init).await?;
-        if redirect_mode == RedirectMode::Error && matches!(resp.status, 301 | 302 | 303 | 307 | 308) && resp.headers.contains("location") {
+      let hop_init = if follow { FetchInit { body: std::mem::take(&mut init.body), ..init.clone() } } else { std::mem::take(&mut init) };
+      let method = if follow { init.method.clone() } else { hop_init.method.clone() };
+      let resp = self.shared.transport.fetch(cur_url.clone(), hop_init).await?;
+      if matches!(resp.status, 301 | 302 | 303 | 307 | 308) && resp.headers.contains("location") {
+        if redirect_mode == RedirectMode::Error {
           let (st, loc) = (resp.status, sanitize_url(resp.headers.get("location").unwrap_or_default()));
           resp.cancel();
           return Err(HttpError::redirect_error(&method, cur_url.as_str(), format!("redirect blocked (status {st}, location {loc})")));
         }
-        resp.body.set_max_body_bytes(max_body);
-        resp = resp.with_meta(HttpRequestMeta { method, url: sanitize_parsed_url(&cur_url) });
-        return if auto_dec { maybe_decompress_response(resp, max_body, max_ratio) } else { Ok(resp) };
-      }
-      let hop_init = FetchInit { body: std::mem::take(&mut init.body), ..init.clone() };
-      let mut resp = self.shared.transport.fetch(cur_url.clone(), hop_init).await?;
-      if matches!(resp.status, 301 | 302 | 303 | 307 | 308) && resp.headers.contains("location") {
-        let rerr = |m: String| HttpError::redirect_error(&init.method, cur_url.as_str(), m);
-        if hops >= max_redirects {
-          resp.cancel();
-          return Err(rerr(format!("exceeded maximum redirects ({max_redirects})")));
-        }
-        let raw_loc = resp.headers.get("location").unwrap_or_default();
-        let next_url = cur_url.join(raw_loc).map_err(|e| {
-          resp.cancel();
-          rerr(format!("invalid Location '{}': {e}", sanitize_url(raw_loc)))
-        })?;
-        if !matches!(next_url.scheme(), "http" | "https") {
-          resp.cancel();
-          return Err(rerr(format!("disallowed redirect scheme: {}", next_url.scheme())));
-        }
-        if cur_url.host_str().map(str::to_ascii_lowercase) != next_url.host_str().map(str::to_ascii_lowercase)
-          || cur_url.port_or_known_default() != next_url.port_or_known_default()
-          || !cur_url.scheme().eq_ignore_ascii_case(next_url.scheme())
-        {
-          init.pinned_addrs = None;
-          for h in ["authorization", "proxy-authorization", "cookie", "host"] {
-            init.headers.remove(h);
+        if follow {
+          let rerr = |m: String| HttpError::redirect_error(&init.method, cur_url.as_str(), m);
+          if hops >= max_redirects {
+            resp.cancel();
+            return Err(rerr(format!("exceeded maximum redirects ({max_redirects})")));
           }
-        }
-        if let Some(hook) = on_redirect {
-          match hook(RedirectHop { status: resp.status, hop: hops + 1, from: cur_url.clone(), to: next_url.clone() }).await {
-            Ok(action) => {
-              if action.pinned_addrs.is_some() {
-                init.pinned_addrs = action.pinned_addrs;
+          let raw_loc = resp.headers.get("location").unwrap_or_default();
+          let next_url = cur_url.join(raw_loc).map_err(|e| {
+            resp.cancel();
+            rerr(format!("invalid Location '{}': {e}", sanitize_url(raw_loc)))
+          })?;
+          if let Err(e) = check_redirect_scheme(&init.method, cur_url.as_str(), &next_url) {
+            resp.cancel();
+            return Err(e);
+          }
+          if cur_url.host_str().map(str::to_ascii_lowercase) != next_url.host_str().map(str::to_ascii_lowercase)
+            || cur_url.port_or_known_default() != next_url.port_or_known_default()
+            || !cur_url.scheme().eq_ignore_ascii_case(next_url.scheme())
+          {
+            init.pinned_addrs = None;
+            for h in ["authorization", "proxy-authorization", "cookie", "host"] {
+              init.headers.remove(h);
+            }
+          }
+          if let Some(hook) = on_redirect {
+            match hook(RedirectHop { status: resp.status, hop: hops + 1, from: cur_url.clone(), to: next_url.clone() }).await {
+              Ok(action) => {
+                if action.pinned_addrs.is_some() {
+                  init.pinned_addrs = action.pinned_addrs;
+                }
+              }
+              Err(e) => {
+                resp.cancel();
+                return Err(e);
               }
             }
-            Err(e) => {
-              resp.cancel();
-              return Err(e);
+          }
+          let downgrade = (resp.status == 303 && init.method != "HEAD") || (matches!(resp.status, 301 | 302) && init.method == "POST");
+          let strip_body = downgrade || resp.status == 303;
+          resp.cancel();
+          if strip_body {
+            if downgrade {
+              init.method = "GET".into();
             }
+            init.body = RequestBody::Empty;
+            for h in ["content-length", "content-type", "transfer-encoding"] {
+              init.headers.remove(h);
+            }
+          } else {
+            init.body = body_backup.ok_or_else(|| rerr("cannot replay streaming body across redirect".into()))?;
           }
+          (cur_url, hops) = (next_url, hops + 1);
+          continue;
         }
-        let downgrade = (resp.status == 303 && init.method != "HEAD") || (matches!(resp.status, 301 | 302) && init.method == "POST");
-        let strip_body = downgrade || resp.status == 303;
-        resp.cancel();
-        if strip_body {
-          if downgrade {
-            init.method = "GET".into();
-          }
-          init.body = RequestBody::Empty;
-          for h in ["content-length", "content-type", "transfer-encoding"] {
-            init.headers.remove(h);
-          }
-        } else {
-          init.body = body_backup.ok_or_else(|| rerr("cannot replay streaming body across redirect".into()))?;
-        }
-        (cur_url, hops) = (next_url, hops + 1);
-        continue;
       }
-      resp.body.set_max_body_bytes(max_body);
-      resp = resp.with_meta(HttpRequestMeta { method: init.method, url: sanitize_parsed_url(&cur_url) });
-      return if auto_dec { maybe_decompress_response(resp, max_body, max_ratio) } else { Ok(resp) };
+      return finalize(resp, method, &cur_url);
     }
   }
   async fn decode_response(&self, resp: HttpResponse, rt: ResponseType) -> Result<DecodedValue, HttpError> {

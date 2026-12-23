@@ -1428,7 +1428,6 @@ async fn route_chain_indexed_dispatch_via_inject_covers_fast_paths_hooks_errors_
   let body_text = |resp: &HttpResponseData| -> String {
     match &resp.body {
       FinalizedBody::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
-      FinalizedBody::NativeBytes(b) => String::from_utf8_lossy(b).into_owned(),
       FinalizedBody::Empty => String::new(),
       other => panic!("unexpected body variant: {}", std::any::type_name_of_val(other)),
     }

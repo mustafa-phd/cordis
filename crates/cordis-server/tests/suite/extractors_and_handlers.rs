@@ -926,6 +926,20 @@ fn accept_negotiate_media_type_rfc9110() {
   assert_eq!(req.accepts(&[]), None);
 }
 
+#[test]
+fn accept_rfc9110_quoted_string_escapes_and_delimiters() {
+  // Quoted parameter values containing escaped quotes, backslashes, commas, and semicolons
+  assert_eq!(
+    negotiate_media_type(Some(r#"application/vnd.test; profile="a,b;c\"d\\e"; q=0.9, text/plain; q=0.5"#), &["text/plain", r#"application/vnd.test; profile="a,b;c\"d\\e""#]),
+    Some(r#"application/vnd.test; profile="a,b;c\"d\\e""#)
+  );
+  // Quoted delimiter does not prematurely split media-range list
+  assert_eq!(negotiate_media_type(Some(r#"text/html; note="x, application/json; q=1"; q=0.2, text/plain; q=0.8"#), &["application/json", "text/plain"]), Some("text/plain"));
+  // Unterminated quoted-string or trailing backslash fails parameter parsing cleanly
+  assert_eq!(negotiate_media_type(Some(r#"text/html; note="unterminated"#), &["text/html; note=unterminated"]), None);
+  assert_eq!(negotiate_media_type(Some(r#"text/html; note="bad\"#), &["text/html; note=bad"]), None);
+}
+
 #[tokio::test]
 async fn request_accepts_handler_negotiation_and_406() {
   let ctx = Context::new();

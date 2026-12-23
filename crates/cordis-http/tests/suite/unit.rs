@@ -354,6 +354,49 @@ mod ssrf {
   }
 
   #[test]
+  fn shared_network_helpers_ip_range_and_host_parsing() {
+    use cordis_http::{IpRange, parse_bracketed_ipv6, split_host_port};
+
+    // IpRange CIDR boundaries and IPv4-mapped IPv6 normalization
+    let v4_all = IpRange::parse("0.0.0.0/0").unwrap();
+    assert!(v4_all.contains("93.184.216.34".parse().unwrap()));
+    assert!(v4_all.contains("::ffff:93.184.216.34".parse().unwrap()));
+    assert!(!v4_all.contains("::1".parse().unwrap()));
+
+    let v4_exact = IpRange::parse("10.0.0.1/32").unwrap();
+    assert!(v4_exact.contains("10.0.0.1".parse().unwrap()));
+    assert!(v4_exact.contains("::ffff:10.0.0.1".parse().unwrap()));
+    assert!(!v4_exact.contains("10.0.0.2".parse().unwrap()));
+
+    let v6_mapped_cidr = IpRange::parse("::ffff:10.0.0.0/104").unwrap();
+    assert!(v6_mapped_cidr.contains("10.255.0.1".parse().unwrap()));
+    assert!(v6_mapped_cidr.contains("::ffff:10.255.0.1".parse().unwrap()));
+    assert!(!v6_mapped_cidr.contains("11.0.0.1".parse().unwrap()));
+
+    let v6_exact = IpRange::parse("2001:db8::1/128").unwrap();
+    assert!(v6_exact.contains("2001:db8::1".parse().unwrap()));
+    assert!(!v6_exact.contains("2001:db8::2".parse().unwrap()));
+
+    assert!(IpRange::parse("10.0.0.0/33").is_none());
+    assert!(IpRange::parse("::1/129").is_none());
+    assert!(IpRange::parse("not-an-ip/8").is_none());
+
+    // parse_bracketed_ipv6
+    assert_eq!(parse_bracketed_ipv6("[::1]"), Some(("::1".parse().unwrap(), None)));
+    assert_eq!(parse_bracketed_ipv6("[2001:db8::1]:8443"), Some(("2001:db8::1".parse().unwrap(), Some(8443))));
+    assert!(parse_bracketed_ipv6("[::1").is_none());
+    assert!(parse_bracketed_ipv6("[::1]:abc").is_none());
+    assert!(parse_bracketed_ipv6("[::1]extra").is_none());
+
+    // split_host_port
+    assert_eq!(split_host_port("example.com"), Some(("example.com", None)));
+    assert_eq!(split_host_port("example.com:8080"), Some(("example.com", Some(8080))));
+    assert_eq!(split_host_port("127.0.0.1:443"), Some(("127.0.0.1", Some(443))));
+    assert!(split_host_port("example.com:notaport").is_none());
+    assert!(split_host_port("2001:db8::1").is_none());
+  }
+
+  #[test]
   fn is_loopback_and_is_blocked_ip_only_exempt_native_loopback() {
     for raw in ["127.0.0.1", "127.0.1.1", "127.255.255.254", "::1"] {
       let ip: IpAddr = raw.parse().unwrap();
