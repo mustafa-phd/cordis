@@ -1147,8 +1147,9 @@ pub mod intercept {
       let mut best: Option<&str> = None;
       Self::walk_trie(root, root_seg, tail, |prefix, perms| {
         g |= perms;
-        if g.contains(req) && (best.is_none() || perms.intersects(req)) {
+        if g.contains(req) {
           best = Some(prefix);
+          return true;
         }
         false
       });

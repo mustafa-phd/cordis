@@ -1443,3 +1443,181 @@ async fn safe_open_rejects_unix_fifo_immediately_without_blocking() {
     .expect("blocking task panicked");
   assert!(res.is_err(), "open_file_nofollow(append_create) on FIFO must fail");
 }
+
+#[tokio::test]
+async fn local_standalone_file_rule_all_ops_atomic_sibling_isolation_and_symlink_denial() {
+  use crate::common::{wait_for_event_suffix, wait_for_ready};
+  use cordis_fs::{RemoveOptions, WatchEvent, WatchOptions};
+  use std::sync::Mutex;
+
+  let base = TempDir::new("standalone-file-rule");
+  let sandbox = std::fs::canonicalize(base.path()).expect("canonicalize base");
+  let cfg_path = sandbox.join("config.toml");
+  let sibling_path = sandbox.join("sibling.txt");
+  let outside_dir = TempDir::new("standalone-file-outside");
+  let outside_secret = std::fs::canonicalize(outside_dir.path()).unwrap().join("secret.txt");
+
+  std::fs::write(&cfg_path, b"v1").unwrap();
+  std::fs::write(&sibling_path, b"SIBLING_SECRET").unwrap();
+  std::fs::write(&outside_secret, b"OUTSIDE_SECRET").unwrap();
+
+  let cfg_url = file_url(&cfg_path);
+  let sibling_url = file_url(&sibling_path);
+
+  let base_fs = Fs::new();
+  let _guard = base_fs.mount("file:", Arc::new(LocalFs::new())).unwrap();
+  let fs = base_fs.with_intercept(FsIntercept::allow(cfg_url.as_str(), FsPermissionSet::ALL)).unwrap();
+
+  // 1. Read, stat, resolve_and_stat, realpath, direct write, set_permissions on standalone file rule.
+  assert_eq!(fs.read_bytes(cfg_url.clone(), None).await.unwrap(), b"v1");
+  let st = fs.stat(cfg_url.clone(), StatOptions { follow: true }).await.unwrap();
+  assert_eq!(st.entry_type, EntryType::File);
+  assert_eq!(st.size, 2);
+  let ras = fs.resolve_and_stat(cfg_url.clone(), StatOptions { follow: true }).await.unwrap();
+  assert_eq!(ras.url, cfg_url);
+  assert_eq!(ras.stats.size, 2);
+  assert_eq!(fs.realpath(cfg_url.clone()).await.unwrap(), cfg_url);
+
+  fs.write_file(cfg_url.clone(), b"v2-direct".to_vec(), WriteOptions::default()).await.unwrap();
+  assert_eq!(fs.read_bytes(cfg_url.clone(), None).await.unwrap(), b"v2-direct");
+
+  fs.set_permissions(cfg_url.clone(), 0o640).await.unwrap();
+  assert_eq!(std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777, 0o640);
+
+  // 2. Direct conditional/exclusive writes succeed on standalone file rule; atomic write fails closed with InterceptDenied (sibling temp file is outside file-only rule, never NotADirectory).
+  let v2 = fs.stat(cfg_url.clone(), StatOptions::default()).await.unwrap().version.unwrap();
+  let mismatch_err = fs.write_file(cfg_url.clone(), b"stale".to_vec(), WriteOptions { if_match: Some("wrong-ver".to_owned()), ..Default::default() }).await.unwrap_err();
+  assert_eq!(mismatch_err.code, FsErrorCode::VersionMismatch);
+  assert_eq!(fs.read_bytes(cfg_url.clone(), None).await.unwrap(), b"v2-direct");
+
+  fs.write_file(cfg_url.clone(), b"v3-conditional".to_vec(), WriteOptions { if_match: Some(v2), ..Default::default() }).await.unwrap();
+  assert_eq!(fs.read_bytes(cfg_url.clone(), None).await.unwrap(), b"v3-conditional");
+
+  let excl_err = fs.write_file(cfg_url.clone(), b"dup".to_vec(), WriteOptions { exclusive: true, ..Default::default() }).await.unwrap_err();
+  assert_eq!(excl_err.code, FsErrorCode::AlreadyExists);
+
+  let atomic_err = fs.write_file(cfg_url.clone(), b"atomic-denied".to_vec(), WriteOptions { atomic: true, ..Default::default() }).await.unwrap_err();
+  assert_eq!(atomic_err.code, FsErrorCode::InterceptDenied);
+  assert_eq!(fs.read_bytes(cfg_url.clone(), None).await.unwrap(), b"v3-conditional");
+
+  // 3. Watch on standalone file rule receives events for the allowed file and ignores siblings.
+  let watcher = fs.watch(cfg_url.clone(), WatchOptions { debounce_ms: Some(20), ..Default::default() }).unwrap();
+  wait_for_ready(&watcher).await;
+  let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<WatchEvent>();
+  let seen = Arc::new(Mutex::new(Vec::<WatchEvent>::new()));
+  let seen_cb = Arc::clone(&seen);
+  let _unsub = watcher.on_event(move |ev| {
+    seen_cb.lock().unwrap().push(ev.clone());
+    let _ = tx.send(ev);
+  });
+
+  std::fs::write(&sibling_path, b"SIBLING_UPDATED").unwrap();
+  fs.write_file(cfg_url.clone(), b"v4-watched".to_vec(), WriteOptions::default()).await.unwrap();
+  wait_for_event_suffix(&mut rx, "/config.toml", Duration::from_secs(3)).await;
+  assert!(!seen.lock().unwrap().iter().any(|e| e.url.as_str().ends_with("/sibling.txt")), "sibling events must never leak through file watcher");
+  watcher.dispose();
+
+  // 4. Sibling isolation: sibling file in the same parent directory is denied across ops.
+  assert_eq!(fs.read_bytes(sibling_url.clone(), None).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(fs.write_file(sibling_url.clone(), b"pwned".to_vec(), WriteOptions { atomic: true, ..Default::default() }).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(fs.stat(sibling_url.clone(), StatOptions::default()).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(fs.realpath(sibling_url.clone()).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(fs.remove(sibling_url.clone(), RemoveOptions::default()).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(fs.watch(sibling_url.clone(), WatchOptions::default()).err().unwrap().code, FsErrorCode::InterceptDenied);
+  assert_eq!(std::fs::read(&sibling_path).unwrap(), b"SIBLING_UPDATED");
+
+  // 5. Remove and recreate via exclusive write on standalone file rule.
+  fs.remove(cfg_url.clone(), RemoveOptions::default()).await.unwrap();
+  assert!(!cfg_path.exists());
+  let missing_im = fs.write_file(cfg_url.clone(), b"nope".to_vec(), WriteOptions { if_match: Some("v".to_owned()), ..Default::default() }).await.unwrap_err();
+  assert_eq!(missing_im.code, FsErrorCode::VersionMismatch);
+  fs.write_file(cfg_url.clone(), b"v5-recreated".to_vec(), WriteOptions { exclusive: true, ..Default::default() }).await.unwrap();
+  assert_eq!(fs.read_bytes(cfg_url.clone(), None).await.unwrap(), b"v5-recreated");
+
+  // 6. Replacing the file confinement root with a symlink (to sibling or outside) returns InterceptDenied across all ops.
+  for target in [&sibling_path, &outside_secret] {
+    let before = std::fs::read(target).unwrap();
+    let _ = std::fs::remove_file(&cfg_path);
+    symlink(target, &cfg_path).unwrap();
+
+    assert_eq!(fs.read_bytes(cfg_url.clone(), None).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+    assert_eq!(fs.write_file(cfg_url.clone(), b"pwned".to_vec(), WriteOptions::default()).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+    assert_eq!(fs.write_file(cfg_url.clone(), b"pwned".to_vec(), WriteOptions { atomic: true, ..Default::default() }).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+    assert_eq!(fs.stat(cfg_url.clone(), StatOptions { follow: false }).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+    assert_eq!(fs.stat(cfg_url.clone(), StatOptions { follow: true }).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+    assert_eq!(fs.resolve_and_stat(cfg_url.clone(), StatOptions { follow: true }).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+    assert_eq!(fs.realpath(cfg_url.clone()).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+    assert_eq!(fs.set_permissions(cfg_url.clone(), 0o600).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+    assert_eq!(fs.remove(cfg_url.clone(), RemoveOptions::default()).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+    assert_eq!(fs.watch(cfg_url.clone(), WatchOptions::default()).err().unwrap().code, FsErrorCode::InterceptDenied);
+    assert_eq!(std::fs::read(target).unwrap(), before, "symlink target must remain untouched");
+  }
+}
+
+#[tokio::test]
+async fn local_overlapping_dir_plus_file_and_nested_dir_symlink_confinement() {
+  let base = TempDir::new("overlapping-and-nested-confinement");
+  let sandbox = std::fs::canonicalize(base.path()).expect("canonicalize base");
+  let outside = TempDir::new("nested-outside");
+  let outside_secret = std::fs::canonicalize(outside.path()).unwrap().join("outside_secret.txt");
+
+  let shared = sandbox.join("shared");
+  let sub = sandbox.join("sub");
+  std::fs::create_dir_all(&shared).unwrap();
+  std::fs::create_dir_all(&sub).unwrap();
+
+  let shared_cfg = shared.join("config.toml");
+  let parent_secret = sandbox.join("parent_secret.txt");
+  let writable_cfg = sandbox.join("config.toml");
+  std::fs::write(&shared_cfg, b"shared-config").unwrap();
+  std::fs::write(&parent_secret, b"parent-secret").unwrap();
+  std::fs::write(&writable_cfg, b"initial").unwrap();
+  std::fs::write(&outside_secret, b"outside-secret").unwrap();
+
+  symlink("../shared/config.toml", sub.join("link")).unwrap();
+  symlink("../parent_secret.txt", sub.join("up_link")).unwrap();
+  symlink(&outside_secret, sub.join("escape_link")).unwrap();
+
+  let sandbox_url = dir_url(&sandbox);
+  let sub_url = dir_url(&sub);
+  let writable_cfg_url = file_url(&writable_cfg);
+  let link_url = file_url(&sub.join("link"));
+  let up_link_url = file_url(&sub.join("up_link"));
+  let escape_link_url = file_url(&sub.join("escape_link"));
+
+  let base_fs = Fs::new();
+  let _guard = base_fs.mount("file:", Arc::new(LocalFs::new())).unwrap();
+
+  // Scenario A: Overlapping directory READ + single-file READ | WRITE.
+  let dir_file_fs =
+    base_fs.with_intercept(FsIntercept::allow(sandbox_url.as_str(), FsPermissionSet::READ).with_rule(writable_cfg_url.as_str(), FsPermissionSet::READ | FsPermissionSet::WRITE)).unwrap();
+  assert_eq!(dir_file_fs.read_bytes(writable_cfg_url.clone(), None).await.unwrap(), b"initial");
+  assert_eq!(dir_file_fs.read_bytes(file_url(&parent_secret), None).await.unwrap(), b"parent-secret");
+  dir_file_fs.write_file(writable_cfg_url.clone(), b"updated-direct".to_vec(), WriteOptions::default()).await.unwrap();
+  assert_eq!(dir_file_fs.read_bytes(writable_cfg_url.clone(), None).await.unwrap(), b"updated-direct");
+  assert_eq!(dir_file_fs.write_file(file_url(&parent_secret), b"denied".to_vec(), WriteOptions::default()).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(dir_file_fs.write_file(writable_cfg_url.clone(), b"no-temp-perm".to_vec(), WriteOptions { atomic: true, ..Default::default() }).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+
+  // Scenario A2: Overlapping directory READ | WRITE + single-file ALL allows atomic writes cleanly.
+  let rw_dir_file_fs =
+    base_fs.with_intercept(FsIntercept::allow(sandbox_url.as_str(), FsPermissionSet::READ | FsPermissionSet::WRITE).with_rule(writable_cfg_url.as_str(), FsPermissionSet::ALL)).unwrap();
+  rw_dir_file_fs.write_file(writable_cfg_url.clone(), b"updated-atomic".to_vec(), WriteOptions { atomic: true, ..Default::default() }).await.unwrap();
+  assert_eq!(rw_dir_file_fs.read_bytes(writable_cfg_url.clone(), None).await.unwrap(), b"updated-atomic");
+
+  // Scenario B: Nested directory policy (READ on /sandbox/, READ | WRITE on /sandbox/sub/).
+  let nested_fs = base_fs.with_intercept(FsIntercept::allow(sandbox_url.as_str(), FsPermissionSet::READ).with_rule(sub_url.as_str(), FsPermissionSet::READ | FsPermissionSet::WRITE)).unwrap();
+
+  // READ through /sandbox/sub/link -> ../shared/config.toml confines to /sandbox/ and succeeds.
+  assert_eq!(nested_fs.read_bytes(link_url.clone(), None).await.unwrap(), b"shared-config");
+  assert_eq!(nested_fs.stat(link_url.clone(), StatOptions { follow: true }).await.unwrap().size, 13);
+  assert_eq!(nested_fs.realpath(link_url.clone()).await.unwrap(), file_url(&shared_cfg));
+  assert_eq!(nested_fs.resolve_and_stat(link_url.clone(), StatOptions { follow: true }).await.unwrap().url, file_url(&shared_cfg));
+
+  // WRITE (direct and atomic) through /sandbox/sub/up_link -> ../parent_secret.txt confines to /sandbox/sub/ and fails with InterceptDenied.
+  assert_eq!(nested_fs.write_file(up_link_url.clone(), b"pwned".to_vec(), WriteOptions::default()).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(nested_fs.write_file(up_link_url.clone(), b"pwned".to_vec(), WriteOptions { atomic: true, ..Default::default() }).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(std::fs::read(&parent_secret).unwrap(), b"parent-secret");
+
+  // READ through /sandbox/sub/escape_link -> outside_secret still fails with InterceptDenied.
+  assert_eq!(nested_fs.read_bytes(escape_link_url, None).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+}
