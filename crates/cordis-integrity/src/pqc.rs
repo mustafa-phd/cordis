@@ -29,7 +29,7 @@ fn check_pqc_ctx(c: &[u8]) -> Result<(), IntegrityError> {
   (c.len() <= ML_DSA_65_MAX_CONTEXT_LEN).then_some(()).ok_or(IntegrityError::ContextTooLong { actual: c.len() })
 }
 
-pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
+fn zeroize_bytes(buf: &mut [u8]) {
   buf.fill(0);
   core::hint::black_box(buf);
   core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
@@ -274,8 +274,6 @@ pub struct MlKem768Receiver {
   ek_bytes: Box<[u8; ML_KEM_768_EK_LEN]>,
 }
 
-pub type Receiver = MlKem768Receiver;
-
 impl fmt::Debug for MlKem768Receiver {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("MlKem768Receiver").field("ek_digest", &blake3_hash(&self.ek_bytes[..])).finish_non_exhaustive()
@@ -362,14 +360,6 @@ impl TrustStore {
     self.revoked.insert(id)
   }
 
-  pub fn clear_revocation(&mut self, id: &Blake3Hash) -> bool {
-    self.revoked.remove(id)
-  }
-
-  pub fn clear_revocations(&mut self) {
-    self.revoked.clear();
-  }
-
   pub fn extend_from(&mut self, other: Self) {
     for id in other.revoked {
       self.keys.remove(&id);
@@ -407,14 +397,6 @@ impl TrustStore {
 
   pub fn is_empty(&self) -> bool {
     self.keys.is_empty()
-  }
-
-  pub fn revoked_len(&self) -> usize {
-    self.revoked.len()
-  }
-
-  pub fn key_ids(&self) -> impl Iterator<Item = &Blake3Hash> {
-    self.keys.keys()
   }
 
   pub fn digest(&self, domain: &[u8]) -> Blake3Hash {

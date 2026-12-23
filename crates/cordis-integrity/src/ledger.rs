@@ -23,7 +23,7 @@ pub struct LedgerEntry {
 }
 
 impl LedgerEntry {
-  pub(crate) fn compute_entry_hash(seq: u64, prev: &Blake3Hash, payload: &Blake3Hash, kind: &str) -> Blake3Hash {
+  fn compute_entry_hash(seq: u64, prev: &Blake3Hash, payload: &Blake3Hash, kind: &str) -> Blake3Hash {
     let mut h = Blake3Hasher::new();
     h.update(LEDGER_DOMAIN).update(&seq.to_le_bytes()).update(prev.as_bytes()).update(payload.as_bytes()).update_len_prefixed(kind.as_bytes());
     h.finalize()
