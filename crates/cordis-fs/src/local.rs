@@ -938,11 +938,6 @@ mod sys {
         )
     }
     #[cfg(feature = "conformance")]
-    #[allow(unsafe_code)]
-    pub fn is_effective_root() -> bool {
-        unsafe { libc::geteuid() == 0 }
-    }
-    #[cfg(feature = "conformance")]
     pub fn open_beneath_via_openat_for_test(
         root: &Path,
         rel: &Path,
@@ -1288,5 +1283,5 @@ pub use imp::LocalFs;
 #[doc(hidden)]
 pub mod __test_support {
     #[cfg(all(not(target_arch = "wasm32"), unix))]
-    pub use super::sys::{is_effective_root, open_beneath_via_openat_for_test};
+    pub use super::sys::open_beneath_via_openat_for_test;
 }

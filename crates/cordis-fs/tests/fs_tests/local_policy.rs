@@ -347,7 +347,6 @@ async fn local_fs_symlink_policy_blocks_all_escape_vectors() {
 async fn local_fs_watch_policy_blocks_preexisting_and_dynamic_symlink_escapes() {
     use std::os::unix::fs::symlink;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     let unique = format!(
@@ -389,26 +388,24 @@ async fn local_fs_watch_policy_blocks_preexisting_and_dynamic_symlink_escapes() 
         .watch(allowed_url.clone(), WatchOptions::default())
         .expect("watch on allowed dir succeeds");
 
-    let ready = Arc::new(AtomicBool::new(false));
-    let ready_cb = Arc::clone(&ready);
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let ready_cell = Arc::new(Mutex::new(Some(ready_tx)));
     let _unsub_ready = watcher.on_ready(move || {
-        ready_cb.store(true, Ordering::SeqCst);
-    });
-
-    let events = Arc::new(Mutex::new(Vec::<cordis_fs::WatchEvent>::new()));
-    let events_cb = Arc::clone(&events);
-    let _unsub_ev = watcher.on_event(move |ev| {
-        events_cb.lock().unwrap_or_else(|e| e.into_inner()).push(ev);
-    });
-
-    // Wait for initial scan to finish before mutating the filesystem.
-    for _ in 0..100 {
-        if ready.load(Ordering::SeqCst) {
-            break;
+        if let Some(tx) = ready_cell.lock().unwrap().take() {
+            let _ = tx.send(());
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(ready.load(Ordering::SeqCst), "watcher should become ready");
+    });
+
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<cordis_fs::WatchEvent>();
+    let _unsub_ev = watcher.on_event(move |ev| {
+        let _ = ev_tx.send(ev);
+    });
+
+    // Wait for watcher readiness before mutating the filesystem.
+    tokio::time::timeout(Duration::from_secs(5), ready_rx)
+        .await
+        .expect("timed out waiting for watcher on_ready")
+        .expect("watcher on_ready channel");
 
     // Trigger out-of-policy activity via pre-existing `dir_escape` and dynamic `dyn_escape`,
     // plus legitimate in-policy writes (direct file and via allowed internal directory symlink).
@@ -418,30 +415,42 @@ async fn local_fs_watch_policy_blocks_preexisting_and_dynamic_symlink_escapes() 
     std::fs::write(internal_sub.join("via_internal.txt"), b"ok-internal").unwrap();
 
     // Wait until both in-policy events have been observed.
+    let mut recorded = Vec::new();
     let mut saw_in_policy = false;
     let mut saw_internal_link = false;
-    for _ in 0..150 {
-        {
-            let recorded = events.lock().unwrap_or_else(|e| e.into_inner());
-            saw_in_policy = recorded
-                .iter()
-                .any(|ev| ev.url.as_str().ends_with("/in_policy.txt"));
-            saw_internal_link = recorded
-                .iter()
-                .any(|ev| ev.url.as_str().ends_with("/internal_link/via_internal.txt"));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(saw_in_policy && saw_internal_link) {
+            let ev = ev_rx.recv().await.expect("watch event channel closed");
+            if ev.url.as_str().ends_with("/in_policy.txt") {
+                saw_in_policy = true;
+            }
+            if ev.url.as_str().ends_with("/internal_link/via_internal.txt") {
+                saw_internal_link = true;
+            }
+            recorded.push(ev);
         }
-        if saw_in_policy && saw_internal_link {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    })
+    .await
+    .expect("timed out waiting for in-policy watch events");
 
-    // Brief settling window to catch any delayed out-of-policy events if they leaked.
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // Write a post-check sentinel so a full debounce/flush cycle elapses deterministically,
+    // catching any delayed out-of-policy events if they leaked.
+    std::fs::write(allowed_dir.join("post_check_sentinel.txt"), b"sentinel").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = ev_rx.recv().await.expect("watch event channel closed");
+            let done = ev.url.as_str().ends_with("/post_check_sentinel.txt");
+            recorded.push(ev);
+            if done {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for post-check sentinel watch event");
 
     watcher.dispose();
 
-    let recorded = events.lock().unwrap_or_else(|e| e.into_inner()).clone();
     assert!(
         saw_in_policy,
         "expected watch event for in_policy.txt, got: {recorded:?}"
