@@ -117,8 +117,14 @@ pub fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
   blake3::Hash::from(*a) == blake3::Hash::from(*b)
 }
 
+pub fn blake3_hash_postcard_with_domain<T: Serialize>(domain: &[u8], v: &T) -> Result<Blake3Hash, IntegrityError> {
+  let mut hasher = blake3::Hasher::new();
+  hasher.update(domain);
+  postcard::serialize_with_flavor(v, Blake3Flavor(hasher)).map_err(ser_err)
+}
+
 pub fn blake3_hash_postcard<T: Serialize>(v: &T) -> Result<Blake3Hash, IntegrityError> {
-  postcard::serialize_with_flavor(v, Blake3Flavor(blake3::Hasher::new())).map_err(ser_err)
+  blake3_hash_postcard_with_domain(b"", v)
 }
 
 #[inline]

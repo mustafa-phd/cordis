@@ -36,7 +36,7 @@ fn zeroize_bytes(buf: &mut [u8]) {
 }
 
 macro_rules! impl_pqc_serde {
-  ($ty:ty, |$s:ident| => $sl:expr) => {
+  ($ty:ty, $len:expr, $label:literal, |$s:ident| => $sl:expr) => {
     impl Serialize for $ty {
       fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let $s = self;
@@ -45,7 +45,38 @@ macro_rules! impl_pqc_serde {
     }
     impl<'de> Deserialize<'de> for $ty {
       fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Self::try_from_slice(&Vec::<u8>::deserialize(d)?).map_err(serde::de::Error::custom)
+        struct FixedBytesVisitor;
+        impl<'de> serde::de::Visitor<'de> for FixedBytesVisitor {
+          type Value = $ty;
+
+          fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "{} ({} bytes)", $label, $len)
+          }
+
+          fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+            if v.len() != $len {
+              return Err(E::invalid_length(v.len(), &self));
+            }
+            <$ty>::try_from_slice(v).map_err(E::custom)
+          }
+
+          fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            if let Some(hint) = seq.size_hint()
+              && hint > $len
+            {
+              return Err(serde::de::Error::invalid_length(hint, &self));
+            }
+            let mut buf = [0u8; $len];
+            for (i, slot) in buf.iter_mut().enumerate() {
+              *slot = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(i, &self))?;
+            }
+            if seq.next_element::<u8>()?.is_some() {
+              return Err(serde::de::Error::invalid_length($len + 1, &self));
+            }
+            <$ty>::try_from_slice(&buf).map_err(serde::de::Error::custom)
+          }
+        }
+        d.deserialize_bytes(FixedBytesVisitor)
       }
     }
   };
@@ -80,7 +111,7 @@ impl fmt::Debug for MlDsa65Signature {
   }
 }
 
-impl_pqc_serde!(MlDsa65Signature, |s| => s.as_slice());
+impl_pqc_serde!(MlDsa65Signature, ML_DSA_65_SIGNATURE_LEN, "ML-DSA-65 signature", |s| => s.as_slice());
 
 struct MlDsa65PublicKeyInner {
   key: ml_dsa_65::PublicKey,
@@ -147,26 +178,39 @@ impl fmt::Debug for MlDsa65PublicKey {
   }
 }
 
-impl_pqc_serde!(MlDsa65PublicKey, |s| => s.as_bytes());
+impl_pqc_serde!(MlDsa65PublicKey, ML_DSA_65_PUBLIC_KEY_LEN, "ML-DSA-65 public key", |s| => s.as_bytes());
 
 #[derive(Clone)]
 pub struct MlDsa65SecretKey {
-  inner: Box<ml_dsa_65::PrivateKey>,
+  inner: Option<Box<ml_dsa_65::PrivateKey>>,
   public: MlDsa65PublicKey,
 }
 
+impl Drop for MlDsa65SecretKey {
+  fn drop(&mut self) {
+    // Explicitly drop the boxed FIPS 204 PrivateKey (which implements ZeroizeOnDrop)
+    // and emit a compiler fence so secret material is wiped before deallocation.
+    drop(self.inner.take());
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+  }
+}
+
 impl MlDsa65SecretKey {
+  fn inner(&self) -> &ml_dsa_65::PrivateKey {
+    self.inner.as_deref().expect("ML-DSA-65 secret key not dropped")
+  }
+
   pub fn try_from_slice(s: &[u8]) -> Result<Self, IntegrityError> {
     let mut raw = to_arr::<ML_DSA_65_SECRET_KEY_LEN>(s, "ML-DSA-65 secret key")?;
     let res = ml_dsa_65::PrivateKey::try_from_bytes(raw);
     zeroize_bytes(&mut raw);
     let inner = res.map_err(|e| IntegrityError::InvalidKey(e.to_string()))?;
     let public = MlDsa65PublicKey::from_parsed(inner.get_public_key());
-    Ok(Self { inner: Box::new(inner), public })
+    Ok(Self { inner: Some(Box::new(inner)), public })
   }
 
   pub fn to_bytes(&self) -> [u8; ML_DSA_65_SECRET_KEY_LEN] {
-    (*self.inner).clone().into_bytes()
+    self.inner().clone().into_bytes()
   }
 
   pub fn key_id(&self) -> Blake3Hash {
@@ -184,12 +228,12 @@ impl MlDsa65SecretKey {
   #[cfg(not(target_arch = "wasm32"))]
   pub fn sign(&self, msg: &[u8], ctx: &[u8]) -> Result<MlDsa65Signature, IntegrityError> {
     check_pqc_ctx(ctx)?;
-    self.inner.try_sign(msg, ctx).map(MlDsa65Signature::from_bytes).map_err(|e| IntegrityError::SigningFailed(e.to_string()))
+    self.inner().try_sign(msg, ctx).map(MlDsa65Signature::from_bytes).map_err(|e| IntegrityError::SigningFailed(e.to_string()))
   }
 
   pub fn sign_deterministic(&self, msg: &[u8], ctx: &[u8]) -> Result<MlDsa65Signature, IntegrityError> {
     check_pqc_ctx(ctx)?;
-    self.inner.try_sign_with_seed(&[0u8; ML_DSA_65_SEED_LEN], msg, ctx).map(MlDsa65Signature::from_bytes).map_err(|e| IntegrityError::SigningFailed(e.to_string()))
+    self.inner().try_sign_with_seed(&[0u8; ML_DSA_65_SEED_LEN], msg, ctx).map(MlDsa65Signature::from_bytes).map_err(|e| IntegrityError::SigningFailed(e.to_string()))
   }
 }
 
@@ -208,7 +252,7 @@ pub struct MlDsa65Keypair {
 impl MlDsa65Keypair {
   fn from_raw(pk: ml_dsa_65::PublicKey, sk: ml_dsa_65::PrivateKey) -> Self {
     let public = MlDsa65PublicKey::from_parsed(pk);
-    let secret = MlDsa65SecretKey { inner: Box::new(sk), public: public.clone() };
+    let secret = MlDsa65SecretKey { inner: Some(Box::new(sk)), public: public.clone() };
     Self { public, secret }
   }
 
@@ -376,7 +420,7 @@ impl TrustStore {
     (!self.revoked.contains(id)).then(|| self.keys.get(id)).flatten()
   }
 
-  pub(crate) fn resolve_key(&self, id: &Blake3Hash) -> Result<&MlDsa65PublicKey, IntegrityError> {
+  pub fn resolve_key(&self, id: &Blake3Hash) -> Result<&MlDsa65PublicKey, IntegrityError> {
     if self.is_revoked(id) {
       return Err(IntegrityError::RevokedKey(*id));
     }
