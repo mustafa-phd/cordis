@@ -126,6 +126,7 @@ fn digest_memoizes_across_clones_and_merges_and_invalidates_on_mutation() {
 
 #[test]
 fn pq_provider_and_validated_tls_cache_reuse_arcs_and_never_cache_invalid() {
+  let _tls_guard = crate::common::tls_cache_read_guard_blocking();
   // pq_crypto_provider returns cached static Arcs.
   assert!(Arc::ptr_eq(&pq_crypto_provider(false), &pq_crypto_provider(false)));
   assert!(Arc::ptr_eq(&pq_crypto_provider(true), &pq_crypto_provider(true)));

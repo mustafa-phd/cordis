@@ -1,5 +1,3 @@
-#![cfg(not(target_arch = "wasm32"))]
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -43,6 +41,7 @@ impl HttpTransport for AsyncYieldTransport {
 
 #[tokio::test(flavor = "current_thread")]
 async fn http_fiber_disposal_uses_async_disposer_without_stalling_current_thread_runtime() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let ctx = Context::new();
   let fs = Arc::new(Fs::new());
   let close_started = Arc::new(Notify::new());
@@ -90,6 +89,7 @@ async fn http_fiber_disposal_uses_async_disposer_without_stalling_current_thread
 
 #[tokio::test(flavor = "current_thread")]
 async fn http_fiber_disposal_with_ntex_transport_completes_alongside_concurrent_timer() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let addr = listener.local_addr().unwrap();
   let accepted = Arc::new(AtomicUsize::new(0));
@@ -150,6 +150,7 @@ async fn http_fiber_disposal_with_ntex_transport_completes_alongside_concurrent_
 
 #[tokio::test(flavor = "current_thread")]
 async fn dropping_unclosed_ntex_transport_on_current_thread_runtime_does_not_block() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(4)).unwrap();
 
   let started = Arc::new(Notify::new());
@@ -178,6 +179,7 @@ async fn dropping_unclosed_ntex_transport_on_current_thread_runtime_does_not_blo
 
 #[test]
 fn sync_close_and_sync_drop_work_outside_tokio_runtime() {
+  let _tls_guard = crate::common::tls_cache_read_guard_blocking();
   let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(2)).unwrap();
   assert!(!transport.is_closed());
   transport.close();

@@ -1,5 +1,3 @@
-#![cfg(not(target_arch = "wasm32"))]
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -97,6 +95,7 @@ async fn spawn_keep_alive_server(tag: &'static str) -> KeepAliveServer {
 
 #[tokio::test]
 async fn pinned_direct_requests_reuse_keep_alive_connection() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let srv = spawn_keep_alive_server("pooled-ok").await;
   let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
 
@@ -118,6 +117,7 @@ async fn pinned_direct_requests_reuse_keep_alive_connection() {
 
 #[tokio::test]
 async fn pinned_direct_respects_explicit_keep_alive_false() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let srv = spawn_keep_alive_server("close-ok").await;
   let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
   let url = Url::parse(&format!("http://close-test.cordis.invalid:{}/probe", srv.addr.port())).unwrap();
@@ -137,6 +137,7 @@ async fn pinned_direct_respects_explicit_keep_alive_false() {
 
 #[tokio::test]
 async fn pinned_direct_isolates_same_hostname_across_ip_sets_and_fails_closed() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let srv_a = spawn_keep_alive_server("server-a").await;
   let srv_b = spawn_keep_alive_server("server-b").await;
   let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
@@ -180,6 +181,7 @@ async fn pinned_direct_isolates_same_hostname_across_ip_sets_and_fails_closed() 
 
 #[tokio::test]
 async fn pinned_direct_lru_eviction_closes_idle_socket_deterministically() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let srv_a = spawn_keep_alive_server("srv-a").await;
   let srv_b = spawn_keep_alive_server("srv-b").await;
   let srv_c = spawn_keep_alive_server("srv-c").await;

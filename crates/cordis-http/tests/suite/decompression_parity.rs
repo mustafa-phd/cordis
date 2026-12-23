@@ -1,6 +1,3 @@
-#![forbid(unsafe_code)]
-#![cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
-
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::sync::Arc;
@@ -139,6 +136,7 @@ fn config_auto_decompress_and_ratio_defaults_merge_and_postcard_roundtrip() {
 
 #[tokio::test]
 async fn direct_transport_decompresses_gzip_deflate_br_and_stacked() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let (base_url, server_task) = spawn_http1_server(|_method, target, headers| async move {
     let path = target.split_once("://").and_then(|(_, rest)| rest.find('/').map(|i| &rest[i..])).unwrap_or(&target);
     let ae = headers.get("accept-encoding").cloned().unwrap_or_default();
@@ -231,6 +229,7 @@ async fn direct_transport_decompresses_gzip_deflate_br_and_stacked() {
 
 #[tokio::test]
 async fn opt_out_range_head_204_304_empty_and_identity_bypass_decompression() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let raw_gz = gzip_bytes(b"raw-compressed-payload");
   let raw_gz_for_srv = raw_gz.clone();
 
@@ -309,6 +308,7 @@ async fn opt_out_range_head_204_304_empty_and_identity_bypass_decompression() {
 
 #[tokio::test]
 async fn compressed_zip_bomb_aborts_read_all_and_stream_with_decode_error() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   // 512 KiB of zeros compresses to ~600 bytes in gzip (>800x expansion ratio).
   let bomb = gzip_bytes(&vec![0u8; 512 * 1024]);
   let (base_url, server_task) = spawn_http1_server(move |_method, _path, _headers| {
@@ -342,6 +342,7 @@ async fn compressed_zip_bomb_aborts_read_all_and_stream_with_decode_error() {
 
 #[tokio::test]
 async fn compressed_sse_delivers_events_incrementally_before_stream_closes() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let release_second = Arc::new(Notify::new());
   let release_second_srv = Arc::clone(&release_second);
 
@@ -399,6 +400,7 @@ async fn compressed_sse_delivers_events_incrementally_before_stream_closes() {
 
 #[tokio::test]
 async fn bounded_layer_dec_enforces_byte_and_ratio_budgets_across_codecs() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   // 32 MiB of zeros compresses to ~32 KiB in gzip/deflate and <1 KiB in brotli.
   let zeros_32m = vec![0u8; 32 * 1024 * 1024];
   let gz_bomb = gzip_bytes(&zeros_32m);

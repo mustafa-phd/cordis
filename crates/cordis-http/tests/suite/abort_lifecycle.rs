@@ -1,5 +1,3 @@
-#![cfg(not(target_arch = "wasm32"))]
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -27,6 +25,7 @@ async fn read_http_request_head(sock: &mut tokio::net::TcpStream) -> Option<Stri
 
 #[tokio::test]
 async fn repeated_http_requests_with_shared_signal_leave_zero_listeners() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let addr = listener.local_addr().unwrap();
   let retry_hits = Arc::new(AtomicUsize::new(0));
@@ -140,6 +139,7 @@ async fn repeated_http_requests_with_shared_signal_leave_zero_listeners() {
 
 #[tokio::test]
 async fn aborting_caller_signal_cancels_active_streaming_body_promptly() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let addr = listener.local_addr().unwrap();
 

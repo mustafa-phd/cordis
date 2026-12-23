@@ -1,8 +1,39 @@
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+
+static TEMP_DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+/// RAII temporary directory guard that removes the directory on drop.
+pub(crate) struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+  pub(crate) fn new(prefix: &str) -> Self {
+    let dir = unique_temp_dir(prefix);
+    std::fs::create_dir_all(&dir).unwrap();
+    Self(dir)
+  }
+
+  pub(crate) fn path(&self) -> &Path {
+    &self.0
+  }
+}
+
+impl Drop for TempDirGuard {
+  fn drop(&mut self) {
+    let _ = std::fs::remove_dir_all(&self.0);
+  }
+}
+
+/// Returns a unique path inside `std::env::temp_dir()` scoped to this process and sequence number.
+pub(crate) fn unique_temp_dir(prefix: &str) -> PathBuf {
+  let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+  std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()))
+}
 
 /// Spawns a lightweight local HTTP/1.1 test server that reads full request bodies
 /// (supporting both `Content-Length` and `Transfer-Encoding: chunked`) and passes
@@ -54,7 +85,6 @@ where
         let mut body = Vec::new();
         let mut remainder = buf[(header_end + 4)..].to_vec();
         if is_chunked {
-          // Decode HTTP/1.1 chunked request body
           loop {
             while !remainder.windows(2).any(|w| w == b"\r\n") {
               match socket.read(&mut tmp).await {
@@ -102,6 +132,7 @@ where
           308 => "Permanent Redirect",
           400 => "Bad Request",
           404 => "Not Found",
+          429 => "Too Many Requests",
           500 => "Internal Server Error",
           503 => "Service Unavailable",
           _ => "OK",
@@ -168,4 +199,35 @@ pub(crate) async fn read_http_request_head(socket: &mut tokio::net::TcpStream) -
     }
   }
   String::from_utf8_lossy(&buf).into_owned()
+}
+
+#[cfg(feature = "tls")]
+static TLS_CACHE_LOCK: std::sync::LazyLock<tokio::sync::RwLock<()>> = std::sync::LazyLock::new(|| tokio::sync::RwLock::new(()));
+
+#[cfg(feature = "tls")]
+pub(crate) async fn tls_cache_read_guard() -> tokio::sync::RwLockReadGuard<'static, ()> {
+  TLS_CACHE_LOCK.read().await
+}
+
+#[cfg(not(feature = "tls"))]
+pub(crate) struct TlsCacheGuard;
+
+#[cfg(not(feature = "tls"))]
+pub(crate) async fn tls_cache_read_guard() -> TlsCacheGuard {
+  TlsCacheGuard
+}
+
+#[cfg(feature = "tls")]
+pub(crate) fn tls_cache_read_guard_blocking() -> tokio::sync::RwLockReadGuard<'static, ()> {
+  TLS_CACHE_LOCK.blocking_read()
+}
+
+#[cfg(not(feature = "tls"))]
+pub(crate) fn tls_cache_read_guard_blocking() -> TlsCacheGuard {
+  TlsCacheGuard
+}
+
+#[cfg(feature = "tls")]
+pub(crate) fn tls_cache_exclusive_guard() -> tokio::sync::RwLockWriteGuard<'static, ()> {
+  TLS_CACHE_LOCK.blocking_write()
 }

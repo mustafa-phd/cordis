@@ -10,10 +10,11 @@ use cordis_http::{
 };
 use tokio::sync::Notify;
 
-use crate::harness::spawn_http_server;
+use crate::common::spawn_http_server;
 
 #[tokio::test]
 async fn basic_get_post_put_patch_delete_head_and_auto_json() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let (base, server) = spawn_http_server(|method, path, headers, body| async move {
     let payload = serde_json::json!({
         "method": method,
@@ -91,6 +92,7 @@ async fn basic_get_post_put_patch_delete_head_and_auto_json() {
 
 #[tokio::test]
 async fn config_merging_headers_omission_extend_and_intercept() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   // Case-insensitive header merging with nullable removal
   let base_headers = HeaderPatch::new().set("Authorization", "Bearer a").set("X-Keep", "1");
 
@@ -126,6 +128,7 @@ async fn config_merging_headers_omission_extend_and_intercept() {
 
 #[tokio::test]
 async fn status_error_validate_status_and_sanitize_url() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let (base, server) = spawn_http_server(|_, path, _, _| async move {
     if path == "/404" {
       return (404, vec![("Content-Type".into(), "text/plain".into())], b"not found".to_vec());
@@ -161,6 +164,7 @@ async fn status_error_validate_status_and_sanitize_url() {
 
 #[tokio::test]
 async fn timeout_and_abort_signal() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let mid_flight_received = Arc::new(Notify::new());
   let mid_flight_srv = Arc::clone(&mid_flight_received);
   let (base, server) = spawn_http_server(move |_, path, _, _| {
@@ -207,6 +211,7 @@ async fn timeout_and_abort_signal() {
 
 #[tokio::test]
 async fn redirect_follow_manual_and_error() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let (base, server) = spawn_http_server(|_, path, _, _| async move {
     if path == "/start" {
       return (302, vec![("Location".into(), "/dest".into())], Vec::new());
@@ -239,6 +244,7 @@ async fn redirect_follow_manual_and_error() {
 
 #[tokio::test]
 async fn retry_policy_backoff_retry_after_and_live_retries() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   // Unit checks on retry helpers
   let policy = resolve_retry_policy(&RetryConfig { max_retries: Some(3), delay: Some(100), backoff_factor: Some(2.0), max_delay: Some(500), jitter: Some(false), status_codes: None, methods: None });
   assert_eq!(policy.max_retries, 3);
