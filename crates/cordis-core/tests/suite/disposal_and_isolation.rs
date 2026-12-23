@@ -1113,7 +1113,253 @@ async fn dropping_inline_dispose_future_mid_async_cleanup_hands_off_to_driver_an
   }
   drop(dispose_fut);
 
-  // DropGuard must hand off to Fiber::drive so disposal finishes and flush() never hangs.
-  tokio::time::timeout(Duration::from_secs(2), root.flush()).await.expect("flush must not hang after cancelled inline dispose");
+  // Disposal runs on the detached runtime driver; releasing the gated disposer lets it finish cleanly and flush().
+  release.notify_one();
+  tokio::time::timeout(Duration::from_secs(2), root.flush()).await.expect("flush must not hang after cancelled dispose");
   assert_eq!(fiber.state(), FiberState::Disposed);
+}
+
+#[tokio::test]
+async fn cancel_dispose_during_pending_task_completes_cleanup_and_wakes_contender() {
+  use cordis_core::{AccessErrorKind, RuntimeObservation};
+
+  let root = Context::new();
+  let task_started = Arc::new(tokio::sync::Notify::new());
+  let release_task = Arc::new(tokio::sync::Notify::new());
+  let task_finished = Arc::new(AtomicBool::new(false));
+  let disposer_ran = Arc::new(AtomicBool::new(false));
+
+  let (ts, rt, tf, dr) = (Arc::clone(&task_started), Arc::clone(&release_task), Arc::clone(&task_finished), Arc::clone(&disposer_ran));
+  let provider = root
+    .use_component(
+      Component::new(move |ctx| {
+        ctx.provide_named("cancel_task_svc", Arc::new("primary"))?;
+        let dr_c = Arc::clone(&dr);
+        ctx.effect(
+          move || {
+            Ok(EffectOutput::sync(move || {
+              dr_c.store(true, Ordering::SeqCst);
+              Ok(())
+            }))
+          },
+          Some("provider-sync-disposer"),
+        )?;
+        let (ts_c, rt_c, tf_c) = (Arc::clone(&ts), Arc::clone(&rt), Arc::clone(&tf));
+        let fut = ctx.fiber().task(async move {
+          ts_c.notify_one();
+          rt_c.notified().await;
+          tf_c.store(true, Ordering::SeqCst);
+        })?;
+        tokio::spawn(fut);
+        Ok(EffectOutput::None)
+      })
+      .with_name("CancelTaskProvider")
+      .with_provide(["cancel_task_svc"]),
+    )
+    .unwrap();
+  provider.await_active().await.unwrap();
+  task_started.notified().await;
+
+  let contender = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.provide_named("cancel_task_svc", Arc::new("backup"))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("CancelTaskContender")
+      .with_provide(["cancel_task_svc"]),
+    )
+    .unwrap();
+  match contender.await_active().await.unwrap_err().kind() {
+    CoreErrorKind::Access(ae) => assert_eq!(ae.kind, AccessErrorKind::AlreadyRegistered),
+    other => panic!("expected AlreadyRegistered, got {other:?}"),
+  }
+
+  let unloading = Arc::new(tokio::sync::Notify::new());
+  let unloading_c = Arc::clone(&unloading);
+  let provider_id = provider.id();
+  let _obs = root
+    .observe_runtime(move |obs| {
+      if matches!(obs, RuntimeObservation::FiberStateChanged { fiber_id, current: FiberState::Unloading, .. } if *fiber_id == provider_id) {
+        unloading_c.notify_one();
+      }
+    })
+    .unwrap();
+
+  let mut dispose_fut = provider.dispose();
+  tokio::select! {
+    _ = &mut dispose_fut => panic!("dispose should have suspended on pending task"),
+    _ = unloading.notified() => {}
+  }
+  drop(dispose_fut);
+
+  release_task.notify_waiters();
+  tokio::time::timeout(Duration::from_secs(2), root.flush()).await.expect("flush must complete after cancelled dispose during pending task");
+
+  assert_eq!(provider.state(), FiberState::Disposed);
+  assert!(task_finished.load(Ordering::SeqCst), "fiber task must finish cleanly");
+  assert!(disposer_ran.load(Ordering::SeqCst), "provider disposer must not be leaked when dispose() is dropped");
+  contender.await_active().await.unwrap();
+  assert_eq!(*root.service_named::<&'static str>("cancel_task_svc").unwrap(), "backup");
+}
+
+#[tokio::test]
+async fn cancel_dispose_during_dependent_release_completes_cleanup_and_wakes_contender() {
+  use cordis_core::AccessErrorKind;
+
+  let root = Context::new();
+  let disposer_ran = Arc::new(AtomicBool::new(false));
+  let dep_disposing = Arc::new(tokio::sync::Notify::new());
+  let release_dep = Arc::new(tokio::sync::Notify::new());
+
+  let dr = Arc::clone(&disposer_ran);
+  let provider = root
+    .use_component(
+      Component::new(move |ctx| {
+        ctx.provide_named("cancel_dep_svc", Arc::new("primary"))?;
+        let dr_c = Arc::clone(&dr);
+        ctx.effect(
+          move || {
+            Ok(EffectOutput::sync(move || {
+              dr_c.store(true, Ordering::SeqCst);
+              Ok(())
+            }))
+          },
+          Some("provider-disposer"),
+        )?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("CancelDepProvider")
+      .with_provide(["cancel_dep_svc"]),
+    )
+    .unwrap();
+  provider.await_active().await.unwrap();
+
+  let contender = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.provide_named("cancel_dep_svc", Arc::new("backup"))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("CancelDepContender")
+      .with_provide(["cancel_dep_svc"]),
+    )
+    .unwrap();
+  match contender.await_active().await.unwrap_err().kind() {
+    CoreErrorKind::Access(ae) => assert_eq!(ae.kind, AccessErrorKind::AlreadyRegistered),
+    other => panic!("expected AlreadyRegistered, got {other:?}"),
+  }
+
+  let (dd, rd) = (Arc::clone(&dep_disposing), Arc::clone(&release_dep));
+  let dependent = root
+    .use_component(
+      Component::new(move |_| {
+        let (dd_c, rd_c) = (Arc::clone(&dd), Arc::clone(&rd));
+        Ok(EffectOutput::async_disposer(move || {
+          Box::pin(async move {
+            dd_c.notify_one();
+            rd_c.notified().await;
+            Ok(())
+          })
+        }))
+      })
+      .with_name("CancelDepConsumer")
+      .with_inject(["cancel_dep_svc"]),
+    )
+    .unwrap();
+  dependent.await_active().await.unwrap();
+
+  let mut dispose_fut = provider.dispose();
+  tokio::select! {
+    _ = &mut dispose_fut => panic!("dispose should have suspended waiting for dependent release"),
+    _ = dep_disposing.notified() => {}
+  }
+  drop(dispose_fut);
+
+  release_dep.notify_waiters();
+  tokio::time::timeout(Duration::from_secs(2), root.flush()).await.expect("flush must complete after cancelled dispose during dependent release");
+
+  assert_eq!(provider.state(), FiberState::Disposed);
+  assert!(disposer_ran.load(Ordering::SeqCst), "provider disposer must run even after dispose() future is dropped");
+  contender.await_active().await.unwrap();
+  assert_eq!(*root.service_named::<&'static str>("cancel_dep_svc").unwrap(), "backup");
+}
+
+#[tokio::test]
+async fn cancel_dispose_during_async_disposer_completes_cleanup_and_wakes_contender() {
+  use cordis_core::AccessErrorKind;
+
+  let root = Context::new();
+  let disposer_started = Arc::new(tokio::sync::Notify::new());
+  let release_disposer = Arc::new(tokio::sync::Notify::new());
+  let async_disposer_finished = Arc::new(AtomicBool::new(false));
+  let earlier_disposer_ran = Arc::new(AtomicBool::new(false));
+
+  let (ds, rd, adf, edr) = (Arc::clone(&disposer_started), Arc::clone(&release_disposer), Arc::clone(&async_disposer_finished), Arc::clone(&earlier_disposer_ran));
+  let provider = root
+    .use_component(
+      Component::new(move |ctx| {
+        ctx.provide_named("cancel_async_disp_svc", Arc::new("primary"))?;
+        let edr_c = Arc::clone(&edr);
+        ctx.effect(
+          move || {
+            Ok(EffectOutput::sync(move || {
+              edr_c.store(true, Ordering::SeqCst);
+              Ok(())
+            }))
+          },
+          Some("earlier-sync-disposer"),
+        )?;
+        let (ds_c, rd_c, adf_c) = (Arc::clone(&ds), Arc::clone(&rd), Arc::clone(&adf));
+        ctx.effect(
+          move || {
+            Ok(EffectOutput::async_disposer(move || {
+              Box::pin(async move {
+                ds_c.notify_one();
+                rd_c.notified().await;
+                adf_c.store(true, Ordering::SeqCst);
+                Ok(())
+              })
+            }))
+          },
+          Some("gated-async-disposer"),
+        )?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("CancelAsyncDisposerProvider")
+      .with_provide(["cancel_async_disp_svc"]),
+    )
+    .unwrap();
+  provider.await_active().await.unwrap();
+
+  let contender = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.provide_named("cancel_async_disp_svc", Arc::new("backup"))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("CancelAsyncDisposerContender")
+      .with_provide(["cancel_async_disp_svc"]),
+    )
+    .unwrap();
+  match contender.await_active().await.unwrap_err().kind() {
+    CoreErrorKind::Access(ae) => assert_eq!(ae.kind, AccessErrorKind::AlreadyRegistered),
+    other => panic!("expected AlreadyRegistered, got {other:?}"),
+  }
+
+  let mut dispose_fut = provider.dispose();
+  tokio::select! {
+    _ = &mut dispose_fut => panic!("dispose should have suspended on gated async disposer"),
+    _ = disposer_started.notified() => {}
+  }
+  drop(dispose_fut);
+
+  release_disposer.notify_waiters();
+  tokio::time::timeout(Duration::from_secs(2), root.flush()).await.expect("flush must complete after cancelled dispose during async disposer");
+
+  assert_eq!(provider.state(), FiberState::Disposed);
+  assert!(async_disposer_finished.load(Ordering::SeqCst), "gated async disposer must finish running on driver");
+  assert!(earlier_disposer_ran.load(Ordering::SeqCst), "remaining disposers must not be leaked when dispose() is dropped");
+  contender.await_active().await.unwrap();
+  assert_eq!(*root.service_named::<&'static str>("cancel_async_disp_svc").unwrap(), "backup");
 }
