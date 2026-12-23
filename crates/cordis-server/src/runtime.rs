@@ -1177,7 +1177,7 @@ pub mod http {
         }
         self
       }
-      pub(in crate::runtime) fn into_frame(mut self) -> Frame {
+      fn into_frame(mut self) -> Frame {
         self.buf.extend_from_slice(b"\n");
         self.buf.freeze()
       }

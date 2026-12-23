@@ -6,11 +6,18 @@ mod net_match {
   use std::net::IpAddr;
   use std::net::Ipv6Addr;
 
-  pub(super) fn parse_bracketed_v6(s: &str, strict_port: bool) -> Option<Ipv6Addr> {
+  pub(super) fn parse_bracketed_v6(s: &str, allow_port: bool) -> Option<Ipv6Addr> {
     let rest = s.strip_prefix('[')?;
     let (inner, after) = rest.split_once(']')?;
-    if strict_port && !after.is_empty() {
-      after.strip_prefix(':')?.parse::<u16>().ok()?;
+    if !after.is_empty() {
+      if !allow_port {
+        return None;
+      }
+      let port = after.strip_prefix(':')?;
+      if !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+      }
+      port.parse::<u16>().ok()?;
     }
     inner.parse::<Ipv6Addr>().ok()
   }
@@ -377,7 +384,7 @@ pub mod forwarded {
   pub fn parse_ip(raw: &str) -> Option<IpAddr> {
     let s = raw.trim().trim_matches('"');
     if s.starts_with('[') {
-      return parse_bracketed_v6(s, false).map(|v| normalize_ip(IpAddr::V6(v)));
+      return parse_bracketed_v6(s, true).map(|v| normalize_ip(IpAddr::V6(v)));
     }
     if let Ok(ip) = s.parse::<IpAddr>() {
       return Some(normalize_ip(ip));
