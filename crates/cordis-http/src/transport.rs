@@ -73,6 +73,10 @@ mod native {
   const PROXY_POOL_MAX_IDLE_PER_KEY: usize = 8;
   const PROXY_POOL_IDLE_TTL: Duration = Duration::from_secs(60);
   const STREAM_SLICE_BYTES: usize = 64 * 1024;
+  const MAX_INFO_RESPONSES: usize = 8;
+  const MAX_INFO_HEAD_BYTES: usize = 64 * 1024;
+  const MAX_CHUNK_TRAILER_LINES: usize = 64;
+  const MAX_CHUNK_TRAILER_BYTES: usize = 16 * 1024;
 
   #[cfg(feature = "tls")]
   type TlsArg = Arc<RustlsClientConfig>;
@@ -230,6 +234,9 @@ mod native {
           let idx = pos + rel;
           if idx + 4 <= src.len() && &src[idx..idx + 4] == b"\r\n\r\n" {
             let end = idx + 4;
+            if end > max_bytes {
+              return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP response header too large"));
+            }
             let head = src[..end].to_vec();
             src.advance_to(end);
             return Ok(Some(head));
@@ -277,7 +284,14 @@ mod native {
         while let Some(rel) = memchr::memchr(b'\r', &src[pos..]) {
           let idx = pos + rel;
           if idx + 2 <= src.len() && src[idx + 1] == b'\n' {
-            let line = std::str::from_utf8(&src[..idx]).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 in chunked framing"))?.to_owned();
+            if idx > max_bytes {
+              return Err(io::Error::new(io::ErrorKind::InvalidData, "chunk header line too large"));
+            }
+            let raw = &src[..idx];
+            if raw.iter().any(|&b| b == b'\r' || b == b'\n') {
+              return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid bare CR/LF in chunked framing"));
+            }
+            let line = std::str::from_utf8(raw).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 in chunked framing"))?.to_owned();
             src.advance_to(idx + 2);
             return Ok(Some(line));
           }
@@ -361,6 +375,32 @@ mod native {
 
   fn header_has_token(headers: &HttpHeaders, name: &str, token: &str) -> bool {
     headers.get_all(name).iter().any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token)))
+  }
+
+  fn parse_transfer_encoding<'a>(values: impl IntoIterator<Item = &'a str>) -> Result<bool, &'static str> {
+    let mut saw_header = false;
+    let mut saw_chunked = false;
+    for raw in values {
+      saw_header = true;
+      for part in raw.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+          return Err("invalid Transfer-Encoding header");
+        }
+        if token.eq_ignore_ascii_case("chunked") {
+          if saw_chunked {
+            return Err("duplicate chunked Transfer-Encoding header");
+          }
+          saw_chunked = true;
+        } else {
+          return Err("unsupported Transfer-Encoding header");
+        }
+      }
+    }
+    if saw_header && !saw_chunked {
+      return Err("Transfer-Encoding must end with chunked");
+    }
+    Ok(saw_chunked)
   }
 
   fn parse_content_length(headers: &HttpHeaders) -> Result<Option<u64>, &'static str> {
@@ -888,25 +928,33 @@ mod native {
     if !has_hdr("connection") && init.keep_alive == Some(false) {
       head.push_str("connection: close\r\n");
     }
-    let send_chunked = match &init.body {
-      RequestBody::Empty => {
-        if matches!(init.method.as_str(), "POST" | "PUT" | "PATCH") && !has_hdr("content-length") && !has_hdr("transfer-encoding") {
-          head.push_str("content-length: 0\r\n");
-        }
-        false
-      }
-      RequestBody::Bytes { data, .. } => {
-        if !has_hdr("content-length") && !has_hdr("transfer-encoding") {
-          head.push_str(&format!("content-length: {}\r\n", data.len()));
-        }
-        false
-      }
-      RequestBody::Stream { .. } => {
-        if !has_hdr("content-length") && !has_hdr("transfer-encoding") {
-          head.push_str("transfer-encoding: chunked\r\n");
-          true
-        } else {
+    let caller_chunked = parse_transfer_encoding(validated.iter().filter(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding")).map(|(_, v)| v.as_str())).map_err(HttpError::config_error)?;
+    if caller_chunked && has_hdr("content-length") {
+      return Err(HttpError::config_error("conflicting Transfer-Encoding and Content-Length request headers"));
+    }
+    let send_chunked = if caller_chunked {
+      true
+    } else {
+      match &init.body {
+        RequestBody::Empty => {
+          if matches!(init.method.as_str(), "POST" | "PUT" | "PATCH") && !has_hdr("content-length") {
+            head.push_str("content-length: 0\r\n");
+          }
           false
+        }
+        RequestBody::Bytes { data, .. } => {
+          if !has_hdr("content-length") {
+            head.push_str(&format!("content-length: {}\r\n", data.len()));
+          }
+          false
+        }
+        RequestBody::Stream { .. } => {
+          if !has_hdr("content-length") {
+            head.push_str("transfer-encoding: chunked\r\n");
+            true
+          } else {
+            false
+          }
         }
       }
     };
@@ -932,13 +980,27 @@ mod native {
         let send_and_read = async {
           io.encode_slice(head.as_bytes()).map_err(|e| net_err(&init.method, url_str, format!("proxy {} write failed: {e}", proxy.sanitized_url)))?;
           match &init.body {
-            RequestBody::Empty => {}
+            RequestBody::Empty => {
+              if send_chunked {
+                io.encode_slice(b"0\r\n\r\n").map_err(|e| net_err(&init.method, url_str, e.to_string()))?;
+              }
+              io.flush(true).await.map_err(|e| net_err(&init.method, url_str, format!("proxy {} flush failed: {e}", proxy.sanitized_url)))?;
+            }
             RequestBody::Bytes { data, .. } => {
-              if !data.is_empty() {
+              if send_chunked {
+                if !data.is_empty() {
+                  io.encode_slice(format!("{:x}\r\n", data.len()).as_bytes()).map_err(|e| net_err(&init.method, url_str, e.to_string()))?;
+                  io.encode_slice(data).map_err(|e| net_err(&init.method, url_str, format!("proxy {} write body failed: {e}", proxy.sanitized_url)))?;
+                  io.encode_slice(b"\r\n").map_err(|e| net_err(&init.method, url_str, e.to_string()))?;
+                }
+                io.encode_slice(b"0\r\n\r\n").map_err(|e| net_err(&init.method, url_str, e.to_string()))?;
+              } else if !data.is_empty() {
                 io.encode_slice(data).map_err(|e| net_err(&init.method, url_str, format!("proxy {} write body failed: {e}", proxy.sanitized_url)))?;
               }
+              io.flush(true).await.map_err(|e| net_err(&init.method, url_str, format!("proxy {} flush failed: {e}", proxy.sanitized_url)))?;
             }
             RequestBody::Stream { .. } => {
+              io.flush(true).await.map_err(|e| net_err(&init.method, url_str, format!("proxy {} flush failed: {e}", proxy.sanitized_url)))?;
               let mut s = init.body.take_stream().ok_or_else(|| net_err(&init.method, url_str, "request body stream already consumed"))?;
               while let Some(item) = s.next().await {
                 let chunk = item?;
@@ -952,17 +1014,24 @@ mod native {
                 } else {
                   io.encode_slice(&chunk).map_err(|e| net_err(&init.method, url_str, e.to_string()))?;
                 }
+                io.flush(true).await.map_err(|e| net_err(&init.method, url_str, format!("proxy {} flush failed: {e}", proxy.sanitized_url)))?;
               }
               if send_chunked {
                 io.encode_slice(b"0\r\n\r\n").map_err(|e| net_err(&init.method, url_str, e.to_string()))?;
+                io.flush(true).await.map_err(|e| net_err(&init.method, url_str, format!("proxy {} flush failed: {e}", proxy.sanitized_url)))?;
               }
             }
           }
-          io.flush(true).await.map_err(|e| net_err(&init.method, url_str, format!("proxy {} flush failed: {e}", proxy.sanitized_url)))?;
+          let (mut info_count, mut info_bytes) = (0usize, 0usize);
           loop {
             let raw_head = read_http_head(&io, 64 * 1024).await.map_err(|e| net_err(&init.method, url_str, format!("proxy {} read failed: {e}", proxy.sanitized_url)))?;
             let (is_http_11, status, status_text, resp_headers) = parse_http_head(&raw_head).map_err(|e| net_err(&init.method, url_str, e.to_string()))?;
             if (100..200).contains(&status) && status != 101 {
+              info_count += 1;
+              info_bytes = info_bytes.saturating_add(raw_head.len());
+              if info_count > MAX_INFO_RESPONSES || info_bytes > MAX_INFO_HEAD_BYTES {
+                return Err(net_err(&init.method, url_str, "too many informational HTTP responses"));
+              }
               continue;
             }
             return Ok((is_http_11, status, status_text, resp_headers));
@@ -992,7 +1061,13 @@ mod native {
       io.close();
       return Err(HttpError::redirect_error(&init.method, url_str, format!("unsupported redirect scheme '{}'", next_url.scheme())));
     }
-    let is_chunked = header_has_token(&resp_headers, "transfer-encoding", "chunked");
+    let is_chunked = match parse_transfer_encoding(resp_headers.get_all("transfer-encoding").iter().map(String::as_str)) {
+      Ok(chunked) => chunked,
+      Err(msg) => {
+        io.close();
+        return Err(net_err(&init.method, url_str, msg));
+      }
+    };
     let parsed_cl = match parse_content_length(&resp_headers) {
       Ok(len) => len,
       Err(msg) => {
@@ -1000,13 +1075,16 @@ mod native {
         return Err(net_err(&init.method, url_str, msg));
       }
     };
-    let has_te_cl = is_chunked && parsed_cl.is_some();
+    if is_chunked && parsed_cl.is_some() {
+      io.close();
+      return Err(net_err(&init.method, url_str, "conflicting Transfer-Encoding and Content-Length headers"));
+    }
     let decl_len = if is_chunked { None } else { parsed_cl };
     let no_body = init.method.eq_ignore_ascii_case("HEAD") || matches!(status, 100..=199 | 204 | 304) || decl_len == Some(0);
     let resp_close = header_has_token(&resp_headers, "connection", "close") || header_has_token(&resp_headers, "proxy-connection", "close");
     let resp_upgrade = status == 101 || header_has_token(&resp_headers, "connection", "upgrade") || header_has_token(&resp_headers, "proxy-connection", "upgrade");
     let resp_keep_alive = is_http_11 || header_has_token(&resp_headers, "connection", "keep-alive") || header_has_token(&resp_headers, "proxy-connection", "keep-alive");
-    let can_reuse = want_keep_alive && !resp_close && !resp_upgrade && !has_te_cl && resp_keep_alive && (no_body || is_chunked || decl_len.is_some());
+    let can_reuse = want_keep_alive && !resp_close && !resp_upgrade && resp_keep_alive && (no_body || is_chunked || decl_len.is_some());
     let ((tx, rx), bt, sig, m_o, u_o) = (mpsc::channel::<Result<NtexBytes, HttpError>>(32), init.body_timeout.filter(|&ms| ms > 0), init.signal.clone(), init.method.clone(), url_str.to_owned());
     let body_deadline = bt.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
     let max_body_bytes = init.max_body_bytes;
@@ -1039,13 +1117,25 @@ mod native {
             if is_chunked {
               if chunk_remaining == 0 {
                 let line = read_io_line(&io, 4096).await?;
-                let hex_part = line.split(';').next().unwrap_or("").trim();
+                let hex_part = match line.split_once(';') {
+                  Some((sz, _)) => sz.trim_end_matches([' ', '\t']),
+                  None => line.as_str(),
+                };
+                if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+                  return Err(ProxyReadErr::Io(io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size")));
+                }
                 let size = usize::from_str_radix(hex_part, 16).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))?;
                 if size == 0 {
+                  let (mut trailer_lines, mut trailer_bytes) = (0usize, 0usize);
                   loop {
                     let trailer = read_io_line(&io, 4096).await?;
                     if trailer.is_empty() {
                       break;
+                    }
+                    trailer_lines += 1;
+                    trailer_bytes = trailer_bytes.saturating_add(trailer.len() + 2);
+                    if trailer_lines > MAX_CHUNK_TRAILER_LINES || trailer_bytes > MAX_CHUNK_TRAILER_BYTES {
+                      return Err(ProxyReadErr::Io(io::Error::new(io::ErrorKind::InvalidData, "chunked trailers exceeded limit")));
                     }
                   }
                   return Ok::<_, ProxyReadErr>(None);
