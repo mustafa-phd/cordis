@@ -4,7 +4,7 @@
 pub mod cron {
   //! Zero-dependency bitmask cron parser and O(1) UTC next-run calculator (WASM-compatible).
 
-  use std::{fmt, str::FromStr};
+  use std::{fmt, iter::FusedIterator, str::FromStr};
 
   use serde::{Deserialize, Serialize};
 
@@ -32,12 +32,37 @@ pub mod cron {
     minute: u64,
     hour: u32,
     day_of_month: u32,
+    dom_last_offsets: u32,
+    dom_last_weekday: bool,
+    dom_nearest_weekday: u32,
     month: u16,
     day_of_week: u8,
+    dow_last: u8,
+    dow_nth: u64,
     dom_wildcard: bool,
     dow_wildcard: bool,
     utc_offset_secs: i32,
   }
+
+  #[derive(Debug, Clone)]
+  pub struct CronUpcoming<'a> {
+    schedule: &'a CronSchedule,
+    cursor: Option<i64>,
+    millis: bool,
+  }
+
+  impl Iterator for CronUpcoming<'_> {
+    type Item = i64;
+
+    fn next(&mut self) -> Option<Self::Item> {
+      let after = self.cursor?;
+      let next = if self.millis { self.schedule.next_utc_millis_after(after) } else { self.schedule.next_utc_secs_after(after) };
+      self.cursor = next;
+      next
+    }
+  }
+
+  impl FusedIterator for CronUpcoming<'_> {}
 
   impl CronSchedule {
     pub fn parse(expr: &str) -> Result<Self, CronError> {
@@ -61,13 +86,34 @@ pub mod cron {
         _ => return Err(CronError(format!("expected 5 or 6 cron fields, found {}", parts.len()))),
       };
       let (second, minute) = (parse_mask(s, "second", 0, 59)?, parse_mask(m, "minute", 0, 59)?);
-      let (hour, day_of_month) = (parse_mask(h, "hour", 0, 23)? as u32, parse_mask(d, "day-of-month", 1, 31)? as u32);
-      let (month, day_of_week) = (parse_mask(mo, "month", 1, 12)? as u16, parse_mask(dw, "day-of-week", 0, 7)? as u8);
-      let (dom_wildcard, dow_wildcard) = (d == "*", dw == "*");
-      if !dom_wildcard && !MAX_D.iter().enumerate().any(|(i, &md)| (month & (1 << (i + 1))) != 0 && (day_of_month & (((1u64 << (md + 1)) - 2) as u32)) != 0) {
+      let (hour, month) = (parse_mask(h, "hour", 0, 23)? as u32, parse_mask(mo, "month", 1, 12)? as u16);
+      let (day_of_month, dom_last_offsets, dom_last_weekday, dom_nearest_weekday, dom_wildcard) = parse_dom(d)?;
+      let (day_of_week, dow_last, dow_nth, dow_wildcard) = parse_dow(dw)?;
+      if !dom_wildcard
+        && !MAX_D.iter().enumerate().any(|(i, &md)| {
+          (month & (1 << (i + 1))) != 0
+            && (dom_last_weekday || ((day_of_month | dom_nearest_weekday) & (((1u64 << (u32::from(md) + 1)) - 2) as u32)) != 0 || (dom_last_offsets & ((1u32 << md) - 1)) != 0)
+        })
+      {
         return Err(CronError("cron month and day-of-month combination can never occur".into()));
       }
-      Ok(Self { expression: trimmed.to_owned(), second, minute, hour, day_of_month, month, day_of_week, dom_wildcard, dow_wildcard, utc_offset_secs: 0 })
+      Ok(Self {
+        expression: trimmed.to_owned(),
+        second,
+        minute,
+        hour,
+        day_of_month,
+        dom_last_offsets,
+        dom_last_weekday,
+        dom_nearest_weekday,
+        month,
+        day_of_week,
+        dow_last,
+        dow_nth,
+        dom_wildcard,
+        dow_wildcard,
+        utc_offset_secs: 0,
+      })
     }
 
     pub fn parse_with_offset(expr: &str, utc_offset_secs: i32) -> Result<Self, CronError> {
@@ -88,6 +134,23 @@ pub mod cron {
 
     pub fn expression(&self) -> &str {
       &self.expression
+    }
+
+    pub fn matches_utc_secs(&self, unix_secs: i64) -> bool {
+      let Some(local) = unix_secs.checked_add(i64::from(self.utc_offset_secs)) else {
+        return false;
+      };
+      let (days, sod) = (local.div_euclid(SECS_PER_DAY), local.rem_euclid(SECS_PER_DAY) as u32);
+      let (h, m, s) = ((sod / 3600) as u8, ((sod % 3600) / 60) as u8, (sod % 60) as u8);
+      if (self.second & (1u64 << s)) == 0 || (self.minute & (1u64 << m)) == 0 || (self.hour & (1u32 << h)) == 0 {
+        return false;
+      }
+      let (y, mon, dom) = civil_from_days(days);
+      (self.month & (1u16 << mon)) != 0 && (self.day_mask(y, mon) & (1u32 << dom)) != 0
+    }
+
+    pub fn matches_utc_millis(&self, unix_millis: i64) -> bool {
+      unix_millis.rem_euclid(1_000) == 0 && self.matches_utc_secs(unix_millis.div_euclid(1_000))
     }
 
     pub fn next_utc_secs_after(&self, after_unix_secs: i64) -> Option<i64> {
@@ -111,7 +174,7 @@ pub mod cron {
         search = days.checked_add(1)?;
       }
       let (sy, sm, sd) = civil_from_days(search);
-      for y in sy..=sy.saturating_add(8) {
+      for y in sy..=sy.saturating_add(40) {
         let mut mc = if y == sy { sm } else { 1 };
         while let Some(mo) = next_bit(self.month.into(), mc) {
           if let Some(d) = next_bit(self.day_mask(y, mo).into(), if y == sy && mo == sm { sd } else { 1 }) {
@@ -127,16 +190,65 @@ pub mod cron {
       self.next_utc_secs_after(after_unix_millis.div_euclid(1_000))?.checked_mul(1_000)
     }
 
-    fn day_mask(&self, y: i32, m: u8) -> u32 {
-      let valid = ((1u64 << (u32::from(days_in_month(y, m)) + 1)) - 2) as u32;
-      if self.dow_wildcard {
-        return if self.dom_wildcard { valid } else { self.day_of_month & valid };
+    pub fn upcoming_utc_secs_after(&self, after_unix_secs: i64) -> CronUpcoming<'_> {
+      CronUpcoming { schedule: self, cursor: Some(after_unix_secs), millis: false }
+    }
+
+    pub fn upcoming_utc_millis_after(&self, after_unix_millis: i64) -> CronUpcoming<'_> {
+      CronUpcoming { schedule: self, cursor: Some(after_unix_millis), millis: true }
+    }
+
+    fn day_mask(&self, y: i64, m: u8) -> u32 {
+      let dim = days_in_month(y, m);
+      let valid = ((1u64 << (u32::from(dim) + 1)) - 2) as u32;
+      if self.dom_wildcard && self.dow_wildcard {
+        return valid;
       }
-      let first = ((days_from_civil(y, m, 1) + 4).rem_euclid(7)) as u8;
-      let dw = self.day_of_week & 0x7F;
-      let r = u32::from(((dw >> first) | (dw << (7 - first))) & 0x7F);
-      let dow_dom = ((r | (r << 7) | (r << 14) | (r << 21) | (r << 28)) << 1) & valid;
-      if self.dom_wildcard { dow_dom } else { (self.day_of_month | dow_dom) & valid }
+      let need_first = !self.dow_wildcard || self.dom_last_weekday || self.dom_nearest_weekday != 0;
+      let first = if need_first { ((days_from_civil(y, m, 1) + 4).rem_euclid(7)) as u8 } else { 0 };
+      let dom = if self.dom_wildcard {
+        0
+      } else {
+        let mut mask = self.day_of_month & valid;
+        if self.dom_last_offsets != 0 {
+          mask |= (self.dom_last_offsets.reverse_bits() >> (31 - dim)) & valid;
+        }
+        if self.dom_last_weekday {
+          let lw = match (first + dim - 1) % 7 {
+            0 => dim - 2,
+            6 => dim - 1,
+            _ => dim,
+          };
+          mask |= 1u32 << lw;
+        }
+        if self.dom_nearest_weekday != 0 {
+          let w = self.dom_nearest_weekday & valid;
+          let sats = w & dow_days(first, valid, 0x40);
+          let suns = w & dow_days(first, valid, 0x01);
+          let last_bit = 1u32 << dim;
+          mask |= (w & dow_days(first, valid, 0x3E)) | ((sats & (1 << 1)) << 2) | ((sats & !(1 << 1)) >> 1) | ((suns & last_bit) >> 2) | ((suns & !last_bit) << 1);
+        }
+        mask
+      };
+      if self.dow_wildcard {
+        return dom;
+      }
+      let mut dow_dom = dow_days(first, valid, self.day_of_week & 0x7F);
+      if self.dow_last != 0 {
+        dow_dom |= dow_days(first, valid, self.dow_last & 0x7F) & (0x7Fu32 << (dim - 6));
+      }
+      if self.dow_nth != 0 {
+        let mut nth_dom = 0u32;
+        for k in 0..5u32 {
+          let dw = ((self.dow_nth >> (k * 7)) & 0x7F) as u8;
+          if dw != 0 {
+            let r = u32::from(((dw >> first) | (dw << (7 - first))) & 0x7F);
+            nth_dom |= r << (k * 7 + 1);
+          }
+        }
+        dow_dom |= nth_dom & valid;
+      }
+      if self.dom_wildcard { dow_dom } else { (dom | dow_dom) & valid }
     }
   }
 
@@ -153,53 +265,122 @@ pub mod cron {
     }
   }
 
+  fn parse_dom(raw: &str) -> Result<(u32, u32, bool, u32, bool), CronError> {
+    if raw == "*" || raw == "?" {
+      return Ok((0, 0, false, 0, true));
+    }
+    let (mut mask, mut last_offsets, mut last_weekday, mut nearest_weekday) = (0u32, 0u32, false, 0u32);
+    for item in raw.split(',') {
+      if item.is_empty() {
+        return Err(CronError("empty segment in day-of-month field".into()));
+      }
+      let bytes = item.as_bytes();
+      if item.eq_ignore_ascii_case("L") {
+        last_offsets |= 1;
+      } else if item.eq_ignore_ascii_case("LW") {
+        last_weekday = true;
+      } else if bytes.len() > 2 && bytes[0].eq_ignore_ascii_case(&b'L') && bytes[1] == b'-' {
+        let n = parse_u32(&item[2..], "day-of-month", item)?;
+        if !(1..=30).contains(&n) {
+          return Err(CronError(format!("value {n} out of range for day-of-month L offset (1..=30)")));
+        }
+        last_offsets |= 1u32 << n;
+      } else if bytes.last().is_some_and(|b| b.eq_ignore_ascii_case(&b'W')) {
+        let day = parse_u32(&item[..item.len() - 1], "day-of-month", item)?;
+        if !(1..=31).contains(&day) {
+          return Err(CronError(format!("value {day} out of range for day-of-month (1..=31)")));
+        }
+        nearest_weekday |= 1u32 << day;
+      } else {
+        mask |= parse_mask_item(item, "day-of-month", 1, 31)? as u32;
+      }
+    }
+    Ok((mask, last_offsets, last_weekday, nearest_weekday, false))
+  }
+
+  fn parse_dow(raw: &str) -> Result<(u8, u8, u64, bool), CronError> {
+    if raw == "*" || raw == "?" {
+      return Ok((0, 0, 0, true));
+    }
+    let (mut mask, mut dow_last, mut dow_nth) = (0u8, 0u8, 0u64);
+    for item in raw.split(',') {
+      if item.is_empty() {
+        return Err(CronError("empty segment in day-of-week field".into()));
+      }
+      if let Some((lhs, rhs)) = item.split_once('#') {
+        if lhs.is_empty() || rhs.is_empty() || rhs.contains('#') {
+          return Err(CronError(format!("invalid token '{item}' in day-of-week field")));
+        }
+        let w = parse_val(lhs, "day-of-week", 0, 7)?;
+        let w = if w == 7 { 0 } else { w };
+        let nth = parse_u32(rhs, "day-of-week", item)?;
+        if !(1..=5).contains(&nth) {
+          return Err(CronError(format!("value {nth} out of range for day-of-week # occurrence (1..=5)")));
+        }
+        dow_nth |= 1u64 << ((nth - 1) * 7 + w);
+      } else if item.len() > 1 && item.as_bytes().last().is_some_and(|b| b.eq_ignore_ascii_case(&b'L')) {
+        let w = parse_val(&item[..item.len() - 1], "day-of-week", 0, 7)?;
+        dow_last |= 1u8 << if w == 7 { 0 } else { w };
+      } else {
+        mask |= parse_mask_item(item, "day-of-week", 0, 7)? as u8;
+      }
+    }
+    Ok((mask, dow_last, dow_nth, false))
+  }
+
   fn parse_mask(raw: &str, field: &str, min: u32, max: u32) -> Result<u64, CronError> {
-    let (is_dow, mut mask) = (field == "day-of-week", 0u64);
-    let cmax = if is_dow { 6 } else { max };
+    let mut mask = 0u64;
     for item in raw.split(',') {
       if item.is_empty() {
         return Err(CronError(format!("empty segment in {field} field")));
       }
-      let bad = || CronError(format!("invalid token '{item}' in {field} field"));
-      let (base, step) = match item.split_once('/') {
-        Some((l, r)) if !l.is_empty() && !r.is_empty() && !r.contains('/') => {
-          let s = parse_u32(r, field, item)?;
-          if s == 0 {
-            return Err(CronError(format!("step value must be > 0 in {field} field")));
-          }
-          (l, Some(s))
+      mask |= parse_mask_item(item, field, min, max)?;
+    }
+    Ok(mask)
+  }
+
+  fn parse_mask_item(item: &str, field: &str, min: u32, max: u32) -> Result<u64, CronError> {
+    let (is_dow, mut mask) = (field == "day-of-week", 0u64);
+    let cmax = if is_dow { 6 } else { max };
+    let bad = || CronError(format!("invalid token '{item}' in {field} field"));
+    let (base, step) = match item.split_once('/') {
+      Some((l, r)) if !l.is_empty() && !r.is_empty() && !r.contains('/') => {
+        let s = parse_u32(r, field, item)?;
+        if s == 0 {
+          return Err(CronError(format!("step value must be > 0 in {field} field")));
         }
-        Some(_) => return Err(bad()),
-        None => (item, None),
-      };
-      let (start, end) = match base.split_once('-') {
-        None if base == "*" => (min, cmax),
-        Some((a, b)) if !a.is_empty() && !b.is_empty() && !b.contains('-') => {
-          let (a, b) = (parse_val(a, field, min, max)?, parse_val(b, field, min, max)?);
-          if a > b {
-            return Err(CronError(format!("invalid range {a}-{b} in {field} field")));
-          }
-          (a, b)
-        }
-        Some(_) => return Err(bad()),
-        None => {
-          let a = parse_val(base, field, min, max)?;
-          let end = if step.is_none() {
-            a
-          } else if is_dow && a == 7 {
-            7
-          } else {
-            cmax
-          };
-          (a, end)
-        }
-      };
-      let (step, mut v) = (step.unwrap_or(1), start);
-      while v <= end {
-        mask |= 1u64 << if is_dow && v == 7 { 0 } else { v };
-        let Some(n) = v.checked_add(step) else { break };
-        v = n;
+        (l, Some(s))
       }
+      Some(_) => return Err(bad()),
+      None => (item, None),
+    };
+    let (start, end) = match base.split_once('-') {
+      None if base == "*" => (min, cmax),
+      Some((a, b)) if !a.is_empty() && !b.is_empty() && !b.contains('-') => {
+        let (a, b) = (parse_val(a, field, min, max)?, parse_val(b, field, min, max)?);
+        if a > b {
+          return Err(CronError(format!("invalid range {a}-{b} in {field} field")));
+        }
+        (a, b)
+      }
+      Some(_) => return Err(bad()),
+      None => {
+        let a = parse_val(base, field, min, max)?;
+        let end = if step.is_none() {
+          a
+        } else if is_dow && a == 7 {
+          7
+        } else {
+          cmax
+        };
+        (a, end)
+      }
+    };
+    let (step, mut v) = (step.unwrap_or(1), start);
+    while v <= end {
+      mask |= 1u64 << if is_dow && v == 7 { 0 } else { v };
+      let Some(n) = v.checked_add(step) else { break };
+      v = n;
     }
     Ok(mask)
   }
@@ -224,6 +405,12 @@ pub mod cron {
   }
 
   #[inline]
+  fn dow_days(first: u8, valid: u32, dw: u8) -> u32 {
+    let r = u32::from(((dw >> first) | (dw << (7 - first))) & 0x7F);
+    ((r | (r << 7) | (r << 14) | (r << 21) | (r << 28)) << 1) & valid
+  }
+
+  #[inline]
   fn next_bit(mask: u64, from: u8) -> Option<u8> {
     let s = if from < 64 { mask >> from } else { 0 };
     (s != 0).then(|| from + s.trailing_zeros() as u8)
@@ -235,7 +422,7 @@ pub mod cron {
   }
 
   #[inline]
-  fn civil_from_days(z: i64) -> (i32, u8, u8) {
+  fn civil_from_days(z: i64) -> (i64, u8, u8) {
     let z = z + 719_468;
     let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097;
     let doe = (z - era * 146_097) as u64;
@@ -243,12 +430,12 @@ pub mod cron {
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let (d, m) = ((doy - (153 * mp + 2) / 5 + 1) as u8, (if mp < 10 { mp + 3 } else { mp - 9 }) as u8);
-    (((yoe as i64 + era * 400) + i64::from(m <= 2)) as i32, m, d)
+    ((yoe as i64 + era * 400) + i64::from(m <= 2), m, d)
   }
 
   #[inline]
-  fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
-    let y = i64::from(year) - i64::from(month <= 2);
+  fn days_from_civil(year: i64, month: u8, day: u8) -> i64 {
+    let y = year - i64::from(month <= 2);
     let era = (if y >= 0 { y } else { y - 399 }) / 400;
     let yoe = (y - era * 400) as u64;
     let doy = (153 * (if month > 2 { u64::from(month) - 3 } else { u64::from(month) + 9 }) + 2) / 5 + u64::from(day) - 1;
@@ -256,7 +443,7 @@ pub mod cron {
   }
 
   #[inline]
-  const fn days_in_month(y: i32, m: u8) -> u8 {
+  const fn days_in_month(y: i64, m: u8) -> u8 {
     match m {
       1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
       4 | 6 | 9 | 11 => 30,
@@ -266,7 +453,7 @@ pub mod cron {
   }
 }
 
-pub use cron::{CronError, CronSchedule, MAX_UTC_OFFSET_SECS, MIN_UTC_OFFSET_SECS};
+pub use cron::{CronError, CronSchedule, CronUpcoming, MAX_UTC_OFFSET_SECS, MIN_UTC_OFFSET_SECS};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod runtime {
