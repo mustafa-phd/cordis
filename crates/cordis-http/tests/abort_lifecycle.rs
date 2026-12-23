@@ -217,14 +217,14 @@ async fn aborting_caller_signal_cancels_active_streaming_body_promptly() {
                 let Some(_req) = read_http_request_head(&mut sock).await else {
                     return;
                 };
-                // Send headers + first chunk, then stall for 10s so abort must interrupt promptly.
+                // Send headers + first chunk, then stall indefinitely so abort must interrupt promptly.
                 let _ = sock
                     .write_all(
                         b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n7\r\nchunk-1\r\n",
                     )
                     .await;
                 let _ = sock.flush().await;
-                tokio::time::sleep(Duration::from_secs(10)).await;
+                std::future::pending::<()>().await;
             });
         }
     });

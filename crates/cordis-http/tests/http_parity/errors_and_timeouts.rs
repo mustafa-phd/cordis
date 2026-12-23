@@ -221,7 +221,7 @@ async fn body_timeout_triggers_on_stalled_body_resets_on_chunks_and_can_be_disab
                             )
                             .await;
                         let _ = sock.flush().await;
-                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        std::future::pending::<()>().await;
                     }
                     "/active-chunks" => {
                         let _ = sock
@@ -368,7 +368,7 @@ async fn headers_timeout_and_connect_timeout_enforce_independently() {
                 if path == "/slow-headers" {
                     tokio::time::sleep(Duration::from_millis(140)).await;
                 } else if path == "/stall-headers" {
-                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    std::future::pending::<()>().await;
                 }
                 let _ = sock
                     .write_all(
