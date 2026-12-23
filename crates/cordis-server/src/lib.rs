@@ -426,97 +426,9 @@ pub mod tls {
 pub mod middleware {
   //! Feature-gated server middlewares: `acl`, `cors`, `forwarded`, `rate_limit`, `static_files`.
 
-  #[cfg(any(feature = "acl", feature = "forwarded"))]
-  mod net_match {
-    use std::net::Ipv6Addr;
-
-    pub(super) fn parse_bracketed_v6(s: &str) -> Option<Ipv6Addr> {
-      let (inner, after) = s.strip_prefix('[')?.split_once(']')?;
-      if !after.is_empty() {
-        let port = after.strip_prefix(':')?;
-        if !port.bytes().all(|b| b.is_ascii_digit()) {
-          return None;
-        }
-        port.parse::<u16>().ok()?;
-      }
-      inner.parse::<Ipv6Addr>().ok()
-    }
-
-    pub(super) fn strip_port_v4_or_host(s: &str) -> Option<&str> {
-      match s.rsplit_once(':') {
-        Some((h, p)) if !h.contains(':') && p.parse::<u16>().is_ok() => Some(h),
-        Some(_) => None,
-        None => Some(s),
-      }
-    }
-
-    #[cfg(feature = "forwarded")]
-    pub(super) trait IpBits: Copy + Eq + std::hash::Hash {
-      const MAX_PREFIX: u8;
-      fn mask(prefix: u8) -> Self;
-      fn masked(self, mask: Self) -> Self;
-    }
-
-    #[cfg(feature = "forwarded")]
-    impl IpBits for u32 {
-      const MAX_PREFIX: u8 = 32;
-      #[inline]
-      fn mask(prefix: u8) -> Self {
-        u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0)
-      }
-      #[inline]
-      fn masked(self, mask: Self) -> Self {
-        self & mask
-      }
-    }
-
-    #[cfg(feature = "forwarded")]
-    impl IpBits for u128 {
-      const MAX_PREFIX: u8 = 128;
-      #[inline]
-      fn mask(prefix: u8) -> Self {
-        u128::MAX.checked_shl(128 - u32::from(prefix)).unwrap_or(0)
-      }
-      #[inline]
-      fn masked(self, mask: Self) -> Self {
-        self & mask
-      }
-    }
-
-    #[cfg(feature = "forwarded")]
-    #[derive(Debug, Clone, Default, PartialEq, Eq)]
-    pub(super) struct CidrTable<T: IpBits> {
-      any: bool,
-      buckets: Vec<(T, std::collections::HashSet<T>)>,
-    }
-
-    #[cfg(feature = "forwarded")]
-    impl<T: IpBits> CidrTable<T> {
-      pub(super) fn from_entries(entries: impl IntoIterator<Item = (T, u8)>) -> Self {
-        let mut any = false;
-        let mut map: std::collections::BTreeMap<u8, std::collections::HashSet<T>> = std::collections::BTreeMap::new();
-        for (bits, prefix) in entries {
-          if prefix == 0 {
-            any = true;
-          } else if prefix <= T::MAX_PREFIX {
-            let m = T::mask(prefix);
-            map.entry(prefix).or_default().insert(bits.masked(m));
-          }
-        }
-        let buckets = if any { Vec::new() } else { map.into_iter().rev().map(|(pfx, set)| (T::mask(pfx), set)).collect() };
-        Self { any, buckets }
-      }
-
-      pub(super) fn contains(&self, bits: T) -> bool {
-        self.any || self.buckets.iter().any(|&(mask, ref nets)| nets.contains(&bits.masked(mask)))
-      }
-    }
-  }
-
   #[cfg(feature = "acl")]
   pub mod acl {
-    use super::net_match::{parse_bracketed_v6, strip_port_v4_or_host};
-    use cordis_http::normalize_ip;
+    use cordis_http::{normalize_hostname, normalize_ip, parse_bracketed_ipv6, split_host_port};
     use serde::{Deserialize, Serialize};
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "snake_case")]
@@ -531,18 +443,19 @@ pub mod middleware {
       pub deny_hosts: Vec<String>,
     }
     fn norm(raw: &str) -> Option<String> {
-      let s = raw.trim().to_ascii_lowercase();
+      let s = raw.trim();
       if s.is_empty() {
         return None;
       }
       if s.starts_with('[') {
-        return parse_bracketed_v6(&s).map(|ip| normalize_ip(std::net::IpAddr::V6(ip)).to_string());
+        return parse_bracketed_ipv6(s).map(|(ip, _)| normalize_ip(std::net::IpAddr::V6(ip)).to_string());
       }
       if let Ok(ip) = s.parse::<std::net::Ipv6Addr>() {
         return Some(normalize_ip(std::net::IpAddr::V6(ip)).to_string());
       }
-      let host = strip_port_v4_or_host(&s)?.trim_end_matches('.');
-      (!host.is_empty()).then(|| host.to_owned())
+      let (host, _) = split_host_port(s)?;
+      let host = normalize_hostname(host);
+      (!host.is_empty()).then_some(host)
     }
     #[derive(Debug, Clone, Default)]
     struct CompiledHostSet {
@@ -767,56 +680,23 @@ pub mod middleware {
 
   #[cfg(feature = "forwarded")]
   pub mod forwarded {
-    use super::net_match::{CidrTable, IpBits, parse_bracketed_v6, strip_port_v4_or_host};
-    pub use cordis_http::normalize_ip;
+    pub use cordis_http::{IpRange, normalize_ip};
+    use cordis_http::{parse_bracketed_ipv6, split_host_port};
     use serde::{Deserialize, Serialize};
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::{
+      collections::{BTreeMap, HashSet},
+      net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    };
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct IpRange(IpAddr, u8);
-    impl IpRange {
-      pub fn parse(cidr: &str) -> Option<Self> {
-        let t = cidr.trim();
-        let (s, pfx) = t.split_once('/').map_or((t, None), |(i, p)| (i, Some(p)));
-        let ip = s.parse::<IpAddr>().ok()?;
-        let max = if ip.is_ipv4() { u32::MAX_PREFIX } else { u128::MAX_PREFIX };
-        let p = match pfx {
-          Some(v) => v.parse::<u8>().ok()?,
-          None => max,
-        };
-        if p > max {
-          return None;
-        }
-        if let IpAddr::V6(v6) = ip
-          && let Some(v4) = v6.to_ipv4_mapped()
-        {
-          return if p >= 96 { Some(Self(IpAddr::V4(v4), p - 96)) } else { Some(Self(IpAddr::V6(Ipv6Addr::from(u128::from(v6) & u128::mask(p))), p)) };
-        }
-        Some(Self(ip, p))
-      }
-      pub fn contains(self, ip: IpAddr) -> bool {
-        match (self.0, normalize_ip(ip)) {
-          (IpAddr::V4(a), IpAddr::V4(b)) => {
-            let m = u32::mask(self.1);
-            u32::from(a).masked(m) == u32::from(b).masked(m)
-          }
-          (IpAddr::V6(a), IpAddr::V6(b)) => {
-            let m = u128::mask(self.1);
-            u128::from(a).masked(m) == u128::from(b).masked(m)
-          }
-          _ => false,
-        }
-      }
-    }
     pub fn parse_ip(raw: &str) -> Option<IpAddr> {
       let s = raw.trim().trim_matches('"');
       if s.starts_with('[') {
-        return parse_bracketed_v6(s).map(|v| normalize_ip(IpAddr::V6(v)));
+        return parse_bracketed_ipv6(s).map(|(v, _)| normalize_ip(IpAddr::V6(v)));
       }
       if let Ok(ip) = s.parse::<IpAddr>() {
         return Some(normalize_ip(ip));
       }
-      strip_port_v4_or_host(s)?.parse::<Ipv4Addr>().ok().map(IpAddr::V4)
+      split_host_port(s)?.0.parse::<Ipv4Addr>().ok().map(IpAddr::V4)
     }
     #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "snake_case")]
@@ -829,24 +709,36 @@ pub mod middleware {
     }
     #[derive(Debug, Clone, Default, PartialEq, Eq)]
     struct CompiledRanges {
-      v4: CidrTable<u32>,
-      v6: CidrTable<u128>,
+      any_v4: bool,
+      any_v6: bool,
+      v4: Vec<(u32, HashSet<u32>)>,
+      v6: Vec<(u128, HashSet<u128>)>,
     }
     impl CompiledRanges {
       fn from_ranges(ranges: impl IntoIterator<Item = IpRange>) -> Self {
-        let (mut v4, mut v6) = (Vec::new(), Vec::new());
+        let (mut any_v4, mut any_v6) = (false, false);
+        let (mut m4, mut m6): (BTreeMap<u8, HashSet<u32>>, BTreeMap<u8, HashSet<u128>>) = Default::default();
         for range in ranges {
-          match range.0 {
-            IpAddr::V4(ip) => v4.push((u32::from(ip), range.1)),
-            IpAddr::V6(ip) => v6.push((u128::from(ip), range.1)),
+          match range.parts() {
+            (IpAddr::V4(_), 0) => any_v4 = true,
+            (IpAddr::V4(ip), p) if p <= 32 => {
+              m4.entry(p).or_default().insert(u32::from(ip) & IpRange::mask_v4(p));
+            }
+            (IpAddr::V6(_), 0) => any_v6 = true,
+            (IpAddr::V6(ip), p) if p <= 128 => {
+              m6.entry(p).or_default().insert(u128::from(ip) & IpRange::mask_v6(p));
+            }
+            _ => {}
           }
         }
-        Self { v4: CidrTable::from_entries(v4), v6: CidrTable::from_entries(v6) }
+        let v4 = if any_v4 { Vec::new() } else { m4.into_iter().rev().map(|(p, s)| (IpRange::mask_v4(p), s)).collect() };
+        let v6 = if any_v6 { Vec::new() } else { m6.into_iter().rev().map(|(p, s)| (IpRange::mask_v6(p), s)).collect() };
+        Self { any_v4, any_v6, v4, v6 }
       }
       fn contains(&self, ip: IpAddr) -> bool {
         match normalize_ip(ip) {
-          IpAddr::V4(v4) => self.v4.contains(u32::from(v4)),
-          IpAddr::V6(v6) => self.v6.contains(u128::from(v6)),
+          IpAddr::V4(a) => self.any_v4 || self.v4.iter().any(|(m, s)| s.contains(&(u32::from(a) & m))),
+          IpAddr::V6(a) => self.any_v6 || self.v6.iter().any(|(m, s)| s.contains(&(u128::from(a) & m))),
         }
       }
     }
@@ -870,15 +762,15 @@ pub mod middleware {
             for e in list {
               let t = e.trim();
               if t.eq_ignore_ascii_case("loopback") {
-                ranges.extend([IpRange(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)), 8), IpRange(IpAddr::V6(Ipv6Addr::LOCALHOST), 128)]);
+                ranges.extend([IpRange::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)), 8), IpRange::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 128)]);
               } else if t.eq_ignore_ascii_case("linklocal") {
-                ranges.extend([IpRange(IpAddr::V4(Ipv4Addr::new(169, 254, 0, 0)), 16), IpRange(IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0)), 10)]);
+                ranges.extend([IpRange::new(IpAddr::V4(Ipv4Addr::new(169, 254, 0, 0)), 16), IpRange::new(IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0)), 10)]);
               } else if t.eq_ignore_ascii_case("uniquelocal") {
                 ranges.extend([
-                  IpRange(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 8),
-                  IpRange(IpAddr::V4(Ipv4Addr::new(172, 16, 0, 0)), 12),
-                  IpRange(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 0)), 16),
-                  IpRange(IpAddr::V6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0)), 7),
+                  IpRange::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 8),
+                  IpRange::new(IpAddr::V4(Ipv4Addr::new(172, 16, 0, 0)), 12),
+                  IpRange::new(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 0)), 16),
+                  IpRange::new(IpAddr::V6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0)), 7),
                 ]);
               } else if let Some(r) = IpRange::parse(t) {
                 ranges.push(r);
@@ -1363,7 +1255,7 @@ pub mod middleware {
             file.stream(None)
           }) {
             Ok(mut strm) => match strm.next().await {
-              Some(Ok(first)) => Ok(Some((ntex::util::Bytes::from(first), strm))),
+              Some(Ok(first)) => Ok(Some((bytes::Bytes::from(first), strm))),
               Some(Err(e)) => Err(e),
               None => Ok(None),
             },
@@ -1390,8 +1282,8 @@ pub mod middleware {
         res.set_header("content-length", s.size.to_string());
       }
       if let Some((first, rest)) = opened {
-        let rest = rest.map(|r| r.map(ntex::util::Bytes::from).map_err(|e| ServerError::internal(e.to_string())));
-        res.native_stream(Box::pin(futures_util::stream::once(async move { Ok(first) }).chain(rest)));
+        let rest = rest.map(|r| r.map(bytes::Bytes::from).map_err(|e| ServerError::internal(e.to_string())));
+        res.stream(Box::pin(futures_util::stream::once(async move { Ok(first) }).chain(rest)));
       } else {
         res.bytes(Vec::new());
       }

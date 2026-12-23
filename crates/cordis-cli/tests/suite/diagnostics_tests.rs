@@ -1,10 +1,15 @@
 use std::collections::BTreeMap;
 
-use cordis_cli::ConfigOutput;
-use cordis_cli::EnvLoadOptions;
 use cordis_cli::cli::{ConfigFormat, ConfigOptions};
-use cordis_cli::runtime::diagnostics::{CheckStatus, REDACTED_VALUE, export_config_json_schema, run_config_with_process_env, run_doctor_with_env};
-use cordis_spec::ConfigValue;
+#[cfg(feature = "integrity")]
+use cordis_cli::runtime::diagnostics::integrity::{run_schema, run_schema_file, run_schema_for_type};
+use cordis_cli::runtime::diagnostics::{
+  CheckStatus, REDACTED_VALUE, builtin_config_schema, export_config_json_schema, export_schema_type_json_schema, run_config_with_process_env, run_doctor_with_env,
+};
+use cordis_cli::runtime::include::decl_wasm_manifest_schema;
+use cordis_cli::{CliAction, ConfigOutput, EnvLoadOptions, WorkerConfig, parse_args};
+use cordis_spec::schema::MAX_SCHEMA_DEPTH;
+use cordis_spec::{ConfigValue, SchemaType};
 
 use crate::common::TempDir;
 
@@ -218,18 +223,23 @@ fn doctor_fails_on_broken_yaml_overlay_and_missing_env_interpolation() {
 
 #[test]
 fn export_config_json_schema_emits_complete_draft_2020_12_schemas() {
-  let cases: &[(Option<&str>, &[&str])] = &[
-    (None, &["plugins", "wasm_plugins", "builds"]),
-    (Some("@cordisjs/server"), &["host", "port", "body_limit"]),
-    (Some("@cordisjs/http"), &["timeout", "allow_loopback", "max_redirects"]),
-    (Some("@cordisjs/env"), &["mode", "env_dir", "env_file_path", "env_prefix"]),
-    (Some("@cordisjs/template"), &["max_fuel", "max_depth", "max_loop_iterations"]),
+  let cases: &[(Option<&str>, &str, &[&str])] = &[
+    (None, "cordis.yml", &["plugins", "wasm_plugins", "builds", "plugin_builds"]),
+    (Some("@cordisjs/server"), "@cordisjs/server", &["host", "port", "body_limit", "workers", "error_format"]),
+    (Some("server"), "@cordisjs/server", &["host", "port"]),
+    (Some("@cordisjs/http"), "@cordisjs/http", &["timeout", "headers", "redirect", "allow_loopback", "max_redirects"]),
+    (Some("@cordisjs/env"), "@cordisjs/env", &["mode", "env_dir", "env_file_path", "env_prefix"]),
+    (Some("@cordisjs/template"), "@cordisjs/template", &["max_fuel", "max_depth", "max_loop_iterations", "max_allocations", "max_artifacts"]),
+    (Some("wasm-manifest"), "wasm-manifest", &["inject", "limits", "wasi", "signature", "config_schema"]),
+    (Some("manifest"), "wasm-manifest", &["inject", "limits", "wasi", "signature"]),
   ];
 
-  for &(svc, expected_props) in cases {
+  for &(svc, expected_title, expected_props) in cases {
     let raw = export_config_json_schema(svc).expect("export schema");
     let val: serde_json::Value = serde_json::from_str(&raw).expect("valid schema json");
     assert_eq!(val["$schema"], "https://json-schema.org/draft/2020-12/schema");
+    assert_eq!(val["title"], expected_title);
+    assert!(val["description"].as_str().is_some_and(|d| !d.is_empty()));
     assert_eq!(val["type"], "object");
     let props = val["properties"].as_object().expect("schema must define properties");
     for prop in expected_props {
@@ -237,7 +247,175 @@ fn export_config_json_schema_emits_complete_draft_2020_12_schemas() {
     }
   }
 
+  // Verify constraints derived from SchemaType for cordis.yml, services, and wasm-manifest.
+  let root: serde_json::Value = serde_json::from_str(&export_config_json_schema(None).unwrap()).unwrap();
+  assert_eq!(root["properties"]["plugins"]["items"]["required"], serde_json::json!(["name"]));
+  assert_eq!(root["properties"]["builds"]["items"]["required"], serde_json::json!(["output", "source"]));
+  assert_eq!(root["properties"]["plugins"]["items"]["properties"]["profile"]["enum"], serde_json::json!(["minimal", "standard", "polyglot"]));
+  assert!(root["properties"]["plugins"]["items"]["properties"]["inject"]["anyOf"].is_array());
+
+  let server: serde_json::Value = serde_json::from_str(&export_config_json_schema(Some("@cordisjs/server")).unwrap()).unwrap();
+  assert_eq!(server["properties"]["host"]["default"], "127.0.0.1");
+  assert_eq!(server["properties"]["port"]["minimum"], 0);
+  assert_eq!(server["properties"]["port"]["maximum"], 65535);
+  assert_eq!(server["properties"]["workers"]["minimum"], 1);
+  assert_eq!(server["properties"]["error_format"]["enum"], serde_json::json!(["json", "text", "html"]));
+
+  let http: serde_json::Value = serde_json::from_str(&export_config_json_schema(Some("@cordisjs/http")).unwrap()).unwrap();
+  assert_eq!(http["properties"]["headers"]["additionalProperties"]["type"], "string");
+  assert_eq!(http["properties"]["redirect"]["enum"], serde_json::json!(["follow", "error", "manual"]));
+  assert_eq!(http["properties"]["max_decompression_ratio"]["minimum"], 1);
+
+  let manifest: serde_json::Value = serde_json::from_str(&export_config_json_schema(Some("wasm-manifest")).unwrap()).unwrap();
+  assert_eq!(manifest["additionalProperties"], false);
+  assert_eq!(manifest["properties"]["limits"]["anyOf"][0]["additionalProperties"], false);
+  assert_eq!(manifest["properties"]["limits"]["anyOf"][0]["properties"]["max_event_hops"]["anyOf"][0]["minimum"], 0.0);
+  assert_eq!(manifest["properties"]["limits"]["anyOf"][0]["properties"]["max_event_hops"]["anyOf"][0]["maximum"], 255.0);
+  assert_eq!(manifest["properties"]["wasi"]["anyOf"][0]["properties"]["stdio_mode"]["anyOf"][0]["enum"], serde_json::json!(["drop", "bounded_logger"]));
+  assert_eq!(manifest["properties"]["wasi"]["anyOf"][0]["properties"]["env"]["anyOf"][0]["additionalProperties"]["type"], "string");
+  assert_eq!(manifest["properties"]["signature"]["anyOf"][0]["required"], serde_json::json!(["algorithm", "signature"]));
+
   assert!(export_config_json_schema(Some("@cordisjs/nonexistent")).is_err());
+}
+
+#[test]
+fn export_custom_plugin_schema_and_enforces_depth_bounds() {
+  let plugin_schema = SchemaType::object()
+    .field("api_key", SchemaType::String { min_len: Some(8), max_len: Some(64), one_of: None }, true)
+    .with_description("API authentication token")
+    .field_with_default("mode", SchemaType::String { min_len: None, max_len: None, one_of: Some(vec!["fast".into(), "safe".into()]) }, ConfigValue::String("safe".into()))
+    .with_description("Execution mode")
+    .field("concurrency", SchemaType::Integer { min: Some(1), max: Some(32) }, false)
+    .field("tags", SchemaType::Array { items: Box::new(SchemaType::String { min_len: None, max_len: None, one_of: None }), max_items: Some(10) }, false)
+    .field("labels", SchemaType::Map { values: Box::new(SchemaType::String { min_len: None, max_len: None, one_of: None }) }, false)
+    .build();
+
+  let raw = export_schema_type_json_schema(&plugin_schema, Some("my-plugin"), Some("Custom WASM plugin config")).expect("export custom plugin schema");
+  let val: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
+  assert_eq!(val["$schema"], "https://json-schema.org/draft/2020-12/schema");
+  assert_eq!(val["title"], "my-plugin");
+  assert_eq!(val["description"], "Custom WASM plugin config");
+  assert_eq!(val["type"], "object");
+  assert_eq!(val["additionalProperties"], false);
+  assert_eq!(val["required"], serde_json::json!(["api_key"]));
+  assert_eq!(val["properties"]["api_key"]["minLength"], 8);
+  assert_eq!(val["properties"]["api_key"]["maxLength"], 64);
+  assert_eq!(val["properties"]["api_key"]["description"], "API authentication token");
+  assert_eq!(val["properties"]["mode"]["enum"], serde_json::json!(["fast", "safe"]));
+  assert_eq!(val["properties"]["mode"]["default"], "safe");
+  assert_eq!(val["properties"]["concurrency"]["minimum"], 1);
+  assert_eq!(val["properties"]["concurrency"]["maximum"], 32);
+  assert_eq!(val["properties"]["tags"]["maxItems"], 10);
+  assert_eq!(val["properties"]["labels"]["additionalProperties"]["type"], "string");
+
+  // Depth cutoff: schemas nested beyond MAX_SCHEMA_DEPTH terminate cleanly with `{}`.
+  let mut deep = SchemaType::Boolean;
+  for _ in 0..(MAX_SCHEMA_DEPTH + 16) {
+    deep = SchemaType::Array { items: Box::new(deep), max_items: None };
+  }
+  let deep_raw = export_schema_type_json_schema(&deep, Some("deep-plugin"), None).expect("export deep schema");
+  assert!(deep_raw.contains("\"$schema\": \"https://json-schema.org/draft/2020-12/schema\""));
+  assert_eq!(deep_raw.matches("\"items\":").count(), MAX_SCHEMA_DEPTH);
+  assert!(deep_raw.contains("\"items\": {}"));
+  assert!(!deep_raw.contains("\"boolean\""));
+  let deep_doc = deep.to_json_schema(Some("deep-plugin"), None);
+  let mut cursor = &deep_doc;
+  for _ in 0..MAX_SCHEMA_DEPTH {
+    assert_eq!(cursor.get("type"), Some(&ConfigValue::String("array".into())));
+    cursor = cursor.get("items").expect("items before depth cutoff");
+  }
+  assert_eq!(cursor, &ConfigValue::object(vec![]));
+}
+
+#[cfg(feature = "integrity")]
+#[test]
+fn schema_cli_parsing_and_custom_schema_file_export() {
+  let sv = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+  assert!(matches!(
+    parse_args(&sv(&["schema", "--service", "wasm-manifest"]), WorkerConfig::default()),
+    Ok(CliAction::Schema { service: Some(s), schema_path: None, out_path: None }) if s == "wasm-manifest"
+  ));
+  assert!(matches!(
+    parse_args(&sv(&["schema", "--schema", "plugin.schema.json", "--out", "out.json"]), WorkerConfig::default()),
+    Ok(CliAction::Schema { service: None, schema_path: Some(p), out_path: Some(o) }) if p == "plugin.schema.json" && o == "out.json"
+  ));
+  assert!(parse_args(&sv(&["schema", "--service", "server", "--schema", "plugin.schema.json"]), WorkerConfig::default()).is_err());
+
+  let dir = TempDir::new("schema-export-cli");
+  let manifest_out = dir.path().join("wasm-manifest.schema.json");
+  let msg = run_schema(Some("wasm-manifest"), Some(manifest_out.to_str().unwrap())).expect("run_schema wasm-manifest");
+  assert!(msg.contains("Wrote JSON Schema"));
+  let manifest_json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&manifest_out).unwrap()).unwrap();
+  assert_eq!(manifest_json["$schema"], "https://json-schema.org/draft/2020-12/schema");
+  assert_eq!(manifest_json["title"], "wasm-manifest");
+  assert_eq!(manifest_json["additionalProperties"], false);
+
+  // Export a custom plugin SchemaType via run_schema_for_type and run_schema_file.
+  let custom = SchemaType::object()
+    .field("endpoint", SchemaType::String { min_len: Some(1), max_len: None, one_of: None }, true)
+    .field("retries", SchemaType::Integer { min: Some(0), max: Some(5) }, false)
+    .build();
+  let direct_out = dir.path().join("direct.schema.json");
+  run_schema_for_type(&custom, Some("custom-direct"), Some("Direct export"), Some(direct_out.to_str().unwrap())).expect("run_schema_for_type");
+  let direct_val: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&direct_out).unwrap()).unwrap();
+  assert_eq!(direct_val["title"], "custom-direct");
+  assert_eq!(direct_val["required"], serde_json::json!(["endpoint"]));
+
+  let schema_in = dir.path().join("my-custom-plugin.json");
+  std::fs::write(&schema_in, serde_json::to_string_pretty(&custom).unwrap()).unwrap();
+  let file_out = dir.path().join("file.schema.json");
+  run_schema_file(schema_in.to_str().unwrap(), Some(file_out.to_str().unwrap())).expect("run_schema_file");
+  let file_val: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file_out).unwrap()).unwrap();
+  assert_eq!(file_val["$schema"], "https://json-schema.org/draft/2020-12/schema");
+  assert_eq!(file_val["title"], "my-custom-plugin");
+  assert_eq!(file_val["additionalProperties"], false);
+  assert_eq!(file_val["required"], serde_json::json!(["endpoint"]));
+  assert_eq!(file_val["properties"]["retries"]["maximum"], 5);
+}
+
+#[test]
+fn exported_schemas_match_runtime_schema_type_validate_parity() {
+  let obj = |pairs: Vec<(&str, ConfigValue)>| ConfigValue::object(pairs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect::<Vec<_>>());
+
+  // 1. Built-in @cordisjs/server: numeric bounds & enum parity.
+  let (server_schema, _, _) = builtin_config_schema(Some("@cordisjs/server")).unwrap();
+  let server_json: serde_json::Value = serde_json::from_str(&export_config_json_schema(Some("@cordisjs/server")).unwrap()).unwrap();
+  assert_eq!(server_json["properties"]["port"]["minimum"], 0);
+  assert_eq!(server_json["properties"]["port"]["maximum"], 65535);
+  assert_eq!(server_json["properties"]["error_format"]["enum"], serde_json::json!(["json", "text", "html"]));
+  assert!(server_schema.validate(&obj(vec![("port", ConfigValue::Int(8080)), ("error_format", ConfigValue::String("json".into()))])).is_ok());
+  assert!(server_schema.validate(&obj(vec![("port", ConfigValue::Int(70000))])).is_err());
+  assert!(server_schema.validate(&obj(vec![("port", ConfigValue::Int(-1))])).is_err());
+  assert!(server_schema.validate(&obj(vec![("error_format", ConfigValue::String("xml".into()))])).is_err());
+
+  // 2. Built-in @cordisjs/template: minimum >= 1 parity.
+  let (tmpl_schema, _, _) = builtin_config_schema(Some("@cordisjs/template")).unwrap();
+  assert!(tmpl_schema.validate(&obj(vec![("max_fuel", ConfigValue::Int(1))])).is_ok());
+  assert!(tmpl_schema.validate(&obj(vec![("max_fuel", ConfigValue::Int(0))])).is_err());
+
+  // 3. Built-in cordis.yml: required fields on nested PluginSpec and PluginBuildConfig.
+  let (root_schema, _, _) = builtin_config_schema(None).unwrap();
+  let valid_root = obj(vec![
+    ("plugins", ConfigValue::Array(vec![obj(vec![("name", ConfigValue::String("@cordisjs/server".into()))])])),
+    ("builds", ConfigValue::Array(vec![obj(vec![("source", ConfigValue::String("./src".into())), ("output", ConfigValue::String("./out.wasm".into()))])])),
+  ]);
+  assert!(root_schema.validate(&valid_root).is_ok());
+  let missing_name = obj(vec![("plugins", ConfigValue::Array(vec![obj(vec![("id", ConfigValue::String("p1".into()))])]))]);
+  assert!(root_schema.validate(&missing_name).is_err());
+
+  // 4. Declarative WASM manifest: exact same SchemaType pointer, strict object, required nested fields, enum & numeric bounds.
+  let (manifest_schema, _, _) = builtin_config_schema(Some("wasm-manifest")).unwrap();
+  assert!(std::ptr::eq(manifest_schema, decl_wasm_manifest_schema()));
+  let valid_manifest = obj(vec![
+    ("limits", obj(vec![("max_event_hops", ConfigValue::Int(255))])),
+    ("wasi", obj(vec![("stdio_mode", ConfigValue::String("drop".into()))])),
+    ("signature", obj(vec![("algorithm", ConfigValue::String("ml-dsa-65".into())), ("signature", ConfigValue::String("deadbeef".into()))])),
+  ]);
+  assert!(manifest_schema.validate(&valid_manifest).is_ok());
+  assert!(manifest_schema.validate(&obj(vec![("unknown_field", ConfigValue::Bool(true))])).is_err());
+  assert!(manifest_schema.validate(&obj(vec![("limits", obj(vec![("max_event_hops", ConfigValue::Int(256))]))])).is_err());
+  assert!(manifest_schema.validate(&obj(vec![("wasi", obj(vec![("stdio_mode", ConfigValue::String("invalid".into()))]))])).is_err());
+  assert!(manifest_schema.validate(&obj(vec![("signature", obj(vec![("algorithm", ConfigValue::String("ml-dsa-65".into()))]))])).is_err());
 }
 
 fn run_diff_json(opts: &ConfigOptions, penv: &BTreeMap<String, String>) -> serde_json::Value {

@@ -2,9 +2,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cordis_core::lock::lock;
+use cordis_fs::Fs;
 use cordis_fs::entry::{FileTimes, MkdirOptions, RemoveOptions, StatOptions, WriteOptions};
 use cordis_fs::error::{FsError, FsErrorCode};
-use cordis_fs::fs::Fs;
 use cordis_fs::intercept::{FsIntercept, FsPermissionSet};
 use cordis_fs::provider::{Capabilities, FsProvider, OpContext, SupportedOps};
 use cordis_fs::watcher::WatchOptions;

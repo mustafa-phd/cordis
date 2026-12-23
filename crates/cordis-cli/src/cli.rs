@@ -197,7 +197,12 @@ pub const CMD_SPECS: &[CmdSpec] = cmd_table! {
         H
     ];
     "wit" [] "cordis wit [export] [options]" => "Export plugin WIT contract" : [opt!(v "version", Some('v'), "ver", "WIT contract version"), OUT, H];
-    "schema" [] "cordis schema [options]" => "Export config JSON Schema" : [opt!(v "service", None, "name", "Built-in service name"), OUT, H];
+    "schema" [] "cordis schema [options]" => "Export config JSON Schema" : [
+        opt!(v "service", None, "name", "Built-in service or wasm-manifest"),
+        opt!(v "schema", None, "path", "Custom plugin SchemaType JSON file"),
+        OUT,
+        H
+    ];
     "manifest" [] "cordis manifest <compile|inspect|validate> <path>" => "Manage manifests" : [OUT, JS, H];
     "completions" ["completion"] "cordis completions <shell>" => "Generate shell completions" : [H];
 };
@@ -688,7 +693,7 @@ mod runtime_actions {
     VerifyLedger(VerifyLedgerOptions),
     VerifyWasm(VerifyWasmOptions),
     Wit { version: String, out_path: Option<String> },
-    Schema { service: Option<String>, out_path: Option<String> },
+    Schema { service: Option<String>, schema_path: Option<String>, out_path: Option<String> },
     Manifest(ManifestAction),
     Completions(Shell),
   }
@@ -881,7 +886,13 @@ mod runtime_actions {
         let (ver, _) = resolve_wit_contract(p.opt("version").unwrap_or(DEFAULT_WIT_VERSION)).map_err(|e| syn(c, e))?;
         Ok(CliAction::Wit { version: ver.into(), out_path: p.sopt("out") })
       }
-      "schema" => Ok(CliAction::Schema { service: p.sopt("service"), out_path: p.sopt("out") }),
+      "schema" => {
+        let (service, schema_path) = (p.sopt("service"), p.sopt("schema"));
+        if service.is_some() && schema_path.is_some() {
+          return Err(syn(c, "--service and --schema cannot be used together"));
+        }
+        Ok(CliAction::Schema { service, schema_path, out_path: p.sopt("out") })
+      }
       "manifest" => {
         let (sub, mp, json) = (p.req(c, 0, "missing subcommand (`compile`, `inspect`, or `validate`)")?, p.req(c, 1, "missing required <path>")?, p.fl("json"));
         let a = match sub.as_str() {

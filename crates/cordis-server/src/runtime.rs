@@ -249,6 +249,13 @@ impl Headers {
   pub fn get(&self, k: &str) -> Option<String> {
     self.get_cow(k).map(Cow::into_owned)
   }
+  #[cfg(all(not(target_arch = "wasm32"), any(feature = "static-files", feature = "compression")))]
+  fn append_vary_accept_encoding(&mut self) {
+    let has_ae = self.inner.get_all("vary").filter_map(|v| v.to_str().ok()).any(|v| v.split(',').any(|p| p.trim() == "*" || p.trim().eq_ignore_ascii_case("accept-encoding")));
+    if !has_ae {
+      self.append_str("vary", "Accept-Encoding");
+    }
+  }
 }
 
 enum IncomingBody {
@@ -261,41 +268,13 @@ enum IncomingBody {
 
 pub enum FinalizedBody {
   Empty,
-  Head {
-    content_length: Option<u64>,
-  },
+  Head { content_length: Option<u64> },
   Bytes(Bytes),
-  Stream {
-    stream: Mutex<BoxByteStream>,
-    content_length: Option<u64>,
-  },
-  #[cfg(not(target_arch = "wasm32"))]
-  #[doc(hidden)]
-  NativeBytes(ntex::util::Bytes),
-  #[cfg(not(target_arch = "wasm32"))]
-  #[doc(hidden)]
-  NativeStream {
-    stream: Mutex<BoxNativeByteStream>,
-    content_length: Option<u64>,
-  },
+  Stream { stream: Mutex<BoxByteStream>, content_length: Option<u64> },
 }
 impl FinalizedBody {
   fn from_bytes(b: Bytes) -> Self {
-    if b.is_empty() {
-      return Self::Empty;
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-      Self::NativeBytes(bytes_to_native(b))
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-      Self::Bytes(b)
-    }
-  }
-  #[cfg(not(target_arch = "wasm32"))]
-  fn from_native_bytes(b: ntex::util::Bytes) -> Self {
-    if b.is_empty() { Self::Empty } else { Self::NativeBytes(b) }
+    if b.is_empty() { Self::Empty } else { Self::Bytes(b) }
   }
 }
 
@@ -308,22 +287,10 @@ pub struct HttpResponseData {
 }
 impl HttpResponseData {
   pub fn new(status: u16, body: impl Into<Bytes>) -> Self {
-    let body = FinalizedBody::from_bytes(body.into());
-    Self { status, status_text: None, headers: Headers::new(), body, force_close: false }
-  }
-  #[cfg(not(target_arch = "wasm32"))]
-  fn from_native_bytes(status: u16, body: ntex::util::Bytes) -> Self {
-    Self { status, status_text: None, headers: Headers::new(), body: FinalizedBody::from_native_bytes(body), force_close: false }
+    Self { status, status_text: None, headers: Headers::new(), body: FinalizedBody::from_bytes(body.into()), force_close: false }
   }
   pub fn text(status: u16, text: impl Into<String>) -> Self {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-      Self::from_native_bytes(status, ntex::util::Bytes::from(text.into())).with_header("content-type", "text/plain; charset=utf-8")
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-      Self::new(status, text.into().into_bytes()).with_header("content-type", "text/plain; charset=utf-8")
-    }
+    Self::new(status, text.into().into_bytes()).with_header("content-type", "text/plain; charset=utf-8")
   }
   pub fn with_header(mut self, k: impl AsRef<str>, v: impl Into<String>) -> Self {
     self.headers.set(k, v);
@@ -640,63 +607,80 @@ fn bad_multipart(msg: &str) -> ServerError {
   HttpError::new(400, Some(msg)).with_code("INVALID_MULTIPART").into()
 }
 
-fn parse_header_params(mut s: &str) -> Res<Vec<(String, String)>> {
-  let mut out = Vec::new();
-  while !s.is_empty() {
-    s = s.trim_start_matches([' ', '\t', ';']);
-    if s.is_empty() {
-      break;
+fn split_unquoted(s: &str, delim: u8) -> impl Iterator<Item = &str> {
+  let bytes = s.as_bytes();
+  let (mut pos, mut done) = (0usize, false);
+  std::iter::from_fn(move || {
+    if done {
+      return None;
     }
-    let eq = s.find(['=', ';']);
-    let Some(pos) = eq else {
-      break;
-    };
-    if s.as_bytes()[pos] == b';' {
-      s = &s[pos + 1..];
-      continue;
-    }
-    let key = s[..pos].trim();
-    s = s[pos + 1..].trim_start_matches([' ', '\t']);
-    let val = if let Some(rest) = s.strip_prefix('"') {
-      let mut buf = String::new();
-      let mut chars = rest.char_indices();
-      let mut end = None;
-      while let Some((i, ch)) = chars.next() {
-        match ch {
-          '\\' => {
-            let Some((_, esc)) = chars.next() else {
-              return Err(bad_multipart("unterminated escape in header parameter"));
-            };
-            buf.push(esc);
-          }
-          '"' => {
-            end = Some(i + 1);
-            break;
-          }
-          _ => buf.push(ch),
+    let start = pos;
+    let (mut in_quotes, mut escaped) = (false, false);
+    while pos < bytes.len() {
+      let b = bytes[pos];
+      if in_quotes {
+        if escaped {
+          escaped = false;
+        } else if b == b'\\' {
+          escaped = true;
+        } else if b == b'"' {
+          in_quotes = false;
         }
+      } else if b == b'"' {
+        in_quotes = true;
+      } else if b == delim {
+        let part = &s[start..pos];
+        pos += 1;
+        return Some(part);
       }
-      let Some(end_idx) = end else {
-        return Err(bad_multipart("unterminated quoted header parameter"));
-      };
-      s = &rest[end_idx..];
-      if let Some(semi) = s.find(';') {
-        s = &s[semi + 1..];
-      } else {
-        s = "";
+      pos += 1;
+    }
+    done = true;
+    Some(&s[start..])
+  })
+}
+
+fn unquote_param_strict(v: &str) -> Result<Cow<'_, str>, &'static str> {
+  let Some(rest) = v.strip_prefix('"') else {
+    return Ok(Cow::Borrowed(v));
+  };
+  let mut buf = String::new();
+  let mut chars = rest.char_indices();
+  while let Some((i, ch)) = chars.next() {
+    match ch {
+      '\\' => {
+        let Some((_, esc)) = chars.next() else {
+          return Err("unterminated escape in header parameter");
+        };
+        if buf.is_empty() {
+          buf.push_str(&rest[..i]);
+        }
+        buf.push(esc);
       }
-      buf
-    } else if let Some(semi) = s.find(';') {
-      let v = s[..semi].trim_end_matches([' ', '\t']).to_owned();
-      s = &s[semi + 1..];
-      v
-    } else {
-      let v = s.trim_end_matches([' ', '\t']).to_owned();
-      s = "";
-      v
+      '"' => {
+        if chars.next().is_some() {
+          return Err("trailing characters after quoted header parameter");
+        }
+        return Ok(if buf.is_empty() { Cow::Borrowed(&rest[..i]) } else { Cow::Owned(buf) });
+      }
+      _ if !buf.is_empty() => buf.push(ch),
+      _ => {}
+    }
+  }
+  Err("unterminated quoted header parameter")
+}
+
+fn parse_header_params(s: &str) -> Res<Vec<(String, String)>> {
+  let mut out = Vec::new();
+  for part in split_unquoted(s, b';') {
+    let part = part.trim_matches([' ', '\t']);
+    let Some((key, val)) = part.split_once('=') else {
+      continue;
     };
+    let key = key.trim();
+    let val = unquote_param_strict(val.trim_matches([' ', '\t'])).map_err(bad_multipart)?;
     if !key.is_empty() {
-      out.push((key.to_ascii_lowercase(), val));
+      out.push((key.to_ascii_lowercase(), val.into_owned()));
     }
   }
   Ok(out)
@@ -1012,11 +996,7 @@ impl Response {
   }
   #[cfg(all(not(target_arch = "wasm32"), feature = "static-files"))]
   pub(crate) fn append_vary_accept_encoding(&self) {
-    let mut g = lock(&self.inner);
-    let has_ae = g.0.headers.inner.get_all("vary").filter_map(|v| v.to_str().ok()).any(|v| v.split(',').any(|p| p.trim() == "*" || p.trim().eq_ignore_ascii_case("accept-encoding")));
-    if !has_ae {
-      g.0.headers.append_str("vary", "Accept-Encoding");
-    }
+    lock(&self.inner).0.headers.append_vary_accept_encoding();
   }
   #[cfg(not(target_arch = "wasm32"))]
   fn reset_for_error(&self) {
@@ -1050,34 +1030,24 @@ impl Response {
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub fn native_bytes(&self, d: impl Into<NativeBytes>) -> &Self {
-    self.finish(FinalizedBody::from_native_bytes(d.into()))
+    self.bytes(Bytes::from_owner(d.into()))
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub fn native_stream(&self, s: BoxNativeByteStream) -> &Self {
-    self.finish(FinalizedBody::NativeStream { stream: Mutex::new(s), content_length: None })
-  }
-  fn finish_vec(&self, b: Vec<u8>) -> &Self {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-      self.native_bytes(ntex::util::Bytes::from(b))
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-      self.bytes(b)
-    }
+    self.stream(Box::pin(s.map(|r| r.map(Bytes::from_owner))))
   }
   pub fn text(&self, text: impl Into<String>) -> &Self {
     self.set_defaults(&[("content-type", "text/plain; charset=utf-8")]);
-    self.finish_vec(text.into().into_bytes())
+    self.bytes(text.into().into_bytes())
   }
   pub fn json<T: Serialize>(&self, v: &T) -> Res<&Self> {
     let b = to_json_vec(v).map_err(ServerError::internal)?;
-    self.set_header_str("content-type", "application/json").finish_vec(b);
+    self.set_header_str("content-type", "application/json").bytes(b);
     Ok(self)
   }
   pub fn postcard<T: Serialize>(&self, value: &T) -> Res<&Self> {
     let b = postcard::to_allocvec(value)?;
-    self.set_header_str("content-type", crate::protocol::POSTCARD_CONTENT_TYPE).finish_vec(b);
+    self.set_header_str("content-type", crate::protocol::POSTCARD_CONTENT_TYPE).bytes(b);
     Ok(self)
   }
   /// Appends a formatted `Set-Cookie` header using `http::cookie::format_set_cookie`.
@@ -1114,8 +1084,8 @@ impl Response {
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub fn sse<S: Stream<Item = Result<SseEvent, E>> + Send + 'static, E: Into<ServerError> + 'static>(&self, events: S) -> &Self {
-    let s = Box::pin(events.map(|r| r.map(SseEvent::into_native_bytes).map_err(Into::into)));
-    self.set_header("content-type", SSE_CONTENT_TYPE).set_header("cache-control", "no-cache").native_stream(s)
+    let s = Box::pin(events.map(|r| r.map(SseEvent::into_bytes).map_err(Into::into)));
+    self.set_header("content-type", SSE_CONTENT_TYPE).set_header("cache-control", "no-cache").stream(s)
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub fn sse_with_keepalive<S: Stream<Item = Result<SseEvent, E>> + Send + 'static, E: Into<ServerError> + 'static>(&self, events: S, keep_alive: SseKeepAlive) -> &Self {
@@ -1126,11 +1096,11 @@ impl Response {
     let mut events = Box::pin(events);
     let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let s: BoxNativeByteStream = Box::pin(stream::poll_fn(move |cx| {
+    let s: BoxByteStream = Box::pin(stream::poll_fn(move |cx| {
       match events.as_mut().poll_next(cx) {
         Poll::Ready(Some(item)) => {
           ticker.reset();
-          return Poll::Ready(Some(item.map(SseEvent::into_native_bytes).map_err(Into::into)));
+          return Poll::Ready(Some(item.map(SseEvent::into_bytes).map_err(Into::into)));
         }
         Poll::Ready(None) => return Poll::Ready(None),
         Poll::Pending => {}
@@ -1140,14 +1110,14 @@ impl Response {
         Poll::Pending => Poll::Pending,
       }
     }));
-    self.set_header("content-type", SSE_CONTENT_TYPE).set_header("cache-control", "no-cache").native_stream(s)
+    self.set_header("content-type", SSE_CONTENT_TYPE).set_header("cache-control", "no-cache").stream(s)
   }
   fn html_headers(&self) {
     self.set_defaults(&[("content-type", "text/html; charset=utf-8"), ("x-content-type-options", "nosniff"), ("cache-control", "no-store")]);
   }
   pub fn set_html(&self, html: impl Into<String>) -> &Self {
     self.html_headers();
-    self.finish_vec(html.into().into_bytes())
+    self.bytes(html.into().into_bytes())
   }
   #[cfg(feature = "ssr")]
   fn apply_ssr_options(&self, opts: &cordis_ssr::RenderOptions) {
@@ -1172,7 +1142,7 @@ impl Response {
   #[cfg(feature = "ssr")]
   pub fn set_html_with_options(&self, html: impl Into<String>, opts: &cordis_ssr::RenderOptions) -> &Self {
     self.apply_ssr_options(opts);
-    self.finish_vec(html.into().into_bytes())
+    self.bytes(html.into().into_bytes())
   }
   #[cfg(feature = "ssr")]
   pub fn set_html_stream_with_options(&self, html: cordis_ssr::Html, opts: cordis_ssr::RenderOptions) -> &Self {
@@ -1402,99 +1372,29 @@ impl<E: Clone> DynamicRadixNode<E> {
     }
   }
 
-  fn match_into<'a>(&self, path: &'a str, req_mask: u16, req_method: &str, cap: &mut Vec<&'a str>, out: &mut Vec<(u64, E, RouteParams)>) {
-    if (self.subtree_mask & req_mask) == 0 {
+  fn visit<'a>(&self, path: &'a str, mask_filter: u16, cap: &mut Vec<&'a str>, on_route: &mut impl FnMut(&CompiledRoute<E>, &[&'a str], Option<&'a str>)) {
+    if (self.subtree_mask & mask_filter) == 0 {
       return;
     }
     let Some((h, rest)) = next_seg(path) else {
       for r in &self.ids {
-        if method_matches(r.method_mask, &r.method, req_mask, req_method) {
-          out.push((r.id, r.entry.clone(), build_route_params(&r.params, r.wildcard.as_deref(), cap, None)));
-        }
+        on_route(r, cap, None);
       }
       for r in &self.wc {
-        if method_matches(r.method_mask, &r.method, req_mask, req_method) {
-          out.push((r.id, r.entry.clone(), build_route_params(&r.params, r.wildcard.as_deref(), cap, Some(Cow::Borrowed("")))));
-        }
+        on_route(r, cap, Some(""));
       }
       return;
     };
     if let Some(c) = self.stat.get(h) {
-      c.match_into(rest, req_mask, req_method, cap, out);
+      c.visit(rest, mask_filter, cap, on_route);
     }
     if let Some(ref c) = self.param {
       cap.push(h);
-      c.match_into(rest, req_mask, req_method, cap, out);
+      c.visit(rest, mask_filter, cap, on_route);
       cap.pop();
-    }
-    if !self.wc.is_empty() {
-      let mut decoded: Option<Cow<'a, str>> = None;
-      for r in &self.wc {
-        if method_matches(r.method_mask, &r.method, req_mask, req_method) {
-          let v = decoded.get_or_insert_with(|| decode_wildcard(path));
-          out.push((r.id, r.entry.clone(), build_route_params(&r.params, r.wildcard.as_deref(), cap, Some(v.clone()))));
-        }
-      }
-    }
-  }
-
-  fn collect_other_mask(&self, path: &str, mask: &mut u16) {
-    if (self.subtree_mask & !M_ALL) == 0 {
-      return;
-    }
-    let Some((h, rest)) = next_seg(path) else {
-      for r in &self.ids {
-        *mask |= r.method_mask & !M_ALL;
-      }
-      for r in &self.wc {
-        *mask |= r.method_mask & !M_ALL;
-      }
-      return;
-    };
-    if let Some(c) = self.stat.get(h) {
-      c.collect_other_mask(rest, mask);
-    }
-    if let Some(ref c) = self.param {
-      c.collect_other_mask(rest, mask);
     }
     for r in &self.wc {
-      *mask |= r.method_mask & !M_ALL;
-    }
-  }
-
-  fn collect_other_entries<'a>(&self, path: &'a str, req_mask: u16, req_method: &str, cap: &mut Vec<&'a str>, out: &mut Vec<(E, RouteParams)>) {
-    if (self.subtree_mask & !M_ALL) == 0 {
-      return;
-    }
-    let Some((h, rest)) = next_seg(path) else {
-      for r in &self.ids {
-        if r.method_mask != M_ALL && !method_matches(r.method_mask, &r.method, req_mask, req_method) {
-          out.push((r.entry.clone(), build_route_params(&r.params, r.wildcard.as_deref(), cap, None)));
-        }
-      }
-      for r in &self.wc {
-        if r.method_mask != M_ALL && !method_matches(r.method_mask, &r.method, req_mask, req_method) {
-          out.push((r.entry.clone(), build_route_params(&r.params, r.wildcard.as_deref(), cap, Some(Cow::Borrowed("")))));
-        }
-      }
-      return;
-    };
-    if let Some(c) = self.stat.get(h) {
-      c.collect_other_entries(rest, req_mask, req_method, cap, out);
-    }
-    if let Some(ref c) = self.param {
-      cap.push(h);
-      c.collect_other_entries(rest, req_mask, req_method, cap, out);
-      cap.pop();
-    }
-    if !self.wc.is_empty() {
-      let mut decoded: Option<Cow<'a, str>> = None;
-      for r in &self.wc {
-        if r.method_mask != M_ALL && !method_matches(r.method_mask, &r.method, req_mask, req_method) {
-          let v = decoded.get_or_insert_with(|| decode_wildcard(path));
-          out.push((r.entry.clone(), build_route_params(&r.params, r.wildcard.as_deref(), cap, Some(v.clone()))));
-        }
-      }
+      on_route(r, cap, Some(path));
     }
   }
 }
@@ -1568,27 +1468,8 @@ impl<E: Clone> RouteSnapshot<E> {
     let exact_key: Cow<'_, str> = if trimmed.contains("//") { Cow::Owned(path_segs(trimmed).join("/")) } else { Cow::Borrowed(trimmed) };
     let req_mask = request_match_mask(method);
     let exact_hit = self.exact.get(exact_key.as_ref());
-
-    if !self.has_dynamic {
-      let Some(ex) = exact_hit else {
-        return RouteLookup::NotFound;
-      };
-      if (ex.method_mask & req_mask) != 0 {
-        let matched: Vec<_> = ex.routes.iter().filter(|r| method_matches(r.method_mask, &r.method, req_mask, method)).map(|r| (r.entry.clone(), RouteParams::default())).collect();
-        if !matched.is_empty() {
-          return RouteLookup::Matched(matched);
-        }
-      }
-      let other_mask = ex.method_mask & !M_ALL;
-      if other_mask == 0 {
-        return RouteLookup::NotFound;
-      }
-      if !has_route_check && (other_mask & M_CUSTOM) == 0 {
-        return RouteLookup::MethodNotAllowed(format_allow_header_from_mask(other_mask));
-      }
-      let others: Vec<_> =
-        ex.routes.iter().filter(|r| r.method_mask != M_ALL && !method_matches(r.method_mask, &r.method, req_mask, method)).map(|r| (r.entry.clone(), RouteParams::default())).collect();
-      return if others.is_empty() { RouteLookup::NotFound } else { RouteLookup::OtherMethods(others) };
+    if !self.has_dynamic && exact_hit.is_none() {
+      return RouteLookup::NotFound;
     }
 
     let mut raw: Vec<(u64, E, RouteParams)> = Vec::new();
@@ -1602,7 +1483,13 @@ impl<E: Clone> RouteSnapshot<E> {
       }
     }
     let mut cap = Vec::new();
-    self.dynamic_root.match_into(trimmed, req_mask, method, &mut cap, &mut raw);
+    if self.has_dynamic {
+      self.dynamic_root.visit(trimmed, req_mask, &mut cap, &mut |r, cap, wc| {
+        if method_matches(r.method_mask, &r.method, req_mask, method) {
+          raw.push((r.id, r.entry.clone(), build_route_params(&r.params, r.wildcard.as_deref(), cap, wc.map(decode_wildcard))));
+        }
+      });
+    }
     if !raw.is_empty() {
       if raw.len() > 1 && !raw.is_sorted_by_key(|x| x.0) {
         raw.sort_by_key(|x| x.0);
@@ -1611,7 +1498,10 @@ impl<E: Clone> RouteSnapshot<E> {
     }
 
     let mut other_mask = exact_hit.map_or(0, |ex| ex.method_mask & !M_ALL);
-    self.dynamic_root.collect_other_mask(trimmed, &mut other_mask);
+    if self.has_dynamic {
+      cap.clear();
+      self.dynamic_root.visit(trimmed, !M_ALL, &mut cap, &mut |r, _, _| other_mask |= r.method_mask & !M_ALL);
+    }
     if other_mask == 0 {
       return RouteLookup::NotFound;
     }
@@ -1626,8 +1516,14 @@ impl<E: Clone> RouteSnapshot<E> {
         }
       }
     }
-    cap.clear();
-    self.dynamic_root.collect_other_entries(trimmed, req_mask, method, &mut cap, &mut others);
+    if self.has_dynamic {
+      cap.clear();
+      self.dynamic_root.visit(trimmed, !M_ALL, &mut cap, &mut |r, cap, wc| {
+        if r.method_mask != M_ALL && !method_matches(r.method_mask, &r.method, req_mask, method) {
+          others.push((r.entry.clone(), build_route_params(&r.params, r.wildcard.as_deref(), cap, wc.map(decode_wildcard))));
+        }
+      });
+    }
     if others.is_empty() { RouteLookup::NotFound } else { RouteLookup::OtherMethods(others) }
   }
 }
@@ -1693,6 +1589,7 @@ pub mod http {
   }
 
   pub mod accept {
+    use super::super::{split_unquoted, unquote_param_strict};
     use std::borrow::Cow;
 
     struct MediaRange<'a> {
@@ -1702,58 +1599,8 @@ pub mod http {
       q: f32,
     }
 
-    fn split_unquoted(s: &str, delim: u8) -> impl Iterator<Item = &str> {
-      let bytes = s.as_bytes();
-      let (mut pos, mut done) = (0usize, false);
-      std::iter::from_fn(move || {
-        if done {
-          return None;
-        }
-        let start = pos;
-        let (mut in_quotes, mut escaped) = (false, false);
-        while pos < bytes.len() {
-          let b = bytes[pos];
-          if in_quotes {
-            if escaped {
-              escaped = false;
-            } else if b == b'\\' {
-              escaped = true;
-            } else if b == b'"' {
-              in_quotes = false;
-            }
-          } else if b == b'"' {
-            in_quotes = true;
-          } else if b == delim {
-            let part = &s[start..pos];
-            pos += 1;
-            return Some(part);
-          }
-          pos += 1;
-        }
-        done = true;
-        Some(&s[start..])
-      })
-    }
-
-    fn unquote_param(v: &str) -> Cow<'_, str> {
-      let Some(inner) = v.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
-        return Cow::Borrowed(v);
-      };
-      if !inner.contains('\\') {
-        return Cow::Borrowed(inner);
-      }
-      let mut out = String::with_capacity(inner.len());
-      let mut chars = inner.chars();
-      while let Some(c) = chars.next() {
-        if c == '\\' {
-          if let Some(next) = chars.next() {
-            out.push(next);
-          }
-        } else {
-          out.push(c);
-        }
-      }
-      Cow::Owned(out)
+    fn unquote_param(v: &str) -> Option<Cow<'_, str>> {
+      if v.starts_with('"') { unquote_param_strict(v).ok() } else { Some(Cow::Borrowed(v)) }
     }
 
     fn parse_qvalue(s: &str) -> Option<f32> {
@@ -1785,7 +1632,7 @@ pub mod http {
       } else if ty == "*" || sub == "*" {
         return None;
       }
-      let mut params = Vec::new();
+      let mut params: Vec<(&str, Cow<'_, str>)> = Vec::new();
       let mut q = 1.0f32;
       for part in parts {
         let part = part.trim();
@@ -1794,14 +1641,19 @@ pub mod http {
         }
         let (pk, pv) = part.split_once('=')?;
         let (pk, pv) = (pk.trim(), pv.trim());
-        if pk.is_empty() || pv.is_empty() {
+        if pk.is_empty() || pv.is_empty() || !super::is_valid_http_token(pk) {
           return None;
         }
         if allow_wildcard && pk.eq_ignore_ascii_case("q") {
           q = parse_qvalue(pv)?;
           break;
         }
-        params.push((pk, unquote_param(pv)));
+        let val = unquote_param(pv)?;
+        if let Some((_, existing)) = params.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(pk)) {
+          *existing = val;
+        } else {
+          params.push((pk, val));
+        }
       }
       Some(MediaRange { ty, sub, params, q })
     }
@@ -1858,30 +1710,28 @@ pub mod http {
       best.map(|(cand, _, _)| cand)
     }
 
-    fn parse_items(h: &str) -> Vec<(&str, f32)> {
-      h.split(',')
-        .filter_map(|item| {
-          let (k, r) = item.split_once(';').unwrap_or((item, ""));
-          let k = k.trim();
-          if k.is_empty() {
-            return None;
-          }
-          let q = match r.split(';').find_map(|p| {
-            let (pk, pv) = p.trim().split_once('=')?;
-            pk.trim().eq_ignore_ascii_case("q").then(|| pv.trim().parse::<f32>().ok().filter(|v| v.is_finite() && (0.0..=1.0).contains(v)))
-          }) {
-            Some(v) => v?,
-            None => 1.0,
-          };
-          Some((k, q))
-        })
-        .collect()
+    fn parse_items(h: &str) -> impl Iterator<Item = (&str, f32)> {
+      h.split(',').filter_map(|item| {
+        let (k, r) = item.split_once(';').unwrap_or((item, ""));
+        let k = k.trim();
+        if k.is_empty() {
+          return None;
+        }
+        let q = match r.split(';').find_map(|p| {
+          let (pk, pv) = p.trim().split_once('=')?;
+          pk.trim().eq_ignore_ascii_case("q").then(|| parse_qvalue(pv.trim()))
+        }) {
+          Some(v) => v?,
+          None => 1.0,
+        };
+        Some((k, q))
+      })
     }
     pub fn negotiate_encodings<'a>(header: Option<&str>, encodings: &'a [&'a str]) -> Option<&'a str> {
       fn norm(s: &str) -> &str {
         if s.eq_ignore_ascii_case("x-gzip") { "gzip" } else { s }
       }
-      let specs = parse_items(header?);
+      let specs: Vec<_> = parse_items(header?).collect();
       let wc = specs.iter().filter_map(|&(c, q)| (c == "*").then_some(q)).reduce(f32::max).unwrap_or(0.0);
       encodings
         .iter()
@@ -1896,20 +1746,7 @@ pub mod http {
     #[cfg(all(not(target_arch = "wasm32"), feature = "static-files"))]
     pub(crate) fn negotiate_precompressed(header: &str) -> &'static [(&'static str, &'static str)] {
       let (mut br, mut gzip, mut wc) = (None::<f32>, None::<f32>, 0.0f32);
-      for item in header.split(',') {
-        let (k, r) = item.split_once(';').unwrap_or((item, ""));
-        let k = k.trim();
-        if k.is_empty() {
-          continue;
-        }
-        let q = match r.split(';').find_map(|p| {
-          let (pk, pv) = p.trim().split_once('=')?;
-          pk.trim().eq_ignore_ascii_case("q").then(|| pv.trim().parse::<f32>().ok().filter(|v| v.is_finite() && (0.0..=1.0).contains(v)))
-        }) {
-          Some(Some(v)) => v,
-          Some(None) => continue,
-          None => 1.0,
-        };
+      for (k, q) in parse_items(header) {
         if k == "*" {
           wc = wc.max(q);
         } else if k.eq_ignore_ascii_case("br") {
@@ -2032,16 +1869,12 @@ pub mod http {
   pub mod sse {
     use super::Res;
     use crate::protocol::ServerError;
-    use bytes::Bytes;
-    #[cfg(target_arch = "wasm32")]
-    use bytes::{Bytes as Frame, BytesMut as Buf};
-    #[cfg(not(target_arch = "wasm32"))]
-    use ntex::util::{Bytes as Frame, BytesMut as Buf};
+    use bytes::{Bytes, BytesMut};
     use std::time::Duration;
     pub const SSE_CONTENT_TYPE: &str = "text/event-stream";
     #[derive(Debug, Clone, Default, PartialEq, Eq)]
     pub struct SseEvent {
-      buf: Buf,
+      buf: BytesMut,
     }
     impl SseEvent {
       pub fn new() -> Self {
@@ -2086,34 +1919,19 @@ pub mod http {
         self.buf.extend_from_slice(b"\n");
         self
       }
-      fn into_frame(mut self) -> Frame {
+      pub fn into_bytes(mut self) -> Bytes {
         self.buf.extend_from_slice(b"\n");
         self.buf.freeze()
-      }
-      #[cfg(not(target_arch = "wasm32"))]
-      pub(in crate::runtime) fn into_native_bytes(self) -> Frame {
-        self.into_frame()
-      }
-      pub fn into_bytes(self) -> Bytes {
-        let frame = self.into_frame();
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-          Bytes::from_owner(frame)
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-          frame
-        }
       }
     }
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct SseKeepAlive {
       interval: Duration,
-      frame: Frame,
+      frame: Bytes,
     }
     impl Default for SseKeepAlive {
       fn default() -> Self {
-        Self { interval: Duration::from_secs(15), frame: Frame::from_static(b":\n\n") }
+        Self { interval: Duration::from_secs(15), frame: Bytes::from_static(b":\n\n") }
       }
     }
     impl SseKeepAlive {
@@ -2125,15 +1943,15 @@ pub mod http {
         self
       }
       pub fn text(mut self, text: impl AsRef<str>) -> Res<Self> {
-        self.frame = SseEvent::new().comment(text)?.into_frame();
+        self.frame = SseEvent::new().comment(text)?.into_bytes();
         Ok(self)
       }
       pub fn event(mut self, event: SseEvent) -> Self {
-        self.frame = event.into_frame();
+        self.frame = event.into_bytes();
         self
       }
       #[cfg(not(target_arch = "wasm32"))]
-      pub(in crate::runtime) fn into_parts(self) -> (Duration, Frame) {
+      pub(in crate::runtime) fn into_parts(self) -> (Duration, Bytes) {
         (self.interval, self.frame)
       }
     }
@@ -2141,7 +1959,7 @@ pub mod http {
 
   #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
   pub mod compression {
-    use super::{BoxByteStream, BoxNativeByteStream, Headers};
+    use super::{BoxByteStream, Headers};
     use crate::protocol::{CompressionConfig, CompressionEncoding, ServerError};
     use bytes::Bytes;
     use flate2::write::{GzEncoder, ZlibEncoder};
@@ -2228,10 +2046,7 @@ pub mod http {
       }) {
         h.set_str("etag", &weak);
       }
-      let has_ae = h.inner.get_all("vary").filter_map(|v| v.to_str().ok()).any(|v| v.split(',').any(|p| p.trim() == "*" || p.trim().eq_ignore_ascii_case("accept-encoding")));
-      if !has_ae {
-        h.append_str("vary", "Accept-Encoding");
-      }
+      h.append_vary_accept_encoding();
     }
 
     pub const BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD: usize = 16 * 1024;
@@ -2244,22 +2059,16 @@ pub mod http {
       e.finish()
     }
 
-    pub async fn compress_bytes_async(enc: CompressionEncoding, input: Bytes) -> std::io::Result<Bytes> {
-      compress_slice_async(enc, input).await.map(Bytes::from)
-    }
-
-    pub(in crate::runtime) async fn compress_bytes_native_async<B: AsRef<[u8]> + Send + 'static>(enc: CompressionEncoding, input: B) -> std::io::Result<ntex::util::Bytes> {
-      compress_slice_async(enc, input).await.map(ntex::util::Bytes::from)
-    }
-
-    async fn compress_slice_async<B: AsRef<[u8]> + Send + 'static>(enc: CompressionEncoding, input: B) -> std::io::Result<Vec<u8>> {
-      if input.as_ref().len() < BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD {
-        return compress_bytes(enc, input.as_ref());
-      }
-      match Handle::try_current() {
-        Ok(handle) => handle.spawn_blocking(move || compress_bytes(enc, input.as_ref())).await.map_err(std::io::Error::other)?,
-        Err(_) => compress_bytes(enc, input.as_ref()),
-      }
+    pub(in crate::runtime) async fn compress_bytes_inner(enc: CompressionEncoding, input: Bytes) -> std::io::Result<Bytes> {
+      let out = if input.len() < BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD {
+        compress_bytes(enc, &input)
+      } else {
+        match Handle::try_current() {
+          Ok(handle) => handle.spawn_blocking(move || compress_bytes(enc, &input)).await.map_err(std::io::Error::other)?,
+          Err(_) => compress_bytes(enc, &input),
+        }
+      };
+      out.map(Bytes::from)
     }
 
     fn compress_batch(enc: CompressionEncoding, state: Option<Enc>, buf: &[u8], finish: bool) -> (Option<Enc>, std::io::Result<Vec<u8>>) {
@@ -2281,22 +2090,17 @@ pub mod http {
       }
     }
 
-    fn compress_stream_generic<B, O, S>(enc: CompressionEncoding, inp: S, wrap: fn(Vec<u8>) -> O) -> impl Stream<Item = Result<O, ServerError>> + Send
-    where
-      B: AsRef<[u8]> + Send + 'static,
-      O: Send + 'static,
-      S: Stream<Item = Result<B, ServerError>> + Unpin + Send + 'static,
-    {
-      stream::unfold(Some((inp, None::<Enc>, Vec::<u8>::new(), 0usize)), move |st| async move {
+    pub(in crate::runtime) fn compress_stream_inner(enc: CompressionEncoding, inp: BoxByteStream) -> BoxByteStream {
+      Box::pin(stream::unfold(Some((inp, None::<Enc>, Vec::<u8>::new(), 0usize)), move |st| async move {
         let (mut inp, mut enc_state, mut buf, mut total_in) = st?;
         loop {
           buf.clear();
           let mut eof = false;
           loop {
             match inp.next().await {
-              Some(Ok(c)) if c.as_ref().is_empty() => continue,
+              Some(Ok(c)) if c.is_empty() => continue,
               Some(Ok(c)) => {
-                buf.extend_from_slice(c.as_ref());
+                buf.extend_from_slice(&c);
                 break;
               }
               Some(Err(err)) => return Some((Err(err), None)),
@@ -2314,8 +2118,8 @@ pub mod http {
             .await;
             match ready {
               Some(Some(Ok(c))) => {
-                if !c.as_ref().is_empty() {
-                  buf.extend_from_slice(c.as_ref());
+                if !c.is_empty() {
+                  buf.extend_from_slice(&c);
                 }
               }
               Some(Some(Err(err))) => return Some((Err(err), None)),
@@ -2354,28 +2158,16 @@ pub mod http {
           }
           match res {
             Ok(v) if eof => {
-              return if v.is_empty() { None } else { Some((Ok(wrap(v)), None)) };
+              return if v.is_empty() { None } else { Some((Ok(Bytes::from(v)), None)) };
             }
             Ok(v) if !v.is_empty() => {
-              return Some((Ok(wrap(v)), Some((inp, enc_state, buf, total_in))));
+              return Some((Ok(Bytes::from(v)), Some((inp, enc_state, buf, total_in))));
             }
             Ok(_) => {}
             Err(err) => return Some((Err(ServerError::internal(err.to_string())), None)),
           }
         }
-      })
-    }
-
-    pub fn compress_stream(enc: CompressionEncoding, inp: BoxByteStream) -> BoxByteStream {
-      Box::pin(compress_stream_generic(enc, inp, Bytes::from))
-    }
-
-    pub(in crate::runtime) fn compress_stream_to_native<B, S>(enc: CompressionEncoding, inp: S) -> BoxNativeByteStream
-    where
-      B: AsRef<[u8]> + Send + 'static,
-      S: Stream<Item = Result<B, ServerError>> + Unpin + Send + 'static,
-    {
-      Box::pin(compress_stream_generic(enc, inp, ntex::util::Bytes::from))
+      }))
     }
   }
 }
@@ -2385,7 +2177,7 @@ pub mod server {
   use super::{FinalizedBody, Headers, HttpResponseData, IncomingBody, PrefixIndex, Request, Response, RouteLookup, RouteParams, RoutePath, RouteSnapshot, bytes_to_native, to_json_vec};
   use crate::events::*;
   #[cfg(feature = "compression")]
-  use crate::http::compression::{apply_compression_headers, compress_bytes_native_async, compress_stream_to_native, select_compression};
+  use crate::http::compression::{apply_compression_headers, compress_bytes_inner, compress_stream_inner, select_compression};
   use crate::protocol::*;
   #[cfg(feature = "tls")]
   use crate::tls::build_ntex_tls_server_config;
@@ -2805,13 +2597,7 @@ pub mod server {
     }
     pub async fn inject(&self, req: Request) -> HttpResponseData {
       let hbytes = req.headers().iter().fold(0usize, |acc, (k, v)| acc.saturating_add(k.len() + v.len() + 4));
-      let mut data = execute_http_pipeline(Arc::clone(&self.state), req, hbytes).await;
-      data.body = match data.body {
-        FinalizedBody::NativeBytes(nb) => FinalizedBody::Bytes(Bytes::from_owner(nb)),
-        FinalizedBody::NativeStream { stream, content_length } => FinalizedBody::Stream { stream: Mutex::new(Box::pin(into_inner(stream).map(|r| r.map(Bytes::from_owner)))), content_length },
-        other => other,
-      };
-      data
+      execute_http_pipeline(Arc::clone(&self.state), req, hbytes).await
     }
     pub async fn close(&self) {
       if self.state.closing.swap(true, Ordering::AcqRel) {
@@ -2860,7 +2646,7 @@ pub mod server {
           body: req.bytes().await?,
         };
         let out = h(env).await?;
-        let mut res = HttpResponseData::from_native_bytes(out.status, ntex::util::Bytes::from(out.body));
+        let mut res = HttpResponseData::new(out.status, out.body);
         res.status_text = (!out.status_text.is_empty()).then_some(out.status_text);
         out.headers.into_iter().for_each(|(k, v)| res.headers.append(k, v));
         Ok(Some(res))
@@ -3044,7 +2830,7 @@ pub mod server {
     state.active.fetch_add(1, Ordering::AcqRel);
     let _guard = ActiveGuard(Arc::clone(&state));
     let early = |s, body: &'static [u8], close_hdr: bool| {
-      let mut r = HttpResponseData::from_native_bytes(s, ntex::util::Bytes::from_static(body));
+      let mut r = HttpResponseData::new(s, Bytes::from_static(body));
       if close_hdr {
         r.headers.set("connection", "close");
       }
@@ -3095,8 +2881,7 @@ pub mod server {
     if is_head {
       let content_length = match &data.body {
         FinalizedBody::Bytes(b) => Some(b.len() as u64),
-        FinalizedBody::NativeBytes(b) => Some(b.len() as u64),
-        FinalizedBody::Stream { content_length, .. } | FinalizedBody::NativeStream { content_length, .. } | FinalizedBody::Head { content_length } => content_length.or(hdr_cl),
+        FinalizedBody::Stream { content_length, .. } | FinalizedBody::Head { content_length } => content_length.or(hdr_cl),
         FinalizedBody::Empty => hdr_cl,
       };
       data.body = FinalizedBody::Head { content_length };
@@ -3105,61 +2890,37 @@ pub mod server {
       {
         let comp = &state.config.compression;
         data.body = match data.body {
-          FinalizedBody::Bytes(b) => maybe_compress_bytes(comp, data.status, ae.as_deref(), &mut data.headers, b, FinalizedBody::Bytes).await,
-          FinalizedBody::NativeBytes(b) => maybe_compress_bytes(comp, data.status, ae.as_deref(), &mut data.headers, b, FinalizedBody::NativeBytes).await,
-          FinalizedBody::Stream { stream, content_length } => {
-            maybe_compress_stream(comp, data.status, ae.as_deref(), &mut data.headers, stream, content_length, hdr_cl, |stream, content_length| FinalizedBody::Stream { stream, content_length })
+          FinalizedBody::Bytes(b) => {
+            if let Some(e) = select_compression(comp, data.status, ae.as_deref(), &data.headers, Some(b.len() as u64))
+              && let Ok(c) = compress_bytes_inner(e, b.clone()).await
+            {
+              apply_compression_headers(&mut data.headers, e);
+              FinalizedBody::Bytes(c)
+            } else {
+              FinalizedBody::Bytes(b)
+            }
           }
-          FinalizedBody::NativeStream { stream, content_length } => {
-            maybe_compress_stream(comp, data.status, ae.as_deref(), &mut data.headers, stream, content_length, hdr_cl, |stream, content_length| FinalizedBody::NativeStream { stream, content_length })
+          FinalizedBody::Stream { stream, content_length } => {
+            let len = content_length.or(hdr_cl);
+            match select_compression(comp, data.status, ae.as_deref(), &data.headers, len) {
+              Some(e) => {
+                apply_compression_headers(&mut data.headers, e);
+                FinalizedBody::Stream { stream: Mutex::new(compress_stream_inner(e, into_inner(stream))), content_length: None }
+              }
+              None => FinalizedBody::Stream { stream, content_length: len },
+            }
           }
           other => other,
         };
       }
       #[cfg(not(feature = "compression"))]
       {
-        data.body = match data.body {
-          FinalizedBody::Stream { stream, content_length } => FinalizedBody::Stream { stream, content_length: content_length.or(hdr_cl) },
-          FinalizedBody::NativeStream { stream, content_length } => FinalizedBody::NativeStream { stream, content_length: content_length.or(hdr_cl) },
-          other => other,
-        };
+        if let FinalizedBody::Stream { stream, content_length } = data.body {
+          data.body = FinalizedBody::Stream { stream, content_length: content_length.or(hdr_cl) };
+        }
       }
     }
     data
-  }
-
-  #[cfg(feature = "compression")]
-  async fn maybe_compress_bytes<B: AsRef<[u8]> + Clone + Send + 'static>(
-    comp: &CompressionConfig, status: u16, ae: Option<&str>, headers: &mut Headers, body: B, wrap: fn(B) -> FinalizedBody,
-  ) -> FinalizedBody {
-    if let Some(e) = select_compression(comp, status, ae, headers, Some(body.as_ref().len() as u64))
-      && let Ok(c) = compress_bytes_native_async(e, body.clone()).await
-    {
-      apply_compression_headers(headers, e);
-      FinalizedBody::NativeBytes(c)
-    } else {
-      wrap(body)
-    }
-  }
-
-  #[cfg(feature = "compression")]
-  #[allow(clippy::too_many_arguments)]
-  fn maybe_compress_stream<B, S>(
-    comp: &CompressionConfig, status: u16, ae: Option<&str>, headers: &mut Headers, stream: Mutex<S>, content_length: Option<u64>, hdr_cl: Option<u64>,
-    wrap: fn(Mutex<S>, Option<u64>) -> FinalizedBody,
-  ) -> FinalizedBody
-  where
-    B: AsRef<[u8]> + Send + 'static,
-    S: futures_util::Stream<Item = Res<B>> + Unpin + Send + 'static,
-  {
-    let len = content_length.or(hdr_cl);
-    match select_compression(comp, status, ae, headers, len) {
-      Some(e) => {
-        apply_compression_headers(headers, e);
-        FinalizedBody::NativeStream { stream: Mutex::new(compress_stream_to_native(e, into_inner(stream))), content_length: None }
-      }
-      None => wrap(stream, len),
-    }
   }
 
   async fn with_timeout<T>(ms: u64, fut: impl std::future::Future<Output = Res<T>>) -> Res<T> {
@@ -3237,19 +2998,15 @@ pub mod server {
     }
     let method = lowercase_method(req.method());
     let has_route_check = state.ctx.has_hooks_of::<ServerRouteCheckEvent>();
-    let mut matched = match state.routes.load().lookup(&method, req.path(), has_route_check) {
-      RouteLookup::Matched(m) => m,
-      RouteLookup::MethodNotAllowed(allow_hdr) => {
-        return Err(HttpError::new(405, Some("Method Not Allowed")).with_header("allow", allow_hdr).into());
-      }
+    let matched = match state.routes.load().lookup(&method, req.path(), has_route_check) {
+      RouteLookup::Matched(m) => Some(m),
+      RouteLookup::MethodNotAllowed(allow_hdr) => return Err(HttpError::new(405, Some("Method Not Allowed")).with_header("allow", allow_hdr).into()),
       RouteLookup::OtherMethods(other_methods) => {
         let mut allowed = BTreeSet::new();
         for (entry, params) in other_methods {
-          if has_route_check {
-            let check = ServerRouteCheckPayload { req: req.with_params(params), route: Arc::clone(&entry.0) };
-            if state.ctx.events().bail::<ServerRouteCheckEvent, bool>(&check).ok() == Some(Some(true)) {
-              continue;
-            }
+          if has_route_check && state.ctx.events().bail::<ServerRouteCheckEvent, bool>(&ServerRouteCheckPayload { req: req.with_params(params), route: Arc::clone(&entry.0) }).ok() == Some(Some(true))
+          {
+            continue;
           }
           let RouteKind::Http { method: ref rm } = entry.0.kind;
           let up = rm.to_ascii_uppercase();
@@ -3259,41 +3016,19 @@ pub mod server {
           allowed.insert(up);
         }
         if !allowed.is_empty() {
-          let allow_hdr = allowed.into_iter().collect::<Vec<_>>().join(", ");
-          return Err(HttpError::new(405, Some("Method Not Allowed")).with_header("allow", allow_hdr).into());
+          return Err(HttpError::new(405, Some("Method Not Allowed")).with_header("allow", allowed.into_iter().collect::<Vec<_>>().join(", ")).into());
         }
-        if !run_fallbacks(state, req, res).await? {
-          return Err(HttpError::new(404, Some("Not Found")).into());
-        }
-        return Ok(());
+        None
       }
-      RouteLookup::NotFound => {
-        if !run_fallbacks(state, req, res).await? {
-          return Err(HttpError::new(404, Some("Not Found")).into());
-        }
-        return Ok(());
-      }
+      RouteLookup::NotFound => None,
     };
-    let out = if matched.len() == 1 {
-      let (entry, params) = matched.pop().expect("len == 1");
-      let route_req = if params.named.is_empty() && params.wildcard.is_none() { req.clone() } else { req.with_params(params) };
-      if let Some(lim) = entry.0.options.body_limit {
-        route_req.set_body_limit(lim);
-      }
-      let skipped = if state.ctx.has_hooks_of::<ServerRouteCheckEvent>() {
-        let check = ServerRouteCheckPayload { req: route_req.clone(), route: Arc::clone(&entry.0) };
-        state.ctx.events().bail::<ServerRouteCheckEvent, bool>(&check).ok() == Some(Some(true))
-      } else {
-        false
-      };
-      if skipped { None } else { invoke_route_entry(state, &entry, route_req, res, noop_next()).await? }
-    } else {
-      let ctx = Arc::new((Arc::clone(state), req.clone(), res.clone(), matched));
-      run_chain(ctx, 0).await?
-    };
-    if let Some(data) = out {
+    if let Some(matched) = matched
+      && let Some(data) = run_chain(Arc::new((Arc::clone(state), req.clone(), res.clone(), matched)), 0).await?
+    {
       res.apply_data(data);
-    } else if !res.is_finalized() && !run_fallbacks(state, req, res).await? {
+      return Ok(());
+    }
+    if !res.is_finalized() && !run_fallbacks(state, req, res).await? {
       return Err(HttpError::new(404, Some("Not Found")).into());
     }
     Ok(())
@@ -3367,7 +3102,7 @@ pub mod server {
       }
       ErrorFormat::Legacy => ("application/json", to_json_vec(&LegacyErrorBody { status, message: &msg, code: code.as_deref() }).unwrap_or_default()),
     };
-    res.set_header_str("content-type", ct).native_bytes(ntex::util::Bytes::from(body));
+    res.set_header_str("content-type", ct).bytes(body);
   }
 
   fn extract_ntex_body(mut payload: ntex::http::Payload) -> IncomingBody {
@@ -3451,17 +3186,6 @@ pub mod server {
       util::Bytes as NB,
     };
     type BoxErr = std::rc::Rc<dyn std::error::Error>;
-    fn finish_stream<B, S>(mut b: ntex::http::ResponseBuilder, s: Mutex<S>, content_length: Option<u64>, to_nb: fn(B) -> NB) -> HttpResponse
-    where
-      B: 'static,
-      S: futures_util::Stream<Item = Res<B>> + Unpin + 'static,
-    {
-      let mapped = into_inner(s).map(move |x| x.map(to_nb).map_err(|e| std::io::Error::other(e.to_string())));
-      match content_length {
-        Some(len) => b.body(Body::from_message(SizedStream::new(len, mapped.map(|x| x.map_err(|e| std::rc::Rc::new(e) as BoxErr))))),
-        None => b.streaming(mapped),
-      }
-    }
     let code = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut b = HttpResponse::builder(code);
     let close = resp.force_close || resp.headers.inner.get_all(CONNECTION).any(|v| v.as_bytes().eq_ignore_ascii_case(b"close"));
@@ -3469,10 +3193,14 @@ pub mod server {
       FinalizedBody::Empty => b.build(),
       FinalizedBody::Head { content_length: Some(len) } => b.body(Body::from_message(SizedStream::new(len, futures_util::stream::empty::<Result<NB, BoxErr>>()))),
       FinalizedBody::Head { content_length: None } => b.body(Body::None),
-      FinalizedBody::NativeBytes(d) => b.body(d),
       FinalizedBody::Bytes(d) => b.body(bytes_to_native(d)),
-      FinalizedBody::NativeStream { stream, content_length } => finish_stream(b, stream, content_length, std::convert::identity),
-      FinalizedBody::Stream { stream, content_length } => finish_stream(b, stream, content_length, bytes_to_native),
+      FinalizedBody::Stream { stream, content_length } => {
+        let mapped = into_inner(stream).map(|x| x.map(bytes_to_native).map_err(|e| std::io::Error::other(e.to_string())));
+        match content_length {
+          Some(len) => b.body(Body::from_message(SizedStream::new(len, mapped.map(|x| x.map_err(|e| std::rc::Rc::new(e) as BoxErr))))),
+          None => b.streaming(mapped),
+        }
+      }
     };
     *r.headers_mut() = resp.headers.inner;
     if close {

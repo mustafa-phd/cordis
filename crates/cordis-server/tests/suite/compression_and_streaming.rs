@@ -18,7 +18,7 @@ use cordis_server::HttpResponseData;
 #[cfg(feature = "tls")]
 use cordis_server::ServerTlsConfig;
 #[cfg(feature = "compression")]
-use cordis_server::compression::{BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD, compress_bytes_async, compress_stream};
+use cordis_server::compression::BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD;
 use cordis_server::http::{format_http_date, is_fresh};
 #[cfg(feature = "tls")]
 use cordis_server::sse::SSE_CONTENT_TYPE;
@@ -435,10 +435,10 @@ async fn buffered_compression_large_and_small_headers_and_roundtrip() {
   assert_eq!(head.headers().get("content-length").as_deref(), Some(large_payload.len().to_string().as_str()));
   assert!(head.body.is_empty());
 
-  // Calling compress_bytes_async outside a Tokio runtime falls back cleanly to inline compression
+  // Calling buffered compression outside a Tokio runtime falls back cleanly to inline compression
   let fallback_input = Bytes::from(large_payload.clone());
   let fallback_out = std::thread::spawn(move || {
-    let mut fut = std::pin::pin!(compress_bytes_async(CompressionEncoding::Gzip, fallback_input));
+    let mut fut = std::pin::pin!(inject_compressed_bytes(CompressionEncoding::Gzip, fallback_input));
     let waker = std::task::Waker::noop();
     let mut cx = std::task::Context::from_waker(waker);
     match std::future::Future::poll(fut.as_mut(), &mut cx) {
@@ -447,11 +447,73 @@ async fn buffered_compression_large_and_small_headers_and_roundtrip() {
     }
   })
   .join()
-  .unwrap()
   .unwrap();
   assert_eq!(decompress_all(CompressionEncoding::Gzip, &fallback_out), large_payload.as_bytes());
 
   ctx.fiber().dispose().await.unwrap();
+}
+
+#[cfg(feature = "compression")]
+async fn inject_compressed_bytes(enc: CompressionEncoding, input: Bytes) -> Bytes {
+  let ctx = Context::new();
+  let srv = Server::new_in_memory(
+    &ctx,
+    ServerConfig { request_timeout_ms: 0, compression: CompressionConfig { enabled: true, threshold: 0, encodings: vec![enc], mime_types: None }, ..ServerConfig::default() },
+  )
+  .unwrap();
+  srv
+    .get(
+      &ctx,
+      "/b",
+      Arc::new(move |_, res, _| {
+        let data = input.clone();
+        Box::pin(async move {
+          res.set_header("content-type", "text/plain; charset=utf-8").bytes(data);
+          Ok(None)
+        })
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+  let mut headers = Headers::new();
+  headers.set("accept-encoding", enc.as_str());
+  let resp = srv.inject(Request::new("GET", "/b", headers, None, BodyLimit::default())).await;
+  match resp.body {
+    FinalizedBody::Bytes(b) => b,
+    _ => panic!("expected compressed FinalizedBody::Bytes"),
+  }
+}
+
+#[cfg(feature = "compression")]
+async fn inject_compressed_stream(enc: CompressionEncoding, input: cordis_server::BoxByteStream) -> cordis_server::BoxByteStream {
+  let ctx = Context::new();
+  let srv = Server::new_in_memory(
+    &ctx,
+    ServerConfig { request_timeout_ms: 0, compression: CompressionConfig { enabled: true, threshold: 0, encodings: vec![enc], mime_types: None }, ..ServerConfig::default() },
+  )
+  .unwrap();
+  let slot = Arc::new(std::sync::Mutex::new(Some(input)));
+  srv
+    .get(
+      &ctx,
+      "/s",
+      Arc::new(move |_, res, _| {
+        let stream = slot.lock().unwrap().take().expect("stream used once");
+        Box::pin(async move {
+          res.set_header("content-type", "text/plain; charset=utf-8").stream(stream);
+          Ok(None)
+        })
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+  let mut headers = Headers::new();
+  headers.set("accept-encoding", enc.as_str());
+  let resp = srv.inject(Request::new("GET", "/s", headers, None, BodyLimit::default())).await;
+  match resp.body {
+    FinalizedBody::Stream { stream, .. } => stream.into_inner().unwrap(),
+    _ => panic!("expected compressed FinalizedBody::Stream"),
+  }
 }
 
 #[cfg(feature = "compression")]
@@ -529,7 +591,7 @@ async fn streaming_compression_roundtrip_errors_drop_and_sync_fallback() {
 
   for enc in [CompressionEncoding::Br, CompressionEncoding::Gzip, CompressionEncoding::Deflate] {
     // Empty stream
-    let mut empty_stream = compress_stream(enc, Box::pin(stream::empty::<Result<Bytes, ServerError>>()));
+    let mut empty_stream = inject_compressed_stream(enc, Box::pin(stream::empty::<Result<Bytes, ServerError>>())).await;
     let mut empty_out = Vec::new();
     while let Some(chunk) = empty_stream.next().await {
       empty_out.extend_from_slice(&chunk.unwrap());
@@ -538,7 +600,7 @@ async fn streaming_compression_roundtrip_errors_drop_and_sync_fallback() {
 
     // Immediately ready 4 KiB chunks (coalesced up to 16 KiB)
     let ready_input = Box::pin(stream::iter(small_chunks.clone().into_iter().map(Ok::<_, ServerError>)));
-    let mut ready_stream = compress_stream(enc, ready_input);
+    let mut ready_stream = inject_compressed_stream(enc, ready_input).await;
     let mut ready_out = Vec::new();
     while let Some(chunk) = ready_stream.next().await {
       ready_out.extend_from_slice(&chunk.unwrap());
@@ -556,7 +618,7 @@ async fn streaming_compression_roundtrip_errors_drop_and_sync_fallback() {
         }
       }
     });
-    let mut delayed_stream = compress_stream(enc, Box::pin(stream::poll_fn(move |cx| rx.poll_recv(cx))));
+    let mut delayed_stream = inject_compressed_stream(enc, Box::pin(stream::poll_fn(move |cx| rx.poll_recv(cx)))).await;
     let mut delayed_out = Vec::new();
     while let Some(chunk) = delayed_stream.next().await {
       delayed_out.extend_from_slice(&chunk.unwrap());
@@ -566,7 +628,7 @@ async fn streaming_compression_roundtrip_errors_drop_and_sync_fallback() {
 
     // Large chunks (>= 16 KiB)
     let large_input = Box::pin(stream::iter(large_chunks.clone().into_iter().map(Ok::<_, ServerError>)));
-    let mut large_stream = compress_stream(enc, large_input);
+    let mut large_stream = inject_compressed_stream(enc, large_input).await;
     let mut large_out = Vec::new();
     while let Some(chunk) = large_stream.next().await {
       large_out.extend_from_slice(&chunk.unwrap());
@@ -575,11 +637,11 @@ async fn streaming_compression_roundtrip_errors_drop_and_sync_fallback() {
   }
 
   // Upstream error propagation (immediate and mid-stream)
-  let mut immediate_err = compress_stream(CompressionEncoding::Br, Box::pin(stream::iter([Err::<Bytes, _>(ServerError::internal("boom-immediate"))])));
+  let mut immediate_err = inject_compressed_stream(CompressionEncoding::Br, Box::pin(stream::iter([Err::<Bytes, _>(ServerError::internal("boom-immediate"))]))).await;
   let err = immediate_err.next().await.expect("expected error item").unwrap_err();
   assert!(err.to_string().contains("boom-immediate"), "unexpected error: {err}");
 
-  let mut mid_err = compress_stream(CompressionEncoding::Gzip, Box::pin(stream::iter([Ok(Bytes::from(vec![b'x'; 4096])), Err(ServerError::internal("boom-mid"))])));
+  let mut mid_err = inject_compressed_stream(CompressionEncoding::Gzip, Box::pin(stream::iter([Ok(Bytes::from(vec![b'x'; 4096])), Err(ServerError::internal("boom-mid"))]))).await;
   let err = mid_err.next().await.expect("expected mid-stream error").unwrap_err();
   assert!(err.to_string().contains("boom-mid"), "unexpected error: {err}");
 
@@ -595,7 +657,7 @@ async fn streaming_compression_roundtrip_errors_drop_and_sync_fallback() {
     let payload = Bytes::from(chunk);
     while tx.send(Ok(payload.clone())).await.is_ok() {}
   });
-  let mut drop_stream = compress_stream(CompressionEncoding::Br, Box::pin(stream::poll_fn(move |cx| rx.poll_recv(cx))));
+  let mut drop_stream = inject_compressed_stream(CompressionEncoding::Br, Box::pin(stream::poll_fn(move |cx| rx.poll_recv(cx)))).await;
   let first = drop_stream.next().await.expect("first chunk").unwrap();
   assert!(!first.is_empty());
   drop(drop_stream);
@@ -605,9 +667,13 @@ async fn streaming_compression_roundtrip_errors_drop_and_sync_fallback() {
   let expected_sync = small_expected.clone();
   let sync_chunks = small_chunks.clone();
   let sync_out = std::thread::spawn(move || {
-    let mut s = compress_stream(CompressionEncoding::Gzip, Box::pin(stream::iter(sync_chunks.into_iter().map(Ok::<_, ServerError>))));
     let waker = std::task::Waker::noop();
     let mut cx = std::task::Context::from_waker(waker);
+    let mut init_fut = std::pin::pin!(inject_compressed_stream(CompressionEncoding::Gzip, Box::pin(stream::iter(sync_chunks.into_iter().map(Ok::<_, ServerError>)))));
+    let mut s = match std::future::Future::poll(init_fut.as_mut(), &mut cx) {
+      std::task::Poll::Ready(s) => s,
+      std::task::Poll::Pending => panic!("sync stream setup outside Tokio must not return Pending"),
+    };
     let mut out = Vec::new();
     loop {
       match std::pin::Pin::new(&mut s).poll_next(&mut cx) {
@@ -660,7 +726,7 @@ fn single_thread_runtime_timer_avoids_stalls_during_4kib_streaming_compression()
       let chunks = chunk_data.clone();
       let expected = expected.clone();
       stream_tasks.push(tokio::spawn(async move {
-        let mut s = compress_stream(enc, Box::pin(stream::iter(chunks.into_iter().map(Ok::<_, ServerError>))));
+        let mut s = inject_compressed_stream(enc, Box::pin(stream::iter(chunks.into_iter().map(Ok::<_, ServerError>)))).await;
         let mut out = Vec::new();
         let mut pending_polls = 0usize;
         loop {
@@ -708,7 +774,7 @@ fn concurrent_compressed_streams_do_not_stall_small_blocking_pool() {
     for (idx, enc) in encodings.into_iter().enumerate() {
       let (tx, mut rx) = mpsc::channel::<Result<Bytes, ServerError>>(4);
       let input_stream = Box::pin(stream::poll_fn(move |cx| rx.poll_recv(cx)));
-      let mut compressed = compress_stream(enc, input_stream);
+      let mut compressed = inject_compressed_stream(enc, input_stream).await;
       let task = tokio::spawn(async move {
         let mut out = Vec::new();
         while let Some(chunk) = compressed.next().await {
@@ -805,7 +871,7 @@ async fn streaming_compression_multichunk_roundtrip_and_cancellation() {
 
   for enc in [CompressionEncoding::Gzip, CompressionEncoding::Deflate, CompressionEncoding::Br] {
     let input = Box::pin(stream::iter(chunks.clone().into_iter().map(Ok::<_, ServerError>)));
-    let mut compressed_stream = compress_stream(enc, input);
+    let mut compressed_stream = inject_compressed_stream(enc, input).await;
     let mut compressed = Vec::new();
     while let Some(item) = compressed_stream.next().await {
       compressed.extend_from_slice(&item.unwrap());
@@ -819,7 +885,7 @@ async fn streaming_compression_multichunk_roundtrip_and_cancellation() {
     assert_eq!(decompress_all(enc, resp.body()), expected);
 
     let small = Bytes::from_static(b"small inline streaming payload");
-    let mut small_stream = compress_stream(enc, Box::pin(stream::iter([Ok::<_, ServerError>(small.clone())])));
+    let mut small_stream = inject_compressed_stream(enc, Box::pin(stream::iter([Ok::<_, ServerError>(small.clone())]))).await;
     let mut small_out = Vec::new();
     while let Some(item) = small_stream.next().await {
       small_out.extend_from_slice(&item.unwrap());
@@ -828,7 +894,7 @@ async fn streaming_compression_multichunk_roundtrip_and_cancellation() {
   }
 
   let err_chunks: Vec<Result<Bytes, ServerError>> = (0..12).map(|i| if i == 11 { Err(ServerError::internal("upstream stream failed")) } else { Ok(Bytes::from(vec![b'a'; 4096])) }).collect();
-  let mut err_stream = compress_stream(CompressionEncoding::Gzip, Box::pin(stream::iter(err_chunks)));
+  let mut err_stream = inject_compressed_stream(CompressionEncoding::Gzip, Box::pin(stream::iter(err_chunks))).await;
   let mut saw_err = false;
   while let Some(item) = err_stream.next().await {
     if let Err(e) = item {
@@ -840,7 +906,7 @@ async fn streaming_compression_multichunk_roundtrip_and_cancellation() {
   assert!(saw_err);
 
   let huge = stream::iter((0..1000).map(|_| Ok::<_, ServerError>(Bytes::from(vec![b'x'; 8192]))));
-  let mut cancel_stream = compress_stream(CompressionEncoding::Gzip, Box::pin(huge));
+  let mut cancel_stream = inject_compressed_stream(CompressionEncoding::Gzip, Box::pin(huge)).await;
   let first = cancel_stream.next().await;
   assert!(matches!(first, Some(Ok(_))));
   drop(cancel_stream);
@@ -875,7 +941,7 @@ async fn streaming_compression_inline_small_and_offload_large_parity_and_errors(
         tokio::task::yield_now().await;
       }
     });
-    let mut s = compress_stream(enc, Box::pin(stream::poll_fn(move |cx| rx.poll_recv(cx))));
+    let mut s = inject_compressed_stream(enc, Box::pin(stream::poll_fn(move |cx| rx.poll_recv(cx)))).await;
     let mut out = Vec::new();
     while let Some(item) = s.next().await {
       out.extend_from_slice(&item.unwrap());
@@ -894,7 +960,7 @@ async fn streaming_compression_inline_small_and_offload_large_parity_and_errors(
         }
       }
     });
-    let mut s = compress_stream(enc, Box::pin(stream::poll_fn(move |cx| rx.poll_recv(cx))));
+    let mut s = inject_compressed_stream(enc, Box::pin(stream::poll_fn(move |cx| rx.poll_recv(cx)))).await;
     let mut out = Vec::new();
     while let Some(item) = s.next().await {
       out.extend_from_slice(&item.unwrap());
@@ -912,7 +978,7 @@ async fn streaming_compression_inline_small_and_offload_large_parity_and_errors(
         tokio::task::yield_now().await;
         let _ = tx.send(Err(ServerError::internal(err_msg))).await;
       });
-      let mut s = compress_stream(enc, Box::pin(stream::poll_fn(move |cx| rx.poll_recv(cx))));
+      let mut s = inject_compressed_stream(enc, Box::pin(stream::poll_fn(move |cx| rx.poll_recv(cx)))).await;
       let mut saw_err = false;
       while let Some(item) = s.next().await {
         if let Err(e) = item {
@@ -932,8 +998,9 @@ async fn streaming_compression_inline_small_and_offload_large_parity_and_errors(
 #[test]
 fn single_thread_reactor_offloads_async_4kib_batches_and_32kib_eof_flush() {
   use std::pin::Pin;
+  use std::task::Poll;
 
-  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+  let rt = tokio::runtime::Builder::new_current_thread().max_blocking_threads(1).enable_all().build().unwrap();
   rt.block_on(async {
     // 1. Async 4 KiB chunks yielded across Poll::Pending boundaries must offload once cumulative input >= 16 KiB.
     let small_chunks: Vec<Bytes> = (0..64)
@@ -958,29 +1025,18 @@ fn single_thread_reactor_offloads_async_4kib_batches_and_32kib_eof_flush() {
         }
       });
 
-      let done = Arc::new(AtomicBool::new(false));
-      let done_probe = Arc::clone(&done);
-      let probe = tokio::spawn(async move {
-        let mut ticks = 0usize;
-        while !done_probe.load(Ordering::Relaxed) {
-          ticks += 1;
-          tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        ticks
-      });
-
-      let mut s = compress_stream(enc, Box::pin(stream::poll_fn(move |cx| rx.poll_recv(cx))));
+      let mut s = inject_compressed_stream(enc, Box::pin(stream::poll_fn(move |cx| rx.poll_recv(cx)))).await;
       let mut out = Vec::new();
       while let Some(item) = s.next().await {
         out.extend_from_slice(&item.unwrap());
       }
-      done.store(true, Ordering::Relaxed);
       producer.await.unwrap();
-      let _ = probe.await.unwrap();
       assert_eq!(decompress_all(enc, &out), small_expected, "async 4 KiB roundtrip mismatch for {enc:?}");
     }
 
-    // 2. 32 KiB chunk followed by delayed EOF must offload Enc::finish() on EOF (yielding Poll::Pending after EOF arrives).
+    // 2. 32 KiB chunk followed by delayed EOF must offload Enc::finish() on EOF.
+    // With max_blocking_threads(1), parking a synchronous barrier on the single blocking thread
+    // before sending EOF deterministically proves compress_stream yields Poll::Pending until released.
     let block_32k = Bytes::from({
       let mut v = Vec::with_capacity(32 * 1024);
       while v.len() < 32 * 1024 {
@@ -991,40 +1047,62 @@ fn single_thread_reactor_offloads_async_4kib_batches_and_32kib_eof_flush() {
     });
     for enc in [CompressionEncoding::Br, CompressionEncoding::Gzip, CompressionEncoding::Deflate] {
       let (tx, mut rx) = mpsc::channel::<Result<Bytes, ServerError>>(1);
-      let eof_sent = Arc::new(AtomicBool::new(false));
-      let eof_flag = Arc::clone(&eof_sent);
-      let payload = block_32k.clone();
-      let producer = tokio::spawn(async move {
-        tx.send(Ok(payload)).await.unwrap();
-        // Yield so the consumer processes the 32 KiB chunk before EOF arrives.
-        for _ in 0..4 {
-          tokio::task::yield_now().await;
-        }
-        eof_flag.store(true, Ordering::Release);
-        drop(tx);
-      });
-
-      let mut s = compress_stream(enc, Box::pin(stream::poll_fn(move |cx| rx.poll_recv(cx))));
-      let mut out = Vec::new();
-      let mut eof_pending_polls = 0usize;
-      loop {
-        let item = futures_util::future::poll_fn(|cx| {
-          let p = Pin::new(&mut s).poll_next(cx);
-          if p.is_pending() && eof_sent.load(Ordering::Acquire) {
-            eof_pending_polls += 1;
+      let chunk_taken = Arc::new(AtomicBool::new(false));
+      let waiting_for_eof = Arc::new(AtomicBool::new(false));
+      let chunk_taken_s = Arc::clone(&chunk_taken);
+      let waiting_for_eof_s = Arc::clone(&waiting_for_eof);
+      let mut s = inject_compressed_stream(
+        enc,
+        Box::pin(stream::poll_fn(move |cx| match rx.poll_recv(cx) {
+          Poll::Ready(Some(item)) => {
+            chunk_taken_s.store(true, Ordering::Release);
+            Poll::Ready(Some(item))
           }
-          p
-        })
-        .await;
-        match item {
-          Some(Ok(b)) => out.extend_from_slice(&b),
-          Some(Err(e)) => panic!("32 KiB EOF compression failed for {enc:?}: {e}"),
-          None => break,
-        }
+          Poll::Ready(None) => Poll::Ready(None),
+          Poll::Pending => {
+            if chunk_taken_s.load(Ordering::Acquire) {
+              waiting_for_eof_s.store(true, Ordering::Release);
+            }
+            Poll::Pending
+          }
+        })),
+      )
+      .await;
+
+      tx.send(Ok(block_32k.clone())).await.unwrap();
+      let mut out = Vec::new();
+      while let Some(chunk) = futures_util::future::poll_fn(|cx| match Pin::new(&mut s).poll_next(cx) {
+        Poll::Ready(Some(item)) => Poll::Ready(Some(item)),
+        Poll::Ready(None) => panic!("stream ended unexpectedly before EOF for {enc:?}"),
+        Poll::Pending if waiting_for_eof.load(Ordering::Acquire) => Poll::Ready(None),
+        Poll::Pending => Poll::Pending,
+      })
+      .await
+      {
+        out.extend_from_slice(&chunk.unwrap());
       }
-      producer.await.unwrap();
+
+      // Occupy the sole blocking thread before sending EOF.
+      let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+      let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+      let blocker = tokio::task::spawn_blocking(move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+      });
+      entered_rx.await.unwrap();
+
+      // Send EOF and verify compress_stream yields Poll::Pending while the blocking pool is occupied.
+      drop(tx);
+      let eof_poll = futures_util::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut s).poll_next(cx))).await;
+      assert!(eof_poll.is_pending(), "EOF flush for 32 KiB {enc:?} must yield Poll::Pending while blocking pool is occupied");
+
+      // Release the blocking thread and verify valid compressed EOF output.
+      release_tx.send(()).unwrap();
+      blocker.await.unwrap();
+      while let Some(item) = s.next().await {
+        out.extend_from_slice(&item.unwrap());
+      }
       assert_eq!(decompress_all(enc, &out), block_32k.as_ref(), "32 KiB EOF roundtrip mismatch for {enc:?}");
-      assert!(eof_pending_polls > 0, "EOF flush for 32 KiB {enc:?} must offload via spawn_blocking");
     }
   });
 }

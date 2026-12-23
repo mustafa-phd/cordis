@@ -1607,6 +1607,43 @@ fn proxy_no_proxy_matching_rules_and_validation() {
   }
 }
 
+#[test]
+fn proxy_no_proxy_normalizes_ipv4_mapped_ipv6_and_cidr_boundaries() {
+  let base = ProxyConfig::all("http://proxy.local:8080");
+
+  // IPv4 exact IP and CIDR rules match IPv4-mapped IPv6 targets (and vice versa).
+  let v4_rules = base.clone().with_no_proxy("127.0.0.1, 10.0.0.0/8, 192.168.1.5:9000");
+  assert!(v4_rules.resolve_for(&Url::parse("http://[::ffff:127.0.0.1]:8080/").unwrap()).unwrap().is_none());
+  assert!(v4_rules.resolve_for(&Url::parse("http://[::ffff:10.1.2.3]/").unwrap()).unwrap().is_none());
+  assert!(v4_rules.resolve_for(&Url::parse("http://[::ffff:11.0.0.1]/").unwrap()).unwrap().is_some());
+  assert!(v4_rules.resolve_for(&Url::parse("http://[::ffff:192.168.1.5]:9000/").unwrap()).unwrap().is_none());
+  assert!(v4_rules.resolve_for(&Url::parse("http://[::ffff:192.168.1.5]:9001/").unwrap()).unwrap().is_some());
+
+  // IPv4-mapped IPv6 rules normalize to IPv4 and match plain IPv4 targets.
+  let mapped_rules = base.clone().with_no_proxy("::ffff:10.0.0.0/104, [::ffff:192.168.1.5]:9000");
+  assert!(mapped_rules.resolve_for(&Url::parse("http://10.42.0.1/").unwrap()).unwrap().is_none());
+  assert!(mapped_rules.resolve_for(&Url::parse("http://[::ffff:10.42.0.1]/").unwrap()).unwrap().is_none());
+  assert!(mapped_rules.resolve_for(&Url::parse("http://11.0.0.1/").unwrap()).unwrap().is_some());
+  assert!(mapped_rules.resolve_for(&Url::parse("http://192.168.1.5:9000/").unwrap()).unwrap().is_none());
+  assert!(mapped_rules.resolve_for(&Url::parse("http://192.168.1.5:9001/").unwrap()).unwrap().is_some());
+
+  // CIDR /0, /32, and /128 boundary checks.
+  let boundaries = base.clone().with_no_proxy("10.0.0.1/32, 2001:db8::1/128");
+  assert!(boundaries.resolve_for(&Url::parse("http://10.0.0.1/").unwrap()).unwrap().is_none());
+  assert!(boundaries.resolve_for(&Url::parse("http://[::ffff:10.0.0.1]/").unwrap()).unwrap().is_none());
+  assert!(boundaries.resolve_for(&Url::parse("http://10.0.0.2/").unwrap()).unwrap().is_some());
+  assert!(boundaries.resolve_for(&Url::parse("http://[2001:db8::1]/").unwrap()).unwrap().is_none());
+  assert!(boundaries.resolve_for(&Url::parse("http://[2001:db8::2]/").unwrap()).unwrap().is_some());
+
+  let all_v4 = base.clone().with_no_proxy("0.0.0.0/0");
+  assert!(all_v4.resolve_for(&Url::parse("http://[::ffff:93.184.216.34]/").unwrap()).unwrap().is_none());
+  assert!(all_v4.resolve_for(&Url::parse("http://[::1]/").unwrap()).unwrap().is_some());
+
+  let all_v6 = base.clone().with_no_proxy("::/0");
+  assert!(all_v6.resolve_for(&Url::parse("http://[::1]/").unwrap()).unwrap().is_none());
+  assert!(all_v6.resolve_for(&Url::parse("http://10.0.0.1/").unwrap()).unwrap().is_some());
+}
+
 #[tokio::test]
 async fn proxy_no_proxy_bypasses_initial_request_and_redirect_hop() {
   let _tls_guard = crate::common::tls_cache_read_guard().await;
