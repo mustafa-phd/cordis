@@ -112,7 +112,13 @@ mod app {
       Ok(CliAction::VerifyLedger(o)) => emit_res("verify-ledger", run_verify_ledger(&o)),
       Ok(CliAction::VerifyWasm(o)) => emit_res("verify-wasm", run_verify_wasm(&o)),
       Ok(CliAction::Wit { version, out_path }) => emit_res("wit", run_wit(&version, out_path.as_deref())),
-      Ok(CliAction::Schema { service, out_path }) => emit_res("schema", run_schema(service.as_deref(), out_path.as_deref())),
+      Ok(CliAction::Schema { service, schema_path, out_path }) => {
+        let res = match schema_path.as_deref() {
+          Some(path) => run_schema_file(path, out_path.as_deref()),
+          None => run_schema(service.as_deref(), out_path.as_deref()),
+        };
+        emit_res("schema", res);
+      }
       Ok(CliAction::Manifest(a)) => emit_res("manifest", run_manifest(&a)),
       Ok(CliAction::Completions(sh)) => print!("{}", generate_completions(sh)),
       Ok(CliAction::Build(o)) => {

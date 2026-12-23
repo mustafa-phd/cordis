@@ -2,6 +2,7 @@
 //! diagnostics (`doctor`), runtime summary (`info`), dependency graphs, and JSON Schema export.
 
 use std::fmt::Write as _;
+use std::sync::OnceLock;
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::env::{EnvError, is_sensitive_key};
@@ -11,7 +12,7 @@ pub use crate::include::lookup_config_key;
 use crate::include::parse_yaml;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::include::{DiffLeaf, collect_diff_leaves, format_yaml_errors, lookup_config_key_with_paths};
-use cordis_spec::ConfigValue;
+use cordis_spec::{ConfigValue, ObjectBuilder, SchemaType};
 use serde::Serialize;
 
 use crate::cli::GraphFormat;
@@ -317,133 +318,229 @@ pub fn format_info(r: &InfoReport) -> String {
   )
 }
 
-pub fn export_config_json_schema(service: Option<&str>) -> Result<String, String> {
-  use serde_json::{Map, Value, json};
-  const DRAFT: &str = "https://json-schema.org/draft/2020-12/schema";
-  let str_or_arr = json!({ "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] });
-  let u0 = json!({ "type": "integer", "minimum": 0 });
-  let p = |ty: &str, desc: &str| if desc.is_empty() { json!({ "type": ty }) } else { json!({ "type": ty, "description": desc }) };
-  let doc = |title: &str, desc: &str, props: Map<String, Value>| json!({ "$schema": DRAFT, "title": title, "description": desc, "type": "object", "properties": props });
-  let build_props = |items: &[(&str, Value)]| items.iter().map(|(k, v)| ((*k).to_owned(), v.clone())).collect::<Map<_, _>>();
-  let extend_const = |m: &mut Map<String, Value>, keys: &[&str], val: &Value| {
-    for k in keys {
-      m.insert((*k).to_owned(), val.clone());
+fn schema_str() -> SchemaType {
+  SchemaType::String { min_len: None, max_len: None, one_of: None }
+}
+
+fn schema_enum(vals: &[&str]) -> SchemaType {
+  SchemaType::String { min_len: None, max_len: None, one_of: Some(vals.iter().map(|&v| v.to_owned()).collect()) }
+}
+
+fn schema_str_arr() -> SchemaType {
+  SchemaType::Array { items: Box::new(schema_str()), max_items: None }
+}
+
+fn schema_any_obj() -> SchemaType {
+  SchemaType::object().lenient().build()
+}
+
+fn schema_u0() -> SchemaType {
+  SchemaType::Integer { min: Some(0), max: None }
+}
+
+fn schema_u1() -> SchemaType {
+  SchemaType::Integer { min: Some(1), max: None }
+}
+
+fn add_fields(mut b: ObjectBuilder, keys: &[&str], ty: impl Fn() -> SchemaType) -> ObjectBuilder {
+  for &k in keys {
+    b = b.field(k, ty(), false);
+  }
+  b
+}
+
+fn cordis_yml_schema() -> &'static SchemaType {
+  static SCHEMA: OnceLock<SchemaType> = OnceLock::new();
+  SCHEMA.get_or_init(|| {
+    let str_or_arr = || SchemaType::Union { variants: vec![schema_str(), schema_str_arr()] };
+    let plugin_spec = SchemaType::object()
+      .lenient()
+      .field("id", schema_str(), false)
+      .with_description("Unique plugin instance identifier")
+      .field("name", schema_str(), true)
+      .with_description("Built-in @cordisjs/* service name or .wasm plugin path")
+      .field("disabled", SchemaType::Boolean, false)
+      .with_description("Disable this plugin entry")
+      .field("config", schema_any_obj(), false)
+      .with_description("Plugin or service configuration object")
+      .field("inject", SchemaType::Union { variants: vec![schema_str(), schema_str_arr(), schema_any_obj()] }, false)
+      .with_description("Host services injected into the plugin")
+      .field("profile", schema_enum(&["minimal", "standard", "polyglot"]), false)
+      .field("fs_root", schema_str(), false)
+      .with_description("Confined filesystem root for WASM plugin")
+      .field("limits", schema_any_obj(), false)
+      .with_description("WASM resource limit overrides")
+      .field("wasi", schema_any_obj(), false)
+      .with_description("WASI capability policy")
+      .build();
+    let plugin_build = add_fields(
+      SchemaType::object()
+        .lenient()
+        .field("id", schema_str(), false)
+        .field("source", schema_str(), true)
+        .with_description("Plugin source directory")
+        .field("toolchain", schema_enum(&["auto", "rust", "c", "cpp", "go", "python", "javascript", "typescript"]), false)
+        .field("world", schema_enum(crate::config::SUPPORTED_WIT_WORLDS), false)
+        .field("sign_key", schema_str(), false)
+        .with_description("ML-DSA-65 signing secret key path")
+        .field("output", schema_str(), true)
+        .with_description("Output .wasm artifact path")
+        .field("artifact", schema_str(), false)
+        .with_description("Intermediate built .wasm artifact path"),
+      &["watch", "watch_ignore", "ignore_dirs", "watch_extensions", "build"],
+      str_or_arr,
+    )
+    .build();
+    let arr_of = |t: SchemaType| SchemaType::Array { items: Box::new(t), max_items: None };
+    SchemaType::object()
+      .lenient()
+      .field("plugins", arr_of(plugin_spec.clone()), false)
+      .with_description("Plugin and service declarations")
+      .field("wasm_plugins", arr_of(plugin_spec), false)
+      .with_description("WASM plugin declarations")
+      .field("builds", arr_of(plugin_build.clone()), false)
+      .with_description("WASM plugin build targets")
+      .field("plugin_builds", arr_of(plugin_build), false)
+      .with_description("WASM plugin build targets")
+      .build()
+  })
+}
+
+fn server_config_schema() -> &'static SchemaType {
+  static SCHEMA: OnceLock<SchemaType> = OnceLock::new();
+  SCHEMA.get_or_init(|| {
+    let port = || SchemaType::Integer { min: Some(0), max: Some(65535) };
+    add_fields(
+      SchemaType::object()
+        .lenient()
+        .field_with_default("host", schema_str(), ConfigValue::String("127.0.0.1".into()))
+        .with_description("Bind host address")
+        .field("port", port(), false)
+        .with_description("Bind TCP port")
+        .field("max_port", port(), false)
+        .with_description("Upper port bound for fallback")
+        .field("public_url", schema_str(), false)
+        .with_description("Externally visible base URL")
+        .field("body_limit", schema_u0(), false)
+        .with_description("Maximum request body size in bytes")
+        .field("force_close_connections", SchemaType::Boolean, false)
+        .with_description("Force-close connections on shutdown")
+        .field("return_503_on_closing", SchemaType::Boolean, false)
+        .with_description("Return HTTP 503 while shutting down")
+        .field("workers", schema_u1(), false)
+        .with_description("HTTP worker thread count")
+        .field("compression", schema_any_obj(), false)
+        .with_description("Response compression settings")
+        .field("request_id_header", schema_str(), false)
+        .field("security_headers", schema_any_obj(), false)
+        .with_description("HTTP security response header policy")
+        .field("health", schema_any_obj(), false)
+        .with_description("Liveness and readiness probe configuration")
+        .field("error_format", schema_enum(&["json", "text", "html"]), false)
+        .field("tls", schema_any_obj(), false)
+        .with_description("TLS certificate and key configuration"),
+      &["close_timeout_ms", "max_payload", "heartbeat_interval_ms", "heartbeat_timeout_ms", "keep_alive_ms", "client_request_timeout_ms", "request_timeout_ms", "max_connections", "max_header_bytes"],
+      schema_u0,
+    )
+    .build()
+  })
+}
+
+fn http_config_schema() -> &'static SchemaType {
+  static SCHEMA: OnceLock<SchemaType> = OnceLock::new();
+  SCHEMA.get_or_init(|| {
+    add_fields(
+      SchemaType::object()
+        .lenient()
+        .field("base_url", schema_str(), false)
+        .with_description("Default base URL for outbound requests")
+        .field("headers", SchemaType::Map { values: Box::new(schema_str()) }, false)
+        .with_description("Default request headers")
+        .field("timeout", schema_u0(), false)
+        .with_description("Total request timeout in milliseconds")
+        .field("connect_timeout", schema_u0(), false)
+        .with_description("TCP connect timeout in milliseconds")
+        .field("redirect", schema_enum(&["follow", "error", "manual"]), false)
+        .field("auto_decompress", SchemaType::Boolean, false)
+        .field("max_decompression_ratio", schema_u1(), false)
+        .field("keep_alive", SchemaType::Boolean, false)
+        .field("proxy_agent", schema_str(), false)
+        .field("no_proxy", schema_str_arr(), false)
+        .field("retry", schema_any_obj(), false)
+        .with_description("Retry policy configuration")
+        .field("tls", schema_any_obj(), false)
+        .with_description("Outbound TLS configuration")
+        .field("block_private_ips", SchemaType::Boolean, false)
+        .with_description("SSRF protection blocking private IP ranges")
+        .field("allow_loopback", SchemaType::Boolean, false)
+        .with_description("Permit requests to loopback addresses"),
+      &["headers_timeout", "body_timeout", "max_redirects", "max_body_bytes", "max_sse_event_bytes"],
+      schema_u0,
+    )
+    .build()
+  })
+}
+
+fn env_config_schema() -> &'static SchemaType {
+  static SCHEMA: OnceLock<SchemaType> = OnceLock::new();
+  SCHEMA.get_or_init(|| {
+    SchemaType::object()
+      .lenient()
+      .field("mode", schema_str(), false)
+      .with_description("Environment mode name (e.g. development, production)")
+      .field("env_dir", schema_str(), false)
+      .with_description("Directory containing .env files")
+      .field("env_file_path", schema_str_arr(), false)
+      .with_description("Explicit .env file paths")
+      .field("env_prefix", schema_str_arr(), false)
+      .with_description("Allowed environment variable prefixes")
+      .build()
+  })
+}
+
+fn template_config_schema() -> &'static SchemaType {
+  static SCHEMA: OnceLock<SchemaType> = OnceLock::new();
+  SCHEMA.get_or_init(|| {
+    let mut b = SchemaType::object().lenient();
+    for (k, d) in [
+      ("max_fuel", "Maximum VM execution fuel per render"),
+      ("max_depth", "Maximum template nesting/call depth"),
+      ("max_loop_iterations", "Maximum loop iterations per render"),
+      ("max_allocations", "Maximum heap allocations per render"),
+      ("max_artifacts", "Maximum compiled templates retained in cache"),
+    ] {
+      b = b.field(k, schema_u1(), false).with_description(d);
     }
-  };
-  let schema = match service {
-    None => {
-      let arr_ref = |desc: &str, r: &str| json!({ "type": "array", "description": desc, "items": { "$ref": r } });
-      let mut build_cfg = build_props(&[
-        ("id", p("string", "")),
-        ("source", p("string", "Plugin source directory")),
-        ("toolchain", json!({ "type": "string", "enum": ["auto", "rust", "c", "cpp", "go", "python", "javascript", "typescript"] })),
-        ("world", json!({ "type": "string", "enum": crate::config::SUPPORTED_WIT_WORLDS })),
-        ("sign_key", p("string", "ML-DSA-65 signing secret key path")),
-        ("output", p("string", "Output .wasm artifact path")),
-        ("artifact", p("string", "Intermediate built .wasm artifact path")),
-      ]);
-      extend_const(&mut build_cfg, &["watch", "watch_ignore", "ignore_dirs", "watch_extensions", "build"], &str_or_arr);
-      json!({
-        "$schema": DRAFT, "title": "cordis.yml", "description": "Cordis application configuration schema", "type": "object",
-        "properties": build_props(&[
-          ("plugins", arr_ref("Plugin and service declarations", "#/$defs/PluginSpec")),
-          ("wasm_plugins", arr_ref("WASM plugin declarations", "#/$defs/PluginSpec")),
-          ("builds", arr_ref("WASM plugin build targets", "#/$defs/PluginBuildConfig")),
-          ("plugin_builds", arr_ref("WASM plugin build targets", "#/$defs/PluginBuildConfig")),
-        ]),
-        "$defs": {
-          "PluginSpec": {
-            "type": "object", "required": ["name"],
-            "properties": build_props(&[
-              ("id", p("string", "Unique plugin instance identifier")),
-              ("name", p("string", "Built-in @cordisjs/* service name or .wasm plugin path")),
-              ("disabled", p("boolean", "Disable this plugin entry")),
-              ("config", p("object", "Plugin or service configuration object")),
-              ("inject", json!({ "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }, { "type": "object" }], "description": "Host services injected into the plugin" })),
-              ("profile", json!({ "type": "string", "enum": ["minimal", "standard", "polyglot"] })),
-              ("fs_root", p("string", "Confined filesystem root for WASM plugin")),
-              ("limits", p("object", "WASM resource limit overrides")),
-              ("wasi", p("object", "WASI capability policy")),
-            ])
-          },
-          "PluginBuildConfig": { "type": "object", "required": ["source", "output"], "properties": build_cfg }
-        }
-      })
-    }
-    Some("@cordisjs/server" | "server") => {
-      let mut props = build_props(&[
-        ("host", json!({ "type": "string", "description": "Bind host address", "default": "127.0.0.1" })),
-        ("port", json!({ "type": "integer", "description": "Bind TCP port", "minimum": 0, "maximum": 65535 })),
-        ("max_port", json!({ "type": "integer", "description": "Upper port bound for fallback", "minimum": 0, "maximum": 65535 })),
-        ("public_url", p("string", "Externally visible base URL")),
-        ("body_limit", json!({ "type": "integer", "description": "Maximum request body size in bytes", "minimum": 0 })),
-        ("force_close_connections", p("boolean", "Force-close connections on shutdown")),
-        ("return_503_on_closing", p("boolean", "Return HTTP 503 while shutting down")),
-        ("workers", json!({ "type": "integer", "description": "HTTP worker thread count", "minimum": 1 })),
-        ("compression", p("object", "Response compression settings")),
-        ("request_id_header", p("string", "")),
-        ("security_headers", p("object", "HTTP security response header policy")),
-        ("health", p("object", "Liveness and readiness probe configuration")),
-        ("error_format", json!({ "type": "string", "enum": ["json", "text", "html"] })),
-        ("tls", p("object", "TLS certificate and key configuration")),
-      ]);
-      extend_const(
-        &mut props,
-        &[
-          "close_timeout_ms", "max_payload", "heartbeat_interval_ms", "heartbeat_timeout_ms", "keep_alive_ms", "client_request_timeout_ms", "request_timeout_ms", "max_connections", "max_header_bytes",
-        ],
-        &u0,
-      );
-      doc("@cordisjs/server", "Cordis HTTP server service configuration", props)
-    }
-    Some("@cordisjs/http" | "http") => {
-      let mut props = build_props(&[
-        ("base_url", p("string", "Default base URL for outbound requests")),
-        ("headers", json!({ "type": "object", "description": "Default request headers", "additionalProperties": { "type": "string" } })),
-        ("timeout", json!({ "type": "integer", "description": "Total request timeout in milliseconds", "minimum": 0 })),
-        ("connect_timeout", json!({ "type": "integer", "description": "TCP connect timeout in milliseconds", "minimum": 0 })),
-        ("redirect", json!({ "type": "string", "enum": ["follow", "error", "manual"] })),
-        ("auto_decompress", p("boolean", "")),
-        ("max_decompression_ratio", json!({ "type": "integer", "minimum": 1 })),
-        ("keep_alive", p("boolean", "")),
-        ("proxy_agent", p("string", "")),
-        ("no_proxy", json!({ "type": "array", "items": { "type": "string" } })),
-        ("retry", p("object", "Retry policy configuration")),
-        ("tls", p("object", "Outbound TLS configuration")),
-        ("block_private_ips", p("boolean", "SSRF protection blocking private IP ranges")),
-        ("allow_loopback", p("boolean", "Permit requests to loopback addresses")),
-      ]);
-      extend_const(&mut props, &["headers_timeout", "body_timeout", "max_redirects", "max_body_bytes", "max_sse_event_bytes"], &u0);
-      doc("@cordisjs/http", "Cordis HTTP client service configuration", props)
-    }
-    Some("@cordisjs/env" | "env") => doc(
-      "@cordisjs/env",
-      "Cordis environment service configuration",
-      build_props(&[
-        ("mode", p("string", "Environment mode name (e.g. development, production)")),
-        ("env_dir", p("string", "Directory containing .env files")),
-        ("env_file_path", json!({ "type": "array", "description": "Explicit .env file paths", "items": { "type": "string" } })),
-        ("env_prefix", json!({ "type": "array", "description": "Allowed environment variable prefixes", "items": { "type": "string" } })),
-      ]),
-    ),
-    Some("@cordisjs/template" | "template") => {
-      let props = [
-        ("max_fuel", "Maximum VM execution fuel per render"),
-        ("max_depth", "Maximum template nesting/call depth"),
-        ("max_loop_iterations", "Maximum loop iterations per render"),
-        ("max_allocations", "Maximum heap allocations per render"),
-        ("max_artifacts", "Maximum compiled templates retained in cache"),
-      ]
-      .into_iter()
-      .map(|(k, d)| (k.to_owned(), json!({ "type": "integer", "description": d, "minimum": 1 })))
-      .collect();
-      doc("@cordisjs/template", "Cordis template service configuration", props)
-    }
-    Some(s) => return Err(format!("unknown service `{s}` for schema export")),
-  };
-  let mut out = serde_json::to_string_pretty(&schema).map_err(|e| e.to_string())?;
+    b.build()
+  })
+}
+
+/// Resolves the runtime [`SchemaType`], title, and description for `cordis.yml`,
+/// built-in services, or the declarative WASM plugin manifest (`wasm-manifest`).
+pub fn builtin_config_schema(service: Option<&str>) -> Result<(&'static SchemaType, &'static str, &'static str), String> {
+  match service {
+    None => Ok((cordis_yml_schema(), "cordis.yml", "Cordis application configuration schema")),
+    Some("@cordisjs/server" | "server") => Ok((server_config_schema(), "@cordisjs/server", "Cordis HTTP server service configuration")),
+    Some("@cordisjs/http" | "http") => Ok((http_config_schema(), "@cordisjs/http", "Cordis HTTP client service configuration")),
+    Some("@cordisjs/env" | "env") => Ok((env_config_schema(), "@cordisjs/env", "Cordis environment service configuration")),
+    Some("@cordisjs/template" | "template") => Ok((template_config_schema(), "@cordisjs/template", "Cordis template service configuration")),
+    Some("wasm-manifest" | "manifest") => Ok((crate::include::decl_wasm_manifest_schema(), "wasm-manifest", "Declarative WASM plugin manifest configuration")),
+    Some(s) => Err(format!("unknown service `{s}` for schema export")),
+  }
+}
+
+/// Serializes any [`SchemaType`] (including custom plugin schemas) as a
+/// pretty-printed JSON Schema Draft 2020-12 document.
+pub fn export_schema_type_json_schema(schema: &SchemaType, title: Option<&str>, description: Option<&str>) -> Result<String, String> {
+  let doc = schema.to_json_schema(title, description);
+  let mut out = serde_json::to_string_pretty(&ConfigValueJson::Val(&doc)).map_err(|e| e.to_string())?;
   out.push('\n');
   Ok(out)
+}
+
+pub fn export_config_json_schema(service: Option<&str>) -> Result<String, String> {
+  let (schema, title, description) = builtin_config_schema(service)?;
+  export_schema_type_json_schema(schema, Some(title), Some(description))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -945,12 +1042,13 @@ pub mod integrity {
     use super::resolve_wit_contract;
     use crate::cli::{KeygenOptions, ManifestAction, SignLedgerOptions, SignWasmOptions, VerifyLedgerOptions, VerifyWasmOptions};
     use crate::config::{find_wasm_sidecar_manifest, load_wasm_manifest_file, validate_secret_key_permissions};
-    use crate::diagnostics::export_config_json_schema;
     pub use crate::diagnostics::load_trust_store_from_paths;
+    use crate::diagnostics::{export_config_json_schema, export_schema_type_json_schema};
     use crate::env::io::{
-      MAX_KEY_FILE_BYTES, MAX_LEDGER_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_WASM_FILE_BYTES, ensure_parent, read_bounded_bytes, read_bounded_bytes_async, write_file_atomic,
+      MAX_CONFIG_FILE_BYTES, MAX_KEY_FILE_BYTES, MAX_LEDGER_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_WASM_FILE_BYTES, ensure_parent, read_bounded_bytes, read_bounded_bytes_async, write_file_atomic,
       write_file_atomic_with_mode,
     };
+    use cordis_spec::SchemaType;
 
     const SECRET_KEY_FILE_VERSION: u16 = 1;
 
@@ -1185,13 +1283,28 @@ pub mod integrity {
       Ok(format!("Wrote cordis:plugin@{v} WIT contract to {p} ({} bytes)", content.len()))
     }
 
-    pub fn run_schema(service: Option<&str>, out_path: Option<&str>) -> Result<String, String> {
-      let schema = export_config_json_schema(service)?;
+    fn emit_schema_output(schema: String, out_path: Option<&str>) -> Result<String, String> {
       let Some(p) = out_path else {
         return Ok(schema);
       };
       write_out(Path::new(p), schema.as_bytes(), "schema")?;
       Ok(format!("Wrote JSON Schema to {p} ({} bytes)", schema.len()))
+    }
+
+    pub fn run_schema(service: Option<&str>, out_path: Option<&str>) -> Result<String, String> {
+      emit_schema_output(export_config_json_schema(service)?, out_path)
+    }
+
+    pub fn run_schema_for_type(schema: &SchemaType, title: Option<&str>, description: Option<&str>, out_path: Option<&str>) -> Result<String, String> {
+      emit_schema_output(export_schema_type_json_schema(schema, title, description)?, out_path)
+    }
+
+    pub fn run_schema_file(schema_path: &str, out_path: Option<&str>) -> Result<String, String> {
+      let path = Path::new(schema_path);
+      let bytes = read_bounded_bytes(path, MAX_CONFIG_FILE_BYTES).map_err(|e| format!("read schema {schema_path}: {e}"))?;
+      let schema: SchemaType = serde_json::from_slice(&bytes).map_err(|e| format!("invalid SchemaType JSON {schema_path}: {e}"))?;
+      let title = path.file_stem().and_then(|s| s.to_str());
+      run_schema_for_type(&schema, title, None, out_path)
     }
 
     pub fn default_manifest_output_path(input: &Path) -> PathBuf {

@@ -74,11 +74,13 @@ pub use include::{lower_config_value_to_entries, parse_decl_wasm_manifest, resol
 #[cfg(feature = "integrity")]
 pub use diagnostics::integrity::DEFAULT_WIT_VERSION;
 #[cfg(all(feature = "integrity", not(target_arch = "wasm32")))]
-pub use diagnostics::integrity::{load_secret_key, load_secret_key_async, run_keygen, run_manifest, run_schema, run_sign_ledger, run_sign_wasm, run_verify_ledger, run_verify_wasm, run_wit};
+pub use diagnostics::integrity::{
+  load_secret_key, load_secret_key_async, run_keygen, run_manifest, run_schema, run_schema_file, run_schema_for_type, run_sign_ledger, run_sign_wasm, run_verify_ledger, run_verify_wasm, run_wit,
+};
 #[cfg(feature = "runtime")]
 pub use diagnostics::{
-  CheckStatus, ConfigOutput, DependencyGraphSnapshot, DoctorReport, REDACTED_VALUE, check_yaml_content, dump_json, dump_json_array, export_config_json_schema, format_check_report,
-  format_dependency_graph, format_doctor_report, format_info,
+  CheckStatus, ConfigOutput, DependencyGraphSnapshot, DoctorReport, REDACTED_VALUE, builtin_config_schema, check_yaml_content, dump_json, dump_json_array, export_config_json_schema,
+  export_schema_type_json_schema, format_check_report, format_dependency_graph, format_doctor_report, format_info,
 };
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use diagnostics::{
