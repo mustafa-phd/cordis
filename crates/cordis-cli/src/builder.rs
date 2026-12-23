@@ -19,7 +19,7 @@ use crate::cli::{BuildOptions, DevOptions};
 pub use crate::config::BuildRunOptions;
 use crate::config::{
     DEFAULT_WIT_WORLD, PluginBuildConfig, PluginPolicyError, PluginToolchain, SignalKind,
-    extract_plugin_builds, validate_wit_world,
+    extract_plugin_builds, validate_secret_key_permissions, validate_wit_world,
 };
 use crate::env_loader::is_dangerous_env_key;
 #[cfg(feature = "hmr")]
@@ -795,7 +795,10 @@ pub async fn build_single_plugin_with_signing(
         }
     };
     let sk = match (&spec.sign_key_path, cli_key) {
-        (Some(p), _) => Some(Arc::new(load_secret_key(p).map_err(bmsg)?)),
+        (Some(p), _) => {
+            validate_secret_key_permissions(p).map_err(bmsg)?;
+            Some(Arc::new(load_secret_key(p).map_err(bmsg)?))
+        }
         (None, k) => k,
     };
     let signed = if let Some(key) = sk {
@@ -864,7 +867,11 @@ fn prepare_builds(
     let key = opts
         .sign_key
         .as_deref()
-        .map(|k| load_secret_key(Path::new(k)).map(Arc::new))
+        .map(|k| {
+            let p = Path::new(k);
+            validate_secret_key_permissions(p)?;
+            load_secret_key(p).map(Arc::new)
+        })
         .transpose()
         .map_err(bmsg)?;
     Ok((specs, key))

@@ -551,6 +551,7 @@ async fn native_runtime_watch_confines_env_watchers_to_config_dir() {
         mode: None,
         env_files,
         no_env: false,
+        ..EnvLoadOptions::default()
     };
 
     let svc = build_logger(&cfg).unwrap();

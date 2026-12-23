@@ -64,6 +64,7 @@ fn p1_cli_env_loads_absolute_and_symlinked_env_files_and_tracks_watch_paths() {
         mode: Some("production".into()),
         env_files: vec![mount_path.to_string_lossy().into_owned()],
         no_env: false,
+        ..EnvLoadOptions::default()
     };
     let res =
         load_cli_env_for_config_with_process_env(cfg.to_str().unwrap(), &opts, &BTreeMap::new())
@@ -79,6 +80,7 @@ fn p1_cli_env_loads_absolute_and_symlinked_env_files_and_tracks_watch_paths() {
         mode: None,
         env_files: vec![secret_dir.path().to_string_lossy().into_owned()],
         no_env: false,
+        ..EnvLoadOptions::default()
     };
     assert!(
         load_cli_env_for_config_with_process_env(
@@ -93,6 +95,7 @@ fn p1_cli_env_loads_absolute_and_symlinked_env_files_and_tracks_watch_paths() {
         mode: None,
         env_files: vec!["bad\0.env".into()],
         no_env: false,
+        ..EnvLoadOptions::default()
     };
     assert!(
         load_cli_env_for_config_with_process_env(
@@ -109,6 +112,7 @@ fn p1_cli_env_loads_absolute_and_symlinked_env_files_and_tracks_watch_paths() {
         mode: None,
         env_files: vec![big_file.to_string_lossy().into_owned()],
         no_env: false,
+        ..EnvLoadOptions::default()
     };
     assert!(
         load_cli_env_for_config_with_process_env(

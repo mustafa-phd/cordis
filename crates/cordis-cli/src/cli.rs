@@ -134,6 +134,9 @@ const H: OptSpec = opt!(b "help", Some('h'), "Show help");
 const MD: OptSpec = opt!(v "mode", Some('m'), "mode", "Environment mode");
 const EF: OptSpec = opt!(m "env-file", None, "path", "Explicit .env file path");
 const NE: OptSpec = opt!(b "no-env", None, "Disable automatic .env loading");
+const EP: OptSpec = opt!(v "env-prefix", None, "prefix", "Prefixed env override namespace");
+const NEP: OptSpec = opt!(b "no-env-prefix", None, "Disable prefixed env overrides");
+const CF: OptSpec = opt!(m "config", None, "key=val", "Override config key via dot-path");
 const LL: OptSpec = opt!(v "log-level", None, "level", "Log level");
 const LF: OptSpec = opt!(v "log-format", None, "fmt", "Log format (pretty, json)");
 const WP: OptSpec = opt!(v "wasm-profile", None, "prof", "WASM profile");
@@ -173,13 +176,13 @@ pub const CMD_SPECS: &[CmdSpec] = cmd_table! {
     "help" ["h"] "cordis help [command]" => "Display command help" : [H];
     "init" [] "cordis init [dir] [options]" => "Initialize a Cordis project" : [SCAF_O[0], SCAF_O[1], SCAF_O[2], SCAF_O[3], SCAF_O[4], SCAF_O[5], H];
     "new" ["create"] "cordis new [name] [options]" => "Create a new Cordis project" : [SCAF_O[0], SCAF_O[1], SCAF_O[2], SCAF_O[3], SCAF_O[4], SCAF_O[5], H];
-    "run" ["start"] "cordis run [config] [options]" => "Start a Cordis application" : [opt!(b "daemon", None, "Enable daemon supervision"), opt!(b "watch", Some('w'), "Watch for hot reload"), opt!(b "in-process", None, "Run in-process"), opt!(v "log-file", None, "path", "Log file path"), opt!(v "log-rotate", None, "spec", "Log rotation policy"), opt!(v "log-max-files", None, "n", "Max rotated log files"), MD, EF, NE, LL, LF, WP, WS, WM, WI, EA, TK, UW, LH, H];
-    "dev" [] "cordis dev [config] [options]" => "Build, watch, and run in dev mode" : [opt!(v "debounce", None, "ms", "Watch debounce window"), opt!(v "hmr-port", None, "port", "Dev HMR port"), opt!(b "no-hmr", None, "Disable HMR server"), TG, WD, RL, JB, SK, MD, EF, NE, LL, LF, WP, WS, WM, WI, EA, TK, UW, LH, H];
+    "run" ["start"] "cordis run [config] [options]" => "Start a Cordis application" : [opt!(b "daemon", None, "Enable daemon supervision"), opt!(b "watch", Some('w'), "Watch for hot reload"), opt!(b "in-process", None, "Run in-process"), opt!(v "log-file", None, "path", "Log file path"), opt!(v "log-rotate", None, "spec", "Log rotation policy"), opt!(v "log-max-files", None, "n", "Max rotated log files"), MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, TK, UW, LH, H];
+    "dev" [] "cordis dev [config] [options]" => "Build, watch, and run in dev mode" : [opt!(v "debounce", None, "ms", "Watch debounce window"), opt!(v "hmr-port", None, "port", "Dev HMR port"), opt!(b "no-hmr", None, "Disable HMR server"), TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, TK, UW, LH, H];
     "build" [] "cordis build [config] [options]" => "Build configured WASM plugins" : [TG, WD, RL, JB, SK, MD, EF, NE, H];
-    "info" [] "cordis info [config] [options]" => "Show runtime and config summary" : [LL, MD, EF, NE, JS, GR, H];
-    "check" ["validate"] "cordis check [config] [options]" => "Validate config & policies" : [WS, MD, EF, NE, JS, GR, H];
-    "config" [] "cordis config [config] [options]" => "Inspect resolved configuration" : [opt!(v "format", None, "fmt", "Output format (yaml, json, postcard)"), opt!(v "key", None, "path", "Inspect dot-separated key"), opt!(b "origins", None, "Show key origins"), opt!(v "diff", None, "mode", "Diff against mode"), opt!(b "reveal", None, "Reveal redacted secrets"), MD, EF, NE, H];
-    "doctor" [] "cordis doctor [config] [options]" => "Run env & integrity diagnostics" : [WS, TK, UW, MD, EF, NE, JS, H];
+    "info" [] "cordis info [config] [options]" => "Show runtime and config summary" : [LL, MD, EF, NE, CF, JS, GR, H];
+    "check" ["validate"] "cordis check [config] [options]" => "Validate config & policies" : [WS, MD, EF, NE, CF, JS, GR, H];
+    "config" [] "cordis config [config] [options]" => "Inspect resolved configuration" : [opt!(v "format", None, "fmt", "Output format (yaml, json, postcard)"), opt!(v "key", None, "path", "Inspect dot-separated key"), opt!(b "origins", None, "Show key origins"), opt!(v "diff", None, "mode", "Diff against mode"), opt!(b "reveal", None, "Reveal redacted secrets"), MD, EF, NE, EP, NEP, CF, H];
+    "doctor" [] "cordis doctor [config] [options]" => "Run env & integrity diagnostics" : [WS, TK, UW, MD, EF, NE, EP, NEP, CF, JS, H];
     "keygen" [] "cordis keygen [options]" => "Generate ML-DSA-65 signing keypair" : [opt!(v "out-secret", Some('s'), "path", "Secret key output"), opt!(v "out-public", Some('p'), "path", "Public key output"), opt!(b "force", Some('f'), "Overwrite existing keys"), H];
     "sign-wasm" [] "cordis sign-wasm <wasm> --key <sk>" => "Sign a WASM component" : [KEY, OUT, opt!(v "plugin-name", None, "name", "Plugin name override"), H];
     "sign-ledger" [] "cordis sign-ledger <ledger> --key <sk>" => "Sign an integrity ledger" : [KEY, OUT, H];
@@ -437,9 +440,10 @@ pub fn generate_completions(shell: Shell) -> String {
 mod runtime_actions {
     use super::*;
     use crate::config::{
-        BuildRunOptions, DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_DEV_HMR_PORT, DEFAULT_PUBLIC_KEY_PATH,
-        DEFAULT_SECRET_KEY_PATH, DEFAULT_WASM_BUILD_TARGET, EnvLoadOptions, WorkerConfig,
-        validate_log_rotate_spec, validate_wasm_plugin_path, validate_wit_world,
+        BuildRunOptions, DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_DEV_HMR_PORT, DEFAULT_ENV_PREFIX,
+        DEFAULT_PUBLIC_KEY_PATH, DEFAULT_SECRET_KEY_PATH, DEFAULT_WASM_BUILD_TARGET,
+        EnvLoadOptions, WorkerConfig, validate_log_rotate_spec, validate_wasm_plugin_path,
+        validate_wit_world,
     };
     use crate::integrity::{DEFAULT_WIT_VERSION, resolve_wit_contract};
     use cordis_logger::OutputFormat;
@@ -456,7 +460,35 @@ mod runtime_actions {
             fn list(&self, k: &str) -> Vec<String> { self.vals.get(k).cloned().unwrap_or_default() }
             fn pos0(&self, def: &str) -> String { self.pos.first().cloned().unwrap_or_else(|| def.into()) }
             fn req(&self, c: &str, i: usize, m: &str) -> Result<String, CliError> { self.pos.get(i).cloned().ok_or_else(|| syn(c, m)) }
-            fn env(&self) -> EnvLoadOptions { EnvLoadOptions { mode: self.sopt("mode"), env_files: self.list("env-file"), no_env: self.fl("no-env") } }
+            fn env(&self, c: &str) -> Result<EnvLoadOptions, CliError> {
+                let no_prefix = self.fl("no-env-prefix");
+                let raw_prefix = self.opt("env-prefix").map(str::trim);
+                if no_prefix && raw_prefix.is_some_and(|s| !s.is_empty()) {
+                    return Err(syn(c, "cannot use `--env-prefix` and `--no-env-prefix` together"));
+                }
+                let env_prefix = if no_prefix {
+                    None
+                } else if let Some(p) = raw_prefix {
+                    (!p.is_empty()).then(|| p.to_owned())
+                } else {
+                    Some(DEFAULT_ENV_PREFIX.to_owned())
+                };
+                Ok(EnvLoadOptions { mode: self.sopt("mode"), env_files: self.list("env-file"), no_env: self.fl("no-env"), env_prefix })
+            }
+            fn config_overrides(&self, c: &str) -> Result<Vec<(String, String)>, CliError> {
+                let mut out = Vec::new();
+                for raw in self.list("config") {
+                    let Some((k, v)) = raw.split_once('=') else {
+                        return Err(syn(c, format!("invalid `--config` override `{raw}`: expected `KEY=VALUE`")));
+                    };
+                    let key = k.trim();
+                    if key.is_empty() {
+                        return Err(syn(c, format!("invalid `--config` override `{raw}`: key cannot be empty")));
+                    }
+                    out.push((key.to_owned(), v.to_owned()));
+                }
+                Ok(out)
+            }
             fn build_opts(&self, c: &str) -> Result<BuildRunOptions, CliError> {
                 let world = self.opt("world").map(|w| validate_wit_world(w).map(str::to_string).map_err(|e| syn(c, e))).transpose()?;
                 let jobs = self.opt("jobs").map(|j| posint(c, "jobs", j)).transpose()?;
@@ -581,10 +613,10 @@ mod runtime_actions {
         #[derive(Debug, Clone, PartialEq)] pub struct RunOptions { pub config: WorkerConfig, pub in_process: bool, pub env: EnvLoadOptions }
         #[derive(Debug, Clone, PartialEq)] pub struct DevOptions { pub config: WorkerConfig, pub build: BuildRunOptions, pub debounce_ms: u64, pub hmr_port: u16, pub no_hmr: bool, pub env: EnvLoadOptions }
         #[derive(Debug, Clone, PartialEq, Eq)] pub struct BuildOptions { pub path: String, pub build: BuildRunOptions, pub env: EnvLoadOptions }
-        #[derive(Debug, Clone, PartialEq, Eq)] pub struct InfoOptions { pub config_path: String, pub log_level: Option<String>, pub env: EnvLoadOptions, pub json: bool, pub graph: Option<GraphFormat> }
-        #[derive(Debug, Clone, PartialEq, Eq)] pub struct CheckOptions { pub path: String, pub extra_plugins: Vec<String>, pub env: EnvLoadOptions, pub json: bool, pub graph: Option<GraphFormat> }
-        #[derive(Debug, Clone, PartialEq, Eq)] pub struct ConfigOptions { pub path: String, pub env: EnvLoadOptions, pub format: ConfigFormat, pub key: Option<String>, pub origins: bool, pub diff: Option<String>, pub reveal: bool }
-        #[derive(Debug, Clone, PartialEq, Eq)] pub struct DoctorOptions { pub path: String, pub extra_plugins: Vec<String>, pub trust_keys: Vec<String>, pub allow_unsigned_wasm: bool, pub env: EnvLoadOptions, pub json: bool }
+        #[derive(Debug, Clone, PartialEq, Eq)] pub struct InfoOptions { pub config_path: String, pub log_level: Option<String>, pub env: EnvLoadOptions, pub config_overrides: Vec<(String, String)>, pub json: bool, pub graph: Option<GraphFormat> }
+        #[derive(Debug, Clone, PartialEq, Eq)] pub struct CheckOptions { pub path: String, pub extra_plugins: Vec<String>, pub env: EnvLoadOptions, pub config_overrides: Vec<(String, String)>, pub json: bool, pub graph: Option<GraphFormat> }
+        #[derive(Debug, Clone, PartialEq, Eq)] pub struct ConfigOptions { pub path: String, pub env: EnvLoadOptions, pub config_overrides: Vec<(String, String)>, pub format: ConfigFormat, pub key: Option<String>, pub origins: bool, pub diff: Option<String>, pub reveal: bool }
+        #[derive(Debug, Clone, PartialEq, Eq)] pub struct DoctorOptions { pub path: String, pub extra_plugins: Vec<String>, pub trust_keys: Vec<String>, pub allow_unsigned_wasm: bool, pub env: EnvLoadOptions, pub config_overrides: Vec<(String, String)>, pub json: bool }
         #[derive(Debug, Clone, PartialEq, Eq)] pub struct KeygenOptions { pub out_secret: String, pub out_public: String, pub force: bool }
         #[derive(Debug, Clone, PartialEq, Eq)] pub struct SignWasmOptions { pub wasm_path: String, pub secret_key_path: String, pub out_path: Option<String>, pub plugin_name: Option<String> }
         #[derive(Debug, Clone, PartialEq, Eq)] pub struct SignLedgerOptions { pub ledger_path: String, pub secret_key_path: String, pub out_path: Option<String> }
@@ -652,6 +684,7 @@ mod runtime_actions {
         c.wasm_inject.extend(p.list("wasm-inject"));
         c.env_allow.extend(p.list("env-allow"));
         c.trust_keys.extend(p.list("trust-key"));
+        c.config_overrides.extend(p.config_overrides(cmd)?);
         c.allow_unsigned_wasm |= p.fl("allow-unsigned-wasm");
         c.allow_loopback_http |= p.fl("allow-loopback-http");
         Ok(c)
@@ -688,7 +721,8 @@ mod runtime_actions {
                 show_command_help(spec.name).unwrap_or_else(show_command_list),
             ));
         }
-        let (c, env, path) = (spec.name, p.env(), p.pos0(&base.path));
+        let (c, path) = (spec.name, p.pos0(&base.path));
+        let env = p.env(c)?;
         let graph = || {
             p.opt("graph")
                 .map(|g| GraphFormat::parse(g).map_err(|e| syn(c, e)))
@@ -723,16 +757,28 @@ mod runtime_actions {
                     Ok(CliAction::Dev(Box::new(DevOptions { config, build: p.build_opts(c)?, debounce_ms, hmr_port, no_hmr: p.fl("no-hmr"), env })))
                 }
                 "build" => Ok(CliAction::Build(BuildOptions { path, build: p.build_opts(c)?, env })),
-                "info" => Ok(CliAction::Info(InfoOptions { config_path: path, log_level: p.sopt("log-level").or(base.log_level), env, json: p.fl("json"), graph: graph()? })),
-                "check" => Ok(CliAction::Check(CheckOptions { path, extra_plugins: p.wasm(c, base.wasm_plugins)?, env, json: p.fl("json"), graph: graph()? })),
+                "info" => {
+                    let mut config_overrides = base.config_overrides;
+                    config_overrides.extend(p.config_overrides(c)?);
+                    Ok(CliAction::Info(InfoOptions { config_path: path, log_level: p.sopt("log-level").or(base.log_level), env, config_overrides, json: p.fl("json"), graph: graph()? }))
+                }
+                "check" => {
+                    let mut config_overrides = base.config_overrides;
+                    config_overrides.extend(p.config_overrides(c)?);
+                    Ok(CliAction::Check(CheckOptions { path, extra_plugins: p.wasm(c, base.wasm_plugins)?, env, config_overrides, json: p.fl("json"), graph: graph()? }))
+                }
                 "config" => {
                     let format = p.opt("format").map(|f| ConfigFormat::parse(f).map_err(|e| syn(c, e))).transpose()?.unwrap_or_default();
-                    Ok(CliAction::Config(ConfigOptions { path, env, format, key: p.sopt("key"), origins: p.fl("origins"), diff: p.sopt("diff"), reveal: p.fl("reveal") }))
+                    let mut config_overrides = base.config_overrides;
+                    config_overrides.extend(p.config_overrides(c)?);
+                    Ok(CliAction::Config(ConfigOptions { path, env, config_overrides, format, key: p.sopt("key"), origins: p.fl("origins"), diff: p.sopt("diff"), reveal: p.fl("reveal") }))
                 }
                 "doctor" => {
                     let mut trust_keys = base.trust_keys;
                     trust_keys.extend(p.list("trust-key"));
-                    Ok(CliAction::Doctor(DoctorOptions { path, extra_plugins: p.wasm(c, base.wasm_plugins)?, trust_keys, allow_unsigned_wasm: base.allow_unsigned_wasm || p.fl("allow-unsigned-wasm"), env, json: p.fl("json") }))
+                    let mut config_overrides = base.config_overrides;
+                    config_overrides.extend(p.config_overrides(c)?);
+                    Ok(CliAction::Doctor(DoctorOptions { path, extra_plugins: p.wasm(c, base.wasm_plugins)?, trust_keys, allow_unsigned_wasm: base.allow_unsigned_wasm || p.fl("allow-unsigned-wasm"), env, config_overrides, json: p.fl("json") }))
                 }
                 "keygen" => Ok(CliAction::Keygen(KeygenOptions { out_secret: p.opt("out-secret").unwrap_or(DEFAULT_SECRET_KEY_PATH).into(), out_public: p.opt("out-public").unwrap_or(DEFAULT_PUBLIC_KEY_PATH).into(), force: p.fl("force") })),
                 "sign-wasm" => Ok(CliAction::SignWasm(SignWasmOptions { wasm_path: p.req(c, 0, "missing required <wasm> path")?, secret_key_path: req_key()?, out_path: p.sopt("out"), plugin_name: p.sopt("plugin-name") })),
