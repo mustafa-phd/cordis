@@ -376,19 +376,22 @@ async fn resolve_and_stat_batch_local_and_custom_provider_with_policy() {
   let _g = base_fs.mount("file:", Arc::new(LocalFs::new())).unwrap();
   let confined = base_fs.with_intercept(FsIntercept::allow(root_url.as_str(), FsPermissionSet::READ)).unwrap();
 
-  // 1. LocalFs batch short-circuits on first file match in order.
+  // 1. LocalFs batch resolves all candidates 1-to-1 in order (missing, file, file).
   let missing = Url::from_file_path(root.join("missing.br")).unwrap();
   let app = Url::from_file_path(root.join("app.js")).unwrap();
   let docs_idx = Url::from_file_path(docs.join("index.html")).unwrap();
-  let res = confined.resolve_and_stat_batch(&[missing.clone(), app.clone(), docs_idx.clone()], StatOptions::default()).await.unwrap();
-  assert_eq!(res.len(), 2, "LocalFs batch should stop at first file match");
+  let urls = [missing.clone(), app.clone(), docs_idx.clone()];
+  let res = confined.resolve_and_stat_batch(&urls, StatOptions::default()).await.unwrap();
+  assert_eq!(res.len(), urls.len(), "LocalFs batch must map 1-to-1 to input URLs");
   assert_eq!(res[0].as_ref().unwrap_err().code, FsErrorCode::NotFound);
   assert_eq!(res[1].as_ref().unwrap().stats.entry_type, EntryType::File);
+  assert_eq!(res[2].as_ref().unwrap().stats.entry_type, EntryType::File);
 
-  // 2. LocalFs batch continues past Directory so index candidate resolves in the same batch.
+  // 2. LocalFs batch resolves Directory and subsequent File candidates 1-to-1.
   let docs_url = Url::from_file_path(&docs).unwrap();
-  let res = confined.resolve_and_stat_batch(&[docs_url, docs_idx.clone()], StatOptions::default()).await.unwrap();
-  assert_eq!(res.len(), 2);
+  let dir_urls = [docs_url, docs_idx.clone()];
+  let res = confined.resolve_and_stat_batch(&dir_urls, StatOptions::default()).await.unwrap();
+  assert_eq!(res.len(), dir_urls.len());
   assert_eq!(res[0].as_ref().unwrap().stats.entry_type, EntryType::Directory);
   assert_eq!(res[1].as_ref().unwrap().stats.entry_type, EntryType::File);
 
@@ -397,19 +400,21 @@ async fn resolve_and_stat_batch_local_and_custom_provider_with_policy() {
   let err = confined.resolve_and_stat_batch(&[app.clone(), outside_url], StatOptions::default()).await.unwrap_err();
   assert_eq!(err.code, FsErrorCode::InterceptDenied);
 
-  // 4. Symlink escape stops batch immediately with InterceptDenied.
+  // 4. Symlink escape reports InterceptDenied in-place without truncating remaining candidates.
   #[cfg(unix)]
   {
     let escape_url = Url::from_file_path(root.join("escape.txt")).unwrap();
-    let res = confined.resolve_and_stat_batch(&[missing.clone(), escape_url, app.clone()], StatOptions::default()).await.unwrap();
-    assert_eq!(res.len(), 2, "LocalFs batch should stop on security error");
+    let esc_urls = [missing.clone(), escape_url, app.clone()];
+    let res = confined.resolve_and_stat_batch(&esc_urls, StatOptions::default()).await.unwrap();
+    assert_eq!(res.len(), esc_urls.len(), "LocalFs batch must preserve 1-to-1 length on security errors");
     assert_eq!(res[0].as_ref().unwrap_err().code, FsErrorCode::NotFound);
     assert_eq!(res[1].as_ref().unwrap_err().code, FsErrorCode::InterceptDenied);
+    assert_eq!(res[2].as_ref().unwrap().stats.entry_type, EntryType::File);
   }
 
   // 5. Custom/remote provider uses default concurrent join_all and enforces post-dispatch policy.
   struct RemoteStub {
-    entries: HashMap<Url, ResolveAndStatResult>,
+    entries: HashMap<Url, FsResult<ResolveAndStatResult>>,
     calls: Arc<AtomicUsize>,
   }
   impl FsProvider for RemoteStub {
@@ -419,28 +424,36 @@ async fn resolve_and_stat_batch_local_and_custom_provider_with_policy() {
     fn resolve_and_stat(&self, url: Url, _follow: bool) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
       self.calls.fetch_add(1, Ordering::Relaxed);
       let found = self.entries.get(&url).cloned();
-      Box::pin(async move { found.ok_or_else(|| FsError::new(FsErrorCode::NotFound, Some(url), "not found")) })
+      Box::pin(async move { found.unwrap_or_else(|| Err(FsError::new(FsErrorCode::NotFound, Some(url), "not found"))) })
     }
   }
 
   let rem_a = Url::parse("remote://bucket/pub/a.txt").unwrap();
   let rem_b = Url::parse("remote://bucket/pub/b.txt").unwrap();
+  let rem_dir = Url::parse("remote://bucket/pub/dir/").unwrap();
+  let rem_denied = Url::parse("remote://bucket/pub/denied.txt").unwrap();
   let rem_esc = Url::parse("remote://bucket/pub/link.txt").unwrap();
   let rem_secret = Url::parse("remote://bucket/private/secret.txt").unwrap();
   let file_stats = Stats { entry_type: EntryType::File, size: 5, mtime_ms: 0, mode: None, ino: None, dev: None, version: None };
+  let dir_stats = Stats { entry_type: EntryType::Directory, size: 0, mtime_ms: 0, mode: None, ino: None, dev: None, version: None };
   let mut entries = HashMap::new();
-  entries.insert(rem_b.clone(), ResolveAndStatResult { url: rem_b.clone(), stats: file_stats.clone() });
-  entries.insert(rem_esc.clone(), ResolveAndStatResult { url: rem_secret, stats: file_stats });
+  entries.insert(rem_b.clone(), Ok(ResolveAndStatResult { url: rem_b.clone(), stats: file_stats.clone() }));
+  entries.insert(rem_dir.clone(), Ok(ResolveAndStatResult { url: rem_dir.clone(), stats: dir_stats }));
+  entries.insert(rem_denied.clone(), Err(FsError::new(FsErrorCode::PermissionDenied, Some(rem_denied.clone()), "denied")));
+  entries.insert(rem_esc.clone(), Ok(ResolveAndStatResult { url: rem_secret, stats: file_stats }));
 
   let calls = Arc::new(AtomicUsize::new(0));
   let remote_fs = Fs::new();
   let _rg = remote_fs.mount("remote:", Arc::new(RemoteStub { entries, calls: Arc::clone(&calls) })).unwrap();
   let remote_confined = remote_fs.with_intercept(FsIntercept::allow("remote://bucket/pub/", FsPermissionSet::READ)).unwrap();
 
-  let batch = remote_confined.resolve_and_stat_batch(&[rem_a, rem_b.clone(), rem_esc], StatOptions::default()).await.unwrap();
-  assert_eq!(calls.load(Ordering::Relaxed), 3);
-  assert_eq!(batch.len(), 3);
+  let remote_urls = [rem_a, rem_b.clone(), rem_dir.clone(), rem_denied, rem_esc];
+  let batch = remote_confined.resolve_and_stat_batch(&remote_urls, StatOptions::default()).await.unwrap();
+  assert_eq!(calls.load(Ordering::Relaxed), remote_urls.len());
+  assert_eq!(batch.len(), remote_urls.len());
   assert_eq!(batch[0].as_ref().unwrap_err().code, FsErrorCode::NotFound);
   assert_eq!(batch[1].as_ref().unwrap().url, rem_b);
-  assert_eq!(batch[2].as_ref().unwrap_err().code, FsErrorCode::InterceptDenied, "canonical URL outside policy must be denied");
+  assert_eq!(batch[2].as_ref().unwrap().stats.entry_type, EntryType::Directory);
+  assert_eq!(batch[3].as_ref().unwrap_err().code, FsErrorCode::PermissionDenied);
+  assert_eq!(batch[4].as_ref().unwrap_err().code, FsErrorCode::InterceptDenied, "canonical URL outside policy must be denied");
 }

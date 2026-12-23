@@ -846,26 +846,10 @@ mod imp {
         let Some(first) = urls.first().cloned() else {
           return Vec::new();
         };
-        let (root, follow) = (current_local_confinement().primary, opts.follow);
-        match spawn_fs(&first, move || {
-          let mut out = Vec::with_capacity(urls.len());
-          for u in &urls {
-            let res = resolve_and_stat_one_sync(u, root.as_deref(), follow);
-            let stop = match &res {
-              Ok(r) => r.stats.entry_type == EntryType::File,
-              Err(e) => matches!(e.code, FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied | FsErrorCode::NotSupported),
-            };
-            out.push(res);
-            if stop {
-              break;
-            }
-          }
-          Ok(out)
-        })
-        .await
-        {
+        let (len, root, follow) = (urls.len(), current_local_confinement().primary, opts.follow);
+        match spawn_fs(&first, move || Ok(urls.iter().map(|u| resolve_and_stat_one_sync(u, root.as_deref(), follow)).collect())).await {
           Ok(out) => out,
-          Err(e) => vec![Err(e)],
+          Err(e) => vec![Err(e); len],
         }
       })
     }
@@ -1018,7 +1002,7 @@ pub mod watcher {
         }
       }
     }
-    fn scan_root(&mut self, root: &Path, pol: Option<&FsPolicy>, mut nw: Option<&mut RecommendedWatcher>) {
+    fn scan_root(&mut self, root: &Path, pol: Option<&FsPolicy>, mut nw: Option<&mut RecommendedWatcher>, known_dirs: &mut HashSet<PathBuf>) {
       let mut stack = vec![root.to_path_buf()];
       while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -1034,6 +1018,7 @@ pub mod watcher {
           let path = entry.path();
           if ft.is_dir() {
             if permits_dir(pol, &path) {
+              known_dirs.insert(path.clone());
               stack.push(path);
             }
           } else {
@@ -1109,6 +1094,20 @@ pub mod watcher {
       _ => None,
     }
   }
+  pub fn classify_event_kind(kind: &EventKind, exists: bool, is_dir: bool, was_dir: bool) -> Option<WatchEventKind> {
+    let base = map_event_kind(kind)?;
+    let is_remove_folder = matches!(kind, EventKind::Remove(RemoveKind::Folder));
+    let is_remove_or_rename_from = matches!(kind, EventKind::Remove(RemoveKind::Folder | RemoveKind::Any) | EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+      || (matches!(kind, EventKind::Modify(ModifyKind::Name(RenameMode::Any))) && !exists);
+    if is_remove_or_rename_from && (is_remove_folder || was_dir) {
+      return Some(WatchEventKind::RemoveDir);
+    }
+    match base {
+      WatchEventKind::Create if is_dir => Some(WatchEventKind::CreateDir),
+      WatchEventKind::Modify | WatchEventKind::Any if is_dir => None,
+      k => Some(k),
+    }
+  }
   pub fn merge_event_kind(prev: WatchEventKind, next: WatchEventKind) -> WatchEventKind {
     use WatchEventKind as K;
     match (prev, next) {
@@ -1170,8 +1169,9 @@ pub mod watcher {
     .map_err(map_n)?;
     nw.watch(&root, if is_file { RecursiveMode::NonRecursive } else { RecursiveMode::Recursive }).map_err(map_n)?;
     let mut aliases = SymlinkAliases::default();
+    let mut known_dirs = HashSet::new();
     if !is_file {
-      aliases.scan_root(&root, watcher.policy().map(Arc::as_ref), Some(&mut nw));
+      aliases.scan_root(&root, watcher.policy().map(Arc::as_ref), Some(&mut nw), &mut known_dirs);
     }
     let nw_slot = Arc::new(Mutex::new(Some(nw)));
     let (nw_w, weak, st_w) = (Arc::clone(&nw_slot), Arc::downgrade(&watcher), Arc::clone(&stop));
@@ -1191,9 +1191,9 @@ pub mod watcher {
             }
             Ok(ev) => ev,
           };
-          let Some(base_k) = map_event_kind(&ev.kind) else {
+          if map_event_kind(&ev.kind).is_none() {
             return true;
-          };
+          }
           let (pol, now) = (w.policy().map(Arc::as_ref), Instant::now());
           for p in ev.paths {
             if st_w.load(Ordering::Acquire) {
@@ -1211,20 +1211,29 @@ pub mod watcher {
               continue;
             }
             let is_symlink = m.as_ref().is_some_and(|m| m.file_type().is_symlink());
-            let is_dir = m.as_ref().is_some_and(|m| m.is_dir() || (is_symlink && std::fs::metadata(&p).is_ok_and(|t| t.is_dir())));
-            let is_remove_folder = matches!(base_k, WatchEventKind::Remove) && matches!(ev.kind, EventKind::Remove(RemoveKind::Folder));
+            let is_real_dir = m.as_ref().is_some_and(|m| m.is_dir());
+            let is_dir = is_real_dir || (is_symlink && std::fs::metadata(&p).is_ok_and(|t| t.is_dir()));
             let is_remove_or_rename_from = matches!(ev.kind, EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From)))
               || (matches!(ev.kind, EventKind::Modify(ModifyKind::Name(RenameMode::Any))) && m.is_none());
-            let is_remove_prefix = matches!(ev.kind, EventKind::Remove(RemoveKind::Folder | RemoveKind::Any) | EventKind::Modify(ModifyKind::Name(RenameMode::From)));
+            let was_dir = !is_file && is_remove_or_rename_from && known_dirs.remove(&p);
+            if !is_file && !is_remove_or_rename_from && m.is_some() && !is_real_dir {
+              known_dirs.remove(&p);
+            }
+            let classified = classify_event_kind(&ev.kind, m.is_some(), is_dir, was_dir);
+            let is_removed_dir = classified == Some(WatchEventKind::RemoveDir);
+            let is_remove_prefix = is_removed_dir || matches!(ev.kind, EventKind::Remove(RemoveKind::Folder | RemoveKind::Any) | EventKind::Modify(ModifyKind::Name(RenameMode::From)));
             let cp = (pol.is_some() || (!is_file && (is_symlink || !aliases.is_empty()))).then(|| canonicalize_event_path(&p));
             if let Some(pol) = pol {
               let cp_ref = cp.as_deref().unwrap_or(&p);
-              if !path_url(cp_ref, is_dir || is_remove_folder).is_ok_and(|u| pol.permits(&u, FsPermissionSet::WATCH)) {
+              if !path_url(cp_ref, is_dir || is_removed_dir).is_ok_and(|u| pol.permits(&u, FsPermissionSet::WATCH)) {
                 if !is_file && aliases.contains_link(&p) {
                   aliases.remove_link(&root, &p, lock(&nw_w).as_mut());
                 }
                 continue;
               }
+            }
+            if !is_file && !is_remove_or_rename_from && is_real_dir {
+              known_dirs.insert(p.clone());
             }
             if !is_file {
               if is_remove_or_rename_from && !p.starts_with(&root) {
@@ -1239,11 +1248,8 @@ pub mod watcher {
               };
               aliases.sync_event(&root, &p, upd, cp.as_deref(), &nw_w);
             }
-            let k = match base_k {
-              WatchEventKind::Create if is_dir => WatchEventKind::CreateDir,
-              WatchEventKind::Remove if is_remove_folder => WatchEventKind::RemoveDir,
-              WatchEventKind::Modify | WatchEventKind::Any if is_dir => continue,
-              k => k,
+            let Some(k) = classified else {
+              continue;
             };
             candidates.clear();
             if is_file || p.starts_with(&root) {

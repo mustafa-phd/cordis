@@ -564,12 +564,11 @@ impl Fs {
         end += 1;
       }
       let slice = &urls[start..end];
-      let batch = with_conf(s_conf(root.clone()), m.provider.resolve_and_stat_batch(slice, opts)).await;
-      let short = batch.len() < slice.len();
-      for (u, res) in slice.iter().zip(batch) {
-        let checked = match res {
-          Ok(r) => self.check_policy(&r.url, FsPermissionSet::READ, "resolve_and_stat_batch").map(|()| r),
-          Err(err) => {
+      let mut batch = with_conf(s_conf(root.clone()), m.provider.resolve_and_stat_batch(slice, opts)).await.into_iter();
+      for u in slice {
+        let checked = match batch.next() {
+          Some(Ok(r)) => self.check_policy(&r.url, FsPermissionSet::READ, "resolve_and_stat_batch").map(|()| r),
+          Some(Err(err)) => {
             if let (Some(pol), Some(eu)) = (&self.policy, &err.url)
               && !pol.permits(eu, FsPermissionSet::READ)
             {
@@ -578,11 +577,9 @@ impl Fs {
               Err(err)
             }
           }
+          None => Err(fserr(FsErrorCode::Unknown, u, "provider returned short batch")),
         };
         out.push(checked);
-      }
-      if short {
-        break;
       }
       start = end;
     }
