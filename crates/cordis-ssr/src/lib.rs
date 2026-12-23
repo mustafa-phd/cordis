@@ -360,14 +360,13 @@ fn decode_base64(input: &str, max: usize) -> Result<Vec<u8>, SsrError> {
   (out.len() <= max).then_some(out).ok_or_else(|| SsrError::Codec("base64 limit exceeded".into()))
 }
 
-pub trait IntoHtmlExt {
+pub trait IntoHtml {
   type Output;
   fn into_html(self) -> Self::Output;
 }
 
-impl IntoHtmlExt for HeadElement {
+impl IntoHtml for HeadElement {
   type Output = Html;
-
   fn into_html(self) -> Html {
     match self {
       Self::Meta { name, content } => h("meta").attr("name", name).attr("content", content),
@@ -397,37 +396,32 @@ fn html_node_to_html(node: HtmlNode) -> Html {
   }
 }
 
-impl IntoHtmlExt for HtmlNode {
+impl IntoHtml for HtmlNode {
   type Output = Html;
-
   fn into_html(self) -> Html {
     html_node_to_html(self)
   }
 }
 
-impl IntoHtmlExt for FragmentResponse {
+impl IntoHtml for FragmentResponse {
   type Output = Result<Html, SsrError>;
-
   fn into_html(self) -> Result<Html, SsrError> {
     let body = match self.body {
       FragmentBody::Text(s) => Html::Text(s.into()),
-      FragmentBody::Nodes(nodes) => fragment(nodes.into_iter().map(IntoHtmlExt::into_html)),
+      FragmentBody::Nodes(nodes) => fragment(nodes.into_iter().map(IntoHtml::into_html)),
       FragmentBody::Error(m) => return Err(SsrError::Deferred(m)),
     };
     Ok(if self.head.is_empty() {
       body
     } else {
-      let hd = self.head.into_iter().map(IntoHtmlExt::into_html).collect();
+      let hd = self.head.into_iter().map(IntoHtml::into_html).collect();
       fragment([Html::Head(hd), body])
     })
   }
 }
 
 pub fn render_head_elements(elements: &[HeadElement]) -> String {
-  let mut out = String::new();
-  let nodes: Vec<Html> = elements.iter().cloned().map(IntoHtmlExt::into_html).collect();
-  walk_v(nodes, &mut out, None, None, None);
-  out
+  render_sync_buffered(fragment(elements.iter().cloned().map(HeadElement::into_html)))
 }
 
 pub const DEFAULT_BOUNDARY_TIMEOUT: Duration = Duration::from_secs(15);

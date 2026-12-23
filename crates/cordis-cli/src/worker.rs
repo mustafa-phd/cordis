@@ -579,7 +579,7 @@ pub mod builtin_registry {
       head.register_async_fn(move |info| {
         let br = hook_br.clone();
         let (path, title) = (info.path.clone(), info.title.clone());
-        async move { br.collect_head_elements(&path, &title).await.into_iter().map(cordis_ssr::IntoHtmlExt::into_html).collect() }
+        async move { br.collect_head_elements(&path, &title).await.into_iter().map(cordis_ssr::IntoHtml::into_html).collect() }
       });
       pn(&ctx, "std:ssr", head)?;
       pn(&ctx, SSR_BRIDGE_SERVICE, br.clone())?;

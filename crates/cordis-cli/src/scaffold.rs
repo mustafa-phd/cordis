@@ -13,7 +13,7 @@ const fn tf(path: &'static str, contents: &'static str) -> TemplateFile {
   TemplateFile { path, contents }
 }
 
-pub const CANONICAL_CORDIS_PLUGIN_WIT: &str = crate::diagnostics::CORDIS_PLUGIN_WIT_V1_0_0;
+pub const CANONICAL_CORDIS_PLUGIN_WIT: &str = include_str!("../../cordis-package-wasm/wit/plugin.wit");
 pub const SUPPORTED_TEMPLATE_NAMES: &str = "rust-app, wasm-plugin, wasm-plugin-c, wasm-plugin-cpp, wasm-plugin-go, wasm-plugin-python, wasm-plugin-js, wasm-plugin-ts";
 
 macro_rules! f {

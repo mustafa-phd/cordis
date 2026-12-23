@@ -43,7 +43,7 @@ pub fn sanitize_header_value(v: &str) -> Cow<'_, str> {
   Cow::Owned(v.chars().filter(|&c| !matches!(c, '\x00'..='\x08' | '\x0A'..='\x1F' | '\x7F')).collect())
 }
 
-use cordis_package_wasm::wire::services::http::is_valid_http_token as is_http_token;
+use cordis_package_wasm::wire::services::http::is_valid_http_token;
 
 pub fn decode_percent_lenient(s: &str) -> Cow<'_, str> {
   percent_encoding::percent_decode_str(s).decode_utf8_lossy()
@@ -140,7 +140,7 @@ impl Headers {
       self.inner.insert(n, val);
     }
     #[cfg(target_arch = "wasm32")]
-    if is_http_token(k) {
+    if is_valid_http_token(k) {
       let val = sanitize_header_value(v).into_owned();
       self.inner.insert(k.to_ascii_lowercase(), vec![val]);
     }
@@ -154,7 +154,7 @@ impl Headers {
       self.inner.append(n, val);
     }
     #[cfg(target_arch = "wasm32")]
-    if is_http_token(k) {
+    if is_valid_http_token(k) {
       let val = sanitize_header_value(v).into_owned();
       self.inner.entry(k.to_ascii_lowercase()).or_default().push(val);
     }
@@ -1053,7 +1053,7 @@ pub mod http {
   pub use super::{
     BoxByteStream, FinalizedBody, Headers, HttpResponseData, Request, Response, decode_percent_lenient, format_http_date, from_json_slice, is_fresh, sanitize_header_value, to_json_vec,
   };
-  use super::{Res, is_http_token};
+  use super::{Res, is_valid_http_token};
 
   pub mod body {
     pub use super::{BoxByteStream, FinalizedBody, Headers, HttpResponseData, Request, Response};
@@ -1162,7 +1162,7 @@ pub mod http {
     }
     pub fn format_set_cookie(name: &str, value: &str, opt: &CookieOptions) -> Res<String> {
       let inner = value.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(value);
-      let ok_n = super::is_http_token(name);
+      let ok_n = super::is_valid_http_token(name);
       let ok_v = inner.bytes().all(|b| matches!(b, 0x21 | 0x23..=0x2B | 0x2D..=0x3A | 0x3C..=0x5B | 0x5D..=0x7E));
       if !ok_n || !ok_v || (opt.same_site == Some(SameSite::None) && !opt.secure) {
         return Err(ServerError::internal("invalid cookie"));

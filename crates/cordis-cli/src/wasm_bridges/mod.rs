@@ -924,10 +924,10 @@ pub mod timer {
   use cordis_core::lock::lock;
   use cordis_core::{Context, Disposable};
   use cordis_package_wasm::{
-    CancelTimerRequest, CancelTimerResponse, ConflictPolicy, GetNamedTimerResponse, ListNamedTimersResponse, NamedTimerInfo, NamedTimerKind, NamedTimerRequest, PauseNamedTimerResponse,
-    ResumeNamedTimerResponse, SERVICE_TIMER, ScheduleCronRequest, ScheduleNamedTimerRequest, ScheduleTimerRequest, ScheduleTimerResponse, WasmEvent, WasmEventEnvelope, WasmRpcService,
+    CancelTimerRequest, CancelTimerResponse, GetNamedTimerResponse, ListNamedTimersResponse, NamedTimerInfo, NamedTimerKind, NamedTimerRequest, PauseNamedTimerResponse, ResumeNamedTimerResponse,
+    SERVICE_TIMER, ScheduleCronRequest, ScheduleNamedTimerRequest, ScheduleTimerRequest, ScheduleTimerResponse, WasmEvent, WasmEventEnvelope, WasmRpcService,
   };
-  use cordis_timer::{CronSchedule, NamedTimerInfo as CoreNamedInfo, TimerHandle, TimerService};
+  use cordis_timer::{ConflictPolicy, CronSchedule, NamedTimerInfo as CoreNamedInfo, TimerHandle, TimerService};
   use std::collections::HashMap;
   use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
   use std::sync::{Arc, Mutex};
