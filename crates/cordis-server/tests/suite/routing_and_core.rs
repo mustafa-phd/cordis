@@ -1,15 +1,13 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use crate::common::{TestRequest, send, start_server};
+use crate::common::{TestRequest, send, send_raw, start_server};
 use cordis_core::Context;
 use cordis_server::http::{format_http_date, is_fresh};
 use cordis_server::{
   BodyLimit, CompressionConfig, ErrorFormat, FinalizedBody, Headers, HttpError, HttpRequestEnvelope, HttpResponseData, HttpResponseEnvelope, Request, RouteOptions, RoutePatternDescriptor, Server,
   ServerConfig, ServerError, ServerErrorEvent, ServerIntercept, ServerRequestEvent, ServerRouteCheckEvent, ServerRouteRequestEvent,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 // ---------------------------------------------------------------------------
 // Core routing, fallbacks, prefixes, timeouts, WASM routes, graceful close
@@ -609,7 +607,6 @@ async fn live_ntex_multi_value_headers_borrowing_and_sanitization() {
   let ctx = Context::new();
   let cfg = ServerConfig { host: "127.0.0.1".into(), port: 0, ..ServerConfig::default() };
   let server = Server::start(&ctx, cfg).await.unwrap();
-  let port = server.port();
 
   server
     .get(
@@ -627,10 +624,7 @@ async fn live_ntex_multi_value_headers_borrowing_and_sanitization() {
     )
     .unwrap();
 
-  let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-  stream.write_all(b"GET /headers HTTP/1.1\r\nHost: localhost\r\nX-Multi: alpha\r\nX-Multi: beta\r\nConnection: close\r\n\r\n").await.unwrap();
-  let mut raw = Vec::new();
-  stream.read_to_end(&mut raw).await.unwrap();
+  let raw = send_raw(&server, b"GET /headers HTTP/1.1\r\nHost: localhost\r\nX-Multi: alpha\r\nX-Multi: beta\r\nConnection: close\r\n\r\n").await;
   let text = String::from_utf8_lossy(&raw);
 
   assert!(text.starts_with("HTTP/1.1 200"), "response: {text}");

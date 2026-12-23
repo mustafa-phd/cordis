@@ -45,7 +45,7 @@ use tokio::sync::{Notify, mpsc};
 
 #[cfg(feature = "compression")]
 use crate::common::decompress_all;
-use crate::common::{TestRequest, send, start_server};
+use crate::common::{TestRequest, open_raw_get, send, start_server};
 
 #[tokio::test]
 async fn compression_sse_etag_security_headers_and_error_formats() {
@@ -239,8 +239,7 @@ async fn sse_retry_comment_and_keepalive_heartbeats() {
   assert_eq!(basic_text, ":ignored-comment\nretry: 3000\nevent: tick\nid: 1\ndata: payload\n\n");
 
   // Verify idle heartbeat frames appear between first and second events and stream terminates cleanly
-  let mut ka_stream = tokio::net::TcpStream::connect(("127.0.0.1", server.port())).await.unwrap();
-  tokio::io::AsyncWriteExt::write_all(&mut ka_stream, format!("GET /sse-ka HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", server.port()).as_bytes()).await.unwrap();
+  let mut ka_stream = open_raw_get(&server, "/sse-ka").await;
   let mut ka_raw = Vec::new();
   let mut ka_buf = [0u8; 1024];
   let mut released = false;
@@ -269,8 +268,7 @@ async fn sse_retry_comment_and_keepalive_heartbeats() {
   assert!(ka_text.contains("data: second\n\n"), "missing second event: {ka_text:?}");
 
   // Verify real events reset the keep-alive timer with Notify-paced delivery
-  let mut reset_stream = tokio::net::TcpStream::connect(("127.0.0.1", server.port())).await.unwrap();
-  tokio::io::AsyncWriteExt::write_all(&mut reset_stream, format!("GET /sse-reset HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", server.port()).as_bytes()).await.unwrap();
+  let mut reset_stream = open_raw_get(&server, "/sse-reset").await;
   let mut reset_raw = Vec::new();
   let mut reset_buf = [0u8; 1024];
   let mut sent_idx = 0usize;

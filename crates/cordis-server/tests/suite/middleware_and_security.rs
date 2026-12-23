@@ -1,7 +1,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::common::{TestRequest, send, start_server};
+#[cfg(feature = "cors")]
+use crate::common::send_raw;
+use crate::common::{TestRequest, open_raw, open_raw_get, send, start_server};
 use cordis_core::Context;
 #[cfg(feature = "tls")]
 use cordis_http::{HttpTlsConfig, build_rustls_client_config};
@@ -20,8 +22,7 @@ use ntex::http::Method;
 use ntex::tls::rustls::TlsConnector;
 #[cfg(feature = "tls")]
 use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::io::AsyncReadExt;
 use tokio::sync::Notify;
 
 // ---------------------------------------------------------------------------
@@ -85,14 +86,11 @@ async fn cors_preflight_and_origin_policies() {
   assert!(bad_tab.headers().get("access-control-allow-headers").is_none());
 
   for bad_val in ["x-foo\x00bar", "x-foo\x0bbar", "x-foo\x7fbar", "x-foo\rbar", "x-foo\nbar", "x-foo\r\nX-Injected: evil"] {
-    let mut stream = TcpStream::connect(("127.0.0.1", server.port())).await.unwrap();
     let raw_req = format!(
       "OPTIONS /api HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nOrigin: https://app.example\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: {bad_val}\r\n\r\n",
       server.port()
     );
-    stream.write_all(raw_req.as_bytes()).await.unwrap();
-    let mut buf = Vec::new();
-    let _ = stream.read_to_end(&mut buf).await;
+    let buf = send_raw(&server, raw_req.as_bytes()).await;
     let raw_resp = String::from_utf8_lossy(&buf);
     assert!(!raw_resp.to_ascii_lowercase().contains("x-injected"), "CRLF injection leaked into response: {raw_resp:?}");
     if !bad_val.contains("\r\n") {
@@ -1009,10 +1007,8 @@ async fn slowloris_incomplete_headers_triggers_client_request_timeout() {
   let server = start_server(&ctx, ServerConfig { workers: Some(1), client_request_timeout_ms: 1000, ..ServerConfig::default() }).await;
   server.get(&ctx, "/slow", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })), RouteOptions::new()).unwrap();
 
-  let mut stream = TcpStream::connect(("127.0.0.1", server.port())).await.unwrap();
   // Send incomplete HTTP/1.1 headers without terminating CRLFCRLF
-  stream.write_all(b"GET /slow HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: ").await.unwrap();
-  stream.flush().await.unwrap();
+  let mut stream = open_raw(&server, b"GET /slow HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: ").await;
 
   let mut raw = Vec::new();
   tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut raw)).await.expect("server must close slowloris connection before timeout").unwrap();
@@ -1051,14 +1047,12 @@ async fn http1_max_connections_enforces_connection_limit() {
     .unwrap();
   server.get(&ctx, "/fast", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "fast-ok"))) })), RouteOptions::new()).unwrap();
 
-  let port = server.port();
   let hold_srv = server.clone();
   let hold_task = tokio::spawn(async move { send(&hold_srv, TestRequest::get("/hold")).await });
   tokio::time::timeout(Duration::from_secs(2), entered.notified()).await.expect("first connection did not enter handler");
 
   // Second HTTP/1.1 connection cannot be served while the single connection slot is held
-  let mut second = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-  second.write_all(format!("GET /fast HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+  let mut second = open_raw_get(&server, "/fast").await;
   let mut probe = [0u8; 64];
   let blocked = tokio::time::timeout(Duration::from_millis(250), second.read(&mut probe)).await;
   assert!(blocked.is_err(), "second connection must be blocked while max_connections=1 slot is occupied");

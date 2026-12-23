@@ -245,9 +245,60 @@ pub async fn start_server(ctx: &Context, mut cfg: ServerConfig) -> Server {
   Server::start(ctx, cfg).await.expect("start loopback test server")
 }
 
+pub async fn connect_loopback(port: u16) -> TcpStream {
+  TcpStream::connect(("127.0.0.1", port)).await.expect("connect to loopback server")
+}
+
+pub async fn open_raw(server: &Server, wire: &[u8]) -> TcpStream {
+  let mut stream = connect_loopback(server.port()).await;
+  stream.write_all(wire).await.expect("write raw request");
+  stream.flush().await.expect("flush raw request");
+  stream
+}
+
+pub async fn open_raw_get(server: &Server, path: &str) -> TcpStream {
+  let port = server.port();
+  let wire = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+  open_raw(server, wire.as_bytes()).await
+}
+
+pub async fn send_raw(server: &Server, wire: &[u8]) -> Vec<u8> {
+  let mut stream = connect_loopback(server.port()).await;
+  let _ = stream.write_all(wire).await;
+  let _ = stream.flush().await;
+
+  let mut raw = Vec::new();
+  let mut buf = [0u8; 8192];
+  loop {
+    match stream.read(&mut buf).await {
+      Ok(0) | Err(_) => break,
+      Ok(n) => raw.extend_from_slice(&buf[..n]),
+    }
+  }
+  raw
+}
+
+pub async fn send_raw_chunked<C: AsRef<[u8]>>(server: &Server, head: &[u8], chunks: &[C]) -> Vec<u8> {
+  let mut stream = connect_loopback(server.port()).await;
+  stream.write_all(head).await.expect("write chunked request head");
+  for piece in chunks {
+    let bytes = piece.as_ref();
+    let frame = format!("{:x}\r\n", bytes.len());
+    stream.write_all(frame.as_bytes()).await.expect("write chunk size");
+    stream.write_all(bytes).await.expect("write chunk body");
+    stream.write_all(b"\r\n").await.expect("write chunk trailer");
+    stream.flush().await.expect("flush chunk");
+  }
+  stream.write_all(b"0\r\n\r\n").await.expect("write terminal chunk");
+  stream.flush().await.expect("flush terminal chunk");
+
+  let mut raw = Vec::new();
+  stream.read_to_end(&mut raw).await.expect("read chunked response");
+  raw
+}
+
 pub async fn send(server: &Server, req: TestRequest) -> TestResponse {
   let port = server.port();
-  let mut stream = TcpStream::connect(("127.0.0.1", port)).await.expect("connect to loopback server");
 
   let has_host = req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host"));
   let has_conn = req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("connection"));
@@ -273,18 +324,7 @@ pub async fn send(server: &Server, req: TestRequest) -> TestResponse {
     wire.extend_from_slice(b);
   }
 
-  let _ = stream.write_all(&wire).await;
-  let _ = stream.flush().await;
-
-  let mut raw = Vec::new();
-  let mut buf = [0u8; 8192];
-  loop {
-    match stream.read(&mut buf).await {
-      Ok(0) | Err(_) => break,
-      Ok(n) => raw.extend_from_slice(&buf[..n]),
-    }
-  }
-
+  let raw = send_raw(server, &wire).await;
   parse_http_response(&raw, req.method.eq_ignore_ascii_case("HEAD"))
 }
 
