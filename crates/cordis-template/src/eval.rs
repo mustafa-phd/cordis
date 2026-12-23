@@ -372,8 +372,43 @@ impl<'a> ExprParser<'a> {
   }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Props<'a> {
+  Root(&'a HashMap<String, TemplateValue>),
+  Empty,
+  Slice(&'a [(&'a str, Cow<'a, TemplateValue>)]),
+  Map(&'a HashMap<&'a str, Cow<'a, TemplateValue>>),
+}
+impl<'a> Props<'a> {
+  pub(crate) fn get(&self, name: &str) -> Option<&'a TemplateValue> {
+    match self {
+      Self::Root(m) => m.get(name),
+      Self::Empty => None,
+      Self::Slice(items) => items.iter().rev().find(|(k, _)| *k == name).map(|(_, v)| v.as_ref()),
+      Self::Map(m) => m.get(name).map(Cow::as_ref),
+    }
+  }
+  fn contains_key(&self, name: &str) -> bool {
+    self.get(name).is_some()
+  }
+  fn to_owned_map(self) -> HashMap<String, TemplateValue> {
+    match self {
+      Self::Root(m) => m.clone(),
+      Self::Empty => HashMap::new(),
+      Self::Slice(items) => {
+        let mut out = HashMap::with_capacity(items.len());
+        for (k, v) in items {
+          out.insert((*k).to_owned(), v.as_ref().clone());
+        }
+        out
+      }
+      Self::Map(m) => m.iter().map(|(k, v)| ((*k).to_owned(), v.as_ref().clone())).collect(),
+    }
+  }
+}
+
 pub(crate) struct EvalEnv<'a> {
-  pub(crate) props: &'a HashMap<String, TemplateValue>,
+  pub(crate) props: Props<'a>,
   pub(crate) prop_schema: Option<&'a PropSchema>,
   pub(crate) locals: HashMap<String, TemplateValue>,
 }
@@ -416,23 +451,43 @@ fn map_get<'a>(v: Cow<'a, TemplateValue>, k: &str) -> Cow<'a, TemplateValue> {
   }
 }
 
-fn props_merged_weight_capped(props: &HashMap<String, TemplateValue>, schema: Option<&PropSchema>, limit: usize) -> usize {
+fn props_merged_weight_capped(props: Props<'_>, schema: Option<&PropSchema>, limit: usize) -> usize {
   let mut total = 1usize;
-  for (k, v) in props {
+  let mut add_entry = |k: &str, v: &TemplateValue| -> bool {
     total = total.saturating_add(k.len().max(1)).saturating_add(v.alloc_weight_capped(limit.saturating_sub(total)));
-    if total > limit {
-      return total;
+    total > limit
+  };
+  match props {
+    Props::Root(m) => {
+      for (k, v) in m {
+        if add_entry(k, v) {
+          return total;
+        }
+      }
+    }
+    Props::Empty => {}
+    Props::Slice(items) => {
+      for (k, v) in items {
+        if add_entry(k, v.as_ref()) {
+          return total;
+        }
+      }
+    }
+    Props::Map(m) => {
+      for (k, v) in m {
+        if add_entry(k, v.as_ref()) {
+          return total;
+        }
+      }
     }
   }
   if let Some(s) = schema {
     for (k, v) in s {
       if let Some(def) = v
         && !props.contains_key(k)
+        && add_entry(k, def)
       {
-        total = total.saturating_add(k.len().max(1)).saturating_add(def.alloc_weight_capped(limit.saturating_sub(total)));
-        if total > limit {
-          return total;
-        }
+        return total;
       }
     }
   }
@@ -458,7 +513,7 @@ fn eval_expr_inner<'a>(
     Expr::Var(name) if name == "props" && env.lookup(frames, name).is_none() => {
       let weight = props_merged_weight_capped(env.props, env.prop_schema, rem);
       budget.charge_alloc(weight, sp)?;
-      let mut merged = env.props.clone();
+      let mut merged = env.props.to_owned_map();
       if let Some(schema) = env.prop_schema {
         for (k, v) in schema {
           if let Some(def) = v
@@ -594,5 +649,5 @@ pub(crate) fn eval_expr_owned(expr: &Expr, env: &EvalEnv<'_>, frames: Option<&Lo
 pub fn eval_expression(src: &str, env: &HashMap<String, TemplateValue>, hosts: &HostRegistry, budget: &mut VmBudget) -> Result<TemplateValue, TemplateError> {
   let sp = SourceSpan::new(1, 1, 0);
   let expr = compile_expression(src, sp, &budget.limits)?;
-  eval_expr_owned(&expr, &EvalEnv { props: env, prop_schema: None, locals: HashMap::new() }, None, hosts, budget, sp)
+  eval_expr_owned(&expr, &EvalEnv { props: Props::Root(env), prop_schema: None, locals: HashMap::new() }, None, hosts, budget, sp)
 }
