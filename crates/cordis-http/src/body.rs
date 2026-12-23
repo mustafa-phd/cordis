@@ -14,6 +14,13 @@ use crate::config::HttpHeaders;
 use crate::types::HttpError;
 
 pub type BoxByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, HttpError>> + Send>>;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type BoxNtexByteStream = Pin<Box<dyn Stream<Item = Result<ntex::util::Bytes, HttpError>> + Send>>;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn ntex_bytes_to_bytes(b: ntex::util::Bytes) -> Bytes {
+  if b.is_empty() { Bytes::new() } else { Bytes::from_owner(b) }
+}
 
 fn json_to_vec<T: Serialize + ?Sized>(v: &T) -> Result<Vec<u8>, HttpError> {
   serde_json::to_vec(v).map_err(|e| HttpError::decode_error(format!("JSON encode: {e}")))
@@ -115,6 +122,8 @@ enum BodyInner {
   Empty,
   Buffered(Bytes),
   Stream(BoxByteStream),
+  #[cfg(not(target_arch = "wasm32"))]
+  NativeStream(BoxNtexByteStream),
 }
 type AbortGuard = Arc<dyn Any + Send + Sync>;
 
@@ -145,6 +154,10 @@ impl ResponseBody {
   }
   pub fn from_stream<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(s: S) -> Self {
     Self::wrap(BodyInner::Stream(Box::pin(s)))
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub(crate) fn from_ntex_stream<S: Stream<Item = Result<ntex::util::Bytes, HttpError>> + Send + 'static>(s: S) -> Self {
+    Self::wrap(BodyInner::NativeStream(Box::pin(s)))
   }
   pub fn with_max_body_bytes(mut self, max: Option<usize>) -> Self {
     self.max_body_bytes = max;
@@ -196,6 +209,20 @@ impl ResponseBody {
           Err(e) => Some((Err(e), (s, c, g, seen))),
         }
       })),
+      #[cfg(not(target_arch = "wasm32"))]
+      Some(BodyInner::NativeStream(inner)) => Box::pin(stream::unfold((inner, cancelled, guard, 0usize), move |(mut s, c, g, mut seen)| async move {
+        if c.load(Ordering::Acquire) {
+          return None;
+        }
+        match s.next().await? {
+          Ok(chunk) => {
+            seen = seen.saturating_add(chunk.len());
+            let res = if max.is_some_and(|m| seen > m) { Err(HttpError::decode_error("response body exceeded max_body_bytes")) } else { Ok(ntex_bytes_to_bytes(chunk)) };
+            Some((res, (s, c, g, seen)))
+          }
+          Err(e) => Some((Err(e), (s, c, g, seen))),
+        }
+      })),
     }
   }
   pub fn from_bytes(bytes: impl Into<Bytes>) -> Self {
@@ -209,7 +236,18 @@ impl ResponseBody {
       self.cancel();
       return Err(HttpError::decode_error(format!("response Content-Length ({decl}) exceeds max_body_bytes ({max})")));
     }
-    let (mut s, mut buf) = (self.into_stream(), Vec::new());
+    let mut s = self.into_stream();
+    let Some(first) = s.next().await.transpose()? else {
+      return Ok(Bytes::new());
+    };
+    let Some(second) = s.next().await.transpose()? else {
+      return Ok(first);
+    };
+    let cap =
+      self.declared_len.and_then(|d| usize::try_from(d).ok()).map(|d| d.min(self.max_body_bytes.unwrap_or(usize::MAX)).min(4 * 1024 * 1024)).unwrap_or(0).max(first.len().saturating_add(second.len()));
+    let mut buf = Vec::with_capacity(cap);
+    buf.extend_from_slice(&first);
+    buf.extend_from_slice(&second);
     while let Some(c) = s.next().await {
       buf.extend_from_slice(&c?);
     }
@@ -238,6 +276,10 @@ impl HttpResponse {
   }
   pub fn streaming<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(s: u16, t: impl Into<String>, st: S) -> Self {
     Self::with_body(s, t, ResponseBody::from_stream(st))
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub(crate) fn streaming_ntex<S: Stream<Item = Result<ntex::util::Bytes, HttpError>> + Send + 'static>(s: u16, t: impl Into<String>, st: S) -> Self {
+    Self::with_body(s, t, ResponseBody::from_ntex_stream(st))
   }
   pub fn with_max_body_bytes(mut self, m: Option<usize>) -> Self {
     self.body.set_max_body_bytes(m);

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use cordis_core::Context;
 use cordis_http::{AbortController, Http, HttpConfig, HttpErrorCode, RequestConfig, RetryConfig};
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -177,14 +177,12 @@ async fn aborting_caller_signal_cancels_active_streaming_body_promptly() {
     let first = stream.next().await.unwrap().unwrap();
     assert_eq!(&first[..], b"chunk-1");
 
-    let ctrl_abort = ctrl.clone();
-    tokio::spawn(async move {
-      tokio::time::sleep(Duration::from_millis(50)).await;
-      ctrl_abort.abort("stream-cancelled");
-    });
+    let mut next_fut = stream.next();
+    assert!((&mut next_fut).now_or_never().is_none(), "second chunk should be pending before abort");
 
     let started = Instant::now();
-    let second = stream.next().await;
+    ctrl.abort("stream-cancelled");
+    let second = next_fut.await;
     let elapsed = started.elapsed();
 
     let err = second.expect("stream should yield abort error").expect_err("second chunk must fail with abort");

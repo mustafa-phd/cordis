@@ -266,6 +266,16 @@ async fn https_to_http_same_host_downgrade_strips_authorization_and_cookie() {
   plain_srv.abort();
 }
 
+async fn wait_until_ttl_expired(inserted: Instant, ttl: Duration) {
+  let deadline = inserted + ttl + Duration::from_millis(1);
+  while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+    if remaining.is_zero() {
+      break;
+    }
+    let _ = tokio::time::timeout(remaining, std::future::pending::<()>()).await;
+  }
+}
+
 #[tokio::test]
 async fn ssrf_dns_cache_two_phase_dns_rebinding_rejects_private_and_loopback_after_ttl() {
   let phase = Arc::new(AtomicUsize::new(0));
@@ -299,9 +309,7 @@ async fn ssrf_dns_cache_two_phase_dns_rebinding_rejects_private_and_loopback_aft
   assert_eq!(resolve_calls.load(Ordering::SeqCst), 1);
 
   // Wait until TTL has strictly expired.
-  while Instant::now().saturating_duration_since(phase1_inserted) <= ttl {
-    tokio::time::sleep(Duration::from_millis(10)).await;
-  }
+  wait_until_ttl_expired(phase1_inserted, ttl).await;
 
   // Phase 2a: DNS rebinds to loopback 127.0.0.1 -> rejected with SsrfError::BlockedIp.
   phase.store(1, Ordering::SeqCst);
@@ -362,9 +370,7 @@ async fn end_to_end_http_fetch_rejects_two_phase_dns_rebinding_to_local_listener
   let http = Http::register_with(&ctx, HttpConfig::default(), Arc::new(Fs::new()), transport).unwrap();
 
   // Wait for TTL expiry, then rebind hostname to 127.0.0.1.
-  while Instant::now().saturating_duration_since(phase1_inserted) <= ttl {
-    tokio::time::sleep(Duration::from_millis(10)).await;
-  }
+  wait_until_ttl_expired(phase1_inserted, ttl).await;
   phase.store(1, Ordering::SeqCst);
 
   // Phase 2: real HTTP fetch with block_private_ips(true) must reject before connecting.

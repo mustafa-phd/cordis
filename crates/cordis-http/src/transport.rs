@@ -51,7 +51,7 @@ mod native {
   use ntex::time::{Millis, timeout};
   #[cfg(feature = "tls")]
   use ntex::tls::rustls::TlsConnector;
-  use ntex::util::Bytes as NtexBytes;
+  use ntex::util::{Bytes as NtexBytes, BytesMut as NtexBytesMut};
   use ntex::{Error as NtexError, SharedCfg};
   #[cfg(feature = "tls")]
   use rustls::ClientConfig as RustlsClientConfig;
@@ -77,6 +77,10 @@ mod native {
 
   fn net_err(m: &str, u: &str, r: impl Into<String>) -> HttpError {
     HttpError::network(m, u, r, None)
+  }
+
+  fn bytes_to_ntex(data: &Bytes) -> NtexBytes {
+    if data.is_empty() { NtexBytes::new() } else { NtexBytes::copy_from_slice(data) }
   }
 
   async fn resolve_addrs(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
@@ -229,16 +233,14 @@ mod native {
     }
   }
 
-  async fn read_io_chunk(io: &Io<Base>, max_bytes: usize) -> io::Result<Option<Bytes>> {
+  async fn read_io_chunk(io: &Io<Base>, max_bytes: usize) -> io::Result<Option<NtexBytes>> {
     loop {
       let chunk = io.with_read_dst(|src| {
         if src.is_empty() {
           return None;
         }
         let n = src.len().min(max_bytes);
-        let out = Bytes::copy_from_slice(&src[..n]);
-        src.advance_to(n);
-        Some(out)
+        Some(src.split_to(n))
       });
       if let Some(c) = chunk {
         return Ok(Some(c));
@@ -271,8 +273,19 @@ mod native {
     }
   }
 
-  async fn read_io_exact(io: &Io<Base>, mut len: usize) -> io::Result<Bytes> {
-    let mut out = Vec::with_capacity(len.min(64 * 1024));
+  async fn read_io_exact(io: &Io<Base>, mut len: usize) -> io::Result<NtexBytes> {
+    if len == 0 {
+      return Ok(NtexBytes::new());
+    }
+    let Some(first) = read_io_chunk(io, len).await? else {
+      return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF in response body"));
+    };
+    if first.len() == len {
+      return Ok(first);
+    }
+    let mut out = NtexBytesMut::with_capacity(len.min(64 * 1024));
+    out.extend_from_slice(&first);
+    len -= first.len();
     while len > 0 {
       let Some(chunk) = read_io_chunk(io, len).await? else {
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF in response body"));
@@ -280,7 +293,7 @@ mod native {
       len -= chunk.len();
       out.extend_from_slice(&chunk);
     }
-    Ok(Bytes::from(out))
+    Ok(out.freeze())
   }
 
   fn parse_status_line(line: &str) -> io::Result<(u16, String)> {
@@ -624,10 +637,10 @@ mod native {
     let send_fut = async {
       match &init.body {
         RequestBody::Empty => req.send().await,
-        RequestBody::Bytes { data, .. } => req.send_body(NtexBytes::copy_from_slice(data)).await,
+        RequestBody::Bytes { data, .. } => req.send_body(bytes_to_ntex(data)).await,
         RequestBody::Stream { .. } => {
           let s = init.body.take_stream().ok_or(ClientError::Timeout)?;
-          req.send_stream(s.map(|r| r.map(|b| NtexBytes::copy_from_slice(&b)).map_err(|e| io::Error::other(e.to_string())))).await
+          req.send_stream(s.map(|r| r.map(|b| bytes_to_ntex(&b)).map_err(|e| io::Error::other(e.to_string())))).await
         }
       }
     };
@@ -651,7 +664,7 @@ mod native {
       return Err(HttpError::redirect_error(&init.method, &url_str, format!("unsupported redirect scheme '{}'", next_url.scheme())));
     }
     let decl_len = resp_headers.get("content-length").and_then(|v| v.trim().parse::<u64>().ok());
-    let ((tx, rx), bt, sig, m_o, u_o) = (mpsc::channel::<Result<Bytes, HttpError>>(32), init.body_timeout.filter(|&ms| ms > 0), init.signal.clone(), init.method.clone(), url_str.clone());
+    let ((tx, rx), bt, sig, m_o, u_o) = (mpsc::channel::<Result<NtexBytes, HttpError>>(32), init.body_timeout.filter(|&ms| ms > 0), init.signal.clone(), init.method.clone(), url_str.clone());
     let body_deadline = bt.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
     ntex::rt::spawn(async move {
       loop {
@@ -674,7 +687,7 @@ mod native {
         };
         match chunk_res {
           Ok(Some(Ok(b))) => {
-            if !b.is_empty() && tx.send(Ok(Bytes::copy_from_slice(&b))).await.is_err() {
+            if !b.is_empty() && tx.send(Ok(b)).await.is_err() {
               break;
             }
           }
@@ -691,7 +704,7 @@ mod native {
       }
     });
     let stream = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|i| (i, rx)) });
-    let mut out = HttpResponse::streaming(status, status_text, stream).with_url(url_str).with_headers(resp_headers);
+    let mut out = HttpResponse::streaming_ntex(status, status_text, stream).with_url(url_str).with_headers(resp_headers);
     out.body.set_declared_content_length(decl_len);
     Ok(out)
   }
@@ -799,7 +812,7 @@ mod native {
     let is_chunked = resp_headers.get_all("transfer-encoding").iter().any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("chunked")));
     let decl_len = if is_chunked { None } else { resp_headers.get("content-length").and_then(|v| v.trim().parse::<u64>().ok()) };
     let no_body = init.method.eq_ignore_ascii_case("HEAD") || matches!(status, 100..=199 | 204 | 304) || decl_len == Some(0);
-    let ((tx, rx), bt, sig, m_o, u_o) = (mpsc::channel::<Result<Bytes, HttpError>>(32), init.body_timeout.filter(|&ms| ms > 0), init.signal.clone(), init.method.clone(), url_str.to_owned());
+    let ((tx, rx), bt, sig, m_o, u_o) = (mpsc::channel::<Result<NtexBytes, HttpError>>(32), init.body_timeout.filter(|&ms| ms > 0), init.signal.clone(), init.method.clone(), url_str.to_owned());
     let body_deadline = bt.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
     if !no_body {
       ntex::rt::spawn(async move {
@@ -873,7 +886,7 @@ mod native {
       drop(tx);
     }
     let stream = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|i| (i, rx)) });
-    let mut out = HttpResponse::streaming(status, status_text, stream).with_url(url_str).with_headers(resp_headers);
+    let mut out = HttpResponse::streaming_ntex(status, status_text, stream).with_url(url_str).with_headers(resp_headers);
     out.body.set_declared_content_length(decl_len);
     Ok(out)
   }

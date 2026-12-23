@@ -126,15 +126,30 @@ async fn body_timeout_triggers_on_stalled_body_resets_on_chunks_and_can_be_disab
   use futures_util::StreamExt;
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
   use tokio::net::TcpListener;
+  use tokio::sync::Notify;
 
   let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let addr = listener.local_addr().unwrap();
+
+  let active_ok_first_sent = Arc::new(Notify::new());
+  let active_ok_release = Arc::new(Notify::new());
+  let slow_once_headers_sent = Arc::new(Notify::new());
+  let slow_once_release = Arc::new(Notify::new());
+
+  let active_ok_first_sent_srv = Arc::clone(&active_ok_first_sent);
+  let active_ok_release_srv = Arc::clone(&active_ok_release);
+  let slow_once_headers_sent_srv = Arc::clone(&slow_once_headers_sent);
+  let slow_once_release_srv = Arc::clone(&slow_once_release);
 
   let server = tokio::spawn(async move {
     loop {
       let Ok((mut sock, _)) = listener.accept().await else {
         break;
       };
+      let active_ok_first_sent = Arc::clone(&active_ok_first_sent_srv);
+      let active_ok_release = Arc::clone(&active_ok_release_srv);
+      let slow_once_headers_sent = Arc::clone(&slow_once_headers_sent_srv);
+      let slow_once_release = Arc::clone(&slow_once_release_srv);
       tokio::spawn(async move {
         let mut buf = [0u8; 2048];
         let n = match sock.read(&mut buf).await {
@@ -150,10 +165,23 @@ async fn body_timeout_triggers_on_stalled_body_resets_on_chunks_and_can_be_disab
             let _ = sock.flush().await;
             std::future::pending::<()>().await;
           }
-          "/active-chunks" => {
+          "/active-chunks-timeout" => {
             let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await;
-            for part in ["a", "b", "c", "d"] {
-              tokio::time::sleep(Duration::from_millis(60)).await;
+            for part in ["a", "b"] {
+              let frame = format!("{:x}\r\n{part}\r\n", part.len());
+              if sock.write_all(frame.as_bytes()).await.is_err() {
+                return;
+              }
+              let _ = sock.flush().await;
+            }
+            std::future::pending::<()>().await;
+          }
+          "/active-chunks-ok" => {
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n1\r\na\r\n").await;
+            let _ = sock.flush().await;
+            active_ok_first_sent.notify_one();
+            active_ok_release.notified().await;
+            for part in ["b", "c", "d"] {
               let frame = format!("{:x}\r\n{part}\r\n", part.len());
               if sock.write_all(frame.as_bytes()).await.is_err() {
                 return;
@@ -166,7 +194,8 @@ async fn body_timeout_triggers_on_stalled_body_resets_on_chunks_and_can_be_disab
           "/slow-once" => {
             let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await;
             let _ = sock.flush().await;
-            tokio::time::sleep(Duration::from_millis(160)).await;
+            slow_once_headers_sent.notify_one();
+            slow_once_release.notified().await;
             let _ = sock.write_all(b"2\r\nok\r\n0\r\n\r\n").await;
             let _ = sock.flush().await;
           }
@@ -206,22 +235,36 @@ async fn body_timeout_triggers_on_stalled_body_resets_on_chunks_and_can_be_disab
   assert_eq!(second_err.code(), Some(HttpErrorCode::Timeout));
   assert_eq!(second_err.timeout_ms(), Some(80));
 
-  // 4. Slow-drip chunks exceeding total body_timeout still time out (total ~240ms > 180ms),
-  // while the same stream succeeds when body_timeout covers the full body duration.
-  let resp = http.request(&format!("{base}/active-chunks"), RequestConfig::new().body_timeout(180)).await.unwrap();
+  // 4. Active chunked stream exceeding total body_timeout still times out,
+  // while gated multi-chunk delivery completing within body_timeout succeeds.
+  let resp = http.request(&format!("{base}/active-chunks-timeout"), RequestConfig::new().body_timeout(80)).await.unwrap();
   let slow_err = resp.text().await.unwrap_err();
   assert_eq!(slow_err.code(), Some(HttpErrorCode::Timeout));
-  assert_eq!(slow_err.timeout_ms(), Some(180));
+  assert_eq!(slow_err.timeout_ms(), Some(80));
 
-  let resp_ok = http.request(&format!("{base}/active-chunks"), RequestConfig::new().body_timeout(1_000)).await.unwrap();
-  assert_eq!(resp_ok.text().await.unwrap(), "abcd");
+  let resp_ok = http.request(&format!("{base}/active-chunks-ok"), RequestConfig::new().body_timeout(1_000)).await.unwrap();
+  active_ok_first_sent.notified().await;
+  let release_active = Arc::clone(&active_ok_release);
+  let text_task = tokio::spawn(async move { resp_ok.text().await });
+  release_active.notify_one();
+  assert_eq!(text_task.await.unwrap().unwrap(), "abcd");
 
   // 5. body_timeout: Some(0) and None disable idle body timeouts
   let resp_zero = http.request(&format!("{base}/slow-once"), RequestConfig::new().body_timeout(0)).await.unwrap();
-  assert_eq!(resp_zero.text().await.unwrap(), "ok");
+  slow_once_headers_sent.notified().await;
+  let release_zero = Arc::clone(&slow_once_release);
+  let zero_task = tokio::spawn(async move { resp_zero.text().await });
+  tokio::task::yield_now().await;
+  release_zero.notify_one();
+  assert_eq!(zero_task.await.unwrap().unwrap(), "ok");
 
   let resp_none = http.request(&format!("{base}/slow-once"), RequestConfig::new()).await.unwrap();
-  assert_eq!(resp_none.text().await.unwrap(), "ok");
+  slow_once_headers_sent.notified().await;
+  let release_none = Arc::clone(&slow_once_release);
+  let none_task = tokio::spawn(async move { resp_none.text().await });
+  tokio::task::yield_now().await;
+  release_none.notify_one();
+  assert_eq!(none_task.await.unwrap().unwrap(), "ok");
 
   server.abort();
 }
@@ -230,15 +273,22 @@ async fn body_timeout_triggers_on_stalled_body_resets_on_chunks_and_can_be_disab
 async fn headers_timeout_and_connect_timeout_enforce_independently() {
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
   use tokio::net::TcpListener;
+  use tokio::sync::Notify;
 
   let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let addr = listener.local_addr().unwrap();
+  let slow_headers_received = Arc::new(Notify::new());
+  let slow_headers_release = Arc::new(Notify::new());
+  let slow_headers_received_srv = Arc::clone(&slow_headers_received);
+  let slow_headers_release_srv = Arc::clone(&slow_headers_release);
 
   let server = tokio::spawn(async move {
     loop {
       let Ok((mut sock, _)) = listener.accept().await else {
         break;
       };
+      let slow_headers_received = Arc::clone(&slow_headers_received_srv);
+      let slow_headers_release = Arc::clone(&slow_headers_release_srv);
       tokio::spawn(async move {
         let mut buf = [0u8; 2048];
         let n = match sock.read(&mut buf).await {
@@ -248,7 +298,8 @@ async fn headers_timeout_and_connect_timeout_enforce_independently() {
         let req = String::from_utf8_lossy(&buf[..n]);
         let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
         if path == "/slow-headers" {
-          tokio::time::sleep(Duration::from_millis(140)).await;
+          slow_headers_received.notify_one();
+          slow_headers_release.notified().await;
         } else if path == "/stall-headers" {
           std::future::pending::<()>().await;
         }
@@ -268,8 +319,17 @@ async fn headers_timeout_and_connect_timeout_enforce_independently() {
   assert_eq!(err.timeout_ms(), Some(80));
   assert!(start.elapsed() < Duration::from_secs(1), "headers_timeout took too long: {:?}", start.elapsed());
 
-  // 2. connect_timeout (60ms) does NOT prematurely abort headers that arrive in 140ms (< 1000ms headers_timeout)
-  let resp = http.request(&format!("{base}/slow-headers"), RequestConfig::new().connect_timeout(60).headers_timeout(1000)).await.unwrap();
+  // 2. connect_timeout (20ms) does NOT prematurely abort headers held past connect_timeout (< 2000ms headers_timeout)
+  let slow_headers_url = format!("{base}/slow-headers");
+  let req_fut = http.request(&slow_headers_url, RequestConfig::new().connect_timeout(20).headers_timeout(2000));
+  tokio::pin!(req_fut);
+  tokio::select! {
+    res = &mut req_fut => panic!("request finished before server released headers: {res:?}"),
+    () = slow_headers_received.notified() => {}
+  }
+  assert!(tokio::time::timeout(Duration::from_millis(50), &mut req_fut).await.is_err(), "connect_timeout should not prematurely abort pending response headers");
+  slow_headers_release.notify_one();
+  let resp = req_fut.await.unwrap();
   assert_eq!(resp.status, 200);
   assert_eq!(resp.text().await.unwrap(), "ok");
 
