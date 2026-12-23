@@ -1,7 +1,6 @@
 //! Minimal Wasmtime Component Model byte-bus host runtime for Cordis (`cordis:plugin@1.0.0`).
 
 #![recursion_limit = "256"]
-#![forbid(unsafe_code)]
 #![cfg_attr(not(feature = "host"), no_std)]
 
 extern crate alloc;
