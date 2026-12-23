@@ -1301,3 +1301,89 @@ async fn http_bridge_buffered_request_fails_fast_at_max_payload_bytes() {
 
   server_task.abort();
 }
+
+#[cfg(feature = "timer")]
+#[tokio::test]
+async fn timer_bridge_repeated_fire_cancel_replace_cycles_and_fiber_disposal() {
+  use std::time::Duration;
+
+  use cordis_cli::wasm_bridges::timer_rpc_service;
+  use cordis_core::Context;
+  use cordis_package_wasm::{
+    CancelTimerRequest, CancelTimerResponse, ConflictPolicy, ListNamedTimersResponse, NamedTimerKind, NamedTimerRequest, ScheduleNamedTimerRequest, ScheduleTimerRequest, ScheduleTimerResponse,
+  };
+
+  let root = Context::new();
+  let svc = timer_rpc_service(root.clone());
+  let fiber = Context::new();
+  let allowed: Arc<HashSet<String>> = Arc::new(["app/tick".to_string()].into_iter().collect());
+  let limits = WasmResourceLimits { max_active_timers: 2, min_timer_interval_ms: 1, ..WasmResourceLimits::default() };
+  let plugin = WasmRpcCallerContext::for_plugin(99, allowed, &limits).with_context(fiber.clone());
+
+  // 1. Repeated anonymous schedule + cancel cycles.
+  for _ in 0..30 {
+    let sched: ScheduleTimerResponse = decode_postcard(
+      &svc
+        .call_with_context(&plugin, "schedule", encode_postcard(&ScheduleTimerRequest { delay_ms: 60_000, repeat: false, event_name: "app/tick".into(), payload: vec![] }).unwrap())
+        .await
+        .expect("schedule"),
+    )
+    .unwrap();
+    let cancelled: CancelTimerResponse =
+      decode_postcard(&svc.call_with_context(&plugin, "cancel", encode_postcard(&CancelTimerRequest { timer_id: sched.timer_id }).unwrap()).await.expect("cancel")).unwrap();
+    assert!(cancelled.cancelled);
+  }
+
+  // 2. Repeated ConflictPolicy::Replace cycles on the same named timer, then cancel_named.
+  for _ in 0..30 {
+    svc
+      .call_with_context(
+        &plugin,
+        "schedule_named",
+        encode_postcard(&ScheduleNamedTimerRequest {
+          name: "hot-job".into(),
+          kind: NamedTimerKind::Timeout { delay_ms: 60_000 },
+          policy: ConflictPolicy::Replace,
+          event_name: "app/tick".into(),
+          payload: vec![],
+        })
+        .unwrap(),
+      )
+      .await
+      .expect("replace named timer");
+  }
+  svc.call_with_context(&plugin, "cancel_named", encode_postcard(&NamedTimerRequest { name: "hot-job".into() }).unwrap()).await.expect("cancel_named");
+
+  // 3. Short one-shot timeout firing naturally cleans up its handle and quota.
+  svc
+    .call_with_context(&plugin, "schedule", encode_postcard(&ScheduleTimerRequest { delay_ms: 5, repeat: false, event_name: "app/tick".into(), payload: vec![] }).unwrap())
+    .await
+    .expect("short timeout");
+  tokio::time::sleep(Duration::from_millis(30)).await;
+
+  // Quota = 2 is completely free: schedule two active timers, then dispose fiber.
+  svc
+    .call_with_context(&plugin, "schedule", encode_postcard(&ScheduleTimerRequest { delay_ms: 60_000, repeat: true, event_name: "app/tick".into(), payload: vec![] }).unwrap())
+    .await
+    .expect("active anon");
+  svc
+    .call_with_context(
+      &plugin,
+      "schedule_named",
+      encode_postcard(&ScheduleNamedTimerRequest {
+        name: "final-job".into(),
+        kind: NamedTimerKind::Interval { delay_ms: 60_000 },
+        policy: ConflictPolicy::Reject,
+        event_name: "app/tick".into(),
+        payload: vec![],
+      })
+      .unwrap(),
+    )
+    .await
+    .expect("active named");
+
+  fiber.fiber().dispose().await.expect("dispose fiber cleanly");
+  let list: ListNamedTimersResponse = decode_postcard(&svc.call_with_context(&WasmRpcCallerContext::host(), "list_named", vec![]).await.unwrap()).unwrap();
+  assert!(list.timers.is_empty(), "named timer must be cleaned up on fiber disposal");
+  root.fiber().dispose().await.unwrap();
+}

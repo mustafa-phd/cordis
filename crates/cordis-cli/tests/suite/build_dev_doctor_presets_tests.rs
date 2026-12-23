@@ -150,7 +150,13 @@ async fn run_build_resolves_mode_overlays_and_rejects_malformed_yaml() {
   )
   .unwrap();
 
-  let opts = BuildOptions { path: cfg_path.to_string_lossy().into_owned(), build: BuildRunOptions::default(), env: EnvLoadOptions { mode: Some("production".into()), ..Default::default() } };
+  let opts = BuildOptions {
+    path: cfg_path.to_string_lossy().into_owned(),
+    build: BuildRunOptions::default(),
+    env: EnvLoadOptions { mode: Some("production".into()), ..Default::default() },
+    plugins: Vec::new(),
+    json: false,
+  };
   let code = run_build(&opts, &BTreeMap::new()).await.expect("overlay build must succeed");
   assert_eq!(code, 0);
   assert!(dir.path().join("prod_out.wasm").is_file(), "overlay-defined WASM artifact must be produced");
@@ -158,7 +164,7 @@ async fn run_build_resolves_mode_overlays_and_rejects_malformed_yaml() {
   // Malformed YAML must fail fast instead of returning Ok(0).
   let bad_cfg = dir.path().join("broken.yml");
   std::fs::write(&bad_cfg, "plugins: [unclosed\n").unwrap();
-  let bad_opts = BuildOptions { path: bad_cfg.to_string_lossy().into_owned(), build: BuildRunOptions::default(), env: EnvLoadOptions::default() };
+  let bad_opts = BuildOptions { path: bad_cfg.to_string_lossy().into_owned(), build: BuildRunOptions::default(), env: EnvLoadOptions::default(), plugins: Vec::new(), json: false };
   let err = run_build(&bad_opts, &BTreeMap::new()).await.expect_err("malformed YAML must return Err");
   assert!(!err.to_string().is_empty());
 }
@@ -271,4 +277,68 @@ fn unknown_toolchain_fails_without_custom_build_and_succeeds_with_custom_build()
     assert!(err.contains("auto, rust, c, cpp, go, python, javascript, typescript"), "expected presets in parse error, got: {err}");
     assert!(err.contains("build:"), "expected custom build guidance in parse error, got: {err}");
   }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn build_command_supports_plugin_filter_validation_and_json_output() {
+  use std::process::Command;
+
+  let dir = TempDir::new("build-filter-json");
+  let cfg_path = dir.path().join("cordis.yml");
+  let src_a = dir.path().join("plug-a");
+  let src_b = dir.path().join("plug-b");
+  let stub_wasm = dir.path().join("stub.wasm");
+  let out_a = dir.path().join("a.wasm");
+  let out_b = dir.path().join("b.wasm");
+  std::fs::create_dir_all(&src_a).unwrap();
+  std::fs::create_dir_all(&src_b).unwrap();
+  std::fs::write(&stub_wasm, VALID_COMPONENT_WASM).unwrap();
+
+  let cp_a = format!("cp '{}' '{}'", stub_wasm.display(), out_a.display());
+  let cp_b = format!("cp '{}' '{}'", stub_wasm.display(), out_b.display());
+  std::fs::write(
+    &cfg_path,
+    format!(
+      "plugins: []\nbuilds:\n  - id: alpha\n    source: \"{}\"\n    output: \"{}\"\n    build:\n      - \"sh\"\n      - \"-c\"\n      - \"{}\"\n  - id: beta\n    source: \"{}\"\n    output: \"{}\"\n    build:\n      - \"sh\"\n      - \"-c\"\n      - \"{}\"\n",
+      src_a.display(),
+      out_a.display(),
+      cp_a,
+      src_b.display(),
+      out_b.display(),
+      cp_b
+    ),
+  )
+  .unwrap();
+
+  let bin = env!("CARGO_BIN_EXE_cordis");
+
+  // 1. Filtered build with `-p alpha --json` only builds alpha and emits valid JSON summary.
+  let out = Command::new(bin).args(["build", cfg_path.to_str().unwrap(), "-p", "alpha", "--json"]).output().unwrap();
+  assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+  assert!(out_a.is_file(), "alpha output must be built");
+  assert!(!out_b.exists(), "beta must not be built when filtered to alpha");
+  let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON summary on stdout");
+  assert_eq!(json["ok"], true);
+  assert_eq!(json["outcomes"].as_array().map(Vec::len), Some(1));
+  assert_eq!(json["outcomes"][0]["id"], "alpha");
+  assert_eq!(json["outcomes"][0]["status"], "success");
+
+  // 2. Unknown plugin id fails fast with exit code != 0 and lists available ids.
+  let unknown = Command::new(bin).args(["build", cfg_path.to_str().unwrap(), "--plugin", "does-not-exist"]).output().unwrap();
+  assert!(!unknown.status.success(), "unknown --plugin must fail fast");
+  let err_text = String::from_utf8_lossy(&unknown.stderr);
+  assert!(err_text.contains("unknown plugin"), "stderr: {err_text}");
+  assert!(err_text.contains("alpha") && err_text.contains("beta"), "stderr must list available ids: {err_text}");
+
+  // 3. Empty config with --json emits valid empty summary; with -p fails fast.
+  let empty_cfg = dir.path().join("empty.yml");
+  std::fs::write(&empty_cfg, "plugins: []\n").unwrap();
+  let empty_json = Command::new(bin).args(["build", empty_cfg.to_str().unwrap(), "--json"]).output().unwrap();
+  assert!(empty_json.status.success(), "stderr: {}", String::from_utf8_lossy(&empty_json.stderr));
+  let ej: serde_json::Value = serde_json::from_slice(&empty_json.stdout).expect("valid empty JSON summary");
+  assert_eq!(ej["ok"], true);
+  assert_eq!(ej["outcomes"].as_array().map(Vec::len), Some(0));
+
+  let empty_filtered = Command::new(bin).args(["build", empty_cfg.to_str().unwrap(), "-p", "alpha"]).output().unwrap();
+  assert!(!empty_filtered.status.success(), "-p on config with no builds must fail fast");
 }

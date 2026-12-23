@@ -1282,3 +1282,40 @@ async fn wasm_sig_unchanged_rewrite_skips_and_changed_sig_reloads() {
   watcher.dispose();
   hmr.dispose();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watch_dir_skips_ignored_build_and_vcs_directories() {
+  let dir = TempDir::new("watch-dir-ignores");
+  std::fs::create_dir_all(dir.path().join("target/debug")).unwrap();
+  std::fs::create_dir_all(dir.path().join(".git/objects")).unwrap();
+
+  let ctx = Context::new();
+  let loader = test_loader();
+  let hmr = WasmHmr::new(ctx, loader, HmrConfig { debounce: Duration::from_millis(30), ..Default::default() });
+  let fs = setup_local_fs();
+  let mut rx = hmr.subscribe();
+  let dir_url = url::Url::from_directory_path(dir.path()).unwrap();
+  let watcher = hmr.watch_dir(&fs, dir_url).unwrap();
+  wait_watcher_ready(&watcher).await;
+
+  std::fs::write(dir.path().join("target/debug/out.css"), "body { color: red; }\n").unwrap();
+  std::fs::write(dir.path().join(".git/objects/out.css"), "body { color: blue; }\n").unwrap();
+  tokio::time::sleep(Duration::from_millis(120)).await;
+  assert!(rx.try_recv().is_err(), "changes under target/ and .git/ must not emit HMR events");
+
+  std::fs::write(dir.path().join("real.css"), "body { color: green; }\n").unwrap();
+  let ev = tokio::time::timeout(Duration::from_secs(4), async {
+    loop {
+      let env = rx.recv().await.unwrap();
+      if matches!(env.event, ReloadEvent::CssUpdated { .. }) {
+        return env.event;
+      }
+    }
+  })
+  .await
+  .expect("receive CssUpdated for non-ignored file");
+  assert!(matches!(ev, ReloadEvent::CssUpdated { ref path, .. } if path.ends_with("real.css")), "got: {ev:?}");
+
+  watcher.dispose();
+  hmr.dispose();
+}

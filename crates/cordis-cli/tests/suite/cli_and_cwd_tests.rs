@@ -162,3 +162,24 @@ fn keygen_defaults_and_scaffold_flags_help_completions_and_mutual_exclusion() {
   assert!(!keep_dir.path().join("proj/existing.txt").exists());
   assert!(keep_dir.path().join("proj/cordis.yml").is_file());
 }
+
+#[test]
+fn parse_args_build_supports_repeatable_plugin_filter_and_json_flag() {
+  use cordis_cli::cli::{CliAction, parse_args};
+  use cordis_cli::config::WorkerConfig;
+
+  let cmd = parse_args(&["build".into(), "app.yml".into(), "-p".into(), "alpha".into(), "--plugin".into(), "beta".into(), "--plugin=gamma".into(), "--json".into()], WorkerConfig::default())
+    .expect("parse build flags");
+  match cmd {
+    CliAction::Build(opts) => {
+      assert_eq!(opts.path, "app.yml");
+      assert_eq!(opts.plugins, vec!["alpha", "beta", "gamma"]);
+      assert!(opts.json);
+    }
+    other => panic!("expected CliAction::Build, got {other:?}"),
+  }
+
+  let help = cordis_cli::cli::show_command_help("build").expect("build help");
+  assert!(help.contains("--plugin"), "build help must document --plugin:\n{help}");
+  assert!(help.contains("--json"), "build help must document --json:\n{help}");
+}
