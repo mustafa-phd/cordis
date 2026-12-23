@@ -356,13 +356,9 @@ fn check_admission_on(ctx: &Context, name: &str) -> Option<(Option<Fiber>, bool)
         return Some((Some(fiber.clone()), false));
     }
     if ctx.isolate_version(name) == fiber.ctx().isolate_version(name) {
-        let inject = fiber.inject();
         for key in std::iter::once(name).chain(name.split_once('.').map(|(p, _)| p)) {
-            if inject.is_required(key) {
-                return Some((Some(fiber.clone()), false));
-            }
-            if inject.is_optional(key) {
-                return Some((Some(fiber.clone()), true));
+            if let Some(required) = fiber.inject_requirement(key) {
+                return Some((Some(fiber.clone()), !required));
             }
         }
     }
@@ -482,12 +478,9 @@ fn wrap_entry<T: Any + Send + Sync + 'static>(
     let service = raw
         .downcast::<T>()
         .map_err(|_| AccessError::type_mismatch(name, std::any::type_name::<T>()))?;
-    Ok(Scoped::from_parts(
-        service,
-        (!entry.imp.ctx.ptr_eq(&use_site)).then(|| entry.imp.ctx.clone()),
-        use_site.clone(),
-        caller.filter(|c| !c.ptr_eq(&use_site)),
-    ))
+    let def_site = (!entry.imp.ctx.ptr_eq(&use_site)).then(|| entry.imp.ctx.clone());
+    let caller = caller.filter(|c| !c.ptr_eq(&use_site));
+    Ok(Scoped::from_parts(service, def_site, use_site, caller))
 }
 
 pub(crate) struct ServiceRegistryInner {
@@ -572,9 +565,12 @@ impl ServiceRegistryInner {
         if !ctx.has_shadow() {
             let fiber = ctx.fiber();
             if fiber.is_root() {
-                if ctx.is_unisolated()
-                    && let Some(entry) = self.snapshot.load().get_typed_root::<S>(ctx)
-                {
+                let snap = self.snapshot.load();
+                let entry = match ctx.isolated_realm(S::NAME) {
+                    None => snap.get_typed_root::<S>(ctx),
+                    Some(realm) => snap.get_typed::<S>(realm, ctx),
+                };
+                if let Some(entry) = entry {
                     return wrap_entry::<S>(S::NAME, entry, ctx.clone(), None);
                 }
             } else if let Some(cached) = fiber.admission_cache().load().get(&TypeId::of::<S>())
@@ -633,10 +629,21 @@ impl ServiceRegistryInner {
         Err(AccessError::not_provided(S::NAME))
     }
 
+    #[inline]
     pub(crate) fn optional_service_for<S: Service>(
         &self,
         ctx: &Context,
     ) -> Result<Option<Scoped<S>>, AccessError> {
+        if !ctx.has_shadow() && ctx.fiber().is_root() {
+            let snap = self.snapshot.load();
+            let entry = match ctx.isolated_realm(S::NAME) {
+                None => snap.get_typed_root::<S>(ctx),
+                Some(realm) => snap.get_typed::<S>(realm, ctx),
+            };
+            if let Some(entry) = entry {
+                return wrap_entry::<S>(S::NAME, entry, ctx.clone(), None).map(Some);
+            }
+        }
         let l = locate(ctx, S::NAME).ok_or_else(|| AccessError::not_injected(S::NAME))?;
         let Some(realm) = l.def_site.realm_of_typed::<S>() else {
             return Ok(None);
@@ -650,11 +657,15 @@ impl ServiceRegistryInner {
 
     #[inline]
     pub(crate) fn get_for<S: Service>(&self, ctx: &Context) -> Option<Scoped<S>> {
-        if !ctx.has_shadow()
-            && ctx.is_unisolated()
-            && let Some(entry) = self.snapshot.load().get_typed_root::<S>(ctx)
-        {
-            return wrap_entry::<S>(S::NAME, entry, ctx.clone(), None).ok();
+        if !ctx.has_shadow() {
+            let snap = self.snapshot.load();
+            let entry = match ctx.isolated_realm(S::NAME) {
+                None => snap.get_typed_root::<S>(ctx),
+                Some(realm) => snap.get_typed::<S>(realm, ctx),
+            };
+            if let Some(entry) = entry {
+                return wrap_entry::<S>(S::NAME, entry, ctx.clone(), None).ok();
+            }
         }
         let def_site = ctx.def_site();
         let realm = def_site.realm_of_typed::<S>()?;

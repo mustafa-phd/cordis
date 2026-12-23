@@ -1029,8 +1029,51 @@ impl Fiber {
         Arc::clone(&read(&self.inner.data).config)
     }
 
+    pub(crate) fn from_inner(inner: Arc<FiberInner>) -> Self {
+        Self { inner }
+    }
+
     pub fn inject(&self) -> Inject {
         read(&self.inner.data).inject.clone()
+    }
+
+    pub(crate) fn inject_requirement(&self, name: &str) -> Option<bool> {
+        read(&self.inner.data).inject.requirement(name)
+    }
+
+    pub(crate) fn has_required_inject(&self) -> bool {
+        read(&self.inner.data).inject.has_required()
+    }
+
+    pub(crate) fn required_inject_names(&self) -> Vec<String> {
+        read(&self.inner.data).inject.required_names()
+    }
+
+    pub(crate) fn with_inject<R>(&self, f: impl FnOnce(&Inject) -> R) -> R {
+        f(&read(&self.inner.data).inject)
+    }
+
+    pub(crate) fn provides_in_realm(&self, name: &str, realm: Option<RealmId>) -> bool {
+        let ctx = {
+            let d = read(&self.inner.data);
+            if realm.is_some_and(|r| {
+                !d.provision_realms.is_empty()
+                    && d.provision_realms
+                        .get(&(name.to_owned(), r))
+                        .is_some_and(|&count| count > 0)
+            }) {
+                return true;
+            }
+            if !d
+                .runtime
+                .as_ref()
+                .is_some_and(|rt| rt.provide().iter().any(|p| p == name))
+            {
+                return false;
+            }
+            d.ctx.clone()
+        };
+        ctx.unwrap_or_else(|| self.ctx()).realm_of(name) == realm
     }
 
     #[inline]
@@ -1183,18 +1226,27 @@ impl Fiber {
     }
 
     pub(crate) fn add_provision(&self, imp: Arc<ServiceImpl>) {
-        {
+        let added_name = {
             let mut d = write(&self.inner.data);
             let key = (imp.name.clone(), imp.isolate);
+            let name = imp.name.clone();
             if d.provisions.insert(imp.id, imp).is_none() {
                 *d.provision_realms.entry(key).or_insert(0) += 1;
+                Some(name)
+            } else {
+                None
             }
+        };
+        if !self.is_root()
+            && let Some(name) = added_name
+        {
+            self.inner.root.components.add_live_provider(self, &name);
         }
         self.invalidate_admission();
     }
 
     pub(crate) fn remove_provision(&self, id: u64, _: &str, _: RealmId) {
-        {
+        let removed_name = {
             let mut d = write(&self.inner.data);
             if let Some(imp) = d.provisions.remove(&id) {
                 let key = (imp.name.clone(), imp.isolate);
@@ -1204,7 +1256,18 @@ impl Fiber {
                         d.provision_realms.remove(&key);
                     }
                 }
+                Some(imp.name.clone())
+            } else {
+                None
             }
+        };
+        if !self.is_root()
+            && let Some(name) = removed_name
+        {
+            self.inner
+                .root
+                .components
+                .remove_live_provider(self.id(), &name);
         }
         self.invalidate_admission();
     }
@@ -1359,15 +1422,35 @@ impl Fiber {
     }
 
     pub(crate) fn replace_runtime(&self, runtime: Arc<ComponentRuntime>, inject: Inject) {
-        if let Some(old_rt) = write(&self.inner.data)
-            .runtime
-            .replace(Arc::clone(&runtime))
-            && old_rt.id() != runtime.id()
+        let (disposed, old_rt, old_inject) = {
+            let mut d = write(&self.inner.data);
+            let disposed = d.disposed;
+            let old_rt = d.runtime.replace(Arc::clone(&runtime));
+            let old_inject = std::mem::replace(&mut d.inject, inject);
+            (disposed, old_rt, old_inject)
+        };
+        if let Some(ref old) = old_rt
+            && old.id() != runtime.id()
         {
-            old_rt.remove_fiber(self.id());
-            runtime.add_fiber(self.clone());
+            old.remove_fiber(self.id());
+            if !disposed {
+                runtime.add_fiber(self.clone());
+            }
         }
-        write(&self.inner.data).inject = inject;
+        if !self.is_root() && !disposed {
+            let old_provides = old_rt.as_ref().map(|r| r.provide()).unwrap_or(&[]);
+            self.inner.root.components.replace_declared_providers(
+                self,
+                old_provides,
+                runtime.provide(),
+            );
+            self.with_inject(|new_inject| {
+                self.inner
+                    .root
+                    .components
+                    .update_subscribers(self, &old_inject, new_inject);
+            });
+        }
         self.invalidate_admission();
         let _ = self
             .inner
@@ -1572,7 +1655,7 @@ impl Fiber {
             .unwrap_or_default();
         self.set_state(FiberState::Disposed);
         self.invalidate_admission();
-        let rt_id = {
+        let (rt_id, old_inject) = {
             let mut d = write(&self.inner.data);
             d.inertia = false;
             d.needs_reeval = false;
@@ -1581,15 +1664,23 @@ impl Fiber {
                 d.config = Arc::new(());
                 d.ctx = None;
                 d.failure = None;
-                d.runtime.take().map(|r| {
+                let old_inject = std::mem::take(&mut d.inject);
+                let rt_id = d.runtime.take().map(|r| {
                     r.remove_fiber(self.id());
                     r.id()
-                })
+                });
+                (rt_id, Some(old_inject))
             } else {
-                None
+                (None, None)
             }
         };
         if !self.is_root() {
+            if let Some(ref inj) = old_inject {
+                self.inner
+                    .root
+                    .components
+                    .unregister_subscribers(self.id(), inj);
+            }
             self.inner
                 .root
                 .components
@@ -1609,6 +1700,12 @@ impl Fiber {
                 std::mem::take(&mut d.provisions),
             )
         };
+        if !self.is_root() && !provisions.is_empty() {
+            self.inner
+                .root
+                .components
+                .remove_live_providers(self.id(), provisions.values().map(|imp| imp.name.as_str()));
+        }
         if let Some(sig) = signal {
             sig.trigger();
         }

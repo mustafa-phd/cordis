@@ -177,7 +177,7 @@ struct ContextInner {
     fiber: Fiber,
     generation: u64,
     shadow: Option<Arc<ContextInner>>,
-    isolate_named: Arc<HashMap<String, (RealmId, u64)>>,
+    isolate_named: Arc<FastHashMap<String, (RealmId, u64)>>,
     intercept: Arc<HashMap<String, Vec<Arc<dyn Any + Send + Sync>>>>,
     meta: Arc<HashMap<String, Arc<dyn Any + Send + Sync>>>,
 }
@@ -230,7 +230,7 @@ impl Context {
                 fiber,
                 generation: 1,
                 shadow: None,
-                isolate_named: Arc::new(HashMap::new()),
+                isolate_named: Arc::new(FastHashMap::default()),
                 intercept: Arc::new(HashMap::new()),
                 meta: Arc::new(HashMap::new()),
             }),
@@ -261,8 +261,12 @@ impl Context {
     }
 
     #[inline]
-    pub(crate) fn is_unisolated(&self) -> bool {
-        self.inner.isolate_named.is_empty()
+    pub(crate) fn isolated_realm(&self, name: &str) -> Option<RealmId> {
+        if self.inner.isolate_named.is_empty() {
+            None
+        } else {
+            self.inner.isolate_named.get(name).map(|(r, _)| *r)
+        }
     }
 
     #[inline]
