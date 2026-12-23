@@ -1353,10 +1353,6 @@ impl WasmPluginLoader {
     Arc::downgrade(&self.tick_epoch)
   }
   #[doc(hidden)]
-  pub fn shared_epoch_ticker_entry_count() -> usize {
-    SHARED_EPOCH_TICKER.get().map_or(0, |t| lock(&t.registry).entries.len())
-  }
-  #[doc(hidden)]
   pub fn in_flight_len(&self) -> usize {
     self.lock_in_flight().len()
   }
