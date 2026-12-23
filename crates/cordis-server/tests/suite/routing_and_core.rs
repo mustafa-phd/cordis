@@ -1760,3 +1760,124 @@ async fn expose_internal_errors_opt_in_controls_500_detail_in_both_formats() {
     }
   }
 }
+
+#[tokio::test]
+async fn arc_swap_snapshot_concurrent_mutation_custom_method_405_and_deferred_query() {
+  let ctx = Context::new();
+  let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
+
+  // Exact-path-only routes (has_dynamic == false fast path)
+  server
+    .get(
+      &ctx,
+      "/exact",
+      Arc::new(|_, res, _| {
+        Box::pin(async move {
+          res.text("get-ok");
+          Ok(None)
+        })
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+  server
+    .options(
+      &ctx,
+      "/exact",
+      Arc::new(|_, res, _| {
+        Box::pin(async move {
+          res.text("opt-ok");
+          Ok(None)
+        })
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+  server
+    .register_route(
+      &ctx,
+      "PURGE",
+      "/custom",
+      Arc::new(|_, res, _| {
+        Box::pin(async move {
+          res.text("purged");
+          Ok(None)
+        })
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+
+  // Exact-path 405 via method bitmask (GET expands to GET, HEAD + OPTIONS -> alphabetical)
+  let r405 = server.inject(Request::new("DELETE", "/exact", Headers::new(), None, BodyLimit::default())).await;
+  assert_eq!(r405.status, 405);
+  assert_eq!(r405.headers.get("allow").as_deref(), Some("GET, HEAD, OPTIONS"));
+
+  // Custom method match & 405 Allow header
+  let r_purge = server.inject(Request::new("PURGE", "/custom", Headers::new(), None, BodyLimit::default())).await;
+  assert_eq!(r_purge.status, 200);
+  let r_custom_405 = server.inject(Request::new("GET", "/custom", Headers::new(), None, BodyLimit::default())).await;
+  assert_eq!(r_custom_405.status, 405);
+  assert_eq!(r_custom_405.headers.get("allow").as_deref(), Some("PURGE"));
+
+  // Deferred query parsing: without '?' and with '?'
+  let req_no_q = Request::new("GET", "/exact", Headers::new(), None, BodyLimit::default());
+  assert!(req_no_q.query().is_empty());
+  assert_eq!(req_no_q.query_param("a"), None);
+  let req_q = Request::new("GET", "/exact?a=1&b=hello%20world", Headers::new(), None, BodyLimit::default());
+  assert_eq!(req_q.path(), "/exact");
+  assert_eq!(req_q.query_param("a"), Some("1"));
+  assert_eq!(req_q.query_param("b"), Some("hello world"));
+  assert_eq!(req_q.query().len(), 2);
+
+  // Concurrent reads while mutating (register + dispose) routes via ArcSwap<RouteSnapshot>
+  let mut tasks = Vec::new();
+  for i in 0..8usize {
+    let srv = server.clone();
+    tasks.push(tokio::spawn(async move {
+      for _ in 0..20 {
+        let r = srv.inject(Request::new("GET", "/exact", Headers::new(), None, BodyLimit::default())).await;
+        assert_eq!(r.status, 200, "reader {i} saw unexpected status");
+      }
+    }));
+  }
+  for j in 0..10usize {
+    let h = server
+      .get(
+        &ctx,
+        format!("/dyn/{j}/:id"),
+        Arc::new(|_, res, _| {
+          Box::pin(async move {
+            res.text("ok");
+            Ok(None)
+          })
+        }),
+        RouteOptions::new(),
+      )
+      .unwrap();
+    let r = server.inject(Request::new("POST", format!("/dyn/{j}/99"), Headers::new(), None, BodyLimit::default())).await;
+    assert_eq!(r.status, 405);
+    assert_eq!(r.headers.get("allow").as_deref(), Some("GET, HEAD"));
+    h.dispose();
+    let r404 = server.inject(Request::new("GET", format!("/dyn/{j}/99"), Headers::new(), None, BodyLimit::default())).await;
+    assert_eq!(r404.status, 404);
+  }
+  for t in tasks {
+    t.await.unwrap();
+  }
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[test]
+fn mime_type_lookup_case_insensitive_and_edge_cases() {
+  use cordis_server::static_files::mime_type_for_path;
+  assert_eq!(mime_type_for_path("/index.HTML"), "text/html; charset=utf-8");
+  assert_eq!(mime_type_for_path("/assets/app.Mjs"), "text/javascript; charset=utf-8");
+  assert_eq!(mime_type_for_path("/img/logo.PNG"), "image/png");
+  assert_eq!(mime_type_for_path("/fonts/a.WOFF2"), "font/woff2");
+  assert_eq!(mime_type_for_path("/bin/mod.wasm"), "application/wasm");
+  assert_eq!(mime_type_for_path("/archive.tar.gz"), "application/octet-stream");
+  assert_eq!(mime_type_for_path("/no_extension"), "application/octet-stream");
+  assert_eq!(mime_type_for_path("/emoji.🦀"), "application/octet-stream");
+}

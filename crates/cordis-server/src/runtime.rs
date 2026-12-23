@@ -27,6 +27,15 @@ pub type BoxByteStream = Pin<Box<dyn Stream<Item = Res<Bytes>> + Send>>;
 pub use ntex::util::Bytes as NativeBytes;
 #[cfg(not(target_arch = "wasm32"))]
 pub type BoxNativeByteStream = Pin<Box<dyn Stream<Item = Res<NativeBytes>> + Send>>;
+#[cfg(not(target_arch = "wasm32"))]
+type InnerBytes = ntex::util::Bytes;
+#[cfg(target_arch = "wasm32")]
+type InnerBytes = Bytes;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn bytes_to_native(b: Bytes) -> ntex::util::Bytes {
+  if b.is_empty() { ntex::util::Bytes::new() } else { ntex::util::Bytes::from(Vec::from(b)) }
+}
 
 fn herr(s: u16, m: &str) -> ServerError {
   HttpError::new(s, Some(m)).into()
@@ -243,7 +252,7 @@ impl Headers {
 
 enum IncomingBody {
   Empty,
-  Buffered(Bytes),
+  Buffered(InnerBytes),
   #[cfg(not(target_arch = "wasm32"))]
   NativeStream(BoxNativeByteStream),
   Consumed,
@@ -271,7 +280,17 @@ pub enum FinalizedBody {
 }
 impl FinalizedBody {
   fn from_bytes(b: Bytes) -> Self {
-    if b.is_empty() { Self::Empty } else { Self::Bytes(b) }
+    if b.is_empty() {
+      return Self::Empty;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      Self::NativeBytes(bytes_to_native(b))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      Self::Bytes(b)
+    }
   }
   #[cfg(not(target_arch = "wasm32"))]
   fn from_native_bytes(b: ntex::util::Bytes) -> Self {
@@ -338,7 +357,7 @@ struct RequestInner {
   method: Cow<'static, str>,
   url: String,
   path_len: usize,
-  query: Vec<(String, String)>,
+  query: OnceLock<Vec<(String, String)>>,
   headers: Headers,
   body: Mutex<IncomingBody>,
   body_limit: Mutex<BodyLimit>,
@@ -367,15 +386,12 @@ impl Request {
     Self::build(canonical_method(m), url, h, body, lim, remote_ip, true)
   }
   fn build(method: Cow<'static, str>, url: String, headers: Headers, body: IncomingBody, lim: BodyLimit, remote_ip: Option<std::net::IpAddr>, valid_target: bool) -> Self {
-    let (path_len, query) = match url.split_once('?') {
-      Some((p, q)) => (p.len(), url::form_urlencoded::parse(q.as_bytes()).into_owned().collect()),
-      None => (url.len(), Vec::new()),
-    };
+    let path_len = url.find('?').unwrap_or(url.len());
     let inner = RequestInner {
       method,
       url,
       path_len,
-      query,
+      query: OnceLock::new(),
       headers,
       body: Mutex::new(body),
       body_limit: Mutex::new(lim),
@@ -400,13 +416,16 @@ impl Request {
     &self.inner.url[..self.inner.path_len]
   }
   pub fn query(&self) -> &[(String, String)] {
-    &self.inner.query
+    if self.inner.path_len == self.inner.url.len() {
+      return &[];
+    }
+    self.inner.query.get_or_init(|| url::form_urlencoded::parse(&self.inner.url.as_bytes()[self.inner.path_len + 1..]).into_owned().collect()).as_slice()
   }
   pub fn query_param(&self, key: &str) -> Option<&str> {
-    self.inner.query.iter().find_map(|(k, v)| (k == key).then_some(v.as_str()))
+    self.query().iter().find_map(|(k, v)| (k == key).then_some(v.as_str()))
   }
   pub fn query_as<T: DeserializeOwned>(&self) -> Res<T> {
-    let raw = self.inner.url.split_once('?').map_or("", |(_, q)| q);
+    let raw = if self.inner.path_len == self.inner.url.len() { "" } else { &self.inner.url[self.inner.path_len + 1..] };
     serde_urlencoded::from_str(raw).map_err(|e| HttpError::new(400, Some(e.to_string())).with_code("INVALID_QUERY").into())
   }
   pub fn remote_addr(&self) -> Option<&str> {
@@ -486,7 +505,11 @@ impl Request {
     match std::mem::replace(&mut *lock(&self.inner.body), IncomingBody::Consumed) {
       IncomingBody::Empty => Ok(Box::pin(stream::empty())),
       IncomingBody::Buffered(b) if lim.is_some_and(|m| b.len() > m) => Err(payload_too_large()),
-      IncomingBody::Buffered(b) => Ok(Box::pin(stream::once(async move { Ok(b) }))),
+      IncomingBody::Buffered(b) => {
+        #[cfg(not(target_arch = "wasm32"))]
+        let b = Bytes::from_owner(b);
+        Ok(Box::pin(stream::once(async move { Ok(b) })))
+      }
       #[cfg(not(target_arch = "wasm32"))]
       IncomingBody::NativeStream(s) => {
         let Some(max) = lim else {
@@ -513,7 +536,16 @@ impl Request {
     match body {
       IncomingBody::Empty => Ok(Vec::new()),
       IncomingBody::Buffered(b) if lim.is_some_and(|m| b.len() > m) => Err(payload_too_large()),
-      IncomingBody::Buffered(b) => Ok(b.into()),
+      IncomingBody::Buffered(b) => {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+          Ok(b.to_vec())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+          Ok(b.into())
+        }
+      }
       #[cfg(not(target_arch = "wasm32"))]
       IncomingBody::NativeStream(mut s) => {
         let mut out = Vec::new();
@@ -1143,9 +1175,6 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 #[cfg(not(target_arch = "wasm32"))]
-type RawMatch<'a> = (u64, Vec<&'a str>, Option<Cow<'a, str>>);
-
-#[cfg(not(target_arch = "wasm32"))]
 fn next_seg(s: &str) -> Option<(&str, &str)> {
   let s = s.trim_start_matches('/');
   if s.is_empty() {
@@ -1206,161 +1235,373 @@ impl RouteParams {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Default)]
-struct RadixNode {
-  stat: HashMap<String, RadixNode>,
-  param: Option<Box<RadixNode>>,
-  wc: BTreeSet<u64>,
-  ids: BTreeSet<u64>,
-}
+const M_GET: u16 = 1 << 0;
 #[cfg(not(target_arch = "wasm32"))]
-impl RadixNode {
-  fn empty(&self) -> bool {
-    self.stat.is_empty() && self.param.is_none() && self.wc.is_empty() && self.ids.is_empty()
+const M_HEAD: u16 = 1 << 1;
+#[cfg(not(target_arch = "wasm32"))]
+const M_POST: u16 = 1 << 2;
+#[cfg(not(target_arch = "wasm32"))]
+const M_PUT: u16 = 1 << 3;
+#[cfg(not(target_arch = "wasm32"))]
+const M_PATCH: u16 = 1 << 4;
+#[cfg(not(target_arch = "wasm32"))]
+const M_DELETE: u16 = 1 << 5;
+#[cfg(not(target_arch = "wasm32"))]
+const M_OPTIONS: u16 = 1 << 6;
+#[cfg(not(target_arch = "wasm32"))]
+const M_TRACE: u16 = 1 << 7;
+#[cfg(not(target_arch = "wasm32"))]
+const M_CONNECT: u16 = 1 << 8;
+#[cfg(not(target_arch = "wasm32"))]
+const M_ALL: u16 = 1 << 9;
+#[cfg(not(target_arch = "wasm32"))]
+const M_CUSTOM: u16 = 1 << 10;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn method_bit(m: &str) -> u16 {
+  match m {
+    "get" => M_GET,
+    "head" => M_HEAD,
+    "post" => M_POST,
+    "put" => M_PUT,
+    "patch" => M_PATCH,
+    "delete" => M_DELETE,
+    "options" => M_OPTIONS,
+    "trace" => M_TRACE,
+    "connect" => M_CONNECT,
+    "all" => M_ALL,
+    _ => M_CUSTOM,
   }
-  fn insert(&mut self, segs: &[&str], id: u64) {
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn request_match_mask(m: &str) -> u16 {
+  match m {
+    "head" => M_HEAD | M_GET | M_ALL,
+    "all" => M_ALL,
+    other => method_bit(other) | M_ALL,
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn method_matches(entry_mask: u16, entry_method: &str, req_mask: u16, req_method: &str) -> bool {
+  (entry_mask & req_mask) != 0 && (entry_mask != M_CUSTOM || entry_method == req_method)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn format_allow_header_from_mask(mut mask: u16) -> String {
+  if (mask & M_GET) != 0 {
+    mask |= M_HEAD;
+  }
+  const ORDERED: [(u16, &str); 9] =
+    [(M_CONNECT, "CONNECT"), (M_DELETE, "DELETE"), (M_GET, "GET"), (M_HEAD, "HEAD"), (M_OPTIONS, "OPTIONS"), (M_PATCH, "PATCH"), (M_POST, "POST"), (M_PUT, "PUT"), (M_TRACE, "TRACE")];
+  let mut out = String::new();
+  for (bit, name) in ORDERED {
+    if (mask & bit) != 0 {
+      if !out.is_empty() {
+        out.push_str(", ");
+      }
+      out.push_str(name);
+    }
+  }
+  out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn path_segs(raw: &str) -> Vec<&str> {
+  let t = raw.trim().trim_matches('/');
+  if t.is_empty() { Vec::new() } else { t.split('/').filter(|s| !s.is_empty()).collect() }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn build_route_params(pnames: &[String], wname: Option<&str>, vals: &[&str], wc: Option<Cow<'_, str>>) -> RouteParams {
+  let wc = wc.map(Cow::into_owned);
+  if pnames.is_empty() && wname.is_none() {
+    return RouteParams { named: BTreeMap::new(), wildcard: wc };
+  }
+  let mut named: BTreeMap<_, _> = pnames.iter().zip(vals.iter()).map(|(k, v)| (k.clone(), decode_percent_lenient(v).into_owned())).collect();
+  if let (Some(wn), Some(wv)) = (wname, &wc) {
+    named.insert(wn.to_owned(), wv.clone());
+  }
+  RouteParams { named, wildcard: wc }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct CompiledRoute<E> {
+  id: u64,
+  method_mask: u16,
+  method: String,
+  params: Vec<String>,
+  wildcard: Option<String>,
+  entry: E,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct ExactPathEntry<E> {
+  method_mask: u16,
+  routes: Vec<CompiledRoute<E>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct DynamicRadixNode<E> {
+  subtree_mask: u16,
+  stat: hashbrown::HashMap<String, DynamicRadixNode<E>>,
+  param: Option<Box<DynamicRadixNode<E>>>,
+  wc: Vec<CompiledRoute<E>>,
+  ids: Vec<CompiledRoute<E>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<E> Default for DynamicRadixNode<E> {
+  fn default() -> Self {
+    Self { subtree_mask: 0, stat: hashbrown::HashMap::new(), param: None, wc: Vec::new(), ids: Vec::new() }
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<E: Clone> DynamicRadixNode<E> {
+  fn insert(&mut self, segs: &[&str], route: CompiledRoute<E>) {
+    self.subtree_mask |= route.method_mask;
     let Some((&h, rest)) = segs.split_first() else {
-      self.ids.insert(id);
+      self.ids.push(route);
       return;
     };
     if h.starts_with('*') {
-      self.wc.insert(id);
+      self.wc.push(route);
     } else if h.starts_with(':') {
-      self.param.get_or_insert_with(Box::default).insert(rest, id);
+      self.param.get_or_insert_with(Box::default).insert(rest, route);
     } else {
-      self.stat.entry(h.to_owned()).or_default().insert(rest, id);
+      self.stat.entry(h.to_owned()).or_default().insert(rest, route);
     }
   }
-  fn remove(&mut self, segs: &[&str], id: u64) -> bool {
-    let Some((&h, rest)) = segs.split_first() else {
-      self.ids.remove(&id);
-      return self.empty();
-    };
-    if h.starts_with('*') {
-      self.wc.remove(&id);
-    } else if h.starts_with(':') {
-      if self.param.as_mut().is_some_and(|c| c.remove(rest, id)) {
-        self.param = None;
-      }
-    } else if self.stat.get_mut(h).is_some_and(|c| c.remove(rest, id)) {
-      self.stat.remove(h);
+
+  fn match_into<'a>(&self, path: &'a str, req_mask: u16, req_method: &str, cap: &mut Vec<&'a str>, out: &mut Vec<(u64, E, RouteParams)>) {
+    if (self.subtree_mask & req_mask) == 0 {
+      return;
     }
-    self.empty()
-  }
-  fn match_into<'a>(&self, path: &'a str, cap: &mut Vec<&'a str>, out: &mut Vec<RawMatch<'a>>) {
     let Some((h, rest)) = next_seg(path) else {
-      for &id in &self.ids {
-        out.push((id, cap.clone(), None));
+      for r in &self.ids {
+        if method_matches(r.method_mask, &r.method, req_mask, req_method) {
+          out.push((r.id, r.entry.clone(), build_route_params(&r.params, r.wildcard.as_deref(), cap, None)));
+        }
       }
-      for &id in &self.wc {
-        out.push((id, cap.clone(), Some(Cow::Borrowed(""))));
+      for r in &self.wc {
+        if method_matches(r.method_mask, &r.method, req_mask, req_method) {
+          out.push((r.id, r.entry.clone(), build_route_params(&r.params, r.wildcard.as_deref(), cap, Some(Cow::Borrowed("")))));
+        }
       }
       return;
     };
     if let Some(c) = self.stat.get(h) {
-      c.match_into(rest, cap, out);
+      c.match_into(rest, req_mask, req_method, cap, out);
     }
     if let Some(ref c) = self.param {
       cap.push(h);
-      c.match_into(rest, cap, out);
+      c.match_into(rest, req_mask, req_method, cap, out);
       cap.pop();
     }
     if !self.wc.is_empty() {
-      let v = decode_wildcard(path);
-      for &id in &self.wc {
-        out.push((id, cap.clone(), Some(v.clone())));
+      let mut decoded: Option<Cow<'a, str>> = None;
+      for r in &self.wc {
+        if method_matches(r.method_mask, &r.method, req_mask, req_method) {
+          let v = decoded.get_or_insert_with(|| decode_wildcard(path));
+          out.push((r.id, r.entry.clone(), build_route_params(&r.params, r.wildcard.as_deref(), cap, Some(v.clone()))));
+        }
+      }
+    }
+  }
+
+  fn collect_other_mask(&self, path: &str, mask: &mut u16) {
+    if (self.subtree_mask & !M_ALL) == 0 {
+      return;
+    }
+    let Some((h, rest)) = next_seg(path) else {
+      for r in &self.ids {
+        *mask |= r.method_mask & !M_ALL;
+      }
+      for r in &self.wc {
+        *mask |= r.method_mask & !M_ALL;
+      }
+      return;
+    };
+    if let Some(c) = self.stat.get(h) {
+      c.collect_other_mask(rest, mask);
+    }
+    if let Some(ref c) = self.param {
+      c.collect_other_mask(rest, mask);
+    }
+    for r in &self.wc {
+      *mask |= r.method_mask & !M_ALL;
+    }
+  }
+
+  fn collect_other_entries<'a>(&self, path: &'a str, req_mask: u16, req_method: &str, cap: &mut Vec<&'a str>, out: &mut Vec<(E, RouteParams)>) {
+    if (self.subtree_mask & !M_ALL) == 0 {
+      return;
+    }
+    let Some((h, rest)) = next_seg(path) else {
+      for r in &self.ids {
+        if r.method_mask != M_ALL && !method_matches(r.method_mask, &r.method, req_mask, req_method) {
+          out.push((r.entry.clone(), build_route_params(&r.params, r.wildcard.as_deref(), cap, None)));
+        }
+      }
+      for r in &self.wc {
+        if r.method_mask != M_ALL && !method_matches(r.method_mask, &r.method, req_mask, req_method) {
+          out.push((r.entry.clone(), build_route_params(&r.params, r.wildcard.as_deref(), cap, Some(Cow::Borrowed("")))));
+        }
+      }
+      return;
+    };
+    if let Some(c) = self.stat.get(h) {
+      c.collect_other_entries(rest, req_mask, req_method, cap, out);
+    }
+    if let Some(ref c) = self.param {
+      cap.push(h);
+      c.collect_other_entries(rest, req_mask, req_method, cap, out);
+      cap.pop();
+    }
+    if !self.wc.is_empty() {
+      let mut decoded: Option<Cow<'a, str>> = None;
+      for r in &self.wc {
+        if r.method_mask != M_ALL && !method_matches(r.method_mask, &r.method, req_mask, req_method) {
+          let v = decoded.get_or_insert_with(|| decode_wildcard(path));
+          out.push((r.entry.clone(), build_route_params(&r.params, r.wildcard.as_deref(), cap, Some(v.clone()))));
+        }
       }
     }
   }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Default)]
-struct RouteIndex {
-  by_method: HashMap<String, RadixNode>,
-  routes: HashMap<u64, (String, String, Vec<String>, Option<String>)>,
+enum RouteLookup<E> {
+  Matched(Vec<(E, RouteParams)>),
+  MethodNotAllowed(String),
+  OtherMethods(Vec<(E, RouteParams)>),
+  NotFound,
 }
+
 #[cfg(not(target_arch = "wasm32"))]
-impl RouteIndex {
-  fn segs(raw: &str) -> Vec<&str> {
-    let t = raw.trim().trim_matches('/');
-    if t.is_empty() { Vec::new() } else { t.split('/').filter(|s| !s.is_empty()).collect() }
+struct RouteSnapshot<E> {
+  exact: hashbrown::HashMap<String, ExactPathEntry<E>>,
+  dynamic_root: DynamicRadixNode<E>,
+  has_dynamic: bool,
+  descriptors: Vec<crate::protocol::RouteDescriptor>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<E> Default for RouteSnapshot<E> {
+  fn default() -> Self {
+    Self { exact: hashbrown::HashMap::new(), dynamic_root: DynamicRadixNode::default(), has_dynamic: false, descriptors: Vec::new() }
   }
-  pub fn insert(&mut self, id: u64, method: &str, pattern: &str) {
-    let method = method.to_ascii_lowercase();
-    let norm = RoutePath::new(pattern).0;
-    let segs = Self::segs(&norm);
-    let (mut params, mut wc) = (Vec::new(), None);
-    for &s in &segs {
-      if let Some(w) = s.strip_prefix('*') {
-        wc = (!w.is_empty()).then(|| w.to_owned());
-        break;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<E: Clone> RouteSnapshot<E> {
+  fn build(mut items: Vec<(u64, String, String, crate::protocol::RouteDescriptor, E)>) -> Self {
+    items.sort_by_key(|(id, _, _, _, _)| *id);
+    let mut exact: hashbrown::HashMap<String, ExactPathEntry<E>> = hashbrown::HashMap::new();
+    let mut dynamic_root = DynamicRadixNode::default();
+    let mut has_dynamic = false;
+    let mut descriptors = Vec::with_capacity(items.len());
+    for (id, method, pattern, desc, entry) in items {
+      descriptors.push(desc);
+      let norm = RoutePath::new(&pattern).0;
+      let segs = path_segs(&norm);
+      let method_mask = method_bit(&method);
+      let mut params = Vec::new();
+      let mut wildcard = None;
+      let mut is_dynamic = false;
+      for &s in &segs {
+        if let Some(w) = s.strip_prefix('*') {
+          is_dynamic = true;
+          wildcard = (!w.is_empty()).then(|| w.to_owned());
+          break;
+        }
+        if let Some(p) = s.strip_prefix(':') {
+          is_dynamic = true;
+          params.push(p.to_owned());
+        }
       }
-      if let Some(p) = s.strip_prefix(':') {
-        params.push(p.to_owned());
+      let compiled = CompiledRoute { id, method_mask, method, params, wildcard, entry };
+      if is_dynamic {
+        has_dynamic = true;
+        dynamic_root.insert(&segs, compiled);
+      } else {
+        let key = segs.join("/");
+        let slot = exact.entry(key).or_insert_with(|| ExactPathEntry { method_mask: 0, routes: Vec::new() });
+        slot.method_mask |= method_mask;
+        slot.routes.push(compiled);
       }
     }
-    self.by_method.entry(method.clone()).or_default().insert(&segs, id);
-    self.routes.insert(id, (method, norm, params, wc));
+    Self { exact, dynamic_root, has_dynamic, descriptors }
   }
-  pub fn remove(&mut self, id: u64) {
-    if let Some((method, pat, _, _)) = self.routes.remove(&id)
-      && let Some(node) = self.by_method.get_mut(&method)
-      && node.remove(&Self::segs(&pat), id)
-    {
-      self.by_method.remove(&method);
-    }
-  }
-  fn collect_matches(&self, mut raw: Vec<RawMatch<'_>>) -> Vec<(u64, RouteParams)> {
-    if raw.len() > 1 && !raw.is_sorted_by_key(|x| x.0) {
-      raw.sort_by_key(|x| x.0);
-    }
-    raw
-      .into_iter()
-      .filter_map(|(id, vals, wc)| {
-        let (_, _, pnames, wname) = self.routes.get(&id)?;
-        let wc = wc.map(Cow::into_owned);
-        let params = if pnames.is_empty() && wname.is_none() {
-          RouteParams { named: BTreeMap::new(), wildcard: wc }
-        } else {
-          let mut named: BTreeMap<_, _> = pnames.iter().zip(vals).map(|(k, v)| (k.clone(), decode_percent_lenient(v).into_owned())).collect();
-          if let (Some(wn), Some(wv)) = (wname, &wc) {
-            named.insert(wn.clone(), wv.clone());
-          }
-          RouteParams { named, wildcard: wc }
-        };
-        Some((id, params))
-      })
-      .collect()
-  }
-  pub fn match_for_method(&self, method: &str, path: &str) -> Vec<(u64, RouteParams)> {
+
+  fn lookup(&self, method: &str, path: &str, has_route_check: bool) -> RouteLookup<E> {
     let trimmed = path.trim().trim_matches('/');
-    let (mut raw, mut cap) = (Vec::new(), Vec::new());
-    if let Some(node) = self.by_method.get(method) {
-      node.match_into(trimmed, &mut cap, &mut raw);
-    }
-    if method != "all"
-      && let Some(node) = self.by_method.get("all")
-    {
-      node.match_into(trimmed, &mut cap, &mut raw);
-    }
-    if method == "head"
-      && let Some(node) = self.by_method.get("get")
-    {
-      node.match_into(trimmed, &mut cap, &mut raw);
-    }
-    self.collect_matches(raw)
-  }
-  pub fn match_other_methods(&self, method: &str, path: &str) -> Vec<(u64, RouteParams)> {
-    let trimmed = path.trim().trim_matches('/');
-    let (mut raw, mut cap) = (Vec::new(), Vec::new());
-    for (m, node) in &self.by_method {
-      if m == "all" || m == method || (method == "head" && m == "get") {
-        continue;
+    let exact_key: Cow<'_, str> = if trimmed.contains("//") { Cow::Owned(path_segs(trimmed).join("/")) } else { Cow::Borrowed(trimmed) };
+    let req_mask = request_match_mask(method);
+    let exact_hit = self.exact.get(exact_key.as_ref());
+
+    if !self.has_dynamic {
+      let Some(ex) = exact_hit else {
+        return RouteLookup::NotFound;
+      };
+      if (ex.method_mask & req_mask) != 0 {
+        let matched: Vec<_> = ex.routes.iter().filter(|r| method_matches(r.method_mask, &r.method, req_mask, method)).map(|r| (r.entry.clone(), RouteParams::default())).collect();
+        if !matched.is_empty() {
+          return RouteLookup::Matched(matched);
+        }
       }
-      node.match_into(trimmed, &mut cap, &mut raw);
+      let other_mask = ex.method_mask & !M_ALL;
+      if other_mask == 0 {
+        return RouteLookup::NotFound;
+      }
+      if !has_route_check && (other_mask & M_CUSTOM) == 0 {
+        return RouteLookup::MethodNotAllowed(format_allow_header_from_mask(other_mask));
+      }
+      let others: Vec<_> =
+        ex.routes.iter().filter(|r| r.method_mask != M_ALL && !method_matches(r.method_mask, &r.method, req_mask, method)).map(|r| (r.entry.clone(), RouteParams::default())).collect();
+      return if others.is_empty() { RouteLookup::NotFound } else { RouteLookup::OtherMethods(others) };
     }
-    self.collect_matches(raw)
+
+    let mut raw: Vec<(u64, E, RouteParams)> = Vec::new();
+    if let Some(ex) = exact_hit
+      && (ex.method_mask & req_mask) != 0
+    {
+      for r in &ex.routes {
+        if method_matches(r.method_mask, &r.method, req_mask, method) {
+          raw.push((r.id, r.entry.clone(), RouteParams::default()));
+        }
+      }
+    }
+    let mut cap = Vec::new();
+    self.dynamic_root.match_into(trimmed, req_mask, method, &mut cap, &mut raw);
+    if !raw.is_empty() {
+      if raw.len() > 1 && !raw.is_sorted_by_key(|x| x.0) {
+        raw.sort_by_key(|x| x.0);
+      }
+      return RouteLookup::Matched(raw.into_iter().map(|(_, e, p)| (e, p)).collect());
+    }
+
+    let mut other_mask = exact_hit.map_or(0, |ex| ex.method_mask & !M_ALL);
+    self.dynamic_root.collect_other_mask(trimmed, &mut other_mask);
+    if other_mask == 0 {
+      return RouteLookup::NotFound;
+    }
+    if !has_route_check && (other_mask & M_CUSTOM) == 0 {
+      return RouteLookup::MethodNotAllowed(format_allow_header_from_mask(other_mask));
+    }
+    let mut others = Vec::new();
+    if let Some(ex) = exact_hit {
+      for r in &ex.routes {
+        if r.method_mask != M_ALL && !method_matches(r.method_mask, &r.method, req_mask, method) {
+          others.push((r.entry.clone(), RouteParams::default()));
+        }
+      }
+    }
+    cap.clear();
+    self.dynamic_root.collect_other_entries(trimmed, req_mask, method, &mut cap, &mut others);
+    if others.is_empty() { RouteLookup::NotFound } else { RouteLookup::OtherMethods(others) }
   }
 }
 
@@ -1404,7 +1645,7 @@ struct PrefixIndex {
 impl PrefixIndex {
   pub fn insert(&mut self, id: u64, prefix: &str) {
     let norm = RoutePath::new(prefix).0;
-    let segs = RouteIndex::segs(&norm);
+    let segs = path_segs(&norm);
     self.root.insert(&segs, id);
     self.entries.insert(id, segs.into_iter().map(str::to_owned).collect());
   }
@@ -1488,6 +1729,45 @@ pub mod http {
         })
         .reduce(|a, b| if b.1 > a.1 { b } else { a })
         .map(|x| x.0)
+    }
+    #[cfg(all(not(target_arch = "wasm32"), feature = "static-files"))]
+    pub(crate) fn negotiate_precompressed(header: &str) -> &'static [(&'static str, &'static str)] {
+      let (mut br, mut gzip, mut wc) = (None::<f32>, None::<f32>, 0.0f32);
+      for item in header.split(',') {
+        let (k, r) = item.split_once(';').unwrap_or((item, ""));
+        let k = k.trim();
+        if k.is_empty() {
+          continue;
+        }
+        let q = match r.split(';').find_map(|p| {
+          let (pk, pv) = p.trim().split_once('=')?;
+          pk.trim().eq_ignore_ascii_case("q").then(|| pv.trim().parse::<f32>().ok().filter(|v| v.is_finite() && (0.0..=1.0).contains(v)))
+        }) {
+          Some(Some(v)) => v,
+          Some(None) => continue,
+          None => 1.0,
+        };
+        if k == "*" {
+          wc = wc.max(q);
+        } else if k.eq_ignore_ascii_case("br") {
+          br = Some(br.map_or(q, |prev| prev.max(q)));
+        } else if k.eq_ignore_ascii_case("gzip") || k.eq_ignore_ascii_case("x-gzip") {
+          gzip = Some(gzip.map_or(q, |prev| prev.max(q)));
+        }
+      }
+      let (qb, qg) = (br.unwrap_or(wc), gzip.unwrap_or(wc));
+      match (qb > 0.0, qg > 0.0) {
+        (true, true) => {
+          if qg > qb {
+            &[("gzip", ".gz"), ("br", ".br")]
+          } else {
+            &[("br", ".br"), ("gzip", ".gz")]
+          }
+        }
+        (true, false) => &[("br", ".br")],
+        (false, true) => &[("gzip", ".gz")],
+        (false, false) => &[],
+      }
     }
   }
 
@@ -1928,7 +2208,7 @@ pub mod http {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod server {
-  use super::{FinalizedBody, Headers, HttpResponseData, IncomingBody, PrefixIndex, Request, Response, RouteIndex, RouteParams, RoutePath, to_json_vec};
+  use super::{FinalizedBody, Headers, HttpResponseData, IncomingBody, PrefixIndex, Request, Response, RouteLookup, RouteParams, RoutePath, RouteSnapshot, bytes_to_native, to_json_vec};
   use crate::events::*;
   #[cfg(feature = "compression")]
   use crate::http::compression::{apply_compression_headers, compress_bytes_native_async, compress_stream_to_native, select_compression};
@@ -1936,6 +2216,7 @@ pub mod server {
   #[cfg(feature = "tls")]
   use crate::tls::build_ntex_tls_server_config;
   use crate::wasm::*;
+  use arc_swap::ArcSwap;
   use bytes::Bytes;
   use cordis_core::lock::{into_inner, lock, read, write};
   use cordis_core::{Context, EffectOutput, Service};
@@ -1995,9 +2276,14 @@ pub mod server {
   }
 
   #[derive(Default)]
-  struct RouteTable {
-    index: RouteIndex,
-    routes: HashMap<u64, Arc<RouteEntry>>,
+  struct RouteRegistry {
+    entries: HashMap<u64, (String, String, Arc<RouteEntry>)>,
+  }
+  impl RouteRegistry {
+    fn snapshot(&self) -> RouteSnapshot<Arc<RouteEntry>> {
+      let items = self.entries.iter().map(|(&id, (method, full, entry))| (id, method.clone(), full.clone(), (*entry.0).clone(), Arc::clone(entry))).collect();
+      RouteSnapshot::build(items)
+    }
   }
 
   #[derive(Default)]
@@ -2016,7 +2302,8 @@ pub mod server {
     next_route_id: AtomicU64,
     next_fallback_id: AtomicU64,
     next_req_id: AtomicU64,
-    routes: RwLock<RouteTable>,
+    routes_mu: Mutex<RouteRegistry>,
+    routes: ArcSwap<RouteSnapshot<Arc<RouteEntry>>>,
     fallbacks: RwLock<FallbackTable>,
     runtime: Mutex<Option<NtexRuntime>>,
   }
@@ -2038,9 +2325,10 @@ pub mod server {
   impl RouteHandle {
     pub fn dispose(&self) {
       if !self.disposed.swap(true, Ordering::AcqRel) {
-        let mut table = write(&self.state.routes);
-        table.routes.remove(&self.id);
-        table.index.remove(self.id);
+        let mut reg = lock(&self.state.routes_mu);
+        if reg.entries.remove(&self.id).is_some() {
+          self.state.routes.store(Arc::new(reg.snapshot()));
+        }
       }
     }
   }
@@ -2191,7 +2479,8 @@ pub mod server {
         next_route_id: AtomicU64::new(1),
         next_fallback_id: AtomicU64::new(1),
         next_req_id: AtomicU64::new(1),
-        routes: RwLock::default(),
+        routes_mu: Mutex::default(),
+        routes: ArcSwap::from_pointee(RouteSnapshot::default()),
         fallbacks: RwLock::default(),
         runtime: Mutex::new(None),
       });
@@ -2265,9 +2554,7 @@ pub mod server {
       self.routes()
     }
     pub fn routes(&self) -> Vec<RouteDescriptor> {
-      let mut v: Vec<_> = read(&self.state.routes).routes.values().map(|e| (*e.0).clone()).collect();
-      v.sort_by_key(|d| d.id);
-      v
+      self.state.routes.load().descriptors.clone()
     }
     fn resolve_prefix(&self, ctx: &Context) -> String {
       self.resolve_intercept(ctx).path.map(prefix_from_path).unwrap_or_default()
@@ -2282,9 +2569,9 @@ pub mod server {
       let handle = Arc::new(RouteHandle { id, state: Arc::clone(&self.state), disposed: AtomicBool::new(false) });
       let rd = Arc::clone(&handle);
       on_dispose(ctx, "server.http_route", move || rd.dispose())?;
-      let mut table = write(&self.state.routes);
-      table.routes.insert(id, Arc::new((desc, h)));
-      table.index.insert(id, &method, &full);
+      let mut reg = lock(&self.state.routes_mu);
+      reg.entries.insert(id, (method, full, Arc::new((desc, h))));
+      self.state.routes.store(Arc::new(reg.snapshot()));
       Ok(handle)
     }
     pub fn on<F, Fut>(&self, ctx: &Context, m: &str, p: impl Into<RoutePath>, h: F) -> RouteRes
@@ -2788,28 +3075,22 @@ pub mod server {
       }
     }
     let method = lowercase_method(req.method());
-    let (mut matched, other_methods) = {
-      let table = read(&state.routes);
-      let matched: Vec<_> = table.index.match_for_method(&method, req.path()).into_iter().filter_map(|(id, params)| table.routes.get(&id).map(|e| (Arc::clone(e), params))).collect();
-      let other = if matched.is_empty() {
-        table.index.match_other_methods(&method, req.path()).into_iter().filter_map(|(id, params)| table.routes.get(&id).map(|e| (Arc::clone(&e.0), params))).collect()
-      } else {
-        Vec::new()
-      };
-      (matched, other)
-    };
-    if matched.is_empty() {
-      if !other_methods.is_empty() {
-        let has_route_check = state.ctx.has_hooks_of::<ServerRouteCheckEvent>();
+    let has_route_check = state.ctx.has_hooks_of::<ServerRouteCheckEvent>();
+    let mut matched = match state.routes.load().lookup(&method, req.path(), has_route_check) {
+      RouteLookup::Matched(m) => m,
+      RouteLookup::MethodNotAllowed(allow_hdr) => {
+        return Err(HttpError::new(405, Some("Method Not Allowed")).with_header("allow", allow_hdr).into());
+      }
+      RouteLookup::OtherMethods(other_methods) => {
         let mut allowed = BTreeSet::new();
-        for (desc, params) in other_methods {
+        for (entry, params) in other_methods {
           if has_route_check {
-            let check = ServerRouteCheckPayload { req: req.with_params(params), route: Arc::clone(&desc) };
+            let check = ServerRouteCheckPayload { req: req.with_params(params), route: Arc::clone(&entry.0) };
             if state.ctx.events().bail::<ServerRouteCheckEvent, bool>(&check).ok() == Some(Some(true)) {
               continue;
             }
           }
-          let RouteKind::Http { method: ref rm } = desc.kind;
+          let RouteKind::Http { method: ref rm } = entry.0.kind;
           let up = rm.to_ascii_uppercase();
           if up == "GET" {
             allowed.insert("HEAD".to_owned());
@@ -2820,12 +3101,18 @@ pub mod server {
           let allow_hdr = allowed.into_iter().collect::<Vec<_>>().join(", ");
           return Err(HttpError::new(405, Some("Method Not Allowed")).with_header("allow", allow_hdr).into());
         }
+        if !run_fallbacks(state, req, res).await? {
+          return Err(HttpError::new(404, Some("Not Found")).into());
+        }
+        return Ok(());
       }
-      if !run_fallbacks(state, req, res).await? {
-        return Err(HttpError::new(404, Some("Not Found")).into());
+      RouteLookup::NotFound => {
+        if !run_fallbacks(state, req, res).await? {
+          return Err(HttpError::new(404, Some("Not Found")).into());
+        }
+        return Ok(());
       }
-      return Ok(());
-    }
+    };
     let out = if matched.len() == 1 {
       let (entry, params) = matched.pop().expect("len == 1");
       let route_req = if params.named.is_empty() && params.wildcard.is_none() { req.clone() } else { req.with_params(params) };
@@ -2875,6 +3162,28 @@ pub mod server {
     })
   }
 
+  #[derive(serde::Serialize)]
+  struct ProblemErrorBody<'a> {
+    r#type: &'static str,
+    title: &'static str,
+    status: u16,
+    detail: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    issues: Option<&'a [ValidationIssue]>,
+  }
+
+  #[derive(serde::Serialize)]
+  struct LegacyErrorBody<'a> {
+    status: u16,
+    message: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    issues: Option<&'a [ValidationIssue]>,
+  }
+
   async fn handle_error(state: &Arc<ServerState>, req: &Request, res: &Response, err: ServerError) {
     if state.ctx.has_hooks_of::<ServerErrorEvent>() {
       let p = Arc::new(ServerErrorPayload { error: err.clone(), req: req.clone(), res: res.clone() });
@@ -2895,55 +3204,71 @@ pub mod server {
     for (k, v) in extra {
       res.append_header(k, v);
     }
-    let (ct, mut obj) = match state.config.error_format {
-      ErrorFormat::ProblemDetails => {
-        let t = default_status_message(status);
-        ("application/problem+json", serde_json::json!({ "type": "about:blank", "title": t, "status": status, "detail": msg }))
-      }
-      ErrorFormat::Legacy => ("application/json", serde_json::json!({ "status": status, "message": msg })),
+    let (ct, body) = match state.config.error_format {
+      ErrorFormat::ProblemDetails => (
+        "application/problem+json",
+        to_json_vec(&ProblemErrorBody { r#type: "about:blank", title: default_status_message(status), status, detail: &msg, code: code.as_deref(), issues: issues.as_deref() }).unwrap_or_default(),
+      ),
+      ErrorFormat::Legacy => ("application/json", to_json_vec(&LegacyErrorBody { status, message: &msg, code: code.as_deref(), issues: issues.as_deref() }).unwrap_or_default()),
     };
-    if let Some(map) = obj.as_object_mut() {
-      if let Some(c) = code {
-        map.insert("code".into(), serde_json::json!(c));
-      }
-      if let Some(iss) = issues {
-        map.insert("issues".into(), serde_json::json!(iss));
-      }
-    }
-    res.set_header_str("content-type", ct).native_bytes(ntex::util::Bytes::from(to_json_vec(&obj).unwrap_or_default()));
+    res.set_header_str("content-type", ct).native_bytes(ntex::util::Bytes::from(body));
   }
 
   fn extract_ntex_body(mut payload: ntex::http::Payload) -> IncomingBody {
+    const EAGER_BODY_CAP: usize = 64 * 1024;
     if matches!(payload, ntex::http::Payload::None) {
       return IncomingBody::Empty;
     }
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-    let first = match std::pin::Pin::new(&mut payload).poll_next(&mut cx) {
-      std::task::Poll::Ready(None) => return IncomingBody::Empty,
-      std::task::Poll::Ready(Some(Err(e))) => {
-        let err = ServerError::internal(format!("payload read: {e}"));
-        return IncomingBody::NativeStream(Box::pin(futures_util::stream::once(async move { Err(err) })));
-      }
-      std::task::Poll::Ready(Some(Ok(chunk))) => match std::pin::Pin::new(&mut payload).poll_next(&mut cx) {
+    let mut first: Option<ntex::util::Bytes> = None;
+    let mut buf: Option<ntex::util::BytesMut> = None;
+    let mut total = 0usize;
+    loop {
+      match std::pin::Pin::new(&mut payload).poll_next(&mut cx) {
         std::task::Poll::Ready(None) => {
-          return if chunk.is_empty() { IncomingBody::Empty } else { IncomingBody::Buffered(Bytes::from_owner(chunk)) };
+          return match (buf, first) {
+            (Some(b), _) => IncomingBody::Buffered(b.freeze()),
+            (None, Some(c)) => IncomingBody::Buffered(c),
+            (None, None) => IncomingBody::Empty,
+          };
         }
-        std::task::Poll::Ready(Some(second)) => Some((chunk, Some(second))),
-        std::task::Poll::Pending => Some((chunk, None)),
-      },
-      std::task::Poll::Pending => None,
-    };
+        std::task::Poll::Ready(Some(Err(e))) => {
+          let err = ServerError::internal(format!("payload read: {e}"));
+          let head = buf.map(ntex::util::BytesMut::freeze).or(first);
+          return match head {
+            Some(c) => IncomingBody::NativeStream(Box::pin(futures_util::stream::iter([Ok(c), Err(err)]))),
+            None => IncomingBody::NativeStream(Box::pin(futures_util::stream::once(async move { Err(err) }))),
+          };
+        }
+        std::task::Poll::Ready(Some(Ok(chunk))) => {
+          if chunk.is_empty() {
+            continue;
+          }
+          total = total.saturating_add(chunk.len());
+          if let Some(b) = buf.as_mut() {
+            b.extend_from_slice(&chunk);
+          } else if let Some(prev) = first.take() {
+            let mut b = ntex::util::BytesMut::with_capacity(prev.len().saturating_add(chunk.len()));
+            b.extend_from_slice(&prev);
+            b.extend_from_slice(&chunk);
+            buf = Some(b);
+          } else {
+            first = Some(chunk);
+          }
+          if total >= EAGER_BODY_CAP {
+            break;
+          }
+        }
+        std::task::Poll::Pending => break,
+      }
+    }
+    let pre = buf.map(ntex::util::BytesMut::freeze).or(first);
     let (tx, mut rx) = mpsc::channel::<Res<ntex::util::Bytes>>(4);
     ntex::rt::spawn(async move {
-      if let Some((c1, maybe_c2)) = first {
-        if tx.send(Ok(c1)).await.is_err() {
-          return;
-        }
-        if let Some(c2) = maybe_c2
-          && tx.send(c2.map_err(|e| ServerError::internal(format!("payload read: {e}")))).await.is_err()
-        {
-          return;
-        }
+      if let Some(c) = pre
+        && tx.send(Ok(c)).await.is_err()
+      {
+        return;
       }
       while let Some(c) = payload.next().await {
         if tx.send(c.map_err(|e| ServerError::internal(format!("payload read: {e}")))).await.is_err() {
@@ -2989,9 +3314,9 @@ pub mod server {
       FinalizedBody::Head { content_length: Some(len) } => b.body(Body::from_message(SizedStream::new(len, futures_util::stream::empty::<Result<NB, BoxErr>>()))),
       FinalizedBody::Head { content_length: None } => b.body(Body::None),
       FinalizedBody::NativeBytes(d) => b.body(d),
-      FinalizedBody::Bytes(d) => b.body(NB::copy_from_slice(&d)),
+      FinalizedBody::Bytes(d) => b.body(bytes_to_native(d)),
       FinalizedBody::NativeStream { stream, content_length } => finish_stream(b, stream, content_length, std::convert::identity),
-      FinalizedBody::Stream { stream, content_length } => finish_stream(b, stream, content_length, |d| if d.is_empty() { NB::new() } else { NB::copy_from_slice(&d) }),
+      FinalizedBody::Stream { stream, content_length } => finish_stream(b, stream, content_length, bytes_to_native),
     };
     *r.headers_mut() = resp.headers.inner;
     if close {

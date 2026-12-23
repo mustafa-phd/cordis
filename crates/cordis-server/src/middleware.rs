@@ -710,9 +710,32 @@ pub mod static_files {
     }
   }
   pub fn mime_type_for_path(path: &str) -> &'static str {
-    const M: &str = "html=text/html; charset=utf-8|htm=text/html; charset=utf-8|css=text/css; charset=utf-8|js=text/javascript; charset=utf-8|mjs=text/javascript; charset=utf-8|json=application/json; charset=utf-8|txt=text/plain; charset=utf-8|md=text/plain; charset=utf-8|xml=application/xml; charset=utf-8|svg=image/svg+xml|png=image/png|jpg=image/jpeg|jpeg=image/jpeg|gif=image/gif|webp=image/webp|ico=image/x-icon|woff2=font/woff2|wasm=application/wasm|pdf=application/pdf";
     let ext = path.rsplit('.').next().unwrap_or("");
-    M.split('|').find_map(|p| p.split_once('=').filter(|(k, _)| k.eq_ignore_ascii_case(ext)).map(|x| x.1)).unwrap_or("application/octet-stream")
+    if ext.len() > 5 || !ext.is_ascii() {
+      return "application/octet-stream";
+    }
+    let mut buf = [0u8; 5];
+    for (dst, &b) in buf.iter_mut().zip(ext.as_bytes()) {
+      *dst = b.to_ascii_lowercase();
+    }
+    match &buf[..ext.len()] {
+      b"html" | b"htm" => "text/html; charset=utf-8",
+      b"css" => "text/css; charset=utf-8",
+      b"js" | b"mjs" => "text/javascript; charset=utf-8",
+      b"json" => "application/json; charset=utf-8",
+      b"txt" | b"md" => "text/plain; charset=utf-8",
+      b"xml" => "application/xml; charset=utf-8",
+      b"svg" => "image/svg+xml",
+      b"png" => "image/png",
+      b"jpg" | b"jpeg" => "image/jpeg",
+      b"gif" => "image/gif",
+      b"webp" => "image/webp",
+      b"ico" => "image/x-icon",
+      b"woff2" => "font/woff2",
+      b"wasm" => "application/wasm",
+      b"pdf" => "application/pdf",
+      _ => "application/octet-stream",
+    }
   }
   pub fn parse_single_byte_range(hdr: &str, total: u64) -> Result<Option<(u64, u64)>, &'static str> {
     let Some(spec) = hdr.trim().strip_prefix("bytes=") else {
@@ -864,23 +887,7 @@ pub mod static_files {
     let pre_encs: &[(&'static str, &'static str)] = if st.cfg.precompressed
       && let Some(ae) = req.headers().get_cow("accept-encoding")
     {
-      match crate::http::accept::negotiate_encodings(Some(&ae), &["br", "gzip"]) {
-        Some("br") => {
-          if crate::http::accept::negotiate_encodings(Some(&ae), &["gzip"]).is_some() {
-            &[("br", ".br"), ("gzip", ".gz")]
-          } else {
-            &[("br", ".br")]
-          }
-        }
-        Some("gzip") => {
-          if crate::http::accept::negotiate_encodings(Some(&ae), &["br"]).is_some() {
-            &[("gzip", ".gz"), ("br", ".br")]
-          } else {
-            &[("gzip", ".gz")]
-          }
-        }
-        _ => &[],
-      }
+      crate::http::accept::negotiate_precompressed(&ae)
     } else {
       &[]
     };

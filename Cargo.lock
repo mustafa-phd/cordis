@@ -562,6 +562,7 @@ dependencies = [
 name = "cordis-server"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "brotli",
  "bytes",
  "cordis-core",
@@ -571,6 +572,7 @@ dependencies = [
  "cordis-ssr",
  "flate2",
  "futures-util",
+ "hashbrown 0.17.2",
  "httpdate",
  "memchr",
  "ntex",
