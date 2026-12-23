@@ -174,6 +174,8 @@ pub struct FetchInit {
   pub allow_loopback: bool,
   pub tls: Option<Arc<HttpTlsConfig>>,
   pub proxy: Option<ResolvedProxy>,
+  #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+  pub(crate) resolved_tls: Option<([u8; 32], Arc<rustls::ClientConfig>)>,
 }
 
 pub struct HttpFetchPayload {

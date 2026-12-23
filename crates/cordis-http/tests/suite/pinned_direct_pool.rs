@@ -10,24 +10,17 @@ use tokio::sync::Notify;
 use url::Url;
 
 fn pinned_fetch_init(pinned_addrs: Vec<SocketAddr>, block_private_ips: bool, keep_alive: Option<bool>) -> FetchInit {
-  FetchInit {
-    method: "GET".to_owned(),
-    headers: HttpHeaders::new(),
-    body: RequestBody::Empty,
-    keep_alive,
-    redirect: RedirectMode::Manual,
-    max_redirects: None,
-    connect_timeout: Some(2_000),
-    headers_timeout: Some(2_000),
-    body_timeout: None,
-    max_body_bytes: None,
-    signal: None,
-    pinned_addrs: Some(pinned_addrs),
-    block_private_ips,
-    allow_loopback: false,
-    tls: None,
-    proxy: None,
-  }
+  let mut init = FetchInit::default();
+  init.method = "GET".to_owned();
+  init.headers = HttpHeaders::new();
+  init.body = RequestBody::Empty;
+  init.keep_alive = keep_alive;
+  init.redirect = RedirectMode::Manual;
+  init.connect_timeout = Some(2_000);
+  init.headers_timeout = Some(2_000);
+  init.pinned_addrs = Some(pinned_addrs);
+  init.block_private_ips = block_private_ips;
+  init
 }
 
 struct KeepAliveServer {

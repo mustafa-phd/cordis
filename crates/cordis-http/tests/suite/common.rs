@@ -231,3 +231,8 @@ pub(crate) fn tls_cache_read_guard_blocking() -> TlsCacheGuard {
 pub(crate) fn tls_cache_exclusive_guard() -> tokio::sync::RwLockWriteGuard<'static, ()> {
   TLS_CACHE_LOCK.blocking_write()
 }
+
+#[cfg(feature = "tls")]
+pub(crate) async fn tls_cache_write_guard() -> tokio::sync::RwLockWriteGuard<'static, ()> {
+  TLS_CACHE_LOCK.write().await
+}

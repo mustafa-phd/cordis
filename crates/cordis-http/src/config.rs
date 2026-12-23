@@ -831,54 +831,84 @@ impl fmt::Display for ConfigValidationError {
   }
 }
 impl std::error::Error for ConfigValidationError {}
-pub(crate) fn validate_and_compile_proxy(config: &HttpConfig) -> Result<Option<CompiledProxy>, ConfigValidationError> {
-  let err = |p: &str, m: &str| Err(ConfigValidationError { path: p.into(), message: m.into() });
-  if let Some(base) = &config.base_url
-    && !Url::parse(base).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
-  {
-    return err("base_url", "must be a valid http/https URL");
+pub(crate) fn validate_base_url(base: &str) -> Result<(), ConfigValidationError> {
+  if !Url::parse(base).is_ok_and(|u| matches!(u.scheme(), "http" | "https")) {
+    return Err(ConfigValidationError { path: "base_url".into(), message: "must be a valid http/https URL".into() });
   }
-  for (name, op) in config.headers.entries() {
+  Ok(())
+}
+
+pub(crate) fn validate_header_patch(headers: &HeaderPatch) -> Result<(), ConfigValidationError> {
+  for (name, op) in headers.entries() {
     if !is_valid_http_token(name) {
-      return err(&format!("headers.{name}"), "invalid HTTP header name");
+      return Err(ConfigValidationError { path: format!("headers.{name}"), message: "invalid HTTP header name".into() });
     }
     if let HeaderPatchOp::Set(v) | HeaderPatchOp::Append(v) = op
       && !is_valid_http_field_value(v)
     {
-      return err(&format!("headers.{name}"), "invalid HTTP header value");
+      return Err(ConfigValidationError { path: format!("headers.{name}"), message: "invalid HTTP header value".into() });
     }
   }
-  if let Some(r) = &config.retry {
-    if r.backoff_factor.is_some_and(|f| !f.is_finite() || f < 1.0) {
-      return err("retry.backoff_factor", "must be finite and >= 1.0");
-    }
-    if let (Some(d), Some(m)) = (r.delay, r.max_delay)
-      && m < d
-    {
-      return err("retry.max_delay", "must be >= retry.delay");
-    }
-  }
-  let compiled_proxy = config.proxy.as_ref().map(CompiledProxy::compile).transpose()?;
-  if let Some(tls) = &config.tls {
-    if let Some(id) = tls.client_identity() {
-      let empty = match id {
-        crate::ssrf::ClientIdentity::Pem { cert_chain_pem, private_key_pem } => cert_chain_pem.is_empty() || private_key_pem.is_empty(),
-        crate::ssrf::ClientIdentity::PemBundle(b) => b.is_empty(),
-        crate::ssrf::ClientIdentity::Der { cert_chain_der, private_key_der } => cert_chain_der.is_empty() || cert_chain_der.iter().any(Vec::is_empty) || private_key_der.is_empty(),
-      };
-      if empty {
-        return err("tls.clientIdentity", "client identity buffers must not be empty");
-      }
-    }
-    #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
-    crate::ssrf::cached_http_rustls_client_config(tls).map_err(|e| ConfigValidationError { path: "tls".into(), message: e.message().to_owned() })?;
-    #[cfg(all(not(target_arch = "wasm32"), not(feature = "tls")))]
-    return err("tls", "TLS configuration requires the `tls` feature");
-  }
-  Ok(compiled_proxy)
+  Ok(())
 }
+
+pub(crate) fn validate_retry_config(r: &RetryConfig) -> Result<(), ConfigValidationError> {
+  if r.backoff_factor.is_some_and(|f| !f.is_finite() || f < 1.0) {
+    return Err(ConfigValidationError { path: "retry.backoff_factor".into(), message: "must be finite and >= 1.0".into() });
+  }
+  if let (Some(d), Some(m)) = (r.delay, r.max_delay)
+    && m < d
+  {
+    return Err(ConfigValidationError { path: "retry.max_delay".into(), message: "must be >= retry.delay".into() });
+  }
+  Ok(())
+}
+
+fn validate_tls_client_identity(tls: &HttpTlsConfig) -> Result<(), ConfigValidationError> {
+  if let Some(id) = tls.client_identity() {
+    let empty = match id {
+      crate::ssrf::ClientIdentity::Pem { cert_chain_pem, private_key_pem } => cert_chain_pem.is_empty() || private_key_pem.is_empty(),
+      crate::ssrf::ClientIdentity::PemBundle(b) => b.is_empty(),
+      crate::ssrf::ClientIdentity::Der { cert_chain_der, private_key_der } => cert_chain_der.is_empty() || cert_chain_der.iter().any(Vec::is_empty) || private_key_der.is_empty(),
+    };
+    if empty {
+      return Err(ConfigValidationError { path: "tls.clientIdentity".into(), message: "client identity buffers must not be empty".into() });
+    }
+  }
+  Ok(())
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+pub(crate) fn validate_tls_config(tls: &HttpTlsConfig) -> Result<([u8; 32], Arc<rustls::ClientConfig>), ConfigValidationError> {
+  validate_tls_client_identity(tls)?;
+  let cfg = crate::ssrf::cached_http_rustls_client_config(tls).map_err(|e| ConfigValidationError { path: "tls".into(), message: e.message().to_owned() })?;
+  Ok((tls.digest(), cfg))
+}
+
+#[cfg(not(all(not(target_arch = "wasm32"), feature = "tls")))]
+pub(crate) fn validate_tls_config(tls: &HttpTlsConfig) -> Result<(), ConfigValidationError> {
+  validate_tls_client_identity(tls)?;
+  #[cfg(all(not(target_arch = "wasm32"), not(feature = "tls")))]
+  return Err(ConfigValidationError { path: "tls".into(), message: "TLS configuration requires the `tls` feature".into() });
+  #[cfg(target_arch = "wasm32")]
+  Ok(())
+}
+
 pub fn validate_http_config(config: &HttpConfig) -> Result<(), ConfigValidationError> {
-  validate_and_compile_proxy(config).map(|_| ())
+  if let Some(base) = &config.base_url {
+    validate_base_url(base)?;
+  }
+  validate_header_patch(&config.headers)?;
+  if let Some(r) = &config.retry {
+    validate_retry_config(r)?;
+  }
+  if let Some(p) = &config.proxy {
+    CompiledProxy::compile(p)?;
+  }
+  if let Some(tls) = &config.tls {
+    validate_tls_config(tls).map(|_| ())?;
+  }
+  Ok(())
 }
 
 pub use crate::cookie;

@@ -13,6 +13,8 @@ mod cookie_jar;
 mod deadlines_and_streaming;
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 mod decompression_parity;
+#[cfg(not(target_arch = "wasm32"))]
+mod delta_config_compile;
 #[cfg(all(not(target_arch = "wasm32"), any(not(feature = "tls"), not(feature = "compression"))))]
 mod feature_disabled;
 #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]

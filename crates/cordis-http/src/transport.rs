@@ -490,13 +490,18 @@ mod native {
       self.handles.lock().map_or_default(|mut g| std::mem::take(&mut *g))
     }
     #[cfg(feature = "tls")]
-    fn resolve_tls(&self, cfg: Option<&HttpTlsConfig>) -> Result<(Arc<RustlsClientConfig>, Option<[u8; 32]>), HttpError> {
+    fn resolve_tls(&self, cfg: Option<&HttpTlsConfig>, pre_resolved: Option<&([u8; 32], Arc<RustlsClientConfig>)>) -> Result<(Arc<RustlsClientConfig>, Option<[u8; 32]>), HttpError> {
       let Some(cfg) = cfg else {
         return Ok((Arc::clone(&self.default_tls), None));
       };
       let dig = cfg.digest();
       if dig == self.default_tls_digest {
         return Ok((Arc::clone(&self.default_tls), None));
+      }
+      if let Some((pre_dig, pre_cfg)) = pre_resolved
+        && *pre_dig == dig
+      {
+        return Ok((Arc::clone(pre_cfg), Some(dig)));
       }
       Ok((cached_http_rustls_client_config(cfg)?, Some(dig)))
     }
@@ -526,7 +531,7 @@ mod native {
         return Box::pin(async move { Err(net_err(&init.method, url.as_str(), "transport closed")) });
       }
       #[cfg(feature = "tls")]
-      let (tls, tls_digest): (TlsArg, Option<[u8; 32]>) = match self.resolve_tls(init.tls.as_deref()) {
+      let (tls, tls_digest): (TlsArg, Option<[u8; 32]>) = match self.resolve_tls(init.tls.as_deref(), init.resolved_tls.as_ref()) {
         Ok(v) => v,
         Err(e) => return Box::pin(async move { Err(e) }),
       };
