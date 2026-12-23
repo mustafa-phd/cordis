@@ -465,7 +465,7 @@ mod native {
   use crate::include::{ResolvedConfig, dump_yaml, env_origins_for_path, lookup_winning_file, resolve_config_sync, validate_mode_name};
   use cordis_package_wasm::{WasmSignatureEnvelope, is_wasm_path, validate_wasm_component_header};
   use cordis_spec::dump_json;
-  use std::collections::{BTreeMap, HashMap};
+  use std::collections::{BTreeMap, HashMap, HashSet};
   use std::path::{Path, PathBuf};
 
   pub fn format_report_json<T: Serialize>(r: &T) -> Result<String, serde_json::Error> {
@@ -756,8 +756,10 @@ mod native {
           Ok("valid WASM component and signature")
         } else if unsigned {
           Ok("valid WASM component header (unsigned allowed)")
+        } else if !keys.is_empty() {
+          Err("trust store failed to load; cannot verify WASM signature under strict trust policy".into())
         } else {
-          Ok("valid WASM component header")
+          Err("unsigned WASM plugin rejected under strict trust policy (pass --trust-key <path> or --allow-unsigned-wasm)".into())
         }
       })();
       let lbl = format!("plugin:{raw}");
@@ -769,20 +771,34 @@ mod native {
     DoctorReport { config_path: cs, checks }
   }
 
-  pub fn build_dependency_graph_for_config(path: &Path) -> Result<DependencyGraphSnapshot, String> {
-    let raw = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let doc = parse_yaml(&raw);
+  pub fn build_dependency_graph_from_value(value: &ConfigValue) -> DependencyGraphSnapshot {
     let mut es = Vec::new();
-    collect_plugins(&doc.value, &mut es);
-    let (mut nodes, mut edges) = (vec!["root".to_string()], Vec::new());
+    collect_plugins(value, &mut es);
+    let mut seen = HashSet::with_capacity(es.len() + 1);
+    seen.insert("root".to_string());
+    let (mut nodes, mut edges) = (vec!["root".to_string()], Vec::with_capacity(es.len()));
     for (id, name, _) in es {
       let l = id.unwrap_or(name).to_string();
-      if !nodes.contains(&l) {
+      if seen.insert(l.clone()) {
         nodes.push(l.clone());
       }
       edges.push(("root".to_string(), l));
     }
-    Ok(DependencyGraphSnapshot { nodes, edges })
+    DependencyGraphSnapshot { nodes, edges }
+  }
+
+  pub fn build_dependency_graph_with_env_and_overrides(
+    path: &Path, env_opts: &EnvLoadOptions, penv: &BTreeMap<String, String>, cli_overrides: &[(String, String)],
+  ) -> Result<DependencyGraphSnapshot, String> {
+    let ps = path.to_string_lossy().into_owned();
+    let env_res = load_cli_env_for_config_with_process_env(&ps, env_opts, penv).map_err(|e| format!("failed to load .env files: {e}"))?;
+    let resolved = resolve_config_sync(path, &env_res, env_opts.env_prefix.as_deref(), cli_overrides)?;
+    Ok(build_dependency_graph_from_value(&resolved.value))
+  }
+
+  pub fn build_dependency_graph_for_config(path: &Path) -> Result<DependencyGraphSnapshot, String> {
+    let penv: BTreeMap<String, String> = std::env::vars().collect();
+    build_dependency_graph_with_env_and_overrides(path, &EnvLoadOptions::default(), &penv, &[])
   }
 }
 
@@ -819,7 +835,7 @@ pub mod integrity {
 
     use super::resolve_wit_contract;
     use crate::cli::{KeygenOptions, ManifestAction, SignLedgerOptions, SignWasmOptions, VerifyLedgerOptions, VerifyWasmOptions};
-    use crate::config::{find_wasm_sidecar_manifest, load_wasm_manifest_file};
+    use crate::config::{find_wasm_sidecar_manifest, load_wasm_manifest_file, validate_secret_key_permissions};
     use crate::diagnostics::export_config_json_schema;
 
     const SECRET_KEY_FILE_VERSION: u16 = 1;
@@ -1048,7 +1064,9 @@ pub mod integrity {
 
     pub fn run_sign_wasm(o: &SignWasmOptions) -> Result<SignWasmOutput, String> {
       let wp = PathBuf::from(&o.wasm_path);
-      let (bytes, sk) = (read_valid_wasm(&wp)?, load_secret_key(Path::new(&o.secret_key_path))?);
+      let sk_path = Path::new(&o.secret_key_path);
+      validate_secret_key_permissions(sk_path)?;
+      let (bytes, sk) = (read_valid_wasm(&wp)?, load_secret_key(sk_path)?);
       let plugin_name = o
         .plugin_name
         .as_deref()
@@ -1060,18 +1078,20 @@ pub mod integrity {
         .ok_or_else(|| "unable to determine plugin name (pass --plugin-name)".to_string())?;
       let env = WasmSignatureEnvelope::sign(&sk, &bytes, Some(plugin_name.clone())).map_err(|e| em("sign failed", e))?;
       let sp = o.out_path.as_ref().map_or_else(|| WasmSignatureEnvelope::sidecar_path_for(&wp), PathBuf::from);
-      write_out(&sp, &env.to_postcard().map_err(|e| e.to_string())?, "signature")?;
+      write_file_atomic(&sp, &env.to_postcard().map_err(|e| e.to_string())?, "signature")?;
       let (digest, signer_key_id) = (env.artifact_digest, env.key_id);
       Ok(SignWasmOutput { wasm_path: wp, signature_path: sp, digest, signer_key_id, plugin_name })
     }
 
     pub fn run_sign_ledger(o: &SignLedgerOptions) -> Result<SignLedgerOutput, String> {
       let lp = PathBuf::from(&o.ledger_path);
+      let sk_path = Path::new(&o.secret_key_path);
+      validate_secret_key_permissions(sk_path)?;
       let raw = std::fs::read(&lp).map_err(|e| em("read ledger", e))?;
       let ledger = IntegrityLedger::from_postcard_verified(&raw).map_err(|e| em("invalid ledger", e))?;
-      let cp = ledger.sign_checkpoint(&load_secret_key(Path::new(&o.secret_key_path))?).map_err(|e| em("sign checkpoint", e))?;
+      let cp = ledger.sign_checkpoint(&load_secret_key(sk_path)?).map_err(|e| em("sign checkpoint", e))?;
       let sp = o.out_path.as_ref().map_or_else(|| PathBuf::from(format!("{}.sig", lp.display())), PathBuf::from);
-      write_out(&sp, &cp.to_postcard().map_err(|e| e.to_string())?, "checkpoint")?;
+      write_file_atomic(&sp, &cp.to_postcard().map_err(|e| e.to_string())?, "checkpoint")?;
       let (entry_count, head_hash, signer_key_id) = (cp.entry_count, cp.head_hash, cp.key_id);
       Ok(SignLedgerOutput { ledger_path: lp, signature_path: sp, entry_count, head_hash, signer_key_id })
     }
@@ -1099,6 +1119,9 @@ pub mod integrity {
     }
 
     pub fn run_verify_wasm(o: &VerifyWasmOptions) -> Result<VerifyWasmOutput, String> {
+      if o.trust_keys.is_empty() {
+        return Err("missing required `--trust-key <path>` to verify WASM signature".to_owned());
+      }
       let wp = PathBuf::from(&o.wasm_path);
       let bytes = read_valid_wasm(&wp)?;
       let sp = o.sig_path.as_ref().map_or_else(|| WasmSignatureEnvelope::sidecar_path_for(&wp), PathBuf::from);

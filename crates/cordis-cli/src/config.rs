@@ -289,7 +289,7 @@ impl PluginToolchain {
       "cpp" | "c++" | "cxx" => Ok(Self::Cpp),
       "go" | "tinygo" => Ok(Self::Go),
       "python" | "py" => Ok(Self::Python),
-      o => Err(format!("unsupported plugin toolchain \"{o}\"")),
+      o => Err(format!("unsupported plugin toolchain \"{o}\" (built-in presets: auto, rust, c, cpp, go, python; for other languages, configure an explicit `build: [...]` command in cordis.yml)")),
     }
   }
 
