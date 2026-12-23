@@ -32,7 +32,8 @@ impl TempDirGuard {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    let path = std::env::temp_dir().join(format!("{prefix}-{nanos}-{n}"));
+    let pid = std::process::id();
+    let path = std::env::temp_dir().join(format!("{prefix}-{pid}-{nanos}-{n}"));
     std::fs::create_dir_all(&path).expect("create temp dir");
     Self(path)
   }

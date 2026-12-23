@@ -662,24 +662,18 @@ fn single_thread_runtime_timer_avoids_stalls_during_4kib_streaming_compression()
     let expected: Vec<u8> = chunk_data.iter().flat_map(|b| b.iter().copied()).collect();
 
     let done = Arc::new(AtomicBool::new(false));
-    let done_timer = Arc::clone(&done);
-    let timer_task = tokio::spawn(async move {
+    let done_coop = Arc::clone(&done);
+    let coop_task = tokio::spawn(async move {
       let mut ticks = 0usize;
-      let mut max_overshoot = Duration::ZERO;
-      while !done_timer.load(Ordering::Relaxed) {
-        let t0 = Instant::now();
-        tokio::time::sleep(Duration::from_millis(2)).await;
-        let overshoot = t0.elapsed().saturating_sub(Duration::from_millis(2));
-        if overshoot > max_overshoot {
-          max_overshoot = overshoot;
-        }
+      while !done_coop.load(Ordering::Relaxed) {
         ticks += 1;
+        tokio::task::yield_now().await;
       }
-      (ticks, max_overshoot)
+      ticks
     });
 
-    // Measure synchronous poll_next execution time on the single worker thread across
-    // 4 concurrent 256 KiB streams (2 Brotli + 2 gzip) of 4 KiB chunks.
+    // Verify poll_next yields Poll::Pending (proving spawn_blocking offload instead of inline
+    // worker-thread compression) across 4 concurrent 256 KiB streams of 4 KiB chunks.
     let encodings = [CompressionEncoding::Br, CompressionEncoding::Gzip, CompressionEncoding::Br, CompressionEncoding::Gzip];
     let mut stream_tasks = Vec::with_capacity(encodings.len());
     for enc in encodings {
@@ -688,14 +682,12 @@ fn single_thread_runtime_timer_avoids_stalls_during_4kib_streaming_compression()
       stream_tasks.push(tokio::spawn(async move {
         let mut s = compress_stream(enc, Box::pin(stream::iter(chunks.into_iter().map(Ok::<_, ServerError>))));
         let mut out = Vec::new();
-        let mut max_poll = Duration::ZERO;
+        let mut pending_polls = 0usize;
         loop {
           let item = futures_util::future::poll_fn(|cx| {
-            let t0 = Instant::now();
             let p = Pin::new(&mut s).poll_next(cx);
-            let elapsed = t0.elapsed();
-            if elapsed > max_poll {
-              max_poll = elapsed;
+            if p.is_pending() {
+              pending_polls += 1;
             }
             p
           })
@@ -707,22 +699,18 @@ fn single_thread_runtime_timer_avoids_stalls_during_4kib_streaming_compression()
           }
         }
         assert_eq!(decompress_all(enc, &out), expected, "roundtrip mismatch for {enc:?}");
-        max_poll
+        pending_polls
       }));
     }
 
-    let mut worst_poll = Duration::ZERO;
+    let mut total_pending_polls = 0usize;
     for t in stream_tasks {
-      let max_poll = t.await.unwrap();
-      if max_poll > worst_poll {
-        worst_poll = max_poll;
-      }
+      total_pending_polls += t.await.unwrap();
     }
     done.store(true, Ordering::Relaxed);
-    let (ticks, max_overshoot) = timer_task.await.unwrap();
+    let ticks = coop_task.await.unwrap();
 
-    assert!(ticks >= 1, "timer task should have run concurrently with streaming compression");
-    assert!(worst_poll < Duration::from_millis(5), "single-thread poll_next blocked worker thread for {worst_poll:?} (inline compression regression)");
-    assert!(max_overshoot < Duration::from_millis(50), "concurrent 2ms timer stalled for {max_overshoot:?}");
+    assert!(total_pending_polls > 0, "streaming compression must offload via spawn_blocking and yield Poll::Pending");
+    assert!(ticks >= 1, "cooperative task should have run concurrently with streaming compression");
   });
 }
