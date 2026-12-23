@@ -533,9 +533,14 @@ impl LoggerService {
           e.ok.fetch_max(m.sn, Ordering::AcqRel);
         }
         Err(err) if !is_report => {
-          let (rep, ok) = (e.err.load(Ordering::Acquire), e.ok.load(Ordering::Acquire));
-          if rep == 0 || (rep < ok && ok < m.sn) {
-            e.err.store(m.sn, Ordering::Release);
+          let reported = e
+            .err
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |rep| {
+              let ok = e.ok.load(Ordering::Acquire);
+              (rep == 0 || (rep < ok && ok < m.sn)).then_some(m.sn)
+            })
+            .is_ok();
+          if reported {
             failures.push(err);
           }
         }
@@ -677,6 +682,10 @@ pub fn render_pretty(msg: &Message) -> String {
   line
 }
 
+fn is_reserved_json_key(key: &str) -> bool {
+  matches!(key, "sn" | "ts" | "type" | "level" | "name" | "msg")
+}
+
 pub fn render_json(msg: &Message) -> String {
   struct JsonLogValue<'a>(&'a LogValue);
   impl Serialize for JsonLogValue<'_> {
@@ -720,7 +729,8 @@ pub fn render_json(msg: &Message) -> String {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
       use serde::ser::SerializeMap as _;
       let m = self.0;
-      let mut map = serializer.serialize_map(Some(6 + m.bindings.len()))?;
+      let extra_len = m.bindings.keys().filter(|k| !is_reserved_json_key(k)).count();
+      let mut map = serializer.serialize_map(Some(6 + extra_len))?;
       map.serialize_entry("sn", &m.sn)?;
       map.serialize_entry("ts", &m.ts)?;
       map.serialize_entry("type", &m.kind)?;
@@ -728,7 +738,9 @@ pub fn render_json(msg: &Message) -> String {
       map.serialize_entry("name", m.name.as_ref())?;
       map.serialize_entry("msg", &JoinedArgs(&m.args))?;
       for (k, v) in &m.bindings {
-        map.serialize_entry(k.as_str(), &JsonLogValue(v))?;
+        if !is_reserved_json_key(k) {
+          map.serialize_entry(k.as_str(), &JsonLogValue(v))?;
+        }
       }
       map.end()
     }
