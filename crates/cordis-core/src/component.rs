@@ -1,9 +1,11 @@
 //! Component definitions, dependency declarations (`Inject`), runtime registry, and dependency graph snapshots.
 
+use crate::chain::{Chain, Key};
 use crate::context::{Context, RealmId};
 use crate::diagnostics::{DependencyGraphEdge, DependencyGraphNode, DependencyGraphSnapshot};
 use crate::error::{CoreError, FiberError};
 use crate::events::{EventBus, EventEmitter, EventKey, EventOptions, SyncMode};
+use crate::fast_hash::FastHashMap;
 use crate::fiber::{Disposable, EffectOutput, Fiber, FiberOptions, FiberState};
 use crate::lock::{read, write};
 use crate::service::Service;
@@ -352,12 +354,26 @@ impl Component {
     }
 }
 
+struct ComponentFibers {
+    chain: Chain<Fiber>,
+    by_id: FastHashMap<u64, Key>,
+}
+
+impl ComponentFibers {
+    fn new() -> Self {
+        Self {
+            chain: Chain::new(),
+            by_id: FastHashMap::default(),
+        }
+    }
+}
+
 pub struct ComponentRuntime {
     id: u64,
     name: Option<String>,
     provide: Vec<String>,
     executor: ExecutorFn,
-    fibers: RwLock<Vec<Fiber>>,
+    fibers: RwLock<ComponentFibers>,
 }
 
 impl ComponentRuntime {
@@ -367,7 +383,7 @@ impl ComponentRuntime {
             name: c.name.clone(),
             provide: c.provide.clone(),
             executor: Arc::clone(&c.executor),
-            fibers: RwLock::new(Vec::new()),
+            fibers: RwLock::new(ComponentFibers::new()),
         })
     }
 
@@ -384,7 +400,15 @@ impl ComponentRuntime {
     }
 
     pub fn fibers(&self) -> Vec<Fiber> {
-        read(&self.fibers).clone()
+        read(&self.fibers)
+            .chain
+            .iter()
+            .map(|(_, f)| f.clone())
+            .collect()
+    }
+
+    pub(crate) fn is_empty_fibers(&self) -> bool {
+        read(&self.fibers).chain.is_empty()
     }
 
     pub(crate) fn executor(&self) -> ExecutorFn {
@@ -392,14 +416,18 @@ impl ComponentRuntime {
     }
 
     pub(crate) fn add_fiber(&self, fiber: Fiber) {
-        let mut fs = write(&self.fibers);
-        if !fs.iter().any(|f| f.id() == fiber.id()) {
-            fs.push(fiber);
+        let fs = &mut *write(&self.fibers);
+        if let std::collections::hash_map::Entry::Vacant(slot) = fs.by_id.entry(fiber.id()) {
+            let key = fs.chain.push_back(fiber);
+            slot.insert(key);
         }
     }
 
     pub(crate) fn remove_fiber(&self, fiber_id: u64) {
-        write(&self.fibers).retain(|f| f.id() != fiber_id);
+        let fs = &mut *write(&self.fibers);
+        if let Some(key) = fs.by_id.remove(&fiber_id) {
+            fs.chain.remove(key);
+        }
     }
 }
 
@@ -447,7 +475,7 @@ impl ComponentRegistryInner {
     ) {
         if let Some(id) = rt_id {
             let mut rts = write(&self.runtimes);
-            if rts.get(&id).is_some_and(|r| r.fibers().is_empty()) {
+            if rts.get(&id).is_some_and(|r| r.is_empty_fibers()) {
                 rts.remove(&id);
             }
         }

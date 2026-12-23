@@ -1,6 +1,7 @@
 //! Typed, scoped event bus supporting sync, bail, cascade, and raw modes.
 
 use crate::catch_async_res;
+use crate::chain::{Chain, Key};
 use crate::context::Context;
 use crate::error::{AggregateError, CoreError};
 use crate::fast_hash::FastHashMap;
@@ -11,10 +12,8 @@ use futures_util::future::BoxFuture;
 use serde::{Serialize, de::DeserializeOwned};
 use std::any::{Any, TypeId};
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
-
-static NEXT_HOOK_ID: AtomicU64 = AtomicU64::new(1);
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
 mod sealed {
     pub trait Sealed {}
@@ -127,7 +126,7 @@ enum Handler {
 }
 
 struct HookEntry {
-    id: u64,
+    key: OnceLock<Key>,
     once: bool,
     alive: AtomicBool,
     handler: Handler,
@@ -139,12 +138,20 @@ impl HookEntry {
         if !self.once {
             self.alive.load(Ordering::Acquire)
         } else if self.alive.swap(false, Ordering::AcqRel) {
-            bus.remove(name, self.id);
+            if let Some(&key) = self.key.get() {
+                bus.remove(name, key);
+            }
             true
         } else {
             false
         }
     }
+}
+
+#[derive(Default)]
+struct EventBucket {
+    entries: Chain<Arc<HookEntry>>,
+    snapshot: Option<Arc<[Arc<HookEntry>]>>,
 }
 
 #[cfg(feature = "raw-events")]
@@ -159,7 +166,7 @@ struct CodecEntry {
 }
 
 pub(crate) struct EventBus {
-    buckets: RwLock<FastHashMap<String, Arc<[Arc<HookEntry>]>>>,
+    buckets: RwLock<FastHashMap<String, EventBucket>>,
     #[cfg(feature = "raw-events")]
     codecs: RwLock<FastHashMap<String, CodecEntry>>,
 }
@@ -175,33 +182,53 @@ impl EventBus {
 
     #[inline]
     fn snapshot(&self, name: &str) -> Option<Arc<[Arc<HookEntry>]>> {
-        read(&self.buckets).get(name).cloned()
-    }
-
-    fn insert(&self, name: &str, entry: Arc<HookEntry>, prepend: bool) {
-        let mut b = write(&self.buckets);
-        let mut v = b.get(name).map_or_else(Vec::new, |s| s.to_vec());
-        if prepend {
-            v.insert(0, entry);
-        } else {
-            v.push(entry);
-        }
-        b.insert(name.to_owned(), Arc::from(v));
-    }
-
-    fn remove(&self, name: &str, id: u64) {
-        let mut b = write(&self.buckets);
-        if let Some(s) = b.get(name) {
-            let v: Vec<_> = s
-                .iter()
-                .filter(|h| h.id != id && h.alive.load(Ordering::Acquire))
-                .cloned()
-                .collect();
-            if v.is_empty() {
-                b.remove(name);
-            } else {
-                b.insert(name.to_owned(), Arc::from(v));
+        {
+            let buckets = read(&self.buckets);
+            let bucket = buckets.get(name)?;
+            if let Some(snap) = &bucket.snapshot {
+                return Some(Arc::clone(snap));
             }
+        }
+        let mut buckets = write(&self.buckets);
+        let bucket = buckets.get_mut(name)?;
+        if let Some(snap) = &bucket.snapshot {
+            return Some(Arc::clone(snap));
+        }
+        let snap: Arc<[Arc<HookEntry>]> = bucket
+            .entries
+            .iter()
+            .map(|(_, entry)| Arc::clone(entry))
+            .collect::<Vec<_>>()
+            .into();
+        bucket.snapshot = Some(Arc::clone(&snap));
+        Some(snap)
+    }
+
+    fn insert(&self, name: &str, entry: Arc<HookEntry>, prepend: bool) -> Key {
+        let mut buckets = write(&self.buckets);
+        let bucket = buckets.entry(name.to_owned()).or_default();
+        let key = if prepend {
+            bucket.entries.push_front(Arc::clone(&entry))
+        } else {
+            bucket.entries.push_back(Arc::clone(&entry))
+        };
+        let _ = entry.key.set(key);
+        bucket.snapshot = None;
+        key
+    }
+
+    fn remove(&self, name: &str, key: Key) {
+        let mut buckets = write(&self.buckets);
+        let should_remove = if let Some(bucket) = buckets.get_mut(name) {
+            if bucket.entries.remove(key).is_some() {
+                bucket.snapshot = None;
+            }
+            bucket.entries.is_empty()
+        } else {
+            false
+        };
+        if should_remove {
+            buckets.remove(name);
         }
     }
 
@@ -323,13 +350,13 @@ impl EventEmitter {
     pub fn has_hooks(&self, name: &str) -> bool {
         read(&self.bus.buckets)
             .get(name)
-            .is_some_and(|v| v.iter().any(|h| h.alive.load(Ordering::Acquire)))
+            .is_some_and(|b| !b.entries.is_empty())
     }
 
     pub fn listener_count(&self, name: &str) -> usize {
-        read(&self.bus.buckets).get(name).map_or(0, |v| {
-            v.iter().filter(|h| h.alive.load(Ordering::Acquire)).count()
-        })
+        read(&self.bus.buckets)
+            .get(name)
+            .map_or(0, |b| b.entries.len())
     }
 
     pub fn on<
@@ -491,9 +518,8 @@ impl EventEmitter {
     ) -> Result<Disposable, CoreError> {
         let owner = self.ctx.use_site();
         let bus = Arc::clone(&self.bus);
-        let id = NEXT_HOOK_ID.fetch_add(1, Ordering::Relaxed);
         let entry = Arc::new(HookEntry {
-            id,
+            key: OnceLock::new(),
             once,
             alive: AtomicBool::new(true),
             handler,
@@ -503,13 +529,14 @@ impl EventEmitter {
         owner.fiber().effect_in_context(
             &owner,
             move || {
-                bus.insert(&name_owned, Arc::clone(&entry), options.prepend);
+                let key = bus.insert(&name_owned, Arc::clone(&entry), options.prepend);
                 let bus_d = Arc::clone(&bus);
                 let name_d = name_owned.clone();
                 let entry_d = Arc::clone(&entry);
                 Ok(EffectOutput::sync(move || {
-                    entry_d.alive.store(false, Ordering::Release);
-                    bus_d.remove(&name_d, id);
+                    if entry_d.alive.swap(false, Ordering::AcqRel) {
+                        bus_d.remove(&name_d, key);
+                    }
                     Ok(())
                 }))
             },

@@ -14,6 +14,8 @@ macro_rules! impl_default_new {
     };
 }
 
+#[doc(hidden)]
+pub mod chain;
 pub mod component;
 pub mod context;
 pub mod events;

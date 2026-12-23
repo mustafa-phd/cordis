@@ -1,6 +1,7 @@
 //! Cooperative abort signaling, effect disposal trees, task scheduler, and component lifecycle `Fiber`.
 
 use crate::catch_async_res;
+use crate::chain::{Chain, Key};
 use crate::component::{ComponentRuntime, ErrorEvent, FiberErrorReport, Inject, ReplaceEvent};
 use crate::context::{Context, RealmId, RootState};
 use crate::error::{CoreError, CoreErrorKind, FiberError, FiberErrorCode};
@@ -26,6 +27,7 @@ type DisposeStackItem = (
     Arc<EffectEntry>,
     Option<DisposerFn>,
     Option<Weak<FiberInner>>,
+    Option<Key>,
     bool,
 );
 type UpdateSlot = Arc<Mutex<(Option<Result<(), CoreError>>, Option<Waker>)>>;
@@ -426,10 +428,12 @@ impl_effect_from! {
     Vec<Disposable> => |ds| Self::Children(ds);
 }
 
+#[derive(Default)]
 struct EffectState {
     children: Vec<Arc<EffectEntry>>,
     disposer: Option<DisposerFn>,
     owner_fiber: Option<Weak<FiberInner>>,
+    owner_key: Option<Key>,
 }
 
 pub(crate) struct EffectEntry {
@@ -457,6 +461,7 @@ impl EffectEntry {
                 children,
                 disposer,
                 owner_fiber,
+                owner_key: None,
             }),
         })
     }
@@ -484,28 +489,18 @@ impl EffectEntry {
         false
     }
 
-    fn take_parts(
-        &self,
-    ) -> (
-        Vec<Arc<EffectEntry>>,
-        Option<DisposerFn>,
-        Option<Weak<FiberInner>>,
-    ) {
-        let mut s = lock(&self.state);
-        (
-            std::mem::take(&mut s.children),
-            s.disposer.take(),
-            s.owner_fiber.take(),
-        )
+    fn take_parts(&self) -> EffectState {
+        std::mem::take(&mut *lock(&self.state))
     }
 
     fn finish_dispose(
         &self,
         owner: Option<Weak<FiberInner>>,
+        owner_key: Option<Key>,
         err: Option<CoreError>,
     ) -> Result<(), CoreError> {
-        if let Some(inner) = owner.and_then(|w| w.upgrade()) {
-            inner.remove_disposable(self.id);
+        if let (Some(inner), Some(key)) = (owner.and_then(|w| w.upgrade()), owner_key) {
+            inner.remove_disposable(key, self.id);
         }
         err.map_or(Ok(()), Err)
     }
@@ -517,27 +512,33 @@ impl EffectEntry {
         if self.has_async_disposer() {
             return Err(FiberError::new(FiberErrorCode::AsyncDisposalRequired).into());
         }
-        let mut stack: Vec<DisposeStackItem> = vec![(Arc::clone(self), None, None, false)];
+        let mut stack: Vec<DisposeStackItem> = vec![(Arc::clone(self), None, None, None, false)];
         let mut err: Option<CoreError> = None;
-        while let Some((node, disposer, owner, expanded)) = stack.pop() {
+        while let Some((node, disposer, owner, owner_key, expanded)) = stack.pop() {
             if expanded {
                 if let Some(DisposerFn::Sync(f)) = disposer
                     && let Err(e) = catch_sync_disposer(f)
                 {
                     err.get_or_insert(e);
                 }
-                if let Some(inner) = owner.and_then(|w| w.upgrade()) {
-                    inner.remove_disposable(node.id);
+                if let (Some(inner), Some(key)) = (owner.and_then(|w| w.upgrade()), owner_key) {
+                    inner.remove_disposable(key, node.id);
                 }
                 continue;
             }
             if node.disposed.swap(true, Ordering::SeqCst) {
                 continue;
             }
-            let (children, d, o) = node.take_parts();
-            stack.push((node, d, o, true));
-            for c in children {
-                stack.push((c, None, None, false));
+            let parts = node.take_parts();
+            stack.push((
+                node,
+                parts.disposer,
+                parts.owner_fiber,
+                parts.owner_key,
+                true,
+            ));
+            for c in parts.children {
+                stack.push((c, None, None, None, false));
             }
         }
         err.map_or(Ok(()), Err)
@@ -548,14 +549,14 @@ impl EffectEntry {
             if self.disposed.swap(true, Ordering::SeqCst) {
                 return Ok(());
             }
-            let (children, disposer, owner) = self.take_parts();
+            let parts = self.take_parts();
             let mut err = None;
-            for c in children.into_iter().rev() {
+            for c in parts.children.into_iter().rev() {
                 if let Err(e) = c.dispose_async().await {
                     err.get_or_insert(e);
                 }
             }
-            if let Some(d) = disposer {
+            if let Some(d) = parts.disposer {
                 let res = match d {
                     DisposerFn::Sync(f) => catch_sync_disposer(f),
                     DisposerFn::Async(f) => catch_async_res("async disposer", f).await,
@@ -564,7 +565,7 @@ impl EffectEntry {
                     err.get_or_insert(e);
                 }
             }
-            self.finish_dispose(owner, err)
+            self.finish_dispose(parts.owner_fiber, parts.owner_key, err)
         })
     }
 }
@@ -822,8 +823,9 @@ struct FiberData {
     ctx: Option<Context>,
     signal: Option<AbortSignal>,
     failure: Option<CoreError>,
-    disposables: Vec<Arc<EffectEntry>>,
-    provisions: Vec<Arc<ServiceImpl>>,
+    disposables: Chain<Arc<EffectEntry>>,
+    provisions: FastHashMap<u64, Arc<ServiceImpl>>,
+    provision_realms: FastHashMap<(String, RealmId), usize>,
     dependencies: Vec<Arc<ServiceImpl>>,
     optional_ids: Vec<(String, Option<u64>)>,
     active_tasks: usize,
@@ -856,8 +858,9 @@ impl FiberData {
             ctx: None,
             signal: None,
             failure: None,
-            disposables: Vec::new(),
-            provisions: Vec::new(),
+            disposables: Chain::new(),
+            provisions: FastHashMap::default(),
+            provision_realms: FastHashMap::default(),
             dependencies: Vec::new(),
             optional_ids: Vec::new(),
             active_tasks: 0,
@@ -891,8 +894,11 @@ pub(crate) struct FiberInner {
 }
 
 impl FiberInner {
-    fn remove_disposable(&self, id: u64) {
-        write(&self.data).disposables.retain(|e| e.id != id);
+    fn remove_disposable(&self, key: Key, id: u64) {
+        let mut d = write(&self.data);
+        if d.disposables.get(key).is_some_and(|e| e.id == id) {
+            d.disposables.remove(key);
+        }
     }
 }
 
@@ -1117,8 +1123,14 @@ impl Fiber {
     }
 
     pub fn leak(&self, disposable: &Disposable) {
-        let _ = lock(&disposable.entry.state).owner_fiber.take();
-        self.inner.remove_disposable(disposable.id());
+        let key = {
+            let mut s = lock(&disposable.entry.state);
+            s.owner_fiber = None;
+            s.owner_key.take()
+        };
+        if let Some(key) = key {
+            self.inner.remove_disposable(key, disposable.id());
+        }
     }
 
     pub fn on_update<
@@ -1142,7 +1154,7 @@ impl Fiber {
     pub(crate) fn live_provisions(&self) -> Vec<(String, RealmId)> {
         read(&self.inner.data)
             .provisions
-            .iter()
+            .values()
             .map(|p| (p.name.clone(), p.isolate))
             .collect()
     }
@@ -1171,21 +1183,39 @@ impl Fiber {
     }
 
     pub(crate) fn add_provision(&self, imp: Arc<ServiceImpl>) {
-        write(&self.inner.data).provisions.push(imp);
+        {
+            let mut d = write(&self.inner.data);
+            let key = (imp.name.clone(), imp.isolate);
+            if d.provisions.insert(imp.id, imp).is_none() {
+                *d.provision_realms.entry(key).or_insert(0) += 1;
+            }
+        }
         self.invalidate_admission();
     }
 
     pub(crate) fn remove_provision(&self, id: u64, _: &str, _: RealmId) {
-        write(&self.inner.data).provisions.retain(|p| p.id != id);
+        {
+            let mut d = write(&self.inner.data);
+            if let Some(imp) = d.provisions.remove(&id) {
+                let key = (imp.name.clone(), imp.isolate);
+                if let Some(count) = d.provision_realms.get_mut(&key) {
+                    *count -= 1;
+                    if *count == 0 {
+                        d.provision_realms.remove(&key);
+                    }
+                }
+            }
+        }
         self.invalidate_admission();
     }
 
     pub(crate) fn has_provision_in_realm(&self, name: &str, realm: Option<RealmId>) -> bool {
         realm.is_some_and(|r| {
-            read(&self.inner.data)
-                .provisions
-                .iter()
-                .any(|p| p.name == name && p.isolate == r)
+            let d = read(&self.inner.data);
+            !d.provision_realms.is_empty()
+                && d.provision_realms
+                    .get(&(name.to_owned(), r))
+                    .is_some_and(|&count| count > 0)
         })
     }
 
@@ -1368,7 +1398,10 @@ impl Fiber {
                 let entries = ds
                     .into_iter()
                     .map(|d| {
-                        let _ = lock(&d.entry.state).owner_fiber.take();
+                        let mut s = lock(&d.entry.state);
+                        s.owner_fiber = None;
+                        s.owner_key = None;
+                        drop(s);
                         d.entry
                     })
                     .collect();
@@ -1385,7 +1418,8 @@ impl Fiber {
         {
             let mut d = write(&self.inner.data);
             if d.is_running() && (self.is_root() || d.generation == ctx.generation()) {
-                d.disposables.push(Arc::clone(&entry));
+                let key = d.disposables.push_back(Arc::clone(&entry));
+                lock(&entry.state).owner_key = Some(key);
             } else {
                 let cur = d.generation;
                 drop(d);
@@ -1566,8 +1600,9 @@ impl Fiber {
 
     async fn cleanup_effects_and_deps(&self) -> Result<(), CoreError> {
         self.invalidate_admission();
-        let (signal, disposables, provisions) = {
+        let (signal, mut disposables, provisions) = {
             let mut d = write(&self.inner.data);
+            d.provision_realms.clear();
             (
                 d.signal.take(),
                 std::mem::take(&mut d.disposables),
@@ -1593,10 +1628,10 @@ impl Fiber {
         {
             err.get_or_insert_with(|| self.timeout_err("dispose", d));
         }
-        for imp in &provisions {
+        for imp in provisions.values() {
             self.inner.root.services.unregister_impl(imp);
         }
-        for imp in &provisions {
+        for imp in provisions.values() {
             if imp.has_dependents()
                 && let Err(d) = deadline.run(imp.wait_until_released()).await
             {
@@ -1604,7 +1639,7 @@ impl Fiber {
                 break;
             }
         }
-        for entry in disposables.into_iter().rev() {
+        while let Some(entry) = disposables.pop_back() {
             if let Err(e) = deadline
                 .run(entry.dispose_async())
                 .await
@@ -1621,7 +1656,7 @@ impl Fiber {
         for dep in deps {
             dep.remove_dependent(self.id());
         }
-        for imp in &provisions {
+        for imp in provisions.values() {
             self.inner
                 .root
                 .services
