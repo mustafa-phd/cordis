@@ -244,3 +244,77 @@ fn glob_matcher_literal_fast_path_and_brace_edge_cases() {
     assert!(edges.is_match("[unclosed"));
     assert!(!edges.is_match("dangling"));
 }
+
+#[test]
+fn glob_bracket_classes_ascii_unicode_ranges_and_negation() {
+    let ascii_range = GlobPattern::compile("file_[a-f0-3].txt");
+    assert!(ascii_range.matches("file_a.txt"));
+    assert!(ascii_range.matches("file_f.txt"));
+    assert!(ascii_range.matches("file_0.txt"));
+    assert!(ascii_range.matches("file_3.txt"));
+    assert!(!ascii_range.matches("file_g.txt"));
+    assert!(!ascii_range.matches("file_4.txt"));
+
+    // Reversed range [z-a] still matches a..=z.
+    let reversed = GlobPattern::compile("[z-a].log");
+    assert!(reversed.matches("m.log"));
+    assert!(!reversed.matches("M.log"));
+
+    // Negated bracket must never match '/'.
+    let negated = GlobPattern::compile("dir/[!a-z]/file");
+    assert!(negated.matches("dir/9/file"));
+    assert!(negated.matches("dir/Ω/file"));
+    assert!(!negated.matches("dir/m/file"));
+    assert!(!negated.matches("dir///file"));
+
+    // Unicode ranges + overlapping/adjacent ranges + negation.
+    let unicode = GlobPattern::compile("doc_[α-δγ-ζ].md");
+    assert!(unicode.matches("doc_α.md"));
+    assert!(unicode.matches("doc_δ.md"));
+    assert!(unicode.matches("doc_ζ.md"));
+    assert!(!unicode.matches("doc_η.md"));
+    assert!(!unicode.matches("doc_a.md"));
+
+    let neg_unicode = GlobPattern::compile("doc_[^α-ω].md");
+    assert!(neg_unicode.matches("doc_A.md"));
+    assert!(neg_unicode.matches("doc_甲.md"));
+    assert!(!neg_unicode.matches("doc_β.md"));
+    assert!(!neg_unicode.matches("doc_/.md"));
+
+    // Mixed ASCII + Unicode range crossing 127..128 boundary.
+    let mixed = GlobPattern::compile("[~-é].txt");
+    assert!(mixed.matches("~.txt"));
+    assert!(mixed.matches("é.txt"));
+    assert!(!mixed.matches("a.txt"));
+}
+
+#[test]
+fn glob_matcher_prefix_bucketing_and_reusable_scratch_accuracy() {
+    // 150 distinct static first-segment buckets + literals + wildcard fallback.
+    let mut patterns: Vec<String> = (0..150).map(|i| format!("pkg_{i:03}/**/*.rs")).collect();
+    patterns.push("pkg_042/src/[a-z]*.ts".to_owned());
+    patterns.push("exact/file.toml".to_owned());
+    patterns.push("*.lock".to_owned());
+
+    let matcher = GlobMatcher::try_new(&patterns).expect("compile bucketed matcher");
+
+    // Verify prefix bucket hits and misses across many calls (reusing thread-local scratch).
+    for i in 0..150 {
+        assert!(matcher.is_match(&format!("pkg_{i:03}/src/lib.rs")));
+        assert!(matcher.is_match(&format!("/pkg_{i:03}/a/b/c.rs")));
+        assert!(!matcher.is_match(&format!("pkg_{i:03}/src/lib.py")));
+    }
+    assert!(matcher.is_match("pkg_042/src/app.ts"));
+    assert!(!matcher.is_match("pkg_042/src/123.ts"));
+    assert!(!matcher.is_match("pkg_043/src/app.ts"));
+    assert!(matcher.is_match("exact/file.toml"));
+    assert!(matcher.is_match("Cargo.lock"));
+    assert!(!matcher.is_match("unmatched_dir/src/lib.rs"));
+
+    // Trailing /** matches the prefix directory itself as well as descendants.
+    let subtree = GlobMatcher::try_new(&["workspace/**".to_owned()]).unwrap();
+    assert!(subtree.is_match("workspace"));
+    assert!(subtree.is_match("workspace/a"));
+    assert!(subtree.is_match("workspace/a/b/c"));
+    assert!(!subtree.is_match("workspace2/a"));
+}

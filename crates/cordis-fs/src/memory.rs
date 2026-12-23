@@ -409,42 +409,86 @@ impl MemoryFs {
             Ok(())
         }
         collect(tree, &base, self.quotas, &mut ops)?;
+        enum OverlayEntry {
+            Dir,
+            File(usize),
+        }
+        enum Existing {
+            Dir,
+            File(usize),
+            Missing,
+        }
+        fn lookup(
+            overlay: &HashMap<String, BTreeMap<Vec<String>, OverlayEntry>>,
+            roots: &HashMap<String, BTreeMap<Vec<String>, Node>>,
+            root: &str,
+            segs: &[String],
+        ) -> Existing {
+            if let Some(entry) = overlay.get(root).and_then(|t| t.get(segs)) {
+                return match entry {
+                    OverlayEntry::Dir => Existing::Dir,
+                    OverlayEntry::File(len) => Existing::File(*len),
+                };
+            }
+            if let Some(node) = roots.get(root).and_then(|t| t.get(segs)) {
+                return if node.is_dir() {
+                    Existing::Dir
+                } else {
+                    Existing::File(node.bytes())
+                };
+            }
+            if segs.is_empty() {
+                Existing::Dir
+            } else {
+                Existing::Missing
+            }
+        }
         let (now, mut st) = (now_millis(), write(&self.state));
-        let (mut sim, mut bd, mut ed) = (st.roots.clone(), 0isize, 0isize);
+        let (mut overlay, mut bd, mut ed) = (
+            HashMap::<String, BTreeMap<Vec<String>, OverlayEntry>>::new(),
+            0isize,
+            0isize,
+        );
         for (loc, data) in &ops {
-            let t = sim
-                .entry(loc.root.clone())
-                .or_insert_with(|| BTreeMap::from([(Vec::new(), Node::dir(now))]));
             for i in 1..loc.segs.len() {
-                let p = loc.segs[..i].to_vec();
-                match t.get(&p) {
-                    Some(n) if n.is_dir() => {}
-                    Some(_) => return Err(not_dir(&loc.url)),
-                    None => {
-                        t.insert(p, Node::dir(now));
+                let p = &loc.segs[..i];
+                match lookup(&overlay, &st.roots, &loc.root, p) {
+                    Existing::Dir => {}
+                    Existing::File(_) => return Err(not_dir(&loc.url)),
+                    Existing::Missing => {
+                        overlay
+                            .entry(loc.root.clone())
+                            .or_default()
+                            .insert(p.to_vec(), OverlayEntry::Dir);
                         ed += 1;
                     }
                 }
             }
             match data {
                 Some(bytes) => {
-                    if let Some(prev) = t.get(&loc.segs) {
-                        if prev.is_dir() {
-                            return Err(is_dir(&loc.url));
+                    match lookup(&overlay, &st.roots, &loc.root, &loc.segs) {
+                        Existing::Dir => return Err(is_dir(&loc.url)),
+                        Existing::File(prev_len) => {
+                            bd += bytes.len() as isize - prev_len as isize;
                         }
-                        bd += bytes.len() as isize - prev.bytes() as isize;
-                    } else {
-                        bd += bytes.len() as isize;
-                        ed += 1;
+                        Existing::Missing => {
+                            bd += bytes.len() as isize;
+                            ed += 1;
+                        }
                     }
-                    let v = st.next_version();
-                    t.insert(loc.segs.clone(), Node::file(bytes.clone(), now, 0o644, v));
+                    overlay
+                        .entry(loc.root.clone())
+                        .or_default()
+                        .insert(loc.segs.clone(), OverlayEntry::File(bytes.len()));
                 }
-                None => match t.get(&loc.segs) {
-                    Some(n) if n.is_dir() => {}
-                    Some(_) => return Err(not_dir(&loc.url)),
-                    None => {
-                        t.insert(loc.segs.clone(), Node::dir(now));
+                None => match lookup(&overlay, &st.roots, &loc.root, &loc.segs) {
+                    Existing::Dir => {}
+                    Existing::File(_) => return Err(not_dir(&loc.url)),
+                    Existing::Missing => {
+                        overlay
+                            .entry(loc.root.clone())
+                            .or_default()
+                            .insert(loc.segs.clone(), OverlayEntry::Dir);
                         ed += 1;
                     }
                 },
@@ -455,7 +499,24 @@ impl MemoryFs {
             .map(|(l, _)| l.url.clone())
             .unwrap_or_else(|| Url::parse("memory:///").unwrap());
         check_quotas(&st, self.quotas, bd, ed, None, &ref_u)?;
-        st.roots = sim;
+        for (loc, data) in ops {
+            let ver = data.is_some().then(|| st.next_version());
+            let t = st.root_mut(&loc.root, now);
+            for i in 1..loc.segs.len() {
+                let p = &loc.segs[..i];
+                if !t.contains_key(p) {
+                    t.insert(p.to_vec(), Node::dir(now));
+                }
+            }
+            match data {
+                Some(bytes) => {
+                    t.insert(loc.segs, Node::file(bytes, now, 0o644, ver.unwrap()));
+                }
+                None => {
+                    t.entry(loc.segs).or_insert_with(|| Node::dir(now));
+                }
+            }
+        }
         apply_delta(&mut st, &self.budget, bd, ed);
         Ok(())
     }
@@ -590,46 +651,53 @@ impl FsProvider for MemoryFs {
                         },
                     );
                 }
-                let prev = st
-                    .roots
-                    .get(&loc.root)
-                    .and_then(|t| t.get(&loc.segs))
-                    .cloned();
-                if let Some(ref exp) = opts.if_match
-                    && !matches!(&prev, Some(n) if !n.is_dir() && n.version == *exp)
-                {
-                    return Err(ver_err(&url));
-                }
-                if opts.exclusive && prev.is_some() {
-                    return Err(exists(&url));
-                }
-                if prev.as_ref().is_some_and(Node::is_dir) {
-                    return Err(is_dir(&url));
-                }
-                let created = prev.is_none();
-                let (data, mode, pb, ed) = match prev {
-                    Some(mut p) => {
-                        let pb = p.bytes();
-                        let d = if opts.append {
-                            let mut v = p.data.take().unwrap_or_default();
-                            v.extend_from_slice(&incoming);
-                            v
-                        } else {
-                            incoming
-                        };
-                        (d, opts.mode.unwrap_or(p.mode) & 0o7777, pb, 0isize)
+                let (created, pb, prev_mode) = {
+                    let prev = st.roots.get(&loc.root).and_then(|t| t.get(&loc.segs));
+                    if let Some(ref exp) = opts.if_match
+                        && !matches!(prev, Some(n) if !n.is_dir() && n.version == *exp)
+                    {
+                        return Err(ver_err(&url));
                     }
-                    None => (incoming, opts.mode.unwrap_or(0o644) & 0o7777, 0, 1isize),
+                    if opts.exclusive && prev.is_some() {
+                        return Err(exists(&url));
+                    }
+                    if prev.is_some_and(Node::is_dir) {
+                        return Err(is_dir(&url));
+                    }
+                    match prev {
+                        Some(p) => (false, p.bytes(), Some(p.mode)),
+                        None => (true, 0, None),
+                    }
                 };
+                let new_len = if opts.append && !created {
+                    pb.saturating_add(incoming.len())
+                } else {
+                    incoming.len()
+                };
+                let ed = if created { 1isize } else { 0isize };
+                let bd = new_len as isize - pb as isize;
                 guards.iter_mut().for_each(BudgetGuard::release);
-                let bd = data.len() as isize - pb as isize;
-                check_quotas(&st, self.quotas, bd, ed, Some(data.len()), &url)?;
+                check_quotas(&st, self.quotas, bd, ed, Some(new_len), &url)?;
+                let mode = opts.mode.or(prev_mode).unwrap_or(0o644) & 0o7777;
                 let ver = st.next_version();
                 let tree = st.root_mut(&loc.root, now);
                 if created && let Some(p) = tree.get_mut(&loc.segs[..loc.segs.len() - 1]) {
                     p.mtime = now;
                 }
-                tree.insert(loc.segs.clone(), Node::file(data, now, mode, ver.clone()));
+                if opts.append && !created {
+                    let node = tree.get_mut(&loc.segs).unwrap();
+                    node.data
+                        .get_or_insert_with(Vec::new)
+                        .extend_from_slice(&incoming);
+                    node.mtime = now;
+                    node.mode = mode;
+                    node.version = ver.clone();
+                } else {
+                    tree.insert(
+                        loc.segs.clone(),
+                        Node::file(incoming, now, mode, ver.clone()),
+                    );
+                }
                 apply_delta(&mut st, &self.budget, bd, ed);
                 (ver, notify(&mut st, &loc.root, &loc.segs, &url))
             };

@@ -44,9 +44,16 @@ fn unsup<T>(u: &Url, m: impl Into<String>) -> FsResult<T> {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LocalConfinement {
     pub(crate) primary: Option<PathBuf>,
+    pub(crate) secondary: Option<PathBuf>,
 }
 fn s_conf(primary: Option<PathBuf>) -> LocalConfinement {
-    LocalConfinement { primary }
+    LocalConfinement {
+        primary,
+        secondary: None,
+    }
+}
+fn d_conf(primary: Option<PathBuf>, secondary: Option<PathBuf>) -> LocalConfinement {
+    LocalConfinement { primary, secondary }
 }
 #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
 pub(crate) fn current_local_confinement() -> LocalConfinement {
@@ -187,11 +194,11 @@ pub(crate) fn decode_utf8_strip_bom(bytes: Vec<u8>) -> String {
 }
 async fn with_conf<F: Future>(c: LocalConfinement, fut: F) -> F::Output {
     #[cfg(not(target_arch = "wasm32"))]
-    if c.primary.is_some() {
+    if c.primary.is_some() || c.secondary.is_some() {
         return LOCAL_CONFINEMENT.scope(c, fut).await;
     }
     #[cfg(target_arch = "wasm32")]
-    let _ = c.primary;
+    let _ = (c.primary, c.secondary);
     fut.await
 }
 fn conf_root(policy: Option<&FsPolicy>, url: &Url, req: FsPermissionSet) -> Option<PathBuf> {
@@ -209,7 +216,7 @@ pub(crate) async fn canonicalize_for_policy(p: &dyn FsProvider, url: &Url) -> Fs
     if !p.supported_ops().realpath {
         return Ok(url.clone());
     }
-    if let Some(res) = p.resolve_watch_url(url) {
+    if let Some(res) = p.resolve_policy_url(url.clone()).await {
         return res;
     }
     let (tr, mut cur, mut suf) = (is_trailing_dir(url), url.clone(), Vec::new());
@@ -393,7 +400,8 @@ impl Fs {
                 true,
             )
             .await?;
-        m.provider.set_permissions(c, mode).await
+        let root = conf_root(self.policy.as_deref(), &c, FsPermissionSet::WRITE);
+        with_conf(s_conf(root), m.provider.set_permissions(c, mode)).await
     }
     pub async fn mkdir(&self, p: impl Into<PathInput>, opts: MkdirOptions) -> FsResult<()> {
         let (m, c) = self
@@ -405,7 +413,8 @@ impl Fs {
                 true,
             )
             .await?;
-        m.provider.mkdir(c, opts.recursive).await
+        let root = conf_root(self.policy.as_deref(), &c, FsPermissionSet::WRITE);
+        with_conf(s_conf(root), m.provider.mkdir(c, opts.recursive)).await
     }
     pub async fn remove(&self, p: impl Into<PathInput>, opts: RemoveOptions) -> FsResult<()> {
         let (m, c) = self
@@ -417,7 +426,8 @@ impl Fs {
                 false,
             )
             .await?;
-        match m.provider.remove(c, opts.recursive).await {
+        let root = conf_root(self.policy.as_deref(), &c, FsPermissionSet::WRITE);
+        match with_conf(s_conf(root), m.provider.remove(c, opts.recursive)).await {
             Ok(()) => Ok(()),
             Err(e) if opts.force && e.code == FsErrorCode::NotFound => Ok(()),
             Err(e) => Err(e),
@@ -446,7 +456,9 @@ impl Fs {
         let ct = self
             .resolve_policy_url(&m, &to, FsPermissionSet::WRITE, "rename", false)
             .await?;
-        m.provider.rename(cf, ct).await
+        let sr = conf_root(self.policy.as_deref(), &cf, FsPermissionSet::WRITE);
+        let dr = conf_root(self.policy.as_deref(), &ct, FsPermissionSet::WRITE);
+        with_conf(d_conf(sr, dr), m.provider.rename(cf, ct)).await
     }
     pub async fn stat(&self, p: impl Into<PathInput>, opts: StatOptions) -> FsResult<Stats> {
         let u = self.resolve(p)?;
@@ -459,7 +471,8 @@ impl Fs {
                 opts.follow || is_trailing_dir(&u),
             )
             .await?;
-        m.provider.stat(c, opts.follow).await
+        let root = conf_root(self.policy.as_deref(), &c, FsPermissionSet::READ);
+        with_conf(s_conf(root), m.provider.stat(c, opts.follow)).await
     }
     pub async fn exists(&self, p: impl Into<PathInput>) -> FsResult<bool> {
         match self.stat(p, StatOptions::default()).await {
@@ -483,7 +496,11 @@ impl Fs {
         let (m, c) = self
             .prep(&url, FsPermissionSet::READ, |o| o.readdir, "readdir", true)
             .await?;
-        let (mut st, mut out) = (m.provider.readdir(c).await?, Vec::new());
+        let root = conf_root(self.policy.as_deref(), &c, FsPermissionSet::READ);
+        let (mut st, mut out) = (
+            with_conf(s_conf(root), m.provider.readdir(c)).await?,
+            Vec::new(),
+        );
         while let Some(item) = st.next().await {
             let e = item?;
             out.push(ReaddirEntry {
@@ -607,15 +624,18 @@ impl Fs {
                 fl,
             )
             .await?;
-        let res = m.provider.resolve_and_stat(c, fl).await.map_err(|err| {
-            if let (Some(pol), Some(eu)) = (&self.policy, &err.url)
-                && !pol.permits(eu, FsPermissionSet::READ)
-            {
-                FsError::intercept_denied(Some(u.clone()), "policy denied resolve_and_stat()")
-            } else {
-                err
-            }
-        })?;
+        let root = conf_root(self.policy.as_deref(), &c, FsPermissionSet::READ);
+        let res = with_conf(s_conf(root), m.provider.resolve_and_stat(c, fl))
+            .await
+            .map_err(|err| {
+                if let (Some(pol), Some(eu)) = (&self.policy, &err.url)
+                    && !pol.permits(eu, FsPermissionSet::READ)
+                {
+                    FsError::intercept_denied(Some(u.clone()), "policy denied resolve_and_stat()")
+                } else {
+                    err
+                }
+            })?;
         self.check_policy(&res.url, FsPermissionSet::READ, "resolve_and_stat")?;
         Ok(res)
     }
@@ -656,7 +676,7 @@ impl Fs {
             let root = conf_root(policy.as_deref(), &url, FsPermissionSet::READ);
             let mut st = None;
             if if_match.is_some() && !native {
-                let s = p.stat(url.clone(), true).await?;
+                let s = with_conf(s_conf(root.clone()), p.stat(url.clone(), true)).await?;
                 if let Some(ref exp) = if_match {
                     match_version(&url, Some(&s), exp, &mount.prefix)?;
                 }
@@ -668,7 +688,9 @@ impl Fs {
             {
                 let s = match st {
                     Some(s) => Some(s),
-                    None if ops.stat => p.stat(url.clone(), true).await.ok(),
+                    None if ops.stat => with_conf(s_conf(root.clone()), p.stat(url.clone(), true))
+                        .await
+                        .ok(),
                     None => None,
                 };
                 if let Some(sz) = s
@@ -813,23 +835,28 @@ impl Fs {
         fwd.exclusive = true;
         fwd.mode = opts.mode.or_else(|| stats.as_ref().and_then(|s| s.mode));
         let mut temp = None;
+        let mut temp_root = None;
         for attempt in 0..TEMP_ATTEMPTS {
             let cand = temporary_url(&dest, None)?;
             if !owns(&cand) {
                 return unsup(url, "cannot stage in mount");
             }
-            let tconf = s_conf(
-                conf_root(self.policy.as_deref(), &cand, FsPermissionSet::WRITE)
-                    .or_else(|| dest_root.clone()),
-            );
-            match with_conf(tconf, p.write(cand.clone(), take_body(), fwd.clone())).await {
+            let tr = conf_root(self.policy.as_deref(), &cand, FsPermissionSet::WRITE)
+                .or_else(|| dest_root.clone());
+            match with_conf(
+                s_conf(tr.clone()),
+                p.write(cand.clone(), take_body(), fwd.clone()),
+            )
+            .await
+            {
                 Ok(_) => {
                     temp = Some(cand);
+                    temp_root = tr;
                     break;
                 }
                 Err(e) if e.code == FsErrorCode::AlreadyExists && attempt + 1 < TEMP_ATTEMPTS => {}
                 Err(e) => {
-                    let _ = p.remove(cand, false).await;
+                    let _ = with_conf(s_conf(tr), p.remove(cand, false)).await;
                     return Err(e);
                 }
             }
@@ -838,9 +865,18 @@ impl Fs {
         let commit: FsResult<WriteResult> = async {
             for r in 0.. {
                 if opts.if_match.is_some() {
-                    check_ver(p, &mount.prefix, &dest, opts.if_match.as_deref(), false).await?;
+                    with_conf(
+                        s_conf(dest_root.clone()),
+                        check_ver(p, &mount.prefix, &dest, opts.if_match.as_deref(), false),
+                    )
+                    .await?;
                 }
-                match p.rename(temp.clone(), dest.clone()).await {
+                match with_conf(
+                    d_conf(temp_root.clone(), dest_root.clone()),
+                    p.rename(temp.clone(), dest.clone()),
+                )
+                .await
+                {
                     Ok(()) => return Ok(WriteResult::default()),
                     Err(e) if r < RENAME_RETRIES && e.code == FsErrorCode::Busy => {
                         sleep_ms(20 * (r as u64 + 1)).await
@@ -852,7 +888,7 @@ impl Fs {
         }
         .await;
         if commit.is_err() {
-            let _ = p.remove(temp, false).await;
+            let _ = with_conf(s_conf(temp_root), p.remove(temp, false)).await;
         }
         commit
     }

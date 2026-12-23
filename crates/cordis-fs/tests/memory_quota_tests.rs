@@ -265,3 +265,160 @@ async fn memory_populate_rejects_same_tree_file_and_dir_conflicts_atomically() {
         FsErrorCode::NotFound
     );
 }
+
+#[tokio::test]
+async fn memory_populate_rollback_preserves_untouched_files_and_versions() {
+    use cordis_fs::{ReadOptions, collect_stream};
+
+    let mem = MemoryFs::new()
+        .with_max_entries(5)
+        .with_max_file_bytes(1024);
+
+    // Seed an untouched file and capture its version.
+    let seeded = mem
+        .write(
+            mem_url("/untouched.bin"),
+            bytes_stream(vec![0xAB; 512]),
+            TransferOptions::default(),
+        )
+        .await
+        .unwrap();
+    let orig_ver = seeded.version.unwrap();
+
+    // 1. Rollback on max_entries quota exceeded leaves untouched file and version intact.
+    let mut too_many = BTreeMap::new();
+    for i in 0..6 {
+        too_many.insert(format!("f{i}.txt"), MemoryTree::bytes(b"data".to_vec()));
+    }
+    let err = mem.populate("memory://test/", &too_many).unwrap_err();
+    assert_eq!(err.code, FsErrorCode::Unknown);
+
+    let st = mem.stat(mem_url("/untouched.bin"), false).await.unwrap();
+    assert_eq!(st.version.as_deref(), Some(orig_ver.as_str()));
+    assert_eq!(st.size, 512);
+    assert_eq!(
+        mem.stat(mem_url("/f0.txt"), false).await.unwrap_err().code,
+        FsErrorCode::NotFound
+    );
+
+    // 2. Rollback on type error leaves untouched file and earlier sibling untouched.
+    let mut conflict = BTreeMap::new();
+    conflict.insert("00_ok.txt".to_string(), MemoryTree::bytes(b"ok".to_vec()));
+    conflict.insert(
+        "untouched.bin/sub.txt".to_string(),
+        MemoryTree::bytes(b"bad".to_vec()),
+    );
+    let err = mem.populate("memory://test/", &conflict).unwrap_err();
+    assert_eq!(err.code, FsErrorCode::NotADirectory);
+    assert_eq!(
+        mem.stat(mem_url("/00_ok.txt"), false)
+            .await
+            .unwrap_err()
+            .code,
+        FsErrorCode::NotFound
+    );
+
+    // 3. Valid overwrite via populate updates byte accounting and preserves untouched file.
+    let mut valid = BTreeMap::new();
+    valid.insert(
+        "a.txt".to_string(),
+        MemoryTree::bytes(b"first-version".to_vec()),
+    );
+    mem.populate("memory://test/", &valid).unwrap();
+
+    let mut overwrite = BTreeMap::new();
+    overwrite.insert("a.txt".to_string(), MemoryTree::bytes(b"v2".to_vec()));
+    mem.populate("memory://test/", &overwrite).unwrap();
+
+    let rd = mem
+        .read(mem_url("/a.txt"), ReadOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(collect_stream(rd.stream).await.unwrap(), b"v2");
+    let rd_u = mem
+        .read(mem_url("/untouched.bin"), ReadOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(collect_stream(rd_u.stream).await.unwrap(), vec![0xAB; 512]);
+}
+
+#[tokio::test]
+async fn memory_write_overwrite_and_append_in_place_semantics() {
+    use cordis_fs::{ReadOptions, collect_stream};
+
+    let mem = MemoryFs::new().with_max_file_bytes(16);
+
+    // Initial write with custom mode.
+    let w1 = mem
+        .write(
+            mem_url("/doc.txt"),
+            bytes_stream(b"hello".to_vec()),
+            TransferOptions {
+                mode: Some(0o600),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let v1 = w1.version.unwrap();
+
+    // Overwrite preserves previous mode when opts.mode is None and checks if_match.
+    let w2 = mem
+        .write(
+            mem_url("/doc.txt"),
+            bytes_stream(b"world!".to_vec()),
+            TransferOptions {
+                if_match: Some(v1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let v2 = w2.version.unwrap();
+    let st2 = mem.stat(mem_url("/doc.txt"), false).await.unwrap();
+    assert_eq!(st2.mode, Some(0o600));
+    assert_eq!(st2.size, 6);
+
+    // Append extends existing bytes in place and updates version.
+    let w3 = mem
+        .write(
+            mem_url("/doc.txt"),
+            bytes_stream(b"_appended".to_vec()),
+            TransferOptions {
+                append: true,
+                if_match: Some(v2.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let v3 = w3.version.unwrap();
+    assert_ne!(v3, v2);
+    let rd = mem
+        .read(mem_url("/doc.txt"), ReadOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(collect_stream(rd.stream).await.unwrap(), b"world!_appended");
+
+    // Append exceeding max_file_bytes (15 + 4 > 16) fails atomically without mutating file.
+    let err = mem
+        .write(
+            mem_url("/doc.txt"),
+            bytes_stream(b"1234".to_vec()),
+            TransferOptions {
+                append: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, FsErrorCode::Unknown);
+    let rd_after = mem
+        .read(mem_url("/doc.txt"), ReadOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        collect_stream(rd_after.stream).await.unwrap(),
+        b"world!_appended"
+    );
+}
