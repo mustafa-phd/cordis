@@ -1793,3 +1793,151 @@ async fn set_named_atomic_swap_has_zero_empty_lookup_window_under_concurrent_rea
   assert_eq!(*root.service_named::<u64>("atomic-named").unwrap(), 500);
   assert_eq!(event_count.load(Ordering::Relaxed), 499);
 }
+
+#[tokio::test]
+async fn set_named_concurrent_first_insert_retries_already_registered_deterministically() {
+  use cordis_core::CoreErrorKind;
+
+  // Same-fiber concurrent first-insert: racers hit AlreadyRegistered in provide_inner and retry via set_inner.
+  let root = Context::new();
+  for round in 0..32usize {
+    let name = format!("race-same-fiber-{round}");
+    let barrier = Arc::new(Barrier::new(4));
+    let mut handles = Vec::with_capacity(4);
+    for tid in 0..4u64 {
+      let ctx = root.clone();
+      let svc_name = name.clone();
+      let bar = Arc::clone(&barrier);
+      handles.push(thread::spawn(move || {
+        bar.wait();
+        ctx.set_named(svc_name, Arc::new(tid + 1))
+      }));
+    }
+    for h in handles {
+      h.join().unwrap().expect("same-fiber concurrent first-insert set_named must succeed via retry");
+    }
+    let final_val = *root.service_named::<u64>(&name).unwrap();
+    assert!((1..=4).contains(&final_val), "unexpected value {final_val} for {name}");
+  }
+
+  // Cross-fiber concurrent first-insert: exactly one fiber wins and the other gets CannotSetInMultipleFibers.
+  let f1 = root.use_component(noop_component("RaceFiber1")).unwrap();
+  let f2 = root.use_component(noop_component("RaceFiber2")).unwrap();
+  f1.await_active().await.unwrap();
+  f2.await_active().await.unwrap();
+
+  for round in 0..32usize {
+    let name = format!("race-cross-fiber-{round}");
+    let barrier = Arc::new(Barrier::new(2));
+    let c1 = f1.ctx();
+    let c2 = f2.ctx();
+    let n1 = name.clone();
+    let n2 = name.clone();
+    let b1 = Arc::clone(&barrier);
+    let b2 = Arc::clone(&barrier);
+
+    let h1 = thread::spawn(move || {
+      b1.wait();
+      c1.set_named(n1, Arc::new(100u64))
+    });
+    let h2 = thread::spawn(move || {
+      b2.wait();
+      c2.set_named(n2, Arc::new(200u64))
+    });
+
+    let r1 = h1.join().unwrap();
+    let r2 = h2.join().unwrap();
+    match (r1, r2) {
+      (Ok(()), Err(err)) => {
+        assert!(matches!(err.kind(), CoreErrorKind::Access(a) if a.kind == AccessErrorKind::CannotSetInMultipleFibers), "expected CannotSetInMultipleFibers, got {err}");
+        assert_eq!(*root.service_named::<u64>(&name).unwrap(), 100);
+      }
+      (Err(err), Ok(())) => {
+        assert!(matches!(err.kind(), CoreErrorKind::Access(a) if a.kind == AccessErrorKind::CannotSetInMultipleFibers), "expected CannotSetInMultipleFibers, got {err}");
+        assert_eq!(*root.service_named::<u64>(&name).unwrap(), 200);
+      }
+      (a, b) => panic!("expected exactly one winner and one CannotSetInMultipleFibers, got ({a:?}, {b:?})"),
+    }
+  }
+
+  f1.dispose().await.unwrap();
+  f2.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn set_named_rejects_disposed_fiber_and_undeclared_with_provide_and_isolates_realms() {
+  use cordis_core::CoreErrorKind;
+
+  let root = Context::new();
+
+  // 1. Disposed fiber rejection (both absent and previously owned service names).
+  let fiber = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.set_named("owned-before-dispose", Arc::new(7u64))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("DisposableSetter"),
+    )
+    .unwrap();
+  fiber.await_active().await.unwrap();
+  let stale_ctx = fiber.ctx();
+  assert_eq!(*root.service_named::<u64>("owned-before-dispose").unwrap(), 7);
+
+  fiber.dispose().await.unwrap();
+  assert!(root.get_named::<u64>("owned-before-dispose").is_none());
+
+  let err_absent = stale_ctx.set_named("never-registered", Arc::new(1u64)).unwrap_err();
+  assert!(matches!(err_absent.kind(), CoreErrorKind::Access(a) if a.kind == AccessErrorKind::InactiveContext), "expected InactiveContext, got {err_absent}");
+  assert!(root.get_named::<u64>("never-registered").is_none());
+
+  let err_prev = stale_ctx.set_named("owned-before-dispose", Arc::new(8u64)).unwrap_err();
+  assert!(matches!(err_prev.kind(), CoreErrorKind::Access(a) if a.kind == AccessErrorKind::InactiveContext), "expected InactiveContext, got {err_prev}");
+  assert!(root.get_named::<u64>("owned-before-dispose").is_none());
+
+  // 2. Missing with_provide denial on fallback provide_inner path.
+  let restricted = root
+    .use_component(
+      Component::new(|ctx| {
+        let err_in_setup = ctx.set_named("undeclared-named", Arc::new(9u64)).unwrap_err();
+        assert!(matches!(err_in_setup.kind(), CoreErrorKind::Custom(msg) if msg.contains("undeclared-named")), "expected undeclared provide denial, got {err_in_setup}");
+        ctx.set_named("declared-named", Arc::new(11u64))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("RestrictedProvider")
+      .with_provide(["declared-named"]),
+    )
+    .unwrap();
+  restricted.await_active().await.unwrap();
+
+  let err_undeclared = restricted.ctx().set_named("undeclared-named", Arc::new(10u64)).unwrap_err();
+  assert!(matches!(err_undeclared.kind(), CoreErrorKind::Custom(msg) if msg.contains("undeclared-named")), "expected undeclared provide denial, got {err_undeclared}");
+  assert!(root.get_named::<u64>("undeclared-named").is_none());
+
+  assert_eq!(*root.service_named::<u64>("declared-named").unwrap(), 11);
+  restricted.ctx().set_named("declared-named", Arc::new(12u64)).unwrap();
+  assert_eq!(*root.service_named::<u64>("declared-named").unwrap(), 12);
+  restricted.dispose().await.unwrap();
+  assert!(root.get_named::<u64>("declared-named").is_none());
+
+  // 3. Distinct RealmId isolation for insert and update via set_named.
+  let r1 = RealmId::new();
+  let r2 = RealmId::new();
+  let iso1 = root.isolate_named("realm-named", Some(r1));
+  let iso2 = root.isolate_named("realm-named", Some(r2));
+
+  root.set_named("realm-named", Arc::new(1u64)).unwrap();
+  iso1.set_named("realm-named", Arc::new(10u64)).unwrap();
+  iso2.set_named("realm-named", Arc::new(20u64)).unwrap();
+
+  assert_eq!(*root.service_named::<u64>("realm-named").unwrap(), 1);
+  assert_eq!(*iso1.service_named::<u64>("realm-named").unwrap(), 10);
+  assert_eq!(*iso2.service_named::<u64>("realm-named").unwrap(), 20);
+
+  iso1.set_named("realm-named", Arc::new(11u64)).unwrap();
+  assert_eq!(*root.service_named::<u64>("realm-named").unwrap(), 1);
+  assert_eq!(*iso1.service_named::<u64>("realm-named").unwrap(), 11);
+  assert_eq!(*iso2.service_named::<u64>("realm-named").unwrap(), 20);
+
+  root.fiber().dispose().await.unwrap();
+}

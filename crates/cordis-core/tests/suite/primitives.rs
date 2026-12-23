@@ -936,3 +936,149 @@ fn wildcard_match_resists_adversarial_backtracking() {
   assert!(!wildcard_match(&prefix_pat, &text));
   assert!(wildcard_match(&prefix_pat, &format!("{text}b")));
 }
+
+// ---------------------------------------------------------------------------
+// AbortSignal::trigger_with_reason panic isolation and re-entrancy
+// ---------------------------------------------------------------------------
+
+#[test]
+fn abort_signal_trigger_isolates_panicking_listeners_and_runs_remaining() {
+  let controller = AbortController::new();
+  let signal = controller.signal();
+
+  let observed = Arc::new(Mutex::new(Vec::<(usize, String)>::new()));
+
+  // Mix panicking and non-panicking listeners across both on_abort and on_abort_with_reason_scoped.
+  signal.on_abort(|| panic!("first abort listener panic"));
+
+  let obs1 = Arc::clone(&observed);
+  signal
+    .on_abort_with_reason_scoped(move |r| {
+      obs1.lock().unwrap().push((1, r.to_owned()));
+    })
+    .detach();
+
+  signal
+    .on_abort_with_reason_scoped(|_| {
+      panic!("middle reason listener panic");
+    })
+    .detach();
+
+  let obs2 = Arc::clone(&observed);
+  signal
+    .on_abort_with_reason_scoped(move |r| {
+      obs2.lock().unwrap().push((2, r.to_owned()));
+    })
+    .detach();
+
+  let plain_ran = Arc::new(AtomicUsize::new(0));
+  let plain_ran_c = Arc::clone(&plain_ran);
+  signal.on_abort(move || {
+    plain_ran_c.fetch_add(1, Ordering::SeqCst);
+  });
+
+  assert_eq!(signal.listener_count(), 5);
+  controller.abort_with_reason("fatal-stop");
+
+  assert!(signal.is_aborted());
+  assert_eq!(signal.reason().as_deref(), Some("fatal-stop"));
+  assert_eq!(signal.listener_count(), 0);
+  assert_eq!(plain_ran.load(Ordering::SeqCst), 1);
+
+  let mut entries = observed.lock().unwrap().clone();
+  entries.sort_by_key(|(id, _)| *id);
+  assert_eq!(entries, vec![(1, "fatal-stop".to_owned()), (2, "fatal-stop".to_owned())]);
+
+  // Also verify default abort() isolates panicking listeners and delivers "aborted".
+  let ctrl2 = AbortController::new();
+  let sig2 = ctrl2.signal();
+  let seen = Arc::new(Mutex::new(None::<String>));
+  let seen_c = Arc::clone(&seen);
+  sig2.on_abort(|| panic!("default abort panic"));
+  sig2
+    .on_abort_with_reason_scoped(move |r| {
+      *seen_c.lock().unwrap() = Some(r.to_owned());
+    })
+    .detach();
+  ctrl2.abort();
+  assert!(sig2.is_aborted());
+  assert_eq!(sig2.reason(), None);
+  assert_eq!(sig2.listener_count(), 0);
+  assert_eq!(seen.lock().unwrap().as_deref(), Some("aborted"));
+}
+
+#[test]
+fn abort_signal_trigger_handles_reentrant_abort_registration_and_unsubscribe() {
+  let controller = AbortController::new();
+  let signal = controller.signal();
+
+  let log = Arc::new(Mutex::new(Vec::<(&'static str, String)>::new()));
+  let outer_calls = Arc::new(AtomicUsize::new(0));
+
+  // Listener A: re-entrantly triggers abort_with_reason and abort while draining.
+  let ctrl_a = controller.clone();
+  let log_a = Arc::clone(&log);
+  let calls_a = Arc::clone(&outer_calls);
+  signal
+    .on_abort_with_reason_scoped(move |r| {
+      calls_a.fetch_add(1, Ordering::SeqCst);
+      log_a.lock().unwrap().push(("reentrant-trigger", r.to_owned()));
+      ctrl_a.abort_with_reason("reentrant-override");
+      ctrl_a.abort();
+    })
+    .detach();
+
+  // Listener B: registers additional listeners while draining (must run immediately with outer reason and not deadlock).
+  let sig_b = signal.clone();
+  let log_b = Arc::clone(&log);
+  let calls_b = Arc::clone(&outer_calls);
+  signal
+    .on_abort_with_reason_scoped(move |r| {
+      calls_b.fetch_add(1, Ordering::SeqCst);
+      log_b.lock().unwrap().push(("register-during-drain", r.to_owned()));
+      let log_nested_reason = Arc::clone(&log_b);
+      let sub = sig_b.on_abort_with_reason_scoped(move |nested_r| {
+        log_nested_reason.lock().unwrap().push(("nested-reason", nested_r.to_owned()));
+      });
+      drop(sub);
+      let log_nested_plain = Arc::clone(&log_b);
+      sig_b.on_abort(move || {
+        log_nested_plain.lock().unwrap().push(("nested-plain", "ok".to_owned()));
+      });
+    })
+    .detach();
+
+  // Listener C: drops another AbortSubscription while draining (must not deadlock).
+  let sibling_sub = Arc::new(Mutex::new(Some(signal.on_abort_scoped(|| {}))));
+  let sibling_sub_c = Arc::clone(&sibling_sub);
+  let log_c = Arc::clone(&log);
+  let calls_c = Arc::clone(&outer_calls);
+  signal
+    .on_abort_with_reason_scoped(move |r| {
+      calls_c.fetch_add(1, Ordering::SeqCst);
+      drop(sibling_sub_c.lock().unwrap().take());
+      log_c.lock().unwrap().push(("drop-sibling-sub", r.to_owned()));
+    })
+    .detach();
+
+  assert_eq!(signal.listener_count(), 4);
+  controller.abort_with_reason("outer-reason");
+
+  assert!(signal.is_aborted());
+  assert_eq!(signal.reason().as_deref(), Some("outer-reason"));
+  assert_eq!(signal.listener_count(), 0);
+  assert_eq!(outer_calls.load(Ordering::SeqCst), 3);
+
+  let mut entries = log.lock().unwrap().clone();
+  entries.sort();
+  assert_eq!(
+    entries,
+    vec![
+      ("drop-sibling-sub", "outer-reason".to_owned()),
+      ("nested-plain", "ok".to_owned()),
+      ("nested-reason", "outer-reason".to_owned()),
+      ("reentrant-trigger", "outer-reason".to_owned()),
+      ("register-during-drain", "outer-reason".to_owned()),
+    ]
+  );
+}
