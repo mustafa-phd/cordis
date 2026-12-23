@@ -439,6 +439,27 @@ pub mod services {
       !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'))
     }
 
+    /// Returns `true` if `s` is a valid HTTP header value free of CR (`\r`), LF (`\n`), and NUL (`\0`) bytes.
+    #[inline]
+    pub fn is_valid_http_header_value(s: &str) -> bool {
+      !s.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
+    }
+
+    /// Validates all `(name, value)` HTTP headers in O(n) with zero heap allocations,
+    /// rejecting invalid RFC 9110 header names and CR (`\r`), LF (`\n`), or NUL (`\0`) bytes.
+    #[inline]
+    pub fn validate_http_headers(headers: &[(String, String)]) -> Result<(), &'static str> {
+      for (name, value) in headers {
+        if !is_valid_http_token(name) {
+          return Err("invalid HTTP header name");
+        }
+        if !is_valid_http_header_value(value) {
+          return Err("invalid HTTP header value");
+        }
+      }
+      Ok(())
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct HttpRequest {
       pub method: String,
@@ -502,6 +523,11 @@ pub mod services {
         self.timeout_ms = Some(timeout_ms);
         self
       }
+
+      #[inline]
+      pub fn validate_headers(&self) -> Result<(), &'static str> {
+        validate_http_headers(&self.headers)
+      }
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -534,6 +560,11 @@ pub mod services {
 
       pub fn postcard<T: DeserializeOwned>(&self) -> Result<T, GuestError> {
         crate::wire::codec::decode(&self.body)
+      }
+
+      #[inline]
+      pub fn validate_headers(&self) -> Result<(), &'static str> {
+        validate_http_headers(&self.headers)
       }
     }
 
@@ -692,15 +723,22 @@ pub mod services {
         crate::wire::codec::decode(&self.body)
       }
 
+      #[inline]
+      pub fn validate_headers(&self) -> Result<(), &'static str> {
+        super::http::validate_http_headers(&self.headers)
+      }
+
       pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
+        self.validate_headers().map_err(|_| postcard::Error::SerdeSerCustom)?;
         postcard::to_allocvec(self)
       }
 
       pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        let (value, trailing) = postcard::take_from_bytes(bytes)?;
+        let (value, trailing): (Self, _) = postcard::take_from_bytes(bytes)?;
         if !trailing.is_empty() {
           return Err(postcard::Error::DeserializeBadEncoding);
         }
+        value.validate_headers().map_err(|_| postcard::Error::DeserializeBadEncoding)?;
         Ok(value)
       }
     }
@@ -760,15 +798,25 @@ pub mod services {
         Self { status: 200, status_text: String::new(), headers: alloc::vec![("content-type".to_string(), "text/plain;charset=UTF-8".to_string())], body: body.into().into_bytes() }
       }
 
+      #[inline]
+      pub fn validate_headers(&self) -> Result<(), &'static str> {
+        if !super::http::is_valid_http_header_value(&self.status_text) {
+          return Err("invalid HTTP status text");
+        }
+        super::http::validate_http_headers(&self.headers)
+      }
+
       pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
+        self.validate_headers().map_err(|_| postcard::Error::SerdeSerCustom)?;
         postcard::to_allocvec(self)
       }
 
       pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        let (value, trailing) = postcard::take_from_bytes(bytes)?;
+        let (value, trailing): (Self, _) = postcard::take_from_bytes(bytes)?;
         if !trailing.is_empty() {
           return Err(postcard::Error::DeserializeBadEncoding);
         }
+        value.validate_headers().map_err(|_| postcard::Error::DeserializeBadEncoding)?;
         Ok(value)
       }
     }
