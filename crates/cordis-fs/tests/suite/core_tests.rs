@@ -415,9 +415,48 @@ fn fs_policy_trie_unrestricted_scheme_nested_and_confinement_semantics() {
   let nested =
     FsPolicy::compile(FsIntercept::allow("file:///a/", FsPermissionSet::READ).with_rule("file:///a/b/", FsPermissionSet::WRITE).with_rule("file:///a/b/c/", FsPermissionSet::WATCH)).unwrap();
   assert_eq!(nested.confinement_root(&u("file:///a/f.txt"), FsPermissionSet::READ), Some(u("file:///a")));
+  assert_eq!(nested.confinement_root(&u("file:///a/b/f.txt"), FsPermissionSet::READ), Some(u("file:///a")));
+  assert_eq!(nested.confinement_root(&u("file:///a/b/c/f.txt"), FsPermissionSet::READ), Some(u("file:///a")));
   assert_eq!(nested.confinement_root(&u("file:///a/b/f.txt"), FsPermissionSet::WRITE), Some(u("file:///a/b")));
+  assert_eq!(nested.confinement_root(&u("file:///a/b/c/f.txt"), FsPermissionSet::WRITE), Some(u("file:///a/b")));
   assert_eq!(nested.confinement_root(&u("file:///a/b/f.txt"), FsPermissionSet::READ | FsPermissionSet::WRITE), Some(u("file:///a/b")));
   assert_eq!(nested.confinement_root(&u("file:///a/b/c/f.txt"), FsPermissionSet::ALL), Some(u("file:///a/b/c")));
+}
+
+#[cfg(all(feature = "local", unix, not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn fs_policy_confinement_root_mixed_read_write_preserves_parent_read_root() {
+  use std::os::unix::fs::symlink;
+
+  let base = crate::common::TempDir::new("mixed-rw-confinement-root");
+  let root = std::fs::canonicalize(base.path()).unwrap();
+  let child = root.join("uploads");
+  std::fs::create_dir_all(&child).unwrap();
+  std::fs::write(root.join("shared.txt"), b"readable-from-parent").unwrap();
+  symlink("../shared.txt", child.join("link_to_parent.txt")).unwrap();
+
+  let root_url = Url::from_directory_path(&root).unwrap();
+  let child_url = Url::from_directory_path(&child).unwrap();
+  let link_url = child_url.join("link_to_parent.txt").unwrap();
+
+  let policy = FsPolicy::compile(FsIntercept::allow(root_url.as_str(), FsPermissionSet::READ).with_rule(child_url.as_str(), FsPermissionSet::WRITE)).unwrap();
+  let expected_root = Url::parse(root_url.as_str().trim_end_matches('/')).unwrap();
+  let expected_child = Url::parse(child_url.as_str().trim_end_matches('/')).unwrap();
+
+  assert_eq!(policy.confinement_root(&link_url, FsPermissionSet::READ), Some(expected_root));
+  assert_eq!(policy.confinement_root(&link_url, FsPermissionSet::WRITE), Some(expected_child));
+
+  let fs = Fs::new();
+  let _guard = fs.mount("file:", Arc::new(LocalFs::new())).unwrap();
+  let scoped = fs.with_intercept(FsIntercept::allow(root_url.as_str(), FsPermissionSet::READ).with_rule(child_url.as_str(), FsPermissionSet::WRITE)).unwrap();
+
+  // READ through child/link_to_parent.txt resolves under parent READ confinement root and succeeds.
+  assert_eq!(scoped.read_bytes(link_url.clone(), None).await.expect("read under parent READ root"), b"readable-from-parent");
+
+  // WRITE through child/link_to_parent.txt stays confined to child WRITE root and fails closed.
+  let err = scoped.write_file(link_url, b"blocked".to_vec(), WriteOptions::default()).await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::InterceptDenied);
+  assert_eq!(std::fs::read(root.join("shared.txt")).unwrap(), b"readable-from-parent");
 }
 
 #[test]
@@ -775,4 +814,24 @@ fn watch_event_kind_is_unified_with_wire_type() {
   assert!(!kind.is_file());
   assert!(WatchEventKind::Modify.is_file());
   assert!(!WatchEventKind::Modify.is_dir());
+}
+
+#[test]
+fn fs_policy_confinement_root_stops_at_shallowest_grant_for_nested_and_file_rules() {
+  let u = |s: &str| Url::parse(s).unwrap();
+
+  // Parent grants READ, child grants READ | WRITE:
+  // READ must stop at parent (/sandbox); WRITE and READ | WRITE must confine to child (/sandbox/sub).
+  let nested = FsPolicy::compile(FsIntercept::allow("file:///sandbox/", FsPermissionSet::READ).with_rule("file:///sandbox/sub/", FsPermissionSet::READ | FsPermissionSet::WRITE)).unwrap();
+  assert_eq!(nested.confinement_root(&u("file:///sandbox/sub/link"), FsPermissionSet::READ), Some(u("file:///sandbox")));
+  assert_eq!(nested.confinement_root(&u("file:///sandbox/sub/up_link"), FsPermissionSet::WRITE), Some(u("file:///sandbox/sub")));
+  assert_eq!(nested.confinement_root(&u("file:///sandbox/sub/up_link"), FsPermissionSet::READ | FsPermissionSet::WRITE), Some(u("file:///sandbox/sub")));
+
+  // Overlapping directory READ + single-file READ | WRITE:
+  // READ stops at directory root; WRITE confines to the file root.
+  let dir_plus_file =
+    FsPolicy::compile(FsIntercept::allow("file:///sandbox/", FsPermissionSet::READ).with_rule("file:///sandbox/config.toml", FsPermissionSet::READ | FsPermissionSet::WRITE)).unwrap();
+  assert_eq!(dir_plus_file.confinement_root(&u("file:///sandbox/config.toml"), FsPermissionSet::READ), Some(u("file:///sandbox")));
+  assert_eq!(dir_plus_file.confinement_root(&u("file:///sandbox/config.toml"), FsPermissionSet::WRITE), Some(u("file:///sandbox/config.toml")));
+  assert_eq!(dir_plus_file.confinement_root(&u("file:///sandbox/config.toml"), FsPermissionSet::READ | FsPermissionSet::WRITE), Some(u("file:///sandbox/config.toml")));
 }

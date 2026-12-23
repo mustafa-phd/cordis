@@ -64,6 +64,9 @@ mod native {
       self.had_error = true;
     }
     fn report_drops(&mut self) {
+      if self.pending_dropped.load(Ordering::Relaxed) == 0 {
+        return;
+      }
       let dropped = self.pending_dropped.swap(0, Ordering::AcqRel);
       if dropped > 0
         && let Err(err) = (self.on_record)(&mut self.sink, &dropped_notice_message(dropped), &mut self.scratch)

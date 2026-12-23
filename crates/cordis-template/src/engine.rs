@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -106,6 +107,10 @@ pub enum BinOp {
   Gt,
   Ge,
   Add,
+  Sub,
+  Mul,
+  Div,
+  Mod,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -115,6 +120,7 @@ pub enum Expr {
   Field(Box<Expr>, String),
   Index(Box<Expr>, Box<Expr>),
   Not(Box<Expr>),
+  Neg(Box<Expr>),
   Binary { op: BinOp, left: Box<Expr>, right: Box<Expr> },
   Ternary { cond: Box<Expr>, then_expr: Box<Expr>, else_expr: Box<Expr> },
   Call { name: String, args: Vec<Expr> },
@@ -166,14 +172,19 @@ pub fn compile_frontmatter(src: &str, limits: &VmLimits) -> Result<Frontmatter, 
 fn compile_frontmatter_with_base(src: &str, base: SourceSpan, limits: &VmLimits) -> Result<Frontmatter, TemplateError> {
   let (mut fm, mut off, mut line_num) = (Frontmatter::default(), base.offset, base.line);
   for line in src.split_inclusive('\n') {
-    let sp = SourceSpan::new(line_num, 1, off);
+    let line_off = off;
+    let cur_line = line_num;
+    let col_base = if cur_line == base.line { base.column } else { 1 };
     off += line.len();
     line_num += 1;
-    let trimmed = strip_inline_comment(line).trim();
+    let no_comment = strip_inline_comment(line);
+    let lead_ws = no_comment.len() - no_comment.trim_start().len();
+    let trimmed = no_comment[lead_ws..].trim_end();
     if trimmed.is_empty() {
       continue;
     }
-    let mut p = ExprParser { s: trimmed.strip_suffix(';').unwrap_or(trimmed).trim(), i: 0, base: sp, depth: 0, max_depth: limits.max_depth };
+    let sp = SourceSpan::new(cur_line, col_base + lead_ws, line_off + lead_ws);
+    let mut p = ExprParser { s: trimmed.strip_suffix(';').unwrap_or(trimmed).trim_end(), i: 0, base: sp, depth: 0, max_depth: limits.max_depth };
     if p.eat_kw("import") {
       p.ws();
       let name = p.take_ident().filter(|_| p.eat_kw("from")).ok_or_else(|| TemplateError::parse("expected `import Name from \"./path\"`", sp))?.to_owned();
@@ -187,7 +198,9 @@ fn compile_frontmatter_with_base(src: &str, base: SourceSpan, limits: &VmLimits)
     } else if p.eat_kw("const") || p.eat_kw("let") {
       p.ws();
       let name = p.take_ident().filter(|_| p.eat("=")).ok_or_else(|| TemplateError::parse("expected `const name = expr`", sp))?.to_owned();
-      fm.bindings.push((name, compile_expression(&p.s[p.i..], sp, limits)?, sp));
+      p.ws();
+      let expr_sp = p.span();
+      fm.bindings.push((name, compile_expression(&p.s[p.i..], expr_sp, limits)?, expr_sp));
     } else {
       return Err(TemplateError::parse(format!("unsupported frontmatter statement `{}`", p.s), sp));
     }
@@ -204,7 +217,19 @@ struct ExprParser<'a> {
 }
 impl<'a> ExprParser<'a> {
   fn span(&self) -> SourceSpan {
-    SourceSpan::new(self.base.line, self.base.column + self.i, self.base.offset + self.i)
+    let prefix = &self.s.as_bytes()[..self.i];
+    let (mut newlines, mut last_nl) = (0usize, None);
+    for (idx, &b) in prefix.iter().enumerate() {
+      if b == b'\n' {
+        newlines += 1;
+        last_nl = Some(idx);
+      }
+    }
+    let (line, col) = match last_nl {
+      Some(nl) => (self.base.line + newlines, self.i - nl),
+      None => (self.base.line, self.base.column + self.i),
+    };
+    SourceSpan::new(line, col, self.base.offset + self.i)
   }
   fn ws(&mut self) {
     self.i += self.s[self.i..].bytes().take_while(u8::is_ascii_whitespace).count();
@@ -247,7 +272,23 @@ impl<'a> ExprParser<'a> {
   }
   fn parse_bin(&mut self, min_prec: u8) -> Result<Expr, TemplateError> {
     use BinOp::*;
-    let ops = [("||", Or, 1), ("&&", And, 2), ("===", Eq, 3), ("==", Eq, 3), ("!==", Ne, 3), ("!=", Ne, 3), ("<=", Le, 4), (">=", Ge, 4), ("<", Lt, 4), (">", Gt, 4), ("+", Add, 5)];
+    let ops = [
+      ("||", Or, 1),
+      ("&&", And, 2),
+      ("===", Eq, 3),
+      ("==", Eq, 3),
+      ("!==", Ne, 3),
+      ("!=", Ne, 3),
+      ("<=", Le, 4),
+      (">=", Ge, 4),
+      ("<", Lt, 4),
+      (">", Gt, 4),
+      ("+", Add, 5),
+      ("-", Sub, 5),
+      ("*", Mul, 6),
+      ("/", Div, 6),
+      ("%", Mod, 6),
+    ];
     let mut left = self.parse_unary()?;
     let saved_depth = self.depth;
     loop {
@@ -275,6 +316,11 @@ impl<'a> ExprParser<'a> {
   fn parse_unary(&mut self) -> Result<Expr, TemplateError> {
     if self.eat("!") {
       return Ok(Expr::Not(Box::new(self.dive(Self::parse_unary)?)));
+    }
+    self.ws();
+    if self.s.as_bytes().get(self.i) == Some(&b'-') && !self.s.as_bytes().get(self.i + 1).is_some_and(u8::is_ascii_digit) {
+      self.i += 1;
+      return Ok(Expr::Neg(Box::new(self.dive(Self::parse_unary)?)));
     }
     let mut expr = self.parse_primary()?;
     let saved_depth = self.depth;
@@ -430,26 +476,91 @@ impl<'a> Props<'a> {
   }
 }
 
-struct EvalEnv<'a> {
+const SMALL_LOCALS: usize = 16;
+
+#[derive(Clone, Copy)]
+enum Locals<'a, 'b> {
+  Empty,
+  Slice(&'b [(&'a str, Cow<'a, TemplateValue>)]),
+  Map(&'b HashMap<&'a str, Cow<'a, TemplateValue>>),
+}
+impl<'a, 'b> Locals<'a, 'b> {
+  fn get(&self, name: &str) -> Option<&'b Cow<'a, TemplateValue>> {
+    match self {
+      Self::Empty => None,
+      Self::Slice(items) => items.iter().rev().find(|(k, _)| *k == name).map(|(_, v)| v),
+      Self::Map(m) => m.get(name),
+    }
+  }
+}
+
+enum EvalVal<'a, 'e> {
+  Borrowed(&'a TemplateValue),
+  Local(&'e TemplateValue),
+  Owned(TemplateValue),
+}
+impl<'a, 'e> EvalVal<'a, 'e> {
+  const fn as_ref(&self) -> &TemplateValue {
+    match self {
+      Self::Borrowed(v) => v,
+      Self::Local(v) => v,
+      Self::Owned(v) => v,
+    }
+  }
+  fn is_truthy(&self) -> bool {
+    self.as_ref().is_truthy()
+  }
+  fn into_cow(self) -> Cow<'e, TemplateValue>
+  where
+    'a: 'e,
+  {
+    match self {
+      Self::Borrowed(v) => Cow::Borrowed(v),
+      Self::Local(v) => Cow::Borrowed(v),
+      Self::Owned(v) => Cow::Owned(v),
+    }
+  }
+  fn into_long_cow(self, budget: &mut VmBudget, sp: SourceSpan) -> Result<Cow<'a, TemplateValue>, TemplateError> {
+    match self {
+      Self::Borrowed(v) => Ok(Cow::Borrowed(v)),
+      Self::Owned(v) => Ok(Cow::Owned(v)),
+      Self::Local(v) => {
+        budget.charge_alloc(v.alloc_weight_capped(budget.remaining_alloc()), sp)?;
+        Ok(Cow::Owned(v.clone()))
+      }
+    }
+  }
+}
+
+struct EvalEnv<'a, 'b> {
   props: Props<'a>,
   prop_schema: Option<&'a PropSchema>,
-  locals: HashMap<String, TemplateValue>,
+  locals: Locals<'a, 'b>,
 }
-impl<'a> EvalEnv<'a> {
+impl<'a, 'b> EvalEnv<'a, 'b> {
   fn get_prop(&self, name: &str) -> Option<&'a TemplateValue> {
     self.props.get(name).or_else(|| self.prop_schema.and_then(|s| s.get(name)?.as_ref()))
   }
-  fn lookup<'e>(&'e self, mut frames: Option<&'e LoopFrame<'e>>, name: &str) -> Option<&'e TemplateValue> {
+  fn lookup<'e>(&'e self, mut frames: Option<&'e LoopFrame<'e>>, name: &str) -> Option<EvalVal<'a, 'e>>
+  where
+    'b: 'e,
+  {
     while let Some(f) = frames {
       if f.item_name == name {
-        return Some(f.item);
+        return Some(EvalVal::Local(f.item));
       }
       if f.index_name == Some(name) {
-        return Some(&f.index);
+        return Some(EvalVal::Local(&f.index));
       }
       frames = f.parent;
     }
-    self.locals.get(name).or_else(|| self.get_prop(name))
+    if let Some(v) = self.locals.get(name) {
+      return Some(match v {
+        Cow::Borrowed(b) => EvalVal::Borrowed(b),
+        Cow::Owned(o) => EvalVal::Local(o),
+      });
+    }
+    self.get_prop(name).map(EvalVal::Borrowed)
   }
 }
 
@@ -461,18 +572,40 @@ struct LoopFrame<'a> {
   parent: Option<&'a LoopFrame<'a>>,
 }
 
-fn run_frontmatter(fm: &Frontmatter, env: &mut EvalEnv<'_>, hosts: &HostRegistry, budget: &mut VmBudget) -> Result<(), TemplateError> {
+fn run_frontmatter_slice<'a>(
+  fm: &'a Frontmatter, props: Props<'a>, prop_schema: Option<&'a PropSchema>, hosts: &HostRegistry, budget: &mut VmBudget, buf: &mut [(&'a str, Cow<'a, TemplateValue>); SMALL_LOCALS],
+) -> Result<usize, TemplateError> {
+  let mut len = 0;
   for (name, expr, sp) in &fm.bindings {
-    let val = eval_expr_owned(expr, env, None, hosts, budget, *sp)?;
-    env.locals.insert(name.clone(), val);
+    let val = {
+      let env = EvalEnv { props, prop_schema, locals: Locals::Slice(&buf[..len]) };
+      eval_expr_val(expr, &env, None, hosts, budget, *sp)?.into_long_cow(budget, *sp)?
+    };
+    buf[len] = (name.as_str(), val);
+    len += 1;
   }
-  Ok(())
+  Ok(len)
 }
 
-fn map_get<'a>(v: Cow<'a, TemplateValue>, k: &str) -> Cow<'a, TemplateValue> {
+fn run_frontmatter_map<'a>(
+  fm: &'a Frontmatter, props: Props<'a>, prop_schema: Option<&'a PropSchema>, hosts: &HostRegistry, budget: &mut VmBudget,
+) -> Result<HashMap<&'a str, Cow<'a, TemplateValue>>, TemplateError> {
+  let mut map = HashMap::with_capacity(fm.bindings.len());
+  for (name, expr, sp) in &fm.bindings {
+    let val = {
+      let env = EvalEnv { props, prop_schema, locals: Locals::Map(&map) };
+      eval_expr_val(expr, &env, None, hosts, budget, *sp)?.into_long_cow(budget, *sp)?
+    };
+    map.insert(name.as_str(), val);
+  }
+  Ok(map)
+}
+
+fn map_get<'a, 'e>(v: EvalVal<'a, 'e>, k: &str) -> EvalVal<'a, 'e> {
   match v {
-    Cow::Borrowed(TemplateValue::Map(m)) => m.get(k).map_or(Cow::Owned(TemplateValue::Null), Cow::Borrowed),
-    Cow::Owned(TemplateValue::Map(mut m)) => Cow::Owned(m.remove(k).unwrap_or(TemplateValue::Null)),
+    EvalVal::Borrowed(TemplateValue::Map(m)) => m.get(k).map_or(EvalVal::Owned(TemplateValue::Null), EvalVal::Borrowed),
+    EvalVal::Local(TemplateValue::Map(m)) => m.get(k).map_or(EvalVal::Owned(TemplateValue::Null), EvalVal::Local),
+    EvalVal::Owned(TemplateValue::Map(mut m)) => EvalVal::Owned(m.remove(k).unwrap_or(TemplateValue::Null)),
     _ => unreachable!(),
   }
 }
@@ -520,21 +653,33 @@ fn props_merged_weight_capped(props: Props<'_>, schema: Option<&PropSchema>, lim
   total
 }
 
-fn eval_expr<'a>(
-  expr: &'a Expr, env: &'a EvalEnv<'a>, frames: Option<&'a LoopFrame<'a>>, hosts: &HostRegistry, budget: &mut VmBudget, sp: SourceSpan,
-) -> Result<Cow<'a, TemplateValue>, TemplateError> {
+fn eval_expr_val<'a, 'e>(
+  expr: &'a Expr, env: &'e EvalEnv<'a, 'e>, frames: Option<&'e LoopFrame<'e>>, hosts: &HostRegistry, budget: &mut VmBudget, sp: SourceSpan,
+) -> Result<EvalVal<'a, 'e>, TemplateError>
+where
+  'a: 'e,
+{
   budget.enter_depth(sp)?;
   let res = eval_expr_inner(expr, env, frames, hosts, budget, sp);
   budget.exit_depth();
   res
 }
 
-fn eval_expr_inner<'a>(
-  expr: &'a Expr, env: &'a EvalEnv<'a>, frames: Option<&'a LoopFrame<'a>>, hosts: &HostRegistry, budget: &mut VmBudget, sp: SourceSpan,
+fn eval_expr<'a>(
+  expr: &'a Expr, env: &'a EvalEnv<'a, 'a>, frames: Option<&'a LoopFrame<'a>>, hosts: &HostRegistry, budget: &mut VmBudget, sp: SourceSpan,
 ) -> Result<Cow<'a, TemplateValue>, TemplateError> {
+  eval_expr_val(expr, env, frames, hosts, budget, sp).map(EvalVal::into_cow)
+}
+
+fn eval_expr_inner<'a, 'e>(
+  expr: &'a Expr, env: &'e EvalEnv<'a, 'e>, frames: Option<&'e LoopFrame<'e>>, hosts: &HostRegistry, budget: &mut VmBudget, sp: SourceSpan,
+) -> Result<EvalVal<'a, 'e>, TemplateError>
+where
+  'a: 'e,
+{
   budget.consume_fuel(sp)?;
   match expr {
-    Expr::Literal(v) => Ok(Cow::Borrowed(v)),
+    Expr::Literal(v) => Ok(EvalVal::Borrowed(v)),
     Expr::Var(name) if name == "props" && env.lookup(frames, name).is_none() => {
       let weight = props_merged_weight_capped(env.props, env.prop_schema, budget.remaining_alloc());
       budget.charge_alloc(weight, sp)?;
@@ -548,54 +693,64 @@ fn eval_expr_inner<'a>(
           }
         }
       }
-      Ok(Cow::Owned(TemplateValue::Map(merged)))
+      Ok(EvalVal::Owned(TemplateValue::Map(merged)))
     }
-    Expr::Var(name) => Ok(env.lookup(frames, name).map_or(Cow::Owned(TemplateValue::Null), Cow::Borrowed)),
+    Expr::Var(name) => Ok(env.lookup(frames, name).unwrap_or(EvalVal::Owned(TemplateValue::Null))),
     Expr::Field(base, field) if matches!(base.as_ref(), Expr::Var(v) if v == "props") && env.lookup(frames, "props").is_none() => {
-      Ok(env.get_prop(field.as_str()).map_or(Cow::Owned(TemplateValue::Null), Cow::Borrowed))
+      Ok(env.get_prop(field.as_str()).map_or(EvalVal::Owned(TemplateValue::Null), EvalVal::Borrowed))
     }
     Expr::Field(base, field) => {
-      let v = eval_expr(base, env, frames, hosts, budget, sp)?;
+      let v = eval_expr_val(base, env, frames, hosts, budget, sp)?;
       match v.as_ref() {
         TemplateValue::Map(_) => Ok(map_get(v, field)),
-        TemplateValue::Null => Ok(Cow::Owned(TemplateValue::Null)),
-        TemplateValue::List(xs) if field == "length" => Ok(Cow::Owned(TemplateValue::Int(xs.len() as i64))),
-        TemplateValue::String(s) if field == "length" => Ok(Cow::Owned(TemplateValue::Int(s.len() as i64))),
+        TemplateValue::Null => Ok(EvalVal::Owned(TemplateValue::Null)),
+        TemplateValue::List(xs) if field == "length" => Ok(EvalVal::Owned(TemplateValue::Int(xs.len() as i64))),
+        TemplateValue::String(s) if field == "length" => Ok(EvalVal::Owned(TemplateValue::Int(s.len() as i64))),
         o => Err(TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot access `.{field}` on {}", o.type_name())), sp)),
       }
     }
     Expr::Index(base, idx_expr) if matches!(base.as_ref(), Expr::Var(v) if v == "props") && env.lookup(frames, "props").is_none() => {
-      let idx = eval_expr(idx_expr, env, frames, hosts, budget, sp)?;
+      let idx = eval_expr_val(idx_expr, env, frames, hosts, budget, sp)?;
       match idx.as_ref() {
-        TemplateValue::String(k) => Ok(env.get_prop(k.as_str()).map_or(Cow::Owned(TemplateValue::Null), Cow::Borrowed)),
+        TemplateValue::String(k) => Ok(env.get_prop(k.as_str()).map_or(EvalVal::Owned(TemplateValue::Null), EvalVal::Borrowed)),
         other => Err(TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot index map with {}", other.type_name())), sp)),
       }
     }
     Expr::Index(base, idx_expr) => {
-      let (v, idx) = (eval_expr(base, env, frames, hosts, budget, sp)?, eval_expr(idx_expr, env, frames, hosts, budget, sp)?);
+      let (v, idx) = (eval_expr_val(base, env, frames, hosts, budget, sp)?, eval_expr_val(idx_expr, env, frames, hosts, budget, sp)?);
       match (v.as_ref(), idx.as_ref()) {
         (TemplateValue::Map(_), TemplateValue::String(k)) => Ok(map_get(v, k)),
         (TemplateValue::List(_), TemplateValue::Int(i)) => Ok(match v {
-          Cow::Borrowed(TemplateValue::List(xs)) => usize::try_from(*i).ok().and_then(|u| xs.get(u)).map_or(Cow::Owned(TemplateValue::Null), Cow::Borrowed),
-          Cow::Owned(TemplateValue::List(mut xs)) => Cow::Owned(usize::try_from(*i).ok().filter(|&u| u < xs.len()).map_or(TemplateValue::Null, |u| xs.swap_remove(u))),
+          EvalVal::Borrowed(TemplateValue::List(xs)) => usize::try_from(*i).ok().and_then(|u| xs.get(u)).map_or(EvalVal::Owned(TemplateValue::Null), EvalVal::Borrowed),
+          EvalVal::Local(TemplateValue::List(xs)) => usize::try_from(*i).ok().and_then(|u| xs.get(u)).map_or(EvalVal::Owned(TemplateValue::Null), EvalVal::Local),
+          EvalVal::Owned(TemplateValue::List(mut xs)) => EvalVal::Owned(usize::try_from(*i).ok().filter(|&u| u < xs.len()).map_or(TemplateValue::Null, |u| xs.swap_remove(u))),
           _ => unreachable!(),
         }),
-        (TemplateValue::Null, _) => Ok(Cow::Owned(TemplateValue::Null)),
+        (TemplateValue::Null, _) => Ok(EvalVal::Owned(TemplateValue::Null)),
         (t, i) => Err(TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot index {} with {}", t.type_name(), i.type_name())), sp)),
       }
     }
-    Expr::Not(inner) => Ok(Cow::Owned(TemplateValue::Bool(!eval_expr(inner, env, frames, hosts, budget, sp)?.is_truthy()))),
-    Expr::Ternary { cond, then_expr, else_expr } => eval_expr(if eval_expr(cond, env, frames, hosts, budget, sp)?.is_truthy() { then_expr } else { else_expr }, env, frames, hosts, budget, sp),
+    Expr::Not(inner) => Ok(EvalVal::Owned(TemplateValue::Bool(!eval_expr_val(inner, env, frames, hosts, budget, sp)?.is_truthy()))),
+    Expr::Neg(inner) => {
+      let v = eval_expr_val(inner, env, frames, hosts, budget, sp)?;
+      let res = match v.as_ref() {
+        TemplateValue::Int(n) => n.checked_neg().map(TemplateValue::Int).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer negation overflow".into()), sp))?,
+        TemplateValue::Float(f) => TemplateValue::Float(-*f),
+        other => return Err(TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot negate {}", other.type_name())), sp)),
+      };
+      Ok(EvalVal::Owned(res))
+    }
+    Expr::Ternary { cond, then_expr, else_expr } => eval_expr_val(if eval_expr_val(cond, env, frames, hosts, budget, sp)?.is_truthy() { then_expr } else { else_expr }, env, frames, hosts, budget, sp),
     Expr::Binary { op: BinOp::Or, left, right } => {
-      let l = eval_expr(left, env, frames, hosts, budget, sp)?;
-      if l.is_truthy() { Ok(l) } else { eval_expr(right, env, frames, hosts, budget, sp) }
+      let l = eval_expr_val(left, env, frames, hosts, budget, sp)?;
+      if l.is_truthy() { Ok(l) } else { eval_expr_val(right, env, frames, hosts, budget, sp) }
     }
     Expr::Binary { op: BinOp::And, left, right } => {
-      let l = eval_expr(left, env, frames, hosts, budget, sp)?;
-      if !l.is_truthy() { Ok(l) } else { eval_expr(right, env, frames, hosts, budget, sp) }
+      let l = eval_expr_val(left, env, frames, hosts, budget, sp)?;
+      if !l.is_truthy() { Ok(l) } else { eval_expr_val(right, env, frames, hosts, budget, sp) }
     }
     Expr::Binary { op, left, right } => {
-      let (l, r) = (eval_expr(left, env, frames, hosts, budget, sp)?, eval_expr(right, env, frames, hosts, budget, sp)?);
+      let (l, r) = (eval_expr_val(left, env, frames, hosts, budget, sp)?, eval_expr_val(right, env, frames, hosts, budget, sp)?);
       let as_f = |v: &TemplateValue| match v {
         TemplateValue::Int(n) => Some(*n as f64),
         TemplateValue::Float(f) => Some(*f),
@@ -613,10 +768,10 @@ fn eval_expr_inner<'a>(
           let ord = match (l.as_ref(), r.as_ref()) {
             (TemplateValue::Int(x), TemplateValue::Int(y)) => x.cmp(y),
             (TemplateValue::String(x), TemplateValue::String(y)) => x.cmp(y),
-            _ => as_f(&l)
-              .zip(as_f(&r))
+            _ => as_f(l.as_ref())
+              .zip(as_f(r.as_ref()))
               .and_then(|(a, b)| a.partial_cmp(&b))
-              .ok_or_else(|| TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot compare {} and {}", l.type_name(), r.type_name())), sp))?,
+              .ok_or_else(|| TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot compare {} and {}", l.as_ref().type_name(), r.as_ref().type_name())), sp))?,
           };
           TemplateValue::Bool(match op {
             BinOp::Lt => ord == Ordering::Less,
@@ -626,7 +781,9 @@ fn eval_expr_inner<'a>(
           })
         }
         BinOp::Add => match (l.as_ref(), r.as_ref()) {
-          (TemplateValue::Int(a), TemplateValue::Int(b)) => TemplateValue::Int(a.wrapping_add(*b)),
+          (TemplateValue::Int(a), TemplateValue::Int(b)) => {
+            a.checked_add(*b).map(TemplateValue::Int).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer addition overflow".into()), sp))?
+          }
           (a, b) if matches!(a, TemplateValue::String(_)) || matches!(b, TemplateValue::String(_)) => {
             let rem_now = budget.remaining_alloc();
             let pre = a.alloc_weight_capped(rem_now).saturating_add(b.alloc_weight_capped(rem_now));
@@ -637,31 +794,79 @@ fn eval_expr_inner<'a>(
             }
             TemplateValue::String(s)
           }
-          _ => as_f(&l)
-            .zip(as_f(&r))
+          _ => as_f(l.as_ref())
+            .zip(as_f(r.as_ref()))
             .map(|(x, y)| TemplateValue::Float(x + y))
-            .ok_or_else(|| TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot add {} and {}", l.type_name(), r.type_name())), sp))?,
+            .ok_or_else(|| TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot add {} and {}", l.as_ref().type_name(), r.as_ref().type_name())), sp))?,
+        },
+        BinOp::Sub => match (l.as_ref(), r.as_ref()) {
+          (TemplateValue::Int(a), TemplateValue::Int(b)) => {
+            a.checked_sub(*b).map(TemplateValue::Int).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer subtraction overflow".into()), sp))?
+          }
+          _ => as_f(l.as_ref())
+            .zip(as_f(r.as_ref()))
+            .map(|(x, y)| TemplateValue::Float(x - y))
+            .ok_or_else(|| TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot subtract {} and {}", l.as_ref().type_name(), r.as_ref().type_name())), sp))?,
+        },
+        BinOp::Mul => match (l.as_ref(), r.as_ref()) {
+          (TemplateValue::Int(a), TemplateValue::Int(b)) => {
+            a.checked_mul(*b).map(TemplateValue::Int).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer multiplication overflow".into()), sp))?
+          }
+          _ => as_f(l.as_ref())
+            .zip(as_f(r.as_ref()))
+            .map(|(x, y)| TemplateValue::Float(x * y))
+            .ok_or_else(|| TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot multiply {} and {}", l.as_ref().type_name(), r.as_ref().type_name())), sp))?,
+        },
+        BinOp::Div => match (l.as_ref(), r.as_ref()) {
+          (TemplateValue::Int(_), TemplateValue::Int(0)) => return Err(TemplateError::vm(VmErrorKind::ArithmeticError("division by zero".into()), sp)),
+          (TemplateValue::Int(a), TemplateValue::Int(b)) => {
+            a.checked_div(*b).map(TemplateValue::Int).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer division overflow".into()), sp))?
+          }
+          _ => {
+            let (x, y) = as_f(l.as_ref())
+              .zip(as_f(r.as_ref()))
+              .ok_or_else(|| TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot divide {} and {}", l.as_ref().type_name(), r.as_ref().type_name())), sp))?;
+            if y == 0.0 {
+              return Err(TemplateError::vm(VmErrorKind::ArithmeticError("division by zero".into()), sp));
+            }
+            TemplateValue::Float(x / y)
+          }
+        },
+        BinOp::Mod => match (l.as_ref(), r.as_ref()) {
+          (TemplateValue::Int(_), TemplateValue::Int(0)) => return Err(TemplateError::vm(VmErrorKind::ArithmeticError("modulo by zero".into()), sp)),
+          (TemplateValue::Int(a), TemplateValue::Int(b)) => {
+            a.checked_rem(*b).map(TemplateValue::Int).ok_or_else(|| TemplateError::vm(VmErrorKind::ArithmeticError("integer modulo overflow".into()), sp))?
+          }
+          _ => {
+            let (x, y) = as_f(l.as_ref())
+              .zip(as_f(r.as_ref()))
+              .ok_or_else(|| TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot compute modulo of {} and {}", l.as_ref().type_name(), r.as_ref().type_name())), sp))?;
+            if y == 0.0 {
+              return Err(TemplateError::vm(VmErrorKind::ArithmeticError("modulo by zero".into()), sp));
+            }
+            TemplateValue::Float(x % y)
+          }
         },
         BinOp::Or | BinOp::And => unreachable!(),
       };
-      Ok(Cow::Owned(res))
+      Ok(EvalVal::Owned(res))
     }
     Expr::Call { name, args } => {
       let func = hosts.get(name).ok_or_else(|| TemplateError::vm(VmErrorKind::UnknownHostFunction(name.clone()), sp))?;
       let evaluated: Vec<_> = args.iter().map(|a| eval_expr_owned(a, env, frames, hosts, budget, sp)).collect::<Result<_, _>>()?;
       let out = func(&evaluated).map_err(|m| TemplateError::vm(VmErrorKind::HostCallFailed(m), sp))?;
       budget.charge_alloc(out.alloc_weight_capped(budget.remaining_alloc()), sp)?;
-      Ok(Cow::Owned(out))
+      Ok(EvalVal::Owned(out))
     }
     Expr::List(items) => {
       let out: Vec<_> = items.iter().map(|i| eval_expr_owned(i, env, frames, hosts, budget, sp)).collect::<Result<_, _>>()?;
       budget.charge_alloc(out.len().max(1), sp)?;
-      Ok(Cow::Owned(TemplateValue::List(out)))
+      Ok(EvalVal::Owned(TemplateValue::List(out)))
     }
   }
 }
 
-fn eval_expr_owned(expr: &Expr, env: &EvalEnv<'_>, frames: Option<&LoopFrame<'_>>, hosts: &HostRegistry, budget: &mut VmBudget, sp: SourceSpan) -> Result<TemplateValue, TemplateError> {
+fn eval_expr_owned(expr: &Expr, env: &EvalEnv<'_, '_>, frames: Option<&LoopFrame<'_>>, hosts: &HostRegistry, budget: &mut VmBudget, sp: SourceSpan) -> Result<TemplateValue, TemplateError> {
   match eval_expr(expr, env, frames, hosts, budget, sp)? {
     Cow::Owned(v) => Ok(v),
     Cow::Borrowed(v) => {
@@ -674,7 +879,7 @@ fn eval_expr_owned(expr: &Expr, env: &EvalEnv<'_>, frames: Option<&LoopFrame<'_>
 pub fn eval_expression(src: &str, env: &HashMap<String, TemplateValue>, hosts: &HostRegistry, budget: &mut VmBudget) -> Result<TemplateValue, TemplateError> {
   let sp = SourceSpan::new(1, 1, 0);
   let expr = compile_expression(src, sp, &budget.limits)?;
-  eval_expr_owned(&expr, &EvalEnv { props: Props::Root(env), prop_schema: None, locals: HashMap::new() }, None, hosts, budget, sp)
+  eval_expr_owned(&expr, &EvalEnv { props: Props::Root(env), prop_schema: None, locals: Locals::Empty }, None, hosts, budget, sp)
 }
 
 // ---------------------------------------------------------------------------
@@ -838,7 +1043,7 @@ fn validate_expr_iterative(root: &Expr, max_depth: usize, nodes: &mut usize, max
     }
     match expr {
       Expr::Literal(_) | Expr::Var(_) => {}
-      Expr::Field(base, _) | Expr::Not(base) => stack.push((base, depth + 1)),
+      Expr::Field(base, _) | Expr::Not(base) | Expr::Neg(base) => stack.push((base, depth + 1)),
       Expr::Index(a, b) | Expr::Binary { left: a, right: b, .. } => {
         stack.push((a, depth + 1));
         stack.push((b, depth + 1));
@@ -1081,17 +1286,23 @@ impl<'a> Scanner<'a> {
   fn scan_brace_op(&mut self, text_ctx: EscapeContext) -> Result<IrOp, TemplateError> {
     let open = self.i;
     let (raw, sp) = self.read_braced()?;
-    let t = raw.trim();
-    if let Some(e) = strip_kw(t, "@html") {
-      Ok(IrOp::RawExpr { expr: compile_expression(e, sp, self.limits)?, span: sp })
-    } else if let Some(c) = strip_kw(t, "#if") {
-      self.dive(open, |s| s.scan_if(c, sp, open, BlockMode::Content(text_ctx)))
-    } else if let Some(e) = strip_kw(t, "#each") {
-      self.dive(open, |s| s.scan_each(e, sp, open, BlockMode::Content(text_ctx)))
+    let lead = raw.len() - raw.trim_start().len();
+    let t = raw[lead..].trim_end();
+    let t_off = sp.offset + lead;
+    if let Some((e, rel)) = strip_kw_rel(t, "@html") {
+      let esp = self.sp(t_off + rel);
+      Ok(IrOp::RawExpr { expr: compile_expression(e, esp, self.limits)?, span: esp })
+    } else if let Some((c, rel)) = strip_kw_rel(t, "#if") {
+      let csp = self.sp(t_off + rel);
+      self.dive(open, |s| s.scan_if(c, csp, open, BlockMode::Content(text_ctx)))
+    } else if let Some((e, rel)) = strip_kw_rel(t, "#each") {
+      let esp = self.sp(t_off + rel);
+      self.dive(open, |s| s.scan_each(e, esp, open, BlockMode::Content(text_ctx)))
     } else if matches!(t, ":else" | "/if" | "/each") || t.starts_with(":else ") {
-      Err(TemplateError::parse(format!("unexpected block directive `{{{t}}}`"), sp))
+      Err(TemplateError::parse(format!("unexpected block directive `{{{t}}}`"), self.sp(t_off)))
     } else {
-      Ok(IrOp::TextExpr { expr: compile_expression(t, sp, self.limits)?, span: sp, context: text_ctx })
+      let esp = self.sp(t_off);
+      Ok(IrOp::TextExpr { expr: compile_expression(t, esp, self.limits)?, span: esp, context: text_ctx })
     }
   }
   fn scan_markup_or_comment(&mut self, lit: &mut String) -> Result<(), TemplateError> {
@@ -1128,11 +1339,14 @@ impl<'a> Scanner<'a> {
     }
     let open = self.i;
     let (_, after, self_closing) = scan_tag_open(after_lt).ok_or_else(|| TemplateError::parse(format!("unclosed `<{tag}>`"), self.sp(open)))?;
-    let after_open = self.end - after.len();
     if self_closing {
-      lit.push_str(&self.src[open..after_open]);
-      self.i = after_open;
+      return Err(TemplateError::parse(format!("HTML5 forbids self-closing `<{tag}>`; use an explicit `</{tag}>` closing tag"), self.sp(open)));
+    }
+    if tag.eq_ignore_ascii_case("plaintext") {
+      lit.push_str(&self.src[open..self.end]);
+      self.i = self.end;
     } else {
+      let after_open = self.end - after.len();
       let (_, close_end) = find_raw_tag_close(&self.src[after_open..self.end], tag).ok_or_else(|| TemplateError::parse(format!("unclosed `<{tag}>` raw-text element"), self.sp(open)))?;
       let full_end = after_open + close_end;
       lit.push_str(&self.src[open..full_end]);
@@ -1338,12 +1552,16 @@ impl<'a> Scanner<'a> {
   fn scan_html_attr_brace(&mut self) -> Result<IrOp, TemplateError> {
     let open = self.i;
     let (raw, sp) = self.read_braced()?;
-    let t = raw.trim();
+    let lead = raw.len() - raw.trim_start().len();
+    let t = raw[lead..].trim_end();
+    let t_off = sp.offset + lead;
     let mode = BlockMode::HtmlAttrs;
-    if let Some(c) = strip_kw(t, "#if") {
-      self.dive(open, |s| s.scan_if(c, sp, open, mode))
-    } else if let Some(e) = strip_kw(t, "#each") {
-      self.dive(open, |s| s.scan_each(e, sp, open, mode))
+    if let Some((c, rel)) = strip_kw_rel(t, "#if") {
+      let csp = self.sp(t_off + rel);
+      self.dive(open, |s| s.scan_if(c, csp, open, mode))
+    } else if let Some((e, rel)) = strip_kw_rel(t, "#each") {
+      let esp = self.sp(t_off + rel);
+      self.dive(open, |s| s.scan_each(e, esp, open, mode))
     } else if strip_kw(t, "@html").is_some() {
       Err(TemplateError::parse("raw `{@html ...}` expression is not allowed in HTML start-tag attribute position", sp))
     } else if matches!(t, ":else" | "/if" | "/each") || strip_kw(t, ":else").is_some() {
@@ -1356,14 +1574,20 @@ impl<'a> Scanner<'a> {
     let mut branches = vec![(compile_expression(cond_src, sp, self.limits)?, sp, self.scan_block_body(mode, &[":else if", ":else", "/if"])?)];
     while self.i < self.end {
       let (tag, tsp) = self.read_braced()?;
-      match tag.trim() {
+      let lead = tag.len() - tag.trim_start().len();
+      let trimmed = tag[lead..].trim_end();
+      let t_off = tsp.offset + lead;
+      match trimmed {
         "/if" => return Ok(IrOp::Conditional { branches, else_ops: Vec::new() }),
         ":else" => return Ok(IrOp::Conditional { branches, else_ops: self.scan_else("/if", open, mode)? }),
-        t if strip_kw(t, ":else if").is_some() => {
-          let nc = strip_kw(t, ":else if").unwrap();
-          branches.push((compile_expression(nc, tsp, self.limits)?, tsp, self.scan_block_body(mode, &[":else if", ":else", "/if"])?));
+        t => {
+          if let Some((nc, rel)) = strip_kw_rel(t, ":else if") {
+            let nc_sp = self.sp(t_off + rel);
+            branches.push((compile_expression(nc, nc_sp, self.limits)?, nc_sp, self.scan_block_body(mode, &[":else if", ":else", "/if"])?));
+          } else {
+            return Err(TemplateError::parse(format!("expected `{{/if}}`, got `{{{t}}}`"), tsp));
+          }
         }
-        t => return Err(TemplateError::parse(format!("expected `{{/if}}`, got `{{{t}}}`"), tsp)),
       }
     }
     Err(TemplateError::parse("unclosed `{#if}` block", self.sp(open)))
@@ -1374,7 +1598,10 @@ impl<'a> Scanner<'a> {
     if item.is_empty() {
       return Err(TemplateError::parse("missing loop item variable name", sp));
     }
-    let iterable = compile_expression(iter_src.trim(), sp, self.limits)?;
+    let iter_lead = iter_src.len() - iter_src.trim_start().len();
+    let iter_trimmed = iter_src[iter_lead..].trim_end();
+    let iter_sp = self.sp(sp.offset + iter_lead);
+    let iterable = compile_expression(iter_trimmed, iter_sp, self.limits)?;
     let mut body = self.scan_block_body(mode, &[":else", "/each"])?;
     if matches!(mode, BlockMode::HtmlAttrs) && !body.is_empty() {
       let has_lead_ws = matches!(body.first(), Some(IrOp::StaticHtml(s)) if s.starts_with(|c: char| c.is_ascii_whitespace()));
@@ -1395,7 +1622,7 @@ impl<'a> Scanner<'a> {
       ":else" => self.scan_else("/each", open, mode)?,
       other => return Err(TemplateError::parse(format!("expected `{{/each}}`, got `{{{other}}}`"), tsp)),
     };
-    Ok(IrOp::Loop { iterable, item, index, span: sp, body, else_ops })
+    Ok(IrOp::Loop { iterable, item, index, span: iter_sp, body, else_ops })
   }
   fn try_scan_tag(&mut self, extract_slot_prop: bool) -> Result<Option<(IrOp, Option<String>)>, TemplateError> {
     let rest = self.rest();
@@ -1457,8 +1684,10 @@ impl<'a> Scanner<'a> {
         ComponentAttrVal::Bool => PropArg::Static(TemplateValue::Bool(true)),
         ComponentAttrVal::Quoted(s) | ComponentAttrVal::Unquoted(s) => PropArg::Static(TemplateValue::String(s.to_owned())),
         ComponentAttrVal::Expr { src: expr_src, offset } => {
-          let esp = self.sp(offset);
-          PropArg::Expr { expr: compile_expression(expr_src.trim(), esp, self.limits)?, span: esp }
+          let lead = expr_src.len() - expr_src.trim_start().len();
+          let trimmed = expr_src[lead..].trim_end();
+          let esp = self.sp(offset + lead);
+          PropArg::Expr { expr: compile_expression(trimmed, esp, self.limits)?, span: esp }
         }
       };
       props.push((k.to_owned(), value));
@@ -1588,7 +1817,14 @@ fn html_tag_name_len(s: &str) -> usize {
 }
 
 fn is_raw_text_tag(tag: &str) -> bool {
-  tag.eq_ignore_ascii_case("style") || tag.eq_ignore_ascii_case("script") || tag.eq_ignore_ascii_case("textarea") || tag.eq_ignore_ascii_case("title")
+  tag.eq_ignore_ascii_case("style")
+    || tag.eq_ignore_ascii_case("script")
+    || tag.eq_ignore_ascii_case("textarea")
+    || tag.eq_ignore_ascii_case("title")
+    || tag.eq_ignore_ascii_case("xmp")
+    || tag.eq_ignore_ascii_case("noembed")
+    || tag.eq_ignore_ascii_case("noframes")
+    || tag.eq_ignore_ascii_case("plaintext")
 }
 
 fn is_lowercase_html_start(rest: &str) -> bool {
@@ -1804,7 +2040,13 @@ fn scan_component_attr<'a>(header: &'a str, mut p: usize, base_off: usize, sp: i
 }
 
 fn strip_kw<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
-  s.strip_prefix(kw).filter(|r| r.is_empty() || r.starts_with(|c: char| c.is_ascii_whitespace() || c == '}')).map(str::trim)
+  strip_kw_rel(s, kw).map(|(rest, _)| rest)
+}
+
+fn strip_kw_rel<'a>(s: &'a str, kw: &str) -> Option<(&'a str, usize)> {
+  let after = s.strip_prefix(kw).filter(|r| r.is_empty() || r.starts_with(|c: char| c.is_ascii_whitespace() || c == '}'))?;
+  let ws = after.len() - after.trim_start().len();
+  Some((after[ws..].trim_end(), kw.len() + ws))
 }
 
 fn find_closing_brace(text: &str) -> Option<usize> {
@@ -1837,11 +2079,18 @@ pub(crate) type ScopedByPath = HashMap<PathBuf, HashMap<String, (PathBuf, Arc<Co
 pub(crate) struct ScopedComponents {
   root: Option<PathBuf>,
   by_path: ScopedByPath,
-  hash_to_path: HashMap<Blake3Hash, PathBuf>,
+  hash_to_path: HashMap<Blake3Hash, Option<PathBuf>>,
+  flat_paths: HashMap<String, (Blake3Hash, PathBuf)>,
 }
 impl ScopedComponents {
-  pub(crate) fn new(root: Option<PathBuf>, by_path: ScopedByPath, hash_to_path: HashMap<Blake3Hash, PathBuf>) -> Self {
-    Self { root, by_path, hash_to_path }
+  pub(crate) fn new(root: Option<PathBuf>, by_path: ScopedByPath, hash_to_path: HashMap<Blake3Hash, Option<PathBuf>>, flat_paths: HashMap<String, (Blake3Hash, PathBuf)>) -> Self {
+    Self { root, by_path, hash_to_path, flat_paths }
+  }
+  pub(crate) fn by_path(&self) -> &ScopedByPath {
+    &self.by_path
+  }
+  fn resolve_fallback_path(&self, name: &str, hash: &Blake3Hash) -> Option<&Path> {
+    self.flat_paths.get(name).filter(|(h, _)| h == hash).map(|(_, p)| p.as_path()).or_else(|| self.hash_to_path.get(hash).and_then(Option::as_deref))
   }
 }
 
@@ -1978,6 +2227,32 @@ fn write_str_mode(s: &str, budget: &mut VmBudget, sp: SourceSpan, segs: &mut Vec
   Ok(())
 }
 
+fn write_num_mode(val: impl fmt::Display, budget: &mut VmBudget, sp: SourceSpan, segs: &mut Vec<Seg>, mode: WriteMode) -> Result<(), TemplateError> {
+  if mode == WriteMode::Escaped(EscapeContext::ForbiddenAttr) {
+    return Ok(());
+  }
+  let quote = mode == WriteMode::Escaped(EscapeContext::AttrUnquoted);
+  let min_len = if quote { 3 } else { 1 };
+  if min_len > budget.remaining_alloc() {
+    return budget.charge_alloc(min_len, sp);
+  }
+  let buf = out_buf(segs);
+  let before = buf.len();
+  if quote {
+    buf.push('"');
+  }
+  let _ = write!(buf, "{val}");
+  if quote {
+    buf.push('"');
+  }
+  let written = buf.len() - before;
+  if let Err(e) = charge_extra(budget, written, 0, sp) {
+    buf.truncate(before);
+    return Err(e);
+  }
+  Ok(())
+}
+
 fn write_val(v: &TemplateValue, budget: &mut VmBudget, sp: SourceSpan, segs: &mut Vec<Seg>, mode: WriteMode) -> Result<(), TemplateError> {
   if mode == WriteMode::Escaped(EscapeContext::ForbiddenAttr) {
     return Ok(());
@@ -1990,7 +2265,8 @@ fn write_val(v: &TemplateValue, budget: &mut VmBudget, sp: SourceSpan, segs: &mu
       }
     }
     TemplateValue::Bool(b) => write_str_mode(if *b { "true" } else { "false" }, budget, sp, segs, mode, 0)?,
-    TemplateValue::Int(_) | TemplateValue::Float(_) => write_str_mode(&v.to_string(), budget, sp, segs, mode, 0)?,
+    TemplateValue::Int(n) => write_num_mode(n, budget, sp, segs, mode)?,
+    TemplateValue::Float(f) => write_num_mode(f, budget, sp, segs, mode)?,
     TemplateValue::String(s) => write_str_mode(s, budget, sp, segs, mode, 0)?,
     other => {
       let pre = other.alloc_weight_capped(budget.remaining_alloc());
@@ -2128,12 +2404,12 @@ struct SlotScope<'a> {
   slots: &'a BTreeMap<String, Vec<IrOp>>,
   states: SlotStates,
   cur_path: Option<&'a Path>,
-  env: &'a EvalEnv<'a>,
+  env: &'a EvalEnv<'a, 'a>,
   frames: Option<&'a LoopFrame<'a>>,
   parent_slots: Option<&'a SlotScope<'a>>,
 }
 impl<'a> SlotScope<'a> {
-  fn new(slots: &'a BTreeMap<String, Vec<IrOp>>, cur_path: Option<&'a Path>, env: &'a EvalEnv<'a>, frames: Option<&'a LoopFrame<'a>>, parent_slots: Option<&'a SlotScope<'a>>) -> Self {
+  fn new(slots: &'a BTreeMap<String, Vec<IrOp>>, cur_path: Option<&'a Path>, env: &'a EvalEnv<'a, 'a>, frames: Option<&'a LoopFrame<'a>>, parent_slots: Option<&'a SlotScope<'a>>) -> Self {
     let states = if slots.len() == 1 { SlotStates::Single(RefCell::new(SlotState::Unrendered)) } else { SlotStates::Many((0..slots.len()).map(|_| RefCell::new(SlotState::Unrendered)).collect()) };
     Self { slots, states, cur_path, env, frames, parent_slots }
   }
@@ -2148,6 +2424,7 @@ impl<'a> SlotScope<'a> {
 struct Eval<'a> {
   budget: &'a mut VmBudget,
   ctx: &'a RenderContext,
+  root_path: Option<&'a Path>,
   depth: usize,
   op_depth: usize,
   allow_async: bool,
@@ -2169,7 +2446,7 @@ impl Eval<'_> {
     self.depth -= 1;
     res
   }
-  fn eval_prop_arg<'b>(&mut self, arg: &'b PropArg, env: &'b EvalEnv<'b>, frames: Option<&'b LoopFrame<'b>>) -> Result<Cow<'b, TemplateValue>, TemplateError> {
+  fn eval_prop_arg<'b>(&mut self, arg: &'b PropArg, env: &'b EvalEnv<'b, 'b>, frames: Option<&'b LoopFrame<'b>>) -> Result<Cow<'b, TemplateValue>, TemplateError> {
     match arg {
       PropArg::Static(s) => Ok(Cow::Borrowed(s)),
       PropArg::Expr { expr, span } => eval_expr(expr, env, frames, &self.ctx.hosts, self.budget, *span),
@@ -2180,13 +2457,22 @@ impl Eval<'_> {
     if self.depth > self.ctx.max_component_depth {
       return Err(TemplateError::Render(format!("maximum component nesting depth ({}) exceeded", self.ctx.max_component_depth)));
     }
-    let mut env = EvalEnv { props, prop_schema: Some(&tpl.prop_schema), locals: HashMap::new() };
-    if let Some(fm) = &tpl.frontmatter {
-      run_frontmatter(fm, &mut env, &self.ctx.hosts, self.budget)?;
+    let Some(fm) = tpl.frontmatter.as_ref().filter(|fm| !fm.bindings.is_empty()) else {
+      let env = EvalEnv { props, prop_schema: Some(&tpl.prop_schema), locals: Locals::Empty };
+      return self.ops(&tpl.ops, cur_path, &env, None, slots, out);
+    };
+    if fm.bindings.len() <= SMALL_LOCALS {
+      let mut buf: [(&str, Cow<'_, TemplateValue>); SMALL_LOCALS] = [const { ("", Cow::Owned(TemplateValue::Null)) }; SMALL_LOCALS];
+      let len = run_frontmatter_slice(fm, props, Some(&tpl.prop_schema), &self.ctx.hosts, self.budget, &mut buf)?;
+      let env = EvalEnv { props, prop_schema: Some(&tpl.prop_schema), locals: Locals::Slice(&buf[..len]) };
+      self.ops(&tpl.ops, cur_path, &env, None, slots, out)
+    } else {
+      let map = run_frontmatter_map(fm, props, Some(&tpl.prop_schema), &self.ctx.hosts, self.budget)?;
+      let env = EvalEnv { props, prop_schema: Some(&tpl.prop_schema), locals: Locals::Map(&map) };
+      self.ops(&tpl.ops, cur_path, &env, None, slots, out)
     }
-    self.ops(&tpl.ops, cur_path, &env, None, slots, out)
   }
-  fn ops(&mut self, ops: &[IrOp], cur_path: Option<&Path>, env: &EvalEnv<'_>, frames: Option<&LoopFrame<'_>>, slots: Option<&SlotScope<'_>>, out: &mut OutputBuf<'_>) -> Result<(), TemplateError> {
+  fn ops(&mut self, ops: &[IrOp], cur_path: Option<&Path>, env: &EvalEnv<'_, '_>, frames: Option<&LoopFrame<'_>>, slots: Option<&SlotScope<'_>>, out: &mut OutputBuf<'_>) -> Result<(), TemplateError> {
     for op in ops {
       self.budget.consume_fuel(SourceSpan::default())?;
       match op {
@@ -2326,14 +2612,14 @@ impl Eval<'_> {
         }
         IrOp::ComponentCall { name, props, slots: cs } => {
           let (child_path, child) = match (self.ctx.scoped_components.as_deref(), cur_path) {
-            (Some(sc), Some(p)) if self.depth > 0 => sc.by_path.get(p).and_then(|m| m.get(name)).map(|(dp, dt)| (Some(dp.as_path()), dt.as_ref())),
+            (Some(sc), Some(p)) if self.root_path != Some(p) => sc.by_path.get(p).and_then(|m| m.get(name)).map(|(dp, dt)| (Some(dp.as_path()), dt.as_ref())),
             (Some(sc), Some(p)) => sc
               .by_path
               .get(p)
               .and_then(|m| m.get(name))
               .map(|(dp, dt)| (Some(dp.as_path()), dt.as_ref()))
-              .or_else(|| self.ctx.components.get(name).map(|dt| (sc.hash_to_path.get(&dt.hash).map(PathBuf::as_path), dt.as_ref()))),
-            (sc, _) => self.ctx.components.get(name).map(|dt| (sc.and_then(|s| s.hash_to_path.get(&dt.hash).map(PathBuf::as_path)), dt.as_ref())),
+              .or_else(|| self.ctx.components.get(name).map(|dt| (sc.resolve_fallback_path(name, &dt.hash), dt.as_ref()))),
+            (sc, _) => self.ctx.components.get(name).map(|dt| (sc.and_then(|s| s.resolve_fallback_path(name, &dt.hash)), dt.as_ref())),
           }
           .ok_or_else(|| TemplateError::Render(format!("component `<{name}>` is not registered")))?;
           let slot_scope = (!cs.is_empty()).then(|| SlotScope::new(cs, cur_path, env, frames, slots));
@@ -2378,9 +2664,9 @@ fn map_ssr_err(e: SsrError) -> TemplateError {
 fn eval_root(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext, allow_async: bool) -> Result<Vec<Seg>, TemplateError> {
   let cap = tpl.estimated_size.min(ctx.limits.max_allocations);
   let (mut segs, mut budget) = (vec![Seg::Ready(String::with_capacity(cap))], VmBudget::new(ctx.limits));
-  let root_path = ctx.scoped_components.as_deref().and_then(|sc| sc.root.as_deref().or_else(|| sc.hash_to_path.get(&tpl.hash).map(PathBuf::as_path)));
+  let root_path = ctx.scoped_components.as_deref().and_then(|sc| sc.root.as_deref().or_else(|| sc.hash_to_path.get(&tpl.hash).and_then(Option::as_deref)));
   let mut out = OutputBuf { segs: &mut segs, main_ref: None };
-  Eval { budget: &mut budget, ctx, depth: 0, op_depth: 0, allow_async, raw_attr_mode: false }.eval_tpl(tpl, root_path, Props::Root(props), None, &mut out)?;
+  Eval { budget: &mut budget, ctx, root_path, depth: 0, op_depth: 0, allow_async, raw_attr_mode: false }.eval_tpl(tpl, root_path, Props::Root(props), None, &mut out)?;
   Ok(segs)
 }
 pub fn render_to_string(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> {

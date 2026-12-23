@@ -1599,3 +1599,108 @@ async fn request_extensions_work_over_live_tcp() {
 
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn panic_payload_redacted_in_http_500_responses_and_preserved_for_error_hooks() {
+  for (format, expected_ct) in [(ErrorFormat::ProblemDetails, "application/problem+json"), (ErrorFormat::Legacy, "application/json")] {
+    let ctx = Context::new();
+    let observed = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let observed_hook = Arc::clone(&observed);
+    ctx
+      .events()
+      .on_cascade_async::<ServerErrorEvent, _>(
+        move |p, next| {
+          let observed_hook = Arc::clone(&observed_hook);
+          Box::pin(async move {
+            observed_hook.lock().unwrap().push(p.error.to_string());
+            next().await
+          })
+        },
+        Default::default(),
+      )
+      .unwrap();
+
+    let server = start_server(&ctx, ServerConfig { error_format: format, ..ServerConfig::default() }).await;
+
+    server
+      .get(
+        &ctx,
+        "/panic",
+        Arc::new(|_, _, _| {
+          Box::pin(async move {
+            panic!("secret-db-password");
+          })
+        }),
+        RouteOptions::new(),
+      )
+      .unwrap();
+
+    server.get(&ctx, "/internal", Arc::new(|_, _, _| Box::pin(async move { Err(ServerError::internal("internal-secret-detail")) })), RouteOptions::new()).unwrap();
+
+    server.get(&ctx, "/http-err", Arc::new(|_, _, _| Box::pin(async move { Err(HttpError::new(418, Some("teapot-msg")).into()) })), RouteOptions::new()).unwrap();
+
+    let pan = send(&server, TestRequest::get("/panic")).await;
+    assert_eq!(pan.status(), 500);
+    assert_eq!(pan.headers().get("content-type").as_deref(), Some(expected_ct));
+    let pan_body = pan.text();
+    assert!(!pan_body.contains("secret-db-password"), "panic payload leaked in {format:?}: {pan_body}");
+    assert!(pan_body.contains("Internal Server Error"), "missing generic 500 message in {format:?}: {pan_body}");
+    assert!(pan_body.contains("INTERNAL_ERROR"), "missing INTERNAL_ERROR code in {format:?}: {pan_body}");
+
+    let internal = send(&server, TestRequest::get("/internal")).await;
+    assert_eq!(internal.status(), 500);
+    let internal_body = internal.text();
+    assert!(!internal_body.contains("internal-secret-detail"), "internal error leaked in {format:?}: {internal_body}");
+    assert!(internal_body.contains("Internal Server Error"));
+
+    let http_err = send(&server, TestRequest::get("/http-err")).await;
+    assert_eq!(http_err.status(), 418);
+    assert!(http_err.text().contains("teapot-msg"));
+
+    let seen = observed.lock().unwrap().clone();
+    assert!(seen.iter().any(|m| m.contains("secret-db-password")), "ServerErrorEvent did not receive full panic message: {seen:?}");
+    assert!(seen.iter().any(|m| m.contains("internal-secret-detail")), "ServerErrorEvent did not receive full internal error: {seen:?}");
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  // Custom ServerErrorEvent handler that finalizes a custom response still receives the full panic error
+  let ctx = Context::new();
+  let custom_seen = Arc::new(std::sync::Mutex::new(None::<String>));
+  let custom_seen_hook = Arc::clone(&custom_seen);
+  ctx
+    .events()
+    .on_cascade_async::<ServerErrorEvent, _>(
+      move |p, _next| {
+        let custom_seen_hook = Arc::clone(&custom_seen_hook);
+        Box::pin(async move {
+          *custom_seen_hook.lock().unwrap() = Some(p.error.to_string());
+          p.res.status(500).text("custom-handled");
+          Ok(Ok(()))
+        })
+      },
+      Default::default(),
+    )
+    .unwrap();
+
+  let server = start_server(&ctx, ServerConfig::default()).await;
+  server
+    .get(
+      &ctx,
+      "/panic",
+      Arc::new(|_, _, _| {
+        Box::pin(async move {
+          panic!("secret-db-password");
+        })
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+
+  let resp = send(&server, TestRequest::get("/panic")).await;
+  assert_eq!(resp.status(), 500);
+  assert_eq!(resp.text(), "custom-handled");
+  assert!(custom_seen.lock().unwrap().as_deref().is_some_and(|m| m.contains("secret-db-password")));
+
+  ctx.fiber().dispose().await.unwrap();
+}

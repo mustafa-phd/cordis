@@ -2,9 +2,7 @@
 
 #[cfg(any(feature = "acl", feature = "forwarded"))]
 mod net_match {
-  #[cfg(feature = "forwarded")]
-  use std::net::IpAddr;
-  use std::net::Ipv6Addr;
+  use std::net::{IpAddr, Ipv6Addr};
 
   pub(super) fn parse_bracketed_v6(s: &str) -> Option<Ipv6Addr> {
     let rest = s.strip_prefix('[')?;
@@ -27,7 +25,6 @@ mod net_match {
     }
   }
 
-  #[cfg(feature = "forwarded")]
   pub(super) fn normalize_ip(ip: IpAddr) -> IpAddr {
     match ip {
       IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
@@ -100,7 +97,7 @@ mod net_match {
 
 #[cfg(feature = "acl")]
 pub mod acl {
-  use super::net_match::{parse_bracketed_v6, strip_port_v4_or_host};
+  use super::net_match::{normalize_ip, parse_bracketed_v6, strip_port_v4_or_host};
   use serde::{Deserialize, Serialize};
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
   #[serde(rename_all = "snake_case")]
@@ -120,10 +117,10 @@ pub mod acl {
       return None;
     }
     if s.starts_with('[') {
-      return parse_bracketed_v6(&s).map(|ip| ip.to_string());
+      return parse_bracketed_v6(&s).map(|ip| normalize_ip(std::net::IpAddr::V6(ip)).to_string());
     }
     if let Ok(ip) = s.parse::<std::net::Ipv6Addr>() {
-      return Some(ip.to_string());
+      return Some(normalize_ip(std::net::IpAddr::V6(ip)).to_string());
     }
     let host = strip_port_v4_or_host(&s)?.trim_end_matches('.');
     (!host.is_empty()).then(|| host.to_owned())
@@ -276,6 +273,9 @@ pub mod cors {
       let max_age = cfg.max_age.map(|m| m.to_string());
       Self { origin, methods, allowed_headers, exposed_headers, credentials: cfg.credentials, max_age, preflight_continue: cfg.preflight_continue, options_success_status: cfg.options_success_status }
     }
+    fn varies_by_origin(&self) -> bool {
+      !matches!(self.origin, CompiledOrigin::Any)
+    }
     fn match_origin<'a>(&self, origin: &'a str) -> Option<&'a str> {
       match &self.origin {
         CompiledOrigin::Any => Some("*"),
@@ -284,6 +284,10 @@ pub mod cors {
         CompiledOrigin::Set(s) => s.contains(origin).then_some(origin),
       }
     }
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  fn is_valid_cors_header_value(v: &str) -> bool {
+    v.bytes().all(|b| (0x20..0x7f).contains(&b))
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub fn register(ctx: &cordis_core::Context, cfg: CorsConfig) -> Result<cordis_core::Disposable, crate::ServerError> {
@@ -297,14 +301,14 @@ pub mod cors {
         move |p, next| {
           let cfg = std::sync::Arc::clone(&cfg);
           Box::pin(async move {
+            if cfg.varies_by_origin() {
+              p.res.append_header("vary", "Origin");
+            }
             let origin = p.req.headers().get_cow("origin");
             let Some(o) = origin.as_deref().and_then(|o| cfg.match_origin(o)) else {
               return next().await;
             };
             p.res.set_header_str("access-control-allow-origin", o);
-            if o != "*" {
-              p.res.append_header("vary", "Origin");
-            }
             if cfg.credentials {
               p.res.set_header_str("access-control-allow-credentials", "true");
             }
@@ -315,8 +319,14 @@ pub mod cors {
               p.res.set_header_str("access-control-allow-methods", cfg.methods.as_str());
               if let Some(ref ah) = cfg.allowed_headers {
                 p.res.set_header_str("access-control-allow-headers", ah.as_str());
-              } else if let Some(h) = p.req.headers().get_cow("access-control-request-headers") {
-                p.res.set_header_str("access-control-allow-headers", &h);
+              } else {
+                p.res.append_header("vary", "Access-Control-Request-Headers");
+                if let Some(h) = p.req.headers().get_cow("access-control-request-headers") {
+                  if !is_valid_cors_header_value(&h) {
+                    return Ok(Err(crate::HttpError::new(400, Some("Invalid Access-Control-Request-Headers")).into()));
+                  }
+                  p.res.set_header_str("access-control-allow-headers", &h);
+                }
               }
               if let Some(ref ma) = cfg.max_age {
                 p.res.set_header_str("access-control-max-age", ma.as_str());
@@ -874,36 +884,102 @@ pub mod static_files {
     } else {
       &[]
     };
-    let target = resolve(&cached.confined_fs, &cached.root, &st.excludes, &segs, &st.cfg, raw_path.ends_with('/'), st.cfg.redirect && !raw_path.ends_with('/'), pre_encs).await;
-    let (logical, url, s, pre) = match target {
-      Ok(ResolveOutcome::RedirectDir) => {
-        let trimmed = raw_path.trim_start_matches('/');
-        let mut loc = format!("/{trimmed}/");
-        if let Some((_, q)) = req.url().split_once('?') {
-          loc.push('?');
-          loc.push_str(q);
+    let mut attempt = 0u8;
+    let (logical, s, pre, etag, last_mod, range, opened) = loop {
+      let target = resolve(&cached.confined_fs, &cached.root, &st.excludes, &segs, &st.cfg, raw_path.ends_with('/'), st.cfg.redirect && !raw_path.ends_with('/'), pre_encs).await;
+      let (logical, url, s, pre) = match target {
+        Ok(ResolveOutcome::RedirectDir) => {
+          let trimmed = raw_path.trim_start_matches('/');
+          let mut loc = format!("/{trimmed}/");
+          if let Some((_, q)) = req.url().split_once('?') {
+            loc.push('?');
+            loc.push_str(q);
+          }
+          res.status(301).set_header("location", loc).bytes(Vec::new());
+          return Ok(None);
         }
-        res.status(301).set_header("location", loc).bytes(Vec::new());
+        Ok(ResolveOutcome::File(f)) => (f.logical, f.canonical, f.stats, f.precompressed),
+        Err(e) if matches!(e.code, FsErrorCode::Unknown | FsErrorCode::Busy) && attempt < 4 => {
+          attempt += 1;
+          continue;
+        }
+        Err(e) => {
+          return match e.code {
+            FsErrorCode::NotFound => reject(404, next).await,
+            FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied | FsErrorCode::NotSupported | FsErrorCode::CrossesDevices => empty(403),
+            FsErrorCode::InvalidPath => empty(400),
+            _ => empty(500),
+          };
+        }
+      };
+      let etag = st.cfg.etag.then(|| format!("W/\"{:x}-{:x}\"", s.size, s.mtime_ms.max(0) as u64));
+      let last_mod = (st.cfg.last_modified && s.mtime_ms >= 0).then(|| format_http_date((s.mtime_ms / 1000) as u64)).flatten();
+      if is_fresh(req.headers(), etag.as_deref(), Some(s.mtime_ms)) {
+        if let Some(ref e) = etag {
+          res.set_header("etag", e.clone());
+        }
+        if let Some(d) = last_mod {
+          res.set_header("last-modified", d);
+        }
+        if st.cfg.cache_control {
+          let imm = if st.cfg.immutable { ", immutable" } else { "" };
+          res.set_header("cache-control", format!("public, max-age={}{imm}", st.cfg.max_age));
+        }
+        for (k, v) in &st.cfg.headers {
+          res.set_header(k, v.clone());
+        }
+        res.status(304).bytes(Vec::new());
         return Ok(None);
       }
-      Ok(ResolveOutcome::File(f)) => (f.logical, f.canonical, f.stats, f.precompressed),
-      Err(e) => {
-        return match e.code {
-          FsErrorCode::NotFound => reject(404, next).await,
-          FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied | FsErrorCode::NotSupported => empty(403),
-          FsErrorCode::InvalidPath => empty(400),
-          _ => empty(500),
-        };
+      let total = s.size;
+      let range = match (st.cfg.accept_ranges, req.headers().get_cow("range")) {
+        (true, Some(rh)) => match parse_single_byte_range(&rh, total) {
+          Ok(r) => r,
+          Err(_) => {
+            res.status(416).set_header("content-range", format!("bytes */{total}")).bytes(Vec::new());
+            return Ok(None);
+          }
+        },
+        _ => None,
+      };
+      let open_res = if req.method() == "HEAD" {
+        Ok(None)
+      } else {
+        match cached.confined_fs.file(url).and_then(|mut file| {
+          if let Some((a, b)) = range {
+            file = file.slice(Some(a as i64), Some((b + 1) as i64));
+          }
+          file.stream(None)
+        }) {
+          Ok(mut strm) => match strm.next().await {
+            Some(Ok(first)) => Ok(Some((ntex::util::Bytes::from(first), strm))),
+            Some(Err(e)) => Err(e),
+            None => Ok(None),
+          },
+          Err(e) => Err(e),
+        }
+      };
+      match open_res {
+        Ok(opened) => break (logical, s, pre, etag, last_mod, range, opened),
+        Err(e) if matches!(e.code, FsErrorCode::Unknown | FsErrorCode::Busy) && attempt < 4 => {
+          attempt += 1;
+          continue;
+        }
+        Err(e) => {
+          return match e.code {
+            FsErrorCode::NotFound => reject(404, next).await,
+            FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied | FsErrorCode::NotSupported | FsErrorCode::CrossesDevices => empty(403),
+            FsErrorCode::InvalidPath => empty(400),
+            _ => empty(500),
+          };
+        }
       }
     };
-    let etag = st.cfg.etag.then(|| format!("W/\"{:x}-{:x}\"", s.size, s.mtime_ms.max(0) as u64));
+    let total = s.size;
     if let Some(ref e) = etag {
       res.set_header("etag", e.clone());
     }
-    if st.cfg.last_modified
-      && s.mtime_ms >= 0
-      && let Some(d) = format_http_date((s.mtime_ms / 1000) as u64)
-    {
+    if let Some(d) = last_mod {
       res.set_header("last-modified", d);
     }
     if st.cfg.cache_control {
@@ -920,35 +996,16 @@ pub mod static_files {
     for (k, v) in &st.cfg.headers {
       res.set_header(k, v.clone());
     }
-    if is_fresh(req.headers(), etag.as_deref(), Some(s.mtime_ms)) {
-      res.status(304).bytes(Vec::new());
-      return Ok(None);
-    }
-    let total = s.size;
-    let range = match (st.cfg.accept_ranges, req.headers().get_cow("range")) {
-      (true, Some(rh)) => match parse_single_byte_range(&rh, total) {
-        Ok(r) => r,
-        Err(_) => {
-          res.status(416).set_header("content-range", format!("bytes */{total}")).bytes(Vec::new());
-          return Ok(None);
-        }
-      },
-      _ => None,
-    };
     if let Some((a, b)) = range {
       res.status(206).set_header("content-range", format!("bytes {a}-{b}/{total}")).set_header("content-length", (b - a + 1).to_string());
     } else {
       res.set_header("content-length", total.to_string());
     }
-    if req.method() == "HEAD" {
-      res.bytes(Vec::new());
+    if let Some((first, rest)) = opened {
+      let rest = rest.map(|r| r.map(ntex::util::Bytes::from).map_err(|e| ServerError::internal(e.to_string())));
+      res.native_stream(Box::pin(futures_util::stream::once(async move { Ok(first) }).chain(rest)));
     } else {
-      let mut file = cached.confined_fs.file(url).map_err(|e| ServerError::internal(e.to_string()))?;
-      if let Some((a, b)) = range {
-        file = file.slice(Some(a as i64), Some((b + 1) as i64));
-      }
-      let strm = file.stream(None).map_err(|e| ServerError::internal(e.to_string()))?;
-      res.native_stream(Box::pin(strm.map(|r| r.map(ntex::util::Bytes::from).map_err(|e| ServerError::internal(e.to_string())))));
+      res.bytes(Vec::new());
     }
     Ok(None)
   }
@@ -1142,7 +1199,7 @@ pub mod static_files {
         if let Some(ref fallback) = cfg.spa_fallback {
           let spa_segs: Vec<&str> = fallback.trim_start_matches('/').split('/').filter(|s| !s.is_empty() && *s != ".").collect();
           let spa_is_dir = fallback.ends_with('/');
-          resolve_phase(fs, root, excludes, &spa_segs, cfg, spa_is_dir, false, spa_is_dir, false, pre_encs).await
+          resolve_phase(fs, root, excludes, &spa_segs, cfg, spa_is_dir, false, true, false, pre_encs).await
         } else {
           Err(e)
         }

@@ -1102,3 +1102,174 @@ async fn failed_copy_stream_preserves_preexisting_target_file_and_directory() {
   assert!(fs.exists("memb:///existing_dir").await.unwrap());
   assert_eq!(fs.read_text("memb:///existing_dir/inside.txt", None).await.unwrap(), "safe");
 }
+
+#[tokio::test]
+async fn memory_mkdir_resolves_symlinks_with_local_parity() {
+  use cordis_fs::MkdirOptions;
+
+  let mem = Arc::new(MemoryFs::new());
+  let fs = Fs::with_base_url("memory:///").unwrap();
+  let _guard = fs.mount("memory:", Arc::clone(&mem) as Arc<dyn FsProvider>).unwrap();
+
+  fs.mkdir("dir", MkdirOptions::default()).await.unwrap();
+  fs.write_file("file.txt", "hello", WriteOptions::default()).await.unwrap();
+  fs.symlink("dir", "link").await.unwrap();
+  fs.symlink("file.txt", "file_link").await.unwrap();
+  fs.symlink("missing", "dangling").await.unwrap();
+  fs.symlink("loop_b", "loop_a").await.unwrap();
+  fs.symlink("loop_a", "loop_b").await.unwrap();
+
+  // Watcher on resolved target directory observes CreateDir through symlink.
+  let events = Arc::new(Mutex::new(Vec::<(String, WatchEventKind)>::new()));
+  let w = fs.watch("memory:///dir", WatchOptions::default()).unwrap();
+  let ev_cb = Arc::clone(&events);
+  let _u = w.on_event(move |ev| lock(&ev_cb).push((ev.url.to_string(), ev.kind)));
+
+  // 1. Parent symlink to directory: non-recursive and recursive creation succeed.
+  fs.mkdir("link/sub", MkdirOptions { recursive: false }).await.unwrap();
+  assert_eq!(fs.stat("dir/sub", StatOptions { follow: false }).await.unwrap().entry_type, EntryType::Directory);
+
+  fs.mkdir("link/a/b", MkdirOptions { recursive: true }).await.unwrap();
+  assert_eq!(fs.stat("dir/a/b", StatOptions { follow: false }).await.unwrap().entry_type, EntryType::Directory);
+  assert_eq!(*lock(&events), vec![("memory:///link/sub".to_owned(), WatchEventKind::CreateDir), ("memory:///link/a/b".to_owned(), WatchEventKind::CreateDir)]);
+  w.dispose();
+
+  // 2. Leaf symlink to existing directory: recursive returns Ok(()), non-recursive returns AlreadyExists.
+  fs.mkdir("link", MkdirOptions { recursive: true }).await.unwrap();
+  assert_eq!(fs.mkdir("link", MkdirOptions { recursive: false }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+
+  // 3. Symlink to regular file: parent fails with NotADirectory, leaf fails with AlreadyExists.
+  assert_eq!(fs.mkdir("file_link/sub", MkdirOptions { recursive: false }).await.unwrap_err().code, FsErrorCode::NotADirectory);
+  assert_eq!(fs.mkdir("file_link/sub", MkdirOptions { recursive: true }).await.unwrap_err().code, FsErrorCode::NotADirectory);
+  assert_eq!(fs.mkdir("file_link", MkdirOptions { recursive: false }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert_eq!(fs.mkdir("file_link", MkdirOptions { recursive: true }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+
+  // 4. Dangling symlink: never creates target; leaf -> AlreadyExists, parent non-recursive -> NotFound, parent recursive -> AlreadyExists.
+  assert_eq!(fs.mkdir("dangling", MkdirOptions { recursive: false }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert_eq!(fs.mkdir("dangling", MkdirOptions { recursive: true }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert_eq!(fs.mkdir("dangling/sub", MkdirOptions { recursive: false }).await.unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(fs.mkdir("dangling/sub", MkdirOptions { recursive: true }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert!(!fs.exists("missing").await.unwrap(), "mkdir through or on dangling symlink must not create target");
+
+  // 5. Symlink loop: parent fails with InvalidPath; leaf non-recursive -> AlreadyExists, recursive -> InvalidPath.
+  assert_eq!(fs.mkdir("loop_a/sub", MkdirOptions { recursive: false }).await.unwrap_err().code, FsErrorCode::InvalidPath);
+  assert_eq!(fs.mkdir("loop_a/sub", MkdirOptions { recursive: true }).await.unwrap_err().code, FsErrorCode::InvalidPath);
+  assert_eq!(fs.mkdir("loop_a", MkdirOptions { recursive: false }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert_eq!(fs.mkdir("loop_a", MkdirOptions { recursive: true }).await.unwrap_err().code, FsErrorCode::InvalidPath);
+
+  // 6. Verify parity against LocalFs on Unix.
+  #[cfg(all(feature = "local", unix))]
+  {
+    use std::os::unix::fs::symlink;
+
+    let tmp = crate::common::TempDir::new("mem-mkdir-symlink-parity");
+    let root = tmp.path();
+    std::fs::create_dir(root.join("dir")).unwrap();
+    std::fs::write(root.join("file.txt"), "hello").unwrap();
+    symlink("dir", root.join("link")).unwrap();
+    symlink("file.txt", root.join("file_link")).unwrap();
+    symlink("missing", root.join("dangling")).unwrap();
+    symlink("loop_b", root.join("loop_a")).unwrap();
+    symlink("loop_a", root.join("loop_b")).unwrap();
+
+    let local_fs = Fs::new();
+    let _local_guard = local_fs.mount("file:", Arc::new(cordis_fs::local::LocalFs::new())).unwrap();
+
+    local_fs.mkdir(tmp.url("link/sub"), MkdirOptions { recursive: false }).await.unwrap();
+    assert!(root.join("dir/sub").is_dir());
+
+    local_fs.mkdir(tmp.url("link/a/b"), MkdirOptions { recursive: true }).await.unwrap();
+    assert!(root.join("dir/a/b").is_dir());
+
+    local_fs.mkdir(tmp.url("link"), MkdirOptions { recursive: true }).await.unwrap();
+    assert_eq!(local_fs.mkdir(tmp.url("link"), MkdirOptions { recursive: false }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+
+    assert_eq!(local_fs.mkdir(tmp.url("file_link/sub"), MkdirOptions { recursive: false }).await.unwrap_err().code, FsErrorCode::NotADirectory);
+    assert_eq!(local_fs.mkdir(tmp.url("file_link/sub"), MkdirOptions { recursive: true }).await.unwrap_err().code, FsErrorCode::NotADirectory);
+    assert_eq!(local_fs.mkdir(tmp.url("file_link"), MkdirOptions { recursive: false }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+    assert_eq!(local_fs.mkdir(tmp.url("file_link"), MkdirOptions { recursive: true }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+
+    assert_eq!(local_fs.mkdir(tmp.url("dangling"), MkdirOptions { recursive: false }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+    assert_eq!(local_fs.mkdir(tmp.url("dangling"), MkdirOptions { recursive: true }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+    assert_eq!(local_fs.mkdir(tmp.url("dangling/sub"), MkdirOptions { recursive: false }).await.unwrap_err().code, FsErrorCode::NotFound);
+    assert_eq!(local_fs.mkdir(tmp.url("dangling/sub"), MkdirOptions { recursive: true }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+    assert!(!root.join("missing").exists());
+
+    assert_eq!(local_fs.mkdir(tmp.url("loop_a/sub"), MkdirOptions { recursive: false }).await.unwrap_err().code, FsErrorCode::InvalidPath);
+    assert_eq!(local_fs.mkdir(tmp.url("loop_a/sub"), MkdirOptions { recursive: true }).await.unwrap_err().code, FsErrorCode::InvalidPath);
+    assert_eq!(local_fs.mkdir(tmp.url("loop_a"), MkdirOptions { recursive: false }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  }
+}
+
+#[tokio::test]
+async fn memory_quota_max_total_bytes_enforcement_and_budget_guard_rollback() {
+  use cordis_fs::{ByteStream, FsError};
+  use futures_util::stream;
+
+  let mem = MemoryFs::new().with_max_total_bytes(64);
+
+  // 1. Direct write exceeding max_total_bytes fails without persisting.
+  let err = mem.write(mem_url("/too_big.bin"), bytes_stream(vec![1u8; 65]), TransferOptions::default()).await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::Unknown);
+  assert_eq!(mem.stat(mem_url("/too_big.bin"), false).await.unwrap_err().code, FsErrorCode::NotFound);
+
+  // 2. Cumulative writes up to max_total_bytes succeed; exceeding fails.
+  mem.write(mem_url("/a.bin"), bytes_stream(vec![0xAA; 40]), TransferOptions::default()).await.unwrap();
+  let err = mem.write(mem_url("/b.bin"), bytes_stream(vec![0xBB; 25]), TransferOptions::default()).await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::Unknown);
+  mem.write(mem_url("/b.bin"), bytes_stream(vec![0xBB; 24]), TransferOptions::default()).await.unwrap();
+  assert_eq!(mem.stat(mem_url("/b.bin"), false).await.unwrap().size, 24);
+
+  // Clean up so full 64-byte budget is available for BudgetGuard rollback tests.
+  mem.remove(mem_url("/a.bin"), false).await.unwrap();
+  mem.remove(mem_url("/b.bin"), false).await.unwrap();
+
+  // 3. BudgetGuard rollback on stream error after reserving 48 bytes.
+  let failing_stream: ByteStream = Box::pin(stream::iter(vec![Ok(vec![0x11; 48]), Err(FsError::new(FsErrorCode::Unknown, None, "injected stream failure"))]));
+  let err = mem.write(mem_url("/err.bin"), failing_stream, TransferOptions::default()).await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::Unknown);
+  assert_eq!(mem.stat(mem_url("/err.bin"), false).await.unwrap_err().code, FsErrorCode::NotFound);
+
+  // Full 64 bytes must be available again after rollback.
+  mem.write(mem_url("/full1.bin"), bytes_stream(vec![0x22; 64]), TransferOptions::default()).await.unwrap();
+  mem.remove(mem_url("/full1.bin"), false).await.unwrap();
+
+  // 4. BudgetGuard rollback on multi-chunk write exceeding max_total on second chunk (40 + 30 > 64).
+  let over_stream: ByteStream = Box::pin(stream::iter(vec![Ok(vec![0x33; 40]), Ok(vec![0x44; 30])]));
+  let err = mem.write(mem_url("/over.bin"), over_stream, TransferOptions::default()).await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::Unknown);
+  mem.write(mem_url("/full2.bin"), bytes_stream(vec![0x55; 64]), TransferOptions::default()).await.unwrap();
+  mem.remove(mem_url("/full2.bin"), false).await.unwrap();
+
+  // 5. BudgetGuard rollback when an in-flight write future is dropped mid-stream after reserving 48 bytes.
+  let (reserved_tx, reserved_rx) = tokio::sync::oneshot::channel::<()>();
+  let (_hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+  let pending_stream: ByteStream = Box::pin(stream::unfold((0u8, Some(reserved_tx), Some(hold_rx)), |(step, mut rtx, mut hrx)| async move {
+    match step {
+      0 => Some((Ok(vec![0x66; 48]), (1, rtx, hrx))),
+      1 => {
+        if let Some(tx) = rtx.take() {
+          let _ = tx.send(());
+        }
+        if let Some(rx) = hrx.take() {
+          let _ = rx.await;
+        }
+        None
+      }
+      _ => None,
+    }
+  }));
+
+  let write_fut = mem.write(mem_url("/dropped.bin"), pending_stream, TransferOptions::default());
+  let mut pinned = Box::pin(write_fut);
+  tokio::select! {
+    _ = &mut pinned => panic!("pending write should not finish before hold_rx"),
+    res = reserved_rx => res.expect("first chunk must be reserved before dropping future"),
+  }
+  // Drop the in-flight write future; BudgetGuard::drop must release the 48 reserved bytes.
+  drop(pinned);
+
+  // Full 64-byte write must succeed now that reserved capacity was released.
+  mem.write(mem_url("/full3.bin"), bytes_stream(vec![0x77; 64]), TransferOptions::default()).await.unwrap();
+  assert_eq!(mem.stat(mem_url("/full3.bin"), false).await.unwrap().size, 64);
+}

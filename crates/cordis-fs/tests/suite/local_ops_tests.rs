@@ -1046,3 +1046,420 @@ async fn local_fs_root_cache_invalidates_when_confinement_root_is_replaced() {
   assert_eq!(confined.write_file(&file_url, b"pwned".as_slice(), WriteOptions { atomic: true, ..WriteOptions::default() }).await.unwrap_err().code, FsErrorCode::InterceptDenied);
   assert_eq!(std::fs::read(outside.join("a.txt")).unwrap(), b"secret-outside");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_fs_exclusive_atomic_write_does_not_follow_leaf_symlinks() {
+  use std::os::unix::fs::symlink;
+
+  use cordis_fs::is_temporary_file;
+
+  let dir = TempDir::new("ops-unit-exclusive-atomic-symlinks");
+  let allowed = dir.path().join("allowed");
+  let outside = dir.path().join("outside");
+  let sub = allowed.join("sub");
+  std::fs::create_dir_all(&sub).unwrap();
+  std::fs::create_dir_all(&outside).unwrap();
+
+  let existing = allowed.join("existing.txt");
+  std::fs::write(&existing, b"keep-existing").unwrap();
+
+  let dangling_target = allowed.join("missing_target.txt");
+  let dangling_link = allowed.join("dangling_link");
+  symlink("missing_target.txt", &dangling_link).unwrap();
+
+  let live_link = allowed.join("live_link");
+  symlink("existing.txt", &live_link).unwrap();
+
+  let dir_link = allowed.join("dir_link");
+  symlink("sub", &dir_link).unwrap();
+
+  let nested_dangling_target = sub.join("nested_missing.txt");
+  let nested_dangling_link = sub.join("nested_dangling");
+  symlink("nested_missing.txt", &nested_dangling_link).unwrap();
+
+  let dir_escape = allowed.join("dir_escape");
+  symlink(&outside, &dir_escape).unwrap();
+
+  let local = Arc::new(LocalFs::new());
+  let fs = Fs::new();
+  let _guard = fs.mount("file:", Arc::clone(&local) as Arc<dyn FsProvider>).unwrap();
+  let allowed_url = Url::from_directory_path(&allowed).unwrap();
+  let confined = fs.with_intercept(FsIntercept::allow(allowed_url.as_str(), FsPermissionSet::ALL)).unwrap();
+
+  let excl_atomic = WriteOptions { atomic: true, exclusive: true, ..WriteOptions::default() };
+
+  // 1. Unconfined (both direct LocalFs::write and Fs::write_file): dangling leaf symlink, live file symlink, and dir symlink fail with AlreadyExists.
+  let dangling_url = Url::from_file_path(&dangling_link).unwrap();
+  let live_url = Url::from_file_path(&live_link).unwrap();
+  let dir_link_url = Url::from_file_path(&dir_link).unwrap();
+
+  assert_eq!(local.write(dangling_url.clone(), cordis_fs::bytes_stream(b"nope".to_vec()), excl_atomic.clone()).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert!(!dangling_target.exists(), "direct LocalFs exclusive atomic write must not create dangling symlink target");
+  assert_eq!(local.write(live_url.clone(), cordis_fs::bytes_stream(b"nope".to_vec()), excl_atomic.clone()).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert_eq!(local.write(dir_link_url.clone(), cordis_fs::bytes_stream(b"nope".to_vec()), excl_atomic.clone()).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+
+  assert_eq!(fs.write_file(&dangling_url, b"nope".as_slice(), excl_atomic.clone()).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert!(!dangling_target.exists(), "unconfined exclusive atomic write must not create dangling symlink target");
+
+  assert_eq!(fs.write_file(&live_url, b"nope".as_slice(), excl_atomic.clone()).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert_eq!(std::fs::read(&existing).unwrap(), b"keep-existing");
+
+  assert_eq!(fs.write_file(&dir_link_url, b"nope".as_slice(), excl_atomic.clone()).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+
+  // Unconfined parent directory symlink resolves cleanly for a new leaf.
+  let unconf_via_parent = Url::from_file_path(dir_link.join("unconfined_new.txt")).unwrap();
+  fs.write_file(&unconf_via_parent, b"unconfined-ok".as_slice(), excl_atomic.clone()).await.unwrap();
+  assert_eq!(std::fs::read(sub.join("unconfined_new.txt")).unwrap(), b"unconfined-ok");
+
+  // 2. Confined: dangling leaf symlink, live file symlink, dir symlink, and nested dangling symlink fail with AlreadyExists.
+  assert_eq!(confined.write_file(&dangling_url, b"nope".as_slice(), excl_atomic.clone()).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert!(!dangling_target.exists(), "confined exclusive atomic write must not create dangling symlink target");
+
+  assert_eq!(confined.write_file(&live_url, b"nope".as_slice(), excl_atomic.clone()).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert_eq!(std::fs::read(&existing).unwrap(), b"keep-existing");
+
+  assert_eq!(confined.write_file(&dir_link_url, b"nope".as_slice(), excl_atomic.clone()).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+
+  let nested_dangling_url = Url::from_file_path(dir_link.join("nested_dangling")).unwrap();
+  assert_eq!(confined.write_file(&nested_dangling_url, b"nope".as_slice(), excl_atomic.clone()).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert!(!nested_dangling_target.exists(), "confined exclusive atomic write via parent symlink must not create dangling leaf target");
+
+  // Confined in-root parent directory symlink resolves cleanly for a new leaf.
+  let conf_via_parent = Url::from_file_path(dir_link.join("confined_new.txt")).unwrap();
+  confined.write_file(&conf_via_parent, b"confined-ok".as_slice(), excl_atomic.clone()).await.unwrap();
+  assert_eq!(std::fs::read(sub.join("confined_new.txt")).unwrap(), b"confined-ok");
+
+  // Confined escaping parent directory symlink fails closed with InterceptDenied.
+  let escape_via_parent = Url::from_file_path(dir_escape.join("escaped.txt")).unwrap();
+  assert_eq!(confined.write_file(&escape_via_parent, b"nope".as_slice(), excl_atomic).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert!(!outside.join("escaped.txt").exists());
+
+  // No leftover temporary files remain in allowed or sub.
+  for check_dir in [&allowed, &sub] {
+    for entry in std::fs::read_dir(check_dir).unwrap() {
+      let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+      assert!(!is_temporary_file(&name), "unexpected leftover temp file: {name}");
+    }
+  }
+}
+
+#[tokio::test]
+async fn local_fs_root_cache_handles_over_64_and_256_roots_with_clock_eviction() {
+  let dir = TempDir::new("ops-unit-root-cache-clock");
+  let fs = Fs::new();
+  let _guard = fs.mount("file:", Arc::new(LocalFs::new())).unwrap();
+
+  let total_roots = 270usize;
+  let mut root_dirs = Vec::with_capacity(total_roots);
+  let mut scoped = Vec::with_capacity(total_roots);
+  let mut file_urls = Vec::with_capacity(total_roots);
+
+  for i in 0..total_roots {
+    let root = dir.path().join(format!("root-{i:03}"));
+    std::fs::create_dir_all(&root).unwrap();
+    let payload = format!("root-payload-{i:03}");
+    let file_path = root.join("item.txt");
+    std::fs::write(&file_path, payload.as_bytes()).unwrap();
+
+    let root_url = Url::from_directory_path(&root).unwrap();
+    scoped.push(fs.with_intercept(FsIntercept::allow(root_url.as_str(), FsPermissionSet::ALL)).unwrap());
+    file_urls.push(Url::from_file_path(&file_path).unwrap());
+    root_dirs.push(root);
+  }
+
+  // Warm hot roots (indices 0..4) multiple times so their clock reference bits are set.
+  for _ in 0..3 {
+    for i in 0..4 {
+      assert_eq!(scoped[i].read_bytes(&file_urls[i], None).await.unwrap(), format!("root-payload-{i:03}").as_bytes());
+    }
+  }
+
+  // Access >64 and >256 distinct confinement roots while periodically touching hot roots.
+  for i in 0..total_roots {
+    let st = scoped[i].stat(&file_urls[i], StatOptions::default()).await.unwrap();
+    assert_eq!(st.entry_type, EntryType::File);
+    assert_eq!(st.size, 16);
+    if i % 32 == 0 {
+      for h in 0..4 {
+        assert_eq!(scoped[h].stat(&file_urls[h], StatOptions::default()).await.unwrap().size, 16);
+      }
+    }
+  }
+
+  // Verify hot roots and sampled cold roots remain fully functional after clock evictions.
+  for i in [0, 1, 2, 3, 64, 128, 255, 269] {
+    assert_eq!(scoped[i].read_bytes(&file_urls[i], None).await.unwrap(), format!("root-payload-{i:03}").as_bytes());
+  }
+
+  // Replacing a hot cached root with an escaping symlink must still fail closed immediately.
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::symlink;
+
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("item.txt"), b"outside-secret").unwrap();
+
+    std::fs::remove_dir_all(&root_dirs[0]).unwrap();
+    symlink(&outside, &root_dirs[0]).unwrap();
+
+    assert_eq!(scoped[0].read_bytes(&file_urls[0], None).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+    assert_eq!(scoped[0].stat(&file_urls[0], StatOptions::default()).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_fs_fifo_reads_and_writes_nonblocking_and_version_mismatch() {
+  use std::io::{Read, Write};
+  use std::os::unix::fs::symlink;
+
+  use cordis_fs::{TransferOptions, WriteOptions, bytes_stream};
+
+  let dir = TempDir::new("ops-unit-fifo-open-local");
+  let allowed = dir.path().join("allowed");
+  std::fs::create_dir_all(&allowed).unwrap();
+  let fifo_path = allowed.join("pipe.fifo");
+  let status = std::process::Command::new("mkfifo").arg(&fifo_path).status().expect("run mkfifo");
+  assert!(status.success());
+
+  let link_path = allowed.join("pipe_link.fifo");
+  symlink("pipe.fifo", &link_path).unwrap();
+
+  let local = Arc::new(LocalFs::new());
+  let fs = Fs::new();
+  let _guard = fs.mount("file:", Arc::clone(&local) as Arc<dyn FsProvider>).unwrap();
+  let allowed_url = Url::from_directory_path(&allowed).unwrap();
+  let confined = fs.with_intercept(FsIntercept::allow(allowed_url.as_str(), FsPermissionSet::ALL)).unwrap();
+
+  let fifo_url = Url::from_file_path(&fifo_path).unwrap();
+  let link_url = Url::from_file_path(&link_path).unwrap();
+  let deadline = Duration::from_secs(2);
+
+  // 1. Unconfined direct LocalFs reads and writes without a peer must never block.
+  let err = tokio::time::timeout(deadline, local.read(fifo_url.clone(), ReadOptions::default())).await.expect("unconfined FIFO read timed out").err().expect("FIFO read must fail");
+  assert_eq!(err.code, FsErrorCode::NotSupported);
+
+  let err = tokio::time::timeout(deadline, local.read(fifo_url.clone(), ReadOptions { if_match: Some("v1".into()), ..Default::default() }))
+    .await
+    .expect("unconfined FIFO conditional read timed out")
+    .err()
+    .expect("FIFO conditional read must fail");
+  assert_eq!(err.code, FsErrorCode::VersionMismatch);
+
+  let err = tokio::time::timeout(deadline, local.write(fifo_url.clone(), bytes_stream(b"abc".to_vec()), TransferOptions::default())).await.expect("unconfined FIFO write timed out").unwrap_err();
+  assert_eq!(err.code, FsErrorCode::NotSupported);
+
+  let err = tokio::time::timeout(deadline, local.write(fifo_url.clone(), bytes_stream(b"abc".to_vec()), TransferOptions { if_match: Some("v1".into()), ..Default::default() }))
+    .await
+    .expect("unconfined FIFO conditional write timed out")
+    .unwrap_err();
+  assert_eq!(err.code, FsErrorCode::VersionMismatch);
+
+  // 2. Confined FIFO reads and writes (direct and via in-root symlink) must not block.
+  for target in [&fifo_url, &link_url] {
+    let err = tokio::time::timeout(deadline, confined.read_bytes(target, None)).await.expect("confined FIFO read timed out").unwrap_err();
+    assert_eq!(err.code, FsErrorCode::NotSupported);
+
+    let err = tokio::time::timeout(deadline, confined.read_bytes(target, Some("v1".into()))).await.expect("confined FIFO conditional read timed out").unwrap_err();
+    assert_eq!(err.code, FsErrorCode::VersionMismatch);
+
+    let err = tokio::time::timeout(deadline, confined.write_file(target, b"abc".as_slice(), WriteOptions::default())).await.expect("confined FIFO write timed out").unwrap_err();
+    assert_eq!(err.code, FsErrorCode::NotSupported);
+
+    let err = tokio::time::timeout(deadline, confined.write_file(target, b"abc".as_slice(), WriteOptions { if_match: Some("v1".into()), ..Default::default() }))
+      .await
+      .expect("confined FIFO conditional write timed out")
+      .unwrap_err();
+    assert_eq!(err.code, FsErrorCode::VersionMismatch);
+  }
+
+  // 3. With an active peer holding queued bytes, reads and writes still reject without consuming or appending bytes.
+  let mut rw = std::fs::OpenOptions::new().read(true).write(true).open(&fifo_path).unwrap();
+  rw.write_all(b"keep").unwrap();
+
+  let err = tokio::time::timeout(deadline, confined.read_bytes(&fifo_url, None)).await.expect("active FIFO read timed out").unwrap_err();
+  assert_eq!(err.code, FsErrorCode::NotSupported);
+
+  let err = tokio::time::timeout(deadline, confined.write_file(&fifo_url, b"drop".as_slice(), WriteOptions::default())).await.expect("active FIFO write timed out").unwrap_err();
+  assert_eq!(err.code, FsErrorCode::NotSupported);
+
+  let mut buf = [0u8; 4];
+  rw.read_exact(&mut buf).unwrap();
+  assert_eq!(&buf, b"keep");
+}
+
+#[tokio::test]
+async fn local_fs_resolve_and_stat_batch_depth_five_confined() {
+  let dir = TempDir::new("ops-unit-batch-depth5");
+  let allowed = dir.path().join("allowed");
+  let deep_dir = allowed.join("d1").join("d2").join("d3").join("d4").join("d5");
+  std::fs::create_dir_all(&deep_dir).unwrap();
+
+  let leaf_file = deep_dir.join("leaf.txt");
+  std::fs::write(&leaf_file, b"depth-five-data").unwrap();
+  let leaf_sub = deep_dir.join("sub");
+  std::fs::create_dir(&leaf_sub).unwrap();
+  let missing_leaf = deep_dir.join("missing.txt");
+
+  let fs = Fs::new();
+  let _guard = fs.mount("file:", Arc::new(LocalFs::new())).unwrap();
+  let allowed_url = Url::from_directory_path(&allowed).unwrap();
+  let confined = fs.with_intercept(FsIntercept::allow(allowed_url.as_str(), FsPermissionSet::ALL)).unwrap();
+
+  let leaf_url = Url::from_file_path(&leaf_file).unwrap();
+  let sub_url = Url::from_directory_path(&leaf_sub).unwrap();
+  let missing_url = Url::from_file_path(&missing_leaf).unwrap();
+
+  let canon_leaf = std::fs::canonicalize(&leaf_file).unwrap();
+  let canon_sub = std::fs::canonicalize(&leaf_sub).unwrap();
+  let canon_allowed = std::fs::canonicalize(&allowed).unwrap();
+
+  #[cfg(unix)]
+  let (link_url, canon_link_path) = {
+    use std::os::unix::fs::symlink;
+    let link_path = deep_dir.join("leaf_link.txt");
+    symlink("leaf.txt", &link_path).unwrap();
+    (Url::from_file_path(&link_path).unwrap(), std::fs::canonicalize(&deep_dir).unwrap().join("leaf_link.txt"))
+  };
+
+  let mut urls = vec![allowed_url.clone(), leaf_url.clone(), sub_url.clone(), missing_url.clone()];
+  #[cfg(unix)]
+  urls.push(link_url.clone());
+
+  // follow: true reuses leaf CapMetadata for non-symlink depth-5 targets and still stats root / missing.
+  let follow_res = confined.resolve_and_stat_batch(&urls, StatOptions { follow: true }).await.unwrap();
+  assert_eq!(follow_res.len(), urls.len());
+
+  let root_r = follow_res[0].as_ref().unwrap();
+  assert_eq!(root_r.url.to_file_path().unwrap(), canon_allowed);
+  assert_eq!(root_r.stats.entry_type, EntryType::Directory);
+
+  let leaf_r = follow_res[1].as_ref().unwrap();
+  assert_eq!(leaf_r.url.to_file_path().unwrap(), canon_leaf);
+  assert_eq!(leaf_r.stats.entry_type, EntryType::File);
+  assert_eq!(leaf_r.stats.size, 15);
+  assert!(leaf_r.stats.version.is_some());
+
+  let sub_r = follow_res[2].as_ref().unwrap();
+  assert_eq!(sub_r.url.to_file_path().unwrap(), canon_sub);
+  assert_eq!(sub_r.stats.entry_type, EntryType::Directory);
+
+  let miss_err = follow_res[3].as_ref().unwrap_err();
+  assert_eq!(miss_err.code, FsErrorCode::NotFound);
+
+  #[cfg(unix)]
+  {
+    let link_r = follow_res[4].as_ref().unwrap();
+    assert_eq!(link_r.url.to_file_path().unwrap(), canon_leaf);
+    assert_eq!(link_r.stats.entry_type, EntryType::File);
+    assert_eq!(link_r.stats.size, 15);
+  }
+
+  // follow: false inspects symlink entry itself and still stats regular files/dirs accurately.
+  let nofollow_res = confined.resolve_and_stat_batch(&urls, StatOptions { follow: false }).await.unwrap();
+  assert_eq!(nofollow_res[0].as_ref().unwrap().stats.entry_type, EntryType::Directory);
+  assert_eq!(nofollow_res[1].as_ref().unwrap().stats.entry_type, EntryType::File);
+  assert_eq!(nofollow_res[1].as_ref().unwrap().stats.size, 15);
+  assert_eq!(nofollow_res[2].as_ref().unwrap().stats.entry_type, EntryType::Directory);
+  assert_eq!(nofollow_res[3].as_ref().unwrap_err().code, FsErrorCode::NotFound);
+  #[cfg(unix)]
+  {
+    let link_nf = nofollow_res[4].as_ref().unwrap();
+    assert_eq!(link_nf.url.to_file_path().unwrap(), canon_link_path);
+    assert_eq!(link_nf.stats.entry_type, EntryType::Symlink);
+  }
+}
+
+#[tokio::test]
+async fn local_fs_read_batched_256k_chunks_and_early_drop() {
+  let dir = TempDir::new("ops-unit-read-batched-256k");
+  let fs = LocalFs::new();
+
+  // 6 * 256 KiB + 1234 bytes spans initial chunk + full 4-chunk batch + final partial batch.
+  let total_len = CHUNK_SIZE * 6 + 1234;
+  let data: Vec<u8> = (0..total_len).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+  let file_path = dir.path().join("batched.bin");
+  std::fs::write(&file_path, &data).unwrap();
+  let file_url = Url::from_file_path(&file_path).unwrap();
+
+  let res = fs.read(file_url.clone(), ReadOptions::default()).await.unwrap();
+  let chunks: Vec<Vec<u8>> = res.stream.map(|r| r.unwrap()).collect().await;
+  assert_eq!(chunks.len(), 7);
+  for c in &chunks[..6] {
+    assert_eq!(c.len(), CHUNK_SIZE);
+  }
+  assert_eq!(chunks[6].len(), 1234);
+  let combined: Vec<u8> = chunks.into_iter().flatten().collect();
+  assert_eq!(combined, data);
+
+  // Ranged read across > 4 chunks preserves 256 KiB chunk contract.
+  let start = 500usize;
+  let end = start + CHUNK_SIZE * 5 + 1000;
+  let res = fs.read(file_url.clone(), ReadOptions { start: Some(start as i64), end: Some(end as i64), if_match: None }).await.unwrap();
+  let chunks: Vec<Vec<u8>> = res.stream.map(|r| r.unwrap()).collect().await;
+  assert_eq!(chunks.len(), 6);
+  for c in &chunks[..5] {
+    assert_eq!(c.len(), CHUNK_SIZE);
+  }
+  assert_eq!(chunks[5].len(), 1000);
+  let combined: Vec<u8> = chunks.into_iter().flatten().collect();
+  assert_eq!(combined, data[start..end]);
+
+  // Early drop after 1 chunk and after 2 chunks cancels cleanly.
+  let mut s1 = fs.read(file_url.clone(), ReadOptions::default()).await.unwrap().stream;
+  let c0 = s1.next().await.unwrap().unwrap();
+  assert_eq!(c0.len(), CHUNK_SIZE);
+  assert_eq!(c0, data[..CHUNK_SIZE]);
+  drop(s1);
+
+  let mut s2 = fs.read(file_url, ReadOptions::default()).await.unwrap().stream;
+  assert_eq!(s2.next().await.unwrap().unwrap(), data[..CHUNK_SIZE]);
+  assert_eq!(s2.next().await.unwrap().unwrap(), data[CHUNK_SIZE..CHUNK_SIZE * 2]);
+  drop(s2);
+}
+
+#[tokio::test]
+async fn local_fs_write_batched_multi_chunk_and_exclusive_error_cleanup() {
+  use cordis_fs::{ByteStream, FsError, TransferOptions};
+
+  let dir = TempDir::new("ops-unit-write-batched");
+  let local = LocalFs::new();
+
+  // 1. Many small chunks (128 * 4 KiB = 512 KiB = 2 * CHUNK_SIZE) with sync: false and sync: true.
+  let small_chunks: Vec<Vec<u8>> = (0..128usize).map(|i| vec![(i % 251) as u8; 4096]).collect();
+  let expected_512k: Vec<u8> = small_chunks.iter().flatten().copied().collect();
+
+  for (name, sync) in [("batched-nosync.bin", false), ("batched-sync.bin", true)] {
+    let target = dir.path().join(name);
+    let url = Url::from_file_path(&target).unwrap();
+    let stream: ByteStream = Box::pin(futures_util::stream::iter(small_chunks.clone().into_iter().map(Ok)));
+    local.write(url, stream, TransferOptions { sync, ..Default::default() }).await.unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), expected_512k);
+  }
+
+  // 2. Small multi-chunk write (< CHUNK_SIZE) combines tail + flush + sync in one dispatch.
+  let tail_chunks: Vec<Vec<u8>> = (0..10usize).map(|i| vec![(i + 1) as u8; 1024]).collect();
+  let expected_tail: Vec<u8> = tail_chunks.iter().flatten().copied().collect();
+  let tail_path = dir.path().join("small-tail.bin");
+  let tail_stream: ByteStream = Box::pin(futures_util::stream::iter(tail_chunks.into_iter().map(Ok)));
+  local.write(Url::from_file_path(&tail_path).unwrap(), tail_stream, TransferOptions { sync: true, ..Default::default() }).await.unwrap();
+  assert_eq!(std::fs::read(&tail_path).unwrap(), expected_tail);
+
+  // 3. Mixed large (>= CHUNK_SIZE) and small chunks preserve exact byte order.
+  let mixed_chunks = vec![vec![0xAAu8; CHUNK_SIZE + 17], vec![0xBBu8; 3000], vec![0xCCu8; CHUNK_SIZE], vec![0xDDu8; 512]];
+  let expected_mixed: Vec<u8> = mixed_chunks.iter().flatten().copied().collect();
+  let mixed_path = dir.path().join("mixed-chunks.bin");
+  let mixed_stream: ByteStream = Box::pin(futures_util::stream::iter(mixed_chunks.into_iter().map(Ok)));
+  local.write(Url::from_file_path(&mixed_path).unwrap(), mixed_stream, TransferOptions::default()).await.unwrap();
+  assert_eq!(std::fs::read(&mixed_path).unwrap(), expected_mixed);
+
+  // 4. Exclusive multi-chunk write that fails mid-stream cleans up the partial file via unlink_if_inode.
+  let excl_path = dir.path().join("exclusive-fail.bin");
+  let fail_stream: ByteStream =
+    Box::pin(futures_util::stream::iter(vec![Ok(vec![0x11u8; 4096]), Ok(vec![0x22u8; CHUNK_SIZE]), Err(FsError::new(FsErrorCode::Unknown, None, "injected stream failure"))]));
+  let err = local.write(Url::from_file_path(&excl_path).unwrap(), fail_stream, TransferOptions { exclusive: true, ..Default::default() }).await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::Unknown);
+  assert!(!excl_path.exists(), "failed exclusive multi-chunk write must unlink partial file");
+}

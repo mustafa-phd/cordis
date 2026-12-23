@@ -74,6 +74,7 @@ pub enum VmErrorKind {
   UnknownHostFunction(String),
   HostCallFailed(String),
   TypeMismatch(String),
+  ArithmeticError(String),
 }
 impl fmt::Display for VmErrorKind {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -85,6 +86,7 @@ impl fmt::Display for VmErrorKind {
       Self::UnknownHostFunction(n) => write!(f, "host function `{n}` is not allowlisted"),
       Self::HostCallFailed(m) => write!(f, "host call failed: {m}"),
       Self::TypeMismatch(m) => write!(f, "type mismatch: {m}"),
+      Self::ArithmeticError(m) => write!(f, "arithmetic error: {m}"),
     }
   }
 }
@@ -240,41 +242,68 @@ fn write_json_str(out: &mut String, s: &str) {
   out.push('"');
 }
 
+pub const DEFAULT_MAX_JSON_DEPTH: usize = 128;
+
+enum JsonFrame<'a> {
+  Value(&'a TemplateValue, usize),
+  Comma,
+  Key(&'a str),
+  Close(char),
+}
+
 fn write_json_value(out: &mut String, value: &TemplateValue) {
-  match value {
-    TemplateValue::Null => out.push_str("null"),
-    TemplateValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-    TemplateValue::Int(n) => {
-      let _ = write!(out, "{n}");
-    }
-    TemplateValue::Float(f) if f.is_finite() => {
-      let _ = write!(out, "{f}");
-    }
-    TemplateValue::Float(_) => out.push_str("null"),
-    TemplateValue::String(s) => write_json_str(out, s),
-    TemplateValue::List(xs) => {
-      out.push('[');
-      for (i, x) in xs.iter().enumerate() {
-        if i > 0 {
-          out.push(',');
-        }
-        write_json_value(out, x);
-      }
-      out.push(']');
-    }
-    TemplateValue::Map(m) => {
-      out.push('{');
-      let mut entries: Vec<(&String, &TemplateValue)> = m.iter().collect();
-      entries.sort_unstable_by_key(|(a, _)| *a);
-      for (i, (k, v)) in entries.into_iter().enumerate() {
-        if i > 0 {
-          out.push(',');
-        }
+  let mut stack = vec![JsonFrame::Value(value, 0)];
+  while let Some(frame) = stack.pop() {
+    match frame {
+      JsonFrame::Comma => out.push(','),
+      JsonFrame::Close(ch) => out.push(ch),
+      JsonFrame::Key(k) => {
         write_json_str(out, k);
         out.push(':');
-        write_json_value(out, v);
       }
-      out.push('}');
+      JsonFrame::Value(val, depth) => match val {
+        TemplateValue::Null => out.push_str("null"),
+        TemplateValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        TemplateValue::Int(n) => {
+          let _ = write!(out, "{n}");
+        }
+        TemplateValue::Float(f) if f.is_finite() => {
+          let _ = write!(out, "{f}");
+        }
+        TemplateValue::Float(_) => out.push_str("null"),
+        TemplateValue::String(s) => write_json_str(out, s),
+        TemplateValue::List(xs) => {
+          if depth >= DEFAULT_MAX_JSON_DEPTH {
+            out.push_str("null");
+            continue;
+          }
+          out.push('[');
+          stack.push(JsonFrame::Close(']'));
+          for (i, x) in xs.iter().enumerate().rev() {
+            stack.push(JsonFrame::Value(x, depth + 1));
+            if i > 0 {
+              stack.push(JsonFrame::Comma);
+            }
+          }
+        }
+        TemplateValue::Map(m) => {
+          if depth >= DEFAULT_MAX_JSON_DEPTH {
+            out.push_str("null");
+            continue;
+          }
+          out.push('{');
+          stack.push(JsonFrame::Close('}'));
+          let mut entries: Vec<(&String, &TemplateValue)> = m.iter().collect();
+          entries.sort_unstable_by_key(|(a, _)| *a);
+          for (i, (k, v)) in entries.into_iter().enumerate().rev() {
+            stack.push(JsonFrame::Value(v, depth + 1));
+            stack.push(JsonFrame::Key(k));
+            if i > 0 {
+              stack.push(JsonFrame::Comma);
+            }
+          }
+        }
+      },
     }
   }
 }

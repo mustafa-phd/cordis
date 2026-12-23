@@ -33,11 +33,16 @@ fn exporter_failure_suppression_and_recovery() {
 mod native {
   use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
   use std::sync::{Arc, Barrier, Condvar, Mutex, mpsc};
+  #[cfg(feature = "json")]
   use std::time::{Duration, Instant};
 
-  use cordis_logger::{ConsoleExporter, Exporter, ExporterConfig, FileExporter, FileExporterConfig, LogValue, LoggerLevel, LoggerType, Message, OutputFormat, RotationPolicy};
+  use cordis_logger::{ConsoleExporter, Exporter, ExporterConfig, LogValue, LoggerLevel, LoggerType, Message};
+  #[cfg(feature = "json")]
+  use cordis_logger::{FileExporter, FileExporterConfig, OutputFormat, RotationPolicy};
 
-  use crate::common::{RecordingExporter, SharedBuf, TempDirGuard, make_message, service_clean, wait_until, warn_message};
+  use crate::common::{RecordingExporter, make_message, service_clean, wait_until, warn_message};
+  #[cfg(feature = "json")]
+  use crate::common::{SharedBuf, TempDirGuard};
 
   #[test]
   fn console_exporter_buffers_info_debug_and_flushes_on_warn_error_flush_drop() {
@@ -107,6 +112,7 @@ mod native {
     assert!(after_drop.contains("final-on-drop"));
   }
 
+  #[cfg(feature = "json")]
   #[test]
   fn console_exporter_non_blocking_backpressure_and_drop_recovery() {
     struct GatedWriter {
@@ -170,6 +176,7 @@ mod native {
     assert!(parsed.iter().any(|v| v["msg"] == "rec-22"), "expected post-recovery record in output");
   }
 
+  #[cfg(feature = "json")]
   #[test]
   fn logger_service_flush_drains_console_and_rotating_file_exporters() {
     let dir = TempDirGuard::new("svc-flush");

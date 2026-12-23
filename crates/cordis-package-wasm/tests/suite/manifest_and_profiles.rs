@@ -99,7 +99,7 @@ fn manifest_limits_tighten_and_clamp_to_host_ceiling_and_reject_zero() {
 
 #[tokio::test]
 async fn sibling_plugins_have_isolated_manifest_capabilities_and_limits() {
-  let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_events(["a:ping"]);
 
   let ctx = Context::new();
   ctx
@@ -670,7 +670,7 @@ fn non_regular_file_directory_at_sidecar_path_is_rejected() {
 
 #[cfg(unix)]
 #[test]
-fn read_regular_file_bounded_io_rejects_leaf_and_parent_directory_symlinks() {
+fn read_regular_file_bounded_io_allows_parent_symlinks_and_rejects_leaf_symlinks() {
   use cordis_package_wasm::manifest::read_regular_file_bounded_io;
   use std::os::unix::fs::symlink;
 
@@ -688,10 +688,15 @@ fn read_regular_file_bounded_io_rejects_leaf_and_parent_directory_symlinks() {
   symlink(&secret, &leaf_link).unwrap();
   assert!(read_regular_file_bounded_io(&leaf_link, 1024).is_err());
 
-  // Parent-directory symlink rejected.
+  // Parent-directory symlink succeeds (matching macOS /tmp and /var OS ancestors).
   let parent_link = temp.path().join("sym_parent");
   symlink(&outside_dir, &parent_link).unwrap();
-  assert!(read_regular_file_bounded_io(&parent_link.join("secret.wasm"), 1024).is_err());
+  assert_eq!(read_regular_file_bounded_io(&parent_link.join("secret.wasm"), 1024).unwrap(), b"\0asm\x0d\x00\x01\x00");
+
+  // Parent traversal (`..`) resolves in unconfined reads, while paths ending in `.` or `..` fail.
+  assert_eq!(read_regular_file_bounded_io(&real_dir.join("..").join("outside").join("secret.wasm"), 1024).unwrap(), b"\0asm\x0d\x00\x01\x00");
+  assert!(read_regular_file_bounded_io(&outside_dir.join("."), 1024).is_err());
+  assert!(read_regular_file_bounded_io(&outside_dir.join(".."), 1024).is_err());
 }
 
 fn build_heavy_init_and_looping_event_wasm(init_iters: u32) -> Vec<u8> {

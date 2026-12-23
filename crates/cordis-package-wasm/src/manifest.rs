@@ -577,22 +577,29 @@ mod sidecar_io {
     io::Error::new(io::ErrorKind::Unsupported, "atomic symlink-safe open is not supported on this target")
   }
 
-  fn split_base_and_components(path: &Path) -> io::Result<(PathBuf, Vec<&OsStr>)> {
-    let mut base = PathBuf::new();
+  fn relative_components<'a>(rel: &'a Path, display_path: &Path) -> io::Result<Vec<&'a OsStr>> {
     let mut comps = Vec::new();
-    for comp in path.components() {
+    for comp in rel.components() {
       match comp {
-        Component::Prefix(p) => base.push(p.as_os_str()),
-        Component::RootDir => base.push(comp.as_os_str()),
         Component::CurDir => {}
         Component::Normal(s) => comps.push(s),
-        Component::ParentDir => return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("parent traversal ('..') disallowed in path: {}", path.display()))),
+        Component::ParentDir => return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("parent traversal ('..') disallowed in confined path: {}", display_path.display()))),
+        Component::Prefix(_) | Component::RootDir => {
+          return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("relative path required under capability directory: {}", display_path.display())));
+        }
       }
     }
-    if base.as_os_str().is_empty() {
-      base.push(".");
-    }
-    Ok((base, comps))
+    Ok(comps)
+  }
+
+  fn has_non_file_suffix(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let bad_unix = bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.ends_with(b"/") || bytes.ends_with(b"/.") || bytes.ends_with(b"/..");
+    #[cfg(windows)]
+    let bad_win = bytes.ends_with(b"\\") || bytes.ends_with(b"\\.") || bytes.ends_with(b"\\..");
+    #[cfg(not(windows))]
+    let bad_win = false;
+    bad_unix || bad_win
   }
 
   fn open_dir_step(dir: &CapDir, name: &OsStr) -> io::Result<CapDir> {
@@ -600,7 +607,11 @@ mod sidecar_io {
     {
       let mut opts = CapOpenOptions::new();
       opts.read(true).custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
-      Ok(CapDir::from_std_file(dir.open_with(name, &opts)?.into_std()))
+      match dir.open_with(name, &opts) {
+        Ok(f) => Ok(CapDir::from_std_file(f.into_std())),
+        Err(e) if e.kind() != io::ErrorKind::NotFound && dir.symlink_metadata(name).is_ok_and(|m| m.file_type().is_symlink()) => Err(io::Error::from_raw_os_error(libc::ELOOP)),
+        Err(e) => Err(e),
+      }
     }
     #[cfg(windows)]
     {
@@ -623,6 +634,107 @@ mod sidecar_io {
     }
   }
 
+  fn create_dir_step(dir: &CapDir, name: &OsStr, mode: Option<u32>) -> io::Result<CapDir> {
+    match open_dir_step(dir, name) {
+      Ok(next) => Ok(next),
+      Err(e) if e.kind() == io::ErrorKind::NotFound => {
+        #[cfg(unix)]
+        {
+          use cap_std::fs::DirBuilderExt as _;
+          let mut b = cap_std::fs::DirBuilder::new();
+          if let Some(m) = mode {
+            b.mode(m & 0o7777);
+          }
+          match dir.create_dir_with(name, &b) {
+            Ok(()) => {}
+            Err(ce) if ce.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(ce) => return Err(ce),
+          }
+        }
+        #[cfg(not(unix))]
+        {
+          let _ = mode;
+          match dir.create_dir(name) {
+            Ok(()) => {}
+            Err(ce) if ce.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(ce) => return Err(ce),
+          }
+        }
+        open_dir_step(dir, name)
+      }
+      Err(e) => Err(e),
+    }
+  }
+
+  fn open_leaf_regular_file_nofollow(dir: &CapDir, leaf: &OsStr, display_path: &Path) -> io::Result<std::fs::File> {
+    #[cfg(not(any(unix, windows)))]
+    {
+      let _ = (dir, leaf, display_path);
+      return Err(unsupported_target());
+    }
+    #[cfg(any(unix, windows))]
+    {
+      let mut opts = CapOpenOptions::new();
+      opts.read(true);
+      #[cfg(unix)]
+      opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+      #[cfg(windows)]
+      opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+      let file = dir.open_with(leaf, &opts)?.into_std();
+      let meta = file.metadata()?;
+      if meta.file_type().is_symlink() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("symlink file rejected: {}", display_path.display())));
+      }
+      if !meta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("path {} is not a regular file", display_path.display())));
+      }
+      Ok(file)
+    }
+  }
+
+  pub(crate) fn open_or_create_dir_relative_nofollow(anchor: &CapDir, rel: &Path, mode: Option<u32>) -> io::Result<CapDir> {
+    #[cfg(not(any(unix, windows)))]
+    {
+      let _ = (anchor, rel, mode);
+      return Err(unsupported_target());
+    }
+    #[cfg(any(unix, windows))]
+    {
+      let comps = relative_components(rel, rel)?;
+      let Some((&first, rest)) = comps.split_first() else {
+        return anchor.try_clone();
+      };
+      let mut cur = create_dir_step(anchor, first, mode)?;
+      for comp in rest {
+        cur = create_dir_step(&cur, comp, mode)?;
+      }
+      Ok(cur)
+    }
+  }
+
+  fn open_regular_file_relative_nofollow(anchor: &CapDir, rel: &Path, display_path: &Path) -> io::Result<std::fs::File> {
+    #[cfg(not(any(unix, windows)))]
+    {
+      let _ = (anchor, rel, display_path);
+      return Err(unsupported_target());
+    }
+    #[cfg(any(unix, windows))]
+    {
+      let comps = relative_components(rel, display_path)?;
+      let Some((&leaf, parents)) = comps.split_last() else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("path {} has no file name", display_path.display())));
+      };
+      let Some((&first, rest)) = parents.split_first() else {
+        return open_leaf_regular_file_nofollow(anchor, leaf, display_path);
+      };
+      let mut cur = open_dir_step(anchor, first)?;
+      for comp in rest {
+        cur = open_dir_step(&cur, comp)?;
+      }
+      open_leaf_regular_file_nofollow(&cur, leaf, display_path)
+    }
+  }
+
   pub(crate) fn open_or_create_dir_nofollow(path: &Path, mode: Option<u32>) -> io::Result<CapDir> {
     #[cfg(not(any(unix, windows)))]
     {
@@ -631,40 +743,65 @@ mod sidecar_io {
     }
     #[cfg(any(unix, windows))]
     {
-      let (base, comps) = split_base_and_components(path)?;
-      let mut cur = CapDir::open_ambient_dir(&base, ambient_authority())?;
-      for comp in comps {
-        cur = match open_dir_step(&cur, comp) {
-          Ok(next) => next,
-          Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            #[cfg(unix)]
-            {
-              use cap_std::fs::DirBuilderExt as _;
-              let mut b = cap_std::fs::DirBuilder::new();
-              if let Some(m) = mode {
-                b.mode(m & 0o7777);
-              }
-              match cur.create_dir_with(comp, &b) {
-                Ok(()) => {}
-                Err(ce) if ce.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(ce) => return Err(ce),
-              }
-            }
-            #[cfg(not(unix))]
-            {
-              let _ = mode;
-              match cur.create_dir(comp) {
-                Ok(()) => {}
-                Err(ce) if ce.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(ce) => return Err(ce),
-              }
-            }
-            open_dir_step(&cur, comp)?
-          }
-          Err(e) => return Err(e),
-        };
+      if path.as_os_str().is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "directory path cannot be empty"));
       }
-      Ok(cur)
+      let normalized: PathBuf = path.components().collect();
+      match std::fs::symlink_metadata(&normalized) {
+        Ok(meta) => {
+          if meta.file_type().is_symlink() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("symlink directory rejected: {}", path.display())));
+          }
+          if !meta.is_dir() {
+            return Err(io::Error::new(io::ErrorKind::NotADirectory, format!("path {} is not a directory", path.display())));
+          }
+          if let Some(Component::Normal(leaf)) = normalized.components().next_back() {
+            let parent = match normalized.parent() {
+              Some(p) if !p.as_os_str().is_empty() => p,
+              _ => Path::new("."),
+            };
+            let canon_parent = std::fs::canonicalize(parent)?;
+            let parent_dir = CapDir::open_ambient_dir(&canon_parent, ambient_authority())?;
+            return open_dir_step(&parent_dir, leaf);
+          }
+          let canon = std::fs::canonicalize(&normalized)?;
+          return CapDir::open_ambient_dir(&canon, ambient_authority());
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+      }
+      let mut cur_path = normalized.as_path();
+      let mut missing = Vec::new();
+      let anchor_path = loop {
+        match cur_path.components().next_back() {
+          Some(Component::Normal(name)) => {
+            missing.push(name.to_os_string());
+            cur_path = cur_path.parent().unwrap_or_else(|| Path::new(""));
+          }
+          Some(Component::CurDir) => {
+            cur_path = cur_path.parent().unwrap_or_else(|| Path::new(""));
+          }
+          Some(Component::ParentDir) => {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("parent traversal ('..') disallowed in missing directory suffix: {}", path.display())));
+          }
+          None | Some(Component::RootDir | Component::Prefix(_)) => {
+            break if cur_path.as_os_str().is_empty() { Path::new(".") } else { cur_path };
+          }
+        }
+        let probe = if cur_path.as_os_str().is_empty() { Path::new(".") } else { cur_path };
+        match std::fs::symlink_metadata(probe) {
+          Ok(_) => break probe,
+          Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+          Err(e) => return Err(e),
+        }
+      };
+      let canon_anchor = std::fs::canonicalize(anchor_path)?;
+      let anchor = CapDir::open_ambient_dir(&canon_anchor, ambient_authority())?;
+      let mut rel = PathBuf::new();
+      for seg in missing.into_iter().rev() {
+        rel.push(seg);
+      }
+      open_or_create_dir_relative_nofollow(&anchor, &rel, mode)
     }
   }
 
@@ -676,26 +813,19 @@ mod sidecar_io {
     }
     #[cfg(any(unix, windows))]
     {
-      let (base, comps) = split_base_and_components(path)?;
-      let Some((&leaf, parents)) = comps.split_last() else {
+      if has_non_file_suffix(path) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("path {} has no file name", path.display())));
+      }
+      let Some(leaf) = path.file_name() else {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("path {} has no file name", path.display())));
       };
-      let mut cur = CapDir::open_ambient_dir(&base, ambient_authority())?;
-      for comp in parents {
-        cur = open_dir_step(&cur, comp)?;
-      }
-      let mut opts = CapOpenOptions::new();
-      opts.read(true);
-      #[cfg(unix)]
-      opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-      #[cfg(windows)]
-      opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-      let file = cur.open_with(leaf, &opts)?.into_std();
-      let meta = file.metadata()?;
-      if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("path {} is not a regular file", path.display())));
-      }
-      Ok(file)
+      let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+      };
+      let canon_parent = std::fs::canonicalize(parent)?;
+      let dir = CapDir::open_ambient_dir(&canon_parent, ambient_authority())?;
+      open_leaf_regular_file_nofollow(&dir, leaf, path)
     }
   }
 
@@ -711,9 +841,8 @@ mod sidecar_io {
     let (direct, alt) = sidecar_candidates(p);
     if ok(&direct) { Some(direct) } else { alt.filter(|x| ok(x)) }
   }
-  pub fn read_regular_file_bounded_io(path: &Path, max_bytes: usize) -> Result<Vec<u8>, WasmHostError> {
+  fn read_open_regular_file_bounded(file: std::fs::File, path: &Path, max_bytes: usize) -> Result<Vec<u8>, WasmHostError> {
     let io_err = |source| WasmHostError::Io { path: path.to_path_buf(), source };
-    let file = open_regular_file_nofollow_read(path).map_err(io_err)?;
     let meta = file.metadata().map_err(io_err)?;
     if !meta.is_file() {
       return Err(io_err(io::Error::new(io::ErrorKind::InvalidInput, format!("path {} is not a regular file", path.display()))));
@@ -728,6 +857,14 @@ mod sidecar_io {
       return Err(WasmHostError::FileTooLarge { path: path.to_path_buf(), actual_bytes: buf.len() as u64, max_bytes });
     }
     Ok(buf)
+  }
+  pub(crate) fn read_regular_file_relative_bounded_io(anchor: &CapDir, rel: &Path, display_path: &Path, max_bytes: usize) -> Result<Vec<u8>, WasmHostError> {
+    let file = open_regular_file_relative_nofollow(anchor, rel, display_path).map_err(|source| WasmHostError::Io { path: display_path.to_path_buf(), source })?;
+    read_open_regular_file_bounded(file, display_path, max_bytes)
+  }
+  pub fn read_regular_file_bounded_io(path: &Path, max_bytes: usize) -> Result<Vec<u8>, WasmHostError> {
+    let file = open_regular_file_nofollow_read(path).map_err(|source| WasmHostError::Io { path: path.to_path_buf(), source })?;
+    read_open_regular_file_bounded(file, path, max_bytes)
   }
   pub fn load_wasm_sidecar_manifest_confined(wasm_path: &Path, base_dir: Option<&Path>, max_bytes: usize) -> Result<Option<(PathBuf, WasmPluginManifest)>, WasmHostError> {
     let base =
@@ -773,9 +910,9 @@ mod sidecar_io {
   }
 }
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use sidecar_io::open_or_create_dir_nofollow;
-#[cfg(not(target_arch = "wasm32"))]
 pub use sidecar_io::{find_wasm_sidecar_manifest, load_wasm_sidecar_manifest, load_wasm_sidecar_manifest_confined, read_regular_file_bounded_io};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use sidecar_io::{open_or_create_dir_nofollow, read_regular_file_relative_bounded_io};
 
 pub mod signature {
   use super::{WasmConfigFieldType, WasmManifestLimits, WasmManifestSignature, WasmPluginManifest, WasmWasiStdioMode};
@@ -899,16 +1036,19 @@ pub mod signature {
         return Self::from_postcard(&bytes);
       }
       if meta.is_dir() {
-        let mut paths = Vec::new();
-        for (seen, entry) in std::fs::read_dir(path).map_err(|e| io(path, e))?.enumerate() {
+        let canon_dir = std::fs::canonicalize(path).map_err(|e| io(path, e))?;
+        let cap_dir = cap_std::fs::Dir::open_ambient_dir(&canon_dir, cap_std::ambient_authority()).map_err(|e| io(path, e))?;
+        let mut names = Vec::new();
+        for (seen, entry) in cap_dir.entries().map_err(|e| io(path, e))?.enumerate() {
           if seen >= Self::DEFAULT_MAX_TRUST_STORE_DIR_FILES {
             return Err(WasmHostError::InvalidSignatureEnvelope {
               reason: format!("trust key directory {} exceeds maximum entry limit ({})", path.display(), Self::DEFAULT_MAX_TRUST_STORE_DIR_FILES),
             });
           }
           let entry = entry.map_err(|e| io(path, e))?;
-          let p = entry.path();
-          let ok = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+          let name = entry.file_name();
+          let p = path.join(&name);
+          let ok = name.to_str().is_some_and(|n| {
             let l = n.to_ascii_lowercase();
             l.ends_with(".pk") || l.ends_with(".pub") || l.ends_with(".trust.postcard")
           });
@@ -922,12 +1062,13 @@ pub mod signature {
           if ft.is_symlink() {
             return Err(io(&p, std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("trust key path {} must be a regular file, not a symlink", p.display()))));
           }
-          paths.push(p);
+          names.push(name);
         }
-        paths.sort();
+        names.sort();
         let mut store = Self::new();
-        for p in paths {
-          let bytes = super::read_regular_file_bounded_io(&p, Self::DEFAULT_MAX_TRUST_STORE_FILE_BYTES)?;
+        for name in names {
+          let p = path.join(&name);
+          let bytes = super::read_regular_file_relative_bounded_io(&cap_dir, Path::new(&name), &p, Self::DEFAULT_MAX_TRUST_STORE_FILE_BYTES)?;
           store.extend_from(Self::from_postcard(&bytes)?);
         }
         return Ok(store);

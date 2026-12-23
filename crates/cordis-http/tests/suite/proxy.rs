@@ -1309,3 +1309,146 @@ async fn proxy_http_interim_100_continue_does_not_corrupt_body_containing_space_
   assert_eq!(lines[0], "POST http://example.test/upload HTTP/1.1");
   assert_eq!(lines[1], "GET http://example.test/after HTTP/1.1");
 }
+
+#[tokio::test]
+async fn proxy_ssrf_reuses_keep_alive_across_128_hosts_beyond_pool_limit() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let total_reqs = Arc::new(AtomicUsize::new(0));
+  let total_reqs_srv = Arc::clone(&total_reqs);
+
+  let proxy_srv = spawn_raw_server(move |mut sock| {
+    let reqs = Arc::clone(&total_reqs_srv);
+    async move {
+      let mut leftover = Vec::new();
+      while let Some((req_line, _headers, _body)) = read_http_request(&mut sock, &mut leftover).await {
+        reqs.fetch_add(1, Ordering::SeqCst);
+        assert!(req_line.contains("http://93.184.216.34/"), "SSRF proxy must rewrite request line to validated IP, got: {req_line}");
+        if sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await.is_err() {
+          break;
+        }
+      }
+    }
+  })
+  .await;
+
+  let dns_cache = SsrfDnsCache::with_config_and_resolver(DnsCacheConfig { capacity: 256, ttl: Duration::from_secs(60) }, |host, _| {
+    if host.ends_with(".proxy-128.test") { Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]) } else { Err(format!("unexpected host: {host}")) }
+  });
+
+  let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).pool_limit(4).dns_cache(dns_cache)).unwrap());
+  let ctx = Context::new();
+  let http_cfg = HttpConfig { block_private_ips: Some(true), allow_loopback: Some(false), keep_alive: Some(true), proxy: Some(ProxyConfig::http(proxy_srv.url())), ..HttpConfig::default() };
+  let http = Http::register_with(&ctx, http_cfg, Arc::new(Fs::new()), transport).unwrap();
+
+  const HOST_COUNT: usize = 128;
+  let urls: Vec<String> = (0..HOST_COUNT).map(|i| format!("http://host-{i}.proxy-128.test/ping")).collect();
+
+  for url in &urls {
+    let body = http.get(url).send().await.unwrap().text().await.unwrap();
+    assert_eq!(body, "ok");
+  }
+  assert_eq!(total_reqs.load(Ordering::SeqCst), HOST_COUNT);
+  assert_eq!(proxy_srv.accepted_conns(), HOST_COUNT);
+
+  for url in &urls {
+    let body = http.get(url).send().await.unwrap().text().await.unwrap();
+    assert_eq!(body, "ok");
+  }
+  assert_eq!(total_reqs.load(Ordering::SeqCst), HOST_COUNT * 2);
+  assert_eq!(proxy_srv.accepted_conns(), HOST_COUNT, "all 128 SSRF proxied hosts must reuse pooled client and keep-alive connections without LRU thrashing");
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn proxy_shards_distinct_origins_across_workers_and_keeps_same_origin_affine() {
+  use std::collections::HashSet;
+
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let proxy_srv = spawn_raw_server(|mut sock| async move {
+    let mut leftover = Vec::new();
+    while let Some((_req_line, _headers, _body)) = read_http_request(&mut sock, &mut leftover).await {
+      if sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await.is_err() {
+        break;
+      }
+    }
+  })
+  .await;
+
+  let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(4)).unwrap());
+  let ctx = Context::new();
+  let http = Http::register_with(&ctx, HttpConfig::default().with_proxy(ProxyConfig::http(proxy_srv.url())), Arc::new(Fs::new()), transport).unwrap();
+
+  // Distinct origins through the same proxy must fan out across multiple worker threads.
+  let seen_workers = Arc::new(Mutex::new(HashSet::<String>::new()));
+  for i in 0..32 {
+    let workers = Arc::clone(&seen_workers);
+    let body_stream = stream::once(async move {
+      if let Some(name) = std::thread::current().name() {
+        workers.lock().unwrap().insert(name.to_owned());
+      }
+      Ok::<Bytes, HttpError>(Bytes::from_static(b"x"))
+    });
+    let text = http.post(format!("http://shard-{i}.proxy-shard.test/hit")).body(RequestBody::stream(body_stream, None)).send().await.unwrap().text().await.unwrap();
+    assert_eq!(text, "ok");
+  }
+  let distinct_count = seen_workers.lock().unwrap().len();
+  assert!(distinct_count >= 3, "expected 32 distinct proxied origins to spread across 4 workers, saw only {distinct_count} worker(s): {:?}", *seen_workers.lock().unwrap());
+
+  // Same origin (case-insensitive) through the same proxy must stay affine to 1 worker and 1 TCP connection.
+  let affine_workers = Arc::new(Mutex::new(HashSet::<String>::new()));
+  let before_conns = proxy_srv.accepted_conns();
+  for i in 0..16 {
+    let host = if i % 2 == 0 { "Affine.Proxy-Shard.Test" } else { "affine.proxy-shard.test" };
+    let text = http.get(format!("http://{host}/ka/{i}")).send().await.unwrap().text().await.unwrap();
+    assert_eq!(text, "ok");
+  }
+  assert_eq!(proxy_srv.accepted_conns() - before_conns, 1, "same-origin proxied GETs must share 1 worker and 1 keep-alive connection");
+
+  for i in 0..8 {
+    let host = if i % 2 == 0 { "Affine.Proxy-Shard.Test" } else { "affine.proxy-shard.test" };
+    let workers = Arc::clone(&affine_workers);
+    let body_stream = stream::once(async move {
+      if let Some(name) = std::thread::current().name() {
+        workers.lock().unwrap().insert(name.to_owned());
+      }
+      Ok::<Bytes, HttpError>(Bytes::from_static(b"y"))
+    });
+    let text = http.post(format!("http://{host}/stream/{i}")).body(RequestBody::stream(body_stream, None)).send().await.unwrap().text().await.unwrap();
+    assert_eq!(text, "ok");
+  }
+  assert_eq!(affine_workers.lock().unwrap().len(), 1, "same-origin proxied requests must always route to the same worker thread");
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn proxy_pool_lru_eviction_closes_idle_socket_deterministically() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let proxy_a = crate::common::spawn_keep_alive_server("proxy-a").await;
+  let proxy_b = crate::common::spawn_keep_alive_server("proxy-b").await;
+  let proxy_c = crate::common::spawn_keep_alive_server("proxy-c").await;
+
+  let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).pool_limit(2)).unwrap());
+  let ctx = Context::new();
+  let http = Http::register_with(&ctx, HttpConfig::default(), Arc::new(Fs::new()), transport).unwrap();
+
+  let pa = ProxyConfig::http(proxy_a.server.url());
+  let pb = ProxyConfig::http(proxy_b.server.url());
+  let pc = ProxyConfig::http(proxy_c.server.url());
+
+  assert_eq!(http.request("http://evict.test/a", RequestConfig::new().proxy(pa.clone())).await.unwrap().text().await.unwrap(), "proxy-a");
+  assert_eq!(http.request("http://evict.test/b", RequestConfig::new().proxy(pb.clone())).await.unwrap().text().await.unwrap(), "proxy-b");
+
+  let eof_a = proxy_a.eof_notify.notified();
+  assert_eq!(http.request("http://evict.test/c", RequestConfig::new().proxy(pc)).await.unwrap().text().await.unwrap(), "proxy-c");
+  tokio::time::timeout(Duration::from_secs(2), eof_a).await.expect("evicting pooled proxy client A must close its idle keep-alive socket");
+
+  assert_eq!(http.request("http://evict.test/b2", RequestConfig::new().proxy(pb)).await.unwrap().text().await.unwrap(), "proxy-b");
+  assert_eq!(proxy_b.accepted_conns(), 1);
+
+  assert_eq!(http.request("http://evict.test/a2", RequestConfig::new().proxy(pa)).await.unwrap().text().await.unwrap(), "proxy-a");
+  assert_eq!(proxy_a.accepted_conns(), 2);
+
+  ctx.fiber().dispose().await.unwrap();
+}

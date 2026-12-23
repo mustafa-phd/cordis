@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use cordis_logger::{ExporterConfig, LogLevelFilter, LogValue, LoggerLevel, LoggerService, LoggerType, Message, render_json, render_pretty};
+#[cfg(feature = "json")]
+use cordis_logger::render_json;
+use cordis_logger::{ExporterConfig, LogLevelFilter, LogValue, LoggerLevel, LoggerService, LoggerType, Message, render_pretty};
 
 use crate::common::{RecordingExporter, service_clean, service_without_console};
 
@@ -174,9 +176,12 @@ fn trace_level_silent_alias_and_formatting() {
 
   let msg = Message { sn: 9, ts: 5678, name: Arc::from("net"), kind: LoggerType::Trace, level: LoggerLevel::Trace.as_u8(), args: vec!["packet".into()], bindings: Arc::new(BTreeMap::new()) };
   assert_eq!(render_pretty(&msg), "[T] net packet");
-  let parsed: serde_json::Value = serde_json::from_str(&render_json(&msg)).expect("valid trace JSON");
-  assert_eq!(parsed["type"], "trace");
-  assert_eq!(parsed["level"], 4);
+  #[cfg(feature = "json")]
+  {
+    let parsed: serde_json::Value = serde_json::from_str(&render_json(&msg)).expect("valid trace JSON");
+    assert_eq!(parsed["type"], "trace");
+    assert_eq!(parsed["level"], 4);
+  }
   let encoded = msg.to_postcard().expect("encode trace postcard");
   assert_eq!(Message::from_postcard(&encoded).expect("decode trace postcard"), msg);
 }

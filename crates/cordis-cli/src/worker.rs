@@ -629,7 +629,7 @@ mod runtime {
   use cordis_fs::{Fs, LocalFs, MountGuard, WatchFilter, WatchOptions, Watcher};
   use cordis_integrity::{IntegrityLedger, MlDsa65PublicKey};
   use cordis_logger::{ConsoleExporter, ExporterConfig, FileExporter, FileExporterConfig, Logger, LoggerService, RotationPolicy};
-  use cordis_package_wasm::{WasmPluginLoader, WasmPluginManifest, WasmResourceLimits, WasmTrustPolicy, WasmTrustStore, WasmWasiStdioMode};
+  use cordis_package_wasm::{WasmPluginLoader, WasmPluginManifest, WasmResourceLimits, WasmTrustPolicy, WasmTrustStore};
   use cordis_spec::ConfigValue;
   use tokio::net::UnixStream;
   use tokio::sync::mpsc;
@@ -728,111 +728,7 @@ mod runtime {
       .collect()
   }
 
-  fn string_set_to_cv(set: &HashSet<String>) -> ConfigValue {
-    let mut items: Vec<&String> = set.iter().collect();
-    items.sort();
-    ConfigValue::Array(items.into_iter().map(|s| ConfigValue::String(s.clone())).collect())
-  }
-
-  fn append_manifest_fields(m: &WasmPluginManifest, fields: &mut Vec<(String, ConfigValue)>, inject_set: &mut Vec<String>) {
-    let mut sorted_inject: Vec<&String> = m.inject.iter().collect();
-    sorted_inject.sort();
-    for s in sorted_inject {
-      if !inject_set.iter().any(|x| x == s) {
-        inject_set.push(s.clone());
-      }
-    }
-    for (k, set) in [
-      ("allowed_events", &m.allowed_events),
-      ("allowed_outbound_hosts", &m.allowed_outbound_hosts),
-      ("allowed_env", &m.allowed_env),
-      ("allowed_kv_stores", &m.allowed_kv_stores),
-      ("allowed_variables", &m.allowed_variables),
-      ("allowed_provides", &m.allowed_provides),
-    ] {
-      if !set.is_empty() {
-        fields.push((k.into(), string_set_to_cv(set)));
-      }
-    }
-    if let Some(ref fs_root) = m.fs_root {
-      fields.push(("fs_root".into(), ConfigValue::String(fs_root.clone())));
-    }
-    if let Some(profile) = m.profile {
-      fields.push(("profile".into(), ConfigValue::String(profile.as_str().into())));
-    }
-    if let Some(ref l) = m.limits {
-      let mut lim = Vec::new();
-      macro_rules! push_opt_int {
-        ($($f:ident),+ $(,)?) => {
-          $(if let Some(v) = l.$f { lim.push((stringify!($f).into(), ConfigValue::Int(i64::try_from(v).unwrap_or(i64::MAX)))); })+
-        };
-      }
-      push_opt_int!(
-        max_memory_bytes, max_payload_bytes, max_stdio_line_bytes, max_stdio_buffer_bytes, max_subscriptions, max_provided_services, max_event_hops, max_routes_per_plugin, max_head_hooks_per_plugin,
-        max_active_timers, min_timer_interval_ms, event_queue_capacity, max_concurrent_instances, max_table_elements, max_instances, max_tables, max_memories, init_fuel, initial_fuel, dispose_fuel,
-        epoch_deadline
-      );
-      fields.push(("limits".into(), ConfigValue::object(lim)));
-    }
-    if let Some(ref w) = m.wasi {
-      let stdio = match w.stdio_mode {
-        WasmWasiStdioMode::Drop => "drop",
-        WasmWasiStdioMode::BoundedLogger => "bounded_logger",
-      };
-      let mut wasi_fields = vec![
-        ("stdio_mode".into(), ConfigValue::String(stdio.into())),
-        ("allow_stdout".into(), ConfigValue::Bool(w.allow_stdout)),
-        ("allow_stderr".into(), ConfigValue::Bool(w.allow_stderr)),
-        ("allow_wall_clock".into(), ConfigValue::Bool(w.allow_wall_clock)),
-        ("allow_monotonic_clock".into(), ConfigValue::Bool(w.allow_monotonic_clock)),
-      ];
-      if let Some(v) = w.max_stdio_line_bytes {
-        wasi_fields.push(("max_stdio_line_bytes".into(), ConfigValue::Int(i64::try_from(v).unwrap_or(i64::MAX))));
-      }
-      if let Some(v) = w.max_stdio_buffer_bytes {
-        wasi_fields.push(("max_stdio_buffer_bytes".into(), ConfigValue::Int(i64::try_from(v).unwrap_or(i64::MAX))));
-      }
-      if !w.env.is_empty() {
-        wasi_fields.push(("env".into(), ConfigValue::object(w.env.iter().map(|(k, v)| (k.clone(), ConfigValue::String(v.clone()))).collect::<Vec<_>>())));
-      }
-      if !w.args.is_empty() {
-        wasi_fields.push(("args".into(), ConfigValue::Array(w.args.iter().cloned().map(ConfigValue::String).collect())));
-      }
-      fields.push(("wasi".into(), ConfigValue::object(wasi_fields)));
-    }
-    if let Some(ref s) = m.config_schema {
-      let schema_fields: Vec<(String, ConfigValue)> = s
-        .fields
-        .iter()
-        .map(|(name, f)| {
-          let mut spec = vec![("type".into(), ConfigValue::String(f.field_type.as_str().into())), ("required".into(), ConfigValue::Bool(f.required)), ("secret".into(), ConfigValue::Bool(f.secret))];
-          if let Some(ref def) = f.default {
-            spec.push(("default".into(), def.clone()));
-          }
-          (name.clone(), ConfigValue::object(spec))
-        })
-        .collect();
-      fields.push(("config_schema".into(), ConfigValue::object(vec![("strict".into(), ConfigValue::Bool(s.strict)), ("fields".into(), ConfigValue::object(schema_fields))])));
-    }
-    if let Some(ref h) = m.expected_sha256 {
-      fields.push(("expected_sha256".into(), ConfigValue::String(h.clone())));
-    }
-    if let Some(ref h) = m.expected_blake3 {
-      fields.push(("expected_blake3".into(), ConfigValue::String(h.clone())));
-    }
-    if let Some(ref sig) = m.signature {
-      fields.push((
-        "signature".into(),
-        ConfigValue::object(vec![
-          ("algorithm".into(), ConfigValue::String(sig.algorithm.clone())),
-          ("public_key".into(), ConfigValue::Array(sig.public_key.iter().map(|&b| ConfigValue::Int(i64::from(b))).collect())),
-          ("signature".into(), ConfigValue::Array(sig.signature.iter().map(|&b| ConfigValue::Int(i64::from(b))).collect())),
-        ]),
-      ));
-    }
-  }
-
-  fn build_cli_wasm_patches(config: &WorkerConfig, base_dir: &Path, cfg_dir: &Path) -> Result<Vec<PatchOptions>, StartupError> {
+  fn build_cli_wasm_patches(config: &WorkerConfig, base_dir: &Path, cfg_dir: &Path) -> Result<(Vec<PatchOptions>, HashMap<String, WasmPluginManifest>), StartupError> {
     let mut manifests = Vec::with_capacity(config.wasm_manifests.len());
     let mut manifests_by_name: HashMap<String, usize> = HashMap::with_capacity(config.wasm_manifests.len());
     for raw in &config.wasm_manifests {
@@ -845,10 +741,11 @@ mod runtime {
       manifests.push(manifest);
     }
     if config.wasm_plugins.is_empty() {
-      return Ok(Vec::new());
+      return Ok((Vec::new(), HashMap::new()));
     }
     let canon_cfg_dir = std::fs::canonicalize(cfg_dir).ok();
     let mut patches = Vec::with_capacity(config.wasm_plugins.len());
+    let mut typed_manifests = HashMap::new();
     for (idx, raw) in config.wasm_plugins.iter().enumerate() {
       let specifier = {
         let p = Path::new(raw);
@@ -865,26 +762,59 @@ mod runtime {
       let stem = Path::new(raw).file_stem().and_then(|s| s.to_str());
       let matched = manifests.get(idx).or_else(|| stem.and_then(|st| manifests_by_name.get(st).map(|&i| &manifests[i])));
       let plugin_id = matched.filter(|m| !m.name.is_empty()).map_or_else(|| format!("cli-wasm-{idx}"), |m| m.name.clone());
-      let mut fields: Vec<(String, ConfigValue)> = vec![("id".into(), ConfigValue::String(plugin_id)), ("name".into(), ConfigValue::String(specifier))];
-      let mut inject_set: Vec<String> = Vec::new();
+      let mut fields: Vec<(String, ConfigValue)> = vec![("id".into(), ConfigValue::String(plugin_id.clone())), ("name".into(), ConfigValue::String(specifier))];
       if let Some(m) = matched {
-        append_manifest_fields(m, &mut fields, &mut inject_set);
-      }
-      for svc in &config.wasm_inject {
-        let t = svc.trim();
-        if !t.is_empty() && !inject_set.iter().any(|x| x == t) {
-          inject_set.push(t.to_owned());
+        let mut manifest = m.clone();
+        if !config.wasm_inject.is_empty() {
+          if manifest.signature.is_some() {
+            let mut inject_set: Vec<String> = manifest.inject.iter().cloned().collect();
+            inject_set.sort();
+            for svc in &config.wasm_inject {
+              let t = svc.trim();
+              if !t.is_empty() && !inject_set.iter().any(|x| x == t) {
+                inject_set.push(t.to_owned());
+              }
+            }
+            fields.push(("inject".into(), ConfigValue::Array(inject_set.into_iter().map(ConfigValue::String).collect())));
+          } else {
+            for svc in &config.wasm_inject {
+              let t = svc.trim();
+              if !t.is_empty() {
+                manifest.inject.insert(t.to_owned());
+              }
+            }
+          }
         }
-      }
-      if !inject_set.is_empty() {
-        fields.push(("inject".into(), ConfigValue::Array(inject_set.into_iter().map(ConfigValue::String).collect())));
+        typed_manifests.insert(plugin_id, manifest);
+      } else {
+        let mut inject_set: Vec<String> = Vec::new();
+        for svc in &config.wasm_inject {
+          let t = svc.trim();
+          if !t.is_empty() && !inject_set.iter().any(|x| x == t) {
+            inject_set.push(t.to_owned());
+          }
+        }
+        if !inject_set.is_empty() {
+          fields.push(("inject".into(), ConfigValue::Array(inject_set.into_iter().map(ConfigValue::String).collect())));
+        }
       }
       patches.push(PatchOptions { insert: Some(vec![ConfigValue::object(fields)]), ..Default::default() });
     }
-    Ok(patches)
+    Ok((patches, typed_manifests))
   }
 
   type EnvWatchHandle = (Arc<Watcher>, Box<dyn FnOnce() + Send>);
+
+  /// Read-only handle to a runtime's live reloaded environment map.
+  #[derive(Clone)]
+  pub struct LiveEnvReader(LiveEnvMap);
+
+  impl LiveEnvReader {
+    /// Returns the latest environment snapshot after startup and any `.env` reloads.
+    pub fn snapshot(&self) -> Arc<BTreeMap<String, String>> {
+      Arc::clone(&cordis_core::lock::read(&self.0))
+    }
+  }
 
   pub struct NativeRuntime {
     ctx: Context,
@@ -918,6 +848,10 @@ mod runtime {
     pub fn env_reload(&self) -> &EnvReloadRegistry {
       &self.env_reload
     }
+    /// Returns a read-only handle for reading the latest reloaded environment snapshot.
+    pub fn live_env(&self) -> LiveEnvReader {
+      LiveEnvReader(Arc::clone(&self.bridges.live_env))
+    }
     pub fn ledger_out(&self) -> Option<&Path> {
       self.ledger_out.as_deref()
     }
@@ -946,12 +880,21 @@ mod runtime {
       Self::boot_with_env(config, logger, Some(&std::env::vars().collect())).await
     }
 
-    pub async fn boot_with_env(config: &WorkerConfig, logger: &Logger, explicit_env: Option<&BTreeMap<String, String>>) -> Result<Self, StartupError> {
-      Self::boot_with_env_and_trust_keys(config, logger, explicit_env, &[]).await
+    /// Boots a [`NativeRuntime`] with an optional base OS process environment map
+    /// (`base_process_env`) before `.env` layering. When `None`, reads `std::env::vars()`.
+    pub async fn boot_with_env(config: &WorkerConfig, logger: &Logger, base_process_env: Option<&BTreeMap<String, String>>) -> Result<Self, StartupError> {
+      Self::boot_with_env_and_trust_keys(config, logger, base_process_env, &[]).await
     }
 
+    /// Boots a [`NativeRuntime`] with additional ML-DSA-65 trust keys and an optional
+    /// base OS process environment map (`base_process_env`) representing the process
+    /// environment before `.env` layering.
+    ///
+    /// Pass `None` to read the real OS process environment (`std::env::vars()`).
+    /// Do not pass a pre-layered `.env` map here, or watch-mode `.env` edits and
+    /// deletions will be shadowed by `ProcessEnv` precedence.
     pub async fn boot_with_env_and_trust_keys(
-      config: &WorkerConfig, logger: &Logger, explicit_env: Option<&BTreeMap<String, String>>, extra_trust_keys: &[MlDsa65PublicKey],
+      config: &WorkerConfig, logger: &Logger, base_process_env: Option<&BTreeMap<String, String>>, extra_trust_keys: &[MlDsa65PublicKey],
     ) -> Result<Self, StartupError> {
       config.validate_plugins().map_err(StartupError::boot)?;
       let cwd = || std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -963,7 +906,7 @@ mod runtime {
         return Err(StartupError { kind: StartupErrorKind::MissingConfig { path } });
       }
       let cfg_dir = cfg_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(&base_dir);
-      let penv = explicit_env.cloned().unwrap_or_else(|| std::env::vars().collect());
+      let penv = base_process_env.cloned().unwrap_or_else(|| std::env::vars().collect());
       let cfg_str = cfg_path.to_string_lossy().into_owned();
       let env_map = Arc::new(load_cli_env_for_config_with_process_env(&cfg_str, &config.env, &penv).map_err(StartupError::boot)?.loaded.env.as_map().clone());
       let base_dir_canon = std::fs::canonicalize(&base_dir).unwrap_or_else(|_| base_dir.clone());
@@ -972,9 +915,8 @@ mod runtime {
       let fs_mount = fs.mount("file:", Arc::new(LocalFs::new())).map_err(StartupError::boot)?;
       ctx.provide(Arc::new(fs.clone())).map_err(StartupError::boot)?;
       ctx.provide_named("std:logger", Arc::new(logger.clone())).map_err(StartupError::boot)?;
-      if let Ok(fs_scope) = crate::wasm_bridges::WasmFsScope::new(fs.clone(), base_url.clone()) {
-        ctx.provide_named(cordis_package_wasm::SERVICE_FS, Arc::new(crate::wasm_bridges::fs_rpc_service(fs_scope))).map_err(StartupError::boot)?;
-      }
+      let fs_scope = crate::wasm_bridges::WasmFsScope::new(fs.clone(), base_url.clone()).map_err(StartupError::boot)?;
+      ctx.provide_named(cordis_package_wasm::SERVICE_FS, Arc::new(crate::wasm_bridges::fs_rpc_service(fs_scope))).map_err(StartupError::boot)?;
 
       let bridges = register_wasm_rpc_bridges(&ctx, logger, &config.env_allow, Some(Arc::clone(&env_map)), config.allow_loopback_http).map_err(StartupError::boot)?;
       let limits = WasmResourceLimits::from_profile(config.wasm_profile);
@@ -1019,7 +961,7 @@ mod runtime {
         #[cfg(feature = "http")]
         Some(bridges.http_bridge.clone()),
       );
-      let patches = build_cli_wasm_patches(config, &base_dir, cfg_dir)?;
+      let (patches, wasm_manifests) = build_cli_wasm_patches(config, &base_dir, cfg_dir)?;
       let ienv: HashMap<String, String> = env_map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
       let env_prefix = config.env.env_prefix.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned);
       let icfg = IncludeConfig {
@@ -1031,6 +973,7 @@ mod runtime {
         env: Some(Arc::new(ienv)),
         env_prefix,
         cli_overrides: config.config_overrides.clone(),
+        wasm_manifests,
         ..Default::default()
       };
       let include = Include::start_with_wasm_loader(ctx.clone(), fs.clone(), icfg, components, loader.clone()).await.map_err(StartupError::boot)?;
@@ -1192,10 +1135,15 @@ mod runtime {
     (handles, Some(task))
   }
 
-  pub async fn run_in_process_with_env(config: WorkerConfig, explicit_env: Option<&BTreeMap<String, String>>) -> Result<i32, StartupError> {
+  /// Runs a Cordis worker in-process until a shutdown signal is received.
+  ///
+  /// `base_process_env` represents the base OS process environment before `.env` layering.
+  /// Pass `None` to use the real OS process environment (`std::env::vars()`), allowing
+  /// watch-mode `.env` reloads to observe edits and deletions.
+  pub async fn run_in_process_with_env(config: WorkerConfig, base_process_env: Option<&BTreeMap<String, String>>) -> Result<i32, StartupError> {
     let mut signals = ShutdownSignals::new().map_err(StartupError::boot)?;
     let svc = build_logger(&config)?;
-    let rt = NativeRuntime::boot_with_env(&config, &svc.logger("cordis"), explicit_env).await?;
+    let rt = NativeRuntime::boot_with_env(&config, &svc.logger("cordis"), base_process_env).await?;
     let sig = signals.recv().await;
     rt.shutdown(Some(sig)).await;
     Ok(0)

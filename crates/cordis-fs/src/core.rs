@@ -480,7 +480,7 @@ pub mod write {
       Err(e) => Err(e),
     }
   }
-  pub(crate) async fn resolve_write_target(url: &Url, prefix: &str, prov: &dyn FsProvider, owns: &(impl Fn(&Url) -> bool + ?Sized), staged: bool) -> FsResult<(Url, Option<Stats>)> {
+  pub(crate) async fn resolve_write_target(url: &Url, prefix: &str, prov: &dyn FsProvider, owns: &(impl Fn(&Url) -> bool + ?Sized), staged: bool, exclusive: bool) -> FsResult<(Url, Option<Stats>)> {
     let chk = |d: &Url| {
       if staged && !is_hierarchical(d) { Err(FsError::not_supported(Some(url.clone()), format!("cannot stage beside {d}"))) } else { Ok(()) }
     };
@@ -492,6 +492,10 @@ pub mod write {
       return Ok((url.clone(), stat_opt(url, prov, false).await?));
     }
     let stats = stat_opt(url, prov, false).await?;
+    if exclusive && stats.is_some() {
+      chk(url)?;
+      return Ok((url.clone(), stats));
+    }
     let parents = is_hierarchical(url) && !prefix.is_empty() && url.as_str().len() > prefix.len() && url.as_str()[prefix.len()..].contains('/');
     if !parents && stats.as_ref().map(|s| s.entry_type) != Some(EntryType::Symlink) {
       chk(url)?;
@@ -1142,10 +1146,10 @@ pub mod intercept {
       let (_, root_seg, tail) = url_segments(url.as_str())?;
       let mut best: Option<&str> = None;
       Self::walk_trie(root, root_seg, tail, |prefix, perms| {
-        let prev = g;
         g |= perms;
-        if g.contains(req) && (best.is_none() || perms.intersects(req) || g != prev) {
+        if g.contains(req) {
           best = Some(prefix);
+          return true;
         }
         false
       });

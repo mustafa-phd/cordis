@@ -381,6 +381,10 @@ impl MemoryFs {
     self.quotas.max_file = n;
     self
   }
+  pub fn with_max_total_bytes(mut self, n: usize) -> Self {
+    self.quotas.max_total = n;
+    self
+  }
   pub fn with_max_entries(mut self, n: usize) -> Self {
     self.quotas.max_entries = n;
     self
@@ -926,19 +930,51 @@ impl FsProvider for MemoryFs {
         if loc.segs.is_empty() {
           return if recursive { Ok(()) } else { Err(exists(&url)) };
         }
-        let mut to_add = Vec::new();
-        for i in 1..=loc.segs.len() {
-          let p = &loc.segs[..i];
-          match st.roots.get(&loc.root).and_then(|t| t.get(p)) {
-            Some(n) if i == loc.segs.len() => {
-              return if recursive && n.is_dir() { Ok(()) } else { Err(exists(&url)) };
-            }
-            Some(n) if n.is_dir() => {}
-            Some(_) => return Err(not_dir(&url)),
-            None if i < loc.segs.len() && !recursive => return Err(nf(&url)),
-            None => to_add.push(p.to_vec()),
+        let (segs, to_add) = if !recursive {
+          let segs = st.resolve_segs(&loc, Mode::NoFollowMiss, self.quotas)?;
+          if st.get(&loc.root, &segs).is_some() {
+            return Err(exists(&url));
           }
-        }
+          (segs.clone(), vec![segs])
+        } else {
+          let mut cur = Vec::new();
+          let mut to_add = Vec::new();
+          for (idx, seg) in loc.segs.iter().enumerate() {
+            let is_last = idx + 1 == loc.segs.len();
+            cur.push(seg.clone());
+            if cur.len() > self.quotas.max_depth {
+              return Err(FsError::invalid_path(Some(url.clone()), "path too deep"));
+            }
+            if !to_add.is_empty() {
+              to_add.push(cur.clone());
+              continue;
+            }
+            match st.get(&loc.root, &cur) {
+              Some(n) if n.link_target().is_some() => {
+                let prefix_loc = Loc { root: loc.root.clone(), segs: cur, trail: false, url: url.clone() };
+                match st.resolve_segs(&prefix_loc, Mode::Follow, self.quotas) {
+                  Ok(resolved) => match st.get(&loc.root, &resolved) {
+                    Some(target) if target.is_dir() => {
+                      if is_last {
+                        return Ok(());
+                      }
+                      cur = resolved;
+                    }
+                    Some(_) => return Err(if is_last { exists(&url) } else { not_dir(&url) }),
+                    None => return Err(exists(&url)),
+                  },
+                  Err(e) if e.code == FsErrorCode::NotFound => return Err(exists(&url)),
+                  Err(e) => return Err(e),
+                }
+              }
+              Some(n) if is_last => return if n.is_dir() { Ok(()) } else { Err(exists(&url)) },
+              Some(n) if n.is_dir() => {}
+              Some(_) => return Err(not_dir(&url)),
+              None => to_add.push(cur.clone()),
+            }
+          }
+          (cur, to_add)
+        };
         check_quotas(&st, self.quotas, 0, to_add.len() as isize, None, &url)?;
         let (ed, first_par) = (to_add.len() as isize, to_add.first().map(|p| p[..p.len() - 1].to_vec()));
         let tree = st.root_mut(&loc.root, now);
@@ -951,7 +987,7 @@ impl FsProvider for MemoryFs {
           tree.insert(p, Node::dir(now));
         }
         apply_delta(&mut st, &self.budget, 0, ed);
-        notify(&mut st, &loc.root, &loc.segs, &url, WatchEventKind::CreateDir)
+        notify(&mut st, &loc.root, &segs, &url, WatchEventKind::CreateDir)
       };
       emit(notes);
       Ok(())

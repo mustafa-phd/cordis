@@ -280,3 +280,246 @@ async fn reentrant_named_replacement_and_drop_callback_scheduling_do_not_deadloc
 
   root.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn overrunning_interval_does_not_starve_current_thread_dispose() {
+  let root = Context::new();
+  let timer = TimerService::for_context(&root);
+
+  let hits = Arc::new(AtomicUsize::new(0));
+  let ticked = Arc::new(tokio::sync::Notify::new());
+  let (h_ref, t_ref) = (Arc::clone(&hits), Arc::clone(&ticked));
+
+  let handle = timer.interval_cb(Duration::from_millis(1), move || {
+    std::thread::sleep(Duration::from_millis(2));
+    if h_ref.fetch_add(1, Ordering::SeqCst) == 1 {
+      t_ref.notify_one();
+    }
+  });
+
+  tokio::time::timeout(Duration::from_secs(2), ticked.notified()).await.expect("overrunning interval must yield to current_thread tasks");
+  handle.dispose();
+  let after_dispose = hits.load(Ordering::SeqCst);
+  assert!(after_dispose >= 2);
+
+  tokio::time::sleep(Duration::from_millis(15)).await;
+  assert_eq!(hits.load(Ordering::SeqCst), after_dispose);
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[test]
+fn schedule_panic_outside_tokio_runtime_does_not_wedge_driver() {
+  let root = Context::new();
+  let timer = TimerService::for_context(&root);
+
+  let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let _ = timer.timeout_cb(Duration::from_millis(10), || {});
+  }));
+  assert!(panic_result.is_err(), "scheduling outside a Tokio runtime should panic");
+
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+  rt.block_on(async {
+    let fired = Arc::new(AtomicUsize::new(0));
+    let done = Arc::new(tokio::sync::Notify::new());
+    let (f_ref, d_ref) = (Arc::clone(&fired), Arc::clone(&done));
+
+    let _h = timer.timeout_cb(Duration::from_millis(5), move || {
+      f_ref.fetch_add(1, Ordering::SeqCst);
+      d_ref.notify_one();
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), done.notified()).await.expect("subsequent timer inside Tokio runtime must still fire");
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+
+    root.fiber().dispose().await.unwrap();
+  });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn slow_callback_in_scope_a_does_not_delay_timers_in_scope_b() {
+  use std::sync::atomic::AtomicBool;
+  use std::sync::mpsc;
+  use tokio::sync::{Notify, oneshot};
+
+  let (provider, caller_a, caller_b, _base, scoped_a, scoped_b) = scoped_pair();
+
+  let (a_entered_tx, a_entered_rx) = oneshot::channel::<()>();
+  let (a_release_tx, a_release_rx) = mpsc::sync_channel::<()>(1);
+  let a_done = Arc::new(AtomicBool::new(false));
+  let a_finished = Arc::new(Notify::new());
+  let (ad, af) = (Arc::clone(&a_done), Arc::clone(&a_finished));
+
+  let _a = scoped_a.timeout_cb(Duration::from_millis(1), move || {
+    let _ = a_entered_tx.send(());
+    let _ = a_release_rx.recv();
+    ad.store(true, Ordering::SeqCst);
+    af.notify_one();
+  });
+
+  tokio::time::timeout(Duration::from_secs(5), a_entered_rx).await.expect("scope A callback must enter").unwrap();
+
+  let b_hits = Arc::new(AtomicUsize::new(0));
+  let b_done = Arc::new(Notify::new());
+  for _ in 0..3 {
+    let (bh, bd) = (Arc::clone(&b_hits), Arc::clone(&b_done));
+    let _b = scoped_b.timeout_cb(Duration::from_millis(1), move || {
+      if bh.fetch_add(1, Ordering::SeqCst) + 1 == 3 {
+        bd.notify_one();
+      }
+    });
+  }
+
+  tokio::time::timeout(Duration::from_secs(2), b_done.notified()).await.expect("scope B timers must not be delayed by blocked scope A callback");
+  assert_eq!(b_hits.load(Ordering::SeqCst), 3);
+  assert!(!a_done.load(Ordering::SeqCst), "scope A callback must still be blocked while scope B completes");
+
+  a_release_tx.send(()).unwrap();
+  tokio::time::timeout(Duration::from_secs(2), a_finished.notified()).await.expect("scope A callback must finish once released");
+  assert!(a_done.load(Ordering::SeqCst));
+
+  caller_a.fiber().dispose().await.unwrap();
+  caller_b.fiber().dispose().await.unwrap();
+  provider.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dispose_scope_waits_for_all_concurrent_in_flight_callbacks_of_its_scope() {
+  use std::sync::Mutex;
+  use std::sync::atomic::AtomicBool;
+  use std::sync::mpsc;
+  use tokio::sync::{Notify, oneshot};
+
+  let (provider, caller_a, caller_b, _base, scoped_a, scoped_b) = scoped_pair();
+
+  let (entered1_tx, entered1_rx) = oneshot::channel::<()>();
+  let (release1_tx, release1_rx) = mpsc::sync_channel::<()>(1);
+  let done1 = Arc::new(AtomicBool::new(false));
+  let finished1 = Arc::new(Notify::new());
+  let (d1, f1) = (Arc::clone(&done1), Arc::clone(&finished1));
+
+  let _h1 = scoped_a.timeout_cb(Duration::from_millis(1), move || {
+    let _ = entered1_tx.send(());
+    let _ = release1_rx.recv();
+    d1.store(true, Ordering::SeqCst);
+    f1.notify_one();
+  });
+  tokio::time::timeout(Duration::from_secs(5), entered1_rx).await.expect("first scope A callback must start").unwrap();
+
+  let (entered2_tx, entered2_rx) = oneshot::channel::<()>();
+  let (release2_tx, release2_rx) = mpsc::sync_channel::<()>(1);
+  let entered2_tx = Mutex::new(Some(entered2_tx));
+  let release2_rx = Mutex::new(Some(release2_rx));
+  let cb2_ticks = Arc::new(AtomicUsize::new(0));
+  let done2 = Arc::new(AtomicBool::new(false));
+  let (t2, d2) = (Arc::clone(&cb2_ticks), Arc::clone(&done2));
+
+  let _h2 = scoped_a.interval_cb(Duration::from_millis(1), move || {
+    if t2.fetch_add(1, Ordering::SeqCst) == 0 {
+      if let Some(tx) = entered2_tx.lock().unwrap().take() {
+        let _ = tx.send(());
+      }
+      if let Some(rx) = release2_rx.lock().unwrap().take() {
+        let _ = rx.recv();
+      }
+    }
+    d2.store(true, Ordering::SeqCst);
+  });
+  tokio::time::timeout(Duration::from_secs(5), entered2_rx).await.expect("second scope A callback must start").unwrap();
+
+  let dispose_done = Arc::new(AtomicBool::new(false));
+  let (dd, ca) = (Arc::clone(&dispose_done), caller_a.clone());
+  let dispose_handle = tokio::spawn(async move {
+    ca.fiber().dispose().await.unwrap();
+    dd.store(true, Ordering::SeqCst);
+  });
+
+  while !scoped_a.is_disposed() {
+    tokio::task::yield_now().await;
+  }
+  yield_rounds(8).await;
+  assert!(!dispose_done.load(Ordering::SeqCst), "dispose_scope must wait while both callbacks are in-flight");
+
+  // Releasing only the first callback must keep dispose_scope pending until the second finishes too.
+  release1_tx.send(()).unwrap();
+  tokio::time::timeout(Duration::from_secs(2), finished1.notified()).await.expect("first callback must finish");
+  yield_rounds(8).await;
+  assert!(done1.load(Ordering::SeqCst));
+  assert!(!done2.load(Ordering::SeqCst));
+  assert!(!dispose_done.load(Ordering::SeqCst), "dispose_scope must still wait for the second in-flight callback");
+  assert!(!dispose_handle.is_finished());
+
+  // Unrelated scope B continues firing normally while scope A is draining disposal.
+  let b_done = Arc::new(Notify::new());
+  let bd = Arc::clone(&b_done);
+  let _hb = scoped_b.timeout_cb(Duration::from_millis(1), move || {
+    bd.notify_one();
+  });
+  tokio::time::timeout(Duration::from_secs(2), b_done.notified()).await.expect("scope B must keep firing while scope A drains");
+
+  // Releasing the second callback allows dispose_scope to complete.
+  release2_tx.send(()).unwrap();
+  tokio::time::timeout(Duration::from_secs(5), dispose_handle).await.expect("dispose_scope must complete once all in-flight callbacks finish").unwrap();
+  assert!(done2.load(Ordering::SeqCst));
+  assert!(dispose_done.load(Ordering::SeqCst));
+  assert_eq!(cb2_ticks.load(Ordering::SeqCst), 1);
+
+  caller_b.fiber().dispose().await.unwrap();
+  provider.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn panicking_callbacks_release_in_flight_counts_without_wedging_disposal_or_timers() {
+  use tokio::sync::Notify;
+
+  struct PanicOnDrop;
+  impl Drop for PanicOnDrop {
+    fn drop(&mut self) {
+      panic!("intentional drop panic");
+    }
+  }
+
+  let (provider, caller_a, caller_b, _base, scoped_a, scoped_b) = scoped_pair();
+
+  let panics_entered = Arc::new(AtomicUsize::new(0));
+  let (p1, p2, p3) = (Arc::clone(&panics_entered), Arc::clone(&panics_entered), Arc::clone(&panics_entered));
+
+  let _p_anon = scoped_a.timeout_cb(Duration::from_millis(1), move || {
+    p1.fetch_add(1, Ordering::SeqCst);
+    panic!("intentional anonymous timeout panic");
+  });
+  let _p_named = scoped_a
+    .named_timeout_cb("panic-once", Duration::from_millis(1), ConflictPolicy::Reject, move || {
+      p2.fetch_add(1, Ordering::SeqCst);
+      panic!("intentional named timeout panic");
+    })
+    .unwrap();
+  let panic_drop = PanicOnDrop;
+  let _p_repeat = scoped_a
+    .named_interval_cb("panic-repeat", Duration::from_millis(1), ConflictPolicy::Reject, move || {
+      let _keep = &panic_drop;
+      p3.fetch_add(1, Ordering::SeqCst);
+      panic!("intentional named interval panic");
+    })
+    .unwrap();
+
+  let a_after = Arc::new(Notify::new());
+  let aa = Arc::clone(&a_after);
+  let _ok_a = scoped_a.timeout_cb(Duration::from_millis(10), move || {
+    aa.notify_one();
+  });
+  tokio::time::timeout(Duration::from_secs(2), a_after.notified()).await.expect("subsequent timer in scope A must still fire after panics");
+  assert_eq!(panics_entered.load(Ordering::SeqCst), 3, "all three panicking callbacks must have executed");
+
+  tokio::time::timeout(Duration::from_secs(2), caller_a.fiber().dispose()).await.expect("disposing scope A must not wedge after panicking callbacks").unwrap();
+
+  let b_after = Arc::new(Notify::new());
+  let ba = Arc::clone(&b_after);
+  let _ok_b = scoped_b.timeout_cb(Duration::from_millis(1), move || {
+    ba.notify_one();
+  });
+  tokio::time::timeout(Duration::from_secs(2), b_after.notified()).await.expect("scope B timers must keep firing after scope A panics and disposal");
+
+  caller_b.fiber().dispose().await.unwrap();
+  provider.fiber().dispose().await.unwrap();
+}

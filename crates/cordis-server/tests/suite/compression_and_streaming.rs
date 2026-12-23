@@ -1,23 +1,51 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+#[cfg(feature = "tls")]
+use std::sync::atomic::AtomicUsize;
+#[cfg(any(feature = "compression", feature = "tls"))]
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+#[cfg(feature = "compression")]
+use std::time::Instant;
 
 use bytes::Bytes;
 use cordis_core::Context;
+#[cfg(feature = "tls")]
 use cordis_http::{HttpTlsConfig, build_rustls_client_config};
+#[cfg(feature = "compression")]
+use cordis_server::CompressionEncoding;
+#[cfg(any(feature = "compression", feature = "tls"))]
+use cordis_server::HttpResponseData;
+#[cfg(feature = "tls")]
+use cordis_server::ServerTlsConfig;
+#[cfg(feature = "compression")]
 use cordis_server::compression::{BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD, compress_bytes_async, compress_stream};
 use cordis_server::http::{format_http_date, is_fresh};
-use cordis_server::sse::{SSE_CONTENT_TYPE, SseEvent, SseKeepAlive};
-use cordis_server::{BodyLimit, CompressionConfig, CompressionEncoding, ErrorFormat, Headers, HttpResponseData, RouteOptions, Server, ServerConfig, ServerError, ServerTlsConfig};
-use futures_util::{Stream, StreamExt, future::join_all, stream};
+#[cfg(feature = "tls")]
+use cordis_server::sse::SSE_CONTENT_TYPE;
+use cordis_server::sse::{SseEvent, SseKeepAlive};
+use cordis_server::{BodyLimit, BoxNativeByteStream, CompressionConfig, ErrorFormat, FinalizedBody, Headers, NativeBytes, Request, RouteOptions, Server, ServerConfig, ServerError};
+#[cfg(feature = "compression")]
+use futures_util::Stream;
+#[cfg(feature = "tls")]
+use futures_util::future::join_all;
+use futures_util::{StreamExt, stream};
+#[cfg(feature = "tls")]
 use ntex::SharedCfg;
+#[cfg(feature = "tls")]
 use ntex::client::Client;
+#[cfg(feature = "tls")]
 use ntex::http::{Method, Version};
+#[cfg(feature = "tls")]
 use ntex::tls::rustls::TlsConnector;
+#[cfg(feature = "tls")]
 use rcgen::{CertifiedKey, generate_simple_self_signed};
-use tokio::sync::{Barrier, Notify, mpsc};
+#[cfg(feature = "tls")]
+use tokio::sync::Barrier;
+use tokio::sync::{Notify, mpsc};
 
-use crate::common::{TestRequest, decompress_all, send, start_server};
+#[cfg(feature = "compression")]
+use crate::common::decompress_all;
+use crate::common::{TestRequest, send, start_server};
 
 #[tokio::test]
 async fn compression_sse_etag_security_headers_and_error_formats() {
@@ -70,9 +98,12 @@ async fn compression_sse_etag_security_headers_and_error_formats() {
   // Dynamic gzip compression + ETag weakening + Vary + security headers + request id
   let gz = send(&server, TestRequest::get("/compress").header("accept-encoding", "gzip")).await;
   assert_eq!(gz.status, 200);
-  assert_eq!(gz.headers().get("content-encoding").as_deref(), Some("gzip"));
-  assert_eq!(gz.headers().get("etag").as_deref(), Some("W/\"abc\""));
-  assert!(gz.headers().get("vary").unwrap_or_default().contains("Accept-Encoding"));
+  #[cfg(feature = "compression")]
+  {
+    assert_eq!(gz.headers().get("content-encoding").as_deref(), Some("gzip"));
+    assert_eq!(gz.headers().get("etag").as_deref(), Some("W/\"abc\""));
+    assert!(gz.headers().get("vary").unwrap_or_default().contains("Accept-Encoding"));
+  }
   assert_eq!(gz.headers().get("x-content-type-options").as_deref(), Some("nosniff"));
   assert!(gz.headers().has("x-request-id"));
 
@@ -83,12 +114,13 @@ async fn compression_sse_etag_security_headers_and_error_formats() {
   assert_eq!(String::from_utf8_lossy(&sse.body), "event: ping\nid: 1\ndata: line1\ndata: line2\n\n");
   assert!(SseEvent::new().event("bad\nname").is_err());
 
-  // Panic isolation + RFC 9457 ProblemDetails
+  // Panic isolation + RFC 9457 ProblemDetails (must not leak raw panic payload)
   let pan = send(&server, TestRequest::get("/panic")).await;
   assert_eq!(pan.status, 500);
   assert_eq!(pan.headers().get("content-type").as_deref(), Some("application/problem+json"));
   let pan_body = String::from_utf8_lossy(&pan.body);
-  assert!(pan_body.contains("panicked") && pan_body.contains("boom"));
+  assert!(pan_body.contains("Internal Server Error") && pan_body.contains("INTERNAL_ERROR"), "unexpected 500 body: {pan_body}");
+  assert!(!pan_body.contains("boom"), "raw panic payload leaked into 500 response: {pan_body}");
 
   // Conditional freshness helper
   let mut hdrs = Headers::new();
@@ -331,6 +363,7 @@ async fn sse_data_splits_all_line_endings_and_blocks_cr_injection() {
   ctx.fiber().dispose().await.unwrap();
 }
 
+#[cfg(feature = "compression")]
 #[tokio::test]
 async fn buffered_compression_large_and_small_headers_and_roundtrip() {
   assert_eq!(BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD, 16 * 1024);
@@ -421,6 +454,7 @@ async fn buffered_compression_large_and_small_headers_and_roundtrip() {
   ctx.fiber().dispose().await.unwrap();
 }
 
+#[cfg(feature = "compression")]
 #[tokio::test]
 async fn single_worker_ping_responsive_during_concurrent_large_buffered_compression() {
   let ctx = Context::new();
@@ -485,6 +519,7 @@ async fn single_worker_ping_responsive_during_concurrent_large_buffered_compress
   ctx.fiber().dispose().await.unwrap();
 }
 
+#[cfg(feature = "compression")]
 #[tokio::test]
 async fn streaming_compression_roundtrip_errors_drop_and_sync_fallback() {
   let small_chunks: Vec<Bytes> = (0..12).map(|i| Bytes::from(format!("chunk-{i:02}-{}", "a".repeat(4086)))).collect();
@@ -589,6 +624,7 @@ async fn streaming_compression_roundtrip_errors_drop_and_sync_fallback() {
   assert_eq!(decompress_all(CompressionEncoding::Gzip, &sync_out), expected_sync);
 }
 
+#[cfg(feature = "compression")]
 #[test]
 fn single_thread_runtime_timer_avoids_stalls_during_4kib_streaming_compression() {
   use std::pin::Pin;
@@ -659,6 +695,7 @@ fn single_thread_runtime_timer_avoids_stalls_during_4kib_streaming_compression()
   });
 }
 
+#[cfg(feature = "compression")]
 #[test]
 fn concurrent_compressed_streams_do_not_stall_small_blocking_pool() {
   let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(2).enable_all().build().unwrap();
@@ -722,6 +759,7 @@ fn concurrent_compressed_streams_do_not_stall_small_blocking_pool() {
   });
 }
 
+#[cfg(feature = "compression")]
 #[tokio::test]
 async fn streaming_compression_multichunk_roundtrip_and_cancellation() {
   let chunks: Vec<Bytes> = (0..32)
@@ -810,20 +848,252 @@ async fn streaming_compression_multichunk_roundtrip_and_cancellation() {
   ctx.fiber().dispose().await.unwrap();
 }
 
+#[cfg(feature = "compression")]
+#[tokio::test]
+async fn streaming_compression_inline_small_and_offload_large_parity_and_errors() {
+  let small_chunks: Vec<Bytes> = (0..6).map(|i| Bytes::from(format!("small-{i:02}-{}", "s".repeat(503)))).collect();
+  assert!(small_chunks.iter().all(|c| c.len() == 512 && c.len() < BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD));
+  let small_expected: Vec<u8> = small_chunks.iter().flat_map(|c| c.iter().copied()).collect();
+
+  let large_chunks = vec![Bytes::from(vec![b'a'; 24 * 1024]), Bytes::from(vec![b'b'; 96 * 1024]), Bytes::from_static(b"tail-after-shrink")];
+  let large_expected: Vec<u8> = large_chunks.iter().flat_map(|c| c.iter().copied()).collect();
+
+  for enc in [CompressionEncoding::Gzip, CompressionEncoding::Deflate, CompressionEncoding::Br] {
+    // Small yielding async stream (inline path < 16 KiB) with empty chunk and empty final EOF trailer flush.
+    let (tx, mut rx) = mpsc::channel::<Result<Bytes, ServerError>>(1);
+    let producer = tokio::spawn({
+      let chunks = small_chunks.clone();
+      async move {
+        for (idx, c) in chunks.into_iter().enumerate() {
+          if idx == 2 {
+            tx.send(Ok(Bytes::new())).await.unwrap();
+            tokio::task::yield_now().await;
+          }
+          tx.send(Ok(c)).await.unwrap();
+          tokio::task::yield_now().await;
+        }
+        tokio::task::yield_now().await;
+      }
+    });
+    let mut s = compress_stream(enc, Box::pin(stream::poll_fn(move |cx| rx.poll_recv(cx))));
+    let mut out = Vec::new();
+    while let Some(item) = s.next().await {
+      out.extend_from_slice(&item.unwrap());
+    }
+    producer.await.unwrap();
+    assert_eq!(decompress_all(enc, &out), small_expected, "inline yielding stream mismatch for {enc:?}");
+
+    // Large chunks (> 16 KiB and > 64 KiB scratch shrink threshold) followed by a small tail chunk.
+    let (tx, mut rx) = mpsc::channel::<Result<Bytes, ServerError>>(1);
+    let producer = tokio::spawn({
+      let chunks = large_chunks.clone();
+      async move {
+        for c in chunks {
+          tx.send(Ok(c)).await.unwrap();
+          tokio::task::yield_now().await;
+        }
+      }
+    });
+    let mut s = compress_stream(enc, Box::pin(stream::poll_fn(move |cx| rx.poll_recv(cx))));
+    let mut out = Vec::new();
+    while let Some(item) = s.next().await {
+      out.extend_from_slice(&item.unwrap());
+    }
+    producer.await.unwrap();
+    assert_eq!(decompress_all(enc, &out), large_expected, "offloaded large stream mismatch for {enc:?}");
+
+    // Error propagation on both inline (< 16 KiB) and offloaded (>= 16 KiB) paths terminates immediately.
+    for (label, prefix_len) in [("inline-err", 512usize), ("offload-err", 24 * 1024)] {
+      let (tx, mut rx) = mpsc::channel::<Result<Bytes, ServerError>>(1);
+      let msg = format!("{label}-{enc:?}");
+      let err_msg = msg.clone();
+      let producer = tokio::spawn(async move {
+        let _ = tx.send(Ok(Bytes::from(vec![b'z'; prefix_len]))).await;
+        tokio::task::yield_now().await;
+        let _ = tx.send(Err(ServerError::internal(err_msg))).await;
+      });
+      let mut s = compress_stream(enc, Box::pin(stream::poll_fn(move |cx| rx.poll_recv(cx))));
+      let mut saw_err = false;
+      while let Some(item) = s.next().await {
+        if let Err(e) = item {
+          assert!(e.to_string().contains(&msg), "unexpected error: {e}");
+          saw_err = true;
+          break;
+        }
+      }
+      assert!(saw_err, "expected {label} for {enc:?}");
+      assert!(s.next().await.is_none(), "stream must terminate immediately after error for {label} ({enc:?})");
+      producer.await.unwrap();
+    }
+  }
+}
+
+#[tokio::test]
+async fn native_bytes_and_native_stream_over_loopback_and_inject() {
+  let ctx = Context::new();
+  let cfg = ServerConfig { compression: CompressionConfig { enabled: true, threshold: 32, ..CompressionConfig::default() }, ..ServerConfig::default() };
+  let server = start_server(&ctx, cfg).await;
+
+  let compressible = "native-zero-copy-payload-".repeat(8);
+  let compressible_route = compressible.clone();
+  server
+    .get(
+      &ctx,
+      "/native-bytes",
+      Arc::new(move |_, res, _| {
+        let payload = compressible_route.clone();
+        Box::pin(async move {
+          res.set_header("content-type", "text/plain; charset=utf-8").native_bytes(NativeBytes::from(payload));
+          Ok(None)
+        })
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+
+  server
+    .get(
+      &ctx,
+      "/native-empty",
+      Arc::new(|_, res, _| {
+        Box::pin(async move {
+          res.native_bytes(NativeBytes::new());
+          Ok(None)
+        })
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+
+  server
+    .get(
+      &ctx,
+      "/native-stream",
+      Arc::new(|_, res, _| {
+        Box::pin(async move {
+          let s: BoxNativeByteStream = Box::pin(stream::iter([Ok(NativeBytes::from_static(b"native-chunk-1-")), Ok(NativeBytes::new()), Ok(NativeBytes::from_static(b"native-chunk-2"))]));
+          res.set_header("content-type", "text/plain; charset=utf-8").native_stream(s);
+          Ok(None)
+        })
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+
+  server
+    .get(
+      &ctx,
+      "/bytes-stream-empty",
+      Arc::new(|_, res, _| {
+        Box::pin(async move {
+          res.set_header("content-type", "text/plain; charset=utf-8").stream(Box::pin(stream::iter([Ok(Bytes::new()), Ok(Bytes::from_static(b"bytes-stream-ok")), Ok(Bytes::new())])));
+          Ok(None)
+        })
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+
+  server
+    .get(
+      &ctx,
+      "/redirect-empty",
+      Arc::new(|_, res, _| {
+        Box::pin(async move {
+          res.redirect_with_status(302, "/native-bytes")?;
+          Ok(None)
+        })
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+
+  // Loopback HTTP verification
+  let nb = send(&server, TestRequest::get("/native-bytes")).await;
+  assert_eq!(nb.status, 200);
+  assert_eq!(nb.text(), compressible);
+
+  #[cfg(feature = "compression")]
+  {
+    let nb_gz = send(&server, TestRequest::get("/native-bytes").header("accept-encoding", "gzip")).await;
+    assert_eq!(nb_gz.status, 200);
+    assert_eq!(nb_gz.headers().get("content-encoding").as_deref(), Some("gzip"));
+    assert_eq!(decompress_all(CompressionEncoding::Gzip, &nb_gz.body), compressible.as_bytes());
+  }
+
+  let empty = send(&server, TestRequest::get("/native-empty")).await;
+  assert_eq!(empty.status, 200);
+  assert!(empty.body.is_empty());
+
+  let ns = send(&server, TestRequest::get("/native-stream")).await;
+  assert_eq!(ns.status, 200);
+  assert_eq!(ns.text(), "native-chunk-1-native-chunk-2");
+
+  #[cfg(feature = "compression")]
+  {
+    let ns_br = send(&server, TestRequest::get("/native-stream").header("accept-encoding", "br")).await;
+    assert_eq!(ns_br.status, 200);
+    assert_eq!(ns_br.headers().get("content-encoding").as_deref(), Some("br"));
+    assert_eq!(decompress_all(CompressionEncoding::Br, &ns_br.body), b"native-chunk-1-native-chunk-2");
+  }
+
+  let bs = send(&server, TestRequest::get("/bytes-stream-empty")).await;
+  assert_eq!(bs.status, 200);
+  assert_eq!(bs.text(), "bytes-stream-ok");
+
+  let redir = send(&server, TestRequest::get("/redirect-empty")).await;
+  assert_eq!(redir.status, 302);
+  assert_eq!(redir.headers().get("location").as_deref(), Some("/native-bytes"));
+  assert!(redir.body.is_empty());
+
+  // inject() verification
+  let inj_nb = server.inject(Request::new("GET", "/native-bytes", Headers::new(), None, BodyLimit::default())).await;
+  assert_eq!(inj_nb.status, 200);
+  match inj_nb.body {
+    FinalizedBody::Bytes(b) => assert_eq!(&b[..], compressible.as_bytes()),
+    _ => panic!("expected FinalizedBody::Bytes from inject() for native_bytes"),
+  }
+
+  let inj_empty = server.inject(Request::new("GET", "/native-empty", Headers::new(), None, BodyLimit::default())).await;
+  assert_eq!(inj_empty.status, 200);
+  assert!(matches!(inj_empty.body, FinalizedBody::Empty));
+
+  let inj_ns = server.inject(Request::new("GET", "/native-stream", Headers::new(), None, BodyLimit::default())).await;
+  assert_eq!(inj_ns.status, 200);
+  let FinalizedBody::Stream { stream, .. } = inj_ns.body else {
+    panic!("expected FinalizedBody::Stream from inject() for native_stream");
+  };
+  let mut s = stream.into_inner().unwrap();
+  let mut collected = Vec::new();
+  while let Some(chunk) = s.next().await {
+    collected.extend_from_slice(&chunk.unwrap());
+  }
+  assert_eq!(collected, b"native-chunk-1-native-chunk-2");
+
+  let inj_redir = server.inject(Request::new("GET", "/redirect-empty", Headers::new(), None, BodyLimit::default())).await;
+  assert_eq!(inj_redir.status, 302);
+  assert!(matches!(inj_redir.body, FinalizedBody::Empty));
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // HTTP/2 streaming, multiplexing, SSE, and cancellation
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "tls")]
 struct SelfSignedMaterial {
   cert_pem: Vec<u8>,
   key_pem: Vec<u8>,
 }
 
+#[cfg(feature = "tls")]
 fn generate_localhost_cert() -> SelfSignedMaterial {
   let CertifiedKey { cert, signing_key } = generate_simple_self_signed(vec!["localhost".to_owned(), "127.0.0.1".to_owned()]).expect("generate self-signed cert");
   SelfSignedMaterial { cert_pem: cert.pem().into_bytes(), key_pem: signing_key.serialize_pem().into_bytes() }
 }
 
+#[cfg(feature = "tls")]
 async fn run_h2_client<F, Fut, T>(cert_pem: Vec<u8>, f: F) -> T
 where
   F: FnOnce(Client) -> Fut + Send + 'static,
@@ -844,6 +1114,7 @@ where
   .expect("h2 client task panicked")
 }
 
+#[cfg(feature = "tls")]
 #[tokio::test]
 async fn h2_streamed_post_and_put_without_content_length_deliver_all_chunks() {
   let mat = generate_localhost_cert();
@@ -916,6 +1187,7 @@ async fn h2_streamed_post_and_put_without_content_length_deliver_all_chunks() {
   ctx.fiber().dispose().await.unwrap();
 }
 
+#[cfg(feature = "tls")]
 #[tokio::test]
 async fn h2_streamed_body_exceeding_body_limit_returns_413_incrementally() {
   let mat = generate_localhost_cert();
@@ -966,6 +1238,7 @@ async fn h2_streamed_body_exceeding_body_limit_returns_413_incrementally() {
   ctx.fiber().dispose().await.unwrap();
 }
 
+#[cfg(feature = "tls")]
 #[tokio::test]
 async fn h2_bodyless_get_with_end_stream_succeeds_cleanly() {
   let mat = generate_localhost_cert();
@@ -1005,6 +1278,7 @@ async fn h2_bodyless_get_with_end_stream_succeeds_cleanly() {
   ctx.fiber().dispose().await.unwrap();
 }
 
+#[cfg(feature = "tls")]
 #[tokio::test]
 async fn h2_concurrent_multiplexed_streams_over_single_connection() {
   const STREAM_COUNT: usize = 6;
@@ -1078,6 +1352,7 @@ async fn h2_concurrent_multiplexed_streams_over_single_connection() {
   ctx.fiber().dispose().await.unwrap();
 }
 
+#[cfg(feature = "tls")]
 #[tokio::test]
 async fn h2_sse_streaming_delivers_incremental_events() {
   let mat = generate_localhost_cert();
@@ -1144,11 +1419,13 @@ async fn h2_sse_streaming_delivers_incremental_events() {
   ctx.fiber().dispose().await.unwrap();
 }
 
+#[cfg(feature = "tls")]
 struct StreamDropGuard {
   dropped: Arc<AtomicBool>,
   notify: Arc<Notify>,
 }
 
+#[cfg(feature = "tls")]
 impl Drop for StreamDropGuard {
   fn drop(&mut self) {
     self.dropped.store(true, Ordering::Release);
@@ -1156,6 +1433,7 @@ impl Drop for StreamDropGuard {
   }
 }
 
+#[cfg(feature = "tls")]
 #[tokio::test]
 async fn h2_rst_stream_cancellation_cleans_up_without_breaking_siblings() {
   let mat = generate_localhost_cert();

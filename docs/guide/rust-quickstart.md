@@ -127,6 +127,7 @@ cargo run --manifest-path examples/wasmtime-plugin/Cargo.toml
 Expected output:
 
 ```text
+Resource profile: standard
 Plugin local reply: PluginResponse { greeting: "Welcome, Cordis!", count: 42, plugin: "cordis-example-wasm-plugin" }
 Plugin host RPC reply: PluginResponse { greeting: "Hello from Wasmtime host, Wasmtime!", count: 10, plugin: "host-greeter-rpc" }
 Plugin fiber disposed and Wasmtime store dropped cleanly.
@@ -146,7 +147,7 @@ cargo clippy --manifest-path examples/wasmtime-plugin/Cargo.toml --all-targets -
 ```rust
 use std::path::Path;
 use std::sync::Arc;
-use cordis_core::integrity::MlDsa65Keypair;
+use cordis_integrity::MlDsa65Keypair;
 use cordis_core::{Context, FiberOptions, Inject};
 use cordis_package_wasm::{
     WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmRpcService, WasmSignatureEnvelope,
@@ -175,7 +176,7 @@ std::fs::write(
 )?;
 
 let loader = WasmPluginLoader::with_defaults()?.with_trusted_key(keypair.public_key().clone());
-let compiled = loader.compile_file(wasm_path)?;
+let compiled = loader.compile_file_async(wasm_path).await?;
 let observer = WasmPluginObserver::new();
 let component = loader.into_component_with_observer(
     compiled,

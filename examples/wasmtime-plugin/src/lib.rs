@@ -94,7 +94,7 @@ pub fn resolve_compiled_plugin_wasm() -> Result<PathBuf, Box<dyn std::error::Err
   let target_dir = resolve_guest_target_dir(&guest_dir, cargo_target_dir.as_deref());
   let wasm_path = target_dir.join("wasm32-wasip2").join("debug").join("cordis_example_wasm_plugin.wasm");
 
-  let status = Command::new("cargo").arg("build").arg("--locked").arg("--manifest-path").arg(&guest_manifest).arg("--target").arg("wasm32-wasip2").arg("--target-dir").arg(&target_dir).status()?;
+  let status = Command::new("cargo").arg("build").arg("--manifest-path").arg(&guest_manifest).arg("--target").arg("wasm32-wasip2").arg("--target-dir").arg(&target_dir).status()?;
   if !status.success() {
     return Err(format!("failed to compile examples/wasm-plugin for wasm32-wasip2 (exit status: {status})").into());
   }

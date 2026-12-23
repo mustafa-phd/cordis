@@ -672,6 +672,9 @@ async fn static_files_localfs_toctou_symlink_swap_never_leaks_outside_file() {
   let root_swap = root.clone();
   let outside_swap = outside.clone();
 
+  let safe_src = root.join(".safe-src");
+  std::fs::write(&safe_src, b"INSIDE_SAFE_PAYLOAD").unwrap();
+
   // Background OS thread rapidly atomically swaps `root/swap.txt` between a
   // regular file inside `root` and a symlink pointing outside `root`.
   let swapper = std::thread::spawn(move || {
@@ -679,49 +682,58 @@ async fn static_files_localfs_toctou_symlink_swap_never_leaks_outside_file() {
     let tmp_file = root_swap.join(".tmp-file");
     let dst = root_swap.join("swap.txt");
     let mut iter = 0u64;
+    let mut swaps = 0u64;
     while !stop_swapper.load(Ordering::Acquire) {
       if iter.is_multiple_of(2) {
         let _ = std::fs::remove_file(&tmp_link);
-        if std::os::unix::fs::symlink(&outside_swap, &tmp_link).is_ok() {
-          let _ = std::fs::rename(&tmp_link, &dst);
+        if std::os::unix::fs::symlink(&outside_swap, &tmp_link).is_ok() && std::fs::rename(&tmp_link, &dst).is_ok() {
+          swaps += 1;
         }
-      } else if std::fs::write(&tmp_file, b"INSIDE_SAFE_PAYLOAD").is_ok() {
-        let _ = std::fs::rename(&tmp_file, &dst);
+      } else {
+        let _ = std::fs::remove_file(&tmp_file);
+        if std::fs::hard_link(&safe_src, &tmp_file).is_ok() && std::fs::rename(&tmp_file, &dst).is_ok() {
+          swaps += 1;
+        }
       }
       iter = iter.wrapping_add(1);
     }
+    swaps
   });
 
   let mut saw_safe = 0usize;
   let mut saw_rejected = 0usize;
 
-  let requests = (0..120).map(|_| {
-    let srv = server.clone();
-    async move { send(&srv, TestRequest::get("/swap.txt")).await }
-  });
-  let responses = join_all(requests).await;
+  for _ in 0..8 {
+    let requests = (0..120).map(|_| {
+      let srv = server.clone();
+      async move { send(&srv, TestRequest::get("/swap.txt")).await }
+    });
+    let responses = join_all(requests).await;
 
-  stop.store(true, Ordering::Release);
-  swapper.join().expect("swapper thread joined");
-
-  for resp in responses {
-    let body = resp.text();
-    assert!(!body.contains("OUTSIDE_SECRET_TOCTOU"), "TOCTOU symlink swap leaked outside file! status={}, body={body:?}", resp.status);
-    match resp.status {
-      200 => {
-        assert!(body == "INSIDE_SAFE_PAYLOAD" || body.is_empty(), "unexpected 200 body during TOCTOU race: {body:?}");
-        if body == "INSIDE_SAFE_PAYLOAD" {
+    for resp in responses {
+      let body = resp.text();
+      assert!(!body.contains("OUTSIDE_SECRET_TOCTOU"), "TOCTOU symlink swap leaked outside file! status={}, body={body:?}", resp.status);
+      match resp.status {
+        200 => {
+          assert_eq!(body, "INSIDE_SAFE_PAYLOAD", "unexpected 200 body during TOCTOU race: {body:?}");
           saw_safe += 1;
         }
+        403 | 404 => {
+          saw_rejected += 1;
+        }
+        other => panic!("unexpected status {other} during TOCTOU symlink-swap test"),
       }
-      403 | 404 | 500 => {
-        saw_rejected += 1;
-      }
-      other => panic!("unexpected status {other} during TOCTOU symlink-swap test"),
+    }
+    if saw_safe > 0 && saw_rejected > 0 {
+      break;
     }
   }
 
-  assert!(saw_safe + saw_rejected > 0, "expected valid or fail-closed outcomes during TOCTOU symlink-swap test");
+  stop.store(true, Ordering::Release);
+  let swaps = swapper.join().expect("swapper thread joined");
+
+  assert!(swaps > 0, "expected swapper thread to perform symlink/file swaps during TOCTOU test");
+  assert!(saw_safe > 0 && saw_rejected > 0, "expected both safe ({saw_safe}) and fail-closed rejected ({saw_rejected}) outcomes during TOCTOU symlink-swap test (swaps={swaps})");
 
   ctx.fiber().dispose().await.unwrap();
 }
@@ -952,4 +964,79 @@ async fn static_files_precompressed_respects_q_values_and_q_zero() {
   assert_eq!(r_fallback_br.headers().get("content-encoding").as_deref(), Some("br"));
 
   ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn static_files_spa_fallback_probes_index_for_directory_without_trailing_slash() {
+  let tmp = TempDirGuard::new("cordis-static-spa-dir");
+  let base = tmp.path();
+  let app_dir = base.join("app");
+  let empty_dir = base.join("empty");
+  std::fs::create_dir_all(&app_dir).unwrap();
+  std::fs::create_dir_all(&empty_dir).unwrap();
+  std::fs::write(base.join("index.html"), b"<h1>root-spa</h1>").unwrap();
+  std::fs::write(app_dir.join("index.html"), b"<h1>app-spa</h1>").unwrap();
+
+  // Case 1: spa_fallback = Some("/app") without trailing slash probes /app/index.html
+  {
+    let ctx = Context::new();
+    let fs = Fs::new();
+    let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+    ctx.provide(Arc::new(fs)).unwrap();
+    let server = start_server(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).await;
+    static_files::register(
+      &ctx,
+      StaticConfig { root: base.to_string_lossy().into_owned(), index: vec!["index.html".into()], spa_fallback: Some("/app".into()), fallthrough: false, ..StaticConfig::default() },
+    )
+    .unwrap();
+
+    let resp = send(&server, TestRequest::get("/app/missing")).await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body(), b"<h1>app-spa</h1>");
+
+    let other = send(&server, TestRequest::get("/other/missing")).await;
+    assert_eq!(other.status, 200);
+    assert_eq!(other.body(), b"<h1>app-spa</h1>");
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  // Case 2: spa_fallback = Some("") without trailing slash probes root index.html
+  {
+    let ctx = Context::new();
+    let fs = Fs::new();
+    let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+    ctx.provide(Arc::new(fs)).unwrap();
+    let server = start_server(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).await;
+    static_files::register(
+      &ctx,
+      StaticConfig { root: base.to_string_lossy().into_owned(), index: vec!["index.html".into()], spa_fallback: Some("".into()), fallthrough: false, ..StaticConfig::default() },
+    )
+    .unwrap();
+
+    let resp = send(&server, TestRequest::get("/app/missing")).await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body(), b"<h1>root-spa</h1>");
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  // Case 3: directory spa_fallback with no matching index file still returns 404
+  {
+    let ctx = Context::new();
+    let fs = Fs::new();
+    let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+    ctx.provide(Arc::new(fs)).unwrap();
+    let server = start_server(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).await;
+    static_files::register(
+      &ctx,
+      StaticConfig { root: base.to_string_lossy().into_owned(), index: vec!["index.html".into()], spa_fallback: Some("/empty".into()), fallthrough: false, ..StaticConfig::default() },
+    )
+    .unwrap();
+
+    let resp = send(&server, TestRequest::get("/app/missing")).await;
+    assert_eq!(resp.status, 404);
+
+    ctx.fiber().dispose().await.unwrap();
+  }
 }

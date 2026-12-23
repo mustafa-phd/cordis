@@ -1,17 +1,28 @@
 use std::sync::Arc;
-#[cfg(feature = "rate-limit")]
 use std::time::Duration;
 
 use crate::common::{TestRequest, send, start_server};
 use cordis_core::Context;
+#[cfg(feature = "tls")]
 use cordis_http::{HttpTlsConfig, build_rustls_client_config};
+#[cfg(feature = "tls")]
 use cordis_server::tls::build_ntex_tls_server_config;
-use cordis_server::{HttpResponseData, RouteOptions, Server, ServerConfig, ServerTlsConfig};
+use cordis_server::{HttpError, HttpResponseData, RouteHooks, RouteOptions, ServerConfig, async_handler, async_middleware};
+#[cfg(feature = "tls")]
+use cordis_server::{Server, ServerTlsConfig};
+#[cfg(feature = "tls")]
 use ntex::SharedCfg;
+#[cfg(feature = "tls")]
 use ntex::client::Client;
+#[cfg(feature = "tls")]
 use ntex::http::Method;
+#[cfg(feature = "tls")]
 use ntex::tls::rustls::TlsConnector;
+#[cfg(feature = "tls")]
 use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::Notify;
 
 // ---------------------------------------------------------------------------
 // CORS, ACL, Forwarded / TrustProxy, Rate-Limit
@@ -43,12 +54,80 @@ async fn cors_preflight_and_origin_policies() {
   assert_eq!(pre.headers().get("access-control-allow-credentials").as_deref(), Some("true"));
   assert_eq!(pre.headers().get("access-control-allow-headers").as_deref(), Some("authorization"));
   assert_eq!(pre.headers().get("access-control-max-age").as_deref(), Some("600"));
+  let pre_vary = pre.headers().get_all("vary");
+  assert_eq!(pre_vary.iter().filter(|v| v.eq_ignore_ascii_case("origin")).count(), 1, "Vary: Origin must appear once: {pre_vary:?}");
+  assert!(pre_vary.iter().any(|v| v.eq_ignore_ascii_case("access-control-request-headers")), "reflected preflight must include Vary: Access-Control-Request-Headers: {pre_vary:?}");
+
+  // Reflected preflight without Access-Control-Request-Headers still emits Vary: Access-Control-Request-Headers
+  let pre_no_hdr = send(&server, TestRequest::new("OPTIONS", "/api").header("origin", "https://app.example").header("access-control-request-method", "POST")).await;
+  assert_eq!(pre_no_hdr.status, 204);
+  assert!(pre_no_hdr.headers().get("access-control-allow-headers").is_none());
+  assert!(pre_no_hdr.headers().get_all("vary").iter().any(|v| v.eq_ignore_ascii_case("access-control-request-headers")));
+
+  // Missing Origin and disallowed Origin under non-wildcard policy must still emit Vary: Origin
+  let no_origin = send(&server, TestRequest::get("/api")).await;
+  assert_eq!(no_origin.status, 200);
+  assert!(no_origin.headers().get("access-control-allow-origin").is_none());
+  assert_eq!(no_origin.headers().get_all("vary").iter().filter(|v| v.eq_ignore_ascii_case("origin")).count(), 1);
 
   let other = send(&server, TestRequest::get("/api").header("origin", "https://evil.example")).await;
   assert_eq!(other.status, 200);
   assert!(other.headers().get("access-control-allow-origin").is_none());
+  assert_eq!(other.headers().get_all("vary").iter().filter(|v| v.eq_ignore_ascii_case("origin")).count(), 1);
+
+  // Control characters / CRLF in Access-Control-Request-Headers are rejected cleanly
+  let bad_tab = send(
+    &server,
+    TestRequest::new("OPTIONS", "/api").header("origin", "https://app.example").header("access-control-request-method", "POST").header("access-control-request-headers", "x-good\tx-bad"),
+  )
+  .await;
+  assert_eq!(bad_tab.status, 400);
+  assert!(bad_tab.headers().get("access-control-allow-headers").is_none());
+
+  for bad_val in ["x-foo\x00bar", "x-foo\x0bbar", "x-foo\x7fbar", "x-foo\rbar", "x-foo\nbar", "x-foo\r\nX-Injected: evil"] {
+    let mut stream = TcpStream::connect(("127.0.0.1", server.port())).await.unwrap();
+    let raw_req = format!(
+      "OPTIONS /api HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nOrigin: https://app.example\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: {bad_val}\r\n\r\n",
+      server.port()
+    );
+    stream.write_all(raw_req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    let _ = stream.read_to_end(&mut buf).await;
+    let raw_resp = String::from_utf8_lossy(&buf);
+    assert!(!raw_resp.to_ascii_lowercase().contains("x-injected"), "CRLF injection leaked into response: {raw_resp:?}");
+    if !bad_val.contains("\r\n") {
+      assert!(raw_resp.starts_with("HTTP/1.1 400"), "control-char preflight {bad_val:?} must be rejected with 400, got: {raw_resp:?}");
+    }
+  }
 
   ctx.fiber().dispose().await.unwrap();
+
+  // Static allowed_headers must NOT emit Vary: Access-Control-Request-Headers
+  let ctx_static = Context::new();
+  let srv_static = start_server(&ctx_static, ServerConfig::default()).await;
+  cors::register(&ctx_static, CorsConfig { origin: OriginPolicy::List(vec!["https://a.example".into()]), allowed_headers: Some(vec!["content-type".into()]), ..CorsConfig::default() }).unwrap();
+  srv_static.get(&ctx_static, "/api", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })), RouteOptions::new()).unwrap();
+
+  let pre_static =
+    send(&srv_static, TestRequest::new("OPTIONS", "/api").header("origin", "https://a.example").header("access-control-request-method", "POST").header("access-control-request-headers", "x-custom"))
+      .await;
+  assert_eq!(pre_static.status, 204);
+  assert_eq!(pre_static.headers().get("access-control-allow-headers").as_deref(), Some("content-type"));
+  assert!(pre_static.headers().get_all("vary").iter().any(|v| v.eq_ignore_ascii_case("origin")));
+  assert!(!pre_static.headers().get_all("vary").iter().any(|v| v.eq_ignore_ascii_case("access-control-request-headers")));
+  ctx_static.fiber().dispose().await.unwrap();
+
+  // Wildcard OriginPolicy::Any must NOT emit Vary: Origin
+  let ctx_any = Context::new();
+  let srv_any = start_server(&ctx_any, ServerConfig::default()).await;
+  cors::register(&ctx_any, CorsConfig { origin: OriginPolicy::Any, ..CorsConfig::default() }).unwrap();
+  srv_any.get(&ctx_any, "/api", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })), RouteOptions::new()).unwrap();
+
+  let any_resp = send(&srv_any, TestRequest::get("/api").header("origin", "https://any.example")).await;
+  assert_eq!(any_resp.status, 200);
+  assert_eq!(any_resp.headers().get("access-control-allow-origin").as_deref(), Some("*"));
+  assert!(!any_resp.headers().get_all("vary").iter().any(|v| v.eq_ignore_ascii_case("origin")));
+  ctx_any.fiber().dispose().await.unwrap();
 }
 
 #[cfg(feature = "acl")]
@@ -160,6 +239,93 @@ async fn acl_allows_host_ipv6_ports_wildcards_and_malformed() {
   assert_eq!(denied.status, 404);
 
   ctx.fiber().dispose().await.unwrap();
+}
+
+#[cfg(feature = "acl")]
+#[tokio::test]
+async fn acl_normalizes_ipv4_mapped_ipv6_hosts() {
+  use cordis_server::acl::{self, AclConfig, AllowedHosts};
+
+  let mapped_loopback_forms = [
+    "[::ffff:127.0.0.1]", "[::ffff:127.0.0.1]:8080", "::ffff:127.0.0.1", "[::ffff:7f00:1]", "[::ffff:7f00:1]:8080", "::ffff:7f00:1", "[::FFFF:7F00:1]:8080", "[0:0:0:0:0:ffff:7f00:1]",
+    "[0:0:0:0:0:ffff:127.0.0.1]:8080", "0:0:0:0:0:ffff:7f00:1",
+  ];
+
+  // IPv4 deny_hosts blocks all IPv4-mapped IPv6 representations while preserving pure IPv6 and other IPv4 hosts
+  let deny_v4 = AclConfig { allowed_hosts: None, deny_hosts: vec!["127.0.0.1".into()] };
+  for host in mapped_loopback_forms {
+    assert!(!deny_v4.allows_host(host), "IPv4 deny_hosts must block mapped IPv6 host {host:?}");
+  }
+  assert!(deny_v4.allows_host("[::ffff:10.0.0.1]:8080"));
+  assert!(deny_v4.allows_host("[::1]:8080"));
+  assert!(deny_v4.allows_host("::1"));
+  assert!(deny_v4.allows_host("[2001:db8::1]:443"));
+  assert!(deny_v4.allows_host("2001:db8::1"));
+  for malformed in ["[::ffff:127.0.0.1", "[::ffff:127.0.0.1]:bad", "[::ffff:127.0.0.1]evil"] {
+    assert!(!deny_v4.allows_host(malformed), "malformed mapped IPv6 literal {malformed:?} must be denied");
+  }
+
+  // IPv4 allowed_hosts accepts all IPv4-mapped IPv6 representations of the allowed IPv4 address
+  let allow_v4 = AclConfig { allowed_hosts: Some(AllowedHosts::List(vec!["127.0.0.1:8080".into()])), deny_hosts: vec![] };
+  for host in mapped_loopback_forms {
+    assert!(allow_v4.allows_host(host), "IPv4 allowed_hosts must allow mapped IPv6 host {host:?}");
+  }
+  assert!(!allow_v4.allows_host("[::ffff:10.0.0.1]"));
+  assert!(!allow_v4.allows_host("[::1]:8080"));
+  assert!(!allow_v4.allows_host("[2001:db8::1]:443"));
+
+  // Symmetric: mapped-IPv6 rules in deny_hosts and allowed_hosts match IPv4 requests
+  let deny_mapped = AclConfig { allowed_hosts: None, deny_hosts: vec!["[::ffff:127.0.0.1]:8080".into()] };
+  assert!(!deny_mapped.allows_host("127.0.0.1"));
+  assert!(!deny_mapped.allows_host("127.0.0.1:8080"));
+  assert!(!deny_mapped.allows_host("[::ffff:7f00:1]:443"));
+  assert!(deny_mapped.allows_host("10.0.0.1"));
+  assert!(deny_mapped.allows_host("[::1]"));
+
+  let allow_mapped = AclConfig { allowed_hosts: Some(AllowedHosts::List(vec!["::ffff:7f00:1".into()])), deny_hosts: vec![] };
+  assert!(allow_mapped.allows_host("127.0.0.1"));
+  assert!(allow_mapped.allows_host("127.0.0.1:3000"));
+  assert!(allow_mapped.allows_host("[::ffff:127.0.0.1]:8080"));
+  assert!(!allow_mapped.allows_host("10.0.0.1"));
+  assert!(!allow_mapped.allows_host("::1"));
+
+  // Live HTTP integration through acl::register: IPv4 deny_hosts rejects mapped IPv6 Host headers
+  let ctx_deny = Context::new();
+  let srv_deny = start_server(&ctx_deny, ServerConfig::default()).await;
+  acl::register(&ctx_deny, deny_v4).unwrap();
+  srv_deny.get(&ctx_deny, "/check", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })), RouteOptions::new()).unwrap();
+
+  for host in ["[::ffff:127.0.0.1]", "[::ffff:127.0.0.1]:8080", "[::ffff:7f00:1]:8080", "[0:0:0:0:0:ffff:7f00:1]"] {
+    let resp = send(&srv_deny, TestRequest::get("/check").header("host", host)).await;
+    assert_eq!(resp.status, 404, "live HTTP request with Host {host:?} must be denied by IPv4 deny_hosts");
+  }
+  assert_eq!(send(&srv_deny, TestRequest::get("/check").header("host", "[::1]:8080")).await.status, 200);
+  assert_eq!(send(&srv_deny, TestRequest::get("/check").header("host", "10.0.0.1:8080")).await.status, 200);
+  ctx_deny.fiber().dispose().await.unwrap();
+
+  // Live HTTP integration through acl::register: IPv4 allowed_hosts accepts mapped IPv6 Host headers
+  let ctx_allow = Context::new();
+  let srv_allow = start_server(&ctx_allow, ServerConfig::default()).await;
+  acl::register(&ctx_allow, allow_v4).unwrap();
+  srv_allow.get(&ctx_allow, "/check", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })), RouteOptions::new()).unwrap();
+
+  for host in ["[::ffff:127.0.0.1]", "[::ffff:127.0.0.1]:8080", "[::ffff:7f00:1]:8080", "[0:0:0:0:0:ffff:7f00:1]"] {
+    let resp = send(&srv_allow, TestRequest::get("/check").header("host", host)).await;
+    assert_eq!(resp.status, 200, "live HTTP request with Host {host:?} must be allowed by IPv4 allowed_hosts");
+  }
+  assert_eq!(send(&srv_allow, TestRequest::get("/check").header("host", "[::ffff:10.0.0.1]:8080")).await.status, 404);
+  assert_eq!(send(&srv_allow, TestRequest::get("/check").header("host", "[::1]:8080")).await.status, 404);
+  ctx_allow.fiber().dispose().await.unwrap();
+
+  // Live HTTP integration through acl::register: mapped IPv6 deny_hosts rejects IPv4 Host headers
+  let ctx_sym = Context::new();
+  let srv_sym = start_server(&ctx_sym, ServerConfig::default()).await;
+  acl::register(&ctx_sym, deny_mapped).unwrap();
+  srv_sym.get(&ctx_sym, "/check", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })), RouteOptions::new()).unwrap();
+
+  assert_eq!(send(&srv_sym, TestRequest::get("/check").header("host", "127.0.0.1:8080")).await.status, 404);
+  assert_eq!(send(&srv_sym, TestRequest::get("/check").header("host", "10.0.0.1:8080")).await.status, 200);
+  ctx_sym.fiber().dispose().await.unwrap();
 }
 
 #[cfg(feature = "acl")]
@@ -834,14 +1000,101 @@ async fn forwarded_malformed_bracketed_ipv6_tokens_are_rejected_and_stop_proxy_t
 }
 
 // ---------------------------------------------------------------------------
+// Connection & Slowloris Hardening
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn slowloris_incomplete_headers_triggers_client_request_timeout() {
+  let ctx = Context::new();
+  let server = start_server(&ctx, ServerConfig { workers: Some(1), client_request_timeout_ms: 1000, ..ServerConfig::default() }).await;
+  server.get(&ctx, "/slow", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })), RouteOptions::new()).unwrap();
+
+  let mut stream = TcpStream::connect(("127.0.0.1", server.port())).await.unwrap();
+  // Send incomplete HTTP/1.1 headers without terminating CRLFCRLF
+  stream.write_all(b"GET /slow HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: ").await.unwrap();
+  stream.flush().await.unwrap();
+
+  let mut raw = Vec::new();
+  tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut raw)).await.expect("server must close slowloris connection before timeout").unwrap();
+  let text = String::from_utf8_lossy(&raw);
+  assert!(!text.contains("200 OK"), "incomplete slowloris request must not succeed: {text:?}");
+  assert!(text.is_empty() || text.starts_with("HTTP/1.1 408"), "expected EOF or 408 Request Timeout, got: {text:?}");
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn http1_max_connections_enforces_connection_limit() {
+  let ctx = Context::new();
+  let server = start_server(&ctx, ServerConfig { workers: Some(1), max_connections: 1, ..ServerConfig::default() }).await;
+
+  let entered = Arc::new(Notify::new());
+  let release = Arc::new(Notify::new());
+  let entered_h = Arc::clone(&entered);
+  let release_h = Arc::clone(&release);
+
+  server
+    .get(
+      &ctx,
+      "/hold",
+      Arc::new(move |_, _, _| {
+        let entered = Arc::clone(&entered_h);
+        let release = Arc::clone(&release_h);
+        Box::pin(async move {
+          entered.notify_one();
+          release.notified().await;
+          Ok(Some(HttpResponseData::text(200, "held-ok")))
+        })
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+  server.get(&ctx, "/fast", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "fast-ok"))) })), RouteOptions::new()).unwrap();
+
+  let port = server.port();
+  let hold_srv = server.clone();
+  let hold_task = tokio::spawn(async move { send(&hold_srv, TestRequest::get("/hold")).await });
+  tokio::time::timeout(Duration::from_secs(2), entered.notified()).await.expect("first connection did not enter handler");
+
+  // Second HTTP/1.1 connection cannot be served while the single connection slot is held
+  let mut second = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+  second.write_all(format!("GET /fast HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+  let mut probe = [0u8; 64];
+  let blocked = tokio::time::timeout(Duration::from_millis(250), second.read(&mut probe)).await;
+  assert!(blocked.is_err(), "second connection must be blocked while max_connections=1 slot is occupied");
+
+  // Releasing the first connection frees the slot so the second connection completes
+  release.notify_one();
+  let hold_resp = hold_task.await.unwrap();
+  assert_eq!(hold_resp.status, 200);
+  assert_eq!(hold_resp.text(), "held-ok");
+
+  let mut rest = Vec::new();
+  tokio::time::timeout(Duration::from_secs(3), second.read_to_end(&mut rest)).await.expect("second connection should complete once slot frees").unwrap();
+  let second_text = String::from_utf8_lossy(&rest);
+  assert!(second_text.starts_with("HTTP/1.1 200") && second_text.ends_with("fast-ok"), "unexpected second response: {second_text:?}");
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
 // TLS & mTLS
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "tls")]
 #[test]
 fn tls_config_validation() {
   let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
   let cfg = ServerTlsConfig::from_pem(cert.cert.pem().into_bytes(), cert.signing_key.serialize_pem().into_bytes());
   assert!(build_ntex_tls_server_config(&cfg).is_ok());
+
+  // Mismatched certificate and private key (PEM and DER) must be rejected
+  let other_cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+  let mismatched_pem = ServerTlsConfig::from_pem(cert.cert.pem().into_bytes(), other_cert.signing_key.serialize_pem().into_bytes());
+  assert!(build_ntex_tls_server_config(&mismatched_pem).is_err(), "mismatched PEM cert/key must be rejected");
+
+  let mismatched_der = ServerTlsConfig { cert_chain_der: vec![cert.cert.der().to_vec()], private_key_der: Some(other_cert.signing_key.serialize_der()), ..ServerTlsConfig::default() };
+  assert!(build_ntex_tls_server_config(&mismatched_der).is_err(), "mismatched DER cert/key must be rejected");
 
   let mut bad_mtls = cfg.clone();
   bad_mtls.require_client_cert = true;
@@ -850,6 +1103,7 @@ fn tls_config_validation() {
   assert!(build_ntex_tls_server_config(&ServerTlsConfig::default()).is_err());
 }
 
+#[cfg(feature = "tls")]
 struct CertBundle {
   cert_pem: Vec<u8>,
   cert_der: Vec<u8>,
@@ -857,6 +1111,7 @@ struct CertBundle {
   key_der: Vec<u8>,
 }
 
+#[cfg(feature = "tls")]
 struct MtlsFixture {
   ca: CertBundle,
   server: CertBundle,
@@ -864,6 +1119,7 @@ struct MtlsFixture {
   untrusted_client: CertBundle,
 }
 
+#[cfg(feature = "tls")]
 fn generate_ca(common_name: &str) -> (CertBundle, Issuer<'static, KeyPair>) {
   let key = KeyPair::generate().expect("generate CA key");
   let mut params = CertificateParams::new(Vec::<String>::new()).expect("CA params");
@@ -878,6 +1134,7 @@ fn generate_ca(common_name: &str) -> (CertBundle, Issuer<'static, KeyPair>) {
   (bundle, issuer)
 }
 
+#[cfg(feature = "tls")]
 fn generate_leaf(sans: Vec<String>, common_name: &str, eku: ExtendedKeyUsagePurpose, issuer: &Issuer<'static, KeyPair>) -> CertBundle {
   let key = KeyPair::generate().expect("generate leaf key");
   let mut params = CertificateParams::new(sans).expect("leaf params");
@@ -889,6 +1146,7 @@ fn generate_leaf(sans: Vec<String>, common_name: &str, eku: ExtendedKeyUsagePurp
   CertBundle { cert_pem: cert.pem().into_bytes(), cert_der: cert.der().to_vec(), key_pem: key.serialize_pem().into_bytes(), key_der: key.serialize_der() }
 }
 
+#[cfg(feature = "tls")]
 fn build_mtls_fixture() -> MtlsFixture {
   let (ca, trusted_issuer) = generate_ca("Cordis Trusted Test CA");
   let (_rogue_ca, rogue_issuer) = generate_ca("Cordis Untrusted Rogue CA");
@@ -898,6 +1156,7 @@ fn build_mtls_fixture() -> MtlsFixture {
   MtlsFixture { ca, server, trusted_client, untrusted_client }
 }
 
+#[cfg(feature = "tls")]
 async fn send_tls_get(port: u16, tls_cfg: HttpTlsConfig) -> Result<(u16, String), String> {
   let rustls_cfg = build_rustls_client_config(&tls_cfg, vec![b"h2".to_vec(), b"http/1.1".to_vec()]).map_err(|e| e.to_string())?;
   tokio::task::spawn_blocking(move || {
@@ -914,6 +1173,7 @@ async fn send_tls_get(port: u16, tls_cfg: HttpTlsConfig) -> Result<(u16, String)
   .map_err(|e| e.to_string())?
 }
 
+#[cfg(feature = "tls")]
 async fn run_mtls_matrix(use_der_ca: bool, require_client_cert: bool) {
   let fixture = build_mtls_fixture();
   let ctx = Context::new();
@@ -968,14 +1228,182 @@ async fn run_mtls_matrix(use_der_ca: bool, require_client_cert: bool) {
   ctx.fiber().dispose().await.unwrap();
 }
 
+#[cfg(feature = "tls")]
 #[tokio::test]
 async fn live_server_mtls_required_pem_and_der_ca_bundles() {
   run_mtls_matrix(false, true).await;
   run_mtls_matrix(true, true).await;
 }
 
+#[cfg(feature = "tls")]
 #[tokio::test]
 async fn live_server_mtls_optional_pem_and_der_ca_bundles() {
   run_mtls_matrix(false, false).await;
   run_mtls_matrix(true, false).await;
+}
+
+#[tokio::test]
+async fn route_group_and_hooks_wrapping_middleware() {
+  use std::sync::Mutex;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  let ctx = Context::new();
+  let server = start_server(&ctx, ServerConfig::default()).await;
+
+  let trace: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+  let inner_hits = Arc::new(AtomicUsize::new(0));
+
+  // Route outside the group must remain isolated from group middlewares.
+  server
+    .get_async(&ctx, "/public", |_req, res| async move {
+      res.text("public");
+      Ok(())
+    })
+    .unwrap();
+
+  let t_pre = Arc::clone(&trace);
+  let t_outer = Arc::clone(&trace);
+  let t_onsend = Arc::clone(&trace);
+  let api = server
+    .group(&ctx, "/api")
+    .pre_handler(move |_req, _res| {
+      let t = Arc::clone(&t_pre);
+      Box::pin(async move {
+        t.lock().unwrap().push("pre".into());
+        Ok(None)
+      })
+    })
+    .wrap(move |req, res, next| {
+      let t = Arc::clone(&t_outer);
+      async move {
+        let local_tag = format!("outer:{}", req.path());
+        t.lock().unwrap().push("outer:before".into());
+        if req.header("x-short-circuit").as_deref() == Some("1") {
+          t.lock().unwrap().push("outer:short".into());
+          return Ok(Some(HttpResponseData::text(401, "short-circuited")));
+        }
+        let out = match next().await {
+          Ok(v) => v,
+          Err(e) if req.header("x-recover").as_deref() == Some("1") => {
+            t.lock().unwrap().push("outer:recovered".into());
+            res.status(200).text(format!("recovered:{e}"));
+            None
+          }
+          Err(e) => return Err(e),
+        };
+        res.set_header("x-outer-tag", local_tag);
+        t.lock().unwrap().push("outer:after".into());
+        Ok(out)
+      }
+    })
+    .on_send(move |_req, res| {
+      let t = Arc::clone(&t_onsend);
+      Box::pin(async move {
+        res.set_header("x-on-send", "ran");
+        t.lock().unwrap().push("on_send".into());
+        Ok(())
+      })
+    });
+
+  let t_child = Arc::clone(&trace);
+  let child_mw = async_middleware(move |_req, res, next| {
+    let t = Arc::clone(&t_child);
+    async move {
+      t.lock().unwrap().push("child:before".into());
+      let out = next().await?;
+      res.set_header("x-child-mw", "1");
+      t.lock().unwrap().push("child:after".into());
+      Ok(out)
+    }
+  });
+  let v1 = api.group("/v1").middleware(child_mw);
+
+  let t_route_mw = Arc::clone(&trace);
+  let t_handler = Arc::clone(&trace);
+  let hits = Arc::clone(&inner_hits);
+  let route_hooks = RouteHooks::new().wrap(move |_req, res, next| {
+    let t = Arc::clone(&t_route_mw);
+    async move {
+      t.lock().unwrap().push("route:before".into());
+      let out = next().await?;
+      res.set_header("x-route-mw", "1");
+      t.lock().unwrap().push("route:after".into());
+      Ok(out)
+    }
+  });
+
+  v1.register_http_with_hooks(
+    "GET",
+    "/items",
+    async_handler(move |req, res| {
+      let t = Arc::clone(&t_handler);
+      let hits = Arc::clone(&hits);
+      async move {
+        hits.fetch_add(1, Ordering::SeqCst);
+        t.lock().unwrap().push("handler".into());
+        if req.header("x-fail").as_deref() == Some("1") {
+          return Err(HttpError::new(500, Some("boom")).into());
+        }
+        res.text("items-ok");
+        Ok(())
+      }
+    }),
+    RouteOptions::new(),
+    route_hooks,
+  )
+  .unwrap();
+
+  v1.fallback_async(|req, res| async move {
+    res.status(404).text(format!("v1-fb:{}", req.path()));
+    Ok(())
+  })
+  .unwrap();
+
+  // 1. Full nested ordering: pre -> outer -> child -> route -> handler -> route -> child -> outer -> on_send
+  let ok = send(&server, TestRequest::get("/api/v1/items")).await;
+  assert_eq!(ok.status(), 200);
+  assert_eq!(ok.text(), "items-ok");
+  assert_eq!(ok.headers().get("x-outer-tag").as_deref(), Some("outer:/api/v1/items"));
+  assert_eq!(ok.headers().get("x-child-mw").as_deref(), Some("1"));
+  assert_eq!(ok.headers().get("x-route-mw").as_deref(), Some("1"));
+  assert_eq!(ok.headers().get("x-on-send").as_deref(), Some("ran"));
+  assert_eq!(*trace.lock().unwrap(), vec!["pre", "outer:before", "child:before", "route:before", "handler", "route:after", "child:after", "outer:after", "on_send"]);
+  assert_eq!(inner_hits.load(Ordering::SeqCst), 1);
+
+  // 2. Short-circuiting skips inner middlewares and handler, while on_send still runs.
+  trace.lock().unwrap().clear();
+  let short = send(&server, TestRequest::get("/api/v1/items").header("x-short-circuit", "1")).await;
+  assert_eq!(short.status(), 401);
+  assert_eq!(short.text(), "short-circuited");
+  assert_eq!(short.headers().get("x-on-send").as_deref(), Some("ran"));
+  assert!(short.headers().get("x-child-mw").is_none());
+  assert_eq!(inner_hits.load(Ordering::SeqCst), 1);
+  assert_eq!(*trace.lock().unwrap(), vec!["pre", "outer:before", "outer:short", "on_send"]);
+
+  // 3. Error interception and recovery in outer wrapping middleware.
+  trace.lock().unwrap().clear();
+  let rec = send(&server, TestRequest::get("/api/v1/items").header("x-fail", "1").header("x-recover", "1")).await;
+  assert_eq!(rec.status(), 200);
+  assert_eq!(rec.text(), "recovered:boom");
+  assert_eq!(rec.headers().get("x-outer-tag").as_deref(), Some("outer:/api/v1/items"));
+  assert_eq!(rec.headers().get("x-on-send").as_deref(), Some("ran"));
+  assert_eq!(*trace.lock().unwrap(), vec!["pre", "outer:before", "child:before", "route:before", "handler", "outer:recovered", "outer:after", "on_send"]);
+
+  // 4. Fallback inherits group wrapping middlewares.
+  let fb = send(&server, TestRequest::get("/api/v1/nope")).await;
+  assert_eq!(fb.status(), 404);
+  assert_eq!(fb.text(), "v1-fb:/api/v1/nope");
+  assert_eq!(fb.headers().get("x-outer-tag").as_deref(), Some("outer:/api/v1/nope"));
+  assert_eq!(fb.headers().get("x-child-mw").as_deref(), Some("1"));
+  assert_eq!(fb.headers().get("x-on-send").as_deref(), Some("ran"));
+
+  // 5. Isolation: route outside group does not run group middlewares.
+  let pub_res = send(&server, TestRequest::get("/public")).await;
+  assert_eq!(pub_res.status(), 200);
+  assert_eq!(pub_res.text(), "public");
+  assert!(pub_res.headers().get("x-outer-tag").is_none());
+  assert!(pub_res.headers().get("x-child-mw").is_none());
+  assert!(pub_res.headers().get("x-on-send").is_none());
+
+  ctx.fiber().dispose().await.unwrap();
 }

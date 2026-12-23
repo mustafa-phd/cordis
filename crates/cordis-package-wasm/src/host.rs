@@ -15,6 +15,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::task::{Context as TaskContext, Poll};
+use std::thread::LocalKey;
 use std::time::Duration;
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
@@ -51,7 +52,26 @@ pub(crate) struct SharedWasmEvent {
 }
 
 thread_local! {
-  static LAST_DISPATCH_COUNT: Cell<u32> = const { Cell::new(0) };
+  static IN_WIRE_PUBLISH: Cell<bool> = const { Cell::new(false) };
+}
+
+struct TlsGuard<T: 'static> {
+  key: &'static LocalKey<Cell<T>>,
+  prev: Option<T>,
+}
+
+impl<T: 'static> TlsGuard<T> {
+  fn enter(key: &'static LocalKey<Cell<T>>, value: T) -> Self {
+    Self { key, prev: Some(key.with(|c| c.replace(value))) }
+  }
+}
+
+impl<T: 'static> Drop for TlsGuard<T> {
+  fn drop(&mut self) {
+    if let Some(prev) = self.prev.take() {
+      self.key.with(|c| c.set(prev));
+    }
+  }
 }
 
 static WIRE_INIT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -130,10 +150,10 @@ impl Wire {
       .on::<WasmEvent, _>(
         move |env| {
           if active_cb.load(Ordering::Acquire)
+            && !IN_WIRE_PUBLISH.with(Cell::get)
             && let Some(wire) = weak.upgrade()
           {
-            let reached = wire.dispatch_to_topic_with(&env.event_name, env.hops, || Arc::from(env.payload.as_slice()));
-            LAST_DISPATCH_COUNT.with(|c| c.set(reached));
+            let _ = wire.dispatch_to_topic_with(&env.event_name, env.hops, || Arc::from(env.payload.as_slice()));
           }
           Ok::<(), CoreError>(())
         },
@@ -143,8 +163,24 @@ impl Wire {
     Ok(ActiveListener::new(disposable, active))
   }
 
+  fn dispatch_bucket(topic_key: &Arc<str>, bucket: &TopicBucket, payload: Arc<[u8]>, hops: u8) -> (u32, Vec<WasmPluginObserver>) {
+    let shared = SharedWasmEvent { topic: Arc::clone(topic_key), payload, hops };
+    let mut reached = 0u32;
+    let mut dropped = Vec::new();
+    for sub in bucket.subscribers.values() {
+      match sub.event_tx.try_send(shared.clone()) {
+        Ok(()) => reached = reached.saturating_add(1),
+        Err(TrySendError::Full(_) | TrySendError::Closed(_)) => {
+          if let Some(obs) = &sub.observer {
+            dropped.push(obs.clone());
+          }
+        }
+      }
+    }
+    (reached, dropped)
+  }
   fn dispatch_to_topic_with(&self, topic: &str, hops: u8, make_payload: impl FnOnce() -> Arc<[u8]>) -> u32 {
-    let (topic_key, reached, dropped) = {
+    let (reached, dropped_info) = {
       let topics = read(&self.topics);
       let Some((k, bucket)) = topics.map.get_key_value(topic) else {
         return 0;
@@ -152,23 +188,13 @@ impl Wire {
       if bucket.subscribers.is_empty() {
         return 0;
       }
-      let shared = SharedWasmEvent { topic: Arc::clone(k), payload: make_payload(), hops };
-      let mut reached = 0u32;
-      let mut dropped = Vec::new();
-      for sub in bucket.subscribers.values() {
-        match sub.event_tx.try_send(shared.clone()) {
-          Ok(()) => reached = reached.saturating_add(1),
-          Err(TrySendError::Full(_) | TrySendError::Closed(_)) => {
-            if let Some(obs) = &sub.observer {
-              dropped.push(obs.clone());
-            }
-          }
-        }
-      }
-      (Arc::clone(k), reached, dropped)
+      let (reached, dropped) = Self::dispatch_bucket(k, bucket, make_payload(), hops);
+      (reached, (!dropped.is_empty()).then(|| (Arc::clone(k), dropped)))
     };
-    for obs in dropped {
-      obs.record_dropped_event(&topic_key);
+    if let Some((topic_key, dropped)) = dropped_info {
+      for obs in dropped {
+        obs.record_dropped_event(&topic_key);
+      }
     }
     reached
   }
@@ -238,14 +264,36 @@ impl Wire {
   }
 
   pub fn publish(&self, root: &Context, topic: &str, payload: Vec<u8>, hops: u8) -> Result<u32, String> {
-    LAST_DISPATCH_COUNT.with(|c| c.set(0));
     let events = root.events();
-    if events.listener_count_of::<WasmEvent>() == 0 {
-      return Ok(0);
+    let (reached, dropped_info, ext_wasm, payload_for_wasm) = {
+      let topics = read(&self.topics);
+      let own_shared = usize::from(topics.shared_listener.is_some());
+      let entry = topics.map.get_key_value(topic);
+      let has_local_subs = entry.is_some_and(|(_, bucket)| !bucket.subscribers.is_empty());
+      let ext_wasm = events.listener_count_of::<WasmEvent>() > own_shared;
+      if !has_local_subs && !ext_wasm {
+        return Ok(0);
+      }
+      if let Some((k, bucket)) = entry.filter(|(_, b)| !b.subscribers.is_empty()) {
+        let (shared, payload_for_wasm) = if ext_wasm { (Arc::from(payload.as_slice()), Some(payload)) } else { (Arc::from(payload), None) };
+        let (reached, dropped) = Self::dispatch_bucket(k, bucket, shared, hops);
+        let dropped_info = (!dropped.is_empty()).then(|| (Arc::clone(k), dropped));
+        (reached, dropped_info, ext_wasm, payload_for_wasm)
+      } else {
+        (0, None, ext_wasm, Some(payload))
+      }
+    };
+    if let Some((topic_key, dropped)) = dropped_info {
+      for obs in dropped {
+        obs.record_dropped_event(&topic_key);
+      }
     }
-    let env = WasmEventEnvelope { event_name: topic.to_owned(), payload, hops };
-    events.emit::<WasmEvent>(&env).map_err(|e| e.to_string())?;
-    Ok(LAST_DISPATCH_COUNT.with(Cell::get))
+    if ext_wasm && let Some(payload) = payload_for_wasm {
+      let _pub_guard = TlsGuard::enter(&IN_WIRE_PUBLISH, true);
+      let env = WasmEventEnvelope { event_name: topic.to_owned(), payload, hops };
+      events.emit::<WasmEvent>(&env).map_err(|e| e.to_string())?;
+    }
+    Ok(reached)
   }
 
   pub fn service_epoch(&self) -> u64 {
@@ -312,7 +360,10 @@ pub fn format_capability_denial(plugin: Option<&str>, kind: &str, target: &str, 
   format_capability_denial_with_source(plugin, kind, target, field, CapabilitySource::Manifest)
 }
 
+const MAX_HOST_IDENT_BYTES: usize = 256;
+
 pub fn format_capability_denial_with_source(plugin: Option<&str>, kind: &str, target: &str, field: &str, source: CapabilitySource) -> String {
+  let target = if target.len() > MAX_HOST_IDENT_BYTES { &target[..target.floor_char_boundary(MAX_HOST_IDENT_BYTES)] } else { target };
   let hint = match source {
     CapabilitySource::Manifest => format!("add to manifest `{field}`"),
     CapabilitySource::Loader => match field {
@@ -350,6 +401,7 @@ pub struct OutboundHostMatcher {
   exact: HashMap<String, Vec<SchemePortRule>>,
   wildcard_root: SuffixTrieNode,
   rule_count: usize,
+  ceiling: Option<Arc<OutboundHostMatcher>>,
 }
 
 fn bad_host_pattern(raw: &str, detail: &str) -> WasmHostError {
@@ -442,7 +494,19 @@ impl OutboundHostMatcher {
   }
 
   pub fn is_empty(&self) -> bool {
-    self.rule_count == 0
+    self.rule_count == 0 || self.ceiling.as_ref().is_some_and(|c| c.is_empty())
+  }
+
+  pub fn clamp_to(&self, ceiling: &Self) -> Self {
+    if self.is_empty() || ceiling.is_empty() {
+      return Self::empty();
+    }
+    let mut out = self.clone();
+    out.ceiling = Some(Arc::new(match &self.ceiling {
+      Some(prev) => prev.clamp_to(ceiling),
+      None => ceiling.clone(),
+    }));
+    out
   }
 
   fn merge(&mut self, other: Self) {
@@ -456,16 +520,7 @@ impl OutboundHostMatcher {
     self.rule_count = self.rule_count.saturating_add(other.rule_count);
   }
 
-  pub fn is_allowed(&self, url: &Url) -> bool {
-    if self.rule_count == 0 {
-      return false;
-    }
-    let scheme = url.scheme();
-    let Some(trimmed) = url.host_str().map(|h| h.trim_end_matches('.')).filter(|h| !h.is_empty()) else {
-      return false;
-    };
-    let host_cow: Cow<'_, str> = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Owned(trimmed.to_ascii_lowercase()) } else { Cow::Borrowed(trimmed) };
-    let (host, port) = (host_cow.as_ref(), url.port_or_known_default());
+  fn matches_local(&self, scheme: &str, host: &str, port: Option<u16>) -> bool {
     let matches = |rules: &[SchemePortRule]| rules.iter().any(|(s, p)| s.as_deref().is_none_or(|x| x == scheme) && p.is_none_or(|x| Some(x) == port));
     if self.exact.get(host).is_some_and(|r| matches(r)) {
       return true;
@@ -487,6 +542,22 @@ impl OutboundHostMatcher {
       }
     }
     false
+  }
+
+  fn is_allowed_parts(&self, scheme: &str, host: &str, port: Option<u16>) -> bool {
+    self.rule_count > 0 && self.matches_local(scheme, host, port) && self.ceiling.as_ref().is_none_or(|c| c.is_allowed_parts(scheme, host, port))
+  }
+
+  pub fn is_allowed(&self, url: &Url) -> bool {
+    if self.is_empty() {
+      return false;
+    }
+    let scheme = url.scheme();
+    let Some(trimmed) = url.host_str().map(|h| h.trim_end_matches('.')).filter(|h| !h.is_empty()) else {
+      return false;
+    };
+    let host_cow: Cow<'_, str> = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Owned(trimmed.to_ascii_lowercase()) } else { Cow::Borrowed(trimmed) };
+    self.is_allowed_parts(scheme, host_cow.as_ref(), url.port_or_known_default())
   }
 }
 
@@ -554,6 +625,24 @@ impl WasmCapabilitySet {
   }
   pub fn allowed_outbound_hosts(&self) -> &OutboundHostMatcher {
     &self.allowed_outbound_hosts
+  }
+
+  pub fn clamp_to(&self, ceiling: &Self) -> Self {
+    fn intersect(a: &Arc<HashSet<String>>, b: &Arc<HashSet<String>>) -> Arc<HashSet<String>> {
+      if a.is_empty() || b.is_empty() {
+        return Arc::new(HashSet::new());
+      }
+      let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+      Arc::new(small.iter().filter(|k| large.contains(*k)).cloned().collect())
+    }
+    Self {
+      allowed_events: intersect(&self.allowed_events, &ceiling.allowed_events),
+      allowed_outbound_hosts: Arc::new(self.allowed_outbound_hosts.clamp_to(&ceiling.allowed_outbound_hosts)),
+      allowed_env: intersect(&self.allowed_env, &ceiling.allowed_env),
+      allowed_kv_stores: intersect(&self.allowed_kv_stores, &ceiling.allowed_kv_stores),
+      allowed_variables: intersect(&self.allowed_variables, &ceiling.allowed_variables),
+      allowed_provides: intersect(&self.allowed_provides, &ceiling.allowed_provides),
+    }
   }
 }
 
@@ -1256,6 +1345,11 @@ impl WasmStoreState {
     (len <= max).then_some(()).ok_or_else(|| format!("payload size {len} exceeds maximum allowed {max} bytes"))
   }
 
+  fn check_ident_len(&self, kind: &str, value: &str) -> Result<(), String> {
+    let max = MAX_HOST_IDENT_BYTES.min(self.caller_context.max_payload_bytes());
+    (value.len() <= max).then_some(()).ok_or_else(|| format!("{kind} length {} exceeds maximum allowed {max} bytes", value.len()))
+  }
+
   fn check_service_capability(&self, service: &str) -> Result<(), String> {
     if self.inject.contains(service) { Ok(()) } else { Err(self.caller_context.deny("service", service, "inject")) }
   }
@@ -1318,18 +1412,20 @@ impl bindings::cordis::plugin::host::Host for WasmStoreState {
       L::Error => WasmLogLevel::Error,
     };
     if let Some(sink) = &self.log_sink {
-      let bounded = &message[..message.floor_char_boundary(self.caller_context.max_payload_bytes())];
+      let max_bytes = self.max_stdio_line_bytes.min(self.caller_context.max_payload_bytes());
+      let bounded = &message[..message.floor_char_boundary(max_bytes)];
       sink(self.plugin_name(), mapped, bounded);
     }
   }
 
   async fn subscribe(&mut self, topic: String) -> Result<(), String> {
+    self.check_ident_len("event topic", &topic)?;
     self.caller_context.check_event_capability(&topic)?;
     self.resources.subscribe(self.slot_id, &self.root_ctx, topic, self.event_tx.clone(), self.observer.clone())
   }
 
   async fn emit(&mut self, topic: String, payload: Vec<u8>) -> u32 {
-    if let Err(err) = self.caller_context.check_event_capability(&topic).and_then(|()| self.check_payload_size(payload.len())) {
+    if let Err(err) = self.check_ident_len("event topic", &topic).and_then(|()| self.caller_context.check_event_capability(&topic)).and_then(|()| self.check_payload_size(payload.len())) {
       if let Some(sink) = &self.log_sink {
         sink(self.plugin_name(), WasmLogLevel::Warn, &err);
       }
@@ -1351,6 +1447,7 @@ impl bindings::cordis::plugin::host::Host for WasmStoreState {
   }
 
   async fn provide(&mut self, service: String) -> Result<(), String> {
+    self.check_ident_len("service name", &service)?;
     if service.trim().is_empty() {
       return Err("service name cannot be empty".into());
     }
@@ -1374,6 +1471,8 @@ impl bindings::cordis::plugin::host::Host for WasmStoreState {
   }
 
   async fn call(&mut self, service: String, method: String, payload: Vec<u8>) -> Result<Vec<u8>, String> {
+    self.check_ident_len("service name", &service)?;
+    self.check_ident_len("rpc method name", &method)?;
     self.check_service_capability(&service)?;
     self.check_payload_size(payload.len())?;
     let svc = self.resolve_rpc_service(&service)?;
