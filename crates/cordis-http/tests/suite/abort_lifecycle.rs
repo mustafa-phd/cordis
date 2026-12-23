@@ -181,7 +181,7 @@ async fn aborting_caller_signal_cancels_active_streaming_body_promptly() {
     assert!((&mut next_fut).now_or_never().is_none(), "second chunk should be pending before abort");
 
     let started = Instant::now();
-    ctrl.abort("stream-cancelled");
+    ctrl.abort_with_reason("stream-cancelled");
     let second = next_fut.await;
     let elapsed = started.elapsed();
 

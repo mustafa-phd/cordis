@@ -518,7 +518,7 @@ async fn builder_options_cookies_redirects_limits_retry_abort_and_ssrf() {
 
   // signal (pre-aborted)
   let ctrl = AbortController::new();
-  ctrl.abort("builder-abort");
+  ctrl.abort_with_reason("builder-abort");
   let abort_err = http.get("/final").signal(ctrl.signal()).timeout(Duration::from_secs(2).as_millis() as u64).send().await.unwrap_err();
   assert_eq!(abort_err.code(), Some(HttpErrorCode::Aborted));
 
@@ -665,7 +665,7 @@ async fn live_http_error_predicates_match_server_failures() {
 
   // Aborted
   let ctrl = AbortController::new();
-  ctrl.abort("live-abort");
+  ctrl.abort_with_reason("live-abort");
   let abort_err = http.get("/status").signal(ctrl.signal()).send().await.unwrap_err();
   assert!(abort_err.is_aborted());
   assert!(!abort_err.is_retryable());

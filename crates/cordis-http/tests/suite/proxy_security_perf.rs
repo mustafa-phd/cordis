@@ -494,3 +494,153 @@ async fn precompiled_no_proxy_parity_serde_validation_extend_and_scaling() {
   assert!(ratio < 10.0, "expected O(1) NoProxy scaling between 10 ({d10:?}) and 500 ({d500:?}) rules, got ratio {ratio:.2}x");
   let _ = SSRF_BLOCKED_PREFIX;
 }
+
+#[tokio::test]
+async fn proxy_http_pool_never_reuses_101_or_connection_upgrade_sockets() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let proxy_addr = proxy_listener.local_addr().unwrap();
+  let accepted_conns = Arc::new(AtomicUsize::new(0));
+  let c_srv = Arc::clone(&accepted_conns);
+
+  let proxy_srv = tokio::spawn(async move {
+    loop {
+      let Ok((mut sock, _)) = proxy_listener.accept().await else {
+        break;
+      };
+      c_srv.fetch_add(1, Ordering::SeqCst);
+      tokio::spawn(async move {
+        let mut leftover = Vec::new();
+        while let Some((req_line, _headers, _body)) = read_one_request(&mut sock, &mut leftover).await {
+          if req_line.contains("/ws") {
+            let _ = sock.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n").await;
+            let _ = sock.flush().await;
+            // Keep socket open briefly to simulate an upgraded non-HTTP stream; client must close it, not pool it.
+            let mut drain = [0u8; 64];
+            let _ = sock.read(&mut drain).await;
+            break;
+          } else if req_line.contains("/after-101") {
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nafter-101").await;
+            let _ = sock.flush().await;
+          } else if req_line.contains("/upgrade-200") {
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nConnection: keep-alive, upgrade\r\nUpgrade: h2c\r\nContent-Length: 2\r\n\r\nok").await;
+            let _ = sock.flush().await;
+          } else {
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfresh").await;
+            let _ = sock.flush().await;
+          }
+        }
+      });
+    }
+  });
+
+  let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
+  let ctx = Context::new();
+  let fs = Arc::new(Fs::new());
+  let cfg = HttpConfig::default().with_proxy(ProxyConfig::http(format!("http://127.0.0.1:{}", proxy_addr.port())));
+  let http = Http::register_with(&ctx, cfg, fs, transport).unwrap();
+
+  let r1 = http.get("http://example.test/ws").send().await.unwrap();
+  assert_eq!(r1.status, 101);
+  assert_eq!(accepted_conns.load(Ordering::SeqCst), 1);
+
+  // Must open a fresh connection rather than reusing the 101 upgraded socket.
+  let r2 = http.get("http://example.test/after-101").send().await.unwrap().text().await.unwrap();
+  assert_eq!(r2, "after-101");
+  assert_eq!(accepted_conns.load(Ordering::SeqCst), 2, "101 Switching Protocols socket must never be pooled");
+
+  // Reuses r2's healthy keep-alive socket, but its response has `Connection: upgrade`.
+  let r3 = http.get("http://example.test/upgrade-200").send().await.unwrap().text().await.unwrap();
+  assert_eq!(r3, "ok");
+  assert_eq!(accepted_conns.load(Ordering::SeqCst), 2);
+
+  // Must open a fresh connection rather than reusing the `Connection: upgrade` socket.
+  let r4 = http.get("http://example.test/after-upgrade").send().await.unwrap().text().await.unwrap();
+  assert_eq!(r4, "fresh");
+  assert_eq!(accepted_conns.load(Ordering::SeqCst), 3, "Connection: upgrade socket must never be pooled");
+
+  proxy_srv.abort();
+}
+
+#[tokio::test]
+async fn proxy_http_pool_rejects_conflicting_and_invalid_content_length_without_poisoning() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let proxy_addr = proxy_listener.local_addr().unwrap();
+  let accepted_conns = Arc::new(AtomicUsize::new(0));
+  let c_srv = Arc::clone(&accepted_conns);
+
+  let proxy_srv = tokio::spawn(async move {
+    loop {
+      let Ok((mut sock, _)) = proxy_listener.accept().await else {
+        break;
+      };
+      c_srv.fetch_add(1, Ordering::SeqCst);
+      tokio::spawn(async move {
+        let mut leftover = Vec::new();
+        while let Some((req_line, _headers, _body)) = read_one_request(&mut sock, &mut leftover).await {
+          let resp: &[u8] = if req_line.contains("/conflict-dup") {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nContent-Length: 10\r\n\r\nPOISONDATA"
+          } else if req_line.contains("/conflict-comma") {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2, 5\r\n\r\n12345"
+          } else if req_line.contains("/invalid-alpha") {
+            b"HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\nhello"
+          } else if req_line.contains("/invalid-plus") {
+            b"HTTP/1.1 200 OK\r\nContent-Length: +2\r\n\r\nok"
+          } else if req_line.contains("/same-dup") {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nok"
+          } else if req_line.contains("/after-dup") {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nreused-ok"
+          } else {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nclean-ok"
+          };
+          if sock.write_all(resp).await.is_err() {
+            break;
+          }
+          let _ = sock.flush().await;
+        }
+      });
+    }
+  });
+
+  let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
+  let ctx = Context::new();
+  let fs = Arc::new(Fs::new());
+  let cfg = HttpConfig::default().with_proxy(ProxyConfig::http(format!("http://127.0.0.1:{}", proxy_addr.port())));
+  let http = Http::register_with(&ctx, cfg, fs, transport).unwrap();
+
+  // Conflicting duplicate Content-Length headers must error and never poison the pool.
+  let err1 = http.get("http://example.test/conflict-dup").send().await.unwrap_err();
+  assert_eq!(err1.code(), Some(HttpErrorCode::NetworkError));
+  assert!(err1.message().contains("conflicting Content-Length"), "unexpected error: {err1}");
+  let c1 = accepted_conns.load(Ordering::SeqCst);
+
+  // Next request must open a fresh socket and receive uncorrupted body.
+  let clean = http.get("http://example.test/clean").send().await.unwrap().text().await.unwrap();
+  assert_eq!(clean, "clean-ok");
+  assert!(accepted_conns.load(Ordering::SeqCst) > c1, "conflicting Content-Length socket must be closed, not pooled");
+
+  // Comma-separated conflicting Content-Length must also be rejected.
+  let err2 = http.get("http://example.test/conflict-comma").send().await.unwrap_err();
+  assert_eq!(err2.code(), Some(HttpErrorCode::NetworkError));
+  assert!(err2.message().contains("conflicting Content-Length"), "unexpected error: {err2}");
+
+  // Invalid non-digit Content-Length values must be rejected.
+  let err3 = http.get("http://example.test/invalid-alpha").send().await.unwrap_err();
+  assert_eq!(err3.code(), Some(HttpErrorCode::NetworkError));
+  assert!(err3.message().contains("invalid Content-Length"), "unexpected error: {err3}");
+
+  let err4 = http.get("http://example.test/invalid-plus").send().await.unwrap_err();
+  assert_eq!(err4.code(), Some(HttpErrorCode::NetworkError));
+  assert!(err4.message().contains("invalid Content-Length"), "unexpected error: {err4}");
+
+  // Identical valid duplicate Content-Length headers are valid per RFC 9112 §6.3 and remain poolable.
+  let dup = http.get("http://example.test/same-dup").send().await.unwrap().text().await.unwrap();
+  assert_eq!(dup, "ok");
+  let c_before_reuse = accepted_conns.load(Ordering::SeqCst);
+  let reused = http.get("http://example.test/after-dup").send().await.unwrap().text().await.unwrap();
+  assert_eq!(reused, "reused-ok");
+  assert_eq!(accepted_conns.load(Ordering::SeqCst), c_before_reuse, "valid identical Content-Length response should still reuse pooled connection");
+
+  proxy_srv.abort();
+}

@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use bytes::Bytes;
-pub use cordis_core::AbortSubscription;
-use cordis_core::{AbortController as CoreAbortController, AbortSignal as CoreAbortSignal, AbortedReasonFuture, AsyncCascadeMode, EventKey};
+pub use cordis_core::{AbortController, AbortSignal, AbortSubscription};
+use cordis_core::{AbortedReasonFuture, AsyncCascadeMode, EventKey};
 use cordis_fs::Fs;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -154,52 +154,6 @@ pub(crate) fn abort_reason_to_error(reason: String, method: &str, url: &str) -> 
   }
   let _ = (method, url);
   HttpError::aborted(reason)
-}
-
-#[derive(Clone, Default, Debug)]
-pub struct AbortController {
-  inner: CoreAbortController,
-}
-impl AbortController {
-  pub fn new() -> Self {
-    Self::default()
-  }
-  pub fn signal(&self) -> AbortSignal {
-    AbortSignal { inner: self.inner.signal() }
-  }
-  pub fn abort(&self, reason: impl Into<String>) {
-    self.inner.abort_with_reason(reason);
-  }
-}
-
-#[derive(Clone, Debug)]
-pub struct AbortSignal {
-  inner: CoreAbortSignal,
-}
-impl From<CoreAbortSignal> for AbortSignal {
-  fn from(inner: CoreAbortSignal) -> Self {
-    Self { inner }
-  }
-}
-impl AbortSignal {
-  pub fn is_aborted(&self) -> bool {
-    self.inner.is_aborted()
-  }
-  pub fn reason(&self) -> Option<String> {
-    self.inner.reason()
-  }
-  pub fn listener_count(&self) -> usize {
-    self.inner.listener_count()
-  }
-  pub fn cancelled(&self) -> AbortFuture {
-    self.inner.aborted_with_reason()
-  }
-  pub fn on_abort_scoped<F: FnOnce(&str) + Send + 'static>(&self, cb: F) -> AbortSubscription {
-    self.inner.on_abort_with_reason_scoped(cb)
-  }
-  pub fn on_abort<F: FnOnce(&str) + Send + 'static>(&self, cb: F) {
-    self.inner.on_abort_with_reason(cb);
-  }
 }
 
 #[derive(Clone, Default)]
