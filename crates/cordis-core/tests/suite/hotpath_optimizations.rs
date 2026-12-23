@@ -153,7 +153,7 @@ async fn typed_bail_returns_non_zst_output_with_order_and_once() {
   assert_eq!(*order.lock().unwrap(), vec!["prepend-hit", "append-none"]);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn shared_root_deadline_coordinator_preempts_later_deadline() {
   let root = Context::new();
   let _err_sub = root.components().on_error(|_| Ok(())).unwrap();
@@ -179,7 +179,7 @@ async fn shared_root_deadline_coordinator_preempts_later_deadline() {
   // Give slow_fiber a tick to arm its 500ms deadline on the shared coordinator first.
   tokio::task::yield_now().await;
 
-  let started = std::time::Instant::now();
+  let started = tokio::time::Instant::now();
   let fast_fiber = root.use_component_with(fast_comp, Arc::new(()), FiberOptions { apply_timeout: Some(Duration::from_millis(30)), dispose_timeout: Some(Duration::from_millis(50)) }).unwrap();
 
   let fast_err = fast_fiber.await_active().await.unwrap_err();

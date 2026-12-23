@@ -206,8 +206,9 @@ const SUBPROCESS_ENV: &str = "CORDIS_TEST_REPORT_ERROR_SUBPROCESS";
 
 fn run_stderr_subprocess(test_name: &str) -> String {
   let exe = std::env::current_exe().expect("failed to locate test binary");
-  let output = Command::new(exe).env(SUBPROCESS_ENV, "1").arg("--exact").arg(test_name).arg("--nocapture").output().expect("failed to spawn test subprocess");
-  assert!(output.status.success(), "subprocess {test_name} failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr),);
+  let full_name = format!("disposal_and_errors::{test_name}");
+  let output = Command::new(exe).env(SUBPROCESS_ENV, "1").arg("--exact").arg(&full_name).arg("--nocapture").output().expect("failed to spawn test subprocess");
+  assert!(output.status.success(), "subprocess {full_name} failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
   String::from_utf8_lossy(&output.stderr).into_owned()
 }
 

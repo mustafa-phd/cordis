@@ -12,7 +12,6 @@ use crate::service::{Scoped, Service, ServiceRegistry, ServiceRegistryInner};
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::any::Any;
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
@@ -77,8 +76,8 @@ struct ContextInner {
   generation: u64,
   scope: Scope,
   isolate_named: Arc<FastHashMap<String, (RealmId, u64)>>,
-  intercept: Arc<HashMap<String, Vec<Arc<dyn Any + Send + Sync>>>>,
-  meta: Arc<HashMap<String, Arc<dyn Any + Send + Sync>>>,
+  intercept: Arc<FastHashMap<String, Vec<Arc<dyn Any + Send + Sync>>>>,
+  meta: Arc<FastHashMap<String, Arc<dyn Any + Send + Sync>>>,
 }
 
 #[derive(Clone)]
@@ -120,8 +119,8 @@ impl Context {
         generation: 1,
         scope: Scope::root(),
         isolate_named: Arc::new(FastHashMap::default()),
-        intercept: Arc::new(HashMap::new()),
-        meta: Arc::new(HashMap::new()),
+        intercept: Arc::new(FastHashMap::default()),
+        meta: Arc::new(FastHashMap::default()),
       }),
     }
   }
