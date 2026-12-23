@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Pure-Rust virtual filesystem core and built-in providers (`local`, `memory`) for Cordis.
 
 mod core;

@@ -169,6 +169,98 @@ async fn mount_table_routes_catch_all_scheme_and_nested_url_prefixes_with_bounda
   let _catch_all_again = fs.mount("", TaggedProvider::new("again")).unwrap();
 }
 
+#[tokio::test]
+async fn mount_table_handles_sibling_ascii_boundaries_bidirectional_overlaps_and_remounts() {
+  let fs = Fs::new();
+
+  // Sibling prefixes including ASCII characters before '/' ('-' = 45, '.' = 46, '/' = 47, '0' = 48).
+  // In BTreeMap order: "app://host/a-b/" < "app://host/a.c/" < "app://host/a/" < "app://host/a0/".
+  let g_a = fs.mount("app://host/a", TaggedProvider::new("a")).unwrap();
+  let g_a_dash = fs.mount("app://host/a-b", TaggedProvider::new("a-b")).unwrap();
+  let g_a_dot = fs.mount("app://host/a.c/", TaggedProvider::new("a.c")).unwrap();
+  let g_a0 = fs.mount("app://host/a0", TaggedProvider::new("a0")).unwrap();
+  let g_deep = fs.mount("app://host/x/y/z/", TaggedProvider::new("xyz")).unwrap();
+  let g_other_scheme = fs.mount("beta:", TaggedProvider::new("beta")).unwrap();
+
+  // Exact trailing-slash boundary matching even when "a-b/" and "a.c/" sort between "a" and "a/".
+  for (target, expected) in [
+    ("app://host/a", "a"),
+    ("app://host/a/", "a"),
+    ("app://host/a/file.txt", "a"),
+    ("app://host/a-b", "a-b"),
+    ("app://host/a-b/", "a-b"),
+    ("app://host/a-b/file.txt", "a-b"),
+    ("app://host/a.c", "a.c"),
+    ("app://host/a.c/", "a.c"),
+    ("app://host/a.c/sub/file.txt", "a.c"),
+    ("app://host/a0", "a0"),
+    ("app://host/a0/file.txt", "a0"),
+    ("app://host/x/y/z", "xyz"),
+    ("app://host/x/y/z/leaf", "xyz"),
+    ("beta:///anything", "beta"),
+  ] {
+    assert_eq!(fs.stat(target, StatOptions::default()).await.unwrap().version.as_deref(), Some(expected), "wrong route for {target}");
+  }
+
+  for unmounted in ["app://host/", "app://host/a-", "app://host/a.", "app://host/a1", "app://host/x/y", "app://host/x/y/", "gamma:///anything"] {
+    assert_eq!(fs.stat(unmounted, StatOptions::default()).await.unwrap_err().code, FsErrorCode::NoProvider, "expected NoProvider for {unmounted}");
+  }
+
+  // Parent-then-child overlap rejection reports the existing parent prefix.
+  let child_err = fs.mount("app://host/a/sub", TaggedProvider::new("child")).err().unwrap();
+  assert_eq!(child_err.code, FsErrorCode::AlreadyExists);
+  assert_eq!(child_err.message, "mount app://host/a/sub/ overlaps app://host/a/");
+
+  // Exact duplicate (with and without trailing slash) reports the existing prefix.
+  for dup in ["app://host/a", "app://host/a/"] {
+    let dup_err = fs.mount(dup, TaggedProvider::new("dup")).err().unwrap();
+    assert_eq!(dup_err.code, FsErrorCode::AlreadyExists);
+    assert_eq!(dup_err.message, "mount app://host/a/ overlaps app://host/a/");
+  }
+
+  // Child-then-parent overlap rejection reports the existing child prefix.
+  let parent_err = fs.mount("app://host/x/y", TaggedProvider::new("parent")).err().unwrap();
+  assert_eq!(parent_err.code, FsErrorCode::AlreadyExists);
+  assert_eq!(parent_err.message, "mount app://host/x/y/ overlaps app://host/x/y/z/");
+
+  let grand_err = fs.mount("app://host/x/", TaggedProvider::new("grand")).err().unwrap();
+  assert_eq!(grand_err.code, FsErrorCode::AlreadyExists);
+  assert_eq!(grand_err.message, "mount app://host/x/ overlaps app://host/x/y/z/");
+
+  // Scheme-only overlap with existing URL prefix on the same scheme, and vice versa.
+  let app_scheme_err = fs.mount("app:", TaggedProvider::new("app-scheme")).err().unwrap();
+  assert_eq!(app_scheme_err.code, FsErrorCode::AlreadyExists);
+  assert!(app_scheme_err.message.starts_with("mount app: overlaps app://host/"), "unexpected message: {}", app_scheme_err.message);
+
+  let beta_child_err = fs.mount("beta://host/sub/", TaggedProvider::new("beta-sub")).err().unwrap();
+  assert_eq!(beta_child_err.code, FsErrorCode::AlreadyExists);
+  assert_eq!(beta_child_err.message, "mount beta://host/sub/ overlaps beta:");
+
+  // Unmounting one sibling leaves all other siblings intact and allows remounting a replacement.
+  drop(g_a);
+  assert_eq!(fs.stat("app://host/a", StatOptions::default()).await.unwrap_err().code, FsErrorCode::NoProvider);
+  assert_eq!(fs.stat("app://host/a-b", StatOptions::default()).await.unwrap().version.as_deref(), Some("a-b"));
+  assert_eq!(fs.stat("app://host/a.c", StatOptions::default()).await.unwrap().version.as_deref(), Some("a.c"));
+
+  let g_a_v2 = fs.mount("app://host/a/", TaggedProvider::new("a-v2")).unwrap();
+  assert_eq!(fs.stat("app://host/a", StatOptions::default()).await.unwrap().version.as_deref(), Some("a-v2"));
+  assert_eq!(fs.stat("app://host/a/nested", StatOptions::default()).await.unwrap().version.as_deref(), Some("a-v2"));
+
+  // Unmounting child allows mounting parent prefix.
+  drop(g_deep);
+  let g_xy = fs.mount("app://host/x/y", TaggedProvider::new("xy")).unwrap();
+  assert_eq!(fs.stat("app://host/x/y", StatOptions::default()).await.unwrap().version.as_deref(), Some("xy"));
+  assert_eq!(fs.stat("app://host/x/y/z/leaf", StatOptions::default()).await.unwrap().version.as_deref(), Some("xy"));
+
+  // Clean up remaining mounts and verify catch-all can be mounted and reports "" on conflict.
+  drop((g_a_v2, g_a_dash, g_a_dot, g_a0, g_xy, g_other_scheme));
+  let g_all = fs.mount("", TaggedProvider::new("all")).unwrap();
+  let blocked = fs.mount("app://host/a", TaggedProvider::new("blocked")).err().unwrap();
+  assert_eq!(blocked.code, FsErrorCode::AlreadyExists);
+  assert_eq!(blocked.message, "mount app://host/a/ overlaps ");
+  drop(g_all);
+}
+
 struct StagingWriteProvider {
   atomic: bool,
   collisions_left: std::sync::atomic::AtomicUsize,
