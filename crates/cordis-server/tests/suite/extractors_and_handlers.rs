@@ -2,8 +2,9 @@ use std::sync::Arc;
 
 use crate::common::{TestRequest, send, start_server};
 use cordis_core::Context;
+use cordis_server::accept::negotiate_media_type;
 use cordis_server::cookie::{CookieOptions, SameSite, format_set_cookie};
-use cordis_server::{BodyLimit, MultipartLimits, POSTCARD_CONTENT_TYPE, Request, Response, RouteOptions, ServerConfig, ServerError, async_handler, async_middleware};
+use cordis_server::{BodyLimit, Headers, MultipartLimits, POSTCARD_CONTENT_TYPE, Request, Response, RouteOptions, ServerConfig, ServerError, async_handler, async_middleware};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -819,6 +820,103 @@ async fn extractor_multipart_errors_and_limits() {
   let big_field = b"--mb\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n0123456789ab\r\n--mb--\r\n";
   let mb_413 = send(&server, TestRequest::post("/mp-limits").header("content-type", "multipart/form-data; boundary=mb").body(big_field.to_vec())).await;
   assert_eq!(mb_413.status(), 413);
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[test]
+fn accept_negotiate_media_type_rfc9110() {
+  // Missing, empty, whitespace-only headers, and empty offered list
+  assert_eq!(negotiate_media_type(None, &["application/json", "text/html"]), Some("application/json"));
+  assert_eq!(negotiate_media_type(Some(""), &["application/json", "text/html"]), Some("application/json"));
+  assert_eq!(negotiate_media_type(Some("   \t  "), &["text/html", "application/json"]), Some("text/html"));
+  assert_eq!(negotiate_media_type(None, &[]), None);
+  assert_eq!(negotiate_media_type(Some("*/*"), &[]), None);
+
+  // Exact type/subtype match and ASCII case-insensitivity
+  assert_eq!(negotiate_media_type(Some("APPLICATION/JSON"), &["text/html", "application/json"]), Some("application/json"));
+  assert_eq!(negotiate_media_type(Some("text/HTML; CHARSET=\"utf-8\""), &["text/html", "text/html; charset=utf-8"]), Some("text/html; charset=utf-8"));
+
+  // Parameter specificity beats bare type/subtype, which beats type/* and */*
+  assert_eq!(negotiate_media_type(Some("text/html; level=1; q=0.9, text/html; q=0.5"), &["text/html", "text/html; level=1"]), Some("text/html; level=1"));
+  assert_eq!(negotiate_media_type(Some("text/html; level=1; q=0.2, text/html; q=0.8"), &["text/html; level=1", "text/html"]), Some("text/html"));
+  assert_eq!(negotiate_media_type(Some("text/*, text/html"), &["text/plain", "text/html"]), Some("text/html"));
+  assert_eq!(negotiate_media_type(Some("*/*, text/*"), &["application/json", "text/plain"]), Some("text/plain"));
+
+  // Wildcards: type/* and */*
+  assert_eq!(negotiate_media_type(Some("text/*"), &["application/json", "text/plain"]), Some("text/plain"));
+  assert_eq!(negotiate_media_type(Some("*/*"), &["application/json", "text/plain"]), Some("application/json"));
+  assert_eq!(negotiate_media_type(Some("image/*"), &["application/json", "text/plain"]), None);
+
+  // q-weight ordering and tie-breaking (specificity then offered order)
+  assert_eq!(negotiate_media_type(Some("text/html; q=0.5, application/json; q=0.9"), &["text/html", "application/json"]), Some("application/json"));
+  assert_eq!(negotiate_media_type(Some("text/plain; q=0.8, text/html; q=0.8"), &["text/html", "text/plain"]), Some("text/html"));
+  assert_eq!(negotiate_media_type(Some("text/html; level=1; q=0.8, text/html; q=0.8"), &["text/html", "text/html; level=1"]), Some("text/html; level=1"));
+
+  // q=0 exclusions, including specific q=0 overriding */* and all candidates excluded
+  assert_eq!(negotiate_media_type(Some("text/html; q=0, */*; q=0.8"), &["text/html", "application/json"]), Some("application/json"));
+  assert_eq!(negotiate_media_type(Some("*/*; q=0.8, text/html; q=0"), &["text/html", "application/json"]), Some("application/json"));
+  assert_eq!(negotiate_media_type(Some("text/html; q=0, */*; q=0"), &["text/html", "application/json"]), None);
+  assert_eq!(negotiate_media_type(Some("application/json; q=0"), &["application/json"]), None);
+
+  // Invalid q values are ignored rather than treated as q=1.0
+  assert_eq!(negotiate_media_type(Some("application/json; q=1.5, text/plain; q=0.5"), &["application/json", "text/plain"]), Some("text/plain"));
+  assert_eq!(negotiate_media_type(Some("application/json; q=-0.1, text/plain; q=0.5"), &["application/json", "text/plain"]), Some("text/plain"));
+  assert_eq!(negotiate_media_type(Some("application/json; q=NaN, text/plain; q=0.5"), &["application/json", "text/plain"]), Some("text/plain"));
+  assert_eq!(negotiate_media_type(Some("application/json; q=inf, text/plain; q=0.5"), &["application/json", "text/plain"]), Some("text/plain"));
+  assert_eq!(negotiate_media_type(Some("application/json; q=abc, text/plain; q=0.5"), &["application/json", "text/plain"]), Some("text/plain"));
+  assert_eq!(negotiate_media_type(Some("application/json; q=0.1234"), &["application/json"]), None);
+  assert_eq!(negotiate_media_type(Some("application/json; q=2.0"), &["application/json"]), None);
+
+  // Request::accepts combines multiple Accept headers
+  let mut headers = Headers::new();
+  headers.append("Accept", "text/html; q=0.4");
+  headers.append("Accept", "application/json; q=0.9");
+  let req = Request::new("GET", "/items", headers, None, BodyLimit::default());
+  assert_eq!(req.accepts(&["text/html", "application/json"]), Some("application/json"));
+  assert_eq!(req.accepts(&["application/xml"]), None);
+  assert_eq!(req.accepts(&[]), None);
+}
+
+#[tokio::test]
+async fn request_accepts_handler_negotiation_and_406() {
+  let ctx = Context::new();
+  let server = start_server(&ctx, ServerConfig::default()).await;
+
+  server
+    .get_async(&ctx, "/negotiate", |req, res| async move {
+      match req.accepts(&["application/json", "text/plain"]) {
+        Some("application/json") => {
+          res.json(&serde_json::json!({ "ok": true }))?;
+        }
+        Some("text/plain") => {
+          res.text("ok");
+        }
+        _ => {
+          res.status(406).text("Not Acceptable");
+        }
+      }
+      Ok(())
+    })
+    .unwrap();
+
+  // Missing Accept -> defaults to first offered (application/json)
+  let missing = send(&server, TestRequest::get("/negotiate")).await;
+  assert_eq!(missing.status(), 200);
+  assert!(missing.text().contains(r#""ok":true"#));
+
+  // Multiple Accept headers on the wire -> higher q wins
+  let multi = send(&server, TestRequest::get("/negotiate").header("accept", "application/json; q=0.2").header("accept", "text/plain; q=0.8")).await;
+  assert_eq!(multi.status(), 200);
+  assert_eq!(multi.text(), "ok");
+
+  // Unacceptable media type -> 406 Not Acceptable
+  let not_acc = send(&server, TestRequest::get("/negotiate").header("accept", "application/xml")).await;
+  assert_eq!(not_acc.status(), 406);
+
+  // Specific q=0 overriding */* for all offered types -> 406 Not Acceptable
+  let excluded = send(&server, TestRequest::get("/negotiate").header("accept", "application/json; q=0, text/plain; q=0, */*; q=0.5")).await;
+  assert_eq!(excluded.status(), 406);
 
   ctx.fiber().dispose().await.unwrap();
 }

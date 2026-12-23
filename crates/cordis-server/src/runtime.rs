@@ -441,6 +441,10 @@ impl Request {
   pub fn header(&self, k: &str) -> Option<String> {
     self.inner.headers.get(k)
   }
+  pub fn accepts<'a>(&self, offered: &'a [&'a str]) -> Option<&'a str> {
+    let accept = self.inner.headers.get_cow("accept");
+    http::accept::negotiate_media_type(accept.as_deref(), offered)
+  }
   pub fn params(&self) -> &RouteParams {
     &self.params
   }
@@ -1685,6 +1689,171 @@ pub mod http {
   }
 
   pub mod accept {
+    use std::borrow::Cow;
+
+    struct MediaRange<'a> {
+      ty: &'a str,
+      sub: &'a str,
+      params: Vec<(&'a str, Cow<'a, str>)>,
+      q: f32,
+    }
+
+    fn split_unquoted(s: &str, delim: u8) -> impl Iterator<Item = &str> {
+      let bytes = s.as_bytes();
+      let (mut pos, mut done) = (0usize, false);
+      std::iter::from_fn(move || {
+        if done {
+          return None;
+        }
+        let start = pos;
+        let (mut in_quotes, mut escaped) = (false, false);
+        while pos < bytes.len() {
+          let b = bytes[pos];
+          if in_quotes {
+            if escaped {
+              escaped = false;
+            } else if b == b'\\' {
+              escaped = true;
+            } else if b == b'"' {
+              in_quotes = false;
+            }
+          } else if b == b'"' {
+            in_quotes = true;
+          } else if b == delim {
+            let part = &s[start..pos];
+            pos += 1;
+            return Some(part);
+          }
+          pos += 1;
+        }
+        done = true;
+        Some(&s[start..])
+      })
+    }
+
+    fn unquote_param(v: &str) -> Cow<'_, str> {
+      let Some(inner) = v.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return Cow::Borrowed(v);
+      };
+      if !inner.contains('\\') {
+        return Cow::Borrowed(inner);
+      }
+      let mut out = String::with_capacity(inner.len());
+      let mut chars = inner.chars();
+      while let Some(c) = chars.next() {
+        if c == '\\' {
+          if let Some(next) = chars.next() {
+            out.push(next);
+          }
+        } else {
+          out.push(c);
+        }
+      }
+      Cow::Owned(out)
+    }
+
+    fn parse_qvalue(s: &str) -> Option<f32> {
+      if s == "0" {
+        return Some(0.0);
+      }
+      if s == "1" {
+        return Some(1.0);
+      }
+      if let Some(frac) = s.strip_prefix("0.") {
+        return (frac.len() <= 3 && frac.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<f32>().ok()).flatten();
+      }
+      if let Some(frac) = s.strip_prefix("1.") {
+        return (frac.len() <= 3 && frac.bytes().all(|b| b == b'0')).then_some(1.0);
+      }
+      None
+    }
+
+    fn parse_media_type(item: &str, allow_wildcard: bool) -> Option<MediaRange<'_>> {
+      let mut parts = split_unquoted(item, b';');
+      let (ty, sub) = parts.next()?.trim().split_once('/')?;
+      if ty.is_empty() || sub.is_empty() || !super::is_valid_http_token(ty) || !super::is_valid_http_token(sub) {
+        return None;
+      }
+      if allow_wildcard {
+        if ty == "*" && sub != "*" {
+          return None;
+        }
+      } else if ty == "*" || sub == "*" {
+        return None;
+      }
+      let mut params = Vec::new();
+      let mut q = 1.0f32;
+      for part in parts {
+        let part = part.trim();
+        if part.is_empty() {
+          continue;
+        }
+        let (pk, pv) = part.split_once('=')?;
+        let (pk, pv) = (pk.trim(), pv.trim());
+        if pk.is_empty() || pv.is_empty() {
+          return None;
+        }
+        if allow_wildcard && pk.eq_ignore_ascii_case("q") {
+          q = parse_qvalue(pv)?;
+          break;
+        }
+        params.push((pk, unquote_param(pv)));
+      }
+      Some(MediaRange { ty, sub, params, q })
+    }
+
+    pub fn negotiate_media_type<'a>(header: Option<&str>, offered: &'a [&'a str]) -> Option<&'a str> {
+      if offered.is_empty() {
+        return None;
+      }
+      let Some(raw) = header else {
+        return offered.first().copied();
+      };
+      if split_unquoted(raw, b',').all(|item| item.trim().is_empty()) {
+        return offered.first().copied();
+      }
+      let ranges: Vec<MediaRange<'_>> = split_unquoted(raw, b',').filter_map(|item| parse_media_type(item.trim(), true)).collect();
+      if ranges.is_empty() {
+        return None;
+      }
+      let mut best: Option<(&'a str, f32, (u8, usize))> = None;
+      for &cand in offered {
+        let Some(c) = parse_media_type(cand, false) else {
+          continue;
+        };
+        let mut matched: Option<((u8, usize), f32)> = None;
+        for r in &ranges {
+          let base_spec = if r.ty == "*" && r.sub == "*" {
+            0u8
+          } else if r.ty.eq_ignore_ascii_case(c.ty) && r.sub == "*" {
+            1u8
+          } else if r.ty.eq_ignore_ascii_case(c.ty) && r.sub.eq_ignore_ascii_case(c.sub) {
+            2u8
+          } else {
+            continue;
+          };
+          if !r.params.iter().all(|(rk, rv)| c.params.iter().any(|(ck, cv)| ck.eq_ignore_ascii_case(rk) && cv == rv)) {
+            continue;
+          }
+          let spec = (base_spec, r.params.len());
+          match matched {
+            Some((ms, mq)) if spec < ms || (spec == ms && r.q <= mq) => {}
+            _ => matched = Some((spec, r.q)),
+          }
+        }
+        let Some((spec, q)) = matched else {
+          continue;
+        };
+        if q == 0.0 {
+          continue;
+        }
+        if best.is_none_or(|(_, bq, bs)| q > bq || (q == bq && spec > bs)) {
+          best = Some((cand, q, spec));
+        }
+      }
+      best.map(|(cand, _, _)| cand)
+    }
+
     fn parse_items(h: &str) -> Vec<(&str, f32)> {
       h.split(',')
         .filter_map(|item| {
