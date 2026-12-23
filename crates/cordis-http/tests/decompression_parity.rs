@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 
 use std::collections::BTreeMap;
 use std::io::Write;

@@ -45,18 +45,20 @@ pub(crate) fn next_entropy_bytes() -> [u8; 16] {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(1);
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut h = blake3::Hasher::new();
-    h.update(b"cordis-http:entropy:v1");
-    h.update(&seq.to_le_bytes());
+    const DOMAIN: &[u8; 22] = b"cordis-http:entropy:v1";
+    let mut buf = [0u8; 22 + 8 + 16 + 4 + 8];
+    buf[..22].copy_from_slice(DOMAIN);
+    buf[22..30].copy_from_slice(&seq.to_le_bytes());
     #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
     if let Ok(d) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-        h.update(&d.as_nanos().to_le_bytes());
+        buf[30..46].copy_from_slice(&d.as_nanos().to_le_bytes());
     }
     #[cfg(not(target_arch = "wasm32"))]
-    h.update(&std::process::id().to_le_bytes());
-    h.update(&(std::ptr::from_ref(&seq) as usize).to_le_bytes());
+    buf[46..50].copy_from_slice(&std::process::id().to_le_bytes());
+    buf[50..58].copy_from_slice(&(std::ptr::from_ref(&seq) as usize as u64).to_le_bytes());
+    let hash = cordis_core::integrity::blake3_hash(&buf);
     let mut out = [0u8; 16];
-    out.copy_from_slice(&h.finalize().as_bytes()[..16]);
+    out.copy_from_slice(&hash.as_bytes()[..16]);
     out
 }
 

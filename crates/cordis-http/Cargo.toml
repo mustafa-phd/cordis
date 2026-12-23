@@ -7,11 +7,15 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["tls", "compression"]
+tls = ["dep:rustls", "dep:webpki-roots", "ntex/rustls"]
+compression = ["dep:brotli", "dep:flate2"]
+
 [dependencies]
 base64 = { workspace = true }
-blake3 = { workspace = true }
 bytes = { workspace = true }
-cordis-core = { path = "../cordis-core" }
+cordis-core = { path = "../cordis-core", features = ["integrity"] }
 cordis-fs = { path = "../cordis-fs" }
 futures-util = { workspace = true }
 httpdate = "1"
@@ -23,12 +27,12 @@ serde_urlencoded = "0.7"
 url = { workspace = true, features = ["serde"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-brotli = { workspace = true }
-flate2 = { workspace = true }
-ntex = { workspace = true, features = ["tokio", "rustls"] }
-rustls = { workspace = true }
+brotli = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+ntex = { workspace = true, features = ["tokio"] }
+rustls = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
-webpki-roots = { workspace = true }
+webpki-roots = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "rt-multi-thread"] }
