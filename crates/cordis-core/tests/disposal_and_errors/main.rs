@@ -396,4 +396,105 @@ async fn batched_effect_output_children_leaks_all_children_and_disposes_lifo() {
   assert_eq!(*order.lock().unwrap(), (0..64usize).rev().collect::<Vec<_>>());
 }
 
+#[tokio::test]
+async fn self_dispose_during_async_apply_disposes_returned_effect_outputs_without_spurious_failure() {
+  let root = Context::new();
+  let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+  let errors_cb = Arc::clone(&errors);
+  let _err_sub = root
+    .components()
+    .on_error(move |report| {
+      errors_cb.lock().unwrap().push(report.error.to_string());
+      Ok(())
+    })
+    .unwrap();
+
+  // 1. EffectOutput::sync
+  let sync_ran = Arc::new(AtomicBool::new(false));
+  let sync_cb = Arc::clone(&sync_ran);
+  let f_sync = root
+    .use_component(
+      Component::with_config_async::<(), _>(move |ctx, _| {
+        let ran = Arc::clone(&sync_cb);
+        Box::pin(async move {
+          ctx.fiber().dispose().await?;
+          Ok(EffectOutput::sync(move || {
+            ran.store(true, Ordering::SeqCst);
+            Ok(())
+          }))
+        })
+      })
+      .with_name("self-dispose-sync-output"),
+    )
+    .unwrap();
+  assert_eq!(f_sync.settle().await.state(), FiberState::Disposed);
+  assert!(sync_ran.load(Ordering::SeqCst), "returned EffectOutput::sync must run on mid-apply disposal");
+
+  // 2. EffectOutput::async_disposer
+  let async_ran = Arc::new(AtomicBool::new(false));
+  let async_cb = Arc::clone(&async_ran);
+  let f_async = root
+    .use_component(
+      Component::with_config_async::<(), _>(move |ctx, _| {
+        let ran = Arc::clone(&async_cb);
+        Box::pin(async move {
+          ctx.fiber().dispose().await?;
+          Ok(EffectOutput::async_disposer(move || {
+            Box::pin(async move {
+              tokio::task::yield_now().await;
+              ran.store(true, Ordering::SeqCst);
+              Ok(())
+            })
+          }))
+        })
+      })
+      .with_name("self-dispose-async-output"),
+    )
+    .unwrap();
+  assert_eq!(f_async.settle().await.state(), FiberState::Disposed);
+  assert!(async_ran.load(Ordering::SeqCst), "returned EffectOutput::async_disposer must run on mid-apply disposal");
+
+  // 3. EffectOutput::children in LIFO order
+  let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+  let order_cb = Arc::clone(&order);
+  let f_children = root
+    .use_component(
+      Component::with_config_async::<(), _>(move |ctx, _| {
+        let order = Arc::clone(&order_cb);
+        Box::pin(async move {
+          let o1 = Arc::clone(&order);
+          let c1 = ctx.fiber().effect(
+            move || {
+              Ok(EffectOutput::sync(move || {
+                o1.lock().unwrap().push("c1");
+                Ok(())
+              }))
+            },
+            Some("c1"),
+          )?;
+          let o2 = Arc::clone(&order);
+          let c2 = ctx.fiber().effect(
+            move || {
+              Ok(EffectOutput::async_disposer(move || {
+                Box::pin(async move {
+                  o2.lock().unwrap().push("c2");
+                  Ok(())
+                })
+              }))
+            },
+            Some("c2"),
+          )?;
+          ctx.fiber().dispose().await?;
+          Ok(EffectOutput::children(vec![c1, c2]))
+        })
+      })
+      .with_name("self-dispose-children-output"),
+    )
+    .unwrap();
+  assert_eq!(f_children.settle().await.state(), FiberState::Disposed);
+  assert_eq!(*order.lock().unwrap(), vec!["c2", "c1"], "returned EffectOutput::children must dispose in LIFO order");
+
+  assert!(errors.lock().unwrap().is_empty(), "unexpected errors during self-disposal: {:?}", errors.lock().unwrap());
+}
+
 mod iterative_sync;
