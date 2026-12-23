@@ -10,11 +10,10 @@ repository.workspace = true
 [features]
 default = ["runtime", "std"]
 std = []
-runtime = ["std", "dep:hashbrown", "dep:wit-bindgen"]
+runtime = ["std", "dep:wit-bindgen"]
 
 [dependencies]
 cordis-package-wasm = { path = "../cordis-package-wasm", default-features = false }
-hashbrown = { workspace = true, optional = true }
 serde = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

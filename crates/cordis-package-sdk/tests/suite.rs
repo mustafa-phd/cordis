@@ -303,14 +303,14 @@ mod wit_contract {
 #[cfg(all(feature = "runtime", feature = "std"))]
 mod rpc_contract {
   use cordis_package_sdk::prelude::*;
-  use cordis_package_sdk::rpc::__borrowed::*;
+  use cordis_package_sdk::rpc::BorrowedSlotProviderSource;
   use cordis_package_sdk::services::http::HttpStreamOpenResponse;
   use cordis_package_sdk::{HttpRequestStream as RootReqStream, HttpResponseStream as RootRespStream, KvStore as RootKvStore, env, fs, http, kv, server, ssr, timer, variables};
 
   const UNSUPPORTED_HOST_MSG: &str = "cordis:plugin/host@1.0.0 is only available on wasm32 targets";
 
   #[test]
-  fn borrowed_rpc_request_structs_match_owned_wire_structs_byte_for_byte() {
+  fn borrowed_rpc_request_tuples_match_owned_wire_structs_byte_for_byte() {
     fn assert_wire_parity<B: Serialize, O: Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug>(borrowed: &B, owned: &O) {
       let borrowed_bytes = encode(borrowed).expect("encode borrowed");
       let owned_bytes = encode(owned).expect("encode owned");
@@ -319,52 +319,40 @@ mod rpc_contract {
       assert_eq!(decoded, *owned);
     }
 
-    assert_wire_parity(&PathReq { path: "/a/b" }, &fs::ReadFileRequest { path: String::from("/a/b") });
-    assert_wire_parity(&PathReq { path: "/a/b" }, &fs::StatRequest { path: String::from("/a/b") });
-    assert_wire_parity(&PathReq { path: "/a/b" }, &fs::ReadDirRequest { path: String::from("/a/b") });
-    assert_wire_parity(&WriteFileReq { path: "/w", data: b"bytes" }, &fs::WriteFileRequest { path: String::from("/w"), data: b"bytes".to_vec() });
-    assert_wire_parity(&MkdirReq { path: "/d", recursive: true }, &fs::MkdirRequest { path: String::from("/d"), recursive: true });
-    assert_wire_parity(&RemoveReq { path: "/r", recursive: true, force: false }, &fs::RemoveRequest { path: String::from("/r"), recursive: true, force: false });
-    assert_wire_parity(&RenameReq { from: "/old", to: "/new" }, &fs::RenameRequest { from: String::from("/old"), to: String::from("/new") });
-    assert_wire_parity(&HttpRequestRef { method: "GET", url: "https://example.test/ping", headers: &[], body: &[], timeout_ms: None }, &http::HttpRequest::get("https://example.test/ping"));
-    assert_wire_parity(
-      &HttpRequestRef { method: "POST", url: "https://example.test/raw", headers: &[], body: b"abc", timeout_ms: None },
-      &http::HttpRequest::post("https://example.test/raw").body(b"abc".to_vec()),
-    );
+    assert_wire_parity(&("/a/b",), &fs::ReadFileRequest { path: String::from("/a/b") });
+    assert_wire_parity(&("/a/b",), &fs::StatRequest { path: String::from("/a/b") });
+    assert_wire_parity(&("/a/b",), &fs::ReadDirRequest { path: String::from("/a/b") });
+    assert_wire_parity(&("/w", b"bytes".as_slice()), &fs::WriteFileRequest { path: String::from("/w"), data: b"bytes".to_vec() });
+    assert_wire_parity(&("/d", true), &fs::MkdirRequest { path: String::from("/d"), recursive: true });
+    assert_wire_parity(&("/r", true, false), &fs::RemoveRequest { path: String::from("/r"), recursive: true, force: false });
+    assert_wire_parity(&("/old", "/new"), &fs::RenameRequest { from: String::from("/old"), to: String::from("/new") });
+    assert_wire_parity(&("GET", "https://example.test/ping", &[] as &[(&str, &str)], &[] as &[u8], None::<u64>), &http::HttpRequest::get("https://example.test/ping"));
+    assert_wire_parity(&("POST", "https://example.test/raw", &[] as &[(&str, &str)], b"abc".as_slice(), None::<u64>), &http::HttpRequest::post("https://example.test/raw").body(b"abc".to_vec()));
     let postcard_body = encode(&42u32).unwrap();
     assert_wire_parity(
-      &HttpRequestRef { method: "POST", url: "https://example.test/rpc", headers: &[("content-type", server::POSTCARD_CONTENT_TYPE)], body: &postcard_body, timeout_ms: Some(1500) },
+      &("POST", "https://example.test/rpc", &[("content-type", server::POSTCARD_CONTENT_TYPE)][..], postcard_body.as_slice(), Some(1500u64)),
       &http::HttpRequest::post("https://example.test/rpc").body_postcard(&42u32).unwrap().timeout_ms(1500),
     );
-    assert_wire_parity(&HttpStreamWriteReq { stream_id: 9, chunk: b"abc" }, &http::HttpStreamWriteRequest { stream_id: 9, chunk: b"abc".to_vec() });
-    assert_wire_parity(&NamedTimerReq { name: "nightly" }, &timer::NamedTimerRequest { name: String::from("nightly") });
-    assert_wire_parity(&EnvGetReq { key: "RUST_LOG" }, &env::EnvGetRequest { key: String::from("RUST_LOG") });
-    assert_wire_parity(&KvStoreKeyReq { store: "s", key: "k" }, &kv::KvGetRequest { store: String::from("s"), key: String::from("k") });
-    assert_wire_parity(&KvStoreKeyReq { store: "s", key: "k" }, &kv::KvDeleteRequest { store: String::from("s"), key: String::from("k") });
-    assert_wire_parity(&KvStoreKeyReq { store: "s", key: "k" }, &kv::KvExistsRequest { store: String::from("s"), key: String::from("k") });
-    assert_wire_parity(&KvStoreReq { store: "s" }, &kv::KvListKeysRequest { store: String::from("s") });
-    assert_wire_parity(&KvStoreKeyReq { store: "s", key: "pre:" }, &kv::KvListKeysPrefixRequest { store: String::from("s"), prefix: String::from("pre:") });
-    assert_wire_parity(&KvSetReq { store: "s", key: "k", value: b"val" }, &kv::KvSetRequest { store: String::from("s"), key: String::from("k"), value: b"val".to_vec() });
+    assert_wire_parity(&(9u64, b"abc".as_slice()), &http::HttpStreamWriteRequest { stream_id: 9, chunk: b"abc".to_vec() });
+    assert_wire_parity(&("nightly",), &timer::NamedTimerRequest { name: String::from("nightly") });
+    assert_wire_parity(&("RUST_LOG",), &env::EnvGetRequest { key: String::from("RUST_LOG") });
+    assert_wire_parity(&("s", "k"), &kv::KvGetRequest { store: String::from("s"), key: String::from("k") });
+    assert_wire_parity(&("s", "k"), &kv::KvDeleteRequest { store: String::from("s"), key: String::from("k") });
+    assert_wire_parity(&("s", "k"), &kv::KvExistsRequest { store: String::from("s"), key: String::from("k") });
+    assert_wire_parity(&("s",), &kv::KvListKeysRequest { store: String::from("s") });
+    assert_wire_parity(&("s", "pre:"), &kv::KvListKeysPrefixRequest { store: String::from("s"), prefix: String::from("pre:") });
+    assert_wire_parity(&("s", "k", b"val".as_slice()), &kv::KvSetRequest { store: String::from("s"), key: String::from("k"), value: b"val".to_vec() });
+    assert_wire_parity(&("s", "k", b"val".as_slice(), 5_000u64), &kv::KvSetWithTtlRequest { store: String::from("s"), key: String::from("k"), value: b"val".to_vec(), ttl_ms: 5_000 });
+    assert_wire_parity(&("s", "cnt", -3i64, Some(1_000u64)), &kv::KvIncrementRequest { store: String::from("s"), key: String::from("cnt"), delta: -3, ttl_ms: Some(1_000) });
+    assert_wire_parity(&("API_URL",), &variables::VariableGetRequest { key: String::from("API_URL") });
+    assert_wire_parity(&("GET", "/items", "ev.items"), &server::RegisterRouteRequest { method: String::from("GET"), path: String::from("/items"), event_name: String::from("ev.items") });
+    assert_wire_parity(&("head.seo", 10i32), &ssr::RegisterHeadHookRequest { event_name: String::from("head.seo"), priority: 10 });
     assert_wire_parity(
-      &KvSetWithTtlReq { store: "s", key: "k", value: b"val", ttl_ms: 5_000 },
-      &kv::KvSetWithTtlRequest { store: String::from("s"), key: String::from("k"), value: b"val".to_vec(), ttl_ms: 5_000 },
-    );
-    assert_wire_parity(
-      &KvIncrementReq { store: "s", key: "cnt", delta: -3, ttl_ms: Some(1_000) },
-      &kv::KvIncrementRequest { store: String::from("s"), key: String::from("cnt"), delta: -3, ttl_ms: Some(1_000) },
-    );
-    assert_wire_parity(&VariableGetReq { key: "API_URL" }, &variables::VariableGetRequest { key: String::from("API_URL") });
-    assert_wire_parity(
-      &RegisterRouteReq { method: "GET", path: "/items", event_name: "ev.items" },
-      &server::RegisterRouteRequest { method: String::from("GET"), path: String::from("/items"), event_name: String::from("ev.items") },
-    );
-    assert_wire_parity(&RegisterHeadHookReq { event_name: "head.seo", priority: 10 }, &ssr::RegisterHeadHookRequest { event_name: String::from("head.seo"), priority: 10 });
-    assert_wire_parity(
-      &RegisterSlotProviderReq { slot_name: "nav", source: BorrowedSlotProviderSource::Text("<nav/>"), priority: 1 },
+      &("nav", BorrowedSlotProviderSource::Text("<nav/>"), 1i32),
       &ssr::RegisterSlotProviderRequest { slot_name: String::from("nav"), source: ssr::SlotProviderSource::Text(String::from("<nav/>")), priority: 1 },
     );
     assert_wire_parity(
-      &RegisterSlotProviderReq { slot_name: "hero", source: BorrowedSlotProviderSource::Event("ev.hero"), priority: -2 },
+      &("hero", BorrowedSlotProviderSource::Event("ev.hero"), -2i32),
       &ssr::RegisterSlotProviderRequest { slot_name: String::from("hero"), source: ssr::SlotProviderSource::Event(String::from("ev.hero")), priority: -2 },
     );
   }
