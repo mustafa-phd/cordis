@@ -16,7 +16,7 @@ pub mod server {
   use std::sync::atomic::{AtomicU64, Ordering};
   use std::sync::{Arc, Mutex};
 
-  pub const DEFAULT_MAX_GLOBAL_ROUTES: usize = 1024;
+  pub use cordis_package_wasm::DEFAULT_MAX_GLOBAL_ROUTES;
   const STREAM_CHUNK_ENVELOPE_OVERHEAD: usize = 16;
   const MAX_CONSECUTIVE_EMPTY_CHUNKS: usize = 8;
 

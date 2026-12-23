@@ -20,7 +20,7 @@ pub const WASM_POLICY_STATUS: &str = "WASM-only (native .node/.so/.dylib/.dll fo
 pub const REDACTED_VALUE: &str = "[REDACTED]";
 pub const DEFAULT_WIT_VERSION: &str = "1.0.0";
 pub const SUPPORTED_WIT_VERSIONS: &[&str] = &["1.0.0"];
-pub const CORDIS_PLUGIN_WIT_V1_0_0: &str = include_str!("../../cordis-package-wasm/wit/plugin.wit");
+pub const CORDIS_PLUGIN_WIT_V1_0_0: &str = crate::scaffold::CANONICAL_CORDIS_PLUGIN_WIT;
 pub const CORDIS_PLUGIN_WIT: &str = CORDIS_PLUGIN_WIT_V1_0_0;
 
 pub fn dump_json(value: &ConfigValue) -> String {
