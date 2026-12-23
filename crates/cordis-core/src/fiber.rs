@@ -1710,7 +1710,7 @@ impl Fiber {
             sig.trigger();
         }
         let deadline = SharedDeadline::start(self.resolved_timeout(false));
-        let mut err = None;
+        let mut timeout_err = None;
         if let Err(d) = deadline
             .run(futures_util::future::poll_fn(|cx| {
                 let mut d = write(&self.inner.data);
@@ -1723,7 +1723,7 @@ impl Fiber {
             }))
             .await
         {
-            err.get_or_insert_with(|| self.timeout_err("dispose", d));
+            timeout_err.get_or_insert_with(|| self.timeout_err("dispose", d));
         }
         for imp in provisions.values() {
             self.inner.root.services.unregister_impl(imp);
@@ -1732,17 +1732,17 @@ impl Fiber {
             if imp.has_dependents()
                 && let Err(d) = deadline.run(imp.wait_until_released()).await
             {
-                err.get_or_insert_with(|| self.timeout_err("dispose", d));
+                timeout_err.get_or_insert_with(|| self.timeout_err("dispose", d));
                 break;
             }
         }
         while let Some(entry) = disposables.pop_back() {
-            if let Err(e) = deadline
-                .run(entry.dispose_async())
-                .await
-                .unwrap_or_else(|d| Err(self.timeout_err("dispose", d)))
-            {
-                err.get_or_insert(e);
+            match deadline.run(entry.dispose_async()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => self.report_error(e),
+                Err(d) => {
+                    timeout_err.get_or_insert_with(|| self.timeout_err("dispose", d));
+                }
             }
         }
         let deps = {
@@ -1759,7 +1759,7 @@ impl Fiber {
                 .services
                 .wake_contenders_if_vacant(&imp.name, imp.isolate);
         }
-        err.map_or(Ok(()), Err)
+        timeout_err.map_or(Ok(()), Err)
     }
 
     async fn unload_and_cleanup(&self) -> Result<(), CoreError> {

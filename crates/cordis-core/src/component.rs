@@ -1068,10 +1068,18 @@ impl ComponentRegistry {
             let Some(old_rt) = read(&self.inner.runtimes).get(&old_id).cloned() else {
                 continue;
             };
+            let inherit_live = new_c.provide.is_empty() && old_rt.provide().is_empty();
             for f in old_rt.fibers() {
                 let fid = f.id();
                 let fctx = f.ctx();
-                let provide = declared_provisions(&fctx, &new_c.provide);
+                let provide = if inherit_live {
+                    f.live_provisions()
+                        .into_iter()
+                        .map(|(svc, realm)| (svc, Some(realm)))
+                        .collect()
+                } else {
+                    declared_provisions(&fctx, &new_c.provide)
+                };
                 for (svc, _) in &provide {
                     let ids = overlay_providers.entry(svc.clone()).or_default();
                     if !ids.contains(&fid) {

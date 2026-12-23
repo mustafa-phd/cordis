@@ -393,3 +393,191 @@ async fn shared_dispose_deadline_bounds_multiple_slow_disposables() {
     assert_eq!(fiber.state(), FiberState::Disposed);
     assert!(timeout_seen.load(Ordering::SeqCst) >= 1);
 }
+
+#[tokio::test]
+async fn restart_with_failing_disposer_reports_error_and_reaches_active() {
+    let root = Context::new();
+    let reported = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let reported_cb = Arc::clone(&reported);
+    let _err_sub = root
+        .components()
+        .on_error(move |report| {
+            reported_cb.lock().unwrap().push(report.error.to_string());
+            Ok(())
+        })
+        .unwrap();
+
+    let apply_count = Arc::new(AtomicUsize::new(0));
+    let ac = Arc::clone(&apply_count);
+    let comp = Component::new(move |ctx| {
+        let run = ac.fetch_add(1, Ordering::SeqCst) + 1;
+        ctx.effect(
+            move || {
+                Ok(EffectOutput::sync(move || {
+                    Err(CoreError::custom(format!("disposer-a-run-{run}")))
+                }))
+            },
+            Some("disposer-a"),
+        )?;
+        ctx.effect(
+            move || {
+                Ok(EffectOutput::async_disposer(move || {
+                    Box::pin(async move { Err(CoreError::custom(format!("disposer-b-run-{run}"))) })
+                }))
+            },
+            Some("disposer-b"),
+        )?;
+        Ok(EffectOutput::None)
+    })
+    .with_name("FailingDisposerRestart");
+
+    let fiber = root.use_component(comp).unwrap();
+    fiber.await_active().await.unwrap();
+    assert_eq!(apply_count.load(Ordering::SeqCst), 1);
+
+    fiber.restart().unwrap();
+    fiber.await_active().await.unwrap();
+    assert_eq!(fiber.state(), FiberState::Active);
+    assert_eq!(apply_count.load(Ordering::SeqCst), 2);
+
+    let errors = reported.lock().unwrap();
+    assert!(
+        errors.iter().any(|e| e.contains("disposer-a-run-1")),
+        "expected disposer-a error to be reported, got: {errors:?}"
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("disposer-b-run-1")),
+        "expected disposer-b error to be reported, got: {errors:?}"
+    );
+}
+
+#[tokio::test]
+async fn dependency_reload_with_failing_disposer_reports_error_and_reaches_active() {
+    let root = Context::new();
+    let reported = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let reported_cb = Arc::clone(&reported);
+    let _err_sub = root
+        .components()
+        .on_error(move |report| {
+            reported_cb.lock().unwrap().push(report.error.to_string());
+            Ok(())
+        })
+        .unwrap();
+
+    let prov_v1 = Component::new(|ctx| {
+        ctx.provide_named("dep_svc", Arc::new(1u32))?;
+        Ok(EffectOutput::None)
+    })
+    .with_name("DepProvider");
+
+    let prov_fiber = root.use_component(prov_v1.clone()).unwrap();
+    prov_fiber.await_active().await.unwrap();
+
+    let seen_dep = Arc::new(AtomicUsize::new(0));
+    let seen_dep_cb = Arc::clone(&seen_dep);
+    let consumer = Component::new(move |ctx| {
+        let val = *ctx.service_named::<u32>("dep_svc")?;
+        seen_dep_cb.store(val as usize, Ordering::SeqCst);
+        Ok(EffectOutput::async_disposer(move || {
+            Box::pin(async move { Err(CoreError::custom(format!("consumer-dispose-v{val}"))) })
+        }))
+    })
+    .with_name("DepConsumer")
+    .with_inject(["dep_svc"]);
+
+    let consumer_fiber = root.use_component(consumer).unwrap();
+    consumer_fiber.await_active().await.unwrap();
+    assert_eq!(seen_dep.load(Ordering::SeqCst), 1);
+
+    // Replace provider with v2 so consumer reloads due to dependency change.
+    let prov_v2 = Component::new(|ctx| {
+        ctx.provide_named("dep_svc", Arc::new(2u32))?;
+        Ok(EffectOutput::None)
+    })
+    .with_name("DepProvider");
+    root.components().replace(&prov_v1, prov_v2);
+
+    prov_fiber.await_active().await.unwrap();
+    consumer_fiber.await_active().await.unwrap();
+    assert_eq!(consumer_fiber.state(), FiberState::Active);
+    assert_eq!(seen_dep.load(Ordering::SeqCst), 2);
+
+    let errors = reported.lock().unwrap();
+    assert!(
+        errors.iter().any(|e| e.contains("consumer-dispose-v1")),
+        "expected consumer dispose error to be reported, got: {errors:?}"
+    );
+}
+
+#[tokio::test]
+async fn mixed_disposer_error_and_timeout_reports_error_and_fails_with_timeout() {
+    let root = Context::new();
+    let reported = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let reported_cb = Arc::clone(&reported);
+    let _err_sub = root
+        .components()
+        .on_error(move |report| {
+            reported_cb.lock().unwrap().push(report.error.to_string());
+            Ok(())
+        })
+        .unwrap();
+
+    // Disposables run in LIFO order: register hung disposer first, failing disposer second,
+    // so the non-timeout error runs BEFORE the timeout and must not mask the timeout failure.
+    let comp = Component::new(|ctx| {
+        ctx.effect(
+            || {
+                Ok(EffectOutput::async_disposer(|| {
+                    Box::pin(async {
+                        std::future::pending::<()>().await;
+                        Ok(())
+                    })
+                }))
+            },
+            Some("hung-disposer"),
+        )?;
+        ctx.effect(
+            || {
+                Ok(EffectOutput::sync(|| {
+                    Err(CoreError::custom("early-non-timeout-dispose-err"))
+                }))
+            },
+            Some("failing-disposer"),
+        )?;
+        Ok(EffectOutput::None)
+    })
+    .with_name("MixedDisposeErrAndTimeout");
+
+    let fiber = root
+        .use_component_with(
+            comp,
+            Arc::new(()),
+            FiberOptions {
+                apply_timeout: None,
+                dispose_timeout: Some(Duration::from_millis(30)),
+            },
+        )
+        .unwrap();
+    fiber.await_active().await.unwrap();
+
+    fiber.restart().unwrap();
+    let snap = fiber.settle().await;
+    assert_eq!(snap.state(), FiberState::Failed);
+    let err = fiber.await_active().await.unwrap_err();
+    match err.kind() {
+        CoreErrorKind::Fiber(fe) => assert_eq!(fe.code, FiberErrorCode::Timeout),
+        other => panic!("expected FiberErrorCode::Timeout, got {other:?}"),
+    }
+
+    let errors = reported.lock().unwrap();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("early-non-timeout-dispose-err")),
+        "expected non-timeout disposer error to be reported, got: {errors:?}"
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("dispose timed out")),
+        "expected timeout error to be reported, got: {errors:?}"
+    );
+}
