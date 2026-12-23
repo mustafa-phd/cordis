@@ -114,8 +114,20 @@ For languages outside the five built-in presets (such as JavaScript or TypeScrip
   name: ./build/my_plugin.wasm
   source: .
   profile: polyglot
-  build: ["npx", "jco", "componentize", "src/plugin.js", "--wit", "wit", "--world-name", "plugin", "-o", "build/my_plugin.wasm"]
-  watch_extensions: ["js", "mjs", "wit"]
+  build:
+    [
+      'npx',
+      'jco',
+      'componentize',
+      'src/plugin.js',
+      '--wit',
+      'wit',
+      '--world-name',
+      'plugin',
+      '-o',
+      'build/my_plugin.wasm',
+    ]
+  watch_extensions: ['js', 'mjs', 'wit']
 ```
 
 Use the unified `cordis` CLI across both built-in presets and custom build commands:
@@ -281,8 +293,20 @@ Configure `cordis.yml` with an explicit `build` command and `watch_extensions` f
   name: ./build/cordis_example_wasm_plugin_js.wasm
   source: .
   profile: polyglot
-  build: ["npx", "jco", "componentize", "src/plugin.js", "--wit", "wit", "--world-name", "plugin", "-o", "build/cordis_example_wasm_plugin_js.wasm"]
-  watch_extensions: ["js", "mjs", "wit"]
+  build:
+    [
+      'npx',
+      'jco',
+      'componentize',
+      'src/plugin.js',
+      '--wit',
+      'wit',
+      '--world-name',
+      'plugin',
+      '-o',
+      'build/cordis_example_wasm_plugin_js.wasm',
+    ]
+  watch_extensions: ['js', 'mjs', 'wit']
 ```
 
 See [`examples/wasm-plugin-js`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin-js).
@@ -304,8 +328,8 @@ Configure `cordis.yml` with an explicit `build` command (for example `npm run bu
   name: ./build/cordis_example_wasm_plugin_ts.wasm
   source: .
   profile: polyglot
-  build: ["npm", "run", "build"]
-  watch_extensions: ["ts", "wit", "json"]
+  build: ['npm', 'run', 'build']
+  watch_extensions: ['ts', 'wit', 'json']
 ```
 
 See [`examples/wasm-plugin-ts`](https://github.com/cordiverse/cordis/tree/main/examples/wasm-plugin-ts).
