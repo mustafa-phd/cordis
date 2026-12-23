@@ -22,7 +22,7 @@ use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{Semaphore, TryAcquireError, mpsc, watch};
 use wasmtime::component::{Component as WasmComponent, Linker};
 use wasmtime::{Cache, CacheConfig, Config, Engine, EngineWeak, InstanceAllocationStrategy, PoolingAllocationConfig, Store, Trap, UpdateDeadline};
 
@@ -116,26 +116,70 @@ impl CompiledWasmPlugin {
   }
 }
 
+const INLINE_FIBER_STACK_CAP: usize = 8;
+
+#[derive(Clone)]
+enum ActivePluginStack {
+  Inline { items: [u64; INLINE_FIBER_STACK_CAP], len: u8 },
+  Spilled(Vec<u64>),
+}
+
+impl ActivePluginStack {
+  #[inline]
+  fn single(fiber_id: u64) -> Self {
+    let mut items = [0u64; INLINE_FIBER_STACK_CAP];
+    items[0] = fiber_id;
+    Self::Inline { items, len: 1 }
+  }
+
+  #[inline]
+  fn push_cloned(&self, fiber_id: u64) -> Self {
+    match self {
+      Self::Inline { items, len } => {
+        let n = usize::from(*len);
+        if n < INLINE_FIBER_STACK_CAP {
+          let mut next = *items;
+          next[n] = fiber_id;
+          Self::Inline { items: next, len: *len + 1 }
+        } else {
+          let mut vec = Vec::with_capacity(n + 1);
+          vec.extend_from_slice(&items[..n]);
+          vec.push(fiber_id);
+          Self::Spilled(vec)
+        }
+      }
+      Self::Spilled(vec) => {
+        let mut next = Vec::with_capacity(vec.len() + 1);
+        next.extend_from_slice(vec);
+        next.push(fiber_id);
+        Self::Spilled(next)
+      }
+    }
+  }
+
+  #[inline]
+  fn count(&self, fiber_id: u64) -> usize {
+    let slice = match self {
+      Self::Inline { items, len } => &items[..usize::from(*len)],
+      Self::Spilled(vec) => vec.as_slice(),
+    };
+    slice.iter().filter(|&&id| id == fiber_id).count()
+  }
+}
+
 tokio::task_local! {
-  static ACTIVE_PLUGIN_STACK: Vec<u64>;
+  static ACTIVE_PLUGIN_STACK: ActivePluginStack;
 }
 
 pub(crate) fn active_plugin_fiber_depth(fiber_id: u64) -> usize {
-  ACTIVE_PLUGIN_STACK.try_with(|s| s.iter().filter(|&&id| id == fiber_id).count()).unwrap_or(0)
+  ACTIVE_PLUGIN_STACK.try_with(|s| s.count(fiber_id)).unwrap_or(0)
 }
 
 pub(crate) async fn with_active_plugin_fiber<F, T>(fiber_id: u64, fut: F) -> T
 where
   F: Future<Output = T>,
 {
-  let mut next = ACTIVE_PLUGIN_STACK
-    .try_with(|s| {
-      let mut v = Vec::with_capacity(s.len() + 1);
-      v.extend_from_slice(s);
-      v
-    })
-    .unwrap_or_else(|_| Vec::with_capacity(1));
-  next.push(fiber_id);
+  let next = ACTIVE_PLUGIN_STACK.try_with(|s| s.push_cloned(fiber_id)).unwrap_or_else(|_| ActivePluginStack::single(fiber_id));
   ACTIVE_PLUGIN_STACK.scope(next, fut).await
 }
 
@@ -146,13 +190,71 @@ async fn run_with_timeout<T, F: Future<Output = T>>(timeout: Option<Duration>, f
   }
 }
 
-async fn race_disposed<T, F: Future<Output = T>>(dispose_rx: &mut watch::Receiver<bool>, fut: F) -> Option<T> {
-  if *dispose_rx.borrow() {
+async fn race_disposed_lazy<T, F: Future<Output = T>>(disposed: &AtomicBool, dispose_tx: &watch::Sender<bool>, dispose_rx: &mut Option<watch::Receiver<bool>>, fut: F) -> Option<T> {
+  if disposed.load(Ordering::Acquire) {
     return None;
   }
-  match select(pin!(dispose_rx.wait_for(|&d| d)), pin!(fut)).await {
+  let mut fut = pin!(fut);
+  if let Some(val) = std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+    std::task::Poll::Ready(val) => std::task::Poll::Ready(Some(val)),
+    std::task::Poll::Pending => std::task::Poll::Ready(None),
+  })
+  .await
+  {
+    return Some(val);
+  }
+  let rx = dispose_rx.get_or_insert_with(|| dispose_tx.subscribe());
+  if *rx.borrow() || disposed.load(Ordering::Acquire) {
+    return None;
+  }
+  match select(pin!(rx.wait_for(|&d| d)), fut).await {
     Either::Left(_) => None,
     Either::Right((val, _)) => Some(val),
+  }
+}
+
+async fn race_disposed_with_deadline<T, F: Future<Output = T>>(
+  disposed: &AtomicBool, dispose_tx: &watch::Sender<bool>, dispose_rx: &mut Option<watch::Receiver<bool>>, timeout: Option<Duration>, deadline: &mut Option<Option<tokio::time::Instant>>, fut: F,
+) -> Option<Result<T, Duration>> {
+  if disposed.load(Ordering::Acquire) {
+    return None;
+  }
+  if let (Some(dur), Some(Some(dl))) = (timeout, *deadline)
+    && tokio::time::Instant::now() >= dl
+  {
+    return Some(Err(dur));
+  }
+  let mut fut = pin!(fut);
+  if let Some(val) = std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+    std::task::Poll::Ready(val) => std::task::Poll::Ready(Some(val)),
+    std::task::Poll::Pending => std::task::Poll::Ready(None),
+  })
+  .await
+  {
+    return Some(Ok(val));
+  }
+  let rx = dispose_rx.get_or_insert_with(|| dispose_tx.subscribe());
+  if *rx.borrow() || disposed.load(Ordering::Acquire) {
+    return None;
+  }
+  match timeout {
+    Some(dur) => {
+      let dl = *deadline.get_or_insert_with(|| tokio::time::Instant::now().checked_add(dur));
+      match dl {
+        Some(instant) => match select(pin!(rx.wait_for(|&d| d)), pin!(tokio::time::timeout_at(instant, fut))).await {
+          Either::Left(_) => None,
+          Either::Right((res, _)) => Some(res.map_err(|_| dur)),
+        },
+        None => match select(pin!(rx.wait_for(|&d| d)), fut).await {
+          Either::Left(_) => None,
+          Either::Right((val, _)) => Some(Ok(val)),
+        },
+      }
+    }
+    None => match select(pin!(rx.wait_for(|&d| d)), fut).await {
+      Either::Left(_) => None,
+      Either::Right((val, _)) => Some(Ok(val)),
+    },
   }
 }
 
@@ -320,12 +422,17 @@ impl WasmPluginHandle {
       );
     }
     let timeout = self.pool.factory.limits.max_call_duration;
-    let mut dispose_rx = self.pool.dispose_tx.subscribe();
-    let _permit = match race_disposed(&mut dispose_rx, run_with_timeout(timeout, self.pool.permits.acquire())).await {
-      None => return Err(disposed()),
-      Some(Ok(Ok(permit))) => permit,
-      Some(Ok(Err(_))) => return Err(disposed()),
-      Some(Err(dur)) => return Err(timed_out(dur)),
+    let mut deadline: Option<Option<tokio::time::Instant>> = None;
+    let mut dispose_rx: Option<watch::Receiver<bool>> = None;
+    let _permit = match self.pool.permits.try_acquire() {
+      Ok(permit) => permit,
+      Err(TryAcquireError::Closed) => return Err(disposed()),
+      Err(TryAcquireError::NoPermits) => match race_disposed_with_deadline(&self.pool.disposed, &self.pool.dispose_tx, &mut dispose_rx, timeout, &mut deadline, self.pool.permits.acquire()).await {
+        None => return Err(disposed()),
+        Some(Ok(Ok(permit))) => permit,
+        Some(Ok(Err(_))) => return Err(disposed()),
+        Some(Err(dur)) => return Err(timed_out(dur)),
+      },
     };
     if self.pool.disposed.load(Ordering::Acquire) {
       return Err(disposed());
@@ -336,7 +443,7 @@ impl WasmPluginHandle {
     let maybe_idle = self.pool.lock_idle().pop();
     let mut live = match maybe_idle {
       Some(l) => l,
-      None => match race_disposed(&mut dispose_rx, self.pool.factory.instantiate_and_apply()).await {
+      None => match race_disposed_lazy(&self.pool.disposed, &self.pool.dispose_tx, &mut dispose_rx, self.pool.factory.instantiate_and_apply()).await {
         Some(res) => res?,
         None => return Err(disposed()),
       },
@@ -349,8 +456,8 @@ impl WasmPluginHandle {
     }
     live.arm_epoch_deadline();
     live.store.data_mut().set_active_event_hops(hops);
-    let started = Instant::now();
-    let call_outcome = race_disposed(&mut dispose_rx, run_with_timeout(timeout, with_active_plugin_fiber(fiber_id, f(&mut live)))).await;
+    let started = self.pool.factory.observer.as_ref().map(|_| Instant::now());
+    let call_outcome = race_disposed_with_deadline(&self.pool.disposed, &self.pool.dispose_tx, &mut dispose_rx, timeout, &mut deadline, with_active_plugin_fiber(fiber_id, f(&mut live))).await;
     let result = match call_outcome {
       None => {
         drop(live);
@@ -358,14 +465,14 @@ impl WasmPluginHandle {
       }
       Some(Ok(res)) => res,
       Some(Err(dur)) => {
-        if let Some(obs) = &self.pool.factory.observer {
+        if let (Some(obs), Some(started)) = (&self.pool.factory.observer, started) {
           obs.record_invocation(0, u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
         }
         drop(live);
         return Err(timed_out(dur));
       }
     };
-    if let Some(obs) = &self.pool.factory.observer {
+    if let (Some(obs), Some(started)) = (&self.pool.factory.observer, started) {
       let rem = live.store.get_fuel().unwrap_or(initial_fuel);
       obs.record_invocation(initial_fuel.saturating_sub(rem), u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
     }
