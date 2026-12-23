@@ -16,6 +16,44 @@ struct RecordingExporter {
   fail: AtomicBool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+struct TempDirGuard(std::path::PathBuf);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl TempDirGuard {
+  fn new(prefix: &str) -> Self {
+    static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("cordis-logger-{prefix}-{}-{id}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir_all(&path).expect("create temp test dir");
+    Self(path)
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::ops::Deref for TempDirGuard {
+  type Target = std::path::Path;
+
+  fn deref(&self) -> &Self::Target {
+    &self.0
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl AsRef<std::path::Path> for TempDirGuard {
+  fn as_ref(&self) -> &std::path::Path {
+    &self.0
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for TempDirGuard {
+  fn drop(&mut self) {
+    let _ = std::fs::remove_dir_all(&self.0);
+  }
+}
+
 impl RecordingExporter {
   fn new(config: ExporterConfig) -> Self {
     Self { config, records: Mutex::new(Vec::new()), fail: AtomicBool::new(false) }
@@ -215,14 +253,6 @@ fn formatting_sanitization_and_postcard_round_trip() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn file_exporter_formats_size_and_daily_rotation() {
-  static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
-  let make_dir = || {
-    let dir = std::env::temp_dir().join(format!("cordis-logger-test-{}-{}", std::process::id(), NEXT_ID.fetch_add(1, Ordering::Relaxed)));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-  };
-
   assert_eq!(RotationPolicy::parse("none").unwrap(), RotationPolicy::None);
   assert_eq!(RotationPolicy::parse("daily").unwrap(), RotationPolicy::Daily);
   assert_eq!(RotationPolicy::parse("size:64kb").unwrap(), RotationPolicy::Size(64 * 1024));
@@ -231,7 +261,7 @@ fn file_exporter_formats_size_and_daily_rotation() {
   assert!(RotationPolicy::parse("invalid").is_err());
 
   // Size rotation with JSON format and max_files pruning.
-  let dir = make_dir();
+  let dir = TempDirGuard::new("test");
   let log_path = dir.join("app.log");
   let cfg = FileExporterConfig::new(&log_path).with_rotation(RotationPolicy::Size(40)).with_max_files(2).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Json));
   let exporter = FileExporter::new(cfg).expect("create file exporter");
@@ -256,10 +286,9 @@ fn file_exporter_formats_size_and_daily_rotation() {
   assert!((1..=2).contains(&rotated_count), "expected 1..=2 rotated files, got {entries:?}");
   let active = std::fs::read_to_string(&log_path).expect("read active log");
   assert!(active.contains("line-4-payload"));
-  let _ = std::fs::remove_dir_all(&dir);
 
   // Daily rotation and length-prefixed Postcard framing.
-  let dir2 = make_dir();
+  let dir2 = TempDirGuard::new("test");
   let postcard_path = dir2.join("events.bin");
   let cfg2 = FileExporterConfig::new(&postcard_path).with_rotation(RotationPolicy::Daily).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Postcard));
   let exporter2 = FileExporter::new(cfg2).expect("create postcard file exporter");
@@ -287,7 +316,6 @@ fn file_exporter_formats_size_and_daily_rotation() {
   let len = u32::from_be_bytes(raw[..4].try_into().unwrap()) as usize;
   let decoded = Message::from_postcard(&raw[4..4 + len]).expect("decode postcard");
   assert_eq!(decoded, next_day);
-  let _ = std::fs::remove_dir_all(&dir2);
 }
 
 #[test]
@@ -453,9 +481,7 @@ fn console_exporter_buffers_info_debug_and_flushes_on_warn_error_flush_drop() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn concurrent_file_exporter_rotation_respects_max_files() {
-  let dir = std::env::temp_dir().join(format!("cordis-logger-concurrent-rot-{}", std::process::id()));
-  let _ = std::fs::remove_dir_all(&dir);
-  std::fs::create_dir_all(&dir).unwrap();
+  let dir = TempDirGuard::new("concurrent-rot");
 
   let log_path = dir.join("concurrent.log");
   let cfg = FileExporterConfig::new(&log_path).with_rotation(RotationPolicy::Size(160)).with_max_files(3).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Json));
@@ -492,7 +518,6 @@ fn concurrent_file_exporter_rotation_respects_max_files() {
     let parsed: serde_json::Value = serde_json::from_str(line).expect("each active log line must be valid JSON");
     assert_eq!(parsed["name"], "worker");
   }
-  let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -662,20 +687,12 @@ fn postcard_decoding_rejects_trailing_and_truncated_bytes() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn file_exporter_numeric_rotation_retains_newest_past_ten_and_daily_or_size() {
-  static NEXT_ID: AtomicUsize = AtomicUsize::new(100);
-  let make_dir = || {
-    let dir = std::env::temp_dir().join(format!("cordis-logger-rot-num-{}-{}", std::process::id(), NEXT_ID.fetch_add(1, Ordering::Relaxed)));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-  };
-
   let day_ms: u64 = 86_400_000;
   let now_day = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() / 86_400;
 
   // 1. Trigger 13 size rotations (seq 1..=13) with max_files(3).
   // Lexicographic sort would wrongly retain .7/.8/.9; numeric (day, seq) must retain .11/.12/.13.
-  let dir = make_dir();
+  let dir = TempDirGuard::new("rot-num");
   let log_path = dir.join("app.log");
   let cfg = FileExporterConfig::new(&log_path).with_rotation(RotationPolicy::Size(20)).with_max_files(3).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Pretty));
   let exporter = FileExporter::new(cfg).expect("create file exporter");
@@ -702,10 +719,9 @@ fn file_exporter_numeric_rotation_retains_newest_past_ten_and_daily_or_size() {
   assert!(std::fs::read_to_string(dir.join(format!("app.log.{now_day}.11"))).unwrap().contains("payload-record-10"));
   assert!(std::fs::read_to_string(dir.join(format!("app.log.{now_day}.13"))).unwrap().contains("payload-record-12"));
   assert!(std::fs::read_to_string(&log_path).unwrap().contains("payload-record-13"));
-  let _ = std::fs::remove_dir_all(&dir);
 
   // 2. DailyOrSize across both size limit and a digit-width day rollover (now_day -> 100_000).
-  let dir2 = make_dir();
+  let dir2 = TempDirGuard::new("rot-num");
   let log_path2 = dir2.join("combo.log");
   let cfg2 = FileExporterConfig::new(&log_path2).with_rotation(RotationPolicy::DailyOrSize(32)).with_max_files(2).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Pretty));
   let exporter2 = FileExporter::new(cfg2).expect("create daily-or-size exporter");
@@ -738,10 +754,9 @@ fn file_exporter_numeric_rotation_retains_newest_past_ten_and_daily_or_size() {
   let mut expected2 = vec![format!("combo.log.{now_day}.3"), format!("combo.log.{future_day}.1")];
   expected2.sort();
   assert_eq!(rotated2, expected2, "must stamp rollover with prior day, reset seq on future_day, and retain newest archives numerically");
-  let _ = std::fs::remove_dir_all(&dir2);
 
   // 3. max_files(0) prunes all rotated files while keeping the active file.
-  let dir3 = make_dir();
+  let dir3 = TempDirGuard::new("rot-num");
   let log_path3 = dir3.join("zero.log");
   let cfg3 = FileExporterConfig::new(&log_path3).with_rotation(RotationPolicy::Size(16)).with_max_files(0);
   let exporter3 = FileExporter::new(cfg3).expect("create zero-retention exporter");
@@ -762,7 +777,6 @@ fn file_exporter_numeric_rotation_retains_newest_past_ten_and_daily_or_size() {
   let rotated3: Vec<String> = std::fs::read_dir(&dir3).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("zero.log.")).collect();
   assert!(rotated3.is_empty(), "max_files(0) must prune all rotated files, got {rotated3:?}");
   assert!(std::fs::read_to_string(&log_path3).unwrap().contains("zero-retention-msg-2"));
-  let _ = std::fs::remove_dir_all(&dir3);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -779,9 +793,7 @@ fn e2e_control_character_sanitization_prevents_log_injection() {
     }
   }
 
-  let dir = std::env::temp_dir().join(format!("cordis-logger-sanitize-e2e-{}", std::process::id()));
-  let _ = std::fs::remove_dir_all(&dir);
-  std::fs::create_dir_all(&dir).unwrap();
+  let dir = TempDirGuard::new("sanitize-e2e");
   let pretty_file = dir.join("pretty.log");
   let json_file = dir.join("json.log");
 
@@ -823,8 +835,6 @@ fn e2e_control_character_sanitization_prevents_log_injection() {
   assert_eq!(parsed["name"], "auth\n[E] forged");
   assert_eq!(parsed["msg"], "login\r\n[E] forged-line\x1b[0m");
   assert_eq!(parsed["user\rkey"], "alice\x1b[31m\x00\tok");
-
-  let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -896,16 +906,6 @@ fn conformance_child_bindings_level_parsing_and_invalid_env_fallback() {
 }
 
 #[cfg(unix)]
-fn unique_unix_test_dir(tag: &str) -> std::path::PathBuf {
-  static NEXT: AtomicUsize = AtomicUsize::new(0);
-  let n = NEXT.fetch_add(1, Ordering::Relaxed);
-  let dir = std::env::temp_dir().join(format!("cordis-logger-nofollow-{tag}-{}-{n}", std::process::id()));
-  let _ = std::fs::remove_dir_all(&dir);
-  std::fs::create_dir_all(&dir).expect("create temp test dir");
-  dir
-}
-
-#[cfg(unix)]
 fn sample_message(sn: u64, ts: u64, text: &str) -> Message {
   Message { sn, ts, name: Arc::from("svc"), kind: LoggerType::Info, level: LoggerLevel::Info.as_u8(), args: vec![text.into()], fiber: None, bindings: BTreeMap::new() }
 }
@@ -915,7 +915,7 @@ fn sample_message(sn: u64, ts: u64, text: &str) -> Message {
 fn file_exporter_new_rejects_symlink_without_modifying_target() {
   use std::os::unix::fs::symlink;
 
-  let dir = unique_unix_test_dir("new-symlink");
+  let dir = TempDirGuard::new("nofollow-new-symlink");
   let target = dir.join("target.txt");
   let link = dir.join("app.log");
   std::fs::write(&target, "sentinel-content\n").expect("write sentinel target");
@@ -931,8 +931,6 @@ fn file_exporter_new_rejects_symlink_without_modifying_target() {
   symlink(&missing_target, &dangling).expect("create dangling symlink");
   assert!(FileExporter::new(FileExporterConfig::new(&dangling)).is_err(), "FileExporter::new must reject dangling symlink");
   assert!(!missing_target.exists(), "dangling symlink target must not be created");
-
-  let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(unix)]
@@ -940,7 +938,7 @@ fn file_exporter_new_rejects_symlink_without_modifying_target() {
 fn file_exporter_rotation_rejects_symlink_swapped_before_rotation() {
   use std::os::unix::fs::symlink;
 
-  let dir = unique_unix_test_dir("rotate-symlink");
+  let dir = TempDirGuard::new("nofollow-rotate-symlink");
   let log_path = dir.join("app.log");
   let target = dir.join("target.txt");
   std::fs::write(&target, "do-not-touch\n").expect("write sentinel target");
@@ -963,14 +961,12 @@ fn file_exporter_rotation_rejects_symlink_swapped_before_rotation() {
 
   let rotated: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("app.log.")).collect();
   assert!(rotated.is_empty(), "symlink must not be renamed into a rotated archive, got {rotated:?}");
-
-  let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(unix)]
 #[test]
 fn file_exporter_new_rejects_non_regular_files() {
-  let dir = unique_unix_test_dir("non-regular");
+  let dir = TempDirGuard::new("nofollow-non-regular");
 
   // 1. Directory path must be rejected.
   let subdir = dir.join("dir.log");
@@ -989,14 +985,12 @@ fn file_exporter_new_rejects_non_regular_files() {
   let status = std::process::Command::new("mkfifo").arg(&fifo).status().expect("invoke mkfifo");
   assert!(status.success(), "mkfifo must succeed");
   assert!(FileExporter::new(FileExporterConfig::new(&fifo)).is_err(), "FileExporter::new must reject a FIFO without blocking");
-
-  let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(unix)]
 #[test]
 fn file_exporter_rotation_recovers_after_external_removal_and_propagates_rename_errors() {
-  let dir = unique_unix_test_dir("external-removal");
+  let dir = TempDirGuard::new("nofollow-external-removal");
   let log_path = dir.join("recover.log");
   let cfg = FileExporterConfig::new(&log_path).with_rotation(RotationPolicy::Size(16)).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Pretty));
   let exporter = FileExporter::new(cfg).expect("create file exporter");
@@ -1032,17 +1026,12 @@ fn file_exporter_rotation_recovers_after_external_removal_and_propagates_rename_
   exporter.flush();
   assert!(exporter.last_error().is_none(), "successful rotation must clear last_error");
   assert!(blocking_dir.is_file(), "rotation sequence counter must not advance on failed rename; expected seq 2 archive");
-
-  let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn file_exporter_same_day_restart_and_collision_avoidance() {
-  static NEXT_ID: AtomicUsize = AtomicUsize::new(200);
-  let dir = std::env::temp_dir().join(format!("cordis-logger-restart-{}-{}", std::process::id(), NEXT_ID.fetch_add(1, Ordering::Relaxed)));
-  let _ = std::fs::remove_dir_all(&dir);
-  std::fs::create_dir_all(&dir).unwrap();
+  let dir = TempDirGuard::new("restart");
   let log_path = dir.join("app.log");
 
   let day_ms: u64 = 86_400_000;
@@ -1092,17 +1081,12 @@ fn file_exporter_same_day_restart_and_collision_avoidance() {
   assert_eq!(std::fs::read_to_string(&archive3).unwrap(), "external-preexisting-archive-3\n", "pre-existing .3 archive must not be overwritten");
   assert!(archive4.is_file(), "rotation must advance past collision to .4");
   assert!(std::fs::read_to_string(&archive4).unwrap().contains("run2-first-record-payload"));
-
-  let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn file_exporter_midnight_rollover_stamps_prior_day_and_resets_sequence() {
-  static NEXT_ID: AtomicUsize = AtomicUsize::new(300);
-  let dir = std::env::temp_dir().join(format!("cordis-logger-rollover-{}-{}", std::process::id(), NEXT_ID.fetch_add(1, Ordering::Relaxed)));
-  let _ = std::fs::remove_dir_all(&dir);
-  std::fs::create_dir_all(&dir).unwrap();
+  let dir = TempDirGuard::new("rollover");
   let log_path = dir.join("app.log");
 
   let day_ms: u64 = 86_400_000;
@@ -1154,17 +1138,12 @@ fn file_exporter_midnight_rollover_stamps_prior_day_and_resets_sequence() {
 
   assert_eq!(std::fs::read_to_string(&preseeded).unwrap(), "preseeded-day-after-5\n");
   assert!(dir.join(format!("app.log.{day_after}.6")).is_file(), "rollover into day with existing .5 must advance to .6");
-
-  let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn file_exporter_prune_rotated_preserves_unrelated_sibling_files() {
-  static NEXT_ID: AtomicUsize = AtomicUsize::new(400);
-  let dir = std::env::temp_dir().join(format!("cordis-logger-prune-siblings-{}-{}", std::process::id(), NEXT_ID.fetch_add(1, Ordering::Relaxed)));
-  let _ = std::fs::remove_dir_all(&dir);
-  std::fs::create_dir_all(&dir).unwrap();
+  let dir = TempDirGuard::new("prune-siblings");
   let log_path = dir.join("app.log");
 
   // Create unrelated sibling files sharing the `app.log.` prefix and malformed numeric-like names.
@@ -1211,8 +1190,6 @@ fn file_exporter_prune_rotated_preserves_unrelated_sibling_files() {
   for (name, content) in siblings {
     assert_eq!(std::fs::read_to_string(dir.join(name)).expect("sibling must remain intact"), content, "sibling {name} was altered or deleted");
   }
-
-  let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1490,7 +1467,7 @@ fn console_exporter_non_blocking_backpressure_and_drop_recovery() {
 fn file_exporter_prune_rotated_skips_symlinks_without_modifying_target() {
   use std::os::unix::fs::symlink;
 
-  let dir = unique_unix_test_dir("prune-symlink");
+  let dir = TempDirGuard::new("nofollow-prune-symlink");
   let log_path = dir.join("app.log");
   let target = dir.join("sentinel.txt");
   std::fs::write(&target, "do-not-delete\n").expect("write sentinel");
@@ -1516,8 +1493,6 @@ fn file_exporter_prune_rotated_skips_symlinks_without_modifying_target() {
   assert!(std::fs::symlink_metadata(&symlink_archive).expect("symlink archive must remain").file_type().is_symlink());
   assert_eq!(std::fs::read_to_string(&target).expect("read sentinel"), "do-not-delete\n");
   assert!(!regular_old.exists(), "older regular archive must be pruned");
-
-  let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1534,9 +1509,7 @@ fn logger_service_flush_drains_console_and_rotating_file_exporters() {
     }
   }
 
-  let dir = std::env::temp_dir().join(format!("cordis-logger-svc-flush-{}", std::process::id()));
-  let _ = std::fs::remove_dir_all(&dir);
-  std::fs::create_dir_all(&dir).unwrap();
+  let dir = TempDirGuard::new("svc-flush");
   let log_path = dir.join("svc.log");
 
   let console_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
@@ -1571,8 +1544,6 @@ fn logger_service_flush_drains_console_and_rotating_file_exporters() {
     assert!(console_text.contains(&needle), "console missing {needle}");
     assert!(file_lines.iter().any(|l| l.contains(&needle)), "files missing {needle}");
   }
-
-  let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1814,10 +1785,7 @@ fn concurrent_exporter_failure_suppression_atomic_no_duplicates_or_regression() 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn file_exporter_restart_continuity_and_sibling_preservation_edge_cases() {
-  static NEXT_ID: AtomicUsize = AtomicUsize::new(500);
-  let dir = std::env::temp_dir().join(format!("cordis-logger-hardening-{}-{}", std::process::id(), NEXT_ID.fetch_add(1, Ordering::Relaxed)));
-  let _ = std::fs::remove_dir_all(&dir);
-  std::fs::create_dir_all(&dir).unwrap();
+  let dir = TempDirGuard::new("hardening");
   let log_path = dir.join("app.log");
 
   // Extra malformed sibling names including trailing segments, negative signs, and u64 overflow.
@@ -1865,6 +1833,29 @@ fn file_exporter_restart_continuity_and_sibling_preservation_edge_cases() {
   for (name, content) in siblings {
     assert_eq!(std::fs::read_to_string(dir.join(name)).expect("sibling must remain intact"), content, "sibling {name} was altered or deleted");
   }
+}
 
-  let _ = std::fs::remove_dir_all(&dir);
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn temp_dir_guard_cleans_up_on_drop_and_panic() {
+  let normal_path = {
+    let dir = TempDirGuard::new("guard-drop");
+    let file = dir.join("probe.txt");
+    std::fs::write(&file, "ok").unwrap();
+    assert!(file.is_file());
+    dir.to_path_buf()
+  };
+  assert!(!normal_path.exists(), "TempDirGuard must remove directory on normal drop");
+
+  let panic_path = Arc::new(Mutex::new(None));
+  let panic_path_ref = Arc::clone(&panic_path);
+  let res = std::panic::catch_unwind(move || {
+    let dir = TempDirGuard::new("guard-panic");
+    std::fs::write(dir.join("probe.txt"), "panic").unwrap();
+    *panic_path_ref.lock().unwrap() = Some(dir.to_path_buf());
+    panic!("simulated test failure");
+  });
+  assert!(res.is_err());
+  let created = panic_path.lock().unwrap().clone().expect("path recorded before panic");
+  assert!(!created.exists(), "TempDirGuard must remove directory on panic unwind");
 }
