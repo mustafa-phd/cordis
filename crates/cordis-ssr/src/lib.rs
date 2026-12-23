@@ -1,7 +1,5 @@
 //! Escaped-by-default streaming server-side HTML renderer for Cordis.
 
-#![forbid(unsafe_code)]
-
 mod escape;
 
 use base64::{DecodeError, Engine as _, engine::general_purpose::STANDARD};

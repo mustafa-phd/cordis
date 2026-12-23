@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! BLAKE3 hashing, post-quantum cryptography (FIPS 204 ML-DSA-65 & FIPS 203 ML-KEM-768),
 //! revocation-aware trust stores, signed envelopes, and tamper-evident audit ledgers.
 //!

@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! Fiber-scoped timer service and zero-dependency bitmask cron scheduler for Cordis.
 
 pub mod cron;

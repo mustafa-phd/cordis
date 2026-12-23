@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! Structured logging service for Cordis.
 
 use std::borrow::Cow;

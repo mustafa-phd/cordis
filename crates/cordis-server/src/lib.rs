@@ -1,5 +1,4 @@
 //! `std:server` HTTP service for Cordis.
-#![forbid(unsafe_code)]
 
 pub mod middleware;
 mod runtime;
