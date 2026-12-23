@@ -8,6 +8,7 @@ use cordis_http::{
   AbortController, HeaderPatch, Http, HttpConfig, HttpErrorCode, RedirectMode, RequestBody, RequestConfig, RetryConfig, compute_backoff_delay, merge_headers, parse_retry_after, parse_retry_after_at,
   resolve_retry_policy, resolve_url, sanitize_url,
 };
+use tokio::sync::Notify;
 
 use crate::harness::spawn_http_server;
 
@@ -160,7 +161,18 @@ async fn status_error_validate_status_and_sanitize_url() {
 
 #[tokio::test]
 async fn timeout_and_abort_signal() {
-  let (base, server) = spawn_http_server(|_, _, _, _| async move { std::future::pending().await }).await;
+  let mid_flight_received = Arc::new(Notify::new());
+  let mid_flight_srv = Arc::clone(&mid_flight_received);
+  let (base, server) = spawn_http_server(move |_, path, _, _| {
+    let mid_flight_srv = Arc::clone(&mid_flight_srv);
+    async move {
+      if path == "/abort-mid-flight" {
+        mid_flight_srv.notify_one();
+      }
+      std::future::pending().await
+    }
+  })
+  .await;
 
   let ctx = Context::new();
   let http = Http::register(&ctx, HttpConfig::default()).unwrap();
@@ -181,11 +193,13 @@ async fn timeout_and_abort_signal() {
   // Mid-flight abort
   let controller2 = AbortController::new();
   let signal2 = controller2.signal();
-  tokio::spawn(async move {
-    tokio::time::sleep(Duration::from_millis(60)).await;
+  let mid_flight_url = format!("{base}/abort-mid-flight");
+  let aborter = tokio::spawn(async move {
+    mid_flight_received.notified().await;
     controller2.abort("mid-flight");
   });
-  let err2 = http.get(&slow_url).signal(signal2).send().await.unwrap_err();
+  let err2 = http.get(&mid_flight_url).signal(signal2).send().await.unwrap_err();
+  aborter.await.unwrap();
   assert_eq!(err2.code(), Some(HttpErrorCode::Aborted));
 
   server.abort();
