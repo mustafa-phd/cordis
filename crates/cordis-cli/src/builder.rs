@@ -389,7 +389,8 @@ pub fn validate_rust_plugin_source(dir: &Path, id: &str) -> Result<()> {
       return Err(pol(format!("build.rs is forbidden in {lbl}")));
     }
     let mpath = inside(&cdir.join("Cargo.toml"), &format!("{lbl} Cargo.toml"))?;
-    let parsed: toml::Value = toml::from_str(&std::fs::read_to_string(&mpath).map_err(|e| pol(e.to_string()))?).map_err(|e| pol(format!("invalid {lbl} Cargo.toml: {e}")))?;
+    let parsed: toml::Value =
+      toml::from_str(&crate::io::read_bounded_string(&mpath, crate::io::MAX_CONFIG_FILE_BYTES).map_err(|e| pol(e.to_string()))?).map_err(|e| pol(format!("invalid {lbl} Cargo.toml: {e}")))?;
     if tget(&parsed, "package", "build").is_some_and(|b| b.as_bool() != Some(false)) {
       return Err(pol(format!("custom package.build is forbidden in {lbl}")));
     }
@@ -598,12 +599,12 @@ pub async fn build_single_plugin_with_signing_and_env(spec: &ResolvedPluginBuild
   };
   let bytes = match src {
     Some(p) => {
-      let b = std::fs::read(&p).map_err(|e| bctx("read artifact", e))?;
+      let b = crate::io::read_bounded_bytes(&p, crate::io::MAX_WASM_FILE_BYTES).map_err(|e| bctx("read artifact", e))?;
       atomic_write_wasm(&spec.output_path, &b)?;
       b
     }
     None => {
-      let b = std::fs::read(&spec.output_path).map_err(|e| bctx("read output", e))?;
+      let b = crate::io::read_bounded_bytes(&spec.output_path, crate::io::MAX_WASM_FILE_BYTES).map_err(|e| bctx("read output", e))?;
       validate_wasm_component_header(Some(&spec.output_path), &b).map_err(bmsg)?;
       b
     }

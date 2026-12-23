@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
-#![cfg(not(target_arch = "wasm32"))]
+#![recursion_limit = "256"]
+#![cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 
 #[allow(dead_code)]
 #[path = "hmr_integration/common.rs"]
@@ -13,11 +14,15 @@ use std::time::Duration;
 use cordis_cli::builder::run_dev_with_shutdown;
 use cordis_cli::cli::DevOptions;
 use cordis_cli::config::{BuildRunOptions, EnvLoadOptions, WorkerConfig};
+#[cfg(feature = "hmr")]
 use cordis_cli::hmr::{HMR_CLIENT_ROUTE, WasmHmr};
 use cordis_cli::worker::{NativeRuntime, build_logger};
+#[cfg(feature = "hmr")]
 use cordis_integrity::MlDsa65Keypair;
 use cordis_logger::{LogValue, OutputFormat};
+#[cfg(feature = "hmr")]
 use cordis_package_wasm::{WasmPluginManifest, WasmSignatureEnvelope, WasmTrustPolicy};
+#[cfg(feature = "hmr")]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
 
@@ -94,6 +99,7 @@ fn build_logger_applies_format_file_rotation_and_surfaces_errors() {
   assert!(build_logger(&bad_file).is_err(), "unwritable log_file must return StartupError");
 }
 
+#[cfg(feature = "hmr")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_runtime_wires_trust_keys_unsigned_policy_and_hmr_policy() {
   let dir = TempDir::new("trust-policy");
@@ -249,6 +255,7 @@ async fn native_runtime_watch_reloads_config_and_env_files() {
   rt.shutdown(None).await;
 }
 
+#[cfg(feature = "hmr")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_dev_reports_initial_build_failures_and_manages_hmr_server_lifecycle() {
   let dir = TempDir::new("run-dev");

@@ -10,14 +10,22 @@ mod common;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(all(unix, feature = "hmr"))]
 use std::time::Duration;
 
-use cordis_cli::builder::{resolve_plugin_builds, resolve_plugin_toolchain, run_build, run_dev_with_shutdown};
-use cordis_cli::cli::{BuildOptions, DevOptions, KeygenOptions, SignLedgerOptions, SignWasmOptions, VerifyWasmOptions};
-use cordis_cli::config::{BuildRunOptions, EnvLoadOptions, PluginBuildConfig, PluginToolchain, WorkerConfig};
+#[cfg(all(unix, feature = "hmr"))]
+use cordis_cli::builder::run_dev_with_shutdown;
+use cordis_cli::builder::{resolve_plugin_builds, resolve_plugin_toolchain, run_build};
+#[cfg(all(unix, feature = "hmr"))]
+use cordis_cli::cli::DevOptions;
+use cordis_cli::cli::{BuildOptions, KeygenOptions, SignLedgerOptions, SignWasmOptions, VerifyWasmOptions};
+#[cfg(all(unix, feature = "hmr"))]
+use cordis_cli::config::WorkerConfig;
+use cordis_cli::config::{BuildRunOptions, EnvLoadOptions, PluginBuildConfig, PluginToolchain};
 use cordis_cli::diagnostics::{CheckStatus, build_dependency_graph_for_config, build_dependency_graph_with_env_and_overrides, run_doctor_with_env_and_overrides};
 use cordis_cli::integrity::{run_keygen, run_sign_ledger, run_sign_wasm, run_verify_wasm};
 use cordis_integrity::{IntegrityLedger, blake3_hash};
+#[cfg(all(unix, feature = "hmr"))]
 use cordis_package_wasm::WasmSignatureEnvelope;
 
 const VALID_COMPONENT_WASM: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];

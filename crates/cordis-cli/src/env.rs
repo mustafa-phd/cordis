@@ -164,25 +164,18 @@ impl FsFileReader {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_bounded_regular_file(target: &std::path::Path, display_path: &std::path::Path, max_bytes: usize) -> Result<String, EnvError> {
-  use std::io::{ErrorKind, Read};
+  use std::io::ErrorKind;
 
   let disp = display_path.display();
-  let io = |e: std::io::Error| match e.kind() {
+  crate::io::read_bounded_string_display(target, display_path, max_bytes).map_err(|e| match e.kind() {
     ErrorKind::NotFound => EnvError::NotFound(disp.to_string()),
     ErrorKind::PermissionDenied => EnvError::PermissionDenied(format!("{disp}: {e}")),
-    _ => EnvError::Io(format!("{disp}: {e}")),
-  };
-  let ensure_file = |m: std::fs::Metadata| m.is_file().then_some(()).ok_or_else(|| EnvError::Io(format!("{disp}: not a regular file")));
-  // Check metadata before open to avoid blocking on FIFOs.
-  ensure_file(std::fs::metadata(target).map_err(io)?)?;
-  let file = std::fs::File::open(target).map_err(io)?;
-  ensure_file(file.metadata().map_err(io)?)?;
-  let mut buf = Vec::new();
-  file.take(max_bytes.saturating_add(1) as u64).read_to_end(&mut buf).map_err(io)?;
-  if buf.len() > max_bytes {
-    return Err(EnvError::Io(format!("{disp}: file exceeds maximum allowed size of {max_bytes} bytes")));
-  }
-  String::from_utf8(buf).map_err(|e| EnvError::Io(format!("{disp}: {e}")))
+    _ => {
+      let msg = e.to_string();
+      let prefix = format!("{disp}: ");
+      EnvError::Io(if msg.starts_with(&prefix) { msg } else { format!("{prefix}{msg}") })
+    }
+  })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -466,12 +459,22 @@ pub mod parser {
   pub fn parse_dotenv_with_diagnostics(src: &str, file: Option<&str>) -> ParsedDotenv {
     let normalized = normalize_newlines(src);
     let file_owned = file.map(str::to_string);
-    let mut entries: Vec<ParsedEnvEntry> = Vec::new();
-    let mut index_by_key: HashMap<String, usize> = HashMap::new();
-    let mut diagnostics: Vec<EnvParseDiagnostic> = Vec::new();
-    let bytes = normalized.as_bytes();
-    let len = bytes.len();
+    let (mut entries, mut index_by_key, mut diagnostics) = (Vec::<ParsedEnvEntry>::new(), HashMap::<String, usize>::new(), Vec::new());
+    let (bytes, len) = (normalized.as_bytes(), normalized.len());
     let (mut i, mut line) = (0, 1usize);
+    let skip_hs = |i: &mut usize| {
+      while *i < len && matches!(bytes[*i], b' ' | b'\t') {
+        *i += 1;
+      }
+    };
+    let skip_eol = |i: &mut usize| {
+      while *i < len && bytes[*i] != b'\n' {
+        *i += 1;
+      }
+    };
+    let mut diag = |line: usize, kind: EnvParseDiagnosticKind, message: String| {
+      diagnostics.push(EnvParseDiagnostic { file: file_owned.clone(), line, kind, message });
+    };
 
     while i < len {
       while i < len && matches!(bytes[i], b' ' | b'\t' | b'\n') {
@@ -482,18 +485,14 @@ pub mod parser {
         break;
       }
       if bytes[i] == b'#' {
-        while i < len && bytes[i] != b'\n' {
-          i += 1;
-        }
+        skip_eol(&mut i);
         continue;
       }
 
       let entry_line = line;
       if normalized[i..].starts_with("export") && i + 6 < len && matches!(bytes[i + 6], b' ' | b'\t') {
         i += 6;
-        while i < len && matches!(bytes[i], b' ' | b'\t') {
-          i += 1;
-        }
+        skip_hs(&mut i);
       }
 
       let key_start = i;
@@ -501,7 +500,7 @@ pub mod parser {
         i += 1;
       }
       if i >= len || bytes[i] == b'\n' {
-        diagnostics.push(EnvParseDiagnostic { file: file_owned.clone(), line: entry_line, kind: EnvParseDiagnosticKind::MissingSeparator, message: "missing '=' or ':' separator".into() });
+        diag(entry_line, EnvParseDiagnosticKind::MissingSeparator, "missing '=' or ':' separator".into());
         continue;
       }
 
@@ -509,54 +508,40 @@ pub mod parser {
       i += 1;
 
       if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')) {
-        diagnostics.push(EnvParseDiagnostic {
-          file: file_owned.clone(),
-          line: entry_line,
-          kind: EnvParseDiagnosticKind::InvalidKey,
-          message: if key.is_empty() { "empty environment variable key".into() } else { format!("invalid environment variable key '{key}'") },
-        });
-        while i < len && bytes[i] != b'\n' {
-          i += 1;
-        }
+        let msg = if key.is_empty() { "empty environment variable key".into() } else { format!("invalid environment variable key '{key}'") };
+        diag(entry_line, EnvParseDiagnosticKind::InvalidKey, msg);
+        skip_eol(&mut i);
         continue;
       }
 
-      while i < len && matches!(bytes[i], b' ' | b'\t') {
-        i += 1;
-      }
-
+      skip_hs(&mut i);
       let value = if i >= len || bytes[i] == b'\n' {
         String::new()
       } else if matches!(bytes[i], b'"' | b'\'' | b'`') {
         let quote = bytes[i];
         i += 1;
-        let mut raw = String::new();
-        let mut closed = false;
+        let (mut raw, mut closed) = (String::new(), false);
         while i < len {
           if quote == b'"' && bytes[i] == b'\\' && i + 1 < len {
-            raw.push('\\');
             let next_ch = normalized[i + 1..].chars().next().unwrap();
             line += usize::from(next_ch == '\n');
+            raw.push('\\');
             raw.push(next_ch);
             i += 1 + next_ch.len_utf8();
-            continue;
-          }
-          if bytes[i] == quote {
-            i += 1;
-            closed = true;
+          } else if bytes[i] == quote {
+            (i, closed) = (i + 1, true);
             break;
+          } else {
+            let ch = normalized[i..].chars().next().unwrap();
+            line += usize::from(ch == '\n');
+            raw.push(ch);
+            i += ch.len_utf8();
           }
-          let ch = normalized[i..].chars().next().unwrap();
-          line += usize::from(ch == '\n');
-          raw.push(ch);
-          i += ch.len_utf8();
         }
         if !closed {
-          diagnostics.push(EnvParseDiagnostic { file: file_owned.clone(), line: entry_line, kind: EnvParseDiagnosticKind::UnclosedQuote, message: format!("unclosed {} quote", quote as char) });
+          diag(entry_line, EnvParseDiagnosticKind::UnclosedQuote, format!("unclosed {} quote", quote as char));
         }
-        while i < len && bytes[i] != b'\n' {
-          i += 1;
-        }
+        skip_eol(&mut i);
         if quote == b'"' { unescape_double_quoted(&raw) } else { raw }
       } else {
         let val_start = i;
@@ -564,15 +549,12 @@ pub mod parser {
           i += 1;
         }
         let val = normalized[val_start..i].trim().to_string();
-        while i < len && bytes[i] != b'\n' {
-          i += 1;
-        }
+        skip_eol(&mut i);
         val
       };
 
       if let Some(&idx) = index_by_key.get(key) {
-        entries[idx].value = value;
-        entries[idx].line = entry_line;
+        (entries[idx].value, entries[idx].line) = (value, entry_line);
       } else {
         index_by_key.insert(key.to_string(), entries.len());
         entries.push(ParsedEnvEntry { key: key.to_string(), value, line: entry_line });

@@ -398,36 +398,39 @@ pub fn validate_log_rotate_spec(raw: &str) -> Result<String, String> {
   }
 }
 
-pub fn extract_plugin_builds(value: &ConfigValue) -> Result<Vec<PluginBuildConfig>, PluginPolicyError> {
-  fn walk(v: &ConfigValue, out: &mut Vec<PluginBuildConfig>) -> Result<(), PluginPolicyError> {
-    match v {
-      ConfigValue::Array(xs) => xs.iter().try_for_each(|i| walk(i, out))?,
-      ConfigValue::Object(es) => {
-        let get = |k: &str| es.iter().find(|(ek, _)| ek == k).map(|(_, v)| v);
-        let name = get("name").and_then(ConfigValue::as_str);
-        if name == Some(GROUP_NAME)
-          && let Some(inner) = get("config")
-        {
-          walk(inner, out)?;
-        }
-        for k in ["plugins", "wasm_plugins", "wasmPlugins", "builds", "plugin_builds", "pluginBuilds"] {
-          if let Some(sub) = get(k) {
-            walk(sub, out)?;
-          }
-        }
-        if get("source").is_some() {
-          let path = get("id").and_then(ConfigValue::as_str).or(name).unwrap_or("<plugin>").to_string();
-          let cfg = extract_config::<PluginBuildConfig>(v).map_err(|e| PluginPolicyError { path, reason: e.to_string() })?;
-          cfg.validate()?;
-          out.push(cfg);
+pub(crate) fn walk_config_objects<'a, E>(v: &'a ConfigValue, extra_keys: &[&str], visit: &mut impl FnMut(&'a ConfigValue, &'a cordis_spec::ConfigObject) -> Result<(), E>) -> Result<(), E> {
+  match v {
+    ConfigValue::Array(xs) => xs.iter().try_for_each(|i| walk_config_objects(i, extra_keys, visit)),
+    ConfigValue::RawValue(inner) => walk_config_objects(inner, extra_keys, visit),
+    ConfigValue::Object(es) => {
+      if es.get("name").and_then(ConfigValue::as_str) == Some(GROUP_NAME)
+        && let Some(inner) = es.get("config")
+      {
+        walk_config_objects(inner, extra_keys, visit)?;
+      }
+      for &k in extra_keys {
+        if let Some(sub) = es.get(k) {
+          walk_config_objects(sub, extra_keys, visit)?;
         }
       }
-      _ => {}
+      visit(v, es)
+    }
+    _ => Ok(()),
+  }
+}
+
+pub fn extract_plugin_builds(value: &ConfigValue) -> Result<Vec<PluginBuildConfig>, PluginPolicyError> {
+  const KEYS: &[&str] = &["plugins", "wasm_plugins", "wasmPlugins", "builds", "plugin_builds", "pluginBuilds"];
+  let mut out = Vec::new();
+  walk_config_objects(value, KEYS, &mut |v, es| {
+    if es.get("source").is_some() {
+      let path = es.get("id").and_then(ConfigValue::as_str).or_else(|| es.get("name").and_then(ConfigValue::as_str)).unwrap_or("<plugin>").to_string();
+      let cfg = extract_config::<PluginBuildConfig>(v).map_err(|e| PluginPolicyError { path, reason: e.to_string() })?;
+      cfg.validate()?;
+      out.push(cfg);
     }
     Ok(())
-  }
-  let mut out = Vec::new();
-  walk(value, &mut out)?;
+  })?;
   Ok(out)
 }
 
@@ -438,7 +441,7 @@ pub fn find_wasm_sidecar_manifest(wasm_path: &std::path::Path) -> Option<std::pa
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_wasm_manifest_file(path: &std::path::Path) -> Result<cordis_package_wasm::WasmPluginManifest, String> {
-  let b = std::fs::read(path).map_err(|e| format!("read manifest {}: {e}", path.display()))?;
+  let b = crate::io::read_bounded_bytes(path, crate::io::MAX_MANIFEST_FILE_BYTES).map_err(|e| format!("read manifest {}: {e}", path.display()))?;
   let is_json = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("json"));
   let m: cordis_package_wasm::WasmPluginManifest = if is_json {
     serde_json::from_slice(&b).map_err(|e| format!("invalid JSON manifest {}: {e}", path.display()))?

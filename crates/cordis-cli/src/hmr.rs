@@ -453,12 +453,8 @@ pub mod watcher {
   }
 
   fn hash_bounded_file(path: &Path, max_bytes: usize) -> Option<Blake3Hash> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > max_bytes as u64 {
-      return None;
-    }
-    let bytes = std::fs::read(path).ok()?;
-    (bytes.len() <= max_bytes).then(|| blake3_hash(&bytes))
+    let bytes = crate::io::read_bounded_bytes(path, max_bytes).ok()?;
+    Some(blake3_hash(&bytes))
   }
 
   fn hash_sidecar(wasm_path: &Path) -> Option<Blake3Hash> {
