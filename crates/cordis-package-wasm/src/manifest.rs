@@ -470,123 +470,111 @@ mod sidecar_io {
   use super::{DEFAULT_MAX_SIDECAR_MANIFEST_BYTES, WASM_MANIFEST_SIDECAR_EXT, WasmPluginManifest, inv};
   use crate::abi::decode_postcard;
   use crate::error::WasmHostError;
-  #[cfg(any(unix, windows))]
-  use cap_std::fs::OpenOptionsExt as _;
-  use cap_std::{
-    ambient_authority,
-    fs::{Dir as CapDir, OpenOptions as CapOpenOptions},
-  };
-  use std::ffi::OsStr;
+  use cap_std::fs::Dir as CapDir;
   use std::io::{self, Read as _};
-  use std::path::{Component, Path, PathBuf};
+  use std::path::{Path, PathBuf};
 
-  #[cfg(windows)]
-  const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-  #[cfg(windows)]
-  const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+  #[cfg(any(unix, windows))]
+  mod platform {
+    use cap_std::fs::OpenOptionsExt as _;
+    use cap_std::{
+      ambient_authority,
+      fs::{Dir as CapDir, OpenOptions as CapOpenOptions},
+    };
+    use std::ffi::OsStr;
+    use std::io;
+    use std::path::{Component, Path, PathBuf};
 
-  #[cfg(not(any(unix, windows)))]
-  fn unsupported_target() -> io::Error {
-    io::Error::new(io::ErrorKind::Unsupported, "atomic symlink-safe open is not supported on this target")
-  }
+    #[cfg(windows)]
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    #[cfg(windows)]
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
-  fn relative_components<'a>(rel: &'a Path, display_path: &Path) -> io::Result<Vec<&'a OsStr>> {
-    let mut comps = Vec::new();
-    for comp in rel.components() {
-      match comp {
-        Component::CurDir => {}
-        Component::Normal(s) => comps.push(s),
-        Component::ParentDir => return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("parent traversal ('..') disallowed in confined path: {}", display_path.display()))),
-        Component::Prefix(_) | Component::RootDir => {
-          return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("relative path required under capability directory: {}", display_path.display())));
+    fn relative_components<'a>(rel: &'a Path, display_path: &Path) -> io::Result<Vec<&'a OsStr>> {
+      let mut comps = Vec::new();
+      for comp in rel.components() {
+        match comp {
+          Component::CurDir => {}
+          Component::Normal(s) => comps.push(s),
+          Component::ParentDir => return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("parent traversal ('..') disallowed in confined path: {}", display_path.display()))),
+          Component::Prefix(_) | Component::RootDir => {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("relative path required under capability directory: {}", display_path.display())));
+          }
         }
       }
+      Ok(comps)
     }
-    Ok(comps)
-  }
 
-  fn has_non_file_suffix(path: &Path) -> bool {
-    let bytes = path.as_os_str().as_encoded_bytes();
-    let bad_unix = bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.ends_with(b"/") || bytes.ends_with(b"/.") || bytes.ends_with(b"/..");
-    #[cfg(windows)]
-    let bad_win = bytes.ends_with(b"\\") || bytes.ends_with(b"\\.") || bytes.ends_with(b"\\..");
-    #[cfg(not(windows))]
-    let bad_win = false;
-    bad_unix || bad_win
-  }
+    fn has_non_file_suffix(path: &Path) -> bool {
+      let bytes = path.as_os_str().as_encoded_bytes();
+      let bad_unix = bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.ends_with(b"/") || bytes.ends_with(b"/.") || bytes.ends_with(b"/..");
+      #[cfg(windows)]
+      let bad_win = bytes.ends_with(b"\\") || bytes.ends_with(b"\\.") || bytes.ends_with(b"\\..");
+      #[cfg(not(windows))]
+      let bad_win = false;
+      bad_unix || bad_win
+    }
 
-  fn open_dir_step(dir: &CapDir, name: &OsStr) -> io::Result<CapDir> {
-    #[cfg(unix)]
-    {
-      let mut opts = CapOpenOptions::new();
-      opts.read(true).custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
-      match dir.open_with(name, &opts) {
-        Ok(f) => Ok(CapDir::from_std_file(f.into_std())),
-        Err(e) if e.kind() != io::ErrorKind::NotFound && dir.symlink_metadata(name).is_ok_and(|m| m.file_type().is_symlink()) => Err(io::Error::from_raw_os_error(libc::ELOOP)),
+    fn open_dir_step(dir: &CapDir, name: &OsStr) -> io::Result<CapDir> {
+      #[cfg(unix)]
+      {
+        let mut opts = CapOpenOptions::new();
+        opts.read(true).custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
+        match dir.open_with(name, &opts) {
+          Ok(f) => Ok(CapDir::from_std_file(f.into_std())),
+          Err(e) if e.kind() != io::ErrorKind::NotFound && dir.symlink_metadata(name).is_ok_and(|m| m.file_type().is_symlink()) => Err(io::Error::from_raw_os_error(libc::ELOOP)),
+          Err(e) => Err(e),
+        }
+      }
+      #[cfg(windows)]
+      {
+        let mut opts = CapOpenOptions::new();
+        opts.read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+        let f = dir.open_with(name, &opts)?;
+        let meta = f.metadata()?;
+        if meta.file_type().is_symlink() {
+          return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("symlink directory component rejected: {}", Path::new(name).display())));
+        }
+        if !meta.is_dir() {
+          return Err(io::Error::new(io::ErrorKind::NotADirectory, format!("path component is not a directory: {}", Path::new(name).display())));
+        }
+        Ok(CapDir::from_std_file(f.into_std()))
+      }
+    }
+
+    fn create_dir_step(dir: &CapDir, name: &OsStr, mode: Option<u32>) -> io::Result<CapDir> {
+      match open_dir_step(dir, name) {
+        Ok(next) => Ok(next),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+          #[cfg(unix)]
+          {
+            use cap_std::fs::DirBuilderExt as _;
+            let mut b = cap_std::fs::DirBuilder::new();
+            if let Some(m) = mode {
+              b.mode(m & 0o7777);
+            }
+            match dir.create_dir_with(name, &b) {
+              Ok(()) => {}
+              Err(ce) if ce.kind() == io::ErrorKind::AlreadyExists => {}
+              Err(ce) => return Err(ce),
+            }
+          }
+          #[cfg(not(unix))]
+          {
+            let _ = mode;
+            match dir.create_dir(name) {
+              Ok(()) => {}
+              Err(ce) if ce.kind() == io::ErrorKind::AlreadyExists => {}
+              Err(ce) => return Err(ce),
+            }
+          }
+          open_dir_step(dir, name)
+        }
         Err(e) => Err(e),
       }
     }
-    #[cfg(windows)]
-    {
-      let mut opts = CapOpenOptions::new();
-      opts.read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
-      let f = dir.open_with(name, &opts)?;
-      let meta = f.metadata()?;
-      if meta.file_type().is_symlink() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("symlink directory component rejected: {}", Path::new(name).display())));
-      }
-      if !meta.is_dir() {
-        return Err(io::Error::new(io::ErrorKind::NotADirectory, format!("path component is not a directory: {}", Path::new(name).display())));
-      }
-      Ok(CapDir::from_std_file(f.into_std()))
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-      let _ = (dir, name);
-      Err(unsupported_target())
-    }
-  }
 
-  fn create_dir_step(dir: &CapDir, name: &OsStr, mode: Option<u32>) -> io::Result<CapDir> {
-    match open_dir_step(dir, name) {
-      Ok(next) => Ok(next),
-      Err(e) if e.kind() == io::ErrorKind::NotFound => {
-        #[cfg(unix)]
-        {
-          use cap_std::fs::DirBuilderExt as _;
-          let mut b = cap_std::fs::DirBuilder::new();
-          if let Some(m) = mode {
-            b.mode(m & 0o7777);
-          }
-          match dir.create_dir_with(name, &b) {
-            Ok(()) => {}
-            Err(ce) if ce.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(ce) => return Err(ce),
-          }
-        }
-        #[cfg(not(unix))]
-        {
-          let _ = mode;
-          match dir.create_dir(name) {
-            Ok(()) => {}
-            Err(ce) if ce.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(ce) => return Err(ce),
-          }
-        }
-        open_dir_step(dir, name)
-      }
-      Err(e) => Err(e),
-    }
-  }
-
-  fn open_leaf_regular_file_nofollow(dir: &CapDir, leaf: &OsStr, display_path: &Path) -> io::Result<std::fs::File> {
-    #[cfg(not(any(unix, windows)))]
-    {
-      let _ = (dir, leaf, display_path);
-      return Err(unsupported_target());
-    }
-    #[cfg(any(unix, windows))]
-    {
+    fn open_leaf_regular_file_nofollow(dir: &CapDir, leaf: &OsStr, display_path: &Path) -> io::Result<std::fs::File> {
       let mut opts = CapOpenOptions::new();
       opts.read(true);
       #[cfg(unix)]
@@ -603,16 +591,8 @@ mod sidecar_io {
       }
       Ok(file)
     }
-  }
 
-  pub(crate) fn open_or_create_dir_relative_nofollow(anchor: &CapDir, rel: &Path, mode: Option<u32>) -> io::Result<CapDir> {
-    #[cfg(not(any(unix, windows)))]
-    {
-      let _ = (anchor, rel, mode);
-      return Err(unsupported_target());
-    }
-    #[cfg(any(unix, windows))]
-    {
+    fn open_or_create_dir_relative_nofollow(anchor: &CapDir, rel: &Path, mode: Option<u32>) -> io::Result<CapDir> {
       let comps = relative_components(rel, rel)?;
       let Some((&first, rest)) = comps.split_first() else {
         return anchor.try_clone();
@@ -623,16 +603,8 @@ mod sidecar_io {
       }
       Ok(cur)
     }
-  }
 
-  fn open_regular_file_relative_nofollow(anchor: &CapDir, rel: &Path, display_path: &Path) -> io::Result<std::fs::File> {
-    #[cfg(not(any(unix, windows)))]
-    {
-      let _ = (anchor, rel, display_path);
-      return Err(unsupported_target());
-    }
-    #[cfg(any(unix, windows))]
-    {
+    pub(super) fn open_regular_file_relative_nofollow(anchor: &CapDir, rel: &Path, display_path: &Path) -> io::Result<std::fs::File> {
       let comps = relative_components(rel, display_path)?;
       let Some((&leaf, parents)) = comps.split_last() else {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("path {} has no file name", display_path.display())));
@@ -646,16 +618,8 @@ mod sidecar_io {
       }
       open_leaf_regular_file_nofollow(&cur, leaf, display_path)
     }
-  }
 
-  pub(crate) fn open_or_create_dir_nofollow(path: &Path, mode: Option<u32>) -> io::Result<CapDir> {
-    #[cfg(not(any(unix, windows)))]
-    {
-      let _ = (path, mode);
-      return Err(unsupported_target());
-    }
-    #[cfg(any(unix, windows))]
-    {
+    pub(crate) fn open_or_create_dir_nofollow(path: &Path, mode: Option<u32>) -> io::Result<CapDir> {
       if path.as_os_str().is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "directory path cannot be empty"));
       }
@@ -716,16 +680,8 @@ mod sidecar_io {
       }
       open_or_create_dir_relative_nofollow(&anchor, &rel, mode)
     }
-  }
 
-  fn open_regular_file_nofollow_read(path: &Path) -> io::Result<std::fs::File> {
-    #[cfg(not(any(unix, windows)))]
-    {
-      let _ = path;
-      return Err(unsupported_target());
-    }
-    #[cfg(any(unix, windows))]
-    {
+    pub(super) fn open_regular_file_nofollow_read(path: &Path) -> io::Result<std::fs::File> {
       if has_non_file_suffix(path) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("path {} has no file name", path.display())));
       }
@@ -741,6 +697,32 @@ mod sidecar_io {
       open_leaf_regular_file_nofollow(&dir, leaf, path)
     }
   }
+
+  #[cfg(not(any(unix, windows)))]
+  mod platform {
+    use cap_std::fs::Dir as CapDir;
+    use std::io;
+    use std::path::Path;
+
+    fn unsupported_target() -> io::Error {
+      io::Error::new(io::ErrorKind::Unsupported, "atomic symlink-safe open is not supported on this target")
+    }
+
+    pub(super) fn open_regular_file_relative_nofollow(_anchor: &CapDir, _rel: &Path, _display_path: &Path) -> io::Result<std::fs::File> {
+      Err(unsupported_target())
+    }
+
+    pub(crate) fn open_or_create_dir_nofollow(_path: &Path, _mode: Option<u32>) -> io::Result<CapDir> {
+      Err(unsupported_target())
+    }
+
+    pub(super) fn open_regular_file_nofollow_read(_path: &Path) -> io::Result<std::fs::File> {
+      Err(unsupported_target())
+    }
+  }
+
+  pub(crate) use platform::open_or_create_dir_nofollow;
+  use platform::{open_regular_file_nofollow_read, open_regular_file_relative_nofollow};
 
   fn sidecar_candidates(p: &Path) -> (PathBuf, Option<PathBuf>) {
     let mut os = p.as_os_str().to_os_string();

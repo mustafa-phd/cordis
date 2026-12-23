@@ -568,37 +568,7 @@ pub mod services {
       }
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct HttpStreamOpenRequest {
-      pub method: String,
-      pub url: String,
-      pub headers: Vec<(String, String)>,
-      pub body: Vec<u8>,
-      pub timeout_ms: Option<u64>,
-    }
-
-    impl HttpStreamOpenRequest {
-      pub fn new(method: impl Into<String>, url: impl Into<String>) -> Self {
-        Self { method: method.into(), url: url.into(), headers: Vec::new(), body: Vec::new(), timeout_ms: None }
-      }
-
-      http_method_ctors!(get => "GET", post => "POST", put => "PUT", patch => "PATCH", delete => "DELETE", head => "HEAD");
-
-      pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.headers.push((name.into(), value.into()));
-        self
-      }
-
-      pub fn body(mut self, body: impl Into<Vec<u8>>) -> Self {
-        self.body = body.into();
-        self
-      }
-
-      pub fn timeout_ms(mut self, timeout_ms: u64) -> Self {
-        self.timeout_ms = Some(timeout_ms);
-        self
-      }
-    }
+    pub type HttpStreamOpenRequest = HttpRequest;
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct HttpStreamOpenResponse {
@@ -1270,23 +1240,8 @@ pub mod services {
   }
 
   pub mod variables {
-    use alloc::string::String;
-    use alloc::vec::Vec;
-    use serde::{Deserialize, Serialize};
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct VariableGetRequest {
-      pub key: String,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct VariableGetResponse {
-      pub value: Option<String>,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct VariableListKeysResponse {
-      pub keys: Vec<String>,
-    }
+    pub type VariableGetRequest = super::env::EnvGetRequest;
+    pub type VariableGetResponse = super::env::EnvGetResponse;
+    pub type VariableListKeysResponse = super::env::EnvListResponse;
   }
 }
