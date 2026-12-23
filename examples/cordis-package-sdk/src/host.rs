@@ -852,6 +852,142 @@ mod imp {
         })
     }
 
+    pub(crate) fn v2_kv_list_keys_page(
+        store: &str,
+        prefix: Option<&str>,
+        cursor: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<v2::kv::ListKeysPageResult, String> {
+        let page_limit = match limit {
+            Some(0) => return Err(String::from("kv list_keys_page limit must be at least 1")),
+            Some(n) => (n as usize).min(crate::services::kv::MAX_KV_LIST_PAGE_LIMIT),
+            None => crate::services::kv::DEFAULT_KV_LIST_PAGE_LIMIT,
+        };
+        let now_ms = mock_now_utc_ms();
+        MOCK_HOST.with(|cell| {
+            let mut matching: Vec<String> = cell
+                .borrow()
+                .kv_stores
+                .get(store)
+                .map(|map| {
+                    map.iter()
+                        .filter(|(k, entry)| {
+                            !entry.is_expired(now_ms)
+                                && prefix.is_none_or(|p| p.is_empty() || k.starts_with(p))
+                                && cursor.is_none_or(|c| k.as_str() > c)
+                        })
+                        .map(|(k, _)| k.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            matching.sort();
+            let has_more = matching.len() > page_limit;
+            matching.truncate(page_limit);
+            let next_cursor = if has_more {
+                matching.last().cloned()
+            } else {
+                None
+            };
+            Ok(v2::kv::ListKeysPageResult {
+                keys: matching,
+                list_complete: !has_more,
+                cursor: next_cursor,
+            })
+        })
+    }
+
+    pub(crate) fn v2_kv_get_many(
+        store: &str,
+        keys: &[String],
+    ) -> Result<Vec<Option<Vec<u8>>>, String> {
+        if keys.len() > crate::services::kv::MAX_KV_BATCH_SIZE {
+            return Err(format!(
+                "kv get_many batch size ({}) exceeds maximum ({})",
+                keys.len(),
+                crate::services::kv::MAX_KV_BATCH_SIZE
+            ));
+        }
+        let now_ms = mock_now_utc_ms();
+        MOCK_HOST.with(|cell| {
+            let state = cell.borrow();
+            let map = state.kv_stores.get(store);
+            Ok(keys
+                .iter()
+                .map(|k| {
+                    map.and_then(|m| m.get(k))
+                        .filter(|entry| !entry.is_expired(now_ms))
+                        .map(|entry| entry.value.clone())
+                })
+                .collect())
+        })
+    }
+
+    pub(crate) fn v2_kv_set_many(
+        store: &str,
+        entries: &[v2::kv::SetManyEntry],
+    ) -> Result<(), String> {
+        if entries.len() > crate::services::kv::MAX_KV_BATCH_SIZE {
+            return Err(format!(
+                "kv set_many batch size ({}) exceeds maximum ({})",
+                entries.len(),
+                crate::services::kv::MAX_KV_BATCH_SIZE
+            ));
+        }
+        for entry in entries {
+            if entry.key.is_empty() {
+                return Err(String::from("kv key must be non-empty"));
+            }
+        }
+        let now_ms = mock_now_utc_ms();
+        MOCK_HOST.with(|cell| {
+            let mut state = cell.borrow_mut();
+            for entry in entries {
+                if entry.ttl_ms == Some(0) {
+                    if let Some(map) = state.kv_stores.get_mut(store) {
+                        map.remove(&entry.key);
+                    }
+                    continue;
+                }
+                state.next_kv_version = state.next_kv_version.saturating_add(1).max(1);
+                let version = state.next_kv_version;
+                state
+                    .kv_stores
+                    .entry(store.to_string())
+                    .or_default()
+                    .insert(
+                        entry.key.clone(),
+                        MockKvEntry {
+                            value: entry.value.clone(),
+                            expires_at_ms: entry.ttl_ms.map(|t| now_ms.saturating_add(t)),
+                            version,
+                        },
+                    );
+            }
+        });
+        Ok(())
+    }
+
+    pub(crate) fn v2_kv_delete_many(store: &str, keys: &[String]) -> Result<Vec<bool>, String> {
+        if keys.len() > crate::services::kv::MAX_KV_BATCH_SIZE {
+            return Err(format!(
+                "kv delete_many batch size ({}) exceeds maximum ({})",
+                keys.len(),
+                crate::services::kv::MAX_KV_BATCH_SIZE
+            ));
+        }
+        let now_ms = mock_now_utc_ms();
+        MOCK_HOST.with(|cell| {
+            let mut state = cell.borrow_mut();
+            let Some(map) = state.kv_stores.get_mut(store) else {
+                return Ok(crate::vec![false; keys.len()]);
+            };
+            Ok(keys
+                .iter()
+                .map(|k| map.remove(k).is_some_and(|entry| !entry.is_expired(now_ms)))
+                .collect())
+        })
+    }
+
     pub(crate) fn v2_kv_increment(
         store: &str,
         key: &str,
@@ -1415,8 +1551,9 @@ pub(crate) use imp::{event_emit, event_subscribe, event_unsubscribe};
 pub(crate) use imp::{
     fs_mkdir, fs_read_file, fs_remove, fs_rename, fs_unwatch, fs_watch, fs_write_file, v2_env_get,
     v2_env_list_keys, v2_fs_read_dir, v2_fs_stat, v2_http_request, v2_kv_compare_and_swap,
-    v2_kv_delete, v2_kv_exists, v2_kv_get, v2_kv_get_with_version, v2_kv_increment,
-    v2_kv_list_keys, v2_kv_list_keys_prefix, v2_kv_set, v2_kv_set_with_ttl, v2_logger_log,
+    v2_kv_delete, v2_kv_delete_many, v2_kv_exists, v2_kv_get, v2_kv_get_many,
+    v2_kv_get_with_version, v2_kv_increment, v2_kv_list_keys, v2_kv_list_keys_page,
+    v2_kv_list_keys_prefix, v2_kv_set, v2_kv_set_many, v2_kv_set_with_ttl, v2_logger_log,
     v2_server_register_route, v2_server_unregister_route, v2_ssr_register_head_hook,
     v2_ssr_register_slot_provider, v2_ssr_render_fragment, v2_ssr_render_template,
     v2_ssr_unregister_head_hook, v2_ssr_unregister_slot_provider, v2_timer_cancel,

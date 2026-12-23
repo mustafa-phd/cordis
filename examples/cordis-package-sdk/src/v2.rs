@@ -756,6 +756,20 @@ mod native_stubs {
             pub version: u64,
         }
 
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub struct ListKeysPageResult {
+            pub keys: Vec<String>,
+            pub list_complete: bool,
+            pub cursor: Option<String>,
+        }
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub struct SetManyEntry {
+            pub key: String,
+            pub value: Vec<u8>,
+            pub ttl_ms: Option<u64>,
+        }
+
         pub fn get(store: &str, key: &str) -> Result<Option<Vec<u8>>, String> {
             #[cfg(feature = "runtime")]
             {
@@ -841,6 +855,59 @@ mod native_stubs {
             #[cfg(not(feature = "runtime"))]
             {
                 let _ = (store, prefix);
+                Err(String::from(super::NO_RUNTIME_ERR))
+            }
+        }
+
+        pub fn list_keys_page(
+            store: &str,
+            prefix: Option<&str>,
+            cursor: Option<&str>,
+            limit: Option<u32>,
+        ) -> Result<ListKeysPageResult, String> {
+            #[cfg(feature = "runtime")]
+            {
+                crate::host::v2_kv_list_keys_page(store, prefix, cursor, limit)
+            }
+            #[cfg(not(feature = "runtime"))]
+            {
+                let _ = (store, prefix, cursor, limit);
+                Err(String::from(super::NO_RUNTIME_ERR))
+            }
+        }
+
+        pub fn get_many(store: &str, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>, String> {
+            #[cfg(feature = "runtime")]
+            {
+                crate::host::v2_kv_get_many(store, keys)
+            }
+            #[cfg(not(feature = "runtime"))]
+            {
+                let _ = (store, keys);
+                Err(String::from(super::NO_RUNTIME_ERR))
+            }
+        }
+
+        pub fn set_many(store: &str, entries: &[SetManyEntry]) -> Result<(), String> {
+            #[cfg(feature = "runtime")]
+            {
+                crate::host::v2_kv_set_many(store, entries)
+            }
+            #[cfg(not(feature = "runtime"))]
+            {
+                let _ = (store, entries);
+                Err(String::from(super::NO_RUNTIME_ERR))
+            }
+        }
+
+        pub fn delete_many(store: &str, keys: &[String]) -> Result<Vec<bool>, String> {
+            #[cfg(feature = "runtime")]
+            {
+                crate::host::v2_kv_delete_many(store, keys)
+            }
+            #[cfg(not(feature = "runtime"))]
+            {
+                let _ = (store, keys);
                 Err(String::from(super::NO_RUNTIME_ERR))
             }
         }

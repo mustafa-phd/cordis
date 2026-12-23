@@ -816,3 +816,177 @@ fn wasm_capability_set_and_source_aware_denial_hints() {
         "{manifest_msg}"
     );
 }
+
+#[tokio::test]
+async fn wit_v2_kv_host_pagination_over_1mib_batch_ops_payload_caps_and_allowlists() {
+    use cordis_package_wasm::abi::SERVICE_KV;
+    use cordis_package_wasm::bridges::{KvStore, KvStoreLimits, kv_rpc_service};
+    use cordis_package_wasm::host::wit_v2::kv::{Host as _, SetManyEntry};
+
+    let ctx = Context::new();
+    let kv = KvStore::with_limits(KvStoreLimits {
+        max_entries_per_store: 10_000,
+        max_key_bytes: 1_024,
+        max_value_bytes: 1_024 * 1_024,
+        max_total_bytes_per_store: 16 * 1_024 * 1_024,
+        ..KvStoreLimits::default()
+    });
+    let _disp = ctx
+        .provide_named(SERVICE_KV, Arc::new(kv_rpc_service(kv.clone())))
+        .unwrap();
+
+    let limits = WasmResourceLimits::default();
+    let (event_tx, _event_rx) = mpsc::channel(8);
+    let resources = PluginResourceRegistry::new(&ctx, limits.max_subscriptions);
+
+    let mut state = WasmStoreState::new(
+        Arc::from("kv-wit-plugin"),
+        ctx.clone(),
+        Inject::from([SERVICE_KV]),
+        &limits,
+        &cordis_package_wasm::manifest::WasmWasiPolicy::default(),
+        None,
+        Arc::new(HashSet::new()),
+        None,
+        None,
+        Some(Arc::new(HashSet::from(["allowed".to_owned()]))),
+        None,
+        event_tx,
+        None,
+        None,
+        Arc::clone(&resources),
+        None,
+        None,
+    );
+
+    // 1. Store allowlist enforced on all four new WIT kv host methods.
+    assert!(
+        state
+            .list_keys_page("denied".to_owned(), None, None, Some(10))
+            .await
+            .unwrap_err()
+            .contains("allowed_kv_stores")
+    );
+    assert!(
+        state
+            .get_many("denied".to_owned(), vec!["k1".to_owned()])
+            .await
+            .unwrap_err()
+            .contains("allowed_kv_stores")
+    );
+    assert!(
+        state
+            .set_many(
+                "denied".to_owned(),
+                vec![SetManyEntry {
+                    key: "k1".to_owned(),
+                    value: b"v1".to_vec(),
+                    ttl_ms: None,
+                }]
+            )
+            .await
+            .unwrap_err()
+            .contains("allowed_kv_stores")
+    );
+    assert!(
+        state
+            .delete_many("denied".to_owned(), vec!["k1".to_owned()])
+            .await
+            .unwrap_err()
+            .contains("allowed_kv_stores")
+    );
+
+    // 2. Populate 2,000 keys of 1,000 bytes each (>1 MiB total): unpaginated list_keys fails,
+    //    while list_keys_page enumerates every key cleanly.
+    let mut expected = Vec::with_capacity(2_000);
+    for i in 0..2_000usize {
+        let key = format!("wit:{i:04}:{}", "k".repeat(991));
+        assert_eq!(key.len(), 1_000);
+        kv.set("allowed", key.clone(), vec![1]).unwrap();
+        expected.push(key);
+    }
+    expected.sort();
+
+    let full_err = state.list_keys("allowed".to_owned()).await.unwrap_err();
+    assert!(full_err.contains("payload size"), "{full_err}");
+
+    let mut collected = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0usize;
+    loop {
+        let page = state
+            .list_keys_page("allowed".to_owned(), None, cursor.clone(), None)
+            .await
+            .unwrap();
+        pages += 1;
+        collected.extend(page.keys);
+        if page.list_complete {
+            assert!(page.cursor.is_none());
+            break;
+        }
+        cursor = page.cursor;
+        assert!(cursor.is_some());
+    }
+    assert!(pages >= 2);
+    assert_eq!(collected, expected);
+
+    // 3. Batch set_many, get_many, delete_many via WIT host + payload cap on get_many.
+    state
+        .set_many(
+            "allowed".to_owned(),
+            vec![
+                SetManyEntry {
+                    key: "b1".to_owned(),
+                    value: b"one".to_vec(),
+                    ttl_ms: None,
+                },
+                SetManyEntry {
+                    key: "b2".to_owned(),
+                    value: b"two".to_vec(),
+                    ttl_ms: Some(60_000),
+                },
+                SetManyEntry {
+                    key: "b3".to_owned(),
+                    value: b"gone".to_vec(),
+                    ttl_ms: Some(0),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    let got = state
+        .get_many(
+            "allowed".to_owned(),
+            vec!["b2".to_owned(), "b3".to_owned(), "b1".to_owned()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        got,
+        vec![Some(b"two".to_vec()), None, Some(b"one".to_vec())]
+    );
+
+    let del = state
+        .delete_many(
+            "allowed".to_owned(),
+            vec!["b1".to_owned(), "b3".to_owned(), "b2".to_owned()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(del, vec![true, false, true]);
+
+    // >1 MiB get_many response rejected by WIT host payload cap.
+    kv.set("allowed", "huge1".to_owned(), vec![b'x'; 600 * 1024])
+        .unwrap();
+    kv.set("allowed", "huge2".to_owned(), vec![b'y'; 600 * 1024])
+        .unwrap();
+    let cap_err = state
+        .get_many(
+            "allowed".to_owned(),
+            vec!["huge1".to_owned(), "huge2".to_owned()],
+        )
+        .await
+        .unwrap_err();
+    assert!(cap_err.contains("payload size"), "{cap_err}");
+}
