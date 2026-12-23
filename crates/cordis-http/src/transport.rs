@@ -489,6 +489,32 @@ mod native {
     if port == 80 { format!("http://{host_part}") } else { format!("http://{host_part}:{port}") }
   }
 
+  const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+  const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+  fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+      hash ^= u64::from(b);
+      hash = hash.wrapping_mul(FNV1A_PRIME);
+    }
+    hash
+  }
+
+  fn fnv1a_update_lower(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+      hash ^= u64::from(b.to_ascii_lowercase());
+      hash = hash.wrapping_mul(FNV1A_PRIME);
+    }
+    hash
+  }
+
+  fn avalanche64(mut hash: u64) -> u64 {
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    hash ^= hash >> 33;
+    hash
+  }
+
   enum WorkerCmd {
     Fetch { url: Url, init: Box<FetchInit>, tls: TlsArg, tls_digest: Option<[u8; 32]>, reply: oneshot::Sender<Result<HttpResponse, HttpError>> },
     Shutdown,
@@ -590,6 +616,27 @@ mod native {
     pub fn next_worker_slot(&self) -> usize {
       self.next_worker.fetch_add(1, Ordering::Relaxed) % self.workers.len()
     }
+    fn worker_slot_for(&self, url: &Url, init: &FetchInit) -> usize {
+      let n = self.workers.len();
+      if n <= 1 {
+        return 0;
+      }
+      let hash = if let Some(proxy) = &init.proxy {
+        let h = fnv1a_update(FNV1A_OFFSET_BASIS, b"proxy\xff");
+        let h = fnv1a_update_lower(h, proxy.host.as_bytes());
+        let h = fnv1a_update(h, &[0xff]);
+        fnv1a_update(h, &proxy.port.to_le_bytes())
+      } else if let Some(host) = url.host_str() {
+        let h = fnv1a_update_lower(FNV1A_OFFSET_BASIS, url.scheme().as_bytes());
+        let h = fnv1a_update(h, &[0xff]);
+        let h = fnv1a_update_lower(h, host.as_bytes());
+        let h = fnv1a_update(h, &[0xff]);
+        fnv1a_update(h, &url.port_or_known_default().unwrap_or(0).to_le_bytes())
+      } else {
+        return self.next_worker_slot();
+      };
+      (avalanche64(hash) as usize) % n
+    }
     pub fn tls_cache_len(&self) -> usize {
       #[cfg(feature = "tls")]
       return validated_tls_cache_len();
@@ -673,7 +720,8 @@ mod native {
         ((), None)
       };
       let (tx, rx) = oneshot::channel();
-      let ok = self.workers[self.next_worker_slot()].send(WorkerCmd::Fetch { url: url.clone(), init: Box::new(init), tls, tls_digest, reply: tx }).is_ok();
+      let slot = self.worker_slot_for(&url, &init);
+      let ok = self.workers[slot].send(WorkerCmd::Fetch { url: url.clone(), init: Box::new(init), tls, tls_digest, reply: tx }).is_ok();
       Box::pin(async move {
         if !ok {
           return Err(net_err("GET", url.as_str(), "worker unavailable"));
@@ -701,7 +749,11 @@ mod native {
 
   #[derive(Debug, Clone, PartialEq, Eq, Hash)]
   enum ClientPoolKey {
-    TlsOnly([u8; 32]),
+    DirectTls {
+      digest: [u8; 32],
+      block_private: bool,
+      allow_loopback: bool,
+    },
     Pinned {
       host: String,
       port: u16,
@@ -724,9 +776,20 @@ mod native {
     },
   }
 
+  #[derive(Clone)]
+  struct DirectClients {
+    plain: Client,
+    ssrf: Client,
+    ssrf_loopback: Client,
+  }
+
   fn run_worker(mut rx: mpsc::UnboundedReceiver<WorkerCmd>, max_pool: usize, default_tls: TlsArg, dns: SsrfDnsCache) {
     ntex::rt::System::new("cordis-http", ntex::rt::DefaultRuntime).block_on(async move {
-      let direct = build_ntex_client(DirectConnector { dns_cache: dns.clone(), pinned: None, block_private: false, allow_loopback: false }, &default_tls, "cordis-http-direct");
+      let direct = DirectClients {
+        plain: build_ntex_client(DirectConnector { dns_cache: dns.clone(), pinned: None, block_private: false, allow_loopback: false }, &default_tls, "cordis-http-direct"),
+        ssrf: build_ntex_client(DirectConnector { dns_cache: dns.clone(), pinned: None, block_private: true, allow_loopback: false }, &default_tls, "cordis-http-direct-ssrf"),
+        ssrf_loopback: build_ntex_client(DirectConnector { dns_cache: dns.clone(), pinned: None, block_private: true, allow_loopback: true }, &default_tls, "cordis-http-direct-ssrf-lb"),
+      };
       let pool = Rc::new(RefCell::new(LruCache::<ClientPoolKey, Client>::with_capacity(max_pool.max(1))));
       while let Some(cmd) = rx.recv().await {
         match cmd {
@@ -836,7 +899,7 @@ mod native {
   }
 
   async fn execute_fetch(
-    direct: Client, pool: Rc<RefCell<LruCache<ClientPoolKey, Client>>>, dns: SsrfDnsCache, url: Url, init: FetchInit, tls: TlsArg, tls_digest: Option<[u8; 32]>,
+    direct: DirectClients, pool: Rc<RefCell<LruCache<ClientPoolKey, Client>>>, dns: SsrfDnsCache, url: Url, init: FetchInit, tls: TlsArg, tls_digest: Option<[u8; 32]>,
   ) -> Result<HttpResponse, HttpError> {
     let url_str = sanitize_parsed_url(&url);
     if let Some(sig) = &init.signal
@@ -943,8 +1006,8 @@ mod native {
 
   #[allow(clippy::too_many_arguments)]
   fn select_client(
-    direct: &Client, pool: &Rc<RefCell<LruCache<ClientPoolKey, Client>>>, dns: &SsrfDnsCache, url: &Url, init: &FetchInit, wants_close: bool, resolved_pinned: Option<&[SocketAddr]>, tls: &TlsArg,
-    tls_digest: Option<[u8; 32]>,
+    direct: &DirectClients, pool: &Rc<RefCell<LruCache<ClientPoolKey, Client>>>, dns: &SsrfDnsCache, url: &Url, init: &FetchInit, wants_close: bool, resolved_pinned: Option<&[SocketAddr]>,
+    tls: &TlsArg, tls_digest: Option<[u8; 32]>,
   ) -> (Client, Option<ClientPoolKey>) {
     if let Some(proxy) = &init.proxy {
       let is_https = url.scheme().eq_ignore_ascii_case("https");
@@ -994,17 +1057,24 @@ mod native {
       return (c, Some(key));
     }
     let mk_direct = |pinned: Option<Vec<SocketAddr>>, block_private: bool, tag: &'static str| {
-      build_ntex_client(DirectConnector { dns_cache: dns.clone(), pinned, block_private, allow_loopback: init.allow_loopback }, tls, tag)
+      build_ntex_client(DirectConnector { dns_cache: dns.clone(), pinned, block_private, allow_loopback: block_private && init.allow_loopback }, tls, tag)
     };
-    if resolved_pinned.is_none() && !init.block_private_ips {
+    if init.pinned_addrs.is_none() {
+      let block_private = init.block_private_ips;
+      let allow_loopback = block_private && init.allow_loopback;
       if wants_close {
-        return (mk_direct(None, false, "cordis-http-direct-once"), None);
+        return (mk_direct(None, block_private, "cordis-http-direct-once"), None);
       }
       let Some(digest) = tls_digest else {
-        return (direct.clone(), None);
+        let client = match (block_private, allow_loopback) {
+          (false, _) => &direct.plain,
+          (true, false) => &direct.ssrf,
+          (true, true) => &direct.ssrf_loopback,
+        };
+        return (client.clone(), None);
       };
-      let key = ClientPoolKey::TlsOnly(digest);
-      return (pool_get_or_insert(pool, key.clone(), || mk_direct(None, false, "cordis-http-direct-tls")), Some(key));
+      let key = ClientPoolKey::DirectTls { digest, block_private, allow_loopback };
+      return (pool_get_or_insert(pool, key.clone(), || mk_direct(None, block_private, "cordis-http-direct-tls")), Some(key));
     }
     let pinned_vec = resolved_pinned.map(<[SocketAddr]>::to_vec);
     if wants_close {

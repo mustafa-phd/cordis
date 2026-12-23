@@ -1020,6 +1020,8 @@ impl CompiledHttpConfig {
 pub mod cookie {
   //! Cookie storage trait (`CookieStore`) and in-memory RFC 6265 `CookieJar`.
 
+  use std::borrow::Cow;
+  use std::collections::HashMap;
   use std::fmt;
   use std::net::IpAddr;
   use std::sync::{Arc, RwLock};
@@ -1036,7 +1038,6 @@ pub mod cookie {
   struct StoredCookie {
     name: String,
     value: String,
-    domain: String,
     host_only: bool,
     path: String,
     expires: Option<SystemTime>,
@@ -1046,7 +1047,7 @@ pub mod cookie {
 
   #[derive(Debug, Default)]
   struct JarInner {
-    cookies: Vec<StoredCookie>,
+    buckets: HashMap<String, Vec<StoredCookie>>,
     next_seq: u64,
   }
 
@@ -1057,7 +1058,7 @@ pub mod cookie {
 
   impl fmt::Debug for CookieJar {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-      let count = self.inner.read().map_or(0, |g| g.cookies.len());
+      let count: usize = self.inner.read().map_or(0, |g| g.buckets.values().map(Vec::len).sum());
       f.debug_struct("CookieJar").field("count", &count).finish()
     }
   }
@@ -1081,7 +1082,7 @@ pub mod cookie {
     if host == domain {
       return true;
     }
-    !is_ip_host(host) && host.len() > domain.len() && host.ends_with(domain) && host.as_bytes()[host.len() - domain.len() - 1] == b'.'
+    host.len() > domain.len() && host.ends_with(domain) && host.as_bytes()[host.len() - domain.len() - 1] == b'.'
   }
 
   fn default_path(url: &Url) -> String {
@@ -1106,6 +1107,25 @@ pub mod cookie {
     httpdate::parse_http_date(val).ok().or_else(|| val.contains('-').then(|| httpdate::parse_http_date(&val.replace('-', " ")).ok()).flatten())
   }
 
+  fn normalize_req_host(host: &str) -> Cow<'_, str> {
+    if host.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Owned(host.to_ascii_lowercase()) } else { Cow::Borrowed(host) }
+  }
+
+  fn visit_domain_candidates(req_host: &str, is_ip: bool, mut visit: impl FnMut(&str, bool)) {
+    visit(req_host, true);
+    if is_ip {
+      return;
+    }
+    let mut suffix = req_host;
+    while let Some((_, parent)) = suffix.split_once('.') {
+      if parent.is_empty() {
+        break;
+      }
+      visit(parent, false);
+      suffix = parent;
+    }
+  }
+
   impl CookieJar {
     pub fn new() -> Self {
       Self::default()
@@ -1115,19 +1135,133 @@ pub mod cookie {
       self.store_response_cookies(url, &[cookie.to_owned()]);
     }
 
+    pub fn store_response_cookies_at(&self, url: &Url, set_cookie_headers: &[String], now: SystemTime) {
+      self.store_response_cookies_inner(url, set_cookie_headers, Some(now));
+    }
+
+    pub fn cookie_header_for_url_at(&self, url: &Url, now: SystemTime) -> Option<String> {
+      self.cookie_header_for_url_inner(url, Some(now))
+    }
+
     pub fn clear(&self) {
       if let Ok(mut guard) = self.inner.write() {
-        guard.cookies.clear();
+        guard.buckets.clear();
       }
     }
 
     pub fn len(&self) -> usize {
       let now = current_time();
-      self.inner.read().map_or(0, |g| g.cookies.iter().filter(|c| !is_expired(c, now)).count())
+      self.inner.read().map_or(0, |g| g.buckets.values().flat_map(|b| b.iter()).filter(|c| !is_expired(c, now)).count())
+    }
+
+    #[doc(hidden)]
+    pub fn raw_stored_count(&self) -> usize {
+      self.inner.read().map_or(0, |g| g.buckets.values().map(Vec::len).sum())
     }
 
     pub fn is_empty(&self) -> bool {
       self.len() == 0
+    }
+
+    fn store_response_cookies_inner(&self, url: &Url, set_cookie_headers: &[String], now: Option<SystemTime>) {
+      if set_cookie_headers.is_empty() {
+        return;
+      }
+      let is_https = url.scheme().eq_ignore_ascii_case("https");
+      let Ok(mut guard) = self.inner.write() else {
+        return;
+      };
+      for raw in set_cookie_headers {
+        let Some((domain, mut cookie, expired_now)) = parse_set_cookie(raw, url, now) else {
+          continue;
+        };
+        if expired_now {
+          if let Some(bucket) = guard.buckets.get_mut(&domain) {
+            if let Some(idx) = bucket.iter().position(|c| c.name == cookie.name && c.path == cookie.path)
+              && (!bucket[idx].secure || is_https)
+            {
+              bucket.swap_remove(idx);
+            }
+            if bucket.is_empty() {
+              guard.buckets.remove(&domain);
+            }
+          }
+          continue;
+        }
+        let inner = &mut *guard;
+        let next_seq = &mut inner.next_seq;
+        let bucket = inner.buckets.entry(domain).or_default();
+        if let Some(idx) = bucket.iter().position(|c| c.name == cookie.name && c.path == cookie.path) {
+          if bucket[idx].secure && !is_https {
+            continue;
+          }
+          cookie.created_seq = bucket[idx].created_seq;
+          bucket[idx] = cookie;
+        } else {
+          cookie.created_seq = *next_seq;
+          *next_seq = next_seq.wrapping_add(1);
+          bucket.push(cookie);
+        }
+      }
+    }
+
+    fn cookie_header_for_url_inner(&self, url: &Url, now: Option<SystemTime>) -> Option<String> {
+      let req_host = normalize_req_host(url.host_str()?);
+      let req_path = url.path();
+      let is_https = url.scheme().eq_ignore_ascii_case("https");
+      let is_ip = is_ip_host(&req_host);
+
+      let mut saw_expired = false;
+      let out = {
+        let guard = self.inner.read().ok()?;
+        let mut matched: Vec<&StoredCookie> = Vec::new();
+        visit_domain_candidates(&req_host, is_ip, |candidate, is_exact| {
+          let Some(bucket) = guard.buckets.get(candidate) else {
+            return;
+          };
+          for c in bucket {
+            if is_expired(c, now) {
+              saw_expired = true;
+              continue;
+            }
+            if (!is_exact && c.host_only) || (c.secure && !is_https) || !path_matches(req_path, &c.path) {
+              continue;
+            }
+            matched.push(c);
+          }
+        });
+        if matched.is_empty() {
+          None
+        } else {
+          matched.sort_by(|a, b| b.path.len().cmp(&a.path.len()).then_with(|| a.created_seq.cmp(&b.created_seq)));
+          let mut out = String::new();
+          for (i, c) in matched.iter().enumerate() {
+            if i > 0 {
+              out.push_str("; ");
+            }
+            out.push_str(&c.name);
+            out.push('=');
+            out.push_str(&c.value);
+          }
+          Some(out)
+        }
+      };
+
+      if saw_expired && let Ok(mut guard) = self.inner.write() {
+        visit_domain_candidates(&req_host, is_ip, |candidate, _| {
+          let empty = if let Some(bucket) = guard.buckets.get_mut(candidate) {
+            bucket.retain(|c| !is_expired(c, now));
+            bucket.is_empty()
+          } else {
+            false
+          };
+          if empty {
+            guard.buckets.remove(candidate);
+          }
+        });
+      }
+
+      out
     }
   }
 
@@ -1138,7 +1272,7 @@ pub mod cookie {
     }
   }
 
-  fn parse_set_cookie(raw: &str, url: &Url, now: Option<SystemTime>) -> Option<(StoredCookie, bool)> {
+  fn parse_set_cookie(raw: &str, url: &Url, now: Option<SystemTime>) -> Option<(String, StoredCookie, bool)> {
     let req_host = url.host_str()?.to_ascii_lowercase();
     let is_https = url.scheme().eq_ignore_ascii_case("https");
     let mut parts = raw.split(';');
@@ -1209,75 +1343,16 @@ pub mod cookie {
       }
     };
 
-    Some((StoredCookie { name: name.to_owned(), value, domain, host_only, path, expires, secure, created_seq: 0 }, expired_now))
+    Some((domain, StoredCookie { name: name.to_owned(), value, host_only, path, expires, secure, created_seq: 0 }, expired_now))
   }
 
   impl CookieStore for CookieJar {
     fn store_response_cookies(&self, url: &Url, set_cookie_headers: &[String]) {
-      let is_https = url.scheme().eq_ignore_ascii_case("https");
-      let now = current_time();
-      let Ok(mut guard) = self.inner.write() else {
-        return;
-      };
-      for raw in set_cookie_headers {
-        let Some((mut cookie, expired_now)) = parse_set_cookie(raw, url, now) else {
-          continue;
-        };
-        let existing_idx = guard.cookies.iter().position(|c| c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path);
-        if let Some(idx) = existing_idx
-          && guard.cookies[idx].secure
-          && !is_https
-        {
-          continue;
-        }
-        if expired_now {
-          if let Some(idx) = existing_idx {
-            guard.cookies.swap_remove(idx);
-          }
-          continue;
-        }
-        if let Some(idx) = existing_idx {
-          cookie.created_seq = guard.cookies[idx].created_seq;
-          guard.cookies[idx] = cookie;
-        } else {
-          cookie.created_seq = guard.next_seq;
-          guard.next_seq = guard.next_seq.wrapping_add(1);
-          guard.cookies.push(cookie);
-        }
-      }
+      self.store_response_cookies_inner(url, set_cookie_headers, current_time());
     }
 
     fn cookie_header_for_url(&self, url: &Url) -> Option<String> {
-      let req_host = url.host_str()?.to_ascii_lowercase();
-      let req_path = url.path();
-      let is_https = url.scheme().eq_ignore_ascii_case("https");
-      let now = current_time();
-
-      let mut guard = self.inner.write().ok()?;
-      guard.cookies.retain(|c| !is_expired(c, now));
-
-      let mut matched: Vec<&StoredCookie> = guard
-        .cookies
-        .iter()
-        .filter(|c| (!c.secure || is_https) && (if c.host_only { req_host == c.domain } else { domain_matches(&req_host, &c.domain) }) && path_matches(req_path, &c.path))
-        .collect();
-
-      if matched.is_empty() {
-        return None;
-      }
-
-      matched.sort_by(|a, b| b.path.len().cmp(&a.path.len()).then_with(|| a.created_seq.cmp(&b.created_seq)));
-
-      let mut out = String::new();
-      for (i, c) in matched.iter().enumerate() {
-        if i > 0 {
-          out.push_str("; ");
-        }
-        out.push_str(&c.name);
-        out.push('=');
-        out.push_str(&c.value);
-      }
-      Some(out)
+      self.cookie_header_for_url_inner(url, current_time())
     }
   }
 }

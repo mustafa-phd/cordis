@@ -152,3 +152,103 @@ fn cookie_jar_rejects_single_label_tld_domain_and_plaintext_secure_bypass() {
   jar.add_cookie_str("dom=gone; Domain=.example.com; Path=/; Max-Age=0", &api_https);
   assert_eq!(jar.cookie_header_for_url(&api_https).as_deref(), Some("sid=rotated"));
 }
+
+#[test]
+fn cookie_jar_domain_indexed_lookup_ip_hosts_and_lazy_expiry_pruning() {
+  use std::time::{Duration, SystemTime};
+
+  let jar = CookieJar::new();
+  let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+  // Populate 100 unrelated domain buckets to exercise indexed isolation.
+  for i in 0..100 {
+    let u = Url::parse(&format!("https://d{i}.unrelated.example/")).unwrap();
+    jar.store_response_cookies_at(&u, &[format!("k{i}=v{i}; Path=/")], t0);
+  }
+  assert_eq!(jar.raw_stored_count(), 100);
+
+  // Target hierarchy: example.test -> api.example.test -> v2.api.example.test
+  let api_https = Url::parse("https://api.example.test/v1/items").unwrap();
+  let api_http = Url::parse("http://api.example.test/v1/items").unwrap();
+  let sub_https = Url::parse("https://v2.api.example.test/v1/items").unwrap();
+  let sibling_https = Url::parse("https://other.example.test/v1/items").unwrap();
+
+  jar.store_response_cookies_at(
+    &api_https,
+    &[
+      "root_dom=r1; Domain=.example.test; Path=/".to_owned(),
+      "api_dom=a1; Domain=api.example.test; Path=/v1; Secure".to_owned(),
+      "host_deep=h1; Path=/v1/items".to_owned(),
+      "short_lived=s1; Path=/; Max-Age=60".to_owned(),
+      "long_lived=l1; Path=/; Max-Age=3600".to_owned(),
+    ],
+    t0,
+  );
+  assert_eq!(jar.raw_stored_count(), 105);
+
+  // Path ordering: /v1/items -> /v1 -> / (creation order tie-break: root_dom, short_lived, long_lived)
+  assert_eq!(jar.cookie_header_for_url_at(&api_https, t0 + Duration::from_secs(30)).as_deref(), Some("host_deep=h1; api_dom=a1; root_dom=r1; short_lived=s1; long_lived=l1"));
+  // HTTP omits Secure cookie (api_dom)
+  assert_eq!(jar.cookie_header_for_url_at(&api_http, t0 + Duration::from_secs(30)).as_deref(), Some("host_deep=h1; root_dom=r1; short_lived=s1; long_lived=l1"));
+  // Subdomain receives domain-scoped cookies only, never host-only cookies
+  assert_eq!(jar.cookie_header_for_url_at(&sub_https, t0 + Duration::from_secs(30)).as_deref(), Some("api_dom=a1; root_dom=r1"));
+  // Sibling domain receives only .example.test cookie
+  assert_eq!(jar.cookie_header_for_url_at(&sibling_https, t0 + Duration::from_secs(30)).as_deref(), Some("root_dom=r1"));
+
+  // Overwriting existing cookie preserves created_seq order and does not increase stored count.
+  jar.store_response_cookies_at(&api_https, &["root_dom=r2; Domain=.example.test; Path=/".to_owned()], t0 + Duration::from_secs(30));
+  assert_eq!(jar.raw_stored_count(), 105);
+  assert_eq!(jar.cookie_header_for_url_at(&api_https, t0 + Duration::from_secs(30)).as_deref(), Some("host_deep=h1; api_dom=a1; root_dom=r2; short_lived=s1; long_lived=l1"));
+
+  // Expired skipping + lazy pruning at t0 + 61s (short_lived expired, long_lived alive).
+  assert_eq!(jar.cookie_header_for_url_at(&api_https, t0 + Duration::from_secs(61)).as_deref(), Some("host_deep=h1; api_dom=a1; root_dom=r2; long_lived=l1"));
+  assert_eq!(jar.raw_stored_count(), 104, "expired short_lived cookie must be lazily pruned on read");
+
+  // IPv4 and IPv6 hosts: host-only cookies match exact IP bucket only; Domain= attributes rejected.
+  let v4 = Url::parse("http://127.0.0.1:8080/a/b").unwrap();
+  let v6 = Url::parse("http://[::1]:8080/a/b").unwrap();
+  jar.store_response_cookies_at(&v4, &["v4c=1; Path=/a".to_owned(), "v4bad=x; Domain=127.0.0.1".to_owned()], t0);
+  jar.store_response_cookies_at(&v6, &["v6c=2; Path=/a".to_owned(), "v6bad=y; Domain=::1".to_owned()], t0);
+  assert_eq!(jar.cookie_header_for_url_at(&v4, t0).as_deref(), Some("v4c=1"));
+  assert_eq!(jar.cookie_header_for_url_at(&v6, t0).as_deref(), Some("v6c=2"));
+  assert_eq!(jar.raw_stored_count(), 106);
+
+  // Expiring all cookies in a bucket removes the bucket cleanly.
+  let v4_exp = Url::parse("http://127.0.0.1:8080/a/b").unwrap();
+  jar.store_response_cookies_at(&v4_exp, &["v4c=gone; Path=/a; Max-Age=0".to_owned()], t0 + Duration::from_secs(61));
+  assert_eq!(jar.cookie_header_for_url_at(&v4_exp, t0 + Duration::from_secs(61)), None);
+  assert_eq!(jar.raw_stored_count(), 105);
+}
+
+#[test]
+fn cookie_jar_concurrent_read_path_returns_consistent_headers() {
+  use std::sync::Barrier;
+
+  let jar = Arc::new(CookieJar::new());
+  for i in 0..64 {
+    let u = Url::parse(&format!("https://svc-{i}.corp.example/api/v1")).unwrap();
+    jar.add_cookie_str(&format!("host_{i}=h{i}; Path=/api"), &u);
+  }
+  let shared_url = Url::parse("https://svc-0.corp.example/api/v1").unwrap();
+  jar.add_cookie_str("corp=shared; Domain=.corp.example; Path=/; Secure", &shared_url);
+
+  const THREADS: usize = 8;
+  let barrier = Arc::new(Barrier::new(THREADS));
+  let mut joins = Vec::with_capacity(THREADS);
+  for t in 0..THREADS {
+    let jar = Arc::clone(&jar);
+    let barrier = Arc::clone(&barrier);
+    joins.push(std::thread::spawn(move || {
+      barrier.wait();
+      for round in 0..200 {
+        let idx = (t + round) % 64;
+        let url = Url::parse(&format!("https://svc-{idx}.corp.example/api/v1/items")).unwrap();
+        let got = jar.cookie_header_for_url(&url);
+        assert_eq!(got.as_deref(), Some(format!("host_{idx}=h{idx}; corp=shared").as_str()));
+      }
+    }));
+  }
+  for j in joins {
+    j.join().unwrap();
+  }
+}

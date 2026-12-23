@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 #[cfg(not(target_arch = "wasm32"))]
+use std::borrow::Borrow;
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::HashMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::hash::Hash;
@@ -60,12 +62,18 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
   pub fn slab_len(&self) -> usize {
     self.entries.len()
   }
-  pub fn get(&mut self, k: &K) -> Option<&V> {
+  pub fn get<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<&V>
+  where
+    K: Borrow<Q>,
+  {
     let idx = *self.map.get(k)?;
     self.move_to_tail(idx);
     self.entries[idx].as_ref().map(|e| &e.val)
   }
-  pub fn get_mut(&mut self, k: &K) -> Option<&mut V> {
+  pub fn get_mut<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<&mut V>
+  where
+    K: Borrow<Q>,
+  {
     let idx = *self.map.get(k)?;
     self.move_to_tail(idx);
     self.entries[idx].as_mut().map(|e| &mut e.val)
@@ -93,7 +101,10 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
       (e.prev, e.next) = (old, None);
     }
   }
-  pub fn remove(&mut self, k: &K) -> Option<V> {
+  pub fn remove<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<V>
+  where
+    K: Borrow<Q>,
+  {
     let idx = self.map.remove(k)?;
     self.unlink(idx);
     self.free.push(idx);

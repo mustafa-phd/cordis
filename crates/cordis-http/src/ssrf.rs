@@ -1,5 +1,6 @@
 //! SSRF IP/hostname filtering, DNS pinning cache, and rustls TLS configuration.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, OnceLock};
@@ -155,18 +156,25 @@ pub const fn is_private_ipv4(ip: Ipv4Addr) -> bool {
 pub const fn is_private_ipv6(ip: Ipv6Addr) -> bool {
   !classify_ipv6(ip).is_public()
 }
-pub fn normalize_hostname(host: &str) -> String {
-  host.trim().trim_matches(|c| c == '[' || c == ']').trim_end_matches('.').to_ascii_lowercase()
+pub(crate) fn normalize_hostname_cow(host: &str) -> Cow<'_, str> {
+  let trimmed = host.trim().trim_matches(|c| c == '[' || c == ']').trim_end_matches('.');
+  if trimmed.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Owned(trimmed.to_ascii_lowercase()) } else { Cow::Borrowed(trimmed) }
 }
-pub fn is_blocked_hostname(domain: &str) -> bool {
-  let h = normalize_hostname(domain);
+pub fn normalize_hostname(host: &str) -> String {
+  normalize_hostname_cow(host).into_owned()
+}
+fn is_blocked_hostname_normalized(h: &str) -> bool {
   if h.is_empty() {
     return true;
   }
   if let Ok(ip) = h.parse::<IpAddr>() {
     return is_private_ip(ip);
   }
-  matches!(h.as_str(), "localhost" | "metadata.google.internal") || [".localhost", ".internal", ".local"].iter().any(|s| h.strip_suffix(s).is_some_and(|p| !p.is_empty()))
+  matches!(h, "localhost" | "metadata.google.internal") || [".localhost", ".internal", ".local"].iter().any(|s| h.strip_suffix(s).is_some_and(|p| !p.is_empty()))
+}
+pub fn is_blocked_hostname(domain: &str) -> bool {
+  let h = normalize_hostname_cow(domain);
+  is_blocked_hostname_normalized(&h)
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,6 +297,7 @@ impl HttpTlsConfig {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
+  use std::collections::HashMap;
   use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
   #[cfg(feature = "tls")]
   use std::sync::OnceLock;
@@ -305,10 +314,11 @@ mod native {
   use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
   #[cfg(feature = "tls")]
   use rustls::{ClientConfig, RootCertStore};
+  use tokio::sync::watch;
 
   #[cfg(feature = "tls")]
   use super::{ClientIdentity, HttpTlsConfig};
-  use super::{SsrfError, is_blocked_hostname, is_blocked_ip, normalize_hostname};
+  use super::{SsrfError, is_blocked_hostname_normalized, is_blocked_ip, normalize_hostname_cow};
   use crate::LruCache;
   #[cfg(feature = "tls")]
   use crate::service::HttpError;
@@ -327,11 +337,34 @@ mod native {
     }
   }
 
-  type DnsCacheMap = LruCache<String, (Vec<IpAddr>, Instant)>;
+  type DnsLookupResult = Result<Arc<[IpAddr]>, String>;
+  type DnsInFlightRx = watch::Receiver<Option<DnsLookupResult>>;
+  type DnsCacheMap = LruCache<String, (Arc<[IpAddr]>, Instant)>;
   pub type DnsResolverFn = Arc<dyn Fn(&str, u16) -> Result<Vec<IpAddr>, String> + Send + Sync>;
+
+  struct DnsCacheState {
+    cache: DnsCacheMap,
+    in_flight: HashMap<String, DnsInFlightRx>,
+  }
+
+  struct InFlightCleanupGuard {
+    state: Arc<Mutex<DnsCacheState>>,
+    key: String,
+    active: bool,
+  }
+  impl Drop for InFlightCleanupGuard {
+    fn drop(&mut self) {
+      if self.active
+        && let Ok(mut g) = self.state.lock()
+      {
+        g.in_flight.remove(&self.key);
+      }
+    }
+  }
+
   #[derive(Clone)]
   pub struct SsrfDnsCache {
-    inner: Arc<Mutex<DnsCacheMap>>,
+    state: Arc<Mutex<DnsCacheState>>,
     ttl: Duration,
     resolver: Option<DnsResolverFn>,
   }
@@ -345,23 +378,23 @@ mod native {
       Self::with_config(DnsCacheConfig::default())
     }
     pub fn with_config(cfg: DnsCacheConfig) -> Self {
-      Self { inner: Arc::new(Mutex::new(LruCache::with_capacity(cfg.capacity))), ttl: cfg.ttl, resolver: None }
+      Self { state: Arc::new(Mutex::new(DnsCacheState { cache: LruCache::with_capacity(cfg.capacity), in_flight: HashMap::new() })), ttl: cfg.ttl, resolver: None }
     }
     pub fn with_config_and_resolver<F>(cfg: DnsCacheConfig, resolver: F) -> Self
     where
       F: Fn(&str, u16) -> Result<Vec<IpAddr>, String> + Send + Sync + 'static,
     {
-      Self { inner: Arc::new(Mutex::new(LruCache::with_capacity(cfg.capacity))), ttl: cfg.ttl, resolver: Some(Arc::new(resolver)) }
+      Self { state: Arc::new(Mutex::new(DnsCacheState { cache: LruCache::with_capacity(cfg.capacity), in_flight: HashMap::new() })), ttl: cfg.ttl, resolver: Some(Arc::new(resolver)) }
     }
     pub fn len(&self) -> usize {
-      self.inner.lock().map_or(0, |g| g.len())
+      self.state.lock().map_or(0, |g| g.cache.len())
     }
     pub fn is_empty(&self) -> bool {
       self.len() == 0
     }
     pub fn clear(&self) {
-      if let Ok(mut g) = self.inner.lock() {
-        g.clear();
+      if let Ok(mut g) = self.state.lock() {
+        g.cache.clear();
       }
     }
     pub async fn resolve_url(&self, url: &url::Url) -> Result<Vec<SocketAddr>, SsrfError> {
@@ -374,41 +407,80 @@ mod native {
       self.resolve_and_validate(host, port, lb).await
     }
     pub async fn resolve_and_validate(&self, host: &str, port: u16, lb: bool) -> Result<Vec<SocketAddr>, SsrfError> {
-      let norm = normalize_hostname(host);
+      let norm = normalize_hostname_cow(host);
       let check = |ips: &[IpAddr]| {
         if let Some(&ip) = ips.iter().find(|&&ip| is_blocked_ip(ip, lb)) {
-          return Err(SsrfError::BlockedIp { host: norm.clone(), ip });
+          return Err(SsrfError::BlockedIp { host: norm.as_ref().to_owned(), ip });
         }
         Ok(ips.iter().map(|&ip| SocketAddr::new(ip, port)).collect())
       };
       if let Ok(ip) = norm.parse::<IpAddr>() {
         return check(&[ip]);
       }
-      if !lb && is_blocked_hostname(&norm) {
-        return Err(SsrfError::BlockedHostname { host: norm });
+      if !lb && is_blocked_hostname_normalized(&norm) {
+        return Err(SsrfError::BlockedHostname { host: norm.into_owned() });
       }
-      if let Ok(mut g) = self.inner.lock()
-        && let Some((addrs, exp)) = g.get(&norm)
-        && *exp > Instant::now()
-      {
-        return check(&addrs.clone());
+
+      enum LookupAction {
+        Hit(Arc<[IpAddr]>),
+        Wait(DnsInFlightRx),
+        Lead(watch::Sender<Option<DnsLookupResult>>, DnsInFlightRx),
       }
-      let (h, dns_err, custom) = (norm.clone(), |reason: String| SsrfError::DnsResolutionFailed { host: norm.clone(), reason }, self.resolver.clone());
-      let resolved = ntex::rt::spawn_blocking(move || match custom {
-        Some(res) => res(h.as_str(), port),
-        None => (h.as_str(), port).to_socket_addrs().map(|it| it.map(|sa| sa.ip()).collect::<Vec<_>>()).map_err(|e| e.to_string()),
-      })
-      .await
-      .map_err(|e| dns_err(e.to_string()))?
-      .map_err(&dns_err)?;
-      if resolved.is_empty() {
-        return Err(dns_err("no addresses returned".into()));
-      }
-      let out = check(&resolved)?;
-      if let Ok(mut g) = self.inner.lock() {
-        g.insert(norm, (resolved, Instant::now() + self.ttl));
-      }
-      Ok(out)
+
+      let action = {
+        let mut g = self.state.lock().map_err(|_| SsrfError::DnsResolutionFailed { host: norm.as_ref().to_owned(), reason: "DNS cache lock poisoned".into() })?;
+        if let Some((addrs, exp)) = g.cache.get(norm.as_ref())
+          && *exp > Instant::now()
+        {
+          LookupAction::Hit(Arc::clone(addrs))
+        } else if let Some(rx) = g.in_flight.get(norm.as_ref()) {
+          LookupAction::Wait(rx.clone())
+        } else {
+          let (tx, rx) = watch::channel(None);
+          g.in_flight.insert(norm.as_ref().to_owned(), rx.clone());
+          LookupAction::Lead(tx, rx)
+        }
+      };
+
+      let mut rx = match action {
+        LookupAction::Hit(addrs) => return check(&addrs),
+        LookupAction::Wait(rx) => rx,
+        LookupAction::Lead(tx, rx) => {
+          let key = norm.as_ref().to_owned();
+          let state = Arc::clone(&self.state);
+          let custom = self.resolver.clone();
+          let ttl = self.ttl;
+          drop(tokio::task::spawn_blocking(move || {
+            let mut guard = InFlightCleanupGuard { state: Arc::clone(&state), key: key.clone(), active: true };
+            let raw = match custom {
+              Some(res) => res(key.as_str(), port),
+              None => (key.as_str(), port).to_socket_addrs().map(|it| it.map(|sa| sa.ip()).collect::<Vec<_>>()).map_err(|e| e.to_string()),
+            };
+            let result: DnsLookupResult = raw.and_then(|ips| if ips.is_empty() { Err("no addresses returned".into()) } else { Ok(Arc::<[IpAddr]>::from(ips)) });
+            if let Ok(mut g) = state.lock() {
+              g.in_flight.remove(&key);
+              guard.active = false;
+              if let Ok(addrs) = &result
+                && !addrs.iter().any(|&ip| is_blocked_ip(ip, lb))
+              {
+                g.cache.insert(key, (Arc::clone(addrs), Instant::now() + ttl));
+              }
+            }
+            let _ = tx.send(Some(result));
+          }));
+          rx
+        }
+      };
+
+      let resolved = rx
+        .wait_for(Option::is_some)
+        .await
+        .map_err(|e| SsrfError::DnsResolutionFailed { host: norm.as_ref().to_owned(), reason: e.to_string() })?
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| SsrfError::DnsResolutionFailed { host: norm.as_ref().to_owned(), reason: "DNS lookup cancelled".into() })?
+        .map_err(|reason| SsrfError::DnsResolutionFailed { host: norm.as_ref().to_owned(), reason })?;
+      check(&resolved)
     }
   }
 
