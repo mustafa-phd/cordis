@@ -400,14 +400,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cordis-env"
-version = "0.1.0"
-dependencies = [
- "postcard",
- "serde",
-]
-
-[[package]]
 name = "cordis-example-wasmtime-plugin"
 version = "0.1.0"
 dependencies = [
@@ -437,7 +429,6 @@ name = "cordis-http"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
- "blake3",
  "brotli",
  "bytes",
  "cordis-core",
@@ -462,7 +453,6 @@ dependencies = [
 name = "cordis-logger"
 version = "0.1.0"
 dependencies = [
- "cordis-env",
  "postcard",
  "serde",
  "serde_json",
@@ -501,7 +491,6 @@ dependencies = [
 name = "cordis-server"
 version = "0.1.0"
 dependencies = [
- "blake3",
  "brotli",
  "bytes",
  "cordis-core",
@@ -509,6 +498,7 @@ dependencies = [
  "cordis-package-sdk",
  "flate2",
  "futures-util",
+ "httpdate",
  "memchr",
  "ntex",
  "postcard",
@@ -523,7 +513,6 @@ dependencies = [
 name = "cordis-spec"
 version = "0.1.0"
 dependencies = [
- "postcard",
  "serde",
  "serde_json",
 ]
