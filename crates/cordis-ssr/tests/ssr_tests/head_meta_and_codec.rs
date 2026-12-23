@@ -181,7 +181,7 @@ fn splice_head_handles_present_raw_case_insensitive_missing_and_large_bodies() {
   let frag = FragmentResponse {
     slot_id: 9,
     head: vec![HeadElement::Meta { name: "robots".to_owned(), content: "noindex".to_owned() }, HeadElement::Link { rel: "stylesheet".to_owned(), href: "/plugin.css".to_owned() }],
-    body: FragmentBody::Markup("<p>plugin</p>".to_owned()),
+    body: FragmentBody::Nodes(vec![HtmlNode::element("p").child("plugin")]),
   };
   let frag_doc = render_sync(document("en", h("head").child(h("title").text("App")), h("body").child(frag.into_html().expect("frag html"))));
   let pos_meta = frag_doc.find("<meta name=\"robots\" content=\"noindex\">").expect("meta injected");
@@ -487,6 +487,13 @@ fn postcard_fragment_envelope_round_trip_and_4mib_bounds() {
 
   let err_res = FragmentResponse { slot_id: 7, head: Vec::new(), body: FragmentBody::Error("plugin trap".to_owned()) };
   assert_eq!(err_res.into_html().err(), Some(SsrError::Deferred("plugin trap".to_owned())));
+
+  let nodes_res =
+    FragmentResponse { slot_id: 8, head: Vec::new(), body: FragmentBody::Nodes(vec![HtmlNode::element("article").attr("data-id", "42").child(HtmlNode::element("p").child("a & b <c>"))]) };
+  let nodes_bytes = postcard::to_allocvec(&nodes_res).expect("encode nodes response");
+  let decoded_nodes: FragmentResponse = decode_postcard(&nodes_bytes, MAX_FRAGMENT_BYTES).expect("decode nodes response");
+  assert_eq!(decoded_nodes, nodes_res);
+  assert_eq!(render_sync(decoded_nodes.into_html().expect("nodes into_html")), r#"<article data-id="42"><p>a &amp; b &lt;c&gt;</p></article>"#);
 
   // FragmentRequest exact 4 MiB boundary, +1 overflow, and trailing bytes
   let base_req = FragmentRequest { slot_id: 1, plugin: "p".to_owned(), fragment: "f".to_owned(), path: "/".to_owned(), props: Vec::new() };

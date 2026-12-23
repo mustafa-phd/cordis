@@ -99,6 +99,17 @@ impl CordisPlugin for E2eGuestPlugin {
         })?;
         Ok(Vec::new())
       }
+      "render_fragment" => {
+        use cordis_package_sdk::ssr::{FragmentBody, FragmentRequest, FragmentResponse, HeadElement, HtmlNode};
+
+        let req: FragmentRequest = decode(payload).map_err(|e| e.to_string())?;
+        let resp = FragmentResponse {
+          slot_id: req.slot_id,
+          head: vec![HeadElement::Meta { name: "x-plugin".to_owned(), content: req.plugin }],
+          body: FragmentBody::Nodes(vec![HtmlNode::element("section").attr("class", "card").child(HtmlNode::element("p").child(format!("{greeting}:{}", req.path)))]),
+        };
+        encode(&resp).map_err(|e| e.to_string())
+      }
       "spin_forever" => loop {
         core::hint::spin_loop();
       },

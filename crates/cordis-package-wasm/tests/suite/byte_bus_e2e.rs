@@ -127,6 +127,26 @@ async fn byte_bus_host_rpc_guest_to_guest_rpc_and_pubsub_roundtrip() {
   let r1: EchoResponse = handle_a.call_service_typed("svc_a", "echo", &EchoRequest { text: "world".into(), count: 1 }).await.unwrap();
   assert_eq!(r1, EchoResponse { message: "from-a:world".into(), count: 2 });
 
+  // 1b. Typed HtmlNode SSR fragment over postcard.
+  let frag_resp: cordis_package_wasm::SsrFragmentResponse = handle_a
+    .call_service_typed(
+      "svc_a",
+      "render_fragment",
+      &cordis_package_wasm::SsrFragmentRequest { slot_id: 7, plugin: "plugin-a".into(), fragment: "card".into(), path: "/docs".into(), props: Vec::new() },
+    )
+    .await
+    .unwrap();
+  assert_eq!(
+    frag_resp,
+    cordis_package_wasm::SsrFragmentResponse {
+      slot_id: 7,
+      head: vec![cordis_package_wasm::SsrHeadElement::Meta { name: "x-plugin".into(), content: "plugin-a".into() }],
+      body: cordis_package_wasm::SsrFragmentBody::Nodes(vec![
+        cordis_package_wasm::SsrHtmlNode::element("section").attr("class", "card").child(cordis_package_wasm::SsrHtmlNode::element("p").child("from-a:/docs")),
+      ]),
+    }
+  );
+
   // 2. Guest A -> Host `host_echo` RPC.
   let r2: EchoResponse = handle_a.call_service_typed("svc_a", "typed_host_call", &EchoRequest { text: "ping".into(), count: 5 }).await.unwrap();
   assert_eq!(r2, EchoResponse { message: "host:ping".into(), count: 15 });

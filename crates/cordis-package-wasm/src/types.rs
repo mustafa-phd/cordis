@@ -14,9 +14,9 @@ pub mod abi {
   pub use crate::wire::services::logger::{LogEntry as LogRpcRequest, LogLevel as LogRpcLevel};
   pub use crate::wire::services::server::*;
   pub use crate::wire::services::ssr::{
-    FragmentBody as SsrFragmentBody, FragmentRequest as SsrFragmentRequest, FragmentResponse as SsrFragmentResponse, HeadElement as SsrHeadElement, RegisterHeadHookRequest, RegisterHeadHookResponse,
-    RegisterSlotProviderRequest, RegisterSlotProviderResponse, RenderFragmentRequest, RenderFragmentResponse, RenderTemplateRequest, RenderTemplateResponse, SlotProviderSource,
-    UnregisterHeadHookRequest, UnregisterHeadHookResponse, UnregisterSlotProviderRequest, UnregisterSlotProviderResponse,
+    FragmentBody as SsrFragmentBody, FragmentRequest as SsrFragmentRequest, FragmentResponse as SsrFragmentResponse, HeadElement as SsrHeadElement, HtmlNode as SsrHtmlNode, RegisterHeadHookRequest,
+    RegisterHeadHookResponse, RegisterSlotProviderRequest, RegisterSlotProviderResponse, RenderFragmentRequest, RenderFragmentResponse, RenderTemplateRequest, RenderTemplateResponse,
+    SlotProviderSource, UnregisterHeadHookRequest, UnregisterHeadHookResponse, UnregisterSlotProviderRequest, UnregisterSlotProviderResponse,
   };
   pub use crate::wire::services::timer::*;
   pub use crate::wire::services::variables::*;

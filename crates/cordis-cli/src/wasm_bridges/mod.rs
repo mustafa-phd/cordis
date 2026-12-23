@@ -1314,8 +1314,8 @@ pub mod ssr {
   use cordis_package_wasm::RenderTemplateResponse;
   use cordis_package_wasm::{
     RegisterHeadHookRequest, RegisterHeadHookResponse, RegisterSlotProviderRequest, RegisterSlotProviderResponse, RenderFragmentRequest, RenderFragmentResponse, RenderTemplateRequest, SERVICE_SSR,
-    SlotProviderSource, SsrFragmentBody, SsrHeadElement, UnregisterHeadHookRequest, UnregisterHeadHookResponse, UnregisterSlotProviderRequest, UnregisterSlotProviderResponse, WasmPluginHandleSlot,
-    WasmRpcService,
+    SlotProviderSource, SsrFragmentBody, SsrHeadElement, SsrHtmlNode, UnregisterHeadHookRequest, UnregisterHeadHookResponse, UnregisterSlotProviderRequest, UnregisterSlotProviderResponse,
+    WasmPluginHandleSlot, WasmRpcService,
   };
   use cordis_ssr::escape_text;
   use std::collections::HashMap;
@@ -1385,7 +1385,7 @@ pub mod ssr {
       out
     }
 
-    pub async fn render_slot(&self, slot_name: &str, props: &[u8]) -> Option<String> {
+    async fn render_slot_raw(&self, slot_name: &str, props: &[u8]) -> Option<String> {
       let mut providers: Vec<(i32, u64, SlotProviderSource, Option<WasmPluginHandleSlot>)> = {
         let g = lock(&self.inner);
         g.slot_providers.iter().filter(|(_, p)| p.slot_name == slot_name).map(|(&id, p)| (p.priority, id, p.source.clone(), p.handle_slot.clone())).collect()
@@ -1393,18 +1393,22 @@ pub mod ssr {
       providers.sort_by_key(|&(priority, id, _, _)| (priority, id));
       for (_, _, source, slot) in providers {
         match source {
-          SlotProviderSource::Text(text) => return Some(escape_text(&text).into_owned()),
+          SlotProviderSource::Text(text) => return Some(text),
           SlotProviderSource::Event(event_name) => {
             let Some(handle) = slot.and_then(|s| s.get()) else {
               continue;
             };
             if let Ok(text) = handle.call_service_typed::<(&str, &[u8]), String>(SERVICE_SSR, &event_name, &(slot_name, props)).await {
-              return Some(escape_text(&text).into_owned());
+              return Some(text);
             }
           }
         }
       }
       None
+    }
+
+    pub async fn render_slot(&self, slot_name: &str, props: &[u8]) -> Option<String> {
+      self.render_slot_raw(slot_name, props).await.map(|text| escape_text(&text).into_owned())
     }
   }
 
@@ -1544,8 +1548,8 @@ pub mod ssr {
           }
           "render_fragment" => {
             let req: RenderFragmentRequest = decode_rpc(&payload)?;
-            let body = match bridge.render_slot(&req.fragment, &req.props).await {
-              Some(escaped) => SsrFragmentBody::Markup(escaped),
+            let body = match bridge.render_slot_raw(&req.fragment, &req.props).await {
+              Some(text) => SsrFragmentBody::Nodes(vec![SsrHtmlNode::Text(text)]),
               None => SsrFragmentBody::Text(req.path.clone()),
             };
             let head = bridge.collect_head_elements(&req.path, &req.fragment).await;
