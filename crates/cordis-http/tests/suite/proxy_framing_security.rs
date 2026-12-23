@@ -476,8 +476,6 @@ async fn proxy_http_interim_100_continue_does_not_corrupt_body_containing_space_
 
   tx.send(Ok(Bytes::from_static(chunk1))).unwrap();
   tokio::time::timeout(Duration::from_secs(2), interim_sent.notified()).await.expect("proxy must send 100 Continue");
-  // Yield briefly so ntex worker reads the 100 Continue frame before chunk 2 is written.
-  tokio::time::sleep(Duration::from_millis(25)).await;
   tx.send(Ok(Bytes::from_static(chunk2))).unwrap();
   drop(tx);
 

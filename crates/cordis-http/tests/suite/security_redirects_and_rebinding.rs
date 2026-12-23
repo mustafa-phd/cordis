@@ -3,7 +3,7 @@ use std::io::{Cursor, Read, Write};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cordis_core::Context;
 use cordis_fs::Fs;
@@ -264,26 +264,33 @@ async fn https_to_http_same_host_downgrade_strips_authorization_and_cookie() {
   plain_srv.abort();
 }
 
-async fn wait_until_ttl_expired(inserted: Instant, ttl: Duration) {
-  let deadline = inserted + ttl + Duration::from_millis(1);
-  while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-    if remaining.is_zero() {
-      break;
-    }
-    let _ = tokio::time::timeout(remaining, std::future::pending::<()>()).await;
-  }
-}
-
 #[tokio::test]
 async fn ssrf_dns_cache_two_phase_dns_rebinding_rejects_private_and_loopback_after_ttl() {
   let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let url = Url::parse("http://rebind.cordis.test:8080/resource").unwrap();
+
+  // Within a generous TTL, repeated lookups hit the cache without re-invoking DNS.
+  let warm_calls = Arc::new(AtomicUsize::new(0));
+  let warm_calls_r = Arc::clone(&warm_calls);
+  let warm_cache = SsrfDnsCache::with_config_and_resolver(DnsCacheConfig { capacity: 16, ttl: Duration::from_secs(60) }, move |host, _port| {
+    assert_eq!(host, "rebind.cordis.test");
+    warm_calls_r.fetch_add(1, Ordering::SeqCst);
+    Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))])
+  });
+  let warm1 = warm_cache.resolve_url(&url).await.expect("warm phase 1 public IP resolution must succeed");
+  assert_eq!(warm1, vec!["93.184.216.34:8080".parse().unwrap()]);
+  assert_eq!(warm_calls.load(Ordering::SeqCst), 1);
+  let warm2 = warm_cache.resolve_url(&url).await.expect("cached phase 1 lookup must succeed");
+  assert_eq!(warm2, warm1);
+  assert_eq!(warm_calls.load(Ordering::SeqCst), 1);
+
+  // Two-phase DNS rebinding with immediately-expiring TTL (Duration::ZERO) avoids wall-clock sleeps.
   let phase = Arc::new(AtomicUsize::new(0));
   let resolve_calls = Arc::new(AtomicUsize::new(0));
   let phase_r = Arc::clone(&phase);
   let calls_r = Arc::clone(&resolve_calls);
 
-  let ttl = Duration::from_millis(40);
-  let cache = SsrfDnsCache::with_config_and_resolver(DnsCacheConfig { capacity: 16, ttl }, move |host, _port| {
+  let cache = SsrfDnsCache::with_config_and_resolver(DnsCacheConfig { capacity: 16, ttl: Duration::ZERO }, move |host, _port| {
     assert_eq!(host, "rebind.cordis.test");
     calls_r.fetch_add(1, Ordering::SeqCst);
     match phase_r.load(Ordering::SeqCst) {
@@ -294,21 +301,11 @@ async fn ssrf_dns_cache_two_phase_dns_rebinding_rejects_private_and_loopback_aft
     }
   });
 
-  let url = Url::parse("http://rebind.cordis.test:8080/resource").unwrap();
-
   // Phase 1: resolves to public IP and populates cache.
   let addrs1 = cache.resolve_url(&url).await.expect("phase 1 public IP resolution must succeed");
-  let phase1_inserted = Instant::now();
   assert_eq!(addrs1, vec!["93.184.216.34:8080".parse().unwrap()]);
+  assert_eq!(cache.len(), 1);
   assert_eq!(resolve_calls.load(Ordering::SeqCst), 1);
-
-  // Immediate lookup within TTL hits the cache without re-invoking DNS.
-  let addrs1_cached = cache.resolve_url(&url).await.expect("cached phase 1 lookup must succeed");
-  assert_eq!(addrs1_cached, addrs1);
-  assert_eq!(resolve_calls.load(Ordering::SeqCst), 1);
-
-  // Wait until TTL has strictly expired.
-  wait_until_ttl_expired(phase1_inserted, ttl).await;
 
   // Phase 2a: DNS rebinds to loopback 127.0.0.1 -> rejected with SsrfError::BlockedIp.
   phase.store(1, Ordering::SeqCst);
@@ -349,8 +346,7 @@ async fn end_to_end_http_fetch_rejects_two_phase_dns_rebinding_to_local_listener
 
   let phase = Arc::new(AtomicUsize::new(0));
   let phase_r = Arc::clone(&phase);
-  let ttl = Duration::from_millis(30);
-  let dns_cache = SsrfDnsCache::with_config_and_resolver(DnsCacheConfig { capacity: 16, ttl }, move |_host, _port| match phase_r.load(Ordering::SeqCst) {
+  let dns_cache = SsrfDnsCache::with_config_and_resolver(DnsCacheConfig { capacity: 16, ttl: Duration::ZERO }, move |_host, _port| match phase_r.load(Ordering::SeqCst) {
     0 => Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]),
     _ => Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
   });
@@ -358,10 +354,10 @@ async fn end_to_end_http_fetch_rejects_two_phase_dns_rebinding_to_local_listener
   let target_url = format!("http://rebind-e2e.cordis.test:{local_port}/internal");
   let parsed_url = Url::parse(&target_url).unwrap();
 
-  // Phase 1: hostname resolves to public IP and enters SsrfDnsCache.
+  // Phase 1: hostname resolves to public IP and enters SsrfDnsCache (immediately expired via ttl = 0).
   let phase1_addrs = dns_cache.resolve_url(&parsed_url).await.expect("phase 1 resolution to public IP must succeed");
-  let phase1_inserted = Instant::now();
   assert_eq!(phase1_addrs, vec![format!("93.184.216.34:{local_port}").parse().unwrap()]);
+  assert_eq!(dns_cache.len(), 1);
 
   let transport = Arc::new(
     NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).pool_limit(16).tls(HttpTlsConfig::default()).dns_cache(dns_cache)).expect("build transport with custom SsrfDnsCache"),
@@ -369,8 +365,7 @@ async fn end_to_end_http_fetch_rejects_two_phase_dns_rebinding_to_local_listener
   let ctx = Context::new();
   let http = Http::register_with(&ctx, HttpConfig::default(), Arc::new(Fs::new()), transport).unwrap();
 
-  // Wait for TTL expiry, then rebind hostname to 127.0.0.1.
-  wait_until_ttl_expired(phase1_inserted, ttl).await;
+  // Rebind hostname to 127.0.0.1; expired cache entry forces re-resolution without wall-clock sleep.
   phase.store(1, Ordering::SeqCst);
 
   // Phase 2: real HTTP fetch with block_private_ips(true) must reject before connecting.
