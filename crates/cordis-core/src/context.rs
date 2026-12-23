@@ -19,9 +19,11 @@ use std::any::{Any, TypeId};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::Future;
+use std::marker::PhantomData;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::task::{Poll, Waker};
+use std::task::{Context as TaskContext, Poll, Waker};
 use std::thread::LocalKey;
 use std::time::Duration;
 
@@ -874,13 +876,48 @@ thread_local! {
     static ACTIVE_BOOTSTRAP_ROOTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
 
-struct ActivePhaseGuard(&'static LocalKey<RefCell<Vec<usize>>>);
+struct ActivePhaseGuard {
+    key: &'static LocalKey<RefCell<Vec<usize>>>,
+    _not_send: PhantomData<*const ()>,
+}
 
 impl Drop for ActivePhaseGuard {
     fn drop(&mut self) {
-        let _ = self.0.try_with(|r| {
+        let _ = self.key.try_with(|r| {
             r.borrow_mut().pop();
         });
+    }
+}
+
+struct WithActivePhase<Fut> {
+    active_key: &'static LocalKey<RefCell<Vec<usize>>>,
+    root_id: usize,
+    inner: Pin<Box<Fut>>,
+}
+
+impl<Fut> WithActivePhase<Fut> {
+    fn new(active_key: &'static LocalKey<RefCell<Vec<usize>>>, root_id: usize, fut: Fut) -> Self {
+        Self {
+            active_key,
+            root_id,
+            inner: Box::pin(fut),
+        }
+    }
+}
+
+impl<Fut: Future> Future for WithActivePhase<Fut> {
+    type Output = Fut::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let _ = this
+            .active_key
+            .try_with(|r| r.borrow_mut().push(this.root_id));
+        let _guard = ActivePhaseGuard {
+            key: this.active_key,
+            _not_send: PhantomData,
+        };
+        this.inner.as_mut().poll(cx)
     }
 }
 
@@ -937,9 +974,7 @@ async fn run_single_flight<S, Fut: Future<Output = Vec<String>>>(
         })
         .await;
     }
-    let _ = active_key.try_with(|r| r.borrow_mut().push(root_id));
-    let _active = ActivePhaseGuard(active_key);
-    let errors = body.await;
+    let errors = WithActivePhase::new(active_key, root_id, body).await;
     let result = if errors.is_empty() {
         Ok(())
     } else {

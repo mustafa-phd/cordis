@@ -581,3 +581,243 @@ async fn mixed_disposer_error_and_timeout_reports_error_and_fails_with_timeout()
         "expected timeout error to be reported, got: {errors:?}"
     );
 }
+
+#[tokio::test]
+async fn self_disposing_fiber_during_async_apply_without_timeout_does_not_deadlock() {
+    let root = Context::new();
+    let errors = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let errors_cb = Arc::clone(&errors);
+    let _err_sub = root
+        .components()
+        .on_error(move |report| {
+            errors_cb.lock().unwrap().push(report.error.to_string());
+            Ok(())
+        })
+        .unwrap();
+
+    let disposer_ran = Arc::new(AtomicUsize::new(0));
+    let disposer_ran_cb = Arc::clone(&disposer_ran);
+    let comp = Component::with_config_async::<(), _>(move |ctx, _| {
+        let disposer_ran = Arc::clone(&disposer_ran_cb);
+        Box::pin(async move {
+            ctx.effect(
+                move || {
+                    Ok(EffectOutput::sync(move || {
+                        disposer_ran.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    }))
+                },
+                Some("self-dispose-effect"),
+            )?;
+            tokio::task::yield_now().await;
+            ctx.fiber().dispose().await?;
+            Ok(EffectOutput::None)
+        })
+    })
+    .with_name("SelfDisposeNoTimeout");
+
+    let fiber = root
+        .use_component_with(
+            comp,
+            Arc::new(()),
+            FiberOptions {
+                apply_timeout: None,
+                dispose_timeout: None,
+            },
+        )
+        .unwrap();
+
+    let snap = tokio::time::timeout(Duration::from_secs(2), fiber.settle())
+        .await
+        .expect("self-disposing fiber must not deadlock");
+    assert_eq!(snap.state(), FiberState::Disposed);
+    assert_eq!(fiber.state(), FiberState::Disposed);
+    assert_eq!(disposer_ran.load(Ordering::SeqCst), 1);
+    assert!(
+        errors.lock().unwrap().is_empty(),
+        "unexpected errors: {:?}",
+        errors.lock().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn self_disposing_fiber_during_async_apply_with_short_timeout_disposes_cleanly() {
+    let root = Context::new();
+    let errors = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let errors_cb = Arc::clone(&errors);
+    let _err_sub = root
+        .components()
+        .on_error(move |report| {
+            errors_cb.lock().unwrap().push(report.error.to_string());
+            Ok(())
+        })
+        .unwrap();
+
+    let comp = Component::with_config_async::<(), _>(|ctx, _| {
+        Box::pin(async move {
+            tokio::task::yield_now().await;
+            ctx.fiber().dispose().await?;
+            Ok(EffectOutput::None)
+        })
+    })
+    .with_name("SelfDisposeShortTimeout");
+
+    let fiber = root
+        .use_component_with(
+            comp,
+            Arc::new(()),
+            FiberOptions {
+                apply_timeout: Some(Duration::from_millis(80)),
+                dispose_timeout: Some(Duration::from_millis(200)),
+            },
+        )
+        .unwrap();
+
+    let snap = tokio::time::timeout(Duration::from_secs(2), fiber.settle())
+        .await
+        .expect("self-disposing fiber with short timeout must settle promptly");
+    assert_eq!(snap.state(), FiberState::Disposed);
+    assert_eq!(fiber.state(), FiberState::Disposed);
+    assert!(
+        errors.lock().unwrap().is_empty(),
+        "self-disposal must not emit apply timeout errors, got: {:?}",
+        errors.lock().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn nested_child_disposal_during_parent_async_activation_preserves_lifo_stack() {
+    let root = Context::new();
+
+    // Case 1: Child self-disposes while parent awaits child settlement; parent activates cleanly.
+    let child_self_dispose = Component::with_config_async::<(), _>(|ctx, _| {
+        Box::pin(async move {
+            ctx.fiber().dispose().await?;
+            Ok(EffectOutput::None)
+        })
+    })
+    .with_name("NestedChildSelfDispose");
+
+    let parent_keeps_running = Component::with_config_async::<(), _>(move |ctx, _| {
+        let child_comp = child_self_dispose.clone();
+        Box::pin(async move {
+            let child = ctx.use_component(child_comp)?;
+            let snap = child.settle().await;
+            assert_eq!(snap.state(), FiberState::Disposed);
+            Ok(EffectOutput::None)
+        })
+    })
+    .with_name("ParentWithSelfDisposingChild");
+
+    let parent1 = root
+        .use_component_with(
+            parent_keeps_running,
+            Arc::new(()),
+            FiberOptions {
+                apply_timeout: None,
+                dispose_timeout: None,
+            },
+        )
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), parent1.await_active())
+        .await
+        .expect("parent with self-disposing child must not deadlock")
+        .unwrap();
+    assert_eq!(parent1.state(), FiberState::Active);
+    parent1.dispose().await.unwrap();
+
+    // Case 2: Child disposes its parent while parent is awaiting child settlement.
+    let parent_disposed_by_child = Component::with_config_async::<(), _>(|ctx, _| {
+        Box::pin(async move {
+            let parent_fiber = ctx.fiber().clone();
+            let child_comp = Component::with_config_async::<(), _>(move |_child_ctx, _| {
+                let parent_fiber = parent_fiber.clone();
+                Box::pin(async move {
+                    parent_fiber.dispose().await?;
+                    Ok(EffectOutput::None)
+                })
+            })
+            .with_name("ChildDisposesParent");
+            let child = ctx.use_component(child_comp)?;
+            let _ = child.settle().await;
+            Ok(EffectOutput::None)
+        })
+    })
+    .with_name("ParentDisposedByChild");
+
+    let parent2 = root
+        .use_component_with(
+            parent_disposed_by_child,
+            Arc::new(()),
+            FiberOptions {
+                apply_timeout: None,
+                dispose_timeout: None,
+            },
+        )
+        .unwrap();
+    let snap2 = tokio::time::timeout(Duration::from_secs(2), parent2.settle())
+        .await
+        .expect("parent disposed by child during apply must not deadlock");
+    assert_eq!(snap2.state(), FiberState::Disposed);
+    assert_eq!(parent2.state(), FiberState::Disposed);
+}
+
+#[tokio::test]
+async fn external_concurrent_dispose_during_async_apply_still_awaits_settlement() {
+    let root = Context::new();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let apply_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let entered_cb = Arc::clone(&entered);
+    let release_cb = Arc::clone(&release);
+    let finished_cb = Arc::clone(&apply_finished);
+    let comp = Component::with_config_async::<(), _>(move |_ctx, _| {
+        let entered = Arc::clone(&entered_cb);
+        let release = Arc::clone(&release_cb);
+        let finished = Arc::clone(&finished_cb);
+        Box::pin(async move {
+            entered.notify_one();
+            release.notified().await;
+            finished.store(true, Ordering::SeqCst);
+            Ok(EffectOutput::None)
+        })
+    })
+    .with_name("ExternalDisposeDuringApply");
+
+    let fiber = root
+        .use_component_with(
+            comp,
+            Arc::new(()),
+            FiberOptions {
+                apply_timeout: None,
+                dispose_timeout: None,
+            },
+        )
+        .unwrap();
+
+    // Drive scheduler until component enters run_apply.
+    let settle_fut = fiber.settle();
+    tokio::pin!(settle_fut);
+    tokio::select! {
+        _ = entered.notified() => {}
+        _ = &mut settle_fut => panic!("fiber settled before entering apply"),
+    }
+
+    // External dispose() must wait for settlement rather than returning immediately.
+    let dispose_fut = fiber.dispose();
+    tokio::pin!(dispose_fut);
+    tokio::select! {
+        res = &mut dispose_fut => panic!("external dispose returned before apply finished: {res:?}"),
+        _ = tokio::task::yield_now() => {}
+    }
+    assert!(!apply_finished.load(Ordering::SeqCst));
+
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), dispose_fut)
+        .await
+        .expect("external dispose must complete after apply finishes")
+        .unwrap();
+    assert!(apply_finished.load(Ordering::SeqCst));
+    assert_eq!(fiber.state(), FiberState::Disposed);
+}

@@ -13,8 +13,10 @@ use arc_swap::ArcSwap;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::any::{Any, TypeId};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::Future;
+use std::marker::PhantomData;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -36,6 +38,55 @@ type AbortListener = Box<dyn FnOnce(&str) + Send>;
 static NEXT_ABORT_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_EFFECT_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_FIBER_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static ACTIVE_APPLY_FIBERS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
+
+fn is_fiber_applying(fiber_id: u64) -> bool {
+    ACTIVE_APPLY_FIBERS
+        .try_with(|s| s.borrow().contains(&fiber_id))
+        .unwrap_or(false)
+}
+
+struct ActiveApplyGuard {
+    _not_send: PhantomData<*const ()>,
+}
+
+impl Drop for ActiveApplyGuard {
+    fn drop(&mut self) {
+        let _ = ACTIVE_APPLY_FIBERS.try_with(|s| {
+            s.borrow_mut().pop();
+        });
+    }
+}
+
+struct WithActiveApply<Fut> {
+    fiber_id: u64,
+    inner: Pin<Box<Fut>>,
+}
+
+impl<Fut> WithActiveApply<Fut> {
+    fn new(fiber_id: u64, fut: Fut) -> Self {
+        Self {
+            fiber_id,
+            inner: Box::pin(fut),
+        }
+    }
+}
+
+impl<Fut: Future> Future for WithActiveApply<Fut> {
+    type Output = Fut::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let _ = ACTIVE_APPLY_FIBERS.try_with(|s| s.borrow_mut().push(this.fiber_id));
+        let _guard = ActiveApplyGuard {
+            _not_send: PhantomData,
+        };
+        this.inner.as_mut().poll(cx)
+    }
+}
 
 pub(crate) fn push_waker_dedup(wakers: &mut Vec<Waker>, waker: &Waker) {
     if !wakers.iter().any(|w| w.will_wake(waker)) {
@@ -491,6 +542,16 @@ impl EffectEntry {
 
     fn take_parts(&self) -> EffectState {
         std::mem::take(&mut *lock(&self.state))
+    }
+
+    fn detach_from_owner(&self) {
+        let (owner, key) = {
+            let mut s = lock(&self.state);
+            (s.owner_fiber.take(), s.owner_key.take())
+        };
+        if let (Some(inner), Some(key)) = (owner.and_then(|w| w.upgrade()), key) {
+            inner.remove_disposable(key, self.id);
+        }
     }
 
     fn finish_dispose(
@@ -1166,14 +1227,7 @@ impl Fiber {
     }
 
     pub fn leak(&self, disposable: &Disposable) {
-        let key = {
-            let mut s = lock(&disposable.entry.state);
-            s.owner_fiber = None;
-            s.owner_key.take()
-        };
-        if let Some(key) = key {
-            self.inner.remove_disposable(key, disposable.id());
-        }
+        disposable.entry.detach_from_owner();
     }
 
     pub fn on_update<
@@ -1481,10 +1535,7 @@ impl Fiber {
                 let entries = ds
                     .into_iter()
                     .map(|d| {
-                        let mut s = lock(&d.entry.state);
-                        s.owner_fiber = None;
-                        s.owner_key = None;
-                        drop(s);
+                        d.entry.detach_from_owner();
                         d.entry
                     })
                     .collect();
@@ -1530,7 +1581,9 @@ impl Fiber {
             } else {
                 fiber.mark_disposed_and_cleanup().await;
             }
-            fiber.settle().await;
+            if !is_fiber_applying(fiber.id()) {
+                fiber.settle().await;
+            }
             Ok(())
         })
     }
@@ -1813,7 +1866,7 @@ impl Fiber {
         };
         if run_here {
             self.finish_disposed().await;
-        } else {
+        } else if !is_fiber_applying(self.id()) {
             self.settle().await;
         }
     }
@@ -1993,7 +2046,10 @@ impl Fiber {
         let exec_ctx = run_ctx.clone();
         let res = run_with_deadline(
             self.resolved_timeout(true),
-            catch_async_res("component apply", || exec(exec_ctx, config)),
+            WithActiveApply::new(
+                self.id(),
+                catch_async_res("component apply", || exec(exec_ctx, config)),
+            ),
         )
         .await
         .unwrap_or_else(|d| Err(self.timeout_err("apply", d)));

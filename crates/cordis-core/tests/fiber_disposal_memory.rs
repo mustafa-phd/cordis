@@ -263,3 +263,154 @@ async fn teardown_hooks_see_active_context_and_root_restart_reuses_root_fiber() 
     assert!(root.fiber().generation() > gen_before);
     assert_eq!(root.fiber().ctx().fiber().id(), 0);
 }
+
+#[tokio::test]
+async fn leaking_parent_effect_preserves_adopted_children_on_fiber_dispose() {
+    let root = Context::new();
+    let disposed_log: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    let leaked_parent: Arc<Mutex<Option<Disposable>>> = Arc::new(Mutex::new(None));
+
+    let log_comp = Arc::clone(&disposed_log);
+    let leaked_slot = Arc::clone(&leaked_parent);
+    let comp = Component::new(move |ctx| {
+        let log1 = Arc::clone(&log_comp);
+        let child1 = ctx.fiber().effect(
+            move || {
+                Ok(EffectOutput::sync(move || {
+                    log1.lock().unwrap().push("child1");
+                    Ok(())
+                }))
+            },
+            Some("child1"),
+        )?;
+
+        let log2 = Arc::clone(&log_comp);
+        let child2 = ctx.fiber().effect(
+            move || {
+                Ok(EffectOutput::sync(move || {
+                    log2.lock().unwrap().push("child2");
+                    Ok(())
+                }))
+            },
+            Some("child2"),
+        )?;
+
+        let parent = ctx.fiber().effect(
+            move || Ok(EffectOutput::Children(vec![child1, child2])),
+            Some("parent"),
+        )?;
+        ctx.fiber().leak(&parent);
+        *leaked_slot.lock().unwrap() = Some(parent);
+        Ok(EffectOutput::None)
+    })
+    .with_name("leak-parent-with-children");
+
+    let fiber = root.use_component(comp).unwrap();
+    fiber.await_active().await.unwrap();
+    fiber.dispose().await.unwrap();
+    drop(fiber);
+
+    assert!(
+        disposed_log.lock().unwrap().is_empty(),
+        "adopted children of a leaked parent effect must not be disposed when the fiber disposes"
+    );
+
+    let parent = leaked_parent
+        .lock()
+        .unwrap()
+        .take()
+        .expect("leaked parent disposable must be stored");
+    parent.dispose().await.unwrap();
+    assert_eq!(*disposed_log.lock().unwrap(), vec!["child2", "child1"]);
+}
+
+#[tokio::test]
+async fn early_parent_disposal_removes_adopted_child_slots_from_fiber_disposables() {
+    let root = Context::new();
+    let probe_same = Arc::new(DropProbe);
+    let weak_same = Arc::downgrade(&probe_same);
+    let probe_other = Arc::new(DropProbe);
+    let weak_other = Arc::downgrade(&probe_other);
+
+    // Create a second live fiber whose child disposable will be adopted by `fiber_a`.
+    let other_fiber = root
+        .use_component(Component::new(|_| Ok(EffectOutput::None)).with_name("other-owner"))
+        .unwrap();
+    other_fiber.await_active().await.unwrap();
+
+    let child_same_ran = Arc::new(AtomicBool::new(false));
+    let child_other_ran = Arc::new(AtomicBool::new(false));
+
+    let child_other = other_fiber
+        .effect(
+            {
+                let ran = Arc::clone(&child_other_ran);
+                let probe = Arc::clone(&probe_other);
+                move || {
+                    Ok(EffectOutput::sync(move || {
+                        let _keep = probe;
+                        ran.store(true, Ordering::SeqCst);
+                        Ok(())
+                    }))
+                }
+            },
+            Some("child-from-other-fiber"),
+        )
+        .unwrap();
+    drop(probe_other);
+
+    let parent_slot: Arc<Mutex<Option<Disposable>>> = Arc::new(Mutex::new(None));
+    let parent_slot_cb = Arc::clone(&parent_slot);
+    let child_same_ran_cb = Arc::clone(&child_same_ran);
+    let child_other_slot = Arc::new(Mutex::new(Some(child_other)));
+    let child_other_slot_cb = Arc::clone(&child_other_slot);
+    let probe_same_slot = Arc::new(Mutex::new(Some(probe_same)));
+    let probe_same_slot_cb = Arc::clone(&probe_same_slot);
+
+    let fiber_a = root
+        .use_component(
+            Component::new(move |ctx| {
+                let probe = probe_same_slot_cb.lock().unwrap().take().unwrap();
+                let ran = Arc::clone(&child_same_ran_cb);
+                let child_same = ctx.fiber().effect(
+                    move || {
+                        Ok(EffectOutput::sync(move || {
+                            let _keep = probe;
+                            ran.store(true, Ordering::SeqCst);
+                            Ok(())
+                        }))
+                    },
+                    Some("child-from-same-fiber"),
+                )?;
+                let child_other = child_other_slot_cb.lock().unwrap().take().unwrap();
+                let parent = ctx.fiber().effect(
+                    move || Ok(EffectOutput::Children(vec![child_same, child_other])),
+                    Some("parent-effect"),
+                )?;
+                *parent_slot_cb.lock().unwrap() = Some(parent);
+                Ok(EffectOutput::None)
+            })
+            .with_name("adopting-owner"),
+        )
+        .unwrap();
+    fiber_a.await_active().await.unwrap();
+
+    // Dispose parent early while both `fiber_a` and `other_fiber` remain active.
+    let parent = parent_slot.lock().unwrap().take().unwrap();
+    parent.dispose().await.unwrap();
+    drop(parent);
+
+    assert!(child_same_ran.load(Ordering::SeqCst));
+    assert!(child_other_ran.load(Ordering::SeqCst));
+    assert!(
+        weak_same.upgrade().is_none(),
+        "disposing parent early must detach adopted child from same fiber's disposables"
+    );
+    assert!(
+        weak_other.upgrade().is_none(),
+        "disposing parent early must detach adopted child from previous owner fiber's disposables"
+    );
+
+    fiber_a.dispose().await.unwrap();
+    other_fiber.dispose().await.unwrap();
+}
