@@ -237,7 +237,16 @@ impl PropSchema {
         pub fn define_with_default(&mut self, name: impl Into<String>, d: Option<TemplateValue>) { let n = name.into(); if let Some(i) = self.names.iter().position(|x| x == &n) { self.defaults[i] = d; } else { self.names.push(n); self.defaults.push(d); } }
         pub fn len(&self) -> usize { self.names.len() }
         pub fn is_empty(&self) -> bool { self.names.is_empty() }
-        pub(crate) fn bind_into(&self, props: &HashMap<String, TemplateValue>, sc: &mut HashMap<String, (TemplateValue, bool)>) { for (n, d) in self.names.iter().zip(&self.defaults) { sc.insert(n.clone(), (props.get(n).cloned().or_else(|| d.clone()).unwrap_or(TemplateValue::Null), true)); } }
+        pub(crate) fn is_root_const(&self, name: &str) -> bool { name == "props" || self.names.iter().any(|n| n == name) }
+        pub(crate) fn lookup<'a>(&'a self, props: &'a HashMap<String, TemplateValue>, name: &str) -> Option<crate::vm::Val<'a>> {
+            if let Some(i) = self.names.iter().position(|n| n == name) {
+                return Some(match props.get(name).or(self.defaults[i].as_ref()) {
+                    Some(v) => crate::vm::Val::Ref(v),
+                    None => crate::vm::Val::Own(TemplateValue::Null),
+                });
+            }
+            (name == "props").then_some(crate::vm::Val::MapRef(props))
+        }
     }
 }
 
@@ -330,15 +339,20 @@ impl CompiledTemplate {
         pub fn from_postcard(b: &[u8]) -> Result<Self, TemplateError> { Self::from_postcard_with_limits(b, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH) }
         pub fn from_postcard_with_limits(b: &[u8], max_b: usize, max_d: usize) -> Result<Self, TemplateError> {
             let tpl: Self = from_postcard_with_limits(b, max_b, max_d)?;
+            if let Some(fm) = &tpl.frontmatter { fm.validate()?; }
             fn chk(ops: &[IrOp], d: usize) -> Result<(), TemplateError> {
                 if d > DEFAULT_MAX_HTML_DEPTH { return Err(TemplateError::Codec("template IR depth exceeded".into())); }
                 for op in ops { match op {
-                    IrOp::AttrExpr { name, sanitizer, .. } if is_event_handler_attr(name) || is_srcdoc_attr(name) || *sanitizer != attr_sanitizer(name) => return Err(TemplateError::Codec(format!("invalid attribute IR `{name}`"))),
+                    IrOp::TextExpr(s) | IrOp::StyleExpr(s) | IrOp::ScriptJsonExpr(s) | IrOp::RawExpr { expr: s, .. } => s.validate()?,
+                    IrOp::AttrExpr { name, expr, sanitizer, .. } => {
+                        if is_event_handler_attr(name) || is_srcdoc_attr(name) || *sanitizer != attr_sanitizer(name) { return Err(TemplateError::Codec(format!("invalid attribute IR `{name}`"))); }
+                        expr.validate()?;
+                    }
                     IrOp::StyleBlock { ops, .. } | IrOp::SlotOutlet { fallback: ops, .. } => chk(ops, d + 1)?,
-                    IrOp::Conditional { branches, else_ops } => { for br in branches { chk(&br.ops, d + 1)?; } chk(else_ops, d + 1)?; }
-                    IrOp::Loop { body, else_ops, .. } => { chk(body, d + 1)?; chk(else_ops, d + 1)?; }
-                    IrOp::ComponentCall { slots, .. } => { for s in slots.values() { chk(s, d + 1)?; } }
-                    _ => {}
+                    IrOp::Conditional { branches, else_ops } => { for br in branches { br.condition.validate()?; chk(&br.ops, d + 1)?; } chk(else_ops, d + 1)?; }
+                    IrOp::Loop { iterable, body, else_ops, .. } => { iterable.validate()?; chk(body, d + 1)?; chk(else_ops, d + 1)?; }
+                    IrOp::ComponentCall { props, slots, .. } => { for p in props { if let PropArg::Expr(e) = &p.value { e.validate()?; } } for s in slots.values() { chk(s, d + 1)?; } }
+                    IrOp::StaticHtml(_) => {}
                 } }
                 Ok(())
             }
@@ -396,6 +410,9 @@ struct Parser<'a> {
     src: &'a str,
     b: &'a [u8],
     i: usize,
+    sp_off: usize,
+    sp_line: usize,
+    sp_col: usize,
     depth: usize,
     max_depth: usize,
     in_tpl: bool,
@@ -407,13 +424,19 @@ struct Parser<'a> {
 
 impl<'a> Parser<'a> {
     crate::m! {
-        fn new(src: &'a str, i: usize, max_depth: usize, scope: Option<&'a str>, limits: &'a VmLimits, check_only: bool) -> Self { Self { src, b: src.as_bytes(), i, depth: 0, max_depth, in_tpl: false, foreign: 0, scope, limits, check_only } }
-        fn sp(&self, off: usize) -> SourceSpan { SourceSpan::from_offset(self.src, off) }
+        fn new(src: &'a str, i: usize, max_depth: usize, scope: Option<&'a str>, limits: &'a VmLimits, check_only: bool) -> Self { Self { src, b: src.as_bytes(), i, sp_off: 0, sp_line: 1, sp_col: 1, depth: 0, max_depth, in_tpl: false, foreign: 0, scope, limits, check_only } }
+        fn sp(&mut self, off: usize) -> SourceSpan {
+            let off = off.min(self.b.len());
+            if off < self.sp_off { return SourceSpan::from_offset(self.src, off); }
+            for &c in &self.b[self.sp_off..off] { if c == b'\n' { (self.sp_line, self.sp_col) = (self.sp_line + 1, 1); } else { self.sp_col += 1; } }
+            self.sp_off = off;
+            SourceSpan::new(self.sp_line, self.sp_col, off)
+        }
         fn ws(&mut self) { while self.i < self.b.len() && self.b[self.i].is_ascii_whitespace() { self.i += 1; } }
         fn at(&self, s: &[u8]) -> bool { self.b[self.i..].starts_with(s) }
         fn take(&mut self, mut pred: impl FnMut(u8) -> bool) -> &'a str { let st = self.i; while self.i < self.b.len() && pred(self.b[self.i]) { self.i += 1; } &self.src[st..self.i] }
         fn push(ops: &mut Vec<IrOp>, s: &str) { if !s.is_empty() { if let Some(IrOp::StaticHtml(p)) = ops.last_mut() { p.push_str(s); } else { ops.push(IrOp::StaticHtml(s.to_owned())); } } }
-        fn expr(&self, raw: &str, sp: SourceSpan) -> Result<CompiledScript, TemplateError> { if self.check_only { Ok(CompiledScript { toks: Vec::new(), imports: Vec::new() }) } else { compile_expression(raw, sp, self.limits) } }
+        fn expr(&self, raw: &str, sp: SourceSpan) -> Result<CompiledScript, TemplateError> { if self.check_only { Ok(CompiledScript::empty()) } else { compile_expression(raw, sp, self.limits) } }
         fn peek_kw(&self) -> Option<&'static str> { let r = self.src[self.i + 1..].trim_start(); ["#if", "#each", ":else if", ":else", "/if", "/each", "@html"].into_iter().find(|&kw| r.strip_prefix(kw).is_some_and(|rest| rest.bytes().next().is_none_or(|c| c.is_ascii_whitespace() || c == b'}'))) }
         fn dive<T>(&mut self, off: usize, f: impl FnOnce(&mut Self) -> Result<T, TemplateError>) -> Result<T, TemplateError> { if self.depth >= self.max_depth { return Err(pe(format!("maximum template nesting depth ({}) exceeded", self.max_depth), self.sp(off))); } self.depth += 1; let r = f(self); self.depth -= 1; r }
         fn eat_close(&mut self, tag: &str) -> bool { let save = self.i; if !self.at(b"</") { return false; } self.i += 2; self.ws(); let name = self.take(|c| !c.is_ascii_whitespace() && c != b'>'); self.ws(); if self.b.get(self.i) == Some(&b'>') && name.eq_ignore_ascii_case(tag) { self.i += 1; true } else { self.i = save; false } }
@@ -468,7 +491,7 @@ impl<'a> Parser<'a> {
                 } else if self.b[self.i] == b'<' && self.b.get(self.i + 1).is_some_and(u8::is_ascii_alphabetic) {
                     self.element(&mut ops, slot_sink.as_deref_mut())?;
                 } else {
-                    let st = self.i; self.i += 1; let _ = self.take(|c| !matches!(c, b'<' | b'{'));
+                    let st = self.i; self.i += self.src[st..].chars().next().map_or(1, char::len_utf8); let _ = self.take(|c| !matches!(c, b'<' | b'{'));
                     Self::push(sink(&mut ops, slot_sink.as_deref_mut(), DEFAULT_SLOT), &self.src[st..self.i]);
                 }
             }

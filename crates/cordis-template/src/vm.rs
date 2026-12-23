@@ -1,4 +1,4 @@
-//! Bounded, zero-dependency frontmatter and expression VM for Astro-style templates.
+//! Bounded, zero-dependency flat-bytecode frontmatter and expression VM for Astro-style templates.
 
 use std::cmp::Ordering as CmpOrd;
 use std::collections::HashMap;
@@ -8,6 +8,7 @@ use cordis_core::integrity::{Blake3Hash, Blake3Hasher};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{SourceSpan, TemplateError, VmErrorKind};
+use crate::ir::PropSchema;
 use crate::value::TemplateValue;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,7 +66,305 @@ impl VmBudget {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) enum Tok {
+pub(crate) enum Op {
+    Null,
+    Bool(bool),
+    Const(u32),
+    Load(u32),
+    Decl { name: u32, is_const: bool },
+    Assign(u32),
+    PushScope,
+    PopScope,
+    GetField(u32),
+    GetIndex,
+    Not,
+    Neg,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    MakeList(u32),
+    MakeMap(u32),
+    Call { name: u32, argc: u32 },
+    Jump(u32),
+    JumpIfFalse(u32),
+    JumpIfFalsePeek(u32),
+    JumpIfTruePeek(u32),
+    Pop,
+    ForInit { target: u32 },
+    ForNext { name: u32, is_const: bool, end: u32 },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompiledScript {
+    pub(crate) ops: Vec<Op>,
+    pub(crate) spans: Vec<SourceSpan>,
+    pub(crate) consts: Vec<TemplateValue>,
+    pub(crate) names: Vec<String>,
+    pub imports: Vec<TemplateImport>,
+}
+
+impl CompiledScript {
+    crate::m! {
+        pub(crate) fn empty() -> Self { Self { ops: Vec::new(), spans: Vec::new(), consts: Vec::new(), names: Vec::new(), imports: Vec::new() } }
+        pub(crate) fn first_span(&self) -> SourceSpan { self.spans.first().copied().unwrap_or_default() }
+        pub(crate) fn validate(&self) -> Result<(), TemplateError> {
+            let n = self.ops.len();
+            if self.spans.len() != n { return Err(ib("bytecode span count mismatch", SourceSpan::default())); }
+            for (pc, op) in self.ops.iter().enumerate() {
+                let sp = self.spans[pc];
+                match *op {
+                    Op::Const(i) if (i as usize) >= self.consts.len() => return Err(ib(format!("constant pool index {i} out of bounds"), sp)),
+                    Op::Load(i) | Op::Assign(i) | Op::GetField(i) | Op::Decl { name: i, .. } | Op::Call { name: i, .. } if (i as usize) >= self.names.len() => return Err(ib(format!("name pool index {i} out of bounds"), sp)),
+                    Op::Jump(t) | Op::JumpIfFalse(t) | Op::JumpIfFalsePeek(t) | Op::JumpIfTruePeek(t) | Op::ForInit { target: t } if (t as usize) > n => return Err(ib(format!("jump target {t} out of bounds"), sp)),
+                    Op::ForNext { name: i, end: t, .. } => {
+                        if (i as usize) >= self.names.len() { return Err(ib(format!("name pool index {i} out of bounds"), sp)); }
+                        if (t as usize) > n { return Err(ib(format!("jump target {t} out of bounds"), sp)); }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+pub(crate) enum Val<'a> {
+    Ref(&'a TemplateValue),
+    MapRef(&'a HashMap<String, TemplateValue>),
+    Own(TemplateValue),
+}
+
+impl<'a> Val<'a> {
+    crate::m! {
+        pub(crate) fn is_truthy(&self) -> bool { match self { Self::Ref(v) => v.is_truthy(), Self::Own(v) => v.is_truthy(), Self::MapRef(m) => !m.is_empty() } }
+        pub(crate) const fn type_name(&self) -> &'static str { match self { Self::Ref(v) => v.type_name(), Self::Own(v) => v.type_name(), Self::MapRef(_) => "map" } }
+        pub(crate) fn as_tv(&self) -> Option<&TemplateValue> { match self { Self::Ref(v) => Some(v), Self::Own(v) => Some(v), Self::MapRef(_) => None } }
+        pub(crate) fn to_display_string(&self) -> String { match self { Self::Ref(v) => v.to_display_string(), Self::Own(v) => v.to_display_string(), Self::MapRef(m) => { let mut s = String::new(); TemplateValue::write_map_json(m, &mut s); s } } }
+        pub(crate) fn to_json_string(&self) -> String { match self { Self::Ref(v) => v.to_json_string(), Self::Own(v) => v.to_json_string(), Self::MapRef(m) => { let mut s = String::new(); TemplateValue::write_map_json(m, &mut s); s } } }
+        fn is_string(&self) -> bool { matches!(self.as_tv(), Some(TemplateValue::String(_))) }
+        fn materialize(self, b: &mut VmBudget, sp: SourceSpan) -> Result<TemplateValue, TemplateError> {
+            match self {
+                Self::Own(v) => Ok(v),
+                Self::Ref(v) => { b.charge_alloc(v.alloc_weight_capped(b.remaining_allocations()), sp)?; Ok(v.clone()) }
+                Self::MapRef(m) => { b.charge_alloc(TemplateValue::map_alloc_weight_capped(m, b.remaining_allocations()), sp)?; Ok(TemplateValue::Map(m.clone())) }
+            }
+        }
+        fn eq_val(&self, other: &Val<'_>) -> bool {
+            match (self.as_tv(), other.as_tv()) {
+                (Some(TemplateValue::Int(x)), Some(TemplateValue::Float(y))) | (Some(TemplateValue::Float(y)), Some(TemplateValue::Int(x))) => (*x as f64) == *y,
+                (Some(a), Some(b)) => a == b,
+                (None, None) => match (self, other) { (Val::MapRef(a), Val::MapRef(b)) => a == b, _ => false },
+                (None, Some(TemplateValue::Map(b))) => matches!(self, Val::MapRef(a) if *a == b),
+                (Some(TemplateValue::Map(b)), None) => matches!(other, Val::MapRef(a) if *a == b),
+                _ => false,
+            }
+        }
+        fn get_field(self, f: &str, sp: SourceSpan) -> Result<Val<'a>, TemplateError> {
+            match self {
+                Self::MapRef(m) | Self::Ref(TemplateValue::Map(m)) => Ok(m.get(f).map_or(Self::Own(TemplateValue::Null), Self::Ref)),
+                Self::Own(TemplateValue::Map(mut m)) => Ok(Self::Own(m.remove(f).unwrap_or(TemplateValue::Null))),
+                Self::Ref(TemplateValue::Null) | Self::Own(TemplateValue::Null) => Ok(Self::Own(TemplateValue::Null)),
+                Self::Ref(TemplateValue::List(xs)) if f == "length" => Ok(Self::Own(TemplateValue::Int(xs.len() as i64))),
+                Self::Own(TemplateValue::List(xs)) if f == "length" => Ok(Self::Own(TemplateValue::Int(xs.len() as i64))),
+                Self::Ref(TemplateValue::String(s)) if f == "length" => Ok(Self::Own(TemplateValue::Int(s.len() as i64))),
+                Self::Own(TemplateValue::String(s)) if f == "length" => Ok(Self::Own(TemplateValue::Int(s.len() as i64))),
+                o => Err(tm(format!("cannot access property `{f}` on {}", o.type_name()), sp)),
+            }
+        }
+        fn get_index(self, idx: Val<'_>, sp: SourceSpan) -> Result<Val<'a>, TemplateError> {
+            match (self, idx.as_tv()) {
+                (Self::Ref(TemplateValue::List(xs)), Some(TemplateValue::Int(i))) => Ok(if *i >= 0 && (*i as usize) < xs.len() { Self::Ref(&xs[*i as usize]) } else { Self::Own(TemplateValue::Null) }),
+                (Self::Own(TemplateValue::List(mut xs)), Some(TemplateValue::Int(i))) => Ok(Self::Own(if *i >= 0 && (*i as usize) < xs.len() { xs.swap_remove(*i as usize) } else { TemplateValue::Null })),
+                (Self::MapRef(m) | Self::Ref(TemplateValue::Map(m)), Some(TemplateValue::String(k))) => Ok(m.get(k.as_str()).map_or(Self::Own(TemplateValue::Null), Self::Ref)),
+                (Self::Own(TemplateValue::Map(mut m)), Some(TemplateValue::String(k))) => Ok(Self::Own(m.remove(k.as_str()).unwrap_or(TemplateValue::Null))),
+                (Self::Ref(TemplateValue::Null) | Self::Own(TemplateValue::Null), _) => Ok(Self::Own(TemplateValue::Null)),
+                (v, _) => Err(tm(format!("cannot index {} with {}", v.type_name(), idx.type_name()), sp)),
+            }
+        }
+    }
+}
+
+pub(crate) struct EvalEnv<'a> {
+    pub(crate) props: &'a HashMap<String, TemplateValue>,
+    pub(crate) prop_schema: Option<&'a PropSchema>,
+    pub(crate) scopes: Vec<HashMap<String, (TemplateValue, bool)>>,
+}
+
+impl<'a> EvalEnv<'a> {
+    crate::m! {
+        pub(crate) fn for_template(props: &'a HashMap<String, TemplateValue>, prop_schema: &'a PropSchema) -> Self { Self { props, prop_schema: Some(prop_schema), scopes: Vec::new() } }
+        pub(crate) fn for_expr(env: &'a HashMap<String, TemplateValue>) -> Self { Self { props: env, prop_schema: None, scopes: Vec::new() } }
+        fn lookup<'e>(&'e self, frames: Option<&'e LoopFrame<'e>>, name: &str) -> Option<Val<'e>> {
+            let mut cur = frames;
+            while let Some(f) = cur {
+                if f.item_name == name { return Some(Val::Ref(f.item)); }
+                if f.index_name == Some(name) { return Some(Val::Ref(&f.index)); }
+                cur = f.parent;
+            }
+            for sc in self.scopes.iter().rev() { if let Some((v, _)) = sc.get(name) { return Some(Val::Ref(v)); } }
+            match self.prop_schema {
+                Some(schema) => schema.lookup(self.props, name),
+                None => self.props.get(name).map(Val::Ref),
+            }
+        }
+        fn is_root_const(&self, name: &str) -> bool { self.prop_schema.is_some_and(|s| s.is_root_const(name)) }
+    }
+}
+
+pub(crate) struct LoopFrame<'a> {
+    pub(crate) item_name: &'a str,
+    pub(crate) item: &'a TemplateValue,
+    pub(crate) index_name: Option<&'a str>,
+    pub(crate) index: TemplateValue,
+    pub(crate) parent: Option<&'a LoopFrame<'a>>,
+}
+
+pub(crate) enum IterSlice<'a> {
+    Ref(&'a [TemplateValue]),
+    Own(Vec<TemplateValue>),
+}
+impl IterSlice<'_> {
+    crate::m! { pub(crate) fn as_slice(&self) -> &[TemplateValue] { match self { Self::Ref(s) => s, Self::Own(v) => v } } }
+}
+
+crate::m! {
+    pub fn normalize_frontmatter(source: &str) -> String { let t = source.trim(); if t.contains('\r') { t.replace("\r\n", "\n").replace('\r', "\n") } else { t.to_owned() } }
+    pub fn hash_frontmatter(source: &str) -> Blake3Hash { let mut h = Blake3Hasher::new(); h.update(b"cordis-template-frontmatter-v1\0").update_len_prefixed(normalize_frontmatter(source).as_bytes()); h.finalize() }
+    fn pe(m: impl Into<String>, sp: SourceSpan) -> TemplateError { TemplateError::parse(m, sp) }
+    fn tm(m: impl Into<String>, sp: SourceSpan) -> TemplateError { TemplateError::vm(VmErrorKind::TypeMismatch(m.into()), sp) }
+    fn ib(m: impl Into<String>, sp: SourceSpan) -> TemplateError { TemplateError::vm(VmErrorKind::InvalidBytecode(m.into()), sp) }
+    fn lex(src: &str, base: SourceSpan) -> Result<Vec<(Tok, SourceSpan)>, TemplateError> { Lex { s: src, b: src.as_bytes(), i: 0, l: base.line, c: base.column, off: base.offset }.run() }
+    pub fn compile_frontmatter(src: &str, lim: &VmLimits) -> Result<CompiledScript, TemplateError> {
+        let toks = lex(src, SourceSpan::new(1, 1, 0))?;
+        let mut c = Compiler::new(&toks, lim.max_depth);
+        while *c.pk() != Tok::Eof { c.stmt()?; }
+        Ok(c.finish())
+    }
+    pub fn compile_expression(src: &str, base: SourceSpan, lim: &VmLimits) -> Result<CompiledScript, TemplateError> {
+        let toks = lex(src, base)?;
+        if matches!(toks.first().map(|t| &t.0), None | Some(Tok::Eof)) { return Err(pe("empty expression", base)); }
+        let mut c = Compiler::new(&toks, lim.max_depth);
+        c.expr()?;
+        if *c.pk() != Tok::Eof { return Err(pe("unexpected trailing token in expression", c.sp())); }
+        Ok(c.finish())
+    }
+    pub(crate) fn run_frontmatter(s: &CompiledScript, env: &mut EvalEnv<'_>, h: &HostRegistry, b: &mut VmBudget) -> Result<(), TemplateError> {
+        if s.ops.is_empty() { return Ok(()); }
+        if env.scopes.is_empty() { env.scopes.push(HashMap::new()); }
+        let base_scopes = env.scopes.len();
+        let (mut pc, mut iters) = (0usize, Vec::<Vec<TemplateValue>>::new());
+        while pc < s.ops.len() {
+            match run_segment(s, pc, env, None, h, b, true)? {
+                SegExit::Done(_) => break,
+                SegExit::Mut(next_pc, act) => {
+                    pc = next_pc;
+                    match act {
+                        MutAct::PushScope(sp) => {
+                            if env.scopes.len() - base_scopes >= b.limits().max_depth { return Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit: b.limits().max_depth }, sp)); }
+                            env.scopes.push(HashMap::new());
+                        }
+                        MutAct::PopScope(sp) => {
+                            if env.scopes.len() <= base_scopes { return Err(ib("scope stack underflow", sp)); }
+                            env.scopes.pop();
+                        }
+                        MutAct::Decl(name_idx, is_const, val, sp) => {
+                            let name = s.names.get(name_idx as usize).ok_or_else(|| ib("name index out of bounds", sp))?;
+                            if env.scopes.last().and_then(|sc| sc.get(name)).is_some_and(|v| v.1) || (env.scopes.len() == base_scopes && env.is_root_const(name)) {
+                                return Err(TemplateError::vm(VmErrorKind::ConstReassignment(name.clone()), sp));
+                            }
+                            if let Some(sc) = env.scopes.last_mut() { sc.insert(name.clone(), (val, is_const)); }
+                        }
+                        MutAct::Assign(name_idx, val, sp) => {
+                            let name = s.names.get(name_idx as usize).ok_or_else(|| ib("name index out of bounds", sp))?;
+                            let mut found = false;
+                            for sc in env.scopes.iter_mut().rev() {
+                                if let Some((slot, is_const)) = sc.get_mut(name) {
+                                    if *is_const { return Err(TemplateError::vm(VmErrorKind::ConstReassignment(name.clone()), sp)); }
+                                    *slot = val;
+                                    found = true;
+                                    break;
+                                }
+                            }
+                            if !found {
+                                return Err(TemplateError::vm(if env.is_root_const(name) { VmErrorKind::ConstReassignment(name.clone()) } else { VmErrorKind::UndefinedVariable(name.clone()) }, sp));
+                            }
+                        }
+                        MutAct::ForInit(mut items, target, sp) => {
+                            if items.is_empty() { pc = target as usize; }
+                            else {
+                                if iters.len() >= b.limits().max_depth { return Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit: b.limits().max_depth }, sp)); }
+                                items.reverse();
+                                iters.push(items);
+                            }
+                        }
+                        MutAct::ForNext(name_idx, is_const, end, sp) => {
+                            let name = s.names.get(name_idx as usize).ok_or_else(|| ib("name index out of bounds", sp))?;
+                            let cur = iters.last_mut().ok_or_else(|| ib("for-loop iterator stack underflow", sp))?;
+                            if let Some(val) = cur.pop() {
+                                b.charge_loop_iteration(sp)?;
+                                b.charge_alloc(val.alloc_weight_capped(b.remaining_allocations()), sp)?;
+                                if env.scopes.len() - base_scopes >= b.limits().max_depth { return Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit: b.limits().max_depth }, sp)); }
+                                let mut frame = HashMap::with_capacity(1);
+                                frame.insert(name.clone(), (val, is_const));
+                                env.scopes.push(frame);
+                            } else {
+                                iters.pop();
+                                pc = end as usize;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn eval_script_val<'a>(s: &'a CompiledScript, env: &'a EvalEnv<'a>, frames: Option<&'a LoopFrame<'a>>, h: &HostRegistry, b: &mut VmBudget) -> Result<Val<'a>, TemplateError> {
+        match run_segment(s, 0, env, frames, h, b, false)? {
+            SegExit::Done(Some(v)) => Ok(v),
+            _ => Err(ib("expression did not produce a value", s.first_span())),
+        }
+    }
+    pub(crate) fn eval_script_expr(s: &CompiledScript, env: &EvalEnv<'_>, frames: Option<&LoopFrame<'_>>, h: &HostRegistry, b: &mut VmBudget) -> Result<TemplateValue, TemplateError> {
+        eval_script_val(s, env, frames, h, b)?.materialize(b, s.first_span())
+    }
+    pub(crate) fn eval_script_truthy(s: &CompiledScript, env: &EvalEnv<'_>, frames: Option<&LoopFrame<'_>>, h: &HostRegistry, b: &mut VmBudget) -> Result<bool, TemplateError> {
+        Ok(eval_script_val(s, env, frames, h, b)?.is_truthy())
+    }
+    pub(crate) fn eval_script_iterable<'a>(s: &'a CompiledScript, env: &'a EvalEnv<'a>, frames: Option<&'a LoopFrame<'a>>, h: &HostRegistry, b: &mut VmBudget, span: SourceSpan) -> Result<IterSlice<'a>, TemplateError> {
+        match eval_script_val(s, env, frames, h, b)? {
+            Val::Ref(TemplateValue::List(xs)) => Ok(IterSlice::Ref(xs.as_slice())),
+            Val::Own(TemplateValue::List(xs)) => Ok(IterSlice::Own(xs)),
+            Val::Ref(TemplateValue::Map(m)) | Val::MapRef(m) => {
+                let mut ks: Vec<_> = m.keys().cloned().collect();
+                ks.sort_unstable();
+                b.charge_alloc(ks.len(), span)?;
+                Ok(IterSlice::Own(ks.into_iter().map(TemplateValue::String).collect()))
+            }
+            Val::Own(TemplateValue::Map(m)) => {
+                let mut ks: Vec<_> = m.into_keys().collect();
+                ks.sort_unstable();
+                b.charge_alloc(ks.len(), span)?;
+                Ok(IterSlice::Own(ks.into_iter().map(TemplateValue::String).collect()))
+            }
+            other => Err(tm(format!("cannot iterate over {}", other.type_name()), span)),
+        }
+    }
+    pub fn eval_expression(src: &str, env: &HashMap<String, TemplateValue>, h: &HostRegistry, lim: &VmLimits) -> Result<TemplateValue, TemplateError> {
+        let script = compile_expression(src, SourceSpan::new(1, 1, 0), lim)?;
+        eval_script_expr(&script, &EvalEnv::for_expr(env), None, h, &mut VmBudget::new(*lim))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Tok {
     Id(String),
     Int(i64),
     Float(f64),
@@ -78,43 +377,6 @@ pub(crate) enum Tok {
     AndAnd,
     OrOr,
     Eof,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CompiledScript {
-    pub(crate) toks: Vec<(Tok, SourceSpan)>,
-    pub imports: Vec<TemplateImport>,
-}
-
-enum CowVal<'a> {
-    Ref(&'a TemplateValue),
-    Own(TemplateValue),
-}
-impl CowVal<'_> {
-    crate::m! {
-        fn as_ref(&self) -> &TemplateValue { match self { Self::Ref(v) => v, Self::Own(v) => v } }
-        fn into_owned(self) -> TemplateValue { match self { Self::Ref(v) => v.clone(), Self::Own(v) => v } }
-    }
-}
-
-enum PathStep {
-    Field(String, SourceSpan),
-    Index(TemplateValue, SourceSpan),
-}
-
-crate::m! {
-    pub fn normalize_frontmatter(source: &str) -> String { let t = source.trim(); if t.contains('\r') { t.replace("\r\n", "\n").replace('\r', "\n") } else { t.to_owned() } }
-    pub fn hash_frontmatter(source: &str) -> Blake3Hash { let mut h = Blake3Hasher::new(); h.update(b"cordis-template-frontmatter-v1\0").update_len_prefixed(normalize_frontmatter(source).as_bytes()); h.finalize() }
-    fn pe(m: impl Into<String>, sp: SourceSpan) -> TemplateError { TemplateError::parse(m, sp) }
-    fn tm(m: impl Into<String>, sp: SourceSpan) -> TemplateError { TemplateError::vm(VmErrorKind::TypeMismatch(m.into()), sp) }
-    fn lex(src: &str, base: SourceSpan) -> Result<Vec<(Tok, SourceSpan)>, TemplateError> { Lex { s: src, b: src.as_bytes(), i: 0, l: base.line, c: base.column, off: base.offset }.run() }
-    pub fn compile_frontmatter(src: &str, lim: &VmLimits) -> Result<CompiledScript, TemplateError> { let (toks, mut b, h, mut sc, mut imports) = (lex(src, SourceSpan::new(1, 1, 0))?, VmBudget::new(*lim), HostRegistry::new(), vec![HashMap::new()], Vec::new()); let mut r = Runner::new(&toks, &mut sc, &h, &mut b, false, Some(&mut imports)); while *r.pk() != Tok::Eof { r.stmt()?; } Ok(CompiledScript { toks, imports }) }
-    pub fn compile_expression(src: &str, base: SourceSpan, lim: &VmLimits) -> Result<CompiledScript, TemplateError> { let toks = lex(src, base)?; if matches!(toks.first().map(|t| &t.0), None | Some(Tok::Eof)) { return Err(pe("empty expression", base)); } let (mut b, h, mut sc) = (VmBudget::new(*lim), HostRegistry::new(), vec![HashMap::new()]); let mut r = Runner::new(&toks, &mut sc, &h, &mut b, false, None); r.expr()?; if *r.pk() != Tok::Eof { return Err(pe("unexpected trailing token in expression", r.sp())); } Ok(CompiledScript { toks, imports: Vec::new() }) }
-    pub(crate) fn run_frontmatter(s: &CompiledScript, sc: &mut Scopes, h: &HostRegistry, b: &mut VmBudget) -> Result<(), TemplateError> { let mut r = Runner::new(&s.toks, sc, h, b, true, None); while *r.pk() != Tok::Eof { r.stmt()?; } Ok(()) }
-    pub(crate) fn eval_script_expr(s: &CompiledScript, sc: &mut Scopes, h: &HostRegistry, b: &mut VmBudget) -> Result<TemplateValue, TemplateError> { Runner::new(&s.toks, sc, h, b, true, None).expr() }
-    pub(crate) fn eval_script_truthy(s: &CompiledScript, sc: &mut Scopes, h: &HostRegistry, b: &mut VmBudget) -> Result<bool, TemplateError> { if let Some((name, root_sp, steps)) = try_path_steps(&s.toks, sc, h, b)? { return Ok(walk_path_ref(sc, &name, root_sp, steps)?.as_ref().is_truthy()); } Ok(eval_script_expr(s, sc, h, b)?.is_truthy()) }
-    pub(crate) fn eval_script_iterable(s: &CompiledScript, sc: &mut Scopes, h: &HostRegistry, b: &mut VmBudget, span: SourceSpan) -> Result<Vec<TemplateValue>, TemplateError> { let v = if let Some((name, root_sp, steps)) = try_path_steps(&s.toks, sc, h, b)? { walk_path_ref(sc, &name, root_sp, steps)? } else { CowVal::Own(eval_script_expr(s, sc, h, b)?) }; iterable_items(v, None, 0, b, span) }
-    pub fn eval_expression(src: &str, env: &HashMap<String, TemplateValue>, h: &HostRegistry, lim: &VmLimits) -> Result<TemplateValue, TemplateError> { let script = compile_expression(src, SourceSpan::new(1, 1, 0), lim)?; let mut sc = vec![env.iter().map(|(k, v)| (k.clone(), (v.clone(), true))).collect()]; eval_script_expr(&script, &mut sc, h, &mut VmBudget::new(*lim)) }
 }
 
 struct Lex<'a> {
@@ -188,22 +450,22 @@ impl<'a> Lex<'a> {
     }
 }
 
-type Scopes = Vec<HashMap<String, (TemplateValue, bool)>>;
-
-struct Runner<'a> {
+struct Compiler<'a> {
     toks: &'a [(Tok, SourceSpan)],
     pos: usize,
-    scopes: &'a mut Scopes,
-    hosts: &'a HostRegistry,
-    budget: &'a mut VmBudget,
     depth: usize,
-    exec: bool,
-    imports: Option<&'a mut Vec<TemplateImport>>,
+    max_depth: usize,
+    ops: Vec<Op>,
+    spans: Vec<SourceSpan>,
+    consts: Vec<TemplateValue>,
+    names: Vec<String>,
+    imports: Vec<TemplateImport>,
 }
 
-impl<'a> Runner<'a> {
+impl<'a> Compiler<'a> {
     crate::m! {
-        fn new(toks: &'a [(Tok, SourceSpan)], scopes: &'a mut Scopes, hosts: &'a HostRegistry, budget: &'a mut VmBudget, exec: bool, imports: Option<&'a mut Vec<TemplateImport>>) -> Self { Self { toks, pos: 0, scopes, hosts, budget, depth: 0, exec, imports } }
+        fn new(toks: &'a [(Tok, SourceSpan)], max_depth: usize) -> Self { Self { toks, pos: 0, depth: 0, max_depth, ops: Vec::new(), spans: Vec::new(), consts: Vec::new(), names: Vec::new(), imports: Vec::new() } }
+        fn finish(self) -> CompiledScript { CompiledScript { ops: self.ops, spans: self.spans, consts: self.consts, names: self.names, imports: self.imports } }
         fn pk(&self) -> &Tok { &self.toks[self.pos.min(self.toks.len() - 1)].0 }
         fn sp(&self) -> SourceSpan { self.toks[self.pos.min(self.toks.len() - 1)].1 }
         fn next(&mut self) -> (&Tok, SourceSpan) { let idx = self.pos.min(self.toks.len() - 1); if self.pos < self.toks.len() - 1 { self.pos += 1; } (&self.toks[idx].0, self.toks[idx].1) }
@@ -211,13 +473,30 @@ impl<'a> Runner<'a> {
         fn eat_kw(&mut self, kw: &str) -> bool { if matches!(self.pk(), Tok::Id(s) if s == kw) { self.next(); true } else { false } }
         fn expect_ch(&mut self, c: u8, m: &str) -> Result<SourceSpan, TemplateError> { if *self.pk() == Tok::Ch(c) { Ok(self.next().1) } else { Err(pe(m, self.sp())) } }
         fn expect_id(&mut self, m: &str) -> Result<(String, SourceSpan), TemplateError> { let sp = self.sp(); match self.next().0 { Tok::Id(s) => Ok((s.clone(), sp)), _ => Err(pe(m, sp)) } }
-        fn fuel(&mut self, sp: SourceSpan) -> Result<(), TemplateError> { if self.exec { self.budget.consume_fuel(sp)?; } Ok(()) }
-        fn charge_val(&mut self, v: &TemplateValue, sp: SourceSpan) -> Result<(), TemplateError> { self.budget.charge_alloc(v.alloc_weight_capped(self.budget.remaining_allocations()), sp) }
-        fn with_exec<T>(&mut self, cond: bool, f: impl FnOnce(&mut Self) -> Result<T, TemplateError>) -> Result<T, TemplateError> { let prev = self.exec; self.exec = prev && cond; let r = f(self); self.exec = prev; r }
-        fn dive<T>(&mut self, sp: SourceSpan, f: impl FnOnce(&mut Self) -> Result<T, TemplateError>) -> Result<T, TemplateError> { let max = self.budget.limits().max_depth; if self.depth >= max { return Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit: max }, sp)); } self.depth += 1; let r = f(self); self.depth -= 1; r }
-        fn decl(&mut self, name: String, val: TemplateValue, is_const: bool, sp: SourceSpan) -> Result<(), TemplateError> { if self.scopes.last().and_then(|s| s.get(&name)).is_some_and(|v| v.1) { return Err(TemplateError::vm(VmErrorKind::ConstReassignment(name), sp)); } else if let Some(sc) = self.scopes.last_mut() { sc.insert(name, (val, is_const)); } Ok(()) }
+        fn dive<T>(&mut self, sp: SourceSpan, f: impl FnOnce(&mut Self) -> Result<T, TemplateError>) -> Result<T, TemplateError> { if self.depth >= self.max_depth { return Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit: self.max_depth }, sp)); } self.depth += 1; let r = f(self); self.depth -= 1; r }
+        fn emit(&mut self, op: Op, sp: SourceSpan) -> usize { let pc = self.ops.len(); self.ops.push(op); self.spans.push(sp); pc }
+        fn cur_pc(&self, sp: SourceSpan) -> Result<u32, TemplateError> { u32::try_from(self.ops.len()).map_err(|_| ib("bytecode length overflow", sp)) }
+        fn patch(&mut self, pc: usize, sp: SourceSpan) -> Result<(), TemplateError> {
+            let tgt = self.cur_pc(sp)?;
+            match &mut self.ops[pc] {
+                Op::Jump(t) | Op::JumpIfFalse(t) | Op::JumpIfFalsePeek(t) | Op::JumpIfTruePeek(t) | Op::ForInit { target: t } | Op::ForNext { end: t, .. } => *t = tgt,
+                _ => return Err(ib("invalid jump patch target", sp)),
+            }
+            Ok(())
+        }
+        fn name(&mut self, s: &str, sp: SourceSpan) -> Result<u32, TemplateError> {
+            if let Some(i) = self.names.iter().position(|x| x == s) { return u32::try_from(i).map_err(|_| ib("name pool overflow", sp)); }
+            let i = u32::try_from(self.names.len()).map_err(|_| ib("name pool overflow", sp))?;
+            self.names.push(s.to_owned());
+            Ok(i)
+        }
+        fn konst(&mut self, v: TemplateValue, sp: SourceSpan) -> Result<u32, TemplateError> {
+            let i = u32::try_from(self.consts.len()).map_err(|_| ib("constant pool overflow", sp))?;
+            self.consts.push(v);
+            Ok(i)
+        }
         fn stmt(&mut self) -> Result<(), TemplateError> {
-            let sp = self.sp(); self.fuel(sp)?;
+            let sp = self.sp();
             if self.eat_ch(b';') { return Ok(()); }
             if *self.pk() == Tok::Ch(b'{') { return self.block(); }
             if self.eat_kw("import") {
@@ -225,232 +504,338 @@ impl<'a> Runner<'a> {
                 if !self.eat_kw("from") { return Err(pe("expected `from` in import", self.sp())); }
                 let (Tok::Str(path), _) = self.next() else { return Err(pe("expected string path in import", self.sp())); };
                 let path = path.clone(); self.eat_ch(b';');
-                if let Some(imps) = &mut self.imports { imps.push(TemplateImport { name, path, span: sp }); }
+                self.imports.push(TemplateImport { name, path, span: sp });
                 return Ok(());
             }
             if let Some(is_const) = if self.eat_kw("const") { Some(true) } else if self.eat_kw("let") { Some(false) } else { None } {
                 let (name, nsp) = self.expect_id("expected variable name")?;
                 self.expect_ch(b'=', "expected `=` in declaration")?;
-                let val = self.dive(nsp, Self::expr)?; self.eat_ch(b';');
-                return self.decl(name, val, is_const, nsp);
+                self.dive(nsp, Self::expr)?; self.eat_ch(b';');
+                let ni = self.name(&name, nsp)?;
+                self.emit(Op::Decl { name: ni, is_const }, nsp);
+                return Ok(());
             }
             if self.eat_kw("if") {
-                return self.dive(sp, |r| {
-                    let p = r.eat_ch(b'('); let cond = r.expr()?.is_truthy();
-                    if p { r.expect_ch(b')', "expected `)`")?; }
-                    r.with_exec(cond, Self::block)?;
-                    if r.eat_kw("else") { r.with_exec(!cond, |r| if matches!(r.pk(), Tok::Id(s) if s == "if") { r.stmt() } else { r.block() })?; }
+                return self.dive(sp, |c| {
+                    let p = c.eat_ch(b'('); c.expr()?;
+                    if p { c.expect_ch(b')', "expected `)`")?; }
+                    let j_else = c.emit(Op::JumpIfFalse(0), sp);
+                    c.block()?;
+                    if c.eat_kw("else") {
+                        let j_end = c.emit(Op::Jump(0), sp);
+                        c.patch(j_else, sp)?;
+                        if matches!(c.pk(), Tok::Id(s) if s == "if") { c.stmt()?; } else { c.block()?; }
+                        c.patch(j_end, sp)?;
+                    } else {
+                        c.patch(j_else, sp)?;
+                    }
                     Ok(())
                 });
             }
             if self.eat_kw("for") {
-                return self.dive(sp, |r| {
-                    let p = r.eat_ch(b'(');
-                    let is_const = if r.eat_kw("const") { true } else { r.eat_kw("let"); false };
-                    let (item, isp) = r.expect_id("expected loop variable")?;
-                    if !r.eat_kw("in") { return Err(pe("expected `in` in for loop", r.sp())); }
-                    let items = r.eval_for_iterable(p, sp)?;
-                    if p { r.expect_ch(b')', "expected `)`")?; }
-                    let body_pos = r.pos;
-                    if items.is_empty() {
-                        return r.with_exec(false, |r| { r.scopes.push(HashMap::new()); let _ = r.decl(item, TemplateValue::Null, is_const, isp); let res = r.block(); r.scopes.pop(); res });
-                    }
-                    for val in items {
-                        r.budget.charge_loop_iteration(sp)?; r.charge_val(&val, sp)?; r.pos = body_pos;
-                        r.scopes.push(HashMap::new()); r.decl(item.clone(), val, is_const, isp)?;
-                        let res = r.block(); r.scopes.pop(); res?;
-                    }
+                return self.dive(sp, |c| {
+                    let p = c.eat_ch(b'(');
+                    let is_const = if c.eat_kw("const") { true } else { c.eat_kw("let"); false };
+                    let (item, isp) = c.expect_id("expected loop variable")?;
+                    if !c.eat_kw("in") { return Err(pe("expected `in` in for loop", c.sp())); }
+                    c.expr()?;
+                    if p { c.expect_ch(b')', "expected `)`")?; }
+                    let ni = c.name(&item, isp)?;
+                    let j_init = c.emit(Op::ForInit { target: 0 }, sp);
+                    let loop_start = c.cur_pc(sp)?;
+                    let j_next = c.emit(Op::ForNext { name: ni, is_const, end: 0 }, sp);
+                    c.block()?;
+                    c.emit(Op::PopScope, sp);
+                    c.emit(Op::Jump(loop_start), sp);
+                    c.patch(j_init, sp)?;
+                    c.patch(j_next, sp)?;
                     Ok(())
                 });
             }
             if let Tok::Id(name) = self.pk().clone() && self.toks.get(self.pos + 1).is_some_and(|t| t.0 == Tok::Ch(b'=')) {
                 self.next(); self.next();
-                let val = self.dive(sp, Self::expr)?; self.eat_ch(b';');
-                for sc in self.scopes.iter_mut().rev() {
-                    if let Some((slot, is_const)) = sc.get_mut(&name) {
-                        if *is_const { return Err(TemplateError::vm(VmErrorKind::ConstReassignment(name), sp)); }
-                        if self.exec { *slot = val; }
-                        return Ok(());
-                    }
-                }
-                return if self.exec { Err(TemplateError::vm(VmErrorKind::UndefinedVariable(name), sp)) } else { Ok(()) };
+                self.dive(sp, Self::expr)?; self.eat_ch(b';');
+                let ni = self.name(&name, sp)?;
+                self.emit(Op::Assign(ni), sp);
+                return Ok(());
             }
-            self.dive(sp, Self::expr)?; self.eat_ch(b';'); Ok(())
+            self.dive(sp, Self::expr)?; self.eat_ch(b';');
+            self.emit(Op::Pop, sp);
+            Ok(())
         }
-        fn block(&mut self) -> Result<(), TemplateError> { let sp = self.expect_ch(b'{', "expected `{`")?; self.dive(sp, |r| { r.scopes.push(HashMap::new()); let res = (|| { while !matches!(r.pk(), Tok::Ch(b'}') | Tok::Eof) { r.stmt()?; } r.expect_ch(b'}', "unclosed `{`")?; Ok(()) })(); r.scopes.pop(); res }) }
-        fn expr(&mut self) -> Result<TemplateValue, TemplateError> { let mut lhs = self.binop(0)?; if self.eat_ch(b'?') { let sp = self.sp(); lhs = self.dive(sp, |r| { let cond = lhs.is_truthy(); let t = r.with_exec(cond, Self::expr)?; r.expect_ch(b':', "expected `:` in ternary expression")?; let e = r.with_exec(!cond, Self::expr)?; Ok(if cond { t } else { e }) })?; } Ok(lhs) }
-        fn unary(&mut self) -> Result<TemplateValue, TemplateError> { if let Tok::Ch(op @ (b'!' | b'-')) = *self.pk() { let sp = self.next().1; self.fuel(sp)?; let v = self.dive(sp, Self::unary)?; if !self.exec { return Ok(TemplateValue::Null); } return match op { b'!' => Ok(TemplateValue::Bool(!v.is_truthy())), _ => match v { TemplateValue::Int(n) => Ok(TemplateValue::Int(n.wrapping_neg())), TemplateValue::Float(f) => Ok(TemplateValue::Float(-f)), o => Err(tm(format!("cannot negate {}", o.type_name()), sp)) } }; } self.postfix() }
-        fn expr_list(&mut self, end: u8, err: &str) -> Result<Vec<TemplateValue>, TemplateError> { let mut xs = Vec::new(); while !matches!(self.pk(), Tok::Ch(c) if *c == end) && *self.pk() != Tok::Eof { xs.push(self.expr()?); if !self.eat_ch(b',') { break; } } self.expect_ch(end, err)?; Ok(xs) }
-        fn binop(&mut self, prec: u8) -> Result<TemplateValue, TemplateError> {
+        fn block(&mut self) -> Result<(), TemplateError> {
+            let sp = self.expect_ch(b'{', "expected `{`")?;
+            self.dive(sp, |c| { c.emit(Op::PushScope, sp); while !matches!(c.pk(), Tok::Ch(b'}') | Tok::Eof) { c.stmt()?; } let esp = c.expect_ch(b'}', "unclosed `{`")?; c.emit(Op::PopScope, esp); Ok(()) })
+        }
+        fn expr(&mut self) -> Result<(), TemplateError> {
+            self.binop(0)?;
+            if self.eat_ch(b'?') {
+                let sp = self.sp();
+                self.dive(sp, |c| { let j_else = c.emit(Op::JumpIfFalse(0), sp); c.expr()?; c.expect_ch(b':', "expected `:` in ternary expression")?; let j_end = c.emit(Op::Jump(0), sp); c.patch(j_else, sp)?; c.expr()?; c.patch(j_end, sp) })?;
+            }
+            Ok(())
+        }
+        fn binop(&mut self, prec: u8) -> Result<(), TemplateError> {
             if prec == 6 { return self.unary(); }
-            let mut lhs = self.binop(prec + 1)?;
+            self.binop(prec + 1)?;
             while matches!((prec, self.pk()), (0, Tok::OrOr) | (1, Tok::AndAnd) | (2, Tok::EqEq | Tok::BangEq) | (3, Tok::Ch(b'<' | b'>') | Tok::LtEq | Tok::GtEq) | (4, Tok::Ch(b'+' | b'-')) | (5, Tok::Ch(b'*' | b'/' | b'%'))) {
-                let (op, sp) = (self.pk().clone(), self.next().1); self.fuel(sp)?;
-                if matches!(op, Tok::OrOr | Tok::AndAnd) {
-                    let short = (op == Tok::OrOr) == lhs.is_truthy();
-                    let rhs = self.with_exec(!short, |r| r.binop(prec + 1))?;
-                    if !short { lhs = rhs; }
-                    continue;
-                }
-                let rhs = self.binop(prec + 1)?;
-                if !self.exec { continue; }
-                lhs = match op {
-                    Tok::EqEq | Tok::BangEq => {
-                        let eq = match (&lhs, &rhs) { (TemplateValue::Int(x), TemplateValue::Float(y)) | (TemplateValue::Float(y), TemplateValue::Int(x)) => (*x as f64) == *y, (a, b) => a == b };
-                        TemplateValue::Bool(eq == (op == Tok::EqEq))
-                    }
-                    Tok::Ch(b'<' | b'>') | Tok::LtEq | Tok::GtEq => {
-                        let ord = val_cmp(&lhs, &rhs, sp)?;
-                        TemplateValue::Bool(match op { Tok::Ch(b'<') => ord.is_lt(), Tok::LtEq => ord.is_le(), Tok::Ch(b'>') => ord.is_gt(), _ => ord.is_ge() })
-                    }
-                    _ => eval_arith(&op, &lhs, &rhs, self.budget, sp)?,
-                };
+                let (op, sp) = (self.pk().clone(), self.next().1);
+                if matches!(op, Tok::OrOr | Tok::AndAnd) { let j = self.emit(if op == Tok::OrOr { Op::JumpIfTruePeek(0) } else { Op::JumpIfFalsePeek(0) }, sp); self.binop(prec + 1)?; self.patch(j, sp)?; continue; }
+                self.binop(prec + 1)?;
+                let code = match op { Tok::EqEq => Op::Eq, Tok::BangEq => Op::Ne, Tok::Ch(b'<') => Op::Lt, Tok::LtEq => Op::Le, Tok::Ch(b'>') => Op::Gt, Tok::GtEq => Op::Ge, Tok::Ch(b'+') => Op::Add, Tok::Ch(b'-') => Op::Sub, Tok::Ch(b'*') => Op::Mul, Tok::Ch(b'/') => Op::Div, _ => Op::Rem };
+                self.emit(code, sp);
             }
-            Ok(lhs)
+            Ok(())
         }
-        fn postfix(&mut self) -> Result<TemplateValue, TemplateError> {
-            if self.exec && let Tok::Id(name) = self.pk().clone() && !matches!(name.as_str(), "null" | "true" | "false") && self.toks.get(self.pos + 1).is_some_and(|t| matches!(t.0, Tok::Ch(b'.' | b'['))) {
-                let root_sp = self.next().1; self.fuel(root_sp)?;
-                let steps = self.read_path_steps()?;
-                let v = walk_path_ref(self.scopes, &name, root_sp, steps)?.into_owned();
-                self.charge_val(&v, root_sp)?; return Ok(v);
-            }
-            let mut val = self.primary()?;
-            for step in self.read_path_steps()? { if self.exec { val = step_val(CowVal::Own(val), step)?.into_owned(); } }
-            Ok(val)
+        fn unary(&mut self) -> Result<(), TemplateError> {
+            if let Tok::Ch(op @ (b'!' | b'-')) = *self.pk() { let sp = self.next().1; self.dive(sp, Self::unary)?; self.emit(if op == b'!' { Op::Not } else { Op::Neg }, sp); return Ok(()); }
+            self.postfix()
         }
-        fn eval_for_iterable(&mut self, paren: bool, sp: SourceSpan) -> Result<Vec<TemplateValue>, TemplateError> {
-            let stop = if paren { Tok::Ch(b')') } else { Tok::Ch(b'{') };
-            let cap = Some(self.budget.limits().max_loop_iterations.saturating_add(1));
-            if self.exec && is_pure_path(self.toks, self.pos, |t| *t == stop) {
-                let (Tok::Id(name), root_sp) = (self.pk().clone(), self.next().1) else { unreachable!() };
-                self.fuel(root_sp)?;
-                let steps = self.read_path_steps()?;
-                let v = walk_path_ref(self.scopes, &name, root_sp, steps)?;
-                return iterable_items(v, cap, 1, self.budget, sp);
-            }
-            let iter_val = self.expr()?;
-            if !self.exec { return Ok(Vec::new()); }
-            iterable_items(CowVal::Own(iter_val), None, 1, self.budget, sp)
-        }
-        fn read_path_steps(&mut self) -> Result<Vec<PathStep>, TemplateError> {
-            let mut steps = Vec::new();
+        fn postfix(&mut self) -> Result<(), TemplateError> {
+            self.primary()?;
             loop {
-                if self.eat_ch(b'.') { let (field, sp) = self.expect_id("expected property name after `.`")?; self.fuel(sp)?; steps.push(PathStep::Field(field, sp)); }
-                else if self.eat_ch(b'[') { let sp = self.sp(); let idx = self.dive(sp, Self::expr)?; self.expect_ch(b']', "expected `]`")?; self.fuel(sp)?; steps.push(PathStep::Index(idx, sp)); }
+                if self.eat_ch(b'.') { let (field, sp) = self.expect_id("expected property name after `.`")?; let ni = self.name(&field, sp)?; self.emit(Op::GetField(ni), sp); }
+                else if self.eat_ch(b'[') { let sp = self.sp(); self.dive(sp, Self::expr)?; self.expect_ch(b']', "expected `]`")?; self.emit(Op::GetIndex, sp); }
                 else { break; }
             }
-            Ok(steps)
+            Ok(())
         }
-        fn primary(&mut self) -> Result<TemplateValue, TemplateError> {
-            let (tok, sp) = (self.pk().clone(), self.sp()); self.next(); self.fuel(sp)?;
+        fn expr_list(&mut self, end: u8, err: &str) -> Result<u32, TemplateError> {
+            let mut n = 0u32;
+            while !matches!(self.pk(), Tok::Ch(c) if *c == end) && *self.pk() != Tok::Eof { self.expr()?; n = n.checked_add(1).ok_or_else(|| ib("expression list overflow", self.sp()))?; if !self.eat_ch(b',') { break; } }
+            self.expect_ch(end, err)?; Ok(n)
+        }
+        fn primary(&mut self) -> Result<(), TemplateError> {
+            let (tok, sp) = (self.pk().clone(), self.sp());
+            self.next();
             match tok {
-                Tok::Int(n) => Ok(TemplateValue::Int(n)),
-                Tok::Float(f) => Ok(TemplateValue::Float(f)),
-                Tok::Str(s) => { if self.exec { self.budget.charge_alloc(s.len().max(1), sp)?; } Ok(TemplateValue::String(s)) }
+                Tok::Int(n) => { let ci = self.konst(TemplateValue::Int(n), sp)?; self.emit(Op::Const(ci), sp); }
+                Tok::Float(f) => { let ci = self.konst(TemplateValue::Float(f), sp)?; self.emit(Op::Const(ci), sp); }
+                Tok::Str(s) => { let ci = self.konst(TemplateValue::String(s), sp)?; self.emit(Op::Const(ci), sp); }
                 Tok::Id(name) => match name.as_str() {
-                    "null" => Ok(TemplateValue::Null),
-                    "true" => Ok(TemplateValue::Bool(true)),
-                    "false" => Ok(TemplateValue::Bool(false)),
+                    "null" => { self.emit(Op::Null, sp); }
+                    "true" => { self.emit(Op::Bool(true), sp); }
+                    "false" => { self.emit(Op::Bool(false), sp); }
                     _ if self.eat_ch(b'(') => {
-                        let args = self.dive(sp, |r| r.expr_list(b')', "expected `)`"))?;
-                        if !self.exec { return Ok(TemplateValue::Null); }
-                        let f = self.hosts.get(&name).ok_or_else(|| TemplateError::vm(VmErrorKind::UnknownHostFunction(name), sp))?;
-                        let res = f(&args).map_err(|m| TemplateError::vm(VmErrorKind::HostCallFailed(m), sp))?;
-                        self.charge_val(&res, sp)?; Ok(res)
+                        let argc = self.dive(sp, |c| c.expr_list(b')', "expected `)`"))?;
+                        let ni = self.name(&name, sp)?;
+                        self.emit(Op::Call { name: ni, argc }, sp);
                     }
-                    _ => {
-                        if !self.exec { return Ok(TemplateValue::Null); }
-                        for sc in self.scopes.iter().rev() { if let Some((v, _)) = sc.get(&name) { let v = v.clone(); self.charge_val(&v, sp)?; return Ok(v); } }
-                        Err(TemplateError::vm(VmErrorKind::UndefinedVariable(name), sp))
-                    }
+                    _ => { let ni = self.name(&name, sp)?; self.emit(Op::Load(ni), sp); }
                 },
-                Tok::Ch(b'(') => { let v = self.dive(sp, Self::expr)?; self.expect_ch(b')', "expected `)`")?; Ok(v) }
-                Tok::Ch(b'[') => self.dive(sp, |r| { let xs = r.expr_list(b']', "expected `]`")?; if r.exec { r.budget.charge_alloc(xs.len().max(1), sp)?; } Ok(TemplateValue::List(xs)) }),
-                Tok::Ch(b'{') => self.dive(sp, |r| {
-                    let mut m = HashMap::new();
-                    while !matches!(r.pk(), Tok::Ch(b'}') | Tok::Eof) {
-                        let (kt, ksp) = (r.pk().clone(), r.sp()); r.next();
+                Tok::Ch(b'(') => { self.dive(sp, Self::expr)?; self.expect_ch(b')', "expected `)`")?; }
+                Tok::Ch(b'[') => {
+                    let count = self.dive(sp, |c| c.expr_list(b']', "expected `]`"))?;
+                    self.emit(Op::MakeList(count), sp);
+                }
+                Tok::Ch(b'{') => self.dive(sp, |c| {
+                    let mut count = 0u32;
+                    while !matches!(c.pk(), Tok::Ch(b'}') | Tok::Eof) {
+                        let (kt, ksp) = (c.pk().clone(), c.sp()); c.next();
                         let (Tok::Id(k) | Tok::Str(k)) = kt else { return Err(pe("expected map key", ksp)); };
-                        r.expect_ch(b':', "expected `:` in map literal")?;
-                        let v = r.expr()?; if r.exec { m.insert(k, v); }
-                        if !r.eat_ch(b',') { break; }
+                        c.expect_ch(b':', "expected `:` in map literal")?;
+                        let ki = c.konst(TemplateValue::String(k), ksp)?;
+                        c.emit(Op::Const(ki), ksp);
+                        c.expr()?;
+                        count = count.checked_add(1).ok_or_else(|| ib("map literal overflow", ksp))?;
+                        if !c.eat_ch(b',') { break; }
                     }
-                    r.expect_ch(b'}', "expected `}`")?;
-                    if r.exec { r.budget.charge_alloc(m.len().max(1), sp)?; }
-                    Ok(TemplateValue::Map(m))
-                }),
-                _ => Err(pe("unexpected token in expression", sp)),
+                    c.expect_ch(b'}', "expected `}`")?;
+                    c.emit(Op::MakeMap(count), sp);
+                    Ok(())
+                })?,
+                _ => return Err(pe("unexpected token in expression", sp)),
             }
+            Ok(())
         }
     }
 }
 
+enum MutAct {
+    PushScope(SourceSpan),
+    PopScope(SourceSpan),
+    Decl(u32, bool, TemplateValue, SourceSpan),
+    Assign(u32, TemplateValue, SourceSpan),
+    ForInit(Vec<TemplateValue>, u32, SourceSpan),
+    ForNext(u32, bool, u32, SourceSpan),
+}
+
+enum SegExit<'a> {
+    Done(Option<Val<'a>>),
+    Mut(usize, MutAct),
+}
+
 crate::m! {
-    fn is_pure_path(toks: &[(Tok, SourceSpan)], start: usize, is_stop: impl Fn(&Tok) -> bool) -> bool {
-        let Some((Tok::Id(name), _)) = toks.get(start) else { return false; };
-        if matches!(name.as_str(), "null" | "true" | "false") { return false; }
-        let mut i = start + 1;
-        while let Some((t, _)) = toks.get(i) {
-            if *t == Tok::Ch(b'.') { if matches!(toks.get(i + 1).map(|x| &x.0), Some(Tok::Id(_))) { i += 2; } else { return false; } }
-            else if *t == Tok::Ch(b'[') {
-                let mut depth = 1usize; i += 1;
-                while let Some((tk, _)) = toks.get(i) {
-                    if *tk == Tok::Ch(b'[') { depth += 1; }
-                    else if *tk == Tok::Ch(b']') { depth -= 1; if depth == 0 { i += 1; break; } }
-                    else if *tk == Tok::Eof { return false; }
-                    i += 1;
+    fn pop<'a>(st: &mut Vec<Val<'a>>, sp: SourceSpan) -> Result<Val<'a>, TemplateError> { st.pop().ok_or_else(|| ib("value stack underflow", sp)) }
+    fn run_segment<'a>(s: &'a CompiledScript, mut pc: usize, env: &'a EvalEnv<'a>, frames: Option<&'a LoopFrame<'a>>, hosts: &HostRegistry, b: &mut VmBudget, allow_stmt: bool) -> Result<SegExit<'a>, TemplateError> {
+        let mut st: Vec<Val<'a>> = Vec::with_capacity(8);
+        while pc < s.ops.len() {
+            let sp = *s.spans.get(pc).ok_or_else(|| ib("missing span", SourceSpan::default()))?;
+            b.consume_fuel(sp)?;
+            let op = &s.ops[pc];
+            pc += 1;
+            match *op {
+                Op::Null => st.push(Val::Own(TemplateValue::Null)),
+                Op::Bool(v) => st.push(Val::Own(TemplateValue::Bool(v))),
+                Op::Const(i) => st.push(Val::Ref(s.consts.get(i as usize).ok_or_else(|| ib("constant index out of bounds", sp))?)),
+                Op::Load(i) => {
+                    let name = s.names.get(i as usize).ok_or_else(|| ib("name index out of bounds", sp))?;
+                    let v = env.lookup(frames, name).ok_or_else(|| TemplateError::vm(VmErrorKind::UndefinedVariable(name.clone()), sp))?;
+                    st.push(v);
                 }
-                if depth != 0 { return false; }
-            } else { break; }
+                Op::GetField(i) => {
+                    let name = s.names.get(i as usize).ok_or_else(|| ib("name index out of bounds", sp))?;
+                    let base = pop(&mut st, sp)?;
+                    st.push(base.get_field(name, sp)?);
+                }
+                Op::GetIndex => {
+                    let idx = pop(&mut st, sp)?;
+                    let base = pop(&mut st, sp)?;
+                    st.push(base.get_index(idx, sp)?);
+                }
+                Op::Not => { let v = pop(&mut st, sp)?; st.push(Val::Own(TemplateValue::Bool(!v.is_truthy()))); }
+                Op::Neg => {
+                    let v = pop(&mut st, sp)?;
+                    let res = match v.as_tv() {
+                        Some(TemplateValue::Int(n)) => TemplateValue::Int(n.wrapping_neg()),
+                        Some(TemplateValue::Float(f)) => TemplateValue::Float(-*f),
+                        _ => return Err(tm(format!("cannot negate {}", v.type_name()), sp)),
+                    };
+                    st.push(Val::Own(res));
+                }
+                Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem => {
+                    let r = pop(&mut st, sp)?;
+                    let l = pop(&mut st, sp)?;
+                    st.push(Val::Own(eval_arith(op, &l, &r, b, sp)?));
+                }
+                Op::Eq | Op::Ne => {
+                    let r = pop(&mut st, sp)?;
+                    let l = pop(&mut st, sp)?;
+                    st.push(Val::Own(TemplateValue::Bool(l.eq_val(&r) == (*op == Op::Eq))));
+                }
+                Op::Lt | Op::Le | Op::Gt | Op::Ge => {
+                    let r = pop(&mut st, sp)?;
+                    let l = pop(&mut st, sp)?;
+                    let ord = val_cmp(&l, &r, sp)?;
+                    st.push(Val::Own(TemplateValue::Bool(match *op { Op::Lt => ord.is_lt(), Op::Le => ord.is_le(), Op::Gt => ord.is_gt(), _ => ord.is_ge() })));
+                }
+                Op::MakeList(n) => {
+                    let n = n as usize;
+                    if st.len() < n { return Err(ib("list stack underflow", sp)); }
+                    let start = st.len() - n;
+                    let mut xs = Vec::with_capacity(n);
+                    for v in st.drain(start..) { xs.push(v.materialize(b, sp)?); }
+                    b.charge_alloc(xs.len().max(1), sp)?;
+                    st.push(Val::Own(TemplateValue::List(xs)));
+                }
+                Op::MakeMap(n) => {
+                    let pairs = n as usize;
+                    let need = pairs.checked_mul(2).ok_or_else(|| ib("map size overflow", sp))?;
+                    if st.len() < need { return Err(ib("map stack underflow", sp)); }
+                    let start = st.len() - need;
+                    let mut m = HashMap::with_capacity(pairs);
+                    {
+                        let mut it = st.drain(start..);
+                        while let Some(k) = it.next() {
+                            let v = it.next().ok_or_else(|| ib("map pair mismatch", sp))?;
+                            let key = match k { Val::Ref(TemplateValue::String(s)) => s.clone(), Val::Own(TemplateValue::String(s)) => s, _ => return Err(ib("non-string map key", sp)) };
+                            m.insert(key, v.materialize(b, sp)?);
+                        }
+                    }
+                    b.charge_alloc(m.len().max(1), sp)?;
+                    st.push(Val::Own(TemplateValue::Map(m)));
+                }
+                Op::Call { name, argc } => {
+                    let argc = argc as usize;
+                    if st.len() < argc { return Err(ib("call stack underflow", sp)); }
+                    let fname = s.names.get(name as usize).ok_or_else(|| ib("name index out of bounds", sp))?;
+                    let start = st.len() - argc;
+                    let mut args = Vec::with_capacity(argc);
+                    for v in st.drain(start..) { args.push(v.materialize(b, sp)?); }
+                    let f = hosts.get(fname).ok_or_else(|| TemplateError::vm(VmErrorKind::UnknownHostFunction(fname.clone()), sp))?;
+                    let res = f(&args).map_err(|m| TemplateError::vm(VmErrorKind::HostCallFailed(m), sp))?;
+                    b.charge_alloc(res.alloc_weight_capped(b.remaining_allocations()), sp)?;
+                    st.push(Val::Own(res));
+                }
+                Op::Jump(t) => { let t = t as usize; if t > s.ops.len() { return Err(ib("jump out of bounds", sp)); } pc = t; }
+                Op::JumpIfFalse(t) => {
+                    let t = t as usize;
+                    if t > s.ops.len() { return Err(ib("jump out of bounds", sp)); }
+                    if !pop(&mut st, sp)?.is_truthy() { pc = t; }
+                }
+                Op::JumpIfFalsePeek(t) => {
+                    let t = t as usize; if t > s.ops.len() { return Err(ib("jump out of bounds", sp)); }
+                    let top = st.last().ok_or_else(|| ib("value stack underflow", sp))?;
+                    if !top.is_truthy() { pc = t; } else { st.pop(); }
+                }
+                Op::JumpIfTruePeek(t) => {
+                    let t = t as usize; if t > s.ops.len() { return Err(ib("jump out of bounds", sp)); }
+                    let top = st.last().ok_or_else(|| ib("value stack underflow", sp))?;
+                    if top.is_truthy() { pc = t; } else { st.pop(); }
+                }
+                Op::Pop => { pop(&mut st, sp)?; }
+                Op::PushScope => { if !allow_stmt || !st.is_empty() { return Err(ib("unexpected PushScope", sp)); } return Ok(SegExit::Mut(pc, MutAct::PushScope(sp))); }
+                Op::PopScope => { if !allow_stmt || !st.is_empty() { return Err(ib("unexpected PopScope", sp)); } return Ok(SegExit::Mut(pc, MutAct::PopScope(sp))); }
+                Op::Decl { name, is_const } => {
+                    if !allow_stmt { return Err(ib("unexpected Decl", sp)); }
+                    let v = pop(&mut st, sp)?.materialize(b, sp)?;
+                    if !st.is_empty() { return Err(ib("unbalanced stack at Decl", sp)); }
+                    return Ok(SegExit::Mut(pc, MutAct::Decl(name, is_const, v, sp)));
+                }
+                Op::Assign(name) => {
+                    if !allow_stmt { return Err(ib("unexpected Assign", sp)); }
+                    let v = pop(&mut st, sp)?.materialize(b, sp)?;
+                    if !st.is_empty() { return Err(ib("unbalanced stack at Assign", sp)); }
+                    return Ok(SegExit::Mut(pc, MutAct::Assign(name, v, sp)));
+                }
+                Op::ForInit { target } => {
+                    if !allow_stmt { return Err(ib("unexpected ForInit", sp)); }
+                    if (target as usize) > s.ops.len() { return Err(ib("jump out of bounds", sp)); }
+                    let iter_v = pop(&mut st, sp)?;
+                    if !st.is_empty() { return Err(ib("unbalanced stack at ForInit", sp)); }
+                    let cap = b.limits().max_loop_iterations.saturating_add(1);
+                    let items = match iter_v {
+                        Val::Ref(TemplateValue::List(xs)) => xs.iter().take(cap).cloned().collect(),
+                        Val::Own(TemplateValue::List(xs)) => xs.into_iter().take(cap).collect(),
+                        Val::Ref(TemplateValue::Map(m)) | Val::MapRef(m) => { let mut ks: Vec<_> = m.keys().cloned().collect(); ks.sort_unstable(); b.charge_alloc(ks.len().max(1), sp)?; ks.into_iter().map(TemplateValue::String).collect() }
+                        Val::Own(TemplateValue::Map(m)) => { let mut ks: Vec<_> = m.into_keys().collect(); ks.sort_unstable(); b.charge_alloc(ks.len().max(1), sp)?; ks.into_iter().map(TemplateValue::String).collect() }
+                        other => return Err(tm(format!("cannot iterate over {}", other.type_name()), sp)),
+                    };
+                    return Ok(SegExit::Mut(pc, MutAct::ForInit(items, target, sp)));
+                }
+                Op::ForNext { name, is_const, end } => {
+                    if !allow_stmt || !st.is_empty() { return Err(ib("unexpected ForNext", sp)); }
+                    if (end as usize) > s.ops.len() { return Err(ib("jump out of bounds", sp)); }
+                    return Ok(SegExit::Mut(pc, MutAct::ForNext(name, is_const, end, sp)));
+                }
+            }
         }
-        toks.get(i).is_some_and(|(t, _)| is_stop(t))
+        Ok(SegExit::Done(if st.len() == 1 { st.pop() } else if st.is_empty() { None } else { return Err(ib("unbalanced value stack at end of script", s.first_span())); }))
     }
-    fn try_path_steps(toks: &[(Tok, SourceSpan)], sc: &mut Scopes, h: &HostRegistry, b: &mut VmBudget) -> Result<Option<(String, SourceSpan, Vec<PathStep>)>, TemplateError> {
-        if !is_pure_path(toks, 0, |t| *t == Tok::Eof) { return Ok(None); }
-        let Some((Tok::Id(name), root_sp)) = toks.first() else { return Ok(None); };
-        let mut r = Runner::new(toks, sc, h, b, true, None);
-        if toks.get(1).is_some_and(|t| t.0 == Tok::Eof) { r.fuel(*root_sp)?; return Ok(Some((name.clone(), *root_sp, Vec::new()))); }
-        r.pos = 1; let steps = r.read_path_steps()?; r.fuel(*root_sp)?;
-        Ok(Some((name.clone(), *root_sp, steps)))
+    fn as_f64(v: &Val<'_>, sp: SourceSpan) -> Result<f64, TemplateError> { match v.as_tv() { Some(TemplateValue::Int(n)) => Ok(*n as f64), Some(TemplateValue::Float(f)) => Ok(*f), _ => Err(tm(format!("expected number, got {}", v.type_name()), sp)) } }
+    fn eval_arith(op: &Op, l: &Val<'_>, r: &Val<'_>, b: &mut VmBudget, sp: SourceSpan) -> Result<TemplateValue, TemplateError> {
+        if *op == Op::Add && (l.is_string() || r.is_string()) {
+            let s = format!("{}{}", l.to_display_string(), r.to_display_string());
+            b.charge_alloc(s.len().max(1), sp)?;
+            return Ok(TemplateValue::String(s));
+        }
+        if let (Some(TemplateValue::Int(x)), Some(TemplateValue::Int(y))) = (l.as_tv(), r.as_tv()) {
+            return Ok(TemplateValue::Int(match op {
+                Op::Add => x.wrapping_add(*y), Op::Sub => x.wrapping_sub(*y), Op::Mul => x.wrapping_mul(*y),
+                Op::Div if *y != 0 => x.wrapping_div(*y), Op::Rem if *y != 0 => x.wrapping_rem(*y),
+                _ => return Err(TemplateError::vm(VmErrorKind::DivisionByZero, sp)),
+            }));
+        }
+        let (af, bf) = (as_f64(l, sp)?, as_f64(r, sp)?);
+        if matches!(op, Op::Div | Op::Rem) && bf == 0.0 { return Err(TemplateError::vm(VmErrorKind::DivisionByZero, sp)); }
+        Ok(TemplateValue::Float(match op { Op::Add => af + bf, Op::Sub => af - bf, Op::Mul => af * bf, Op::Div => af / bf, _ => af % bf }))
     }
-    fn step_val<'a>(cur: CowVal<'a>, step: PathStep) -> Result<CowVal<'a>, TemplateError> {
-        match step {
-            PathStep::Field(f, sp) => match cur {
-                CowVal::Ref(TemplateValue::Map(m)) => Ok(m.get(f.as_str()).map_or(CowVal::Own(TemplateValue::Null), CowVal::Ref)),
-                CowVal::Own(TemplateValue::Map(mut m)) => Ok(CowVal::Own(m.remove(f.as_str()).unwrap_or(TemplateValue::Null))),
-                v => match v.as_ref() {
-                    TemplateValue::Null => Ok(CowVal::Own(TemplateValue::Null)),
-                    TemplateValue::List(xs) if f == "length" => Ok(CowVal::Own(TemplateValue::Int(xs.len() as i64))),
-                    TemplateValue::String(s) if f == "length" => Ok(CowVal::Own(TemplateValue::Int(s.len() as i64))),
-                    o => Err(tm(format!("cannot access property `{f}` on {}", o.type_name()), sp)),
-                },
-            },
-            PathStep::Index(k, sp) => match (cur, k) {
-                (CowVal::Ref(TemplateValue::List(xs)), TemplateValue::Int(i)) => Ok(if i >= 0 && (i as usize) < xs.len() { CowVal::Ref(&xs[i as usize]) } else { CowVal::Own(TemplateValue::Null) }),
-                (CowVal::Own(TemplateValue::List(mut xs)), TemplateValue::Int(i)) => Ok(CowVal::Own(if i >= 0 && (i as usize) < xs.len() { xs.swap_remove(i as usize) } else { TemplateValue::Null })),
-                (CowVal::Ref(TemplateValue::Map(m)), TemplateValue::String(k)) => Ok(m.get(&k).map_or(CowVal::Own(TemplateValue::Null), CowVal::Ref)),
-                (CowVal::Own(TemplateValue::Map(mut m)), TemplateValue::String(k)) => Ok(CowVal::Own(m.remove(&k).unwrap_or(TemplateValue::Null))),
-                (v, _) if matches!(v.as_ref(), TemplateValue::Null) => Ok(CowVal::Own(TemplateValue::Null)),
-                (v, k) => Err(tm(format!("cannot index {} with {}", v.as_ref().type_name(), k.type_name()), sp)),
-            },
+    fn val_cmp(a: &Val<'_>, b: &Val<'_>, sp: SourceSpan) -> Result<CmpOrd, TemplateError> {
+        match (a.as_tv(), b.as_tv()) {
+            (Some(TemplateValue::Int(x)), Some(TemplateValue::Int(y))) => Ok(x.cmp(y)),
+            (Some(TemplateValue::String(x)), Some(TemplateValue::String(y))) => Ok(x.cmp(y)),
+            (Some(TemplateValue::Int(_) | TemplateValue::Float(_)), Some(TemplateValue::Int(_) | TemplateValue::Float(_))) => as_f64(a, sp)?.partial_cmp(&as_f64(b, sp)?).ok_or_else(|| tm("cannot compare NaN", sp)),
+            _ => Err(tm(format!("cannot compare {} and {}", a.type_name(), b.type_name()), sp)),
         }
     }
-    fn walk_path_ref<'a>(sc: &'a Scopes, name: &str, root_sp: SourceSpan, steps: Vec<PathStep>) -> Result<CowVal<'a>, TemplateError> {
-        let mut cur = CowVal::Ref(sc.iter().rev().find_map(|f| f.get(name).map(|(v, _)| v)).ok_or_else(|| TemplateError::vm(VmErrorKind::UndefinedVariable(name.to_owned()), root_sp))?);
-        for step in steps { cur = step_val(cur, step)?; }
-        Ok(cur)
-    }
-    fn iterable_items(v: CowVal<'_>, cap: Option<usize>, min_map_alloc: usize, b: &mut VmBudget, sp: SourceSpan) -> Result<Vec<TemplateValue>, TemplateError> {
-        match v {
-            CowVal::Ref(TemplateValue::List(xs)) => Ok(match cap { Some(n) => xs.iter().take(n).cloned().collect(), None => xs.clone() }),
-            CowVal::Own(TemplateValue::List(xs)) => Ok(match cap { Some(n) => xs.into_iter().take(n).collect(), None => xs }),
-            CowVal::Ref(TemplateValue::Map(m)) => { let mut ks: Vec<_> = m.keys().cloned().collect(); ks.sort_unstable(); b.charge_alloc(ks.len().max(min_map_alloc), sp)?; Ok(ks.into_iter().map(TemplateValue::String).collect()) }
-            CowVal::Own(TemplateValue::Map(m)) => { let mut ks: Vec<_> = m.into_keys().collect(); ks.sort_unstable(); b.charge_alloc(ks.len().max(min_map_alloc), sp)?; Ok(ks.into_iter().map(TemplateValue::String).collect()) }
-            other => Err(tm(format!("cannot iterate over {}", other.as_ref().type_name()), sp)),
-        }
-    }
-    fn as_f64(v: &TemplateValue, sp: SourceSpan) -> Result<f64, TemplateError> { match v { TemplateValue::Int(n) => Ok(*n as f64), TemplateValue::Float(f) => Ok(*f), o => Err(tm(format!("expected number, got {}", o.type_name()), sp)) } }
-    fn eval_arith(op: &Tok, l: &TemplateValue, r: &TemplateValue, b: &mut VmBudget, sp: SourceSpan) -> Result<TemplateValue, TemplateError> { if *op == Tok::Ch(b'+') && (matches!(l, TemplateValue::String(_)) || matches!(r, TemplateValue::String(_))) { let s = format!("{}{}", l.to_display_string(), r.to_display_string()); b.charge_alloc(s.len().max(1), sp)?; return Ok(TemplateValue::String(s)); } else if let (TemplateValue::Int(x), TemplateValue::Int(y)) = (l, r) { return Ok(TemplateValue::Int(match op { Tok::Ch(b'+') => x.wrapping_add(*y), Tok::Ch(b'-') => x.wrapping_sub(*y), Tok::Ch(b'*') => x.wrapping_mul(*y), Tok::Ch(b'/') if *y != 0 => x.wrapping_div(*y), Tok::Ch(b'%') if *y != 0 => x.wrapping_rem(*y), _ => return Err(TemplateError::vm(VmErrorKind::DivisionByZero, sp)) })); } let (af, bf) = (as_f64(l, sp)?, as_f64(r, sp)?); if matches!(op, Tok::Ch(b'/' | b'%')) && bf == 0.0 { return Err(TemplateError::vm(VmErrorKind::DivisionByZero, sp)); } Ok(TemplateValue::Float(match op { Tok::Ch(b'+') => af + bf, Tok::Ch(b'-') => af - bf, Tok::Ch(b'*') => af * bf, Tok::Ch(b'/') => af / bf, _ => af % bf })) }
-    fn val_cmp(a: &TemplateValue, b: &TemplateValue, sp: SourceSpan) -> Result<CmpOrd, TemplateError> { match (a, b) { (TemplateValue::Int(x), TemplateValue::Int(y)) => Ok(x.cmp(y)), (TemplateValue::String(x), TemplateValue::String(y)) => Ok(x.cmp(y)), (TemplateValue::Int(_) | TemplateValue::Float(_), TemplateValue::Int(_) | TemplateValue::Float(_)) => as_f64(a, sp)?.partial_cmp(&as_f64(b, sp)?).ok_or_else(|| tm("cannot compare NaN", sp)), _ => Err(tm(format!("cannot compare {} and {}", a.type_name(), b.type_name()), sp)) } }
 }

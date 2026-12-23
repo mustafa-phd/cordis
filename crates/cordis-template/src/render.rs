@@ -16,14 +16,14 @@ use cordis_ssr::{
 };
 use futures_util::{future::BoxFuture, stream::Stream};
 
-use crate::error::TemplateError;
+use crate::error::{SourceSpan, TemplateError};
 use crate::ir::{
     AttrSanitizer, CompiledTemplate, ComponentLibrary, DEFAULT_SLOT, IrOp, PropArg, PropBinding,
 };
 use crate::value::TemplateValue;
 use crate::vm::{
-    CompiledScript, HostRegistry, VmBudget, VmLimits, eval_script_expr, eval_script_iterable,
-    eval_script_truthy, run_frontmatter,
+    CompiledScript, EvalEnv, HostRegistry, LoopFrame, Val, VmBudget, VmLimits, eval_script_expr,
+    eval_script_iterable, eval_script_truthy, eval_script_val, run_frontmatter,
 };
 
 pub const DEFAULT_MAX_COMPONENT_DEPTH: usize = 32;
@@ -77,11 +77,20 @@ impl Out {
 }
 
 crate::m! {
-    fn write_val(v: &TemplateValue, out: &mut Out, f: impl FnOnce(&str, &mut Out)) { match v { TemplateValue::Null => {} TemplateValue::Bool(b) => out.push(if *b { "true" } else { "false" }), TemplateValue::Int(n) => { let _ = write!(out.buf(), "{n}"); } TemplateValue::Float(fl) => { let _ = write!(out.buf(), "{fl}"); } TemplateValue::String(s) => f(s, out), _ => f(&v.to_json_string(), out) } }
+    fn write_val(v: &Val<'_>, budget: &mut VmBudget, sp: SourceSpan, out: &mut Out, f: impl FnOnce(&str, &mut Out)) -> Result<(), TemplateError> {
+        match v.as_tv() {
+            Some(TemplateValue::Null) => {}
+            Some(TemplateValue::Bool(b)) => out.push(if *b { "true" } else { "false" }),
+            Some(TemplateValue::Int(n)) => { let _ = write!(out.buf(), "{n}"); }
+            Some(TemplateValue::Float(fl)) => { let _ = write!(out.buf(), "{fl}"); }
+            Some(TemplateValue::String(s)) => { if !s.is_empty() { budget.charge_alloc(s.len(), sp)?; } f(s, out); }
+            _ => { let s = v.to_json_string(); if !s.is_empty() { budget.charge_alloc(s.len(), sp)?; } f(&s, out); }
+        }
+        Ok(())
+    }
     fn write_attr(s: &str, san: AttrSanitizer, out: &mut Out) { match san { AttrSanitizer::Plain => out.esc(s, write_escaped_attr), AttrSanitizer::Url => out.esc(sanitize_url_attr(s).as_ref(), write_escaped_attr), AttrSanitizer::Srcset => out.esc(sanitize_srcset_attr(s).as_ref(), write_escaped_attr) } }
 }
 
-type Scopes = Vec<HashMap<String, (TemplateValue, bool)>>;
 struct Eval<'a> {
     styles: &'a mut HashSet<Blake3Hash>,
     budget: &'a mut VmBudget,
@@ -92,51 +101,75 @@ struct Eval<'a> {
 impl Eval<'_> {
     crate::m! {
         fn chk(&self, next: usize) -> Result<(), TemplateError> { if next > self.ctx.max_component_depth { return Err(TemplateError::Render(format!("maximum component nesting depth ({}) exceeded", self.ctx.max_component_depth))); } Ok(()) }
-        fn expr(&mut self, sc: &CompiledScript, env: &mut Scopes) -> Result<TemplateValue, TemplateError> { eval_script_expr(sc, env, &self.ctx.hosts, self.budget) }
-        fn props_map(&mut self, props: &[PropBinding], env: &mut Scopes) -> Result<HashMap<String, TemplateValue>, TemplateError> { let mut m = HashMap::with_capacity(props.len()); for p in props { let v = match &p.value { PropArg::Static(v) => v.clone(), PropArg::Expr(e) => self.expr(e, env)? }; m.insert(p.name.clone(), v); } Ok(m) }
-        fn eval_tpl(&mut self, tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, slots: &mut HashMap<String, Vec<Seg>>, out: &mut Out) -> Result<(), TemplateError> { self.chk(self.depth)?; let mut root = HashMap::with_capacity(1 + tpl.prop_schema.len()); root.insert("props".to_owned(), (TemplateValue::Map(props.clone()), true)); tpl.prop_schema.bind_into(props, &mut root); let mut env = vec![root]; if let Some(fm) = &tpl.frontmatter { run_frontmatter(fm, &mut env, &self.ctx.hosts, self.budget)?; } self.ops(&tpl.ops, &mut env, slots, out) }
-        fn ops(&mut self, ops: &[IrOp], env: &mut Scopes, slots: &mut HashMap<String, Vec<Seg>>, out: &mut Out) -> Result<(), TemplateError> {
+        fn expr_owned(&mut self, sc: &CompiledScript, env: &EvalEnv<'_>, frames: Option<&LoopFrame<'_>>) -> Result<TemplateValue, TemplateError> { eval_script_expr(sc, env, frames, &self.ctx.hosts, self.budget) }
+        fn props_map(&mut self, props: &[PropBinding], env: &EvalEnv<'_>, frames: Option<&LoopFrame<'_>>) -> Result<HashMap<String, TemplateValue>, TemplateError> { let mut m = HashMap::with_capacity(props.len()); for p in props { let v = match &p.value { PropArg::Static(v) => v.clone(), PropArg::Expr(e) => self.expr_owned(e, env, frames)? }; m.insert(p.name.clone(), v); } Ok(m) }
+        fn eval_tpl(&mut self, tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, slots: &mut HashMap<String, Vec<Seg>>, out: &mut Out) -> Result<(), TemplateError> {
+            self.chk(self.depth)?;
+            let mut env = EvalEnv::for_template(props, &tpl.prop_schema);
+            if let Some(fm) = &tpl.frontmatter { run_frontmatter(fm, &mut env, &self.ctx.hosts, self.budget)?; }
+            self.ops(&tpl.ops, &env, None, slots, out)
+        }
+        fn ops(&mut self, ops: &[IrOp], env: &EvalEnv<'_>, frames: Option<&LoopFrame<'_>>, slots: &mut HashMap<String, Vec<Seg>>, out: &mut Out) -> Result<(), TemplateError> {
             for op in ops {
                 match op {
                     IrOp::StaticHtml(h) => out.push(h),
-                    IrOp::TextExpr(e) => { let v = self.expr(e, env)?; write_val(&v, out, |s, k| k.esc(s, write_escaped_text)); }
+                    IrOp::TextExpr(e) => { let v = eval_script_val(e, env, frames, &self.ctx.hosts, self.budget)?; write_val(&v, self.budget, e.first_span(), out, |s, k| k.esc(s, write_escaped_text))?; }
                     IrOp::AttrExpr { name, expr, standalone, sanitizer } => {
-                        let v = self.expr(expr, env)?;
-                        if !*standalone { write_val(&v, out, |s, k| write_attr(s, *sanitizer, k)); continue; }
-                        match &v {
-                            TemplateValue::Null | TemplateValue::Bool(false) => {}
-                            TemplateValue::Bool(true) => { out.push(" "); out.push(name); }
-                            o => { out.push(" "); out.push(name); out.push("=\""); write_val(o, out, |s, k| write_attr(s, *sanitizer, k)); out.push("\""); }
+                        let v = eval_script_val(expr, env, frames, &self.ctx.hosts, self.budget)?;
+                        let sp = expr.first_span();
+                        if !*standalone { write_val(&v, self.budget, sp, out, |s, k| write_attr(s, *sanitizer, k))?; continue; }
+                        match v.as_tv() {
+                            Some(TemplateValue::Null | TemplateValue::Bool(false)) => {}
+                            Some(TemplateValue::Bool(true)) => { out.push(" "); out.push(name); }
+                            _ => { out.push(" "); out.push(name); out.push("=\""); write_val(&v, self.budget, sp, out, |s, k| write_attr(s, *sanitizer, k))?; out.push("\""); }
                         }
                     }
-                    IrOp::StyleExpr(e) => { let v = self.expr(e, env)?; write_val(&v, out, |s, k| k.esc(s, write_escaped_style)); }
+                    IrOp::StyleExpr(e) => { let v = eval_script_val(e, env, frames, &self.ctx.hosts, self.budget)?; write_val(&v, self.budget, e.first_span(), out, |s, k| k.esc(s, write_escaped_style))?; }
                     IrOp::StyleBlock { dedup_id, ops } if dedup_id.is_none_or(|id| self.styles.insert(id)) => {
                         let mut lt = false;
                         for sop in ops {
                             match sop {
                                 IrOp::StaticHtml(h) if !h.is_empty() => { if lt && h.starts_with('/') { out.push("\\"); } out.push(h); lt = h.ends_with('<'); }
-                                IrOp::StyleExpr(e) => { let s = self.expr(e, env)?.to_display_string(); if !s.is_empty() { if lt && s.starts_with('/') { out.push("\\"); } out.esc(&s, write_escaped_style); lt = s.ends_with('<'); } }
-                                o => { self.ops(std::slice::from_ref(o), env, slots, out)?; lt = false; }
+                                IrOp::StyleExpr(e) => {
+                                    let v = eval_script_val(e, env, frames, &self.ctx.hosts, self.budget)?;
+                                    let sp = e.first_span();
+                                    match v.as_tv() {
+                                        Some(TemplateValue::Null) => {}
+                                        Some(TemplateValue::Bool(b)) => { out.push(if *b { "true" } else { "false" }); lt = false; }
+                                        Some(TemplateValue::Int(n)) => { let _ = write!(out.buf(), "{n}"); lt = false; }
+                                        Some(TemplateValue::Float(fl)) => { let _ = write!(out.buf(), "{fl}"); lt = false; }
+                                        Some(TemplateValue::String(s)) if !s.is_empty() => { self.budget.charge_alloc(s.len(), sp)?; if lt && s.starts_with('/') { out.push("\\"); } out.esc(s, write_escaped_style); lt = s.ends_with('<'); }
+                                        Some(TemplateValue::String(_)) => {}
+                                        _ => { let s = v.to_json_string(); if !s.is_empty() { self.budget.charge_alloc(s.len(), sp)?; if lt && s.starts_with('/') { out.push("\\"); } out.esc(&s, write_escaped_style); lt = s.ends_with('<'); } }
+                                    }
+                                }
+                                o => { self.ops(std::slice::from_ref(o), env, frames, slots, out)?; lt = false; }
                             }
                         }
                     }
                     IrOp::StyleBlock { .. } => {}
-                    IrOp::ScriptJsonExpr(e) => { let v = self.expr(e, env)?; out.esc(&v.to_json_string(), write_escaped_script_json); }
-                    IrOp::RawExpr { expr, in_template } => { let v = self.expr(expr, env)?; write_val(&v, out, |s, k| if *in_template { k.esc(s, write_escaped_template); } else { k.push(s); }); }
+                    IrOp::ScriptJsonExpr(e) => {
+                        let v = eval_script_val(e, env, frames, &self.ctx.hosts, self.budget)?;
+                        let s = v.to_json_string();
+                        if !s.is_empty() { self.budget.charge_alloc(s.len(), e.first_span())?; }
+                        out.esc(&s, write_escaped_script_json);
+                    }
+                    IrOp::RawExpr { expr, in_template } => { let v = eval_script_val(expr, env, frames, &self.ctx.hosts, self.budget)?; write_val(&v, self.budget, expr.first_span(), out, |s, k| if *in_template { k.esc(s, write_escaped_template); } else { k.push(s); })?; }
                     IrOp::Conditional { branches, else_ops } => {
                         let mut hit = false;
-                        for b in branches { if eval_script_truthy(&b.condition, env, &self.ctx.hosts, self.budget)? { self.ops(&b.ops, env, slots, out)?; hit = true; break; } }
-                        if !hit { self.ops(else_ops, env, slots, out)?; }
+                        for b in branches { if eval_script_truthy(&b.condition, env, frames, &self.ctx.hosts, self.budget)? { self.ops(&b.ops, env, frames, slots, out)?; hit = true; break; } }
+                        if !hit { self.ops(else_ops, env, frames, slots, out)?; }
                     }
                     IrOp::Loop { iterable, item, index, span, body, else_ops } => {
-                        let items = eval_script_iterable(iterable, env, &self.ctx.hosts, self.budget, *span)?;
-                        if items.is_empty() { self.ops(else_ops, env, slots, out)?; continue; }
-                        for (i, val) in items.into_iter().enumerate() {
+                        let items = eval_script_iterable(iterable, env, frames, &self.ctx.hosts, self.budget, *span)?;
+                        let slice = items.as_slice();
+                        if slice.is_empty() { self.ops(else_ops, env, frames, slots, out)?; continue; }
+                        let mut frame = LoopFrame { item_name: item.as_str(), item: &slice[0], index_name: index.as_deref(), index: TemplateValue::Int(0), parent: frames };
+                        for (i, val) in slice.iter().enumerate() {
                             self.budget.charge_loop_iteration(*span)?;
-                            let mut frame = HashMap::with_capacity(2);
-                            frame.insert(item.clone(), (val, true));
-                            if let Some(idx_name) = index { frame.insert(idx_name.clone(), (TemplateValue::Int(i as i64), true)); }
-                            env.push(frame); let r = self.ops(body, env, slots, out); env.pop(); r?;
+                            frame.item = val;
+                            frame.index = TemplateValue::Int(i as i64);
+                            self.ops(body, env, Some(&frame), slots, out)?;
                         }
                     }
                     IrOp::SlotOutlet { name, fallback } => {
@@ -147,17 +180,17 @@ impl Eval<'_> {
                         } else if let Some(prod) = self.ctx.async_slots.get(key) {
                             let fb = if !fallback.is_empty() && out.allow_async && self.depth < self.ctx.max_component_depth {
                                 let (mut fb_out, mut st) = (Out::new(false, 0), self.styles.clone());
-                                Eval { styles: &mut st, budget: self.budget, ctx: self.ctx, depth: self.depth + 1 }.ops(fallback, env, slots, &mut fb_out)?;
+                                Eval { styles: &mut st, budget: self.budget, ctx: self.ctx, depth: self.depth + 1 }.ops(fallback, env, frames, slots, &mut fb_out)?;
                                 let s = fb_out.into_string(); (!s.is_empty()).then_some(s)
                             } else { None };
                             out.pending(fb, prod())?;
                         } else if !fallback.is_empty() {
                             self.chk(self.depth + 1)?; self.depth += 1;
-                            let r = self.ops(fallback, env, slots, out); self.depth -= 1; r?;
+                            let r = self.ops(fallback, env, frames, slots, out); self.depth -= 1; r?;
                         }
                     }
                     IrOp::ComponentCall { name, props, slots: cs, client } => {
-                        let cp = self.props_map(props, env)?;
+                        let cp = self.props_map(props, env, frames)?;
                         if let Some(dir) = client {
                             let enc = encode_island_props(&cp).map_err(|e| TemplateError::Codec(e.to_string()))?;
                             write_island_open_with_encoded_props(name, &enc, Some(dir), out.buf());
@@ -170,7 +203,7 @@ impl Eval<'_> {
                         let res = (|| {
                             for (sn, sops) in cs {
                                 let mut so = Out::new(!self.ctx.async_slots.is_empty(), 0);
-                                self.ops(sops, env, slots, &mut so)?;
+                                self.ops(sops, env, frames, slots, &mut so)?;
                                 if !so.segs.is_empty() { child_slots.insert(sn.clone(), so.segs); }
                             }
                             self.eval_tpl(child, &cp, &mut child_slots, out)

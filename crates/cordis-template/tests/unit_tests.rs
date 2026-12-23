@@ -713,3 +713,102 @@ fn template_value_json_escaping_non_finite_floats_and_postcard_roundtrip() {
     let decoded_map = TemplateValue::from_postcard_map(&map_bytes).expect("decode postcard map");
     assert_eq!(decoded_map, prop_map);
 }
+
+#[test]
+fn parser_incremental_span_cursor_matches_from_offset_across_frontmatter_utf8_crlf_and_errors() {
+    let compiler = TemplateCompiler::new();
+
+    // 1. UTF-8 BOM + frontmatter + CRLF + multi-byte UTF-8 + multiple {#each} spans
+    let src = "\u{FEFF}---\r\nconst title = \"café🦀\";\r\n---\r\n<div data-a=\"1\" data-b={title}>\r\n  <span>émoji🦀</span>\r\n  {#each items as item, idx}<li>{idx}:{item}</li>{/each}\r\n  {#each more as m}<p>{m}</p>{/each}\r\n</div>";
+    let compiled = compiler.compile(src).expect("compile");
+
+    let mut loop_spans = Vec::new();
+    fn collect_loops(ops: &[IrOp], out: &mut Vec<SourceSpan>) {
+        for op in ops {
+            match op {
+                IrOp::Loop {
+                    span,
+                    body,
+                    else_ops,
+                    ..
+                } => {
+                    out.push(*span);
+                    collect_loops(body, out);
+                    collect_loops(else_ops, out);
+                }
+                IrOp::Conditional { branches, else_ops } => {
+                    for b in branches {
+                        collect_loops(&b.ops, out);
+                    }
+                    collect_loops(else_ops, out);
+                }
+                IrOp::StyleBlock { ops, .. } | IrOp::SlotOutlet { fallback: ops, .. } => {
+                    collect_loops(ops, out);
+                }
+                IrOp::ComponentCall { slots, .. } => {
+                    for s in slots.values() {
+                        collect_loops(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    collect_loops(&compiled.ops, &mut loop_spans);
+    assert_eq!(loop_spans.len(), 2);
+    let first_off = src.find("#each items").unwrap();
+    let second_off = src.find("#each more").unwrap();
+    assert_eq!(loop_spans[0], SourceSpan::from_offset(src, first_off));
+    assert_eq!(loop_spans[1], SourceSpan::from_offset(src, second_off));
+
+    // 2. Cold backward error spans (off < sp_off) for unclosed {#if}, {#each}, and <style>
+    let unclosed_if = "---\nconst a = 1;\n---\n<p>é</p>\n{#if a}<div data-x={a}>{a}</div>";
+    let if_err = compiler.compile(unclosed_if).unwrap_err();
+    assert_eq!(
+        if_err.span(),
+        Some(SourceSpan::from_offset(
+            unclosed_if,
+            unclosed_if.find("{#if").unwrap()
+        ))
+    );
+
+    let unclosed_each = "<div>\r\n{#each xs as x}<span data-k={x}>{x}</span>";
+    let each_err = compiler.compile(unclosed_each).unwrap_err();
+    assert_eq!(
+        each_err.span(),
+        Some(SourceSpan::from_offset(
+            unclosed_each,
+            unclosed_each.find("{#each").unwrap()
+        ))
+    );
+
+    let unclosed_style = "<div data-a=\"1\">ok</div>\r\n<style data-s=\"x\">body { color: red; }";
+    let style_err = compiler.compile(unclosed_style).unwrap_err();
+    assert_eq!(
+        style_err.span(),
+        Some(SourceSpan::from_offset(
+            unclosed_style,
+            unclosed_style.find("<style").unwrap()
+        ))
+    );
+
+    // 3. Large multi-hundred-KiB template compiles linearly with exact trailing span parity
+    let mut big = String::with_capacity(280_000);
+    big.push_str("---\nconst label = \"ok\";\n---\n<div>\n");
+    for i in 0..4_000 {
+        big.push_str(&format!(
+            "<p data-i=\"{i}\" data-v={{label}} class=\"row\">item-{i}-{{label}}</p>\n"
+        ));
+    }
+    big.push_str("{#each items as it}<span>{it}</span>{/each}\n</div>");
+    assert!(big.len() > 250_000);
+
+    let big_compiled = compiler.compile(&big).expect("compile large template");
+    let mut big_loops = Vec::new();
+    collect_loops(&big_compiled.ops, &mut big_loops);
+    assert_eq!(big_loops.len(), 1);
+    assert_eq!(
+        big_loops[0],
+        SourceSpan::from_offset(&big, big.find("#each items").unwrap())
+    );
+}
