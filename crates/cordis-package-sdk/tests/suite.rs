@@ -165,8 +165,24 @@ mod codec_and_wire {
 
     let val =
       TemplateValue::Map(BTreeMap::from([(String::from("ok"), TemplateValue::from(true)), (String::from("items"), TemplateValue::List(vec![TemplateValue::from(1i64), TemplateValue::from("a")]))]));
-    let val_bytes = encode(&val).unwrap();
-    assert_eq!(decode::<TemplateValue>(&val_bytes).unwrap(), val);
+    let val_bytes = val.to_postcard().unwrap();
+    assert_eq!(TemplateValue::from_postcard(&val_bytes).unwrap(), val);
+    assert!(val.is_truthy());
+    assert_eq!(val.type_name(), "map");
+    assert_eq!(val.to_json_string(), r#"{"items":[1,"a"],"ok":true}"#);
+    assert_eq!(val.to_string(), r#"{"items":[1,"a"],"ok":true}"#);
+    assert!(val.alloc_weight_capped(100) > 0);
+
+    let entries = [
+      cordis_package_sdk::WasmConfigEntry { key: String::from("port"), value: cordis_package_sdk::WasmConfigValue::Int(8080), nodes: Vec::new() },
+      cordis_package_sdk::WasmConfigEntry { key: String::from("host"), value: cordis_package_sdk::WasmConfigValue::String(String::from("127.0.0.1")), nodes: Vec::new() },
+    ];
+    assert_eq!(cordis_package_sdk::config_entry_str(&entries, "host"), Some("127.0.0.1"));
+    assert_eq!(cordis_package_sdk::config_entry_str(&entries, "port"), None);
+    assert_eq!(cordis_package_sdk::config_entry_str(&entries, "missing"), None);
+
+    let lvl = cordis_package_sdk::HostLogLevel::Warn;
+    assert_eq!(decode::<cordis_package_sdk::HostLogLevel>(&encode(&lvl).unwrap()).unwrap(), lvl);
   }
 
   #[test]

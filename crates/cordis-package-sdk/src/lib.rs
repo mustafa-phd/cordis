@@ -32,7 +32,9 @@ pub use alloc::string::{String, ToString};
 pub use alloc::vec;
 pub use alloc::vec::Vec;
 pub use codec::{DEFAULT_MAX_WIRE_DEPTH, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, GuestError, MAX_WIRE_PAYLOAD_BYTES, decode, decode_bounded, decode_bounded_with_depth, encode, encode_bounded};
-pub use config::{ConfigFieldSchema, ConfigFieldType, ConfigSchema, MAX_CONFIG_DECODE_DEPTH, WasmConfigEntry, WasmConfigField, WasmConfigValue, WireConfigValue, decode_config_entries};
+pub use config::{
+  ConfigFieldSchema, ConfigFieldType, ConfigSchema, MAX_CONFIG_DECODE_DEPTH, WasmConfigEntry, WasmConfigField, WasmConfigValue, WireConfigValue, config_entry_str, decode_config_entries,
+};
 #[cfg(all(feature = "runtime", feature = "std"))]
 pub use rpc::http::{HttpRequestStream, HttpResponseStream};
 #[cfg(all(feature = "runtime", feature = "std"))]
@@ -40,21 +42,11 @@ pub use rpc::kv::KvStore;
 #[cfg(all(feature = "runtime", feature = "std"))]
 pub use runtime::{HttpNext, HttpRouter, ServiceRouter, call, call_raw, emit, emit_raw, log, on, on_dispose, on_raw, provide, register_callback, register_callback_raw, unregister_callback};
 pub use serde::{Deserialize, Serialize};
+pub use services::logger::HostLogLevel;
 pub use services::server::{HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE};
 pub use services::{
   SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES, env, http, kv, logger, server, ssr, timer, variables,
 };
-
-/// Structured log severity level for `cordis:plugin/host@1.0.0`.
-#[cfg(all(feature = "runtime", feature = "std"))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HostLogLevel {
-  Trace,
-  Debug,
-  Info,
-  Warn,
-  Error,
-}
 
 /// Guest byte-bus runtime, local callback dispatch, and declarative RPC/HTTP routers.
 #[cfg(all(feature = "runtime", feature = "std"))]
@@ -649,8 +641,8 @@ pub mod prelude {
     ConfigFieldSchema, ConfigFieldType, ConfigSchema, CordisPlugin, DEFAULT_MAX_WIRE_DEPTH, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Deserialize, GuestError, HostLogLevel, HttpNext, HttpRequestEnvelope,
     HttpRequestStream, HttpResponseEnvelope, HttpResponseStream, HttpRouter, KvStore, MAX_CONFIG_DECODE_DEPTH, MAX_WIRE_PAYLOAD_BYTES, SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_KV,
     SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES, Serialize, ServiceRouter, String, ToString, Vec, WasmConfigEntry, WasmConfigField, WasmConfigValue, WireConfigValue,
-    call, call_raw, decode, decode_bounded, decode_bounded_with_depth, decode_config_entries, emit, emit_raw, encode, encode_bounded, env, export_plugin, format, fs, http, kv, log, logger, on,
-    on_dispose, on_raw, plugin, provide, register_callback, register_callback_raw, rpc, server, ssr, timer, unregister_callback, variables, vec,
+    call, call_raw, config_entry_str, decode, decode_bounded, decode_bounded_with_depth, decode_config_entries, emit, emit_raw, encode, encode_bounded, env, export_plugin, format, fs, http, kv, log,
+    logger, on, on_dispose, on_raw, plugin, provide, register_callback, register_callback_raw, rpc, server, ssr, timer, unregister_callback, variables, vec,
   };
 }
 
