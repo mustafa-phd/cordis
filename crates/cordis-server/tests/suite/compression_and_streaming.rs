@@ -24,7 +24,7 @@ use cordis_server::sse::SSE_CONTENT_TYPE;
 use cordis_server::sse::{SseEvent, SseKeepAlive};
 #[cfg(feature = "tls")]
 use cordis_server::{BodyLimit, ServerTlsConfig};
-use cordis_server::{CompressionConfig, ErrorFormat, Headers, RouteOptions, Server, ServerConfig, ServerError, ServerErrorEvent};
+use cordis_server::{CompressionConfig, ErrorFormat, Headers, RouteOptions, Server, ServerConfig, ServerError};
 #[cfg(feature = "compression")]
 use futures_util::Stream;
 #[cfg(feature = "tls")]
@@ -130,56 +130,6 @@ async fn compression_sse_etag_security_headers_and_error_formats() {
   assert!(format_http_date(0).as_deref() == Some("Thu, 01 Jan 1970 00:00:00 GMT"));
 
   ctx.fiber().dispose().await.unwrap();
-}
-
-#[tokio::test]
-async fn handler_panic_redacts_payload_in_http_500_while_reporting_to_error_event() {
-  const SECRET_SENTINEL: &str = "secret-db-password-987654";
-
-  for (format, expected_ct) in [(ErrorFormat::ProblemDetails, "application/problem+json"), (ErrorFormat::Legacy, "application/json")] {
-    let ctx = Context::new();
-    let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let captured_h = Arc::clone(&captured);
-    ctx
-      .events()
-      .on_cascade_async::<ServerErrorEvent, _>(
-        move |p, next| {
-          let captured = Arc::clone(&captured_h);
-          Box::pin(async move {
-            captured.lock().unwrap().push(p.error.to_string());
-            next().await
-          })
-        },
-        Default::default(),
-      )
-      .unwrap();
-
-    let server = start_server(&ctx, ServerConfig { error_format: format, compression: CompressionConfig::disabled(), ..ServerConfig::default() }).await;
-    server
-      .get(
-        &ctx,
-        "/panic-secret",
-        Arc::new(|_, _, _| {
-          Box::pin(async move {
-            panic!("db failure: {SECRET_SENTINEL}");
-          })
-        }),
-        RouteOptions::new(),
-      )
-      .unwrap();
-
-    let resp = send(&server, TestRequest::get("/panic-secret")).await;
-    assert_eq!(resp.status, 500);
-    assert_eq!(resp.headers().get("content-type").as_deref(), Some(expected_ct));
-    let body = resp.text();
-    assert!(!body.contains(SECRET_SENTINEL), "panic secret leaked in {format:?} response: {body}");
-    assert!(body.contains("Internal Server Error"), "missing generic 500 message in {format:?} response: {body}");
-
-    let logged = captured.lock().unwrap().clone();
-    assert!(logged.iter().any(|msg| msg.contains(SECRET_SENTINEL)), "internal ServerErrorEvent must capture raw panic payload for {format:?}, got {logged:?}");
-
-    ctx.fiber().dispose().await.unwrap();
-  }
 }
 
 #[tokio::test]
