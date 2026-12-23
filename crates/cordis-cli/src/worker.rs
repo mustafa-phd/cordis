@@ -11,8 +11,8 @@ use crate::include::{
     ComponentMap, Include, IncludeConfig, PatchOptions, build_cli_config_override_patches,
 };
 use cordis_core::Context;
-use cordis_core::integrity::IntegrityLedger;
 use cordis_fs::{Fs, LocalFs, MountGuard, WatchFilter, WatchOptions, Watcher};
+use cordis_integrity::IntegrityLedger;
 use cordis_logger::{
     ConsoleExporter, ExporterConfig, FileExporter, FileExporterConfig, Logger, LoggerService,
     RotationPolicy,

@@ -6,7 +6,7 @@ use cordis_spec::ConfigValue;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-pub use cordis_core::integrity::constant_time_eq_32;
+pub use cordis_integrity::constant_time_eq_32;
 
 pub const WASM_MANIFEST_SIDECAR_EXT: &str = "postcard";
 pub const DEFAULT_MAX_SIDECAR_MANIFEST_BYTES: usize = 64 * 1024;
@@ -973,9 +973,9 @@ impl WasmPluginManifest {
     }
 }
 
-pub fn parse_blake3_hex(hex: &str) -> Result<cordis_core::integrity::Blake3Hash, WasmHostError> {
+pub fn parse_blake3_hex(hex: &str) -> Result<cordis_integrity::Blake3Hash, WasmHostError> {
     let t = hex.trim();
-    cordis_core::integrity::Blake3Hash::from_hex(t.strip_prefix("blake3:").unwrap_or(t))
+    cordis_integrity::Blake3Hash::from_hex(t.strip_prefix("blake3:").unwrap_or(t))
         .map_err(|e| inv(format!("invalid expected_blake3: {e}")))
 }
 pub fn parse_sha256_hex(hex: &str) -> Result<[u8; 32], WasmHostError> {
@@ -1218,13 +1218,14 @@ pub use sidecar_io::{
 pub mod signature {
     use super::{WasmManifestSignature, WasmPluginManifest, WasmWasiStdioMode};
     use crate::error::WasmHostError;
-    use cordis_core::codec::{decode_postcard, encode_postcard};
-    use cordis_core::integrity::{
-        Blake3Hash, Blake3Hasher, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, blake3_hash,
+    use cordis_core::codec::encode_postcard;
+    use cordis_integrity::{
+        Blake3Hash, Blake3Hasher, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, TrustStore,
+        blake3_hash, decode_versioned_postcard, sidecar_path_for, sign_digest,
     };
     use cordis_spec::ConfigValue;
     use serde::{Deserialize, Serialize};
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashSet;
     use std::path::{Path, PathBuf};
     #[cfg(not(target_arch = "wasm32"))]
     use std::sync::Arc;
@@ -1259,9 +1260,9 @@ pub mod signature {
     pub struct WasmTrustBundle {
         pub keys: Vec<MlDsa65PublicKey>,
     }
-    #[derive(Debug, Clone, Default)]
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
     pub struct WasmTrustStore {
-        keys: HashMap<Blake3Hash, MlDsa65PublicKey>,
+        inner: TrustStore,
     }
 
     impl WasmSignatureEnvelope {
@@ -1292,8 +1293,11 @@ pub mod signature {
                 &artifact_digest,
                 plugin_name.as_deref(),
             );
-            let signature = sign_ml_dsa_65_digest(sk, &p, WASM_SIGNATURE_CONTEXT, det)
-                .map_err(|reason| WasmHostError::InvalidSignatureEnvelope { reason })?;
+            let signature = sign_digest(sk, &p, WASM_SIGNATURE_CONTEXT, det).map_err(|e| {
+                WasmHostError::InvalidSignatureEnvelope {
+                    reason: e.to_string(),
+                }
+            })?;
             Ok(Self {
                 version: WASM_SIGNATURE_ENVELOPE_VERSION,
                 key_id,
@@ -1321,19 +1325,18 @@ pub mod signature {
             encode_postcard(self).map_err(WasmHostError::Postcard)
         }
         pub fn from_postcard(bytes: &[u8]) -> Result<Self, WasmHostError> {
-            decode_versioned_postcard_envelope(
+            decode_versioned_postcard(
                 bytes,
                 WASM_SIGNATURE_ENVELOPE_VERSION,
                 |e: &Self| e.version,
                 "signature envelope",
             )
-            .map_err(|reason| WasmHostError::InvalidSignatureEnvelope { reason })
+            .map_err(|e| WasmHostError::InvalidSignatureEnvelope {
+                reason: e.to_string(),
+            })
         }
         pub fn sidecar_path_for(wasm_path: &Path) -> PathBuf {
-            let mut os = wasm_path.as_os_str().to_os_string();
-            os.push(".");
-            os.push(WASM_SIGNATURE_SIDECAR_EXT);
-            PathBuf::from(os)
+            sidecar_path_for(wasm_path, WASM_SIGNATURE_SIDECAR_EXT)
         }
     }
 
@@ -1341,9 +1344,12 @@ pub mod signature {
         pub fn new() -> Self {
             Self::default()
         }
+        pub fn as_inner(&self) -> &TrustStore {
+            &self.inner
+        }
         pub fn insert(&mut self, pk: MlDsa65PublicKey) -> Blake3Hash {
             let id = pk.key_id();
-            self.keys.insert(id, pk);
+            let _ = self.inner.insert(pk);
             id
         }
         pub fn with_key(mut self, pk: MlDsa65PublicKey) -> Self {
@@ -1351,51 +1357,54 @@ pub mod signature {
             self
         }
         pub fn extend_from(&mut self, other: Self) {
-            self.keys.extend(other.keys);
+            self.inner.extend_from(other.inner);
+        }
+        pub fn revoke(&mut self, id: Blake3Hash) -> bool {
+            self.inner.revoke(id)
+        }
+        pub fn clear_revocation(&mut self, id: &Blake3Hash) -> bool {
+            self.inner.clear_revocation(id)
+        }
+        pub fn clear_revocations(&mut self) {
+            self.inner.clear_revocations();
+        }
+        pub fn is_revoked(&self, id: &Blake3Hash) -> bool {
+            self.inner.is_revoked(id)
+        }
+        pub fn revoked_len(&self) -> usize {
+            self.inner.revoked_len()
         }
         pub fn get(&self, id: &Blake3Hash) -> Option<&MlDsa65PublicKey> {
-            self.keys.get(id)
+            self.inner.get(id)
         }
         pub fn contains(&self, id: &Blake3Hash) -> bool {
-            self.keys.contains_key(id)
+            self.inner.contains(id)
         }
         pub fn remove(&mut self, id: &Blake3Hash) -> Option<MlDsa65PublicKey> {
-            self.keys.remove(id)
+            self.inner.remove(id)
         }
         pub fn len(&self) -> usize {
-            self.keys.len()
+            self.inner.len()
         }
         pub fn is_empty(&self) -> bool {
-            self.keys.is_empty()
+            self.inner.is_empty()
         }
         pub fn key_ids(&self) -> impl Iterator<Item = &Blake3Hash> {
-            self.keys.keys()
+            self.inner.key_ids()
         }
         pub fn to_postcard(&self) -> Result<Vec<u8>, WasmHostError> {
-            let mut pairs: Vec<_> = self.keys.iter().map(|(&id, pk)| (id, pk)).collect();
-            pairs.sort_by_key(|(id, _)| *id);
-            encode_postcard(&WasmTrustBundle {
-                keys: pairs.into_iter().map(|(_, pk)| pk.clone()).collect(),
-            })
-            .map_err(WasmHostError::Postcard)
+            self.inner
+                .to_postcard()
+                .map_err(|e| WasmHostError::InvalidSignatureEnvelope {
+                    reason: e.to_string(),
+                })
         }
         pub fn from_postcard(bytes: &[u8]) -> Result<Self, WasmHostError> {
-            if let Ok(pk) = decode_postcard::<MlDsa65PublicKey>(bytes) {
-                return Ok(Self::new().with_key(pk));
-            }
-            if let Ok(b) = decode_postcard::<WasmTrustBundle>(bytes) {
-                let mut s = Self::new();
-                for pk in b.keys {
-                    s.insert(pk);
-                }
-                return Ok(s);
-            }
-            if let Ok(pk) = MlDsa65PublicKey::try_from_slice(bytes) {
-                return Ok(Self::new().with_key(pk));
-            }
-            Err(WasmHostError::InvalidSignatureEnvelope {
-                reason: "failed to decode ML-DSA-65 public key or trust bundle".into(),
-            })
+            TrustStore::from_postcard(bytes)
+                .map(|inner| Self { inner })
+                .map_err(|e| WasmHostError::InvalidSignatureEnvelope {
+                    reason: e.to_string(),
+                })
         }
         pub const DEFAULT_MAX_TRUST_STORE_FILE_BYTES: usize = 64 * 1024;
         pub const DEFAULT_MAX_TRUST_STORE_DIR_FILES: usize = 256;
@@ -1740,8 +1749,11 @@ pub mod signature {
     ) -> Result<WasmManifestSignature, WasmHostError> {
         let pk = sk.public_key();
         let p = manifest_signing_payload(&pk.key_id(), &blake3_hash(wasm), m);
-        let sig = sign_ml_dsa_65_digest(sk, &p, WASM_SIGNATURE_CONTEXT, det)
-            .map_err(|reason| WasmHostError::InvalidSignatureEnvelope { reason })?;
+        let sig = sign_digest(sk, &p, WASM_SIGNATURE_CONTEXT, det).map_err(|e| {
+            WasmHostError::InvalidSignatureEnvelope {
+                reason: e.to_string(),
+            }
+        })?;
         Ok(WasmManifestSignature {
             algorithm: "ml-dsa-65".into(),
             public_key: pk.to_bytes().to_vec(),
@@ -1813,48 +1825,6 @@ pub mod signature {
         Err(format!(
             "ML-DSA-65 signature verification failed for key {key_id}"
         ))
-    }
-    pub(crate) fn sign_ml_dsa_65_digest(
-        sk: &MlDsa65SecretKey,
-        digest: &Blake3Hash,
-        ctx: &[u8],
-        det: bool,
-    ) -> Result<MlDsa65Signature, String> {
-        #[cfg(not(target_arch = "wasm32"))]
-        let r = if det {
-            sk.sign_deterministic(digest.as_bytes(), ctx)
-        } else {
-            sk.sign(digest.as_bytes(), ctx)
-        };
-        #[cfg(target_arch = "wasm32")]
-        let r = {
-            let _ = det;
-            sk.sign_deterministic(digest.as_bytes(), ctx)
-        };
-        r.map_err(|e| e.to_string())
-    }
-    pub(crate) fn decode_versioned_postcard_envelope<T: for<'de> Deserialize<'de>>(
-        bytes: &[u8],
-        expected_v: u16,
-        get_v: impl FnOnce(&T) -> u16,
-        label: &str,
-    ) -> Result<T, String> {
-        let env: T = decode_postcard(bytes).map_err(|e| {
-            if matches!(e, postcard::Error::DeserializeBadEncoding) {
-                format!(
-                    "failed to decode {label} (invalid encoding or unexpected trailing byte): {e}"
-                )
-            } else {
-                format!("failed to decode {label}: {e}")
-            }
-        })?;
-        let v = get_v(&env);
-        if v != expected_v {
-            return Err(format!(
-                "unsupported {label} version {v} (expected {expected_v})"
-            ));
-        }
-        Ok(env)
     }
     pub fn blake3_hex(data: &[u8]) -> String {
         blake3_hash(data).to_hex()

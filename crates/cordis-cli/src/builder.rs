@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::include::parse_yaml;
-use cordis_core::integrity::MlDsa65SecretKey;
 use cordis_fs::{Fs, GlobMatcher, LocalFs, WatchFilter, WatchOptions};
+use cordis_integrity::MlDsa65SecretKey;
 use cordis_package_wasm::{WasmSignatureEnvelope, validate_wasm_component_header};
 use tokio::process::Command;
 use tokio::sync::{Semaphore, mpsc};

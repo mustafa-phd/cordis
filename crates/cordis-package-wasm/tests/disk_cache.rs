@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use cordis_core::integrity::MlDsa65Keypair;
+use cordis_integrity::MlDsa65Keypair;
 use cordis_logger::{LogValue, LoggerLevel, LoggerService, LoggerType};
 use cordis_package_wasm::limits::{
     DEFAULT_DISK_CACHE_CLEANUP_INTERVAL, DEFAULT_DISK_CACHE_FILES_TOTAL_SIZE_SOFT_LIMIT,

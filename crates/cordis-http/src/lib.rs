@@ -56,7 +56,7 @@ pub(crate) fn next_entropy_bytes() -> [u8; 16] {
     #[cfg(not(target_arch = "wasm32"))]
     buf[46..50].copy_from_slice(&std::process::id().to_le_bytes());
     buf[50..58].copy_from_slice(&(std::ptr::from_ref(&seq) as usize as u64).to_le_bytes());
-    let hash = cordis_core::integrity::blake3_hash(&buf);
+    let hash = blake3::hash(&buf);
     let mut out = [0u8; 16];
     out.copy_from_slice(&hash.as_bytes()[..16]);
     out

@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use cordis_core::integrity::{MlDsa65Keypair, MlDsa65PublicKey};
 use cordis_core::{Context, FiberOptions, FiberSnapshot, FiberState, Inject};
+use cordis_integrity::{MlDsa65Keypair, MlDsa65PublicKey};
 use cordis_package_wasm::{
     WasmConfigEntry, WasmConfigValue, WasmPluginConfig, WasmPluginLoader, WasmPluginObserver,
     WasmResourceProfile, WasmRpcService, WasmSignatureEnvelope, decode_postcard, encode_postcard,

@@ -748,7 +748,7 @@ mod wasm_host_tests {
         );
 
         // Inline `blake3` filling `None` on a signed sidecar is permitted and loads cleanly.
-        let digest = cordis_core::integrity::blake3_hash(&wasm_bytes).to_hex();
+        let digest = cordis_integrity::blake3_hash(&wasm_bytes).to_hex();
         std::fs::write(
             ws.dir.join("cordis.yml"),
             format!("- id: s1\n  name: ./signed.wasm\n  blake3: {digest}\n"),

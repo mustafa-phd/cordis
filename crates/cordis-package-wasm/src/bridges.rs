@@ -8,14 +8,15 @@ use crate::host::{
 };
 use crate::limits::{DEFAULT_MAX_GLOBAL_ACTIVE_TIMERS, DEFAULT_MAX_GLOBAL_ROUTES};
 use crate::loader::WasmPluginHandle;
-use crate::signature::{WasmTrustStore, decode_versioned_postcard_envelope, sign_ml_dsa_65_digest};
-use cordis_core::integrity::{
-    Blake3Hash, Blake3Hasher, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature,
-};
+use crate::signature::WasmTrustStore;
 use cordis_core::lock::{lock, read, write};
 use cordis_core::{AbortSubscription, Context, EffectOutput, Scoped};
 use cordis_http::ssrf::{
     DnsCacheConfig, SsrfDnsCache, SsrfError, is_blocked_hostname, is_blocked_ip,
+};
+use cordis_integrity::{
+    Blake3Hash, Blake3Hasher, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature,
+    decode_versioned_postcard, sign_digest,
 };
 use cordis_logger::{LogValue, LoggerLevel, LoggerService, LoggerType};
 use cordis_timer::{
@@ -3268,7 +3269,7 @@ impl KvSnapshotEnvelope {
     ) -> Result<Self, String> {
         let (scope, key_id) = (scope.into(), sk.public_key().key_id());
         let digest = Self::compute_digest(KV_SNAPSHOT_ENVELOPE_VERSION, &key_id, &scope, &payload);
-        let signature = sign_ml_dsa_65_digest(sk, &digest, KV_SNAPSHOT_SIGNATURE_CONTEXT, det)
+        let signature = sign_digest(sk, &digest, KV_SNAPSHOT_SIGNATURE_CONTEXT, det)
             .map_err(|e| format!("failed to sign kv snapshot envelope: {e}"))?;
         Ok(Self {
             version: KV_SNAPSHOT_ENVELOPE_VERSION,
@@ -3298,12 +3299,13 @@ impl KvSnapshotEnvelope {
             .map_err(|e| format!("failed to encode kv snapshot envelope: {e}"))
     }
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, String> {
-        decode_versioned_postcard_envelope(
+        decode_versioned_postcard(
             bytes,
             KV_SNAPSHOT_ENVELOPE_VERSION,
             |e: &Self| e.version,
             "kv snapshot envelope",
         )
+        .map_err(|e| e.to_string())
     }
     pub fn verify<'a>(
         &self,

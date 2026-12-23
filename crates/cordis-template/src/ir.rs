@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use cordis_core::codec::encode_postcard;
-use cordis_core::integrity::{Blake3Hash, Blake3Hasher, blake3_hash};
+use cordis_integrity::{Blake3Hash, Blake3Hasher, blake3_hash};
 use cordis_ssr::{
     ClientDirective, escape_attr, escape_style, is_event_handler_attr, is_srcdoc_attr,
     is_srcset_attr, is_url_attr, is_void_tag, sanitize_srcset_attr, sanitize_url_attr,
@@ -25,7 +25,7 @@ use parser::{
 };
 
 pub mod parser {
-    use cordis_core::integrity::Blake3Hash;
+    use cordis_integrity::Blake3Hash;
 
     use crate::error::{SourceSpan, TemplateError};
 

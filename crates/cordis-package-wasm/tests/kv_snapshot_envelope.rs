@@ -1,7 +1,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
-use cordis_core::integrity::{Blake3Hash, MlDsa65Keypair, MlDsa65Signature};
 use cordis_fs::{Fs, MemoryFs, WriteOptions, WriteSource};
+use cordis_integrity::{Blake3Hash, MlDsa65Keypair, MlDsa65Signature};
 use cordis_package_wasm::{
     KV_SNAPSHOT_ENVELOPE_VERSION, KvSnapshotEnvelope, KvSnapshotPolicy, KvStore, KvStoreLimits,
     WasmTrustStore, encode_postcard,
@@ -498,4 +498,77 @@ async fn rejects_untrusted_keys_trailing_bytes_and_oversized_envelopes() {
         "expected max_snapshot_bytes error, got: {err}"
     );
     assert_eq!(small_limit_kv.get("live", "k"), Some(b"safe".to_vec()));
+}
+
+#[test]
+fn wasm_trust_store_revocation_rejects_wasm_and_kv_and_preserves_wire_compatibility() {
+    use cordis_integrity::SignedEnvelope;
+    use cordis_package_wasm::{WasmHostError, WasmSignatureEnvelope, WasmTrustBundle};
+
+    let kp = MlDsa65Keypair::from_seed(&[0x71u8; 32]);
+    let wasm = b"\0asm\x0d\0\x01\0";
+    let wasm_env = WasmSignatureEnvelope::sign_deterministic(
+        kp.secret_key(),
+        wasm,
+        Some("revoked-plugin".into()),
+    )
+    .expect("sign wasm envelope");
+    let kv_env = KvSnapshotEnvelope::sign_deterministic(
+        kp.secret_key(),
+        "file:///kv/revoked.snap",
+        b"kv-bytes".to_vec(),
+    )
+    .expect("sign kv envelope");
+
+    // Wire compatibility: WasmSignatureEnvelope and KvSnapshotEnvelope match SignedEnvelope<B>
+    let wasm_wire = wasm_env.to_postcard().expect("encode wasm env");
+    let wasm_generic: SignedEnvelope<(Blake3Hash, Option<String>)> =
+        SignedEnvelope::from_postcard(&wasm_wire, 1, "wasm").expect("decode as SignedEnvelope");
+    assert_eq!(wasm_generic.to_postcard().unwrap(), wasm_wire);
+
+    let kv_wire = kv_env.to_postcard().expect("encode kv env");
+    let kv_generic: SignedEnvelope<(String, Blake3Hash, Vec<u8>)> =
+        SignedEnvelope::from_postcard(&kv_wire, 1, "kv").expect("decode as SignedEnvelope");
+    assert_eq!(kv_generic.to_postcard().unwrap(), kv_wire);
+
+    // Legacy key-only WasmTrustBundle decodes into WasmTrustStore
+    let legacy_bytes = cordis_core::encode_postcard(&WasmTrustBundle {
+        keys: vec![kp.public_key().clone()],
+    })
+    .expect("encode legacy bundle");
+    let mut store = WasmTrustStore::from_postcard(&legacy_bytes).expect("decode legacy bundle");
+    let kid = kp.public_key().key_id();
+    assert!(store.contains(&kid));
+    store
+        .verify_envelope(wasm, &wasm_env, Some("revoked-plugin"))
+        .expect("trusted key verifies wasm");
+    kv_env
+        .verify(&store, "file:///kv/revoked.snap")
+        .expect("trusted key verifies kv");
+
+    // Revoking key rejects both WASM and KV verification, blocks re-insert, and survives round-trip
+    assert!(store.revoke(kid));
+    assert!(store.is_revoked(&kid));
+    assert!(!store.contains(&kid));
+    store.insert(kp.public_key().clone());
+    assert!(
+        !store.contains(&kid),
+        "revoked key must not be re-inserted without clear_revocation"
+    );
+
+    assert!(matches!(
+        store.verify_envelope(wasm, &wasm_env, Some("revoked-plugin")),
+        Err(WasmHostError::UntrustedKey { key_id }) if key_id == kid
+    ));
+    assert!(
+        kv_env
+            .verify(&store, "file:///kv/revoked.snap")
+            .unwrap_err()
+            .contains("untrusted kv snapshot signing key")
+    );
+
+    let roundtripped = WasmTrustStore::from_postcard(&store.to_postcard().unwrap())
+        .expect("roundtrip revoked trust store");
+    assert!(roundtripped.is_revoked(&kid));
+    assert!(!roundtripped.contains(&kid));
 }

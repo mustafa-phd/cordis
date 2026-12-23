@@ -3,7 +3,8 @@ mod common;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use cordis_core::{Context, FiberOptions, FiberSnapshot, Inject, blake3_hash};
+use cordis_core::{Context, FiberOptions, FiberSnapshot, Inject};
+use cordis_integrity::blake3_hash;
 use cordis_package_wasm::{
     WasmManifestLimits, WasmPluginConfig, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver,
     WasmResourceLimits, WasmResourceProfile, WasmTrapKind, WasmTrustPolicy, decode_postcard,

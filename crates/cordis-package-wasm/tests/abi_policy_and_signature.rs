@@ -1,4 +1,4 @@
-use cordis_core::integrity::{ML_DSA_65_SEED_LEN, MlDsa65Keypair, MlDsa65Signature, blake3_hash};
+use cordis_integrity::{ML_DSA_65_SEED_LEN, MlDsa65Keypair, MlDsa65Signature, blake3_hash};
 use cordis_package_wasm::abi::{decode_postcard, encode_postcard};
 use cordis_package_wasm::error::WasmHostError;
 use cordis_package_wasm::manifest::{
@@ -522,7 +522,7 @@ fn verify_manifest_ml_dsa_65_signature_with_digest_returns_signer_key_id_and_rej
 
 #[test]
 fn manifest_signature_v2_binds_config_schema_rejects_strip_and_supports_v1_fallback() {
-    use cordis_core::integrity::Blake3Hasher;
+    use cordis_integrity::Blake3Hasher;
     use cordis_package_wasm::manifest::{WasmConfigFieldType, WasmConfigSchema};
 
     let kp = MlDsa65Keypair::from_seed(&[0x66u8; ML_DSA_65_SEED_LEN]);

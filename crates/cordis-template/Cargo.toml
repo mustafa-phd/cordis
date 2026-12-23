@@ -12,7 +12,8 @@ default = []
 server = ["dep:cordis-server", "cordis-server?/ssr"]
 
 [dependencies]
-cordis-core = { path = "../cordis-core", features = ["pqc"] }
+cordis-core = { path = "../cordis-core" }
+cordis-integrity = { path = "../cordis-integrity", features = ["pqc", "ledger"] }
 cordis-ssr = { path = "../cordis-ssr" }
 futures-util = { workspace = true }
 postcard = { workspace = true }

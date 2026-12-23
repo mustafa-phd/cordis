@@ -16,8 +16,8 @@
 
 mod common;
 
-use cordis_core::integrity::{MlDsa65Keypair, blake3_hash};
 use cordis_core::{Context, FiberOptions, FiberSnapshot, Inject};
+use cordis_integrity::{MlDsa65Keypair, blake3_hash};
 use cordis_package_wasm::signature::{WasmSignatureEnvelope, sign_manifest_ml_dsa_65_signature};
 use cordis_package_wasm::{
     HttpRequestEnvelope, WasmHostError, WasmPluginConfig, WasmPluginLoader, WasmPluginManifest,

@@ -23,7 +23,7 @@ mod native {
     use std::path::{Path, PathBuf};
 
     use cordis_core::PostcardCodec;
-    use cordis_core::integrity::{
+    use cordis_integrity::{
         Blake3Hash, IntegrityLedger, LedgerCheckpoint, ML_DSA_65_SECRET_KEY_LEN, MlDsa65Keypair,
         MlDsa65SecretKey,
     };

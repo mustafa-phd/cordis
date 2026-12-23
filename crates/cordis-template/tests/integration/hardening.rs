@@ -567,7 +567,7 @@ fn vm_compile_unary_chains_are_iterative_depth_bounded_and_order_preserving() {
 
 #[test]
 fn postcard_decoders_enforce_depth_limit_and_reject_trailing_bytes() {
-    use cordis_core::integrity::MlDsa65Keypair;
+    use cordis_integrity::MlDsa65Keypair;
     use cordis_template::{
         CompiledTemplate, DEFAULT_MAX_POSTCARD_DEPTH, SignedTemplateBundle, TemplateRequest,
         TemplateResponse, from_postcard_bounded, from_postcard_with_limits,

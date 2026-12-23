@@ -16,7 +16,8 @@ template-bridge = ["ssr-bridge", "dep:cordis-template"]
 all-bridges = ["ntex", "http-bridge", "ssr-bridge", "template-bridge"]
 
 [dependencies]
-cordis-core = { path = "../cordis-core", features = ["pqc", "raw-events"] }
+cordis-core = { path = "../cordis-core", features = ["raw-events"] }
+cordis-integrity = { path = "../cordis-integrity", features = ["pqc", "ledger"] }
 cordis-package-sdk = { workspace = true }
 cordis-spec = { path = "../cordis-spec" }
 postcard = { workspace = true }

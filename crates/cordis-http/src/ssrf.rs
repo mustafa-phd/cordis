@@ -240,9 +240,9 @@ impl HttpTlsConfig {
     }
     pub fn digest(&self) -> [u8; 32] {
         *self.digest_cache.get_or_init(|| {
-            *cordis_core::integrity::blake3_hash_postcard(self)
-                .unwrap_or_else(|_| cordis_core::integrity::blake3_hash(&[]))
-                .as_bytes()
+            postcard::to_allocvec(self)
+                .map(|b| *blake3::hash(&b).as_bytes())
+                .unwrap_or_else(|_| *blake3::hash(&[]).as_bytes())
         })
     }
     tls_fns!(

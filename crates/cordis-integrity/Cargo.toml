@@ -1,0 +1,31 @@
+[package]
+name = "cordis-integrity"
+description = "BLAKE3 hashing, post-quantum ML-DSA-65 signing & ML-KEM-768 key exchange, revocation-aware TrustStore, SignedEnvelope, and durable postcard-framed audit ledger for Cordis"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+pqc = ["dep:fips203", "dep:fips204"]
+ledger = []
+
+[dependencies]
+blake3 = { workspace = true }
+cordis-core = { path = "../cordis-core" }
+fips203 = { workspace = true, optional = true }
+fips204 = { workspace = true, optional = true }
+postcard = { workspace = true }
+serde = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+fips203 = { workspace = true, features = ["default-rng"], optional = true }
+fips204 = { workspace = true, features = ["default-rng"], optional = true }
+
+[dev-dependencies]
+cordis-integrity = { path = ".", features = ["pqc", "ledger"] }
+
+[lints]
+workspace = true

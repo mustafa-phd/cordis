@@ -339,7 +339,6 @@ name = "cordis-core"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
- "blake3",
  "futures-util",
  "postcard",
  "serde",
@@ -384,6 +383,7 @@ dependencies = [
 name = "cordis-server"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "brotli",
  "bytes",
  "cordis-core",

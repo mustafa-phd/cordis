@@ -1,4 +1,5 @@
-use cordis_core::{Context, Inject, blake3_hash};
+use cordis_core::{Context, Inject};
+use cordis_integrity::blake3_hash;
 use cordis_package_wasm::error::WasmHostError;
 use cordis_package_wasm::limits::WasmResourceLimits;
 use cordis_package_wasm::loader::*;
@@ -87,7 +88,7 @@ fn component_lru_cache_evicts_least_recently_used_and_supports_remove_and_clear(
 
 #[test]
 fn default_loader_verifies_inline_ml_dsa_65_manifest_signature_without_custom_verifier() {
-    use cordis_core::integrity::MlDsa65Keypair;
+    use cordis_integrity::MlDsa65Keypair;
     use cordis_package_wasm::signature::sign_manifest_ml_dsa_65_signature;
 
     let kp = MlDsa65Keypair::generate().unwrap();

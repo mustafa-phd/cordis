@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::path::{Component as PathComponent, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use cordis_core::integrity::{Blake3Hash, IntegrityError, IntegrityLedger};
 use cordis_core::lock::lock;
 use cordis_core::{Component, Context, CoreError, EffectOutput, Fiber, FiberOptions, Inject};
+use cordis_integrity::{Blake3Hash, IntegrityError, IntegrityLedger};
 use cordis_package_wasm::{
     WasmPluginAbiVersion, WasmPluginConfig, WasmPluginLoader, WasmPluginManifest,
     WasmPluginObserver, WasmResourceProfile, find_wasm_sidecar_manifest,

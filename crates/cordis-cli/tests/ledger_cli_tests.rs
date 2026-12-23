@@ -13,7 +13,7 @@ use cordis_cli::cli::{
 use cordis_cli::config::WorkerConfig;
 use cordis_cli::integrity::{run_keygen, run_sign_ledger, run_verify_ledger};
 use cordis_cli::worker::{NativeRuntime, build_logger};
-use cordis_core::integrity::IntegrityLedger;
+use cordis_integrity::IntegrityLedger;
 
 use common::{TempDir, build_static_plugin_wasm};
 

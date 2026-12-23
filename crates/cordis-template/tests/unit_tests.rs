@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use cordis_core::integrity::blake3_hash;
+use cordis_integrity::blake3_hash;
 use cordis_ssr::decode_island_props;
 use cordis_template::TemplateCache;
 use cordis_template::error::SourceSpan;

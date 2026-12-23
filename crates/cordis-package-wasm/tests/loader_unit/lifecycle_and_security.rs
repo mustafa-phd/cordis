@@ -1,5 +1,6 @@
 use super::cache_and_compile::{minimal_component_bytes, subscribing_rpc_component_bytes};
-use cordis_core::{Context, Inject, blake3_hash};
+use cordis_core::{Context, Inject};
+use cordis_integrity::blake3_hash;
 use cordis_package_wasm::error::WasmHostError;
 use cordis_package_wasm::limits::WasmResourceLimits;
 use cordis_package_wasm::loader::*;
@@ -252,7 +253,7 @@ async fn loader_module_root_enforces_canonical_containment_in_sync_and_async_com
 
 #[tokio::test]
 async fn loader_module_root_confines_sidecar_sig_and_preserves_missing_signature() {
-    use cordis_core::integrity::MlDsa65Keypair;
+    use cordis_integrity::MlDsa65Keypair;
     use cordis_package_wasm::signature::WasmSignatureEnvelope;
 
     let base = crate::common::TempDir::new("sidecar-root");
@@ -409,7 +410,7 @@ async fn loader_module_root_confines_sidecar_sig_and_preserves_missing_signature
 #[tokio::test]
 async fn single_pass_manifest_verification_propagates_signer_key_id_and_rejects_tamper_and_untrusted()
  {
-    use cordis_core::integrity::MlDsa65Keypair;
+    use cordis_integrity::MlDsa65Keypair;
     use cordis_package_wasm::signature::sign_manifest_ml_dsa_65_signature;
 
     let kp = MlDsa65Keypair::generate().unwrap();
