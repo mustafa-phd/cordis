@@ -1,7 +1,5 @@
 //! Astro-style declarative template plugin crate (`std:template`) for Cordis.
 
-#![forbid(unsafe_code)]
-
 mod engine;
 pub mod runtime;
 
@@ -21,7 +19,10 @@ pub mod render {
   pub use crate::runtime::{mount_template_route, mount_template_stream_route};
 }
 
-use std::{collections::HashMap, fmt};
+use std::{
+  collections::HashMap,
+  fmt::{self, Write as _},
+};
 
 use cordis_core::codec::encode_postcard;
 use cordis_integrity::IntegrityError;
@@ -161,36 +162,9 @@ impl TemplateValue {
     }
   }
   pub fn to_json_string(&self) -> String {
-    struct JsonValue<'a>(&'a TemplateValue);
-    impl Serialize for JsonValue<'_> {
-      fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        match self.0 {
-          TemplateValue::Null => s.serialize_unit(),
-          TemplateValue::Bool(b) => s.serialize_bool(*b),
-          TemplateValue::Int(n) => s.serialize_i64(*n),
-          TemplateValue::Float(f) if f.is_finite() => s.serialize_f64(*f),
-          TemplateValue::Float(_) => s.serialize_unit(),
-          TemplateValue::String(v) => s.serialize_str(v),
-          TemplateValue::List(xs) => {
-            use serde::ser::SerializeSeq;
-            let mut seq = s.serialize_seq(Some(xs.len()))?;
-            for x in xs {
-              seq.serialize_element(&JsonValue(x))?;
-            }
-            seq.end()
-          }
-          TemplateValue::Map(m) => {
-            use serde::ser::SerializeMap;
-            let mut map = s.serialize_map(Some(m.len()))?;
-            for (k, v) in m {
-              map.serialize_entry(k, &JsonValue(v))?;
-            }
-            map.end()
-          }
-        }
-      }
-    }
-    serde_json::to_string(&JsonValue(self)).unwrap_or_default()
+    let mut out = String::new();
+    write_json_value(&mut out, self);
+    out
   }
   pub fn alloc_weight_capped(&self, limit: usize) -> usize {
     let (mut total, mut st) = (0usize, vec![self]);
@@ -234,6 +208,73 @@ impl fmt::Display for TemplateValue {
       Self::Float(fl) => write!(f, "{fl}"),
       Self::String(s) => f.write_str(s),
       _ => f.write_str(&self.to_json_string()),
+    }
+  }
+}
+
+fn write_json_str(out: &mut String, s: &str) {
+  out.push('"');
+  let mut start = 0;
+  for (i, &b) in s.as_bytes().iter().enumerate() {
+    let esc = match b {
+      b'"' => "\\\"",
+      b'\\' => "\\\\",
+      0x08 => "\\b",
+      0x0C => "\\f",
+      b'\n' => "\\n",
+      b'\r' => "\\r",
+      b'\t' => "\\t",
+      0x00..=0x1F => {
+        out.push_str(&s[start..i]);
+        let _ = write!(out, "\\u{b:04x}");
+        start = i + 1;
+        continue;
+      }
+      _ => continue,
+    };
+    out.push_str(&s[start..i]);
+    out.push_str(esc);
+    start = i + 1;
+  }
+  out.push_str(&s[start..]);
+  out.push('"');
+}
+
+fn write_json_value(out: &mut String, value: &TemplateValue) {
+  match value {
+    TemplateValue::Null => out.push_str("null"),
+    TemplateValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+    TemplateValue::Int(n) => {
+      let _ = write!(out, "{n}");
+    }
+    TemplateValue::Float(f) if f.is_finite() => {
+      let _ = write!(out, "{f}");
+    }
+    TemplateValue::Float(_) => out.push_str("null"),
+    TemplateValue::String(s) => write_json_str(out, s),
+    TemplateValue::List(xs) => {
+      out.push('[');
+      for (i, x) in xs.iter().enumerate() {
+        if i > 0 {
+          out.push(',');
+        }
+        write_json_value(out, x);
+      }
+      out.push(']');
+    }
+    TemplateValue::Map(m) => {
+      out.push('{');
+      let mut entries: Vec<(&String, &TemplateValue)> = m.iter().collect();
+      entries.sort_unstable_by_key(|(a, _)| *a);
+      for (i, (k, v)) in entries.into_iter().enumerate() {
+        if i > 0 {
+          out.push(',');
+        }
+        write_json_str(out, k);
+        out.push(':');
+        write_json_value(out, v);
+      }
+      out.push('}');
     }
   }
 }
