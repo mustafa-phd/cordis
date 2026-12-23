@@ -49,7 +49,7 @@ interface host {
 
     log: func(level: level, message: string);
     subscribe: func(topic: string) -> result<_, string>;
-    emit: func(topic: string, payload: list<u8>) -> u32;
+    emit: func(topic: string, payload: list<u8>) -> result<u32, string>;
     provide: func(service: string) -> result<_, string>;
     call: func(service: string, method: string, payload: list<u8>) -> result<list<u8>, string>;
 }
@@ -89,11 +89,11 @@ Embedded-runtime components (CPython in `componentize-py`, SpiderMonkey/Starling
 
 ### `WasmWasiPolicy`
 
-By default, `WasmPluginLoader` attaches a deny-by-default WASI Preview 2 context (`WasmWasiPolicy::Minimal`):
+By default, `WasmPluginLoader` attaches a capability-scoped WASI Preview 2 context initialized with `WasmWasiPolicy::bounded_logger()`:
 
-- No inherited host environment variables, CLI arguments, stdin/stdout/stderr, host filesystem preopens, or raw network sockets.
+- Bounded diagnostic `stdout`/`stderr` capture is enabled by default (clamped to `WasmResourceLimits` line/buffer bounds), while inherited host environment variables, CLI arguments, clocks, host filesystem preopens, and raw network sockets remain denied.
 - All external capabilities (KV, virtual filesystem, HTTP routes, host services, events, SSR) are mediated exclusively through the capability-scoped `cordis:plugin@1.0.0` `host` WIT interface.
-- Host integrators can explicitly opt in to diagnostic stdout/stderr capture or deterministic clock/randomness policies via `WasmWasiPolicy` when required by polyglot runtimes.
+- Host integrators can pass `WasmWasiPolicy::new()` to drop `stdout`/`stderr` completely, or explicitly configure env vars, CLI args, and clock access via `WasmWasiPolicy` builders when required by polyglot runtimes.
 
 ## Polyglot `cordis dev` & `cordis build` Workflow
 
@@ -358,5 +358,5 @@ CORDIS_WASM_PLUGIN_PATH=examples/wasm-plugin-python/build/cordis_example_wasm_pl
 ## Workspace WASM Crates & Runtime Support
 
 - [`crates/cordis-package-wasm`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-package-wasm) — Wasmtime Component Model host runtime with `cordis:plugin@1.0.0` WIT interfaces, `WasmWasiPolicy`, `WasmResourceProfile`, `postcard` framing, ML-DSA-65 + BLAKE3 verification, and in-process `.wasm` hot reload.
-- [`crates/cordis-package-sdk`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-package-sdk) — Ergonomic Rust guest SDK (`CordisPlugin` / `export_plugin!`) targeting `wasm32-wasip2` with native `TestHarness` support.
+- [`crates/cordis-package-sdk`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-package-sdk) — Ergonomic Rust guest SDK (`CordisPlugin` / `export_plugin!`) targeting `wasm32-wasip2`, supporting native Rust unit tests with `encode` and `decode` helpers alongside end-to-end testing with `examples/wasmtime-plugin`.
 - [`crates/cordis-cli`](https://github.com/cordiverse/cordis/tree/main/crates/cordis-cli) — Native Rust `cordis` CLI (`init`, `new`/`create`, `run`, `dev`, `build`, `info`, `check`, `config`, `doctor`, `keygen`, `sign-wasm`, `sign-ledger`, `verify-ledger`, `verify-wasm`, `wit`, `schema`, `manifest`, `completions`), including offline scaffolding for `rust-app` and seven built-in WASM Component Model plugin presets (Rust, C, C++, Go, Python, JavaScript, TypeScript), plus custom `build` steps for other languages.

@@ -159,3 +159,94 @@ mod wire_roundtrips {
     assert_eq!(decode::<ScheduleNamedTimerRequest>(&encode(&timer_req).unwrap()).unwrap(), timer_req);
   }
 }
+
+#[cfg(all(feature = "host", not(target_arch = "wasm32")))]
+mod doc_sync {
+  use std::fs;
+  use std::path::Path;
+
+  use cordis_package_wasm::{WasmPluginLoader, WasmWasiPolicy, WasmWasiStdioMode};
+
+  fn normalize_wit_lines(src: &str) -> Vec<&str> {
+    src.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with("//")).collect()
+  }
+
+  fn extract_wit_block(markdown: &str) -> String {
+    let mut lines = markdown.lines();
+    assert!(lines.any(|line| line.trim() == "```wit"), "missing ```wit code block in guide");
+    lines.take_while(|line| line.trim() != "```").collect::<Vec<_>>().join("\n")
+  }
+
+  fn parse_cargo_features(cargo_toml: &str) -> (String, Vec<String>) {
+    let mut in_features = false;
+    let mut default_line = String::new();
+    let mut features = Vec::new();
+    for raw in cargo_toml.lines() {
+      let line = raw.trim();
+      if line.starts_with('[') {
+        in_features = line == "[features]";
+        continue;
+      }
+      if !in_features || line.is_empty() || line.starts_with('#') {
+        continue;
+      }
+      if let Some((key, _)) = line.split_once('=') {
+        let key = key.trim();
+        if key == "default" {
+          default_line = line.to_owned();
+        } else {
+          features.push(key.to_owned());
+        }
+      }
+    }
+    (default_line, features)
+  }
+
+  #[test]
+  fn wasm_docs_stay_synced_with_live_wit_policy_and_features() {
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = crate_dir.join("../..");
+
+    let wit = fs::read_to_string(crate_dir.join("wit/plugin.wit")).expect("read wit/plugin.wit");
+    let cargo_toml = fs::read_to_string(crate_dir.join("Cargo.toml")).expect("read Cargo.toml");
+    let readme = fs::read_to_string(crate_dir.join("README.md")).expect("read crate README.md");
+    let guide = fs::read_to_string(workspace_root.join("docs/guide/advanced/rust-wasm-plugins.md")).expect("read rust-wasm-plugins.md");
+
+    // 1. WIT code block in the guide matches canonical wit/plugin.wit signatures.
+    let guide_wit = extract_wit_block(&guide);
+    assert_eq!(normalize_wit_lines(&guide_wit), normalize_wit_lines(&wit), "WIT code block in docs/guide/advanced/rust-wasm-plugins.md drifted from wit/plugin.wit");
+
+    // 2. WasmPluginLoader defaults to WasmWasiPolicy::bounded_logger(), with new() for dropping stdio.
+    let loader = WasmPluginLoader::with_defaults().expect("create default WasmPluginLoader");
+    let bounded = WasmWasiPolicy::bounded_logger();
+    let drop_stdio = WasmWasiPolicy::new();
+    let active = loader.wasi_policy();
+    assert_eq!(active.stdio_mode, bounded.stdio_mode);
+    assert_eq!(bounded.stdio_mode, WasmWasiStdioMode::BoundedLogger);
+    assert!(active.effective_allow_stdout() && active.effective_allow_stderr());
+    assert!(active.env.is_empty() && active.args.is_empty());
+    assert!(!active.allow_wall_clock && !active.allow_monotonic_clock);
+    assert_eq!(drop_stdio.stdio_mode, WasmWasiStdioMode::Drop);
+    assert!(!drop_stdio.effective_allow_stdout() && !drop_stdio.effective_allow_stderr());
+    assert!(guide.contains("WasmWasiPolicy::bounded_logger()"), "guide must document WasmWasiPolicy::bounded_logger()");
+    assert!(guide.contains("WasmWasiPolicy::new()"), "guide must document WasmWasiPolicy::new()");
+
+    // 3. Crate README matches live WIT package version, interfaces, and Cargo.toml features.
+    let wit_pkg = wit.lines().map(str::trim).find_map(|line| line.strip_prefix("package ").and_then(|rest| rest.strip_suffix(';'))).expect("package header in wit/plugin.wit");
+    assert!(readme.contains(wit_pkg), "README.md must reference live WIT package {wit_pkg}");
+    assert!(readme.contains("`host`") && readme.contains("`guest`"), "README.md must document host and guest interfaces");
+
+    let (default_feature_line, features) = parse_cargo_features(&cargo_toml);
+    assert!(!features.is_empty(), "expected at least one Cargo feature in Cargo.toml");
+    assert!(readme.contains(&default_feature_line), "README.md must document live default feature set `{default_feature_line}`");
+    for feature in &features {
+      assert!(readme.contains(&format!("`{feature}`")), "README.md must document Cargo feature `{feature}`");
+    }
+
+    // 4. Removed / nonexistent symbols must not reappear in docs.
+    for forbidden in ["WasmWasiPolicy::Minimal", "TestHarness", "cordis:plugin@0.1.0", "feature = \"ntex\""] {
+      assert!(!guide.contains(forbidden), "docs/guide/advanced/rust-wasm-plugins.md contains removed token `{forbidden}`");
+      assert!(!readme.contains(forbidden), "crates/cordis-package-wasm/README.md contains removed token `{forbidden}`");
+    }
+  }
+}

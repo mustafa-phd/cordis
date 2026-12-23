@@ -4,10 +4,10 @@ Wasmtime Component Model host runtime for Cordis with versioned WIT interfaces, 
 
 ## Highlights
 
-- Versioned WIT interfaces (`cordis:plugin@0.1.0`) for `lifecycle`, `service`, `events`, and `fs`.
+- Versioned WIT contract (`cordis:plugin@1.0.0`) with minimal `host` and `guest` byte-bus interfaces.
 - Zero-JSON `postcard` binary framing across the host/guest boundary.
 - Per-store `StoreLimits`, fuel metering, epoch interruption tied to `Fiber` disposal, and `WasmPluginLoader` integrating with `ComponentRegistry::replace` for in-process `.wasm` hot reload.
-- Optional `ntex` HTTP bridge (`feature = "ntex"`). On `wasm32`, compiles ABI envelopes and error types cleanly.
+- Host Wasmtime runtime enabled by default via the `host` feature (`default = ["host"]`). On `wasm32` (or with `default-features = false`), compiles `postcard` wire types and error types cleanly without host runtime dependencies.
 
 ## Related
 
