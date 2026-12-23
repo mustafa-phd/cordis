@@ -8,6 +8,7 @@ use cordis_ssr::{Html, render_to_string};
 
 mod escape_and_sanitize;
 mod head_meta_and_codec;
+mod islands;
 #[cfg(not(target_arch = "wasm32"))]
 mod streaming;
 
