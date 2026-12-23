@@ -13,6 +13,7 @@ use crate::manifest::{
     WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmPluginManifest,
     WasmWasiPolicy,
 };
+use cordis_core::lock::{lock, read, write};
 use cordis_core::{Context, CoreError, Disposable, EventKey, EventOptions, Inject, SyncMode};
 use cordis_fs::{
     DirEntry, Fs, MkdirOptions, RemoveOptions, StatOptions, WatchEvent, WatchEventKind,
@@ -29,7 +30,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 use tokio::io::AsyncWrite;
@@ -559,10 +560,7 @@ impl WasmEventRouter {
         if let Some(e) = root.get_named::<Self>(WASM_EVENT_ROUTER_SERVICE) {
             return Ok(e.into_inner());
         }
-        let _g = ROUTER_INIT_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _g = lock(ROUTER_INIT_LOCK.get_or_init(|| Mutex::new(())));
         if let Some(e) = root.get_named::<Self>(WASM_EVENT_ROUTER_SERVICE) {
             return Ok(e.into_inner());
         }
@@ -576,10 +574,7 @@ impl WasmEventRouter {
         Ok(router)
     }
     fn ensure_listener(self: &Arc<Self>, root: &Context) -> Result<(), String> {
-        let mut slot = self
-            .shared_listener
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut slot = lock(&self.shared_listener);
         if slot.is_some() {
             return Ok(());
         }
@@ -605,7 +600,7 @@ impl WasmEventRouter {
     }
     fn dispatch_to_topic(&self, topic: &str, payload: Arc<[u8]>, hops: u8) {
         let (topic_key, dropped) = {
-            let topics = self.topics.read().unwrap_or_else(PoisonError::into_inner);
+            let topics = read(&self.topics);
             let Some((k, bucket)) = topics.get_key_value(topic) else {
                 return;
             };
@@ -647,7 +642,7 @@ impl WasmEventRouter {
     ) -> Result<(), String> {
         self.ensure_listener(root)?;
         let (needs_raw, topic_arc) = {
-            let mut topics = self.topics.write().unwrap_or_else(PoisonError::into_inner);
+            let mut topics = write(&self.topics);
             let topic_arc = match topics.get_key_value(topic) {
                 Some((k, _)) => Arc::clone(k),
                 None => {
@@ -692,7 +687,7 @@ impl WasmEventRouter {
                 )
                 .map_err(|e| e.to_string())?;
             let extra = {
-                let mut topics = self.topics.write().unwrap_or_else(PoisonError::into_inner);
+                let mut topics = write(&self.topics);
                 if let Some(b) = topics.get_mut(topic)
                     && b.raw_listener.is_none()
                 {
@@ -711,7 +706,7 @@ impl WasmEventRouter {
     #[doc(hidden)]
     pub fn unsubscribe(&self, fiber_id: u64, topic: &str) {
         let (raw, shared) = {
-            let mut topics = self.topics.write().unwrap_or_else(PoisonError::into_inner);
+            let mut topics = write(&self.topics);
             let empty = if let Some(b) = topics.get_mut(topic) {
                 if let Some(sub) = b.subscribers.get_mut(&fiber_id) {
                     sub.ref_count = sub.ref_count.saturating_sub(1);
@@ -728,12 +723,7 @@ impl WasmEventRouter {
                 .flatten();
             let shared = topics
                 .is_empty()
-                .then(|| {
-                    self.shared_listener
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .take()
-                })
+                .then(|| lock(&self.shared_listener).take())
                 .flatten();
             (raw, shared)
         };
@@ -746,30 +736,19 @@ impl WasmEventRouter {
     }
     #[doc(hidden)]
     pub fn topic_count(&self) -> usize {
-        self.topics
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .len()
+        read(&self.topics).len()
     }
 }
 impl Drop for WasmEventRouter {
     fn drop(&mut self) {
-        let raw: Vec<_> = self
-            .topics
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
+        let raw: Vec<_> = write(&self.topics)
             .drain()
             .filter_map(|(_, mut b)| b.raw_listener.take())
             .collect();
         for d in raw {
             let _ = d.dispose_sync();
         }
-        if let Some(d) = self
-            .shared_listener
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
+        if let Some(d) = lock(&self.shared_listener).take() {
             let _ = d.dispose_sync();
         }
     }
@@ -1482,7 +1461,7 @@ impl PluginResourceRegistry {
         observer: Option<WasmPluginObserver>,
     ) -> Result<u64, String> {
         if let Some(id) = Self::try_dedup_sub(
-            &mut self.inner.lock().unwrap_or_else(PoisonError::into_inner),
+            &mut lock(&self.inner),
             &topic,
             slot_id,
             self.max_subscriptions,
@@ -1491,7 +1470,7 @@ impl PluginResourceRegistry {
         }
         let router = WasmEventRouter::for_context(root)?;
         router.subscribe(root, self.fiber_id, &topic, event_tx, observer)?;
-        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut g = lock(&self.inner);
         match Self::try_dedup_sub(&mut g, &topic, slot_id, self.max_subscriptions) {
             Ok(Some(id)) => {
                 drop(g);
@@ -1520,7 +1499,7 @@ impl PluginResourceRegistry {
     #[doc(hidden)]
     pub fn unsubscribe(&self, id: u64) -> Result<(), String> {
         let entry = {
-            let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut g = lock(&self.inner);
             let e = g
                 .subs_by_id
                 .remove(&id)
@@ -1571,7 +1550,7 @@ impl PluginResourceRegistry {
         let canon_root = scope.canonical_root_url().await?.clone();
         let key = (url.as_str().to_owned(), event_name.clone());
         if let Some(id) = Self::try_dedup_watch(
-            &mut self.inner.lock().unwrap_or_else(PoisonError::into_inner),
+            &mut lock(&self.inner),
             &key,
             slot_id,
             self.max_subscriptions,
@@ -1601,7 +1580,7 @@ impl PluginResourceRegistry {
                 obs.record_dropped_event(&ev_arc);
             }
         });
-        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut g = lock(&self.inner);
         match Self::try_dedup_watch(&mut g, &key, slot_id, self.max_subscriptions) {
             Ok(Some(id)) => {
                 drop(g);
@@ -1630,7 +1609,7 @@ impl PluginResourceRegistry {
     #[doc(hidden)]
     pub fn unwatch(&self, id: u64) -> Result<(), String> {
         let e = {
-            let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut g = lock(&self.inner);
             let e = g
                 .watches_by_id
                 .remove(&id)
@@ -1647,17 +1626,14 @@ impl PluginResourceRegistry {
     pub fn close(&self) {
         self.service_epoch
             .store(UNCACHED_SERVICE_EPOCH, Ordering::Release);
-        self.inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .closed = true;
+        lock(&self.inner).closed = true;
     }
     #[doc(hidden)]
     pub fn drain_all(&self) {
         self.service_epoch
             .store(UNCACHED_SERVICE_EPOCH, Ordering::Release);
         let (subs, watches, listener) = {
-            let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut g = lock(&self.inner);
             g.closed = true;
             g.subs_by_topic.clear();
             g.watches_by_key.clear();
@@ -1679,19 +1655,11 @@ impl PluginResourceRegistry {
     }
     #[doc(hidden)]
     pub fn subscription_count(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .subs_by_id
-            .len()
+        lock(&self.inner).subs_by_id.len()
     }
     #[doc(hidden)]
     pub fn watch_count(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .watches_by_id
-            .len()
+        lock(&self.inner).watches_by_id.len()
     }
 }
 impl Drop for PluginResourceRegistry {
@@ -2183,7 +2151,7 @@ impl BoundedStdioStream {
         if self.max_buffer_bytes == 0 || self.max_line_bytes == 0 || bytes.is_empty() {
             return;
         }
-        let mut g = self.buffer.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut g = lock(&self.buffer);
         let mut cursor = bytes;
         while !cursor.is_empty() && g.bytes.len() < self.max_buffer_bytes {
             let (seg, nl, rest) = match cursor.iter().position(|&b| b == b'\n') {
@@ -2215,7 +2183,7 @@ impl BoundedStdioStream {
         if !self.is_non_empty() {
             return Vec::new();
         }
-        let mut g = self.buffer.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut g = lock(&self.buffer);
         self.non_empty.store(false, Ordering::Release);
         g.current_line_len = 0;
         std::mem::take(&mut g.bytes)

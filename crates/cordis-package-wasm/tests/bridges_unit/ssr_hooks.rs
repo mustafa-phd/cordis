@@ -568,14 +568,21 @@ async fn collect_head_elements_enforces_pre_decode_wire_cap_and_element_byte_quo
     )
     .unwrap();
 
+    let logger = Arc::new(cordis_logger::LoggerService::new());
+
     let loader = WasmPluginLoader::with_defaults()
         .unwrap()
-        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+        .with_logger(Arc::clone(&logger));
     let compiled = loader
         .compile_bytes_async("plugin-head-cap", wasm_bytes)
         .await
         .unwrap();
-    let obs = WasmPluginObserver::new();
+    let recorded_errors = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let recorded_errors_cb = Arc::clone(&recorded_errors);
+    let obs = WasmPluginObserver::new().with_on_error(move |err| {
+        recorded_errors_cb.lock().unwrap().push(err.to_string());
+    });
     let comp = loader.into_component_with_observer(
         compiled,
         Inject::from_names(["head_cap"]),
@@ -646,6 +653,25 @@ async fn collect_head_elements_enforces_pre_decode_wire_cap_and_element_byte_quo
             name: "k1".to_owned(),
             content: "v1".to_owned(),
         }]
+    );
+
+    assert!(
+        obs.error_count() >= 1,
+        "oversized head hook failure must increment observer.error_count()"
+    );
+    assert!(
+        !recorded_errors.lock().unwrap().is_empty(),
+        "oversized head hook failure must invoke observer on_error"
+    );
+    assert!(
+        logger.buffer_snapshot().iter().any(|record| {
+            record.name.as_ref() == "wasm.ssr"
+                && record
+                    .args
+                    .iter()
+                    .any(|arg| format!("{arg:?}").contains("head hook"))
+        }),
+        "oversized head hook failure must log a wasm.ssr warning"
     );
 
     fiber.dispose().await.unwrap();

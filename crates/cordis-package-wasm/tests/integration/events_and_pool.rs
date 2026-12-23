@@ -2,8 +2,8 @@ use super::common;
 use super::core_and_fs::EchoResponse;
 use cordis_core::{Context, FiberOptions, FiberSnapshot, Inject};
 use cordis_package_wasm::{
-    WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmRpcService, WasmTrustPolicy,
-    decode_postcard, encode_postcard,
+    WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmResourceLimits, WasmRpcService,
+    WasmTrustPolicy, decode_postcard, encode_postcard,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -918,4 +918,115 @@ async fn concurrent_join_all_disposal_runs_all_instances_and_drops_all_stores_on
     // Integrity ledger still recorded wasm.unload and remains verifiable.
     assert_eq!(loader.ledger_len(), ledger_before + 1);
     assert!(loader.verify_ledger().is_ok());
+}
+
+#[tokio::test]
+async fn pooled_event_delivery_reports_task_join_panics_via_observer_and_error_event() {
+    use cordis_core::{ErrorEvent, EventOptions};
+    use cordis_package_wasm::{WasmEvent, WasmPluginManifest};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    let ctx = Context::new();
+    ctx.provide_named(
+        "panicking_rpc",
+        Arc::new(WasmRpcService::new_sync(
+            "panicking_rpc",
+            move |_method, _payload| -> Result<Vec<u8>, String> {
+                panic!("simulated pooled delivery host panic");
+            },
+        )),
+    )
+    .unwrap();
+
+    let reported_context_errors = Arc::new(Mutex::new(Vec::<String>::new()));
+    let reported_context_errors_cb = Arc::clone(&reported_context_errors);
+    let _err_disp = ctx
+        .components()
+        .events()
+        .on::<ErrorEvent, _>(
+            move |report| {
+                reported_context_errors_cb
+                    .lock()
+                    .unwrap()
+                    .push(report.error.to_string());
+                Ok(())
+            },
+            EventOptions::default(),
+        )
+        .unwrap();
+
+    let limits = WasmResourceLimits {
+        max_concurrent_instances: 2,
+        ..WasmResourceLimits::default()
+    };
+    let loader = WasmPluginLoader::new(limits)
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+
+    let manifest = WasmPluginManifest::new("pooled-panic-plugin")
+        .with_inject(["panicking_rpc"])
+        .with_allowed_events(["pool:panic"]);
+    let wasm = common::build_event_pubsub_plugin_wasm("pool:panic", "panicking_rpc");
+    let compiled = loader
+        .compile_bytes_with_manifest(&manifest, &wasm)
+        .unwrap();
+
+    let observer_errors = Arc::new(Mutex::new(Vec::<String>::new()));
+    let observer_errors_cb = Arc::clone(&observer_errors);
+    let observer = WasmPluginObserver::new().with_on_error(move |err| {
+        observer_errors_cb.lock().unwrap().push(err.to_string());
+    });
+
+    let comp = loader
+        .into_component_with_manifest(compiled, &manifest, Some(observer.clone()))
+        .unwrap();
+    let fiber = ctx
+        .components()
+        .use_component_with(
+            comp,
+            Arc::new(WasmPluginConfig::empty()),
+            FiberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+
+    ctx.events()
+        .emit::<WasmEvent>(&cordis_package_wasm::WasmEventEnvelope {
+            event_name: "pool:panic".to_owned(),
+            payload: b"trigger".to_vec(),
+            hops: 0,
+        })
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while observer.error_count() == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert!(
+        observer.error_count() >= 1,
+        "pooled delivery JoinError panic must increment observer.error_count()"
+    );
+    {
+        let obs_msgs = observer_errors.lock().unwrap();
+        assert!(
+            obs_msgs
+                .iter()
+                .any(|m| m.contains("task join error") && m.contains("pooled-panic-plugin")),
+            "expected TaskJoin error in observer on_error, got: {obs_msgs:?}"
+        );
+    }
+    {
+        let ctx_msgs = reported_context_errors.lock().unwrap();
+        assert!(
+            ctx_msgs
+                .iter()
+                .any(|m| m.contains("task join error") && m.contains("pooled-panic-plugin")),
+            "expected TaskJoin error in ErrorEvent, got: {ctx_msgs:?}"
+        );
+    }
+
+    fiber.dispose().await.unwrap();
+    assert!(observer.drop_tracker().all_dropped());
 }

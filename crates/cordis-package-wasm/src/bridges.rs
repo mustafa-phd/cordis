@@ -12,7 +12,7 @@ use crate::signature::{WasmTrustStore, decode_versioned_postcard_envelope, sign_
 use cordis_core::integrity::{
     Blake3Hash, Blake3Hasher, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature,
 };
-use cordis_core::lock::{read, write};
+use cordis_core::lock::{lock, read, write};
 use cordis_core::{AbortSubscription, Context, EffectOutput, Scoped};
 use cordis_http::ssrf::{
     DnsCacheConfig, SsrfDnsCache, SsrfError, is_blocked_hostname, is_blocked_ip,
@@ -877,13 +877,13 @@ pub fn variables_rpc_service(store: VariablesStore) -> WasmRpcService {
 #[cfg(feature = "ntex")]
 pub mod ntex_http {
     use crate::abi::HttpRequestEnvelope;
-    use crate::error::WasmHostError;
+    use crate::error::{WasmHostError, WasmTrapKind};
     use crate::loader::{WasmPluginHandle, WasmPluginHandleSlot};
     use cordis_core::Context;
     use cordis_core::lock::{read, write};
     use cordis_server::wasm::WasmHttpHandler;
     use cordis_server::{
-        HttpRoute, RouteOptions, RoutePath, Server, ServerError, WasmPluginHandler,
+        HttpError, HttpRoute, RouteOptions, RoutePath, Server, ServerError, WasmPluginHandler,
     };
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, RwLock};
@@ -899,6 +899,15 @@ pub mod ntex_http {
     pub fn wasm_plugin_handler(ev: impl Into<String>, h: WasmPluginHandle) -> WasmPluginHandler {
         bytes_handler(ev, WasmPluginHandleSlot::with_handle(h), None, None)
     }
+    fn unwrap_plugin_error(mut err: &WasmHostError) -> &WasmHostError {
+        while let WasmHostError::Plugin { source, .. } = err {
+            err = source;
+        }
+        err
+    }
+    fn plugin_handle_unavailable() -> ServerError {
+        ServerError::Http(HttpError::new(503, Some("wasm plugin handle unavailable")))
+    }
     fn map_err(err: WasmHostError, hook: &SharedHook, nid: &Option<Arc<AtomicU64>>) -> ServerError {
         let id = nid.as_ref().map_or_else(
             || "wasm-http".into(),
@@ -909,7 +918,34 @@ pub mod ntex_http {
         {
             h(&err, &id);
         }
-        ServerError::internal(format!("wasm plugin error (correlation_id: {id})"))
+        if matches!(
+            unwrap_plugin_error(&err),
+            WasmHostError::PayloadTooLarge { .. }
+        ) {
+            return ServerError::Http(HttpError::new(
+                413,
+                Some(format!(
+                    "wasm plugin payload too large (correlation_id: {id})"
+                )),
+            ));
+        }
+        match err.trap_kind() {
+            Some(WasmTrapKind::EpochInterrupted { .. }) => ServerError::Http(HttpError::new(
+                504,
+                Some(format!(
+                    "wasm plugin execution timed out (correlation_id: {id})"
+                )),
+            )),
+            Some(WasmTrapKind::OutOfFuel { .. } | WasmTrapKind::MemoryLimitExceeded { .. }) => {
+                ServerError::Http(HttpError::new(
+                    503,
+                    Some(format!(
+                        "wasm plugin resource limit exceeded (correlation_id: {id})"
+                    )),
+                ))
+            }
+            _ => ServerError::internal(format!("wasm plugin error (correlation_id: {id})")),
+        }
     }
     fn bytes_handler(
         ev: impl Into<String>,
@@ -921,9 +957,7 @@ pub mod ntex_http {
         Arc::new(move |bytes: Vec<u8>| {
             let (slot, ev, hook, nid) = (slot.clone(), Arc::clone(&ev), hook.clone(), nid.clone());
             Box::pin(async move {
-                let h = slot
-                    .get()
-                    .ok_or_else(|| ServerError::internal("wasm plugin handle unavailable"))?;
+                let h = slot.get().ok_or_else(plugin_handle_unavailable)?;
                 let res = match HttpRequestEnvelope::from_postcard(&bytes) {
                     Ok(req) => h
                         .call_http_request(&ev, &req)
@@ -945,9 +979,7 @@ pub mod ntex_http {
         Arc::new(move |req: HttpRequestEnvelope| {
             let (slot, ev, hook, nid) = (slot.clone(), Arc::clone(&ev), hook.clone(), nid.clone());
             Box::pin(async move {
-                let h = slot
-                    .get()
-                    .ok_or_else(|| ServerError::internal("wasm plugin handle unavailable"))?;
+                let h = slot.get().ok_or_else(plugin_handle_unavailable)?;
                 h.call_http_request(&ev, &req)
                     .await
                     .map_err(|e| map_err(e, &hook, &nid))
@@ -1676,7 +1708,7 @@ fn map_timer_info(name: String, timer_id: u64, i: HostNamedTimerInfo) -> NamedTi
 }
 impl TimerRegistryState {
     fn lock(&self) -> std::sync::MutexGuard<'_, TimerRegistryInner> {
-        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+        lock(&self.inner)
     }
     fn check(&self, g: &TimerRegistryInner, c: &WasmRpcCallerContext) -> Result<(), String> {
         if g.by_id.len() >= self.max_global {
@@ -2912,7 +2944,7 @@ impl KvSnapshotEnvelope {
         Self::sign_inner(sk, scope, payload, true)
     }
     pub fn to_postcard(&self) -> Result<Vec<u8>, String> {
-        postcard::to_allocvec(self)
+        cordis_core::codec::encode_postcard(self)
             .map_err(|e| format!("failed to encode kv snapshot envelope: {e}"))
     }
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, String> {
@@ -3003,17 +3035,10 @@ pub fn decode_bounded_snapshot(
         ));
     }
     let raw: BTreeMap<String, BTreeMap<String, KvSnapshotEntry>> = if is_v2 {
-        let (m, t) = postcard::take_from_bytes(payload).map_err(|e| e.to_string())?;
-        if !t.is_empty() {
-            return Err(postcard::Error::DeserializeBadEncoding.to_string());
-        }
-        m
+        cordis_core::codec::decode_postcard(payload).map_err(|e| e.to_string())?
     } else {
-        let (m, t): (BTreeMap<String, BTreeMap<String, Vec<u8>>>, _) =
-            postcard::take_from_bytes(payload).map_err(|e| e.to_string())?;
-        if !t.is_empty() {
-            return Err(postcard::Error::DeserializeBadEncoding.to_string());
-        }
+        let m: BTreeMap<String, BTreeMap<String, Vec<u8>>> =
+            cordis_core::codec::decode_postcard(payload).map_err(|e| e.to_string())?;
         m.into_iter()
             .map(|(s, es)| {
                 (
@@ -3093,6 +3118,7 @@ pub fn decode_bounded_snapshot(
 #[cfg(feature = "ssr-bridge")]
 mod ssr {
     use super::*;
+    use crate::error::{WasmErrorContext, WasmLifecycleStage};
     use crate::limits::DEFAULT_MAX_GLOBAL_HEAD_HOOKS;
     use crate::loader::WasmPluginHandleSlot;
     pub const DEFAULT_MAX_HEAD_ELEMENTS_PER_HOOK: usize = 64;
@@ -3604,14 +3630,19 @@ mod ssr {
             }
             let (mb, me) = (self.max_head_bytes_per_hook, self.max_head_elems_per_hook);
             let mut stream = futures_util::stream::iter((0..snap.len()).map(|i| {
-                let (h, s) = &snap[i];
+                let (hook, s) = &snap[i];
                 async move {
-                    let mut d = s
-                        .as_ref()
-                        .and_then(WasmPluginHandleSlot::get)?
-                        .call_ssr_head_bounded(&h.event_name, &page.path, &page.title, mb)
+                    let handle = s.as_ref().and_then(WasmPluginHandleSlot::get)?;
+                    let mut d = match handle
+                        .call_ssr_head_bounded(&hook.event_name, &page.path, &page.title, mb)
                         .await
-                        .ok()?;
+                    {
+                        Ok(d) => d,
+                        Err(err) => {
+                            handle.report_ssr_error("head hook", &hook.event_name, &err);
+                            return None;
+                        }
+                    };
                     d.truncate(me);
                     Some(d)
                 }
@@ -3821,8 +3852,33 @@ mod ssr {
                 };
                 let (ev, hs) = (Arc::clone(event_name), handle_slot.clone());
                 Some(async move {
-                    let h = hs.as_ref().and_then(WasmPluginHandleSlot::get)?;
-                    sanitize_guest_output(&h.call_ssr_slot(&ev, slot, props).await.ok()?, max).ok()
+                    let handle = hs.as_ref().and_then(WasmPluginHandleSlot::get)?;
+                    let raw = match handle.call_ssr_slot(&ev, slot, props).await {
+                        Ok(raw) => raw,
+                        Err(err) => {
+                            handle.report_ssr_error("slot", slot, &err);
+                            return None;
+                        }
+                    };
+                    match sanitize_guest_output(&raw, max) {
+                        Ok(sanitized) => Some(sanitized),
+                        Err(msg) => {
+                            let err = if raw.len() > max {
+                                WasmHostError::PayloadTooLarge {
+                                    actual_bytes: raw.len(),
+                                    max_bytes: max,
+                                }
+                            } else {
+                                WasmHostError::GuestError(msg)
+                            }
+                            .with_context(
+                                WasmErrorContext::new(handle.name(), WasmLifecycleStage::Event)
+                                    .with_event(ev.as_ref()),
+                            );
+                            handle.report_ssr_error("slot", slot, &err);
+                            None
+                        }
+                    }
                 })
             }))
             .buffered(MAX_CONCURRENT);

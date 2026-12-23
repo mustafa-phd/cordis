@@ -55,23 +55,83 @@ async fn a1_strict_manifest_compile_enforces_in_memory_and_bound_sidecar_trust()
         .with_trust_store(trust_store);
     assert_eq!(loader.trust_policy(), WasmTrustPolicy::Strict);
 
+    let default_manifest = WasmPluginManifest::new("plugin");
+    assert!(!default_manifest.has_policy_overrides());
     let unsigned_manifest = WasmPluginManifest::new("plugin").with_allowed_events(["evt:a"]);
+    assert!(unsigned_manifest.has_policy_overrides());
+
+    // Verify all 11 policy-override fields trigger `has_policy_overrides()`.
+    assert!(
+        WasmPluginManifest::new("p")
+            .with_inject(["svc"])
+            .has_policy_overrides()
+    );
+    assert!(
+        WasmPluginManifest::new("p")
+            .with_allowed_events(["evt"])
+            .has_policy_overrides()
+    );
+    assert!(
+        WasmPluginManifest::new("p")
+            .with_allowed_outbound_hosts(["example.com"])
+            .has_policy_overrides()
+    );
+    assert!(
+        WasmPluginManifest::new("p")
+            .with_allowed_env(["API_KEY"])
+            .has_policy_overrides()
+    );
+    assert!(
+        WasmPluginManifest::new("p")
+            .with_allowed_kv_stores(["store"])
+            .has_policy_overrides()
+    );
+    assert!(
+        WasmPluginManifest::new("p")
+            .with_allowed_variables(["var"])
+            .has_policy_overrides()
+    );
+    assert!(
+        WasmPluginManifest::new("p")
+            .with_fs_root("/data")
+            .has_policy_overrides()
+    );
+    assert!(
+        WasmPluginManifest::new("p")
+            .with_profile(cordis_package_wasm::WasmResourceProfile::Standard)
+            .has_policy_overrides()
+    );
+    assert!(
+        WasmPluginManifest::new("p")
+            .with_limits(cordis_package_wasm::WasmManifestLimits::default())
+            .has_policy_overrides()
+    );
+    assert!(
+        WasmPluginManifest::new("p")
+            .with_wasi(WasmWasiPolicy::default())
+            .has_policy_overrides()
+    );
+    assert!(
+        WasmPluginManifest::new("p")
+            .with_config_schema(cordis_package_wasm::WasmConfigSchema::new())
+            .has_policy_overrides()
+    );
 
     // In-memory manifest compilation has no sidecar path and MUST reject unsigned manifests.
     assert!(matches!(
-        loader.compile_bytes_with_manifest(&unsigned_manifest, &wasm_bytes),
+        loader.compile_bytes_with_manifest(&default_manifest, &wasm_bytes),
         Err(WasmHostError::UnsignedPluginRejected { .. })
     ));
     assert!(matches!(
         loader
-            .compile_bytes_with_manifest_async(&unsigned_manifest, wasm_bytes.clone())
+            .compile_bytes_with_manifest_async(&default_manifest, wasm_bytes.clone())
             .await,
         Err(WasmHostError::UnsignedPluginRejected { .. })
     ));
 
-    // File-based manifest compilation verifies the detached `.wasm.sig` sidecar.
+    // File-based default manifest compilation looks up detached `.wasm.sig` sidecar.
     assert!(matches!(
-        loader.compile_file_with_manifest(&wasm_path, &unsigned_manifest),
+        loader.compile_file_with_manifest(&wasm_path, &default_manifest),
         Err(WasmHostError::MissingSignature { .. })
     ));
 
@@ -81,18 +141,38 @@ async fn a1_strict_manifest_compile_enforces_in_memory_and_bound_sidecar_trust()
     std::fs::write(&sig_path, detached.to_postcard().unwrap()).unwrap();
 
     let sidecar_sync = loader
-        .compile_file_with_manifest(&wasm_path, &unsigned_manifest)
-        .expect("bound detached sidecar must succeed sync");
+        .compile_file_with_manifest(&wasm_path, &default_manifest)
+        .expect("default manifest with bound detached sidecar must succeed sync");
     assert_eq!(sidecar_sync.digest(), digest);
     assert_eq!(sidecar_sync.signer_key_id(), Some(expected_key_id));
 
     let sidecar_async = loader
-        .compile_file_with_manifest_if_changed_async(&wasm_path, &unsigned_manifest, None)
+        .compile_file_with_manifest_if_changed_async(&wasm_path, &default_manifest, None)
         .await
-        .expect("bound detached sidecar must succeed async")
+        .expect("default manifest with bound detached sidecar must succeed async")
         .expect("forced compile must return Some");
     assert_eq!(sidecar_async.digest(), digest);
     assert_eq!(sidecar_async.signer_key_id(), Some(expected_key_id));
+
+    // Unsigned manifest with policy overrides MUST reject under Strict even when `.wasm.sig` exists.
+    let err_sync = loader
+        .compile_file_with_manifest(&wasm_path, &unsigned_manifest)
+        .err()
+        .expect("unsigned manifest with policy overrides must reject sync");
+    assert!(matches!(
+        err_sync,
+        WasmHostError::UnsignedPluginRejected { .. }
+    ));
+    assert!(
+        err_sync.to_string().contains("manifest signature"),
+        "expected manifest signature guidance in error: {err_sync}"
+    );
+    assert!(matches!(
+        loader
+            .compile_file_with_manifest_if_changed_async(&wasm_path, &unsigned_manifest, None)
+            .await,
+        Err(WasmHostError::UnsignedPluginRejected { .. })
+    ));
 
     // Manifest-bound ML-DSA-65 signature succeeds across all entrypoints without a sidecar.
     std::fs::remove_file(&sig_path).unwrap();

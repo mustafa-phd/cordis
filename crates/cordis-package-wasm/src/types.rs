@@ -434,7 +434,7 @@ pub mod error {
                 ),
                 Self::UnsignedPluginRejected { plugin_name } => write!(
                     f,
-                    "unsigned WASM plugin \"{plugin_name}\" rejected under strict trust policy (sign with `cordis sign-wasm` or pass `--allow-unsigned-wasm` for development)"
+                    "unsigned WASM plugin \"{plugin_name}\" rejected under strict trust policy (sign with `cordis sign-wasm` for default manifests, embed a manifest signature when manifest policy overrides are set, or pass `--allow-unsigned-wasm` for development)"
                 ),
                 Self::TaskJoin(m) => write!(f, "wasm host task join error: {m}"),
                 Self::Core(e) => write!(f, "cordis core error: {e}"),

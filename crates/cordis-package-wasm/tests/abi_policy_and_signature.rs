@@ -580,6 +580,110 @@ fn manifest_signature_v2_binds_config_schema_rejects_strip_and_supports_v1_fallb
         verify_manifest_ml_dsa_65_signature(wasm, &tampered_extra, &sig, Some(&store)).is_err()
     );
 
+    // 2b. Tampering `secret` or `default` on config_schema fields invalidates verification,
+    //     and reordered object keys / normalized floats in `default` produce identical digests.
+    let mut tampered_secret = manifest_a.clone();
+    tampered_secret
+        .config_schema
+        .as_mut()
+        .unwrap()
+        .fields
+        .get_mut("alpha")
+        .unwrap()
+        .secret = true;
+    assert!(
+        verify_manifest_ml_dsa_65_signature(wasm, &tampered_secret, &sig, Some(&store)).is_err(),
+        "flipping secret on a signed config_schema field must fail verification"
+    );
+
+    let mut tampered_injected_default = manifest_a.clone();
+    tampered_injected_default
+        .config_schema
+        .as_mut()
+        .unwrap()
+        .fields
+        .get_mut("alpha")
+        .unwrap()
+        .default = Some(cordis_spec::ConfigValue::String("bypass".to_owned()));
+    assert!(
+        verify_manifest_ml_dsa_65_signature(wasm, &tampered_injected_default, &sig, Some(&store))
+            .is_err(),
+        "injecting a default onto a required signed config_schema field must fail verification"
+    );
+
+    let obj_default_1 = cordis_spec::ConfigValue::object(vec![
+        ("b".to_owned(), cordis_spec::ConfigValue::Float(-0.0)),
+        (
+            "a".to_owned(),
+            cordis_spec::ConfigValue::Array(vec![
+                cordis_spec::ConfigValue::Int(1),
+                cordis_spec::ConfigValue::Bool(true),
+            ]),
+        ),
+    ]);
+    let obj_default_2 = cordis_spec::ConfigValue::object(vec![
+        (
+            "a".to_owned(),
+            cordis_spec::ConfigValue::Array(vec![
+                cordis_spec::ConfigValue::Int(1),
+                cordis_spec::ConfigValue::Bool(true),
+            ]),
+        ),
+        ("b".to_owned(), cordis_spec::ConfigValue::Float(0.0)),
+    ]);
+    let mut schema_nested_1 = WasmConfigSchema::new();
+    schema_nested_1.fields.insert(
+        "nested".to_owned(),
+        cordis_package_wasm::WasmConfigFieldSchema::required(WasmConfigFieldType::Object)
+            .with_secret(true)
+            .with_default(obj_default_1),
+    );
+    let mut schema_nested_2 = WasmConfigSchema::new();
+    schema_nested_2.fields.insert(
+        "nested".to_owned(),
+        cordis_package_wasm::WasmConfigFieldSchema::required(WasmConfigFieldType::Object)
+            .with_secret(true)
+            .with_default(obj_default_2),
+    );
+    let manifest_nested_1 =
+        WasmPluginManifest::new("nested-default").with_config_schema(schema_nested_1);
+    let manifest_nested_2 =
+        WasmPluginManifest::new("nested-default").with_config_schema(schema_nested_2);
+    assert_eq!(
+        manifest_signing_payload(&key_id, &digest, &manifest_nested_1),
+        manifest_signing_payload(&key_id, &digest, &manifest_nested_2),
+        "reordered object keys and -0.0/0.0 defaults must hash identically"
+    );
+    let nested_sig =
+        sign_manifest_ml_dsa_65_signature_deterministic(kp.secret_key(), wasm, &manifest_nested_1)
+            .unwrap();
+    verify_manifest_ml_dsa_65_signature(wasm, &manifest_nested_2, &nested_sig, Some(&store))
+        .expect("reordered object keys in default must verify");
+
+    let mut tampered_nested = manifest_nested_1.clone();
+    tampered_nested
+        .config_schema
+        .as_mut()
+        .unwrap()
+        .fields
+        .get_mut("nested")
+        .unwrap()
+        .default = Some(cordis_spec::ConfigValue::object(vec![
+        ("b".to_owned(), cordis_spec::ConfigValue::Float(0.0)),
+        (
+            "a".to_owned(),
+            cordis_spec::ConfigValue::Array(vec![
+                cordis_spec::ConfigValue::Int(2),
+                cordis_spec::ConfigValue::Bool(true),
+            ]),
+        ),
+    ]));
+    assert!(
+        verify_manifest_ml_dsa_65_signature(wasm, &tampered_nested, &nested_sig, Some(&store))
+            .is_err(),
+        "mutating nested default value must fail verification"
+    );
+
     // 3. Stripping config_schema from a v2-signed manifest fails BOTH v2 and v1 verification.
     let mut stripped = manifest_a.clone();
     stripped.config_schema = None;
