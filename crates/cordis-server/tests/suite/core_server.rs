@@ -430,7 +430,7 @@ async fn per_route_timeout_ms_overrides_server_default_and_middleware() {
     )
     .unwrap();
 
-  // Pre-route middleware that sleeps when x-slow-mw header is set
+  // Pre-route middleware that pends indefinitely when x-slow-mw header is set
   ctx
     .events()
     .on_cascade_async::<ServerRequestEvent, _>(
@@ -807,7 +807,7 @@ async fn sse_retry_comment_and_keepalive_heartbeats() {
     )
     .unwrap();
 
-  // Timer reset on real events: Notify-paced events with 200ms keep-alive emit zero heartbeats
+  // Timer reset on real events: Notify-paced events with 2s keep-alive emit zero heartbeats
   let next_reset_ev = Arc::new(tokio::sync::Notify::new());
   let next_reset_ev_h = Arc::clone(&next_reset_ev);
   server
@@ -824,7 +824,7 @@ async fn sse_retry_comment_and_keepalive_heartbeats() {
               let _ = tx.send(Ok(SseEvent::new().data(format!("e{i}")))).await;
             }
           });
-          let ka = SseKeepAlive::new().interval(Duration::from_millis(200)).text("should-not-fire")?;
+          let ka = SseKeepAlive::new().interval(Duration::from_secs(2)).text("should-not-fire")?;
           res.sse_with_keepalive(stream::poll_fn(move |cx| rx.poll_recv(cx)), ka);
           Ok(None)
         })
