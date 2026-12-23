@@ -208,8 +208,19 @@ fn shared_html_scanning_helpers_handle_tags_attrs_comments_and_raw_close() {
   assert_eq!(scan_close_tag("</script foo=\"bar\">rest", "script"), Some(19));
   assert_eq!(scan_close_tag("</script/>rest", "script"), Some(10));
   assert_eq!(scan_close_tag("</style/x>rest", "style"), Some(10));
+  assert_eq!(scan_close_tag("</script a=\"><script>\">rest", "script"), Some(23));
+  assert_eq!(scan_close_tag("</script a='><script>'>rest", "script"), Some(23));
+  assert_eq!(scan_close_tag("</style/a=\"x>y\">rest", "style"), Some(16));
+  assert_eq!(scan_close_tag("</script a=\">unclosed", "script"), None);
+  assert_eq!(scan_close_tag("</style a='>unclosed", "style"), None);
 
   assert_eq!(find_raw_tag_close("body { color: red; } </style >after", "style"), Some((21, 30)));
+  assert_eq!(find_raw_tag_close("x</style a=\">\">tail", "style"), Some((1, 15)));
+  assert_eq!(find_raw_tag_close("x</style a='>'>tail", "style"), Some((1, 15)));
+  assert_eq!(find_raw_tag_close("x</style a=\">unclosed", "style"), None);
+  assert_eq!(find_raw_tag_close("x</script a=\"><script>\">tail", "script"), Some((1, 24)));
+  assert_eq!(find_raw_tag_close("x</script a='><script>'>tail", "script"), Some((1, 24)));
+  assert_eq!(find_raw_tag_close("x</script a=\">unclosed", "script"), None);
   assert_eq!(find_raw_tag_close("body { content: '</div'; }", "style"), None);
   assert_eq!(find_raw_tag_close("x</textarea a=b>tail", "textarea"), Some((1, 16)));
   assert_eq!(find_raw_tag_close("a </ style> b </style>after", "style"), Some((14, 22)));
@@ -337,8 +348,38 @@ fn escape_template_blocks_html5_parser_differentials_and_foreign_breakouts() {
     "<math><mtext><div></span><![CDATA[></template>]]></div></mtext></math>", "<math><annotation-xml encoding=\"text/html\"><p></div><![CDATA[></template>]]></p></annotation-xml></math>",
     // Lowercase/mixed-case CDATA in foreign content
     "<svg><![cdata[></template><script>alert(1)</script>]]></svg>", "<svg><![CData[></template>]]></svg>", "<math><![cdata[></template>]]></math>",
+    // Foreign integration point unwinding across implicit-closed / stale HtmlInForeign frames
+    "<svg><foreignObject><p><hr></foreignObject><style></template><img src=x onerror=alert(1)></style>",
+    "<svg><foreignObject><p><div></div></foreignObject><style></template><img src=x onerror=alert(1)></style>", "<svg><foreignObject><div></foreignObject><g><![CDATA[></template>]]></g></svg>",
+    // Quoted attributes in closing tags and non-alpha closing sequences
+    "</div a=\"<script>\"></template><img src=x onerror=alert(1)></script>", "</div a='<script>'></template><img src=x onerror=alert(1)></script>",
+    "<script></script a=\"><script>\"></template><img src=x onerror=alert(1)></script>", "<script></script a='><script>'></template><img src=x onerror=alert(1)></script>",
+    "<style></style a=\"><style>\"></template><img src=x onerror=alert(1)></style>", "</template a=\"</template>\">", "</div a=\"</template>", "</></template><img src=x onerror=alert(1)>",
+    "</ <script>></template><img src=x onerror=alert(1)></script>", "</ unclosed </template",
   ] {
     assert_template_escaped(payload);
+  }
+
+  // Balanced <template> with quoted closing-tag attributes and nested <template> barrier inside <foreignObject>
+  for (input, expected) in [
+    ("<template></template a=\"<script>\"></template><img src=x onerror=alert(1)></script>", "<template></template a=\"<script>\">&lt;/template><img src=x onerror=alert(1)></script>"),
+    ("<template></template a=\"unclosed</template>", "<template>&lt;/template a=\"unclosed&lt;/template>"),
+    ("</template a=\"</template>\">", "&lt;/template a=\"&lt;/template>\">"),
+    ("<svg><foreignObject><template></foreignObject></template></svg></template>", "<svg><foreignObject><template></foreignObject></template></svg>&lt;/template>"),
+  ] {
+    assert_eq!(escape_template(input).as_ref(), expected, "unexpected output for {input:?}");
+  }
+
+  // 65+ nested HTML elements inside foreign integration points must fail closed
+  let open_65 = "<div>".repeat(65);
+  let close_65 = "</div>".repeat(65);
+  for payload in [
+    format!("<svg><foreignObject>{open_65}{close_65}</foreignObject><style></template><img src=x onerror=alert(1)></style>"),
+    format!("<svg><foreignObject>{open_65}</foreignObject><style></template><img src=x onerror=alert(1)></style>"),
+    format!("<math><annotation-xml encoding=\"text/html\">{open_65}{close_65}</annotation-xml><style></template><img src=x onerror=alert(1)></style>"),
+    format!("<math><annotation-xml encoding=\"text/html\">{open_65}</annotation-xml><style></template><img src=x onerror=alert(1)></style>"),
+  ] {
+    assert_template_escaped(&payload);
   }
 
   // Whitespace after `</` is bogus comment, not closing tag
@@ -387,11 +428,17 @@ fn escape_template_stays_linear_on_adversarial_unclosed_constructs() {
   let unclosed_noscript_with_close = format!("{unclosed_noscript}</template");
   let unclosed_noscript_gt_with_close = format!("{unclosed_noscript}></template>");
   let unclosed_template_prefixes = "</template ".repeat(10_000);
+  let unclosed_template_prefixes_gt = format!("{unclosed_template_prefixes}>");
+  let unclosed_close_quotes = "</div a=\"".repeat(12_000);
+  let unclosed_script_quotes = format!("<script>{}", "</script a=\"".repeat(9_000));
 
   #[cfg(not(target_arch = "wasm32"))]
   let start = std::time::Instant::now();
 
-  for clean in [&unclosed_divs, &unclosed_svgs, &unclosed_quotes, &unclosed_comments, &bang_comments, &unclosed_bogus, &unclosed_cdata, &unclosed_script, &unclosed_noscript] {
+  for clean in [
+    &unclosed_divs, &unclosed_svgs, &unclosed_quotes, &unclosed_comments, &bang_comments, &unclosed_bogus, &unclosed_cdata, &unclosed_script, &unclosed_noscript, &unclosed_close_quotes,
+    &unclosed_script_quotes,
+  ] {
     assert!(clean.len() >= 96 * 1024);
     assert_template_borrowed(clean);
   }
@@ -414,6 +461,8 @@ fn escape_template_stays_linear_on_adversarial_unclosed_constructs() {
 
   let escaped_prefixes = assert_template_escaped(&unclosed_template_prefixes);
   assert_eq!(escaped_prefixes, "&lt;/template ".repeat(10_000));
+  let escaped_prefixes_gt = assert_template_escaped(&unclosed_template_prefixes_gt);
+  assert_eq!(escaped_prefixes_gt, format!("{}>", "&lt;/template ".repeat(10_000)));
 
   #[cfg(not(target_arch = "wasm32"))]
   assert!(start.elapsed() < std::time::Duration::from_secs(2), "adversarial 96KB+ template escaping took {:?} (expected linear time)", start.elapsed());
@@ -679,6 +728,14 @@ async fn suspense_template_resumes_split_comments_raw_text_scripts_and_fails_clo
     (vec!["<!-", "- foo ><template>--></template>"], "<!-- foo ><template>-->&lt;/template>"),
     (vec!["<svg><![CDATA[foo]", "]></template>]]>"], "<svg><![CDATA[foo]]>&lt;/template>]]>"),
     (vec!["<script><!-- <script></script", "></template></script>"], "<script><!-- <script></script>&lt;/template></script>"),
+    // Quoted closing-tag attributes and foreign-scope unwinding across streaming chunks
+    (vec!["</div a=\"<script>\">", "</template><img src=x onerror=alert(1)></script>"], "</div a=\"<script>\">&lt;/template><img src=x onerror=alert(1)></script>"),
+    (vec!["<script></script a=\"><script>\">", "</template><img src=x onerror=alert(1)></script>"], "<script></script a=\"><script>\">&lt;/template><img src=x onerror=alert(1)></script>"),
+    (vec!["<template></template a=\"<script>\">", "</template><img src=x onerror=alert(1)></script>"], "<template></template a=\"<script>\">&lt;/template><img src=x onerror=alert(1)></script>"),
+    (
+      vec!["<svg><foreignObject><p><hr>", "</foreignObject><style></template><img src=x onerror=alert(1)></style>"],
+      "<svg><foreignObject><p><hr></foreignObject><style>&lt;/template><img src=x onerror=alert(1)></style>",
+    ),
   ] {
     let nodes = fragment(chunks.iter().copied().map(raw));
     let chunk = super::collect_slot(nodes).await;
