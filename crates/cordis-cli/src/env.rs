@@ -885,8 +885,6 @@ pub mod io {
   use std::io::{self, ErrorKind, Read};
   use std::path::Path;
 
-  /// Maximum size for `.env` files (1 MiB).
-  pub const MAX_ENV_FILE_BYTES: usize = 1024 * 1024;
   /// Maximum size for YAML config files, overlays, and `Cargo.toml` manifests (4 MiB).
   pub const MAX_CONFIG_FILE_BYTES: usize = 4 * 1024 * 1024;
   /// Maximum size for WASM plugin manifests (1 MiB).
@@ -937,7 +935,7 @@ pub mod io {
   }
 
   /// Asynchronously reads at most `max_bytes` from a regular file at `path`.
-  #[cfg(any(feature = "runtime", feature = "hmr"))]
+  #[cfg(feature = "runtime")]
   pub async fn read_bounded_bytes_async(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
     use tokio::io::AsyncReadExt;
 
@@ -951,7 +949,7 @@ pub mod io {
   }
 
   /// Asynchronously reads a UTF-8 regular file of at most `max_bytes` at `path`.
-  #[cfg(any(feature = "runtime", feature = "hmr"))]
+  #[cfg(feature = "runtime")]
   pub async fn read_bounded_string_async(path: &Path, max_bytes: usize) -> io::Result<String> {
     let buf = read_bounded_bytes_async(path, max_bytes).await?;
     String::from_utf8(buf).map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("{}: {e}", path.display())))

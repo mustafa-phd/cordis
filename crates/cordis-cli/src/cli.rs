@@ -69,7 +69,6 @@ str_enum! {
     }
     err: "unsupported shell"
 }
-pub const SUPPORTED_SHELLS: &[&str] = &["bash", "zsh", "fish", "powershell"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OptKind {

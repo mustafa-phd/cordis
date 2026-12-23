@@ -423,8 +423,8 @@ pub mod builtin_registry {
         }
       }),
     )?;
-    let (er, ek) = (Arc::clone(&live_env), Arc::clone(&live_env));
-    let env_svc = wasm_bridges::env_rpc_service_with_keys(allow, move |k| read(&er).get(k).cloned(), move || read(&ek).keys().cloned().collect());
+    let er = Arc::clone(&live_env);
+    let env_svc = wasm_bridges::env_rpc_service_with_keys(allow, move |k| read(&er).get(k).cloned());
     pn(ctx, wasm::SERVICE_ENV, env_svc)?;
     pn(ctx, wasm::SERVICE_KV, wasm_bridges::kv_rpc_service(kv.clone()))?;
     pn(ctx, wasm::SERVICE_VARIABLES, wasm_bridges::variables_rpc_service(variables.clone()))?;
@@ -965,10 +965,6 @@ mod runtime {
       }
       unified
     }
-    pub fn collect_unified_ledger(&self) -> IntegrityLedger {
-      let tpl = self.snapshot_template_ledger();
-      self.build_unified_ledger(tpl)
-    }
     pub async fn boot(config: &WorkerConfig, logger: &Logger) -> Result<Self, StartupError> {
       Self::boot_with_env(config, logger, Some(&std::env::vars().collect())).await
     }
@@ -1060,7 +1056,7 @@ mod runtime {
         cli_overrides: config.config_overrides.clone(),
         ..Default::default()
       };
-      let include = Include::start_with_wasm_loader(ctx.clone(), fs.clone(), icfg, components, loader.clone(), None).await.map_err(StartupError::boot)?;
+      let include = Include::start_with_wasm_loader(ctx.clone(), fs.clone(), icfg, components, loader.clone()).await.map_err(StartupError::boot)?;
       include.settle().await.map_err(StartupError::boot)?;
       let (watched_env_paths, env_watches, env_watch_task) = if config.watch {
         let (confined_paths, by_dir) = collect_confined_env_watch_targets(cfg_dir, &config.env, &penv, logger);
