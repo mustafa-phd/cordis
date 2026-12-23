@@ -39,10 +39,24 @@ pub struct VmBudget {
   fuel_remaining: u64,
   loop_iterations: usize,
   pub(crate) allocations: usize,
+  depth: usize,
 }
 impl VmBudget {
   pub const fn new(limits: VmLimits) -> Self {
-    Self { limits, fuel_remaining: limits.max_fuel, loop_iterations: 0, allocations: 0 }
+    Self { limits, fuel_remaining: limits.max_fuel, loop_iterations: 0, allocations: 0, depth: 0 }
+  }
+  pub(crate) const fn remaining_alloc(&self) -> usize {
+    self.limits.max_allocations.saturating_sub(self.allocations)
+  }
+  pub fn enter_depth(&mut self, sp: SourceSpan) -> Result<(), TemplateError> {
+    if self.depth >= self.limits.max_depth {
+      return Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit: self.limits.max_depth }, sp));
+    }
+    self.depth += 1;
+    Ok(())
+  }
+  pub fn exit_depth(&mut self) {
+    self.depth = self.depth.saturating_sub(1);
   }
   pub fn consume_fuel(&mut self, sp: SourceSpan) -> Result<(), TemplateError> {
     self.fuel_remaining = self.fuel_remaining.checked_sub(1).ok_or_else(|| TemplateError::vm(VmErrorKind::FuelExhausted { limit: self.limits.max_fuel }, sp))?;
@@ -101,18 +115,45 @@ pub fn compile_expression(src: &str, base: SourceSpan, limits: &VmLimits) -> Res
   (p.i >= p.s.len()).then_some(expr).ok_or_else(|| TemplateError::parse(format!("unexpected trailing token `{}`", &p.s[p.i..]), p.span()))
 }
 
+fn strip_inline_comment(line: &str) -> &str {
+  let bytes = line.as_bytes();
+  let (mut i, mut quote, mut esc) = (0usize, None::<u8>, false);
+  while i < bytes.len() {
+    let b = bytes[i];
+    match quote {
+      Some(_) if esc => esc = false,
+      Some(_) if b == b'\\' => esc = true,
+      Some(q) if b == q => quote = None,
+      Some(_) => {}
+      None => match b {
+        b'"' | b'\'' => quote = Some(b),
+        b'/' if bytes.get(i + 1) == Some(&b'/') => return &line[..i],
+        _ => {}
+      },
+    }
+    i += 1;
+  }
+  line
+}
+
 pub fn compile_frontmatter(src: &str, limits: &VmLimits) -> Result<Frontmatter, TemplateError> {
-  let (mut fm, mut off) = (Frontmatter::default(), 0usize);
+  compile_frontmatter_with_base(src, SourceSpan::new(1, 1, 0), limits)
+}
+
+pub(crate) fn compile_frontmatter_with_base(src: &str, base: SourceSpan, limits: &VmLimits) -> Result<Frontmatter, TemplateError> {
+  let (mut fm, mut off, mut line_num) = (Frontmatter::default(), base.offset, base.line);
   for line in src.split_inclusive('\n') {
-    let (trimmed, sp) = (line.trim(), SourceSpan::from_offset(src, off));
+    let sp = SourceSpan::new(line_num, 1, off);
     off += line.len();
-    if trimmed.is_empty() || trimmed.starts_with("//") {
+    line_num += 1;
+    let trimmed = strip_inline_comment(line).trim();
+    if trimmed.is_empty() {
       continue;
     }
     let mut p = ExprParser { s: trimmed.strip_suffix(';').unwrap_or(trimmed).trim(), i: 0, base: sp, depth: 0, max_depth: limits.max_depth };
-    if p.eat("import ") {
+    if p.eat_kw("import") {
       p.ws();
-      let name = p.take_ident().filter(|_| p.eat("from")).ok_or_else(|| TemplateError::parse("expected `import Name from \"./path\"`", sp))?.to_owned();
+      let name = p.take_ident().filter(|_| p.eat_kw("from")).ok_or_else(|| TemplateError::parse("expected `import Name from \"./path\"`", sp))?.to_owned();
       p.ws();
       let path = p.parse_string()?;
       p.ws();
@@ -120,7 +161,7 @@ pub fn compile_frontmatter(src: &str, limits: &VmLimits) -> Result<Frontmatter, 
         return Err(TemplateError::parse("unexpected trailing token in import", p.span()));
       }
       fm.imports.push(TemplateImport { name, path, span: sp });
-    } else if p.eat("const ") || p.eat("let ") {
+    } else if p.eat_kw("const") || p.eat_kw("let") {
       p.ws();
       let name = p.take_ident().filter(|_| p.eat("=")).ok_or_else(|| TemplateError::parse("expected `const name = expr`", sp))?.to_owned();
       fm.bindings.push((name, compile_expression(&p.s[p.i..], sp, limits)?, sp));
@@ -149,6 +190,18 @@ impl<'a> ExprParser<'a> {
     self.ws();
     self.s[self.i..].starts_with(pat).then(|| self.i += pat.len()).is_some()
   }
+  fn eat_kw(&mut self, kw: &str) -> bool {
+    self.ws();
+    let rest = &self.s[self.i..];
+    if let Some(after) = rest.strip_prefix(kw)
+      && after.as_bytes().first().is_some_and(u8::is_ascii_whitespace)
+    {
+      self.i += kw.len();
+      self.ws();
+      return true;
+    }
+    false
+  }
   fn dive<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, TemplateError>) -> Result<T, TemplateError> {
     if self.depth >= self.max_depth {
       return Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit: self.max_depth }, self.span()));
@@ -171,13 +224,29 @@ impl<'a> ExprParser<'a> {
   }
   fn parse_bin(&mut self, min_prec: u8) -> Result<Expr, TemplateError> {
     use BinOp::*;
-    let ops = [("||", Or, 1), ("&&", And, 2), ("===", Eq, 3), ("==", Eq, 3), ("!==", Ne, 3), ("!=", Ne, 3), ("<=", Le, 3), (">=", Ge, 3), ("<", Lt, 3), (">", Gt, 3), ("+", Add, 4)];
+    let ops = [("||", Or, 1), ("&&", And, 2), ("===", Eq, 3), ("==", Eq, 3), ("!==", Ne, 3), ("!=", Ne, 3), ("<=", Le, 4), (">=", Ge, 4), ("<", Lt, 4), (">", Gt, 4), ("+", Add, 5)];
     let mut left = self.parse_unary()?;
+    let saved_depth = self.depth;
     loop {
       self.ws();
-      let Some(&(tok, op, prec)) = ops.iter().find(|&&(t, _, p)| p >= min_prec && self.s[self.i..].starts_with(t)) else { return Ok(left) };
+      let Some(&(tok, op, prec)) = ops.iter().find(|&&(t, _, p)| p >= min_prec && self.s[self.i..].starts_with(t)) else {
+        self.depth = saved_depth;
+        return Ok(left);
+      };
+      if self.depth >= self.max_depth {
+        self.depth = saved_depth;
+        return Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit: self.max_depth }, self.span()));
+      }
       self.i += tok.len();
-      left = Expr::Binary { op, left: Box::new(left), right: Box::new(self.dive(|p| p.parse_bin(prec + 1))?) };
+      self.depth += 1;
+      let right = match self.parse_bin(prec + 1) {
+        Ok(r) => r,
+        Err(e) => {
+          self.depth = saved_depth;
+          return Err(e);
+        }
+      };
+      left = Expr::Binary { op, left: Box::new(left), right: Box::new(right) };
     }
   }
   fn parse_unary(&mut self) -> Result<Expr, TemplateError> {
@@ -185,17 +254,40 @@ impl<'a> ExprParser<'a> {
       return Ok(Expr::Not(Box::new(self.dive(Self::parse_unary)?)));
     }
     let mut expr = self.parse_primary()?;
+    let saved_depth = self.depth;
     loop {
       if self.eat(".") {
+        if self.depth >= self.max_depth {
+          self.depth = saved_depth;
+          return Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit: self.max_depth }, self.span()));
+        }
+        self.depth += 1;
         self.ws();
-        expr = Expr::Field(Box::new(expr), self.take_ident().ok_or_else(|| TemplateError::parse("expected property name after `.`", self.span()))?.to_owned());
+        let Some(field) = self.take_ident() else {
+          self.depth = saved_depth;
+          return Err(TemplateError::parse("expected property name after `.`", self.span()));
+        };
+        expr = Expr::Field(Box::new(expr), field.to_owned());
       } else if self.eat("[") {
-        let idx = self.dive(Self::parse_ternary)?;
+        if self.depth >= self.max_depth {
+          self.depth = saved_depth;
+          return Err(TemplateError::vm(VmErrorKind::DepthExceeded { limit: self.max_depth }, self.span()));
+        }
+        self.depth += 1;
+        let idx = match self.parse_ternary() {
+          Ok(i) => i,
+          Err(e) => {
+            self.depth = saved_depth;
+            return Err(e);
+          }
+        };
         if !self.eat("]") {
+          self.depth = saved_depth;
           return Err(TemplateError::parse("expected `]`", self.span()));
         }
         expr = Expr::Index(Box::new(expr), Box::new(idx));
       } else {
+        self.depth = saved_depth;
         return Ok(expr);
       }
     }
@@ -324,17 +416,59 @@ fn map_get<'a>(v: Cow<'a, TemplateValue>, k: &str) -> Cow<'a, TemplateValue> {
   }
 }
 
+fn props_merged_weight_capped(props: &HashMap<String, TemplateValue>, schema: Option<&PropSchema>, limit: usize) -> usize {
+  let mut total = 1usize;
+  for (k, v) in props {
+    total = total.saturating_add(k.len().max(1)).saturating_add(v.alloc_weight_capped(limit.saturating_sub(total)));
+    if total > limit {
+      return total;
+    }
+  }
+  if let Some(s) = schema {
+    for (k, v) in s {
+      if let Some(def) = v
+        && !props.contains_key(k)
+      {
+        total = total.saturating_add(k.len().max(1)).saturating_add(def.alloc_weight_capped(limit.saturating_sub(total)));
+        if total > limit {
+          return total;
+        }
+      }
+    }
+  }
+  total
+}
+
 pub(crate) fn eval_expr<'a>(
   expr: &'a Expr, env: &'a EvalEnv<'a>, frames: Option<&'a LoopFrame<'a>>, hosts: &HostRegistry, budget: &mut VmBudget, sp: SourceSpan,
 ) -> Result<Cow<'a, TemplateValue>, TemplateError> {
+  budget.enter_depth(sp)?;
+  let res = eval_expr_inner(expr, env, frames, hosts, budget, sp);
+  budget.exit_depth();
+  res
+}
+
+fn eval_expr_inner<'a>(
+  expr: &'a Expr, env: &'a EvalEnv<'a>, frames: Option<&'a LoopFrame<'a>>, hosts: &HostRegistry, budget: &mut VmBudget, sp: SourceSpan,
+) -> Result<Cow<'a, TemplateValue>, TemplateError> {
   budget.consume_fuel(sp)?;
-  let rem = budget.limits.max_allocations.saturating_sub(budget.allocations);
+  let rem = budget.remaining_alloc();
   match expr {
     Expr::Literal(v) => Ok(Cow::Borrowed(v)),
     Expr::Var(name) if name == "props" && env.lookup(frames, name).is_none() => {
-      let val = TemplateValue::Map(env.props.clone());
-      budget.charge_alloc(val.alloc_weight_capped(rem), sp)?;
-      Ok(Cow::Owned(val))
+      let weight = props_merged_weight_capped(env.props, env.prop_schema, rem);
+      budget.charge_alloc(weight, sp)?;
+      let mut merged = env.props.clone();
+      if let Some(schema) = env.prop_schema {
+        for (k, v) in schema {
+          if let Some(def) = v
+            && !merged.contains_key(k)
+          {
+            merged.insert(k.clone(), def.clone());
+          }
+        }
+      }
+      Ok(Cow::Owned(TemplateValue::Map(merged)))
     }
     Expr::Var(name) => Ok(env.lookup(frames, name).map_or(Cow::Owned(TemplateValue::Null), Cow::Borrowed)),
     Expr::Field(base, field) if matches!(base.as_ref(), Expr::Var(v) if v == "props") && env.lookup(frames, "props").is_none() => {
@@ -348,6 +482,13 @@ pub(crate) fn eval_expr<'a>(
         TemplateValue::List(xs) if field == "length" => Ok(Cow::Owned(TemplateValue::Int(xs.len() as i64))),
         TemplateValue::String(s) if field == "length" => Ok(Cow::Owned(TemplateValue::Int(s.len() as i64))),
         o => Err(TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot access `.{field}` on {}", o.type_name())), sp)),
+      }
+    }
+    Expr::Index(base, idx_expr) if matches!(base.as_ref(), Expr::Var(v) if v == "props") && env.lookup(frames, "props").is_none() => {
+      let idx = eval_expr(idx_expr, env, frames, hosts, budget, sp)?;
+      match idx.as_ref() {
+        TemplateValue::String(k) => Ok(env.props.get(k.as_str()).or_else(|| env.prop_schema.and_then(|s| s.get(k.as_str())?.as_ref())).map_or(Cow::Owned(TemplateValue::Null), Cow::Borrowed)),
+        other => Err(TemplateError::vm(VmErrorKind::TypeMismatch(format!("cannot index map with {}", other.type_name())), sp)),
       }
     }
     Expr::Index(base, idx_expr) => {
@@ -407,8 +548,13 @@ pub(crate) fn eval_expr<'a>(
         BinOp::Add => match (l.as_ref(), r.as_ref()) {
           (TemplateValue::Int(a), TemplateValue::Int(b)) => TemplateValue::Int(a.wrapping_add(*b)),
           (a, b) if matches!(a, TemplateValue::String(_)) || matches!(b, TemplateValue::String(_)) => {
+            let rem_now = budget.remaining_alloc();
+            let pre = a.alloc_weight_capped(rem_now).saturating_add(b.alloc_weight_capped(rem_now));
+            budget.charge_alloc(pre, sp)?;
             let s = format!("{a}{b}");
-            budget.charge_alloc(s.len().max(1), sp)?;
+            if s.len() > pre {
+              budget.charge_alloc(s.len() - pre, sp)?;
+            }
             TemplateValue::String(s)
           }
           _ => as_f(&l)

@@ -135,6 +135,132 @@ fn watcher_identifies_template_paths() {
   assert!(!cordis_template::is_template_path(Path::new("pages/style.css")));
 }
 
+#[test]
+fn cache_eviction_path_normalization_compile_error_non_leak_and_component_owner() {
+  let mut cache = TemplateCache::new();
+
+  // Path normalization across all cache operations.
+  let a = cache.compile_and_insert("./pages/../pages/./home.cordis", "<p>v1</p>").unwrap();
+  assert!(cache.get_by_path("pages/home.cordis").is_some());
+  assert!(cache.get_by_path("./pages/home.cordis").is_some());
+  let unchanged = cache.compile_and_insert("pages/home.cordis", "<p>v1</p>").unwrap();
+  assert_eq!(unchanged.status, CacheStatus::Unchanged);
+  assert_eq!(unchanged.id, a.id);
+
+  let (reloaded, _) = cache.reload_source("./pages/./home.cordis", "<p>v2</p>").unwrap();
+  assert_eq!(reloaded.id, a.id);
+  let inv = cache.invalidate_path("pages/../pages/home.cordis");
+  assert_eq!(inv, vec![a.id]);
+  assert!(cache.get_by_path("pages/home.cordis").is_none());
+
+  // Compile errors do not leak orphan entries into path_to_id/entries.
+  assert!(cache.compile_and_insert("broken.cordis", "<p>{unclosed</p>").is_err());
+  assert!(cache.get_by_path("broken.cordis").is_none());
+  assert!(cache.invalidate_path("broken.cordis").is_empty());
+  assert!(cache.remove_path("broken.cordis").is_empty());
+
+  // Component ownership transfer and eviction cleanup.
+  let svc = TemplateService::with_config(TemplateConfig { max_artifacts: 2, ..TemplateConfig::default() });
+  svc.register_component("Badge", "./components/BadgeV1.cordis", "<span>v1</span>", Default::default()).unwrap();
+  assert!(svc.render_context().components.contains_key("Badge"));
+
+  // Re-registering Badge at a new path transfers ownership; invalidating old path must NOT drop Badge.
+  svc.register_component("Badge", "components/BadgeV2.cordis", "<span>v2</span>", Default::default()).unwrap();
+  svc.cache().write().unwrap().invalidate_path("components/BadgeV1.cordis");
+  assert!(svc.render_context().components.contains_key("Badge"));
+
+  // Evicting BadgeV2 by filling cache capacity removes Badge from components.
+  svc.register_template("p1.cordis", "<p>1</p>").unwrap();
+  svc.register_template("p2.cordis", "<p>2</p>").unwrap();
+  assert!(!svc.render_context().components.contains_key("Badge"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn template_watcher_invalidates_normalized_absolute_and_relative_paths() {
+  use cordis_fs::Fs;
+  use cordis_template::TemplateWatcher;
+  use std::sync::{
+    Arc, Mutex, RwLock,
+    atomic::{AtomicU64, Ordering},
+  };
+  use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+  static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
+  let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+  let dir = std::env::temp_dir().join(format!("cordis-tpl-watch-{}-{nonce}", NEXT_DIR.fetch_add(1, Ordering::Relaxed)));
+  let sub = dir.join("sub");
+  std::fs::create_dir_all(&sub).unwrap();
+  let file_rel = sub.join("page.cordis");
+  std::fs::write(&file_rel, "<p>v1</p>").unwrap();
+
+  let canonical_dir = std::fs::canonicalize(&dir).unwrap();
+  let canonical_file = canonical_dir.join("sub/page.cordis");
+
+  let cache = Arc::new(RwLock::new(TemplateCache::new()));
+  {
+    let mut c = cache.write().unwrap();
+    // Register both relative (to watch root) and normalized absolute entries.
+    c.compile_and_insert("sub/page.cordis", "<p>rel</p>").unwrap();
+    c.compile_and_insert(&canonical_file, "<p>abs</p>").unwrap();
+  }
+
+  let events = Arc::new(Mutex::new(Vec::new()));
+  let ev_sink = Arc::clone(&events);
+  let fs = Fs::new();
+  let _mount = fs.mount("file://", Arc::new(cordis_fs::LocalFs::new())).unwrap();
+  let watch_url = url::Url::from_directory_path(&canonical_dir).unwrap();
+  let watcher = TemplateWatcher::watch(
+    &fs,
+    watch_url,
+    Arc::clone(&cache),
+    Some(10),
+    Some(Arc::new(move |inv| {
+      ev_sink.lock().unwrap().push(inv);
+    })),
+  )
+  .unwrap();
+
+  tokio::time::sleep(Duration::from_millis(50)).await;
+  std::fs::write(&canonical_file, "<p>v2</p>").unwrap();
+
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+  while tokio::time::Instant::now() < deadline {
+    let rel_gone = cache.read().unwrap().get_by_path("sub/page.cordis").is_none();
+    let abs_gone = cache.read().unwrap().get_by_path(&canonical_file).is_none();
+    if rel_gone && abs_gone {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(25)).await;
+  }
+
+  assert!(cache.read().unwrap().get_by_path("sub/page.cordis").is_none(), "relative cached entry should be invalidated");
+  assert!(cache.read().unwrap().get_by_path(&canonical_file).is_none(), "absolute cached entry should be invalidated");
+  assert!(!events.lock().unwrap().is_empty());
+
+  // Re-insert and verify RemoveDir removes both relative and absolute entries under the removed subdirectory.
+  {
+    let mut c = cache.write().unwrap();
+    c.compile_and_insert("sub/page.cordis", "<p>rel2</p>").unwrap();
+    c.compile_and_insert(&canonical_file, "<p>abs2</p>").unwrap();
+  }
+  std::fs::remove_dir_all(&sub).unwrap();
+  let deadline2 = tokio::time::Instant::now() + Duration::from_secs(3);
+  while tokio::time::Instant::now() < deadline2 {
+    let rel_gone = cache.read().unwrap().get_by_path("sub/page.cordis").is_none();
+    let abs_gone = cache.read().unwrap().get_by_path(&canonical_file).is_none();
+    if rel_gone && abs_gone {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(25)).await;
+  }
+  assert!(cache.read().unwrap().get_by_path("sub/page.cordis").is_none(), "relative cached entry should be removed on RemoveDir");
+  assert!(cache.read().unwrap().get_by_path(&canonical_file).is_none(), "absolute cached entry should be removed on RemoveDir");
+
+  watcher.dispose();
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn server_route_helpers_mount_buffered_and_streaming_routes() {
