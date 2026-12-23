@@ -246,7 +246,19 @@ pub mod cors {
 #[cfg(feature = "forwarded")]
 pub mod forwarded {
   use serde::{Deserialize, Serialize};
+  use std::collections::{BTreeMap, HashSet};
   use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+  #[inline]
+  fn v4_mask(prefix: u8) -> u32 {
+    u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0)
+  }
+
+  #[inline]
+  fn v6_mask(prefix: u8) -> u128 {
+    u128::MAX.checked_shl(128 - u32::from(prefix)).unwrap_or(0)
+  }
+
   #[derive(Debug, Clone, Copy, PartialEq, Eq)]
   pub struct IpRange(IpAddr, u8);
   impl IpRange {
@@ -264,11 +276,11 @@ pub mod forwarded {
     pub fn contains(self, ip: IpAddr) -> bool {
       match (self.0, normalize_ip(ip)) {
         (IpAddr::V4(a), IpAddr::V4(b)) => {
-          let m = u32::MAX.checked_shl(32 - u32::from(self.1)).unwrap_or(0);
+          let m = v4_mask(self.1);
           (u32::from(a) & m) == (u32::from(b) & m)
         }
         (IpAddr::V6(a), IpAddr::V6(b)) => {
-          let m = u128::MAX.checked_shl(128 - u32::from(self.1)).unwrap_or(0);
+          let m = v6_mask(self.1);
           (u128::from(a) & m) == (u128::from(b) & m)
         }
         _ => false,
@@ -302,12 +314,70 @@ pub mod forwarded {
     Hops(usize),
     Ranges(Vec<String>),
   }
+  #[derive(Debug, Clone, Default, PartialEq, Eq)]
+  struct CompiledRanges {
+    v4_any: bool,
+    v6_any: bool,
+    /// Distinct non-zero IPv4 prefix masks (<= 32 entries) paired with masked network addresses.
+    v4: Vec<(u32, HashSet<u32>)>,
+    /// Distinct non-zero IPv6 prefix masks (<= 128 entries) paired with masked network addresses.
+    v6: Vec<(u128, HashSet<u128>)>,
+  }
+  impl CompiledRanges {
+    fn from_ranges(ranges: impl IntoIterator<Item = IpRange>) -> Self {
+      let mut v4_any = false;
+      let mut v6_any = false;
+      let mut v4_map: BTreeMap<u8, HashSet<u32>> = BTreeMap::new();
+      let mut v6_map: BTreeMap<u8, HashSet<u128>> = BTreeMap::new();
+      for range in ranges {
+        match normalize_ip(range.0) {
+          IpAddr::V4(v4) => {
+            if range.1 == 0 {
+              v4_any = true;
+            } else if range.1 <= 32 {
+              let mask = v4_mask(range.1);
+              v4_map.entry(range.1).or_default().insert(u32::from(v4) & mask);
+            }
+          }
+          IpAddr::V6(v6) => {
+            if range.1 == 0 {
+              v6_any = true;
+            } else if range.1 <= 128 {
+              let mask = v6_mask(range.1);
+              v6_map.entry(range.1).or_default().insert(u128::from(v6) & mask);
+            }
+          }
+        }
+      }
+      let v4 = if v4_any { Vec::new() } else { v4_map.into_iter().rev().map(|(pfx, set)| (v4_mask(pfx), set)).collect() };
+      let v6 = if v6_any { Vec::new() } else { v6_map.into_iter().rev().map(|(pfx, set)| (v6_mask(pfx), set)).collect() };
+      Self { v4_any, v6_any, v4, v6 }
+    }
+    fn contains(&self, ip: IpAddr) -> bool {
+      match normalize_ip(ip) {
+        IpAddr::V4(v4) => {
+          if self.v4_any {
+            return true;
+          }
+          let bits = u32::from(v4);
+          self.v4.iter().any(|&(mask, ref nets)| nets.contains(&(bits & mask)))
+        }
+        IpAddr::V6(v6) => {
+          if self.v6_any {
+            return true;
+          }
+          let bits = u128::from(v6);
+          self.v6.iter().any(|&(mask, ref nets)| nets.contains(&(bits & mask)))
+        }
+      }
+    }
+  }
   #[derive(Debug, Clone, PartialEq, Eq)]
   enum CompiledTrustProxy {
     None,
     All,
     Hops(usize),
-    Ranges(Vec<IpRange>),
+    Ranges(CompiledRanges),
   }
   #[derive(Debug, Clone, PartialEq, Eq)]
   pub struct TrustProxyMatcher(CompiledTrustProxy);
@@ -336,7 +406,7 @@ pub mod forwarded {
               ranges.push(r);
             }
           }
-          CompiledTrustProxy::Ranges(ranges)
+          CompiledTrustProxy::Ranges(CompiledRanges::from_ranges(ranges))
         }
       };
       Self(inner)
@@ -346,7 +416,7 @@ pub mod forwarded {
         CompiledTrustProxy::None => false,
         CompiledTrustProxy::All => true,
         CompiledTrustProxy::Hops(n) => hop < *n,
-        CompiledTrustProxy::Ranges(ranges) => ranges.iter().any(|r| r.contains(ip)),
+        CompiledTrustProxy::Ranges(ranges) => ranges.contains(ip),
       }
     }
     pub fn resolve_client_ip(&self, peer_ip: IpAddr, xff: Option<&str>) -> IpAddr {

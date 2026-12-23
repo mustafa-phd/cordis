@@ -1,14 +1,9 @@
-#![forbid(unsafe_code)]
-#![cfg(not(target_arch = "wasm32"))]
-
-mod common;
-use common::{TestRequest, send, start_server};
+use crate::common::{TempDirGuard, TestRequest, send, start_server};
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use cordis_core::Context;
 use cordis_http::{HttpTlsConfig, build_rustls_client_config};
@@ -152,32 +147,6 @@ async fn live_server_mtls_required_pem_and_der_ca_bundles() {
 async fn live_server_mtls_optional_pem_and_der_ca_bundles() {
   run_mtls_matrix(false, false).await;
   run_mtls_matrix(true, false).await;
-}
-
-#[cfg(feature = "static-files")]
-struct TempDirGuard(PathBuf);
-
-#[cfg(feature = "static-files")]
-impl TempDirGuard {
-  fn new(prefix: &str) -> Self {
-    static COUNTER: AtomicUsize = AtomicUsize::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    let path = std::env::temp_dir().join(format!("{prefix}-{nanos}-{n}"));
-    std::fs::create_dir_all(&path).expect("create temp dir");
-    Self(path)
-  }
-
-  fn path(&self) -> &Path {
-    &self.0
-  }
-}
-
-#[cfg(feature = "static-files")]
-impl Drop for TempDirGuard {
-  fn drop(&mut self) {
-    let _ = std::fs::remove_dir_all(&self.0);
-  }
 }
 
 #[cfg(feature = "static-files")]

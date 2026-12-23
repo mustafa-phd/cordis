@@ -1,12 +1,29 @@
 #![allow(dead_code)]
 
 use cordis_core::Context;
-use cordis_server::{Headers, Server, ServerConfig};
+use cordis_server::{CompressionEncoding, Headers, Server, ServerConfig};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+
+pub fn decompress_all(enc: CompressionEncoding, data: &[u8]) -> Vec<u8> {
+  let mut out = Vec::new();
+  match enc {
+    CompressionEncoding::Gzip => {
+      flate2::read::GzDecoder::new(data).read_to_end(&mut out).unwrap();
+    }
+    CompressionEncoding::Deflate => {
+      flate2::read::ZlibDecoder::new(data).read_to_end(&mut out).unwrap();
+    }
+    CompressionEncoding::Br => {
+      brotli::Decompressor::new(data, 4096).read_to_end(&mut out).unwrap();
+    }
+  }
+  out
+}
 
 pub struct TempDirGuard(PathBuf);
 

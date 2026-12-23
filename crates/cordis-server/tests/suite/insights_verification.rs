@@ -1,9 +1,5 @@
-#![forbid(unsafe_code)]
+use crate::common::{TestRequest, decompress_all, send, start_server};
 
-mod common;
-use common::{TestRequest, send, start_server};
-
-use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -377,22 +373,6 @@ async fn radix_colliding_params_wildcards_middleware_wasm_and_pruning() {
   assert_eq!(reused_wc.text(), "x/y");
 
   ctx.fiber().dispose().await.unwrap();
-}
-
-fn decompress_all(enc: CompressionEncoding, compressed: &[u8]) -> Vec<u8> {
-  let mut out = Vec::new();
-  match enc {
-    CompressionEncoding::Gzip => {
-      flate2::read::GzDecoder::new(compressed).read_to_end(&mut out).unwrap();
-    }
-    CompressionEncoding::Deflate => {
-      flate2::read::ZlibDecoder::new(compressed).read_to_end(&mut out).unwrap();
-    }
-    CompressionEncoding::Br => {
-      brotli::Decompressor::new(compressed, 4096).read_to_end(&mut out).unwrap();
-    }
-  }
-  out
 }
 
 #[tokio::test]

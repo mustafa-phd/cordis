@@ -1,7 +1,4 @@
-#![forbid(unsafe_code)]
-
-mod common;
-use common::{TempDirGuard, TestRequest, send, start_server};
+use crate::common::{TempDirGuard, TestRequest, send, start_server};
 
 use std::sync::Arc;
 
@@ -622,4 +619,198 @@ fn tls_config_validation() {
 
   // Empty config fails
   assert!(build_ntex_tls_server_config(&ServerTlsConfig::default()).is_err());
+}
+
+#[cfg(feature = "echo")]
+#[tokio::test]
+async fn echo_http_post_body() {
+  use cordis_http::{Http, HttpConfig, RequestBody, RequestConfig};
+  use cordis_server::echo::{EchoConfig, register};
+
+  let ctx = Context::new();
+  let server = Server::start(&ctx, ServerConfig::new(0)).await.unwrap();
+  let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+  let _handle = register(&ctx, EchoConfig::new()).unwrap();
+
+  let mut cfg = RequestConfig::new();
+  cfg.method = Some("POST".to_owned());
+  cfg.body = RequestBody::text("hello cordis echo");
+  let resp = http.request(&server.public_url(), cfg).await.unwrap();
+  assert_eq!(resp.status, 200);
+  assert_eq!(resp.text().await.unwrap(), "hello cordis echo");
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[cfg(feature = "echo")]
+#[tokio::test]
+async fn echo_preserves_content_type() {
+  use cordis_http::{Http, HttpConfig, RequestBody, RequestConfig};
+  use cordis_server::echo::{EchoConfig, register};
+
+  let ctx = Context::new();
+  let server = Server::start(&ctx, ServerConfig::new(0)).await.unwrap();
+  let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+  let _handle = register(&ctx, EchoConfig::new()).unwrap();
+
+  let mut cfg = RequestConfig::new();
+  cfg.method = Some("POST".to_owned());
+  cfg.config.headers = cfg.config.headers.set("content-type", "application/vnd.cordis+binary");
+  cfg.body = RequestBody::bytes(vec![0xde, 0xad, 0xbe, 0xef]);
+
+  let resp = http.request(&server.public_url(), cfg).await.unwrap();
+  assert_eq!(resp.status, 200);
+  assert_eq!(resp.headers.get("content-type"), Some("application/vnd.cordis+binary"));
+  assert_eq!(resp.bytes().await.unwrap(), vec![0xde, 0xad, 0xbe, 0xef]);
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[cfg(feature = "echo")]
+#[tokio::test]
+async fn echo_empty_body() {
+  use cordis_http::{Http, HttpConfig, RequestConfig};
+  use cordis_server::echo::{EchoConfig, register};
+
+  let ctx = Context::new();
+  let server = Server::start(&ctx, ServerConfig::new(0)).await.unwrap();
+  let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+  let _handle = register(&ctx, EchoConfig::new()).unwrap();
+
+  let mut cfg = RequestConfig::new();
+  cfg.method = Some("POST".to_owned());
+  let resp = http.request(&server.public_url(), cfg).await.unwrap();
+  assert_eq!(resp.status, 200);
+  assert!(resp.bytes().await.unwrap().is_empty());
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[cfg(feature = "forwarded")]
+#[test]
+fn trust_proxy_matcher_cidr_edge_prefixes_and_ipv4_mapped_v6() {
+  use cordis_server::forwarded::TrustProxyConfig;
+  use std::net::IpAddr;
+
+  let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+
+  // Exact /32 and bare IPv4, plus non-zero host bits in CIDR input
+  let exact_v4 = TrustProxyConfig::Ranges(vec!["198.51.100.42/32".into(), "203.0.113.7".into(), "10.9.8.7/24".into()]).compile();
+  assert_eq!(exact_v4.resolve_client_ip(ip("198.51.100.42"), Some("1.2.3.4")), ip("1.2.3.4"));
+  assert_eq!(exact_v4.resolve_client_ip(ip("198.51.100.43"), Some("1.2.3.4")), ip("198.51.100.43"));
+  assert_eq!(exact_v4.resolve_client_ip(ip("203.0.113.7"), Some("1.2.3.4")), ip("1.2.3.4"));
+  assert_eq!(exact_v4.resolve_client_ip(ip("10.9.8.250"), Some("1.2.3.4")), ip("1.2.3.4"));
+  assert_eq!(exact_v4.resolve_client_ip(ip("10.9.9.1"), Some("1.2.3.4")), ip("10.9.9.1"));
+  // IPv4-mapped IPv6 peer matches normalized IPv4 CIDR
+  assert_eq!(exact_v4.resolve_client_ip(ip("::ffff:198.51.100.42"), Some("1.2.3.4")), ip("1.2.3.4"));
+
+  // Exact /128 and bare IPv6, plus /64 prefix
+  let exact_v6 = TrustProxyConfig::Ranges(vec!["2001:db8::1/128".into(), "2001:db8::2".into(), "2001:db8:abcd::ffff/48".into()]).compile();
+  assert_eq!(exact_v6.resolve_client_ip(ip("2001:db8::1"), Some("198.51.100.9")), ip("198.51.100.9"));
+  assert_eq!(exact_v6.resolve_client_ip(ip("2001:db8::3"), Some("198.51.100.9")), ip("2001:db8::3"));
+  assert_eq!(exact_v6.resolve_client_ip(ip("2001:db8::2"), Some("198.51.100.9")), ip("198.51.100.9"));
+  assert_eq!(exact_v6.resolve_client_ip(ip("2001:db8:abcd:9999::1"), Some("198.51.100.9")), ip("198.51.100.9"));
+  assert_eq!(exact_v6.resolve_client_ip(ip("2001:db8:abce::1"), Some("198.51.100.9")), ip("2001:db8:abce::1"));
+
+  // Edge /0 prefix: 0.0.0.0/0 trusts all IPv4 (including IPv4-mapped IPv6) but NOT native IPv6
+  let all_v4 = TrustProxyConfig::Ranges(vec!["0.0.0.0/0".into()]).compile();
+  assert_eq!(all_v4.resolve_client_ip(ip("198.51.100.1"), Some("2001:db8::99, 10.0.0.1")), ip("2001:db8::99"));
+  assert_eq!(all_v4.resolve_client_ip(ip("::ffff:198.51.100.1"), Some("2001:db8::99")), ip("2001:db8::99"));
+  assert_eq!(all_v4.resolve_client_ip(ip("2001:db8::1"), Some("198.51.100.9")), ip("2001:db8::1"));
+
+  // Edge /0 prefix: ::/0 trusts all native IPv6 but NOT IPv4 or IPv4-mapped IPv6
+  let all_v6 = TrustProxyConfig::Ranges(vec!["::/0".into()]).compile();
+  assert_eq!(all_v6.resolve_client_ip(ip("2001:db8::1"), Some("198.51.100.9, 2001:db8::2")), ip("198.51.100.9"));
+  assert_eq!(all_v6.resolve_client_ip(ip("198.51.100.1"), Some("1.2.3.4")), ip("198.51.100.1"));
+  assert_eq!(all_v6.resolve_client_ip(ip("::ffff:198.51.100.1"), Some("1.2.3.4")), ip("198.51.100.1"));
+
+  // Invalid entries are silently ignored and empty range trusts nothing
+  let invalid = TrustProxyConfig::Ranges(vec!["not-an-ip".into(), "10.0.0.0/33".into(), "::1/129".into()]).compile();
+  assert_eq!(invalid.resolve_client_ip(ip("10.0.0.1"), Some("1.2.3.4")), ip("10.0.0.1"));
+}
+
+#[cfg(feature = "forwarded")]
+#[test]
+fn trust_proxy_matcher_presets_loopback_linklocal_and_uniquelocal() {
+  use cordis_server::forwarded::TrustProxyConfig;
+  use std::net::IpAddr;
+
+  let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+
+  let loopback = TrustProxyConfig::Ranges(vec!["LoopBack".into()]).compile();
+  assert_eq!(loopback.resolve_client_ip(ip("127.0.0.1"), Some("198.51.100.5")), ip("198.51.100.5"));
+  assert_eq!(loopback.resolve_client_ip(ip("127.255.255.254"), Some("198.51.100.5")), ip("198.51.100.5"));
+  assert_eq!(loopback.resolve_client_ip(ip("::1"), Some("198.51.100.5")), ip("198.51.100.5"));
+  assert_eq!(loopback.resolve_client_ip(ip("128.0.0.1"), Some("198.51.100.5")), ip("128.0.0.1"));
+  assert_eq!(loopback.resolve_client_ip(ip("::2"), Some("198.51.100.5")), ip("::2"));
+
+  let linklocal = TrustProxyConfig::Ranges(vec!["LINKLOCAL".into()]).compile();
+  assert_eq!(linklocal.resolve_client_ip(ip("169.254.0.1"), Some("198.51.100.6")), ip("198.51.100.6"));
+  assert_eq!(linklocal.resolve_client_ip(ip("169.254.255.254"), Some("198.51.100.6")), ip("198.51.100.6"));
+  assert_eq!(linklocal.resolve_client_ip(ip("169.255.0.1"), Some("198.51.100.6")), ip("169.255.0.1"));
+  assert_eq!(linklocal.resolve_client_ip(ip("fe80::1"), Some("198.51.100.6")), ip("198.51.100.6"));
+  assert_eq!(linklocal.resolve_client_ip(ip("febf:ffff::1"), Some("198.51.100.6")), ip("198.51.100.6"));
+  assert_eq!(linklocal.resolve_client_ip(ip("fec0::1"), Some("198.51.100.6")), ip("fec0::1"));
+
+  let uniquelocal = TrustProxyConfig::Ranges(vec!["UniqueLocal".into()]).compile();
+  assert_eq!(uniquelocal.resolve_client_ip(ip("10.0.0.1"), Some("198.51.100.7")), ip("198.51.100.7"));
+  assert_eq!(uniquelocal.resolve_client_ip(ip("172.16.0.1"), Some("198.51.100.7")), ip("198.51.100.7"));
+  assert_eq!(uniquelocal.resolve_client_ip(ip("172.31.255.254"), Some("198.51.100.7")), ip("198.51.100.7"));
+  assert_eq!(uniquelocal.resolve_client_ip(ip("172.32.0.1"), Some("198.51.100.7")), ip("172.32.0.1"));
+  assert_eq!(uniquelocal.resolve_client_ip(ip("192.168.1.1"), Some("198.51.100.7")), ip("198.51.100.7"));
+  assert_eq!(uniquelocal.resolve_client_ip(ip("192.169.1.1"), Some("198.51.100.7")), ip("192.169.1.1"));
+  assert_eq!(uniquelocal.resolve_client_ip(ip("fc00::1"), Some("198.51.100.7")), ip("198.51.100.7"));
+  assert_eq!(uniquelocal.resolve_client_ip(ip("fdff::1"), Some("198.51.100.7")), ip("198.51.100.7"));
+  assert_eq!(uniquelocal.resolve_client_ip(ip("fe00::1"), Some("198.51.100.7")), ip("fe00::1"));
+}
+
+#[cfg(feature = "forwarded")]
+#[test]
+fn trust_proxy_matcher_large_rule_set_o1_lookup() {
+  use cordis_server::forwarded::TrustProxyConfig;
+  use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+  let mut rules = Vec::with_capacity(6_000);
+  // 4,096 distinct /24 IPv4 subnets: 100.{0..15}.{0..255}.0/24
+  for b in 0..16u8 {
+    for c in 0..=255u8 {
+      rules.push(format!("100.{b}.{c}.0/24"));
+    }
+  }
+  // 1,000 exact /32 IPv4 entries in 198.18.{0..3}.{0..249}
+  for i in 0..1_000u32 {
+    let c = (i / 250) as u8;
+    let d = (i % 250) as u8;
+    rules.push(format!("198.18.{c}.{d}/32"));
+  }
+  // 1,000 /48 IPv6 subnets: 2001:db8:{0..999}::/48
+  for i in 0..1_000u16 {
+    rules.push(format!("2001:db8:{i:x}::/48"));
+  }
+
+  let matcher = TrustProxyConfig::Ranges(rules).compile();
+  let client_ip: IpAddr = "203.0.113.200".parse().unwrap();
+
+  // Verify hits and misses across the full rule set
+  for b in [0u8, 7, 15] {
+    for c in [0u8, 128, 255] {
+      let peer = IpAddr::V4(Ipv4Addr::new(100, b, c, 42));
+      assert_eq!(matcher.resolve_client_ip(peer, Some("203.0.113.200")), client_ip);
+    }
+  }
+  let miss_v4 = IpAddr::V4(Ipv4Addr::new(100, 16, 0, 1));
+  assert_eq!(matcher.resolve_client_ip(miss_v4, Some("203.0.113.200")), miss_v4);
+
+  let exact_hit = IpAddr::V4(Ipv4Addr::new(198, 18, 3, 249));
+  let exact_miss = IpAddr::V4(Ipv4Addr::new(198, 18, 3, 250));
+  assert_eq!(matcher.resolve_client_ip(exact_hit, Some("203.0.113.200")), client_ip);
+  assert_eq!(matcher.resolve_client_ip(exact_miss, Some("203.0.113.200")), exact_miss);
+
+  let v6_hit = IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 999, 0x1234, 0, 0, 0, 1));
+  let v6_miss = IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 1000, 0, 0, 0, 0, 1));
+  assert_eq!(matcher.resolve_client_ip(v6_hit, Some("203.0.113.200")), client_ip);
+  assert_eq!(matcher.resolve_client_ip(v6_miss, Some("203.0.113.200")), v6_miss);
+
+  // Multi-hop chain traversing both IPv6 and IPv4 trusted proxies
+  assert_eq!(matcher.resolve_client_ip(v6_hit, Some("203.0.113.200, 198.18.0.1, 100.15.255.9")), client_ip);
 }
