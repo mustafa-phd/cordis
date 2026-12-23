@@ -21,10 +21,10 @@ serde = { workspace = true, features = ["std"] }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cordis-fs = { path = "../cordis-fs" }
 cordis-server = { path = "../cordis-server", default-features = false, optional = true }
-tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tokio = { workspace = true, features = ["rt", "sync"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 url = { workspace = true }
 
 [lints]
