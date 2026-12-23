@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use cordis_fs::{BoxFuture as FsBoxFuture, Capabilities, FsProvider, FsResult, ReadOptions, ReadResult, SupportedOps};
 use futures_util::stream;
@@ -214,6 +215,23 @@ where
   spawn_raw_server_at("127.0.0.1:0", handler).await.expect("bind 127.0.0.1:0")
 }
 
+fn is_transient_accept_error(err: &io::Error) -> bool {
+  if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted) {
+    return true;
+  }
+  #[cfg(unix)]
+  if matches!(err.raw_os_error(), Some(23 | 24)) {
+    // ENFILE (23) / EMFILE (24)
+    return true;
+  }
+  #[cfg(windows)]
+  if matches!(err.raw_os_error(), Some(10024)) {
+    // WSAEMFILE (10024)
+    return true;
+  }
+  false
+}
+
 /// Spawns a raw TCP server on an arbitrary bind address (e.g. `"[::1]:0"`).
 pub(crate) async fn spawn_raw_server_at<F, Fut>(bind_addr: &str, handler: F) -> io::Result<TestServer>
 where
@@ -228,8 +246,13 @@ where
 
   let handle = tokio::spawn(async move {
     loop {
-      let Ok((socket, _)) = listener.accept().await else {
-        break;
+      let (socket, _) = match listener.accept().await {
+        Ok(conn) => conn,
+        Err(err) if is_transient_accept_error(&err) => {
+          tokio::time::sleep(Duration::from_millis(5)).await;
+          continue;
+        }
+        Err(_) => break,
       };
       conns_srv.fetch_add(1, Ordering::SeqCst);
       let handler = Arc::clone(&handler);
@@ -572,6 +595,12 @@ ZGGyWlGPqq3huRao+GLp4V8oGQncCdXzTaDM7qwFOTwIHfjRm4KtKD+3
     })
     .await
   }
+}
+
+static HIGH_FD_TEST_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+pub(crate) async fn high_fd_test_guard() -> tokio::sync::MutexGuard<'static, ()> {
+  HIGH_FD_TEST_LOCK.lock().await
 }
 
 #[cfg(feature = "tls")]

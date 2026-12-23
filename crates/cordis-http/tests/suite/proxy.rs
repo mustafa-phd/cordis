@@ -1317,6 +1317,7 @@ async fn proxy_http_interim_100_continue_does_not_corrupt_body_containing_space_
 
 #[tokio::test]
 async fn proxy_ssrf_reuses_keep_alive_across_128_hosts_beyond_pool_limit() {
+  let _fd_guard = crate::common::high_fd_test_guard().await;
   let _tls_guard = crate::common::tls_cache_read_guard().await;
   let total_reqs = Arc::new(AtomicUsize::new(0));
   let total_reqs_srv = Arc::clone(&total_reqs);
