@@ -329,10 +329,6 @@ pub(crate) fn spawn_wasm_inner_fiber(
                 (WasmPluginAbiVersion::V0_2_0, Some(v)) => {
                     WasmPluginConfig::from_entries(lower_config_value_to_entries(v)?)
                 }
-                (WasmPluginAbiVersion::V0_1_0, Some(v)) => WasmPluginConfig::from_raw(
-                    postcard::to_allocvec(v)
-                        .map_err(|e| cerr(format!("WASM_CONFIG_ENCODE_FAILED: {e}")))?,
-                ),
                 _ => WasmPluginConfig::empty(),
             };
             let observer = WasmPluginObserver::new();

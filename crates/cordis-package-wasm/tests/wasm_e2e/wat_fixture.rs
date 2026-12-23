@@ -77,7 +77,7 @@ async fn e2e_wat_component_fixture_exercises_compile_file_async_init_on_event_an
 )
 "#;
 
-    let wasm_bytes = wat::parse_str(WAT).expect("valid WAT Component Model fixture");
+    let wasm_bytes = crate::common::parse_v2_component_wat(WAT);
     let tmp_dir = std::env::temp_dir().join(format!("cordis-wasm-e2e-wat-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).expect("create temp dir");

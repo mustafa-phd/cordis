@@ -939,7 +939,7 @@ async fn wasm_plugin_observer_records_invocation_fuel_and_latency_on_normal_and_
   (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
 )
 "#;
-    let loop_wasm = wat::parse_str(loop_wat).expect("valid on-event spin WAT");
+    let loop_wasm = crate::common::parse_v2_component_wat(loop_wat);
     let compiled_loop = loader.compile_bytes("metrics-loop", &loop_wasm).unwrap();
     let trap_observer = WasmPluginObserver::new();
     let trap_comp = loader.into_component_with_observer(

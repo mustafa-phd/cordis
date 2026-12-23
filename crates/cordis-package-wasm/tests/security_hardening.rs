@@ -498,7 +498,7 @@ fn build_subscribe_in_dispose_plugin_wasm(init_topic: &str, dispose_topic: &str)
 )
 "#
     );
-    wat::parse_str(&wat).expect("valid WAT component")
+    common::parse_v2_component_wat(&wat)
 }
 
 #[tokio::test]

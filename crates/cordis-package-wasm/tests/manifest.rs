@@ -321,7 +321,7 @@ fn build_fs_mkdir_and_write_plugin_wasm(dir_path: &str, file_path: &str, data: &
 "#
     );
 
-    wat::parse_str(&wat).expect("valid fs-mkdir-and-write component WAT")
+    common::parse_v2_component_wat(&wat)
 }
 
 #[tokio::test]
@@ -549,7 +549,8 @@ async fn sibling_plugins_have_isolated_manifest_capabilities_fs_roots_and_events
         .with_fs_root("plugin-b");
 
     // Plugin A calling svc_a succeeds; calling svc_b fails capability check.
-    let wasm_call_a = common::build_service_calling_plugin_wasm("svc_a", "ping", None);
+    let wasm_call_a =
+        common::build_service_calling_plugin_wasm_with_payload("svc_a", "ping", b"hi", None);
     let compiled_a = loader
         .compile_bytes_with_manifest(&manifest_a, &wasm_call_a)
         .unwrap();
@@ -589,8 +590,10 @@ async fn sibling_plugins_have_isolated_manifest_capabilities_fs_roots_and_events
     assert_eq!(fiber_a_bad.state(), FiberState::Failed);
 
     // Plugin A payload > 64 bytes is rejected by its tightened per-plugin manifest limit.
+    let wasm_call_a_big =
+        common::build_service_calling_plugin_wasm_with_payload("svc_a", "ping", &[b'x'; 80], None);
     let compiled_a_big = loader
-        .compile_bytes_with_manifest(&manifest_a, &wasm_call_a)
+        .compile_bytes_with_manifest(&manifest_a, &wasm_call_a_big)
         .unwrap();
     let comp_a_big = loader
         .into_component_with_manifest(compiled_a_big, &manifest_a, None)
@@ -599,7 +602,7 @@ async fn sibling_plugins_have_isolated_manifest_capabilities_fs_roots_and_events
         .components()
         .use_component_with(
             comp_a_big,
-            Arc::new(WasmPluginConfig::from_raw(vec![b'x'; 80])),
+            Arc::new(WasmPluginConfig::empty()),
             FiberOptions::default(),
         )
         .unwrap();
@@ -607,8 +610,10 @@ async fn sibling_plugins_have_isolated_manifest_capabilities_fs_roots_and_events
     assert_eq!(fiber_a_big.state(), FiberState::Failed);
 
     // Plugin B with default payload limit succeeds on 80-byte payload to svc_b.
+    let wasm_call_b_big =
+        common::build_service_calling_plugin_wasm_with_payload("svc_b", "ping", &[b'x'; 80], None);
     let compiled_b_big = loader
-        .compile_bytes_with_manifest(&manifest_b, &wasm_call_b)
+        .compile_bytes_with_manifest(&manifest_b, &wasm_call_b_big)
         .unwrap();
     let comp_b_big = loader
         .into_component_with_manifest(compiled_b_big, &manifest_b, None)
@@ -938,15 +943,12 @@ async fn guest_config_schema_roundtrips_and_inspect_guest_schema_works_with_lega
             .is_none()
     );
 
-    // 4. Guest exporting invalid postcard bytes fails with Postcard error.
+    // 4. Guest exporting invalid schema returns Err.
     let bad_schema_wasm = common::build_schema_plugin_wasm(&[0xff, 0xff, 0xff]);
     let compiled_bad = loader
         .compile_bytes("schema-invalid", &bad_schema_wasm)
         .unwrap();
-    assert!(matches!(
-        loader.inspect_guest_schema(&compiled_bad).await,
-        Err(WasmHostError::Postcard(_))
-    ));
+    assert!(loader.inspect_guest_schema(&compiled_bad).await.is_err());
 
     // 5. Guest exporting oversized schema bytes (> max_payload_bytes) fails with InvalidManifest.
     let small_loader = WasmPluginLoader::new(WasmResourceLimits {
@@ -1290,6 +1292,13 @@ fn build_wasi_probing_config_schema_plugin() -> Vec<u8> {
     ))
   ))
 
+  (type $config-field-type' (enum "string-type" "int-type" "float-type" "number-type" "bool-type" "array-type" "object-type" "any-type"))
+  (export $config-field-type "config-field-type" (type $config-field-type'))
+  (type $config-field-schema' (record (field "name" string) (field "field-type" $config-field-type) (field "required" bool)))
+  (export $config-field-schema "config-field-schema" (type $config-field-schema'))
+  (type $config-schema' (record (field "fields" (list $config-field-schema)) (field "strict" bool)))
+  (export $config-schema "config-schema" (type $config-schema'))
+
   (func $init (param "config" (list u8)) (result (result (list u8) (error string)))
     (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
   )
@@ -1299,7 +1308,7 @@ fn build_wasi_probing_config_schema_plugin() -> Vec<u8> {
   (func $dispose (result (result (error string)))
     (canon lift (core func $impl_inst "dispose") (memory $memory))
   )
-  (func $schema (result (result (list u8) (error string)))
+  (func $schema (result (result (option $config-schema) (error string)))
     (canon lift (core func $impl_inst "schema") (memory $memory))
   )
 
@@ -1316,7 +1325,7 @@ fn build_wasi_probing_config_schema_plugin() -> Vec<u8> {
   (export "cordis:plugin/config-schema@0.1.0" (instance $schema_inst))
 )
 "#;
-    wat::parse_str(wat).expect("valid WASI-probing config-schema component WAT")
+    common::parse_v2_component_wat(wat)
 }
 
 #[tokio::test]
@@ -1477,19 +1486,24 @@ fn escape_wat_bytes_local(bytes: &[u8]) -> String {
 /// If `"probe_svc"."schema"` returns `Err(_)`, `schema()` propagates `Err("transient schema probe error")`
 /// so tests can verify that transient probe failures never poison the `OnceLock` schema cache.
 fn build_observable_schema_plugin_wasm(schema_bytes: &[u8], init_output: &[u8]) -> Vec<u8> {
-    let schema_hex = escape_wat_bytes_local(schema_bytes);
-    let schema_len = schema_bytes.len();
+    let (schema_data, schema_body) = common::encode_v2_schema_wat(schema_bytes);
     let init_hex = escape_wat_bytes_local(init_output);
     let init_len = init_output.len();
     let init_offset = 4096usize;
-    let schema_offset = init_offset + init_len.max(16) + 64;
-    let heap_start = (schema_offset + schema_len + 4096) & !4095;
+    let heap_start = (init_offset + init_len + 4096) & !4095;
     let pages = (heap_start / 65536) + 2;
 
     let wat = format!(
         r#"
 (component
-  (import "cordis:plugin/service@0.1.0" (instance $svc
+  (type $config-field-type' (enum "string-type" "int-type" "float-type" "number-type" "bool-type" "array-type" "object-type" "any-type"))
+  (export $config-field-type "config-field-type" (type $config-field-type'))
+  (type $config-field-schema' (record (field "name" string) (field "field-type" $config-field-type) (field "required" bool)))
+  (export $config-field-schema "config-field-schema" (type $config-field-schema'))
+  (type $config-schema' (record (field "fields" (list $config-field-schema)) (field "strict" bool)))
+  (export $config-schema "config-schema" (type $config-schema'))
+
+  (import "cordis:plugin/service@0.2.0" (instance $svc
     (export "call" (func (param "service-name" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
   ))
 
@@ -1520,8 +1534,8 @@ fn build_observable_schema_plugin_wasm(schema_bytes: &[u8], init_output: &[u8]) 
     (data (i32.const 544) "schema")
     (data (i32.const 576) "init")
     (data (i32.const 608) "transient schema probe error")
+    {schema_data}
     (data (i32.const {init_offset}) "{init_hex}")
-    (data (i32.const {schema_offset}) "{schema_hex}")
 
     (func (export "init") (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
       ;; Notify host probe_svc.init
@@ -1529,7 +1543,7 @@ fn build_observable_schema_plugin_wasm(schema_bytes: &[u8], init_output: &[u8]) 
         (i32.const 512) (i32.const 9)
         (i32.const 576) (i32.const 4)
         (i32.const 0) (i32.const 0)
-        (i32.const 1024)
+        (i32.const 768)
       )
       (i32.store (i32.const 256) (i32.const 0))
       (i32.store (i32.const 260) (i32.const {init_offset}))
@@ -1555,10 +1569,10 @@ fn build_observable_schema_plugin_wasm(schema_bytes: &[u8], init_output: &[u8]) 
         (i32.const 512) (i32.const 9)
         (i32.const 544) (i32.const 6)
         (i32.const 0) (i32.const 0)
-        (i32.const 1024)
+        (i32.const 768)
       )
       ;; If host service returned Err (discriminant != 0), propagate Err to simulate transient failure
-      (if (i32.ne (i32.load (i32.const 1024)) (i32.const 0))
+      (if (i32.ne (i32.load (i32.const 768)) (i32.const 0))
         (then
           (i32.store (i32.const 256) (i32.const 1))
           (i32.store (i32.const 260) (i32.const 608))
@@ -1566,10 +1580,7 @@ fn build_observable_schema_plugin_wasm(schema_bytes: &[u8], init_output: &[u8]) 
           (return (i32.const 256))
         )
       )
-      (i32.store (i32.const 256) (i32.const 0))
-      (i32.store (i32.const 260) (i32.const {schema_offset}))
-      (i32.store (i32.const 264) (i32.const {schema_len}))
-      (i32.const 256)
+      {schema_body}
     )
   )
 
@@ -1589,7 +1600,7 @@ fn build_observable_schema_plugin_wasm(schema_bytes: &[u8], init_output: &[u8]) 
   (func $lifted_dispose (result (result (error string)))
     (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
   )
-  (func $lifted_schema (result (result (list u8) (error string)))
+  (func $lifted_schema (result (result (option $config-schema) (error string)))
     (canon lift (core func $impl_inst "schema") (memory $memory) (realloc $realloc))
   )
 
@@ -1608,7 +1619,7 @@ fn build_observable_schema_plugin_wasm(schema_bytes: &[u8], init_output: &[u8]) 
 "#
     );
 
-    wat::parse_str(&wat).expect("valid observable config-schema component WAT")
+    common::parse_v2_component_wat(&wat)
 }
 
 #[tokio::test]
@@ -1976,17 +1987,11 @@ async fn guest_config_schema_caches_in_o1_and_does_not_poison_on_transient_or_in
     let _ = fiber_ok1.dispose().await;
     let _ = fiber_ok2.dispose().await;
 
-    // 4. Invalid postcard schema payload fails repeatedly without poisoning OnceLock.
+    // 4. Invalid schema fails repeatedly without poisoning OnceLock.
     let bad_wasm = common::build_schema_plugin_wasm(&[0xff, 0xff, 0xff]);
     let compiled_bad = loader.compile_bytes("bad-schema", &bad_wasm).unwrap();
-    assert!(matches!(
-        loader.inspect_guest_schema(&compiled_bad).await,
-        Err(WasmHostError::Postcard(_))
-    ));
-    assert!(matches!(
-        loader.inspect_guest_schema(&compiled_bad).await,
-        Err(WasmHostError::Postcard(_))
-    ));
+    assert!(loader.inspect_guest_schema(&compiled_bad).await.is_err());
+    assert!(loader.inspect_guest_schema(&compiled_bad).await.is_err());
 }
 
 #[tokio::test]

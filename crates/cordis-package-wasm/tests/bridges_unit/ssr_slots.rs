@@ -378,7 +378,7 @@ fn slot_rpc_plugin_wasm(service_name: &str) -> Vec<u8> {
 )
 "#
     );
-    wat::parse_str(&wat).expect("valid slot rpc plugin WAT")
+    crate::common::parse_v2_component_wat(&wat)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -845,7 +845,7 @@ fn trapping_slot_plugin_wasm() -> Vec<u8> {
   (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
 )
 "#;
-    wat::parse_str(wat).expect("valid trapping slot plugin WAT")
+    crate::common::parse_v2_component_wat(wat)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

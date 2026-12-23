@@ -1,5 +1,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
+mod common;
+
 use cordis_fs::{Fs, MemoryFs, WriteOptions, WriteSource};
 use cordis_package_wasm::{
     DEFAULT_MAX_KV_SNAPSHOT_BYTES, DEFAULT_MAX_KV_STORES, DEFAULT_MAX_SIGNATURE_BYTES,
@@ -66,7 +68,7 @@ fn minimal_component_bytes() -> Vec<u8> {
   (export "cordis:plugin/lifecycle@0.1.0" (instance $lc))
 )
 "#;
-    wat::parse_str(wat).expect("valid minimal component WAT")
+    common::parse_v2_component_wat(wat)
 }
 
 #[test]

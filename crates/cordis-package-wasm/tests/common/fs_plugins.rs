@@ -83,7 +83,7 @@ fn build_fs_unary_plugin_wasm(func_name: &str, virtual_path: &str) -> Vec<u8> {
 "#
     );
 
-    wat::parse_str(&wat).expect("valid fs-unary component WAT")
+    super::parse_v2_component_wat(&wat)
 }
 
 /// Builds a Component Model `.wasm` binary that reads a virtual file via `cordis:plugin/fs@0.1.0#read-file`
@@ -196,5 +196,5 @@ pub fn build_fs_writer_plugin_wasm(virtual_path: &str, data: &[u8]) -> Vec<u8> {
 "#
     );
 
-    wat::parse_str(&wat).expect("valid fs-writer component WAT")
+    super::parse_v2_component_wat(&wat)
 }

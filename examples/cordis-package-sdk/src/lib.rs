@@ -41,9 +41,6 @@ pub mod services;
 pub mod v2;
 #[cfg(all(feature = "runtime", target_arch = "wasm32"))]
 #[doc(hidden)]
-pub mod wit;
-#[cfg(all(feature = "runtime", target_arch = "wasm32"))]
-#[doc(hidden)]
 pub mod wit_v2;
 
 /// Native host testing harness available on non-`wasm32` targets for `cargo test`.

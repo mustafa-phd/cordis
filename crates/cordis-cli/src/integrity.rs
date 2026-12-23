@@ -2,21 +2,16 @@
 //! writes, plus WIT contract, JSON Schema, and WASM plugin manifest tooling.
 
 pub const DEFAULT_WIT_VERSION: &str = "0.2.0";
-pub const SUPPORTED_WIT_VERSIONS: &[&str] = &["0.2.0", "0.1.0"];
+pub const SUPPORTED_WIT_VERSIONS: &[&str] = &["0.2.0"];
 pub const CORDIS_PLUGIN_WIT_V0_2_0: &str =
     include_str!("../../cordis-package-wasm/wit/v0_2_0/cordis-plugin.wit");
-pub const CORDIS_PLUGIN_WIT_V0_1_0: &str =
-    include_str!("../../cordis-package-wasm/wit/cordis-plugin.wit");
 pub const CORDIS_PLUGIN_WIT: &str = CORDIS_PLUGIN_WIT_V0_2_0;
 
 pub fn resolve_wit_contract(version: &str) -> Result<(&'static str, &'static str), String> {
     let t = version.trim();
     match t.strip_prefix(['v', 'V']).unwrap_or(t) {
         "0.2.0" | "0.2" => Ok(("0.2.0", CORDIS_PLUGIN_WIT_V0_2_0)),
-        "0.1.0" | "0.1" => Ok(("0.1.0", CORDIS_PLUGIN_WIT_V0_1_0)),
-        o => Err(format!(
-            "unsupported WIT version {o:?} (supported: 0.2.0, 0.1.0)"
-        )),
+        o => Err(format!("unsupported WIT version {o:?} (supported: 0.2.0)")),
     }
 }
 

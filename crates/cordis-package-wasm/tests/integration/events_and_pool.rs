@@ -639,7 +639,7 @@ fn build_pool_probe_plugin_wasm() -> Vec<u8> {
   (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
 )
 "#;
-    wat::parse_str(wat).expect("valid pool probe component WAT")
+    crate::common::parse_v2_component_wat(wat)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

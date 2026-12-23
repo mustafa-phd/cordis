@@ -4,18 +4,22 @@ use alloc::vec::Vec;
 #[cfg(target_arch = "wasm32")]
 mod imp {
     use super::*;
-    use crate::wit::cordis::plugin;
+    use crate::codec::encode;
+    use crate::fs::{DirEntry, EntryType, Stats};
+    use crate::wit_v2::cordis::plugin;
 
     pub(crate) fn service_call(
         service_name: &str,
         method: &str,
-        payload: &[u8],
+        _payload: &[u8],
     ) -> Result<Vec<u8>, String> {
-        plugin::service::call(service_name, method, payload)
+        Err(alloc::format!(
+            "legacy 0.1.0 service.call({service_name}.{method}) is removed; use cordis:plugin@0.2.0 typed interfaces"
+        ))
     }
 
-    pub(crate) fn has_service(service_name: &str) -> bool {
-        plugin::service::has_service(service_name)
+    pub(crate) fn has_service(_service_name: &str) -> bool {
+        false
     }
 
     pub(crate) fn event_emit(event_name: &str, payload: &[u8]) -> Result<(), String> {
@@ -38,12 +42,38 @@ mod imp {
         plugin::fs::write_file(virtual_path, data)
     }
 
+    fn map_entry_type(et: plugin::fs::EntryType) -> EntryType {
+        match et {
+            plugin::fs::EntryType::File => EntryType::File,
+            plugin::fs::EntryType::Directory => EntryType::Directory,
+            plugin::fs::EntryType::Symlink => EntryType::Symlink,
+            plugin::fs::EntryType::Other => EntryType::Other,
+        }
+    }
+
     pub(crate) fn fs_stat(virtual_path: &str) -> Result<Vec<u8>, String> {
-        plugin::fs::stat(virtual_path)
+        let s = plugin::fs::stat(virtual_path)?;
+        encode(&Stats {
+            entry_type: map_entry_type(s.entry_type),
+            size: s.size,
+            mtime_ms: s.mtime_ms,
+            mode: s.mode,
+            ino: s.ino,
+            dev: s.dev,
+            version: s.version,
+        })
+        .map_err(String::from)
     }
 
     pub(crate) fn fs_read_dir(virtual_path: &str) -> Result<Vec<u8>, String> {
-        plugin::fs::read_dir(virtual_path)
+        let entries: Vec<DirEntry> = plugin::fs::read_dir(virtual_path)?
+            .into_iter()
+            .map(|e| DirEntry {
+                name: e.name,
+                entry_type: map_entry_type(e.entry_type),
+            })
+            .collect();
+        encode(&entries).map_err(String::from)
     }
 
     pub(crate) fn fs_mkdir(virtual_path: &str, recursive: bool) -> Result<(), String> {

@@ -255,15 +255,21 @@ async fn loader_rejects_v2_component_importing_v1_events_and_accepts_matching_ab
         .expect("loader")
         .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
 
-    // 1. Valid 0.1.0 component (imports 0.1.0 events) compiles cleanly.
-    let valid_v1 = wat::parse_str(v1_component_wat("cordis:plugin/events@0.1.0"))
-        .expect("valid v1 component WAT");
-    let compiled_v1 = loader
-        .compile_bytes("valid-v1", &valid_v1)
-        .expect("valid 0.1.0 component must compile");
-    assert_eq!(compiled_v1.abi_version(), WasmPluginAbiVersion::V0_1_0);
+    // 1. Legacy 0.1.0 component MUST be rejected now that v0.1.0 is retired.
+    let legacy_v1 = wat::parse_str(v1_component_wat("cordis:plugin/events@0.1.0"))
+        .expect("legacy v1 component WAT");
+    let err_legacy = loader
+        .compile_bytes("legacy-v1", &legacy_v1)
+        .err()
+        .expect("legacy 0.1.0 component must be rejected");
+    assert!(
+        err_legacy
+            .to_string()
+            .contains("cordis:plugin/lifecycle@0.2.0"),
+        "expected v0.2.0 lifecycle requirement error, got: {err_legacy}"
+    );
 
-    // 2. Valid 0.2.0 component (imports 0.2.0 events) compiles cleanly on the same loader.
+    // 2. Valid 0.2.0 component (imports 0.2.0 events) compiles cleanly.
     let valid_v2 = wat::parse_str(v2_component_wat("cordis:plugin/events@0.2.0"))
         .expect("valid v2 component WAT");
     let compiled_v2 = loader
@@ -295,16 +301,13 @@ async fn loader_rejects_v2_component_importing_v1_events_and_accepts_matching_ab
         "expected clear async ABI mismatch error, got: {msg_async}"
     );
 
-    // 4. Mismatched 0.1.0 component importing 0.2.0 events MUST also be rejected.
+    // 4. Legacy 0.1.0 component importing 0.2.0 events MUST also be rejected.
     let mismatched_v1 = wat::parse_str(v1_component_wat("cordis:plugin/events@0.2.0"))
         .expect("mismatched v1 component WAT");
-    let err_v1 = loader
-        .compile_bytes("mismatched-v1", &mismatched_v1)
-        .err()
-        .expect("0.1.0 component importing 0.2.0 events must fail pre-instantiation");
-    let msg_v1 = err_v1.to_string();
     assert!(
-        msg_v1.contains("ABI mismatch") && msg_v1.contains("cordis:plugin/events@0.2.0"),
-        "expected clear ABI mismatch error mentioning cordis:plugin/events@0.2.0, got: {msg_v1}"
+        loader
+            .compile_bytes("mismatched-v1", &mismatched_v1)
+            .is_err(),
+        "0.1.0 component importing 0.2.0 events must fail pre-instantiation"
     );
 }

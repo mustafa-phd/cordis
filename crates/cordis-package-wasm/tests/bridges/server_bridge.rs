@@ -17,19 +17,20 @@ async fn server_bridge_registers_dispatches_and_unregisters_routes() {
     ctx.provide_named(SERVICE_SERVER, Arc::clone(&server_svc))
         .unwrap();
 
-    let static_http_resp = encode_postcard(&HttpResponseEnvelope {
+    let static_http_resp = HttpResponseEnvelope {
         status: 200,
         status_text: "OK".to_owned(),
         headers: vec![("x-route".to_owned(), "ok".to_owned())],
         body: b"pong".to_vec(),
+    };
+    let reg_payload = encode_postcard(&RegisterRouteRequest {
+        method: "get".to_owned(),
+        path: "/api/ping".to_owned(),
+        event_name: "route:ping".to_owned(),
     })
     .unwrap();
 
-    let wasm = common::build_service_calling_plugin_wasm(
-        SERVICE_SERVER,
-        "register_route",
-        Some(&static_http_resp),
-    );
+    let wasm = common::build_http_route_plugin_wasm(&reg_payload, &static_http_resp);
     let loader = WasmPluginLoader::with_defaults()
         .unwrap()
         .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
@@ -41,12 +42,7 @@ async fn server_bridge_registers_dispatches_and_unregisters_routes() {
         Some(observer.clone()),
     );
 
-    let cfg = WasmPluginConfig::from_value(&RegisterRouteRequest {
-        method: "get".to_owned(),
-        path: "/api/ping".to_owned(),
-        event_name: "route:ping".to_owned(),
-    })
-    .unwrap();
+    let cfg = WasmPluginConfig::empty();
 
     let fiber = ctx
         .components()
@@ -445,20 +441,21 @@ async fn server_route_registry_late_binds_mounts_detaches_and_reattaches() {
     let server_svc = Arc::new(server_rpc_service(registry.clone()));
     ctx.provide_named(SERVICE_SERVER, server_svc).unwrap();
 
-    let static_http_resp = encode_postcard(&HttpResponseEnvelope {
+    let static_http_resp = HttpResponseEnvelope {
         status: 200,
         status_text: "OK".to_owned(),
         headers: vec![("content-type".to_owned(), "text/plain".to_owned())],
         body: b"late-bound-ok".to_vec(),
+    };
+    let reg_payload = encode_postcard(&RegisterRouteRequest {
+        method: "GET".to_owned(),
+        path: "/api/late".to_owned(),
+        event_name: "route:late".to_owned(),
     })
     .unwrap();
 
     // 1. Preload WASM plugin BEFORE any Server / WasmHttpBridge exists.
-    let wasm = common::build_service_calling_plugin_wasm(
-        SERVICE_SERVER,
-        "register_route",
-        Some(&static_http_resp),
-    );
+    let wasm = common::build_http_route_plugin_wasm(&reg_payload, &static_http_resp);
     let loader = WasmPluginLoader::with_defaults()
         .unwrap()
         .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
@@ -469,12 +466,7 @@ async fn server_route_registry_late_binds_mounts_detaches_and_reattaches() {
         Inject::from([SERVICE_SERVER]),
         Some(observer.clone()),
     );
-    let cfg = WasmPluginConfig::from_value(&RegisterRouteRequest {
-        method: "GET".to_owned(),
-        path: "/api/late".to_owned(),
-        event_name: "route:late".to_owned(),
-    })
-    .unwrap();
+    let cfg = WasmPluginConfig::empty();
     let fiber = ctx
         .components()
         .use_component_with(component, Arc::new(cfg), FiberOptions::default())

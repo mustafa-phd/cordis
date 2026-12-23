@@ -210,7 +210,7 @@ fn build_wasi_stdio_v1_plugin(
 )
 "#
     );
-    wat::parse_str(&wat).expect("valid v0.1.0 WASI stdio WAT component")
+    crate::common::parse_v2_component_wat(&wat)
 }
 
 /// Builds a Component Model v0.2.0 plugin that writes to stderr and traps inside
@@ -976,7 +976,7 @@ fn build_checked_stdio_pooled_plugin(
 "#
     );
 
-    wat::parse_str(&wat).expect("valid checked-stdio pooled component WAT")
+    crate::common::parse_v2_component_wat(&wat)
 }
 
 #[tokio::test]
@@ -1341,7 +1341,7 @@ fn build_wasi_env_args_clocks_probe_plugin() -> Vec<u8> {
   (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
 )
 "#;
-    wat::parse_str(wat).expect("valid WASI env/args/clocks probe component WAT")
+    crate::common::parse_v2_component_wat(wat)
 }
 
 fn decode_probe_output(bytes: &[u8]) -> (u32, u32, u64, u64) {

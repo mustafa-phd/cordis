@@ -193,18 +193,6 @@ async fn timer_bridge_propagates_event_hops_and_terminates_recursive_timer_loop(
         delivery_errors_clone.lock().unwrap().push(err.to_string());
     });
 
-    let wasm = common::build_timer_hop_loop_plugin_wasm("timer:loop");
-    let loader = WasmPluginLoader::new(limits)
-        .unwrap()
-        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
-        .with_allowed_events(["timer:loop"]);
-    let compiled = loader.compile_bytes("timer-hop-loop", &wasm).unwrap();
-    let comp = loader.into_component_with_observer(
-        compiled,
-        Inject::from([SERVICE_TIMER]),
-        Some(observer.clone()),
-    );
-
     // Build nested payloads so each hop schedules the next timer with a valid ScheduleTimerRequest.
     let hop4_req = encode_postcard(&ScheduleTimerRequest {
         delay_ms: 5,
@@ -233,6 +221,21 @@ async fn timer_bridge_propagates_event_hops_and_terminates_recursive_timer_loop(
         payload: hop2_req,
         repeat: false,
     };
+
+    let wasm = common::build_timer_hop_loop_plugin_wasm_with_payload(
+        "timer:loop",
+        &encode_postcard(&hop1_req).unwrap(),
+    );
+    let loader = WasmPluginLoader::new(limits)
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+        .with_allowed_events(["timer:loop"]);
+    let compiled = loader.compile_bytes("timer-hop-loop", &wasm).unwrap();
+    let comp = loader.into_component_with_observer(
+        compiled,
+        Inject::from([SERVICE_TIMER]),
+        Some(observer.clone()),
+    );
 
     let fiber = ctx
         .components()

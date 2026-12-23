@@ -179,7 +179,7 @@ async fn ssr_bridge_caches_sorted_snapshot_dispatches_concurrently_and_dedupes()
 )
 "#
         );
-        wat::parse_str(&wat).expect("valid head hook rpc plugin WAT")
+        crate::common::parse_v2_component_wat(&wat)
     }
 
     let ctx = Context::new();
@@ -503,7 +503,7 @@ async fn collect_head_elements_sanitizes_malicious_hrefs_before_dedupe() {
   (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
 )
 "#;
-    let wasm_bytes = wat::parse_str(wat).expect("valid WAT");
+    let wasm_bytes = crate::common::parse_v2_component_wat(wat);
 
     let ctx = Context::new();
     ctx.provide_named(
@@ -765,7 +765,7 @@ async fn collect_head_elements_enforces_pre_decode_wire_cap_and_element_byte_quo
   (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
 )
 "#;
-    let wasm_bytes = wat::parse_str(wat).expect("valid WAT");
+    let wasm_bytes = crate::common::parse_v2_component_wat(wat);
 
     let ctx = Context::new();
     ctx.provide_named(
