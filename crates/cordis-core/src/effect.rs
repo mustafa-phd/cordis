@@ -670,6 +670,9 @@ impl EffectEntry {
   }
 
   pub(crate) fn has_async_disposer(self: &Arc<Self>) -> bool {
+    if !self.has_async_subtree || self.disposed.load(Ordering::SeqCst) {
+      return false;
+    }
     let mut stack = vec![Arc::clone(self)];
     while let Some(c) = stack.pop() {
       if !c.has_async_subtree || c.disposed.load(Ordering::SeqCst) {

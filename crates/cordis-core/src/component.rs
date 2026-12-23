@@ -733,14 +733,15 @@ impl ComponentRegistry {
     let component = self.inner.resolve_alias(component);
     let owner = self.ctx.use_site();
     owner.fiber().assert_running_generation(owner.generation())?;
-    let name = component.name.clone().unwrap_or_else(|| format!("component#{}", component.id));
-    let provs = declared_provisions(&owner, &component.provide);
-    self.inner.detect_cycle_for(0, &name, &owner, &component.inject, &provs)?;
+    if component.inject.has_required() && !component.provide.is_empty() {
+      let name = component.name.clone().unwrap_or_else(|| format!("component#{}", component.id));
+      let provs = declared_provisions(&owner, &component.provide);
+      self.inner.detect_cycle_for(0, &name, &owner, &component.inject, &provs)?;
+    }
     let runtime = self.inner.get_or_insert_runtime(&component);
     let fiber = Fiber::new_child(owner.clone(), runtime.clone(), config, component.inject, options);
     runtime.add_fiber(fiber.clone());
     let f_disp = fiber.clone();
-    let label = format!("fiber({})", fiber.name());
     let parent_disp = match owner.fiber().effect_in_context(
       &owner,
       move || {
@@ -751,7 +752,7 @@ impl ComponentRegistry {
           })
         }))
       },
-      Some(&label),
+      Some("fiber"),
     ) {
       Ok(d) => d,
       Err(e) => {

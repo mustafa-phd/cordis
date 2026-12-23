@@ -24,6 +24,7 @@ mod lock;
 mod o1_arenas_and_routing;
 mod optional_inject;
 mod perf_indexes_and_fast_path;
+mod perf_lazy_snapshots_and_fiber_state;
 mod plugin;
 mod provider_reload_and_contenders;
 mod runtime_fixes_hooks_events;

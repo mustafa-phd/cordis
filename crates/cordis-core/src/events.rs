@@ -7,7 +7,7 @@ use crate::effect::{Disposable, EffectEntry, EffectOutput};
 use crate::error::{AggregateError, CoreError};
 use crate::fast_hash::FastHashMap;
 use crate::lock::lock;
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, join_all, ready};
 #[cfg(feature = "raw-events")]
@@ -295,7 +295,13 @@ fn try_cached_from<F: Clone + Send + Sync + 'static>(typed: &Option<ArcAny>, mix
   mixed.then(entries).flatten().map(TypedLookup::Fallback)
 }
 
-type BucketCell = Arc<ArcSwap<BucketSnapshot>>;
+#[derive(Default)]
+struct BucketCellInner {
+  count: AtomicUsize,
+  snapshot: ArcSwapOption<BucketSnapshot>,
+}
+
+type BucketCell = Arc<BucketCellInner>;
 
 #[derive(Clone, Default)]
 struct TopicIndex {
@@ -310,6 +316,7 @@ struct EventBucket {
   snapshot: Option<Arc<[Arc<HookEntry>]>>,
   typed: Option<ArcAny>,
   mixed: bool,
+  dirty: bool,
   types: Vec<TypeId>,
 }
 
@@ -320,13 +327,18 @@ impl EventBucket {
 
   fn publish(&mut self) {
     let entries = self.ensure_snapshot();
-    self.cell.store(Arc::new(BucketSnapshot { entries, typed: self.typed.clone(), mixed: self.mixed }));
+    self.dirty = false;
+    self.cell.snapshot.store(Some(Arc::new(BucketSnapshot { entries, typed: self.typed.clone(), mixed: self.mixed })));
   }
 
-  fn clear_cache(&mut self) {
+  fn invalidate(&mut self) {
     self.snapshot = None;
     self.typed = None;
     self.mixed = false;
+    if !self.dirty {
+      self.dirty = true;
+      self.cell.snapshot.store(None);
+    }
   }
 }
 
@@ -411,8 +423,16 @@ impl EventBus {
       } else {
         is_new = true;
         let arc_name: Arc<str> = Arc::from(name);
-        let k =
-          state.buckets.push_back(EventBucket { name: Arc::clone(&arc_name), cell: Arc::new(ArcSwap::default()), entries: Chain::new(), snapshot: None, typed: None, mixed: false, types: Vec::new() });
+        let k = state.buckets.push_back(EventBucket {
+          name: Arc::clone(&arc_name),
+          cell: Arc::new(BucketCellInner::default()),
+          entries: Chain::new(),
+          snapshot: None,
+          typed: None,
+          mixed: false,
+          dirty: true,
+          types: Vec::new(),
+        });
         state.by_name.insert(arc_name, k);
         k
       };
@@ -425,24 +445,25 @@ impl EventBus {
     };
     let bucket = state.buckets.get_mut(bkey).expect("bucket exists");
     let ekey = if prepend { bucket.entries.push_front(Arc::clone(&entry)) } else { bucket.entries.push_back(Arc::clone(&entry)) };
-    bucket.clear_cache();
+    bucket.invalidate();
+    bucket.cell.count.fetch_add(1, Ordering::Release);
     let _ = entry.slot.set((bkey, ekey));
-    bucket.publish();
     self.index_bucket_locked(bucket, is_new, new_tid);
     self.total_hooks.fetch_add(1, Ordering::Release);
     (bkey, ekey)
   }
 
   fn remove_slots_locked(&self, state: &mut BusState, slots: &[(Key, Key)]) {
-    let (mut touched, mut removed_count) = (Vec::new(), 0usize);
+    let (mut touched, mut removed_count): (Vec<(Key, usize)>, usize) = (Vec::new(), 0);
     for &(bkey, ekey) in slots {
       if let Some(bucket) = state.buckets.get_mut(bkey)
         && bucket.entries.remove(ekey).is_some()
       {
         removed_count += 1;
-        bucket.clear_cache();
-        if !touched.contains(&bkey) {
-          touched.push(bkey);
+        if let Some((_, count)) = touched.iter_mut().find(|(k, _)| *k == bkey) {
+          *count += 1;
+        } else {
+          touched.push((bkey, 1));
         }
       }
     }
@@ -450,9 +471,10 @@ impl EventBus {
       return;
     }
     let mut emptied = Vec::new();
-    for bkey in touched {
+    for (bkey, count) in touched {
       if state.buckets.get(bkey).is_some_and(|b| b.entries.is_empty()) {
         if let Some(removed) = state.buckets.remove(bkey) {
+          removed.cell.count.fetch_sub(count, Ordering::Release);
           state.by_name.remove(&removed.name);
           for &tid in &removed.types {
             state.by_type.remove(&tid);
@@ -460,13 +482,14 @@ impl EventBus {
           emptied.push(removed);
         }
       } else if let Some(bucket) = state.buckets.get_mut(bkey) {
-        bucket.publish();
+        bucket.cell.count.fetch_sub(count, Ordering::Release);
+        bucket.invalidate();
       }
     }
     if !emptied.is_empty() {
       let mut next = (**self.index.load()).clone();
       for bucket in emptied {
-        bucket.cell.store(Arc::new(BucketSnapshot::default()));
+        bucket.cell.snapshot.store(None);
         next.by_name.remove(&bucket.name);
         for tid in bucket.types {
           next.by_type.remove(&tid);
@@ -502,8 +525,9 @@ impl EventBus {
     {
       let index = self.index.load();
       if let Some(cell) = index.by_type.get(&tid) {
-        let snap = cell.load();
-        if let Some(hit) = try_cached_from::<F>(&snap.typed, snap.mixed, || Some(Arc::clone(&snap.entries))) {
+        if let Some(snap) = cell.snapshot.load().as_deref()
+          && let Some(hit) = try_cached_from::<F>(&snap.typed, snap.mixed, || Some(Arc::clone(&snap.entries)))
+        {
           return hit;
         }
       } else if !index.by_name.contains_key(E::NAME) {
@@ -556,13 +580,33 @@ impl EventBus {
     self.encode_raw(name, enc, payload).map(|r| r.and_then(|b| f(b)))
   }
 
+  #[cfg(feature = "raw-events")]
+  fn snapshot_by_name(&self, name: &str) -> Option<Arc<[Arc<HookEntry>]>> {
+    if self.is_empty() {
+      return None;
+    }
+    {
+      let index = self.index.load();
+      let cell = index.by_name.get(name)?;
+      if let Some(snap) = cell.snapshot.load().as_deref() {
+        return Some(Arc::clone(&snap.entries));
+      }
+    }
+    let mut state = lock(&self.state);
+    let bkey = *state.by_name.get(name)?;
+    let bucket = state.buckets.get_mut(bkey)?;
+    let entries = bucket.ensure_snapshot();
+    bucket.publish();
+    Some(entries)
+  }
+
   #[inline]
   pub(crate) fn listener_count_of<E: EventKey>(&self) -> usize {
     if self.is_empty() {
       return 0;
     }
     let index = self.index.load();
-    index.by_type.get(&TypeId::of::<E>()).or_else(|| index.by_name.get(E::NAME)).map_or(0, |cell| cell.load().entries.len())
+    index.by_type.get(&TypeId::of::<E>()).or_else(|| index.by_name.get(E::NAME)).map_or(0, |cell| cell.count.load(Ordering::Acquire))
   }
 
   #[inline]
@@ -737,7 +781,7 @@ impl EventEmitter {
     self.listener_count(name) > 0
   }
   pub fn listener_count(&self, name: &str) -> usize {
-    if self.bus.is_empty() { 0 } else { self.bus.index.load().by_name.get(name).map_or(0, |cell| cell.load().entries.len()) }
+    if self.bus.is_empty() { 0 } else { self.bus.index.load().by_name.get(name).map_or(0, |cell| cell.count.load(Ordering::Acquire)) }
   }
   #[inline]
   pub fn has_hooks_of<E: EventKey>(&self) -> bool {
@@ -874,7 +918,7 @@ impl EventEmitter {
 
   #[cfg(feature = "raw-events")]
   pub fn emit_raw(&self, name: &str, payload: Arc<[u8]>) -> Result<(), AggregateError> {
-    let Some(entries) = (!self.bus.is_empty()).then(|| self.bus.index.load().by_name.get(name).map(|cell| Arc::clone(&cell.load().entries))).flatten() else {
+    let Some(entries) = self.bus.snapshot_by_name(name) else {
       return Ok(());
     };
     let scope = self.ctx.scope_ref();
