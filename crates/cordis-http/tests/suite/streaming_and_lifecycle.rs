@@ -1084,6 +1084,67 @@ mod errors_and_timeouts {
     let resp = req_fut.await.unwrap();
     assert_eq!(resp.status, 200);
     assert_eq!(resp.text().await.unwrap(), "ok");
+
+    // 3. connect_timeout without headers_timeout/timeout still does NOT abort pending response headers
+    let req_no_hdr_to = http.request(&slow_headers_url, RequestConfig::new().connect_timeout(50));
+    tokio::pin!(req_no_hdr_to);
+    tokio::select! {
+      res = &mut req_no_hdr_to => panic!("request finished before server released headers: {res:?}"),
+      () = slow_headers_received.notified() => {}
+    }
+    assert!(tokio::time::timeout(Duration::from_millis(120), &mut req_no_hdr_to).await.is_err(), "connect_timeout alone must not abort response headers");
+    slow_headers_release.notify_one();
+    let resp_no_hdr_to = req_no_hdr_to.await.unwrap();
+    assert_eq!(resp_no_hdr_to.status, 200);
+    assert_eq!(resp_no_hdr_to.text().await.unwrap(), "ok");
+  }
+
+  #[cfg(feature = "tls")]
+  #[tokio::test]
+  async fn connect_timeout_enforced_independently_during_stalled_tls_connect() {
+    use std::time::Instant;
+
+    let _tls_guard = tls_cache_read_guard().await;
+    // Raw TCP server that accepts connections and stalls before replying to TLS ClientHello.
+    let stalled_tls = spawn_raw_server(|sock| async move {
+      let _keep = sock;
+      std::future::pending::<()>().await;
+    })
+    .await;
+
+    let ctx = Context::new();
+    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+    let https_url = format!("https://127.0.0.1:{}/stall-tls", stalled_tls.port());
+
+    // 1. Short connect_timeout (80ms) must fire even when total timeout (5000ms) is much longer.
+    let start = Instant::now();
+    let err = tokio::time::timeout(Duration::from_secs(3), http.request(&https_url, RequestConfig::new().connect_timeout(80).timeout(5_000)))
+      .await
+      .expect("connect_timeout must fire well before total timeout")
+      .unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::Timeout));
+    assert_eq!(err.timeout_ms(), Some(80));
+    assert!(start.elapsed() < Duration::from_secs(2), "expected failure near 80ms connect_timeout, elapsed={:?}", start.elapsed());
+
+    // 2. Short connect_timeout (80ms) must fire even when explicit headers_timeout (5000ms) is much longer.
+    let start_hdr = Instant::now();
+    let err_hdr = tokio::time::timeout(Duration::from_secs(3), http.request(&https_url, RequestConfig::new().connect_timeout(80).headers_timeout(5_000)))
+      .await
+      .expect("connect_timeout must fire well before headers_timeout")
+      .unwrap_err();
+    assert_eq!(err_hdr.code(), Some(HttpErrorCode::Timeout));
+    assert_eq!(err_hdr.timeout_ms(), Some(80));
+    assert!(start_hdr.elapsed() < Duration::from_secs(2), "expected failure near 80ms connect_timeout, elapsed={:?}", start_hdr.elapsed());
+
+    // 3. When connect_timeout is unset, stalled connect falls back to total timeout / headers_timeout.
+    let start_fb = Instant::now();
+    let err_fb =
+      tokio::time::timeout(Duration::from_secs(3), http.request(&https_url, RequestConfig::new().timeout(80))).await.expect("fallback timeout must fire when connect_timeout is unset").unwrap_err();
+    assert_eq!(err_fb.code(), Some(HttpErrorCode::Timeout));
+    assert_eq!(err_fb.timeout_ms(), Some(80));
+    assert!(start_fb.elapsed() < Duration::from_secs(2), "expected fallback failure near 80ms, elapsed={:?}", start_fb.elapsed());
+
+    ctx.fiber().dispose().await.unwrap();
   }
 
   #[tokio::test]

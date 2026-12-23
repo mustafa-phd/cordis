@@ -862,3 +862,144 @@ async fn direct_ssrf_pins_validated_socket_addr_without_second_dns_lookup() {
 
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn allow_loopback_permits_loopback_hostnames_but_blocks_metadata_internal_and_local() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let resolve_calls = Arc::new(AtomicUsize::new(0));
+  let calls_r = Arc::clone(&resolve_calls);
+  let dns_cache = SsrfDnsCache::with_config_and_resolver(DnsCacheConfig { capacity: 16, ttl: Duration::ZERO }, move |_host, _| {
+    calls_r.fetch_add(1, Ordering::SeqCst);
+    Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+  });
+
+  // Metadata, *.internal, *.local, and empty hostnames must be rejected BEFORE DNS resolution
+  // even when allow_loopback is true.
+  for blocked in ["metadata.google.internal", "METADATA.GOOGLE.INTERNAL.", "foo.internal", "bar.baz.INTERNAL.", "printer.local", "PRINTER.LOCAL.", "", "."] {
+    let err = dns_cache.resolve_and_validate(blocked, 80, true).await.expect_err(&format!("expected BlockedHostname for {blocked:?} with allow_loopback=true"));
+    assert!(matches!(err, SsrfError::BlockedHostname { .. }), "expected BlockedHostname for {blocked:?}, got: {err:?}");
+  }
+  assert_eq!(resolve_calls.load(Ordering::SeqCst), 0, "blocked metadata/internal/local hostnames must be rejected before DNS resolution");
+
+  // Loopback hostnames are permitted when allow_loopback is true.
+  for allowed in ["localhost", "LOCALHOST.", "sub.localhost", "a.b.LOCALHOST."] {
+    let addrs = dns_cache.resolve_and_validate(allowed, 80, true).await.unwrap_or_else(|e| panic!("expected {allowed:?} to be permitted with allow_loopback=true, got: {e:?}"));
+    assert_eq!(addrs, vec!["127.0.0.1:80".parse().unwrap()]);
+  }
+  assert_eq!(resolve_calls.load(Ordering::SeqCst), 4);
+
+  // With allow_loopback=false, both loopback and metadata/internal/local hostnames are blocked.
+  resolve_calls.store(0, Ordering::SeqCst);
+  for blocked in ["localhost", "sub.localhost", "metadata.google.internal", "foo.internal", "printer.local"] {
+    let err = dns_cache.resolve_and_validate(blocked, 80, false).await.expect_err(&format!("expected BlockedHostname for {blocked:?} with allow_loopback=false"));
+    assert!(matches!(err, SsrfError::BlockedHostname { .. }), "expected BlockedHostname for {blocked:?}, got: {err:?}");
+  }
+  assert_eq!(resolve_calls.load(Ordering::SeqCst), 0);
+
+  // End-to-end transport check with block_private_ips=true and allow_loopback=true.
+  let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).dns_cache(dns_cache)).unwrap();
+  for blocked_url in ["http://metadata.google.internal/latest/meta-data/", "http://METADATA.GOOGLE.INTERNAL./", "http://foo.internal/secret", "http://printer.local/status"] {
+    let err = transport.fetch(Url::parse(blocked_url).unwrap(), direct_fetch_init(None, true, true, Some(true))).await.expect_err(&format!("expected SSRF rejection for {blocked_url}"));
+    assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
+    assert!(err.message().starts_with(SSRF_BLOCKED_PREFIX), "unexpected error for {blocked_url}: {}", err.message());
+  }
+  assert_eq!(resolve_calls.load(Ordering::SeqCst), 0, "end-to-end blocked metadata/internal/local requests must not invoke DNS");
+
+  transport.close();
+}
+
+#[tokio::test]
+async fn unpinned_keep_alive_pool_isolated_from_pinned_addrs_http() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let srv_a = spawn_keep_alive_server("server-a").await;
+  let srv_b = spawn_keep_alive_server("server-b").await;
+  let url = Url::parse(&format!("http://127.0.0.1:{}/probe", srv_a.addr().port())).unwrap();
+
+  // Order 1: unpinned keep-alive request to server A, then pinned request for same URL to server B.
+  let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
+  let r1 = transport.fetch(url.clone(), direct_fetch_init(None, false, false, Some(true))).await.unwrap();
+  assert_eq!(r1.text().await.unwrap(), "server-a");
+  assert_eq!(srv_a.accepted_conns(), 1);
+  assert_eq!(srv_a.total_reqs.load(Ordering::SeqCst), 1);
+
+  let r2 = transport.fetch(url.clone(), direct_fetch_init(Some(vec![srv_b.addr()]), false, false, Some(true))).await.unwrap();
+  assert_eq!(r2.text().await.unwrap(), "server-b", "pinned request must not reuse idle unpinned keep-alive socket to server A");
+  assert_eq!(srv_b.accepted_conns(), 1);
+  assert_eq!(srv_b.total_reqs.load(Ordering::SeqCst), 1);
+  assert_eq!(srv_a.total_reqs.load(Ordering::SeqCst), 1);
+
+  // Follow-up unpinned request still reuses server A's keep-alive connection.
+  let r3 = transport.fetch(url.clone(), direct_fetch_init(None, false, false, Some(true))).await.unwrap();
+  assert_eq!(r3.text().await.unwrap(), "server-a");
+  assert_eq!(srv_a.accepted_conns(), 1, "unpinned keep-alive requests must continue sharing their socket");
+  assert_eq!(srv_a.total_reqs.load(Ordering::SeqCst), 2);
+  transport.close();
+
+  // Order 2 (reverse): pinned keep-alive request to server B first, then unpinned request to server A.
+  let transport2 = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
+  let r_pin = transport2.fetch(url.clone(), direct_fetch_init(Some(vec![srv_b.addr()]), false, false, Some(true))).await.unwrap();
+  assert_eq!(r_pin.text().await.unwrap(), "server-b");
+
+  let r_unpin = transport2.fetch(url, direct_fetch_init(None, false, false, Some(true))).await.unwrap();
+  assert_eq!(r_unpin.text().await.unwrap(), "server-a", "unpinned request must not reuse idle pinned keep-alive socket to server B");
+  transport2.close();
+}
+
+#[cfg(feature = "tls")]
+#[tokio::test]
+async fn unpinned_keep_alive_pool_isolated_from_pinned_addrs_tls() {
+  use std::io::{Read, Write};
+
+  use cordis_http::HttpTlsConfig;
+
+  use crate::common::tls_pki::{TEST_CA_CERT_PEM, build_default_tls_server_config, spawn_tls_raw_server};
+
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let spawn_tls_ka = |tag: &'static str| async move {
+    spawn_tls_raw_server(build_default_tls_server_config(), move |stream| {
+      let mut buf = [0u8; 4096];
+      loop {
+        let n = match stream.read(&mut buf) {
+          Ok(0) | Err(_) => break,
+          Ok(n) => n,
+        };
+        let req = String::from_utf8_lossy(&buf[..n]);
+        let wants_close = req.lines().any(|line| line.split_once(':').is_some_and(|(k, v)| k.eq_ignore_ascii_case("connection") && v.trim().eq_ignore_ascii_case("close")));
+        let conn_hdr = if wants_close { "close" } else { "keep-alive" };
+        let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n{tag}", tag.len());
+        if stream.write_all(resp.as_bytes()).is_err() || stream.flush().is_err() || wants_close {
+          break;
+        }
+      }
+    })
+    .await
+  };
+
+  let srv_a = spawn_tls_ka("tls-server-a").await;
+  let srv_b = spawn_tls_ka("tls-server-b").await;
+  let url = Url::parse(&format!("https://127.0.0.1:{}/probe", srv_a.port())).unwrap();
+  let tls = HttpTlsConfig::new().with_webpki_roots(false).with_custom_ca_pem(TEST_CA_CERT_PEM.as_bytes());
+
+  // 1. Default transport TLS pool (`direct[0]`): unpinned -> pinned -> unpinned.
+  let transport_default = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).tls(tls.clone())).unwrap();
+  let d1 = transport_default.fetch(url.clone(), direct_fetch_init(None, false, false, Some(true))).await.unwrap();
+  assert_eq!(d1.text().await.unwrap(), "tls-server-a");
+  let d2 = transport_default.fetch(url.clone(), direct_fetch_init(Some(vec![srv_b.addr()]), false, false, Some(true))).await.unwrap();
+  assert_eq!(d2.text().await.unwrap(), "tls-server-b", "pinned TLS request must not reuse idle unpinned keep-alive socket");
+  let d3 = transport_default.fetch(url.clone(), direct_fetch_init(None, false, false, Some(true))).await.unwrap();
+  assert_eq!(d3.text().await.unwrap(), "tls-server-a");
+  transport_default.close();
+
+  // 2. Per-request custom TLS pool (`ClientPoolKey::DirectTls`): unpinned -> pinned.
+  let transport_custom = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
+  let mut init_unpin = direct_fetch_init(None, false, false, Some(true));
+  init_unpin.tls = Some(Arc::new(tls.clone()));
+  let c1 = transport_custom.fetch(url.clone(), init_unpin).await.unwrap();
+  assert_eq!(c1.text().await.unwrap(), "tls-server-a");
+
+  let mut init_pin = direct_fetch_init(Some(vec![srv_b.addr()]), false, false, Some(true));
+  init_pin.tls = Some(Arc::new(tls));
+  let c2 = transport_custom.fetch(url, init_pin).await.unwrap();
+  assert_eq!(c2.text().await.unwrap(), "tls-server-b", "pinned custom-TLS request must not reuse idle unpinned DirectTls socket");
+  transport_custom.close();
+}

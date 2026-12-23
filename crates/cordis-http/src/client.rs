@@ -93,15 +93,20 @@ mod native {
       Self(host.trim().trim_matches(|c| c == '[' || c == ']').trim_end_matches('.').to_ascii_lowercase(), port, bp, bp && lb, is_proxy)
     }
   }
+  #[derive(Clone, PartialEq, Eq)]
+  enum PinBinding {
+    Unpinned,
+    Pinned(Vec<SocketAddr>),
+  }
   struct PinEntry {
-    addrs: Vec<SocketAddr>,
-    norm: Vec<SocketAddr>,
+    addrs: Option<Vec<SocketAddr>>,
+    binding: PinBinding,
     active: usize,
   }
   #[derive(Clone)]
   struct WorkerPinTable {
     active: Rc<RefCell<HashMap<PinKey, PinEntry>>>,
-    bound: Rc<RefCell<LruCache<PinKey, Vec<SocketAddr>>>>,
+    bound: Rc<RefCell<LruCache<PinKey, PinBinding>>>,
   }
   struct PinGuard(Rc<RefCell<HashMap<PinKey, PinEntry>>>, PinKey);
   impl Drop for PinGuard {
@@ -119,35 +124,112 @@ mod native {
     fn new() -> Self {
       Self { active: Rc::new(RefCell::new(HashMap::new())), bound: Rc::new(RefCell::new(LruCache::with_capacity(4096))) }
     }
-    fn acquire(&self, key: PinKey, addrs: Vec<SocketAddr>, track_ka: bool) -> Option<PinGuard> {
-      let mut norm = addrs.clone();
-      norm.sort_unstable();
-      norm.dedup();
-      if self.active.borrow().get(&key).is_some_and(|e| e.norm != norm) {
+    fn acquire_binding(&self, key: PinKey, binding: PinBinding, addrs: Option<Vec<SocketAddr>>, track_ka: bool) -> Option<PinGuard> {
+      if self.active.borrow().get(&key).is_some_and(|e| e.binding != binding) {
         return None;
       }
       if track_ka {
         let mut b = self.bound.borrow_mut();
         if let Some(prev) = b.get(&key) {
-          if *prev != norm {
+          if *prev != binding {
             return None;
           }
-        } else if !norm.is_empty() {
-          b.insert(key.clone(), norm.clone());
+        } else {
+          let record = match &binding {
+            PinBinding::Unpinned => true,
+            PinBinding::Pinned(norm) => !norm.is_empty(),
+          };
+          if record {
+            b.insert(key.clone(), binding.clone());
+          }
         }
       }
-      self.active.borrow_mut().entry(key.clone()).and_modify(|e| e.active += 1).or_insert(PinEntry { addrs, norm, active: 1 });
+      self.active.borrow_mut().entry(key.clone()).and_modify(|e| e.active += 1).or_insert(PinEntry { addrs, binding, active: 1 });
       Some(PinGuard(Rc::clone(&self.active), key))
     }
-    fn has_unpinned_conflict(&self, key: &PinKey, track_ka: bool) -> bool {
-      self.active.borrow().contains_key(key) || (track_ka && self.bound.borrow_mut().get(key).is_some())
+    fn acquire(&self, key: PinKey, addrs: Vec<SocketAddr>, track_ka: bool) -> Option<PinGuard> {
+      let mut norm = addrs.clone();
+      norm.sort_unstable();
+      norm.dedup();
+      self.acquire_binding(key, PinBinding::Pinned(norm), Some(addrs), track_ka)
+    }
+    fn acquire_unpinned(&self, key: PinKey, track_ka: bool) -> Option<PinGuard> {
+      self.acquire_binding(key, PinBinding::Unpinned, None, track_ka)
     }
     fn lookup(&self, host: &str, port: u16, bp: bool, lb: bool, is_proxy: bool) -> Option<Vec<SocketAddr>> {
-      self.active.borrow().get(&PinKey::new(host, port, bp, lb, is_proxy)).map(|e| e.addrs.clone())
+      self.active.borrow().get(&PinKey::new(host, port, bp, lb, is_proxy)).and_then(|e| e.addrs.clone())
     }
     fn clear(&self) {
       self.active.borrow_mut().clear();
       self.bound.borrow_mut().drain_all();
+    }
+  }
+
+  #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+  struct TimeoutKey(String, u16);
+  impl TimeoutKey {
+    fn new(host: &str, port: u16) -> Self {
+      Self(host.trim().trim_matches(|c| c == '[' || c == ']').trim_end_matches('.').to_ascii_lowercase(), port)
+    }
+  }
+  struct TimeoutEntry {
+    ms: Option<u64>,
+    active: usize,
+  }
+  #[derive(Clone)]
+  struct WorkerTimeoutTable(Rc<RefCell<HashMap<TimeoutKey, TimeoutEntry>>>);
+  struct TimeoutGuard(Rc<RefCell<HashMap<TimeoutKey, TimeoutEntry>>>, TimeoutKey);
+  impl Drop for TimeoutGuard {
+    fn drop(&mut self) {
+      let mut m = self.0.borrow_mut();
+      if let Some(e) = m.get_mut(&self.1) {
+        e.active = e.active.saturating_sub(1);
+        if e.active == 0 {
+          m.remove(&self.1);
+        }
+      }
+    }
+  }
+  impl WorkerTimeoutTable {
+    fn new() -> Self {
+      Self(Rc::new(RefCell::new(HashMap::new())))
+    }
+    fn acquire(&self, key: TimeoutKey, ms: Option<u64>) -> Option<TimeoutGuard> {
+      let mut m = self.0.borrow_mut();
+      if m.get(&key).is_some_and(|e| e.ms != ms) {
+        return None;
+      }
+      m.entry(key.clone()).and_modify(|e| e.active += 1).or_insert(TimeoutEntry { ms, active: 1 });
+      Some(TimeoutGuard(Rc::clone(&self.0), key))
+    }
+    fn lookup(&self, host: &str, port: u16) -> Option<u64> {
+      self.0.borrow().get(&TimeoutKey::new(host, port)).and_then(|e| e.ms)
+    }
+    fn clear(&self) {
+      self.0.borrow_mut().clear();
+    }
+  }
+
+  #[derive(Clone)]
+  struct TimeoutConnector<S> {
+    inner: S,
+    fixed_ms: Option<u64>,
+    timeouts: Option<WorkerTimeoutTable>,
+  }
+  impl<S> Service<SharedCfg, Connect<ntex::url::Url>> for TimeoutConnector<S>
+  where
+    S: Service<SharedCfg, Connect<ntex::url::Url>, Error = NtexError<ConnectError>>,
+  {
+    type Res = S::Res;
+    type Error = NtexError<ConnectError>;
+
+    async fn call(&self, req: Connect<ntex::url::Url>, ctx: Ctx<'_, Self, SharedCfg>) -> Result<Self::Res, Self::Error> {
+      let to_ms = self.fixed_ms.or_else(|| self.timeouts.as_ref().and_then(|t| t.lookup(req.host(), req.port())));
+      let fut = ctx.call(&self.inner, req);
+      match to_ms {
+        Some(ms) if ms > 0 => timeout(Duration::from_millis(ms), fut).await.map_err(|_| io_err(io::Error::new(io::ErrorKind::TimedOut, format!("connect timeout after {ms}ms"))))?,
+        _ => fut.await,
+      }
     }
   }
 
@@ -207,13 +289,13 @@ mod native {
       .build()
   }
   fn build_ntex_client<C: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<Base>, Error = NtexError<ConnectError>> + Clone + 'static>(
-    conn: C, tls: &TlsArg, tag: &'static str, no_ka: bool,
+    conn: C, tls: &TlsArg, tag: &'static str, no_ka: bool, fixed_to: Option<u64>, timeouts: Option<WorkerTimeoutTable>,
   ) -> Client {
-    let b = Client::builder().connector(conn.clone());
+    let b = Client::builder().connector(TimeoutConnector { inner: conn.clone(), fixed_ms: fixed_to, timeouts: timeouts.clone() });
     #[cfg(feature = "tls")]
-    let b = b.tls_connector(TlsConnector::from(Arc::clone(tls)).connector(conn));
+    let b = b.tls_connector(TimeoutConnector { inner: TlsConnector::from(Arc::clone(tls)).connector(conn), fixed_ms: fixed_to, timeouts });
     #[cfg(not(feature = "tls"))]
-    let _ = tls;
+    let _ = (tls, fixed_to, timeouts);
     b.build(client_shared_cfg(tag, no_ka))
   }
 
@@ -617,7 +699,9 @@ mod native {
   fn run_worker(mut rx: mpsc::UnboundedReceiver<WorkerCmd>, max_pool: usize, default_tls: TlsArg, dns: SsrfDnsCache) {
     ntex::rt::System::new("cordis-http", ntex::rt::DefaultRuntime).block_on(async move {
       let pins = WorkerPinTable::new();
-      let mk = |bp, lb, no_ka, tag| build_ntex_client(DirectConnector(PinCtx { pins: Some(pins.clone()), pinned: None, proxy_pinned: None, bp, lb }), &default_tls, tag, no_ka);
+      let timeouts = WorkerTimeoutTable::new();
+      let mk =
+        |bp, lb, no_ka, tag| build_ntex_client(DirectConnector(PinCtx { pins: Some(pins.clone()), pinned: None, proxy_pinned: None, bp, lb }), &default_tls, tag, no_ka, None, Some(timeouts.clone()));
       let direct: [Client; 6] = [
         mk(false, false, false, "cordis-http-direct"),
         mk(false, false, true, "cordis-http-direct-noka"),
@@ -630,14 +714,15 @@ mod native {
       while let Some(cmd) = rx.recv().await {
         match cmd {
           WorkerCmd::Fetch { url, init, tls, tls_digest, reply } => {
-            let (d, p, pins, dns) = (direct.clone(), Rc::clone(&pool), pins.clone(), dns.clone());
+            let (d, p, pins, timeouts, dns) = (direct.clone(), Rc::clone(&pool), pins.clone(), timeouts.clone(), dns.clone());
             ntex::rt::spawn(async move {
-              execute_fetch(d, p, pins, dns, url, *init, tls, tls_digest, reply).await;
+              execute_fetch(d, p, pins, timeouts, dns, url, *init, tls, tls_digest, reply).await;
             });
           }
           WorkerCmd::Shutdown => {
             pool.borrow_mut().drain_all();
             pins.clear();
+            timeouts.clear();
             break;
           }
         }
@@ -695,19 +780,19 @@ mod native {
     dns.resolve_host_port_with_loopback(host, url.port_or_known_default().unwrap_or(80), lb).await.map(Some).map_err(|e| ssrf_err(&e.sanitized_reason()))
   }
 
-  fn map_client_err(e: &ClientError, init: &FetchInit, url_str: &str, req_to: Option<u64>) -> HttpError {
+  fn map_client_err(e: &ClientError, init: &FetchInit, url_str: &str, req_to: Option<u64>, connect_to: Option<u64>) -> HttpError {
     match e {
       ClientError::Timeout => HttpError::timeout(&init.method, url_str, req_to.unwrap_or(0)),
       ClientError::Connect(ntex::client::error::ConnectError::Disconnected(Some(io_e)) | ntex::client::error::ConnectError::Resolver(io_e)) => {
         if io_e.kind() == io::ErrorKind::TimedOut {
-          HttpError::timeout(&init.method, url_str, init.connect_timeout.unwrap_or(0))
+          HttpError::timeout(&init.method, url_str, connect_to.unwrap_or(0))
         } else if io_e.to_string().starts_with(SSRF_BLOCKED_PREFIX) {
           HttpError::config_error(io_e.to_string())
         } else {
           net_err(&init.method, url_str, io_e.to_string())
         }
       }
-      other if format!("{other:?}").contains("TimedOut") => HttpError::timeout(&init.method, url_str, init.connect_timeout.unwrap_or(0)),
+      other if format!("{other:?}").contains("TimedOut") => HttpError::timeout(&init.method, url_str, connect_to.unwrap_or(0)),
       other => net_err(&init.method, url_str, other.to_string()),
     }
   }
@@ -723,8 +808,8 @@ mod native {
 
   #[allow(clippy::too_many_arguments)]
   async fn execute_fetch(
-    direct: [Client; 6], pool: Rc<RefCell<LruCache<ClientPoolKey, Client>>>, pins: WorkerPinTable, dns: SsrfDnsCache, url: Url, mut init: FetchInit, tls: TlsArg, tls_digest: Option<[u8; 32]>,
-    reply: oneshot::Sender<Result<HttpResponse, HttpError>>,
+    direct: [Client; 6], pool: Rc<RefCell<LruCache<ClientPoolKey, Client>>>, pins: WorkerPinTable, timeouts: WorkerTimeoutTable, dns: SsrfDnsCache, url: Url, mut init: FetchInit, tls: TlsArg,
+    tls_digest: Option<[u8; 32]>, reply: oneshot::Sender<Result<HttpResponse, HttpError>>,
   ) {
     let url_str = sanitize_parsed_url(&url);
     let prep = async {
@@ -761,13 +846,14 @@ mod native {
     let wants_close = init.keep_alive == Some(false) || init.headers.get_all("connection").iter().any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")));
     let is_https = url.scheme().eq_ignore_ascii_case("https");
     let no_ka = wants_close || (init.proxy.is_some() && !is_https && !init.body.is_replayable());
+    let target_port = url.port_or_known_default().unwrap_or(if is_https { 443 } else { 80 });
     let (_pin_guard, pin_conflict) = if (init.proxy.is_none() || init.block_private_ips)
       && let Some(host) = url.host_str()
     {
-      let key = PinKey::new(host, url.port_or_known_default().unwrap_or(if is_https { 443 } else { 80 }), init.block_private_ips, init.allow_loopback, false);
+      let key = PinKey::new(host, target_port, init.block_private_ips, init.allow_loopback, false);
       match resolved_pinned.as_ref() {
         Some(addrs) => pins.acquire(key, addrs.clone(), !no_ka).map_or((None, true), |g| (Some(g), false)),
-        None => (None, pins.has_unpinned_conflict(&key, !no_ka)),
+        None => pins.acquire_unpinned(key, !no_ka).map_or((None, true), |g| (Some(g), false)),
       }
     } else {
       (None, false)
@@ -778,10 +864,27 @@ mod native {
     } else {
       (None, false)
     };
-    let (client, pool_key) =
-      select_client(&direct, &pool, &pins, &url, &init, no_ka, pin_conflict || proxy_pin_conflict, resolved_pinned.as_deref(), resolved_proxy_pinned.as_deref(), &tls, tls_digest);
+    let connect_timeout = init.connect_timeout.filter(|&ms| ms > 0).or_else(|| init.headers_timeout.filter(|&ms| ms > 0));
+    let (timeout_guard, timeout_conflict) =
+      if let Some(host) = url.host_str() { timeouts.acquire(TimeoutKey::new(host, target_port), connect_timeout).map_or((None, true), |g| (Some(g), false)) } else { (None, false) };
+    let (client, pool_key) = select_client(
+      &direct,
+      &pool,
+      &pins,
+      &timeouts,
+      &url,
+      &init,
+      no_ka,
+      pin_conflict || proxy_pin_conflict,
+      timeout_conflict,
+      connect_timeout,
+      resolved_pinned.as_deref(),
+      resolved_proxy_pinned.as_deref(),
+      &tls,
+      tls_digest,
+    );
     let proxy_auth = init.proxy.as_ref().filter(|_| !is_https && !init.headers.contains("proxy-authorization")).and_then(|p| p.authorization.clone());
-    let req_timeout = init.headers_timeout.or(init.connect_timeout).filter(|&ms| ms > 0);
+    let req_timeout = init.headers_timeout.filter(|&ms| ms > 0);
     let can_retry_stale = matches!(method, Method::GET | Method::HEAD | Method::PUT | Method::DELETE | Method::OPTIONS | Method::TRACE) && init.body.is_replayable() && !wants_close && !is_https;
     let add_close = init.keep_alive == Some(false) && !init.headers.contains("connection");
 
@@ -816,7 +919,7 @@ mod native {
         match run_with_timeout_and_abort(send_once(std::mem::take(&mut init.body)), to_spec, init.signal.as_ref(), &init.method, &url_str).await {
           Ok(Ok(r)) => r,
           Ok(Err(e2)) => {
-            let _ = reply.send(Err(map_client_err(&e2, &init, &url_str, req_timeout)));
+            let _ = reply.send(Err(map_client_err(&e2, &init, &url_str, req_timeout, connect_timeout)));
             return;
           }
           Err(e2) => {
@@ -826,7 +929,7 @@ mod native {
         }
       }
       Ok(Err(e)) => {
-        let _ = reply.send(Err(map_client_err(&e, &init, &url_str, req_timeout)));
+        let _ = reply.send(Err(map_client_err(&e, &init, &url_str, req_timeout, connect_timeout)));
         return;
       }
       Err(e) => {
@@ -834,6 +937,7 @@ mod native {
         return;
       }
     };
+    drop(timeout_guard);
 
     if resp.headers().get_all(TRANSFER_ENCODING).any(|v| !v.to_str().is_ok_and(|s| s.trim().eq_ignore_ascii_case("chunked"))) {
       let _ = reply.send(Err(net_err(&init.method, &url_str, "unsupported Transfer-Encoding header")));
@@ -915,8 +1019,8 @@ mod native {
 
   #[allow(clippy::too_many_arguments)]
   fn select_client(
-    direct: &[Client; 6], pool: &Rc<RefCell<LruCache<ClientPoolKey, Client>>>, pins: &WorkerPinTable, url: &Url, init: &FetchInit, no_ka: bool, pin_conflict: bool,
-    resolved_pinned: Option<&[SocketAddr]>, resolved_proxy_pinned: Option<&[SocketAddr]>, tls: &TlsArg, tls_digest: Option<[u8; 32]>,
+    direct: &[Client; 6], pool: &Rc<RefCell<LruCache<ClientPoolKey, Client>>>, pins: &WorkerPinTable, timeouts: &WorkerTimeoutTable, url: &Url, init: &FetchInit, no_ka: bool, pin_conflict: bool,
+    timeout_conflict: bool, connect_timeout: Option<u64>, resolved_pinned: Option<&[SocketAddr]>, resolved_proxy_pinned: Option<&[SocketAddr]>, tls: &TlsArg, tls_digest: Option<[u8; 32]>,
   ) -> (Client, Option<ClientPoolKey>) {
     let (bp, lb) = (init.block_private_ips, init.block_private_ips && init.allow_loopback);
     let pool_get = |key: ClientPoolKey, build: &mut dyn FnMut() -> Client| -> (Client, Option<ClientPoolKey>) {
@@ -930,16 +1034,16 @@ mod native {
     };
     if let Some(proxy) = &init.proxy {
       let is_https = url.scheme().eq_ignore_ascii_case("https");
-      let mk = |table, pinned, proxy_pinned, tag| {
+      let mk = |table, pinned, proxy_pinned, tag, fixed_to, to_table: Option<WorkerTimeoutTable>| {
         let pctx = PinCtx { pins: table, pinned, proxy_pinned, bp, lb };
         if is_https {
-          build_ntex_client(ProxyConnectConnector(proxy.host.clone(), proxy.port, proxy.authorization.clone(), proxy.sanitized_url.clone(), pctx), tls, tag, no_ka)
+          build_ntex_client(ProxyConnectConnector(proxy.host.clone(), proxy.port, proxy.authorization.clone(), proxy.sanitized_url.clone(), pctx), tls, tag, no_ka, fixed_to, to_table)
         } else {
-          Client::builder().connector(HttpProxyConnector(proxy.host.clone(), proxy.port, pctx)).build(client_shared_cfg(tag, no_ka))
+          Client::builder().connector(TimeoutConnector { inner: HttpProxyConnector(proxy.host.clone(), proxy.port, pctx), fixed_ms: fixed_to, timeouts: to_table }).build(client_shared_cfg(tag, no_ka))
         }
       };
-      if pin_conflict && bp {
-        return (mk(None, resolved_pinned.map(<[SocketAddr]>::to_vec), resolved_proxy_pinned.map(<[SocketAddr]>::to_vec), "cordis-http-proxy-conflict"), None);
+      if (pin_conflict && bp) || timeout_conflict {
+        return (mk(None, resolved_pinned.map(<[SocketAddr]>::to_vec), resolved_proxy_pinned.map(<[SocketAddr]>::to_vec), "cordis-http-proxy-conflict", connect_timeout, None), None);
       }
       let key = ClientPoolKey::Proxy(is_https, proxy.host.to_ascii_lowercase(), proxy.port, proxy.auth_digest(), bp, lb, no_ka, is_https.then_some(tls_digest).flatten());
       let tag = match (is_https, no_ka) {
@@ -948,11 +1052,18 @@ mod native {
         (false, false) => "cordis-http-proxy-http",
         (false, true) => "cordis-http-proxy-http-noka",
       };
-      return pool_get(key, &mut || mk(Some(pins.clone()), None, None, tag));
+      return pool_get(key, &mut || mk(Some(pins.clone()), None, None, tag, None, Some(timeouts.clone())));
     }
-    if pin_conflict {
+    if pin_conflict || timeout_conflict {
       return (
-        build_ntex_client(DirectConnector(PinCtx { pins: None, pinned: resolved_pinned.map(<[SocketAddr]>::to_vec), proxy_pinned: None, bp, lb }), tls, "cordis-http-direct-conflict", no_ka),
+        build_ntex_client(
+          DirectConnector(PinCtx { pins: None, pinned: resolved_pinned.map(<[SocketAddr]>::to_vec), proxy_pinned: None, bp, lb }),
+          tls,
+          "cordis-http-direct-conflict",
+          no_ka,
+          connect_timeout,
+          None,
+        ),
         None,
       );
     }
@@ -962,7 +1073,7 @@ mod native {
     };
     let tag = if no_ka { "cordis-http-direct-tls-noka" } else { "cordis-http-direct-tls" };
     pool_get(ClientPoolKey::DirectTls(digest, bp, lb, no_ka), &mut || {
-      build_ntex_client(DirectConnector(PinCtx { pins: Some(pins.clone()), pinned: None, proxy_pinned: None, bp, lb }), tls, tag, no_ka)
+      build_ntex_client(DirectConnector(PinCtx { pins: Some(pins.clone()), pinned: None, proxy_pinned: None, bp, lb }), tls, tag, no_ka, None, Some(timeouts.clone()))
     })
   }
 

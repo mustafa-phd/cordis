@@ -2558,14 +2558,20 @@ pub mod security {
   pub fn normalize_hostname(host: &str) -> String {
     normalize_hostname_cow(host).into_owned()
   }
-  fn is_blocked_hostname_norm(h: &str) -> bool {
-    h.is_empty()
-      || h
-        .parse::<IpAddr>()
-        .map_or_else(|_| matches!(h, "localhost" | "metadata.google.internal") || [".localhost", ".internal", ".local"].iter().any(|s| h.strip_suffix(s).is_some_and(|p| !p.is_empty())), is_private_ip)
+  fn is_blocked_hostname_norm(h: &str, allow_loopback: bool) -> bool {
+    if h.is_empty() {
+      return true;
+    }
+    if let Ok(ip) = h.parse::<IpAddr>() {
+      return is_blocked_ip(ip, allow_loopback);
+    }
+    if h == "metadata.google.internal" || [".internal", ".local"].iter().any(|s| h.strip_suffix(s).is_some_and(|p| !p.is_empty())) {
+      return true;
+    }
+    !allow_loopback && (h == "localhost" || h.strip_suffix(".localhost").is_some_and(|p| !p.is_empty()))
   }
   pub fn is_blocked_hostname(domain: &str) -> bool {
-    is_blocked_hostname_norm(&normalize_hostname_cow(domain))
+    is_blocked_hostname_norm(&normalize_hostname_cow(domain), false)
   }
 
   #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2783,7 +2789,7 @@ pub mod security {
         if let Ok(ip) = norm.parse::<IpAddr>() {
           return check(&[ip]);
         }
-        if !lb && is_blocked_hostname_norm(&norm) {
+        if is_blocked_hostname_norm(&norm, lb) {
           return Err(SsrfError::BlockedHostname { host: norm.into_owned() });
         }
         let (mut rx, lead_tx) = {
