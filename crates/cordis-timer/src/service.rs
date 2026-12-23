@@ -356,6 +356,23 @@ impl TimerService {
     self.with_named(name, |e| e.3.to_info(name.to_owned(), e.1.clone()))
   }
 
+  pub fn list_named_timers(&self) -> Vec<NamedTimerInfo> {
+    let mut list: Vec<NamedTimerInfo> = lock(&self.registry).1.iter().filter(|(_, e)| !e.2.is_disposed()).map(|(name, e)| e.3.to_info(name.clone(), e.1.clone())).collect();
+    list.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    list
+  }
+
+  pub fn delete_named_timer(&self, name: &str) -> bool {
+    let removed = lock(&self.registry).1.remove(name);
+    let Some(entry) = removed else {
+      return false;
+    };
+    entry.abort();
+    entry.3.next_ms.store(NO_NEXT_RUN, Ordering::Release);
+    entry.3.paused.store(false, Ordering::Release);
+    !entry.2.is_disposed()
+  }
+
   pub fn pause_named_timer(&self, name: &str) -> bool {
     self.with_named(name, |e| e.3.paused.store(true, Ordering::Release)).is_some()
   }
