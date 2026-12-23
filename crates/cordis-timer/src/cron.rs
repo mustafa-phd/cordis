@@ -260,19 +260,36 @@ fn parse_mask(raw: &str, field: &str, min: u32, max: u32) -> Result<u64, CronErr
 }
 
 fn parse_val(tok: &str, field: &str, min: u32, max: u32) -> Result<u32, CronError> {
-    const M: [&str; 12] = [
-        "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
-    ];
-    const D: [&str; 7] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
-    if tok.len() == 3 && tok.is_ascii() {
-        let up = tok.to_ascii_uppercase();
-        let names: &[&str] = match field {
-            "month" => &M,
-            "day-of-week" => &D,
-            _ => &[],
+    if let [a, b, c] = tok.as_bytes() {
+        let up = [
+            a.to_ascii_uppercase(),
+            b.to_ascii_uppercase(),
+            c.to_ascii_uppercase(),
+        ];
+        let named = match (field, &up) {
+            ("month", b"JAN") => Some(1),
+            ("month", b"FEB") => Some(2),
+            ("month", b"MAR") => Some(3),
+            ("month", b"APR") => Some(4),
+            ("month", b"MAY") => Some(5),
+            ("month", b"JUN") => Some(6),
+            ("month", b"JUL") => Some(7),
+            ("month", b"AUG") => Some(8),
+            ("month", b"SEP") => Some(9),
+            ("month", b"OCT") => Some(10),
+            ("month", b"NOV") => Some(11),
+            ("month", b"DEC") => Some(12),
+            ("day-of-week", b"SUN") => Some(0),
+            ("day-of-week", b"MON") => Some(1),
+            ("day-of-week", b"TUE") => Some(2),
+            ("day-of-week", b"WED") => Some(3),
+            ("day-of-week", b"THU") => Some(4),
+            ("day-of-week", b"FRI") => Some(5),
+            ("day-of-week", b"SAT") => Some(6),
+            _ => None,
         };
-        if let Some(i) = names.iter().position(|&n| n == up) {
-            return Ok(i as u32 + u32::from(field == "month"));
+        if let Some(v) = named {
+            return Ok(v);
         }
     }
     let v = parse_u32(tok, field, tok)?;

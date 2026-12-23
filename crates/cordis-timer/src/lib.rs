@@ -21,13 +21,6 @@ pub enum ConflictPolicy {
     Replace,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum OverlapPolicy {
-    #[default]
-    SkipIfRunning,
-    AllowConcurrent,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NamedTimerKind {
     Timeout {

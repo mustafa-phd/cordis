@@ -8,6 +8,13 @@ use cordis_core::{Context, Scoped};
 use cordis_timer::{ConflictPolicy, CronSchedule, NamedTimerError, NamedTimerKind, TimerService};
 use tokio::sync::Notify;
 
+async fn advance_ticks(count: usize, period: Duration) {
+    for _ in 0..count {
+        tokio::time::advance(period).await;
+        tokio::task::yield_now().await;
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn timeout_cb_interval_cb_and_cron_cb_respect_dispose() {
     let root = Context::new();
@@ -40,12 +47,10 @@ async fn timeout_cb_interval_cb_and_cron_cb_respect_dispose() {
     let ih = timer.interval_cb(Duration::from_millis(25), move || {
         t_ref.fetch_add(1, Ordering::SeqCst);
     });
-    tokio::time::advance(Duration::from_millis(55)).await;
-    tokio::task::yield_now().await;
+    advance_ticks(2, Duration::from_millis(25)).await;
     assert_eq!(ticks.load(Ordering::SeqCst), 2);
     ih.dispose();
-    tokio::time::advance(Duration::from_millis(60)).await;
-    tokio::task::yield_now().await;
+    advance_ticks(2, Duration::from_millis(25)).await;
     assert_eq!(ticks.load(Ordering::SeqCst), 2);
 
     // cron_cb ticks every second until disposed
@@ -126,8 +131,7 @@ async fn named_timer_registry_crud_conflict_pause_and_metrics() {
     );
 
     // Advance and check metrics
-    tokio::time::advance(Duration::from_millis(45)).await;
-    tokio::task::yield_now().await;
+    advance_ticks(2, Duration::from_millis(20)).await;
     assert_eq!(runs.load(Ordering::SeqCst), 2);
     let info = timer.get_named_timer("job").unwrap();
     assert_eq!(info.run_count, 2);
@@ -138,14 +142,12 @@ async fn named_timer_registry_crud_conflict_pause_and_metrics() {
     // Pause stops ticks, resume restarts them
     assert!(timer.pause_named_timer("job"));
     assert!(timer.get_named_timer("job").unwrap().paused);
-    tokio::time::advance(Duration::from_millis(60)).await;
-    tokio::task::yield_now().await;
+    advance_ticks(3, Duration::from_millis(20)).await;
     assert_eq!(runs.load(Ordering::SeqCst), 2);
 
     assert!(timer.resume_named_timer("job"));
     assert!(!timer.get_named_timer("job").unwrap().paused);
-    tokio::time::advance(Duration::from_millis(25)).await;
-    tokio::task::yield_now().await;
+    advance_ticks(1, Duration::from_millis(20)).await;
     assert_eq!(runs.load(Ordering::SeqCst), 3);
 
     // Unknown timer pause/resume returns false
@@ -575,8 +577,7 @@ async fn panicked_named_timers_clean_up_registry_and_allow_reject_reregistration
             },
         )
         .expect("re-registering panicked named interval with Reject should succeed");
-    tokio::time::advance(Duration::from_millis(45)).await;
-    tokio::task::yield_now().await;
+    advance_ticks(2, Duration::from_millis(20)).await;
     assert_eq!(interval_recovered.load(Ordering::SeqCst), 2);
     ih2.dispose();
     assert!(timer.get_named_timer("panic-interval").is_none());
@@ -633,23 +634,20 @@ async fn paused_named_timers_track_skipped_count_and_stop_on_resume() {
             },
         )
         .unwrap();
-    tokio::time::advance(Duration::from_millis(45)).await;
-    tokio::task::yield_now().await;
+    advance_ticks(2, Duration::from_millis(20)).await;
     let before_pause = timer.get_named_timer("skip-interval").unwrap();
     assert_eq!(before_pause.run_count, 2);
     assert_eq!(before_pause.skipped_count, 0);
 
     assert!(timer.pause_named_timer("skip-interval"));
-    tokio::time::advance(Duration::from_millis(60)).await;
-    tokio::task::yield_now().await;
+    advance_ticks(3, Duration::from_millis(20)).await;
     let while_paused = timer.get_named_timer("skip-interval").unwrap();
     assert_eq!(interval_runs.load(Ordering::SeqCst), 2);
     assert_eq!(while_paused.run_count, 2);
     assert_eq!(while_paused.skipped_count, 3);
 
     assert!(timer.resume_named_timer("skip-interval"));
-    tokio::time::advance(Duration::from_millis(40)).await;
-    tokio::task::yield_now().await;
+    advance_ticks(2, Duration::from_millis(20)).await;
     let after_resume = timer.get_named_timer("skip-interval").unwrap();
     assert_eq!(interval_runs.load(Ordering::SeqCst), 4);
     assert_eq!(after_resume.run_count, 4);
@@ -750,8 +748,7 @@ async fn cancel_and_replace_named_timer_preserves_newer_generation() {
         .expect("newer generation must remain registered");
     assert!(info.next_run_utc_ms.is_some());
 
-    tokio::time::advance(Duration::from_millis(45)).await;
-    tokio::task::yield_now().await;
+    advance_ticks(2, Duration::from_millis(20)).await;
     assert_eq!(old_hits.load(Ordering::SeqCst), 0);
     assert_eq!(new_hits.load(Ordering::SeqCst), 2);
     assert_eq!(timer.get_named_timer("gen-job").unwrap().run_count, 2);
@@ -759,6 +756,35 @@ async fn cancel_and_replace_named_timer_preserves_newer_generation() {
     new_h.dispose();
     tokio::task::yield_now().await;
     assert!(timer.get_named_timer("gen-job").is_none());
+
+    root.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn interval_cb_uses_delay_missed_tick_behavior_without_bursting() {
+    let root = Context::new();
+    let timer = TimerService::for_context(&root);
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h_ref = Arc::clone(&hits);
+    let handle = timer.interval_cb(Duration::from_millis(20), move || {
+        let n = h_ref.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            // Stall longer than 3 periods on the first tick.
+            std::thread::sleep(Duration::from_millis(75));
+        }
+    });
+
+    // Wait long enough for tick 1 + its 75ms stall, then yield without waiting a full extra period.
+    tokio::time::sleep(Duration::from_millis(105)).await;
+    handle.dispose();
+    // With MissedTickBehavior::Delay, no burst of catch-up ticks should fire immediately after stall.
+    assert!(
+        hits.load(Ordering::SeqCst) <= 2,
+        "expected at most 2 ticks (no burst), got {}",
+        hits.load(Ordering::SeqCst)
+    );
+    assert!(hits.load(Ordering::SeqCst) >= 1);
 
     root.fiber().dispose().await.unwrap();
 }

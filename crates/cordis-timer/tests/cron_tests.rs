@@ -109,3 +109,49 @@ fn rejects_invalid_cron_expressions() {
         );
     }
 }
+
+#[test]
+fn parses_all_month_and_weekday_names_case_insensitively() {
+    let months = [
+        ("jan", 1),
+        ("Feb", 2),
+        ("MAR", 3),
+        ("apr", 4),
+        ("May", 5),
+        ("JUN", 6),
+        ("jul", 7),
+        ("Aug", 8),
+        ("SEP", 9),
+        ("oct", 10),
+        ("Nov", 11),
+        ("DEC", 12),
+    ];
+    for (name, num) in months {
+        let by_name = CronSchedule::parse(&format!("0 0 1 {name} *")).unwrap();
+        let by_num = CronSchedule::parse(&format!("0 0 1 {num} *")).unwrap();
+        assert_eq!(
+            by_name.next_utc_secs_after(1_735_689_599),
+            by_num.next_utc_secs_after(1_735_689_599),
+            "month {name} should match {num}"
+        );
+    }
+
+    let days = [
+        ("sun", 0),
+        ("Mon", 1),
+        ("TUE", 2),
+        ("wed", 3),
+        ("Thu", 4),
+        ("FRI", 5),
+        ("sat", 6),
+    ];
+    for (name, num) in days {
+        let by_name = CronSchedule::parse(&format!("0 0 * * {name}")).unwrap();
+        let by_num = CronSchedule::parse(&format!("0 0 * * {num}")).unwrap();
+        assert_eq!(
+            by_name.next_utc_secs_after(1_735_689_599),
+            by_num.next_utc_secs_after(1_735_689_599),
+            "weekday {name} should match {num}"
+        );
+    }
+}
