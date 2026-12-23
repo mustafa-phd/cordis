@@ -664,3 +664,284 @@ async fn local_policy_recursive_mkdir_missing_root_symlink_swap_race_fails_close
   let outside_entries: Vec<_> = std::fs::read_dir(&outside).unwrap().collect();
   assert!(outside_entries.is_empty(), "recursive mkdir escaped via missing-root symlink swap race: {outside_entries:?}");
 }
+
+#[tokio::test]
+async fn local_failed_exclusive_write_cleanup_stays_confined_under_root() {
+  use cordis_fs::FsError;
+  use futures_util::stream;
+
+  let base = TempDir::new("confined-excl-cleanup");
+  let inside = base.path().join("inside");
+  let inside_sub = inside.join("sub");
+  let outside = base.path().join("outside");
+  std::fs::create_dir_all(&inside_sub).unwrap();
+  std::fs::create_dir_all(&outside).unwrap();
+
+  let (fs, _guard) = make_confined_fs(&inside);
+
+  // 1. Normal failed exclusive write inside root cleans up the partial file.
+  let normal_target = inside_sub.join("normal_fail.txt");
+  let fail_stream: cordis_fs::ByteStream = Box::pin(stream::iter(vec![Ok(b"partial".to_vec()), Err(FsError::new(FsErrorCode::Unknown, None, "stream boom"))]));
+  let err = fs.write_file(file_url(&normal_target), fail_stream, WriteOptions { exclusive: true, ..Default::default() }).await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::Unknown);
+  assert!(!normal_target.exists(), "normal failed exclusive write must clean up partial file");
+
+  // 2. If `inside/sub` is swapped to a symlink -> `outside` (with the same inode moved to `outside`)
+  //    mid-stream, confined cleanup must NOT follow the escaping symlink or unlink `outside/part.txt`.
+  let escape_target = inside_sub.join("part.txt");
+  let outside_moved = outside.join("part.txt");
+  let inside_sub_move = inside_sub.clone();
+  let escape_target_move = escape_target.clone();
+  let outside_move = outside.clone();
+  let outside_moved_clone = outside_moved.clone();
+
+  let swap_and_fail_stream: cordis_fs::ByteStream = Box::pin(stream::unfold(0u8, move |step| {
+    let inside_sub = inside_sub_move.clone();
+    let escape_target = escape_target_move.clone();
+    let outside = outside_move.clone();
+    let outside_moved = outside_moved_clone.clone();
+    async move {
+      match step {
+        0 => Some((Ok(b"partial-bytes".to_vec()), 1)),
+        1 => {
+          // Move the created file outside (preserving dev/ino) and swap `inside/sub` to symlink -> `outside`.
+          std::fs::rename(&escape_target, &outside_moved).expect("move partial file outside");
+          std::fs::remove_dir(&inside_sub).expect("remove inside/sub");
+          symlink(&outside, &inside_sub).expect("plant escaping symlink at inside/sub");
+          Some((Err(FsError::new(FsErrorCode::Unknown, None, "injected failure after swap")), 2))
+        }
+        _ => None,
+      }
+    }
+  }));
+
+  let err = fs.write_file(file_url(&escape_target), swap_and_fail_stream, WriteOptions { exclusive: true, ..Default::default() }).await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::Unknown);
+  assert!(outside_moved.exists(), "confined cleanup must never unlink a file outside the confinement root");
+  assert_eq!(std::fs::read(&outside_moved).unwrap(), b"partial-bytes");
+}
+
+#[tokio::test]
+async fn local_symlinked_confinement_root_denied_across_all_ops_and_single_file_root_works() {
+  use cordis_fs::{MkdirOptions, RemoveOptions, StatOptions};
+  use std::os::unix::fs::PermissionsExt;
+
+  let base = TempDir::new("symlink-root-all-ops");
+  let base_canon = std::fs::canonicalize(base.path()).expect("canonicalize base dir");
+  let root_dir = base_canon.join("root");
+  let outside = base_canon.join("outside");
+  std::fs::create_dir_all(&root_dir).unwrap();
+  std::fs::create_dir_all(&outside).unwrap();
+
+  let outside_secret = outside.join("secret.txt");
+  std::fs::write(&outside_secret, b"OUTSIDE_ROOT_SECRET").unwrap();
+  std::fs::set_permissions(&outside_secret, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+  let (fs, _guard) = make_confined_fs(&root_dir);
+
+  // Replace the confinement root directory with a symlink pointing to `outside`.
+  std::fs::remove_dir(&root_dir).unwrap();
+  symlink(&outside, &root_dir).unwrap();
+
+  let root_file_url = file_url(&root_dir.join("secret.txt"));
+  let root_dir_url = dir_url(&root_dir);
+
+  // 1. read
+  assert_eq!(fs.read_bytes(root_file_url.clone(), None).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  // 2. write
+  assert_eq!(fs.write_file(root_file_url.clone(), b"pwned".to_vec(), WriteOptions::default()).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  // 3. stat (both follow=false and follow=true, on root itself and child)
+  assert_eq!(fs.stat(file_url(&root_dir), StatOptions { follow: false }).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(fs.stat(root_dir_url.clone(), StatOptions { follow: true }).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(fs.stat(root_file_url.clone(), StatOptions { follow: true }).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  // 4. readdir
+  assert_eq!(fs.readdir(root_dir_url.clone()).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  // 5. remove
+  assert_eq!(fs.remove(file_url(&root_dir), RemoveOptions { recursive: true, force: false }).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(fs.remove(root_file_url.clone(), RemoveOptions { recursive: false, force: false }).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  // 6. rename
+  assert_eq!(fs.rename(root_file_url.clone(), file_url(&root_dir.join("moved.txt"))).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  // 7. set_permissions
+  assert_eq!(fs.set_permissions(root_file_url.clone(), 0o600).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(fs.set_permissions(root_dir_url.clone(), 0o700).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  // 8. mkdir
+  assert_eq!(fs.mkdir(file_url(&root_dir.join("newdir")), MkdirOptions { recursive: false }).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(fs.mkdir(file_url(&root_dir.join("newdir")), MkdirOptions { recursive: true }).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+
+  // Outside file must remain completely untouched.
+  assert_eq!(std::fs::read(&outside_secret).unwrap(), b"OUTSIDE_ROOT_SECRET");
+  assert_eq!(std::fs::metadata(&outside_secret).unwrap().permissions().mode() & 0o777, 0o644);
+  assert!(!outside.join("newdir").exists());
+
+  // Single-file regular confinement root still works for read, write, stat, set_permissions, and remove.
+  let single = base_canon.join("single_regular.txt");
+  std::fs::write(&single, b"single-init").unwrap();
+  let single_url = file_url(&single);
+  let base_fs = Fs::new();
+  let _g2 = base_fs.mount("file:", Arc::new(LocalFs::new())).unwrap();
+  let single_fs = base_fs.with_intercept(FsIntercept::allow(single_url.as_str(), FsPermissionSet::ALL)).unwrap();
+
+  assert_eq!(single_fs.read_bytes(single_url.clone(), None).await.unwrap(), b"single-init");
+  single_fs.write_file(single_url.clone(), b"single-updated".to_vec(), WriteOptions::default()).await.unwrap();
+  assert_eq!(single_fs.stat(single_url.clone(), StatOptions { follow: false }).await.unwrap().size, 14);
+  single_fs.set_permissions(single_url.clone(), 0o600).await.unwrap();
+  assert_eq!(std::fs::metadata(&single).unwrap().permissions().mode() & 0o777, 0o600);
+  single_fs.remove(single_url.clone(), RemoveOptions { recursive: false, force: false }).await.unwrap();
+  assert!(!single.exists());
+
+  // Replacing single-file root with a symlink must be denied.
+  symlink(&outside_secret, &single).unwrap();
+  assert_eq!(single_fs.read_bytes(single_url.clone(), None).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(single_fs.stat(single_url, StatOptions { follow: false }).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+}
+
+#[tokio::test]
+async fn local_confined_set_permissions_on_zero_mode_file_and_dir_as_non_root() {
+  use std::os::unix::fs::PermissionsExt;
+  use std::os::unix::process::CommandExt;
+
+  let uid_out = Command::new("id").arg("-u").output().expect("run id -u");
+  assert!(uid_out.status.success(), "id -u failed");
+  let uid: u32 = String::from_utf8_lossy(&uid_out.stdout).trim().parse().expect("parse uid");
+
+  if uid == 0 && std::env::var_os("CORDIS_FS_UNPRIV_CHILD").is_none() {
+    let exe = std::env::current_exe().expect("current_exe");
+    let status = Command::new(exe)
+      .args(["--exact", "local_confined_set_permissions_on_zero_mode_file_and_dir_as_non_root", "--nocapture"])
+      .env("CORDIS_FS_UNPRIV_CHILD", "1")
+      .uid(65534)
+      .status()
+      .expect("spawn unprivileged child test");
+    assert!(status.success(), "unprivileged child test failed: {status}");
+    return;
+  }
+
+  let base = TempDir::new("zero-mode-chmod");
+  let inside = base.path().join("inside");
+  std::fs::create_dir_all(&inside).unwrap();
+
+  let zero_file = inside.join("zero.txt");
+  let zero_dir = inside.join("zero_dir");
+  std::fs::write(&zero_file, b"locked").unwrap();
+  std::fs::create_dir(&zero_dir).unwrap();
+  std::fs::set_permissions(&zero_file, std::fs::Permissions::from_mode(0o000)).unwrap();
+  std::fs::set_permissions(&zero_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+  // Verify the kernel genuinely returns EACCES when opening as a non-root user.
+  assert_eq!(std::fs::File::open(&zero_file).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+  assert_eq!(std::fs::read_dir(&zero_dir).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+
+  let (fs, _guard) = make_confined_fs(&inside);
+  let file_res = fs.set_permissions(file_url(&zero_file), 0o600).await;
+  let dir_res = fs.set_permissions(dir_url(&zero_dir), 0o700).await;
+
+  // Ensure TempDir cleanup can remove entries even if assertions fail.
+  let _ = std::fs::set_permissions(&zero_file, std::fs::Permissions::from_mode(0o600));
+  let _ = std::fs::set_permissions(&zero_dir, std::fs::Permissions::from_mode(0o700));
+
+  file_res.expect("confined set_permissions on 0o000 file must succeed as non-root");
+  dir_res.expect("confined set_permissions on 0o000 dir must succeed as non-root");
+  assert_eq!(std::fs::metadata(&zero_file).unwrap().permissions().mode() & 0o777, 0o600);
+  assert_eq!(std::fs::metadata(&zero_dir).unwrap().permissions().mode() & 0o777, 0o700);
+}
+
+#[tokio::test]
+async fn local_confined_set_permissions_rejects_symlink_and_trailing_slash_file() {
+  use std::os::unix::fs::PermissionsExt;
+
+  let base = TempDir::new("chmod-symlink-enotdir");
+  let inside = base.path().join("inside");
+  let outside = base.path().join("outside");
+  std::fs::create_dir_all(&inside).unwrap();
+  std::fs::create_dir_all(&outside).unwrap();
+
+  let inside_file = inside.join("regular.txt");
+  std::fs::write(&inside_file, b"hello").unwrap();
+  std::fs::set_permissions(&inside_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+  let outside_file = outside.join("secret.txt");
+  std::fs::write(&outside_file, b"secret").unwrap();
+  std::fs::set_permissions(&outside_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+  let escape_link = inside.join("escape_link");
+  symlink(&outside_file, &escape_link).unwrap();
+
+  let (fs, _guard) = make_confined_fs(&inside);
+
+  // Escaping symlink must fail closed with InterceptDenied.
+  let err = fs.set_permissions(file_url(&escape_link), 0o600).await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::InterceptDenied);
+  assert_eq!(std::fs::metadata(&outside_file).unwrap().permissions().mode() & 0o777, 0o644);
+
+  // Trailing slash on a regular file must fail with NotADirectory (ENOTDIR).
+  let trailing_file_url = Url::parse(&format!("{}/", file_url(&inside_file))).unwrap();
+  let err = fs.set_permissions(trailing_file_url, 0o600).await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::NotADirectory);
+  assert_eq!(std::fs::metadata(&inside_file).unwrap().permissions().mode() & 0o777, 0o644);
+}
+
+#[tokio::test]
+async fn local_confined_mkdir_multi_level_missing_root_and_file_intermediate_enotdir() {
+  use cordis_fs::MkdirOptions;
+
+  let base = TempDir::new("mkdir-multilevel-enotdir");
+  let base_canon = std::fs::canonicalize(base.path()).expect("canonicalize base dir");
+
+  // 1. Multi-level missing root succeeds under recursive mkdir.
+  let deep_root = base_canon.join("missing_a").join("missing_b").join("policy_root");
+  let base_fs = Fs::new();
+  let _g1 = base_fs.mount("file:", Arc::new(LocalFs::new())).unwrap();
+  let deep_fs = base_fs.with_intercept(FsIntercept::allow(dir_url(&deep_root).as_str(), FsPermissionSet::ALL)).unwrap();
+
+  let target_leaf = deep_root.join("child").join("grandchild");
+  deep_fs.mkdir(dir_url(&target_leaf), MkdirOptions { recursive: true }).await.expect("recursive mkdir with multi-level missing root succeeds");
+  assert!(target_leaf.is_dir());
+
+  // 2. File at an intermediate segment beneath existing root returns NotADirectory.
+  let blocker = deep_root.join("file_blocker");
+  std::fs::write(&blocker, b"not-a-dir").unwrap();
+  let err = deep_fs.mkdir(dir_url(&blocker.join("sub")), MkdirOptions { recursive: true }).await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::NotADirectory);
+  let err = deep_fs.mkdir(dir_url(&blocker.join("sub")), MkdirOptions { recursive: false }).await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::NotADirectory);
+
+  // 3. File at an intermediate segment above a missing root also returns NotADirectory.
+  let above_blocker = base_canon.join("above_blocker");
+  std::fs::write(&above_blocker, b"not-a-dir").unwrap();
+  let blocked_root = above_blocker.join("sub").join("root");
+  let blocked_fs = base_fs.with_intercept(FsIntercept::allow(dir_url(&blocked_root).as_str(), FsPermissionSet::ALL)).unwrap();
+  let err = blocked_fs.mkdir(dir_url(&blocked_root.join("leaf")), MkdirOptions { recursive: true }).await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::NotADirectory);
+}
+
+#[tokio::test]
+async fn local_confined_recursive_remove_over_dir_symlink_leaves_outside_intact() {
+  use cordis_fs::RemoveOptions;
+
+  let base = TempDir::new("remove-dir-symlink");
+  let inside = base.path().join("inside");
+  let outside = base.path().join("outside");
+  std::fs::create_dir_all(&inside).unwrap();
+  std::fs::create_dir_all(&outside).unwrap();
+
+  let outside_file = outside.join("keep.txt");
+  std::fs::write(&outside_file, b"MUST_SURVIVE").unwrap();
+
+  let (fs, _guard) = make_confined_fs(&inside);
+
+  // 1. Direct recursive remove on a directory symlink pointing outside removes only the symlink.
+  let direct_link = inside.join("direct_link");
+  symlink(&outside, &direct_link).unwrap();
+  fs.remove(file_url(&direct_link), RemoveOptions { recursive: true, force: false }).await.expect("recursive remove on symlink removes only the symlink");
+  assert!(std::fs::symlink_metadata(&direct_link).is_err());
+  assert_eq!(std::fs::read(&outside_file).unwrap(), b"MUST_SURVIVE");
+
+  // 2. Recursive remove on a directory containing a directory symlink pointing outside.
+  let container = inside.join("container");
+  std::fs::create_dir_all(&container).unwrap();
+  symlink(&outside, container.join("nested_link")).unwrap();
+  std::fs::write(container.join("local.txt"), b"ephemeral").unwrap();
+  fs.remove(dir_url(&container), RemoveOptions { recursive: true, force: false }).await.expect("recursive remove of container dir succeeds");
+  assert!(!container.exists());
+  assert_eq!(std::fs::read(&outside_file).unwrap(), b"MUST_SURVIVE");
+}
