@@ -2209,3 +2209,52 @@ mod decompression_parity {
     assert!(over_err.message().contains("max_body_bytes"));
   }
 }
+
+mod transport_preflight_abort {
+  use cordis_http::{AbortController, FetchInit, HttpErrorCode, HttpTransport, NtexHttpTransport, NtexTransportConfig};
+  use url::Url;
+
+  #[tokio::test]
+  #[allow(clippy::field_reassign_with_default)]
+  async fn preflight_abort_translates_deadline_sentinel_to_timeout_and_preserves_user_aborts() {
+    let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
+
+    // 1. Pre-aborted with internal deadline sentinel must map to HttpErrorCode::Timeout without leaking sentinel.
+    let deadline_ctrl = AbortController::new();
+    deadline_ctrl.abort_with_reason("\0cordis-http-deadline-timeout:250");
+    let mut init = FetchInit::default();
+    init.method = "GET".into();
+    init.signal = Some(deadline_ctrl.signal());
+    let err = transport.fetch(Url::parse("https://alice:secret@127.0.0.1:9/timed-out").unwrap(), init).await.unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::Timeout));
+    assert!(err.is_timeout());
+    assert!(err.is_retryable());
+    assert_eq!(err.timeout_ms(), Some(250));
+    assert_eq!(err.method(), Some("GET"));
+    assert_eq!(err.url(), Some("https://127.0.0.1:9/timed-out"));
+    assert!(!err.message().contains('\0'), "internal deadline sentinel must not leak: {}", err.message());
+    assert!(!err.message().contains("secret"), "URL credentials must not leak: {}", err.message());
+
+    // 2. Pre-aborted with user reason maps to HttpErrorCode::Aborted.
+    let user_ctrl = AbortController::new();
+    user_ctrl.abort_with_reason("caller cancelled");
+    let mut init_user = FetchInit::default();
+    init_user.method = "POST".into();
+    init_user.signal = Some(user_ctrl.signal());
+    let user_err = transport.fetch(Url::parse("http://127.0.0.1:9/user-abort").unwrap(), init_user).await.unwrap_err();
+    assert_eq!(user_err.code(), Some(HttpErrorCode::Aborted));
+    assert!(user_err.is_aborted());
+    assert!(!user_err.is_retryable());
+    assert!(user_err.message().contains("caller cancelled"));
+
+    // 3. Pre-aborted with no reason maps to HttpErrorCode::Aborted with fallback message.
+    let bare_ctrl = AbortController::new();
+    bare_ctrl.abort();
+    let mut init_bare = FetchInit::default();
+    init_bare.method = "DELETE".into();
+    init_bare.signal = Some(bare_ctrl.signal());
+    let bare_err = transport.fetch(Url::parse("http://127.0.0.1:9/bare-abort").unwrap(), init_bare).await.unwrap_err();
+    assert_eq!(bare_err.code(), Some(HttpErrorCode::Aborted));
+    assert!(bare_err.message().contains("request aborted"));
+  }
+}
