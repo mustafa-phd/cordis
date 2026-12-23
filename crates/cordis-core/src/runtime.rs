@@ -58,6 +58,7 @@ impl Hasher for FastHasher {
 }
 
 type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+type FastHashSet<T> = HashSet<T, BuildHasherDefault<FastHasher>>;
 
 struct MapShard<K, V> {
   map: ArcSwap<FastHashMap<K, V>>,
@@ -1091,7 +1092,7 @@ impl ActiveApplyTracker {
     Self
   }
   fn contains_descendant_of(&self, fiber: &Fiber) -> bool {
-    LOCAL_APPLY_STACK.with(|s| s.borrow().iter().any(|cur| Arc::ptr_eq(&cur.inner.root, &fiber.inner.root) && fiber.is_ancestor_of(cur.clone())))
+    LOCAL_APPLY_STACK.with(|s| s.borrow().iter().any(|cur| fiber.is_ancestor_of(cur)))
   }
   async fn scope<F: Future>(&self, fiber: &Fiber, fut: F) -> F::Output {
     let mut fut = std::pin::pin!(fut);
@@ -2042,8 +2043,30 @@ fn typed_check<S: Service>(value: &(dyn Any + Send + Sync), ctx: &Context) -> bo
 }
 
 pub fn locate(ctx: &Context, name: &str) -> Option<Located> {
-  let (fiber, optional) = check_admission_on(ctx, name)?;
-  Some(Located { fiber, def_site: ctx.clone(), use_site: ctx.clone(), caller: ctx.clone(), optional })
+  let fiber = ctx.fiber();
+  let (adm_fiber, optional) = if fiber.is_root() {
+    (None, false)
+  } else {
+    let ((realm, iso_ver), adm_epoch) = (ctx.realm_and_version(name), ctx.root_admission_epoch());
+    let name_id = ctx.inner.root.services.lookup_name_id(name);
+    if let Some(nid) = name_id
+      && let Some(hit) = fiber.cached_named_admission(adm_epoch, (nid, iso_ver))
+    {
+      hit
+    } else {
+      let (adm_fiber, optional) = check_admission_on_resolved(ctx, name, name_id, realm, iso_ver)?;
+      if let Some(nid) = name_id
+        && ctx.root_admission_epoch() == adm_epoch
+        && !fiber.inner.liveness.is_disposed()
+        && adm_fiber.as_ref().is_none_or(|f| !f.inner.liveness.is_disposed())
+      {
+        let ancestor = adm_fiber.as_ref().filter(|f| f.id() != fiber.id()).cloned();
+        fiber.store_named_cache(adm_epoch, (nid, iso_ver), CachedAdmissionEntry { optional, ancestor });
+      }
+      (adm_fiber, optional)
+    }
+  };
+  Some(Located { fiber: adm_fiber, def_site: ctx.clone(), use_site: ctx.clone(), caller: ctx.clone(), optional })
 }
 
 #[inline]
@@ -2060,43 +2083,53 @@ fn wrap_checked<T: Any + Send + Sync + 'static>(value: &AnyArc, def: &Context, u
 }
 
 fn check_admission_on(ctx: &Context, name: &str) -> Option<(Option<Fiber>, bool)> {
+  let (realm, iso_ver) = ctx.realm_and_version(name);
+  let name_id = ctx.inner.root.services.lookup_name_id(name);
+  check_admission_on_resolved(ctx, name, name_id, realm, iso_ver)
+}
+
+fn check_admission_on_resolved(ctx: &Context, name: &str, name_id: Option<u64>, realm: RealmId, iso_ver: u64) -> Option<(Option<Fiber>, bool)> {
   let fiber = ctx.fiber();
   if fiber.is_root() {
     return Some((None, false));
   }
-  let (realm, iso_ver) = ctx.realm_and_version(name);
-  if fiber.has_provision_in_realm(name, realm) {
-    return Some((Some(fiber.clone()), false));
-  }
-  if iso_ver != fiber.ctx().isolate_version(name) {
-    return None;
-  }
   let prefix = name.split_once('.').map(|(p, _)| p);
-  for key in std::iter::once(name).chain(prefix) {
-    if let Some(req) = fiber.inject_requirement(key) {
+  let same_iso = iso_ver == fiber.isolate_version(name);
+  if name_id.is_some() || same_iso {
+    let d = read(&fiber.inner.data);
+    if name_id.is_some_and(|nid| d.provisions_by_realm.contains_key(&(nid, realm))) {
+      return Some((Some(fiber.clone()), false));
+    }
+    if !same_iso {
+      return None;
+    }
+    if let Some(req) = d.inject.requirement(name).or_else(|| prefix.and_then(|p| d.inject.requirement(p))) {
       return Some((Some(fiber.clone()), !req));
     }
+  } else {
+    return None;
   }
-  let mut cur_parent = fiber.parent();
+  let mut cur_parent = fiber.parent_ref();
   while let Some(parent_ctx) = cur_parent {
     if parent_ctx.isolate_version(name) != iso_ver {
       break;
     }
     let pf = parent_ctx.fiber();
-    if pf.has_provision_in_realm(name, realm) {
-      return Some((Some(pf.clone()), false));
-    }
-    if pf.is_root() {
-      break;
-    }
-    if pf.ctx().isolate_version(name) == iso_ver {
-      for key in std::iter::once(name).chain(prefix) {
-        if let Some(req) = pf.inject_requirement(key) {
-          return Some((Some(pf.clone()), !req));
-        }
+    let pf_is_root = pf.is_root();
+    let check_inject = !pf_is_root && pf.isolate_version(name) == iso_ver;
+    if name_id.is_some() || check_inject {
+      let d = read(&pf.inner.data);
+      if name_id.is_some_and(|nid| d.provisions_by_realm.contains_key(&(nid, realm))) {
+        return Some((Some(pf.clone()), false));
+      }
+      if check_inject && let Some(req) = d.inject.requirement(name).or_else(|| prefix.and_then(|p| d.inject.requirement(p))) {
+        return Some((Some(pf.clone()), !req));
       }
     }
-    cur_parent = pf.parent();
+    if pf_is_root {
+      break;
+    }
+    cur_parent = pf.parent_ref();
   }
   None
 }
@@ -2363,10 +2396,16 @@ struct CachedServiceEntry {
   optional: bool,
   ancestor: Option<Arc<FiberLiveness>>,
 }
+#[derive(Clone)]
+struct CachedAdmissionEntry {
+  optional: bool,
+  ancestor: Option<Fiber>,
+}
 #[derive(Clone, Default)]
 struct FiberServiceCache {
   admission_epoch: u64,
   entries: FastHashMap<(TypeId, u64), CachedServiceEntry>,
+  named: FastHashMap<(u64, u64), CachedAdmissionEntry>,
 }
 type RealmWatchers = FastHashMap<RealmId, FastHashMap<u64, Weak<FiberInner>>>;
 type ContenderBucket = FastHashMap<u64, (Weak<FiberInner>, u64)>;
@@ -2415,11 +2454,15 @@ impl ServiceRegistryInner {
     shard.get(&key).map(f)
   }
   #[inline]
-  fn with_slot_named<R>(&self, name: &str, realm: RealmId, check_ctx: &Context, f: impl FnOnce(&ServiceSlot) -> R) -> Option<R> {
-    let key = (self.interner.lookup(name)?, realm);
+  fn with_slot_named_id<R>(&self, name_id: u64, realm: RealmId, check_ctx: &Context, f: impl FnOnce(&ServiceSlot) -> R) -> Option<R> {
+    let key = (name_id, realm);
     let shard = self.slots.named.load_shard(&key);
     let slot = shard.get(&key)?;
     slot.allows(check_ctx).then(|| f(slot))
+  }
+  #[inline]
+  fn with_slot_named<R>(&self, name: &str, realm: RealmId, check_ctx: &Context, f: impl FnOnce(&ServiceSlot) -> R) -> Option<R> {
+    self.with_slot_named_id(self.interner.lookup(name)?, realm, check_ctx, f)
   }
   fn resolve_impl(&self, ctx: &Context, name: &str) -> Option<Arc<ServiceImpl>> {
     self.with_slot_named(name, ctx.realm_id(name), ctx, |s| Arc::clone(&s.imp))
@@ -2608,17 +2651,38 @@ impl ServiceRegistryInner {
   }
   #[inline]
   fn resolve_named_with<T: Any + Send + Sync + 'static, R>(&self, ctx: &Context, name: &str, f: impl FnOnce(&T, &AnyArc, &Context) -> R) -> Result<R, AccessError> {
-    let realm = ctx.realm_id(name);
-    if ctx.fiber().is_root() {
+    let fiber = ctx.fiber();
+    if fiber.is_root() {
+      let realm = ctx.realm_id(name);
       return self
         .with_slot_named(name, realm, ctx, |s| s.value.downcast_ref::<T>().map(|v| f(v, &s.value, &s.imp.ctx)).ok_or_else(|| AccessError::type_mismatch(name, type_name::<T>())))
         .unwrap_or_else(|| Err(AccessError::not_provided(name)));
     }
+    let ((realm, iso_ver), adm_epoch) = (ctx.realm_and_version(name), ctx.root_admission_epoch());
+    let name_id = self.interner.lookup(name);
     let mut f = Some(f);
-    match self.with_slot_named(name, realm, ctx, |s| self.resolve_non_root_with::<T, R>(ctx, name, realm, Some(s), |v, val, def| f.take().unwrap()(v, val, def))) {
-      Some(res) => res.map(|(r, _)| r),
-      None => self.resolve_non_root_with::<T, R>(ctx, name, realm, None, |v, val, def| f.take().unwrap()(v, val, def)).map(|(r, _)| r),
+    if let Some(nid) = name_id
+      && fiber.cached_named_active(adm_epoch, (nid, iso_ver)) == Some(true)
+      && let Some(res) =
+        self.with_slot_named_id(nid, realm, ctx, |s| s.value.downcast_ref::<T>().map(|v| f.take().unwrap()(v, &s.value, &s.imp.ctx)).ok_or_else(|| AccessError::type_mismatch(name, type_name::<T>())))
+    {
+      return res;
     }
+    let (out, cacheable) =
+      match name_id.and_then(|nid| self.with_slot_named_id(nid, realm, ctx, |s| self.resolve_non_root_with::<T, R>(ctx, name, realm, Some(s), |v, val, def| f.take().unwrap()(v, val, def)))) {
+        Some(res) => res?,
+        None => self.resolve_non_root_with::<T, R>(ctx, name, realm, None, |v, val, def| f.take().unwrap()(v, val, def))?,
+      };
+    if let Some(nid) = name_id
+      && let Some((adm_fiber, optional)) = cacheable
+      && ctx.root_admission_epoch() == adm_epoch
+      && !fiber.inner.liveness.is_disposed()
+      && adm_fiber.as_ref().is_none_or(|f| !f.inner.liveness.is_disposed())
+    {
+      let ancestor = adm_fiber.filter(|f| f.id() != fiber.id());
+      fiber.store_named_cache(adm_epoch, (nid, iso_ver), CachedAdmissionEntry { optional, ancestor });
+    }
+    Ok(out)
   }
   #[inline]
   fn service_named_for<T: Any + Send + Sync + 'static>(&self, ctx: &Context, name: &str) -> Result<Scoped<T>, AccessError> {
@@ -3042,6 +3106,7 @@ pub struct ComponentRuntime {
   id: u64,
   name: Option<String>,
   provide: Vec<String>,
+  provide_set: FastHashSet<String>,
   executor: ExecutorFn,
   config_contract: Option<ConfigContract>,
   fibers: RwLock<(Chain<Fiber>, FastHashMap<u64, Key>)>,
@@ -3051,6 +3116,7 @@ impl ComponentRuntime {
     Arc::new(Self {
       id: c.id,
       name: c.name.clone(),
+      provide_set: c.provide.iter().cloned().collect(),
       provide: c.provide.clone(),
       executor: Arc::clone(&c.executor),
       config_contract: c.config_contract,
@@ -3204,8 +3270,8 @@ impl ComponentRegistry {
   fn validate_provide(&self, owner: &Context, name: &str) -> Result<(), CoreError> {
     let fiber = owner.fiber();
     if let Some(rt) = fiber.runtime()
-      && !rt.provide.is_empty()
-      && !rt.provide.iter().any(|p| p == name)
+      && !rt.provide_set.is_empty()
+      && !rt.provide_set.contains(name)
     {
       return Err(CoreError::custom(format!("component `{}` attempted to provide undeclared service `{name}`", fiber.name())));
     }
@@ -3471,7 +3537,6 @@ struct FiberData {
   config: Option<AnyArc>,
   inject: Inject,
   runtime: Option<Arc<ComponentRuntime>>,
-  parent: Option<Context>,
   parent_disposer: Option<Disposable>,
   ctx: Option<Context>,
   signal: Option<AbortSignal>,
@@ -3479,7 +3544,10 @@ struct FiberData {
   failure: Option<CoreError>,
   disposables: Chain<Arc<EffectEntry>>,
   provisions: FastHashMap<u64, Arc<ServiceImpl>>,
+  provisions_by_realm: FastHashMap<(u64, RealmId), u32>,
+  provisions_by_name: FastHashMap<u64, u32>,
   dependencies: FastHashMap<u64, Arc<ServiceImpl>>,
+  dependencies_by_key: FastHashMap<(u64, RealmId), Arc<ServiceImpl>>,
   optional_ids: Vec<(String, Option<u64>)>,
   contended: Vec<(u64, RealmId)>,
   pending_update: Option<PendingUpdate>,
@@ -3518,6 +3586,8 @@ struct FiberInner {
   id: u64,
   is_root: bool,
   root: Arc<RootState>,
+  parent: Option<Context>,
+  ancestor_ids: Arc<[u64]>,
   options: FiberOptions,
   events: OnceLock<Arc<EventBus>>,
   tasks: TaskTracker,
@@ -3553,13 +3623,25 @@ impl PartialEq for Fiber {
 impl Eq for Fiber {}
 
 impl Fiber {
-  fn build(id: u64, is_root: bool, root: Arc<RootState>, options: FiberOptions, data: FiberData) -> Self {
+  fn build(id: u64, is_root: bool, root: Arc<RootState>, parent: Option<Context>, options: FiberOptions, data: FiberData) -> Self {
+    let ancestor_ids: Arc<[u64]> = match &parent {
+      Some(p) => {
+        let pa = &p.fiber().inner.ancestor_ids;
+        let mut ids = Vec::with_capacity(pa.len() + 1);
+        ids.extend_from_slice(pa);
+        ids.push(id);
+        ids.into()
+      }
+      None => Arc::from([id]),
+    };
     let st = data.state as u8;
     Self {
       inner: Arc::new(FiberInner {
         id,
         is_root,
         root,
+        parent,
+        ancestor_ids,
         options,
         events: OnceLock::new(),
         tasks: TaskTracker::new(),
@@ -3590,13 +3672,41 @@ impl Fiber {
       })
       .flatten()
   }
+  #[inline]
+  fn cached_named_admission(&self, admission_epoch: u64, key: (u64, u64)) -> Option<(Option<Fiber>, bool)> {
+    let cache = self.inner.service_cache.load();
+    if cache.admission_epoch != admission_epoch || self.inner.liveness.is_disposed() {
+      return None;
+    }
+    let entry = cache.named.get(&key)?;
+    if entry.ancestor.as_ref().is_some_and(|a| a.inner.liveness.is_disposed()) {
+      return None;
+    }
+    Some((Some(entry.ancestor.clone().unwrap_or_else(|| self.clone())), entry.optional))
+  }
+  #[inline]
+  fn cached_named_active(&self, admission_epoch: u64, key: (u64, u64)) -> Option<bool> {
+    let cache = self.inner.service_cache.load();
+    (cache.admission_epoch == admission_epoch)
+      .then(|| {
+        cache.named.get(&key).map(|entry| {
+          if entry.optional {
+            !self.inner.liveness.is_disposed() && entry.ancestor.as_ref().is_none_or(|a| !a.inner.liveness.is_disposed())
+          } else {
+            entry.ancestor.as_ref().map_or_else(|| self.is_running_or_unloading(), |a| a.is_running_or_unloading())
+          }
+        })
+      })
+      .flatten()
+  }
   fn invalidate_service_cache(&self) {
-    if !self.inner.service_cache.load().entries.is_empty() {
+    let cur = self.inner.service_cache.load();
+    if !cur.entries.is_empty() || !cur.named.is_empty() {
       self.inner.service_cache.store(Arc::new(FiberServiceCache::default()));
     }
   }
   fn new_root(root: Arc<RootState>) -> Self {
-    Self::build(0, true, root, FiberOptions::default(), FiberData { state: FiberState::Active, generation: 1, config: Some(Arc::new(())), ..FiberData::default() })
+    Self::build(0, true, root, None, FiberOptions::default(), FiberData { state: FiberState::Active, generation: 1, config: Some(Arc::new(())), ..FiberData::default() })
   }
   #[inline]
   pub fn id(&self) -> u64 {
@@ -3609,8 +3719,17 @@ impl Fiber {
   pub fn name(&self) -> String {
     if self.inner.is_root { "root".to_owned() } else { read(&self.inner.data).runtime.as_ref().and_then(|r| r.name.clone()).unwrap_or_else(|| format!("fiber#{}", self.inner.id)) }
   }
+  #[inline]
   pub fn parent(&self) -> Option<Context> {
-    read(&self.inner.data).parent.clone()
+    self.inner.parent.clone()
+  }
+  #[inline]
+  fn parent_ref(&self) -> Option<&Context> {
+    self.inner.parent.as_ref()
+  }
+  #[inline]
+  fn isolate_version(&self, name: &str) -> u64 {
+    self.inner.parent.as_ref().map_or(0, |p| p.isolate_version(name))
   }
   fn runtime(&self) -> Option<Arc<ComponentRuntime>> {
     read(&self.inner.data).runtime.clone()
@@ -3623,9 +3742,6 @@ impl Fiber {
   }
   pub fn inject(&self) -> Inject {
     read(&self.inner.data).inject.clone()
-  }
-  fn inject_requirement(&self, name: &str) -> Option<bool> {
-    read(&self.inner.data).inject.requirement(name)
   }
   fn has_required_inject(&self) -> bool {
     read(&self.inner.data).inject.has_required()
@@ -3646,7 +3762,7 @@ impl Fiber {
   }
   pub fn ctx(&self) -> Context {
     let d = read(&self.inner.data);
-    d.ctx.clone().unwrap_or_else(|| d.parent.as_ref().map_or_else(|| Context::root_with_fiber(Arc::clone(&self.inner.root), self.clone()), |p| p.child_for_fiber(self.clone(), d.generation)))
+    d.ctx.clone().unwrap_or_else(|| self.inner.parent.as_ref().map_or_else(|| Context::root_with_fiber(Arc::clone(&self.inner.root), self.clone()), |p| p.child_for_fiber(self.clone(), d.generation)))
   }
   pub fn events(&self) -> EventEmitter {
     EventEmitter::new(self.ctx(), Arc::clone(self.inner.events.get_or_init(|| Arc::new(EventBus::new()))))
@@ -3693,7 +3809,8 @@ impl Fiber {
     read(&self.inner.data).provisions.values().map(|p| (p.name.as_ref().to_owned(), p.isolate)).collect()
   }
   fn bound_dependency(&self, name: &str, realm: RealmId) -> Option<Arc<ServiceImpl>> {
-    read(&self.inner.data).dependencies.values().find(|d| d.name.as_ref() == name && d.isolate == realm).cloned()
+    let nid = self.inner.root.services.lookup_name_id(name)?;
+    read(&self.inner.data).dependencies_by_key.get(&(nid, realm)).cloned()
   }
   fn set_parent_disposer(&self, d: Disposable) {
     write(&self.inner.data).parent_disposer = Some(d);
@@ -3702,7 +3819,7 @@ impl Fiber {
     read(&self.inner.data).inject.get_metadata::<M>(name)
   }
   fn has_provision_in_realm(&self, name: &str, realm: RealmId) -> bool {
-    self.inner.root.services.lookup_name_id(name).is_some_and(|nid| read(&self.inner.data).provisions.values().any(|p| p.name_id == nid && p.isolate == realm))
+    self.inner.root.services.lookup_name_id(name).is_some_and(|nid| read(&self.inner.data).provisions_by_realm.contains_key(&(nid, realm)))
   }
   fn timeout_err(&self, phase: &str, d: Duration) -> CoreError {
     FiberError::timeout_with_details(Some(self.name()), phase, u64::try_from(d.as_millis()).unwrap_or(u64::MAX), None).into()
@@ -3744,8 +3861,18 @@ impl Fiber {
       if self.inner.liveness.is_disposed() || cur.admission_epoch > admission_epoch {
         return Arc::clone(cur);
       }
-      let mut next = if cur.admission_epoch == admission_epoch { (**cur).clone() } else { FiberServiceCache { admission_epoch, entries: FastHashMap::default() } };
+      let mut next = if cur.admission_epoch == admission_epoch { (**cur).clone() } else { FiberServiceCache { admission_epoch, entries: FastHashMap::default(), named: FastHashMap::default() } };
       next.entries.insert(key, entry.clone());
+      Arc::new(next)
+    });
+  }
+  fn store_named_cache(&self, admission_epoch: u64, key: (u64, u64), entry: CachedAdmissionEntry) {
+    self.inner.service_cache.rcu(|cur| {
+      if self.inner.liveness.is_disposed() || cur.admission_epoch > admission_epoch {
+        return Arc::clone(cur);
+      }
+      let mut next = if cur.admission_epoch == admission_epoch { (**cur).clone() } else { FiberServiceCache { admission_epoch, entries: FastHashMap::default(), named: FastHashMap::default() } };
+      next.named.insert(key, entry.clone());
       Arc::new(next)
     });
   }
@@ -3754,8 +3881,9 @@ impl Fiber {
       NEXT_FIBER_ID.fetch_add(1, Ordering::Relaxed),
       false,
       parent.root_state_arc(),
+      Some(parent.clone()),
       options,
-      FiberData { state: FiberState::Pending, config: Some(config), inject, runtime: Some(runtime), parent: Some(parent.clone()), ..FiberData::default() },
+      FiberData { state: FiberState::Pending, config: Some(config), inject, runtime: Some(runtime), ..FiberData::default() },
     );
     write(&f.inner.data).ctx = Some(parent.child_for_fiber(f.clone(), 0));
     f
@@ -3764,10 +3892,10 @@ impl Fiber {
     let name_id = self.inner.root.services.lookup_name_id(name);
     let ctx = {
       let d = read(&self.inner.data);
-      if name_id.is_some_and(|nid| d.provisions.values().any(|p| p.name_id == nid && p.isolate == realm)) {
+      if name_id.is_some_and(|nid| d.provisions_by_realm.contains_key(&(nid, realm))) {
         return true;
       }
-      if !d.runtime.as_ref().is_some_and(|rt| rt.provide.iter().any(|p| p == name)) {
+      if !d.runtime.as_ref().is_some_and(|rt| rt.provide_set.contains(name)) {
         return false;
       }
       d.ctx.clone()
@@ -3790,14 +3918,10 @@ impl Fiber {
       false
     }
   }
-  fn is_ancestor_of(&self, mut cur: Fiber) -> bool {
-    while cur.id() != self.id() {
-      let Some(pf) = cur.parent().map(|p| p.fiber().clone()).filter(|p| p.id() != cur.id()) else {
-        return false;
-      };
-      cur = pf;
-    }
-    true
+  #[inline]
+  fn is_ancestor_of(&self, other: &Fiber) -> bool {
+    let d = self.inner.ancestor_ids.len();
+    Arc::ptr_eq(&self.inner.root, &other.inner.root) && d <= other.inner.ancestor_ids.len() && other.inner.ancestor_ids[d - 1] == self.inner.id
   }
   fn init_dep_watchers(&self) {
     let inject = {
@@ -3930,8 +4054,18 @@ impl Fiber {
     })
   }
   fn add_provision(&self, imp: Arc<ServiceImpl>) {
-    let name = imp.name.clone();
-    if write(&self.inner.data).provisions.insert(imp.id, imp).is_none() {
+    let (name, name_id, isolate) = (imp.name.clone(), imp.name_id, imp.isolate);
+    let inserted = {
+      let mut d = write(&self.inner.data);
+      if d.provisions.insert(imp.id, imp).is_none() {
+        *d.provisions_by_realm.entry((name_id, isolate)).or_insert(0) += 1;
+        *d.provisions_by_name.entry(name_id).or_insert(0) += 1;
+        true
+      } else {
+        false
+      }
+    };
+    if inserted {
       self.inner.root.admission_epoch.fetch_add(1, Ordering::Release);
       if !self.is_root() {
         write(&self.inner.root.components.providers).add_provider(self, &name);
@@ -3939,7 +4073,24 @@ impl Fiber {
     }
   }
   fn remove_provision(&self, id: u64) {
-    if let Some(imp) = write(&self.inner.data).provisions.remove(&id) {
+    let removed = {
+      let mut d = write(&self.inner.data);
+      d.provisions.remove(&id).inspect(|imp| {
+        if let Some(c) = d.provisions_by_realm.get_mut(&(imp.name_id, imp.isolate)) {
+          *c -= 1;
+          if *c == 0 {
+            d.provisions_by_realm.remove(&(imp.name_id, imp.isolate));
+          }
+        }
+        if let Some(c) = d.provisions_by_name.get_mut(&imp.name_id) {
+          *c -= 1;
+          if *c == 0 {
+            d.provisions_by_name.remove(&imp.name_id);
+          }
+        }
+      })
+    };
+    if let Some(imp) = removed {
       self.inner.root.admission_epoch.fetch_add(1, Ordering::Release);
       if !self.is_root() {
         write(&self.inner.root.components.providers).remove_provider(self.id(), &imp.name);
@@ -4277,6 +4428,8 @@ impl Fiber {
   async fn cleanup_effects_and_deps(&self) -> Result<(), CoreError> {
     let (signal, tasks_cancel, mut disposables, provisions) = {
       let mut d = write(&self.inner.data);
+      d.provisions_by_realm.clear();
+      d.provisions_by_name.clear();
       (d.signal.take(), d.tasks_cancel.take(), std::mem::take(&mut d.disposables), std::mem::take(&mut d.provisions))
     };
     self.invalidate_service_cache();
@@ -4318,6 +4471,7 @@ impl Fiber {
       let mut d = write(&self.inner.data);
       d.live = false;
       d.optional_ids.clear();
+      d.dependencies_by_key.clear();
       std::mem::take(&mut d.dependencies)
     };
     deps.into_values().for_each(|dep| _ = dep.remove_dependent(self.id()));
@@ -4506,12 +4660,16 @@ impl Fiber {
     } else {
       let keep: HashSet<u64> = res.iter().map(|i| i.id).chain(opt_resolved.iter().filter_map(|(_, o)| o.as_ref().map(|i| i.id))).collect();
       let dropped: Vec<_> = {
-        let mut d = write(&self.inner.data);
+        let d = &mut *write(&self.inner.data);
         let mut out = Vec::new();
+        let deps_by_key = &mut d.dependencies_by_key;
         d.dependencies.retain(|id, imp| {
           if keep.contains(id) {
             true
           } else {
+            if deps_by_key.get(&(imp.name_id, imp.isolate)).is_some_and(|cur| cur.id == *id) {
+              deps_by_key.remove(&(imp.name_id, imp.isolate));
+            }
             out.push(Arc::clone(imp));
             false
           }
@@ -4613,14 +4771,16 @@ impl Fiber {
         return;
       }
       (d.generation, d.live) = (d.generation + 1, true);
-      let run_ctx = d.parent.clone().unwrap_or_else(|| self.ctx()).child_for_fiber(self.clone(), d.generation);
+      let run_ctx = self.inner.parent.as_ref().map_or_else(|| Context::root_with_fiber(Arc::clone(&self.inner.root), self.clone()), |p| p.child_for_fiber(self.clone(), d.generation));
       (d.ctx, d.signal, d.failure, d.retry_on_failure_gen) = (Some(run_ctx.clone()), None, None, None);
       let stale_contended = std::mem::take(&mut d.contended);
       d.optional_ids = opt_resolved.iter().map(|(n, o)| (n.clone(), o.as_ref().map(|i| i.id))).collect();
       resolved.extend(opt_resolved.into_iter().filter_map(|(_, o)| o));
       d.dependencies.clear();
+      d.dependencies_by_key.clear();
       for dep in resolved {
         dep.add_dependent(self.clone());
+        d.dependencies_by_key.insert((dep.name_id, dep.isolate), Arc::clone(&dep));
         d.dependencies.insert(dep.id, dep);
       }
       (run_ctx, d.config.clone().unwrap_or_else(|| Arc::new(())), d.runtime.clone(), stale_contended)
@@ -4653,9 +4813,12 @@ impl Fiber {
         if read(&self.inner.data).disposed {
           return;
         }
-        let missing_provs: Vec<String> = {
+        let missing_provs: Vec<String> = if rt.provide.is_empty() {
+          Vec::new()
+        } else {
+          let services = &self.inner.root.services;
           let d = read(&self.inner.data);
-          rt.provide.iter().filter(|p| !d.provisions.values().any(|imp| imp.name.as_ref() == p.as_str())).cloned().collect()
+          rt.provide.iter().filter(|p| !services.lookup_name_id(p).is_some_and(|nid| d.provisions_by_name.contains_key(&nid))).cloned().collect()
         };
         if !missing_provs.is_empty() {
           let _ = self.cleanup_effects_and_deps().await;

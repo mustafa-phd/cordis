@@ -1398,3 +1398,277 @@ async fn concurrent_multithreaded_borrowed_lookups_with_isolation_and_child_cach
     h.join().unwrap();
   }
 }
+
+#[tokio::test]
+async fn deep_tree_named_admission_cache_isolation_prefix_and_invalidation() {
+  let root = Context::new();
+  let provider = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.provide_named("db", Arc::new(10u64))?;
+        ctx.provide_named("db.pool", Arc::new(20u64))?;
+        ctx.provide_named("metrics", Arc::new(30u64))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("SiblingProvider"),
+    )
+    .unwrap();
+  provider.await_active().await.unwrap();
+
+  let top = root.use_component(noop_component("TopAdmitter").with_inject(Inject::from_names(["db"]).optional_name("metrics"))).unwrap();
+  top.await_active().await.unwrap();
+
+  let mut cur_ctx = top.ctx();
+  let mut fibers = vec![top.clone()];
+  for i in 0..96 {
+    let child = cur_ctx.use_component(noop_component(&format!("DeepNode{i}"))).unwrap();
+    child.await_active().await.unwrap();
+    cur_ctx = child.ctx();
+    fibers.push(child);
+  }
+  let leaf_ctx = cur_ctx;
+
+  // Cold and warm locate() / service_named() / with_service_named() including prefix injection ("db" -> "db.pool").
+  for _ in 0..4 {
+    let loc_db = locate(&leaf_ctx, "db").expect("db must be located");
+    assert_eq!(loc_db.fiber.as_ref().unwrap().id(), top.id());
+    assert!(!loc_db.optional);
+    let loc_pool = locate(&leaf_ctx, "db.pool").expect("db.pool must be located via prefix");
+    assert_eq!(loc_pool.fiber.as_ref().unwrap().id(), top.id());
+    assert!(!loc_pool.optional);
+    let loc_metrics = locate(&leaf_ctx, "metrics").expect("optional metrics must be located");
+    assert_eq!(loc_metrics.fiber.as_ref().unwrap().id(), top.id());
+    assert!(loc_metrics.optional);
+
+    assert_eq!(*leaf_ctx.service_named::<u64>("db").unwrap(), 10);
+    assert_eq!(*leaf_ctx.service_named::<u64>("db.pool").unwrap(), 20);
+    assert_eq!(leaf_ctx.with_service_named::<u64, _>("db.pool", |v| *v).unwrap(), 20);
+    assert_eq!(*leaf_ctx.service_named::<u64>("metrics").unwrap(), 30);
+  }
+
+  // Unknown names must not be interned even when prefix-admitted or uninjected.
+  let interned_before = root.services().interned_name_count();
+  assert!(locate(&leaf_ctx, "db.unknown_child_service").is_some());
+  assert!(locate(&leaf_ctx, "totally.unknown.service").is_none());
+  assert_eq!(leaf_ctx.service_named::<u64>("totally.unknown.service").unwrap_err().kind, AccessErrorKind::NotInjected);
+  assert_eq!(root.services().interned_name_count(), interned_before);
+
+  // Isolation version boundaries must not be bypassed by warm named admission cache.
+  let iso_realm = RealmId::new();
+  let iso_leaf = leaf_ctx.isolate_named("db.pool", Some(iso_realm));
+  assert!(locate(&iso_leaf, "db.pool").is_none());
+  assert_eq!(iso_leaf.service_named::<u64>("db.pool").unwrap_err().kind, AccessErrorKind::NotInjected);
+
+  // Providing in the isolated realm admits and caches independently for that isolation version.
+  let d_iso = iso_leaf.provide_named("db.pool", Arc::new(999u64)).unwrap();
+  for _ in 0..3 {
+    let loc_iso = locate(&iso_leaf, "db.pool").expect("own isolated provision must locate");
+    assert_eq!(loc_iso.fiber.as_ref().unwrap().id(), fibers.last().unwrap().id());
+    assert_eq!(*iso_leaf.service_named::<u64>("db.pool").unwrap(), 999);
+    assert_eq!(*leaf_ctx.service_named::<u64>("db.pool").unwrap(), 20);
+  }
+
+  // Removing the isolated provision bumps admission_epoch and invalidates the cache.
+  d_iso.dispose().await.unwrap();
+  assert!(locate(&iso_leaf, "db.pool").is_none());
+  assert_eq!(iso_leaf.service_named::<u64>("db.pool").unwrap_err().kind, AccessErrorKind::NotInjected);
+  assert_eq!(*leaf_ctx.service_named::<u64>("db.pool").unwrap(), 20);
+
+  // Disposing the admitting ancestor invalidates cached lookups on the leaf.
+  top.dispose().await.unwrap();
+  root.flush().await;
+  assert!(locate(&leaf_ctx, "db.pool").is_none());
+  assert_eq!(leaf_ctx.service_named::<u64>("db.pool").unwrap_err().kind, AccessErrorKind::NotInjected);
+}
+
+#[tokio::test]
+async fn multi_provision_validation_order_undeclared_and_refcount_cleanup() {
+  let root = Context::new();
+
+  // 1. Multi-provision component (P = 256) activates cleanly and passes O(P) post-apply validation.
+  let declared_all: Vec<String> = (0..256).map(|i| format!("bulk-svc-{i:03}")).collect();
+  let declared_for_cb = declared_all.clone();
+  let bulk = root
+    .use_component(
+      Component::new(move |ctx| {
+        for (i, name) in declared_for_cb.iter().enumerate() {
+          ctx.provide_named(name.clone(), Arc::new(i as u64))?;
+        }
+        Ok(EffectOutput::None)
+      })
+      .with_name("BulkProvider")
+      .with_provide(declared_all.clone()),
+    )
+    .unwrap();
+  bulk.await_active().await.unwrap();
+  assert_eq!(*bulk.ctx().service_named::<u64>("bulk-svc-000").unwrap(), 0);
+  assert_eq!(*bulk.ctx().service_named::<u64>("bulk-svc-255").unwrap(), 255);
+
+  // 2. Missing declared provisions preserve exact error message and declaration order.
+  let declared_subset: Vec<String> = (0..64).map(|i| format!("ord-svc-{i:03}")).collect();
+  let missing_set = [3usize, 17, 42];
+  let declared_for_missing = declared_subset.clone();
+  let failing = root
+    .use_component(
+      Component::new(move |ctx| {
+        for (i, name) in declared_for_missing.iter().enumerate() {
+          if !missing_set.contains(&i) {
+            ctx.provide_named(name.clone(), Arc::new(i as u64))?;
+          }
+        }
+        Ok(EffectOutput::None)
+      })
+      .with_name("MissingOrder")
+      .with_provide(declared_subset),
+    )
+    .unwrap();
+  let err = failing.await_active().await.unwrap_err();
+  assert_eq!(err.to_string(), "component `MissingOrder` did not provide declared service(s): ord-svc-003, ord-svc-017, ord-svc-042 (at MissingOrder)");
+
+  // 3. Undeclared provision is rejected in O(1) via ComponentRuntime::provide_set.
+  let undeclared = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.provide_named("undeclared-c", Arc::new(1u64))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("StrictProvider")
+      .with_provide(["allowed-a", "allowed-b"]),
+    )
+    .unwrap();
+  let err = undeclared.await_active().await.unwrap_err();
+  assert_eq!(err.to_string(), "component `StrictProvider` attempted to provide undeclared service `undeclared-c` (at StrictProvider)");
+
+  // 4. Reference-counted secondary provision indexes stay consistent across multi-realm provide & remove.
+  let multi_realm = root.use_component(noop_component("MultiRealmHolder")).unwrap();
+  multi_realm.await_active().await.unwrap();
+  let shared_ctx = multi_realm.ctx();
+  let iso_ctx = shared_ctx.isolate_named("dual-svc", Some(RealmId::new()));
+  let d_shared = shared_ctx.provide_named("dual-svc", Arc::new(1u64)).unwrap();
+  let d_iso = iso_ctx.provide_named("dual-svc", Arc::new(2u64)).unwrap();
+  assert_eq!(*shared_ctx.service_named::<u64>("dual-svc").unwrap(), 1);
+  assert_eq!(*iso_ctx.service_named::<u64>("dual-svc").unwrap(), 2);
+
+  d_shared.dispose().await.unwrap();
+  assert!(locate(&shared_ctx, "dual-svc").is_none());
+  assert_eq!(*iso_ctx.service_named::<u64>("dual-svc").unwrap(), 2);
+
+  d_iso.dispose().await.unwrap();
+  assert!(locate(&iso_ctx, "dual-svc").is_none());
+
+  bulk.dispose().await.unwrap();
+  multi_realm.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn deep_tree_dispose_during_active_apply_uses_ancestry_correctly() {
+  let root = Context::new();
+  let sibling = root.use_component(noop_component("UnrelatedSibling")).unwrap();
+  sibling.await_active().await.unwrap();
+
+  let top = root.use_component(noop_component("DeepRoot")).unwrap();
+  top.await_active().await.unwrap();
+  let mut cur_ctx = top.ctx();
+  for i in 0..96 {
+    let child = cur_ctx.use_component(noop_component(&format!("Chain{i}"))).unwrap();
+    child.await_active().await.unwrap();
+    cur_ctx = child.ctx();
+  }
+
+  // Trigger disposal of both an ancestor (`top`) and an unrelated sibling (`sibling`) from inside a deep descendant's apply.
+  let top_c = top.clone();
+  let sibling_c = sibling.clone();
+  let apply_done = Arc::new(AtomicBool::new(false));
+  let apply_done_c = Arc::clone(&apply_done);
+  let leaf = cur_ctx
+    .use_component(
+      Component::with_config_async::<(), _>(move |_ctx, _| {
+        let top_c = top_c.clone();
+        let sibling_c = sibling_c.clone();
+        let apply_done_c = Arc::clone(&apply_done_c);
+        Box::pin(async move {
+          // Sibling is NOT an ancestor of leaf -> disposes and settles inline without deadlock.
+          sibling_c.dispose().await?;
+          assert_eq!(sibling_c.state(), FiberState::Disposed);
+          // Ancestor IS an ancestor of leaf -> marks disposed without deadlocking on wait_disposed().
+          top_c.dispose().await?;
+          apply_done_c.store(true, Ordering::SeqCst);
+          Ok(EffectOutput::None)
+        })
+      })
+      .with_name("DeepLeafDisposer"),
+    )
+    .unwrap();
+
+  root.flush().await;
+  assert!(apply_done.load(Ordering::SeqCst));
+  assert_eq!(sibling.state(), FiberState::Disposed);
+  assert_eq!(top.state(), FiberState::Disposed);
+  assert_eq!(leaf.state(), FiberState::Disposed);
+}
+
+#[tokio::test]
+async fn bound_dependency_index_fallback_and_cleanup_consistency() {
+  let root = Context::new();
+  let prov_a = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.provide_named("dep-a", Arc::new(111u64))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("ProvA"),
+    )
+    .unwrap();
+  prov_a.await_active().await.unwrap();
+
+  let prov_b = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.provide_named("dep-b", Arc::new(222u64))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("ProvB"),
+    )
+    .unwrap();
+  prov_b.await_active().await.unwrap();
+
+  let unload_reads = Arc::new(AtomicUsize::new(0));
+  let unload_reads_c = Arc::clone(&unload_reads);
+  let consumer = root
+    .use_component(
+      Component::new(move |ctx| {
+        let ctx_c = ctx.clone();
+        let reads = Arc::clone(&unload_reads_c);
+        ctx.effect(
+          move || {
+            Ok(EffectOutput::sync(move || {
+              // During unload after ProvA's slot is unregistered, bound_dependency must still resolve dep-a via dependencies_by_key.
+              assert_eq!(*ctx_c.service_named::<u64>("dep-a").unwrap(), 111);
+              assert_eq!(ctx_c.with_service_named::<u64, _>("dep-a", |v| *v).unwrap(), 111);
+              reads.fetch_add(1, Ordering::SeqCst);
+              Ok(())
+            }))
+          },
+          Some("bound-dep-check"),
+        )?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("BoundNamedConsumer")
+      .with_inject(Inject::from_names(["dep-a"]).optional_name("dep-b")),
+    )
+    .unwrap();
+  consumer.await_active().await.unwrap();
+  let consumer_ctx = consumer.ctx();
+  assert_eq!(*consumer_ctx.service_named::<u64>("dep-a").unwrap(), 111);
+  assert_eq!(*consumer_ctx.service_named::<u64>("dep-b").unwrap(), 222);
+
+  // Disposing ProvA triggers consumer unload where bound_dependency serves dep-a, then cleans up dependencies_by_key.
+  prov_a.dispose().await.unwrap();
+  root.flush().await;
+  assert_eq!(unload_reads.load(Ordering::SeqCst), 1);
+  assert_eq!(consumer.state(), FiberState::Pending);
+  assert_eq!(consumer_ctx.service_named::<u64>("dep-a").unwrap_err().kind, AccessErrorKind::InactiveContext);
+
+  prov_b.dispose().await.unwrap();
+  consumer.dispose().await.unwrap();
+}
