@@ -1111,6 +1111,7 @@ async fn strict_hmr_reload_enforces_manifest_policy_overrides_digests_and_manife
       skipped,
       ReloadEvent::Skipped { ref reason, .. } if reason.contains("digest unchanged")
   ));
+  watcher.dispose();
 
   // 2. Unsigned manifest with policy overrides must be rejected in Strict mode even with a valid sidecar.
   let override_path = dir.path().join("override_plugin.wasm");
@@ -1167,5 +1168,121 @@ async fn strict_hmr_reload_enforces_manifest_policy_overrides_digests_and_manife
   assert!(matches!(sha_ev, ReloadEvent::Failed { error: ReloadError { phase: ReloadErrorPhase::Compile, .. }, .. }), "strict HMR must reject expected_sha256 mismatch, got: {sha_ev:?}");
   assert_eq!(hmr.get_component(&sha_path).unwrap().id(), sha_comp.id());
 
+  hmr.dispose();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn register_seeds_initial_digest_and_skips_unchanged_watch_event() {
+  let dir = TempDir::new("initial-digest-skip");
+  let wasm_path = dir.path().join("seeded.wasm");
+  let v1 = encode_postcard(&PluginVersion { version: "v1".into(), build: 1 }).unwrap();
+  let wasm_v1 = build_static_plugin_wasm(&v1, b"ev1");
+  std::fs::write(&wasm_path, &wasm_v1).unwrap();
+
+  let ctx = Context::new();
+  let loader = test_loader();
+  let hmr = WasmHmr::new(ctx.clone(), loader.clone(), HmrConfig { debounce: Duration::from_millis(30), ..Default::default() });
+  let man = WasmPluginManifest::new("seeded");
+  let comp = load_comp(&loader, &wasm_path, &man, None).await;
+  let initial_id = comp.id();
+  hmr.register(&wasm_path, comp.clone(), man, None).unwrap();
+  mount_comp(&ctx, comp).await;
+
+  let fs = setup_local_fs();
+  let mut rx = hmr.subscribe();
+  let dir_url = url::Url::from_directory_path(dir.path()).unwrap();
+  let watcher = hmr.watch_dir(&fs, dir_url).unwrap();
+  wait_watcher_ready(&watcher).await;
+
+  // Re-writing identical bytes immediately after register must skip without recompiling.
+  std::fs::write(&wasm_path, &wasm_v1).unwrap();
+  let ev = tokio::time::timeout(Duration::from_secs(4), async {
+    loop {
+      let env = rx.recv().await.unwrap();
+      match env.event {
+        ReloadEvent::Skipped { .. } | ReloadEvent::Reloaded { .. } | ReloadEvent::Failed { .. } => return env.event,
+        _ => {}
+      }
+    }
+  })
+  .await
+  .expect("receive event after no-op write");
+  assert!(matches!(ev, ReloadEvent::Skipped { ref reason, .. } if reason.contains("digest unchanged")), "expected digest-unchanged skip on first watch event after register, got: {ev:?}");
+  assert_eq!(hmr.get_component(&wasm_path).unwrap().id(), initial_id);
+
+  watcher.dispose();
+  hmr.dispose();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasm_sig_unchanged_rewrite_skips_and_changed_sig_reloads() {
+  use cordis_integrity::MlDsa65Keypair;
+  use cordis_package_wasm::{WasmSignatureEnvelope, WasmTrustStore};
+
+  let dir = TempDir::new("sig-digest-dedup");
+  let wasm_path = dir.path().join("signed.wasm");
+  let sig_path = WasmSignatureEnvelope::sidecar_path_for(&wasm_path);
+
+  let kp1 = MlDsa65Keypair::generate().expect("generate keypair 1");
+  let kp2 = MlDsa65Keypair::generate().expect("generate keypair 2");
+  let store = WasmTrustStore::new().with_key(kp1.public_key().clone()).with_key(kp2.public_key().clone());
+  let loader = WasmPluginLoader::with_defaults().expect("loader").with_trust_store(store).with_trust_policy(WasmTrustPolicy::Strict);
+
+  let payload = encode_postcard(&PluginVersion { version: "v1".into(), build: 1 }).unwrap();
+  let wasm_bytes = build_static_plugin_wasm(&payload, b"ev1");
+  let sig1 = WasmSignatureEnvelope::sign(kp1.secret_key(), &wasm_bytes, Some("signed".into())).expect("sign 1").to_postcard().expect("encode sig 1");
+  let sig2 = WasmSignatureEnvelope::sign(kp2.secret_key(), &wasm_bytes, Some("signed".into())).expect("sign 2").to_postcard().expect("encode sig 2");
+  assert_ne!(sig1, sig2);
+
+  std::fs::write(&wasm_path, &wasm_bytes).unwrap();
+  std::fs::write(&sig_path, &sig1).unwrap();
+
+  let ctx = Context::new();
+  let hmr = WasmHmr::new(ctx.clone(), loader.clone(), HmrConfig { debounce: Duration::from_millis(30), ..Default::default() });
+  let man = WasmPluginManifest::new("signed");
+  let comp = load_comp(&loader, &wasm_path, &man, None).await;
+  let initial_id = comp.id();
+  hmr.register(&wasm_path, comp.clone(), man, None).unwrap();
+  mount_comp(&ctx, comp).await;
+
+  let fs = setup_local_fs();
+  let mut rx = hmr.subscribe();
+  let dir_url = url::Url::from_directory_path(dir.path()).unwrap();
+  let watcher = hmr.watch_dir(&fs, dir_url).unwrap();
+  wait_watcher_ready(&watcher).await;
+
+  // 1. Re-writing identical .wasm.sig must skip with "digest unchanged".
+  std::fs::write(&sig_path, &sig1).unwrap();
+  let ev_skip = tokio::time::timeout(Duration::from_secs(4), async {
+    loop {
+      let env = rx.recv().await.unwrap();
+      match env.event {
+        ReloadEvent::Skipped { .. } | ReloadEvent::Reloaded { .. } | ReloadEvent::Failed { .. } => return env.event,
+        _ => {}
+      }
+    }
+  })
+  .await
+  .expect("receive event after no-op .wasm.sig write");
+  assert!(matches!(ev_skip, ReloadEvent::Skipped { ref reason, .. } if reason.contains("digest unchanged")), "unchanged .wasm.sig must skip reload, got: {ev_skip:?}");
+  assert_eq!(hmr.get_component(&wasm_path).unwrap().id(), initial_id);
+
+  // 2. Writing a different valid .wasm.sig must reload even though .wasm bytes are unchanged.
+  std::fs::write(&sig_path, &sig2).unwrap();
+  let ev_reload = tokio::time::timeout(Duration::from_secs(4), async {
+    loop {
+      let env = rx.recv().await.unwrap();
+      match env.event {
+        ReloadEvent::Reloaded { .. } | ReloadEvent::Failed { .. } => return env.event,
+        _ => {}
+      }
+    }
+  })
+  .await
+  .expect("receive event after changed .wasm.sig write");
+  assert!(matches!(ev_reload, ReloadEvent::Reloaded { replaced_fibers: 1, .. }), "changed .wasm.sig must trigger reload, got: {ev_reload:?}");
+  assert_ne!(hmr.get_component(&wasm_path).unwrap().id(), initial_id);
+
+  watcher.dispose();
   hmr.dispose();
 }

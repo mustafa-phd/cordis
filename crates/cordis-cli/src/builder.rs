@@ -8,9 +8,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::include::parse_yaml;
+use crate::include::resolve_config_sync;
 use cordis_fs::{Fs, GlobMatcher, LocalFs, WatchFilter, WatchOptions};
-use cordis_integrity::MlDsa65SecretKey;
+use cordis_integrity::{MlDsa65Keypair, MlDsa65SecretKey};
 use cordis_package_wasm::{WasmSignatureEnvelope, validate_wasm_component_header};
 use tokio::process::Command;
 use tokio::sync::{Semaphore, mpsc};
@@ -20,9 +20,9 @@ use crate::cli::{BuildOptions, DevOptions};
 pub use crate::config::BuildRunOptions;
 use crate::config::{DEFAULT_WIT_WORLD, PluginBuildConfig, PluginPolicyError, PluginToolchain, SignalKind, extract_plugin_builds, validate_secret_key_permissions, validate_wit_world};
 use crate::env::{ConfineError, canonicalize_under_canon_root, has_traversal_or_abs};
-use crate::env_loader::is_dangerous_env_key;
+use crate::env_loader::{CliEnvResult, is_dangerous_env_key, load_cli_env_for_config_with_process_env};
 #[cfg(feature = "hmr")]
-use crate::hmr::{HmrConfig, HmrHttpControl, WasmHmr, loopback_bind_addr};
+use crate::hmr::{HmrConfig, HmrHttpControl, ReloadEvent, WasmHmr, loopback_bind_addr};
 use crate::integrity::load_secret_key;
 use crate::worker::debouncer::run_debounced_channel_loop;
 use crate::worker::{NativeRuntime, WatchDebouncer, build_logger};
@@ -132,10 +132,15 @@ pub fn detect_plugin_toolchain(dir: &Path) -> Option<PluginToolchain> {
   by_ext.iter().find(|(_, l)| ext(l)).map(|(tc, _)| *tc)
 }
 
-pub fn resolve_plugin_toolchain(cfg: Option<PluginToolchain>, dir: &Path) -> PluginToolchain {
+pub fn resolve_plugin_toolchain(cfg: Option<PluginToolchain>, dir: &Path) -> Result<PluginToolchain> {
   match cfg {
-    Some(PluginToolchain::Auto) | None => detect_plugin_toolchain(dir).unwrap_or(PluginToolchain::Rust),
-    Some(tc) => tc,
+    Some(PluginToolchain::Auto) | None => detect_plugin_toolchain(dir).ok_or_else(|| {
+      bmsg(format!(
+        "unable to auto-detect plugin toolchain in `{}`; specify a built-in `toolchain` (rust, c, cpp, go, python) or configure an explicit `build: [...]` command in cordis.yml",
+        dir.display()
+      ))
+    }),
+    Some(tc) => Ok(tc),
   }
 }
 
@@ -482,13 +487,17 @@ pub fn resolve_plugin_builds(base: &Path, cfgs: &[PluginBuildConfig], opts: &Bui
     .map(|(i, c)| {
       c.validate()?;
       let (source_dir, output_path) = (join(&c.source), join(&c.output));
-      let tc = resolve_plugin_toolchain(c.toolchain, &source_dir);
       let world = validate_wit_world(c.world.as_deref().or(opts.world.as_deref()).unwrap_or(DEFAULT_WIT_WORLD)).map_err(bmsg)?.to_string();
-      let (steps, def_cargo, preset) = if c.build.is_empty() {
+      let (tc, steps, def_cargo, preset) = if c.build.is_empty() {
+        let tc = resolve_plugin_toolchain(c.toolchain, &source_dir)?;
         let st = preset_build_steps(tc, &source_dir, &opts.target, &world, opts.release, &output_path);
-        (st, matches!(tc, PluginToolchain::Auto | PluginToolchain::Rust), true)
+        (tc, st, matches!(tc, PluginToolchain::Auto | PluginToolchain::Rust), true)
       } else {
-        (vec![c.build.clone()], false, false)
+        let tc = match c.toolchain {
+          Some(PluginToolchain::Auto) | None => detect_plugin_toolchain(&source_dir).unwrap_or(PluginToolchain::Auto),
+          Some(tc) => tc,
+        };
+        (tc, vec![c.build.clone()], false, false)
       };
       Ok(ResolvedPluginBuild {
         id: c.id.clone().unwrap_or_else(|| format!("plugin-{i}")),
@@ -645,11 +654,13 @@ pub async fn build_all_plugins_with_signing_and_env(
   BuildSummary { outcomes }
 }
 
-fn prepare_builds(path: &str, opts: &BuildRunOptions) -> Result<(Vec<ResolvedPluginBuild>, Option<Arc<MlDsa65SecretKey>>)> {
+fn prepare_builds(
+  path: &str, opts: &BuildRunOptions, env: &CliEnvResult, env_prefix: Option<&str>, config_overrides: &[(String, String)],
+) -> Result<(Vec<ResolvedPluginBuild>, Option<Arc<MlDsa65SecretKey>>)> {
   let p = Path::new(path);
   let base = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-  let raw = std::fs::read_to_string(p).map_err(|e| bctx(path, e))?;
-  let specs = resolve_plugin_builds(base, &extract_plugin_builds(&parse_yaml(&raw).value)?, opts)?;
+  let resolved = resolve_config_sync(p, env, env_prefix, config_overrides).map_err(bmsg)?;
+  let specs = resolve_plugin_builds(base, &extract_plugin_builds(&resolved.value)?, opts)?;
   let key = opts
     .sign_key
     .as_deref()
@@ -663,6 +674,28 @@ fn prepare_builds(path: &str, opts: &BuildRunOptions) -> Result<(Vec<ResolvedPlu
   Ok((specs, key))
 }
 
+#[cfg(feature = "hmr")]
+pub fn format_hmr_reload_event(event: &ReloadEvent) -> Option<(bool, String)> {
+  match event {
+    ReloadEvent::Reloaded { path, plugin_name, replaced_fibers } => Some((false, format!("HMR reloaded {plugin_name} ({path}, {replaced_fibers} fiber(s))"))),
+    ReloadEvent::Failed { path, error } => Some((true, format!("HMR reload failed [{:?}:{}] ({path}): {}", error.phase, error.plugin_name, error.message))),
+    _ => None,
+  }
+}
+
+#[cfg(feature = "hmr")]
+fn log_hmr_reload_events(events: &[ReloadEvent]) {
+  for ev in events {
+    if let Some((is_err, line)) = format_hmr_reload_event(ev) {
+      if is_err {
+        eprintln!("{line}");
+      } else {
+        println!("{line}");
+      }
+    }
+  }
+}
+
 fn print_build_summary(sum: &BuildSummary) {
   for o in &sum.outcomes {
     match o {
@@ -673,12 +706,17 @@ fn print_build_summary(sum: &BuildSummary) {
 }
 
 pub async fn run_build(opts: &BuildOptions, env_map: &BTreeMap<String, String>) -> Result<i32> {
-  let (specs, key) = prepare_builds(&opts.path, &opts.build)?;
+  let env = load_cli_env_for_config_with_process_env(&opts.path, &opts.env, env_map).map_err(|e| bctx("failed to load .env files", e))?;
+  run_build_with_cli_env(opts, &env, opts.env.env_prefix.as_deref(), &[]).await
+}
+
+pub async fn run_build_with_cli_env(opts: &BuildOptions, env: &CliEnvResult, env_prefix: Option<&str>, config_overrides: &[(String, String)]) -> Result<i32> {
+  let (specs, key) = prepare_builds(&opts.path, &opts.build, env, env_prefix, config_overrides)?;
   if specs.is_empty() {
     println!("No plugin builds configured in {}", opts.path);
     return Ok(0);
   }
-  let sum = build_all_plugins_with_signing_and_env(&specs, opts.build.jobs, key, Some(env_map)).await;
+  let sum = build_all_plugins_with_signing_and_env(&specs, opts.build.jobs, key, Some(env.loaded.env.as_map())).await;
   print_build_summary(&sum);
   Ok(i32::from(!sum.all_succeeded()))
 }
@@ -739,20 +777,40 @@ impl HmrServerHandle {
 }
 
 pub async fn run_dev(opts: DevOptions, env_map: &BTreeMap<String, String>) -> Result<i32> {
+  let env = load_cli_env_for_config_with_process_env(&opts.config.path, &opts.env, env_map).map_err(|e| bctx("failed to load .env files", e))?;
+  run_dev_with_cli_env(opts, &env).await
+}
+
+pub async fn run_dev_with_cli_env(opts: DevOptions, env: &CliEnvResult) -> Result<i32> {
   let mut signals = crate::supervisor::ShutdownSignals::new().map_err(|e| bctx("register shutdown signals", e))?;
-  run_dev_with_shutdown_signal(opts, env_map, async move { Some(signals.recv().await) }).await
+  run_dev_with_shutdown_signal(opts, env, async move { Some(signals.recv().await) }).await
 }
 
 pub async fn run_dev_with_shutdown(opts: DevOptions, env_map: &BTreeMap<String, String>, shutdown: impl std::future::Future<Output = ()>) -> Result<i32> {
-  run_dev_with_shutdown_signal(opts, env_map, async move {
+  let env = load_cli_env_for_config_with_process_env(&opts.config.path, &opts.env, env_map).map_err(|e| bctx("failed to load .env files", e))?;
+  run_dev_with_shutdown_and_cli_env(opts, &env, shutdown).await
+}
+
+pub async fn run_dev_with_shutdown_and_cli_env(opts: DevOptions, env: &CliEnvResult, shutdown: impl std::future::Future<Output = ()>) -> Result<i32> {
+  run_dev_with_shutdown_signal(opts, env, async move {
     shutdown.await;
     Some(SignalKind::SigInt)
   })
   .await
 }
 
-async fn run_dev_with_shutdown_signal(opts: DevOptions, env_map: &BTreeMap<String, String>, shutdown: impl std::future::Future<Output = Option<SignalKind>>) -> Result<i32> {
-  let (specs, key) = prepare_builds(&opts.config.path, &opts.build)?;
+async fn run_dev_with_shutdown_signal(mut opts: DevOptions, env: &CliEnvResult, shutdown: impl std::future::Future<Output = Option<SignalKind>>) -> Result<i32> {
+  if opts.config.mode.is_none() {
+    opts.config.mode = Some(env.mode.clone());
+  }
+  let (specs, mut key) = prepare_builds(&opts.config.path, &opts.build, env, opts.config.env.env_prefix.as_deref(), &opts.config.config_overrides)?;
+  let mut extra_trust_keys = Vec::new();
+  if key.is_none() && !opts.config.allow_unsigned_wasm && specs.iter().any(|s| s.sign_key_path.is_none()) {
+    let kp = MlDsa65Keypair::generate().map_err(|e| bctx("generate ephemeral dev signing key", e))?;
+    extra_trust_keys.push(kp.public_key().clone());
+    key = Some(Arc::new(kp.secret_key().clone()));
+  }
+  let env_map = env.loaded.env.as_map();
   if !specs.is_empty() {
     let sum = build_all_plugins_with_signing_and_env(&specs, opts.build.jobs, key.clone(), Some(env_map)).await;
     print_build_summary(&sum);
@@ -761,7 +819,7 @@ async fn run_dev_with_shutdown_signal(opts: DevOptions, env_map: &BTreeMap<Strin
     }
   }
   let svc = build_logger(&opts.config).map_err(bmsg)?;
-  let rt = NativeRuntime::boot_with_env(&opts.config, &svc.logger("cordis"), Some(env_map)).await.map_err(bmsg)?;
+  let rt = NativeRuntime::boot_with_env_and_trust_keys(&opts.config, &svc.logger("cordis"), Some(env_map), &extra_trust_keys).await.map_err(bmsg)?;
 
   let win = Duration::from_millis(opts.debounce_ms.max(10));
   let max_wait = win.saturating_mul(4);
@@ -842,7 +900,8 @@ async fn run_dev_with_shutdown_signal(opts: DevOptions, env_map: &BTreeMap<Strin
                   let _ = hmr_bg.register(&p.path, p.component, (*p.manifest).clone(), Some(p.observer));
                 }
               }
-              let _ = hmr_bg.reload_paths(&rebuilt).await;
+              let events = hmr_bg.reload_paths(&rebuilt).await;
+              log_hmr_reload_events(&events);
             }
           }
         }

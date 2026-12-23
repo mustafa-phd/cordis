@@ -43,8 +43,9 @@ mod app {
       println!("{s}");
     }
   }
-  fn emit_graph(cmd: &str, path: &str, gf: GraphFormat) {
-    let snap = build_dependency_graph_for_config(Path::new(path)).unwrap_or_else(|e| die(cmd, e));
+  fn emit_graph(cmd: &str, path: &str, env_opts: &EnvLoadOptions, overrides: &[(String, String)], gf: GraphFormat) {
+    let penv: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+    let snap = build_dependency_graph_with_env_and_overrides(Path::new(path), env_opts, &penv, overrides).unwrap_or_else(|e| die(cmd, e));
     emit_out(cmd, format_dependency_graph(&snap, gf).unwrap_or_else(|e| die(cmd, e)));
   }
   fn load_env(path: &str, opts: &EnvLoadOptions) -> CliEnvResult {
@@ -84,7 +85,7 @@ mod app {
         exit_if(run_scaffold_with_args(sc, o.to_create_args(), &cwd));
       }
       Ok(CliAction::Info(o)) => match o.graph {
-        Some(gf) => emit_graph("info", &o.config_path, gf),
+        Some(gf) => emit_graph("info", &o.config_path, &o.env, &o.config_overrides, gf),
         None => {
           let report = try_collect_info(&o).unwrap_or_else(|e| die("info", e));
           emit_report("info", o.json, &report, format_info, false);
@@ -97,7 +98,7 @@ mod app {
           std::process::exit(1);
         }
         match o.graph {
-          Some(gf) => emit_graph("check", &o.path, gf),
+          Some(gf) => emit_graph("check", &o.path, &o.env, &o.config_overrides, gf),
           None => emit_report("check", o.json, &r, format_check_report, false),
         }
       }
@@ -108,14 +109,8 @@ mod app {
         exit_if(i32::from(r.has_failures()));
       }
       Ok(CliAction::Keygen(o)) => emit_res("keygen", run_keygen(&o)),
-      Ok(CliAction::SignWasm(o)) => {
-        let res = validate_secret_key_permissions(Path::new(&o.secret_key_path)).and_then(|()| run_sign_wasm(&o));
-        emit_res("sign-wasm", res);
-      }
-      Ok(CliAction::SignLedger(o)) => {
-        let res = validate_secret_key_permissions(Path::new(&o.secret_key_path)).and_then(|()| run_sign_ledger(&o));
-        emit_res("sign-ledger", res);
-      }
+      Ok(CliAction::SignWasm(o)) => emit_res("sign-wasm", run_sign_wasm(&o)),
+      Ok(CliAction::SignLedger(o)) => emit_res("sign-ledger", run_sign_ledger(&o)),
       Ok(CliAction::VerifyLedger(o)) => emit_res("verify-ledger", run_verify_ledger(&o)),
       Ok(CliAction::VerifyWasm(o)) => emit_res("verify-wasm", run_verify_wasm(&o)),
       Ok(CliAction::Wit { version, out_path }) => emit_res("wit", run_wit(&version, out_path.as_deref())),
@@ -124,12 +119,12 @@ mod app {
       Ok(CliAction::Completions(sh)) => print!("{}", generate_completions(sh)),
       Ok(CliAction::Build(o)) => {
         let env = load_env(&o.path, &o.env);
-        exit_if(run_async(run_build(&o, env.loaded.env.as_map())).unwrap_or_else(|e| die("build", e)));
+        exit_if(run_async(run_build_with_cli_env(&o, &env, o.env.env_prefix.as_deref(), &[])).unwrap_or_else(|e| die("build", e)));
       }
       Ok(CliAction::Dev(mut o)) => {
         let env = load_env(&o.config.path, &o.env);
         (o.config.mode, o.config.env) = (Some(env.mode.clone()), o.env.clone());
-        exit_if(run_async(run_dev(*o, env.loaded.env.as_map())).unwrap_or_else(|e| die("dev", e)));
+        exit_if(run_async(run_dev_with_cli_env(*o, &env)).unwrap_or_else(|e| die("dev", e)));
       }
       Ok(CliAction::Run(mut r)) => {
         let cp = r.config.path.clone();

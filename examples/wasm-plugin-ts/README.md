@@ -18,6 +18,21 @@ npm run build
 
 `npm run build` compiles `src/plugin.ts` into `dist/plugin.js` with `tsc`, then runs `jco componentize` to produce `build/cordis_example_wasm_plugin_ts.wasm`.
 
+## Using with `cordis build` and `cordis dev`
+
+TypeScript plugins use an explicit custom `build` command and `watch_extensions` in `cordis.yml` (rather than a built-in `toolchain` preset):
+
+```yaml
+- id: wasm-plugin-ts
+  name: ./build/cordis_example_wasm_plugin_ts.wasm
+  source: .
+  profile: polyglot
+  build: ["npm", "run", "build"]
+  watch_extensions: ["ts", "wit", "json"]
+```
+
+Then run `cordis build` or `cordis dev`.
+
 ## Verify
 
 ```bash

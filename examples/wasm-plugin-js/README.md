@@ -18,6 +18,21 @@ npm install
 npm run build
 ```
 
+## Using with `cordis build` and `cordis dev`
+
+JavaScript plugins use an explicit custom `build` command and `watch_extensions` in `cordis.yml` (rather than a built-in `toolchain` preset):
+
+```yaml
+- id: wasm-plugin-js
+  name: ./build/cordis_example_wasm_plugin_js.wasm
+  source: .
+  profile: polyglot
+  build: ["npm", "run", "build"]
+  watch_extensions: ["js", "mjs", "wit"]
+```
+
+Then run `cordis build` or `cordis dev`.
+
 ## Verify
 
 ```bash

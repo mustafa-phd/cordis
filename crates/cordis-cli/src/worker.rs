@@ -632,9 +632,9 @@ mod runtime {
 
   use cordis_core::Context;
   use cordis_fs::{Fs, LocalFs, MountGuard, WatchFilter, WatchOptions, Watcher};
-  use cordis_integrity::IntegrityLedger;
+  use cordis_integrity::{IntegrityLedger, MlDsa65PublicKey};
   use cordis_logger::{ConsoleExporter, ExporterConfig, FileExporter, FileExporterConfig, Logger, LoggerService, RotationPolicy};
-  use cordis_package_wasm::{WasmPluginLoader, WasmResourceLimits, WasmTrustPolicy};
+  use cordis_package_wasm::{WasmPluginLoader, WasmResourceLimits, WasmTrustPolicy, WasmTrustStore};
   use cordis_spec::ConfigValue;
   use tokio::net::UnixStream;
   use tokio::sync::mpsc;
@@ -868,6 +868,12 @@ mod runtime {
     }
 
     pub async fn boot_with_env(config: &WorkerConfig, logger: &Logger, explicit_env: Option<&BTreeMap<String, String>>) -> Result<Self, StartupError> {
+      Self::boot_with_env_and_trust_keys(config, logger, explicit_env, &[]).await
+    }
+
+    pub async fn boot_with_env_and_trust_keys(
+      config: &WorkerConfig, logger: &Logger, explicit_env: Option<&BTreeMap<String, String>>, extra_trust_keys: &[MlDsa65PublicKey],
+    ) -> Result<Self, StartupError> {
       config.validate_plugins().map_err(StartupError::boot)?;
       let cwd = || std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
       let base_dir = config.base_url.as_ref().map_or_else(cwd, PathBuf::from);
@@ -908,8 +914,11 @@ mod runtime {
         }
       });
       let mut loader = WasmPluginLoader::new(limits).map_err(StartupError::boot)?.with_log_sink(log_sink);
-      if !config.trust_keys.is_empty() {
-        let store = load_trust_store_from_paths(&config.trust_keys, Some(&base_dir)).map_err(StartupError::boot)?;
+      if !config.trust_keys.is_empty() || !extra_trust_keys.is_empty() {
+        let mut store = if config.trust_keys.is_empty() { WasmTrustStore::new() } else { load_trust_store_from_paths(&config.trust_keys, Some(&base_dir)).map_err(StartupError::boot)? };
+        for pk in extra_trust_keys {
+          store = store.with_key(pk.clone());
+        }
         loader = loader.with_trust_store(store);
       }
       let policy = if config.allow_unsigned_wasm { WasmTrustPolicy::AllowUnsigned } else { WasmTrustPolicy::Strict };
