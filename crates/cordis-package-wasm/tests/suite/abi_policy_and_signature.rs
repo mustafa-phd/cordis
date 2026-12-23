@@ -378,23 +378,16 @@ fn manifest_signature_v2_binds_config_schema_rejects_strip_and_supports_v1_fallb
   stripped.config_schema = None;
   assert!(verify_manifest_ml_dsa_65_signature(wasm, &stripped, &sig, Some(&store)).is_err(), "stripping config_schema from a v2-signed manifest must fail verification");
 
-  // 4. Legacy v1-signed manifest without config_schema verifies via v1 fallback.
+  // 4. Legacy v1-signed manifest is rejected (only canonical v2 postcard payloads are accepted).
   let legacy_manifest = WasmPluginManifest::new("legacy-v1");
   let mut v1_hasher = Blake3Hasher::new();
   v1_hasher.update(b"cordis:wasm:manifest-sig:v1\0").update(key_id.as_bytes()).update(digest.as_bytes()).update_len_prefixed(legacy_manifest.name.as_bytes());
-  // 6 empty capability sets (inject, allowed_events, allowed_outbound_hosts, allowed_env,
-  // allowed_kv_stores, allowed_variables)
   for _ in 0..6 {
     v1_hasher.update(&0u64.to_le_bytes());
   }
-  // fs_root=None, profile=None, limits=None, wasi=None
   v1_hasher.update(&[0u8, 0u8, 0u8, 0u8]);
   let v1_payload = v1_hasher.finalize();
   let v1_raw_sig = kp.secret_key().sign_deterministic(v1_payload.as_bytes(), WASM_SIGNATURE_CONTEXT).unwrap();
   let v1_manifest_sig = WasmManifestSignature { algorithm: "ml-dsa-65".to_owned(), public_key: kp.public_key().to_bytes().to_vec(), signature: v1_raw_sig.as_bytes().to_vec() };
-  verify_manifest_ml_dsa_65_signature(wasm, &legacy_manifest, &v1_manifest_sig, Some(&store)).expect("legacy v1 signature without config_schema must verify via v1 fallback");
-
-  // Attaching a config_schema to a v1-signed manifest must fail (v1 fallback disallowed).
-  let legacy_with_schema = legacy_manifest.with_config_schema(WasmConfigSchema::new().with_field("x", WasmConfigFieldType::String, false));
-  assert!(verify_manifest_ml_dsa_65_signature(wasm, &legacy_with_schema, &v1_manifest_sig, Some(&store)).is_err(), "v1 fallback must be disallowed when manifest.config_schema is Some");
+  assert!(verify_manifest_ml_dsa_65_signature(wasm, &legacy_manifest, &v1_manifest_sig, Some(&store)).is_err(), "legacy v1 signature must be rejected");
 }

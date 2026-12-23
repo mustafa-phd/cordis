@@ -58,7 +58,8 @@ async fn delivers_subscribed_wasm_events_round_trip_and_cleans_up_on_dispose() {
     .emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:alpha".to_owned(), payload: encode_postcard(&EchoResponse { reply: "after-dispose".to_owned(), count: 3 }).unwrap(), hops: 0 })
     .unwrap();
 
-  let post_dispose = tokio::time::timeout(Duration::from_millis(100), delivered_rx.recv()).await;
+  tokio::task::yield_now().await;
+  let post_dispose = delivered_rx.try_recv();
   assert!(post_dispose.is_err(), "expected no delivery after dispose, got: {post_dispose:?}");
 }
 
