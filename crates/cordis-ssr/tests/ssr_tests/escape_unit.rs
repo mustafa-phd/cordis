@@ -419,3 +419,71 @@ fn escape_template_blocks_foreign_content_svg_and_math_breakouts() {
   assert!(matches!(res, Cow::Borrowed(_)));
   assert_eq!(res.as_ref(), balanced);
 }
+
+#[test]
+fn escape_template_stays_linear_on_adversarial_unclosed_constructs() {
+  // 96 KB+ adversarial inputs that previously triggered O(N^2) suffix rescanning.
+  let unclosed_divs = "<div ".repeat(20_000);
+  let unclosed_svgs = "<svg ".repeat(20_000);
+  let unclosed_quotes = "<div a=\"".repeat(13_000);
+  let unclosed_comments = "<!-- ".repeat(20_000);
+  let bang_comments = "<!-- --!>".repeat(12_000);
+  let unclosed_bogus = "<! ".repeat(35_000);
+  let unclosed_cdata = format!("<svg>{}", "<![CDATA[".repeat(12_000));
+  let unclosed_script = format!("<script>{}", "</script ".repeat(12_000));
+  let unclosed_noscript = format!("<noscript>{}", "</noscript ".repeat(10_000));
+
+  let unclosed_divs_with_close = format!("{unclosed_divs}</template");
+  let unclosed_svgs_with_close = format!("{unclosed_svgs}</template");
+  let unclosed_quote_with_gt_close = format!("{unclosed_divs}a=\"></template>");
+  let unclosed_comments_with_close = format!("{unclosed_comments}</template>");
+  let bang_comments_with_close = format!("{bang_comments}</template>");
+  let unclosed_script_with_close = format!("{unclosed_script}</template");
+  let unclosed_script_gt_with_close = format!("{unclosed_script}></template>");
+  let unclosed_noscript_with_close = format!("{unclosed_noscript}</template");
+  let unclosed_noscript_gt_with_close = format!("{unclosed_noscript}></template>");
+  let unclosed_template_prefixes = "</template ".repeat(10_000);
+
+  #[cfg(not(target_arch = "wasm32"))]
+  let start = std::time::Instant::now();
+
+  // Inputs without </template stay zero-allocation Cow::Borrowed.
+  for clean in [&unclosed_divs, &unclosed_svgs, &unclosed_quotes, &unclosed_comments, &bang_comments, &unclosed_bogus, &unclosed_cdata, &unclosed_script, &unclosed_noscript] {
+    assert!(clean.len() >= 96 * 1024);
+    let esc = escape_template(clean);
+    assert!(matches!(esc, Cow::Borrowed(_)));
+    assert_eq!(esc.as_ref(), clean.as_str());
+    let mut buf = String::new();
+    write_escaped_template(clean, &mut buf);
+    assert_eq!(buf, *clean);
+  }
+
+  // Inputs with trailing or repeated </template breakouts escape every occurrence accurately.
+  for (payload, expected) in [
+    (&unclosed_divs_with_close, format!("{unclosed_divs}&lt;/template")),
+    (&unclosed_svgs_with_close, format!("{unclosed_svgs}&lt;/template")),
+    (&unclosed_quote_with_gt_close, format!("{unclosed_divs}a=\">&lt;/template>")),
+    (&unclosed_comments_with_close, format!("{unclosed_comments}&lt;/template>")),
+    (&bang_comments_with_close, format!("{bang_comments}&lt;/template>")),
+    (&unclosed_script_with_close, format!("{unclosed_script}&lt;/template")),
+    (&unclosed_script_gt_with_close, format!("{unclosed_script}>&lt;/template>")),
+    (&unclosed_noscript_with_close, format!("{unclosed_noscript}&lt;/template")),
+    (&unclosed_noscript_gt_with_close, format!("{unclosed_noscript}>&lt;/template>")),
+  ] {
+    assert!(payload.len() >= 96 * 1024);
+    let esc = escape_template(payload);
+    assert!(matches!(esc, Cow::Owned(_)));
+    assert_eq!(esc.as_ref(), expected);
+    assert!(!esc.to_ascii_lowercase().contains("</template"));
+    let mut buf = String::new();
+    write_escaped_template(payload, &mut buf);
+    assert_eq!(buf, expected);
+  }
+
+  let escaped_prefixes = escape_template(&unclosed_template_prefixes);
+  assert_eq!(escaped_prefixes.as_ref(), "&lt;/template ".repeat(10_000));
+  assert!(!escaped_prefixes.to_ascii_lowercase().contains("</template"));
+
+  #[cfg(not(target_arch = "wasm32"))]
+  assert!(start.elapsed() < std::time::Duration::from_secs(2), "adversarial 96KB+ template escaping took {:?} (expected linear time)", start.elapsed());
+}

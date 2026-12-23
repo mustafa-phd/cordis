@@ -310,8 +310,7 @@ fn scan_template_escapes(s: &str, state: &mut TemplateScanState, mut emit_escape
       }
     } else if after_lt.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
       let Some((header, tail, self_closing)) = scan_tag_open(after_lt) else {
-        i = pos + 1;
-        continue;
+        return escape_template_closes_in(s, pos + 1, &mut emit_escape);
       };
       let (next_i, n) = (s.len() - tail.len(), name_len(header));
       let tag = &header[..n];
@@ -473,8 +472,15 @@ pub fn scan_html_comment(src: &str) -> Option<usize> {
   if c.starts_with("->") {
     return Some(6);
   }
-  let normal = c.find("-->").map(|i| i + 3);
-  c[..normal.unwrap_or(c.len())].find("--!>").map(|i| i + 4).or(normal).map(|end| 4 + end)
+  let (b, mut i) = (c.as_bytes(), 0);
+  while let Some(rel) = memchr(b'>', &b[i..]) {
+    let gt = i + rel;
+    if b[..gt].ends_with(b"--") || b[..gt].ends_with(b"--!") {
+      return Some(4 + gt + 1);
+    }
+    i = gt + 1;
+  }
+  None
 }
 
 /// Scans an HTML markup declaration (`<!...>` or `<?...>`, including comments and CDATA) starting at `<`.
@@ -492,20 +498,35 @@ pub fn scan_markup_decl(src: &str) -> Option<usize> {
   }
 }
 
-/// Matches a closing tag `</\s*tag([ \t\r\n\f/][^>]*)?>` at the start of `src` (ASCII case-insensitive),
-/// returning its byte length.
-pub fn scan_close_tag(src: &str, tag: &str) -> Option<usize> {
-  let rest = src.strip_prefix("</")?;
+enum CloseTagScan {
+  Matched(usize),
+  NoMatch,
+  NoGt,
+}
+
+fn scan_close_tag_inner(src: &str, tag: &str) -> CloseTagScan {
+  let Some(rest) = src.strip_prefix("</") else {
+    return CloseTagScan::NoMatch;
+  };
   let after_ws = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
   if !has_ascii_prefix(after_ws, tag.as_bytes()) {
-    return None;
+    return CloseTagScan::NoMatch;
   }
   let prefix = 2 + (rest.len() - after_ws.len()) + tag.len();
   let after_name = &after_ws[tag.len()..];
-  match after_name.as_bytes().first()? {
-    b'>' => Some(prefix + 1),
-    b if b.is_ascii_whitespace() || *b == b'/' => memchr(b'>', after_name.as_bytes()).map(|gt| prefix + gt + 1),
-    _ => None,
+  match after_name.as_bytes().first() {
+    Some(b'>') => CloseTagScan::Matched(prefix + 1),
+    Some(b) if b.is_ascii_whitespace() || *b == b'/' => memchr(b'>', after_name.as_bytes()).map_or(CloseTagScan::NoGt, |gt| CloseTagScan::Matched(prefix + gt + 1)),
+    _ => CloseTagScan::NoMatch,
+  }
+}
+
+/// Matches a closing tag `</\s*tag([ \t\r\n\f/][^>]*)?>` at the start of `src` (ASCII case-insensitive),
+/// returning its byte length.
+pub fn scan_close_tag(src: &str, tag: &str) -> Option<usize> {
+  match scan_close_tag_inner(src, tag) {
+    CloseTagScan::Matched(len) => Some(len),
+    CloseTagScan::NoMatch | CloseTagScan::NoGt => None,
   }
 }
 
@@ -514,10 +535,11 @@ pub fn find_raw_tag_close(src: &str, tag: &str) -> Option<(usize, usize)> {
   let (b, mut i) = (src.as_bytes(), 0);
   while let Some(rel) = memchr(b'<', &b[i..]) {
     let pos = i + rel;
-    if let Some(len) = scan_close_tag(&src[pos..], tag) {
-      return Some((pos, pos + len));
+    match scan_close_tag_inner(&src[pos..], tag) {
+      CloseTagScan::Matched(len) => return Some((pos, pos + len)),
+      CloseTagScan::NoGt => return None,
+      CloseTagScan::NoMatch => i = pos + 1,
     }
-    i = pos + 1;
   }
   None
 }
@@ -564,22 +586,27 @@ fn skip_drop<'a>(mut r: &'a str, tag: &str, nested: bool) -> &'a str {
     let from_lt = &r[lt..];
     if from_lt[1..].starts_with(['!', '?']) {
       r = scan_markup_decl(from_lt).map_or("", |len| &from_lt[len..]);
-    } else if let Some(len) = scan_close_tag(from_lt, tag) {
-      r = &from_lt[len..];
-      d -= 1;
-    } else if from_lt.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic) {
-      let Some((h, t, sc)) = scan_tag_open(&from_lt[1..]) else { return "" };
-      let n = name_len(h);
-      r = t;
-      if is_tag_boundary(h, n, false) {
-        if classify_tag(&h[..n]) == TagKind::RawDrop {
-          r = skip_drop(r, &h[..n], false);
-        } else if h[..n].eq_ignore_ascii_case(tag) && !sc {
-          d += 1;
-        }
-      }
     } else {
-      r = &from_lt[1..];
+      match scan_close_tag_inner(from_lt, tag) {
+        CloseTagScan::Matched(len) => {
+          r = &from_lt[len..];
+          d -= 1;
+        }
+        CloseTagScan::NoGt => return "",
+        CloseTagScan::NoMatch if from_lt.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic) => {
+          let Some((h, t, sc)) = scan_tag_open(&from_lt[1..]) else { return "" };
+          let n = name_len(h);
+          r = t;
+          if is_tag_boundary(h, n, false) {
+            if classify_tag(&h[..n]) == TagKind::RawDrop {
+              r = skip_drop(r, &h[..n], false);
+            } else if h[..n].eq_ignore_ascii_case(tag) && !sc {
+              d += 1;
+            }
+          }
+        }
+        CloseTagScan::NoMatch => r = &from_lt[1..],
+      }
     }
   }
   r
