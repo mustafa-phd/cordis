@@ -509,3 +509,66 @@ async fn memory_watcher_notifies_source_and_destination_on_file_and_dir_rename()
   w_dir_src.dispose();
   w_dir_dst.dispose();
 }
+
+#[tokio::test]
+async fn memory_copy_symlink_read_link_and_quotas() {
+  let mem = Arc::new(MemoryFs::new().with_max_entries(6).with_max_file_bytes(32));
+  let fs = Fs::with_base_url("memory:///").unwrap();
+  let _guard = fs.mount("memory:", mem).unwrap();
+
+  fs.mkdir("dir", Default::default()).await.unwrap();
+  fs.write_file("dir/orig.txt", "hello world", cordis_fs::WriteOptions::default()).await.unwrap();
+
+  // Copy creates an independent file and returns byte count.
+  assert_eq!(fs.copy("dir/orig.txt", "dir/copy.txt").await.unwrap(), 11);
+  assert_eq!(fs.read_text("dir/copy.txt", None).await.unwrap(), "hello world");
+
+  // Symlink + read_link + stat(follow=false/true) + read through symlink.
+  fs.symlink("orig.txt", "dir/link.txt").await.unwrap();
+  assert_eq!(fs.read_link("dir/link.txt").await.unwrap(), "orig.txt");
+  assert_eq!(fs.stat("dir/link.txt", cordis_fs::StatOptions { follow: false }).await.unwrap().entry_type, EntryType::Symlink);
+  assert_eq!(fs.stat("dir/link.txt", cordis_fs::StatOptions { follow: true }).await.unwrap().entry_type, EntryType::File);
+  assert_eq!(fs.read_text("dir/link.txt", None).await.unwrap(), "hello world");
+  assert_eq!(fs.realpath("dir/link.txt").await.unwrap().as_str(), "memory:///dir/orig.txt");
+
+  // Symlink loop detection returns InvalidPath.
+  fs.symlink("loop_b", "dir/loop_a").await.unwrap();
+  fs.symlink("loop_a", "dir/loop_b").await.unwrap();
+  assert_eq!(fs.read_text("dir/loop_a", None).await.unwrap_err().code, FsErrorCode::InvalidPath);
+
+  // Quota enforcement: 6 entries already used (dir, orig.txt, copy.txt, link.txt, loop_a, loop_b).
+  assert_eq!(fs.copy("dir/orig.txt", "dir/over_quota.txt").await.unwrap_err().code, FsErrorCode::Unknown);
+  assert_eq!(fs.symlink("orig.txt", "dir/over_link").await.unwrap_err().code, FsErrorCode::Unknown);
+}
+
+#[tokio::test]
+async fn cross_mount_rename_files_dirs_and_cleanup_on_error() {
+  let mem_a = Arc::new(MemoryFs::new());
+  let mem_b = Arc::new(MemoryFs::new().with_max_file_bytes(16));
+  let fs = Fs::new();
+  let _ga = fs.mount("mema:", mem_a).unwrap();
+  let _gb = fs.mount("memb:", mem_b).unwrap();
+
+  // 1. Cross-mount file rename.
+  fs.write_file("mema:///a.txt", "cross-mount", cordis_fs::WriteOptions::default()).await.unwrap();
+  fs.rename("mema:///a.txt", "memb:///b.txt").await.unwrap();
+  assert!(!fs.exists("mema:///a.txt").await.unwrap());
+  assert_eq!(fs.read_text("memb:///b.txt", None).await.unwrap(), "cross-mount");
+
+  // 2. Cross-mount directory rename (with nested file and symlink).
+  fs.mkdir("mema:///tree/sub", cordis_fs::MkdirOptions { recursive: true }).await.unwrap();
+  fs.write_file("mema:///tree/sub/item.txt", "nested", cordis_fs::WriteOptions::default()).await.unwrap();
+  fs.symlink("sub/item.txt", "mema:///tree/lnk").await.unwrap();
+  fs.rename("mema:///tree", "memb:///moved").await.unwrap();
+  assert!(!fs.exists("mema:///tree").await.unwrap());
+  assert_eq!(fs.read_text("memb:///moved/sub/item.txt", None).await.unwrap(), "nested");
+  assert_eq!(fs.read_link("memb:///moved/lnk").await.unwrap(), "sub/item.txt");
+
+  // 3. Cross-mount rename cleans up partial destination on error (memb max_file_bytes == 16).
+  fs.mkdir("mema:///bigtree", Default::default()).await.unwrap();
+  fs.write_file("mema:///bigtree/ok.txt", "small", cordis_fs::WriteOptions::default()).await.unwrap();
+  fs.write_file("mema:///bigtree/too_big.txt", "this payload exceeds 16 bytes!", cordis_fs::WriteOptions::default()).await.unwrap();
+  assert!(fs.rename("mema:///bigtree", "memb:///partial").await.is_err());
+  assert!(!fs.exists("memb:///partial").await.unwrap(), "partial destination must be cleaned up on cross-mount rename error");
+  assert!(fs.exists("mema:///bigtree/too_big.txt").await.unwrap(), "source must remain intact on failed cross-mount rename");
+}

@@ -40,13 +40,18 @@ async fn custom_provider_defaults_compile_and_return_not_supported() {
 
   let url = Url::parse("custom:///file.txt").unwrap();
   let minimal = MinimalProvider;
-  assert_eq!(minimal.set_permissions(url, 0o644).await.unwrap_err().code, FsErrorCode::NotSupported);
+  assert_eq!(minimal.set_permissions(url.clone(), 0o644).await.unwrap_err().code, FsErrorCode::NotSupported);
+  assert_eq!(minimal.copy(url.clone(), Url::parse("custom:///copy.txt").unwrap()).await.unwrap_err().code, FsErrorCode::NotSupported);
+  assert_eq!(minimal.symlink("target".to_owned(), url.clone()).await.unwrap_err().code, FsErrorCode::NotSupported);
+  assert_eq!(minimal.read_link(url).await.unwrap_err().code, FsErrorCode::NotSupported);
 
   let fs = Fs::new();
   let _g1 = fs.mount("custom:", Arc::new(MinimalProvider)).unwrap();
   let _g2 = fs.mount("partial:", Arc::new(SetPermsOnlyProvider)).unwrap();
 
   assert_eq!(fs.set_permissions("custom:///a.txt", 0o644).await.unwrap_err().code, FsErrorCode::NotSupported);
+  assert_eq!(fs.symlink("target", "custom:///link").await.unwrap_err().code, FsErrorCode::NotSupported);
+  assert_eq!(fs.read_link("custom:///link").await.unwrap_err().code, FsErrorCode::NotSupported);
 
   // Partial provider: set_permissions succeeds, mkdir fails fast at mount routing.
   fs.set_permissions("partial:///a.txt", 0o644).await.unwrap();
