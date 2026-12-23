@@ -45,6 +45,7 @@ fn escape_style_blocks_closing_tag_breakout() {
 
 #[test]
 fn all_13_html5_void_tags_have_no_closing_tag() {
+  const VOID_TAGS: [&str; 13] = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"];
   assert_eq!(VOID_TAGS.len(), 13);
   let mut expected = String::new();
   let mut nodes = Vec::with_capacity(VOID_TAGS.len());
