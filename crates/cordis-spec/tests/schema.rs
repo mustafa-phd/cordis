@@ -313,3 +313,164 @@ fn validates_numeric_bound_edge_cases_and_lazy_diagnostics() {
   let bulk = ConfigValue::Array((0..2000).map(|i| if i % 2 == 0 { ConfigValue::Int(i - 1000) } else { ConfigValue::Float((i - 1000) as f64 + 0.5) }).collect());
   assert!(bulk_schema.validate(&bulk).is_ok());
 }
+
+#[test]
+fn resolve_fills_nested_defaults_and_preserves_field_order() {
+  let retry = SchemaType::object()
+    .field_with_default("maxRetries", u32::schema(), ConfigValue::Int(3))
+    .with_description("Maximum retry attempts")
+    .field("backoff", SchemaType::Number { min: Some(1.0), max: None, integer: false }, false)
+    .with_default(ConfigValue::Float(1.5))
+    .build();
+  let endpoint = SchemaType::object().field("url", String::schema(), true).field_with_default("timeoutMs", u32::schema(), ConfigValue::Int(5000)).build();
+  let root = SchemaType::object()
+    .field("zebra", String::schema(), true)
+    .field("alpha", u16::schema(), true)
+    .field_with_default("host", String::schema(), ConfigValue::String("127.0.0.1".into()))
+    .field("retry", SchemaType::Optional { inner: Box::new(retry.clone()) }, false)
+    .with_default(ConfigValue::object(vec![]))
+    .field("endpoints", SchemaType::Array { items: Box::new(endpoint.clone()), max_items: None }, false)
+    .field("services", SchemaType::Map { values: Box::new(endpoint) }, false)
+    .field("mode", SchemaType::Union { variants: vec![String::schema(), retry] }, false)
+    .build();
+
+  let input = ConfigValue::object(vec![
+    ("zebra".into(), ConfigValue::String("z".into())),
+    ("alpha".into(), ConfigValue::Int(8080)),
+    ("endpoints".into(), ConfigValue::Array(vec![ConfigValue::object(vec![("url".into(), ConfigValue::String("https://a.test".into()))])])),
+    (
+      "services".into(),
+      ConfigValue::object(vec![
+        ("second".into(), ConfigValue::object(vec![("url".into(), ConfigValue::String("https://s2.test".into()))])),
+        ("first".into(), ConfigValue::object(vec![("url".into(), ConfigValue::String("https://s1.test".into()))])),
+      ]),
+    ),
+    ("mode".into(), ConfigValue::object(vec![])),
+  ]);
+
+  let resolved = root.resolve(&input).expect("resolve valid input");
+  let keys: Vec<&str> = resolved.as_object().unwrap().iter().map(|(k, _)| k.as_str()).collect();
+  assert_eq!(keys, vec!["zebra", "alpha", "endpoints", "services", "mode", "host", "retry"]);
+  assert_eq!(resolved.get("host"), Some(&ConfigValue::String("127.0.0.1".into())));
+
+  // Nested default object materializes its own inner defaults.
+  let retry_val = resolved.get("retry").unwrap();
+  assert_eq!(retry_val.get("maxRetries"), Some(&ConfigValue::Int(3)));
+  assert_eq!(retry_val.get("backoff"), Some(&ConfigValue::Float(1.5)));
+
+  // Array elements and Map values materialize defaults while preserving map key order.
+  assert_eq!(resolved.get("endpoints").unwrap().as_array().unwrap()[0].get("timeoutMs"), Some(&ConfigValue::Int(5000)));
+  let svc_keys: Vec<&str> = resolved.get("services").unwrap().as_object().unwrap().iter().map(|(k, _)| k.as_str()).collect();
+  assert_eq!(svc_keys, vec!["second", "first"]);
+  assert_eq!(resolved.get("services").unwrap().get("first").unwrap().get("timeoutMs"), Some(&ConfigValue::Int(5000)));
+
+  // Union object variant materializes defaults.
+  assert_eq!(resolved.get("mode").unwrap().get("maxRetries"), Some(&ConfigValue::Int(3)));
+
+  // Explicit null on optional field is preserved rather than replaced by default.
+  let with_null = ConfigValue::object(vec![("zebra".into(), ConfigValue::String("z".into())), ("alpha".into(), ConfigValue::Int(80)), ("retry".into(), ConfigValue::Null)]);
+  let resolved_null = root.resolve(&with_null).expect("resolve explicit null");
+  assert_eq!(resolved_null.get("retry"), Some(&ConfigValue::Null));
+}
+
+#[test]
+fn resolve_reports_validation_errors_after_applying_defaults() {
+  let schema = SchemaType::object()
+    .field("required_no_default", String::schema(), true)
+    .field("required_with_default", u16::schema(), true)
+    .with_default(ConfigValue::Int(443))
+    .field_with_default("bad_default", u16::schema(), ConfigValue::Int(-1))
+    .build();
+
+  // Required field with default succeeds when present only via default, while missing required,
+  // invalid default, and unknown strict fields are all reported.
+  let errs = schema.resolve(&ConfigValue::object(vec![("extra".into(), ConfigValue::Bool(true))])).unwrap_err();
+  assert!(errs.iter().any(|e| e.path == "$" && e.message.contains("missing required field \"required_no_default\"")));
+  assert!(!errs.iter().any(|e| e.message.contains("required_with_default")));
+  assert!(errs.iter().any(|e| e.path == "$.bad_default" && e.message.contains("below the minimum")));
+  assert!(errs.iter().any(|e| e.path == "$" && e.message.contains("unknown field \"extra\"")));
+}
+
+#[test]
+fn resolve_and_to_json_schema_enforce_max_schema_depth() {
+  let mut schema = SchemaType::Boolean;
+  let mut value = ConfigValue::Bool(true);
+  for _ in 0..=MAX_SCHEMA_DEPTH {
+    schema = SchemaType::Array { items: Box::new(schema), max_items: None };
+    value = ConfigValue::Array(vec![value]);
+  }
+  let errs = schema.resolve(&value).unwrap_err();
+  assert!(errs.iter().any(|e| e.message.contains("nesting depth exceeded")), "unexpected errors: {errs:?}");
+
+  // to_json_schema terminates cleanly at MAX_SCHEMA_DEPTH without stack overflow.
+  let json = schema.to_json_schema();
+  let mut cursor = &json;
+  for _ in 0..MAX_SCHEMA_DEPTH {
+    assert_eq!(cursor["type"], "array");
+    cursor = &cursor["items"];
+  }
+  assert_eq!(cursor, &serde_json::json!({}));
+}
+
+#[test]
+fn to_json_schema_covers_all_schema_type_variants() {
+  assert_eq!(SchemaType::Any.to_json_schema(), serde_json::json!({}));
+  assert_eq!(SchemaType::Null.to_json_schema(), serde_json::json!({"type": "null"}));
+  assert_eq!(SchemaType::Boolean.to_json_schema(), serde_json::json!({"type": "boolean"}));
+  assert_eq!(SchemaType::Number { min: Some(1.5), max: Some(9.5), integer: false }.to_json_schema(), serde_json::json!({"type": "number", "minimum": 1.5, "maximum": 9.5}));
+  assert_eq!(SchemaType::Number { min: Some(0.0), max: Some(f64::INFINITY), integer: true }.to_json_schema(), serde_json::json!({"type": "integer", "minimum": 0.0}));
+  assert_eq!(
+    SchemaType::String { min_len: Some(2), max_len: Some(10), one_of: Some(vec!["dev".into(), "prod".into()]) }.to_json_schema(),
+    serde_json::json!({"type": "string", "minLength": 2, "maxLength": 10, "enum": ["dev", "prod"]})
+  );
+  assert_eq!(SchemaType::Array { items: Box::new(SchemaType::Boolean), max_items: Some(4) }.to_json_schema(), serde_json::json!({"type": "array", "items": {"type": "boolean"}, "maxItems": 4}));
+  assert_eq!(SchemaType::Union { variants: vec![SchemaType::Boolean, SchemaType::Null] }.to_json_schema(), serde_json::json!({"anyOf": [{"type": "boolean"}, {"type": "null"}]}));
+  assert_eq!(SchemaType::Optional { inner: Box::new(String::schema()) }.to_json_schema(), serde_json::json!({"anyOf": [{"type": "string"}, {"type": "null"}]}));
+  assert_eq!(SchemaType::Map { values: Box::new(SchemaType::Boolean) }.to_json_schema(), serde_json::json!({"type": "object", "additionalProperties": {"type": "boolean"}}));
+
+  let obj = SchemaType::object()
+    .field("host", String::schema(), true)
+    .with_description("Bind address")
+    .field_with_default("port", SchemaType::Number { min: Some(1.0), max: Some(65535.0), integer: true }, ConfigValue::Int(8080))
+    .with_description("Listen port")
+    .build();
+  assert_eq!(
+    obj.to_json_schema(),
+    serde_json::json!({
+      "type": "object",
+      "properties": {
+        "host": { "type": "string", "description": "Bind address" },
+        "port": { "type": "integer", "minimum": 1.0, "maximum": 65535.0, "description": "Listen port", "default": 8080 }
+      },
+      "required": ["host"],
+      "additionalProperties": false
+    })
+  );
+
+  let lenient = SchemaType::object().field("x", SchemaType::Boolean, false).lenient().build();
+  assert_eq!(
+    lenient.to_json_schema(),
+    serde_json::json!({
+      "type": "object",
+      "properties": { "x": { "type": "boolean" } },
+      "additionalProperties": true
+    })
+  );
+}
+
+#[test]
+fn field_serde_json_and_postcard_compatibility() {
+  let bare = Field::new(SchemaType::Boolean, true);
+  let json = serde_json::to_value(&bare).expect("serialize bare Field");
+  assert!(json.get("default").is_none());
+  assert!(json.get("description").is_none());
+
+  let legacy: Field = serde_json::from_value(serde_json::json!({"schema": "Boolean", "required": true})).expect("deserialize legacy Field");
+  assert_eq!(legacy, bare);
+
+  let rich = SchemaType::object().field("plain", String::schema(), true).field_with_default("port", u16::schema(), ConfigValue::Int(8080)).with_description("HTTP port").build();
+  let bytes = postcard::to_allocvec(&rich).expect("encode rich SchemaType with postcard");
+  let (decoded, trailing): (SchemaType, _) = postcard::take_from_bytes(&bytes).expect("decode rich SchemaType with postcard");
+  assert!(trailing.is_empty());
+  assert_eq!(decoded, rich);
+}

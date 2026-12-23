@@ -250,3 +250,78 @@ fn config_object_above_threshold_equality_and_postcard_roundtrip() {
   assert_eq!(decoded.get("key_00"), Some(&ConfigValue::Int(0)));
   assert_eq!(decoded.get("key_14"), Some(&ConfigValue::Int(14)));
 }
+
+#[test]
+fn from_value_and_to_value_roundtrip_typed_structs_and_preserve_field_order() {
+  use std::collections::BTreeMap;
+
+  use cordis_spec::schema::{Schema, SchemaType};
+  use serde::{Deserialize, Serialize};
+
+  #[derive(Debug, PartialEq, Serialize, Deserialize)]
+  struct Nested {
+    enabled: bool,
+    ratio: f64,
+  }
+
+  #[derive(Debug, PartialEq, Serialize, Deserialize)]
+  struct ServerCfg {
+    zebra: String,
+    alpha: u16,
+    nested: Nested,
+    tags: Vec<String>,
+    opt_some: Option<i64>,
+    opt_none: Option<String>,
+    labels: BTreeMap<String, String>,
+  }
+
+  let cfg = ServerCfg {
+    zebra: "127.0.0.1".into(),
+    alpha: 8080,
+    nested: Nested { enabled: true, ratio: 1.5 },
+    tags: vec!["a".into(), "b".into()],
+    opt_some: Some(-42),
+    opt_none: None,
+    labels: BTreeMap::from([("env".into(), "prod".into())]),
+  };
+
+  let val = ConfigValue::to_value(&cfg).expect("serialize ServerCfg to ConfigValue");
+  let keys: Vec<&str> = val.as_object().unwrap().iter().map(|(k, _)| k.as_str()).collect();
+  assert_eq!(keys, vec!["zebra", "alpha", "nested", "tags", "opt_some", "opt_none", "labels"]);
+
+  let roundtripped: ServerCfg = val.from_value().expect("deserialize ServerCfg from ConfigValue");
+  assert_eq!(roundtripped, cfg);
+
+  // End-to-end SchemaType::resolve -> ConfigValue::from_value.
+  #[derive(Debug, PartialEq, Deserialize)]
+  struct AppCfg {
+    host: String,
+    port: u16,
+  }
+  let schema = SchemaType::object().field_with_default("host", String::schema(), ConfigValue::String("localhost".into())).field_with_default("port", u16::schema(), ConfigValue::Int(3000)).build();
+  let resolved = schema.resolve(&ConfigValue::object(vec![])).expect("resolve empty config");
+  let app: AppCfg = resolved.from_value().expect("deserialize resolved config");
+  assert_eq!(app, AppCfg { host: "localhost".into(), port: 3000 });
+}
+
+#[test]
+fn to_value_maps_u64_above_i64_max_to_float() {
+  assert_eq!(ConfigValue::to_value(&(i64::MAX as u64)).unwrap(), ConfigValue::Int(i64::MAX));
+  assert_eq!(ConfigValue::to_value(&i64::MIN).unwrap(), ConfigValue::Int(i64::MIN));
+
+  let above = (i64::MAX as u64) + 1;
+  assert!(matches!(ConfigValue::to_value(&above).unwrap(), ConfigValue::Float(f) if f == above as f64));
+  assert!(matches!(ConfigValue::to_value(&u64::MAX).unwrap(), ConfigValue::Float(f) if f == u64::MAX as f64));
+}
+
+#[test]
+fn from_value_and_to_value_propagate_serde_json_errors() {
+  use std::collections::HashMap;
+
+  let bad = ConfigValue::String("not-a-number".into());
+  assert!(bad.from_value::<u16>().is_err());
+
+  let mut unserializable_map = HashMap::new();
+  unserializable_map.insert(vec![1, 2], "v");
+  assert!(ConfigValue::to_value(&unserializable_map).is_err());
+}

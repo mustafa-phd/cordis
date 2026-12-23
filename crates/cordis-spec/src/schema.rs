@@ -3,7 +3,8 @@ use std::fmt::{self, Write as _};
 
 use serde::{Deserialize, Serialize};
 
-use crate::value::ConfigValue;
+use crate::Ser;
+use crate::value::{ConfigObject, ConfigValue};
 
 #[doc(hidden)]
 pub const MAX_SCHEMA_DEPTH: usize = 128;
@@ -22,10 +23,45 @@ pub enum SchemaType {
   Map { values: Box<SchemaType> },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Field {
   pub schema: SchemaType,
   pub required: bool,
+  #[serde(default)]
+  pub default: Option<ConfigValue>,
+  #[serde(default)]
+  pub description: Option<String>,
+}
+impl Field {
+  pub fn new(schema: SchemaType, required: bool) -> Self {
+    Self { schema, required, default: None, description: None }
+  }
+  pub fn with_default(mut self, default: ConfigValue) -> Self {
+    self.default = Some(default);
+    self
+  }
+  pub fn with_description(mut self, description: impl Into<String>) -> Self {
+    self.description = Some(description.into());
+    self
+  }
+}
+impl Serialize for Field {
+  fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeStruct as _;
+    let hr = s.is_human_readable();
+    let emit_def = !hr || self.default.is_some();
+    let emit_desc = !hr || self.description.is_some();
+    let mut st = s.serialize_struct("Field", 2 + usize::from(emit_def) + usize::from(emit_desc))?;
+    st.serialize_field("schema", &self.schema)?;
+    st.serialize_field("required", &self.required)?;
+    if emit_def {
+      st.serialize_field("default", &self.default)?;
+    }
+    if emit_desc {
+      st.serialize_field("description", &self.description)?;
+    }
+    st.end()
+  }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchemaError {
@@ -43,10 +79,29 @@ impl std::error::Error for SchemaError {}
 pub struct ObjectBuilder {
   fields: BTreeMap<String, Field>,
   strict: bool,
+  last: Option<String>,
 }
 impl ObjectBuilder {
   pub fn field(mut self, name: &str, schema: SchemaType, required: bool) -> Self {
-    self.fields.insert(name.into(), Field { schema, required });
+    self.fields.insert(name.into(), Field::new(schema, required));
+    self.last = Some(name.into());
+    self
+  }
+  pub fn field_with_default(mut self, name: &str, schema: SchemaType, default: ConfigValue) -> Self {
+    self.fields.insert(name.into(), Field::new(schema, false).with_default(default));
+    self.last = Some(name.into());
+    self
+  }
+  pub fn with_default(mut self, default: ConfigValue) -> Self {
+    if let Some(f) = self.last.as_deref().and_then(|k| self.fields.get_mut(k)) {
+      f.default = Some(default);
+    }
+    self
+  }
+  pub fn with_description(mut self, description: impl Into<String>) -> Self {
+    if let Some(f) = self.last.as_deref().and_then(|k| self.fields.get_mut(k)) {
+      f.description = Some(description.into());
+    }
     self
   }
   pub fn lenient(mut self) -> Self {
@@ -119,7 +174,7 @@ macro_rules! reject_if {
 
 impl SchemaType {
   pub fn object() -> ObjectBuilder {
-    ObjectBuilder { fields: BTreeMap::new(), strict: true }
+    ObjectBuilder { fields: BTreeMap::new(), strict: true, last: None }
   }
   pub fn name(&self) -> &'static str {
     match self {
@@ -147,6 +202,129 @@ impl SchemaType {
     let mut c = Ctx::new(path, false);
     self.check(value, &mut c, 0);
     c.errs.is_empty().then_some(()).ok_or(c.errs)
+  }
+  pub fn resolve(&self, value: &ConfigValue) -> Result<ConfigValue, Vec<SchemaError>> {
+    let resolved = self.apply_defaults(value, 0);
+    self.validate_all(&resolved)?;
+    Ok(resolved)
+  }
+  pub fn to_json_schema(&self) -> serde_json::Value {
+    self.to_json_schema_at(0)
+  }
+
+  fn apply_defaults(&self, val: &ConfigValue, d: usize) -> ConfigValue {
+    use ConfigValue as V;
+    if d >= MAX_SCHEMA_DEPTH {
+      return val.clone();
+    }
+    match (self, val) {
+      (Self::Object { fields, .. }, V::Object(entries)) => {
+        let mut out = entries.clone();
+        for (k, f) in fields {
+          if let Some(v) = out.get_mut(k.as_str()) {
+            *v = f.schema.apply_defaults(v, d + 1);
+          } else if let Some(def) = &f.default {
+            out.insert(k.clone(), f.schema.apply_defaults(def, d + 1));
+          }
+        }
+        V::Object(out)
+      }
+      (Self::Array { items, .. }, V::Array(arr)) => V::Array(arr.iter().map(|v| items.apply_defaults(v, d + 1)).collect()),
+      (Self::Map { values }, V::Object(entries)) => V::Object(ConfigObject::from_entries(entries.iter().map(|(k, v)| (k.clone(), values.apply_defaults(v, d + 1))).collect())),
+      (Self::Optional { .. }, V::Null) => V::Null,
+      (Self::Optional { inner }, v) => inner.apply_defaults(v, d + 1),
+      (Self::Union { variants }, v) => {
+        for var in variants {
+          let cand = var.apply_defaults(v, d + 1);
+          let mut vc = Ctx::new("$", true);
+          var.check(&cand, &mut vc, d + 1);
+          if vc.errs.is_empty() {
+            return cand;
+          }
+        }
+        v.clone()
+      }
+      _ => val.clone(),
+    }
+  }
+
+  fn to_json_schema_at(&self, d: usize) -> serde_json::Value {
+    use serde_json::{Map, Number, Value};
+    let mut m = Map::new();
+    if d >= MAX_SCHEMA_DEPTH {
+      return Value::Object(m);
+    }
+    match self {
+      Self::Any => {}
+      Self::Null => _ = m.insert("type".into(), Value::String("null".into())),
+      Self::Boolean => _ = m.insert("type".into(), Value::String("boolean".into())),
+      Self::Number { min, max, integer } => {
+        m.insert("type".into(), Value::String(if *integer { "integer" } else { "number" }.into()));
+        if let Some(n) = min.and_then(Number::from_f64) {
+          m.insert("minimum".into(), Value::Number(n));
+        }
+        if let Some(n) = max.and_then(Number::from_f64) {
+          m.insert("maximum".into(), Value::Number(n));
+        }
+      }
+      Self::String { min_len, max_len, one_of } => {
+        m.insert("type".into(), Value::String("string".into()));
+        if let Some(n) = min_len {
+          m.insert("minLength".into(), Value::from(*n));
+        }
+        if let Some(n) = max_len {
+          m.insert("maxLength".into(), Value::from(*n));
+        }
+        if let Some(vals) = one_of {
+          m.insert("enum".into(), Value::Array(vals.iter().cloned().map(Value::String).collect()));
+        }
+      }
+      Self::Array { items, max_items } => {
+        m.insert("type".into(), Value::String("array".into()));
+        m.insert("items".into(), items.to_json_schema_at(d + 1));
+        if let Some(n) = max_items {
+          m.insert("maxItems".into(), Value::from(*n));
+        }
+      }
+      Self::Object { fields, strict } => {
+        m.insert("type".into(), Value::String("object".into()));
+        let mut props = Map::with_capacity(fields.len());
+        let mut req = Vec::new();
+        for (k, f) in fields {
+          let mut prop = f.schema.to_json_schema_at(d + 1);
+          if let Value::Object(ref mut pm) = prop {
+            if let Some(desc) = &f.description {
+              pm.insert("description".into(), Value::String(desc.clone()));
+            }
+            if let Some(def) = &f.default
+              && let Ok(v) = serde_json::to_value(Ser::Val(def))
+            {
+              pm.insert("default".into(), v);
+            }
+          }
+          props.insert(k.clone(), prop);
+          if f.required {
+            req.push(Value::String(k.clone()));
+          }
+        }
+        m.insert("properties".into(), Value::Object(props));
+        if !req.is_empty() {
+          m.insert("required".into(), Value::Array(req));
+        }
+        m.insert("additionalProperties".into(), Value::Bool(!*strict));
+      }
+      Self::Union { variants } => _ = m.insert("anyOf".into(), Value::Array(variants.iter().map(|v| v.to_json_schema_at(d + 1)).collect())),
+      Self::Optional { inner } => {
+        let mut null_ty = Map::with_capacity(1);
+        null_ty.insert("type".into(), Value::String("null".into()));
+        m.insert("anyOf".into(), Value::Array(vec![inner.to_json_schema_at(d + 1), Value::Object(null_ty)]));
+      }
+      Self::Map { values } => {
+        m.insert("type".into(), Value::String("object".into()));
+        m.insert("additionalProperties".into(), values.to_json_schema_at(d + 1));
+      }
+    }
+    Value::Object(m)
   }
 
   fn check(&self, val: &ConfigValue, c: &mut Ctx, d: usize) {
