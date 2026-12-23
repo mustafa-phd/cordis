@@ -837,6 +837,109 @@ async fn cordis_env_fails_closed_when_env_allow_is_empty_and_isolates_process_en
   rt2.shutdown(None).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cordis_variables_enforces_host_env_allowlist_preserves_explicit_values_and_filters_hot_reload() {
+  use std::collections::BTreeMap;
+  use std::time::Duration;
+
+  use cordis_cli::config::WorkerConfig;
+  use cordis_cli::worker::builtin_registry::register_wasm_rpc_bridges;
+  use cordis_cli::worker::{NativeRuntime, build_logger};
+  use cordis_core::Context;
+  use cordis_package_wasm::{SERVICE_VARIABLES, VariableGetRequest, VariableGetResponse, VariableListKeysResponse, WasmRpcService};
+
+  let tmp = crate::common::TempDir::new("variables-env-allow");
+  let dir = tmp.path();
+  let env_path = dir.join(".env");
+  std::fs::write(&env_path, "ALLOWED_DOTENV=initial-dotenv\nSECRET_DOTENV=hidden-dotenv\n").unwrap();
+  let cfg_path = dir.join("cordis.yml");
+  std::fs::write(&cfg_path, "- id: env-svc\n  name: \"@cordisjs/env\"\n").unwrap();
+
+  let mut penv = BTreeMap::new();
+  penv.insert("CANARY_SECRET_VAR".into(), "process-secret".into());
+  penv.insert("ALLOWED_PROCESS".into(), "from-process".into());
+
+  let allowed_vars: Arc<HashSet<String>> =
+    Arc::new(["ALLOWED_DOTENV", "ALLOWED_PROCESS", "CANARY_SECRET_VAR", "SECRET_DOTENV", "HOT_SECRET", "EXPLICIT_ONLY", "EXPLICIT_OVERRIDE"].into_iter().map(ToOwned::to_owned).collect());
+  let plugin = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &WasmResourceLimits::default()).with_allowed_variables(Arc::clone(&allowed_vars));
+
+  // Case 1: Empty (and whitespace-only) --env-allow fails closed on both .env and process env secrets.
+  let cfg_empty =
+    WorkerConfig { base_url: Some(dir.to_string_lossy().into_owned()), path: cfg_path.to_string_lossy().into_owned(), env_allow: vec!["   ".into(), String::new()], ..WorkerConfig::default() };
+  let logger_svc = build_logger(&cfg_empty).expect("build_logger");
+  let rt_empty = NativeRuntime::boot_with_env(&cfg_empty, &logger_svc.logger("cordis"), Some(&penv)).await.expect("boot runtime with empty env_allow");
+  let var_svc_empty = rt_empty.ctx().service_named::<WasmRpcService>(SERVICE_VARIABLES).expect("cordis:variables service");
+
+  for secret_key in ["CANARY_SECRET_VAR", "SECRET_DOTENV", "ALLOWED_DOTENV", "ALLOWED_PROCESS"] {
+    let raw = var_svc_empty.call_with_context(&plugin, "get", encode_postcard(&VariableGetRequest { key: secret_key.into() }).unwrap()).await.expect("get disallowed variable");
+    let resp: VariableGetResponse = decode_postcard(&raw).unwrap();
+    assert_eq!(resp.value, None, "empty env_allow must hide {secret_key}");
+  }
+  let list_empty: VariableListKeysResponse = decode_postcard(&var_svc_empty.call_with_context(&plugin, "list_keys", vec![]).await.expect("list_keys empty")).unwrap();
+  assert!(list_empty.keys.is_empty(), "empty env_allow must list no env keys, got: {:?}", list_empty.keys);
+  rt_empty.shutdown(None).await;
+
+  // Case 2: Explicit VariablesStore::set values remain accessible even when env_allow is empty,
+  // while disallowed live_env keys remain hidden.
+  let ctx = Context::new();
+  let bridges = register_wasm_rpc_bridges(&ctx, &logger_svc.logger("cordis"), &[], Some(Arc::new(penv.clone())), false).expect("register bridges");
+  bridges.variables.set("EXPLICIT_ONLY", "explicit-val");
+  bridges.variables.set("EXPLICIT_OVERRIDE", "override-val");
+  let var_svc_direct = ctx.service_named::<WasmRpcService>(SERVICE_VARIABLES).expect("direct cordis:variables");
+
+  let explicit_resp: VariableGetResponse =
+    decode_postcard(&var_svc_direct.call_with_context(&plugin, "get", encode_postcard(&VariableGetRequest { key: "EXPLICIT_ONLY".into() }).unwrap()).await.unwrap()).unwrap();
+  assert_eq!(explicit_resp.value.as_deref(), Some("explicit-val"));
+  let secret_resp: VariableGetResponse =
+    decode_postcard(&var_svc_direct.call_with_context(&plugin, "get", encode_postcard(&VariableGetRequest { key: "CANARY_SECRET_VAR".into() }).unwrap()).await.unwrap()).unwrap();
+  assert_eq!(secret_resp.value, None);
+  let direct_list: VariableListKeysResponse = decode_postcard(&var_svc_direct.call_with_context(&plugin, "list_keys", vec![]).await.unwrap()).unwrap();
+  assert_eq!(direct_list.keys, vec!["EXPLICIT_ONLY", "EXPLICIT_OVERRIDE"]);
+  bridges.dispose();
+
+  // Case 3: Non-empty --env-allow exposes only the intersection of env_allow and allowed_variables,
+  // and continues failing closed across watch-mode .env hot reloads.
+  let mut cfg_watch = WorkerConfig { base_url: Some(dir.to_string_lossy().into_owned()), path: cfg_path.to_string_lossy().into_owned(), watch: true, ..WorkerConfig::default() };
+  cfg_watch.env_allow = vec![" ALLOWED_DOTENV ".into(), "ALLOWED_PROCESS".into(), "HOST_ONLY_ALLOWED".into()];
+  let rt_watch = NativeRuntime::boot_with_env(&cfg_watch, &logger_svc.logger("cordis"), Some(&penv)).await.expect("boot watch runtime");
+  let var_svc = rt_watch.ctx().service_named::<WasmRpcService>(SERVICE_VARIABLES).expect("watch cordis:variables");
+
+  async fn get_var(svc: &WasmRpcService, caller: &WasmRpcCallerContext, key: &str) -> Option<String> {
+    let payload = encode_postcard(&VariableGetRequest { key: key.into() }).unwrap();
+    let raw = svc.call_with_context(caller, "get", payload).await.expect("variables.get");
+    decode_postcard::<VariableGetResponse>(&raw).unwrap().value
+  }
+
+  assert_eq!(get_var(&var_svc, &plugin, "ALLOWED_DOTENV").await.as_deref(), Some("initial-dotenv"));
+  assert_eq!(get_var(&var_svc, &plugin, "ALLOWED_PROCESS").await.as_deref(), Some("from-process"));
+  assert_eq!(get_var(&var_svc, &plugin, "SECRET_DOTENV").await, None);
+  assert_eq!(get_var(&var_svc, &plugin, "CANARY_SECRET_VAR").await, None);
+  assert!(
+    var_svc.call_with_context(&plugin, "get", encode_postcard(&VariableGetRequest { key: "HOST_ONLY_ALLOWED".into() }).unwrap()).await.is_err(),
+    "key outside manifest allowed_variables must be rejected"
+  );
+  let initial_list: VariableListKeysResponse = decode_postcard(&var_svc.call_with_context(&plugin, "list_keys", vec![]).await.unwrap()).unwrap();
+  assert_eq!(initial_list.keys, vec!["ALLOWED_DOTENV", "ALLOWED_PROCESS"]);
+
+  // Hot-reload .env with updated allowed key and a newly-added disallowed secret key.
+  let try_get_std_env = |r: &NativeRuntime| {
+    r.ctx().get_named::<cordis_cli::env::LoadedEnv>("std:env").or_else(|| r.include().children().into_iter().find_map(|(_, f)| f.ctx().get_named::<cordis_cli::env::LoadedEnv>("std:env")))
+  };
+  let (svc_notify, _svc_sub) = crate::common::subscribe_service_notify(&rt_watch);
+  std::fs::write(&env_path, "ALLOWED_DOTENV=reloaded-dotenv\nSECRET_DOTENV=still-hidden\nHOT_SECRET=hot-leaked\n").unwrap();
+  let reloaded = crate::common::wait_notified(&svc_notify, Duration::from_secs(5), || try_get_std_env(&rt_watch).is_some_and(|cur| cur.env.get("ALLOWED_DOTENV") == Some("reloaded-dotenv"))).await;
+  assert!(reloaded, "expected watch-mode .env hot reload to refresh std:env and live_env");
+
+  assert_eq!(get_var(&var_svc, &plugin, "ALLOWED_DOTENV").await.as_deref(), Some("reloaded-dotenv"));
+  assert_eq!(get_var(&var_svc, &plugin, "SECRET_DOTENV").await, None);
+  assert_eq!(get_var(&var_svc, &plugin, "HOT_SECRET").await, None, "newly added disallowed .env key must remain hidden after hot reload");
+  assert_eq!(get_var(&var_svc, &plugin, "CANARY_SECRET_VAR").await, None);
+  let reloaded_list: VariableListKeysResponse = decode_postcard(&var_svc.call_with_context(&plugin, "list_keys", vec![]).await.unwrap()).unwrap();
+  assert_eq!(reloaded_list.keys, vec!["ALLOWED_DOTENV", "ALLOWED_PROCESS"]);
+
+  rt_watch.shutdown(None).await;
+}
+
 #[tokio::test]
 async fn kv_store_enforces_quotas_byte_accounting_and_compacts_expiry_heap() {
   use cordis_package_wasm::{KvSetRequest, KvSetWithTtlRequest};

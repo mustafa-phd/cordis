@@ -401,9 +401,10 @@ pub mod builtin_registry {
     ctx: &Context, logger: &Logger, env_allow: &[String], initial_env: Option<Arc<BTreeMap<String, String>>>, allow_loopback_http: bool,
   ) -> Result<RegisteredWasmBridges, CoreError> {
     let allow: HashSet<String> = env_allow.iter().map(|k| k.trim()).filter(|k| !k.is_empty()).map(ToOwned::to_owned).collect();
+    let var_allow = allow.clone();
     let live_env: LiveEnvMap = Arc::new(RwLock::new(initial_env.unwrap_or_else(|| Arc::new(std::env::vars().collect()))));
     let (kv, ev, route_registry) = (wasm_bridges::KvStore::new(), Arc::clone(&live_env), wasm_bridges::ServerRouteRegistry::new());
-    let variables = wasm_bridges::VariablesStore::new().with_provider(move |_, k| read(&ev).get(k).cloned());
+    let variables = wasm_bridges::VariablesStore::new().with_provider(move |_, k| var_allow.contains(k).then(|| read(&ev).get(k).cloned()).flatten());
 
     let lt = logger.clone();
     pn(
