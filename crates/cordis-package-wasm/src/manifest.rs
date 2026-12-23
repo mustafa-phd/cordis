@@ -276,6 +276,8 @@ pub struct WasmManifestLimits {
   pub min_timer_interval_ms: Option<u64>,
   pub event_queue_capacity: Option<usize>,
   pub max_concurrent_instances: Option<usize>,
+  pub prewarm_instances: Option<usize>,
+  pub min_idle_instances: Option<usize>,
   pub max_table_elements: Option<u32>,
   pub max_instances: Option<usize>,
   pub max_tables: Option<usize>,
@@ -291,13 +293,23 @@ impl WasmManifestLimits {
       ($($f:ident),+ $(,)?) => { $(if self.$f == Some(0) { return Err(inv(concat!("limits.", stringify!($f), " must be greater than 0"))); })+ };
     }
     nz!(
-      max_memory_bytes, max_payload_bytes, max_stdio_line_bytes, max_stdio_buffer_bytes, max_head_hooks_per_plugin, event_queue_capacity, max_concurrent_instances, max_table_elements, max_instances,
-      max_tables, max_memories, init_fuel, initial_fuel, dispose_fuel, epoch_deadline
+      max_memory_bytes, max_payload_bytes, max_stdio_line_bytes, max_stdio_buffer_bytes, max_head_hooks_per_plugin, event_queue_capacity, max_concurrent_instances, prewarm_instances,
+      min_idle_instances, max_table_elements, max_instances, max_tables, max_memories, init_fuel, initial_fuel, dispose_fuel, epoch_deadline
     );
     if let (Some(l), Some(b)) = (self.max_stdio_line_bytes, self.max_stdio_buffer_bytes)
       && l > b
     {
       return Err(inv("limits.max_stdio_line_bytes cannot exceed limits.max_stdio_buffer_bytes"));
+    }
+    if let (Some(p), Some(m)) = (self.prewarm_instances, self.max_concurrent_instances)
+      && p > m
+    {
+      return Err(inv("limits.prewarm_instances cannot exceed limits.max_concurrent_instances"));
+    }
+    if let (Some(i), Some(m)) = (self.min_idle_instances, self.max_concurrent_instances)
+      && i > m
+    {
+      return Err(inv("limits.min_idle_instances cannot exceed limits.max_concurrent_instances"));
     }
     Ok(())
   }

@@ -248,6 +248,31 @@ pub fn build_service_calling_plugin_wasm(service_name: &str, method_name: &str, 
   build_service_calling_plugin_wasm_with_payload(service_name, method_name, &[], static_call_response)
 }
 
+/// Builds a `cordis:plugin@1.0.0` component that calls `apply_service::apply` during `apply()`,
+/// traps with `unreachable` in `on-call` when payload starts with `b'T'`, and otherwise forwards
+/// `on-call` to `work_service`.
+pub fn build_prewarm_and_fault_probe_plugin_wasm(apply_service: &str, work_service: &str) -> Vec<u8> {
+  let defs = format!(
+    r#"(data (i32.const 64) "{}")
+    (data (i32.const 128) "apply")
+    (data (i32.const 192) "{}")"#,
+    escape_wat_bytes(apply_service.as_bytes()),
+    escape_wat_bytes(work_service.as_bytes()),
+  );
+  let apply = format!("(call $host_call (i32.const 64) (i32.const {}) (i32.const 128) (i32.const 5) (i32.const 2048) (i32.const 0) (i32.const 256)) (i32.const 256)", apply_service.len());
+  let on_call = format!(
+    r#"(if (i32.gt_u (local.get $payload_len) (i32.const 0)) (then
+        (if (i32.eq (i32.load8_u (local.get $payload_ptr)) (i32.const 84)) (then
+          (unreachable)
+        ))
+      ))
+      (call $host_call (i32.const 192) (i32.const {}) (local.get $meth_ptr) (local.get $meth_len) (local.get $payload_ptr) (local.get $payload_len) (i32.const 256))
+      (i32.const 256)"#,
+    work_service.len()
+  );
+  compile_plugin("build_prewarm_and_fault_probe_plugin_wasm", PluginSpec { pages: 2, host_call: true, defs: &defs, apply: &apply, on_call: &on_call, ..Default::default() })
+}
+
 pub fn build_service_calling_plugin_wasm_with_payload(service_name: &str, method_name: &str, init_payload: &[u8], static_call_response: Option<&[u8]>) -> Vec<u8> {
   let svc_hex = escape_wat_bytes(service_name.as_bytes());
   let meth_hex = escape_wat_bytes(method_name.as_bytes());
