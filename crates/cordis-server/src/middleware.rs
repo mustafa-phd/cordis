@@ -202,7 +202,8 @@ pub mod acl {
       move |p, next| {
         let matcher = std::sync::Arc::clone(&matcher);
         Box::pin(async move {
-          if !matcher.allows_host(&p.req.header("host").unwrap_or_default()) {
+          let host = p.req.headers().get_cow("host");
+          if !matcher.allows_host(host.as_deref().unwrap_or("")) {
             return Ok(Err(crate::HttpError::new(404, Some("Not Found")).into()));
           }
           next().await
@@ -275,12 +276,12 @@ pub mod cors {
       let max_age = cfg.max_age.map(|m| m.to_string());
       Self { origin, methods, allowed_headers, exposed_headers, credentials: cfg.credentials, max_age, preflight_continue: cfg.preflight_continue, options_success_status: cfg.options_success_status }
     }
-    fn match_origin(&self, origin: String) -> Option<String> {
+    fn match_origin<'a>(&self, origin: &'a str) -> Option<&'a str> {
       match &self.origin {
-        CompiledOrigin::Any => Some("*".into()),
+        CompiledOrigin::Any => Some("*"),
         CompiledOrigin::Reflect => Some(origin),
-        CompiledOrigin::Exact(e) => (e == &origin).then_some(origin),
-        CompiledOrigin::Set(s) => s.contains(&origin).then_some(origin),
+        CompiledOrigin::Exact(e) => (e == origin).then_some(origin),
+        CompiledOrigin::Set(s) => s.contains(origin).then_some(origin),
       }
     }
   }
@@ -296,28 +297,29 @@ pub mod cors {
         move |p, next| {
           let cfg = std::sync::Arc::clone(&cfg);
           Box::pin(async move {
-            let Some(o) = p.req.header("origin").and_then(|o| cfg.match_origin(o)) else {
+            let origin = p.req.headers().get_cow("origin");
+            let Some(o) = origin.as_deref().and_then(|o| cfg.match_origin(o)) else {
               return next().await;
             };
-            p.res.set_header("access-control-allow-origin", o.as_str());
+            p.res.set_header_str("access-control-allow-origin", o);
             if o != "*" {
               p.res.append_header("vary", "Origin");
             }
             if cfg.credentials {
-              p.res.set_header("access-control-allow-credentials", "true");
+              p.res.set_header_str("access-control-allow-credentials", "true");
             }
             if let Some(ref exposed) = cfg.exposed_headers {
-              p.res.set_header("access-control-expose-headers", exposed.as_str());
+              p.res.set_header_str("access-control-expose-headers", exposed.as_str());
             }
-            if p.req.method() == "OPTIONS" && p.req.header("access-control-request-method").is_some() {
-              p.res.set_header("access-control-allow-methods", cfg.methods.as_str());
+            if p.req.method() == "OPTIONS" && p.req.headers().get_first("access-control-request-method").is_some() {
+              p.res.set_header_str("access-control-allow-methods", cfg.methods.as_str());
               if let Some(ref ah) = cfg.allowed_headers {
-                p.res.set_header("access-control-allow-headers", ah.as_str());
-              } else if let Some(h) = p.req.header("access-control-request-headers") {
-                p.res.set_header("access-control-allow-headers", h);
+                p.res.set_header_str("access-control-allow-headers", ah.as_str());
+              } else if let Some(h) = p.req.headers().get_cow("access-control-request-headers") {
+                p.res.set_header_str("access-control-allow-headers", &h);
               }
               if let Some(ref ma) = cfg.max_age {
-                p.res.set_header("access-control-max-age", ma.as_str());
+                p.res.set_header_str("access-control-max-age", ma.as_str());
               }
               if !cfg.preflight_continue {
                 p.res.status(cfg.options_success_status).bytes(Vec::new());
@@ -604,8 +606,8 @@ pub mod rate_limit {
             if st.2.max == 0 {
               return next().await;
             }
-            let xff = p.req.header("x-forwarded-for");
-            let key = p.req.remote_addr().and_then(super::forwarded::parse_ip).map_or_else(|| "unknown".into(), |ip| st.1.resolve_client_ip(ip, xff.as_deref()).to_string());
+            let xff = p.req.headers().get_cow("x-forwarded-for");
+            let key = p.req.remote_ip().map_or_else(|| "unknown".into(), |ip| st.1.resolve_client_ip(ip, xff.as_deref()).to_string());
             let r = st.0.check(&key);
             if r.allowed {
               if st.2.add_headers {
@@ -850,7 +852,7 @@ pub mod static_files {
       return empty(500);
     };
     let pre_encs: &[(&'static str, &'static str)] = if st.cfg.precompressed
-      && let Some(ae) = req.header("accept-encoding")
+      && let Some(ae) = req.headers().get_cow("accept-encoding")
     {
       match crate::http::accept::negotiate_encodings(Some(&ae), &["br", "gzip"]) {
         Some("br") => {
@@ -923,7 +925,7 @@ pub mod static_files {
       return Ok(None);
     }
     let total = s.size;
-    let range = match (st.cfg.accept_ranges, req.header("range")) {
+    let range = match (st.cfg.accept_ranges, req.headers().get_cow("range")) {
       (true, Some(rh)) => match parse_single_byte_range(&rh, total) {
         Ok(r) => r,
         Err(_) => {

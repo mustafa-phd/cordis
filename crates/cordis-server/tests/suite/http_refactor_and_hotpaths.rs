@@ -281,3 +281,220 @@ async fn live_payload_fast_path_and_route_matching_edge_cases() {
 
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn hot_path_zero_hooks_vs_hooked_events_and_timeout_enforcement() {
+  use cordis_server::{BodyLimit, Request, RouteOptions, Server, ServerRequestEvent, ServerRouteCheckEvent, ServerRouteRequestEvent};
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  let ctx = Context::new();
+  let server = start_server(&ctx, ServerConfig { compression: CompressionConfig::disabled(), request_timeout_ms: 60, ..ServerConfig::default() }).await;
+
+  server
+    .get_async(&ctx, "/health", |req, res| async move {
+      let peer = req.remote_addr().unwrap_or("none");
+      assert_eq!(req.remote_addr().unwrap_or("none"), peer);
+      res.text(format!("{}|{}|{}", req.path(), req.url(), peer));
+      Ok(())
+    })
+    .unwrap();
+
+  server
+    .on_with_options(&ctx, "GET", "/slow-default", RouteOptions::new(), |_req, _res| async move {
+      std::future::pending::<()>().await;
+      Ok(())
+    })
+    .unwrap();
+
+  server
+    .on_with_options(&ctx, "GET", "/slow-override", RouteOptions::new().with_timeout_ms(25), |_req, _res| async move {
+      std::future::pending::<()>().await;
+      Ok(())
+    })
+    .unwrap();
+
+  // 1. Fast path (zero hooks): live HTTP without query and with query, plus lazy remote_addr
+  let r1 = send(&server, TestRequest::get("/health").header("x-request-id", "rid-fast-1")).await;
+  assert_eq!(r1.status, 200);
+  assert_eq!(r1.headers().get("x-request-id").as_deref(), Some("rid-fast-1"));
+  assert_eq!(r1.text(), "/health|/health|127.0.0.1");
+
+  let r2 = send(&server, TestRequest::get("/health?k=v&n=2")).await;
+  assert_eq!(r2.status, 200);
+  assert_eq!(r2.text(), "/health|/health?k=v&n=2|127.0.0.1");
+
+  // 2. Fast path timeout enforcement (no hooks registered)
+  let t1 = server.inject(Request::new("GET", "/slow-default", Headers::new(), None, BodyLimit::default())).await;
+  assert_eq!(t1.status, 408);
+  let t2 = server.inject(Request::new("GET", "/slow-override", Headers::new(), None, BodyLimit::default())).await;
+  assert_eq!(t2.status, 408);
+
+  // 3. Zero-timeout server (timer disabled) completes fast path cleanly
+  let ctx0 = Context::new();
+  let srv0 = Server::new_in_memory(&ctx0, ServerConfig { request_timeout_ms: 0, compression: CompressionConfig::disabled(), ..ServerConfig::default() }).unwrap();
+  srv0
+    .get_async(&ctx0, "/ping", |_req, res| async move {
+      res.text("ok");
+      Ok(())
+    })
+    .unwrap();
+  let r0 = srv0.inject(Request::new("GET", "/ping", Headers::new(), None, BodyLimit::default())).await;
+  assert_eq!(r0.status, 200);
+  ctx0.fiber().dispose().await.unwrap();
+
+  // 4. Hooked path: ServerRequestEvent, ServerRouteCheckEvent, ServerRouteRequestEvent
+  let hits = Arc::new(AtomicUsize::new(0));
+  let h_req = Arc::clone(&hits);
+  let d_req = ctx
+    .events()
+    .on_cascade_async::<ServerRequestEvent, _>(
+      move |p, next| {
+        let h_req = Arc::clone(&h_req);
+        Box::pin(async move {
+          h_req.fetch_add(1, Ordering::Relaxed);
+          if p.req.header("x-short-circuit").as_deref() == Some("1") {
+            p.res.status(202).text("short-circuited");
+            return Ok(Ok(()));
+          }
+          if p.req.header("x-hang-req-hook").as_deref() == Some("1") {
+            std::future::pending::<()>().await;
+          }
+          p.res.set_header("x-req-hook", "ran");
+          next().await
+        })
+      },
+      Default::default(),
+    )
+    .unwrap();
+
+  let d_check = ctx.events().on::<ServerRouteCheckEvent, _>(|p| Ok((p.req.header("x-skip-route").as_deref() == Some("1")).then_some(true)), Default::default()).unwrap();
+
+  let d_route = ctx
+    .events()
+    .on_cascade_async::<ServerRouteRequestEvent, _>(
+      |p, next| {
+        Box::pin(async move {
+          p.res.set_header("x-route-hook", "ran");
+          next().await
+        })
+      },
+      Default::default(),
+    )
+    .unwrap();
+
+  // Normal hooked request runs both ServerRequestEvent and ServerRouteRequestEvent
+  let hooked = send(&server, TestRequest::get("/health")).await;
+  assert_eq!(hooked.status, 200);
+  assert_eq!(hooked.headers().get("x-req-hook").as_deref(), Some("ran"));
+  assert_eq!(hooked.headers().get("x-route-hook").as_deref(), Some("ran"));
+  assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+  // ServerRequestEvent short-circuit bypasses route handler
+  let sc = send(&server, TestRequest::get("/health").header("x-short-circuit", "1")).await;
+  assert_eq!(sc.status, 202);
+  assert_eq!(sc.text(), "short-circuited");
+  assert!(sc.headers().get("x-route-hook").is_none());
+
+  // ServerRequestEvent timeout triggers 408
+  let mut hang_h = Headers::new();
+  hang_h.set("x-hang-req-hook", "1");
+  let hung = server.inject(Request::new("GET", "/health", hang_h, None, BodyLimit::default())).await;
+  assert_eq!(hung.status, 408);
+
+  // ServerRouteCheckEvent skips the single matched route -> 404
+  let skipped = send(&server, TestRequest::get("/health").header("x-skip-route", "1")).await;
+  assert_eq!(skipped.status, 404);
+  assert!(skipped.headers().get("x-route-hook").is_none());
+
+  // Disposing hooks returns to fast path cleanly
+  d_req.dispose().await.unwrap();
+  d_check.dispose().await.unwrap();
+  d_route.dispose().await.unwrap();
+
+  let after = send(&server, TestRequest::get("/health")).await;
+  assert_eq!(after.status, 200);
+  assert!(after.headers().get("x-req-hook").is_none());
+  assert!(after.headers().get("x-route-hook").is_none());
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[test]
+fn headers_single_and_multi_value_borrowed_and_joined_semantics() {
+  use cordis_server::{BodyLimit, Request};
+
+  let mut h = Headers::new();
+  assert!(h.get("x-missing").is_none());
+  assert!(h.get_first("x-missing").is_none());
+  assert!(h.get_all("x-missing").is_empty());
+
+  // Single-value fast path
+  h.set("X-Single", "alpha");
+  assert_eq!(h.get_first("x-single"), Some("alpha"));
+  assert_eq!(h.get("X-SINGLE").as_deref(), Some("alpha"));
+  assert_eq!(h.get_all("x-single"), vec!["alpha"]);
+
+  // Multi-value comma-joined semantics preserved
+  h.append("X-Multi", "first");
+  h.append("x-multi", "second");
+  h.append("X-MULTI", "third");
+  assert_eq!(h.get_first("x-multi"), Some("first"));
+  assert_eq!(h.get("x-multi").as_deref(), Some("first, second, third"));
+  assert_eq!(h.get_all("x-multi"), vec!["first", "second", "third"]);
+
+  // Request::header matches Headers::get semantics
+  let req = Request::new("GET", "/test?a=1", h.clone(), None, BodyLimit::default());
+  assert_eq!(req.header("x-single").as_deref(), Some("alpha"));
+  assert_eq!(req.header("x-multi").as_deref(), Some("first, second, third"));
+  assert!(req.header("x-missing").is_none());
+  assert_eq!(req.path(), "/test");
+  assert_eq!(req.url(), "/test?a=1");
+
+  // Multi-value If-None-Match works with zero-alloc/cow is_fresh
+  let mut cond = Headers::new();
+  cond.append("if-none-match", "\"a\"");
+  cond.append("if-none-match", "\"b\"");
+  assert!(is_fresh(&cond, Some("\"b\""), None));
+  assert!(!is_fresh(&cond, Some("\"c\""), None));
+}
+
+#[tokio::test]
+async fn request_target_validation_on_inject_and_live_http() {
+  use cordis_server::{BodyLimit, Request};
+
+  let ctx = Context::new();
+  let server = start_server(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).await;
+
+  server
+    .all_async(&ctx, "/*rest", |req, res| async move {
+      res.text(format!("{}|{}|{}", req.method(), req.path(), req.url()));
+      Ok(())
+    })
+    .unwrap();
+
+  // Invalid targets rejected on both inject and live HTTP
+  for (method, target) in [("GET", ""), ("GET", "/bad%2g"), ("GET", "/has#fragment"), ("GET", "*"), ("GET", "no-leading-slash"), ("POST", "/a\\b")] {
+    let req = Request::new(method, target, Headers::new(), None, BodyLimit::default());
+    assert!(!req.has_valid_target(), "expected invalid target for {method} {target:?}");
+    let inj = server.inject(req).await;
+    assert_eq!(inj.status, 400, "inject expected 400 for {method} {target:?}");
+    if !target.is_empty() {
+      let live = send(&server, TestRequest::new(method, target)).await;
+      assert_eq!(live.status, 400, "live HTTP expected 400 for {method} {target:?}");
+    }
+  }
+
+  // Valid targets accepted on both inject and live HTTP
+  let valid_req = Request::new("GET", "/ok/path?foo=bar", Headers::new(), None, BodyLimit::default());
+  assert!(valid_req.has_valid_target());
+  assert_eq!(valid_req.path(), "/ok/path");
+  assert_eq!(valid_req.url(), "/ok/path?foo=bar");
+  let inj_ok = server.inject(valid_req).await;
+  assert_eq!(inj_ok.status, 200);
+
+  let live_ok = send(&server, TestRequest::get("/ok/path?foo=bar")).await;
+  assert_eq!(live_ok.status, 200);
+  assert_eq!(live_ok.text(), "GET|/ok/path|/ok/path?foo=bar");
+
+  ctx.fiber().dispose().await.unwrap();
+}
