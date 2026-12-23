@@ -20,7 +20,7 @@ pub fn decl_wasm_manifest_schema() -> &'static SchemaType {
     let u8t = SchemaType::Number { min: Some(0.0), max: Some(255.0), integer: true };
     let limits = add_opt(
       SchemaType::object().field("max_event_hops", opt(u8t), false),
-      "max_memory_bytes max_payload_bytes max_stdio_line_bytes max_stdio_buffer_bytes max_subscriptions max_routes_per_plugin max_head_hooks_per_plugin max_active_timers min_timer_interval_ms event_queue_capacity max_concurrent_instances max_table_elements max_instances max_tables max_memories init_fuel initial_fuel dispose_fuel epoch_deadline",
+      "max_memory_bytes max_payload_bytes max_stdio_line_bytes max_stdio_buffer_bytes max_subscriptions max_provided_services maxProvidedServices max_routes_per_plugin max_head_hooks_per_plugin max_active_timers min_timer_interval_ms event_queue_capacity max_concurrent_instances max_table_elements max_instances max_tables max_memories init_fuel initial_fuel dispose_fuel epoch_deadline",
       u,
     )
     .build();
@@ -43,9 +43,10 @@ pub fn decl_wasm_manifest_schema() -> &'static SchemaType {
       .field("signature", opt(sig), false);
     let b = add_opt(
       b,
-      "events allowed_events allowed_outbound_hosts allowedOutboundHosts allowed_env allowedEnv allowed_kv_stores allowedKvStores allowed_variables allowedVariables",
+      "events allowed_events allowed_outbound_hosts allowedOutboundHosts allowed_env allowedEnv allowed_kv_stores allowedKvStores allowed_variables allowedVariables allowed_provides allowedProvides",
       || SchemaType::Union { variants: vec![s(), arr()] },
     );
+    let b = add_opt(b, "max_provided_services maxProvidedServices", u);
     let b = add_opt(b, "fs_root fsRoot profile blake3 expected_blake3 sha256 expected_sha256", s);
     add_opt(b, "config_schema configSchema", || SchemaType::object().lenient().build()).build()
   })
@@ -61,11 +62,10 @@ mod native {
   use cordis_core::{Component, Context, CoreError, EffectOutput, Fiber, FiberOptions, Inject};
   use cordis_integrity::{Blake3Hash, IntegrityError, IntegrityLedger};
   use cordis_package_wasm::{
-    WasmConfigEntry, WasmConfigField, WasmConfigSchema, WasmConfigValue, WasmManifestLimits, WasmManifestSignature, WasmPluginAbiVersion, WasmPluginConfig, WasmPluginLoader, WasmPluginManifest,
-    WasmPluginObserver, WasmResourceProfile, WasmWasiPolicy, find_wasm_sidecar_manifest, load_wasm_sidecar_manifest, parse_blake3_hex, parse_sha256_hex,
+    WasmConfigEntry, WasmConfigField, WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmConfigValue, WasmManifestLimits, WasmManifestSignature, WasmPluginAbiVersion, WasmPluginConfig,
+    WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmResourceProfile, WasmWasiPolicy, find_wasm_sidecar_manifest, load_wasm_sidecar_manifest, parse_blake3_hex, parse_sha256_hex,
   };
   use cordis_spec::ConfigValue;
-  use serde::Deserialize;
   use url::Url;
 
   use crate::env::{ConfineError, canonicalize_confined, has_traversal_or_abs};
@@ -83,182 +83,226 @@ mod native {
 
   // ── Declarative manifest parsing & config lowering ──────────────────────
 
-  #[derive(Deserialize)]
-  #[serde(untagged)]
-  enum StringSetInput {
-    Single(String),
-    List(Vec<String>),
-  }
-
-  impl StringSetInput {
-    fn into_set(self) -> HashSet<String> {
-      let mut set = HashSet::new();
-      let mut add = |s: &str| {
-        let t = s.trim();
-        if !t.is_empty() {
-          set.insert(t.to_owned());
-        }
-      };
-      match self {
-        Self::Single(s) => add(&s),
-        Self::List(items) => {
-          for s in items {
-            add(&s);
-          }
-        }
-      }
-      set
-    }
-  }
-
-  #[derive(Deserialize)]
-  #[serde(untagged)]
-  enum InjectInput {
-    Single(String),
-    List(Vec<String>),
-    Map(HashMap<String, serde_json::Value>),
-  }
-
-  impl InjectInput {
-    fn into_set(self) -> HashSet<String> {
-      let mut set = HashSet::new();
-      let mut add = |s: &str| {
-        let t = s.trim();
-        if !t.is_empty() {
-          set.insert(t.to_owned());
-        }
-      };
-      match self {
-        Self::Single(s) => add(&s),
-        Self::List(items) => {
-          for s in items {
-            add(&s);
-          }
-        }
-        Self::Map(entries) => {
-          for (k, v) in entries {
-            if !matches!(v, serde_json::Value::Bool(false) | serde_json::Value::Null) {
-              add(&k);
-            }
-          }
-        }
-      }
-      set
-    }
-  }
-
-  #[derive(Default, Deserialize)]
-  #[serde(default)]
+  #[derive(Default)]
   struct DeclManifestOverlay {
-    inject: Option<InjectInput>,
-    #[serde(alias = "allowed_events")]
-    events: Option<StringSetInput>,
-    #[serde(alias = "allowedOutboundHosts")]
-    allowed_outbound_hosts: Option<StringSetInput>,
-    #[serde(alias = "allowedEnv")]
-    allowed_env: Option<StringSetInput>,
-    #[serde(alias = "allowedKvStores")]
-    allowed_kv_stores: Option<StringSetInput>,
-    #[serde(alias = "allowedVariables")]
-    allowed_variables: Option<StringSetInput>,
-    #[serde(alias = "fsRoot")]
+    inject: Option<HashSet<String>>,
+    events: Option<HashSet<String>>,
+    allowed_outbound_hosts: Option<HashSet<String>>,
+    allowed_env: Option<HashSet<String>>,
+    allowed_kv_stores: Option<HashSet<String>>,
+    allowed_variables: Option<HashSet<String>>,
+    allowed_provides: Option<HashSet<String>>,
+    max_provided_services: Option<usize>,
     fs_root: Option<String>,
     profile: Option<WasmResourceProfile>,
     limits: Option<WasmManifestLimits>,
     wasi: Option<WasmWasiPolicy>,
-    #[serde(alias = "configSchema")]
     config_schema: Option<WasmConfigSchema>,
     signature: Option<WasmManifestSignature>,
-    #[serde(alias = "expected_blake3")]
     blake3: Option<String>,
-    #[serde(alias = "expected_sha256")]
     sha256: Option<String>,
   }
 
-  fn json_to_config_value(v: &serde_json::Value) -> ConfigValue {
-    match v {
-      serde_json::Value::Null => ConfigValue::Null,
-      serde_json::Value::Bool(b) => ConfigValue::Bool(*b),
-      serde_json::Value::Number(n) => {
-        if let Some(i) = n.as_i64() {
-          ConfigValue::Int(i)
-        } else {
-          ConfigValue::Float(n.as_f64().unwrap_or(0.0))
-        }
+  fn parse_string_set(val: &ConfigValue, field: &str) -> Result<HashSet<String>, String> {
+    let mut set = HashSet::new();
+    let mut add = |s: &str| {
+      let t = s.trim();
+      if !t.is_empty() {
+        set.insert(t.to_owned());
       }
-      serde_json::Value::String(s) => ConfigValue::String(s.clone()),
-      serde_json::Value::Array(arr) => ConfigValue::Array(arr.iter().map(json_to_config_value).collect()),
-      serde_json::Value::Object(map) => ConfigValue::object(map.iter().map(|(k, v)| (k.clone(), json_to_config_value(v))).collect::<Vec<_>>()),
-    }
-  }
-
-  fn normalize_config_schema_json(val: serde_json::Value) -> serde_json::Value {
-    let serde_json::Value::Object(mut obj) = val else {
-      return val;
     };
-    let normalize_fields = |fields: serde_json::Map<String, serde_json::Value>| -> serde_json::Value {
-      let mut out = serde_json::Map::with_capacity(fields.len());
-      for (k, v) in fields {
-        let norm = match v {
-          serde_json::Value::String(s) => serde_json::json!({ "type": s }),
-          serde_json::Value::Object(mut spec) => {
-            if let Some(def) = spec.remove("default")
-              && let Ok(cv_json) = serde_json::to_value(json_to_config_value(&def))
-            {
-              spec.insert("default".into(), cv_json);
-            }
-            serde_json::Value::Object(spec)
-          }
-          other => other,
-        };
-        out.insert(k, norm);
-      }
-      serde_json::Value::Object(out)
-    };
-    if let Some(serde_json::Value::Object(fields)) = obj.remove("fields") {
-      obj.insert("fields".into(), normalize_fields(fields));
-      return serde_json::Value::Object(obj);
-    }
-    let strict = obj.remove("strict").filter(serde_json::Value::is_boolean);
-    let mut wrapped = serde_json::Map::new();
-    if let Some(s) = strict {
-      wrapped.insert("strict".into(), s);
-    }
-    wrapped.insert("fields".into(), normalize_fields(obj));
-    serde_json::Value::Object(wrapped)
-  }
-
-  fn decl_to_json(entries: &[(String, ConfigValue)]) -> serde_json::Value {
-    let mut map = serde_json::Map::with_capacity(entries.len());
-    for (k, v) in entries {
-      let strip = matches!(k.as_str(), "limits" | "wasi");
-      let mut jv = config_value_to_json(v, strip);
-      if matches!(k.as_str(), "config_schema" | "configSchema") {
-        jv = normalize_config_schema_json(jv);
-      }
-      map.insert(k.clone(), jv);
-    }
-    serde_json::Value::Object(map)
-  }
-
-  fn config_value_to_json(val: &ConfigValue, strip_nulls: bool) -> serde_json::Value {
     match val {
-      ConfigValue::Null => serde_json::Value::Null,
-      ConfigValue::Bool(b) => serde_json::Value::Bool(*b),
-      ConfigValue::Int(i) => serde_json::Value::Number((*i).into()),
-      ConfigValue::Float(f) => serde_json::Number::from_f64(*f).map(serde_json::Value::Number).unwrap_or(serde_json::Value::Null),
-      ConfigValue::String(s) => serde_json::Value::String(s.clone()),
-      ConfigValue::Array(items) => serde_json::Value::Array(items.iter().map(|it| config_value_to_json(it, false)).collect()),
-      ConfigValue::Object(entries) => {
-        let mut map = serde_json::Map::with_capacity(entries.len());
-        for (k, v) in entries {
-          if strip_nulls && matches!(v, ConfigValue::Null) {
-            continue;
+      ConfigValue::String(s) => add(s),
+      ConfigValue::Array(items) => {
+        for item in items {
+          match item {
+            ConfigValue::String(s) => add(s),
+            _ => return Err(format!("`{field}` items must be strings")),
           }
-          map.insert(k.clone(), config_value_to_json(v, false));
         }
-        serde_json::Value::Object(map)
       }
+      _ => return Err(format!("`{field}` must be a string or array of strings")),
+    }
+    Ok(set)
+  }
+
+  fn parse_inject(val: &ConfigValue) -> Result<HashSet<String>, String> {
+    match val {
+      ConfigValue::Object(entries) => {
+        let mut set = HashSet::new();
+        for (k, v) in entries {
+          if !matches!(v, ConfigValue::Bool(false) | ConfigValue::Null) {
+            let t = k.trim();
+            if !t.is_empty() {
+              set.insert(t.to_owned());
+            }
+          }
+        }
+        Ok(set)
+      }
+      other => parse_string_set(other, "inject"),
+    }
+  }
+
+  fn parse_field_type(raw: &str) -> Result<WasmConfigFieldType, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+      "string" | "str" => Ok(WasmConfigFieldType::String),
+      "int" | "integer" | "i64" => Ok(WasmConfigFieldType::Int),
+      "float" | "f64" => Ok(WasmConfigFieldType::Float),
+      "number" | "num" => Ok(WasmConfigFieldType::Number),
+      "bool" | "boolean" => Ok(WasmConfigFieldType::Bool),
+      "array" | "list" => Ok(WasmConfigFieldType::Array),
+      "object" | "map" => Ok(WasmConfigFieldType::Object),
+      "any" => Ok(WasmConfigFieldType::Any),
+      other => Err(format!("unknown config_schema field type `{other}`")),
+    }
+  }
+
+  fn parse_config_field_schema(val: &ConfigValue) -> Result<WasmConfigFieldSchema, String> {
+    match val {
+      ConfigValue::String(s) => Ok(WasmConfigFieldSchema::optional(parse_field_type(s)?)),
+      ConfigValue::Object(entries) => {
+        let mut field_type = None;
+        let mut required = false;
+        let mut secret = false;
+        let mut default = None;
+        for (k, v) in entries {
+          match k.as_str() {
+            "type" => {
+              let ConfigValue::String(s) = v else { return Err("config_schema field `type` must be a string".into()) };
+              field_type = Some(parse_field_type(s)?);
+            }
+            "required" => {
+              let ConfigValue::Bool(b) = v else { return Err("config_schema field `required` must be a boolean".into()) };
+              required = *b;
+            }
+            "secret" => {
+              let ConfigValue::Bool(b) = v else { return Err("config_schema field `secret` must be a boolean".into()) };
+              secret = *b;
+            }
+            "default" => {
+              default = Some(v.clone());
+            }
+            other => return Err(format!("unknown config_schema field property `{other}`")),
+          }
+        }
+        let mut schema = if required {
+          WasmConfigFieldSchema::required(field_type.ok_or("config_schema field missing `type`")?)
+        } else {
+          WasmConfigFieldSchema::optional(field_type.ok_or("config_schema field missing `type`")?)
+        };
+        schema.secret = secret;
+        schema.default = default;
+        Ok(schema)
+      }
+      _ => Err("config_schema field definition must be a type string or object".into()),
+    }
+  }
+
+  fn parse_config_schema(val: &ConfigValue) -> Result<WasmConfigSchema, String> {
+    let ConfigValue::Object(entries) = val else {
+      return Err("`config_schema` must be an object".into());
+    };
+    let mut schema = WasmConfigSchema::new();
+    let explicit_fields = entries.iter().find(|(k, _)| k == "fields").map(|(_, v)| v);
+    if let Some(fields_val) = explicit_fields {
+      let ConfigValue::Object(field_entries) = fields_val else {
+        return Err("`config_schema.fields` must be an object".into());
+      };
+      for (k, v) in entries {
+        if k == "strict" {
+          let ConfigValue::Bool(b) = v else { return Err("`config_schema.strict` must be a boolean".into()) };
+          schema.strict = *b;
+        }
+      }
+      for (k, v) in field_entries {
+        schema.fields.insert(k.clone(), parse_config_field_schema(v)?);
+      }
+    } else {
+      for (k, v) in entries {
+        if k == "strict"
+          && let ConfigValue::Bool(b) = v
+        {
+          schema.strict = *b;
+          continue;
+        }
+        schema.fields.insert(k.clone(), parse_config_field_schema(v)?);
+      }
+    }
+    Ok(schema)
+  }
+
+  fn parse_usize_field(val: &ConfigValue, field: &str) -> Result<usize, String> {
+    match val {
+      ConfigValue::Int(i) if *i >= 0 => usize::try_from(*i).map_err(|_| format!("`{field}` out of range")),
+      _ => Err(format!("`{field}` must be a non-negative integer")),
+    }
+  }
+
+  fn strip_null_object(val: &ConfigValue, normalize_limits: bool) -> ConfigValue {
+    let ConfigValue::Object(entries) = val else {
+      return val.clone();
+    };
+    let has_snake_mps = normalize_limits && entries.iter().any(|(k, _)| k == "max_provided_services");
+    let filtered: Vec<(String, ConfigValue)> = entries
+      .iter()
+      .filter(|(_, v)| !matches!(v, ConfigValue::Null))
+      .map(|(k, v)| {
+        let key = if normalize_limits && !has_snake_mps && k == "maxProvidedServices" { "max_provided_services".to_owned() } else { k.clone() };
+        (key, v.clone())
+      })
+      .collect();
+    ConfigValue::object(filtered)
+  }
+
+  fn decode_via_json<T: serde::de::DeserializeOwned>(val: &ConfigValue) -> Result<T, String> {
+    let jv = crate::diagnostics::config_value_to_json_value(val).map_err(|e| e.to_string())?;
+    serde_json::from_value(jv).map_err(|e| e.to_string())
+  }
+
+  impl DeclManifestOverlay {
+    fn from_config_value(decl: &ConfigValue) -> Result<Self, String> {
+      let ConfigValue::Object(entries) = decl else {
+        return Ok(Self::default());
+      };
+      let mut out = Self::default();
+      for (k, v) in entries {
+        if matches!(v, ConfigValue::Null) {
+          continue;
+        }
+        match k.as_str() {
+          "inject" => out.inject = Some(parse_inject(v)?),
+          "events" | "allowed_events" => out.events = Some(parse_string_set(v, k)?),
+          "allowed_outbound_hosts" | "allowedOutboundHosts" => out.allowed_outbound_hosts = Some(parse_string_set(v, k)?),
+          "allowed_env" | "allowedEnv" => out.allowed_env = Some(parse_string_set(v, k)?),
+          "allowed_kv_stores" | "allowedKvStores" => out.allowed_kv_stores = Some(parse_string_set(v, k)?),
+          "allowed_variables" | "allowedVariables" => out.allowed_variables = Some(parse_string_set(v, k)?),
+          "allowed_provides" | "allowedProvides" => out.allowed_provides = Some(parse_string_set(v, k)?),
+          "max_provided_services" | "maxProvidedServices" => out.max_provided_services = Some(parse_usize_field(v, k)?),
+          "fs_root" | "fsRoot" => {
+            let ConfigValue::String(s) = v else { return Err(format!("`{k}` must be a string")) };
+            out.fs_root = Some(s.clone());
+          }
+          "profile" => {
+            let ConfigValue::String(s) = v else { return Err("`profile` must be a string".into()) };
+            out.profile = Some(WasmResourceProfile::parse(s).ok_or_else(|| format!("unknown profile `{s}`"))?);
+          }
+          "limits" => out.limits = Some(decode_via_json(&strip_null_object(v, true))?),
+          "wasi" => out.wasi = Some(decode_via_json(&strip_null_object(v, false))?),
+          "config_schema" | "configSchema" => out.config_schema = Some(parse_config_schema(v)?),
+          "signature" => out.signature = Some(decode_via_json(v)?),
+          "blake3" | "expected_blake3" => {
+            let ConfigValue::String(s) = v else { return Err(format!("`{k}` must be a string")) };
+            out.blake3 = Some(s.clone());
+          }
+          "sha256" | "expected_sha256" => {
+            let ConfigValue::String(s) = v else { return Err(format!("`{k}` must be a string")) };
+            out.sha256 = Some(s.clone());
+          }
+          _ => {}
+        }
+      }
+      Ok(out)
     }
   }
 
@@ -276,13 +320,7 @@ mod native {
       }
       None => (WasmPluginManifest::new(logical.clone()), false, None),
     };
-    let overlay: DeclManifestOverlay = match decl {
-      ConfigValue::Object(entries) => {
-        let json = decl_to_json(entries);
-        serde_json::from_value(json).map_err(|e| merr(&spec, e))?
-      }
-      _ => DeclManifestOverlay::default(),
-    };
+    let overlay = DeclManifestOverlay::from_config_value(decl).map_err(|e| merr(&spec, e))?;
     let deny = |k: &str| {
       let p = sc_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
       merr(&spec, format!("inline `{k}` cannot alter signed sidecar {p}"))
@@ -298,12 +336,13 @@ mod native {
       }
       Ok(())
     };
-    set("inject", overlay.inject.map(InjectInput::into_set), &mut m.inject)?;
-    set("events", overlay.events.map(StringSetInput::into_set), &mut m.allowed_events)?;
-    set("allowed_outbound_hosts", overlay.allowed_outbound_hosts.map(StringSetInput::into_set), &mut m.allowed_outbound_hosts)?;
-    set("allowed_env", overlay.allowed_env.map(StringSetInput::into_set), &mut m.allowed_env)?;
-    set("allowed_kv_stores", overlay.allowed_kv_stores.map(StringSetInput::into_set), &mut m.allowed_kv_stores)?;
-    set("allowed_variables", overlay.allowed_variables.map(StringSetInput::into_set), &mut m.allowed_variables)?;
+    set("inject", overlay.inject, &mut m.inject)?;
+    set("events", overlay.events, &mut m.allowed_events)?;
+    set("allowed_outbound_hosts", overlay.allowed_outbound_hosts, &mut m.allowed_outbound_hosts)?;
+    set("allowed_env", overlay.allowed_env, &mut m.allowed_env)?;
+    set("allowed_kv_stores", overlay.allowed_kv_stores, &mut m.allowed_kv_stores)?;
+    set("allowed_variables", overlay.allowed_variables, &mut m.allowed_variables)?;
+    set("allowed_provides", overlay.allowed_provides, &mut m.allowed_provides)?;
     macro_rules! opt {
       ($k:expr, $val:expr => $dst:expr; $fill:expr) => {
         if let Some(v) = $val {
@@ -317,6 +356,13 @@ mod native {
     opt!("fs_root", overlay.fs_root => m.fs_root; false);
     opt!("profile", overlay.profile => m.profile; false);
     opt!("limits", overlay.limits => m.limits; false);
+    if let Some(v) = overlay.max_provided_services {
+      let existing = m.limits.as_ref().and_then(|l| l.max_provided_services);
+      if signed && existing != Some(v) {
+        return Err(deny("max_provided_services"));
+      }
+      m.limits.get_or_insert_with(Default::default).max_provided_services = Some(v);
+    }
     opt!("wasi", overlay.wasi => m.wasi; false);
     opt!("config_schema", overlay.config_schema => m.config_schema; false);
     opt!("signature", overlay.signature => m.signature; false);

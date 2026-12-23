@@ -360,4 +360,108 @@ mod wasm_host_tests {
     inc.settle().await.expect("settle");
     inc.dispose().await.expect("dispose");
   }
+
+  #[tokio::test]
+  async fn declarative_manifest_preserves_allowed_provides_and_max_provided_services_and_rejects_signed_conflicts() {
+    use std::collections::BTreeMap;
+
+    use cordis_cli::config::WorkerConfig;
+    use cordis_cli::include::decl_wasm_manifest_schema;
+    use cordis_cli::worker::{NativeRuntime, build_logger};
+    use cordis_spec::SchemaType;
+
+    // 1. Schema exposes allowed_provides/allowedProvides and max_provided_services/maxProvidedServices.
+    let SchemaType::Object { fields, .. } = decl_wasm_manifest_schema() else {
+      panic!("expected object schema");
+    };
+    assert!(fields.contains_key("allowed_provides"));
+    assert!(fields.contains_key("allowedProvides"));
+    assert!(fields.contains_key("max_provided_services"));
+    assert!(fields.contains_key("maxProvidedServices"));
+    let SchemaType::Optional { inner } = &fields["limits"].schema else {
+      panic!("expected optional limits schema");
+    };
+    let SchemaType::Object { fields: lim_fields, .. } = inner.as_ref() else {
+      panic!("expected limits object schema");
+    };
+    assert!(lim_fields.contains_key("max_provided_services"));
+    assert!(lim_fields.contains_key("maxProvidedServices"));
+
+    // 2. Declarative ConfigValue parsing preserves allowed_provides & max_provided_services (snake_case & camelCase).
+    let decl_snake = obj([
+      ("id", ConfigValue::String("prov-snake".into())),
+      ("name", ConfigValue::String("./prov.wasm".into())),
+      ("allowed_provides", ConfigValue::Array(vec![ConfigValue::String("custom:cache".into()), ConfigValue::String("custom:metrics".into())])),
+      ("limits", obj([("max_provided_services", ConfigValue::Int(4))])),
+    ]);
+    let m_snake = parse_decl_wasm_manifest(&decl_snake).expect("parse snake_case allowed_provides & limits.max_provided_services");
+    assert!(m_snake.allowed_provides.contains("custom:cache"));
+    assert!(m_snake.allowed_provides.contains("custom:metrics"));
+    assert_eq!(m_snake.limits.as_ref().and_then(|l| l.max_provided_services), Some(4));
+
+    let decl_camel = obj([
+      ("id", ConfigValue::String("prov-camel".into())),
+      ("name", ConfigValue::String("./prov.wasm".into())),
+      ("allowedProvides", ConfigValue::String("custom:auth".into())),
+      ("limits", obj([("maxProvidedServices", ConfigValue::Int(2))])),
+    ]);
+    let m_camel = parse_decl_wasm_manifest(&decl_camel).expect("parse camelCase allowedProvides & limits.maxProvidedServices");
+    assert!(m_camel.allowed_provides.contains("custom:auth"));
+    assert_eq!(m_camel.limits.as_ref().and_then(|l| l.max_provided_services), Some(2));
+
+    let decl_top = obj([("id", ConfigValue::String("prov-top".into())), ("name", ConfigValue::String("./prov.wasm".into())), ("maxProvidedServices", ConfigValue::Int(3))]);
+    let m_top = parse_decl_wasm_manifest(&decl_top).expect("parse top-level maxProvidedServices");
+    assert_eq!(m_top.limits.as_ref().and_then(|l| l.max_provided_services), Some(3));
+
+    // 3. Conflicting inline allowed_provides and max_provided_services against signed sidecar are rejected.
+    let ws = TempDir::new("signed-provides");
+    std::fs::write(ws.0.path().join("signed.wasm"), minimal_component_wasm()).expect("write wasm");
+    let mut sidecar = WasmPluginManifest::new("signed-prov")
+      .with_limits(WasmManifestLimits { max_provided_services: Some(2), ..WasmManifestLimits::default() })
+      .with_signature(WasmManifestSignature { algorithm: "ed25519".into(), public_key: vec![0x11; 32], signature: vec![0x22; 64] });
+    sidecar.allowed_provides.insert("custom:safe".into());
+    std::fs::write(ws.0.path().join("signed.wasm.postcard"), postcard::to_allocvec(&sidecar).unwrap()).expect("write sidecar");
+
+    for bad_yml in [
+      "- id: s1\n  name: ./signed.wasm\n  allowed_provides:\n    - custom:evil\n", "- id: s1\n  name: ./signed.wasm\n  limits:\n    max_provided_services: 9\n",
+      "- id: s1\n  name: ./signed.wasm\n  max_provided_services: 9\n",
+    ] {
+      std::fs::write(ws.0.path().join("cordis.yml"), bad_yml).expect("write yml");
+      let (fs, _mount) = ws.fs();
+      let err = Include::start(Context::new(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new())
+        .await
+        .err()
+        .expect("must reject conflicting inline override against signed sidecar");
+      assert!(matches!(err, IncludeError::Host(ref h) if h.code == "INVALID_WASM_MANIFEST" && h.message.contains("signed sidecar")), "for yml:\n{bad_yml}\ngot: {err:?}");
+    }
+
+    // 4. Declarative YAML and CLI --wasm-manifest both preserve allowed_provides and max_provided_services.
+    let cli_ws = TempDir::new("cli-manifest-provides");
+    std::fs::write(cli_ws.0.path().join("plugin.wasm"), minimal_component_wasm()).expect("write wasm");
+    let cfg_path = cli_ws.0.path().join("cordis.yml");
+    std::fs::write(&cfg_path, "[]\n").expect("write empty cordis.yml");
+
+    let mut cli_manifest = WasmPluginManifest::new("cli-prov").with_limits(WasmManifestLimits { max_provided_services: Some(5), ..WasmManifestLimits::default() });
+    cli_manifest.allowed_provides.insert("custom:svc".into());
+    let manifest_path = cli_ws.0.path().join("plugin.manifest.json");
+    std::fs::write(&manifest_path, serde_json::to_vec(&cli_manifest).unwrap()).expect("write json manifest");
+
+    let mut wcfg = WorkerConfig {
+      base_url: Some(cli_ws.0.path().to_string_lossy().into_owned()),
+      path: cfg_path.to_string_lossy().into_owned(),
+      wasm_plugins: vec!["./plugin.wasm".into()],
+      wasm_manifests: vec![manifest_path.to_string_lossy().into_owned()],
+      allow_unsigned_wasm: true,
+      ..WorkerConfig::default()
+    };
+    wcfg.env.no_env = true;
+    let logger_svc = build_logger(&wcfg).expect("build_logger");
+    let penv = BTreeMap::new();
+    let rt = NativeRuntime::boot_with_env(&wcfg, &logger_svc.logger("cordis"), Some(&penv)).await.expect("boot with --wasm-manifest");
+    let active = rt.include().wasm_plugins().all();
+    assert_eq!(active.len(), 1);
+    assert!(active[0].manifest.allowed_provides.contains("custom:svc"), "CLI --wasm-manifest must preserve allowed_provides");
+    assert_eq!(active[0].manifest.limits.as_ref().and_then(|l| l.max_provided_services), Some(5), "CLI --wasm-manifest must preserve max_provided_services");
+    rt.shutdown(None).await;
+  }
 }

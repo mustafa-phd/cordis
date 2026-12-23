@@ -354,6 +354,7 @@ impl TimerService {
       let wake = tokio::time::sleep_until(dl);
       if scope.race_abort(wake).await.is_some() {
         if st.paused.load(Ordering::Acquire) {
+          drop(cb);
           st.skipped.fetch_add(1, Ordering::AcqRel);
         } else {
           st.run(cb);

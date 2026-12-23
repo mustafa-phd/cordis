@@ -249,16 +249,20 @@ pub fn http_client_rpc_service_with_policy(http: Arc<Http>, policy: WasmHttpPoli
             return Err(format!("HTTP request body ({} bytes) exceeds maximum allowed ({max_bytes} bytes)", req.body.len()));
           }
           let timeout_ms = resolve_timeout_ms(&policy, &caller, req.timeout_ms);
-          let mut cfg = build_request_config(&req.url, req.method, req.headers, timeout_ms, &policy, &caller)?;
+          let mut cfg = build_request_config(&req.url, req.method, req.headers, timeout_ms, &policy, &caller)?.max_body_bytes(max_bytes.max(1));
           if !req.body.is_empty() {
             cfg.body = RequestBody::from(req.body);
           }
 
+          let map_http_err = |e: HttpError| {
+            let msg = e.to_string();
+            if msg.contains("max_body_bytes") { format!("HTTP response body exceeds maximum allowed ({max_bytes} bytes): {msg}") } else { msg }
+          };
           let (status, headers, body) = tokio::time::timeout(Duration::from_millis(timeout_ms), async {
-            let resp = http.request(&req.url, cfg).await.map_err(|e| e.to_string())?;
+            let resp = http.request(&req.url, cfg).await.map_err(map_http_err)?;
             let status = resp.status;
             let headers: Vec<(String, String)> = resp.headers.iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
-            let body = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
+            let body = resp.bytes().await.map_err(map_http_err)?.to_vec();
             Ok::<_, String>((status, headers, body))
           })
           .await

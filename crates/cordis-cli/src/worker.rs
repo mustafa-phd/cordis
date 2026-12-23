@@ -638,7 +638,7 @@ mod runtime {
   use cordis_fs::{Fs, LocalFs, MountGuard, WatchFilter, WatchOptions, Watcher};
   use cordis_integrity::{IntegrityLedger, MlDsa65PublicKey};
   use cordis_logger::{ConsoleExporter, ExporterConfig, FileExporter, FileExporterConfig, Logger, LoggerService, RotationPolicy};
-  use cordis_package_wasm::{WasmPluginLoader, WasmResourceLimits, WasmTrustPolicy, WasmTrustStore};
+  use cordis_package_wasm::{WasmConfigFieldType, WasmPluginLoader, WasmPluginManifest, WasmResourceLimits, WasmTrustPolicy, WasmTrustStore, WasmWasiStdioMode};
   use cordis_spec::ConfigValue;
   use tokio::net::UnixStream;
   use tokio::sync::mpsc;
@@ -647,7 +647,7 @@ mod runtime {
 
   use super::builtin_registry::{EnvReloadRegistry, LiveEnvMap, RegisteredWasmBridges, register_builtin_components_with_wasm_loader, register_wasm_rpc_bridges};
   use super::debouncer::{WatchDebouncer, run_debounced_channel_loop};
-  use crate::config::{EnvLoadOptions, SignalKind, WorkerConfig, json_to_config_value, load_wasm_manifest_file};
+  use crate::config::{EnvLoadOptions, SignalKind, WorkerConfig, load_wasm_manifest_file};
   use crate::diagnostics::load_trust_store_from_paths;
   use crate::env::{ConfineError, canonicalize_under_canon_root, has_traversal_or_abs};
   use crate::env_loader::{load_cli_env_for_config_with_process_env, resolve_cli_env_files};
@@ -737,6 +737,124 @@ mod runtime {
       .collect()
   }
 
+  fn string_set_to_cv(set: &HashSet<String>) -> ConfigValue {
+    let mut items: Vec<&String> = set.iter().collect();
+    items.sort();
+    ConfigValue::Array(items.into_iter().map(|s| ConfigValue::String(s.clone())).collect())
+  }
+
+  fn field_type_str(ty: WasmConfigFieldType) -> &'static str {
+    match ty {
+      WasmConfigFieldType::String => "string",
+      WasmConfigFieldType::Int => "int",
+      WasmConfigFieldType::Float => "float",
+      WasmConfigFieldType::Number => "number",
+      WasmConfigFieldType::Bool => "bool",
+      WasmConfigFieldType::Array => "array",
+      WasmConfigFieldType::Object => "object",
+      WasmConfigFieldType::Any => "any",
+    }
+  }
+
+  fn append_manifest_fields(m: &WasmPluginManifest, fields: &mut Vec<(String, ConfigValue)>, inject_set: &mut Vec<String>) {
+    let mut sorted_inject: Vec<&String> = m.inject.iter().collect();
+    sorted_inject.sort();
+    for s in sorted_inject {
+      if !inject_set.iter().any(|x| x == s) {
+        inject_set.push(s.clone());
+      }
+    }
+    for (k, set) in [
+      ("allowed_events", &m.allowed_events),
+      ("allowed_outbound_hosts", &m.allowed_outbound_hosts),
+      ("allowed_env", &m.allowed_env),
+      ("allowed_kv_stores", &m.allowed_kv_stores),
+      ("allowed_variables", &m.allowed_variables),
+      ("allowed_provides", &m.allowed_provides),
+    ] {
+      if !set.is_empty() {
+        fields.push((k.into(), string_set_to_cv(set)));
+      }
+    }
+    if let Some(ref fs_root) = m.fs_root {
+      fields.push(("fs_root".into(), ConfigValue::String(fs_root.clone())));
+    }
+    if let Some(profile) = m.profile {
+      fields.push(("profile".into(), ConfigValue::String(profile.as_str().into())));
+    }
+    if let Some(ref l) = m.limits {
+      let mut lim = Vec::new();
+      macro_rules! push_opt_int {
+        ($($f:ident),+ $(,)?) => {
+          $(if let Some(v) = l.$f { lim.push((stringify!($f).into(), ConfigValue::Int(i64::try_from(v).unwrap_or(i64::MAX)))); })+
+        };
+      }
+      push_opt_int!(
+        max_memory_bytes, max_payload_bytes, max_stdio_line_bytes, max_stdio_buffer_bytes, max_subscriptions, max_provided_services, max_event_hops, max_routes_per_plugin, max_head_hooks_per_plugin,
+        max_active_timers, min_timer_interval_ms, event_queue_capacity, max_concurrent_instances, max_table_elements, max_instances, max_tables, max_memories, init_fuel, initial_fuel, dispose_fuel,
+        epoch_deadline
+      );
+      fields.push(("limits".into(), ConfigValue::object(lim)));
+    }
+    if let Some(ref w) = m.wasi {
+      let stdio = match w.stdio_mode {
+        WasmWasiStdioMode::Drop => "drop",
+        WasmWasiStdioMode::BoundedLogger => "bounded_logger",
+      };
+      let mut wasi_fields = vec![
+        ("stdio_mode".into(), ConfigValue::String(stdio.into())),
+        ("allow_stdout".into(), ConfigValue::Bool(w.allow_stdout)),
+        ("allow_stderr".into(), ConfigValue::Bool(w.allow_stderr)),
+        ("allow_wall_clock".into(), ConfigValue::Bool(w.allow_wall_clock)),
+        ("allow_monotonic_clock".into(), ConfigValue::Bool(w.allow_monotonic_clock)),
+      ];
+      if let Some(v) = w.max_stdio_line_bytes {
+        wasi_fields.push(("max_stdio_line_bytes".into(), ConfigValue::Int(i64::try_from(v).unwrap_or(i64::MAX))));
+      }
+      if let Some(v) = w.max_stdio_buffer_bytes {
+        wasi_fields.push(("max_stdio_buffer_bytes".into(), ConfigValue::Int(i64::try_from(v).unwrap_or(i64::MAX))));
+      }
+      if !w.env.is_empty() {
+        wasi_fields.push(("env".into(), ConfigValue::object(w.env.iter().map(|(k, v)| (k.clone(), ConfigValue::String(v.clone()))).collect::<Vec<_>>())));
+      }
+      if !w.args.is_empty() {
+        wasi_fields.push(("args".into(), ConfigValue::Array(w.args.iter().cloned().map(ConfigValue::String).collect())));
+      }
+      fields.push(("wasi".into(), ConfigValue::object(wasi_fields)));
+    }
+    if let Some(ref s) = m.config_schema {
+      let schema_fields: Vec<(String, ConfigValue)> = s
+        .fields
+        .iter()
+        .map(|(name, f)| {
+          let mut spec =
+            vec![("type".into(), ConfigValue::String(field_type_str(f.field_type).into())), ("required".into(), ConfigValue::Bool(f.required)), ("secret".into(), ConfigValue::Bool(f.secret))];
+          if let Some(ref def) = f.default {
+            spec.push(("default".into(), def.clone()));
+          }
+          (name.clone(), ConfigValue::object(spec))
+        })
+        .collect();
+      fields.push(("config_schema".into(), ConfigValue::object(vec![("strict".into(), ConfigValue::Bool(s.strict)), ("fields".into(), ConfigValue::object(schema_fields))])));
+    }
+    if let Some(ref h) = m.expected_sha256 {
+      fields.push(("expected_sha256".into(), ConfigValue::String(h.clone())));
+    }
+    if let Some(ref h) = m.expected_blake3 {
+      fields.push(("expected_blake3".into(), ConfigValue::String(h.clone())));
+    }
+    if let Some(ref sig) = m.signature {
+      fields.push((
+        "signature".into(),
+        ConfigValue::object(vec![
+          ("algorithm".into(), ConfigValue::String(sig.algorithm.clone())),
+          ("public_key".into(), ConfigValue::Array(sig.public_key.iter().map(|&b| ConfigValue::Int(i64::from(b))).collect())),
+          ("signature".into(), ConfigValue::Array(sig.signature.iter().map(|&b| ConfigValue::Int(i64::from(b))).collect())),
+        ]),
+      ));
+    }
+  }
+
   fn build_cli_wasm_patches(config: &WorkerConfig, base_dir: &Path, cfg_dir: &Path) -> Result<Vec<PatchOptions>, StartupError> {
     let mut manifests = Vec::with_capacity(config.wasm_manifests.len());
     let mut manifests_by_name: HashMap<String, usize> = HashMap::with_capacity(config.wasm_manifests.len());
@@ -772,30 +890,8 @@ mod runtime {
       let plugin_id = matched.filter(|m| !m.name.is_empty()).map_or_else(|| format!("cli-wasm-{idx}"), |m| m.name.clone());
       let mut fields: Vec<(String, ConfigValue)> = vec![("id".into(), ConfigValue::String(plugin_id)), ("name".into(), ConfigValue::String(specifier))];
       let mut inject_set: Vec<String> = Vec::new();
-      if let Some(m) = matched
-        && let Ok(serde_json::Value::Object(obj)) = serde_json::to_value(m)
-      {
-        for (k, v) in obj {
-          if k == "name" || v.is_null() {
-            continue;
-          }
-          if k == "inject" {
-            if let serde_json::Value::Array(arr) = v {
-              for item in arr {
-                if let Some(s) = item.as_str()
-                  && !inject_set.iter().any(|x| x == s)
-                {
-                  inject_set.push(s.to_owned());
-                }
-              }
-            }
-            continue;
-          }
-          if matches!(&v, serde_json::Value::Array(a) if a.is_empty()) {
-            continue;
-          }
-          fields.push((k, json_to_config_value(v)));
-        }
+      if let Some(m) = matched {
+        append_manifest_fields(m, &mut fields, &mut inject_set);
       }
       for svc in &config.wasm_inject {
         let t = svc.trim();

@@ -10,7 +10,7 @@ use cordis_package_wasm::{
 };
 use cordis_timer::{ConflictPolicy, CronSchedule, NamedTimerInfo as CoreNamedInfo, NamedTimerKind as CoreNamedKind, TimerHandle, TimerService};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -97,21 +97,47 @@ fn map_info(i: CoreNamedInfo, timer_id: u64) -> NamedTimerInfo {
   }
 }
 
-fn register_timer_cleanup(ctx: Option<&Context>, state: &Arc<Mutex<TimerBridgeState>>, id: u64) {
+const PHASE_REGISTERING: u8 = 0;
+const PHASE_REGISTERED: u8 = 1;
+const PHASE_DROPPED_EARLY: u8 = 2;
+
+struct TimeoutCleanupGuard {
+  state: Arc<Mutex<TimerBridgeState>>,
+  id: u64,
+  phase: Arc<AtomicU8>,
+}
+
+impl Drop for TimeoutCleanupGuard {
+  fn drop(&mut self) {
+    if self.phase.compare_exchange(PHASE_REGISTERING, PHASE_DROPPED_EARLY, Ordering::AcqRel, Ordering::Acquire).is_err() {
+      lock(&self.state).remove_handle(self.id);
+    }
+  }
+}
+
+fn register_timer_cleanup(ctx: Option<&Context>, state: &Arc<Mutex<TimerBridgeState>>, id: u64) -> Result<(), String> {
   if let Some(ctx) = ctx {
     let st = Arc::clone(state);
-    let _ = ctx.effect(
+    if let Err(err) = ctx.effect(
       move || {
         Ok(cordis_core::EffectOutput::sync(move || {
-          if let Some((_, _, h)) = lock(&st).remove_handle(id) {
+          let removed = lock(&st).remove_handle(id);
+          if let Some((_, _, h)) = removed {
             h.dispose();
           }
           Ok(())
         }))
       },
       Some("timer:handle"),
-    );
+    ) {
+      let removed = lock(state).remove_handle(id);
+      if let Some((_, _, h)) = removed {
+        h.dispose();
+      }
+      return Err(format!("failed to register timer cleanup on plugin fiber: {err}"));
+    }
   }
+  Ok(())
 }
 
 pub fn timer_rpc_service(root_ctx: Context) -> WasmRpcService {
@@ -132,32 +158,39 @@ pub fn timer_rpc_service(root_ctx: Context) -> WasmRpcService {
       let root = root_ctx.root();
       let ev = req.event_name;
       let data = req.payload;
-      let h = if req.repeat {
-        svc.interval_cb(delay, move || {
+      let (h, timeout_phase) = if req.repeat {
+        let h = svc.interval_cb(delay, move || {
           let _ = root.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: ev.clone(), payload: data.clone(), hops: 1 });
-        })
+        });
+        (h, None)
       } else {
-        let st = Arc::clone(&state);
-        svc.timeout_cb(delay, move || {
-          lock(&st).remove_handle(id);
+        let phase = Arc::new(AtomicU8::new(PHASE_REGISTERING));
+        let cleanup = TimeoutCleanupGuard { state: Arc::clone(&state), id, phase: Arc::clone(&phase) };
+        let h = svc.timeout_cb(delay, move || {
+          drop(cleanup);
           let _ = root.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: ev, payload: data, hops: 1 });
-        })
+        });
+        (h, Some(phase))
       };
-      g.insert_handle(id, caller.owner_id(), None, h);
+      let inserted = timeout_phase.is_none_or(|p| p.compare_exchange(PHASE_REGISTERING, PHASE_REGISTERED, Ordering::AcqRel, Ordering::Acquire).is_ok());
+      if inserted {
+        g.insert_handle(id, caller.owner_id(), None, h);
+      }
       drop(g);
-      register_timer_cleanup(caller.ctx(), &state, id);
+      if inserted {
+        register_timer_cleanup(caller.ctx(), &state, id)?;
+      }
       encode_rpc(&ScheduleTimerResponse { timer_id: id })
     }
     "cancel" => {
       let req: CancelTimerRequest = decode_rpc(&payload)?;
-      let mut g = lock(&state);
-      let cancelled = if g.handles.get(&req.timer_id).is_some_and(|(o, _, _)| caller.is_host() || *o == caller.owner_id()) {
-        if let Some((_, _, h)) = g.remove_handle(req.timer_id) {
-          h.dispose();
-          true
-        } else {
-          false
-        }
+      let removed = {
+        let mut g = lock(&state);
+        if g.handles.get(&req.timer_id).is_some_and(|(o, _, _)| caller.is_host() || *o == caller.owner_id()) { g.remove_handle(req.timer_id) } else { None }
+      };
+      let cancelled = if let Some((_, _, h)) = removed {
+        h.dispose();
+        true
       } else {
         false
       };
@@ -182,7 +215,7 @@ pub fn timer_rpc_service(root_ctx: Context) -> WasmRpcService {
         .map_err(|e| e.to_string())?;
       g.insert_handle(id, caller.owner_id(), None, h);
       drop(g);
-      register_timer_cleanup(caller.ctx(), &state, id);
+      register_timer_cleanup(caller.ctx(), &state, id)?;
       encode_rpc(&ScheduleTimerResponse { timer_id: id })
     }
     "schedule_named" => {
@@ -215,30 +248,42 @@ pub fn timer_rpc_service(root_ctx: Context) -> WasmRpcService {
       let ev = req.event_name;
       let data = req.payload;
       let name = req.name;
-      let res = match validated_kind {
+      let (res, timeout_phase) = match validated_kind {
         (Some(delay), None, false) => {
-          let st = Arc::clone(&state);
-          svc.named_timeout_cb(name.clone(), delay, policy, move || {
-            lock(&st).remove_handle(id);
+          let phase = Arc::new(AtomicU8::new(PHASE_REGISTERING));
+          let cleanup = TimeoutCleanupGuard { state: Arc::clone(&state), id, phase: Arc::clone(&phase) };
+          let r = svc.named_timeout_cb(name.clone(), delay, policy, move || {
+            drop(cleanup);
             let _ = root.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: ev, payload: data, hops: 1 });
-          })
+          });
+          (r, Some(phase))
         }
-        (Some(delay), None, true) => svc.named_interval_cb(name.clone(), delay, policy, move || {
-          let _ = root.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: ev.clone(), payload: data.clone(), hops: 1 });
-        }),
-        (None, Some(sched), _) => svc.named_cron_cb(name.clone(), sched, policy, move || {
-          let _ = root.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: ev.clone(), payload: data.clone(), hops: 1 });
-        }),
+        (Some(delay), None, true) => (
+          svc.named_interval_cb(name.clone(), delay, policy, move || {
+            let _ = root.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: ev.clone(), payload: data.clone(), hops: 1 });
+          }),
+          None,
+        ),
+        (None, Some(sched), _) => (
+          svc.named_cron_cb(name.clone(), sched, policy, move || {
+            let _ = root.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: ev.clone(), payload: data.clone(), hops: 1 });
+          }),
+          None,
+        ),
         _ => unreachable!(),
       };
       let handle = res.map_err(|e| e.to_string())?;
-      if let Some((_, old_id)) = existing {
-        g.remove_handle(old_id);
+      let old_removed = existing.and_then(|(_, old_id)| g.remove_handle(old_id));
+      let inserted = timeout_phase.is_none_or(|p| p.compare_exchange(PHASE_REGISTERING, PHASE_REGISTERED, Ordering::AcqRel, Ordering::Acquire).is_ok());
+      if inserted {
+        g.insert_handle(id, caller.owner_id(), Some(name.clone()), handle);
+        g.named_ids.insert(name, (caller.owner_id(), id));
       }
-      g.insert_handle(id, caller.owner_id(), Some(name.clone()), handle);
-      g.named_ids.insert(name, (caller.owner_id(), id));
       drop(g);
-      register_timer_cleanup(caller.ctx(), &state, id);
+      drop(old_removed);
+      if inserted {
+        register_timer_cleanup(caller.ctx(), &state, id)?;
+      }
       encode_rpc(&ScheduleTimerResponse { timer_id: id })
     }
     "cancel_named" => {
@@ -246,15 +291,16 @@ pub fn timer_rpc_service(root_ctx: Context) -> WasmRpcService {
       if !caller.is_host() && req.name.starts_with(ANON_CRON_PREFIX) {
         return encode_rpc(&CancelTimerResponse { cancelled: false });
       }
-      let mut g = lock(&state);
-      let cancelled = match g.named_ids.get(&req.name).copied() {
-        Some((owner, id)) if caller.is_host() || owner == caller.owner_id() => {
-          g.remove_handle(id);
-          svc.delete_named_timer(&req.name)
+      let (can_delete, removed) = {
+        let mut g = lock(&state);
+        match g.named_ids.get(&req.name).copied() {
+          Some((owner, id)) if caller.is_host() || owner == caller.owner_id() => (true, g.remove_handle(id)),
+          None if caller.is_host() => (true, None),
+          _ => (false, None),
         }
-        None if caller.is_host() => svc.delete_named_timer(&req.name),
-        _ => false,
       };
+      drop(removed);
+      let cancelled = can_delete && svc.delete_named_timer(&req.name);
       encode_rpc(&CancelTimerResponse { cancelled })
     }
     "pause_named" => {
@@ -262,8 +308,10 @@ pub fn timer_rpc_service(root_ctx: Context) -> WasmRpcService {
       if !caller.is_host() && req.name.starts_with(ANON_CRON_PREFIX) {
         return encode_rpc(&PauseNamedTimerResponse { paused: false });
       }
-      let g = lock(&state);
-      let allowed = caller.is_host() || g.named_ids.get(&req.name).is_some_and(|(o, _)| *o == caller.owner_id());
+      let allowed = {
+        let g = lock(&state);
+        caller.is_host() || g.named_ids.get(&req.name).is_some_and(|(o, _)| *o == caller.owner_id())
+      };
       encode_rpc(&PauseNamedTimerResponse { paused: allowed && svc.pause_named_timer(&req.name) })
     }
     "resume_named" => {
@@ -271,8 +319,10 @@ pub fn timer_rpc_service(root_ctx: Context) -> WasmRpcService {
       if !caller.is_host() && req.name.starts_with(ANON_CRON_PREFIX) {
         return encode_rpc(&ResumeNamedTimerResponse { resumed: false });
       }
-      let g = lock(&state);
-      let allowed = caller.is_host() || g.named_ids.get(&req.name).is_some_and(|(o, _)| *o == caller.owner_id());
+      let allowed = {
+        let g = lock(&state);
+        caller.is_host() || g.named_ids.get(&req.name).is_some_and(|(o, _)| *o == caller.owner_id())
+      };
       encode_rpc(&ResumeNamedTimerResponse { resumed: allowed && svc.resume_named_timer(&req.name) })
     }
     "get_named" => {

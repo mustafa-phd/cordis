@@ -76,19 +76,18 @@ where
 {
   let allow = Arc::new(allow);
   let reader = Arc::new(reader);
-  let keys_provider = Arc::new(keys_provider);
+  let _keys_provider = keys_provider;
   WasmRpcService::new_sync_with_context(SERVICE_ENV, move |caller, method, payload| match method {
     "get" => {
       let req: EnvGetRequest = decode_rpc(&payload)?;
       caller.check_env_key(&req.key)?;
-      if !allow.is_empty() && !allow.contains(&req.key) {
+      if !allow.contains(&req.key) {
         return Err(format!("env key {:?} is not in host allowlist", req.key));
       }
       encode_rpc(&EnvGetResponse { value: reader(&req.key) })
     }
     "list_keys" => {
-      let mut keys: Vec<String> =
-        if allow.is_empty() { keys_provider().into_iter().filter(|k| caller.is_env_key_allowed(k)).collect() } else { allow.iter().filter(|k| caller.is_env_key_allowed(k)).cloned().collect() };
+      let mut keys: Vec<String> = allow.iter().filter(|k| caller.is_env_key_allowed(k)).cloned().collect();
       keys.sort();
       keys.dedup();
       encode_rpc(&EnvListResponse { keys })
