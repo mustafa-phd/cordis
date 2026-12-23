@@ -830,6 +830,7 @@ async fn manifest_capability_clamping_enforces_loader_ceilings_across_all_capabi
   let loader = WasmPluginLoader::with_defaults()
     .unwrap()
     .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+    .with_allowed_inject(["cap_probe"])
     .with_allowed_events(["evt:shared", "evt:loader_only"])
     .with_allowed_env(["ENV_SHARED", "ENV_LOADER"])
     .with_allowed_kv_stores(["kv_shared", "kv_loader"])
@@ -919,13 +920,13 @@ async fn manifest_fs_root_intersection_handles_none_disjoint_and_subpath_narrowi
   use std::sync::Mutex;
 
   // Loader with no fs_root always resolves to None (while still rejecting invalid manifest paths).
-  let no_root_loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let no_root_loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_inject(["fs_probe"]);
   assert_eq!(no_root_loader.resolve_manifest_fs_root(&WasmPluginManifest::new("p")).unwrap(), None);
   assert_eq!(no_root_loader.resolve_manifest_fs_root(&WasmPluginManifest::new("p").with_fs_root("data/sub")).unwrap(), None);
   assert!(no_root_loader.resolve_manifest_fs_root(&WasmPluginManifest::new("p").with_fs_root("../escape")).is_err());
 
   // Loader with fs_root = "data" intersects with manifest fs_root.
-  let data_loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_fs_root("./data/").unwrap();
+  let data_loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_inject(["fs_probe"]).with_fs_root("./data/").unwrap();
   assert_eq!(data_loader.resolve_manifest_fs_root(&WasmPluginManifest::new("p")).unwrap().as_deref(), Some("./data/"));
   assert_eq!(data_loader.resolve_manifest_fs_root(&WasmPluginManifest::new("p").with_fs_root("data//sub/.")).unwrap().as_deref(), Some("data/sub"));
   assert_eq!(data_loader.resolve_manifest_fs_root(&WasmPluginManifest::new("p").with_fs_root("other/sub")).unwrap(), None);
@@ -976,7 +977,7 @@ async fn config_schema_validates_once_at_activation_and_scales_pooled_instances(
 
   let schema = WasmConfigSchema::new().with_field("token", WasmConfigFieldType::String, true);
   let limits = WasmResourceLimits { max_concurrent_instances: 3, ..WasmResourceLimits::default() };
-  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_inject(["pool_probe"]);
   let manifest = WasmPluginManifest::new("pooled-schema-plugin").with_inject(["pool_probe"]).with_config_schema(schema);
 
   let apply_calls = Arc::new(AtomicUsize::new(0));
@@ -1167,4 +1168,319 @@ async fn host_imports_enforce_string_length_bounds_and_utf8_log_truncation() {
     captured.iter().any(|(lvl, msg)| *lvl == WasmLogLevel::Warn && msg.contains("exceeds maximum allowed 256 bytes") && !msg.contains(&long_ident)),
     "expected bounded emit warning without echoing oversized topic, got: {captured:?}"
   );
+}
+
+// ---------------------------------------------------------------------------
+// P1-1: WASM `allowed_inject` capability ceiling & runtime enforcement
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn allowed_inject_ceiling_clamps_manifest_and_enforces_runtime_service_calls() {
+  use cordis_package_wasm::{WasmCapabilitySet, WasmRpcService};
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  // 1. Default deny_all() has empty allowed_inject; from_manifest & clamp_to intersect properly.
+  let empty = WasmCapabilitySet::deny_all();
+  assert!(empty.allowed_inject().is_empty());
+
+  let manifest = WasmPluginManifest::new("inject-test").with_inject(["svc_ok", "svc_escalated"]);
+  let from_m = WasmCapabilitySet::from_manifest(&manifest).unwrap();
+  assert!(from_m.allowed_inject().contains("svc_ok"));
+  assert!(from_m.allowed_inject().contains("svc_escalated"));
+
+  let ceiling = WasmCapabilitySet::deny_all().with_allowed_inject(["svc_ok", "svc_loader_only"]);
+  let clamped = from_m.clamp_to(&ceiling);
+  assert_eq!(clamped.allowed_inject().len(), 1);
+  assert!(clamped.allowed_inject().contains("svc_ok"));
+  assert!(!clamped.allowed_inject().contains("svc_escalated"));
+  assert!(!clamped.allowed_inject().contains("svc_loader_only"));
+
+  // 2. Loader resolve_manifest_inject intersects O(1) per entry and defaults to empty.
+  let empty_loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  assert!(!empty_loader.resolve_manifest_inject(&manifest).contains("svc_ok"));
+
+  let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_inject(["svc_ok", "svc_loader_only"]);
+  let resolved = loader.resolve_manifest_inject(&manifest);
+  assert!(resolved.contains("svc_ok"));
+  assert!(!resolved.contains("svc_escalated"));
+  assert!(!resolved.contains("svc_loader_only"));
+
+  // 3. Runtime enforcement: manifest-sourced plugin can call svc_ok, denied for svc_escalated.
+  let ok_hits = Arc::new(AtomicUsize::new(0));
+  let ok_hits_cb = Arc::clone(&ok_hits);
+  let esc_hits = Arc::new(AtomicUsize::new(0));
+  let esc_hits_cb = Arc::clone(&esc_hits);
+
+  let ctx = Context::new();
+  ctx
+    .provide_named(
+      "svc_ok",
+      Arc::new(WasmRpcService::new_sync("svc_ok", move |_m, _p| {
+        ok_hits_cb.fetch_add(1, Ordering::SeqCst);
+        Ok(Vec::new())
+      })),
+    )
+    .unwrap();
+  ctx
+    .provide_named(
+      "svc_escalated",
+      Arc::new(WasmRpcService::new_sync("svc_escalated", move |_m, _p| {
+        esc_hits_cb.fetch_add(1, Ordering::SeqCst);
+        Ok(Vec::new())
+      })),
+    )
+    .unwrap();
+
+  let ok_wasm = common::build_service_calling_plugin_wasm("svc_ok", "ping", None);
+  let ok_comp = loader.into_component_with_manifest(loader.compile_bytes_with_manifest_async(&manifest, ok_wasm).await.unwrap(), &manifest, None).unwrap();
+  let f_ok = ctx.components().use_component_with(ok_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(f_ok.settle().await, FiberSnapshot::Active);
+  assert_eq!(ok_hits.load(Ordering::SeqCst), 1);
+  f_ok.dispose().await.unwrap();
+
+  let esc_wasm = common::build_service_calling_plugin_wasm("svc_escalated", "ping", None);
+  let esc_comp = loader.into_component_with_manifest(loader.compile_bytes_with_manifest_async(&manifest, esc_wasm.clone()).await.unwrap(), &manifest, None).unwrap();
+  let f_esc = ctx.components().use_component_with(esc_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert!(matches!(f_esc.settle().await, FiberSnapshot::Failed { reason } if reason.contains("capability denied")));
+  assert_eq!(esc_hits.load(Ordering::SeqCst), 0);
+
+  // 4. Loader-sourced into_component still honors explicit Inject without needing allowed_inject.
+  let direct_compiled = empty_loader.compile_bytes_async("direct-inject", esc_wasm).await.unwrap();
+  let direct_comp = empty_loader.into_component(direct_compiled, Inject::from_names(["svc_escalated"]));
+  let f_direct = ctx.components().use_component_with(direct_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(f_direct.settle().await, FiberSnapshot::Active);
+  assert_eq!(esc_hits.load(Ordering::SeqCst), 1);
+  f_direct.dispose().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// P1-2: Strict trust name binding, custom verifier fail-closed & signer key ID,
+//       outbound host scheme restriction, and symlinked .wasm.sig rejection
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn strict_trust_custom_verifier_outbound_scheme_and_sig_symlink_hardening() {
+  use cordis_package_wasm::{OutboundHostMatcher, WasmManifestSignature};
+  use url::Url;
+
+  let wasm = common::build_static_plugin_wasm(b"ok", b"pong");
+  let kp = MlDsa65Keypair::generate().unwrap();
+
+  // Req 1: Strict rejects unsigned manifest that renames a signed compiled plugin.
+  let strict_loader = WasmPluginLoader::with_defaults().unwrap().with_trusted_key(kp.public_key().clone());
+  let env = WasmSignatureEnvelope::sign(kp.secret_key(), &wasm, Some("orig-plugin".to_owned())).unwrap();
+  let compiled = strict_loader.compile_signed_bytes_async("orig-plugin", wasm.clone(), env).await.unwrap();
+
+  let renamed_manifest = WasmPluginManifest::new("renamed-plugin");
+  assert!(!renamed_manifest.has_policy_overrides());
+  let before = strict_loader.ledger_len();
+  let err = strict_loader.into_component_with_manifest(compiled.clone(), &renamed_manifest, None).err().expect("renamed unsigned manifest must be rejected under Strict");
+  assert!(matches!(err, WasmHostError::UnsignedPluginRejected { ref plugin_name } if plugin_name == "renamed-plugin"), "expected UnsignedPluginRejected, got: {err:?}");
+  assert_eq!(strict_loader.ledger_len(), before + 1);
+  assert_eq!(strict_loader.ledger_snapshot().entries()[before].kind, "wasm.rejected");
+
+  // Same name (or empty name) without policy overrides still succeeds.
+  assert!(strict_loader.into_component_with_manifest(compiled.clone(), &WasmPluginManifest::new("orig-plugin"), None).is_ok());
+  assert!(strict_loader.into_component_with_manifest(compiled.clone(), &WasmPluginManifest::new(""), None).is_ok());
+
+  // Req 2: Custom verifier fails closed on PreVerified mismatch (no fallthrough to ML-DSA-65).
+  let custom_loader = WasmPluginLoader::with_defaults()
+    .unwrap()
+    .with_trusted_key(kp.public_key().clone())
+    .with_signature_verifier(Arc::new(|_bytes, _manifest, sig| if sig.algorithm == "custom-ed25519" { Ok(()) } else { Err("custom verifier rejected".into()) }));
+  let ml_base = WasmPluginManifest::new("orig-plugin").with_allowed_events(["evt:a"]);
+  let ml_sig = sign_manifest_ml_dsa_65_signature(kp.secret_key(), &wasm, &ml_base).unwrap();
+  let ml_signed_manifest = ml_base.with_signature(ml_sig);
+
+  let before = custom_loader.ledger_len();
+  let err = custom_loader.into_component_with_manifest(compiled.clone(), &ml_signed_manifest, None).err().expect("custom verifier must fail closed on un-preverified manifest");
+  assert!(matches!(err, WasmHostError::IntegrityMismatch { .. }), "expected IntegrityMismatch, got: {err:?}");
+  assert_eq!(custom_loader.ledger_len(), before + 1);
+  assert_eq!(custom_loader.ledger_snapshot().entries()[before].kind, "wasm.rejected");
+
+  // Req 3: Non-ML-DSA-65 custom-verified plugin records non-empty signer key ID and logs "wasm.load".
+  let custom_pk = vec![0xABu8; 32];
+  let expected_custom_key_id = blake3_hash(&custom_pk);
+  let custom_manifest = WasmPluginManifest::new("custom-signed").with_signature(WasmManifestSignature { algorithm: "custom-ed25519".into(), public_key: custom_pk, signature: vec![0xCDu8; 64] });
+  let custom_compiled = custom_loader.compile_bytes_with_manifest_async(&custom_manifest, wasm.clone()).await.unwrap();
+  assert_eq!(custom_compiled.signer_key_id(), Some(expected_custom_key_id));
+
+  let comp = custom_loader.into_component_with_manifest(custom_compiled, &custom_manifest, None).unwrap();
+  let ctx = Context::new();
+  let before = custom_loader.ledger_len();
+  let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+  let entries = custom_loader.ledger_snapshot().entries();
+  assert_eq!(entries[before].kind, "wasm.load", "custom-verified plugin must log wasm.load, not wasm.load.unsigned");
+  fiber.dispose().await.unwrap();
+
+  // Req 5: OutboundHostMatcher::is_allowed restricts to http/https schemes only.
+  let matcher = OutboundHostMatcher::compile(["api.example.com", "*.trusted.dev"]).unwrap();
+  assert!(matcher.is_allowed(&Url::parse("http://api.example.com/v1").unwrap()));
+  assert!(matcher.is_allowed(&Url::parse("https://api.example.com/v1").unwrap()));
+  assert!(matcher.is_allowed(&Url::parse("https://sub.trusted.dev/ok").unwrap()));
+  assert!(!matcher.is_allowed(&Url::parse("ftp://api.example.com/file").unwrap()));
+  assert!(!matcher.is_allowed(&Url::parse("ws://api.example.com/socket").unwrap()));
+  assert!(!matcher.is_allowed(&Url::parse("wss://sub.trusted.dev/socket").unwrap()));
+  assert!(!matcher.is_allowed(&Url::parse("file://api.example.com/etc/passwd").unwrap()));
+
+  // Req 6: Symlinked .wasm.sig sidecar rejected by O_NOFOLLOW (confined and unconfined).
+  #[cfg(unix)]
+  {
+    let dir = common::TempDir::new("sec-sig-symlink");
+    let wasm_path = dir.join("plugin.wasm");
+    std::fs::write(&wasm_path, &wasm).unwrap();
+    let real_sig_path = dir.join("real.wasm.sig");
+    let sig_env = WasmSignatureEnvelope::sign(kp.secret_key(), &wasm, Some("plugin".to_owned())).unwrap();
+    std::fs::write(&real_sig_path, sig_env.to_postcard().unwrap()).unwrap();
+    let symlink_sig_path = WasmSignatureEnvelope::sidecar_path_for(&wasm_path);
+    std::os::unix::fs::symlink(&real_sig_path, &symlink_sig_path).unwrap();
+
+    let confined_loader = WasmPluginLoader::with_defaults().unwrap().with_trusted_key(kp.public_key().clone()).with_module_root(&dir);
+    let err = confined_loader.compile_file_async(&wasm_path).await.err().expect("confined symlinked .wasm.sig must be rejected");
+    assert!(matches!(err, WasmHostError::CapabilityDenied(_)), "expected CapabilityDenied for confined symlinked .wasm.sig, got: {err:?}");
+
+    let unconfined_loader = WasmPluginLoader::with_defaults().unwrap().with_trusted_key(kp.public_key().clone());
+    assert!(unconfined_loader.compile_file_async(&wasm_path).await.is_err(), "unconfined symlinked .wasm.sig must be rejected by O_NOFOLLOW");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// P1-3: Revoked ML-DSA-65 key preserved across envelope & manifest verification
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn revoked_ml_dsa_65_key_returns_revoked_key_error_for_envelopes_and_manifests() {
+  use cordis_package_wasm::signature::verify_manifest_ml_dsa_65_signature_with_digest;
+
+  let wasm = common::build_static_plugin_wasm(b"ok", b"pong");
+  let digest = blake3_hash(&wasm);
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let key_id = kp.public_key().key_id();
+
+  let mut store = WasmTrustStore::new();
+  store.insert(kp.public_key().clone()).unwrap();
+  store.revoke(key_id);
+
+  // 1. Envelope verification distinguishes RevokedKey from UntrustedKey.
+  let env = WasmSignatureEnvelope::sign(kp.secret_key(), &wasm, Some("revoked-plugin".to_owned())).unwrap();
+  assert!(matches!(store.verify_envelope_with_digest(digest, &env, Some("revoked-plugin")), Err(WasmHostError::RevokedKey { key_id: got }) if got == key_id));
+
+  let other_kp = MlDsa65Keypair::generate().unwrap();
+  let other_env = WasmSignatureEnvelope::sign(other_kp.secret_key(), &wasm, Some("other".to_owned())).unwrap();
+  assert!(matches!(store.verify_envelope_with_digest(digest, &other_env, Some("other")), Err(WasmHostError::UntrustedKey { key_id: got }) if got == other_kp.public_key().key_id()));
+
+  // 2. Direct verify_manifest_ml_dsa_65_signature_with_digest reports revoked key.
+  let base_manifest = WasmPluginManifest::new("revoked-plugin");
+  let sig = sign_manifest_ml_dsa_65_signature(kp.secret_key(), &wasm, &base_manifest).unwrap();
+  let signed_manifest = base_manifest.with_signature(sig.clone());
+  let err_msg = verify_manifest_ml_dsa_65_signature_with_digest(digest, &signed_manifest, &sig, Some(&store)).unwrap_err();
+  assert!(err_msg.contains("revoked"), "expected revoked error message, got: {err_msg}");
+
+  // 3. Loader preserves WasmHostError::RevokedKey on manifest compile and records wasm.rejected.
+  let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_store(store);
+  let before = loader.ledger_len();
+  let err = loader.compile_bytes_with_manifest_async(&signed_manifest, wasm.clone()).await.err().expect("revoked key must be rejected");
+  assert!(matches!(err, WasmHostError::RevokedKey { key_id: got } if got == key_id), "expected RevokedKey, got: {err:?}");
+  assert_eq!(loader.ledger_len(), before + 1);
+  assert_eq!(loader.ledger_snapshot().entries()[before].kind, "wasm.rejected");
+}
+
+// ---------------------------------------------------------------------------
+// P1-4: Disposal health reports Aborted while async disposal runs, Disposed after
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn disposal_health_reports_aborted_during_async_dispose_and_disposed_after() {
+  use cordis_package_wasm::{WasmPluginHealth, WasmRpcService};
+
+  let entered = Arc::new(tokio::sync::Notify::new());
+  let entered_cb = Arc::clone(&entered);
+  let release = Arc::new(tokio::sync::Notify::new());
+  let release_cb = Arc::clone(&release);
+
+  let ctx = Context::new();
+  ctx
+    .provide_named(
+      "dispose_gate",
+      Arc::new(WasmRpcService::new("dispose_gate", move |_method, _payload| {
+        let entered = Arc::clone(&entered_cb);
+        let release = Arc::clone(&release_cb);
+        Box::pin(async move {
+          entered.notify_one();
+          release.notified().await;
+          Ok(Vec::new())
+        })
+      })),
+    )
+    .unwrap();
+
+  // Guest whose `dispose` export invokes `host.call("dispose_gate", "wait", [])`.
+  let svc_hex = common::escape_wat_bytes(b"dispose_gate");
+  let wat = format!(
+    r#"(component
+  (import "cordis:plugin/host@1.0.0" (instance $host
+    (export "call" (func (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
+  ))
+  (core module $mem_mod
+    (memory (export "memory") 2)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param $o i32) (param $os i32) (param $a i32) (param $n i32) (result i32)
+      (local $p i32) (local $m i32)
+      (local.set $m (i32.sub (local.get $a) (i32.const 1)))
+      (local.set $p (i32.and (i32.add (global.get $bump) (local.get $m)) (i32.xor (local.get $m) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $p) (local.get $n)))
+      (local.get $p)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $memory))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+  (alias export $host "call" (func $host_call))
+  (core func $core_host_call (canon lower (func $host_call) (memory $memory) (realloc $realloc)))
+  (core module $impl_mod
+    (import "env" "memory" (memory 2))
+    (import "env" "host_call" (func $host_call (param i32 i32 i32 i32 i32 i32 i32)))
+    (data (i32.const 64) "{svc_hex}")
+    (data (i32.const 128) "wait")
+    (func (export "apply") (param i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+    (func (export "dispose")
+      (call $host_call (i32.const 64) (i32.const 12) (i32.const 128) (i32.const 4) (i32.const 0) (i32.const 0) (i32.const 256))
+    )
+  )
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance (export "memory" (memory $memory)) (export "host_call" (func $core_host_call))))
+  ))
+  {lifts}
+)"#,
+    lifts = common::GUEST_LIFTS_AND_EXPORT_WAT,
+  );
+  let wasm = wat::parse_str(&wat).expect("dispose-gate plugin WAT");
+
+  let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let compiled = loader.compile_bytes_async("dispose-health", wasm).await.unwrap();
+  let observer = WasmPluginObserver::new();
+  let comp = loader.into_component_with_observer(compiled, Inject::from_names(["dispose_gate"]), Some(observer.clone()));
+  let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+
+  let handle = observer.latest_handle().unwrap();
+  assert_eq!(handle.health(), WasmPluginHealth::Healthy);
+  assert!(handle.is_alive().await);
+
+  let dispose_task = tokio::spawn(async move { fiber.dispose().await });
+  tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified()).await.expect("guest dispose must reach dispose_gate");
+
+  // While async disposal (guest.dispose()) is actively running, health() must report Aborted, NOT Disposed.
+  assert_eq!(handle.health(), WasmPluginHealth::Aborted);
+  assert!(!handle.is_alive().await);
+
+  release.notify_one();
+  dispose_task.await.unwrap().unwrap();
+
+  // Only after async cleanup completes does health() transition to Disposed.
+  assert_eq!(handle.health(), WasmPluginHealth::Disposed);
+  assert!(!handle.is_alive().await);
 }

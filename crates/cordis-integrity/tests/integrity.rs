@@ -1034,3 +1034,44 @@ fn decode_postcard_and_postcard_codec_enforce_default_bounds_and_limits() {
   assert_eq!(Nested::from_postcard(&[]), Err(postcard::Error::DeserializeUnexpectedEnd));
   assert_eq!(Nested::from_postcard_bounded(&[]), Err(PostcardDecodeError::Postcard(postcard::Error::DeserializeUnexpectedEnd)));
 }
+
+#[cfg(feature = "ledger")]
+#[test]
+fn ledger_streaming_deserialize_seed_rejects_oversized_kind_and_entries_mid_stream() {
+  // 1. Entry 0 has kind > 1024 bytes, followed by truncated garbage (missing entry_hash and entry 1).
+  //    Because BoundedKindSeed enforces max_kind_bytes during decode before reading the rest of the entry/stream,
+  //    it must return LimitExceeded rather than EOF/Serialization.
+  let mut stream = Vec::new();
+  stream.push(0x00); // evicted_count = 0
+  stream.extend_from_slice(Blake3Hash::ZERO.as_bytes()); // anchor_prev_hash
+  stream.push(0x02); // 2 entries claimed
+  stream.push(0x00); // entry[0].seq = 0
+  stream.extend_from_slice(Blake3Hash::ZERO.as_bytes()); // entry[0].prev_hash
+  stream.extend_from_slice(Blake3Hash::ZERO.as_bytes()); // entry[0].payload_hash
+  let oversized_kind = "k".repeat(1025);
+  stream.extend_from_slice(&encode_postcard(&oversized_kind).unwrap()); // entry[0].kind (1025 bytes)
+  // Intentionally omit entry[0].entry_hash and entry[1] completely!
+
+  assert_eq!(IntegrityLedger::from_postcard_verified(&stream), Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: 1024, actual: 1025 }));
+  assert!(postcard::from_bytes::<IntegrityLedger>(&stream).is_err());
+
+  // 2. Stream claiming DEFAULT_LEDGER_MAX_ENTRIES + 5 entries, where only DEFAULT_LEDGER_MAX_ENTRIES + 1
+  //    are present (truncated after entry 65_537). Streaming BoundedEntriesSeed stops at entry 65_537
+  //    and reports LimitExceeded instead of decoding further or hitting EOF.
+  let mut sample = IntegrityLedger::new();
+  sample.append("ok", blake3_hash(b"p"));
+  let entry_bytes = encode_postcard(sample.get(0).unwrap()).unwrap();
+  let claimed = DEFAULT_LEDGER_MAX_ENTRIES + 5;
+  let mut truncated_over = Vec::with_capacity(1 + BLAKE3_HASH_LEN + 5 + entry_bytes.len() * (DEFAULT_LEDGER_MAX_ENTRIES + 1));
+  truncated_over.push(0x00);
+  truncated_over.extend_from_slice(Blake3Hash::ZERO.as_bytes());
+  truncated_over.extend_from_slice(&encode_postcard(&claimed).unwrap());
+  for _ in 0..=DEFAULT_LEDGER_MAX_ENTRIES {
+    truncated_over.extend_from_slice(&entry_bytes);
+  }
+  assert_eq!(
+    IntegrityLedger::from_postcard_verified(&truncated_over),
+    Err(IntegrityError::LimitExceeded { kind: "ledger entries", limit: DEFAULT_LEDGER_MAX_ENTRIES, actual: DEFAULT_LEDGER_MAX_ENTRIES + 1 })
+  );
+  assert!(postcard::from_bytes::<IntegrityLedger>(&truncated_over).is_err());
+}

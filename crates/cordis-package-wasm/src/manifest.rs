@@ -992,11 +992,12 @@ pub mod signature {
       if actual != env.artifact_digest {
         return Err(WasmHostError::DigestMismatch { expected: env.artifact_digest, actual });
       }
-      let pk = self.get(&env.key_id).ok_or(WasmHostError::UntrustedKey { key_id: env.key_id })?;
+      let pk = self.resolve_key(&env.key_id).map_err(|err| match err {
+        cordis_integrity::IntegrityError::RevokedKey(key_id) => WasmHostError::RevokedKey { key_id },
+        _ => WasmHostError::UntrustedKey { key_id: env.key_id },
+      })?;
       let payload = WasmSignatureEnvelope::signing_payload(env.version, &env.key_id, &env.artifact_digest, env.plugin_name.as_deref());
-      if !pk.verify(payload.as_bytes(), &env.signature, WASM_SIGNATURE_CONTEXT) {
-        return Err(WasmHostError::InvalidSignature { key_id: env.key_id });
-      }
+      pk.verify_strict(payload.as_bytes(), &env.signature, WASM_SIGNATURE_CONTEXT).map_err(|_| WasmHostError::InvalidSignature { key_id: env.key_id })?;
       if let Some(exp) = expected_name
         && env.plugin_name.as_deref() != Some(exp)
       {
@@ -1153,17 +1154,18 @@ pub mod signature {
     }
     let pk = MlDsa65PublicKey::try_from_slice(&ms.public_key).map_err(|e| format!("invalid ML-DSA-65 public key: {e}"))?;
     let key_id = pk.key_id();
-    if let Some(s) = store
-      && !s.contains(&key_id)
-    {
-      return Err(format!("untrusted ML-DSA-65 signing key {key_id}"));
-    }
+    let verify_pk = match store {
+      Some(s) => s.resolve_key(&key_id).map_err(|err| match err {
+        cordis_integrity::IntegrityError::RevokedKey(id) => format!("revoked ML-DSA-65 signing key {id}"),
+        cordis_integrity::IntegrityError::UntrustedKey(id) => format!("untrusted ML-DSA-65 signing key {id}"),
+        other => other.to_string(),
+      })?,
+      None => &pk,
+    };
     let sig = MlDsa65Signature::try_from_slice(&ms.signature).map_err(|e| format!("invalid ML-DSA-65 signature: {e}"))?;
     let payload = manifest_signing_payload(&key_id, &digest, m);
-    if pk.verify(payload.as_bytes(), &sig, WASM_SIGNATURE_CONTEXT) {
-      return Ok(key_id);
-    }
-    Err(format!("ML-DSA-65 signature verification failed for key {key_id}"))
+    verify_pk.verify_strict(payload.as_bytes(), &sig, WASM_SIGNATURE_CONTEXT).map_err(|_| format!("ML-DSA-65 signature verification failed for key {key_id}"))?;
+    Ok(key_id)
   }
   pub fn blake3_hex(data: &[u8]) -> String {
     blake3_hash(data).to_hex()

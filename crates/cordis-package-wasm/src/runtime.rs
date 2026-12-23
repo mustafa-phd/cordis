@@ -382,7 +382,9 @@ pub fn format_capability_denial_with_source(plugin: Option<&str>, kind: &str, ta
   let hint = match source {
     CapabilitySource::Manifest => format!("add to manifest `{field}`"),
     CapabilitySource::Loader => match field {
-      "allowed_events" | "allowed_outbound_hosts" | "allowed_env" | "allowed_kv_stores" | "allowed_variables" | "allowed_provides" => format!("grant via `WasmPluginLoader::with_{field}`"),
+      "allowed_inject" | "allowed_events" | "allowed_outbound_hosts" | "allowed_env" | "allowed_kv_stores" | "allowed_variables" | "allowed_provides" => {
+        format!("grant via `WasmPluginLoader::with_{field}`")
+      }
       "fs_root" => "configure via `WasmPluginLoader::with_fs_root`".into(),
       "inject" => "add to `Inject` passed to `WasmPluginLoader::into_component`".into(),
       other => format!("configure `{other}` on `WasmPluginLoader`"),
@@ -555,6 +557,9 @@ impl OutboundHostMatcher {
       return false;
     }
     let scheme = url.scheme();
+    if scheme != "http" && scheme != "https" {
+      return false;
+    }
     let Some(trimmed) = url.host_str().map(|h| h.trim_end_matches('.')).filter(|h| !h.is_empty()) else {
       return false;
     };
@@ -565,6 +570,7 @@ impl OutboundHostMatcher {
 
 #[derive(Debug, Clone, Default)]
 pub struct WasmCapabilitySet {
+  allowed_inject: Arc<HashSet<String>>,
   allowed_events: Arc<HashSet<String>>,
   allowed_outbound_hosts: Arc<OutboundHostMatcher>,
   allowed_env: Arc<HashSet<String>>,
@@ -596,6 +602,7 @@ impl WasmCapabilitySet {
 
   pub fn from_manifest(m: &WasmPluginManifest) -> Result<Self, WasmHostError> {
     Ok(Self {
+      allowed_inject: Arc::new(m.inject.clone()),
       allowed_events: Arc::new(m.allowed_events.clone()),
       allowed_outbound_hosts: Arc::new(OutboundHostMatcher::compile(m.allowed_outbound_hosts.iter().map(String::as_str))?),
       allowed_env: Arc::new(m.allowed_env.clone()),
@@ -606,6 +613,7 @@ impl WasmCapabilitySet {
   }
 
   cap_set_accessors! {
+    with_allowed_inject, allowed_inject => allowed_inject;
     with_allowed_events, allowed_events => allowed_events;
     with_allowed_env, allowed_env => allowed_env;
     with_allowed_kv_stores, allowed_kv_stores => allowed_kv_stores;
@@ -638,6 +646,7 @@ impl WasmCapabilitySet {
       Arc::new(small.iter().filter(|k| large.contains(*k)).cloned().collect())
     }
     Self {
+      allowed_inject: intersect(&self.allowed_inject, &ceiling.allowed_inject),
       allowed_events: intersect(&self.allowed_events, &ceiling.allowed_events),
       allowed_outbound_hosts: Arc::new(self.allowed_outbound_hosts.clamp_to(&ceiling.allowed_outbound_hosts)),
       allowed_env: intersect(&self.allowed_env, &ceiling.allowed_env),
@@ -1362,7 +1371,13 @@ impl WasmStoreState {
   }
 
   fn check_service_capability(&self, service: &str) -> Result<(), String> {
-    if self.inject.contains(service) { Ok(()) } else { Err(self.caller_context.deny("service", service, "inject")) }
+    if !self.inject.contains(service) {
+      return Err(self.caller_context.deny("service", service, "inject"));
+    }
+    if self.caller_context.capability_source() == CapabilitySource::Manifest {
+      self.caller_context.check_set("service", service, "inject", WasmCapabilitySet::allowed_inject)?;
+    }
+    Ok(())
   }
 
   fn cached_wire(&mut self) -> Option<Arc<Wire>> {
@@ -1839,7 +1854,7 @@ impl WasmPluginHandle {
     let err_ctx = || WasmErrorContext::new(&*self.plugin_name, stage).with_event(label().as_ref());
     let disposed = || WasmHostError::GuestError(format!("plugin \"{}\" has been disposed", self.plugin_name)).with_context(err_ctx());
     let timed_out = |timeout| WasmHostError::CallTimedOut { timeout }.with_context(err_ctx().with_trap(WasmTrapKind::CallTimedOut { timeout }));
-    if self.pool.disposed.load(Ordering::Acquire) {
+    if self.pool.disposing.load(Ordering::Acquire) {
       return Err(disposed());
     }
     let fiber_id = self.pool.resources.fiber_id();
@@ -1860,7 +1875,7 @@ impl WasmPluginHandle {
       Ok(permit) => permit,
       Err(TryAcquireError::Closed) => return Err(disposed()),
       Err(TryAcquireError::NoPermits) => {
-        match race_disposed_inner(&self.pool.disposed, &self.pool.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), self.pool.permits.acquire()).await {
+        match race_disposed_inner(&self.pool.disposing, &self.pool.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), self.pool.permits.acquire()).await {
           None => return Err(disposed()),
           Some(Ok(Ok(permit))) => permit,
           Some(Ok(Err(_))) => return Err(disposed()),
@@ -1868,7 +1883,7 @@ impl WasmPluginHandle {
         }
       }
     };
-    if self.pool.disposed.load(Ordering::Acquire) {
+    if self.pool.disposing.load(Ordering::Acquire) {
       return Err(disposed());
     }
     if self.pool.factory.aborted.load(Ordering::Acquire) {
@@ -1888,7 +1903,7 @@ impl WasmPluginHandle {
       Some(l) => l,
       None => {
         let inst_fut: Pin<Box<dyn Future<Output = Result<LivePluginInstance, WasmHostError>> + Send + '_>> = Box::pin(self.pool.factory.instantiate_and_apply());
-        match race_disposed_inner(&self.pool.disposed, &self.pool.dispose_tx, &mut dispose_rx, None, inst_fut).await.and_then(Result::ok) {
+        match race_disposed_inner(&self.pool.disposing, &self.pool.dispose_tx, &mut dispose_rx, None, inst_fut).await.and_then(Result::ok) {
           Some(res) => res?,
           None => return Err(disposed()),
         }
@@ -1908,7 +1923,7 @@ impl WasmPluginHandle {
     live.store.data_mut().reset_host_call_budget(live.limits.initial_fuel);
     let started = self.pool.factory.observer.as_ref().map(|_| Instant::now());
     let call_outcome =
-      race_disposed_inner(&self.pool.disposed, &self.pool.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), with_active_plugin_fiber(fiber_id, f(&mut live))).await;
+      race_disposed_inner(&self.pool.disposing, &self.pool.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), with_active_plugin_fiber(fiber_id, f(&mut live))).await;
     let result = match call_outcome {
       None => {
         drop(live);
@@ -1938,7 +1953,7 @@ impl WasmPluginHandle {
       Ok(guest_res) => {
         live.store.data_mut().flush_stdio();
         live.store.data_mut().set_active_event_hops(0);
-        if !self.pool.disposed.load(Ordering::Acquire) && !self.pool.factory.aborted.load(Ordering::Acquire) {
+        if !self.pool.disposing.load(Ordering::Acquire) && !self.pool.factory.aborted.load(Ordering::Acquire) {
           slot_guard.release_to_idle(live);
         } else {
           drop(live);
@@ -2012,13 +2027,13 @@ impl WasmPluginHandle {
   }
 
   pub async fn is_alive(&self) -> bool {
-    !self.pool.disposed.load(Ordering::Acquire)
+    !self.pool.disposing.load(Ordering::Acquire) && !self.pool.disposed.load(Ordering::Acquire)
   }
 
   pub fn health(&self) -> WasmPluginHealth {
     if self.pool.disposed.load(Ordering::Acquire) {
       WasmPluginHealth::Disposed
-    } else if self.pool.factory.aborted.load(Ordering::Acquire) {
+    } else if self.pool.disposing.load(Ordering::Acquire) || self.pool.factory.aborted.load(Ordering::Acquire) {
       WasmPluginHealth::Aborted
     } else {
       WasmPluginHealth::Healthy
@@ -2846,7 +2861,7 @@ impl ReplenishGuard {
     let mut s = self.pool.lock_state();
     s.replenish_tasks.remove(&self.task_id);
     s.in_flight_replenish = s.in_flight_replenish.saturating_sub(1);
-    if !self.pool.disposed.load(Ordering::Acquire) && !self.pool.factory.aborted.load(Ordering::Acquire) {
+    if !self.pool.disposing.load(Ordering::Acquire) && !self.pool.factory.aborted.load(Ordering::Acquire) {
       s.idle.push(live);
       self.committed = true;
       None
@@ -2874,6 +2889,7 @@ struct InstancePool {
   min_idle_instances: usize,
   permits: Arc<Semaphore>,
   state: Mutex<PoolState>,
+  disposing: AtomicBool,
   disposed: AtomicBool,
   dispose_tx: watch::Sender<bool>,
   resources: Arc<PluginResourceRegistry>,
@@ -2893,11 +2909,11 @@ impl InstancePool {
   }
 
   fn schedule_replenishment(self: &Arc<Self>) {
-    if self.min_idle_instances == 0 || self.disposed.load(Ordering::Acquire) || self.factory.aborted.load(Ordering::Acquire) {
+    if self.min_idle_instances == 0 || self.disposing.load(Ordering::Acquire) || self.factory.aborted.load(Ordering::Acquire) {
       return;
     }
     let mut s = self.lock_state();
-    while !self.disposed.load(Ordering::Acquire)
+    while !self.disposing.load(Ordering::Acquire)
       && !self.factory.aborted.load(Ordering::Acquire)
       && s.idle.len().saturating_add(s.in_flight_replenish) < self.min_idle_instances
       && s.total_instances < self.max_instances
@@ -2913,12 +2929,12 @@ impl InstancePool {
       let inherited_stack = current_active_plugin_stack();
       let handle = tokio::spawn(with_inherited_plugin_stack(inherited_stack, async move {
         let guard = ReplenishGuard { pool: Arc::clone(&pool), task_id, _permit: permit, committed: false };
-        if pool.disposed.load(Ordering::Acquire) || pool.factory.aborted.load(Ordering::Acquire) {
+        if pool.disposing.load(Ordering::Acquire) || pool.factory.aborted.load(Ordering::Acquire) {
           return;
         }
         let mut dispose_rx = None;
         let inst_fut: Pin<Box<dyn Future<Output = Result<LivePluginInstance, WasmHostError>> + Send + '_>> = Box::pin(pool.factory.instantiate_and_apply());
-        if let Some(Ok(Ok(live))) = race_disposed_inner(&pool.disposed, &pool.dispose_tx, &mut dispose_rx, None, inst_fut).await
+        if let Some(Ok(Ok(live))) = race_disposed_inner(&pool.disposing, &pool.dispose_tx, &mut dispose_rx, None, inst_fut).await
           && let Some(discarded) = guard.commit_to_idle(live)
         {
           drop(discarded);
@@ -3239,9 +3255,17 @@ macro_rules! loader_cap_builders {
     }
   };
 }
-loader_cap_builders!(with_allowed_events, with_allowed_env, with_allowed_kv_stores, with_allowed_variables, with_allowed_provides);
+loader_cap_builders!(with_allowed_inject, with_allowed_events, with_allowed_env, with_allowed_kv_stores, with_allowed_variables, with_allowed_provides);
 
 impl WasmPluginLoader {
+  pub fn resolve_manifest_inject(&self, m: &WasmPluginManifest) -> Inject {
+    let allowed = self.capabilities.allowed_inject();
+    if m.inject.is_empty() || allowed.is_empty() {
+      return Inject::default();
+    }
+    let (small, large) = if m.inject.len() <= allowed.len() { (&m.inject, allowed) } else { (allowed, &m.inject) };
+    Inject::from_names(small.iter().filter(|s| large.contains(*s)).cloned())
+  }
   pub fn resolve_manifest_limits(&self, m: &WasmPluginManifest) -> Result<WasmResourceLimits, WasmHostError> {
     self.limits.apply_manifest_profile_and_limits(m.profile, m.limits.as_ref())
   }
@@ -3366,10 +3390,23 @@ impl WasmPluginLoader {
             reject();
             WasmHostError::IntegrityMismatch { plugin_name: plugin_name.to_owned(), reason }
           })?;
-          signer_key_id = MlDsa65PublicKey::try_from_slice(&sig.public_key).ok().map(|pk| pk.key_id());
+          signer_key_id = Some(blake3_hash(&sig.public_key));
         }
-        (Some(_), CustomVerifierInput::PreVerified { hash, .. }) if hash == Some(verified_custom_manifest_hash(digest, manifest, sig)) => {}
+        (Some(_), CustomVerifierInput::PreVerified { hash, .. }) => {
+          if hash != Some(verified_custom_manifest_hash(digest, manifest, sig)) {
+            reject();
+            return Err(WasmHostError::IntegrityMismatch { plugin_name: plugin_name.to_owned(), reason: "manifest signature was not pre-verified by the configured custom signature verifier".into() });
+          }
+          signer_key_id.get_or_insert_with(|| blake3_hash(&sig.public_key));
+        }
         _ if sig.algorithm.eq_ignore_ascii_case("ml-dsa-65") => {
+          if let Ok(pk) = MlDsa65PublicKey::try_from_slice(&sig.public_key) {
+            let key_id = pk.key_id();
+            if self.trust_store.is_revoked(&key_id) {
+              self.record_ledger_event("wasm.rejected", plugin_name, digest, Some(key_id));
+              return Err(WasmHostError::RevokedKey { key_id });
+            }
+          }
           signer_key_id = Some(verify_manifest_ml_dsa_65_signature_with_digest(digest, manifest, sig, Some(self.trust_store.as_ref())).map_err(|reason| {
             reject();
             WasmHostError::IntegrityMismatch { plugin_name: plugin_name.to_owned(), reason }
@@ -3691,7 +3728,10 @@ impl WasmPluginLoader {
         compiled.sha256()
       })?;
     compiled.signer_key_id = v.signer_key_id;
-    if m.signature.is_none() && self.trust_policy == WasmTrustPolicy::Strict && (m.has_policy_overrides() || compiled.signer_key_id().is_none()) {
+    if m.signature.is_none()
+      && self.trust_policy == WasmTrustPolicy::Strict
+      && (m.has_policy_overrides() || compiled.signer_key_id().is_none() || (!m.name.trim().is_empty() && m.name != compiled.name()))
+    {
       self.record_ledger_event("wasm.rejected", &plugin_name, digest, None);
       return Err(WasmHostError::UnsignedPluginRejected { plugin_name });
     }
@@ -3700,7 +3740,7 @@ impl WasmPluginLoader {
     let fs_root = self.resolve_manifest_fs_root(m)?;
     let caps = WasmCapabilitySet::from_manifest(m)?.clamp_to(&self.capabilities);
     let schema = m.config_schema.clone().map(Arc::new);
-    let inject = m.to_inject();
+    let inject = self.resolve_manifest_inject(m);
     if !m.name.trim().is_empty() {
       compiled.name = m.name.clone();
     }
@@ -3772,6 +3812,7 @@ impl WasmPluginLoader {
           min_idle_instances,
           permits: Arc::new(Semaphore::new(max_instances)),
           state: Mutex::new(PoolState { idle, in_flight_replenish: 0, total_instances: initial_count, next_replenish_id: 0, replenish_tasks: HashMap::new() }),
+          disposing: AtomicBool::new(false),
           disposed: AtomicBool::new(false),
           dispose_tx,
           resources,
@@ -3852,7 +3893,7 @@ impl WasmPluginLoader {
         Ok(EffectOutput::async_disposer(move || {
           let (name, slot, ledger, pool) = (Arc::clone(&plugin_name), handle_slot.clone(), Arc::clone(&ledger), Arc::clone(&pool));
           Box::pin(async move {
-            pool.disposed.store(true, Ordering::Release);
+            pool.disposing.store(true, Ordering::Release);
             let _ = pool.dispose_tx.send(true);
             pool.factory.aborted.store(true, Ordering::Release);
             pool.factory.engine.increment_epoch();
@@ -3903,6 +3944,7 @@ impl WasmPluginLoader {
             let dispose_err = join_all(futs).await.into_iter().flatten().next();
             pool.resources.drain_all();
             record_wasm_ledger_event(&ledger, "wasm.unload", &name, digest, signer);
+            pool.disposed.store(true, Ordering::Release);
             if let Some(err) = dispose_err {
               return Err(CoreError::from(err));
             }

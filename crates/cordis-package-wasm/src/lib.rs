@@ -332,6 +332,9 @@ pub mod error {
     InvalidSignatureEnvelope {
       reason: String,
     },
+    RevokedKey {
+      key_id: Blake3Hash,
+    },
     UntrustedKey {
       key_id: Blake3Hash,
     },
@@ -410,6 +413,7 @@ pub mod error {
         Self::IntegrityMismatch { plugin_name, reason } => write!(f, "integrity verification failed for plugin \"{plugin_name}\": {reason}"),
         Self::MissingSignature { path } => write!(f, "missing detached ML-DSA-65 signature sidecar: {}", path.display()),
         Self::InvalidSignatureEnvelope { reason } => write!(f, "invalid ML-DSA-65 signature envelope: {reason}"),
+        Self::RevokedKey { key_id } => write!(f, "revoked ML-DSA-65 signing key: {key_id}"),
         Self::UntrustedKey { key_id } => write!(f, "untrusted ML-DSA-65 signing key: {key_id}"),
         Self::DigestMismatch { expected, actual } => write!(f, "BLAKE3 artifact digest mismatch: expected {expected}, got {actual}"),
         Self::InvalidSignature { key_id } => write!(f, "invalid ML-DSA-65 signature for key {key_id}"),
