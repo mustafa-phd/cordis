@@ -597,6 +597,58 @@ fn serializes_template_value_to_json_string_for_all_variants() {
   assert_eq!(TemplateValue::from_postcard(&map.to_postcard().unwrap()).unwrap(), map);
 }
 
+#[test]
+fn to_json_string_escapes_rfc8259_strings_and_preserves_unicode() {
+  assert_eq!(TemplateValue::String(String::new()).to_json_string(), r#""""#);
+  assert_eq!(TemplateValue::String("plain ascii 123".into()).to_json_string(), r#""plain ascii 123""#);
+  assert_eq!(TemplateValue::String("\"\\\x08\x0c\n\r\t".into()).to_json_string(), r#""\"\\\b\f\n\r\t""#,);
+
+  // Verify every control byte 0x00..=0x1F is escaped according to RFC 8259.
+  for byte in 0u8..0x20 {
+    let s = String::from(char::from(byte));
+    let expected = match byte {
+      0x08 => r#""\b""#.to_owned(),
+      0x0C => r#""\f""#.to_owned(),
+      b'\n' => r#""\n""#.to_owned(),
+      b'\r' => r#""\r""#.to_owned(),
+      b'\t' => r#""\t""#.to_owned(),
+      other => format!(r#""\u{other:04x}""#),
+    };
+    assert_eq!(TemplateValue::String(s).to_json_string(), expected, "failed for control byte 0x{byte:02x}");
+  }
+
+  assert_eq!(TemplateValue::String("a\0b\x01c\x1fd".into()).to_json_string(), r#""a\u0000b\u0001c\u001fd""#);
+  assert_eq!(TemplateValue::String("café 🚀 日本語".into()).to_json_string(), r#""café 🚀 日本語""#);
+
+  // Control characters and quotes in object keys must also be escaped.
+  let escaped_key_map = TemplateValue::Map(props([("k\"\\\n\0\x1f", TemplateValue::String("v\t\x08\x0c".into()))]));
+  assert_eq!(escaped_key_map.to_json_string(), r#"{"k\"\\\n\u0000\u001f":"v\t\b\f"}"#);
+}
+
+#[test]
+fn to_json_string_handles_numbers_nesting_and_deterministic_key_order() {
+  assert_eq!(TemplateValue::Int(i64::MIN).to_json_string(), i64::MIN.to_string());
+  assert_eq!(TemplateValue::Int(i64::MAX).to_json_string(), i64::MAX.to_string());
+  assert_eq!(TemplateValue::Float(0.0).to_json_string(), "0");
+  assert_eq!(TemplateValue::Float(-0.5).to_json_string(), "-0.5");
+  assert_eq!(TemplateValue::Float(1e20).to_json_string(), "100000000000000000000");
+  assert_eq!(TemplateValue::Float(f64::NAN).to_json_string(), "null");
+  assert_eq!(TemplateValue::Float(f64::INFINITY).to_json_string(), "null");
+  assert_eq!(TemplateValue::Float(f64::NEG_INFINITY).to_json_string(), "null");
+
+  assert_eq!(TemplateValue::List(vec![]).to_json_string(), "[]");
+  assert_eq!(TemplateValue::Map(HashMap::new()).to_json_string(), "{}");
+
+  let nested = TemplateValue::Map(props([
+    ("zeta", TemplateValue::Bool(false)),
+    ("alpha", TemplateValue::List(vec![TemplateValue::Int(1), TemplateValue::List(vec![TemplateValue::Null, TemplateValue::Float(2.5)])])),
+    ("mid", TemplateValue::Map(props([("b", TemplateValue::String("two".into())), ("a", TemplateValue::String("one".into()))]))),
+  ]));
+  let expected = r#"{"alpha":[1,[null,2.5]],"mid":{"a":"one","b":"two"},"zeta":false}"#;
+  assert_eq!(nested.to_json_string(), expected);
+  assert_eq!(nested.to_string(), expected);
+}
+
 #[tokio::test]
 async fn streams_nested_component_slots_directly_with_single_charge_budget() {
   let body_16k = "a".repeat(16 * 1024);
